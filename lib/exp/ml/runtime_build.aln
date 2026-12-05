@@ -1,0 +1,170 @@
+;;; Internal daemon build support for exp.ml.runtime.
+;;; Keeps compiler discovery, source fingerprinting, and cache refresh off the session hot path.
+
+(module exp.ml.runtime_build
+  (import exp.str :as s)
+  (import exp.sh :as sh)
+  (export build-daemon)
+
+  ;; Filters directory entry names to C, header, and Objective-C sources (*.c, *.h, *.m).
+  (def- filter-c-h-files ((entries (list str)) (acc (list str))) -> (list str)
+    (if (null entries)
+      acc
+      (let ((e (car entries)))
+        (if (or (s/ends-with e ".c") (s/ends-with e ".h") (s/ends-with e ".m"))
+          (filter-c-h-files (cdr entries) (cons e acc))
+          (filter-c-h-files (cdr entries) acc)))))
+
+  ;; Hashes each sorted source file in src-dir into a deterministic manifest entry list.
+  (def- hash-rt-sources-loop ((src-dir str) (files (list str)) (acc (list str))) -> (list str) !fs-ro
+    (if (null files)
+      (reverse acc)
+      (let* ((fname (car files))
+             (fpath (sh/path-join src-dir fname)))
+        (if (sh/file-p fpath)
+          (let* ((content (read-file fpath))
+                 (digest (s/bytes-to-hex (sha256 content)))
+                 (entry (string-join (list fname (str (len content)) digest) ":")))
+            (hash-rt-sources-loop src-dir (cdr files) (cons entry acc)))
+          (hash-rt-sources-loop src-dir (cdr files) acc)))))
+
+  ;; Returns t iff a /proc/cpuinfo flag names an ISA extension that -march=native code may use.
+  (def- isa-flag-p ((f str)) -> bool
+    (or (s/starts-with f "avx") (s/starts-with f "sse") (s/starts-with f "amx")
+        (s/starts-with f "bmi") (s/starts-with f "sve") (s/starts-with f "asimd")
+        (equal f "fma") (equal f "f16c") (equal f "popcnt") (equal f "movbe") (equal f "adx")
+        (equal f "aes") (equal f "pclmulqdq") (equal f "gfni") (equal f "vaes")
+        (equal f "vpclmulqdq") (equal f "sha_ni") (equal f "abm") (equal f "fphp")
+        (equal f "atomics") (equal f "sha2") (equal f "sha3") (equal f "i8mm") (equal f "bf16")))
+
+  ;; Keeps the ISA-extension flags of a cpuinfo flag list, in order.
+  (def- filter-isa-flags ((fs (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null fs) (reverse acc))
+      ((isa-flag-p (car fs)) (filter-isa-flags (cdr fs) (cons (car fs) acc)))
+      (t (filter-isa-flags (cdr fs) acc))))
+
+  ;; Returns the first cpuinfo line listing CPU flags (x86 "flags", AArch64 "Features"), or "".
+  (def- cpuinfo-flags-line ((lines (list str))) -> str
+    (cond
+      ((null lines) "")
+      ((or (s/starts-with (car lines) "flags") (s/starts-with (car lines) "Features")) (car lines))
+      (t (cpuinfo-flags-line (cdr lines)))))
+
+  ;; Fingerprints the host's ISA extensions to avoid reusing a native daemon that could SIGILL.
+  (def- host-isa-tag () -> str !fs-ro
+    (if (not (sh/file-p "/proc/cpuinfo"))
+      "isa=unknown"
+      (let* ((line (cpuinfo-flags-line (s/split-lines (read-file "/proc/cpuinfo"))))
+             (isa (s/sort-strings (filter-isa-flags (s/split-ws line) nil))))
+        (cat "isa=" (string-join isa ",")))))
+
+  ;; Computes the daemon cache key over all ext/ml/*.c, *.h and *.m sources, build mode, and host ISA.
+  (def- compute-rt-src-hash ((src-dir str) (asan-p bool)) -> str !fs-ro
+    (let* ((entries (sys-readdir src-dir))
+           (c-h-files (s/sort-strings (filter-c-h-files entries nil)))
+           (mode-tag (cat (if asan-p
+                            "rt-v3:asan=1:no-recover:-march=native-ffp-contract=off"
+                            "rt-v3:asan=0:-O3-march=native-ffp-contract=off")
+                          ":"
+                          (host-isa-tag)))
+           (parts (cons mode-tag (hash-rt-sources-loop src-dir c-h-files nil))))
+      (s/bytes-to-hex (sha256 (string-join parts "\n")))))
+
+  ;; Sanitizer flags of an ASan build (UBSan reports fatal), shared by the daemon and rt_metal_ops.m.
+  (def- sanitizer-flags ((asan-p bool)) -> (list str)
+    (if asan-p (list "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined") nil))
+
+  ;; Builds shared C11 flags for both native and portable daemon builds, with extra link inputs.
+  ;; UBSan failures are fatal; floating-point contraction stays disabled in both modes.
+  (def- daemon-compile-flags ((src-path str) (out-path str) (asan-p bool) (extra (list str))) -> (list str)
+    (append (sanitizer-flags asan-p)
+            (append (list "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror" src-path)
+                    (append extra (list "-o" out-path "-pthread" "-ldl" "-lm")))))
+
+  ;; Returns t iff the host kernel reports Darwin (macOS), where the Metal backend is linked.
+  (def- darwin-host-p () -> bool (!fs-ro !exec)
+    (let ((u (sh/which "uname")))
+      (and (not (null u)) (s/contains (at (sh/exec-cmd (list (str u) "-s") "") 1) "Darwin"))))
+
+  ;; On Darwin, compiles ext/ml/rt_metal_ops.m (ARC, same sanitizers as the daemon) and returns
+  ;; (ok . link-args); (ok . nil) on other hosts; (err . msg) when the Objective-C compile fails.
+  (def- darwin-metal-link-args ((cc str) (src-path str) (out-path str) (asan-p bool)) -> (pair sym any) (!fs-ro !exec)
+    (let ((m-src (cat (sub src-path 0 (fx- (len src-path) (len "alien_ml_rt.c"))) "rt_metal_ops.m")))
+      (if (or (not (darwin-host-p)) (not (sh/file-p m-src)))
+        (cons 'ok nil)
+        (let* ((obj (cat out-path ".rt_metal_ops.o"))
+               (opt (if asan-p (list "-O1" "-g") (list "-O2")))
+               (argv (append (cons cc (cons "-fobjc-arc" opt))
+                             (append (sanitizer-flags asan-p)
+                                     (list "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
+                                           "-c" m-src "-o" obj))))
+               (res (sh/exec-cmd argv "")))
+          (if (fx= (at res 0) 0)
+            (cons 'ok (list obj "-framework" "Metal" "-framework" "Foundation"))
+            (cons 'err (cat "rt_metal_ops.m failed to compile with " cc ": " (at res 2))))))))
+
+  ;; Tries each compiler with native ISA flags first, then with portable flags, returning the last error.
+  ;; On Darwin a failing rt_metal_ops.m compile is reported as that compiler's error, never skipped.
+  (def- try-compile-daemon ((ccs (list str)) (src-path str) (out-path str) (asan-p bool) (last-err str)) -> (pair sym any) (!fs-ro !exec)
+    (if (null ccs)
+      (cons 'err (cat "rt-build-daemon failed: " last-err))
+      (let* ((cc (car ccs))
+             (mtl (darwin-metal-link-args cc src-path out-path asan-p)))
+        (if (not (eq (car mtl) 'ok))
+          (try-compile-daemon (cdr ccs) src-path out-path asan-p (cdr mtl))
+          (let* ((flags (daemon-compile-flags src-path out-path asan-p (cdr mtl)))
+                 (native (if asan-p (list "-O1" "-g" "-march=native") (list "-O3" "-march=native")))
+                 (res (sh/exec-cmd (cons cc (cons "-std=c11" (append native flags))) "")))
+            (if (fx= (at res 0) 0)
+              (cons 'ok out-path)
+              (let* ((portable (if asan-p (list "-O1" "-g") (list "-O2")))
+                     (res-fb (sh/exec-cmd (cons cc (cons "-std=c11" (append portable flags))) "")))
+                (if (fx= (at res-fb 0) 0)
+                  (cons 'ok out-path)
+                  (try-compile-daemon (cdr ccs) src-path out-path asan-p (at res-fb 2))))))))))
+
+  ;; Collects available C11 compilers (preferring fbcode clang.par for ASan/UBSan if present).
+  (def- find-c-compilers ((asan-p bool)) -> (list str) (!fs-ro !exec)
+    (let* ((g (sh/which "gcc"))
+           (c (sh/which "cc"))
+           (cl (sh/which "clang"))
+           (fbcl "/usr/local/fbcode/platform010/bin/clang.par")
+           (base (append (if (null g) nil (list g))
+                         (append (if (null c) nil (list c))
+                                 (if (null cl) nil (list cl))))))
+      (cond
+        ((and asan-p (sh/file-p fbcl)) (cons fbcl base))
+        ((sh/file-p fbcl) (append base (list fbcl)))
+        (t base))))
+
+  ;; Compiles ext/ml/alien_ml_rt.c, reusing a binary with a matching content-hash sidecar.
+  (def build-daemon ((out-or-repo str) (asan-p bool)) -> (pair sym any) (!fs !fs-ro !exec)
+    (let* ((is-repo (and (sh/dir-p out-or-repo)
+                         (sh/file-p (sh/path-join out-or-repo "ext/ml/alien_ml_rt.c"))))
+           (src-dir (if is-repo (sh/path-join out-or-repo "ext/ml") "ext/ml"))
+           (src-path (sh/path-join src-dir "alien_ml_rt.c"))
+           (bdir (if is-repo (sh/path-join out-or-repo "ext/ml/build") ""))
+           (out-path (if is-repo
+                       (sh/path-join bdir (if asan-p "alien-ml-rt-asan" "alien-ml-rt"))
+                       out-or-repo))
+           (sidecar-path (if is-repo
+                           (sh/path-join bdir (if asan-p ".rt_src_asan.sha256" ".rt_src.sha256"))
+                           (cat out-or-repo ".rt_src.sha256"))))
+      (if (not (sh/file-p src-path))
+        (cons 'err (cat "rt-build-daemon: source file not found: " src-path))
+        (let ((src-hash (compute-rt-src-hash src-dir asan-p)))
+          (if (and (sh/file-p out-path)
+                   (sh/exec-p out-path)
+                   (sh/file-p sidecar-path)
+                   (equal (s/trim (read-file sidecar-path)) src-hash))
+            (cons 'ok out-path)
+            (let ((ccs (find-c-compilers asan-p)))
+              (if (null ccs)
+                (cons 'err "rt-build-daemon: no C11 compiler found")
+                (let* ((_mk (if is-repo (sh/mkdir-p bdir) nil))
+                       (res (try-compile-daemon ccs src-path out-path asan-p "no compiler succeeded")))
+                  (if (eq (car res) 'ok)
+                    (let ((_wr (write-file sidecar-path (cat src-hash "\n"))))
+                      res)
+                    res))))))))))

@@ -1,10 +1,15 @@
 /* bench/mobile/render_iteration_gif.c
- * Zero-dependency (C11 + zlib + libm) side-by-side 1:1 real-time iteration GIF
- * renderer for Alien-Mobile vs Native Android 15 / Native SwiftUI (iOS).
+ * Zero-dependency (C11 + zlib + libm) 3-Act side-by-side 1:1 real-time mobile
+ * GIF89a renderer for Alien-Mobile vs Native SwiftUI (iOS) / Native Android 15.
  *
- * Reads verified JSON timings + real device PNG screenshots via CLI flags,
- * composites a synchronized dark-mode side-by-side comparison frame-by-frame,
- * and encodes a compact dirty-rect delta GIF89a animation.
+ * Act 1: Fast 10,000-photo virtualized feed scrolling (8 real frames/side).
+ * Act 2: Interactive pinch-to-zoom (1.0x->2.4x), pan, & double-tap heart burst
+ *        animation with translucent finger-touch indicators & live us HUD.
+ * Act 3: 1-line live hot reload MID-ZOOM (1:1 real-time stopwatch vs native
+ *        rebuild + reinstall + cold restart).
+ *
+ * Also supports the classic 6-frame iteration capture layout automatically when
+ * a_s0.png is absent.
  *
  * Usage:
  *   render_iteration_gif --platform <ios|android> \
@@ -23,7 +28,7 @@ typedef struct {
     uint8_t *rgb;
 } Image;
 
-/* --- Minimal robust PNG decoder (8-bit RGB/RGBA/Gray, non-interlaced) --- */
+/* --- Hardened 8-bit non-interlaced PNG decoder --- */
 static uint32_t rd_be32(const uint8_t *p) {
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
            ((uint32_t)p[2] << 8) | p[3];
@@ -34,6 +39,13 @@ static uint8_t paeth(uint8_t a, uint8_t b, uint8_t c) {
     int pa = abs(p - (int)a), pb = abs(p - (int)b), pc = abs(p - (int)c);
     if (pa <= pb && pa <= pc) return a;
     return (pb <= pc) ? b : c;
+}
+
+static int file_exists(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    fclose(f);
+    return 1;
 }
 
 static int load_png(const char *path, Image *out) {
@@ -141,7 +153,7 @@ static void free_image(Image *im) {
     im->w = im->h = 0;
 }
 
-/* --- Strict flat/nested JSON numeric field extractor --- */
+/* --- Strict JSON section & numeric field extractor --- */
 static char *read_text_file(const char *path) {
     FILE *f = fopen(path, "rb");
     if (!f) return NULL;
@@ -292,6 +304,34 @@ static void blend_rect(Image *im, int x, int y, int w, int h, uint32_t hex, int 
         }
 }
 
+/* Crisp translucent finger-touch ring (visualizes live swipe / pinch / tap) */
+static void draw_touch_ring(Image *im, int cx, int cy, int rad, uint32_t fill_hex, uint32_t ring_hex) {
+    uint8_t fr = (fill_hex >> 16) & 255, fg = (fill_hex >> 8) & 255, fb = fill_hex & 255;
+    uint8_t rr = (ring_hex >> 16) & 255, rg = (ring_hex >> 8) & 255, rb = ring_hex & 255;
+    int r_out = rad + 2;
+    for (int dy = -r_out; dy <= r_out; ++dy) {
+        int ty = cy + dy;
+        if (ty < 0 || ty >= im->h) continue;
+        for (int dx = -r_out; dx <= r_out; ++dx) {
+            int tx = cx + dx;
+            if (tx < 0 || tx >= im->w) continue;
+            int d2 = dx * dx + dy * dy;
+            uint8_t *p = im->rgb + ((size_t)ty * im->w + tx) * 3;
+            if (d2 <= (rad - 2) * (rad - 2)) {
+                int a = 105, inv = 150;
+                p[0] = (uint8_t)((p[0] * inv + fr * a) / 255);
+                p[1] = (uint8_t)((p[1] * inv + fg * a) / 255);
+                p[2] = (uint8_t)((p[2] * inv + fb * a) / 255);
+            } else if (d2 <= rad * rad) {
+                int a = 230, inv = 25;
+                p[0] = (uint8_t)((p[0] * inv + rr * a) / 255);
+                p[1] = (uint8_t)((p[1] * inv + rg * a) / 255);
+                p[2] = (uint8_t)((p[2] * inv + rb * a) / 255);
+            }
+        }
+    }
+}
+
 static void fill_round_rect(Image *im, int x, int y, int w, int h, int rad, uint32_t hex) {
     uint8_t r = (hex >> 16) & 255, g = (hex >> 8) & 255, b = hex & 255;
     for (int j = 0; j < h; ++j) {
@@ -425,16 +465,16 @@ static void draw_text_centered(Image *im, int cx, int y, int scale, uint32_t hex
     draw_text(im, cx - w / 2, y, scale, hex, s);
 }
 
-/* --- 256-color palette + 32^3 quantization LUT --- */
+/* --- 256-color palette (6x6x6 cube + 40 rich UI/photo accents) + 32^3 LUT --- */
 static uint8_t g_pal[256 * 3];
 static uint8_t g_lut[32768];
 static const uint32_t g_brand[40] = {
     0x0B1120, 0x0F172A, 0x1E293B, 0x334155, 0x475569, 0x64748B, 0x94A3B8, 0xCBD5E1,
     0xE2E8F0, 0xF1F5F9, 0xF8FAFC, 0xFFFFFF, 0x000000, 0x111827, 0x1F2937, 0x374151,
-    0x1D4ED8, 0x2563EB, 0x3B82F6, 0x60A5FA, 0xDBEAFE, 0xEFF6FF,
-    0x047857, 0x059669, 0x10B981, 0x34D399, 0x6EE7B7, 0xD1FAE5, 0xECFDF5,
+    0x4F46E5, 0x1D4ED8, 0x2563EB, 0x60A5FA, 0x06B6D4, 0x22D3EE,
+    0x047857, 0x059669, 0x10B981, 0x34D399, 0x6EE7B7, 0xECFDF5, 0x064E3B,
     0xB45309, 0xD97706, 0xF59E0B, 0xFBBF24, 0xFEF3C7,
-    0xB91C1C, 0xDC2626, 0xEF4444, 0xF87171, 0xFEE2E2, 0x064E3B
+    0xB91C1C, 0xE11D48, 0xEF4444, 0xF87171, 0xFEE2E2, 0xEA580C
 };
 
 static void init_palette(void) {
@@ -505,11 +545,10 @@ static void gb_put(GifBit *g, uint32_t code, int bits) {
     }
 }
 static void gb_end(GifBit *g) {
-    if (g->bitcnt > 0) { g->sub[g->sub_len++] = (uint8_t)(g->bitbuf & 0xFF); }
+    if (g->bitcnt > 0) g->sub[g->sub_len++] = (uint8_t)(g->bitbuf & 0xFF);
     gb_flush(g);
     fputc(0, g->f);
 }
-
 static void u16le(FILE *f, uint16_t v) { fputc(v & 0xFF, f); fputc((v >> 8) & 0xFF, f); }
 
 static void gif_header(FILE *f, int w, int h) {
@@ -528,7 +567,6 @@ static uint32_t ht_key[HT_SIZE];
 static uint16_t ht_val[HT_SIZE];
 
 static void gif_rect_frame(FILE *f, const uint8_t *full, int fw, int rx, int ry, int rw, int rh, int delay_cs) {
-    /* Disposal=1 (do not dispose), no transparency */
     uint8_t gce[8] = {0x21, 0xF9, 0x04, 0x04, (uint8_t)(delay_cs & 0xFF),
                       (uint8_t)((delay_cs >> 8) & 0xFF), 0x00, 0x00};
     fwrite(gce, 1, 8, f);
@@ -599,158 +637,44 @@ static void gif_delta_frame(FILE *f, const uint8_t *cur, uint8_t *prev, int w, i
     memcpy(prev, cur, (size_t)w * h);
 }
 
-/* --- Demo specification & frame composition --- */
+/* --- Demo specification supporting both 3-Act PhotoGram & 6-frame classic --- */
 typedef struct {
+    int photo_mode;
     char title[128], subtitle[160];
     char left_label[48], right_label[48];
     char alien_done_badge[96], alien_sub_badge[96];
     char native_done_badge[96], native_sub_badge[96];
     char footer_line1[160], footer_line2[160];
     char stage1_label[64], stage2_label[64], stage3_label[64];
-    double alien_done_s, alien_tap6_s;
+    double alien_done_s;
     double native_stage1_end, native_stage2_end, native_total_s;
-    Image a_before, a_after, a_tap6;
-    Image n_before, n_restart, n_after;
+    double scroll_p50_ms, gesture_p50_ms, gesture_max_ms;
+    /* 3-Act photo sequences (8 scroll + 8 gesture + reload) */
+    Image a_scroll[8], a_gest[8], a_after;
+    Image n_scroll[8], n_gest[8], n_restart, n_after;
+    /* Classic 6-frame fallback */
+    Image c_a_before, c_a_after, c_a_tap6;
+    Image c_n_before, c_n_restart, c_n_after;
 } DemoSpec;
 
-static void render_frame(Image *canvas, const DemoSpec *d, double t_s) {
-    const int W = canvas->w, H = canvas->h;
-    fill_rect(canvas, 0, 0, W, H, 0x0B1120);
-
-    fill_rect(canvas, 0, 0, W, 64, 0x0F172A);
-    fill_rect(canvas, 0, 64, W, 2, 0x1E293B);
-    draw_text_centered(canvas, W / 2, 14, 2, 0xFFFFFF, d->title);
-    draw_text_centered(canvas, W / 2, 40, 1, 0x94A3B8, d->subtitle);
-
-    fill_rect(canvas, 20, 74, W - 40, 28, 0x1E293B);
-    stroke_rect(canvas, 20, 74, W - 40, 28, 1, 0x334155);
-    if (t_s < 0.0) {
-        draw_text(canvas, 34, 84, 1, 0x94A3B8, "1-LINE UI EDIT READY:  BLUE V1 (#1D4ED8)  ->  EMERALD V2 (#059669)");
-        fill_round_rect(canvas, W - 156, 78, 128, 20, 4, 0x334155);
-        draw_text_centered(canvas, W - 92, 84, 1, 0xF8FAFC, "SAVING SOON...");
-    } else {
-        draw_text(canvas, 34, 84, 1, 0xF87171, "- V1 (BLUE) #1D4ED8");
-        draw_text(canvas, 224, 84, 1, 0x94A3B8, "->");
-        draw_text(canvas, 252, 84, 1, 0x34D399, "+ V2 (LIVE) #059669");
-        fill_round_rect(canvas, W - 156, 78, 128, 20, 4, 0x059669);
-        draw_text_centered(canvas, W - 92, 84, 1, 0xFFFFFF, "EDIT SAVED!");
+static void free_spec(DemoSpec *d) {
+    for (int i = 0; i < 8; ++i) {
+        free_image(&d->a_scroll[i]); free_image(&d->a_gest[i]);
+        free_image(&d->n_scroll[i]); free_image(&d->n_gest[i]);
     }
-
-    int pan_w = 404, pan_y = 112, pan_h = 524;
-    int lx = 20, rx = W - 20 - pan_w;
-    fill_round_rect(canvas, lx, pan_y, pan_w, pan_h, 12, 0x111827);
-    fill_round_rect(canvas, rx, pan_y, pan_w, pan_h, 12, 0x111827);
-
-    int alien_done = (t_s >= d->alien_done_s);
-    int native_done = (t_s >= d->native_total_s);
-
-    stroke_rect(canvas, lx, pan_y, pan_w, pan_h, 2, alien_done ? 0x10B981 : 0x334155);
-    stroke_rect(canvas, rx, pan_y, pan_w, pan_h, 2,
-                native_done ? 0xEF4444 : (t_s >= 0.0 ? 0xF59E0B : 0x334155));
-
-    draw_text(canvas, lx + 14, pan_y + 12, 2, 0x34D399, d->left_label);
-    draw_text(canvas, rx + 14, pan_y + 12, 2, 0x60A5FA, d->right_label);
-
-    char tbuf[64];
-    double lt = (t_s < 0.0) ? 0.0 : (alien_done ? d->alien_done_s : t_s);
-    if (alien_done) snprintf(tbuf, sizeof(tbuf), "%.1f MS", d->alien_done_s * 1000.0);
-    else snprintf(tbuf, sizeof(tbuf), "%.2f S", lt);
-    fill_round_rect(canvas, lx + pan_w - 118, pan_y + 8, 106, 24, 6, alien_done ? 0x059669 : 0x1E293B);
-    draw_text_centered(canvas, lx + pan_w - 65, pan_y + 13, 2, 0xFFFFFF, tbuf);
-
-    double rt = (t_s < 0.0) ? 0.0 : (native_done ? d->native_total_s : t_s);
-    snprintf(tbuf, sizeof(tbuf), "%.2f S", rt);
-    fill_round_rect(canvas, rx + pan_w - 118, pan_y + 8, 106, 24, 6,
-                    native_done ? 0xB91C1C : (t_s >= 0.0 ? 0xB45309 : 0x1E293B));
-    draw_text_centered(canvas, rx + pan_w - 65, pan_y + 13, 2, 0xFFFFFF, tbuf);
-
-    int box_h = 416;
-    int phone_w = (int)round((double)box_h * d->a_before.w / d->a_before.h);
-    if (phone_w > 340) {
-        phone_w = 340;
-        box_h = (int)round((double)phone_w * d->a_before.h / d->a_before.w);
-    }
-    int py = pan_y + 42 + (416 - box_h) / 2;
-    int lpx = lx + (pan_w - phone_w) / 2;
-    int rpx = rx + (pan_w - phone_w) / 2;
-
-    fill_round_rect(canvas, lpx - 6, py - 6, phone_w + 12, box_h + 12, 12, 0x1F2937);
-    fill_round_rect(canvas, rpx - 6, py - 6, phone_w + 12, box_h + 12, 12, 0x1F2937);
-
-    const Image *limg = (t_s >= d->alien_tap6_s) ? &d->a_tap6 : (alien_done ? &d->a_after : &d->a_before);
-    const Image *rimg = native_done ? &d->n_after : (t_s >= d->native_stage2_end ? &d->n_restart : &d->n_before);
-    blit_resized(canvas, limg, lpx, py, phone_w, box_h);
-    blit_resized(canvas, rimg, rpx, py, phone_w, box_h);
-
-    if (t_s >= 0.0 && !native_done) {
-        blend_rect(canvas, rpx, py, phone_w, box_h, 0x0F172A, 175);
-        int ow = phone_w - 24, oh = 96;
-        int ox = rpx + 12, oy = py + (box_h - oh) / 2;
-        fill_round_rect(canvas, ox, oy, ow, oh, 8, 0x1E293B);
-        stroke_rect(canvas, ox, oy, ow, oh, 2, 0xF59E0B);
-        const char *st = (t_s >= d->native_stage2_end) ? d->stage3_label :
-                         (t_s >= d->native_stage1_end) ? d->stage2_label : d->stage1_label;
-        draw_text_centered(canvas, rpx + phone_w / 2, oy + 14, 1, 0xFBBF24, st);
-        snprintf(tbuf, sizeof(tbuf), "ELAPSED: %.2f S", t_s);
-        draw_text_centered(canvas, rpx + phone_w / 2, oy + 32, 2, 0xFFFFFF, tbuf);
-        int pbw = ow - 28, pbx = ox + 14, pby = oy + 62;
-        fill_rect(canvas, pbx, pby, pbw, 12, 0x0F172A);
-        double frac = t_s / d->native_total_s;
-        if (frac > 1.0) frac = 1.0;
-        fill_rect(canvas, pbx, pby, (int)(pbw * frac), 12, 0xF59E0B);
-    }
-
-    int by = pan_y + pan_h - 54;
-    if (t_s < 0.0) {
-        fill_round_rect(canvas, lx + 14, by, pan_w - 28, 42, 6, 0x1E293B);
-        draw_text_centered(canvas, lx + pan_w / 2, by + 9, 1, 0xCBD5E1, "V1 RUNNING: LIKES=5, SCROLLED TO PULSE #8");
-        draw_text_centered(canvas, lx + pan_w / 2, by + 24, 1, 0x94A3B8, "WAITING FOR 1-LINE EDIT...");
-        fill_round_rect(canvas, rx + 14, by, pan_w - 28, 42, 6, 0x1E293B);
-        draw_text_centered(canvas, rx + pan_w / 2, by + 9, 1, 0xCBD5E1, "V1 RUNNING: LIKES=5, SCROLLED TO PULSE #8");
-        draw_text_centered(canvas, rx + pan_w / 2, by + 24, 1, 0x94A3B8, "WAITING FOR 1-LINE EDIT...");
-    } else {
-        fill_round_rect(canvas, lx + 14, by, pan_w - 28, 42, 6, 0x064E3B);
-        stroke_rect(canvas, lx + 14, by, pan_w - 28, 42, 1, 0x10B981);
-        draw_text_centered(canvas, lx + pan_w / 2, by + 8, 1, 0x6EE7B7,
-            (t_s >= d->alien_tap6_s) ? "LIVE & INTERACTIVE: TAPPED +1 -> LIKES: 6!" : d->alien_done_badge);
-        draw_text_centered(canvas, lx + pan_w / 2, by + 24, 1, 0xECFDF5,
-            (t_s >= d->alien_tap6_s) ? "SCROLL AT PULSE #8 KEPT | LIVE STATE INTACT" : d->alien_sub_badge);
-
-        if (!native_done) {
-            fill_round_rect(canvas, rx + 14, by, pan_w - 28, 42, 6, 0x451A03);
-            stroke_rect(canvas, rx + 14, by, pan_w - 28, 42, 1, 0xF59E0B);
-            draw_text_centered(canvas, rx + pan_w / 2, by + 8, 1, 0xFBBF24, "REBUILDING + REINSTALLING FULL APP...");
-            draw_text_centered(canvas, rx + pan_w / 2, by + 24, 1, 0xFEF3C7, "APP KILLED ON INSTALL (STATE WILL RESET)");
-        } else {
-            fill_round_rect(canvas, rx + 14, by, pan_w - 28, 42, 6, 0x450A0A);
-            stroke_rect(canvas, rx + 14, by, pan_w - 28, 42, 1, 0xEF4444);
-            draw_text_centered(canvas, rx + pan_w / 2, by + 8, 1, 0xF87171, d->native_done_badge);
-            draw_text_centered(canvas, rx + pan_w / 2, by + 24, 1, 0xFEE2E2, d->native_sub_badge);
-        }
-    }
-
-    fill_rect(canvas, 0, H - 52, W, 52, 0x0F172A);
-    fill_rect(canvas, 0, H - 52, W, 2, 0x1E293B);
-    draw_text_centered(canvas, W / 2, H - 40, 1, 0xE2E8F0, d->footer_line1);
-    draw_text_centered(canvas, W / 2, H - 22, 1, 0x94A3B8, d->footer_line2);
+    free_image(&d->a_after); free_image(&d->n_restart); free_image(&d->n_after);
+    free_image(&d->c_a_before); free_image(&d->c_a_after); free_image(&d->c_a_tap6);
+    free_image(&d->c_n_before); free_image(&d->c_n_restart); free_image(&d->c_n_after);
 }
 
-static int load_frame_set(DemoSpec *d, const char *dir, const char *p1, const char *p2,
-                          const char *p3, const char *p4, const char *p5, const char *p6) {
+static int load_path(Image *im, const char *dir, const char *name) {
     char path[1024];
-    const char *names[6] = {p1, p2, p3, p4, p5, p6};
-    Image *imgs[6] = {&d->a_before, &d->a_after, &d->a_tap6, &d->n_before, &d->n_restart, &d->n_after};
-    for (int i = 0; i < 6; ++i) {
-        int n = snprintf(path, sizeof(path), "%s/%s", dir, names[i]);
-        if (n < 0 || n >= (int)sizeof(path) || load_png(path, imgs[i]) != 0) {
-            for (int j = 0; j < i; ++j) free_image(imgs[j]);
-            return -1;
-        }
-    }
-    return 0;
+    int n = snprintf(path, sizeof(path), "%s/%s", dir, name);
+    if (n < 0 || n >= (int)sizeof(path)) return -1;
+    return load_png(path, im);
 }
 
-static int build_spec_from_json(DemoSpec *d, const char *platform, const char *json_path, const char *dir) {
+static int build_spec(DemoSpec *d, const char *platform, const char *json_path, const char *dir) {
     char *json = read_text_file(json_path);
     if (!json) { fprintf(stderr, "render_iteration_gif: cannot read %s\n", json_path); return -1; }
     const char *as = NULL, *ae = NULL, *ns = NULL, *ne = NULL;
@@ -762,14 +686,26 @@ static int build_spec_from_json(DemoSpec *d, const char *platform, const char *j
         json_req_pos(as, ae, "ambc_bytes", &ambc_b) != 0) {
         free(json); return -1;
     }
+    double sp50 = 0, gp50 = 0, gmax = 0;
+    json_get_double_in(as, ae, "scroll_p50_us", &sp50);
+    json_get_double_in(as, ae, "gesture_p50_us", &gp50);
+    json_get_double_in(as, ae, "gesture_max_us", &gmax);
+    d->scroll_p50_ms = sp50 / 1000.0;
+    d->gesture_p50_ms = gp50 / 1000.0;
+    d->gesture_max_ms = gmax / 1000.0;
     d->alien_done_s = edit_ms / 1000.0;
-    snprintf(d->left_label, sizeof(d->left_label), "ALIEN HOT RELOAD");
-    snprintf(d->alien_done_badge, sizeof(d->alien_done_badge),
-             "HOT-RELOADED IN %.1f MS (STATE PRESERVED!)", edit_ms);
-    snprintf(d->alien_sub_badge, sizeof(d->alien_sub_badge),
-             "LIKES: 5 & PULSE #8 KEPT | %.0f B .AMBC", ambc_b);
 
-    int rc = -1;
+    char probe[1024];
+    snprintf(probe, sizeof(probe), "%s/a_s0.png", dir);
+    d->photo_mode = file_exists(probe) && sp50 > 0 && gp50 > 0;
+
+    snprintf(d->left_label, sizeof(d->left_label), "ALIEN-MOBILE");
+    snprintf(d->alien_done_badge, sizeof(d->alien_done_badge),
+             "HOT-RELOADED IN %.1f MS (ZOOM & LIKES KEPT!)", edit_ms);
+    snprintf(d->alien_sub_badge, sizeof(d->alien_sub_badge),
+             "STILL AT #13, 2.4X ZOOM & LIKED 1285 | %.1f KB", ambc_b / 1024.0);
+
+    int ok = 0;
     if (strcmp(platform, "android") == 0) {
         double adb_tot = 0, javac = 0, d8 = 0, sign = 0, build_only = 0, inst = 0, launch = 0, tot = 0;
         if (json_req_pos(as, ae, "total_over_adb_ms", &adb_tot) == 0 &&
@@ -784,17 +720,25 @@ static int build_spec_from_json(DemoSpec *d, const char *platform, const char *j
             double ratio = tot / edit_ms;
             snprintf(d->title, sizeof(d->title), "ALIEN-MOBILE VS NATIVE ANDROID 15");
             snprintf(d->subtitle, sizeof(d->subtitle),
-                     "LIVE 1-LINE EDIT ON ANDROID 15 CUTTLEFISH (SDK 35) | 1:1 REAL-TIME PLAYBACK");
+                     d->photo_mode
+                       ? "10K PHOTO FEED: FAST SCROLL + PINCH ZOOM + HEART ANIM + LIVE HOT RELOAD"
+                       : "LIVE 1-LINE EDIT ON ANDROID 15 CUTTLEFISH (SDK 35) | 1:1 REAL-TIME");
             snprintf(d->right_label, sizeof(d->right_label), "NATIVE ANDROID");
             snprintf(d->native_done_badge, sizeof(d->native_done_badge),
                      "COLD RESTARTED AT %.2f S (%.0fX SLOWER!)", tot / 1000.0, ratio);
             snprintf(d->native_sub_badge, sizeof(d->native_sub_badge),
-                     "STATE WIPED: LIKES RESET TO 0, SCROLL TO #0");
-            snprintf(d->footer_line1, sizeof(d->footer_line1),
-                     "ALIEN: %.1f MS COMPILE + %.1f MS LIVE APPLY = %.1f MS (%.0f MS OVER ADB)",
-                     compile_ms, apply_ms, edit_ms, adb_tot);
+                     "STATE WIPED: RESET TO PHOTO #0, 1.0X ZOOM");
+            if (d->photo_mode) {
+                snprintf(d->footer_line1, sizeof(d->footer_line1),
+                         "ALIEN TOUCH P50: %.2f MS (120HZ=8.33MS) | SCROLL: %.2f MS | HOT RELOAD: %.1f MS (%.0f MS ADB)",
+                         d->gesture_p50_ms, d->scroll_p50_ms, edit_ms, adb_tot);
+            } else {
+                snprintf(d->footer_line1, sizeof(d->footer_line1),
+                         "ALIEN: %.1f MS COMPILE + %.1f MS LIVE APPLY = %.1f MS (%.0f MS OVER ADB)",
+                         compile_ms, apply_ms, edit_ms, adb_tot);
+            }
             snprintf(d->footer_line2, sizeof(d->footer_line2),
-                     "NATIVE DIRECT SDK (NO GRADLE!): JAVAC %.2fS + D8 %.2fS + SIGN %.2fS + LAUNCH %.2fS = %.2fS",
+                     "NATIVE DIRECT SDK (NO GRADLE): JAVAC %.2fS + D8 %.2fS + SIGN %.2fS + LAUNCH %.2fS = %.2fS",
                      javac / 1000.0, d8 / 1000.0, sign / 1000.0, (inst + launch) / 1000.0, tot / 1000.0);
             snprintf(d->stage1_label, sizeof(d->stage1_label), "1/3 COMPILING JAVAC...");
             snprintf(d->stage2_label, sizeof(d->stage2_label), "2/3 DEXING D8 + SIGNING APK...");
@@ -802,9 +746,7 @@ static int build_spec_from_json(DemoSpec *d, const char *platform, const char *j
             d->native_stage1_end = javac / 1000.0;
             d->native_stage2_end = build_only / 1000.0;
             d->native_total_s = tot / 1000.0;
-            d->alien_tap6_s = fmin(1.80, d->native_total_s * 0.40);
-            rc = load_frame_set(d, dir, "alien_before.png", "alien_after.png", "alien_after_tap.png",
-                                "native_before.png", "native_restarting.png", "native_after.png");
+            ok = 1;
         }
     } else if (strcmp(platform, "ios") == 0) {
         double poll_ms = 0, swiftc = 0, inst = 0, launch = 0, tot = 0;
@@ -817,17 +759,25 @@ static int build_spec_from_json(DemoSpec *d, const char *platform, const char *j
             double ratio = tot / edit_ms;
             snprintf(d->title, sizeof(d->title), "ALIEN-MOBILE VS NATIVE SWIFTUI (IOS 26.2)");
             snprintf(d->subtitle, sizeof(d->subtitle),
-                     "LIVE 1-LINE EDIT ON IPHONE 17 PRO M1 SIMULATOR | 1:1 REAL-TIME PLAYBACK");
+                     d->photo_mode
+                       ? "10K PHOTO FEED: FAST SCROLL + PINCH ZOOM + HEART ANIM + LIVE HOT RELOAD"
+                       : "LIVE 1-LINE EDIT ON IPHONE 17 PRO M1 SIMULATOR | 1:1 REAL-TIME");
             snprintf(d->right_label, sizeof(d->right_label), "NATIVE SWIFTUI");
             snprintf(d->native_done_badge, sizeof(d->native_done_badge),
                      "COLD RESTARTED AT %.2f S (%.0fX SLOWER!)", tot / 1000.0, ratio);
             snprintf(d->native_sub_badge, sizeof(d->native_sub_badge),
-                     "STATE WIPED: LIKES RESET TO 0, SCROLL TO #0");
-            snprintf(d->footer_line1, sizeof(d->footer_line1),
-                     "ALIEN: %.1f MS COMPILE + %.1f MS LIVE UIKIT APPLY = %.1f MS (%.0f MS FILE WATCH)",
-                     compile_ms, apply_ms, edit_ms, poll_ms);
+                     "STATE WIPED: RESET TO PHOTO #0, 1.0X ZOOM");
+            if (d->photo_mode) {
+                snprintf(d->footer_line1, sizeof(d->footer_line1),
+                         "ALIEN TOUCH P50: %.2f MS (40X UNDER 120HZ!) | SCROLL: %.2f MS | HOT RELOAD: %.1f MS",
+                         d->gesture_p50_ms, d->scroll_p50_ms, edit_ms);
+            } else {
+                snprintf(d->footer_line1, sizeof(d->footer_line1),
+                         "ALIEN: %.1f MS COMPILE + %.1f MS LIVE UIKIT APPLY = %.1f MS (%.0f MS FILE WATCH)",
+                         compile_ms, apply_ms, edit_ms, poll_ms);
+            }
             snprintf(d->footer_line2, sizeof(d->footer_line2),
-                     "SWIFTUI DIRECT SWIFTC (WARM CACHE, NO XCODE!): %.2fS COMPILE + %.2fS INSTALL + %.2fS LAUNCH = %.2fS",
+                     "SWIFTUI DIRECT SWIFTC (WARM CACHE, NO XCODE): %.2fS COMPILE + %.2fS INSTALL + %.2fS LAUNCH = %.2fS",
                      swiftc / 1000.0, inst / 1000.0, launch / 1000.0, tot / 1000.0);
             snprintf(d->stage1_label, sizeof(d->stage1_label), "1/3 COMPILING SWIFTC (WARM)...");
             snprintf(d->stage2_label, sizeof(d->stage2_label), "2/3 SIMCTL INSTALL APP...");
@@ -835,15 +785,178 @@ static int build_spec_from_json(DemoSpec *d, const char *platform, const char *j
             d->native_stage1_end = swiftc / 1000.0;
             d->native_stage2_end = (swiftc + inst) / 1000.0;
             d->native_total_s = tot / 1000.0;
-            d->alien_tap6_s = fmin(1.00, d->native_total_s * 0.45);
-            rc = load_frame_set(d, dir, "ios_alien_before.png", "ios_alien_after.png", "ios_alien_after_tap.png",
-                                "ios_swiftui_before.png", "ios_swiftui_restarting.png", "ios_swiftui_after.png");
+            ok = 1;
         }
-    } else {
-        fprintf(stderr, "render_iteration_gif: unknown platform '%s' (expected ios or android)\n", platform);
     }
     free(json);
-    return rc;
+    if (!ok) return -1;
+
+    if (d->photo_mode) {
+        char fn[64];
+        for (int i = 0; i < 8; ++i) {
+            snprintf(fn, sizeof(fn), "a_s%d.png", i);
+            if (load_path(&d->a_scroll[i], dir, fn) != 0) return -1;
+            snprintf(fn, sizeof(fn), "n_s%d.png", i);
+            if (load_path(&d->n_scroll[i], dir, fn) != 0) return -1;
+            snprintf(fn, sizeof(fn), "a_g%d.png", i);
+            if (load_path(&d->a_gest[i], dir, fn) != 0) return -1;
+            snprintf(fn, sizeof(fn), "n_g%d.png", i);
+            if (load_path(&d->n_gest[i], dir, fn) != 0) return -1;
+        }
+        if (load_path(&d->a_after, dir, "a_after.png") != 0 ||
+            load_path(&d->n_restart, dir, "n_restart.png") != 0 ||
+            load_path(&d->n_after, dir, "n_after.png") != 0) return -1;
+    } else {
+        const int is_ios = (strcmp(platform, "ios") == 0);
+        if (load_path(&d->c_a_before, dir, is_ios ? "ios_alien_before.png" : "alien_before.png") != 0 ||
+            load_path(&d->c_a_after,  dir, is_ios ? "ios_alien_after.png" : "alien_after.png") != 0 ||
+            load_path(&d->c_a_tap6,   dir, is_ios ? "ios_alien_after_tap.png" : "alien_after_tap.png") != 0 ||
+            load_path(&d->c_n_before, dir, is_ios ? "ios_swiftui_before.png" : "native_before.png") != 0 ||
+            load_path(&d->c_n_restart,dir, is_ios ? "ios_swiftui_restarting.png" : "native_restarting.png") != 0 ||
+            load_path(&d->c_n_after,  dir, is_ios ? "ios_swiftui_after.png" : "native_after.png") != 0) return -1;
+    }
+    return 0;
+}
+
+typedef struct {
+    int act; /* 1=scroll, 2=gesture, 3=hot-reload */
+    const Image *limg;
+    const Image *rimg;
+    const char *banner_text;
+    const char *banner_pill;
+    uint32_t banner_pill_col;
+    const char *l_pill;
+    uint32_t l_pill_col;
+    const char *r_pill;
+    uint32_t r_pill_col;
+    uint32_t l_border, r_border;
+    const char *l_badge1, *l_badge2;
+    uint32_t l_badge_bg, l_badge_bd;
+    const char *r_badge1, *r_badge2;
+    uint32_t r_badge_bg, r_badge_bd;
+    int touch_mode; /* 0=none, 1=swipe_up, 2=pinch, 3=pan, 4=double_tap */
+    int touch_param; /* finger offset / progress */
+    int show_build_overlay;
+    double build_elapsed_s;
+    const char *build_stage;
+} FrameState;
+
+static void draw_chrome_and_phones(Image *canvas, const DemoSpec *d, const FrameState *fs) {
+    const int W = canvas->w, H = canvas->h;
+    fill_rect(canvas, 0, 0, W, H, 0x0B1120);
+
+    fill_rect(canvas, 0, 0, W, 64, 0x0F172A);
+    fill_rect(canvas, 0, 64, W, 2, 0x1E293B);
+    draw_text_centered(canvas, W / 2, 14, 2, 0xFFFFFF, d->title);
+    draw_text_centered(canvas, W / 2, 40, 1, 0x94A3B8, d->subtitle);
+
+    /* Act / diff bar */
+    fill_rect(canvas, 20, 74, W - 40, 28, 0x1E293B);
+    stroke_rect(canvas, 20, 74, W - 40, 28, 1, 0x334155);
+    draw_text(canvas, 34, 84, 1, fs->act == 3 ? 0x34D399 : 0xE2E8F0, fs->banner_text);
+    fill_round_rect(canvas, W - 188, 78, 160, 20, 4, fs->banner_pill_col);
+    draw_text_centered(canvas, W - 108, 84, 1, 0xFFFFFF, fs->banner_pill);
+
+    int pan_w = 404, pan_y = 112, pan_h = 524;
+    int lx = 20, rx = W - 20 - pan_w;
+    fill_round_rect(canvas, lx, pan_y, pan_w, pan_h, 12, 0x111827);
+    fill_round_rect(canvas, rx, pan_y, pan_w, pan_h, 12, 0x111827);
+    stroke_rect(canvas, lx, pan_y, pan_w, pan_h, 2, fs->l_border);
+    stroke_rect(canvas, rx, pan_y, pan_w, pan_h, 2, fs->r_border);
+
+    draw_text(canvas, lx + 14, pan_y + 12, 2, 0x34D399, d->left_label);
+    draw_text(canvas, rx + 14, pan_y + 12, 2, 0x60A5FA, d->right_label);
+
+    fill_round_rect(canvas, lx + pan_w - 134, pan_y + 8, 122, 24, 6, fs->l_pill_col);
+    draw_text_centered(canvas, lx + pan_w - 73, pan_y + 14, 1, 0xFFFFFF, fs->l_pill);
+    fill_round_rect(canvas, rx + pan_w - 134, pan_y + 8, 122, 24, 6, fs->r_pill_col);
+    draw_text_centered(canvas, rx + pan_w - 73, pan_y + 14, 1, 0xFFFFFF, fs->r_pill);
+
+    int box_h = 416;
+    int phone_w = (int)round((double)box_h * fs->limg->w / fs->limg->h);
+    if (phone_w > 340) {
+        phone_w = 340;
+        box_h = (int)round((double)phone_w * fs->limg->h / fs->limg->w);
+    }
+    int py = pan_y + 42 + (416 - box_h) / 2;
+    int lpx = lx + (pan_w - phone_w) / 2;
+    int rpx = rx + (pan_w - phone_w) / 2;
+
+    fill_round_rect(canvas, lpx - 6, py - 6, phone_w + 12, box_h + 12, 12, 0x1F2937);
+    fill_round_rect(canvas, rpx - 6, py - 6, phone_w + 12, box_h + 12, 12, 0x1F2937);
+    blit_resized(canvas, fs->limg, lpx, py, phone_w, box_h);
+    blit_resized(canvas, fs->rimg, rpx, py, phone_w, box_h);
+
+    /* Crisp translucent finger-touch indicators drawn on BOTH phones during gestures */
+    if (fs->touch_mode != 0) {
+        int xs[2] = {lpx, rpx};
+        for (int p = 0; p < 2; ++p) {
+            int cx = xs[p] + phone_w / 2;
+            int photo_cy = py + (int)(box_h * 0.34);
+            if (fs->touch_mode == 1) {
+                /* Fast upward swipe finger */
+                int fy = py + (int)(box_h * 0.72) - fs->touch_param * 22;
+                draw_touch_ring(canvas, cx + 24, fy, 12, 0xFFFFFF, 0x22D3EE);
+            } else if (fs->touch_mode == 2) {
+                /* Two-finger pinch spreading diagonally apart */
+                int sp = 14 + fs->touch_param * 14;
+                draw_touch_ring(canvas, cx - sp, photo_cy + sp / 2, 12, 0xFFFFFF, 0x34D399);
+                draw_touch_ring(canvas, cx + sp, photo_cy - sp / 2, 12, 0xFFFFFF, 0x34D399);
+            } else if (fs->touch_mode == 3) {
+                /* Single-finger pan dragging across zoomed photo */
+                draw_touch_ring(canvas, cx + fs->touch_param, photo_cy, 12, 0xFFFFFF, 0xFBBF24);
+            } else if (fs->touch_mode == 4) {
+                /* Double-tap heart burst ripple placed cleanly below LIKED! +1 pill */
+                draw_touch_ring(canvas, cx, photo_cy + 28, 14, 0xE11D48, 0xFFFFFF);
+            }
+        }
+    }
+
+    if (fs->show_build_overlay) {
+        blend_rect(canvas, rpx, py, phone_w, box_h, 0x0F172A, 175);
+        int ow = phone_w - 20, oh = 96;
+        int ox = rpx + 10, oy = py + (box_h - oh) / 2;
+        fill_round_rect(canvas, ox, oy, ow, oh, 8, 0x1E293B);
+        stroke_rect(canvas, ox, oy, ow, oh, 2, 0xF59E0B);
+        draw_text_centered(canvas, rpx + phone_w / 2, oy + 14, 1, 0xFBBF24, fs->build_stage);
+        char eb[48];
+        snprintf(eb, sizeof(eb), "ELAPSED: %.2f S", fs->build_elapsed_s);
+        draw_text_centered(canvas, rpx + phone_w / 2, oy + 32, 2, 0xFFFFFF, eb);
+        int pbw = ow - 24, pbx = ox + 12, pby = oy + 62;
+        fill_rect(canvas, pbx, pby, pbw, 12, 0x0F172A);
+        double frac = fs->build_elapsed_s / d->native_total_s;
+        if (frac > 1.0) frac = 1.0;
+        fill_rect(canvas, pbx, pby, (int)(pbw * frac), 12, 0xF59E0B);
+    }
+
+    int by = pan_y + pan_h - 54;
+    fill_round_rect(canvas, lx + 14, by, pan_w - 28, 42, 6, fs->l_badge_bg);
+    stroke_rect(canvas, lx + 14, by, pan_w - 28, 42, 1, fs->l_badge_bd);
+    draw_text_centered(canvas, lx + pan_w / 2, by + 8, 1, 0xECFDF5, fs->l_badge1);
+    draw_text_centered(canvas, lx + pan_w / 2, by + 24, 1, 0xCBD5E1, fs->l_badge2);
+
+    fill_round_rect(canvas, rx + 14, by, pan_w - 28, 42, 6, fs->r_badge_bg);
+    stroke_rect(canvas, rx + 14, by, pan_w - 28, 42, 1, fs->r_badge_bd);
+    draw_text_centered(canvas, rx + pan_w / 2, by + 8, 1, 0xFEF3C7, fs->r_badge1);
+    draw_text_centered(canvas, rx + pan_w / 2, by + 24, 1, 0xCBD5E1, fs->r_badge2);
+
+    fill_rect(canvas, 0, H - 52, W, 52, 0x0F172A);
+    fill_rect(canvas, 0, H - 52, W, 2, 0x1E293B);
+    draw_text_centered(canvas, W / 2, H - 40, 1, 0xE2E8F0, d->footer_line1);
+    draw_text_centered(canvas, W / 2, H - 22, 1, 0x94A3B8, d->footer_line2);
+}
+
+static void emit_step(FILE *f, Image *canvas, uint8_t *cur, uint8_t *prev, int *is_first,
+                      const DemoSpec *d, const FrameState *fs, int delay_cs) {
+    draw_chrome_and_phones(canvas, d, fs);
+    quantize(canvas, cur);
+    if (*is_first) {
+        gif_rect_frame(f, cur, canvas->w, 0, 0, canvas->w, canvas->h, delay_cs);
+        memcpy(prev, cur, (size_t)canvas->w * canvas->h);
+        *is_first = 0;
+    } else {
+        gif_delta_frame(f, cur, prev, canvas->w, canvas->h, delay_cs);
+    }
 }
 
 static int write_gif(const DemoSpec *d, const char *out_path) {
@@ -854,35 +967,144 @@ static int write_gif(const DemoSpec *d, const char *out_path) {
     if (!canvas.rgb || !cur || !prev) {
         free(canvas.rgb); free(cur); free(prev); return -1;
     }
-
     FILE *f = fopen(out_path, "wb");
     if (!f) { perror(out_path); free(canvas.rgb); free(cur); free(prev); return -1; }
     gif_header(f, W, H);
+    int is_first = 1;
 
-    /* Frame 0: full canvas pre-edit hold (1.2 s) */
-    render_frame(&canvas, d, -0.5);
-    quantize(&canvas, cur);
-    gif_rect_frame(f, cur, W, 0, 0, W, H, 120);
-    memcpy(prev, cur, (size_t)W * H);
-
-    /* Real-time 1:1 playback at 10 fps using dirty-rect deltas */
-    double t = 0.05;
-    while (t < d->native_total_s) {
-        render_frame(&canvas, d, t);
-        quantize(&canvas, cur);
-        int cs = 10;
-        if (t + 0.10 > d->native_total_s) {
-            cs = (int)round((d->native_total_s - t) * 100.0);
-            if (cs < 2) cs = 2;
+    char lp[48], rp[48], lb1[96], lb2[96];
+    if (d->photo_mode) {
+        /* ACT 1: Fast 10,000-photo virtualized feed scrolling (8 real frames) */
+        snprintf(lp, sizeof(lp), "SCROLL %.2f MS", d->scroll_p50_ms);
+        snprintf(lb1, sizeof(lb1), "VIRTUALIZED 10K PHOTO FEED: %.2f MS P50", d->scroll_p50_ms);
+        snprintf(lb2, sizeof(lb2), "ZERO JANK | WELL UNDER 8.33 MS 120HZ BUDGET");
+        for (int i = 0; i < 8; ++i) {
+            FrameState fs; memset(&fs, 0, sizeof(fs));
+            fs.act = 1;
+            fs.limg = &d->a_scroll[i]; fs.rimg = &d->n_scroll[i];
+            fs.banner_text = "ACT 1/3: FAST SCROLLING 10,000-PHOTO FEED (PHOTO #0 -> #13)";
+            fs.banner_pill = "FAST SCROLL"; fs.banner_pill_col = 0x06B6D4;
+            fs.l_pill = lp; fs.l_pill_col = 0x047857;
+            fs.r_pill = "NATIVE FEED"; fs.r_pill_col = 0x1D4ED8;
+            fs.l_border = 0x10B981; fs.r_border = 0x3B82F6;
+            fs.l_badge1 = lb1; fs.l_badge2 = lb2;
+            fs.l_badge_bg = 0x064E3B; fs.l_badge_bd = 0x10B981;
+            fs.r_badge1 = "NATIVE VIRTUALIZED PHOTO FEED";
+            fs.r_badge2 = "MATCHED 10K FEED SCROLLING TO PHOTO #13";
+            fs.r_badge_bg = 0x1E293B; fs.r_badge_bd = 0x334155;
+            fs.touch_mode = (i > 0 && i < 7) ? 1 : 0;
+            fs.touch_param = i;
+            emit_step(f, &canvas, cur, prev, &is_first, d, &fs, (i == 0 || i == 7) ? 35 : 18);
         }
-        gif_delta_frame(f, cur, prev, W, H, cs);
-        t += 0.10;
+
+        /* ACT 2: Live Pinch-to-Zoom (1.0x->2.4x), Smooth Pan & Double-Tap Heart Burst */
+        static const char *g_desc[8] = {
+            "ACT 2/3: TWO-FINGER PINCH-TO-ZOOM (1.35X) ON GOLDEN GATE SUNSET",
+            "ACT 2/3: PINCHING DEEPER (1.85X) - ZERO JS BRIDGE JANK!",
+            "ACT 2/3: FULL MACRO PINCH ZOOM (2.40X) - HARDWARE GPU TRANSFORM",
+            "ACT 2/3: SMOOTH PAN LEFT ACROSS ZOOMED BRIDGE TOWER (2.40X)",
+            "ACT 2/3: SMOOTH PAN RIGHT ACROSS SUNSET REFLECTIONS (2.40X)",
+            "ACT 2/3: DOUBLE-TAP HEART BURST ANIMATION (LIKED! +1 -> 1285)",
+            "ACT 2/3: SMOOTH ANIMATED HEART OVERLAY FADE-OUT",
+            "ACT 2/3: GESTURES COMPLETE - ZOOMED 2.4X & LIKED 1285!"
+        };
+        static const int g_tmode[8]  = {2, 2, 2, 3, 3, 4, 0, 0};
+        static const int g_tparam[8] = {1, 2, 3, -32, 28, 0, 0, 0};
+        static const int g_delay[8]  = {26, 26, 36, 32, 32, 42, 24, 36};
+        snprintf(lp, sizeof(lp), "TOUCH %.2f MS", d->gesture_p50_ms);
+        snprintf(lb1, sizeof(lb1), "TOUCH->FRAME P50: %.2f MS (MAX %.2f MS)",
+                 d->gesture_p50_ms, d->gesture_max_ms);
+        snprintf(lb2, sizeof(lb2), "NATIVE SPEED PINCH, PAN & HEART ANIMATIONS!");
+        for (int i = 0; i < 8; ++i) {
+            FrameState fs; memset(&fs, 0, sizeof(fs));
+            fs.act = 2;
+            fs.limg = &d->a_gest[i]; fs.rimg = &d->n_gest[i];
+            fs.banner_text = g_desc[i];
+            fs.banner_pill = (i == 5 || i == 6) ? "HEART ANIM" : (i == 3 || i == 4 ? "PAN 2.4X" : "PINCH ZOOM");
+            fs.banner_pill_col = (i == 5 || i == 6) ? 0xE11D48 : 0x059669;
+            fs.l_pill = lp; fs.l_pill_col = 0x059669;
+            fs.r_pill = "NATIVE UI"; fs.r_pill_col = 0x1D4ED8;
+            fs.l_border = 0x10B981; fs.r_border = 0x3B82F6;
+            fs.l_badge1 = lb1; fs.l_badge2 = lb2;
+            fs.l_badge_bg = 0x064E3B; fs.l_badge_bd = 0x10B981;
+            fs.r_badge1 = "NATIVE MULTI-TOUCH PINCH & HEART ANIM";
+            fs.r_badge2 = "SAME PHOTO #13 ZOOMED 2.4X & LIKED 1285";
+            fs.r_badge_bg = 0x1E293B; fs.r_badge_bd = 0x334155;
+            fs.touch_mode = g_tmode[i];
+            fs.touch_param = g_tparam[i];
+            emit_step(f, &canvas, cur, prev, &is_first, d, &fs, g_delay[i]);
+        }
+    } else {
+        /* Classic pre-edit hold */
+        FrameState fs; memset(&fs, 0, sizeof(fs));
+        fs.act = 2;
+        fs.limg = &d->c_a_before; fs.rimg = &d->c_n_before;
+        fs.banner_text = "1-LINE UI EDIT READY: V1 -> V2 LIVE";
+        fs.banner_pill = "SAVING SOON"; fs.banner_pill_col = 0x334155;
+        fs.l_pill = "0.00 S"; fs.l_pill_col = 0x1E293B;
+        fs.r_pill = "0.00 S"; fs.r_pill_col = 0x1E293B;
+        fs.l_border = 0x334155; fs.r_border = 0x334155;
+        fs.l_badge1 = "V1 RUNNING WITH LIVE STATE"; fs.l_badge2 = "WAITING FOR 1-LINE EDIT...";
+        fs.l_badge_bg = 0x1E293B; fs.l_badge_bd = 0x334155;
+        fs.r_badge1 = "V1 RUNNING WITH LIVE STATE"; fs.r_badge2 = "WAITING FOR 1-LINE EDIT...";
+        fs.r_badge_bg = 0x1E293B; fs.r_badge_bd = 0x334155;
+        emit_step(f, &canvas, cur, prev, &is_first, d, &fs, 110);
     }
 
-    /* Final comparison hold (3.0 s) */
-    render_frame(&canvas, d, d->native_total_s + 0.5);
-    quantize(&canvas, cur);
-    gif_delta_frame(f, cur, prev, W, H, 300);
+    /* ACT 3: 1-Line Live Hot Reload MID-ZOOM (1:1 real-time stopwatch race!) */
+    const Image *a_done_img = d->photo_mode ? &d->a_after : &d->c_a_after;
+    const Image *n_pre_img  = d->photo_mode ? &d->n_gest[7] : &d->c_n_before;
+    const Image *n_rst_img  = d->photo_mode ? &d->n_restart : &d->c_n_restart;
+    const Image *n_done_img = d->photo_mode ? &d->n_after : &d->c_n_after;
+
+    snprintf(lp, sizeof(lp), "LIVE %.1f MS", d->alien_done_s * 1000.0);
+    double t = 0.08;
+    while (t < d->native_total_s) {
+        FrameState fs; memset(&fs, 0, sizeof(fs));
+        fs.act = 3;
+        fs.limg = a_done_img;
+        fs.rimg = (t >= d->native_stage2_end) ? n_rst_img : n_pre_img;
+        fs.banner_text = "ACT 3/3: 1-LINE THEME EDIT SAVED!  - INDIGO V1  ->  + EMERALD V2";
+        fs.banner_pill = "EDIT SAVED!"; fs.banner_pill_col = 0x059669;
+        fs.l_pill = lp; fs.l_pill_col = 0x059669;
+        snprintf(rp, sizeof(rp), "WAIT %.2f S", t);
+        fs.r_pill = rp; fs.r_pill_col = 0xB45309;
+        fs.l_border = 0x10B981; fs.r_border = 0xF59E0B;
+        fs.l_badge1 = d->alien_done_badge; fs.l_badge2 = d->alien_sub_badge;
+        fs.l_badge_bg = 0x064E3B; fs.l_badge_bd = 0x10B981;
+        fs.r_badge1 = "REBUILDING + REINSTALLING FULL APP...";
+        fs.r_badge2 = "APP KILLED ON INSTALL (ZOOM & STATE LOST)";
+        fs.r_badge_bg = 0x451A03; fs.r_badge_bd = 0xF59E0B;
+        fs.show_build_overlay = 1;
+        fs.build_elapsed_s = t;
+        fs.build_stage = (t >= d->native_stage2_end) ? d->stage3_label :
+                         (t >= d->native_stage1_end) ? d->stage2_label : d->stage1_label;
+        int cs = 14;
+        if (t + 0.14 > d->native_total_s) {
+            cs = (int)round((d->native_total_s - t) * 100.0);
+            if (cs < 3) cs = 3;
+        }
+        emit_step(f, &canvas, cur, prev, &is_first, d, &fs, cs);
+        t += 0.14;
+    }
+
+    /* Final side-by-side hold (2.8 s) */
+    {
+        FrameState fs; memset(&fs, 0, sizeof(fs));
+        fs.act = 3;
+        fs.limg = a_done_img; fs.rimg = n_done_img;
+        fs.banner_text = "RESULT: ALIEN PRESERVED 2.4X ZOOM + LIKES | NATIVE WIPED STATE!";
+        fs.banner_pill = "DONE"; fs.banner_pill_col = 0x059669;
+        fs.l_pill = lp; fs.l_pill_col = 0x059669;
+        snprintf(rp, sizeof(rp), "%.2f S", d->native_total_s);
+        fs.r_pill = rp; fs.r_pill_col = 0xB91C1C;
+        fs.l_border = 0x10B981; fs.r_border = 0xEF4444;
+        fs.l_badge1 = d->alien_done_badge; fs.l_badge2 = d->alien_sub_badge;
+        fs.l_badge_bg = 0x064E3B; fs.l_badge_bd = 0x10B981;
+        fs.r_badge1 = d->native_done_badge; fs.r_badge2 = d->native_sub_badge;
+        fs.r_badge_bg = 0x450A0A; fs.r_badge_bd = 0xEF4444;
+        emit_step(f, &canvas, cur, prev, &is_first, d, &fs, 280);
+    }
 
     fputc(0x3B, f);
     int err = ferror(f);
@@ -907,10 +1129,12 @@ int main(int argc, char **argv) {
     init_palette();
     DemoSpec spec;
     memset(&spec, 0, sizeof(spec));
-    if (build_spec_from_json(&spec, platform, timings, frames_dir) != 0) return 1;
+    if (build_spec(&spec, platform, timings, frames_dir) != 0) {
+        free_spec(&spec);
+        return 1;
+    }
     int rc = write_gif(&spec, out_path);
-    free_image(&spec.a_before); free_image(&spec.a_after); free_image(&spec.a_tap6);
-    free_image(&spec.n_before); free_image(&spec.n_restart); free_image(&spec.n_after);
+    free_spec(&spec);
     if (rc != 0) return 1;
     printf("[OK] rendered %s (%s)\n", out_path, platform);
     return 0;

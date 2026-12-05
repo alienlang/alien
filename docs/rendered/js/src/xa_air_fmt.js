@@ -1,0 +1,2552 @@
+// [Alien pure view (js) | 116 fns, 0 structs | 0 effectful]
+// integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
+// mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+// Alien semantics helpers used below
+const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
+const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
+const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
+function al_equal(a, b) { // equal: structural; returns true or null
+  if (a === b) return true;
+  if (Array.isArray(a) !== Array.isArray(b)) return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a && b && typeof a === "object" && typeof b === "object") {
+    if (a.constructor !== b.constructor) return null;
+    const ka = Object.keys(a), kb = Object.keys(b);
+    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
+  }
+  return null;
+}
+function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
+  const out = [];
+  for (const ch of s) {
+    const c = ch.codePointAt(0);
+    if (c >= 0xDC80 && c <= 0xDCFF) out.push(c - 0xDC00);
+    else for (const b of new TextEncoder().encode(ch)) out.push(b);
+  }
+  return Uint8Array.from(out);
+}
+function al_idx(i) { // integer index (BigInt) -> JS Number for array/string access; a float index is an error as in Alien
+  if (typeof i !== "bigint") throw new TypeError("index must be an integer");
+  return Number(i);
+}
+function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
+}
+function al_vec_ref(v, i) { // negative i counts from the end; out of range is an error
+  const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
+  return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
+const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
+
+/** Parses an S-expression scalar or (v/vec elem lanes) vector type into canonical AIR representation. */
+function xaAirParseType(form) {
+  if (symbolp(form)) {
+    const s = symbolToString(form);
+    if (al_truthy(xaAirTypeValidP(s))) {
+      return xaAirOk(s);
+    } else {
+      return xaAirErr(("air-parse: invalid type " + s));
+    }
+  } else if (stringp(form)) {
+    if (al_truthy(xaAirTypeValidP(form))) {
+      return xaAirOk(form);
+    } else {
+      return xaAirErr(("air-parse: invalid type " + form));
+    }
+  } else if ((pairp(form) && al_truthy(xaAirProperListP(form)) && al_equal(xaListLen(form), 3n))) {
+    const hd = xaAirIdentStr(head(form));
+    const el = xaAirIdentStr(nth(1n, form));
+    const lanes = nth(2n, form);
+    if (((al_equal(hd, "v") || al_equal(hd, "vec")) && stringp(el))) {
+      const vty = [sym("vec"), el, lanes];
+      if (al_truthy(xaAirTypeValidP(vty))) {
+        return xaAirOk(vty);
+      } else {
+        return xaAirErr("air-parse: invalid vector type");
+      }
+    } else {
+      return xaAirErr("air-parse: invalid type form");
+    }
+  } else {
+    return xaAirErr("air-parse: invalid type form");
+  }
+}
+
+/** Parses an S-expression refinement fact (fix, kind, tag, range, len-of, etc.) with domain validation. */
+function xaAirParseFact(form) {
+  if (symbolp(form)) {
+    const s = symbolToString(form);
+    if (al_truthy(xaAirFactValidP(s))) {
+      return xaAirOk(s);
+    } else {
+      return xaAirErr(("air-parse: invalid fact " + s));
+    }
+  } else if (stringp(form)) {
+    if (al_truthy(xaAirFactValidP(form))) {
+      return xaAirOk(form);
+    } else {
+      return xaAirErr(("air-parse: invalid fact " + form));
+    }
+  } else if ((pairp(form) && al_truthy(xaAirProperListP(form)))) {
+    const hd = xaAirIdentStr(head(form));
+    const n = xaListLen(form);
+    if ((al_equal(hd, "kind") && al_equal(n, 2n))) {
+      const k = xaAirIdentStr(nth(1n, form));
+      if ((stringp(k) && (!(xaAirKindInfo(k) === null)))) {
+        return xaAirOk(["kind", k]);
+      } else {
+        return xaAirErr("air-parse: invalid kind in fact");
+      }
+    } else if ((al_equal(hd, "tag") && al_equal(n, 2n))) {
+      const tg = nth(1n, form);
+      if ((numberp(tg) && (tg >= 0n) && (tg <= 7n))) {
+        return xaAirOk(["tag", tg]);
+      } else {
+        return xaAirErr("air-parse: invalid tag in fact");
+      }
+    } else if ((al_equal(hd, "range") && al_equal(n, 3n))) {
+      const lo = nth(1n, form);
+      const hi = nth(2n, form);
+      if ((numberp(lo) && numberp(hi) && (lo <= hi))) {
+        return xaAirOk(["range", lo, hi]);
+      } else {
+        return xaAirErr("air-parse: invalid range in fact");
+      }
+    } else if ((al_equal(hd, "len-of") && al_equal(n, 2n))) {
+      const vn = xaAirValIdentStr(nth(1n, form));
+      if (stringp(vn)) {
+        return xaAirOk(["len-of", vn]);
+      } else {
+        return xaAirErr("air-parse: invalid len-of in fact");
+      }
+    } else {
+      return xaAirErr("air-parse: invalid fact form");
+    }
+  } else {
+    return xaAirErr("air-parse: invalid fact form");
+  }
+}
+
+/** Tail-recursively parses a list of refinement facts, short-circuiting on the first error. */
+function xaAirParseFactsLoop(xs, acc) {
+  if ((xs === null)) {
+    return xaAirOk(reverse(acc));
+  } else {
+    const fr = xaAirParseFact(head(xs));
+    if (al_truthy(xaAirErrP(fr))) {
+      return fr;
+    } else {
+      return xaAirParseFactsLoop(tail(xs), cons(tail(fr), acc));
+    }
+  }
+}
+
+/** Parses a function or block parameter (bare name defaulting to val, or typed with optional facts). */
+function xaAirParseParam(form) {
+  if (symbolp(form)) {
+    const nm = xaAirValIdentStr(form);
+    if ((nm === null)) {
+      return xaAirErr("air-parse: invalid param name");
+    } else {
+      return xaAirOk([nm, "val", null]);
+    }
+  } else if ((pairp(form) && al_truthy(xaAirProperListP(form)) && (xaListLen(form) >= 2n))) {
+    const nm = xaAirValIdentStr(head(form));
+    if ((nm === null)) {
+      return xaAirErr("air-parse: param name must be non-empty symbol or string (not t)");
+    } else {
+      const tr = xaAirParseType(nth(1n, form));
+      if (al_truthy(xaAirErrP(tr))) {
+        return tr;
+      } else {
+        const rest = tail(tail(form));
+        if ((rest === null)) {
+          return xaAirOk([nm, tail(tr), null]);
+        } else if ((tail(rest) === null)) {
+          const f1 = head(rest);
+          if ((f1 === null)) {
+            return xaAirOk([nm, tail(tr), null]);
+          } else {
+            const sfr = xaAirParseFact(f1);
+            if ((!al_truthy(xaAirErrP(sfr)))) {
+              return xaAirOk([nm, tail(tr), [tail(sfr)]]);
+            } else if ((pairp(f1) && al_truthy(xaAirProperListP(f1)))) {
+              const lfr = xaAirParseFactsLoop(f1, null);
+              if (al_truthy(xaAirErrP(lfr))) {
+                return lfr;
+              } else {
+                return xaAirOk([nm, tail(tr), tail(lfr)]);
+              }
+            } else {
+              return sfr;
+            }
+          }
+        } else {
+          const fr = xaAirParseFactsLoop(rest, null);
+          if (al_truthy(xaAirErrP(fr))) {
+            return fr;
+          } else {
+            return xaAirOk([nm, tail(tr), tail(fr)]);
+          }
+        }
+      }
+    }
+  } else {
+    return xaAirErr("air-parse: malformed parameter");
+  }
+}
+
+/** Tail-recursively parses a parameter list into canonical (name type facts) entries. */
+function xaAirParseParamsLoop(xs, acc) {
+  if ((xs === null)) {
+    return xaAirOk(reverse(acc));
+  } else {
+    const pr = xaAirParseParam(head(xs));
+    if (al_truthy(xaAirErrP(pr))) {
+      return pr;
+    } else {
+      return xaAirParseParamsLoop(tail(xs), cons(tail(pr), acc));
+    }
+  }
+}
+
+/** Rejects duplicate SSA value names within a parameter list using a balanced string map. */
+function xaAirCheckDupParamsLoop(ps, seen) {
+  if ((ps === null)) {
+    return xaAirOk(true);
+  } else {
+    const nm = nth(0n, head(ps));
+    if (al_truthy(xaSbHasP(nm, seen))) {
+      return xaAirErr(("air-parse: duplicate SSA value " + nm));
+    } else {
+      return xaAirCheckDupParamsLoop(tail(ps), xaSbPut(nm, true, seen));
+    }
+  }
+}
+
+/** Tail-recursively parses a function's return type signature list. */
+function xaAirParseRetsLoop(xs, acc) {
+  if ((xs === null)) {
+    return xaAirOk(reverse(acc));
+  } else {
+    const tr = xaAirParseType(head(xs));
+    if (al_truthy(xaAirErrP(tr))) {
+      return tr;
+    } else {
+      return xaAirParseRetsLoop(tail(xs), cons(tail(tr), acc));
+    }
+  }
+}
+
+/** Folds a list of effect names or integer masks into a validated 9-bit effect bitmask. */
+function xaAirParseEffsLoop(xs, mask) {
+  if ((xs === null)) {
+    return xaAirOk(mask);
+  } else {
+    const x = head(xs);
+    if (numberp(x)) {
+      if (((x >= 0n) && (x <= 511n))) {
+        return xaAirParseEffsLoop(tail(xs), (mask | x));
+      } else {
+        return xaAirErr("air-parse: effect mask out of range 0..511");
+      }
+    } else {
+      const s = xaAirIdentStr(x);
+      if ((s === null)) {
+        return xaAirErr("air-parse: invalid effect entry");
+      } else {
+        const b = xaAirEffBit(s);
+        if (al_equal(b, 0n)) {
+          return xaAirErr(("air-parse: unknown effect " + s));
+        } else {
+          return xaAirParseEffsLoop(tail(xs), (mask | b));
+        }
+      }
+    }
+  }
+}
+
+/** Folds a list of capability names or integer masks into a validated 10-bit capability bitmask (0..1023). */
+function xaAirParseCapsLoop(xs, mask) {
+  if ((xs === null)) {
+    return xaAirOk(mask);
+  } else {
+    const x = head(xs);
+    if (numberp(x)) {
+      if (((x >= 0n) && (x <= 1023n))) {
+        return xaAirParseCapsLoop(tail(xs), (mask | x));
+      } else {
+        return xaAirErr("air-parse: cap mask out of range 0..1023");
+      }
+    } else {
+      const s = xaAirIdentStr(x);
+      if ((s === null)) {
+        return xaAirErr("air-parse: invalid cap entry");
+      } else {
+        const b = xaAirCapBit(s);
+        if (al_equal(b, 0n)) {
+          return xaAirErr(("air-parse: unknown cap " + s));
+        } else {
+          return xaAirParseCapsLoop(tail(xs), (mask | b));
+        }
+      }
+    }
+  }
+}
+
+/** Canonicalizes textual special floating-point literals (inf, +inf, -inf, nan). */
+function xaAirSpecialFloatStr(s) {
+  const low = stringDowncase(s);
+  if ((al_equal(low, "inf") || al_equal(low, "+inf"))) {
+    return "inf";
+  } else if (al_equal(low, "-inf")) {
+    return "-inf";
+  } else if (al_equal(low, "nan")) {
+    return "nan";
+  } else {
+    return null;
+  }
+}
+
+/** Parses an (f ...) float immediate payload, accepting numbers, hex bit patterns, and special floats. */
+function xaAirParseOperandF(v) {
+  if (f64p(v)) {
+    return xaAirOk([sym("imm-f"), f64ToStr(v)]);
+  } else if (numberp(v)) {
+    return xaAirOk([sym("imm-f"), f64ToStr(f64(v))]);
+  } else if (symbolp(v)) {
+    const s = symbolToString(v);
+    if (al_truthy(xaAirHexImmP(s))) {
+      return xaAirOk([sym("imm-f"), s]);
+    } else {
+      const sp = xaAirSpecialFloatStr(s);
+      if (stringp(sp)) {
+        return xaAirOk([sym("imm-f"), sp]);
+      } else {
+        return xaAirErr(("air-parse: invalid (f ...) float literal " + s));
+      }
+    }
+  } else if (stringp(v)) {
+    if (al_truthy(xaAirHexImmP(v))) {
+      return xaAirOk([sym("imm-f"), v]);
+    } else if (al_truthy(xaStdFlLitP(v))) {
+      return xaAirOk([sym("imm-f"), f64ToStr(f64(v))]);
+    } else {
+      const sp = xaAirSpecialFloatStr(v);
+      if (stringp(sp)) {
+        return xaAirOk([sym("imm-f"), sp]);
+      } else {
+        return xaAirErr(("air-parse: invalid (f ...) float literal " + v));
+      }
+    }
+  } else {
+    return xaAirErr("air-parse: invalid (f ...) operand");
+  }
+}
+
+/** Parses a non-block-ref AIR operand (literals, SSA vars, and tagged immediate forms). */
+function xaAirParseSimpleOperand(form) {
+  if ((form === null)) {
+    return xaAirOk([sym("imm-nil")]);
+  } else if (al_equal(form, true)) {
+    return xaAirOk([sym("imm-t")]);
+  } else if (symbolp(form)) {
+    const s = symbolToString(form);
+    if ((al_len(s) > 0n)) {
+      return xaAirOk([sym("var"), s]);
+    } else {
+      return xaAirErr("air-parse: empty var name");
+    }
+  } else if (numberp(form)) {
+    return xaAirOk([sym("imm-i"), form]);
+  } else if (f64p(form)) {
+    return xaAirOk([sym("imm-f"), f64ToStr(form)]);
+  } else if (stringp(form)) {
+    return xaAirOk([sym("imm-str"), form]);
+  } else if ((pairp(form) && al_truthy(xaAirProperListP(form)))) {
+    const hd = xaAirIdentStr(head(form));
+    const n = xaListLen(form);
+    if ((al_equal(hd, "i") && al_equal(n, 2n) && numberp(nth(1n, form)))) {
+      return xaAirOk([sym("imm-i"), nth(1n, form)]);
+    } else if ((al_equal(hd, "f") && al_equal(n, 2n))) {
+      return xaAirParseOperandF(nth(1n, form));
+    } else if ((al_equal(hd, "sym") && al_equal(n, 2n))) {
+      const v = nth(1n, form);
+      if (symbolp(v)) {
+        return xaAirOk([sym("imm-sym"), symbolToString(v)]);
+      } else if (stringp(v)) {
+        return xaAirOk([sym("imm-sym"), stringDowncase(v)]);
+      } else {
+        return xaAirErr("air-parse: invalid (sym ...) operand");
+      }
+    } else if ((al_equal(hd, "str") && al_equal(n, 2n) && stringp(nth(1n, form)))) {
+      return xaAirOk([sym("imm-str"), nth(1n, form)]);
+    } else if ((al_equal(hd, "data") && al_equal(n, 2n))) {
+      const lbl = xaAirIdentStr(nth(1n, form));
+      if ((lbl === null)) {
+        return xaAirErr("air-parse: invalid (data ...) operand");
+      } else {
+        return xaAirOk([sym("imm-data"), lbl]);
+      }
+    } else if ((al_equal(hd, "type") && al_equal(n, 2n))) {
+      const tr = xaAirParseType(nth(1n, form));
+      if (al_truthy(xaAirErrP(tr))) {
+        return tr;
+      } else {
+        return xaAirOk([sym("imm-type"), tail(tr)]);
+      }
+    } else if ((al_equal(hd, "kind") && al_equal(n, 2n))) {
+      const k = xaAirIdentStr(nth(1n, form));
+      if (al_truthy(xaAirGuardKindP(k))) {
+        return xaAirOk([sym("imm-kind"), k]);
+      } else {
+        return xaAirErr("air-parse: unknown kind in (kind ...)");
+      }
+    } else if ((al_equal(hd, "fact") && al_equal(n, 2n))) {
+      const fr = xaAirParseFact(nth(1n, form));
+      if (al_truthy(xaAirErrP(fr))) {
+        return fr;
+      } else {
+        return xaAirOk([sym("imm-fact"), tail(fr)]);
+      }
+    } else if (al_equal(hd, "blk")) {
+      return xaAirErr("air-parse: nested (blk ...) not allowed inside block-ref args");
+    } else if ((al_equal(hd, "v") || al_equal(hd, "vec"))) {
+      const tr = xaAirParseType(form);
+      if (al_truthy(xaAirErrP(tr))) {
+        return tr;
+      } else {
+        return xaAirOk([sym("imm-type"), tail(tr)]);
+      }
+    } else {
+      return xaAirErr("air-parse: malformed operand form");
+    }
+  } else {
+    return xaAirErr("air-parse: malformed operand");
+  }
+}
+
+/** Tail-recursively parses the argument operands passed to a block target reference. */
+function xaAirParseBlkRefArgs(xs, acc) {
+  if ((xs === null)) {
+    return xaAirOk(reverse(acc));
+  } else {
+    const or1 = xaAirParseSimpleOperand(head(xs));
+    if (al_truthy(xaAirErrP(or1))) {
+      return or1;
+    } else {
+      return xaAirParseBlkRefArgs(tail(xs), cons(tail(or1), acc));
+    }
+  }
+}
+
+/** Parses a block jump target as either a bare label or (label arg...) carrying block arguments. */
+function xaAirParseBlkRef(form) {
+  if ((symbolp(form) || stringp(form))) {
+    const bn = xaAirIdentStr(form);
+    if ((bn === null)) {
+      return xaAirErr("air-parse: block ref name must be non-empty symbol or string");
+    } else {
+      return xaAirOk([sym("blk-ref"), bn, null]);
+    }
+  } else if ((pairp(form) && al_truthy(xaAirProperListP(form)))) {
+    const bn = xaAirIdentStr(head(form));
+    if ((bn === null)) {
+      return xaAirErr("air-parse: block ref name must be non-empty symbol or string");
+    } else {
+      const ar = xaAirParseBlkRefArgs(tail(form), null);
+      if (al_truthy(xaAirErrP(ar))) {
+        return ar;
+      } else {
+        return xaAirOk([sym("blk-ref"), bn, tail(ar)]);
+      }
+    }
+  } else {
+    return xaAirErr("air-parse: malformed block ref");
+  }
+}
+
+/** Parses any instruction operand, routing (blk ...) forms to block-ref parsing and others to simple operands. */
+function xaAirParseOperand(form) {
+  if ((pairp(form) &&
+    al_truthy(xaAirProperListP(form)) &&
+    (xaListLen(form) >= 2n) &&
+    al_equal(xaAirIdentStr(head(form)), "blk"))) {
+    return xaAirParseBlkRef(tail(form));
+  } else {
+    return xaAirParseSimpleOperand(form);
+  }
+}
+
+/** Tests whether an S-expression is a trailing metadata clause (facts, src, ord, reuse, cap, eff, attr). */
+function xaAirClauseHeadP(x) {
+  if ((pairp(x) && al_truthy(xaAirProperListP(x)))) {
+    const hd = xaAirIdentStr(head(x));
+    return (
+      al_equal(hd, "facts") ||
+      (
+        al_equal(hd, "src") ||
+        (
+          al_equal(hd, "ord") ||
+          (
+            al_equal(hd, "reuse") ||
+            (al_equal(hd, "cap") || (al_equal(hd, "eff") || al_equal(hd, "attr")))
+          )
+        )
+      )
+    );
+  } else {
+    return null;
+  }
+}
+
+/** Rejects (attr k v) keys that have dedicated first-class clause syntax. */
+function xaAirReservedAttrKeyP(k) {
+  return (
+    al_equal(k, "ord") ||
+    (
+      al_equal(k, "reuse") ||
+      (al_equal(k, "cap") || (al_equal(k, "eff") || (al_equal(k, "facts") || al_equal(k, "src"))))
+    )
+  );
+}
+
+/** Checks whether an attribute alist already contains a key to detect duplicate clauses. */
+function xaAirAttrHasKeyP(attrs, k) {
+  if ((attrs === null)) {
+    return null;
+  } else if (al_equal(nth(0n, head(attrs)), k)) {
+    return true;
+  } else {
+    return xaAirAttrHasKeyP(tail(attrs), k);
+  }
+}
+
+/** Strips trailing metadata clauses off a reversed raw argument list, separating operands from clauses. */
+function xaAirSplitTailClausesLoop(revXs, clauses) {
+  if ((pairp(revXs) && al_truthy(xaAirClauseHeadP(head(revXs))))) {
+    return xaAirSplitTailClausesLoop(tail(revXs), cons(head(revXs), clauses));
+  } else {
+    return cons(reverse(revXs), clauses);
+  }
+}
+
+/** Parses trailing instruction/terminator clauses into (facts src attrs), enforcing uniqueness and domains. */
+function xaAirParseClausesLoop(xs, facts, src, attrs) {
+  if ((xs === null)) {
+    return xaAirOk([facts, src, reverse(attrs)]);
+  } else {
+    const cl = head(xs);
+    if ((!(pairp(cl) && al_truthy(xaAirProperListP(cl))))) {
+      return xaAirErr("air-parse: malformed trailing clause");
+    } else {
+      const hd = xaAirIdentStr(head(cl));
+      const n = xaListLen(cl);
+      if (al_equal(hd, "facts")) {
+        const fr = xaAirParseFactsLoop(tail(cl), null);
+        if (al_truthy(xaAirErrP(fr))) {
+          return fr;
+        } else {
+          return xaAirParseClausesLoop(tail(xs), xaAppendFast(facts, tail(fr)), src, attrs);
+        }
+      } else if ((al_equal(hd, "src") && al_equal(n, 2n))) {
+        const v = nth(1n, cl);
+        if (((v === null) || (numberp(v) && (v >= 0n) && (v <= 2305843009213693951n)))) {
+          return xaAirParseClausesLoop(tail(xs), facts, v, attrs);
+        } else {
+          return xaAirErr("air-parse: (src ...) expects non-negative fixnum or nil");
+        }
+      } else if ((al_equal(hd, "ord") && al_equal(n, 2n))) {
+        const o = xaAirIdentStr(nth(1n, cl));
+        if (((!stringp(o)) || (!al_truthy(xaAirOrdValidP(o))))) {
+          return xaAirErr("air-parse: invalid (ord ...) clause");
+        } else if (al_truthy(xaAirAttrHasKeyP(attrs, "ord"))) {
+          return xaAirErr("air-parse: duplicate (ord ...) clause");
+        } else {
+          return xaAirParseClausesLoop(tail(xs), facts, src, cons(["ord", o], attrs));
+        }
+      } else if ((al_equal(hd, "reuse") && (n <= 2n))) {
+        const rv = ((n === 2n) ? nth(1n, cl) : true);
+        if (((!(rv === null)) && (!(al_equal(rv, true))))) {
+          return xaAirErr("air-parse: (reuse ...) expects boolean or no args");
+        } else if (al_truthy(xaAirAttrHasKeyP(attrs, "reuse"))) {
+          return xaAirErr("air-parse: duplicate (reuse ...) clause");
+        } else {
+          return xaAirParseClausesLoop(tail(xs), facts, src, cons(["reuse", ((rv === null) ? null : true)], attrs));
+        }
+      } else if ((al_equal(hd, "cap") && al_equal(n, 2n))) {
+        const cp = xaAirIdentStr(nth(1n, cl));
+        if (((!stringp(cp)) || al_equal(xaAirCapBit(cp), 0n))) {
+          return xaAirErr(("air-parse: invalid (cap ...) clause " + (stringp(cp) ? cp : "")));
+        } else if (al_truthy(xaAirAttrHasKeyP(attrs, "cap"))) {
+          return xaAirErr("air-parse: duplicate (cap ...) clause");
+        } else {
+          return xaAirParseClausesLoop(tail(xs), facts, src, cons(["cap", cp], attrs));
+        }
+      } else if ((al_equal(hd, "eff") && (n >= 2n))) {
+        if (al_truthy(xaAirAttrHasKeyP(attrs, "eff"))) {
+          return xaAirErr("air-parse: duplicate (eff ...) clause");
+        } else {
+          const er = xaAirParseEffsLoop(tail(cl), 0n);
+          if (al_truthy(xaAirErrP(er))) {
+            return er;
+          } else {
+            return xaAirParseClausesLoop(tail(xs), facts, src, cons(["eff", tail(er)], attrs));
+          }
+        }
+      } else if ((al_equal(hd, "attr") && al_equal(n, 3n))) {
+        const ak = xaAirIdentStr(nth(1n, cl));
+        if ((!stringp(ak))) {
+          return xaAirErr("air-parse: invalid (attr ...) key");
+        } else if (al_truthy(xaAirReservedAttrKeyP(ak))) {
+          return xaAirErr(("air-parse: reserved attr key " + ak));
+        } else {
+          return xaAirParseClausesLoop(tail(xs), facts, src, cons([ak, nth(2n, cl)], attrs));
+        }
+      } else {
+        return xaAirErr(("air-parse: invalid or unknown clause " + (stringp(hd) ? hd : "")));
+      }
+    }
+  }
+}
+
+/** Tail-recursively parses a homogeneous list of general AIR operands. */
+function xaAirParseOpListLoop(xs, acc) {
+  if ((xs === null)) {
+    return xaAirOk(reverse(acc));
+  } else {
+    const or1 = xaAirParseOperand(head(xs));
+    if (al_truthy(xaAirErrP(or1))) {
+      return or1;
+    } else {
+      return xaAirParseOpListLoop(tail(xs), cons(tail(or1), acc));
+    }
+  }
+}
+
+/** Identifies memory and atomic ops whose first argument is a type token rather than a regular operand. */
+function xaAirOpTakesType0P(op) {
+  return (
+    al_equal(op, "l.load") ||
+    (
+      al_equal(op, "l.load.imm") ||
+      (
+        al_equal(op, "l.load.vol") ||
+        (
+          al_equal(op, "l.store") ||
+          (
+            al_equal(op, "l.loadx") ||
+            (
+              al_equal(op, "l.storex") ||
+              (
+                al_equal(op, "l.load.acq") ||
+                (
+                  al_equal(op, "l.load.sc") ||
+                  (
+                    al_equal(op, "l.store.rel") ||
+                    (
+                      al_equal(op, "l.store.sc") ||
+                      (
+                        al_equal(op, "l.cas") ||
+                        (
+                          al_equal(op, "l.xchg") ||
+                          (al_equal(op, "l.xadd") || (al_equal(op, "v.load") || al_equal(op, "v.store")))
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/** Identifies call, trap, syscall, and symbol ops whose first argument is a bare symbol name. */
+function xaAirOpTakesSym0P(op) {
+  return (
+    al_equal(op, "call") ||
+    (
+      al_equal(op, "call.u") ||
+      (
+        al_equal(op, "call.rt") ||
+        (
+          al_equal(op, "call.ext") ||
+          (
+            al_equal(op, "call.ext.raw") ||
+            (
+              al_equal(op, "tailcall") ||
+              (
+                al_equal(op, "tailcall.u") ||
+                (
+                  al_equal(op, "tailcall.rt") ||
+                  (
+                    al_equal(op, "h.clo.new") ||
+                    (
+                      al_equal(op, "l.cpu.has") ||
+                      (al_equal(op, "l.sys") || (al_equal(op, "l.sym.addr") || al_equal(op, "trap")))
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/** Identifies guard ops (h.is, h.check) whose first argument is a runtime kind tag. */
+function xaAirOpTakesKind0P(op) {
+  return (al_equal(op, "h.is") || al_equal(op, "h.check"));
+}
+
+/** Tests whether a raw argument parses as an explicit (type ...) form or a bare AIR type name. */
+function xaAirTypeFormP(x) {
+  return al_or(
+    (
+      pairp(x)
+        ? (al_truthy(xaAirProperListP(x)) ? al_equal(xaAirIdentStr(head(x)), "type") : null)
+        : null
+    ),
+    () => al_bool((!al_truthy(xaAirErrP(xaAirParseType(x)))))
+  );
+}
+
+/** Parses a leading type argument, accepting either bare type syntax or explicit (type ...). */
+function xaAirParseTypeArg0(a0) {
+  if ((pairp(a0) && al_truthy(xaAirProperListP(a0)) && al_equal(xaAirIdentStr(head(a0)), "type"))) {
+    return xaAirParseSimpleOperand(a0);
+  } else {
+    const tr = xaAirParseType(a0);
+    if (al_truthy(xaAirErrP(tr))) {
+      return tr;
+    } else {
+      return xaAirOk([sym("imm-type"), tail(tr)]);
+    }
+  }
+}
+
+/** Parses a leading symbol argument, promoting bare symbols or strings to (imm-sym ...) immediates. */
+function xaAirParseSymArg0(a0) {
+  if ((symbolp(a0) && (!(al_equal(a0, true))))) {
+    const s = symbolToString(a0);
+    if ((al_len(s) > 0n)) {
+      return xaAirOk([sym("imm-sym"), s]);
+    } else {
+      return xaAirErr("air-parse: empty symbol arg");
+    }
+  } else if (stringp(a0)) {
+    if ((al_len(a0) > 0n)) {
+      return xaAirOk([sym("imm-sym"), a0]);
+    } else {
+      return xaAirErr("air-parse: empty string arg");
+    }
+  } else {
+    return xaAirParseOperand(a0);
+  }
+}
+
+/** Checks whether a string is a valid runtime guard kind (header kinds plus fix, nil, number, and list). */
+function xaAirGuardKindP(k) {
+  return (
+    stringp(k) &&
+    (
+      al_bool((!(al_equal(k, "t")))) &&
+      (
+        al_equal(k, "fix") ||
+        (
+          al_equal(k, "nil") ||
+          (al_equal(k, "number") || (al_equal(k, "list") || al_bool((!(xaAirKindInfo(k) === null)))))
+        )
+      )
+    )
+  );
+}
+
+/** Parses a leading kind argument for h.is/h.check, accepting bare names or (kind ...). */
+function xaAirParseKindArg0(a0) {
+  if ((pairp(a0) && al_truthy(xaAirProperListP(a0)) && al_equal(xaAirIdentStr(head(a0)), "kind"))) {
+    return xaAirParseSimpleOperand(a0);
+  } else {
+    const k = xaAirIdentStr(a0);
+    if (al_truthy(xaAirGuardKindP(k))) {
+      return xaAirOk([sym("imm-kind"), k]);
+    } else {
+      return xaAirErr(("air-parse: unknown kind " + (stringp(k) ? k : "")));
+    }
+  }
+}
+
+/** Parses the refinement fact argument of h.refine, accepting bare fact syntax or (fact ...). */
+function xaAirParseFactArg(a1) {
+  if ((pairp(a1) && al_truthy(xaAirProperListP(a1)) && al_equal(xaAirIdentStr(head(a1)), "fact"))) {
+    return xaAirParseSimpleOperand(a1);
+  } else {
+    const fr = xaAirParseFact(a1);
+    if (al_truthy(xaAirErrP(fr))) {
+      return fr;
+    } else {
+      return xaAirOk([sym("imm-fact"), tail(fr)]);
+    }
+  }
+}
+
+/** Parses a switch or h.case arm key (integer, symbol, string, (i ...), or (sym ...)). */
+function xaAirParseSwKey(k) {
+  if (numberp(k)) {
+    return xaAirOk(k);
+  } else if (symbolp(k)) {
+    const s = symbolToString(k);
+    if ((al_len(s) > 0n)) {
+      return xaAirOk(s);
+    } else {
+      return xaAirErr("air-parse: empty switch key");
+    }
+  } else if (stringp(k)) {
+    if ((al_len(k) > 0n)) {
+      return xaAirOk(k);
+    } else {
+      return xaAirErr("air-parse: empty switch key");
+    }
+  } else if ((pairp(k) &&
+    al_truthy(xaAirProperListP(k)) &&
+    al_equal(xaAirIdentStr(head(k)), "sym") &&
+    al_equal(xaListLen(k), 2n))) {
+    const s = xaAirIdentStr(nth(1n, k));
+    if (stringp(s)) {
+      return xaAirOk(s);
+    } else {
+      return xaAirErr("air-parse: invalid switch key");
+    }
+  } else if ((pairp(k) &&
+    al_truthy(xaAirProperListP(k)) &&
+    al_equal(xaAirIdentStr(head(k)), "i") &&
+    al_equal(xaListLen(k), 2n) &&
+    numberp(nth(1n, k)))) {
+    return xaAirOk(nth(1n, k));
+  } else {
+    return xaAirErr("air-parse: invalid switch key");
+  }
+}
+
+/** Parses a single (key target) branch arm into a (sw-arm key blk-ref) record. */
+function xaAirParseSwArm(arm) {
+  if ((!(pairp(arm) && al_truthy(xaAirProperListP(arm)) && al_equal(xaListLen(arm), 2n)))) {
+    return xaAirErr("air-parse: malformed switch arm");
+  } else {
+    const kr = xaAirParseSwKey(head(arm));
+    if (al_truthy(xaAirErrP(kr))) {
+      return kr;
+    } else {
+      const br1 = xaAirParseBlkRef(nth(1n, arm));
+      if (al_truthy(xaAirErrP(br1))) {
+        return br1;
+      } else {
+        return xaAirOk([sym("sw-arm"), tail(kr), tail(br1)]);
+      }
+    }
+  }
+}
+
+/** Tail-recursively parses a list of switch arms into sw-arm records. */
+function xaAirParseSwArmsLoop(xs, acc) {
+  if ((xs === null)) {
+    return xaAirOk(reverse(acc));
+  } else {
+    const ar = xaAirParseSwArm(head(xs));
+    if (al_truthy(xaAirErrP(ar))) {
+      return ar;
+    } else {
+      return xaAirParseSwArmsLoop(tail(xs), cons(tail(ar), acc));
+    }
+  }
+}
+
+/** Checks whether an element has the 2-item proper-list shape of a grouped switch arm. */
+function xaAirGroupedSwArmElemP(a) {
+  return (pairp(a) ? (al_truthy(xaAirProperListP(a)) ? al_equal(xaListLen(a), 2n) : null) : null);
+}
+
+/** Verifies that every entry in a candidate grouped switch-arm list has valid 2-item arm shape. */
+function xaAirAllSwArmsP(xs) {
+  if ((xs === null)) {
+    return true;
+  } else if (al_truthy(xaAirGroupedSwArmElemP(head(xs)))) {
+    return xaAirAllSwArmsP(tail(xs));
+  } else {
+    return null;
+  }
+}
+
+/** Distinguishes grouped ((k blk) ...) switch syntax from flat arm lists or tagged (i/sym ...) operands. */
+function xaAirGroupedSwArmsP(r1) {
+  if ((r1 === null)) {
+    return true;
+  } else if ((pairp(r1) && al_truthy(xaAirProperListP(r1)) && al_truthy(xaAirAllSwArmsP(r1)))) {
+    const a0 = head(r1);
+    const hd = xaAirIdentStr(head(a0));
+    return ((al_bool((!(al_equal(hd, "i")))) && al_bool((!(al_equal(hd, "sym"))))) || pairp(nth(1n, a0)));
+  } else {
+    return null;
+  }
+}
+
+/** Recognizes a (default target) clause in switch and h.case forms. */
+function xaAirDefaultClauseP(x) {
+  return (
+    pairp(x)
+      ? (
+        al_truthy(xaAirProperListP(x))
+          ? (al_equal(xaListLen(x), 2n) && al_equal(xaAirIdentStr(head(x)), "default"))
+          : null
+      )
+      : null
+  );
+}
+
+/** Identifies S-expression heads that denote tagged AIR operands rather than h.case dispatch arms. */
+function xaAirOperandTagHdP(hd) {
+  return (
+    al_equal(hd, "i") ||
+    (
+      al_equal(hd, "f") ||
+      (
+        al_equal(hd, "sym") ||
+        (
+          al_equal(hd, "str") ||
+          (
+            al_equal(hd, "data") ||
+            (
+              al_equal(hd, "type") ||
+              (al_equal(hd, "kind") || (al_equal(hd, "fact") || al_equal(hd, "blk")))
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/** Parses flat h.case arguments, disambiguating (default ...), tagged operands, and (key target) arms. */
+function xaAirParseHcaseFlatLoop(xs, acc) {
+  if ((xs === null)) {
+    return xaAirOk(reverse(acc));
+  } else {
+    const x = head(xs);
+    if ((pairp(x) && al_truthy(xaAirProperListP(x)) && al_equal(xaListLen(x), 2n))) {
+      const hd = xaAirIdentStr(head(x));
+      const x1 = nth(1n, x);
+      if (al_equal(hd, "default")) {
+        const dr = xaAirParseBlkRef(x1);
+        if (al_truthy(xaAirErrP(dr))) {
+          return dr;
+        } else {
+          return xaAirParseHcaseFlatLoop(tail(xs), cons(tail(dr), acc));
+        }
+      } else if ((al_truthy(xaAirOperandTagHdP(hd)) && (!pairp(x1)))) {
+        const or1 = xaAirParseOperand(x);
+        if (al_truthy(xaAirErrP(or1))) {
+          return or1;
+        } else {
+          return xaAirParseHcaseFlatLoop(tail(xs), cons(tail(or1), acc));
+        }
+      } else {
+        const ar = xaAirParseSwArm(x);
+        if (al_truthy(xaAirErrP(ar))) {
+          return ar;
+        } else {
+          return xaAirParseHcaseFlatLoop(tail(xs), cons(tail(ar), acc));
+        }
+      }
+    } else {
+      const or1 = xaAirParseOperand(x);
+      if (al_truthy(xaAirErrP(or1))) {
+        return or1;
+      } else {
+        return xaAirParseHcaseFlatLoop(tail(xs), cons(tail(or1), acc));
+      }
+    }
+  }
+}
+
+/** Parses h.case arms and optional default target in either grouped or flat textual syntax. */
+function xaAirParseHcaseTail(rest) {
+  if ((rest === null)) {
+    return xaAirOk(null);
+  } else {
+    const r1 = head(rest);
+    const tail_2 = tail(rest);
+    if ((al_truthy(xaAirGroupedSwArmsP(r1)) &&
+      ((tail_2 === null) || al_truthy(xaAirDefaultClauseP(head(tail_2)))))) {
+      const ar = xaAirParseSwArmsLoop(r1, null);
+      if (al_truthy(xaAirErrP(ar))) {
+        return ar;
+      } else if ((tail_2 === null)) {
+        return xaAirOk(tail(ar));
+      } else {
+        const dr = xaAirParseBlkRef(nth(1n, head(tail_2)));
+        const rr = xaAirParseOpListLoop(tail(tail_2), null);
+        if (al_truthy(xaAirErrP(dr))) {
+          return dr;
+        } else if (al_truthy(xaAirErrP(rr))) {
+          return rr;
+        } else {
+          return xaAirOk(xaAppendFast(tail(ar), cons(tail(dr), tail(rr))));
+        }
+      }
+    } else {
+      return xaAirParseHcaseFlatLoop(rest, null);
+    }
+  }
+}
+
+/** Parses a leading type argument followed by standard operands for typed memory and cast ops. */
+function xaAirParseTyped0AndRest(a0, rest) {
+  const r0 = xaAirParseTypeArg0(a0);
+  if (al_truthy(xaAirErrP(r0))) {
+    return r0;
+  } else {
+    const rr = xaAirParseOpListLoop(rest, null);
+    if (al_truthy(xaAirErrP(rr))) {
+      return rr;
+    } else {
+      return xaAirOk(cons(tail(r0), tail(rr)));
+    }
+  }
+}
+
+/** Parses a leading symbol argument followed by standard operands for calls, traps, and intrinsics. */
+function xaAirParseSym0AndRest(a0, rest) {
+  const r0 = xaAirParseSymArg0(a0);
+  if (al_truthy(xaAirErrP(r0))) {
+    return r0;
+  } else {
+    const rr = xaAirParseOpListLoop(rest, null);
+    if (al_truthy(xaAirErrP(rr))) {
+      return rr;
+    } else {
+      return xaAirOk(cons(tail(r0), tail(rr)));
+    }
+  }
+}
+
+/** Parses l.tc.load/l.tc.store arguments, handling the optional leading type before the TC slot name. */
+function xaAirParseTcArgs(op, a0, rest, n) {
+  if (((al_equal(op, "l.tc.load") && (al_equal(n, 2n) || al_equal(n, 3n))) ||
+    (al_equal(op, "l.tc.store") && (al_equal(n, 3n) || al_equal(n, 4n))))) {
+    if (al_truthy(xaAirTypeFormP(a0))) {
+      const r0 = xaAirParseTypeArg0(a0);
+      const r1 = xaAirParseSymArg0(head(rest));
+      const rr = xaAirParseOpListLoop(tail(rest), null);
+      if (al_truthy(xaAirErrP(r0))) {
+        return r0;
+      } else if (al_truthy(xaAirErrP(r1))) {
+        return r1;
+      } else if (al_truthy(xaAirErrP(rr))) {
+        return rr;
+      } else {
+        return xaAirOk(cons(tail(r0), cons(tail(r1), tail(rr))));
+      }
+    } else {
+      return xaAirParseSym0AndRest(a0, rest);
+    }
+  } else {
+    return xaAirParseSym0AndRest(a0, rest);
+  }
+}
+
+/** Identifies conversion and broadcast ops that accept an optional leading target-type argument. */
+function xaAirParseOptWidthOpP(op) {
+  return (
+    al_equal(op, "l.zext") ||
+    (
+      al_equal(op, "l.sext") ||
+      (
+        al_equal(op, "l.trunc") ||
+        (
+          al_equal(op, "l.bitcast") ||
+          (
+            al_equal(op, "v.broadcast") ||
+            (al_equal(op, "v.movemask") || (al_equal(op, "v.widen") || al_equal(op, "v.extract")))
+          )
+        )
+      )
+    )
+  );
+}
+
+/** Dispatches op-specific argument parsing so bare types, symbols, kinds, facts, and h.case arms normalize cleanly. */
+function xaAirParseOpArgs(op, rawArgs) {
+  if ((rawArgs === null)) {
+    return xaAirOk(null);
+  } else {
+    const a0 = head(rawArgs);
+    const rest = tail(rawArgs);
+    const n = xaListLen(rawArgs);
+    if (al_truthy(xaAirOpTakesType0P(op))) {
+      return xaAirParseTyped0AndRest(a0, rest);
+    } else if ((al_equal(op, "l.tc.load") || al_equal(op, "l.tc.store"))) {
+      return xaAirParseTcArgs(op, a0, rest, n);
+    } else if ((al_equal(op, "l.store.wb") && al_equal(n, 4n) && al_truthy(xaAirTypeFormP(a0)))) {
+      return xaAirParseTyped0AndRest(a0, rest);
+    } else if ((al_truthy(xaAirParseOptWidthOpP(op)) && al_equal(n, 2n) && al_truthy(xaAirTypeFormP(a0)))) {
+      return xaAirParseTyped0AndRest(a0, rest);
+    } else if (al_truthy(xaAirOpTakesSym0P(op))) {
+      return xaAirParseSym0AndRest(a0, rest);
+    } else if (al_truthy(xaAirOpTakesKind0P(op))) {
+      const r0 = xaAirParseKindArg0(a0);
+      if (al_truthy(xaAirErrP(r0))) {
+        return r0;
+      } else {
+        const rr = xaAirParseOpListLoop(rest, null);
+        if (al_truthy(xaAirErrP(rr))) {
+          return rr;
+        } else {
+          return xaAirOk(cons(tail(r0), tail(rr)));
+        }
+      }
+    } else if ((al_equal(op, "h.refine") && al_equal(n, 2n))) {
+      const r0 = xaAirParseOperand(a0);
+      if (al_truthy(xaAirErrP(r0))) {
+        return r0;
+      } else {
+        const r1 = xaAirParseFactArg(nth(1n, rawArgs));
+        if (al_truthy(xaAirErrP(r1))) {
+          return r1;
+        } else {
+          return xaAirOk([tail(r0), tail(r1)]);
+        }
+      }
+    } else if ((al_equal(op, "h.catch.enter") && al_equal(n, 1n))) {
+      const br1 = (
+        (pairp(a0) && al_truthy(xaAirProperListP(a0)) && al_equal(xaAirIdentStr(head(a0)), "blk"))
+          ? xaAirParseBlkRef(tail(a0))
+          : xaAirParseBlkRef(a0)
+      );
+      if (al_truthy(xaAirErrP(br1))) {
+        return br1;
+      } else {
+        return xaAirOk([tail(br1)]);
+      }
+    } else if ((al_equal(op, "l.fcmp") &&
+      al_equal(n, 3n) &&
+      (symbolp(a0) ||
+        stringp(a0) ||
+        (pairp(a0) && al_truthy(xaAirProperListP(a0)) && al_equal(xaAirIdentStr(head(a0)), "sym"))))) {
+      return xaAirParseSym0AndRest(a0, rest);
+    } else if ((al_equal(op, "v.reduce") &&
+      (al_equal(n, 2n) || al_equal(n, 3n)) &&
+      (symbolp(a0) ||
+        stringp(a0) ||
+        (pairp(a0) && al_truthy(xaAirProperListP(a0)) && al_equal(xaAirIdentStr(head(a0)), "sym"))))) {
+      return xaAirParseSym0AndRest(a0, rest);
+    } else if ((al_equal(op, "l.fence") && al_equal(n, 1n) && symbolp(a0))) {
+      const s = xaAirIdentStr(a0);
+      if ((s === null)) {
+        return xaAirErr("air-parse: empty fence ordering");
+      } else {
+        return xaAirOk([[sym("imm-sym"), s]]);
+      }
+    } else if (al_equal(op, "h.struct.new")) {
+      const k0 = xaAirIdentStr(a0);
+      if ((stringp(k0) && (!(xaAirKindInfo(k0) === null)))) {
+        const rr = xaAirParseOpListLoop(rest, null);
+        if (al_truthy(xaAirErrP(rr))) {
+          return rr;
+        } else {
+          return xaAirOk(cons([sym("imm-kind"), k0], tail(rr)));
+        }
+      } else {
+        return xaAirParseOpListLoop(rawArgs, null);
+      }
+    } else if ((al_equal(op, "h.struct.get") && al_equal(n, 3n))) {
+      const k0 = xaAirIdentStr(a0);
+      if ((stringp(k0) && (!(xaAirKindInfo(k0) === null)))) {
+        const rr = xaAirParseOpListLoop(rest, null);
+        if (al_truthy(xaAirErrP(rr))) {
+          return rr;
+        } else {
+          return xaAirOk(cons([sym("imm-kind"), k0], tail(rr)));
+        }
+      } else {
+        return xaAirParseOpListLoop(rawArgs, null);
+      }
+    } else if (al_equal(op, "h.case")) {
+      const r0 = xaAirParseOperand(a0);
+      if (al_truthy(xaAirErrP(r0))) {
+        return r0;
+      } else {
+        const rr = xaAirParseHcaseTail(rest);
+        if (al_truthy(xaAirErrP(rr))) {
+          return rr;
+        } else {
+          return xaAirOk(cons(tail(r0), tail(rr)));
+        }
+      }
+    } else {
+      return xaAirParseOpListLoop(rawArgs, null);
+    }
+  }
+}
+
+/** Parses a single SSA destination as either a bare name (defaulting to val) or (name type). */
+function xaAirParseDstSpec(spec) {
+  if (symbolp(spec)) {
+    const nm = xaAirValIdentStr(spec);
+    if ((nm === null)) {
+      return xaAirErr("air-parse: invalid dst name");
+    } else {
+      return xaAirOk([nm, "val"]);
+    }
+  } else if (stringp(spec)) {
+    const nm = xaAirValIdentStr(spec);
+    if ((nm === null)) {
+      return xaAirErr("air-parse: invalid dst name");
+    } else {
+      return xaAirOk([nm, "val"]);
+    }
+  } else if ((pairp(spec) && al_truthy(xaAirProperListP(spec)) && al_equal(xaListLen(spec), 2n))) {
+    const nm = xaAirValIdentStr(head(spec));
+    if ((nm === null)) {
+      return xaAirErr("air-parse: dst name must be non-empty symbol or string (not t)");
+    } else {
+      const tr = xaAirParseType(nth(1n, spec));
+      if (al_truthy(xaAirErrP(tr))) {
+        return tr;
+      } else {
+        return xaAirOk([nm, tail(tr)]);
+      }
+    }
+  } else {
+    return xaAirErr("air-parse: malformed dst spec");
+  }
+}
+
+/** Tail-recursively parses a multi-destination list for instructions returning multiple SSA values. */
+function xaAirParseDstsLoop(xs, acc) {
+  if ((xs === null)) {
+    return xaAirOk(reverse(acc));
+  } else {
+    const dr = xaAirParseDstSpec(head(xs));
+    if (al_truthy(xaAirErrP(dr))) {
+      return dr;
+    } else {
+      return xaAirParseDstsLoop(tail(xs), cons(tail(dr), acc));
+    }
+  }
+}
+
+/** Disambiguates a single typed destination (v i64) from a 2-element list of untyped destinations. */
+function xaAirSingleTypedDstP(dstForm) {
+  if ((pairp(dstForm) && al_truthy(xaAirProperListP(dstForm)) && al_equal(xaListLen(dstForm), 2n))) {
+    const nm = head(dstForm);
+    const ty = nth(1n, dstForm);
+    return (
+      al_bool((!(xaAirValIdentStr(nm) === null))) &&
+      al_bool((!al_truthy(xaAirErrP(xaAirParseType(ty)))))
+    );
+  } else {
+    return null;
+  }
+}
+
+/** Parses the destination clause of (= dst ...) for bare, single-typed, or multi-value bindings. */
+function xaAirParseDsts(dstForm) {
+  if ((dstForm === null)) {
+    return xaAirOk(null);
+  } else if (symbolp(dstForm)) {
+    const nm = xaAirValIdentStr(dstForm);
+    if ((nm === null)) {
+      return xaAirErr("air-parse: invalid dst name");
+    } else {
+      return xaAirOk([[nm, "val"]]);
+    }
+  } else if (al_truthy(xaAirSingleTypedDstP(dstForm))) {
+    const tr = xaAirParseType(nth(1n, dstForm));
+    return xaAirOk([[xaAirValIdentStr(head(dstForm)), tail(tr)]]);
+  } else if ((pairp(dstForm) && al_truthy(xaAirProperListP(dstForm)))) {
+    return xaAirParseDstsLoop(dstForm, null);
+  } else {
+    return xaAirErr("air-parse: malformed dst list");
+  }
+}
+
+/** Parses a single AIR instruction in either (= dst (op ...)) or void (op ...) form with trailing clauses. */
+function xaAirParseInst(form) {
+  if ((!(pairp(form) && al_truthy(xaAirProperListP(form))))) {
+    return xaAirErr("air-parse: malformed instruction");
+  } else {
+    const hd = xaAirIdentStr(head(form));
+    if (al_equal(hd, "=")) {
+      if ((xaListLen(form) < 3n)) {
+        return xaAirErr("air-parse: (= dst (op ...)) requires dst and op form");
+      } else {
+        const dr = xaAirParseDsts(nth(1n, form));
+        const opform = nth(2n, form);
+        const clauses = tail(tail(tail(form)));
+        if (al_truthy(xaAirErrP(dr))) {
+          return dr;
+        } else if ((tail(dr) === null)) {
+          return xaAirErr("air-parse: = requires at least one destination");
+        } else if ((!(pairp(opform) && al_truthy(xaAirProperListP(opform))))) {
+          return xaAirErr("air-parse: expected (op args...) in =");
+        } else {
+          const op = xaAirIdentStr(head(opform));
+          if ((op === null)) {
+            return xaAirErr("air-parse: op must be non-empty symbol or string");
+          } else {
+            const ar = xaAirParseOpArgs(op, tail(opform));
+            const cr = xaAirParseClausesLoop(clauses, null, null, null);
+            if (al_truthy(xaAirErrP(ar))) {
+              return ar;
+            } else if (al_truthy(xaAirErrP(cr))) {
+              return cr;
+            } else {
+              const cinfo = tail(cr);
+              return xaAirOk(xaAirMkInst(tail(dr), op, tail(ar), nth(0n, cinfo), nth(1n, cinfo), nth(2n, cinfo)));
+            }
+          }
+        }
+      }
+    } else {
+      const split = xaAirSplitTailClausesLoop(reverse(tail(form)), null);
+      const rawArgs = head(split);
+      const clauses = tail(split);
+      if ((hd === null)) {
+        return xaAirErr("air-parse: op must be non-empty symbol or string");
+      } else {
+        const ar = xaAirParseOpArgs(hd, rawArgs);
+        const cr = xaAirParseClausesLoop(clauses, null, null, null);
+        if (al_truthy(xaAirErrP(ar))) {
+          return ar;
+        } else if (al_truthy(xaAirErrP(cr))) {
+          return cr;
+        } else {
+          const cinfo = tail(cr);
+          return xaAirOk(xaAirMkInst(null, hd, tail(ar), nth(0n, cinfo), nth(1n, cinfo), nth(2n, cinfo)));
+        }
+      }
+    }
+  }
+}
+
+/** Parses a jump terminator supporting both (jump (blk args...)) and shorthand (jump blk args...). */
+function xaAirParseJumpTerm(rawArgs) {
+  if ((rawArgs === null)) {
+    return xaAirErr("air-parse: jump requires target block");
+  } else if ((al_equal(xaListLen(rawArgs), 1n) && pairp(head(rawArgs)))) {
+    const br1 = xaAirParseBlkRef(head(rawArgs));
+    if (al_truthy(xaAirErrP(br1))) {
+      return br1;
+    } else {
+      return xaAirOk([tail(br1)]);
+    }
+  } else {
+    const bn = xaAirIdentStr(head(rawArgs));
+    if ((bn === null)) {
+      return xaAirErr("air-parse: jump target must be block name");
+    } else {
+      const ar = xaAirParseBlkRefArgs(tail(rawArgs), null);
+      if (al_truthy(xaAirErrP(ar))) {
+        return ar;
+      } else {
+        return xaAirOk([[sym("blk-ref"), bn, tail(ar)]]);
+      }
+    }
+  }
+}
+
+/** Parses a conditional br terminator's condition operand and true/false block references. */
+function xaAirParseBrTerm(rawArgs) {
+  if ((!(al_equal(xaListLen(rawArgs), 3n)))) {
+    return xaAirErr("air-parse: br requires cond and 2 branch targets");
+  } else {
+    const cnd = xaAirParseOperand(nth(0n, rawArgs));
+    const b1 = xaAirParseBlkRef(nth(1n, rawArgs));
+    const b2 = xaAirParseBlkRef(nth(2n, rawArgs));
+    if (al_truthy(xaAirErrP(cnd))) {
+      return cnd;
+    } else if (al_truthy(xaAirErrP(b1))) {
+      return b1;
+    } else if (al_truthy(xaAirErrP(b2))) {
+      return b2;
+    } else {
+      return xaAirOk([tail(cnd), tail(b1), tail(b2)]);
+    }
+  }
+}
+
+/** Splits flat switch arguments at the (default ...) clause into arms, default, and trailing clauses. */
+function xaAirSplitSwitchFlat(xs, acc) {
+  if ((xs === null)) {
+    return xaAirErr("air-parse: switch missing (default ...) clause");
+  } else if (al_truthy(xaAirDefaultClauseP(head(xs)))) {
+    return xaAirOk([reverse(acc), head(xs), tail(xs)]);
+  } else {
+    return xaAirSplitSwitchFlat(tail(xs), cons(head(xs), acc));
+  }
+}
+
+/** Parses a switch terminator in grouped or flat arm syntax along with its default target and clauses. */
+function xaAirParseSwitchTerm(rawArgs) {
+  if ((xaListLen(rawArgs) < 2n)) {
+    return xaAirErr("air-parse: switch requires value, arms, and default");
+  } else {
+    const vr = xaAirParseOperand(head(rawArgs));
+    const rest = tail(rawArgs);
+    if (al_truthy(xaAirErrP(vr))) {
+      return vr;
+    } else {
+      const r1 = head(rest);
+      if ((al_truthy(xaAirGroupedSwArmsP(r1)) &&
+        (xaListLen(rest) >= 2n) &&
+        al_truthy(xaAirDefaultClauseP(nth(1n, rest))))) {
+        const ar = xaAirParseSwArmsLoop(r1, null);
+        const dr = xaAirParseBlkRef(nth(1n, nth(1n, rest)));
+        const cr = xaAirParseClausesLoop(tail(tail(rest)), null, null, null);
+        if (al_truthy(xaAirErrP(ar))) {
+          return ar;
+        } else if (al_truthy(xaAirErrP(dr))) {
+          return dr;
+        } else if (al_truthy(xaAirErrP(cr))) {
+          return cr;
+        } else {
+          return xaAirOk([cons(tail(vr), xaAppendFast(tail(ar), [tail(dr)])), tail(cr)]);
+        }
+      } else {
+        const sr = xaAirSplitSwitchFlat(rest, null);
+        if (al_truthy(xaAirErrP(sr))) {
+          return sr;
+        } else {
+          const sinfo = tail(sr);
+          const ar = xaAirParseSwArmsLoop(nth(0n, sinfo), null);
+          const dr = xaAirParseBlkRef(nth(1n, nth(1n, sinfo)));
+          const cr = xaAirParseClausesLoop(nth(2n, sinfo), null, null, null);
+          if (al_truthy(xaAirErrP(ar))) {
+            return ar;
+          } else if (al_truthy(xaAirErrP(dr))) {
+            return dr;
+          } else if (al_truthy(xaAirErrP(cr))) {
+            return cr;
+          } else {
+            return xaAirOk([cons(tail(vr), xaAppendFast(tail(ar), [tail(dr)])), tail(cr)]);
+          }
+        }
+      }
+    }
+  }
+}
+
+/** Validates that a parsed terminator carries no (facts ...) clause and constructs the air-term record. */
+function xaAirFinishTerm(op, args, ci) {
+  if ((!(nth(0n, ci) === null))) {
+    return xaAirErr("air-parse: terminators cannot have (facts ...) clause");
+  } else {
+    return xaAirOk(xaAirMkTerm(op, args, nth(1n, ci), nth(2n, ci)));
+  }
+}
+
+/** Parses a basic block's final terminator form (br, switch, jump, ret, tailcall, trap, unreachable, h.catch-ret). */
+function xaAirParseTerm(form) {
+  if ((!(pairp(form) && al_truthy(xaAirProperListP(form))))) {
+    return xaAirErr("air-parse: malformed terminator");
+  } else {
+    const op = xaAirIdentStr(head(form));
+    if ((op === null)) {
+      return xaAirErr("air-parse: terminator op must be symbol or string");
+    } else if (al_equal(op, "=")) {
+      return xaAirErr("air-parse: block cannot end with = instruction");
+    } else if (al_equal(op, "br")) {
+      const raw = tail(form);
+      if ((xaListLen(raw) < 3n)) {
+        return xaAirErr("air-parse: br requires cond and 2 targets");
+      } else {
+        const fixed = [nth(0n, raw), nth(1n, raw), nth(2n, raw)];
+        const clauses = tail(tail(tail(raw)));
+        const brr = xaAirParseBrTerm(fixed);
+        const cr = xaAirParseClausesLoop(clauses, null, null, null);
+        if (al_truthy(xaAirErrP(brr))) {
+          return brr;
+        } else if (al_truthy(xaAirErrP(cr))) {
+          return cr;
+        } else {
+          return xaAirFinishTerm(op, tail(brr), tail(cr));
+        }
+      }
+    } else if (al_equal(op, "switch")) {
+      const swr = xaAirParseSwitchTerm(tail(form));
+      if (al_truthy(xaAirErrP(swr))) {
+        return swr;
+      } else {
+        const swi = tail(swr);
+        return xaAirFinishTerm(op, nth(0n, swi), nth(1n, swi));
+      }
+    } else if (al_equal(op, "jump")) {
+      const raw = tail(form);
+      if ((raw === null)) {
+        return xaAirErr("air-parse: jump requires target block");
+      } else {
+        const split = xaAirSplitTailClausesLoop(reverse(tail(raw)), null);
+        const rawArgs = cons(head(raw), head(split));
+        const clauses = tail(split);
+        const ar = xaAirParseJumpTerm(rawArgs);
+        const cr = xaAirParseClausesLoop(clauses, null, null, null);
+        if (al_truthy(xaAirErrP(ar))) {
+          return ar;
+        } else if (al_truthy(xaAirErrP(cr))) {
+          return cr;
+        } else {
+          return xaAirFinishTerm(op, tail(ar), tail(cr));
+        }
+      }
+    } else {
+      const split = xaAirSplitTailClausesLoop(reverse(tail(form)), null);
+      const rawArgs = head(split);
+      const clauses = tail(split);
+      const ar = xaAirParseOpArgs(op, rawArgs);
+      const cr = xaAirParseClausesLoop(clauses, null, null, null);
+      if (al_truthy(xaAirErrP(ar))) {
+        return ar;
+      } else if (al_truthy(xaAirErrP(cr))) {
+        return cr;
+      } else {
+        return xaAirFinishTerm(op, tail(ar), tail(cr));
+      }
+    }
+  }
+}
+
+/** Tests whether an opcode mnemonic names a block terminator rather than an ordinary instruction. */
+function xaAirTermOpP(op) {
+  const info = xaAirOpInfoTerm(op);
+  return al_bool((!(info === null)));
+}
+
+/** Tail-recursively parses a list of non-empty symbol or string attribute tags. */
+function xaAirParseStrAttrsLoop(xs, acc) {
+  if ((xs === null)) {
+    return xaAirOk(reverse(acc));
+  } else {
+    const s = xaAirIdentStr(head(xs));
+    if (stringp(s)) {
+      return xaAirParseStrAttrsLoop(tail(xs), cons(s, acc));
+    } else {
+      return xaAirErr("air-parse: attr must be non-empty symbol or string");
+    }
+  }
+}
+
+/** Parses a block's body forms into sequential instructions and requires the final form to be a terminator. */
+function xaAirParseBlkInstsLoop(xs, acc) {
+  if ((xs === null)) {
+    return xaAirErr("air-parse: block missing terminator");
+  } else if ((tail(xs) === null)) {
+    const lastf = head(xs);
+    if ((!(pairp(lastf) && al_truthy(xaAirProperListP(lastf))))) {
+      return xaAirErr("air-parse: malformed block terminator");
+    } else {
+      const hd = xaAirIdentStr(head(lastf));
+      if (al_equal(hd, "=")) {
+        return xaAirErr("air-parse: block cannot end with = instruction");
+      } else if ((stringp(hd) && (!al_truthy(xaAirTermOpP(hd))) && (!(xaAirOpInfo(hd) === null)))) {
+        return xaAirErr(("air-parse: block missing terminator after " + hd));
+      } else {
+        const tr = xaAirParseTerm(lastf);
+        if (al_truthy(xaAirErrP(tr))) {
+          return tr;
+        } else {
+          return xaAirOk(cons(reverse(acc), tail(tr)));
+        }
+      }
+    }
+  } else {
+    const ir = xaAirParseInst(head(xs));
+    if (al_truthy(xaAirErrP(ir))) {
+      return ir;
+    } else {
+      return xaAirParseBlkInstsLoop(tail(xs), cons(tail(ir), acc));
+    }
+  }
+}
+
+/** Parses a (block name (params...) [(attrs ...)] insts... term) form into an air-blk record. */
+function xaAirParseBlock(form, blkId) {
+  if ((!(pairp(form) && al_truthy(xaAirProperListP(form)) && (xaListLen(form) >= 4n)))) {
+    return xaAirErr("air-parse: malformed block form");
+  } else {
+    const hd = xaAirIdentStr(head(form));
+    const bname = xaAirIdentStr(nth(1n, form));
+    const pforms = nth(2n, form);
+    const rest = tail(tail(tail(form)));
+    if ((!(al_equal(hd, "block")))) {
+      return xaAirErr("air-parse: expected (block ...)");
+    } else if ((bname === null)) {
+      return xaAirErr("air-parse: block name must be non-empty symbol or string");
+    } else if ((!al_truthy(xaAirProperListP(pforms)))) {
+      return xaAirErr("air-parse: block params must be a proper list");
+    } else {
+      const pr = xaAirParseParamsLoop(pforms, null);
+      if (al_truthy(xaAirErrP(pr))) {
+        return pr;
+      } else {
+        const hasAttrs = (
+          pairp(rest)
+            ? (
+              pairp(head(rest))
+                ? (
+                  al_truthy(xaAirProperListP(head(rest)))
+                    ? al_equal(xaAirIdentStr(head(head(rest))), "attrs")
+                    : null
+                )
+                : null
+            )
+            : null
+        );
+        const ar = (al_truthy(hasAttrs) ? xaAirParseStrAttrsLoop(tail(head(rest)), null) : xaAirOk(null));
+        const body = (al_truthy(hasAttrs) ? tail(rest) : rest);
+        if (al_truthy(xaAirErrP(ar))) {
+          return ar;
+        } else {
+          const br1 = xaAirParseBlkInstsLoop(body, null);
+          if (al_truthy(xaAirErrP(br1))) {
+            return br1;
+          } else {
+            const ilist = head(tail(br1));
+            const term = tail(tail(br1));
+            return xaAirOk(xaAirMkBlk(blkId, bname, tail(pr), xaAirListToVec(ilist), term, tail(ar)));
+          }
+        }
+      }
+    }
+  }
+}
+
+/** Registers block parameter SSA bindings into the function value table, rejecting duplicate names. */
+function xaAirRegParamsValtbl(params, blkId, valtbl, valordRev, vid) {
+  if ((params === null)) {
+    return xaAirOk([valtbl, valordRev, vid]);
+  } else {
+    const p = head(params);
+    const pname = nth(0n, p);
+    const pty = nth(1n, p);
+    const pfacts = nth(2n, p);
+    if (al_truthy(xaSbHasP(pname, valtbl))) {
+      return xaAirErr(("air-parse: duplicate SSA value " + pname));
+    } else {
+      return xaAirRegParamsValtbl(tail(params), blkId, xaSbPut(pname, [vid, pty, pfacts, blkId, -1n, "param"], valtbl), cons(pname, valordRev), al_wrap((vid + 1n)));
+    }
+  }
+}
+
+/** Registers an instruction's SSA destination bindings into the value table, rejecting duplicate names. */
+function xaAirRegDstsValtbl(dsts, op, facts, blkId, idx, valtbl, valordRev, vid) {
+  if ((dsts === null)) {
+    return xaAirOk([valtbl, valordRev, vid]);
+  } else {
+    const d = head(dsts);
+    const dname = nth(0n, d);
+    const dty = nth(1n, d);
+    if (al_truthy(xaSbHasP(dname, valtbl))) {
+      return xaAirErr(("air-parse: duplicate SSA value " + dname));
+    } else {
+      return xaAirRegDstsValtbl(tail(dsts), op, facts, blkId, idx, xaSbPut(dname, [vid, dty, facts, blkId, idx, op], valtbl), cons(dname, valordRev), al_wrap((vid + 1n)));
+    }
+  }
+}
+
+/** Walks all instructions in a block to populate the function's SSA value table and definition order. */
+function xaAirRegInstsValtbl(insts, i, n, blkId, valtbl, valordRev, vid) {
+  if ((i >= n)) {
+    return xaAirOk([valtbl, valordRev, vid]);
+  } else {
+    const ins = al_vec_ref(insts, i);
+    const dsts = xaAirInstDsts(ins);
+    const op = xaAirInstOp(ins);
+    const facts = xaAirInstFacts(ins);
+    const str_2 = xaAirRegDstsValtbl(dsts, op, facts, blkId, i, valtbl, valordRev, vid);
+    if (al_truthy(xaAirErrP(str_2))) {
+      return str_2;
+    } else {
+      const st = tail(str_2);
+      return xaAirRegInstsValtbl(insts, al_wrap((i + 1n)), n, blkId, nth(0n, st), nth(1n, st), nth(2n, st));
+    }
+  }
+}
+
+/** Parses all blocks in a function while building its value table, definition order, and block-name index. */
+function xaAirParseBlocksLoop(bforms, blkId, blkAcc, valtbl, valordRev, vid, blkidx) {
+  if ((bforms === null)) {
+    return xaAirOk([reverse(blkAcc), valtbl, reverse(valordRev), blkidx]);
+  } else {
+    const br1 = xaAirParseBlock(head(bforms), blkId);
+    if (al_truthy(xaAirErrP(br1))) {
+      return br1;
+    } else {
+      const blk = tail(br1);
+      const bname = xaAirBlkName(blk);
+      const nblkidx = ((!(al_truthy(xaSbHasP(bname, blkidx)))) ? xaSbPut(bname, blkId, blkidx) : blkidx);
+      const stpr = xaAirRegParamsValtbl(xaAirBlkParams(blk), blkId, valtbl, valordRev, vid);
+      if (al_truthy(xaAirErrP(stpr))) {
+        return stpr;
+      } else {
+        const stp = tail(stpr);
+        const insts = xaAirBlkInsts(blk);
+        const stir = xaAirRegInstsValtbl(insts, 0n, al_len(insts), blkId, nth(0n, stp), nth(1n, stp), nth(2n, stp));
+        if (al_truthy(xaAirErrP(stir))) {
+          return stir;
+        } else {
+          const sti = tail(stir);
+          return xaAirParseBlocksLoop(tail(bforms), al_wrap((blkId + 1n)), cons(blk, blkAcc), nth(0n, sti), nth(1n, sti), nth(2n, sti), nblkidx);
+        }
+      }
+    }
+  }
+}
+
+/** Validates that an (entry ...) function attribute lists at least one valid exported alias. */
+function xaAirEntryAttrValidP(xs) {
+  return (pairp(xs) ? xaAirEntryAliasesOkP(xs) : null);
+}
+
+/** Checks that every entry-point alias in an (entry ...) attribute is a non-empty string or non-t symbol. */
+function xaAirEntryAliasesOkP(xs) {
+  if ((xs === null)) {
+    return true;
+  } else {
+    const a = head(xs);
+    if (((stringp(a) && (al_len(a) > 0n)) ||
+      (symbolp(a) && (!(al_equal(a, true))) && (al_len(symbolToString(a)) > 0n)))) {
+      return xaAirEntryAliasesOkP(tail(xs));
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Parses a function's (attrs ...) clause, folding effects/caps bitmasks and preserving extra attributes. */
+function xaAirParseFnAttrsLoop(xs, effs, caps, attrs) {
+  if ((xs === null)) {
+    return xaAirOk([effs, caps, reverse(attrs)]);
+  } else {
+    const x = head(xs);
+    if ((pairp(x) && al_truthy(xaAirProperListP(x)) && al_equal(xaAirIdentStr(head(x)), "effects"))) {
+      const er = xaAirParseEffsLoop(tail(x), effs);
+      if (al_truthy(xaAirErrP(er))) {
+        return er;
+      } else {
+        return xaAirParseFnAttrsLoop(tail(xs), tail(er), caps, attrs);
+      }
+    } else if ((pairp(x) && al_truthy(xaAirProperListP(x)) && al_equal(xaAirIdentStr(head(x)), "caps"))) {
+      const cr = xaAirParseCapsLoop(tail(x), caps);
+      if (al_truthy(xaAirErrP(cr))) {
+        return cr;
+      } else {
+        return xaAirParseFnAttrsLoop(tail(xs), effs, tail(cr), attrs);
+      }
+    } else if ((pairp(x) && al_truthy(xaAirProperListP(x)) && al_equal(xaAirIdentStr(head(x)), "entry"))) {
+      if (al_truthy(xaAirEntryAttrValidP(tail(x)))) {
+        return xaAirParseFnAttrsLoop(tail(xs), effs, caps, cons(cons(sym("entry"), tail(x)), attrs));
+      } else {
+        return xaAirErr("air-parse: (entry ...) requires non-empty string or symbol aliases");
+      }
+    } else if ((symbolp(x) || stringp(x))) {
+      const s = xaAirIdentStr(x);
+      if (stringp(s)) {
+        return xaAirParseFnAttrsLoop(tail(xs), effs, caps, cons(s, attrs));
+      } else {
+        return xaAirErr("air-parse: empty function attr");
+      }
+    } else if ((pairp(x) && al_truthy(xaAirProperListP(x)))) {
+      return xaAirParseFnAttrsLoop(tail(xs), effs, caps, cons(x, attrs));
+    } else {
+      return xaAirErr("air-parse: invalid function attr");
+    }
+  }
+}
+
+/** Parses a (func name (params) [-> (rets)] [(attrs ...)] blocks...) form into an air-fn record. */
+function xaAirParseFunc(form) {
+  if ((!(pairp(form) && al_truthy(xaAirProperListP(form)) && (xaListLen(form) >= 4n)))) {
+    return xaAirErr("air-parse: malformed func form");
+  } else {
+    const hd = xaAirIdentStr(head(form));
+    const fname = xaAirIdentStr(nth(1n, form));
+    const pforms = nth(2n, form);
+    const afterP = tail(tail(tail(form)));
+    if ((!(al_equal(hd, "func")))) {
+      return xaAirErr("air-parse: expected (func ...)");
+    } else if ((fname === null)) {
+      return xaAirErr("air-parse: func name must be non-empty symbol or string");
+    } else if ((!al_truthy(xaAirProperListP(pforms)))) {
+      return xaAirErr("air-parse: func params must be a proper list");
+    } else {
+      const pr = xaAirParseParamsLoop(pforms, null);
+      if (al_truthy(xaAirErrP(pr))) {
+        return pr;
+      } else {
+        const dpr = xaAirCheckDupParamsLoop(tail(pr), null);
+        if (al_truthy(xaAirErrP(dpr))) {
+          return dpr;
+        } else {
+          const hasArrow = (pairp(afterP) && al_equal(xaAirIdentStr(head(afterP)), "->"));
+          const rr = (
+            al_truthy(hasArrow)
+              ? (
+                (pairp(tail(afterP)) && al_truthy(xaAirProperListP(nth(1n, afterP))))
+                  ? xaAirParseRetsLoop(nth(1n, afterP), null)
+                  : xaAirErr("air-parse: -> must be followed by proper return type list")
+              )
+              : xaAirOk(null)
+          );
+          const body0 = (al_truthy(hasArrow) ? tail(tail(afterP)) : afterP);
+          if (al_truthy(xaAirErrP(rr))) {
+            return rr;
+          } else {
+            const hasAttrs = (
+              pairp(body0)
+                ? (
+                  pairp(head(body0))
+                    ? (
+                      al_truthy(xaAirProperListP(head(body0)))
+                        ? al_equal(xaAirIdentStr(head(head(body0))), "attrs")
+                        : null
+                    )
+                    : null
+                )
+                : null
+            );
+            const ar = (
+              al_truthy(hasAttrs)
+                ? xaAirParseFnAttrsLoop(tail(head(body0)), 0n, 0n, null)
+                : xaAirOk([0n, 0n, null])
+            );
+            const bforms = (al_truthy(hasAttrs) ? tail(body0) : body0);
+            if (al_truthy(xaAirErrP(ar))) {
+              return ar;
+            } else if ((bforms === null)) {
+              return xaAirErr("air-parse: func requires at least one block");
+            } else {
+              const br1 = xaAirParseBlocksLoop(bforms, 0n, null, null, null, 0n, null);
+              if (al_truthy(xaAirErrP(br1))) {
+                return br1;
+              } else {
+                const ai = tail(ar);
+                const bi = tail(br1);
+                return xaAirOk(
+                  xaAirMkFn(
+                    fname,
+                    tail(pr),
+                    tail(rr),
+                    nth(0n, ai),
+                    nth(1n, ai),
+                    xaAirListToVec(nth(0n, bi)),
+                    nth(1n, bi),
+                    nth(2n, bi),
+                    nth(3n, bi),
+                    nth(2n, ai)
+                  )
+                );
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+/** Tests whether a value is a non-float integer in the unsigned byte range 0..255. */
+function xaAirVByteIntP(x) {
+  return (numberp(x) && (al_bool((!f64p(x))) && (al_bool((x >= 0n)) && al_bool((x <= 255n)))));
+}
+
+/** Validates that a proper list contains only unsigned byte integers (0..255) for static data payloads. */
+function xaAirVByteListOkP(xs) {
+  if ((xs === null)) {
+    return true;
+  } else if (pairp(xs)) {
+    if (al_truthy(xaAirVByteIntP(head(xs)))) {
+      return xaAirVByteListOkP(tail(xs));
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Tail-recursively verifies that every element of a vector is an unsigned byte (0..255). */
+function xaAirVByteVecOkLoop(v, i, n) {
+  if ((i >= n)) {
+    return true;
+  } else if (al_truthy(xaAirVByteIntP(al_vec_ref(v, i)))) {
+    return xaAirVByteVecOkLoop(v, al_wrap((i + 1n)), n);
+  } else {
+    return null;
+  }
+}
+
+/** Tests whether a value is a vector of valid unsigned bytes (0..255). */
+function xaAirVByteVecOkP(v) {
+  return (vecp(v) ? xaAirVByteVecOkLoop(v, 0n, al_len(v)) : null);
+}
+
+/** Validates static (data ...) payload shapes for bytes (string/byte-list/byte-vec) and raw (plus integers). */
+function xaAirVDataPayloadOkP(kind, payload) {
+  if (al_equal(kind, "bytes")) {
+    return (stringp(payload) ? true : al_or(xaAirVByteListOkP(payload), () => xaAirVByteVecOkP(payload)));
+  } else if (al_equal(kind, "raw")) {
+    return (
+      (numberp(payload) && (!f64p(payload)))
+        ? true
+        : (stringp(payload) ? true : al_or(xaAirVByteListOkP(payload), () => xaAirVByteVecOkP(payload)))
+    );
+  } else {
+    return true;
+  }
+}
+
+/** Checks whether a static data kind is a known heap header kind, bytes, or raw. */
+function xaAirDataKindValidP(k) {
+  return (al_bool((!(xaAirKindInfo(k) === null))) || (al_equal(k, "bytes") || al_equal(k, "raw")));
+}
+
+/** Parses a module-level (data label kind payload) declaration after validating its kind and payload. */
+function xaAirParseData(form) {
+  if ((!(pairp(form) && al_truthy(xaAirProperListP(form)) && al_equal(xaListLen(form), 4n)))) {
+    return xaAirErr("air-parse: (data LABEL KIND PAYLOAD) expects 3 arguments");
+  } else {
+    const lbl = xaAirIdentStr(nth(1n, form));
+    const kind = xaAirIdentStr(nth(2n, form));
+    const payload = nth(3n, form);
+    if (((!stringp(lbl)) || (!stringp(kind)))) {
+      return xaAirErr("air-parse: data label and kind must be non-empty symbols or strings");
+    } else if ((!al_truthy(xaAirDataKindValidP(kind)))) {
+      return xaAirErr(("air-parse: invalid data kind " + kind));
+    } else if ((!(al_truthy(xaAirVDataPayloadOkP(kind, payload))))) {
+      return xaAirErr(xaCat4("air-parse: invalid ", kind, " data payload on ", lbl));
+    } else {
+      return xaAirOk([lbl, kind, payload]);
+    }
+  }
+}
+
+/** Partitions top-level module body forms into (attrs ...), (data ...), and (func ...) lists. */
+function xaAirParseModItems(items, dataAcc, fnAcc, attrAcc) {
+  if ((items === null)) {
+    return xaAirOk([reverse(dataAcc), reverse(fnAcc), reverse(attrAcc)]);
+  } else {
+    const it = head(items);
+    if ((!(pairp(it) && al_truthy(xaAirProperListP(it))))) {
+      return xaAirErr("air-parse: malformed module item");
+    } else {
+      const hd = xaAirIdentStr(head(it));
+      if (al_equal(hd, "attrs")) {
+        const ar = xaAirParseStrAttrsLoop(tail(it), null);
+        if (al_truthy(xaAirErrP(ar))) {
+          return ar;
+        } else {
+          return xaAirParseModItems(tail(items), dataAcc, fnAcc, xaRevPrepend(tail(ar), attrAcc));
+        }
+      } else if (al_equal(hd, "data")) {
+        const dr = xaAirParseData(it);
+        if (al_truthy(xaAirErrP(dr))) {
+          return dr;
+        } else {
+          return xaAirParseModItems(tail(items), cons(tail(dr), dataAcc), fnAcc, attrAcc);
+        }
+      } else if (al_equal(hd, "func")) {
+        const fr = xaAirParseFunc(it);
+        if (al_truthy(xaAirErrP(fr))) {
+          return fr;
+        } else {
+          return xaAirParseModItems(tail(items), dataAcc, cons(tail(fr), fnAcc), attrAcc);
+        }
+      } else {
+        return xaAirErr(("air-parse: unknown module item " + (stringp(hd) ? hd : "")));
+      }
+    }
+  }
+}
+
+/** Parses an (air-module name ...) S-expression into a complete air-mod record. */
+function xaAirParseMod(form) {
+  if ((!(pairp(form) && al_truthy(xaAirProperListP(form)) && (xaListLen(form) >= 2n)))) {
+    return xaAirErr("air-parse: expected (air-module NAME ...)");
+  } else {
+    const hd = xaAirIdentStr(head(form));
+    const mname = xaAirIdentStr(nth(1n, form));
+    if ((!(al_equal(hd, "air-module")))) {
+      return xaAirErr("air-parse: expected air-module");
+    } else if ((mname === null)) {
+      return xaAirErr("air-parse: module name must be non-empty symbol or string");
+    } else {
+      const ir = xaAirParseModItems(tail(tail(form)), null, null, null);
+      if (al_truthy(xaAirErrP(ir))) {
+        return ir;
+      } else {
+        const info = tail(ir);
+        return xaAirOk(xaAirMkMod(mname, nth(0n, info), nth(1n, info), nth(2n, info)));
+      }
+    }
+  }
+}
+
+/** Reads textual AIR source via xa-std-parse-lisp and parses its single top-level air-module. */
+function xaAirParseStr(src) {
+  if ((!stringp(src))) {
+    return xaAirErr("air-parse: expected string source");
+  } else {
+    const forms = xaStdParseLisp(src);
+    if ((forms === null)) {
+      return xaAirErr("air-parse: empty input");
+    } else if ((!al_truthy(xaAirProperListP(forms)))) {
+      return xaAirErr("air-parse: malformed top-level forms");
+    } else if (pairp(tail(forms))) {
+      return xaAirErr("air-parse: expected single air-module form");
+    } else {
+      return xaAirParseMod(head(forms));
+    }
+  }
+}
+
+/** Renders a normalized scalar or SIMD vector AIR type to its canonical S-expression string. */
+/** @returns {string} */
+function xaAirFmtType(ty) {
+  if (stringp(ty)) {
+    return xaAirSymRepr(ty);
+  } else if ((pairp(ty) && al_equal(head(ty), sym("vec")))) {
+    return xaCat5("(v ", xaAirSymRepr(nth(1n, ty)), " ", numberToString(nth(2n, ty)), ")");
+  } else {
+    return "val";
+  }
+}
+
+/** Renders an atomic or structured AIR refinement fact (kind, tag, range, len-of) to canonical text. */
+/** @returns {string} */
+function xaAirFmtFact(f) {
+  if (stringp(f)) {
+    return xaAirSymRepr(f);
+  } else if (pairp(f)) {
+    const hd = head(f);
+    if (al_equal(hd, "kind")) {
+      return ("(kind " + (xaAirSymRepr(nth(1n, f)) + ")"));
+    } else if (al_equal(hd, "tag")) {
+      return ("(tag " + (numberToString(nth(1n, f)) + ")"));
+    } else if (al_equal(hd, "range")) {
+      return xaCat5("(range ", numberToString(nth(1n, f)), " ", numberToString(nth(2n, f)), ")");
+    } else if (al_equal(hd, "len-of")) {
+      return ("(len-of " + (xaAirSymRepr(nth(1n, f)) + ")"));
+    } else {
+      return xaStdFormatSexp(f);
+    }
+  } else {
+    return xaStdFormatSexp(f);
+  }
+}
+
+/** Tail-recursively formats a list of refinement facts into printable strings. */
+/** @param {readonly unknown[]} fs @param {XaAirStrList} acc @returns {XaAirStrList} */
+function xaAirFmtFactsLoop(fs, acc) {
+  return xaAirMapListLoop(xaAirFmtFact, fs, acc);
+}
+
+/** Formats a function or block parameter as (name type) or (name type (facts...)). */
+/** @param {readonly unknown[]} p @returns {string} */
+function xaAirFmtParam(p) {
+  const nm = xaAirSymRepr(nth(0n, p));
+  const ty = xaAirFmtType(nth(1n, p));
+  const fs = nth(2n, p);
+  if ((fs === null)) {
+    return xaCat5("(", nm, " ", ty, ")");
+  } else {
+    return xaCat5("(", nm, " ", ty, xaCat3(" (", xaAirJoinSp(xaAirFmtFactsLoop(fs, null)), "))"));
+  }
+}
+
+/** Formats a parameter list as a parenthesized, space-separated sequence. */
+/** @param {readonly unknown[]} ps @param {XaAirStrList} acc @returns {string} */
+function xaAirFmtParamsLoop(ps, acc) {
+  if ((ps === null)) {
+    return xaCat3("(", xaAirJoinSp(reverse(acc)), ")");
+  } else {
+    return xaAirFmtParamsLoop(tail(ps), cons(xaAirFmtParam(head(ps)), acc));
+  }
+}
+
+/** Formats a function's return type list as a parenthesized, space-separated sequence. */
+/** @param {readonly unknown[]} rs @param {XaAirStrList} acc @returns {string} */
+function xaAirFmtRetsLoop(rs, acc) {
+  if ((rs === null)) {
+    return xaCat3("(", xaAirJoinSp(reverse(acc)), ")");
+  } else {
+    return xaAirFmtRetsLoop(tail(rs), cons(xaAirFmtType(head(rs)), acc));
+  }
+}
+
+/** Renders a float immediate as (f literal) for hex/numeric literals or (f "str") for special values. */
+/** @param {string} s @returns {string} */
+function xaAirFmtImmF(s) {
+  if ((al_truthy(xaAirHexImmP(s)) || al_truthy(xaStdFlLitP(s)))) {
+    return xaCat3("(f ", s, ")");
+  } else {
+    return xaCat3("(f ", xaStdEscapeStr(s), ")");
+  }
+}
+
+/** Renders a non-block-ref AIR operand (SSA var or tagged immediate) into canonical syntax. */
+/** @returns {string} */
+function xaAirFmtSimpleOperand(opnd) {
+  if ((!pairp(opnd))) {
+    return xaStdFormatSexp(opnd);
+  } else {
+    const tag = head(opnd);
+    if (al_equal(tag, sym("var"))) {
+      return xaAirSymRepr(nth(1n, opnd));
+    } else if (al_equal(tag, sym("imm-i"))) {
+      return xaCat3("(i ", numberToString(nth(1n, opnd)), ")");
+    } else if (al_equal(tag, sym("imm-f"))) {
+      return xaAirFmtImmF(nth(1n, opnd));
+    } else if (al_equal(tag, sym("imm-nil"))) {
+      return "nil";
+    } else if (al_equal(tag, sym("imm-t"))) {
+      return "t";
+    } else if (al_equal(tag, sym("imm-sym"))) {
+      return xaCat3("(sym ", xaAirSymRepr(nth(1n, opnd)), ")");
+    } else if (al_equal(tag, sym("imm-str"))) {
+      return xaCat3("(str ", xaStdEscapeStr(nth(1n, opnd)), ")");
+    } else if (al_equal(tag, sym("imm-data"))) {
+      return xaCat3("(data ", xaAirSymRepr(nth(1n, opnd)), ")");
+    } else if (al_equal(tag, sym("imm-type"))) {
+      return xaCat3("(type ", xaAirFmtType(nth(1n, opnd)), ")");
+    } else if (al_equal(tag, sym("imm-kind"))) {
+      return xaCat3("(kind ", xaAirSymRepr(nth(1n, opnd)), ")");
+    } else if (al_equal(tag, sym("imm-fact"))) {
+      return xaCat3("(fact ", xaAirFmtFact(nth(1n, opnd)), ")");
+    } else if (al_equal(tag, sym("blk-ref"))) {
+      throw new Error("air-print: nested blk-ref not allowed in block-ref args");
+    } else {
+      return xaStdFormatSexp(opnd);
+    }
+  }
+}
+
+/** Tail-recursively formats a list of simple operands into canonical text fragments. */
+/** @param {readonly unknown[]} xs @param {XaAirStrList} acc @returns {XaAirStrList} */
+function xaAirFmtSimpleOpListLoop(xs, acc) {
+  return xaAirMapListLoop(xaAirFmtSimpleOperand, xs, acc);
+}
+
+/** Renders a block reference as a parenthesized (label args...) form (used in switch and h.case arms). */
+/** @param {readonly unknown[]} br1 @returns {string} */
+function xaAirFmtBlkRefList(br1) {
+  const bn = xaAirSymRepr(nth(1n, br1));
+  const args = nth(2n, br1);
+  if ((args === null)) {
+    return xaCat3("(", bn, ")");
+  } else {
+    return xaCat4("(", bn, " ", (xaAirJoinSp(xaAirFmtSimpleOpListLoop(args, null)) + ")"));
+  }
+}
+
+/** Renders a br target as bare label when nullary or (label args...) when passing block arguments. */
+/** @param {readonly unknown[]} br1 @returns {string} */
+function xaAirFmtBlkRefBr(br1) {
+  const bn = xaAirSymRepr(nth(1n, br1));
+  const args = nth(2n, br1);
+  if ((args === null)) {
+    return bn;
+  } else {
+    return xaCat4("(", bn, " ", (xaAirJoinSp(xaAirFmtSimpleOpListLoop(args, null)) + ")"));
+  }
+}
+
+/** Renders a switch arm key as a decimal integer or canonical AIR symbol. */
+/** @returns {string} */
+function xaAirFmtSwKey(k) {
+  if (numberp(k)) {
+    return numberToString(k);
+  } else {
+    return xaAirSymRepr(k);
+  }
+}
+
+/** Renders a (sw-arm key blk-ref) entry as (key (label args...)). */
+/** @param {readonly unknown[]} arm @returns {string} */
+function xaAirFmtSwArm(arm) {
+  const k = xaAirFmtSwKey(nth(1n, arm));
+  const br1 = xaAirFmtBlkRefList(nth(2n, arm));
+  return xaCat5("(", k, " ", br1, ")");
+}
+
+/** Renders any instruction operand, including (blk label args...) references and sw-arm entries. */
+/** @returns {string} */
+function xaAirFmtOperand(opnd) {
+  if ((!pairp(opnd))) {
+    return xaStdFormatSexp(opnd);
+  } else {
+    const tag = head(opnd);
+    if (al_equal(tag, sym("blk-ref"))) {
+      const bn = xaAirSymRepr(nth(1n, opnd));
+      const args = nth(2n, opnd);
+      if ((args === null)) {
+        return xaCat3("(blk ", bn, ")");
+      } else {
+        return xaCat3("(blk ", bn, (" " + (xaAirJoinSp(xaAirFmtSimpleOpListLoop(args, null)) + ")")));
+      }
+    } else if (al_equal(tag, sym("sw-arm"))) {
+      return xaAirFmtSwArm(opnd);
+    } else {
+      return xaAirFmtSimpleOperand(opnd);
+    }
+  }
+}
+
+/** Tail-recursively formats a list of general AIR operands into canonical strings. */
+/** @param {readonly unknown[]} xs @param {XaAirStrList} acc @returns {XaAirStrList} */
+function xaAirFmtOpListLoop(xs, acc) {
+  return xaAirMapListLoop(xaAirFmtOperand, xs, acc);
+}
+
+/** Renders an attribute entry as its dedicated clause (ord/reuse/cap/eff) or generic (attr k v). */
+function xaAirFmtAttr(kv) {
+  if ((!(pairp(kv) && pairp(tail(kv))))) {
+    return xaCat3("(attr unknown ", xaStdFormatSexp(kv), ")");
+  } else {
+    const k = nth(0n, kv);
+    const v = nth(1n, kv);
+    if (al_equal(k, "ord")) {
+      return xaCat3("(ord ", (stringp(v) ? xaAirSymRepr(v) : xaStdFormatSexp(v)), ")");
+    } else if (al_equal(k, "reuse")) {
+      if ((v === null)) {
+        return "(reuse nil)";
+      } else {
+        return "(reuse t)";
+      }
+    } else if (al_equal(k, "cap")) {
+      return xaCat3("(cap ", (stringp(v) ? xaAirSymRepr(v) : xaStdFormatSexp(v)), ")");
+    } else if (al_equal(k, "eff")) {
+      if (numberp(v)) {
+        const names = xaAirEffNames(v);
+        if ((names === null)) {
+          return "(eff 0)";
+        } else {
+          return xaCat3("(eff ", xaAirJoinSp(names), ")");
+        }
+      } else {
+        return xaCat3("(eff ", (stringp(v) ? xaAirSymRepr(v) : xaStdFormatSexp(v)), ")");
+      }
+    } else {
+      return xaCat5("(attr ", (stringp(k) ? xaAirSymRepr(k) : xaStdFormatSexp(k)), " ", xaStdFormatSexp(v), ")");
+    }
+  }
+}
+
+/** Tail-recursively formats an instruction or terminator attribute list into trailing clause strings. */
+function xaAirFmtAttrsClauses(attrs, acc) {
+  if ((attrs === null)) {
+    return reverse(acc);
+  } else {
+    return xaAirFmtAttrsClauses(tail(attrs), cons(xaAirFmtAttr(head(attrs)), acc));
+  }
+}
+
+/** Assembles trailing (facts ...), (src ...), and attribute clauses for canonical printing. */
+function xaAirFmtTailClauses(facts, src, attrs) {
+  const c1 = (
+    (facts === null)
+      ? null
+      : [xaCat3("(facts ", xaAirJoinSp(xaAirFmtFactsLoop(facts, null)), ")")]
+  );
+  const c2 = ((src === null) ? c1 : xaAppendFast(c1, [xaCat3("(src ", numberToString(src), ")")]));
+  const c3 = ((attrs === null) ? c2 : xaAppendFast(c2, xaAirFmtAttrsClauses(attrs, null)));
+  return c3;
+}
+
+/** Formats a single SSA destination binding as (name type). */
+function xaAirFmtDst(d) {
+  return xaCat5("(", xaAirSymRepr(nth(0n, d)), " ", xaAirFmtType(nth(1n, d)), ")");
+}
+
+/** Formats a multi-value SSA destination list as ((v1 t1) (v2 t2) ...). */
+function xaAirFmtDstsLoop(ds, acc) {
+  if ((ds === null)) {
+    return xaCat3("(", xaAirJoinSp(reverse(acc)), ")");
+  } else {
+    return xaAirFmtDstsLoop(tail(ds), cons(xaAirFmtDst(head(ds)), acc));
+  }
+}
+
+/** Formats an instruction's destination list, omitting outer parens for single-result bindings. */
+function xaAirFmtDsts(ds) {
+  if ((tail(ds) === null)) {
+    return xaAirFmtDst(head(ds));
+  } else {
+    return xaAirFmtDstsLoop(ds, null);
+  }
+}
+
+/** Separates h.case arguments into formatted arms, the optional default block ref, and trailing operands. */
+function xaAirSplitHcaseArgs(xs, armsAcc, defBlk, extraAcc) {
+  if ((xs === null)) {
+    return [reverse(armsAcc), defBlk, reverse(extraAcc)];
+  } else {
+    const x = head(xs);
+    if ((pairp(x) && al_equal(head(x), sym("sw-arm")) && (defBlk === null) && (extraAcc === null))) {
+      return xaAirSplitHcaseArgs(tail(xs), cons(xaAirFmtSwArm(x), armsAcc), defBlk, extraAcc);
+    } else if ((pairp(x) && al_equal(head(x), sym("blk-ref")) && (defBlk === null) && (extraAcc === null))) {
+      return xaAirSplitHcaseArgs(tail(xs), armsAcc, x, extraAcc);
+    } else {
+      return xaAirSplitHcaseArgs(tail(xs), armsAcc, defBlk, cons(xaAirFmtOperand(x), extraAcc));
+    }
+  }
+}
+
+/** Formats h.case into its canonical grouped-arms and (default ...) token sequence. */
+function xaAirFmtHcaseParts(args) {
+  if ((args === null)) {
+    return ["h.case"];
+  } else {
+    const vstr = xaAirFmtOperand(head(args));
+    const hc = xaAirSplitHcaseArgs(tail(args), null, null, null);
+    const arms = nth(0n, hc);
+    const defBlk = nth(1n, hc);
+    const extras = nth(2n, hc);
+    const armsStr = xaCat3("(", xaAirJoinSp(arms), ")");
+    const p1 = ["h.case", vstr, armsStr];
+    const p2 = (
+      (defBlk === null)
+        ? p1
+        : xaAppendFast(p1, [xaCat3("(default ", xaAirFmtBlkRefList(defBlk), ")")])
+    );
+    return xaAppendFast(p2, extras);
+  }
+}
+
+/** Renders the (op args...) RHS expression of an assignment instruction, special-casing h.case. */
+function xaAirFmtCallStr(op, args) {
+  if (al_equal(op, "h.case")) {
+    return xaCat3("(", xaAirJoinSp(xaAirFmtHcaseParts(args)), ")");
+  } else {
+    const sop = xaAirSymRepr(op);
+    if ((args === null)) {
+      return xaCat3("(", sop, ")");
+    } else {
+      return xaCat5("(", sop, " ", xaAirJoinSp(xaAirFmtOpListLoop(args, null)), ")");
+    }
+  }
+}
+
+/** Renders a single AIR instruction line (assignment or void form) with 6-space indentation and clauses. */
+function xaAirFmtInst(ins) {
+  const dsts = xaAirInstDsts(ins);
+  const op = xaAirInstOp(ins);
+  const args = xaAirInstArgs(ins);
+  const facts = xaAirInstFacts(ins);
+  const src = xaAirInstSrc(ins);
+  const attrs = xaAirInstAttrs(ins);
+  const clauses = xaAirFmtTailClauses(facts, src, attrs);
+  if ((dsts === null)) {
+    const baseParts = (
+      al_equal(op, "h.case")
+        ? xaAirFmtHcaseParts(args)
+        : cons(xaAirSymRepr(op), xaAirFmtOpListLoop(args, null))
+    );
+    const parts = xaAppendFast(baseParts, clauses);
+    return xaCat3("      (", xaAirJoinSp(parts), ")");
+  } else {
+    const dstr = xaAirFmtDsts(dsts);
+    const cstr = xaAirFmtCallStr(op, args);
+    if ((clauses === null)) {
+      return xaCat5("      (= ", dstr, " ", cstr, ")");
+    } else {
+      return xaCat5("      (= ", dstr, (" " + cstr), (" " + xaAirJoinSp(clauses)), ")");
+    }
+  }
+}
+
+/** Splits a switch terminator's argument tail into formatted arms and the final default block ref. */
+function xaAirFmtSwitchArms(xs, armsAcc) {
+  if ((xs === null)) {
+    return cons(reverse(armsAcc), null);
+  } else if ((tail(xs) === null)) {
+    return cons(reverse(armsAcc), head(xs));
+  } else {
+    return xaAirFmtSwitchArms(tail(xs), cons(xaAirFmtSwArm(head(xs)), armsAcc));
+  }
+}
+
+/** Renders a block's terminator line with canonical syntax for jump, br, switch, and general terminators. */
+function xaAirFmtTerm(tm) {
+  const op = xaAirTermOp(tm);
+  const args = xaAirTermArgs(tm);
+  const src = xaAirTermSrc(tm);
+  const attrs = xaAirTermAttrs(tm);
+  const clauses = xaAirFmtTailClauses(null, src, attrs);
+  const core = ((al_equal(op, "jump") &&
+    pairp(args) &&
+    pairp(head(args)) &&
+    al_equal(head(head(args)), sym("blk-ref"))) ? (() => {
+    const br1 = head(args);
+    const bn = xaAirSymRepr(nth(1n, br1));
+    const bargs = nth(2n, br1);
+    return cons("jump", cons(bn, xaAirFmtSimpleOpListLoop(bargs, null)));
+  })() : ((al_equal(op, "br") && al_equal(xaListLen(args), 3n)) ? [
+    "br",
+    xaAirFmtOperand(nth(0n, args)),
+    xaAirFmtBlkRefBr(nth(1n, args)),
+    xaAirFmtBlkRefBr(nth(2n, args))
+  ] : ((al_equal(op, "switch") && (xaListLen(args) >= 2n)) ? (() => {
+    const vstr = xaAirFmtOperand(head(args));
+    const sa = xaAirFmtSwitchArms(tail(args), null);
+    const armsStr = xaCat3("(", xaAirJoinSp(head(sa)), ")");
+    const defStr = xaCat3("(default ", xaAirFmtBlkRefList(tail(sa)), ")");
+    return ["switch", vstr, armsStr, defStr];
+  })() : cons(xaAirSymRepr(op), xaAirFmtOpListLoop(args, null)))));
+  return xaCat3("      (", xaAirJoinSp(xaAppendFast(core, clauses)), ")");
+}
+
+/** Tail-recursively formats a list of attribute symbol names using canonical escaping. */
+function xaAirFmtSymList(xs, acc) {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    return xaAirFmtSymList(tail(xs), cons(xaAirSymRepr(head(xs)), acc));
+  }
+}
+
+/** Appends all formatted instructions of a basic block onto a reversed string accumulator. */
+function xaAirFmtBlkInsts(insts, i, n, acc) {
+  if ((i >= n)) {
+    return acc;
+  } else {
+    return xaAirFmtBlkInsts(insts, al_wrap((i + 1n)), n, cons("\n", cons(xaAirFmtInst(al_vec_ref(insts, i)), acc)));
+  }
+}
+
+/** Appends a formatted (block ...) form (header, attrs, instructions, terminator) onto a reversed accumulator. */
+function xaAirFmtBlock(blk, acc) {
+  const bname = xaAirSymRepr(xaAirBlkName(blk));
+  const pstr = xaAirFmtParamsLoop(xaAirBlkParams(blk), null);
+  const attrs = xaAirBlkAttrs(blk);
+  const insts = xaAirBlkInsts(blk);
+  const term = xaAirBlkTerm(blk);
+  const acc1 = cons("\n", cons(xaCat4("    (block ", bname, " ", pstr), acc));
+  const acc2 = (
+    (attrs === null)
+      ? acc1
+      : cons("\n", cons(xaCat3("      (attrs ", xaAirJoinSp(xaAirFmtSymList(attrs, null)), ")"), acc1))
+  );
+  const acc3 = xaAirFmtBlkInsts(insts, 0n, al_len(insts), acc2);
+  const acc4 = cons(")", cons(xaAirFmtTerm(term), acc3));
+  return acc4;
+}
+
+/** Appends all formatted basic blocks of a function onto a reversed string accumulator. */
+function xaAirFmtFnBlocks(blocks, i, n, acc) {
+  if ((i >= n)) {
+    return acc;
+  } else {
+    return xaAirFmtFnBlocks(blocks, al_wrap((i + 1n)), n, xaAirFmtBlock(al_vec_ref(blocks, i), cons("\n", acc)));
+  }
+}
+
+/** Formats non-effects/non-caps function attributes for inclusion in a function's (attrs ...) clause. */
+function xaAirFmtFnExtraAttrs(xs, acc) {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    const x = head(xs);
+    return xaAirFmtFnExtraAttrs(tail(xs), cons((stringp(x) ? xaAirSymRepr(x) : xaStdFormatSexp(x)), acc));
+  }
+}
+
+/** Collects formatted (effects ...), (caps ...), and extra attribute entries for a function header. */
+function xaAirFmtFnAttrs(fn) {
+  const effs = xaAirFnEffects(fn);
+  const caps = xaAirFnCaps(fn);
+  const extra = xaAirFnAttrs(fn);
+  const p1 = (al_equal(effs, 0n) ? null : [xaCat3("(effects ", xaAirJoinSp(xaAirEffNames(effs)), ")")]);
+  const p2 = (
+    al_equal(caps, 0n)
+      ? p1
+      : xaAppendFast(p1, [xaCat3("(caps ", xaAirJoinSp(xaAirCapNames(caps)), ")")])
+  );
+  const p3 = ((extra === null) ? p2 : xaAppendFast(p2, xaAirFmtFnExtraAttrs(extra, null)));
+  return p3;
+}
+
+/** Appends a complete formatted (func ...) definition onto a reversed string accumulator. */
+function xaAirFmtFnInto(fn, acc) {
+  const fname = xaAirSymRepr(xaAirFnName(fn));
+  const pstr = xaAirFmtParamsLoop(xaAirFnParams(fn), null);
+  const rstr = xaAirFmtRetsLoop(xaAirFnRets(fn), null);
+  const fattrs = xaAirFmtFnAttrs(fn);
+  const blocks = xaAirFnBlocks(fn);
+  const hdr = xaCat5("  (func ", fname, " ", pstr, (" -> " + rstr));
+  const acc1 = cons(hdr, acc);
+  const __th_1 = (
+    (fattrs === null)
+      ? acc1
+      : cons(xaCat3("    (attrs ", xaAirJoinSp(fattrs), ")"), cons("\n", acc1))
+  );
+  const __th_2 = xaAirFmtFnBlocks(blocks, 0n, al_len(blocks), __th_1);
+  return cons(")", __th_2);
+}
+
+/** Renders a single air-fn record to a canonical S-expression string. */
+function xaAirPrintFn(fn) {
+  return xaJoinRev(xaAirFmtFnInto(fn, null));
+}
+
+/** Appends all formatted (data ...) declarations of a module onto a reversed string accumulator. */
+function xaAirFmtModData(ds, acc) {
+  if ((ds === null)) {
+    return acc;
+  } else {
+    const d = head(ds);
+    const line = xaCat5(
+      "  (data ",
+      xaAirSymRepr(nth(0n, d)),
+      " ",
+      xaAirSymRepr(nth(1n, d)),
+      (" " + (xaStdFormatSexp(nth(2n, d)) + ")"))
+    );
+    return xaAirFmtModData(tail(ds), cons(line, cons("\n", acc)));
+  }
+}
+
+/** Appends all formatted (func ...) definitions of a module onto a reversed string accumulator. */
+function xaAirFmtModFuncs(fns, acc) {
+  if ((fns === null)) {
+    return acc;
+  } else {
+    return xaAirFmtModFuncs(tail(fns), xaAirFmtFnInto(head(fns), cons("\n", acc)));
+  }
+}
+
+/** Renders a complete air-mod record to a canonical round-trippable S-expression string. */
+function xaAirPrintMod(mod) {
+  const mname = xaAirSymRepr(xaAirModName(mod));
+  const attrs = xaAirModAttrs(mod);
+  const data = xaAirModData(mod);
+  const funcs = xaAirModFuncs(mod);
+  const acc0 = [("(air-module " + mname)];
+  const __th_1 = (
+    (attrs === null)
+      ? acc0
+      : cons(xaCat3("  (attrs ", xaAirJoinSp(xaAirFmtSymList(attrs, null)), ")"), cons("\n", acc0))
+  );
+  const __th_2 = xaAirFmtModData(data, __th_1);
+  const __th_3 = xaAirFmtModFuncs(funcs, __th_2);
+  const __th_4 = cons(")", __th_3);
+  return xaJoinRev(__th_4);
+}
+

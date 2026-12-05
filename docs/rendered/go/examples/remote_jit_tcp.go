@@ -14,7 +14,6 @@ type AlPair struct {
 
 func alSym(s string) AlSym { return AlSym(s) }
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
-func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
 func alEq(a, b any) (eq bool) {
 	switch a.(type) {
 	case []any, map[any]any:
@@ -103,7 +102,7 @@ func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alIsPair(x any) bool { _, ok := x.(AlPair); return ok }
-func alBigInt(s string) any { return s } // arbitrary-precision Alien integer
+func alBigInt(s string) any { panic("Alien integer literal " + s + " exceeds the Go view's 64-bit range") }
 func alRecvTimeout(ms int64) any { _ = ms; return nil }
 
 // TCP port number used for local loopback actor node communication.
@@ -216,37 +215,15 @@ func astBoundedP(form any, maxNodes int64, maxDepth int64) bool {
 // so malformed requests are dropped before reaching the JIT sandbox.
 // local
 func validReqFieldsP(replyPid any, replyPort any, code any, fnName any) bool {
-	return alAnd(
-		pidp(replyPid),
-		func() any {
-			return alAnd(
-				numberp(replyPort),
-				func() any {
-					return alAnd(
-						(replyPort >= 1024),
-						func() any {
-							return alAnd(
-								(replyPort <= 65535),
-								func() any {
-									return alAnd(
-										pairp(code),
-										func() any {
-											return alAnd(
-												astBoundedP(code, 4096, 64),
-												func() any {
-													return (stringp(fnName) && (alLen(fnName) > 0) && (alLen(fnName) <= 128))
-												},
-											)
-										},
-									)
-								},
-							)
-						},
-					)
-				},
-			)
-		},
-	)
+	return (alTruthy(pidp(replyPid)) &&
+		numberp(replyPort) &&
+		(replyPort >= 1024) &&
+		(replyPort <= 65535) &&
+		pairp(code) &&
+		alTruthy(astBoundedP(code, 4096, 64)) &&
+		stringp(fnName) &&
+		(alLen(fnName) > 0) &&
+		(alLen(fnName) <= 128))
 }
 
 // Strips trailing CR/LF characters from sys-exec stdout strings such as mktemp paths and ports.

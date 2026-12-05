@@ -1327,6 +1327,285 @@
          (s7 (if (null gzip-bin) (cons "code_gzip_bytes measurement (gzip not found)" s6) s6)))
     (reverse s7)))
 
+;; ---------------------------------------------------------------------------
+;; Frozen Parallel-Batch Corpus Verification & Extraction (build/bench_corpus)
+;; ---------------------------------------------------------------------------
+
+;; Check whether byte c is a lowercase ASCII hex digit ([0-9a-f]).
+(def corpus-lhex-p (c)
+  (or (and (fx>= c 48) (fx<= c 57))
+      (and (fx>= c 97) (fx<= c 102))))
+
+;; Check whether str s is an exact 64-character lowercase SHA-256 hex digest.
+(def corpus-hex64-loop (s i)
+  (cond
+    ((fx>= i 64) t)
+    ((corpus-lhex-p (byte s i)) (corpus-hex64-loop s (fx+ i 1)))
+    (t nil)))
+
+;; Return t iff s is a 64-character lowercase hex SHA-256 digest.
+(def corpus-hex64-p (s)
+  (and (stringp s) (fx= (len s) 64) (corpus-hex64-loop s 0)))
+
+;; Verify that every slash-separated segment of a relative path is non-empty and not '.' or '..'.
+(def corpus-safe-segs-p (segs)
+  (if (null segs)
+    t
+    (let ((seg (car segs)))
+      (if (or (fx= (len seg) 0) (equal seg ".") (equal seg ".."))
+        nil
+        (corpus-safe-segs-p (cdr segs))))))
+
+;; Check whether str p contains any control byte (NUL, LF, CR) or backslash.
+(def corpus-bad-path-byte-p (p i n)
+  (if (fx>= i n)
+    nil
+    (let ((c (byte p i)))
+      (if (or (fx= c 0) (fx= c 10) (fx= c 13) (fx= c 92))
+        t
+        (corpus-bad-path-byte-p p (fx+ i 1) n)))))
+
+;; Validate that rel is a safe relative POSIX path with no leading/trailing slash, '..' traversal, or control bytes.
+(def corpus-safe-relpath-p (rel)
+  (and (stringp rel)
+       (fx> (len rel) 0)
+       (not (fx= (byte rel 0) 47))
+       (not (fx= (byte rel (fx- (len rel) 1)) 47))
+       (not (corpus-bad-path-byte-p rel 0 (len rel)))
+       (corpus-safe-segs-p (s/split-char rel 47))))
+
+;; Parse sha256sum manifest lines into an ordered list of (relpath . hex64) pairs, failing closed on any bad line.
+(def corpus-parse-sha256-lines (lines seen acc)
+  (if (null lines)
+    (if (null acc)
+      (cons nil "bench/corpus.sha256 contains no file entries")
+      (cons t (reverse acc)))
+    (let ((line (car lines)))
+      (cond
+        ((fx= (len line) 0) (corpus-parse-sha256-lines (cdr lines) seen acc))
+        ((or (fx<= (len line) 66) (not (equal (sub line 64 66) "  ")))
+         (cons nil (cat "malformed sha256sum line: " line)))
+        (t
+         (let ((hex (sub line 0 64))
+               (rel (sub line 66 (len line))))
+           (cond
+             ((not (corpus-hex64-p hex))
+              (cons nil (cat "invalid SHA-256 digest for " rel)))
+             ((not (corpus-safe-relpath-p rel))
+              (cons nil (cat "unsafe relative path in manifest: " rel)))
+             ((has seen rel)
+              (cons nil (cat "duplicate path in manifest: " rel)))
+             (t (corpus-parse-sha256-lines (cdr lines) (put seen rel t) (cons (cons rel hex) acc))))))))))
+
+;; Verify that no intermediate component or leaf of rel under corpus-dir is a symlink, and that the leaf is a regular file.
+(def corpus-check-path-segs (base segs) !fs-ro
+  (if (null segs)
+    (cons t nil)
+    (let ((cur (sh/path-join base (car segs)))
+          (rest (cdr segs)))
+      (cond
+        ((sh/symlink-p cur) (cons nil (cat "refusing symlink in bench corpus: " cur)))
+        ((null rest)
+         (if (sh/file-p cur)
+           (cons t nil)
+           (cons nil (cat "missing or non-regular corpus file: " cur))))
+        ((not (sh/dir-p cur)) (cons nil (cat "missing corpus directory: " cur)))
+        (t (corpus-check-path-segs cur rest))))))
+
+;; Verify that corpus-dir is a real directory and every manifest entry is a non-symlink regular file.
+(def corpus-check-files-loop (corpus-dir entries) !fs-ro
+  (if (null entries)
+    (cons t nil)
+    (let* ((rel (car (car entries)))
+           (r (corpus-check-path-segs corpus-dir (s/split-char rel 47))))
+      (if (not (car r))
+        r
+        (corpus-check-files-loop corpus-dir (cdr entries))))))
+
+;; Extract the ordered list of relative paths from parsed manifest entries.
+(def corpus-entry-rels (entries acc)
+  (if (null entries)
+    (reverse acc)
+    (corpus-entry-rels (cdr entries) (cons (car (car entries)) acc))))
+
+;; Compare sha256sum output lines pairwise against expected (rel . hex) entries, failing closed on any mismatch.
+(def corpus-match-hashes-loop (entries out-lines)
+  (cond
+    ((and (null entries) (null out-lines)) (cons t nil))
+    ((null entries)
+     (if (fx= (len (car out-lines)) 0)
+       (corpus-match-hashes-loop entries (cdr out-lines))
+       (cons nil (cat "unexpected extra sha256sum output line: " (car out-lines)))))
+    ((null out-lines)
+     (cons nil (cat "missing sha256sum output for: " (car (car entries)))))
+    ((fx= (len (car out-lines)) 0)
+     (corpus-match-hashes-loop entries (cdr out-lines)))
+    (t
+     (let* ((ent (car entries))
+            (rel (car ent))
+            (exp (cdr ent))
+            (line (car out-lines)))
+       (if (or (fx<= (len line) 66) (not (equal (sub line 64 66) "  ")))
+         (cons nil (cat "malformed sha256sum output line: " line))
+         (let ((got-hex (sub line 0 64))
+               (got-rel (sub line 66 (len line))))
+           (cond
+             ((not (equal got-rel rel))
+              (cons nil (cat "sha256sum path mismatch: expected " rel ", got " got-rel)))
+             ((not (equal got-hex exp))
+              (cons nil (cat "SHA-256 mismatch for " rel " (expected " exp ", got " got-hex ")")))
+             (t (corpus-match-hashes-loop (cdr entries) (cdr out-lines))))))))))
+
+;; Verify every manifest file in corpus-dir exists without symlinks and matches its exact SHA-256 digest.
+(def corpus-verify-dir (corpus-dir sha-bin entries) (!fs-ro !exec)
+  (cond
+    ((sh/symlink-p corpus-dir)
+     (cons nil (cat "refusing symlink at bench corpus dir: " corpus-dir)))
+    ((not (sh/dir-p corpus-dir))
+     (cons nil (cat "bench corpus dir is missing: " corpus-dir)))
+    (t
+     (let ((fc (corpus-check-files-loop corpus-dir entries)))
+       (if (not (car fc))
+         fc
+         (let* ((rels (corpus-entry-rels entries nil))
+                (r (sh/exec-in-dir corpus-dir nil (cons sha-bin (cons "--" rels)) "")))
+           (if (not (fx= (at r 0) 0))
+             (cons nil (cat "sha256sum failed: " (s/trim (at r 2))))
+             (corpus-match-hashes-loop entries (s/split-lines (at r 1))))))))))
+
+;; Validate tar -tvzf output lines so only regular files ('-') and directories ('d') are permitted.
+(def corpus-check-tar-types (lines)
+  (if (null lines)
+    (cons t nil)
+    (let ((line (car lines)))
+      (if (fx= (len line) 0)
+        (corpus-check-tar-types (cdr lines))
+        (let ((tc (byte line 0)))
+          (if (or (fx= tc 45) (fx= tc 100))
+            (corpus-check-tar-types (cdr lines))
+            (cons nil (cat "refusing non-regular tar member (symlink/special): " line))))))))
+
+;; Validate tar -tzf member paths so no absolute path or '..' traversal can escape the staging directory.
+(def corpus-check-tar-names (lines)
+  (if (null lines)
+    (cons t nil)
+    (let ((line (car lines)))
+      (if (fx= (len line) 0)
+        (corpus-check-tar-names (cdr lines))
+        (let* ((n (len line))
+               (trimmed (if (and (fx> n 1) (fx= (byte line (fx- n 1)) 47)) (sub line 0 (fx- n 1)) line)))
+          (if (corpus-safe-relpath-p trimmed)
+            (corpus-check-tar-names (cdr lines))
+            (cons nil (cat "refusing unsafe tar member path: " line))))))))
+
+;; Inspect archive-path with tar before extraction, rejecting symlinks, special files, and path traversal.
+(def corpus-inspect-archive (tar-bin archive-path) !exec
+  (let ((rv (sh/exec-cmd (list tar-bin "-tvzf" archive-path) "")))
+    (if (not (fx= (at rv 0) 0))
+      (cons nil (cat "tar -tvzf failed on " archive-path ": " (s/trim (at rv 2))))
+      (let ((tc (corpus-check-tar-types (s/split-lines (at rv 1)))))
+        (if (not (car tc))
+          tc
+          (let ((rn (sh/exec-cmd (list tar-bin "-tzf" archive-path) "")))
+            (if (not (fx= (at rn 0) 0))
+              (cons nil (cat "tar -tzf failed on " archive-path ": " (s/trim (at rn 2))))
+              (corpus-check-tar-names (s/split-lines (at rn 1))))))))))
+
+;; Extract archive-path into a fresh staging directory, verify all SHA-256 digests, stamp it, and swap into corpus-dir.
+(def corpus-extract-stage (root tar-bin sha-bin archive-path manifest-txt entries corpus-dir) (!fs !exec !try)
+  (let* ((build-dir (sh/path-join root "build"))
+         (stage-dir (sh/path-join build-dir (cat ".bench_corpus_stage_" (sh/rand-hex 8))))
+         (insp (corpus-inspect-archive tar-bin archive-path)))
+    (cond
+      ((not (car insp)) insp)
+      ((not (sh/mkdir-p stage-dir))
+       (cons nil (cat "failed to create staging directory: " stage-dir)))
+      (t
+       (let ((xr (sh/exec-cmd (list tar-bin "-xzf" archive-path "-C" stage-dir "--no-same-owner" "--no-same-permissions") "")))
+         (if (not (fx= (at xr 0) 0))
+           (progn
+             (sh/rm-rf stage-dir)
+             (cons nil (cat "tar extraction failed: " (s/trim (at xr 2)))))
+           (let ((vr (corpus-verify-dir stage-dir sha-bin entries)))
+             (if (not (car vr))
+               (progn
+                 (sh/rm-rf stage-dir)
+                 vr)
+               (let ((stamp-ok (sh/write-atomic (sh/path-join stage-dir ".stamp") manifest-txt 420)))
+                 (if (not stamp-ok)
+                   (progn
+                     (sh/rm-rf stage-dir)
+                     (cons nil (cat "failed to write corpus .stamp in " stage-dir)))
+                   (progn
+                     (if (sh/exists-p corpus-dir) (sh/rm-rf corpus-dir) nil)
+                     (if (sys-rename stage-dir corpus-dir)
+                       (cons t corpus-dir)
+                       (progn
+                         (sh/rm-rf stage-dir)
+                         (cons nil (cat "failed to move staged corpus to " corpus-dir)))))))))))))))
+
+;; Ensure build/bench_corpus is extracted (cached on .stamp) and fail-closed SHA-256 verified, returning #(status dir msg).
+(def ensure-bench-corpus (root) (!io !fs !exec !try)
+  (let* ((manifest-path (sh/path-join root "bench/corpus.sha256"))
+         (archive-path (sh/path-join root "bench/corpus.tar.gz"))
+         (corpus-dir (sh/path-join root "build/bench_corpus"))
+         (stamp-path (sh/path-join corpus-dir ".stamp"))
+         (manifest-txt (if (and (sh/file-p manifest-path) (not (sh/symlink-p manifest-path)))
+                         (sh/read-file-or manifest-path nil)
+                         nil)))
+    (cond
+      ((null manifest-txt)
+       (vec "err" "" (cat "missing or unreadable frozen corpus manifest: " manifest-path)))
+      ((sh/symlink-p corpus-dir)
+       (vec "err" "" (cat "refusing symlink at bench corpus dir: " corpus-dir)))
+      (t
+       (let ((parsed (corpus-parse-sha256-lines (s/split-lines manifest-txt) (map) nil)))
+         (if (not (car parsed))
+           (vec "err" "" (cdr parsed))
+           (let ((entries (cdr parsed))
+                 (sha-bin (sh/which "sha256sum")))
+             (if (null sha-bin)
+               (vec "err" "" "sha256sum not found; cannot verify frozen bench corpus")
+               (let ((stamp-txt (if (and (sh/dir-p corpus-dir)
+                                         (sh/file-p stamp-path)
+                                         (not (sh/symlink-p stamp-path)))
+                                  (sh/read-file-or stamp-path nil)
+                                  nil)))
+                 (if (and (not (null stamp-txt)) (equal stamp-txt manifest-txt))
+                   (let ((vr (corpus-verify-dir corpus-dir sha-bin entries)))
+                     (if (car vr)
+                       (vec "ok" corpus-dir "")
+                       (vec "err" "" (cat "bench corpus verification failed in " corpus-dir ": " (cdr vr)))))
+                   (let ((tar-bin (sh/which "tar"))
+                         (gzip-bin (sh/which "gzip")))
+                     (cond
+                       ((null tar-bin)
+                        (progn
+                          (print "[SKIP] bench corpus extraction: tar not found")
+                          (vec "skip" "" "parallel_batch workload (tar not found for bench corpus extraction)")))
+                       ((null gzip-bin)
+                        (progn
+                          (print "[SKIP] bench corpus extraction: gzip not found")
+                          (vec "skip" "" "parallel_batch workload (gzip not found for bench corpus extraction)")))
+                       ((or (not (sh/file-p archive-path)) (sh/symlink-p archive-path))
+                        (vec "err" "" (cat "missing or invalid frozen corpus archive: " archive-path)))
+                       (t
+                        (let ((er (corpus-extract-stage root tar-bin sha-bin archive-path manifest-txt entries corpus-dir)))
+                          (if (car er)
+                            (vec "ok" corpus-dir "")
+                            (vec "err" "" (cdr er)))))))))))))))))
+
+;; Build the ordered workload specification list, omitting parallel_batch when corpus extraction was skipped.
+(def build-workload-specs (root corpus-dir)
+  (let ((w0 (list
+              (vec "parse_audit" (list "parse-audit" (sh/path-join root "src/xa_compiler_all.aln")) 5)
+              (vec "eval_symbolic" (list "eval-symbolic" (sh/path-join root "bench/workload_eval.aln")) 5)))
+        (w-par (if (and (stringp corpus-dir) (fx> (len corpus-dir) 0))
+                 (list (vec "parallel_batch" (list "parallel-batch" corpus-dir "4") 5))
+                 nil))
+        (w-end (list (vec "live_codegen" (list "live-codegen" "20" "50000") 3))))
+    (append w0 (append w-par w-end))))
+
 ;; Execute the complete 7-language benchmark inside tmp-dir, write results JSON, and optionally update docs.
 (def run-benchmark-body (root tools base-env tmp-dir) (!io !fs !exec !try)
   (let* ((paths (make-bench-paths root tmp-dir))
@@ -1399,37 +1678,42 @@
                                   " B"))
                       (print "")
                       (print "--- 2. Steady-State Workloads (Parity Verified Bit-for-Bit!) ---")
-                      (let* ((wspecs (list
-                                       (vec "parse_audit" (list "parse-audit" (sh/path-join root "src/xa_compiler_all.aln")) 5)
-                                       (vec "eval_symbolic" (list "eval-symbolic" (sh/path-join root "bench/workload_eval.aln")) 5)
-                                       (vec "parallel_batch" (list "parallel-batch" root "4") 5)
-                                       (vec "live_codegen" (list "live-codegen" "20" "50000") 3)))
-                             (wr (run-workloads-loop wspecs tools paths base-env (map))))
-                        (if (not (car wr))
+                      (let* ((crp (ensure-bench-corpus root))
+                             (crp-status (at crp 0))
+                             (corpus-dir (at crp 1))
+                             (crp-msg (at crp 2)))
+                        (if (equal crp-status "err")
                           (progn
-                            (print-err (cat "ERROR: " (cdr wr)))
+                            (print-err (cat "ERROR: " crp-msg))
                             1)
-                          (let* ((full (null skipped))
-                                 (results (put (put (put (map) "compile" comp-map) "code" code-map) "workloads" (cdr wr)))
-                                 (out-json (sh/path-join root (if full "bench/results.json" "bench/results.partial.json")))
-                                 (json-txt (cat (j/encode-pretty results) "\n")))
-                            (if (not (sh/write-atomic out-json json-txt 420))
+                          (let* ((skipped2 (if (equal crp-status "skip") (append skipped (list crp-msg)) skipped))
+                                 (wspecs (build-workload-specs root corpus-dir))
+                                 (wr (run-workloads-loop wspecs tools paths base-env (map))))
+                            (if (not (car wr))
                               (progn
-                                (print-err (cat "ERROR: failed to write " out-json))
+                                (print-err (cat "ERROR: " (cdr wr)))
                                 1)
-                              (progn
-                                (if full
-                                  (print (cat "\n[PASS] ALL 4 WORKLOADS BIT-FOR-BIT IDENTICAL ACROSS Alien (-O1/-O2), C (-O0/-O2), RUST (-O0/-O), GO, ERLANG ("
-                                              erl-label "), " (ascii-upcase node-label) ", AND " (ascii-upcase py-label) "!"))
+                              (let* ((full (null skipped2))
+                                     (results (put (put (put (map) "compile" comp-map) "code" code-map) "workloads" (cdr wr)))
+                                     (out-json (sh/path-join root (if full "bench/results.json" "bench/results.partial.json")))
+                                     (json-txt (cat (j/encode-pretty results) "\n")))
+                                (if (not (sh/write-atomic out-json json-txt 420))
                                   (progn
-                                    (print-skipped-lines skipped)
-                                    (print "[SKIP] PARTIAL RUN: workloads are bit-for-bit identical across the arms that ran, but the full 7-language comparison was NOT performed (not a full PASS); committed bench/results.json left untouched")))
-                                (print (cat "Saved results -> " out-json))
-                                (maybe-update-bench-docs root tools base-env full)))))))))))))))))
+                                    (print-err (cat "ERROR: failed to write " out-json))
+                                    1)
+                                  (progn
+                                    (if full
+                                      (print (cat "\n[PASS] ALL 4 WORKLOADS BIT-FOR-BIT IDENTICAL ACROSS Alien (-O1/-O2), C (-O0/-O2), RUST (-O0/-O), GO, ERLANG ("
+                                                  erl-label "), " (ascii-upcase node-label) ", AND " (ascii-upcase py-label) "!"))
+                                      (progn
+                                        (print-skipped-lines skipped2)
+                                        (print "[SKIP] PARTIAL RUN: workloads are bit-for-bit identical across the arms that ran, but the full 7-language comparison was NOT performed (not a full PASS); committed bench/results.json left untouched")))
+                                    (print (cat "Saved results -> " out-json))
+                                    (maybe-update-bench-docs root tools base-env full)))))))))))))))))))
 
 ;; Print usage text for the 7-language benchmark runner.
 (def print-usage (to-err) !io
-  (let ((txt (cat "Usage: bench/run_bench.aln [-h|--help]\n"
+  (let ((txt (cat "Usage: bench/run_bench.aln [-h|--help] [--prepare-corpus]\n"
                   "\n"
                   "Run the Alien 7-language head-to-head benchmark (Alien -O1/-O2/JIT, C, Rust, Go, Erlang, Node.js, Python).\n"
                   "Writes bench/results.json on full runs (or bench/results.partial.json if optional arms are skipped).\n"
@@ -1438,6 +1722,7 @@
                   "  UPDATE_BENCH_DOCS  Set to 0 to skip auto-updating charts/docs (default: 1)\n"
                   "\n"
                   "Options:\n"
+                  "  --prepare-corpus   Extract and SHA-256 verify build/bench_corpus/ only, then exit\n"
                   "  -h, --help         Show this help message")))
     (if to-err (print-err txt) (print txt))))
 
@@ -1446,7 +1731,7 @@
   (let* ((argv (sys-argv))
          (argv0 (if (pairp argv) (car argv) ""))
          (args (if (pairp argv) (cdr argv) nil))
-         (pr (cli/parse-args args nil)))
+         (pr (cli/parse-args args (list (list "prepare-corpus" 'flag nil nil)))))
     (cond
       ((not (cli/ok-p pr))
        (progn
@@ -1462,6 +1747,23 @@
          (print-err (cat "ERROR: unexpected argument: " (car (get (cdr pr) "_pos"))))
          (print-usage t)
          2))
+      ((get (cdr pr) "prepare-corpus")
+       (let ((root (locate-repo-root argv0)))
+         (if (null root)
+           (progn
+             (print-err "ERROR: could not locate Alien repository root (missing src/xa_compiler_all.aln)")
+             1)
+           (let ((crp (ensure-bench-corpus root)))
+             (cond
+               ((equal (at crp 0) "ok")
+                (progn
+                  (print (cat "[OK] verified frozen bench corpus: " (at crp 1)))
+                  0))
+               ((equal (at crp 0) "skip") 0)
+               (t
+                (progn
+                  (print-err (cat "ERROR: " (at crp 2)))
+                  1)))))))
       (t
        (let ((root (locate-repo-root argv0)))
          (if (null root)

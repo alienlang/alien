@@ -1,4 +1,4 @@
-;; regress: modes=o1,o2,gc64k
+;; regress: modes=o1,o2,gc64k,eval
 ;; The list-type requirement is enforced after type-alias expansion.
 (type Num i64)
 
