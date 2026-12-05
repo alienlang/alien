@@ -1046,6 +1046,7 @@ function xatFirstErr(errs) {
 function xatCompilerModules() {
   return [
     "xa_ir_asm",
+    "xa_ir_asm_enc",
     "xa_obj_elf",
     "xa_obj_macho",
     "xa_obj_coff",
@@ -1053,6 +1054,9 @@ function xatCompilerModules() {
     "xa_stdlib",
     "xa_stdlib_embed",
     "xa_air",
+    "xa_air_fmt",
+    "xa_air_verify",
+    "xa_air_selftest",
     "xa_air_lower",
     "xa_ffi_abi",
     "xa_air_rt",
