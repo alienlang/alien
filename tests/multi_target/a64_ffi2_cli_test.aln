@@ -995,6 +995,98 @@
         (chk st1 (and (ok-p x) (equal (at x 1) "(nil t)\n"))
              (cat "x86-64-linux extern-c bool returns eax=0x100 -> nil, rax low byte 1 -> t out=" (s/trim (combined-out x))))))))
 
+;; ------------------------------------------------------------------------------------------------
+;; Group 13: FFI v2 i64/u64/c-ptr values outside the 61-bit fixnum range round-trip as BigInts (mt2 r15 #1).
+;; ------------------------------------------------------------------------------------------------
+
+;; Alien side: `any` and untyped wrappers re-entering C identity functions, plus BigInt arithmetic and a nested c-ptr call.
+(def big64-aln-src ()
+  (cat "(extern-c c-id-i64 \"c_id_i64\" ((x i64)) -> i64)\n"
+       "(extern-c c-id-u64 \"c_id_u64\" ((x u64)) -> u64)\n"
+       "(extern-c c-id-ptr \"c_id_ptr\" ((p c-ptr)) -> c-ptr)\n"
+       "(def f4 ((x any)) -> any !ffi (c-id-i64 x))\n"
+       "(def f5 ((x any)) -> any !ffi (c-id-u64 x))\n"
+       "(def f6 ((p any)) -> any !ffi (c-id-ptr p))\n"
+       "(def f7 (x) !ffi (c-id-i64 x))\n"
+       "(def f8 ((x any)) -> any !ffi (- (+ (c-id-u64 x) 1) 1))\n"
+       "(def f9 ((x any)) -> any !ffi (c-id-ptr (c-id-ptr x)))\n"
+       "(export-c \"al_f4\" f4 ((x i64)) -> i64)\n"
+       "(export-c \"al_f5\" f5 ((x u64)) -> u64)\n"
+       "(export-c \"al_f6\" f6 ((p c-ptr)) -> c-ptr)\n"
+       "(export-c \"al_f7\" f7 ((x i64)) -> i64)\n"
+       "(export-c \"al_f8\" f8 ((x u64)) -> u64)\n"
+       "(export-c \"al_f9\" f9 ((p c-ptr)) -> c-ptr)\n"))
+
+;; C side (libc-free): identity peers and big64_run, which counts boundary values that fail to round-trip through Alien
+;; (INT64_MIN, the fixnum edges, UINT64_MAX, a 0xDEAD000012345678 pointer, ...) or leave alien_last_error set.
+(def big64-c-core ()
+  (cat "typedef long i64; typedef unsigned long u64;\n"
+       "int alien_lib_init(void); int alien_lib_shutdown(void); const char *alien_last_error(void);\n"
+       "i64 al_f4(i64); u64 al_f5(u64); void *al_f6(void *); i64 al_f7(i64); u64 al_f8(u64); void *al_f9(void *);\n"
+       "i64 c_id_i64(i64 x) { return x; }\nu64 c_id_u64(u64 x) { return x; }\nvoid *c_id_ptr(void *p) { return p; }\n"
+       "static const i64 big64_is[10] = {(i64)0x8000000000000000ul, (i64)0x8000000000000001ul, -(1l << 60) - 1,\n"
+       "  -(1l << 60), -1, 0, 1, (1l << 60) - 1, 1l << 60, 0x7ffffffffffffffful};\n"
+       "static const u64 big64_us[7] = {0, 1, (1ul << 60) - 1, 1ul << 60, 1ul << 63, ~0ul - 1, ~0ul};\n"
+       "static void *const big64_ps[4] = {(void *)0x1000ul, (void *)0xDEAD000012345678ul, (void *)0xFFFF800000001000ul,\n"
+       "  (void *)~0ul};\n"
+       "static int big64_run(void) {\n  int fails = 0;\n"
+       "  for (int i = 0; i < 10; i++) { if (al_f4(big64_is[i]) != big64_is[i]) fails++; if (al_f7(big64_is[i]) != big64_is[i]) fails++; }\n"
+       "  for (int i = 0; i < 7; i++) { if (al_f5(big64_us[i]) != big64_us[i]) fails++; if (al_f8(big64_us[i]) != big64_us[i]) fails++; }\n"
+       "  for (int i = 0; i < 4; i++) { if (al_f6(big64_ps[i]) != big64_ps[i]) fails++; if (al_f9(big64_ps[i]) != big64_ps[i]) fails++; }\n"
+       "  const char *e = alien_last_error();\n  if (e && e[0]) fails++;\n  return fails;\n}\n"))
+
+;; Host main around big64_run printing through xw/xn (the freestanding rt_stub helpers, or a stdio shim on x86-64).
+(def big64-c-main (stdio-p)
+  (cat (if stdio-p
+         "#include <stdio.h>\nstatic void xw(const char *s) { fputs(s, stdout); }\nstatic void xn(long v) { printf(\"%ld\", v); }\n"
+         "void xw(const char *); void xn(long);\n")
+       (big64-c-core)
+       "int main(void) {\n  if (alien_lib_init() != 0) { xw(\"init fail\\n\"); return 3; }\n"
+       "  int f = big64_run();\n  xw(f ? \"BIGFFI FAIL \" : \"BIGFFI OK \"); xn(f); xw(\"\\n\");\n"
+       "  alien_lib_shutdown();\n  return f ? 1 : 0;\n}\n"))
+
+;; Compile the --lib library at opt and the aarch64 host, link with the freestanding harness and run it under qemu.
+(def big64-a64-case (st tools alien tdir opt) (!io !fs !exec !try)
+  (let* ((stem (cat "big64_a64" opt))
+         (r (run (list alien "--target" "aarch64-linux" "--lib" opt "--out-obj" (pj tdir (cat stem ".o"))
+                       "--file" (pj tdir "big64.aln"))))
+         (l (if (ok-p r)
+              (ld-a64 (get tools "lld") (list (pj tdir "start.o") (pj tdir "rt_stub.o") (pj tdir "big64_host_a64.o")
+                                              (pj tdir (cat stem ".o")))
+                (pj tdir (cat stem ".elf")))
+              r))
+         (x (if (ok-p l) (run (list "timeout" "60" (get tools "qemu") (pj tdir (cat stem ".elf")))) (vec 1 "" (combined-out l)))))
+    (chk st (and (ok-p x) (equal (at x 1) "BIGFFI OK 0\n"))
+         (cat "aarch64-linux " opt " i64/u64/c-ptr BigInt round trip (INT64_MIN, UINT64_MAX, 0xDEAD000012345678) out="
+              (s/trim (combined-out x))))))
+
+;; Compile the --lib library at opt and link the x86-64 host with gcc, then run it.
+(def big64-x64-case (st gcc alien tdir opt) (!io !fs !exec !try)
+  (let* ((obj (pj tdir (cat "big64_x64" opt ".o")))
+         (exe (pj tdir (cat "big64_x64" opt)))
+         (r (run (list alien "--target" "x86-64-linux" "--lib" opt "--out-obj" obj "--file" (pj tdir "big64.aln"))))
+         (l (if (ok-p r) (run (list gcc "-std=gnu11" "-O2" "-Wall" "-o" exe (pj tdir "big64_host_x64.c") obj "-lm" "-pthread")) r))
+         (x (if (ok-p l) (run (list "timeout" "60" exe)) (vec 1 "" (combined-out l)))))
+    (chk st (and (ok-p x) (equal (at x 1) "BIGFFI OK 0\n"))
+         (cat "x86-64-linux " opt " i64/u64/c-ptr BigInt round trip (INT64_MIN, UINT64_MAX, 0xDEAD000012345678) out="
+              (s/trim (combined-out x))))))
+
+;; Run the 64-bit FFI round trip on aarch64-linux (qemu) and x86-64-linux (gcc) at -O1 and -O2.
+(def run-big64-group (st tools alien tdir) (!io !fs !exec !try)
+  (let* ((clang (get tools "clang")) (lld (get tools "lld")) (qemu (get tools "qemu")) (gcc (get tools "gcc"))
+         (_w0 (write-file (pj tdir "big64.aln") (big64-aln-src)))
+         (st1 (if (or (null clang) (null lld) (null qemu) (not (sh/file-p (pj tdir "start.o"))))
+                (skip st "aarch64-linux FFI v2 64-bit BigInt round trip" "clang, ld.lld or qemu-aarch64 not found")
+                (let* ((_w1 (write-file (pj tdir "big64_host_a64.c") (big64-c-main nil)))
+                       (c (cc-a64 clang (pj tdir "big64_host_a64.c") (pj tdir "big64_host_a64.o"))))
+                  (if (not (ok-p c))
+                    (chk st nil (cat "clang builds the aarch64 BigInt FFI host: " (s/trim (combined-out c))))
+                    (big64-a64-case (big64-a64-case st tools alien tdir "-O1") tools alien tdir "-O2"))))))
+    (if (null gcc)
+      (skip st1 "x86-64-linux FFI v2 64-bit BigInt round trip" "gcc not found")
+      (let ((_w2 (write-file (pj tdir "big64_host_x64.c") (big64-c-main t))))
+        (big64-x64-case (big64-x64-case st1 gcc alien tdir "-O1") gcc alien tdir "-O2")))))
+
 ;; Print the preflight result for each optional tool.
 (def print-tools (tools keys) !io
   (if (null keys)
@@ -1042,6 +1134,7 @@
              (s8d (run-rest-o2-group s8c tools alien tdir))
              (s8e (run-apple-staticlib-group s8d tools alien tdir))
              (s8 (run-bool-ret-group s8e tools alien tdir))
+             (s9 (run-big64-group s8 tools alien tdir))
              (_rm (sh/rm-rf tdir)))
-        (print (cat "=== W5 A64 FFI v2 / CLI SUMMARY: PASS=" (str (at s8 0)) " FAIL=" (str (at s8 1)) " SKIP=" (str (at s8 2)) " ==="))
-        (if (fx= (at s8 1) 0) 0 1)))))
+        (print (cat "=== W5 A64 FFI v2 / CLI SUMMARY: PASS=" (str (at s9 0)) " FAIL=" (str (at s9 1)) " SKIP=" (str (at s9 2)) " ==="))
+        (if (fx= (at s9 1) 0) 0 1)))))

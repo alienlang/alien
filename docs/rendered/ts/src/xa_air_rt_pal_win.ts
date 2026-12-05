@@ -1299,41 +1299,33 @@ export function xaAirRtPalWinRoutines(): unknown {
     ],
     [
       sym("routine"),
-      "rt_pal_thread_spawn",
-      [[sym("fn_ptr"), sym("i64")], [sym("arg"), sym("i64")], [sym("out_tid"), sym("i64")]],
+      "rt_pal_spawn_thread",
+      [
+        [sym("entry"), sym("i64")],
+        [sym("arg"), sym("i64")],
+        [sym("sbase"), sym("i64")],
+        [sym("ssz"), sym("i64")],
+        [sym("tc"), sym("i64")],
+        [sym("counted"), sym("i64")]
+      ],
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), sym("noguard")],
+      [sym("ret"), -38n]
+    ],
+    [
+      sym("routine"),
+      "rt_pal_thread_handle",
+      null,
       sym("->"),
       [sym("i64")],
       [sym("attrs"), sym("noguard")],
       [
-        sym("let"),
-        [[sym("tid_buf"), sym("ptr"), [sym("alloca"), 8n]]],
-        [sym("store"), sym("i64"), sym("tid_buf"), 0n, 0n],
+        sym("ret"),
         [
-          sym("let"),
-          [
-            [
-              sym("h"),
-              sym("i64"),
-              [
-                sym("call-ext-raw"),
-                "CreateThread",
-                0n,
-                0n,
-                8388608n,
-                sym("fn_ptr"),
-                sym("arg"),
-                0n,
-                [sym("ptr->i64"), sym("tid_buf")]
-              ]
-            ]
-          ],
-          [sym("if"), [sym("=="), sym("h"), 0n], [sym("ret"), [sym("call"), "rt_pal_neg_errno"]]],
-          [
-            sym("if"),
-            [sym("!="), sym("out_tid"), 0n],
-            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("out_tid")], 0n, sym("h")]
-          ],
-          [sym("ret"), 0n]
+          sym("zext"),
+          sym("i64"),
+          [sym("trunc"), sym("i32"), [sym("call-ext-raw"), "GetCurrentThreadId", 0n]]
         ]
       ]
     ],
@@ -3394,7 +3386,11 @@ export function xaAirRtPalWinRoutines(): unknown {
         ],
         [
           sym("if"),
-          [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 70040n]], 0n], 0n],
+          [
+            sym("or"),
+            [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 70040n]], 0n], 0n],
+            [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 70072n]], 0n], 0n]
+          ],
           [sym("progn"), [sym("call-void"), "rt_lib_lock_release"], [sym("ret"), -1n]]
         ],
         [
