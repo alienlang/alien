@@ -3123,6 +3123,14 @@ func xrtWave1Jobs(cfg any, irvLog any) any {
 			nil,
 		),
 		xrtCmdJob(
+			"exp-msgpack-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"msgpack"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
 			"exp-xml-test",
 			"",
 			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"xml"}),
