@@ -422,6 +422,10 @@
          (error "t-scatter-add: rows must be non-negative"))
         ((not (int-index-dtype-p (ten/tensor-dtype idx)))
          (error "t-scatter-add: idx must have integer dtype ('i32 or 'i64)"))
+        ;; The runtime SCATTER_ADD (CPU and CUDA atomics) only accumulates floats; an integer src would
+        ;; evaluate purely but fail on the daemon.
+        ((not (float-dtype-p (ten/tensor-dtype src)))
+         (error "t-scatter-add: src must have a floating-point dtype"))
         ((fx< src-rank idx-rank)
          (error "t-scatter-add: src rank must be >= idx rank"))
         ((not (list-i64-eq (take-i64 src-sh idx-rank) idx-sh))
@@ -1045,8 +1049,16 @@
          (error "t-jagged-to-padded: offsets must be 1D i32/i64 of length B+1 >= 2"))
         ((fx< max-len 0)
          (error "t-jagged-to-padded: max-len must be non-negative"))
+        ((fx< (nth-i64 vsh 1) 1)
+         (error "t-jagged-to-padded: values row width D must be positive"))
         ((and (or (eq dt 'i32) (eq dt 'i64)) (not (num/f64-finite-p pad-val)))
          (error "t-jagged-to-padded: pad-val must be finite for integer dtypes"))
+        ;; The pad truncates toward zero; it must land in the dtype's range or the pure path would hold an
+        ;; out-of-range element (i32) or raise in f64->int (i64) while the daemon rejects the scalar.
+        ((and (eq dt 'i32) (not (and (f64> pad-val -2147483649.0) (f64< pad-val 2147483648.0))))
+         (error "t-jagged-to-padded: pad-val is outside the i32 range"))
+        ((and (eq dt 'i64) (not (and (num/f64-ge pad-val -9223372036854775808.0) (f64< pad-val 9223372036854775808.0))))
+         (error "t-jagged-to-padded: pad-val is outside the i64 range"))
         (t
          (let ((b (fx- (car osh) 1))
                (d (nth-i64 vsh 1)))
@@ -1069,6 +1081,8 @@
          (error "t-padded-to-jagged: offsets must be 1D i32/i64 of length B+1"))
         ((fx< total-len 0)
          (error "t-padded-to-jagged: total-len must be non-negative"))
+        ((fx< (nth-i64 dsh 2) 1)
+         (error "t-padded-to-jagged: dense row width D must be positive"))
         (t
          (let ((d (nth-i64 dsh 2)))
            (ten/make-op-tensor 'padded-to-jagged dt (list total-len d)
