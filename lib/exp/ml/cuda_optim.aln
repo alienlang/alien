@@ -94,12 +94,49 @@
     -> (pair sym any) (!io !net !try)
     (rpc-i64! sess (string-join (list "OPTIM_STATE_NEW" (str init-scale) (str growth) (str backoff) (str interval)) " ")))
 
+  ;; Scans exponent digits [0-9]+ starting at i after an optional sign.
+  (def- float-exp-loop ((raw str) (i i64) (n i64) (digits bool)) -> bool
+    (if (fx>= i n)
+      digits
+      (let ((c (byte raw i)))
+        (if (and (fx>= c 48) (fx<= c 57))
+          (float-exp-loop raw (fx+ i 1) n t)
+          nil))))
+
+  ;; Scans decimal mantissa digits with at most one dot and optional exponent.
+  (def- float-mant-loop ((raw str) (i i64) (n i64) (digits bool) (seen-dot bool)) -> bool
+    (if (fx>= i n)
+      digits
+      (let ((c (byte raw i)))
+        (cond
+          ((and (fx>= c 48) (fx<= c 57)) (float-mant-loop raw (fx+ i 1) n t seen-dot))
+          ((and (fx= c 46) (not seen-dot)) (float-mant-loop raw (fx+ i 1) n digits t))
+          ((and digits (or (fx= c 101) (fx= c 69)))
+           (let* ((j (fx+ i 1))
+                  (k (if (and (fx< j n) (or (fx= (byte raw j) 43) (fx= (byte raw j) 45))) (fx+ j 1) j)))
+             (float-exp-loop raw k n nil)))
+          (t nil)))))
+
+  ;; True iff tok is a strict decimal float or signed/unsigned nan/inf emitted by OPTIM_STATE_READ.
+  (def- valid-f64-tok-p ((tok str)) -> bool
+    (let ((n (len tok)))
+      (if (fx= n 0)
+        nil
+        (let* ((c0 (byte tok 0))
+               (start (if (or (fx= c0 43) (fx= c0 45)) 1 0))
+               (body (sub tok start n)))
+          (or (equal body "nan")
+              (equal body "inf")
+              (float-mant-loop tok start n nil nil))))))
+
   ;; Parses whitespace-separated numbers into f64s (nil on any bad token).
   (def- parse-f64s-go ((toks (list str)) (acc (list f64))) -> (? (list f64))
     (if (null toks)
       (reverse acc)
-      (let ((v (f64 (car toks))))
-        (parse-f64s-go (cdr toks) (cons v acc)))))
+      (let ((tok (car toks)))
+        (if (not (valid-f64-tok-p tok))
+          nil
+          (parse-f64s-go (cdr toks) (cons (f64 tok) acc))))))
 
   ;; Reads the state: (ok . (total-norm found-inf clip-coef step scale growth-tracker skipped norm-sq)).
   (def optim-state-read! ((sess rt/RtSession) (state i64)) -> (pair sym any) (!io !net !try)
@@ -113,11 +150,15 @@
 
   ;; Sets a host-controlled state field ("lr" for LR_FROM_STATE schedules, or "scale"); not capturable.
   (def optim-state-set! ((sess rt/RtSession) (state i64) (field str) (val f64)) -> (pair sym any) (!io !net !try)
-    (rpc! sess (string-join (list "OPTIM_STATE_SET" (str state) field (str val)) " ")))
+    (if (not (or (equal field "lr") (equal field "scale")))
+      (cons 'err (cat "optim-state-set!: field must be 'lr' or 'scale', got: " field))
+      (rpc! sess (string-join (list "OPTIM_STATE_SET" (str state) field (str val)) " "))))
 
   ;; Creates an empty list of n tuples of the given kind; returns (ok . lid).
   (def optim-list-new! ((sess rt/RtSession) (kind str) (n i64)) -> (pair sym any) (!io !net !try)
-    (rpc-i64! sess (cat "OPTIM_LIST_NEW " kind " " (str n))))
+    (if (fx= (kind-arity kind) 0)
+      (cons 'err (cat "unknown optim list kind: " kind))
+      (rpc-i64! sess (cat "OPTIM_LIST_NEW " kind " " (str n)))))
 
   ;; Stringifies a list of numbers (reversed accumulator).
   (def- strs-go ((xs (list any)) (acc (list str))) -> (list str)
@@ -137,6 +178,8 @@
   (def optim-list-add! ((sess rt/RtSession) (lid i64) (arity i64) (flat (list i64))) -> (pair sym any) (!io !net !try)
     (cond
       ((or (fx< arity 1) (fx> arity 5)) (cons 'err (cat "optim-list-add!: arity must be 1..5, got " (str arity))))
+      ((not (fx= (fxmod (length flat) arity) 0))
+       (cons 'err (cat "optim-list-add!: handle count " (str (length flat)) " not divisible by arity " (str arity))))
       ((null flat) (cons 'ok 0))
       (t
        (let* ((per (fx* arity (fx/ 240 arity)))
@@ -193,26 +236,39 @@
   (def- free-on-err! ((sess rt/RtSession) (lid i64) (r (pair sym any))) -> (pair sym any) (!io !net !try)
     (let ((_f (rpc! sess (cat "OPTIM_LIST_FREE " (str lid))))) r))
 
+  ;; Returns t iff every tuple in ts has exact length ar.
+  (def- tuples-arity-ok-p ((ts (list (list i64))) (ar i64)) -> bool
+    (cond
+      ((null ts) t)
+      ((fx= (length (car ts)) ar) (tuples-arity-ok-p (cdr ts) ar))
+      (t nil)))
+
   ;; One-call setup: NEW + batched ADD + optional per-tensor wd + PACK.
   ;; kind: "G" (grad), "ADAM" (param grad m v), "AMP" (master grad-bf16 m v model-bf16),
   ;; "SGD" (param grad momentum-buf). wds: nil or one f64 per tuple (negative = default).
   (def optim-pack-list! ((sess rt/RtSession) (kind str) (tuples (list (list i64))) (wds (list f64)) (chunk i64))
     -> (pair sym any) (!io !net !try)
-    (let ((ar (kind-arity kind)))
-      (if (fx= ar 0)
-        (cons 'err (cat "unknown optim list kind: " kind))
-        (let ((rn (optim-list-new! sess kind (length tuples))))
-          (if (eq (car rn) 'err)
-            rn
-            (let* ((lid (cdr rn))
-                   (ra (optim-list-add! sess lid ar (flatten-go tuples nil))))
-              (if (eq (car ra) 'err)
-                (free-on-err! sess lid ra)
-                (let ((rw (optim-list-wd! sess lid 0 wds)))
-                  (if (eq (car rw) 'err)
-                    (free-on-err! sess lid rw)
-                    (let ((rp (optim-pack! sess lid kind chunk)))
-                      (if (eq (car rp) 'err) (free-on-err! sess lid rp) rp)))))))))))
+    (let ((ar (kind-arity kind))
+          (nt (length tuples)))
+      (cond
+        ((fx= ar 0) (cons 'err (cat "unknown optim list kind: " kind)))
+        ((not (tuples-arity-ok-p tuples ar))
+         (cons 'err (cat "optim-pack-list!: every tuple for kind " kind " must have length " (str ar))))
+        ((and (not (null wds)) (not (fx= (length wds) nt)))
+         (cons 'err (cat "optim-pack-list!: wds length " (str (length wds)) " != tuple count " (str nt))))
+        (t
+         (let ((rn (optim-list-new! sess kind nt)))
+           (if (eq (car rn) 'err)
+             rn
+             (let* ((lid (cdr rn))
+                    (ra (optim-list-add! sess lid ar (flatten-go tuples nil))))
+               (if (eq (car ra) 'err)
+                 (free-on-err! sess lid ra)
+                 (let ((rw (optim-list-wd! sess lid 0 wds)))
+                   (if (eq (car rw) 'err)
+                     (free-on-err! sess lid rw)
+                     (let ((rp (optim-pack! sess lid kind chunk)))
+                       (if (eq (car rp) 'err) (free-on-err! sess lid rp) rp))))))))))))
 
   ;; Frees a list and its private descriptor.
   (def optim-list-free! ((sess rt/RtSession) (l OptimList)) -> (pair sym any) (!io !net !try)
