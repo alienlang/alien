@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 262 fns, 23 structs | 46 effectful]
+// [Alien pure view (go) | 270 fns, 24 structs | 46 effectful]
 // effects: spawn=5
 package acr_quic
 
@@ -1607,6 +1607,27 @@ func makeQsent(pn int64, time int64, size int64, frames []QFrame) QSent {
 	return QSent{Pn: pn, Time: time, Size: size, Frames: frames}
 }
 
+// Out-of-order reassembly chunks of one CRYPTO or STREAM receive side, ordered by start offset: an AVL
+// tree whose nodes cache their height and chunk count (CkTip is the empty tree).
+type ChunkTree interface {
+	isChunkTree()
+}
+
+type CkTip struct{}
+
+func (CkTip) isChunkTree() {}
+
+type CkNode struct {
+	L ChunkTree
+	K int64
+	V string
+	R ChunkTree
+	H int64
+	N int64
+}
+
+func (CkNode) isChunkTree() {}
+
 // One packet number space: numbering, received ranges and replay floor, sent packets, queued frames, CRYPTO
 // stream state (reassembly chunks, contiguous offset, unparsed handshake bytes) and keys.
 type QSpace struct {
@@ -1619,14 +1640,14 @@ type QSpace struct {
 	Sent map[int64]QSent
 	Pending []QFrame
 	CryptoTx int64
-	CryptoRx map[int64]string
+	CryptoRx ChunkTree
 	CryptoRxOff int64
 	CryptoBuf string
 	Tx QKeys
 	Rx QKeys
 }
 
-func makeQspace(nextPn int64, largestRx int64, rxRanges []struct{ Head int64; Tail int64 }, rxFloor int64, ackPending bool, largestAcked int64, sent map[int64]QSent, pending []QFrame, cryptoTx int64, cryptoRx map[int64]string, cryptoRxOff int64, cryptoBuf string, tx QKeys, rx QKeys) QSpace {
+func makeQspace(nextPn int64, largestRx int64, rxRanges []struct{ Head int64; Tail int64 }, rxFloor int64, ackPending bool, largestAcked int64, sent map[int64]QSent, pending []QFrame, cryptoTx int64, cryptoRx ChunkTree, cryptoRxOff int64, cryptoBuf string, tx QKeys, rx QKeys) QSpace {
 	return QSpace{NextPn: nextPn, LargestRx: largestRx, RxRanges: rxRanges, RxFloor: rxFloor, AckPending: ackPending, LargestAcked: largestAcked, Sent: sent, Pending: pending, CryptoTx: cryptoTx, CryptoRx: cryptoRx, CryptoRxOff: cryptoRxOff, CryptoBuf: cryptoBuf, Tx: tx, Rx: rx}
 }
 
@@ -1640,7 +1661,7 @@ type QStream struct {
 	TxFinSent bool
 	TxMax int64
 	TxReset bool
-	RxChunks map[int64]string
+	RxChunks ChunkTree
 	RxOff int64
 	RxReady []string
 	RxReadyLen int64
@@ -1652,7 +1673,7 @@ type QStream struct {
 	FinDelivered bool
 }
 
-func makeQstream(id int64, txBuf string, txOff int64, txFin bool, txFinSent bool, txMax int64, txReset bool, rxChunks map[int64]string, rxOff int64, rxReady []string, rxReadyLen int64, rxFin int64, rxHigh int64, rxMax int64, rxRead int64, rxReset int64, finDelivered bool) QStream {
+func makeQstream(id int64, txBuf string, txOff int64, txFin bool, txFinSent bool, txMax int64, txReset bool, rxChunks ChunkTree, rxOff int64, rxReady []string, rxReadyLen int64, rxFin int64, rxHigh int64, rxMax int64, rxRead int64, rxReset int64, finDelivered bool) QStream {
 	return QStream{Id: id, TxBuf: txBuf, TxOff: txOff, TxFin: txFin, TxFinSent: txFinSent, TxMax: txMax, TxReset: txReset, RxChunks: rxChunks, RxOff: rxOff, RxReady: rxReady, RxReadyLen: rxReadyLen, RxFin: rxFin, RxHigh: rxHigh, RxMax: rxMax, RxRead: rxRead, RxReset: rxReset, FinDelivered: finDelivered}
 }
 
@@ -1798,31 +1819,13 @@ func makeQconn(client bool, fd int64, ip string, port int64, dcid string, scid s
 // Fresh packet number space with the given keys.
 // local
 func newSpace(tx QKeys, rx QKeys) QSpace {
-	return makeQspace(0, -1, nil, 0, nil, -1, map[any]any{}, nil, 0, map[any]any{}, 0, "", tx, rx)
+	return makeQspace(0, -1, nil, 0, nil, -1, map[any]any{}, nil, 0, CkTip{}, 0, "", tx, rx)
 }
 
 // Fresh stream with the given send and receive limits.
 // local
 func newStream(sid int64, txMax int64, rxMax int64) QStream {
-	return makeQstream(
-		sid,
-		"",
-		0,
-		nil,
-		nil,
-		txMax,
-		nil,
-		map[any]any{},
-		0,
-		nil,
-		0,
-		-1,
-		0,
-		rxMax,
-		0,
-		-1,
-		nil,
-	)
+	return makeQstream(sid, "", 0, nil, nil, txMax, nil, CkTip{}, 0, nil, 0, -1, 0, rxMax, 0, -1, nil)
 }
 
 // Derive 32 independent bytes for purpose label from a connection seed.
@@ -2128,13 +2131,13 @@ func inRanges(rs []struct{ Head int64; Tail int64 }, pn int64) bool {
 // Reassembly outcome: remaining out-of-order chunks (disjoint, all above off), new contiguous offset,
 // newly contiguous data, and ok nil when the insert would exceed the chunk-count cap.
 type RxIns struct {
-	Chunks map[int64]string
+	Chunks ChunkTree
 	Off int64
 	Data []string
 	Ok bool
 }
 
-func makeRxins(chunks map[int64]string, off int64, data []string, ok bool) RxIns {
+func makeRxins(chunks ChunkTree, off int64, data []string, ok bool) RxIns {
 	return RxIns{Chunks: chunks, Off: off, Data: data, Ok: ok}
 }
 
@@ -2152,109 +2155,328 @@ func cryptoChunkCap() int64 {
 	return 256
 }
 
-// Cut the piece d at offset a by the buffered range [k, e), keeping only the parts outside it.
+// Height of a chunk tree (0 when empty).
 // local
-func cutPiece(a int64, d string, k int64, e int64, acc []struct{ Head int64; Tail string }) []struct{ Head int64; Tail string } {
-	b := alWrap((a + alLen(d)))
-	if ((b <= k) || (a >= e)) {
-		return alCons(alCons(a, d), acc)
+func ckHeight(ck ChunkTree) int64 {
+	__xar_m := ck
+	if __xar_v, ok := __xar_m.(CkNode); ok {
+		h := __xar_v.H
+		_ = h
+		return h
+	}
+	return 0
+}
+
+// Number of chunks in a chunk tree, cached in every node so the chunk-cap check is O(1).
+// local
+func ckCount(ck ChunkTree) int64 {
+	__xar_m := ck
+	if __xar_v, ok := __xar_m.(CkNode); ok {
+		n := __xar_v.N
+		_ = n
+		return n
+	}
+	return 0
+}
+
+// Node over two subtrees with its cached height and chunk count.
+// local
+func ckNode(l ChunkTree, k int64, v string, r ChunkTree) ChunkTree {
+	return CkNode{L: l, K: k, V: v, R: r, H: alWrap((1 + imax(ckHeight(l), ckHeight(r)))), N: alWrap((1 + alWrap((ckCount(l) + ckCount(r)))))}
+}
+
+// Node over subtrees whose heights differ by at most 2, rotated back into AVL balance.
+// local
+func ckBalance(l ChunkTree, k int64, v string, r ChunkTree) ChunkTree {
+	hl := ckHeight(l)
+	hr := ckHeight(r)
+	if (hl > alWrap((hr + 1))) {
+		__xar_m := l
+		if __xar_v, ok := __xar_m.(CkNode); ok {
+			ll := __xar_v.L
+			_ = ll
+			lk := __xar_v.K
+			_ = lk
+			lv := __xar_v.V
+			_ = lv
+			lr := __xar_v.R
+			_ = lr
+			if (ckHeight(ll) >= ckHeight(lr)) {
+				return ckNode(ll, lk, lv, ckNode(lr, k, v, r))
+			} else {
+				__xar_m_2 := lr
+				if __xar_v_2, ok := __xar_m_2.(CkNode); ok {
+					ml := __xar_v_2.L
+					_ = ml
+					mk := __xar_v_2.K
+					_ = mk
+					mv := __xar_v_2.V
+					_ = mv
+					mr := __xar_v_2.R
+					_ = mr
+					return ckNode(ckNode(ll, lk, lv, ml), mk, mv, ckNode(mr, k, v, r))
+				}
+				return ckNode(l, k, v, r)
+			}
+		}
+		return ckNode(l, k, v, r)
+	} else if (hr > alWrap((hl + 1))) {
+		__xar_m := r
+		if __xar_v, ok := __xar_m.(CkNode); ok {
+			rl := __xar_v.L
+			_ = rl
+			rk := __xar_v.K
+			_ = rk
+			rv := __xar_v.V
+			_ = rv
+			rr := __xar_v.R
+			_ = rr
+			if (ckHeight(rr) >= ckHeight(rl)) {
+				return ckNode(ckNode(l, k, v, rl), rk, rv, rr)
+			} else {
+				__xar_m_2 := rl
+				if __xar_v_2, ok := __xar_m_2.(CkNode); ok {
+					ml := __xar_v_2.L
+					_ = ml
+					mk := __xar_v_2.K
+					_ = mk
+					mv := __xar_v_2.V
+					_ = mv
+					mr := __xar_v_2.R
+					_ = mr
+					return ckNode(ckNode(l, k, v, ml), mk, mv, ckNode(mr, rk, rv, rr))
+				}
+				return ckNode(l, k, v, r)
+			}
+		}
+		return ckNode(l, k, v, r)
 	} else {
-		acc1 := func() any { if (a < k) { return alCons(alCons(a, alSub(d, 0, alWrap((k - a)))), acc) }; return acc }()
-		if (b > e) {
-			return alCons(alCons(e, alSub(d, alWrap((e - a)), alLen(d))), acc1)
+		return ckNode(l, k, v, r)
+	}
+}
+
+// Insert the chunk v starting at k (replacing a chunk with an equal start).
+// local
+func ckPut(ck ChunkTree, k int64, v string) ChunkTree {
+	__xar_m := ck
+	if __xar_v, ok := __xar_m.(CkNode); ok {
+		l := __xar_v.L
+		_ = l
+		k0 := __xar_v.K
+		_ = k0
+		v0 := __xar_v.V
+		_ = v0
+		r := __xar_v.R
+		_ = r
+		if (k < k0) {
+			return ckBalance(ckPut(l, k, v), k0, v0, r)
+		} else if (k > k0) {
+			return ckBalance(l, k0, v0, ckPut(r, k, v))
 		} else {
-			return acc1
+			return ckNode(l, k, v, r)
 		}
 	}
+	return ckNode(CkTip{}, k, v, CkTip{})
 }
 
-// Cut every pending piece by the buffered range [k, e).
+// Lowest chunk as (start . data), or nil when the tree is empty.
 // local
-func cutAll(ps []struct{ Head int64; Tail string }, k int64, e int64, acc []struct{ Head int64; Tail string }) []struct{ Head int64; Tail string } {
+func ckMin(ck ChunkTree) *struct{ Head int64; Tail string } {
+	__xar_m := ck
+	if __xar_v, ok := __xar_m.(CkNode); ok {
+		l := __xar_v.L
+		_ = l
+		k := __xar_v.K
+		_ = k
+		v := __xar_v.V
+		_ = v
+		if (ckCount(l) == 0) {
+			return alCons(k, v)
+		} else {
+			return ckMin(l)
+		}
+	}
+	return nil
+}
+
+// Tree without its lowest chunk.
+// local
+func ckDropMin(ck ChunkTree) ChunkTree {
+	__xar_m := ck
+	if __xar_v, ok := __xar_m.(CkNode); ok {
+		l := __xar_v.L
+		_ = l
+		k := __xar_v.K
+		_ = k
+		v := __xar_v.V
+		_ = v
+		r := __xar_v.R
+		_ = r
+		if (ckCount(l) == 0) {
+			return r
+		} else {
+			return ckBalance(ckDropMin(l), k, v, r)
+		}
+	}
+	return ck
+}
+
+// Chunk with the greatest start at or below x as (start . data), else best.
+// local
+func ckFloor(ck ChunkTree, x int64, best *struct{ Head int64; Tail string }) *struct{ Head int64; Tail string } {
+	__xar_m := ck
+	if __xar_v, ok := __xar_m.(CkNode); ok {
+		l := __xar_v.L
+		_ = l
+		k := __xar_v.K
+		_ = k
+		v := __xar_v.V
+		_ = v
+		r := __xar_v.R
+		_ = r
+		if (k == x) {
+			return alCons(k, v)
+		} else if (k < x) {
+			return ckFloor(r, x, alCons(k, v))
+		} else {
+			return ckFloor(l, x, best)
+		}
+	}
+	return best
+}
+
+// Chunks starting in [lo, hi) as (start . data) in ascending start order, prepended to acc.
+// local
+func ckRange(ck ChunkTree, lo int64, hi int64, acc []struct{ Head int64; Tail string }) []struct{ Head int64; Tail string } {
+	__xar_m := ck
+	if __xar_v, ok := __xar_m.(CkNode); ok {
+		l := __xar_v.L
+		_ = l
+		k := __xar_v.K
+		_ = k
+		v := __xar_v.V
+		_ = v
+		r := __xar_v.R
+		_ = r
+		acc1 := func() any { if (alWrap((k + 1)) < hi) { return ckRange(r, lo, hi, acc) }; return acc }()
+		acc2 := func() any { if ((k >= lo) && (k < hi)) { return alCons(alCons(k, v), acc1) }; return acc1 }()
+		if (k > lo) {
+			return ckRange(l, lo, hi, acc2)
+		} else {
+			return acc2
+		}
+	}
+	return acc
+}
+
+// Total bytes buffered in a chunk tree.
+// local
+func ckBytes(ck ChunkTree) int64 {
+	__xar_m := ck
+	if __xar_v, ok := __xar_m.(CkNode); ok {
+		l := __xar_v.L
+		_ = l
+		v := __xar_v.V
+		_ = v
+		r := __xar_v.R
+		_ = r
+		return alWrap((alLen(v) + alWrap((ckBytes(l) + ckBytes(r)))))
+	}
+	return 0
+}
+
+// Maximal sub-ranges of d (placed at off, ending at end) that the ascending buffered chunks cs leave
+// uncovered from a onward, prepended to acc.
+// local
+func gapPieces(d string, off int64, end int64, a int64, cs []struct{ Head int64; Tail string }, acc []struct{ Head int64; Tail string }) []struct{ Head int64; Tail string } {
+	if (cs == nil) {
+		if (a < end) {
+			return alCons(alCons(a, alSub(d, alWrap((a - off)), alWrap((end - off)))), acc)
+		} else {
+			return acc
+		}
+	} else {
+		k := alHead(alHead(cs))
+		acc1 := func() any { if (a < k) { return alCons(alCons(a, alSub(d, alWrap((a - off)), alWrap((k - off)))), acc) }; return acc }()
+		return gapPieces(d, off, end, imax(a, alWrap((k + alLen(alTail(alHead(cs)))))), alTail(cs), acc1)
+	}
+}
+
+// Pieces of d at off that no buffered chunk covers yet. Only the chunk starting at or below off and the
+// chunks starting inside the frame can overlap it, so this costs O(log n) plus the overlapped chunks.
+// local
+func uncoveredPieces(ck ChunkTree, off int64, d string) []struct{ Head int64; Tail string } {
+	end := alWrap((off + alLen(d)))
+	p := ckFloor(ck, off, nil)
+	a := func() any { if (p == nil) { return off }; return imax(off, alWrap((alHead(p) + alLen(alTail(p))))) }()
+	return gapPieces(d, off, end, a, ckRange(ck, alWrap((off + 1)), end, nil), nil)
+}
+
+// Store disjoint pieces in the chunk tree.
+// local
+func putPieces(ck ChunkTree, ps []struct{ Head int64; Tail string }) ChunkTree {
 	if (ps == nil) {
-		return acc
+		return ck
 	} else {
-		return cutAll(alTail(ps), k, e, cutPiece(alHead(alHead(ps)), alTail(alHead(ps)), k, e, acc))
+		return putPieces(ckPut(ck, alHead(alHead(ps)), alTail(alHead(ps))), alTail(ps))
 	}
 }
 
-// Remove every already-buffered byte from the pieces so stored chunks never overlap.
-// local
-func trimPieces(ks []int64, chunks map[int64]string, ps []struct{ Head int64; Tail string }) []struct{ Head int64; Tail string } {
-	if ((ks == nil) || (ps == nil)) {
-		return ps
-	} else {
-		return trimPieces(
-			alTail(ks),
-			chunks,
-			cutAll(ps, alHead(ks), alWrap((alHead(ks) + alLen(alGet(chunks, alHead(ks))))), nil),
-		)
-	}
-}
-
-// Store disjoint pieces in the chunk map.
-// local
-func putPieces(chunks map[int64]string, ps []struct{ Head int64; Tail string }) map[int64]string {
-	if (ps == nil) {
-		return chunks
-	} else {
-		return putPieces(alPut(chunks, alHead(alHead(ps)), alTail(alHead(ps))), alTail(ps))
-	}
-}
-
-// Drop buffered chunks that start below end (newly covered by contiguous data), returning
+// Drop buffered chunks that start below end (newly covered by contiguous data), lowest first, returning
 // (chunks . tail) where tail is the part of the one chunk that may straddle end.
 // local
-func absorb(ks []int64, chunks map[int64]string, end int64, tail string) struct{ Head map[int64]string; Tail string } {
-	if (ks == nil) {
-		return alCons(chunks, tail)
+func absorb(ck ChunkTree, end int64, tail string) struct{ Head ChunkTree; Tail string } {
+	m := ckMin(ck)
+	if (m == nil) {
+		return alCons(ck, tail)
 	} else {
-		k := alHead(ks)
+		k := alHead(m)
+		x := alTail(m)
 		if (k >= end) {
-			return absorb(alTail(ks), chunks, end, tail)
+			return alCons(ck, tail)
 		} else {
-			x := alGet(chunks, k)
-			e := alWrap((k + alLen(x)))
 			return absorb(
-				alTail(ks),
-				alDel(chunks, k),
+				ckDropMin(ck),
 				end,
-				func() any { if (e > end) { return alSub(x, alWrap((end - k)), alLen(x)) }; return tail }(),
+				func() any { if (alWrap((k + alLen(x))) > end) { return alSub(x, alWrap((end - k)), alLen(x)) }; return tail }(),
 			)
 		}
 	}
 }
 
-// Pull buffered chunks that start exactly at the contiguous offset rxo (chunks are disjoint).
+// Pull buffered chunks that start exactly at the contiguous offset rxo (chunks are disjoint and above rxo).
 // local
-func reasmDrain(chunks map[int64]string, rxo int64, acc []string) RxIns {
-	if (!(alHas(chunks, rxo))) {
-		return makeRxins(chunks, rxo, reverse(acc), true)
+func reasmDrain(ck ChunkTree, rxo int64, acc []string) RxIns {
+	m := ckMin(ck)
+	if (m == nil) {
+		return makeRxins(ck, rxo, reverse(acc), true)
+	} else if (!(alHead(m) == rxo)) {
+		return makeRxins(ck, rxo, reverse(acc), true)
 	} else {
-		d := alGet(chunks, rxo)
-		return reasmDrain(alDel(chunks, rxo), alWrap((rxo + alLen(d))), alCons(d, acc))
+		return reasmDrain(ckDropMin(ck), alWrap((rxo + alLen(alTail(m)))), alCons(alTail(m), acc))
 	}
 }
 
 // Insert data at off into a reassembly buffer whose contiguous prefix ends at rxo. Overlaps are
 // trimmed on insert so buffered bytes never exceed the receive window, and at most cap chunks are
 // held (ok nil when an insert would exceed it); empty data is a no-op so it never replaces a
-// buffered chunk or spends the chunk cap.
+// buffered chunk or spends the chunk cap. The ordered chunk tree keeps every frame, duplicates
+// included, at O(log n) plus the chunks it overlaps, never a pass over every buffered chunk.
 // local
-func reasmInsert(chunks map[int64]string, rxo int64, off int64, d string, cap_2 int64) RxIns {
+func reasmInsert(chunks ChunkTree, rxo int64, off int64, d string, cap_2 int64) RxIns {
 	end := alWrap((off + alLen(d)))
 	if ((alLen(d) == 0) || (end <= rxo)) {
 		return makeRxins(chunks, rxo, nil, true)
 	} else if (off <= rxo) {
 		head := alSub(d, alWrap((rxo - off)), alLen(d))
-		ab := func() any { if (alLen(chunks) == 0) { return alCons(chunks, "") }; return absorb(mapKeys(chunks), chunks, end, "") }()
+		ab := absorb(chunks, end, "")
 		first := func() any { if (alLen(alTail(ab)) == 0) { return []any{head} }; return []any{alTail(ab), head} }()
 		return reasmDrain(alHead(ab), alWrap((end + alLen(alTail(ab)))), first)
 	} else {
-		ps := trimPieces(mapKeys(chunks), chunks, []any{alCons(off, d)})
+		ps := uncoveredPieces(chunks, off, d)
 		if (ps == nil) {
 			return makeRxins(chunks, rxo, nil, true)
-		} else if (alWrap((alLen(chunks) + alLen(ps))) > cap_2) {
+		} else if (alWrap((ckCount(chunks) + alLen(ps))) > cap_2) {
 			return makeRxins(chunks, rxo, nil, nil)
 		} else {
 			return makeRxins(putPieces(chunks, ps), rxo, nil, true)
@@ -3321,7 +3543,7 @@ func onReset(c QConn, sid int64, code int64, final int64) QConn {
 					qstreamWithRxReady(qstreamWithRxFin(qstreamWithRxReset(st, code), final), nil),
 					0,
 				),
-				map[any]any{},
+				CkTip{},
 			)
 			c1 := qconnWithFlow(putStream(c, st2), qflowWithRxData(fl, rxd))
 			c2 := consumeCredit(c1, st2, imax(0, alWrap((final - qstreamRxRead(st)))))
@@ -3770,16 +3992,6 @@ func onDgram(c QConn, d string, ip string, port int64, now int64) QConn {
 	}
 }
 
-// Total bytes buffered in a reassembly chunk map.
-// local
-func mapBytes(m map[int64]string, ks []int64, acc int64) int64 {
-	if (ks == nil) {
-		return acc
-	} else {
-		return mapBytes(m, alTail(ks), alWrap((acc + alLen(alGet(m, alHead(ks))))))
-	}
-}
-
 // Sum (buffered-bytes chunk-count contiguous-offset) over the streams in ks.
 // local
 func streamTotals(c QConn, ks []int64, b int64, n int64, off int64) []int64 {
@@ -3791,8 +4003,8 @@ func streamTotals(c QConn, ks []int64, b int64, n int64, off int64) []int64 {
 		return streamTotals(
 			c,
 			alTail(ks),
-			alWrap((b + mapBytes(ch, mapKeys(ch), 0))),
-			alWrap((n + alLen(ch))),
+			alWrap((b + ckBytes(ch))),
+			alWrap((n + ckCount(ch))),
 			alWrap((off + qstreamRxOff(st))),
 		)
 	}
@@ -3826,8 +4038,8 @@ func quicDebugFrames(cfg QuicConfig, client bool, i int64, fs []QFrame) []int64 
 		closeSpace(c),
 		alLen(qconnStreams(c)),
 		qflowRxData(qconnFlow(c)),
-		alWrap((nth(0, tot) + mapBytes(cr, mapKeys(cr), 0))),
-		alWrap((nth(1, tot) + alLen(cr))),
+		alWrap((nth(0, tot) + ckBytes(cr))),
+		alWrap((nth(1, tot) + ckCount(cr))),
 		alWrap((nth(2, tot) + qspaceCryptoRxOff(sp))),
 		alLen(qconnNewStreams(c)),
 		alLen(qspacePending(qconnSp2(c))),

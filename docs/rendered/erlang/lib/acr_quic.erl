@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 262 fns, 23 structs | 46 effectful]
+% [Alien pure view (erlang) | 270 fns, 24 structs | 46 effectful]
 % effects: spawn=5
 -module(acr_quic).
 -export([quic_hex/1, quic_unhex/1, quic_vlq_len/1, quic_vlq_encode/1, quic_vlq_decode/2, quic_vlq_decode_min/2, quic_pn_encode_len/2, quic_pn_decode/3, quic_encode_frame/1, quic_encode_frames/1, quic_decode_frames/1, quic_derive_keys/1, quic_initial_secrets/1, quic_protect_short/5, quic_protect_long/8, quic_parse_header/2, quic_unprotect/4, quic_new_identity/0, quic_server_config/2, quic_client_config/2, quic_config_with_drop/2, quic_config_with_windows/3, quic_pn_window_add/3, quic_pn_window_dup/3, quic_debug_frames/4, quic_debug_dgrams/4, quic_listen/3, quic_listener_port/1, quic_accept_async/3, quic_accept/2, quic_listener_conns/1, quic_listener_close/1, quic_connect/4, quic_open_stream/2, quic_stream_send/4, quic_stream_recv/3, quic_stream_reset/3, quic_accept_stream_async/3, quic_accept_stream/2, quic_close/3, quic_stats/1]).
@@ -82,6 +82,10 @@
 %% Replies to API callers, correlated by the caller's tag. QRData: ok nil means error/reset/closed,
 %% ok t with empty data and fin nil means the receive timed out.
 %% -type qreply() :: {qrbool, integer(), boolean()} | {qrint, integer(), integer()} | {qrdata, integer(), string(), boolean(), boolean()} | {qrconn, integer(), pid() | nil} | {qrinfo, integer(), quicstats()}.
+
+%% Out-of-order reassembly chunks of one CRYPTO or STREAM receive side, ordered by start offset: an AVL
+%% tree whose nodes cache their height and chunk count (CkTip is the empty tree).
+%% -type chunktree() :: {cktip} | {cknode, chunktree(), integer(), string(), chunktree(), integer(), integer()}.
 
 % module acr_quic
 
@@ -1452,13 +1456,13 @@ qconn_with_path_resps(Rec, Val) -> Rec#qconn{path_resps = Val}.
 % local
 % -spec new_space(qkeys(), qkeys()) -> qspace().
 new_space(Tx, Rx) ->
-    make_qspace(0, -1, nil, 0, nil, -1, #{}, nil, 0, #{}, 0, "", Tx, Rx).
+    make_qspace(0, -1, nil, 0, nil, -1, #{}, nil, 0, {cktip}, 0, "", Tx, Rx).
 
 %% Fresh stream with the given send and receive limits.
 % local
 % -spec new_stream(integer(), integer(), integer()) -> qstream().
 new_stream(Sid, TxMax, RxMax) ->
-    make_qstream(Sid, "", 0, nil, nil, TxMax, nil, #{}, 0, nil, 0, -1, 0, RxMax, 0, -1, nil).
+    make_qstream(Sid, "", 0, nil, nil, TxMax, nil, {cktip}, 0, nil, 0, -1, 0, RxMax, 0, -1, nil).
 
 %% Derive 32 independent bytes for purpose label from a connection seed.
 % local
@@ -1794,75 +1798,207 @@ stream_chunk_cap() ->
 crypto_chunk_cap() ->
     256.
 
-%% Cut the piece d at offset a by the buffered range [k, e), keeping only the parts outside it.
+%% Height of a chunk tree (0 when empty).
 % local
-% -spec cut_piece(integer(), string(), integer(), integer(), list({integer(), string()})) -> list({integer(), string()}).
-cut_piece(A, D, K, E, Acc) ->
-    B = al_wrap((A + al_len(D))),
-    case ((B =< K) orelse (A >= E)) of
-        true -> al_cons(al_cons(A, D), Acc);
+% -spec ck_height(chunktree()) -> integer().
+ck_height(Ck) ->
+    case Ck of
+        {cknode, _, _, _, _, H, _} -> H;
+        _ -> 0
+    end.
+
+%% Number of chunks in a chunk tree, cached in every node so the chunk-cap check is O(1).
+% local
+% -spec ck_count(chunktree()) -> integer().
+ck_count(Ck) ->
+    case Ck of
+        {cknode, _, _, _, _, _, N} -> N;
+        _ -> 0
+    end.
+
+%% Node over two subtrees with its cached height and chunk count.
+% local
+% -spec ck_node(chunktree(), integer(), string(), chunktree()) -> chunktree().
+ck_node(L, K, V, R) ->
+    {cknode, L, K, V, R, al_wrap((1 + imax(ck_height(L), ck_height(R)))), al_wrap((1 + al_wrap((ck_count(L) + ck_count(R)))))}.
+
+%% Node over subtrees whose heights differ by at most 2, rotated back into AVL balance.
+% local
+% -spec ck_balance(chunktree(), integer(), string(), chunktree()) -> chunktree().
+ck_balance(L, K, V, R) ->
+    Hl = ck_height(L),
+    Hr = ck_height(R),
+    case (Hl > al_wrap((Hr + 1))) of
+        true -> case L of
+            {cknode, Ll, Lk, Lv, Lr, _, _} -> case (ck_height(Ll) >= ck_height(Lr)) of
+                true -> ck_node(Ll, Lk, Lv, ck_node(Lr, K, V, R));
+                false ->
+                    case Lr of
+                        {cknode, Ml, Mk, Mv, Mr, _, _} -> ck_node(ck_node(Ll, Lk, Lv, Ml), Mk, Mv, ck_node(Mr, K, V, R));
+                        _ -> ck_node(L, K, V, R)
+                    end
+            end;
+            _ -> ck_node(L, K, V, R)
+        end;
+        false -> case (Hr > al_wrap((Hl + 1))) of
+            true -> case R of
+                {cknode, Rl, Rk, Rv, Rr, _, _} -> case (ck_height(Rr) >= ck_height(Rl)) of
+                    true -> ck_node(ck_node(L, K, V, Rl), Rk, Rv, Rr);
+                    false ->
+                        case Rl of
+                            {cknode, Ml_1, Mk_1, Mv_1, Mr_1, _, _} -> ck_node(ck_node(L, K, V, Ml_1), Mk_1, Mv_1, ck_node(Mr_1, Rk, Rv, Rr));
+                            _ -> ck_node(L, K, V, R)
+                        end
+                end;
+                _ -> ck_node(L, K, V, R)
+            end;
+            false -> ck_node(L, K, V, R)
+        end
+    end.
+
+%% Insert the chunk v starting at k (replacing a chunk with an equal start).
+% local
+% -spec ck_put(chunktree(), integer(), string()) -> chunktree().
+ck_put(Ck, K, V) ->
+    case Ck of
+        {cknode, L, K0, V0, R, _, _} -> case (K < K0) of
+            true -> ck_balance(ck_put(L, K, V), K0, V0, R);
+            false -> case (K > K0) of
+                true -> ck_balance(L, K0, V0, ck_put(R, K, V));
+                false -> ck_node(L, K, V, R)
+            end
+        end;
+        _ -> ck_node({cktip}, K, V, {cktip})
+    end.
+
+%% Lowest chunk as (start . data), or nil when the tree is empty.
+% local
+% -spec ck_min(chunktree()) -> {integer(), string()} | nil.
+ck_min(Ck) ->
+    case Ck of
+        {cknode, L, K, V, _, _, _} -> case (ck_count(L) =:= 0) of
+            true -> al_cons(K, V);
+            false -> ck_min(L)
+        end;
+        _ -> nil
+    end.
+
+%% Tree without its lowest chunk.
+% local
+% -spec ck_drop_min(chunktree()) -> chunktree().
+ck_drop_min(Ck) ->
+    case Ck of
+        {cknode, L, K, V, R, _, _} -> case (ck_count(L) =:= 0) of
+            true -> R;
+            false -> ck_balance(ck_drop_min(L), K, V, R)
+        end;
+        _ -> Ck
+    end.
+
+%% Chunk with the greatest start at or below x as (start . data), else best.
+% local
+% -spec ck_floor(chunktree(), integer(), {integer(), string()} | nil) -> {integer(), string()} | nil.
+ck_floor(Ck, X, Best) ->
+    case Ck of
+        {cknode, L, K, V, R, _, _} -> case (K =:= X) of
+            true -> al_cons(K, V);
+            false -> case (K < X) of
+                true -> ck_floor(R, X, al_cons(K, V));
+                false -> ck_floor(L, X, Best)
+            end
+        end;
+        _ -> Best
+    end.
+
+%% Chunks starting in [lo, hi) as (start . data) in ascending start order, prepended to acc.
+% local
+% -spec ck_range(chunktree(), integer(), integer(), list({integer(), string()})) -> list({integer(), string()}).
+ck_range(Ck, Lo, Hi, Acc) ->
+    case Ck of
+        {cknode, L, K, V, R, _, _} -> Acc1 = case (al_wrap((K + 1)) < Hi) of
+            true -> ck_range(R, Lo, Hi, Acc);
+            false -> Acc
+        end,
+        Acc2 = case ((K >= Lo) andalso (K < Hi)) of
+            true -> al_cons(al_cons(K, V), Acc1);
+            false -> Acc1
+        end,
+        case (K > Lo) of
+            true -> ck_range(L, Lo, Hi, Acc2);
+            false -> Acc2
+        end;
+        _ -> Acc
+    end.
+
+%% Total bytes buffered in a chunk tree.
+% local
+% -spec ck_bytes(chunktree()) -> integer().
+ck_bytes(Ck) ->
+    case Ck of
+        {cknode, L, _, V, R, _, _} -> al_wrap((al_len(V) + al_wrap((ck_bytes(L) + ck_bytes(R)))));
+        _ -> 0
+    end.
+
+%% Maximal sub-ranges of d (placed at off, ending at end) that the ascending buffered chunks cs leave
+%% uncovered from a onward, prepended to acc.
+% local
+% -spec gap_pieces(string(), integer(), integer(), integer(), list({integer(), string()}), list({integer(), string()})) -> list({integer(), string()}).
+gap_pieces(D, Off, End, A, Cs, Acc) ->
+    case (Cs =:= nil orelse Cs =:= []) of
+        true ->
+            case (A < End) of
+                true -> al_cons(al_cons(A, al_sub(D, al_wrap((A - Off)), al_wrap((End - Off)))), Acc);
+                false -> Acc
+            end;
         false ->
+            K = al_car(al_car(Cs)),
             Acc1 = case (A < K) of
-                true -> al_cons(al_cons(A, al_sub(D, 0, al_wrap((K - A)))), Acc);
+                true -> al_cons(al_cons(A, al_sub(D, al_wrap((A - Off)), al_wrap((K - Off)))), Acc);
                 false -> Acc
             end,
-            case (B > E) of
-                true -> al_cons(al_cons(E, al_sub(D, al_wrap((E - A)), al_len(D))), Acc1);
-                false -> Acc1
-            end
+            gap_pieces(D, Off, End, imax(A, al_wrap((K + al_len(al_cdr(al_car(Cs)))))), al_cdr(Cs), Acc1)
     end.
 
-%% Cut every pending piece by the buffered range [k, e).
+%% Pieces of d at off that no buffered chunk covers yet. Only the chunk starting at or below off and the
+%% chunks starting inside the frame can overlap it, so this costs O(log n) plus the overlapped chunks.
 % local
-% -spec cut_all(list({integer(), string()}), integer(), integer(), list({integer(), string()})) -> list({integer(), string()}).
-cut_all(Ps, K, E, Acc) ->
+% -spec uncovered_pieces(chunktree(), integer(), string()) -> list({integer(), string()}).
+uncovered_pieces(Ck, Off, D) ->
+    End = al_wrap((Off + al_len(D))),
+    P = ck_floor(Ck, Off, nil),
+    A = case (P =:= nil orelse P =:= []) of
+        true -> Off;
+        false -> imax(Off, al_wrap((al_car(P) + al_len(al_cdr(P)))))
+    end,
+    gap_pieces(D, Off, End, A, ck_range(Ck, al_wrap((Off + 1)), End, nil), nil).
+
+%% Store disjoint pieces in the chunk tree.
+% local
+% -spec put_pieces(chunktree(), list({integer(), string()})) -> chunktree().
+put_pieces(Ck, Ps) ->
     case (Ps =:= nil orelse Ps =:= []) of
-        true -> Acc;
-        false -> cut_all(al_cdr(Ps), K, E, cut_piece(al_car(al_car(Ps)), al_cdr(al_car(Ps)), K, E, Acc))
+        true -> Ck;
+        false -> put_pieces(ck_put(Ck, al_car(al_car(Ps)), al_cdr(al_car(Ps))), al_cdr(Ps))
     end.
 
-%% Remove every already-buffered byte from the pieces so stored chunks never overlap.
-% local
-% -spec trim_pieces(list(integer()), #{integer() => string()}, list({integer(), string()})) -> list({integer(), string()}).
-trim_pieces(Ks, Chunks, Ps) ->
-    case ((Ks =:= nil orelse Ks =:= []) orelse (Ps =:= nil orelse Ps =:= [])) of
-        true -> Ps;
-        false ->
-            trim_pieces(
-                al_cdr(Ks),
-                Chunks,
-                cut_all(Ps, al_car(Ks), al_wrap((al_car(Ks) + al_len(maps:get(al_car(Ks), Chunks, nil)))), nil)
-            )
-    end.
-
-%% Store disjoint pieces in the chunk map.
-% local
-% -spec put_pieces(#{integer() => string()}, list({integer(), string()})) -> #{integer() => string()}.
-put_pieces(Chunks, Ps) ->
-    case (Ps =:= nil orelse Ps =:= []) of
-        true -> Chunks;
-        false -> put_pieces(al_put(Chunks, al_car(al_car(Ps)), al_cdr(al_car(Ps))), al_cdr(Ps))
-    end.
-
-%% Drop buffered chunks that start below end (newly covered by contiguous data), returning
+%% Drop buffered chunks that start below end (newly covered by contiguous data), lowest first, returning
 %% (chunks . tail) where tail is the part of the one chunk that may straddle end.
 % local
-% -spec absorb(list(integer()), #{integer() => string()}, integer(), string()) -> {#{integer() => string()}, string()}.
-absorb(Ks, Chunks, End, Tail) ->
-    case (Ks =:= nil orelse Ks =:= []) of
-        true -> al_cons(Chunks, Tail);
+% -spec absorb(chunktree(), integer(), string()) -> {chunktree(), string()}.
+absorb(Ck, End, Tail) ->
+    M = ck_min(Ck),
+    case (M =:= nil orelse M =:= []) of
+        true -> al_cons(Ck, Tail);
         false ->
-            K = al_car(Ks),
+            K = al_car(M),
+            X = al_cdr(M),
             case (K >= End) of
-                true -> absorb(al_cdr(Ks), Chunks, End, Tail);
+                true -> al_cons(Ck, Tail);
                 false ->
-                    X = maps:get(K, Chunks, nil),
-                    E = al_wrap((K + al_len(X))),
                     absorb(
-                        al_cdr(Ks),
-                        maps:remove(K, Chunks),
+                        ck_drop_min(Ck),
                         End,
-                        case (E > End) of
+                        case (al_wrap((K + al_len(X))) > End) of
                             true -> al_sub(X, al_wrap((End - K)), al_len(X));
                             false -> Tail
                         end
@@ -1870,42 +2006,42 @@ absorb(Ks, Chunks, End, Tail) ->
             end
     end.
 
-%% Pull buffered chunks that start exactly at the contiguous offset rxo (chunks are disjoint).
+%% Pull buffered chunks that start exactly at the contiguous offset rxo (chunks are disjoint and above rxo).
 % local
-% -spec reasm_drain(#{integer() => string()}, integer(), list(string())) -> rxins().
-reasm_drain(Chunks, Rxo, Acc) ->
-    case (not maps:is_key(Rxo, Chunks)) of
-        true -> make_rxins(Chunks, Rxo, lists:reverse(Acc), true);
-        false ->
-            D = maps:get(Rxo, Chunks, nil),
-            reasm_drain(maps:remove(Rxo, Chunks), al_wrap((Rxo + al_len(D))), al_cons(D, Acc))
+% -spec reasm_drain(chunktree(), integer(), list(string())) -> rxins().
+reasm_drain(Ck, Rxo, Acc) ->
+    M = ck_min(Ck),
+    case (M =:= nil orelse M =:= []) of
+        true -> make_rxins(Ck, Rxo, lists:reverse(Acc), true);
+        false -> case (not (al_car(M) =:= Rxo)) of
+            true -> make_rxins(Ck, Rxo, lists:reverse(Acc), true);
+            false -> reasm_drain(ck_drop_min(Ck), al_wrap((Rxo + al_len(al_cdr(M)))), al_cons(al_cdr(M), Acc))
+        end
     end.
 
 %% Insert data at off into a reassembly buffer whose contiguous prefix ends at rxo. Overlaps are
 %% trimmed on insert so buffered bytes never exceed the receive window, and at most cap chunks are
 %% held (ok nil when an insert would exceed it); empty data is a no-op so it never replaces a
-%% buffered chunk or spends the chunk cap.
+%% buffered chunk or spends the chunk cap. The ordered chunk tree keeps every frame, duplicates
+%% included, at O(log n) plus the chunks it overlaps, never a pass over every buffered chunk.
 % local
-% -spec reasm_insert(#{integer() => string()}, integer(), integer(), string(), integer()) -> rxins().
+% -spec reasm_insert(chunktree(), integer(), integer(), string(), integer()) -> rxins().
 reasm_insert(Chunks, Rxo, Off, D, Cap) ->
     End = al_wrap((Off + al_len(D))),
     case ((al_len(D) =:= 0) orelse (End =< Rxo)) of
         true -> make_rxins(Chunks, Rxo, nil, true);
         false -> case (Off =< Rxo) of
             true -> Head = al_sub(D, al_wrap((Rxo - Off)), al_len(D)),
-            Ab = case (al_len(Chunks) =:= 0) of
-                true -> al_cons(Chunks, "");
-                false -> absorb(maps:keys(Chunks), Chunks, End, "")
-            end,
+            Ab = absorb(Chunks, End, ""),
             First = case (al_len(al_cdr(Ab)) =:= 0) of
                 true -> [Head];
                 false -> [al_cdr(Ab), Head]
             end,
             reasm_drain(al_car(Ab), al_wrap((End + al_len(al_cdr(Ab)))), First);
-            false -> Ps = trim_pieces(maps:keys(Chunks), Chunks, [al_cons(Off, D)]),
+            false -> Ps = uncovered_pieces(Chunks, Off, D),
             case (Ps =:= nil orelse Ps =:= []) of
                 true -> make_rxins(Chunks, Rxo, nil, true);
-                false -> case (al_wrap((al_len(Chunks) + al_len(Ps))) > Cap) of
+                false -> case (al_wrap((ck_count(Chunks) + al_len(Ps))) > Cap) of
                     true -> make_rxins(Chunks, Rxo, nil, nil);
                     false -> make_rxins(put_pieces(Chunks, Ps), Rxo, nil, true)
                 end
@@ -3067,7 +3203,7 @@ on_reset(C, Sid, Code, Final) ->
                                         qstream_with_rx_ready(qstream_with_rx_fin(qstream_with_rx_reset(St, Code), Final), nil),
                                         0
                                     ),
-                                    #{}
+                                    {cktip}
                                 ),
                                 C1 = qconn_with_flow(put_stream(C, St2), qflow_with_rx_data(Fl_1, Rxd)),
                                 C2 = consume_credit(C1, St2, imax(0, al_wrap((Final - qstream_rx_read(St))))),
@@ -3464,15 +3600,6 @@ on_dgram(C, D, Ip, Port, Now) ->
         end
     end.
 
-%% Total bytes buffered in a reassembly chunk map.
-% local
-% -spec map_bytes(#{integer() => string()}, list(integer()), integer()) -> integer().
-map_bytes(M, Ks, Acc) ->
-    case (Ks =:= nil orelse Ks =:= []) of
-        true -> Acc;
-        false -> map_bytes(M, al_cdr(Ks), al_wrap((Acc + al_len(maps:get(al_car(Ks), M, nil)))))
-    end.
-
 %% Sum (buffered-bytes chunk-count contiguous-offset) over the streams in ks.
 % local
 % -spec stream_totals(qconn(), list(integer()), integer(), integer(), integer()) -> list(integer()).
@@ -3485,8 +3612,8 @@ stream_totals(C, Ks, B, N, Off) ->
             stream_totals(
                 C,
                 al_cdr(Ks),
-                al_wrap((B + map_bytes(Ch, maps:keys(Ch), 0))),
-                al_wrap((N + al_len(Ch))),
+                al_wrap((B + ck_bytes(Ch))),
+                al_wrap((N + ck_count(Ch))),
                 al_wrap((Off + qstream_rx_off(St)))
             )
     end.
@@ -3528,8 +3655,8 @@ quic_debug_frames(Cfg, Client, I, Fs) ->
         close_space(C),
         al_len(qconn_streams(C)),
         qflow_rx_data(qconn_flow(C)),
-        al_wrap((al_nth(0, Tot) + map_bytes(Cr, maps:keys(Cr), 0))),
-        al_wrap((al_nth(1, Tot) + al_len(Cr))),
+        al_wrap((al_nth(0, Tot) + ck_bytes(Cr))),
+        al_wrap((al_nth(1, Tot) + ck_count(Cr))),
         al_wrap((al_nth(2, Tot) + qspace_crypto_rx_off(Sp))),
         al_len(qconn_new_streams(C)),
         al_len(qspace_pending(qconn_sp2(C)))

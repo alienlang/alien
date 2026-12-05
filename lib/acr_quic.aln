@@ -640,19 +640,25 @@
   ;; One sent ack-eliciting packet awaiting acknowledgement.
   (struct QSent (pn i64) (time i64) (size i64) (frames (list QFrame)))
 
+  ;; Out-of-order reassembly chunks of one CRYPTO or STREAM receive side, ordered by start offset: an AVL
+  ;; tree whose nodes cache their height and chunk count (CkTip is the empty tree).
+  (data ChunkTree
+    (CkTip)
+    (CkNode (l ChunkTree) (k i64) (v str) (r ChunkTree) (h i64) (n i64)))
+
   ;; One packet number space: numbering, received ranges and replay floor, sent packets, queued frames, CRYPTO
   ;; stream state (reassembly chunks, contiguous offset, unparsed handshake bytes) and keys.
   (struct QSpace
     (next-pn i64) (largest-rx i64) (rx-ranges (list (pair i64 i64))) (rx-floor i64) (ack-pending bool)
     (largest-acked i64) (sent (map i64 QSent)) (pending (list QFrame))
-    (crypto-tx i64) (crypto-rx (map i64 str)) (crypto-rx-off i64) (crypto-buf str)
+    (crypto-tx i64) (crypto-rx ChunkTree) (crypto-rx-off i64) (crypto-buf str)
     (tx QKeys) (rx QKeys))
 
   ;; One stream: send buffer/offset/FIN/peer limit/reset, and receive reassembly, readable queue
   ;; (reversed), final size, highest offset, advertised limit, bytes read and reset code.
   (struct QStream
     (id i64) (tx-buf str) (tx-off i64) (tx-fin bool) (tx-fin-sent bool) (tx-max i64) (tx-reset bool)
-    (rx-chunks (map i64 str)) (rx-off i64) (rx-ready (list str)) (rx-ready-len i64) (rx-fin i64)
+    (rx-chunks ChunkTree) (rx-off i64) (rx-ready (list str)) (rx-ready-len i64) (rx-fin i64)
     (rx-high i64) (rx-max i64) (rx-read i64) (rx-reset i64) (fin-delivered bool))
 
   ;; RFC 9002 congestion and RTT state (nanoseconds).
@@ -695,11 +701,11 @@
 
   ;; Fresh packet number space with the given keys.
   (def- new-space ((tx QKeys) (rx QKeys)) -> QSpace
-    (make-qspace 0 -1 nil 0 nil -1 (map) nil 0 (map) 0 "" tx rx))
+    (make-qspace 0 -1 nil 0 nil -1 (map) nil 0 (CkTip) 0 "" tx rx))
 
   ;; Fresh stream with the given send and receive limits.
   (def- new-stream ((sid i64) (tx-max i64) (rx-max i64)) -> QStream
-    (make-qstream sid "" 0 nil nil tx-max nil (map) 0 nil 0 -1 0 rx-max 0 -1 nil))
+    (make-qstream sid "" 0 nil nil tx-max nil (CkTip) 0 nil 0 -1 0 rx-max 0 -1 nil))
 
   ;; Derive 32 independent bytes for purpose label from a connection seed.
   (def- seed-bytes ((seed str) (label str)) -> str (hmac-sha256 seed label))
@@ -843,7 +849,7 @@
 
   ;; Reassembly outcome: remaining out-of-order chunks (disjoint, all above off), new contiguous offset,
   ;; newly contiguous data, and ok nil when the insert would exceed the chunk-count cap.
-  (struct RxIns (chunks (map i64 str)) (off i64) (data (list str)) (ok bool))
+  (struct RxIns (chunks ChunkTree) (off i64) (data (list str)) (ok bool))
 
   ;; Most out-of-order chunks buffered per stream (legitimate 1000-byte framing of a 256 KiB window
   ;; needs about 262).
@@ -853,60 +859,148 @@
   ;; frames needs about 73).
   (def- crypto-chunk-cap () -> i64 256)
 
-  ;; Cut the piece d at offset a by the buffered range [k, e), keeping only the parts outside it.
-  (def- cut-piece ((a i64) (d str) (k i64) (e i64) (acc (list (pair i64 str)))) -> (list (pair i64 str))
-    (let ((b (fx+ a (len d))))
-      (if (or (fx<= b k) (fx>= a e)) (cons (cons a d) acc)
-        (let ((acc1 (if (fx< a k) (cons (cons a (sub d 0 (fx- k a))) acc) acc)))
-          (if (fx> b e) (cons (cons e (sub d (fx- e a) (len d))) acc1) acc1)))))
+  ;; Height of a chunk tree (0 when empty).
+  (def- ck-height ((ck ChunkTree)) -> i64
+    (match ck ((CkNode _ _ _ _ h _) h) (_ 0)))
 
-  ;; Cut every pending piece by the buffered range [k, e).
-  (def- cut-all ((ps (list (pair i64 str))) (k i64) (e i64) (acc (list (pair i64 str)))) -> (list (pair i64 str))
-    (if (null ps) acc (cut-all (cdr ps) k e (cut-piece (car (car ps)) (cdr (car ps)) k e acc))))
+  ;; Number of chunks in a chunk tree, cached in every node so the chunk-cap check is O(1).
+  (def- ck-count ((ck ChunkTree)) -> i64
+    (match ck ((CkNode _ _ _ _ _ n) n) (_ 0)))
 
-  ;; Remove every already-buffered byte from the pieces so stored chunks never overlap.
-  (def- trim-pieces ((ks (list i64)) (chunks (map i64 str)) (ps (list (pair i64 str)))) -> (list (pair i64 str))
-    (if (or (null ks) (null ps)) ps
-      (trim-pieces (cdr ks) chunks (cut-all ps (car ks) (fx+ (car ks) (len (get chunks (car ks)))) nil))))
+  ;; Node over two subtrees with its cached height and chunk count.
+  (def- ck-node ((l ChunkTree) (k i64) (v str) (r ChunkTree)) -> ChunkTree
+    (CkNode l k v r (fx+ 1 (imax (ck-height l) (ck-height r))) (fx+ 1 (fx+ (ck-count l) (ck-count r)))))
 
-  ;; Store disjoint pieces in the chunk map.
-  (def- put-pieces ((chunks (map i64 str)) (ps (list (pair i64 str)))) -> (map i64 str)
-    (if (null ps) chunks (put-pieces (put chunks (car (car ps)) (cdr (car ps))) (cdr ps))))
+  ;; Node over subtrees whose heights differ by at most 2, rotated back into AVL balance.
+  (def- ck-balance ((l ChunkTree) (k i64) (v str) (r ChunkTree)) -> ChunkTree
+    (let ((hl (ck-height l))
+          (hr (ck-height r)))
+      (cond
+        ((fx> hl (fx+ hr 1))
+         (match l
+           ((CkNode ll lk lv lr _ _)
+            (if (fx>= (ck-height ll) (ck-height lr))
+              (ck-node ll lk lv (ck-node lr k v r))
+              (match lr
+                ((CkNode ml mk mv mr _ _) (ck-node (ck-node ll lk lv ml) mk mv (ck-node mr k v r)))
+                (_ (ck-node l k v r)))))
+           (_ (ck-node l k v r))))
+        ((fx> hr (fx+ hl 1))
+         (match r
+           ((CkNode rl rk rv rr _ _)
+            (if (fx>= (ck-height rr) (ck-height rl))
+              (ck-node (ck-node l k v rl) rk rv rr)
+              (match rl
+                ((CkNode ml mk mv mr _ _) (ck-node (ck-node l k v ml) mk mv (ck-node mr rk rv rr)))
+                (_ (ck-node l k v r)))))
+           (_ (ck-node l k v r))))
+        (t (ck-node l k v r)))))
 
-  ;; Drop buffered chunks that start below end (newly covered by contiguous data), returning
+  ;; Insert the chunk v starting at k (replacing a chunk with an equal start).
+  (def- ck-put ((ck ChunkTree) (k i64) (v str)) -> ChunkTree
+    (match ck
+      ((CkNode l k0 v0 r _ _)
+       (cond
+         ((fx< k k0) (ck-balance (ck-put l k v) k0 v0 r))
+         ((fx> k k0) (ck-balance l k0 v0 (ck-put r k v)))
+         (t (ck-node l k v r))))
+      (_ (ck-node (CkTip) k v (CkTip)))))
+
+  ;; Lowest chunk as (start . data), or nil when the tree is empty.
+  (def- ck-min ((ck ChunkTree)) -> (? (pair i64 str))
+    (match ck
+      ((CkNode l k v _ _ _) (if (fx= (ck-count l) 0) (cons k v) (ck-min l)))
+      (_ nil)))
+
+  ;; Tree without its lowest chunk.
+  (def- ck-drop-min ((ck ChunkTree)) -> ChunkTree
+    (match ck
+      ((CkNode l k v r _ _) (if (fx= (ck-count l) 0) r (ck-balance (ck-drop-min l) k v r)))
+      (_ ck)))
+
+  ;; Chunk with the greatest start at or below x as (start . data), else best.
+  (def- ck-floor ((ck ChunkTree) (x i64) (best (? (pair i64 str)))) -> (? (pair i64 str))
+    (match ck
+      ((CkNode l k v r _ _)
+       (cond
+         ((fx= k x) (cons k v))
+         ((fx< k x) (ck-floor r x (cons k v)))
+         (t (ck-floor l x best))))
+      (_ best)))
+
+  ;; Chunks starting in [lo, hi) as (start . data) in ascending start order, prepended to acc.
+  (def- ck-range ((ck ChunkTree) (lo i64) (hi i64) (acc (list (pair i64 str)))) -> (list (pair i64 str))
+    (match ck
+      ((CkNode l k v r _ _)
+       (let* ((acc1 (if (fx< (fx+ k 1) hi) (ck-range r lo hi acc) acc))
+              (acc2 (if (and (fx>= k lo) (fx< k hi)) (cons (cons k v) acc1) acc1)))
+         (if (fx> k lo) (ck-range l lo hi acc2) acc2)))
+      (_ acc)))
+
+  ;; Total bytes buffered in a chunk tree.
+  (def- ck-bytes ((ck ChunkTree)) -> i64
+    (match ck ((CkNode l _ v r _ _) (fx+ (len v) (fx+ (ck-bytes l) (ck-bytes r)))) (_ 0)))
+
+  ;; Maximal sub-ranges of d (placed at off, ending at end) that the ascending buffered chunks cs leave
+  ;; uncovered from a onward, prepended to acc.
+  (def- gap-pieces ((d str) (off i64) (end i64) (a i64) (cs (list (pair i64 str))) (acc (list (pair i64 str))))
+    -> (list (pair i64 str))
+    (if (null cs)
+      (if (fx< a end) (cons (cons a (sub d (fx- a off) (fx- end off))) acc) acc)
+      (let* ((k (car (car cs)))
+             (acc1 (if (fx< a k) (cons (cons a (sub d (fx- a off) (fx- k off))) acc) acc)))
+        (gap-pieces d off end (imax a (fx+ k (len (cdr (car cs))))) (cdr cs) acc1))))
+
+  ;; Pieces of d at off that no buffered chunk covers yet. Only the chunk starting at or below off and the
+  ;; chunks starting inside the frame can overlap it, so this costs O(log n) plus the overlapped chunks.
+  (def- uncovered-pieces ((ck ChunkTree) (off i64) (d str)) -> (list (pair i64 str))
+    (let* ((end (fx+ off (len d)))
+           (p (ck-floor ck off nil))
+           (a (if (null p) off (imax off (fx+ (car p) (len (cdr p)))))))
+      (gap-pieces d off end a (ck-range ck (fx+ off 1) end nil) nil)))
+
+  ;; Store disjoint pieces in the chunk tree.
+  (def- put-pieces ((ck ChunkTree) (ps (list (pair i64 str)))) -> ChunkTree
+    (if (null ps) ck (put-pieces (ck-put ck (car (car ps)) (cdr (car ps))) (cdr ps))))
+
+  ;; Drop buffered chunks that start below end (newly covered by contiguous data), lowest first, returning
   ;; (chunks . tail) where tail is the part of the one chunk that may straddle end.
-  (def- absorb ((ks (list i64)) (chunks (map i64 str)) (end i64) (tail str)) -> (pair (map i64 str) str)
-    (if (null ks) (cons chunks tail)
-      (let ((k (car ks)))
-        (if (fx>= k end) (absorb (cdr ks) chunks end tail)
-          (let* ((x (get chunks k))
-                 (e (fx+ k (len x))))
-            (absorb (cdr ks) (del chunks k) end (if (fx> e end) (sub x (fx- end k) (len x)) tail)))))))
+  (def- absorb ((ck ChunkTree) (end i64) (tail str)) -> (pair ChunkTree str)
+    (let ((m (ck-min ck)))
+      (if (null m) (cons ck tail)
+        (let ((k (car m))
+              (x (cdr m)))
+          (if (fx>= k end) (cons ck tail)
+            (absorb (ck-drop-min ck) end (if (fx> (fx+ k (len x)) end) (sub x (fx- end k) (len x)) tail)))))))
 
-  ;; Pull buffered chunks that start exactly at the contiguous offset rxo (chunks are disjoint).
-  (def- reasm-drain ((chunks (map i64 str)) (rxo i64) (acc (list str))) -> RxIns
-    (if (not (has chunks rxo)) (make-rxins chunks rxo (reverse acc) t)
-      (let ((d (get chunks rxo)))
-        (reasm-drain (del chunks rxo) (fx+ rxo (len d)) (cons d acc)))))
+  ;; Pull buffered chunks that start exactly at the contiguous offset rxo (chunks are disjoint and above rxo).
+  (def- reasm-drain ((ck ChunkTree) (rxo i64) (acc (list str))) -> RxIns
+    (let ((m (ck-min ck)))
+      (cond
+        ((null m) (make-rxins ck rxo (reverse acc) t))
+        ((not (fx= (car m) rxo)) (make-rxins ck rxo (reverse acc) t))
+        (t
+         (reasm-drain (ck-drop-min ck) (fx+ rxo (len (cdr m))) (cons (cdr m) acc))))))
 
   ;; Insert data at off into a reassembly buffer whose contiguous prefix ends at rxo. Overlaps are
   ;; trimmed on insert so buffered bytes never exceed the receive window, and at most cap chunks are
   ;; held (ok nil when an insert would exceed it); empty data is a no-op so it never replaces a
-  ;; buffered chunk or spends the chunk cap.
-  (def- reasm-insert ((chunks (map i64 str)) (rxo i64) (off i64) (d str) (cap i64)) -> RxIns
+  ;; buffered chunk or spends the chunk cap. The ordered chunk tree keeps every frame, duplicates
+  ;; included, at O(log n) plus the chunks it overlaps, never a pass over every buffered chunk.
+  (def- reasm-insert ((chunks ChunkTree) (rxo i64) (off i64) (d str) (cap i64)) -> RxIns
     (let ((end (fx+ off (len d))))
       (cond
         ((or (fx= (len d) 0) (fx<= end rxo)) (make-rxins chunks rxo nil t))
         ((fx<= off rxo)
          (let* ((head (sub d (fx- rxo off) (len d)))
-                (ab (if (fx= (len chunks) 0) (cons chunks "") (absorb (map-keys chunks) chunks end "")))
+                (ab (absorb chunks end ""))
                 (first (if (fx= (len (cdr ab)) 0) (list head) (list (cdr ab) head))))
            (reasm-drain (car ab) (fx+ end (len (cdr ab))) first)))
         (t
-         (let ((ps (trim-pieces (map-keys chunks) chunks (list (cons off d)))))
+         (let ((ps (uncovered-pieces chunks off d)))
            (cond
              ((null ps) (make-rxins chunks rxo nil t))
-             ((fx> (fx+ (len chunks) (len ps)) cap) (make-rxins chunks rxo nil nil))
+             ((fx> (fx+ (ck-count chunks) (len ps)) cap) (make-rxins chunks rxo nil nil))
              (t (make-rxins (put-pieces chunks ps) rxo nil t))))))))
 
   ;; Total length of byte chunks.
@@ -1489,7 +1583,7 @@
            (t
             (let* ((st2 (qstream-with-rx-chunks (qstream-with-rx-ready-len (qstream-with-rx-ready (qstream-with-rx-fin
                                                                                                   (qstream-with-rx-reset st code) final) nil) 0)
-                          (map)))
+                          (CkTip)))
                    (c1 (qconn-with-flow (put-stream c st2) (qflow-with-rx-data fl rxd)))
                    (c2 (consume-credit c1 st2 (imax 0 (fx- final (qstream-rx-read st))))))
               (maybe-gc c2 sid))))))))
@@ -1684,16 +1778,12 @@
            (replay-early (qconn-with-early c1 nil) (qconn-early c1) now)
            c1)))))
 
-  ;; Total bytes buffered in a reassembly chunk map.
-  (def- map-bytes ((m (map i64 str)) (ks (list i64)) (acc i64)) -> i64
-    (if (null ks) acc (map-bytes m (cdr ks) (fx+ acc (len (get m (car ks)))))))
-
   ;; Sum (buffered-bytes chunk-count contiguous-offset) over the streams in ks.
   (def- stream-totals ((c QConn) (ks (list i64)) (b i64) (n i64) (off i64)) -> (list i64)
     (if (null ks) (list b n off)
       (let* ((st (get (qconn-streams c) (car ks)))
              (ch (qstream-rx-chunks st)))
-        (stream-totals c (cdr ks) (fx+ b (map-bytes ch (map-keys ch) 0)) (fx+ n (len ch)) (fx+ off (qstream-rx-off st))))))
+        (stream-totals c (cdr ks) (fx+ b (ck-bytes ch)) (fx+ n (ck-count ch)) (fx+ off (qstream-rx-off st))))))
 
   ;; Test hook: process frames as the payload of one packet in space i of a fresh connection (space 2
   ;; starts established) and report (err-code close-space streams rx-data buffered-bytes chunks
@@ -1707,7 +1797,7 @@
            (cr (qspace-crypto-rx sp))
            (tot (stream-totals c (map-keys (qconn-streams c)) 0 0 0)))
       (list (qconn-err-code c) (close-space c) (len (qconn-streams c)) (qflow-rx-data (qconn-flow c))
-            (fx+ (nth 0 tot) (map-bytes cr (map-keys cr) 0)) (fx+ (nth 1 tot) (len cr))
+            (fx+ (nth 0 tot) (ck-bytes cr)) (fx+ (nth 1 tot) (ck-count cr))
             (fx+ (nth 2 tot) (qspace-crypto-rx-off sp)) (len (qconn-new-streams c)) (len (qspace-pending (qconn-sp2 c))))))
 
   ;; Feed datagrams into conn (from its peer address) one at a time, recording (err-code ack-pending recv)
