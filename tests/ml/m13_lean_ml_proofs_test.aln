@@ -1,0 +1,268 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/m13_lean_ml_proofs_test.aln -- Verification driver for the Alien-ML Lean 4 proof modules
+;;; Statically audits bench/verify/ml/{ArenaPlanProofs,SpecDecodeProofs,QuantBoundProofs}.lean
+;;; (Init-only: zero imports, zero sorry/admit/axiom/native_decide/unsafe escape hatches in code,
+;;; zero em dashes, >= 60 theorems in total) and, when `lean` is found, checks each module with
+;;; `lean` (exit 0, zero diagnostics, so 0 errors and 0 warnings) and audits `#print axioms` for every
+;;; theorem (only propext, Classical.choice, Quot.sound; never sorryAx or Lean.ofReduceBool).
+;;; Without `lean` the compile checks print `[SKIP] ...: lean not found`.
+;;; Run from the repo root:
+;;;   build/alien-run tests/ml/m13_lean_ml_proofs_test.aln [--require-lean] [--lean /abs/path/to/lean]
+
+(import exp.str :as s)
+(import exp.sh :as sh)
+
+;; Proof modules checked by this driver, relative to the repo root.
+(def- proof-files () -> (list str)
+  (list "bench/verify/ml/ArenaPlanProofs.lean"
+        "bench/verify/ml/SpecDecodeProofs.lean"
+        "bench/verify/ml/QuantBoundProofs.lean"))
+
+;; Minimum number of theorems across the three modules.
+(def- min-total-theorems () -> i64 60)
+
+;; Minimum number of theorems per module, so no module is a stub.
+(def- min-file-theorems () -> i64 20)
+
+;; Per-module `lean` time limit in seconds.
+(def- lean-timeout-secs () -> i64 900)
+
+;; ---------------------------------------------------------------------------
+;; Pure Lean source scanning
+;; ---------------------------------------------------------------------------
+
+;; True for bytes that may continue a Lean identifier (ASCII alnum, `_`, `'`, `!`, `?`, `.`, or any UTF-8 byte).
+(def- ident-byte-p ((b i64)) -> bool
+  (or (and (fx>= b 48) (fx<= b 57))
+      (and (fx>= b 65) (fx<= b 90))
+      (and (fx>= b 97) (fx<= b 122))
+      (fx= b 95) (fx= b 39) (fx= b 33) (fx= b 63) (fx= b 46) (fx>= b 128)))
+
+;; Skip a nested `/- ... -/` block comment starting after its opener; returns the index after the closer.
+(def- skip-block ((src str) (i i64) (n i64) (depth i64)) -> i64
+  (cond
+    ((fx>= i n) n)
+    ((and (fx< (fx+ i 1) n) (fx= (byte src i) 47) (fx= (byte src (fx+ i 1)) 45))
+     (skip-block src (fx+ i 2) n (fx+ depth 1)))
+    ((and (fx< (fx+ i 1) n) (fx= (byte src i) 45) (fx= (byte src (fx+ i 1)) 47))
+     (if (fx= depth 1) (fx+ i 2) (skip-block src (fx+ i 2) n (fx- depth 1))))
+    (t (skip-block src (fx+ i 1) n depth))))
+
+;; Skip a `--` line comment; returns the index of the terminating newline (or n).
+(def- skip-line ((src str) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) n)
+    ((fx= (byte src i) 10) i)
+    (t (skip-line src (fx+ i 1) n))))
+
+;; Skip the body of a string literal starting after its opening quote; returns the index after the closing quote.
+(def- skip-string ((src str) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) n)
+    ((fx= (byte src i) 92) (skip-string src (fx+ i 2) n))
+    ((fx= (byte src i) 34) (fx+ i 1))
+    (t (skip-string src (fx+ i 1) n))))
+
+;; Copy code bytes of src into acc, replacing comments and string literals with a single space.
+(def- strip-loop ((src str) (i i64) (n i64) (seg i64) (acc (list str))) -> (list str)
+  (cond
+    ((fx>= i n) (reverse (cons (sub src seg n) acc)))
+    ((and (fx< (fx+ i 1) n) (fx= (byte src i) 47) (fx= (byte src (fx+ i 1)) 45))
+     (let ((j (skip-block src (fx+ i 2) n 1)))
+       (strip-loop src j n j (cons " " (cons (sub src seg i) acc)))))
+    ((and (fx< (fx+ i 1) n) (fx= (byte src i) 45) (fx= (byte src (fx+ i 1)) 45))
+     (let ((j (skip-line src (fx+ i 2) n)))
+       (strip-loop src j n j (cons " " (cons (sub src seg i) acc)))))
+    ((fx= (byte src i) 34)
+     (let ((j (skip-string src (fx+ i 1) n)))
+       (strip-loop src j n j (cons " " (cons (sub src seg i) acc)))))
+    (t (strip-loop src (fx+ i 1) n seg acc))))
+
+;; Lean source with comments and string literals blanked out, so doc text never trips the audit.
+(def- strip-lean ((src str)) -> str
+  (string-join (strip-loop src 0 (len src) 0 nil) ""))
+
+;; Count whole-word occurrences of word in code starting at byte from.
+(def- count-word ((code str) (word str) (from i64) (acc i64)) -> i64
+  (let ((k (string-find code word from)))
+    (if (fx< k 0)
+      acc
+      (let* ((e (fx+ k (len word)))
+             (pre-ok (or (fx= k 0) (not (ident-byte-p (byte code (fx- k 1))))))
+             (post-ok (or (fx>= e (len code)) (not (ident-byte-p (byte code e))))))
+        (count-word code word (fx+ k 1) (if (and pre-ok post-ok) (fx+ acc 1) acc))))))
+
+;; Count UTF-8 em dashes (E2 80 94) in raw text.
+(def- count-em-dash ((text str) (i i64) (acc i64)) -> i64
+  (if (fx> (fx+ i 3) (len text))
+    acc
+    (count-em-dash text (fx+ i 1)
+                   (if (and (fx= (byte text i) 226) (fx= (byte text (fx+ i 1)) 128)
+                            (fx= (byte text (fx+ i 2)) 148))
+                     (fx+ acc 1)
+                     acc))))
+
+;; Names declared by lines that start with `theorem `, in source order.
+(def- theorem-names ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines)
+    (reverse acc)
+    (let ((ln (car lines)))
+      (if (s/starts-with ln "theorem ")
+        (let ((ws (s/split-ws ln)))
+          (theorem-names (cdr lines) (if (pairp (cdr ws)) (cons (car (cdr ws)) acc) acc)))
+        (theorem-names (cdr lines) acc)))))
+
+;; The first `namespace X` name in the module, or "" when absent.
+(def- namespace-of ((lines (list str))) -> str
+  (cond
+    ((null lines) "")
+    ((s/starts-with (car lines) "namespace ")
+     (let ((ws (s/split-ws (car lines))))
+       (if (pairp (cdr ws)) (car (cdr ws)) "")))
+    (t (namespace-of (cdr lines)))))
+
+;; One `#print axioms NS.name` command per theorem name, in order.
+(def- axioms-cmds ((ns str) (names (list str)) (acc (list str))) -> (list str)
+  (if (null names)
+    (reverse acc)
+    (axioms-cmds ns (cdr names) (cons (cat "#print axioms " ns "." (car names)) acc))))
+
+;; Source with one `#print axioms` command per theorem appended.
+(def- axioms-probe ((src str) (ns str) (names (list str))) -> str
+  (cat src "\n" (string-join (axioms-cmds ns names nil) "\n") "\n"))
+
+;; "word=count " for every forbidden word occurring in code ("" when none occur).
+(def- forbidden-hits ((code str) (words (list str)) (acc str)) -> str
+  (if (null words)
+    acc
+    (let ((c (count-word code (car words) 0 0)))
+      (forbidden-hits code (cdr words) (if (fx> c 0) (cat acc (car words) "=" (str c) " ") acc)))))
+
+;; True iff every listed axiom is one of Lean's three standard axioms.
+(def- std-axioms-p ((items (list str))) -> bool
+  (or (null items)
+      (let ((a (s/trim (car items))))
+        (and (or (equal a "propext") (equal a "Classical.choice") (equal a "Quot.sound"))
+             (std-axioms-p (cdr items))))))
+
+;; True iff an axioms report line names only Lean's standard axioms.
+(def- axiom-line-ok-p ((ln str)) -> bool
+  (cond
+    ((s/contains ln "does not depend on any axioms") t)
+    ((s/contains ln "depends on axioms: [")
+     (let* ((i (fx+ (s/index-of ln "[") 1))
+            (j (s/index-of ln "]"))
+            (items (if (fx> j i) (s/split-str (sub ln i j) ", ") nil)))
+       (std-axioms-p items)))
+    (t nil)))
+
+;; Count report lines and reject any line that is neither a standard-axiom report nor blank.
+(def- audit-axiom-lines ((lines (list str)) (n-ok i64) (n-bad i64)) -> (pair i64 i64)
+  (cond
+    ((null lines) (cons n-ok n-bad))
+    ((s/blank-p (car lines)) (audit-axiom-lines (cdr lines) n-ok n-bad))
+    ((axiom-line-ok-p (car lines)) (audit-axiom-lines (cdr lines) (fx+ n-ok 1) n-bad))
+    (t (audit-axiom-lines (cdr lines) n-ok (fx+ n-bad 1)))))
+
+;; ---------------------------------------------------------------------------
+;; Reporting shell
+;; ---------------------------------------------------------------------------
+
+;; Print one check line and fold it into the (passed . failed) tally.
+(def- check ((name str) (ok bool) (detail str) (tally (pair i64 i64))) -> (pair i64 i64) !io
+  (print (cat (if ok "[PASS] " "[FAIL] ") name (if (fx> (len detail) 0) (cat ": " detail) "")))
+  (if ok
+    (cons (fx+ (car tally) 1) (cdr tally))
+    (cons (car tally) (fx+ (cdr tally) 1))))
+
+;; Static audit of one module: escape hatches, imports, em dashes and theorem count; returns (tally . theorems).
+(def- static-audit ((path str) (tally (pair i64 i64))) -> (pair (pair i64 i64) i64) (!io !fs-ro)
+  (if (not (sh/file-p path))
+    (cons (check (cat path " exists") nil "missing" tally) 0)
+    (let* ((src (read-file path))
+           (code (strip-lean src))
+           (lines (s/split-lines src))
+           (names (theorem-names lines nil))
+           (n-thm (len names))
+           (bad-words (list "sorry" "admit" "axiom" "native_decide" "unsafe" "implemented_by"
+                            "extern" "ofReduceBool" "import"))
+           (hits (forbidden-hits code bad-words ""))
+           (dashes (count-em-dash src 0 0))
+           (t1 (check (cat path " has 0 sorry/admit/axiom/native_decide/unsafe/import in code")
+                      (fx= (len hits) 0) hits tally))
+           (t2 (check (cat path " has 0 em dashes") (fx= dashes 0) (str dashes) t1))
+           (t3 (check (cat path " declares >= " (str (min-file-theorems)) " theorems")
+                      (fx>= n-thm (min-file-theorems)) (str n-thm) t2)))
+      (cons t3 n-thm))))
+
+;; Run `lean` on one module (zero diagnostics) and audit `#print axioms` for every theorem.
+(def- lean-audit ((lean str) (path str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((src (read-file path))
+         (lines (s/split-lines src))
+         (names (theorem-names lines nil))
+         (ns (namespace-of lines))
+         (r (sh/exec-timeout (lean-timeout-secs) nil (list lean path) ""))
+         (diag (s/trim (cat (at r 1) (at r 2))))
+         (t1 (check (cat "lean " path " (0 errors, 0 warnings)")
+                    (and (fx= (at r 0) 0) (fx= (len diag) 0))
+                    (cat "rc=" (str (at r 0)) (if (fx> (len diag) 0) (cat " " (s/trunc diag 600 "...")) ""))
+                    tally))
+         (pr (sh/exec-timeout (lean-timeout-secs) nil (list lean "--stdin") (axioms-probe src ns names)))
+         (aud (audit-axiom-lines (s/split-lines (cat (at pr 1) (at pr 2))) 0 0)))
+    (check (cat "#print axioms " path " (standard axioms only, " (str (len names)) " theorems)")
+           (and (fx= (at pr 0) 0) (fx= (car aud) (len names)) (fx= (cdr aud) 0)
+                (fx> (len ns) 0))
+           (cat "ok=" (str (car aud)) " bad=" (str (cdr aud)) " rc=" (str (at pr 0)))
+           t1)))
+
+;; Static-audit every module, accumulating the tally and total theorem count.
+(def- static-all ((paths (list str)) (tally (pair i64 i64)) (total i64)) -> (pair (pair i64 i64) i64) (!io !fs-ro)
+  (if (null paths)
+    (cons tally total)
+    (let ((r (static-audit (car paths) tally)))
+      (static-all (cdr paths) (car r) (fx+ total (cdr r))))))
+
+;; Lean-check every module.
+(def- lean-all ((lean str) (paths (list str)) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (if (null paths)
+    tally
+    (lean-all lean (cdr paths) (lean-audit lean (car paths) tally))))
+
+;; Value following flag in args, or nil when the flag is absent or last.
+(def- flag-value ((args (list str)) (flag str)) -> (? str)
+  (cond
+    ((or (null args) (null (cdr args))) nil)
+    ((equal (car args) flag) (car (cdr args)))
+    (t (flag-value (cdr args) flag))))
+
+;; Entry point: static audit always, Lean checks when `lean` exists; exit 1 on any failure.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec)
+  (let* ((args (cdr (sys-argv)))
+         (require-lean (member "--require-lean" args))
+         (self "tests/ml/m13_lean_ml_proofs_test.aln")
+         (st (static-all (proof-files) (cons 0 0) 0))
+         (total (cdr st))
+         (t1 (check (cat "total theorems >= " (str (min-total-theorems)))
+                    (fx>= total (min-total-theorems)) (str total) (car st)))
+         (self-dashes (if (sh/file-p self) (count-em-dash (read-file self) 0 0) 0))
+         (t2 (check (cat self " has 0 em dashes") (fx= self-dashes 0) (str self-dashes) t1))
+         (lean-arg (flag-value args "--lean"))
+         (lean
+           (cond
+             ((null lean-arg) (sh/find-lean))
+             ((sh/exec-p lean-arg) lean-arg)
+             (t nil)))
+         (t3 (cond
+              ((and (not (null lean-arg)) (null lean))
+               (check (cat "--lean " lean-arg) nil "not an executable file" t2))
+              ((null lean)
+               (progn
+                 (print "[SKIP] lean 4 compile and #print axioms checks: lean not found")
+                 (if require-lean (check "--require-lean" nil "lean not found" t2) t2)))
+              (t
+               (let ((ver (sh/exec-timeout 60 nil (list lean "--version") "")))
+                 (print (cat "[INFO] using " lean ": " (s/trim (at ver 1))))
+                 (lean-all lean (proof-files) t2))))))
+    (print (cat "m13_lean_ml_proofs_test: " (str (car t3)) " passed, " (str (cdr t3)) " failed, "
+                (str total) " theorems"))
+    (if (fx= (cdr t3) 0) 0 1)))
