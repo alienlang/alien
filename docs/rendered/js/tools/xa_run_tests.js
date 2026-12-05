@@ -2505,7 +2505,8 @@ function xrtFmtCheckFiles(repoRoot) {
     "lib/exp/sql.aln",
     "lib/exp/toml.aln",
     "lib/exp/graph.aln",
-    "lib/exp/diff.aln"
+    "lib/exp/diff.aln",
+    "lib/exp/datetime.aln"
   ];
   const exFs = xrtListMatchingFiles(repoRoot, "examples", "", ".aln", null);
   const benchFs = [
@@ -2579,7 +2580,8 @@ function xrtFmtCheckFiles(repoRoot) {
     "tests/exp_toml_dos_time.aln",
     "tests/exp_graph_test.aln",
     "tests/exp_diff_test.aln",
-    "tests/exp_diff_scale_test.aln"
+    "tests/exp_diff_scale_test.aln",
+    "tests/exp_datetime_test.aln"
   ];
   return append(
     srcFs,
@@ -2656,6 +2658,7 @@ function xrtWave1Jobs(cfg, irvLog) {
     xrtCmdJob("exp-toml-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["toml"]), envS, wd, null),
     xrtCmdJob("exp-graph-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["graph"]), envS, wd, null),
     xrtCmdJob("exp-diff-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["diff"]), envS, wd, null),
+    xrtCmdJob("exp-datetime-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["datetime"]), envS, wd, null),
     xrtCmdJob("alien-run --self-test", "", ["build/alien-run", "--self-test"], envS, wd, null),
     xrtCmdJob("alien-air-eval --self-test", "", ["build/alien-air-eval", "--self-test"], envS, wd, null),
     xrtCmdJob("tooling-harness-check", "", xrtAlnScript(repo, "tests/tooling_harness_check.aln", null), envS, wd, null),
