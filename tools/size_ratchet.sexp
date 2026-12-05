@@ -191,7 +191,6 @@
     ("src/xa_be_a64.aln" top "xa-be-a64-tramp-try-ir-b" 205)
     ("src/xa_be_x64.aln" top "xa-be-x64-chk-one-inst" 176)
     ("src/xa_be_x64.aln" top "xa-be-x64-emit-alloc" 193)
-    ("src/xa_be_x64.aln" top "xa-be-x64-emit-export-c-tramp-lbl-opts" 321)
     ("src/xa_be_x64.aln" top "xa-be-x64-lower-inst-op" 801)
     ("src/xa_be_x64.aln" top "xa-be-x64-lower-term" 201)
     ("src/xa_be_x64.aln" top "xa-be-x64-lv-rewrite-blk" 281)
