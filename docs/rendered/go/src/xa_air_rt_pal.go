@@ -3053,6 +3053,15 @@ func xaAirRtPalSyncNetRoutines() any {
 					},
 					[]any{alSym("ret")},
 				},
+				[]any{
+					alSym("android"),
+					[]any{
+						alSym("if"),
+						[]any{alSym("!="), alSym("h"), 0},
+						[]any{alSym("call-ext-raw-void"), "pthread_join", 0, alSym("h"), 0},
+					},
+					[]any{alSym("ret")},
+				},
 				[]any{alSym("portable"), []any{alSym("ret")}},
 			},
 		},
@@ -3441,7 +3450,11 @@ func xaAirRtPalSyncNetRoutines() any {
 									},
 								},
 							},
-							[]any{alSym("call-ext-raw-void"), "pthread_attr_setdetachstate", 0, alSym("attr_i"), 1},
+							[]any{
+								alSym("if"),
+								[]any{alSym("!="), alSym("entry_fn"), []any{alSym("sym-addr"), "rt_pool_worker_entry"}},
+								[]any{alSym("call-ext-raw-void"), "pthread_attr_setdetachstate", 0, alSym("attr_i"), 1},
+							},
 							[]any{
 								alSym("let"),
 								[]any{
@@ -12416,6 +12429,138 @@ func xaAirRtPalLibRoutines() any {
 					},
 					[]any{alSym("ret")},
 				},
+				[]any{
+					alSym("android"),
+					[]any{
+						alSym("if"),
+						[]any{
+							alSym("!="),
+							[]any{
+								alSym("load-acq"),
+								alSym("i64"),
+								[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_pool_inited"}},
+								0,
+							},
+							0,
+						},
+						[]any{
+							alSym("let"),
+							[]any{
+								[]any{
+									alSym("nw"),
+									alSym("i64"),
+									[]any{
+										alSym("load-acq"),
+										alSym("i64"),
+										[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_pool_nworkers"}},
+										0,
+									},
+								},
+								[]any{alSym("tab"), alSym("i64"), []any{alSym("sym-addr"), "rt_lib_pool_thr"}},
+								[]any{alSym("i"), alSym("i64"), 0},
+							},
+							[]any{
+								alSym("store-rel"),
+								alSym("i64"),
+								[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_pool_stop"}},
+								0,
+								1,
+							},
+							[]any{
+								alSym("xadd"),
+								alSym("i64"),
+								[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_pool_wake_seq"}},
+								0,
+								1,
+							},
+							[]any{
+								alSym("sys-void"),
+								alSym("futex"),
+								[]any{alSym("sym-addr"), "rt_pool_wake_seq"},
+								129,
+								2147483647,
+								0,
+								0,
+								0,
+							},
+							[]any{alSym("if"), []any{alSym(">"), alSym("nw"), 8}, []any{alSym("set!"), alSym("nw"), 8}},
+							[]any{
+								alSym("while"),
+								[]any{alSym("<"), alSym("i"), alSym("nw")},
+								[]any{
+									alSym("let*"),
+									[]any{
+										[]any{
+											alSym("ep"),
+											alSym("ptr"),
+											[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tab"), []any{alSym("shl"), alSym("i"), 4}}},
+										},
+										[]any{alSym("h"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("ep"), 0}},
+										[]any{alSym("tc"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("ep"), 8}},
+									},
+									[]any{
+										alSym("if"),
+										[]any{alSym("!="), alSym("h"), 0},
+										[]any{
+											alSym("progn"),
+											[]any{alSym("call-void"), "rt_pal_thread_join", alSym("h")},
+											[]any{alSym("call-void"), "rt_lib_tc_free", alSym("tc")},
+											[]any{alSym("call-void"), "rt_pal_munmap_raw", []any{alSym("-"), alSym("tc"), 2097152}, 2097152},
+										},
+									},
+									[]any{alSym("store"), alSym("i64"), alSym("ep"), 0, 0},
+									[]any{alSym("store"), alSym("i64"), alSym("ep"), 8, 0},
+								},
+								[]any{alSym("set!"), alSym("i"), []any{alSym("+"), alSym("i"), 1}},
+							},
+							[]any{
+								alSym("store-rel"),
+								alSym("i64"),
+								[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_pool_nworkers"}},
+								0,
+								0,
+							},
+							[]any{
+								alSym("store-rel"),
+								alSym("i64"),
+								[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_pool_inited"}},
+								0,
+								0,
+							},
+							[]any{
+								alSym("store-rel"),
+								alSym("i64"),
+								[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_pool_stop"}},
+								0,
+								0,
+							},
+						},
+					},
+					[]any{
+						alSym("let"),
+						[]any{
+							[]any{
+								alSym("sc"),
+								alSym("i64"),
+								[]any{
+									alSym("load"),
+									alSym("i64"),
+									[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_pool_l0_scratch"}},
+									0,
+								},
+							},
+						},
+						[]any{alSym("call-void"), "rt_lib_free_scratch", alSym("sc")},
+						[]any{
+							alSym("store-rel"),
+							alSym("i64"),
+							[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_pool_l0_scratch"}},
+							0,
+							0,
+						},
+					},
+					[]any{alSym("ret")},
+				},
 				[]any{alSym("portable"), []any{alSym("ret")}},
 			},
 		},
@@ -12538,6 +12683,25 @@ func xaAirRtPalLibRoutines() any {
 								[]any{alSym("sys-void"), alSym("close"), alSym("lfd2")},
 							},
 						},
+					},
+					[]any{alSym("call-void"), "rt_lib_stop_pool"},
+					[]any{
+						alSym("store-rel"),
+						alSym("i64"),
+						[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_lib_stopping"}},
+						0,
+						0,
+					},
+					[]any{alSym("ret"), 0},
+				},
+				[]any{
+					alSym("android"),
+					[]any{
+						alSym("store-rel"),
+						alSym("i64"),
+						[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_lib_stopping"}},
+						0,
+						1,
 					},
 					[]any{alSym("call-void"), "rt_lib_stop_pool"},
 					[]any{
@@ -12901,9 +13065,9 @@ func xaAirRtPalLibRoutines() any {
 // Return the Apple AArch64 machine-level pthread start routine rt_pal_pthread_trampoline (C ABI, x0 = start
 // packet) as AArch64 ASM IR: saves x19..x30, unpacks the packet through rt_pal_pthread_trampoline_prep, sets
 // x28 = tc, x27 = [tc+16] (hp), x26 = [tc+24] (hl), x19..x22 = nil and a hard-terminated counted frame
-// ([x29] = 0, [x29-8] = 0 slots), calls entry(arg), publishes [tc+192] = 1 (store-release; the reaper may
-// free the TC only after this), clears the --lib TLS binding and returns NULL. Appended to Apple and Android objects
-// only (never writes TPIDR_EL0, so Bionic's thread pointer stays intact).
+// ([x29] = 0, [x29-8] = 0 slots), calls entry(arg), clears the --lib TLS binding, then publishes [tc+192] = 1
+// (store-release, last: a reaper or shutdown that sees it may free the TC and delete rt_lib_tc_key) and returns NULL.
+// Appended to Apple and Android objects only (never writes TPIDR_EL0, so Bionic's thread pointer stays intact).
 func xaAirRtPalA64PthreadTrampIr() any {
 	return []any{
 		[]any{alSym("lbl"), "rt_pal_pthread_trampoline"},
@@ -12931,12 +13095,12 @@ func xaAirRtPalA64PthreadTrampIr() any {
 		[]any{alSym("str-x"), 31, 29, 0},
 		[]any{alSym("stur-x"), 31, 29, -8},
 		[]any{alSym("blr"), 9},
+		[]any{alSym("ldr-x"), 0, 31, 24},
+		[]any{alSym("bl"), "rt_pal_pthread_trampoline_fini"},
 		[]any{alSym("ldr-x"), 16, 31, 16},
 		[]any{alSym("add-i"), 16, 16, 192},
 		[]any{alSym("movz"), 17, 1, 0},
 		[]any{alSym("stlr-x"), 17, 16},
-		[]any{alSym("ldr-x"), 0, 31, 24},
-		[]any{alSym("bl"), "rt_pal_pthread_trampoline_fini"},
 		[]any{alSym("add-i"), 31, 31, 48},
 		[]any{alSym("ldp-post"), 27, 28, 31, 2},
 		[]any{alSym("ldp-post"), 25, 26, 31, 2},
@@ -12952,9 +13116,9 @@ func xaAirRtPalA64PthreadTrampIr() any {
 // Return the x86-64 Android (tc-r15) machine-level pthread start routine rt_pal_pthread_trampoline (SysV C ABI, rdi =
 // start packet) as x86-64 IR: saves rbx/rbp/r12..r15, unpacks the packet through rt_pal_pthread_trampoline_prep,
 // sets r15 = tc ([tc] = tc), r12 = [tc+16] (hp), r13 = [tc+24] (hl), rbx/r14 = nil and a terminated counted frame
-// ([rbp] = 0, [rbp-8] = 0 slots), calls entry(arg), publishes [tc+192] = 1 (a plain x86-64 store is a release
-// store; the reaper may free the TC only after this), clears the --lib TLS binding, restores the callee-saved
-// registers and returns NULL. Never touches %gs, FSGSBASE or arch_prctl (Bionic owns the thread's TLS).
+// ([rbp] = 0, [rbp-8] = 0 slots), calls entry(arg), clears the --lib TLS binding, then publishes [tc+192] = 1
+// (a plain x86-64 store is a release store; last, since a reaper or shutdown that sees it may free the TC and delete
+// rt_lib_tc_key), restores the callee-saved registers and returns NULL. Never touches %gs, FSGSBASE or arch_prctl (Bionic owns the thread's TLS).
 func xaAirRtPalX64PthreadTrampIr() any {
 	return []any{
 		[]any{0, "rt_pal_pthread_trampoline"},
@@ -12980,11 +13144,11 @@ func xaAirRtPalX64PthreadTrampIr() any {
 		[]any{20, 0},
 		[]any{59, 0},
 		[]any{11, 4, 16},
+		[]any{2, 7, 4, 24},
+		[]any{9, "rt_pal_pthread_trampoline_fini"},
 		[]any{2, 10, 4, 16},
 		[]any{4, 11, 1},
 		[]any{3, 10, 192, 11},
-		[]any{2, 7, 4, 24},
-		[]any{9, "rt_pal_pthread_trampoline_fini"},
 		[]any{11, 4, 40},
 		[]any{19, 15},
 		[]any{19, 14},
