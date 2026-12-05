@@ -288,34 +288,37 @@
   ;; 4. Strict Bounded RESP3 / RESP2 Decoder
   ;; ============================================================================
 
-  ;; Find the next CRLF starting at pos within RESP-MAX-LINE-LEN bytes, returning CR index or -1/-2.
-  ;; Returns >= 0 on found, -1 if incomplete, -2 if line exceeds RESP-MAX-LINE-LEN.
+  ;; Find the next CRLF starting at pos within limit bytes, rejecting bare CR or LF inside the line.
+  ;; Returns >= 0 on found, -1 if incomplete, -2 if line exceeds limit, -3 on bare CR or LF.
   (def- find-crlf ((buf str) (n i64) (pos i64) (limit i64)) -> i64
-    (let ((cr (bytes-find-byte buf pos 13)))
+    (let ((cr (bytes-find-byte buf pos 13))
+          (lf (bytes-find-byte buf pos 10)))
       (cond
+        ((and (fx>= lf 0) (or (fx< cr 0) (fx< lf cr)))
+         (if (fx> (fx- lf pos) limit) -2 -3))
         ((fx< cr 0)
          (if (fx> (fx- n pos) limit) -2 -1))
         ((fx> (fx- cr pos) limit) -2)
         ((fx>= (fx+ cr 1) n) -1)
         ((fx= (byte buf (fx+ cr 1)) 10) cr)
-        (t (find-crlf buf n (fx+ cr 1) (fx- limit (fx- (fx+ cr 1) pos)))))))
+        (t -3))))
 
-  ;; Strictly parse a decimal signed integer from s[pos..end) checking for digits and 61-bit bounds.
+  ;; Strictly parse decimal digits in s[pos..end) by accumulating negative values so -2^60 fits exactly.
   (def- parse-strict-int-loop ((s str) (pos i64) (end i64) (neg bool) (acc i64)) -> (Result i64 str)
     (if (fx= pos end)
-      (Ok (if neg (fx- 0 acc) acc))
+      (Ok (if neg acc (fx- 0 acc)))
       (let ((c (byte s pos)))
         (if (or (fx< c 48) (fx> c 57))
           (Err "protocol: invalid integer digit in RESP frame")
-          (let ((d (fx- c 48)))
-            (if (fx> acc 115292150460684697)
+          (let ((d (fx- c 48))
+                (max-last (if neg 6 5)))
+            (if (or (fx< acc -115292150460684697)
+                    (and (fx= acc -115292150460684697) (fx> d max-last)))
               (Err "limit: RESP integer overflows 61-bit i64")
-              (let ((next (fx+ (fx* acc 10) d)))
-                (if (fx< next 0)
-                  (Err "limit: RESP integer overflows 61-bit i64")
-                  (parse-strict-int-loop s (fx+ pos 1) end neg next)))))))))
+              (parse-strict-int-loop s (fx+ pos 1) end neg (fx- (fx* acc 10) d))))))))
 
-  ;; Strictly parse an exact signed decimal integer directly from s[start..end) with zero slicing.
+  ;; Strictly parse an exact signed 61-bit decimal integer from s[start..end) with zero slicing
+  ;; (non-empty, optional leading '-' or '+').
   (def- parse-strict-int-range ((s str) (start i64) (end i64)) -> (Result i64 str)
     (cond
       ((fx>= start end) (Err "protocol: empty integer in RESP frame"))
@@ -323,9 +326,25 @@
        (if (fx= (fx+ start 1) end)
          (Err "protocol: lone minus sign in RESP integer")
          (parse-strict-int-loop s (fx+ start 1) end t 0)))
+      ((fx= (byte s start) 43)
+       (if (fx= (fx+ start 1) end)
+         (Err "protocol: lone plus sign in RESP integer")
+         (parse-strict-int-loop s (fx+ start 1) end nil 0)))
       (t (parse-strict-int-loop s start end nil 0))))
 
-  ;; Verify that s is a syntactically valid decimal big number (optional '-', 1+ ASCII digits).
+  ;; Parse a non-negative RESP length directly from s[start..end) with zero slicing, rejecting '+'
+  ;; signs, '-0', and negative lengths other than literal "-1" when allow-neg1 is true.
+  (def- parse-resp-len-range ((s str) (start i64) (end i64) (allow-neg1 bool)) -> (Result i64 str)
+    (cond
+      ((fx>= start end) (Err "protocol: empty length in RESP frame"))
+      ((and allow-neg1 (fx= (fx- end start) 2)
+            (fx= (byte s start) 45) (fx= (byte s (fx+ start 1)) 49))
+       (Ok -1))
+      ((fx= (byte s start) 45) (Err "protocol: invalid negative RESP length"))
+      ((fx= (byte s start) 43) (Err "protocol: invalid signed RESP length"))
+      (t (parse-strict-int-loop s start end nil 0))))
+
+  ;; Verify that s is a syntactically valid decimal big number (optional '-' or '+', 1+ ASCII digits).
   (def- valid-bignum-loop ((s str) (pos i64) (n i64)) -> bool
     (if (fx= pos n)
       t
@@ -339,7 +358,8 @@
     (let ((n (len s)))
       (cond
         ((fx= n 0) nil)
-        ((fx= (byte s 0) 45) (and (fx> n 1) (valid-bignum-loop s 1 n)))
+        ((or (fx= (byte s 0) 45) (fx= (byte s 0) 43))
+         (and (fx> n 1) (valid-bignum-loop s 1 n)))
         (t (valid-bignum-loop s 0 n)))))
 
   ;; Return the index of the first non-digit byte in s at or after pos (n when all digits).
@@ -359,10 +379,10 @@
               (p3 (skip-digits s p2 n)))
          (and (fx> p3 p2) (fx= p3 n))))))
 
-  ;; Validate a finite RESP3 double `-?digit+(.digit+)?([eE][+-]?digit+)?` before calling the f64 parser.
+  ;; Validate a finite RESP3 double `[+-]?digit+(.digit+)?([eE][+-]?digit+)?` before calling f64.
   (def- valid-double-p ((s str)) -> bool
     (let* ((n (len s))
-           (p0 (if (and (fx> n 0) (fx= (byte s 0) 45)) 1 0))
+           (p0 (if (and (fx> n 0) (or (fx= (byte s 0) 45) (fx= (byte s 0) 43))) 1 0))
            (p1 (skip-digits s p0 n)))
       (cond
         ((fx= p1 p0) nil)
@@ -371,10 +391,10 @@
            (and (fx> p2 (fx+ p1 1)) (valid-double-exp s p2 n))))
         (t (valid-double-exp s p1 n)))))
 
-  ;; Parse a RESP3 double payload (supporting inf, -inf, nan, and finite decimal/scientific forms).
+  ;; Parse a RESP3 double payload (supporting inf, +inf, -inf, nan, and finite decimal/scientific forms).
   (def- parse-resp-double ((s str)) -> (Result f64 str)
     (cond
-      ((equal s "inf") (Ok (f64 "inf")))
+      ((or (equal s "inf") (equal s "+inf")) (Ok (f64 "inf")))
       ((equal s "-inf") (Ok (f64 "-inf")))
       ((equal s "nan") (Ok (f64 "nan")))
       ((valid-double-p s) (Ok (f64 s)))
@@ -422,8 +442,9 @@
       (cond
         ((fx= cr -1) (Err "incomplete: header line awaiting CRLF"))
         ((fx= cr -2) (Err "limit: RESP header line exceeds 64 KiB"))
+        ((fx= cr -3) (Err "protocol: bare CR or LF in RESP header line"))
         (t
-         (match (parse-strict-int-range buf lstart cr)
+         (match (parse-resp-len-range buf lstart cr t)
            ((Err e) (Err e))
            ((Ok blen)
             (if (fx= blen -1)
@@ -476,12 +497,13 @@
              (cond
                ((fx= cr -1) (Err "incomplete: header line awaiting CRLF"))
                ((fx= cr -2) (Err "limit: RESP header line exceeds 64 KiB"))
+               ((fx= cr -3) (Err "protocol: bare CR or LF in RESP header line"))
                (t
                 (let ((next (fx+ cr 2)))
                   (cond
                     ;; '*' Array (with RESP2 *-1 null compatibility)
                     ((fx= prefix 42)
-                     (match (parse-strict-int-range buf lstart cr)
+                     (match (parse-resp-len-range buf lstart cr t)
                        ((Err e) (Err e))
                        ((Ok cnt)
                         (cond
@@ -517,7 +539,7 @@
                        (Err "protocol: invalid RESP3 boolean (expected t or f)")))
                     ;; '%' RESP3 Map
                     ((fx= prefix 37)
-                     (match (parse-strict-int-range buf lstart cr)
+                     (match (parse-resp-len-range buf lstart cr nil)
                        ((Err e) (Err e))
                        ((Ok cnt)
                         (if (or (fx< cnt 0) (fx> cnt 65536))
@@ -538,7 +560,7 @@
                          (Err "protocol: invalid RESP3 bignum"))))
                     ;; '!' RESP3 Blob error
                     ((fx= prefix 33)
-                     (match (parse-strict-int-range buf lstart cr)
+                     (match (parse-resp-len-range buf lstart cr nil)
                        ((Err e) (Err e))
                        ((Ok blen)
                         (match (decode-bulk-payload buf n next blen)
@@ -546,7 +568,7 @@
                           ((Ok p) (Ok (cons (RespBlobError (car p)) (cdr p))))))))
                     ;; '=' RESP3 Verbatim string (enc:payload where enc is 3 bytes)
                     ((fx= prefix 61)
-                     (match (parse-strict-int-range buf lstart cr)
+                     (match (parse-resp-len-range buf lstart cr nil)
                        ((Err e) (Err e))
                        ((Ok blen)
                         (if (fx< blen 4)
@@ -560,7 +582,7 @@
                                  (Ok (cons (RespVerbatim (sub body 0 3) (sub body 4 (len body))) (cdr p)))))))))))
                     ;; '~' RESP3 Set
                     ((fx= prefix 126)
-                     (match (parse-strict-int-range buf lstart cr)
+                     (match (parse-resp-len-range buf lstart cr nil)
                        ((Err e) (Err e))
                        ((Ok cnt)
                         (if (or (fx< cnt 0) (fx> cnt 65536))
@@ -570,7 +592,7 @@
                             ((Ok p) (Ok (cons (RespSet (car p)) (cdr p)))))))))
                     ;; '>' RESP3 Push
                     ((fx= prefix 62)
-                     (match (parse-strict-int-range buf lstart cr)
+                     (match (parse-resp-len-range buf lstart cr nil)
                        ((Err e) (Err e))
                        ((Ok cnt)
                         (if (or (fx< cnt 0) (fx> cnt 65536))
@@ -580,7 +602,7 @@
                             ((Ok p) (Ok (cons (RespPush (car p)) (cdr p)))))))))
                     ;; '|' RESP3 Attribute: decode and discard the metadata map, then return the value it annotates
                     ((fx= prefix 124)
-                     (match (parse-strict-int-range buf lstart cr)
+                     (match (parse-resp-len-range buf lstart cr nil)
                        ((Err e) (Err e))
                        ((Ok cnt)
                         (if (or (fx< cnt 0) (fx> cnt 65536))
@@ -634,54 +656,65 @@
       (car chunks)
       (bytes-concat (reverse chunks))))
 
-  ;; Lower bound on the total bytes buf must reach before its leading frame can decode: exact for a
-  ;; top-level bulk, blob error, or verbatim frame whose header is complete, else one more byte.
-  (def- resp-need ((buf str)) -> i64
+  ;; Lower bound (need . exact-p) on the total bytes buf must reach before its leading frame can decode:
+  ;; exact for a top-level bulk, blob error, or verbatim frame whose header is complete, else one more byte.
+  (def- resp-need ((buf str)) -> (pair i64 bool)
     (let ((n (len buf)))
       (if (fx= n 0)
-        1
+        (cons 1 nil)
         (let ((prefix (byte buf 0)))
           (if (or (fx= prefix 36) (fx= prefix 33) (fx= prefix 61))
             (let ((cr (find-crlf buf n 1 65536)))
               (if (fx< cr 0)
-                (fx+ n 1)
-                (match (parse-strict-int-range buf 1 cr)
-                  ((Err _) (fx+ n 1))
+                (cons (fx+ n 1) nil)
+                (match (parse-resp-len-range buf 1 cr (fx= prefix 36))
+                  ((Err _) (cons (fx+ n 1) nil))
                   ((Ok blen)
                    (if (or (fx< blen 0) (fx> blen 16777216))
-                     (fx+ n 1)
+                     (cons (fx+ n 1) nil)
                      (let ((full (fx+ (fx+ cr 4) blen)))
-                       (if (fx> full n) full (fx+ n 1))))))))
-            (fx+ n 1))))))
+                       (if (fx> full n) (cons full t) (cons (fx+ n 1) nil))))))))
+            (cons (fx+ n 1) nil))))))
 
-  ;; Decode the joined chunks once enough bytes arrived: when total reaches need and either the socket
-  ;; is drained or total doubled since the last attempt (amortized O(N) copying and re-parsing).
-  ;; Success returns the frame plus a (buffer . offset) cursor just past it.
-  (def- resp-attempt ((fd i64) (chunks (list str)) (total i64) (last i64) (need i64) (deadline i64) (drained bool))
+  ;; Decode the joined chunks once enough bytes arrived: immediately on an exact-length hit, when the
+  ;; socket drained, when hitting the buffer cap, or when total doubled since the last attempt.
+  (def- resp-attempt ((fd i64) (chunks (list str)) (total i64) (last i64) (need i64) (exact bool) (deadline i64) (drained bool))
       -> (Result (pair RespVal (pair str i64)) str) !io
-    (if (and (fx>= total need) (or drained (fx>= total (fx* 2 last))))
+    (if (or (and (fx>= total need) (or exact drained (fx>= total (fx* 2 last))))
+            (fx>= total 16842768))
       (let ((joined (join-chunks chunks)))
         (match (resp-decode-at joined 0)
           ((Ok p) (Ok (cons (car p) (cons joined (cdr p)))))
           ((Err e)
            (if (err-incomplete-p e)
-             (resp-fill fd (list joined) total total (resp-need joined) deadline t)
+             (if (fx>= total 16842768)
+               (Err "limit: RESP frame buffer exceeded 16 MiB")
+               (let ((np (resp-need joined)))
+                 (resp-fill fd (list joined) total total (car np) (cdr np) deadline t)))
              (Err e)))))
-      (resp-fill fd chunks total last need deadline drained)))
+      (resp-fill fd chunks total last need exact deadline drained)))
 
-  ;; Read more bytes into the chunk list: a blocking read bounded by deadline, or a zero-timeout probe
-  ;; that detects a drained socket so a complete frame is always parsed before the next blocking read.
-  (def- resp-fill ((fd i64) (chunks (list str)) (total i64) (last i64) (need i64) (deadline i64) (blocking bool))
+  ;; Read more bytes into the chunk list without overshooting a known exact frame end or the 16 MiB
+  ;; frame buffer cap, so pipelined replies following a large frame never trigger false buffer overflow.
+  (def- resp-fill ((fd i64) (chunks (list str)) (total i64) (last i64) (need i64) (exact bool) (deadline i64) (blocking bool))
       -> (Result (pair RespVal (pair str i64)) str) !io
-    (let ((tmo (if blocking (remaining-ms deadline) 0)))
+    (let* ((tmo (if blocking (remaining-ms deadline) 0))
+           (rem-cap (fx- 16842768 total))
+           (rem-exact (if (and exact (fx> need total)) (fx- need total) rem-cap))
+           (want0 (if (fx< rem-exact rem-cap) rem-exact rem-cap))
+           (want
+             (cond
+               ((fx> want0 65536) 65536)
+               ((fx< want0 1) 1)
+               (t want0))))
       (if (and blocking (fx<= tmo 0))
         (Err "io: Redis request deadline exceeded")
-        (let ((chunk (net/acr-tcp-read-opt fd 65536 tmo)))
+        (let ((chunk (net/acr-tcp-read-opt fd want tmo)))
           (cond
             ((null chunk)
              (if blocking
                (Err "io: TCP read timeout or error")
-               (resp-attempt fd chunks total last need deadline t)))
+               (resp-attempt fd chunks total last need exact deadline t)))
             ((fx= (len chunk) 0)
              (let ((joined (join-chunks chunks)))
                (match (resp-decode-at joined 0)
@@ -690,9 +723,7 @@
                   (if (err-incomplete-p e) (Err "io: unexpected EOF from Redis server") (Err e))))))
             (t
              (let ((nt (fx+ total (len chunk))))
-               (if (fx> nt 16842752)
-                 (Err "limit: RESP frame buffer exceeded 16 MiB")
-                 (resp-attempt fd (cons chunk chunks) nt last need deadline nil)))))))))
+               (resp-attempt fd (cons chunk chunks) nt last need exact deadline nil))))))))
 
   ;; Read one complete RESP frame at cursor cur (buffer . offset). Frames already buffered decode in
   ;; place without copying; otherwise the unread tail is compacted once and more bytes are read.
@@ -703,8 +734,9 @@
         ((Ok p) (Ok (cons (car p) (cons buf (cdr p)))))
         ((Err e)
          (if (err-incomplete-p e)
-           (let ((rest (if (fx= pos 0) buf (sub buf pos (len buf)))))
-             (resp-fill fd (list rest) (len rest) (len rest) (resp-need rest) deadline t))
+           (let* ((rest (if (fx= pos 0) buf (sub buf pos (len buf))))
+                  (np (resp-need rest)))
+             (resp-fill fd (list rest) (len rest) (len rest) (car np) (cdr np) deadline t))
            (Err e))))))
 
   ;; Read the reply to one command, skipping (at most RESP-MAX-PUSH-SKIP) out-of-band RESP3 Push frames
@@ -739,6 +771,18 @@
         ((fx>= pos (len buf)) "")
         (t (sub buf pos (len buf))))))
 
+  ;; Reject an empty Redis command locally (Redis does not reply to *0, which would otherwise stall
+  ;; until timeout), without capping argument count or argument size below what Redis accepts.
+  (def- validate-cmd-args ((args (list str))) -> (? str)
+    (if (null args) "protocol: empty Redis command" nil))
+
+  ;; Reject any empty command inside a pipelined batch so reply framing stays aligned with cmds.
+  (def- validate-pipeline-cmds ((cmds (list (list str)))) -> (? str)
+    (cond
+      ((null cmds) nil)
+      ((null (car cmds)) "protocol: empty Redis command")
+      (t (validate-pipeline-cmds (cdr cmds)))))
+
   ;; Encode a list of Redis commands into one contiguous pipelined byte buffer in a single pass.
   (def- encode-pipeline ((cmds (list (list str))) (acc (list str))) -> str
     (if (null cmds)
@@ -753,49 +797,58 @@
     (progn
       (recv-match
         ((RConnCmd reply ref args)
-         (if closed
-           (progn
-             (send reply (RConnValReply ref (Err "io: connection closed")))
-             (redis-conn-loop fd buf timeout-ms t))
-           (let ((wire (resp-encode-cmd args))
-                 (deadline (deadline-after timeout-ms)))
-             (if (not (tcp-write-all fd wire deadline))
-               (progn
-                 (net/acr-tcp-close fd)
-                 (send reply (RConnValReply ref (Err "io: TCP write failed")))
-                 (redis-conn-loop fd "" timeout-ms t))
-               (match (read-reply fd (cons buf 0) deadline 0)
-                 ((Ok p)
-                  (send reply (RConnValReply ref (Ok (car p))))
-                  (redis-conn-loop fd (cur-rest (cdr p)) timeout-ms nil))
-                 ((Err e)
-                  (net/acr-tcp-close fd)
-                  (send reply (RConnValReply ref (Err e)))
-                  (redis-conn-loop fd "" timeout-ms t)))))))
+         (let ((verr (validate-cmd-args args)))
+           (cond
+             (closed
+              (send reply (RConnValReply ref (Err "io: connection closed")))
+              (redis-conn-loop fd buf timeout-ms t))
+             ((not (null verr))
+              (send reply (RConnValReply ref (Err verr)))
+              (redis-conn-loop fd buf timeout-ms nil))
+             (t
+              (let ((wire (resp-encode-cmd args))
+                    (deadline (deadline-after timeout-ms)))
+                (if (not (tcp-write-all fd wire deadline))
+                  (progn
+                    (net/acr-tcp-close fd)
+                    (send reply (RConnValReply ref (Err "io: TCP write failed")))
+                    (redis-conn-loop fd "" timeout-ms t))
+                  (match (read-reply fd (cons buf 0) deadline 0)
+                    ((Ok p)
+                     (send reply (RConnValReply ref (Ok (car p))))
+                     (redis-conn-loop fd (cur-rest (cdr p)) timeout-ms nil))
+                    ((Err e)
+                     (net/acr-tcp-close fd)
+                     (send reply (RConnValReply ref (Err e)))
+                     (redis-conn-loop fd "" timeout-ms t)))))))))
         ((RConnPipeline reply ref cmds)
-         (cond
-           (closed
-            (send reply (RConnPipeReply ref (Err "io: connection closed")))
-            (redis-conn-loop fd buf timeout-ms t))
-           ((null cmds)
-            (send reply (RConnPipeReply ref (Ok nil)))
-            (redis-conn-loop fd buf timeout-ms nil))
-           (t
-            (let ((wire (encode-pipeline cmds nil))
-                  (deadline (deadline-after timeout-ms)))
-              (if (not (tcp-write-all fd wire deadline))
-                (progn
-                  (net/acr-tcp-close fd)
-                  (send reply (RConnPipeReply ref (Err "io: TCP pipeline write failed")))
-                  (redis-conn-loop fd "" timeout-ms t))
-                (match (read-n-resps fd (cons buf 0) deadline (len cmds) nil)
-                  ((Ok p)
-                   (send reply (RConnPipeReply ref (Ok (car p))))
-                   (redis-conn-loop fd (cur-rest (cdr p)) timeout-ms nil))
-                  ((Err e)
-                   (net/acr-tcp-close fd)
-                   (send reply (RConnPipeReply ref (Err e)))
-                   (redis-conn-loop fd "" timeout-ms t))))))))
+         (let ((verr (if (null cmds) nil (validate-pipeline-cmds cmds))))
+           (cond
+             (closed
+              (send reply (RConnPipeReply ref (Err "io: connection closed")))
+              (redis-conn-loop fd buf timeout-ms t))
+             ((null cmds)
+              (send reply (RConnPipeReply ref (Ok nil)))
+              (redis-conn-loop fd buf timeout-ms nil))
+             ((not (null verr))
+              (send reply (RConnPipeReply ref (Err verr)))
+              (redis-conn-loop fd buf timeout-ms nil))
+             (t
+              (let ((wire (encode-pipeline cmds nil))
+                    (deadline (deadline-after timeout-ms)))
+                (if (not (tcp-write-all fd wire deadline))
+                  (progn
+                    (net/acr-tcp-close fd)
+                    (send reply (RConnPipeReply ref (Err "io: TCP pipeline write failed")))
+                    (redis-conn-loop fd "" timeout-ms t))
+                  (match (read-n-resps fd (cons buf 0) deadline (len cmds) nil)
+                    ((Ok p)
+                     (send reply (RConnPipeReply ref (Ok (car p))))
+                     (redis-conn-loop fd (cur-rest (cdr p)) timeout-ms nil))
+                    ((Err e)
+                     (net/acr-tcp-close fd)
+                     (send reply (RConnPipeReply ref (Err e)))
+                     (redis-conn-loop fd "" timeout-ms t)))))))))
         ((RConnClose reply ref)
          (if (not closed) (net/acr-tcp-close fd) nil)
          (send reply (RConnCloseReply ref t))
@@ -1204,20 +1257,23 @@
   ;; Check out a pooled connection within timeout-ms. On timeout the request is cancelled with the
   ;; pool (which dequeues it or reclaims a just-granted lease), so a timed-out caller never leaks a conn.
   (def redis-pool-checkout ((pool RedisPool) (timeout-ms i64)) -> (Result RedisConn str) (!io !actors)
-    (drain-pool-replies)
-    (let ((pactor (redispool-actor pool))
-          (ref (fresh-ref))
-          (me (self)))
-      (send pactor (RPoolCheckout me ref))
-      (recv-match
-        ((RPoolConnReply r res) :when (fx= r ref) res)
-        ((:after timeout-ms)
-         (send pactor (RPoolCancel me ref))
-         (recv-match
-           ((RPoolCancelAck r) :when (fx= r ref) t)
-           ((:after 5000) nil))
-         (drain-pool-replies)
-         (Err "pool: checkout timeout")))))
+    (if (fx< timeout-ms 0)
+      (Err "pool: checkout timeout-ms must be >= 0")
+      (progn
+        (drain-pool-replies)
+        (let ((pactor (redispool-actor pool))
+              (ref (fresh-ref))
+              (me (self)))
+          (send pactor (RPoolCheckout me ref))
+          (recv-match
+            ((RPoolConnReply r res) :when (fx= r ref) res)
+            ((:after timeout-ms)
+             (send pactor (RPoolCancel me ref))
+             (recv-match
+               ((RPoolCancelAck r) :when (fx= r ref) t)
+               ((:after 5000) nil))
+             (drain-pool-replies)
+             (Err "pool: checkout timeout")))))))
 
   ;; Return a healthy checked-out connection to the pool.
   (def redis-pool-checkin ((pool RedisPool) (conn RedisConn)) -> bool !actors

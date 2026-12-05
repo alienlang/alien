@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 89 fns, 7 structs | 14 effectful]
+# [Alien pure view (python) | 92 fns, 7 structs | 14 effectful]
 # effects: spawn=1
 from __future__ import annotations
 from dataclasses import dataclass
@@ -12,6 +12,20 @@ def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
+def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
+    if a is b: return True
+    if (a is None or a is False) and (b is None or b is False): return True
+    if type(a) is not type(b): return None
+    if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
+    if isinstance(a, dict):
+        if len(a) != len(b): return None
+        bm = {(type(bk), bk): (bk, bv) for bk, bv in b.items()}
+        for k, v in a.items():
+            hit = bm.get((type(k), k))
+            if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
+        return True
+    if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
+    return True if a == b else None
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
@@ -25,7 +39,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_pg
 
-# export: pg-protocol-v3, pg-max-msg-len, pg-max-cols, pg-max-rows, pg-max-result-bytes, pg-max-startup-msgs, pg-max-query-msgs, pg-max-startup-len, pg-max-timeout-ms, pgcoldesc, make-pgcoldesc, pgcoldesc-p, pgcoldesc-name, pgcoldesc-table-oid, pgcoldesc-attr-num, pgcoldesc-type-oid, pgcoldesc-type-size, pgcoldesc-type-mod, pgcoldesc-fmt-code, pgmsg, pgauthok, pgauthcleartext, pgauthmd5, pgauthunsupported, pgparamstatus, pgbackendkey, pgreadyforquery, pgrowdesc, pgdatarow, pgcmdcomplete, pgemptyquery, pgerrorresp, pgnoticeresp, pgunknown, pgqueryresult, make-pgqueryresult, pgqueryresult-p, pgqueryresult-cols, pgqueryresult-rows, pgqueryresult-command-tag, pgconn, make-pgconn, pgconn-p, pgconn-actor, pgconn-backend-pid, pgconn-backend-secret, pgconn-params, pgconn-timeout-ms, pgconnmsg, pgreqquery, pgreqclose, pgconnreply, pgqueryreply, pgclosereply, pg-md5-hex, pg-md5-password, pg-error-message, pg-encode-startup, pg-encode-password, pg-encode-query, pg-encode-terminate, pg-encode-copy-fail, pg-encode-auth-ok, pg-encode-auth-cleartext, pg-encode-auth-md5, pg-encode-param-status, pg-encode-backend-key, pg-encode-ready, pg-encode-row-desc, pg-encode-data-row, pg-encode-cmd-complete, pg-encode-error, pg-decode-msg-at, pg-decode-msg, pg-connect, pg-query, pg-close
+# export: pg-protocol-v3, pg-max-msg-len, pg-max-cols, pg-max-rows, pg-max-result-bytes, pg-max-startup-msgs, pg-max-query-msgs, pg-max-startup-len, pg-max-err-fields, pg-max-timeout-ms, pgcoldesc, make-pgcoldesc, pgcoldesc-p, pgcoldesc-name, pgcoldesc-table-oid, pgcoldesc-attr-num, pgcoldesc-type-oid, pgcoldesc-type-size, pgcoldesc-type-mod, pgcoldesc-fmt-code, pgmsg, pgauthok, pgauthcleartext, pgauthmd5, pgauthunsupported, pgparamstatus, pgbackendkey, pgreadyforquery, pgrowdesc, pgdatarow, pgcmdcomplete, pgemptyquery, pgerrorresp, pgnoticeresp, pgunknown, pgqueryresult, make-pgqueryresult, pgqueryresult-p, pgqueryresult-cols, pgqueryresult-rows, pgqueryresult-command-tag, pgconn, make-pgconn, pgconn-p, pgconn-actor, pgconn-backend-pid, pgconn-backend-secret, pgconn-params, pgconn-timeout-ms, pgconnmsg, pgreqquery, pgreqclose, pgconnreply, pgqueryreply, pgclosereply, pg-md5-hex, pg-md5-password, pg-error-message, pg-encode-startup, pg-encode-password, pg-encode-query, pg-encode-terminate, pg-encode-copy-fail, pg-encode-auth-ok, pg-encode-auth-cleartext, pg-encode-auth-md5, pg-encode-param-status, pg-encode-backend-key, pg-encode-ready, pg-encode-row-desc, pg-encode-data-row, pg-encode-cmd-complete, pg-encode-error, pg-decode-msg-at, pg-decode-msg, pg-connect, pg-query, pg-close
 
 import acr_net as net
 
@@ -62,6 +76,10 @@ def acr_pg__pg_max_query_msgs() -> int:
 # Maximum StartupMessage length (the PostgreSQL server's own MAX_STARTUP_PACKET_LENGTH).
 def acr_pg__pg_max_startup_len() -> int:
     return 10000
+
+# Maximum field pairs accepted in a single ErrorResponse or NoticeResponse message.
+def acr_pg__pg_max_err_fields() -> int:
+    return 256
 
 # Largest accepted per-request timeout-ms for PostgreSQL connections (1 hour); timeouts must be >= 1.
 def acr_pg__pg_max_timeout_ms() -> int:
@@ -487,18 +505,38 @@ def acr_pg__i32_p(v: int) -> bool:
 def acr_pg__u32_p(v: int) -> bool:
     return (al_bool((v >= 0)) and al_bool((v <= 4294967295)))
 
-# Validate (key . val) startup parameters: non-empty NUL-free keys (an empty key would end the
-# parameter list early) and NUL-free values.
+# Validate extra startup parameters: reject empty keys, NUL bytes, and keys overriding user/database.
 # local
-def acr_pg__startup_params_ok_p(ps: list[tuple[str, str]]) -> bool:
+def acr_pg__extra_startup_params_ok_p(ps: list[tuple[str, str]], has_db: bool) -> bool:
     if (ps is None):
         return True
-    elif (al_num_eq(al_len(head(head(ps))), 0) or
-        al_truthy(acr_pg__has_nul(head(head(ps)))) or
-        al_truthy(acr_pg__has_nul(tail(head(ps))))):
-        return None
     else:
-        return acr_pg__startup_params_ok_p(tail(ps))
+        k = head(head(ps))
+        v = tail(head(ps))
+        if (al_num_eq(al_len(k), 0) or al_truthy(acr_pg__has_nul(k)) or al_truthy(acr_pg__has_nul(v))):
+            return None
+        elif al_equal(k, "user"):
+            return None
+        elif (al_truthy(has_db) and al_equal(k, "database")):
+            return None
+        else:
+            return acr_pg__extra_startup_params_ok_p(tail(ps), has_db)
+
+# Compute exact wire size of startup parameters, stopping early once acc exceeds limit.
+# local
+def acr_pg__startup_params_size(ps: list[tuple[str, str]], acc: int, limit: int) -> int:
+    if (acc > limit):
+        return acc
+    elif (ps is None):
+        return acc
+    else:
+        kv = head(ps)
+        klen = al_len(head(kv))
+        vlen = al_len(tail(kv))
+        if ((klen > limit) or (vlen > limit)):
+            return al_wrap((limit + 1))
+        else:
+            return acr_pg__startup_params_size(tail(ps), al_wrap((al_wrap((al_wrap((acc + klen)) + vlen)) + 2)), limit)
 
 # Encode a list of (key . val) startup parameter pairs as NUL-terminated C-strings.
 # local
@@ -510,22 +548,25 @@ def acr_pg__encode_startup_params(ps: list[tuple[str, str]], acc: list[str]) -> 
         return acr_pg__encode_startup_params(tail(ps), cons(bytes_byte(0), cons(tail(kv), cons(bytes_byte(0), cons(head(kv), acc)))))
 
 # Encode a PostgreSQL v3.0 StartupMessage frame (int32 len + int32 version + params + NUL), failing
-# closed on an empty user, any NUL byte, an empty parameter key, or a frame above PG-MAX-STARTUP-LEN.
+# closed on an empty user, NUL bytes, empty/override parameter keys, or frames above PG-MAX-STARTUP-LEN.
 def acr_pg__pg_encode_startup(user: str, database: str, params: list[tuple[str, str]]) -> Result[str, str]:
-    base = cons(
-        cons("user", user),
-        (cons(cons("database", database), params) if (al_len(database) > 0) else params)
-    )
+    has_db = al_bool((al_len(database) > 0))
     if al_num_eq(al_len(user), 0):
         return err("protocol: empty Postgres user")
-    elif (not al_truthy(acr_pg__startup_params_ok_p(base))):
-        return err("protocol: NUL byte or empty key in Postgres startup parameters")
+    elif (al_truthy(acr_pg__has_nul(user)) or al_truthy(acr_pg__has_nul(database))):
+        return err("protocol: NUL byte in Postgres user or database")
+    elif (not al_truthy(acr_pg__extra_startup_params_ok_p(params, has_db))):
+        return err("protocol: invalid, NUL, or reserved key in Postgres startup parameters")
     else:
-        pbytes = (acr_pg__encode_startup_params(base, None) + bytes_byte(0))
-        total = al_wrap((8 + al_len(pbytes)))
+        base = cons(
+            cons("user", user),
+            (cons(cons("database", database), params) if al_truthy(has_db) else params)
+        )
+        total = acr_pg__startup_params_size(base, 9, 10000)
         if (total > 10000):
             return err("limit: Postgres StartupMessage exceeds 10000 bytes")
         else:
+            pbytes = (acr_pg__encode_startup_params(base, None) + bytes_byte(0))
             return ok(bytes_concat([acr_pg__encode_i32_be(total), acr_pg__encode_i32_be(196608), pbytes]))
 
 # Encode a typed PostgreSQL message: tag(1) + int32(4 + len(body)) + body, failing closed when the
@@ -620,7 +661,12 @@ def acr_pg__col_descs_measure(cols: list[AcrPg__PgColDesc], cnt: int, blen: int)
             al_truthy(acr_pg__i16_p(acr_pg__pgcoldesc_type_size(c))) and
             al_truthy(acr_pg__i32_p(acr_pg__pgcoldesc_type_mod(c))) and
             al_truthy(acr_pg__i16_p(acr_pg__pgcoldesc_fmt_code(c)))):
-            return acr_pg__col_descs_measure(tail(cols), al_wrap((cnt + 1)), al_wrap((blen + al_wrap((al_len(acr_pg__pgcoldesc_name(c)) + 19)))))
+            nlen = al_len(acr_pg__pgcoldesc_name(c))
+            return acr_pg__col_descs_measure(tail(cols), al_wrap((cnt + 1)), (
+                16777213
+                if ((blen > 16777212) or (nlen > 16777212))
+                else al_wrap((blen + al_wrap((nlen + 19))))
+            ))
         else:
             return cons(-1, 0)
 
@@ -678,7 +724,12 @@ def acr_pg__data_row_measure(fields: list[str | None], cnt: int, blen: int) -> t
         return cons(cnt, blen)
     else:
         f = head(fields)
-        return acr_pg__data_row_measure(tail(fields), al_wrap((cnt + 1)), al_wrap((blen + al_wrap((4 + (0 if (f is None) else al_len(f)))))))
+        flen = (0 if (f is None) else al_len(f))
+        return acr_pg__data_row_measure(tail(fields), al_wrap((cnt + 1)), (
+            16777213
+            if ((blen > 16777212) or (flen > 16777212))
+            else al_wrap((blen + al_wrap((4 + flen))))
+        ))
 
 # Push all DataRow field chunks onto reversed list acc for a single-pass bytes-concat.
 # local
@@ -720,6 +771,20 @@ def acr_pg__err_fields_ok_p(fields: list[tuple[int, str]]) -> bool:
     else:
         return acr_pg__err_fields_ok_p(tail(fields))
 
+# Compute exact ErrorResponse body byte length, stopping early once acc exceeds limit.
+# local
+def acr_pg__err_fields_body_size(fields: list[tuple[int, str]], acc: int, limit: int) -> int:
+    if (acc > limit):
+        return acc
+    elif (fields is None):
+        return acc
+    else:
+        vlen = al_len(tail(head(fields)))
+        if (vlen > limit):
+            return al_wrap((limit + 1))
+        else:
+            return acr_pg__err_fields_body_size(tail(fields), al_wrap((al_wrap((acc + 2)) + vlen)), limit)
+
 # Encode error/notice field pairs followed by a terminating NUL byte.
 # local
 def acr_pg__encode_err_fields(fields: list[tuple[int, str]], acc: list[str]) -> str:
@@ -729,12 +794,16 @@ def acr_pg__encode_err_fields(fields: list[tuple[int, str]], acc: list[str]) -> 
         kv = head(fields)
         return acr_pg__encode_err_fields(tail(fields), cons(bytes_byte(0), cons(tail(kv), cons(bytes_byte(head(kv)), acc))))
 
-# Encode a backend ErrorResponse ('E') message from (field-code . text) pairs.
+# Encode a backend ErrorResponse ('E') message from at most PG-MAX-ERR-FIELDS (code . text) pairs.
 def acr_pg__pg_encode_error(fields: list[tuple[int, str]]) -> Result[str, str]:
-    if al_truthy(acr_pg__err_fields_ok_p(fields)):
-        return acr_pg__encode_tagged_msg(69, acr_pg__encode_err_fields(fields, None))
-    else:
+    if (al_len(fields) > 256):
+        return err("limit: ErrorResponse exceeds 256 fields")
+    elif (not al_truthy(acr_pg__err_fields_ok_p(fields))):
         return err("protocol: invalid ErrorResponse field code or NUL in text")
+    elif (acr_pg__err_fields_body_size(fields, 1, 16777212) > 16777212):
+        return err("limit: Postgres message body exceeds 16 MiB")
+    else:
+        return acr_pg__encode_tagged_msg(69, acr_pg__encode_err_fields(fields, None))
 
 # Read a NUL-terminated C-string starting at pos within [pos, end), returning (Ok (cons str next-pos)).
 # local
@@ -800,10 +869,9 @@ def acr_pg__decode_data_row_fields(buf: str, pos: int, end: int, rem: int, acc: 
         else:
             return acr_pg__decode_data_row_fields(buf, al_wrap((vstart + flen)), end, al_wrap((rem - 1)), cons(al_sub(buf, vstart, al_wrap((vstart + flen))), acc))
 
-# Decode (code . text) pairs from an ErrorResponse or NoticeResponse body whose terminating NUL
-# must be its last byte.
+# Decode at most PG-MAX-ERR-FIELDS (code . text) pairs from an ErrorResponse or NoticeResponse body.
 # local
-def acr_pg__decode_err_fields(buf: str, pos: int, end: int, acc: list[tuple[int, str]]) -> Result[list[tuple[int, str]], str]:
+def acr_pg__decode_err_fields(buf: str, pos: int, end: int, count: int, acc: list[tuple[int, str]]) -> Result[list[tuple[int, str]], str]:
     if (pos >= end):
         return err("protocol: ErrorResponse missing terminating NUL byte")
     else:
@@ -813,12 +881,14 @@ def acr_pg__decode_err_fields(buf: str, pos: int, end: int, acc: list[tuple[int,
                 return ok(reverse(acc))
             else:
                 return err("protocol: trailing bytes in ErrorResponse")
+        elif (count >= 256):
+            return err("limit: ErrorResponse exceeds 256 fields")
         else:
             __xar_m = acr_pg__read_cstr(buf, al_wrap((pos + 1)), end)
             if False:
                 return err(e)
             elif False:
-                return acr_pg__decode_err_fields(buf, tail(sp), end, cons(cons(code, head(sp)), acc))
+                return acr_pg__decode_err_fields(buf, tail(sp), end, al_wrap((count + 1)), cons(cons(code, head(sp)), acc))
             else:
                 return None
 
@@ -932,7 +1002,7 @@ def acr_pg__decode_pg_body(tag: int, buf: str, bstart: int, bend: int) -> Result
         else:
             return err("protocol: EmptyQueryResponse must be empty")
     elif al_num_eq(tag, 69):
-        __xar_m = acr_pg__decode_err_fields(buf, bstart, bend, None)
+        __xar_m = acr_pg__decode_err_fields(buf, bstart, bend, 0, None)
         if False:
             return err(e)
         elif False:
@@ -940,7 +1010,7 @@ def acr_pg__decode_pg_body(tag: int, buf: str, bstart: int, bend: int) -> Result
         else:
             return None
     elif al_num_eq(tag, 78):
-        __xar_m = acr_pg__decode_err_fields(buf, bstart, bend, None)
+        __xar_m = acr_pg__decode_err_fields(buf, bstart, bend, 0, None)
         if False:
             return err(e)
         elif False:
@@ -1000,9 +1070,11 @@ def acr_pg__find_err_field(fields: list[tuple[int, str]], code: int) -> str | No
         else:
             return acr_pg__find_err_field(tail(fields), code)
 
-# Format a PostgreSQL ErrorResponse field list into a human-readable diagnostic string.
+# Format a PostgreSQL ErrorResponse field list into a human-readable diagnostic string, falling back
+# to the non-localized 'V' severity field when localized 'S' is absent.
 def acr_pg__pg_error_message(fields: list[tuple[int, str]]) -> str:
-    sev = acr_pg__find_err_field(fields, 83)
+    sev_s = acr_pg__find_err_field(fields, 83)
+    sev = (acr_pg__find_err_field(fields, 86) if (sev_s is None) else sev_s)
     sqlstate = acr_pg__find_err_field(fields, 67)
     msg = acr_pg__find_err_field(fields, 77)
     return (("ERROR" if (sev is None) else sev) + ("" if (sqlstate is None) else (" [" + sqlstate + "]")) + ": " + ("unknown Postgres error" if (msg is None) else msg))
@@ -1182,13 +1254,20 @@ def acr_pg__pg_startup_loop(fd: int, cur: tuple[str, int], user: str, password: 
                     return err("protocol: BackendKeyData before AuthenticationOk")
             case AcrPg__PgErrorResp(fs):
                 return err(acr_pg__pg_error_message(fs))
+            case AcrPg__PgNoticeResp(_):
+                return acr_pg__pg_startup_loop(fd, nbuf, user, password, deadline, bpid, bsec, params, next, auth_st)
             case AcrPg__PgReadyForQuery(_):
                 if al_num_eq(auth_st, 2):
                     return ok(acr_pg__make_pgstartupstate(bpid, bsec, reverse(params), acr_pg__cur_rest(nbuf)))
                 else:
                     return err("auth: ReadyForQuery before AuthenticationOk")
+            case AcrPg__PgUnknown(utag, _):
+                if al_num_eq(utag, 118):
+                    return acr_pg__pg_startup_loop(fd, nbuf, user, password, deadline, bpid, bsec, params, next, auth_st)
+                else:
+                    return err("protocol: unexpected backend message during Postgres startup")
             case _:
-                return acr_pg__pg_startup_loop(fd, nbuf, user, password, deadline, bpid, bsec, params, next, auth_st)
+                return err("protocol: unexpected backend message during Postgres startup")
     else:
         return None
 
@@ -1203,13 +1282,12 @@ def acr_pg__row_bytes(fs: list[str | None], acc: int) -> int:
 
 # Collect RowDescription, DataRow*, CommandComplete, and ErrorResponse until ReadyForQuery.
 # Rows of a multi-statement query are concatenated (cols and tag come from the last statement).
-# Results are bounded by PG-MAX-ROWS rows, PG-MAX-RESULT-BYTES payload bytes, and PG-MAX-QUERY-MSGS
-# other messages. One CopyIn/CopyBoth request is refused with CopyFail; CopyOut (COPY TO STDOUT),
-# stray CopyData/CopyDone, or a repeated CopyIn fail closed. If the server closes the socket after an
-# ErrorResponse (e.g. FATAL), that diagnostic is kept in the returned error.
+# Each DataRow must match the active RowDescription column count. Results are bounded by PG-MAX-ROWS,
+# PG-MAX-RESULT-BYTES, and PG-MAX-QUERY-MSGS. One CopyIn/CopyBoth request is refused with CopyFail;
+# CopyOut, stray CopyData/CopyDone, or repeated CopyIn fail closed.
 # local
 # !caps: !io
-def acr_pg__pg_query_loop(fd: int, cur: tuple[str, int], deadline: int, cols: list[AcrPg__PgColDesc], rows: list[list[str | None]], nrows: int, nbytes: int, tag: str, err_msg: str | None, steps: int, copy_failed: bool) -> Result[tuple[Result[AcrPg__PgQueryResult, str], tuple[str, int]], str]:
+def acr_pg__pg_query_loop(fd: int, cur: tuple[str, int], deadline: int, cols: list[AcrPg__PgColDesc], has_rd: bool, ncols: int, rows: list[list[str | None]], nrows: int, nbytes: int, tag: str, err_msg: str | None, steps: int, copy_failed: bool) -> Result[tuple[Result[AcrPg__PgQueryResult, str], tuple[str, int]], str]:
     __xar_m = (
     err("limit: Postgres query exceeded 65536 non-DataRow messages")
     if (steps >= 65536)
@@ -1226,21 +1304,24 @@ def acr_pg__pg_query_loop(fd: int, cur: tuple[str, int], deadline: int, cols: li
         next = al_wrap((steps + 1))
         match msg:
             case AcrPg__PgRowDesc(cs):
-                return acr_pg__pg_query_loop(fd, nbuf, deadline, cs, rows, nrows, nbytes, tag, err_msg, next, copy_failed)
+                return acr_pg__pg_query_loop(fd, nbuf, deadline, cs, True, al_len(cs), rows, nrows, nbytes, tag, err_msg, next, copy_failed)
             case AcrPg__PgDataRow(fs):
                 nb = acr_pg__row_bytes(fs, nbytes)
-                if (nrows >= 100000):
+                if ((not al_truthy(has_rd)) or (not al_num_eq(al_len(fs), ncols))):
+                    return err("protocol: DataRow column count does not match RowDescription")
+                elif (nrows >= 100000):
                     return err("limit: Postgres query result exceeded 100000 rows")
                 elif (nb > 67108864):
                     return err("limit: Postgres query result exceeded 64 MiB")
                 else:
-                    return acr_pg__pg_query_loop(fd, nbuf, deadline, cols, cons(fs, rows), al_wrap((nrows + 1)), nb, tag, err_msg, steps, copy_failed)
+                    return acr_pg__pg_query_loop(fd, nbuf, deadline, cols, has_rd, ncols, cons(fs, rows), al_wrap((nrows + 1)), nb, tag, err_msg, steps, copy_failed)
             case AcrPg__PgCmdComplete(ctag):
-                return acr_pg__pg_query_loop(fd, nbuf, deadline, cols, rows, nrows, nbytes, ctag, err_msg, next, copy_failed)
+                return acr_pg__pg_query_loop(fd, nbuf, deadline, cols, None, 0, rows, nrows, nbytes, ctag, err_msg, next, copy_failed)
             case AcrPg__PgEmptyQuery():
-                return acr_pg__pg_query_loop(fd, nbuf, deadline, cols, rows, nrows, nbytes, "", err_msg, next, copy_failed)
+                return acr_pg__pg_query_loop(fd, nbuf, deadline, cols, None, 0, rows, nrows, nbytes, "", err_msg, next, copy_failed)
             case AcrPg__PgErrorResp(fs):
-                return acr_pg__pg_query_loop(fd, nbuf, deadline, cols, rows, nrows, nbytes, tag, acr_pg__pg_error_message(fs), next, copy_failed)
+                first_err = (acr_pg__pg_error_message(fs) if (err_msg is None) else err_msg)
+                return acr_pg__pg_query_loop(fd, nbuf, deadline, cols, None, 0, rows, nrows, nbytes, tag, first_err, next, copy_failed)
             case AcrPg__PgReadyForQuery(_):
                 if (not (err_msg is None)):
                     return ok(cons(err(err_msg), nbuf))
@@ -1251,7 +1332,7 @@ def acr_pg__pg_query_loop(fd: int, cur: tuple[str, int], deadline: int, cols: li
                     if al_truthy(copy_failed):
                         return err("protocol: repeated CopyInResponse after CopyFail")
                     elif al_truthy(acr_pg__write_msg(fd, acr_pg__pg_encode_copy_fail("COPY is not supported by acr_pg"), deadline)):
-                        return acr_pg__pg_query_loop(fd, nbuf, deadline, cols, rows, nrows, nbytes, tag, err_msg, next, True)
+                        return acr_pg__pg_query_loop(fd, nbuf, deadline, cols, has_rd, ncols, rows, nrows, nbytes, tag, err_msg, next, True)
                     else:
                         return err("io: failed sending CopyFail")
                 elif al_num_eq(utag, 72):
@@ -1259,9 +1340,9 @@ def acr_pg__pg_query_loop(fd: int, cur: tuple[str, int], deadline: int, cols: li
                 elif (al_num_eq(utag, 100) or al_num_eq(utag, 99)):
                     return err("protocol: unexpected CopyData/CopyDone outside COPY")
                 else:
-                    return acr_pg__pg_query_loop(fd, nbuf, deadline, cols, rows, nrows, nbytes, tag, err_msg, next, copy_failed)
+                    return acr_pg__pg_query_loop(fd, nbuf, deadline, cols, has_rd, ncols, rows, nrows, nbytes, tag, err_msg, next, copy_failed)
             case _:
-                return acr_pg__pg_query_loop(fd, nbuf, deadline, cols, rows, nrows, nbytes, tag, err_msg, next, copy_failed)
+                return acr_pg__pg_query_loop(fd, nbuf, deadline, cols, has_rd, ncols, rows, nrows, nbytes, tag, err_msg, next, copy_failed)
     else:
         return None
 
@@ -1273,27 +1354,31 @@ def acr_pg__pg_conn_loop(fd: int, buf: str, timeout_ms: int, closed: bool) -> st
     __xar_msg = recv()  # recv-match
     match __xar_msg:
         case AcrPg__PgReqQuery(reply, ref, sql):
-            deadline = acr_pg__deadline_after(timeout_ms)
-            wire = acr_pg__pg_encode_query(sql)
             if al_truthy(closed):
                 send(reply, AcrPg__PgQueryReply(ref, err("io: Postgres connection closed")))
                 return acr_pg__pg_conn_loop(fd, buf, timeout_ms, True)
-            elif al_truthy(acr_pg__is_err_p(wire)):
-                send(reply, AcrPg__PgQueryReply(ref, err("protocol: NUL byte in Postgres simple-query SQL")))
-                return acr_pg__pg_conn_loop(fd, buf, timeout_ms, None)
-            elif (not al_truthy(acr_pg__write_msg(fd, wire, deadline))):
-                net.acr_tcp_close(fd)
-                send(reply, AcrPg__PgQueryReply(ref, err("io: failed writing Query message")))
-                return acr_pg__pg_conn_loop(fd, "", timeout_ms, True)
             else:
-                __xar_m = acr_pg__pg_query_loop(fd, cons(buf, 0), deadline, None, None, 0, 0, "", None, 0, None)
+                __xar_m = acr_pg__pg_encode_query(sql)
                 if False:
-                    send(reply, AcrPg__PgQueryReply(ref, head(p)))
-                    return acr_pg__pg_conn_loop(fd, acr_pg__cur_rest(tail(p)), timeout_ms, None)
-                elif False:
-                    net.acr_tcp_close(fd)
                     send(reply, AcrPg__PgQueryReply(ref, err(e)))
-                    return acr_pg__pg_conn_loop(fd, "", timeout_ms, True)
+                    return acr_pg__pg_conn_loop(fd, buf, timeout_ms, None)
+                elif False:
+                    deadline = acr_pg__deadline_after(timeout_ms)
+                    if (not al_truthy(acr_pg__tcp_write_all(fd, wbytes, deadline))):
+                        net.acr_tcp_close(fd)
+                        send(reply, AcrPg__PgQueryReply(ref, err("io: failed writing Query message")))
+                        return acr_pg__pg_conn_loop(fd, "", timeout_ms, True)
+                    else:
+                        __xar_m_2 = acr_pg__pg_query_loop(fd, cons(buf, 0), deadline, None, None, 0, None, 0, 0, "", None, 0, None)
+                        if False:
+                            send(reply, AcrPg__PgQueryReply(ref, head(p)))
+                            return acr_pg__pg_conn_loop(fd, acr_pg__cur_rest(tail(p)), timeout_ms, None)
+                        elif False:
+                            net.acr_tcp_close(fd)
+                            send(reply, AcrPg__PgQueryReply(ref, err(e)))
+                            return acr_pg__pg_conn_loop(fd, "", timeout_ms, True)
+                        else:
+                            return None
                 else:
                     return None
         case AcrPg__PgReqClose(reply, ref):
@@ -1392,6 +1477,8 @@ def acr_pg__drain_pg_replies() -> bool:
 def acr_pg__pg_query(conn: AcrPg__PgConn, sql: str) -> Result[AcrPg__PgQueryResult, str]:
     if al_truthy(acr_pg__has_nul(sql)):
         return err("protocol: NUL byte in Postgres simple-query SQL")
+    elif (al_len(sql) > 16777211):
+        return err("limit: Postgres message body exceeds 16 MiB")
     else:
         acr_pg__drain_pg_replies()
         actor = acr_pg__pgconn_actor(conn)

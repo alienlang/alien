@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 87 fns, 4 structs | 0 effectful]
+% [Alien pure view (erlang) | 90 fns, 4 structs | 0 effectful]
 -module(acr_proto).
 -export([pb_wire_varint/0, pb_wire_i64/0, pb_wire_len/0, pb_wire_i32/0, pb_max_varint_bytes/0, pb_max_depth/0, pb_max_len/0, pb_max_fields/0, pb_max_field_num/0, proto_i64_to_u64/1, proto_u64_to_i64/1, proto_encode_varint_u64/1, proto_decode_varint_u64/2, proto_encode_varint/1, proto_decode_varint/2, proto_zigzag_encode_u64/1, proto_zigzag_decode_u64/1, proto_encode_sint64/1, proto_decode_sint64/2, proto_encode_fixed32/1, proto_decode_fixed32/2, proto_encode_sfixed32/1, proto_decode_sfixed32/2, proto_encode_fixed64_u64/1, proto_decode_fixed64_u64/2, proto_encode_fixed64/1, proto_decode_fixed64/2, proto_encode_tag/2, proto_concat/1, proto_decode_tag/2, proto_field_varint/2, proto_field_varint_u64/2, proto_field_sint64/2, proto_field_bool/2, proto_field_fixed32/2, proto_field_fixed64/2, proto_field_fixed64_u64/2, proto_field_bytes/2, proto_field_string/2, proto_field_submsg/2, proto_encode_fields/1, proto_encode_packed_varint/2, proto_decode_packed_varint/1, proto_encode_packed_sint64/2, proto_decode_packed_sint64/1, proto_encode_packed_fixed32/2, proto_decode_packed_fixed32/1, proto_encode_packed_fixed64/2, proto_decode_packed_fixed64/1, proto_skip_field/3, proto_decode_submessage/2, proto_decode_message/1, proto_find_field/2, proto_find_all_fields/2, grpc_encode_frame/2, grpc_decode_frame_at/2, grpc_decode_frame/1, grpc_decode_stream/1]).
 
@@ -612,17 +612,108 @@ proto_field_bytes(Num, Data) ->
         end
     end.
 
-%% Encode a length-delimited UTF-8 string field with field number num.
+%% Return t iff b is a UTF-8 continuation byte (0x80..0xBF).
+% local
+% -spec utf8_cont_p(integer()) -> boolean().
+utf8_cont_p(B) ->
+    ((B >= 128) andalso (B =< 191)).
+
+%% Validate RFC 3629 UTF-8 bytes in s starting at pos (rejecting overlongs, surrogates, and > U+10FFFF).
+% local
+% -spec valid_utf8_loop(string(), integer(), integer()) -> boolean().
+valid_utf8_loop(S, Pos, N) ->
+    case (Pos >= N) of
+        true -> true;
+        false ->
+            B0 = al_at(S, Pos),
+            case (B0 < 128) of
+                true -> valid_utf8_loop(S, al_wrap((Pos + 1)), N);
+                false -> case ((B0 >= 194) andalso (B0 =< 223)) of
+                    true -> case ((al_wrap((Pos + 1)) < N) andalso al_truthy(utf8_cont_p(al_at(S, al_wrap((Pos + 1)))))) of
+                        true -> valid_utf8_loop(S, al_wrap((Pos + 2)), N);
+                        false -> nil
+                    end;
+                    false -> case ((B0 >= 224) andalso (B0 =< 239)) of
+                        true -> case (al_wrap((Pos + 2)) >= N) of
+                            true -> nil;
+                            false ->
+                                B1 = al_at(S, al_wrap((Pos + 1))),
+                                B2 = al_at(S, al_wrap((Pos + 2))),
+                                case (not al_truthy(utf8_cont_p(B2))) of
+                                    true -> nil;
+                                    false -> case (B0 =:= 224) of
+                                        true -> case ((B1 >= 160) andalso (B1 =< 191)) of
+                                            true -> valid_utf8_loop(S, al_wrap((Pos + 3)), N);
+                                            false -> nil
+                                        end;
+                                        false -> case (B0 =:= 237) of
+                                            true -> case ((B1 >= 128) andalso (B1 =< 159)) of
+                                                true -> valid_utf8_loop(S, al_wrap((Pos + 3)), N);
+                                                false -> nil
+                                            end;
+                                            false -> case al_truthy(utf8_cont_p(B1)) of
+                                                true -> valid_utf8_loop(S, al_wrap((Pos + 3)), N);
+                                                false -> nil
+                                            end
+                                        end
+                                    end
+                                end
+                        end;
+                        false -> case ((B0 >= 240) andalso (B0 =< 244)) of
+                            true -> case (al_wrap((Pos + 3)) >= N) of
+                                true -> nil;
+                                false ->
+                                    B1_1 = al_at(S, al_wrap((Pos + 1))),
+                                    B2_1 = al_at(S, al_wrap((Pos + 2))),
+                                    B3 = al_at(S, al_wrap((Pos + 3))),
+                                    case (not (al_truthy(utf8_cont_p(B2_1)) andalso al_truthy(utf8_cont_p(B3)))) of
+                                        true -> nil;
+                                        false -> case (B0 =:= 240) of
+                                            true -> case ((B1_1 >= 144) andalso (B1_1 =< 191)) of
+                                                true -> valid_utf8_loop(S, al_wrap((Pos + 4)), N);
+                                                false -> nil
+                                            end;
+                                            false -> case (B0 =:= 244) of
+                                                true -> case ((B1_1 >= 128) andalso (B1_1 =< 143)) of
+                                                    true -> valid_utf8_loop(S, al_wrap((Pos + 4)), N);
+                                                    false -> nil
+                                                end;
+                                                false -> case al_truthy(utf8_cont_p(B1_1)) of
+                                                    true -> valid_utf8_loop(S, al_wrap((Pos + 4)), N);
+                                                    false -> nil
+                                                end
+                                            end
+                                        end
+                                    end
+                            end;
+                            false -> nil
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Return t iff s is valid RFC 3629 UTF-8.
+% local
+% -spec valid_utf8_p(string()) -> boolean().
+valid_utf8_p(S) ->
+    valid_utf8_loop(S, 0, al_len(S)).
+
+%% Encode a length-delimited UTF-8 string field with field number num, rejecting invalid UTF-8.
 % -spec proto_field_string(integer(), string()) -> result(string(), string()).
 proto_field_string(Num, S) ->
-    proto_field_bytes(Num, S).
+    case (not al_truthy(valid_utf8_p(S))) of
+        true -> err("proto: string field contains invalid UTF-8");
+        false -> proto_field_bytes(Num, S)
+    end.
 
 %% Encode an embedded length-delimited submessage with field number num.
 % -spec proto_field_submsg(integer(), string()) -> result(string(), string()).
 proto_field_submsg(Num, MsgBytes) ->
     proto_field_bytes(Num, MsgBytes).
 
-%% Encode a list of ProtoField records into a flat chunk list for single-pass bytes-concat.
+%% Encode a list of ProtoField records into a flat chunk list for single-pass bytes-concat,
+%% verifying each field number and that wire-type matches the ProtoVal variant.
 % local
 % -spec encode_fields_loop(list(protofield()), list(string())) -> result(string(), string()).
 encode_fields_loop(Fs, Acc) ->
@@ -631,25 +722,38 @@ encode_fields_loop(Fs, Acc) ->
         false ->
             F = al_car(Fs),
             Num = protofield_num(F),
+            Wt = protofield_wire_type(F),
             case ((Num < 1) orelse (Num > 536870911)) of
                 true -> err("tag: field number out of valid range 1..536870911");
                 false ->
                     case protofield_val(F) of
-                        {pbvarint, U} -> encode_fields_loop(al_cdr(Fs), [proto_encode_varint_u64(U) | al_cons(encode_tag_raw(Num, 0), Acc)]);
-                        {pbfixed64, U_1} -> encode_fields_loop(
-                            al_cdr(Fs),
-                            [proto_encode_fixed64_u64(U_1) | al_cons(encode_tag_raw(Num, 1), Acc)]
-                        );
-                        {pbbytes, Bs} -> Blen = al_len(Bs),
-                        case (Blen > 16777216) of
-                            true -> err("proto: length-delimited field exceeds 16 MiB bound");
-                            false ->
+                        {pbvarint, U} -> case (Wt =:= 0) of
+                            true -> encode_fields_loop(al_cdr(Fs), [proto_encode_varint_u64(U) | al_cons(encode_tag_raw(Num, 0), Acc)]);
+                            false -> err("proto: ProtoField wire-type does not match PbVarint")
+                        end;
+                        {pbfixed64, U_1} -> case (Wt =:= 1) of
+                            true ->
                                 encode_fields_loop(
+                                    al_cdr(Fs),
+                                    [proto_encode_fixed64_u64(U_1) | al_cons(encode_tag_raw(Num, 1), Acc)]
+                                );
+                            false -> err("proto: ProtoField wire-type does not match PbFixed64")
+                        end;
+                        {pbbytes, Bs} -> Blen = al_len(Bs),
+                        case (not (Wt =:= 2)) of
+                            true -> err("proto: ProtoField wire-type does not match PbBytes");
+                            false -> case (Blen > 16777216) of
+                                true -> err("proto: length-delimited field exceeds 16 MiB bound");
+                                false -> encode_fields_loop(
                                     al_cdr(Fs),
                                     [Bs | [encode_varint_pos(Blen) | al_cons(encode_tag_raw(Num, 2), Acc)]]
                                 )
+                            end
                         end;
-                        {pbfixed32, V} -> encode_fields_loop(al_cdr(Fs), [bytes_u32(u32(V)) | al_cons(encode_tag_raw(Num, 5), Acc)]);
+                        {pbfixed32, V} -> case (Wt =:= 5) of
+                            true -> encode_fields_loop(al_cdr(Fs), [bytes_u32(u32(V)) | al_cons(encode_tag_raw(Num, 5), Acc)]);
+                            false -> err("proto: ProtoField wire-type does not match PbFixed32")
+                        end;
                         _ -> nil
                     end
             end
@@ -660,21 +764,38 @@ encode_fields_loop(Fs, Acc) ->
 proto_encode_fields(Fields) ->
     encode_fields_loop(Fields, nil).
 
-%% Encode a list of varints into packed payload bytes.
+%% Encode a list of varints into packed payload bytes, failing fast on count or 16 MiB bounds.
 % local
-% -spec pack_varints(list(integer()), list(string())) -> string().
-pack_varints(Xs, Acc) ->
+% -spec pack_varints(list(integer()), integer(), integer(), list(string())) -> result(string(), string()).
+pack_varints(Xs, Cnt, Nbytes, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
-        true -> bytes_concat(lists:reverse(Acc));
-        false -> pack_varints(al_cdr(Xs), al_cons(proto_encode_varint(al_car(Xs)), Acc))
+        true -> ok(bytes_concat(lists:reverse(Acc)));
+        false -> case (Cnt >= 1048576) of
+            true -> err("packed: exceeds maximum element count");
+            false -> Chunk = proto_encode_varint(al_car(Xs)),
+            NextBytes = al_wrap((Nbytes + al_len(Chunk))),
+            case (NextBytes > 16777216) of
+                true -> err("proto: length-delimited field exceeds 16 MiB bound");
+                false -> pack_varints(al_cdr(Xs), al_wrap((Cnt + 1)), NextBytes, al_cons(Chunk, Acc))
+            end
+        end
     end.
 
-%% Encode a packed repeated varint field with field number num.
+%% Encode a packed repeated varint field with field number num (always validating num).
 % -spec proto_encode_packed_varint(integer(), list(integer())) -> result(string(), string()).
 proto_encode_packed_varint(Num, Xs) ->
-    case (Xs =:= nil orelse Xs =:= []) of
-        true -> ok("");
-        false -> proto_field_bytes(Num, pack_varints(Xs, nil))
+    case proto_encode_tag(Num, 2) of
+        _ -> err(e);
+        _ -> case (Xs =:= nil orelse Xs =:= []) of
+            true -> ok("");
+            false ->
+                case pack_varints(Xs, 0, 0, nil) of
+                    _ -> err(e);
+                    _ -> ok((tag ++ encode_varint_pos(al_len(payload)) ++ payload));
+                    _ -> nil
+                end
+        end;
+        _ -> nil
     end.
 
 %% Decode packed repeated varints from a length-delimited byte slice with 1-2 byte fast path.
@@ -718,23 +839,43 @@ unpack_varints(Data, N, Pos, Count, Acc) ->
 %% Decode a packed repeated varint payload into a list of i64 values.
 % -spec proto_decode_packed_varint(string()) -> result(list(integer()), string()).
 proto_decode_packed_varint(Data) ->
-    unpack_varints(Data, al_len(Data), 0, 0, nil).
-
-%% Encode a list of sint64 values into packed ZigZag varint bytes.
-% local
-% -spec pack_sint64s(list(integer()), list(string())) -> string().
-pack_sint64s(Xs, Acc) ->
-    case (Xs =:= nil orelse Xs =:= []) of
-        true -> bytes_concat(lists:reverse(Acc));
-        false -> pack_sint64s(al_cdr(Xs), al_cons(proto_encode_sint64(al_car(Xs)), Acc))
+    case (al_len(Data) > 16777216) of
+        true -> err("proto: length-delimited field exceeds 16 MiB bound");
+        false -> unpack_varints(Data, al_len(Data), 0, 0, nil)
     end.
 
-%% Encode a packed repeated sint64 field with field number num.
+%% Encode a list of sint64 values into packed ZigZag varint bytes, failing fast on bounds.
+% local
+% -spec pack_sint64s(list(integer()), integer(), integer(), list(string())) -> result(string(), string()).
+pack_sint64s(Xs, Cnt, Nbytes, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> ok(bytes_concat(lists:reverse(Acc)));
+        false -> case (Cnt >= 1048576) of
+            true -> err("packed: exceeds maximum element count");
+            false -> Chunk = proto_encode_sint64(al_car(Xs)),
+            NextBytes = al_wrap((Nbytes + al_len(Chunk))),
+            case (NextBytes > 16777216) of
+                true -> err("proto: length-delimited field exceeds 16 MiB bound");
+                false -> pack_sint64s(al_cdr(Xs), al_wrap((Cnt + 1)), NextBytes, al_cons(Chunk, Acc))
+            end
+        end
+    end.
+
+%% Encode a packed repeated sint64 field with field number num (always validating num).
 % -spec proto_encode_packed_sint64(integer(), list(integer())) -> result(string(), string()).
 proto_encode_packed_sint64(Num, Xs) ->
-    case (Xs =:= nil orelse Xs =:= []) of
-        true -> ok("");
-        false -> proto_field_bytes(Num, pack_sint64s(Xs, nil))
+    case proto_encode_tag(Num, 2) of
+        _ -> err(e);
+        _ -> case (Xs =:= nil orelse Xs =:= []) of
+            true -> ok("");
+            false ->
+                case pack_sint64s(Xs, 0, 0, nil) of
+                    _ -> err(e);
+                    _ -> ok((tag ++ encode_varint_pos(al_len(payload)) ++ payload));
+                    _ -> nil
+                end
+        end;
+        _ -> nil
     end.
 
 %% Decode packed repeated sint64 values from a length-delimited byte slice.
@@ -756,23 +897,38 @@ unpack_sint64s(Data, N, Pos, Count, Acc) ->
 %% Decode a packed repeated sint64 payload into a list of i64 values.
 % -spec proto_decode_packed_sint64(string()) -> result(list(integer()), string()).
 proto_decode_packed_sint64(Data) ->
-    unpack_sint64s(Data, al_len(Data), 0, 0, nil).
-
-%% Encode a list of fixed32 values into packed 4-byte LE chunks.
-% local
-% -spec pack_fixed32s(list(integer()), list(string())) -> string().
-pack_fixed32s(Xs, Acc) ->
-    case (Xs =:= nil orelse Xs =:= []) of
-        true -> bytes_concat(lists:reverse(Acc));
-        false -> pack_fixed32s(al_cdr(Xs), al_cons(proto_encode_fixed32(al_car(Xs)), Acc))
+    case (al_len(Data) > 16777216) of
+        true -> err("proto: length-delimited field exceeds 16 MiB bound");
+        false -> unpack_sint64s(Data, al_len(Data), 0, 0, nil)
     end.
 
-%% Encode a packed repeated fixed32 field with field number num.
+%% Encode a list of fixed32 values into packed 4-byte LE chunks, failing fast on bounds.
+% local
+% -spec pack_fixed32s(list(integer()), integer(), list(string())) -> result(string(), string()).
+pack_fixed32s(Xs, Cnt, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> ok(bytes_concat(lists:reverse(Acc)));
+        false -> case (Cnt >= 1048576) of
+            true -> err("packed: exceeds maximum element count");
+            false -> pack_fixed32s(al_cdr(Xs), al_wrap((Cnt + 1)), al_cons(proto_encode_fixed32(al_car(Xs)), Acc))
+        end
+    end.
+
+%% Encode a packed repeated fixed32 field with field number num (always validating num).
 % -spec proto_encode_packed_fixed32(integer(), list(integer())) -> result(string(), string()).
 proto_encode_packed_fixed32(Num, Xs) ->
-    case (Xs =:= nil orelse Xs =:= []) of
-        true -> ok("");
-        false -> proto_field_bytes(Num, pack_fixed32s(Xs, nil))
+    case proto_encode_tag(Num, 2) of
+        _ -> err(e);
+        _ -> case (Xs =:= nil orelse Xs =:= []) of
+            true -> ok("");
+            false ->
+                case pack_fixed32s(Xs, 0, nil) of
+                    _ -> err(e);
+                    _ -> ok((tag ++ encode_varint_pos(al_len(payload)) ++ payload));
+                    _ -> nil
+                end
+        end;
+        _ -> nil
     end.
 
 %% Decode packed repeated fixed32 values from a length-delimited byte slice.
@@ -794,26 +950,41 @@ unpack_fixed32s(Data, N, Pos, Count, Acc) ->
 %% Decode a packed repeated fixed32 payload into a list of unsigned 32-bit i64 values.
 % -spec proto_decode_packed_fixed32(string()) -> result(list(integer()), string()).
 proto_decode_packed_fixed32(Data) ->
-    case (not (al_mod(al_len(Data), 4) =:= 0)) of
-        true -> err("packed fixed32: byte length is not a multiple of 4");
-        false -> unpack_fixed32s(Data, al_len(Data), 0, 0, nil)
+    case (al_len(Data) > 16777216) of
+        true -> err("proto: length-delimited field exceeds 16 MiB bound");
+        false -> case (not (al_mod(al_len(Data), 4) =:= 0)) of
+            true -> err("packed fixed32: byte length is not a multiple of 4");
+            false -> unpack_fixed32s(Data, al_len(Data), 0, 0, nil)
+        end
     end.
 
-%% Encode a list of fixed64 values into packed 8-byte LE chunks.
+%% Encode a list of fixed64 values into packed 8-byte LE chunks, failing fast on bounds.
 % local
-% -spec pack_fixed64s(list(integer()), list(string())) -> string().
-pack_fixed64s(Xs, Acc) ->
+% -spec pack_fixed64s(list(integer()), integer(), list(string())) -> result(string(), string()).
+pack_fixed64s(Xs, Cnt, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
-        true -> bytes_concat(lists:reverse(Acc));
-        false -> pack_fixed64s(al_cdr(Xs), al_cons(proto_encode_fixed64(al_car(Xs)), Acc))
+        true -> ok(bytes_concat(lists:reverse(Acc)));
+        false -> case (Cnt >= 1048576) of
+            true -> err("packed: exceeds maximum element count");
+            false -> pack_fixed64s(al_cdr(Xs), al_wrap((Cnt + 1)), al_cons(proto_encode_fixed64(al_car(Xs)), Acc))
+        end
     end.
 
-%% Encode a packed repeated fixed64 field with field number num.
+%% Encode a packed repeated fixed64 field with field number num (always validating num).
 % -spec proto_encode_packed_fixed64(integer(), list(integer())) -> result(string(), string()).
 proto_encode_packed_fixed64(Num, Xs) ->
-    case (Xs =:= nil orelse Xs =:= []) of
-        true -> ok("");
-        false -> proto_field_bytes(Num, pack_fixed64s(Xs, nil))
+    case proto_encode_tag(Num, 2) of
+        _ -> err(e);
+        _ -> case (Xs =:= nil orelse Xs =:= []) of
+            true -> ok("");
+            false ->
+                case pack_fixed64s(Xs, 0, nil) of
+                    _ -> err(e);
+                    _ -> ok((tag ++ encode_varint_pos(al_len(payload)) ++ payload));
+                    _ -> nil
+                end
+        end;
+        _ -> nil
     end.
 
 %% Decode packed repeated fixed64 values from a length-delimited byte slice.
@@ -835,9 +1006,12 @@ unpack_fixed64s(Data, N, Pos, Count, Acc) ->
 %% Decode a packed repeated fixed64 payload into a list of i64 values.
 % -spec proto_decode_packed_fixed64(string()) -> result(list(integer()), string()).
 proto_decode_packed_fixed64(Data) ->
-    case (not (al_mod(al_len(Data), 8) =:= 0)) of
-        true -> err("packed fixed64: byte length is not a multiple of 8");
-        false -> unpack_fixed64s(Data, al_len(Data), 0, 0, nil)
+    case (al_len(Data) > 16777216) of
+        true -> err("proto: length-delimited field exceeds 16 MiB bound");
+        false -> case (not (al_mod(al_len(Data), 8) =:= 0)) of
+            true -> err("packed fixed64: byte length is not a multiple of 8");
+            false -> unpack_fixed64s(Data, al_len(Data), 0, 0, nil)
+        end
     end.
 
 %% Skip a single field value starting at pos given its decoded wire-type, returning next offset.
