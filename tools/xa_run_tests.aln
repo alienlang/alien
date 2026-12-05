@@ -1039,7 +1039,7 @@
 (def xrt-compiler-modules ()
   (list "src/xa_ir_asm.aln" "src/xa_obj_elf.aln" "src/xa_obj_macho.aln" "src/xa_obj_coff.aln" "src/xa_obj_wasm.aln" "src/xa_stdlib.aln"
         "src/xa_stdlib_embed.aln" "src/xa_air.aln" "src/xa_air_lower.aln" "src/xa_ffi_abi.aln"
-        "src/xa_air_rt.aln" "src/xa_air_rt_pal.aln" "src/xa_air_rt_pal_win.aln" "src/xa_air_rt_w1_num.aln" "src/xa_air_rt_w1_data.aln"
+        "src/xa_air_rt.aln" "src/xa_air_rt_expand.aln" "src/xa_air_rt_core.aln" "src/xa_air_rt_core_str.aln" "src/xa_air_rt_link.aln" "src/xa_air_rt_pal.aln" "src/xa_air_rt_pal_win.aln" "src/xa_air_rt_w1_num.aln" "src/xa_air_rt_w1_num_big.aln" "src/xa_air_rt_w1_data.aln"
         "src/xa_air_rt_w1_sys.aln" "src/xa_air_rt_w2_sb.aln" "src/xa_air_rt_w2_par.aln" "src/xa_air_rt_x64_tmpl.aln"
         "src/xa_air_rt_x64_tmpl_core.aln" "src/xa_air_rt_x64_tmpl_num.aln" "src/xa_air_rt_x64_tmpl_data.aln"
         "src/xa_air_rt_x64_tmpl_sys.aln" "src/xa_air_rt_x64_tmpl_sb.aln" "src/xa_air_rt_x64_tmpl_par.aln"
