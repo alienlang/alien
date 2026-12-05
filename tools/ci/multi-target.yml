@@ -51,13 +51,20 @@ jobs:
           command -v qemu-aarch64 && command -v clang && command -v node && node -v
           command -v llvm-nm || command -v llvm-nm-18
           ndk=''
-          for candidate in "${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_ROOT:-}}}" \
-                           /usr/local/lib/android/sdk/ndk/*; do
-            if [ -n "$candidate" ] && [ -x "$candidate/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" ]; then
+          usable_ndk() {
+            [ -d "$1" ] && [ -x "$1/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" ]
+          }
+          for candidate in "${ANDROID_NDK_HOME:-}" "${ANDROID_NDK_LATEST_HOME:-}" "${ANDROID_NDK_ROOT:-}"; do
+            if usable_ndk "$candidate"; then
               ndk=$candidate
               break
             fi
           done
+          if [ -z "$ndk" ]; then
+            ndk=$(for candidate in /usr/local/lib/android/sdk/ndk/*; do
+              if usable_ndk "$candidate"; then printf '%s\n' "$candidate"; fi
+            done | sort -V | tail -n 1)
+          fi
           if [ -n "$ndk" ]; then
             printf 'ANDROID_NDK_HOME=%s\n' "$ndk" >> "$GITHUB_ENV"
             printf 'Android NDK: %s\n' "$ndk"
@@ -69,7 +76,9 @@ jobs:
         run: |
           make bootstrap
           make assemble
+          compiler_stamp=$(stat -c '%i:%y' build/alien-compiler)
           make compiler NO_CACHE=1
+          test "$(stat -c '%i:%y' build/alien-compiler)" = "$compiler_stamp"
           make templates-check
 
       - name: Core gates
@@ -335,16 +344,19 @@ jobs:
         run: |
           set -eu
           make bootstrap BOOTSTRAP_OBJ=ci-artifacts/stage1_macos.o NO_RENDER=1
-          make compiler
           make -j4 all NO_RENDER=1
           file build/alien-compiler build/alien build/alien-run | tee host-tools.txt
           ! grep -v 'Mach-O 64-bit executable arm64' host-tools.txt
 
-      - name: Native macOS cached compiler rebuild
+      - name: Native macOS compiler cache hit
         run: |
-          set -o pipefail
+          set -eo pipefail
+          # Bootstrap verifies the fixed point with caching disabled; seed the cache once without rebuilding the tools.
+          make compiler NO_CACHE=0
+          compiler_stamp=$(stat -f '%i:%m' build/alien-compiler)
           make compiler NO_CACHE=0 | tee compiler-cache.txt
           grep -F '[CACHE HIT] build/alien-compiler' compiler-cache.txt
+          test "$(stat -f '%i:%m' build/alien-compiler)" = "$compiler_stamp"
 
       - name: SwiftPM XCFramework integration (macOS slice)
         run: |

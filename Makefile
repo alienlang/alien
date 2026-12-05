@@ -142,7 +142,8 @@ endef
 #     (FRESH=1) or DIR is empty / holds nothing but cache-shaped entries.
 #  cache_store SRC DEST: atomically publish DEST.sha256 BEFORE DEST (mode 755) so concurrent `make -j` readers never see
 #     an entry without its verified sidecar.
-#  cache_fetch ENTRY DEST TMPL: copy ENTRY out of the cache only if its content matches ENTRY.sha256.
+#  cache_fetch ENTRY DEST TMPL [refresh]: install only verified bytes; refresh an identical leaf target's mtime
+#     only when requested, so an unchanged compiler (or CLI used by the runner) never invalidates dependents.
 #  comp_sha COMPILER CACHE_DIR: memoize only where stat exposes nanosecond mtime and ctime (GNU).
 define CACHE_SH
 $(CACHE_PORTABLE_SH); \
@@ -162,15 +163,17 @@ cache_store() { \
 	fi; [ -z "$$ctmp" ] || rm -f -- "$$ctmp"; [ -z "$$stmp" ] || rm -f -- "$$stmp"; ctmp=""; stmp=""; return 1; }; \
 cache_fetch() { \
 	[ -f "$$1" ] && [ ! -L "$$1" ] && [ -x "$$1" ] && [ "$$(_st_u "$$1" 2>/dev/null)" = "$$uid" ] || return 1; \
-	tmp=$$(mktemp "$$3") || return 1; \
-	if cp -P -- "$$1" "$$tmp" 2>/dev/null && [ ! -L "$$tmp" ] && [ -f "$$1.sha256" ] && [ ! -L "$$1.sha256" ] && \
-	   _got=$$(_sha256 "$$tmp") && [ "$$(cat -- "$$1.sha256" 2>/dev/null)" = "$$_got" ] && \
-	   chmod -- 0755 "$$tmp"; then \
-		if [ -f "$$2" ] && [ ! -L "$$2" ] && [ "$$(_st_ua "$$2" 2>/dev/null)" = "$$uid:755" ] && cmp -s "$$tmp" "$$2"; then \
-			rm -f -- "$$tmp" && { tmp=""; return 0; }; \
-		elif [ ! -d "$$2" ] && mv -f -- "$$tmp" "$$2"; then tmp=""; return 0; fi; \
+	_error="failed to install cache entry $$1 at $$2"; \
+	if tmp=$$(mktemp "$$3") && cp -P -- "$$1" "$$tmp" 2>/dev/null && [ ! -L "$$tmp" ]; then \
+		if [ ! -f "$$1.sha256" ] || [ -L "$$1.sha256" ] || \
+		   ! _got=$$(_sha256 "$$tmp") || [ "$$(cat -- "$$1.sha256" 2>/dev/null)" != "$$_got" ]; then \
+			_error="entry $$1 failed its sha256 check (missing/corrupt sidecar)"; \
+		elif [ -f "$$2" ] && [ ! -L "$$2" ] && [ "$$(_st_ua "$$2" 2>/dev/null)" = "$$uid:755" ] && cmp -s "$$tmp" "$$2"; then \
+			if { [ "$${4:-}" != refresh ] || touch -c -- "$$2"; } && rm -f -- "$$tmp"; then tmp=""; return 0; fi; \
+		elif [ ! -d "$$2" ] && chmod -- 0755 "$$tmp" && mv -f -- "$$tmp" "$$2"; then tmp=""; return 0; fi; \
 	fi; \
-	rm -f -- "$$tmp"; tmp=""; echo "[CACHE] entry $$1 failed its sha256 check (missing/corrupt sidecar); rebuilding" >&2; return 1; }; \
+	if [ -n "$$tmp" ] && rm -f -- "$$tmp"; then tmp=""; fi; \
+	printf '[CACHE] %s; rebuilding\n' "$$_error" >&2; return 1; }; \
 comp_sha() { \
 	_cid=$$(_comp_id "$$1" 2>/dev/null | tr ' :+/' '____'); \
 	[ -n "$$_cid" ] || { _sha256 "$$1"; return; }; _cf="$$2/.comp-sha.$$_cid"; \
@@ -354,7 +357,11 @@ build/alien-compiler: src/xa_compiler_all.aln $(COMPILER_MAIN) $(COMPILER_FORCE)
 	   ckey2=$$(compiler_key "$$stored_sha") && [ "$$ckey2" != "$$ckey" ]; then \
 		cache_store "$$stages/stage2" "$$cache_dir/compiler-$$ckey2" || true; \
 	fi; \
-	mv -f -- "$$stages/stage2" "$@"; \
+	if [ -f "$@" ] && [ ! -L "$@" ] && [ -x "$@" ] && cmp -s "$$stages/stage2" "$@"; then \
+		rm -f -- "$$stages/stage2"; \
+	else \
+		[ ! -d "$@" ] && chmod -- 0755 "$$stages/stage2" && mv -f -- "$$stages/stage2" "$@" || exit 1; \
+	fi; \
 	echo "[OK] $$fixed_point: $@ ($$(_st_sz "$@") B)"
 
 ifdef DARWIN_HOST
@@ -380,7 +387,7 @@ if cache_init && $(call cache-platform,$(DARWIN_TOOL_OPT)) && \
    c_sha=$$(comp_sha "$(COMPILER)" "$$cache_dir") && src_sha=$$(_hash_files $(2)) && \
    ckey=$$(printf 'tool-v3\n%s\n%s\n%s\n%s\n' "$$platform" "$$c_sha" "$(1)" "$$src_sha" | _sha256); then \
 	cpath="$$cache_dir/tool-$$ckey"; \
-	if cache_fetch "$$cpath" "$@" build/.toolc.XXXXXX; then exit 0; fi; \
+	if cache_fetch "$$cpath" "$@" build/.toolc.XXXXXX $(if $(filter build/alien,$@),,refresh); then exit 0; fi; \
 fi; \
 staging=$$(mktemp -d build/.tool.XXXXXX); $(3); \
 if [ -n "$$cpath" ]; then cache_store "$$staging/tool" "$$cpath" || true; fi; \
@@ -761,7 +768,8 @@ clean:
 clean-cache:
 	@set -u; $(CACHE_PORTABLE_SH); macros=; \
 	if derived=$$(_rp_m "$$DERIVED_CACHE_DIR" 2>/dev/null) && [ "$$derived" != / ]; then macros="$$derived/macros"; fi; \
-	cur=$$(pwd -P) && home=$$(CDPATH= cd -P -- "$$HOME" && pwd -P) || exit 1; \
+	cur=$$(pwd -P) || exit 1; home=; \
+	if [ -n "$${HOME:-}" ] && [ -d "$$HOME" ]; then home=$$(CDPATH= cd -P -- "$$HOME" && pwd -P) || exit 1; fi; \
 	for raw in "$$macros" "$(BUILD_CACHE_DIR)" "$(XAO_CACHE_DIR)" "$$DERIVED_CACHE_DIR"; do \
 		[ -n "$$raw" ] || continue; \
 		while [ "$$raw" != "/" ] && [ "$$raw" != "$${raw%/}" ]; do raw="$${raw%/}"; done; \
