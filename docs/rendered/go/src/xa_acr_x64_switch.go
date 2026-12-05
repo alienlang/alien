@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 18 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 19 fns, 0 structs | 0 effectful]
 package alien
 
 // Return the byte size of the suspended context frame saved on the stack by rt_acr_ctx_switch.
@@ -126,6 +126,52 @@ func xaAcrX64SwitchIr() any {
 			jcc("ne", "rt_acr_ctx_switch.fail"),
 			movRr(6, 9),
 			jmp("rt_acr_ctx_switch.gs_done"),
+			label("rt_acr_ctx_switch.fail"),
+			movRi(0, 231),
+			movRi(7, 125),
+			syscall(),
+			jmp("rt_acr_ctx_switch.fail"),
+		),
+	)
+}
+
+// Emit forward normalized x86-64 IR for the tc-r15 rt_acr_ctx_switch (x86-64 Android): the same contract checks and
+// saved frame, but the incoming TC is installed by `mov r15, rdx` after the callee-save restore instead of a GS base
+// write, so it never executes wrgsbase, arch_prctl or any %gs access (Bionic owns the thread's TLS).
+func xaAcrX64SwitchIrR15() any {
+	return reverse(
+		xaAsm(
+			nil,
+			label("rt_acr_ctx_switch"),
+			testRr(7, 7),
+			jcc("e", "rt_acr_ctx_switch.fail"),
+			testRr(2, 2),
+			jcc("e", "rt_acr_ctx_switch.fail"),
+			movRr(0, 7),
+			orRr(0, 2),
+			testRi(0, 7),
+			jcc("ne", "rt_acr_ctx_switch.fail"),
+			leaRm(0, 6, -8),
+			leaRm(8, 4, -8),
+			orRr(0, 8),
+			testRi(0, 15),
+			jcc("ne", "rt_acr_ctx_switch.fail"),
+			push(5),
+			push(3),
+			push(12),
+			push(13),
+			push(14),
+			push(15),
+			movMr(7, 0, 4),
+			movRr(4, 6),
+			pop(15),
+			pop(14),
+			pop(13),
+			pop(12),
+			pop(3),
+			pop(5),
+			movRr(15, 2),
+			ret(),
 			label("rt_acr_ctx_switch.fail"),
 			movRi(0, 231),
 			movRi(7, 125),

@@ -747,6 +747,12 @@
           (if (< tid 0)
             (xadd i64 (i64->ptr (sym-addr "rt_lib_thr_live")) 0 -1))
           (ret))
+        ;; Android: only joinable (bit 63 tagged) library actor and node threads were counted; ACR threads push their
+        ;; positive kernel tid.
+        (android
+          (if (< tid 0)
+            (xadd i64 (i64->ptr (sym-addr "rt_lib_thr_live")) 0 -1))
+          (ret))
         (portable (ret))))
 
     ;; Return 1 once the exited runtime thread `tid` no longer uses its stack/TC: /proc/self/task/<tid> is gone, or on
@@ -815,12 +821,14 @@
                         (store i64 (i64->ptr cur) 32 keep)
                         (set! keep cur))))
                   (android
-                    ;; Android: detached Bionic pthreads (rt_pal_thread_spawn_tc) recycle their kernel tid, so the
-                    ;; trampoline's [tc+192] = 1 release store is the only safe "left Alien code" signal.
+                    ;; Android: Bionic pthreads recycle their kernel tid, so the trampoline's [tc+192] = 1 release
+                    ;; store is the only safe "left Alien code" signal; a joinable library thread (bit 63 handle from
+                    ;; rt_pal_thread_handle) is then pthread_join'ed, which returns at once.
                     (if (!= (load-acq i64 (i64->ptr (+ (load i64 (i64->ptr cur) 16) 192)) 0) 0)
                       (let ((sb i64 (load i64 (i64->ptr cur) 0))
                             (ssz i64 (load i64 (i64->ptr cur) 8))
                             (tc i64 (load i64 (i64->ptr cur) 16)))
+                        (if (< tid 0) (call-void "rt_pal_thread_join" tid))
                         (if (and (!= sb 0) (> ssz 0)) (sys-void munmap sb ssz))
                         (if (!= tc 0) (sys-void munmap tc 131072)))
                       (progn
@@ -6322,6 +6330,8 @@
           (call-void "rt_ffi_cleanup_unwind" 0)
           (call-void "rt_lib_thr_key_clear" (tc-load base)))
         (apple
+          (call-void "rt_ffi_cleanup_unwind" 0))
+        (android
           (call-void "rt_ffi_cleanup_unwind" 0)))
       (let ((sb i64 (load i64 (i64->ptr act) 64))
             (ssz i64 (load i64 (i64->ptr act) 72))
@@ -6348,7 +6358,8 @@
       (impl
         (static (progn))
         (linux (call-void "rt_lib_stop_check"))
-        (apple (call-void "rt_lib_stop_check")))
+        (apple (call-void "rt_lib_stop_check"))
+        (android (call-void "rt_lib_stop_check")))
       (call-void "rt_w2p_reap_dead_threads")
       (call-void "rt_w2p_enter_multicore")
       ;; Pre-intern 'ok, 'err, 'down, 'normal, 'error, 'noproc permanently so rt_b_xa_try /
@@ -6692,6 +6703,12 @@
                                 (call-void "rt_lib_stop_check")
                                 (ret (nil) 0))))
                           (apple
+                            (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_stopping")) 0) 0)
+                              (progn
+                                (xadd i64 ap 32 -1)
+                                (call-void "rt_lib_stop_check")
+                                (ret (nil) 0))))
+                          (android
                             (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_stopping")) 0) 0)
                               (progn
                                 (xadd i64 ap 32 -1)
@@ -7070,7 +7087,7 @@
           (set! d (+ d 1)))
         (ret 0)))
 
-    ;; Read exactly n bytes from fd into buf; returns 1, or 0 on EOF/error. On Linux and Apple --lib/.o the reader waits
+    ;; Read exactly n bytes from fd into buf; returns 1, or 0 on EOF/error. On Linux, Apple and Android --lib/.o the reader waits
     ;; in 100 ms ppoll slices and gives up once alien_lib_shutdown raised rt_lib_stopping, so node readers can be joined.
     (routine "rt_w2p_read_exact" ((fd i64) (buf i64) (n i64)) -> (i64)
       (attrs noguard)
@@ -7083,6 +7100,15 @@
           (impl
             (static (progn))
             (linux
+              (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_stopping")) 0) 0) (ret 0))
+              (store i32 pfd 0 (trunc i32 fd))
+              (store i16 pfd 4 (trunc i16 1))
+              (store i16 pfd 6 (trunc i16 0))
+              (store i64 ts 0 0)
+              (store i64 ts 8 100000000)
+              (let ((prc i64 (sys ppoll (ptr->i64 pfd) 1 (ptr->i64 ts) 0 8)))
+                (if (or (== prc 0) (== prc -4)) (continue))))
+            (android
               (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_stopping")) 0) 0) (ret 0))
               (store i32 pfd 0 (trunc i32 fd))
               (store i16 pfd 4 (trunc i16 1))

@@ -554,7 +554,7 @@
 
 ;; Static rejection table for iOS, Android, Windows, wasm32, modulemap and api-level misuse.
 (def reject-table (alien comp tdir)
-  (let ((src (pj tdir "w5.aln")) (exsrc (pj tdir "ex.aln")) (acsrc (pj tdir "ac.aln")) (o (pj tdir "rej.o")))
+  (let ((src (pj tdir "w5.aln")) (exsrc (pj tdir "ex.aln")) (o (pj tdir "rej.o")))
     (list
       (cons (list alien "--target" "aarch64-apple-ios" "--out-elf" (pj tdir "x") "--file" src) (list "--out-elf is not supported on aarch64-apple-ios"))
       (cons (list alien "--target" "aarch64-apple-ios-sim" "--link-exe" (pj tdir "x") "--file" src) (list "--link-exe is not supported on aarch64-apple-ios-sim"))
@@ -563,13 +563,15 @@
       (cons (list alien "--target" "aarch64-apple-ios-sim" "--jit-aln" src) (list "--jit-aln is not supported on aarch64-apple-ios-sim"))
       (cons (list comp "--call" "xa-compile-air-obj-cli" "--" "--target" "aarch64-apple-ios" "--out-obj" o "--shake" "--file" src)
             (list "aarch64-apple-ios requires --lib"))
-      (cons (list alien "--target" "aarch64-linux-android" "--lib" "--out-obj" o "--file" acsrc) (list "capability not supported on target: actors"))
+      (cons (list alien "--target" "x86-64-linux-android" "--acr" "--acr-coop" "--out-obj" o "--file" src)
+            (list "--acr-coop and --acr-rt-qos are not supported for x86-64-linux-android ACR objects"))
       (cons (list alien "--target" "x86-64-linux-android" "--lib" "--out-obj" o "--file" exsrc) (list "capability not supported on target: exec"))
       (cons (list alien "--target" "aarch64-linux-android" "--out-elf" (pj tdir "x") "--file" src) (list "--out-elf is not supported on aarch64-linux-android"))
       (cons (list alien "--target" "android-x64" "--file" src) (list "--out-elf is not supported on x86-64-linux-android"))
       (cons (list alien "--target" "aarch64-linux-android" "--android-api" "20" "--out-obj" o "--file" src) (list "invalid --android-api value: 20"))
       (cons (list alien "--target" "aarch64-linux" "--android-api" "30" "--out-obj" o "--file" src) (list "--android-api is only supported on Android targets"))
-      (cons (list alien "--target" "aarch64-linux-android" "--acr" "--file" src) (list "--acr is not supported on aarch64-linux-android"))
+      (cons (list alien "--target" "aarch64-linux-android" "--acr" "--file" src)
+            (list "--acr on aarch64-linux-android builds an ELF64 object: use --out-obj"))
       (cons (list alien "--target" "win64" "--out-elf" (pj tdir "x") "--file" src) (list "--out-elf is not supported on x86-64-pc-windows-msvc"))
       (cons (list alien "--target" "win64" "--link-exe" (pj tdir "x.exe") "--run" "main" "--file" src) (list "--run is not supported on x86-64-pc-windows-msvc"))
       (cons (list alien "--target" "wasm32" "--link-shared" (pj tdir "x.so") "--file" src)
@@ -585,7 +587,6 @@
 ;; Run the rejection matrix; NDK/lld-link "missing tool" cases skip when those tools are actually installed.
 (def run-reject-group (st alien comp tdir) (!io !fs !exec !try)
   (let* ((_w1 (write-file (pj tdir "ex.aln") "(def run-it () (!exec !try) (sys-exec (list \"/bin/true\") \"\"))\n(export-c \"run_it\" run-it () -> i64)\n"))
-         (_w2 (write-file (pj tdir "ac.aln") "(def w () 1)\n(def sp () !actors (spawn (lambda () (w))))\n(export-c \"sp_it\" sp () -> i64)\n"))
          (src (pj tdir "w5.aln"))
          (env (list (cons "ANDROID_NDK_HOME" nil) (cons "ANDROID_NDK_ROOT" nil) (cons "ANDROID_NDK" nil)))
          (st1 (reject-cases st env (reject-table alien comp tdir)))

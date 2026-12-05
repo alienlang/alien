@@ -540,56 +540,94 @@ xa_acr_dio_pool_routines() ->
             [i64],
             [attrs, noguard],
             [
-                'let',
-                [[buf, ptr, [alloca, 256]]],
-                [memset, buf, 0, 256],
+                impl,
                 [
-                    'let',
-                    [[rc, i64, [sys, statx, dirfd, cpath, stx_flags, 2047, ['ptr->i64', buf]]]],
+                    android,
                     [
-                        'if',
-                        ['==', rc, 0],
+                        'let',
+                        [[buf, ptr, [alloca, 256]]],
+                        [memset, buf, 0, 256],
                         [
-                            progn,
-                            [store, i64, ['i64->ptr', out_i], 0, ['and', [zext, i64, [load, i16, buf, 28]], 65535]],
-                            [store, i64, ['i64->ptr', out_i], 8, [load, i64, buf, 40]],
-                            [store, i64, ['i64->ptr', out_i], 16, [load, i64, buf, 112]],
-                            [ret, 0]
+                            'let',
+                            [[rc, i64, [sys, newfstatat, dirfd, cpath, ['ptr->i64', buf], fstat_flags]]],
+                            ['if', ['!=', rc, 0], [ret, rc]],
+                            [
+                                'let',
+                                [
+                                    [
+                                        mode,
+                                        i64,
+                                        [
+                                            'if',
+                                            ['==', ['arch-id'], 0],
+                                            ['and', [zext, i64, [load, i32, buf, 24]], 4294967295],
+                                            ['and', [zext, i64, [load, i32, buf, 16]], 4294967295]
+                                        ]
+                                    ]
+                                ],
+                                [store, i64, ['i64->ptr', out_i], 0, mode],
+                                [store, i64, ['i64->ptr', out_i], 8, [load, i64, buf, 48]],
+                                [store, i64, ['i64->ptr', out_i], 16, [load, i64, buf, 88]],
+                                [ret, 0]
+                            ]
                         ]
-                    ],
+                    ]
+                ],
+                [
+                    portable,
                     [
-                        'if',
-                        ['or', ['==', rc, -38], ['==', rc, -1]],
+                        'let',
+                        [[buf, ptr, [alloca, 256]]],
+                        [memset, buf, 0, 256],
                         [
-                            progn,
-                            [memset, buf, 0, 256],
-                            ['set!', rc, [sys, newfstatat, dirfd, cpath, ['ptr->i64', buf], fstat_flags]],
+                            'let',
+                            [[rc, i64, [sys, statx, dirfd, cpath, stx_flags, 2047, ['ptr->i64', buf]]]],
                             [
                                 'if',
                                 ['==', rc, 0],
                                 [
-                                    'let',
-                                    [
-                                        [
-                                            mode,
-                                            i64,
-                                            [
-                                                'if',
-                                                ['==', ['arch-id'], 0],
-                                                ['and', [zext, i64, [load, i32, buf, 24]], 4294967295],
-                                                ['and', [zext, i64, [load, i32, buf, 16]], 4294967295]
-                                            ]
-                                        ]
-                                    ],
-                                    [store, i64, ['i64->ptr', out_i], 0, mode],
-                                    [store, i64, ['i64->ptr', out_i], 8, [load, i64, buf, 48]],
-                                    [store, i64, ['i64->ptr', out_i], 16, [load, i64, buf, 88]],
+                                    progn,
+                                    [store, i64, ['i64->ptr', out_i], 0, ['and', [zext, i64, [load, i16, buf, 28]], 65535]],
+                                    [store, i64, ['i64->ptr', out_i], 8, [load, i64, buf, 40]],
+                                    [store, i64, ['i64->ptr', out_i], 16, [load, i64, buf, 112]],
                                     [ret, 0]
                                 ]
-                            ]
+                            ],
+                            [
+                                'if',
+                                ['or', ['==', rc, -38], ['==', rc, -1]],
+                                [
+                                    progn,
+                                    [memset, buf, 0, 256],
+                                    ['set!', rc, [sys, newfstatat, dirfd, cpath, ['ptr->i64', buf], fstat_flags]],
+                                    [
+                                        'if',
+                                        ['==', rc, 0],
+                                        [
+                                            'let',
+                                            [
+                                                [
+                                                    mode,
+                                                    i64,
+                                                    [
+                                                        'if',
+                                                        ['==', ['arch-id'], 0],
+                                                        ['and', [zext, i64, [load, i32, buf, 24]], 4294967295],
+                                                        ['and', [zext, i64, [load, i32, buf, 16]], 4294967295]
+                                                    ]
+                                                ]
+                                            ],
+                                            [store, i64, ['i64->ptr', out_i], 0, mode],
+                                            [store, i64, ['i64->ptr', out_i], 8, [load, i64, buf, 48]],
+                                            [store, i64, ['i64->ptr', out_i], 16, [load, i64, buf, 88]],
+                                            [ret, 0]
+                                        ]
+                                    ]
+                                ]
+                            ],
+                            [ret, rc]
                         ]
-                    ],
-                    [ret, rc]
+                    ]
                 ]
             ]
         ],
@@ -3281,8 +3319,22 @@ xa_acr_dio_pool_routines() ->
                 ],
                 ['if', ['==', op, 13], [progn, ['call-void', "rt_acr_dio_exec_readdir", arg0, arg1, job], [ret]]],
                 ['if', ['==', op, 14], [progn, ['call-void', "rt_acr_dio_fd_read_line", 0, 0, arg0, job], [ret]]],
-                ['if', ['==', op, 15], [progn, ['call-void', "rt_acr_dio_exec_sys_exec", job], [ret]]],
-                ['if', ['==', op, 16], [progn, ['call-void', "rt_acr_dio_exec_proc_spawn", job], [ret]]],
+                [
+                    impl,
+                    [
+                        android,
+                        [
+                            'if',
+                            ['or', ['==', op, 15], ['==', op, 16]],
+                            [progn, [store, i64, ['i64->ptr', job], 88, 1], [ret]]
+                        ]
+                    ],
+                    [
+                        portable,
+                        ['if', ['==', op, 15], [progn, ['call-void', "rt_acr_dio_exec_sys_exec", job], [ret]]],
+                        ['if', ['==', op, 16], [progn, ['call-void', "rt_acr_dio_exec_proc_spawn", job], [ret]]]
+                    ]
+                ],
                 ['if', ['==', op, 17], [progn, ['call-void', "rt_acr_dio_exec_proc_write", job], [ret]]],
                 ['if', ['==', op, 18], [progn, ['call-void', "rt_acr_dio_exec_proc_read_line", job], [ret]]],
                 ['if', ['==', op, 19], [progn, ['call-void', "rt_acr_dio_exec_proc_wait", job], [ret]]],
@@ -3379,6 +3431,33 @@ xa_acr_dio_pool_routines() ->
                 impl,
                 [
                     apple,
+                    [
+                        'let',
+                        [
+                            [tc, i64, [call, "rt_w2p_alloc_thread_tc", 0, 3, 0, 0, 0, 0, 0]],
+                            [tid_out, i64, ['ptr->i64', [alloca, 8]]],
+                            [
+                                entry,
+                                i64,
+                                [
+                                    'if',
+                                    ['!=', lane, 0],
+                                    ['sym-addr', "rt_acr_dio_fast_worker_entry"],
+                                    ['sym-addr', "rt_acr_dio_worker_entry"]
+                                ]
+                            ]
+                        ],
+                        ['if', ['==', tc, 0], [ret, -1]],
+                        [
+                            'if',
+                            ['<', [call, "rt_pal_thread_spawn_tc", entry, wid, tc, tid_out], 0],
+                            [progn, ['sys-void', munmap, tc, 131072], [ret, -1]]
+                        ],
+                        [ret, 0]
+                    ]
+                ],
+                [
+                    android,
                     [
                         'let',
                         [

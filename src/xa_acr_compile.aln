@@ -281,6 +281,12 @@
 
 ;; Construct the combined ACR runtime + dirty I/O + epoll reactor + par manifest for x86-64 compilation.
 (def- xa-acr-c-full-manifest ()
+  (xa-acr-c-full-manifest-r15 nil))
+
+;; Build the x86-64 ACR manifest; r15-p selects the tc-r15 (x86-64 Android) context switch and poll, which never
+;; touch %gs, FSGSBASE or arch_prctl, in place of the GS-based Linux ones, and the Android reactor stubs (io_uring and
+;; epoll_pwait2 return -ENOSYS without a syscall).
+(def- xa-acr-c-full-manifest-r15 (r15-p)
   (let* ((dio-forms (xa-acr-c-drop-dio-epoll-forms (xa-acr-dio-forms) nil))
          (dio-sigs (xa-acr-c-drop-dio-epoll-sigs (xa-acr-dio-expected-sigs) nil))
          (all-forms (xa-append-fast (xa-acr-rt-forms)
@@ -289,8 +295,9 @@
          (all-sigs (xa-append-fast (xa-acr-rt-expected-sigs)
                      (xa-append-fast dio-sigs
                        (xa-append-fast (xa-acr-reactor-expected-sigs) (xa-acr-par-expected-sigs)))))
-         (all-asm (xa-append-fast (xa-acr-rt-asm-ir)
-                    (xa-append-fast (xa-acr-reactor-x64-asm-ir) (xa-acr-c-legacy-epoll-wait-asm))))
+         (all-asm (xa-append-fast (if r15-p (xa-acr-rt-asm-ir-r15) (xa-acr-rt-asm-ir))
+                    (xa-append-fast (if r15-p (xa-acr-reactor-x64-asm-ir-android) (xa-acr-reactor-x64-asm-ir))
+                      (xa-acr-c-legacy-epoll-wait-asm))))
          (all-roots (xa-append-fast (xa-acr-rt-asm-roots)
                       (xa-append-fast (xa-acr-reactor-asm-roots)
                         (list (list "rt_acr_sys_epoll_wait"
@@ -391,6 +398,215 @@
              (xa-stream-finish-elf-opts sstf rtdata udata 0 nil))))))))
 
 ;;; ============================================================================
+;;; 3b. x86-64 Android (tc-r15) ACR Relocatable Object Pipeline
+;;; ============================================================================
+
+;; Compile user AIR-L functions to peepholed x86-64 IR lists for target td (tc-r15 register target), verifying the
+;; post-RA preemption CFG when preempt-p is set. Returns (list cmod irs-rev max-frame-bytes).
+(def- xa-acr-x64-obj-compile-user (funcs fn-lbl-map data-map cmod preempt-p ra-tgt td irs mf)
+  (if (null funcs)
+    (list cmod irs mf)
+    (let* ((afn (car funcs))
+           (old-data (xa-cmod-xcmdata cmod))
+           (res (xa-be-x64-compile-fn-td afn fn-lbl-map data-map cmod nil nil ra-tgt td)))
+      (if (xa-air-err-p res)
+        (error (cdr res))
+        (let* ((payload (cdr res))
+               (new-cmod (nth 1 payload))
+               (ir (xa-peephole-for-mod (nth 0 payload) new-cmod))
+               (jtbl-map (if preempt-p
+                           (xa-acr-extract-jtbls (xa-cmod-xcmdata new-cmod) old-data nil (map))
+                           nil)))
+          (xa-acr-c-verify-user-ir (xa-air-fn-name afn) ir jtbl-map preempt-p)
+          (xa-acr-x64-obj-compile-user (cdr funcs) fn-lbl-map data-map (xa-cmod-upd new-cmod :code nil)
+            preempt-p ra-tgt td (cons ir irs) (xa-acr-c-max-frame mf ir)))))))
+
+;; Point the tc-r15 x86-64 `<pfx>alien_lib_shutdown` lifecycle wrapper (jmp, op 7) at rt_acr_lib_shutdown, which fails
+;; closed with -1 once detached ACR threads started.
+(def xa-acr-lib-shutdown-gate-x64 (ir acc)
+  (cond
+    ((null ir) (reverse acc))
+    ((equal (car ir) (list 7 "rt_lib_shutdown"))
+     (xa-acr-lib-shutdown-gate-x64 (cdr ir) (cons (list 7 "rt_acr_lib_shutdown") acc)))
+    (t (xa-acr-lib-shutdown-gate-x64 (cdr ir) (cons (car ir) acc)))))
+
+;; Compile user Alien forms with the x86-64 ACR runtime into a relocatable ELF64 .o for x86-64-linux-android: tc-r15
+;; TC register (zero %gs / FSGSBASE / arch_prctl), the Linux epoll reactor over raw syscalls, every scheduler,
+;; reactor, dirty-I/O and node thread started by Bionic pthread_create through the machine-level tc-r15 trampoline.
+;; Mirrors xa-acr-compile-a64-obj-td (optional routine shaking, post-RA CFG checks, acr_max_frame patch) and
+;; xa-obj-finish-x64 (object layout, .bss split); nursery-bytes sizes the main TC nursery of an executable.
+(def xa-acr-compile-x64-obj-td (forms td o2-p preempt-p lib-p lib-pfx nursery-bytes) (!jit !io !try)
+  (let* ((td1 (if (stringp td) (xa-tgt-lookup td) td))
+         (_tchk (if (null td1) (error (cat "acr-compile-x64-obj: unknown target: " (str td))) t))
+         (_achk (if (and (xa-tgt-x64-p td1) (xa-tgt-android-p td1)) t
+                  (error (cat "acr-compile-x64-obj: not an x86-64 Android target: " (str td)))))
+         (pfx (if (stringp lib-pfx) lib-pfx ""))
+         (s1 (xa-air-m4b-stage1-user-mt forms "all" t t o2-p (xa-mt-opts-mk td1 t lib-p pfx nil nil)))
+         (top-fn (nth 0 s1))
+         (fn-lbl-map0 (nth 1 s1))
+         (cmod0b (nth 2 s1))
+         (data-map (nth 3 s1))
+         (lmod0 (nth 4 s1))
+         (uses-jit-p (nth 5 s1))
+         (bclo-refs0 (nth 6 s1)))
+    (if uses-jit-p
+      (error "acr-compile-x64-obj: JIT-host compilation is not supported by the ACR runtime")
+      (let* ((pass-res (xa-acr-audit-and-rewrite-mod lmod0 cmod0b bclo-refs0 preempt-p))
+             (lmod1 (nth 0 pass-res))
+             (bclo-refs1 (nth 1 pass-res))
+             (fn-lbl-map (xa-acr-par-bclo-fn-lbls
+                           (xa-acr-reactor-bclo-fn-lbls
+                             (xa-acr-dio-bclo-fn-lbls (xa-acr-rt-bclo-fn-lbls fn-lbl-map0)))))
+             (man (xa-acr-c-full-manifest-r15 t))
+             (manifest (xa-acr-prepare-manifest man))
+             (stock-raw (cdr manifest))
+             (vr (car manifest)))
+        (cond
+          ((not (xa-acr-ok-p vr)) (error (cdr vr)))
+          ((not (null (xa-acr-man-bridge-map man)))
+           (error "acr-compile-x64-obj: unexpected bridge-map in bundled ACR runtime manifest"))
+          (t
+           (let* ((vv (cdr vr))
+                  (opt-data (nth 0 vv))
+                  (opt-rforms0 (nth 1 vv))
+                  (opt-sigs (nth 2 vv))
+                  (opt-lbls (nth 3 vv))
+                  (asm-norm (nth 4 vv))
+                  (data-norm0 (nth 5 vv))
+                  (user-lfuncs (xa-air-mod-funcs lmod1))
+                  (u-refs0 (xa-air-rt-shake-scan-mod-fns user-lfuncs nil))
+                  (opt-user-refs0 (if (null bclo-refs1) u-refs0 (xa-rev-prepend bclo-refs1 u-refs0)))
+                  (opt-user-refs (if lib-p (cons "rt_acr_lib_shutdown" opt-user-refs0) opt-user-refs0))
+                  (asm-opt-refs (xa-acr-scan-x64-asm-refs asm-norm nil))
+                  (shaken (xa-acr-shake-opt-bundle opt-rforms0 data-norm0 asm-opt-refs opt-user-refs fn-lbl-map td1))
+                  (opt-rforms (nth 0 shaken))
+                  (data-norm (nth 1 shaken))
+                  (merged-sigs (xa-acr-merge-map opt-sigs (nth 2 stock-raw)))
+                  (merged-lbls (xa-acr-merge-map opt-lbls (nth 3 stock-raw)))
+                  (opt-fns0 (xa-air-rt-lower-routines opt-rforms td1 merged-sigs))
+                  (opt-fns (xa-air-l-fix-effects-opts opt-fns0 t))
+                  (_asm-ok (xa-acr-c-check-asm-calls opt-fns (xa-acr-man-asm-roots man)))
+                  (opt-lmod (xa-air-mk-mod (xa-acr-man-name man) opt-data opt-fns (list "privileged")))
+                  (ver (xa-acr-verify-mod-par opt-lmod t))
+                  (_ver (if (null (nth 0 ver))
+                          (error (cat "acr-compile-x64-obj: optional AIR verification failed: "
+                                   (xa-be-x64-join-errs (nth 1 ver))))
+                          t))
+                  (ra-tgt (xa-air-ra-target-for-x64-td td1))
+                  (cmod0p (xa-air-preintern-data-loop (xa-air-mod-data lmod1) cmod0b))
+                  (ur (xa-acr-x64-obj-compile-user user-lfuncs fn-lbl-map data-map cmod0p preempt-p ra-tgt td1 nil 0))
+                  (cmod0c (nth 0 ur))
+                  (u-irs (reverse (nth 1 ur)))
+                  (mf (nth 2 ur))
+                  (bclo-tbl (xa-air-rt-bclo-table))
+                  (bclo-refs2 (xa-air-m4b-merge-bclos bclo-refs1 (xa-air-rt-collect-bclo-refs opt-lmod cmod0c)))
+                  (bclo-flbls (xa-be-a64-collect-bclo-flbls bclo-refs2 bclo-tbl nil))
+                  (u-refs1 (xa-air-rt-shake-scan-mod-fns opt-fns u-refs0))
+                  (asm-refs (xa-acr-rt-stock-asm-refs))
+                  (u-refs (if (null asm-refs) u-refs1 (xa-append-fast asm-refs u-refs1)))
+                  ;; export-c / extern-c / ffi-callback declarations, exactly as xa-obj-finish-x64 consumes them.
+                  (ffi (xa-cmod-ffi cmod0b))
+                  (exts (if (pairp ffi) (car ffi) nil))
+                  (exps (if (pairp ffi) (cdr ffi) nil))
+                  (cbs (xa-ffi-collect-callbacks cmod0b))
+                  (has-ffi (or (not (null exps)) (not (null exts)) (not (null cbs))))
+                  (extra-roots (xa-append-fast u-refs (xa-obj-rt-roots-for cmod0c lib-p has-ffi bclo-flbls)))
+                  (rt-pr (xa-air-rt-shaken-mod-and-lbl-map-opts td1 nil extra-roots nil))
+                  (rt-mod (car rt-pr))
+                  (rt-lbl-map (cdr rt-pr))
+                  (bclo-refs3 (xa-air-m4b-merge-bclos bclo-refs2 (xa-air-rt-collect-bclo-refs rt-mod cmod0c)))
+                  (rt-mod-data (xa-air-mod-data rt-mod))
+                  (rt-dm (xa-air-build-data-map-loop rt-mod-data (map)))
+                  (cmod0r (xa-air-preintern-data-loop rt-mod-data cmod0c))
+                  ;; Bionic pthread_create start: the machine-level tc-r15 trampoline replaces the AIR placeholder.
+                  (pswap (xa-obj-x64-android-pthread-swap t (xa-air-mod-funcs rt-mod)))
+                  (rr (xa-obj-x64-compile-fns-td (car pswap) rt-lbl-map rt-dm cmod0r ra-tgt td1 nil))
+                  (cmod1 (car rr))
+                  (rt-irs (cdr rr))
+                  (opt-dm (xa-air-build-data-map-loop opt-data (map)))
+                  (cmod1p (xa-air-preintern-data-loop opt-data cmod1))
+                  (or1 (xa-obj-x64-compile-fns-td opt-fns merged-lbls opt-dm cmod1p ra-tgt td1 nil))
+                  (cmod2 (car or1))
+                  (opt-irs (cdr or1))
+                  (ipr (xa-obj-x64-init-program-ir-opts cmod2 top-fn t))
+                  (modf (car ipr))
+                  (init-ir (cdr ipr))
+                  (bclo-refs (xa-air-m4b-merge-bclos bclo-refs3 (xa-air-rt-collect-bclo-refs nil modf)))
+                  (t0 (xa-air-m4b-tramp-clo-ir-opts nil t))
+                  (t1 (xa-air-m4b-tramp-try-unwind-ir-td t0 t (or lib-p has-ffi)))
+                  (t2 (xa-air-m4b-tramp-par-sb-ir-td t1 t t))
+                  (tramp-ir (xa-append-fast (reverse (xa-air-m4b-tramp-shani-ir t2)) (cdr pswap)))
+                  (exp-ir (xa-be-x64-emit-export-c-tramps-td exps pfx td1 fn-lbl-map lib-p user-lfuncs u-irs))
+                  (cb-ir (xa-be-x64-emit-callback-tramps (xa-obj-norm-cbs-for-x64-loop cbs nil) td1 fn-lbl-map))
+                  (sa-p (xa-obj-sa-anchor-p lib-p exps cbs))
+                  (cb-enter-ir (if sa-p (xa-obj-x64-standalone-cb-enter-ir t) nil))
+                  (main-ir0 (if lib-p nil (xa-be-x64-emit-x64-c-main-td (xa-obj-pick-entry-lbl fn-lbl-map) td1 nursery-bytes)))
+                  (entry-ir (cond
+                              (lib-p (xa-acr-lib-shutdown-gate-x64 (xa-be-x64-emit-lib-lifecycle-wrappers-td pfx td1) nil))
+                              (sa-p (xa-obj-x64-sa-anchor-main main-ir0))
+                              (t main-ir0)))
+                  (code-all (xa-obj-flatten-irs-rev
+                              (list entry-ir cb-enter-ir exp-ir cb-ir tramp-ir asm-norm
+                                    (xa-obj-flatten-irs-rev rt-irs nil)
+                                    (xa-obj-flatten-irs-rev opt-irs nil)
+                                    (xa-obj-flatten-irs-rev u-irs nil) init-ir)
+                              nil))
+                  (rt-split (xa-rt-bss-split (xa-append-fast (xa-air-m4b-rt-data-opts bclo-refs nil)
+                                               (xa-air-m4b-rt-data-pal-for td1))
+                              0 49))
+                  (rt-bss-labels (cddr rt-split))
+                  ;; Patch acr_max_frame (fails closed if missing); the guard margin covers at least one 4 KiB page.
+                  (acr-data (cons (list (xa-op-id "align8"))
+                              (xa-acr-c-patch-max-frame data-norm (if (> mf 4096) mf 4096) nil)))
+                  (udata0 (xa-build-user-data modf))
+                  (udata (if sa-p (xa-append-fast udata0 (xa-obj-x64-sa-anchor-data)) udata0))
+                  (ncode (xa-norm-insts code-all))
+                  (ndata (xa-norm-insts (xa-append-fast (car rt-split) (xa-append-fast acr-data udata))))
+                  (watch (xa-obj-str-set-loop (if lib-p (xa-ffi-lifecycle-names pfx) (list "main"))
+                           (xa-obj-str-set-loop (xa-obj-export-c-syms exps nil) (map))))
+                  (_dup (xa-obj-x64-check-dup-labels ndata watch (xa-obj-x64-check-dup-labels ncode watch (map))))
+                  (def-m (->> (put (map) "xa_bss_base" t)
+                           (xa-rt-bss-bind-labels rt-bss-labels 0)
+                           (xa-obj-x64-collect-defs ncode)
+                           (xa-obj-x64-collect-defs ndata)))
+                  (_xcol (xa-obj-check-extern-collisions exts def-m))
+                  (ext-syms (xa-obj-x64-collect-exts ncode def-m (map) nil))
+                  ;; Fail closed on any unresolved internal symbol: legitimate imports are the PAL / user extern-c set and
+                  ;; every call-ext of the ACR runtime routines.
+                  (acr-exts (xa-air-rt-pal-ext-names-loop opt-rforms0 nil))
+                  (_xchk (xa-obj-check-exts ext-syms (xa-obj-str-set-loop acr-exts (xa-obj-allowed-exts-td exts td1))))
+                  (exp-csyms (xa-obj-export-c-syms exps nil))
+                  (gdefs (if lib-p
+                           (xa-append-fast (xa-ffi-lifecycle-names pfx) exp-csyms)
+                           (cons "main" exp-csyms))))
+             (xa-obj-elf-emit
+               (xa-emit-x64-obj-bundle-opts ncode ndata (cadr rt-split) gdefs ext-syms
+                 (list (cons 'lib-p lib-p) (cons 'lib-pfx pfx) (cons 'rt-bss-labels rt-bss-labels)
+                       (cons 'tc-r15 t) (cons 'win64 nil) (cons 'target td1)))))))))))
+
+;; CLI entrypoint compiling an x86-64 Android ACR source file to a relocatable ELF64 .o (tc-r15, epoll reactor,
+;; Bionic pthreads); --gc-size sets the executable's main nursery.
+(def xa-acr-compile-x64-obj-cli () (!io !fs !try !jit)
+  (let* ((av (xa-obj-cli-after-dd (sys-argv)))
+         (defaults (put (put (map) "target" "x86-64-linux-android") "lib-prefix" ""))
+         (opts (xa-obj-cli-parse av defaults))
+         (tgt (get opts "target"))
+         (out-obj (get opts "out-obj"))
+         (file-path (get opts "file"))
+         (lib-p (not (null (get opts "lib"))))
+         (lib-pfx (get opts "lib-prefix"))
+         (o2 (not (null (get opts "o2"))))
+         (_chk1 (if (and (stringp out-obj) (fx> (len out-obj) 0)) t
+                  (error "xa-acr-compile-x64-obj-cli: missing --out-obj <path.o>")))
+         (_chk2 (if (and (stringp file-path) (fx> (len file-path) 0)) t
+                  (error "xa-acr-compile-x64-obj-cli: missing --file <path.aln>")))
+         (forms (xa-obj-read-forms-loop (list file-path) nil))
+         (nursery-bytes (xa-obj-main-nursery-bytes-td (get opts "gc-size") (xa-tgt-lookup tgt)))
+         (bytes (xa-acr-compile-x64-obj-td forms tgt o2 t lib-p lib-pfx nursery-bytes)))
+    (xa-obj-write-file out-obj bytes)
+    out-obj))
+
+;;; ============================================================================
 ;;; 4. Public Compiler Entrypoints & Aggregated Self-Test
 ;;; ============================================================================
 
@@ -441,8 +657,39 @@
        (error "acr-frame-guard-selftest: missing acr_max_frame label accepted"))
       (t "acr-frame-guard-selftest ok (frame=4344, patch + fail-closed)"))))
 
+;; True when normalized x86-64 IR contains a raw byte run starting with the GS segment prefix (0x65, the GS poll) or
+;; FSGSBASE, or a `syscall` right after `mov eax, n` for n in nums.
+(def- xa-acr-x64-ir-bad-android-p (ir nums prev)
+  (cond
+    ((null ir) nil)
+    ((let ((ins (car ir)))
+       (and (fx= (car ins) (xa-op-id "ascii")) (stringp (nth 1 ins)) (fx> (len (nth 1 ins)) 0)
+            (or (fx= (char-code-at (nth 1 ins) 0) 101)
+                (and (fx> (len (nth 1 ins)) 3) (fx= (char-code-at (nth 1 ins) 0) 243)
+                     (fx= (char-code-at (nth 1 ins) 2) 15) (fx= (char-code-at (nth 1 ins) 3) 174)))))
+     t)
+    ((and (fx= (car (car ir)) (xa-op-id "syscall")) (pairp prev) (fx= (car prev) (xa-op-id "mov-ri"))
+          (equal (nth 1 prev) 0) (not (null (member (nth 2 prev) nums))))
+     t)
+    (t (xa-acr-x64-ir-bad-android-p (cdr ir) nums (car ir)))))
+
+;; Self-test the x86-64 Android (tc-r15) ACR manifest: it validates, its handwritten IR has zero %gs / FSGSBASE bytes
+;; and zero arch_prctl / clone / clone3 / io_uring / epoll_pwait2 syscalls, and the Linux manifest keeps the GS poll.
+(def xa-acr-selftest-x64-android () (!jit !io !try)
+  (let* ((man (xa-acr-c-full-manifest-r15 t))
+         (vr (xa-acr-validate-manifest man))
+         (asm-r15 (xa-norm-insts (xa-acr-man-extra-asm-ir man)))
+         (asm-lnx (xa-norm-insts (xa-acr-man-extra-asm-ir (xa-acr-c-full-manifest)))))
+    (cond
+      ((not (xa-acr-ok-p vr)) (error (cat "acr-x64-android-selftest: manifest failed: " (cdr vr))))
+      ((xa-acr-x64-ir-bad-android-p asm-r15 (list 158 56 435 425 426 427 441) nil)
+       (error "acr-x64-android-selftest: tc-r15 ACR IR touches %gs/FSGSBASE or issues a seccomp-blocked syscall"))
+      ((not (xa-acr-x64-ir-bad-android-p asm-lnx (list 158) nil))
+       (error "acr-x64-android-selftest: Linux ACR IR lost its GS poll / ARCH_SET_GS fallback (detector broken)"))
+      (t "acr-x64-android-selftest ok (tc-r15 switch + poll, zero %gs / arch_prctl / blocked syscalls)"))))
+
 ;; Run all ACR compiler self-tests (manifest validation, ASM signatures, runtime, dirty-io, reactor, pass,
-;; par, green-stack frame-guard accounting, and opt-in soft-real-time QoS).
+;; par, green-stack frame-guard accounting, opt-in soft-real-time QoS, and the x86-64 Android tc-r15 manifest).
 (def xa-acr-selftest-all () (!jit !io !try)
   (let* ((r1 (xa-acr-selftest-manifest))
          (_1 (xa-acr-c-show-selftest r1))
@@ -461,5 +708,7 @@
          (r8 (xa-acr-selftest-frame-guard))
          (_8 (xa-acr-c-show-selftest r8))
          (r9 (xa-acr-selftest-rt-qos))
-         (_9 (xa-acr-c-show-selftest r9)))
-    "acr-selftest-all ok (9/9)"))
+         (_9 (xa-acr-c-show-selftest r9))
+         (r10 (xa-acr-selftest-x64-android))
+         (_10 (xa-acr-c-show-selftest r10)))
+    "acr-selftest-all ok (10/10)"))
