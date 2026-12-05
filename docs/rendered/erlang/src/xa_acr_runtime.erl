@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 23 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 26 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_acr_rt_data_ir/0, xa_acr_rt_data_labels/0, xa_acr_rt_reloc_targets/0, xa_acr_x64_poll_ir/0, xa_acr_rt_asm_ir/0, xa_acr_rt_asm_roots/0, xa_acr_rt_stock_asm_refs/0, xa_acr_rt_forms/0, xa_acr_rt_expected_sigs/0, xa_acr_rt_manifest/0, xa_acr_rt_bclo_fn_lbls/1, xa_acr_selftest_runtime/0]).
+-export([xa_acr_rt_data_ir/0, xa_acr_rt_data_labels/0, xa_acr_rt_reloc_targets/0, xa_acr_x64_poll_ir/0, xa_acr_rt_asm_ir/0, xa_acr_rt_asm_ir_r15/0, xa_acr_rt_asm_roots/0, xa_acr_rt_stock_asm_refs/0, xa_acr_rt_forms/0, xa_acr_rt_expected_sigs/0, xa_acr_rt_manifest/0, xa_acr_rt_bclo_fn_lbls/1, xa_acr_selftest_runtime/0]).
 
 %% Tail-recursively reverse-prepend elements of rxs onto acc.
 % local
@@ -407,6 +407,26 @@ xa_acr_x64_poll_ir() ->
     ret()
 )).
 
+%% Subtract one reduction from the r15-pinned TC (tc-r15 x86-64 Android) without touching %gs or a register.
+% local
+xa_acr_x64_decrement_reds_r15(Acc) ->
+    xa_op1(
+        "ascii",
+        bytes_concat([bytes_byte(73), bytes_byte(131), bytes_byte(175), bytes_u32(122880), bytes_byte(1)]),
+        Acc
+    ).
+
+%% Emit the tc-r15 poll fast path (x86-64 Android), with the same signed <= 0 slow-path check.
+% local
+xa_acr_x64_poll_ir_r15() ->
+    lists:reverse(xa_asm(
+    nil,
+    label("rt_acr_poll"),
+    fun xa_acr_x64_decrement_reds_r15/1,
+    jcc("le", "rt_acr_poll_slow"),
+    ret()
+)).
+
 %% Drop a lookup/owner reference; only the last reference takes the freelist lock.
 % local
 xa_acr_x64_desc_release_ir() ->
@@ -479,6 +499,21 @@ xa_acr_rt_asm_ir() ->
             xa_acr_x64_trampoline_ir(),
             xa_acr_x64_init_frame_ir(),
             xa_acr_x64_poll_ir(),
+            xa_acr_x64_desc_release_ir(),
+            xa_acr_x64_clear_ir(),
+            xa_acr_x64_mremap_ir()
+        ]
+    ).
+
+%% Combine the tc-r15 (x86-64 Android) context switch and poll with the shared x86-64 ACR stubs: zero %gs access,
+%% FSGSBASE or arch_prctl.
+xa_acr_rt_asm_ir_r15() ->
+    xa_acr_rt_concat(
+        [
+            xa_acr_x64_switch_ir_r15(),
+            xa_acr_x64_trampoline_ir(),
+            xa_acr_x64_init_frame_ir(),
+            xa_acr_x64_poll_ir_r15(),
             xa_acr_x64_desc_release_ir(),
             xa_acr_x64_clear_ir(),
             xa_acr_x64_mremap_ir()
@@ -6025,6 +6060,65 @@ xa_acr_rt_sched_routines() ->
                                         ]
                                     ],
                                     [
+                                        android,
+                                        [
+                                            'let',
+                                            [
+                                                [w, i64, ['+', warr, ['*', i, 192]]],
+                                                [tc, i64, [call, "rt_w2p_alloc_thread_tc", 0, 3, 0, 0, 0, 0, 0]],
+                                                [tid_out, i64, ['ptr->i64', [alloca, 8]]]
+                                            ],
+                                            [
+                                                'if',
+                                                ['==', tc, 0],
+                                                [
+                                                    progn,
+                                                    ['call-void', "rt_spin_unlock", slk],
+                                                    ['call-void', "rt_fatal_str", [data, "acr_d_msg_sched_err"]],
+                                                    [ret]
+                                                ]
+                                            ],
+                                            [
+                                                'if',
+                                                ['!=', slab_en, 0],
+                                                [
+                                                    'let',
+                                                    [[etc, i64, [sys, mmap, 0, 131072, 3, 34, -1, 0]]],
+                                                    [
+                                                        'if',
+                                                        ['or', ['<=', etc, 0], ['u>', etc, -4096]],
+                                                        [
+                                                            progn,
+                                                            ['sys-void', munmap, tc, 131072],
+                                                            ['call-void', "rt_spin_unlock", slk],
+                                                            ['call-void', "rt_fatal_str", [data, "acr_d_msg_sched_err"]],
+                                                            [ret]
+                                                        ]
+                                                    ],
+                                                    [store, i64, ['i64->ptr', tc], 124104, etc]
+                                                ]
+                                            ],
+                                            [store, i64, ['i64->ptr', w], 72, i],
+                                            [store, i64, ['i64->ptr', w], 184, sim_seed],
+                                            [store, i64, ['i64->ptr', w], 48, tc],
+                                            [store, i64, ['i64->ptr', ['+', tc, 122880]], 0, 1125899906842624],
+                                            [store, i64, ['i64->ptr', ['+', tc, 122888]], 0, 0],
+                                            [store, i64, ['i64->ptr', ['+', tc, 122896]], 0, w],
+                                            [
+                                                'if',
+                                                ['<', [call, "rt_pal_thread_spawn_tc", ['sym-addr', "rt_acr_worker_entry"], w, tc, tid_out], 0],
+                                                [
+                                                    progn,
+                                                    ['if', ['!=', slab_en, 0], ['sys-void', munmap, [load, i64, ['i64->ptr', tc], 124104], 131072]],
+                                                    ['sys-void', munmap, tc, 131072],
+                                                    ['call-void', "rt_spin_unlock", slk],
+                                                    ['call-void', "rt_fatal_str", [data, "acr_d_msg_sched_err"]],
+                                                    [ret]
+                                                ]
+                                            ]
+                                        ]
+                                    ],
+                                    [
                                         portable,
                                         [
                                             'let*',
@@ -8567,6 +8661,39 @@ xa_acr_rt_abi_routines() ->
                     ]
                 ]
             ]
+        ],
+        [
+            routine,
+            "rt_acr_lib_shutdown",
+            nil,
+            '->',
+            [i64],
+            [attrs, noguard, 'no-tc'],
+            ['if', ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_inited"]], 0], 0], [ret, -1]],
+            ['if', ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_reactor_inited"]], 0], 0], [ret, -1]],
+            ['if', ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_ctrl_inited"]], 0], 0], [ret, -1]],
+            ['if', ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_dio_inited"]], 0], 0], [ret, -1]],
+            [
+                'if',
+                ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_dio_fast_inited"]], 0], 0],
+                [ret, -1]
+            ],
+            [
+                'if',
+                ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_node_listen_claimed"]], 0], 0],
+                [ret, -1]
+            ],
+            [
+                'let',
+                [[bk, i64, ['sym-addr', "rt_peer_buckets"]], [b, i64, 0]],
+                [
+                    while,
+                    ['<', b, 256],
+                    ['if', ['!=', ['load-acq', i64, ['i64->ptr', ['+', bk, [shl, b, 3]]], 0], 0], [ret, -1]],
+                    ['set!', b, ['+', b, 1]]
+                ]
+            ],
+            [tailcall, "rt_lib_shutdown"]
         ]
     ].
 
@@ -8695,7 +8822,8 @@ xa_acr_rt_expected_sigs() ->
             ["rt_acr_recv", nil, ["val"]],
             ["rt_acr_recv_timeout", ["val"], ["val"]],
             ["rt_acr_recv_mbox_raw", ["val"], ["val"]],
-            ["rt_acr_monitor", ["val"], ["val"]]
+            ["rt_acr_monitor", ["val"], ["val"]],
+            ["rt_acr_lib_shutdown", nil, ["i64"]]
         ],
         xa_acr_links_expected_sigs()
     ).

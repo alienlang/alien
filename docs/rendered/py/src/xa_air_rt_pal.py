@@ -2333,7 +2333,51 @@ def xa_air_rt_pal_sync_net_routines():
                         ]
                     ]
                 ],
-                [sym("android"), [sym("ret"), -38]],
+                [
+                    sym("android"),
+                    [
+                        sym("let*"),
+                        [
+                            [sym("hout_i"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 16]]],
+                            [
+                                sym("lib_p"),
+                                sym("i64"),
+                                [
+                                    sym("if"),
+                                    [
+                                        sym("and"),
+                                        [sym("!="), sym("counted"), 0],
+                                        [
+                                            sym("!="),
+                                            [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_init_state"]], 0],
+                                            0
+                                        ]
+                                    ],
+                                    1,
+                                    0
+                                ]
+                            ],
+                            [sym("rc"), sym("i64"), 0]
+                        ],
+                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("hout_i")], 0, 0],
+                        [
+                            sym("set!"),
+                            sym("rc"),
+                            [
+                                sym("call"),
+                                "rt_pal_thread_spawn_tc_opts",
+                                sym("entry"),
+                                sym("arg"),
+                                sym("tc"),
+                                sym("hout_i"),
+                                sym("lib_p"),
+                                sym("lib_p")
+                            ]
+                        ],
+                        [sym("if"), [sym("<"), sym("rc"), 0], [sym("ret"), sym("rc")]],
+                        [sym("ret"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("hout_i")], 0]]
+                    ]
+                ],
                 [
                     sym("portable"),
                     [
@@ -2360,6 +2404,19 @@ def xa_air_rt_pal_sync_net_routines():
                 [sym("linux"), [sym("ret"), [sym("call-ext-raw"), "pthread_self", 0]]],
                 [
                     sym("apple"),
+                    [
+                        sym("if"),
+                        [
+                            sym("!="),
+                            [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_init_state"]], 0],
+                            0
+                        ],
+                        [sym("ret"), [sym("or"), [sym("call-ext-raw"), "pthread_self", 0], [sym("shl"), 1, 63]]]
+                    ],
+                    [sym("ret"), 0]
+                ],
+                [
+                    sym("android"),
                     [
                         sym("if"),
                         [
@@ -2421,6 +2478,15 @@ def xa_air_rt_pal_sync_net_routines():
                 ],
                 [
                     sym("android"),
+                    [
+                        sym("if"),
+                        [sym("<"), sym("h"), 0],
+                        [
+                            sym("progn"),
+                            [sym("call-ext-raw-void"), "pthread_join", 0, [sym("and"), sym("h"), 9223372036854775807], 0],
+                            [sym("ret")]
+                        ]
+                    ],
                     [sym("if"), [sym("!="), sym("h"), 0], [sym("call-ext-raw-void"), "pthread_join", 0, sym("h"), 0]],
                     [sym("ret")]
                 ],
@@ -2795,7 +2861,11 @@ def xa_air_rt_pal_sync_net_routines():
                             ],
                             [
                                 sym("if"),
-                                [sym("!="), sym("entry_fn"), [sym("sym-addr"), "rt_pool_worker_entry"]],
+                                [
+                                    sym("and"),
+                                    [sym("=="), sym("joinable"), 0],
+                                    [sym("!="), sym("entry_fn"), [sym("sym-addr"), "rt_pool_worker_entry"]]
+                                ],
                                 [sym("call-ext-raw-void"), "pthread_attr_setdetachstate", 0, sym("attr_i"), 1]
                             ],
                             [
@@ -2824,6 +2894,11 @@ def xa_air_rt_pal_sync_net_routines():
                                         [sym("call-ext-raw-void"), "free", 0, sym("pkt")],
                                         [sym("ret"), [sym("-"), 0, [sym("call"), "rt_pal_map_os_errno", sym("rc2")]]]
                                     ]
+                                ],
+                                [
+                                    sym("if"),
+                                    [sym("!="), sym("counted"), 0],
+                                    [sym("xadd"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_thr_live"]], 0, 1]
                                 ],
                                 [
                                     sym("let"),
@@ -2856,6 +2931,11 @@ def xa_air_rt_pal_sync_net_routines():
                                         [sym("!="), sym("rc3"), 0],
                                         [
                                             sym("progn"),
+                                            [
+                                                sym("if"),
+                                                [sym("!="), sym("counted"), 0],
+                                                [sym("xadd"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_thr_live"]], 0, -1]
+                                            ],
                                             [sym("call-ext-raw-void"), "free", 0, sym("pkt")],
                                             [sym("ret"), [sym("-"), 0, [sym("call"), "rt_pal_map_os_errno", sym("rc3")]]]
                                         ]
@@ -6156,9 +6236,22 @@ def xa_air_rt_pal_compat_routines():
         ]
     ]
 
-# Return FFI value marshaling, cleanup unwind, error buffer, and foreign-memory builtins (§3.2).
+# Return FFI value marshaling, cleanup unwind, error buffer, and foreign-memory builtins (§3.2). Every builtin that
+# reads, writes, copies, allocates or frees foreign memory (and the raw-pointer sys-fd-*-ptr ones) starts with the
+# Tier-1 gate (sandbox == 2 tail-calls rt_ffi_sb_cap_val): a host closure handed to a sandbox reaches these entries
+# past every static check. ffi-ptr-add, ffi-null-ptr and ffi-ptr-null? only compute or compare integers.
 def xa_air_rt_pal_ffi_routines():
     return [
+        [
+            sym("routine"),
+            "rt_ffi_sb_cap_val",
+            None,
+            sym("->"),
+            [sym("val")],
+            [sym("attrs"), sym("noguard"), sym("noreturn")],
+            [sym("call-void"), "rt_sb_cap_err"],
+            [sym("ret"), [None]]
+        ],
         [
             sym("routine"),
             "rt_ffi_trap_msg",
@@ -6917,6 +7010,11 @@ def xa_air_rt_pal_ffi_routines():
             [sym("val")],
             [sym("attrs"), sym("noguard")],
             [
+                sym("if"),
+                [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
+                [sym("tailcall"), "rt_ffi_sb_cap_val"]
+            ],
+            [
                 sym("let*"),
                 [
                     [sym("p"), sym("i64"), [sym("call"), "rt_ffi_val_to_u64", sym("pv")]],
@@ -6975,6 +7073,11 @@ def xa_air_rt_pal_ffi_routines():
             sym("->"),
             [sym("val")],
             [sym("attrs"), sym("noguard")],
+            [
+                sym("if"),
+                [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
+                [sym("tailcall"), "rt_ffi_sb_cap_val"]
+            ],
             [
                 sym("let*"),
                 [
@@ -7095,6 +7198,11 @@ def xa_air_rt_pal_ffi_routines():
             [sym("val")],
             [sym("attrs"), sym("noguard")],
             [
+                sym("if"),
+                [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
+                [sym("tailcall"), "rt_ffi_sb_cap_val"]
+            ],
+            [
                 sym("let*"),
                 [
                     [sym("p"), sym("i64"), [sym("call"), "rt_ffi_val_to_u64", sym("pv")]],
@@ -7141,6 +7249,11 @@ def xa_air_rt_pal_ffi_routines():
             sym("->"),
             [sym("val")],
             [sym("attrs"), sym("noguard")],
+            [
+                sym("if"),
+                [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
+                [sym("tailcall"), "rt_ffi_sb_cap_val"]
+            ],
             [
                 sym("let*"),
                 [
@@ -7224,6 +7337,11 @@ def xa_air_rt_pal_ffi_routines():
             [sym("val")],
             [sym("attrs"), sym("noguard")],
             [
+                sym("if"),
+                [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
+                [sym("tailcall"), "rt_ffi_sb_cap_val"]
+            ],
+            [
                 sym("let"),
                 [
                     [sym("wp"), sym("i64"), [sym("val->i64"), sym("pv")]],
@@ -7298,6 +7416,11 @@ def xa_air_rt_pal_ffi_routines():
             sym("->"),
             [sym("val")],
             [sym("attrs"), sym("noguard")],
+            [
+                sym("if"),
+                [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
+                [sym("tailcall"), "rt_ffi_sb_cap_val"]
+            ],
             [
                 sym("let"),
                 [
@@ -7374,6 +7497,11 @@ def xa_air_rt_pal_ffi_routines():
             [sym("val")],
             [sym("attrs"), sym("noguard")],
             [
+                sym("if"),
+                [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
+                [sym("tailcall"), "rt_ffi_sb_cap_val"]
+            ],
+            [
                 sym("let"),
                 [
                     [sym("wp"), sym("i64"), [sym("val->i64"), sym("pv")]],
@@ -7440,6 +7568,11 @@ def xa_air_rt_pal_ffi_routines():
             sym("->"),
             [sym("val")],
             [sym("attrs"), sym("noguard")],
+            [
+                sym("if"),
+                [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
+                [sym("tailcall"), "rt_ffi_sb_cap_val"]
+            ],
             [
                 sym("let"),
                 [
@@ -7510,6 +7643,11 @@ def xa_air_rt_pal_ffi_routines():
             [sym("val")],
             [sym("attrs"), sym("noguard")],
             [
+                sym("if"),
+                [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
+                [sym("tailcall"), "rt_ffi_sb_cap_val"]
+            ],
+            [
                 sym("let"),
                 [
                     [sym("wp"), sym("i64"), [sym("val->i64"), sym("pv")]],
@@ -7576,6 +7714,11 @@ def xa_air_rt_pal_ffi_routines():
             sym("->"),
             [sym("val")],
             [sym("attrs"), sym("noguard")],
+            [
+                sym("if"),
+                [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
+                [sym("tailcall"), "rt_ffi_sb_cap_val"]
+            ],
             [
                 sym("let"),
                 [
@@ -7665,6 +7808,11 @@ def xa_air_rt_pal_ffi_routines():
             [sym("val")],
             [sym("attrs"), sym("noguard")],
             [
+                sym("if"),
+                [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
+                [sym("tailcall"), "rt_ffi_sb_cap_val"]
+            ],
+            [
                 sym("let*"),
                 [
                     [sym("d"), sym("i64"), [sym("call"), "rt_ffi_val_to_u64", sym("dstv")]],
@@ -7709,6 +7857,11 @@ def xa_air_rt_pal_ffi_routines():
             sym("->"),
             [sym("val")],
             [sym("attrs"), sym("noguard")],
+            [
+                sym("if"),
+                [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
+                [sym("tailcall"), "rt_ffi_sb_cap_val"]
+            ],
             [
                 sym("let*"),
                 [
@@ -7775,7 +7928,11 @@ def xa_air_rt_pal_ffi_routines():
             sym("->"),
             [sym("val")],
             [sym("attrs"), sym("noguard")],
-            [sym("call-void"), "rt_w1s_chk_cap", 512],
+            [
+                sym("if"),
+                [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
+                [sym("tailcall"), "rt_ffi_sb_cap_val"]
+            ],
             [
                 sym("let*"),
                 [
@@ -7835,7 +7992,11 @@ def xa_air_rt_pal_ffi_routines():
             sym("->"),
             [sym("val")],
             [sym("attrs"), sym("noguard")],
-            [sym("call-void"), "rt_w1s_chk_cap", 512],
+            [
+                sym("if"),
+                [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
+                [sym("tailcall"), "rt_ffi_sb_cap_val"]
+            ],
             [
                 sym("let"),
                 [[sym("wd"), sym("i64"), [sym("val->i64"), sym("dstv")]]],
@@ -7882,7 +8043,11 @@ def xa_air_rt_pal_ffi_routines():
             sym("->"),
             [sym("val")],
             [sym("attrs"), sym("noguard")],
-            [sym("call-void"), "rt_w1s_chk_cap", 512],
+            [
+                sym("if"),
+                [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
+                [sym("tailcall"), "rt_ffi_sb_cap_val"]
+            ],
             [
                 sym("let"),
                 [[sym("wd"), sym("i64"), [sym("val->i64"), sym("dstv")]]],
@@ -8003,6 +8168,11 @@ def xa_air_rt_pal_ffi_routines():
             [sym("val")],
             [sym("attrs"), sym("noguard")],
             [
+                sym("if"),
+                [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
+                [sym("tailcall"), "rt_ffi_sb_cap_val"]
+            ],
+            [
                 sym("let*"),
                 [
                     [sym("p"), sym("i64"), [sym("call"), "rt_ffi_val_to_u64", sym("pv")]],
@@ -8076,6 +8246,11 @@ def xa_air_rt_pal_ffi_routines():
             [sym("val")],
             [sym("attrs"), sym("noguard")],
             [
+                sym("if"),
+                [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
+                [sym("tailcall"), "rt_ffi_sb_cap_val"]
+            ],
+            [
                 sym("let*"),
                 [
                     [sym("p"), sym("i64"), [sym("call"), "rt_ffi_val_to_u64", sym("pv")]],
@@ -8103,11 +8278,6 @@ def xa_air_rt_pal_ffi_routines():
                     sym("if"),
                     [sym(">"), sym("n"), 0],
                     [sym("call"), "rt_ffi_ptr_add_raw", sym("p"), [sym("shl"), sym("n"), 3]]
-                ],
-                [
-                    sym("if"),
-                    [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
-                    [sym("call-void"), "rt_w1d_sb_charge", [sym("+"), [sym("shr"), sym("n"), 6], 1]]
                 ],
                 [
                     sym("let*"),
@@ -8139,6 +8309,11 @@ def xa_air_rt_pal_ffi_routines():
             sym("->"),
             [sym("val")],
             [sym("attrs"), sym("noguard")],
+            [
+                sym("if"),
+                [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
+                [sym("tailcall"), "rt_ffi_sb_cap_val"]
+            ],
             [
                 sym("let*"),
                 [
@@ -8213,6 +8388,11 @@ def xa_air_rt_pal_ffi_routines():
             [sym("val")],
             [sym("attrs"), sym("noguard")],
             [
+                sym("if"),
+                [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
+                [sym("tailcall"), "rt_ffi_sb_cap_val"]
+            ],
+            [
                 sym("let"),
                 [[sym("n"), sym("i64"), [sym("call"), "rt_ffi_val_to_i64", sym("nv")]]],
                 [
@@ -8246,6 +8426,11 @@ def xa_air_rt_pal_ffi_routines():
             sym("->"),
             [sym("val")],
             [sym("attrs"), sym("noguard")],
+            [
+                sym("if"),
+                [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
+                [sym("tailcall"), "rt_ffi_sb_cap_val"]
+            ],
             [
                 sym("let*"),
                 [
@@ -8286,7 +8471,11 @@ def xa_air_rt_pal_ffi_routines():
             sym("->"),
             [sym("val")],
             [sym("attrs"), sym("noguard")],
-            [sym("call-void"), "rt_w1s_chk_cap", 513],
+            [
+                sym("if"),
+                [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
+                [sym("tailcall"), "rt_ffi_sb_cap_val"]
+            ],
             [
                 sym("let*"),
                 [
@@ -8338,7 +8527,11 @@ def xa_air_rt_pal_ffi_routines():
             sym("->"),
             [sym("val")],
             [sym("attrs"), sym("noguard")],
-            [sym("call-void"), "rt_w1s_chk_cap", 513],
+            [
+                sym("if"),
+                [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
+                [sym("tailcall"), "rt_ffi_sb_cap_val"]
+            ],
             [
                 sym("let*"),
                 [
@@ -8418,7 +8611,11 @@ def xa_air_rt_pal_ffi_routines():
             sym("->"),
             [sym("val")],
             [sym("attrs"), sym("noguard")],
-            [sym("call-void"), "rt_w1s_chk_cap", 513],
+            [
+                sym("if"),
+                [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
+                [sym("tailcall"), "rt_ffi_sb_cap_val"]
+            ],
             [
                 sym("let*"),
                 [
@@ -9891,6 +10088,19 @@ def xa_air_rt_pal_lib_routines():
                     ],
                     [sym("ret")]
                 ],
+                [
+                    sym("android"),
+                    [
+                        sym("if"),
+                        [
+                            sym("!="),
+                            [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_stopping"]], 0],
+                            0
+                        ],
+                        [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_lib_stopping_msg"]]
+                    ],
+                    [sym("ret")]
+                ],
                 [sym("portable"), [sym("ret")]]
             ]
         ],
@@ -9906,6 +10116,51 @@ def xa_air_rt_pal_lib_routines():
                 [sym("static"), [sym("ret")]],
                 [
                     sym("linux"),
+                    [
+                        sym("let"),
+                        [
+                            [sym("alp"), sym("i64"), [sym("sym-addr"), "rt_actor_lock"]],
+                            [sym("bkts"), sym("i64"), [sym("sym-addr"), "rt_actor_buckets"]],
+                            [sym("b"), sym("i64"), 0]
+                        ],
+                        [
+                            sym("while"),
+                            [sym("!="), [sym("xchg"), sym("i64"), [sym("i64->ptr"), sym("alp")], 0, 1], 0],
+                            [sym("spin-hint")]
+                        ],
+                        [
+                            sym("while"),
+                            [sym("<"), sym("b"), 1024],
+                            [
+                                sym("let"),
+                                [
+                                    [
+                                        sym("cur"),
+                                        sym("i64"),
+                                        [
+                                            sym("load-acq"),
+                                            sym("i64"),
+                                            [sym("i64->ptr"), [sym("+"), sym("bkts"), [sym("shl"), sym("b"), 3]]],
+                                            0
+                                        ]
+                                    ]
+                                ],
+                                [
+                                    sym("while"),
+                                    [sym("!="), sym("cur"), 0],
+                                    [sym("xadd"), sym("i64"), [sym("i64->ptr"), sym("cur")], 32, 2],
+                                    [sym("sys-void"), sym("futex"), [sym("+"), sym("cur"), 32], 129, 2147483647, 0, 0, 0],
+                                    [sym("set!"), sym("cur"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("cur")], 8]]
+                                ]
+                            ],
+                            [sym("set!"), sym("b"), [sym("+"), sym("b"), 1]]
+                        ],
+                        [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("alp")], 0, 0]
+                    ],
+                    [sym("ret")]
+                ],
+                [
+                    sym("android"),
                     [
                         sym("let"),
                         [
@@ -10009,6 +10264,61 @@ def xa_air_rt_pal_lib_routines():
                 [sym("static"), [sym("ret")]],
                 [
                     sym("linux"),
+                    [
+                        sym("let"),
+                        [
+                            [sym("slots"), sym("i64"), [sym("sym-addr"), "rt_hs_slots"]],
+                            [sym("e_bit"), sym("i64"), [sym("shl"), 1, 40]],
+                            [sym("i"), sym("i64"), 0]
+                        ],
+                        [
+                            sym("while"),
+                            [sym("<"), sym("i"), 32],
+                            [
+                                sym("let*"),
+                                [
+                                    [sym("sp"), sym("i64"), [sym("+"), sym("slots"), [sym("shl"), sym("i"), 3]]],
+                                    [sym("cur"), sym("i64"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("sp")], 0]]
+                                ],
+                                [
+                                    sym("if"),
+                                    [sym("and"), [sym("!="), sym("cur"), 0], [sym("u<"), sym("cur"), sym("e_bit")]],
+                                    [
+                                        sym("let-mv"),
+                                        [[sym("old"), sym("i64")], [sym("ok"), sym("b1")]],
+                                        [
+                                            sym("cas"),
+                                            sym("i64"),
+                                            [sym("i64->ptr"), sym("sp")],
+                                            0,
+                                            sym("cur"),
+                                            [sym("or"), sym("cur"), sym("e_bit")]
+                                        ],
+                                        [
+                                            sym("if"),
+                                            sym("ok"),
+                                            [
+                                                sym("progn"),
+                                                [sym("sys-void"), sym("shutdown"), [sym("-"), sym("cur"), 1], 2],
+                                                [
+                                                    sym("store-rel"),
+                                                    sym("i64"),
+                                                    [sym("i64->ptr"), sym("sp")],
+                                                    0,
+                                                    [sym("or"), sym("cur"), [sym("shl"), 1, 41]]
+                                                ]
+                                            ]
+                                        ]
+                                    ]
+                                ]
+                            ],
+                            [sym("set!"), sym("i"), [sym("+"), sym("i"), 1]]
+                        ]
+                    ],
+                    [sym("ret")]
+                ],
+                [
+                    sym("android"),
                     [
                         sym("let"),
                         [
@@ -10172,6 +10482,55 @@ def xa_air_rt_pal_lib_routines():
                 ],
                 [
                     sym("apple"),
+                    [
+                        sym("let"),
+                        [
+                            [sym("lk"), sym("ptr"), [sym("i64->ptr"), [sym("sym-addr"), "rt_dead_thr_lock"]]],
+                            [sym("hd"), sym("ptr"), [sym("i64->ptr"), [sym("sym-addr"), "rt_dead_thr_head"]]]
+                        ],
+                        [sym("while"), [sym("!="), [sym("xchg"), sym("i64"), sym("lk"), 0, 1], 0], [sym("spin-hint")]],
+                        [
+                            sym("let"),
+                            [[sym("cur"), sym("i64"), [sym("load"), sym("i64"), sym("hd"), 0]]],
+                            [sym("store"), sym("i64"), sym("hd"), 0, 0],
+                            [sym("store-rel"), sym("i64"), sym("lk"), 0, 0],
+                            [
+                                sym("while"),
+                                [sym("!="), sym("cur"), 0],
+                                [
+                                    sym("let"),
+                                    [
+                                        [sym("nxt"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 32]],
+                                        [sym("sb"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 0]],
+                                        [sym("ssz"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 8]],
+                                        [sym("tc"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 16]],
+                                        [sym("h"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 24]]
+                                    ],
+                                    [sym("call-void"), "rt_pal_thread_join", sym("h")],
+                                    [
+                                        sym("if"),
+                                        [sym("and"), [sym(">="), sym("h"), 0], [sym("!="), sym("tc"), 0]],
+                                        [
+                                            sym("while"),
+                                            [sym("=="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 192]], 0], 0],
+                                            [sym("call-void"), "rt_pal_sched_yield_raw"]
+                                        ]
+                                    ],
+                                    [sym("if"), [sym("!="), sym("tc"), 0], [sym("call-void"), "rt_lib_tc_free", sym("tc")]],
+                                    [
+                                        sym("if"),
+                                        [sym("and"), [sym("!="), sym("sb"), 0], [sym(">"), sym("ssz"), 0]],
+                                        [sym("call-void"), "rt_pal_munmap_raw", sym("sb"), sym("ssz")]
+                                    ],
+                                    [sym("set!"), sym("cur"), sym("nxt")]
+                                ]
+                            ]
+                        ]
+                    ],
+                    [sym("ret")]
+                ],
+                [
+                    sym("android"),
                     [
                         sym("let"),
                         [
@@ -10684,6 +11043,73 @@ def xa_air_rt_pal_lib_routines():
                 [
                     sym("android"),
                     [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_stopping"]], 0, 1],
+                    [sym("call-void"), "rt_lib_wake_actors"],
+                    [
+                        sym("let"),
+                        [
+                            [
+                                sym("lfd"),
+                                sym("i64"),
+                                [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_listen_fd"]], 0]
+                            ]
+                        ],
+                        [sym("if"), [sym(">="), sym("lfd"), 0], [sym("sys-void"), sym("shutdown"), sym("lfd"), 2]]
+                    ],
+                    [sym("call-void"), "rt_lib_evict_handshakes"],
+                    [
+                        sym("let"),
+                        [[sym("waited"), sym("i64"), 0], [sym("ts"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 16]]]],
+                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ts")], 0, 0],
+                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ts")], 8, 1000000],
+                        [
+                            sym("while"),
+                            [
+                                sym("!="),
+                                [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_thr_live"]], 0],
+                                0
+                            ],
+                            [
+                                sym("if"),
+                                [sym(">="), sym("waited"), 5000],
+                                [
+                                    sym("progn"),
+                                    [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_stopping"]], 0, 0],
+                                    [sym("ret"), -1]
+                                ]
+                            ],
+                            [
+                                sym("if"),
+                                [sym("=="), [sym("and"), sym("waited"), 63], 0],
+                                [
+                                    sym("progn"),
+                                    [sym("call-void"), "rt_lib_wake_actors"],
+                                    [sym("call-void"), "rt_lib_evict_handshakes"]
+                                ]
+                            ],
+                            [sym("sys-void"), sym("nanosleep"), sym("ts"), 0],
+                            [sym("set!"), sym("waited"), [sym("+"), sym("waited"), 1]]
+                        ]
+                    ],
+                    [sym("call-void"), "rt_lib_reap_all"],
+                    [
+                        sym("let"),
+                        [
+                            [
+                                sym("lfd2"),
+                                sym("i64"),
+                                [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_listen_fd"]], 0]
+                            ]
+                        ],
+                        [
+                            sym("if"),
+                            [sym(">="), sym("lfd2"), 0],
+                            [
+                                sym("progn"),
+                                [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_listen_fd"]], 0, -1],
+                                [sym("sys-void"), sym("close"), sym("lfd2")]
+                            ]
+                        ]
+                    ],
                     [sym("call-void"), "rt_lib_stop_pool"],
                     [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_stopping"]], 0, 0],
                     [sym("ret"), 0]

@@ -795,7 +795,7 @@ def xat_first_err(errs):
     else:
         return head(errs)
 
-# Return the canonical 44-module concatenation order for assembling `src/xa_compiler_all.aln`.
+# Return the canonical 48-module concatenation order for assembling `src/xa_compiler_all.aln`.
 def xat_compiler_modules():
     return [
         "xa_ir_asm",
@@ -829,7 +829,11 @@ def xat_compiler_modules():
         "xa_be_x64",
         "xa_be_a64",
         "xa_be_wasm",
-        "xa_comp_analysis",
+        "xa_comp_mac",
+        "xa_comp_traits",
+        "xa_comp_types",
+        "xa_comp_o2",
+        "xa_comp_caps",
         "xa_comp_mod",
         "xa_acr_driver",
         "xa_acr_x64_switch",
@@ -2375,7 +2379,7 @@ def xat_scan_file_defuns(txt, fname, sib_map):
     n = al_len(txt)
     return xat_scan_def_lines(txt, 0, n, fname, xat_scan_def_at(txt, 0, n, fname, sib_map))
 
-# Scan every `tools/*.aln` file into a map of tool defun names to detect collisions with `src/`.
+# Scan every `tools/*.aln` and `tools/render/*.aln` file into a map of tool defun names to detect collisions with `src/`.
 # !caps: !fs-ro
 def xat_scan_siblings_loop(parent_dir, files, sib_map, fcnt):
     if (files is None):
@@ -2807,7 +2811,7 @@ def xat_phase0_t9c_selfcheck():
     else:
         return None
 
-# Phase 0: verify 29-module assembly, embedded-stdlib parity, static/tail-rec/namespace audits, objdump self-check, and 0 src/tools collisions.
+# Phase 0: verify 48-module assembly, embedded-stdlib parity, static/tail-rec/namespace audits, objdump self-check, and 0 src/tools collisions (tools/render included).
 # !caps: (!io !fs-ro !exec)
 def xat_run_phase0(cfg):
     t0 = sys_time_ns()
@@ -2818,7 +2822,7 @@ def xat_run_phase0(cfg):
     assembled = xat_read_mods_loop(dir, xat_compiler_modules(), None)
     existing = (read_file(all_path) if al_truthy(xat_stat_exists(all_path)) else "")
     if ((not al_equal(existing, "")) and (not al_equal(assembled, existing))):
-        return ("Phase 0: 29-module concat != xa_compiler_all.aln (" + str(al_len(assembled)) + " vs " + str(al_len(existing)) + ")")
+        return ("Phase 0: 48-module concat != xa_compiler_all.aln (" + str(al_len(assembled)) + " vs " + str(al_len(existing)) + ")")
     else:
         raw_forms = xa_std_parse_lisp(assembled)
         has_mac = xat_forms_has_defmacro(raw_forms)
@@ -2871,7 +2875,10 @@ def xat_run_phase0(cfg):
                 else:
                     tools_dir = (xat_path_join(parent_dir, "tools") if al_truthy(xat_contains(dir, "/")) else "tools")
                     entries = sys_readdir(tools_dir)
-                    sib_map, fcnt = xat_scan_siblings_loop(tools_dir, entries, {}, 0)
+                    render_dir = xat_path_join(tools_dir, "render")
+                    render_entries = sys_readdir(render_dir)
+                    sib_map0, fcnt0 = xat_scan_siblings_loop(tools_dir, entries, {}, 0)
+                    sib_map, fcnt = xat_scan_siblings_loop(render_dir, render_entries, sib_map0, fcnt0)
                     dups = xat_find_collisions_loop(names, sib_map, None)
                     w12_sc = xat_phase0_wave12_selfcheck()
                     t7_sc = xat_phase0_t7_selfcheck()
@@ -2919,7 +2926,7 @@ def xat_run_phase0(cfg):
                     elif (fcnt < 8):
                         return ("Phase 0 tools scan found only " + str(fcnt) + " tools/*.aln files (expected >= 8) in " + tools_dir)
                     else:
-                        print(("  [PASS] Phase 0 (" + str(ms) + " ms): " + str(ndefs) + " defuns (" + str(al_len(assembled)) + " B), " + "44-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across " + str(al_len(sib_map)) + " tool defuns (" + str(fcnt) + " tools/*.aln files)"))
+                        print(("  [PASS] Phase 0 (" + str(ms) + " ms): " + str(ndefs) + " defuns (" + str(al_len(assembled)) + " B), " + "48-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across " + str(al_len(sib_map)) + " tool defuns (" + str(fcnt) + " tools/*.aln + tools/render/*.aln files)"))
                         return None
 
 # Build the serialized IR/data/BSS program exercising x86-64 IR opcodes 0..75 (RIP-rel, SIB, rep-movsq, popcnt, lock atomics, pause).
@@ -16274,7 +16281,7 @@ def xat_p19_run_calls(comp, bp1, bp2, lp, calls):
 # ship embedded in every program (pvec-*), as a program that references each one as a value (and calls pmap directly,
 # since pure-by-default forbids first-class pmap). AOT, --jit-aln and the Tier-1 sandbox (every capability granted)
 # must all accept it: a builtin that is missing from one of them fails this test.
-# Scan `xa_comp_analysis.aln` for every non-internal builtin name in `xa-builtin-info*`.
+# Scan `xa_comp_mac.aln` for every non-internal builtin name in `xa-builtin-info*`.
 def xat_p19_collect_names(txt, pos, lim, acc):
     p = string_find(txt, "(equal name \"", pos)
     if ((p < 0) or (p >= lim)):
@@ -16350,7 +16357,7 @@ def xat_p19_drop_ffi(names, acc):
 # !caps: (!fs !exec)
 def xat_p19_builtin_parity(cfg, cli_bin, comp, td):
     dir = cfg.get("dir")
-    anal = read_file(xat_path_join(dir, "xa_comp_analysis.aln"))
+    anal = read_file(xat_path_join(dir, "xa_comp_mac.aln"))
     emb = read_file(xat_path_join(dir, "xa_stdlib_embed.aln"))
     a = string_find(anal, "(def xa-builtin-info-a", 0)
     z = string_find(anal, "(def xa-builtin-arity-range", 0)

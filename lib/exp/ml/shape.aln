@@ -172,12 +172,13 @@
     (ensures (and (>= result 0) (<= result total) (= (+ start result) end)))
     (- end start))
 
-  ;; Verify that two valid shard intervals [s0, e0) and [s1, e1) are pairwise disjoint.
+  ;; Test disjointness of two half-open shards, including empty shards inside another shard.
   (def shard-disjoint-p ((s0 i64) (e0 i64) (s1 i64) (e1 i64)) -> i64
     (requires (and (>= s0 0) (<= s0 e0) (>= s1 0) (<= s1 e1)))
     (ensures (and (>= result 0) (<= result 1)
-                  (or (= result 0) (or (<= e0 s1) (<= e1 s0)))))
-    (if (or (<= e0 s1) (<= e1 s0)) 1 0))
+                  (or (= result 0) (= s0 e0) (= s1 e1) (<= e0 s1) (<= e1 s0))
+                  (or (= result 1) (and (< s0 e0) (< s1 e1) (> e0 s1) (> e1 s0)))))
+    (if (or (= s0 e0) (= s1 e1) (<= e0 s1) (<= e1 s0)) 1 0))
 
   ;; Verify that adjacent shards [s0, e0) and [s1, e1) are disjoint, contiguous (e0 == s1), and inside [0, total].
   (def shard-contiguous-p ((s0 i64) (e0 i64) (s1 i64) (e1 i64) (total i64)) -> i64
