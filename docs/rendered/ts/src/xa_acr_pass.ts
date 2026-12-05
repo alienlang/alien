@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 129 fns, 0 structs | 9 effectful]
+// [Alien pure view (ts) | 132 fns, 0 structs | 12 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2830,12 +2830,10 @@ function xaAcrStNoStockActorBclos(refs: unknown): unknown {
   }
 }
 
-/**
- * Comprehensive self-test covering unsupported-feature rejections, actor call + h.clo.new rewrites,
- * poll insertion + AIR verify + x64 compile + post-RA CFG verification, and mutant rejections.
- */
+/** Check feature gating, hook rewrites and forbidden runtime references in audit order. */
+// local
 /** @caps (!jit !io !try) */
-export function xaAcrSelftestPass(): unknown {
+function xaAcrStAuditCases(): unknown {
   xaAcrStExpectAuditErr("mmap-file", [[sym("def"), sym("f"), null, [sym("!fs-ro")], [sym("mmap-file"), "/tmp/x"]]]);
   xaAcrStExpectAuditErr("xa-jit-call", [
     [
@@ -3147,27 +3145,31 @@ export function xaAcrSelftestPass(): unknown {
     const fFns = xaAirModFuncs(nth(0n, fR));
     xaAcrStAssertHookCap(fFns, "rt_acr_tcp_sendfile", 3n, cons(0n, 0n));
   }
-  {
-    const sOk = xaAirM4bStage1User([[sym("def"), sym("id"), [sym("x")], sym("x")]], "all", true, null, null);
-    const rBclo = xaTry(
-      (() => {
-        return xaAcrAuditAndRewriteMod(nth(4n, sOk), nth(2n, sOk), ["rt_clo_mmap_file"], true);
-      })
-    );
-    const badLmod = xaAirMkMod(
-      "m",
-      [["d0", "sym", "rt_b_mmap_file"]],
-      xaAirModFuncs(nth(4n, sOk)),
-      xaAirModAttrs(nth(4n, sOk))
-    );
-    const rData = xaTry(
-      (() => {
-        return xaAcrAuditAndRewriteMod(badLmod, nth(2n, sOk), null, true);
-      })
-    );
-    xaAcrStAssert(al_eq(al_at(rBclo, 0n), sym("err")), "bclo-refs0 rt_clo_mmap_file not rejected");
-    xaAcrStAssert(al_eq(al_at(rData, 0n), sym("err")), "lmod-data rt_b_mmap_file not rejected");
-  }
+  const sOk = xaAirM4bStage1User([[sym("def"), sym("id"), [sym("x")], sym("x")]], "all", true, null, null);
+  const rBclo = xaTry(
+    (() => {
+      return xaAcrAuditAndRewriteMod(nth(4n, sOk), nth(2n, sOk), ["rt_clo_mmap_file"], true);
+    })
+  );
+  const badLmod = xaAirMkMod(
+    "m",
+    [["d0", "sym", "rt_b_mmap_file"]],
+    xaAirModFuncs(nth(4n, sOk)),
+    xaAirModAttrs(nth(4n, sOk))
+  );
+  const rData = xaTry(
+    (() => {
+      return xaAcrAuditAndRewriteMod(badLmod, nth(2n, sOk), null, true);
+    })
+  );
+  xaAcrStAssert(al_eq(al_at(rBclo, 0n), sym("err")), "bclo-refs0 rt_clo_mmap_file not rejected");
+  return xaAcrStAssert(al_eq(al_at(rData, 0n), sym("err")), "lmod-data rt_b_mmap_file not rejected");
+}
+
+/** Exercise rewriting, poll insertion and compilation at both optimization levels; retain O1 stats. */
+// local
+/** @caps (!jit !io !try) */
+function xaAcrStRewriteProgram(): unknown {
   const forms = [
     [
       sym("def"),
@@ -3449,6 +3451,13 @@ export function xaAcrSelftestPass(): unknown {
   const dtCv = xaAcrStCompileAndVerify(xaAirModFuncs(nth(0n, dtPre)), xaAcrStAddAcrBclos(nth(1n, dtS1)), nth(3n, dtS1), nth(2n, dtS1), true, 0n, 0n);
   xaAcrStAssert(al_bool((head(cvO2) > 0n)), "-O2 compile-and-verify returned 0 funcs");
   xaAcrStAssert(al_bool((head(dtCv) > 0n)), "-O2 dead-trampoline program returned 0 funcs");
+  return cons(cv, stats);
+}
+
+/** Check cycle-header safety, exact path lengths and post-RA CFG acceptance and rejection. */
+// local
+/** @caps !try */
+function xaAcrStCfgCases(): unknown {
   {
     const ptrFn = xaAirOptRebuildFn(
       xaAirMkFn("ptr_hdr_bad", [["p", "ptr", null]], ["val"], 0n, 0n, null, null, null, null, null),
@@ -3574,43 +3583,51 @@ export function xaAcrSelftestPass(): unknown {
     xaAcrStAssert(al_eq(head(deadR), true), "dead -O2 trampoline label wrongly treated as an entry root");
     xaAcrStAssert(al_eq(head(immR), true), "numeric immediate wrongly treated as a label reference");
   }
-  {
-    const jtIr = [
-      [0n, "xfn_jt"],
-      [9n, "rt_acr_poll"],
-      [10n, 0n, 0n],
-      [5n, "e", "xjta_b_1"],
-      [0n, ".Ldisp"],
-      [15n, 11n, "xjtbl_7"],
-      [44n, 11n, 11n, 0n],
-      [60n, 11n],
-      [0n, "xjta_b_2"],
-      [21n],
-      [4n, 0n, 1n],
-      [21n],
-      [0n, "xjta_b_1"],
-      [7n, ".Ldisp"]
-    ];
-    const jtOkIr = [
-      [0n, "xfn_jt_ok"],
-      [9n, "rt_acr_poll"],
-      [15n, 11n, "xjtbl_8"],
-      [44n, 11n, 11n, 0n],
-      [60n, 11n],
-      [0n, "xjta_b_3"],
-      [21n],
-      [4n, 0n, 1n],
-      [21n],
-      [0n, "xjta_b_4"],
-      [4n, 0n, 2n],
-      [21n]
-    ];
-    const jtOk = xaAcrVerifyPostRaCfgOpts("jt_ok", jtOkIr, xaSbPut("xjtbl_8", ["xjta_b_3", "xjta_b_4"], new Map()));
-    xaAcrStExpectCfgErrJt("jtbl-exact-target-poll-free-cycle", "jt_cycle", jtIr, xaSbPut("xjtbl_7", ["xjta_b_2", "xjta_b_1"], new Map()));
-    xaAcrStExpectCfgErrJt("jtbl-nonlocal-target", "jt_ext", jtOkIr, xaSbPut("xjtbl_8", ["xjta_b_3", "xfn_other"], new Map()));
-    xaAcrStExpectCfgErrJt("jtbl-missing-table", "jt_missing", jtOkIr, xaSbPut("xjtbl_9", ["xjta_b_3"], new Map()));
-    xaAcrStAssert(al_eq(head(jtOk), true), "exact jump-table wiring rejected a valid dispatch");
-  }
+  const jtIr = [
+    [0n, "xfn_jt"],
+    [9n, "rt_acr_poll"],
+    [10n, 0n, 0n],
+    [5n, "e", "xjta_b_1"],
+    [0n, ".Ldisp"],
+    [15n, 11n, "xjtbl_7"],
+    [44n, 11n, 11n, 0n],
+    [60n, 11n],
+    [0n, "xjta_b_2"],
+    [21n],
+    [4n, 0n, 1n],
+    [21n],
+    [0n, "xjta_b_1"],
+    [7n, ".Ldisp"]
+  ];
+  const jtOkIr = [
+    [0n, "xfn_jt_ok"],
+    [9n, "rt_acr_poll"],
+    [15n, 11n, "xjtbl_8"],
+    [44n, 11n, 11n, 0n],
+    [60n, 11n],
+    [0n, "xjta_b_3"],
+    [21n],
+    [4n, 0n, 1n],
+    [21n],
+    [0n, "xjta_b_4"],
+    [4n, 0n, 2n],
+    [21n]
+  ];
+  const jtOk = xaAcrVerifyPostRaCfgOpts("jt_ok", jtOkIr, xaSbPut("xjtbl_8", ["xjta_b_3", "xjta_b_4"], new Map()));
+  xaAcrStExpectCfgErrJt("jtbl-exact-target-poll-free-cycle", "jt_cycle", jtIr, xaSbPut("xjtbl_7", ["xjta_b_2", "xjta_b_1"], new Map()));
+  xaAcrStExpectCfgErrJt("jtbl-nonlocal-target", "jt_ext", jtOkIr, xaSbPut("xjtbl_8", ["xjta_b_3", "xfn_other"], new Map()));
+  xaAcrStExpectCfgErrJt("jtbl-missing-table", "jt_missing", jtOkIr, xaSbPut("xjtbl_9", ["xjta_b_3"], new Map()));
+  return xaAcrStAssert(al_eq(head(jtOk), true), "exact jump-table wiring rejected a valid dispatch");
+}
+
+/** Check audit, actor rewrites, polls and post-RA CFG safety in pipeline order. */
+/** @caps (!jit !io !try) */
+export function xaAcrSelftestPass(): unknown {
+  xaAcrStAuditCases();
+  const r = xaAcrStRewriteProgram();
+  const cv = head(r);
+  const stats = tail(r);
+  xaAcrStCfgCases();
   xaAcrStFrontFastPath();
   return ("acr-pass-selftest ok: funcs=" + al_str(head(cv)) + " rewrites=" + al_str(nth(1n, stats)) + " polls=" + al_str(nth(2n, stats)) + " max_nonpoll=" + al_str(tail(cv)));
 }

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 58 fns, 0 structs | 8 effectful]
+// [Alien pure view (ts) | 62 fns, 0 structs | 10 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1454,13 +1454,9 @@ function xaAcrA64IrBadAndroidP(ir: unknown, nums: unknown, prev: unknown): unkno
   }
 }
 
-/**
- * Verify AArch64 ACR manifest, ASM IR legality, "aarch64", "aarch64-apple-darwin" and "aarch64-linux-android" Alien-S
- * live-lowering + AIR verification (Android: zero TPIDR_EL0 writes, zero clone / io_uring / epoll_pwait2 svc), and
- * positive/negative post-RA AArch64 preemption CFG checks.
- */
-/** @caps (!jit !io !try) */
-export function xaAcrSelftestA64(): unknown {
+/** Check that Android uses permitted instructions and passes manifest and AIR verification. */
+// local
+function xaAcrA64StAndroid(): unknown {
   const andTd = xaTgtLookup("aarch64-linux-android");
   const andAsmIr = xaAcrA64FullAsmIrFor(andTd);
   const _andIr = (
@@ -1481,6 +1477,12 @@ export function xaAcrSelftestA64(): unknown {
         return true;
       })()
   );
+  return _andOk;
+}
+
+/** Check that Darwin uses no svc instructions and passes manifest and AIR verification. */
+// local
+function xaAcrA64StDarwin(): unknown {
   const darwinTd = xaTgtLookup("aarch64-apple-darwin");
   const darwinAsmIr = xaAcrA64FullAsmIrFor(darwinTd);
   const _noSvc = (
@@ -1501,6 +1503,233 @@ export function xaAcrSelftestA64(): unknown {
         return true;
       })()
   );
+  return _dOk;
+}
+
+/** Check that polled CFGs verify and that poll bypasses fail closed. */
+// local
+/** @caps !try */
+function xaAcrA64StCfgCases(): unknown {
+  const posIr = [
+    [sym("lbl"), "f_pos"],
+    [sym("bl"), "rt_acr_poll"],
+    [sym("lbl"), ".Lloop"],
+    [sym("bl"), "rt_acr_poll"],
+    [sym("subs-i"), 0n, 0n, 1n],
+    [sym("bcond"), "gt", ".Lloop"],
+    [sym("ret")]
+  ];
+  const pOk = xaAcrVerifyPostRaCfgA64("f_pos", posIr);
+  const _m1 = xaAcrA64StExpectCfgErr("poll-free-loop", "f_bad_loop", [
+    [sym("lbl"), "f_bad_loop"],
+    [sym("bl"), "rt_acr_poll"],
+    [sym("lbl"), ".Lloop"],
+    [sym("subs-i"), 0n, 0n, 1n],
+    [sym("bcond"), "gt", ".Lloop"],
+    [sym("ret")]
+  ]);
+  const _m2 = xaAcrA64StExpectCfgErr("unpolled-tail", "f_bad_tail", [[sym("lbl"), "f_bad_tail"], [sym("b"), "other_fn"]]);
+  const _m3 = xaAcrA64StExpectCfgErr("shield-bypass-dead-edge-into-pad", "f_shield", [
+    [sym("lbl"), "f_shield"],
+    [sym("adr-lbl"), 0n, 90000002n],
+    [sym("bl"), "rt_acr_poll"],
+    [sym("ret")],
+    [sym("lbl"), 90000001n],
+    [sym("b"), 90000002n],
+    [sym("lbl"), 90000002n],
+    [sym("b"), "other_fn"]
+  ]);
+  const _m4 = xaAcrA64StExpectCfgErr("polled-edge-into-pad", "f_polled_pad", [
+    [sym("lbl"), "f_polled_pad"],
+    [sym("adr-lbl"), 0n, 90000002n],
+    [sym("bl"), "rt_acr_poll"],
+    [sym("b"), 90000002n],
+    [sym("lbl"), 90000002n],
+    [sym("b"), "other_fn"]
+  ]);
+  const dtOk = xaAcrVerifyPostRaCfgA64("f_dead_tramp", [
+    [sym("lbl"), "f_dead_tramp"],
+    [sym("bl"), "rt_acr_poll"],
+    [sym("subs-i"), 0n, 0n, 7n],
+    [sym("bcond"), "ne", 90000040n],
+    [sym("b"), 90000042n],
+    [sym("lbl"), 90000039n],
+    [sym("b"), 90000040n],
+    [sym("lbl"), 90000042n],
+    [sym("b"), "other_fn"],
+    [sym("lbl"), 90000040n],
+    [sym("bl"), "rt_b_map_get_raw"],
+    [sym("b"), 90000042n]
+  ]);
+  const jtOk = xaAcrVerifyPostRaCfgA64Opts("f_jt", [
+    [sym("lbl"), "f_jt"],
+    [sym("bl"), "rt_acr_poll"],
+    [sym("adr-lbl"), 16n, "xjtbl_1"],
+    [sym("ldr-rx"), 16n, 16n, 0n, 1n],
+    [sym("br"), 16n],
+    [sym("lbl"), "xjtb_2"],
+    [sym("b"), "other_fn"],
+    [sym("lbl"), "xjtb_3"],
+    [sym("ret")]
+  ], xaSbPut("xjtbl_1", ["xjtb_2", "xjtb_3"], new Map()));
+  if ((!(pairp(pOk) &&
+    al_truthy(head(pOk)) &&
+    pairp(dtOk) &&
+    al_truthy(head(dtOk)) &&
+    pairp(jtOk) &&
+    al_truthy(head(jtOk))))) {
+    throw new Error("acr-a64-selftest: positive CFG check failed");
+  } else {
+    return true;
+  }
+}
+
+/** Check frame-byte accounting, max-frame patching, and object target acceptance. */
+// local
+/** @caps !try */
+function xaAcrA64StFrameGuard(): unknown {
+  const fgIr = [
+    [sym("lbl"), "xfn_fg"],
+    [sym("ldr-x"), 16n, 28n, 504n],
+    [sym("cmp-sp"), 31n, 16n],
+    [sym("bcond"), "ls", "rt_sb_stack_err"],
+    [sym("stp-pre"), 29n, 30n, 31n, -2n],
+    [sym("mov-rr"), 29n, 31n],
+    [sym("sub-i"), 31n, 31n, 4095n],
+    [sym("sub-i12"), 31n, 31n, 2n],
+    [sym("bl"), "rt_acr_poll"],
+    [sym("ret")]
+  ];
+  const fb = xaAcrA64UserFrameBytes(fgIr, 16n);
+  const expectedFb = (16n + (16n + (4095n + 8192n)));
+  const mf = xaAcrA64MaxFrame(xaAcrA64MaxFrame(0n, fgIr), [[sym("ret")]]);
+  const dn = xaNormInsts(xaAcrRtDataIr());
+  const pd = xaAcrA64PatchMaxFrame(dn, 54321n, null);
+  const miss = xaTry(
+    (() => {
+      return xaAcrA64PatchMaxFrame([[0n, "acr_other"], [46n, 0n]], 1n, null);
+    })
+  );
+  const missNil = xaTry(
+    (() => {
+      return xaAcrA64PatchMaxFrame(null, 1n, null);
+    })
+  );
+  const badQ = xaTry(
+    (() => {
+      return xaAcrA64PatchMaxFrame([[0n, "acr_max_frame"], [0n, "other"]], 1n, null);
+    })
+  );
+  const badExt = xaTry(
+    (() => {
+      return xaAcrA64UserFrameBytes([[sym("sub-ext"), 31n, 31n, 16n]], 16n);
+    })
+  );
+  const badAext = xaTry(
+    (() => {
+      return xaAcrA64UserFrameBytes([[sym("add-ext"), 31n, 31n, 16n]], 16n);
+    })
+  );
+  const badSubr = xaTry(
+    (() => {
+      return xaAcrA64UserFrameBytes([[sym("sub-r"), 31n, 31n, 16n]], 16n);
+    })
+  );
+  const badSubsi = xaTry(
+    (() => {
+      return xaAcrA64UserFrameBytes([[sym("subs-i"), 31n, 31n, 16n]], 16n);
+    })
+  );
+  const badSubsi12 = xaTry(
+    (() => {
+      return xaAcrA64UserFrameBytes([[sym("subs-i12"), 31n, 31n, 1n]], 16n);
+    })
+  );
+  const badFlt = xaTry(
+    (() => {
+      return xaAcrA64UserFrameBytes([[sym("sub-i"), 31n, 31n, 0.5]], 16n);
+    })
+  );
+  const badNeg = xaTry(
+    (() => {
+      return xaAcrA64UserFrameBytes([[sym("sub-i"), 31n, 31n, -16n]], 16n);
+    })
+  );
+  const badOvf = xaTry(
+    (() => {
+      return xaAcrA64UserFrameBytes([[sym("sub-i12"), 31n, 31n, 1n]], 1073741824n);
+    })
+  );
+  const okAnd = xaTry(
+    (() => {
+      return xaAcrA64CheckObjTarget("aarch64-linux-android");
+    })
+  );
+  const okAnd2 = xaTry(
+    (() => {
+      return xaAcrA64CheckObjTarget("arm64-android");
+    })
+  );
+  const badX64 = xaTry(
+    (() => {
+      return xaAcrA64CheckObjTarget("x86-64-linux");
+    })
+  );
+  const badWasm = xaTry(
+    (() => {
+      return xaAcrA64CheckObjTarget("wasm32-wasi");
+    })
+  );
+  if ((!(vecp(okAnd) &&
+    al_eq(al_at(okAnd, 0n), sym("ok")) &&
+    al_truthy(xaTgtAndroidP(al_at(okAnd, 1n)))))) {
+    throw new Error("acr-a64-selftest: aarch64-linux-android rejected by xa-acr-a64-check-obj-target");
+  } else if ((!(vecp(okAnd2) &&
+    al_eq(al_at(okAnd2, 0n), sym("ok")) &&
+    al_truthy(xaTgtAndroidP(al_at(okAnd2, 1n)))))) {
+    throw new Error("acr-a64-selftest: arm64-android alias rejected by xa-acr-a64-check-obj-target");
+  } else if ((vecp(badX64) && al_eq(al_at(badX64, 0n), sym("ok")))) {
+    throw new Error("acr-a64-selftest: x86-64-linux accepted by xa-acr-a64-check-obj-target");
+  } else if ((vecp(badWasm) && al_eq(al_at(badWasm, 0n), sym("ok")))) {
+    throw new Error("acr-a64-selftest: wasm32-wasi accepted by xa-acr-a64-check-obj-target");
+  } else if ((!(al_equal(fb, expectedFb)))) {
+    throw new Error(("acr-a64-selftest: frame bytes " + (al_str(fb) + (" != " + al_str(expectedFb)))));
+  } else if ((!(al_equal(mf, expectedFb)))) {
+    throw new Error(("acr-a64-selftest: max frame " + (al_str(mf) + (" != " + al_str(expectedFb)))));
+  } else if ((!(al_truthy(xaAcrCQuadAfterP(pd, "acr_max_frame", 54321n))))) {
+    throw new Error("acr-a64-selftest: acr_max_frame was not patched");
+  } else if ((vecp(miss) && al_eq(al_at(miss, 0n), sym("ok")))) {
+    throw new Error("acr-a64-selftest: missing acr_max_frame label accepted");
+  } else if ((vecp(missNil) && al_eq(al_at(missNil, 0n), sym("ok")))) {
+    throw new Error("acr-a64-selftest: nil .data accepted");
+  } else if ((vecp(badQ) && al_eq(al_at(badQ, 0n), sym("ok")))) {
+    throw new Error("acr-a64-selftest: non-quad successor accepted");
+  } else if ((vecp(badExt) && al_eq(al_at(badExt, 0n), sym("ok")))) {
+    throw new Error("acr-a64-selftest: dynamic sub-ext sp update accepted");
+  } else if ((vecp(badAext) && al_eq(al_at(badAext, 0n), sym("ok")))) {
+    throw new Error("acr-a64-selftest: dynamic add-ext sp update accepted");
+  } else if ((vecp(badSubr) && al_eq(al_at(badSubr, 0n), sym("ok")))) {
+    throw new Error("acr-a64-selftest: dynamic sub-r sp update accepted");
+  } else if ((vecp(badSubsi) && al_eq(al_at(badSubsi, 0n), sym("ok")))) {
+    throw new Error("acr-a64-selftest: dynamic subs-i sp update accepted");
+  } else if ((vecp(badSubsi12) && al_eq(al_at(badSubsi12, 0n), sym("ok")))) {
+    throw new Error("acr-a64-selftest: dynamic subs-i12 sp update accepted");
+  } else if ((vecp(badFlt) && al_eq(al_at(badFlt, 0n), sym("ok")))) {
+    throw new Error("acr-a64-selftest: fractional f64 immediate accepted");
+  } else if ((vecp(badNeg) && al_eq(al_at(badNeg, 0n), sym("ok")))) {
+    throw new Error("acr-a64-selftest: negative sub-i immediate accepted");
+  } else if ((vecp(badOvf) && al_eq(al_at(badOvf, 0n), sym("ok")))) {
+    throw new Error("acr-a64-selftest: >1GiB frame overflow accepted");
+  } else {
+    return true;
+  }
+}
+
+/** Verify AArch64 ACR manifests and runtime lowering, then check CFG and frame guards. */
+/** @caps (!jit !io !try) */
+export function xaAcrSelftestA64(): unknown {
+  xaAcrA64StAndroid();
+  xaAcrA64StDarwin();
   const a64AsmIr = xaAcrA64FullAsmIr();
   const man = xaAcrA64Manifest(a64AsmIr);
   const vr = xaAcrValidateManifest(man);
@@ -1521,212 +1750,9 @@ export function xaAcrSelftestA64(): unknown {
     if ((nth(0n, ver) === null)) {
       throw new Error(("acr-a64-selftest: AIR verify failed: " + xaBeA64JoinErrs(nth(1n, ver))));
     } else {
-      const posIr = [
-        [sym("lbl"), "f_pos"],
-        [sym("bl"), "rt_acr_poll"],
-        [sym("lbl"), ".Lloop"],
-        [sym("bl"), "rt_acr_poll"],
-        [sym("subs-i"), 0n, 0n, 1n],
-        [sym("bcond"), "gt", ".Lloop"],
-        [sym("ret")]
-      ];
-      const pOk = xaAcrVerifyPostRaCfgA64("f_pos", posIr);
-      const _m1 = xaAcrA64StExpectCfgErr("poll-free-loop", "f_bad_loop", [
-        [sym("lbl"), "f_bad_loop"],
-        [sym("bl"), "rt_acr_poll"],
-        [sym("lbl"), ".Lloop"],
-        [sym("subs-i"), 0n, 0n, 1n],
-        [sym("bcond"), "gt", ".Lloop"],
-        [sym("ret")]
-      ]);
-      const _m2 = xaAcrA64StExpectCfgErr("unpolled-tail", "f_bad_tail", [[sym("lbl"), "f_bad_tail"], [sym("b"), "other_fn"]]);
-      const _m3 = xaAcrA64StExpectCfgErr("shield-bypass-dead-edge-into-pad", "f_shield", [
-        [sym("lbl"), "f_shield"],
-        [sym("adr-lbl"), 0n, 90000002n],
-        [sym("bl"), "rt_acr_poll"],
-        [sym("ret")],
-        [sym("lbl"), 90000001n],
-        [sym("b"), 90000002n],
-        [sym("lbl"), 90000002n],
-        [sym("b"), "other_fn"]
-      ]);
-      const _m4 = xaAcrA64StExpectCfgErr("polled-edge-into-pad", "f_polled_pad", [
-        [sym("lbl"), "f_polled_pad"],
-        [sym("adr-lbl"), 0n, 90000002n],
-        [sym("bl"), "rt_acr_poll"],
-        [sym("b"), 90000002n],
-        [sym("lbl"), 90000002n],
-        [sym("b"), "other_fn"]
-      ]);
-      const dtOk = xaAcrVerifyPostRaCfgA64("f_dead_tramp", [
-        [sym("lbl"), "f_dead_tramp"],
-        [sym("bl"), "rt_acr_poll"],
-        [sym("subs-i"), 0n, 0n, 7n],
-        [sym("bcond"), "ne", 90000040n],
-        [sym("b"), 90000042n],
-        [sym("lbl"), 90000039n],
-        [sym("b"), 90000040n],
-        [sym("lbl"), 90000042n],
-        [sym("b"), "other_fn"],
-        [sym("lbl"), 90000040n],
-        [sym("bl"), "rt_b_map_get_raw"],
-        [sym("b"), 90000042n]
-      ]);
-      const jtOk = xaAcrVerifyPostRaCfgA64Opts("f_jt", [
-        [sym("lbl"), "f_jt"],
-        [sym("bl"), "rt_acr_poll"],
-        [sym("adr-lbl"), 16n, "xjtbl_1"],
-        [sym("ldr-rx"), 16n, 16n, 0n, 1n],
-        [sym("br"), 16n],
-        [sym("lbl"), "xjtb_2"],
-        [sym("b"), "other_fn"],
-        [sym("lbl"), "xjtb_3"],
-        [sym("ret")]
-      ], xaSbPut("xjtbl_1", ["xjtb_2", "xjtb_3"], new Map()));
-      if ((!(pairp(pOk) &&
-        al_truthy(head(pOk)) &&
-        pairp(dtOk) &&
-        al_truthy(head(dtOk)) &&
-        pairp(jtOk) &&
-        al_truthy(head(jtOk))))) {
-        throw new Error("acr-a64-selftest: positive CFG check failed");
-      } else {
-        const fgIr = [
-          [sym("lbl"), "xfn_fg"],
-          [sym("ldr-x"), 16n, 28n, 504n],
-          [sym("cmp-sp"), 31n, 16n],
-          [sym("bcond"), "ls", "rt_sb_stack_err"],
-          [sym("stp-pre"), 29n, 30n, 31n, -2n],
-          [sym("mov-rr"), 29n, 31n],
-          [sym("sub-i"), 31n, 31n, 4095n],
-          [sym("sub-i12"), 31n, 31n, 2n],
-          [sym("bl"), "rt_acr_poll"],
-          [sym("ret")]
-        ];
-        const fb = xaAcrA64UserFrameBytes(fgIr, 16n);
-        const expectedFb = (16n + (16n + (4095n + 8192n)));
-        const mf = xaAcrA64MaxFrame(xaAcrA64MaxFrame(0n, fgIr), [[sym("ret")]]);
-        const dn = xaNormInsts(xaAcrRtDataIr());
-        const pd = xaAcrA64PatchMaxFrame(dn, 54321n, null);
-        const miss = xaTry(
-          (() => {
-            return xaAcrA64PatchMaxFrame([[0n, "acr_other"], [46n, 0n]], 1n, null);
-          })
-        );
-        const missNil = xaTry(
-          (() => {
-            return xaAcrA64PatchMaxFrame(null, 1n, null);
-          })
-        );
-        const badQ = xaTry(
-          (() => {
-            return xaAcrA64PatchMaxFrame([[0n, "acr_max_frame"], [0n, "other"]], 1n, null);
-          })
-        );
-        const badExt = xaTry(
-          (() => {
-            return xaAcrA64UserFrameBytes([[sym("sub-ext"), 31n, 31n, 16n]], 16n);
-          })
-        );
-        const badAext = xaTry(
-          (() => {
-            return xaAcrA64UserFrameBytes([[sym("add-ext"), 31n, 31n, 16n]], 16n);
-          })
-        );
-        const badSubr = xaTry(
-          (() => {
-            return xaAcrA64UserFrameBytes([[sym("sub-r"), 31n, 31n, 16n]], 16n);
-          })
-        );
-        const badSubsi = xaTry(
-          (() => {
-            return xaAcrA64UserFrameBytes([[sym("subs-i"), 31n, 31n, 16n]], 16n);
-          })
-        );
-        const badSubsi12 = xaTry(
-          (() => {
-            return xaAcrA64UserFrameBytes([[sym("subs-i12"), 31n, 31n, 1n]], 16n);
-          })
-        );
-        const badFlt = xaTry(
-          (() => {
-            return xaAcrA64UserFrameBytes([[sym("sub-i"), 31n, 31n, 0.5]], 16n);
-          })
-        );
-        const badNeg = xaTry(
-          (() => {
-            return xaAcrA64UserFrameBytes([[sym("sub-i"), 31n, 31n, -16n]], 16n);
-          })
-        );
-        const badOvf = xaTry(
-          (() => {
-            return xaAcrA64UserFrameBytes([[sym("sub-i12"), 31n, 31n, 1n]], 1073741824n);
-          })
-        );
-        const okAnd = xaTry(
-          (() => {
-            return xaAcrA64CheckObjTarget("aarch64-linux-android");
-          })
-        );
-        const okAnd2 = xaTry(
-          (() => {
-            return xaAcrA64CheckObjTarget("arm64-android");
-          })
-        );
-        const badX64 = xaTry(
-          (() => {
-            return xaAcrA64CheckObjTarget("x86-64-linux");
-          })
-        );
-        const badWasm = xaTry(
-          (() => {
-            return xaAcrA64CheckObjTarget("wasm32-wasi");
-          })
-        );
-        if ((!(vecp(okAnd) &&
-          al_eq(al_at(okAnd, 0n), sym("ok")) &&
-          al_truthy(xaTgtAndroidP(al_at(okAnd, 1n)))))) {
-          throw new Error("acr-a64-selftest: aarch64-linux-android rejected by xa-acr-a64-check-obj-target");
-        } else if ((!(vecp(okAnd2) &&
-          al_eq(al_at(okAnd2, 0n), sym("ok")) &&
-          al_truthy(xaTgtAndroidP(al_at(okAnd2, 1n)))))) {
-          throw new Error("acr-a64-selftest: arm64-android alias rejected by xa-acr-a64-check-obj-target");
-        } else if ((vecp(badX64) && al_eq(al_at(badX64, 0n), sym("ok")))) {
-          throw new Error("acr-a64-selftest: x86-64-linux accepted by xa-acr-a64-check-obj-target");
-        } else if ((vecp(badWasm) && al_eq(al_at(badWasm, 0n), sym("ok")))) {
-          throw new Error("acr-a64-selftest: wasm32-wasi accepted by xa-acr-a64-check-obj-target");
-        } else if ((!(al_equal(fb, expectedFb)))) {
-          throw new Error(("acr-a64-selftest: frame bytes " + (al_str(fb) + (" != " + al_str(expectedFb)))));
-        } else if ((!(al_equal(mf, expectedFb)))) {
-          throw new Error(("acr-a64-selftest: max frame " + (al_str(mf) + (" != " + al_str(expectedFb)))));
-        } else if ((!(al_truthy(xaAcrCQuadAfterP(pd, "acr_max_frame", 54321n))))) {
-          throw new Error("acr-a64-selftest: acr_max_frame was not patched");
-        } else if ((vecp(miss) && al_eq(al_at(miss, 0n), sym("ok")))) {
-          throw new Error("acr-a64-selftest: missing acr_max_frame label accepted");
-        } else if ((vecp(missNil) && al_eq(al_at(missNil, 0n), sym("ok")))) {
-          throw new Error("acr-a64-selftest: nil .data accepted");
-        } else if ((vecp(badQ) && al_eq(al_at(badQ, 0n), sym("ok")))) {
-          throw new Error("acr-a64-selftest: non-quad successor accepted");
-        } else if ((vecp(badExt) && al_eq(al_at(badExt, 0n), sym("ok")))) {
-          throw new Error("acr-a64-selftest: dynamic sub-ext sp update accepted");
-        } else if ((vecp(badAext) && al_eq(al_at(badAext, 0n), sym("ok")))) {
-          throw new Error("acr-a64-selftest: dynamic add-ext sp update accepted");
-        } else if ((vecp(badSubr) && al_eq(al_at(badSubr, 0n), sym("ok")))) {
-          throw new Error("acr-a64-selftest: dynamic sub-r sp update accepted");
-        } else if ((vecp(badSubsi) && al_eq(al_at(badSubsi, 0n), sym("ok")))) {
-          throw new Error("acr-a64-selftest: dynamic subs-i sp update accepted");
-        } else if ((vecp(badSubsi12) && al_eq(al_at(badSubsi12, 0n), sym("ok")))) {
-          throw new Error("acr-a64-selftest: dynamic subs-i12 sp update accepted");
-        } else if ((vecp(badFlt) && al_eq(al_at(badFlt, 0n), sym("ok")))) {
-          throw new Error("acr-a64-selftest: fractional f64 immediate accepted");
-        } else if ((vecp(badNeg) && al_eq(al_at(badNeg, 0n), sym("ok")))) {
-          throw new Error("acr-a64-selftest: negative sub-i immediate accepted");
-        } else if ((vecp(badOvf) && al_eq(al_at(badOvf, 0n), sym("ok")))) {
-          throw new Error("acr-a64-selftest: >1GiB frame overflow accepted");
-        } else {
-          return ("acr-a64-selftest ok (" + al_str(xaListLen(optFns)) + " aarch64 routines, " + al_str(xaListLen(xaAcrManAsmRoots(man))) + " asm roots, CFG + frame-guard verified)");
-        }
-      }
+      const _cfg = xaAcrA64StCfgCases();
+      const _frame = xaAcrA64StFrameGuard();
+      return ("acr-a64-selftest ok (" + al_str(xaListLen(optFns)) + " aarch64 routines, " + al_str(xaListLen(xaAcrManAsmRoots(man))) + " asm roots, CFG + frame-guard verified)");
     }
   }
 }

@@ -8840,6 +8840,18 @@ function xaOpRequiredCap(hname0) {
           al_equal(nm, "ffi-f64-dot-ptr") ||
           al_equal(nm, "ffi-f64-dot-norm-ptr"))) {
           return "ffi";
+        } else if ((al_equal(nm, "fd-pread") || al_equal(nm, "fd-pread-u8") || al_equal(nm, "fd-size"))) {
+          return "fs-ro";
+        } else if ((al_equal(nm, "fd-open") ||
+          al_equal(nm, "fd-close") ||
+          al_equal(nm, "fd-pwrite") ||
+          al_equal(nm, "fd-write-append") ||
+          al_equal(nm, "fd-pwrite-u8") ||
+          al_equal(nm, "fd-fdatasync") ||
+          al_equal(nm, "fd-ftruncate") ||
+          al_equal(nm, "fd-fsync-dir") ||
+          al_equal(nm, "fd-flock"))) {
+          return "fs-rw";
         } else {
           return null;
         }

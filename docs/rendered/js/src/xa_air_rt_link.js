@@ -159,6 +159,7 @@ function xaAirRtFullDataFormsPal(pal) {
       xaAirRtW1nData(),
       xaAirRtW1dData(),
       xaAirRtW1sData(),
+      xaAirRtW1fData(),
       xaAirRtW2sData(),
       xaAirRtW2pData(),
       pal
@@ -175,6 +176,7 @@ function xaAirRtFullMergedForms() {
     xaAirRtW1nRoutines(),
     xaAirRtW1dRoutines(),
     xaAirRtW1sRoutines(),
+    xaAirRtW1fRoutines(),
     xaAirRtW2sRoutines(),
     xaAirRtW2pRoutines(),
     xaAirRtPalRoutines()
@@ -207,6 +209,7 @@ function xaAirRtFullMergedFormsFor(target) {
       xaAirRtW1nData(),
       xaAirRtW1dData(),
       xaAirRtW1sData(),
+      xaAirRtW1fData(),
       xaAirRtW2sData(),
       xaAirRtW2pData(),
       xaAirRtPalData(),
@@ -217,6 +220,7 @@ function xaAirRtFullMergedFormsFor(target) {
       xaAirRtW1nRoutines(),
       xaAirRtW1dRoutines(),
       xaAirRtW1sRoutines(),
+      xaAirRtW1fRoutines(),
       xaAirRtW2sRoutines(),
       xaAirRtW2pRoutines(),
       xaAirRtPalRoutines(),
@@ -563,7 +567,21 @@ function xaAirRtBcloTable() {
     ["sys_fd_read_bytes", 2n],
     ["sys_fd_write_bytes", 4n]
   ], m1);
-  return m2;
+  const m3 = xaAirRtBcloAddSpecs([
+    ["fd_open", 3n],
+    ["fd_close", 1n],
+    ["fd_size", 1n],
+    ["fd_pread", 3n],
+    ["fd_pwrite", 3n],
+    ["fd_write_append", 2n],
+    ["fd_pread_u8", 3n],
+    ["fd_pwrite_u8", 5n],
+    ["fd_fdatasync", 1n],
+    ["fd_ftruncate", 2n],
+    ["fd_fsync_dir", 1n],
+    ["fd_flock", 2n]
+  ], m2);
+  return m3;
 }
 
 /** Checks whether a string label is a fresh rt_clo_* entry in tbl (rejecting non-'r' prefixes before hashing). */

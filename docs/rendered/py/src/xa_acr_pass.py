@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 129 fns, 0 structs | 9 effectful]
+# [Alien pure view (python) | 132 fns, 0 structs | 12 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -2478,10 +2478,10 @@ def xa_acr_st_no_stock_actor_bclos(refs):
     else:
         return xa_acr_st_no_stock_actor_bclos(tail(refs))
 
-# Comprehensive self-test covering unsupported-feature rejections, actor call + h.clo.new rewrites,
-# poll insertion + AIR verify + x64 compile + post-RA CFG verification, and mutant rejections.
+# Check feature gating, hook rewrites and forbidden runtime references in audit order.
+# local
 # !caps: (!jit !io !try)
-def xa_acr_selftest_pass():
+def xa_acr_st_audit_cases():
     xa_acr_st_expect_audit_err("mmap-file", [[sym("def"), sym("f"), None, [sym("!fs-ro")], [sym("mmap-file"), "/tmp/x"]]])
     xa_acr_st_expect_audit_err("xa-jit-call", [
         [
@@ -2791,7 +2791,12 @@ def xa_acr_selftest_pass():
     )
     r_data = xa_try((lambda : xa_acr_audit_and_rewrite_mod(bad_lmod, nth(2, s_ok), None, True)))
     xa_acr_st_assert(al_eq(al_at(r_bclo, 0), sym("err")), "bclo-refs0 rt_clo_mmap_file not rejected")
-    xa_acr_st_assert(al_eq(al_at(r_data, 0), sym("err")), "lmod-data rt_b_mmap_file not rejected")
+    return xa_acr_st_assert(al_eq(al_at(r_data, 0), sym("err")), "lmod-data rt_b_mmap_file not rejected")
+
+# Exercise rewriting, poll insertion and compilation at both optimization levels; retain O1 stats.
+# local
+# !caps: (!jit !io !try)
+def xa_acr_st_rewrite_program():
     forms = [
         [
             sym("def"),
@@ -3053,6 +3058,12 @@ def xa_acr_selftest_pass():
     dt_cv = xa_acr_st_compile_and_verify(xa_air_mod_funcs(nth(0, dt_pre)), xa_acr_st_add_acr_bclos(nth(1, dt_s1)), nth(3, dt_s1), nth(2, dt_s1), True, 0, 0)
     xa_acr_st_assert(al_bool((head(cv_o2) > 0)), "-O2 compile-and-verify returned 0 funcs")
     xa_acr_st_assert(al_bool((head(dt_cv) > 0)), "-O2 dead-trampoline program returned 0 funcs")
+    return cons(cv, stats)
+
+# Check cycle-header safety, exact path lengths and post-RA CFG acceptance and rejection.
+# local
+# !caps: !try
+def xa_acr_st_cfg_cases():
     ptr_fn = xa_air_opt_rebuild_fn(
         xa_air_mk_fn("ptr_hdr_bad", [["p", "ptr", None]], ["val"], 0, 0, None, None, None, None, None),
         xa_air_list_to_vec(
@@ -3183,7 +3194,16 @@ def xa_acr_selftest_pass():
     xa_acr_st_expect_cfg_err_jt("jtbl-exact-target-poll-free-cycle", "jt_cycle", jt_ir, xa_sb_put("xjtbl_7", ["xjta_b_2", "xjta_b_1"], {}))
     xa_acr_st_expect_cfg_err_jt("jtbl-nonlocal-target", "jt_ext", jt_ok_ir, xa_sb_put("xjtbl_8", ["xjta_b_3", "xfn_other"], {}))
     xa_acr_st_expect_cfg_err_jt("jtbl-missing-table", "jt_missing", jt_ok_ir, xa_sb_put("xjtbl_9", ["xjta_b_3"], {}))
-    xa_acr_st_assert(al_eq(head(jt_ok), True), "exact jump-table wiring rejected a valid dispatch")
+    return xa_acr_st_assert(al_eq(head(jt_ok), True), "exact jump-table wiring rejected a valid dispatch")
+
+# Check audit, actor rewrites, polls and post-RA CFG safety in pipeline order.
+# !caps: (!jit !io !try)
+def xa_acr_selftest_pass():
+    xa_acr_st_audit_cases()
+    r = xa_acr_st_rewrite_program()
+    cv = head(r)
+    stats = tail(r)
+    xa_acr_st_cfg_cases()
     xa_acr_st_front_fast_path()
     return ("acr-pass-selftest ok: funcs=" + str(head(cv)) + " rewrites=" + str(nth(1, stats)) + " polls=" + str(nth(2, stats)) + " max_nonpoll=" + str(tail(cv)))
 
