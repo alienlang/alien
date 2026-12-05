@@ -41,6 +41,9 @@ _Static_assert(sizeof(RtDLTensor) == 48 && sizeof(RtDLManagedTensor) == 64, "leg
 static pthread_mutex_t g_ffi_mu = PTHREAD_MUTEX_INITIALIZER;
 /* The one live in-process runtime, or NULL. */
 static RtState *g_ffi_live = NULL;
+/* Unique id of the live session (0 when none); never reused, so a stale handle never matches a new session. */
+static uint64_t g_ffi_session_id = 0;
+static uint64_t g_ffi_next_session_id = 0;
 /* Set once SHUTDOWN was processed: the session then only accepts alien_ml_ffi_destroy / alien_ml_ffi_stats. */
 static bool g_ffi_closed = false;
 /* Private copy of the current alien_ml_ffi_rpc request (the caller's bytes are never parsed in place). */
@@ -110,7 +113,8 @@ static void ffi_capture_end(RtState *st) {
     st->shm_resp_cap = 0;
 }
 
-/* Returns true when line is "V1 <id> SHM_*" (a transport verb with no meaning in-process). */
+/* Returns true when line is "V1 <id> SHM_INIT|SHM_ENTER|SHM_DETACH" (transport verbs with no meaning
+ * in-process); any other verb, including unknown SHM_* names, reaches handle_line unchanged. */
 static bool ffi_is_shm_verb(const char *line, uint64_t *req_id) {
     const char *p = line;
     const char *tok[3];
@@ -123,12 +127,26 @@ static bool ffi_is_shm_verb(const char *line, uint64_t *req_id) {
         tlen[i] = (size_t)(p - tok[i]);
     }
     if (tlen[0] != 2 || tok[0][0] != 'V' || tok[0][1] != '1') return false;
-    if (tlen[2] < 4 || memcmp(tok[2], "SHM_", 4) != 0) return false;
+    bool shm = (tlen[2] == 8 && memcmp(tok[2], "SHM_INIT", 8) == 0) ||
+               (tlen[2] == 9 && memcmp(tok[2], "SHM_ENTER", 9) == 0) ||
+               (tlen[2] == 10 && memcmp(tok[2], "SHM_DETACH", 10) == 0);
+    if (!shm) return false;
     char idbuf[32];
     if (tlen[1] == 0 || tlen[1] >= sizeof(idbuf)) return false;
     memcpy(idbuf, tok[1], tlen[1]);
     idbuf[tlen[1]] = '\0';
     return rt_parse_u64(idbuf, req_id);
+}
+
+/* Writes a pre-dispatch error line (framing, size, OOM) as the SHM ring does, setting *out_len, and returns
+ * RT_FFI_E_OVERFLOW instead of RT_FFI_OK when out_cap truncated the line (no final LF). */
+static int32_t ffi_text_reply(RtState *st, char *out, uint32_t cap32, const char *msg, uint64_t *out_len) {
+    uint32_t n = rt_shm_text_err(st, (uint8_t *)out, cap32, msg);
+    *out_len = n;
+    if (n == 0 || out[n - 1] != '\n') {
+        return ffi_fail(RT_FFI_E_OVERFLOW, "ERR_INTERNAL error reply exceeds out_cap");
+    }
+    return RT_FFI_OK;
 }
 
 /* Dispatches one internally formatted request and returns RT_FFI_OK with *payload pointing at the
@@ -218,6 +236,13 @@ RT_FFI_API const char *alien_ml_ffi_last_error(void) {
     return g_ffi_err;
 }
 
+RT_FFI_API uint64_t alien_ml_ffi_session_id(RtFfiState *handle) {
+    pthread_mutex_lock(&g_ffi_mu);
+    uint64_t id = (handle != NULL && (RtState *)handle == g_ffi_live) ? g_ffi_session_id : 0u;
+    pthread_mutex_unlock(&g_ffi_mu);
+    return id;
+}
+
 RT_FFI_API RtFfiState *alien_ml_ffi_create(const char *backend, int32_t threads) {
     g_ffi_err[0] = '\0';
     const char *be = backend ? backend : "auto";
@@ -297,6 +322,7 @@ RT_FFI_API RtFfiState *alien_ml_ffi_create(const char *backend, int32_t threads)
     g_ffi_resp = resp;
     g_ffi_closed = false;
     g_ffi_live = st;
+    g_ffi_session_id = ++g_ffi_next_session_id;
     g_wire_st = st;
     pthread_mutex_unlock(&g_ffi_mu);
     return (RtFfiState *)st;
@@ -310,6 +336,7 @@ RT_FFI_API int32_t alien_ml_ffi_destroy(RtFfiState *handle) {
     rt_cleanup_all(st, -1, -1);
     g_wire_st = NULL;
     g_ffi_live = NULL;
+    g_ffi_session_id = 0;
     g_ffi_closed = false;
     free(st);
     free(g_ffi_line);
@@ -324,17 +351,16 @@ RT_FFI_API int32_t alien_ml_ffi_destroy(RtFfiState *handle) {
 
 RT_FFI_API int32_t alien_ml_ffi_rpc(RtFfiState *handle, const char *cmd, uint64_t cmd_len, char *out, uint64_t out_cap,
                               uint64_t *out_len) {
-    if (out_len) *out_len = 0;
     if ((cmd == NULL && cmd_len > 0) || out == NULL || out_cap == 0 || out_len == NULL) {
         return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG NULL buffer or zero out_cap");
     }
     int32_t rc = ffi_enter(handle, false);
     if (rc != RT_FFI_OK) return rc;
+    *out_len = 0; /* caller memory is touched only once the session is known live */
     RtState *st = (RtState *)handle;
     uint32_t cap32 = out_cap > UINT32_MAX ? UINT32_MAX : (uint32_t)out_cap;
     if (cmd_len > (uint64_t)RT_MAX_LINE_BYTES) {
-        *out_len = rt_shm_text_err(st, (uint8_t *)out, cap32, "ERR 0 0 ERR_PARSE line exceeds max bytes\n");
-        return ffi_leave(RT_FFI_OK);
+        return ffi_leave(ffi_text_reply(st, out, cap32, "ERR 0 0 ERR_PARSE line exceeds max bytes\n", out_len));
     }
     size_t len = (size_t)cmd_len;
     if (len + 1u > g_ffi_line_cap) {
@@ -342,8 +368,7 @@ RT_FFI_API int32_t alien_ml_ffi_rpc(RtFfiState *handle, const char *cmd, uint64_
         while (ncap < len + 1u) ncap *= 2u;
         char *nb = (char *)realloc(g_ffi_line, ncap);
         if (!nb) {
-            *out_len = rt_shm_text_err(st, (uint8_t *)out, cap32, "ERR 0 0 ERR_OOM failed to allocate line buffer\n");
-            return ffi_leave(RT_FFI_OK);
+            return ffi_leave(ffi_text_reply(st, out, cap32, "ERR 0 0 ERR_OOM failed to allocate line buffer\n", out_len));
         }
         g_ffi_line = nb;
         g_ffi_line_cap = ncap;
@@ -362,8 +387,7 @@ RT_FFI_API int32_t alien_ml_ffi_rpc(RtFfiState *handle, const char *cmd, uint64_
         bad = "ERR 0 0 ERR_PARSE embedded LF not allowed\n";
     }
     if (bad != NULL) {
-        *out_len = rt_shm_text_err(st, (uint8_t *)out, cap32, bad);
-        return ffi_leave(RT_FFI_OK);
+        return ffi_leave(ffi_text_reply(st, out, cap32, bad, out_len));
     }
     uint64_t shm_req_id = 0;
     bool shm_verb = ffi_is_shm_verb(line, &shm_req_id);
@@ -442,7 +466,7 @@ static int32_t ffi_upload_locked(RtState *st, int32_t dtype, const void *src, in
                 return ffi_fail(RT_FFI_E_CUDA, "ERR_CUDA cuMemcpyHtoD_v2 failed");
             }
         } else if (!from_f64) {
-            memcpy(s->host_ptr, src, nbytes);
+            memmove(s->host_ptr, src, nbytes); /* src may alias runtime memory (a tensor_ptr view) */
         }
     }
     *out_h = h;
@@ -525,15 +549,15 @@ RT_FFI_API int32_t alien_ml_ffi_write(RtFfiState *handle, uint64_t h, const void
             return ffi_leave(ffi_fail(RT_FFI_E_CUDA, "ERR_CUDA cuMemcpyHtoD_v2 failed"));
         }
     } else {
-        memcpy(s->host_ptr, src, (size_t)nbytes);
+        memmove(s->host_ptr, src, (size_t)nbytes); /* src may be a view of this very tensor */
     }
     return ffi_leave(RT_FFI_OK);
 }
 
 RT_FFI_API int32_t alien_ml_ffi_download(RtFfiState *handle, uint64_t h, void *dst, uint64_t dst_cap, uint64_t *out_nbytes) {
-    if (out_nbytes) *out_nbytes = 0;
     int32_t rc = ffi_enter(handle, false);
     if (rc != RT_FFI_OK) return rc;
+    if (out_nbytes) *out_nbytes = 0;
     RtState *st = (RtState *)handle;
     RtSlot *s = NULL;
     rc = ffi_lookup_for_read(st, h, &s);
@@ -549,9 +573,9 @@ RT_FFI_API int32_t alien_ml_ffi_download(RtFfiState *handle, uint64_t h, void *d
 /* Shared typed f32 readback: copies floats, or widens them to doubles when as_f64. */
 static int32_t ffi_download_f32_impl(RtFfiState *handle, uint64_t h, void *dst, int64_t dst_numel, bool as_f64,
                                      int64_t *out_numel) {
-    if (out_numel) *out_numel = 0;
     int32_t rc = ffi_enter(handle, false);
     if (rc != RT_FFI_OK) return rc;
+    if (out_numel) *out_numel = 0;
     RtState *st = (RtState *)handle;
     RtSlot *s = NULL;
     rc = ffi_lookup_for_read(st, h, &s);
@@ -645,17 +669,23 @@ static void ffi_dl_deleter(RtDLManagedTensor *self) {
 RT_FFI_API int32_t alien_ml_ffi_dlpack_export(RtFfiState *handle, uint64_t h, int32_t ndim, const int64_t *shape,
                                         RtDLManagedTensor **out) {
     if (out == NULL) return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG NULL out");
-    *out = NULL;
-    if (ndim < 0 || ndim > 8 || (shape == NULL && ndim != 1)) {
-        return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG ndim must be 0..8 (NULL shape needs ndim 1)");
+    if (ndim < 0 || ndim > 8 || (shape == NULL && ndim > 1)) {
+        return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG ndim must be 0..8 (NULL shape needs ndim 0 or 1)");
     }
     RtFfiTensorView v;
     int32_t rc = alien_ml_ffi_tensor_view(handle, h, &v);
     if (rc != RT_FFI_OK) return rc;
+    *out = NULL;
     static const RtDLDataType dl_types[] = {
         {2, 32, 1}, {2, 64, 1}, {0, 32, 1}, {1, 32, 1}, {0, 64, 1},
         {1, 64, 1}, {6, 8, 1},  {2, 16, 1}, {4, 16, 1}, {1, 8, 1},
     };
+    _Static_assert(sizeof(dl_types) / sizeof(dl_types[0]) == (size_t)DT_U8 + 1u, "one DLPack type per RtDtype");
+    if (v.dtype < 0 || v.dtype > (int32_t)DT_U8) return ffi_fail(RT_FFI_E_DTYPE, "ERR_BAD_DTYPE unknown dtype");
+    /* Legacy DLManagedTensor has no read-only flag, so a consumer could write through a PROT_READ mapping. */
+    if (v.read_only) {
+        return ffi_fail(RT_FFI_E_UNSUPPORTED, "ERR_INVALID_ARG read-only mappings cannot be exported as DLPack");
+    }
     int64_t prod = 1;
     int64_t dims[8];
     for (int32_t i = 0; i < ndim; ++i) {
@@ -675,7 +705,7 @@ RT_FFI_API int32_t alien_ml_ffi_dlpack_export(RtFfiState *handle, uint64_t h, in
     b->mt.dl_tensor.device.device_id = v.device_id;
     b->mt.dl_tensor.ndim = ndim;
     b->mt.dl_tensor.dtype = dl_types[v.dtype];
-    b->mt.dl_tensor.shape = b->shape;
+    b->mt.dl_tensor.shape = ndim > 0 ? b->shape : NULL;
     b->mt.dl_tensor.strides = NULL;
     b->mt.dl_tensor.byte_offset = 0;
     b->mt.manager_ctx = b;
@@ -738,7 +768,6 @@ static void ffi_put_str(char *buf, size_t *pos, const char *s) {
 RT_FFI_API int32_t alien_ml_ffi_plan_run(RtFfiState *handle, int64_t plan_id, const uint64_t *inputs, int32_t n_in,
                                    const uint64_t *donate, int32_t n_donate, uint64_t *outputs, int32_t out_cap,
                                    int32_t *n_out) {
-    if (n_out) *n_out = 0;
     if (n_in < 0 || n_in > RT_PLAN_MAX_IO || n_donate < 0 || n_donate > RT_PLAN_MAX_IO || out_cap < 0 ||
         (n_in > 0 && inputs == NULL) || (n_donate > 0 && donate == NULL) || (out_cap > 0 && outputs == NULL) ||
         n_out == NULL) {
@@ -747,6 +776,15 @@ RT_FFI_API int32_t alien_ml_ffi_plan_run(RtFfiState *handle, int64_t plan_id, co
     int32_t rc = ffi_enter(handle, false);
     if (rc != RT_FFI_OK) return rc;
     RtState *st = (RtState *)handle;
+    *n_out = 0;
+    /* Refuse a too-small output buffer before running: the run would allocate outputs the caller could
+     * never learn (or free) and would consume donated inputs. */
+    RtCompiledPlan *pl = (plan_id >= INT_MIN && plan_id <= INT_MAX) ? rt_plan_lookup(st, (int)plan_id) : NULL;
+    if (pl != NULL && pl->n_outputs > out_cap) {
+        *n_out = pl->n_outputs;
+        return ffi_leave(ffi_fail(RT_FFI_E_OVERFLOW, "ERR_TOO_LARGE plan has %d outputs, out_cap is %d",
+                                  pl->n_outputs, (int)out_cap));
+    }
     char *req = g_ffi_req;
     size_t pos = 0;
     ffi_put_str(req, &pos, "V1 1 PLAN_RUN");
@@ -841,6 +879,8 @@ RT_FFI_API int32_t alien_ml_ffi_qgemm_step(RtFfiState *handle, const char *mode,
  * every typed helper, protocol and error paths, concurrent callers, and active_handles == 0. */
 
 static int g_st_fail = 0;
+/* Session id of the previous round, to check ids are never reused. */
+static uint64_t g_st_last_sid = 0;
 
 /* Records one failed expectation without stopping, so a run reports every broken check. */
 static void st_check(bool ok, const char *what) {
@@ -935,6 +975,17 @@ static void st_session(int round) {
     st_check(alien_ml_ffi_rpc(st, "V1 10 INFO", 10, out, 8, &n) == RT_FFI_E_OVERFLOW && n <= 8,
              "short out_cap reports overflow");
     st_check(alien_ml_ffi_rpc(st, "V1 10 PING", 10, NULL, 8, &n) == RT_FFI_E_INVAL, "NULL out is rejected");
+    st_check(alien_ml_ffi_rpc(st, "V1 9 PING\r", 10, out, 8, &n) == RT_FFI_E_OVERFLOW && n == 8,
+             "truncated framing error reports overflow, not success");
+    st_check(st_rpc(st, "V1 11 SHM_BOGUS", out, sizeof(out), &n) == RT_FFI_OK && strncmp(out, "ERR 11 ", 7) == 0 &&
+                 strstr(out, "ERR_UNSUPPORTED") == NULL,
+             "unknown SHM_* verbs reach the dispatcher");
+    st_check(st_rpc(st, "V1 12 SHM_DETACH", out, sizeof(out), &n) == RT_FFI_OK &&
+                 strncmp(out, "ERR 12 0 ERR_UNSUPPORTED ", 25) == 0,
+             "SHM_DETACH is refused in-process");
+    uint64_t sid = alien_ml_ffi_session_id(st);
+    st_check(sid != 0 && sid != g_st_last_sid, "session id is live and never reused");
+    g_st_last_sid = sid;
     st_check(st_rpc(st, "garbage", out, sizeof(out), &n) == RT_FFI_OK && strncmp(out, "ERR 0 0 ERR_PARSE", 17) == 0,
              "malformed line answered with ERR_PARSE");
 
@@ -971,10 +1022,39 @@ static void st_session(int round) {
     int64_t bad_shp[2] = {5, 8};
     st_check(alien_ml_ffi_dlpack_export(st, hx, 2, bad_shp, &mt) == RT_FFI_E_INVAL && mt == NULL,
              "DLPack shape mismatch is rejected");
+    st_check(alien_ml_ffi_dlpack_export(st, hx, 2, NULL, &mt) == RT_FFI_E_INVAL, "NULL shape with ndim 2");
+    uint64_t hs1 = 0;
+    st_check(alien_ml_ffi_upload_f32(st, x, 1, &hs1) == RT_FFI_OK &&
+                 alien_ml_ffi_dlpack_export(st, hs1, 0, NULL, &mt) == RT_FFI_OK && mt && mt->dl_tensor.ndim == 0 &&
+                 mt->dl_tensor.shape == NULL,
+             "0-D DLPack scalar export");
+    if (mt) mt->deleter(mt);
+    st_check(alien_ml_ffi_free(st, hs1) == RT_FFI_OK, "free scalar");
+    {
+        const char *tmpdir = getenv("TMPDIR");
+        char pbuf[PATH_MAX];
+        snprintf(pbuf, sizeof(pbuf), "%s/rt_ffi_selftest_XXXXXX", (tmpdir && tmpdir[0] == '/') ? tmpdir : "/tmp");
+        int fd = mkstemp(pbuf);
+        st_check(fd >= 0 && write(fd, x, 64) == 64, "create read-only mapping fixture");
+        if (fd >= 0) close(fd);
+        char mline[PATH_MAX + 64];
+        snprintf(mline, sizeof(mline), "V1 13 TBE_MMAP_OPEN %s f32 16", pbuf);
+        uint64_t hm = st_op(st, mline);
+        RtFfiTensorView mv;
+        st_check(alien_ml_ffi_tensor_view(st, hm, &mv) == RT_FFI_OK && mv.read_only == 1, "mmap view is read-only");
+        st_check(alien_ml_ffi_dlpack_export(st, hm, 1, NULL, &mt) == RT_FFI_E_UNSUPPORTED && mt == NULL,
+                 "read-only mapping is not exported as writable DLPack");
+        st_check(alien_ml_ffi_write(st, hm, x, 64) == RT_FFI_E_UNSUPPORTED, "write into read-only mapping");
+        st_check(alien_ml_ffi_free(st, hm) == RT_FFI_OK, "free mapping");
+        unlink(pbuf);
+    }
     float z[48];
     memset(z, 0, sizeof(z));
     st_check(alien_ml_ffi_write(st, hxd, z, sizeof(z)) == RT_FFI_OK && px[7] == 0.0f, "in-place write");
     st_check(alien_ml_ffi_write(st, hxd, z, 4) == RT_FFI_E_INVAL, "short write is rejected");
+    st_check(alien_ml_ffi_write(st, hx, alien_ml_ffi_tensor_ptr(st, hx, NULL, NULL), sizeof(x)) == RT_FFI_OK &&
+                 alien_ml_ffi_download_f32(st, hx, y, 48, &got) == RT_FFI_OK && memcmp(x, y, sizeof(x)) == 0,
+             "self-aliasing write is a no-op");
     st_check(alien_ml_ffi_upload(st, 42, x, 1, &hx) == RT_FFI_E_DTYPE, "unknown dtype code");
     uint64_t he = 0;
     st_check(alien_ml_ffi_upload(st, RT_FFI_U8, NULL, 0, &he) == RT_FFI_OK, "zero-element upload");
@@ -997,10 +1077,14 @@ static void st_session(int round) {
     st_check(alien_ml_ffi_plan_run(st, (int64_t)pid, ins, 1, NULL, 0, outs, 4, &nout) == RT_FFI_E_RPC &&
                  strstr(alien_ml_ffi_last_error(), "input count") != NULL,
              "plan_run input count mismatch is reported");
-    st_check(alien_ml_ffi_plan_run(st, (int64_t)pid, ins, 2, NULL, 0, outs, 0, &nout) == RT_FFI_E_OVERFLOW,
-             "plan_run output buffer too small");
-    /* The overflowed run still allocated its output (as a lost daemon response would); the caller never
-     * learned the handle, so it stays live until alien_ml_ffi_destroy reclaims it (checked via stats below). */
+    int64_t ah0 = -1;
+    alien_ml_ffi_stats(st, &ah0, NULL, NULL);
+    uint64_t don[1] = {hxd};
+    int64_t ah1 = -1;
+    st_check(alien_ml_ffi_plan_run(st, (int64_t)pid, ins, 2, don, 1, outs, 0, &nout) == RT_FFI_E_OVERFLOW &&
+                 nout == 1 && alien_ml_ffi_stats(st, &ah1, NULL, NULL) == RT_FFI_OK && ah1 == ah0 &&
+                 alien_ml_ffi_tensor_view(st, hxd, &v) == RT_FFI_OK,
+             "too-small plan_run output buffer reports the count without running or consuming donations");
     char line[256];
     snprintf(line, sizeof(line), "V1 21 PLAN_FREE %" PRIu64, pid);
     st_check(st_rpc(st, line, out, sizeof(out), &n) == RT_FFI_OK && strncmp(out, "OK 21", 5) == 0, "PLAN_FREE");
@@ -1078,8 +1162,7 @@ static void st_session(int round) {
 
     int64_t ah = -1, ab = -1, abl = -1;
     st_check(alien_ml_ffi_stats(st, &ah, &ab, &abl) == RT_FFI_OK, "stats");
-    /* The overflowed plan_run left exactly one live output, which destroy must reclaim. */
-    st_check(ah == 1, "only the overflowed plan output is live before destroy");
+    st_check(ah == 0 && ab == 0 && abl == 0, "active_handles == 0 before destroy");
     if (round == 2) {
         st_check(st_rpc(st, "V1 99 SHUTDOWN", out, sizeof(out), &n) == RT_FFI_SHUTDOWN &&
                      strcmp(out, "OK 99 BYE\n") == 0,
@@ -1089,9 +1172,9 @@ static void st_session(int round) {
     }
     st_check(alien_ml_ffi_destroy(st) == RT_FFI_OK, "destroy");
     st_check(alien_ml_ffi_destroy(st) == RT_FFI_E_CLOSED, "double destroy is refused");
+    st_check(alien_ml_ffi_session_id(st) == 0, "destroyed session has id 0");
     st_check(alien_ml_ffi_rpc(st, "V1 1 PING", 9, out, sizeof(out), &n) == RT_FFI_E_CLOSED, "use after destroy");
-    printf("[INFO] round %d: live before destroy: handles=%" PRId64 " bytes=%" PRId64 " blobs=%" PRId64
-           " (the overflow-test plan output, reclaimed by destroy)\n",
+    printf("[INFO] round %d: live before destroy: handles=%" PRId64 " bytes=%" PRId64 " blobs=%" PRId64 "\n",
            round, ah, ab, abl);
 }
 
