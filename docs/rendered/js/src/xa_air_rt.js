@@ -12844,20 +12844,20 @@ function xaAirRtCoreVecIoRoutines() {
       sym("->"),
       [sym("val")],
       [
-        sym("if"),
-        [
-          sym("and"),
-          [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
-          [sym("=="), [sym("and"), [sym("tc-load"), sym("caps-mask")], 1n], 0n]
-        ],
-        [sym("call-void"), "rt_sb_cap_err"]
-      ],
-      [
         sym("let"),
         [
           [sym("av"), sym("i64"), [sym("ptr->i64"), sym("argv")]],
           [sym("last"), sym("val"), [null]],
           [sym("i"), sym("i64"), 0n]
+        ],
+        [
+          sym("if"),
+          [
+            sym("and"),
+            [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+            [sym("=="), [sym("and"), [sym("tc-load"), sym("caps-mask")], 1n], 0n]
+          ],
+          [sym("call-void"), "rt_sb_cap_err"]
         ],
         [
           sym("while"),

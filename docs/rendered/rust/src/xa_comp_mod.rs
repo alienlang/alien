@@ -12967,7 +12967,7 @@ pub fn xa_air_attach_prof_fids_loop(funcs: Val, funs: Val, top_fn: Val, acc: Val
     }
 }
 
-/// Pre-intern AIR module strings, symbols, and bignums into `cmod` before parallel x86-64 codegen workers fork.
+/// Pre-intern AIR module strings, symbols, bignums and quoted vectors (one quote per `vec` label) before workers fork.
 pub fn xa_air_preintern_data_loop(items: Val, mod_: Val) -> Val {
     if items.is_none() {
         mod_
@@ -12992,7 +12992,7 @@ pub fn xa_air_preintern_data_loop(items: Val, mod_: Val) -> Val {
             let dec = (if stringp(payload) { payload } else { number_to_string(payload) });
             xa_air_preintern_data_loop(tail(items), tail(xa_cmod_intern_big(dec, mod_)))
         } else {
-            xa_air_preintern_data_loop(tail(items), mod_)
+            xa_air_preintern_data_loop(tail(items), xa_cmod_prereg_quote_item(it, mod_))
         }
     }
 }
@@ -13500,7 +13500,7 @@ pub fn xa_air_strip_cmod_worker(cmodp: Val, prof: Val) -> Val {
 pub fn xa_air_par_compile_fns(funcs: Val, mod_data: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, sst0: Val) -> Val {
     let n_air_fns = xa_list_len(funcs);
     if ((n_air_fns >= 48) && xa_cmod_sandbox_p(cmod).is_none()) {
-        let cmodp = xa_air_preintern_data_loop(mod_data, cmod);
+        let cmodp = xa_cmod_prereg_quote_dm(data_map, xa_air_preintern_data_loop(mod_data, cmod));
         let cmodw = xa_air_strip_cmod_worker(cmodp, xa_cmod_xcmprof(cmodp));
         let nworkers = 8;
         let id0 = xa_cmod_xcmid(cmodp);
@@ -18382,7 +18382,8 @@ pub fn xa_air_m4b_worker_cmod(mod_: Val, prof: Val) -> Val {
         xa_cmod_xcmprof(mod_),
         xa_cmod_xcmobjpfx(mod_),
         xa_cmod_xcmpure(mod_),
-        xa_cmod_o2_p(mod_)
+        xa_cmod_o2_p(mod_),
+        xa_cmod_xcmqlbls(mod_)
     )
 }
 

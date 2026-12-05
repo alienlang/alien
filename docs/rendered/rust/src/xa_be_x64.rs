@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 989 fns, 0 structs | 4 effectful]
+// [Alien pure view (rust) | 990 fns, 0 structs | 4 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -3042,8 +3042,8 @@ pub fn xa_be_x64_load_const_reg(op: Val, reg: Val, box_int_p: Val, data_map: Val
                 let __th_3 = xa_be_x64_emit(vec![15, reg, lbl], __th_2);
                 xa_be_x64_emit(vec![11, reg, 5], __th_3)
             } else if ((kind == "pair") || (kind == "vec") || (kind == "map")) {
-                let qv = xa_be_x64_norm_qval(payload);
-                let pair = xa_cmod_add_quote(qv, nth(2, st));
+                let cm = nth(2, st);
+                let pair = xa_be_x64_data_quote(kind, a1, payload, cm);
                 let lbl = xa_obj_sym("xq_", head(pair), tail(pair));
                 let st1 = vec![nth(0, st), nth(1, st), tail(pair)];
                 xa_be_x64_emit(vec![16, reg, lbl], st1)
@@ -25535,6 +25535,21 @@ pub fn xa_be_x64_build_data_map_loop(entries: Val, dm: Val) -> Val {
     }
 }
 
+/// `(qid . cm)` for the quote of data label `lbl`: one shared quote per `vec` label, normalized and registered on its first
+/// reference so the out-of-line and every inlined `h.const` load the same object; `pair`/`map` data get one per reference.
+pub fn xa_be_x64_data_quote(kind: Val, lbl: Val, payload: Val, cm: Val) -> Val {
+    if (kind == "vec") {
+        let hit = xa_cmod_quote_lbl_get(lbl, payload, cm);
+        if hit.is_none() {
+            xa_cmod_add_quote_lbl(lbl, payload, xa_be_x64_norm_qval(payload), cm)
+        } else {
+            cons(hit, cm)
+        }
+    } else {
+        xa_cmod_add_quote(xa_be_x64_norm_qval(payload), cm)
+    }
+}
+
 /// Compile every function in an AIR-L module sequentially using a hoisted target descriptor and optional `sv-m`.
 pub fn xa_be_x64_compile_mod_loop_tgt_sv(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, target: Val, sv_m: Val, acc: Val) -> Val {
     if funcs.is_none() {
@@ -26240,8 +26255,10 @@ pub fn xa_be_x64_jit_par_merge(res_vec: Val, idx: Val, mod_: Val, syms: Val, sym
 
 /// Compile `n` (>= the parallel threshold) non-sandbox functions as up to `k` weight-balanced contiguous chunks over
 /// `pmap-vec` (the pool claims chunks dynamically; the runtime runs them inline inside an `xa-jit-call`, a sandbox or a
-/// non-main thread), then merge them deterministically.
-pub fn xa_be_x64_jit_par_compile_irs(funcs: Val, n: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, o2_peep_p: Val) -> Val {
+/// non-main thread), then merge them deterministically. Quoted data labels are registered on the parent module first,
+/// so chunks never build a second quote object for a label another chunk also references.
+pub fn xa_be_x64_jit_par_compile_irs(funcs: Val, n: Val, fn_lbl_map: Val, data_map: Val, cmod0: Val, fast_ra_p: Val, check_p: Val, o2_peep_p: Val) -> Val {
+    let cmod = xa_cmod_prereg_quote_dm(data_map, cmod0);
     let ws = xa_be_x64_jit_fn_weights(funcs, None);
     let k = xa_be_x64_jit_par_nchunks(n);
     let chunks = xa_be_x64_jit_par_split(funcs, ws, k, xa_be_x64_jit_sum(ws, 0), 0, 1, None, None);
@@ -28725,7 +28742,8 @@ pub fn xa_be_x64_selftest() -> Val {
         xa_cmod_xcmprof(cmod0),
         "_p2_",
         xa_cmod_xcmpure(cmod0),
-        xa_cmod_xcmo2(cmod0)
+        xa_cmod_xcmo2(cmod0),
+        xa_cmod_xcmqlbls(cmod0)
     );
     let par_lbl_ok = (head(xa_be_x64_new_data_lbl("xjtbl_", vec![None, None, par_cmod])) == "_p2_xjtbl_1");
     let neg_chk = xa_be_x64_check_ir(vec![vec![0, "xfn_bad"], vec![21]], true, 2);

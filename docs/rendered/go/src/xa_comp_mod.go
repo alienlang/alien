@@ -13588,7 +13588,7 @@ func xaAirAttachProfFidsLoop(funcs any, funs any, topFn any, acc any) any {
 	}
 }
 
-// Pre-intern AIR module strings, symbols, and bignums into `cmod` before parallel x86-64 codegen workers fork.
+// Pre-intern AIR module strings, symbols, bignums and quoted vectors (one quote per `vec` label) before workers fork.
 func xaAirPreinternDataLoop(items any, mod any) any {
 	if (items == nil) {
 		return mod
@@ -13613,7 +13613,7 @@ func xaAirPreinternDataLoop(items any, mod any) any {
 			dec := func() any { if stringp(payload) { return payload }; return numberToString(payload) }()
 			return xaAirPreinternDataLoop(alTail(items), alTail(xaCmodInternBig(dec, mod)))
 		} else {
-			return xaAirPreinternDataLoop(alTail(items), mod)
+			return xaAirPreinternDataLoop(alTail(items), xaCmodPreregQuoteItem(it, mod))
 		}
 	}
 }
@@ -14161,7 +14161,7 @@ func xaAirStripCmodWorker(cmodp any, prof any) any {
 func xaAirParCompileFns(funcs any, modData any, fnLblMap any, dataMap any, cmod any, fastRaP any, sst0 any) any {
 	nAirFns := xaListLen(funcs)
 	if ((nAirFns >= 48) && (xaCmodSandboxP(cmod) == nil)) {
-		cmodp := xaAirPreinternDataLoop(modData, cmod)
+		cmodp := xaCmodPreregQuoteDm(dataMap, xaAirPreinternDataLoop(modData, cmod))
 		cmodw := xaAirStripCmodWorker(cmodp, xaCmodXcmprof(cmodp))
 		nworkers := 8
 		id0 := xaCmodXcmid(cmodp)
@@ -19305,6 +19305,7 @@ func xaAirM4bWorkerCmod(mod any, prof any) any {
 		xaCmodXcmobjpfx(mod),
 		xaCmodXcmpure(mod),
 		xaCmodO2P(mod),
+		xaCmodXcmqlbls(mod),
 	)
 }
 

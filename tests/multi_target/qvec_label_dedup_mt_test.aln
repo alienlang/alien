@@ -1,0 +1,183 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/qvec_label_dedup_mt_test.aln -- One quoted vector keeps one identity on every target and codegen path.
+;;;   AIR-H inlining copies a callee's `h.const (data vec_N)` into each caller (W2C fae45d4a); each backend must resolve
+;;;   every copy of one data label to a single `xq_` quote object. The generated program inlines 4 literal families into
+;;;   N first-class users each and checks `eq` against direct calls, funcall, apply and a map-stored closure (a private
+;;;   helper with one call site keeps the -O2 private-inlining plan non-empty, so -O2 takes the single-pass inline path):
+;;;   * x86-64 -O1 / -O2 / -O2 + 64 KiB heap at N = 3, 12, 24 (sequential, parallel module, single-pass parallel and
+;;;     par-fused codegen),
+;;;   * --jit-aln (sequential and parallel x86-64 JIT codegen),
+;;;   * AArch64 -O1 / -O2 under qemu-aarch64 (SKIP when absent),
+;;;   * wasm32-unknown-unknown -O1 / -O2 under node and bun (SKIP when absent),
+;;;   * x86-64-pc-windows-msvc COFF object build.
+;;; Usage: build/alien-run --lib-dir lib tests/multi_target/qvec_label_dedup_mt_test.aln
+
+(import exp.str :as s)
+(import exp.sh :as sh)
+
+;; The line every target must print: identities t, the different-contents check nil, then the values.
+(def- qd-want () -> str
+  "(t t t t t t t t t t t t t t t t t nil t t t \"#(#(1 2) (x . y) \\\"s\\\")\" 200 199 \"(alpha (beta 2) #(3 4))\")")
+
+;; Record one check result into a (pass . fail) counter pair and print PASS/FAIL.
+(def- qd-check ((st (pair i64 i64)) (name str) (ok bool)) -> (pair i64 i64) !io
+  (if ok
+    (progn (print (cat "  [PASS] " name)) (cons (fx+ (car st) 1) (cdr st)))
+    (progn (print (cat "  [FAIL] " name)) (cons (car st) (fx+ (cdr st) 1)))))
+
+;; Record a skipped check for a missing optional tool.
+(def- qd-skip ((st (pair i64 i64)) (name str) (tool str)) -> (pair i64 i64) !io
+  (progn (print (cat "  [SKIP] " name ": " tool " not found")) st))
+
+;; Run a command, printing both streams when it fails; returns the `sys-exec` tuple.
+(def- qd-run ((label str) (cmd (list str))) -> (list any) (!io !exec)
+  (let ((res (sys-exec cmd "")))
+    (if (not (fx= (nth 0 res) 0))
+      (print-err (cat "  [rc=" (str (nth 0 res)) "] " label "\n  stdout: " (nth 1 res) "\n  stderr: " (nth 2 res)))
+      nil)
+    res))
+
+;; True when a command exited 0 and its first stdout line is the expected identity line.
+(def- qd-out-ok ((res (list any))) -> bool
+  (and (fx= (nth 0 res) 0)
+       (let* ((o (nth 1 res))
+              (nl (string-find o "\n" 0)))
+         (equal (if (fx< nl 0) o (sub o 0 nl)) (qd-want)))))
+
+;; Absolute path of an executable in /usr/local/bin or /usr/bin, or nil.
+(def- qd-tool ((name str)) -> (? str) !fs-ro
+  (let ((local (cat "/usr/local/bin/" name))
+        (system (cat "/usr/bin/" name)))
+    (cond ((sys-stat local) local) ((sys-stat system) system) (t nil))))
+
+;; Source lines `(def- <pfx><i> () (<src>))` for i below n, newest first onto acc.
+(def- qd-users ((pfx str) (src str) (i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    acc
+    (qd-users pfx src (fx+ i 1) n (cons (cat "(def- " pfx (str i) " () (" src "))") acc))))
+
+;; Space-separated user names `<pfx>0 ... <pfx><n-1>`.
+(def- qd-refs ((pfx str) (i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n) (string-join (reverse acc) " ") (qd-refs pfx (fx+ i 1) n (cons (cat pfx (str i)) acc))))
+
+;; Space-separated quoted pairs `(i . i+1)` for i below n (a wide vector gets its own data label).
+(def- qd-pairs ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (string-join (reverse acc) " ")
+    (qd-pairs (fx+ i 1) n (cons (cat "(" (str i) " . " (str (fx+ i 1)) ")") acc))))
+
+;; Generated program with n inlining users per vector family; `qd-entry` returns the identity list and
+;; `xa-cli-main` prints it.
+(def- qd-src ((n i64)) -> str
+  (string-join
+    (append
+      (list "(def- qv () '#(10 20 30))"
+            "(def- lv () #(1 2 3))"
+            "(def- qn () '#(#(1 2) (x . y) \"s\"))"
+            (cat "(def- qw () '#(" (qd-pairs 0 200 nil) "))")
+            "(def- ql () '(alpha (beta 2) #(3 4)))"
+            "(def- qd () '#(10 20 31))")
+      (reverse (qd-users "qvu" "qv" 0 n nil))
+      (reverse (qd-users "lvu" "lv" 0 n nil))
+      (reverse (qd-users "qnu" "qn" 0 n nil))
+      (reverse (qd-users "qwu" "qw" 0 n nil))
+      (reverse (qd-users "qlu" "ql" 0 4 nil))
+      (list "(def- all-eq (v fs) (cond ((null fs) t) ((eq v (funcall (car fs))) (all-eq v (cdr fs))) (t nil)))"
+            "(def- once (xs) (car (list xs)))"
+            "(def qd-entry ()"
+            "  (let ((v (qv)) (l (lv)) (n (qn)) (w (qw)) (q (ql)))"
+            "    (once (list (eq v (qv)) (eq v (funcall qv)) (eq v (apply qv nil)) (eq v (funcall (get (put (map) 'k qv) 'k)))"
+            (cat "          (all-eq v (list " (qd-refs "qvu" 0 n nil) "))")
+            (cat "          (eq l (lv)) (eq l (funcall lv)) (all-eq l (list " (qd-refs "lvu" 0 n nil) "))")
+            (cat "          (eq n (qn)) (eq (vec-ref n 0) (vec-ref (funcall qn) 0)) (all-eq n (list " (qd-refs "qnu" 0 n nil) "))")
+            (cat "          (eq w (qw)) (eq w (funcall qw)) (all-eq w (list " (qd-refs "qwu" 0 n nil) "))")
+            (cat "          (eq q (ql)) (eq q (funcall ql)) (all-eq q (list " (qd-refs "qlu" 0 4 nil) "))")
+            "          (eq v (qd)) (equal v #(10 20 30)) (equal (qd) #(10 20 31)) (equal l #(1 2 3))"
+            "          (format-sexp n) (len w) (car (vec-ref w 199)) (format-sexp q)))))"
+            "(def xa-cli-main () !io (progn (print (qd-entry)) 0))"))
+    "\n"))
+
+;; Node/Bun host running a standalone wasm32-unknown-unknown program and copying its stdout buffer.
+(def- qd-js () -> str
+  (cat "import fs from 'node:fs';\n"
+       "const mod = new WebAssembly.Module(fs.readFileSync(process.argv[2]));\n"
+       "const e = new WebAssembly.Instance(mod, {env: {}}).exports;\n"
+       "if (e.main() !== 0) process.exit(3);\n"
+       "const p = e.alien_out_ptr();\n"
+       "process.stdout.write(new Uint8Array(e.memory.buffer).subarray(p, p + e.alien_out_len()));\n"))
+
+;; x86-64 ELF checks for one program size: -O1, -O2, -O2 on a 64 KiB heap and --jit-aln.
+(def- qd-x64 ((st (pair i64 i64)) (tmp str) (n i64)) -> (pair i64 i64) (!io !fs !exec)
+  (let* ((tag (cat "n" (str n)))
+         (src (cat tmp "/qd_" tag ".aln"))
+         (_w (write-file src (qd-src n)))
+         (b1 (cat tmp "/qd_" tag "_o1"))
+         (b2 (cat tmp "/qd_" tag "_o2"))
+         (c1 (qd-run (cat "x64 -O1 " tag) (list "build/alien" "-O1" "--file" src "--out-elf" b1)))
+         (st (qd-check st (cat "x86-64 -O1 " tag)
+               (and (fx= (car c1) 0) (qd-out-ok (qd-run (cat "run -O1 " tag) (list b1))))))
+         (c2 (qd-run (cat "x64 -O2 " tag) (list "build/alien" "-O2" "--file" src "--out-elf" b2)))
+         (st (qd-check st (cat "x86-64 -O2 " tag)
+               (and (fx= (car c2) 0) (qd-out-ok (qd-run (cat "run -O2 " tag) (list b2))))))
+         (st (qd-check st (cat "x86-64 -O2 GC64K " tag)
+               (and (fx= (car c2) 0) (qd-out-ok (qd-run (cat "run -O2 gc64k " tag) (list b2 "--gc-size" "65536")))))))
+    (qd-check st (cat "x86-64 --jit-aln " tag)
+      (qd-out-ok (qd-run (cat "jit " tag) (list "build/alien" "--jit-aln" src "--call" "qd-entry"))))))
+
+;; AArch64 -O1/-O2 builds of the N=12 program, run under qemu-aarch64 when present.
+(def- qd-a64 ((st (pair i64 i64)) (tmp str) (qemu (? str))) -> (pair i64 i64) (!io !fs !exec)
+  (let* ((src (cat tmp "/qd_a64.aln"))
+         (_w (write-file src (qd-src 12)))
+         (b1 (cat tmp "/qd_a64_o1"))
+         (b2 (cat tmp "/qd_a64_o2"))
+         (c1 (qd-run "a64 -O1" (list "build/alien" "-O1" "--target" "aarch64-linux" "--file" src "--out-elf" b1)))
+         (c2 (qd-run "a64 -O2" (list "build/alien" "-O2" "--target" "aarch64-linux" "--file" src "--out-elf" b2)))
+         (st (qd-check st "aarch64-linux -O1/-O2 cross-compile" (and (fx= (car c1) 0) (fx= (car c2) 0)))))
+    (if (null qemu)
+      (qd-skip st "aarch64 qemu runs" "qemu-aarch64")
+      (let ((st (qd-check st "aarch64 -O1 (qemu)" (qd-out-ok (qd-run "qemu -O1" (list qemu b1))))))
+        (qd-check st "aarch64 -O2 (qemu)" (qd-out-ok (qd-run "qemu -O2" (list qemu b2))))))))
+
+;; wasm32-unknown-unknown -O1/-O2 builds of the N=12 program, run under each available JavaScript engine.
+(def- qd-wasm ((st (pair i64 i64)) (tmp str)) -> (pair i64 i64) (!io !fs !exec)
+  (let* ((src (cat tmp "/qd_wasm.aln"))
+         (js (cat tmp "/qd_host.mjs"))
+         (_w (write-file src (qd-src 12)))
+         (_j (write-file js (qd-js)))
+         (w1 (cat tmp "/qd_o1.wasm"))
+         (w2 (cat tmp "/qd_o2.wasm"))
+         (c1 (qd-run "wasm -O1" (list "build/alien" "-O1" "--target" "wasm32-unknown-unknown" "--file" src "--out-obj" w1)))
+         (c2 (qd-run "wasm -O2" (list "build/alien" "-O2" "--target" "wasm32-unknown-unknown" "--file" src "--out-obj" w2)))
+         (st (qd-check st "wasm32 -O1/-O2 build" (and (fx= (car c1) 0) (fx= (car c2) 0))))
+         (node (qd-tool "node"))
+         (bun (qd-tool "bun"))
+         (st (if (null node)
+               (qd-skip st "wasm32 node runs" "node")
+               (qd-check (qd-check st "wasm32 -O1 (node)" (qd-out-ok (qd-run "node -O1" (list node js w1))))
+                 "wasm32 -O2 (node)" (qd-out-ok (qd-run "node -O2" (list node js w2)))))))
+    (if (null bun)
+      (qd-skip st "wasm32 bun runs" "bun")
+      (qd-check (qd-check st "wasm32 -O1 (bun)" (qd-out-ok (qd-run "bun -O1" (list bun js w1))))
+        "wasm32 -O2 (bun)" (qd-out-ok (qd-run "bun -O2" (list bun js w2)))))))
+
+;; Windows x64 COFF object build of the N=12 program (no Windows host to run it).
+(def- qd-win64 ((st (pair i64 i64)) (tmp str)) -> (pair i64 i64) (!io !fs !exec)
+  (let* ((src (cat tmp "/qd_win.aln"))
+         (_w (write-file src (qd-src 12)))
+         (r (qd-run "win64" (list "build/alien" "-O2" "--target" "x86-64-pc-windows-msvc" "--file" src
+                              "--out-obj" (cat tmp "/qd_win.obj")))))
+    (qd-check st "x86-64-pc-windows-msvc -O2 COFF build" (fx= (car r) 0))))
+
+;; Run every target and print the summary; returns 0 when nothing failed.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let* ((_h (print "=== Quoted-vector identity across targets and codegen paths (W2C label dedup) ==="))
+         (tmp (sh/mktemp-dir "alien-qvec-dedup"))
+         (st (qd-x64 (cons 0 0) tmp 3))
+         (st (qd-x64 st tmp 12))
+         (st (qd-x64 st tmp 24))
+         (st (qd-a64 st tmp (qd-tool "qemu-aarch64")))
+         (st (qd-wasm st tmp))
+         (st (qd-win64 st tmp)))
+    (sh/rm-rf tmp)
+    (print (cat "=== qvec_label_dedup_mt_test: PASS=" (str (car st)) " FAIL=" (str (cdr st)) " ==="))
+    (if (fx= (cdr st) 0) 0 1)))

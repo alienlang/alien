@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 989 fns, 0 structs | 4 effectful]
+// [Alien pure view (go) | 990 fns, 0 structs | 4 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2954,8 +2954,8 @@ func xaBeX64LoadConstReg(op any, reg any, boxIntP any, dataMap any, st any) any 
 				__th_3 := xaBeX64Emit([]any{15, reg, lbl}, __th_2)
 				return xaBeX64Emit([]any{11, reg, 5}, __th_3)
 			} else if (alEqual(kind, "pair") || alEqual(kind, "vec") || alEqual(kind, "map")) {
-				qv := xaBeX64NormQval(payload)
-				pair := xaCmodAddQuote(qv, nth(2, st))
+				cm := nth(2, st)
+				pair := xaBeX64DataQuote(kind, a1, payload, cm)
 				lbl := xaObjSym("xq_", alHead(pair), alTail(pair))
 				st1 := []any{nth(0, st), nth(1, st), alTail(pair)}
 				return xaBeX64Emit([]any{16, reg, lbl}, st1)
@@ -29158,6 +29158,21 @@ func xaBeX64BuildDataMapLoop(entries any, dm any) any {
 	}
 }
 
+// `(qid . cm)` for the quote of data label `lbl`: one shared quote per `vec` label, normalized and registered on its first
+// reference so the out-of-line and every inlined `h.const` load the same object; `pair`/`map` data get one per reference.
+func xaBeX64DataQuote(kind any, lbl any, payload any, cm any) any {
+	if alEqual(kind, "vec") {
+		hit := xaCmodQuoteLblGet(lbl, payload, cm)
+		if (hit == nil) {
+			return xaCmodAddQuoteLbl(lbl, payload, xaBeX64NormQval(payload), cm)
+		} else {
+			return alCons(hit, cm)
+		}
+	} else {
+		return xaCmodAddQuote(xaBeX64NormQval(payload), cm)
+	}
+}
+
 // Compile every function in an AIR-L module sequentially using a hoisted target descriptor and optional `sv-m`.
 func xaBeX64CompileModLoopTgtSv(funcs any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, target any, svM any, acc any) any {
 	if (funcs == nil) {
@@ -29935,8 +29950,10 @@ func xaBeX64JitParMerge(resVec any, idx any, mod any, syms any, symord any, strs
 
 // Compile `n` (>= the parallel threshold) non-sandbox functions as up to `k` weight-balanced contiguous chunks over
 // `pmap-vec` (the pool claims chunks dynamically; the runtime runs them inline inside an `xa-jit-call`, a sandbox or a
-// non-main thread), then merge them deterministically.
-func xaBeX64JitParCompileIrs(funcs any, n any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, o2PeepP any) any {
+// non-main thread), then merge them deterministically. Quoted data labels are registered on the parent module first,
+// so chunks never build a second quote object for a label another chunk also references.
+func xaBeX64JitParCompileIrs(funcs any, n any, fnLblMap any, dataMap any, cmod0 any, fastRaP any, checkP any, o2PeepP any) any {
+	cmod := xaCmodPreregQuoteDm(dataMap, cmod0)
 	ws := xaBeX64JitFnWeights(funcs, nil)
 	k := xaBeX64JitParNchunks(n)
 	chunks := xaBeX64JitParSplit(funcs, ws, k, xaBeX64JitSum(ws, 0), 0, 1, nil, nil)
@@ -32275,6 +32292,7 @@ func xaBeX64Selftest() any {
 		"_p2_",
 		xaCmodXcmpure(cmod0),
 		xaCmodXcmo2(cmod0),
+		xaCmodXcmqlbls(cmod0),
 	)
 	parLblOk := alEqual(alHead(xaBeX64NewDataLbl("xjtbl_", []any{nil, nil, parCmod})), "_p2_xjtbl_1")
 	negChk := xaBeX64CheckIr([]any{[]any{0, "xfn_bad"}, []any{21}}, true, 2)
