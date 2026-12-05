@@ -24,6 +24,9 @@
           t-dot-interact t-dot-interact-bwd t-tbe-fwd
           ;; CR1-W2 end
           t-softmax t-log-softmax t-rmsnorm t-layernorm
+          ;; CR1-W3 begin
+          t-layer-norm t-layer-norm-bwd
+          ;; CR1-W3 end
           t-cross-entropy t-rope t-rope-offset t-rope-pair-offset t-mask-causal-scores t-causal-sdpa)
 
   ;; ---------------------------------------------------------------------------
@@ -495,6 +498,61 @@
            (eps-t (ten/tensor-full '() acc-dt eps))
            (normed (t-mul (t-mul xc (t-rsqrt (t-add var eps-t))) (norm-param w dt acc-dt))))
       (t-cast (if (null b) normed (t-add normed (norm-param b dt acc-dt))) dt)))
+
+  ;; CR1-W3 begin
+  ;; Fused LayerNorm op lowered directly to CPU LAYERNORM_FWD (f32 over the last dimension).
+  ;; Falls back to composed t-layernorm for non-f32 dtypes so half/f64 graphs remain supported.
+  (def t-layer-norm ((x ten/Tensor) (w ten/Tensor) (b any) (eps f64)) -> ten/Tensor
+    (let* ((dt (ten/tensor-dtype x))
+           (xsh (ten/tensor-shape x))
+           (xr (ten/tensor-rank x)))
+      (cond
+        ((fx< xr 1) (error "t-layer-norm: input x must have rank >= 1"))
+        ((not (eq dt 'f32)) (t-layernorm x w b eps))
+        ((or (not (num/f64-finite-p eps)) (f64< eps 0.0))
+         (error "t-layer-norm: eps must be finite and non-negative"))
+        (t
+         (let* ((d (nth-i64 xsh (fx- xr 1)))
+                (wsh (ten/tensor-shape w)))
+           (cond
+             ((fx< d 1) (error "t-layer-norm: last dimension must be >= 1"))
+             ((or (not (eq (ten/tensor-dtype w) 'f32))
+                  (not (fx= (ten/tensor-rank w) 1))
+                  (not (fx= (car wsh) d)))
+              (error "t-layer-norm: weight w must be f32 of shape (D,)"))
+             ((and (not (null b))
+                   (or (not (eq (ten/tensor-dtype b) 'f32))
+                       (not (fx= (ten/tensor-rank b) 1))
+                       (not (fx= (car (ten/tensor-shape b)) d))))
+              (error "t-layer-norm: bias b must be f32 of shape (D,)"))
+             (t
+              (let ((ins (if (null b) (list x w) (list x w b))))
+                (ten/make-op-tensor 'layer-norm 'f32 xsh ins (list eps))))))))))
+
+  ;; Fused LayerNorm backward op returning packed [dx (M*D), dw (D), optional db (D)].
+  (def t-layer-norm-bwd ((dy ten/Tensor) (x ten/Tensor) (w ten/Tensor)
+                         (eps f64) (has-bias bool)) -> ten/Tensor
+    (let* ((xsh (ten/tensor-shape x))
+           (xr (ten/tensor-rank x)))
+      (cond
+        ((fx< xr 1) (error "t-layer-norm-bwd: input x must have rank >= 1"))
+        ((or (not (eq (ten/tensor-dtype dy) 'f32))
+             (not (eq (ten/tensor-dtype x) 'f32))
+             (not (eq (ten/tensor-dtype w) 'f32)))
+         (error "t-layer-norm-bwd: requires f32 tensors"))
+        ((not (list-i64-eq (ten/tensor-shape dy) xsh))
+         (error "t-layer-norm-bwd: dy and x shapes must match"))
+        ((or (not (num/f64-finite-p eps)) (f64< eps 0.0))
+         (error "t-layer-norm-bwd: eps must be finite and non-negative"))
+        (t
+         (let* ((d (nth-i64 xsh (fx- xr 1)))
+                (md (ten/tensor-numel x))
+                (total (fx+ md (if has-bias (fx* 2 d) d))))
+           (if (or (fx< d 1) (not (fx= (ten/tensor-rank w) 1)) (not (fx= (car (ten/tensor-shape w)) d)))
+             (error "t-layer-norm-bwd: weight w must be f32 of shape (D,)")
+             (ten/make-op-tensor 'layer-norm-bwd 'f32 (list total) (list dy x w)
+                                 (list eps (if has-bias 1 0)))))))))
+  ;; CR1-W3 end
 
   ;; Averages only valid targets, masking ignored logits before log-softmax and widening half logits.
   (def t-cross-entropy ((logits ten/Tensor) (targets ten/Tensor) (ignore-index i64)) -> ten/Tensor
