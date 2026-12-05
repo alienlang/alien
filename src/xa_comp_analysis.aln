@@ -13029,6 +13029,8 @@
          (cons f nil)
          (cons (cons (car f) (cons (nth 1 f) (cons (nth 2 f) (car r)))) (cdr r)))))
     ((or (eq (car f) 'extern-c) (eq (car f) 'export-c) (eq (car f) 'export)) (cons f nil))
+    ;; `xa-scan-top-raw` unwraps `__xa_mod_top`; its inner form is rewritten when scanned next.
+    ((eq (car f) '__xa_mod_top) (cons f nil))
     (t
      (let ((r (xa-ffi-cb-rewrite-body (list f))))
        (if (null (cdr r)) (cons f nil) (cons (car (car r)) (cdr r)))))))
