@@ -297,6 +297,7 @@ def xa_acr_links_routines():
                                                         [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("target")], 16], 4],
                                                         [
                                                             sym("progn"),
+                                                            [sym("call-void"), "rt_acr_timer_remove_locked", sym("w"), sym("target")],
                                                             [sym("store"), sym("i64"), [sym("i64->ptr"), sym("target")], 16, 0],
                                                             [sym("store"), sym("i64"), [sym("i64->ptr"), sym("target")], 128, 0],
                                                             [sym("call-void"), "rt_acr_runq_push_locked", sym("w"), sym("target")],
