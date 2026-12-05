@@ -247,7 +247,7 @@
              (cons (list "--target" "aarch64-apple-darwin" "--acr" "--acr-coop" "--out-obj" o "--file" src)
                "--acr-coop and --acr-rt-qos are not supported for aarch64-apple-darwin ACR objects")
              (cons (list "--target" "aarch64-apple-ios" "--acr" "--emit-header" (sh/path-join tdir "x.h") "--out-obj" o "--file" src)
-               "supports only --file, --lib, --lib-prefix and -O2")
+               "supports only --file, --lib, --lib-prefix, --gc-size and -O2")
              (cons (list "--target" "aarch64-apple-darwin" "--jit-aln" src) "--jit-aln is not supported on aarch64-apple-darwin")
              (cons (list "--target" "aarch64-apple-darwin" "--safe-jit" "--jit-aln" src) "--safe-jit is not supported on aarch64-apple-darwin")
              (cons (list "--target" "aarch64-apple-ios" "--safe-jit" "--jit-aln" src) "--safe-jit is not supported on aarch64-apple-ios")
