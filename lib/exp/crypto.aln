@@ -1,0 +1,1716 @@
+;;; lib/exp/crypto.aln -- Pure zero-dependency RFC-verified cryptography suite
+;;;
+;;; 100% pure (`--caps none --strict-types`), zero external dependencies (imports only `result`).
+;;; Provides constant-time byte comparison, strict canonical hex/Base64/Base64url codecs (RFC 4648),
+;;; SHA-256 and SHA-512 (FIPS 180-4 / RFC 6234), HMAC-SHA256/SHA512 (RFC 2104 / RFC 4231),
+;;; HKDF-SHA256 (RFC 5869), PBKDF2-HMAC-SHA256 (RFC 2898 / RFC 6070), ChaCha20, Poly1305 and
+;;; ChaCha20-Poly1305 AEAD (RFC 8439), X25519 (RFC 7748), and Ed25519 (RFC 8032).
+
+(module exp.crypto
+  (import result :as res)
+  (export ct-eq
+          hex-encode hex-decode
+          base64-encode base64-decode
+          base64url-encode base64url-decode
+          base64url-nopad-encode base64url-nopad-decode
+          sha256 sha256-hex
+          sha512 sha512-hex
+          hmac-sha256 hmac-sha256-hex
+          hmac-sha512 hmac-sha512-hex
+          hkdf-extract hkdf-expand hkdf-sha256
+          pbkdf2-hmac-sha256
+          chacha20-block chacha20-xor
+          poly1305-mac
+          chacha20-poly1305-seal chacha20-poly1305-open
+          x25519 x25519-base
+          ed25519-public-key ed25519-sign ed25519-verify)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Constant-time comparison, low-level byte helpers and strict codecs
+  ;; ---------------------------------------------------------------------------
+
+  ;; Mask an integer to its low 32 unsigned bits.
+  (def- u32 ((x i64)) -> i64
+    (fxand x 4294967295))
+
+  ;; Rotate an unsigned 32-bit word right by n bits (1 <= n <= 31).
+  (def- rotr32 ((x i64) (n i64)) -> i64
+    (fxand (fxor (fxshr x n) (fxshl x (fx- 32 n))) 4294967295))
+
+  ;; Rotate an unsigned 32-bit word left by n bits (1 <= n <= 31).
+  (def- rotl32 ((x i64) (n i64)) -> i64
+    (fxand (fxor (fxshl x n) (fxshr x (fx- 32 n))) 4294967295))
+
+  ;; Read an unsigned 32-bit big-endian integer at offset i in s.
+  (def- u32-be-at ((s str) (i i64)) -> i64
+    (fxor (fxshl (byte s i) 24)
+          (fxor (fxshl (byte s (fx+ i 1)) 16)
+                (fxor (fxshl (byte s (fx+ i 2)) 8)
+                      (byte s (fx+ i 3))))))
+
+  ;; Encode an unsigned 32-bit integer as a 4-byte big-endian string.
+  (def- bytes-u32-be ((v i64)) -> str
+    (bytes-u32
+      (fxor (fxand (fxshr v 24) 255)
+            (fxor (fxshl (fxand (fxshr v 16) 255) 8)
+                  (fxor (fxshl (fxand (fxshr v 8) 255) 16)
+                        (fxshl (fxand v 255) 24))))))
+
+  ;; Accumulate zero-filled 8-byte chunks for zero-bytes.
+  (def- zero-bytes-loop ((rem i64) (acc (list str))) -> str
+    (cond
+      ((fx<= rem 0) (bytes-concat acc))
+      ((fx>= rem 8) (zero-bytes-loop (fx- rem 8) (cons (bytes-u64 0) acc)))
+      (t (bytes-concat (cons (sub (bytes-u64 0) 0 rem) acc)))))
+
+  ;; Return an n-byte string of zero bytes (empty when n <= 0).
+  (def- zero-bytes ((n i64)) -> str
+    (cond
+      ((fx<= n 0) "")
+      ((fx<= n 8) (sub (bytes-u64 0) 0 n))
+      (t (zero-bytes-loop n nil))))
+
+  ;; XOR equal-length byte strings a and b from index i down to 0 into acc.
+  (def- bytes-xor-loop ((a str) (b str) (i i64) (acc (list str))) -> str
+    (if (fx< i 0)
+      (bytes-concat acc)
+      (bytes-xor-loop a b (fx- i 1) (cons (bytes-byte (fxxor (byte a i) (byte b i))) acc))))
+
+  ;; XOR two equal-length byte strings byte-for-byte.
+  (def- bytes-xor ((a str) (b str)) -> str
+    (bytes-xor-loop a b (fx- (len a) 1) nil))
+
+  ;; XOR every byte of s with constant byte mask from index i down to 0 into acc.
+  (def- xor-const-loop ((s str) (mask i64) (i i64) (acc (list str))) -> str
+    (if (fx< i 0)
+      (bytes-concat acc)
+      (xor-const-loop s mask (fx- i 1) (cons (bytes-byte (fxxor (byte s i) mask)) acc))))
+
+  ;; Accumulate bytewise differences across a and b without short-circuiting on mismatch.
+  (def- ct-eq-loop ((a str) (b str) (i i64) (n i64) (diff i64)) -> bool
+    (cond
+      ((fx>= i n) (fx= diff 0))
+      ((fx<= (fx+ i 4) n)
+       (ct-eq-loop a b (fx+ i 4) n (fxor diff (fxxor (bytes-u32-at a i) (bytes-u32-at b i)))))
+      (t
+       (ct-eq-loop a b (fx+ i 1) n (fxor diff (fxxor (byte a i) (byte b i)))))))
+
+  ;; Compare two byte strings for equality in constant time over equal lengths without early exit.
+  (def ct-eq ((a str) (b str)) -> bool
+    (let ((na (len a))
+          (nb (len b)))
+      (if (not (fx= na nb))
+        nil
+        (ct-eq-loop a b 0 na 0))))
+
+  ;; Map a 4-bit nibble (0..15) to its lowercase ASCII hex byte code.
+  (def- hex-nibble-code ((v i64)) -> i64
+    (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
+
+  ;; Encode bytes in s[i..n) as lowercase hex chunks packed into 4-byte strings.
+  (def- hex-encode-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
+    (cond
+      ((fx>= i n) (bytes-concat (reverse acc)))
+      ((fx<= (fx+ i 2) n)
+       (let* ((b0 (byte s i))
+              (b1 (byte s (fx+ i 1)))
+              (c0 (hex-nibble-code (fxshr b0 4)))
+              (c1 (hex-nibble-code (fxand b0 15)))
+              (c2 (hex-nibble-code (fxshr b1 4)))
+              (c3 (hex-nibble-code (fxand b1 15)))
+              (w (fxor c0 (fxor (fxshl c1 8) (fxor (fxshl c2 16) (fxshl c3 24))))))
+         (hex-encode-loop s (fx+ i 2) n (cons (bytes-u32 w) acc))))
+      (t
+       (let* ((b0 (byte s i))
+              (c0 (hex-nibble-code (fxshr b0 4)))
+              (c1 (hex-nibble-code (fxand b0 15))))
+         (bytes-concat (reverse (cons (bytes-byte c1) (cons (bytes-byte c0) acc))))))))
+
+  ;; Encode an arbitrary byte string as lowercase ASCII hexadecimal.
+  (def hex-encode ((data str)) -> str
+    (hex-encode-loop data 0 (len data) nil))
+
+  ;; Decode one ASCII hex digit byte code to 0..15, or -1 if invalid.
+  (def- hex-digit-val ((c i64)) -> i64
+    (cond
+      ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+      ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+      ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+      (t -1)))
+
+  ;; Decode even-length hex bytes in s[i..n), failing closed on any non-hex character.
+  (def- hex-decode-loop ((s str) (i i64) (n i64) (acc (list str))) -> (res/Result str str)
+    (cond
+      ((fx>= i n) (res/Ok (bytes-concat (reverse acc))))
+      ((fx<= (fx+ i 8) n)
+       (let* ((h0 (hex-digit-val (byte s i)))
+              (l0 (hex-digit-val (byte s (fx+ i 1))))
+              (h1 (hex-digit-val (byte s (fx+ i 2))))
+              (l1 (hex-digit-val (byte s (fx+ i 3))))
+              (h2 (hex-digit-val (byte s (fx+ i 4))))
+              (l2 (hex-digit-val (byte s (fx+ i 5))))
+              (h3 (hex-digit-val (byte s (fx+ i 6))))
+              (l3 (hex-digit-val (byte s (fx+ i 7)))))
+         (if (fx< (fxor h0 (fxor l0 (fxor h1 (fxor l1 (fxor h2 (fxor l2 (fxor h3 l3))))))) 0)
+           (res/Err "crypto: invalid hex character")
+           (let* ((b0 (fxor (fxshl h0 4) l0))
+                  (b1 (fxor (fxshl h1 4) l1))
+                  (b2 (fxor (fxshl h2 4) l2))
+                  (b3 (fxor (fxshl h3 4) l3))
+                  (w (fxor b0 (fxor (fxshl b1 8) (fxor (fxshl b2 16) (fxshl b3 24))))))
+             (hex-decode-loop s (fx+ i 8) n (cons (bytes-u32 w) acc))))))
+      (t
+       (let ((hi (hex-digit-val (byte s i)))
+             (lo (hex-digit-val (byte s (fx+ i 1)))))
+         (if (or (fx< hi 0) (fx< lo 0))
+           (res/Err "crypto: invalid hex character")
+           (hex-decode-loop s (fx+ i 2) n (cons (bytes-byte (fxor (fxshl hi 4) lo)) acc)))))))
+
+  ;; Decode an even-length ASCII hexadecimal string (upper or lower case) to raw bytes.
+  (def hex-decode ((hex str)) -> (res/Result str str)
+    (let ((n (len hex)))
+      (if (not (fx= (fxand n 1) 0))
+        (res/Err "crypto: hex string must have even length")
+        (hex-decode-loop hex 0 n nil))))
+
+  ;; Standard RFC 4648 Section 4 Base64 alphabet table.
+  (def- b64-std-alphabet () -> str
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
+
+  ;; URL-safe RFC 4648 Section 5 Base64url alphabet table.
+  (def- b64-url-alphabet () -> str
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
+
+  ;; Encode bytes in s[i..n) using alphabet alpha, appending '=' padding when pad is true.
+  (def- b64-encode-loop ((s str) (alpha str) (pad bool) (i i64) (n i64) (acc (list str))) -> str
+    (let ((rem (fx- n i)))
+      (cond
+        ((fx<= rem 0) (bytes-concat (reverse acc)))
+        ((fx>= rem 3)
+         (let* ((b0 (byte s i))
+                (b1 (byte s (fx+ i 1)))
+                (b2 (byte s (fx+ i 2)))
+                (c0 (byte alpha (fxshr b0 2)))
+                (c1 (byte alpha (fxor (fxshl (fxand b0 3) 4) (fxshr b1 4))))
+                (c2 (byte alpha (fxor (fxshl (fxand b1 15) 2) (fxshr b2 6))))
+                (c3 (byte alpha (fxand b2 63)))
+                (w (fxor c0 (fxor (fxshl c1 8) (fxor (fxshl c2 16) (fxshl c3 24))))))
+           (b64-encode-loop s alpha pad (fx+ i 3) n (cons (bytes-u32 w) acc))))
+        ((fx= rem 2)
+         (let* ((b0 (byte s i))
+                (b1 (byte s (fx+ i 1)))
+                (c0 (byte alpha (fxshr b0 2)))
+                (c1 (byte alpha (fxor (fxshl (fxand b0 3) 4) (fxshr b1 4))))
+                (c2 (byte alpha (fxshl (fxand b1 15) 2))))
+           (if pad
+             (let ((w (fxor c0 (fxor (fxshl c1 8) (fxor (fxshl c2 16) (fxshl 61 24))))))
+               (bytes-concat (reverse (cons (bytes-u32 w) acc))))
+             (bytes-concat (reverse (cons (bytes-byte c2) (cons (bytes-byte c1) (cons (bytes-byte c0) acc))))))))
+        (t
+         (let* ((b0 (byte s i))
+                (c0 (byte alpha (fxshr b0 2)))
+                (c1 (byte alpha (fxshl (fxand b0 3) 4))))
+           (if pad
+             (let ((w (fxor c0 (fxor (fxshl c1 8) (fxor (fxshl 61 16) (fxshl 61 24))))))
+               (bytes-concat (reverse (cons (bytes-u32 w) acc))))
+             (bytes-concat (reverse (cons (bytes-byte c1) (cons (bytes-byte c0) acc))))))))))
+
+  ;; Decode one Base64 sextet value (0..63) for alphabet chars c62/c63, or -1 if invalid.
+  (def- b64-char-val ((c i64) (c62 i64) (c63 i64)) -> i64
+    (cond
+      ((and (fx>= c 65) (fx<= c 90)) (fx- c 65))
+      ((and (fx>= c 97) (fx<= c 122)) (fx- c 71))
+      ((and (fx>= c 48) (fx<= c 57)) (fx+ c 4))
+      ((fx= c c62) 62)
+      ((fx= c c63) 63)
+      (t -1)))
+
+  ;; Decode complete unpadded 4-character quanta in s[i..limit) into 3-byte chunks.
+  (def- b64-decode-full ((s str) (c62 i64) (c63 i64) (i i64) (limit i64) (acc (list str))) -> (res/Result (list str) str)
+    (if (fx>= i limit)
+      (res/Ok acc)
+      (let ((v0 (b64-char-val (byte s i) c62 c63))
+            (v1 (b64-char-val (byte s (fx+ i 1)) c62 c63))
+            (v2 (b64-char-val (byte s (fx+ i 2)) c62 c63))
+            (v3 (b64-char-val (byte s (fx+ i 3)) c62 c63)))
+        (if (fx< (fxor v0 (fxor v1 (fxor v2 v3))) 0)
+          (res/Err "crypto: invalid base64 character")
+          (let ((b0 (fxor (fxshl v0 2) (fxshr v1 4)))
+                (b1 (fxor (fxshl (fxand v1 15) 4) (fxshr v2 2)))
+                (b2 (fxor (fxshl (fxand v2 3) 6) v3)))
+            (b64-decode-full s c62 c63 (fx+ i 4) limit
+              (cons (bytes-byte b2) (cons (bytes-byte b1) (cons (bytes-byte b0) acc)))))))))
+
+  ;; Decode strict canonical padded Base64/Base64url enforcing zero unused trailing bits.
+  (def- b64-decode-padded ((s str) (c62 i64) (c63 i64)) -> (res/Result str str)
+    (let ((n (len s)))
+      (cond
+        ((fx= n 0) (res/Ok ""))
+        ((not (fx= (fxand n 3) 0)) (res/Err "crypto: invalid base64 length"))
+        (t
+         (let ((last (fx- n 4)))
+           (match (b64-decode-full s c62 c63 0 last nil)
+             ((res/Err e) (res/Err e))
+             ((res/Ok acc)
+               (let ((c0 (byte s last))
+                     (c1 (byte s (fx+ last 1)))
+                     (c2 (byte s (fx+ last 2)))
+                     (c3 (byte s (fx+ last 3))))
+                 (let ((v0 (b64-char-val c0 c62 c63))
+                       (v1 (b64-char-val c1 c62 c63)))
+                   (cond
+                     ((or (fx< v0 0) (fx< v1 0))
+                      (res/Err "crypto: invalid base64 character"))
+                     ((and (fx= c2 61) (fx= c3 61))
+                      (if (not (fx= (fxand v1 15) 0))
+                        (res/Err "crypto: non-canonical base64 padding")
+                        (res/Ok (bytes-concat (reverse (cons (bytes-byte (fxor (fxshl v0 2) (fxshr v1 4))) acc))))))
+                     ((and (not (fx= c2 61)) (fx= c3 61))
+                      (let ((v2 (b64-char-val c2 c62 c63)))
+                        (cond
+                          ((fx< v2 0) (res/Err "crypto: invalid base64 character"))
+                          ((not (fx= (fxand v2 3) 0)) (res/Err "crypto: non-canonical base64 padding"))
+                          (t
+                           (let ((b0 (fxor (fxshl v0 2) (fxshr v1 4)))
+                                 (b1 (fxor (fxshl (fxand v1 15) 4) (fxshr v2 2))))
+                             (res/Ok (bytes-concat (reverse (cons (bytes-byte b1) (cons (bytes-byte b0) acc))))))))))
+                     ((fx= c2 61) (res/Err "crypto: invalid base64 padding"))
+                     (t
+                      (let ((v2 (b64-char-val c2 c62 c63))
+                            (v3 (b64-char-val c3 c62 c63)))
+                        (if (or (fx< v2 0) (fx< v3 0))
+                          (res/Err "crypto: invalid base64 character")
+                          (let ((b0 (fxor (fxshl v0 2) (fxshr v1 4)))
+                                (b1 (fxor (fxshl (fxand v1 15) 4) (fxshr v2 2)))
+                                (b2 (fxor (fxshl (fxand v2 3) 6) v3)))
+                            (res/Ok
+                              (bytes-concat
+                                (reverse (cons (bytes-byte b2) (cons (bytes-byte b1) (cons (bytes-byte b0) acc))))))))))))))))))))
+
+  ;; Encode raw bytes as canonical padded RFC 4648 Section 4 Base64.
+  (def base64-encode ((data str)) -> str
+    (b64-encode-loop data (b64-std-alphabet) t 0 (len data) nil))
+
+  ;; Decode strict canonical padded RFC 4648 Section 4 Base64, rejecting whitespace and non-zero pad bits.
+  (def base64-decode ((s str)) -> (res/Result str str)
+    (b64-decode-padded s 43 47))
+
+  ;; Encode raw bytes as canonical padded RFC 4648 Section 5 Base64url.
+  (def base64url-encode ((data str)) -> str
+    (b64-encode-loop data (b64-url-alphabet) t 0 (len data) nil))
+
+  ;; Decode strict canonical padded RFC 4648 Section 5 Base64url, rejecting '+'/'/' and non-zero pad bits.
+  (def base64url-decode ((s str)) -> (res/Result str str)
+    (b64-decode-padded s 45 95))
+
+  ;; Encode raw bytes as unpadded RFC 4648 Section 5 Base64url (no '=' padding).
+  (def base64url-nopad-encode ((data str)) -> str
+    (b64-encode-loop data (b64-url-alphabet) nil 0 (len data) nil))
+
+  ;; Decode strict canonical unpadded RFC 4648 Section 5 Base64url, rejecting '=' and non-zero trailing bits.
+  (def base64url-nopad-decode ((s str)) -> (res/Result str str)
+    (let* ((n (len s))
+           (rem (fxand n 3))
+           (full (fx- n rem)))
+      (cond
+        ((fx= n 0) (res/Ok ""))
+        ((fx= rem 1) (res/Err "crypto: invalid base64url length"))
+        (t
+         (match (b64-decode-full s 45 95 0 full nil)
+           ((res/Err e) (res/Err e))
+           ((res/Ok acc)
+            (cond
+              ((fx= rem 0) (res/Ok (bytes-concat (reverse acc))))
+              ((fx= rem 2)
+               (let ((v0 (b64-char-val (byte s full) 45 95))
+                     (v1 (b64-char-val (byte s (fx+ full 1)) 45 95)))
+                 (cond
+                   ((or (fx< v0 0) (fx< v1 0)) (res/Err "crypto: invalid base64url character"))
+                   ((not (fx= (fxand v1 15) 0)) (res/Err "crypto: non-canonical base64url padding"))
+                   (t (res/Ok (bytes-concat (reverse (cons (bytes-byte (fxor (fxshl v0 2) (fxshr v1 4))) acc))))))))
+              (t
+               (let ((v0 (b64-char-val (byte s full) 45 95))
+                     (v1 (b64-char-val (byte s (fx+ full 1)) 45 95))
+                     (v2 (b64-char-val (byte s (fx+ full 2)) 45 95)))
+                 (cond
+                   ((or (fx< v0 0) (fx< v1 0) (fx< v2 0)) (res/Err "crypto: invalid base64url character"))
+                   ((not (fx= (fxand v2 3) 0)) (res/Err "crypto: non-canonical base64url padding"))
+                   (t
+                    (let ((b0 (fxor (fxshl v0 2) (fxshr v1 4)))
+                          (b1 (fxor (fxshl (fxand v1 15) 4) (fxshr v2 2))))
+                      (res/Ok (bytes-concat (reverse (cons (bytes-byte b1) (cons (bytes-byte b0) acc)))))))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. FIPS 180-4 SHA-256 (streaming, zero-copy blocks, in-place FBIP context)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Saved 8-word SHA-256 chaining state (used for IV and precomputed HMAC midstates).
+  (struct Sha256State (h0 i64) (h1 i64) (h2 i64) (h3 i64) (h4 i64) (h5 i64) (h6 i64) (h7 i64))
+
+  ;; Standard FIPS 180-4 SHA-256 initial hash state.
+  (def- sha256-iv () -> Sha256State
+    (make-sha256state 1779033703 3144134277 1013904242 2773480762
+                      1359893119 2600822924 528734635 1541459225))
+
+  ;; Standard FIPS 180-4 64 SHA-256 round constants as a packed i64-vec.
+  (def- sha256-k () -> i64-vec
+    (i64-vec-from-list
+      (list 1116352408 1899447441 3049323471 3921009573 961987163 1508970993 2453635748 2870763221
+            3624381080 310598401 607225278 1426881987 1925078388 2162078206 2614888103 3248222580
+            3835390401 4022224774 264347078 604807628 770255983 1249150122 1555081692 1996064986
+            2554220882 2821834349 2952996808 3210313671 3336571891 3584528711 113926993 338241895
+            666307205 773529912 1294757372 1396182291 1695183700 1986661051 2177026350 2456956037
+            2730485921 2820302411 3259730800 3345764771 3516065817 3600352804 4094571909 275423344
+            430227734 506948616 659060556 883997877 958139571 1322822218 1537002063 1747873779
+            1955562222 2024104815 2227730452 2361852424 2428436474 2756734187 3204031479 3329325298)))
+
+  ;; Load an 8-word Sha256State into slots 0..7 of an in-place 72-word SHA-256 context.
+  (def- sha256-ctx-set-state ((ctx !i64-vec) (st Sha256State)) -> !i64-vec
+    (let* (((ctx !i64-vec) (put ctx 0 (sha256state-h0 st)))
+           ((ctx !i64-vec) (put ctx 1 (sha256state-h1 st)))
+           ((ctx !i64-vec) (put ctx 2 (sha256state-h2 st)))
+           ((ctx !i64-vec) (put ctx 3 (sha256state-h3 st)))
+           ((ctx !i64-vec) (put ctx 4 (sha256state-h4 st)))
+           ((ctx !i64-vec) (put ctx 5 (sha256state-h5 st)))
+           ((ctx !i64-vec) (put ctx 6 (sha256state-h6 st))))
+      (put ctx 7 (sha256state-h7 st))))
+
+  ;; Snapshot slots 0..7 of a SHA-256 context into an immutable Sha256State.
+  (def- sha256-ctx-snapshot ((ctx i64-vec)) -> Sha256State
+    (make-sha256state (at ctx 0) (at ctx 1) (at ctx 2) (at ctx 3)
+                      (at ctx 4) (at ctx 5) (at ctx 6) (at ctx 7)))
+
+  ;; Expand SHA-256 schedule words 16..63 in place at ctx[8..71].
+  (def- sha256-expand-w ((ctx !i64-vec) (i i64)) -> !i64-vec
+    (if (fx= i 64)
+      ctx
+      (let* ((w15 (at ctx (fx- i 7)))
+             (w2 (at ctx (fx+ i 6)))
+             (s0 (fxxor (fxxor (rotr32 w15 7) (rotr32 w15 18)) (fxshr w15 3)))
+             (s1 (fxxor (fxxor (rotr32 w2 17) (rotr32 w2 19)) (fxshr w2 10)))
+             (val (u32 (fx+ (fx+ (at ctx (fx- i 8)) s0) (fx+ (at ctx (fx+ i 1)) s1))))
+             ((ctx !i64-vec) (put ctx (fx+ i 8) val)))
+        (sha256-expand-w ctx (fx+ i 1)))))
+
+  ;; Load 16 big-endian 32-bit words from msg[off..off+64) into ctx[8..23] and expand to 64 words.
+  (def- sha256-load-w ((msg str) (off i64) (ctx !i64-vec) (i i64)) -> !i64-vec
+    (if (fx= i 16)
+      (sha256-expand-w ctx 16)
+      (let (((ctx !i64-vec) (put ctx (fx+ i 8) (u32-be-at msg (fx+ off (fxshl i 2))))))
+        (sha256-load-w msg off ctx (fx+ i 1)))))
+
+  ;; Execute 64 SHA-256 compression rounds over ctx[8..71] and fold into ctx[0..7] in place.
+  (def- sha256-rounds ((k i64-vec) (ctx !i64-vec) (i i64)
+                       (a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (hh i64)) -> !i64-vec
+    (if (fx= i 64)
+      (let* ((n0 (u32 (fx+ (at ctx 0) a))) (n1 (u32 (fx+ (at ctx 1) b)))
+             (n2 (u32 (fx+ (at ctx 2) c))) (n3 (u32 (fx+ (at ctx 3) d)))
+             (n4 (u32 (fx+ (at ctx 4) e))) (n5 (u32 (fx+ (at ctx 5) f)))
+             (n6 (u32 (fx+ (at ctx 6) g))) (n7 (u32 (fx+ (at ctx 7) hh)))
+             ((ctx !i64-vec) (put ctx 0 n0)) ((ctx !i64-vec) (put ctx 1 n1))
+             ((ctx !i64-vec) (put ctx 2 n2)) ((ctx !i64-vec) (put ctx 3 n3))
+             ((ctx !i64-vec) (put ctx 4 n4)) ((ctx !i64-vec) (put ctx 5 n5))
+             ((ctx !i64-vec) (put ctx 6 n6)))
+        (put ctx 7 n7))
+      (let* ((s1 (fxxor (fxxor (rotr32 e 6) (rotr32 e 11)) (rotr32 e 25)))
+             (ch (fxxor g (fxand e (fxxor f g))))
+             (t1 (u32 (fx+ (fx+ (fx+ hh s1) ch) (fx+ (at k i) (at ctx (fx+ i 8))))))
+             (s0 (fxxor (fxxor (rotr32 a 2) (rotr32 a 13)) (rotr32 a 22)))
+             (maj (fxor (fxand a b) (fxand (fxor a b) c)))
+             (t2 (u32 (fx+ s0 maj))))
+        (sha256-rounds k ctx (fx+ i 1)
+          (u32 (fx+ t1 t2)) a b c (u32 (fx+ d t1)) e f g))))
+
+  ;; Compress one 64-byte block at msg[off..off+64) into ctx in place.
+  (def- sha256-compress-block ((msg str) (off i64) (k i64-vec) (ctx !i64-vec)) -> !i64-vec
+    (let* (((ctx !i64-vec) (sha256-load-w msg off ctx 0))
+           (h0 (at ctx 0)) (h1 (at ctx 1)) (h2 (at ctx 2)) (h3 (at ctx 3))
+           (h4 (at ctx 4)) (h5 (at ctx 5)) (h6 (at ctx 6)) (h7 (at ctx 7)))
+      (sha256-rounds k ctx 0 h0 h1 h2 h3 h4 h5 h6 h7)))
+
+  ;; Compress all complete 64-byte blocks in msg[off..limit) into ctx in place.
+  (def- sha256-compress-blocks ((msg str) (off i64) (limit i64) (k i64-vec) (ctx !i64-vec)) -> !i64-vec
+    (if (fx>= off limit)
+      ctx
+      (let (((ctx !i64-vec) (sha256-compress-block msg off k ctx)))
+        (sha256-compress-blocks msg (fx+ off 64) limit k ctx))))
+
+  ;; Build the 64- or 128-byte FIPS 180-4 SHA-256 final padded block(s) for msg[full-end..ml).
+  (def- sha256-final-pad ((msg str) (full-end i64) (ml i64) (total-bytes i64)) -> str
+    (let* ((rem (fx- ml full-end))
+           (zeros (if (fx< rem 56) (fx- 55 rem) (fx- 119 rem)))
+           (bits-hi (fxand (fxshr total-bytes 29) 4294967295))
+           (bits-lo (fxand (fxshl (fxand total-bytes 536870911) 3) 4294967295)))
+      (cat (sub msg full-end ml) (bytes-byte 128) (zero-bytes zeros)
+           (bytes-u32-be bits-hi) (bytes-u32-be bits-lo))))
+
+  ;; Serialize slots 0..7 of a SHA-256 context to its 32-byte big-endian digest.
+  (def- sha256-ctx-to-bytes ((ctx i64-vec)) -> str
+    (cat (bytes-u32-be (at ctx 0)) (bytes-u32-be (at ctx 1))
+         (bytes-u32-be (at ctx 2)) (bytes-u32-be (at ctx 3))
+         (bytes-u32-be (at ctx 4)) (bytes-u32-be (at ctx 5))
+         (bytes-u32-be (at ctx 6)) (bytes-u32-be (at ctx 7))))
+
+  ;; Serialize 8 SHA-256 words directly to a 32-byte big-endian digest.
+  (def- sha256-words-to-bytes ((h0 i64) (h1 i64) (h2 i64) (h3 i64) (h4 i64) (h5 i64) (h6 i64) (h7 i64)) -> str
+    (cat (bytes-u32-be h0) (bytes-u32-be h1) (bytes-u32-be h2) (bytes-u32-be h3)
+         (bytes-u32-be h4) (bytes-u32-be h5) (bytes-u32-be h6) (bytes-u32-be h7)))
+
+  ;; Hash msg into ctx starting from st with prefix-len already hashed bytes.
+  (def- sha256-from-state ((st Sha256State) (prefix-len i64) (msg str) (k i64-vec) (ctx !i64-vec)) -> !i64-vec
+    (let* ((ml (len msg))
+           (rem (fxand ml 63))
+           (full-end (fx- ml rem))
+           (tail (sha256-final-pad msg full-end ml (fx+ prefix-len ml)))
+           ((ctx !i64-vec) (sha256-ctx-set-state ctx st))
+           ((ctx !i64-vec) (sha256-compress-blocks msg 0 full-end k ctx)))
+      (sha256-compress-blocks tail 0 (len tail) k ctx)))
+
+  ;; Compute the FIPS 180-4 32-byte raw SHA-256 digest of msg.
+  (def sha256 ((msg str)) -> str
+    (let* ((k (sha256-k))
+           ((ctx !i64-vec) (sha256-from-state (sha256-iv) 0 msg k (i64-vec-make 72 0))))
+      (sha256-ctx-to-bytes ctx)))
+
+  ;; Compute the lowercase 64-character hexadecimal SHA-256 digest of msg.
+  (def sha256-hex ((msg str)) -> str
+    (hex-encode (sha256 msg)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. FIPS 180-4 SHA-512 (exact split 32+32-bit unsigned 64-bit arithmetic)
+  ;; ---------------------------------------------------------------------------
+
+  ;; High 32-bit halves of the 80 FIPS 180-4 SHA-512 round constants.
+  (def- sha512-k-hi () -> i64-vec
+    (i64-vec-from-list
+      (list 1116352408 1899447441 3049323471 3921009573 961987163 1508970993 2453635748 2870763221
+            3624381080 310598401 607225278 1426881987 1925078388 2162078206 2614888103 3248222580
+            3835390401 4022224774 264347078 604807628 770255983 1249150122 1555081692 1996064986
+            2554220882 2821834349 2952996808 3210313671 3336571891 3584528711 113926993 338241895
+            666307205 773529912 1294757372 1396182291 1695183700 1986661051 2177026350 2456956037
+            2730485921 2820302411 3259730800 3345764771 3516065817 3600352804 4094571909 275423344
+            430227734 506948616 659060556 883997877 958139571 1322822218 1537002063 1747873779
+            1955562222 2024104815 2227730452 2361852424 2428436474 2756734187 3204031479 3329325298
+            3391569614 3515267271 3940187606 4118630271 116418474 174292421 289380356 460393269
+            685471733 852142971 1017036298 1126000580 1288033470 1501505948 1607167915 1816402316)))
+
+  ;; Low 32-bit halves of the 80 FIPS 180-4 SHA-512 round constants.
+  (def- sha512-k-lo () -> i64-vec
+    (i64-vec-from-list
+      (list 3609767458 602891725 3964484399 2173295548 4081628472 3053834265 2937671579 3664609560
+            2734883394 1164996542 1323610764 3590304994 4068182383 991336113 633803317 3479774868
+            2666613458 944711139 2341262773 2007800933 1495990901 1856431235 3175218132 2198950837
+            3999719339 766784016 2566594879 3203337956 1034457026 2466948901 3758326383 168717936
+            1188179964 1546045734 1522805485 2643833823 2343527390 1014477480 1206759142 344077627
+            1290863460 3158454273 3505952657 106217008 3606008344 1432725776 1467031594 851169720
+            3100823752 1363258195 3750685593 3785050280 3318307427 3812723403 2003034995 3602036899
+            1575990012 1125592928 2716904306 442776044 593698344 3733110249 2999351573 3815920427
+            3928383900 566280711 3454069534 4000239992 1914138554 2731055270 3203993006 320620315
+            587496836 1086792851 365543100 2618297676 3409855158 4234509866 987167468 1246189591)))
+
+  ;; Initialize the 176-word SHA-512 context (0..7 h_hi, 8..15 h_lo, 16..95 w_hi, 96..175 w_lo) to IV.
+  (def- sha512-ctx-init ((ctx !i64-vec)) -> !i64-vec
+    (let* (((ctx !i64-vec) (put ctx 0 1779033703))
+           ((ctx !i64-vec) (put ctx 1 3144134277))
+           ((ctx !i64-vec) (put ctx 2 1013904242))
+           ((ctx !i64-vec) (put ctx 3 2773480762))
+           ((ctx !i64-vec) (put ctx 4 1359893119))
+           ((ctx !i64-vec) (put ctx 5 2600822924))
+           ((ctx !i64-vec) (put ctx 6 528734635))
+           ((ctx !i64-vec) (put ctx 7 1541459225))
+           ((ctx !i64-vec) (put ctx 8 4089235720))
+           ((ctx !i64-vec) (put ctx 9 2227873595))
+           ((ctx !i64-vec) (put ctx 10 4271175723))
+           ((ctx !i64-vec) (put ctx 11 1595750129))
+           ((ctx !i64-vec) (put ctx 12 2917565137))
+           ((ctx !i64-vec) (put ctx 13 725511199))
+           ((ctx !i64-vec) (put ctx 14 4215389547)))
+      (put ctx 15 327033209)))
+
+  ;; Rotate 64-bit word (hi, lo) right by n < 32 bits, returning the high 32-bit lane.
+  (def- r64-lo-hi ((hi i64) (lo i64) (n i64)) -> i64
+    (u32 (fxor (fxshr hi n) (fxshl lo (fx- 32 n)))))
+
+  ;; Rotate 64-bit word (hi, lo) right by n < 32 bits, returning the low 32-bit lane.
+  (def- r64-lo-lo ((hi i64) (lo i64) (n i64)) -> i64
+    (u32 (fxor (fxshr lo n) (fxshl hi (fx- 32 n)))))
+
+  ;; Expand SHA-512 schedule words 16..79 in place at ctx[16..95] (hi) and ctx[96..175] (lo).
+  (def- sha512-expand-w ((ctx !i64-vec) (i i64)) -> !i64-vec
+    (if (fx= i 80)
+      ctx
+      (let* ((a-h (at ctx (fx+ i 1)))
+             (a-l (at ctx (fx+ i 81)))
+             (b-h (at ctx (fx+ i 14)))
+             (b-l (at ctx (fx+ i 94)))
+             (s0-h (fxxor (fxxor (r64-lo-hi a-h a-l 1) (r64-lo-hi a-h a-l 8)) (fxshr a-h 7)))
+             (s0-l (fxxor (fxxor (r64-lo-lo a-h a-l 1) (r64-lo-lo a-h a-l 8)) (r64-lo-lo a-h a-l 7)))
+             (s1-h (fxxor (fxxor (r64-lo-hi b-h b-l 19) (r64-lo-lo b-h b-l 29)) (fxshr b-h 6)))
+             (s1-l (fxxor (fxxor (r64-lo-lo b-h b-l 19) (r64-lo-hi b-h b-l 29)) (r64-lo-lo b-h b-l 6)))
+             (lo-sum (fx+ (fx+ (at ctx (fx+ i 80)) s0-l) (fx+ (at ctx (fx+ i 89)) s1-l)))
+             (hi-sum (fx+ (fx+ (fx+ (at ctx i) s0-h) (fx+ (at ctx (fx+ i 9)) s1-h)) (fxshr lo-sum 32)))
+             ((ctx !i64-vec) (put ctx (fx+ i 16) (u32 hi-sum)))
+             ((ctx !i64-vec) (put ctx (fx+ i 96) (u32 lo-sum))))
+        (sha512-expand-w ctx (fx+ i 1)))))
+
+  ;; Load 16 big-endian 64-bit words from msg[off..off+128) into ctx and expand to 80 words.
+  (def- sha512-load-w ((msg str) (off i64) (ctx !i64-vec) (i i64)) -> !i64-vec
+    (if (fx= i 16)
+      (sha512-expand-w ctx 16)
+      (let* ((p (fx+ off (fxshl i 3)))
+             ((ctx !i64-vec) (put ctx (fx+ i 16) (u32-be-at msg p)))
+             ((ctx !i64-vec) (put ctx (fx+ i 96) (u32-be-at msg (fx+ p 4)))))
+        (sha512-load-w msg off ctx (fx+ i 1)))))
+
+  ;; Execute 80 SHA-512 compression rounds using split 32-bit unsigned lanes and fold into ctx[0..15].
+  (def- sha512-rounds ((kh i64-vec) (kl i64-vec) (ctx !i64-vec) (i i64)
+                       (ah i64) (al i64) (bh i64) (bl i64) (ch i64) (cl i64) (dh i64) (dl i64)
+                       (eh i64) (el i64) (fh i64) (fl i64) (gh i64) (gl i64) (hh i64) (hl i64)) -> !i64-vec
+    (if (fx= i 80)
+      (let* ((s0l (fx+ (at ctx 8) al)) (s0h (u32 (fx+ (fx+ (at ctx 0) ah) (fxshr s0l 32))))
+             (s1l (fx+ (at ctx 9) bl)) (s1h (u32 (fx+ (fx+ (at ctx 1) bh) (fxshr s1l 32))))
+             (s2l (fx+ (at ctx 10) cl)) (s2h (u32 (fx+ (fx+ (at ctx 2) ch) (fxshr s2l 32))))
+             (s3l (fx+ (at ctx 11) dl)) (s3h (u32 (fx+ (fx+ (at ctx 3) dh) (fxshr s3l 32))))
+             (s4l (fx+ (at ctx 12) el)) (s4h (u32 (fx+ (fx+ (at ctx 4) eh) (fxshr s4l 32))))
+             (s5l (fx+ (at ctx 13) fl)) (s5h (u32 (fx+ (fx+ (at ctx 5) fh) (fxshr s5l 32))))
+             (s6l (fx+ (at ctx 14) gl)) (s6h (u32 (fx+ (fx+ (at ctx 6) gh) (fxshr s6l 32))))
+             (s7l (fx+ (at ctx 15) hl)) (s7h (u32 (fx+ (fx+ (at ctx 7) hh) (fxshr s7l 32))))
+             ((ctx !i64-vec) (put ctx 0 s0h)) ((ctx !i64-vec) (put ctx 8 (u32 s0l)))
+             ((ctx !i64-vec) (put ctx 1 s1h)) ((ctx !i64-vec) (put ctx 9 (u32 s1l)))
+             ((ctx !i64-vec) (put ctx 2 s2h)) ((ctx !i64-vec) (put ctx 10 (u32 s2l)))
+             ((ctx !i64-vec) (put ctx 3 s3h)) ((ctx !i64-vec) (put ctx 11 (u32 s3l)))
+             ((ctx !i64-vec) (put ctx 4 s4h)) ((ctx !i64-vec) (put ctx 12 (u32 s4l)))
+             ((ctx !i64-vec) (put ctx 5 s5h)) ((ctx !i64-vec) (put ctx 13 (u32 s5l)))
+             ((ctx !i64-vec) (put ctx 6 s6h)) ((ctx !i64-vec) (put ctx 14 (u32 s6l)))
+             ((ctx !i64-vec) (put ctx 7 s7h)))
+        (put ctx 15 (u32 s7l)))
+      (let* ((s1h (fxxor (fxxor (r64-lo-hi eh el 14) (r64-lo-hi eh el 18)) (r64-lo-lo eh el 9)))
+             (s1l (fxxor (fxxor (r64-lo-lo eh el 14) (r64-lo-lo eh el 18)) (r64-lo-hi eh el 9)))
+             (chh (fxxor gh (fxand eh (fxxor fh gh))))
+             (chl (fxxor gl (fxand el (fxxor fl gl))))
+             (t1l-raw (fx+ (fx+ (fx+ hl s1l) chl) (fx+ (at kl i) (at ctx (fx+ i 96)))))
+             (t1h (u32 (fx+ (fx+ (fx+ (fx+ hh s1h) chh) (fx+ (at kh i) (at ctx (fx+ i 16)))) (fxshr t1l-raw 32))))
+             (t1l (u32 t1l-raw))
+             (s0h (fxxor (fxxor (r64-lo-hi ah al 28) (r64-lo-lo ah al 2)) (r64-lo-lo ah al 7)))
+             (s0l (fxxor (fxxor (r64-lo-lo ah al 28) (r64-lo-hi ah al 2)) (r64-lo-hi ah al 7)))
+             (majh (fxor (fxand ah bh) (fxand (fxor ah bh) ch)))
+             (majl (fxor (fxand al bl) (fxand (fxor al bl) cl)))
+             (t2l-raw (fx+ s0l majl))
+             (t2h (u32 (fx+ (fx+ s0h majh) (fxshr t2l-raw 32))))
+             (t2l (u32 t2l-raw))
+             (nal-raw (fx+ t1l t2l))
+             (nah (u32 (fx+ (fx+ t1h t2h) (fxshr nal-raw 32))))
+             (nal (u32 nal-raw))
+             (nel-raw (fx+ dl t1l))
+             (neh (u32 (fx+ (fx+ dh t1h) (fxshr nel-raw 32))))
+             (nel (u32 nel-raw)))
+        (sha512-rounds kh kl ctx (fx+ i 1)
+          nah nal ah al bh bl ch cl neh nel eh el fh fl gh gl))))
+
+  ;; Compress one 128-byte block at msg[off..off+128) into SHA-512 context ctx in place.
+  (def- sha512-compress-block ((msg str) (off i64) (kh i64-vec) (kl i64-vec) (ctx !i64-vec)) -> !i64-vec
+    (let* (((ctx !i64-vec) (sha512-load-w msg off ctx 0))
+           (h0h (at ctx 0)) (h0l (at ctx 8)) (h1h (at ctx 1)) (h1l (at ctx 9))
+           (h2h (at ctx 2)) (h2l (at ctx 10)) (h3h (at ctx 3)) (h3l (at ctx 11))
+           (h4h (at ctx 4)) (h4l (at ctx 12)) (h5h (at ctx 5)) (h5l (at ctx 13))
+           (h6h (at ctx 6)) (h6l (at ctx 14)) (h7h (at ctx 7)) (h7l (at ctx 15)))
+      (sha512-rounds kh kl ctx 0 h0h h0l h1h h1l h2h h2l h3h h3l h4h h4l h5h h5l h6h h6l h7h h7l)))
+
+  ;; Compress all complete 128-byte blocks in msg[off..limit) into SHA-512 context ctx in place.
+  (def- sha512-compress-blocks ((msg str) (off i64) (limit i64) (kh i64-vec) (kl i64-vec) (ctx !i64-vec)) -> !i64-vec
+    (if (fx>= off limit)
+      ctx
+      (let (((ctx !i64-vec) (sha512-compress-block msg off kh kl ctx)))
+        (sha512-compress-blocks msg (fx+ off 128) limit kh kl ctx))))
+
+  ;; Build the 128- or 256-byte FIPS 180-4 SHA-512 final padded block(s) for msg[full-end..ml).
+  (def- sha512-final-pad ((msg str) (full-end i64) (ml i64) (total-bytes i64)) -> str
+    (let* ((rem (fx- ml full-end))
+           (zeros (if (fx< rem 112) (fx- 111 rem) (fx- 239 rem)))
+           (bits-hi (fxand (fxshr total-bytes 29) 4294967295))
+           (bits-lo (fxand (fxshl (fxand total-bytes 536870911) 3) 4294967295)))
+      (cat (sub msg full-end ml) (bytes-byte 128) (zero-bytes zeros)
+           (bytes-u64 0) (bytes-u32-be bits-hi) (bytes-u32-be bits-lo))))
+
+  ;; Serialize slots 0..15 of a SHA-512 context to its 64-byte big-endian digest.
+  (def- sha512-ctx-to-bytes ((ctx i64-vec)) -> str
+    (cat (bytes-u32-be (at ctx 0)) (bytes-u32-be (at ctx 8))
+         (bytes-u32-be (at ctx 1)) (bytes-u32-be (at ctx 9))
+         (bytes-u32-be (at ctx 2)) (bytes-u32-be (at ctx 10))
+         (bytes-u32-be (at ctx 3)) (bytes-u32-be (at ctx 11))
+         (bytes-u32-be (at ctx 4)) (bytes-u32-be (at ctx 12))
+         (bytes-u32-be (at ctx 5)) (bytes-u32-be (at ctx 13))
+         (bytes-u32-be (at ctx 6)) (bytes-u32-be (at ctx 14))
+         (bytes-u32-be (at ctx 7)) (bytes-u32-be (at ctx 15))))
+
+  ;; Stream msg and its FIPS 180-4 padding into an already-seeded SHA-512 context ctx.
+  (def- sha512-stream-msg ((prefix-len i64) (msg str) (kh i64-vec) (kl i64-vec) (ctx !i64-vec)) -> !i64-vec
+    (let* ((ml (len msg))
+           (rem (fxand ml 127))
+           (full-end (fx- ml rem))
+           (tail (sha512-final-pad msg full-end ml (fx+ prefix-len ml)))
+           ((ctx !i64-vec) (sha512-compress-blocks msg 0 full-end kh kl ctx)))
+      (sha512-compress-blocks tail 0 (len tail) kh kl ctx)))
+
+  ;; Compute the FIPS 180-4 64-byte raw SHA-512 digest of msg.
+  (def sha512 ((msg str)) -> str
+    (let* ((kh (sha512-k-hi))
+           (kl (sha512-k-lo))
+           ((ctx !i64-vec) (sha512-ctx-init (i64-vec-make 176 0)))
+           ((ctx !i64-vec) (sha512-stream-msg 0 msg kh kl ctx)))
+      (sha512-ctx-to-bytes ctx)))
+
+  ;; Compute the lowercase 128-character hexadecimal SHA-512 digest of msg.
+  (def sha512-hex ((msg str)) -> str
+    (hex-encode (sha512 msg)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. HMAC-SHA256, HMAC-SHA512, HKDF-SHA256 and PBKDF2-HMAC-SHA256
+  ;; ---------------------------------------------------------------------------
+
+  ;; Derive precomputed inner and outer SHA-256 block midstates for an HMAC-SHA256 key.
+  (def- hmac-sha256-prep ((key str) (k i64-vec)) -> (pair Sha256State Sha256State)
+    (let* ((kl (len key))
+           (k-raw (if (fx> kl 64) (sha256 key) key))
+           (k-blk (cat k-raw (zero-bytes (fx- 64 (len k-raw)))))
+           (ipad (xor-const-loop k-blk 54 63 nil))
+           (opad (xor-const-loop k-blk 92 63 nil))
+           ((c1 !i64-vec) (sha256-ctx-set-state (i64-vec-make 72 0) (sha256-iv)))
+           ((c1 !i64-vec) (sha256-compress-block ipad 0 k c1))
+           (in-st (sha256-ctx-snapshot c1))
+           ((c2 !i64-vec) (sha256-ctx-set-state (i64-vec-make 72 0) (sha256-iv)))
+           ((c2 !i64-vec) (sha256-compress-block opad 0 k c2)))
+      (cons in-st (sha256-ctx-snapshot c2))))
+
+  ;; Compress one 32-byte final block (prefix 64 + 32 = 96 bytes = 768 bits) from midstate st in place.
+  (def- sha256-finish-32 ((st Sha256State) (k i64-vec) (ctx !i64-vec)
+                          (x0 i64) (x1 i64) (x2 i64) (x3 i64) (x4 i64) (x5 i64) (x6 i64) (x7 i64)) -> !i64-vec
+    (let* (((ctx !i64-vec) (sha256-ctx-set-state ctx st))
+           ((ctx !i64-vec) (put ctx 8 x0))
+           ((ctx !i64-vec) (put ctx 9 x1))
+           ((ctx !i64-vec) (put ctx 10 x2))
+           ((ctx !i64-vec) (put ctx 11 x3))
+           ((ctx !i64-vec) (put ctx 12 x4))
+           ((ctx !i64-vec) (put ctx 13 x5))
+           ((ctx !i64-vec) (put ctx 14 x6))
+           ((ctx !i64-vec) (put ctx 15 x7))
+           ((ctx !i64-vec) (put ctx 16 2147483648))
+           ((ctx !i64-vec) (put ctx 17 0))
+           ((ctx !i64-vec) (put ctx 18 0))
+           ((ctx !i64-vec) (put ctx 19 0))
+           ((ctx !i64-vec) (put ctx 20 0))
+           ((ctx !i64-vec) (put ctx 21 0))
+           ((ctx !i64-vec) (put ctx 22 0))
+           ((ctx !i64-vec) (put ctx 23 768))
+           ((ctx !i64-vec) (sha256-expand-w ctx 16))
+           (h0 (at ctx 0)) (h1 (at ctx 1)) (h2 (at ctx 2)) (h3 (at ctx 3))
+           (h4 (at ctx 4)) (h5 (at ctx 5)) (h6 (at ctx 6)) (h7 (at ctx 7)))
+      (sha256-rounds k ctx 0 h0 h1 h2 h3 h4 h5 h6 h7)))
+
+  ;; Compute HMAC-SHA256 over msg into ctx[0..7] using precomputed inner/outer midstates.
+  (def- hmac-sha256-into ((in-st Sha256State) (out-st Sha256State) (msg str) (k i64-vec) (ctx !i64-vec)) -> !i64-vec
+    (let* (((ctx !i64-vec) (sha256-from-state in-st 64 msg k ctx))
+           (h0 (at ctx 0)) (h1 (at ctx 1)) (h2 (at ctx 2)) (h3 (at ctx 3))
+           (h4 (at ctx 4)) (h5 (at ctx 5)) (h6 (at ctx 6)) (h7 (at ctx 7)))
+      (sha256-finish-32 out-st k ctx h0 h1 h2 h3 h4 h5 h6 h7)))
+
+  ;; Compute the RFC 2104 / RFC 4231 32-byte raw HMAC-SHA-256 MAC of msg under key.
+  (def hmac-sha256 ((key str) (msg str)) -> str
+    (let* ((k (sha256-k))
+           (mid (hmac-sha256-prep key k))
+           ((ctx !i64-vec) (hmac-sha256-into (car mid) (cdr mid) msg k (i64-vec-make 72 0))))
+      (sha256-ctx-to-bytes ctx)))
+
+  ;; Compute the lowercase 64-character hexadecimal HMAC-SHA-256 MAC.
+  (def hmac-sha256-hex ((key str) (msg str)) -> str
+    (hex-encode (hmac-sha256 key msg)))
+
+  ;; Compute the RFC 2104 / RFC 4231 64-byte raw HMAC-SHA-512 MAC of msg under key.
+  (def hmac-sha512 ((key str) (msg str)) -> str
+    (let* ((kh (sha512-k-hi))
+           (kl (sha512-k-lo))
+           (k-raw (if (fx> (len key) 128) (sha512 key) key))
+           (k-blk (cat k-raw (zero-bytes (fx- 128 (len k-raw)))))
+           (ipad (xor-const-loop k-blk 54 127 nil))
+           (opad (xor-const-loop k-blk 92 127 nil))
+           ((ctx !i64-vec) (sha512-ctx-init (i64-vec-make 176 0)))
+           ((ctx !i64-vec) (sha512-compress-block ipad 0 kh kl ctx))
+           ((ctx !i64-vec) (sha512-stream-msg 128 msg kh kl ctx))
+           (inner-bytes (sha512-ctx-to-bytes ctx))
+           ((ctx2 !i64-vec) (sha512-ctx-init (i64-vec-make 176 0)))
+           ((ctx2 !i64-vec) (sha512-compress-block opad 0 kh kl ctx2))
+           ((ctx2 !i64-vec) (sha512-stream-msg 128 inner-bytes kh kl ctx2)))
+      (sha512-ctx-to-bytes ctx2)))
+
+  ;; Compute the lowercase 128-character hexadecimal HMAC-SHA-512 MAC.
+  (def hmac-sha512-hex ((key str) (msg str)) -> str
+    (hex-encode (hmac-sha512 key msg)))
+
+  ;; Perform RFC 5869 HKDF-Extract with SHA-256 (empty salt defaults to 32 zero bytes).
+  (def hkdf-extract ((salt str) (ikm str)) -> str
+    (hmac-sha256 (if (fx= (len salt) 0) (zero-bytes 32) salt) ikm))
+
+  ;; Generate RFC 5869 HKDF-Expand blocks T(1)..T(n) reusing precomputed HMAC midstates and context.
+  (def- hkdf-expand-loop ((in-st Sha256State) (out-st Sha256State) (info str) (n i64) (i i64)
+                          (prev str) (acc (list str)) (k i64-vec) (ctx !i64-vec)) -> str
+    (if (fx> i n)
+      (bytes-concat (reverse acc))
+      (let* (((ctx !i64-vec) (hmac-sha256-into in-st out-st (cat prev info (bytes-byte i)) k ctx))
+             (blk (sha256-words-to-bytes (at ctx 0) (at ctx 1) (at ctx 2) (at ctx 3)
+                                         (at ctx 4) (at ctx 5) (at ctx 6) (at ctx 7))))
+        (hkdf-expand-loop in-st out-st info n (fx+ i 1) blk (cons blk acc) k ctx))))
+
+  ;; Perform RFC 5869 HKDF-Expand with SHA-256, rejecting negative lengths or L > 255 * 32.
+  (def hkdf-expand ((prk str) (info str) (length i64)) -> (res/Result str str)
+    (cond
+      ((fx< length 0) (res/Err "crypto: hkdf length must be non-negative"))
+      ((fx> length 8160) (res/Err "crypto: hkdf length exceeds 255 * 32"))
+      ((fx= length 0) (res/Ok ""))
+      (t
+       (let* ((n (fx/ (fx+ length 31) 32))
+              (k (sha256-k))
+              (mid (hmac-sha256-prep prk k)))
+         (res/Ok (sub (hkdf-expand-loop (car mid) (cdr mid) info n 1 "" nil k (i64-vec-make 72 0)) 0 length))))))
+
+  ;; Perform combined RFC 5869 HKDF-Extract and HKDF-Expand with SHA-256.
+  (def hkdf-sha256 ((salt str) (ikm str) (info str) (length i64)) -> (res/Result str str)
+    (hkdf-expand (hkdf-extract salt ikm) info length))
+
+  ;; Iterate PBKDF2-HMAC-SHA256 rounds 2..iterations in place with zero heap allocation per round.
+  (def- pbkdf2-iter-loop ((in-st Sha256State) (out-st Sha256State) (rem i64) (k i64-vec) (ctx !i64-vec)
+                          (u0 i64) (u1 i64) (u2 i64) (u3 i64) (u4 i64) (u5 i64) (u6 i64) (u7 i64)
+                          (t0 i64) (t1 i64) (t2 i64) (t3 i64) (t4 i64) (t5 i64) (t6 i64) (t7 i64)) -> !i64-vec
+    (if (fx<= rem 0)
+      (let* (((ctx !i64-vec) (put ctx 0 t0))
+             ((ctx !i64-vec) (put ctx 1 t1))
+             ((ctx !i64-vec) (put ctx 2 t2))
+             ((ctx !i64-vec) (put ctx 3 t3))
+             ((ctx !i64-vec) (put ctx 4 t4))
+             ((ctx !i64-vec) (put ctx 5 t5))
+             ((ctx !i64-vec) (put ctx 6 t6)))
+        (put ctx 7 t7))
+      (let* (((ctx !i64-vec) (sha256-finish-32 in-st k ctx u0 u1 u2 u3 u4 u5 u6 u7))
+             (i0 (at ctx 0)) (i1 (at ctx 1)) (i2 (at ctx 2)) (i3 (at ctx 3))
+             (i4 (at ctx 4)) (i5 (at ctx 5)) (i6 (at ctx 6)) (i7 (at ctx 7))
+             ((ctx !i64-vec) (sha256-finish-32 out-st k ctx i0 i1 i2 i3 i4 i5 i6 i7))
+             (n0 (at ctx 0)) (n1 (at ctx 1)) (n2 (at ctx 2)) (n3 (at ctx 3))
+             (n4 (at ctx 4)) (n5 (at ctx 5)) (n6 (at ctx 6)) (n7 (at ctx 7)))
+        (pbkdf2-iter-loop in-st out-st (fx- rem 1) k ctx
+          n0 n1 n2 n3 n4 n5 n6 n7
+          (fxxor t0 n0) (fxxor t1 n1) (fxxor t2 n2) (fxxor t3 n3)
+          (fxxor t4 n4) (fxxor t5 n5) (fxxor t6 n6) (fxxor t7 n7)))))
+
+  ;; Compute PBKDF2-HMAC-SHA256 blocks 1..blocks, reusing password midstates and context vector.
+  (def- pbkdf2-blocks-loop ((in-st Sha256State) (out-st Sha256State) (salt str) (iterations i64)
+                            (blocks i64) (idx i64) (acc (list str)) (k i64-vec) (ctx !i64-vec)) -> str
+    (if (fx> idx blocks)
+      (bytes-concat (reverse acc))
+      (let* (((ctx !i64-vec) (hmac-sha256-into in-st out-st (cat salt (bytes-u32-be idx)) k ctx))
+             (a0 (at ctx 0)) (a1 (at ctx 1)) (a2 (at ctx 2)) (a3 (at ctx 3))
+             (a4 (at ctx 4)) (a5 (at ctx 5)) (a6 (at ctx 6)) (a7 (at ctx 7))
+             ((ctx !i64-vec) (pbkdf2-iter-loop in-st out-st (fx- iterations 1) k ctx
+                                    a0 a1 a2 a3 a4 a5 a6 a7 a0 a1 a2 a3 a4 a5 a6 a7))
+             (blk (sha256-words-to-bytes (at ctx 0) (at ctx 1) (at ctx 2) (at ctx 3)
+                                         (at ctx 4) (at ctx 5) (at ctx 6) (at ctx 7))))
+        (pbkdf2-blocks-loop in-st out-st salt iterations blocks (fx+ idx 1) (cons blk acc) k ctx))))
+
+  ;; Derive a dklen-byte key via RFC 2898 / RFC 6070 PBKDF2-HMAC-SHA-256, rejecting non-positive parameters.
+  (def pbkdf2-hmac-sha256 ((password str) (salt str) (iterations i64) (dklen i64)) -> (res/Result str str)
+    (cond
+      ((fx<= iterations 0) (res/Err "crypto: pbkdf2 iterations must be positive"))
+      ((fx<= dklen 0) (res/Err "crypto: pbkdf2 dklen must be positive"))
+      ((fx> dklen 137438953440) (res/Err "crypto: pbkdf2 dklen exceeds maximum"))
+      (t
+       (let* ((blocks (fx/ (fx+ dklen 31) 32))
+              (k (sha256-k))
+              (mid (hmac-sha256-prep password k)))
+         (res/Ok (sub (pbkdf2-blocks-loop (car mid) (cdr mid) salt iterations blocks 1 nil k (i64-vec-make 72 0)) 0 dklen))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. RFC 8439 ChaCha20, Poly1305 and ChaCha20-Poly1305 AEAD
+  ;; ---------------------------------------------------------------------------
+
+  ;; Run n double-rounds (column + diagonal quarter-rounds) of ChaCha20 in unboxed locals.
+  (def- chacha20-rounds ((n i64)
+                         (x0 i64) (x1 i64) (x2 i64) (x3 i64) (x4 i64) (x5 i64) (x6 i64) (x7 i64)
+                         (x8 i64) (x9 i64) (x10 i64) (x11 i64) (x12 i64) (x13 i64) (x14 i64) (x15 i64)
+                         (k0 i64) (k1 i64) (k2 i64) (k3 i64) (k4 i64) (k5 i64) (k6 i64) (k7 i64)
+                         (ctr i64) (n0 i64) (n1 i64) (n2 i64) (data str) (off i64)) -> str
+    (if (fx= n 0)
+      (cat
+        (bytes-u32 (fxxor (u32 (fx+ x0 1634760805)) (bytes-u32-at data off)))
+        (bytes-u32 (fxxor (u32 (fx+ x1 857760878)) (bytes-u32-at data (fx+ off 4))))
+        (bytes-u32 (fxxor (u32 (fx+ x2 2036477234)) (bytes-u32-at data (fx+ off 8))))
+        (bytes-u32 (fxxor (u32 (fx+ x3 1797285236)) (bytes-u32-at data (fx+ off 12))))
+        (bytes-u32 (fxxor (u32 (fx+ x4 k0)) (bytes-u32-at data (fx+ off 16))))
+        (bytes-u32 (fxxor (u32 (fx+ x5 k1)) (bytes-u32-at data (fx+ off 20))))
+        (bytes-u32 (fxxor (u32 (fx+ x6 k2)) (bytes-u32-at data (fx+ off 24))))
+        (bytes-u32 (fxxor (u32 (fx+ x7 k3)) (bytes-u32-at data (fx+ off 28))))
+        (bytes-u32 (fxxor (u32 (fx+ x8 k4)) (bytes-u32-at data (fx+ off 32))))
+        (bytes-u32 (fxxor (u32 (fx+ x9 k5)) (bytes-u32-at data (fx+ off 36))))
+        (bytes-u32 (fxxor (u32 (fx+ x10 k6)) (bytes-u32-at data (fx+ off 40))))
+        (bytes-u32 (fxxor (u32 (fx+ x11 k7)) (bytes-u32-at data (fx+ off 44))))
+        (bytes-u32 (fxxor (u32 (fx+ x12 ctr)) (bytes-u32-at data (fx+ off 48))))
+        (bytes-u32 (fxxor (u32 (fx+ x13 n0)) (bytes-u32-at data (fx+ off 52))))
+        (bytes-u32 (fxxor (u32 (fx+ x14 n1)) (bytes-u32-at data (fx+ off 56))))
+        (bytes-u32 (fxxor (u32 (fx+ x15 n2)) (bytes-u32-at data (fx+ off 60)))))
+      (let* ((x0 (u32 (fx+ x0 x4))) (x12 (rotl32 (fxxor x12 x0) 16))
+             (x8 (u32 (fx+ x8 x12))) (x4 (rotl32 (fxxor x4 x8) 12))
+             (x0 (u32 (fx+ x0 x4))) (x12 (rotl32 (fxxor x12 x0) 8))
+             (x8 (u32 (fx+ x8 x12))) (x4 (rotl32 (fxxor x4 x8) 7))
+             (x1 (u32 (fx+ x1 x5))) (x13 (rotl32 (fxxor x13 x1) 16))
+             (x9 (u32 (fx+ x9 x13))) (x5 (rotl32 (fxxor x5 x9) 12))
+             (x1 (u32 (fx+ x1 x5))) (x13 (rotl32 (fxxor x13 x1) 8))
+             (x9 (u32 (fx+ x9 x13))) (x5 (rotl32 (fxxor x5 x9) 7))
+             (x2 (u32 (fx+ x2 x6))) (x14 (rotl32 (fxxor x14 x2) 16))
+             (x10 (u32 (fx+ x10 x14))) (x6 (rotl32 (fxxor x6 x10) 12))
+             (x2 (u32 (fx+ x2 x6))) (x14 (rotl32 (fxxor x14 x2) 8))
+             (x10 (u32 (fx+ x10 x14))) (x6 (rotl32 (fxxor x6 x10) 7))
+             (x3 (u32 (fx+ x3 x7))) (x15 (rotl32 (fxxor x15 x3) 16))
+             (x11 (u32 (fx+ x11 x15))) (x7 (rotl32 (fxxor x7 x11) 12))
+             (x3 (u32 (fx+ x3 x7))) (x15 (rotl32 (fxxor x15 x3) 8))
+             (x11 (u32 (fx+ x11 x15))) (x7 (rotl32 (fxxor x7 x11) 7))
+             (x0 (u32 (fx+ x0 x5))) (x15 (rotl32 (fxxor x15 x0) 16))
+             (x10 (u32 (fx+ x10 x15))) (x5 (rotl32 (fxxor x5 x10) 12))
+             (x0 (u32 (fx+ x0 x5))) (x15 (rotl32 (fxxor x15 x0) 8))
+             (x10 (u32 (fx+ x10 x15))) (x5 (rotl32 (fxxor x5 x10) 7))
+             (x1 (u32 (fx+ x1 x6))) (x12 (rotl32 (fxxor x12 x1) 16))
+             (x11 (u32 (fx+ x11 x12))) (x6 (rotl32 (fxxor x6 x11) 12))
+             (x1 (u32 (fx+ x1 x6))) (x12 (rotl32 (fxxor x12 x1) 8))
+             (x11 (u32 (fx+ x11 x12))) (x6 (rotl32 (fxxor x6 x11) 7))
+             (x2 (u32 (fx+ x2 x7))) (x13 (rotl32 (fxxor x13 x2) 16))
+             (x8 (u32 (fx+ x8 x13))) (x7 (rotl32 (fxxor x7 x8) 12))
+             (x2 (u32 (fx+ x2 x7))) (x13 (rotl32 (fxxor x13 x2) 8))
+             (x8 (u32 (fx+ x8 x13))) (x7 (rotl32 (fxxor x7 x8) 7))
+             (x3 (u32 (fx+ x3 x4))) (x14 (rotl32 (fxxor x14 x3) 16))
+             (x9 (u32 (fx+ x9 x14))) (x4 (rotl32 (fxxor x4 x9) 12))
+             (x3 (u32 (fx+ x3 x4))) (x14 (rotl32 (fxxor x14 x3) 8))
+             (x9 (u32 (fx+ x9 x14))) (x4 (rotl32 (fxxor x4 x9) 7)))
+        (chacha20-rounds (fx- n 1) x0 x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11 x12 x13 x14 x15
+          k0 k1 k2 k3 k4 k5 k6 k7 ctr n0 n1 n2 data off))))
+
+  ;; XOR 64 bytes at data[off..off+64) with one ChaCha20 keystream block for counter ctr.
+  (def- chacha20-xor64 ((key str) (ctr i64) (nonce str) (data str) (off i64)) -> str
+    (let ((k0 (bytes-u32-at key 0)) (k1 (bytes-u32-at key 4))
+          (k2 (bytes-u32-at key 8)) (k3 (bytes-u32-at key 12))
+          (k4 (bytes-u32-at key 16)) (k5 (bytes-u32-at key 20))
+          (k6 (bytes-u32-at key 24)) (k7 (bytes-u32-at key 28))
+          (n0 (bytes-u32-at nonce 0)) (n1 (bytes-u32-at nonce 4)) (n2 (bytes-u32-at nonce 8)))
+      (chacha20-rounds 10 1634760805 857760878 2036477234 1797285236
+        k0 k1 k2 k3 k4 k5 k6 k7 ctr n0 n1 n2
+        k0 k1 k2 k3 k4 k5 k6 k7 ctr n0 n1 n2 data off)))
+
+  ;; Produce one 64-byte raw ChaCha20 keystream block after callers validate inputs.
+  (def- chacha20-block-raw ((key str) (ctr i64) (nonce str)) -> str
+    (chacha20-xor64 key ctr nonce (zero-bytes 64) 0))
+
+  ;; Validate ChaCha20 key/nonce sizes, u32 counter range, and absence of 32-bit block counter wrap.
+  (def- chacha20-check-inputs ((key str) (ctr i64) (nonce str) (data-len i64)) -> (res/Result bool str)
+    (cond
+      ((not (fx= (len key) 32)) (res/Err "crypto: chacha20 key must be 32 bytes"))
+      ((not (fx= (len nonce) 12)) (res/Err "crypto: chacha20 nonce must be 12 bytes"))
+      ((or (fx< ctr 0) (fx> ctr 4294967295)) (res/Err "crypto: chacha20 counter out of u32 range"))
+      ((and (fx> data-len 0) (fx> (fx+ ctr (fx/ (fx+ data-len 63) 64)) 4294967296))
+       (res/Err "crypto: chacha20 counter overflow"))
+      (t (res/Ok t))))
+
+  ;; Produce one 64-byte RFC 8439 ChaCha20 keystream block.
+  (def chacha20-block ((key str) (counter i64) (nonce str)) -> (res/Result str str)
+    (match (chacha20-check-inputs key counter nonce 64)
+      ((res/Err e) (res/Err e))
+      ((res/Ok _) (res/Ok (chacha20-block-raw key counter nonce)))))
+
+  ;; Stream ChaCha20 XOR over data[off..end) one 64-byte block at a time.
+  (def- chacha20-stream ((key str) (ctr i64) (nonce str) (data str) (off i64) (end i64) (acc (list str))) -> str
+    (let ((rem (fx- end off)))
+      (cond
+        ((fx<= rem 0) (bytes-concat (reverse acc)))
+        ((fx>= rem 64)
+         (chacha20-stream key (fx+ ctr 1) nonce data (fx+ off 64) end
+           (cons (chacha20-xor64 key ctr nonce data off) acc)))
+        (t
+         (bytes-concat
+           (reverse (cons (bytes-xor (sub data off end) (sub (chacha20-block-raw key ctr nonce) 0 rem)) acc)))))))
+
+  ;; Encrypt or decrypt data with RFC 8439 ChaCha20 starting at 32-bit block counter.
+  (def chacha20-xor ((key str) (counter i64) (nonce str) (data str)) -> (res/Result str str)
+    (match (chacha20-check-inputs key counter nonce (len data))
+      ((res/Err e) (res/Err e))
+      ((res/Ok _) (res/Ok (chacha20-stream key counter nonce data 0 (len data) nil)))))
+
+  ;; Finalize Poly1305: carry limbs, select h or h - (2^130 - 5) branch-free, and add s mod 2^128.
+  (def- poly1305-finish ((key str) (h0 i64) (h1 i64) (h2 i64) (h3 i64) (h4 i64)) -> str
+    (let* ((mask 67108863)
+           (h2 (fx+ h2 (fxshr h1 26))) (h1 (fxand h1 mask))
+           (h3 (fx+ h3 (fxshr h2 26))) (h2 (fxand h2 mask))
+           (h4 (fx+ h4 (fxshr h3 26))) (h3 (fxand h3 mask))
+           (h0 (fx+ h0 (fx* (fxshr h4 26) 5))) (h4 (fxand h4 mask))
+           (h1 (fx+ h1 (fxshr h0 26))) (h0 (fxand h0 mask))
+           (h2 (fx+ h2 (fxshr h1 26))) (h1 (fxand h1 mask))
+           (g0 (fx+ h0 5))
+           (g1 (fx+ h1 (fxshr g0 26))) (g0 (fxand g0 mask))
+           (g2 (fx+ h2 (fxshr g1 26))) (g1 (fxand g1 mask))
+           (g3 (fx+ h3 (fxshr g2 26))) (g2 (fxand g2 mask))
+           (g4 (fx- (fx+ h4 (fxshr g3 26)) 67108864)) (g3 (fxand g3 mask))
+           (keep (fxshr g4 26))
+           (reduce (fxxor keep -1))
+           (h0 (fxor (fxand h0 keep) (fxand g0 reduce)))
+           (h1 (fxor (fxand h1 keep) (fxand g1 reduce)))
+           (h2 (fxor (fxand h2 keep) (fxand g2 reduce)))
+           (h3 (fxor (fxand h3 keep) (fxand g3 reduce)))
+           (h4 (fxor (fxand h4 keep) (fxand g4 reduce)))
+           (f0 (fx+ (u32 (fxor h0 (fxshl h1 26))) (bytes-u32-at key 16)))
+           (f1 (fx+ (fx+ (u32 (fxor (fxshr h1 6) (fxshl h2 20))) (bytes-u32-at key 20)) (fxshr f0 32)))
+           (f2 (fx+ (fx+ (u32 (fxor (fxshr h2 12) (fxshl h3 14))) (bytes-u32-at key 24)) (fxshr f1 32)))
+           (f3 (fx+ (fx+ (u32 (fxor (fxshr h3 18) (fxshl h4 8))) (bytes-u32-at key 28)) (fxshr f2 32))))
+      (cat (bytes-u32 f0) (bytes-u32 f1) (bytes-u32 f2) (bytes-u32 f3))))
+
+  ;; Absorb 16-byte blocks from msg[i..n) and subsequent segments using five 26-bit radix limbs.
+  (def- poly1305-loop ((key str) (msg str) (i i64) (n i64) (segs (list (pair str i64))) (padded bool)
+                       (r0 i64) (r1 i64) (r2 i64) (r3 i64) (r4 i64)
+                       (h0 i64) (h1 i64) (h2 i64) (h3 i64) (h4 i64)) -> str
+    (let ((remaining (fx- n i)))
+      (cond
+        ((fx> remaining 0)
+         (let* ((mask 67108863)
+                (full (or padded (fx>= remaining 16)))
+                (block (cond
+                         ((fx>= remaining 16) msg)
+                         (padded (cat (sub msg i n) (zero-bytes 16)))
+                         (t (cat (sub msg i n) (bytes-u64 1) (bytes-u64 0)))))
+                (off (if (fx>= remaining 16) i 0))
+                (hibit (if full 16777216 0))
+                (h0 (fx+ h0 (fxand (bytes-u32-at block off) mask)))
+                (h1 (fx+ h1 (fxand (fxshr (bytes-u32-at block (fx+ off 3)) 2) mask)))
+                (h2 (fx+ h2 (fxand (fxshr (bytes-u32-at block (fx+ off 6)) 4) mask)))
+                (h3 (fx+ h3 (fxand (fxshr (bytes-u32-at block (fx+ off 9)) 6) mask)))
+                (h4 (fx+ h4 (fx+ (fxshr (bytes-u32-at block (fx+ off 12)) 8) hibit)))
+                (s1 (fx* r1 5)) (s2 (fx* r2 5)) (s3 (fx* r3 5)) (s4 (fx* r4 5))
+                (d0 (fx+ (fx+ (fx* h0 r0) (fx* h1 s4)) (fx+ (fx* h2 s3) (fx+ (fx* h3 s2) (fx* h4 s1)))))
+                (d1 (fx+ (fx+ (fx* h0 r1) (fx* h1 r0)) (fx+ (fx* h2 s4) (fx+ (fx* h3 s3) (fx* h4 s2)))))
+                (d2 (fx+ (fx+ (fx* h0 r2) (fx* h1 r1)) (fx+ (fx* h2 r0) (fx+ (fx* h3 s4) (fx* h4 s3)))))
+                (d3 (fx+ (fx+ (fx* h0 r3) (fx* h1 r2)) (fx+ (fx* h2 r1) (fx+ (fx* h3 r0) (fx* h4 s4)))))
+                (d4 (fx+ (fx+ (fx* h0 r4) (fx* h1 r3)) (fx+ (fx* h2 r2) (fx+ (fx* h3 r1) (fx* h4 r0)))))
+                (d1 (fx+ d1 (fxshr d0 26)))
+                (d2 (fx+ d2 (fxshr d1 26)))
+                (d3 (fx+ d3 (fxshr d2 26)))
+                (d4 (fx+ d4 (fxshr d3 26)))
+                (a0 (fx+ (fxand d0 mask) (fx* (fxshr d4 26) 5))))
+           (poly1305-loop key msg (fx+ i 16) n segs padded r0 r1 r2 r3 r4
+             (fxand a0 mask) (fx+ (fxand d1 mask) (fxshr a0 26))
+             (fxand d2 mask) (fxand d3 mask) (fxand d4 mask))))
+        ((null segs) (poly1305-finish key h0 h1 h2 h3 h4))
+        (t
+         (let ((seg (car segs)))
+           (poly1305-loop key (car seg) 0 (cdr seg) (cdr segs) padded r0 r1 r2 r3 r4 h0 h1 h2 h3 h4))))))
+
+  ;; Clamp Poly1305 r into five 26-bit limbs and authenticate msg[0..n) followed by segs.
+  (def- poly1305-run ((key str) (msg str) (n i64) (segs (list (pair str i64))) (padded bool)) -> str
+    (poly1305-loop key msg 0 n segs padded
+      (fxand (bytes-u32-at key 0) 67108863)
+      (fxand (fxshr (bytes-u32-at key 3) 2) 67108611)
+      (fxand (fxshr (bytes-u32-at key 6) 4) 67092735)
+      (fxand (fxshr (bytes-u32-at key 9) 6) 66076671)
+      (fxand (fxshr (bytes-u32-at key 12) 8) 1048575)
+      0 0 0 0 0))
+
+  ;; Compute the 16-byte RFC 8439 Poly1305 MAC of msg under a 32-byte one-time key.
+  (def poly1305-mac ((key str) (msg str)) -> (res/Result str str)
+    (if (not (fx= (len key) 32))
+      (res/Err "crypto: poly1305 key must be 32 bytes")
+      (res/Ok (poly1305-run key msg (len msg) nil nil))))
+
+  ;; Compute the RFC 8439 Section 2.8 Poly1305 tag over aad, ct[0..ct-len), and their 64-bit lengths.
+  (def- aead-tag ((poly-key str) (aad str) (ct str) (ct-len i64)) -> str
+    (poly1305-run poly-key aad (len aad)
+      (list (cons ct ct-len) (cons (cat (bytes-u64 (len aad)) (bytes-u64 ct-len)) 16))
+      t))
+
+  ;; Encrypt and authenticate plaintext with RFC 8439 ChaCha20-Poly1305, returning ciphertext || tag16.
+  (def chacha20-poly1305-seal ((key str) (nonce str) (aad str) (plaintext str)) -> (res/Result str str)
+    (match (chacha20-check-inputs key 1 nonce (len plaintext))
+      ((res/Err e) (res/Err e))
+      ((res/Ok _)
+       (let* ((poly-key (sub (chacha20-block-raw key 0 nonce) 0 32))
+              (ct (chacha20-stream key 1 nonce plaintext 0 (len plaintext) nil)))
+         (res/Ok (cat ct (aead-tag poly-key aad ct (len ct))))))))
+
+  ;; Verify the 16-byte tag in constant time and decrypt RFC 8439 ChaCha20-Poly1305 ciphertext || tag16.
+  (def chacha20-poly1305-open ((key str) (nonce str) (aad str) (ciphertext-tag str)) -> (res/Result str str)
+    (let ((total (len ciphertext-tag)))
+      (cond
+        ((not (fx= (len key) 32)) (res/Err "crypto: chacha20 key must be 32 bytes"))
+        ((not (fx= (len nonce) 12)) (res/Err "crypto: chacha20 nonce must be 12 bytes"))
+        ((fx< total 16) (res/Err "crypto: aead ciphertext shorter than 16-byte tag"))
+        (t
+         (let ((ct-len (fx- total 16)))
+           (match (chacha20-check-inputs key 1 nonce ct-len)
+             ((res/Err e) (res/Err e))
+             ((res/Ok _)
+              (let* ((poly-key (sub (chacha20-block-raw key 0 nonce) 0 32))
+                     (expected (aead-tag poly-key aad ciphertext-tag ct-len)))
+                (if (ct-eq (sub ciphertext-tag ct-len total) expected)
+                  (res/Ok (chacha20-stream key 1 nonce ciphertext-tag 0 ct-len nil))
+                  (res/Err "crypto: aead authentication failed"))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. GF(2^255 - 19) field arithmetic (15 radix-2^17 limbs) and RFC 7748 X25519
+  ;; ---------------------------------------------------------------------------
+
+  ;; Field element modulo 2^255 - 19 stored in 15 unsigned 17-bit limbs.
+  (type Field i64-vec)
+
+  ;; Pack 15 reduced 17-bit limbs into a single Field vector using in-place FBIP writes (zero list alloc).
+  (def- fp-pack ((v0 i64) (v1 i64) (v2 i64) (v3 i64) (v4 i64) (v5 i64) (v6 i64) (v7 i64)
+                 (v8 i64) (v9 i64) (v10 i64) (v11 i64) (v12 i64) (v13 i64) (v14 i64)) -> Field
+    (let* (((r !i64-vec) (i64-vec-make 15 0))
+           ((r !i64-vec) (put r 0 v0))
+           ((r !i64-vec) (put r 1 v1))
+           ((r !i64-vec) (put r 2 v2))
+           ((r !i64-vec) (put r 3 v3))
+           ((r !i64-vec) (put r 4 v4))
+           ((r !i64-vec) (put r 5 v5))
+           ((r !i64-vec) (put r 6 v6))
+           ((r !i64-vec) (put r 7 v7))
+           ((r !i64-vec) (put r 8 v8))
+           ((r !i64-vec) (put r 9 v9))
+           ((r !i64-vec) (put r 10 v10))
+           ((r !i64-vec) (put r 11 v11))
+           ((r !i64-vec) (put r 12 v12))
+           ((r !i64-vec) (put r 13 v13))
+           ((r !i64-vec) (put r 14 v14)))
+      r))
+
+  ;; Reduce 15 unreduced limb sums through three carry passes modulo 2^255 - 19 into [0, 2^17) limbs.
+  (def- fp-reduce ((v0 i64) (v1 i64) (v2 i64) (v3 i64) (v4 i64) (v5 i64) (v6 i64) (v7 i64)
+                   (v8 i64) (v9 i64) (v10 i64) (v11 i64) (v12 i64) (v13 i64) (v14 i64)) -> Field
+    (let* ((c (fxshr v0 17)) (v0 (fxand v0 131071))
+           (v1 (fx+ v1 c)) (c (fxshr v1 17)) (v1 (fxand v1 131071))
+           (v2 (fx+ v2 c)) (c (fxshr v2 17)) (v2 (fxand v2 131071))
+           (v3 (fx+ v3 c)) (c (fxshr v3 17)) (v3 (fxand v3 131071))
+           (v4 (fx+ v4 c)) (c (fxshr v4 17)) (v4 (fxand v4 131071))
+           (v5 (fx+ v5 c)) (c (fxshr v5 17)) (v5 (fxand v5 131071))
+           (v6 (fx+ v6 c)) (c (fxshr v6 17)) (v6 (fxand v6 131071))
+           (v7 (fx+ v7 c)) (c (fxshr v7 17)) (v7 (fxand v7 131071))
+           (v8 (fx+ v8 c)) (c (fxshr v8 17)) (v8 (fxand v8 131071))
+           (v9 (fx+ v9 c)) (c (fxshr v9 17)) (v9 (fxand v9 131071))
+           (v10 (fx+ v10 c)) (c (fxshr v10 17)) (v10 (fxand v10 131071))
+           (v11 (fx+ v11 c)) (c (fxshr v11 17)) (v11 (fxand v11 131071))
+           (v12 (fx+ v12 c)) (c (fxshr v12 17)) (v12 (fxand v12 131071))
+           (v13 (fx+ v13 c)) (c (fxshr v13 17)) (v13 (fxand v13 131071))
+           (v14 (fx+ v14 c)) (c (fxshr v14 17)) (v14 (fxand v14 131071))
+           (v0 (fx+ v0 (fx* c 19)))
+           (c (fxshr v0 17)) (v0 (fxand v0 131071))
+           (v1 (fx+ v1 c)) (c (fxshr v1 17)) (v1 (fxand v1 131071))
+           (v2 (fx+ v2 c)) (c (fxshr v2 17)) (v2 (fxand v2 131071))
+           (v3 (fx+ v3 c)) (c (fxshr v3 17)) (v3 (fxand v3 131071))
+           (v4 (fx+ v4 c)) (c (fxshr v4 17)) (v4 (fxand v4 131071))
+           (v5 (fx+ v5 c)) (c (fxshr v5 17)) (v5 (fxand v5 131071))
+           (v6 (fx+ v6 c)) (c (fxshr v6 17)) (v6 (fxand v6 131071))
+           (v7 (fx+ v7 c)) (c (fxshr v7 17)) (v7 (fxand v7 131071))
+           (v8 (fx+ v8 c)) (c (fxshr v8 17)) (v8 (fxand v8 131071))
+           (v9 (fx+ v9 c)) (c (fxshr v9 17)) (v9 (fxand v9 131071))
+           (v10 (fx+ v10 c)) (c (fxshr v10 17)) (v10 (fxand v10 131071))
+           (v11 (fx+ v11 c)) (c (fxshr v11 17)) (v11 (fxand v11 131071))
+           (v12 (fx+ v12 c)) (c (fxshr v12 17)) (v12 (fxand v12 131071))
+           (v13 (fx+ v13 c)) (c (fxshr v13 17)) (v13 (fxand v13 131071))
+           (v14 (fx+ v14 c)) (c (fxshr v14 17)) (v14 (fxand v14 131071))
+           (v0 (fx+ v0 (fx* c 19)))
+           (c (fxshr v0 17)) (v0 (fxand v0 131071))
+           (v1 (fx+ v1 c)) (c (fxshr v1 17)) (v1 (fxand v1 131071))
+           (v2 (fx+ v2 c)) (c (fxshr v2 17)) (v2 (fxand v2 131071))
+           (v3 (fx+ v3 c)) (c (fxshr v3 17)) (v3 (fxand v3 131071))
+           (v4 (fx+ v4 c)) (c (fxshr v4 17)) (v4 (fxand v4 131071))
+           (v5 (fx+ v5 c)) (c (fxshr v5 17)) (v5 (fxand v5 131071))
+           (v6 (fx+ v6 c)) (c (fxshr v6 17)) (v6 (fxand v6 131071))
+           (v7 (fx+ v7 c)) (c (fxshr v7 17)) (v7 (fxand v7 131071))
+           (v8 (fx+ v8 c)) (c (fxshr v8 17)) (v8 (fxand v8 131071))
+           (v9 (fx+ v9 c)) (c (fxshr v9 17)) (v9 (fxand v9 131071))
+           (v10 (fx+ v10 c)) (c (fxshr v10 17)) (v10 (fxand v10 131071))
+           (v11 (fx+ v11 c)) (c (fxshr v11 17)) (v11 (fxand v11 131071))
+           (v12 (fx+ v12 c)) (c (fxshr v12 17)) (v12 (fxand v12 131071))
+           (v13 (fx+ v13 c)) (c (fxshr v13 17)) (v13 (fxand v13 131071))
+           (v14 (fx+ v14 c)) (c (fxshr v14 17)) (v14 (fxand v14 131071))
+           (v0 (fx+ v0 (fx* c 19))))
+      (fp-pack v0 v1 v2 v3 v4 v5 v6 v7 v8 v9 v10 v11 v12 v13 v14)))
+
+  ;; Add two field elements modulo 2^255 - 19.
+  (def- fp-add ((a Field) (b Field)) -> Field
+    (fp-reduce (fx+ (at a 0) (at b 0)) (fx+ (at a 1) (at b 1)) (fx+ (at a 2) (at b 2))
+               (fx+ (at a 3) (at b 3)) (fx+ (at a 4) (at b 4)) (fx+ (at a 5) (at b 5))
+               (fx+ (at a 6) (at b 6)) (fx+ (at a 7) (at b 7)) (fx+ (at a 8) (at b 8))
+               (fx+ (at a 9) (at b 9)) (fx+ (at a 10) (at b 10)) (fx+ (at a 11) (at b 11))
+               (fx+ (at a 12) (at b 12)) (fx+ (at a 13) (at b 13)) (fx+ (at a 14) (at b 14))))
+
+  ;; Subtract two field elements modulo 2^255 - 19 with arithmetic carry propagation.
+  (def- fp-sub ((a Field) (b Field)) -> Field
+    (fp-reduce (fx- (at a 0) (at b 0)) (fx- (at a 1) (at b 1)) (fx- (at a 2) (at b 2))
+               (fx- (at a 3) (at b 3)) (fx- (at a 4) (at b 4)) (fx- (at a 5) (at b 5))
+               (fx- (at a 6) (at b 6)) (fx- (at a 7) (at b 7)) (fx- (at a 8) (at b 8))
+               (fx- (at a 9) (at b 9)) (fx- (at a 10) (at b 10)) (fx- (at a 11) (at b 11))
+               (fx- (at a 12) (at b 12)) (fx- (at a 13) (at b 13)) (fx- (at a 14) (at b 14))))
+
+  ;; Multiply two field elements modulo 2^255 - 19 (all intermediate sums stay below 2^43).
+  (def- fp-mul ((a Field) (b Field)) -> Field
+    (let* ((a0 (at a 0)) (a1 (at a 1)) (a2 (at a 2)) (a3 (at a 3)) (a4 (at a 4))
+           (a5 (at a 5)) (a6 (at a 6)) (a7 (at a 7)) (a8 (at a 8)) (a9 (at a 9))
+           (a10 (at a 10)) (a11 (at a 11)) (a12 (at a 12)) (a13 (at a 13)) (a14 (at a 14))
+           (b0 (at b 0)) (b1 (at b 1)) (b2 (at b 2)) (b3 (at b 3)) (b4 (at b 4))
+           (b5 (at b 5)) (b6 (at b 6)) (b7 (at b 7)) (b8 (at b 8)) (b9 (at b 9))
+           (b10 (at b 10)) (b11 (at b 11)) (b12 (at b 12)) (b13 (at b 13)) (b14 (at b 14)))
+      (fp-reduce
+        (fx+ (fx* a0 b0)
+             (fx* 19 (fx+ (fx+ (fx+ (fx* a1 b14) (fx+ (fx* a2 b13) (fx* a3 b12)))
+                               (fx+ (fx+ (fx* a4 b11) (fx* a5 b10)) (fx+ (fx* a6 b9) (fx* a7 b8))))
+                          (fx+ (fx+ (fx* a8 b7) (fx+ (fx* a9 b6) (fx* a10 b5)))
+                               (fx+ (fx+ (fx* a11 b4) (fx* a12 b3)) (fx+ (fx* a13 b2) (fx* a14 b1)))))))
+        (fx+ (fx+ (fx* a0 b1) (fx* a1 b0))
+             (fx* 19 (fx+ (fx+ (fx+ (fx* a2 b14) (fx+ (fx* a3 b13) (fx* a4 b12)))
+                               (fx+ (fx* a5 b11) (fx+ (fx* a6 b10) (fx* a7 b9))))
+                          (fx+ (fx+ (fx* a8 b8) (fx+ (fx* a9 b7) (fx* a10 b6)))
+                               (fx+ (fx+ (fx* a11 b5) (fx* a12 b4)) (fx+ (fx* a13 b3) (fx* a14 b2)))))))
+        (fx+ (fx+ (fx* a0 b2) (fx+ (fx* a1 b1) (fx* a2 b0)))
+             (fx* 19 (fx+ (fx+ (fx+ (fx* a3 b14) (fx+ (fx* a4 b13) (fx* a5 b12)))
+                               (fx+ (fx* a6 b11) (fx+ (fx* a7 b10) (fx* a8 b9))))
+                          (fx+ (fx+ (fx* a9 b8) (fx+ (fx* a10 b7) (fx* a11 b6)))
+                               (fx+ (fx* a12 b5) (fx+ (fx* a13 b4) (fx* a14 b3)))))))
+        (fx+ (fx+ (fx+ (fx* a0 b3) (fx* a1 b2)) (fx+ (fx* a2 b1) (fx* a3 b0)))
+             (fx* 19 (fx+ (fx+ (fx+ (fx* a4 b14) (fx* a5 b13))
+                               (fx+ (fx* a6 b12) (fx+ (fx* a7 b11) (fx* a8 b10))))
+                          (fx+ (fx+ (fx* a9 b9) (fx+ (fx* a10 b8) (fx* a11 b7)))
+                               (fx+ (fx* a12 b6) (fx+ (fx* a13 b5) (fx* a14 b4)))))))
+        (fx+ (fx+ (fx+ (fx* a0 b4) (fx* a1 b3)) (fx+ (fx* a2 b2) (fx+ (fx* a3 b1) (fx* a4 b0))))
+             (fx* 19 (fx+ (fx+ (fx+ (fx* a5 b14) (fx* a6 b13))
+                               (fx+ (fx* a7 b12) (fx+ (fx* a8 b11) (fx* a9 b10))))
+                          (fx+ (fx+ (fx* a10 b9) (fx* a11 b8))
+                               (fx+ (fx* a12 b7) (fx+ (fx* a13 b6) (fx* a14 b5)))))))
+        (fx+ (fx+ (fx+ (fx* a0 b5) (fx+ (fx* a1 b4) (fx* a2 b3)))
+                  (fx+ (fx* a3 b2) (fx+ (fx* a4 b1) (fx* a5 b0))))
+             (fx* 19 (fx+ (fx+ (fx+ (fx* a6 b14) (fx* a7 b13)) (fx+ (fx* a8 b12) (fx* a9 b11)))
+                          (fx+ (fx+ (fx* a10 b10) (fx* a11 b9))
+                               (fx+ (fx* a12 b8) (fx+ (fx* a13 b7) (fx* a14 b6)))))))
+        (fx+ (fx+ (fx+ (fx* a0 b6) (fx+ (fx* a1 b5) (fx* a2 b4)))
+                  (fx+ (fx+ (fx* a3 b3) (fx* a4 b2)) (fx+ (fx* a5 b1) (fx* a6 b0))))
+             (fx* 19 (fx+ (fx+ (fx+ (fx* a7 b14) (fx* a8 b13)) (fx+ (fx* a9 b12) (fx* a10 b11)))
+                          (fx+ (fx+ (fx* a11 b10) (fx* a12 b9)) (fx+ (fx* a13 b8) (fx* a14 b7))))))
+        (fx+ (fx+ (fx+ (fx+ (fx* a0 b7) (fx* a1 b6)) (fx+ (fx* a2 b5) (fx* a3 b4)))
+                  (fx+ (fx+ (fx* a4 b3) (fx* a5 b2)) (fx+ (fx* a6 b1) (fx* a7 b0))))
+             (fx* 19 (fx+ (fx+ (fx* a8 b14) (fx+ (fx* a9 b13) (fx* a10 b12)))
+                          (fx+ (fx+ (fx* a11 b11) (fx* a12 b10)) (fx+ (fx* a13 b9) (fx* a14 b8))))))
+        (fx+ (fx+ (fx+ (fx+ (fx* a0 b8) (fx* a1 b7)) (fx+ (fx* a2 b6) (fx* a3 b5)))
+                  (fx+ (fx+ (fx* a4 b4) (fx* a5 b3)) (fx+ (fx* a6 b2) (fx+ (fx* a7 b1) (fx* a8 b0)))))
+             (fx* 19 (fx+ (fx+ (fx* a9 b14) (fx+ (fx* a10 b13) (fx* a11 b12)))
+                          (fx+ (fx* a12 b11) (fx+ (fx* a13 b10) (fx* a14 b9))))))
+        (fx+ (fx+ (fx+ (fx+ (fx* a0 b9) (fx* a1 b8)) (fx+ (fx* a2 b7) (fx+ (fx* a3 b6) (fx* a4 b5))))
+                  (fx+ (fx+ (fx* a5 b4) (fx* a6 b3)) (fx+ (fx* a7 b2) (fx+ (fx* a8 b1) (fx* a9 b0)))))
+             (fx* 19 (fx+ (fx+ (fx* a10 b14) (fx* a11 b13))
+                          (fx+ (fx* a12 b12) (fx+ (fx* a13 b11) (fx* a14 b10))))))
+        (fx+ (fx+ (fx+ (fx+ (fx* a0 b10) (fx* a1 b9)) (fx+ (fx* a2 b8) (fx+ (fx* a3 b7) (fx* a4 b6))))
+                  (fx+ (fx+ (fx* a5 b5) (fx+ (fx* a6 b4) (fx* a7 b3)))
+                       (fx+ (fx* a8 b2) (fx+ (fx* a9 b1) (fx* a10 b0)))))
+             (fx* 19 (fx+ (fx+ (fx* a11 b14) (fx* a12 b13)) (fx+ (fx* a13 b12) (fx* a14 b11)))))
+        (fx+ (fx+ (fx+ (fx+ (fx* a0 b11) (fx+ (fx* a1 b10) (fx* a2 b9)))
+                       (fx+ (fx* a3 b8) (fx+ (fx* a4 b7) (fx* a5 b6))))
+                  (fx+ (fx+ (fx* a6 b5) (fx+ (fx* a7 b4) (fx* a8 b3)))
+                       (fx+ (fx* a9 b2) (fx+ (fx* a10 b1) (fx* a11 b0)))))
+             (fx* 19 (fx+ (fx* a12 b14) (fx+ (fx* a13 b13) (fx* a14 b12)))))
+        (fx+ (fx+ (fx+ (fx+ (fx* a0 b12) (fx+ (fx* a1 b11) (fx* a2 b10)))
+                       (fx+ (fx* a3 b9) (fx+ (fx* a4 b8) (fx* a5 b7))))
+                  (fx+ (fx+ (fx* a6 b6) (fx+ (fx* a7 b5) (fx* a8 b4)))
+                       (fx+ (fx+ (fx* a9 b3) (fx* a10 b2)) (fx+ (fx* a11 b1) (fx* a12 b0)))))
+             (fx* 19 (fx+ (fx* a13 b14) (fx* a14 b13))))
+        (fx+ (fx+ (fx+ (fx+ (fx* a0 b13) (fx+ (fx* a1 b12) (fx* a2 b11)))
+                       (fx+ (fx+ (fx* a3 b10) (fx* a4 b9)) (fx+ (fx* a5 b8) (fx* a6 b7))))
+                  (fx+ (fx+ (fx* a7 b6) (fx+ (fx* a8 b5) (fx* a9 b4)))
+                       (fx+ (fx+ (fx* a10 b3) (fx* a11 b2)) (fx+ (fx* a12 b1) (fx* a13 b0)))))
+             (fx* 19 (fx* a14 b14)))
+        (fx+ (fx+ (fx+ (fx* a0 b14) (fx+ (fx* a1 b13) (fx* a2 b12)))
+                  (fx+ (fx+ (fx* a3 b11) (fx* a4 b10)) (fx+ (fx* a5 b9) (fx* a6 b8))))
+             (fx+ (fx+ (fx+ (fx* a7 b7) (fx* a8 b6)) (fx+ (fx* a9 b5) (fx* a10 b4)))
+                  (fx+ (fx+ (fx* a11 b3) (fx* a12 b2)) (fx+ (fx* a13 b1) (fx* a14 b0))))))))
+
+  ;; Square a field element modulo 2^255 - 19 exploiting symmetric cross-terms.
+  (def- fp-square ((a Field)) -> Field
+    (let* ((a0 (at a 0)) (a1 (at a 1)) (a2 (at a 2)) (a3 (at a 3)) (a4 (at a 4))
+           (a5 (at a 5)) (a6 (at a 6)) (a7 (at a 7)) (a8 (at a 8)) (a9 (at a 9))
+           (a10 (at a 10)) (a11 (at a 11)) (a12 (at a 12)) (a13 (at a 13)) (a14 (at a 14)))
+      (fp-reduce
+        (fx+ (fx* a0 a0)
+             (fx* 38 (fx+ (fx+ (fx* a1 a14) (fx+ (fx* a2 a13) (fx* a3 a12)))
+                          (fx+ (fx+ (fx* a4 a11) (fx* a5 a10)) (fx+ (fx* a6 a9) (fx* a7 a8))))))
+        (fx+ (fx* 2 (fx* a0 a1))
+             (fx+ (fx* 19 (fx* a8 a8))
+                  (fx* 38 (fx+ (fx+ (fx* a2 a14) (fx+ (fx* a3 a13) (fx* a4 a12)))
+                               (fx+ (fx* a5 a11) (fx+ (fx* a6 a10) (fx* a7 a9)))))))
+        (fx+ (fx* a1 a1)
+             (fx+ (fx* 2 (fx* a0 a2))
+                  (fx* 38 (fx+ (fx+ (fx* a3 a14) (fx+ (fx* a4 a13) (fx* a5 a12)))
+                               (fx+ (fx* a6 a11) (fx+ (fx* a7 a10) (fx* a8 a9)))))))
+        (fx+ (fx* 2 (fx+ (fx* a0 a3) (fx* a1 a2)))
+             (fx+ (fx* 19 (fx* a9 a9))
+                  (fx* 38 (fx+ (fx+ (fx* a4 a14) (fx* a5 a13))
+                               (fx+ (fx* a6 a12) (fx+ (fx* a7 a11) (fx* a8 a10)))))))
+        (fx+ (fx* a2 a2)
+             (fx+ (fx* 2 (fx+ (fx* a0 a4) (fx* a1 a3)))
+                  (fx* 38 (fx+ (fx+ (fx* a5 a14) (fx* a6 a13))
+                               (fx+ (fx* a7 a12) (fx+ (fx* a8 a11) (fx* a9 a10)))))))
+        (fx+ (fx* 2 (fx+ (fx* a0 a5) (fx+ (fx* a1 a4) (fx* a2 a3))))
+             (fx+ (fx* 19 (fx* a10 a10))
+                  (fx* 38 (fx+ (fx+ (fx* a6 a14) (fx* a7 a13)) (fx+ (fx* a8 a12) (fx* a9 a11))))))
+        (fx+ (fx* a3 a3)
+             (fx+ (fx* 2 (fx+ (fx* a0 a6) (fx+ (fx* a1 a5) (fx* a2 a4))))
+                  (fx* 38 (fx+ (fx+ (fx* a7 a14) (fx* a8 a13)) (fx+ (fx* a9 a12) (fx* a10 a11))))))
+        (fx+ (fx* 2 (fx+ (fx+ (fx* a0 a7) (fx* a1 a6)) (fx+ (fx* a2 a5) (fx* a3 a4))))
+             (fx+ (fx* 19 (fx* a11 a11))
+                  (fx* 38 (fx+ (fx* a8 a14) (fx+ (fx* a9 a13) (fx* a10 a12))))))
+        (fx+ (fx* a4 a4)
+             (fx+ (fx* 2 (fx+ (fx+ (fx* a0 a8) (fx* a1 a7)) (fx+ (fx* a2 a6) (fx* a3 a5))))
+                  (fx* 38 (fx+ (fx* a9 a14) (fx+ (fx* a10 a13) (fx* a11 a12))))))
+        (fx+ (fx* 2 (fx+ (fx+ (fx* a0 a9) (fx* a1 a8)) (fx+ (fx* a2 a7) (fx+ (fx* a3 a6) (fx* a4 a5)))))
+             (fx+ (fx* 19 (fx* a12 a12)) (fx* 38 (fx+ (fx* a10 a14) (fx* a11 a13)))))
+        (fx+ (fx* a5 a5)
+             (fx+ (fx* 2 (fx+ (fx+ (fx* a0 a10) (fx* a1 a9)) (fx+ (fx* a2 a8) (fx+ (fx* a3 a7) (fx* a4 a6)))))
+                  (fx* 38 (fx+ (fx* a11 a14) (fx* a12 a13)))))
+        (fx+ (fx* 2 (fx+ (fx+ (fx* a0 a11) (fx+ (fx* a1 a10) (fx* a2 a9)))
+                         (fx+ (fx* a3 a8) (fx+ (fx* a4 a7) (fx* a5 a6)))))
+             (fx+ (fx* 19 (fx* a13 a13)) (fx* 38 (fx* a12 a14))))
+        (fx+ (fx* a6 a6)
+             (fx+ (fx* 2 (fx+ (fx+ (fx* a0 a12) (fx+ (fx* a1 a11) (fx* a2 a10)))
+                              (fx+ (fx* a3 a9) (fx+ (fx* a4 a8) (fx* a5 a7)))))
+                  (fx* 38 (fx* a13 a14))))
+        (fx+ (fx* 2 (fx+ (fx+ (fx* a0 a13) (fx+ (fx* a1 a12) (fx* a2 a11)))
+                         (fx+ (fx+ (fx* a3 a10) (fx* a4 a9)) (fx+ (fx* a5 a8) (fx* a6 a7)))))
+             (fx* 19 (fx* a14 a14)))
+        (fx+ (fx* a7 a7)
+             (fx* 2 (fx+ (fx+ (fx* a0 a14) (fx+ (fx* a1 a13) (fx* a2 a12)))
+                         (fx+ (fx+ (fx* a3 a11) (fx* a4 a10)) (fx+ (fx* a5 a9) (fx* a6 a8)))))))))
+
+  ;; Scale a field element by a small non-negative constant k (used for A24 = 121665).
+  (def- fp-scale ((a Field) (k i64)) -> Field
+    (fp-reduce (fx* k (at a 0)) (fx* k (at a 1)) (fx* k (at a 2)) (fx* k (at a 3)) (fx* k (at a 4))
+               (fx* k (at a 5)) (fx* k (at a 6)) (fx* k (at a 7)) (fx* k (at a 8)) (fx* k (at a 9))
+               (fx* k (at a 10)) (fx* k (at a 11)) (fx* k (at a 12)) (fx* k (at a 13)) (fx* k (at a 14))))
+
+  ;; Construct a small field constant x in [0, 2^17).
+  (def- fp-small ((x i64)) -> Field
+    (put (i64-vec-make 15 0) 0 x))
+
+  ;; Load 255 little-endian bits from a 32-byte string into 15 17-bit limbs, masking bit 255.
+  (def- fp-load ((s str) (i i64) (v !i64-vec)) -> Field
+    (if (fx= i 15)
+      v
+      (let* ((bit (fx* i 17))
+             (off (fxshr bit 3))
+             (x (fxor (byte s off) (fxor (fxshl (byte s (fx+ off 1)) 8) (fxshl (byte s (fx+ off 2)) 16))))
+             ((v !i64-vec) (put v i (fxand (fxshr x (fxand bit 7)) 131071))))
+        (fp-load s (fx+ i 1) v))))
+
+  ;; Check without early exits whether limbs 1..14 are all equal to 2^17 - 1.
+  (def- fp-high-diff ((v Field) (i i64) (d i64)) -> i64
+    (if (fx= i 15)
+      d
+      (fp-high-diff v (fx+ i 1) (fxor d (fxxor (at v i) 131071)))))
+
+  ;; Serialize a canonical field element into 32 little-endian bytes using masked limbs.
+  (def- fp-store ((v Field) (low i64) (high-mask i64) (i i64) (acc (list str))) -> str
+    (if (fx< i 0)
+      (bytes-concat acc)
+      (let* ((bit (fx* i 8))
+             (j (fx/ bit 17))
+             (shift (fxmod bit 17))
+             (a (if (fx= j 0) low (fxand high-mask (at v j))))
+             (b (if (fx= j 14) 0 (fxand high-mask (at v (fx+ j 1)))))
+             (x (fxor a (fxshl b 17))))
+        (fp-store v low high-mask (fx- i 1) (cons (bytes-byte (fxshr x shift)) acc)))))
+
+  ;; Canonicalize a field element in [0, 2^255) modulo 2^255 - 19 into 32 little-endian bytes branch-free.
+  (def- fp-to-bytes ((v Field)) -> str
+    (let* ((lo (at v 0))
+           (sub-mask (fxand (fxshr (fx- (fp-high-diff v 1 0) 1) 17) (fx- (fxshr (fx+ lo 19) 17))))
+           (low (fx- lo (fxand sub-mask 131053))))
+      (fp-store v low (fxxor sub-mask -1) 31 nil)))
+
+  ;; Compare two field elements by their canonical 32-byte encodings in constant time.
+  (def- fp-eq ((a Field) (b Field)) -> bool
+    (ct-eq (fp-to-bytes a) (fp-to-bytes b)))
+
+  ;; Select limb i from a (mask = 0) or b (mask = -1) without branching.
+  (def- fp-select-limb ((a Field) (b Field) (mask i64) (i i64)) -> i64
+    (let ((x (at a i)))
+      (fxxor x (fxand mask (fxxor x (at b i))))))
+
+  ;; Constant-time select between Field a (bit = 0) and Field b (bit = 1) with zero list allocation.
+  (def- fp-select ((a Field) (b Field) (bit i64)) -> Field
+    (let ((mask (fx- bit)))
+      (fp-pack
+        (fp-select-limb a b mask 0) (fp-select-limb a b mask 1) (fp-select-limb a b mask 2)
+        (fp-select-limb a b mask 3) (fp-select-limb a b mask 4) (fp-select-limb a b mask 5)
+        (fp-select-limb a b mask 6) (fp-select-limb a b mask 7) (fp-select-limb a b mask 8)
+        (fp-select-limb a b mask 9) (fp-select-limb a b mask 10) (fp-select-limb a b mask 11)
+        (fp-select-limb a b mask 12) (fp-select-limb a b mask 13) (fp-select-limb a b mask 14))))
+
+  ;; Repeatedly square a field element count times.
+  (def- fp-squares ((a Field) (count i64)) -> Field
+    (if (fx= count 0) a (fp-squares (fp-square a) (fx- count 1))))
+
+  ;; Shared addition chain computing z^(2^250 - 1) and z^11 for inversion and Ed25519 square roots.
+  (def- fp-chain250 ((z Field)) -> (pair Field Field)
+    (let* ((z2 (fp-square z))
+           (z8 (fp-squares z2 2))
+           (z9 (fp-mul z z8))
+           (z11 (fp-mul z2 z9))
+           (p5 (fp-mul (fp-square z11) z9))
+           (p10 (fp-mul (fp-squares p5 5) p5))
+           (p20 (fp-mul (fp-squares p10 10) p10))
+           (p40 (fp-mul (fp-squares p20 20) p20))
+           (p50 (fp-mul (fp-squares p40 10) p10))
+           (p100 (fp-mul (fp-squares p50 50) p50))
+           (p200 (fp-mul (fp-squares p100 100) p100))
+           (p250 (fp-mul (fp-squares p200 50) p50)))
+      (cons p250 z11)))
+
+  ;; Compute z^(p - 2) mod p (maps 0 to 0 as required by RFC 7748).
+  (def- fp-inv ((z Field)) -> Field
+    (let ((chain (fp-chain250 z)))
+      (fp-mul (fp-squares (car chain) 5) (cdr chain))))
+
+  ;; Extract bit i (0..255) from a 32-byte little-endian scalar string.
+  (def- scalar-bit ((s str) (i i64)) -> i64
+    (fxand (fxshr (byte s (fxshr i 3)) (fxand i 7)) 1))
+
+  ;; Clamp a 32-byte X25519 scalar per RFC 7748 Section 5.
+  (def- x25519-clamp ((k str)) -> str
+    (cat (bytes-byte (fxand (byte k 0) 248))
+         (sub k 1 31)
+         (bytes-byte (fxor (fxand (byte k 31) 127) 64))))
+
+  ;; Execute the RFC 7748 constant-time projective Montgomery ladder from bit 254 down to 0.
+  (def- x25519-ladder ((scalar str) (u Field) (i i64)
+                       (x2 Field) (z2 Field) (x3 Field) (z3 Field) (swap i64)) -> str
+    (if (fx< i 0)
+      (let ((x (fp-select x2 x3 swap))
+            (z (fp-select z2 z3 swap)))
+        (fp-to-bytes (fp-mul x (fp-inv z))))
+      (let* ((bit (scalar-bit scalar i))
+             (s (fxxor swap bit))
+             (nx2 (fp-select x2 x3 s)) (nz2 (fp-select z2 z3 s))
+             (nx3 (fp-select x3 x2 s)) (nz3 (fp-select z3 z2 s))
+             (a (fp-add nx2 nz2)) (aa (fp-square a))
+             (b (fp-sub nx2 nz2)) (bb (fp-square b))
+             (e (fp-sub aa bb))
+             (c (fp-add nx3 nz3)) (d (fp-sub nx3 nz3))
+             (da (fp-mul d a)) (cb (fp-mul c b))
+             (sum (fp-add da cb)) (diff (fp-sub da cb)))
+        (x25519-ladder scalar u (fx- i 1)
+          (fp-mul aa bb)
+          (fp-mul e (fp-add aa (fp-scale e 121665)))
+          (fp-square sum)
+          (fp-mul u (fp-square diff))
+          bit))))
+
+  ;; Perform RFC 7748 X25519 Diffie-Hellman scalar multiplication, rejecting all-zero low-order outputs.
+  (def x25519 ((scalar str) (u-coord str)) -> (res/Result str str)
+    (cond
+      ((not (fx= (len scalar) 32)) (res/Err "crypto: x25519 scalar must be 32 bytes"))
+      ((not (fx= (len u-coord) 32)) (res/Err "crypto: x25519 u-coordinate must be 32 bytes"))
+      (t
+       (let* ((u (fp-load u-coord 0 (i64-vec-make 15 0)))
+              (out (x25519-ladder (x25519-clamp scalar) u 254 (fp-small 1) (fp-small 0) u (fp-small 1) 0)))
+         (if (ct-eq out (zero-bytes 32))
+           (res/Err "crypto: low-order point")
+           (res/Ok out))))))
+
+  ;; Derive a 32-byte X25519 public key from a 32-byte private scalar using base point u = 9.
+  (def x25519-base ((scalar str)) -> (res/Result str str)
+    (x25519 scalar (cat (bytes-byte 9) (zero-bytes 31))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 7. RFC 8032 Ed25519 (strict canonical S < L, R, A and torsion rejection)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Extended twisted Edwards curve point (X : Y : Z : T) with x = X/Z, y = Y/Z, xy = T/Z.
+  (struct EdPoint (x Field) (y Field) (z Field) (t Field))
+
+  ;; Ed25519 curve constant d = -121665 / 121666 mod p.
+  (def- ed-d () -> Field
+    (fp-pack 96419 68012 54130 93885 7562 27146 114729 77824 96744 15547 78288 118385 46847 92017 83981))
+
+  ;; Twice the Ed25519 curve constant (2*d mod p) for complete extended point addition.
+  (def- ed-d2 () -> Field
+    (fp-pack 61785 4953 108261 56698 15125 54292 98386 24577 62417 31095 25504 105699 93695 52962 36891))
+
+  ;; Square root of -1 modulo p = 2^255 - 19 for Ed25519 point decompression.
+  (def- ed-sqrt-m1 () -> Field
+    (fp-pack 41136 107783 100041 71837 65095 13673 68704 85598 130007 19614 54080 123237 64541 74754 44556))
+
+  ;; Ed25519 base point x coordinate.
+  (def- ed-bx () -> Field
+    (fp-pack 120090 18322 101208 22826 23163 66729 45853 47314 120540 71934 10552 32728 55013 112286 34212))
+
+  ;; Ed25519 base point y coordinate (4/5 mod p).
+  (def- ed-by () -> Field
+    (fp-pack 26200 78643 104857 52428 26214 78643 104857 52428 26214 78643 104857 52428 26214 78643 104857))
+
+  ;; Ed25519 base point B in extended coordinates.
+  (def- ed-base () -> EdPoint
+    (let ((bx (ed-bx))
+          (by (ed-by)))
+      (make-edpoint bx by (fp-small 1) (fp-mul bx by))))
+
+  ;; Ed25519 neutral element (0 : 1 : 1 : 0).
+  (def- ed-identity () -> EdPoint
+    (make-edpoint (fp-small 0) (fp-small 1) (fp-small 1) (fp-small 0)))
+
+  ;; Compute v^((p - 5) / 8) mod p for RFC 8032 square-root decompression.
+  (def- ed-pow22523 ((v Field)) -> Field
+    (fp-mul (fp-squares (car (fp-chain250 v)) 2) v))
+
+  ;; Complete extended twisted Edwards addition for a = -1 (RFC 8032 Section 5.1.4).
+  (def- ed-add ((p1 EdPoint) (p2 EdPoint)) -> EdPoint
+    (let* ((x1 (edpoint-x p1)) (y1 (edpoint-y p1)) (z1 (edpoint-z p1)) (t1 (edpoint-t p1))
+           (x2 (edpoint-x p2)) (y2 (edpoint-y p2)) (z2 (edpoint-z p2)) (t2 (edpoint-t p2))
+           (a (fp-mul (fp-sub y1 x1) (fp-sub y2 x2)))
+           (b (fp-mul (fp-add y1 x1) (fp-add y2 x2)))
+           (c (fp-mul (ed-d2) (fp-mul t1 t2)))
+           (zz (fp-mul z1 z2))
+           (dd (fp-add zz zz))
+           (e (fp-sub b a))
+           (f (fp-sub dd c))
+           (g (fp-add dd c))
+           (hv (fp-add b a)))
+      (make-edpoint (fp-mul e f) (fp-mul g hv) (fp-mul f g) (fp-mul e hv))))
+
+  ;; Extended twisted Edwards point doubling for a = -1 (RFC 8032 Section 5.1.4).
+  (def- ed-double ((p EdPoint)) -> EdPoint
+    (let* ((x (edpoint-x p)) (y (edpoint-y p)) (z (edpoint-z p))
+           (a (fp-square x)) (b (fp-square y)) (z2 (fp-square z))
+           (c (fp-add z2 z2))
+           (d (fp-sub (fp-small 0) a))
+           (e (fp-sub (fp-sub (fp-square (fp-add x y)) a) b))
+           (g (fp-add d b))
+           (f (fp-sub g c))
+           (h (fp-sub d b)))
+      (make-edpoint (fp-mul e f) (fp-mul g h) (fp-mul f g) (fp-mul e h))))
+
+  ;; Store one Field coordinate (15 limbs) into a flat 960-limb precomputed point table.
+  (def- ed-table-store-field ((tbl !i64-vec) (f Field) (base i64) (i i64)) -> !i64-vec
+    (if (fx= i 15)
+      tbl
+      (let (((tbl !i64-vec) (put tbl (fx+ base i) (at f i))))
+        (ed-table-store-field tbl f base (fx+ i 1)))))
+
+  ;; Store all four coordinates of pt into slot base of a 960-limb radix-16 point table.
+  (def- ed-table-store ((tbl !i64-vec) (pt EdPoint) (base i64)) -> !i64-vec
+    (let* (((tbl !i64-vec) (ed-table-store-field tbl (edpoint-x pt) base 0))
+           ((tbl !i64-vec) (ed-table-store-field tbl (edpoint-y pt) (fx+ base 15) 0))
+           ((tbl !i64-vec) (ed-table-store-field tbl (edpoint-z pt) (fx+ base 30) 0)))
+      (ed-table-store-field tbl (edpoint-t pt) (fx+ base 45) 0)))
+
+  ;; Fill slots [2]P..[15]P of the radix-16 point table.
+  (def- ed-table-fill ((tbl !i64-vec) (p EdPoint) (prev EdPoint) (j i64)) -> i64-vec
+    (if (fx= j 16)
+      tbl
+      (let* ((cur (if (fx= j 2) (ed-double p) (ed-add prev p)))
+             ((tbl !i64-vec) (ed-table-store tbl cur (fx* j 60))))
+        (ed-table-fill tbl p cur (fx+ j 1)))))
+
+  ;; Precompute [0]P..[15]P in a flat 960-limb table for fixed-window scalar multiplication.
+  (def- ed-table ((p EdPoint)) -> i64-vec
+    (let* (((tbl !i64-vec) (ed-table-store (i64-vec-make 960 0) (ed-identity) 0))
+           ((tbl !i64-vec) (ed-table-store tbl p 60)))
+      (ed-table-fill tbl p p 2)))
+
+  ;; Build branch-free -1/0 selection masks for secret 4-bit window digit.
+  (def- ed-digit-masks ((digit i64) (m !i64-vec) (j i64)) -> i64-vec
+    (if (fx= j 16)
+      m
+      (let (((m !i64-vec) (put m j (fx- 0 (fxand (fxshr (fx- (fxxor j digit) 1) 8) 1)))))
+        (ed-digit-masks digit m (fx+ j 1)))))
+
+  ;; Read one limb across all 16 table entries under constant-time masks.
+  (def- ed-table-limb ((tbl i64-vec) (masks i64-vec) (off i64) (j i64) (acc i64)) -> i64
+    (if (fx= j 16)
+      acc
+      (ed-table-limb tbl masks (fx+ off 60) (fx+ j 1) (fxor acc (fxand (at masks j) (at tbl off))))))
+
+  ;; Extract one 15-limb coordinate from the point table (masked for secret scalars, direct for public).
+  (def- ed-table-coord ((tbl i64-vec) (masks (? i64-vec)) (digit i64) (c i64) (v !i64-vec) (i i64)) -> Field
+    (if (fx= i 15)
+      v
+      (let* ((off (fx+ (fx* c 15) i))
+             (x (if (null masks) (at tbl (fx+ (fx* digit 60) off)) (ed-table-limb tbl masks off 0 0)))
+             ((v !i64-vec) (put v i x)))
+        (ed-table-coord tbl masks digit c v (fx+ i 1)))))
+
+  ;; Read [digit]P from the precomputed table, using constant-time scanning when secret is true.
+  (def- ed-table-entry ((tbl i64-vec) (digit i64) (secret bool)) -> EdPoint
+    (let ((masks (if secret (ed-digit-masks digit (i64-vec-make 16 0) 0) nil)))
+      (make-edpoint
+        (ed-table-coord tbl masks digit 0 (i64-vec-make 15 0) 0)
+        (ed-table-coord tbl masks digit 1 (i64-vec-make 15 0) 0)
+        (ed-table-coord tbl masks digit 2 (i64-vec-make 15 0) 0)
+        (ed-table-coord tbl masks digit 3 (i64-vec-make 15 0) 0))))
+
+  ;; Walk 64 nibbles from top to bottom with four doublings and one complete addition per nibble.
+  (def- ed-window-loop ((scalar str) (tbl i64-vec) (secret bool) (w i64) (acc EdPoint)) -> EdPoint
+    (if (fx< w 0)
+      acc
+      (let* ((d (fxand (fxshr (byte scalar (fxshr w 1)) (fxshl (fxand w 1) 2)) 15))
+             (acc (ed-double (ed-double (ed-double (ed-double acc))))))
+        (ed-window-loop scalar tbl secret (fx- w 1) (ed-add acc (ed-table-entry tbl d secret))))))
+
+  ;; Multiply a precomputed point table by a 32-byte little-endian scalar.
+  (def- ed-scalarmult ((scalar str) (tbl i64-vec) (secret bool)) -> EdPoint
+    (ed-window-loop scalar tbl secret 63 (ed-identity)))
+
+  ;; Encode an extended Ed25519 point to its canonical 32-byte RFC 8032 representation.
+  (def- ed-encode-point ((pt EdPoint)) -> str
+    (let* ((zi (fp-inv (edpoint-z pt)))
+           (xn (fp-to-bytes (fp-mul (edpoint-x pt) zi)))
+           (enc (fp-to-bytes (fp-mul (edpoint-y pt) zi)))
+           (sign (fxshl (fxand (byte xn 0) 1) 7)))
+      (cat (sub enc 0 31) (bytes-byte (fxor (byte enc 31) sign)))))
+
+  ;; Strictly decode a 32-byte Ed25519 point, enforcing canonical y < p and canonical zero-x sign bit.
+  (def- ed-decode-point ((s str)) -> (? EdPoint)
+    (let* ((raw-y (cat (sub s 0 31) (bytes-byte (fxand (byte s 31) 127))))
+           (y (fp-load raw-y 0 (i64-vec-make 15 0)))
+           (x-sign (fxand (byte s 31) 128)))
+      (if (not (equal raw-y (fp-to-bytes y)))
+        nil
+        (let* ((y2 (fp-square y))
+               (num (fp-sub y2 (fp-small 1)))
+               (den (fp-add (fp-mul (ed-d) y2) (fp-small 1)))
+               (v2 (fp-square den))
+               (v3 (fp-mul v2 den))
+               (v7 (fp-mul (fp-square v3) den))
+               (x0 (fp-mul (fp-mul num v3) (ed-pow22523 (fp-mul num v7))))
+               (chk (fp-mul den (fp-square x0)))
+               (x (cond
+                    ((fp-eq chk num) x0)
+                    ((fp-eq chk (fp-sub (fp-small 0) num)) (fp-mul x0 (ed-sqrt-m1)))
+                    (t nil))))
+          (cond
+            ((null x) nil)
+            ((and (fp-eq x (fp-small 0)) (not (fx= x-sign 0))) nil)
+            (t
+             (let* ((xb (fxand (byte (fp-to-bytes x) 0) 1))
+                    (want (if (fx= x-sign 0) 0 1))
+                    (xf (if (fx= xb want) x (fp-sub (fp-small 0) x))))
+               (make-edpoint xf y (fp-small 1) (fp-mul xf y)))))))))
+
+  ;; Reduce a 64-byte little-endian SHA-512 hash modulo the Ed25519 group order L.
+  (def- ed-reduce64 ((h str)) -> str
+    (let* ((r 18446744073709551616)
+           (l 7237005577332262213973186563042994240857116359379907606001950938285454250989)
+           (v (+ (bytes-u64-at h 0)
+                 (* r (+ (bytes-u64-at h 8)
+                         (* r (+ (bytes-u64-at h 16)
+                                 (* r (+ (bytes-u64-at h 24)
+                                         (* r (+ (bytes-u64-at h 32)
+                                                 (* r (+ (bytes-u64-at h 40)
+                                                         (* r (+ (bytes-u64-at h 48)
+                                                                 (* r (bytes-u64-at h 56))))))))))))))))
+           (m (mod v l))
+           (h1 (/ m r))
+           (h2 (/ h1 r)))
+      (cat (bytes-u64 (mod m r)) (bytes-u64 (mod h1 r))
+           (bytes-u64 (mod h2 r)) (bytes-u64 (/ h2 r)))))
+
+  ;; Compute (r-sc + k-sc * a-sc) mod L over 32-byte little-endian scalars.
+  (def- ed-scalar-muladd ((r-sc str) (k-sc str) (a-sc str)) -> str
+    (let* ((r 18446744073709551616)
+           (l 7237005577332262213973186563042994240857116359379907606001950938285454250989)
+           (rv (+ (bytes-u64-at r-sc 0)
+                  (* r (+ (bytes-u64-at r-sc 8) (* r (+ (bytes-u64-at r-sc 16) (* r (bytes-u64-at r-sc 24))))))))
+           (kv (+ (bytes-u64-at k-sc 0)
+                  (* r (+ (bytes-u64-at k-sc 8) (* r (+ (bytes-u64-at k-sc 16) (* r (bytes-u64-at k-sc 24))))))))
+           (av (+ (bytes-u64-at a-sc 0)
+                  (* r (+ (bytes-u64-at a-sc 8) (* r (+ (bytes-u64-at a-sc 16) (* r (bytes-u64-at a-sc 24))))))))
+           (m (mod (+ rv (* kv av)) l))
+           (h1 (/ m r))
+           (h2 (/ h1 r)))
+      (cat (bytes-u64 (mod m r)) (bytes-u64 (mod h1 r))
+           (bytes-u64 (mod h2 r)) (bytes-u64 (/ h2 r)))))
+
+  ;; Group order L bytes in little-endian order for strict canonical S < L comparison.
+  (def- ed-l-bytes () -> i64-vec
+    (i64-vec-from-list
+      (list 237 211 245 92 26 99 18 88 214 156 247 162 222 249 222 20
+            0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 16)))
+
+  ;; Compare 32-byte little-endian scalar s strictly against L from byte i down to 0.
+  (def- ed-scalar-lt-l-loop ((s str) (lb i64-vec) (i i64)) -> bool
+    (if (fx< i 0)
+      nil
+      (let ((sb (byte s i))
+            (tb (at lb i)))
+        (cond
+          ((fx< sb tb) t)
+          ((fx> sb tb) nil)
+          (t (ed-scalar-lt-l-loop s lb (fx- i 1)))))))
+
+  ;; True iff the 32-byte little-endian scalar s satisfies 0 <= s < L.
+  (def- ed-scalar-lt-l ((s str)) -> bool
+    (ed-scalar-lt-l-loop s (ed-l-bytes) 31))
+
+  ;; Expand a 32-byte Ed25519 private seed into clamped scalar a and nonce prefix via SHA-512.
+  (def- ed-expand-seed ((seed str)) -> (pair str str)
+    (let* ((h (sha512 seed))
+           (b0 (fxand (byte h 0) 248))
+           (b31 (fxor (fxand (byte h 31) 63) 64))
+           (a (cat (bytes-byte b0) (sub h 1 31) (bytes-byte b31))))
+      (cons a (sub h 32 64))))
+
+  ;; Detect pure torsion points by testing whether [8]P equals the identity.
+  (def- ed-small-order-p ((p EdPoint)) -> bool
+    (let ((q (ed-double (ed-double (ed-double p)))))
+      (and (fp-eq (edpoint-x q) (fp-small 0))
+           (fp-eq (edpoint-y q) (edpoint-z q)))))
+
+  ;; Compare two extended Ed25519 points projectively without field inversions.
+  (def- ed-point-eq ((a EdPoint) (b EdPoint)) -> bool
+    (let ((az (edpoint-z a))
+          (bz (edpoint-z b)))
+      (and (fp-eq (fp-mul (edpoint-x a) bz) (fp-mul (edpoint-x b) az))
+           (fp-eq (fp-mul (edpoint-y a) bz) (fp-mul (edpoint-y b) az)))))
+
+  ;; Derive the 32-byte RFC 8032 Ed25519 public key from a 32-byte private seed.
+  (def ed25519-public-key ((seed str)) -> (res/Result str str)
+    (if (not (fx= (len seed) 32))
+      (res/Err "crypto: ed25519 seed must be 32 bytes")
+      (let* ((exp (ed-expand-seed seed))
+             (pub (ed-encode-point (ed-scalarmult (car exp) (ed-table (ed-base)) t))))
+        (res/Ok pub))))
+
+  ;; Produce a deterministic 64-byte RFC 8032 Ed25519 signature over msg using a 32-byte seed.
+  (def ed25519-sign ((seed str) (msg str)) -> (res/Result str str)
+    (if (not (fx= (len seed) 32))
+      (res/Err "crypto: ed25519 seed must be 32 bytes")
+      (let* ((exp (ed-expand-seed seed))
+             (a (car exp))
+             (prefix (cdr exp))
+             (btbl (ed-table (ed-base)))
+             (pub (ed-encode-point (ed-scalarmult a btbl t)))
+             (r-sc (ed-reduce64 (sha512 (cat prefix msg))))
+             (r-enc (ed-encode-point (ed-scalarmult r-sc btbl t)))
+             (k-sc (ed-reduce64 (sha512 (cat r-enc pub msg))))
+             (s-sc (ed-scalar-muladd r-sc k-sc a)))
+        (res/Ok (cat r-enc s-sc)))))
+
+  ;; Strictly verify an RFC 8032 Ed25519 signature, enforcing canonical S < L, canonical R/A, and non-torsion.
+  (def ed25519-verify ((public-key str) (msg str) (signature str)) -> bool
+    (if (or (not (fx= (len public-key) 32)) (not (fx= (len signature) 64)))
+      nil
+      (let ((s-bytes (sub signature 32 64)))
+        (if (not (ed-scalar-lt-l s-bytes))
+          nil
+          (let* ((r-bytes (sub signature 0 32))
+                 (r-pt (ed-decode-point r-bytes))
+                 (a-pt (ed-decode-point public-key)))
+            (if (or (null r-pt) (null a-pt) (ed-small-order-p r-pt) (ed-small-order-p a-pt))
+              nil
+              (let* ((k-sc (ed-reduce64 (sha512 (cat r-bytes public-key msg))))
+                     (sb (ed-scalarmult s-bytes (ed-table (ed-base)) nil))
+                     (ka (ed-scalarmult k-sc (ed-table a-pt) nil)))
+                (ed-point-eq sb (ed-add r-pt ka))))))))))
