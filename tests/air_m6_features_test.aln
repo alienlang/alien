@@ -763,17 +763,17 @@
   (if (null xs) n (list-count (cdr xs) (fx+ n 1))))
 
 ;; ============================================================================
-;; Section 6: bootstrap/stage0_vm.c --bootstrap-entry / ALIEN_BOOTSTRAP_ENTRY
+;; Section 6: tools/bootstrap/stage0_vm.c --bootstrap-entry / ALIEN_BOOTSTRAP_ENTRY
 ;; ============================================================================
 
 ;; Run section 6 when a C compiler is available: warning-free C11 build, --self-test, entry-flag handling, and the
 ;; compiler's sandboxed defmacro expander running inside the VM (the path every cold bootstrap takes).
 (def- section-stage0 (ctx fail) (!io !fs !exec)
   (if (null (ctx-cc ctx))
-    (skip "bootstrap/stage0_vm.c --bootstrap-entry checks" "cc" fail)
+    (skip "tools/bootstrap/stage0_vm.c --bootstrap-entry checks" "cc" fail)
     (let* ((vm (wpath ctx "stage0_vm"))
            (rc (run (list (ctx-cc ctx) "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"
-                          (sh/path-join (ctx-repo ctx) "bootstrap/stage0_vm.c") "-lm" "-o" vm)))
+                          (sh/path-join (ctx-repo ctx) "tools/bootstrap/stage0_vm.c") "-lm" "-o" vm)))
            (f1 (chk (fx= (at rc 0) 0) "stage0_vm.c builds warning-free (-Wall -Wextra -Werror)" (both rc) fail)))
       (if (not (fx= (at rc 0) 0))
         f1

@@ -55,10 +55,10 @@ fi
 define run-render-src
 set -eu; $(SCRIPT_CACHE_SH); \
 if [ "$(NO_CACHE)" = "0" ]; then \
-	PATH="$(TOOL_PATH)" RENDER_BIN=build/alien-render STAMP_DIR="$(BUILD_CACHE_DIR)/render-stamps" ./scripts/render-src.aln -j "$(RENDER_JOBS)"; \
+	PATH="$(TOOL_PATH)" RENDER_BIN=build/alien-render STAMP_DIR="$(BUILD_CACHE_DIR)/render-stamps" ./tools/scripts/render-src.aln -j "$(RENDER_JOBS)"; \
 else \
 	rst=$$(mktemp -d); trap 'rm -rf -- "$$rst"' EXIT; trap 'exit 1' HUP INT TERM; chmod 700 -- "$$rst"; \
-	PATH="$(TOOL_PATH)" RENDER_BIN=build/alien-render STAMP_DIR="$$rst" ./scripts/render-src.aln --force -j "$(RENDER_JOBS)"; \
+	PATH="$(TOOL_PATH)" RENDER_BIN=build/alien-render STAMP_DIR="$$rst" ./tools/scripts/render-src.aln --force -j "$(RENDER_JOBS)"; \
 fi
 endef
 
@@ -328,7 +328,7 @@ verify-acr:
 	@set -eu; PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	found=0; \
-	for f in verify/acr/*.lean; do \
+	for f in bench/verify/acr/*.lean; do \
 		[ -f "$$f" ] || continue; \
 		found=1; \
 		echo "[verify-acr] $$f"; \
@@ -338,7 +338,7 @@ verify-acr:
 		fi; \
 		lean -DwarningAsError=true "$$f"; \
 	done; \
-	[ "$$found" = "1" ] || { echo "ERROR: no verify/acr/*.lean files found" >&2; exit 1; }
+	[ "$$found" = "1" ] || { echo "ERROR: no bench/verify/acr/*.lean files found" >&2; exit 1; }
 
 # Run the opt-in ACR AArch64 compilation & QEMU verification suite
 test-acr-a64: build/alien-compiler build/alien build/alien-run
@@ -386,11 +386,11 @@ fuzz: all
 
 # Regenerate benchmark SVG charts (docs/assets/bench-*.svg) and auto-updated tables in README.md + docs/benchmarks.md (pure Alien, zero python3)
 update-bench-docs: build/alien-compiler build/alien build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./scripts/update-bench-docs.aln
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tools/scripts/update-bench-docs.aln
 
 # Synchronize shifted #L<line> source deep links and verify doc links/anchors (pure Alien, zero python3)
 sync-doc-links: build/alien-compiler build/alien build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./scripts/sync-doc-links.aln
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tools/scripts/sync-doc-links.aln
 
 # Run Lean 4 formal verifiability benchmark (FAILS, exit 1, if lean is missing: the proof stages are the point of this target; pure Alien harness, zero python3)
 verify: all verify-acr
@@ -409,20 +409,20 @@ examples: all
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-runner examples
 
 # Cold first-time Stage-0 bootstrap on a fresh Linux x86-64 host. EXCEPTION to the kernel-only rule for the compiler: it needs a C11
-# compiler ($(CC)) + libm once to build bootstrap/stage0_vm.c; after Stage-1 no gcc/as/ld/libc/Python is ever used.
+# compiler ($(CC)) + libm once to build tools/bootstrap/stage0_vm.c; after Stage-1 no gcc/as/ld/libc/Python is ever used.
 bootstrap: build src/xa_compiler_all.aln
 	@set -eu; s0d=$$(mktemp -d build/.stage0.XXXXXX); \
 	trap 'rm -rf -- "$$s0d"' EXIT; trap 'exit 1' HUP INT TERM; \
-	PATH="$$HOME/.local/bin:$$PATH" $(CC) -O2 -std=c11 -Wall -Wextra -o "$$s0d/stage0_vm" bootstrap/stage0_vm.c -lm; \
+	PATH="$$HOME/.local/bin:$$PATH" $(CC) -O2 -std=c11 -Wall -Wextra -o "$$s0d/stage0_vm" tools/bootstrap/stage0_vm.c -lm; \
 	"$$s0d/stage0_vm" --bootstrap src/xa_compiler_all.aln build/alien-compiler
 	$(MAKE) COMPILER=build/alien-compiler tools
 
 # Check or install optional dev/test/verify/bench host dependencies (supports rootless ~/.local)
 check-deps:
-	./scripts/setup-deps.sh --check
+	./tools/scripts/setup-deps.sh --check
 
 setup-deps:
-	./scripts/setup-deps.sh
+	./tools/scripts/setup-deps.sh
 
 clean:
 	rm -rf build .xao_cache
