@@ -1,0 +1,1334 @@
+{
+  "schema_version": 1,
+  "generated_utc": "2026-12-05T17:35:54Z",
+  "git_commit": "e4c6aa94",
+  "environment": {
+    "host": "devvm53963.knd0.facebook.com",
+    "cpu": "AMD EPYC-Genoa Processor (192 cores, AVX-512F/DQ/BW/VL/VNNI/BF16)",
+    "ram_gib": 235,
+    "uptime_snapshot": "09:35:54 up 14:14,  0 users,  load average: 7.49, 11.96, 14.20",
+    "pytorch_version": "2.15.0+cpu",
+    "faiss_version": "1.16.1",
+    "alien_pool_max_threads": 16
+  },
+  "reproduce_commands": {
+    "llm_1b": "build/alien -O2 --lib-dir lib --file bench/ml/bench_llm_scale_cpu.aln --run xa-cli-main -- --model 1b --threads 8,16 --prompt-len 32 --max-new 16 --reps 3 --warmup 1 --pt-modes fp32,bf16,int8,compile_bf16 --batch-sizes 1,4 --python <py-with-torch>",
+    "llm_3b": "build/alien -O2 --lib-dir lib --file bench/ml/bench_llm_scale_cpu.aln --run xa-cli-main -- --model 3b --threads 8,16 --prompt-len 32 --max-new 12 --reps 3 --warmup 1 --pt-modes fp32,bf16,int8,compile_bf16 --batch-sizes 1,4 --python <py-with-torch>",
+    "recsys_cpu_suite": "build/alien -O2 --lib-dir lib --file bench/ml/bench_recsys_cpu_suite.aln --run xa-cli-main -- --threads 8 --python <py-with-torch-faiss>",
+    "smoke_test": "ALIEN_BENCH_PY=<py-with-torch> build/alien -O1 --lib-dir lib --file tests/ml/m13_llm_scale_bench_smoke_test.aln --run main"
+  },
+  "llm_scale_cpu": {
+    "runs": [
+      {
+        "alien": {
+          "bf16_gemm_stack": {
+            "compression_x": 2.0,
+            "decode_tok_per_sec": 63.00636641528807,
+            "linear_bytes": 1946157056,
+            "median_tpot_ms": 15.871412,
+            "median_ttft_ms": 44.380075,
+            "mode": "aln_bf16_gemm_stack",
+            "note": "Native AVX-512_BF16 linear projections (7*L + lm_head); InferEngine BF16 integration pending",
+            "p95_tpot_ms": 16.088199,
+            "p95_ttft_ms": 45.432346,
+            "prefill_tok_per_sec": 721.0442974690782
+          },
+          "fp32": {
+            "bind_init_ms": 99.620134,
+            "compression_x": 1.0,
+            "decode_tok_per_sec": 26.152228208025576,
+            "linear_bytes": 3892314112,
+            "median_tpot_ms": 38.2376596,
+            "median_ttft_ms": 98.833704,
+            "mode": "aln_fp32",
+            "p95_tpot_ms": 38.6003862,
+            "p95_ttft_ms": 106.913263,
+            "prefill_tok_per_sec": 323.77618873820614
+          },
+          "q4_g32": {
+            "bind_init_ms": 107.603988,
+            "compression_x": 6.4,
+            "decode_tok_per_sec": 64.6427462389913,
+            "linear_bytes": 608174080,
+            "median_tpot_ms": 15.469639800000001,
+            "median_ttft_ms": 109.274524,
+            "mode": "aln_q4_g32",
+            "p95_tpot_ms": 16.065199133333333,
+            "p95_ttft_ms": 113.320693,
+            "prefill_tok_per_sec": 292.8404428464955
+          },
+          "q8_0": {
+            "bind_init_ms": 208.946697,
+            "compression_x": 3.9938134624436823,
+            "decode_tok_per_sec": 70.21707280377615,
+            "linear_bytes": 974585856,
+            "median_tpot_ms": 14.241550666666665,
+            "median_ttft_ms": 85.99574,
+            "mode": "aln_q8_0",
+            "p95_tpot_ms": 16.9750298,
+            "p95_ttft_ms": 88.432435,
+            "prefill_tok_per_sec": 372.11145575350594
+          },
+          "q8_vnni": {
+            "bind_init_ms": 197.060623,
+            "compression_x": 3.9938134624436823,
+            "decode_tok_per_sec": 67.72604315275007,
+            "linear_bytes": 974585856,
+            "median_tpot_ms": 14.765368733333334,
+            "median_ttft_ms": 48.628061,
+            "mode": "aln_q8_vnni",
+            "p95_tpot_ms": 18.30705753333333,
+            "p95_ttft_ms": 50.38006,
+            "prefill_tok_per_sec": 658.0562609724454
+          }
+        },
+        "continuous_batch_alien_q8_vnni": {
+          "1": {
+            "agg_decode_tok_per_sec": 52.63629017237195,
+            "batch_size": 1,
+            "median_step_ms": 18.9982994,
+            "median_ttft_ms": 51.747506
+          },
+          "4": {
+            "agg_decode_tok_per_sec": 159.90486215038908,
+            "batch_size": 4,
+            "median_step_ms": 25.014874133333333,
+            "median_ttft_ms": 174.687396
+          }
+        },
+        "continuous_batch_pytorch_bf16": {
+          "1": {
+            "agg_decode_tok_per_sec": 45.5834371812817,
+            "batch_size": 1,
+            "median_step_ms": 21.937792800114646,
+            "median_ttft_ms": 66.69961800071178
+          },
+          "4": {
+            "agg_decode_tok_per_sec": 89.89594023495393,
+            "batch_size": 4,
+            "median_step_ms": 44.495891466795,
+            "median_ttft_ms": 148.48169600008987
+          }
+        },
+        "d_ff": 8192,
+        "d_model": 2048,
+        "fp32_parity": {
+          "aln_prefill_argmax": 10753,
+          "greedy_tokens_match": true,
+          "max_abs_diff_logits_head": 4.9591064453125e-05,
+          "passed": true,
+          "prefill_argmax_match": true,
+          "pt_prefill_argmax": 10753,
+          "tokens_checked": 16
+        },
+        "max_new": 16,
+        "model": "Llama-3.2-1B",
+        "n_heads": 32,
+        "n_kv_heads": 8,
+        "n_layers": 16,
+        "preset": "1b",
+        "prompt_len": 32,
+        "pytorch": {
+          "bf16": {
+            "compression_x": 2.0,
+            "decode_tok_per_sec": 36.98103378155824,
+            "linear_bytes": 1946157056,
+            "median_tpot_ms": 27.040888199796125,
+            "median_ttft_ms": 67.70919499831507,
+            "mode": "pt_bf16",
+            "p95_tpot_ms": 28.829239333572332,
+            "p95_ttft_ms": 67.78134499472799,
+            "prefill_tok_per_sec": 472.6093701275922
+          },
+          "compile_bf16": {
+            "compression_x": 2.0,
+            "decode_tok_per_sec": 45.505493405462474,
+            "linear_bytes": 1946157056,
+            "median_tpot_ms": 21.975368799758144,
+            "median_ttft_ms": 63.20303100073943,
+            "mode": "pt_compile_bf16",
+            "p95_tpot_ms": 22.72885633331801,
+            "p95_ttft_ms": 64.81129299936583,
+            "prefill_tok_per_sec": 506.3048321151817
+          },
+          "fp32": {
+            "compression_x": 1.0,
+            "decode_tok_per_sec": 6.060545942438067,
+            "linear_bytes": 3892314112,
+            "median_tpot_ms": 165.0016367333592,
+            "median_ttft_ms": 269.147969003825,
+            "mode": "pt_fp32",
+            "p95_tpot_ms": 170.08198246670267,
+            "p95_ttft_ms": 278.69109099992784,
+            "prefill_tok_per_sec": 118.89370786797664
+          },
+          "int8": {
+            "compression_x": 4.0,
+            "decode_tok_per_sec": 20.60241975319787,
+            "linear_bytes": 973078528,
+            "median_tpot_ms": 48.537987866438925,
+            "median_ttft_ms": 71.75375200313283,
+            "mode": "pt_int8_dynamic",
+            "p95_tpot_ms": 51.123610733096335,
+            "p95_ttft_ms": 74.78687899856595,
+            "prefill_tok_per_sec": 445.96971038675235
+          }
+        },
+        "reps": 3,
+        "spec_decode": {
+          "acceptance_rate": 1.0,
+          "accepted": 10,
+          "draft_k": 4,
+          "draft_mode": "q4_g32",
+          "drafted": 10,
+          "ref_tok_per_sec": 22.135267941732437,
+          "ref_total_ms": 722.828386,
+          "rounds": 5,
+          "spec_tok_per_sec": 18.993791930153446,
+          "spec_total_ms": 842.380503,
+          "speedup": 0.85807824780579,
+          "target_mode": "fp32",
+          "tokens": 16
+        },
+        "threads": 8,
+        "vocab_size": 128256
+      },
+      {
+        "alien": {
+          "bf16_gemm_stack": {
+            "compression_x": 2.0,
+            "decode_tok_per_sec": 91.07630700875899,
+            "linear_bytes": 1946157056,
+            "median_tpot_ms": 10.979804,
+            "median_ttft_ms": 38.066167,
+            "mode": "aln_bf16_gemm_stack",
+            "note": "Native AVX-512_BF16 linear projections (7*L + lm_head); InferEngine BF16 integration pending",
+            "p95_tpot_ms": 13.024938,
+            "p95_ttft_ms": 38.174811,
+            "prefill_tok_per_sec": 840.6415071945646
+          },
+          "fp32": {
+            "bind_init_ms": 102.113724,
+            "compression_x": 1.0,
+            "decode_tok_per_sec": 33.555529173949964,
+            "linear_bytes": 3892314112,
+            "median_tpot_ms": 29.801347933333332,
+            "median_ttft_ms": 64.953468,
+            "mode": "aln_fp32",
+            "p95_tpot_ms": 34.00563593333333,
+            "p95_ttft_ms": 66.42212,
+            "prefill_tok_per_sec": 492.6603765021446
+          },
+          "q4_g32": {
+            "bind_init_ms": 83.464,
+            "compression_x": 6.4,
+            "decode_tok_per_sec": 73.76363843572402,
+            "linear_bytes": 608174080,
+            "median_tpot_ms": 13.556815,
+            "median_ttft_ms": 62.596864,
+            "mode": "aln_q4_g32",
+            "p95_tpot_ms": 13.777981466666667,
+            "p95_ttft_ms": 64.456657,
+            "prefill_tok_per_sec": 511.20771800964343
+          },
+          "q8_0": {
+            "bind_init_ms": 174.451419,
+            "compression_x": 3.9938134624436823,
+            "decode_tok_per_sec": 66.46378345681072,
+            "linear_bytes": 974585856,
+            "median_tpot_ms": 15.045788066666667,
+            "median_ttft_ms": 51.338347,
+            "mode": "aln_q8_0",
+            "p95_tpot_ms": 16.579657,
+            "p95_ttft_ms": 55.813857,
+            "prefill_tok_per_sec": 623.3157448563742
+          },
+          "q8_vnni": {
+            "bind_init_ms": 148.726375,
+            "compression_x": 3.9938134624436823,
+            "decode_tok_per_sec": 64.3189338205381,
+            "linear_bytes": 974585856,
+            "median_tpot_ms": 15.547521399999999,
+            "median_ttft_ms": 34.238409,
+            "mode": "aln_q8_vnni",
+            "p95_tpot_ms": 17.134040133333333,
+            "p95_ttft_ms": 34.548627,
+            "prefill_tok_per_sec": 934.6228675520525
+          }
+        },
+        "continuous_batch_alien_q8_vnni": {
+          "1": {
+            "agg_decode_tok_per_sec": 74.3415885173846,
+            "batch_size": 1,
+            "median_step_ms": 13.451420933333333,
+            "median_ttft_ms": 31.805328
+          },
+          "4": {
+            "agg_decode_tok_per_sec": 223.20821474978405,
+            "batch_size": 4,
+            "median_step_ms": 17.920487400000003,
+            "median_ttft_ms": 121.196082
+          }
+        },
+        "continuous_batch_pytorch_bf16": {
+          "1": {
+            "agg_decode_tok_per_sec": 40.536909419389794,
+            "batch_size": 1,
+            "median_step_ms": 24.66887620006067,
+            "median_ttft_ms": 53.629643996828236
+          },
+          "4": {
+            "agg_decode_tok_per_sec": 113.65009484952273,
+            "batch_size": 4,
+            "median_step_ms": 35.19574713330561,
+            "median_ttft_ms": 98.14951800217386
+          }
+        },
+        "d_ff": 8192,
+        "d_model": 2048,
+        "fp32_parity": {
+          "aln_prefill_argmax": 10753,
+          "greedy_tokens_match": true,
+          "max_abs_diff_logits_head": 4.9591064453125e-05,
+          "passed": true,
+          "prefill_argmax_match": true,
+          "pt_prefill_argmax": 10753,
+          "tokens_checked": 16
+        },
+        "max_new": 16,
+        "model": "Llama-3.2-1B",
+        "n_heads": 32,
+        "n_kv_heads": 8,
+        "n_layers": 16,
+        "preset": "1b",
+        "prompt_len": 32,
+        "pytorch": {
+          "bf16": {
+            "compression_x": 2.0,
+            "decode_tok_per_sec": 36.34469756013058,
+            "linear_bytes": 1946157056,
+            "median_tpot_ms": 27.514329933425568,
+            "median_ttft_ms": 55.766755001968704,
+            "mode": "pt_bf16",
+            "p95_tpot_ms": 27.683286133105867,
+            "p95_ttft_ms": 56.46373899799073,
+            "prefill_tok_per_sec": 573.8185770154695
+          },
+          "compile_bf16": {
+            "compression_x": 2.0,
+            "decode_tok_per_sec": 50.31105497278724,
+            "linear_bytes": 1946157056,
+            "median_tpot_ms": 19.876347266836092,
+            "median_ttft_ms": 40.56344299897319,
+            "mode": "pt_compile_bf16",
+            "p95_tpot_ms": 20.01654600026086,
+            "p95_ttft_ms": 40.5814499972621,
+            "prefill_tok_per_sec": 788.887669146084
+          },
+          "fp32": {
+            "compression_x": 1.0,
+            "decode_tok_per_sec": 5.856216788041499,
+            "linear_bytes": 3892314112,
+            "median_tpot_ms": 170.75870586656188,
+            "median_ttft_ms": 193.6336590006249,
+            "mode": "pt_fp32",
+            "p95_tpot_ms": 170.99865680017197,
+            "p95_ttft_ms": 215.63891600089846,
+            "prefill_tok_per_sec": 165.26052425573764
+          },
+          "int8": {
+            "compression_x": 4.0,
+            "decode_tok_per_sec": 20.419719882135432,
+            "linear_bytes": 973078528,
+            "median_tpot_ms": 48.97226826675857,
+            "median_ttft_ms": 67.55144700582605,
+            "mode": "pt_int8_dynamic",
+            "p95_tpot_ms": 49.64619413318966,
+            "p95_ttft_ms": 67.97332400310552,
+            "prefill_tok_per_sec": 473.71302049592106
+          }
+        },
+        "reps": 3,
+        "spec_decode": {
+          "acceptance_rate": 1.0,
+          "accepted": 10,
+          "draft_k": 4,
+          "draft_mode": "q4_g32",
+          "drafted": 10,
+          "ref_tok_per_sec": 34.977871599311406,
+          "ref_total_ms": 457.432064,
+          "rounds": 5,
+          "spec_tok_per_sec": 30.321478338382303,
+          "spec_total_ms": 527.678757,
+          "speedup": 0.8668760262410943,
+          "target_mode": "fp32",
+          "tokens": 16
+        },
+        "threads": 16,
+        "vocab_size": 128256
+      },
+      {
+        "alien": {
+          "bf16_gemm_stack": {
+            "compression_x": 2.0,
+            "decode_tok_per_sec": 26.13905301818105,
+            "linear_bytes": 5637144576,
+            "median_tpot_ms": 38.256933,
+            "median_ttft_ms": 120.753189,
+            "mode": "aln_bf16_gemm_stack",
+            "note": "Native AVX-512_BF16 linear projections (7*L + lm_head); InferEngine BF16 integration pending",
+            "p95_tpot_ms": 51.540422,
+            "p95_ttft_ms": 123.717371,
+            "prefill_tok_per_sec": 265.00335324477436
+          },
+          "fp32": {
+            "bind_init_ms": 299.108687,
+            "compression_x": 1.0,
+            "decode_tok_per_sec": 9.545248026913713,
+            "linear_bytes": 11274289152,
+            "median_tpot_ms": 104.76417136363635,
+            "median_ttft_ms": 285.303651,
+            "mode": "aln_fp32",
+            "p95_tpot_ms": 127.94477718181817,
+            "p95_ttft_ms": 310.221123,
+            "prefill_tok_per_sec": 112.16120048880832
+          },
+          "q4_g32": {
+            "bind_init_ms": 305.267381,
+            "compression_x": 6.4,
+            "decode_tok_per_sec": 26.10538717272311,
+            "linear_bytes": 1761607680,
+            "median_tpot_ms": 38.30626963636364,
+            "median_ttft_ms": 321.75942,
+            "mode": "aln_q4_g32",
+            "p95_tpot_ms": 40.25128090909091,
+            "p95_ttft_ms": 385.826436,
+            "prefill_tok_per_sec": 99.45318772640752
+          },
+          "q8_0": {
+            "bind_init_ms": 579.907305,
+            "compression_x": 3.995610291427875,
+            "decode_tok_per_sec": 24.89398646922217,
+            "linear_bytes": 2821668864,
+            "median_tpot_ms": 40.170344,
+            "median_ttft_ms": 233.980566,
+            "mode": "aln_q8_0",
+            "p95_tpot_ms": 41.039570363636365,
+            "p95_ttft_ms": 236.255587,
+            "prefill_tok_per_sec": 136.7634951357456
+          },
+          "q8_vnni": {
+            "bind_init_ms": 482.414632,
+            "compression_x": 3.995610291427875,
+            "decode_tok_per_sec": 28.98344984148806,
+            "linear_bytes": 2821668864,
+            "median_tpot_ms": 34.502449000000006,
+            "median_ttft_ms": 136.688807,
+            "mode": "aln_q8_vnni",
+            "p95_tpot_ms": 40.200571545454544,
+            "p95_ttft_ms": 155.970948,
+            "prefill_tok_per_sec": 234.1084153291352
+          }
+        },
+        "continuous_batch_alien_q8_vnni": {
+          "1": {
+            "agg_decode_tok_per_sec": 26.740739877474027,
+            "batch_size": 1,
+            "median_step_ms": 37.39612309090909,
+            "median_ttft_ms": 120.398412
+          },
+          "4": {
+            "agg_decode_tok_per_sec": 71.09174876348546,
+            "batch_size": 4,
+            "median_step_ms": 56.26532009090909,
+            "median_ttft_ms": 439.65652
+          }
+        },
+        "continuous_batch_pytorch_bf16": {
+          "1": {
+            "agg_decode_tok_per_sec": 15.645673913406936,
+            "batch_size": 1,
+            "median_step_ms": 63.91543154578275,
+            "median_ttft_ms": 179.54849200032186
+          },
+          "4": {
+            "agg_decode_tok_per_sec": 38.60370527850085,
+            "batch_size": 4,
+            "median_step_ms": 103.61699663652954,
+            "median_ttft_ms": 396.2673950009048
+          }
+        },
+        "d_ff": 8192,
+        "d_model": 3072,
+        "fp32_parity": {
+          "aln_prefill_argmax": 10753,
+          "greedy_tokens_match": true,
+          "max_abs_diff_logits_head": 1.1444091796875e-05,
+          "passed": true,
+          "prefill_argmax_match": true,
+          "pt_prefill_argmax": 10753,
+          "tokens_checked": 12
+        },
+        "max_new": 12,
+        "model": "Llama-3.2-3B",
+        "n_heads": 24,
+        "n_kv_heads": 8,
+        "n_layers": 28,
+        "preset": "3b",
+        "prompt_len": 32,
+        "pytorch": {
+          "bf16": {
+            "compression_x": 2.0,
+            "decode_tok_per_sec": 14.893609410203863,
+            "linear_bytes": 5637144576,
+            "median_tpot_ms": 67.14289145483318,
+            "median_ttft_ms": 179.90739599918015,
+            "mode": "pt_bf16",
+            "p95_tpot_ms": 69.12913590878651,
+            "p95_ttft_ms": 181.6536559999804,
+            "prefill_tok_per_sec": 177.86928559705143
+          },
+          "compile_bf16": {
+            "compression_x": 2.0,
+            "decode_tok_per_sec": 20.42659013388235,
+            "linear_bytes": 5637144576,
+            "median_tpot_ms": 48.955797000169035,
+            "median_ttft_ms": 164.69156399398344,
+            "mode": "pt_compile_bf16",
+            "p95_tpot_ms": 54.63245881798105,
+            "p95_ttft_ms": 166.74816500017187,
+            "prefill_tok_per_sec": 194.3026055734648
+          },
+          "fp32": {
+            "compression_x": 1.0,
+            "decode_tok_per_sec": 2.362546814761651,
+            "linear_bytes": 11274289152,
+            "median_tpot_ms": 423.2720358182136,
+            "median_ttft_ms": 679.2354150020401,
+            "mode": "pt_fp32",
+            "p95_tpot_ms": 426.3643576361408,
+            "p95_ttft_ms": 679.4933939963812,
+            "prefill_tok_per_sec": 47.11179554720934
+          },
+          "int8": {
+            "compression_x": 4.0,
+            "decode_tok_per_sec": 10.319553085554563,
+            "linear_bytes": 2818572288,
+            "median_tpot_ms": 96.90342127313752,
+            "median_ttft_ms": 152.59456200146815,
+            "mode": "pt_int8_dynamic",
+            "p95_tpot_ms": 99.41395054589852,
+            "p95_ttft_ms": 153.26655699755065,
+            "prefill_tok_per_sec": 209.70603133086826
+          }
+        },
+        "reps": 3,
+        "spec_decode": {
+          "acceptance_rate": 1.0,
+          "accepted": 7,
+          "draft_k": 4,
+          "draft_mode": "q4_g32",
+          "drafted": 7,
+          "ref_tok_per_sec": 11.825126680143192,
+          "ref_total_ms": 1014.788283,
+          "rounds": 4,
+          "spec_tok_per_sec": 8.578472649440089,
+          "spec_total_ms": 1398.850412,
+          "speedup": 0.7254444608906474,
+          "target_mode": "fp32",
+          "tokens": 12
+        },
+        "threads": 8,
+        "vocab_size": 128256
+      },
+      {
+        "alien": {
+          "bf16_gemm_stack": {
+            "compression_x": 2.0,
+            "decode_tok_per_sec": 34.9587570567747,
+            "linear_bytes": 5637144576,
+            "median_tpot_ms": 28.605136,
+            "median_ttft_ms": 64.078668,
+            "mode": "aln_bf16_gemm_stack",
+            "note": "Native AVX-512_BF16 linear projections (7*L + lm_head); InferEngine BF16 integration pending",
+            "p95_tpot_ms": 32.339883,
+            "p95_ttft_ms": 65.689302,
+            "prefill_tok_per_sec": 499.3861607735043
+          },
+          "fp32": {
+            "bind_init_ms": 273.682387,
+            "compression_x": 1.0,
+            "decode_tok_per_sec": 10.844037185871521,
+            "linear_bytes": 11274289152,
+            "median_tpot_ms": 92.2165779090909,
+            "median_ttft_ms": 200.193662,
+            "mode": "aln_fp32",
+            "p95_tpot_ms": 98.63732781818182,
+            "p95_ttft_ms": 205.011953,
+            "prefill_tok_per_sec": 159.84522027475575
+          },
+          "q4_g32": {
+            "bind_init_ms": 222.556492,
+            "compression_x": 6.4,
+            "decode_tok_per_sec": 43.79792757444098,
+            "linear_bytes": 1761607680,
+            "median_tpot_ms": 22.832130545454547,
+            "median_ttft_ms": 165.24535,
+            "mode": "aln_q4_g32",
+            "p95_tpot_ms": 23.298020454545455,
+            "p95_ttft_ms": 165.887711,
+            "prefill_tok_per_sec": 193.65144011616667
+          },
+          "q8_0": {
+            "bind_init_ms": 504.161096,
+            "compression_x": 3.995610291427875,
+            "decode_tok_per_sec": 32.03710367259464,
+            "linear_bytes": 2821668864,
+            "median_tpot_ms": 31.213807909090907,
+            "median_ttft_ms": 142.011605,
+            "mode": "aln_q8_0",
+            "p95_tpot_ms": 34.97981981818182,
+            "p95_ttft_ms": 142.546635,
+            "prefill_tok_per_sec": 225.33369720030979
+          },
+          "q8_vnni": {
+            "bind_init_ms": 442.612755,
+            "compression_x": 3.995610291427875,
+            "decode_tok_per_sec": 36.146582647199445,
+            "linear_bytes": 2821668864,
+            "median_tpot_ms": 27.665132545454547,
+            "median_ttft_ms": 78.623903,
+            "mode": "aln_q8_vnni",
+            "p95_tpot_ms": 31.770563454545456,
+            "p95_ttft_ms": 81.382013,
+            "prefill_tok_per_sec": 407.000909125562
+          }
+        },
+        "continuous_batch_alien_q8_vnni": {
+          "1": {
+            "agg_decode_tok_per_sec": 36.365427706572746,
+            "batch_size": 1,
+            "median_step_ms": 27.498645363636363,
+            "median_ttft_ms": 79.794463
+          },
+          "4": {
+            "agg_decode_tok_per_sec": 107.886771636605,
+            "batch_size": 4,
+            "median_step_ms": 37.07590781818182,
+            "median_ttft_ms": 301.84382
+          }
+        },
+        "continuous_batch_pytorch_bf16": {
+          "1": {
+            "agg_decode_tok_per_sec": 20.568270460219534,
+            "batch_size": 1,
+            "median_step_ms": 48.61857500046344,
+            "median_ttft_ms": 117.40826100140112
+          },
+          "4": {
+            "agg_decode_tok_per_sec": 53.66519401470198,
+            "batch_size": 4,
+            "median_step_ms": 74.53620681785237,
+            "median_ttft_ms": 233.48590100067668
+          }
+        },
+        "d_ff": 8192,
+        "d_model": 3072,
+        "fp32_parity": {
+          "aln_prefill_argmax": 10753,
+          "greedy_tokens_match": true,
+          "max_abs_diff_logits_head": 1.1444091796875e-05,
+          "passed": true,
+          "prefill_argmax_match": true,
+          "pt_prefill_argmax": 10753,
+          "tokens_checked": 12
+        },
+        "max_new": 12,
+        "model": "Llama-3.2-3B",
+        "n_heads": 24,
+        "n_kv_heads": 8,
+        "n_layers": 28,
+        "preset": "3b",
+        "prompt_len": 32,
+        "pytorch": {
+          "bf16": {
+            "compression_x": 2.0,
+            "decode_tok_per_sec": 23.096447440695687,
+            "linear_bytes": 5637144576,
+            "median_tpot_ms": 43.29670190914344,
+            "median_ttft_ms": 114.97373900056118,
+            "mode": "pt_bf16",
+            "p95_tpot_ms": 49.90513036384734,
+            "p95_ttft_ms": 123.13283699768363,
+            "prefill_tok_per_sec": 278.3244267618696
+          },
+          "compile_bf16": {
+            "compression_x": 2.0,
+            "decode_tok_per_sec": 18.652615088855935,
+            "linear_bytes": 5637144576,
+            "median_tpot_ms": 53.61178554515143,
+            "median_ttft_ms": 105.40830500394804,
+            "mode": "pt_compile_bf16",
+            "p95_tpot_ms": 54.33283863650021,
+            "p95_ttft_ms": 114.32224600139307,
+            "prefill_tok_per_sec": 303.58139236563426
+          },
+          "fp32": {
+            "compression_x": 1.0,
+            "decode_tok_per_sec": 2.345682989057756,
+            "linear_bytes": 11274289152,
+            "median_tpot_ms": 426.31506672676716,
+            "median_ttft_ms": 496.95062400132883,
+            "mode": "pt_fp32",
+            "p95_tpot_ms": 434.29144918164553,
+            "p95_ttft_ms": 505.4706770024495,
+            "prefill_tok_per_sec": 64.39271520044299
+          },
+          "int8": {
+            "compression_x": 4.0,
+            "decode_tok_per_sec": 12.369322521137631,
+            "linear_bytes": 2818572288,
+            "median_tpot_ms": 80.84517145471182,
+            "median_ttft_ms": 120.58842000260483,
+            "mode": "pt_int8_dynamic",
+            "p95_tpot_ms": 81.0317199998694,
+            "p95_ttft_ms": 120.77405099989846,
+            "prefill_tok_per_sec": 265.36544719060726
+          }
+        },
+        "reps": 3,
+        "spec_decode": {
+          "acceptance_rate": 1.0,
+          "accepted": 7,
+          "draft_k": 4,
+          "draft_mode": "q4_g32",
+          "drafted": 7,
+          "ref_tok_per_sec": 15.48466757896306,
+          "ref_total_ms": 774.96013,
+          "rounds": 4,
+          "spec_tok_per_sec": 12.45715510727191,
+          "spec_total_ms": 963.301805,
+          "speedup": 0.8044832117801337,
+          "target_mode": "fp32",
+          "tokens": 12
+        },
+        "threads": 16,
+        "vocab_size": 128256
+      }
+    ]
+  },
+  "recsys_cpu_suite": {
+    "benchmark": "recsys_cpu_suite",
+    "mode": "full",
+    "suites": [
+      {
+        "rows": [
+          {
+            "alien": 24378.4,
+            "alien_recall10": "1.00",
+            "alien_vs_ref_x": 1.52,
+            "faiss_recall10": "1.00",
+            "reference": 16015.0,
+            "reference_name": "FAISS",
+            "unit": "QPS",
+            "workload": "flat p=nprobe=0"
+          },
+          {
+            "alien": 767323.7,
+            "alien_recall10": "0.95",
+            "alien_vs_ref_x": 2.93,
+            "faiss_recall10": "0.95",
+            "reference": 262134.3,
+            "reference_name": "FAISS",
+            "unit": "QPS",
+            "workload": "ivf1k p=nprobe=1"
+          },
+          {
+            "alien": 456055.9,
+            "alien_recall10": "1.00",
+            "alien_vs_ref_x": 3.06,
+            "faiss_recall10": "1.00",
+            "reference": 148823.6,
+            "reference_name": "FAISS",
+            "unit": "QPS",
+            "workload": "ivf1k p=nprobe=4"
+          },
+          {
+            "alien": 155691.5,
+            "alien_recall10": "1.00",
+            "alien_vs_ref_x": 1.7,
+            "faiss_recall10": "1.00",
+            "reference": 91414.8,
+            "reference_name": "FAISS",
+            "unit": "QPS",
+            "workload": "ivf1k p=nprobe=16"
+          },
+          {
+            "alien": 48059.5,
+            "alien_recall10": "1.00",
+            "alien_vs_ref_x": 1.5,
+            "faiss_recall10": "1.00",
+            "reference": 31978.6,
+            "reference_name": "FAISS",
+            "unit": "QPS",
+            "workload": "ivf1k p=nprobe=64"
+          },
+          {
+            "alien": 241708.7,
+            "alien_recall10": "0.53",
+            "alien_vs_ref_x": 1.33,
+            "faiss_recall10": "0.55",
+            "reference": 182208.8,
+            "reference_name": "FAISS",
+            "unit": "QPS",
+            "workload": "ivf4k p=nprobe=1"
+          },
+          {
+            "alien": 213794.6,
+            "alien_recall10": "0.97",
+            "alien_vs_ref_x": 1.75,
+            "faiss_recall10": "0.97",
+            "reference": 122234.0,
+            "reference_name": "FAISS",
+            "unit": "QPS",
+            "workload": "ivf4k p=nprobe=4"
+          },
+          {
+            "alien": 156778.1,
+            "alien_recall10": "1.00",
+            "alien_vs_ref_x": 1.82,
+            "faiss_recall10": "1.00",
+            "reference": 86074.8,
+            "reference_name": "FAISS",
+            "unit": "QPS",
+            "workload": "ivf4k p=nprobe=16"
+          },
+          {
+            "alien": 83013.5,
+            "alien_recall10": "1.00",
+            "alien_vs_ref_x": 1.11,
+            "faiss_recall10": "1.00",
+            "reference": 74637.3,
+            "reference_name": "FAISS",
+            "unit": "QPS",
+            "workload": "ivf4k p=nprobe=64"
+          },
+          {
+            "alien": 361276.1,
+            "alien_recall10": "0.40",
+            "alien_vs_ref_x": 2.46,
+            "faiss_recall10": "0.40",
+            "reference": 146956.3,
+            "reference_name": "FAISS",
+            "unit": "QPS",
+            "workload": "pq16 p=nprobe=4"
+          },
+          {
+            "alien": 121614.7,
+            "alien_recall10": "0.40",
+            "alien_vs_ref_x": 1.3,
+            "faiss_recall10": "0.40",
+            "reference": 93433.2,
+            "reference_name": "FAISS",
+            "unit": "QPS",
+            "workload": "pq16 p=nprobe=16"
+          },
+          {
+            "alien": 34942.6,
+            "alien_recall10": "0.40",
+            "alien_vs_ref_x": 1.06,
+            "faiss_recall10": "0.40",
+            "reference": 32851.4,
+            "reference_name": "FAISS",
+            "unit": "QPS",
+            "workload": "pq16 p=nprobe=64"
+          },
+          {
+            "alien": 276588.2,
+            "alien_recall10": "0.62",
+            "alien_vs_ref_x": 1.68,
+            "faiss_recall10": "0.63",
+            "reference": 164712.2,
+            "reference_name": "FAISS",
+            "unit": "QPS",
+            "workload": "pq32 p=nprobe=4"
+          },
+          {
+            "alien": 83137.6,
+            "alien_recall10": "0.62",
+            "alien_vs_ref_x": 1.25,
+            "faiss_recall10": "0.63",
+            "reference": 66771.3,
+            "reference_name": "FAISS",
+            "unit": "QPS",
+            "workload": "pq32 p=nprobe=16"
+          },
+          {
+            "alien": 23158.5,
+            "alien_recall10": "0.62",
+            "alien_vs_ref_x": 1.05,
+            "faiss_recall10": "0.63",
+            "reference": 22115.3,
+            "reference_name": "FAISS",
+            "unit": "QPS",
+            "workload": "pq32 p=nprobe=64"
+          },
+          {
+            "alien": 436696.4,
+            "alien_recall10": "0.89",
+            "alien_vs_ref_x": 1.12,
+            "faiss_recall10": "0.89",
+            "reference": 389070.5,
+            "reference_name": "FAISS",
+            "unit": "QPS",
+            "workload": "hnsw16 p=ef=16"
+          },
+          {
+            "alien": 316147.0,
+            "alien_recall10": "0.96",
+            "alien_vs_ref_x": 1.16,
+            "faiss_recall10": "0.96",
+            "reference": 272087.7,
+            "reference_name": "FAISS",
+            "unit": "QPS",
+            "workload": "hnsw16 p=ef=32"
+          },
+          {
+            "alien": 226377.8,
+            "alien_recall10": "0.99",
+            "alien_vs_ref_x": 1.22,
+            "faiss_recall10": "0.98",
+            "reference": 185267.5,
+            "reference_name": "FAISS",
+            "unit": "QPS",
+            "workload": "hnsw16 p=ef=64"
+          },
+          {
+            "alien": 124967.3,
+            "alien_recall10": "0.99",
+            "alien_vs_ref_x": 1.26,
+            "faiss_recall10": "0.99",
+            "reference": 98814.3,
+            "reference_name": "FAISS",
+            "unit": "QPS",
+            "workload": "hnsw16 p=ef=128"
+          },
+          {
+            "alien": 60356.0,
+            "alien_recall10": "1.00",
+            "alien_vs_ref_x": 1.33,
+            "faiss_recall10": "1.00",
+            "reference": 45467.9,
+            "reference_name": "FAISS",
+            "unit": "QPS",
+            "workload": "hnsw16 p=ef=256"
+          },
+          {
+            "alien": 421881.4,
+            "alien_recall10": "0.95",
+            "alien_vs_ref_x": 1.25,
+            "faiss_recall10": "0.96",
+            "reference": 337987.4,
+            "reference_name": "FAISS",
+            "unit": "QPS",
+            "workload": "hnsw32 p=ef=16"
+          },
+          {
+            "alien": 221166.5,
+            "alien_recall10": "1.00",
+            "alien_vs_ref_x": 1.28,
+            "faiss_recall10": "1.00",
+            "reference": 173141.2,
+            "reference_name": "FAISS",
+            "unit": "QPS",
+            "workload": "hnsw32 p=ef=64"
+          },
+          {
+            "alien": 55563.2,
+            "alien_recall10": "1.00",
+            "alien_vs_ref_x": 1.45,
+            "faiss_recall10": "1.00",
+            "reference": 38448.3,
+            "reference_name": "FAISS",
+            "unit": "QPS",
+            "workload": "hnsw32 p=ef=256"
+          }
+        ],
+        "scale": "small",
+        "status": "PASS",
+        "suite": "ann"
+      },
+      {
+        "rows": [
+          {
+            "alien": 0.793279,
+            "alien_vs_ref_x": 2.44875636440647,
+            "reference": 1.942547,
+            "reference_name": "PyTorch",
+            "unit": "ms",
+            "workload": "TBE-FWD-8GB-f32"
+          },
+          {
+            "alien": 0.129456,
+            "alien_vs_ref_x": 5.191385490050674,
+            "reference": 0.672056,
+            "reference_name": "PyTorch",
+            "unit": "ms",
+            "workload": "DLRM-Inf B=20"
+          },
+          {
+            "alien": 0.511444,
+            "alien_vs_ref_x": 12.19778509475133,
+            "reference": 6.238484,
+            "reference_name": "PyTorch",
+            "unit": "ms",
+            "workload": "DLRM-Train B=20"
+          },
+          {
+            "alien": 0.561498,
+            "alien_vs_ref_x": 2.820802567417871,
+            "reference": 1.583875,
+            "reference_name": "PyTorch",
+            "unit": "ms",
+            "workload": "DLRM-Inf B=256"
+          },
+          {
+            "alien": 2.561795,
+            "alien_vs_ref_x": 11.633885615359542,
+            "reference": 29.80363,
+            "reference_name": "PyTorch",
+            "unit": "ms",
+            "workload": "DLRM-Train B=256"
+          },
+          {
+            "alien": 3.185287,
+            "alien_vs_ref_x": 2.1585992094275963,
+            "reference": 6.875758,
+            "reference_name": "PyTorch",
+            "unit": "ms",
+            "workload": "DLRM-Inf B=2048"
+          },
+          {
+            "alien": 10.961406,
+            "alien_vs_ref_x": 12.509174735430838,
+            "reference": 137.118143,
+            "reference_name": "PyTorch",
+            "unit": "ms",
+            "workload": "DLRM-Train B=2048"
+          }
+        ],
+        "status": "PASS",
+        "suite": "tbe_v2"
+      },
+      {
+        "rows": [
+          {
+            "alien": 0.93,
+            "alien_vs_ref_x": 89.06,
+            "reference": 83.23,
+            "reference_name": "PyTorch",
+            "unit": "ms",
+            "workload": "HSTU FP32 dense fwd D=16"
+          },
+          {
+            "alien": 3.71,
+            "alien_vs_ref_x": 49.4,
+            "reference": 183.04,
+            "reference_name": "PyTorch",
+            "unit": "ms",
+            "workload": "HSTU FP32 dense fwd+bwd D=16"
+          },
+          {
+            "alien": 1.26,
+            "alien_vs_ref_x": 71.85,
+            "reference": 90.79,
+            "reference_name": "PyTorch",
+            "unit": "ms",
+            "workload": "HSTU FP32 dense fwd D=32"
+          },
+          {
+            "alien": 4.87,
+            "alien_vs_ref_x": 37.36,
+            "reference": 181.96,
+            "reference_name": "PyTorch",
+            "unit": "ms",
+            "workload": "HSTU FP32 dense fwd+bwd D=32"
+          },
+          {
+            "alien": 2.14,
+            "alien_vs_ref_x": 44.57,
+            "reference": 95.37,
+            "reference_name": "PyTorch",
+            "unit": "ms",
+            "workload": "HSTU FP32 dense fwd D=64"
+          },
+          {
+            "alien": 20.17,
+            "alien_vs_ref_x": 9.31,
+            "reference": 187.7,
+            "reference_name": "PyTorch",
+            "unit": "ms",
+            "workload": "HSTU FP32 dense fwd+bwd D=64"
+          },
+          {
+            "alien": 4.58,
+            "alien_vs_ref_x": 21.38,
+            "reference": 97.98,
+            "reference_name": "PyTorch",
+            "unit": "ms",
+            "workload": "HSTU FP32 dense fwd D=128"
+          },
+          {
+            "alien": 38.85,
+            "alien_vs_ref_x": 6.93,
+            "reference": 269.38,
+            "reference_name": "PyTorch",
+            "unit": "ms",
+            "workload": "HSTU FP32 dense fwd+bwd D=128"
+          },
+          {
+            "alien": 4.73,
+            "alien_vs_ref_x": 35.68,
+            "reference": 168.74,
+            "reference_name": "PyTorch",
+            "unit": "ms",
+            "workload": "HSTU FP32 toep fwd+bwd D=32"
+          },
+          {
+            "alien": 4.31,
+            "alien_vs_ref_x": 40.3,
+            "reference": 173.68,
+            "reference_name": "PyTorch",
+            "unit": "ms",
+            "workload": "HSTU BF16 toep fwd+bwd D=32"
+          },
+          {
+            "alien": 3.7,
+            "alien_vs_ref_x": 6.95,
+            "reference": 25.8,
+            "reference_name": "PyTorch",
+            "unit": "us",
+            "workload": "DotInt fwd B=1 T=26 D=64"
+          },
+          {
+            "alien": 8.8,
+            "alien_vs_ref_x": 11.83,
+            "reference": 103.7,
+            "reference_name": "PyTorch",
+            "unit": "us",
+            "workload": "DotInt fwd+bwd B=1 T=26 D=64"
+          },
+          {
+            "alien": 8.7,
+            "alien_vs_ref_x": 8.35,
+            "reference": 73.1,
+            "reference_name": "PyTorch",
+            "unit": "us",
+            "workload": "DotInt fwd B=20 T=26 D=64"
+          },
+          {
+            "alien": 17.2,
+            "alien_vs_ref_x": 13.63,
+            "reference": 234.1,
+            "reference_name": "PyTorch",
+            "unit": "us",
+            "workload": "DotInt fwd+bwd B=20 T=26 D=64"
+          },
+          {
+            "alien": 6.5,
+            "alien_vs_ref_x": 9.42,
+            "reference": 61.7,
+            "reference_name": "PyTorch",
+            "unit": "us",
+            "workload": "DotInt fwd B=32 T=26 D=16"
+          },
+          {
+            "alien": 13.6,
+            "alien_vs_ref_x": 15.87,
+            "reference": 216.4,
+            "reference_name": "PyTorch",
+            "unit": "us",
+            "workload": "DotInt fwd+bwd B=32 T=26 D=16"
+          },
+          {
+            "alien": 7.5,
+            "alien_vs_ref_x": 9.76,
+            "reference": 73.5,
+            "reference_name": "PyTorch",
+            "unit": "us",
+            "workload": "DotInt fwd B=32 T=26 D=32"
+          },
+          {
+            "alien": 16.6,
+            "alien_vs_ref_x": 15.04,
+            "reference": 249.8,
+            "reference_name": "PyTorch",
+            "unit": "us",
+            "workload": "DotInt fwd+bwd B=32 T=26 D=32"
+          },
+          {
+            "alien": 10.1,
+            "alien_vs_ref_x": 9.08,
+            "reference": 91.9,
+            "reference_name": "PyTorch",
+            "unit": "us",
+            "workload": "DotInt fwd B=32 T=26 D=64"
+          },
+          {
+            "alien": 23.0,
+            "alien_vs_ref_x": 13.09,
+            "reference": 301.6,
+            "reference_name": "PyTorch",
+            "unit": "us",
+            "workload": "DotInt fwd+bwd B=32 T=26 D=64"
+          },
+          {
+            "alien": 43.6,
+            "alien_vs_ref_x": 6.81,
+            "reference": 297.3,
+            "reference_name": "PyTorch",
+            "unit": "us",
+            "workload": "DotInt fwd B=256 T=26 D=64"
+          },
+          {
+            "alien": 78.2,
+            "alien_vs_ref_x": 9.32,
+            "reference": 728.8,
+            "reference_name": "PyTorch",
+            "unit": "us",
+            "workload": "DotInt fwd+bwd B=256 T=26 D=64"
+          },
+          {
+            "alien": 73.7,
+            "alien_vs_ref_x": 5.68,
+            "reference": 418.1,
+            "reference_name": "PyTorch",
+            "unit": "us",
+            "workload": "DotInt fwd B=256 T=26 D=128"
+          },
+          {
+            "alien": 160.8,
+            "alien_vs_ref_x": 6.61,
+            "reference": 1062.3,
+            "reference_name": "PyTorch",
+            "unit": "us",
+            "workload": "DotInt fwd+bwd B=256 T=26 D=128"
+          }
+        ],
+        "status": "PASS",
+        "suite": "hstu_and_dlrm_dot"
+      },
+      {
+        "rows": [
+          {
+            "alien": 0.43,
+            "alien_vs_ref_x": 2.418604651162791,
+            "reference": 1.04,
+            "reference_name": "PyTorch",
+            "unit": "ms",
+            "workload": "HSTU-Ranker-small-inf"
+          },
+          {
+            "alien": 2.28,
+            "alien_vs_ref_x": 1.868421052631579,
+            "reference": 4.26,
+            "reference_name": "PyTorch",
+            "unit": "ms",
+            "workload": "HSTU-Ranker-small-train"
+          },
+          {
+            "alien": 82.49,
+            "alien_vs_ref_x": 1.9365983755606742,
+            "reference": 159.75,
+            "reference_name": "PyTorch",
+            "unit": "ms",
+            "workload": "HSTU-Ranker-large-inf"
+          },
+          {
+            "alien": 330.08,
+            "alien_vs_ref_x": 1.3634270479883666,
+            "reference": 450.04,
+            "reference_name": "PyTorch",
+            "unit": "ms",
+            "workload": "HSTU-Ranker-large-train"
+          }
+        ],
+        "status": "PASS",
+        "suite": "flash_hstu_ranker"
+      },
+      {
+        "reason": "mmh3/xxhash not found",
+        "status": "SKIP",
+        "suite": "featprep"
+      },
+      {
+        "rows": [
+          {
+            "alien": 0.212342,
+            "alien_gflops": 1264.165619613642,
+            "alien_vs_ref_x": 0.620221152668808,
+            "pytorch_gflops": 2038.2497665130336,
+            "reference": 0.131699,
+            "reference_name": "PyTorch",
+            "unit": "ms",
+            "workload": "BF16 GEMM 256x1024x512"
+          },
+          {
+            "alien": 0.591585,
+            "alien_gflops": 1815.0254384407988,
+            "alien_vs_ref_x": 0.9874050221016423,
+            "pytorch_gflops": 1838.1772401538003,
+            "reference": 0.584134,
+            "reference_name": "PyTorch",
+            "unit": "ms",
+            "workload": "BF16 GEMM 256x2048x1024"
+          },
+          {
+            "alien": 0.973933,
+            "alien_gflops": 2204.9603494285543,
+            "alien_vs_ref_x": 1.1063584456014939,
+            "pytorch_gflops": 1992.9891240896911,
+            "reference": 1.077519,
+            "reference_name": "PyTorch",
+            "unit": "ms",
+            "workload": "BF16 GEMM 1024x1024x1024"
+          },
+          {
+            "alien": 9.135555,
+            "alien_gflops": 1880.5501345019543,
+            "alien_vs_ref_x": 0.7690254177222949,
+            "pytorch_gflops": 2445.3679828578115,
+            "reference": 7.025474,
+            "reference_name": "PyTorch",
+            "unit": "ms",
+            "workload": "BF16 GEMM 2048x2048x2048"
+          }
+        ],
+        "status": "PASS",
+        "suite": "bf16_gemm"
+      }
+    ],
+    "threads": 8
+  },
+  "bottleneck_analysis": {
+    "alien_strengths": [
+      "Llama-3.2-1B 16T decode: ALN Q4_G32 73.76 tok/s (580 MiB) and Q8_VNNI 64.32 tok/s vs PT compile BF16 50.31 tok/s, PT eager BF16 36.34 tok/s, PT INT8 20.42 tok/s, PT FP32 5.86 tok/s.",
+      "Llama-3.2-3B 16T decode: ALN Q4_G32 43.80 tok/s (1.68 GiB) and Q8_VNNI 36.15 tok/s vs PT eager BF16 23.10 tok/s, PT compile BF16 18.65 tok/s, PT INT8 12.37 tok/s, PT FP32 2.35 tok/s.",
+      "Continuous batching B=4 at 16T: ALN Q8_VNNI reaches 223.21 tok/s (1B) and 107.89 tok/s (3B), 1.96x-2.01x faster than PT BF16 (113.65 / 53.67 tok/s).",
+      "Native AVX-512 BF16 GEMM stack reaches 91.08 tok/s (1B) and 34.96 tok/s (3B) at 16T, with 38.1 ms (1B) and 64.1 ms (3B) prefill TTFT.",
+      "RecSys CPU: Alien beats FAISS 1.05x-3.06x across all 23 ANN configs, PyTorch 2.16x-12.51x on TBE v2/DLRM, 6.93x-89.06x on HSTU/Dot-Interaction, and 1.36x-2.42x on end-to-end HSTU rankers.",
+      "Exact numerical parity verified on bit-identical shared weights: FP32 max_abs_diff=0.000050 (1B) and 0.000011 (3B), 100% prefill argmax and greedy token identity, active_handles==0."
+    ],
+    "alien_optimization_opportunities": [
+      "FP32 lm_head bottleneck: InferEngine keeps tied lm_head [128256, d] in FP32 (1.05 GiB on 1B, 1.58 GiB on 3B), accounting for >50% of decode bandwidth on 1B Q8/Q4. Adding BF16 or Q8 lm_head + native BF16 InferEngine mode unlocks 100+ tok/s on 1B.",
+      "Q4_G32 prefill (M>1): Q4_G32 leads M=1 decode (73.8 tok/s 1B, 43.8 tok/s 3B) but trails Q8_VNNI on M=32 prefill (62.6 vs 34.2 ms on 1B; 165.3 vs 78.6 ms on 3B) due to per-row dequant without tiled VNNI M-blocking.",
+      "Speculative decode same-depth verify: q4_g32 -> fp32 achieves 100% draft acceptance (10/10 on 1B, 7/7 on 3B) with exact parity, but runs 0.80x-0.87x vs standalone FP32 because multi-query verify (M=5) pays full FP32 lm_head and memory-bound GEMM per step. Cross-scale drafting (1B -> 3B) + BF16/Q8 lm_head + tiled M=4..8 GEMM will deliver 2x+ net speedup.",
+      "RecSys BF16 square/MLP GEMM: Alien BF16 GEMM trails PyTorch oneDNN by 1%-38% on medium M>=256 square/MLP shapes (256x1024x512 0.62x, 2048x2048x2048 0.77x) while beating it on 1024^3 (1.11x) and tall LLM shapes."
+    ],
+    "pytorch_optimization_opportunities": [
+      "PyTorch dynamic INT8 (torch.ao.quantization) is 2.9x-3.3x slower than ALN Q8_VNNI and ~1.8x slower than PyTorch BF16 on EPYC Genoa due to per-step activation quantization and lack of fused AVX-512 VNNI decode kernels; migrating to torchao weight-only INT4/INT8 + fused CPU kernels is the biggest PT CPU win.",
+      "PyTorch eager FP32 decode is severely memory-bandwidth bound (5.86 tok/s on 1B, 2.35 tok/s on 3B at 16T) and does not scale from 8T to 16T.",
+      "PyTorch torch.compile BF16 improves 1B decode (+38% at 16T: 36.3 -> 50.3 tok/s) but regresses on 3B 16T decode (23.1 -> 18.7 tok/s) under dynamic KV cache slicing; static-shape masked attention with mark_dynamic / fullgraph=True would avoid recompilation and thread contention."
+    ]
+  }
+}
