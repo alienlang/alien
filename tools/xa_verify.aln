@@ -6030,25 +6030,27 @@
 
 ;; --- 4b. Certifying CG / Fourier-Motzkin / McCormick / Fdiv / Poly / B&B LIA Solver ---
 
-;; Solver state: (vec bank bank-n steps-rev active step-limit)
-;; Append a derived linear inequality and its kernel-checkable proof step to the solver's CG bank.
+;; Solver state: (vec mixes bank-n steps-rev active step-limit)
+;; The solver never reads bank rows back (live rows travel in `active` as (idx . lin), and the kernel rebuilds its
+;; own bank from the hypotheses and steps), so only bank-n, the index the next derived row takes, is tracked. Slot 0
+;; holds the read-only per-refutation term weight table of xan-s-make-mixes.
+;; Append a derived linear inequality and its kernel-checkable proof step at the next CG bank index.
 (def xan-s-emit-step (st step lin)
-  (let* ((bank (at st 0))
+  (let* ((mixes (at st 0))
          (bn (at st 1))
          (srev (at st 2))
          (act (at st 3))
-         (lim (at st 4))
-         (nbank (put bank bn lin)))
-    (vec nbank (fx+ bn 1) (cons step srev) (cons (cons bn lin) act) lim)))
+         (lim (at st 4)))
+    (vec mixes (fx+ bn 1) (cons step srev) (cons (cons bn lin) act) lim)))
 
 ;; Load inequalities in bank order, or return the first constant contradiction without building its suffix.
-(def- xan-s-load-hyps ((hyps (list any)) (idx i64) (bank xan-IntAnyUMap) (act-rev (list any)))
+(def- xan-s-load-hyps ((hyps (list any)) (idx i64) (mixes i64-vec) (act-rev (list any)))
   (if (null hyps)
-    (cons nil (vec bank idx nil (reverse act-rev) 6000))
+    (cons nil (vec mixes idx nil (reverse act-rev) 6000))
     (let ((h (car hyps)))
       (if (xan-lin-is-contra-p h)
         (cons idx nil)
-        (xan-s-load-hyps (cdr hyps) (fx+ idx 1) (put bank idx h) (cons (cons idx h) act-rev))))))
+        (xan-s-load-hyps (cdr hyps) (fx+ idx 1) mixes (cons (cons idx h) act-rev))))))
 
 ;; Inject CC int equalities into CG bank
 (def xan-s-inject-cc-eqs (eqs st)
@@ -6119,100 +6121,199 @@
          (xan-s-inject-static-nl (cdr tids) all-tids terms st))))))
 
 ;; GCD normalize active list & deduplicate/subsume identical coeff vectors (keep max c0)
-(def xan-s-gcd-norm-loop (act bank bn srev out-act)
+;; Rows below the watermark `wm` already passed this loop (gcd 1, neither contradiction nor tautology) and rows are
+;; immutable, so they are kept as is without recomputing the gcd; every row at or above `wm` is new since that pass.
+(def xan-s-gcd-norm-loop (act mixes bn srev out-act (wm i64))
   (if (null act)
-    (vec nil bank bn srev (reverse out-act))
+    (vec nil mixes bn srev (reverse out-act))
     (let* ((item (car act))
            (idx (car item))
            (lin (cdr item)))
       (cond
-        ((xan-lin-is-contra-p lin)
-         (vec idx bank bn srev out-act))
-        ((xan-lin-is-taut-p lin)
-         (xan-s-gcd-norm-loop (cdr act) bank bn srev out-act))
+        ((fx< idx wm)
+         (xan-s-gcd-norm-loop (cdr act) mixes bn srev (cons item out-act) wm))
+        ((null (cdr lin))
+         (if (> (car lin) 0)
+           (vec idx mixes bn srev out-act)
+           (xan-s-gcd-norm-loop (cdr act) mixes bn srev out-act wm)))
         (t
-         (let ((g (xan-lin-coeffs-gcd (cdr lin) 0)))
+         (let ((g (xan-s-coeffs-gcd (cdr lin) 0)))
            (if (> g 1)
-             (let ((nlin (xan-lin-cg-div lin g)))
+             ;; g divides every coefficient, so this is exactly (xan-lin-cg-div lin g).
+             (let ((nlin (cons (xan-ceil-div (car lin) g) (xan-lin-div-coeffs (cdr lin) g nil))))
                (cond
-                 ((xan-lin-is-contra-p nlin)
-                  (vec bn (put bank bn nlin) (fx+ bn 1) (cons (list 'div idx g) srev) out-act))
-                 ((xan-lin-is-taut-p nlin)
-                  (xan-s-gcd-norm-loop (cdr act) bank bn srev out-act))
+                 ((not (null (cdr nlin)))
+                  (xan-s-gcd-norm-loop (cdr act) mixes (fx+ bn 1)
+                    (cons (list 'div idx g) srev) (cons (cons bn nlin) out-act) wm))
+                 ((> (car nlin) 0)
+                  (vec bn mixes (fx+ bn 1) (cons (list 'div idx g) srev) out-act))
                  (t
-                  (xan-s-gcd-norm-loop (cdr act) (put bank bn nlin) (fx+ bn 1)
-                    (cons (list 'div idx g) srev) (cons (cons bn nlin) out-act)))))
-             (xan-s-gcd-norm-loop (cdr act) bank bn srev (cons item out-act)))))))))
+                  (xan-s-gcd-norm-loop (cdr act) mixes bn srev out-act wm))))
+             (xan-s-gcd-norm-loop (cdr act) mixes bn srev (cons item out-act) wm))))))))
 
-;; Pack two small term IDs and their relative unit sign into a disjoint key range.
-;; The first sign picks k or -1-k, so complementing a packed key still negates the whole vector.
-(def- xan-s-cs-unit-pair-key ((p (pair i64 int)) (q (pair i64 int)) (fallback (list any))) -> any
-  (let ((v (car p)) (w (car q)) (c (cdr p)) (d (cdr q)))
-    (if (and (fx>= v 0) (fx< v w) (fx< w 134217728)
-             (or (eq c 1) (eq c -1)) (or (eq d 1) (eq d -1)))
-      (let ((k (fx+ (if (eq c d) 54043195528445952 36028797018963968)
-                    (fx+ (fx* v 134217728) w))))
-        (if (eq c 1) k (fx- -1 k)))
-      fallback)))
-
-;; Encode common unit directions as fixnums, using exact structural keys outside the packed ranges.
-(def- xan-s-cs-key ((cs (list any))) -> any
+;; The exact gcd of a nonempty coefficient list (as xan-lin-coeffs-gcd), stopping at the first unit coefficient or
+;; unit partial gcd; g is the gcd so far (0 to start).
+(def- xan-s-coeffs-gcd ((cs (list any)) g) -> any
   (if (null cs)
-    cs
-    (let ((p (car cs)) (tail (cdr cs)))
-      (cond
-        ((null tail)
-         (let ((v (car p)) (c (cdr p)))
+    g
+    (let ((c (cdr (car cs))))
+      (if (or (eq c 1) (eq c -1))
+        1
+        (let* ((ac (if (< c 0) (- 0 c) c))
+               (ng (cond
+                     ((= g 0) ac)
+                     ((= ac 0) g)
+                     (t (xan-gcd-loop g ac)))))
+          (if (= ng 1)
+            1
+            (xan-s-coeffs-gcd (cdr cs) ng)))))))
+
+;; Pseudo-random direction-hash weight of a small term ID (xorshift-multiply mix).
+(def- xan-s-var-mix ((v i64)) -> i64
+  (let* ((x1 (fx* (fx+ v 40503) 1024819115206086677))
+         (x2 (fxxor x1 (fxshr x1 29)))
+         (x3 (fx* x2 945431628472861957)))
+    (fxxor x3 (fxshr x3 31))))
+
+;; Fill slots v..n-1 of a weight table with xan-s-var-mix.
+(def- xan-s-fill-mixes ((tb !i64-vec) (v i64) (n i64)) -> !i64-vec
+  (if (fx>= v n) tb (xan-s-fill-mixes (put tb v (xan-s-var-mix v)) (fx+ v 1) n)))
+
+;; Per-refutation table of the direction-hash weight of every term ID below n (at least one slot). It rides in solver
+;; state slot 0, and its length also bounds the term IDs counted in a vector by xan-s-count-signs-fused.
+(def- xan-s-make-mixes ((n i64)) -> i64-vec
+  (let ((m (if (fx> n 0) n 1)))
+    (xan-s-fill-mixes (i64-vec-make m 0) 0 m)))
+
+;; Linear direction hash sum(c_i * mix(v_i)) of a coefficient vector in wrapping fixnum arithmetic (mix read from the
+;; table for IDs it covers), so the opposite vector hashes to the exact negation. Returns nil unless every term ID and
+;; coefficient is an exact integer strictly inside (-2^40, 2^40) (other vectors take the structural path).
+(def- xan-s-cs-hash ((cs (list any)) (mixes i64-vec) (h i64)) -> any
+  (if (null cs)
+    h
+    (let* ((p (car cs))
+           (v (car p))
+           (c (cdr p)))
+      (if (and (numberp v) (numberp c) (> v -1099511627776) (< v 1099511627776)
+               (> c -1099511627776) (< c 1099511627776))
+        (xan-s-cs-hash (cdr cs) mixes
+          (fx+ h (fx* c (if (and (fx>= v 0) (fx< v (len mixes))) (at mixes v) (xan-s-var-mix v)))))
+        nil))))
+
+;; True when two small-valued coefficient vectors are identical term by term (exact `equal` on hashed vectors).
+(def- xan-s-cs-eq-p ((a (list any)) (b (list any))) -> bool
+  (cond
+    ((null a) (null b))
+    ((null b) nil)
+    (t
+     (let ((pa (car a)) (pb (car b)))
+       (if (and (fx= (car pa) (car pb)) (fx= (cdr pa) (cdr pb)))
+         (xan-s-cs-eq-p (cdr a) (cdr b))
+         nil)))))
+
+;; True when small-valued vector b is exactly the negation of a (same term IDs, opposite coefficients).
+(def- xan-s-cs-neg-p ((a (list any)) (b (list any))) -> bool
+  (cond
+    ((null a) (null b))
+    ((null b) nil)
+    (t
+     (let ((pa (car a)) (pb (car b)))
+       (if (and (fx= (car pa) (car pb)) (fx= (fx+ (cdr pa) (cdr pb)) 0))
+         (xan-s-cs-neg-p (cdr a) (cdr b))
+         nil)))))
+
+;; Table slot where probing for a vector with direction hash h starts: a final xorshift-multiply avalanche (the linear
+;; hash keeps the low-bit patterns of its coefficients) masked to the table size.
+(def- xan-s-slot ((h i64) (mask i64)) -> i64
+  (let ((x (fx* (fxxor h (fxshr h 31)) 945431628472861957)))
+    (fxand (fxxor x (fxshr x 29)) mask)))
+
+;; Smallest power of two m >= 2n (from the given start): an open-addressing table that is at most half full.
+(def- xan-s-table-size ((n i64) (m i64)) -> i64
+  (if (fx>= m (fx* 2 n)) m (xan-s-table-size n (fx* m 2))))
+
+;; One open-addressing pass of the direction dedup. Small vectors live in `tbl` (2^k slots, linear probing), each slot
+;; holding 1 + the position in `rows` of the current best row of one exact coefficient vector (0 = empty slot); any
+;; other vector keeps its exact structural key in `slow`. A vector and its negation always take the same path. Modes:
+;; 0 starts row p, 1 probes from slot s for the opposite vector, 2 probes from slot s for the same vector (s2 is where
+;; the same-vector probe starts). `key-order` collects the slot (or structural key) of every distinct vector, newest
+;; first.
+(def- xan-s-dedup-tbl-loop ((act (list any)) (mixes i64-vec) (p i64) (tbl !i64-vec) (rows (vec any)) (mask i64)
+                            (slow xan-AnyUMap) (key-order (list any)) (mode i64) (s i64) (s2 i64)) -> any
+  (cond
+    ((null act) (cons nil (xan-s-dedup-collect key-order tbl rows slow nil)))
+    ((fx= mode 0)
+     (let* ((item (car act))
+            (lin (cdr item))
+            (cs (cdr lin))
+            (hh (xan-s-cs-hash cs mixes 0)))
+       (if (null hh)
+         (let ((opp (get slow (xan-lin-neg-coeffs cs nil))))
+           (if (and (not (null opp)) (> (+ (car lin) (car (cdr opp))) 0))
+             (cons (cons item opp) nil)
+             (let ((prev (get slow cs)))
+               (cond
+                 ((null prev)
+                  (xan-s-dedup-tbl-loop (cdr act) mixes (fx+ p 1) tbl rows mask (put slow cs item) (cons cs key-order) 0 0 0))
+                 ((> (car lin) (car (cdr prev)))
+                  (xan-s-dedup-tbl-loop (cdr act) mixes (fx+ p 1) tbl rows mask (put slow cs item) key-order 0 0 0))
+                 (t (xan-s-dedup-tbl-loop (cdr act) mixes (fx+ p 1) tbl rows mask slow key-order 0 0 0))))))
+         (xan-s-dedup-tbl-loop act mixes p tbl rows mask slow key-order 1 (xan-s-slot (fx- 0 hh) mask) (xan-s-slot hh mask)))))
+    ((fx= mode 1)
+     (let ((v (at tbl s)))
+       (if (fx= v 0)
+         (xan-s-dedup-tbl-loop act mixes p tbl rows mask slow key-order 2 s2 s2)
+         (let ((r (at rows (fx- v 1)))
+               (item (car act)))
            (cond
-             ((or (fx< v 0) (fx>= v 36028797018963968)) cs)
-             ((eq c 1) v)
-             ((eq c -1) (fx- -1 v))
-             (t cs))))
-        ((null (cdr tail)) (xan-s-cs-unit-pair-key p (car tail) cs))
-        (t cs)))))
+             ((not (xan-s-cs-neg-p (cddr r) (cddr item)))
+              (xan-s-dedup-tbl-loop act mixes p tbl rows mask slow key-order 1 (fxand (fx+ s 1) mask) s2))
+             ((> (+ (cadr item) (cadr r)) 0) (cons (cons item r) nil))
+             (t (xan-s-dedup-tbl-loop act mixes p tbl rows mask slow key-order 2 s2 s2)))))))
+    (t
+     (let ((v (at tbl s)))
+       (if (fx= v 0)
+         (xan-s-dedup-tbl-loop (cdr act) mixes (fx+ p 1) (put tbl s (fx+ p 1)) rows mask slow (cons s key-order) 0 0 0)
+         (let ((r (at rows (fx- v 1)))
+               (item (car act)))
+           (cond
+             ((not (xan-s-cs-eq-p (cddr r) (cddr item)))
+              (xan-s-dedup-tbl-loop act mixes p tbl rows mask slow key-order 2 (fxand (fx+ s 1) mask) s2))
+             ((> (cadr item) (cadr r))
+              (xan-s-dedup-tbl-loop (cdr act) mixes (fx+ p 1) (put tbl s (fx+ p 1)) rows mask slow key-order 0 0 0))
+             (t (xan-s-dedup-tbl-loop (cdr act) mixes (fx+ p 1) tbl rows mask slow key-order 0 0 0)))))))))
 
-;; Look up the opposite direction using the fixnum encoding or exact coefficient negation.
-(def- xan-s-cs-opposite-key (key)
-  (if (numberp key) (fx- -1 key) (xan-lin-neg-coeffs key nil)))
-
-;; Deduplicate active inequalities sharing the same coefficient vector, keeping only the tightest constant term.
-(def xan-s-dedup-active-loop ((act (list any)) (best-map xan-AnyUMap) (key-order (list any)))
-  (if (null act)
-    (cons nil (xan-s-dedup-collect key-order best-map nil))
-    (let* ((item (car act))
-           (lin (cdr item))
-           (key (xan-s-cs-key (cdr lin)))
-           (opp (get best-map (xan-s-cs-opposite-key key))))
-      (if (and (not (null opp)) (> (+ (car lin) (car (cdr opp))) 0))
-        (cons (cons item opp) nil)
-        (let ((prev (get best-map key)))
-          (if (not (null prev))
-            (if (> (car lin) (car (cdr prev)))
-              (xan-s-dedup-active-loop (cdr act) (put best-map key item) key-order)
-              (xan-s-dedup-active-loop (cdr act) best-map key-order))
-            (xan-s-dedup-active-loop (cdr act) (put best-map key item) (cons key key-order))))))))
-
-;; Materialize the deduplicated active inequality list from the best-per-direction map.
-(def xan-s-dedup-collect (keys best-map acc)
+;; Materialize the deduplicated active inequality list (final best row per vector) in first-occurrence order.
+(def- xan-s-dedup-collect ((keys (list any)) (tbl !i64-vec) (rows (vec any)) (slow xan-AnyUMap) (acc (list any))) -> (list any)
   (if (null keys)
     acc
-    (xan-s-dedup-collect (cdr keys) best-map (cons (get best-map (car keys)) acc))))
+    (let* ((k (car keys))
+           (row (if (numberp k) (at rows (fx- (at tbl k) 1)) (get slow k))))
+      (xan-s-dedup-collect (cdr keys) tbl rows slow (cons row acc)))))
 
-;; Returns (cons contra-idx-or-nil updated-st)
-(def xan-s-norm-and-dedup (st)
-  (let ((nr (xan-s-gcd-norm-loop (at st 3) (at st 0) (at st 1) (at st 2) nil)))
+;; Deduplicate active inequalities sharing the same coefficient vector, keeping only the tightest constant term (the
+;; first row on ties) at the vector's first position. Returns (cons nil rows), or (cons (cons row opp) nil) for the
+;; first row whose opposite vector's current best makes the constant sum positive.
+(def xan-s-dedup-active ((act (list any)) (mixes i64-vec)) -> any
+  (let ((n (xan-proper-list-len act)))
+    (if (fx= n 0)
+      (cons nil nil)
+      (let ((m (xan-s-table-size n 8)))
+        (xan-s-dedup-tbl-loop act mixes 0 (i64-vec-make m 0) (apply vec act) (fx- m 1) (map) nil 0 0 0)))))
+
+;; Returns (cons contra-idx-or-nil updated-st); rows of st with bank index below wm are already normalized.
+(def xan-s-norm-and-dedup (st (wm i64))
+  (let ((nr (xan-s-gcd-norm-loop (at st 3) (at st 0) (at st 1) (at st 2) nil wm)))
     (if (not (null (at nr 0)))
       (cons (at nr 0) (vec (at nr 1) (at nr 2) (at nr 3) nil (at st 4)))
-      (let ((dr (xan-s-dedup-active-loop (at nr 4) (map) nil)))
+      (let ((dr (xan-s-dedup-active (at nr 4) (at st 0))))
         (if (not (null (car dr)))
           (let* ((pair (car dr))
                  (it1 (car pair))
                  (it2 (cdr pair))
                  (bn (at nr 2))
-                 (c-lin (xan-lin-const (+ (car (cdr it1)) (car (cdr it2)))))
-                 (step (list 'comb (list (cons (car it1) 1) (cons (car it2) 1))))
-                 (nbank (put (at nr 1) bn c-lin)))
-            (cons bn (vec nbank (fx+ bn 1) (cons step (at nr 3)) nil (at st 4))))
+                 (step (list 'comb (list (cons (car it1) 1) (cons (car it2) 1)))))
+            (cons bn (vec (at nr 1) (fx+ bn 1) (cons step (at nr 3)) nil (at st 4))))
           (cons nil (vec (at nr 1) (at nr 2) (at nr 3) (cdr dr) (at st 4))))))))
 
 ;; Collect tightest unit single-var bounds from active:
@@ -6341,18 +6442,50 @@
         (t
          (xan-s-enrich-nl (cdr tids) all-tids terms lom him st done))))))
 
+;; One open-addressing pass of the equality-pair search, keyed exactly like `xan-s-dedup-tbl-loop` (same modes): a row
+;; whose opposite vector is stored with the negated constant pairs with it (and is not stored); any other row is stored
+;; under its vector, replacing an earlier row with the same vector.
+(def- xan-s-eq-tbl-loop ((act (list any)) (mixes i64-vec) (p i64) (tbl !i64-vec) (rows (vec any)) (mask i64)
+                         (slow xan-AnyUMap) (eqs (list any)) (mode i64) (s i64) (s2 i64)) -> (list any)
+  (cond
+    ((null act) eqs)
+    ((fx= mode 0)
+     (let* ((it (car act))
+            (lin (cdr it))
+            (cs (cdr lin))
+            (hh (xan-s-cs-hash cs mixes 0)))
+       (if (null hh)
+         (let ((hit (get slow (xan-lin-neg-coeffs cs nil))))
+           (if (and (not (null hit)) (= (+ (car lin) (cadr hit)) 0))
+             (xan-s-eq-tbl-loop (cdr act) mixes (fx+ p 1) tbl rows mask slow (cons (cons it hit) eqs) 0 0 0)
+             (xan-s-eq-tbl-loop (cdr act) mixes (fx+ p 1) tbl rows mask (put slow cs it) eqs 0 0 0)))
+         (xan-s-eq-tbl-loop act mixes p tbl rows mask slow eqs 1 (xan-s-slot (fx- 0 hh) mask) (xan-s-slot hh mask)))))
+    ((fx= mode 1)
+     (let ((v (at tbl s)))
+       (if (fx= v 0)
+         (xan-s-eq-tbl-loop act mixes p tbl rows mask slow eqs 2 s2 s2)
+         (let ((r (at rows (fx- v 1)))
+               (it (car act)))
+           (cond
+             ((not (xan-s-cs-neg-p (cddr r) (cddr it)))
+              (xan-s-eq-tbl-loop act mixes p tbl rows mask slow eqs 1 (fxand (fx+ s 1) mask) s2))
+             ((= (+ (cadr it) (cadr r)) 0)
+              (xan-s-eq-tbl-loop (cdr act) mixes (fx+ p 1) tbl rows mask slow (cons (cons it r) eqs) 0 0 0))
+             (t (xan-s-eq-tbl-loop act mixes p tbl rows mask slow eqs 2 s2 s2)))))))
+    (t
+     (let ((v (at tbl s)))
+       (if (or (fx= v 0) (xan-s-cs-eq-p (cddr (at rows (fx- v 1))) (cddr (car act))))
+         (xan-s-eq-tbl-loop (cdr act) mixes (fx+ p 1) (put tbl s (fx+ p 1)) rows mask slow eqs 0 0 0)
+         (xan-s-eq-tbl-loop act mixes p tbl rows mask slow eqs 2 (fxand (fx+ s 1) mask) s2))))))
+
 ;; Match normalized inequalities by coefficient direction. Dedup leaves at most one row per direction,
 ;; so the constant need not be part of the key, but must be compared exactly before returning a pair.
-(def- xan-s-find-eq-pairs ((act (list any)) (tbl xan-AnyUMap) (eqs (list any))) -> (list any)
-  (if (null act)
-    eqs
-    (let* ((it (car act))
-           (lin (cdr it))
-           (cs-key (xan-s-cs-key (cdr lin)))
-           (hit (get tbl (xan-s-cs-opposite-key cs-key))))
-      (if (and (not (null hit)) (= (+ (car lin) (cadr hit)) 0))
-        (xan-s-find-eq-pairs (cdr act) tbl (cons (cons it hit) eqs))
-        (xan-s-find-eq-pairs (cdr act) (put tbl cs-key it) eqs)))))
+(def- xan-s-find-eq-pairs ((act (list any)) (mixes i64-vec)) -> (list any)
+  (let ((n (xan-proper-list-len act)))
+    (if (fx= n 0)
+      nil
+      (let ((m (xan-s-table-size n 8)))
+        (xan-s-eq-tbl-loop act mixes 0 (i64-vec-make m 0) (apply vec act) (fx- m 1) (map) nil 0 0 0)))))
 
 ;; Iteratively extract acyclic lin-def and mul-def polynomial definitions for the polynomial contradiction shortcut.
 (def xan-s-build-poly-defs (eq-pairs mul-tids terms pmap dsteps-rev rounds)
@@ -6419,7 +6552,7 @@
 
 ;; Attempt to refute the active set by finding a strict inequality v1 < v2 whose polynomial normal forms are equal.
 (def xan-s-try-poly-contra (act all-tids terms st)
-  (let* ((eqs (xan-s-find-eq-pairs act (map) nil))
+  (let* ((eqs (xan-s-find-eq-pairs act (at st 0)))
          (pr (xan-s-build-poly-defs eqs all-tids terms (map) nil 12))
          (pmap (car pr))
          (dsteps (cdr pr)))
@@ -6493,36 +6626,36 @@
         (xan-s-pick-unit-var (cdr cs) nl-vars best)))))
 
 ;; Substitute a unit equality across all other active inequalities using certified positive-weight 'comb steps.
-(def xan-s-subst-var-loop (act v pos-idx pos-lin neg-idx neg-lin bank bn srev out-act)
+(def xan-s-subst-var-loop (act v pos-idx pos-lin neg-idx neg-lin mixes bn srev out-act)
   (if (null act)
-    (vec nil bank bn srev (reverse out-act))
+    (vec nil mixes bn srev (reverse out-act))
     (let* ((it (car act))
            (idx (car it))
            (lin (cdr it)))
       (if (or (fx= idx pos-idx) (fx= idx neg-idx))
-        (xan-s-subst-var-loop (cdr act) v pos-idx pos-lin neg-idx neg-lin bank bn srev out-act)
+        (xan-s-subst-var-loop (cdr act) v pos-idx pos-lin neg-idx neg-lin mixes bn srev out-act)
         (let ((c (xan-lin-coeff (cdr lin) v)))
           (if (= c 0)
-            (xan-s-subst-var-loop (cdr act) v pos-idx pos-lin neg-idx neg-lin bank bn srev (cons it out-act))
+            (xan-s-subst-var-loop (cdr act) v pos-idx pos-lin neg-idx neg-lin mixes bn srev (cons it out-act))
             (let* ((use-idx (if (> c 0) neg-idx pos-idx))
                    (use-lin (if (> c 0) neg-lin pos-lin))
                    (w (xan-abs c))
-                   (nlin (xan-lin-add lin (xan-lin-scale use-lin w)))
+                   (nlin (xan-s-lin-comb2 lin 1 use-lin w))
                    (step (list 'comb (list (cons idx 1) (cons use-idx w)))))
               (cond
                 ((xan-lin-is-contra-p nlin)
-                 (vec bn (put bank bn nlin) (fx+ bn 1) (cons step srev) out-act))
+                 (vec bn mixes (fx+ bn 1) (cons step srev) out-act))
                 ((xan-lin-is-taut-p nlin)
-                 (xan-s-subst-var-loop (cdr act) v pos-idx pos-lin neg-idx neg-lin bank bn srev out-act))
+                 (xan-s-subst-var-loop (cdr act) v pos-idx pos-lin neg-idx neg-lin mixes bn srev out-act))
                 (t
                  (xan-s-subst-var-loop (cdr act) v pos-idx pos-lin neg-idx neg-lin
-                   (put bank bn nlin) (fx+ bn 1) (cons step srev) (cons (cons bn nlin) out-act)))))))))))
+                   mixes (fx+ bn 1) (cons step srev) (cons (cons bn nlin) out-act)))))))))))
 
 ;; Returns (vec contra-idx-or-nil st eq-trace)
 (def xan-s-elim-unit-eqs (st nl-vars eq-trace max-iters)
   (if (fx<= max-iters 0)
     (vec nil st eq-trace)
-    (let* ((eqs (xan-s-find-eq-pairs (at st 3) (map) nil))
+    (let* ((eqs (xan-s-find-eq-pairs (at st 3) (at st 0)))
            (u (xan-s-find-unit-eq eqs nl-vars)))
       (if (null u)
         (vec nil st eq-trace)
@@ -6536,42 +6669,47 @@
           (if (not (null (at sr 0)))
             (vec (at sr 0) (vec (at sr 1) (at sr 2) (at sr 3) nil (at st 4)) eq-trace)
             (let* ((st1 (vec (at sr 1) (at sr 2) (at sr 3) (at sr 4) (at st 4)))
-                   (nr (xan-s-norm-and-dedup st1)))
+                   (nr (xan-s-norm-and-dedup st1 (at st 1))))
               (if (not (null (car nr)))
                 (vec (car nr) (cdr nr) eq-trace)
                 (xan-s-elim-unit-eqs (cdr nr) nl-vars (cons (vec v (list pos-it) (list neg-it)) eq-trace) (fx- max-iters 1))))))))))
 
-;; Fourier-Motzkin variable selection (minimum fill-in |pos|*|neg|) with linear !map counters
-(def xan-s-count-signs-fused ((act (list any)) (cs (list any)) (pcnt xan-IntCntUMap) (ncnt xan-IntCntUMap) (vlist xan-IntList) (seen xan-IntUSet))
+;; Packed sign counter of one variable: positive count in bits 33 and up, negative count in bits 1..32 (both are
+;; below the row count) and a seen bit 0, updated for one coefficient c (a zero coefficient only marks it seen).
+(def- xan-s-bump-signs ((e i64) c) -> i64
+  (fxor (cond ((> c 0) (fx+ e 8589934592)) ((< c 0) (fx+ e 2)) (t e)) 1))
+
+;; Fourier-Motzkin variable selection (minimum fill-in |pos|*|neg|) with one packed counter per variable, in the
+;; !i64-vec `cnt` for term IDs below its length and in the linear !map `big` otherwise; the first sighting of a variable
+;; conses it onto vlist.
+(def xan-s-count-signs-fused ((act (list any)) (cs (list any)) (cnt !i64-vec) (big xan-IntCntUMap) (vlist xan-IntList))
   (cond
     ((not (null cs))
      (let* ((p (car cs))
             (v (car p))
-            (c (cdr p))
-            (is-new (not (has seen v)))
-            (vlist1 (if is-new (cons v vlist) vlist))
-            ((seen1 xan-IntUSet) (if is-new (put seen v t) seen))
-            (old-p (if (> c 0) (get-or pcnt v 0) 0))
-            ((pcnt1 xan-IntCntUMap) (if (> c 0) (put pcnt v (fx+ old-p 1)) pcnt))
-            (old-n (if (< c 0) (get-or ncnt v 0) 0))
-            ((ncnt1 xan-IntCntUMap) (if (< c 0) (put ncnt v (fx+ old-n 1)) ncnt)))
-       (xan-s-count-signs-fused act (cdr cs) pcnt1 ncnt1 vlist1 seen1)))
+            (c (cdr p)))
+       (if (and (fx>= v 0) (fx< v (len cnt)))
+         (let ((e (at cnt v)))
+           (xan-s-count-signs-fused act (cdr cs) (put cnt v (xan-s-bump-signs e c)) big
+             (if (fx= e 0) (cons v vlist) vlist)))
+         (let ((e (get-or big v 0)))
+           (xan-s-count-signs-fused act (cdr cs) cnt (put big v (xan-s-bump-signs e c))
+             (if (fx= e 0) (cons v vlist) vlist))))))
     ((not (null act))
-     (xan-s-count-signs-fused (cdr act) (cdr (cdr (car act))) pcnt ncnt vlist seen))
+     (xan-s-count-signs-fused (cdr act) (cdr (cdr (car act))) cnt big vlist))
     (t
-     (xan-s-pick-best-var vlist pcnt ncnt nil 0))))
+     (xan-s-pick-best-var vlist cnt big nil 0))))
 
-;; Select the next Fourier-Motzkin elimination variable minimizing |pos| * |neg| fill-in.
-(def xan-s-pick-best-var ((vlist xan-IntList) (pcnt (map i64 i64)) (ncnt (map i64 i64)) best-v best-score)
+;; Select the next Fourier-Motzkin elimination variable minimizing |pos| * |neg| fill-in (first minimum in vlist).
+(def xan-s-pick-best-var ((vlist xan-IntList) (cnt i64-vec) (big (map i64 i64)) best-v best-score)
   (if (null vlist)
     best-v
     (let* ((v (car vlist))
-           (pc (get-or pcnt v 0))
-           (nc (get-or ncnt v 0))
-           (sc (* pc nc)))
+           (e (if (and (fx>= v 0) (fx< v (len cnt))) (at cnt v) (get-or big v 0)))
+           (sc (* (fxshr e 33) (fxand (fxshr e 1) 4294967295))))
       (if (or (null best-v) (< sc best-score))
-        (xan-s-pick-best-var (cdr vlist) pcnt ncnt v sc)
-        (xan-s-pick-best-var (cdr vlist) pcnt ncnt best-v best-score)))))
+        (xan-s-pick-best-var (cdr vlist) cnt big v sc)
+        (xan-s-pick-best-var (cdr vlist) cnt big best-v best-score)))))
 
 ;; Partition active inequalities into positive-, negative-, and zero-coefficient buckets for a chosen variable.
 (def xan-s-part-by-var (act v pos neg zero)
@@ -6584,42 +6722,91 @@
         ((< c 0) (xan-s-part-by-var (cdr act) v pos (cons it neg) zero))
         (t (xan-s-part-by-var (cdr act) v pos neg (cons it zero)))))))
 
-;; Eliminate one variable between a single positive inequality and all negative inequalities via GCD-scaled 'comb steps.
-(def xan-s-fm-cross-inner (ip lp a negs v bank bn srev out-act lim)
+;; Exact product of a coefficient and a combination weight, keeping the value itself for a unit weight.
+(def- xan-s-mulw (c w)
+  (if (eq w 1) c (* c w)))
+
+;; Scale the untouched tail of one side of a fused combination exactly like xan-lin-scale: a unit weight shares the
+;; tail, any other weight copies it with scaled coefficients, dropping zero products.
+(def- xan-s-scale-tail ((cs (list any)) w) -> (list any)
+  (if (eq w 1) cs (xan-lin-scale-coeffs cs w nil)))
+
+;; Merge two ascending sparse coefficient lists scaled by wa and wb in one pass, cancelling zero sums; the result is
+;; the list xan-lin-add returns for the two scaled forms, without building either scaled list.
+(def- xan-s-merge-scaled ((a (list any)) wa (b (list any)) wb (acc (list any))) -> (list any)
   (cond
-    ((null negs) (vec nil bank bn srev out-act))
-    ((fx>= bn lim) (vec 'budget bank bn srev out-act))
+    ((null a) (xan-rev-append acc (xan-s-scale-tail b wb)))
+    ((null b) (xan-rev-append acc (xan-s-scale-tail a wa)))
     (t
-     (let* ((nit (car negs))
+     (let* ((pa (car a))
+            (pb (car b))
+            (va (car pa))
+            (vb (car pb)))
+       (cond
+         ((< va vb)
+          (if (eq wa 1)
+            (xan-s-merge-scaled (cdr a) wa b wb (cons pa acc))
+            (let ((x (* (cdr pa) wa)))
+              (xan-s-merge-scaled (cdr a) wa b wb (if (= x 0) acc (cons (cons va x) acc))))))
+         ((> va vb)
+          (if (eq wb 1)
+            (xan-s-merge-scaled a wa (cdr b) wb (cons pb acc))
+            (let ((x (* (cdr pb) wb)))
+              (xan-s-merge-scaled a wa (cdr b) wb (if (= x 0) acc (cons (cons vb x) acc))))))
+         (t
+          (let ((sc (+ (if (eq wa 1) (cdr pa) (* (cdr pa) wa)) (if (eq wb 1) (cdr pb) (* (cdr pb) wb)))))
+            (xan-s-merge-scaled (cdr a) wa (cdr b) wb (if (= sc 0) acc (cons (cons va sc) acc))))))))))
+
+;; Fused exact combination l1*w1 + l2*w2 of two canonical forms (w1, w2 >= 1), equal to
+;; (xan-lin-add (xan-lin-scale l1 w1) (xan-lin-scale l2 w2)).
+(def- xan-s-lin-comb2 (l1 w1 l2 w2)
+  (cons (+ (xan-s-mulw (car l1) w1) (xan-s-mulw (car l2) w2))
+        (xan-s-merge-scaled (cdr l1) w1 (cdr l2) w2 nil)))
+
+;; Pair every negative row with b, the negated (positive) coefficient of the eliminated variable v, once per step.
+(def- xan-s-neg-weights ((negs (list any)) v (acc (list any))) -> (list any)
+  (if (null negs)
+    (reverse acc)
+    (xan-s-neg-weights (cdr negs) v (cons (cons (- 0 (xan-lin-coeff (cddr (car negs)) v)) (car negs)) acc))))
+
+;; Eliminate one variable between a single positive inequality (coefficient a > 0) and all negative inequalities
+;; (pre-paired with their b > 0 by xan-s-neg-weights) via GCD-scaled 'comb steps.
+(def xan-s-fm-cross-inner (ip lp a bnegs mixes bn srev out-act lim)
+  (cond
+    ((null bnegs) (vec nil mixes bn srev out-act))
+    ((fx>= bn lim) (vec 'budget mixes bn srev out-act))
+    (t
+     (let* ((bnit (car bnegs))
+            (b (car bnit))
+            (nit (cdr bnit))
             (in (car nit))
             (ln (cdr nit))
-            (b (- 0 (xan-lin-coeff (cdr ln) v)))
-            (g (xan-gcd a b))
+            (g (xan-gcd-loop a b))
             (wp (/ b g))
             (wq (/ a g))
-            (nlin (xan-lin-add (xan-lin-scale lp wp) (xan-lin-scale ln wq)))
+            (nlin (xan-s-lin-comb2 lp wp ln wq))
             (step (list 'comb (list (cons ip wp) (cons in wq)))))
        (cond
-         ((xan-lin-is-contra-p nlin)
-          (vec bn (put bank bn nlin) (fx+ bn 1) (cons step srev) out-act))
-         ((xan-lin-is-taut-p nlin)
-          (xan-s-fm-cross-inner ip lp a (cdr negs) v bank bn srev out-act lim))
+         ((not (null (cdr nlin)))
+          (xan-s-fm-cross-inner ip lp a (cdr bnegs) mixes (fx+ bn 1)
+            (cons step srev) (cons (cons bn nlin) out-act) lim))
+         ((> (car nlin) 0)
+          (vec bn mixes (fx+ bn 1) (cons step srev) out-act))
          (t
-          (xan-s-fm-cross-inner ip lp a (cdr negs) v (put bank bn nlin) (fx+ bn 1)
-            (cons step srev) (cons (cons bn nlin) out-act) lim)))))))
+          (xan-s-fm-cross-inner ip lp a (cdr bnegs) mixes bn srev out-act lim)))))))
 
 ;; Compute all pairwise Fourier-Motzkin cross-combinations for one variable elimination step within the budget.
-(def xan-s-fm-cross (pos negs v bank bn srev out-act lim)
+(def xan-s-fm-cross (pos bnegs v mixes bn srev out-act lim)
   (if (null pos)
-    (vec nil bank bn srev out-act)
+    (vec nil mixes bn srev out-act)
     (let* ((pit (car pos))
            (ip (car pit))
            (lp (cdr pit))
            (a (xan-lin-coeff (cdr lp) v))
-           (ir (xan-s-fm-cross-inner ip lp a negs v bank bn srev out-act lim)))
+           (ir (xan-s-fm-cross-inner ip lp a bnegs mixes bn srev out-act lim)))
       (if (not (null (at ir 0)))
         ir
-        (xan-s-fm-cross (cdr pos) negs v (at ir 1) (at ir 2) (at ir 3) (at ir 4) lim)))))
+        (xan-s-fm-cross (cdr pos) bnegs v (at ir 1) (at ir 2) (at ir 3) (at ir 4) lim)))))
 
 ;; FM loop -> (vec status contra-idx-or-nil st trace) where status in 'contra | 'sat | 'budget
 (def xan-s-fm-loop (st trace)
@@ -6628,7 +6815,7 @@
       ((null act) (vec 'sat nil st trace))
       ((fx>= (at st 1) (at st 4)) (vec 'budget nil st trace))
       (t
-       (let ((v (xan-s-count-signs-fused act nil (map) (map) nil (map))))
+       (let ((v (xan-s-count-signs-fused act nil (i64-vec-make (len (at st 0)) 0) (map) nil)))
          (if (null v)
            (vec 'sat nil st trace)
            (let* ((pv (xan-s-part-by-var act v nil nil nil))
@@ -6642,7 +6829,7 @@
                ((fx> (xan-proper-list-len zero) 350)
                 (vec 'budget nil st trace))
                (t
-                (let ((cr (xan-s-fm-cross pos neg v (at st 0) (at st 1) (at st 2) zero (at st 4))))
+                (let ((cr (xan-s-fm-cross pos (xan-s-neg-weights neg v nil) v (at st 0) (at st 1) (at st 2) zero (at st 4))))
                   (cond
                     ((eq (at cr 0) 'budget)
                      (vec 'budget nil st trace))
@@ -6650,7 +6837,7 @@
                      (vec 'contra (at cr 0) (vec (at cr 1) (at cr 2) (at cr 3) nil (at st 4)) ntrace))
                     (t
                      (let* ((st1 (vec (at cr 1) (at cr 2) (at cr 3) (at cr 4) (at st 4)))
-                            (nr (xan-s-norm-and-dedup st1)))
+                            (nr (xan-s-norm-and-dedup st1 (at st 1))))
                        (if (not (null (car nr)))
                          (vec 'contra (car nr) (cdr nr) ntrace)
                          (xan-s-fm-loop (cdr nr) ntrace)))))))))))))))
@@ -6772,24 +6959,23 @@
 ;; Certifying single-pass interval bound propagation for nonlinear terms:
 ;; Given active inequalities and current single-var bounds (lom/him), derive tighter
 ;; single-var bounds for variables (e.g. from y+z=w or q+r<=K) using exact CG comb/div steps.
-(def xan-s-try-bound-comb (cs target-v c-target lom him acc-w acc-lin)
+;; Each bound row scaled by |cu| cancels exactly the u term it is combined with, so the sum of the inequality and
+;; all scaled bounds is c0 + sum(|cu| * k_u) on the target term alone (pair `tp`, shared from the input row): build it
+;; directly, without the intermediate forms. Returns (cons weights combined-row), or nil when a bound is missing.
+(def xan-s-try-bound-comb (cs target-v lom him acc-w c0 tp)
   (if (null cs)
-    (cons acc-w acc-lin)
+    (cons acc-w (cons c0 (list tp)))
     (let* ((p (car cs))
            (u (car p))
            (cu (cdr p)))
       (if (fx= u target-v)
-        (xan-s-try-bound-comb (cdr cs) target-v c-target lom him acc-w acc-lin)
+        (xan-s-try-bound-comb (cdr cs) target-v lom him acc-w c0 p)
         (let ((b (if (> cu 0) (get lom u) (get him u))))
           (if (null b)
             nil
-            (let* ((w (xan-abs cu))
-                   (b-idx (cdr b))
-                   (b-k (car b))
-                   (b-lin (cons b-k (list (cons u (if (> cu 0) -1 1)))))
-                   (nlin (xan-lin-add acc-lin (xan-lin-scale b-lin w))))
-              (xan-s-try-bound-comb (cdr cs) target-v c-target lom him
-                (cons (cons b-idx w) acc-w) nlin))))))))
+            (let ((w (xan-abs cu)))
+              (xan-s-try-bound-comb (cdr cs) target-v lom him
+                (cons (cons (cdr b) w) acc-w) (+ c0 (xan-s-mulw (car b) w)) tp))))))))
 
 ;; Try tightening each variable's lower or upper bound from one linear inequality by combining it with current bounds on the other variables and emitting proof steps.
 (def xan-s-prop-one-ineq-vars (cs-rem idx lin lom him st chg)
@@ -6798,7 +6984,7 @@
     (let* ((p (car cs-rem))
            (v (car p))
            (cv (cdr p))
-           (res (xan-s-try-bound-comb (cdr lin) v cv lom him (list (cons idx 1)) lin)))
+           (res (xan-s-try-bound-comb (cdr lin) v lom him (list (cons idx 1)) (car lin) nil)))
       (if (null res)
         (xan-s-prop-one-ineq-vars (cdr cs-rem) idx lin lom him st chg)
         (let* ((wlist (car res))
@@ -6845,7 +7031,7 @@
 
 ;; Top-level certifying refutation search (with B&B split depth limit & preclassified NL info)
 (def xan-s-refute-lia-ex (hyps-le hyps-teq all-tids terms cc-eqs nl-info bb-depth)
-  (let* ((initial (xan-s-load-hyps hyps-le 0 (map) nil))
+  (let* ((initial (xan-s-load-hyps hyps-le 0 (xan-s-make-mixes (xan-proper-list-len all-tids)) nil))
          (c0 (car initial)))
     (if (not (null c0))
       (list 'cg nil c0)
@@ -6856,7 +7042,7 @@
              (nl-vars (at nl-info 3))
              (st1 (if (null cc-eqs) st0 (xan-s-inject-cc-eqs cc-eqs st0)))
              (st2 (if (null static-nl) st1 (xan-s-inject-static-nl static-nl all-tids terms st1)))
-             (nr0 (xan-s-norm-and-dedup st2)))
+             (nr0 (xan-s-norm-and-dedup st2 0)))
         (if (not (null (car nr0)))
           (list 'cg (reverse (at (cdr nr0) 2)) (car nr0))
           ;; Round 1 NL enrichment (only if dyn-nl terms exist) + poly (only if mul terms exist)
@@ -6868,7 +7054,7 @@
                           (xan-s-enrich-nl dyn-nl all-tids terms (at pb0 0) (at pb0 1) (at pb0 2) (map)))))
                  (nr1 (if (fx= (at (car er0) 1) (at st3 1))
                         (cons nil (car er0))
-                        (xan-s-norm-and-dedup (car er0)))))
+                        (xan-s-norm-and-dedup (car er0) (at st3 1)))))
             (if (not (null (car nr1)))
               (list 'cg (reverse (at (cdr nr1) 2)) (car nr1))
               (let ((poly-hit (if (null has-mul)
@@ -6888,7 +7074,7 @@
                                            (er1 (xan-s-enrich-nl dyn-nl all-tids terms (at pb1 0) (at pb1 1) (at pb1 2) (cdr er0))))
                                       (if (fx= (at (car er1) 1) (at st4 1))
                                         (cons nil (car er1))
-                                        (xan-s-norm-and-dedup (car er1)))))))
+                                        (xan-s-norm-and-dedup (car er1) (at st4 1)))))))
                         (if (not (null (car nr2)))
                           (list 'cg (reverse (at (cdr nr2) 2)) (car nr2))
                           (let ((fmr (xan-s-fm-loop (cdr nr2) eq-trace)))
@@ -14638,34 +14824,135 @@
          (xan-k-check-refutation (list (xan-lin-const big)) nil nil (map)
            (xan-s-quick-cg (list (xan-lin-const big))) 0))))
 
-;; Exercise the solver's compact keys, exact fallback, and first-contradiction bank indexing.
+;; Reference direction dedup with exact structural map keys: the specification `xan-s-dedup-active` must match.
+(def- xan-st-ref-dedup ((act (list any)) best (key-order (list any))) -> any
+  (if (null act)
+    (cons nil (xan-list-map (lambda (k) (get best k)) (reverse key-order)))
+    (let* ((item (car act))
+           (lin (cdr item))
+           (key (cdr lin))
+           (opp (get best (xan-lin-neg-coeffs key nil))))
+      (if (and (not (null opp)) (> (+ (car lin) (cadr opp)) 0))
+        (cons (cons item opp) nil)
+        (let ((prev (get best key)))
+          (cond
+            ((null prev) (xan-st-ref-dedup (cdr act) (put best key item) (cons key key-order)))
+            ((> (car lin) (cadr prev)) (xan-st-ref-dedup (cdr act) (put best key item) key-order))
+            (t (xan-st-ref-dedup (cdr act) best key-order))))))))
+
+;; Reference equality-pair search with exact structural map keys: the specification `xan-s-find-eq-pairs` must match.
+(def- xan-st-ref-eq-pairs ((act (list any)) tbl (eqs (list any))) -> (list any)
+  (if (null act)
+    eqs
+    (let* ((it (car act))
+           (lin (cdr it))
+           (hit (get tbl (xan-lin-neg-coeffs (cdr lin) nil))))
+      (if (and (not (null hit)) (= (+ (car lin) (cadr hit)) 0))
+        (xan-st-ref-eq-pairs (cdr act) tbl (cons (cons it hit) eqs))
+        (xan-st-ref-eq-pairs (cdr act) (put tbl (cdr lin) it) eqs)))))
+
+;; Next state of the self-test's deterministic linear congruential generator (31-bit).
+(def- xan-st-lcg ((x i64)) -> i64
+  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+;; Pseudo-random nonzero coefficient: mostly small, sometimes 2^62 (forcing the structural fallback path).
+(def- xan-st-rand-coeff ((x i64)) -> any
+  (let ((k (fxmod (fxshr x 8) 9)))
+    (cond
+      ((fx= k 0) (if (fx= (fxand x 1) 0) 4611686018427387904 -4611686018427387904))
+      ((fx< k 5) (fx- k 5))
+      (t (fx- k 4)))))
+
+;; Pseudo-random canonical coefficient vector over term IDs 0..4 (ascending, nonzero), never empty.
+(def- xan-st-rand-cs ((x i64) (v i64) (acc (list any))) -> (list any)
+  (cond
+    ((fx> v 4) (if (null acc) (list (cons 2 1)) (reverse acc)))
+    ((fx= (fxand (fxshr x (fx+ v 3)) 1) 1)
+     (xan-st-rand-cs (xan-st-lcg x) (fx+ v 1) (cons (cons v (xan-st-rand-coeff (xan-st-lcg x))) acc)))
+    (t (xan-st-rand-cs x (fx+ v 1) acc))))
+
+;; Pseudo-random active rows (idx . (c0 . cs)) dense in repeated and opposite directions.
+(def- xan-st-rand-rows ((x i64) (i i64) (n i64) (acc (list any))) -> (list any)
+  (if (fx>= i n)
+    (reverse acc)
+    (let ((x1 (xan-st-lcg x)))
+      (xan-st-rand-rows (xan-st-lcg x1) (fx+ i 1) n
+        (cons (cons i (cons (fx- (fxmod (fxshr x1 5) 7) 3) (xan-st-rand-cs x1 0 nil))) acc)))))
+
+;; Compare the table-based dedup and equality search against the structural references on many random batches.
+(def- xan-st-dedup-matches-ref ((seed i64) (k i64)) -> bool
+  (if (fx<= k 0)
+    t
+    (let* ((rows (xan-st-rand-rows seed 0 (fx+ 1 (fxmod seed 100)) nil))
+           (mixes (xan-s-make-mixes (fxmod seed 6)))
+           (d (xan-s-dedup-active rows mixes))
+           (ref (xan-st-ref-dedup rows (map) nil)))
+      (if (and (equal d ref)
+               (equal (xan-s-find-eq-pairs rows mixes) (xan-st-ref-eq-pairs rows (map) nil))
+               (or (not (null (car d)))
+                   (equal (xan-s-find-eq-pairs (cdr d) mixes) (xan-st-ref-eq-pairs (cdr d) (map) nil))))
+        (xan-st-dedup-matches-ref (xan-st-lcg (fx+ seed k)) (fx- k 1))
+        nil))))
+
+;; Exercise the solver's direction hashing, exact structural fallback, open-addressing dedup against a structural
+;; reference, normalization watermark, and first-contradiction bank indexing.
 (def- xan-st-solver-keys () -> bool
   (let* ((vmax (xan-fx-max))
          (unit (cdr (xan-lin-var vmax)))
          (nonunit (list (cons 0 1152921504606846976)))
          (mixed (list (cons 0 -1) (cons 1 1)))
          (same (list (cons 0 -1) (cons 1 -1)))
-         (edge (list (cons 134217726 1) (cons 134217727 -1)))
-         (wide (list (cons 134217727 1) (cons 134217728 -1)))
+         (edge (list (cons 7 -1099511627775) (cons 1099511627775 1)))
+         (wide (list (cons 7 -1) (cons 1099511627776 1)))
          (hyps (list (xan-lin-var 0) (xan-lin-const 7) (xan-lin-const 8)))
-         (first (xan-s-load-hyps hyps 0 (map) nil))
+         (mx (xan-s-make-mixes 3))
+         (first (xan-s-load-hyps hyps 0 mx nil))
          (large 1152921504606846977)
          (pos (cons 0 (cons large mixed)))
          (neg (cons 1 (cons (- 0 large) (xan-lin-neg-coeffs mixed nil))))
-         (loose (cons 1 (cons (- -1 large) (cddr neg)))))
-    (and (equal (xan-s-find-eq-pairs (list pos neg) (map) nil) (list (cons neg pos)))
-         (null (xan-s-find-eq-pairs (list pos loose) (map) nil))
-         (equal (xan-s-cs-key unit) unit)
-         (equal (xan-s-cs-opposite-key (xan-s-cs-key unit)) (list (cons vmax -1)))
-         (eq (xan-s-cs-key (cdr (xan-lin-var 0))) 0)
-         (eq (xan-s-cs-key (cdr (xan-lin-var-c 0 -1))) -1)
-         (equal (xan-s-cs-opposite-key (xan-s-cs-key nonunit)) (list (cons 0 -1152921504606846976)))
-         (eq (xan-s-cs-opposite-key (xan-s-cs-key mixed)) (xan-s-cs-key (list (cons 0 1) (cons 1 -1))))
-         (eq (xan-s-cs-opposite-key (xan-s-cs-key same)) (xan-s-cs-key (list (cons 0 1) (cons 1 1))))
-         (not (eq (xan-s-cs-key same) (xan-s-cs-key mixed)))
-         (numberp (xan-s-cs-key edge))
-         (equal (xan-s-cs-key wide) wide)
-         (equal (xan-s-cs-key (list (cons 36028797018963968 1))) (list (cons 36028797018963968 1)))
+         (loose (cons 1 (cons (- -1 large) (cddr neg))))
+         (hm (xan-s-cs-hash mixed mx 0))
+         ;; Big-coefficient rows take the structural path, where a tight opposite pair is still a contradiction.
+         (bp (cons 2 (cons 0 nonunit)))
+         (bq (cons 3 (cons 1 (xan-lin-neg-coeffs nonunit nil))))
+         (ra (cons 4 (cons -5 mixed)))
+         (rb (cons 5 (cons -6 same)))
+         (rc (cons 6 (cons -1 mixed)))
+         (rn (cons 7 (cons 6 (xan-lin-neg-coeffs mixed nil))))
+         (row (cons 0 (cons 1 (list (cons 0 2) (cons 1 2)))))
+         (n0 (xan-s-gcd-norm-loop (list row) (map) 1 nil nil 0))
+         (n1 (xan-s-gcd-norm-loop (list row) (map) 1 nil nil 1)))
+    (and (equal (xan-s-find-eq-pairs (list pos neg) mx) (list (cons neg pos)))
+         (null (xan-s-find-eq-pairs (list pos loose) mx))
+         (null (xan-s-cs-hash unit mx 0))
+         (null (xan-s-cs-hash nonunit mx 0))
+         (null (xan-s-cs-hash wide mx 0))
+         (numberp (xan-s-cs-hash edge mx 0))
+         (numberp hm)
+         (eq (xan-s-cs-hash (xan-lin-neg-coeffs mixed nil) mx 0) (fx- 0 hm))
+         (eq (xan-s-cs-hash mixed (xan-s-make-mixes 0) 0) hm)
+         (not (eq (xan-s-cs-hash same mx 0) hm))
+         (xan-s-cs-neg-p mixed (xan-lin-neg-coeffs mixed nil))
+         (not (xan-s-cs-neg-p mixed same))
+         (not (xan-s-cs-eq-p mixed (list (cons 0 -1))))
+         (eq (xan-s-table-size 4 8) 8)
+         (eq (xan-s-table-size 5 8) 16)
+         (equal (xan-s-dedup-active nil mx) (cons nil nil))
+         (equal (xan-s-dedup-active (list bp bq) mx) (cons (cons bq bp) nil))
+         (equal (xan-s-dedup-active (list ra rb rc) mx) (cons nil (list rc rb)))
+         (equal (xan-s-dedup-active (list ra rn) mx) (cons (cons rn ra) nil))
+         (eq (xan-s-count-signs-fused (list ra rb (cons 8 (cons 0 (list (cons 9 1)))) (cons 9 (cons 0 (list (cons 9 -1)))))
+               nil (i64-vec-make 3 0) (map) nil)
+             0)
+         (eq (xan-s-count-signs-fused (list (cons 8 (cons 0 (list (cons 1 1) (cons 9 1))))
+                                            (cons 9 (cons 0 (list (cons 1 -1) (cons 9 1)))))
+               nil (i64-vec-make 3 0) (map) nil)
+             9)
+         (xan-st-dedup-matches-ref 12345 64)
+         (equal (at n0 3) (list (list 'div 0 2)))
+         (equal (at n0 4) (list (cons 1 (cons 1 (list (cons 0 1) (cons 1 1))))))
+         (eq (at n1 2) 1)
+         (equal (at n1 4) (list row))
          (eq (car first) 1)
          (xan-k-check-refutation hyps nil nil (map) (list 'cg nil (car first)) 0)
          (xan-st-direct-cg))))
