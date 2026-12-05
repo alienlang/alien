@@ -649,6 +649,7 @@
                                  "t_hunt14_proc_pgrp"
                                  "t29_acr_kind_guard_fold"
                                  "t31_acr_slab_sim"
+                                 "t50_acr_fanout_stack_detach"
                                  "t_r12_acr_kill_handoff"
                                  "t_r14_acr_fanout_churn"
                                  "t_r15_acr_timer_handoff_race"
