@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 766 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 771 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1650,6 +1650,70 @@ pub fn xa_air_ra_rep_kind(rep: Val) -> Val {
     }
 }
 
+/// Vreg id of AIR variable `nm` in a name table: a name -> id map, or a function value table whose `(vid ty ...)` entries
+/// carry the bridge ids (see `xa-air-ra-bridge-vregs-v`); nil when absent.
+pub fn xa_air_ra_vmap_get(vmap: Val, nm: Val) -> Val {
+    let v = vmap.get(nm);
+    if pairp(v) {
+        head(v)
+    } else {
+        v
+    }
+}
+
+/// Representation of vreg `vid` in a rep table: a vector indexed by vreg id, or a vid -> rep map; nil when absent.
+pub fn xa_air_ra_vrep_get(vrep: Val, vid: Val) -> Val {
+    if vecp(vrep) {
+        if (numberp(vid) && (vid >= 0) && (vid < vrep.len())) {
+            al_vec_ref(vrep, vid)
+        } else {
+            None
+        }
+    } else {
+        vrep.get(vid)
+    }
+}
+
+/// Bridge vregs for the ordered variables `vars` with no map insert per variable: `(list vmap vrep vregs)` with the same
+/// ids as `xa-air-ra-bridge-vregs-loop`, where vrep is the rep vector indexed by vreg id and vmap is `valtbl` itself
+/// when its entries already carry every variable's position as their id (a freshly rebuilt table holding exactly the
+/// variables), else a name -> id map. Read both through `xa-air-ra-vmap-get` and `xa-air-ra-vrep-get`.
+pub fn xa_air_ra_bridge_vregs_v(vars: Val, valtbl: Val) -> Val {
+    let r = xa_air_ra_bridge_vregs_scan(vars, valtbl, 0, true, None, None);
+    vec![
+        if (al_truthy(r[0]) && (!valtbl.is_none()) && (valtbl.len() == r[1])) {
+            valtbl
+        } else {
+            xa_air_ra_bridge_vmap_loop(vars, 0, HashMap::new())
+        },
+        xa_air_list_to_vec(reverse(r[2])),
+        xa_air_list_to_vec(reverse(r[3]))
+    ]
+}
+
+/// One pass of `xa-air-ra-bridge-vregs-v`: `(vec ok n reps-rev vregs-rev)`, `ok` while each variable's value-table
+/// entry holds its own position as the id.
+pub fn xa_air_ra_bridge_vregs_scan(vars: Val, valtbl: Val, vid: Val, ok: Val, reps: Val, acc: Val) -> Val {
+    if vars.is_none() {
+        vec![ok, vid, reps, acc]
+    } else {
+        let nm = head(vars);
+        let ent = (if valtbl.is_none() { None } else { valtbl.get(nm) });
+        let ty = nth(1, ent);
+        let rep = xa_air_ra_norm_rep((if ty.is_none() { "val" } else { ty }));
+        xa_air_ra_bridge_vregs_scan(tail(vars), valtbl, al_wrap((vid + 1)), (if al_truthy(ok) { (pairp(ent) && al_eq(head(ent), vid)) } else { None }), cons(rep, reps), cons(vec![vid, nm, rep], acc))
+    }
+}
+
+/// Name -> vreg id map of the ordered variables `vars` (a later duplicate name keeps the later id).
+pub fn xa_air_ra_bridge_vmap_loop(vars: Val, vid: Val, vmap: Val) -> Val {
+    if vars.is_none() {
+        vmap
+    } else {
+        xa_air_ra_bridge_vmap_loop(tail(vars), al_wrap((vid + 1)), map_put(vmap, head(vars), vid))
+    }
+}
+
 /// AIR -> Mock-MIR Bridge (xa-air-ra-from-air-fn)
 /// Assigns dense sequential vreg IDs to ordered AIR variables and builds name-to-vid and vid-to-rep maps.
 pub fn xa_air_ra_bridge_vregs_loop(vars: Val, valtbl: Val, vid: Val, vmap: Val, vrep_m: Val, acc: Val) -> Val {
@@ -1680,7 +1744,7 @@ pub fn xa_air_ra_bridge_param_vids(params: Val, vmap: Val, acc: Val) -> Val {
         reverse(acc)
     } else {
         let nm = xa_air_v_param_name(head(params));
-        let vid = vmap.get(nm);
+        let vid = xa_air_ra_vmap_get(vmap, nm);
         xa_air_ra_bridge_param_vids(tail(params), vmap, (if vid.is_none() { acc } else { cons(vid, acc) }))
     }
 }
@@ -1883,7 +1947,7 @@ pub fn xa_air_ra_bridge_dst_vids(dsts: Val, vmap: Val, acc: Val) -> Val {
     if dsts.is_none() {
         reverse(acc)
     } else {
-        let vid = vmap.get(xa_air_v_dst_name(head(dsts)));
+        let vid = xa_air_ra_vmap_get(vmap, xa_air_v_dst_name(head(dsts)));
         xa_air_ra_bridge_dst_vids(tail(dsts), vmap, (if vid.is_none() { acc } else { cons(vid, acc) }))
     }
 }
@@ -1898,11 +1962,11 @@ pub fn xa_air_ra_bridge_build_uses_raw(raw_args: Val, raw_idx: Val, vmap: Val, v
         if (!(al_eq(xa_air_v_op_tag(a), sym("var")))) {
             xa_air_ra_bridge_build_uses_raw(tail(raw_args), al_wrap((raw_idx + 1)), vmap, vrep_m, opstr, target, call_p, clo_call_p, x64_p, gidx, fidx, acc)
         } else {
-            let vid = vmap.get(xa_air_v_op_arg1(a));
+            let vid = xa_air_ra_vmap_get(vmap, xa_air_v_op_arg1(a));
             if vid.is_none() {
                 xa_air_ra_bridge_build_uses_raw(tail(raw_args), al_wrap((raw_idx + 1)), vmap, vrep_m, opstr, target, call_p, clo_call_p, x64_p, gidx, fidx, acc)
             } else {
-                let rep0 = vrep_m.get(vid);
+                let rep0 = xa_air_ra_vrep_get(vrep_m, vid);
                 let rep = (if rep0.is_none() { "val" } else { rep0 });
                 let rk = xa_air_ra_rep_kind(rep);
                 let targs = xa_air_ra_tgt_args(target);
@@ -1933,7 +1997,7 @@ pub fn xa_air_ra_bridge_build_defs(dvids: Val, idx: Val, vrep_m: Val, opstr: Val
         reverse(acc)
     } else {
         let vid = head(dvids);
-        let rep0 = vrep_m.get(vid);
+        let rep0 = xa_air_ra_vrep_get(vrep_m, vid);
         let rep = (if rep0.is_none() { "val" } else { rep0 });
         let rk = xa_air_ra_rep_kind(rep);
         let trets = xa_air_ra_tgt_rets(target);
@@ -2065,7 +2129,7 @@ pub fn xa_air_ra_bridge_edge_pairs(params: Val, args: Val, vmap: Val, acc: Val) 
         let pvid = head(params);
         let aop = head(args);
         if al_eq(xa_air_v_op_tag(aop), sym("var")) {
-            let vid = vmap.get(xa_air_v_op_arg1(aop));
+            let vid = xa_air_ra_vmap_get(vmap, xa_air_v_op_arg1(aop));
             if vid.is_none() {
                 xa_air_ra_bridge_edge_pairs(tail(params), tail(args), vmap, acc)
             } else {
@@ -8909,7 +8973,7 @@ pub fn xa_air_ra_build_scrub_plan_fast(ae_list: Val, blks: Val, ord_rem: Val, bl
 /// Re-tags raw stack slots belonging to `simd` vregs as `simd-slot` so parallel-copy resolution uses 16-byte temps.
 pub fn xa_air_ra_parcopy_tag_loc(vid: Val, loc: Val, vrep_m: Val) -> Val {
     if (al_truthy(xa_air_ra_raw_slot_p(loc)) && (!vrep_m.is_none())) {
-        let rep = vrep_m.get(vid);
+        let rep = xa_air_ra_vrep_get(vrep_m, vid);
         if ((!rep.is_none()) && (rep == "simd")) {
             vec![sym("simd-slot"), nth(1, loc)]
         } else {
