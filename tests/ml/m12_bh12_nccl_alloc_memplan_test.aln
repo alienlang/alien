@@ -23,8 +23,10 @@
 ;; Every injected failure path, each checked in its own process.
 (def- fixture-cases () -> (list str)
   (list "paged-ws-side-stream" "paged-ws-sync-error" "paged-ws-side-sync-error" "paged-ws-comm-timeout"
-        "stream-free-blas" "shutdown-blas" "alloc-oom-drain" "free-pool-full" "free-pool-full-comm-timeout"
-        "nccl-group-end-drain" "nccl-timeout-huge" "nccl-timeout-erange" "split-init-fail" "split-ok"))
+        "stream-free-blas" "shutdown-blas" "alloc-oom-drain" "free-pool-full"
+        "free-pool-full-comm-busy" "free-pool-full-parked-overflow" "free-pool-full-poisoned" "parked-shutdown"
+        "nccl-group-end-drain" "nccl-timeout-huge" "nccl-timeout-erange" "split-init-fail" "split-ok"
+        "plan-graph-needs-dtod"))
 
 ;; Builds the real daemon helpers against injected driver calls, with and without NDEBUG.
 (def- run-fixture! ((dir str) (cc str) (timer str)) -> bool (!io !exec)

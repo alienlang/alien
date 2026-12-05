@@ -15,6 +15,12 @@ static bool rt_cgraph_supported(const RtState *st) {
            st->cu.cuGraphExecDestroy && st->cu.cuGraphDestroy;
 }
 
+/* Compiled-plan graphs also stage inputs and outputs with cuMemcpyDtoDAsync_v2, an optional
+ * driver symbol: without it a plan must stay eager instead of calling a NULL pointer on replay. */
+static bool rt_cgraph_plan_supported(const RtState *st) {
+    return rt_cgraph_supported(st) && st->cu.cuMemcpyDtoDAsync_v2;
+}
+
 static bool rt_cgraph_fail(char *code, char *message, size_t size,
                            const char *name, const char *what) {
     if (code) strcpy(code, name);

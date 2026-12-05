@@ -326,34 +326,86 @@ static void test_alloc_oom_drain(RtState *st) {
     rt_free_slot_idx(st, slot);
 }
 
-/* A free with a full pool releases the block only after all streams drained; if the comm
- * stream cannot drain in time the block is kept and the session poisoned. */
-static void test_free_pool_full(RtState *st, bool comm_timeout) {
+static void setup_comm_group(RtState *st) {
+    RtCudaStreamsState *ss = st->streams_state;
+    ss->comm_stream = COMM;
+    ss->has_comm_stream = true;
+    g_dist_groups[1].active = g_dist_groups[1].is_nccl = true;
+    g_dist_groups[1].nccl_comm = PG_COMM;
+    g_dist_groups[1].send_fd = g_dist_groups[1].recv_fd = -1;
+    CHECK(setenv("ALIEN_ML_NCCL_TIMEOUT_MS", "1", 1) == 0);
+}
+
+/* A free with a full pool releases the block only after the default and user streams drained. */
+static void test_free_pool_full(RtState *st) {
     CUdeviceptr p = 0;
     CHECK(fake_alloc(&p, 256) == CUDA_SUCCESS);
     st->cu_pool_len = RT_MAX_POOL; /* entries are zero placeholders */
-    if (comm_timeout) {
-        RtCudaStreamsState *ss = st->streams_state;
-        ss->comm_stream = COMM;
-        ss->has_comm_stream = true;
-        g_dist_groups[1].active = g_dist_groups[1].is_nccl = true;
-        g_dist_groups[1].nccl_comm = PG_COMM;
-        g_dist_groups[1].send_fd = g_dist_groups[1].recv_fd = -1;
-        CHECK(setenv("ALIEN_ML_NCCL_TIMEOUT_MS", "1", 1) == 0);
-        comm_pending = true;
-    } else {
-        side_pending = true;
-    }
+    side_pending = true;
     rt_cuda_free_dev(st, p, 256);
-    if (comm_timeout) {
-        CHECK(st->poisoned && device_live == 1 && comm_aborts == 0);
-        comm_pending = false;
-        fake_free(p);
-        memset(&g_dist_groups[1], 0, sizeof(g_dist_groups[1]));
-    } else {
-        CHECK(!st->poisoned && !side_pending && device_live == 0);
+    CHECK(!st->poisoned && !side_pending && device_live == 0);
+    st->cu_pool_len = 0;
+}
+
+/* A busy comm stream parks pool-full frees (no stall, no poison); they are released once it
+ * is idle. A full parked list waits for the comm stream, bounded, and on timeout keeps the
+ * block without poisoning; every later free is still safe (Rev-BH12 finding 1). */
+static void test_free_pool_full_comm(RtState *st, bool overflow) {
+    RtCudaStreamsState *ss = st->streams_state;
+    setup_comm_group(st);
+    st->cu_pool_len = RT_MAX_POOL;
+    comm_pending = true;
+    int n = overflow ? RT_STREAMS_MAX_PARKED + 2 : 3;
+    CUdeviceptr blocks[RT_STREAMS_MAX_PARKED + 2];
+    for (int i = 0; i < n; ++i) {
+        CHECK(fake_alloc(&blocks[i], 256) == CUDA_SUCCESS);
+        rt_cuda_free_dev(st, blocks[i], 256);
+        CHECK(!st->poisoned && device_live == i + 1 && comm_aborts == 0);
+    }
+    CHECK(ss->n_parked == (overflow ? RT_STREAMS_MAX_PARKED : n));
+    comm_pending = false;
+    CUdeviceptr last = 0;
+    CHECK(fake_alloc(&last, 256) == CUDA_SUCCESS);
+    rt_cuda_free_dev(st, last, 256);
+    CHECK(!st->poisoned && ss->n_parked == 0);
+    /* The overflow blocks were kept: release them here so teardown accounting balances. */
+    CHECK(device_live == (overflow ? 2 : 0));
+    if (overflow) {
+        fake_free(blocks[RT_STREAMS_MAX_PARKED]);
+        fake_free(blocks[RT_STREAMS_MAX_PARKED + 1]);
     }
     st->cu_pool_len = 0;
+    memset(&g_dist_groups[1], 0, sizeof(g_dist_groups[1]));
+}
+
+/* A poisoned session never frees a pool-full block (a hung stream may still use it). */
+static void test_free_pool_full_poisoned(RtState *st) {
+    CUdeviceptr p = 0;
+    CHECK(fake_alloc(&p, 256) == CUDA_SUCCESS);
+    st->cu_pool_len = RT_MAX_POOL;
+    st->poisoned = true;
+    side_pending = true;
+    rt_cuda_free_dev(st, p, 256);
+    CHECK(device_live == 1);
+    side_pending = false;
+    fake_free(p);
+    st->cu_pool_len = 0;
+}
+
+/* Shutdown releases parked blocks once the comm stream drained. */
+static void test_parked_shutdown(RtState *st) {
+    setup_comm_group(st);
+    st->cu_pool_len = RT_MAX_POOL;
+    comm_pending = true;
+    CUdeviceptr p = 0;
+    CHECK(fake_alloc(&p, 256) == CUDA_SUCCESS);
+    rt_cuda_free_dev(st, p, 256);
+    CHECK(device_live == 1 && ((RtCudaStreamsState *)st->streams_state)->n_parked == 1);
+    st->cu_pool_len = 0;
+    comm_pending = false;
+    rt_cuda_streams_shutdown(st);
+    CHECK(device_live == 0);
+    memset(&g_dist_groups[1], 0, sizeof(g_dist_groups[1]));
 }
 
 static void setup_pg(int world) {
@@ -420,6 +472,32 @@ static void test_split_init_fail(RtState *st, bool fail) {
     memset(&g_dist_groups[3], 0, sizeof(g_dist_groups[3]));
 }
 
+static CUresult fake_begin(CUstream s, CUstreamCaptureMode m) { (void)s; (void)m; return CUDA_SUCCESS; }
+static CUresult fake_end(CUstream s, CUgraph *g) { (void)s; *g = NULL; return CUDA_SUCCESS; }
+static CUresult fake_inst(CUgraphExec *e, CUgraph g, unsigned long long f) { (void)g; (void)f; *e = NULL; return CUDA_SUCCESS; }
+static CUresult fake_launch(CUgraphExec e, CUstream s) { (void)e; (void)s; return CUDA_SUCCESS; }
+static CUresult fake_exec_destroy(CUgraphExec e) { (void)e; return CUDA_SUCCESS; }
+static CUresult fake_graph_destroy(CUgraph g) { (void)g; return CUDA_SUCCESS; }
+static CUresult fake_dtod_async(CUdeviceptr d, CUdeviceptr s, size_t n, CUstream st) {
+    (void)d; (void)s; (void)n; (void)st;
+    return CUDA_SUCCESS;
+}
+
+/* Compiled-plan graphs replay through cuMemcpyDtoDAsync_v2: a driver without that optional
+ * symbol keeps CUDA Graph support for CGRAPH_BEGIN but never enables plan graphs. */
+static void test_plan_graph_needs_dtod(RtState *st) {
+    st->cu.cuStreamBeginCapture_v2 = fake_begin;
+    st->cu.cuStreamEndCapture = fake_end;
+    st->cu.cuGraphInstantiateWithFlags = fake_inst;
+    st->cu.cuGraphLaunch = fake_launch;
+    st->cu.cuGraphExecDestroy = fake_exec_destroy;
+    st->cu.cuGraphDestroy = fake_graph_destroy;
+    st->cu.cuMemcpyDtoDAsync_v2 = NULL;
+    CHECK(rt_cgraph_supported(st) && !rt_cgraph_plan_supported(st));
+    st->cu.cuMemcpyDtoDAsync_v2 = fake_dtod_async;
+    CHECK(rt_cgraph_plan_supported(st));
+}
+
 int main(int argc, char **argv) {
     CHECK(argc == 2);
     RtState *st = state_new();
@@ -431,13 +509,17 @@ int main(int argc, char **argv) {
     else if (!strcmp(t, "stream-free-blas")) test_stream_free_blas(st);
     else if (!strcmp(t, "shutdown-blas")) test_shutdown_blas(st);
     else if (!strcmp(t, "alloc-oom-drain")) test_alloc_oom_drain(st);
-    else if (!strcmp(t, "free-pool-full")) test_free_pool_full(st, false);
-    else if (!strcmp(t, "free-pool-full-comm-timeout")) test_free_pool_full(st, true);
+    else if (!strcmp(t, "free-pool-full")) test_free_pool_full(st);
+    else if (!strcmp(t, "free-pool-full-comm-busy")) test_free_pool_full_comm(st, false);
+    else if (!strcmp(t, "free-pool-full-parked-overflow")) test_free_pool_full_comm(st, true);
+    else if (!strcmp(t, "free-pool-full-poisoned")) test_free_pool_full_poisoned(st);
+    else if (!strcmp(t, "parked-shutdown")) test_parked_shutdown(st);
     else if (!strcmp(t, "nccl-group-end-drain")) test_group_end_drain(st);
     else if (!strcmp(t, "nccl-timeout-huge")) test_wait_timeout_overflow(st, "9223372036854775807");
     else if (!strcmp(t, "nccl-timeout-erange")) test_wait_timeout_overflow(st, "99999999999999999999999");
     else if (!strcmp(t, "split-init-fail")) test_split_init_fail(st, true);
     else if (!strcmp(t, "split-ok")) test_split_init_fail(st, false);
+    else if (!strcmp(t, "plan-graph-needs-dtod")) test_plan_graph_needs_dtod(st);
     else CHECK(!"unknown test case");
     state_free(st);
     return 0;

@@ -375,6 +375,7 @@ static void rt_cgraph_note_alloc(RtState *st, CUdeviceptr p);
 static bool rt_cgraph_park_free(RtState *st, CUdeviceptr p, size_t alloc_bytes);
 static CUresult rt_cuda_mem_alloc_cap_safe(RtState *st, CUdeviceptr *p, size_t bytes);
 static bool rt_streams_drain_all(RtState *st, bool teardown); /* rt_cuda_streams.h */
+static void rt_streams_release_dev(RtState *st, CUdeviceptr p); /* rt_cuda_streams.h */
 
 static bool rt_cuda_alloc_dev(RtState *st, size_t nbytes, CUdeviceptr *out_ptr, size_t *out_alloc) {
     size_t alloc = rt_cuda_align_alloc(nbytes);
@@ -427,15 +428,8 @@ static void rt_cuda_free_dev(RtState *st, CUdeviceptr ptr, size_t alloc_bytes) {
         st->cu_pool_len++;
         st->cu_pool_bytes += alloc_bytes;
     } else {
-        /* The block may still be in use on any stream, not only the selected one. A poisoned
-         * session already failed its sync; retrying cannot help. If the bounded comm-stream
-         * wait times out the block cannot be released safely: keep it (the context release at
-         * shutdown reclaims it) and poison, since the session can no longer account for it. */
-        if (st->cu.stream && !st->poisoned && !rt_streams_drain_all(st, false) && !st->poisoned) {
-            st->poisoned = true;
-            return;
-        }
-        st->cu.cuMemFree_v2(ptr);
+        /* The block may still be in use on any stream, not only the selected one. */
+        rt_streams_release_dev(st, ptr);
     }
 }
 
