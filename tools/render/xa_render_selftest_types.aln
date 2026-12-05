@@ -1,3 +1,4 @@
+;;; xa_render_selftest_types.aln -- Type and trait regressions and parallel self-test driver
 
 ;; Type-only Wave-T9B source whose Rust view is self-contained, so `rustc` type-checks the erased
 ;; effect parameters and the `[T; N]` length-indexed arrays for real.
@@ -237,11 +238,8 @@
                "(def (t9b-ext-val a !e) ((r (ExtBox a !e))) -> (ExtBox a !e) r)"
                "(def (t9b-ext-uniq !e) ((r (ExtRouter !Node))) -> i64 7)"))))))
 
-;; Wave-T9B typing parity: effect-parameterized `struct`/`data`/`type` (`!e` erased in every target
-;; type parameter list, preserved in compact), imported or external constructors (`(ExtRouter !e)`),
-;; and length-indexed vectors `(vec T N)` / `(f64-vec N)` .. `(u8-vec N)` rendered idiomatically across
-;; all 8 targets, with live python3 and node runs (`15`), Node TS stripping, `rustc`, `gofmt`, `erlc`
-;; and `g++ -std=c++20` checks.
+;; Check Wave-T9B length-indexed vectors and declared or imported effect-parameterized types.
+;; Verify effect erasure in target type lists, preservation in compact and host execution where supported.
 (def xar-st-t9b-types-all-langs (td) (!io !fs !exec)
   (let* ((src (xar-st-t9b-src))
          (rs-src (xar-st-t9b-rs-src))
@@ -251,33 +249,37 @@
       (xar-st-report "t9b-types-all-langs" nil "parse error in t9b-types-all-langs fixtures")
       (let ((forms (cdr pres))
             (rs-forms (cdr rs-pres)))
-        (xar-st-m-render-src src forms ((py "py") (js "js") (ts "ts") (rs "rust") (go-out :go) (erl-out "erl") (cmp-src :cmp-src) (cmp-ast :cmp)) (let ((rs-live (xar-st-m-rs rs-src rs-forms "rust" nil))) (let ((cpp-out (xar-st-m-rs src forms "cpp" nil)))
-          (xar-with-py-js-check td "t9bty" py js py-syn-ok py-syn-err js-syn-ok js-syn-err
-                              (xar-st-m-with-val td ((ts-ok ts-err "t9b_typing.ts" ts "ts") (go-ok go-err "t9b_typing.go" go-out "go") (rs-ok rs-err "t9b_typing.rs" rs-live "rust") (erl-ok erl-err "alien_mod.erl" erl-out "erl") (cpp-ok cpp-err "t9b_cpp.cpp" cpp-out "cpp")) (let* ((nodeb (xar-which-cached "node" td))
-                                                 (jr (if (equal nodeb "")
-                                                       (progn (xar-skip "node" "t9b-types node" (cat td "/x")) (list 0 "15" ""))
-                                                       (sys-exec (list nodeb "-") (cat js "\n" (xar-st-t9b-js-tail)))))
-                                                 (py-run (xar-st-run-py td "t9b-types python" py (xar-st-t9b-py-tail) "15"))
-                                                 (js-run (and (fx= (car jr) 0) (equal (xar-trim (cadr jr)) "15")))
-                                                 (py-chk (xar-st-t9b-py-ok py))
-                                                 (js-chk (xar-st-t9b-js-ok js))
-                                                 (ts-chk (xar-st-t9b-ts-ok ts))
-                                                 (rs-chk (xar-st-t9b-rs-ok rs rs-live))
-                                                 (go-chk (xar-st-t9b-go-ok go-out))
-                                                 (erl-chk (xar-st-t9b-erl-ok erl-out))
-                                                 (cpp-chk (xar-st-t9b-cpp-ok cpp-out))
-                                                 (cmp-ok (xar-st-t9b-cmp-ok cmp-src cmp-ast))
-                                                 (ext-ok (xar-st-t9b-ext-ok))
-                                                 (ok (and py-syn-ok js-syn-ok ts-ok go-ok rs-ok erl-ok cpp-ok
-                                                          py-run js-run py-chk js-chk ts-chk rs-chk
-                                                          go-chk erl-chk cpp-chk cmp-ok ext-ok)))
-                                            (xar-st-report "t9b-types-all-langs" ok
-                                              (if ok
-                                                "effect-parameterized struct/data/type (declared and imported) and length-indexed vectors across all 8 targets + py/js run=15 + TS/rustc/gofmt/erlc/g++ -std=c++20 + compact ok"
-                                                (cat (xar-st-m-okstrs ("py-syn" py-syn-ok py-syn-err) ("js-syn" js-syn-ok js-syn-err) ("ts" ts-ok ts-err) ("go" go-ok go-err) ("rs" rs-ok rs-err) ("erl" erl-ok erl-err) ("cpp" cpp-ok cpp-err))
-                                                     " py-run=" (xar-st-m-tf py-run)
-                                                     " js-run=" (if js-run "t" (cat "nil(" (cadr jr) "|" (nth 2 jr) ")"))
-                                                     (xar-st-m-flags ("py" py-chk) ("js" js-chk) ("ts-c" ts-chk) ("rs-c" rs-chk) ("go-c" go-chk) ("erl-c" erl-chk) ("cpp-c" cpp-chk) ("ext" ext-ok) ("cmp" cmp-ok)) )))))))))))))
+        (xar-st-m-render-src src
+          forms
+          ((py "py") (js "js") (ts "ts") (rs "rust") (go-out :go) (erl-out "erl") (cmp-src :cmp-src) (cmp-ast :cmp))
+          (let* ((rs-live (xar-st-m-rs rs-src rs-forms "rust" nil))
+                 (cpp-out (xar-st-m-rs src forms "cpp" nil)))
+            (xar-with-py-js-check td "t9bty" py js py-syn-ok py-syn-err js-syn-ok js-syn-err
+                                (xar-st-m-with-val td ((ts-ok ts-err "t9b_typing.ts" ts "ts") (go-ok go-err "t9b_typing.go" go-out "go") (rs-ok rs-err "t9b_typing.rs" rs-live "rust") (erl-ok erl-err "alien_mod.erl" erl-out "erl") (cpp-ok cpp-err "t9b_cpp.cpp" cpp-out "cpp")) (let* ((nodeb (xar-which-cached "node" td))
+                                                   (jr (if (equal nodeb "")
+                                                         (progn (xar-skip "node" "t9b-types node" (cat td "/x")) (list 0 "15" ""))
+                                                         (sys-exec (list nodeb "-") (cat js "\n" (xar-st-t9b-js-tail)))))
+                                                   (py-run (xar-st-run-py td "t9b-types python" py (xar-st-t9b-py-tail) "15"))
+                                                   (js-run (and (fx= (car jr) 0) (equal (xar-trim (cadr jr)) "15")))
+                                                   (py-chk (xar-st-t9b-py-ok py))
+                                                   (js-chk (xar-st-t9b-js-ok js))
+                                                   (ts-chk (xar-st-t9b-ts-ok ts))
+                                                   (rs-chk (xar-st-t9b-rs-ok rs rs-live))
+                                                   (go-chk (xar-st-t9b-go-ok go-out))
+                                                   (erl-chk (xar-st-t9b-erl-ok erl-out))
+                                                   (cpp-chk (xar-st-t9b-cpp-ok cpp-out))
+                                                   (cmp-ok (xar-st-t9b-cmp-ok cmp-src cmp-ast))
+                                                   (ext-ok (xar-st-t9b-ext-ok))
+                                                   (ok (and py-syn-ok js-syn-ok ts-ok go-ok rs-ok erl-ok cpp-ok
+                                                            py-run js-run py-chk js-chk ts-chk rs-chk
+                                                            go-chk erl-chk cpp-chk cmp-ok ext-ok)))
+                                              (xar-st-report "t9b-types-all-langs" ok
+                                                (if ok
+                                                  "effect-parameterized struct/data/type (declared and imported) and length-indexed vectors across all 8 targets + py/js run=15 + TS/rustc/gofmt/erlc/g++ -std=c++20 + compact ok"
+                                                  (cat (xar-st-m-okstrs ("py-syn" py-syn-ok py-syn-err) ("js-syn" js-syn-ok js-syn-err) ("ts" ts-ok ts-err) ("go" go-ok go-err) ("rs" rs-ok rs-err) ("erl" erl-ok erl-err) ("cpp" cpp-ok cpp-err))
+                                                       " py-run=" (xar-st-m-tf py-run)
+                                                       " js-run=" (if js-run "t" (cat "nil(" (cadr jr) "|" (nth 2 jr) ")"))
+                                                       (xar-st-m-flags ("py" py-chk) ("js" js-chk) ("ts-c" ts-chk) ("rs-c" rs-chk) ("go-c" go-chk) ("erl-c" erl-chk) ("cpp-c" cpp-chk) ("ext" ext-ok) ("cmp" cmp-ok)) ))))))))))))
 
 ;; Alien source exercising every Wave-T9C trait form: trait declarations with method headers, impls
 ;; for several concrete types, and constrained generic headers (single, multiple and effect-variable).

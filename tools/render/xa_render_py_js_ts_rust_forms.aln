@@ -1,8 +1,6 @@
 ;;; xa_render_py_js_ts_rust_forms.aln -- Python / JS / TS / Rust statement and top-level renderer
 ;;;
-;;; Shard 3 of the `alien-render` sources.  Tail-recursive statement renderer plus the top-level
-;;; form renderer (defun, defstruct, defvar, export) and the whole-program driver shared by the
-;;; Python, JavaScript, TypeScript and Rust targets.
+;;; Shared tail-recursive statement rendering and emission of functions and structs.
 
 ;;; ============================================================================
 ;;; Section 7: Tail-Recursive Statement & Top-Level Form Renderer
@@ -787,8 +785,51 @@
         (t nil)))
     nil))
 
-;; Tail-recursive statement sequence renderer!
-;; Flattens tail-position `let`, `let*`, `mv-let`, `progn` in O(1) stack!
+;; Emit the arena annotation and target-specific block while preserving return mode.
+(def- xar-render-stmt-arena (args mode (lvl i64) env stbl (lang str) (acc xar-StrList)) -> str
+  (let* ((pad (xar-lang-indent lang lvl))
+         (cbody (if (null args) (list nil) args)))
+    (cond
+      ((equal lang "py")
+       (bytes-concat (reverse (cons (cat pad "# with-arena\n" (xar-render-stmts cbody mode lvl env stbl "py" nil)) acc))))
+      ((and (xar-str-eq2 lang "js" "ts")
+         (not (equal mode "result")))
+       (let ((pad1 (xar-lang-indent lang (fx+ lvl 1)))
+             (bstr (xar-render-stmts cbody mode (fx+ lvl 1) env stbl lang nil)))
+         (bytes-concat (reverse (cons (cat pad "{\n" pad1 "// with-arena\n" bstr pad "}\n") acc)))))
+      ((equal lang "rust")
+       (let ((pad1 (xar-lang-indent lang (fx+ lvl 1)))
+             (bstr (xar-render-stmts cbody mode (fx+ lvl 1) env stbl "rust" nil)))
+         (bytes-concat (reverse (cons (cat pad "{\n" pad1 "// with-arena\n" bstr pad "}\n") acc)))))
+      (t
+       (bytes-concat (reverse (cons (cat pad "// with-arena\n" (xar-render-stmts cbody mode lvl env stbl lang nil)) acc)))))))
+
+;; Emit the target exception boundary with its return-value handling.
+(def- xar-render-stmt-catch-return (args mode (lvl i64) env stbl (lang str) (acc xar-StrList)) -> str
+  (let* ((pad (xar-lang-indent lang lvl))
+         (cbody (if (null args) (list nil) args))
+         (bstr (xar-render-stmts cbody mode (fx+ lvl 1) env stbl lang nil))
+         (s
+           (cond
+             ((equal lang "py")
+              (cat pad "try:\n" bstr
+                pad "except ReturnVal as _rv:\n"
+                (xar-indent (fx+ lvl 1))
+                (cond
+                  ((equal mode "ret") "return _rv.value\n")
+                  ((equal mode "result") "result = _rv.value\n")
+                  (t "_rv.value\n"))))
+             ((xar-str-eq2 lang "js" "ts")
+              (cat pad "try {\n" bstr
+                pad "} catch (_rv) {\n"
+                (xar-indent2 (fx+ lvl 1))
+                (if (equal mode "ret") "return _rv;\n" "void _rv;\n")
+                pad "}\n"))
+             (t
+              (cat pad "catch_return(|| {\n" bstr pad "})\n")))))
+    (bytes-concat (reverse (cons s acc)))))
+
+;; Render statement sequences, flattening tail bindings and sequencing in constant stack space.
 (def xar-render-stmts (stmts mode lvl env stbl lang acc)
   (if (null stmts)
     (bytes-concat (reverse (cons (xar-emit-pass mode lvl lang) acc)))
@@ -812,22 +853,7 @@
                 (bytes-concat (reverse (cons (xar-emit-pass mode lvl lang) acc)))
                 (xar-render-stmts args mode lvl env stbl lang acc)))
              ((equal hn "with-arena")
-              (let* ((pad (xar-lang-indent lang lvl))
-                     (cbody (if (null args) (list nil) args)))
-                (cond
-                  ((equal lang "py")
-                   (bytes-concat (reverse (cons (cat pad "# with-arena\n" (xar-render-stmts cbody mode lvl env stbl "py" nil)) acc))))
-                  ((and (xar-str-eq2 lang "js" "ts")
-                     (not (equal mode "result")))
-                   (let ((pad1 (xar-lang-indent lang (fx+ lvl 1)))
-                         (bstr (xar-render-stmts cbody mode (fx+ lvl 1) env stbl lang nil)))
-                     (bytes-concat (reverse (cons (cat pad "{\n" pad1 "// with-arena\n" bstr pad "}\n") acc)))))
-                  ((equal lang "rust")
-                   (let ((pad1 (xar-lang-indent lang (fx+ lvl 1)))
-                         (bstr (xar-render-stmts cbody mode (fx+ lvl 1) env stbl "rust" nil)))
-                     (bytes-concat (reverse (cons (cat pad "{\n" pad1 "// with-arena\n" bstr pad "}\n") acc)))))
-                  (t
-                   (bytes-concat (reverse (cons (cat pad "// with-arena\n" (xar-render-stmts cbody mode lvl env stbl lang nil)) acc)))))))
+              (xar-render-stmt-arena args mode lvl env stbl lang acc))
              ((and (xar-str-eq2 hn "let" "par-let") (pairp args))
               (let ((bnds (car args))
                     (body (if (null (cdr args)) (list nil) (cdr args)))
@@ -897,28 +923,7 @@
                           (cat pad "panic!(\"{}\", " (list-head-or vals "\"error\"") ");\n")))))
                 (bytes-concat (reverse (cons line acc)))))
              ((equal hn "catch-return")
-              (let* ((pad (xar-lang-indent lang lvl))
-                     (cbody (if (null args) (list nil) args))
-                     (bstr (xar-render-stmts cbody mode (fx+ lvl 1) env stbl lang nil))
-                     (s
-                       (cond
-                         ((equal lang "py")
-                          (cat pad "try:\n" bstr
-                            pad "except ReturnVal as _rv:\n"
-                            (xar-indent (fx+ lvl 1))
-                            (cond
-                              ((equal mode "ret") "return _rv.value\n")
-                              ((equal mode "result") "result = _rv.value\n")
-                              (t "_rv.value\n"))))
-                         ((xar-str-eq2 lang "js" "ts")
-                          (cat pad "try {\n" bstr
-                            pad "} catch (_rv) {\n"
-                            (xar-indent2 (fx+ lvl 1))
-                            (if (equal mode "ret") "return _rv;\n" "void _rv;\n")
-                            pad "}\n"))
-                         (t
-                          (cat pad "catch_return(|| {\n" bstr pad "})\n")))))
-                (bytes-concat (reverse (cons s acc)))))
+              (xar-render-stmt-catch-return args mode lvl env stbl lang acc))
              ((equal hn "return-val")
               (let* ((pad (xar-lang-indent lang lvl))
                      (vstr (if (null args) (xar-lit-nil lang) (xar-render-expr (car args) env stbl lang)))

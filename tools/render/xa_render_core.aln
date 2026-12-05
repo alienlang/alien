@@ -1,9 +1,6 @@
-;;; xa_render_core.aln -- alien-render shared core: macros, I/O, parser, identifiers, types
+;;; xa_render_core.aln -- Shared macros, I/O, parser and identifier mangling
 ;;;
-;;; Shard 1 of the `alien-render` sources concatenated into `build/xa_render_all.aln` by the
-;;; Makefile (`RENDER_MODULES`).  Holds every backend-independent layer: pure macros, string,
-;;; list, path and formatting helpers, the SSE2 s-expression parser, identifier sanitization
-;;; and injective mangling, and gradual type-hint parsing with the pure pre-scan.
+;;; First in `RENDER_MODULES`, so the common macros are available to all later shards.
 
 ;;; ============================================================================
 ;;; Section 1: Pure Macros, I/O, String, List, Path & Formatting Utilities
