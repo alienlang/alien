@@ -785,6 +785,8 @@ def xa_builtin_info_b(name):
         return [2, "rt_b_bytes_scan_atom", "rt_clo_bytes_scan_atom"]
     elif al_equal(name, "bytes-find-byte"):
         return [3, "rt_b_bytes_find_byte", "rt_clo_bytes_find_byte"]
+    elif al_equal(name, "bytes-find-non-ascii"):
+        return [2, "rt_b_bytes_find_non_ascii", "rt_clo_bytes_find_non_ascii"]
     elif al_equal(name, "bytes-i64-at"):
         return [2, "rt_b_bytes_i64_at", "rt_clo_bytes_i64_at"]
     else:
@@ -1300,6 +1302,8 @@ def xa_builtin_info_u8(name):
         return [2, "rt_b_u8_vec_ref", "rt_clo_u8_vec_ref"]
     elif al_equal(name, "u8-vec-set"):
         return [3, "rt_b_u8_vec_set", "rt_clo_u8_vec_set"]
+    elif al_equal(name, "u8-vec-copy-str"):
+        return [3, "rt_b_u8_vec_copy_str", "rt_clo_u8_vec_copy_str"]
     elif al_equal(name, "u8-vec-find"):
         return [3, "rt_b_u8_vec_find", "rt_clo_u8_vec_find"]
     elif al_equal(name, "u8-vec-sum"):
@@ -21860,6 +21864,13 @@ def xa_typ_builtin_vec3_arg(hn, argc, idx):
             return 1
     elif (al_equal(argc, 2) and al_equal(hn, "u8-vec-make")):
         return 1
+    elif (al_equal(argc, 3) and al_equal(hn, "u8-vec-copy-str")):
+        if al_equal(idx, 0):
+            return "u8-vec"
+        elif al_equal(idx, 1):
+            return 1
+        else:
+            return "str"
     else:
         return None
 
@@ -46824,7 +46835,7 @@ def xa_uq_upd_result_base(hn, vbase):
         return "f32-vec"
     elif al_equal(hn, "i32-vec-set"):
         return "i32-vec"
-    elif al_equal(hn, "u8-vec-set"):
+    elif al_truthy(xa_str_in(hn, "u8-vec-set", "u8-vec-copy-str")):
         return "u8-vec"
     elif al_equal(hn, "vec-set"):
         return "vec"
@@ -46846,6 +46857,7 @@ def xa_uq_upd_target_idx(hn, argc):
                 al_equal(hn, "f32-vec-set") or
                 al_equal(hn, "i32-vec-set") or
                 al_equal(hn, "u8-vec-set") or
+                al_equal(hn, "u8-vec-copy-str") or
                 al_equal(hn, "map-put"))) or
         (al_equal(argc, 2) and (al_equal(hn, "map-del") or al_equal(hn, "del")))):
         return 0

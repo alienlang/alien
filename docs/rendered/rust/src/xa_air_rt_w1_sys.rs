@@ -2139,20 +2139,45 @@ pub fn xa_air_rt_w1s_gc_arena_routines() -> Val {
                     vec![sym("ns"), sym("i64"), vec![sym("tc-load"), sym("nursery-start")]],
                     vec![sym("ne"), sym("i64"), vec![sym("tc-load"), sym("nursery-end")]],
                     vec![sym("step"), sym("i64"), vec![sym("tc-load"), sym("nursery-size")]],
+                    vec![sym("lib_end"), sym("i64"), vec![sym("tc-load"), sym("ffi-nursery-reserve-end")]],
+                    vec![
+                        sym("lib_match"),
+                        sym("i64"),
+                        vec![
+                            sym("if"),
+                            vec![
+                                sym("and"),
+                                vec![sym("!="), sym("ns"), 0],
+                                vec![sym("=="), sym("lib_end"), vec![sym("+"), sym("ns"), 16777216]]
+                            ],
+                            1,
+                            0
+                        ]
+                    ],
                     vec![
                         sym("rb"),
                         sym("i64"),
                         vec![
-                            sym("load-acq"),
-                            sym("i64"),
-                            vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_nur_rsv_base"]],
-                            0
+                            sym("if"),
+                            vec![sym("!="), sym("lib_match"), 0],
+                            sym("ns"),
+                            vec![
+                                sym("load-acq"),
+                                sym("i64"),
+                                vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_nur_rsv_base"]],
+                                0
+                            ]
                         ]
                     ],
                     vec![
                         sym("re"),
                         sym("i64"),
-                        vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_nur_rsv_end"]], 0]
+                        vec![
+                            sym("if"),
+                            vec![sym("!="), sym("lib_match"), 0],
+                            sym("lib_end"),
+                            vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_nur_rsv_end"]], 0]
+                        ]
                     ]
                 ],
                 vec![
@@ -2202,14 +2227,19 @@ pub fn xa_air_rt_w1s_gc_arena_routines() -> Val {
                             vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_nur_rsv_base"]],
                             0
                         ]
-                    ]
+                    ],
+                    vec![sym("lib_end"), sym("i64"), vec![sym("tc-load"), sym("ffi-nursery-reserve-end")]]
                 ],
                 vec![
                     sym("if"),
                     vec![
                         sym("or"),
-                        vec![sym("=="), sym("rb"), 0],
-                        vec![sym("!="), sym("ns"), sym("rb")],
+                        vec![sym("=="), sym("ns"), 0],
+                        vec![
+                            sym("and"),
+                            vec![sym("!="), sym("ns"), sym("rb")],
+                            vec![sym("!="), sym("lib_end"), vec![sym("+"), sym("ns"), 16777216]]
+                        ],
                         vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2]
                     ],
                     vec![sym("ret"), sym("ne")]
@@ -2259,6 +2289,24 @@ pub fn xa_air_rt_w1s_gc_arena_routines() -> Val {
             sym("->"),
             None,
             vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("if"),
+                vec![
+                    sym("and"),
+                    vec![sym("!="), sym("ns"), 0],
+                    vec![
+                        sym("=="),
+                        vec![sym("tc-load"), sym("ffi-nursery-reserve-end")],
+                        vec![sym("+"), sym("ns"), 16777216]
+                    ]
+                ],
+                vec![
+                    sym("progn"),
+                    vec![sym("tc-store"), sym("ffi-nursery-reserve-end"), 0],
+                    vec![sym("sys-void"), sym("munmap"), sym("ns"), 16777216],
+                    vec![sym("ret")]
+                ]
+            ],
             vec![
                 sym("let*"),
                 vec![

@@ -940,6 +940,8 @@ function xaBuiltinInfoB(name) {
     return [2n, "rt_b_bytes_scan_atom", "rt_clo_bytes_scan_atom"];
   } else if (al_equal(name, "bytes-find-byte")) {
     return [3n, "rt_b_bytes_find_byte", "rt_clo_bytes_find_byte"];
+  } else if (al_equal(name, "bytes-find-non-ascii")) {
+    return [2n, "rt_b_bytes_find_non_ascii", "rt_clo_bytes_find_non_ascii"];
   } else if (al_equal(name, "bytes-i64-at")) {
     return [2n, "rt_b_bytes_i64_at", "rt_clo_bytes_i64_at"];
   } else {
@@ -1531,6 +1533,8 @@ function xaBuiltinInfoU8(name) {
     return [2n, "rt_b_u8_vec_ref", "rt_clo_u8_vec_ref"];
   } else if (al_equal(name, "u8-vec-set")) {
     return [3n, "rt_b_u8_vec_set", "rt_clo_u8_vec_set"];
+  } else if (al_equal(name, "u8-vec-copy-str")) {
+    return [3n, "rt_b_u8_vec_copy_str", "rt_clo_u8_vec_copy_str"];
   } else if (al_equal(name, "u8-vec-find")) {
     return [3n, "rt_b_u8_vec_find", "rt_clo_u8_vec_find"];
   } else if (al_equal(name, "u8-vec-sum")) {
@@ -26014,6 +26018,14 @@ function xaTypBuiltinVec3Arg(hn, argc, idx) {
     }
   } else if ((al_equal(argc, 2n) && al_equal(hn, "u8-vec-make"))) {
     return 1n;
+  } else if ((al_equal(argc, 3n) && al_equal(hn, "u8-vec-copy-str"))) {
+    if (al_equal(idx, 0n)) {
+      return "u8-vec";
+    } else if (al_equal(idx, 1n)) {
+      return 1n;
+    } else {
+      return "str";
+    }
   } else {
     return null;
   }
@@ -55541,7 +55553,7 @@ function xaUqUpdResultBase(hn, vbase) {
     return "f32-vec";
   } else if (al_equal(hn, "i32-vec-set")) {
     return "i32-vec";
-  } else if (al_equal(hn, "u8-vec-set")) {
+  } else if (al_truthy(xaStrIn(hn, "u8-vec-set", "u8-vec-copy-str"))) {
     return "u8-vec";
   } else if (al_equal(hn, "vec-set")) {
     return "vec";
@@ -55567,6 +55579,7 @@ function xaUqUpdTargetIdx(hn, argc) {
         al_equal(hn, "f32-vec-set") ||
         al_equal(hn, "i32-vec-set") ||
         al_equal(hn, "u8-vec-set") ||
+        al_equal(hn, "u8-vec-copy-str") ||
         al_equal(hn, "map-put"))) ||
     (al_equal(argc, 2n) && (al_equal(hn, "map-del") || al_equal(hn, "del"))))) {
     return 0n;
