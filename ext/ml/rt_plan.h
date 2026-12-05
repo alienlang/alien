@@ -183,6 +183,9 @@ struct RtCompiledPlan {
     bool cgraph_enable;
     bool cg_captured;
     bool cg_disabled;
+    /* Set at PLAN_CREATE when a run updates caller-visible tensors in place (TBE_BWD_ADAGRAD on
+     * non-register weights / accumulators): once its graph launched, a run is never retried. */
+    bool cg_mutates_ext;
     uint64_t cg_captures;
     uint64_t cg_replays;
     /* CR1-W2 begin */
@@ -235,6 +238,7 @@ struct RtCompiledPlan {
  * even when no capture ever succeeded (all fields are zero-initialized). */
 static void rt_plan_cg_destroy(RtState *st, RtCompiledPlan *pl) {
     if (!pl || !st) return;
+    bool had_exec = pl->cg_exec != NULL;
     if (st->is_cuda && st->cu.loaded) {
         if (pl->cg_exec && st->cu.cuGraphExecDestroy) {
             (void)st->cu.cuGraphExecDestroy(pl->cg_exec);
@@ -260,6 +264,21 @@ static void rt_plan_cg_destroy(RtState *st, RtCompiledPlan *pl) {
     memset(pl->cg_out_numel, 0, sizeof(pl->cg_out_numel));
     memset(pl->cg_out_dtype, 0, sizeof(pl->cg_out_dtype));
     pl->cg_captured = false;
+    /* Retired cuBLASLt buffers of freed streams wait for the last live graph, which may be this one. */
+    if (had_exec) rt_cublaslt_reap_retired(st);
+}
+
+/* rt_cublaslt.h: true while pl holds an instantiated PLAN_RUN graph exec, which may replay a
+ * captured cuBLASLt matmul against any stream's workspace (rt_lt_graphs_live). */
+static bool rt_plan_graph_live(const RtCompiledPlan *pl) {
+    return pl && pl->cg_exec != NULL;
+}
+
+/* A failed graph launch may have run part of a TBE backward and left gradient rows nonzero:
+ * the next eager run of each TBE op re-zeroes its window. */
+static void rt_plan_scratch_mark_dirty(RtCompiledPlan *pl) {
+    for (int i = 0; pl->ops && i < pl->n_ops; ++i)
+        if (pl->ops[i].dscratch) pl->ops[i].dscratch->dirty = true;
 }
 
 /* CR1-W3 begin */
@@ -583,6 +602,46 @@ static bool rt_plan_ref_handles_live(RtState *st, const RtCompiledPlan *pl) {
         }
     }
     return true;
+}
+
+/* True when a run updates caller-visible tensors in place: a TBE_BWD_ADAGRAD whose weights or
+ * accumulators are not plan registers, or a KERNEL_LAUNCH writing a non-register buffer. */
+static bool rt_plan_mutates_ext(const RtCompiledPlan *pl) {
+    for (int i = 0; i < pl->n_ops; ++i) {
+        const RtPlanOp *op = &pl->ops[i];
+        if (op->kind == POP_TBE_BWD_ADAGRAD && (op->refs[0].kind != REF_REG || op->refs[1].kind != REF_REG))
+            return true;
+        for (int a = 0; op->kind == POP_KERNEL_LAUNCH && op->klaunch && a < op->klaunch->nargs; ++a)
+            if (op->klaunch->args[a].writes_ext) return true;
+    }
+    return false;
+}
+
+/* True when two slots share bytes: the same slot, or overlapping device allocations. */
+static bool rt_plan_slots_alias(const RtSlot *a, const RtSlot *b) {
+    if (!a || !b) return false;
+    if (a == b) return true;
+    if (!a->is_cuda || !b->is_cuda || !a->dev_ptr || !b->dev_ptr) return false;
+    size_t na = a->nbytes ? a->nbytes : 1, nb = b->nbytes ? b->nbytes : 1;
+    return a->dev_ptr < b->dev_ptr + nb && b->dev_ptr < a->dev_ptr + na;
+}
+
+/* True when a PLAN_RUN input shares bytes with a resident tensor the plan's TBE backward updates
+ * in place. A graph reads each input from a snapshot copied before it runs, so an op after the
+ * update would see the old values; such a run executes eagerly, like the CPU backend. */
+static bool rt_plan_input_aliases_update(RtState *st, const RtCompiledPlan *pl,
+                                         RtSlot *const *in_slots, int ni) {
+    if (!pl->cg_mutates_ext) return false;
+    for (int i = 0; i < pl->n_ops; ++i) {
+        const RtPlanOp *op = &pl->ops[i];
+        if (op->kind != POP_TBE_BWD_ADAGRAD) continue;
+        for (int r = 0; r < 2; ++r) {
+            const RtSlot *m = op->refs[r].kind == REF_HANDLE ? rt_lookup_handle(st, op->refs[r].handle) : NULL;
+            for (int k = 0; m && k < ni; ++k)
+                if (rt_plan_slots_alias(in_slots[k], m)) return true;
+        }
+    }
+    return false;
 }
 
 /* Formats the PLAN_INFO payload for the diagnostic RPC. */
@@ -1652,6 +1711,7 @@ static bool rt_plan_create_buf(RtState *st, const char *raw, size_t raw_len,
         const char *en = getenv("ALIEN_ML_PLAN_CGRAPH");
         pl->cgraph_enable = (en && en[0] == '1' && en[1] == '\0');
     }
+    pl->cg_mutates_ext = rt_plan_mutates_ext(pl);
     st->plans[slot_id] = pl;
     *out_plan_id = pl->id;
     return true;
@@ -2788,10 +2848,27 @@ static void handle_plan_run(RtState *st, int fd, uint64_t req_id, char **toks, i
      * capture path also frees and allocates. The plan then runs eagerly and is
      * recorded into the caller's graph, like BATCH_RUN.
      * ------------------------------------------------------------------ */
+    /* An input sharing bytes with a resident tensor the plan updates in place would be read from
+     * its pre-update snapshot by a graph: run eagerly, and drop a live graph so this run cannot
+     * regrow or dirty the plan scratch it replays against. */
+    bool cg_alias = st->is_cuda && st->cu.loaded && !st->cu.is_capturing && pl->cgraph_enable &&
+                    rt_plan_input_aliases_update(st, pl, in_slots, (int)ni);
+    if (cg_alias) rt_plan_cg_destroy(st, pl);
     if (st->is_cuda && st->cu.loaded && !st->cu.is_capturing && pl->cgraph_enable && !pl->cg_disabled &&
-        rt_plan_cg_sig_match(pl, in_slots, (int)ni) &&
+        !cg_alias && rt_plan_cg_sig_match(pl, in_slots, (int)ni) &&
         rt_plan_ref_handles_live(st, pl)) {
         int n_alloced = 0;
+        bool launched = false;
+        /* Reserve every output slot before any copy or launch: a full slot table then fails the
+         * run cleanly, with nothing executed, no table updated and the graph kept. */
+        for (int j = 0; j < pl->cg_n_out; ++j) {
+            if (rt_alloc_slot(st, pl->cg_out_dtype[j], pl->cg_out_numel[j], &out_hs[j], errbuf, sizeof(errbuf)) < 0) {
+                for (int k = 0; k < n_alloced; ++k) rt_free_slot_idx(st, rt_handle_slot(out_hs[k]));
+                send_err(fd, req_id, pl->n_ops, "ERR_OOM", errbuf[0] ? errbuf : "plan output allocation failed");
+                return;
+            }
+            n_alloced = j + 1;
+        }
         for (int i = 0; i < pl->cg_n_in; ++i) {
             RtSlot *in_s = in_slots[i];
             if (pl->cg_in_nbytes[i] > 0 &&
@@ -2800,14 +2877,12 @@ static void handle_plan_run(RtState *st, int fd, uint64_t req_id, char **toks, i
                 goto cg_replay_fail;
             }
         }
+        /* From here a failure may follow a (partial) graph run that already updated tables. */
+        launched = true;
         if (st->cu.cuGraphLaunch(pl->cg_exec, st->cu.stream) != CUDA_SUCCESS) goto cg_replay_fail;
         for (int j = 0; j < pl->cg_n_out; ++j) {
-            int oslot = rt_alloc_slot(st, pl->cg_out_dtype[j], pl->cg_out_numel[j],
-                                      &out_hs[j], errbuf, sizeof(errbuf));
-            if (oslot < 0) { strcpy(errcode, "ERR_OOM"); goto cg_replay_fail; }
-            n_alloced = j + 1;
             if (pl->cg_out_nbytes[j] > 0 &&
-                st->cu.cuMemcpyDtoDAsync_v2(st->slots[oslot].dev_ptr, pl->cg_out_bufs[j].dev_ptr,
+                st->cu.cuMemcpyDtoDAsync_v2(st->slots[rt_handle_slot(out_hs[j])].dev_ptr, pl->cg_out_bufs[j].dev_ptr,
                                             pl->cg_out_nbytes[j], st->cu.stream) != CUDA_SUCCESS) {
                 strcpy(errcode, "ERR_CUDA"); goto cg_replay_fail;
             }
@@ -2836,7 +2911,15 @@ cg_replay_fail:
             if (out_hs[k]) rt_free_slot_idx(st, rt_handle_slot(out_hs[k]));
         rt_plan_cg_destroy(st, pl);
         pl->cg_disabled = true;
-        /* Fall through to eager/capture path. */
+        rt_plan_scratch_mark_dirty(pl);
+        if (launched && (pl->cg_mutates_ext || st->poisoned)) {
+            /* The graph may have updated caller tensors: an eager rerun would apply them twice. */
+            st->poisoned = true;
+            send_err(fd, req_id, pl->n_ops, "ERR_SESSION_POISONED",
+                     "CUDA Graph replay of an in-place plan failed after launch");
+            return;
+        }
+        /* Nothing ran (or the graph only writes plan buffers): fall through to the eager path. */
     }
 
     /* ------------------------------------------------------------------
@@ -2847,7 +2930,7 @@ cg_replay_fail:
     bool mutated_ext = false;
     int failed_at = 0, n_written = 0;
     bool do_capture = (st->is_cuda && st->cu.loaded && !st->cu.is_capturing && pl->cgraph_enable &&
-                       !pl->cg_disabled && rt_cgraph_plan_supported(st) && pl->n_ops <= RT_MAX_POOL);
+                       !pl->cg_disabled && !cg_alias && rt_cgraph_plan_supported(st) && pl->n_ops <= RT_MAX_POOL);
     bool capture_active = false;
     static RtPlanCaptureScratch *plan_capture_scratch;
     /* Set once this run begins its own capture; the warm-up has then already run every op. */
@@ -3160,17 +3243,33 @@ plan_exec:
         }
         pl->cg_captured = true;
         pl->cg_captures++;
+        /* Reserve every output slot before the first launch: a full slot table then fails the
+         * run cleanly (the recorded graph never ran and is kept for the next run). */
+        int n_alloced = 0;
+        for (int j = 0; j < pl->cg_n_out; ++j) {
+            if (rt_alloc_slot(st, pl->cg_out_dtype[j], pl->cg_out_numel[j], &out_hs[j], errbuf, sizeof(errbuf)) < 0) {
+                for (int k = 0; k < n_alloced; ++k) rt_free_slot_idx(st, rt_handle_slot(out_hs[k]));
+                failed_at = pl->n_ops; strcpy(errcode, "ERR_OOM");
+                goto plan_failed;
+            }
+            n_alloced++;
+        }
+        /* From the launch on the graph may have updated caller tensors in place, so a failure
+         * poisons the session instead of returning a retryable error (never rerun eagerly). */
+        mutated_ext = mutated_ext || pl->cg_mutates_ext;
         /* On real CUDA cuStreamBeginCapture only records; the kernels never ran.
          * Launch the freshly instantiated graph once so cg_out_bufs contain the
          * actual first-run outputs before we D2D copy them to the caller. */
         if (st->cu.cuGraphLaunch(pl->cg_exec, st->cu.stream) != CUDA_SUCCESS) {
+            (void)rt_cuda_sync(st);
+            for (int k = 0; k < n_alloced; ++k) rt_free_slot_idx(st, rt_handle_slot(out_hs[k]));
             failed_at = pl->n_ops; strcpy(errcode, "ERR_CUDA");
             strcpy(errbuf, "first cuGraphLaunch after capture failed");
             rt_plan_cg_destroy(st, pl); pl->cg_disabled = true;
+            rt_plan_scratch_mark_dirty(pl);
             goto plan_failed;
         }
-        /* Allocate fresh output slots and D2D copy cg_out_bufs -> fresh. */
-        int n_alloced = 0;
+        /* D2D copy cg_out_bufs -> the reserved output slots. */
         for (int j = 0; j < pl->cg_n_out; ++j) {
             /* Duplicate out_regs share a source buffer, so compute each fresh slot
              * from the authoritative dev_ptr/nbytes (the duplicate entries were
@@ -3181,23 +3280,14 @@ plan_exec:
                     if (pl->out_regs[s] == pl->out_regs[j]) { src = s; break; }
                 }
             }
-            int oslot = rt_alloc_slot(st, pl->cg_out_dtype[j], pl->cg_out_numel[j],
-                                      &out_hs[j], errbuf, sizeof(errbuf));
-            if (oslot < 0) {
-                /* MEDIUM-4 fix: sync before pooling fresh buffers back after an error. */
-                (void)rt_cuda_sync(st);
-                for (int k = 0; k < n_alloced; ++k) rt_free_slot_idx(st, rt_handle_slot(out_hs[k]));
-                failed_at = pl->n_ops; strcpy(errcode, "ERR_OOM");
-                goto plan_failed;
-            }
-            n_alloced++;
             if (pl->cg_out_nbytes[j] > 0 &&
-                st->cu.cuMemcpyDtoDAsync_v2(st->slots[oslot].dev_ptr, pl->cg_out_bufs[src].dev_ptr,
+                st->cu.cuMemcpyDtoDAsync_v2(st->slots[rt_handle_slot(out_hs[j])].dev_ptr, pl->cg_out_bufs[src].dev_ptr,
                                             pl->cg_out_nbytes[j], st->cu.stream) != CUDA_SUCCESS) {
                 (void)rt_cuda_sync(st);
                 for (int k = 0; k < n_alloced; ++k) rt_free_slot_idx(st, rt_handle_slot(out_hs[k]));
                 failed_at = pl->n_ops; strcpy(errcode, "ERR_CUDA");
                 strcpy(errbuf, "plan output copy after the first CUDA Graph launch failed");
+                rt_plan_scratch_mark_dirty(pl);
                 goto plan_failed;
             }
         }
@@ -3205,6 +3295,7 @@ plan_exec:
             for (int k = 0; k < n_alloced; ++k) rt_free_slot_idx(st, rt_handle_slot(out_hs[k]));
             failed_at = pl->n_ops; strcpy(errcode, "ERR_CUDA");
             strcpy(errbuf, "CUDA plan sync after the first CUDA Graph launch failed");
+            rt_plan_scratch_mark_dirty(pl);
             goto plan_failed;
         }
         if (nd) {

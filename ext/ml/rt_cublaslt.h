@@ -141,10 +141,17 @@ static void rt_lt_free_bufs(RtState *st, RtLtStreamBufs *bufs) {
     bufs->scratch = NULL;
 }
 
-/* True while any CUDA Graph exec exists, since a replay may use any stream's Lt buffers. */
+/* rt_plan.h: true while a compiled plan holds an instantiated PLAN_RUN CUDA Graph exec. */
+static bool rt_plan_graph_live(const RtCompiledPlan *pl);
+
+/* True while any CUDA Graph exec exists, a CGRAPH_BEGIN / CGRAPH_END graph or a plan's captured
+ * PLAN_RUN graph, since a replay may use any stream's Lt buffers. */
 static bool rt_lt_graphs_live(const RtState *st) {
     for (int i = 1; i < RT_MAX_CGRAPHS; ++i) {
         if (st->cgraphs[i].in_use) return true;
+    }
+    for (int i = 0; i < RT_MAX_PLANS; ++i) {
+        if (st->plans[i] && rt_plan_graph_live(st->plans[i])) return true;
     }
     return false;
 }
@@ -323,9 +330,8 @@ static bool rt_lt_prepare_transpose(RtState *st, RtLtStreamBufs *bufs, size_t ne
     scratch->previous = bufs->scratch;
     bufs->scratch = scratch;
     st->cuda_allocs++;
-    for (int i = 1; i < RT_MAX_CGRAPHS; ++i) {
-        if (st->cgraphs[i].in_use) return true;
-    }
+    /* Older generations stay while any graph (CGRAPH or plan) may replay against them. */
+    if (rt_lt_graphs_live(st)) return true;
     rt_lt_free_scratch(st, scratch->previous);
     scratch->previous = NULL;
     return true;
