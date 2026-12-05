@@ -157,7 +157,7 @@
   ;; 1 trailing text, 2 overflow, 3 exactly 2^63, -1 no digits).
   (struct IntScan (rc i64) (val Int64))
 
-  ;; Parses the integer prefix of s like sqlite3Atoi64.
+  ;; Parses the integer prefix of s like sqlite3Atoi64 (runs past 19 significant digits overflow without BigInt parsing).
   (def- text-to-int ((s str)) -> IntScan
     (let* ((n (len s))
            (i0 (skip-sp s 0 n))
@@ -166,8 +166,9 @@
            (iz (skip-zeros s i1 n))
            (ie (skip-digits s iz n))
            (nd (fx- ie iz))
-           (u (if (fx> nd 0) (int (sub s iz ie)) 0))
-           (big (> u 9223372036854775807))
+           (ovf (fx> nd 19))
+           (u (if (and (fx> nd 0) (not ovf)) (int (sub s iz ie)) 0))
+           (big (or ovf (> u 9223372036854775807)))
            (v (cond
                 (big (if neg -9223372036854775808 9223372036854775807))
                 (neg (- u))
@@ -178,11 +179,12 @@
                    (trail 1)
                    (t 0)))
            (rc (cond
+                 (ovf 2)
                  ((< u 9223372036854775807) base)
                  ((= u 9223372036854775808) (if neg base 3))
                  ((= u 9223372036854775807) base)
                  (t 2))))
-      (make-intscan rc (make-int64 (if (and (= u 9223372036854775808) neg) -9223372036854775808 v)))))
+      (make-intscan rc (make-int64 (if (and (not ovf) (= u 9223372036854775808) neg) -9223372036854775808 v)))))
 
   ;; Numeric reading of text used by arithmetic (computeNumericType): an integer or a real value.
   (def- text-numeric ((s str)) -> SqlValue
@@ -477,12 +479,13 @@
     (fx>= (string-find (string-downcase s) needle 0) 0))
 
   ;; Column affinity of a declared type name (SQLite section 3.1 rules): 1 blob, 2 text, 3 numeric, 4 integer,
-  ;; 5 real (0 means no affinity).
-  (def- decl-affinity ((decl str)) -> i64
+  ;; 5 real; omitted types (hastype nil) take blob affinity, while an explicit empty type ("") takes numeric.
+  (def- decl-affinity ((decl str) (hastype bool)) -> i64
     (cond
+      ((not hastype) 1)
       ((has-ci decl "int") 4)
       ((or (has-ci decl "char") (has-ci decl "clob") (has-ci decl "text")) 2)
-      ((or (has-ci decl "blob") (fx= (len decl) 0)) 1)
+      ((has-ci decl "blob") 1)
       ((or (has-ci decl "real") (has-ci decl "floa") (has-ci decl "doub")) 5)
       (t 3)))
 
@@ -862,8 +865,8 @@
   (data Expr
     (ELit (v SqlValue))
     (EParam (n i64))
-    (ECol (tbl str) (col str))
-    (EStar (tbl str))
+    (ECol (qual bool) (tbl str) (col str))
+    (EStar (qual bool) (tbl str))
     (EUn (op i64) (x Expr))
     (EBin (op i64) (a Expr) (b Expr))
     (EIsNull (x Expr) (neg bool))
@@ -881,11 +884,11 @@
   ;; Common table expression: name, optional column names and its query.
   (data Cte (Cte (name str) (cols (list str)) (q Query)))
 
-  ;; FROM clause item: table (name, alias), subquery (query, alias) or join (kind 1 inner, 2 left, 3 cross;
-  ;; ON condition, USING columns, NATURAL flag).
+  ;; FROM clause item: table (name, optional alias), subquery (query, optional alias) or join (kind 1 inner,
+  ;; 2 left, 3 cross; ON condition, USING columns, NATURAL flag).
   (data FromItem
-    (FTable (name str) (alias str))
-    (FSub (q Query) (alias str))
+    (FTable (name str) (aliased bool) (alias str))
+    (FSub (q Query) (aliased bool) (alias str))
     (FJoin (kind i64) (left FromItem) (right FromItem) (on (list Expr)) (using (list str)) (natural bool)))
 
   ;; Result column: expression, alias ("" when none) and source text used as the default column name.
@@ -903,8 +906,8 @@
   (data Query (Query (ctes (list Cte)) (cores (list Core)) (ops (list i64)) (order (list OrderTerm))
                      (limit (list Expr)) (offset (list Expr))))
 
-  ;; Column definition: name, declared type, PRIMARY KEY (with DESC flag), NOT NULL, UNIQUE, DEFAULT.
-  (data ColDef (ColDef (name str) (decl str) (pk bool) (pkdesc bool) (notnull bool) (unique bool) (dflt (list Expr))))
+  ;; Column definition: name, declared type (with presence flag), PRIMARY KEY (with DESC flag), NOT NULL, UNIQUE, DEFAULT.
+  (data ColDef (ColDef (name str) (decl str) (hastype bool) (pk bool) (pkdesc bool) (notnull bool) (unique bool) (dflt (list Expr))))
 
   ;; Table constraint: kind 1 PRIMARY KEY or 2 UNIQUE over named columns.
   (data TblCons (TblCons (kind i64) (cols (list str))))
@@ -913,8 +916,8 @@
   (data Stmt
     (SSelect (q Query))
     (SInsert (tbl str) (cols (list str)) (rows (list (list Expr))) (src (list Query)) (defaults bool))
-    (SUpdate (tbl str) (sets (list str)) (vals (list Expr)) (where (list Expr)))
-    (SDelete (tbl str) (where (list Expr)))
+    (SUpdate (tbl str) (aliased bool) (alias str) (sets (list str)) (vals (list Expr)) (where (list Expr)))
+    (SDelete (tbl str) (aliased bool) (alias str) (where (list Expr)))
     (SCreate (tbl str) (ifne bool) (cols (list ColDef)) (cons (list TblCons)) (as (list Query)))
     (SDrop (tbl str) (ife bool))
     (SCreateIndex (name str) (tbl str) (cols (list str)) (unique bool) (ifne bool))
@@ -976,16 +979,23 @@
   (def- span-text ((p Ps) (i i64) (j i64)) -> str
     (if (fx<= j i) "" (sub (ps-src p) (tok-pos (tk p i)) (tok-end (tk p (fx- j 1))))))
 
-  ;; Literal value of a numeric token (integers past the 64-bit range become reals), negated when neg.
+  ;; Literal value of a numeric token (integers past the 64-bit range become reals without quadratic BigInt
+  ;; parsing), negated when neg.
   (def- num-lit ((t0 Tok) (neg bool)) -> SqlValue
     (let ((s (tok-text t0)))
       (if (fx= (tok-kind t0) 4)
         (let ((r (f64 (fix-num-text s)))) (SqlReal (if neg (f64* r -1.0) r)))
-        (let ((u (int s)))
-          (cond
-            ((and neg (<= u 9223372036854775808)) (SqlInt (make-int64 (- u))))
-            ((and (not neg) (<= u 9223372036854775807)) (SqlInt (make-int64 u)))
-            (t (let ((r (f64 s))) (SqlReal (if neg (f64* r -1.0) r)))))))))
+        (let* ((n (len s))
+               (iz (skip-zeros s 0 n))
+               (nd (fx- n iz)))
+          (if (fx> nd 19)
+            (let ((r (if (fx> nd 320) (f64-inf) (f64 (sub s iz n)))))
+              (SqlReal (if neg (f64* r -1.0) r)))
+            (let ((u (if (fx> nd 0) (int (sub s iz n)) 0)))
+              (cond
+                ((and neg (<= u 9223372036854775808)) (SqlInt (make-int64 (- u))))
+                ((and (not neg) (<= u 9223372036854775807)) (SqlInt (make-int64 u)))
+                (t (let ((r (f64 (sub s iz n)))) (SqlReal (if neg (f64* r -1.0) r)))))))))))
 
   ;; Raises when expression nesting passes the configured depth.
   (def- check-depth ((p Ps) (d i64)) -> bool
@@ -1055,9 +1065,9 @@
            (bind (b j) (p-cmp p (fx+ k 2) d) (p-eq-tail p (EBin (if neg 23 24) a b) j (deeper p d)))
            (bind (b j) (p-cmp p k d)
              (p-eq-tail p (if (null-lit-p b) (EIsNull a neg) (EBin (if neg 16 15) a b)) j (deeper p d))))))
-      ((is p i "isnull") (p-eq-tail p (EIsNull a nil) (fx+ i 1) (deeper p d)))
-      ((is p i "notnull") (p-eq-tail p (EIsNull a t) (fx+ i 1) (deeper p d)))
-      ((and (is p i "not") (is p (fx+ i 1) "null")) (p-eq-tail p (EIsNull a t) (fx+ i 2) (deeper p d)))
+      ((is p i "isnull") (p-post-isnull p (EIsNull a nil) (fx+ i 1) (deeper p d)))
+      ((is p i "notnull") (p-post-isnull p (EIsNull a t) (fx+ i 1) (deeper p d)))
+      ((and (is p i "not") (is p (fx+ i 1) "null")) (p-post-isnull p (EIsNull a t) (fx+ i 2) (deeper p d)))
       ((is p i "in") (bind (e j) (p-in p a (fx+ i 1) nil d) (p-eq-tail p e j (deeper p d))))
       ((and (is p i "not") (is p (fx+ i 1) "in")) (bind (e j) (p-in p a (fx+ i 2) t d) (p-eq-tail p e j (deeper p d))))
       ((is p i "like") (bind (e j) (p-like p a (fx+ i 1) nil d) (p-eq-tail p e j (deeper p d))))
@@ -1066,6 +1076,16 @@
       ((and (is p i "not") (is p (fx+ i 1) "between"))
        (bind (e j) (p-between p a (fx+ i 2) t d) (p-eq-tail p e j (deeper p d))))
       (t (values a i))))
+
+  ;; Continues after postfix ISNULL/NOTNULL/NOT NULL: SQLite's grammar lets the reduced expression start higher-
+  ;; precedence binary chains (such as `1 NOT NULL + 1`) as well as equality-level chains.
+  (def- p-post-isnull ((p Ps) (a Expr) (i i64) (d i64)) -> (values Expr i64)
+    (bind (e1 i1) (p-cat-tail p a i d)
+      (bind (e2 i2) (p-mul-tail p e1 i1 d)
+        (bind (e3 i3) (p-add-tail p e2 i2 d)
+          (bind (e4 i4) (p-bit-tail p e3 i3 d)
+            (bind (e5 i5) (p-cmp-tail p e4 i4 d)
+              (p-eq-tail p e5 i5 d)))))))
 
   ;; True for the literal NULL (x IS NULL is the IS NULL test; x IS NULL + 1 compares with the sum).
   (def- null-lit-p ((e Expr)) -> bool
@@ -1169,17 +1189,45 @@
         (p-cat-tail p (EBin 6 a b) j (deeper p d)))
       (values a i)))
 
-  ;; Unary - + ~ (a minus directly before a number literal folds into the literal, as in SQLite).
+  ;; Unary - + ~ (a minus before a number literal, even through parentheses, folds into the literal as in SQLite).
   (def- p-unary ((p Ps) (i i64) (d i64)) -> (values Expr i64)
     (let ((op (cond ((is p i "-") 1) ((is p i "+") 2) ((is p i "~") 4) (t 0))))
       (cond
         ((fx= op 0) (p-postfix p i d))
         ((and (fx= op 1) (or (fx= (tok-kind (tk p (fx+ i 1))) 3) (fx= (tok-kind (tk p (fx+ i 1))) 4)))
          (p-postfix-lit p (fx+ i 1) d))
+        ((and (fx= op 1) (is p (fx+ i 1) "("))
+         (bind (lit-i end-i) (paren-int-span p (fx+ i 1) d 0)
+           (if (fx>= lit-i 0)
+             (p-collate p (ELit (num-lit (tk p lit-i) t)) end-i)
+             (progn
+               (check-depth p d)
+               (bind (a j) (p-unary p (fx+ i 1) (fx+ d 1))
+                 (values (EUn op a) j))))))
         (t (progn
              (check-depth p d)
              (bind (a j) (p-unary p (fx+ i 1) (fx+ d 1))
                (values (EUn op a) j)))))))
+
+  ;; Index of an integer literal wrapped only in matching parentheses starting at i, and the index past the final
+  ;; ")", or (-1, -1) if the parenthesized expression holds anything else; checks expression depth.
+  (def- paren-int-span ((p Ps) (i i64) (d i64) (np i64)) -> (values i64 i64)
+    (cond
+      ((is p i "(")
+       (progn
+         (check-depth p (fx+ d np))
+         (paren-int-span p (fx+ i 1) d (fx+ np 1))))
+      ((and (fx> np 0) (fx= (tok-kind (tk p i)) 3))
+       (let ((after (skip-close-parens p (fx+ i 1) np)))
+         (if (fx>= after 0) (values i after) (values -1 -1))))
+      (t (values -1 -1))))
+
+  ;; Index past n consecutive ")" tokens starting at i, or -1 if fewer are present.
+  (def- skip-close-parens ((p Ps) (i i64) (n i64)) -> i64
+    (cond
+      ((fx<= n 0) i)
+      ((is p i ")") (skip-close-parens p (fx+ i 1) (fx- n 1)))
+      (t -1)))
 
   ;; Negative number literal at i, with optional COLLATE.
   (def- p-postfix-lit ((p Ps) (i i64) (d i64)) -> (values Expr i64)
@@ -1218,8 +1266,9 @@
                (values e (expect p j ")"))))))
         ((is p i "cast")
          (bind (e j) (p-expr p (expect p (fx+ i 1) "(") (fx+ d 1))
-           (bind (tn k2) (p-typename p (expect p j "as") "")
-             (values (ECast e tn) (expect p (if (equal tn "") (perr p k2) k2) ")")))))
+           (let ((i1 (expect p j "as")))
+             (bind (tn k2 seen) (p-typename p i1 "" nil nil)
+               (values (ECast e tn) (expect p (if (not seen) (perr p k2) k2) ")"))))))
         ((is p i "case") (p-case p (fx+ i 1) (fx+ d 1)))
         ((is p i "exists")
          (bind (q j) (p-query p (expect p (fx+ i 1) "(") (fx+ d 1))
@@ -1229,10 +1278,10 @@
          (p-call p (string-downcase (tok-text t0)) (fx+ i 2) (fx+ d 1)))
         ((ident-p p i)
          (cond
-           ((and (is p (fx+ i 1) ".") (is p (fx+ i 2) "*")) (values (EStar (ident-at p i)) (fx+ i 3)))
-           ((is p (fx+ i 1) ".") (values (ECol (ident-at p i) (ident-at p (fx+ i 2))) (fx+ i 3)))
-           (t (values (ECol "" (ident-at p i)) (fx+ i 1)))))
-        ((is p i "*") (values (EStar "") (fx+ i 1)))
+           ((and (is p (fx+ i 1) ".") (is p (fx+ i 2) "*")) (values (EStar t (ident-at p i)) (fx+ i 3)))
+           ((is p (fx+ i 1) ".") (values (ECol t (ident-at p i) (ident-at p (fx+ i 2))) (fx+ i 3)))
+           (t (values (ECol nil "" (ident-at p i)) (fx+ i 1)))))
+        ((is p i "*") (values (EStar nil "") (fx+ i 1)))
         (t (values (ELit (sql-int (perr p i))) i)))))
 
   ;; Function call arguments after "name(": *, DISTINCT, or an expression list.
@@ -1265,18 +1314,24 @@
          (values (ECase base (reverse ws) (reverse ts) (list e)) (expect p j "end"))))
       (t (values (ECase base (reverse ws) (reverse ts) nil) (expect p i "end")))))
 
-  ;; Type name: one or more words with an optional "(n)" or "(n, m)" suffix; returns its source text.
-  (def- p-typename ((p Ps) (i i64) (acc str)) -> (values str i64)
+  ;; Type name: one or more words (unquoted, identifier-quoted or single-quoted) with an optional "(n)" or "(n, m)"
+  ;; suffix; returns (text, next index, whether a type token was seen). When the first word is quoted, SQLite's
+  ;; sqlite3Dequote stops at its closing quote so trailing words and "(n)" are consumed but ignored.
+  (def- p-typename ((p Ps) (i i64) (acc str) (seen bool) (firstq bool)) -> (values str i64 bool)
     (let ((t0 (tk p i)))
       (cond
-        ((and (fx= (tok-kind t0) 1) (not (is p i "primary")) (not (is p i "not")) (not (is p i "null"))
-              (not (is p i "unique")) (not (is p i "default")) (not (is p i "constraint")) (not (is p i "check"))
-              (not (is p i "references")) (not (is p i "collate")) (not (is p i "as")))
-         (p-typename p (fx+ i 1) (if (equal acc "") (ident-raw p i) (cat acc " " (ident-raw p i)))))
-        ((and (is p i "(") (not (equal acc "")))
+        ((or (fx= (tok-kind t0) 2)
+             (fx= (tok-kind t0) 5)
+             (and (fx= (tok-kind t0) 1) (not (is p i "primary")) (not (is p i "not")) (not (is p i "null"))
+                  (not (is p i "unique")) (not (is p i "default")) (not (is p i "constraint")) (not (is p i "check"))
+                  (not (is p i "references")) (not (is p i "collate")) (not (is p i "as"))))
+         (let* ((q (or (fx= (tok-kind t0) 2) (fx= (tok-kind t0) 5)))
+                (w (if q (tok-text t0) (ident-raw p i))))
+           (p-typename p (fx+ i 1) (cond ((not seen) w) (firstq acc) (t (cat acc " " w))) t (if seen firstq q))))
+        ((and (is p i "(") seen)
          (let ((j (p-type-args p (fx+ i 1))))
-           (values (cat acc (span-text p i j)) j)))
-        (t (values acc i)))))
+           (values (if firstq acc (cat acc (span-text p i j))) j t)))
+        (t (values acc i seen)))))
 
   ;; Index after a "(n)" or "(n, m)" type suffix whose "(" precedes i.
   (def- p-type-args ((p Ps) (i i64)) -> i64
@@ -1291,7 +1346,9 @@
   (def- p-query ((p Ps) (i i64) (d i64)) -> (values Query i64)
     (progn
       (check-depth p d)
-      (bind (ctes i1) (if (is p i "with") (p-ctes p (fx+ i 1) d nil) (values nil i))
+      (bind (ctes i1) (if (is p i "with")
+                        (p-ctes p (if (is p (fx+ i 1) "recursive") (perr p (fx+ i 1)) (fx+ i 1)) d nil)
+                        (values nil i))
         (bind (core i2) (p-core p i1 d)
           (bind (cores ops i3) (p-compound p i2 d (list core) nil)
             (bind (order i4) (if (and (is p i3 "order") (is p (fx+ i3 1) "by"))
@@ -1325,10 +1382,9 @@
 
   ;; WITH name [(cols)] AS (query), ...
   (def- p-ctes ((p Ps) (i i64) (d i64) (acc (list Cte))) -> (values (list Cte) i64)
-    (let* ((i0 (if (is p i "recursive") (perr p i) i))
-           (name (ident-at p i0))
+    (let* ((name (ident-at p i))
            (_dup (if (cte-named-p acc name) (fail (cat "duplicate WITH table name: " name)) nil)))
-      (bind (cols i1) (if (is p (fx+ i0 1) "(") (p-names-raw p (fx+ i0 2) nil) (values nil (fx+ i0 1)))
+      (bind (cols i1) (if (is p (fx+ i 1) "(") (p-names-raw p (fx+ i 2) nil) (values nil (fx+ i 1)))
         (bind (q i2) (p-query p (expect p (expect p i1 "as") "(") (fx+ d 1))
           (let ((i3 (expect p i2 ")"))
                 (c (Cte name cols q)))
@@ -1413,7 +1469,7 @@
              (alias-p (or has-as (ident-p p j1)))
              (alias (if alias-p (ident-raw p j1) ""))
              (j2 (cond
-                   ((and alias-p (match e ((EStar _t) t) (_ nil))) (perr p j))
+                   ((and alias-p (match e ((EStar _q _t) t) (_ nil))) (perr p j))
                    (alias-p (if (ident-p p j1) (fx+ j1 1) (perr p j1)))
                    (t j1)))
              (rc (ResCol e alias (span-text p i j) alias-p)))
@@ -1432,7 +1488,7 @@
     (let* ((nat (is p i "natural"))
            (i0 (if nat (fx+ i 1) i))
            (kind (cond
-                   ((is p i0 ",") 3)
+                   ((and (not nat) (is p i0 ",")) 3)
                    ((and (is p i0 "left") (is p (fx+ i0 1) "outer") (is p (fx+ i0 2) "join")) 2)
                    ((and (is p i0 "left") (is p (fx+ i0 1) "join")) 2)
                    ((and (is p i0 "inner") (is p (fx+ i0 1) "join")) 1)
@@ -1464,18 +1520,18 @@
   (def- p-from-item ((p Ps) (i i64) (d i64)) -> (values FromItem i64)
     (if (is p i "(")
       (bind (q j) (p-query p (fx+ i 1) (fx+ d 1))
-        (bind (alias k) (p-alias p (expect p j ")"))
-          (values (FSub q alias) k)))
+        (bind (aliased alias k) (p-alias p (expect p j ")"))
+          (values (FSub q aliased alias) k)))
       (let ((name (ident-at p i)))
-        (bind (alias k) (p-alias p (fx+ i 1))
-          (values (FTable name alias) k)))))
+        (bind (aliased alias k) (p-alias p (fx+ i 1))
+          (values (FTable name aliased alias) k)))))
 
-  ;; Optional [AS] alias ("" when absent).
-  (def- p-alias ((p Ps) (i i64)) -> (values str i64)
+  ;; Optional [AS] alias: (present, lowercased alias, next token index).
+  (def- p-alias ((p Ps) (i i64)) -> (values bool str i64)
     (cond
-      ((is p i "as") (values (ident-at p (fx+ i 1)) (fx+ i 2)))
-      ((ident-p p i) (values (ident-at p i) (fx+ i 1)))
-      (t (values "" i))))
+      ((is p i "as") (values t (ident-at p (fx+ i 1)) (fx+ i 2)))
+      ((ident-p p i) (values t (ident-at p i) (fx+ i 1)))
+      (t (values nil "" i))))
 
   ;; One statement starting at token i.
   (def- p-stmt ((p Ps) (i i64)) -> (values Stmt i64)
@@ -1511,7 +1567,8 @@
     (let ((tbl (ident-at p i)))
       (bind (cols i1) (if (is p (fx+ i 1) "(") (p-names p (fx+ i 2) nil) (values nil (fx+ i 1)))
         (cond
-          ((and (is p i1 "default") (is p (fx+ i1 1) "values")) (values (SInsert tbl cols nil nil t) (fx+ i1 2)))
+          ((and (is p i1 "default") (is p (fx+ i1 1) "values"))
+           (values (SInsert tbl cols nil nil t) (fx+ i1 2)))
           ((is p i1 "values")
            (bind (rows j) (p-rows p (fx+ i1 1) 1 nil)
              (values (SInsert tbl cols rows nil nil) j)))
@@ -1520,12 +1577,19 @@
              (values (SInsert tbl cols nil (list q) nil) j)))
           (t (values (SBegin) (perr p i1)))))))
 
-  ;; UPDATE t SET c = e, ... [WHERE e].
+  ;; Optional AS alias required by UPDATE and DELETE (bare aliases without AS are rejected, as in SQLite).
+  (def- p-as-alias ((p Ps) (i i64)) -> (values bool str i64)
+    (if (is p i "as")
+      (values t (ident-at p (fx+ i 1)) (fx+ i 2))
+      (values nil "" i)))
+
+  ;; UPDATE t [AS alias] SET c = e, ... [WHERE e].
   (def- p-update ((p Ps) (i i64)) -> (values Stmt i64)
     (let ((tbl (ident-at p i)))
-      (bind (names vals j) (p-sets p (expect p (fx+ i 1) "set") nil nil)
-        (bind (wh k) (if (is p j "where") (p-opt-expr p (fx+ j 1) 1) (values nil j))
-          (values (SUpdate tbl names vals wh) k)))))
+      (bind (aliased alias i1) (p-as-alias p (fx+ i 1))
+        (bind (names vals j) (p-sets p (expect p i1 "set") nil nil)
+          (bind (wh k) (if (is p j "where") (p-opt-expr p (fx+ j 1) 1) (values nil j))
+            (values (SUpdate tbl aliased alias names vals wh) k))))))
 
   ;; SET assignments.
   (def- p-sets ((p Ps) (i i64) (ns (list str)) (vs (list Expr))) -> (values (list str) (list Expr) i64)
@@ -1535,11 +1599,12 @@
           (p-sets p (fx+ j 1) (cons name ns) (cons e vs))
           (values (reverse (cons name ns)) (reverse (cons e vs)) j)))))
 
-  ;; DELETE FROM t [WHERE e].
+  ;; DELETE FROM t [AS alias] [WHERE e].
   (def- p-delete ((p Ps) (i i64)) -> (values Stmt i64)
     (let ((tbl (ident-at p i)))
-      (bind (wh k) (if (is p (fx+ i 1) "where") (p-opt-expr p (fx+ i 2) 1) (values nil (fx+ i 1)))
-        (values (SDelete tbl wh) k))))
+      (bind (aliased alias i1) (p-as-alias p (fx+ i 1))
+        (bind (wh k) (if (is p i1 "where") (p-opt-expr p (fx+ i1 1) 1) (values nil i1))
+          (values (SDelete tbl aliased alias wh) k)))))
 
   ;; CREATE [UNIQUE] INDEX [IF NOT EXISTS] name ON t (cols).
   (def- p-create-index ((p Ps) (i i64) (uniq bool)) -> (values Stmt i64)
@@ -1584,8 +1649,8 @@
         (t (let ((name (ident-raw p i0)))
              (progn
                (ident-at p i0)
-               (bind (decl j) (p-typename p (fx+ i0 1) "")
-                 (bind (cd k) (p-colcons p j (ColDef name decl nil nil nil nil nil))
+               (bind (decl j seen) (p-typename p (fx+ i0 1) "" nil nil)
+                 (bind (cd k) (p-colcons p j (ColDef name decl seen nil nil nil nil nil))
                    (p-defs-next p k (cons cd cs) ks)))))))))
 
   ;; Continues after one definition: "," or the closing ")".
@@ -1597,20 +1662,20 @@
   ;; Column constraints: PRIMARY KEY [ASC|DESC] [AUTOINCREMENT], NOT NULL, NULL, UNIQUE, DEFAULT, COLLATE BINARY.
   (def- p-colcons ((p Ps) (i i64) (cd ColDef)) -> (values ColDef i64)
     (match cd
-      ((ColDef name decl pk pkdesc nn uq dflt)
+      ((ColDef name decl ht pk pkdesc nn uq dflt)
        (let ((i0 (constraint-name p i)))
          (cond
            ((and (is p i0 "primary") (is p (fx+ i0 1) "key"))
             (let* ((desc (is p (fx+ i0 2) "desc"))
                    (j (if (or desc (is p (fx+ i0 2) "asc")) (fx+ i0 3) (fx+ i0 2)))
                    (j2 (if (is p j "autoincrement") (fx+ j 1) j)))
-              (p-colcons p j2 (ColDef name decl t desc nn uq dflt))))
-           ((and (is p i0 "not") (is p (fx+ i0 1) "null")) (p-colcons p (fx+ i0 2) (ColDef name decl pk pkdesc t uq dflt)))
+              (p-colcons p j2 (ColDef name decl ht t desc nn uq dflt))))
+           ((and (is p i0 "not") (is p (fx+ i0 1) "null")) (p-colcons p (fx+ i0 2) (ColDef name decl ht pk pkdesc t uq dflt)))
            ((is p i0 "null") (p-colcons p (fx+ i0 1) cd))
-           ((is p i0 "unique") (p-colcons p (fx+ i0 1) (ColDef name decl pk pkdesc nn t dflt)))
+           ((is p i0 "unique") (p-colcons p (fx+ i0 1) (ColDef name decl ht pk pkdesc nn t dflt)))
            ((is p i0 "default")
             (bind (e j) (p-default p (fx+ i0 1))
-              (p-colcons p j (ColDef name decl pk pkdesc nn uq (list e)))))
+              (p-colcons p j (ColDef name decl ht pk pkdesc nn uq (list e)))))
            ((is p i0 "collate")
             (if (equal (ident-at p (fx+ i0 1)) "binary") (p-colcons p (fx+ i0 2) cd) (values cd (perr p (fx+ i0 1)))))
            ((or (is p i0 "check") (is p i0 "references"))
@@ -1979,11 +2044,13 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Bound expression: columns resolved to (depth, index) with their affinity, comparisons carrying the affinity
-  ;; applied to both operands, subqueries carrying their plans.
+  ;; applied to both operands, subqueries carrying their plans; BOuterAgg is a bind-time aggregate placeholder
+  ;; patched to BCol by its owning core before execution.
   (data BExpr
     (BConst (v SqlValue))
     (BParam (n i64))
     (BCol (depth i64) (idx i64) (aff i64))
+    (BOuterAgg (depth i64) (expr Expr) (spec AggSpec))
     (BUn (op i64) (x BExpr))
     (BArith (op i64) (a BExpr) (b BExpr))
     (BConcat (a BExpr) (b BExpr))
@@ -2001,7 +2068,7 @@
     (BExists (plan Plan))
     (BScalar (plan Plan))
     (BLike (x BExpr) (pat BExpr) (esc (list BExpr)) (neg bool))
-    (BCase (whens (list BExpr)) (thens (list BExpr)) (els (list BExpr)))
+    (BCase (base (list BExpr)) (whens (list BExpr)) (affs (list i64)) (thens (list BExpr)) (els (list BExpr)))
     (BCast (x BExpr) (aff i64))
     (BFunc (fid i64) (args (list BExpr))))
 
@@ -2018,6 +2085,10 @@
   ;; arguments and DISTINCT flag.
   (data AggSpec (AggSpec (fn i64) (args (list BExpr)) (distinct bool)))
 
+  ;; Aggregate reference escaping a bound expression or plan: outward depth, AST key, and bound specification
+  ;; rebased to the owning level.
+  (data AggRef (AggRef (depth i64) (expr Expr) (spec AggSpec)))
+
   ;; Bound SELECT core: source, row width, WHERE conjuncts, aggregation (GROUP BY keys, aggregate calls, HAVING),
   ;; output expressions (visible ones first, then hidden ORDER BY keys), DISTINCT, or VALUES rows.
   (data CorePlan (CorePlan (src Src) (width i64) (where (list BExpr)) (agg bool) (groupby (list BExpr))
@@ -2027,121 +2098,151 @@
   ;; Sort key: output position, descending flag, NULLs-first flag.
   (data SortKey (SortKey (idx i64) (desc bool) (nfirst bool)))
 
-  ;; Bound query: cores, compound operators, sort keys, LIMIT/OFFSET, column count, names, affinities, outer-column
-  ;; aggregates it holds (with the outward depth of their query) and its work weight (see plan-cost).
+  ;; Bound query: cores, compound operators, sort keys, LIMIT/OFFSET, column count, names, first-core affinities,
+  ;; last-core affinities (for scalar/IN subqueries), outer-column aggregates, escaping reference depths and work weight.
   (data Plan (Plan (cores (list CorePlan)) (ops (list i64)) (sort (list SortKey)) (limit (list BExpr))
-                   (offset (list BExpr)) (ncols i64) (names (list str)) (affs (list i64)) (oaggs (list (pair i64 Expr)))
-                   (weight i64)))
+                   (offset (list BExpr)) (ncols i64) (names (list str)) (affs (list i64)) (laffs (list i64))
+                   (oaggs (list AggRef)) (odepths (list i64)) (weight i64)))
 
-  ;; Name-resolution source: alias, column lookup names, display names, affinities, offset in the joined row and
-  ;; the USING columns hidden from unqualified lookup and *.
-  (data Source (Source (alias str) (cols (list str)) (names (list str)) (affs (list i64)) (base i64) (hidden (list str))))
+  ;; Name-resolution source: whether aliased (false only for unaliased subqueries), alias, column lookup names,
+  ;; display names, affinities, offset in the joined row and USING columns hidden from unqualified lookup and *.
+  (data Source (Source (aliased bool) (alias str) (cols (list str)) (names (list str)) (affs (list i64)) (base i64) (hidden (list str))))
 
   ;; Visible common table expression with the number of enclosing query levels where it was defined.
   (data CteDef (CteDef (name str) (plan Plan) (depth i64)))
 
-  ;; Binder context: catalog, scopes (current level first), CTEs, aggregate calls and whether they may be read,
-  ;; row width, aliases, GROUP BY keys, outer aggregate levels, output flag, and cm (0 computed, 1 EXISTS, 2 never).
-  (data Bctx (Bctx (sc Schema) (scopes (list (list Source))) (ctes (list CteDef)) (aggs (list Expr)) (aggok bool)
-                   (width i64) (aliases (list ResCol)) (gkeys (list Expr)) (levels (list AggLevel)) (opos bool)
-                   (cm i64)))
+  ;; Result-column alias scope paired with its binder context and precomputed expanded node weights.
+  (data AliasScope (AliasScope (rcs (list ResCol)) (cx Bctx) (weights (map str i64))))
 
-  ;; Aggregate context of an enclosing query level: its aggregate calls, row width and whether the subquery sits
-  ;; where that level's aggregates may be read (result columns, HAVING, ORDER BY).
-  (data AggLevel (AggLevel (aggs (list Expr)) (width i64) (ok bool)))
+  ;; Maximum bound-expression AST nodes allowed from column-alias expansion before failing closed.
+  (def- sql-max-alias-nodes () -> i64 8192)
+
+  ;; Binder context: catalog, scopes (current level first), CTEs, aggregate permission, row width, per-level
+  ;; alias scopes (parallel to scopes), outer aggregate levels, output flag, and cm (0 computed, 1 EXISTS, 2 never).
+  (data Bctx (Bctx (sc Schema) (scopes (list (list Source))) (ctes (list CteDef)) (aggok bool) (width i64)
+                   (alctxs (list (list AliasScope))) (levels (list AggLevel)) (opos bool) (cm i64)))
+
+  ;; Aggregate context of an enclosing query level: whether a subquery sits where that level's aggregates may be
+  ;; read (result columns, HAVING, ORDER BY).
+  (data AggLevel (AggLevel (ok bool)))
 
   ;; Context with a different aggregate permission.
   (def- cx-aggok ((cx Bctx) (ok bool)) -> Bctx
     (match cx
-      ((Bctx sc scopes ctes aggs _ok w al gk lv op cm) (Bctx sc scopes ctes aggs ok w al gk lv op cm))))
+      ((Bctx sc scopes ctes _ok w al lv op cm) (Bctx sc scopes ctes ok w al lv op cm))))
 
-  ;; Context with different alias fallbacks.
-  (def- cx-aliases ((cx Bctx) (al (list ResCol))) -> Bctx
+  ;; Context with the current scope level's result-column aliases cleared (prevents recursive alias expansion).
+  (def- cx-clear-alias ((cx Bctx)) -> Bctx
     (match cx
-      ((Bctx sc scopes ctes aggs ok w _al gk lv op cm) (Bctx sc scopes ctes aggs ok w al gk lv op cm))))
+      ((Bctx sc scopes ctes ok w al lv op cm)
+       (Bctx sc scopes ctes ok w (if (pairp al) (cons nil (cdr al)) nil) lv op cm))))
 
-  ;; Context for a nested query level: the given scopes, no aggregates and no aliases.
-  (def- cx-level ((cx Bctx) (scopes (list (list Source))) (ctes (list CteDef))) -> Bctx
+  ;; Context with result-column aliases attached to the current scope level (also visible to nested subqueries).
+  (def- cx-aliases ((cx Bctx) (rcs (list ResCol))) -> Bctx
     (match cx
-      ((Bctx sc _s _c _a _ok _w _al _gk lv _op cm) (Bctx sc scopes ctes nil nil 0 nil nil lv nil (if (fx= cm 2) 2 0)))))
+      ((Bctx sc scopes ctes ok w al lv op cm)
+       (let* ((acx (cx-clear-alias cx))
+              (ws (if (null rcs) (map) (build-alias-weights rcs scopes (cx-alctxs acx) (map))))
+              (a0 (if (null rcs) nil (list (AliasScope rcs acx ws)))))
+         (Bctx sc scopes ctes ok w (if (pairp al) (cons a0 (cdr al)) (list a0)) lv op cm)))))
+
+  ;; Context for a nested query level with explicit scopes, aligned alias scopes, no local aggregates.
+  (def- cx-level ((cx Bctx) (scopes (list (list Source))) (alctxs (list (list AliasScope))) (ctes (list CteDef))) -> Bctx
+    (match cx
+      ((Bctx sc _s _c _ok _w _al lv _op cm) (Bctx sc scopes ctes nil 0 alctxs lv nil (if (fx= cm 2) 2 0)))))
 
   ;; Context for a subquery used as an expression: it sees the current level as its first enclosing level.
   (def- cx-sub ((cx Bctx)) -> Bctx
     (match cx
-      ((Bctx sc scopes ctes aggs _ok w _al _gk lv op cm)
-       (Bctx sc scopes ctes nil nil 0 nil nil (cons (AggLevel aggs w op) lv) nil (if (fx= cm 2) 2 0)))))
+      ((Bctx sc scopes ctes _ok _w al lv op cm)
+       (Bctx sc scopes ctes nil 0 al (cons (AggLevel op) lv) nil (if (fx= cm 2) 2 0)))))
 
   ;; Context for an EXISTS subquery, whose result columns are never computed (SQLite does not code them).
   (def- cx-exists-sub ((cx Bctx)) -> Bctx
     (match (cx-sub cx)
-      ((Bctx sc scopes ctes aggs ok w al gk lv op cm) (Bctx sc scopes ctes aggs ok w al gk lv op (if (fx= cm 2) 2 1)))))
+      ((Bctx sc scopes ctes ok w al lv op cm) (Bctx sc scopes ctes ok w al lv op (if (fx= cm 2) 2 1)))))
 
   ;; Result-computation mode of a context (see Bctx).
   (def- cx-cm ((cx Bctx)) -> i64
     (match cx
-      ((Bctx _sc _s _c _a _ok _w _al _gk _lv _op cm) cm)))
+      ((Bctx _sc _s _c _ok _w _al _lv _op cm) cm)))
 
   ;; Context with a different result-computation mode.
   (def- cx-with-cm ((cx Bctx) (cm i64)) -> Bctx
     (match cx
-      ((Bctx sc scopes ctes aggs ok w al gk lv op _cm) (Bctx sc scopes ctes aggs ok w al gk lv op cm))))
+      ((Bctx sc scopes ctes ok w al lv op _cm) (Bctx sc scopes ctes ok w al lv op cm))))
 
   ;; Enclosing aggregate levels of a context.
   (def- cx-levels ((cx Bctx)) -> (list AggLevel)
     (match cx
-      ((Bctx _sc _s _c _a _ok _w _al _gk lv _op _cm) lv)))
+      ((Bctx _sc _s _c _ok _w _al lv _op _cm) lv)))
 
   ;; Context marked as a result column, HAVING or ORDER BY position (or not).
   (def- cx-opos ((cx Bctx) (op bool)) -> Bctx
     (match cx
-      ((Bctx sc scopes ctes aggs ok w al gk lv _op cm) (Bctx sc scopes ctes aggs ok w al gk lv op cm))))
+      ((Bctx sc scopes ctes ok w al lv _op cm) (Bctx sc scopes ctes ok w al lv op cm))))
 
   ;; Scopes of a context.
-  (def- cx-scopes ((cx Bctx) ) -> (list (list Source))
+  (def- cx-scopes ((cx Bctx)) -> (list (list Source))
     (match cx
-      ((Bctx _sc scopes _c _a _ok _w _al _gk _lv _op _cm) scopes)))
+      ((Bctx _sc scopes _c _ok _w _al _lv _op _cm) scopes)))
+
+  ;; Alias scopes of a context (parallel to cx-scopes).
+  (def- cx-alctxs ((cx Bctx)) -> (list (list AliasScope))
+    (match cx
+      ((Bctx _sc _s _c _ok _w al _lv _op _cm) al)))
 
   ;; CTEs of a context.
   (def- cx-ctes ((cx Bctx)) -> (list CteDef)
     (match cx
-      ((Bctx _sc _s ctes _a _ok _w _al _gk _lv _op _cm) ctes)))
+      ((Bctx _sc _s ctes _ok _w _al _lv _op _cm) ctes)))
 
   ;; Catalog of a context.
   (def- cx-schema ((cx Bctx)) -> Schema
     (match cx
-      ((Bctx sc _s _c _a _ok _w _al _gk _lv _op _cm) sc)))
+      ((Bctx sc _s _c _ok _w _al _lv _op _cm) sc)))
 
   ;; Number of output columns of a plan.
   (def- plan-ncols ((p Plan)) -> i64
     (match p
-      ((Plan _c _o _s _l _f n _nm _af _oa _w) n)))
+      ((Plan _c _o _s _l _f n _nm _af _laf _oa _od _w) n)))
 
   ;; Output column names of a plan.
   (def- plan-names ((p Plan)) -> (list str)
     (match p
-      ((Plan _c _o _s _l _f _n nm _af _oa _w) nm)))
+      ((Plan _c _o _s _l _f _n nm _af _laf _oa _od _w) nm)))
 
-  ;; Output column affinities of a plan.
+  ;; First-core output column affinities of a plan (used by FROM subqueries and CTEs).
   (def- plan-affs ((p Plan)) -> (list i64)
     (match p
-      ((Plan _c _o _s _l _f _n _nm af _oa _w) af)))
+      ((Plan _c _o _s _l _f _n _nm af _laf _oa _od _w) af)))
 
-  ;; Aggregates over outer columns held by a plan, as (outward depth . call) pairs.
-  (def- plan-oaggs ((p Plan)) -> (list (pair i64 Expr))
+  ;; Last-core output column affinities of a plan (used by scalar and IN subqueries, as in SQLite).
+  (def- plan-laffs ((p Plan)) -> (list i64)
     (match p
-      ((Plan _c _o _s _l _f _n _nm _af oa _w) oa)))
+      ((Plan _c _o _s _l _f _n _nm _af laf _oa _od _w) laf)))
+
+  ;; Aggregates over outer columns held by a plan.
+  (def- plan-oaggs ((p Plan)) -> (list AggRef)
+    (match p
+      ((Plan _c _o _s _l _f _n _nm _af _laf oa _od _w) oa)))
+
+  ;; Positive outward depths of escaping column/aggregate references in a plan.
+  (def- plan-odepths ((p Plan)) -> (list i64)
+    (match p
+      ((Plan _c _o _s _l _f _n _nm _af _laf _oa od _w) od)))
 
   ;; Work weight of a plan.
   (def- plan-weight ((p Plan)) -> i64
     (match p
-      ((Plan _c _o _s _l _f _n _nm _af _oa w) w)))
+      ((Plan _c _o _s _l _f _n _nm _af _laf _oa _od w) w)))
 
   ;; Affinity of a bound expression: columns, CAST and scalar subqueries have one; everything else has none.
   (def- bexpr-aff ((e BExpr)) -> i64
     (match e
       ((BCol _d _i a) a)
       ((BCast _x a) a)
-      ((BScalar p) (if (pairp (plan-affs p)) (car (plan-affs p)) 0))
+      ((BScalar p) (if (pairp (plan-laffs p)) (car (plan-laffs p)) 0))
       (_ 0)))
 
   ;; ---------------------------------------------------------------------------
@@ -2160,61 +2261,201 @@
     (if (null srcs)
       acc
       (match (car srcs)
-        ((Source _al cols _nm affs base hidden)
+        ((Source _ad _al cols _nm affs base hidden)
          (let ((k (str-pos cols col 0)))
            (find-unqual (cdr srcs) col
                         (if (and (fx>= k 0) (fx< (str-pos hidden col 0) 0)) (cons (cons (fx+ base k) (nth k affs)) acc) acc)))))))
 
-  ;; Source with the given alias in a scope level, or nil.
-  (def- find-source ((srcs (list Source)) (alias str)) -> (? Source)
-    (cond
-      ((null srcs) nil)
-      ((match (car srcs) ((Source al _c _n _a _b _h) (equal al alias))) (car srcs))
-      (t (find-source (cdr srcs) alias))))
-
-  ;; Lookup names of a source's columns.
-  (def- source-cols ((s Source)) -> (list str)
-    (match s
-      ((Source _al cols _n _a _b _h) cols)))
-
-  ;; Number of sources with the given alias.
-  (def- count-alias ((srcs (list Source)) (alias str) (n i64)) -> i64
+  ;; Matches of a qualified column tbl.col in a scope level: (base + position . affinity) pairs.
+  ;; Follows SQLite's lookupName: once a match exists, a later source whose column is hidden by USING or NATURAL is
+  ;; skipped instead of raising ambiguity, while a sole hidden match (such as u.c0) still resolves.
+  (def- find-qual ((srcs (list Source)) (tbl str) (col str) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
     (if (null srcs)
-      n
-      (count-alias (cdr srcs) alias (if (match (car srcs) ((Source al _c _n _a _b _h) (equal al alias))) (fx+ n 1) n))))
+      acc
+      (match (car srcs)
+        ((Source ad al cols _nm affs base hidden)
+         (let* ((k (if (and ad (equal al tbl)) (str-pos cols col 0) -1))
+                (skip (and (pairp acc) (fx>= (str-pos hidden col 0) 0))))
+           (find-qual (cdr srcs) tbl col
+                      (if (and (fx>= k 0) (not skip)) (cons (cons (fx+ base k) (nth k affs)) acc) acc)))))))
 
-  ;; Resolves a column reference through the scopes (depth counts levels outward).
-  (def- resolve-col ((tbl str) (col str) (scopes (list (list Source))) (depth i64) (cx Bctx)) -> BExpr
+  ;; True when any enclosing scope carries result-column aliases.
+  (def- any-alias-scope ((alctxs (list (list AliasScope)))) -> bool
+    (cond
+      ((null alctxs) nil)
+      ((pairp (car alctxs)) t)
+      (t (any-alias-scope (cdr alctxs)))))
+
+  ;; Expanded node weight of an unqualified column if it resolves to an alias (0 when it resolves to a table column
+  ;; or is not an alias).
+  (def- lookup-alias-weight ((col str) (scopes (list (list Source))) (alctxs (list (list AliasScope)))) -> i64
+    (cond
+      ((and (null scopes) (null alctxs)) 0)
+      ((and (pairp scopes) (pairp (find-unqual (car scopes) col nil))) 0)
+      ((and (pairp alctxs) (pairp (car alctxs)))
+       (match (car (car alctxs))
+         ((AliasScope _r _c ws)
+          (if (has ws col)
+            (get-or ws col 1)
+            (lookup-alias-weight col (if (pairp scopes) (cdr scopes) nil) (cdr alctxs))))))
+      (t (lookup-alias-weight col (if (pairp scopes) (cdr scopes) nil) (if (pairp alctxs) (cdr alctxs) nil)))))
+
+  ;; Saturating expanded AST node count of an expression (base = t counts every AST node for alias bodies; base = nil
+  ;; counts only nodes added by alias references; sub = t descends into subqueries).
+  (def- alias-expr-weight ((e Expr) (scopes (list (list Source))) (alctxs (list (list AliasScope)))
+                           (acc i64) (lim i64) (base bool) (sub bool)) -> i64
+    (if (fx> acc lim)
+      acc
+      (match e
+        ((ECol qual _tbl col)
+         (if qual
+           (if base (fx+ acc 1) acc)
+           (let ((aw (lookup-alias-weight col scopes alctxs)))
+             (cond
+               ((fx> aw 0) (let ((s (fx+ acc aw))) (if (fx> s lim) (fx+ lim 1) s)))
+               (base (fx+ acc 1))
+               (t acc)))))
+        (_ (let ((a1 (if base (fx+ acc 1) acc)))
+             (match e
+               ((EUn _o x) (alias-expr-weight x scopes alctxs a1 lim base sub))
+               ((EBin _o a b)
+                (alias-expr-weight b scopes alctxs (alias-expr-weight a scopes alctxs a1 lim base sub) lim base sub))
+               ((EIsNull x _n) (alias-expr-weight x scopes alctxs a1 lim base sub))
+               ((EBetween x lo hi _n)
+                (let* ((a2 (alias-expr-weight x scopes alctxs a1 lim base sub))
+                       (a3 (alias-expr-weight lo scopes alctxs a2 lim base sub)))
+                  (alias-expr-weight hi scopes alctxs a3 lim base sub)))
+               ((EInList x items _n)
+                (alias-exprs-weight items scopes alctxs (alias-expr-weight x scopes alctxs a1 lim base sub) lim base sub))
+               ((EInSel x q _n)
+                (let ((a2 (alias-expr-weight x scopes alctxs a1 lim base sub)))
+                  (if sub (alias-query-weight q alctxs a2 lim) a2)))
+               ((ELike x pat esc _n)
+                (let* ((a2 (alias-expr-weight x scopes alctxs a1 lim base sub))
+                       (a3 (alias-expr-weight pat scopes alctxs a2 lim base sub)))
+                  (alias-exprs-weight esc scopes alctxs a3 lim base sub)))
+               ((ECase bs ws ts els)
+                (let* ((a2 (alias-exprs-weight bs scopes alctxs a1 lim base sub))
+                       (a3 (alias-exprs-weight ws scopes alctxs a2 lim base sub))
+                       (a4 (alias-exprs-weight ts scopes alctxs a3 lim base sub)))
+                  (alias-exprs-weight els scopes alctxs a4 lim base sub)))
+               ((ECast x _t) (alias-expr-weight x scopes alctxs a1 lim base sub))
+               ((EFunc _n args _d _s) (alias-exprs-weight args scopes alctxs a1 lim base sub))
+               ((EExists q) (if sub (alias-query-weight q alctxs a1 lim) a1))
+               ((ESub q) (if sub (alias-query-weight q alctxs a1 lim) a1))
+               (_ a1)))))))
+
+  ;; Saturating expanded AST node count of a list of expressions.
+  (def- alias-exprs-weight ((es (list Expr)) (scopes (list (list Source))) (alctxs (list (list AliasScope)))
+                            (acc i64) (lim i64) (base bool) (sub bool)) -> i64
+    (if (or (null es) (fx> acc lim))
+      acc
+      (alias-exprs-weight (cdr es) scopes alctxs
+                          (alias-expr-weight (car es) scopes alctxs acc lim base sub) lim base sub)))
+
+  ;; Saturating expanded AST node count of a subquery inside an alias body.
+  (def- alias-query-weight ((q Query) (alctxs (list (list AliasScope))) (acc i64) (lim i64)) -> i64
+    (if (fx> acc lim)
+      acc
+      (match q
+        ((Query ctes cores _ops order limit offset)
+         (let* ((a1 (alias-ctes-weight ctes alctxs (fx+ acc 1) lim))
+                (a2 (alias-cores-weight cores alctxs a1 lim))
+                (a3 (alias-exprs-weight (order-exprs order nil) nil alctxs a2 lim t t))
+                (a4 (alias-exprs-weight limit nil alctxs a3 lim t t)))
+           (alias-exprs-weight offset nil alctxs a4 lim t t))))))
+
+  ;; Saturating expanded AST node count of CTE queries inside an alias body.
+  (def- alias-ctes-weight ((cs (list Cte)) (alctxs (list (list AliasScope))) (acc i64) (lim i64)) -> i64
+    (if (or (null cs) (fx> acc lim))
+      acc
+      (match (car cs)
+        ((Cte _n _cols q) (alias-ctes-weight (cdr cs) alctxs (alias-query-weight q alctxs acc lim) lim)))))
+
+  ;; Saturating expanded AST node count of SELECT cores inside an alias body.
+  (def- alias-cores-weight ((cs (list Core)) (alctxs (list (list AliasScope))) (acc i64) (lim i64)) -> i64
+    (if (or (null cs) (fx> acc lim))
+      acc
+      (match (car cs)
+        ((Core _d cols from where groupby having vals)
+         (let* ((a1 (alias-exprs-weight (rc-exprs cols nil) nil alctxs (fx+ acc 1) lim t t))
+                (a2 (alias-from-weight from alctxs a1 lim))
+                (a3 (alias-exprs-weight where nil alctxs a2 lim t t))
+                (a4 (alias-exprs-weight groupby nil alctxs a3 lim t t))
+                (a5 (alias-exprs-weight having nil alctxs a4 lim t t))
+                (a6 (alias-rows-weight vals alctxs a5 lim)))
+           (alias-cores-weight (cdr cs) alctxs a6 lim))))))
+
+  ;; Saturating expanded AST node count of FROM items inside an alias body.
+  (def- alias-from-weight ((fs (list FromItem)) (alctxs (list (list AliasScope))) (acc i64) (lim i64)) -> i64
+    (if (or (null fs) (fx> acc lim))
+      acc
+      (let ((a1 (match (car fs)
+                  ((FSub q _ad _a) (alias-query-weight q alctxs acc lim))
+                  ((FJoin _k l r on _u _n)
+                   (alias-exprs-weight on nil alctxs
+                                       (alias-from-weight (list l r) alctxs acc lim) lim t t))
+                  (_ acc))))
+        (alias-from-weight (cdr fs) alctxs a1 lim))))
+
+  ;; Saturating expanded AST node count of VALUES rows inside an alias body.
+  (def- alias-rows-weight ((rs (list (list Expr))) (alctxs (list (list AliasScope))) (acc i64) (lim i64)) -> i64
+    (if (or (null rs) (fx> acc lim))
+      acc
+      (alias-rows-weight (cdr rs) alctxs (alias-exprs-weight (car rs) nil alctxs acc lim t t) lim)))
+
+  ;; Precomputes expanded AST node weights for each named result-column alias (first definition wins, matching alias-expr).
+  (def- build-alias-weights ((rcs (list ResCol)) (scopes (list (list Source))) (alctxs (list (list AliasScope)))
+                             (acc (map str i64))) -> (map str i64)
+    (if (null rcs)
+      acc
+      (match (car rcs)
+        ((ResCol e alias _t named)
+         (if (not named)
+           (build-alias-weights (cdr rcs) scopes alctxs acc)
+           (let ((lc (string-downcase alias)))
+             (if (has acc lc)
+               (build-alias-weights (cdr rcs) scopes alctxs acc)
+               (let ((w (alias-expr-weight e scopes alctxs 0 (sql-max-alias-nodes) t t)))
+                 (build-alias-weights (cdr rcs) scopes alctxs (put acc lc w))))))))))
+
+  ;; Fails closed before binding when alias expansion across es exceeds sql-max-alias-nodes.
+  (def- check-alias-exprs ((es (list Expr)) (cx Bctx)) -> bool
+    (if (and (pairp es)
+          (any-alias-scope (cx-alctxs cx))
+          (fx> (alias-exprs-weight es (cx-scopes cx) (cx-alctxs cx) 0 (sql-max-alias-nodes) nil nil)
+               (sql-max-alias-nodes)))
+      (fail "expression tree is too large")
+      t))
+
+  ;; Resolves a column reference through the scopes (depth counts levels outward); unqualified names fall back to
+  ;; result-column aliases at each scope level, and qualified names keep searching outer scopes when no column matches.
+  (def- resolve-col ((qual bool) (tbl str) (col str) (scopes (list (list Source))) (alctxs (list (list AliasScope)))
+                     (depth i64) (cx Bctx)) -> BExpr
     (cond
       ((null scopes)
-       (fail (cat "no such column: " (if (equal tbl "") col (cat tbl "." col)))))
-      ((equal tbl "")
+       (fail (cat "no such column: " (if qual (cat tbl "." col) col))))
+      ((not qual)
        (let* ((ms (find-unqual (car scopes) col nil))
-              (ae (if (and (null ms) (fx= depth 0)) (alias-expr (cx-aliases-of cx) col) nil)))
+              (als (if (pairp alctxs) (car alctxs) nil))
+              (ae (if (and (null ms) (pairp als))
+                    (match (car als) ((AliasScope rcs _c _w) (alias-expr rcs col)))
+                    nil)))
          (cond
            ((pairp (cdr ms)) (fail (cat "ambiguous column name: " col)))
            ((pairp ms) (BCol depth (car (car ms)) (cdr (car ms))))
-           (ae (bind-expr ae (cx-aliases cx nil)))
-           (t (resolve-col tbl col (cdr scopes) (fx+ depth 1) cx)))))
+           (ae (let ((aw (match (car als) ((AliasScope _r _c ws) (get-or ws col 0)))))
+                 (cond
+                   ((fx> aw (sql-max-alias-nodes)) (fail "expression tree is too large"))
+                   ((fx= depth 0) (bind-expr ae (cx-clear-alias cx)))
+                   (t (shift-expr (bind-expr ae (match (car als) ((AliasScope _r acx _w) acx))) -1 depth)))))
+           (t (resolve-col qual tbl col (cdr scopes) (if (pairp alctxs) (cdr alctxs) nil) (fx+ depth 1) cx)))))
       (t
-       (let ((s (find-source (car scopes) tbl)))
-         (if (or (null s) (fx< (str-pos (source-cols s) col 0) 0) (fx> (count-alias (car scopes) tbl 0) 1))
-           (cond
-             ((fx> (count-alias (car scopes) tbl 0) 1)
-              (fail (cat "ambiguous column name: " tbl "." col)))
-             ((null s) (resolve-col tbl col (cdr scopes) (fx+ depth 1) cx))
-             (t (fail (cat "no such column: " tbl "." col))))
-           (match s
-             ((Source _al cols _nm affs base _h)
-              (let ((k (str-pos cols col 0)))
-                (if (fx< k 0)
-                  (fail (cat "no such column: " tbl "." col))
-                  (BCol depth (fx+ base k) (nth k affs)))))))))))
-
-  ;; Result aliases of a context.
-  (def- cx-aliases-of ((cx Bctx)) -> (list ResCol)
-    (match cx
-      ((Bctx _sc _s _c _a _ok _w al _gk _lv _op _cm) al)))
+       (let ((ms (find-qual (car scopes) tbl col nil)))
+         (cond
+           ((pairp (cdr ms)) (fail (cat "ambiguous column name: " tbl "." col)))
+           ((pairp ms) (BCol depth (car (car ms)) (cdr (car ms))))
+           (t (resolve-col qual tbl col (cdr scopes) (if (pairp alctxs) (cdr alctxs) nil) (fx+ depth 1) cx)))))))
 
   ;; Expression of the result column aliased name (case-insensitive), or nil.
   (def- alias-expr ((rcs (list ResCol)) (name str)) -> (? Expr)
@@ -2304,11 +2545,22 @@
       ((equal (car xs) e) i)
       (t (expr-pos (cdr xs) e (fx+ i 1)))))
 
+  ;; Adds each relative depth in ls shifted outward by shift to acc.
+  (def- add-shifted-levels ((ls (list i64)) (shift i64) (acc (list i64))) -> (list i64)
+    (if (null ls) acc (add-shifted-levels (cdr ls) shift (cons (fx+ (car ls) shift) acc))))
+
   ;; Relative depths (0 = this level) of the column references in e that reach this level or beyond, from
-  ;; nesting n.
+  ;; nesting n. For BOuterAgg, counts only the column references inside its arguments (matching SQLite's
+  ;; sqlite3FunctionUsesThisSrc, so outer count(*)/max(5) aliases do not pull inner aggregates outward).
   (def- ref-levels ((e BExpr) (n i64) (acc (list i64))) -> (list i64)
     (match e
       ((BCol d _i _a) (if (fx>= d n) (cons (fx- d n) acc) acc))
+      ((BOuterAgg d _e sp)
+       (match sp
+         ((AggSpec _f args _dist)
+          (if (fx>= d n)
+            (add-shifted-levels (ref-levels-list args 0 nil) (fx- d n) acc)
+            (ref-levels-list args (fx- n d) acc)))))
       ((BUn _o x) (ref-levels x n acc))
       ((BArith _o a b) (ref-levels b n (ref-levels a n acc)))
       ((BConcat a b) (ref-levels b n (ref-levels a n acc)))
@@ -2323,13 +2575,20 @@
       ((BInList x items _a _g) (ref-levels-list items n (ref-levels x n acc)))
       ((BInSet x _k _h _m _a _g) (ref-levels x n acc))
       ((BLike x p esc _g) (ref-levels-list esc n (ref-levels p n (ref-levels x n acc))))
-      ((BCase ws ts els) (ref-levels-list els n (ref-levels-list ts n (ref-levels-list ws n acc))))
+      ((BCase base ws _af ts els) (ref-levels-list els n (ref-levels-list ts n (ref-levels-list ws n (ref-levels-list base n acc)))))
       ((BCast x _a) (ref-levels x n acc))
       ((BFunc _f args) (ref-levels-list args n acc))
-      ((BInSub x _p _a _g) (cons 0 (ref-levels x n acc)))
-      ((BExists _p) (cons 0 acc))
-      ((BScalar _p) (cons 0 acc))
+      ((BInSub x p _a _g) (ref-levels-depths (plan-odepths p) (fx+ n 1) (ref-levels x n acc)))
+      ((BExists p) (ref-levels-depths (plan-odepths p) (fx+ n 1) acc))
+      ((BScalar p) (ref-levels-depths (plan-odepths p) (fx+ n 1) acc))
       (_ acc)))
+
+  ;; Relative reference depths contributed by a subquery plan's escaping depths at minimum threshold min-d.
+  (def- ref-levels-depths ((ds (list i64)) (min-d i64) (acc (list i64))) -> (list i64)
+    (if (null ds)
+      acc
+      (let ((d (car ds)))
+        (ref-levels-depths (cdr ds) min-d (if (fx>= d min-d) (cons (fx- d min-d) acc) acc)))))
 
   ;; Relative reference depths of a list of expressions.
   (def- ref-levels-list ((es (list BExpr)) (n i64) (acc (list i64))) -> (list i64)
@@ -2345,47 +2604,52 @@
     (let ((ls (ref-levels-list args 0 nil)))
       (if (or (null ls) (member 0 ls)) 0 (list-min ls 1000000))))
 
-  ;; Reference to an aggregate of an enclosing level (a NULL placeholder while that level is still discovering its
-  ;; aggregates); misuse when that level cannot read aggregates here, unless this value is never computed.
-  (def- outer-agg-ref ((e Expr) (name str) (od i64) (lv (list AggLevel)) (cm i64)) -> BExpr
+  ;; Reference to an aggregate of an enclosing level (patched to a BCol slot when that level finishes binding);
+  ;; misuse when that level cannot read aggregates here, unless this value is never computed.
+  (def- outer-agg-ref ((e Expr) (name str) (ac i64) (dist bool) (bargs (list BExpr)) (od i64) (lv (list AggLevel)) (cm i64)) -> BExpr
     (if (fx> od (length lv))
       (fail (cat "misuse of aggregate: " name "()"))
       (match (nth (fx- od 1) lv)
-        ((AggLevel aggs w ok)
-         (let ((k (expr-pos aggs e 0)))
-           (cond
-             ((and (not ok) (not (fx= cm 2))) (fail (cat "misuse of aggregate: " name "()")))
-             ((fx< k 0) (BConst (SqlNull)))
-             (t (BCol od (fx+ w k) 0))))))))
+        ((AggLevel ok)
+         (cond
+           ((and (not ok) (not (fx= cm 2))) (fail (cat "misuse of aggregate: " name "()")))
+           ((not ok) (BConst (SqlNull)))
+           (t (BOuterAgg od e (AggSpec ac (shift-exprs bargs 0 (fx- 0 od) nil) dist))))))))
 
-  ;; Binds a function call: aggregates become references to the aggregate slots of the post-aggregation row.
+  ;; Binds a function call: aggregates emit a BOuterAgg placeholder bound once and patched to its slot in O(size).
   (def- bind-func ((e Expr) (cx Bctx)) -> BExpr
     (match e
       ((EFunc name args dist star)
-       (let ((ac (agg-code name (length args) star)))
-         (cond
-           ((fx< ac 0) (fail (cat "wrong number of arguments to function " name "()")))
-           ((fx> ac 0)
-            (match cx
-              ((Bctx _sc _s _c aggs ok w _al _gk lv op cm)
-               (if (not op)
-                 (fail (cat "misuse of aggregate: " name "()"))
-                 (let ((od (outer-depth (bind-list args (cx-opos (cx-gkeys (cx-aggok cx nil) nil) nil) nil))))
-                   (if (fx> od 0)
-                     (outer-agg-ref e name od lv cm)
-                     (let ((k (expr-pos aggs e 0)))
-                       (if (or (not ok) (fx< k 0))
-                         (fail (cat "misuse of aggregate: " name "()"))
-                         (BCol 0 (fx+ w k) 0)))))))))
-           (dist (fail (cat "DISTINCT aggregates must have exactly one argument")))
-           (star (fail (cat "wrong number of arguments to function " name "()")))
-           (t (let* ((spec (scalar-spec name))
-                     (n (length args)))
-                (cond
-                  ((fx= (at spec 0) 0) (fail (cat "no such function: " name)))
-                  ((or (fx< n (at spec 1)) (and (fx>= (at spec 2) 0) (fx> n (at spec 2))))
-                   (fail (cat "wrong number of arguments to function " name "()")))
-                  (t (BFunc (at spec 0) (bind-list args cx nil)))))))))
+        (let ((ac (agg-code name (length args) star)))
+          (cond
+            ((fx< ac 0) (fail (cat "wrong number of arguments to function " name "()")))
+            ((fx> ac 0)
+             (match cx
+               ((Bctx _sc _s _c ok _w _al lv op cm)
+                 (cond
+                   ((not op) (fail (cat "misuse of aggregate: " name "()")))
+                   ((and dist (not (fx= (length args) 1))) (fail "DISTINCT aggregates must have exactly one argument"))
+                   (t
+                    (let* ((bargs (bind-list args (cx-opos (cx-aggok cx nil) nil) nil))
+                           (od (outer-depth bargs))
+                           (bad (oagg-name-at (exprs-oaggs bargs nil) od)))
+                      (cond
+                        (bad
+                         (fail (cat "misuse of aggregate: " bad "()")))
+                        ((fx> od 0)
+                         (outer-agg-ref e name ac dist bargs od lv cm))
+                        ((not ok)
+                         (fail (cat "misuse of aggregate: " name "()")))
+                        (t (BOuterAgg 0 e (AggSpec ac bargs dist))))))))))
+            (dist (fail "DISTINCT aggregates must have exactly one argument"))
+            (star (fail (cat "wrong number of arguments to function " name "()")))
+            (t (let* ((spec (scalar-spec name))
+                      (n (length args)))
+                 (cond
+                   ((fx= (at spec 0) 0) (fail (cat "no such function: " name)))
+                   ((or (fx< n (at spec 1)) (and (fx>= (at spec 2) 0) (fx> n (at spec 2))))
+                    (fail (cat "wrong number of arguments to function " name "()")))
+                   (t (BFunc (at spec 0) (bind-list args cx nil)))))))))
       (_ (fail "internal: not a function"))))
 
   ;; Binds a list of expressions.
@@ -2432,28 +2696,19 @@
         p
         (fail (cat "sub-select returns " (str (plan-ncols p)) " columns - expected 1")))))
 
-  ;; Context with GROUP BY key terms set.
-  (def- cx-gkeys ((cx Bctx) (gk (list Expr))) -> Bctx
-    (match cx
-      ((Bctx sc scopes ctes aggs ok w al _gk lv op cm) (Bctx sc scopes ctes aggs ok w al gk lv op cm))))
+  ;; True when e is the integer literal 0 (folded by sqlite3ExprAnd).
+  (def- lit-zero-p ((e BExpr)) -> bool
+    (match e
+      ((BConst v) (match v ((SqlInt n) (= (int64-v n) 0)) (_ nil)))
+      (_ nil)))
 
-  ;; Binds an expression; inside aggregate outputs an occurrence of a GROUP BY term reads the group's key slot
-  ;; (taken from the group's first row, as SQLite does).
+  ;; Binds an expression in a context.
   (def- bind-expr ((e Expr) (cx Bctx)) -> BExpr
-    (match cx
-      ((Bctx _sc _s _c aggs _ok w _al gk _lv _op _cm)
-       (let ((k (if (and (pairp gk) (not (match e ((ELit _v) t) (_ nil)))) (expr-pos gk e 0) -1)))
-         (if (fx< k 0)
-           (bind-expr-1 e cx)
-           (BCol 0 (fx+ w (fx+ (length aggs) k)) (bexpr-aff (bind-expr-1 e (cx-gkeys cx nil)))))))))
-
-  ;; Binds an expression in a context (structural cases).
-  (def- bind-expr-1 ((e Expr) (cx Bctx)) -> BExpr
     (match e
       ((ELit v) (BConst v))
       ((EParam n) (BParam n))
-      ((ECol tbl col) (resolve-col tbl col (cx-scopes cx) 0 cx))
-      ((EStar _t) (fail "no such column: *"))
+      ((ECol qual tbl col) (resolve-col qual tbl col (cx-scopes cx) (cx-alctxs cx) 0 cx))
+      ((EStar _q _t) (fail "no such column: *"))
       ((EUn op x)
        (let ((bx (bind-expr x cx)))
          (if (fx= op 3) (BNot bx) (BUn op bx))))
@@ -2463,7 +2718,7 @@
          (cond
            ((fx<= op 5) (BArith op ba bb))
            ((fx= op 6) (BConcat ba bb))
-           ((fx= op 13) (BAnd ba bb))
+           ((fx= op 13) (if (or (lit-zero-p ba) (lit-zero-p bb)) (BConst (SqlInt (make-int64 0))) (BAnd ba bb)))
            ((fx= op 14) (BOr ba bb))
            ((fx= op 23) (mk-cmp 15 ba bb))
            ((fx= op 24) (mk-cmp 16 ba bb))
@@ -2481,23 +2736,22 @@
       ((EInSel x q neg)
        (let* ((bx (bind-expr x cx))
               (p (bind-subquery q cx)))
-         (BInSub bx p (cmp-aff (if (pairp (plan-affs p)) (car (plan-affs p)) 0) (bexpr-aff bx)) neg)))
+         (BInSub bx p (cmp-aff (if (pairp (plan-laffs p)) (car (plan-laffs p)) 0) (bexpr-aff bx)) neg)))
       ((ELike x pat esc neg) (BLike (bind-expr x cx) (bind-expr pat cx) (bind-list esc cx nil) neg))
       ((ECase base ws ts els)
-       (let ((bws (if (pairp base)
-                    (let ((bb (bind-expr (car base) cx)))
-                      (case-cmps bb (bind-list ws cx nil) nil))
-                    (bind-list ws cx nil))))
-         (BCase bws (bind-list ts cx nil) (bind-list els cx nil))))
-      ((ECast x tname) (BCast (bind-expr x cx) (decl-affinity tname)))
+       (let* ((bb (bind-list base cx nil))
+              (bws (bind-list ws cx nil))
+              (affs (if (pairp bb) (case-affs (bexpr-aff (car bb)) bws nil) nil)))
+         (BCase bb bws affs (bind-list ts cx nil) (bind-list els cx nil))))
+      ((ECast x tname) (BCast (bind-expr x cx) (decl-affinity tname t)))
       ((EFunc _n _a _d _s) (bind-func e cx))
       ((EExists q) (BExists (bind-query q (cx-exists-sub cx))))
       ((ESub q) (BScalar (bind-subquery q cx)))
       ((EBound i a) (BCol 0 i a))))
 
-  ;; Equality tests of a CASE base against each WHEN value.
-  (def- case-cmps ((base BExpr) (ws (list BExpr)) (acc (list BExpr))) -> (list BExpr)
-    (if (null ws) (reverse acc) (case-cmps base (cdr ws) (cons (mk-cmp 7 base (car ws)) acc))))
+  ;; Comparison affinities between a CASE base affinity and each WHEN operand.
+  (def- case-affs ((ba i64) (ws (list BExpr)) (acc (list i64))) -> (list i64)
+    (if (null ws) (reverse acc) (case-affs ba (cdr ws) (cons (cmp-aff ba (bexpr-aff (car ws))) acc))))
 
   ;; ---------------------------------------------------------------------------
   ;; Query binding
@@ -2523,6 +2777,7 @@
   (def- shift-expr ((e BExpr) (n i64) (delta i64)) -> BExpr
     (match e
       ((BCol d i a) (if (fx> d n) (BCol (fx+ d delta) i a) e))
+      ((BOuterAgg d ex sp) (if (fx> d n) (BOuterAgg (fx+ d delta) ex sp) e))
       ((BUn o x) (BUn o (shift-expr x n delta)))
       ((BArith o a b) (BArith o (shift-expr a n delta) (shift-expr b n delta)))
       ((BConcat a b) (BConcat (shift-expr a n delta) (shift-expr b n delta)))
@@ -2540,7 +2795,8 @@
       ((BExists p) (BExists (shift-plan p (fx+ n 1) delta)))
       ((BScalar p) (BScalar (shift-plan p (fx+ n 1) delta)))
       ((BLike x p esc g) (BLike (shift-expr x n delta) (shift-expr p n delta) (shift-exprs esc n delta nil) g))
-      ((BCase ws ts els) (BCase (shift-exprs ws n delta nil) (shift-exprs ts n delta nil) (shift-exprs els n delta nil)))
+      ((BCase base ws af ts els) (BCase (shift-exprs base n delta nil) (shift-exprs ws n delta nil) af
+                                        (shift-exprs ts n delta nil) (shift-exprs els n delta nil)))
       ((BCast x a) (BCast (shift-expr x n delta) a))
       ((BFunc f args) (BFunc f (shift-exprs args n delta nil)))
       (_ e)))
@@ -2549,11 +2805,27 @@
   (def- shift-exprs ((es (list BExpr)) (n i64) (delta i64) (acc (list BExpr))) -> (list BExpr)
     (if (null es) (reverse acc) (shift-exprs (cdr es) n delta (cons (shift-expr (car es) n delta) acc))))
 
+  ;; Rebased outer-aggregate references whose outward depth exceeds n.
+  (def- shift-oaggs-by ((xs (list AggRef)) (n i64) (delta i64) (acc (list AggRef))) -> (list AggRef)
+    (if (null xs)
+      (reverse acc)
+      (match (car xs)
+        ((AggRef d ex sp) (shift-oaggs-by (cdr xs) n delta (cons (if (fx> d n) (AggRef (fx+ d delta) ex sp) (car xs)) acc))))))
+
+  ;; Rebased escaping depths whose outward depth exceeds n (positive depths only).
+  (def- shift-odepths ((ds (list i64)) (n i64) (delta i64) (acc (list i64))) -> (list i64)
+    (if (null ds)
+      acc
+      (let* ((d (car ds))
+             (d2 (if (fx> d n) (fx+ d delta) d)))
+        (shift-odepths (cdr ds) n delta (add-depth d2 acc)))))
+
   ;; Plan with its escaping references rebased (FROM subqueries stay at the nesting of their core).
   (def- shift-plan ((p Plan) (n i64) (delta i64)) -> Plan
     (match p
-      ((Plan cores ops sort lim off nc nm af oa w)
-       (Plan (shift-cores cores n delta nil) ops sort (shift-exprs lim n delta nil) (shift-exprs off n delta nil) nc nm af oa w))))
+      ((Plan cores ops sort lim off nc nm af laf oa od w)
+       (Plan (shift-cores cores n delta nil) ops sort (shift-exprs lim n delta nil) (shift-exprs off n delta nil)
+             nc nm af laf (shift-oaggs-by oa n delta nil) (shift-odepths od n delta nil) w))))
 
   ;; Rebased cores.
   (def- shift-cores ((cs (list CorePlan)) (n i64) (delta i64) (acc (list CorePlan))) -> (list CorePlan)
@@ -2588,12 +2860,36 @@
                 (shift-exprs conds n delta nil) pr))
       (_ s)))
 
-  ;; Plan with its column names replaced (CTE column lists).
+  ;; Index of the first byte in the trailing run of ASCII digits ending at i.
+  (def- skip-trailing-digits ((s str) (i i64)) -> i64
+    (if (and (fx> i 0) (digit-p (byte s (fx- i 1)))) (skip-trailing-digits s (fx- i 1)) i))
+
+  ;; Strips a trailing ":digits" (or ":") suffix before counter assignment, matching SQLite's column deduplication.
+  (def- strip-col-suffix ((nm str)) -> str
+    (let ((j (skip-trailing-digits nm (len nm))))
+      (if (and (fx> j 0) (fx= (byte nm (fx- j 1)) 58)) (sub nm 0 (fx- j 1)) nm)))
+
+  ;; Smallest suffixed column name "base:k" whose lowercase spelling is not in seen.
+  (def- next-col-name ((base str) (k i64) (seen (list str))) -> str
+    (let ((cand (cat base ":" (str k))))
+      (if (member (string-downcase cand) seen) (next-col-name base (fx+ k 1) seen) cand)))
+
+  ;; Deduplicates result column names for CTAS, CTEs and FROM subqueries by stripping any ":digits" suffix and
+  ;; appending ":1", ":2", ... as SQLite does.
+  (def- dedupe-col-names ((names (list str)) (seen (list str)) (acc (list str))) -> (list str)
+    (if (null names)
+      (reverse acc)
+      (let* ((nm (car names))
+             (ln (string-downcase nm))
+             (final (if (member ln seen) (next-col-name (strip-col-suffix nm) 1 seen) nm)))
+        (dedupe-col-names (cdr names) (cons (string-downcase final) seen) (cons final acc)))))
+
+  ;; Plan with its column names replaced (CTE column lists, deduplicating repeated names like SQLite).
   (def- plan-rename ((p Plan) (names (list str))) -> Plan
     (match p
-      ((Plan cores ops sort lim off n _nm affs oa w)
+      ((Plan cores ops sort lim off n _nm affs laffs oa od w)
        (if (fx= (length names) n)
-         (Plan cores ops sort lim off n names affs oa w)
+         (Plan cores ops sort lim off n (dedupe-col-names names nil nil) affs laffs oa od w)
          (fail (cat "table has " (str n) " values for " (str (length names)) " columns"))))))
 
   ;; Binds WITH definitions in order; each sees the ones before it.
@@ -2602,16 +2898,16 @@
       cx
       (match (car ctes)
         ((Cte name cols q)
-         (let* ((p1 (bind-query q (cx-level cx (cx-scopes cx) (cx-ctes cx))))
+         (let* ((p1 (bind-query q (cx-level cx (cx-scopes cx) (cx-alctxs cx) (cx-ctes cx))))
                 (p0 (if (pairp (plan-oaggs p1)) (fail "aggregates over outer query columns are not supported in WITH") p1))
-                (p (if (pairp cols) (plan-rename p0 cols) p0)))
+                (p (plan-rename p0 (if (pairp cols) cols (plan-names p0)))))
            (match cx
-             ((Bctx sc scopes defs aggs ok w al gk lv op cm)
-              (bind-ctes (cdr ctes) (Bctx sc scopes (cons (CteDef name p (length scopes)) defs) aggs ok w al gk lv op cm)))))))))
+             ((Bctx sc scopes defs ok w al lv op cm)
+              (bind-ctes (cdr ctes) (Bctx sc scopes (cons (CteDef name p (length scopes)) defs) ok w al lv op cm)))))))))
 
-  ;; Source of a named relation (CTE or table) at row offset base.
-  (def- table-source ((alias str) (cols (list str)) (affs (list i64)) (base i64)) -> Source
-    (Source alias (lower-all cols nil) cols affs base nil))
+  ;; Source of a named relation (CTE, table or subquery) at row offset base.
+  (def- table-source ((aliased bool) (alias str) (cols (list str)) (affs (list i64)) (base i64)) -> Source
+    (Source aliased alias (lower-all cols nil) cols affs base nil))
 
   ;; Display names of a table's columns.
   (def- col-names ((cols (vec Column)) (i i64) (acc (list str))) -> (list str)
@@ -2624,20 +2920,20 @@
   ;; Binds one FROM item at row offset base: (source, name-resolution sources, width).
   (def- bind-from-item ((it FromItem) (cx Bctx) (base i64)) -> (values Src (list Source) i64)
     (match it
-      ((FTable name alias)
+      ((FTable name aliased alias)
        (let ((cte (find-cte (cx-ctes cx) name (length (cx-scopes cx))))
-             (al (if (equal alias "") name alias)))
+             (al (if aliased alias name)))
          (if cte
-           (values (SrcPlan cte) (list (table-source al (plan-names cte) (plan-affs cte) base)) (plan-ncols cte))
+           (values (SrcPlan cte) (list (table-source t al (plan-names cte) (plan-affs cte) base)) (plan-ncols cte))
            (let* ((tb (find-table (cx-schema cx) name))
                   (cols (table-cols tb))
                   (n (len cols)))
              (values (SrcTable (string-downcase name) nil -1 0)
-                     (list (table-source al (col-names cols (fx- n 1) nil) (col-affs cols (fx- n 1) nil) base))
+                     (list (table-source t al (col-names cols (fx- n 1) nil) (col-affs cols (fx- n 1) nil) base))
                      n)))))
-      ((FSub q alias)
-       (let ((p (bind-query q (cx-level cx (cx-scopes cx) (cx-ctes cx)))))
-         (values (SrcPlan p) (list (table-source alias (plan-names p) (plan-affs p) base)) (plan-ncols p))))
+      ((FSub q aliased alias)
+       (let ((p (bind-query q (cx-level cx (cx-scopes cx) (cx-alctxs cx) (cx-ctes cx)))))
+         (values (SrcPlan p) (list (table-source aliased alias (dedupe-col-names (plan-names p) nil nil) (plan-affs p) base)) (plan-ncols p))))
       ((FJoin kind l r on using natural)
        (bind (sl srcsl wl) (bind-from-item l cx base)
          (bind (sr srcsr wr) (bind-from-item r cx (fx+ base wl))
@@ -2645,7 +2941,8 @@
                   (eqs (using-conds names srcsl srcsr nil))
                   (srcsr2 (hide-cols srcsr names nil))
                   (all (append srcsl srcsr2))
-                  (cx2 (cx-level cx (cons all (cx-scopes cx)) (cx-ctes cx)))
+                  (cx2 (cx-level cx (cons all (cx-scopes cx)) (cons nil (cx-alctxs cx)) (cx-ctes cx)))
+                  (_ac (check-alias-exprs on cx2))
                   (onb (bind-list on cx2 nil))
                   (conds (append eqs (split-and-list onb nil))))
              (values (SrcJoin kind sl sr wl wr nil nil nil conds -1) all (fx+ wl wr))))))))
@@ -2655,7 +2952,7 @@
     (if (null ls)
       (reverse acc)
       (match (car ls)
-        ((Source _al cols _n _a _b hidden)
+        ((Source _ad _al cols _n _a _b hidden)
          (common-cols (cdr ls) rs (common-cols-1 cols hidden rs acc))))))
 
   ;; Names from cols (not hidden) present in some right source, appended to acc without duplicates.
@@ -2682,8 +2979,8 @@
     (if (null srcs)
       (reverse acc)
       (match (car srcs)
-        ((Source al cols nm affs base hidden)
-         (hide-cols (cdr srcs) names (cons (Source al cols nm affs base (append hidden names)) acc))))))
+        ((Source ad al cols nm affs base hidden)
+         (hide-cols (cdr srcs) names (cons (Source ad al cols nm affs base (append hidden names)) acc))))))
 
   ;; Conjuncts of AND trees, in order.
   (def- split-and ((e BExpr) (acc (list BExpr))) -> (list BExpr)
@@ -2717,7 +3014,7 @@
       ((BInList x items _a _n) (espan-list items (espan x s)))
       ((BInSet x _k _h _e _a _n) (espan x s))
       ((BLike x p esc _n) (espan-list esc (espan p (espan x s))))
-      ((BCase ws ts els) (espan-list els (espan-list ts (espan-list ws s))))
+      ((BCase base ws _af ts els) (espan-list els (espan-list ts (espan-list ws (espan-list base s)))))
       ((BCast x _a) (espan x s))
       ((BFunc _f args) (espan-list args s))
       ((BInSub _x _p _a _n) (make-span (span-lo s) (span-hi s) t))
@@ -2751,7 +3048,8 @@
       ((BInList x items a n) (BInList (shift-cols x delta) (shift-list items delta nil) a n))
       ((BInSet x k h em a n) (BInSet (shift-cols x delta) k h em a n))
       ((BLike x p esc n) (BLike (shift-cols x delta) (shift-cols p delta) (shift-list esc delta nil) n))
-      ((BCase ws ts els) (BCase (shift-list ws delta nil) (shift-list ts delta nil) (shift-list els delta nil)))
+      ((BCase base ws af ts els) (BCase (shift-list base delta nil) (shift-list ws delta nil) af
+                                        (shift-list ts delta nil) (shift-list els delta nil)))
       ((BCast x a) (BCast (shift-cols x delta) a))
       ((BFunc f args) (BFunc f (shift-list args delta nil)))
       (_ e)))
@@ -2772,7 +3070,8 @@
   ;; affinity) and residual conditions.
   (struct Keys (lk (list BExpr)) (rk (list BExpr)) (ka (list i64)) (rest (list BExpr)))
 
-  ;; Extracts hash-join keys from conditions of a join whose left side covers [0, lw) and right [lw, lw + rw).
+  ;; Extracts hash-join keys from conditions of a join whose left side covers [0, lw) and right [lw, lw + rw);
+  ;; risky individual conditions stay in the residual list while later non-risky equi-join keys are still extracted.
   (def- extract-keys ((conds (list BExpr)) (lw i64) (rw i64) (k Keys)) -> Keys
     (if (null conds)
       (make-keys (reverse (keys-lk k)) (reverse (keys-rk k)) (reverse (keys-ka k)) (reverse (keys-rest k)))
@@ -2805,8 +3104,8 @@
          -1))
       (_ -1)))
 
-  ;; Pushes WHERE conjuncts into inner joins where they fit, then extracts join keys; returns the new source and
-  ;; the conjuncts that stay in WHERE.
+  ;; Pushes non-risky row-dependent WHERE conjuncts into inner joins where they fit, then extracts join keys;
+  ;; row-independent conjuncts stay in WHERE so eval-const-conds runs them first in order.
   (def- push-src ((s Src) (conds (list BExpr))) -> (values Src (list BExpr))
     (match s
       ((SrcJoin kind l r lw rw _lk _rk _ka jc _p)
@@ -2822,7 +3121,7 @@
       (_ (values s conds))))
 
   ;; Conjuncts that can move into a source whose depth-0 columns all lie below w: no subqueries, nothing that can
-  ;; raise (so no earlier conjunct is skipped over), and at least one column.
+  ;; raise on its own, and at least one depth-0 column.
   (def- fit-conds ((cs (list BExpr)) (w i64) (acc (list BExpr))) -> (list BExpr)
     (if (null cs)
       (reverse acc)
@@ -2839,18 +3138,27 @@
     (let ((sp (span-of c)))
       (and (not (span-sub sp)) (fx< (span-hi sp) w) (fx<= (span-lo sp) (span-hi sp)) (not (risky-p c)))))
 
-  ;; True when evaluating e can raise for some row values (division or remainder by a non-constant or zero divisor,
-  ;; abs(), LIKE with a non-constant ESCAPE, subqueries); such conditions stay after the conjuncts that guard them.
+  ;; True when evaluating e can raise for some row values (division/remainder by non-constant or zero divisor,
+  ;; non-constant or overlong concat/replace/quote/hex, abs() on non-constant or INT64_MIN, LIKE with non-short
+  ;; pattern or bad escape, or correlated subqueries); safe constants under caps and uncorrelated subqueries return nil.
   (def- risky-p ((e BExpr)) -> bool
     (match e
       ((BArith o a b) (or (and (or (fx= o 4) (fx= o 5)) (not (safe-divisor b o))) (risky-p a) (risky-p b)))
-      ((BConcat a b) (or (risky-p a) (risky-p b)))
-      ((BLike x p esc _g) (or (risky-p x) (risky-p p) (and (pairp esc) (not (one-char-const (car esc))))))
-      ((BScalar _p) t)
-      ((BExists _p) t)
-      ((BInSub _x _p _a _g) t)
-      ((BInSet x _k _h _m _a _g) (risky-p x))
-      ((BFunc f args) (or (fx= f 8) (and (fx= f 19) (pairp (cdr (cdr args)))) (risky-list args)))
+      ((BConcat _a _b) (fx< (safe-concat-len e) 0))
+      ((BLike x p esc _g)
+       (or (risky-p x) (risky-p p) (not (short-pat-const p))
+           (and (pairp esc) (not (or (null-const-p (car esc)) (one-char-const (car esc)))))))
+      ((BScalar p) (esc-plan p))
+      ((BExists p) (esc-plan p))
+      ((BInSub x p _a _g) (or (risky-p x) (esc-plan p)))
+      ((BInSet x _k _h empty _a _g) (if empty nil (risky-p x)))
+      ((BFunc f args)
+       (or (and (fx= f 8) (not (safe-abs-const args)))
+           (and (fx= f 17) (not (safe-replace-const args)))
+           (and (fx= f 19) (not (safe-like-fn-const args)))
+           (and (fx= f 20) (not (safe-quote-hex-const args 8000000)))
+           (and (fx= f 21) (not (safe-quote-hex-const args 8388608)))
+           (risky-list args)))
       ((BUn _o x) (risky-p x))
       ((BBit _o a b) (or (risky-p a) (risky-p b)))
       ((BCmp _o a b _f) (or (risky-p a) (risky-p b)))
@@ -2860,9 +3168,74 @@
       ((BIsNull x _g) (risky-p x))
       ((BTruth x _w _g) (risky-p x))
       ((BBetween x lo hi _a _b _g) (or (risky-p x) (risky-p lo) (risky-p hi)))
-      ((BInList x items _a _g) (or (risky-p x) (risky-list items)))
-      ((BCase ws ts els) (or (risky-list ws) (risky-list ts) (risky-list els)))
+      ((BInList x items _a _g) (if (null items) nil (or (risky-p x) (risky-list items))))
+      ((BCase base ws _af ts els) (or (risky-list base) (risky-list ws) (risky-list ts) (risky-list els)))
       ((BCast x _a) (risky-p x))
+      (_ nil)))
+
+  ;; Exact byte length of a constant text/concat expression when it stays within sql-max-length, or -1 otherwise.
+  (def- safe-concat-len ((e BExpr)) -> i64
+    (match e
+      ((BConst v)
+       (if (null-p v)
+         0
+         (let ((n (len (to-text v)))) (if (fx<= n (sql-max-length)) n -1))))
+      ((BConcat a b)
+       (let ((la (safe-concat-len a))
+             (lb (safe-concat-len b)))
+         (if (and (fx>= la 0) (fx>= lb 0) (fx<= (fx+ la lb) (sql-max-length))) (fx+ la lb) -1)))
+      (_ -1)))
+
+  ;; True when e is a constant NULL literal.
+  (def- null-const-p ((e BExpr)) -> bool
+    (match e
+      ((BConst v) (null-p v))
+      (_ nil)))
+
+  ;; True when abs() has a single constant argument that cannot overflow 64-bit negation.
+  (def- safe-abs-const ((args (list BExpr))) -> bool
+    (if (and (pairp args) (null (cdr args)))
+      (match (car args)
+        ((BConst v)
+         (if (null-p v)
+           t
+           (match (num-of v)
+             ((SqlInt n) (not (= (int64-v n) -9223372036854775808)))
+             (_ t))))
+        (_ nil))
+      nil))
+
+  ;; True when replace(x, y, z) has constant arguments whose worst-case expansion stays within sql-max-length.
+  (def- safe-replace-const ((args (list BExpr))) -> bool
+    (if (and (pairp args) (pairp (cdr args)) (pairp (cdr (cdr args))))
+      (let ((lx (safe-concat-len (car args)))
+            (ly (safe-concat-len (car (cdr args))))
+            (lz (safe-concat-len (car (cdr (cdr args))))))
+        (and (fx>= lx 0) (fx>= ly 0) (fx>= lz 0) (fx<= lx 4096) (fx<= lz 4096)))
+      nil))
+
+  ;; True when like(pat, x [, esc]) has a short constant pattern, safe target and either no or valid constant escape.
+  (def- safe-like-fn-const ((args (list BExpr))) -> bool
+    (if (and (pairp args) (pairp (cdr args)))
+      (let ((pat (car args))
+            (x (car (cdr args)))
+            (rest (cdr (cdr args))))
+        (and (not (risky-p x))
+             (short-pat-const pat)
+             (or (null rest) (null-const-p (car rest)) (one-char-const (car rest)))))
+      nil))
+
+  ;; True when quote() or hex() has a single constant argument whose length stays within lim.
+  (def- safe-quote-hex-const ((args (list BExpr)) (lim i64)) -> bool
+    (if (and (pairp args) (null (cdr args)))
+      (let ((n (safe-concat-len (car args))))
+        (and (fx>= n 0) (fx<= n lim)))
+      nil))
+
+  ;; True for a constant LIKE pattern whose text length cannot exceed the 50000-byte complexity limit.
+  (def- short-pat-const ((e BExpr)) -> bool
+    (match e
+      ((BConst v) (or (null-p v) (fx<= (len (to-text v)) 50000)))
       (_ nil)))
 
   ;; True for a constant divisor that can never raise: a non-zero number for /, a number whose integer part is
@@ -2929,51 +3302,70 @@
       (match (car rcs)
         ((ResCol e _alias _text _named)
          (match e
-           ((EStar tbl)
-            (if (equal tbl "")
+           ((EStar qual tbl)
+            (if (not qual)
               (cond
                 ((null srcs) (fail "no tables specified"))
-                ((dup-alias srcs) (fail "ambiguous column name: *"))
+                ((dup-alias-cols srcs nil) (fail "ambiguous column name: *"))
                 (t (expand-cols (cdr rcs) srcs (star-all srcs acc))))
-              (let ((s (find-source srcs tbl)))
+              (let ((ms (sources-named srcs tbl nil)))
                 (cond
-                  ((null s) (fail (cat "no such table: " tbl)))
-                  ((fx> (count-alias srcs tbl 0) 1) (fail (cat "ambiguous column name: " tbl ".*")))
-                  (t (expand-cols (cdr rcs) srcs (star-source s t acc)))))))
+                  ((null ms) (fail (cat "no such table: " tbl)))
+                  ((dup-alias-cols ms nil) (fail (cat "ambiguous column name: " tbl ".*")))
+                  (t (expand-cols (cdr rcs) srcs (star-all-mode ms t acc)))))))
            (_ (expand-cols (cdr rcs) srcs (cons (car rcs) acc))))))))
 
-  ;; True when two sources that both show columns to * share a non-empty alias (unaliased subqueries never clash,
-  ;; and a source whose columns USING or NATURAL hides adds nothing, as in SQLite).
-  (def- dup-alias ((srcs (list Source))) -> bool
+  ;; All aliased sources matching alias, in order.
+  (def- sources-named ((srcs (list Source)) (alias str) (acc (list Source))) -> (list Source)
+    (if (null srcs)
+      (reverse acc)
+      (sources-named (cdr srcs) alias
+                     (if (match (car srcs) ((Source ad al _c _n _a _b _h) (and ad (equal al alias))))
+                       (cons (car srcs) acc)
+                       acc))))
+
+  ;; True when two aliased sources sharing the same alias also share a column exposed by * (all columns when all).
+  (def- dup-alias-cols ((srcs (list Source)) (all bool)) -> bool
     (cond
       ((null srcs) nil)
       ((match (car srcs)
-         ((Source al cols _n _a _b hidden) (and (not (equal al "")) (shows-cols cols hidden) (fx> (count-showing srcs al 0) 1))))
+         ((Source ad al cols _n _a _b hidden)
+          (and ad (alias-col-clash (cdr srcs) al cols hidden all))))
        t)
-      (t (dup-alias (cdr srcs)))))
+      (t (dup-alias-cols (cdr srcs) all))))
 
-  ;; Number of sources named alias that show at least one column to *.
-  (def- count-showing ((srcs (list Source)) (alias str) (n i64)) -> i64
-    (if (null srcs)
-      n
-      (count-showing (cdr srcs) alias
-                     (match (car srcs) ((Source al cols _n _a _b hidden) (if (and (equal al alias) (shows-cols cols hidden)) (fx+ n 1) n))))))
-
-  ;; True when some column is not hidden.
-  (def- shows-cols ((cols (list str)) (hidden (list str))) -> bool
+  ;; True when any source in rest with alias al exposes a column also exposed by (cols, hidden).
+  (def- alias-col-clash ((rest (list Source)) (al str) (cols (list str)) (hidden (list str)) (all bool)) -> bool
     (cond
-      ((null cols) nil)
-      ((fx< (str-pos hidden (car cols) 0) 0) t)
-      (t (shows-cols (cdr cols) hidden))))
+      ((null rest) nil)
+      ((match (car rest)
+         ((Source ad2 al2 cols2 _n _a _b hidden2)
+          (and ad2 (equal al2 al) (cols-overlap cols hidden cols2 hidden2 all))))
+       t)
+      (t (alias-col-clash (cdr rest) al cols hidden all))))
+
+  ;; True when some non-hidden (or any, when all) column of cs1 is also non-hidden (or present) in cs2.
+  (def- cols-overlap ((cs1 (list str)) (h1 (list str)) (cs2 (list str)) (h2 (list str)) (all bool)) -> bool
+    (cond
+      ((null cs1) nil)
+      ((and (or all (fx< (str-pos h1 (car cs1) 0) 0))
+            (fx>= (str-pos cs2 (car cs1) 0) 0)
+            (or all (fx< (str-pos h2 (car cs1) 0) 0)))
+       t)
+      (t (cols-overlap (cdr cs1) h1 cs2 h2 all))))
+
+  ;; Columns of every source in srcs (including hidden USING columns when all), prepended (reversed) to acc.
+  (def- star-all-mode ((srcs (list Source)) (all bool) (acc (list ResCol))) -> (list ResCol)
+    (if (null srcs) acc (star-all-mode (cdr srcs) all (star-source (car srcs) all acc))))
 
   ;; Visible columns of every source, prepended (reversed) to acc.
   (def- star-all ((srcs (list Source)) (acc (list ResCol))) -> (list ResCol)
-    (if (null srcs) acc (star-all (cdr srcs) (star-source (car srcs) nil acc))))
+    (star-all-mode srcs nil acc))
 
   ;; Columns of one source (hidden USING columns only when all), prepended (reversed) to acc.
   (def- star-source ((s Source) (all bool) (acc (list ResCol))) -> (list ResCol)
     (match s
-      ((Source _al cols names affs base hidden)
+      ((Source _ad _al cols names affs base hidden)
        (star-loop cols names affs base 0 hidden all acc))))
 
   ;; Column entries of a source from position k.
@@ -2993,13 +3385,14 @@
   (def- order-exprs ((ts (list OrderTerm)) (acc (list Expr))) -> (list Expr)
     (if (null ts) (reverse acc) (order-exprs (cdr ts) (cons (match (car ts) ((OrderTerm e _d _n) e)) acc))))
 
-  ;; Display name of a column reference resolved in the current sources, or "".
-  (def- ref-name ((srcs (list Source)) (tbl str) (col str)) -> str
+  ;; Display name of a column reference resolved in the current sources, or nil when absent.
+  (def- ref-name ((srcs (list Source)) (qual bool) (tbl str) (col str)) -> (? str)
     (cond
-      ((null srcs) "")
-      ((match (car srcs) ((Source al cols _n _a _b _h) (and (or (equal tbl "") (equal tbl al)) (fx>= (str-pos cols col 0) 0))))
-       (match (car srcs) ((Source _al cols names _a _b _h) (nth (str-pos cols col 0) names))))
-      (t (ref-name (cdr srcs) tbl col))))
+      ((null srcs) nil)
+      ((match (car srcs)
+         ((Source ad al cols _n _a _b _h) (and (or (not qual) (and ad (equal tbl al))) (fx>= (str-pos cols col 0) 0))))
+       (match (car srcs) ((Source _ad _al cols names _a _b _h) (nth (str-pos cols col 0) names))))
+      (t (ref-name (cdr srcs) qual tbl col))))
 
   ;; Result column names: alias, the declared name of a column reference, or the source text.
   (def- rc-names ((rcs (list ResCol)) (srcs (list Source)) (acc (list str))) -> (list str)
@@ -3009,9 +3402,9 @@
         ((ResCol e alias text named)
          (let ((nm (cond
                      (named alias)
-                     ((match e ((ECol _t _c) t) (_ nil))
-                      (let ((r (match e ((ECol tbl col) (ref-name srcs tbl col)) (_ ""))))
-                        (if (equal r "") (match e ((ECol _tbl col) col) (_ text)) r)))
+                     ((match e ((ECol _q _t _c) t) (_ nil))
+                      (let ((r (match e ((ECol qual tbl col) (ref-name srcs qual tbl col)) (_ nil))))
+                        (if (null r) (match e ((ECol _q _tbl col) col) (_ text)) r)))
                      (t text))))
            (rc-names (cdr rcs) srcs (cons nm acc)))))))
 
@@ -3030,8 +3423,8 @@
              ((fx= (fxmod n 10) 3) "rd")
              (t "th")))))
 
-  ;; Integer value of an integer literal expression clamped to [-100000001, 100000001] (still out of any result
-  ;; range when clamped), or -1000000000 for anything else.
+  ;; Integer value of an integer literal expression in SQLite's 32-bit position range [-2147483647, 2147483647]
+  ;; (clamped to [-100000001, 100000001] when still out of any result range), or -1000000000 for anything else.
   (def- lit-int ((e Expr)) -> i64
     (match e
       ((ELit v)
@@ -3039,6 +3432,7 @@
          ((SqlInt n)
           (let ((x (int64-v n)))
             (cond
+              ((or (> x 2147483647) (< x -2147483647)) -1000000000)
               ((> x 100000001) 100000001)
               ((< x -100000001) -100000001)
               (t x))))
@@ -3052,30 +3446,14 @@
       (let* ((g (car gs))
              (n (lit-int g))
              (b (cond
-                  ((fx= n -1000000000) (bind-expr g cx))
+                  ((fx= n -1000000000) (progn (check-alias-exprs (list g) cx) (bind-expr g cx)))
                   ((or (fx< n 1) (fx> n (length rcs)))
                    (fail (cat (ordinal k) " GROUP BY term out of range - should be between 1 and " (str (length rcs)))))
                   (t (let ((e (match (nth (fx- n 1) rcs) ((ResCol e _a _t _n) e))))
                        (if (pairp (collect-aggs e nil))
                          (fail "aggregate functions are not allowed in the GROUP BY clause")
-                         (bind-expr e cx)))))))
+                         (progn (check-alias-exprs (list e) cx) (bind-expr e cx))))))))
         (bind-groupby (cdr gs) rcs cx (fx+ k 1) (cons b acc)))))
-
-  ;; Syntax of the GROUP BY terms after resolving result positions and aliases (an alias counts only when no
-  ;; source column has that name).
-  (def- groupby-asts ((gs (list Expr)) (rcs (list ResCol)) (srcs (list Source)) (acc (list Expr))) -> (list Expr)
-    (if (null gs)
-      (reverse acc)
-      (let* ((g (car gs))
-             (n (lit-int g))
-             (e (cond
-                  ((and (fx>= n 1) (fx<= n (length rcs))) (match (nth (fx- n 1) rcs) ((ResCol x _a _t _n) x)))
-                  (t (match g
-                       ((ECol tbl col)
-                        (let ((ae (if (and (equal tbl "") (null (find-unqual srcs col nil))) (alias-expr rcs col) nil)))
-                          (if ae ae g)))
-                       (_ g))))))
-        (groupby-asts (cdr gs) rcs srcs (cons e acc)))))
 
   ;; Result column position named by an ORDER BY alias, or -1.
   (def- alias-pos ((rcs (list ResCol)) (name str) (i i64)) -> i64
@@ -3109,31 +3487,20 @@
          (let* ((nout (length outs))
                 (nf (nulls-first desc nulls))
                 (n (lit-int e))
-                (apos (match e ((ECol tbl col) (if (equal tbl "") (alias-pos rcs col 0) -1)) (_ -1))))
+                (apos (match e ((ECol qual _tbl col) (if (not qual) (alias-pos rcs col 0) -1)) (_ -1))))
            (cond
              ((not (fx= n -1000000000))
               (if (or (fx< n 1) (fx> n nout))
                 (fail (cat (ordinal k) " ORDER BY term out of range - should be between 1 and " (str nout)))
                 (bind-order-single (cdr ts) rcs outs cx (fx+ k 1) (cons (SortKey (fx- n 1) desc nf) keys) hidden)))
              ((fx>= apos 0) (bind-order-single (cdr ts) rcs outs cx (fx+ k 1) (cons (SortKey apos desc nf) keys) hidden))
-             (t (let* ((b (bind-expr e cx))
+             (t (let* ((_ac (check-alias-exprs (list e) cx))
+                       (b (bind-expr e cx))
                        (p (bexpr-pos outs b 0)))
                   (if (fx>= p 0)
                     (bind-order-single (cdr ts) rcs outs cx (fx+ k 1) (cons (SortKey p desc nf) keys) hidden)
                     (bind-order-single (cdr ts) rcs outs cx (fx+ k 1)
                                        (cons (SortKey (fx+ nout (length hidden)) desc nf) keys) (cons b hidden)))))))))))
-
-  ;; Aggregate specifications for collected calls; arguments bind where aggregates are not allowed.
-  (def- bind-aggspecs ((aggs (list Expr)) (cx Bctx) (acc (list AggSpec))) -> (list AggSpec)
-    (if (null aggs)
-      (reverse acc)
-      (match (car aggs)
-        ((EFunc name args dist star)
-         (let ((code (agg-code name (length args) star)))
-           (if (and dist (not (fx= (length args) 1)))
-             (fail "DISTINCT aggregates must have exactly one argument")
-             (bind-aggspecs (cdr aggs) cx (cons (AggSpec code (bind-list args (cx-aggok cx nil) nil) dist) acc)))))
-        (_ (bind-aggspecs (cdr aggs) cx acc)))))
 
   ;; Names column1..columnN of a VALUES list.
   (def- values-names ((i i64) (n i64) (acc (list str))) -> (list str)
@@ -3148,68 +3515,221 @@
     (cond
       ((null rows) (reverse acc))
       ((not (fx= (length (car rows)) n)) (fail "all VALUES must have the same number of terms"))
-      (t (bind-rows (cdr rows) n cx (cons (bind-list (car rows) cx nil) acc)))))
+      (t (progn (check-alias-exprs (car rows) cx) (bind-rows (cdr rows) n cx (cons (bind-list (car rows) cx nil) acc))))))
 
-  ;; Binds one core: (plan, column names, affinities, sort keys, expanded result columns, aggregates over outer
-  ;; columns it holds for enclosing levels). Aggregates that subqueries take over this level's rows join its own.
+  ;; Binds one core in a single linear pass (no exponential re-binding of nested subqueries): returns the plan,
+  ;; column names, affinities, sort keys, expanded result columns and outer-aggregate references for enclosing levels.
   (def- bind-core ((c Core) (cx Bctx) (order (list OrderTerm)))
-    -> (values CorePlan (list str) (list i64) (list SortKey) (list ResCol) (list (pair i64 Expr)))
+    -> (values CorePlan (list str) (list i64) (list SortKey) (list ResCol) (list AggRef))
     (match c
       ((Core dist cols from where groupby having vals)
        (if (pairp vals)
          (let* ((n (length (car vals)))
-                (vcx (cx-level cx (cons nil (cx-scopes cx)) (cx-ctes cx)))
+                (vcx (cx-opos (cx-level cx (cons nil (cx-scopes cx)) (cons nil (cx-alctxs cx)) (cx-ctes cx)) t))
                 (brows (bind-rows vals n vcx nil)))
            (bind (keys hidden) (bind-order-single order nil (zero-exprs n nil) vcx 1 nil nil)
              (if (pairp hidden)
                (fail "1st ORDER BY term does not match any column in the result set")
                (values (CorePlan (SrcNone) 0 nil nil nil nil nil nil n nil brows) (values-names 1 n nil) (zero-list n nil)
-                       keys nil (outward (rows-reports brows nil) nil)))))
+                       keys nil (outward-oaggs (rows-oaggs brows nil) nil)))))
          (bind (src srcs width) (if (null from) (values (SrcNone) nil 0) (bind-from-item (car from) cx 0))
            (let* ((rcs (expand-cols cols srcs nil))
                   (exprs (rc-exprs rcs nil))
-                  (cands-out (collect-aggs-list exprs nil))
-                  (cands (collect-aggs-list (order-exprs order nil) (collect-aggs-list having cands-out)))
-                  (base0 (Bctx (cx-schema cx) (cons srcs (cx-scopes cx)) (cx-ctes cx) nil nil width nil nil (cx-levels cx) nil
-                               (if (fx= (cx-cm cx) 2) 2 0)))
+                  (base0 (Bctx (cx-schema cx) (cons srcs (cx-scopes cx)) (cx-ctes cx) nil width
+                               (cons nil (cx-alctxs cx)) (cx-levels cx) nil (if (fx= (cx-cm cx) 2) 2 0)))
                   (ocm (if (fx= (cx-cm cx) 0) 0 2))
-                  (own (outer-cands cands base0 nil))
-                  (local-out (local-cands cands-out base0 nil))
                   (where-cx (cx-aliases base0 rcs))
+                  (_wac (check-alias-exprs where where-cx))
                   (wb (split-and-list (bind-list where where-cx nil) nil))
                   (gb (bind-groupby groupby rcs where-cx 1 nil))
-                  (gks (groupby-asts groupby rcs srcs nil))
-                  (outs1 (bind-list exprs (cx-with-cm (out-cx base0 local-out (or (pairp groupby) (pairp local-out)) gks) ocm) nil))
-                  (disc1 (taken-here (exprs-reports outs1 nil) local-out))
-                  (agg (or (pairp groupby) (pairp local-out) (pairp disc1)))
-                  (walk (reverse (walk-aggs-list having (walk-aggs-list (order-exprs order nil) (walk-aggs-list exprs nil)))))
-                  (aggs1 (if agg (order-aggs (add-new disc1 (local-cands cands base0 nil)) walk nil) nil)))
-             (bind (outs2 hv2 keys2 hidden2) (bind-outputs exprs having order rcs groupby (cx-with-aggs base0 aggs1) agg gks ocm)
-               (let* ((disc2 (if agg (taken-here (exprs-reports (append outs2 (append hv2 hidden2)) nil) aggs1) nil))
-                      (aggs (if (null disc2) aggs1 (order-aggs (append aggs1 disc2) walk nil))))
-                 (bind (outs hv keys hidden)
-                       (if (null disc2)
-                         (values outs2 hv2 keys2 hidden2)
-                         (bind-outputs exprs having order rcs groupby (cx-with-aggs base0 aggs) agg gks ocm))
-                   (let ((specs (bind-aggspecs aggs base0 nil)))
-                     (bind (src2 wh2) (push-src src wb)
-                       (let ((rep (append own
-                                          (outward (exprs-reports (append outs (append hv (append hidden (append wb gb))))
-                                                                  (specs-reports specs (src-reports src nil)))
-                                                   nil))))
-                         (values (CorePlan (lookup-src src2 wh2) width wh2 agg gb specs hv (append outs hidden) (length outs) dist nil)
-                                 (rc-names rcs srcs nil) (bexpr-affs outs nil) keys rcs rep)))))))))))))
+                  (ocx (cx-opos (cx-aggok base0 t) t))
+                  (_oac (check-alias-exprs exprs ocx))
+                  (outs0 (bind-list exprs (cx-with-cm ocx ocm) nil))
+                  (oreps (exprs-oaggs outs0 nil))
+                  (agg (or (pairp groupby) (has-depth0 oreps)))
+                  (hcx0 (cx-opos (cx-aggok base0 agg) agg))
+                  (hcx (cx-aliases hcx0 rcs))
+                  (hv0 (if (and (pairp having) (null groupby))
+                         (fail "a GROUP BY clause is required before HAVING")
+                         (progn (check-alias-exprs having hcx) (split-and-list (bind-list having hcx nil) nil)))))
+             (bind (keys hidden0) (bind-order-single order rcs outs0 hcx 1 nil nil)
+               (let* ((all-reps (exprs-oaggs (append outs0 (append hv0 hidden0)) nil))
+                      (local-refs (collect-depth0 all-reps nil))
+                      (walk (if (null local-refs) nil
+                              (reverse (walk-aggs-list having (walk-aggs-list (order-exprs order nil) (walk-aggs-list exprs nil))))))
+                      (ordered (order-agg-refs local-refs walk nil))
+                      (aggs (refs-exprs ordered nil))
+                      (specs (refs-specs ordered nil))
+                      (outs (if (pairp aggs) (patch-exprs outs0 0 width aggs nil) outs0))
+                      (hv (if (pairp aggs) (patch-exprs hv0 0 width aggs nil) hv0))
+                      (hidden (if (pairp aggs) (patch-exprs hidden0 0 width aggs nil) hidden0))
+                      (one-row (or (and agg (null groupby)) (null from)))
+                      (keys2 (if one-row nil keys))
+                      (hidden2 (if one-row nil hidden)))
+                 (bind (src2 wh2) (push-src src wb)
+                   (let ((rep (outward-oaggs
+                                (exprs-oaggs (append outs (append hv (append hidden2 (append wb gb))))
+                                             (specs-oaggs specs (src-oaggs src nil)))
+                                nil)))
+                     (values (CorePlan (lookup-src src2 wh2) width wh2 agg gb specs hv (append outs hidden2) (length outs) dist nil)
+                             (rc-names rcs srcs nil) (bexpr-affs outs nil) keys2 rcs rep)))))))))))
 
-  ;; Context for result columns: aggregates may appear, read from the given slots.
-  (def- out-cx ((cx Bctx) (aggs (list Expr)) (agg bool) (gks (list Expr))) -> Bctx
-    (cx-opos (cx-gkeys (cx-aggok (cx-with-aggs cx aggs) agg) gks) t))
-
-  ;; Aggregate calls in the order SQLite numbers them: kept in walk order (first occurrence), any others last.
-  (def- order-aggs ((aggs (list Expr)) (walk (list Expr)) (acc (list Expr))) -> (list Expr)
+  ;; True when some AggRef targets this level (depth 0).
+  (def- has-depth0 ((rs (list AggRef))) -> bool
     (cond
-      ((null walk) (add-new aggs (reverse acc)))
-      ((and (member (car walk) aggs) (not (member (car walk) acc))) (order-aggs aggs (cdr walk) (cons (car walk) acc)))
-      (t (order-aggs aggs (cdr walk) acc))))
+      ((null rs) nil)
+      ((match (car rs) ((AggRef d _e _s) (fx= d 0))) t)
+      (t (has-depth0 (cdr rs)))))
+
+  ;; Unique depth-0 AggRefs in rs, preserving first occurrence order.
+  (def- collect-depth0 ((rs (list AggRef)) (acc (list AggRef))) -> (list AggRef)
+    (if (null rs)
+      (reverse acc)
+      (match (car rs)
+        ((AggRef d e _s)
+         (collect-depth0 (cdr rs) (if (and (fx= d 0) (not (ref-has-expr acc e))) (cons (car rs) acc) acc))))))
+
+  ;; True when an AggRef list already holds an entry for expression e.
+  (def- ref-has-expr ((rs (list AggRef)) (e Expr)) -> bool
+    (cond
+      ((null rs) nil)
+      ((match (car rs) ((AggRef _d e2 _s) (equal e2 e))) t)
+      (t (ref-has-expr (cdr rs) e))))
+
+  ;; Finds the AggRef for expression e in rs, or nil.
+  (def- find-agg-ref ((rs (list AggRef)) (e Expr)) -> (? AggRef)
+    (cond
+      ((null rs) nil)
+      ((match (car rs) ((AggRef _d e2 _s) (equal e2 e))) (car rs))
+      (t (find-agg-ref (cdr rs) e))))
+
+  ;; Orders depth-0 AggRefs by SQLite's aggregate walk order, appending any remaining entries last.
+  (def- order-agg-refs ((refs (list AggRef)) (walk (list Expr)) (acc (list AggRef))) -> (list AggRef)
+    (cond
+      ((null walk) (append-missing-refs refs (reverse acc)))
+      (t (let ((hit (find-agg-ref refs (car walk))))
+           (if (and hit (not (ref-has-expr acc (car walk))))
+             (order-agg-refs refs (cdr walk) (cons hit acc))
+             (order-agg-refs refs (cdr walk) acc))))))
+
+  ;; Appends any AggRefs from xs not already present in acc.
+  (def- append-missing-refs ((xs (list AggRef)) (acc (list AggRef))) -> (list AggRef)
+    (cond
+      ((null xs) acc)
+      ((match (car xs) ((AggRef _d e _s) (ref-has-expr acc e))) (append-missing-refs (cdr xs) acc))
+      (t (append-missing-refs (cdr xs) (append acc (list (car xs)))))))
+
+  ;; AST expressions of an ordered AggRef list.
+  (def- refs-exprs ((rs (list AggRef)) (acc (list Expr))) -> (list Expr)
+    (if (null rs) (reverse acc) (refs-exprs (cdr rs) (cons (match (car rs) ((AggRef _d e _s) e)) acc))))
+
+  ;; Bound AggSpecs of an ordered AggRef list.
+  (def- refs-specs ((rs (list AggRef)) (acc (list AggSpec))) -> (list AggSpec)
+    (if (null rs) (reverse acc) (refs-specs (cdr rs) (cons (match (car rs) ((AggRef _d _e s) s)) acc))))
+
+  ;; Patches BOuterAgg references targeting outward depth target into BCol slots (width + slot index).
+  (def- patch-expr ((e BExpr) (target i64) (width i64) (aggs (list Expr))) -> BExpr
+    (match e
+      ((BOuterAgg d ex _sp)
+       (if (fx= d target)
+         (let ((k (expr-pos aggs ex 0)))
+           (if (fx>= k 0) (BCol d (fx+ width k) 0) e))
+         e))
+      ((BUn o x) (BUn o (patch-expr x target width aggs)))
+      ((BArith o a b) (BArith o (patch-expr a target width aggs) (patch-expr b target width aggs)))
+      ((BConcat a b) (BConcat (patch-expr a target width aggs) (patch-expr b target width aggs)))
+      ((BBit o a b) (BBit o (patch-expr a target width aggs) (patch-expr b target width aggs)))
+      ((BCmp o a b f) (BCmp o (patch-expr a target width aggs) (patch-expr b target width aggs) f))
+      ((BAnd a b) (BAnd (patch-expr a target width aggs) (patch-expr b target width aggs)))
+      ((BOr a b) (BOr (patch-expr a target width aggs) (patch-expr b target width aggs)))
+      ((BNot x) (BNot (patch-expr x target width aggs)))
+      ((BIsNull x g) (BIsNull (patch-expr x target width aggs) g))
+      ((BTruth x w g) (BTruth (patch-expr x target width aggs) w g))
+      ((BBetween x lo hi a b g) (BBetween (patch-expr x target width aggs) (patch-expr lo target width aggs)
+                                          (patch-expr hi target width aggs) a b g))
+      ((BInList x items a g) (BInList (patch-expr x target width aggs) (patch-exprs items target width aggs nil) a g))
+      ((BInSet x k h m a g) (BInSet (patch-expr x target width aggs) k h m a g))
+      ((BInSub x p a g) (BInSub (patch-expr x target width aggs) (patch-plan p (fx+ target 1) width aggs) a g))
+      ((BExists p) (BExists (patch-plan p (fx+ target 1) width aggs)))
+      ((BScalar p) (BScalar (patch-plan p (fx+ target 1) width aggs)))
+      ((BLike x p esc g) (BLike (patch-expr x target width aggs) (patch-expr p target width aggs)
+                                (patch-exprs esc target width aggs nil) g))
+      ((BCase base ws af ts els) (BCase (patch-exprs base target width aggs nil) (patch-exprs ws target width aggs nil) af
+                                        (patch-exprs ts target width aggs nil) (patch-exprs els target width aggs nil)))
+      ((BCast x a) (BCast (patch-expr x target width aggs) a))
+      ((BFunc f args) (BFunc f (patch-exprs args target width aggs nil)))
+      (_ e)))
+
+  ;; Patched expression list.
+  (def- patch-exprs ((es (list BExpr)) (target i64) (width i64) (aggs (list Expr)) (acc (list BExpr))) -> (list BExpr)
+    (if (null es) (reverse acc) (patch-exprs (cdr es) target width aggs (cons (patch-expr (car es) target width aggs) acc))))
+
+  ;; Removes AggRefs at depth target from a patched plan's escaping list.
+  (def- drop-oaggs-at ((rs (list AggRef)) (target i64) (acc (list AggRef))) -> (list AggRef)
+    (if (null rs)
+      (reverse acc)
+      (match (car rs)
+        ((AggRef d _e _s) (drop-oaggs-at (cdr rs) target (if (fx= d target) acc (cons (car rs) acc)))))))
+
+  ;; True when an AggRef list contains any entry at depth target.
+  (def- has-oagg-at ((rs (list AggRef)) (target i64)) -> bool
+    (cond
+      ((null rs) nil)
+      ((match (car rs) ((AggRef d _e _s) (fx= d target))) t)
+      (t (has-oagg-at (cdr rs) target))))
+
+  ;; Function name of the first AggRef at depth target, or nil.
+  (def- oagg-name-at ((rs (list AggRef)) (target i64)) -> (? str)
+    (cond
+      ((null rs) nil)
+      ((match (car rs) ((AggRef d _e _s) (fx= d target)))
+       (match (car rs) ((AggRef _d ex _s) (match ex ((EFunc fn _a _ds _st) fn) (_ "")))))
+      (t (oagg-name-at (cdr rs) target))))
+
+  ;; Patches a nested plan when it carries an outer aggregate targeting depth target (O(1) skip otherwise).
+  ;; Once patched into BCol slots at target, records target in odepths so esc-plan keeps treating p as correlated.
+  (def- patch-plan ((p Plan) (target i64) (width i64) (aggs (list Expr))) -> Plan
+    (if (not (has-oagg-at (plan-oaggs p) target))
+      p
+      (match p
+        ((Plan cores ops sort lim off nc nm af laf oa od w)
+         (Plan (patch-cores cores target width aggs nil) ops sort (patch-exprs lim target width aggs nil)
+               (patch-exprs off target width aggs nil) nc nm af laf (drop-oaggs-at oa target nil) (add-depth target od) w)))))
+
+  ;; Patched cores.
+  (def- patch-cores ((cs (list CorePlan)) (target i64) (width i64) (aggs (list Expr)) (acc (list CorePlan))) -> (list CorePlan)
+    (if (null cs)
+      (reverse acc)
+      (match (car cs)
+        ((CorePlan src w wh agg gb specs hv outs nout dist vals)
+         (patch-cores (cdr cs) target width aggs
+                      (cons (CorePlan (patch-src src target width aggs) w (patch-exprs wh target width aggs nil) agg
+                                      (patch-exprs gb target width aggs nil) (patch-specs specs target width aggs nil)
+                                      (patch-exprs hv target width aggs nil) (patch-exprs outs target width aggs nil)
+                                      nout dist (patch-rows vals target width aggs nil))
+                            acc))))))
+
+  ;; Patched aggregate specifications.
+  (def- patch-specs ((ss (list AggSpec)) (target i64) (width i64) (aggs (list Expr)) (acc (list AggSpec))) -> (list AggSpec)
+    (if (null ss)
+      (reverse acc)
+      (match (car ss)
+        ((AggSpec f args d) (patch-specs (cdr ss) target width aggs (cons (AggSpec f (patch-exprs args target width aggs nil) d) acc))))))
+
+  ;; Patched VALUES rows.
+  (def- patch-rows ((rs (list (list BExpr))) (target i64) (width i64) (aggs (list Expr)) (acc (list (list BExpr)))) -> (list (list BExpr))
+    (if (null rs) (reverse acc) (patch-rows (cdr rs) target width aggs (cons (patch-exprs (car rs) target width aggs nil) acc))))
+
+  ;; Patched row source (FROM subqueries stay at the same target depth as their enclosing core).
+  (def- patch-src ((s Src) (target i64) (width i64) (aggs (list Expr))) -> Src
+    (match s
+      ((SrcTable tn lookup c a) (SrcTable tn (patch-exprs lookup target width aggs nil) c a))
+      ((SrcPlan p) (SrcPlan (patch-plan p target width aggs)))
+      ((SrcJoin k l r lw rw lk rk ka conds pr)
+       (SrcJoin k (patch-src l target width aggs) (patch-src r target width aggs) lw rw
+                (patch-exprs lk target width aggs nil) (patch-exprs rk target width aggs nil) ka
+                (patch-exprs conds target width aggs nil) pr))
+      (_ s)))
 
   ;; Aggregate calls met by SQLite's aggregate analysis walk (pre-order, entering subqueries), newest first.
   (def- walk-aggs ((e Expr) (acc (list Expr))) -> (list Expr)
@@ -3263,127 +3783,86 @@
       acc
       (walk-from (cdr items)
                  (match (car items)
-                   ((FSub q _a) (walk-query q acc))
+                   ((FSub q _ad _a) (walk-query q acc))
                    ((FJoin _k l r on _u _n) (walk-aggs-list on (walk-from (list r) (walk-from (list l) acc))))
                    (_ acc)))))
 
-  ;; Items of xs missing from acc, appended to it in order.
-  (def- add-new ((xs (list Expr)) (acc (list Expr))) -> (list Expr)
+  ;; True when an AggRef list already holds an entry with the same (depth, expr).
+  (def- has-agg-ref ((rs (list AggRef)) (d i64) (e Expr)) -> bool
     (cond
-      ((null xs) acc)
-      ((member (car xs) acc) (add-new (cdr xs) acc))
-      (t (add-new (cdr xs) (append acc (list (car xs)))))))
+      ((null rs) nil)
+      ((match (car rs) ((AggRef d2 e2 _s) (and (fx= d2 d) (equal e2 e)))) t)
+      (t (has-agg-ref (cdr rs) d e))))
 
-  ;; Binds result columns, HAVING and ORDER BY of a core: (outputs, HAVING conjuncts, sort keys, hidden keys).
-  ;; HAVING and ORDER BY may use aggregates only when the result columns or GROUP BY made the core an aggregate.
-  (def- bind-outputs ((exprs (list Expr)) (having (list Expr)) (order (list OrderTerm)) (rcs (list ResCol))
-                      (groupby (list Expr)) (cx Bctx) (agg bool) (gks (list Expr)) (ocm i64))
-    -> (values (list BExpr) (list BExpr) (list SortKey) (list BExpr))
-    (let* ((ocx (cx-opos (cx-gkeys (cx-aggok cx agg) gks) t))
-           (outs (bind-list exprs (cx-with-cm ocx ocm) nil))
-           (hcx (cx-aliases (cx-opos ocx agg) rcs))
-           (hv (if (and (pairp having) (null groupby))
-                 (fail "a GROUP BY clause is required before HAVING")
-                 (split-and-list (bind-list having hcx nil) nil))))
-      (bind (keys hidden) (bind-order-single order rcs outs hcx 1 nil nil)
-        (values outs hv keys hidden))))
-
-  ;; Context with a different aggregate list.
-  (def- cx-with-aggs ((cx Bctx) (aggs (list Expr))) -> Bctx
-    (match cx
-      ((Bctx sc scopes ctes _a ok w al gk lv op cm) (Bctx sc scopes ctes aggs ok w al gk lv op cm))))
-
-  ;; Aggregate calls whose arguments only use columns of enclosing levels, with the outward depth of their level.
-  (def- outer-cands ((cands (list Expr)) (cx Bctx) (acc (list (pair i64 Expr)))) -> (list (pair i64 Expr))
-    (if (null cands)
-      (reverse acc)
-      (let ((od (cand-depth (car cands) cx)))
-        (outer-cands (cdr cands) cx (if (fx> od 0) (cons (cons od (car cands)) acc) acc)))))
-
-  ;; Aggregate calls that belong to this level.
-  (def- local-cands ((cands (list Expr)) (cx Bctx) (acc (list Expr))) -> (list Expr)
-    (if (null cands)
-      (reverse acc)
-      (local-cands (cdr cands) cx (if (fx> (cand-depth (car cands) cx) 0) acc (cons (car cands) acc)))))
-
-  ;; Outward depth of the level an aggregate call belongs to (0 for this level).
-  (def- cand-depth ((e Expr) (cx Bctx)) -> i64
-    (match e
-      ((EFunc _n args _d _s) (outer-depth (bind-list args cx nil)))
-      (_ 0)))
-
-  ;; Calls reported at relative depth 0 (taken over by this level) that are not already in aggs.
-  (def- taken-here ((reps (list (pair i64 Expr))) (aggs (list Expr))) -> (list Expr)
-    (cond
-      ((null reps) nil)
-      ((and (fx= (car (car reps)) 0) (not (member (cdr (car reps)) aggs)))
-       (let ((e (cdr (car reps))))
-         (cons e (taken-here (cdr reps) (cons e aggs)))))
-      (t (taken-here (cdr reps) aggs))))
-
-  ;; Reports that reach past this level.
-  (def- outward ((reps (list (pair i64 Expr))) (acc (list (pair i64 Expr)))) -> (list (pair i64 Expr))
+  ;; Outer-aggregate references that reach past this level (depth > 0), deduplicated.
+  (def- outward-oaggs ((reps (list AggRef)) (acc (list AggRef))) -> (list AggRef)
     (cond
       ((null reps) (reverse acc))
-      ((fx> (car (car reps)) 0) (outward (cdr reps) (cons (car reps) acc)))
-      (t (outward (cdr reps) acc))))
+      (t (match (car reps)
+           ((AggRef d e _s)
+            (outward-oaggs (cdr reps) (if (and (fx> d 0) (not (has-agg-ref acc d e))) (cons (car reps) acc) acc)))))))
 
-  ;; Reports of a subquery plan seen from the level that contains it as an expression.
-  (def- sub-plan-reports ((p Plan) (acc (list (pair i64 Expr)))) -> (list (pair i64 Expr))
-    (shift-reports (plan-oaggs p) acc))
+  ;; Outer-aggregate references of a subquery plan seen from the level that contains it as an expression.
+  (def- sub-plan-oaggs ((p Plan) (acc (list AggRef))) -> (list AggRef)
+    (shift-oaggs-in (plan-oaggs p) acc))
 
-  ;; Reports moved one level inward (depth k from a subquery is k - 1 from its container).
-  (def- shift-reports ((reps (list (pair i64 Expr))) (acc (list (pair i64 Expr)))) -> (list (pair i64 Expr))
-    (if (null reps) acc (shift-reports (cdr reps) (cons (cons (fx- (car (car reps)) 1) (cdr (car reps))) acc))))
+  ;; Moves AggRefs one level inward (depth k from a subquery is k - 1 from its container).
+  (def- shift-oaggs-in ((reps (list AggRef)) (acc (list AggRef))) -> (list AggRef)
+    (if (null reps)
+      acc
+      (match (car reps)
+        ((AggRef d e sp) (shift-oaggs-in (cdr reps) (cons (AggRef (fx- d 1) e sp) acc))))))
 
-  ;; Reports of the subqueries directly inside bound expressions.
-  (def- exprs-reports ((es (list BExpr)) (acc (list (pair i64 Expr)))) -> (list (pair i64 Expr))
-    (if (null es) acc (exprs-reports (cdr es) (expr-reports (car es) acc))))
+  ;; AggRefs collected from a list of bound expressions.
+  (def- exprs-oaggs ((es (list BExpr)) (acc (list AggRef))) -> (list AggRef)
+    (if (null es) acc (exprs-oaggs (cdr es) (expr-oaggs (car es) acc))))
 
-  ;; Reports of the subqueries directly inside one bound expression.
-  (def- expr-reports ((e BExpr) (acc (list (pair i64 Expr)))) -> (list (pair i64 Expr))
+  ;; AggRefs collected from one bound expression (direct BOuterAgg nodes plus subqueries' precomputed oaggs).
+  (def- expr-oaggs ((e BExpr) (acc (list AggRef))) -> (list AggRef)
     (match e
-      ((BUn _o x) (expr-reports x acc))
-      ((BArith _o a b) (expr-reports b (expr-reports a acc)))
-      ((BConcat a b) (expr-reports b (expr-reports a acc)))
-      ((BBit _o a b) (expr-reports b (expr-reports a acc)))
-      ((BCmp _o a b _f) (expr-reports b (expr-reports a acc)))
-      ((BAnd a b) (expr-reports b (expr-reports a acc)))
-      ((BOr a b) (expr-reports b (expr-reports a acc)))
-      ((BNot x) (expr-reports x acc))
-      ((BIsNull x _g) (expr-reports x acc))
-      ((BTruth x _w _g) (expr-reports x acc))
-      ((BBetween x lo hi _a _b _g) (expr-reports hi (expr-reports lo (expr-reports x acc))))
-      ((BInList x items _a _g) (exprs-reports items (expr-reports x acc)))
-      ((BInSet x _k _h _m _a _g) (expr-reports x acc))
-      ((BInSub x p _a _g) (sub-plan-reports p (expr-reports x acc)))
-      ((BExists p) (sub-plan-reports p acc))
-      ((BScalar p) (sub-plan-reports p acc))
-      ((BLike x p esc _g) (exprs-reports esc (expr-reports p (expr-reports x acc))))
-      ((BCase ws ts els) (exprs-reports els (exprs-reports ts (exprs-reports ws acc))))
-      ((BCast x _a) (expr-reports x acc))
-      ((BFunc _f args) (exprs-reports args acc))
+      ((BOuterAgg d ex sp)
+       (let ((acc1 (cons (AggRef d ex sp) acc)))
+         (if (fx= d 0) (match sp ((AggSpec _f args _dist) (exprs-oaggs args acc1))) acc1)))
+      ((BUn _o x) (expr-oaggs x acc))
+      ((BArith _o a b) (expr-oaggs b (expr-oaggs a acc)))
+      ((BConcat a b) (expr-oaggs b (expr-oaggs a acc)))
+      ((BBit _o a b) (expr-oaggs b (expr-oaggs a acc)))
+      ((BCmp _o a b _f) (expr-oaggs b (expr-oaggs a acc)))
+      ((BAnd a b) (expr-oaggs b (expr-oaggs a acc)))
+      ((BOr a b) (expr-oaggs b (expr-oaggs a acc)))
+      ((BNot x) (expr-oaggs x acc))
+      ((BIsNull x _g) (expr-oaggs x acc))
+      ((BTruth x _w _g) (expr-oaggs x acc))
+      ((BBetween x lo hi _a _b _g) (expr-oaggs hi (expr-oaggs lo (expr-oaggs x acc))))
+      ((BInList x items _a _g) (exprs-oaggs items (expr-oaggs x acc)))
+      ((BInSet x _k _h _m _a _g) (expr-oaggs x acc))
+      ((BInSub x p _a _g) (sub-plan-oaggs p (expr-oaggs x acc)))
+      ((BExists p) (sub-plan-oaggs p acc))
+      ((BScalar p) (sub-plan-oaggs p acc))
+      ((BLike x p esc _g) (exprs-oaggs esc (expr-oaggs p (expr-oaggs x acc))))
+      ((BCase base ws _af ts els) (exprs-oaggs els (exprs-oaggs ts (exprs-oaggs ws (exprs-oaggs base acc)))))
+      ((BCast x _a) (expr-oaggs x acc))
+      ((BFunc _f args) (exprs-oaggs args acc))
       (_ acc)))
 
-  ;; Reports of the subqueries in aggregate arguments.
-  (def- specs-reports ((ss (list AggSpec)) (acc (list (pair i64 Expr)))) -> (list (pair i64 Expr))
+  ;; AggRefs of the subqueries in aggregate arguments.
+  (def- specs-oaggs ((ss (list AggSpec)) (acc (list AggRef))) -> (list AggRef)
     (if (null ss)
       acc
       (match (car ss)
-        ((AggSpec _f args _d) (specs-reports (cdr ss) (exprs-reports args acc))))))
+        ((AggSpec _f args _d) (specs-oaggs (cdr ss) (exprs-oaggs args acc))))))
 
-  ;; Reports of the subqueries in VALUES rows.
-  (def- rows-reports ((rs (list (list BExpr))) (acc (list (pair i64 Expr)))) -> (list (pair i64 Expr))
-    (if (null rs) acc (rows-reports (cdr rs) (exprs-reports (car rs) acc))))
+  ;; AggRefs of the subqueries in VALUES rows.
+  (def- rows-oaggs ((rs (list (list BExpr))) (acc (list AggRef))) -> (list AggRef)
+    (if (null rs) acc (rows-oaggs (cdr rs) (exprs-oaggs (car rs) acc))))
 
-  ;; Reports of a FROM clause: join conditions, and FROM subqueries (whose depths already count from this level's
-  ;; enclosing levels).
-  (def- src-reports ((s Src) (acc (list (pair i64 Expr)))) -> (list (pair i64 Expr))
+  ;; AggRefs of a FROM clause: join conditions, and FROM subqueries (whose depths count from enclosing levels).
+  (def- src-oaggs ((s Src) (acc (list AggRef))) -> (list AggRef)
     (match s
-      ((SrcTable _t lookup _c _a) (exprs-reports lookup acc))
+      ((SrcTable _t lookup _c _a) (exprs-oaggs lookup acc))
       ((SrcPlan p) (append (plan-oaggs p) acc))
       ((SrcJoin _k l r _lw _rw lk rk _ka conds _pr)
-       (exprs-reports conds (exprs-reports rk (exprs-reports lk (src-reports r (src-reports l acc))))))
+       (exprs-oaggs conds (exprs-oaggs rk (exprs-oaggs lk (src-oaggs r (src-oaggs l acc))))))
       (_ acc)))
 
   ;; n placeholder expressions (VALUES outputs are the row values themselves).
@@ -3405,9 +3884,9 @@
         ((ResCol x alias _t named)
          (if (or (equal x e)
                  (match e
-                   ((ECol tbl col)
-                    (or (and (equal tbl "") named (equal (string-downcase alias) col))
-                        (match x ((ECol _t2 c2) (and (equal tbl "") (equal c2 col))) (_ nil))))
+                   ((ECol qual _tbl col)
+                    (or (and (not qual) named (equal (string-downcase alias) col))
+                        (match x ((ECol _q2 _t2 c2) (and (not qual) (equal c2 col))) (_ nil))))
                    (_ nil)))
            i
            (rc-match (cdr rcs) e (fx+ i 1)))))))
@@ -3429,20 +3908,21 @@
              (fail (cat (ordinal k) " ORDER BY term does not match any column in the result set"))
              (bind-order-compound (cdr ts) rcss n (fx+ k 1) (cons (SortKey p desc (nulls-first desc nulls)) acc))))))))
 
-  ;; Binds the cores of a compound query: (plans, expanded result columns per core, outer-aggregate reports).
+  ;; Binds the trailing cores of a compound query: (plans, result columns, last core affinities, outer-agg refs).
   (def- bind-cores ((cores (list Core)) (cx Bctx) (n i64) (ps (list CorePlan)) (rcss (list (list ResCol)))
-                    (reps (list (pair i64 Expr))))
-    -> (values (list CorePlan) (list (list ResCol)) (list (pair i64 Expr)))
+                    (laffs (list i64)) (reps (list AggRef)))
+    -> (values (list CorePlan) (list (list ResCol)) (list i64) (list AggRef))
     (if (null cores)
-      (values (reverse ps) (reverse rcss) reps)
-      (bind (cp names _a _k rcs rep) (bind-core (car cores) cx nil)
+      (values (reverse ps) (reverse rcss) laffs reps)
+      (bind (cp names affs _k rcs rep) (bind-core (car cores) cx nil)
         (if (not (fx= (length names) n))
           (fail "SELECTs to the left and right of a compound operator do not have the same number of result columns")
-          (bind-cores (cdr cores) cx n (cons cp ps) (cons rcs rcss) (append rep reps))))))
+          (bind-cores (cdr cores) cx n (cons cp ps) (cons rcs rcss) affs (append rep reps))))))
 
   ;; Binds LIMIT or OFFSET (evaluated with no current row).
   (def- bind-limit ((es (list Expr)) (cx Bctx)) -> (list BExpr)
-    (bind-list es (cx-level cx (cons nil (cx-scopes cx)) (cx-ctes cx)) nil))
+    (let ((lcx (cx-level cx (cons nil (cx-scopes cx)) (cons nil (cx-alctxs cx)) (cx-ctes cx))))
+      (progn (check-alias-exprs es lcx) (bind-list es lcx nil))))
 
   ;; Binds a query in a level context (its scopes are the enclosing levels).
   (def- bind-query ((q Query) (cx0 Bctx)) -> Plan
@@ -3451,15 +3931,93 @@
        (let ((cx (bind-ctes ctes (if (and (pairp ops) (fx= (cx-cm cx0) 1)) (cx-with-cm cx0 0) cx0))))
          (if (null ops)
            (bind (cp names affs keys _rcs rep) (bind-core (car cores) cx order)
-             (let ((lim (bind-limit limit cx))
-                   (off (bind-limit offset cx)))
-               (Plan (list cp) nil keys lim off (length names) names affs rep (plan-cost (list cp) (append lim off)))))
+             (let* ((lim (bind-limit limit cx))
+                    (off (bind-limit offset cx))
+                    (extra (append lim off))
+                    (lrep (outward-oaggs (exprs-oaggs extra rep) nil))
+                    (od (plan-odepths-of (list cp) extra)))
+               (Plan (list cp) nil keys lim off (length names) names affs affs lrep od (plan-cost (list cp) extra))))
            (bind (cp0 names affs _k rcs0 rep0) (bind-core (car cores) cx nil)
-             (bind (rest rcss reps) (bind-cores (cdr cores) cx (length names) nil nil rep0)
-               (let ((lim (bind-limit limit cx))
-                     (off (bind-limit offset cx)))
-                 (Plan (cons cp0 rest) ops (bind-order-compound order (cons rcs0 rcss) (length names) 1 nil) lim off
-                       (length names) names affs reps (plan-cost (cons cp0 rest) (append lim off)))))))))))
+             (bind (rest rcss laffs reps) (bind-cores (cdr cores) cx (length names) nil nil affs rep0)
+               (let* ((lim (bind-limit limit cx))
+                      (off (bind-limit offset cx))
+                      (extra (append lim off))
+                      (all-cores (cons cp0 rest))
+                      (lrep (outward-oaggs (exprs-oaggs extra reps) nil))
+                      (od (plan-odepths-of all-cores extra)))
+                 (Plan all-cores ops (bind-order-compound order (cons rcs0 rcss) (length names) 1 nil) lim off
+                       (length names) names affs laffs lrep od (plan-cost all-cores extra))))))))))
+
+  ;; Adds a positive outward depth d to acc if not already present.
+  (def- add-depth ((d i64) (acc (list i64))) -> (list i64)
+    (if (or (fx<= d 0) (member d acc)) acc (cons d acc)))
+
+  ;; Adds each depth in ds shifted inward by shift (keeping positive depths) to acc.
+  (def- add-depths-shifted ((ds (list i64)) (shift i64) (acc (list i64))) -> (list i64)
+    (if (null ds) acc (add-depths-shifted (cdr ds) shift (add-depth (fx- (car ds) shift) acc))))
+
+  ;; Positive outward depths of all escaping references in a plan's cores and LIMIT/OFFSET expressions.
+  (def- plan-odepths-of ((cores (list CorePlan)) (extra (list BExpr))) -> (list i64)
+    (cores-odepths cores (exprs-odepths extra nil)))
+
+  ;; Escaping depths of cores added to acc.
+  (def- cores-odepths ((cs (list CorePlan)) (acc (list i64))) -> (list i64)
+    (if (null cs)
+      acc
+      (match (car cs)
+        ((CorePlan src _w wh _a gb specs hv outs _n _d vals)
+         (cores-odepths (cdr cs)
+                        (src-odepths src (exprs-odepths wh (exprs-odepths gb (specs-odepths specs (exprs-odepths hv (exprs-odepths outs (vals-odepths vals acc))))))))))))
+
+  ;; Escaping depths of a FROM source (FROM subqueries stay at the same nesting as their enclosing core).
+  (def- src-odepths ((s Src) (acc (list i64))) -> (list i64)
+    (match s
+      ((SrcPlan p) (add-depths-shifted (plan-odepths p) 0 acc))
+      ((SrcTable _t lookup _c _a) (exprs-odepths lookup acc))
+      ((SrcJoin _k l r _lw _rw lk rk _ka conds _p)
+       (exprs-odepths conds (exprs-odepths rk (exprs-odepths lk (src-odepths r (src-odepths l acc))))))
+      (_ acc)))
+
+  ;; Escaping depths of aggregate specifications added to acc.
+  (def- specs-odepths ((ss (list AggSpec)) (acc (list i64))) -> (list i64)
+    (if (null ss) acc (match (car ss) ((AggSpec _f args _d) (specs-odepths (cdr ss) (exprs-odepths args acc))))))
+
+  ;; Escaping depths of VALUES rows added to acc.
+  (def- vals-odepths ((rs (list (list BExpr))) (acc (list i64))) -> (list i64)
+    (if (null rs) acc (vals-odepths (cdr rs) (exprs-odepths (car rs) acc))))
+
+  ;; Escaping depths of a list of bound expressions added to acc.
+  (def- exprs-odepths ((es (list BExpr)) (acc (list i64))) -> (list i64)
+    (if (null es) acc (exprs-odepths (cdr es) (expr-odepths (car es) acc))))
+
+  ;; Escaping depths (>= 1) of one bound expression added to acc (subquery plans shift inward by 1).
+  (def- expr-odepths ((e BExpr) (acc (list i64))) -> (list i64)
+    (match e
+      ((BCol d _i _a) (add-depth d acc))
+      ((BOuterAgg d _e sp)
+       (match sp
+         ((AggSpec _f args _dist) (add-depths-shifted (ref-levels-list args 0 nil) (fx- 0 d) acc))))
+      ((BInSub x p _a _g) (add-depths-shifted (plan-odepths p) 1 (expr-odepths x acc)))
+      ((BExists p) (add-depths-shifted (plan-odepths p) 1 acc))
+      ((BScalar p) (add-depths-shifted (plan-odepths p) 1 acc))
+      ((BUn _o x) (expr-odepths x acc))
+      ((BArith _o a b) (expr-odepths b (expr-odepths a acc)))
+      ((BConcat a b) (expr-odepths b (expr-odepths a acc)))
+      ((BBit _o a b) (expr-odepths b (expr-odepths a acc)))
+      ((BCmp _o a b _f) (expr-odepths b (expr-odepths a acc)))
+      ((BAnd a b) (expr-odepths b (expr-odepths a acc)))
+      ((BOr a b) (expr-odepths b (expr-odepths a acc)))
+      ((BNot x) (expr-odepths x acc))
+      ((BIsNull x _g) (expr-odepths x acc))
+      ((BTruth x _w _g) (expr-odepths x acc))
+      ((BBetween x lo hi _a _b _g) (expr-odepths hi (expr-odepths lo (expr-odepths x acc))))
+      ((BInList x items _a _g) (exprs-odepths items (expr-odepths x acc)))
+      ((BInSet x _k _h _m _a _g) (expr-odepths x acc))
+      ((BLike x p esc _g) (exprs-odepths esc (expr-odepths p (expr-odepths x acc))))
+      ((BCase base ws _af ts els) (exprs-odepths els (exprs-odepths ts (exprs-odepths ws (exprs-odepths base acc)))))
+      ((BCast x _a) (expr-odepths x acc))
+      ((BFunc _f args) (exprs-odepths args acc))
+      (_ acc)))
 
   ;; Work weight of a query: one unit per core plus the weights of the subqueries it runs (each CTE reference counts
   ;; that CTE's whole weight); past 100000 it raises "query is too complex", stopping self-doubling CTE chains.
@@ -3516,7 +4074,7 @@
       ((BInList x items _a _g) (exprs-weight items (expr-weight x acc)))
       ((BInSet x _k _h _m _a _g) (expr-weight x acc))
       ((BLike x p esc _g) (exprs-weight esc (expr-weight p (expr-weight x acc))))
-      ((BCase ws ts els) (exprs-weight els (exprs-weight ts (exprs-weight ws acc))))
+      ((BCase base ws _af ts els) (exprs-weight els (exprs-weight ts (exprs-weight ws (exprs-weight base acc)))))
       ((BCast x _a) (expr-weight x acc))
       ((BFunc _f args) (exprs-weight args acc))
       (_ acc)))
@@ -3638,6 +4196,7 @@
     (match e
       ((BConst v) v)
       ((BCol d i _a) (if (fx= d 0) (at row i) (at (outer-row env d) i)))
+      ((BOuterAgg _d _e _s) (fail "internal: unpatched aggregate"))
       ((BParam n) (param-value env n))
       ((BCmp op a b aff) (compare-op op (ev a row env) (ev b row env) aff))
       ((BArith op a b) (arith op (ev a row env) (ev b row env)))
@@ -3667,18 +4226,20 @@
               (k (if (fx= r1 0) 0 (and3 r1 (truth (compare-op 10 v (ev hi row env) ahi))))))
          (tv (if neg (not3 k) k))))
       ((BInList x items aff neg)
-       (let ((v (ev x row env)))
-         (cond
-           ((null items) (SqlBool neg))
-           ((null-p v) (SqlNull))
-           (t (bind (found sawnull) (in-list-scan (apply-cmp-aff v aff) items aff row env nil)
-                (in-result found sawnull neg))))))
+       (if (null items)
+         (SqlBool neg)
+         (let ((v (ev x row env)))
+           (if (null-p v)
+             (SqlNull)
+             (bind (found sawnull) (in-list-scan (apply-cmp-aff v aff) items aff row env nil)
+               (in-result found sawnull neg))))))
       ((BInSet x keys hasnull empty aff neg)
-       (let ((v (ev x row env)))
-         (cond
-           (empty (SqlBool neg))
-           ((null-p v) (SqlNull))
-           (t (in-result (has keys (vkey (apply-cmp-aff v aff))) hasnull neg)))))
+       (if empty
+         (SqlBool neg)
+         (let ((v (ev x row env)))
+           (if (null-p v)
+             (SqlNull)
+             (in-result (has keys (vkey (apply-cmp-aff v aff))) hasnull neg)))))
       ((BInSub x plan aff neg)
        (let ((v (ev x row env))
              (rows (run-plan plan (env-push env row))))
@@ -3687,23 +4248,32 @@
            ((null-p v) (SqlNull))
            (t (bind (found sawnull) (in-rows-scan (apply-cmp-aff v aff) rows aff nil)
                 (in-result found sawnull neg))))))
-      ((BExists plan) (SqlBool (pairp (run-plan plan (env-push env row)))))
-      ((BScalar plan)
-       (let ((rows (run-plan plan (env-push env row))))
-         (if (null rows) (SqlNull) (at (car rows) 0))))
+      ((BExists plan) (SqlBool (run-exists-plan plan (env-push env row))))
+      ((BScalar plan) (run-scalar-plan plan (env-push env row)))
       ((BLike x pat esc neg)
        (let ((r (like-op (ev x row env) (ev pat row env) (if (pairp esc) (ev (car esc) row env) (SqlNull)) (pairp esc))))
          (if (and neg (not (null-p r))) (SqlBool (fx= (truth r) 0)) r)))
-      ((BCase ws ts els) (case-eval ws ts els row env))
+      ((BCase base ws affs ts els)
+       (if (pairp base)
+         (case-val-eval (ev (car base) row env) ws affs ts els row env)
+         (case-eval ws ts els row env)))
       ((BCast x aff) (cast-value (ev x row env) aff))
       ((BFunc fid args) (call-func fid args row env))))
 
-  ;; CASE evaluation: the first WHEN that is true selects its THEN.
+  ;; Searched CASE evaluation: the first WHEN that is true selects its THEN.
   (def- case-eval ((ws (list BExpr)) (ts (list BExpr)) (els (list BExpr)) (row (vec SqlValue)) (env Ctx)) -> SqlValue
     (cond
       ((null ws) (if (pairp els) (ev (car els) row env) (SqlNull)))
       ((fx= (truth (ev (car ws) row env)) 1) (ev (car ts) row env))
       (t (case-eval (cdr ws) (cdr ts) els row env))))
+
+  ;; Simple CASE evaluation: compares the once-evaluated base value against each WHEN operand under its affinity.
+  (def- case-val-eval ((bv SqlValue) (ws (list BExpr)) (affs (list i64)) (ts (list BExpr)) (els (list BExpr))
+                       (row (vec SqlValue)) (env Ctx)) -> SqlValue
+    (cond
+      ((null ws) (if (pairp els) (ev (car els) row env) (SqlNull)))
+      ((fx= (truth (compare-op 7 bv (ev (car ws) row env) (car affs))) 1) (ev (car ts) row env))
+      (t (case-val-eval bv (cdr ws) (cdr affs) (cdr ts) els row env))))
 
   ;; Bitwise operators on 64-bit two's complement integers: & | << >> (shifts past 63 saturate as in SQLite).
   (def- bit-op ((op i64) (a SqlValue) (b SqlValue)) -> SqlValue
@@ -3863,87 +4433,86 @@
           (join-loop kind (cdr lrows) rrows rw lk ka conds hm pix ptab env
                      (if (and (fx= kind 2) (not any)) (jout-add o2 (vcat lrow (null-row rw)) env) o2))))))
 
-  ;; Rows of a join: an index probe when the right side is a base table with a usable index on the single key
-  ;; column, else a hash join on the equi-join keys, else a nested loop.
+  ;; True when c is a non-subquery row-independent conjunct.
+  (def- const-cond-p ((c BExpr)) -> bool
+    (let ((sp (span-of c))) (and (not (span-sub sp)) (fx> (span-lo sp) (span-hi sp)))))
+
+  ;; True when any conjunct in cs is the integer literal 0.
+  (def- any-lit-zero ((cs (list BExpr))) -> bool
+    (cond
+      ((null cs) nil)
+      ((lit-zero-p (car cs)) t)
+      (t (any-lit-zero (cdr cs)))))
+
+  ;; Partitions conjuncts into (row-independent non-subquery constants, remaining conjuncts) in order.
+  (def- split-const-conds ((cs (list BExpr)) (consts (list BExpr)) (rest (list BExpr))) -> (values (list BExpr) (list BExpr))
+    (if (null cs)
+      (values (reverse consts) (reverse rest))
+      (let ((c (car cs)))
+        (if (const-cond-p c)
+          (split-const-conds (cdr cs) (cons c consts) rest)
+          (split-const-conds (cdr cs) consts (cons c rest))))))
+
+  ;; Strips row-independent non-subquery ON constants from inner joins on the spine of s in left-to-right order,
+  ;; appending them to consts (skipping the right side and ON clause of LEFT JOINs).
+  (def- strip-src-consts ((s Src) (consts (list BExpr))) -> (values Src (list BExpr))
+    (match s
+      ((SrcJoin kind l r lw rw lk rk ka conds probe)
+       (bind (l2 c1) (strip-src-consts l consts)
+         (if (fx= kind 2)
+           (values (SrcJoin kind l2 r lw rw lk rk ka conds probe) c1)
+           (bind (r2 c2) (strip-src-consts r c1)
+             (bind (jc rest) (split-const-conds conds nil nil)
+               (values (SrcJoin kind l2 r2 lw rw lk rk ka rest probe) (append c2 jc)))))))
+      (_ (values s consts))))
+
+  ;; Evaluates non-subquery row-independent conjuncts once, left to right, before scanning or joining: returns
+  ;; (t, remaining conjuncts) when all hold, or (nil, nil) at the first false/NULL constant conjunct.
+  (def- eval-const-conds ((cs (list BExpr)) (env Ctx) (acc (list BExpr))) -> (values bool (list BExpr))
+    (if (null cs)
+      (values t (reverse acc))
+      (let ((c (car cs)))
+        (if (const-cond-p c)
+          (if (fx= (truth (ev c (vec) env)) 1)
+            (eval-const-conds (cdr cs) env acc)
+            (values nil nil))
+          (eval-const-conds (cdr cs) env (cons c acc))))))
+
+  ;; Evaluates WHERE and inner-join ON row-independent constants in SQLite's left-to-right order (folding any
+  ;; literal 0 conjunct across the whole spine to false without evaluating earlier constants).
+  (def- eval-core-consts ((wh (list BExpr)) (src Src) (env Ctx)) -> (values bool Src (list BExpr))
+    (bind (wc wh1) (split-const-conds wh nil nil)
+      (bind (src1 sc) (strip-src-consts src wc)
+        (if (any-lit-zero sc)
+          (values nil src1 nil)
+          (bind (ok _rem) (eval-const-conds sc env nil)
+            (if ok (values t src1 wh1) (values nil src1 nil)))))))
+
+  ;; Rows of a join: runs an index probe when the right side is a base table with a usable index, else a hash join,
+  ;; else a nested loop (for LEFT JOIN, first evaluates any inner-join ON constants inside the right subtree).
   (def- join-rows ((kind i64) (l Src) (r Src) (lw i64) (rw i64) (lk (list BExpr)) (rk (list BExpr)) (ka (list i64))
                    (conds (list BExpr)) (probe i64) (env Ctx)) -> (list (vec SqlValue))
-    (let* ((lrows (src-rows l env))
-           (ptb (if (fx>= probe 0)
-                  (match r ((SrcTable name _l _c _a) (find-table (ctx-schema env) name)) (_ nil))
-                  nil))
-           (pix (if ptb (find-index (table-indexes ptb) probe) nil)))
-      (if (and ptb pix)
-        (join-loop kind lrows nil rw lk ka conds (map) pix ptb env (make-jout nil 0))
-        (let ((rrows (src-rows r env)))
-          (join-loop kind lrows rrows rw lk ka conds (if (null lk) (map) (build-hash rrows rk ka env (map))) nil
-                     nil env (make-jout nil 0))))))
+    (let ((lrows (src-rows l env)))
+      (bind (rok r1 _rem) (if (fx= kind 2) (eval-core-consts nil r env) (values t r nil))
+        (if (not rok)
+          (join-loop kind lrows nil rw nil ka conds (map) nil nil env (make-jout nil 0))
+          (let* ((ptb (if (fx>= probe 0)
+                        (match r1 ((SrcTable name _l _c _a) (find-table (ctx-schema env) name)) (_ nil))
+                        nil))
+                 (pix (if ptb (find-index (table-indexes ptb) probe) nil)))
+            (if (and ptb pix)
+              (join-loop kind lrows nil rw lk ka conds (map) pix ptb env (make-jout nil 0))
+              (let ((rrows (src-rows r1 env)))
+                (join-loop kind lrows rrows rw lk ka conds (if (null lk) (map) (build-hash rrows rk ka env (map))) nil
+                           nil env (make-jout nil 0)))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Uncorrelated subquery hoisting
   ;; ---------------------------------------------------------------------------
 
-  ;; True when an expression at nesting n references a row outside the query that holds it.
-  (def- esc-expr ((e BExpr) (n i64)) -> bool
-    (match e
-      ((BCol d _i _a) (fx> d n))
-      ((BUn _o x) (esc-expr x n))
-      ((BArith _o a b) (or (esc-expr a n) (esc-expr b n)))
-      ((BConcat a b) (or (esc-expr a n) (esc-expr b n)))
-      ((BBit _o a b) (or (esc-expr a n) (esc-expr b n)))
-      ((BCmp _o a b _f) (or (esc-expr a n) (esc-expr b n)))
-      ((BAnd a b) (or (esc-expr a n) (esc-expr b n)))
-      ((BOr a b) (or (esc-expr a n) (esc-expr b n)))
-      ((BNot x) (esc-expr x n))
-      ((BIsNull x _g) (esc-expr x n))
-      ((BTruth x _w _g) (esc-expr x n))
-      ((BBetween x lo hi _a _b _g) (or (esc-expr x n) (esc-expr lo n) (esc-expr hi n)))
-      ((BInList x items _a _g) (or (esc-expr x n) (esc-list items n)))
-      ((BInSet x _k _h _m _a _g) (esc-expr x n))
-      ((BInSub x p _a _g) (or (esc-expr x n) (esc-plan p (fx+ n 1))))
-      ((BExists p) (esc-plan p (fx+ n 1)))
-      ((BScalar p) (esc-plan p (fx+ n 1)))
-      ((BLike x p esc _g) (or (esc-expr x n) (esc-expr p n) (esc-list esc n)))
-      ((BCase ws ts els) (or (esc-list ws n) (esc-list ts n) (esc-list els n)))
-      ((BCast x _a) (esc-expr x n))
-      ((BFunc _f args) (esc-list args n))
-      (_ nil)))
-
-  ;; True when some expression of a list escapes.
-  (def- esc-list ((es (list BExpr)) (n i64)) -> bool
-    (cond
-      ((null es) nil)
-      ((esc-expr (car es) n) t)
-      (t (esc-list (cdr es) n))))
-
-  ;; True when a plan evaluated at nesting n references rows outside itself.
-  (def- esc-plan ((p Plan) (n i64)) -> bool
-    (match p
-      ((Plan cores _o _s lim off _nc _nm _af _oa _w) (or (esc-cores cores n) (esc-list lim n) (esc-list off n)))))
-
-  ;; True when some core escapes.
-  (def- esc-cores ((cs (list CorePlan)) (n i64)) -> bool
-    (if (null cs)
-      nil
-      (match (car cs)
-        ((CorePlan src _w wh _a gb specs hv outs _no _d vals)
-         (or (esc-src src n) (esc-list wh n) (esc-list gb n) (esc-specs specs n) (esc-list hv n) (esc-list outs n)
-             (esc-rows vals n) (esc-cores (cdr cs) n))))))
-
-  ;; True when some aggregate argument escapes.
-  (def- esc-specs ((ss (list AggSpec)) (n i64)) -> bool
-    (if (null ss) nil (or (match (car ss) ((AggSpec _f args _d) (esc-list args n))) (esc-specs (cdr ss) n))))
-
-  ;; True when some VALUES row escapes.
-  (def- esc-rows ((rs (list (list BExpr))) (n i64)) -> bool
-    (if (null rs) nil (or (esc-list (car rs) n) (esc-rows (cdr rs) n))))
-
-  ;; True when a row source escapes (FROM subqueries run at the same nesting as their core).
-  (def- esc-src ((s Src) (n i64)) -> bool
-    (match s
-      ((SrcTable _t lookup _c _a) (esc-list lookup n))
-      ((SrcPlan p) (esc-plan p n))
-      ((SrcJoin _k l r _lw _rw lk rk _ka conds _p) (or (esc-src l n) (esc-src r n) (esc-list lk n) (esc-list rk n) (esc-list conds n)))
-      (_ nil)))
+  ;; True when a plan references rows or aggregates outside itself (O(1) via precomputed odepths and oaggs).
+  (def- esc-plan ((p Plan)) -> bool
+    (or (pairp (plan-odepths p)) (pairp (plan-oaggs p))))
 
   ;; Key set of the first column of subquery rows after the comparison affinity, and whether a NULL was seen.
   (def- rows-keyset ((rows (list (vec SqlValue))) (aff i64) (m (map SqlValue bool)) (hasnull bool)) -> (values (map SqlValue bool) bool)
@@ -3959,17 +4528,13 @@
   (def- hoist ((e BExpr) (env Ctx)) -> BExpr
     (match e
       ((BInSub x p aff neg)
-       (if (esc-plan p 0)
+       (if (esc-plan p)
          (BInSub (hoist x env) p aff neg)
          (let ((rows (run-plan p env)))
            (bind (keys hasnull) (rows-keyset rows aff (map) nil)
              (BInSet (hoist x env) keys hasnull (null rows) aff neg)))))
-      ((BExists p) (if (esc-plan p 0) e (BConst (SqlBool (pairp (run-plan p env))))))
-      ((BScalar p)
-       (if (esc-plan p 0)
-         e
-         (let ((rows (run-plan p env)))
-           (BConst (if (null rows) (SqlNull) (at (car rows) 0))))))
+      ((BExists p) (if (esc-plan p) e (BConst (SqlBool (run-exists-plan p env)))))
+      ((BScalar p) (if (esc-plan p) e (BConst (run-scalar-plan p env))))
       ((BUn o x) (BUn o (hoist x env)))
       ((BArith o a b) (BArith o (hoist a env) (hoist b env)))
       ((BConcat a b) (BConcat (hoist a env) (hoist b env)))
@@ -3981,10 +4546,10 @@
       ((BIsNull x g) (BIsNull (hoist x env) g))
       ((BTruth x w g) (BTruth (hoist x env) w g))
       ((BBetween x lo hi a b g) (BBetween (hoist x env) (hoist lo env) hi a b g))
-      ((BInList x items a g) (BInList (hoist x env) (hoist-first items env) a g))
-      ((BInSet x k h m a g) (BInSet (hoist x env) k h m a g))
+      ((BInList x items a g) (if (null items) (BConst (SqlBool g)) (BInList (hoist x env) (hoist-first items env) a g)))
+      ((BInSet x k h m a g) (if m (BConst (SqlBool g)) (BInSet (hoist x env) k h m a g)))
       ((BLike x p esc g) (BLike (hoist x env) (hoist p env) (hoist-list esc env nil) g))
-      ((BCase ws ts els) (BCase (hoist-first ws env) ts els))
+      ((BCase base ws af ts els) (BCase (hoist-list base env nil) (hoist-first ws env) af ts els))
       ((BCast x a) (BCast (hoist x env) a))
       ((BFunc f args) (BFunc f (if (or (fx= f 10) (fx= f 11) (fx= f 18)) (hoist-first args env) (hoist-list args env nil))))
       (_ e)))
@@ -4203,36 +4768,38 @@
   (def- agg-values ((specs (list AggSpec)) (rows (list (vec SqlValue))) (env Ctx) (acc (list SqlValue))) -> (list SqlValue)
     (if (null specs) (reverse acc) (agg-values (cdr specs) rows env (cons (agg-value (car specs) rows env) acc))))
 
-  ;; Last min() or max() aggregate of a core, or nil.
-  (def- last-minmax ((specs (list AggSpec)) (found (? AggSpec))) -> (? AggSpec)
-    (cond
-      ((null specs) found)
-      ((match (car specs) ((AggSpec code _a _d) (or (fx= code 5) (fx= code 6)))) (last-minmax (cdr specs) (car specs)))
-      (t (last-minmax (cdr specs) found))))
-
-  ;; Row that supplies a group's bare columns: the first row, or with a min() or max() aggregate the row where the
-  ;; last such aggregate last took a new value (SQLite skips loading bare columns when it keeps its best).
-  (def- rep-row ((rows (list (vec SqlValue))) (m (? AggSpec)) (env Ctx)) -> (vec SqlValue)
-    (if (null m)
-      (car rows)
-      (match m
-        ((AggSpec code args _d) (rep-loop rows (car args) (if (fx= code 5) -1 1) env (SqlNull) (car rows))))))
-
-  ;; Walks a group for rep-row, tracking the aggregate's best value.
-  (def- rep-loop ((rows (list (vec SqlValue))) (arg BExpr) (want i64) (env Ctx) (best SqlValue) (rep (vec SqlValue))) -> (vec SqlValue)
+  ;; Single-pass min() (want = -1) or max() (want = 1) over a non-empty group: evaluates arg once per row and
+  ;; returns both the aggregate value and the row where the aggregate last updated (SQLite's bare-column rule).
+  (def- minmax-rep-loop ((rows (list (vec SqlValue))) (arg BExpr) (want i64) (env Ctx) (best SqlValue)
+                         (rep (vec SqlValue))) -> (values SqlValue (vec SqlValue))
     (if (null rows)
-      rep
+      (values best rep)
       (let ((v (ev arg (car rows) env)))
         (cond
-          ((null-p v) (rep-loop (cdr rows) arg want env best (if (null-p best) (car rows) rep)))
-          ((or (null-p best) (fx= (vcompare v best) want)) (rep-loop (cdr rows) arg want env v (car rows)))
-          (t (rep-loop (cdr rows) arg want env best rep))))))
+          ((null-p v) (minmax-rep-loop (cdr rows) arg want env best (if (null-p best) (car rows) rep)))
+          ((or (null-p best) (fx= (vcompare v best) want)) (minmax-rep-loop (cdr rows) arg want env v (car rows)))
+          (t (minmax-rep-loop (cdr rows) arg want env best rep))))))
 
-  ;; Post-aggregation row of a group: its last row (NULLs for an empty group), the aggregate values, then the
-  ;; GROUP BY key values of its first row.
-  (def- group-row ((rows (list (vec SqlValue))) (width i64) (specs (list AggSpec)) (gb (list BExpr)) (env Ctx)) -> (vec SqlValue)
-    (vcat (if (null rows) (null-row width) (rep-row rows (last-minmax specs nil) env))
-          (apply vec (append (agg-values specs rows env nil) (if (null rows) nil (eval-row gb (car rows) env nil))))))
+  ;; Evaluates every aggregate of a non-empty group in one pass, updating rep on each min()/max() so the last
+  ;; min()/max() supplies the bare-column row without re-evaluating its argument.
+  (def- agg-values-rep ((specs (list AggSpec)) (rows (list (vec SqlValue))) (env Ctx) (acc (list SqlValue))
+                        (rep (vec SqlValue))) -> (values (list SqlValue) (vec SqlValue))
+    (if (null specs)
+      (values (reverse acc) rep)
+      (match (car specs)
+        ((AggSpec code args _d)
+         (if (or (fx= code 5) (fx= code 6))
+           (bind (best new-rep) (minmax-rep-loop rows (car args) (if (fx= code 5) -1 1) env (SqlNull) (car rows))
+             (agg-values-rep (cdr specs) rows env (cons best acc) new-rep))
+           (agg-values-rep (cdr specs) rows env (cons (agg-value (car specs) rows env) acc) rep))))))
+
+  ;; Post-aggregation row of a group: its representative row (NULLs for an empty group, first row, or the row of
+  ;; the last min()/max() update computed in the same pass) followed by the aggregate values.
+  (def- group-row ((rows (list (vec SqlValue))) (width i64) (specs (list AggSpec)) (env Ctx)) -> (vec SqlValue)
+    (if (null rows)
+      (vcat (null-row width) (apply vec (agg-values specs nil env nil)))
+      (bind (vals rep) (agg-values-rep specs rows env nil (car rows))
+        (vcat rep (apply vec vals)))))
 
   ;; Groups rows by key: the row lists of the groups (rows in input order) sorted by key.
   (def- group-rows ((rows (list (vec SqlValue))) (gb (list BExpr)) (env Ctx)) -> (list (list (vec SqlValue)))
@@ -4272,50 +4839,78 @@
     (if (null ks) (reverse acc) (group-lists (cdr ks) m (cons (reverse (get-or m (car ks) nil)) acc))))
 
   ;; Post-aggregation rows of every group.
-  (def- group-posts ((groups (list (list (vec SqlValue)))) (width i64) (specs (list AggSpec)) (gb (list BExpr)) (env Ctx) (acc (list (vec SqlValue)))) -> (list (vec SqlValue))
-    (if (null groups) (reverse acc) (group-posts (cdr groups) width specs gb env (cons (group-row (car groups) width specs gb env) acc))))
+  (def- group-posts ((groups (list (list (vec SqlValue)))) (width i64) (specs (list AggSpec)) (env Ctx) (acc (list (vec SqlValue)))) -> (list (vec SqlValue))
+    (if (null groups) (reverse acc) (group-posts (cdr groups) width specs env (cons (group-row (car groups) width specs env) acc))))
+
+  ;; Rows passing every predicate, stopping once need rows have matched.
+  (def- filter-rows-limit ((rows (list (vec SqlValue))) (conds (list BExpr)) (env Ctx) (need i64) (n i64) (acc (list (vec SqlValue)))) -> (list (vec SqlValue))
+    (cond
+      ((or (fx>= n need) (null rows)) (reverse acc))
+      ((or (null conds) (all-true conds (car rows) env))
+       (progn
+         (check-rows (fx+ n 1) env)
+         (filter-rows-limit (cdr rows) conds env need (fx+ n 1) (cons (car rows) acc))))
+      (t (filter-rows-limit (cdr rows) conds env need n acc))))
 
   ;; Rows of a SELECT core (outputs followed by hidden sort keys).
   (def- run-core ((c CorePlan) (env Ctx)) -> (list (vec SqlValue))
+    (run-core-lim c 0 -1 env))
+
+  ;; Rows of a SELECT core, optionally slicing by OFFSET skip and LIMIT take before projecting output columns
+  ;; (only used when there is no ORDER BY or DISTINCT, matching SQLite's pre-projection OFFSET/LIMIT).
+  (def- run-core-lim ((c CorePlan) (skip i64) (take i64) (env Ctx)) -> (list (vec SqlValue))
     (match c
       ((CorePlan src width where agg gb specs having outs nout dist vals)
        (if (pairp vals)
          (progn
            (check-rows (length vals) env)
-           (values-rows vals env nil))
-         (let* ((srows (src-rows src env))
-                (rows (if (null srows) nil (filter-rows srows (hoist-maybe where env) env nil)))
-                (_c (check-rows (length rows) env))
-                (out (cond
-                       (agg
-                        (let* ((gb2 (if (null rows) gb (hoist-maybe gb env)))
-                               (groups (if (null gb2) (list rows) (group-rows rows gb2 env)))
-                               (posts0 (group-posts groups width (if (null rows) specs (hoist-specs specs env nil)) gb2 env nil))
-                               (posts (if (or (null posts0) (null having)) posts0 (filter-rows posts0 (hoist-maybe having env) env nil))))
-                          (if (null posts) nil (project-rows posts (hoist-maybe outs env) env nil))))
-                       ((null rows) nil)
-                       (t (project-rows rows (hoist-maybe outs env) env nil)))))
-           (if dist (dedupe out nout (map) nil) out))))))
+           (let* ((v1 (if (fx> skip 0) (drop-list vals skip) vals))
+                  (v2 (if (fx>= take 0) (take-n v1 take nil) v1)))
+             (values-rows v2 env nil)))
+         (bind (ok src1 wh1) (eval-core-consts where src env)
+           (let* ((srows (if ok (src-rows src1 env) nil))
+                  (rows (if (null srows) nil (filter-rows srows (hoist-maybe wh1 env) env nil)))
+                  (_c (check-rows (length rows) env))
+                  (out (cond
+                         (agg
+                          (let* ((gb2 (if (null rows) gb (hoist-maybe gb env)))
+                                 (groups (if (null gb2) (list rows) (group-rows rows gb2 env)))
+                                 (posts0 (group-posts groups width (if (null rows) specs (hoist-specs specs env nil)) env nil))
+                                 (posts (if (or (null posts0) (null having)) posts0 (filter-rows posts0 (hoist-maybe having env) env nil)))
+                                 (p1 (if (fx> skip 0) (drop-list posts skip) posts))
+                                 (p2 (if (fx>= take 0) (take-n p1 take nil) p1)))
+                            (if (null p2) nil (project-rows p2 (hoist-maybe outs env) env nil))))
+                         ((null rows) nil)
+                         (t (let* ((r1 (if (fx> skip 0) (drop-list rows skip) rows))
+                                   (r2 (if (fx>= take 0) (take-n r1 take nil) r1)))
+                              (if (null r2) nil (project-rows r2 (hoist-maybe outs env) env nil)))))))
+             (if dist (dedupe out nout (map) nil) out)))))))
 
   ;; Rows of a VALUES list.
   (def- values-rows ((vals (list (list BExpr))) (env Ctx) (acc (list (vec SqlValue)))) -> (list (vec SqlValue))
     (if (null vals) (reverse acc) (values-rows (cdr vals) env (cons (project-row (car vals) (vec) env) acc))))
 
-  ;; Combines core results with compound operators; set operators return distinct rows in sorted order.
-  (def- run-compound ((acc (list (vec SqlValue))) (cores (list CorePlan)) (ops (list i64)) (n i64) (env Ctx)) -> (list (vec SqlValue))
+  ;; Combines core results with compound operators: without ORDER BY, set operators keep the last equal row (SQLite's
+  ;; temp B-tree); with ORDER BY, each arm keeps its first equal row, UNION favors the right arm on cross-arm ties,
+  ;; and INTERSECT/EXCEPT keep the left arm's first row (SQLite's multiSelectOrderBy).
+  (def- run-compound ((acc (list (vec SqlValue))) (cores (list CorePlan)) (ops (list i64)) (n i64) (ordered bool) (env Ctx)) -> (list (vec SqlValue))
     (if (null ops)
       acc
       (let* ((rows (run-core (car cores) env))
              (op (car ops))
              (r (cond
                   ((fx= op 2) (append acc rows))
-                  ((fx= op 1) (dedupe (append acc rows) n (map) nil))
-                  ((fx= op 3) (filter-set (dedupe acc n (map) nil) n (row-set rows n (map)) t nil))
-                  (t (filter-set (dedupe acc n (map) nil) n (row-set rows n (map)) nil nil))))
+                  ((fx= op 1)
+                   (if ordered
+                     (dedupe (append (dedupe rows n (map) nil) (dedupe acc n (map) nil)) n (map) nil)
+                     (dedupe (reverse (append acc rows)) n (map) nil)))
+                  ((fx= op 3)
+                   (filter-set (dedupe (if ordered acc (reverse acc)) n (map) nil) n (row-set rows n (map)) t nil))
+                  (t (filter-set (dedupe (if ordered acc (reverse acc)) n (map) nil) n (row-set rows n (map)) nil nil))))
              (r2 (if (fx= op 2) r (sort-rows r (length r) (all-keys 0 n nil)))))
         (progn
           (check-rows (length r2) env)
-          (run-compound r2 (cdr cores) (cdr ops) n env)))))
+          (run-compound r2 (cdr cores) (cdr ops) n ordered env)))))
 
   ;; LIMIT or OFFSET value: an integer after numeric affinity, else "datatype mismatch".
   (def- limit-value ((es (list BExpr)) (env Ctx) (dflt i64)) -> i64
@@ -4330,19 +4925,87 @@
              (t x))))
         (_ (fail "datatype mismatch")))))
 
+  ;; True when a core has DISTINCT set.
+  (def- core-dist-p ((c CorePlan)) -> bool
+    (match c
+      ((CorePlan _s _w _wh _a _g _sp _h _o _n dist _v) dist)))
+
   ;; Rows of a query plan (width = its column count).
   (def- run-plan ((p Plan) (env Ctx)) -> (list (vec SqlValue))
     (match p
-      ((Plan cores ops sort lim off ncols _n _a _oa _w)
+      ((Plan cores ops sort lim off ncols _n _a _la _oa _od _w)
        (let ((lv (limit-value lim env -1)))
          (if (fx= lv 0)
            nil
-           (let* ((ov (limit-value off env 0))
-                  (rows0 (if (null ops) (run-core (car cores) env) (run-compound (run-core (car cores) env) (cdr cores) ops ncols env)))
-                  (rows1 (if (pairp sort) (sort-rows rows0 (length rows0) sort) rows0))
-                  (rows2 (if (fx> ov 0) (drop-list rows1 ov) rows1))
-                  (rows3 (if (fx>= lv 0) (take-n rows2 lv nil) rows2)))
-             (if (and (null ops) (core-hidden-p (car cores))) (trim-rows rows3 ncols nil) rows3)))))))
+           (let ((ov (limit-value off env 0)))
+             (if (and (null ops) (null sort) (not (core-dist-p (car cores))))
+               (run-core-lim (car cores) ov lv env)
+               (let* ((rows0 (if (null ops) (run-core (car cores) env) (run-compound (run-core (car cores) env) (cdr cores) ops ncols (pairp sort) env)))
+                      (rows1 (if (pairp sort) (sort-rows rows0 (length rows0) sort) rows0))
+                      (rows2 (if (fx> ov 0) (drop-list rows1 ov) rows1))
+                      (rows3 (if (fx>= lv 0) (take-n rows2 lv nil) rows2)))
+                 (if (and (null ops) (core-hidden-p (car cores))) (trim-rows rows3 ncols nil) rows3)))))))))
+
+  ;; Evaluates an EXISTS subquery without computing unreturned result columns, DISTINCT, ORDER BY or rows past the
+  ;; first match (matching SQLite's IgnorableOrderby).
+  (def- run-exists-plan ((p Plan) (env Ctx)) -> bool
+    (match p
+      ((Plan cores ops _sort lim off _ncols _n _a _la _oa _od _w)
+       (if (pairp ops)
+         (pairp (run-plan p env))
+         (let ((lv (limit-value lim env -1)))
+           (if (fx= lv 0)
+             nil
+             (let ((ov (limit-value off env 0)))
+               (match (car cores)
+                 ((CorePlan src width where agg gb specs having _outs _nout _dist vals)
+                  (let ((need (if (fx> ov 0) (fx+ ov 1) 1)))
+                    (cond
+                      ((pairp vals) (progn (check-rows (length vals) env) (fx>= (length vals) need)))
+                      (agg
+                       (bind (ok src1 wh1) (eval-core-consts where src env)
+                         (let* ((srows (if ok (src-rows src1 env) nil))
+                                (rows (if (null srows) nil (filter-rows srows (hoist-maybe wh1 env) env nil)))
+                                (_c (check-rows (length rows) env))
+                                (gb2 (if (null rows) gb (hoist-maybe gb env)))
+                                (groups (if (null gb2) (list rows) (group-rows rows gb2 env)))
+                                (posts0 (group-posts groups width (if (null rows) specs (hoist-specs specs env nil)) env nil))
+                                (posts (if (or (null posts0) (null having)) posts0 (filter-rows-limit posts0 (hoist-maybe having env) env need 0 nil))))
+                           (fx>= (length posts) need))))
+                      (t (bind (ok src1 wh1) (eval-core-consts where src env)
+                           (let* ((srows (if ok (src-rows src1 env) nil))
+                                  (rows (if (null srows) nil (filter-rows-limit srows (hoist-maybe wh1 env) env need 0 nil))))
+                             (fx>= (length rows) need)))))))))))))))
+
+  ;; Evaluates a scalar subquery, stopping once the first output row is reached when no ordering requires all rows.
+  (def- run-scalar-plan ((p Plan) (env Ctx)) -> SqlValue
+    (match p
+      ((Plan cores ops sort lim off _ncols _n _a _la _oa _od _w)
+       (if (or (pairp ops) (pairp sort))
+         (let ((rows (run-plan p env)))
+           (if (null rows) (SqlNull) (at (car rows) 0)))
+         (let ((lv (limit-value lim env -1)))
+           (if (fx= lv 0)
+             (SqlNull)
+             (let ((ov (limit-value off env 0)))
+               (match (car cores)
+                 ((CorePlan src _width where agg _gb _specs _having outs _nout dist vals)
+                  (let ((skip (if (fx> ov 0) ov 0))
+                        (need (if (fx> ov 0) (fx+ ov 1) 1)))
+                    (cond
+                      ((pairp vals)
+                       (progn
+                         (check-rows (length vals) env)
+                         (let ((rem (drop-list vals skip)))
+                           (if (null rem) (SqlNull) (ev (car (car rem)) (vec) env)))))
+                      ((or agg (and dist (fx> skip 0)))
+                       (let ((rows (run-plan p env)))
+                         (if (null rows) (SqlNull) (at (car rows) 0))))
+                      (t (bind (ok src1 wh1) (eval-core-consts where src env)
+                           (let* ((srows (if ok (src-rows src1 env) nil))
+                                  (rows (if (null srows) nil (filter-rows-limit srows (hoist-maybe wh1 env) env need 0 nil)))
+                                  (rem (drop-list rows skip)))
+                             (if (null rem) (SqlNull) (ev (car (hoist-maybe outs env)) (car rem) env))))))))))))))))
 
   ;; True when a core carries hidden sort columns.
   (def- core-hidden-p ((c CorePlan)) -> bool
@@ -4461,14 +5124,14 @@
              (en (if (fx= mode 2) n (trim-right s st n set))))
         (SqlText (sub s st en)))))
 
-  ;; instr(x, y): 1-based character position of y in x, 0 when absent.
+  ;; instr(x, y): 1-based character position of y in x (counting NUL bytes as characters, like SQLite), 0 when absent.
   (def- instr-fn ((x SqlValue) (y SqlValue)) -> SqlValue
     (if (or (null-p x) (null-p y))
       (SqlNull)
       (let* ((s (to-text x))
              (f (to-text y))
              (k (string-find s f 0)))
-        (sql-int (if (fx< k 0) 0 (fx+ 1 (char-count (sub s 0 k) 0 k 0)))))))
+        (sql-int (if (fx< k 0) 0 (fx+ 1 (char-count-all (sub s 0 k) 0 k 0)))))))
 
   ;; replace(x, y, z): every occurrence of y in x replaced by z; an empty y returns x itself (any type).
   (def- replace-fn ((x SqlValue) (y SqlValue) (z SqlValue)) -> SqlValue
@@ -4646,18 +5309,18 @@
   (def- char-count-all ((s str) (i i64) (n i64) (k i64)) -> i64
     (if (fx>= i n) k (char-count-all s (fx+ i (char-len s i n)) n (fx+ k 1))))
 
-  ;; x LIKE pattern [ESCAPE e]: NULL when an operand is NULL; the escape must be a single character.
+  ;; x LIKE pattern [ESCAPE e]: checks pattern length limit first, then non-NULL single-char escape, then NULLs.
   (def- like-op ((x SqlValue) (pat SqlValue) (esc SqlValue) (has-esc bool)) -> SqlValue
-    (cond
-      ((or (null-p x) (null-p pat) (and has-esc (null-p esc))) (SqlNull))
-      (t (let ((e (if has-esc (to-text esc) ""))
-               (s (to-text x))
-               (p (to-text pat)))
-           (cond
-             ((and has-esc (not (fx= (char-count-all e 0 (len e) 0) 1)))
-              (fail "ESCAPE expression must be a single character"))
-             ((fx> (len p) 50000) (fail "LIKE or GLOB pattern too complex"))
-             (t (SqlBool (like-match s (len s) p (len p) e 0 0 -1 0))))))))
+    (let* ((p (if (null-p pat) "" (to-text pat)))
+           (_pc (if (and (not (null-p pat)) (fx> (len p) 50000)) (fail "LIKE or GLOB pattern too complex") nil))
+           (e (if (and has-esc (not (null-p esc))) (to-text esc) ""))
+           (_ec (if (and has-esc (not (null-p esc)) (not (fx= (char-count-all e 0 (len e) 0) 1)))
+                  (fail "ESCAPE expression must be a single character")
+                  nil)))
+      (if (or (null-p x) (null-p pat) (and has-esc (null-p esc)))
+        (SqlNull)
+        (let ((s (to-text x)))
+          (SqlBool (like-match s (len s) p (len p) e 0 0 -1 0))))))
 
   ;; Hex text (uppercase) of the bytes of a value's text form.
   (def- hex-fn ((x SqlValue)) -> SqlValue
@@ -4720,7 +5383,57 @@
 
   ;; Top-level binder context.
   (def- top-cx ((sc Schema)) -> Bctx
-    (Bctx sc nil nil nil nil 0 nil nil nil nil 0))
+    (Bctx sc nil nil nil 0 nil nil nil 0))
+
+  ;; True when a table or index name starts with the reserved "sqlite_" prefix (ASCII case-insensitive).
+  (def- reserved-obj-p ((name str)) -> bool
+    (string-eq-at (string-downcase name) 0 "sqlite_"))
+
+  ;; True when any table in the catalog owns an auto-index with lowercase name k.
+  (def- has-auto-index-p ((sc Schema) (k str)) -> bool
+    (match sc
+      ((Schema tabs _ixs) (tables-have-auto-index tabs (map-keys tabs) k))))
+
+  ;; Walks table map keys looking for an auto-index named k.
+  (def- tables-have-auto-index ((tabs (map str Table)) (ks (list str)) (k str)) -> bool
+    (cond
+      ((null ks) nil)
+      ((indexes-have-auto (table-indexes (get tabs (car ks))) k) t)
+      (t (tables-have-auto-index tabs (cdr ks) k))))
+
+  ;; True when an index list contains an auto-index with lowercase name k.
+  (def- indexes-have-auto ((ixs (list Index)) (k str)) -> bool
+    (cond
+      ((null ixs) nil)
+      ((match (car ixs) ((Index n _c _u auto _e) (and auto (equal (string-downcase n) k)))) t)
+      (t (indexes-have-auto (cdr ixs) k))))
+
+  ;; True when a DEFAULT expression contains no column references, parameters or subqueries (constant per SQLite).
+  (def- default-const-p ((e Expr)) -> bool
+    (match e
+      ((ECol _q _t _c) nil)
+      ((EStar _q _t) nil)
+      ((EParam _n) nil)
+      ((EInSel _x _q _n) nil)
+      ((EExists _q) nil)
+      ((ESub _q) nil)
+      ((EUn _o x) (default-const-p x))
+      ((EBin _o a b) (and (default-const-p a) (default-const-p b)))
+      ((EIsNull x _n) (default-const-p x))
+      ((EBetween x lo hi _n) (and (default-const-p x) (default-const-p lo) (default-const-p hi)))
+      ((EInList x items _n) (and (default-const-p x) (default-const-list items)))
+      ((ELike x p esc _n) (and (default-const-p x) (default-const-p p) (default-const-list esc)))
+      ((ECase base ws ts els) (and (default-const-list base) (default-const-list ws) (default-const-list ts) (default-const-list els)))
+      ((ECast x _t) (default-const-p x))
+      ((EFunc _n args _d _s) (default-const-list args))
+      (_ t)))
+
+  ;; True when every expression in a list is allowed inside DEFAULT.
+  (def- default-const-list ((es (list Expr))) -> bool
+    (cond
+      ((null es) t)
+      ((not (default-const-p (car es))) nil)
+      (t (default-const-list (cdr es)))))
 
   ;; Catalog with a table stored under its lookup name.
   (def- schema-put ((sc Schema) (tb Table)) -> Schema
@@ -4740,23 +5453,25 @@
   (def- auto-index ((tname str) (k i64) (cols (list i64))) -> Index
     (Index (cat "sqlite_autoindex_" tname "_" (str k)) cols t t (map)))
 
-  ;; Columns of a CREATE TABLE, checking duplicate names.
+  ;; Columns of a CREATE TABLE, checking duplicate names and constant DEFAULT expressions.
   (def- make-columns ((defs (list ColDef)) (seen (list str)) (acc (list Column))) -> (list Column)
     (if (null defs)
       (reverse acc)
       (match (car defs)
-        ((ColDef name decl _pk _pd nn _uq dflt)
+        ((ColDef name decl ht _pk _pd nn _uq dflt)
          (let ((ln (string-downcase name)))
-           (if (member ln seen)
-             (fail (cat "duplicate column name: " name))
-             (make-columns (cdr defs) (cons ln seen) (cons (Column name ln (decl-affinity decl) nn dflt) acc))))))))
+           (cond
+             ((member ln seen) (fail (cat "duplicate column name: " name)))
+             ((and (pairp dflt) (not (default-const-p (car dflt))))
+              (fail (cat "default value of column [" name "] is not constant")))
+             (t (make-columns (cdr defs) (cons ln seen) (cons (Column name ln (decl-affinity decl ht) nn dflt) acc)))))))))
 
   ;; Column-level PRIMARY KEY definitions as constraints (with their DESC flags), and UNIQUE ones.
   (def- coldef-cons ((defs (list ColDef)) (pks (list TblCons)) (uqs (list TblCons)) (desc bool)) -> (values (list TblCons) (list TblCons) bool)
     (if (null defs)
       (values (reverse pks) (reverse uqs) desc)
       (match (car defs)
-        ((ColDef name _d pk pd _nn uq _df)
+        ((ColDef name _d _ht pk pd _nn uq _df)
          (coldef-cons (cdr defs) (if pk (cons (TblCons 1 (list name)) pks) pks) (if uq (cons (TblCons 2 (list name)) uqs) uqs)
                       (or desc (and pk pd)))))))
 
@@ -4785,11 +5500,15 @@
       ((fx= a 5) "REAL")
       (t "")))
 
-  ;; Column definitions of a CREATE TABLE ... AS query.
+  ;; Column definitions of a CREATE TABLE ... AS query (deduplicating repeated result names like SQLite).
   (def- ctas-defs ((names (list str)) (affs (list i64)) (acc (list ColDef))) -> (list ColDef)
+    (ctas-defs-loop (dedupe-col-names names nil nil) affs acc))
+
+  ;; Builds ColDefs from deduplicated names and affinities.
+  (def- ctas-defs-loop ((names (list str)) (affs (list i64)) (acc (list ColDef))) -> (list ColDef)
     (if (null names)
       (reverse acc)
-      (ctas-defs (cdr names) (cdr affs) (cons (ColDef (car names) (aff-decl (car affs)) nil nil nil nil nil) acc))))
+      (ctas-defs-loop (cdr names) (cdr affs) (cons (ColDef (car names) (aff-decl (car affs)) (fx> (car affs) 1) nil nil nil nil nil) acc))))
 
   ;; True when a declared type names the rowid alias type exactly ("INTEGER").
   (def- integer-type-p ((decl str)) -> bool
@@ -4816,7 +5535,7 @@
   ;; Declared type of a column definition.
   (def- coldef-decl ((d ColDef)) -> str
     (match d
-      ((ColDef _n decl _p _pd _nn _u _df) decl)))
+      ((ColDef _n decl _ht _p _pd _nn _u _df) decl)))
 
   ;; Table constraints of one kind.
   (def- tcons-of ((cs (list TblCons)) (kind i64) (acc (list TblCons))) -> (list TblCons)
@@ -4829,7 +5548,7 @@
     (match c
       ((Column _n _l _a _nn dflt)
        (if (pairp dflt)
-         (ev (bind-expr (car dflt) (cx-level (top-cx (ctx-schema env)) (list nil) nil)) (vec) env)
+         (ev (bind-expr (car dflt) (cx-level (top-cx (ctx-schema env)) (list nil) (list nil) nil)) (vec) env)
          (SqlNull)))))
 
   ;; Full row for INSERT: listed columns take the source values, others their defaults; affinity applied.
@@ -4861,11 +5580,12 @@
   (def- iota ((n i64) (acc (list i64))) -> (list i64)
     (if (fx<= n 0) acc (iota (fx- n 1) (cons (fx- n 1) acc))))
 
-  ;; Name-resolution scope of a single table (UPDATE and DELETE).
-  (def- table-scope ((tb Table)) -> (list Source)
+  ;; Name-resolution scope of a single table (UPDATE and DELETE, honoring an optional table alias).
+  (def- table-scope ((tb Table) (aliased bool) (alias str)) -> (list Source)
     (let* ((cols (table-cols tb))
-           (n (len cols)))
-      (list (table-source (string-downcase (table-name-of tb)) (col-names cols (fx- n 1) nil) (col-affs cols (fx- n 1) nil) 0))))
+           (n (len cols))
+           (al (if aliased alias (string-downcase (table-name-of tb)))))
+      (list (table-source t al (col-names cols (fx- n 1) nil) (col-affs cols (fx- n 1) nil) 0))))
 
   ;; Slots of live rows satisfying the WHERE conjuncts, in slot order.
   (def- matching-slots ((rows (pvec (vec SqlValue))) (slots (list i64)) (conds (list BExpr)) (env Ctx) (acc (list i64))) -> (list i64)
@@ -4923,7 +5643,10 @@
              (if (null snap) (fail "cannot rollback - no transaction is active") (values (SqlDb (car snap) nil mr md) (no-rows 0))))
             ((SCreate name ifne defs tcons as)
              (cond
+               ((reserved-obj-p name) (fail (cat "object name reserved for internal use: " name)))
                ((table-exists sc name) (if ifne (values db (no-rows 0)) (fail (cat "table " name " already exists"))))
+               ((match sc ((Schema _t ixs) (has ixs (string-downcase name))))
+                (fail (cat "there is already an index named " name)))
                ((pairp as)
                 (let* ((p (bind-query (car as) cx))
                        (tb (build-table name (ctas-defs (plan-names p) (plan-affs p) nil) nil))
@@ -4942,16 +5665,19 @@
             ((SCreateIndex iname tname cols uq ifne)
              (match sc
                ((Schema tabs ixs)
-                (cond
-                  ((has ixs (string-downcase iname)) (if ifne (values db (no-rows 0)) (fail (cat "index " iname " already exists"))))
-                  (t (let* ((tb (find-table sc tname))
-                            (pos (col-positions (table-cols tb) cols (table-name-of tb) nil))
-                            (ix (index-build (Index iname pos uq nil (map)) (table-rows tb) 0 tb)))
-                       (match tb
-                         ((Table n c r l i m o x)
-                          (values (db-with db (Schema (put tabs (string-downcase tname) (Table n c r l i m o (append x (list ix))))
-                                                      (put ixs (string-downcase iname) (string-downcase tname))))
-                                  (no-rows 0))))))))))
+                (let ((ik (string-downcase iname)))
+                  (cond
+                    ((reserved-obj-p iname) (fail (cat "object name reserved for internal use: " iname)))
+                    ((has ixs ik) (if ifne (values db (no-rows 0)) (fail (cat "index " iname " already exists"))))
+                    ((has tabs ik) (fail (cat "there is already a table named " iname)))
+                    (t (let* ((tb (find-table sc tname))
+                              (pos (col-positions (table-cols tb) cols (table-name-of tb) nil))
+                              (ix (index-build (Index iname pos uq nil (map)) (table-rows tb) 0 tb)))
+                         (match tb
+                           ((Table n c r l i m o x)
+                            (values (db-with db (Schema (put tabs (string-downcase tname) (Table n c r l i m o (append x (list ix))))
+                                                        (put ixs ik (string-downcase tname))))
+                                    (no-rows 0)))))))))))
             ((SDropIndex iname ife)
               (match sc
                 ((Schema tabs ixs)
@@ -4964,13 +5690,16 @@
                            ((Table n c r l i m o x)
                             (values (db-with db (Schema (put tabs tk (Table n c r l i m o (remove-index x k nil))) (del ixs k)))
                                     (no-rows 0))))))
+                      ((has-auto-index-p sc k)
+                       (fail "index associated with UNIQUE or PRIMARY KEY constraint cannot be dropped"))
                       (ife (values db (no-rows 0)))
                       (t (fail (cat "no such index: " iname))))))))
             ((SInsert tname cols rows src defaults)
              (let* ((tb (find-table sc tname))
                     (tcols (table-cols tb))
                     (pos (if (pairp cols) (col-positions tcols cols (table-name-of tb) nil) (iota (len tcols) nil)))
-                    (vcx (cx-level cx (list nil) nil))
+                    (_dv (if (and defaults (pairp cols)) (fail (cat "0 values for " (str (length cols)) " columns")) nil))
+                    (vcx (cx-level cx (list nil) (list nil) nil))
                     (srows (cond
                              (defaults (list (vec)))
                              ((pairp src)
@@ -4979,22 +5708,23 @@
                                   (run-plan p env)
                                   (fail (cat (str (plan-ncols p)) " values for " (str (length pos)) " columns")))))
                              (t (insert-values rows pos (table-name-of tb) (pairp cols) vcx env nil))))
+                    (_cap (check-rows (fx+ (table-live tb) (length srows)) env))
                     (pos2 (if defaults nil pos))
                     (tb2 (insert-all tb pos2 srows env)))
                (values (db-with db (schema-put sc tb2)) (no-rows (length srows)))))
-            ((SUpdate tname names exprs where)
+            ((SUpdate tname aliased alias names exprs where)
              (let* ((tb (find-table sc tname))
                     (pos (col-positions (table-cols tb) names (table-name-of tb) nil))
-                    (ucx (Bctx sc (list (table-scope tb)) nil nil nil 0 nil nil nil nil 0))
+                    (ucx (Bctx sc (list (table-scope tb aliased alias)) nil nil (len (table-cols tb)) (list nil) nil nil 0))
                     (conds (split-and-list (bind-list where ucx nil) nil))
                     (bexprs (bind-list exprs ucx nil))
                     (rows (table-rows tb))
                     (slots (matching-slots rows (scan-slots tb) conds env nil))
                     (news (updated-rows tb slots pos bexprs env nil)))
                (values (db-with db (schema-put sc (update-all tb slots news))) (no-rows (length slots)))))
-            ((SDelete tname where)
+            ((SDelete tname aliased alias where)
              (let* ((tb (find-table sc tname))
-                    (dcx (Bctx sc (list (table-scope tb)) nil nil nil 0 nil nil nil nil 0))
+                    (dcx (Bctx sc (list (table-scope tb aliased alias)) nil nil (len (table-cols tb)) (list nil) nil nil 0))
                     (conds (split-and-list (bind-list where dcx nil) nil))
                     (rows (table-rows tb))
                     (slots (matching-slots rows (scan-slots tb) conds env nil)))
