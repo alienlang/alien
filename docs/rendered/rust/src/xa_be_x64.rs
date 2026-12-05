@@ -325,7 +325,7 @@ pub fn xa_be_x64_rt_variadic_p(rt_name: String) -> bool {
                 (rt_name == "rt_b_list")
             }
             109 => {
-                (rt_name == "rt_b_mul")
+                ((rt_name == "rt_b_mul") || (rt_name == "rt_b_map_new"))
             }
             112 => {
                 ((rt_name == "rt_b_print") || (rt_name == "rt_b_print_err"))
@@ -967,7 +967,7 @@ pub fn xa_be_x64_rt_fixed_arity_2(rt_name: Val) -> Val {
         97 => {
             if (rt_name == "rt_alloc") {
                 1
-            } else if (rt_name == "rt_add2") {
+            } else if ((rt_name == "rt_add2") || (rt_name == "rt_add2_fold")) {
                 2
             } else if (rt_name == "rt_alloc_clo") {
                 4
@@ -1037,7 +1037,7 @@ pub fn xa_be_x64_rt_fixed_arity_2(rt_name: Val) -> Val {
             }
         }
         109 => {
-            if ((rt_name == "rt_mul2") || (rt_name == "rt_mod2")) {
+            if ((rt_name == "rt_mul2") || (rt_name == "rt_mod2") || (rt_name == "rt_mul2_fold")) {
                 2
             } else if (rt_name == "rt_map_get_str_range") {
                 4
@@ -1067,7 +1067,7 @@ pub fn xa_be_x64_rt_fixed_arity_2(rt_name: Val) -> Val {
             }
         }
         115 => {
-            if ((rt_name == "rt_sub2") || (rt_name == "rt_str_append2")) {
+            if ((rt_name == "rt_sub2") || (rt_name == "rt_str_append2") || (rt_name == "rt_sub2_fold")) {
                 2
             } else if (rt_name == "rt_sb_longjmp") {
                 1
@@ -15252,7 +15252,7 @@ pub fn xa_be_x64_peep_rt_sv_p(lbl: Val) -> Val {
                         {
                             match al_at(lbl, 3) {
                                 97 => {
-                                    (lbl == "rt_add2")
+                                    ((lbl == "rt_add2") || (lbl == "rt_add2_fold"))
                                 }
                                 98 => {
                                     (
@@ -15294,7 +15294,7 @@ pub fn xa_be_x64_peep_rt_sv_p(lbl: Val) -> Val {
                                     (lbl == "rt_fbip_reverse")
                                 }
                                 109 => {
-                                    ((lbl == "rt_mul2") || (lbl == "rt_mod2"))
+                                    ((lbl == "rt_mul2") || ((lbl == "rt_mod2") || (lbl == "rt_mul2_fold")))
                                 }
                                 110 => {
                                     (lbl == "rt_neg")
@@ -15304,7 +15304,7 @@ pub fn xa_be_x64_peep_rt_sv_p(lbl: Val) -> Val {
                                         (lbl == "rt_sub2") ||
                                         (
                                             (lbl == "rt_str_append2") ||
-                                            ((lbl == "rt_str_range_to_sym") || (lbl == "rt_str_range_to_str"))
+                                            ((lbl == "rt_sub2_fold") || ((lbl == "rt_str_range_to_sym") || (lbl == "rt_str_range_to_str")))
                                         )
                                     )
                                 }

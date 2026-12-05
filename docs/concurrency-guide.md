@@ -139,7 +139,7 @@ This exact `pmap` + `with-arena` pattern powers the `parallel-batch` workload in
 
 ### `catch-return` Barrier Rule
 
-Every concurrent task body (`par-let`, `pmap`, `pmap-vec`, `pfold`, `future`) establishes a hard `catch-return` barrier: calling `(return-val ...)` inside a task cannot escape an enclosing `catch-return` outside the task and raises `return-val outside catch-return` across all modes.
+Every concurrent task body (`par-let`, `pmap`, `pmap-vec`, `pfold`, `future`) establishes a hard `catch-return` barrier: calling `(return-val ...)` inside a task cannot escape an enclosing `catch-return` outside the task and raises `return-val outside catch-return` across all modes. Each task body also starts with a fresh 64-level `with-arena` budget, whether it runs on a pool worker or inline on the caller (see [Fresh `with-arena` Budget per Task](language-guide.md#fresh-with-arena-budget-per-task)).
 
 ---
 

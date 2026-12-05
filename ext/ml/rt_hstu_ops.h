@@ -21,6 +21,11 @@
 #define HSTU_BR 32
 #define HSTU_BC 32
 #define HSTU_DC 64
+/* Fixed number of d_rel_bias partial buffers in the parallel backward (never the live thread count),
+ * so the reduction order and thus every output bit is independent of scheduling and ALIEN_ML_THREADS. */
+#define HSTU_BWD_BIAS_CHUNKS 16
+
+#include <float.h>
 
 static inline int64_t hstu_read_off(const RtSlot *offs, int64_t idx) {
     if (offs->dtype == DT_I64) return ((const int64_t *)offs->host_ptr)[idx];
@@ -397,6 +402,68 @@ static inline void hstu_transpose_tile32(const float *src, float *dst, int rows,
     }
 }
 
+#if defined(__AVX512F__)
+#define HSTU_WV_ACCUM hstu_wv_tile_accum_avx512
+#else
+#define HSTU_WV_ACCUM hstu_wv_tile_accum_scalar
+#endif
+
+static inline int hstu_clamp_cols(int64_t v, int n) {
+    return (v <= 0) ? 0 : ((v >= (int64_t)n) ? n : (int)v);
+}
+
+/* Causal (q-side) accumulation O[r] (+)= sum_{j < n_r} W[r][j] V[j] with n_r = clamp(diag + r, 0, n):
+ * a masked key never enters the product, so 0 * Inf/NaN in a future V/K row cannot leak NaN into a
+ * row that cannot see it. Rows go in groups of 8: the common prefix [0, n_first) uses the blocked
+ * kernel, then each row adds its own tail in ascending j order (same summation order as full tiles). */
+static void hstu_wv_accum_causal_rows(const float *W_tile, const float *V_base, float *O_base,
+                                      int64_t row_st, int m, int n, int64_t diag, int64_t D,
+                                      bool zero_init) {
+    if (diag >= (int64_t)n) {
+        HSTU_WV_ACCUM(W_tile, V_base, O_base, row_st, m, n, D, zero_init);
+        return;
+    }
+    for (int r0 = 0; r0 < m; r0 += 8) {
+        int g = (m - r0 < 8) ? (m - r0) : 8;
+        int jmin = hstu_clamp_cols(diag + r0, n);
+        HSTU_WV_ACCUM(W_tile + r0 * HSTU_BC, V_base, O_base + (int64_t)r0 * row_st, row_st,
+                      g, jmin, D, zero_init);
+        for (int i = 0; i < g; ++i) {
+            int jr = hstu_clamp_cols(diag + r0 + i, n);
+            if (jr > jmin) {
+                HSTU_WV_ACCUM(W_tile + (r0 + i) * HSTU_BC + jmin, V_base + (int64_t)jmin * row_st,
+                              O_base + (int64_t)(r0 + i) * row_st, row_st, 1, jr - jmin, D, false);
+            }
+        }
+    }
+}
+
+/* Causal (key-side) accumulation for the transposed dK/dV tiles: key row c takes only query columns
+ * j in [lo_c, n) with lo_c = clamp(off + c, 0, n) (queries at or after the key), again in ascending j
+ * order: per-row heads first, then the blocked kernel over the group's common suffix. */
+static void hstu_wv_accum_causal_keys(const float *W_tile, const float *V_base, float *O_base,
+                                      int64_t row_st, int m, int n, int64_t off, int64_t D) {
+    if (off + (int64_t)m - 1 <= 0) {
+        HSTU_WV_ACCUM(W_tile, V_base, O_base, row_st, m, n, D, false);
+        return;
+    }
+    for (int c0 = 0; c0 < m; c0 += 8) {
+        int g = (m - c0 < 8) ? (m - c0) : 8;
+        int jmax = hstu_clamp_cols(off + c0 + g - 1, n);
+        for (int i = 0; i < g; ++i) {
+            int lo = hstu_clamp_cols(off + c0 + i, n);
+            if (jmax > lo) {
+                HSTU_WV_ACCUM(W_tile + (c0 + i) * HSTU_BC + lo, V_base + (int64_t)lo * row_st,
+                              O_base + (int64_t)(c0 + i) * row_st, row_st, 1, jmax - lo, D, false);
+            }
+        }
+        if (n > jmax) {
+            HSTU_WV_ACCUM(W_tile + c0 * HSTU_BC + jmax, V_base + (int64_t)jmax * row_st,
+                          O_base + (int64_t)c0 * row_st, row_st, g, n - jmax, D, false);
+        }
+    }
+}
+
 /* Execute one forward query tile [q0, q0+br) for sequence b, head h. */
 static void hstu_fwd_qtile(const float *Q, const float *K, const float *V,
                            const float *rel_bias, float *O,
@@ -487,7 +554,8 @@ static void hstu_fwd_qtile(const float *Q, const float *K, const float *V,
                 _mm512_store_ps(sw_row + 16, _mm512_setzero_ps());
             }
         }
-        hstu_wv_tile_accum_avx512(SW_tile, V_k0, O_q0, row_st, br, bc, D, k0 == 0);
+        hstu_wv_accum_causal_rows(SW_tile, V_k0, O_q0, row_st, br, bc,
+                                  causal ? (q0 - k0 + 1) : (int64_t)bc, D, k0 == 0);
 #else
         hstu_qk_tile_scalar(Q_q0, K_k0, row_st, br, bc, D, SW_tile);
         for (int r = 0; r < br; ++r) {
@@ -506,7 +574,8 @@ static void hstu_fwd_qtile(const float *Q, const float *K, const float *V,
             }
             for (int j = j_valid; j < bc; ++j) sw_row[j] = 0.0f;
         }
-        hstu_wv_tile_accum_scalar(SW_tile, V_k0, O_q0, row_st, br, bc, D, k0 == 0);
+        hstu_wv_accum_causal_rows(SW_tile, V_k0, O_q0, row_st, br, bc,
+                                  causal ? (q0 - k0 + 1) : (int64_t)bc, D, k0 == 0);
 #endif
     }
 }
@@ -659,11 +728,14 @@ static void hstu_bwd_bh(const float *dO, const float *Q, const float *K, const f
                 }
             }
 
-            hstu_wv_tile_accum_avx512(dS_tile, K_k0, dQ_q0, row_st, br, bc, D, false);
+            hstu_wv_accum_causal_rows(dS_tile, K_k0, dQ_q0, row_st, br, bc,
+                                      causal ? (q0 - k0 + 1) : (int64_t)bc, D, false);
             hstu_transpose_tile32(dS_tile, dS_T, br, bc);
             hstu_transpose_tile32(W_tile, W_T, br, bc);
-            hstu_wv_tile_accum_avx512(dS_T, Q_q0, dK_k0, row_st, bc, br, D, false);
-            hstu_wv_tile_accum_avx512(W_T, dO_q0, dV_k0, row_st, bc, br, D, false);
+            hstu_wv_accum_causal_keys(dS_T, Q_q0, dK_k0, row_st, bc, br,
+                                      causal ? (k0 - q0) : -(int64_t)bc, D);
+            hstu_wv_accum_causal_keys(W_T, dO_q0, dV_k0, row_st, bc, br,
+                                      causal ? (k0 - q0) : -(int64_t)bc, D);
 #else
             hstu_qk_tile_scalar(Q_q0, K_k0, row_st, br, bc, D, S_tile);
             hstu_qk_tile_scalar(dO_q0, V_k0, row_st, br, bc, D, dW_tile);
@@ -696,11 +768,14 @@ static void hstu_bwd_bh(const float *dO, const float *Q, const float *K, const f
                 }
             }
 
-            hstu_wv_tile_accum_scalar(dS_tile, K_k0, dQ_q0, row_st, br, bc, D, false);
+            hstu_wv_accum_causal_rows(dS_tile, K_k0, dQ_q0, row_st, br, bc,
+                                      causal ? (q0 - k0 + 1) : (int64_t)bc, D, false);
             hstu_transpose_tile32(dS_tile, dS_T, br, bc);
             hstu_transpose_tile32(W_tile, W_T, br, bc);
-            hstu_wv_tile_accum_scalar(dS_T, Q_q0, dK_k0, row_st, bc, br, D, false);
-            hstu_wv_tile_accum_scalar(W_T, dO_q0, dV_k0, row_st, bc, br, D, false);
+            hstu_wv_accum_causal_keys(dS_T, Q_q0, dK_k0, row_st, bc, br,
+                                      causal ? (k0 - q0) : -(int64_t)bc, D);
+            hstu_wv_accum_causal_keys(W_T, dO_q0, dV_k0, row_st, bc, br,
+                                      causal ? (k0 - q0) : -(int64_t)bc, D);
 #endif
         }
     }
@@ -758,9 +833,9 @@ typedef struct {
     float *dQ;
     float *dK;
     float *dV;
-    float *tls_dbias;
+    float *chunk_dbias;   /* n_chunks partial d_rel_bias buffers, or NULL when rel_bias is none */
     int64_t bias_numel;
-    int tls_slots;
+    int64_t n_chunks;
     const int64_t *offs_i64;
     int64_t B;
     int64_t H;
@@ -773,26 +848,42 @@ typedef struct {
     _Atomic int64_t next_bh;
 } RtHstuBwdPoolCtx;
 
+/* Runs the backward for one (b, h) pair, accumulating its d_rel_bias contribution into db (or none). */
+static void rt_hstu_bwd_one_bh(const RtHstuBwdPoolCtx *c, int64_t bh, float *db) {
+    int64_t b = bh / c->H;
+    int64_t h = bh % c->H;
+    int64_t s0 = c->offs_i64[b];
+    int64_t L_b = c->offs_i64[b + 1] - s0;
+    if (L_b <= 0) return;
+    float nscale = hstu_norm_scale(L_b, c->max_S, c->norm_mode);
+    hstu_bwd_bh(c->dO, c->Q, c->K, c->V, c->rel_bias,
+                c->dQ, c->dK, c->dV, db,
+                s0, L_b, c->H, c->D, h, c->max_S, c->bias_H,
+                c->scale, nscale, c->causal);
+}
+
+/* dQ/dK/dV rows of different (b, h) pairs are disjoint, so pairs are claimed dynamically. A shared
+ * d_rel_bias instead goes through n_chunks fixed partials: chunk k owns pairs k, k + n_chunks, ...
+ * in ascending order and is claimed whole by one thread, so each partial (and the caller's in-order
+ * sum of partials) is bit-identical for any thread count or schedule. */
 static void rt_hstu_bwd_pool_worker(void *arg, int tid, int nthreads) {
+    (void)tid;
     (void)nthreads;
     RtHstuBwdPoolCtx *c = (RtHstuBwdPoolCtx *)arg;
     int64_t total_bh = c->B * c->H;
-    float *db_loc = (c->tls_dbias && tid >= 0 && tid < c->tls_slots)
-        ? (c->tls_dbias + (int64_t)tid * c->bias_numel)
-        : NULL;
+    if (c->chunk_dbias) {
+        for (;;) {
+            int64_t ch = atomic_fetch_add_explicit(&c->next_bh, 1, memory_order_relaxed);
+            if (ch >= c->n_chunks) break;
+            float *db = c->chunk_dbias + ch * c->bias_numel;
+            for (int64_t bh = ch; bh < total_bh; bh += c->n_chunks) rt_hstu_bwd_one_bh(c, bh, db);
+        }
+        return;
+    }
     for (;;) {
         int64_t bh = atomic_fetch_add_explicit(&c->next_bh, 1, memory_order_relaxed);
         if (bh >= total_bh) break;
-        int64_t b = bh / c->H;
-        int64_t h = bh % c->H;
-        int64_t s0 = c->offs_i64[b];
-        int64_t L_b = c->offs_i64[b + 1] - s0;
-        if (L_b <= 0) continue;
-        float nscale = hstu_norm_scale(L_b, c->max_S, c->norm_mode);
-        hstu_bwd_bh(c->dO, c->Q, c->K, c->V, c->rel_bias,
-                    c->dQ, c->dK, c->dV, db_loc,
-                    s0, L_b, c->H, c->D, h, c->max_S, c->bias_H,
-                    c->scale, nscale, c->causal);
+        rt_hstu_bwd_one_bh(c, bh, NULL);
     }
 }
 
@@ -830,7 +921,9 @@ static bool rt_hstu_validate(const RtState *st,
     }
     if (B < 0 || total_L < 0 || H <= 0 || D <= 0 || max_S < 0 ||
         (norm_mode < 0 || norm_mode > 2) || (causal != 0 && causal != 1) ||
-        !isfinite(scale)) {
+        !isfinite(scale) || fabs(scale) > (double)FLT_MAX) {
+        /* The kernels use (float)scale: a finite double beyond FLT_MAX would be an undefined
+         * conversion (UBSan float-cast-overflow) and an Inf scale in practice. */
         return rt_op_err(errcode, errbuf, errsz, "BAD_ARG", "invalid HSTU_ATTN dimensions or flags");
     }
     if (norm_mode == 0 && max_S <= 0) {
@@ -844,7 +937,8 @@ static bool rt_hstu_validate(const RtState *st,
         (dO_opt && dO_opt->numel != n_qkv)) {
         return rt_op_err(errcode, errbuf, errsz, "BAD_SHAPE", "HSTU_ATTN Q/K/V/dO numel mismatch");
     }
-    if (offs->numel != B + 1) {
+    /* numel >= 0, so this never forms B + 1 (signed overflow for B == INT64_MAX). */
+    if (offs->numel < 1 || offs->numel - 1 != B) {
         return rt_op_err(errcode, errbuf, errsz, "BAD_SHAPE", "HSTU_ATTN seq_offsets length must be B+1");
     }
     int64_t bias_numel = 0;
@@ -1007,6 +1101,10 @@ static bool rt_op_hstu_attn_bwd(RtState *st,
     int64_t offs_stack[256];
     int64_t *offs_heap = NULL;
     double total_pairs = 0.0;
+    if (!dO) {
+        /* rt_hstu_validate treats a NULL dO as the forward signature; the backward reads it. */
+        return rt_op_err(errcode, errbuf, errsz, "BAD_ARG", "null HSTU_ATTN_BWD dO slot");
+    }
     if (!rt_hstu_validate(st, dO, Q, K, V, offs, rel_bias,
                           B, total_L, H, D, max_S, bias_H, scale, norm_mode, causal,
                           &n_qkv, &bias_numel, offs_stack, &offs_heap, &total_pairs,
@@ -1046,29 +1144,32 @@ static bool rt_op_hstu_attn_bwd(RtState *st,
     int64_t total_bh = B * H;
     double est_flops = 10.0 * total_pairs * (double)H * (double)D;
     if (est_flops >= 131072.0 && total_bh > 1) {
-        int max_t = (total_bh < RT_POOL_MAX_THREADS) ? (int)total_bh : RT_POOL_MAX_THREADS;
-        float *tls_dbias = NULL;
+        bool shared_bias = d_rel_bias && bias_numel > 0;
+        int64_t n_chunks = (total_bh < HSTU_BWD_BIAS_CHUNKS) ? total_bh : HSTU_BWD_BIAS_CHUNKS;
+        int64_t n_units = shared_bias ? n_chunks : total_bh;
+        int max_t = (n_units < RT_POOL_MAX_THREADS) ? (int)n_units : RT_POOL_MAX_THREADS;
+        float *chunk_dbias = NULL;
         bool can_par = true;
-        if (d_rel_bias && bias_numel > 0) {
-            tls_dbias = (float *)calloc((size_t)max_t * (size_t)bias_numel, sizeof(float));
-            if (!tls_dbias) can_par = false;
+        if (shared_bias) {
+            chunk_dbias = (float *)calloc((size_t)n_chunks * (size_t)bias_numel, sizeof(float));
+            if (!chunk_dbias) can_par = false;
         }
         if (can_par) {
             RtHstuBwdPoolCtx ctx;
             ctx.dO = dop; ctx.Q = qp; ctx.K = kp; ctx.V = vp; ctx.rel_bias = bp;
             ctx.dQ = dQ; ctx.dK = dK; ctx.dV = dV;
-            ctx.tls_dbias = tls_dbias; ctx.bias_numel = bias_numel; ctx.tls_slots = max_t;
+            ctx.chunk_dbias = chunk_dbias; ctx.bias_numel = bias_numel; ctx.n_chunks = n_chunks;
             ctx.offs_i64 = off_arr; ctx.B = B; ctx.H = H; ctx.D = D;
             ctx.max_S = max_S; ctx.bias_H = bias_H;
             ctx.scale = fscale; ctx.norm_mode = (int)norm_mode; ctx.causal = (causal != 0);
             atomic_init(&ctx.next_bh, 0);
             rt_pool_run(&st->pool, max_t, rt_hstu_bwd_pool_worker, &ctx);
-            if (tls_dbias) {
-                for (int t = 0; t < max_t; ++t) {
-                    const float *src = tls_dbias + (int64_t)t * bias_numel;
+            if (chunk_dbias) {
+                for (int64_t ch = 0; ch < n_chunks; ++ch) {
+                    const float *src = chunk_dbias + ch * bias_numel;
                     for (int64_t i = 0; i < bias_numel; ++i) d_rel_bias[i] += src[i];
                 }
-                free(tls_dbias);
+                free(chunk_dbias);
             }
             free(offs_heap);
             return true;

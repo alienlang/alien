@@ -998,8 +998,9 @@
          (a7b (check-eq "median-f64 huge no overflow" med-huge 1.0e+308 a7))
          (a7c (check-true "median-f64 propagates NaN" (not (f64= med-nan med-nan)) a7b))
          (a8 (check-eq "min-f64" (bench/min-f64 (list 3.5 1.25 2.5)) 1.25 a7c))
+         (a8a (check-eq "min-f64 mixed int/f64" (bench/min-f64 (list 2.5 1 3.5)) 1.0 a8))
          (a8b (check-true "min-f64 propagates NaN (mid & head)"
-                          (and (not (f64= min-nan1 min-nan1)) (not (f64= min-nan2 min-nan2))) a8))
+                          (and (not (f64= min-nan1 min-nan1)) (not (f64= min-nan2 min-nan2))) a8a))
          (a9 (check-eq "fmt-f64-1 round" (bench/fmt-f64-1 1.25) "1.3" a8b))
          (a9b (check-eq "fmt-f64-1 no double-round" (bench/fmt-f64-1 0.049999999999999996) "0.0" a9))
          (a10 (check-eq "fmt-f64-1 -0.04 -> 0.0" (bench/fmt-f64-1 -0.04) "0.0" a9b))
@@ -1071,6 +1072,17 @@
          (_ch-fix (sh/chmod "644" (sh/path-join fake-repo "src/xa_a.aln")))
          (_mall-bad (write-file (sh/path-join fake-repo "src/xa_compiler_all.aln") "(def a () 999)\n"))
          (asm-syn-bad (tk/check-assembled fake-repo))
+         ;; Multi-addprefix + mixed plain module + earlier continuation line containing COMPILER_MODULES := bogus
+         (_mc (write-file (sh/path-join fake-repo "src/extra.aln") "(def c () 3)\n"))
+         (_mall-multi (write-file (sh/path-join fake-repo "src/xa_compiler_all.aln") "(def a () 1)\n\n(def b () 2)\n\n(def c () 3)\n"))
+         (_mkf-multi (write-file (sh/path-join fake-repo "Makefile")
+                                 (cat "OTHER := x \\\n"
+                                      "  COMPILER_MODULES := src/bogus.aln\n"
+                                      "COMPILER_MODULES := $(addprefix src/xa_,a.aln) $(addprefix src/xa_,b.aln) src/extra.aln\n")))
+         (asm-syn-multi (tk/check-assembled fake-repo))
+         (_mkf-unclosed (write-file (sh/path-join fake-repo "Makefile")
+                                    "COMPILER_MODULES := $(addprefix src/xa_,a.aln) $(addprefix src/xa_,b.aln\n"))
+         (asm-syn-unclosed (tk/check-assembled fake-repo))
          (prog (sh/path-join td "hello.aln"))
          (_wp (write-file prog "(print \"tk-ok\" (+ 20 22))\n"))
          (elf-o1 (sh/path-join td "h_o1"))
@@ -1100,7 +1112,10 @@
          (a2b (check-true "check-assembled chmod 044 guarded -> (nil . err)"
                           (and (null (car asm-syn-unr)) (stringp (cdr asm-syn-unr))) a2))
          (a3 (check-true "check-assembled synthetic stale" (and (null (car asm-syn-bad)) (stringp (cdr asm-syn-bad))) a2b))
-         (a4 (check-eq "backend-entry x86-64 O1" (tk/backend-entry "x86-64" nil) "xa-compile-air-m4b-elf-packed" a3))
+         (a3b (check-eq "check-assembled multi-addprefix + skipped earlier continuation" (car asm-syn-multi) t a3))
+         (a3c (check-true "check-assembled unclosed addprefix fails closed"
+                          (and (null (car asm-syn-unclosed)) (stringp (cdr asm-syn-unclosed))) a3b))
+         (a4 (check-eq "backend-entry x86-64 O1" (tk/backend-entry "x86-64" nil) "xa-compile-air-m4b-elf-packed" a3c))
          (a5 (check-eq "backend-entry x86-64 O2" (tk/backend-entry "x86-64" t) "xa-compile-air-m4b-elf-o2" a4))
          (a6 (check-eq "backend-entry aarch64 O1" (tk/backend-entry "aarch64" nil) "xa-compile-air-a64-to-elf-packed" a5))
          (a7 (check-eq "backend-entry aarch64 O2" (tk/backend-entry "aarch64" t) "xa-compile-air-a64-to-elf-o2" a6))

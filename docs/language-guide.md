@@ -201,7 +201,7 @@ Symbols are interned with **ASCII-only case folding** (e.g., `Foo` and `foo` are
 
 Every reader in the Alien ecosystem implements the exact same lexical and grammar rules (`|...|` symbols, bare-`.` dotted pairs, `#(...)` vectors, `f64` literals, and `->>` expansion):
 
-- Native [`rt_parse_lisp`](../src/xa_air_rt_w1_sys.aln#L5697) (compiler source files and `--aln-file-arg`)
+- Native [`rt_parse_lisp`](../src/xa_air_rt_w1_sys.aln#L5698) (compiler source files and `--aln-file-arg`)
 - Embedded stdlib [`parse-lisp`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15) (runtime `parse-lisp` builtin)
 - `alien-eval` (reference interpreter)
 - `alien-opt` (E-graph optimizer)
@@ -543,6 +543,9 @@ export function bumpFirst(v: readonly bigint[]): readonly bigint[] {
 
 - **Tagged runtime guards**: Membership is enforced at parameter and return boundaries by a tagged runtime guard over the union's alternatives.
 - **Flow-sensitive narrowing**: Narrowing works like `(? T)` narrowing in `if`, `cond`, `and`, and `or` branches via unshadowed type predicates (`numberp`, `stringp`, `f64p`, `symbolp`, `pidp`, `<struct>-p`, `<data>-p`, and other built-in predicates), refining the binding to the matching alternative in the true branch and excluding it in the false branch.
+- **`match` narrowing**: In a `match` arm whose pattern names an ADT variant, a closed-union or nullable scrutinee such as `(or (Opt i64) str)` or `(? Shape)` narrows to that ADT member, so the arm's binders get the variant's field types. A union that also holds a plain vector or tuple is not narrowed (such a value may carry the variant tag in slot 0), and its binders stay unchecked. A union that also holds a `pvec` is rejected by the variant test's flat-vector reads (`vec-len` and `vec-ref` do not accept a `pvec`), so narrow it away with `pvecp` before the `match`.
+- **Nullable members**: A `nil` member makes the union nullable, so `(or nil T ...)` is exactly `(? (or T ...))` and `(or nil T)` is `(? T)`. A union of nothing but `nil`, such as `(or nil nil)`, is rejected.
+- **Heterogeneous literals**: A `(list ...)`, `(vec ...)`, quoted list or `#(...)` literal whose elements are all union members fits `(list (or ...))` or `(vec (or ...))` where it is returned, passed as an argument (to a named function, through `funcall`, or to a local function or lambda), or bound by a typed `let`. A typed `bind`/`mv-let` slot does not apply this rule, and a variable bound to such a literal by an untyped `let` keeps the plain heterogeneous type, so bind it with a typed `let`.
 
 ### Statically Checked Multiple Values (`values`) & Typed `bind`/`mv-let`
 
@@ -978,7 +981,7 @@ Prefixing a supported collection type with `!` marks a value as **affinely uniqu
 !vec   (!vec T)   !map   (!map K V)   !i64-vec   !f64-vec   !f32-vec   !i32-vec   !u8-vec
 ```
 
-When the compiler proves a value is unique, functional updates such as `(put v i x)` or `(del m k)` lower directly to **zero-branch [`rt_fbip_*`](../src/xa_air_rt_w1_data.aln#L5501) in-place mutation** while preserving pure value semantics:
+When the compiler proves a value is unique, functional updates such as `(put v i x)` or `(del m k)` lower directly to **zero-branch [`rt_fbip_*`](../src/xa_air_rt_w1_data.aln#L5517) in-place mutation** while preserving pure value semantics:
 
 ```lisp
 ;; Increments each slot in the supplied range while retaining the unique handle.
@@ -1014,7 +1017,7 @@ Enforcement rules:
 ```
 
 Runtime guarantees:
-- **64-deep per-thread bump stack**: Arenas may nest up to 64 levels deep per thread.
+- **64-deep bump stack per thread and per task**: Arenas may nest up to 64 levels deep; the 65th raises `with-arena nesting depth exceeded`. Every concurrent task body starts with a fresh 64-level budget (see [Fresh `with-arena` Budget per Task](#fresh-with-arena-budget-per-task)).
 - **Cheney evacuation**: On normal exit, only the live return value graph is evacuated to the enclosing arena/nursery; all temporary allocations inside `with-arena` are reclaimed in O(1) without a GC cycle.
 - **Region growth**: On the main thread, a scope that outgrows the 32 MiB nursery keeps bump-allocating into a demand-paged reservation of up to 4x the nursery (128 MiB) instead of copying its live temporaries in a minor GC, so the O(1) exit reset still applies. Past that budget, inside `xa-jit-sandbox`, on actors and pool workers, or under a finite `RLIMIT_AS`/`RLIMIT_DATA`, the normal GC runs; the outermost scope's exit (or the next GC) shrinks the nursery back.
 - **Permanent symbol interning**: Symbols interned inside an arena remain safely allocated in permanent symbol storage.
@@ -1371,6 +1374,10 @@ Alien ships with lean native OS-thread (`clone`) actors by default so CLI tools,
 - **Supported I/O and fail-closed rejections**: TCP/UDP/Unix sockets and distributed TCP actor nodes (`node-listen`/`node-connect`) park non-blockingly on the reactor and dirty I/O pool. File and metadata operations, `read-line`, `sys-exec`, and `proc-*` also use the dirty I/O pool (with forced-exit subprocess cancellation). `--acr` rejects only `xa-jit-call`, `xa-jit-sandbox*`, and `mmap-file`.
 - **Next reading**: See the **[Concurrency Guide](concurrency-guide.md)** for full examples, benchmarks, and guidance on when to use (or skip) ACR, and the **[ACR Runtime Reference](ACR.md)** for internal architecture and tuning details.
 
+### Fresh `with-arena` Budget per Task
+
+Every concurrent task body (each `pmap`, `pmap-vec` and `pfold` element or combine call, each `par-let` binding, and each `future` body) starts with its own empty 64-level [`with-arena`](#scoped-pure-bump-arenas-with-arena) budget, however it is scheduled: on a pool worker, run by a work-stealing caller, or inline on the calling thread (small inputs, nested tasks, and forced futures). Inside 60 open arenas a task body can still open 10 (or its own full 64), and its 65th nested arena still raises `with-arena nesting depth exceeded`. This holds on x86-64 and AArch64 (AOT and JIT), in `alien-eval`, and in `alien-air-eval` (which runs forced futures but no pool constructs). Inside `xa-jit-sandbox`, where `xa-try` is unavailable to isolate the task, a body that runs inline on the calling thread shares the caller's budget.
+
 ---
 
 ## Coding Best Practices
@@ -1460,7 +1467,7 @@ The embedded standard library ([`src/xa_stdlib_embed.aln`](../src/xa_stdlib_embe
 
 - **Dynamic `f64` arithmetic**:
   - `+`, `-`, `*` (two or more operands), binary `/`, and `<`, `>`, `=` accept boxed `f64` operands dynamically even when the compiler cannot infer `f64` statically, with the exact same semantics as `f64+`, `f64-`, `f64*`, `f64/`, `f64<`, `f64>`, `f64=` (every comparison with `NaN` is `nil`, signed zero `-0.0`, infinities).
-  - Mixing an integer with an `f64` is an error (`Expected integer`) in both typed and untyped code; convert explicitly with `(f64 n)` or `(f64->int x)`.
+  - Mixing an integer with an `f64` is an error (`Expected integer`) in both typed and untyped code; convert explicitly with `(f64 n)` or `(f64->int x)`. When the first two operands of `+`, `-` or `*` are both `f64` the whole call is an `f64` fold, so a later non-`f64` operand raises `expected an f64 value, got <type>` instead (`(+ 1.5 2.5 3)`), identically for direct calls, `apply`, first-class calls, the sandboxes and `alien-eval`.
   - `<=`, `>=`, and unary `-` are **not** defined on `f64` and raise `Expected integer` in both modes. Negate a float with `(* a -1.0)` or `(* a (f64 "-1.0"))`.
 - **`f32-vec` reductions accumulate in `f64`**:
   - [`f32-vec-dot`](api-reference.md#packed-8-wide-avx2-f32-vec-10) and `f32-vec-sum` widen every element to `f64` (the product of two `f32` values is exact in `f64`) and accumulate in `f64` across every path (AVX2 main loop, scalar tail, and SSE2 fallback). Thus `f32-vec-dot` on 40 elements of `1e30` produces `~4.0e+61` (`4.0000001203797307e+61`), matching 3 elements giving `~3.0e+60` (`3.000000090284798e+60`) rather than overflowing to `inf`. Only the 4-wide lane summation order differs between the vector loop and scalar tail.
@@ -1484,7 +1491,7 @@ The embedded standard library ([`src/xa_stdlib_embed.aln`](../src/xa_stdlib_embe
 
 ### Tail Calls
 
-Tail calls execute in constant stack space on both targets (x86-64 and AArch64), including `funcall`, `apply`, and functions with declared return types (`-> any`, `-> bool`, `-> i64`, `-> f64`, `-> str`, `-> sym`, `-> pair`, `-> list`, `-> vec`, `-> map`, `-> fn`, `-> slice`, `-> pid`, and packed SIMD vectors) via the O(1)-stack [`rt_tail_guard`](../src/xa_air_rt.aln#L6988) return-guard and multi-value truncation trampoline. Direct tail calls (including mutual recursion) to a known callee with the same declared return type, including `struct`, `data`/ADT, and `pvec` return types, also execute as direct O(1)-stack tail jumps.
+Tail calls execute in constant stack space on both targets (x86-64 and AArch64), including `funcall`, `apply`, and functions with declared return types (`-> any`, `-> bool`, `-> i64`, `-> f64`, `-> str`, `-> sym`, `-> pair`, `-> list`, `-> vec`, `-> map`, `-> fn`, `-> slice`, `-> pid`, and packed SIMD vectors) via the O(1)-stack [`rt_tail_guard`](../src/xa_air_rt.aln#L7013) return-guard and multi-value truncation trampoline. Direct tail calls (including mutual recursion) to a known callee with the same declared return type, including `struct`, `data`/ADT, and `pvec` return types, also execute as direct O(1)-stack tail jumps.
 
 > **Caveat (Composite Return Guards on Indirect/Cross-Type Tail Calls)**:
 > Inside a function declaring a `struct`, `data`/ADT, `pvec`, or multi-value `(values ...)` return type, an **indirect** tail call (`funcall`/`apply`) or a call to a callee that does not already enforce the same return guard runs the return check in the caller's frame rather than through `rt_tail_guard`, so unbounded indirect recursion returning a `struct`, ADT, or `pvec` can hit `LispError: Stack overflow`. Direct/mutual tail calls between functions with matching `struct`/`data`/`pvec` return types, and all tail calls in unannotated, `-> any`, `-> bool`, or built-in scalar/collection return functions, run in constant stack space.

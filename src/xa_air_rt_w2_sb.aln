@@ -381,16 +381,20 @@
       (sys-void exit_group 1)
       (ret))
 
-    ;; Dispatch caught errors without saving the frame needed by formatting and actor hooks.
-    ;; Inside Tier-1 xa-jit-sandbox (mode == 2), avoid formatting compound heap values (such as
-    ;; exponential DAG bombs) and map them straight to "Sandbox runtime error".
+    ;; Dispatch caught errors without saving the frame needed by formatting and actor hooks. The message is the
+    ;; text the uncaught diagnostic prints (rt_w2s_error_join): every argument, so (error "bad" 2) traps "bad 2" as
+    ;; in alien-eval and alien-air-eval, and (error) with no argument traps "error". Inside Tier-1 xa-jit-sandbox
+    ;; (mode == 2), avoid formatting compound heap values (such as exponential DAG bombs) and map them straight to
+    ;; "Sandbox runtime error".
     (routine "rt_b_error" ((argc i64) (argv ptr)) -> ()
       (attrs noguard noreturn)
       (let ((sb i64 (tc-load sandbox)))
         (if (== sb 0)
           (tailcall "rt_w2s_error_uncaught" argc argv))
         (if (<= argc 0)
-          (tailcall "rt_fatal_str" (data "rt_d_w2s_msg_sb_err")))
+          (tailcall "rt_fatal_str" (data "rt_d_msg_error")))
+        (if (> argc 1)
+          (tailcall "rt_w2s_error_join_fatal" argc argv))
         (let* ((msg val (load val argv 0))
                (tg i64 (and (val->i64 msg) 7)))
           (if (== tg 2)
@@ -405,18 +409,49 @@
       (let ((s val (call "rt_b_format_sexp" msg)))
         (tailcall "rt_fatal_str" s)))
 
-    ;; Outside a catch, route to the actor error hook or print the diagnostic and exit.
+    ;; Join two or more caught (error ...) arguments into one message before unwinding the active sandbox or try frame.
+    (routine "rt_w2s_error_join_fatal" ((argc i64) (argv ptr)) -> ()
+      (attrs noguard noreturn)
+      (let ((s val (call "rt_w2s_error_join" argc argv)))
+        (tailcall "rt_fatal_str" s)))
+
+    ;; Message text of an (error ...) call: its arguments joined by single spaces (strings verbatim, other values
+    ;; printed by format-sexp), the same text the uncaught diagnostic prints, or "error" without arguments. Inside
+    ;; Tier-1 xa-jit-sandbox (mode == 2) any compound heap argument maps the message to "Sandbox runtime error".
+    (routine "rt_w2s_error_join" ((argc i64) (argv ptr)) -> (val)
+      (if (<= argc 0)
+        (ret (data "rt_d_msg_error")))
+      (let ((av i64 (ptr->i64 argv))
+            (i i64 0))
+        (if (== (tc-load sandbox) 2)
+          (while (< i argc)
+            (let ((tg i64 (and (val->i64 (loadx val (i64->ptr av) i 8 0)) 7)))
+              (if (and (!= tg 0) (!= tg 2) (!= tg 3) (!= tg 7))
+                (ret (data "rt_d_w2s_msg_sb_err"))))
+            (set! i (+ i 1))))
+        (let ((acc val (call "rt_w2s_error_part" (load val (i64->ptr av) 0)))
+              (j i64 1))
+          (while (< j argc)
+            (let* ((sp val (call "rt_str_append2" acc (data "rt_d_sp")))
+                   (part val (call "rt_w2s_error_part" (loadx val (i64->ptr av) j 8 0))))
+              (set! acc (call "rt_str_append2" sp part)))
+            (set! j (+ j 1)))
+          (ret acc))))
+
+    ;; One (error ...) argument as message text: a string verbatim, any other value printed by format-sexp.
+    (routine "rt_w2s_error_part" ((x val)) -> (val)
+      (if (== (and (val->i64 x) 7) 2)
+        (ret x))
+      (tailcall "rt_b_format_sexp" x))
+
+    ;; Outside a catch, route to the actor error hook or print the diagnostic and exit; both carry every argument
+    ;; (rt_w2s_error_join) and print "error" for an argument-free (error).
     (routine "rt_w2s_error_uncaught" ((argc i64) (argv ptr)) -> ()
       (attrs noguard noreturn)
       (let ((act_catch i64 (load i64 (i64->ptr (tc-load base)) 63392)))
         (call-void "rt_w2s_jev_memo_end")
         (if (!= act_catch 0)
-          (let ((msg val (data "rt_d_msg_user")))
-            (if (> argc 0)
-              (let ((a0 val (load val argv 0)))
-                (if (== (and (val->i64 a0) 7) 2)
-                  (set! msg a0)
-                  (set! msg (call "rt_b_format_sexp" a0)))))
+          (let ((msg val (call "rt_w2s_error_join" argc argv)))
             (let ((av ptr (alloca 8)))
               (store val av 0 msg)
               (let ((_ign val (call-rt "rt_jit_invoke_tramp" act_catch 1 (ptr->i64 av) 0 0 0 0)))
@@ -425,6 +460,8 @@
       (let ((av_i i64 (ptr->i64 argv))
             (i i64 0))
         (call-void "rt_write_cstr" 2 (data "rt_d_err_pfx"))
+        (if (<= argc 0)
+          (call-void "rt_write_cstr" 2 (data "rt_d_msg_error")))
         (while (< i argc)
           (if (> i 0) (call-void "rt_write_cstr" 2 (data "rt_d_sp")))
           (let ((arg val (loadx val (i64->ptr av_i) i 8 0)))

@@ -770,6 +770,7 @@ export function xaAirRtW1dData(): unknown {
     [sym("data"), "rt_d_msg_f32add_len", "string", "f32-vec-add length mismatch\n"],
     [sym("data"), "rt_d_msg_i32add_len", "string", "i32-vec-add length mismatch\n"],
     [sym("data"), "rt_d_msg_nul", "string", "Path contains interior NUL byte\n"],
+    [sym("data"), "rt_d_msg_map_odd", "string", "map expects even number of key/value arguments\n"],
     [sym("data"), "rt_d_fmt_map_pfx", "string", "#<map:"],
     [sym("data"), "rt_d_fmt_pid_pfx", "string", "#<pid:"],
     [sym("data"), "rt_d_fmt_fut", "string", "#<future>"],
@@ -15335,6 +15336,48 @@ export function xaAirRtW1dMapRoutines(): unknown {
                 ],
                 [sym("tailcall"), "rt_w1d_sort_keys", sym("raw_keys"), sym("cnt"), [null]]
               ]
+            ]
+          ],
+          [
+            sym("routine"),
+            "rt_b_map_new",
+            [[sym("argc"), sym("i64")], [sym("argv"), sym("ptr")]],
+            sym("->"),
+            [sym("val")],
+            [
+              sym("if"),
+              [sym("!="), [sym("and"), sym("argc"), 1n], 0n],
+              [
+                sym("progn"),
+                [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_msg_map_odd"]],
+                [sym("ret"), [null]]
+              ]
+            ],
+            [
+              sym("let"),
+              [
+                [sym("av"), sym("i64"), [sym("ptr->i64"), sym("argv")]],
+                [sym("acc"), sym("val"), [sym("call"), "rt_b_make_map"]],
+                [sym("i"), sym("i64"), 0n]
+              ],
+              [
+                sym("while"),
+                [sym("<"), sym("i"), sym("argc")],
+                [
+                  sym("let"),
+                  [
+                    [sym("k"), sym("val"), [sym("loadx"), sym("val"), [sym("i64->ptr"), sym("av")], sym("i"), 8n, 0n]],
+                    [
+                      sym("v"),
+                      sym("val"),
+                      [sym("loadx"), sym("val"), [sym("i64->ptr"), sym("av")], [sym("+"), sym("i"), 1n], 8n, 0n]
+                    ]
+                  ],
+                  [sym("set!"), sym("acc"), [sym("call"), "rt_fbip_map_put", sym("acc"), sym("k"), sym("v")]]
+                ],
+                [sym("set!"), sym("i"), [sym("+"), sym("i"), 2n]]
+              ],
+              [sym("ret"), sym("acc")]
             ]
           ],
           [

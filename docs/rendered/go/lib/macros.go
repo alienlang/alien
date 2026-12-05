@@ -525,7 +525,7 @@ func validTypeIdentP(s any) any {
 				low := stringDowncase(alStr(s))
 				return ((stringFind(low, "|", 0) >= 0) ||
 					(stringFind(
-						"|any|t|nil|_|i64|int|fixnum|f64|float|bool|boolean|str|string|sym|symbol|slice|f64-vec|i64-vec|f32-vec|i32-vec|u8-vec|vec|vector|pvec|map|pid|pair|list|fn|function|values|struct|data|type|module|import|",
+						"|any|t|nil|_|?|or|tuple|future|i64|int|fixnum|f64|float|bool|boolean|str|string|sym|symbol|slice|f64-vec|i64-vec|f32-vec|i32-vec|u8-vec|vec|vector|pvec|map|pid|pair|list|fn|function|values|struct|data|type|module|import|",
 						alCat("|", alCat(low, "|")),
 						0,
 					) < 0))

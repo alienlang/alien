@@ -1,0 +1,13 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; rev-1 R42 LOW-1 (opus-1-r21): a heterogeneous list/vector literal whose elements are all union members also fits a
+;; `(list (or ...))` / `(vec (or ...))` parameter through `funcall`, a local function binding and a direct lambda call.
+(def tally ((xs (list (or i64 str)))) -> i64 (len xs))
+
+(def main () -> (list i64)
+  (let ((f (lambda ((xs (list (or i64 str)))) -> i64 (len xs)))
+        (g (lambda ((v (vec (or i64 str)))) -> i64 (vec-len v))))
+    (list (funcall tally (list 1 "a"))
+          (f (list 2 "b" 3))
+          (g (vec 4 "c"))
+          (funcall g #(5 "d" 6 "e"))
+          ((lambda ((xs (list (or i64 str)))) -> i64 (len xs)) (quote (7 "f"))))))

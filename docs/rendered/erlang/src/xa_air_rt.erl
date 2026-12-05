@@ -5148,6 +5148,7 @@ xa_air_rt_core_data() ->
         [data, "rt_d_type_pid", "string", "pid"],
         [data, "rt_d_type_struct", "string", "struct"],
         [data, "rt_d_msg_user", "string", "Runtime error"],
+        [data, "rt_d_msg_error", "string", "error"],
         [data, "rt_d_msg_type", "string", "Runtime type error\n"],
         [
             data,
@@ -7136,6 +7137,48 @@ xa_air_rt_core_num_routines() ->
                     [ret, acc]
                 ]
             ]
+        ],
+        [
+            routine,
+            "rt_add2_fold",
+            [[a, val], [b, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'if',
+                ['and', ['!=', [call, "rt_variadic_f64p", a], 0], ['==', [call, "rt_variadic_f64p", b], 0]],
+                [progn, ['call-void', "rt_err_expects", [data, "rt_d_ef_f64"], ['val->i64', b]], [ret, [nil]]]
+            ],
+            [tailcall, "rt_add2", a, b]
+        ],
+        [
+            routine,
+            "rt_sub2_fold",
+            [[a, val], [b, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'if',
+                ['and', ['!=', [call, "rt_variadic_f64p", a], 0], ['==', [call, "rt_variadic_f64p", b], 0]],
+                [progn, ['call-void', "rt_err_expects", [data, "rt_d_ef_f64"], ['val->i64', b]], [ret, [nil]]]
+            ],
+            [tailcall, "rt_sub2", a, b]
+        ],
+        [
+            routine,
+            "rt_mul2_fold",
+            [[a, val], [b, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'if',
+                ['and', ['!=', [call, "rt_variadic_f64p", a], 0], ['==', [call, "rt_variadic_f64p", b], 0]],
+                [progn, ['call-void', "rt_err_expects", [data, "rt_d_ef_f64"], ['val->i64', b]], [ret, [nil]]]
+            ],
+            [tailcall, "rt_mul2", a, b]
         ]
     ].
 
@@ -10928,6 +10971,7 @@ xa_air_rt_core_vec_io_routines() ->
                 'let',
                 [[av, i64, ['ptr->i64', argv]], [i, i64, 0]],
                 ['call-void', "rt_write_cstr", 2, [data, "rt_d_err_pfx"]],
+                ['if', ['<=', argc, 0], ['call-void', "rt_write_cstr", 2, [data, "rt_d_msg_error"]]],
                 [
                     while,
                     ['<', i, argc],
@@ -11374,6 +11418,7 @@ xa_air_rt_variadic_rt_p(Nm) ->
         (Nm =:= "rt_b_funcall") orelse
         (Nm =:= "rt_b_apply") orelse
         (Nm =:= "rt_b_fx_sub_v") orelse
+        (Nm =:= "rt_b_map_new") orelse
         (Nm =:= "rt_b_xa_jit_sandbox") orelse
         (Nm =:= "rt_b_xa_jit_sandbox_stats") orelse
         (Nm =:= "rt_b_xa_jit_sandbox_isolated")).
@@ -11587,6 +11632,7 @@ xa_air_rt_bclo_table() ->
             ["vec_len", 1],
             ["vecp", 1],
             ["make_map", 0],
+            ["map", -1, "rt_b_map_new"],
             ["map_get", 2],
             ["map_put", 3],
             ["map_has", 2],

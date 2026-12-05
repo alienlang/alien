@@ -315,7 +315,7 @@ xa_be_x64_rt_variadic_p(RtName) ->
                 101 -> (RtName =:= "rt_b_error");
                 102 -> ((RtName =:= "rt_b_funcall") orelse (RtName =:= "rt_b_fx_sub_v"));
                 108 -> (RtName =:= "rt_b_list");
-                109 -> (RtName =:= "rt_b_mul");
+                109 -> ((RtName =:= "rt_b_mul") orelse (RtName =:= "rt_b_map_new"));
                 112 -> ((RtName =:= "rt_b_print") orelse (RtName =:= "rt_b_print_err"));
                 115 -> ((RtName =:= "rt_b_string_append") orelse (RtName =:= "rt_b_sub"));
                 118 -> (RtName =:= "rt_b_vec");
@@ -772,7 +772,7 @@ xa_be_x64_rt_fixed_arity_2(RtName) ->
     case al_at(RtName, 3) of
         97 -> case (RtName =:= "rt_alloc") of
             true -> 1;
-            false -> case (RtName =:= "rt_add2") of
+            false -> case ((RtName =:= "rt_add2") orelse (RtName =:= "rt_add2_fold")) of
                 true -> 2;
                 false -> case (RtName =:= "rt_alloc_clo") of
                     true -> 4;
@@ -829,7 +829,7 @@ xa_be_x64_rt_fixed_arity_2(RtName) ->
             true -> 7;
             false -> -1
         end;
-        109 -> case ((RtName =:= "rt_mul2") orelse (RtName =:= "rt_mod2")) of
+        109 -> case ((RtName =:= "rt_mul2") orelse (RtName =:= "rt_mod2") orelse (RtName =:= "rt_mul2_fold")) of
             true -> 2;
             false -> case (RtName =:= "rt_map_get_str_range") of
                 true -> 4;
@@ -848,7 +848,7 @@ xa_be_x64_rt_fixed_arity_2(RtName) ->
             true -> 2;
             false -> -1
         end;
-        115 -> case ((RtName =:= "rt_sub2") orelse (RtName =:= "rt_str_append2")) of
+        115 -> case ((RtName =:= "rt_sub2") orelse (RtName =:= "rt_str_append2") orelse (RtName =:= "rt_sub2_fold")) of
             true -> 2;
             false -> case (RtName =:= "rt_sb_longjmp") of
                 true -> 1;
@@ -18117,7 +18117,7 @@ xa_be_x64_peep_rt_sv_p(Lbl) ->
                                     case (al_at(Lbl, 2) =:= 95) of
                                         true ->
                                             case al_at(Lbl, 3) of
-                                                97 -> (Lbl =:= "rt_add2");
+                                                97 -> ((Lbl =:= "rt_add2") orelse (Lbl =:= "rt_add2_fold"));
                                                 98 -> ((Lbl =:= "rt_b_vec_ref") orelse
                                                     (Lbl =:= "rt_b_at") orelse
                                                     (Lbl =:= "rt_b_cons") orelse
@@ -18133,10 +18133,11 @@ xa_be_x64_peep_rt_sv_p(Lbl) ->
                                                 100 -> (Lbl =:= "rt_div2");
                                                 101 -> (Lbl =:= "rt_equal_bool");
                                                 102 -> (Lbl =:= "rt_fbip_reverse");
-                                                109 -> ((Lbl =:= "rt_mul2") orelse (Lbl =:= "rt_mod2"));
+                                                109 -> ((Lbl =:= "rt_mul2") orelse (Lbl =:= "rt_mod2") orelse (Lbl =:= "rt_mul2_fold"));
                                                 110 -> (Lbl =:= "rt_neg");
                                                 115 -> ((Lbl =:= "rt_sub2") orelse
                                                     (Lbl =:= "rt_str_append2") orelse
+                                                    (Lbl =:= "rt_sub2_fold") orelse
                                                     (Lbl =:= "rt_str_range_to_sym") orelse
                                                     (Lbl =:= "rt_str_range_to_str"));
                                                 _ -> nil

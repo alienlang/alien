@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; vec-len accepts only flat vectors, tuples, structs and ADTs at runtime; a packed i64-vec was statically whitelisted.
+
+;; Reads the flat-vector length of a packed vector, which always raises at runtime.
+(def- packed-len ((iv i64-vec)) -> i64 (vec-len iv))
+
+;; Typed entry with a parameterized annotation so the generic checker runs in every mode.
+(def main () -> (list i64) (list (packed-len (i64-vec-make 3 0))))

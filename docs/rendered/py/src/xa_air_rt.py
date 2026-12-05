@@ -3621,6 +3621,7 @@ def xa_air_rt_core_data():
         [sym("data"), "rt_d_type_pid", "string", "pid"],
         [sym("data"), "rt_d_type_struct", "string", "struct"],
         [sym("data"), "rt_d_msg_user", "string", "Runtime error"],
+        [sym("data"), "rt_d_msg_error", "string", "error"],
         [sym("data"), "rt_d_msg_type", "string", "Runtime type error\n"],
         [
             sym("data"),
@@ -6320,6 +6321,72 @@ def xa_air_rt_core_num_routines():
                     [sym("ret"), sym("acc")]
                 ]
             ]
+        ],
+        [
+            sym("routine"),
+            "rt_add2_fold",
+            [[sym("a"), sym("val")], [sym("b"), sym("val")]],
+            sym("->"),
+            [sym("val")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("if"),
+                [
+                    sym("and"),
+                    [sym("!="), [sym("call"), "rt_variadic_f64p", sym("a")], 0],
+                    [sym("=="), [sym("call"), "rt_variadic_f64p", sym("b")], 0]
+                ],
+                [
+                    sym("progn"),
+                    [sym("call-void"), "rt_err_expects", [sym("data"), "rt_d_ef_f64"], [sym("val->i64"), sym("b")]],
+                    [sym("ret"), [None]]
+                ]
+            ],
+            [sym("tailcall"), "rt_add2", sym("a"), sym("b")]
+        ],
+        [
+            sym("routine"),
+            "rt_sub2_fold",
+            [[sym("a"), sym("val")], [sym("b"), sym("val")]],
+            sym("->"),
+            [sym("val")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("if"),
+                [
+                    sym("and"),
+                    [sym("!="), [sym("call"), "rt_variadic_f64p", sym("a")], 0],
+                    [sym("=="), [sym("call"), "rt_variadic_f64p", sym("b")], 0]
+                ],
+                [
+                    sym("progn"),
+                    [sym("call-void"), "rt_err_expects", [sym("data"), "rt_d_ef_f64"], [sym("val->i64"), sym("b")]],
+                    [sym("ret"), [None]]
+                ]
+            ],
+            [sym("tailcall"), "rt_sub2", sym("a"), sym("b")]
+        ],
+        [
+            sym("routine"),
+            "rt_mul2_fold",
+            [[sym("a"), sym("val")], [sym("b"), sym("val")]],
+            sym("->"),
+            [sym("val")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("if"),
+                [
+                    sym("and"),
+                    [sym("!="), [sym("call"), "rt_variadic_f64p", sym("a")], 0],
+                    [sym("=="), [sym("call"), "rt_variadic_f64p", sym("b")], 0]
+                ],
+                [
+                    sym("progn"),
+                    [sym("call-void"), "rt_err_expects", [sym("data"), "rt_d_ef_f64"], [sym("val->i64"), sym("b")]],
+                    [sym("ret"), [None]]
+                ]
+            ],
+            [sym("tailcall"), "rt_mul2", sym("a"), sym("b")]
         ]
     ]
 
@@ -12154,6 +12221,11 @@ def xa_air_rt_core_vec_io_routines():
                 [[sym("av"), sym("i64"), [sym("ptr->i64"), sym("argv")]], [sym("i"), sym("i64"), 0]],
                 [sym("call-void"), "rt_write_cstr", 2, [sym("data"), "rt_d_err_pfx"]],
                 [
+                    sym("if"),
+                    [sym("<="), sym("argc"), 0],
+                    [sym("call-void"), "rt_write_cstr", 2, [sym("data"), "rt_d_msg_error"]]
+                ],
+                [
                     sym("while"),
                     [sym("<"), sym("i"), sym("argc")],
                     [
@@ -12837,8 +12909,11 @@ def xa_air_rt_variadic_rt_p(nm):
                                                     (
                                                         al_equal(nm, "rt_b_fx_sub_v") or
                                                         (
-                                                            al_equal(nm, "rt_b_xa_jit_sandbox") or
-                                                            (al_equal(nm, "rt_b_xa_jit_sandbox_stats") or al_equal(nm, "rt_b_xa_jit_sandbox_isolated"))
+                                                            al_equal(nm, "rt_b_map_new") or
+                                                            (
+                                                                al_equal(nm, "rt_b_xa_jit_sandbox") or
+                                                                (al_equal(nm, "rt_b_xa_jit_sandbox_stats") or al_equal(nm, "rt_b_xa_jit_sandbox_isolated"))
+                                                            )
                                                         )
                                                     )
                                                 )
@@ -13042,6 +13117,7 @@ def xa_air_rt_bclo_table():
         ["vec_len", 1],
         ["vecp", 1],
         ["make_map", 0],
+        ["map", -1, "rt_b_map_new"],
         ["map_get", 2],
         ["map_put", 3],
         ["map_has", 2],
