@@ -1,4 +1,4 @@
-;;; tests/ml/m10_tbe_quant_dist_test.aln -- M10 TBE, INT8/INT4 Quantized Tables, Sharded Emb Fwd+Bwd, & Bucketed DDP
+;;; tests/ml/m10_tbe_quant_dist_test.aln -- M10 TBE, INT8/INT4 Quantized Tables, Sharded Emb Fwd+Bwd, Bucketed DDP, & tbe.aln Reference Parity
 
 (import exp.str :as strx)
 (import exp.sh :as sh)
@@ -1432,6 +1432,139 @@
                 (str u-rpcs) " -> " (str b-rpcs) ", buckets=" (str n-buckets) ")"))
     t))
 
+;; ---------------------------------------------------------------------------
+;; Gate 6: DDP duplicate parameter keys (rev-4 R32 port of neon-1-r28)
+;; ---------------------------------------------------------------------------
+
+;; Returns the daemon's active handle count as reported by INFO.
+(def info-handles! (sess) (!io !net !try)
+  (get (assert-ok "rt-info" (rt/rt-info sess)) "active_handles"))
+
+;; Runs Gate 6 on a W=1 group: a repeated DDP key is reduced once by the bucketed and the unbucketed
+;; sync (it was reduced twice and its first result handle overwritten, so leaked), with 0 leaked handles.
+(def test-ddp-duplicate-keys! (sess port) (!io !fs !fs-ro !net !try)
+  (print "[Gate 6] DDP duplicate parameter keys (W=1)...")
+  (let* ((pg (assert-ok "dist-init W=1" (dist/dist-init! sess 7 0 1 "tcp" "127.0.0.1" port "m10_dup_tok" 5000)))
+         (h0 (info-handles! sess))
+         (grads (put (map) "a" (ten/tensor-from-f32-list '(2) '(1.0 2.0))))
+         (_bp (assert-eq "ddp-bucket-plan de-duplicates keys" '(("a"))
+                         (dist/ddp-bucket-plan (list "a" "a") grads 1024)))
+         (bd (assert-ok "bucketed DDP duplicate keys"
+                        (dist/ddp-sync-grads-bucketed! pg 1 (list "a" "a") grads 3 1024)))
+         (bd-t (get (car bd) "a"))
+         (bd-vals (assert-ok "dl bucketed dup" (xrt/ml-to-host-list! sess bd-t)))
+         (_fb (rt/rt-free sess (ten/tensor-rt-handle bd-t)))
+         (ud (assert-ok "unbucketed DDP duplicate keys" (dist/ddp-sync-grads! pg (cdr bd) (list "a" "a") grads 3)))
+         (ud-t (get (car ud) "a"))
+         (ud-vals (assert-ok "dl unbucketed dup" (xrt/ml-to-host-list! sess ud-t)))
+         (_fu (rt/rt-free sess (ten/tensor-rt-handle ud-t)))
+         (h1 (info-handles! sess)))
+    (assert-allclose "bucketed DDP duplicate key value" (list (f64/ 1.0 3.0) (f64/ 2.0 3.0)) bd-vals 1e-6)
+    (assert-eq "unbucketed == bucketed for a duplicated key" bd-vals ud-vals)
+    (assert-eq "DDP with duplicate keys leaves no handles" h0 h1)
+    (dist/dist-destroy! pg)
+    (print "  [OK] a duplicated DDP key is reduced once (bucketed and unbucketed) with 0 leaked handles")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Gate 7: tbe.aln duplicate table names, reference validation, bit-exact parity (rev-4 R32)
+;; ---------------------------------------------------------------------------
+
+;; Generates n deterministic weights with irregular mantissas in [-1.7, 2.0]; most are not
+;; f32-representable, so the references must round them the way the f32 upload does.
+(def gen-irregular-f64 (i n acc)
+  (if (fx>= i n)
+    (reverse acc)
+    (let ((k (fxmod (fx+ (fx* (fx* i i) 7919) 314587) 1000003)))
+      (gen-irregular-f64 (fx+ i 1) n (cons (f64- (f64* (f64 k) 0.0000037) 1.7) acc)))))
+
+;; Builds the 37-wide parity rows: a constant row (zero scale), a row of 0 and the smallest f32
+;; subnormal (a nonzero f64 scale that rounds to a zero f32 scale), then rows-2 irregular rows.
+(def parity-weights (rows d)
+  (append (make-const-f64 d 0.75 '())
+          (append (cons 1.4e-45 (make-const-f64 (fx- d 1) 0.0 '()))
+                  (gen-irregular-f64 0 (fx* (fx- rows 2) d) '()))))
+
+;; Returns t iff (xa-try thunk) reports an error.
+(def raises-p (thunk) !try
+  (eq (at (xa-try thunk) 0) 'err))
+
+;; Counts positions where two equal-length lists differ (-1 when their lengths differ).
+(def count-diff (xs ys acc)
+  (cond
+    ((and (null xs) (null ys)) acc)
+    ((or (null xs) (null ys)) -1)
+    (t (count-diff (cdr xs) (cdr ys) (if (equal (car xs) (car ys)) acc (fx+ acc 1))))))
+
+;; Uploads weights as a rows x d f32 table, packs it with TBE_QUANT_PACK at bits and returns
+;; (codes . params) as host lists, freeing every handle.
+(def c-pack-lists! (sess weights rows d bits) (!io !fs !fs-ro !net !try)
+  (let* ((rt-w (assert-ok "parity up w" (xrt/ml-upload-tensor! sess (ten/tensor-from-f32-list (list rows d) weights))))
+         (qp (assert-ok (cat "parity pack int" (str bits))
+                        (rt/rt-tbe-quant-pack sess (ten/tensor-rt-handle rt-w) rows d bits)))
+         (raw (assert-ok "parity dl codes" (rt/rt-download-bytes sess (car qp))))
+         (params (assert-ok "parity dl params"
+                            (xrt/ml-to-host-list! sess (ten/tensor-from-rt-handle (cdr qp) 'f32 (list rows 2))))))
+    (rt/rt-free sess (car qp))
+    (rt/rt-free sess (cdr qp))
+    (rt/rt-free sess (ten/tensor-rt-handle rt-w))
+    (cons (bytes-str-to-u8-list raw 0 (len raw) '()) params)))
+
+;; Requires the pure INT8 and INT4 references to reproduce TBE_QUANT_PACK's codes and params exactly.
+(def check-ref-parity! (sess label weights rows d) (!io !fs !fs-ro !net !try)
+  (let ((c8 (c-pack-lists! sess weights rows d 8))
+        (c4 (c-pack-lists! sess weights rows d 4))
+        (r8 (tbe/tbe-quantize-int8-ref weights rows d))
+        (r4 (tbe/tbe-quantize-int4-ref weights rows d)))
+    (assert-eq (cat label " INT8 code mismatches vs TBE_QUANT_PACK") 0 (count-diff (car c8) (car r8) 0))
+    (assert-eq (cat label " INT8 param mismatches vs TBE_QUANT_PACK") 0 (count-diff (cdr c8) (cdr r8) 0))
+    (assert-eq (cat label " INT4 byte mismatches vs TBE_QUANT_PACK") 0 (count-diff (car c4) (car r4) 0))
+    (assert-eq (cat label " INT4 param mismatches vs TBE_QUANT_PACK") 0 (count-diff (cdr c4) (cdr r4) 0))
+    t))
+
+;; Uploads a 1 x (len ws) f32 row and returns TBE_QUANT_PACK's result at bits, freeing every handle.
+(def c-pack-row! (sess ws bits) (!io !fs !fs-ro !net !try)
+  (let* ((n (length ws))
+         (rt-w (assert-ok "row up" (xrt/ml-upload-tensor! sess (ten/tensor-from-f32-list (list 1 n) ws))))
+         (r (rt/rt-tbe-quant-pack sess (ten/tensor-rt-handle rt-w) 1 n bits)))
+    (if (eq (car r) 'ok)
+      (progn
+        (rt/rt-free sess (car (cdr r)))
+        (rt/rt-free sess (cdr (cdr r))))
+      nil)
+    (rt/rt-free sess (ten/tensor-rt-handle rt-w))
+    r))
+
+;; Runs Gate 7: planner/verifier duplicate-name rejection, reference input validation that agrees with
+;; TBE_QUANT_PACK, and bit-exact INT8/INT4 code and parameter parity with main's f64-scale packer.
+(def test-tbe-ref-parity! (sess) (!io !fs !fs-ro !net !try)
+  (print "[Gate 7] tbe.aln: duplicate table names, reference validation, bit-exact INT8/INT4 parity with TBE_QUANT_PACK...")
+  (let* ((h0 (info-handles! sess))
+         (dup (list (tbe/make-tbetablespec "A" 10 4 1.0) (tbe/make-tbetablespec "A" 10 4 1.0)))
+         (one (list (tbe/make-shardplacement "A" 'table-wise 0 0 10 0 4)))
+         (nan (f64/ 0.0 0.0)))
+    (assert-true "verify-shard-plan rejects duplicate table names" (not (tbe/verify-shard-plan dup 2 one)))
+    (assert-true "plan-embedding-shards rejects duplicate table names"
+                 (raises-p (lambda () (tbe/plan-embedding-shards dup 2 4096))))
+    ;; The references refuse what the packer refuses: a NaN weight, and 1e39, which rounds to +inf in f32.
+    (assert-true "int8 ref rejects a NaN-led row" (raises-p (lambda () (tbe/tbe-quantize-int8-ref (list nan 1.0 2.0) 1 3))))
+    (assert-err-contains "TBE_QUANT_PACK rejects a NaN-led row" (c-pack-row! sess (list nan 1.0 2.0) 8) "ERR_INVALID_ARG")
+    (assert-true "int4 ref rejects a weight that rounds to +inf" (raises-p (lambda () (tbe/tbe-quantize-int4-ref (list 1.0e39 0.0) 1 2))))
+    (assert-err-contains "TBE_QUANT_PACK rejects +inf" (c-pack-row! sess (list 1.0e39 0.0) 4) "ERR_INVALID_ARG")
+    (assert-true "int8 dequant ref rejects code 256"
+                 (raises-p (lambda () (tbe/tbe-dequantize-int8-ref (list 256) (list 1.0 0.0) 1 1))))
+    (assert-true "int8 dequant ref rejects code -1"
+                 (raises-p (lambda () (tbe/tbe-dequantize-int8-ref (list -1) (list 1.0 0.0) 1 1))))
+    (assert-true "int4 dequant ref rejects byte 300"
+                 (raises-p (lambda () (tbe/tbe-dequantize-int4-ref (list 300) (list 1.0 0.0) 1 2))))
+    ;; An extreme finite row (range 6e38 > FLT_MAX) is accepted by both, like the packer's f64 scale.
+    (check-ref-parity! sess "extreme row" (list -3e38 3e38 1.0 -1.0) 1 4)
+    (assert-eq "extreme row INT8 reference codes" '(0 255 128 128) (car (tbe/tbe-quantize-int8-ref (list -3e38 3e38 1.0 -1.0) 1 4)))
+    (check-ref-parity! sess "400 x 37" (parity-weights 400 37) 400 37)
+    (assert-eq "Gate 7 leaves no handles" h0 (info-handles! sess))
+    (print "  [OK] duplicate table names rejected; references validate like TBE_QUANT_PACK and match it bit-for-bit (INT8/INT4)")
+    t))
+
 ;; Finds a contiguous block of free loopback TCP ports.
 (def pick-free-port-block! (span) (!io !fs-ro !exec)
   (let* ((py (if (sh/file-p "/usr/local/bin/python3") "/usr/local/bin/python3" (sh/which "python3")))
@@ -1498,6 +1631,8 @@
                                        (test-row-col-edge-dist! sess self-bin rt-bin tmpdir 4 (fx+ base-port 6))
                                        (test-bucketed-ddp-dist! self-bin rt-bin tmpdir 2 (fx+ base-port 8))
                                        (test-bucketed-ddp-dist! self-bin rt-bin tmpdir 4 (fx+ base-port 10))
+                                       (test-ddp-duplicate-keys! sess (fx+ base-port 12))
+                                       (test-tbe-ref-parity! sess)
                                        t)))
                             (_st (rt/rt-stop sess)))
                        (if (eq (at inner 0) 'ok)

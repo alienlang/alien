@@ -23,7 +23,7 @@
   (export ml-upload-tensor! ml-to-host-list! ml-run! ml-run-fused! ml-grad-scaler-adamw-step!
           ml-run-with-cpu-fusion! cpu-fused-line cpu-fused-verbs-enabled
           RtPlan rtplan-p rtplan-plan-id rtplan-n-inputs
-          ml-plan-compile! ml-plan-run! ml-plan-free!)
+          ml-plan-compile! ml-plan-run! ml-plan-free! cuda-hstu-fwd-decompose)
 
   ;; ---------------------------------------------------------------------------
   ;; Scalar and wire-format helpers
@@ -2578,8 +2578,12 @@
                    (t nil))))
           (if (null biased)
             nil
-            (let* ((norm-div (if (fx= norm-mode 2) (f64sqrt (f64 s)) (f64 s)))
-                   (silu-attn (ops/t-div (ops/t-silu biased) (ten/tensor-full '() dt norm-div)))
+            ;; norm-mode 0 scales by 1/max_S and 1 by 1/L_b (= max_S on uniform offsets); 2 is unnormalized (1.0),
+            ;; matching hstu_norm_scale and the pure reference.
+            (let* ((silu-raw (ops/t-silu biased))
+                   (silu-attn (if (fx= norm-mode 2)
+                                silu-raw
+                                (ops/t-div silu-raw (ten/tensor-full '() dt (f64 s)))))
                    (attn (if causal-p
                            (let* ((zero (ten/tensor-full '() dt 0.0))
                                   (cm (ops/t-cast (ops/t-ge (ops/t-tril-mask s dt) zero) dt)))
@@ -2587,6 +2591,14 @@
                            silu-attn))
                    (av4 (ops/t-matmul attn v4)))
               (ten/t-reshape (ten/t-contiguous (ten/t-transpose av4 1 2)) (list total-l h d)))))
+        nil)))
+
+  ;; Returns the portable decomposition the CUDA lowering runs for an 'hstu-attn-fwd node, or nil when the node is
+  ;; not decomposable (exported so pure-mode tests can check it against the jagged reference without a GPU).
+  (def cuda-hstu-fwd-decompose ((tn ten/Tensor)) -> (? ten/Tensor)
+    (let ((node (ten/tensor-node tn)))
+      (if (and (pairp node) (eq (car node) 'op) (eq (car (cdr node)) 'hstu-attn-fwd))
+        (try-decompose-cuda-hstu-fwd tn (car (cdr (cdr node))) (car (cdr (cdr (cdr node)))))
         nil)))
 
   ;; Lowers a Tensor node in deterministic topological order with 120-bit ID memoization.
