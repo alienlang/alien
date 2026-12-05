@@ -20,15 +20,15 @@
   (if ok t (error (cat "t_huntlib_supervisor FAIL: " label))))
 
 ;; Child that announces itself and stays alive in recv until killed or told 'crash.
-(def- worker-actor ((parent pid) (cid sym)) -> sym !actors
-  (send parent (list 'started cid (self)))
+(def- worker-actor ((parent (pid (list (or sym (pid sym))))) (cid sym)) -> sym !actors
+  (send parent (cons 'started (cons cid (cons (self) nil))))
   (let ((cmd (recv)))
     (if (eq cmd 'crash)
       (error (cat "crash-" (str cid)))
       'normal)))
 
 ;; Wait for (started cid pid) and return the child pid.
-(def- await-started ((cid sym) (label str)) -> pid !actors
+(def- await-started ((cid sym) (label str)) -> (pid sym) !actors
   (let ((r (recv-match
              ((list 'started c p) :when (eq c cid) (cons t p))
              ((:after 5000) nil))))
@@ -36,7 +36,7 @@
     (cdr r)))
 
 ;; Monitor target-pid right now and return t iff it is ALREADY dead (receives 'noproc, not 'error).
-(def- already-dead-p ((target pid)) -> bool !actors
+(def- (already-dead-p m) ((target (pid m))) -> bool !actors
   (monitor target)
   (let ((r (recv-match
              ((list 'down p reason) :when (equal p target) (cons t reason))
@@ -45,7 +45,7 @@
 
 ;; Phase 1: one-for-all must terminate old sibling c0 BEFORE sending children-restarted,
 ;; and 'stop must terminate all children BEFORE sending sup-stopped.
-(def- test-one-for-all-dead-before-respawn ((me pid) (fails i64)) -> i64 (!io !actors !dyn)
+(def- test-one-for-all-dead-before-respawn ((me (pid (list (or sym (pid sym))))) (fails i64)) -> i64 (!io !actors !dyn)
   (let* ((specs (list (list 'c0 worker-actor (list me 'c0))
                       (list 'c1 worker-actor (list me 'c1))))
          (s (sup/start-supervisor-opts 'one-for-all specs 5 60))
@@ -69,19 +69,19 @@
         f5))))
 
 ;; Phase 2: cross-actor (list 'stop reply-to) delivers (sup-stopped sup) directly to reply-to promptly.
-(def- test-cross-actor-stop ((me pid) (fails i64)) -> i64 (!io !actors !dyn)
+(def- test-cross-actor-stop ((me (pid (list (or sym bool i64 (pid sym))))) (fails i64)) -> i64 (!io !actors !dyn)
   (let* ((specs (list (list 'x0 worker-actor (list me 'x0))))
          (s (sup/start-supervisor-opts 'one-for-one specs 5 60))
          (_rdy (recv-match ((list 'sup-ready p _) :when (equal p s) t) ((:after 5000) nil)))
          (x0 (await-started 'x0 "p2-x0"))
          (_stopper (spawn (lambda ()
                             (let ((t0 (sys-time-ns)))
-                              (send s (list 'stop (self)))
+                              (send s (cons 'stop (cons (self) nil)))
                               (let* ((ok (recv-match
                                            ((list 'sup-stopped p) :when (equal p s) t)
                                            ((:after 1000) nil)))
                                      (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
-                                (send me (list 'cross-stop-res ok ms)))))
+                                (send me (cons 'cross-stop-res (cons ok (cons ms nil)))))))
                           nil))
          (res (recv-match
                 ((list 'cross-stop-res ok ms) (cons ok ms))
