@@ -47,6 +47,13 @@ typedef enum {
     POP_INTERACT_DOT_FWD,
     POP_INTERACT_DOT_BWD,
     /* CR1-W2 end */
+    /* CR1-W3 begin */
+    POP_QGEMM,
+    POP_GEMM_EPI,
+    POP_LAYERNORM_FWD,
+    POP_LAYERNORM_BWD,
+    POP_EW_CHAIN,
+    /* CR1-W3 end */
     POP_KERNEL_LAUNCH
 } RtPlanOpKind;
 
@@ -94,6 +101,9 @@ typedef struct {
     /* CR1-W2 begin */
     const uint64_t *run_count_ptr;
     /* CR1-W2 end */
+    /* CR1-W3 begin */
+    RtEwChainSpec *ew_chain;
+    /* CR1-W3 end */
 } RtPlanOp;
 
 typedef struct {
@@ -138,6 +148,24 @@ struct RtCompiledPlan {
     RtDtype cg_out_dtype[RT_PLAN_MAX_IO];
     int cg_n_scratch;
     RtPlanCgBuf cg_scratch_bufs[RT_PLAN_MAX_CG_BUFS];
+    /* CR1-W3 begin */
+    /* Per-plan CPU static scratch arena state (greedy interval packing). */
+    int *last_use;
+    bool *is_out;
+    bool arena_enable;
+    bool arena_built;
+    void *arena_buf;
+    size_t arena_bytes;
+    size_t *arena_off;
+    size_t *arena_nbytes;
+    int arena_n_in;
+    size_t arena_in_nbytes[RT_PLAN_MAX_IO];
+    int64_t arena_in_numel[RT_PLAN_MAX_IO];
+    RtDtype arena_in_dtype[RT_PLAN_MAX_IO];
+    uint64_t arena_runs;
+    uint64_t arena_builds;
+    uint64_t arena_last_host_allocs;
+    /* CR1-W3 end */
 };
 
 /* Releases every persistent CUDA Graph buffer + exec owned by `pl`. Safe to call
@@ -171,14 +199,188 @@ static void rt_plan_cg_destroy(RtState *st, RtCompiledPlan *pl) {
     pl->cg_captured = false;
 }
 
+/* CR1-W3 begin */
+#define RT_PLAN_ARENA_MAX_BYTES (2ULL * 1024ULL * 1024ULL * 1024ULL)
+
+typedef struct {
+    int op_idx;
+    int end_idx;
+    size_t raw_bytes;
+    size_t aligned_bytes;
+} RtArenaCand;
+
+typedef struct {
+    size_t offset;
+    size_t size;
+    int start_idx;
+    int end_idx;
+} RtArenaPlaced;
+
+static int rt_plan_arena_cmp_cand(const void *a, const void *b) {
+    const RtArenaCand *ca = (const RtArenaCand *)a;
+    const RtArenaCand *cb = (const RtArenaCand *)b;
+    if (ca->aligned_bytes != cb->aligned_bytes)
+        return (ca->aligned_bytes > cb->aligned_bytes) ? -1 : 1;
+    return (ca->op_idx < cb->op_idx) ? -1 : (ca->op_idx > cb->op_idx ? 1 : 0);
+}
+
+static void rt_plan_arena_destroy(RtCompiledPlan *pl) {
+    if (!pl) return;
+    free(pl->arena_buf);
+    free(pl->arena_off);
+    free(pl->arena_nbytes);
+    pl->arena_buf = NULL;
+    pl->arena_off = NULL;
+    pl->arena_nbytes = NULL;
+    pl->arena_bytes = 0;
+    pl->arena_built = false;
+    pl->arena_n_in = 0;
+    memset(pl->arena_in_nbytes, 0, sizeof(pl->arena_in_nbytes));
+    memset(pl->arena_in_numel, 0, sizeof(pl->arena_in_numel));
+    memset(pl->arena_in_dtype, 0, sizeof(pl->arena_in_dtype));
+}
+
+static bool rt_plan_is_arena_safe(const RtCompiledPlan *pl) {
+    if (!pl || pl->n_ops <= 0) return false;
+    for (int i = 0; i < pl->n_ops; ++i) {
+        RtPlanOpKind k = pl->ops[i].kind;
+        if (k == POP_UNIQUE_CONSECUTIVE || k == POP_PADDED_TO_JAGGED) return false;
+    }
+    return true;
+}
+
+static bool rt_plan_arena_sig_match(const RtCompiledPlan *pl, RtSlot *const *in_slots, int ni) {
+    if (!pl || !pl->arena_built || pl->arena_n_in != ni) return false;
+    for (int i = 0; i < ni; ++i) {
+        const RtSlot *s = in_slots[i];
+        if (!s || s->is_cuda ||
+            s->nbytes != pl->arena_in_nbytes[i] ||
+            s->numel != pl->arena_in_numel[i] ||
+            (int)s->dtype != (int)pl->arena_in_dtype[i]) return false;
+    }
+    return true;
+}
+
+/* Greedy descending-size interval packing for CPU non-output plan intermediates.
+ * Every placed block is 64-byte aligned and strictly disjoint from all overlapping
+ * live intervals [op_idx, last_use[op_idx]]. Falls back cleanly if allocation fails. */
+static void rt_plan_arena_build(RtCompiledPlan *pl, RtSlot *const *in_slots,
+                                int ni, const size_t *rec_nbytes) {
+    if (!pl || !pl->arena_enable || !pl->last_use || !pl->is_out) return;
+    rt_plan_arena_destroy(pl);
+    int n = pl->n_ops;
+    size_t *offs = (size_t *)malloc((size_t)(n > 0 ? n : 1) * sizeof(size_t));
+    size_t *nbs = (size_t *)calloc((size_t)(n > 0 ? n : 1), sizeof(size_t));
+    RtArenaCand *cands = (RtArenaCand *)malloc((size_t)(n > 0 ? n : 1) * sizeof(RtArenaCand));
+    RtArenaPlaced *placed = (RtArenaPlaced *)malloc((size_t)(n > 0 ? n : 1) * sizeof(RtArenaPlaced));
+    if (!offs || !nbs || !cands || !placed) {
+        free(offs); free(nbs); free(cands); free(placed);
+        return;
+    }
+    int nc = 0;
+    for (int i = 0; i < n; ++i) {
+        offs[i] = SIZE_MAX;
+        nbs[i] = rec_nbytes[i];
+        if (!pl->is_out[i] && rec_nbytes[i] > 0) {
+            size_t aligned = 0;
+            if (__builtin_add_overflow(rec_nbytes[i], (size_t)63u, &aligned)) {
+                free(offs); free(nbs); free(cands); free(placed);
+                return;
+            }
+            aligned &= ~(size_t)63u;
+            if (aligned < 64u) aligned = 64u;
+            cands[nc].op_idx = i;
+            cands[nc].end_idx = pl->last_use[i];
+            cands[nc].raw_bytes = rec_nbytes[i];
+            cands[nc].aligned_bytes = aligned;
+            nc++;
+        }
+    }
+    if (nc > 1) qsort(cands, (size_t)nc, sizeof(RtArenaCand), rt_plan_arena_cmp_cand);
+
+    int np = 0;
+    size_t total = 0;
+    for (int ci = 0; ci < nc; ++ci) {
+        int s = cands[ci].op_idx;
+        int e = cands[ci].end_idx;
+        size_t sz = cands[ci].aligned_bytes;
+        size_t prev_end = 0;
+        size_t best_off = SIZE_MAX;
+        size_t best_gap = SIZE_MAX;
+        for (int pi = 0; pi < np; ++pi) {
+            if (placed[pi].start_idx <= e && s <= placed[pi].end_idx) {
+                if (placed[pi].offset >= prev_end) {
+                    size_t gap = placed[pi].offset - prev_end;
+                    if (gap >= sz && gap < best_gap) {
+                        best_gap = gap;
+                        best_off = prev_end;
+                    }
+                }
+                size_t pend = placed[pi].offset + placed[pi].size;
+                if (pend > prev_end) prev_end = pend;
+            }
+        }
+        size_t chosen = (best_off != SIZE_MAX) ? best_off : prev_end;
+        size_t block_end = 0;
+        if (__builtin_add_overflow(chosen, sz, &block_end) || block_end > RT_PLAN_ARENA_MAX_BYTES) {
+            free(offs); free(nbs); free(cands); free(placed);
+            return;
+        }
+        if (block_end > total) total = block_end;
+        offs[s] = chosen;
+        /* Insert into placed[] sorted by offset for linear gap scans. */
+        int ins = np;
+        while (ins > 0 && placed[ins - 1].offset > chosen) {
+            placed[ins] = placed[ins - 1];
+            ins--;
+        }
+        placed[ins].offset = chosen;
+        placed[ins].size = sz;
+        placed[ins].start_idx = s;
+        placed[ins].end_idx = e;
+        np++;
+    }
+    free(cands);
+    free(placed);
+
+    void *buf = NULL;
+    if (total > 0) {
+        if (posix_memalign(&buf, 64, total) != 0 || !buf) {
+            free(offs); free(nbs);
+            return;
+        }
+    }
+    pl->arena_buf = buf;
+    pl->arena_bytes = total;
+    pl->arena_off = offs;
+    pl->arena_nbytes = nbs;
+    pl->arena_n_in = ni;
+    for (int i = 0; i < ni; ++i) {
+        pl->arena_in_nbytes[i] = in_slots[i]->nbytes;
+        pl->arena_in_numel[i] = in_slots[i]->numel;
+        pl->arena_in_dtype[i] = in_slots[i]->dtype;
+    }
+    pl->arena_built = true;
+    pl->arena_builds++;
+}
+/* CR1-W3 end */
+
 static void rt_plan_free_struct(RtCompiledPlan *pl) {
     if (!pl) return;
     if (pl->ops) {
         for (int i = 0; i < pl->n_ops; ++i) {
             free(pl->ops[i].klaunch);
+            /* CR1-W3 begin */
+            free(pl->ops[i].ew_chain);
+            /* CR1-W3 end */
         }
         free(pl->ops);
     }
+    /* CR1-W3 begin */
+    rt_plan_arena_destroy(pl);
+    free(pl->last_use);
+    free(pl->is_out);
+    /* CR1-W3 end */
     free(pl->out_regs);
     free(pl->expire_head);
     free(pl->expire_next);
@@ -209,6 +411,10 @@ static bool rt_plan_is_cgraph_safe(const RtCompiledPlan *pl) {
             /* CR1-W2 begin */
             || k == POP_INTERACT_DOT_FWD || k == POP_INTERACT_DOT_BWD
             /* CR1-W2 end */
+            /* CR1-W3 begin */
+            || k == POP_QGEMM || k == POP_GEMM_EPI ||
+            k == POP_LAYERNORM_FWD || k == POP_LAYERNORM_BWD || k == POP_EW_CHAIN
+            /* CR1-W3 end */
             ) return false;
         if (k == POP_KERNEL_LAUNCH) {
             if (!op->klaunch) return false;
@@ -246,10 +452,18 @@ static bool rt_plan_ref_handles_live(RtState *st, const RtCompiledPlan *pl) {
 
 /* Formats the PLAN_INFO payload for the diagnostic RPC. */
 static void rt_plan_info_payload(const RtCompiledPlan *pl, char *buf, size_t sz) {
-    snprintf(buf, sz, "ops=%d cgraph=%d replays=%llu captures=%llu",
+    /* CR1-W3 begin */
+    snprintf(buf, sz,
+             "ops=%d cgraph=%d replays=%llu captures=%llu "
+             "arena_bytes=%zu arena_runs=%llu arena_builds=%llu arena_last_host_allocs=%llu",
              pl->n_ops, pl->cgraph_enable ? 1 : 0,
              (unsigned long long)pl->cg_replays,
-             (unsigned long long)pl->cg_captures);
+             (unsigned long long)pl->cg_captures,
+             pl->arena_bytes,
+             (unsigned long long)pl->arena_runs,
+             (unsigned long long)pl->arena_builds,
+             (unsigned long long)pl->arena_last_host_allocs);
+    /* CR1-W3 end */
 }
 
 static void rt_plans_free_all(RtState *st) {
@@ -786,6 +1000,96 @@ static bool rt_plan_parse_op(RtState *st, char **toks, int ntoks,
         return true;
     }
     /* CR1-W2 end */
+    /* CR1-W3 begin */
+    if (strcmp(v, "QGEMM") == 0) {
+        if (ntoks != 8 || strlen(toks[1]) >= sizeof(op->sub_op) ||
+            !rt_plan_parse_ref(toks[2], n_inputs, cur_op, last_use, &op->refs[0], errbuf, errsz) ||
+            !rt_plan_parse_ref(toks[3], n_inputs, cur_op, last_use, &op->refs[1], errbuf, errsz) ||
+            !rt_plan_parse_ref(toks[4], n_inputs, cur_op, last_use, &op->refs[2], errbuf, errsz) ||
+            !rt_parse_i64(toks[5], &op->dims[0]) ||
+            !rt_parse_i64(toks[6], &op->dims[1]) ||
+            !rt_parse_i64(toks[7], &op->dims[2])) {
+            if (!errbuf[0]) snprintf(errbuf, errsz, "bad plan QGEMM");
+            return false;
+        }
+        op->kind = POP_QGEMM;
+        strcpy(op->sub_op, toks[1]);
+        return true;
+    }
+    if (strcmp(v, "GEMM_EPI") == 0) {
+        RtGemmEpiAct act_chk;
+        if (ntoks != 11 || strlen(toks[1]) >= sizeof(op->sub_op) ||
+            !rt_parse_gemm_epi_act(toks[1], &act_chk) ||
+            !rt_plan_parse_ref(toks[2], n_inputs, cur_op, last_use, &op->refs[0], errbuf, errsz) ||
+            !rt_plan_parse_ref(toks[3], n_inputs, cur_op, last_use, &op->refs[1], errbuf, errsz) ||
+            !rt_plan_parse_opt_ref(toks[4], n_inputs, cur_op, last_use, &op->refs[2], errbuf, errsz) ||
+            !rt_plan_parse_opt_ref(toks[5], n_inputs, cur_op, last_use, &op->refs[3], errbuf, errsz) ||
+            !rt_parse_i64(toks[6], &op->dims[0]) || !rt_parse_i64(toks[7], &op->dims[1]) ||
+            !rt_parse_i64(toks[8], &op->dims[2]) || !rt_parse_i64(toks[9], &op->dims[3]) ||
+            !rt_parse_i64(toks[10], &op->dims[4]) ||
+            (op->dims[3] != 0 && op->dims[3] != 1) || (op->dims[4] != 0 && op->dims[4] != 1)) {
+            if (!errbuf[0]) snprintf(errbuf, errsz, "bad plan GEMM_EPI");
+            return false;
+        }
+        op->kind = POP_GEMM_EPI;
+        strcpy(op->sub_op, toks[1]);
+        return true;
+    }
+    if (strcmp(v, "LAYERNORM_FWD") == 0) {
+        AlienArg eps_a;
+        if (ntoks != 7 ||
+            !rt_plan_parse_ref(toks[1], n_inputs, cur_op, last_use, &op->refs[0], errbuf, errsz) ||
+            !rt_plan_parse_ref(toks[2], n_inputs, cur_op, last_use, &op->refs[1], errbuf, errsz) ||
+            !rt_plan_parse_opt_ref(toks[3], n_inputs, cur_op, last_use, &op->refs[2], errbuf, errsz) ||
+            !rt_parse_i64(toks[4], &op->dims[0]) || !rt_parse_i64(toks[5], &op->dims[1]) ||
+            !rt_parse_scalar_val(DT_F32, toks[6], &eps_a)) {
+            if (!errbuf[0]) snprintf(errbuf, errsz, "bad plan LAYERNORM_FWD");
+            return false;
+        }
+        op->kind = POP_LAYERNORM_FWD;
+        op->scalar = eps_a;
+        return true;
+    }
+    if (strcmp(v, "LAYERNORM_BWD") == 0) {
+        AlienArg eps_a;
+        if (ntoks != 8 ||
+            !rt_plan_parse_ref(toks[1], n_inputs, cur_op, last_use, &op->refs[0], errbuf, errsz) ||
+            !rt_plan_parse_ref(toks[2], n_inputs, cur_op, last_use, &op->refs[1], errbuf, errsz) ||
+            !rt_plan_parse_ref(toks[3], n_inputs, cur_op, last_use, &op->refs[2], errbuf, errsz) ||
+            !rt_parse_i64(toks[4], &op->dims[0]) || !rt_parse_i64(toks[5], &op->dims[1]) ||
+            !rt_parse_scalar_val(DT_F32, toks[6], &eps_a) ||
+            !rt_parse_i64(toks[7], &op->dims[2]) || (op->dims[2] != 0 && op->dims[2] != 1)) {
+            if (!errbuf[0]) snprintf(errbuf, errsz, "bad plan LAYERNORM_BWD");
+            return false;
+        }
+        op->kind = POP_LAYERNORM_BWD;
+        op->scalar = eps_a;
+        return true;
+    }
+    if (strcmp(v, "EW_CHAIN") == 0) {
+        int64_t nsteps = 0;
+        if (ntoks < 4 ||
+            !rt_plan_parse_ref(toks[1], n_inputs, cur_op, last_use, &op->refs[0], errbuf, errsz) ||
+            !rt_parse_i64(toks[2], &nsteps) || nsteps < 1 || nsteps > RT_EW_CHAIN_MAX_STEPS ||
+            ntoks != 3 + (int)nsteps) {
+            if (!errbuf[0]) snprintf(errbuf, errsz, "bad plan EW_CHAIN");
+            return false;
+        }
+        RtEwChainSpec *spec = (RtEwChainSpec *)calloc(1, sizeof(RtEwChainSpec));
+        if (!spec) { snprintf(errbuf, errsz, "OOM"); return false; }
+        spec->n_steps = (int)nsteps;
+        for (int s = 0; s < spec->n_steps; ++s) {
+            if (!rt_ew_chain_parse_step(toks[3 + s], &spec->steps[s])) {
+                free(spec);
+                snprintf(errbuf, errsz, "bad plan EW_CHAIN step %d", s);
+                return false;
+            }
+        }
+        op->kind = POP_EW_CHAIN;
+        op->ew_chain = spec;
+        return true;
+    }
+    /* CR1-W3 end */
     if (strcmp(v, "KERNEL_LAUNCH") == 0) {
         if (ntoks < 10) {
             snprintf(errbuf, errsz, "bad plan KERNEL_LAUNCH");
@@ -992,8 +1296,14 @@ static bool rt_plan_create_buf(RtState *st, const char *raw, size_t raw_len,
             expire_head[lu] = i;
         }
     }
-    free(last_use);
-    free(is_out);
+    /* CR1-W3 begin */
+    pl->last_use = last_use;
+    pl->is_out = is_out;
+    if (!st->is_cuda && rt_plan_is_arena_safe(pl)) {
+        const char *aen = getenv("ALIEN_ML_PLAN_ARENA");
+        pl->arena_enable = !(aen && aen[0] == '0' && aen[1] == '\0');
+    }
+    /* CR1-W3 end */
     pl->id = rt_plan_make_id(st, slot_id);
     /* Enable CUDA Graph auto-capture on CUDA sessions for static-shape plans only
      * when explicitly opted in via ALIEN_ML_PLAN_CGRAPH=1. Default stays off so
@@ -1319,7 +1629,9 @@ static bool rt_plan_exec_op(RtState *st, const RtPlanOp *op,
             if ((op->refs[0].kind != REF_REG || op->refs[1].kind != REF_REG) && mutated_ext) {
                 *mutated_ext = true;
             }
-            int cslot = rt_alloc_slot(st, DT_I64, 1, out_h, errbuf, errsz);
+            /* CR1-W3 begin */
+            int cslot = rt_alloc_slot_ex(st, DT_I64, 1, false, out_h, errbuf, errsz);
+            /* CR1-W3 end */
             if (cslot < 0) { strcpy(errcode, "ERR_OOM"); return false; }
             *(int64_t *)st->slots[cslot].host_ptr = active_rows;
             return true;
@@ -1356,6 +1668,62 @@ static bool rt_plan_exec_op(RtState *st, const RtPlanOp *op,
                                           out_h, errcode, errbuf, errsz);
         }
         /* CR1-W2 end */
+        /* CR1-W3 begin */
+        case POP_QGEMM: {
+            RtSlot *sa = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_slots);
+            RtSlot *sqw = rt_plan_resolve_slot(st, &op->refs[1], reg_h, in_slots);
+            RtSlot *ssc = rt_plan_resolve_slot(st, &op->refs[2], reg_h, in_slots);
+            if (!sa || !sqw || !ssc) {
+                strcpy(errcode, "ERR_STALE_HANDLE"); snprintf(errbuf, errsz, "stale handle"); return false;
+            }
+            return rt_op_qgemm(st, op->sub_op, sa, sqw, ssc,
+                               op->dims[0], op->dims[1], op->dims[2],
+                               out_h, errcode, errbuf, errsz);
+        }
+        case POP_GEMM_EPI: {
+            RtSlot *sa = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_slots);
+            RtSlot *sb = rt_plan_resolve_slot(st, &op->refs[1], reg_h, in_slots);
+            RtSlot *sbias = (op->refs[2].kind == REF_NONE) ? NULL : rt_plan_resolve_slot(st, &op->refs[2], reg_h, in_slots);
+            RtSlot *sres = (op->refs[3].kind == REF_NONE) ? NULL : rt_plan_resolve_slot(st, &op->refs[3], reg_h, in_slots);
+            if (!sa || !sb ||
+                (op->refs[2].kind != REF_NONE && !sbias) ||
+                (op->refs[3].kind != REF_NONE && !sres)) {
+                strcpy(errcode, "ERR_STALE_HANDLE"); snprintf(errbuf, errsz, "stale handle"); return false;
+            }
+            return rt_op_gemm_epi(st, op->sub_op, sa, sb, sbias, sres,
+                                  op->dims[0], op->dims[1], op->dims[2],
+                                  op->dims[3] != 0, op->dims[4] != 0,
+                                  out_h, errcode, errbuf, errsz);
+        }
+        case POP_LAYERNORM_FWD: {
+            RtSlot *sx = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_slots);
+            RtSlot *sw = rt_plan_resolve_slot(st, &op->refs[1], reg_h, in_slots);
+            RtSlot *sb = (op->refs[2].kind == REF_NONE) ? NULL : rt_plan_resolve_slot(st, &op->refs[2], reg_h, in_slots);
+            if (!sx || !sw || (op->refs[2].kind != REF_NONE && !sb)) {
+                strcpy(errcode, "ERR_STALE_HANDLE"); snprintf(errbuf, errsz, "stale handle"); return false;
+            }
+            return rt_op_layernorm_fwd(st, sx, sw, sb, op->dims[0], op->dims[1],
+                                       op->scalar.val.f32, out_h, errcode, errbuf, errsz);
+        }
+        case POP_LAYERNORM_BWD: {
+            RtSlot *sdy = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_slots);
+            RtSlot *sx = rt_plan_resolve_slot(st, &op->refs[1], reg_h, in_slots);
+            RtSlot *sw = rt_plan_resolve_slot(st, &op->refs[2], reg_h, in_slots);
+            if (!sdy || !sx || !sw) {
+                strcpy(errcode, "ERR_STALE_HANDLE"); snprintf(errbuf, errsz, "stale handle"); return false;
+            }
+            return rt_op_layernorm_bwd(st, sdy, sx, sw, op->dims[0], op->dims[1],
+                                       op->scalar.val.f32, op->dims[2] != 0,
+                                       out_h, errcode, errbuf, errsz);
+        }
+        case POP_EW_CHAIN: {
+            RtSlot *sx = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_slots);
+            if (!sx) {
+                strcpy(errcode, "ERR_STALE_HANDLE"); snprintf(errbuf, errsz, "stale handle"); return false;
+            }
+            return rt_op_ew_chain(st, sx, op->ew_chain, out_h, errcode, errbuf, errsz);
+        }
+        /* CR1-W3 end */
         case POP_KERNEL_LAUNCH: {
             const RtPlanKernelLaunch *kl = op->klaunch;
             if (!kl || kl->kid <= 0 || kl->kid >= RT_MAX_KERNELS || !st->kernels[kl->kid].in_use) {
@@ -1393,7 +1761,9 @@ static bool rt_plan_exec_op(RtState *st, const RtPlanOp *op,
                                        errcode, errbuf, errsz);
             if (submitted && writes_ext && mutated_ext) *mutated_ext = true;
             if (!ok) return false;
-            int eslot = rt_alloc_slot(st, DT_U32, 1, out_h, errbuf, errsz);
+            /* CR1-W3 begin */
+            int eslot = rt_alloc_slot_ex(st, DT_U32, 1, false, out_h, errbuf, errsz);
+            /* CR1-W3 end */
             if (eslot < 0) { strcpy(errcode, "ERR_OOM"); return false; }
             if (st->is_cuda) {
                 if (st->cu.cuMemsetD32Async(st->slots[eslot].dev_ptr, eflag, 1, st->cu.stream) != CUDA_SUCCESS) {
@@ -1688,17 +2058,51 @@ cg_replay_fail:
     /* Execute every op. In capture mode we skip the usual expiry so that no slot
      * dev_ptr captured inside the graph gets recycled; we detach and retain them
      * as cg_scratch/cg_out buffers right after cuStreamEndCapture. */
+    /* CR1-W3 begin */
+    uint64_t host_allocs_before = st->host_allocs;
+    static size_t arena_rec_nbytes[RT_PLAN_MAX_OPS];
+    bool use_cpu_arena = false;
+    bool rec_cpu_arena = false;
+    if (!st->is_cuda && pl->arena_enable) {
+        if (pl->arena_built && !rt_plan_arena_sig_match(pl, in_slots, (int)ni)) {
+            rt_plan_arena_destroy(pl);
+        }
+        use_cpu_arena = pl->arena_built;
+        rec_cpu_arena = !pl->arena_built;
+        if (rec_cpu_arena && pl->n_ops > 0) {
+            memset(arena_rec_nbytes, 0, (size_t)pl->n_ops * sizeof(size_t));
+        }
+    }
+    /* CR1-W3 end */
     for (int i = 0; i < pl->n_ops; ++i) {
         failed_at = i;
         uint64_t out_h = 0;
         errcode[0] = '\0';
         errbuf[0] = '\0';
         RtSlot *const *exec_in = cg_in_slot_ptrs_for_exec ? cg_in_slot_ptrs_for_exec : in_slots;
+        /* CR1-W3 begin */
+        if (use_cpu_arena && pl->arena_off && pl->arena_off[i] != SIZE_MAX) {
+            st->arena_bind_ptr = (uint8_t *)pl->arena_buf + pl->arena_off[i];
+            st->arena_bind_nbytes = pl->arena_nbytes[i];
+        } else {
+            st->arena_bind_ptr = NULL;
+            st->arena_bind_nbytes = 0;
+        }
+        /* CR1-W3 end */
         bool ok = rt_plan_exec_op(st, &pl->ops[i], reg_h, exec_in, &out_h, &mutated_ext, errcode, errbuf, sizeof(errbuf));
+        /* CR1-W3 begin */
+        st->arena_bind_ptr = NULL;
+        st->arena_bind_nbytes = 0;
+        /* CR1-W3 end */
         /* Error paths in delegated ops may already have released their result. */
         reg_h[i] = (ok || rt_lookup_handle(st, out_h)) ? out_h : 0;
         n_written = i + 1;
         if (!ok || !out_h || st->poisoned) goto plan_failed;
+        /* CR1-W3 begin */
+        if (rec_cpu_arena) {
+            arena_rec_nbytes[i] = st->slots[rt_handle_slot(out_h)].nbytes;
+        }
+        /* CR1-W3 end */
         /* On synchronous CPU backend, expire dead intermediates immediately; on async CUDA,
          * defer freeing until after rt_cuda_sync so in-flight device ops never see recycled memory. */
         if (!st->is_cuda) {
@@ -1874,6 +2278,27 @@ cg_replay_fail:
         failed_at = pl->n_ops;
         goto plan_failed;
     }
+    /* CR1-W3 begin */
+    if (!st->is_cuda) {
+        for (int i = 0; i < pl->n_outputs; ++i) {
+            RtSlot *os = rt_lookup_handle(st, reg_h[pl->out_regs[i]]);
+            if (!os || os->arena_owned) {
+                failed_at = pl->n_ops;
+                st->poisoned = true;
+                strcpy(errcode, "ERR_INTERNAL");
+                strcpy(errbuf, "plan output backed by scratch arena");
+                goto plan_failed;
+            }
+        }
+        if (st->arena_live_slots != 0) {
+            failed_at = pl->n_ops;
+            st->poisoned = true;
+            strcpy(errcode, "ERR_INTERNAL");
+            strcpy(errbuf, "scratch arena slot leaked across plan run");
+            goto plan_failed;
+        }
+    }
+    /* CR1-W3 end */
     /* Only live slots can alias: both sets were validated in this invocation. */
     if (nd) {
         for (int i = 0; i < pl->n_outputs; ++i) {
@@ -1899,10 +2324,24 @@ cg_replay_fail:
     /* CR1-W2 begin */
     pl->run_count++;
     /* CR1-W2 end */
+    /* CR1-W3 begin */
+    if (!st->is_cuda) {
+        pl->arena_last_host_allocs = st->host_allocs - host_allocs_before;
+        if (use_cpu_arena) {
+            pl->arena_runs++;
+        } else if (rec_cpu_arena) {
+            rt_plan_arena_build(pl, in_slots, (int)ni, arena_rec_nbytes);
+        }
+    }
+    /* CR1-W3 end */
     rt_plan_send_outputs(st, fd, req_id, eager_out_h, pl->n_outputs);
     return;
 
 plan_failed:
+    /* CR1-W3 begin */
+    st->arena_bind_ptr = NULL;
+    st->arena_bind_nbytes = 0;
+    /* CR1-W3 end */
     /* CRITICAL-4: if we crashed mid-capture always end capture cleanly, destroy any
      * persistent cg state we started building, and sticky-disable capture so the
      * eager fall-back is the only remaining path (zero VRAM leak, no re-entry). */
@@ -1920,6 +2359,11 @@ plan_failed:
     for (int j = 0; j < n_written; ++j) {
         if (reg_h[j]) rt_free_slot_idx(st, rt_handle_slot(reg_h[j]));
     }
+    /* CR1-W3 begin */
+    if (!st->is_cuda && st->arena_live_slots != 0) {
+        st->poisoned = true;
+    }
+    /* CR1-W3 end */
     if (mutated_ext || st->poisoned) {
         st->poisoned = true;
         send_err(fd, req_id, failed_at, "ERR_SESSION_POISONED", errbuf[0] ? errbuf : "plan failure");
