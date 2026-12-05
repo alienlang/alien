@@ -123,7 +123,7 @@ cpuinfo = Path("/proc/cpuinfo").read_text().splitlines()
 model = next((line.split(":", 1)[1].strip() for line in cpuinfo if line.startswith("model name")), None)
 sources = sorted(output.parent.glob("bench_*.aln")) + [output.parent / "run_proto_bench.sh"]
 report = dict(schema_version=1, base_revision=sys.argv[3], host=platform.node(),
-              architecture=platform.machine(), kernel=platform.release(), cpu=model,
+              architecture=platform.machine(), kernel=platform.release().split("-")[0], cpu=model,
               logical_cpus=os.cpu_count(), acr_workers=workers, runs=iterations,
               sources_sha256={src.name: sha256(src.read_bytes()).hexdigest() for src in sources},
               results=results)
