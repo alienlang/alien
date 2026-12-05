@@ -153,6 +153,32 @@
   (let ((r (try-parse-lisp text)))
     (and (equal (at r 0) 'ok) (fx= (length (at r 1)) 1))))
 
+;; True when every shrink candidate of x is strictly closer to 0.0 and prints no longer than x.
+(def- f64-shrinks-simpler-p ((x f64)) -> bool
+  (all-p (lambda ((c f64)) -> bool
+           (and (f64< (if (f64< c 0.0) (f64- 0.0 c) c) (if (f64< x 0.0) (f64- 0.0 x) x))
+                (fx<= (len (str c)) (len (str x)))))
+         (p/shrink-f64 x)))
+
+;; Greedy shrink of x the way prop-check walks a tree: move to the first candidate for which fails-p holds, until
+;; none does. Returns (final value . candidates tried).
+(def- f64-greedy-shrink ((x f64) (fails-p (fn (f64) bool)) (tried i64)) -> (pair f64 i64)
+  (let ((hit (f64-first-failing (p/shrink-f64 x) fails-p 0)))
+    (if (fx< (car hit) 0)
+      (cons x (fx+ tried (cdr hit)))
+      (f64-greedy-shrink (f64-nth (p/shrink-f64 x) (car hit)) fails-p (fx+ tried (fx+ (car hit) 1))))))
+
+;; Index of the first candidate in cs for which fails-p holds (-1 when none), paired with the count tried.
+(def- f64-first-failing ((cs (list f64)) (fails-p (fn (f64) bool)) (i i64)) -> (pair i64 i64)
+  (cond
+    ((null cs) (cons -1 i))
+    ((funcall fails-p (car cs)) (cons i (fx+ i 1)))
+    (t (f64-first-failing (cdr cs) fails-p (fx+ i 1)))))
+
+;; Element k of xs.
+(def- f64-nth ((xs (list f64)) (k i64)) -> f64
+  (if (fx= k 0) (car xs) (f64-nth (cdr xs) (fx- k 1))))
+
 ;; True when x is a nonzero subnormal double.
 (def- subnormal-p ((x f64)) -> bool
   (and (f64= x x) (not (f64= x 0.0)) (f64< x 2.2250738585072014e-308) (f64> x -2.2250738585072014e-308)))
@@ -255,8 +281,22 @@
       (check "gen-f64 without non-finite stays finite"
         (all-p (lambda ((x f64)) -> bool (and (f64= x x) (f64< x (f64 "inf")) (f64> x (f64 "-inf")))) finite))
       (check "shrink-f64 moves toward 0.0"
-        (and (equal (p/shrink-f64 7.5) (list 0.0 7.0 3.75)) (null (p/shrink-f64 0.0))
+        (and (equal (p/shrink-f64 7.5) (list 0.0 7.0)) (equal (p/shrink-f64 6.0) (list 0.0 3.0))
+             (equal (p/shrink-f64 -2.5) (list 0.0 -2.0)) (null (p/shrink-f64 0.0))
              (equal (p/shrink-f64 (f64 "inf")) (list 0.0 1.7976931348623157e+308))))
+      (check "shrink-f64 cuts decimal digits, fewest first, then halves only when no longer"
+        (and (equal (p/shrink-f64 1.5454) (list 0.0 1.0 1.5 1.54 1.545 0.7727))
+             (equal (p/shrink-f64 8.988465674311579e+307)
+                    (list 0.0 8.0e+307 8.9e+307 8.98e+307 8.988e+307 8.9884e+307 8.98846e+307 8.988465e+307
+                          8.9884656e+307 8.98846567e+307 8.988465674e+307 8.9884656743e+307 8.98846567431e+307
+                          8.988465674311e+307 8.9884656743115e+307 8.98846567431157e+307))))
+      (check "every shrink-f64 candidate is closer to 0.0 and prints no longer"
+        (all-p f64-shrinks-simpler-p (cons 1.5454460578287166 (cons 5.0e-324 finite))))
+      ;; Opus R27: halving alone walked 1.5454460578287166 down through 1e-300 for the whole 2000-attempt budget and
+      ;; reported 2.726719152528585e-301, a longer counterexample than the one it started from.
+      (check "shrink-f64 reaches a locally simplest counterexample in a few dozen tries"
+        (let ((res (f64-greedy-shrink 1.5454460578287166 (lambda ((v f64)) -> bool (fx>= (len (str v)) 12)) 0)))
+          (and (fx= (len (str (car res))) 12) (fx< (cdr res) 100))))
       (check "gen-ascii-str is ASCII" (gen-trees-ok (p/gen-ascii-str) ascii-p))
       (check "gen-utf8-str is valid UTF-8" (gen-trees-ok (p/gen-utf8-str) p/utf8-valid-p))
       (check "gen-bytes produces invalid UTF-8 too"

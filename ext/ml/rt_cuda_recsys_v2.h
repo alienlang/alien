@@ -1295,7 +1295,8 @@ static bool rt_recsys_v2_tbe_bwd_adagrad(RtState *st, RtDtype expect_dt,
                  op, (long long)uniq, (long long)uniq);
         return false;
     }
-    if (!(lr >= 0.0f) || !(eps > 0.0f)) return rt_rs2_fail(op, "need lr >= 0 and eps > 0", errcode, errbuf, errsz);
+    if (!(lr >= 0.0f) || !(eps > 0.0f) || !isfinite(lr) || !isfinite(eps))
+        return rt_rs2_fail(op, "need finite lr >= 0 and eps > 0", errcode, errbuf, errsz);
     if (!rt_rs2_slot(row_acc, DT_F32, (int64_t)total_rows) ||
         !rt_rs2_slot(ht_keys, DT_I32, ht_cap) || !rt_rs2_slot(ht_slots, DT_I32, ht_cap) ||
         !rt_rs2_slot(active_rows, DT_I32, max_active) || !rt_rs2_slot(active_cnt, DT_I32, 1) ||
