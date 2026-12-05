@@ -10500,14 +10500,14 @@
          (nds (xa-mod-rw-impl-methods (cdr (cdr f)) curmod env tdisp nil)))
     (cons (car f) (cons (list ntr nty) nds))))
 
-;; Explicit-stack Pass 2 of module expansion: flattens `module` bodies, processes `import`s, emits helper
-;; copies, and qualifies forms.
-(def xa-mod-rw-top-list (global-decls partial forms env stk acc)
+;; Explicit-stack Pass 2 of module expansion returning `(rewritten-forms . top-unqual)`: flattens `module` bodies,
+;; processes `import`s, emits helper copies, and qualifies forms while preserving top-level unqualified imports.
+(def xa-mod-rw-top-list-u (global-decls partial forms env stk acc)
   (if (null forms)
     (if (null stk)
-      (reverse acc)
+      (cons (reverse acc) (nth 4 env))
       (let ((top (car stk)))
-        (xa-mod-rw-top-list global-decls partial (cdr top) (car top) (cdr stk) acc)))
+        (xa-mod-rw-top-list-u global-decls partial (cdr top) (car top) (cdr stk) acc)))
     (let* ((f (car forms))
            (curmod (nth 0 env)))
       (if (and (pairp f) (symbolp (car f)))
@@ -10520,33 +10520,33 @@
                     (menv (list mname (nth 1 mrec) (nth 2 mrec) (nth 3 mrec) nil nil (nth 6 env) nil (cdr mfl) (car mfl)
                              (if (null (car mfl)) nil (xa-mfl-copyset (cdr (cdr f)) (car mfl) nil))
                              nil (xa-nth-safe 12 env) (xa-nth-safe 13 env))))
-               (xa-mod-rw-top-list global-decls partial (cdr (cdr f)) menv (cons (cons env (cdr forms)) stk) acc)))
+               (xa-mod-rw-top-list-u global-decls partial (cdr (cdr f)) menv (cons (cons env (cdr forms)) stk) acc)))
             ((equal hn "import")
              (let* ((res (xa-mod-process-import f curmod (nth 1 env) (nth 4 env) (nth 5 env) (nth 6 env) partial))
                     (nenv (list curmod (nth 1 env) (nth 2 env) (nth 3 env) (car res) (cdr res) (nth 6 env) nil
                             (nth 8 env) (nth 9 env) (nth 10 env) (xa-nth-safe 11 env) (xa-nth-safe 12 env) (xa-nth-safe 13 env))))
-               (xa-mod-rw-top-list global-decls partial (cdr forms) nenv stk acc)))
+               (xa-mod-rw-top-list-u global-decls partial (cdr forms) nenv stk acc)))
             ((equal hn "export")
              (if (null curmod)
-               (xa-mod-rw-top-list global-decls partial (cdr forms) env stk (cons f acc))
-               (xa-mod-rw-top-list global-decls partial (cdr forms) env stk acc)))
+               (xa-mod-rw-top-list-u global-decls partial (cdr forms) env stk (cons f acc))
+               (xa-mod-rw-top-list-u global-decls partial (cdr forms) env stk acc)))
             ((or (equal hn "def")
                (equal hn "def-")
                (equal hn "defun")
                (equal hn "defun-local"))
              (let ((cp (xa-mod-rw-def-copy f env)))
-               (xa-mod-rw-top-list global-decls partial (cdr forms) env stk
+               (xa-mod-rw-top-list-u global-decls partial (cdr forms) env stk
                  (if (null cp)
                    (cons (xa-mod-rw-def-form f env) acc)
                    (cons cp (cons (xa-mod-rw-def-form f env) acc))))))
             ((equal hn "trait")
-             (xa-mod-rw-top-list global-decls partial (cdr forms) env stk
+             (xa-mod-rw-top-list-u global-decls partial (cdr forms) env stk
                (cons (xa-mod-rw-trait-form f env) acc)))
             ((equal hn "impl")
-             (xa-mod-rw-top-list global-decls partial (cdr forms) env stk
+             (xa-mod-rw-top-list-u global-decls partial (cdr forms) env stk
                (cons (xa-mod-rw-impl-form f env) acc)))
             ((equal hn "defmacro")
-             (xa-mod-rw-top-list global-decls partial (cdr forms) env stk (cons (xa-mod-rw-defmacro-form f env) acc)))
+             (xa-mod-rw-top-list-u global-decls partial (cdr forms) env stk (cons (xa-mod-rw-defmacro-form f env) acc)))
             ((or (equal hn "struct") (equal hn "defstruct"))
              (let* ((hinfo (xa-parse-type-hdr (nth 1 f) "Struct error"))
                     (_pchk (if (xa-proper-list-p f) t (error "Struct error: malformed struct form")))
@@ -10560,13 +10560,13 @@
                     (_fchk (xa-mac-validate-fields fields "Struct error" qname nil))
                     (nhdr (xa-mod-rw-top-hdr (nth 1 f) curmod))
                     (nfs (xa-mod-rw-struct-fields fields tpset env nil)))
-               (xa-mod-rw-top-list global-decls partial (cdr forms) env stk (cons (cons (car f) (cons nhdr nfs)) acc))))
+               (xa-mod-rw-top-list-u global-decls partial (cdr forms) env stk (cons (cons (car f) (cons nhdr nfs)) acc))))
             ((equal hn "data")
              (let* ((hinfo (xa-parse-type-hdr (nth 1 f) "Data error"))
                     (tpset (xa-str-list-to-avl (nth 2 hinfo) nil))
                     (nhdr (xa-mod-rw-top-hdr (nth 1 f) curmod))
                     (nvs (xa-mod-rw-data-vars (cdr (cdr f)) curmod tpset env nil)))
-               (xa-mod-rw-top-list global-decls partial (cdr forms) env stk (cons (cons 'data (cons nhdr nvs)) acc))))
+               (xa-mod-rw-top-list-u global-decls partial (cdr forms) env stk (cons (cons 'data (cons nhdr nvs)) acc))))
             ((equal hn "type")
              (if (or (null (xa-proper-list-p f)) (not (equal (xa-list-len f) 3)))
                (error "Type error: expected (type Name Target)")
@@ -10574,14 +10574,18 @@
                       (tpset (xa-str-list-to-avl (nth 2 hinfo) nil))
                       (nhdr (xa-mod-rw-top-hdr (nth 1 f) curmod))
                       (ntgt (xa-mod-rw-type (nth 2 f) tpset env)))
-                 (xa-mod-rw-top-list global-decls partial (cdr forms) env stk (cons (list 'type nhdr ntgt) acc)))))
+                 (xa-mod-rw-top-list-u global-decls partial (cdr forms) env stk (cons (list 'type nhdr ntgt) acc)))))
             (t
              (let* ((nf (xa-mod-rw-expr f nil env))
                     (outf (if (null curmod) nf (list '__xa_mod_top curmod nf))))
-               (xa-mod-rw-top-list global-decls partial (cdr forms) env stk (cons outf acc))))))
+               (xa-mod-rw-top-list-u global-decls partial (cdr forms) env stk (cons outf acc))))))
         (let* ((nf (xa-mod-rw-expr f nil env))
                (outf (if (null curmod) nf (list '__xa_mod_top curmod nf))))
-          (xa-mod-rw-top-list global-decls partial (cdr forms) env stk (cons outf acc)))))))
+          (xa-mod-rw-top-list-u global-decls partial (cdr forms) env stk (cons outf acc)))))))
+
+;; Explicit-stack Pass 2 of module expansion returning only the rewritten forms.
+(def xa-mod-rw-top-list (global-decls partial forms env stk acc)
+  (car (xa-mod-rw-top-list-u global-decls partial forms env stk acc)))
 
 ;; Records every non-exported `mod/name` symbol of one module into the module-privacy map.
 (def xa-mod-priv-keys-loop (ks mname expmap acc)
@@ -11048,17 +11052,21 @@
                         (t 0))))
           (xa-mod-ifm-types (cdr ifm) (xa-avl-put nm arity acc)))))))
 
+;; Module-system expander returning `(expanded-forms . top-unqual)` with optional sibling metadata and trait checks.
+(def xa-expand-modules-if-ext (forms ifm)
+  (xa-expand-modules-with-mods-ext forms (xa-mod-ifm-types ifm nil) (xa-mod-ifm-mods ifm nil) ifm nil))
+
 ;; Module-system expander with optional sibling type and module metadata and Phase-1 XIF partial-discovery flag.
 (def xa-expand-modules-if-opt (forms ifm partial)
-  (xa-expand-modules-with-mods-opt forms (xa-mod-ifm-types ifm nil) (xa-mod-ifm-mods ifm nil) partial))
+  (car (xa-expand-modules-with-mods-ext forms (xa-mod-ifm-types ifm nil) (xa-mod-ifm-mods ifm nil) ifm partial)))
 
 ;; Module-system expander with optional sibling type and module metadata for XAO builds.
 (def xa-expand-modules-if (forms ifm)
   (xa-expand-modules-if-opt forms ifm nil))
 
-;; Flatten modules with outer types and pre-seeded sibling module interfaces available; `partial` defers unknown
-;; sibling imports and local/import collisions only during isolated Phase-1 XIF discovery before sibling metas arrive.
-(def xa-expand-modules-with-mods-opt (forms outer-types seed-mods partial)
+;; Flatten modules with outer types and pre-seeded sibling interfaces, rejecting unqualified imports that collide with
+;; trait methods in `forms` or `tr-ifm`; returns `(expanded-forms . top-unqual)` for macro-wave and XAO checks.
+(def xa-expand-modules-with-mods-ext (forms outer-types seed-mods tr-ifm partial)
   (let* ((global-types (xa-mod-prescan-types forms outer-types))
          (global-decls (xa-mod-put-tdecls (xa-avl-keys-stk (list global-types) nil) global-types nil))
          (seed-exptyps (if (null seed-mods) nil (xa-mod-seed-exptyps (xa-avl-keys-stk (list seed-mods) nil) seed-mods nil)))
@@ -11070,12 +11078,21 @@
          (topdefs (xa-mod-top-decl-defs forms modmap global-decls (nth 1 col)))
          (topmfl (if (null modmap) (cons nil nil) (xa-mfl-module forms)))
          (env0 (list nil topdefs toptypes topadt nil nil modmap nil (cdr topmfl) (car topmfl) nil nil toptypes topadt))
-         (rws (xa-mod-rw-top-list global-decls partial forms env0 nil nil)))
-    (if (null modmap)
-      rws
-      (let ((privmap (xa-mod-build-privmap-loop (xa-avl-keys-stk (list modmap) nil) modmap nil))
-            (authcounts (xa-mod-build-authcounts global-decls rws nil)))
-        (cons (list '__xa_mod_priv_meta privmap authcounts) rws)))))
+         (rwp (xa-mod-rw-top-list-u global-decls partial forms env0 nil nil))
+         (rws (car rwp))
+         (top-unqual (cdr rwp))
+         (_tic (xa-tr-chk-unqual-imports forms tr-ifm top-unqual))
+         (out (if (null modmap)
+                rws
+                (let ((privmap (xa-mod-build-privmap-loop (xa-avl-keys-stk (list modmap) nil) modmap nil))
+                      (authcounts (xa-mod-build-authcounts global-decls rws nil)))
+                  (cons (list '__xa_mod_priv_meta privmap authcounts) rws)))))
+    (cons out top-unqual)))
+
+;; Flatten modules with outer types and pre-seeded sibling module interfaces available; `partial` defers unknown
+;; sibling imports and local/import collisions only during isolated Phase-1 XIF discovery before sibling metas arrive.
+(def xa-expand-modules-with-mods-opt (forms outer-types seed-mods partial)
+  (car (xa-expand-modules-with-mods-ext forms outer-types seed-mods nil partial)))
 
 ;; Flatten modules with outer and imported types available for field syntax; `partial` defers local/import
 ;; collisions only during isolated Phase-1 XIF discovery before sibling types arrive.
@@ -14452,18 +14469,34 @@
                  (t nil))))
       (if (and nm (xa-sb-has-p nm mset)) (cons nm tlow) (xa-tr-macro-hit-ms (cdr ms) tlow mset meta)))))
 
+;; Rejects any top-level `trait` in `forms` or seeded `__xa_trait_meta` in `ifm` whose method name is in `mset`.
+(def xa-tr-chk-macro-set (forms ifm mset)
+  (if (null mset)
+    t
+    (let ((hit (xa-tr-macro-hit (if (null ifm) forms (xa-append-fast forms ifm)) mset)))
+      (if (null hit)
+        t
+        (error (cat "Trait error: method " (cat (car hit) (cat " of trait " (cat (cdr hit)
+          (cat " collides with the definition of " (cat (car hit) " in this unit")))))))))))
+
 ;; Rejects a trait method named like a user macro before user macros are expanded and stripped: the macro would
 ;; silently rewrite every call of the method (and, through a seeded trait, a sibling unit's method) into its
 ;; expansion. Runs on the forms `xa-expand-user-macros-if` receives, with the sibling interface's metadata.
 (def xa-tr-chk-macro-collide (forms ifm)
-  (let ((mset (xa-tr-macro-names forms nil)))
-    (if (null mset)
-      t
-      (let ((hit (xa-tr-macro-hit (xa-append-fast forms ifm) mset)))
-        (if (null hit)
-          t
+  (xa-tr-chk-macro-set forms ifm (xa-tr-macro-names forms nil)))
+
+;; Rejects any top-level `trait` in `forms` or seeded `__xa_trait_meta` in `ifm` whose method name is bound by an
+;; unqualified top-level `(import ...)` in `unqual` (`name -> (mod . "mod/name")`).
+(def xa-tr-chk-unqual-imports (forms ifm unqual)
+  (if (null unqual)
+    t
+    (let ((hit (xa-tr-macro-hit (if (null ifm) forms (xa-append-fast forms ifm)) unqual)))
+      (if (null hit)
+        t
+        (let* ((uhit (xa-avl-get (car hit) unqual))
+               (qn (if (null uhit) (car hit) (cdr (cdr uhit)))))
           (error (cat "Trait error: method " (cat (car hit) (cat " of trait " (cat (cdr hit)
-            (cat " collides with the definition of " (cat (car hit) " in this unit"))))))))))))
+            (cat " collides with imported " (cat qn " in this unit"))))))))))))
 
 ;; Fails closed when a trait method takes the name of a definition, macro or FFI import of this unit (generated
 ;; struct and ADT helpers included), or a builtin, module-qualified or reserved name. A trait seeded from a
