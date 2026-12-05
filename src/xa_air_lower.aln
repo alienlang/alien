@@ -4947,6 +4947,8 @@
             ((and (fx= c0 95) (equal hn "__xa_vec_lit"))
              (let ((r (xa-air-l-emit-vec-data (xa-air-list-to-vec args) st)))
                (xa-air-l-return (list 'ok (car r)) in-tail want-mv kstk (cdr r))))
+            ((and (fx= c0 95) (equal hn "__xa_ffi_cb"))
+             (xa-air-l-lower-ffi-cb expr in-tail want-mv kstk st))
             ((and (fx= c0 95) (equal hn "__xa_uniq"))
              (cond
                ((fx< argc 2) (xa-air-l-cont (list 'err "air-lower: malformed __xa_uniq") kstk st))
@@ -7239,8 +7241,37 @@
      (xa-air-l-emit1 "fa" "i64" "call.rt" (list (list 'imm-sym "rt_ffi_val_to_bool") (list 'var v)) st))
     ((equal ty "c-str")
      (xa-air-l-emit1 "fa" "i64" "call.rt" (list (list 'imm-sym "rt_ffi_val_to_cstr_buf") (list 'var v)) st))
+    ((xa-ffi-c-fn-ty-p ty)
+     (xa-air-l-emit1 "fa" "i64" "call.rt" (list (list 'imm-sym "rt_ffi_val_to_u64") (list 'var v)) st))
     (t
      (xa-air-l-emit1 "fa" "i64" "call.rt" (list (list 'imm-sym "rt_ffi_val_to_i64") (list 'var v)) st))))
+
+;; Lower a canonical `(__xa_ffi_cb "afn" "names" "sig")` form to the address of its static C-ABI trampoline label
+;; (`l.sym.addr`, privileged) boxed as a `c-ptr` value; the label comes from the module callback table seeded in data-tbl.
+(def xa-air-l-lower-ffi-cb (expr in-tail want-mv kstk st)
+  (if (not (xa-ffi-cb-canon-p expr))
+    (xa-air-l-cont (list 'err "air-lower: malformed internal ffi-callback form") kstk st)
+    (let* ((cb (xa-ffi-cb-decode expr))
+           (lbl (get (xa-air-l-st-datatbl st) (cat "CB:" (xa-ffi-cb-sig-key (nth 1 cb) (nth 2 cb) (nth 3 cb))))))
+      (if (not (stringp lbl))
+        (xa-air-l-cont (list 'err (cat "air-lower: ffi-callback trampoline label not registered for " (nth 1 cb))) kstk st)
+        (let* ((st0 (xa-air-l-st-add-cap st 512))
+               (ra (xa-air-l-emit1 "cba" "i64" "l.sym.addr" (list (list 'imm-sym lbl)) st0))
+               (rv (xa-air-l-emit1 "cbv" "val" "call.rt"
+                     (list (list 'imm-sym "rt_ffi_u64_to_val") (list 'var (car ra))) (cdr ra))))
+          (xa-air-l-return (list 'ok (car rv)) in-tail want-mv kstk (cdr rv)))))))
+
+;; Seed a lowering data table with `"CB:<sig-key>" -> "__alien_cb_<N>_<fn>"` entries from a callback key map.
+(def xa-air-l-seed-cb-tbl (ks cb-map tbl)
+  (if (null ks)
+    tbl
+    (xa-air-l-seed-cb-tbl (cdr ks) cb-map (put tbl (cat "CB:" (car ks)) (get cb-map (car ks))))))
+
+;; Build the initial lowering data table holding the module's callback labels (empty map when there are none).
+(def xa-air-l-cb-data-tbl (cb-map)
+  (if (or (null cb-map) (fx= (map-len cb-map) 0))
+    (map)
+    (xa-air-l-seed-cb-tbl (map-keys cb-map) cb-map (map))))
 
 ;; Tail-recursively marshal all evaluated Alien arguments of an `extern-c` call into raw AIR operands, counting `c-str` args.
 (def xa-air-l-ext-marshal-args (vnames params acc cstr-cnt st)
@@ -7270,7 +7301,8 @@
     (xa-air-l-ext-emit-cleanups (fx- cnt 1)
       (xa-air-l-emit-0 "call.rt" (list (list 'imm-sym "rt_ffi_cleanup_pop_one")) st))))
 
-;; Unmarshal the raw C-ABI return value of `call.ext` back into a tagged Alien `val`.
+;; Unmarshal the raw C-ABI return value of `call.ext` back into a tagged Alien `val` (a C `bool` keeps only its
+;; ABI-defined low byte, so garbage above bit 7 in x0/rax never reads as true).
 (def xa-air-l-ext-unmarshal-ret (rty raw-v st)
   (cond
     ((equal rty "void") (xa-air-l-emit-nil st))
@@ -7325,7 +7357,7 @@
 
 ;; Lower a module's top-level S-expression forms into an AIR-H module, supporting custom entry name,
 ;; pure-closure flag, and external function signatures.
-(def xa-air-lower-mod-forms-ext (mod-name forms top-fn-name pure-clo-verified ext-sigs)
+(def xa-air-lower-mod-forms-ext (mod-name forms0 top-fn-name pure-clo-verified ext-sigs)
   (let ((mn (let ((s (xa-air-ident-str mod-name)))
               (if (stringp s) s "module")))
         (tfn (cond
@@ -7334,15 +7366,17 @@
                (t
                 (let ((ts (xa-air-ident-str top-fn-name)))
                   (if (stringp ts) ts "xa_main"))))))
-    (if (not (xa-air-proper-list-p forms))
+    (if (not (xa-air-proper-list-p forms0))
       (xa-air-err "air-lower: forms must be a proper list")
-      (let ((sr (xa-air-l-scan-top-loop forms (if (null ext-sigs) (map) ext-sigs) nil nil tfn)))
+      (let* ((forms (car (xa-ffi-cb-rewrite-body forms0)))
+             (cb-map (cdr (xa-ffi-collect-callbacks-forms forms)))
+             (sr (xa-air-l-scan-top-loop forms (if (null ext-sigs) (map) ext-sigs) nil nil tfn)))
         (if (xa-air-err-p sr)
           sr
           (let* ((fn-sigs (nth 0 (cdr sr)))
                  (defs (nth 1 (cdr sr)))
-                 (has-ext (xa-air-l-has-extern-c-sigs-p fn-sigs))
-                 (st0 (xa-air-l-mk-st fn-sigs (map) nil 0))
+                 (has-ext (or (xa-air-l-has-extern-c-sigs-p fn-sigs) (fx> (map-len cb-map) 0)))
+                 (st0 (xa-air-l-mk-st fn-sigs (xa-air-l-cb-data-tbl cb-map) nil 0))
                  (st0a (xa-air-l-st-set-opts st0 pure-clo-verified nil nil tfn))
                  (lr (xa-air-l-lower-defs-loop defs st0a nil)))
             (if (xa-air-err-p lr)
@@ -9737,8 +9771,10 @@
       sr
       (let* ((fn-sigs (nth 0 (cdr sr)))
              (defs (nth 1 (cdr sr)))
-             (has-ext (xa-air-l-has-extern-c-sigs-p fn-sigs))
-             (st0 (xa-air-l-mk-st fn-sigs (map) nil 0))
+             (cb-map (xa-ffi-collect-callback-map cmod))
+             (has-cb (and (not (null cb-map)) (fx> (map-len cb-map) 0)))
+             (has-ext (or (xa-air-l-has-extern-c-sigs-p fn-sigs) has-cb))
+             (st0 (xa-air-l-mk-st fn-sigs (xa-air-l-cb-data-tbl cb-map) nil 0))
              (st0a (xa-air-l-st-set-opts st0 pure-clo-verified nil nil tfn))
              (lr (xa-air-l-lower-defs-loop defs st0a nil)))
         (if (xa-air-err-p lr)

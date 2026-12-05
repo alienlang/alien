@@ -8774,6 +8774,8 @@ func xaeEvalSpecialD(hd any, args any, lenv any, genv any, d int64) any {
 		} else {
 			return xaeRaise("quote expects 1 arg")
 		}
+	case alSym("ffi-callback"):
+		return xaeRaise(alCat("FFI error: cannot execute ffi-callback '", func() any { if (pairp(args) && symbolp(alHead(args))) { return alStr(alHead(args)) }; return "?" }(), "' in alien-eval interpreter (static C callbacks are an opaque !ffi effect; compile with --out-obj)"))
 	case alSym("let"):
 		if ((!pairp(args)) || (!pairp(alTail(args)))) {
 			return xaeRaise("Malformed let")

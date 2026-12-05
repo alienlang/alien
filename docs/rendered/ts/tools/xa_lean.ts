@@ -2272,6 +2272,11 @@ export function xalCheckExprPureLoop(stk: unknown, ctx: unknown, allowed: unknow
           null,
           ("purity violation in " + ctx + ": pure code cannot call effectful function " + String(hd) + " (" + effects.get(hd) + ")")
         );
+      } else if ((al_eq(hd, sym("ffi-callback")) && (!bnd.has(hd)))) {
+        return cons(
+          null,
+          ("purity violation in " + ctx + ": ffi-callback is an opaque !ffi effect (static C callback address) with no Lean 4 model; annotate the function !ffi")
+        );
       } else if ((al_truthy(xalProperListP(tail(expr))) &&
         al_truthy(xalPureBuiltinP(hd)) &&
         (!bnd.has(hd)) &&
