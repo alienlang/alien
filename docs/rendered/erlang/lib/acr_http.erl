@@ -1,8 +1,8 @@
-% [Alien pure view (erlang) | 157 fns, 9 structs | 87 effectful]
+% [Alien pure view (erlang) | 175 fns, 9 structs | 92 effectful]
 % effects: spawn=7
 -module(acr_http).
 -export([acr_http_response/3, acr_http_json/2, acr_http_text/2, acr_http_stream_start/3, acr_http_stream_chunk/2, acr_http_stream_end/1, acr_http_send_file/4, acr_http_route/3, acr_http_route_prefix/3, acr_http_router_typed/1, acr_http_router/1, acr_http_start/3, acr_http_listen/2, acr_http_serve/2, acr_http_port/1, acr_http_stop/1, acr_https_serve_opts/5, acr_https_serve/4, acr_https_serve_routes_opts/5, acr_https_serve_routes/4, acr_http_request/7, acr_http_get/3, acr_http_post/5, acr_https_fetch_pinned/8, acr_https_connect_pinned/4, acr_https_session_request/6, acr_https_session_close/1, acr_http_serve_multi/4, acr_http_pool_start/2, acr_http_pool_request/8, acr_http_pool_stats/1, acr_http_pool_stop/1]).
--export_type([rdres/0, reqline/0, statusline/0, hdrstate/0, httpsreapermsg/0, httpreapermsg/0, httpresponsevalue/0, httppoolidle/0, httppoolpending/0]).
+-export_type([rdres/0, reqline/0, statusline/0, hdrstate/0, httpsreapermsg/0, httpreapermsg/0, httpresponsevalue/0, exactroutes/0, tcpreq/1, httppoolidle/0, httppoolpending/0]).
 
 %% Persistent keep-alive pinned HTTPS client session (thread latest returned value per request).
 -record(httpssession, {conn, host, port, buf}).
@@ -67,9 +67,15 @@
 %% Replies are correlated with the pool PID so independent pools can share a caller mailbox.
 %% -type httppoolreply() :: {httppoolsocket, pid(), integer(), integer() | nil} | {httppoolreturned, pid(), integer()} | {httppoolcounts, pid(), integer(), #{atom() => integer()}} | {httppoolstopped, pid(), integer()}.
 
+%% The rank lets earlier prefix and wildcard routes retain precedence over an exact hit.
+-type exactroutes() :: #{string() => #{string() => integer()}}.
+
 %% Route table built from a legacy untyped route list: its handlers publish no effects, so the
 %% table is instantiated at !dyn and only the legacy adapter below pays for dynamic dispatch.
 %% -type legacyroute(V, W) :: route(V, W).
+
+%% Request result carries a cursor into the unread buffer and whether the complete head can be reused.
+-type tcpreq(V) :: {atom(), string(), #{atom() => V} | nil, string(), integer(), boolean()}.
 
 %% Each origin has a bounded list of truly idle sockets with monotonic expiries.
 -type httppoolidle() :: #{string() => list({integer(), integer()})}.
@@ -669,8 +675,8 @@ merge_dups_loop(Acc0, Dups, Keys) ->
 %% Parses header lines from raw[pos..n) into a map keyed by interned lowercase names, joining repeated
 %% fields as merge-dups-loop does (repeats are buffered newest-first in dups so joining stays linear).
 %% Strict mode (requests) returns nil on obs-fold, a missing colon, a non-token name (including
-%% whitespace before the colon), or a control byte in a value; lenient mode (client responses)
-%% skips lines without a colon and trims whitespace around names.
+%% whitespace before the colon), a control byte in a value, or duplicate Host; lenient mode
+%% (client responses) skips lines without a colon and trims whitespace around names.
 % local
 % -spec parse_headers_loop(string(), integer(), integer(), #{string() => string()}, #{string() => list(string())}, integer(), boolean()) -> #{string() => string()} | nil.
 parse_headers_loop(Raw, Pos, N, Acc, Dups, Ndups, Strict) ->
@@ -722,18 +728,22 @@ parse_headers_loop(Raw, Pos, N, Acc, Dups, Ndups, Strict) ->
                                     end,
                                     case maps:is_key(K, Acc) of
                                         true ->
-                                            parse_headers_loop(
-                                                Raw,
-                                                NextPos,
-                                                N,
-                                                Acc,
-                                                al_put(Dups, K, al_cons(V, case maps:is_key(K, Dups) of
-                                                    true -> maps:get(K, Dups, nil);
-                                                    false -> nil
-                                                end)),
-                                                al_wrap((Ndups + 1)),
-                                                Strict
-                                            );
+                                            case (al_truthy(Strict) andalso (K =:= "host")) of
+                                                true -> nil;
+                                                false ->
+                                                    parse_headers_loop(
+                                                        Raw,
+                                                        NextPos,
+                                                        N,
+                                                        Acc,
+                                                        al_put(Dups, K, al_cons(V, case maps:is_key(K, Dups) of
+                                                            true -> maps:get(K, Dups, nil);
+                                                            false -> nil
+                                                        end)),
+                                                        al_wrap((Ndups + 1)),
+                                                        Strict
+                                                    )
+                                            end;
                                         false -> parse_headers_loop(Raw, NextPos, N, al_put(Acc, K, V), Dups, Ndups, Strict)
                                     end
                             end
@@ -794,13 +804,23 @@ http1_version_range_p(Raw, Lo, Hi) ->
         false -> nil
     end.
 
-%% Parses an HTTP/1.1 request line from raw[0..n) into #('ok method path query version) or
-%% #('err detail "" "" ""), requiring a token method, a target without SP or control bytes, and HTTP/1.x.
+%% Parses a request line in place, recognizing literal GET/HEAD without scanning their method token.
+%% Other methods still require a token, and all targets and versions receive the same checks.
 % local
-% -spec parse_request_line_range(string(), integer()) -> reqline().
-parse_request_line_range(Raw, N) ->
-    Sp1 = bytes_find_byte(Raw, 0, 32),
-    case ((Sp1 =< 0) orelse (Sp1 >= N)) of
+% -spec parse_request_line_range(string(), integer(), integer()) -> reqline().
+parse_request_line_range(Raw, Start, N) ->
+    Known = case al_truthy(string_eq_at(Raw, Start, "GET ")) of
+        true -> "GET";
+        false -> case al_truthy(string_eq_at(Raw, Start, "HEAD ")) of
+            true -> "HEAD";
+            false -> nil
+        end
+    end,
+    Sp1 = case (Known =:= nil orelse Known =:= []) of
+        true -> bytes_find_byte(Raw, Start, 32);
+        false -> al_wrap((Start + al_len(Known)))
+    end,
+    case ((Sp1 =< Start) orelse (Sp1 >= N)) of
         true -> al_vec([err, "bad request line", "", "", ""]);
         false ->
             Sp2 = bytes_find_byte(Raw, al_wrap((Sp1 + 1)), 32),
@@ -808,12 +828,15 @@ parse_request_line_range(Raw, N) ->
                 true -> al_vec([err, "bad request line", "", "", ""]);
                 false ->
                     Tlo = al_wrap((Sp1 + 1)),
-                    case (not (al_truthy(token_range_p(Raw, 0, Sp1)) andalso
+                    case (not (((not (Known =:= nil orelse Known =:= [])) orelse al_truthy(token_range_p(Raw, Start, Sp1))) andalso
                         al_truthy(atom_loop(Raw, Tlo, Sp2)) andalso
                         al_truthy(http1_version_range_p(Raw, al_wrap((Sp2 + 1)), N)))) of
                         true -> al_vec([err, "bad request line", "", "", ""]);
                         false ->
-                            Method = intern_method(Raw, 0, Sp1),
+                            Method = case (Known =:= nil orelse Known =:= []) of
+                                true -> intern_method(Raw, Start, Sp1);
+                                false -> Known
+                            end,
                             Qidx = bytes_find_byte(Raw, Tlo, 63),
                             HasQ = ((Qidx >= Tlo) andalso (Qidx < Sp2)),
                             Path = case al_truthy(HasQ) of
@@ -910,56 +933,262 @@ should_keep_alive_p(Version, Headers) ->
         end
     end.
 
-%% Finds the delimiter within max-bytes without copying the head, returning buffer and offset.
+%% Accepts URI unreserved and sub-delimiter bytes; duplicate Host lines are rejected separately.
+% local
+% -spec host_name_byte_p(integer()) -> boolean().
+host_name_byte_p(B) ->
+    (((B >= 65) andalso (B =< 90)) orelse
+        ((B >= 97) andalso (B =< 122)) orelse
+        ((B >= 48) andalso (B =< 57)) orelse
+        (B =:= 45) orelse
+        (B =:= 46) orelse
+        (B =:= 95) orelse
+        (B =:= 126) orelse
+        (B =:= 33) orelse
+        (B =:= 36) orelse
+        (B =:= 38) orelse
+        (B =:= 39) orelse
+        (B =:= 40) orelse
+        (B =:= 41) orelse
+        (B =:= 42) orelse
+        (B =:= 43) orelse
+        (B =:= 44) orelse
+        (B =:= 59) orelse
+        (B =:= 61)).
+
+%% Validates a URI registered name in place, including well-formed percent escapes.
+% local
+% -spec host_name_loop(string(), integer(), integer()) -> boolean().
+host_name_loop(S, I, N) ->
+    case (I >= N) of
+        true -> true;
+        false ->
+            B = al_at(S, I),
+            case al_truthy(host_name_byte_p(B)) of
+                true -> host_name_loop(S, al_wrap((I + 1)), N);
+                false -> case (B =:= 37) of
+                    true -> case (al_wrap((I + 2)) < N) of
+                        true ->
+                            case (hex_digit_val(al_at(S, al_wrap((I + 1)))) >= 0) of
+                                true ->
+                                    case (hex_digit_val(al_at(S, al_wrap((I + 2)))) >= 0) of
+                                        true ->
+                                            host_name_loop(S, al_wrap((I + 3)), N);
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                    false -> nil
+                end
+            end
+    end.
+
+%% Checks a URI port's decimal syntax without imposing a machine-integer limit on the grammar.
+% local
+% -spec host_port_loop(string(), integer(), integer()) -> boolean().
+host_port_loop(S, I, N) ->
+    case (I >= N) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            begin
+                B = al_at(S, I),
+                case (B >= 48) of
+                    true ->
+                        case (B =< 57) of true -> host_port_loop(S, al_wrap((I + 1)), N); false -> nil end;
+                    false -> nil
+                end
+            end
+    end.
+
+%% Checks the nonempty address suffix of an IPvFuture literal.
+% local
+% -spec host_future_address_loop(string(), integer(), integer()) -> boolean().
+host_future_address_loop(S, I, End) ->
+    case (I >= End) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            begin
+                B = al_at(S, I),
+                case (al_truthy(host_name_byte_p(B)) orelse (B =:= 58)) of
+                    true ->
+                        host_future_address_loop(S, al_wrap((I + 1)), End);
+                    false -> nil
+                end
+            end
+    end.
+
+%% Checks the hex version before the separating dot in a bracketed IPvFuture literal.
+% local
+% -spec host_future_version_loop(string(), integer(), integer()) -> boolean().
+host_future_version_loop(S, I, End) ->
+    case (I < End) of
+        true ->
+            begin
+                B = al_at(S, I),
+                case (hex_digit_val(B) >= 0) of
+                    true -> host_future_version_loop(S, al_wrap((I + 1)), End);
+                    false -> case (B =:= 46) of
+                        true -> case (I > 2) of
+                            true ->
+                                case (al_wrap((I + 1)) < End) of
+                                    true ->
+                                        host_future_address_loop(S, al_wrap((I + 1)), End);
+                                    false -> nil
+                                end;
+                            false -> nil
+                        end;
+                        false -> nil
+                    end
+                end
+            end;
+        false -> nil
+    end.
+
+%% Reuses TLS's IPv6 parser via exact IP identity matching rather than accepting malformed literals.
+% local
+% -spec host_ip_literal_p(string(), integer()) -> boolean().
+host_ip_literal_p(S, End) ->
+    First = al_at(S, 1),
+    case ((First =:= 86) orelse (First =:= 118)) of
+        true -> host_future_version_loop(S, 2, End);
+        false ->
+            Literal = al_sub(S, 0, al_wrap((End + 1))),
+            case (bytes_find_byte(Literal, 1, 58) >= 0) of
+                true ->
+                    acr_tls:acr_tls_hostname_match(Literal, [Literal], "", true);
+                false -> nil
+            end
+    end.
+
+%% Detects an explicit target authority, for which an empty Host field is not valid.
+% local
+% -spec target_authority_p(string(), string()) -> boolean().
+target_authority_p(Method, Path) ->
+    case (Method =:= "CONNECT") of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case (not al_truthy(starts_with_p(Path, "/"))) of
+                true ->
+                    begin
+                        Colon = bytes_find_byte(Path, 0, 58),
+                        First = al_wrap((Colon + 3)),
+                        case (Colon > 0) of
+                            true ->
+                                case al_truthy(string_eq_at(Path, Colon, "://")) of
+                                    true ->
+                                        ((First < al_len(Path)) andalso (not (al_at(Path, First) =:= 47)));
+                                    false -> nil
+                                end;
+                            false -> nil
+                        end
+                    end;
+                false -> nil
+            end
+    end.
+
+%% Validates the single Host field. HTTP/1.0 may omit it, and a target with no authority
+%% may carry an explicitly empty value. The header parser has already removed outer OWS.
+% local
+% -spec request_host_ok_p(string(), string(), string(), #{string() => string()}) -> boolean().
+request_host_ok_p(Version, Method, Path, Headers) ->
+    Host = maps:get("host", Headers, nil),
+    case (Host =:= nil orelse Host =:= []) of
+        true -> (Version =:= "HTTP/1.0");
+        false ->
+            N = al_len(Host),
+            case (N =:= 0) of
+                true -> (not al_truthy(target_authority_p(Method, Path)));
+                false -> case (al_at(Host, 0) =:= 91) of
+                    true -> End = bytes_find_byte(Host, 1, 93),
+                    After = al_wrap((End + 1)),
+                    case (End > 1) of
+                        true ->
+                            case al_truthy(host_ip_literal_p(Host, End)) of
+                                true ->
+                                    case (After =:= N) of
+                                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                        _ ->
+                                            case (al_at(Host, After) =:= 58) of
+                                                true ->
+                                                    host_port_loop(Host, al_wrap((After + 1)), N);
+                                                false -> nil
+                                            end
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                    false -> Colon = bytes_find_byte(Host, 0, 58),
+                    End_1 = case (Colon < 0) of
+                        true -> N;
+                        false -> Colon
+                    end,
+                    case (End_1 > 0) of
+                        true ->
+                            case al_truthy(host_name_loop(Host, 0, End_1)) of
+                                true ->
+                                    case (End_1 =:= N) of
+                                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                        _ ->
+                                            host_port_loop(Host, al_wrap((End_1 + 1)), N)
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end
+                end
+            end
+    end.
+
+%% Finds the delimiter from a pipeline cursor without copying the head. The returned start belongs
+%% to the returned buffer: a split read compacts the unread suffix before appending new bytes.
 % local
 % !caps: !io
-% -spec read_header_range(integer(), string(), integer(), integer(), integer()) -> {atom(), string(), integer()}.
-read_header_range(Fd, Buf, MaxBytes, TimeoutMs, ScanFrom) ->
+% -spec read_header_range(integer(), string(), integer(), integer(), integer(), integer()) -> {atom(), string(), integer(), integer()}.
+read_header_range(Fd, Buf, Start, MaxBytes, TimeoutMs, ScanFrom) ->
     Blen = al_len(Buf),
-    case (Blen =:= 0) of
-        true ->
-            Rem = al_wrap((MaxBytes + 4)),
+    Pending = al_wrap((Blen - Start)),
+    Idx = case (Pending =:= 0) of
+        true -> -1;
+        false -> string_find(Buf, "\r\n\r\n", ScanFrom)
+    end,
+    case (Idx >= 0) of
+        true -> case (al_wrap((Idx - Start)) > MaxBytes) of
+            true -> al_vec(['too-large', "header too large", 0, 0]);
+            false -> al_vec([ok, Buf, Idx, Start])
+        end;
+        false -> case (Pending >= al_wrap((MaxBytes + 4))) of
+            true -> al_vec(['too-large', "header too large", 0, 0]);
+            false -> Rem = al_wrap((al_wrap((MaxBytes + 4)) - Pending)),
             Want = case (Rem < 4096) of
                 true -> Rem;
                 false -> 4096
             end,
             Chunk = acr_net:acr_tcp_read_opt(Fd, Want, TimeoutMs),
             case (Chunk =:= nil orelse Chunk =:= []) of
-                true -> al_vec([timeout, "header read timeout", 0]);
+                true -> al_vec([timeout, "header read timeout", 0, 0]);
                 false -> case (al_len(Chunk) =:= 0) of
-                    true -> al_vec([eof, "clean eof", 0]);
-                    false -> read_header_range(Fd, Chunk, MaxBytes, TimeoutMs, 0)
-                end
-            end;
-        false ->
-            Idx = string_find(Buf, "\r\n\r\n", ScanFrom),
-            case (Idx >= 0) of
-                true -> case (Idx > MaxBytes) of
-                    true -> al_vec(['too-large', "header too large", 0]);
-                    false -> al_vec([ok, Buf, Idx])
-                end;
-                false -> case (Blen >= al_wrap((MaxBytes + 4))) of
-                    true -> al_vec(['too-large', "header too large", 0]);
-                    false -> Rem_1 = al_wrap((al_wrap((MaxBytes + 4)) - Blen)),
-                    Want_1 = case (Rem_1 < 4096) of
-                        true -> Rem_1;
-                        false -> 4096
-                    end,
-                    Chunk_1 = acr_net:acr_tcp_read_opt(Fd, Want_1, TimeoutMs),
-                    case (Chunk_1 =:= nil orelse Chunk_1 =:= []) of
-                        true -> al_vec([timeout, "header read timeout", 0]);
-                        false -> case (al_len(Chunk_1) =:= 0) of
-                            true -> al_vec(['eof-partial', "unexpected eof in headers", 0]);
-                            false -> NextBuf = (Buf ++ Chunk_1),
-                            NextScan = case (Blen > 3) of
-                                true -> al_wrap((Blen - 3));
-                                false -> 0
-                            end,
-                            read_header_range(Fd, NextBuf, MaxBytes, TimeoutMs, NextScan)
-                        end
+                    true -> case (Pending =:= 0) of
+                        true -> al_vec([eof, "clean eof", 0, 0]);
+                        false -> al_vec(['eof-partial', "unexpected eof in headers", 0, 0])
+                    end;
+                    false -> case (Pending =:= 0) of
+                        true -> read_header_range(Fd, Chunk, 0, MaxBytes, TimeoutMs, 0);
+                        false -> NextBuf = (case (Start =:= 0) of
+    true -> Buf;
+    false -> al_sub(Buf, Start, Blen)
+end ++ Chunk),
+                        NextScan = case (Pending > 3) of
+                            true -> al_wrap((Pending - 3));
+                            false -> 0
+                        end,
+                        read_header_range(Fd, NextBuf, 0, MaxBytes, TimeoutMs, NextScan)
                     end
                 end
             end
+        end
     end.
 
 %% Extracts the body or pipeline bytes after the delimiter, sharing the empty string when possible.
@@ -978,7 +1207,7 @@ after_header(Buf, Idx) ->
 % !caps: !io
 % -spec read_header_block(integer(), string(), integer(), integer(), integer()) -> rdres().
 read_header_block(Fd, Buf, MaxBytes, TimeoutMs, ScanFrom) ->
-    Hr = read_header_range(Fd, Buf, MaxBytes, TimeoutMs, ScanFrom),
+    Hr = read_header_range(Fd, Buf, 0, MaxBytes, TimeoutMs, ScanFrom),
     case (al_at(Hr, 0) =:= ok) of
         true -> al_vec([ok, al_sub(al_at(Hr, 1), 0, al_at(Hr, 2)), after_header(al_at(Hr, 1), al_at(Hr, 2))]);
         false -> al_vec([al_at(Hr, 0), al_at(Hr, 1), ""])
@@ -1635,14 +1864,151 @@ resp_closes_conn_p(Resp0) ->
         true -> resp;
         false -> Resp0
     end,
-    case (maps:is_key(':headers', Resp) andalso is_map(maps:get(':headers', Resp, nil))) of
+    Hdrs = maps:get(':headers', Resp, nil),
+    case is_map(Hdrs) of
         true ->
-            Hdrs = maps:get(':headers', Resp, nil),
-            case ((al_len(Hdrs) =:= 0) orelse ((al_len(Hdrs) =:= 1) andalso maps:is_key("content-type", Hdrs))) of
-                true -> nil;
-                false -> headers_closes_conn_p(Hdrs)
+            case (al_len(Hdrs) > 0) of
+                true ->
+                    case (not ((al_len(Hdrs) =:= 1) andalso maps:is_key("content-type", Hdrs))) of
+                        true ->
+                            headers_closes_conn_p(Hdrs);
+                        false -> nil
+                    end;
+                false -> nil
             end;
         false -> nil
+    end.
+
+%% Returns a complete wire line for either built-in media type without converting or sanitizing it.
+% local
+% -spec canonical_content_type_line(U) -> string() | nil.
+canonical_content_type_line(Ct) ->
+    case (Ct =:= "application/json; charset=utf-8") of
+        true -> "content-type: application/json; charset=utf-8\r\n";
+        false -> case (Ct =:= "text/plain; charset=utf-8") of
+            true -> "content-type: text/plain; charset=utf-8\r\n";
+            false -> nil
+        end
+    end.
+
+%% Small responses can reuse decimal length strings instead of allocating a conversion per write.
+% local
+% -spec body_length_text(integer()) -> string().
+body_length_text(Size) ->
+    case (Size < 100) of
+        true ->
+            al_at(al_vec([
+    "0",
+    "1",
+    "2",
+    "3",
+    "4",
+    "5",
+    "6",
+    "7",
+    "8",
+    "9",
+    "10",
+    "11",
+    "12",
+    "13",
+    "14",
+    "15",
+    "16",
+    "17",
+    "18",
+    "19",
+    "20",
+    "21",
+    "22",
+    "23",
+    "24",
+    "25",
+    "26",
+    "27",
+    "28",
+    "29",
+    "30",
+    "31",
+    "32",
+    "33",
+    "34",
+    "35",
+    "36",
+    "37",
+    "38",
+    "39",
+    "40",
+    "41",
+    "42",
+    "43",
+    "44",
+    "45",
+    "46",
+    "47",
+    "48",
+    "49",
+    "50",
+    "51",
+    "52",
+    "53",
+    "54",
+    "55",
+    "56",
+    "57",
+    "58",
+    "59",
+    "60",
+    "61",
+    "62",
+    "63",
+    "64",
+    "65",
+    "66",
+    "67",
+    "68",
+    "69",
+    "70",
+    "71",
+    "72",
+    "73",
+    "74",
+    "75",
+    "76",
+    "77",
+    "78",
+    "79",
+    "80",
+    "81",
+    "82",
+    "83",
+    "84",
+    "85",
+    "86",
+    "87",
+    "88",
+    "89",
+    "90",
+    "91",
+    "92",
+    "93",
+    "94",
+    "95",
+    "96",
+    "97",
+    "98",
+    "99"
+]), Size);
+        false -> al_str(Size)
+    end.
+
+%% Emits default framing and a canonical Content-Type (or no type) directly into one buffer.
+% local
+% -spec format_simple_response(string(), string(), string(), string(), integer(), boolean()) -> string().
+format_simple_response(StatusLine, TypeLine, ConnLine, Body, BodySize, NoBody) ->
+    case al_truthy(NoBody) of
+        true -> (StatusLine ++ TypeLine ++ ConnLine);
+        false -> (StatusLine ++ TypeLine ++ "content-length: " ++ body_length_text(BodySize) ++ "\r\n" ++ ConnLine ++ Body)
     end.
 
 %% Serializes a complete non-chunked HTTP/1.1 response map into a single wire string. For HEAD
@@ -1656,16 +2022,15 @@ format_http_response_wire(Resp0, KeepAlive, HeadP) ->
         true -> resp;
         false -> Resp0
     end,
-    Status = case maps:is_key(':status', Resp) of
-        true -> maps:get(':status', Resp, nil);
-        false -> 200
+    Status0 = maps:get(':status', Resp, nil),
+    Status = case ((Status0 =:= nil orelse Status0 =:= []) andalso (not maps:is_key(':status', Resp))) of
+        true -> 200;
+        false -> Status0
     end,
-    Hdrs = case (maps:is_key(':headers', Resp) andalso is_map(maps:get(':headers', Resp, nil))) of
-        true -> maps:get(':headers', Resp, nil);
-        false -> #{}
-    end,
-    Body0 = case (maps:is_key(':body', Resp) andalso is_list(maps:get(':body', Resp, nil))) of
-        true -> maps:get(':body', Resp, nil);
+    Hdrs = maps:get(':headers', Resp, nil),
+    RawBody = maps:get(':body', Resp, nil),
+    Body0 = case is_list(RawBody) of
+        true -> RawBody;
         false -> ""
     end,
     NoBody = status_no_body_p(Status),
@@ -1673,24 +2038,31 @@ format_http_response_wire(Resp0, KeepAlive, HeadP) ->
         true -> "";
         false -> Body0
     end,
-    ClLine = case al_truthy(NoBody) of
-        true -> "";
-        false -> ("content-length: " ++ al_str(al_len(Body0)) ++ "\r\n")
-    end,
     StatusLine = format_status_line(Status),
-    Hlen = al_len(Hdrs),
+    Hlen = case is_map(Hdrs) of
+        true -> al_len(Hdrs);
+        false -> 0
+    end,
     ConnHdr = case al_truthy(KeepAlive) of
         true -> "connection: keep-alive\r\n\r\n";
         false -> "connection: close\r\n\r\n"
     end,
     case (Hlen =:= 0) of
-        true -> (StatusLine ++ ClLine ++ ConnHdr ++ Body);
+        true -> format_simple_response(StatusLine, "", ConnHdr, Body, al_len(Body0), NoBody);
         false -> case ((Hlen =:= 1) andalso maps:is_key("content-type", Hdrs)) of
-            true -> Ct = al_str(maps:get("content-type", Hdrs, nil)),
-            case (Ct =:= "application/json; charset=utf-8") of
-                true -> (StatusLine ++ "content-type: application/json; charset=utf-8\r\n" ++ ClLine ++ ConnHdr ++ Body);
-                false -> (StatusLine ++ "content-type: " ++ sanitize_hdr_str(Ct) ++ "\r\n" ++ ClLine ++ ConnHdr ++ Body)
-            end;
+            true -> Ct = maps:get("content-type", Hdrs, nil),
+            Line = canonical_content_type_line(Ct),
+            format_simple_response(
+                StatusLine,
+                case (Line =:= nil orelse Line =:= []) of
+                    true -> ("content-type: " ++ sanitize_hdr_str(al_str(Ct)) ++ "\r\n");
+                    false -> Line
+                end,
+                ConnHdr,
+                Body,
+                al_len(Body0),
+                NoBody
+            );
             false -> KeepCl = case case al_truthy(HeadP) of true -> (not al_truthy(NoBody)); false -> nil end of
                 AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                 _ ->
@@ -1713,7 +2085,7 @@ format_http_response_wire(Resp0, KeepAlive, HeadP) ->
             HasTe = al_at(Ft, 3),
             H2 = case (al_truthy(NoBody) orelse al_truthy(HasCl) orelse al_truthy(HasTe)) of
                 true -> H1;
-                false -> al_cons(ClLine, H1)
+                false -> al_cons(("content-length: " ++ al_str(al_len(Body0)) ++ "\r\n"), H1)
             end,
             H3 = case al_truthy(HasConn) of
                 true -> H2;
@@ -1731,14 +2103,20 @@ end, H2)
         end
     end.
 
+%% Writes an already framed response, checking that no partial write is reported as success.
+% local
+% !caps: !io
+% -spec write_http_wire(integer(), string(), integer()) -> boolean().
+write_http_wire(Fd, Wire, TimeoutMs) ->
+    Nw = acr_net:acr_tcp_write_opt(Fd, Wire, TimeoutMs),
+    ((not (Nw =:= nil orelse Nw =:= [])) andalso (Nw =:= al_len(Wire))).
+
 %% Serializes and writes a complete non-chunked HTTP/1.1 response to fd in a single write.
 % local
 % !caps: !io
 % -spec write_http_response(integer(), #{atom() => V}, boolean(), integer(), boolean()) -> boolean().
 write_http_response(Fd, Resp0, KeepAlive, TimeoutMs, HeadP) ->
-    Wire = format_http_response_wire(Resp0, KeepAlive, HeadP),
-    Nw = acr_net:acr_tcp_write_opt(Fd, Wire, TimeoutMs),
-    ((not (Nw =:= nil orelse Nw =:= [])) andalso (Nw =:= al_len(Wire))).
+    write_http_wire(Fd, format_http_response_wire(Resp0, KeepAlive, HeadP), TimeoutMs).
 
 %% Serializes and writes a complete non-chunked HTTP/1.1 response over TLS 1.3, returning updated TLSConnection or nil.
 % local
@@ -2172,35 +2550,101 @@ acr_http_route(Method, Path, Handler) ->
 acr_http_route_prefix(Method, Path, Handler) ->
     make_route(Method, Path, true, Handler).
 
-%% Dispatches exact and prefix routes in original declaration order, 404 when none matches.
-%% Each handler call is statically effect-checked through the route table's !e parameter.
+%% Index exact routes once, retaining the first declaration for each method/path pair.
+%% Two map levels avoid allocating a composite string at dispatch or conflating keys with spaces.
 % local
-% !caps: (!io !actors !e)
-% -spec route_dispatch_loop(list(route(V, W)), #{atom() => V}, string(), string()) -> #{atom() => W}.
-route_dispatch_loop(Routes, Req, Method, Path) ->
+% !caps: !e
+% -spec index_routes(list(route(V, W)), integer(), exactroutes(), list(integer())) -> {exactroutes(), list(integer())}.
+index_routes(Routes, Rank, Exact, Dynamic) ->
     case (Routes =:= nil orelse Routes =:= []) of
-        true -> acr_http_text(404, "Not Found");
+        true -> al_cons(Exact, lists:reverse(Dynamic));
         false ->
-            R0 = al_car(Routes),
-            case (al_truthy(route_method_ok_p(route_method(R0), Method)) andalso
-                al_truthy(case al_truthy(route_prefix(R0)) of
-                    true -> starts_with_p(Path, route_path(R0));
-                    false -> (Path =:= route_path(R0))
-                end)) of
-                true -> (route_handler(R0))(Req);
-                false -> route_dispatch_loop(al_cdr(Routes), Req, Method, Path)
+            R = al_car(Routes),
+            Method = route_method(R),
+            Path = route_path(R),
+            case (al_truthy(route_prefix(R)) orelse (Method =:= "*")) of
+                true -> index_routes(al_cdr(Routes), al_wrap((Rank + 1)), Exact, al_cons(Rank, Dynamic));
+                false ->
+                    Old = maps:get(Method, Exact, nil),
+                    Paths = case (Old =:= nil orelse Old =:= []) of
+                        true -> #{};
+                        false -> Old
+                    end,
+                    index_routes(
+                        al_cdr(Routes),
+                        al_wrap((Rank + 1)),
+                        case maps:is_key(Path, Paths) of
+                            true -> Exact;
+                            false -> al_put(Exact, Method, al_put(Paths, Path, Rank))
+                        end,
+                        Dynamic
+                    )
             end
     end.
 
-%% Builds a request handler closure over a statically typed route table, with zero dynamic dispatch.
+%% Only prefix or wildcard routes declared before an exact match can override it.
+% local
+% !caps: (!io !actors !e)
+% -spec route_dispatch_loop(list(route(V, W)), list(integer()), #{atom() => V}, string(), string(), integer() | nil) -> #{atom() => W}.
+route_dispatch_loop(Routes, Dynamic, Req, Method, Path, Exact) ->
+    case ((Dynamic =:= nil orelse Dynamic =:= []) orelse
+        ((not (Exact =:= nil orelse Exact =:= [])) andalso (al_car(Dynamic) >= Exact))) of
+        true ->
+            case (Exact =:= nil orelse Exact =:= []) of
+                true -> acr_http_text(404, "Not Found");
+                false -> (route_handler(al_at(Routes, Exact)))(Req)
+            end;
+        false ->
+            R = al_at(Routes, al_car(Dynamic)),
+            case (al_truthy(route_method_ok_p(route_method(R), Method)) andalso
+                al_truthy(case al_truthy(route_prefix(R)) of
+                    true -> starts_with_p(Path, route_path(R));
+                    false -> (Path =:= route_path(R))
+                end)) of
+                true -> (route_handler(R))(Req);
+                false -> route_dispatch_loop(Routes, al_cdr(Dynamic), Req, Method, Path, Exact)
+            end
+    end.
+
+%% Builds a typed handler with constant-time exact lookup and declaration-order fallback.
 % !caps: (!io !actors !e)
 % -spec acr_http_router_typed(list(route(V, W))) -> fun((#{atom() => V}) -> #{atom() => W}).
 acr_http_router_typed(Routes) ->
-    fun(Req) -> Rq = case (0 =:= 1) of
-            true -> req;
-            false -> Req
-        end,
-        route_dispatch_loop(Routes, Req, maps:get(':method', Rq, nil), maps:get(':path', Rq, nil)) end.
+    case ((not (Routes =:= nil orelse Routes =:= [])) andalso
+        al_null(al_cdr(Routes)) andalso
+        (not al_truthy(route_prefix(al_car(Routes))))) of
+        true ->
+            R = al_car(Routes),
+            Method = route_method(R),
+            Path = route_path(R),
+            Action = route_handler(R),
+            fun(Req) -> Rq = case (0 =:= 1) of
+                    true -> req;
+                    false -> Req
+                end,
+                case (al_truthy(route_method_ok_p(Method, maps:get(':method', Rq, nil))) andalso
+                    (Path =:= maps:get(':path', Rq, nil))) of
+                    true -> Action(Req);
+                    false -> acr_http_text(404, "Not Found")
+                end end;
+        false ->
+            Table = index_routes(Routes, 0, #{}, nil),
+            Exact = al_car(Table),
+            Dynamic = al_cdr(Table),
+            Entries = al_apply(vec, Routes),
+            fun(Req_1) -> Rq_1 = case (0 =:= 1) of
+                    true -> req;
+                    false -> Req_1
+                end,
+                Method_1 = maps:get(':method', Rq_1, nil),
+                Path_1 = maps:get(':path', Rq_1, nil),
+                ByPath = maps:get(Method_1, Exact, nil),
+                Hit = case (ByPath =:= nil orelse ByPath =:= []) of
+                    true -> nil;
+                    false -> maps:get(Path_1, ByPath, nil)
+                end,
+                route_dispatch_loop(Entries, Dynamic, Req_1, Method_1, Path_1, Hit) end
+    end.
 
 %% Keeps a legacy route's method/path typed: a non-string field can never match a request.
 % local
@@ -2276,108 +2720,232 @@ legacy_routes(Routes, Acc) ->
 acr_http_router(Routes) ->
     acr_http_router_typed(legacy_routes(Routes, nil)).
 
-%% Parses one complete HTTP/1.1 request from fd + leftover buf, returning #('ok "" req next-buf)
-%% or #(err-tag detail nil ""). The request head is validated strictly (CRLF-only framing, no NUL,
-%% token field names, no obs-fold) before any framing decision is taken from its fields.
+%% Reports a framing failure without retaining the rejected input.
+% local
+% -spec tcp_req_error(atom(), string()) -> tcpreq(V).
+tcp_req_error(Tag, Detail) ->
+    al_vec([Tag, Detail, nil, "", 0, nil]).
+
+%% Resolves framing before reading a request body. An empty field still counts as present.
 % local
 % !caps: !io
-% -spec read_http_request(integer(), string(), #{atom() => integer()}) -> {atom(), string(), #{atom() => V} | nil, string()}.
-read_http_request(Fd, Buf, Cfg) ->
-    MaxHdr = maps:get(':max-header-bytes', Cfg, nil),
-    MaxBody = maps:get(':max-body-bytes', Cfg, nil),
-    RdTmo = maps:get(':read-timeout-ms', Cfg, nil),
-    WrTmo = maps:get(':write-timeout-ms', Cfg, nil),
-    Hr = read_header_range(Fd, Buf, MaxHdr, RdTmo, 0),
-    case (not (al_at(Hr, 0) =:= ok)) of
-        true -> al_vec([al_at(Hr, 0), al_at(Hr, 1), nil, ""]);
-        false ->
-            HdrBlock = al_at(Hr, 1),
-            Hblen = al_at(Hr, 2),
-            Rest0 = after_header(HdrBlock, Hblen),
-            RlineEnd = string_find(HdrBlock, "\r\n", 0),
-            HdrStart = al_wrap((RlineEnd + 2)),
-            Rl = parse_request_line_range(HdrBlock, RlineEnd),
-            Headers = case (al_at(Rl, 0) =:= ok) of
-                true -> parse_headers_loop(HdrBlock, HdrStart, Hblen, #{}, #{}, 0, true);
-                false -> nil
-            end,
-            case (not (al_at(Rl, 0) =:= ok)) of
-                true -> al_vec(['bad-request', al_at(Rl, 1), nil, ""]);
-                false -> case (Headers =:= nil orelse Headers =:= []) of
-                    true -> al_vec(['bad-request', "invalid header field", nil, ""]);
-                    false -> Method = al_at(Rl, 1),
-                    Path = al_at(Rl, 2),
-                    Query = al_at(Rl, 3),
-                    Version = al_at(Rl, 4),
-                    Ka = should_keep_alive_p(Version, Headers),
-                    HasTe = maps:is_key("transfer-encoding", Headers),
-                    Te = case al_truthy(HasTe) of
-                        true -> maps:get("transfer-encoding", Headers, nil);
-                        false -> ""
-                    end,
-                    HasCl = maps:is_key("content-length", Headers),
-                    case (al_truthy(HasTe) andalso al_truthy(HasCl)) of
-                        true -> al_vec(['bad-request', "conflicting transfer-encoding and content-length", nil, ""]);
-                        false -> case al_truthy(HasTe) of
-                            true -> case (not (ascii_lower(trim_ows(Te)) =:= "chunked")) of
-                                true -> al_vec(['bad-request', "unsupported transfer-encoding", nil, ""]);
-                                false ->
-                                    Br = read_chunked_loop(Fd, Rest0, MaxBody, RdTmo, 0, nil),
-                                    case (al_at(Br, 0) =:= 'body-too-large') of
-                                        true -> al_vec(['body-too-large', al_at(Br, 1), nil, ""]);
-                                        false -> case (not (al_at(Br, 0) =:= ok)) of
-                                            true -> al_vec(['bad-request', al_at(Br, 1), nil, ""]);
-                                            false -> al_vec([
-                                                ok,
-                                                "",
-                                                hrec(#{':method' => Method, ':path' => Path, ':query' => Query, ':version' => Version, ':headers' => Headers, ':body' => al_at(Br, 1), ':fd' => Fd, ':keep-alive' => Ka, ':write-timeout-ms' => WrTmo}),
-                                                al_at(Br, 2)
-                                            ])
-                                        end
-                                    end
-                            end;
-                            false -> case al_truthy(HasCl) of
-                                true -> Cl = parse_nonneg_int(maps:get("content-length", Headers, nil)),
-                                case (Cl < 0) of
-                                    true -> al_vec(['bad-request', "invalid content-length", nil, ""]);
-                                    false -> case (Cl > MaxBody) of
-                                        true -> al_vec(['body-too-large', "body too large", nil, ""]);
-                                        false -> Br_1 = read_exact_body(Fd, Rest0, Cl, RdTmo),
-                                        case (not (al_at(Br_1, 0) =:= ok)) of
-                                            true -> al_vec(['bad-request', al_at(Br_1, 1), nil, ""]);
-                                            false ->
-                                                al_vec([
-                                                    ok,
-                                                    "",
-                                                    hrec(#{':method' => Method, ':path' => Path, ':query' => Query, ':version' => Version, ':headers' => Headers, ':body' => al_at(Br_1, 1), ':fd' => Fd, ':keep-alive' => Ka, ':write-timeout-ms' => WrTmo}),
-                                                    al_at(Br_1, 2)
-                                                ])
-                                        end
-                                    end
-                                end;
-                                false -> al_vec([
-                                    ok,
-                                    "",
-                                    hrec(#{':method' => Method, ':path' => Path, ':query' => Query, ':version' => Version, ':headers' => Headers, ':body' => "", ':fd' => Fd, ':keep-alive' => Ka, ':write-timeout-ms' => WrTmo}),
-                                    Rest0
-                                ])
-                            end
-                        end
+% -spec read_tcp_request_body(integer(), string(), string() | nil, string() | nil, integer(), integer()) -> rdres().
+read_tcp_request_body(Fd, Rest, Te, Cl, MaxBody, TimeoutMs) ->
+    case ((not (Te =:= nil orelse Te =:= [])) andalso (not (Cl =:= nil orelse Cl =:= []))) of
+        true -> al_vec(['bad-request', "conflicting transfer-encoding and content-length", ""]);
+        false -> case (not (Te =:= nil orelse Te =:= [])) of
+            true -> case (ascii_lower(trim_ows(Te)) =:= "chunked") of
+                true -> read_chunked_loop(Fd, Rest, MaxBody, TimeoutMs, 0, nil);
+                false -> al_vec(['bad-request', "unsupported transfer-encoding", ""])
+            end;
+            false -> case (not (Cl =:= nil orelse Cl =:= [])) of
+                true -> Size = parse_nonneg_int(Cl),
+                case (Size < 0) of
+                    true -> al_vec(['bad-request', "invalid content-length", ""]);
+                    false -> case (Size > MaxBody) of
+                        true -> al_vec(['body-too-large', "body too large", ""]);
+                        false -> read_exact_body(Fd, Rest, Size, TimeoutMs)
                     end
-                end
+                end;
+                false -> al_vec([ok, "", Rest])
             end
+        end
     end.
 
-%% Serves sequential HTTP/1.1 keep-alive requests on one accepted TCP connection. A 1xx handler response
-%% ends it, or the peer would take the answer to its next pipelined request as this one's final response.
+%% Validates a delimited head and copies the unread suffix only for a framed body.
+% local
+% !caps: !io
+% -spec parse_tcp_request(integer(), string(), integer(), integer(), integer(), #{atom() => integer()}) -> tcpreq(V).
+parse_tcp_request(Fd, Raw, Base, End, RdTmo, Cfg) ->
+    RlineEnd = string_find(Raw, "\r\n", Base),
+    Rl = parse_request_line_range(Raw, Base, RlineEnd),
+    Headers = case (al_at(Rl, 0) =:= ok) of
+        true -> parse_headers_loop(Raw, al_wrap((RlineEnd + 2)), End, #{}, #{}, 0, true);
+        false -> nil
+    end,
+    case (not (al_at(Rl, 0) =:= ok)) of
+        true -> tcp_req_error('bad-request', al_at(Rl, 1));
+        false -> case (Headers =:= nil orelse Headers =:= []) of
+            true -> tcp_req_error('bad-request', "invalid header field");
+            false -> case (not al_truthy(request_host_ok_p(al_at(Rl, 4), al_at(Rl, 1), al_at(Rl, 2), Headers))) of
+                true -> tcp_req_error('bad-request', "missing or invalid Host");
+                false -> Method = al_at(Rl, 1),
+                Version = al_at(Rl, 4),
+                Ka = should_keep_alive_p(Version, Headers),
+                Te = maps:get("transfer-encoding", Headers, nil),
+                Cl = maps:get("content-length", Headers, nil),
+                Framed = ((not (Te =:= nil orelse Te =:= [])) orelse (not (Cl =:= nil orelse Cl =:= []))),
+                Next = al_wrap((End + 4)),
+                Br = case al_truthy(Framed) of
+                    true ->
+                        read_tcp_request_body(
+                            Fd,
+                            after_header(Raw, End),
+                            Te,
+                            Cl,
+                            maps:get(':max-body-bytes', Cfg, nil),
+                            RdTmo
+                        );
+                    false -> nil
+                end,
+                case ((not (Br =:= nil orelse Br =:= [])) andalso (not (al_at(Br, 0) =:= ok))) of
+                    true ->
+                        tcp_req_error(
+                            case (al_at(Br, 0) =:= 'body-too-large') of
+                                true -> 'body-too-large';
+                                false -> 'bad-request'
+                            end,
+                            al_at(Br, 1)
+                        );
+                    false ->
+                        al_vec([
+                            ok,
+                            "",
+                            hrec(
+                                #{':method' => Method, ':path' => al_at(Rl, 2), ':query' => al_at(Rl, 3), ':version' => Version, ':headers' => Headers, ':body' => case (Br =:= nil orelse Br =:= []) of
+                                    true -> "";
+                                    false -> al_at(Br, 1)
+                                end, ':fd' => Fd, ':keep-alive' => Ka, ':write-timeout-ms' => maps:get(':write-timeout-ms', Cfg, nil)}
+                            ),
+                            case (Br =:= nil orelse Br =:= []) of
+                                true -> Raw;
+                                false -> al_at(Br, 2)
+                            end,
+                            case (Br =:= nil orelse Br =:= []) of
+                                true -> Next;
+                                false -> 0
+                            end,
+                            case (not al_truthy(Framed)) of
+                                true ->
+                                    case al_truthy(Ka) of
+                                        true ->
+                                            ((Base =:= 0) andalso
+                                                (Next =< 256) andalso
+                                                (Next =:= al_len(Raw)) andalso
+                                                (Version =:= "HTTP/1.1") andalso
+                                                ((Method =:= "GET") orelse (Method =:= "HEAD")));
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end
+                        ])
+                end
+            end
+        end
+    end.
+
+%% Delimits the current request and dispatches it to the strict parser without copying the head.
+% local
+% !caps: !io
+% -spec read_http_request(integer(), string(), integer(), #{atom() => integer()}) -> tcpreq(V).
+read_http_request(Fd, Buf, Start, Cfg) ->
+    RdTmo = maps:get(':read-timeout-ms', Cfg, nil),
+    Hr = read_header_range(Fd, Buf, Start, maps:get(':max-header-bytes', Cfg, nil), RdTmo, Start),
+    case (al_at(Hr, 0) =:= ok) of
+        true -> parse_tcp_request(Fd, al_at(Hr, 1), al_at(Hr, 3), al_at(Hr, 2), RdTmo, Cfg);
+        false -> tcp_req_error(al_at(Hr, 0), al_at(Hr, 1))
+    end.
+
+%% Invokes the handler on every request, including cache hits, and reports whether to read again.
+%% An informational response ends the connection: it cannot be followed by another final response.
 % local
 % !caps: (!io !actors !e)
-% -spec conn_serve_loop(integer(), string(), fun((#{atom() => V}) -> #{atom() => W}), #{atom() => integer()}, integer()) -> atom().
-conn_serve_loop(Fd, Buf, Handler, Cfg, RemReqs) ->
+% -spec serve_tcp_request(integer(), fun((#{atom() => V}) -> #{atom() => W}), #{atom() => V}, boolean(), boolean(), integer()) -> boolean().
+serve_tcp_request(Fd, Handler, Req, Ka, HeadP, WrTmo) ->
+    Resp = case (0 =:= 1) of
+        true -> resp;
+        false -> Handler(Req)
+    end,
+    case (not is_map(Resp)) of
+        true -> write_http_response(Fd, acr_http_text(500, "Invalid Handler Response"), nil, WrTmo, nil),
+        nil;
+        false -> case al_truthy(maps:get(':streamed', Resp, nil)) of
+            true -> case (al_truthy(Ka) andalso al_truthy(maps:get(':keep-alive', Resp, nil))) of
+                true -> true;
+                false -> nil
+            end;
+            false -> Status = maps:get(':status', Resp, nil),
+            Line = case (Status =:= 200) of
+                true -> "HTTP/1.1 200 OK\r\n";
+                false -> case (Status =:= 404) of
+                    true -> "HTTP/1.1 404 Not Found\r\n";
+                    false -> nil
+                end
+            end,
+            Hdrs = maps:get(':headers', Resp, nil),
+            TypeLine = case ((not (Line =:= nil orelse Line =:= [])) andalso is_map(Hdrs) andalso (al_len(Hdrs) =:= 1)) of
+                true -> canonical_content_type_line(maps:get("content-type", Hdrs, nil));
+                false -> nil
+            end,
+            case ((not (TypeLine =:= nil orelse TypeLine =:= [])) andalso
+                (not (Line =:= nil orelse Line =:= []))) of
+                true ->
+                    Body0 = maps:get(':body', Resp, nil),
+                    Body = case is_list(Body0) of
+                        true -> Body0;
+                        false -> ""
+                    end,
+                    Conn = case al_truthy(Ka) of
+                        true -> "connection: keep-alive\r\n\r\n";
+                        false -> "connection: close\r\n\r\n"
+                    end,
+                    Wire = format_simple_response(
+                        Line,
+                        TypeLine,
+                        Conn,
+                        case al_truthy(HeadP) of
+                            true -> "";
+                            false -> Body
+                        end,
+                        al_len(Body),
+                        nil
+                    ),
+                    case al_truthy(write_http_wire(Fd, Wire, WrTmo)) of true -> Ka; false -> nil end;
+                false ->
+                    Keep = case al_truthy(Ka) of
+                        true ->
+                            ((not al_truthy(status_interim_p(Status))) andalso (not al_truthy(resp_closes_conn_p(Resp))));
+                        false -> nil
+                    end,
+                    case al_truthy(write_http_response(Fd, Resp, Keep, WrTmo, HeadP)) of
+                        true ->
+                            Keep;
+                        false -> nil
+                    end
+            end
+        end
+    end.
+
+%% Byte-identical, standalone GET/HEAD heads need no reparsing. On a miss the entire read falls
+%% back to the cursor loop, including pipelined requests and partial headers, without discarding bytes.
+% local
+% !caps: (!io !actors !e)
+% -spec conn_serve_repeated(integer(), fun((#{atom() => V}) -> #{atom() => W}), #{atom() => integer()}, integer(), string(), #{atom() => V}, boolean(), integer(), integer(), integer()) -> atom().
+conn_serve_repeated(Fd, Handler, Cfg, RemReqs, Wire, Req, HeadP, Want, RdTmo, WrTmo) ->
+    Chunk = acr_net:acr_tcp_read_opt(Fd, Want, RdTmo),
+    case (Chunk =:= nil orelse Chunk =:= []) of
+        true -> timeout;
+        false -> case (al_len(Chunk) =:= 0) of
+            true -> eof;
+            false -> case ((RemReqs > 1) andalso (Chunk =:= Wire)) of
+                true -> case al_truthy(serve_tcp_request(Fd, Handler, Req, true, HeadP, WrTmo)) of
+                    true -> conn_serve_repeated(Fd, Handler, Cfg, al_wrap((RemReqs - 1)), Wire, Req, HeadP, Want, RdTmo, WrTmo);
+                    false -> done
+                end;
+                false -> conn_serve_loop(Fd, Chunk, 0, Handler, Cfg, RemReqs)
+            end
+        end
+    end.
+
+%% Serves sequential requests, retaining an unread pipeline suffix via its cursor.
+% local
+% !caps: (!io !actors !e)
+% -spec conn_serve_loop(integer(), string(), integer(), fun((#{atom() => V}) -> #{atom() => W}), #{atom() => integer()}, integer()) -> atom().
+conn_serve_loop(Fd, Buf, Start, Handler, Cfg, RemReqs) ->
     case (RemReqs =< 0) of
         true -> 'max-requests';
         false ->
-            Rr = read_http_request(Fd, Buf, Cfg),
+            Rr = read_http_request(Fd, Buf, Start, Cfg),
             Req0 = al_at(Rr, 2),
             case ((not (al_at(Rr, 0) =:= ok)) orelse (Req0 =:= nil orelse Req0 =:= [])) of
                 true ->
@@ -2400,36 +2968,35 @@ conn_serve_loop(Fd, Buf, Handler, Cfg, RemReqs) ->
                         false -> Req0
                     end,
                     NextBuf = al_at(Rr, 3),
-                    Ka = case al_truthy(maps:get(':keep-alive', Req1, nil)) of true -> (RemReqs > 1); false -> nil end,
-                    Req = case (maps:get(':keep-alive', Req1, nil) =:= Ka) of
+                    NextStart = al_at(Rr, 4),
+                    ReqKa = maps:get(':keep-alive', Req1, nil),
+                    Ka = case al_truthy(ReqKa) of true -> (RemReqs > 1); false -> nil end,
+                    Req = case (ReqKa =:= Ka) of
                         true -> Req1;
                         false -> al_put(Req1, ':keep-alive', Ka)
                     end,
                     WrTmo_1 = maps:get(':write-timeout-ms', Cfg, nil),
                     HeadP = (maps:get(':method', Req, nil) =:= "HEAD"),
-                    Resp = case (0 =:= 1) of
-                        true -> resp;
-                        false -> Handler(Req)
-                    end,
-                    case (is_map(Resp) andalso al_truthy(maps:get(':streamed', Resp, nil))) of
-                        true -> case (al_truthy(Ka) andalso al_truthy(maps:get(':keep-alive', Resp, nil))) of
-                            true -> conn_serve_loop(Fd, NextBuf, Handler, Cfg, al_wrap((RemReqs - 1)));
-                            false -> 'stream-done'
-                        end;
-                        false -> case is_map(Resp) of
-                            true -> Ka2 = case al_truthy(Ka) of
-                                true ->
-                                    ((not al_truthy(status_interim_p(maps:get(':status', Resp, nil)))) andalso
-                                        (not al_truthy(resp_closes_conn_p(Resp))));
-                                false -> nil
-                            end,
-                            Wok = write_http_response(Fd, Resp, Ka2, WrTmo_1, HeadP),
-                            case (al_truthy(Wok) andalso al_truthy(Ka2)) of
-                                true -> conn_serve_loop(Fd, NextBuf, Handler, Cfg, al_wrap((RemReqs - 1)));
-                                false -> done
-                            end;
-                            false -> write_http_response(Fd, acr_http_text(500, "Invalid Handler Response"), nil, WrTmo_1, nil),
-                            'bad-resp'
+                    case (not al_truthy(serve_tcp_request(Fd, Handler, Req, Ka, HeadP, WrTmo_1))) of
+                        true -> done;
+                        false -> case al_truthy(al_at(Rr, 5)) of
+                            true -> Lim = al_wrap((maps:get(':max-header-bytes', Cfg, nil) + 4)),
+                            conn_serve_repeated(
+                                Fd,
+                                Handler,
+                                Cfg,
+                                al_wrap((RemReqs - 1)),
+                                NextBuf,
+                                Req,
+                                HeadP,
+                                case (Lim < 4096) of
+                                    true -> Lim;
+                                    false -> 4096
+                                end,
+                                maps:get(':read-timeout-ms', Cfg, nil),
+                                WrTmo_1
+                            );
+                            false -> conn_serve_loop(Fd, NextBuf, NextStart, Handler, Cfg, al_wrap((RemReqs - 1)))
                         end
                     end
             end
@@ -2440,7 +3007,7 @@ conn_serve_loop(Fd, Buf, Handler, Cfg, RemReqs) ->
 % !caps: (!io !actors !e)
 % -spec conn_actor(integer(), fun((#{atom() => V}) -> #{atom() => W}), #{atom() => integer()}, pid()) -> atom().
 conn_actor(Fd, Handler, Cfg, Reaper) ->
-    conn_serve_loop(Fd, "", Handler, Cfg, maps:get(':max-keep-alive-requests', Cfg, nil)),
+    conn_serve_loop(Fd, "", 0, Handler, Cfg, maps:get(':max-keep-alive-requests', Cfg, nil)),
     acr_net:acr_tcp_close(Fd),
     (Reaper ! [closed | [self()]]),
     ok.
@@ -2777,7 +3344,7 @@ tls_read_http_request(Conn, Buf, Cfg) ->
             false -> Hblen
         end,
         Rl = case al_truthy(head_framing_ok_p(HdrBlock)) of
-            true -> parse_request_line_range(HdrBlock, RlineEnd);
+            true -> parse_request_line_range(HdrBlock, 0, RlineEnd);
             false -> al_vec([err, "invalid header framing", "", "", ""])
         end,
         Headers = case (al_at(Rl, 0) =:= ok) of
@@ -2788,63 +3355,66 @@ tls_read_http_request(Conn, Buf, Cfg) ->
             true -> al_vec(['bad-request', al_at(Rl, 1), nil, "", C1_1]);
             false -> case (Headers =:= nil orelse Headers =:= []) of
                 true -> al_vec(['bad-request', "invalid header field", nil, "", C1_1]);
-                false -> Method = al_at(Rl, 1),
-                Path = al_at(Rl, 2),
-                Query = al_at(Rl, 3),
-                Version = al_at(Rl, 4),
-                Ka = should_keep_alive_p(Version, Headers),
-                HasTe = maps:is_key("transfer-encoding", Headers),
-                Te = case al_truthy(HasTe) of
-                    true -> maps:get("transfer-encoding", Headers, nil);
-                    false -> ""
-                end,
-                HasCl = maps:is_key("content-length", Headers),
-                case (al_truthy(HasTe) andalso al_truthy(HasCl)) of
-                    true -> al_vec(['bad-request', "conflicting transfer-encoding and content-length", nil, "", C1_1]);
-                    false -> case al_truthy(HasTe) of
-                        true -> case (not (ascii_lower(trim_ows(Te)) =:= "chunked")) of
-                            true -> al_vec(['bad-request', "unsupported transfer-encoding", nil, "", C1_1]);
-                            false ->
-                                case tls_read_chunked_loop(C1_1, Rest0, MaxBody, RdTmo, 0, nil) of
-                                    {tlsbuftoolarge, C2, Msg} -> al_vec(['body-too-large', Msg, nil, "", C2]);
-                                    {tlsbuferr, C2_1, Msg_1} -> al_vec(['bad-request', Msg_1, nil, "", C2_1]);
-                                    {tlsbufok, C2_2, Body, Rest1} -> al_vec([
-                                        ok,
-                                        "",
-                                        hrec(#{':method' => Method, ':path' => Path, ':query' => Query, ':version' => Version, ':headers' => Headers, ':body' => Body, ':fd' => -1, ':tls-conn' => C2_2, ':keep-alive' => Ka, ':write-timeout-ms' => WrTmo}),
-                                        Rest1,
-                                        C2_2
-                                    ]);
-                                    _ -> nil
-                                end
-                        end;
-                        false -> case al_truthy(HasCl) of
-                            true -> Cl = parse_nonneg_int(maps:get("content-length", Headers, nil)),
-                            case (Cl < 0) of
-                                true -> al_vec(['bad-request', "invalid content-length", nil, "", C1_1]);
-                                false -> case (Cl > MaxBody) of
-                                    true -> al_vec(['body-too-large', "body too large", nil, "", C1_1]);
-                                    false -> case tls_read_exact_body(C1_1, Rest0, Cl, RdTmo) of
-                                        {tlsbuftoolarge, C2_3, Msg_2} -> al_vec(['body-too-large', Msg_2, nil, "", C2_3]);
-                                        {tlsbuferr, C2_4, Msg_3} -> al_vec(['bad-request', Msg_3, nil, "", C2_4]);
-                                        {tlsbufok, C2_5, Body_1, Rest1_1} -> al_vec([
+                false -> case (not al_truthy(request_host_ok_p(al_at(Rl, 4), al_at(Rl, 1), al_at(Rl, 2), Headers))) of
+                    true -> al_vec(['bad-request', "missing or invalid Host", nil, "", C1_1]);
+                    false -> Method = al_at(Rl, 1),
+                    Path = al_at(Rl, 2),
+                    Query = al_at(Rl, 3),
+                    Version = al_at(Rl, 4),
+                    Ka = should_keep_alive_p(Version, Headers),
+                    HasTe = maps:is_key("transfer-encoding", Headers),
+                    Te = case al_truthy(HasTe) of
+                        true -> maps:get("transfer-encoding", Headers, nil);
+                        false -> ""
+                    end,
+                    HasCl = maps:is_key("content-length", Headers),
+                    case (al_truthy(HasTe) andalso al_truthy(HasCl)) of
+                        true -> al_vec(['bad-request', "conflicting transfer-encoding and content-length", nil, "", C1_1]);
+                        false -> case al_truthy(HasTe) of
+                            true -> case (not (ascii_lower(trim_ows(Te)) =:= "chunked")) of
+                                true -> al_vec(['bad-request', "unsupported transfer-encoding", nil, "", C1_1]);
+                                false ->
+                                    case tls_read_chunked_loop(C1_1, Rest0, MaxBody, RdTmo, 0, nil) of
+                                        {tlsbuftoolarge, C2, Msg} -> al_vec(['body-too-large', Msg, nil, "", C2]);
+                                        {tlsbuferr, C2_1, Msg_1} -> al_vec(['bad-request', Msg_1, nil, "", C2_1]);
+                                        {tlsbufok, C2_2, Body, Rest1} -> al_vec([
                                             ok,
                                             "",
-                                            hrec(#{':method' => Method, ':path' => Path, ':query' => Query, ':version' => Version, ':headers' => Headers, ':body' => Body_1, ':fd' => -1, ':tls-conn' => C2_5, ':keep-alive' => Ka, ':write-timeout-ms' => WrTmo}),
-                                            Rest1_1,
-                                            C2_5
+                                            hrec(#{':method' => Method, ':path' => Path, ':query' => Query, ':version' => Version, ':headers' => Headers, ':body' => Body, ':fd' => -1, ':tls-conn' => C2_2, ':keep-alive' => Ka, ':write-timeout-ms' => WrTmo}),
+                                            Rest1,
+                                            C2_2
                                         ]);
                                         _ -> nil
                                     end
-                                end
                             end;
-                            false -> al_vec([
-                                ok,
-                                "",
-                                hrec(#{':method' => Method, ':path' => Path, ':query' => Query, ':version' => Version, ':headers' => Headers, ':body' => "", ':fd' => -1, ':tls-conn' => C1_1, ':keep-alive' => Ka, ':write-timeout-ms' => WrTmo}),
-                                Rest0,
-                                C1_1
-                            ])
+                            false -> case al_truthy(HasCl) of
+                                true -> Cl = parse_nonneg_int(maps:get("content-length", Headers, nil)),
+                                case (Cl < 0) of
+                                    true -> al_vec(['bad-request', "invalid content-length", nil, "", C1_1]);
+                                    false -> case (Cl > MaxBody) of
+                                        true -> al_vec(['body-too-large', "body too large", nil, "", C1_1]);
+                                        false -> case tls_read_exact_body(C1_1, Rest0, Cl, RdTmo) of
+                                            {tlsbuftoolarge, C2_3, Msg_2} -> al_vec(['body-too-large', Msg_2, nil, "", C2_3]);
+                                            {tlsbuferr, C2_4, Msg_3} -> al_vec(['bad-request', Msg_3, nil, "", C2_4]);
+                                            {tlsbufok, C2_5, Body_1, Rest1_1} -> al_vec([
+                                                ok,
+                                                "",
+                                                hrec(#{':method' => Method, ':path' => Path, ':query' => Query, ':version' => Version, ':headers' => Headers, ':body' => Body_1, ':fd' => -1, ':tls-conn' => C2_5, ':keep-alive' => Ka, ':write-timeout-ms' => WrTmo}),
+                                                Rest1_1,
+                                                C2_5
+                                            ]);
+                                            _ -> nil
+                                        end
+                                    end
+                                end;
+                                false -> al_vec([
+                                    ok,
+                                    "",
+                                    hrec(#{':method' => Method, ':path' => Path, ':query' => Query, ':version' => Version, ':headers' => Headers, ':body' => "", ':fd' => -1, ':tls-conn' => C1_1, ':keep-alive' => Ka, ':write-timeout-ms' => WrTmo}),
+                                    Rest0,
+                                    C1_1
+                                ])
+                            end
                         end
                     end
                 end
