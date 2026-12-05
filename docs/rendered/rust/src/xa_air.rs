@@ -757,6 +757,8 @@ pub fn xa_air_cap_bit(name: String) -> i64 {
         256
     } else if (name == "ffi") {
         512
+    } else if (name == "io+ffi") {
+        513
     } else {
         0
     }
@@ -1017,8 +1019,6 @@ pub fn xa_air_kind_info_hi(name: Val) -> Val {
         vec![152, 5, -5, -1, true]
     } else if (name == "slice") {
         vec![200, 5, -5, 19, None]
-    } else if (name == "strbuf") {
-        vec![208, 5, -5, -1, true]
     } else if (name == "string") {
         vec![16, 2, -2, -1, true]
     } else if (name == "symbol") {
@@ -8405,23 +8405,20 @@ pub fn xa_air_v_ret_guard_kind_valid_p(k: Val) -> Val {
                                                 (
                                                     (k == "slice") ||
                                                     (
-                                                        (k == "strbuf") ||
+                                                        (k == "pid") ||
                                                         (
-                                                            (k == "pid") ||
+                                                            (k == "i64-vec") ||
                                                             (
-                                                                (k == "i64-vec") ||
+                                                                (k == "f64-vec") ||
                                                                 (
-                                                                    (k == "f64-vec") ||
+                                                                    (k == "f32-vec") ||
                                                                     (
-                                                                        (k == "f32-vec") ||
+                                                                        (k == "i32-vec") ||
                                                                         (
-                                                                            (k == "i32-vec") ||
+                                                                            (k == "u8-vec") ||
                                                                             (
-                                                                                (k == "u8-vec") ||
-                                                                                (
-                                                                                    (k == "number") ||
-                                                                                    ((k == "bigint") || ((k == "future") || ((k == "raw-f64-struct") || (k == "raw-i64-struct"))))
-                                                                                )
+                                                                                (k == "number") ||
+                                                                                ((k == "bigint") || ((k == "future") || ((k == "raw-f64-struct") || (k == "raw-i64-struct"))))
                                                                             )
                                                                         )
                                                                     )
@@ -10667,7 +10664,7 @@ pub fn xa_air_v_hdr_kind_tag(kind: Val) -> Val {
     }
 }
 
-/// Validates that an allocation header's low kind byte matches a defined heap object kind.
+/// Validates that an allocation header's low kind byte matches one of the 20 defined heap object kinds.
 pub fn xa_air_v_hdr_kind_valid_p(kind: Val) -> Val {
     (
         (kind == 8) ||
@@ -10699,10 +10696,7 @@ pub fn xa_air_v_hdr_kind_valid_p(kind: Val) -> Val {
                                                             (kind == 168) ||
                                                             (
                                                                 (kind == 176) ||
-                                                                (
-                                                                    (kind == 184) ||
-                                                                    ((kind == 200) || ((kind == 216) || ((kind == 208) || ((kind == 232) || (kind == 248)))))
-                                                                )
+                                                                ((kind == 184) || ((kind == 200) || ((kind == 216) || ((kind == 232) || (kind == 248)))))
                                                             )
                                                         )
                                                     )
@@ -10757,8 +10751,6 @@ pub fn xa_air_v_hdr_kind_size_ok_p(kind: Val, sz: Val) -> Val {
         (sz >= 24)
     } else if (kind == 32) {
         (sz >= 40)
-    } else if (kind == 208) {
-        (sz >= 56)
     } else if ((kind == 16) ||
         (kind == 56) ||
         (kind == 88) ||
@@ -10779,10 +10771,7 @@ pub fn xa_air_v_hdr_kind_size_ok_p(kind: Val, sz: Val) -> Val {
 pub fn xa_air_v_hdr_kind_priv_alloc_p(kind: Val) -> Val {
     (
         (kind == 24) ||
-        (
-            (kind == 32) ||
-            ((kind == 168) || ((kind == 176) || ((kind == 200) || ((kind == 208) || (kind == 232)))))
-        )
+        ((kind == 32) || ((kind == 168) || ((kind == 176) || ((kind == 200) || (kind == 232)))))
     )
 }
 
