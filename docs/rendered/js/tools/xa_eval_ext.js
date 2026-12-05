@@ -9975,7 +9975,7 @@ function xaeXatDvarOwner(s, smap) {
   }
 }
 
-/** Concrete type of a quoted literal datum, matching xa-tr-quote-ty in src/xa_comp_analysis.aln. */
+/** Concrete type of a quoted literal datum, matching xa-tr-quote-ty in src/xa_comp_traits.aln. */
 /** @returns {string} */
 function xaeXatQuoteTy(args) {
   if ((!pairp(args))) {
@@ -10629,7 +10629,7 @@ function xaeXatAuditDefParts(body, reqs, ens, decs, sh, rty, smap, chkImpls) {
   return true;
 }
 
-/** The monomorphization chain cap, shared with xa-tr-depth-cap in src/xa_comp_analysis.aln. */
+/** The monomorphization chain cap, shared with xa-tr-depth-cap in src/xa_comp_traits.aln. */
 function xaeXatDepthCap() {
   return 16n;
 }

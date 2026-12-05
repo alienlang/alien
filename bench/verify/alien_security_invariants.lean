@@ -581,7 +581,7 @@ theorem vecRefDispatch_never_exposes_raw_bits_as_ptr (obj : BoxObj) (idx : Nat)
     Invariant 3: Capability Lattice Monotonicity & `--caps none` Non-Interference
     ============================================================================ -/
 
-/-- Alien capability atoms (matching `src/xa_comp_analysis.aln` `xa-op-required-cap`). -/
+/-- Alien capability atoms (matching `src/xa_comp_traits.aln` `xa-op-required-cap`). -/
 inductive Cap where
   | io | fsRo | fs | net | exec | actors | jit | tryCap
   deriving DecidableEq, Repr
@@ -828,7 +828,7 @@ inductive SpineExpr where
   | list : List SpineExpr → SpineExpr
   deriving Repr
 
-/-- Fixed recursive spine-freshness predicate (matches `xa-o2-fresh-spine-p` in `src/xa_comp_analysis.aln`). -/
+/-- Fixed recursive spine-freshness predicate (matches `xa-o2-fresh-spine-p` in `src/xa_comp_o2.aln`). -/
 @[simp] def freshSpine : SpineExpr → Bool
   | .nil      => true
   | .list _   => true
@@ -1947,7 +1947,7 @@ theorem stack_guard_int_traps_without_underflow (floor rsp frameBytes : Int)
     INVARIANT 7: HAMT FBIP Linear-Ownership & Nursery-Guard Soundness
     Models `rt_fbip_map_put` / `rt_fbip_hnode_put` (`src/xa_air_rt_w1_data.aln`) and
     the `-O2` linear map analysis `xa-o2-mlin-*` / `xa-fp-can-seed-p`
-    (`src/xa_comp_analysis.aln`, `src/xa_air_lower.aln`).
+    (`src/xa_comp_o2.aln`, `src/xa_comp_traits.aln`, `src/xa_air_lower.aln`).
     Every object kind (`MAP` wrapper, `HNODE`, leaf `(k . v)` cons cell) carries
     its own `MemRegion`; in-place mutation occurs ONLY when linearly owned AND
     `nurseryCheck` holds AFTER any intervening allocating call / minor GC.
@@ -5000,7 +5000,7 @@ theorem u8_vec_find_first_exact (needle : UInt8) (xs : List UInt8) (idx : Nat) :
     u8FindChunk32 needle xs idx = u8FindScalar needle xs idx :=
   u8FindChunk32Fuel_eq needle xs.length xs idx (Nat.le_refl _)
 
-/-- Path-safe module identifier validation matching `xa-mod-valid-name-p` in `src/xa_comp_analysis.aln`:
+/-- Path-safe module identifier validation matching `xa-mod-valid-name-p` in `src/xa_comp_mac.aln`:
     1..64 bytes, 1..8 `.`-separated segments, each segment starting with `[A-Za-z_]` and continuing with `[A-Za-z0-9_-]`. -/
 def modAlphaChar (c : Char) : Bool :=
   let n := c.toNat

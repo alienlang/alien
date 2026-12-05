@@ -2957,8 +2957,12 @@ func cmdEvalSymbolic(path string) {
 // 7. Workload 3: parallel-batch <repo-root> <workers>
 // ============================================================================
 
-var parRelFiles = [14]string{
-	"src/xa_comp_analysis.aln",
+var parRelFiles = [18]string{
+	"src/xa_comp_mac.aln",
+	"src/xa_comp_traits.aln",
+	"src/xa_comp_types.aln",
+	"src/xa_comp_o2.aln",
+	"src/xa_comp_caps.aln",
 	"tools/xa_self_test.aln",
 	"src/xa_be_a64.aln",
 	"src/xa_be_x64.aln",
@@ -2975,7 +2979,7 @@ var parRelFiles = [14]string{
 }
 
 func cmdParallelBatch(repoRoot string, workers int) {
-	const totalJobs = 56
+	const totalJobs = 72
 	if workers < 1 {
 		workers = 1
 	}
@@ -2983,7 +2987,7 @@ func cmdParallelBatch(repoRoot string, workers int) {
 		workers = totalJobs
 	}
 
-	var paths [14]string
+	var paths [18]string
 	for i, rel := range parRelFiles {
 		paths[i] = filepath.Join(repoRoot, rel)
 	}

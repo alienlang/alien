@@ -1761,7 +1761,9 @@ function cmdEvalSymbolic(filePath) {
 // ============================================================================
 
 const BATCH_FILES = [
-  "src/xa_comp_analysis.aln", "tools/xa_self_test.aln", "src/xa_be_a64.aln",
+  "src/xa_comp_mac.aln", "src/xa_comp_types.aln", "src/xa_comp_o2.aln",
+  "src/xa_comp_traits.aln", "src/xa_comp_caps.aln",
+  "tools/xa_self_test.aln", "src/xa_be_a64.aln",
   "src/xa_be_x64.aln", "src/xa_air_lower.aln", "tools/xa_eval_ext.aln",
   "tools/xa_xao_linker.aln", "src/xa_comp_mod.aln", "src/xa_air_rt_w1_data.aln",
   "src/xa_air.aln", "tools/xa_cli.aln", "src/xa_ir_asm.aln",
@@ -1797,7 +1799,7 @@ function runParWorkerLoop(paths, totalJobs, counter) {
 }
 
 async function cmdParallelBatch(repoRoot, workers) {
-  const totalJobs = 56;
+  const totalJobs = 72;
   const wCount = Math.max(1, Math.min(workers, totalJobs));
   const paths = BATCH_FILES.map((rel) => path.join(repoRoot, rel));
   const sab = new SharedArrayBuffer(4);

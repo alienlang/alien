@@ -5977,7 +5977,7 @@
                       " in this unit")))))
 
 ;;; ---- shared __xat_ naming contract and the monomorphizer's static audits ----
-;;; The compiler lowers traits by monomorphization (src/xa_comp_analysis.aln): an impl method becomes the global
+;;; The compiler lowers traits by monomorphization (src/xa_comp_traits.aln): an impl method becomes the global
 ;;; `__xat_impl_<trait>_<type>_<method>` and each instance of a constrained generic becomes `<fn>__xat_<type>...`,
 ;;; every trait, type and method component lowercased and z-encoded (`[a-y0-9]` kept, `z` doubled, any other byte
 ;;; `z<hh>`), so the mangling is injective. The evaluator dispatches at run time instead, so it publishes the same
@@ -6182,7 +6182,7 @@
              (nm (if (fx>= base 0) (get smap (sym (cat "__data_base:" (str base)))) nil)))
         (if (stringp nm) nm "")))))
 
-;; Concrete type of a quoted literal datum, matching xa-tr-quote-ty in src/xa_comp_analysis.aln.
+;; Concrete type of a quoted literal datum, matching xa-tr-quote-ty in src/xa_comp_traits.aln.
 (def xae-xat-quote-ty (args) -> str
   (if (not (pairp args))
     ""
@@ -6621,7 +6621,7 @@
       "")
     t))
 
-;; The monomorphization chain cap, shared with xa-tr-depth-cap in src/xa_comp_analysis.aln.
+;; The monomorphization chain cap, shared with xa-tr-depth-cap in src/xa_comp_traits.aln.
 (def xae-xat-depth-cap () 16)
 
 ;; Adds the still unseen constrained generics one instance calls to the next breadth-first frontier.
