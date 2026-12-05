@@ -3021,10 +3021,10 @@ static bool handle_line(RtState *st, int fd, char *line) {
                 for (size_t i = 0; i < rlen; ++i) {
                     if (rest[i] == ';') rest[i] = '\n';
                 }
-                int plan_id = 0;
+                int plan_id = 0, failed_at = 0;
                 char errcode[64] = {0}, errbuf[256] = {0};
-                if (!rt_plan_create_buf(st, rest, rlen, &plan_id, errcode, errbuf, sizeof(errbuf))) {
-                    send_err(fd, req_id, 0, errcode[0] ? errcode : "ERR_PARSE", errbuf);
+                if (!rt_plan_create_buf(st, rest, rlen, &plan_id, &failed_at, errcode, errbuf, sizeof(errbuf))) {
+                    send_err(fd, req_id, failed_at, errcode[0] ? errcode : "ERR_PARSE", errbuf);
                     return true;
                 }
                 send_ok_u64(fd, req_id, (uint64_t)plan_id);
@@ -3980,12 +3980,12 @@ static bool handle_line(RtState *st, int fd, char *line) {
             send_err(fd, req_id, 0, "ERR_IO", "failed to read plan blob");
             return true;
         }
-        int plan_id = 0;
+        int plan_id = 0, failed_at = 0;
         char errcode[64] = {0}, errbuf[256] = {0};
-        bool created = rt_plan_create_buf(st, (char *)raw, raw_len, &plan_id, errcode, errbuf, sizeof(errbuf));
+        bool created = rt_plan_create_buf(st, (char *)raw, raw_len, &plan_id, &failed_at, errcode, errbuf, sizeof(errbuf));
         free(raw);
         if (!created) {
-            send_err(fd, req_id, 0, errcode[0] ? errcode : "ERR_PARSE", errbuf);
+            send_err(fd, req_id, failed_at, errcode[0] ? errcode : "ERR_PARSE", errbuf);
             return true;
         }
         char payload[32];
