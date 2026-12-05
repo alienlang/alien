@@ -5,8 +5,8 @@
 ;;; symbols, hover, cross-file definition, completion, references, alien-fmt formatting, malformed-header recovery,
 ;;; shutdown and exit. An interactive session proves a body without a trailing newline is answered at once (no
 ;;; deadlock), review round 1 regressions (symlink loops, unsearchable dirs, temp-copy isolation, symlinked modules,
-;;; header resync and a 17 MiB header line) run in their own sessions, and the --oneshot-index, --replay, --self-test
-;;; and usage paths run through alien-run. Every child runs under timeout(1); missing optional tools print [SKIP].
+;;; header resync and a 17 MiB header line) and the round 39 oversized-header smuggling attacks run in their own
+;;; sessions, and the --oneshot-index, --replay, --self-test and usage paths run through alien-run. Every child runs under timeout(1); missing optional tools print [SKIP].
 
 (import exp.lsp :as lsp)
 (import exp.sh :as sh)
@@ -182,6 +182,60 @@
       (check "H2 one -32700 for the oversized header" (= (count-sub out "LSP header block exceeds 8192 bytes" 0 0) 1) (cut out))
       (check "H2 session continues" (has-text out "\"id\":2,\"result\":null") (cut out)))))
 
+;; Round 39 review regression (MED-1) over a real pipe: an oversized header line holding `Content-Length:` in its
+;; value, written in two writes one second apart (so the server's 64 KiB reads see it in two chunks), and an
+;; oversized block of 450 short headers with the length inside a later header value. The smuggled initialize (id 7)
+;; is never answered, each block draws exactly one -32700, and the next real request (id 8) is.
+(def- smuggle-session ((bin str) (tmp str)) -> bool (!io !fs !exec)
+  (let* ((body "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"initialize\",\"params\":{}}")
+         (rest (cat body (req 8 "initialize" "{\"capabilities\":{}}") (req 9 "shutdown" "null") (note "exit" "{}")))
+         (pad (rep-loop 9000 "a" ""))
+         (fa (cat tmp "/smuggle_a1"))
+         (fb (cat tmp "/smuggle_a2"))
+         (fc (cat tmp "/smuggle_c"))
+         (_w1 (write-file fa (cat "X-Pad: " pad " Content-Length: " (str (len body)))))
+         (_w2 (write-file fb (cat "\r\n\r\n" rest)))
+         (_w3 (write-file fc (cat (string-join (make-pads 450 nil) "") "X-Note: Content-Length: " (str (len body)) "\r\n\r\n" rest)))
+         (ra (sys-exec (list "/bin/sh" "-c" "{ cat \"$1\"; sleep 1; cat \"$2\"; } | /usr/bin/timeout -k 5 120 \"$3\" --stdio" "_" fa fb bin) ""))
+         (rc (sys-exec (list "/usr/bin/timeout" "-k" "5" "120" bin "--stdio") (read-file fc))))
+    (and
+      (check "MED-1 streamed oversized line: exit status" (= (nth 0 ra) 0) (cat "rc=" (str (nth 0 ra)) " " (cut (nth 2 ra))))
+      (check "MED-1 streamed oversized line: id 7 never answered" (not (has-text (nth 1 ra) "\"id\":7,")) (cut (nth 1 ra)))
+      (check "MED-1 streamed oversized line: one -32700" (= (count-sub (nth 1 ra) "\"code\":-32700" 0 0) 1) (cut (nth 1 ra)))
+      (check "MED-1 streamed oversized line: next request answered" (has-text (nth 1 ra) "\"id\":8,\"result\":{\"capabilities\"") (cut (nth 1 ra)))
+      (check "MED-1 short-line oversized block: exit status" (= (nth 0 rc) 0) (cat "rc=" (str (nth 0 rc)) " " (cut (nth 2 rc))))
+      (check "MED-1 short-line oversized block: id 7 never answered" (not (has-text (nth 1 rc) "\"id\":7,")) (cut (nth 1 rc)))
+      (check "MED-1 short-line oversized block: one -32700" (= (count-sub (nth 1 rc) "\"code\":-32700" 0 0) 1) (cut (nth 1 rc)))
+      (check "MED-1 short-line oversized block: next request answered" (has-text (nth 1 rc) "\"id\":8,\"result\":{\"capabilities\"") (cut (nth 1 rc))))))
+
+;; Round 39 review regression (MED-2) with the real lib/result.aln loaded from disk: in `(import result)` followed by
+;; `(None fallback)`, hover and definition on None reach the stdlib constructor, never a local match pattern.
+(def- med2-session ((bin str) (repo str) (tmp str)) -> bool (!io !fs !exec)
+  (let* ((uri (lsp/path-to-uri (cat tmp "/med2/user.aln")))
+         (src "(import result)\n(def unwrap-or ((opt (Option i64)) (fallback i64)) -> i64\n  (match opt\n    (None fallback)\n    ((Some v) v)))\n")
+         (_d (sh-run "mkdir -p \"$1/med2\"" (list tmp)))
+         (_f (write-file (cat tmp "/med2/user.aln") src))
+         (input (cat (req 1 "initialize" (cat "{\"capabilities\":{},\"rootUri\":" (lsp/json-quote (lsp/path-to-uri repo)) "}"))
+                     (open-doc uri src)
+                     (req 2 "textDocument/hover" (tdp uri 3 6))
+                     (req 3 "textDocument/definition" (tdp uri 3 6))
+                     (req 4 "textDocument/hover" (tdp uri 4 14))
+                     (req 5 "shutdown" "null")
+                     (note "exit" "{}")))
+         (res (sys-exec (list "/usr/bin/timeout" "-k" "5" "300" bin "--stdio") input))
+         (bs (bodies (nth 1 res))))
+    (and
+      (check "MED-2 exit status" (= (nth 0 res) 0) (cat "rc=" (str (nth 0 res)) " " (cut (nth 2 res))))
+      (check "MED-2 None hover reaches lib/result.aln" (and (has-text (answer bs 2) "*Defined in* `result`") (not (has-text (answer bs 2) "Local match pattern")))
+             (cut (answer bs 2)))
+      (check "MED-2 None definition in lib/result.aln" (has-text (answer bs 3) (cat "\"uri\":" (lsp/json-quote (lsp/path-to-uri (cat repo "/lib/result.aln")))))
+             (cut (answer bs 3)))
+      (check "MED-2 pattern variable v stays local" (has-text (answer bs 4) "Local match pattern") (cut (answer bs 4))))))
+
+;; n copies of a short valid header line.
+(def- make-pads ((n i64) (acc (list str))) -> (list str)
+  (if (<= n 0) acc (make-pads (- n 1) (cons "X-Pad: aaaaaaaaaa\r\n" acc))))
+
 ;; A list of k strings that join to n copies of s (s must be one byte; built by doubling).
 (def- repeat-str ((n i64) (s str)) -> (list str)
   (list (rep-loop n s "")))
@@ -249,6 +303,6 @@
              (tmp (sh/mktemp-dir "exp_lsp_e2e")))
         (check "build server" (and (= (nth 0 bo) 0) (> (len bin) 0)) (cut (nth 2 bo)))
         (check "temporary directory" (stringp tmp) "mktemp failed")
-        (let ((ok (and (live-session bin repo tmp) (interactive bin) (review-session bin tmp) (bigline-session bin) (cli-modes repo tmp))))
+        (let ((ok (and (live-session bin repo tmp) (interactive bin) (review-session bin tmp) (bigline-session bin) (smuggle-session bin tmp) (med2-session bin repo tmp) (cli-modes repo tmp))))
           (sh/rm-rf tmp)
           (if ok "ALL_TESTS_PASSED" "FAILED"))))))
