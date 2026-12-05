@@ -20,7 +20,7 @@
           rt-ping rt-info rt-session-arch rt-session-has-cublas rt-session-has-cublas-gemm-ex
           rt-reset-peak rt-sync rt-set-deterministic rt-epoch-push rt-epoch-pop rt-free
           rt-dist-init rt-dist-allreduce rt-dist-allgather rt-dist-reducescatter
-          rt-dist-broadcast rt-dist-all-to-all rt-dist-all-to-all-v
+          rt-dist-broadcast rt-dist-all-to-all rt-dist-all-to-all-v rt-dist-all-to-all-v-quant
           rt-dist-barrier rt-dist-destroy
           with-ml-epoch
           rt-upload-f16 rt-download-f16
@@ -38,7 +38,7 @@
           rt-epoch-keep! rt-quant-pack-w! rt-quant-pack-s! rt-qgemm!
           rt-kv-pool-alloc! rt-kv-pool-apply! rt-paged-attn!
           rt-embedding-bag rt-embedding-bag-bwd
-          rt-tbe-fwd rt-tbe-bwd-adagrad rt-tbe-quant-pack rt-tbe-quant-fwd
+          rt-tbe-fwd rt-tbe-bwd-adagrad rt-tbe-quant-pack rt-tbe-quant-fwd rt-tbe-mmap-open
           rt-jagged-to-padded rt-padded-to-jagged
           rt-argsort rt-bucketize rt-unique-consecutive
           rt-hstu-attn-fwd rt-hstu-attn-bwd)
@@ -1792,6 +1792,24 @@
                          (str w) " " (join-ints send-splits " ") " " (join-ints recv-splits " "))
                     "rt-dist-all-to-all-v"))))
 
+  ;; Runs quantized variable-split AllToAllv (bf16/f16/int8/f32), returning (ok . (cons out-h wire-bytes)).
+  (def rt-dist-all-to-all-v-quant ((sess RtSession)
+                                   (pg-id i64)
+                                   (seq-num i64)
+                                   (in-h i64)
+                                   (quant-dtype str)
+                                   (row-dim i64)
+                                   (send-splits (list i64))
+                                   (recv-splits (list i64))) -> (pair sym any) (!io !net !try)
+    (let ((w (length send-splits)))
+      (if (not (fx= w (length recv-splits)))
+        (cons 'err "rt-dist-all-to-all-v-quant: send-splits and recv-splits length mismatch")
+        (rt-rpc-pair-i64 sess
+                         (cat "DIST_ALLTOALLV_QUANT " (str pg-id) " " (str seq-num) " "
+                              (str in-h) " " quant-dtype " " (str row-dim) " " (str w) " "
+                              (join-ints send-splits " ") " " (join-ints recv-splits " "))
+                         "rt-dist-all-to-all-v-quant"))))
+
   ;; Executes an explicit ring barrier across all ranks in the process group.
   (def rt-dist-barrier ((sess RtSession)
                         (pg-id i64)
@@ -2006,4 +2024,25 @@
                      (if (null psw-opt) "none" (str psw-opt)) " "
                      (str batch) " " (str num-tables) " " (str dim) " "
                      (str bits) " " (str mode))
-                "rt-tbe-quant-fwd")))
+                "rt-tbe-quant-fwd"))
+
+  ;; Returns t iff tok contains whitespace or ASCII control bytes unsuitable for V1 wire framing.
+  (def- bad-wire-tok-loop ((tok str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) nil)
+      ((fx<= (byte tok i) 32) t)
+      ((fx= (byte tok i) 127) t)
+      (t (bad-wire-tok-loop tok (fx+ i 1) n))))
+
+  ;; Maps a regular file into an out-of-core RtSlot (f32/bf16/f16/u8) with zero heap copy.
+  (def rt-tbe-mmap-open ((sess RtSession)
+                         (path str)
+                         (dtype str)
+                         (numel i64)
+                         (writable-p bool)) -> (pair sym any) (!io !net !try)
+    (if (or (fx= (len path) 0) (bad-wire-tok-loop path 0 (len path)))
+      (cons 'err "rt-tbe-mmap-open: path must be a non-empty token without whitespace or control bytes")
+      (rt-rpc-i64 sess
+                  (cat "TBE_MMAP_OPEN " path " " dtype " " (str numel) " "
+                       (if writable-p "writable=1" "writable=0"))
+                  "rt-tbe-mmap-open"))))
