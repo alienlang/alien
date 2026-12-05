@@ -9585,10 +9585,13 @@ export function xaEmitX64ObjBundle(codeInsts: unknown, dataInsts: unknown, bssSi
   const gdefsResolved = xaObjX64ResolveGlobals(globalDefs, symM, null);
   const cp2 = xaObjX64Pass2Code(ncode, 0n, textM, dataM, bssM, extM, null, null);
   const textBytes = xaObjUnpackChunksLoop(head(cp2), null);
-  const trelocs = tail(cp2);
   const dp2 = xaObjX64Pass2Data(ndata, 0n, textM, dataM, bssM, extM, null, null);
   const dataBytes = xaObjUnpackChunksLoop(head(dp2), null);
-  const drelocs = tail(dp2);
+  const tmap = xaObjMapNumTrelocs(tail(cp2), textM, dataM, new Map(), null, null);
+  const dmap = xaObjMapNumDrelocs(tail(dp2), textM, dataM, nth(2n, tmap), nth(1n, tmap), null);
+  const trelocs = nth(0n, tmap);
+  const drelocs = nth(0n, dmap);
+  const localDefsAll = xaAppendFast(localDefs, reverse(nth(1n, dmap)));
   const libP = xaObjX64OptGet(opts, sym("lib-p"), null);
   const libPfx = xaObjX64OptGet(opts, sym("lib-pfx"), "");
   return [
@@ -9604,7 +9607,7 @@ export function xaEmitX64ObjBundle(codeInsts: unknown, dataInsts: unknown, bssSi
     bssSize,
     trelocs,
     drelocs,
-    localDefs,
+    localDefsAll,
     gdefsResolved,
     extSyms
   ];

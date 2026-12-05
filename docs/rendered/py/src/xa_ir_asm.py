@@ -6346,10 +6346,13 @@ def xa_emit_x64_obj_bundle(code_insts, data_insts, bss_size, global_defs, ext_sy
     gdefs_resolved = xa_obj_x64_resolve_globals(global_defs, sym_m, None)
     cp2 = xa_obj_x64_pass2_code(ncode, 0, text_m, data_m, bss_m, ext_m, None, None)
     text_bytes = xa_obj_unpack_chunks_loop(head(cp2), None)
-    trelocs = tail(cp2)
     dp2 = xa_obj_x64_pass2_data(ndata, 0, text_m, data_m, bss_m, ext_m, None, None)
     data_bytes = xa_obj_unpack_chunks_loop(head(dp2), None)
-    drelocs = tail(dp2)
+    tmap = xa_obj_map_num_trelocs(tail(cp2), text_m, data_m, {}, None, None)
+    dmap = xa_obj_map_num_drelocs(tail(dp2), text_m, data_m, nth(2, tmap), nth(1, tmap), None)
+    trelocs = nth(0, tmap)
+    drelocs = nth(0, dmap)
+    local_defs_all = xa_append_fast(local_defs, reverse(nth(1, dmap)))
     lib_p = xa_obj_x64_opt_get(opts, sym("lib-p"), None)
     lib_pfx = xa_obj_x64_opt_get(opts, sym("lib-pfx"), "")
     return [
@@ -6365,7 +6368,7 @@ def xa_emit_x64_obj_bundle(code_insts, data_insts, bss_size, global_defs, ext_sy
         bss_size,
         trelocs,
         drelocs,
-        local_defs,
+        local_defs_all,
         gdefs_resolved,
         ext_syms
     ]

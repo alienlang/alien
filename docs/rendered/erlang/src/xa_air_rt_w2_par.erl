@@ -1158,23 +1158,32 @@ xa_air_rt_w2p_lock_codec_routines() ->
             [
                 'let',
                 [[node, i64, [call, "rt_perm_alloc_try", 40]]],
-                ['if', ['==', node, 0], [ret]],
                 [
-                    'let',
+                    'if',
+                    ['!=', node, 0],
                     [
-                        [np, ptr, ['i64->ptr', node]],
-                        [lk, i64, ['sym-addr', "rt_dead_thr_lock"]],
-                        [hd_addr, ptr, ['i64->ptr', ['sym-addr', "rt_dead_thr_head"]]]
-                    ],
-                    [store, i64, np, 0, sbase],
-                    [store, i64, np, 8, ssz],
-                    [store, i64, np, 16, tc],
-                    [store, i64, np, 24, tid],
-                    ['call-void', "rt_spin_lock", lk],
-                    [store, i64, np, 32, [load, i64, hd_addr, 0]],
-                    [store, i64, hd_addr, 0, node],
-                    ['call-void', "rt_spin_unlock", lk]
+                        'let',
+                        [
+                            [np, ptr, ['i64->ptr', node]],
+                            [lk, i64, ['sym-addr', "rt_dead_thr_lock"]],
+                            [hd_addr, ptr, ['i64->ptr', ['sym-addr', "rt_dead_thr_head"]]]
+                        ],
+                        [store, i64, np, 0, sbase],
+                        [store, i64, np, 8, ssz],
+                        [store, i64, np, 16, tc],
+                        [store, i64, np, 24, tid],
+                        ['call-void', "rt_spin_lock", lk],
+                        [store, i64, np, 32, [load, i64, hd_addr, 0]],
+                        [store, i64, hd_addr, 0, node],
+                        ['call-void', "rt_spin_unlock", lk]
+                    ]
                 ]
+            ],
+            [
+                impl,
+                [static, [ret]],
+                [linux, [xadd, i64, ['i64->ptr', ['sym-addr', "rt_lib_thr_live"]], 0, -1], [ret]],
+                [portable, [ret]]
             ]
         ],
         [
@@ -1184,7 +1193,8 @@ xa_air_rt_w2p_lock_codec_routines() ->
             '->',
             [i64],
             [attrs, noguard],
-            ['if', ['<=', tid, 0], [ret, 0]],
+            ['if', ['==', tid, 0], [ret, 0]],
+            [impl, [static, [progn]], [linux, [ret, [call, "rt_pal_thread_tryjoin", tid]]]],
             [
                 'let',
                 [[pbuf, ptr, [alloca, 64]], [pfx, ptr, ['i64->ptr', ['val->i64', [data, "rt_d_w2p_proc_task"]]]]],
@@ -1235,6 +1245,7 @@ xa_air_rt_w2p_lock_codec_routines() ->
             '->',
             nil,
             [attrs, noguard],
+            [impl, [static, [progn]], [portable, ['call-void', "rt_lib_drain_orphans"]]],
             [
                 'let',
                 [
@@ -9042,6 +9053,14 @@ xa_air_rt_w2p_pool_routines() ->
                     while,
                     ['==', 1, 1],
                     [
+                        impl,
+                        [static, [progn]],
+                        [
+                            linux,
+                            ['if', ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_pool_stop"]], 0], 0], [break]]
+                        ]
+                    ],
+                    [
                         'let',
                         [
                             [l0_gen, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_pool_l0_gen"]], 0]],
@@ -9269,7 +9288,19 @@ xa_air_rt_w2p_pool_routines() ->
                                                             ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_pool_fut_tail"]], 0]
                                                         ]
                                                     ],
-                                                    ['sys-void', futex, ['sym-addr', "rt_pool_wake_seq"], 128, ws2, 0, 0, 0]
+                                                    [
+                                                        impl,
+                                                        [static, ['sys-void', futex, ['sym-addr', "rt_pool_wake_seq"], 128, ws2, 0, 0, 0]],
+                                                        [
+                                                            linux,
+                                                            [
+                                                                'if',
+                                                                ['==', ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_pool_stop"]], 0], 0],
+                                                                ['sys-void', futex, ['sym-addr', "rt_pool_wake_seq"], 128, ws2, 0, 0, 0]
+                                                            ]
+                                                        ],
+                                                        [portable, ['sys-void', futex, ['sym-addr', "rt_pool_wake_seq"], 128, ws2, 0, 0, 0]]
+                                                    ]
                                                 ]
                                             ]
                                         ]
@@ -9491,12 +9522,29 @@ xa_air_rt_w2p_pool_routines() ->
                                     [
                                         tid,
                                         i64,
-                                        [call, "rt_clone_thread", ['sym-addr', "rt_pool_worker_entry"], 0, ['+', blk, 2097136], tc]
+                                        [call, "rt_pal_spawn_thread", ['sym-addr', "rt_pool_worker_entry"], 0, blk, 2097152, tc, 0]
+                                    ]
+                                ],
+                                [
+                                    impl,
+                                    [static, [progn]],
+                                    [
+                                        linux,
+                                        [
+                                            'if',
+                                            ['u<=', tid, -4096],
+                                            [
+                                                'let',
+                                                [[ep, ptr, ['i64->ptr', ['+', ['sym-addr', "rt_lib_pool_thr"], [shl, i, 4]]]]],
+                                                [store, i64, ep, 0, tid],
+                                                [store, i64, ep, 8, tc]
+                                            ]
+                                        ]
                                     ]
                                 ],
                                 [
                                     'if',
-                                    ['<', tid, 0],
+                                    ['u>', tid, -4096],
                                     [
                                         'let',
                                         [[k, i64, i]],
@@ -11218,7 +11266,11 @@ xa_air_rt_w2p_actor_routines() ->
                     [
                         'if',
                         ['==', lid, 0],
-                        [progn, ['set!', lid, 1], ['tc-store', 'thread-kind', ['or', [shl, nid, 32], 1]]]
+                        [
+                            progn,
+                            ['set!', lid, ['if', ['!=', ['tc-load', 'non-main'], 0], [call, "rt_w2p_alloc_local_id"], 1]],
+                            ['tc-store', 'thread-kind', ['or', [shl, nid, 32], lid]]
+                        ]
                     ],
                     [
                         'let',
@@ -11898,6 +11950,7 @@ xa_air_rt_w2p_actor_routines() ->
                 'let',
                 [[tc, i64, ['tc-load', base]]],
                 [store, i64, ['i64->ptr', ['+', tc, 264]], 0, act],
+                [impl, [static, [progn]], [linux, ['call-void', "rt_lib_thr_key_set", tc]]],
                 [
                     'let*',
                     [
@@ -11956,12 +12009,21 @@ xa_air_rt_w2p_actor_routines() ->
                 ]
             ],
             [
+                impl,
+                [static, [progn]],
+                [
+                    linux,
+                    ['call-void', "rt_ffi_cleanup_unwind", 0],
+                    ['call-void', "rt_lib_thr_key_clear", ['tc-load', base]]
+                ]
+            ],
+            [
                 'let',
                 [
                     [sb, i64, [load, i64, ['i64->ptr', act], 64]],
                     [ssz, i64, [load, i64, ['i64->ptr', act], 72]],
                     [tc, i64, ['tc-load', base]],
-                    [tid, i64, [sys, gettid]]
+                    [tid, i64, [call, "rt_pal_thread_handle"]]
                 ],
                 ['call-void', "rt_w2p_dead_push", sb, ssz, tc, tid]
             ]
@@ -12002,6 +12064,7 @@ xa_air_rt_w2p_actor_routines() ->
                     [progn, ['call-void', "rt_err_expects", [data, "rt_d_w2p_spawn_list"], cur], [ret, [nil]]]
                 ]
             ],
+            [impl, [static, [progn]], [linux, ['call-void', "rt_lib_stop_check"]]],
             ['call-void', "rt_w2p_reap_dead_threads"],
             ['call-void', "rt_w2p_enter_multicore"],
             [call, "rt_b_string_to_symbol", [data, "rt_d_w2p_sym_ok"]],
@@ -12139,12 +12202,12 @@ xa_air_rt_w2p_actor_routines() ->
                                         [
                                             tid,
                                             i64,
-                                            [call, "rt_clone_thread", ['sym-addr', "rt_w2p_actor_child_entry"], act, ['+', stk, 2097136], tc]
+                                            [call, "rt_pal_spawn_thread", ['sym-addr', "rt_w2p_actor_child_entry"], act, stk, 2097152, tc, 1]
                                         ]
                                     ],
                                     [
                                         'if',
-                                        ['<', tid, 0],
+                                        ['u>', tid, -4096],
                                         [
                                             progn,
                                             ['call-void', "rt_w2p_actor_unlink", act],
@@ -12475,6 +12538,18 @@ xa_air_rt_w2p_actor_routines() ->
                                                 'let',
                                                 [[s1, i64, ['+', [xadd, i64, ap, 32, 1], 1]]],
                                                 ['if', ['!=', ['load-acq', i64, ap, 16], 0], [progn, [xadd, i64, ap, 32, -1], [continue]]],
+                                                [
+                                                    impl,
+                                                    [static, [progn]],
+                                                    [
+                                                        linux,
+                                                        [
+                                                            'if',
+                                                            ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_lib_stopping"]], 0], 0],
+                                                            [progn, [xadd, i64, ap, 32, -1], ['call-void', "rt_lib_stop_check"], [ret, [nil], 0]]
+                                                        ]
+                                                    ]
+                                                ],
                                                 [
                                                     'if',
                                                     ['>', dl_ns, 0],
@@ -13289,10 +13364,28 @@ xa_air_rt_w2p_tcp_routines() ->
             [attrs, noguard],
             [
                 'let',
-                [[off, i64, 0]],
+                [[off, i64, 0], [pfd, ptr, [alloca, 8]], [ts, ptr, [alloca, 16]]],
                 [
                     while,
                     ['<', off, n],
+                    [
+                        impl,
+                        [static, [progn]],
+                        [
+                            linux,
+                            ['if', ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_lib_stopping"]], 0], 0], [ret, 0]],
+                            [store, i32, pfd, 0, [trunc, i32, fd]],
+                            [store, i16, pfd, 4, [trunc, i16, 1]],
+                            [store, i16, pfd, 6, [trunc, i16, 0]],
+                            [store, i64, ts, 0, 0],
+                            [store, i64, ts, 8, 100000000],
+                            [
+                                'let',
+                                [[prc, i64, [sys, ppoll, ['ptr->i64', pfd], 1, ['ptr->i64', ts], 0, 8]]],
+                                ['if', ['or', ['==', prc, 0], ['==', prc, -4]], [continue]]
+                            ]
+                        ]
+                    ],
                     [
                         'let',
                         [[rc, i64, [sys, read, fd, ['+', buf, off], ['-', n, off]]]],
@@ -14206,9 +14299,9 @@ xa_air_rt_w2p_tcp_routines() ->
                         [tc, i64, ['tc-load', base]],
                         [sb, i64, [load, i64, ['i64->ptr', tc], 584]],
                         [ssz, i64, [load, i64, ['i64->ptr', tc], 592]],
-                        [tid, i64, [sys, gettid]]
+                        [tid, i64, [call, "rt_pal_thread_handle"]]
                     ],
-                    ['if', ['and', ['!=', sb, 0], ['>', tid, 0]], ['call-void', "rt_w2p_dead_push", sb, ssz, tc, tid]]
+                    ['call-void', "rt_w2p_dead_push", sb, ssz, tc, tid]
                 ]
             ]
         ],
@@ -14276,12 +14369,12 @@ xa_air_rt_w2p_tcp_routines() ->
                                         [
                                             tid,
                                             i64,
-                                            [call, "rt_clone_thread", ['sym-addr', "rt_w2p_tcp_conn_loop"], cfd, ['+', stk, 2097136], tc]
+                                            [call, "rt_pal_spawn_thread", ['sym-addr', "rt_w2p_tcp_conn_loop"], cfd, stk, 2097152, tc, 1]
                                         ]
                                     ],
                                     [
                                         'if',
-                                        ['<', tid, 0],
+                                        ['u>', tid, -4096],
                                         [
                                             progn,
                                             ['sys-void', munmap, tc, 131072],
@@ -14293,6 +14386,18 @@ xa_air_rt_w2p_tcp_routines() ->
                                 ]
                             ]
                         ]
+                    ]
+                ],
+                [
+                    'let',
+                    [[tc, i64, ['tc-load', base]]],
+                    [
+                        'call-void',
+                        "rt_w2p_dead_push",
+                        [load, i64, ['i64->ptr', tc], 584],
+                        [load, i64, ['i64->ptr', tc], 592],
+                        tc,
+                        [call, "rt_pal_thread_handle"]
                     ]
                 ]
             ]
@@ -14419,18 +14524,20 @@ xa_air_rt_w2p_tcp_routines() ->
                                                 [ret, [nil]]
                                             ]
                                         ],
+                                        [store, i64, ['i64->ptr', tc], 584, stk],
+                                        [store, i64, ['i64->ptr', tc], 592, 2097152],
                                         [
                                             'let',
                                             [
                                                 [
                                                     tid,
                                                     i64,
-                                                    [call, "rt_clone_thread", ['sym-addr', "rt_w2p_tcp_accept_loop"], fd, ['+', stk, 2097136], tc]
+                                                    [call, "rt_pal_spawn_thread", ['sym-addr', "rt_w2p_tcp_accept_loop"], fd, stk, 2097152, tc, 1]
                                                 ]
                                             ],
                                             [
                                                 'if',
-                                                ['<', tid, 0],
+                                                ['u>', tid, -4096],
                                                 [
                                                     progn,
                                                     ['sys-void', munmap, tc, 131072],

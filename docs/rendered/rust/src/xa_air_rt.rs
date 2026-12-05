@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 303 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 306 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -15694,8 +15694,43 @@ pub fn xa_air_rt_raw_filter_forms(forms: Val, visited: Val, acc: Val) -> Val {
     }
 }
 
+/// Reports whether target lowers runtime impl arms through the static zero-libc chain (legacy static ELF builds).
+pub fn xa_air_rt_static_target_p(target: Val) -> Val {
+    (!(xa_air_rt_in_list_p("static", xa_air_rt_target_chain(target))).is_none())
+}
+
+/// Maps every label declared by a PAL data form list to t.
+pub fn xa_air_rt_pal_data_label_set(ds: Val, m: Val) -> Val {
+    if ds.is_none() {
+        m
+    } else {
+        xa_air_rt_pal_data_label_set(tail(ds), xa_sb_put(nth(1, head(ds)), true, m))
+    }
+}
+
+/// Drops the PAL-only data forms (labels in pal-m: --lib lifecycle and library-thread state, FFI and library error
+/// strings, the Darwin futex table) from a raw runtime form list. Static zero-libc builds reach no routine that
+/// references them, so they never enter a static binary.
+pub fn xa_air_rt_drop_pal_data(forms: Val, pal_m: Val, acc: Val) -> Val {
+    if forms.is_none() {
+        reverse(acc)
+    } else {
+        let f = head(forms);
+        xa_air_rt_drop_pal_data(tail(forms), pal_m, if (pairp(f) &&
+                (xa_air_rt_kw_str(head(f)) == "data") &&
+                pairp(tail(f)) &&
+                stringp(nth(1, f)) &&
+                al_truthy(xa_sb_has_p(nth(1, f), pal_m))) {
+            acc
+        } else {
+            cons(f, acc)
+        })
+    }
+}
+
 /// Pre-shakes raw merged runtime routines WITHOUT lowering them, returning (data kept-rforms sigs full-lbl-map)
-/// so callers can lower the kept routines lazily (e.g. inside parallel codegen workers).
+/// so callers can lower the kept routines lazily (e.g. inside parallel codegen workers). Static targets also drop
+/// the PAL-only data forms.
 pub fn xa_air_rt_shaken_raw_from_refs(target: Val, u_refs: Val, extra_roots: Val) -> Val {
     let forms = xa_air_rt_full_merged_forms();
     let maps = xa_air_rt_raw_build_maps_and_lbls(forms, HashMap::new(), HashMap::new(), xa_air_rt_default_sigs(), None, HashMap::new());
@@ -15737,7 +15772,12 @@ pub fn xa_air_rt_shaken_raw_from_refs(target: Val, u_refs: Val, extra_roots: Val
     let wl0 = xa_rev_prepend(err_roots, xa_rev_prepend(core_roots, xa_rev_prepend(extra_roots, u_refs)));
     let bclo_tbl = xa_air_rt_bclo_table();
     let visited = xa_air_rt_raw_worklist(wl0, HashMap::new(), alias_m, body_m, target, bclo_tbl);
-    let kept_forms = xa_air_rt_raw_filter_forms(forms, visited, None);
+    let kept_forms0 = xa_air_rt_raw_filter_forms(forms, visited, None);
+    let kept_forms = if al_truthy(xa_air_rt_static_target_p(target)) {
+        xa_air_rt_drop_pal_data(kept_forms0, xa_air_rt_pal_data_label_set(xa_air_rt_pal_data(), HashMap::new()), None)
+    } else {
+        kept_forms0
+    };
     let dr = xa_air_rt_split_mod_items(kept_forms, None, None);
     vec![head(dr), tail(dr), sigs, lbl_map]
 }

@@ -7291,7 +7291,9 @@
      (let ((r1 (xa-air-l-emit1 "fd" "f64" "l.cvt.f64.f32" (list (list 'var raw-v)) st)))
        (xa-air-l-emit1 "rv" "val" "call.rt" (list (list 'imm-sym "rt_ffi_box_f64") (list 'var (car r1))) (cdr r1))))
     ((equal rty "bool")
-     (xa-air-l-emit1 "rv" "val" "call.rt" (list (list 'imm-sym "rt_ffi_bool_to_val") (list 'var raw-v)) st))
+     ;; C ABI bool lives in the low 8 bits (al / w0); the upper register bits are unspecified.
+     (let ((r1 (xa-air-l-emit1 "b8" "i64" "l.and" (list (list 'var raw-v) (list 'imm-i 255)) st)))
+       (xa-air-l-emit1 "rv" "val" "call.rt" (list (list 'imm-sym "rt_ffi_bool_to_val") (list 'var (car r1))) (cdr r1))))
     (t (xa-air-l-emit-nil st))))
 
 ;; Test whether any signature entry in `fn-sigs` represents an `(extern-c ...)` declaration.

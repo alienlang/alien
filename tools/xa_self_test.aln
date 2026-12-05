@@ -13761,6 +13761,17 @@
     (xat-p19-drop-jit (cdr names)
       (if (and (fx>= (len (car names)) 6) (equal (sub (car names) 0 6) "xa-jit")) acc (cons (car names) acc)))))
 
+;; Drop the `!ffi` foreign-memory builtins (every `ffi-*` name except the pure `ffi-null-ptr` / `ffi-ptr-null?`): the
+;; ffi capability exists only in relocatable --out-obj builds, never in static ELF, --jit-aln or sandbox code.
+(def xat-p19-drop-ffi (names acc)
+  (if (null names)
+    (reverse acc)
+    (let ((nm (car names)))
+      (xat-p19-drop-ffi (cdr names)
+        (if (and (fx>= (len nm) 4) (equal (sub nm 0 4) "ffi-") (not (equal nm "ffi-null-ptr")) (not (equal nm "ffi-ptr-null?")))
+          acc
+          (cons nm acc))))))
+
 ;; Verify every compiler builtin and embedded stdlib function is resolvable in AOT, `--jit-aln`, and the Tier-1 sandbox.
 (def xat-p19-builtin-parity (cfg cli-bin comp td) (!fs !exec)
   (let* ((dir (get cfg "dir"))
@@ -13768,7 +13779,7 @@
          (emb (read-file (xat-path-join dir "xa_stdlib_embed.aln")))
          (a (string-find anal "(def xa-builtin-info-a" 0))
          (z (string-find anal "(def xa-builtin-arity-range" 0))
-         (names (append (xat-p19-collect-names anal a z nil) (xat-p19-collect-std emb 0 nil)))
+         (names (xat-p19-drop-ffi (append (xat-p19-collect-names anal a z nil) (xat-p19-collect-std emb 0 nil)) nil))
          (n (len names))
          ;; the Tier-1 sandbox can never be granted the jit capability, so xa-jit-* is checked on AOT / --jit-aln only
          (sbnames (xat-p19-drop-jit names nil))

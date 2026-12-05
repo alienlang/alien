@@ -4678,13 +4678,17 @@
          (gdefs-resolved (xa-obj-x64-resolve-globals global-defs sym-m nil))
          (cp2 (xa-obj-x64-pass2-code ncode 0 text-m data-m bss-m ext-m nil nil))
          (text-bytes (xa-obj-unpack-chunks-loop (car cp2) nil))
-         (trelocs (cdr cp2))
          (dp2 (xa-obj-x64-pass2-data ndata 0 text-m data-m bss-m ext-m nil nil))
          (data-bytes (xa-obj-unpack-chunks-loop (car dp2) nil))
-         (drelocs (cdr dp2))
+         ;; Numeric AIR block labels (catch-return handlers) referenced by relocations get local `.Lxa_blk_<n>` defs.
+         (tmap (xa-obj-map-num-trelocs (cdr cp2) text-m data-m (map) nil nil))
+         (dmap (xa-obj-map-num-drelocs (cdr dp2) text-m data-m (nth 2 tmap) (nth 1 tmap) nil))
+         (trelocs (nth 0 tmap))
+         (drelocs (nth 0 dmap))
+         (local-defs-all (xa-append-fast local-defs (reverse (nth 1 dmap))))
          (lib-p (xa-obj-x64-opt-get opts 'lib-p nil))
          (lib-pfx (xa-obj-x64-opt-get opts 'lib-pfx "")))
     (list "x86-64" "linux" "elf64" lib-p lib-pfx 0 0
           text-bytes data-bytes bss-size
-          trelocs drelocs local-defs gdefs-resolved ext-syms)))
+          trelocs drelocs local-defs-all gdefs-resolved ext-syms)))
 

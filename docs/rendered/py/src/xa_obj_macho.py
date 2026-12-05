@@ -711,13 +711,10 @@ def xa_obj_macho_emit(bundle):
                     )(xa_macho_push_byte_list(text_bs, __th_2))
             )(xa_macho_push_zeros(8, __th_1))
     )(a5)
-    a7 = (
-        lambda __th_1:
-            (
-                lambda __th_2:
-                    (lambda __th_3: xa_macho_push_nlists(nlists, __th_3))(xa_macho_push_relocs(drel_enc, __th_2))
-            )(xa_macho_push_relocs(trel_enc, __th_1))
-    )(a6)
-    out_rev = xa_append_fast(str_bytes_rev, a7)
-    return reverse(out_rev)
+    __th_1 = a6
+    __th_2 = xa_macho_push_relocs(trel_enc, __th_1)
+    __th_3 = xa_macho_push_relocs(drel_enc, __th_2)
+    __th_4 = xa_macho_push_nlists(nlists, __th_3)
+    __th_5 = xa_append_fast(str_bytes_rev, __th_4)
+    return reverse(__th_5)
 

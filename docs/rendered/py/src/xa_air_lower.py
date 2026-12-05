@@ -8790,7 +8790,8 @@ def xa_air_l_ext_unmarshal_ret(rty, raw_v, st):
         r1 = xa_air_l_emit1("fd", "f64", "l.cvt.f64.f32", [[sym("var"), raw_v]], st)
         return xa_air_l_emit1("rv", "val", "call.rt", [[sym("imm-sym"), "rt_ffi_box_f64"], [sym("var"), head(r1)]], tail(r1))
     elif al_equal(rty, "bool"):
-        return xa_air_l_emit1("rv", "val", "call.rt", [[sym("imm-sym"), "rt_ffi_bool_to_val"], [sym("var"), raw_v]], st)
+        r1 = xa_air_l_emit1("b8", "i64", "l.and", [[sym("var"), raw_v], [sym("imm-i"), 255]], st)
+        return xa_air_l_emit1("rv", "val", "call.rt", [[sym("imm-sym"), "rt_ffi_bool_to_val"], [sym("var"), head(r1)]], tail(r1))
     else:
         return xa_air_l_emit_nil(st)
 

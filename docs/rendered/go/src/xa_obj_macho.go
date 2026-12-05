@@ -868,13 +868,11 @@ func xaObjMachoEmit(bundle any) any {
 		__th_5 := xaMachoPushPatchedBytes(dataBs, 0, dataPm, __th_4)
 		return xaMachoPushZeros(relPad, __th_5)
 	}()
-	a7 := func() any {
-		__th_1 := a6
-		__th_2 := xaMachoPushRelocs(trelEnc, __th_1)
-		__th_3 := xaMachoPushRelocs(drelEnc, __th_2)
-		return xaMachoPushNlists(nlists, __th_3)
-	}()
-	outRev := xaAppendFast(strBytesRev, a7)
-	return reverse(outRev)
+	__th_1 := a6
+	__th_2 := xaMachoPushRelocs(trelEnc, __th_1)
+	__th_3 := xaMachoPushRelocs(drelEnc, __th_2)
+	__th_4 := xaMachoPushNlists(nlists, __th_3)
+	__th_5 := xaAppendFast(strBytesRev, __th_4)
+	return reverse(__th_5)
 }
 

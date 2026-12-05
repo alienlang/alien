@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 55 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 60 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -399,6 +399,156 @@ pub fn xa_ffi_sigs_equal_p(p1: Val, r1: Val, p2: Val, r2: Val) -> Val {
     (if (r1 == r2) { xa_ffi_param_types_eq_p(p1, p2) } else { None })
 }
 
+/// Return the internal runtime namespace prefix ("rt_", "xa_" or "acr_") that C symbol s starts with, or nil:
+/// the compiled object defines its runtime routines, trampolines and globals under these prefixes.
+pub fn xa_ffi_internal_prefix(s: Val) -> Val {
+    if ((s.len() >= 3) &&
+        ((&s[0..3] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "rt_")) {
+        "rt_"
+    } else if ((s.len() >= 3) &&
+        ((&s[0..3] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa_")) {
+        "xa_"
+    } else if ((s.len() >= 4) &&
+        ((&s[0..4] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "acr_")) {
+        "acr_"
+    } else {
+        None
+    }
+}
+
+/// Test whether s is a core libc/libm/loader symbol that a library export must never interpose process-wide.
+pub fn xa_ffi_libc_reserved_p(s: Val) -> Val {
+    xa_ffi_str_in_p(s, vec![
+        "malloc",
+        "free",
+        "calloc",
+        "realloc",
+        "reallocarray",
+        "posix_memalign",
+        "aligned_alloc",
+        "memalign",
+        "valloc",
+        "pvalloc",
+        "malloc_usable_size",
+        "memcpy",
+        "memmove",
+        "memset",
+        "memcmp",
+        "memchr",
+        "strlen",
+        "strnlen",
+        "strcmp",
+        "strncmp",
+        "strcpy",
+        "strncpy",
+        "strcat",
+        "strdup",
+        "strndup",
+        "strchr",
+        "strrchr",
+        "strstr",
+        "abort",
+        "exit",
+        "_exit",
+        "_Exit",
+        "atexit",
+        "at_quick_exit",
+        "quick_exit",
+        "errno",
+        "environ",
+        "getauxval",
+        "dlopen",
+        "dlsym",
+        "dlclose",
+        "dlerror",
+        "dladdr",
+        "signal",
+        "sigaction",
+        "sigprocmask",
+        "raise",
+        "fork",
+        "vfork",
+        "execve",
+        "execvp",
+        "system",
+        "getpid",
+        "gettid",
+        "syscall",
+        "setjmp",
+        "longjmp",
+        "sigsetjmp",
+        "siglongjmp",
+        "printf",
+        "fprintf",
+        "sprintf",
+        "snprintf",
+        "puts",
+        "fputs",
+        "fwrite",
+        "fread",
+        "fflush",
+        "fopen",
+        "fclose",
+        "stdin",
+        "stdout",
+        "stderr",
+        "_init",
+        "_fini"
+    ])
+}
+
+/// Explain why an export-c C symbol is reserved (internal runtime namespace, C-reserved identifier, the pthread or
+/// runtime-import namespace, or a core libc name whose global definition would interpose the host process), or nil.
+pub fn xa_ffi_export_reserved_why(s: Val, pal_imports: Val) -> Val {
+    let ip = xa_ffi_internal_prefix(s);
+    if (!ip.is_none()) {
+        concat("the internal runtime namespace ", ip)
+    } else if ((s.len() >= 2) &&
+        ((&s[0..2] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__")) {
+        "a reserved C identifier (leading __)"
+    } else if ((s.len() >= 2) && (al_at(s, 0) == 95) && (al_at(s, 1) >= 65) && (al_at(s, 1) <= 90)) {
+        "a reserved C identifier (leading _ and an uppercase letter)"
+    } else if ((s.len() >= 8) &&
+        ((&s[0..8] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "pthread_")) {
+        "the pthread namespace the runtime imports"
+    } else if al_truthy(xa_ffi_str_in_p(s, pal_imports)) {
+        "a libc/libSystem symbol the Alien runtime imports"
+    } else if al_truthy(xa_ffi_libc_reserved_p(s)) {
+        "a core libc/loader symbol (a global definition would interpose it)"
+    } else {
+        None
+    }
+}
+
+/// Return the first reserved-name explanation (`<symbol> is reserved: <why>`) among the generated lifecycle symbol
+/// names, or nil.
+pub fn xa_ffi_lifecycle_reserved_loop(names: Val) -> Val {
+    if names.is_none() {
+        None
+    } else {
+        let why = xa_ffi_export_reserved_why(head(names), None);
+        if why.is_none() {
+            xa_ffi_lifecycle_reserved_loop(tail(names))
+        } else {
+            concat(head(names), concat(" is reserved: ", why))
+        }
+    }
+}
+
+/// Explain why `--lib-prefix` pfx is reserved, or nil: a leading underscore is reserved for C file-scope identifiers
+/// (and turns into a double underscore in Apple Mach-O names), and every generated lifecycle symbol (pfx +
+/// alien_lib_init, ...) must pass the export-c reserved-name rules (runtime rt_/xa_/acr_ namespaces, __, _[A-Z],
+/// pthread_).
+pub fn xa_ffi_lib_prefix_reserved_why(pfx: Val) -> Val {
+    if ((!stringp(pfx)) || (pfx.len() == 0)) {
+        None
+    } else if (al_at(pfx, 0) == 95) {
+        "a leading underscore is reserved for C file-scope identifiers"
+    } else {
+        xa_ffi_lifecycle_reserved_loop(xa_ffi_lifecycle_names(pfx))
+    }
+}
+
 /// Seed a symbol collision map with a list of normalized reserved/lifecycle symbol names.
 pub fn xa_ffi_seed_sym_map(names: Val, sym_pfx: Val, tag: Val, tbl: Val) -> Val {
     if names.is_none() {
@@ -414,8 +564,10 @@ pub fn xa_ffi_seed_sym_map(names: Val, sym_pfx: Val, tag: Val, tbl: Val) -> Val 
     }
 }
 
-/// Validate all `(extern-c ...)` declarations for ABI limits and linker symbol collisions.
-pub fn xa_ffi_validate_externs_loop(exts: Val, isa: Val, sym_pfx: Val, tbl: Val) -> Val {
+/// Validate all `(extern-c ...)` declarations for ABI limits, internal runtime namespaces (an rt_/xa_/acr_ import
+/// would bind to the object's own routine with the C ABI), duplicate or function-shadowing Alien bindings, and linker
+/// symbol collisions.
+pub fn xa_ffi_validate_externs_loop(exts: Val, isa: Val, sym_pfx: Val, funs: Val, tbl: Val) -> Val {
     if exts.is_none() {
         tbl
     } else {
@@ -425,13 +577,23 @@ pub fn xa_ffi_validate_externs_loop(exts: Val, isa: Val, sym_pfx: Val, tbl: Val)
         let ps = xa_ffi_ext_params(d);
         let rty = xa_ffi_ext_ret(d);
         let nsym = xa_ffi_norm_sym(sym_pfx, csym);
+        let akey = concat(" ?extern-c-binding:", string_downcase(anm));
+        let ahit = xa_sb_get_val(akey, tbl);
+        let ip = xa_ffi_internal_prefix(csym);
         let _rok = xa_ffi_check_abi_regs(ps, isa, concat("extern-c ", anm));
         let hit = xa_sb_get_val(nsym, tbl);
-        if hit.is_none() {
-            xa_ffi_validate_externs_loop(tail(exts), isa, sym_pfx, xa_sb_put(nsym, vec![sym("extern-c"), ps, rty, anm], tbl))
+        if (!ip.is_none()) {
+            panic!("{}", concat("FFI error: extern-c symbol ", concat(csym, concat(" uses the internal runtime namespace ", ip))));
+        } else if ((!ahit.is_none()) &&
+            (!((head(ahit) == csym) && al_truthy(xa_ffi_sigs_equal_p(ps, rty, nth(1, ahit), nth(2, ahit)))))) {
+            panic!("{}", concat("FFI error: duplicate extern-c binding ", concat(anm, " with a different C symbol or signature")));
+        } else if ((!funs.is_none()) && (!(xa_sb_get_val(string_downcase(anm), funs)).is_none())) {
+            panic!("{}", concat("FFI error: extern-c binding ", concat(anm, " collides with a defined function")));
+        } else if hit.is_none() {
+            xa_ffi_validate_externs_loop(tail(exts), isa, sym_pfx, funs, xa_sb_put(akey, vec![csym, ps, rty], xa_sb_put(nsym, vec![sym("extern-c"), ps, rty, anm], tbl)))
         } else if al_eq(head(hit), sym("extern-c")) {
             if al_truthy(xa_ffi_sigs_equal_p(ps, rty, nth(1, hit), nth(2, hit))) {
-                xa_ffi_validate_externs_loop(tail(exts), isa, sym_pfx, tbl)
+                xa_ffi_validate_externs_loop(tail(exts), isa, sym_pfx, funs, xa_sb_put(akey, vec![csym, ps, rty], tbl))
             } else {
                 panic!("{}", concat("FFI error: conflicting extern-c signatures for C symbol ", csym));
             }
@@ -457,8 +619,9 @@ pub fn xa_ffi_check_exp_params_loop(ffi_ps: Val, norm_ps: Val, raw_ps: Val, idx:
     }
 }
 
-/// Validate all `(export-c ...)` declarations against target functions, ABI limits, and linker symbol uniqueness.
-pub fn xa_ffi_validate_exports_loop(exps: Val, mod_: Val, isa: Val, sym_pfx: Val, funs: Val, ftypes: Val, stypes: Val, utbl: Val, tbl: Val) -> Val {
+/// Validate all `(export-c ...)` declarations against target functions, ABI limits, reserved names (internal runtime
+/// namespaces, C-reserved identifiers, pthread/runtime imports and core libc symbols), and linker symbol uniqueness.
+pub fn xa_ffi_validate_exports_loop(exps: Val, mod_: Val, isa: Val, sym_pfx: Val, funs: Val, ftypes: Val, stypes: Val, utbl: Val, pal_imports: Val, tbl: Val) -> Val {
     if exps.is_none() {
         tbl
     } else {
@@ -468,6 +631,12 @@ pub fn xa_ffi_validate_exports_loop(exps: Val, mod_: Val, isa: Val, sym_pfx: Val
         let ps = xa_ffi_exp_params(d);
         let rty = xa_ffi_exp_ret(d);
         let nsym = xa_ffi_norm_sym(sym_pfx, csym);
+        let why = xa_ffi_export_reserved_why(csym, pal_imports);
+        let _why = if why.is_none() {
+            true
+        } else {
+            panic!("{}", concat("FFI error: export-c symbol ", concat(csym, concat(" is reserved: ", why))))
+        };
         let _rok = xa_ffi_check_abi_regs(ps, isa, concat("export-c ", csym));
         let hit = xa_sb_get_val(nsym, tbl);
         if (!hit.is_none()) {
@@ -499,14 +668,15 @@ pub fn xa_ffi_validate_exports_loop(exps: Val, mod_: Val, isa: Val, sym_pfx: Val
                 if (xa_ffi_alien_type_compat_p(rty, norm_ret, raw_ret, true)).is_none() {
                     panic!("{}", concat("FFI error in export-c ", concat(csym, concat(": return type of ", concat(afn, concat(" is incompatible with FFI type ", rty))))));
                 } else {
-                    xa_ffi_validate_exports_loop(tail(exps), mod_, isa, sym_pfx, funs, ftypes, stypes, utbl, xa_sb_put(nsym, vec![sym("export-c"), ps, rty, afn], tbl))
+                    xa_ffi_validate_exports_loop(tail(exps), mod_, isa, sym_pfx, funs, ftypes, stypes, utbl, pal_imports, xa_sb_put(nsym, vec![sym("export-c"), ps, rty, afn], tbl))
                 }
             }
         }
     }
 }
 
-/// Convert a bitmask of target-denied capabilities into a list of capability name strings.
+/// Reject any function whose declared capabilities intersect deny-mask (the target's denied set, plus ffi on builds
+/// that are not --out-obj); sound because functions are pure by default (declared caps cover every inferred use).
 pub fn xa_ffi_check_denied_caps_loop(names: Val, fncaps: Val, deny_mask: Val) -> Val {
     if names.is_none() {
         true
@@ -529,7 +699,6 @@ pub fn xa_ffi_validate_mod(mod_: Val) -> Val {
     let td = xa_cmod_target_desc(mod_);
     let isa = xa_tgt_isa(td);
     let sym_pfx = xa_tgt_sym_pfx(td);
-    let deny_mask = xa_tgt_caps_deny(td);
     let out_obj_p = xa_cmod_out_obj_p(mod_);
     let lib_p = xa_cmod_lib_mode_p(mod_);
     let lib_pfx = xa_cmod_lib_prefix(mod_);
@@ -538,17 +707,22 @@ pub fn xa_ffi_validate_mod(mod_: Val) -> Val {
     let exps = (if pairp(ffi) { tail(ffi) } else { None });
     if xa_ffi_lib_prefix_valid_p(lib_pfx).is_none() {
         panic!("{}", concat("FFI error: invalid --lib-prefix identifier: ", lib_pfx.to_string()));
+    } else if (al_truthy(lib_p) && (!xa_ffi_lib_prefix_reserved_why(lib_pfx).is_none())) {
+        panic!("{}", concat("FFI error: --lib-prefix ", concat(lib_pfx, concat(" is reserved: ", xa_ffi_lib_prefix_reserved_why(lib_pfx)))));
     } else if (al_truthy(lib_p) && (!al_truthy(out_obj_p))) {
         panic!("{}", "Target error: --lib requires --out-obj <path.o>");
     } else if (al_truthy(lib_p) && (!xa_cmod_xcmglobord(mod_).is_none())) {
         panic!("{}", "FFI error: --lib mode forbids mutable defvar globals");
     } else if ((!al_truthy(out_obj_p)) && (!exts.is_none())) {
         panic!("{}", "FFI error: extern-c requires --out-obj <path.o> (not supported in static --out-elf mode)");
+    } else if ((!al_truthy(lib_p)) && (!exps.is_none())) {
+        panic!("{}", "FFI error: export-c requires --lib (C-callable exports run on the library lifecycle; use --out-obj <path.o> --lib)");
     } else {
-        let _dok = if (deny_mask == 0) {
+        let eff_deny = xa_caps_eff_deny_mask(mod_);
+        let _dok = if (eff_deny == 0) {
             true
         } else {
-            xa_ffi_check_denied_caps_loop(xa_cmod_xcmfunord(mod_), xa_cmod_fncaps(mod_), deny_mask)
+            xa_ffi_check_denied_caps_loop(xa_cmod_xcmfunord(mod_), xa_cmod_fncaps(mod_), eff_deny)
         };
         let has_ffi = (if (!exts.is_none()) { true } else { (if (!exps.is_none()) { true } else { lib_p }) });
         if has_ffi.is_none() {
@@ -556,11 +730,12 @@ pub fn xa_ffi_validate_mod(mod_: Val) -> Val {
         } else {
             let t0 = xa_ffi_seed_sym_map(vec!["main", "_start"], sym_pfx, sym("reserved"), HashMap::new());
             let t1 = xa_ffi_seed_sym_map(xa_ffi_lifecycle_names(lib_pfx), sym_pfx, sym("lifecycle"), t0);
-            let t2 = xa_ffi_validate_externs_loop(exts, isa, sym_pfx, t1);
+            let t2 = xa_ffi_validate_externs_loop(exts, isa, sym_pfx, xa_cmod_xcmfuns(mod_), t1);
             let tt = xa_cmod_typtbl(mod_);
             let ftypes = (if tt.is_none() { None } else { head(tt) });
             let stypes = (if tt.is_none() { None } else { head(tail(tt)) });
-            let _t3 = xa_ffi_validate_exports_loop(exps, mod_, isa, sym_pfx, xa_cmod_xcmfuns(mod_), ftypes, stypes, xa_cmod_utbl(mod_), t2);
+            let pal_imports = (if exps.is_none() { None } else { xa_air_rt_pal_import_names() });
+            let _t3 = xa_ffi_validate_exports_loop(exps, mod_, isa, sym_pfx, xa_cmod_xcmfuns(mod_), ftypes, stypes, xa_cmod_utbl(mod_), pal_imports, t2);
             mod_
         }
     }

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 55 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 60 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -458,6 +458,159 @@ export function xaFfiSigsEqualP(p1: unknown, r1: unknown, p2: unknown, r2: unkno
   return (al_equal(r1, r2) ? xaFfiParamTypesEqP(p1, p2) : null);
 }
 
+/**
+ * Return the internal runtime namespace prefix ("rt_", "xa_" or "acr_") that C symbol s starts with, or nil:
+ * the compiled object defines its runtime routines, trampolines and globals under these prefixes.
+ */
+export function xaFfiInternalPrefix(s: unknown): unknown {
+  if (((al_len(s) >= 3n) && al_equal(al_sub(s, 0n, 3n), "rt_"))) {
+    return "rt_";
+  } else if (((al_len(s) >= 3n) && al_equal(al_sub(s, 0n, 3n), "xa_"))) {
+    return "xa_";
+  } else if (((al_len(s) >= 4n) && al_equal(al_sub(s, 0n, 4n), "acr_"))) {
+    return "acr_";
+  } else {
+    return null;
+  }
+}
+
+/** Test whether s is a core libc/libm/loader symbol that a library export must never interpose process-wide. */
+export function xaFfiLibcReservedP(s: unknown): unknown {
+  return xaFfiStrInP(s, [
+    "malloc",
+    "free",
+    "calloc",
+    "realloc",
+    "reallocarray",
+    "posix_memalign",
+    "aligned_alloc",
+    "memalign",
+    "valloc",
+    "pvalloc",
+    "malloc_usable_size",
+    "memcpy",
+    "memmove",
+    "memset",
+    "memcmp",
+    "memchr",
+    "strlen",
+    "strnlen",
+    "strcmp",
+    "strncmp",
+    "strcpy",
+    "strncpy",
+    "strcat",
+    "strdup",
+    "strndup",
+    "strchr",
+    "strrchr",
+    "strstr",
+    "abort",
+    "exit",
+    "_exit",
+    "_Exit",
+    "atexit",
+    "at_quick_exit",
+    "quick_exit",
+    "errno",
+    "environ",
+    "getauxval",
+    "dlopen",
+    "dlsym",
+    "dlclose",
+    "dlerror",
+    "dladdr",
+    "signal",
+    "sigaction",
+    "sigprocmask",
+    "raise",
+    "fork",
+    "vfork",
+    "execve",
+    "execvp",
+    "system",
+    "getpid",
+    "gettid",
+    "syscall",
+    "setjmp",
+    "longjmp",
+    "sigsetjmp",
+    "siglongjmp",
+    "printf",
+    "fprintf",
+    "sprintf",
+    "snprintf",
+    "puts",
+    "fputs",
+    "fwrite",
+    "fread",
+    "fflush",
+    "fopen",
+    "fclose",
+    "stdin",
+    "stdout",
+    "stderr",
+    "_init",
+    "_fini"
+  ]);
+}
+
+/**
+ * Explain why an export-c C symbol is reserved (internal runtime namespace, C-reserved identifier, the pthread or
+ * runtime-import namespace, or a core libc name whose global definition would interpose the host process), or nil.
+ */
+export function xaFfiExportReservedWhy(s: unknown, palImports: unknown): unknown {
+  const ip = xaFfiInternalPrefix(s);
+  if ((!(ip === null))) {
+    return ("the internal runtime namespace " + ip);
+  } else if (((al_len(s) >= 2n) && al_equal(al_sub(s, 0n, 2n), "__"))) {
+    return "a reserved C identifier (leading __)";
+  } else if (((al_len(s) >= 2n) && (al_at(s, 0n) === 95n) && (al_at(s, 1n) >= 65n) && (al_at(s, 1n) <= 90n))) {
+    return "a reserved C identifier (leading _ and an uppercase letter)";
+  } else if (((al_len(s) >= 8n) && al_equal(al_sub(s, 0n, 8n), "pthread_"))) {
+    return "the pthread namespace the runtime imports";
+  } else if (al_truthy(xaFfiStrInP(s, palImports))) {
+    return "a libc/libSystem symbol the Alien runtime imports";
+  } else if (al_truthy(xaFfiLibcReservedP(s))) {
+    return "a core libc/loader symbol (a global definition would interpose it)";
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Return the first reserved-name explanation (`<symbol> is reserved: <why>`) among the generated lifecycle symbol
+ * names, or nil.
+ */
+export function xaFfiLifecycleReservedLoop(names: unknown): unknown {
+  if ((names === null)) {
+    return null;
+  } else {
+    const why = xaFfiExportReservedWhy(head(names), null);
+    if ((why === null)) {
+      return xaFfiLifecycleReservedLoop(tail(names));
+    } else {
+      return (head(names) + (" is reserved: " + why));
+    }
+  }
+}
+
+/**
+ * Explain why `--lib-prefix` pfx is reserved, or nil: a leading underscore is reserved for C file-scope identifiers
+ * (and turns into a double underscore in Apple Mach-O names), and every generated lifecycle symbol (pfx +
+ * alien_lib_init, ...) must pass the export-c reserved-name rules (runtime rt_/xa_/acr_ namespaces, __, _[A-Z],
+ * pthread_).
+ */
+export function xaFfiLibPrefixReservedWhy(pfx: unknown): unknown {
+  if (((!stringp(pfx)) || (al_len(pfx) === 0n))) {
+    return null;
+  } else if ((al_at(pfx, 0n) === 95n)) {
+    return "a leading underscore is reserved for C file-scope identifiers";
+  } else {
+    return xaFfiLifecycleReservedLoop(xaFfiLifecycleNames(pfx));
+  }
+}
+
 /** Seed a symbol collision map with a list of normalized reserved/lifecycle symbol names. */
 export function xaFfiSeedSymMap(names: unknown, symPfx: unknown, tag: unknown, tbl: unknown): unknown {
   if ((names === null)) {
@@ -473,8 +626,12 @@ export function xaFfiSeedSymMap(names: unknown, symPfx: unknown, tag: unknown, t
   }
 }
 
-/** Validate all `(extern-c ...)` declarations for ABI limits and linker symbol collisions. */
-export function xaFfiValidateExternsLoop(exts: unknown, isa: unknown, symPfx: unknown, tbl: unknown): unknown {
+/**
+ * Validate all `(extern-c ...)` declarations for ABI limits, internal runtime namespaces (an rt_/xa_/acr_ import
+ * would bind to the object's own routine with the C ABI), duplicate or function-shadowing Alien bindings, and linker
+ * symbol collisions.
+ */
+export function xaFfiValidateExternsLoop(exts: unknown, isa: unknown, symPfx: unknown, funs: unknown, tbl: unknown): unknown {
   if ((exts === null)) {
     return tbl;
   } else {
@@ -484,13 +641,24 @@ export function xaFfiValidateExternsLoop(exts: unknown, isa: unknown, symPfx: un
     const ps = xaFfiExtParams(d);
     const rty = xaFfiExtRet(d);
     const nsym = xaFfiNormSym(symPfx, csym);
+    const akey = (" ?extern-c-binding:" + stringDowncase(anm));
+    const ahit = xaSbGetVal(akey, tbl);
+    const ip = xaFfiInternalPrefix(csym);
     const _rok = xaFfiCheckAbiRegs(ps, isa, ("extern-c " + anm));
     const hit = xaSbGetVal(nsym, tbl);
-    if ((hit === null)) {
-      return xaFfiValidateExternsLoop(tail(exts), isa, symPfx, xaSbPut(nsym, [sym("extern-c"), ps, rty, anm], tbl));
+    if ((!(ip === null))) {
+      throw new Error(("FFI error: extern-c symbol " + (csym + (" uses the internal runtime namespace " + ip))));
+    } else if (((!(ahit === null)) &&
+      (!(al_equal(head(ahit), csym) &&
+        al_truthy(xaFfiSigsEqualP(ps, rty, nth(1n, ahit), nth(2n, ahit))))))) {
+      throw new Error(("FFI error: duplicate extern-c binding " + (anm + " with a different C symbol or signature")));
+    } else if (((!(funs === null)) && (!(xaSbGetVal(stringDowncase(anm), funs) === null)))) {
+      throw new Error(("FFI error: extern-c binding " + (anm + " collides with a defined function")));
+    } else if ((hit === null)) {
+      return xaFfiValidateExternsLoop(tail(exts), isa, symPfx, funs, xaSbPut(akey, [csym, ps, rty], xaSbPut(nsym, [sym("extern-c"), ps, rty, anm], tbl)));
     } else if (al_eq(head(hit), sym("extern-c"))) {
       if (al_truthy(xaFfiSigsEqualP(ps, rty, nth(1n, hit), nth(2n, hit)))) {
-        return xaFfiValidateExternsLoop(tail(exts), isa, symPfx, tbl);
+        return xaFfiValidateExternsLoop(tail(exts), isa, symPfx, funs, xaSbPut(akey, [csym, ps, rty], tbl));
       } else {
         throw new Error(("FFI error: conflicting extern-c signatures for C symbol " + csym));
       }
@@ -516,8 +684,11 @@ export function xaFfiCheckExpParamsLoop(ffiPs: unknown, normPs: unknown, rawPs: 
   }
 }
 
-/** Validate all `(export-c ...)` declarations against target functions, ABI limits, and linker symbol uniqueness. */
-export function xaFfiValidateExportsLoop(exps: unknown, mod: unknown, isa: unknown, symPfx: unknown, funs: unknown, ftypes: unknown, stypes: unknown, utbl: unknown, tbl: unknown): unknown {
+/**
+ * Validate all `(export-c ...)` declarations against target functions, ABI limits, reserved names (internal runtime
+ * namespaces, C-reserved identifiers, pthread/runtime imports and core libc symbols), and linker symbol uniqueness.
+ */
+export function xaFfiValidateExportsLoop(exps: unknown, mod: unknown, isa: unknown, symPfx: unknown, funs: unknown, ftypes: unknown, stypes: unknown, utbl: unknown, palImports: unknown, tbl: unknown): unknown {
   if ((exps === null)) {
     return tbl;
   } else {
@@ -527,6 +698,12 @@ export function xaFfiValidateExportsLoop(exps: unknown, mod: unknown, isa: unkno
     const ps = xaFfiExpParams(d);
     const rty = xaFfiExpRet(d);
     const nsym = xaFfiNormSym(symPfx, csym);
+    const why = xaFfiExportReservedWhy(csym, palImports);
+    const _why = (
+      (why === null)
+        ? true
+        : (() => { throw new Error(("FFI error: export-c symbol " + (csym + (" is reserved: " + why)))); })()
+    );
     const _rok = xaFfiCheckAbiRegs(ps, isa, ("export-c " + csym));
     const hit = xaSbGetVal(nsym, tbl);
     if ((!(hit === null))) {
@@ -558,14 +735,17 @@ export function xaFfiValidateExportsLoop(exps: unknown, mod: unknown, isa: unkno
         if ((xaFfiAlienTypeCompatP(rty, normRet, rawRet, true) === null)) {
           throw new Error(("FFI error in export-c " + (csym + (": return type of " + (afn + (" is incompatible with FFI type " + rty))))));
         } else {
-          return xaFfiValidateExportsLoop(tail(exps), mod, isa, symPfx, funs, ftypes, stypes, utbl, xaSbPut(nsym, [sym("export-c"), ps, rty, afn], tbl));
+          return xaFfiValidateExportsLoop(tail(exps), mod, isa, symPfx, funs, ftypes, stypes, utbl, palImports, xaSbPut(nsym, [sym("export-c"), ps, rty, afn], tbl));
         }
       }
     }
   }
 }
 
-/** Convert a bitmask of target-denied capabilities into a list of capability name strings. */
+/**
+ * Reject any function whose declared capabilities intersect deny-mask (the target's denied set, plus ffi on builds
+ * that are not --out-obj); sound because functions are pure by default (declared caps cover every inferred use).
+ */
 export function xaFfiCheckDeniedCapsLoop(names: unknown, fncaps: unknown, denyMask: unknown): unknown {
   if ((names === null)) {
     return true;
@@ -588,7 +768,6 @@ export function xaFfiValidateMod(mod: unknown): unknown {
   const td = xaCmodTargetDesc(mod);
   const isa = xaTgtIsa(td);
   const symPfx = xaTgtSymPfx(td);
-  const denyMask = xaTgtCapsDeny(td);
   const outObjP = xaCmodOutObjP(mod);
   const libP = xaCmodLibModeP(mod);
   const libPfx = xaCmodLibPrefix(mod);
@@ -597,17 +776,22 @@ export function xaFfiValidateMod(mod: unknown): unknown {
   const exps = (pairp(ffi) ? tail(ffi) : null);
   if ((xaFfiLibPrefixValidP(libPfx) === null)) {
     throw new Error(("FFI error: invalid --lib-prefix identifier: " + String(libPfx)));
+  } else if ((al_truthy(libP) && (!(xaFfiLibPrefixReservedWhy(libPfx) === null)))) {
+    throw new Error(("FFI error: --lib-prefix " + (libPfx + (" is reserved: " + xaFfiLibPrefixReservedWhy(libPfx)))));
   } else if ((al_truthy(libP) && (!al_truthy(outObjP)))) {
     throw new Error("Target error: --lib requires --out-obj <path.o>");
   } else if ((al_truthy(libP) && (!(xaCmodXcmglobord(mod) === null)))) {
     throw new Error("FFI error: --lib mode forbids mutable defvar globals");
   } else if (((!al_truthy(outObjP)) && (!(exts === null)))) {
     throw new Error("FFI error: extern-c requires --out-obj <path.o> (not supported in static --out-elf mode)");
+  } else if (((!al_truthy(libP)) && (!(exps === null)))) {
+    throw new Error("FFI error: export-c requires --lib (C-callable exports run on the library lifecycle; use --out-obj <path.o> --lib)");
   } else {
+    const effDeny = xaCapsEffDenyMask(mod);
     const _dok = (
-      (denyMask === 0n)
+      (effDeny === 0n)
         ? true
-        : xaFfiCheckDeniedCapsLoop(xaCmodXcmfunord(mod), xaCmodFncaps(mod), denyMask)
+        : xaFfiCheckDeniedCapsLoop(xaCmodXcmfunord(mod), xaCmodFncaps(mod), effDeny)
     );
     const hasFfi = ((!(exts === null)) ? true : ((!(exps === null)) ? true : libP));
     if ((hasFfi === null)) {
@@ -615,11 +799,12 @@ export function xaFfiValidateMod(mod: unknown): unknown {
     } else {
       const t0 = xaFfiSeedSymMap(["main", "_start"], symPfx, sym("reserved"), new Map());
       const t1 = xaFfiSeedSymMap(xaFfiLifecycleNames(libPfx), symPfx, sym("lifecycle"), t0);
-      const t2 = xaFfiValidateExternsLoop(exts, isa, symPfx, t1);
+      const t2 = xaFfiValidateExternsLoop(exts, isa, symPfx, xaCmodXcmfuns(mod), t1);
       const tt = xaCmodTyptbl(mod);
       const ftypes = ((tt === null) ? null : head(tt));
       const stypes = ((tt === null) ? null : head(tail(tt)));
-      const _t3 = xaFfiValidateExportsLoop(exps, mod, isa, symPfx, xaCmodXcmfuns(mod), ftypes, stypes, xaCmodUtbl(mod), t2);
+      const palImports = ((exps === null) ? null : xaAirRtPalImportNames());
+      const _t3 = xaFfiValidateExportsLoop(exps, mod, isa, symPfx, xaCmodXcmfuns(mod), ftypes, stypes, xaCmodUtbl(mod), palImports, t2);
       return mod;
     }
   }

@@ -9190,14 +9190,6 @@
     (xa-rt-data-q "rt_perm_lock" 0)
     (xa-rt-data-q "rt_perm_ptr" 0)
     (xa-rt-data-q "rt_perm_end" 0)
-    (xa-rt-data-q "rt_perm_chunk_head" 0)
-    (xa-rt-data-q "rt_lib_lifecycle_lock" 0)
-    (xa-rt-data-q "rt_lib_init_state" 0)
-    (xa-rt-data-q "rt_lib_tc_count" 0)
-    (xa-rt-data-q "rt_lib_tc_key" 0)
-    (xa-rt-data-q "rt_has_fsgsbase" 0)
-    (xa-air-m4b-data-z "rt_lib_init_errbuf" 256)
-    (xa-air-m4b-data-z "rt_pal_futex_table" 8192)
     (xa-rt-data-q "rt_sym_lock" 0)
     (xa-rt-data-q "rt_hash_seed" 0)
     (xa-rt-data-q "rt_semi_size" 33554432)
@@ -9427,6 +9419,26 @@
     (xa-air-m4b-data-bclos bclo-refs (xa-air-rt-bclo-table))
     (xa-air-m4b-rt-symtab-onto jit-syms)
     reverse))
+
+;; Emit the PAL-only `.data` globals (tracked perm slabs, --lib lifecycle and library-thread state, pool worker
+;; handle table, init error buffer) appended only to relocatable x86-64-linux objects: static zero-libc ELF binaries
+;; never reference them, and the 8 KiB Darwin futex table is never needed on Linux.
+(def xa-air-m4b-rt-data-pal ()
+  (reverse
+    (->> (xa-asm nil (align8))
+      (xa-rt-data-q "rt_perm_chunk_head" 0)
+      (xa-rt-data-q "rt_lib_lifecycle_lock" 0)
+      (xa-rt-data-q "rt_lib_init_state" 0)
+      (xa-rt-data-q "rt_lib_init_owner" 0)
+      (xa-rt-data-q "rt_lib_tc_count" 0)
+      (xa-rt-data-q "rt_lib_tc_key" 0)
+      (xa-rt-data-q "rt_lib_thr_live" 0)
+      (xa-rt-data-q "rt_lib_stopping" 0)
+      (xa-rt-data-q "rt_pool_stop" 0)
+      (xa-rt-data-q "rt_lib_orphan_msgs" 0)
+      (xa-rt-data-q "rt_has_fsgsbase" 0)
+      (xa-air-m4b-data-z "rt_lib_pool_thr" 128)
+      (xa-air-m4b-data-z "rt_lib_init_errbuf" 256))))
 
 ;; Emit the M4b `_start` entry: pre-scan GC/worker flags, mmap TC+nursery, detect CPU features, run init, dispatch `xa-cli-main` or `--call`.
 (def xa-air-m4b-tramp-start-ir (acc)
@@ -10713,6 +10725,26 @@
 
 ;; Emit M4b structured unwind and error-trapping trampolines: `rt_catch_barrier`, `rt_unwind_return`, and `rt_b_xa_try`.
 (def xa-air-m4b-tramp-try-unwind-ir (acc)
+  (xa-air-m4b-tramp-try-unwind-ir-opts acc nil))
+
+;; Argument-order adapter of xa-air-m4b-tramp-try-unwind-ir-opts for `->>` pipelines.
+(def xa-air-m4b-tramp-try-unwind-ir-opts-acc (ffi-p acc)
+  (xa-air-m4b-tramp-try-unwind-ir-opts acc ffi-p))
+
+;; Emit the M4b unwind and try trampolines. ffi-p (relocatable objects with C FFI or --lib) also saves TC[70064]
+;; (ffi-cleanup-top) at try entry and, when the try catches a trap, unwinds the c-str buffers marshaled inside the
+;; thunk back to that saved top (static builds never marshal C strings and keep the plain trampoline).
+(def xa-air-m4b-tramp-try-unwind-ir-opts (acc ffi-p)
+  (->> acc
+    xa-air-m4b-tramp-try-ir-a
+    (xa-air-m4b-tramp-try-ffi-save ffi-p)
+    xa-air-m4b-tramp-try-ir-b
+    (xa-air-m4b-tramp-try-ffi-unwind ffi-p)
+    xa-air-m4b-tramp-try-ir-c))
+
+;; Try trampoline segment A: rt_catch_barrier, rt_bad_ret, rt_unwind_return, and rt_b_xa_try entry through the
+;; TC state saves into its frame.
+(def xa-air-m4b-tramp-try-ir-a (acc)
   (xa-asm acc
     ;; rt_catch_barrier(): preserve all caller regs, push barrier onto gs:[208]
     (label "rt_catch_barrier")
@@ -10854,7 +10886,20 @@
     (mov-rgs 8 69680)
     (mov-mr 5 -208 8)
     (mov-rgs 8 69688)
-    (mov-mr 5 -216 8)
+    (mov-mr 5 -216 8)))
+
+;; Save TC[70064] (ffi-cleanup-top) into the free try-frame slot [rbp-224] when ffi-p.
+(def xa-air-m4b-tramp-try-ffi-save (ffi-p acc)
+  (if ffi-p
+    (xa-asm acc
+      (mov-rgs 8 70064)
+      (mov-mr 5 -224 8))
+    acc))
+
+;; Try trampoline segment B: catch barrier and handler install, thunk call, normal-return restore, and the
+;; rt_try_catch TC restore.
+(def xa-air-m4b-tramp-try-ir-b (acc)
+  (xa-asm acc
     (call "rt_catch_barrier")
     (mov-gsr 344 5)
     (mov-gsr 352 4)
@@ -10988,7 +11033,23 @@
     (mov-rm 8 5 -216)
     (mov-gsr 69688 8)
     (mov-ri 8 0)
-    (mov-gsr 200 8)
+    (mov-gsr 200 8)))
+
+;; On a caught trap, unwind the c-str cleanup list back to the top saved at try entry when ffi-p.
+(def xa-air-m4b-tramp-try-ffi-unwind (ffi-p acc)
+  (if ffi-p
+    (xa-asm acc
+      (mov-rgs 0 70064)
+      (mov-rm 7 5 -224)
+      (cmp-rr 0 7)
+      (jcc "e" ".Lm4b_try_noffi")
+      (call "rt_ffi_cleanup_unwind")
+      (label ".Lm4b_try_noffi"))
+    acc))
+
+;; Try trampoline segment C: arena unwind, result vector build, epilogue, and the error entry stubs.
+(def xa-air-m4b-tramp-try-ir-c (acc)
+  (xa-asm acc
     (mov-rgs 0 65496)
     (mov-rm 1 5 -136)
     (cmp-rr 0 1)
@@ -13419,6 +13480,7 @@
     (xa-trace-cache-retcounts (xa-infer-types-mod-opts mod1t (null prety) t))))
 
 ;; Build the extra runtime root list required by --out-obj (--lib lifecycle, FFI marshalers, PAL, and main init).
+;; BigInt literals (xa_init_program decodes them with rt_cstr_to_num) add that root in xa-obj-rt-roots-for.
 (def xa-obj-rt-extra-roots (lib-p has-ffi-p bclo-flbls)
   (let* ((base (list "rt_gc_run" "rt_alloc_slow" "rt_cons_slow"
                      "rt_err_arity" "rt_err_notfn" "rt_sb_stack_err"
@@ -13443,6 +13505,84 @@
                              "rt_lib_init_globals_on_tc" "rt_lib_tc_destroy")
                        (list "rt_init_main_tc"))))
     (xa-append-fast bclo-flbls (xa-append-fast mode-roots (xa-append-fast ffi-roots base)))))
+
+;; Extend the --out-obj runtime roots with rt_cstr_to_num whenever cmod interned BigInt literals.
+(def xa-obj-rt-roots-for (cmod lib-p has-ffi-p bclo-flbls)
+  (let ((roots (xa-obj-rt-extra-roots lib-p has-ffi-p bclo-flbls)))
+    (if (null (xa-cmod-xcmbigord cmod)) roots (cons "rt_cstr_to_num" roots))))
+
+;; Build the set of legitimate external symbols of a relocatable object: every libc/libSystem symbol the runtime
+;; imports (PAL call-ext targets) plus the user's extern-c C symbols.
+(def xa-obj-allowed-exts (exts)
+  (let ((m0 (xa-obj-str-set-loop (xa-air-rt-pal-import-names) (map))))
+    (xa-obj-str-set-loop (xa-obj-extern-c-syms exts nil) m0)))
+
+;; Insert every string of xs into map m as a key mapped to t.
+(def xa-obj-str-set-loop (xs m)
+  (if (null xs) m (xa-obj-str-set-loop (cdr xs) (put m (car xs) t))))
+
+;; Collect the C symbols of extern-c declarations.
+(def xa-obj-extern-c-syms (exts acc)
+  (if (null exts)
+    (reverse acc)
+    (xa-obj-extern-c-syms (cdr exts) (cons (xa-ffi-ext-c-sym (car exts)) acc))))
+
+;; Fail closed at compile time when an undefined reference is not a runtime import or user extern-c symbol: a
+;; missing internal rt_*/xa_* routine or label must never become an undefined import resolved by the host link.
+(def xa-obj-check-exts (ext-syms allowed)
+  (cond
+    ((null ext-syms) t)
+    ((has allowed (car ext-syms)) (xa-obj-check-exts (cdr ext-syms) allowed))
+    (t (error (cat "xa-compile-air-obj: unresolved internal symbol " (cat (str (car ext-syms))
+                " (not a runtime libc import or extern-c symbol)"))))))
+
+;; Reject extern-c C symbols that name a label defined inside the object: the call would bind to the internal
+;; routine with the C ABI instead of the foreign function.
+(def xa-obj-check-extern-collisions (exts def-m)
+  (cond
+    ((null exts) t)
+    ((has def-m (xa-ffi-ext-c-sym (car exts)))
+     (error (cat "FFI error: extern-c symbol " (cat (xa-ffi-ext-c-sym (car exts))
+              " collides with an internal symbol of the compiled object"))))
+    (t (xa-obj-check-extern-collisions (cdr exts) def-m))))
+
+;; Fail closed when an exported global name (export-c or lifecycle/main symbol, the keys of watch) is defined twice
+;; in a normalized x86-64 IR stream: an export colliding with an internal label would otherwise silently resolve to
+;; whichever definition the assembler saw last. Returns the updated seen map.
+(def xa-obj-x64-check-dup-labels (insts watch seen)
+  (if (null insts)
+    seen
+    (let ((ins (car insts)))
+      (if (and (pairp ins) (fx= (car ins) 0) (has watch (nth 1 ins)))
+        (let ((lbl (nth 1 ins)))
+          (if (has seen lbl)
+            (error (cat "FFI error: exported symbol " (cat (str lbl) " collides with an internal symbol")))
+            (xa-obj-x64-check-dup-labels (cdr insts) watch (put seen lbl t))))
+        (xa-obj-x64-check-dup-labels (cdr insts) watch seen)))))
+
+;; AArch64 twin of xa-obj-x64-check-dup-labels over `(lbl NAME)` code/data forms.
+(def xa-obj-a64-check-dup-labels (forms watch seen)
+  (if (null forms)
+    seen
+    (let ((f (car forms)))
+      (if (and (pairp f) (eq (car f) 'lbl) (has watch (nth 1 f)))
+        (let ((lbl (nth 1 f)))
+          (if (has seen lbl)
+            (error (cat "FFI error: exported symbol " (cat (str lbl) " collides with an internal symbol")))
+            (xa-obj-a64-check-dup-labels (cdr forms) watch (put seen lbl t))))
+        (xa-obj-a64-check-dup-labels (cdr forms) watch seen)))))
+
+;; Insert the car of every (label . offset) pair (relocated .bss buffers) into map m as a key mapped to t.
+(def xa-obj-pair-key-set (pairs m)
+  (if (null pairs) m (xa-obj-pair-key-set (cdr pairs) (put m (car (car pairs)) t))))
+
+;; Index every `(lbl NAME)` of an AArch64 code/data form list into map m.
+(def xa-obj-a64-label-set (forms m)
+  (if (null forms)
+    m
+    (let ((f (car forms)))
+      (xa-obj-a64-label-set (cdr forms)
+        (if (and (pairp f) (eq (car f) 'lbl)) (put m (nth 1 f) t) m)))))
 
 ;; Resolve an export-c alien-fn symbol to its mangled AIR function label from fn-lbl-map.
 (def xa-obj-resolve-fn-lbl (fname fn-lbl-map)
@@ -13567,13 +13707,14 @@
      (reverse (cons (list 'ret) (cons (list 'movn 0 0 0) (cons (list 'lbl "rt_clone_thread") acc)))))
     (t (xa-obj-a64-strip-clone-loop (cdr ir) (cons (car ir) acc)))))
 
-;; Return AArch64 runtime trampolines without Linux _start (and with zero svc on Apple targets).
-(def xa-obj-a64-rt-tramps (apple-p)
+;; Return AArch64 runtime trampolines without Linux _start (and with zero svc on Apple targets); ffi-p selects the
+;; try trampoline that also unwinds c-str FFI buffers when a try catches a trap.
+(def xa-obj-a64-rt-tramps (apple-p ffi-p)
   (let ((core (if apple-p
                 (xa-obj-a64-strip-clone-loop (xa-be-a64-tramp-core-ir) nil)
                 (xa-be-a64-tramp-core-ir))))
     (xa-append-fast core
-      (xa-append-fast (xa-be-a64-tramp-try-ir) (xa-be-a64-tramp-sb-ir)))))
+      (xa-append-fast (xa-be-a64-tramp-try-ir-opts ffi-p) (xa-be-a64-tramp-sb-ir)))))
 
 ;; Emit x86-64 relocatable ELF64 .o bytes from prepared cmod, user lmod, and target options.
 (def xa-obj-finish-x64 (cmod0 lmod top-fn fn-lbl-map data-map lib-p lib-pfx exps exts tgt-desc)
@@ -13581,7 +13722,7 @@
          (bclo-refs0 (xa-air-rt-collect-bclo-refs lmod cmod0))
          (bclo-flbls (xa-be-a64-collect-bclo-flbls bclo-refs0 bclo-tbl nil))
          (has-ffi (or (not (null exps)) (not (null exts))))
-         (extra-roots (xa-obj-rt-extra-roots lib-p has-ffi bclo-flbls))
+         (extra-roots (xa-obj-rt-roots-for cmod0 lib-p has-ffi bclo-flbls))
          (rt-pr (xa-air-rt-shaken-mod-and-lbl-map-opts tgt-desc lmod extra-roots nil))
          (rt-mod (car rt-pr))
          (rt-lbl-map (cdr rt-pr))
@@ -13599,25 +13740,35 @@
          (modf (car ipr))
          (init-ir (cdr ipr))
          (bclo-refs (xa-air-m4b-merge-bclos bclo-refs1 (xa-air-rt-collect-bclo-refs nil modf)))
-         (tramp-ir (reverse (->> nil xa-air-m4b-tramp-clo-ir xa-air-m4b-tramp-try-unwind-ir xa-air-m4b-tramp-par-sb-ir xa-air-m4b-tramp-shani-ir)))
+         (tramp-ir (reverse (->> nil
+                              xa-air-m4b-tramp-clo-ir
+                              (xa-air-m4b-tramp-try-unwind-ir-opts-acc (or lib-p has-ffi))
+                              xa-air-m4b-tramp-par-sb-ir
+                              xa-air-m4b-tramp-shani-ir)))
          (exp-ir (xa-obj-x64-emit-tramps exps lib-pfx fn-lbl-map nil))
          (entry-ir (if lib-p
                      (xa-be-x64-emit-lib-lifecycle-wrappers lib-pfx)
                      (xa-be-x64-emit-x64-c-main (xa-obj-pick-entry-lbl fn-lbl-map))))
          (code-all (xa-obj-flatten-irs-rev
-                     (list entry-ir exp-ir tramp-ir (xa-obj-flatten-irs-rev rt-irs nil)
+                     (list entry-ir exp-ir tramp-ir (xa-be-x64-emit-pthread-start-tramp)
+                           (xa-obj-flatten-irs-rev rt-irs nil)
                            (xa-obj-flatten-irs-rev u-irs nil) init-ir)
                      nil))
-         (rt-split (xa-rt-bss-split (xa-air-m4b-rt-data-opts bclo-refs nil) 0 49))
+         (rt-split (xa-rt-bss-split (xa-append-fast (xa-air-m4b-rt-data-opts bclo-refs nil) (xa-air-m4b-rt-data-pal)) 0 49))
          (rt-bss-labels (cddr rt-split))
          (udata (xa-build-user-data modf))
          (ncode (xa-norm-insts code-all))
          (ndata (xa-norm-insts (xa-append-fast (car rt-split) udata)))
+         (watch (xa-obj-str-set-loop (if lib-p (xa-ffi-lifecycle-names lib-pfx) (list "main"))
+                  (xa-obj-str-set-loop (xa-obj-export-c-syms exps nil) (map))))
+         (_dup (xa-obj-x64-check-dup-labels ndata watch (xa-obj-x64-check-dup-labels ncode watch (map))))
          (def-m (->> (put (map) "xa_bss_base" t)
                   (xa-rt-bss-bind-labels rt-bss-labels 0)
                   (xa-obj-x64-collect-defs ncode)
                   (xa-obj-x64-collect-defs ndata)))
+         (_xcol (xa-obj-check-extern-collisions exts def-m))
          (ext-syms (xa-obj-x64-collect-exts ncode def-m (map) nil))
+         (_xchk (xa-obj-check-exts ext-syms (xa-obj-allowed-exts exts)))
          (exp-csyms (xa-obj-export-c-syms exps nil))
          (gdefs (if lib-p
                   (xa-append-fast (xa-ffi-lifecycle-names lib-pfx) exp-csyms)
@@ -13634,7 +13785,7 @@
          (bclo-refs0 (xa-air-rt-collect-bclo-refs lmod cmod0))
          (bclo-flbls (xa-be-a64-collect-bclo-flbls bclo-refs0 bclo-tbl nil))
          (has-ffi (or (not (null exps)) (not (null exts))))
-         (extra-roots (xa-obj-rt-extra-roots lib-p has-ffi bclo-flbls))
+         (extra-roots (xa-obj-rt-roots-for cmod0 lib-p has-ffi bclo-flbls))
          (rt-pr (xa-air-rt-shaken-mod-and-lbl-map-opts tgt-desc lmod extra-roots nil))
          (rt-mod (car rt-pr))
          (rt-lbl-map (cdr rt-pr))
@@ -13653,29 +13804,37 @@
          (modf (car ipr))
          (init-ir (cdr ipr))
          (bclo-refs (xa-be-a64-merge-bclos bclo-refs1 (xa-air-rt-collect-bclo-refs nil modf)))
-         (tramp-ir (xa-obj-a64-rt-tramps apple-p))
+         (tramp-ir (xa-obj-a64-rt-tramps apple-p (or lib-p has-ffi)))
          (exp-ir (xa-obj-a64-emit-tramps exps lib-pfx tgt-desc fn-lbl-map nil))
          (entry-ir (cond
                      (lib-p (xa-be-a64-emit-lib-lifecycle-wrappers lib-pfx))
                      (apple-p (xa-be-a64-emit-darwin-main (xa-obj-pick-entry-lbl fn-lbl-map) tgt-desc))
                      (t (xa-be-a64-emit-linux-c-main (xa-obj-pick-entry-lbl fn-lbl-map)))))
          (code-all (xa-obj-flatten-irs-rev
-                     (list entry-ir exp-ir tramp-ir (xa-obj-flatten-irs-rev rt-irs nil)
+                     (list entry-ir exp-ir tramp-ir (if apple-p nil (xa-be-a64-emit-pthread-start-tramp))
+                           (xa-obj-flatten-irs-rev rt-irs nil)
                            (xa-obj-flatten-irs-rev u-irs nil) init-ir)
                      nil))
          (udata (xa-be-a64-x86data-to-a64-loop (xa-build-user-data modf) nil))
-         (rt-split (xa-rt-bss-split (xa-be-a64-rt-data-for-opts bclo-refs nil) 'lbl 'zeros))
+         (rt-split (xa-rt-bss-split (xa-append-fast (xa-be-a64-rt-data-for-opts bclo-refs nil) (xa-be-a64-rt-data-pal apple-p))
+                     'lbl
+                     'zeros))
          (data-all (xa-append-fast (car rt-split) udata))
          (exp-csyms (xa-obj-export-c-syms exps nil))
          (gdefs (if lib-p
                   (xa-append-fast (xa-ffi-lifecycle-names lib-pfx) exp-csyms)
                   (cons "main" exp-csyms)))
+         (watch (xa-obj-str-set-loop gdefs (map)))
+         (_dup (xa-obj-a64-check-dup-labels data-all watch (xa-obj-a64-check-dup-labels code-all watch (map))))
+         (_xcol (xa-obj-check-extern-collisions exts
+                  (xa-obj-a64-label-set data-all (xa-obj-a64-label-set code-all (xa-obj-pair-key-set (cddr rt-split) (map))))))
          (opts (list (cons 'lib-p lib-p)
                      (cons 'lib-pfx (if (stringp lib-pfx) lib-pfx ""))
                      (cons 'minos (xa-obj-parse-ver minos))
                      (cons 'sdk (xa-obj-parse-ver sdk))
                      (cons 'bss-lbls (cddr rt-split))))
-         (bundle (xa-be-a64-emit-obj-bundle code-all data-all (cadr rt-split) gdefs nil tgt-desc opts)))
+         (bundle (xa-be-a64-emit-obj-bundle code-all data-all (cadr rt-split) gdefs nil tgt-desc opts))
+         (_xchk (xa-obj-check-exts (xa-obj-b-exts bundle) (xa-obj-allowed-exts exts))))
     (if apple-p
       (xa-obj-macho-emit bundle)
       (xa-obj-elf-emit bundle))))
