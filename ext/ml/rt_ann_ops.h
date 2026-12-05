@@ -1,0 +1,2489 @@
+#ifndef ALIEN_ML_RT_ANN_OPS_H
+#define ALIEN_ML_RT_ANN_OPS_H
+
+#include "rt_common.h"
+
+#include <float.h>
+
+#if defined(__AVX512F__)
+#include <immintrin.h>
+#endif
+#if defined(__SSE4_2__) && defined(__x86_64__)
+#include <nmmintrin.h>
+#endif
+
+/* The SEQ/L16 numeric contract below forbids FMA contraction regardless of the caller's
+ * -ffp-contract flag (Clang defaults to "on", GCC's GNU modes to "fast"), so it is pinned
+ * off for this header only and restored at its end. */
+#if defined(__clang__)
+#pragma float_control(push)
+#pragma clang fp contract(off)
+#elif defined(__GNUC__)
+#pragma GCC push_options
+#pragma GCC optimize("fp-contract=off")
+#endif
+
+/* -------------------------------------------------------------------------
+ * CPU Approximate Nearest Neighbor (ANN) retrieval engine
+ *
+ * Open-source parallels: FAISS IndexFlat / IndexIVFFlat / IndexIVFPQ /
+ * IndexHNSWFlat and hnswlib. Index types:
+ *   flat      exact brute force (one list, no coarse quantizer)
+ *   ivf_flat  k-means coarse quantizer + inverted lists of raw vectors
+ *   ivf_pq    residual product quantization, M x 8-bit codes, ADC lookup
+ *             tables, optional exact re-ranking from stored/external vectors
+ *   hnsw      hierarchical navigable small world graph (flat storage)
+ *
+ * Numeric contract (bit-reproducible on every build and thread count):
+ *   - SEQ order: a vector distance is one f32 accumulator summed over
+ *     j = 0..d-1 in ascending order, without FMA. The AVX-512 kernels keep
+ *     this order by vectorizing ACROSS 16 vectors stored in transposed
+ *     "T16" blocks (float blk[d][16]); the scalar fallback is identical.
+ *     Flat, IVF-Flat, k-means, PQ tables and PQ re-ranking use SEQ order,
+ *     so the pure references in lib/exp/ml/ann.aln reproduce them exactly.
+ *   - L16 order (HNSW only): 16 strided f32 partial sums then a fixed
+ *     pairwise tree, identical in the AVX-512 and scalar paths.
+ *   - Internally every metric is minimized: score = squared L2, or -dot
+ *     for inner product. NaN scores are mapped to +inf. Ties between equal
+ *     scores are broken by the smaller id (or list / centroid index).
+ *   - k-means: fixed seed MINSTD partial Fisher-Yates init, fixed iteration
+ *     count, centroid sums in f64 in point order, deterministic empty
+ *     cluster split. HNSW insertion runs in fixed batches whose searches
+ *     read a frozen graph and whose reverse links are applied per target
+ *     in insertion order, so the graph does not depend on thread count.
+ *   Consequently SET_DETERMINISTIC needs no special ANN mode.
+ *
+ * Index handles live in a small per-daemon table, independent of the tensor
+ * slot table and of epochs, and are generation tagged so a stale or freed
+ * handle never names a later index.
+ * ------------------------------------------------------------------------- */
+
+#define RT_ANN_MAX_INDEXES 64
+#define RT_ANN_HANDLE_SLOT_BITS 6
+#define RT_ANN_MAX_D 65536
+#define RT_ANN_MAX_NLIST (1 << 20)
+#define RT_ANN_MAX_NTOTAL ((int64_t)INT32_MAX - 64)
+#define RT_ANN_MAX_K 65536
+#define RT_ANN_MAX_EF 65536
+/* Ids stay below 2^60 so they round-trip through Alien 61-bit fixnums. */
+#define RT_ANN_MAX_ID ((int64_t)(((uint64_t)1 << 60) - 1))
+#define RT_ANN_MAX_ITERS 1000
+#define RT_ANN_HNSW_MAX_LEVEL 24
+#define RT_ANN_HNSW_MAX_M 256
+#define RT_ANN_HNSW_MAX_BATCH 4096
+#define RT_ANN_PQ_KSUB 256
+#define RT_ANN_PQ_MAX_M 256
+#define RT_ANN_FILE_HDR 128
+#define RT_ANN_SEC_HDR 64
+#define RT_ANN_TRAILER 16
+
+enum { RT_ANN_FLAT = 0, RT_ANN_IVF_FLAT = 1, RT_ANN_IVF_PQ = 2, RT_ANN_HNSW = 3 };
+enum { RT_ANN_L2 = 0, RT_ANN_IP = 1 };
+
+typedef struct {
+    int64_t n;      /* live vectors */
+    int64_t cap;    /* capacity in vectors (multiple of 16); 0 when borrowed from an mmap */
+    float *vec;     /* flat / IVF-Flat: cap/16 T16 blocks of d*16 floats */
+    uint8_t *codes; /* IVF-PQ: cap/16 T16 blocks of M*16 bytes */
+    float *raw;     /* IVF-PQ store=1: row-major n x d */
+    int64_t *ids;
+} RtAnnList;
+
+typedef struct {
+    int M, M0, efc;
+    int max_level;
+    int32_t entry; /* -1 when empty */
+    int64_t cap;
+    float *vec;    /* row-major cap x d (borrowed when mapped) */
+    int64_t *ids;  /* borrowed when mapped */
+    int32_t *levels;
+    int32_t *link0;   /* cap x (M0 + 1): count then neighbors */
+    int32_t **linkup; /* per node: levels[i] x (M + 1), or NULL */
+    bool ids_unsorted; /* false while ids strictly increase with position (pos order == id order) */
+} RtAnnHnsw;
+
+typedef struct {
+    bool in_use;
+    uint64_t gen;
+    int type, metric;
+    int64_t d;
+    bool trained, readonly;
+    int64_t ntotal;
+    int64_t max_id;
+    uint64_t seed;
+    int iters;
+    int64_t nlist;
+    float *centroids; /* nlist x d */
+    float *cent_t16;  /* ceil(nlist/16) T16 blocks */
+    RtAnnList *lists;
+    int pq_m, pq_nbits, pq_dsub;
+    bool store_raw;
+    float *codebooks; /* M x 256 x dsub */
+    float *cb_t16;    /* M x 16 T16 blocks of dsub x 16 */
+    RtAnnHnsw hnsw;
+    void *map_base;
+    size_t map_len;
+    uint32_t *visited[RT_POOL_MAX_THREADS];
+    uint32_t visit_tag[RT_POOL_MAX_THREADS];
+    int64_t visited_cap[RT_POOL_MAX_THREADS];
+} RtAnnIndex;
+
+static RtAnnIndex g_rt_ann[RT_ANN_MAX_INDEXES];
+static uint64_t g_rt_ann_gen_seed;
+
+static bool rt_ann_err(char *errcode, char *errbuf, size_t errsz, const char *code, const char *msg) {
+    if (errcode) strcpy(errcode, code);
+    if (errbuf && errsz > 0) snprintf(errbuf, errsz, "%s", msg);
+    return false;
+}
+
+static inline float rt_ann_fix_nan(float s) {
+    return (s != s) ? INFINITY : s;
+}
+
+/* True when all cnt floats are finite (inputs, trained state and loaded payloads must be). */
+static bool rt_ann_check_finite(const float *x, int64_t cnt) {
+    for (int64_t i = 0; i < cnt; ++i) if (!isfinite(x[i])) return false;
+    return true;
+}
+
+/* -------------------------------------------------------------------------
+ * Distance kernels
+ * ------------------------------------------------------------------------- */
+
+/* SEQ-order raw distance (squared L2 or dot) of two row-major vectors. */
+static float rt_ann_seq_raw(const float *a, const float *b, int64_t d, int metric) {
+    float acc = 0.0f;
+    if (metric == RT_ANN_L2) {
+        for (int64_t j = 0; j < d; ++j) {
+            float t = a[j] - b[j];
+            acc = acc + t * t;
+        }
+    } else {
+        for (int64_t j = 0; j < d; ++j) acc = acc + a[j] * b[j];
+    }
+    return acc;
+}
+
+static inline float rt_ann_raw_to_score(float raw, int metric) {
+    return rt_ann_fix_nan(metric == RT_ANN_L2 ? raw : -raw);
+}
+
+/* SEQ-order raw distances from q to nb (1..4) consecutive T16 blocks; out[nb*16]. */
+static void rt_ann_t16_raw(const float *q, const float *blk, int64_t d, int nb, int metric, float *out) {
+    const int64_t bs = d * 16;
+#if defined(__AVX512F__)
+    if (nb == 4) {
+        __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
+        __m512 a2 = _mm512_setzero_ps(), a3 = _mm512_setzero_ps();
+        const float *b0 = blk, *b1 = blk + bs, *b2 = blk + 2 * bs, *b3 = blk + 3 * bs;
+        if (metric == RT_ANN_L2) {
+            for (int64_t j = 0; j < d; ++j) {
+                __m512 qj = _mm512_set1_ps(q[j]);
+                __m512 t0 = _mm512_sub_ps(qj, _mm512_loadu_ps(b0 + j * 16));
+                __m512 t1 = _mm512_sub_ps(qj, _mm512_loadu_ps(b1 + j * 16));
+                __m512 t2 = _mm512_sub_ps(qj, _mm512_loadu_ps(b2 + j * 16));
+                __m512 t3 = _mm512_sub_ps(qj, _mm512_loadu_ps(b3 + j * 16));
+                a0 = _mm512_add_ps(a0, _mm512_mul_ps(t0, t0));
+                a1 = _mm512_add_ps(a1, _mm512_mul_ps(t1, t1));
+                a2 = _mm512_add_ps(a2, _mm512_mul_ps(t2, t2));
+                a3 = _mm512_add_ps(a3, _mm512_mul_ps(t3, t3));
+            }
+        } else {
+            for (int64_t j = 0; j < d; ++j) {
+                __m512 qj = _mm512_set1_ps(q[j]);
+                a0 = _mm512_add_ps(a0, _mm512_mul_ps(qj, _mm512_loadu_ps(b0 + j * 16)));
+                a1 = _mm512_add_ps(a1, _mm512_mul_ps(qj, _mm512_loadu_ps(b1 + j * 16)));
+                a2 = _mm512_add_ps(a2, _mm512_mul_ps(qj, _mm512_loadu_ps(b2 + j * 16)));
+                a3 = _mm512_add_ps(a3, _mm512_mul_ps(qj, _mm512_loadu_ps(b3 + j * 16)));
+            }
+        }
+        _mm512_storeu_ps(out, a0);
+        _mm512_storeu_ps(out + 16, a1);
+        _mm512_storeu_ps(out + 32, a2);
+        _mm512_storeu_ps(out + 48, a3);
+        return;
+    }
+    for (int b = 0; b < nb; ++b) {
+        const float *bb = blk + (int64_t)b * bs;
+        __m512 a0 = _mm512_setzero_ps();
+        if (metric == RT_ANN_L2) {
+            for (int64_t j = 0; j < d; ++j) {
+                __m512 t0 = _mm512_sub_ps(_mm512_set1_ps(q[j]), _mm512_loadu_ps(bb + j * 16));
+                a0 = _mm512_add_ps(a0, _mm512_mul_ps(t0, t0));
+            }
+        } else {
+            for (int64_t j = 0; j < d; ++j) {
+                a0 = _mm512_add_ps(a0, _mm512_mul_ps(_mm512_set1_ps(q[j]), _mm512_loadu_ps(bb + j * 16)));
+            }
+        }
+        _mm512_storeu_ps(out + b * 16, a0);
+    }
+#else
+    for (int b = 0; b < nb; ++b) {
+        const float *bb = blk + (int64_t)b * bs;
+        float acc[16];
+        for (int l = 0; l < 16; ++l) acc[l] = 0.0f;
+        if (metric == RT_ANN_L2) {
+            for (int64_t j = 0; j < d; ++j) {
+                const float qj = q[j];
+                const float *row = bb + j * 16;
+                for (int l = 0; l < 16; ++l) {
+                    float t = qj - row[l];
+                    acc[l] = acc[l] + t * t;
+                }
+            }
+        } else {
+            for (int64_t j = 0; j < d; ++j) {
+                const float qj = q[j];
+                const float *row = bb + j * 16;
+                for (int l = 0; l < 16; ++l) acc[l] = acc[l] + qj * row[l];
+            }
+        }
+        for (int l = 0; l < 16; ++l) out[b * 16 + l] = acc[l];
+    }
+#endif
+}
+
+/* L16-order score (HNSW): lane l sums j = l, l+16, ...; then a fixed pairwise tree. */
+static float rt_ann_l16_score(const float *a, const float *b, int64_t d, int metric) {
+    float lanes[16];
+#if defined(__AVX512F__)
+    __m512 acc = _mm512_setzero_ps();
+    int64_t j = 0;
+    if (metric == RT_ANN_L2) {
+        for (; j + 16 <= d; j += 16) {
+            __m512 t = _mm512_sub_ps(_mm512_loadu_ps(a + j), _mm512_loadu_ps(b + j));
+            acc = _mm512_add_ps(acc, _mm512_mul_ps(t, t));
+        }
+        if (j < d) {
+            __mmask16 m = (__mmask16)((1u << (unsigned)(d - j)) - 1u);
+            __m512 t = _mm512_sub_ps(_mm512_maskz_loadu_ps(m, a + j), _mm512_maskz_loadu_ps(m, b + j));
+            acc = _mm512_add_ps(acc, _mm512_mul_ps(t, t));
+        }
+    } else {
+        for (; j + 16 <= d; j += 16) {
+            acc = _mm512_add_ps(acc, _mm512_mul_ps(_mm512_loadu_ps(a + j), _mm512_loadu_ps(b + j)));
+        }
+        if (j < d) {
+            __mmask16 m = (__mmask16)((1u << (unsigned)(d - j)) - 1u);
+            acc = _mm512_add_ps(acc, _mm512_mul_ps(_mm512_maskz_loadu_ps(m, a + j), _mm512_maskz_loadu_ps(m, b + j)));
+        }
+    }
+    _mm512_storeu_ps(lanes, acc);
+#else
+    for (int l = 0; l < 16; ++l) lanes[l] = 0.0f;
+    if (metric == RT_ANN_L2) {
+        for (int64_t j = 0; j < d; ++j) {
+            float t = a[j] - b[j];
+            lanes[j & 15] = lanes[j & 15] + t * t;
+        }
+    } else {
+        for (int64_t j = 0; j < d; ++j) lanes[j & 15] = lanes[j & 15] + a[j] * b[j];
+    }
+#endif
+    /* Masked tail lanes add +0, which leaves every partial sum bit-identical to the scalar path. */
+    for (int l = 0; l < 8; ++l) lanes[l] = lanes[l] + lanes[l + 8];
+    for (int l = 0; l < 4; ++l) lanes[l] = lanes[l] + lanes[l + 4];
+    for (int l = 0; l < 2; ++l) lanes[l] = lanes[l] + lanes[l + 2];
+    float raw = lanes[0] + lanes[1];
+    return rt_ann_raw_to_score(raw, metric);
+}
+
+/* ADC: 16 codes of one T16 code block (layout [m][16]), acc = init + sum_m lut[m][code] in m order. */
+static void rt_ann_adc16(const uint8_t *cblk, const float *lut, int M, float init, float *out) {
+#if defined(__AVX512F__)
+    __m512 acc = _mm512_set1_ps(init);
+    for (int m = 0; m < M; ++m) {
+        __m128i c8 = _mm_loadu_si128((const __m128i *)(const void *)(cblk + (size_t)m * 16));
+        __m512i idx = _mm512_cvtepu8_epi32(c8);
+        __m512 v = _mm512_i32gather_ps(idx, lut + (size_t)m * RT_ANN_PQ_KSUB, 4);
+        acc = _mm512_add_ps(acc, v);
+    }
+    _mm512_storeu_ps(out, acc);
+#else
+    float acc[16];
+    for (int l = 0; l < 16; ++l) acc[l] = init;
+    for (int m = 0; m < M; ++m) {
+        const uint8_t *row = cblk + (size_t)m * 16;
+        const float *t = lut + (size_t)m * RT_ANN_PQ_KSUB;
+        for (int l = 0; l < 16; ++l) acc[l] = acc[l] + t[row[l]];
+    }
+    for (int l = 0; l < 16; ++l) out[l] = acc[l];
+#endif
+}
+
+/* -------------------------------------------------------------------------
+ * Bounded top-k max-heap with deterministic (score, id) order
+ * ------------------------------------------------------------------------- */
+
+typedef struct {
+    float *s;
+    int64_t *id;
+    int64_t *aux;
+    int64_t n, k;
+} RtAnnHeap;
+
+/* True when (s1, i1) ranks strictly after (s2, i2): larger score, then larger id. */
+static inline bool rt_ann_after(float s1, int64_t i1, float s2, int64_t i2) {
+    return s1 > s2 || (s1 == s2 && i1 > i2);
+}
+
+static void rt_ann_heap_sift_down(RtAnnHeap *h, int64_t i) {
+    for (;;) {
+        int64_t l = 2 * i + 1, r = l + 1, w = i;
+        if (l < h->n && rt_ann_after(h->s[l], h->id[l], h->s[w], h->id[w])) w = l;
+        if (r < h->n && rt_ann_after(h->s[r], h->id[r], h->s[w], h->id[w])) w = r;
+        if (w == i) return;
+        float ts = h->s[i]; h->s[i] = h->s[w]; h->s[w] = ts;
+        int64_t ti = h->id[i]; h->id[i] = h->id[w]; h->id[w] = ti;
+        int64_t ta = h->aux[i]; h->aux[i] = h->aux[w]; h->aux[w] = ta;
+        i = w;
+    }
+}
+
+static inline void rt_ann_heap_push(RtAnnHeap *h, float s, int64_t id, int64_t aux) {
+    if (h->k <= 0) return;
+    if (h->n < h->k) {
+        int64_t i = h->n++;
+        while (i > 0) {
+            int64_t p = (i - 1) / 2;
+            if (!rt_ann_after(s, id, h->s[p], h->id[p])) break;
+            h->s[i] = h->s[p]; h->id[i] = h->id[p]; h->aux[i] = h->aux[p];
+            i = p;
+        }
+        h->s[i] = s; h->id[i] = id; h->aux[i] = aux;
+        return;
+    }
+    if (!rt_ann_after(h->s[0], h->id[0], s, id)) return;
+    h->s[0] = s; h->id[0] = id; h->aux[0] = aux;
+    rt_ann_heap_sift_down(h, 0);
+}
+
+/* Fast reject test: false when (s, id) cannot enter a full heap. */
+static inline bool rt_ann_heap_admits(const RtAnnHeap *h, float s, int64_t id) {
+    return h->n < h->k || rt_ann_after(h->s[0], h->id[0], s, id);
+}
+
+/* Sorts the heap contents ascending by (score, id) in place (heap is consumed). */
+static void rt_ann_heap_sort(RtAnnHeap *h) {
+    int64_t n = h->n;
+    while (h->n > 1) {
+        int64_t last = h->n - 1;
+        float ts = h->s[0]; h->s[0] = h->s[last]; h->s[last] = ts;
+        int64_t ti = h->id[0]; h->id[0] = h->id[last]; h->id[last] = ti;
+        int64_t ta = h->aux[0]; h->aux[0] = h->aux[last]; h->aux[last] = ta;
+        h->n--;
+        rt_ann_heap_sift_down(h, 0);
+    }
+    h->n = n;
+}
+
+static bool rt_ann_heap_alloc(RtAnnHeap *h, int64_t k) {
+    size_t kk = (size_t)(k > 0 ? k : 1);
+    h->s = (float *)malloc(kk * sizeof(float));
+    h->id = (int64_t *)malloc(kk * sizeof(int64_t));
+    h->aux = (int64_t *)malloc(kk * sizeof(int64_t));
+    h->n = 0;
+    h->k = k;
+    return h->s && h->id && h->aux;
+}
+
+static void rt_ann_heap_free(RtAnnHeap *h) {
+    free(h->s); free(h->id); free(h->aux);
+    h->s = NULL; h->id = NULL; h->aux = NULL;
+}
+
+static inline bool rt_ann_allowed(const uint8_t *bm, int64_t bits, int64_t id) {
+    if (!bm) return true;
+    if (id < 0 || id >= bits) return false;
+    return ((bm[id >> 3] >> (id & 7)) & 1u) != 0;
+}
+
+/* -------------------------------------------------------------------------
+ * CRC32C (Castagnoli), hardware SSE4.2 with a bit-identical table fallback
+ * ------------------------------------------------------------------------- */
+
+#if !(defined(__SSE4_2__) && defined(__x86_64__))
+static uint32_t rt_ann_crc_table[256];
+static bool rt_ann_crc_ready;
+
+static void rt_ann_crc_init(void) {
+    if (rt_ann_crc_ready) return;
+    for (uint32_t i = 0; i < 256; ++i) {
+        uint32_t c = i;
+        for (int b = 0; b < 8; ++b) c = (c & 1u) ? (c >> 1) ^ 0x82F63B78u : (c >> 1);
+        rt_ann_crc_table[i] = c;
+    }
+    rt_ann_crc_ready = true;
+}
+#endif
+
+/* Updates a running (pre-inverted) CRC32C state. */
+static uint32_t rt_ann_crc_update(uint32_t crc, const void *buf, size_t n) {
+    const uint8_t *p = (const uint8_t *)buf;
+#if defined(__SSE4_2__) && defined(__x86_64__)
+    uint64_t c64 = crc;
+    while (n >= 8) {
+        uint64_t v;
+        memcpy(&v, p, 8);
+        c64 = _mm_crc32_u64(c64, v);
+        p += 8; n -= 8;
+    }
+    crc = (uint32_t)c64;
+    while (n > 0) { crc = _mm_crc32_u8(crc, *p++); n--; }
+    return crc;
+#else
+    rt_ann_crc_init();
+    while (n > 0) { crc = rt_ann_crc_table[(crc ^ *p++) & 0xFFu] ^ (crc >> 8); n--; }
+    return crc;
+#endif
+}
+
+/* -------------------------------------------------------------------------
+ * Index table and lifecycle
+ * ------------------------------------------------------------------------- */
+
+static uint64_t rt_ann_make_handle(int slot, uint64_t gen) {
+    return (gen << RT_ANN_HANDLE_SLOT_BITS) | (uint64_t)slot;
+}
+
+static RtAnnIndex *rt_ann_lookup(uint64_t h) {
+    int slot = (int)(h & ((1u << RT_ANN_HANDLE_SLOT_BITS) - 1u));
+    uint64_t gen = h >> RT_ANN_HANDLE_SLOT_BITS;
+    if (slot <= 0 || slot >= RT_ANN_MAX_INDEXES || gen == 0) return NULL;
+    RtAnnIndex *ix = &g_rt_ann[slot];
+    if (!ix->in_use || ix->gen != gen) return NULL;
+    return ix;
+}
+
+static bool rt_ann_mapped(const RtAnnIndex *ix, const void *p) {
+    if (!ix->map_base || !p) return false;
+    const uint8_t *b = (const uint8_t *)ix->map_base;
+    const uint8_t *q = (const uint8_t *)p;
+    return q >= b && q < b + ix->map_len;
+}
+
+static void rt_ann_free_owned(RtAnnIndex *ix, void *p) {
+    if (!rt_ann_mapped(ix, p)) free(p);
+}
+
+static void rt_ann_release(RtAnnIndex *ix) {
+    free(ix->centroids);
+    free(ix->cent_t16);
+    free(ix->codebooks);
+    free(ix->cb_t16);
+    if (ix->lists) {
+        for (int64_t l = 0; l < ix->nlist; ++l) {
+            RtAnnList *L = &ix->lists[l];
+            rt_ann_free_owned(ix, L->vec);
+            rt_ann_free_owned(ix, L->codes);
+            rt_ann_free_owned(ix, L->raw);
+            rt_ann_free_owned(ix, L->ids);
+        }
+        free(ix->lists);
+    }
+    RtAnnHnsw *g = &ix->hnsw;
+    if (g->linkup) {
+        for (int64_t i = 0; i < g->cap; ++i) free(g->linkup[i]);
+        free(g->linkup);
+    }
+    rt_ann_free_owned(ix, g->vec);
+    rt_ann_free_owned(ix, g->ids);
+    free(g->levels);
+    free(g->link0);
+    for (int t = 0; t < RT_POOL_MAX_THREADS; ++t) free(ix->visited[t]);
+    if (ix->map_base) munmap(ix->map_base, ix->map_len);
+    uint64_t gen = ix->gen;
+    memset(ix, 0, sizeof(*ix));
+    ix->gen = gen;
+}
+
+/* Releases every live index (heap buffers and mmap regions); called on daemon shutdown. */
+static void rt_ann_release_all(void) {
+    for (int s = 0; s < RT_ANN_MAX_INDEXES; ++s) {
+        if (!g_rt_ann[s].in_use) continue;
+        g_rt_ann[s].in_use = false;
+        rt_ann_release(&g_rt_ann[s]);
+    }
+}
+
+static int rt_ann_alloc_index(RtState *st) {
+    if (g_rt_ann_gen_seed == 0) g_rt_ann_gen_seed = (st->handle_seed & 0xFFFFu) + 1u;
+    for (int s = 1; s < RT_ANN_MAX_INDEXES; ++s) {
+        if (!g_rt_ann[s].in_use) {
+            uint64_t gen = g_rt_ann[s].gen;
+            memset(&g_rt_ann[s], 0, sizeof(g_rt_ann[s]));
+            gen = (gen == 0) ? g_rt_ann_gen_seed++ : gen + 1;
+            gen &= (UINT64_C(1) << (60 - RT_ANN_HANDLE_SLOT_BITS)) - 1;
+            if (gen == 0) gen = 1;
+            g_rt_ann[s].gen = gen;
+            g_rt_ann[s].in_use = true;
+            g_rt_ann[s].hnsw.entry = -1;
+            g_rt_ann[s].max_id = -1;
+            return s;
+        }
+    }
+    return -1;
+}
+
+static int rt_ann_threads(RtState *st) {
+    rt_pool_init(&st->pool);
+    int nt = st->pool.nthreads;
+    if (nt < 1) nt = 1;
+    if (nt > RT_POOL_MAX_THREADS) nt = RT_POOL_MAX_THREADS;
+    return nt;
+}
+
+static int64_t rt_ann_round16(int64_t n) {
+    return (n + 15) & ~(int64_t)15;
+}
+
+/* Packs n row-major vectors (dim d) into ceil(n/16) zero-padded T16 blocks. */
+static float *rt_ann_pack_t16(const float *x, int64_t n, int64_t d) {
+    int64_t nb = (n + 15) / 16;
+    size_t cnt = 0;
+    if (__builtin_mul_overflow((size_t)(nb > 0 ? nb : 1), (size_t)d * 16u, &cnt)) return NULL;
+    float *out = (float *)calloc(cnt, sizeof(float));
+    if (!out) return NULL;
+    for (int64_t i = 0; i < n; ++i) {
+        float *blk = out + (i / 16) * d * 16;
+        int64_t lane = i % 16;
+        for (int64_t j = 0; j < d; ++j) blk[j * 16 + lane] = x[i * d + j];
+    }
+    return out;
+}
+
+/* -------------------------------------------------------------------------
+ * Deterministic k-means (shared by the IVF coarse quantizer and PQ codebooks)
+ * ------------------------------------------------------------------------- */
+
+static inline uint32_t rt_ann_minstd_next(uint32_t *s) {
+    *s = (uint32_t)(((uint64_t)(*s) * 48271u) % 2147483647u);
+    return *s;
+}
+
+typedef struct {
+    const float *x;
+    int64_t n, d, k;
+    const float *ct16;
+    int metric;
+    int32_t *assign;
+    _Atomic int64_t next;
+} RtAnnAssignCtx;
+
+/* Returns the index of the best centroid for one point (ties: smaller index). */
+static int32_t rt_ann_best_centroid(const float *xi, const float *ct16, int64_t d, int64_t k, int metric,
+                                    float *best_score) {
+    int64_t nblk = (k + 15) / 16;
+    float tmp[64];
+    float bs = INFINITY;
+    int32_t bc = 0;
+    bool have = false;
+    for (int64_t b = 0; b < nblk; b += 4) {
+        int nb = (int)((nblk - b) < 4 ? (nblk - b) : 4);
+        rt_ann_t16_raw(xi, ct16 + b * d * 16, d, nb, metric, tmp);
+        for (int t = 0; t < nb * 16; ++t) {
+            int64_t c = b * 16 + t;
+            if (c >= k) break;
+            float s = rt_ann_raw_to_score(tmp[t], metric);
+            if (!have || s < bs) { bs = s; bc = (int32_t)c; have = true; }
+        }
+    }
+    if (best_score) *best_score = bs;
+    return bc;
+}
+
+static void rt_ann_assign_worker(void *vctx, int tid, int nthreads) {
+    (void)tid; (void)nthreads;
+    RtAnnAssignCtx *c = (RtAnnAssignCtx *)vctx;
+    for (;;) {
+        int64_t i0 = atomic_fetch_add_explicit(&c->next, 64, memory_order_relaxed);
+        if (i0 >= c->n) break;
+        int64_t i1 = i0 + 64 < c->n ? i0 + 64 : c->n;
+        for (int64_t i = i0; i < i1; ++i) {
+            c->assign[i] = rt_ann_best_centroid(c->x + i * c->d, c->ct16, c->d, c->k, c->metric, NULL);
+        }
+    }
+}
+
+static void rt_ann_assign_all(RtState *st, const float *x, int64_t n, int64_t d, const float *ct16, int64_t k,
+                              int metric, int32_t *assign) {
+    RtAnnAssignCtx c;
+    c.x = x; c.n = n; c.d = d; c.k = k; c.ct16 = ct16; c.metric = metric; c.assign = assign;
+    atomic_store_explicit(&c.next, 0, memory_order_relaxed);
+    int nt = (n * k * d >= (int64_t)1 << 18) ? rt_ann_threads(st) : 1;
+    rt_pool_run(&st->pool, nt, rt_ann_assign_worker, &c);
+}
+
+typedef struct {
+    const float *x;
+    int64_t d, k;
+    const int64_t *off;    /* k+1 CSR offsets */
+    const int64_t *member; /* point indices grouped by cluster, ascending */
+    float *cent;
+    _Atomic int64_t next;
+    _Atomic int oom;
+} RtAnnUpdateCtx;
+
+static void rt_ann_update_worker(void *vctx, int tid, int nthreads) {
+    (void)tid; (void)nthreads;
+    RtAnnUpdateCtx *c = (RtAnnUpdateCtx *)vctx;
+    double *acc = (double *)malloc((size_t)c->d * sizeof(double));
+    if (!acc) { atomic_store(&c->oom, 1); return; }
+    for (;;) {
+        int64_t cl = atomic_fetch_add_explicit(&c->next, 1, memory_order_relaxed);
+        if (cl >= c->k) break;
+        int64_t a = c->off[cl], b = c->off[cl + 1];
+        if (a == b) continue;
+        for (int64_t j = 0; j < c->d; ++j) acc[j] = 0.0;
+        for (int64_t p = a; p < b; ++p) {
+            const float *xi = c->x + c->member[p] * c->d;
+            for (int64_t j = 0; j < c->d; ++j) acc[j] = acc[j] + (double)xi[j];
+        }
+        double cnt = (double)(b - a);
+        float *ce = c->cent + cl * c->d;
+        for (int64_t j = 0; j < c->d; ++j) ce[j] = (float)(acc[j] / cnt);
+    }
+    free(acc);
+}
+
+/* Deterministic k-means; writes k x d centroids into cent. Requires n >= k >= 1. */
+static bool rt_ann_kmeans(RtState *st, const float *x, int64_t n, int64_t d, int64_t k, int iters, uint64_t seed,
+                          int metric, float *cent, char *errcode, char *errbuf, size_t errsz) {
+    if (k < 1 || n < k) return rt_ann_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "k-means needs n >= k >= 1 training points");
+    int64_t *perm = (int64_t *)malloc((size_t)n * sizeof(int64_t));
+    int32_t *assign = (int32_t *)malloc((size_t)n * sizeof(int32_t));
+    int64_t *off = (int64_t *)calloc((size_t)k + 1u, sizeof(int64_t));
+    int64_t *cnt = (int64_t *)calloc((size_t)k, sizeof(int64_t));
+    if (!perm || !assign || !off || !cnt) {
+        free(perm); free(assign); free(off); free(cnt);
+        return rt_ann_err(errcode, errbuf, errsz, "ERR_OOM", "OOM in k-means");
+    }
+    for (int64_t i = 0; i < n; ++i) perm[i] = i;
+    uint32_t s = (uint32_t)(seed % 2147483646u) + 1u;
+    for (int64_t i = 0; i < k; ++i) {
+        uint32_t r = rt_ann_minstd_next(&s);
+        int64_t j = i + (int64_t)((uint64_t)r % (uint64_t)(n - i));
+        int64_t t = perm[i]; perm[i] = perm[j]; perm[j] = t;
+    }
+    for (int64_t c = 0; c < k; ++c) memcpy(cent + c * d, x + perm[c] * d, (size_t)d * sizeof(float));
+    /* After the init, perm is reused as the cluster-grouped member list. */
+    bool ok = true;
+    for (int it = 0; it < iters && ok; ++it) {
+        float *ct16 = rt_ann_pack_t16(cent, k, d);
+        if (!ct16) { ok = false; rt_ann_err(errcode, errbuf, errsz, "ERR_OOM", "OOM in k-means"); break; }
+        rt_ann_assign_all(st, x, n, d, ct16, k, metric, assign);
+        free(ct16);
+        memset(cnt, 0, (size_t)k * sizeof(int64_t));
+        for (int64_t i = 0; i < n; ++i) cnt[assign[i]]++;
+        off[0] = 0;
+        for (int64_t c = 0; c < k; ++c) off[c + 1] = off[c] + cnt[c];
+        memset(cnt, 0, (size_t)k * sizeof(int64_t));
+        for (int64_t i = 0; i < n; ++i) {
+            int32_t a = assign[i];
+            perm[off[a] + cnt[a]] = i;
+            cnt[a]++;
+        }
+        RtAnnUpdateCtx uc;
+        uc.x = x; uc.d = d; uc.k = k; uc.off = off; uc.member = perm; uc.cent = cent;
+        atomic_store_explicit(&uc.next, 0, memory_order_relaxed);
+        atomic_store_explicit(&uc.oom, 0, memory_order_relaxed);
+        int nt = (n * d >= (int64_t)1 << 16) ? rt_ann_threads(st) : 1;
+        rt_pool_run(&st->pool, nt, rt_ann_update_worker, &uc);
+        if (atomic_load(&uc.oom)) { ok = false; rt_ann_err(errcode, errbuf, errsz, "ERR_OOM", "OOM in k-means"); break; }
+        /* Empty clusters: split the largest cluster (smallest index on ties), FAISS style. */
+        const float eps = 1.0f / 1024.0f;
+        for (int64_t c = 0; c < k; ++c) {
+            if (cnt[c] != 0) continue;
+            int64_t big = 0;
+            for (int64_t b = 1; b < k; ++b) if (cnt[b] > cnt[big]) big = b;
+            float *cb = cent + big * d, *cc = cent + c * d;
+            for (int64_t j = 0; j < d; ++j) {
+                float v = cb[j];
+                if ((j & 1) == 0) { cc[j] = v * (1.0f + eps); cb[j] = v * (1.0f - eps); }
+                else { cc[j] = v * (1.0f - eps); cb[j] = v * (1.0f + eps); }
+                /* |v| near FLT_MAX: v * (1 + eps) overflows, so clamp to stay finite. */
+                if (cc[j] > FLT_MAX) cc[j] = FLT_MAX;
+                if (cc[j] < -FLT_MAX) cc[j] = -FLT_MAX;
+                if (cb[j] > FLT_MAX) cb[j] = FLT_MAX;
+                if (cb[j] < -FLT_MAX) cb[j] = -FLT_MAX;
+            }
+            cnt[c] = cnt[big] / 2;
+            cnt[big] = cnt[big] - cnt[c];
+        }
+    }
+    free(perm); free(assign); free(off); free(cnt);
+    return ok;
+}
+
+/* -------------------------------------------------------------------------
+ * List storage helpers
+ * ------------------------------------------------------------------------- */
+
+static bool rt_ann_list_reserve(RtAnnIndex *ix, RtAnnList *L, int64_t need) {
+    if (need <= L->cap) return true;
+    if (ix->readonly) return false;
+    int64_t nc = L->cap > 0 ? L->cap : 16;
+    while (nc < need) {
+        if (nc > RT_ANN_MAX_NTOTAL) return false;
+        nc *= 2;
+    }
+    nc = rt_ann_round16(nc);
+    int64_t d = ix->d;
+    if (ix->type == RT_ANN_IVF_PQ) {
+        size_t cb = (size_t)nc * (size_t)ix->pq_m;
+        uint8_t *nco = (uint8_t *)realloc(L->codes, cb);
+        if (!nco) return false;
+        memset(nco + (size_t)L->cap * (size_t)ix->pq_m, 0, cb - (size_t)L->cap * (size_t)ix->pq_m);
+        L->codes = nco;
+        if (ix->store_raw) {
+            float *nr = (float *)realloc(L->raw, (size_t)nc * (size_t)d * sizeof(float));
+            if (!nr) return false;
+            L->raw = nr;
+        }
+    } else {
+        size_t vb = (size_t)nc * (size_t)d;
+        float *nv = (float *)realloc(L->vec, vb * sizeof(float));
+        if (!nv) return false;
+        memset(nv + (size_t)L->cap * (size_t)d, 0, (vb - (size_t)L->cap * (size_t)d) * sizeof(float));
+        L->vec = nv;
+    }
+    int64_t *ni = (int64_t *)realloc(L->ids, (size_t)nc * sizeof(int64_t));
+    if (!ni) return false;
+    L->ids = ni;
+    L->cap = nc;
+    return true;
+}
+
+/* -------------------------------------------------------------------------
+ * Training
+ * ------------------------------------------------------------------------- */
+
+static bool rt_ann_train_pq(RtState *st, RtAnnIndex *ix, const float *x, int64_t n,
+                            char *errcode, char *errbuf, size_t errsz) {
+    int64_t d = ix->d, M = ix->pq_m, ds = ix->pq_dsub;
+    if (n < RT_ANN_PQ_KSUB) return rt_ann_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "IVF-PQ training needs n >= 256");
+    int32_t *assign = (int32_t *)malloc((size_t)n * sizeof(int32_t));
+    float *res = (float *)malloc((size_t)n * (size_t)d * sizeof(float));
+    float *sub = (float *)malloc((size_t)n * (size_t)ds * sizeof(float));
+    float *cb = (float *)malloc((size_t)M * RT_ANN_PQ_KSUB * (size_t)ds * sizeof(float));
+    if (!assign || !res || !sub || !cb) {
+        free(assign); free(res); free(sub); free(cb);
+        return rt_ann_err(errcode, errbuf, errsz, "ERR_OOM", "OOM in PQ training");
+    }
+    rt_ann_assign_all(st, x, n, d, ix->cent_t16, ix->nlist, ix->metric, assign);
+    for (int64_t i = 0; i < n; ++i) {
+        const float *c = ix->centroids + (int64_t)assign[i] * d;
+        for (int64_t j = 0; j < d; ++j) res[i * d + j] = x[i * d + j] - c[j];
+    }
+    if (!rt_ann_check_finite(res, n * d)) {
+        free(assign); free(res); free(sub); free(cb);
+        return rt_ann_err(errcode, errbuf, errsz, "ERR_RANGE", "IVF-PQ residuals overflow f32 (|x - centroid| > FLT_MAX)");
+    }
+    bool ok = true;
+    for (int64_t m = 0; m < M && ok; ++m) {
+        for (int64_t i = 0; i < n; ++i) memcpy(sub + i * ds, res + i * d + m * ds, (size_t)ds * sizeof(float));
+        ok = rt_ann_kmeans(st, sub, n, ds, RT_ANN_PQ_KSUB, ix->iters, ix->seed + 1u + (uint64_t)m, RT_ANN_L2,
+                           cb + m * RT_ANN_PQ_KSUB * ds, errcode, errbuf, errsz);
+    }
+    free(assign); free(res); free(sub);
+    if (!ok) { free(cb); return false; }
+    float *cbt = (float *)malloc((size_t)M * RT_ANN_PQ_KSUB * (size_t)ds * sizeof(float));
+    if (!cbt) { free(cb); return rt_ann_err(errcode, errbuf, errsz, "ERR_OOM", "OOM in PQ training"); }
+    for (int64_t m = 0; m < M; ++m) {
+        float *t = rt_ann_pack_t16(cb + m * RT_ANN_PQ_KSUB * ds, RT_ANN_PQ_KSUB, ds);
+        if (!t) { free(cb); free(cbt); return rt_ann_err(errcode, errbuf, errsz, "ERR_OOM", "OOM in PQ training"); }
+        memcpy(cbt + m * RT_ANN_PQ_KSUB * ds, t, (size_t)RT_ANN_PQ_KSUB * (size_t)ds * sizeof(float));
+        free(t);
+    }
+    free(ix->codebooks); free(ix->cb_t16);
+    ix->codebooks = cb;
+    ix->cb_t16 = cbt;
+    return true;
+}
+
+static bool rt_ann_train(RtState *st, RtAnnIndex *ix, const float *x, int64_t n,
+                         char *errcode, char *errbuf, size_t errsz) {
+    if (ix->type == RT_ANN_FLAT || ix->type == RT_ANN_HNSW) return true;
+    if (ix->ntotal > 0) return rt_ann_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "cannot retrain a non-empty IVF index");
+    if (n < ix->nlist) return rt_ann_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "IVF training needs n >= nlist");
+    float *cent = (float *)malloc((size_t)ix->nlist * (size_t)ix->d * sizeof(float));
+    if (!cent) return rt_ann_err(errcode, errbuf, errsz, "ERR_OOM", "OOM allocating centroids");
+    if (!rt_ann_kmeans(st, x, n, ix->d, ix->nlist, ix->iters, ix->seed, ix->metric, cent, errcode, errbuf, errsz)) {
+        free(cent);
+        return false;
+    }
+    float *ct16 = rt_ann_pack_t16(cent, ix->nlist, ix->d);
+    if (!ct16) { free(cent); return rt_ann_err(errcode, errbuf, errsz, "ERR_OOM", "OOM packing centroids"); }
+    free(ix->centroids); free(ix->cent_t16);
+    ix->centroids = cent;
+    ix->cent_t16 = ct16;
+    ix->trained = false;
+    if (ix->type == RT_ANN_IVF_PQ && !rt_ann_train_pq(st, ix, x, n, errcode, errbuf, errsz)) return false;
+    ix->trained = true;
+    return true;
+}
+
+/* -------------------------------------------------------------------------
+ * HNSW construction
+ * ------------------------------------------------------------------------- */
+
+static inline uint64_t rt_ann_splitmix64(uint64_t z) {
+    z += 0x9E3779B97F4A7C15ull;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    return z ^ (z >> 31);
+}
+
+static int rt_ann_hnsw_level(uint64_t seed, int64_t pos, int M) {
+    uint64_t r = rt_ann_splitmix64(seed ^ rt_ann_splitmix64((uint64_t)pos + 0x51ED2701ull));
+    double u = (double)(r >> 11) * (1.0 / 9007199254740992.0);
+    if (u <= 0.0) u = 1.0 / 9007199254740992.0;
+    double ml = 1.0 / log((double)M);
+    int lv = (int)floor(-log(u) * ml);
+    if (lv < 0) lv = 0;
+    if (lv > RT_ANN_HNSW_MAX_LEVEL) lv = RT_ANN_HNSW_MAX_LEVEL;
+    return lv;
+}
+
+static inline int32_t *rt_ann_hnsw_links(RtAnnHnsw *g, int32_t pos, int level) {
+    if (level == 0) return g->link0 + (int64_t)pos * (g->M0 + 1);
+    return g->linkup[pos] + (int64_t)(level - 1) * (g->M + 1);
+}
+
+static bool rt_ann_hnsw_reserve(RtAnnIndex *ix, int64_t need) {
+    RtAnnHnsw *g = &ix->hnsw;
+    if (need <= g->cap) return true;
+    if (ix->readonly) return false;
+    int64_t nc = g->cap > 0 ? g->cap : 1024;
+    while (nc < need) {
+        if (nc > RT_ANN_MAX_NTOTAL) return false;
+        nc *= 2;
+    }
+    if (nc > RT_ANN_MAX_NTOTAL) nc = RT_ANN_MAX_NTOTAL;
+    size_t d = (size_t)ix->d;
+    float *nv = (float *)realloc(g->vec, (size_t)nc * d * sizeof(float));
+    if (!nv) return false;
+    g->vec = nv;
+    int64_t *ni = (int64_t *)realloc(g->ids, (size_t)nc * sizeof(int64_t));
+    if (!ni) return false;
+    g->ids = ni;
+    int32_t *nl = (int32_t *)realloc(g->levels, (size_t)nc * sizeof(int32_t));
+    if (!nl) return false;
+    g->levels = nl;
+    int32_t *n0 = (int32_t *)realloc(g->link0, (size_t)nc * (size_t)(g->M0 + 1) * sizeof(int32_t));
+    if (!n0) return false;
+    /* Zero the new link rows: unused slots are saved verbatim, so they must never carry heap bytes. */
+    memset(n0 + (size_t)g->cap * (size_t)(g->M0 + 1), 0,
+           (size_t)(nc - g->cap) * (size_t)(g->M0 + 1) * sizeof(int32_t));
+    g->link0 = n0;
+    int32_t **nu = (int32_t **)realloc(g->linkup, (size_t)nc * sizeof(int32_t *));
+    if (!nu) return false;
+    for (int64_t i = g->cap; i < nc; ++i) nu[i] = NULL;
+    g->linkup = nu;
+    g->cap = nc;
+    return true;
+}
+
+/* Growable min-heap of (score, pos) used as the HNSW candidate queue. */
+typedef struct {
+    float *s;
+    int32_t *p;
+    int64_t n, cap;
+} RtAnnMinQ;
+
+static inline bool rt_ann_minq_before(float s1, int32_t p1, float s2, int32_t p2) {
+    return s1 < s2 || (s1 == s2 && p1 < p2);
+}
+
+static bool rt_ann_minq_push(RtAnnMinQ *q, float s, int32_t p) {
+    if (q->n == q->cap) {
+        int64_t nc = q->cap > 0 ? q->cap * 2 : 256;
+        float *ns = (float *)realloc(q->s, (size_t)nc * sizeof(float));
+        if (!ns) return false;
+        q->s = ns;
+        int32_t *np = (int32_t *)realloc(q->p, (size_t)nc * sizeof(int32_t));
+        if (!np) return false;
+        q->p = np;
+        q->cap = nc;
+    }
+    int64_t i = q->n++;
+    while (i > 0) {
+        int64_t par = (i - 1) / 2;
+        if (!rt_ann_minq_before(s, p, q->s[par], q->p[par])) break;
+        q->s[i] = q->s[par]; q->p[i] = q->p[par];
+        i = par;
+    }
+    q->s[i] = s; q->p[i] = p;
+    return true;
+}
+
+static void rt_ann_minq_pop(RtAnnMinQ *q, float *s, int32_t *p) {
+    *s = q->s[0]; *p = q->p[0];
+    q->n--;
+    if (q->n == 0) return;
+    float ls = q->s[q->n];
+    int32_t lp = q->p[q->n];
+    int64_t i = 0;
+    for (;;) {
+        int64_t l = 2 * i + 1, r = l + 1, w = -1;
+        if (l < q->n) w = l;
+        if (r < q->n && rt_ann_minq_before(q->s[r], q->p[r], q->s[l], q->p[l])) w = r;
+        if (w < 0 || !rt_ann_minq_before(q->s[w], q->p[w], ls, lp)) break;
+        q->s[i] = q->s[w]; q->p[i] = q->p[w];
+        i = w;
+    }
+    q->s[i] = ls; q->p[i] = lp;
+}
+
+/* Per-thread HNSW scratch: visited tags, candidate queue, result heap. */
+typedef struct {
+    uint32_t *visited;
+    uint32_t *tag;
+    RtAnnMinQ cand;
+    RtAnnHeap res;
+    float *sel_s;
+    int32_t *sel_p;
+    int64_t sel_cap;
+} RtAnnHnswScratch;
+
+static bool rt_ann_visited_prepare(RtAnnIndex *ix, int tid, int64_t n) {
+    if (ix->visited_cap[tid] < n) {
+        free(ix->visited[tid]);
+        int64_t nc = n + 1024;
+        ix->visited[tid] = (uint32_t *)calloc((size_t)nc, sizeof(uint32_t));
+        if (!ix->visited[tid]) { ix->visited_cap[tid] = 0; return false; }
+        ix->visited_cap[tid] = nc;
+        ix->visit_tag[tid] = 0;
+    }
+    return true;
+}
+
+static inline uint32_t rt_ann_next_tag(RtAnnIndex *ix, int tid) {
+    ix->visit_tag[tid]++;
+    if (ix->visit_tag[tid] == 0) {
+        memset(ix->visited[tid], 0, (size_t)ix->visited_cap[tid] * sizeof(uint32_t));
+        ix->visit_tag[tid] = 1;
+    }
+    return ix->visit_tag[tid];
+}
+
+/* Greedy descent at one upper level from *cur (ties: smaller pos). */
+static void rt_ann_hnsw_greedy(RtAnnIndex *ix, const float *q, int level, int32_t *cur, float *cur_s) {
+    RtAnnHnsw *g = &ix->hnsw;
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        int32_t *lk = rt_ann_hnsw_links(g, *cur, level);
+        int32_t cnt = lk[0];
+        for (int32_t i = 1; i <= cnt; ++i) {
+            int32_t e = lk[i];
+            float s = rt_ann_l16_score(q, g->vec + (int64_t)e * ix->d, ix->d, ix->metric);
+            if (rt_ann_minq_before(s, e, *cur_s, *cur)) { *cur = e; *cur_s = s; changed = true; }
+        }
+    }
+}
+
+/* ef-bounded best-first search on one level; results land in sc->res. The heap is keyed by
+ * (score, pos) during build (live != NULL) and when ids increase with pos (then pos order is id
+ * order); otherwise queries key it by (score, user id), so ties at the ef boundary keep the
+ * smaller user id like Flat and IVF. */
+static bool rt_ann_hnsw_search_layer(RtAnnIndex *ix, RtAnnHnswScratch *sc, uint32_t tag, const float *q,
+                                     int32_t ep, float ep_s, int level, int64_t ef,
+                                     const uint8_t *filter, int64_t fbits, int64_t nlimit,
+                                     const uint8_t *live) {
+    RtAnnHnsw *g = &ix->hnsw;
+    const bool by_id = live == NULL && g->ids_unsorted;
+    sc->cand.n = 0;
+    sc->res.n = 0;
+    sc->res.k = ef;
+    sc->visited[ep] = tag;
+    if (!rt_ann_minq_push(&sc->cand, ep_s, ep)) return false;
+    if (!filter || rt_ann_allowed(filter, fbits, g->ids[ep])) rt_ann_heap_push(&sc->res, ep_s, by_id ? g->ids[ep] : ep, ep);
+    while (sc->cand.n > 0) {
+        float cs; int32_t cp;
+        rt_ann_minq_pop(&sc->cand, &cs, &cp);
+        /* Queries stop only on a strictly worse score (hnswlib rule): the id key is unrelated to
+         * graph position, and the queue only holds candidates that improved the heap. */
+        if (sc->res.n >= ef && (by_id ? cs > sc->res.s[0] : rt_ann_after(cs, cp, sc->res.s[0], sc->res.id[0]))) break;
+        int32_t *lk = rt_ann_hnsw_links(g, cp, level);
+        int32_t cnt = lk[0];
+        for (int32_t i = 1; i <= cnt; ++i) {
+            int32_t e = lk[i];
+            if (i < cnt) {
+                /* Prefetch the next neighbor's vector and visited tag (hnswlib-style). */
+                int32_t nx = lk[i + 1];
+                if (nx >= 0 && nx < nlimit) {
+                    const char *pv = (const char *)(g->vec + (int64_t)nx * ix->d);
+                    for (int64_t off = 0; off < ix->d * 4 && off < 512; off += 64) __builtin_prefetch(pv + off, 0, 3);
+                    __builtin_prefetch(&sc->visited[nx], 0, 3);
+                }
+            }
+            if (e < 0 || e >= nlimit || sc->visited[e] == tag || (live && !live[e])) continue;
+            sc->visited[e] = tag;
+            float s = rt_ann_l16_score(q, g->vec + (int64_t)e * ix->d, ix->d, ix->metric);
+            /* The id key is only loaded on a score tie or on admission (no extra miss per distance). */
+            if (sc->res.n < ef || s < sc->res.s[0] ||
+                (s == sc->res.s[0] && (by_id ? g->ids[e] : e) < sc->res.id[0])) {
+                if (!rt_ann_minq_push(&sc->cand, s, e)) return false;
+                if (!filter || rt_ann_allowed(filter, fbits, g->ids[e])) rt_ann_heap_push(&sc->res, s, by_id ? g->ids[e] : e, e);
+            }
+        }
+    }
+    return true;
+}
+
+static bool rt_ann_sel_reserve(RtAnnHnswScratch *sc, int64_t n) {
+    if (sc->sel_cap >= n) return true;
+    float *ns = (float *)realloc(sc->sel_s, (size_t)n * sizeof(float));
+    if (!ns) return false;
+    sc->sel_s = ns;
+    int32_t *np = (int32_t *)realloc(sc->sel_p, (size_t)n * sizeof(int32_t));
+    if (!np) return false;
+    sc->sel_p = np;
+    sc->sel_cap = n;
+    return true;
+}
+
+/* hnswlib heuristic: keep candidate e (ascending order) unless a kept r is closer to e than the base. */
+static int rt_ann_hnsw_heuristic(RtAnnIndex *ix, const float *cs, const int32_t *cp, int64_t nc, int maxm,
+                                 int32_t *out) {
+    RtAnnHnsw *g = &ix->hnsw;
+    int nout = 0;
+    for (int64_t i = 0; i < nc && nout < maxm; ++i) {
+        bool good = true;
+        const float *ve = g->vec + (int64_t)cp[i] * ix->d;
+        for (int r = 0; r < nout; ++r) {
+            float dr = rt_ann_l16_score(ve, g->vec + (int64_t)out[r] * ix->d, ix->d, ix->metric);
+            if (dr < cs[i]) { good = false; break; }
+        }
+        if (good) out[nout++] = cp[i];
+    }
+    return nout;
+}
+
+typedef struct {
+    RtAnnIndex *ix;
+    const int32_t *ord; /* insertion order (level descending, then position) */
+    int64_t b0, b1;     /* batch range within ord */
+    int32_t entry;
+    int max_level;
+    int64_t nlimit;     /* storage bound for neighbor ids */
+    const uint8_t *live; /* 1 for nodes already in the frozen graph */
+    _Atomic int64_t next;
+    _Atomic int oom;
+    RtAnnHnswScratch sc[RT_POOL_MAX_THREADS];
+} RtAnnBuildCtx;
+
+static void rt_ann_hnsw_insert_one(RtAnnBuildCtx *c, RtAnnHnswScratch *sc, int tid, int64_t pos) {
+    RtAnnIndex *ix = c->ix;
+    RtAnnHnsw *g = &ix->hnsw;
+    const float *q = g->vec + pos * ix->d;
+    int L = g->levels[pos];
+    if (c->entry < 0) return;
+    int32_t cur = c->entry;
+    float cur_s = rt_ann_l16_score(q, g->vec + (int64_t)cur * ix->d, ix->d, ix->metric);
+    for (int l = c->max_level; l > L; --l) rt_ann_hnsw_greedy(ix, q, l, &cur, &cur_s);
+    int top = L < c->max_level ? L : c->max_level;
+    for (int l = top; l >= 0; --l) {
+        uint32_t tag = rt_ann_next_tag(ix, tid);
+        if (!rt_ann_hnsw_search_layer(ix, sc, tag, q, cur, cur_s, l, g->efc, NULL, 0, c->nlimit, c->live)) {
+            atomic_store(&c->oom, 1);
+            return;
+        }
+        rt_ann_heap_sort(&sc->res);
+        int64_t nc = sc->res.n;
+        if (!rt_ann_sel_reserve(sc, nc + 1)) { atomic_store(&c->oom, 1); return; }
+        for (int64_t i = 0; i < nc; ++i) { sc->sel_s[i] = sc->res.s[i]; sc->sel_p[i] = (int32_t)sc->res.id[i]; }
+        int32_t *lk = rt_ann_hnsw_links(g, (int32_t)pos, l);
+        /* FAISS IndexHNSW: a new node keeps up to 2M neighbors at level 0 and M above. */
+        int maxm = l == 0 ? g->M0 : g->M;
+        int n = rt_ann_hnsw_heuristic(ix, sc->sel_s, sc->sel_p, nc, maxm, lk + 1);
+        for (int i = n + 1; i <= maxm; ++i) lk[i] = 0;
+        lk[0] = n;
+        if (nc > 0) { cur = sc->sel_p[0]; cur_s = sc->sel_s[0]; }
+    }
+}
+
+static void rt_ann_build_search_worker(void *vctx, int tid, int nthreads) {
+    (void)nthreads;
+    RtAnnBuildCtx *c = (RtAnnBuildCtx *)vctx;
+    RtAnnHnswScratch *sc = &c->sc[tid];
+    sc->visited = c->ix->visited[tid];
+    for (;;) {
+        int64_t p = atomic_fetch_add_explicit(&c->next, 1, memory_order_relaxed);
+        if (p >= c->b1 - c->b0) break;
+        if (atomic_load_explicit(&c->oom, memory_order_relaxed)) break;
+        rt_ann_hnsw_insert_one(c, sc, tid, c->ord[c->b0 + p]);
+    }
+}
+
+typedef struct {
+    int32_t level;
+    int32_t target;
+    int32_t src;
+    int32_t seq; /* insertion rank of src within its batch */
+} RtAnnEdge;
+
+static int rt_ann_edge_cmp(const void *a, const void *b) {
+    const RtAnnEdge *x = (const RtAnnEdge *)a, *y = (const RtAnnEdge *)b;
+    if (x->level != y->level) return x->level < y->level ? -1 : 1;
+    if (x->target != y->target) return x->target < y->target ? -1 : 1;
+    if (x->seq != y->seq) return x->seq < y->seq ? -1 : 1;
+    return 0;
+}
+
+typedef struct {
+    RtAnnIndex *ix;
+    const RtAnnEdge *edges;
+    const int64_t *gstart; /* group starts, ngroups+1 */
+    int64_t ngroups;
+    _Atomic int64_t next;
+    _Atomic int oom;
+    RtAnnHnswScratch *sc;
+} RtAnnLinkCtx;
+
+static void rt_ann_build_link_worker(void *vctx, int tid, int nthreads) {
+    (void)nthreads;
+    RtAnnLinkCtx *c = (RtAnnLinkCtx *)vctx;
+    RtAnnIndex *ix = c->ix;
+    RtAnnHnsw *g = &ix->hnsw;
+    RtAnnHnswScratch *sc = &c->sc[tid];
+    int32_t tmp[2 * RT_ANN_HNSW_MAX_M + 2];
+    for (;;) {
+        int64_t gi = atomic_fetch_add_explicit(&c->next, 1, memory_order_relaxed);
+        if (gi >= c->ngroups) break;
+        for (int64_t e = c->gstart[gi]; e < c->gstart[gi + 1]; ++e) {
+            const RtAnnEdge *ed = &c->edges[e];
+            int lvl = ed->level;
+            int maxm = lvl == 0 ? g->M0 : g->M;
+            int32_t *lk = rt_ann_hnsw_links(g, ed->target, lvl);
+            int32_t cnt = lk[0];
+            bool dup = false;
+            for (int32_t i = 1; i <= cnt; ++i) if (lk[i] == ed->src) { dup = true; break; }
+            if (dup) continue;
+            if (cnt < maxm) { lk[cnt + 1] = ed->src; lk[0] = cnt + 1; continue; }
+            if (!rt_ann_sel_reserve(sc, (int64_t)cnt + 1)) { atomic_store(&c->oom, 1); return; }
+            const float *vt = g->vec + (int64_t)ed->target * ix->d;
+            RtAnnHeap *h = &sc->res;
+            h->n = 0; h->k = cnt + 1;
+            for (int32_t i = 1; i <= cnt; ++i) {
+                rt_ann_heap_push(h, rt_ann_l16_score(vt, g->vec + (int64_t)lk[i] * ix->d, ix->d, ix->metric), lk[i], 0);
+            }
+            rt_ann_heap_push(h, rt_ann_l16_score(vt, g->vec + (int64_t)ed->src * ix->d, ix->d, ix->metric), ed->src, 0);
+            rt_ann_heap_sort(h);
+            for (int64_t i = 0; i < h->n; ++i) { sc->sel_s[i] = h->s[i]; sc->sel_p[i] = (int32_t)h->id[i]; }
+            int n = rt_ann_hnsw_heuristic(ix, sc->sel_s, sc->sel_p, h->n, maxm, tmp);
+            for (int i = 0; i < n; ++i) lk[i + 1] = tmp[i];
+            /* Pruning may shrink the list: clear the dropped tail so saved files stay canonical. */
+            for (int32_t i = n + 1; i <= cnt; ++i) lk[i] = 0;
+            lk[0] = n;
+        }
+    }
+}
+
+static void rt_ann_scratch_free(RtAnnHnswScratch *sc) {
+    free(sc->cand.s); free(sc->cand.p);
+    rt_ann_heap_free(&sc->res);
+    free(sc->sel_s); free(sc->sel_p);
+    memset(sc, 0, sizeof(*sc));
+}
+
+/* Inserts positions [p0, p1) (vectors/ids/levels already stored) in deterministic batches.
+ * Like FAISS hnsw_add_vertices, nodes are inserted highest level first (ties: position order).
+ * Each batch searches a frozen graph in parallel, then reverse links are applied per
+ * (level, target) group in insertion order, so the graph never depends on the thread count.
+ * Every new node starts with empty link lists, so a mid-build OOM leaves a memory-safe graph
+ * (unlinked nodes are simply unreachable). */
+static bool rt_ann_hnsw_build(RtState *st, RtAnnIndex *ix, int64_t p0, int64_t p1,
+                              char *errcode, char *errbuf, size_t errsz) {
+    RtAnnHnsw *g = &ix->hnsw;
+    int64_t nn = p1 - p0;
+    int nt = rt_ann_threads(st);
+    int32_t *ord = (int32_t *)malloc((size_t)(nn > 0 ? nn : 1) * sizeof(int32_t));
+    uint8_t *live = (uint8_t *)calloc((size_t)(p1 > 0 ? p1 : 1), 1);
+    RtAnnBuildCtx *c = (RtAnnBuildCtx *)calloc(1, sizeof(RtAnnBuildCtx));
+    bool ok = ord && live && c;
+    for (int64_t p = p0; p < p1 && ok; ++p) {
+        int L = g->levels[p];
+        g->link0[p * (g->M0 + 1)] = 0;
+        if (L > 0) {
+            g->linkup[p] = (int32_t *)calloc((size_t)L * (size_t)(g->M + 1), sizeof(int32_t));
+            if (!g->linkup[p]) ok = false;
+        }
+    }
+    for (int t = 0; t < nt && ok; ++t) {
+        if (!rt_ann_visited_prepare(ix, t, p1)) ok = false;
+        if (ok && !rt_ann_heap_alloc(&c->sc[t].res, (int64_t)g->efc > 2 * g->M0 + 2 ? g->efc : 2 * g->M0 + 2)) ok = false;
+    }
+    if (!ok) {
+        if (c) for (int t = 0; t < nt; ++t) rt_ann_scratch_free(&c->sc[t]);
+        free(c); free(ord); free(live);
+        return rt_ann_err(errcode, errbuf, errsz, "ERR_OOM", "OOM in HNSW build setup");
+    }
+    /* Stable counting sort by level, highest first. */
+    {
+        int64_t cnt[RT_ANN_HNSW_MAX_LEVEL + 2];
+        memset(cnt, 0, sizeof(cnt));
+        for (int64_t p = p0; p < p1; ++p) cnt[RT_ANN_HNSW_MAX_LEVEL - g->levels[p] + 1]++;
+        for (int i = 1; i < RT_ANN_HNSW_MAX_LEVEL + 2; ++i) cnt[i] += cnt[i - 1];
+        for (int64_t p = p0; p < p1; ++p) ord[cnt[RT_ANN_HNSW_MAX_LEVEL - g->levels[p]]++] = (int32_t)p;
+    }
+    for (int64_t p = 0; p < p0; ++p) live[p] = 1;
+    int64_t maxb = RT_ANN_HNSW_MAX_BATCH;
+    RtAnnEdge *edges = NULL;
+    int64_t *gstart = NULL;
+    size_t ecap = 0;
+    int64_t oi = 0;
+    while (oi < nn && ok) {
+        int64_t in_graph = p0 + oi;
+        int64_t bs = in_graph / 16;
+        if (bs < 1) bs = 1;
+        if (bs > maxb) bs = maxb;
+        if (g->entry < 0) bs = 1;
+        int64_t ob1 = oi + bs < nn ? oi + bs : nn;
+        c->ix = ix; c->ord = ord; c->b0 = oi; c->b1 = ob1;
+        c->entry = g->entry; c->max_level = g->max_level; c->nlimit = p1; c->live = live;
+        atomic_store_explicit(&c->next, 0, memory_order_relaxed);
+        atomic_store_explicit(&c->oom, 0, memory_order_relaxed);
+        rt_pool_run(&st->pool, (ob1 - oi) >= 4 ? nt : 1, rt_ann_build_search_worker, c);
+        if (atomic_load(&c->oom)) { ok = false; break; }
+        /* Reverse links, grouped by (level, target) and applied in insertion order. */
+        size_t ne = 0;
+        for (int64_t i = oi; i < ob1; ++i) {
+            int32_t p = ord[i];
+            int top = g->entry < 0 ? -1 : (g->levels[p] < g->max_level ? g->levels[p] : g->max_level);
+            for (int l = 0; l <= top; ++l) ne += (size_t)rt_ann_hnsw_links(g, p, l)[0];
+        }
+        if (ne > ecap) {
+            free(edges); free(gstart);
+            ecap = ne + 1024;
+            edges = (RtAnnEdge *)malloc(ecap * sizeof(RtAnnEdge));
+            gstart = (int64_t *)malloc((ecap + 1) * sizeof(int64_t));
+            if (!edges || !gstart) { ok = false; break; }
+        }
+        size_t ei = 0;
+        for (int64_t i = oi; i < ob1; ++i) {
+            int32_t p = ord[i];
+            int top = g->entry < 0 ? -1 : (g->levels[p] < g->max_level ? g->levels[p] : g->max_level);
+            for (int l = 0; l <= top; ++l) {
+                int32_t *lk = rt_ann_hnsw_links(g, p, l);
+                for (int32_t j = 1; j <= lk[0]; ++j) {
+                    edges[ei].level = l; edges[ei].target = lk[j]; edges[ei].src = p;
+                    edges[ei].seq = (int32_t)(i - oi);
+                    ei++;
+                }
+            }
+        }
+        if (ne > 0) {
+            qsort(edges, ne, sizeof(RtAnnEdge), rt_ann_edge_cmp);
+            int64_t ng = 0;
+            for (size_t e = 0; e < ne; ++e) {
+                if (e == 0 || edges[e].level != edges[e - 1].level || edges[e].target != edges[e - 1].target) gstart[ng++] = (int64_t)e;
+            }
+            gstart[ng] = (int64_t)ne;
+            RtAnnLinkCtx lc;
+            lc.ix = ix; lc.edges = edges; lc.gstart = gstart; lc.ngroups = ng; lc.sc = c->sc;
+            atomic_store_explicit(&lc.next, 0, memory_order_relaxed);
+            atomic_store_explicit(&lc.oom, 0, memory_order_relaxed);
+            rt_pool_run(&st->pool, ng >= 64 ? nt : 1, rt_ann_build_link_worker, &lc);
+            if (atomic_load(&lc.oom)) { ok = false; break; }
+        }
+        for (int64_t i = oi; i < ob1; ++i) {
+            int32_t p = ord[i];
+            live[p] = 1;
+            if (g->entry < 0 || g->levels[p] > g->max_level) { g->entry = p; g->max_level = g->levels[p]; }
+        }
+        oi = ob1;
+    }
+    /* All new nodes are valid (possibly unlinked) graph members from here on. */
+    ix->ntotal = p1;
+    for (int t = 0; t < nt; ++t) rt_ann_scratch_free(&c->sc[t]);
+    free(c); free(edges); free(gstart); free(ord); free(live);
+    if (!ok) return rt_ann_err(errcode, errbuf, errsz, "ERR_OOM", "OOM in HNSW build (graph partially linked)");
+    return true;
+}
+
+/* -------------------------------------------------------------------------
+ * Add
+ * ------------------------------------------------------------------------- */
+
+typedef struct {
+    RtAnnIndex *ix;
+    const float *x;
+    int64_t n;
+    int32_t *assign;
+    uint8_t *codes; /* n x M */
+    _Atomic int64_t next;
+    _Atomic int oom;
+} RtAnnEncodeCtx;
+
+static void rt_ann_encode_worker(void *vctx, int tid, int nthreads) {
+    (void)tid; (void)nthreads;
+    RtAnnEncodeCtx *c = (RtAnnEncodeCtx *)vctx;
+    RtAnnIndex *ix = c->ix;
+    int64_t d = ix->d, M = ix->pq_m, ds = ix->pq_dsub;
+    float *res = (float *)malloc((size_t)d * sizeof(float));
+    if (!res) { atomic_store(&c->oom, 1); return; }
+    for (;;) {
+        int64_t i0 = atomic_fetch_add_explicit(&c->next, 32, memory_order_relaxed);
+        if (i0 >= c->n) break;
+        int64_t i1 = i0 + 32 < c->n ? i0 + 32 : c->n;
+        for (int64_t i = i0; i < i1; ++i) {
+            const float *xi = c->x + i * d;
+            int32_t a = rt_ann_best_centroid(xi, ix->cent_t16, d, ix->nlist, ix->metric, NULL);
+            c->assign[i] = a;
+            if (ix->type != RT_ANN_IVF_PQ) continue;
+            const float *ce = ix->centroids + (int64_t)a * d;
+            for (int64_t j = 0; j < d; ++j) res[j] = xi[j] - ce[j];
+            for (int64_t m = 0; m < M; ++m) {
+                int32_t code = rt_ann_best_centroid(res + m * ds, ix->cb_t16 + m * RT_ANN_PQ_KSUB * ds, ds,
+                                                    RT_ANN_PQ_KSUB, RT_ANN_L2, NULL);
+                c->codes[i * M + m] = (uint8_t)code;
+            }
+        }
+    }
+    free(res);
+}
+
+static bool rt_ann_add(RtState *st, RtAnnIndex *ix, const float *x, int64_t n, const int64_t *ids,
+                       char *errcode, char *errbuf, size_t errsz) {
+    if (ix->readonly) return rt_ann_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "index is read-only (mmap load)");
+    if (!ix->trained) return rt_ann_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "index must be trained before ANN_ADD");
+    if (n == 0) return true;
+    if (n > RT_ANN_MAX_NTOTAL - ix->ntotal) return rt_ann_err(errcode, errbuf, errsz, "ERR_RANGE", "index would exceed max ntotal");
+    int64_t base = ix->ntotal;
+    int64_t new_max = ix->max_id;
+    for (int64_t i = 0; i < n; ++i) {
+        int64_t id = ids ? ids[i] : base + i;
+        if (id < 0 || id > RT_ANN_MAX_ID) return rt_ann_err(errcode, errbuf, errsz, "ERR_RANGE", "ANN id out of range [0, 2^60)");
+        if (id > new_max) new_max = id;
+    }
+    int64_t d = ix->d;
+    if (ix->type == RT_ANN_HNSW) {
+        RtAnnHnsw *g = &ix->hnsw;
+        if (!rt_ann_hnsw_reserve(ix, base + n)) return rt_ann_err(errcode, errbuf, errsz, "ERR_OOM", "OOM growing HNSW storage");
+        memcpy(g->vec + base * d, x, (size_t)n * (size_t)d * sizeof(float));
+        for (int64_t i = 0; i < n; ++i) {
+            g->ids[base + i] = ids ? ids[i] : base + i;
+            if (base + i > 0 && g->ids[base + i] <= g->ids[base + i - 1]) g->ids_unsorted = true;
+            g->levels[base + i] = rt_ann_hnsw_level(ix->seed, base + i, g->M);
+            g->linkup[base + i] = NULL;
+        }
+        if (!rt_ann_hnsw_build(st, ix, base, base + n, errcode, errbuf, errsz)) {
+            if (ix->ntotal == base) {
+                /* Setup failed before any graph change: drop the staged nodes entirely. */
+                for (int64_t p = base; p < base + n; ++p) { free(g->linkup[p]); g->linkup[p] = NULL; }
+            } else {
+                ix->max_id = new_max;
+            }
+            return false;
+        }
+        ix->max_id = new_max;
+        return true;
+    }
+    if (ix->type == RT_ANN_FLAT) {
+        RtAnnList *L = &ix->lists[0];
+        if (!rt_ann_list_reserve(ix, L, L->n + n)) return rt_ann_err(errcode, errbuf, errsz, "ERR_OOM", "OOM growing flat storage");
+        for (int64_t i = 0; i < n; ++i) {
+            int64_t p = L->n + i;
+            float *blk = L->vec + (p / 16) * d * 16;
+            for (int64_t j = 0; j < d; ++j) blk[j * 16 + (p % 16)] = x[i * d + j];
+            L->ids[p] = ids ? ids[i] : base + i;
+        }
+        L->n += n;
+        ix->ntotal += n;
+        ix->max_id = new_max;
+        return true;
+    }
+    int32_t *assign = (int32_t *)malloc((size_t)n * sizeof(int32_t));
+    uint8_t *codes = NULL;
+    if (ix->type == RT_ANN_IVF_PQ) codes = (uint8_t *)malloc((size_t)n * (size_t)ix->pq_m);
+    if (!assign || (ix->type == RT_ANN_IVF_PQ && !codes)) {
+        free(assign); free(codes);
+        return rt_ann_err(errcode, errbuf, errsz, "ERR_OOM", "OOM in ANN_ADD");
+    }
+    RtAnnEncodeCtx ec;
+    ec.ix = ix; ec.x = x; ec.n = n; ec.assign = assign; ec.codes = codes;
+    atomic_store_explicit(&ec.next, 0, memory_order_relaxed);
+    atomic_store_explicit(&ec.oom, 0, memory_order_relaxed);
+    rt_pool_run(&st->pool, n >= 64 ? rt_ann_threads(st) : 1, rt_ann_encode_worker, &ec);
+    if (atomic_load(&ec.oom)) {
+        free(assign); free(codes);
+        return rt_ann_err(errcode, errbuf, errsz, "ERR_OOM", "OOM in ANN_ADD encode");
+    }
+    /* Reserve every touched list first so a failure leaves the index unchanged. */
+    int64_t *cnt = (int64_t *)calloc((size_t)ix->nlist, sizeof(int64_t));
+    if (!cnt) { free(assign); free(codes); return rt_ann_err(errcode, errbuf, errsz, "ERR_OOM", "OOM in ANN_ADD"); }
+    for (int64_t i = 0; i < n; ++i) cnt[assign[i]]++;
+    for (int64_t l = 0; l < ix->nlist; ++l) {
+        if (cnt[l] > 0 && !rt_ann_list_reserve(ix, &ix->lists[l], ix->lists[l].n + cnt[l])) {
+            free(cnt); free(assign); free(codes);
+            return rt_ann_err(errcode, errbuf, errsz, "ERR_OOM", "OOM growing inverted list");
+        }
+    }
+    free(cnt);
+    int64_t M = ix->pq_m;
+    for (int64_t i = 0; i < n; ++i) {
+        RtAnnList *L = &ix->lists[assign[i]];
+        int64_t p = L->n;
+        if (ix->type == RT_ANN_IVF_PQ) {
+            uint8_t *cb = L->codes + (p / 16) * M * 16;
+            for (int64_t m = 0; m < M; ++m) cb[m * 16 + (p % 16)] = codes[i * M + m];
+            if (ix->store_raw) memcpy(L->raw + p * d, x + i * d, (size_t)d * sizeof(float));
+        } else {
+            float *blk = L->vec + (p / 16) * d * 16;
+            for (int64_t j = 0; j < d; ++j) blk[j * 16 + (p % 16)] = x[i * d + j];
+        }
+        L->ids[p] = ids ? ids[i] : base + i;
+        L->n = p + 1;
+    }
+    ix->ntotal += n;
+    ix->max_id = new_max;
+    free(assign); free(codes);
+    return true;
+}
+
+/* -------------------------------------------------------------------------
+ * Search
+ * ------------------------------------------------------------------------- */
+
+typedef struct {
+    RtAnnIndex *ix;
+    const float *q;
+    int64_t nq, k, nprobe, ef, rerank;
+    const uint8_t *filter;
+    int64_t fbits;
+    const float *rr_src;
+    int64_t rr_rows;
+    float *out_d;
+    int64_t *out_l;
+    _Atomic int64_t next;
+    _Atomic int oom;
+} RtAnnSearchCtx;
+
+static void rt_ann_emit(RtAnnSearchCtx *c, int64_t qi, RtAnnHeap *h) {
+    rt_ann_heap_sort(h);
+    int64_t k = c->k;
+    float pad = c->ix->metric == RT_ANN_L2 ? INFINITY : -INFINITY;
+    for (int64_t i = 0; i < k; ++i) {
+        if (i < h->n) {
+            float s = h->s[i];
+            c->out_d[qi * k + i] = c->ix->metric == RT_ANN_L2 ? s : -s;
+            c->out_l[qi * k + i] = h->id[i];
+        } else {
+            c->out_d[qi * k + i] = pad;
+            c->out_l[qi * k + i] = -1;
+        }
+    }
+}
+
+/* Selects the nprobe best lists for query q into probe_s/probe_l (ascending). */
+static void rt_ann_coarse(RtAnnIndex *ix, const float *q, int64_t nprobe, RtAnnHeap *ph) {
+    int64_t nblk = (ix->nlist + 15) / 16;
+    float tmp[64];
+    ph->n = 0; ph->k = nprobe;
+    for (int64_t b = 0; b < nblk; b += 4) {
+        int nb = (int)((nblk - b) < 4 ? (nblk - b) : 4);
+        rt_ann_t16_raw(q, ix->cent_t16 + b * ix->d * 16, ix->d, nb, ix->metric, tmp);
+        for (int t = 0; t < nb * 16; ++t) {
+            int64_t l = b * 16 + t;
+            if (l >= ix->nlist) break;
+            rt_ann_heap_push(ph, rt_ann_raw_to_score(tmp[t], ix->metric), l, 0);
+        }
+    }
+    rt_ann_heap_sort(ph);
+}
+
+static void rt_ann_scan_flat_list(RtAnnSearchCtx *c, const RtAnnList *L, const float *q, RtAnnHeap *h) {
+    RtAnnIndex *ix = c->ix;
+    int64_t d = ix->d;
+    int64_t nblk = (L->n + 15) / 16;
+    float tmp[64];
+    for (int64_t b = 0; b < nblk; b += 4) {
+        int nb = (int)((nblk - b) < 4 ? (nblk - b) : 4);
+        rt_ann_t16_raw(q, L->vec + b * d * 16, d, nb, ix->metric, tmp);
+        int64_t lim = L->n - b * 16;
+        if (lim > nb * 16) lim = nb * 16;
+        for (int64_t t = 0; t < lim; ++t) {
+            int64_t id = L->ids[b * 16 + t];
+            float s = rt_ann_raw_to_score(tmp[t], ix->metric);
+            if (!rt_ann_heap_admits(h, s, id)) continue;
+            if (!rt_ann_allowed(c->filter, c->fbits, id)) continue;
+            rt_ann_heap_push(h, s, id, 0);
+        }
+    }
+}
+
+typedef struct {
+    RtAnnHeap h, ph, ch;
+    float *lut;
+    float *rq;
+} RtAnnQScratch;
+
+static bool rt_ann_qscratch_alloc(RtAnnQScratch *s, RtAnnSearchCtx *c) {
+    memset(s, 0, sizeof(*s));
+    int64_t kr = c->rerank > c->k ? c->rerank : c->k;
+    bool ok = rt_ann_heap_alloc(&s->h, c->k) && rt_ann_heap_alloc(&s->ph, c->nprobe > 0 ? c->nprobe : 1) &&
+              rt_ann_heap_alloc(&s->ch, kr);
+    if (ok && c->ix->type == RT_ANN_IVF_PQ) {
+        s->lut = (float *)malloc((size_t)c->ix->pq_m * RT_ANN_PQ_KSUB * sizeof(float));
+        s->rq = (float *)malloc((size_t)c->ix->d * sizeof(float));
+        ok = s->lut && s->rq;
+    }
+    return ok;
+}
+
+static void rt_ann_qscratch_free(RtAnnQScratch *s) {
+    rt_ann_heap_free(&s->h); rt_ann_heap_free(&s->ph); rt_ann_heap_free(&s->ch);
+    free(s->lut); free(s->rq);
+}
+
+/* Fills lut[M][256] with SEQ-order sub-distances of v (residual for L2, query for IP). */
+static void rt_ann_pq_lut(RtAnnIndex *ix, const float *v, float *lut) {
+    int64_t M = ix->pq_m, ds = ix->pq_dsub;
+    int metric = ix->metric == RT_ANN_L2 ? RT_ANN_L2 : RT_ANN_IP;
+    for (int64_t m = 0; m < M; ++m) {
+        const float *cbt = ix->cb_t16 + m * RT_ANN_PQ_KSUB * ds;
+        for (int64_t b = 0; b < RT_ANN_PQ_KSUB / 16; b += 4) {
+            rt_ann_t16_raw(v + m * ds, cbt + b * ds * 16, ds, 4, metric, lut + m * RT_ANN_PQ_KSUB + b * 16);
+        }
+    }
+}
+
+static void rt_ann_search_ivf_query(RtAnnSearchCtx *c, RtAnnQScratch *s, int64_t qi) {
+    RtAnnIndex *ix = c->ix;
+    const float *q = c->q + qi * ix->d;
+    s->h.n = 0;
+    if (ix->type == RT_ANN_FLAT) {
+        rt_ann_scan_flat_list(c, &ix->lists[0], q, &s->h);
+        rt_ann_emit(c, qi, &s->h);
+        return;
+    }
+    rt_ann_coarse(ix, q, c->nprobe, &s->ph);
+    if (ix->type == RT_ANN_IVF_FLAT) {
+        for (int64_t p = 0; p < s->ph.n; ++p) rt_ann_scan_flat_list(c, &ix->lists[s->ph.id[p]], q, &s->h);
+        rt_ann_emit(c, qi, &s->h);
+        return;
+    }
+    /* IVF-PQ ADC */
+    int64_t d = ix->d, M = ix->pq_m;
+    RtAnnHeap *ch = c->rerank > 0 ? &s->ch : &s->h;
+    ch->n = 0;
+    if (ix->metric == RT_ANN_IP) rt_ann_pq_lut(ix, q, s->lut);
+    float tmp[16];
+    for (int64_t p = 0; p < s->ph.n; ++p) {
+        int64_t l = s->ph.id[p];
+        const RtAnnList *L = &ix->lists[l];
+        if (L->n == 0) continue;
+        float init = 0.0f;
+        if (ix->metric == RT_ANN_L2) {
+            const float *ce = ix->centroids + l * d;
+            for (int64_t j = 0; j < d; ++j) s->rq[j] = q[j] - ce[j];
+            rt_ann_pq_lut(ix, s->rq, s->lut);
+        } else {
+            init = -s->ph.s[p];
+        }
+        int64_t nblk = (L->n + 15) / 16;
+        for (int64_t b = 0; b < nblk; ++b) {
+            rt_ann_adc16(L->codes + b * M * 16, s->lut, (int)M, init, tmp);
+            int64_t lim = L->n - b * 16;
+            if (lim > 16) lim = 16;
+            for (int64_t t = 0; t < lim; ++t) {
+                int64_t pos = b * 16 + t;
+                int64_t id = L->ids[pos];
+                float sc = rt_ann_raw_to_score(tmp[t], ix->metric);
+                if (!rt_ann_heap_admits(ch, sc, id)) continue;
+                if (!rt_ann_allowed(c->filter, c->fbits, id)) continue;
+                rt_ann_heap_push(ch, sc, id, (l << 32) | pos);
+            }
+        }
+    }
+    if (c->rerank > 0) {
+        s->h.n = 0;
+        for (int64_t i = 0; i < ch->n; ++i) {
+            const float *v = NULL;
+            int64_t id = ch->id[i];
+            if (c->rr_src) {
+                if (id < 0 || id >= c->rr_rows) continue; /* re-checked: mapped ids may change underneath */
+                v = c->rr_src + id * d;
+            } else {
+                int64_t l = ch->aux[i] >> 32, pos = ch->aux[i] & 0xFFFFFFFFll;
+                v = ix->lists[l].raw + pos * d;
+            }
+            rt_ann_heap_push(&s->h, rt_ann_raw_to_score(rt_ann_seq_raw(q, v, d, ix->metric), ix->metric), id, 0);
+        }
+    }
+    rt_ann_emit(c, qi, &s->h);
+}
+
+static void rt_ann_search_ivf_worker(void *vctx, int tid, int nthreads) {
+    (void)tid; (void)nthreads;
+    RtAnnSearchCtx *c = (RtAnnSearchCtx *)vctx;
+    RtAnnQScratch s;
+    if (!rt_ann_qscratch_alloc(&s, c)) { rt_ann_qscratch_free(&s); atomic_store(&c->oom, 1); return; }
+    for (;;) {
+        int64_t qi = atomic_fetch_add_explicit(&c->next, 1, memory_order_relaxed);
+        if (qi >= c->nq) break;
+        rt_ann_search_ivf_query(c, &s, qi);
+    }
+    rt_ann_qscratch_free(&s);
+}
+
+/* Flat search tiles 8 queries per pass so each T16 block group is reused from L1/L2. */
+#define RT_ANN_FLAT_QTILE 8
+static void rt_ann_search_flat_worker(void *vctx, int tid, int nthreads) {
+    (void)tid; (void)nthreads;
+    RtAnnSearchCtx *c = (RtAnnSearchCtx *)vctx;
+    RtAnnIndex *ix = c->ix;
+    const RtAnnList *L = &ix->lists[0];
+    int64_t d = ix->d;
+    RtAnnHeap hs[RT_ANN_FLAT_QTILE];
+    bool ok = true;
+    for (int t = 0; t < RT_ANN_FLAT_QTILE; ++t) {
+        memset(&hs[t], 0, sizeof(hs[t]));
+        if (ok && !rt_ann_heap_alloc(&hs[t], c->k)) ok = false;
+    }
+    if (!ok) {
+        for (int t = 0; t < RT_ANN_FLAT_QTILE; ++t) rt_ann_heap_free(&hs[t]);
+        atomic_store(&c->oom, 1);
+        return;
+    }
+    int64_t ntile = (c->nq + RT_ANN_FLAT_QTILE - 1) / RT_ANN_FLAT_QTILE;
+    int64_t nblk = (L->n + 15) / 16;
+    float tmp[64];
+    for (;;) {
+        int64_t ti = atomic_fetch_add_explicit(&c->next, 1, memory_order_relaxed);
+        if (ti >= ntile) break;
+        int64_t q0 = ti * RT_ANN_FLAT_QTILE;
+        int64_t nqt = c->nq - q0 < RT_ANN_FLAT_QTILE ? c->nq - q0 : RT_ANN_FLAT_QTILE;
+        for (int64_t t = 0; t < nqt; ++t) hs[t].n = 0;
+        for (int64_t b = 0; b < nblk; b += 4) {
+            int nb = (int)((nblk - b) < 4 ? (nblk - b) : 4);
+            int64_t lim = L->n - b * 16;
+            if (lim > nb * 16) lim = nb * 16;
+            for (int64_t t = 0; t < nqt; ++t) {
+                rt_ann_t16_raw(c->q + (q0 + t) * d, L->vec + b * d * 16, d, nb, ix->metric, tmp);
+                RtAnnHeap *h = &hs[t];
+                for (int64_t u = 0; u < lim; ++u) {
+                    int64_t id = L->ids[b * 16 + u];
+                    float s = rt_ann_raw_to_score(tmp[u], ix->metric);
+                    if (!rt_ann_heap_admits(h, s, id)) continue;
+                    if (!rt_ann_allowed(c->filter, c->fbits, id)) continue;
+                    rt_ann_heap_push(h, s, id, 0);
+                }
+            }
+        }
+        for (int64_t t = 0; t < nqt; ++t) rt_ann_emit(c, q0 + t, &hs[t]);
+    }
+    for (int t = 0; t < RT_ANN_FLAT_QTILE; ++t) rt_ann_heap_free(&hs[t]);
+}
+
+typedef struct {
+    RtAnnSearchCtx *c;
+    RtAnnHnswScratch sc[RT_POOL_MAX_THREADS];
+} RtAnnHnswSearchCtx;
+
+static void rt_ann_search_hnsw_worker(void *vctx, int tid, int nthreads) {
+    (void)nthreads;
+    RtAnnHnswSearchCtx *hc = (RtAnnHnswSearchCtx *)vctx;
+    RtAnnSearchCtx *c = hc->c;
+    RtAnnIndex *ix = c->ix;
+    RtAnnHnsw *g = &ix->hnsw;
+    RtAnnHnswScratch *sc = &hc->sc[tid];
+    sc->visited = ix->visited[tid];
+    RtAnnHeap fh;
+    if (!rt_ann_heap_alloc(&fh, c->k)) { rt_ann_heap_free(&fh); atomic_store(&c->oom, 1); return; }
+    int64_t ef = c->ef > c->k ? c->ef : c->k;
+    for (;;) {
+        int64_t qi = atomic_fetch_add_explicit(&c->next, 1, memory_order_relaxed);
+        if (qi >= c->nq) break;
+        const float *q = c->q + qi * ix->d;
+        int32_t cur = g->entry;
+        float cur_s = rt_ann_l16_score(q, g->vec + (int64_t)cur * ix->d, ix->d, ix->metric);
+        for (int l = g->max_level; l > 0; --l) rt_ann_hnsw_greedy(ix, q, l, &cur, &cur_s);
+        uint32_t tag = rt_ann_next_tag(ix, tid);
+        if (!rt_ann_hnsw_search_layer(ix, sc, tag, q, cur, cur_s, 0, ef, c->filter, c->fbits, ix->ntotal, NULL)) {
+            atomic_store(&c->oom, 1);
+            break;
+        }
+        fh.n = 0;
+        for (int64_t i = 0; i < sc->res.n; ++i) {
+            int64_t id = g->ids_unsorted ? sc->res.id[i] : g->ids[sc->res.id[i]];
+            rt_ann_heap_push(&fh, sc->res.s[i], id, 0);
+        }
+        rt_ann_emit(c, qi, &fh);
+    }
+    rt_ann_heap_free(&fh);
+}
+
+static bool rt_ann_search(RtState *st, RtAnnIndex *ix, RtAnnSearchCtx *c, char *errcode, char *errbuf, size_t errsz) {
+    int nt = c->nq >= 2 ? rt_ann_threads(st) : 1;
+    atomic_store_explicit(&c->next, 0, memory_order_relaxed);
+    atomic_store_explicit(&c->oom, 0, memory_order_relaxed);
+    if (ix->type == RT_ANN_HNSW) {
+        RtAnnHnswSearchCtx *hc = (RtAnnHnswSearchCtx *)calloc(1, sizeof(RtAnnHnswSearchCtx));
+        if (!hc) return rt_ann_err(errcode, errbuf, errsz, "ERR_OOM", "OOM in HNSW search");
+        hc->c = c;
+        int nt2 = rt_ann_threads(st);
+        bool ok = true;
+        int64_t ef = c->ef > c->k ? c->ef : c->k;
+        for (int t = 0; t < nt2 && ok; ++t) {
+            if (!rt_ann_visited_prepare(ix, t, ix->ntotal)) ok = false;
+            else if (!rt_ann_heap_alloc(&hc->sc[t].res, ef)) ok = false;
+        }
+        if (ok) rt_pool_run(&st->pool, nt, rt_ann_search_hnsw_worker, hc);
+        for (int t = 0; t < nt2; ++t) rt_ann_scratch_free(&hc->sc[t]);
+        free(hc);
+        if (!ok) return rt_ann_err(errcode, errbuf, errsz, "ERR_OOM", "OOM in HNSW search scratch");
+    } else if (ix->type == RT_ANN_FLAT && c->nq >= 2) {
+        rt_pool_run(&st->pool, nt, rt_ann_search_flat_worker, c);
+    } else {
+        rt_pool_run(&st->pool, nt, rt_ann_search_ivf_worker, c);
+    }
+    if (atomic_load(&c->oom)) return rt_ann_err(errcode, errbuf, errsz, "ERR_OOM", "OOM in ANN search worker");
+    return true;
+}
+
+/* -------------------------------------------------------------------------
+ * Persistence: "ALIENANN" v1, 64-byte aligned sections, CRC32C trailer
+ * ------------------------------------------------------------------------- */
+
+#define RT_ANN_TAG(a, b, c, d) ((uint32_t)(a) | ((uint32_t)(b) << 8) | ((uint32_t)(c) << 16) | ((uint32_t)(d) << 24))
+
+typedef struct {
+    int fd;
+    uint32_t crc;
+    uint64_t off;
+    bool ok;
+} RtAnnWriter;
+
+static void rt_ann_w(RtAnnWriter *w, const void *buf, size_t n) {
+    if (!w->ok || n == 0) return;
+    w->crc = rt_ann_crc_update(w->crc, buf, n);
+    const uint8_t *p = (const uint8_t *)buf;
+    while (n > 0) {
+        size_t chunk = n > ((size_t)1 << 26) ? ((size_t)1 << 26) : n;
+        if (!rt_write_file_all(w->fd, p, chunk)) { w->ok = false; return; }
+        p += chunk; n -= chunk;
+    }
+}
+
+static void rt_ann_wput(RtAnnWriter *w, const void *buf, size_t n) {
+    rt_ann_w(w, buf, n);
+    w->off += n;
+}
+
+static void rt_ann_wpad(RtAnnWriter *w) {
+    static const uint8_t zeros[64] = {0};
+    size_t r = (size_t)(w->off % 64u);
+    if (r) rt_ann_wput(w, zeros, 64u - r);
+}
+
+static void rt_ann_wsec(RtAnnWriter *w, uint32_t tag, uint64_t len) {
+    uint8_t h[RT_ANN_SEC_HDR];
+    memset(h, 0, sizeof(h));
+    memcpy(h, &tag, 4);
+    memcpy(h + 8, &len, 8);
+    rt_ann_wpad(w);
+    rt_ann_wput(w, h, sizeof(h));
+}
+
+typedef struct {
+    char magic[8];
+    uint32_t version, type, metric, flags;
+    int64_t d, ntotal, nlist, pq_m, pq_nbits, hnsw_m, hnsw_m0, hnsw_efc, hnsw_max_level, hnsw_entry;
+    uint64_t seed;
+    int64_t iters;
+} RtAnnFileHdr;
+
+static bool rt_ann_save(RtAnnIndex *ix, const char *path, uint64_t *out_bytes,
+                        char *errcode, char *errbuf, size_t errsz) {
+    if (!path || path[0] != '/' || strlen(path) > PATH_MAX - 64) {
+        return rt_ann_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "ANN_SAVE path must be absolute");
+    }
+    if (!ix->trained) return rt_ann_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "cannot save an untrained index");
+    char tmp[PATH_MAX];
+    snprintf(tmp, sizeof(tmp), "%s.tmp.%ld", path, (long)getpid());
+    int fd = open(tmp, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return rt_ann_err(errcode, errbuf, errsz, "ERR_IO", "ANN_SAVE cannot create temp file");
+    RtAnnWriter w;
+    w.fd = fd; w.crc = 0xFFFFFFFFu; w.off = 0; w.ok = true;
+    uint8_t hb[RT_ANN_FILE_HDR];
+    memset(hb, 0, sizeof(hb));
+    RtAnnFileHdr h;
+    memset(&h, 0, sizeof(h));
+    memcpy(h.magic, "ALIENANN", 8);
+    h.version = 1; h.type = (uint32_t)ix->type; h.metric = (uint32_t)ix->metric; h.flags = ix->store_raw ? 1u : 0u;
+    h.d = ix->d; h.ntotal = ix->ntotal; h.nlist = ix->nlist; h.pq_m = ix->pq_m; h.pq_nbits = ix->pq_nbits;
+    h.hnsw_m = ix->hnsw.M; h.hnsw_m0 = ix->hnsw.M0; h.hnsw_efc = ix->hnsw.efc; h.hnsw_max_level = ix->hnsw.max_level;
+    h.hnsw_entry = ix->hnsw.entry; h.seed = ix->seed; h.iters = ix->iters;
+    memcpy(hb, &h, sizeof(h));
+    rt_ann_wput(&w, hb, sizeof(hb));
+    int64_t d = ix->d;
+    if (ix->type == RT_ANN_HNSW) {
+        RtAnnHnsw *g = &ix->hnsw;
+        int64_t n = ix->ntotal;
+        rt_ann_wsec(&w, RT_ANN_TAG('I', 'D', 'S', ' '), (uint64_t)n * 8u);
+        rt_ann_wput(&w, g->ids, (size_t)n * 8u);
+        rt_ann_wsec(&w, RT_ANN_TAG('V', 'E', 'C', 'R'), (uint64_t)n * (uint64_t)d * 4u);
+        rt_ann_wput(&w, g->vec, (size_t)n * (size_t)d * 4u);
+        rt_ann_wsec(&w, RT_ANN_TAG('L', 'E', 'V', 'L'), (uint64_t)n * 4u);
+        rt_ann_wput(&w, g->levels, (size_t)n * 4u);
+        rt_ann_wsec(&w, RT_ANN_TAG('L', 'N', 'K', '0'), (uint64_t)n * (uint64_t)(g->M0 + 1) * 4u);
+        rt_ann_wput(&w, g->link0, (size_t)n * (size_t)(g->M0 + 1) * 4u);
+        uint64_t up = 0;
+        for (int64_t i = 0; i < n; ++i) up += (uint64_t)g->levels[i] * (uint64_t)(g->M + 1) * 4u;
+        rt_ann_wsec(&w, RT_ANN_TAG('L', 'N', 'K', 'U'), up);
+        for (int64_t i = 0; i < n; ++i) {
+            if (g->levels[i] > 0) rt_ann_wput(&w, g->linkup[i], (size_t)g->levels[i] * (size_t)(g->M + 1) * 4u);
+        }
+    } else {
+        if (ix->type != RT_ANN_FLAT) {
+            rt_ann_wsec(&w, RT_ANN_TAG('C', 'E', 'N', 'T'), (uint64_t)ix->nlist * (uint64_t)d * 4u);
+            rt_ann_wput(&w, ix->centroids, (size_t)ix->nlist * (size_t)d * 4u);
+        }
+        rt_ann_wsec(&w, RT_ANN_TAG('L', 'S', 'I', 'Z'), (uint64_t)ix->nlist * 8u);
+        for (int64_t l = 0; l < ix->nlist; ++l) rt_ann_wput(&w, &ix->lists[l].n, 8u);
+        rt_ann_wsec(&w, RT_ANN_TAG('I', 'D', 'S', ' '), (uint64_t)ix->ntotal * 8u);
+        for (int64_t l = 0; l < ix->nlist; ++l) rt_ann_wput(&w, ix->lists[l].ids, (size_t)ix->lists[l].n * 8u);
+        uint64_t tb = 0;
+        for (int64_t l = 0; l < ix->nlist; ++l) tb += (uint64_t)((ix->lists[l].n + 15) / 16);
+        if (ix->type == RT_ANN_IVF_PQ) {
+            int64_t M = ix->pq_m;
+            rt_ann_wsec(&w, RT_ANN_TAG('C', 'B', 'K', ' '), (uint64_t)M * RT_ANN_PQ_KSUB * (uint64_t)ix->pq_dsub * 4u);
+            rt_ann_wput(&w, ix->codebooks, (size_t)M * RT_ANN_PQ_KSUB * (size_t)ix->pq_dsub * 4u);
+            rt_ann_wsec(&w, RT_ANN_TAG('C', 'O', 'D', 'E'), tb * 16u * (uint64_t)M);
+            for (int64_t l = 0; l < ix->nlist; ++l) {
+                rt_ann_wput(&w, ix->lists[l].codes, (size_t)((ix->lists[l].n + 15) / 16) * 16u * (size_t)M);
+            }
+            if (ix->store_raw) {
+                rt_ann_wsec(&w, RT_ANN_TAG('R', 'A', 'W', ' '), (uint64_t)ix->ntotal * (uint64_t)d * 4u);
+                for (int64_t l = 0; l < ix->nlist; ++l) {
+                    rt_ann_wput(&w, ix->lists[l].raw, (size_t)ix->lists[l].n * (size_t)d * 4u);
+                }
+            }
+        } else {
+            rt_ann_wsec(&w, RT_ANN_TAG('V', 'E', 'C', 'T'), tb * 16u * (uint64_t)d * 4u);
+            for (int64_t l = 0; l < ix->nlist; ++l) {
+                rt_ann_wput(&w, ix->lists[l].vec, (size_t)((ix->lists[l].n + 15) / 16) * 16u * (size_t)d * 4u);
+            }
+        }
+    }
+    rt_ann_wpad(&w);
+    uint8_t tr[RT_ANN_TRAILER];
+    uint64_t total = w.off + RT_ANN_TRAILER;
+    uint32_t crc = w.crc ^ 0xFFFFFFFFu;
+    uint32_t endtag = RT_ANN_TAG('A', 'E', 'N', 'D');
+    memcpy(tr, &total, 8);
+    memcpy(tr + 8, &crc, 4);
+    memcpy(tr + 12, &endtag, 4);
+    if (w.ok && !rt_write_file_all(fd, tr, sizeof(tr))) w.ok = false;
+    if (w.ok && fsync(fd) != 0) w.ok = false;
+    if (close(fd) != 0) w.ok = false;
+    if (!w.ok || rename(tmp, path) != 0) {
+        unlink(tmp);
+        return rt_ann_err(errcode, errbuf, errsz, "ERR_IO", "ANN_SAVE write failed");
+    }
+    *out_bytes = total;
+    return true;
+}
+
+typedef struct {
+    const uint8_t *base;
+    size_t lim; /* end of section area (file size minus trailer) */
+    size_t off;
+} RtAnnReader;
+
+/* Reads one section header, checks tag and exact length, returns its payload pointer. */
+static const uint8_t *rt_ann_rsec(RtAnnReader *r, uint32_t tag, uint64_t expect) {
+    size_t o = (r->off + 63u) & ~(size_t)63u;
+    if (o < r->off || o > r->lim || r->lim - o < RT_ANN_SEC_HDR) return NULL;
+    uint32_t t;
+    uint64_t len;
+    memcpy(&t, r->base + o, 4);
+    memcpy(&len, r->base + o + 8, 8);
+    if (t != tag || len != expect) return NULL;
+    size_t p = o + RT_ANN_SEC_HDR;
+    if (len > (uint64_t)(r->lim - p)) return NULL;
+    r->off = p + (size_t)len;
+    return r->base + p;
+}
+
+static bool rt_ann_mul3(uint64_t a, uint64_t b, uint64_t c, uint64_t *out) {
+    uint64_t t;
+    if (__builtin_mul_overflow(a, b, &t) || __builtin_mul_overflow(t, c, out)) return false;
+    return true;
+}
+
+static void *rt_ann_dup(const void *src, size_t n) {
+    void *p = malloc(n > 0 ? n : 1);
+    if (p && n > 0) memcpy(p, src, n);
+    return p;
+}
+
+/* Copies n bytes into a zero-padded buffer of cap >= n bytes (list capacity). */
+static void *rt_ann_dup_cap(const void *src, size_t n, size_t cap) {
+    void *p = calloc(cap > 0 ? cap : 1, 1);
+    if (p && n > 0) memcpy(p, src, n);
+    return p;
+}
+
+static bool rt_ann_load(RtState *st, const char *path, bool use_mmap, uint64_t *out_h,
+                        char *errcode, char *errbuf, size_t errsz) {
+    if (!path || path[0] != '/') return rt_ann_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "ANN_LOAD path must be absolute");
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return rt_ann_err(errcode, errbuf, errsz, "ERR_IO", "ANN_LOAD cannot open file");
+    struct stat sb;
+    if (fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode) || sb.st_size < RT_ANN_FILE_HDR + RT_ANN_TRAILER) {
+        close(fd);
+        return rt_ann_err(errcode, errbuf, errsz, "ERR_IO", "ANN_LOAD file too small or not regular");
+    }
+    size_t fsz = (size_t)sb.st_size;
+    void *map = mmap(NULL, fsz, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (map == MAP_FAILED) return rt_ann_err(errcode, errbuf, errsz, "ERR_IO", "ANN_LOAD mmap failed");
+    const uint8_t *b = (const uint8_t *)map;
+    const char *why = NULL;
+    uint64_t total;
+    uint32_t crc, endtag;
+    memcpy(&total, b + fsz - 16, 8);
+    memcpy(&crc, b + fsz - 8, 4);
+    memcpy(&endtag, b + fsz - 4, 4);
+    RtAnnFileHdr h;
+    memcpy(&h, b, sizeof(h));
+    if (endtag != RT_ANN_TAG('A', 'E', 'N', 'D') || total != (uint64_t)fsz) why = "bad trailer or truncated file";
+    else if ((rt_ann_crc_update(0xFFFFFFFFu, b, fsz - RT_ANN_TRAILER) ^ 0xFFFFFFFFu) != crc) why = "checksum mismatch";
+    else if (memcmp(h.magic, "ALIENANN", 8) != 0 || h.version != 1) why = "bad magic or version";
+    else if (h.type > RT_ANN_HNSW || h.metric > RT_ANN_IP || h.flags > 1u) why = "bad type, metric or flags";
+    else if (h.d < 1 || h.d > RT_ANN_MAX_D || h.ntotal < 0 || h.ntotal > RT_ANN_MAX_NTOTAL) why = "bad d or ntotal";
+    else if (h.iters < 0 || h.iters > RT_ANN_MAX_ITERS) why = "bad iters";
+    if (why) {
+        munmap(map, fsz);
+        return rt_ann_err(errcode, errbuf, errsz, "ERR_IO", why);
+    }
+    int slot = rt_ann_alloc_index(st);
+    if (slot < 0) { munmap(map, fsz); return rt_ann_err(errcode, errbuf, errsz, "ERR_LIMIT", "ANN index table full"); }
+    RtAnnIndex *ix = &g_rt_ann[slot];
+    /* Own the mapping from here on: rt_ann_release() skips borrowed pointers and unmaps it. */
+    ix->map_base = map;
+    ix->map_len = fsz;
+    ix->type = (int)h.type; ix->metric = (int)h.metric; ix->d = h.d; ix->seed = h.seed; ix->iters = (int)h.iters;
+    ix->store_raw = h.flags == 1u; ix->trained = true;
+    RtAnnReader r;
+    r.base = b; r.lim = fsz - RT_ANN_TRAILER; r.off = RT_ANN_FILE_HDR;
+    int64_t d = h.d, n = h.ntotal;
+    uint64_t sz = 0;
+    bool keep_map = false;
+    if (h.type == RT_ANN_HNSW) {
+        RtAnnHnsw *g = &ix->hnsw;
+        if (h.hnsw_m < 2 || h.hnsw_m > RT_ANN_HNSW_MAX_M || h.hnsw_m0 != 2 * h.hnsw_m || h.hnsw_efc < 1 ||
+            h.hnsw_efc > RT_ANN_MAX_EF || h.hnsw_max_level < 0 || h.hnsw_max_level > RT_ANN_HNSW_MAX_LEVEL ||
+            (n == 0 && (h.hnsw_entry != -1 || h.hnsw_max_level != 0)) || (n > 0 && (h.hnsw_entry < 0 || h.hnsw_entry >= n)) ||
+            h.flags != 0u) { why = "bad HNSW header"; goto fail; }
+        g->M = (int)h.hnsw_m; g->M0 = (int)h.hnsw_m0; g->efc = (int)h.hnsw_efc;
+        g->max_level = (int)h.hnsw_max_level; g->entry = (int32_t)h.hnsw_entry;
+        const uint8_t *pids = rt_ann_rsec(&r, RT_ANN_TAG('I', 'D', 'S', ' '), (uint64_t)n * 8u);
+        if (!pids || !rt_ann_mul3((uint64_t)n, (uint64_t)d, 4u, &sz)) { why = "bad IDS section"; goto fail; }
+        const uint8_t *pvec = rt_ann_rsec(&r, RT_ANN_TAG('V', 'E', 'C', 'R'), sz);
+        const uint8_t *plev = pvec ? rt_ann_rsec(&r, RT_ANN_TAG('L', 'E', 'V', 'L'), (uint64_t)n * 4u) : NULL;
+        const uint8_t *pl0 = plev ? rt_ann_rsec(&r, RT_ANN_TAG('L', 'N', 'K', '0'), (uint64_t)n * (uint64_t)(g->M0 + 1) * 4u) : NULL;
+        if (!pl0) { why = "bad HNSW vector/level/link0 section"; goto fail; }
+        if (!rt_ann_check_finite((const float *)(const void *)pvec, n * d)) { why = "non-finite HNSW vectors"; goto fail; }
+        int64_t cap = n > 0 ? n : 1;
+        g->cap = n; /* every per-node array below holds exactly n entries */
+        g->levels = (int32_t *)rt_ann_dup(plev, (size_t)n * 4u);
+        g->link0 = (int32_t *)rt_ann_dup(pl0, (size_t)n * (size_t)(g->M0 + 1) * 4u);
+        g->linkup = (int32_t **)calloc((size_t)cap, sizeof(int32_t *));
+        if (!g->levels || !g->link0 || !g->linkup) { why = "OOM"; goto fail; }
+        uint64_t up = 0;
+        int maxl = 0;
+        for (int64_t i = 0; i < n; ++i) {
+            int32_t lv = g->levels[i];
+            if (lv < 0 || lv > RT_ANN_HNSW_MAX_LEVEL) { why = "bad HNSW level"; goto fail; }
+            if (lv > maxl) maxl = lv;
+            up += (uint64_t)lv * (uint64_t)(g->M + 1) * 4u;
+        }
+        if (n > 0 && (maxl != g->max_level || g->levels[g->entry] != g->max_level)) { why = "bad HNSW entry level"; goto fail; }
+        const uint8_t *pup = rt_ann_rsec(&r, RT_ANN_TAG('L', 'N', 'K', 'U'), up);
+        if (!pup) { why = "bad LNKU section"; goto fail; }
+        for (int64_t i = 0; i < n; ++i) {
+            int32_t *lk = g->link0 + i * (g->M0 + 1);
+            if (lk[0] < 0 || lk[0] > g->M0) { why = "bad HNSW link count"; goto fail; }
+            for (int32_t j = 1; j <= lk[0]; ++j) if (lk[j] < 0 || lk[j] >= n) { why = "bad HNSW link"; goto fail; }
+            for (int32_t j = lk[0] + 1; j <= g->M0; ++j) lk[j] = 0; /* canonical zero padding */
+        }
+        size_t uo = 0;
+        for (int64_t i = 0; i < n; ++i) {
+            int32_t lv = g->levels[i];
+            if (lv == 0) continue;
+            size_t bytes = (size_t)lv * (size_t)(g->M + 1) * 4u;
+            g->linkup[i] = (int32_t *)rt_ann_dup(pup + uo, bytes);
+            if (!g->linkup[i]) { why = "OOM"; goto fail; }
+            uo += bytes;
+            for (int32_t l = 0; l < lv; ++l) {
+                int32_t *lk = g->linkup[i] + (int64_t)l * (g->M + 1);
+                if (lk[0] < 0 || lk[0] > g->M) { why = "bad HNSW upper link count"; goto fail; }
+                for (int32_t j = 1; j <= lk[0]; ++j) {
+                    if (lk[j] < 0 || lk[j] >= n || g->levels[lk[j]] < l + 1) { why = "bad HNSW upper link"; goto fail; }
+                }
+                for (int32_t j = lk[0] + 1; j <= g->M; ++j) lk[j] = 0;
+            }
+        }
+        if (use_mmap) {
+            g->ids = (int64_t *)(uintptr_t)pids;
+            g->vec = (float *)(uintptr_t)pvec;
+            keep_map = true;
+        } else {
+            g->ids = (int64_t *)rt_ann_dup(pids, (size_t)n * 8u);
+            g->vec = (float *)rt_ann_dup(pvec, (size_t)sz);
+            if (!g->ids || !g->vec) { why = "OOM"; goto fail; }
+        }
+        for (int64_t i = 0; i < n; ++i) {
+            int64_t id;
+            memcpy(&id, pids + i * 8, 8);
+            if (id < 0 || id > RT_ANN_MAX_ID) { why = "bad id"; goto fail; }
+            if (i > 0 && id <= ix->max_id) g->ids_unsorted = true;
+            if (id > ix->max_id) ix->max_id = id;
+        }
+        ix->nlist = 0;
+    } else {
+        int64_t nlist = h.nlist;
+        if (h.type == RT_ANN_FLAT ? nlist != 1 : (nlist < 1 || nlist > RT_ANN_MAX_NLIST)) { why = "bad nlist"; goto fail; }
+        int64_t M = 0, ds = 0;
+        if (h.type == RT_ANN_IVF_PQ) {
+            M = h.pq_m;
+            if (M < 1 || M > RT_ANN_PQ_MAX_M || d % M != 0 || h.pq_nbits != 8) { why = "bad PQ header"; goto fail; }
+            ds = d / M;
+        } else if (h.flags != 0) { why = "bad flags"; goto fail; }
+        ix->nlist = nlist; ix->pq_m = (int)M; ix->pq_nbits = (int)h.pq_nbits; ix->pq_dsub = (int)ds;
+        if (h.type != RT_ANN_FLAT) {
+            if (!rt_ann_mul3((uint64_t)nlist, (uint64_t)d, 4u, &sz)) { why = "bad CENT size"; goto fail; }
+            const uint8_t *pc = rt_ann_rsec(&r, RT_ANN_TAG('C', 'E', 'N', 'T'), sz);
+            if (!pc) { why = "bad CENT section"; goto fail; }
+            if (!rt_ann_check_finite((const float *)(const void *)pc, nlist * d)) { why = "non-finite centroids"; goto fail; }
+            ix->centroids = (float *)rt_ann_dup(pc, (size_t)sz);
+            if (!ix->centroids) { why = "OOM"; goto fail; }
+            ix->cent_t16 = rt_ann_pack_t16(ix->centroids, nlist, d);
+            if (!ix->cent_t16) { why = "OOM"; goto fail; }
+        }
+        const uint8_t *ps = rt_ann_rsec(&r, RT_ANN_TAG('L', 'S', 'I', 'Z'), (uint64_t)nlist * 8u);
+        if (!ps) { why = "bad LSIZ section"; goto fail; }
+        ix->lists = (RtAnnList *)calloc((size_t)nlist, sizeof(RtAnnList));
+        if (!ix->lists) { why = "OOM"; goto fail; }
+        int64_t sum = 0;
+        uint64_t tb = 0;
+        for (int64_t l = 0; l < nlist; ++l) {
+            int64_t ln;
+            memcpy(&ln, ps + l * 8, 8);
+            if (ln < 0 || ln > n - sum) { why = "bad list size"; goto fail; }
+            sum += ln;
+            ix->lists[l].n = ln;
+            tb += (uint64_t)((ln + 15) / 16);
+        }
+        if (sum != n) { why = "list sizes do not sum to ntotal"; goto fail; }
+        const uint8_t *pids = rt_ann_rsec(&r, RT_ANN_TAG('I', 'D', 'S', ' '), (uint64_t)n * 8u);
+        if (!pids) { why = "bad IDS section"; goto fail; }
+        for (int64_t i = 0; i < n; ++i) {
+            int64_t id;
+            memcpy(&id, pids + i * 8, 8);
+            if (id < 0 || id > RT_ANN_MAX_ID) { why = "bad id"; goto fail; }
+            if (id > ix->max_id) ix->max_id = id;
+        }
+        const uint8_t *pcb = NULL, *pcodes = NULL, *praw = NULL, *pvec = NULL;
+        if (h.type == RT_ANN_IVF_PQ) {
+            if (!rt_ann_mul3((uint64_t)M * RT_ANN_PQ_KSUB, (uint64_t)ds, 4u, &sz)) { why = "bad CBK size"; goto fail; }
+            pcb = rt_ann_rsec(&r, RT_ANN_TAG('C', 'B', 'K', ' '), sz);
+            if (!pcb || !rt_ann_mul3(tb, 16u, (uint64_t)M, &sz)) { why = "bad CBK section"; goto fail; }
+            if (!rt_ann_check_finite((const float *)(const void *)pcb, M * RT_ANN_PQ_KSUB * ds)) { why = "non-finite codebooks"; goto fail; }
+            pcodes = rt_ann_rsec(&r, RT_ANN_TAG('C', 'O', 'D', 'E'), sz);
+            if (!pcodes) { why = "bad CODE section"; goto fail; }
+            if (ix->store_raw) {
+                if (!rt_ann_mul3((uint64_t)n, (uint64_t)d, 4u, &sz)) { why = "bad RAW size"; goto fail; }
+                praw = rt_ann_rsec(&r, RT_ANN_TAG('R', 'A', 'W', ' '), sz);
+                if (!praw) { why = "bad RAW section"; goto fail; }
+                if (!rt_ann_check_finite((const float *)(const void *)praw, n * d)) { why = "non-finite RAW vectors"; goto fail; }
+            }
+            ix->codebooks = (float *)rt_ann_dup(pcb, (size_t)M * RT_ANN_PQ_KSUB * (size_t)ds * 4u);
+            ix->cb_t16 = (float *)malloc((size_t)M * RT_ANN_PQ_KSUB * (size_t)ds * 4u);
+            if (!ix->codebooks || !ix->cb_t16) { why = "OOM"; goto fail; }
+            for (int64_t m = 0; m < M; ++m) {
+                float *t = rt_ann_pack_t16(ix->codebooks + m * RT_ANN_PQ_KSUB * ds, RT_ANN_PQ_KSUB, ds);
+                if (!t) { why = "OOM"; goto fail; }
+                memcpy(ix->cb_t16 + m * RT_ANN_PQ_KSUB * ds, t, (size_t)RT_ANN_PQ_KSUB * (size_t)ds * 4u);
+                free(t);
+            }
+        } else {
+            if (!rt_ann_mul3(tb, 16u, (uint64_t)d * 4u, &sz)) { why = "bad VECT size"; goto fail; }
+            pvec = rt_ann_rsec(&r, RT_ANN_TAG('V', 'E', 'C', 'T'), sz);
+            if (!pvec) { why = "bad VECT section"; goto fail; }
+            if (!rt_ann_check_finite((const float *)(const void *)pvec, (int64_t)tb * 16 * d)) { why = "non-finite vectors"; goto fail; }
+        }
+        size_t io = 0, bo = 0, ro = 0;
+        for (int64_t l = 0; l < nlist; ++l) {
+            RtAnnList *L = &ix->lists[l];
+            int64_t ln = L->n;
+            int64_t padn = rt_ann_round16(ln);
+            size_t ib = (size_t)ln * 8u;
+            size_t blk_bytes = (h.type == RT_ANN_IVF_PQ) ? (size_t)padn * (size_t)M : (size_t)padn * (size_t)d * 4u;
+            size_t rb = ix->store_raw ? (size_t)ln * (size_t)d * 4u : 0u;
+            if (use_mmap) {
+                L->ids = (int64_t *)(uintptr_t)(pids + io);
+                if (h.type == RT_ANN_IVF_PQ) L->codes = (uint8_t *)(uintptr_t)(pcodes + bo);
+                else L->vec = (float *)(uintptr_t)(pvec + bo);
+                if (praw) L->raw = (float *)(uintptr_t)(praw + ro);
+                L->cap = 0;
+                keep_map = true;
+            } else {
+                L->cap = padn;
+                L->ids = (int64_t *)rt_ann_dup_cap(pids + io, ib, (size_t)padn * 8u);
+                if (h.type == RT_ANN_IVF_PQ) L->codes = (uint8_t *)rt_ann_dup(pcodes + bo, blk_bytes);
+                else L->vec = (float *)rt_ann_dup(pvec + bo, blk_bytes);
+                if (praw) L->raw = (float *)rt_ann_dup_cap(praw + ro, rb, (size_t)padn * (size_t)d * 4u);
+                if (!L->ids || (h.type == RT_ANN_IVF_PQ ? !L->codes : !L->vec) || (praw && !L->raw)) { why = "OOM"; goto fail; }
+            }
+            io += ib; bo += blk_bytes; ro += rb;
+        }
+    }
+    if (((r.off + 63u) & ~(size_t)63u) != r.lim) { why = "trailing bytes after last section"; goto fail; }
+    ix->ntotal = n;
+    if (keep_map) {
+        ix->readonly = true;
+    } else {
+        munmap(map, fsz);
+        ix->map_base = NULL;
+        ix->map_len = 0;
+    }
+    *out_h = rt_ann_make_handle(slot, ix->gen);
+    return true;
+fail:
+    ix->in_use = false;
+    rt_ann_release(ix);
+    return rt_ann_err(errcode, errbuf, errsz, strcmp(why, "OOM") == 0 ? "ERR_OOM" : "ERR_IO", why);
+}
+
+/* -------------------------------------------------------------------------
+ * RPC verbs
+ * ------------------------------------------------------------------------- */
+
+static bool rt_ann_parse_handle_tok(const char *tok, uint64_t *out) {
+    if (!tok) return false;
+    if (strncmp(tok, "h:", 2) == 0) tok += 2;
+    return rt_parse_u64(tok, out);
+}
+
+/* Matches "key=value"; returns the value pointer or NULL. */
+static const char *rt_ann_kv(const char *tok, const char *key) {
+    size_t kl = strlen(key);
+    if (strncmp(tok, key, kl) == 0 && tok[kl] == '=') return tok + kl + 1;
+    return NULL;
+}
+
+static bool rt_ann_kv_i64(const char *tok, const char *key, int64_t lo, int64_t hi, int64_t *out, bool *matched, bool *bad) {
+    const char *v = rt_ann_kv(tok, key);
+    if (!v) return false;
+    *matched = true;
+    int64_t x = 0;
+    if (!rt_parse_i64(v, &x) || x < lo || x > hi) { *bad = true; return true; }
+    *out = x;
+    return true;
+}
+
+/* Resolves a CPU f32 tensor handle with exactly cnt elements. */
+static const float *rt_ann_f32_arg(RtState *st, const char *tok, int64_t cnt, const char *what,
+                                   char *errcode, char *errbuf, size_t errsz) {
+    uint64_t h = 0;
+    if (!rt_ann_parse_handle_tok(tok, &h)) { rt_ann_err(errcode, errbuf, errsz, "ERR_PARSE", what); return NULL; }
+    RtSlot *s = rt_lookup_handle(st, h);
+    if (!s) { rt_ann_err(errcode, errbuf, errsz, "ERR_STALE_HANDLE", what); return NULL; }
+    if (s->is_cuda || s->dtype != DT_F32) { rt_ann_err(errcode, errbuf, errsz, "ERR_DTYPE", what); return NULL; }
+    if (s->numel != cnt) { rt_ann_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", what); return NULL; }
+    return (const float *)s->host_ptr;
+}
+
+static const char *rt_ann_type_name(int t) {
+    switch (t) {
+        case RT_ANN_FLAT: return "flat";
+        case RT_ANN_IVF_FLAT: return "ivf_flat";
+        case RT_ANN_IVF_PQ: return "ivf_pq";
+        default: return "hnsw";
+    }
+}
+
+static size_t rt_ann_bytes(const RtAnnIndex *ix) {
+    size_t b = 0;
+    size_t d = (size_t)ix->d;
+    if (ix->centroids) b += (size_t)ix->nlist * d * 8u;
+    if (ix->codebooks) b += (size_t)ix->pq_m * RT_ANN_PQ_KSUB * (size_t)ix->pq_dsub * 8u;
+    for (int64_t l = 0; ix->lists && l < ix->nlist; ++l) {
+        const RtAnnList *L = &ix->lists[l];
+        size_t c = (size_t)(L->cap > 0 ? L->cap : rt_ann_round16(L->n));
+        b += c * 8u;
+        if (L->vec) b += c * d * 4u;
+        if (L->codes) b += c * (size_t)ix->pq_m;
+        if (L->raw) b += c * d * 4u;
+    }
+    const RtAnnHnsw *g = &ix->hnsw;
+    if (ix->type == RT_ANN_HNSW) {
+        size_t c = (size_t)g->cap;
+        b += c * (d * 4u + 8u + 4u + (size_t)(g->M0 + 1) * 4u + sizeof(void *));
+        for (int64_t i = 0; i < ix->ntotal; ++i) b += (size_t)g->levels[i] * (size_t)(g->M + 1) * 4u;
+    }
+    return b;
+}
+
+static int rt_ann_dispatch_impl(RtState *st, const char *verb, char **toks, int ntoks,
+                                char *payload, size_t psz, char *errcode, char *errbuf, size_t errsz) {
+    if (st->is_cuda) {
+        rt_ann_err(errcode, errbuf, errsz, "ERR_UNSUPPORTED", "ANN verbs require the cpu backend");
+        return -1;
+    }
+    if (strcmp(verb, "ANN_CREATE") == 0) {
+        /* ANN_CREATE <type> <metric> <d> [nlist= m= nbits= store= hnsw_m= efc= seed= iters=] */
+        if (ntoks < 6) { rt_ann_err(errcode, errbuf, errsz, "ERR_PARSE", "ANN_CREATE expects type metric d [k=v...]"); return -1; }
+        int type, metric;
+        if (strcmp(toks[3], "flat") == 0) type = RT_ANN_FLAT;
+        else if (strcmp(toks[3], "ivf_flat") == 0) type = RT_ANN_IVF_FLAT;
+        else if (strcmp(toks[3], "ivf_pq") == 0) type = RT_ANN_IVF_PQ;
+        else if (strcmp(toks[3], "hnsw") == 0) type = RT_ANN_HNSW;
+        else { rt_ann_err(errcode, errbuf, errsz, "ERR_PARSE", "unknown ANN index type"); return -1; }
+        if (strcmp(toks[4], "l2") == 0) metric = RT_ANN_L2;
+        else if (strcmp(toks[4], "ip") == 0) metric = RT_ANN_IP;
+        else { rt_ann_err(errcode, errbuf, errsz, "ERR_PARSE", "unknown ANN metric (l2|ip)"); return -1; }
+        int64_t d = 0;
+        if (!rt_parse_i64(toks[5], &d) || d < 1 || d > RT_ANN_MAX_D) { rt_ann_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "ANN d out of range"); return -1; }
+        int64_t nlist = 1, m = 8, nbits = 8, store = 0, hm = 16, efc = 40, seed = 1234, iters = 10;
+        bool bad = false;
+        for (int i = 6; i < ntoks; ++i) {
+            bool mt = false;
+            rt_ann_kv_i64(toks[i], "nlist", 1, RT_ANN_MAX_NLIST, &nlist, &mt, &bad);
+            rt_ann_kv_i64(toks[i], "m", 1, RT_ANN_PQ_MAX_M, &m, &mt, &bad);
+            rt_ann_kv_i64(toks[i], "nbits", 1, 16, &nbits, &mt, &bad);
+            rt_ann_kv_i64(toks[i], "store", 0, 1, &store, &mt, &bad);
+            rt_ann_kv_i64(toks[i], "hnsw_m", 2, RT_ANN_HNSW_MAX_M, &hm, &mt, &bad);
+            rt_ann_kv_i64(toks[i], "efc", 1, RT_ANN_MAX_EF, &efc, &mt, &bad);
+            rt_ann_kv_i64(toks[i], "seed", 0, INT64_MAX, &seed, &mt, &bad);
+            rt_ann_kv_i64(toks[i], "iters", 0, RT_ANN_MAX_ITERS, &iters, &mt, &bad);
+            if (!mt || bad) { rt_ann_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "bad ANN_CREATE option"); return -1; }
+        }
+        if (type == RT_ANN_IVF_PQ && (nbits != 8 || d % m != 0)) {
+            rt_ann_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "IVF-PQ needs nbits=8 and d divisible by m");
+            return -1;
+        }
+        int slot = rt_ann_alloc_index(st);
+        if (slot < 0) { rt_ann_err(errcode, errbuf, errsz, "ERR_LIMIT", "ANN index table full"); return -1; }
+        RtAnnIndex *ix = &g_rt_ann[slot];
+        ix->type = type; ix->metric = metric; ix->d = d; ix->seed = (uint64_t)seed; ix->iters = (int)iters;
+        ix->nlist = (type == RT_ANN_FLAT) ? 1 : (type == RT_ANN_HNSW ? 0 : nlist);
+        if (type == RT_ANN_IVF_PQ) { ix->pq_m = (int)m; ix->pq_nbits = 8; ix->pq_dsub = (int)(d / m); ix->store_raw = store != 0; }
+        if (type == RT_ANN_HNSW) { ix->hnsw.M = (int)hm; ix->hnsw.M0 = (int)(2 * hm); ix->hnsw.efc = (int)efc; }
+        ix->trained = (type == RT_ANN_FLAT || type == RT_ANN_HNSW);
+        if (ix->nlist > 0) {
+            ix->lists = (RtAnnList *)calloc((size_t)ix->nlist, sizeof(RtAnnList));
+            if (!ix->lists) { ix->in_use = false; rt_ann_release(ix); rt_ann_err(errcode, errbuf, errsz, "ERR_OOM", "OOM allocating lists"); return -1; }
+        }
+        snprintf(payload, psz, "%" PRIu64, rt_ann_make_handle(slot, ix->gen));
+        return 1;
+    }
+    if (strcmp(verb, "ANN_LOAD") == 0) {
+        if (ntoks != 4 && ntoks != 5) { rt_ann_err(errcode, errbuf, errsz, "ERR_PARSE", "ANN_LOAD expects path [mmap=0|1]"); return -1; }
+        int64_t mm = 0;
+        if (ntoks == 5) {
+            bool mt = false, bad = false;
+            rt_ann_kv_i64(toks[4], "mmap", 0, 1, &mm, &mt, &bad);
+            if (!mt || bad) { rt_ann_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "bad ANN_LOAD option"); return -1; }
+        }
+        uint64_t h = 0;
+        if (!rt_ann_load(st, toks[3], mm == 1, &h, errcode, errbuf, errsz)) return -1;
+        snprintf(payload, psz, "%" PRIu64, h);
+        return 1;
+    }
+    /* Every remaining verb names an index first. */
+    if (ntoks < 4) { rt_ann_err(errcode, errbuf, errsz, "ERR_PARSE", "ANN verb expects an index handle"); return -1; }
+    uint64_t ih = 0;
+    if (!rt_parse_u64(toks[3], &ih)) { rt_ann_err(errcode, errbuf, errsz, "ERR_PARSE", "bad ANN index handle"); return -1; }
+    RtAnnIndex *ix = rt_ann_lookup(ih);
+    if (!ix) { rt_ann_err(errcode, errbuf, errsz, "ERR_STALE_HANDLE", "stale ANN index handle"); return -1; }
+    if (strcmp(verb, "ANN_FREE") == 0) {
+        if (ntoks != 4) { rt_ann_err(errcode, errbuf, errsz, "ERR_PARSE", "ANN_FREE expects index"); return -1; }
+        ix->in_use = false;
+        rt_ann_release(ix);
+        payload[0] = '\0';
+        return 1;
+    }
+    if (strcmp(verb, "ANN_INFO") == 0) {
+        if (ntoks != 4) { rt_ann_err(errcode, errbuf, errsz, "ERR_PARSE", "ANN_INFO expects index"); return -1; }
+        snprintf(payload, psz,
+                 "type=%s metric=%s d=%" PRId64 " ntotal=%" PRId64 " trained=%d readonly=%d nlist=%" PRId64
+                 " pq_m=%d nbits=%d store=%d hnsw_m=%d efc=%d max_level=%d max_id=%" PRId64 " bytes=%zu",
+                 rt_ann_type_name(ix->type), ix->metric == RT_ANN_L2 ? "l2" : "ip", ix->d, ix->ntotal,
+                 ix->trained ? 1 : 0, ix->readonly ? 1 : 0, ix->nlist, ix->pq_m, ix->pq_nbits,
+                 ix->store_raw ? 1 : 0, ix->hnsw.M, ix->hnsw.efc, ix->hnsw.max_level, ix->max_id, rt_ann_bytes(ix));
+        return 1;
+    }
+    if (strcmp(verb, "ANN_TRAIN") == 0) {
+        /* ANN_TRAIN <idx> <x_h> <n> */
+        int64_t n = 0, cnt = 0;
+        if (ntoks != 6 || !rt_parse_i64(toks[5], &n) || n < 1 || n > RT_ANN_MAX_NTOTAL ||
+            __builtin_mul_overflow(n, ix->d, &cnt)) {
+            rt_ann_err(errcode, errbuf, errsz, "ERR_PARSE", "ANN_TRAIN expects index x n>=1");
+            return -1;
+        }
+        if (ix->readonly) { rt_ann_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "index is read-only (mmap load)"); return -1; }
+        const float *x = rt_ann_f32_arg(st, toks[4], cnt, "ANN_TRAIN x must be a cpu f32 tensor of n*d", errcode, errbuf, errsz);
+        if (!x) return -1;
+        if (!rt_ann_check_finite(x, cnt)) { rt_ann_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "ANN_TRAIN x has non-finite values"); return -1; }
+        if (!rt_ann_train(st, ix, x, n, errcode, errbuf, errsz)) return -1;
+        snprintf(payload, psz, "%" PRId64, n);
+        return 1;
+    }
+    if (strcmp(verb, "ANN_ADD") == 0) {
+        /* ANN_ADD <idx> <x_h> <n> <ids_h|none> */
+        int64_t n = 0, cnt = 0;
+        if (ntoks != 7 || !rt_parse_i64(toks[5], &n) || n < 0 || n > RT_ANN_MAX_NTOTAL ||
+            __builtin_mul_overflow(n, ix->d, &cnt)) {
+            rt_ann_err(errcode, errbuf, errsz, "ERR_PARSE", "ANN_ADD expects index x n ids|none");
+            return -1;
+        }
+        const float *x = rt_ann_f32_arg(st, toks[4], cnt, "ANN_ADD x must be a cpu f32 tensor of n*d", errcode, errbuf, errsz);
+        if (!x) return -1;
+        const int64_t *ids = NULL;
+        if (strcmp(toks[6], "none") != 0) {
+            uint64_t hi = 0;
+            if (!rt_ann_parse_handle_tok(toks[6], &hi)) { rt_ann_err(errcode, errbuf, errsz, "ERR_PARSE", "bad ANN_ADD ids handle"); return -1; }
+            RtSlot *si = rt_lookup_handle(st, hi);
+            if (!si) { rt_ann_err(errcode, errbuf, errsz, "ERR_STALE_HANDLE", "stale ANN_ADD ids handle"); return -1; }
+            if (si->is_cuda || si->dtype != DT_I64) { rt_ann_err(errcode, errbuf, errsz, "ERR_DTYPE", "ANN_ADD ids must be cpu i64"); return -1; }
+            if (si->numel != n) { rt_ann_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "ANN_ADD ids numel must equal n"); return -1; }
+            ids = (const int64_t *)si->host_ptr;
+        }
+        if (!rt_ann_check_finite(x, cnt)) { rt_ann_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "ANN_ADD x has non-finite values"); return -1; }
+        if (!rt_ann_add(st, ix, x, n, ids, errcode, errbuf, errsz)) return -1;
+        snprintf(payload, psz, "%" PRId64, ix->ntotal);
+        return 1;
+    }
+    if (strcmp(verb, "ANN_SEARCH") == 0) {
+        /* ANN_SEARCH <idx> <q_h> <nq> <k> [nprobe= ef= rerank= filter=h rerank_src=h] */
+        int64_t nq = 0, k = 0, cnt = 0, outn = 0;
+        if (ntoks < 7 || !rt_parse_i64(toks[5], &nq) || !rt_parse_i64(toks[6], &k) || nq < 1 ||
+            nq > RT_ANN_MAX_NTOTAL || __builtin_mul_overflow(nq, ix->d, &cnt)) {
+            rt_ann_err(errcode, errbuf, errsz, "ERR_PARSE", "ANN_SEARCH expects index q nq k [k=v...]");
+            return -1;
+        }
+        if (!ix->trained) { rt_ann_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "index is not trained"); return -1; }
+        if (k < 1 || k > RT_ANN_MAX_K || k > ix->ntotal) {
+            rt_ann_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "ANN_SEARCH needs 1 <= k <= min(ntotal, 65536)");
+            return -1;
+        }
+        if (__builtin_mul_overflow(nq, k, &outn)) { rt_ann_err(errcode, errbuf, errsz, "ERR_RANGE", "nq*k overflow"); return -1; }
+        RtAnnSearchCtx c;
+        memset(&c, 0, sizeof(c));
+        c.ix = ix; c.nq = nq; c.k = k; c.nprobe = 1; c.ef = 16; c.rerank = 0;
+        for (int i = 7; i < ntoks; ++i) {
+            bool mt = false, bad = false;
+            rt_ann_kv_i64(toks[i], "nprobe", 1, RT_ANN_MAX_NLIST, &c.nprobe, &mt, &bad);
+            rt_ann_kv_i64(toks[i], "ef", 1, RT_ANN_MAX_EF, &c.ef, &mt, &bad);
+            rt_ann_kv_i64(toks[i], "rerank", 0, RT_ANN_MAX_K, &c.rerank, &mt, &bad);
+            const char *fv = rt_ann_kv(toks[i], "filter");
+            const char *rv = rt_ann_kv(toks[i], "rerank_src");
+            if (fv) {
+                mt = true;
+                uint64_t fh = 0;
+                RtSlot *fs = rt_ann_parse_handle_tok(fv, &fh) ? rt_lookup_handle(st, fh) : NULL;
+                if (!fs) { rt_ann_err(errcode, errbuf, errsz, "ERR_STALE_HANDLE", "stale ANN filter handle"); return -1; }
+                if (fs->is_cuda || fs->dtype != DT_U8) { rt_ann_err(errcode, errbuf, errsz, "ERR_DTYPE", "ANN filter must be a cpu u8 bitmap"); return -1; }
+                if (fs->numel > (INT64_MAX / 8)) { bad = true; }
+                c.filter = (const uint8_t *)fs->host_ptr;
+                c.fbits = fs->numel * 8;
+            }
+            if (rv) {
+                mt = true;
+                uint64_t rh = 0;
+                RtSlot *rs = rt_ann_parse_handle_tok(rv, &rh) ? rt_lookup_handle(st, rh) : NULL;
+                if (!rs) { rt_ann_err(errcode, errbuf, errsz, "ERR_STALE_HANDLE", "stale ANN rerank_src handle"); return -1; }
+                if (rs->is_cuda || rs->dtype != DT_F32) { rt_ann_err(errcode, errbuf, errsz, "ERR_DTYPE", "ANN rerank_src must be cpu f32"); return -1; }
+                if (rs->numel % ix->d != 0) { rt_ann_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "rerank_src numel must be rows*d"); return -1; }
+                c.rr_src = (const float *)rs->host_ptr;
+                c.rr_rows = rs->numel / ix->d;
+            }
+            if (!mt || bad) { rt_ann_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "bad ANN_SEARCH option"); return -1; }
+        }
+        if (ix->type == RT_ANN_IVF_FLAT || ix->type == RT_ANN_IVF_PQ) {
+            if (c.nprobe > ix->nlist) { rt_ann_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "nprobe must be <= nlist"); return -1; }
+        } else {
+            c.nprobe = 1;
+        }
+        if (c.rerank > 0) {
+            if (ix->type != RT_ANN_IVF_PQ) { rt_ann_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "rerank only applies to ivf_pq"); return -1; }
+            if (c.rerank < k) { rt_ann_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "rerank must be >= k"); return -1; }
+            if (!c.rr_src && !ix->store_raw) {
+                rt_ann_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "rerank needs store=1 or rerank_src");
+                return -1;
+            }
+            if (c.rr_src && ix->max_id >= c.rr_rows) { rt_ann_err(errcode, errbuf, errsz, "ERR_RANGE", "rerank_src has fewer rows than max id + 1"); return -1; }
+        } else if (c.rr_src) {
+            rt_ann_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "rerank_src requires rerank > 0");
+            return -1;
+        }
+        c.q = rt_ann_f32_arg(st, toks[4], cnt, "ANN_SEARCH q must be a cpu f32 tensor of nq*d", errcode, errbuf, errsz);
+        if (!c.q) return -1;
+        if (!rt_ann_check_finite(c.q, cnt)) { rt_ann_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "ANN_SEARCH q has non-finite values"); return -1; }
+        uint64_t hd = 0, hl = 0;
+        char eb[128];
+        int sd = rt_alloc_slot(st, DT_F32, outn, &hd, eb, sizeof(eb));
+        if (sd < 0) { rt_ann_err(errcode, errbuf, errsz, "ERR_OOM", eb); return -1; }
+        int sl = rt_alloc_slot(st, DT_I64, outn, &hl, eb, sizeof(eb));
+        if (sl < 0) { rt_free_slot_idx(st, sd); rt_ann_err(errcode, errbuf, errsz, "ERR_OOM", eb); return -1; }
+        c.out_d = (float *)st->slots[sd].host_ptr;
+        c.out_l = (int64_t *)st->slots[sl].host_ptr;
+        if (!rt_ann_search(st, ix, &c, errcode, errbuf, errsz)) {
+            rt_free_slot_idx(st, sl);
+            rt_free_slot_idx(st, sd);
+            return -1;
+        }
+        snprintf(payload, psz, "%" PRIu64 " %" PRIu64, hd, hl);
+        return 1;
+    }
+    if (strcmp(verb, "ANN_SAVE") == 0) {
+        if (ntoks != 5) { rt_ann_err(errcode, errbuf, errsz, "ERR_PARSE", "ANN_SAVE expects index path"); return -1; }
+        uint64_t bytes = 0;
+        if (!rt_ann_save(ix, toks[4], &bytes, errcode, errbuf, errsz)) return -1;
+        snprintf(payload, psz, "%" PRIu64, bytes);
+        return 1;
+    }
+    if (strcmp(verb, "ANN_EXPORT") == 0) {
+        /* ANN_EXPORT <idx> centroids|codebook -> f32 tensor handle */
+        if (ntoks != 5) { rt_ann_err(errcode, errbuf, errsz, "ERR_PARSE", "ANN_EXPORT expects index centroids|codebook"); return -1; }
+        const float *src = NULL;
+        int64_t cnt = 0;
+        if (strcmp(toks[4], "centroids") == 0 && ix->centroids) { src = ix->centroids; cnt = ix->nlist * ix->d; }
+        else if (strcmp(toks[4], "codebook") == 0 && ix->codebooks) { src = ix->codebooks; cnt = (int64_t)ix->pq_m * RT_ANN_PQ_KSUB * ix->pq_dsub; }
+        else { rt_ann_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "nothing to export (untrained or wrong type)"); return -1; }
+        uint64_t h = 0;
+        char eb[128];
+        int s = rt_alloc_slot(st, DT_F32, cnt, &h, eb, sizeof(eb));
+        if (s < 0) { rt_ann_err(errcode, errbuf, errsz, "ERR_OOM", eb); return -1; }
+        memcpy(st->slots[s].host_ptr, src, (size_t)cnt * sizeof(float));
+        snprintf(payload, psz, "%" PRIu64, h);
+        return 1;
+    }
+    rt_ann_err(errcode, errbuf, errsz, "ERR_PARSE", "unknown ANN verb");
+    return -1;
+}
+
+/* Returns 0 when verb is not an ANN verb, 1 on success (payload set), -1 on error. */
+static int rt_ann_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks,
+                               char *payload, size_t psz, char *errcode, char *errbuf, size_t errsz) {
+    if (strncmp(verb, "ANN_", 4) != 0) return 0;
+    if (ntoks < 3) return 0;
+    return rt_ann_dispatch_impl(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
+}
+
+#if defined(__clang__)
+#pragma float_control(pop)
+#elif defined(__GNUC__)
+#pragma GCC pop_options
+#endif
+
+#endif
