@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 77 fns, 0 structs | 1 effectful]
+# [Alien pure view (python) | 78 fns, 0 structs | 1 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -7,6 +7,7 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
+def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
 def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
     if a is b: return True
@@ -39,6 +40,9 @@ def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
 def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
     return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
+    if not isinstance(s, str): return s[i:j]
+    return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
 def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
@@ -699,17 +703,29 @@ def xa_obj_elf_push_shdr(sh_name, sh_type, sh_flags, sh_addr, sh_off, sh_size, s
     __th_10 = xa_obj_elf_push_u64(sh_align, __th_9)
     return xa_obj_elf_push_u64(sh_entsz, __th_10)
 
-# Filter out local-defs whose names are already exported in global-defs so .symtab has no duplicate LOCAL+GLOBAL entries.
+# Return true if symbol name nm is a private assembler label (.L*) that should be omitted from .symtab
+# (keeping .Lxa_blk_* catch-return block symbols visible).
+def xa_obj_elf_private_lbl_p(nm):
+    return (
+        al_bool((al_len(nm) >= 2)) and
+        (
+            al_bool(al_num_eq(al_at(nm, 0), 46)) and
+            (
+                al_bool(al_num_eq(al_at(nm, 1), 76)) and
+                al_bool((not ((al_len(nm) >= 9) and al_equal(al_sub(nm, 0, 9), ".Lxa_blk_"))))
+            )
+        )
+    )
+
+# Filter out local-defs whose internal names are already exported in global-defs, plus private .L* labels,
+# so .symtab has no duplicate LOCAL+GLOBAL entries or trampoline label bloat.
 def xa_obj_elf_filter_locals(defs, gseen, acc):
     if (defs is None):
         return reverse(acc)
     else:
         d = head(defs)
-        return xa_obj_elf_filter_locals(tail(defs), gseen, (
-            acc
-            if ((xa_obj_sym_name(d) in gseen) or (xa_obj_sym_display_name(d) in gseen))
-            else cons(d, acc)
-        ))
+        nm = xa_obj_sym_name(d)
+        return xa_obj_elf_filter_locals(tail(defs), gseen, (acc if ((nm in gseen) or al_truthy(xa_obj_elf_private_lbl_p(nm))) else cons(d, acc)))
 
 # Emit a standard ELF64 relocatable object (ET_REL) byte list from an ObjBundle (x86-64 or AArch64).
 def xa_obj_elf_emit(bundle):
