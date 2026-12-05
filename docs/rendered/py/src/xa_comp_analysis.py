@@ -7846,6 +7846,8 @@ def xa_mac_expand_top_counted(forms, stbl, gid, acc, lim, cnt):
                 al_equal(hn, "extern-c") or
                 al_equal(hn, "export-c") or
                 al_equal(hn, "__xa_mod_priv_meta") or
+                al_equal(hn, "__xa_struct_meta") or
+                al_equal(hn, "__xa_data_meta") or
                 al_equal(hn, "__xa_type_meta")):
                 return xa_mac_top_next(rem, stbl, gid, cons(f, acc), acc, lim, cnt)
             elif al_equal(hn, "__xa_mod_top"):
