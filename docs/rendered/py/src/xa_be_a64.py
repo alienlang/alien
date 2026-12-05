@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1187 fns, 0 structs | 6 effectful]
+# [Alien pure view (python) | 1195 fns, 0 structs | 6 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3838,96 +3838,122 @@ def xa_be_a64_peep_mid_reads_p(mid, r):
     else:
         return (al_equal(nth(2, mid), r) or al_equal(nth(3, mid), r))
 
-# Zero-alloc prescan testing whether `xs` contains any adjacent or 1-insn-apart pairable load/store.
+# A pure register instruction can cross a load/store only if it preserves the base and transferred value.
 # local
-def xa_be_a64_peep_has_pair_p(xs):
-    if ((xs is None) or (tail(xs) is None)):
+def xa_be_a64_peep_mem_cross_p(mem, mid):
+    d = head(tail(mid))
+    r = nth(2, mem)
+    return (
+        al_bool((not al_equal(d, nth(3, mem)))) and
+        (
+            al_bool((not al_eq(head(mem), sym("x")))) or
+            (
+                al_bool((not al_equal(d, r))) and
+                (
+                    al_bool((not al_truthy(nth(1, mem)))) or
+                    al_bool((not al_truthy(xa_be_a64_peep_mid_reads_p(mid, r))))
+                )
+            )
+        )
+    )
+
+# Pair across one pure instruction, sinking the first op if possible. Return (suffix . replacement).
+# local
+def xa_be_a64_peep_pair_over_one(i0, m0, r1):
+    mid = head(r1)
+    i2 = head(tail(r1))
+    p = xa_be_a64_peep_try_pair_ldst(i0, i2)
+    if (p is None):
+        return None
+    elif al_truthy(xa_be_a64_peep_mem_cross_p(m0, mid)):
+        return cons(tail(tail(r1)), [mid, p])
+    elif al_truthy(xa_be_a64_peep_mem_cross_p(xa_be_a64_peep_mem_info(i2), mid)):
+        return cons(tail(tail(r1)), [p, mid])
+    else:
+        return None
+
+# Pair across two pure instructions without swapping the two middle instructions.
+# local
+def xa_be_a64_peep_pair_over_two(i0, m0, mid0, r2):
+    mid1 = head(r2)
+    i3 = head(tail(r2))
+    p = xa_be_a64_peep_try_pair_ldst(i0, i3)
+    if (p is None):
         return None
     else:
-        i0 = head(xs)
-        r1 = tail(xs)
-        m0 = xa_be_a64_peep_mem_info(i0)
-        if (m0 is None):
-            return xa_be_a64_peep_has_pair_p(r1)
+        sink0 = xa_be_a64_peep_mem_cross_p(m0, mid0)
+        m3 = xa_be_a64_peep_mem_info(i3)
+        if (al_truthy(sink0) and al_truthy(xa_be_a64_peep_mem_cross_p(m0, mid1))):
+            return cons(tail(tail(r2)), [mid0, mid1, p])
+        elif (al_truthy(sink0) and al_truthy(xa_be_a64_peep_mem_cross_p(m3, mid1))):
+            return cons(tail(tail(r2)), [mid0, p, mid1])
+        elif (al_truthy(xa_be_a64_peep_mem_cross_p(m3, mid0)) and
+            al_truthy(xa_be_a64_peep_mem_cross_p(m3, mid1))):
+            return cons(tail(tail(r2)), [p, mid0, mid1])
         else:
-            i1 = head(r1)
-            if (not (xa_be_a64_peep_try_pair_ldst(i0, i1) is None)):
-                return True
-            elif (pairp(tail(r1)) and
-                al_truthy(xa_be_a64_peep_pure_reg_mid_p(i1)) and
-                (not (xa_be_a64_peep_try_pair_ldst(i0, head(tail(r1))) is None))):
-                return True
-            else:
-                return xa_be_a64_peep_has_pair_p(r1)
+            return None
 
-# Linear post-peephole pass pairing adjacent or 1-insn-apart same-base loads/stores into `ldp`/`stp` (`X`, `D`, `Q`).
+# Prefer the nearest pair; never cross a label, branch, flag op, or other memory access.
+# local
+def xa_be_a64_peep_pair_at(xs):
+    i0 = head(xs)
+    m0 = xa_be_a64_peep_mem_info(i0)
+    r1 = tail(xs)
+    if ((m0 is None) or (r1 is None)):
+        return None
+    else:
+        i1 = head(r1)
+        r2 = tail(r1)
+        p = xa_be_a64_peep_try_pair_ldst(i0, i1)
+        if al_truthy(p):
+            return cons(r2, [p])
+        elif (pairp(r2) and al_truthy(xa_be_a64_peep_pure_reg_mid_p(i1))):
+            return al_or(
+                xa_be_a64_peep_pair_over_one(i0, m0, r1),
+                lambda: (
+                    (
+                        xa_be_a64_peep_pair_over_two(i0, m0, i1, r2)
+                        if al_truthy(xa_be_a64_peep_pure_reg_mid_p(head(r2)))
+                        else None
+                    )
+                    if pairp(tail(r2))
+                    else None
+                )
+            )
+        else:
+            return None
+
+# Scan for the first pair so pair-free functions can retain their original list.
+# local
+def xa_be_a64_peep_has_pair_p(xs):
+    return (
+        (
+            al_or(xa_be_a64_peep_pair_at(xs), lambda: xa_be_a64_peep_has_pair_p(tail(xs)))
+            if pairp(tail(xs))
+            else None
+        )
+        if pairp(xs)
+        else None
+    )
+
+# Linear post-peephole X/D/Q pairing across up to two pure register ops.
 def xa_be_a64_peep_pair_ldst(xs, acc):
     if ((acc is None) and (not al_truthy(xa_be_a64_peep_has_pair_p(xs)))):
         return xs
     else:
         return xa_be_a64_peep_pair_ldst_loop(xs, acc)
 
-# Rewriting loop for `xa-be-a64-peep-pair-ldst` invoked only when at least one pairable load/store exists.
+# Emit each replacement in order and advance past its consumed instructions.
 # local
 def xa_be_a64_peep_pair_ldst_loop(xs, acc):
     if (xs is None):
         return reverse(acc)
-    elif (tail(xs) is None):
-        return reverse(cons(head(xs), acc))
     else:
-        i0 = head(xs)
-        r1 = tail(xs)
-        m0 = xa_be_a64_peep_mem_info(i0)
-        if (m0 is None):
-            return xa_be_a64_peep_pair_ldst_loop(r1, cons(i0, acc))
+        paired = xa_be_a64_peep_pair_at(xs)
+        if (paired is None):
+            return xa_be_a64_peep_pair_ldst_loop(tail(xs), cons(head(xs), acc))
         else:
-            i1 = head(r1)
-            p = xa_be_a64_peep_try_pair_ldst(i0, i1)
-            if (not (p is None)):
-                return xa_be_a64_peep_pair_ldst_loop(tail(r1), cons(p, acc))
-            elif (pairp(tail(r1)) and al_truthy(xa_be_a64_peep_pure_reg_mid_p(i1))):
-                i2 = head(tail(r1))
-                p2 = xa_be_a64_peep_try_pair_ldst(i0, i2)
-                if (p2 is None):
-                    return xa_be_a64_peep_pair_ldst_loop(r1, cons(i0, acc))
-                else:
-                    m2 = xa_be_a64_peep_mem_info(i2)
-                    k0 = nth(0, m0)
-                    ld0 = nth(1, m0)
-                    rt0 = nth(2, m0)
-                    rn0 = nth(3, m0)
-                    rt2 = nth(2, m2)
-                    md = head(tail(i1))
-                    if al_equal(md, rn0):
-                        return xa_be_a64_peep_pair_ldst_loop(r1, cons(i0, acc))
-                    elif al_truthy((
-                        (
-                            al_bool((not al_eq(k0, sym("x")))) or
-                            (
-                                al_bool((not al_equal(md, rt0))) and
-                                al_bool((not al_truthy(xa_be_a64_peep_mid_reads_p(i1, rt0))))
-                            )
-                        )
-                        if al_truthy(ld0)
-                        else (al_bool((not al_eq(k0, sym("x")))) or al_bool((not al_equal(md, rt0))))
-                    )):
-                        return xa_be_a64_peep_pair_ldst_loop(tail(tail(r1)), cons(p2, cons(i1, acc)))
-                    elif al_truthy((
-                        (
-                            al_bool((not al_eq(k0, sym("x")))) or
-                            (
-                                al_bool((not al_equal(md, rt2))) and
-                                al_bool((not al_truthy(xa_be_a64_peep_mid_reads_p(i1, rt2))))
-                            )
-                        )
-                        if al_truthy(ld0)
-                        else (al_bool((not al_eq(k0, sym("x")))) or al_bool((not al_equal(md, rt2))))
-                    )):
-                        return xa_be_a64_peep_pair_ldst_loop(tail(tail(r1)), cons(i1, cons(p2, acc)))
-                    else:
-                        return xa_be_a64_peep_pair_ldst_loop(r1, cons(i0, acc))
-            else:
-                return xa_be_a64_peep_pair_ldst_loop(r1, cons(i0, acc))
+            return xa_be_a64_peep_pair_ldst_loop(head(paired), xa_rev_prepend(tail(paired), acc))
 
 # Return true when opcode `op` defines a single GPR in operand slot 1.
 def xa_be_a64_peep_single_gpr_def_p(op):
@@ -9536,10 +9562,15 @@ def xa_be_a64_par_merge_packed_bss(code_chunks, data_forms, bss_size, jit_note_p
 def xa_be_a64_par_merge_packed_opts(code_chunks, data_forms, bss_size, jit_note_p):
     return xa_be_a64_par_merge_packed_bss(code_chunks, data_forms, bss_size, jit_note_p, 0, None)
 
-# Move only allowlisted standalone zero buffers out of file-backed runtime data, reusing the object policy.
-def xa_be_a64_link_acr_packed(code_chunks, rt_data, acr_and_user_data):
+# Link initialized runtime and user data, moving only allowlisted zero buffers into the RW segment's NOBITS tail.
+# local
+def xa_be_a64_link_runtime_packed(code_chunks, rt_data, user_data, jit_note_p):
     split = xa_rt_bss_split(rt_data, sym("lbl"), sym("zeros"))
-    return xa_be_a64_par_merge_packed_bss(code_chunks, xa_append_fast(head(split), acr_and_user_data), 0, None, head(tail(split)), tail(tail(split)))
+    return xa_be_a64_par_merge_packed_bss(code_chunks, xa_append_fast(head(split), user_data), 0, jit_note_p, head(tail(split)), tail(tail(split)))
+
+# Apply the same runtime-buffer layout to ACR, leaving its extra data untouched.
+def xa_be_a64_link_acr_packed(code_chunks, rt_data, acr_and_user_data):
+    return xa_be_a64_link_runtime_packed(code_chunks, rt_data, acr_and_user_data, None)
 
 # Link parallel-assembled AArch64 packed code chunks, data forms, and BSS into a plain 2-PHDR static ELF64 image.
 def xa_be_a64_par_merge_packed(code_chunks, data_forms, bss_size):
@@ -28111,32 +28142,23 @@ def xa_be_a64_tramp_start_ir():
         [sym("lbl"), "a64_cstr_eq"],
         [sym("movz"), 2, 0, 0],
         [sym("lbl"), ".La_ceq_lp"],
-        [sym("add-r"), 16, 0, 2],
-        [sym("ldr-b"), 3, 16, 0],
-        [sym("add-r"), 16, 1, 2],
-        [sym("ldr-b"), 4, 16, 0],
+        [sym("ldr-rb"), 3, 0, 2, 0],
+        [sym("ldr-rb"), 4, 1, 2, 0],
         [sym("cmp-r"), 3, 4],
         [sym("bcond"), "ne", ".La_ceq_no"],
-        [sym("cmp-i"), 3, 0],
-        [sym("bcond"), "eq", ".La_ceq_yes"],
         [sym("add-i"), 2, 2, 1],
-        [sym("b"), ".La_ceq_lp"],
-        [sym("lbl"), ".La_ceq_yes"],
+        [sym("cbnz"), 3, ".La_ceq_lp"],
         [sym("movz"), 0, 1, 0],
         [sym("ret")],
         [sym("lbl"), ".La_ceq_no"],
         [sym("movz"), 0, 0, 0],
         [sym("ret")],
         [sym("lbl"), "a64_write_cstr_raw"],
-        [sym("movz"), 2, 0, 0],
+        [sym("movn"), 2, 0, 0],
         [sym("lbl"), ".La_wcr_lp"],
-        [sym("add-r"), 16, 1, 2],
-        [sym("ldr-b"), 3, 16, 0],
-        [sym("cmp-i"), 3, 0],
-        [sym("bcond"), "eq", ".La_wcr_go"],
         [sym("add-i"), 2, 2, 1],
-        [sym("b"), ".La_wcr_lp"],
-        [sym("lbl"), ".La_wcr_go"],
+        [sym("ldr-rb"), 3, 1, 2, 0],
+        [sym("cbnz"), 3, ".La_wcr_lp"],
         [sym("movz"), 8, 64, 0],
         [sym("svc"), 0],
         [sym("ret")],
@@ -28156,8 +28178,7 @@ def xa_be_a64_tramp_start_ir():
         [sym("str-b"), 7, 3, 0],
         [sym("add-i"), 5, 5, 1],
         [sym("mov-rr"), 1, 6],
-        [sym("cmp-i"), 1, 0],
-        [sym("bcond"), "ne", ".La_wu_lp"],
+        [sym("cbnz"), 1, ".La_wu_lp"],
         [sym("lbl"), ".La_wu_pad"],
         [sym("cmp-r"), 5, 2],
         [sym("bcond"), "ge", ".La_wu_wr"],
@@ -31183,13 +31204,13 @@ def xa_be_a64_finish_elf_from_user_opts(u_chunks, top_chunks, cmod0c, uses_jit_p
     )
     code_chunks = cons(pfx_chunk, xa_append_fast(rt_chunks, xa_append_fast(u_chunks, cons(init_chunk, top_chunks))))
     udata = xa_be_a64_x86data_to_a64_loop(xa_build_user_data(modf), None)
-    data_forms = xa_append_fast(xa_be_a64_rt_data_for_opts(bclo_refs_f, jit_syms), udata)
+    rt_data = xa_be_a64_rt_data_for_opts(bclo_refs_f, jit_syms)
     jit_note_p = (
         xa_str_in_list_p("xa-jit-compile", xa_export_names_for(modf))
         if al_truthy(uses_jit_p)
         else None
     )
-    return xa_be_a64_par_merge_packed_opts(code_chunks, data_forms, 0, jit_note_p)
+    return xa_be_a64_link_runtime_packed(code_chunks, rt_data, udata, jit_note_p)
 
 # Link compiled user chunks into an AArch64 ELF64 binary with no separate post-init top chunks.
 def xa_be_a64_finish_elf_from_user(u_chunks, cmod0c, uses_jit_p, bclo_refs0, rt_pr, top_fn, fn_lbl_map0):
@@ -37085,9 +37106,137 @@ def xa_be_a64_acr_bss_selftest():
         )
     )
 
+# Exercise a split pair, both GPR dependencies, and the signed scaled offset limits.
+# local
+def xa_be_a64_r16_pair_selftest():
+    split = [
+        [sym("ldur-x"), 1, 29, -16],
+        [sym("add-i"), 5, 2, 1],
+        [sym("add-i"), 6, 1, 2],
+        [sym("ldur-x"), 2, 29, -8]
+    ]
+    blocked = [
+        [sym("ldur-x"), 1, 29, -16],
+        [sym("add-i"), 5, 1, 1],
+        [sym("add-i"), 6, 2, 2],
+        [sym("ldur-x"), 2, 29, -8]
+    ]
+    out_of_range = [
+        [sym("ldr-x"), 1, 0, 512],
+        [sym("movz"), 4, 1, 0],
+        [sym("movz"), 5, 1, 0],
+        [sym("ldr-x"), 2, 0, 520]
+    ]
+    base_changed = [[sym("str-x"), 1, 3, 0], [sym("add-i"), 3, 3, 8], [sym("movz"), 4, 1, 0], [sym("str-x"), 2, 3, 8]]
+    return (
+        al_equal(xa_be_a64_peep_pair_ldst(split, None), [[sym("add-i"), 5, 2, 1], [sym("ldp-off"), 1, 2, 29, -2], [sym("add-i"), 6, 1, 2]]) and
+        (
+            al_equal(xa_be_a64_peep_pair_ldst(blocked, None), blocked) and
+            (
+                al_equal(xa_be_a64_peep_pair_ldst(base_changed, None), base_changed) and
+                (
+                    al_equal(xa_be_a64_peep_pair_ldst(out_of_range, None), out_of_range) and
+                    al_equal(xa_be_a64_peep_pair_ldst([
+                        [sym("ldr-x"), 1, 0, 512],
+                        [sym("movz"), 4, 1, 0],
+                        [sym("movz"), 5, 1, 0],
+                        [sym("ldr-x"), 2, 0, 504]
+                    ], None), [[sym("movz"), 4, 1, 0], [sym("movz"), 5, 1, 0], [sym("ldp-off"), 2, 1, 0, 63]])
+                )
+            )
+        )
+    )
+
+# Place one branch at an exact signed displacement and check both streaming and non-streaming layout.
+# local
+def xa_be_a64_r16_branch_limit(op, far_op, limit, delta):
+    bit_p = al_eq(op, sym("tbz"))
+    br = ([op, 0, 63, 2] if al_truthy(bit_p) else [op, 0, 2])
+    forms = (
+        [
+            [sym("lbl"), 2],
+            [sym("ret")],
+            [sym("zeros"), al_wrap((al_wrap((0 - delta)) - 4))],
+            br,
+            [sym("ret")]
+        ]
+        if (delta < 0)
+        else [br, [sym("zeros"), al_wrap((delta - 4))], [sym("lbl"), 2], [sym("ret")]]
+    )
+    layout = xa_be_a64_fn_layout_fixpoint(forms, 0, 4194304, {}, None)
+    raw = xa_be_a64_layout_code_fixpoint(forms, 0, 4194304)
+    expected = (op if ((delta >= al_wrap((0 - limit))) and (delta < limit)) else far_op)
+    pos = (3 if (delta < 0) else 0)
+    return (
+        al_eq(head(nth(pos, nth(4, layout))), expected) and
+        al_eq(head(nth(pos, nth(2, raw))), expected)
+    )
+
+# Check both endpoints, and require a second layout round when a long CBZ pushes TBZ out of range.
+# local
+def xa_be_a64_r16_branch_selftest():
+    cascade = [
+        [sym("tbz"), 0, 63, 1],
+        [sym("cbnz"), 1, 2],
+        [sym("zeros"), 32756],
+        [sym("lbl"), 1],
+        [sym("ret")],
+        [sym("zeros"), 1048576],
+        [sym("lbl"), 2],
+        [sym("ret")]
+    ]
+    wide = nth(4, xa_be_a64_fn_layout_fixpoint(cascade, 0, 4194304, {}, None))
+    wide_raw = nth(2, xa_be_a64_layout_code_fixpoint(cascade, 0, 4194304))
+    return (
+        (
+            (
+                (
+                    (
+                        (
+                            (
+                                (
+                                    (
+                                        al_equal(head(wide), [sym("tbz-far"), 0, 63, 1]) and
+                                        (al_equal(head(tail(wide)), [sym("cbnz-far"), 1, 2]) and al_equal(wide_raw, wide))
+                                    )
+                                    if al_truthy(xa_be_a64_r16_branch_limit(sym("cbnz"), sym("cbnz-far"), 1048576, -1048580))
+                                    else None
+                                )
+                                if al_truthy(xa_be_a64_r16_branch_limit(sym("cbnz"), sym("cbnz-far"), 1048576, -1048576))
+                                else None
+                            )
+                            if al_truthy(xa_be_a64_r16_branch_limit(sym("cbnz"), sym("cbnz-far"), 1048576, 1048576))
+                            else None
+                        )
+                        if al_truthy(xa_be_a64_r16_branch_limit(sym("cbnz"), sym("cbnz-far"), 1048576, 1048572))
+                        else None
+                    )
+                    if al_truthy(xa_be_a64_r16_branch_limit(sym("tbz"), sym("tbz-far"), 32768, -32772))
+                    else None
+                )
+                if al_truthy(xa_be_a64_r16_branch_limit(sym("tbz"), sym("tbz-far"), 32768, -32768))
+                else None
+            )
+            if al_truthy(xa_be_a64_r16_branch_limit(sym("tbz"), sym("tbz-far"), 32768, 32768))
+            else None
+        )
+        if al_truthy(xa_be_a64_r16_branch_limit(sym("tbz"), sym("tbz-far"), 32768, 32764))
+        else None
+    )
+
 # Comprehensive AArch64 backend self-test covering ARMv8 word encodings, 2-segment & packed ELF64,
 # full/fast RA, peephole, bitmask N=0, branch widening/fusion, atomics, trampolines, and runtime shaker.
 def xa_be_a64_selftest():
+    _r16_pair = (
+        True
+        if al_truthy(xa_be_a64_r16_pair_selftest())
+        else raise_err("a64 R16 pairing selftest failed")
+    )
+    _r16_branch = (
+        True
+        if al_truthy(xa_be_a64_r16_branch_selftest())
+        else raise_err("a64 R16 branch range selftest failed")
+    )
     _acr_bss_check = (
         True
         if al_truthy(xa_be_a64_acr_bss_selftest())

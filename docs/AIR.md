@@ -604,14 +604,14 @@ Plain accesses are unordered between threads (like C11 relaxed, but with no tear
   1. spinlock unlock → `store.rel`
   2. mailbox push CAS → release; drain xchg → acquire
   3. pool job generation and descriptor reads → `load.acq`
-  4. double-checked init (pool init, [`rt_multicore_active`](../src/xa_be_a64.aln#L4706), [`rt_const_frozen`](../src/xa_be_a64.aln#L4688)) → acquire/release
+  4. double-checked init (pool init, [`rt_multicore_active`](../src/xa_be_a64.aln#L4712), [`rt_const_frozen`](../src/xa_be_a64.aln#L4694)) → acquire/release
   5. future or result publish before a counter bump or futex wake → release; joiner → acquire
   6. refcount decrement → acq_rel before free
   7. `lock` ops used as full fences near futex wait/wake → RMW + `fence.sc`
-  8. symbol interning: inserts run under [`rt_sym_lock`](../src/xa_be_a64.aln#L4727) while lookups read the table lock-free → `store.rel` publish and `load.acq` reads (never `load.vol`, which does not guarantee optimizer dependency preservation)
+  8. symbol interning: inserts run under [`rt_sym_lock`](../src/xa_be_a64.aln#L4733) while lookups read the table lock-free → `store.rel` publish and `load.acq` reads (never `load.vol`, which does not guarantee optimizer dependency preservation)
   9. perm-heap objects ([`rt_perm_alloc`](../src/xa_air_rt_w2_par.aln#L331), frozen [`spawn`](api-reference.md#os-thread-actors--distributed-tcp-nodes) arguments, a top-level `--jit-aln` unit's constants frozen via [`rt_w2s_freeze_chain_gc`](../src/xa_air_rt_w2_sb.aln#L3477) on first [`rt_w2p_enter_multicore`](../src/xa_air_rt_w2_par.aln#L551) or via [`rt_w2s_jit_init_freeze`](../src/xa_air_rt_w2_sb.aln#L3512) when already multicore) published to other threads → release/acquire
   10. JIT code handed to another thread: the consumer runs `isb` (or `membarrier` SYNC_CORE) before executing it
-  11. error/sandbox lock release ([`rt_sb_unlock_locks`](../src/xa_air_rt_w2_sb.aln#L177)) unlocks [`rt_perm_lock`](../src/xa_be_a64.aln#L4717), `rt_sym_lock` and both pool locks → `store.rel`, and pool scratch-heap publication is ordered the same way
+  11. error/sandbox lock release ([`rt_sb_unlock_locks`](../src/xa_air_rt_w2_sb.aln#L177)) unlocks [`rt_perm_lock`](../src/xa_be_a64.aln#L4723), `rt_sym_lock` and both pool locks → `store.rel`, and pool scratch-heap publication is ordered the same way
 - JIT on AArch64: after writing code, `dc cvau` / `dsb ish` / `ic ivau` / `dsb ish` / `isb` over the range (line sizes from `CTR_EL0`, `l.icache.flush`), then the W^X `mprotect`.
 
 ---
