@@ -1,0 +1,62 @@
+;; regress: modes=o1,noa64
+;;; Regression: tools/scripts/sync-doc-links.aln --check verifies image embeds ![alt](src) like any other relative file
+;;; link (it used to skip them, so a renamed or mistyped docs/assets/*.svg passed the docs gate as a broken image).
+
+;; Return t iff needle occurs in hay.
+(def- r23-contains ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
+;; Strip trailing LF/CR bytes from s.
+(def- r23-rstrip-nl ((s str)) -> str
+  (let ((n (len s)))
+    (if (and (fx> n 0) (or (fx= (byte s (fx- n 1)) 10) (fx= (byte s (fx- n 1)) 13)))
+      (r23-rstrip-nl (sub s 0 (fx- n 1)))
+      s)))
+
+;; Raise a labeled failure unless ok holds.
+(def- r23-assert ((ok bool) (label str) (detail str)) -> bool
+  (if ok t (error (cat "opus3_r23_doc_images FAIL [" label "]: " detail))))
+
+;; Build a tiny docs tree whose guide embeds one present, one missing, one code-span, and one external image.
+(def- r23-make-repo ((repo str)) -> bool !fs
+  (progn
+    (sys-mkdir repo)
+    (sys-mkdir (cat repo "/docs"))
+    (sys-mkdir (cat repo "/docs/assets"))
+    (write-file (cat repo "/README.md") "# Repo\n\nSee [the guide](docs/guide.md) and ![logo](docs/assets/present.svg).\n")
+    (write-file (cat repo "/docs/assets/present.svg") "<svg xmlns=\"http://www.w3.org/2000/svg\"/>\n")
+    (write-file (cat repo "/docs/guide.md")
+      (cat "# Guide\n\n"
+           "![ok](assets/present.svg) and ![gone](assets/missing.svg) and ![b](https://example.com/b.svg).\n"
+           "Code span `![x](nope.svg)` is not an image; [back](../README.md#repo) is a link.\n"))
+    t))
+
+;; Run the live sync-doc-links --check against a synthetic repo, before and after creating the missing image.
+(def main () -> str (!io !fs !exec !try)
+  (let* ((root (sys-getcwd))
+         (runner (cat root "/build/alien-run"))
+         (script (cat root "/tools/scripts/sync-doc-links.aln"))
+         (mk (sys-exec (list "mktemp" "-d" "/tmp/opus3_r23_doc_images.XXXXXXXX") ""))
+         (work (r23-rstrip-nl (nth 1 mk)))
+         (repo (cat work "/repo"))
+         (tr (xa-try
+               (lambda ()
+                 (r23-assert (fx= (nth 0 mk) 0) "mktemp" (nth 2 mk))
+                 (r23-make-repo repo)
+                 (let* ((r1 (sys-exec (list runner script "--root" repo "--check") ""))
+                        (o1 (cat (nth 1 r1) (nth 2 r1))))
+                   (r23-assert (fx= (nth 0 r1) 1) "missing image fails --check" o1)
+                   (r23-assert (r23-contains o1 "missing target 'docs/assets/missing.svg' in [gone](assets/missing.svg)")
+                     "missing image reported" o1)
+                   (r23-assert (r23-contains o1 "1 error(s)") "only the missing image is an error" o1)
+                   (r23-assert (not (r23-contains o1 "nope.svg")) "code-span image ignored" o1))
+                 (write-file (cat repo "/docs/assets/missing.svg") "<svg xmlns=\"http://www.w3.org/2000/svg\"/>\n")
+                 (let* ((r2 (sys-exec (list runner script "--root" repo "--check") ""))
+                        (o2 (cat (nth 1 r2) (nth 2 r2))))
+                   (r23-assert (and (fx= (nth 0 r2) 0) (r23-contains o2 "(0 errors, 0 drift)"))
+                     "all images present passes --check" o2))
+                 "OPUS3_R23_DOC_IMAGES_OK")))
+         (_rm (if (fx> (len work) 0) (sys-exec (list "rm" "-rf" "--" work) "") nil)))
+    (if (eq (at tr 0) 'ok)
+      (at tr 1)
+      (error (str (at tr 1))))))
