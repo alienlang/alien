@@ -1647,20 +1647,38 @@ export function xaAcrSelftestA64(): unknown {
             return xaAcrA64UserFrameBytes([[sym("sub-i12"), 31n, 31n, 1n]], 1073741824n);
           })
         );
-        const badAnd = xaTry(
+        const okAnd = xaTry(
           (() => {
             return xaAcrA64CheckObjTarget("aarch64-linux-android");
           })
         );
-        const badAnd2 = xaTry(
+        const okAnd2 = xaTry(
           (() => {
             return xaAcrA64CheckObjTarget("arm64-android");
           })
         );
-        if ((vecp(badAnd) && al_eq(al_at(badAnd, 0n), sym("ok")))) {
-          throw new Error("acr-a64-selftest: Android target accepted by xa-acr-a64-check-obj-target");
-        } else if ((vecp(badAnd2) && al_eq(al_at(badAnd2, 0n), sym("ok")))) {
-          throw new Error("acr-a64-selftest: arm64-android alias accepted by xa-acr-a64-check-obj-target");
+        const badX64 = xaTry(
+          (() => {
+            return xaAcrA64CheckObjTarget("x86-64-linux");
+          })
+        );
+        const badWasm = xaTry(
+          (() => {
+            return xaAcrA64CheckObjTarget("wasm32-wasi");
+          })
+        );
+        if ((!(vecp(okAnd) &&
+          al_eq(al_at(okAnd, 0n), sym("ok")) &&
+          al_truthy(xaTgtAndroidP(al_at(okAnd, 1n)))))) {
+          throw new Error("acr-a64-selftest: aarch64-linux-android rejected by xa-acr-a64-check-obj-target");
+        } else if ((!(vecp(okAnd2) &&
+          al_eq(al_at(okAnd2, 0n), sym("ok")) &&
+          al_truthy(xaTgtAndroidP(al_at(okAnd2, 1n)))))) {
+          throw new Error("acr-a64-selftest: arm64-android alias rejected by xa-acr-a64-check-obj-target");
+        } else if ((vecp(badX64) && al_eq(al_at(badX64, 0n), sym("ok")))) {
+          throw new Error("acr-a64-selftest: x86-64-linux accepted by xa-acr-a64-check-obj-target");
+        } else if ((vecp(badWasm) && al_eq(al_at(badWasm, 0n), sym("ok")))) {
+          throw new Error("acr-a64-selftest: wasm32-wasi accepted by xa-acr-a64-check-obj-target");
         } else if ((!(al_equal(fb, expectedFb)))) {
           throw new Error(("acr-a64-selftest: frame bytes " + (al_str(fb) + (" != " + al_str(expectedFb)))));
         } else if ((!(al_equal(mf, expectedFb)))) {

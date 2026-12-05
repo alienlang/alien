@@ -1090,7 +1090,7 @@
 ;; ---------------------------------------------------------------------------
 
 ;; Shell script generating one unrelated trust anchor plus n "CN=Evil-CA" certificates that share one
-;; key, subject, issuer and validity window (only their serial differs) and a leaf issued by that key.
+;; key, subject, issuer and valid lifetime (only their serial differs) and a leaf issued by that key.
 ;; Every candidate therefore verifies every signature, so path building that does not deduplicate
 ;; interchangeable candidates or bound its signature checks explores N! orderings.
 (def- evil-chain-script ((dir str) (n i64)) -> str
@@ -1100,10 +1100,9 @@
        " -subj /CN=Good-Root -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign; "
        "openssl ecparam -name prime256v1 -genkey -noout -out evil.key; "
        "printf 'subjectAltName=DNS:evil.example\\nbasicConstraints=critical,CA:FALSE\\nkeyUsage=critical,digitalSignature\\n' > leaf.ext; "
-       "nb=$(date -u -d '-1 day' +%Y%m%d%H%M%SZ); na=$(date -u -d '+30 day' +%Y%m%d%H%M%SZ); "
        "i=1; : > chain.pem; while [ $i -le " (str n) " ]; do "
-       "openssl req -new -x509 -key evil.key -out ca$i.pem -sha256 -subj /CN=Evil-CA"
-       " -set_serial $i -not_before \"$nb\" -not_after \"$na\""
+       "openssl req -new -x509 -key evil.key -out ca$i.pem -days 2 -sha256 -subj /CN=Evil-CA"
+       " -set_serial $i"
        " -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign; "
        "cat ca$i.pem >> chain.pem; i=$((i+1)); done; "
        "openssl ecparam -name prime256v1 -genkey -noout -out leaf.key; "
