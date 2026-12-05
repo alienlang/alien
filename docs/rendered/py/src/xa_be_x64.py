@@ -27389,25 +27389,43 @@ def xa_be_x64_emit_export_c_tramp_lbl_opts(export_decl, lib_pfx, alien_fn_lbl, l
                                                                                                                                                                                                                                                 lambda __th_30:
                                                                                                                                                                                                                                                     (
                                                                                                                                                                                                                                                         lambda __th_31:
-                                                                                                                                                                                                                                                            (lambda __th_32: cons([71, 70040, 11], __th_32))(cons([11, 11, 1], __th_31))
-                                                                                                                                                                                                                                                    )(cons([70, 11, 70040], __th_30))
-                                                                                                                                                                                                                                            )(cons([142, 10, 136, 1], __th_29))
-                                                                                                                                                                                                                                    )(cons([0, l_reent_in], __th_28))
-                                                                                                                                                                                                                            )(cons([7, l_body], __th_27))
-                                                                                                                                                                                                                    )(cons([71, 208, 2], __th_26))
-                                                                                                                                                                                                            )(cons([3, 2, 24, 0], __th_25))
-                                                                                                                                                                                                    )(cons([15, 0, "rt_bad_ret"], __th_24))
-                                                                                                                                                                                            )(cons([3, 2, 16, 4], __th_23))
-                                                                                                                                                                                    )(cons([3, 2, 8, 5], __th_22))
-                                                                                                                                                                            )(cons([142, 2, 0, 0], __th_21))
-                                                                                                                                                                    )(cons([11, 2, 8704], __th_20))
-                                                                                                                                                            )(cons([70, 2, 0], __th_19))
-                                                                                                                                                    )(cons([71, 360, 11], __th_18))
-                                                                                                                                            )(cons([15, 11, l_catch_f], __th_17))
-                                                                                                                                    )(cons([71, 352, 4], __th_16))
-                                                                                                                            )(cons([71, 344, 5], __th_15))
-                                                                                                                    )(cons([3, 5, al_wrap((base_off - 24)), 11], __th_14))
-                                                                                                            )(cons([70, 11, 504], __th_13))
+                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                lambda __th_32:
+                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                        lambda __th_33:
+                                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                                lambda __th_34:
+                                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                                        lambda __th_35:
+                                                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                                                lambda __th_36:
+                                                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                                                        lambda __th_37:
+                                                                                                                                                                                                                                                                                                            (lambda __th_38: cons([71, 70040, 11], __th_38))(cons([11, 11, 1], __th_37))
+                                                                                                                                                                                                                                                                                                    )(cons([70, 11, 70040], __th_36))
+                                                                                                                                                                                                                                                                                            )(cons([142, 10, 136, 1], __th_35))
+                                                                                                                                                                                                                                                                                    )(cons([0, l_reent_in], __th_34))
+                                                                                                                                                                                                                                                                            )(cons([7, l_body], __th_33))
+                                                                                                                                                                                                                                                                    )(cons([71, 208, 2], __th_32))
+                                                                                                                                                                                                                                                            )(cons([3, 2, 24, 0], __th_31))
+                                                                                                                                                                                                                                                    )(cons([15, 0, "rt_bad_ret"], __th_30))
+                                                                                                                                                                                                                                            )(cons([3, 2, 16, 4], __th_29))
+                                                                                                                                                                                                                                    )(cons([3, 2, 8, 5], __th_28))
+                                                                                                                                                                                                                            )(cons([142, 2, 0, 0], __th_27))
+                                                                                                                                                                                                                    )(cons([11, 2, 8704], __th_26))
+                                                                                                                                                                                                            )(cons([70, 2, 0], __th_25))
+                                                                                                                                                                                                    )(cons([71, 360, 11], __th_24))
+                                                                                                                                                                                            )(cons([15, 11, l_catch_f], __th_23))
+                                                                                                                                                                                    )(cons([71, 352, 4], __th_22))
+                                                                                                                                                                            )(cons([71, 344, 5], __th_21))
+                                                                                                                                                                    )(cons([3, 5, al_wrap((base_off - 96)), 11], __th_20))
+                                                                                                                                                            )(cons([70, 11, 216], __th_19))
+                                                                                                                                                    )(cons([3, 5, al_wrap((base_off - 80)), 11], __th_18))
+                                                                                                                                            )(cons([70, 11, 65496], __th_17))
+                                                                                                                                    )(cons([3, 5, al_wrap((base_off - 24)), 11], __th_16))
+                                                                                                                            )(cons([70, 11, 504], __th_15))
+                                                                                                                    )(cons([3, 5, al_wrap((base_off - 16)), 11], __th_14))
+                                                                                                            )(cons([70, 11, 320], __th_13))
                                                                                                     )(cons([0, l_clr_f], __th_12))
                                                                                             )(cons([9, "rt_ffi_clear_last_err"], __th_11))
                                                                                     )(cons([5, "e", l_clr_f], __th_10))
@@ -27623,19 +27641,37 @@ def xa_be_x64_emit_export_c_tramp_lbl_opts(export_decl, lib_pfx, alien_fn_lbl, l
                                                                                                 lambda __th_12:
                                                                                                     (
                                                                                                         lambda __th_13:
-                                                                                                            (lambda __th_14: cons([0, l_cln_r], __th_14))(cons([9, "rt_ffi_cleanup_unwind"], __th_13))
-                                                                                                    )(cons([5, "e", l_cln_r], __th_12))
-                                                                                            )(cons([22, 11, 7], __th_11))
-                                                                                    )(cons([70, 11, 70064], __th_10))
-                                                                            )(cons([2, 7, 5, al_wrap((base_off - 112))], __th_9))
-                                                                    )(cons([0, l_reent_ex], __th_8))
-                                                            )(cons([7, l_epi_ok], __th_7))
-                                                    )(cons([2, 10, 5, outer_off], __th_6))
-                                            )(cons([150, 70040, 0], __th_5))
-                                    )(cons([71, 70024, 13], __th_4))
-                            )(cons([71, 70016, 12], __th_3))
-                    )(cons([71, 504, 11], __th_2))
-            )(cons([2, 11, 5, al_wrap((base_off - 24))], __th_1))
+                                                                                                            (
+                                                                                                                lambda __th_14:
+                                                                                                                    (
+                                                                                                                        lambda __th_15:
+                                                                                                                            (
+                                                                                                                                lambda __th_16:
+                                                                                                                                    (
+                                                                                                                                        lambda __th_17:
+                                                                                                                                            (
+                                                                                                                                                lambda __th_18:
+                                                                                                                                                    (
+                                                                                                                                                        lambda __th_19:
+                                                                                                                                                            (lambda __th_20: cons([0, l_cln_r], __th_20))(cons([9, "rt_ffi_cleanup_unwind"], __th_19))
+                                                                                                                                                    )(cons([5, "e", l_cln_r], __th_18))
+                                                                                                                                            )(cons([22, 11, 7], __th_17))
+                                                                                                                                    )(cons([70, 11, 70064], __th_16))
+                                                                                                                            )(cons([2, 7, 5, al_wrap((base_off - 112))], __th_15))
+                                                                                                                    )(cons([0, l_reent_ex], __th_14))
+                                                                                                            )(cons([7, l_epi_ok], __th_13))
+                                                                                                    )(cons([2, 10, 5, outer_off], __th_12))
+                                                                                            )(cons([150, 70040, 0], __th_11))
+                                                                                    )(cons([71, 70024, 13], __th_10))
+                                                                            )(cons([71, 70016, 12], __th_9))
+                                                                    )(cons([71, 216, 11], __th_8))
+                                                            )(cons([2, 11, 5, al_wrap((base_off - 96))], __th_7))
+                                                    )(cons([71, 65496, 11], __th_6))
+                                            )(cons([2, 11, 5, al_wrap((base_off - 80))], __th_5))
+                                    )(cons([71, 504, 11], __th_4))
+                            )(cons([2, 11, 5, al_wrap((base_off - 24))], __th_3))
+                    )(cons([71, 320, 11], __th_2))
+            )(cons([2, 11, 5, al_wrap((base_off - 16))], __th_1))
     )(a9b)
     a10 = xa_be_x64_tramp_restore_tc(tc_offs, 0, base_off, a9c)
     a11 = (
@@ -27743,22 +27779,37 @@ def xa_be_x64_emit_export_c_tramp_lbl_opts(export_decl, lib_pfx, alien_fn_lbl, l
                                                                                                                                                                         lambda __th_21:
                                                                                                                                                                             (
                                                                                                                                                                                 lambda __th_22:
-                                                                                                                                                                                    (lambda __th_23: cons([7, l_epi_er], __th_23))(cons([2, 10, 5, outer_off], __th_22))
-                                                                                                                                                                            )(cons([150, 70040, 0], __th_21))
-                                                                                                                                                                    )(cons([71, 70024, 13], __th_20))
-                                                                                                                                                            )(cons([71, 70016, 12], __th_19))
-                                                                                                                                                    )(cons([71, 504, 11], __th_18))
-                                                                                                                                            )(cons([2, 11, 5, al_wrap((base_off - 24))], __th_17))
-                                                                                                                                    )(cons([150, 224, 0], __th_16))
-                                                                                                                            )(cons([150, 200, 0], __th_15))
-                                                                                                                    )(cons([150, 320, 3], __th_14))
+                                                                                                                                                                                    (
+                                                                                                                                                                                        lambda __th_23:
+                                                                                                                                                                                            (
+                                                                                                                                                                                                lambda __th_24:
+                                                                                                                                                                                                    (
+                                                                                                                                                                                                        lambda __th_25:
+                                                                                                                                                                                                            (
+                                                                                                                                                                                                                lambda __th_26:
+                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                        lambda __th_27:
+                                                                                                                                                                                                                            (lambda __th_28: cons([7, l_epi_er], __th_28))(cons([2, 10, 5, outer_off], __th_27))
+                                                                                                                                                                                                                    )(cons([150, 70040, 0], __th_26))
+                                                                                                                                                                                                            )(cons([71, 70024, 13], __th_25))
+                                                                                                                                                                                                    )(cons([71, 70016, 12], __th_24))
+                                                                                                                                                                                            )(cons([71, 216, 11], __th_23))
+                                                                                                                                                                                    )(cons([2, 11, 5, al_wrap((base_off - 96))], __th_22))
+                                                                                                                                                                            )(cons([71, 65496, 11], __th_21))
+                                                                                                                                                                    )(cons([2, 11, 5, al_wrap((base_off - 80))], __th_20))
+                                                                                                                                                            )(cons([71, 504, 11], __th_19))
+                                                                                                                                                    )(cons([2, 11, 5, al_wrap((base_off - 24))], __th_18))
+                                                                                                                                            )(cons([71, 320, 11], __th_17))
+                                                                                                                                    )(cons([2, 11, 5, al_wrap((base_off - 16))], __th_16))
+                                                                                                                            )(cons([150, 224, 0], __th_15))
+                                                                                                                    )(cons([150, 200, 0], __th_14))
                                                                                                             )(cons([150, 63392, 0], __th_13))
                                                                                                     )(cons([150, 208, 0], __th_12))
                                                                                             )(cons([9, "rt_ffi_cleanup_unwind"], __th_11))
                                                                                     )(cons([163, 7, 7], __th_10))
                                                                             )(cons([9, "rt_arena_unwind_to_depth"], __th_9))
                                                                     )(cons([4, 6, 1], __th_8))
-                                                            )(cons([163, 7, 7], __th_7))
+                                                            )(cons([2, 7, 5, al_wrap((base_off - 80))], __th_7))
                                                     )(cons([9, "rt_ffi_set_last_err_val"], __th_6))
                                             )(cons([1, 7, 0], __th_5))
                                     )(cons([4, 15, 7], __th_4))

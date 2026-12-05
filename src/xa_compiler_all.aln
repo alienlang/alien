@@ -5208,13 +5208,23 @@
     (xa-obj-elf-push-u64 sh-align)
     (xa-obj-elf-push-u64 sh-entsz)))
 
-;; Filter out local-defs whose names are already exported in global-defs so .symtab has no duplicate LOCAL+GLOBAL entries.
+;; Return true if symbol name nm is a private assembler label (.L*) that should be omitted from .symtab
+;; (keeping .Lxa_blk_* catch-return block symbols visible).
+(def xa-obj-elf-private-lbl-p (nm)
+  (and (fx>= (len nm) 2)
+       (fx= (char-code-at nm 0) 46)
+       (fx= (char-code-at nm 1) 76)
+       (not (and (fx>= (len nm) 9) (equal (sub nm 0 9) ".Lxa_blk_")))))
+
+;; Filter out local-defs whose internal names are already exported in global-defs, plus private .L* labels,
+;; so .symtab has no duplicate LOCAL+GLOBAL entries or trampoline label bloat.
 (def xa-obj-elf-filter-locals (defs gseen acc)
   (if (null defs)
     (reverse acc)
-    (let ((d (car defs)))
+    (let* ((d (car defs))
+           (nm (xa-obj-sym-name d)))
       (xa-obj-elf-filter-locals (cdr defs) gseen
-        (if (or (has gseen (xa-obj-sym-name d)) (has gseen (xa-obj-sym-display-name d))) acc (cons d acc))))))
+        (if (or (has gseen nm) (xa-obj-elf-private-lbl-p nm)) acc (cons d acc))))))
 
 ;; Emit a standard ELF64 relocatable object (ET_REL) byte list from an ObjBundle (x86-64 or AArch64).
 (def xa-obj-elf-emit (bundle)
@@ -41882,6 +41892,8 @@
         (tc-store ffi-cleanup-top target_top)))
 
     ;; Atomically adjust rt_lib_err_active in --lib/.o builds (no-op in static zero-libc ELF builds).
+    ;; All "raw" PAL globals are 8-byte words emitted 8-byte aligned in .data, satisfying x86-64 lock xadd
+    ;; and AArch64 ldxr/stxr/ldadd alignment requirements. rt_lib_err_active is an aggregate count across TCs.
     (routine "rt_lib_err_active_add" ((delta i64)) -> ()
       (attrs noguard no-tc)
       (impl
@@ -115931,7 +115943,9 @@ GD U2 ^ !GD0 xA8w
          (a1 (->> a0
                (cons (list 10 0 0))
                (cons (list 5 "e" l-fail))
-               ;; Save old_gs (rdx), tc (rax), prev TC[70032], install new TC[70032], load hp/hl
+               ;; Save old_gs (rdx), tc (rax), prev TC[70032], install new TC[70032], load hp/hl.
+               ;; Outer C save frame [outer_c_rsp + 0..151]: 0..47 GPR args, 48..111 XMM args,
+               ;; 112 old_gs, 120 tc, 128 prev TC[70032], 136 reent-marker (0=fast, 1=reent), 144 pad.
                (cons (list 3 4 112 2))
                (cons (list 3 4 120 0))
                (cons (list 70 11 70032))
@@ -115969,9 +115983,16 @@ GD U2 ^ !GD0 xA8w
                (cons (list 5 "e" l-clr-f))
                (cons (list 9 "rt_ffi_clear_last_err"))
                (cons (list 0 l-clr-f))
-               ;; Save only TC[504] (stack-limit) in case sandbox modifies it
+               ;; Save TC[320] (sandbox), TC[504] (stack-limit), TC[65496] (arena-depth), TC[216] (mv-count)
+               ;; symmetrically with both fast normal exit and fast catch exit.
+               (cons (list 70 11 320))
+               (cons (list 3 5 (fx- base-off 16) 11))
                (cons (list 70 11 504))
                (cons (list 3 5 (fx- base-off 24) 11))
+               (cons (list 70 11 65496))
+               (cons (list 3 5 (fx- base-off 80) 11))
+               (cons (list 70 11 216))
+               (cons (list 3 5 (fx- base-off 96) 11))
                ;; Install catch target for fast path
                (cons (list 71 344 5))
                (cons (list 71 352 4))
@@ -116065,8 +116086,14 @@ GD U2 ^ !GD0 xA8w
                (cons (list 150 224 0))))
          (a9b (if (fx> nparams 6) (cons (list 150 200 0) a9) a9))
          (a9c (->> a9b
+                (cons (list 2 11 5 (fx- base-off 16)))
+                (cons (list 71 320 11))
                 (cons (list 2 11 5 (fx- base-off 24)))
                 (cons (list 71 504 11))
+                (cons (list 2 11 5 (fx- base-off 80)))
+                (cons (list 71 65496 11))
+                (cons (list 2 11 5 (fx- base-off 96)))
+                (cons (list 71 216 11))
                 (cons (list 71 70016 12))
                 (cons (list 71 70024 13))
                 (cons (list 150 70040 0))
@@ -116114,18 +116141,23 @@ GD U2 ^ !GD0 xA8w
                  (cons (list 4 15 7))
                  (cons (list 1 7 0))
                  (cons (list 9 "rt_ffi_set_last_err_val"))
-                 (cons (list 163 7 7))
+                 (cons (list 2 7 5 (fx- base-off 80)))
                  (cons (list 4 6 1))
                  (cons (list 9 "rt_arena_unwind_to_depth"))
                  (cons (list 163 7 7))
                  (cons (list 9 "rt_ffi_cleanup_unwind"))
                  (cons (list 150 208 0))
                  (cons (list 150 63392 0))
-                 (cons (list 150 320 3))
                  (cons (list 150 200 0))
                  (cons (list 150 224 0))
+                 (cons (list 2 11 5 (fx- base-off 16)))
+                 (cons (list 71 320 11))
                  (cons (list 2 11 5 (fx- base-off 24)))
                  (cons (list 71 504 11))
+                 (cons (list 2 11 5 (fx- base-off 80)))
+                 (cons (list 71 65496 11))
+                 (cons (list 2 11 5 (fx- base-off 96)))
+                 (cons (list 71 216 11))
                  (cons (list 71 70016 12))
                  (cons (list 71 70024 13))
                  (cons (list 150 70040 0))
@@ -116198,7 +116230,9 @@ GD U2 ^ !GD0 xA8w
       (list 7 "rt_lib_shutdown")
       (list 0 (cat pfx "alien_last_error"))
       (list 7 "rt_lib_last_error")
-      ;; rt_lib_enter() -> (rax=tc, rdx=old_gs): inline fast-path pthread_getspecific + switch gs_base to tc
+      ;; rt_lib_enter() -> (rax=tc, rdx=old_gs): inline fast-path pthread_getspecific + switch gs_base to tc.
+      ;; Plain loads of rt_lib_init_state and rt_lib_tc_key have acquire semantics under x86-64 TSO, pairing
+      ;; with the release store to rt_lib_init_state after pthread_key_create in rt_lib_init.
       (list 0 "rt_lib_enter")
       (list 18 3)
       (list 12 4 16)
@@ -118101,14 +118135,21 @@ GD U2 ^ !GD0 xA8w
         (xa-be-a64-obj-collect-bss-defs (cdr pairs) (put seen nm t)
           (cons (xa-obj-mk-sym nm 'bss off 0 'obj) acc))))))
 
+;; Build a map of symbol name -> computed byte size from .text symbol definition records.
+(def xa-be-a64-obj-sym-size-map (defs acc)
+  (if (null defs)
+    acc
+    (let ((d (car defs)))
+      (xa-be-a64-obj-sym-size-map (cdr defs) (put acc (xa-obj-sym-name d) (xa-obj-sym-size d))))))
+
 ;; Resolve user-supplied global-defs entries (5-tuple, (c-name . lbl-name), or string) to ObjBundle sym records.
-(def xa-be-a64-obj-resolve-globals (gdefs text-lbls data-lbls bss-lbls acc)
+(def xa-be-a64-obj-resolve-globals (gdefs text-lbls data-lbls bss-lbls t-sz-m acc)
   (if (null gdefs)
     (reverse acc)
     (let ((g (car gdefs)))
       (cond
         ((and (pairp g) (fx>= (xa-list-len g) 5) (numberp (xa-obj-sym-off g)))
-         (xa-be-a64-obj-resolve-globals (cdr gdefs) text-lbls data-lbls bss-lbls (cons g acc)))
+         (xa-be-a64-obj-resolve-globals (cdr gdefs) text-lbls data-lbls bss-lbls t-sz-m (cons g acc)))
         (t
          (let* ((cname (cond ((stringp g) g)
                              ((and (pairp g) (fx>= (xa-list-len g) 5)) (xa-obj-sym-name g))
@@ -118122,13 +118163,14 @@ GD U2 ^ !GD0 xA8w
                 (sym
                   (cond
                     ((has text-lbls lname)
-                     (xa-obj-mk-sym cname 'text (car (get text-lbls lname)) 0 'func))
+                     (let ((sz (if (has t-sz-m lname) (get t-sz-m lname) 0)))
+                       (xa-obj-mk-sym cname 'text (car (get text-lbls lname)) sz 'func)))
                     ((has data-lbls lname)
                      (xa-obj-mk-sym cname 'data (car (get data-lbls lname)) 0 'obj))
                     ((has bss-lbls lname)
                      (xa-obj-mk-sym cname 'bss (get bss-lbls lname) 0 'obj))
                     (t (error (cat "xa-be-a64-emit-obj-bundle: global symbol not defined: " (str lname)))))))
-           (xa-be-a64-obj-resolve-globals (cdr gdefs) text-lbls data-lbls bss-lbls (cons sym acc))))))))
+           (xa-be-a64-obj-resolve-globals (cdr gdefs) text-lbls data-lbls bss-lbls t-sz-m (cons sym acc))))))))
 
 ;; Encode relocatable .text forms, resolving intra-.text branches directly and collecting relocations.
 (def xa-be-a64-obj-encode-code (forms pos text-lbls data-lbls bss-lbls ext-set apple-p bytes-acc trels-acc exts-acc)
@@ -118344,7 +118386,8 @@ GD U2 ^ !GD0 xA8w
          (d-defs (xa-be-a64-obj-collect-defs data-forms 'data data-lbls 'obj (map) nil))
          (b-defs (xa-be-a64-obj-collect-bss-defs bss-pairs (map) nil))
          (local-defs (xa-append-fast t-defs (xa-append-fast d-defs (xa-append-fast b-defs (reverse (nth 1 dmap))))))
-         (resolved-globals (xa-be-a64-obj-resolve-globals global-defs text-lbls data-lbls bss-lbls nil))
+         (t-sz-m (xa-be-a64-obj-sym-size-map t-defs (map)))
+         (resolved-globals (xa-be-a64-obj-resolve-globals global-defs text-lbls data-lbls bss-lbls t-sz-m nil))
          (os (xa-tgt-os tgt-desc))
          (obj-fmt (xa-tgt-obj-fmt tgt-desc))
          (lib-p (xa-be-a64-obj-opt opts 'lib-p nil))
@@ -138874,13 +138917,17 @@ GD U2 ^ !GD0 xA8w
                     (xa-be-a64-tramp-reg-pairs 0 (fx- (if (fx> nfpr 8) 8 nfpr) 1) (fx+ base 224) nil)
                     nil))
          (tc-specs (xa-be-a64-tramp-tc-specs))
-         ;; 0. Optional TC-free leaf-pure scalar entry
+         ;; 0. Optional TC-free leaf-pure scalar entry.
+         ;; Acquire loads (`ldar-x`) pair with release stores to `rt_lib_init_state` (init/shutdown) and atomic
+         ;; `rt_lib_err_active` updates. Leaf bodies touch no globals or heap freed by `rt_lib_shutdown`.
          (a0 (if (stringp leaf-lbl)
                (let* ((lf0 (->> (list (list 'lbl c-sym))
-                             (cons (list 'adr-ldr-x 16 "rt_lib_init_state"))
+                             (cons (list 'adr-lbl 16 "rt_lib_init_state"))
+                             (cons (list 'ldar-x 16 16))
                              (cons (list 'cmp-i 16 1))
                              (cons (list 'bcond "ne" slow-lbl))
-                             (cons (list 'adr-ldr-x 16 "rt_lib_err_active"))
+                             (cons (list 'adr-lbl 16 "rt_lib_err_active"))
+                             (cons (list 'ldar-x 16 16))
                              (cons (list 'cbnz 16 slow-lbl))))
                       (lf1 (xa-be-a64-tramp-leaf-chk-args params 0 slow-lbl lf0))
                       (lf2 (xa-be-a64-tramp-leaf-tag-args params 0 lf1))
@@ -138939,9 +138986,16 @@ GD U2 ^ !GD0 xA8w
                (cons (list 'cbz 16 clr-f-lbl))
                (cons (list 'bl "rt_ffi_clear_last_err"))
                (cons (list 'lbl clr-f-lbl))
-               ;; Save only TC[504] (stack-limit)
+               ;; Save TC[320] (sandbox), TC[504] (stack-limit), TC[65496] (arena-depth), TC[216] (mv-count)
+               ;; symmetrically with both fast normal exit and fast catch exit.
+               (xa-be-a64-emit-load-off-onto 'x 16 28 320 17)
+               (xa-be-a64-emit-store-off-onto 'x 16 31 (fx+ base 304) 17)
                (xa-be-a64-emit-load-off-onto 'x 16 28 504 17)
                (xa-be-a64-emit-store-off-onto 'x 16 31 (fx+ base 312) 17)
+               (xa-be-a64-emit-load-off-onto 'x 16 28 65496 17)
+               (xa-be-a64-emit-store-off-onto 'x 16 31 (fx+ base 368) 17)
+               (xa-be-a64-emit-load-off-onto 'x 16 28 216 17)
+               (xa-be-a64-emit-store-off-onto 'x 16 31 (fx+ base 384) 17)
                ;; Install catch target for fast path + direct barrier record at x28 + 8704
                (xa-be-a64-emit-store-off-onto 'x 29 28 344 17)
                (cons (list 'add-i 16 31 0))
@@ -139031,8 +139085,14 @@ GD U2 ^ !GD0 xA8w
                   (xa-be-a64-emit-store-off-onto 'x 31 28 200 17 a11f)
                   a11f))
          (a11 (->> a11fb
+                (xa-be-a64-emit-load-off-onto 'x 16 31 (fx+ base 304) 17)
+                (xa-be-a64-emit-store-off-onto 'x 16 28 320 17)
                 (xa-be-a64-emit-load-off-onto 'x 16 31 (fx+ base 312) 17)
                 (xa-be-a64-emit-store-off-onto 'x 16 28 504 17)
+                (xa-be-a64-emit-load-off-onto 'x 16 31 (fx+ base 368) 17)
+                (xa-be-a64-emit-store-off-onto 'x 16 28 65496 17)
+                (xa-be-a64-emit-load-off-onto 'x 16 31 (fx+ base 384) 17)
+                (xa-be-a64-emit-store-off-onto 'x 16 28 216 17)
                 (xa-be-a64-emit-store-off-onto 'x 27 28 70016 17)
                 (xa-be-a64-emit-store-off-onto 'x 26 28 70024 17)
                 (xa-be-a64-emit-store-off-onto 'x 31 28 70040 17)
@@ -139073,19 +139133,23 @@ GD U2 ^ !GD0 xA8w
                  (xa-be-a64-emit-load-off-onto 'x 16 28 352 17)
                  (cons (list 'add-i 31 16 0))
                  (cons (list 'bl "rt_ffi_set_last_err_val"))
-                 (cons (list 'movz 0 0 0))
+                 (xa-be-a64-emit-load-off-onto 'x 0 31 (fx+ base 368) 17)
                  (cons (list 'movz 1 1 0))
                  (cons (list 'bl "rt_arena_unwind_to_depth"))
                  (cons (list 'movz 0 0 0))
                  (cons (list 'bl "rt_ffi_cleanup_unwind"))
                  (cons (list 'str-x 31 28 208))
                  (xa-be-a64-emit-store-off-onto 'x 31 28 63392 17)
-                 (cons (list 'movz 16 3 0))
-                 (xa-be-a64-emit-store-off-onto 'x 16 28 320 17)
                  (cons (list 'str-x 31 28 200))
                  (cons (list 'str-x 31 28 224))
+                 (xa-be-a64-emit-load-off-onto 'x 16 31 (fx+ base 304) 17)
+                 (xa-be-a64-emit-store-off-onto 'x 16 28 320 17)
                  (xa-be-a64-emit-load-off-onto 'x 16 31 (fx+ base 312) 17)
                  (xa-be-a64-emit-store-off-onto 'x 16 28 504 17)
+                 (xa-be-a64-emit-load-off-onto 'x 16 31 (fx+ base 368) 17)
+                 (xa-be-a64-emit-store-off-onto 'x 16 28 65496 17)
+                 (xa-be-a64-emit-load-off-onto 'x 16 31 (fx+ base 384) 17)
+                 (xa-be-a64-emit-store-off-onto 'x 16 28 216 17)
                  (xa-be-a64-emit-store-off-onto 'x 27 28 70016 17)
                  (xa-be-a64-emit-store-off-onto 'x 26 28 70024 17)
                  (xa-be-a64-emit-store-off-onto 'x 31 28 70040 17)
