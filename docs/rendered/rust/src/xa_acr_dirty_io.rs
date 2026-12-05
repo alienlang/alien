@@ -4844,7 +4844,7 @@ fn xa_acr_dio_abi_routines() -> Val {
                         vec![
                             sym("let*"),
                             vec![
-                                vec![sym("out"), sym("val"), vec![sym("call"), "rt_w1s_str_alloc_large", sym("rlen")]],
+                                vec![sym("out"), sym("val"), vec![sym("call"), "rt_w1s_str_alloc_large", sym("rlen"), 0]],
                                 vec![sym("oo"), sym("i64"), vec![sym("-"), vec![sym("val->i64"), sym("out")], 2]]
                             ],
                             vec![sym("call-void"), "rt_acr_dio_memcpy", vec![sym("+"), sym("oo"), 16], sym("rbuf"), sym("rlen")],
