@@ -1,9 +1,18 @@
-// [Alien pure view (rust) | 99 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 102 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
 // al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
+impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
+impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
+impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
+macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
+alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
+fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// Return true when symbol `x` equals any of the listed quoted symbols (evaluating `x` once).
@@ -81,7 +90,7 @@ pub fn xar_compact_params_list_ctx(ps: Val, bound: Val, stbl: Val, mod_ctx: Val,
         reverse(acc)
     } else if pairp(ps) {
         let (sym_2, has_ty, ty, has_pred, pred) = xar_split_typed_param(head(ps));
-        if al_truthy(has_pred) {
+        if al_truthy(&(has_pred)) {
             xar_compact_params_list_ctx(tail(ps), bound, stbl, mod_ctx, cons(vec![sym_2, ty, xar_compact_expr_ctx(pred, bound, stbl, mod_ctx)], acc))
         } else {
             xar_compact_params_list_ctx(tail(ps), bound, stbl, mod_ctx, cons(head(ps), acc))
@@ -192,7 +201,7 @@ pub fn xar_compact_cond_clauses_ctx(clauses: Val, bound: Val, stbl: Val, mod_ctx
         reverse(acc)
     } else {
         let cl = head(clauses);
-        if (pairp(cl) && al_truthy(xar_proper_list_p(cl))) {
+        if (pairp(cl) && al_truthy(&(xar_proper_list_p(cl)))) {
             xar_compact_cond_clauses_ctx(tail(clauses), bound, stbl, mod_ctx, cons(xar_compact_expr_list_ctx(cl, bound, stbl, mod_ctx, None), acc))
         } else {
             xar_compact_cond_clauses_ctx(tail(clauses), bound, stbl, mod_ctx, cons(cl, acc))
@@ -206,7 +215,7 @@ pub fn xar_compact_case_clauses_ctx(clauses: Val, bound: Val, stbl: Val, mod_ctx
         reverse(acc)
     } else {
         let cl = head(clauses);
-        if (pairp(cl) && al_truthy(xar_proper_list_p(cl))) {
+        if (pairp(cl) && al_truthy(&(xar_proper_list_p(cl)))) {
             let ncl = cons(head(cl), xar_compact_expr_list_ctx(tail(cl), bound, stbl, mod_ctx, None));
             xar_compact_case_clauses_ctx(tail(clauses), bound, stbl, mod_ctx, cons(ncl, acc))
         } else {
@@ -221,11 +230,11 @@ pub fn xar_compact_match_clauses_ctx(clauses: Val, bound: Val, stbl: Val, mod_ct
         reverse(acc)
     } else {
         let cl = head(clauses);
-        if (pairp(cl) && al_truthy(xar_proper_list_p(cl)) && pairp(tail(cl))) {
+        if (pairp(cl) && al_truthy(&(xar_proper_list_p(cl))) && pairp(tail(cl))) {
             let (pat, has_g, guard, body) = xar_split_match_clause(cl);
             let cbound = xar_compact_pat_bind(pat, bound);
             let body2 = xar_compact_expr_list_ctx(body, cbound, stbl, mod_ctx, None);
-            let ncl = if al_truthy(has_g) {
+            let ncl = if al_truthy(&(has_g)) {
                 cons(pat, cons(head(tail(cl)), cons(xar_compact_expr_ctx(guard, cbound, stbl, mod_ctx), body2)))
             } else {
                 cons(pat, body2)
@@ -243,7 +252,7 @@ pub fn xar_compact_recv_clauses_ctx(clauses: Val, bound: Val, stbl: Val, mod_ctx
         reverse(acc)
     } else {
         let cl = head(clauses);
-        if (pairp(cl) && al_truthy(xar_proper_list_p(cl))) {
+        if (pairp(cl) && al_truthy(&(xar_proper_list_p(cl)))) {
             if (pairp(head(cl)) &&
                 symbolp(head(head(cl))) &&
                 (string_downcase(head(head(cl)).to_string()) == ":after")) {
@@ -259,7 +268,7 @@ pub fn xar_compact_recv_clauses_ctx(clauses: Val, bound: Val, stbl: Val, mod_ctx
                 let (pat, has_g, guard, body) = xar_split_match_clause(cl);
                 let cbound = xar_compact_pat_bind(pat, bound);
                 let body2 = xar_compact_expr_list_ctx(body, cbound, stbl, mod_ctx, None);
-                let ncl = if al_truthy(has_g) {
+                let ncl = if al_truthy(&(has_g)) {
                     cons(pat, cons(head(tail(cl)), cons(xar_compact_expr_ctx(guard, cbound, stbl, mod_ctx), body2)))
                 } else {
                     cons(pat, body2)
@@ -276,25 +285,25 @@ pub fn xar_compact_recv_clauses_ctx(clauses: Val, bound: Val, stbl: Val, mod_ctx
 /// type parameters), capability/effect header, and body forms.
 pub fn xar_compact_ret_rest_tp_ev(rest: Val, bound: Val, stbl: Val, tpset: Val, evset: Val, mod_ctx: Val) -> Val {
     let (has_ret, raw_ret, has_cap, cap_spec, reqs, ens, decs, body) = xar_split_defun_parts_ev(rest, evset);
-    let after_ret_list = (if al_truthy(has_ret) { {
+    let after_ret_list = (if al_truthy(&(has_ret)) { {
         let r2 = tail(tail(rest));
-        if al_truthy(has_cap) {
+        if al_truthy(&(has_cap)) {
             tail(r2)
         } else {
             r2
         }
-    } } else { (if al_truthy(has_cap) { tail(rest) } else { rest }) });
+    } } else { (if al_truthy(&(has_cap)) { tail(rest) } else { rest }) });
     let comp_rest = if (has_ret.is_none() && has_cap.is_none() && reqs.is_none() && ens.is_none() && decs.is_none()) {
         xar_compact_expr_list_ctx(rest, bound, stbl, mod_ctx, None)
     } else {
         xar_compact_expr_list_ctx(after_ret_list, bound, stbl, mod_ctx, None)
     };
-    let with_cap = (if al_truthy(has_cap) { cons(cap_spec, comp_rest) } else { comp_rest });
-    if (!al_truthy(has_ret)) {
+    let with_cap = (if al_truthy(&(has_cap)) { cons(cap_spec, comp_rest) } else { comp_rest });
+    if (!al_truthy(&(has_ret))) {
         with_cap
     } else {
         let (rbase, has_rp, rpred) = xar_split_ret_refinement_tp(raw_ret, stbl, tpset, mod_ctx);
-        let nret = if al_truthy(has_rp) {
+        let nret = if al_truthy(&(has_rp)) {
             vec![rbase, xar_compact_expr_ctx(rpred, map_put(bound, "result", true), stbl, mod_ctx)]
         } else {
             raw_ret
@@ -320,7 +329,9 @@ pub fn xar_compact_ret_rest_ctx(rest: Val, bound: Val, stbl: Val, mod_ctx: Val) 
 pub fn xar_compact_qq_ctx(expr: Val, depth: Val, bound: Val, stbl: Val, mod_ctx: Val) -> Val {
     if (!pairp(expr)) {
         expr
-    } else if (symbolp(head(expr)) && al_truthy(xar_proper_list_p(expr)) && (xar_proper_list_len(expr) == 2)) {
+    } else if (symbolp(head(expr)) &&
+        al_truthy(&(xar_proper_list_p(expr))) &&
+        (xar_proper_list_len(expr) == 2)) {
         let hn = head(expr).to_string();
         if (hn == "quasiquote") {
             vec![head(expr), xar_compact_qq_ctx(head(tail(expr)), al_wrap((depth + 1)), bound, stbl, mod_ctx)]
@@ -347,7 +358,7 @@ pub fn xar_compact_qq_ctx(expr: Val, depth: Val, bound: Val, stbl: Val, mod_ctx:
 /// AST-level compact canonicalizer rewriting exact aliases (`mv-let`->`bind`, 0-arg `make-map`->`map`,
 /// `string-append`->`cat`, etc.) while respecting lexical shadowing.
 pub fn xar_compact_expr_ctx(expr: Val, bound: Val, stbl: Val, mod_ctx: Val) -> Val {
-    if ((!pairp(expr)) || (!al_truthy(xar_proper_list_p(expr)))) {
+    if ((!pairp(expr)) || (!al_truthy(&(xar_proper_list_p(expr))))) {
         expr
     } else {
         let hd = head(expr);
@@ -359,25 +370,25 @@ pub fn xar_compact_expr_ctx(expr: Val, bound: Val, stbl: Val, mod_ctx: Val) -> V
             )
         } else {
             let hn = hd.to_string();
-            if al_truthy(xar_str_eq2(hn, "quote", "__xa_vec_lit")) {
+            if al_truthy(&(xar_str_eq2(hn, "quote", "__xa_vec_lit"))) {
                 expr
             } else if ((hn == "quasiquote") && (xar_proper_list_len(args) == 1)) {
                 vec![hd, xar_compact_qq_ctx(head(args), 1, bound, stbl, mod_ctx)]
-            } else if (al_truthy(xar_str_eq2(hn, "mv-let", "bind")) && pairp(args) && pairp(tail(args))) {
+            } else if (al_truthy(&(xar_str_eq2(hn, "mv-let", "bind"))) && pairp(args) && pairp(tail(args))) {
                 let vars = head(args);
                 let prod2 = xar_compact_expr_ctx(head(tail(args)), bound, stbl, mod_ctx);
                 let bound2 = xar_compact_bind_var_list(vars, bound);
                 let body2 = xar_compact_expr_list_ctx(tail(tail(args)), bound2, stbl, mod_ctx, None);
                 cons(sym("bind"), cons(vars, cons(prod2, body2)))
-            } else if (al_truthy(xar_str_eq2(hn, "let", "par-let")) &&
+            } else if (al_truthy(&(xar_str_eq2(hn, "let", "par-let"))) &&
                 pairp(args) &&
-                al_truthy(xar_proper_list_p(head(args)))) {
+                al_truthy(&(xar_proper_list_p(head(args))))) {
                 let (bnds2, bound2) = xar_compact_let_bnds_ctx(head(args), bound, bound, stbl, mod_ctx, None);
                 cons(
                     (if (hn == "par-let") { sym("par-let") } else { sym("let") }),
                     cons(bnds2, xar_compact_expr_list_ctx(tail(args), bound2, stbl, mod_ctx, None))
                 )
-            } else if ((hn == "let*") && pairp(args) && al_truthy(xar_proper_list_p(head(args)))) {
+            } else if ((hn == "let*") && pairp(args) && al_truthy(&(xar_proper_list_p(head(args))))) {
                 let (bnds2, bound2) = xar_compact_letstar_bnds_ctx(head(args), bound, stbl, mod_ctx, None);
                 cons(sym("let*"), cons(bnds2, xar_compact_expr_list_ctx(tail(args), bound2, stbl, mod_ctx, None)))
             } else if ((hn == "lambda") && pairp(args)) {
@@ -406,7 +417,7 @@ pub fn xar_compact_expr_ctx(expr: Val, bound: Val, stbl: Val, mod_ctx: Val) -> V
                 )
             } else if ((hn == "recv-match") && pairp(args)) {
                 cons(sym("recv-match"), xar_compact_recv_clauses_ctx(args, bound, stbl, mod_ctx, None))
-            } else if al_truthy(xar_str_eq2(hn, "with-arena", "->>")) {
+            } else if al_truthy(&(xar_str_eq2(hn, "with-arena", "->>"))) {
                 cons(hd, xar_compact_expr_list_ctx(args, bound, stbl, mod_ctx, None))
             } else if ((hn == "make-map") && args.is_none()) {
                 if (bound.contains_key("make-map") || bound.contains_key("map")) {
@@ -426,17 +437,17 @@ pub fn xar_compact_expr_ctx(expr: Val, bound: Val, stbl: Val, mod_ctx: Val) -> V
 /// Canonicalize top-level declarations (`defun`->`def`, `defun-local`->`def-`, `defstruct`->`struct`)
 /// with top-level shadow bindings seeded in `top-bound`.
 pub fn xar_compact_top_form_ctx_b(f: Val, top_bound: Val, stbl: Val, mod_ctx: Val) -> Val {
-    if (!(pairp(f) && symbolp(head(f)) && al_truthy(xar_proper_list_p(f)))) {
+    if (!(pairp(f) && symbolp(head(f)) && al_truthy(&(xar_proper_list_p(f))))) {
         xar_compact_expr_ctx(f, top_bound, stbl, mod_ctx)
     } else {
         let hn = head(f).to_string();
         let flen = xar_proper_list_len(f);
         if (((hn == "defun") || (hn == "defun-local") || (hn == "def") || (hn == "def-")) &&
             (flen >= 3) &&
-            al_truthy(xar_fn_hdr_p(head(tail(f))))) {
+            al_truthy(&(xar_fn_hdr_p(head(tail(f)))))) {
             let (_fsym, _fraw, tps0) = xar_split_fn_hdr(head(tail(f)));
             let (tps, evs) = xar_partition_tparams(tps0);
-            let nhd = (if al_truthy(xar_str_eq2(hn, "defun", "def")) { sym("def") } else { sym("def-") });
+            let nhd = (if al_truthy(&(xar_str_eq2(hn, "defun", "def"))) { sym("def") } else { sym("def-") });
             let fname = head(tail(f));
             let tpset = (if tps.is_none() { None } else { xar_tparam_strs_to_set(tps, HashMap::new()) });
             let evset = (if evs.is_none() { None } else { xar_tparam_strs_to_set(evs, HashMap::new()) });
@@ -446,9 +457,25 @@ pub fn xar_compact_top_form_ctx_b(f: Val, top_bound: Val, stbl: Val, mod_ctx: Va
             let params2 = xar_compact_params_list_ctx(params, bound, stbl, mod_ctx, None);
             let rest2 = xar_compact_ret_rest_tp_ev(rest, bound, stbl, tpset, evset, mod_ctx);
             cons(nhd, cons(fname, cons(params2, rest2)))
-        } else if al_truthy(xar_trait_form_p(f)) {
+        } else if al_truthy(&(xar_trait_form_p(f))) {
             f
-        } else if al_truthy(xar_impl_form_p(f)) {
+        } else if (al_truthy(&(xar_impl_form_p(f))) && al_truthy(&(xar_impl_param_p(f)))) {
+            cons(
+                head(f),
+                cons(
+                    head(tail(f)),
+                    cons(
+                        head(tail(tail(f))),
+                        xar_map_list(
+                            tail(tail(tail(f))),
+                            (|d| {
+                                xar_compact_top_form_ctx_b(d, top_bound, stbl, mod_ctx)
+                            })
+                        )
+                    )
+                )
+            )
+        } else if al_truthy(&(xar_impl_form_p(f))) {
             cons(
                 head(f),
                 cons(
@@ -469,7 +496,7 @@ pub fn xar_compact_top_form_ctx_b(f: Val, top_bound: Val, stbl: Val, mod_ctx: Va
                 head(f),
                 cons(head(tail(f)), cons(params, xar_compact_expr_list_ctx(body, bound, stbl, mod_ctx, None)))
             )
-        } else if (al_truthy(xar_str_eq2(hn, "defstruct", "struct")) &&
+        } else if (al_truthy(&(xar_str_eq2(hn, "defstruct", "struct"))) &&
             (flen >= 2) &&
             (symbolp(head(tail(f))) || (pairp(head(tail(f))) && symbolp(head(head(tail(f))))))) {
             cons(sym("struct"), tail(f))
@@ -481,7 +508,7 @@ pub fn xar_compact_top_form_ctx_b(f: Val, top_bound: Val, stbl: Val, mod_ctx: Va
             (flen >= 3) &&
             (symbolp(head(tail(f))) || (pairp(head(tail(f))) && symbolp(head(head(tail(f))))))) {
             f
-        } else if al_truthy(xar_str_eq2(hn, "export", "import")) {
+        } else if al_truthy(&(xar_str_eq2(hn, "export", "import"))) {
             f
         } else if ((hn == "module") && (flen >= 2) && symbolp(head(tail(f)))) {
             let mpfx = string_downcase(head(tail(f)).to_string());
@@ -584,7 +611,7 @@ pub fn xar_fmt_compact_flat_loop(stk: Val, out: Val) -> Val {
                 xar_fmt_compact_flat_loop(cons(cons(1, head(tail(item))), rem), cons("'", out))
             } else if (symbolp(head(item)) &&
                 al_eq(head(item), sym("__xa_vec_lit")) &&
-                al_truthy(xar_proper_list_p(tail(item)))) {
+                al_truthy(&(xar_proper_list_p(tail(item))))) {
                 let relems = reverse(tail(item));
                 let s1 = cons(cons(0, ")"), rem);
                 let s2 = xar_fmt_push_rev_elems(relems, s1);
@@ -602,7 +629,7 @@ pub fn xar_fmt_compact_flat_loop(stk: Val, out: Val) -> Val {
             } else if (symbolp(head(item)) &&
                 (al_eq(head(item), sym("fn")) || al_eq(head(item), sym("function"))) &&
                 (xar_proper_list_len(item) == 4) &&
-                al_truthy(xar_eff_spec_valid_p(nth(3, item))) &&
+                al_truthy(&(xar_eff_spec_valid_p(nth(3, item)))) &&
                 (head(tail(item)).is_none() || (nth(3, item)).is_none())) {
                 let pitem = head(tail(item));
                 let ritem = nth(2, item);
@@ -686,7 +713,7 @@ pub fn xar_fmt_compact_binding(b: Val, bcol: Val) -> Val {
     let bflat = xar_fmt_compact_flat(b);
     if ((bflat.len() <= 72) && (al_wrap((bcol + bflat.len())) <= 96)) {
         bflat
-    } else if (pairp(b) && al_truthy(xar_proper_list_p(b)) && (xar_proper_list_len(b) == 2)) {
+    } else if (pairp(b) && al_truthy(&(xar_proper_list_p(b))) && (xar_proper_list_len(b) == 2)) {
         let lhs_s = xar_fmt_compact_flat(head(b));
         let rhs = head(tail(b));
         let rhs_col = al_wrap((bcol + al_wrap((lhs_s.len() + 2))));
@@ -706,7 +733,7 @@ pub fn xar_fmt_compact_bindings(bnds: Val, bcol: Val, first: Val, acc: Val) -> V
         bytes_concat(reverse(acc))
     } else {
         let bs = xar_fmt_compact_binding(head(bnds), bcol);
-        let pfx = (if al_truthy(first) { "" } else { concat("\n", xar_spaces_loop(bcol, None)) });
+        let pfx = (if al_truthy(&(first)) { "" } else { concat("\n", xar_spaces_loop(bcol, None)) });
         xar_fmt_compact_bindings(tail(bnds), bcol, None, cons(bs, cons(pfx, acc)))
     }
 }
@@ -716,7 +743,7 @@ pub fn xar_fmt_compact_clause(cl: Val, col: Val) -> Val {
     let cflat = xar_fmt_compact_flat(cl);
     if ((cflat.len() <= 72) && (al_wrap((col + cflat.len())) <= 96)) {
         cflat
-    } else if (pairp(cl) && al_truthy(xar_proper_list_p(cl))) {
+    } else if (pairp(cl) && al_truthy(&(xar_proper_list_p(cl)))) {
         let head_s = xar_fmt_compact_node(head(cl), al_wrap((col + 1)));
         let sep = concat("\n", xar_spaces_loop(al_wrap((col + 2)), None));
         let body_s = xar_fmt_compact_items(tail(cl), al_wrap((col + 2)), sep, None);
@@ -740,7 +767,7 @@ pub fn xar_fmt_compact_clauses(clauses: Val, col: Val, sep: Val, acc: Val) -> Va
 /// capability/effect spec on the header line.
 pub fn xar_fmt_compact_defun(hn: Val, node: Val, col: Val) -> Val {
     let is_lam = (hn == "lambda");
-    let evset = if ((!al_truthy(is_lam)) && al_truthy(xar_fn_hdr_p(head(tail(node))))) {
+    let evset = if ((!al_truthy(&(is_lam))) && al_truthy(&(xar_fn_hdr_p(head(tail(node)))))) {
         {
             let (_fs, _fr, tps0) = xar_split_fn_hdr(head(tail(node)));
             let (_vt, evs) = xar_partition_tparams(tps0);
@@ -753,14 +780,14 @@ pub fn xar_fmt_compact_defun(hn: Val, node: Val, col: Val) -> Val {
     } else {
         None
     };
-    let params = (if al_truthy(is_lam) { head(tail(node)) } else { head(tail(tail(node))) });
+    let params = (if al_truthy(&(is_lam)) { head(tail(node)) } else { head(tail(tail(node))) });
     let pstr = xar_fmt_compact_params(params);
-    let hdr0 = if al_truthy(is_lam) {
+    let hdr0 = if al_truthy(&(is_lam)) {
         concat("(lambda ", pstr)
     } else {
         concat("(", hn, " ", xar_fmt_compact_flat(head(tail(node))), " ", pstr)
     };
-    let rest = (if al_truthy(is_lam) { tail(tail(node)) } else { tail(tail(tail(node))) });
+    let rest = (if al_truthy(&(is_lam)) { tail(tail(node)) } else { tail(tail(tail(node))) });
     let has_ret = (
         pairp(rest) &&
         (
@@ -768,19 +795,27 @@ pub fn xar_fmt_compact_defun(hn: Val, node: Val, col: Val) -> Val {
             (al_eq(head(rest), sym("->")) && (pairp(tail(rest)) && pairp(tail(tail(rest)))))
         )
     );
-    let hdr1 = if al_truthy(has_ret) {
+    let hdr1 = if al_truthy(&(has_ret)) {
         concat(hdr0, " -> ", xar_fmt_compact_flat(head(tail(rest))))
     } else {
         hdr0
     };
-    let rest1 = (if al_truthy(has_ret) { tail(tail(rest)) } else { rest });
+    let rest1 = (if al_truthy(&(has_ret)) { tail(tail(rest)) } else { rest });
     let has_cap = if pairp(rest1) {
-        (if al_truthy(xar_cap_spec_valid_ev_p(head(rest1), evset)) { pairp(tail(rest1)) } else { None })
+        if al_truthy(&(xar_cap_spec_valid_ev_p(head(rest1), evset))) {
+            pairp(tail(rest1))
+        } else {
+            None
+        }
     } else {
         None
     };
-    let hdr = (if al_truthy(has_cap) { concat(hdr1, " ", xar_fmt_compact_flat(head(rest1))) } else { hdr1 });
-    let body = (if al_truthy(has_cap) { tail(rest1) } else { rest1 });
+    let hdr = if al_truthy(&(has_cap)) {
+        concat(hdr1, " ", xar_fmt_compact_flat(head(rest1)))
+    } else {
+        hdr1
+    };
+    let body = (if al_truthy(&(has_cap)) { tail(rest1) } else { rest1 });
     let bcol = al_wrap((col + 2));
     let sep = concat("\n", xar_spaces_loop(bcol, None));
     concat(hdr, xar_fmt_compact_items(body, bcol, sep, None), ")")
@@ -838,10 +873,52 @@ pub fn xar_fmt_compact_if(node: Val, col: Val) -> Val {
     concat("(if ", tst_s, thn_s, els_s, ")")
 }
 
+/// Break a `trait` or `impl` across lines while keeping its header flat on the first line: the trait
+/// header with any `:super` operand, or the impl header with a parameterized impl's constraint list.
+pub fn xar_fmt_compact_trait_impl(node: Val, col: Val) -> String {
+    let is_trait = (head(node).to_string() == "trait");
+    let nhead = (if (al_truthy(&(is_trait)) &&
+        pairp(tail(tail(node))) &&
+        symbolp(head(tail(tail(node)))) &&
+        (string_downcase(head(tail(tail(node))).to_string()) == ":super") &&
+        pairp(tail(tail(tail(node))))) { 4 } else { (if ((!al_truthy(&(is_trait))) && al_truthy(&(xar_impl_param_p(node)))) { 3 } else { 2 }) });
+    let bcol = al_wrap((col + 2));
+    let sep = concat("\n", xar_spaces_loop(bcol, None));
+    concat("(", string_join(
+        xar_map_list(
+            xar_take_n(node, nhead, None),
+            (|x| {
+                xar_fmt_compact_flat(x)
+            })
+        ),
+        " "
+    ), xar_fmt_compact_items(xar_drop_n(node, nhead), bcol, sep, None), ")")
+}
+
+/// List remaining after dropping the first `n` elements.
+// local
+fn xar_drop_n(xs: Val, n: i64) -> Val {
+    if ((n <= 0) || (!pairp(xs))) {
+        xs
+    } else {
+        xar_drop_n(tail(xs), al_wrap((n - 1)))
+    }
+}
+
+/// First `n` elements of a list, in order.
+// local
+fn xar_take_n(xs: Val, n: i64, acc: Val) -> Val {
+    if ((n <= 0) || (!pairp(xs))) {
+        reverse(acc)
+    } else {
+        xar_take_n(tail(xs), al_wrap((n - 1)), cons(head(xs), acc))
+    }
+}
+
 /// Pretty-print any compact S-expression node, keeping forms under 72 chars (and column 96) flat and
 /// breaking special forms idiomatically.
 pub fn xar_fmt_compact_node(node: Val, col: Val) -> Val {
-    if ((!pairp(node)) || (!al_truthy(xar_proper_list_p(node)))) {
+    if ((!pairp(node)) || (!al_truthy(&(xar_proper_list_p(node))))) {
         xar_fmt_compact_flat(node)
     } else {
         let hd = head(node);
@@ -854,9 +931,9 @@ pub fn xar_fmt_compact_node(node: Val, col: Val) -> Val {
             let flen = flat.len();
             let short_ok = (
                 (flen <= 72) &&
-                ((al_wrap((col + flen)) <= 96) && (!al_truthy(xar_fmt_compact_has_empty_bindlist_p(node))))
+                ((al_wrap((col + flen)) <= 96) && (!al_truthy(&(xar_fmt_compact_has_empty_bindlist_p(node)))))
             );
-            if al_truthy(short_ok) {
+            if al_truthy(&(short_ok)) {
                 flat
             } else if symbolp(hd) {
                 let hn = hd.to_string();
@@ -869,10 +946,13 @@ pub fn xar_fmt_compact_node(node: Val, col: Val) -> Val {
                     let bcol = al_wrap((col + 2));
                     let sep = concat("\n", xar_spaces_loop(bcol, None));
                     concat("(", hn, " ", xar_fmt_compact_flat(head(tail(node))), xar_fmt_compact_items(tail(tail(node)), bcol, sep, None), ")")
-                } else if (al_truthy(xar_str_eq2(hn, "fn", "function")) &&
+                } else if (((hn == "trait") && al_truthy(&(xar_trait_form_p(node)))) ||
+                    ((hn == "impl") && al_truthy(&(xar_impl_form_p(node))))) {
+                    xar_fmt_compact_trait_impl(node, col)
+                } else if (al_truthy(&(xar_str_eq2(hn, "fn", "function"))) &&
                     (((len_2 == 3) && head(tail(node)).is_none()) ||
                         ((len_2 == 4) &&
-                            al_truthy(xar_eff_spec_valid_p(nth(3, node))) &&
+                            al_truthy(&(xar_eff_spec_valid_p(nth(3, node)))) &&
                             (head(tail(node)).is_none() || (nth(3, node)).is_none())))) {
                     let bcol = al_wrap((col + 2));
                     let sep = concat("\n", xar_spaces_loop(bcol, None));
@@ -890,9 +970,9 @@ pub fn xar_fmt_compact_node(node: Val, col: Val) -> Val {
                     concat("(", hn, p_s, sep, r_s, e_s, ")")
                 } else if (((hn == "let") || (hn == "par-let") || (hn == "let*")) &&
                     (len_2 >= 2) &&
-                    al_truthy(xar_proper_list_p(head(tail(node))))) {
+                    al_truthy(&(xar_proper_list_p(head(tail(node)))))) {
                     xar_fmt_compact_let(hn, node, col)
-                } else if (al_truthy(xar_str_eq2(hn, "bind", "mv-let")) && (len_2 >= 3)) {
+                } else if (al_truthy(&(xar_str_eq2(hn, "bind", "mv-let"))) && (len_2 >= 3)) {
                     xar_fmt_compact_bind(hn, node, col)
                 } else if ((hn == "if") && ((len_2 == 3) || (len_2 == 4))) {
                     xar_fmt_compact_if(node, col)
@@ -900,7 +980,7 @@ pub fn xar_fmt_compact_node(node: Val, col: Val) -> Val {
                     let bcol = al_wrap((col + 2));
                     let sep = concat("\n", xar_spaces_loop(bcol, None));
                     concat("(cond", xar_fmt_compact_clauses(tail(node), bcol, sep, None), ")")
-                } else if (al_truthy(xar_str_eq2(hn, "case", "match")) && (len_2 >= 2)) {
+                } else if (al_truthy(&(xar_str_eq2(hn, "case", "match"))) && (len_2 >= 2)) {
                     let scrut = head(tail(node));
                     let sflat = xar_fmt_compact_flat(scrut);
                     let scol = al_wrap((col + al_wrap((hn.len() + 2))));
@@ -959,7 +1039,7 @@ pub fn xar_fmt_compact_top_loop(raw_forms: Val, cmp_forms: Val, annotate: Val, a
     } else {
         let rf = head(raw_forms);
         let cf = head(cmp_forms);
-        let ann = (if al_truthy(annotate) { xar_annotate_line(rf, "compact") } else { "" });
+        let ann = (if al_truthy(&(annotate)) { xar_annotate_line(rf, "compact") } else { "" });
         let code = xar_fmt_compact_node(cf, 0);
         let tail_2 = (if tail(cmp_forms).is_none() { "\n" } else { "\n\n" });
         xar_fmt_compact_top_loop(tail(raw_forms), tail(cmp_forms), annotate, cons(tail_2, cons(code, cons(ann, acc))))
@@ -1086,7 +1166,7 @@ pub fn xar_cs_collect_topfns_loop(forms: Val, acc: Val) -> Val {
                     al_eq(head(f), sym("defun-local")) ||
                     al_eq(head(f), sym("def-"))) &&
                 pairp(tail(f)) &&
-                al_truthy(xar_fn_hdr_p(head(tail(f))))) {
+                al_truthy(&(xar_fn_hdr_p(head(tail(f)))))) {
                 let (_fsym, fraw, _tps) = xar_split_fn_hdr(head(tail(f)));
                 xar_cs_collect_topfns_loop(rem, map_put(acc, string_downcase(fraw), true))
             } else if (al_eq(head(f), sym("defmacro")) && pairp(tail(f)) && symbolp(head(tail(f)))) {
@@ -1115,7 +1195,7 @@ pub fn xar_cs_collect_topfns_loop(forms: Val, acc: Val) -> Val {
                 }
             } else if (al_eq(head(f), sym("import")) && pairp(tail(f))) {
                 let (has_al, _alias, has_on, onlys) = xar_parse_import_opts(tail(tail(f)), None, None, None, None);
-                let a1 = if ((!al_truthy(has_al)) && al_truthy(has_on) && pairp(onlys)) {
+                let a1 = if ((!al_truthy(&(has_al))) && al_truthy(&(has_on)) && pairp(onlys)) {
                     xar_cs_add_sym_list(onlys, acc)
                 } else {
                     acc
@@ -1123,9 +1203,9 @@ pub fn xar_cs_collect_topfns_loop(forms: Val, acc: Val) -> Val {
                 xar_cs_collect_topfns_loop(rem, a1)
             } else if (al_eq(head(f), sym("module")) && pairp(tail(f)) && pairp(tail(tail(f)))) {
                 xar_cs_collect_topfns_loop(rem, xar_cs_collect_topfns_loop(tail(tail(f)), acc))
-            } else if al_truthy(xar_trait_form_p(f)) {
+            } else if al_truthy(&(xar_trait_form_p(f))) {
                 xar_cs_collect_topfns_loop(rem, xar_cs_add_trait_methods(xar_trait_methods(f), acc))
-            } else if al_truthy(xar_impl_form_p(f)) {
+            } else if al_truthy(&(xar_impl_form_p(f))) {
                 xar_cs_collect_topfns_loop(rem, xar_cs_collect_topfns_loop(xar_impl_members(f), xar_cs_add_impl_members(xar_impl_members(f), acc)))
             } else {
                 xar_cs_collect_topfns_loop(rem, acc)
@@ -1193,7 +1273,7 @@ pub fn xar_cs_bar_tok_p(s: Val, i: Val, end: Val) -> Val {
 }
 
 pub fn xar_cs_decode_sym(s: Val, i: Val, end: Val) -> Val {
-    if al_truthy(xar_cs_bar_tok_p(s, i, end)) {
+    if al_truthy(&(xar_cs_bar_tok_p(s, i, end))) {
         string_downcase(xar_cs_bar_name_loop(s, al_wrap((i + 1)), al_wrap((end - 1)), None))
     } else {
         string_downcase((&s[i..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
@@ -1206,7 +1286,7 @@ pub fn xar_cs_bindable_sym(s: Val, i: Val, end: Val) -> Val {
     let len_2 = al_wrap((end - i));
     if (len_2 <= 0) {
         None
-    } else if al_truthy(xar_cs_bar_tok_p(s, i, end)) {
+    } else if al_truthy(&(xar_cs_bar_tok_p(s, i, end))) {
         let low = string_downcase(xar_cs_bar_name_loop(s, al_wrap((i + 1)), al_wrap((end - 1)), None));
         if (low == "_") {
             None
@@ -1223,16 +1303,16 @@ pub fn xar_cs_bindable_sym(s: Val, i: Val, end: Val) -> Val {
             None
         } else if ((c0 == 45) &&
             (len_2 > 1) &&
-            al_truthy({
+            al_truthy(&({
                 let c1 = al_at(s, al_wrap((i + 1)));
                 ((c1 >= 48) && (c1 <= 57))
-            })) {
+            }))) {
             None
         } else if ((len_2 == 1) && ((c0 == 46) || (c0 == 95))) {
             None
         } else {
             let low = string_downcase((&s[i..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
-            if al_truthy(xar_str_eq2(low, "nil", "t")) {
+            if al_truthy(&(xar_str_eq2(low, "nil", "t"))) {
                 None
             } else {
                 low
@@ -1307,7 +1387,7 @@ pub fn xar_cs_close_frame(stk: Val) -> Val {
             if (al_eq(pk, sym("expr")) &&
                 (al_at(par, 1) >= 1) &&
                 (al_at(par, 5)).is_none() &&
-                (!(al_truthy(xar_cs_m_sym_in(fk, params, param_pair, bnd, bnds, bnds_star, pat))))) {
+                (!(al_truthy(&(xar_cs_m_sym_in(fk, params, param_pair, bnd, bnds, bnds_star, pat)))))) {
                 rem
             } else {
                 let fextra = al_at(fr, 4);
@@ -1317,9 +1397,9 @@ pub fn xar_cs_close_frame(stk: Val) -> Val {
                 let pextra = al_at(par, 4);
                 let pctx = (if al_eq(al_at(par, 5), sym("ret-ty")) { None } else { al_at(par, 5) });
                 let pqq = al_at(par, 6);
-                let nb = (if (al_eq(fk, sym("params")) && (!(al_eq(pk, sym("bind"))))) { fextra } else { (if (al_eq(fk, sym("bnd")) && al_eq(pk, sym("bnds-star"))) { fextra } else { (if (al_truthy(xar_cs_m_sym_in(fk, bnds, bnds_star)) &&
-                    al_truthy(xar_cs_m_sym_in(pk, let_, par_let, let_star_))) { fextra } else { (if (al_eq(fk, sym("pat")) && al_eq(pk, sym("match-cl"))) { fextra } else { pbound }) }) }) });
-                let ne = (if (al_eq(fk, sym("params")) && al_eq(pk, sym("bind"))) { fextra } else { (if (al_eq(fk, sym("param-pair")) && al_truthy(xar_cs_m_sym_in(pk, params, bnd))) { fextra } else { (if (al_eq(fk, sym("bnd")) && al_truthy(xar_cs_m_sym_in(pk, bnds, bnds_star))) { fextra } else { (if (al_eq(fk, sym("pat")) && al_eq(pk, sym("pat"))) { fextra } else { pextra }) }) }) });
+                let nb = (if (al_eq(fk, sym("params")) && (!(al_eq(pk, sym("bind"))))) { fextra } else { (if (al_eq(fk, sym("bnd")) && al_eq(pk, sym("bnds-star"))) { fextra } else { (if (al_truthy(&(xar_cs_m_sym_in(fk, bnds, bnds_star))) &&
+                    al_truthy(&(xar_cs_m_sym_in(pk, let_, par_let, let_star_)))) { fextra } else { (if (al_eq(fk, sym("pat")) && al_eq(pk, sym("match-cl"))) { fextra } else { pbound }) }) }) });
+                let ne = (if (al_eq(fk, sym("params")) && al_eq(pk, sym("bind"))) { fextra } else { (if (al_eq(fk, sym("param-pair")) && al_truthy(&(xar_cs_m_sym_in(pk, params, bnd)))) { fextra } else { (if (al_eq(fk, sym("bnd")) && al_truthy(&(xar_cs_m_sym_in(pk, bnds, bnds_star)))) { fextra } else { (if (al_eq(fk, sym("pat")) && al_eq(pk, sym("pat"))) { fextra } else { pextra }) }) }) });
                 cons(vec![pk, pidx, pq, nb, ne, pctx, pqq], tail(rem))
             }
         }
@@ -1466,26 +1546,26 @@ pub fn xar_cs_handle_atom(src: Val, i: Val, end: Val, n: Val, topfns: Val, stk: 
             } else if (al_eq(fk, sym("expr")) && (fidx == 0)) {
                 let hn = xar_cs_decode_sym(src, i, end);
                 let is_bar = xar_cs_bar_tok_p(src, i, end);
-                if al_truthy(xar_pjtr_m_str_in(hn, "quote", "export", "import")) {
+                if al_truthy(&(xar_pjtr_m_str_in(hn, "quote", "export", "import"))) {
                     (cons(vec![fk, 1, 1, fbound, fextra, None, 0], rem), span_start, out)
                 } else if (hn == "quasiquote") {
                     (cons(vec![sym("qq"), 1, 0, fbound, fextra, None, 1], rem), span_start, out)
                 } else if (hn == "make-map") {
                     let nfr = vec![sym("expr"), 1, 0, fbound, fextra, None, 0];
-                    if ((!al_truthy(is_bar)) &&
+                    if ((!al_truthy(&(is_bar))) &&
                         (!fbound.contains_key("make-map")) &&
                         (!topfns.contains_key("make-map")) &&
                         (!fbound.contains_key("map")) &&
                         (!topfns.contains_key("map")) &&
-                        al_truthy({
+                        al_truthy(&({
                             let nxt = xar_skip_ws(src, end, n);
                             ((nxt < n) && (al_at(src, nxt) == 41))
-                        })) {
+                        }))) {
                         (cons(nfr, rem), end, xar_cs_emit(src, span_start, i, "map", out))
                     } else {
                         (cons(nfr, rem), span_start, out)
                     }
-                } else if al_truthy(xar_pjtr_m_str_in(
+                } else if al_truthy(&(xar_pjtr_m_str_in(
                     hn,
                     "defun",
                     "def",
@@ -1505,7 +1585,7 @@ pub fn xar_cs_handle_atom(src: Val, i: Val, end: Val, n: Val, topfns: Val, stk: 
                     "struct",
                     "data",
                     "type"
-                )) {
+                ))) {
                     let nfr = xar_pjtr_m_str_case(
                         hn,
                         ("defun"("def", "defun-local", "def-", "defmacro"))(vec![sym("defun"), 1, 0, fbound, fextra, None, 0]),
@@ -1519,7 +1599,7 @@ pub fn xar_cs_handle_atom(src: Val, i: Val, end: Val, n: Val, topfns: Val, stk: 
                         "recv-match"(vec![sym("recv-match"), 1, 0, fbound, fextra, None, 0]),
                         else_(vec![sym("struct"), 1, 1, fbound, fextra, None, 0])
                     );
-                    let rep = if al_truthy(is_bar) {
+                    let rep = if al_truthy(&(is_bar)) {
                         None
                     } else {
                         xar_pjtr_m_str_case(
@@ -1538,7 +1618,7 @@ pub fn xar_cs_handle_atom(src: Val, i: Val, end: Val, n: Val, topfns: Val, stk: 
                     }
                 } else {
                     let nfr = vec![sym("expr"), 1, 0, fbound, fextra, None, 0];
-                    let rep = (if al_truthy(is_bar) { None } else { xar_cs_rename_builtin(hn) });
+                    let rep = (if al_truthy(&(is_bar)) { None } else { xar_cs_rename_builtin(hn) });
                     if ((!rep.is_none()) &&
                         (!fbound.contains_key(hn)) &&
                         (!topfns.contains_key(hn)) &&
@@ -1569,18 +1649,18 @@ pub fn xar_cs_loop_ann(src: Val, idx: Val, n: Val, topfns: Val, stk: Val, pendin
         bytes_concat(reverse(final_out))
     } else {
         let cc = al_at(src, i);
-        let need_ann = if al_truthy(annotate) {
+        let need_ann = if al_truthy(&(annotate)) {
             (stk.is_none() && (pending.is_none() && (pairp(rem_forms) && (!(cc == 41)))))
         } else {
             None
         };
-        let out0 = if al_truthy(need_ann) {
+        let out0 = if al_truthy(&(need_ann)) {
             xar_cs_emit(src, span_start, i, xar_annotate_line(head(rem_forms), "compact"), out)
         } else {
             out
         };
-        let span0 = (if al_truthy(need_ann) { i } else { span_start });
-        let rem0 = (if al_truthy(need_ann) { tail(rem_forms) } else { rem_forms });
+        let span0 = (if al_truthy(&(need_ann)) { i } else { span_start });
+        let rem0 = (if al_truthy(&(need_ann)) { tail(rem_forms) } else { rem_forms });
         if (cc == 39) {
             xar_cs_loop_ann(src, al_wrap((i + 1)), n, topfns, stk, cons(sym("q"), pending), span0, out0, annotate, rem0)
         } else if (cc == 96) {
@@ -1640,7 +1720,9 @@ pub fn xar_render_compact_src(src: Val, forms: Val, opts: Val) -> Val {
 pub fn xar_mnorm_variants(forms: Val, acc: Val) -> Val {
     if (!pairp(forms)) {
         acc
-    } else if (pairp(head(forms)) && symbolp(head(head(forms))) && al_truthy(xar_proper_list_p(head(forms)))) {
+    } else if (pairp(head(forms)) &&
+        symbolp(head(head(forms))) &&
+        al_truthy(&(xar_proper_list_p(head(forms))))) {
         let f = head(forms);
         let hn = string_downcase(head(f).to_string());
         xar_mnorm_variants(tail(forms), (if ((hn == "data") && pairp(tail(f))) { xar_mnorm_variant_names(tail(tail(f)), acc) } else { (if ((hn == "module") && pairp(tail(f))) { xar_mnorm_variants(tail(tail(f)), acc) } else { acc }) }))
@@ -1677,7 +1759,7 @@ pub fn xar_mnorm_alt_vars(pat: Val, vars: Val, acc: Val) -> Val {
         } else {
             map_put(acc, nm, true)
         }
-    } else if (pairp(pat) && al_truthy(xar_proper_list_p(pat)) && symbolp(head(pat))) {
+    } else if (pairp(pat) && al_truthy(&(xar_proper_list_p(pat))) && symbolp(head(pat))) {
         if (al_eq(head(pat), sym("quote")) || al_eq(head(pat), sym("__xa_vec_lit"))) {
             acc
         } else if al_eq(head(pat), sym("or")) {
@@ -1705,7 +1787,7 @@ pub fn xar_mnorm_alt_vars_list(pats: Val, vars: Val, acc: Val) -> Val {
 
 /// Raises the compiler's error for an empty `or` or for `or` alternatives binding different variables, at any depth.
 pub fn xar_mnorm_check_pat(pat: Val, vars: Val) -> Val {
-    if (!(pairp(pat) && al_truthy(xar_proper_list_p(pat)) && symbolp(head(pat)))) {
+    if (!(pairp(pat) && al_truthy(&(xar_proper_list_p(pat))) && symbolp(head(pat)))) {
         true
     } else if (al_eq(head(pat), sym("quote")) || al_eq(head(pat), sym("__xa_vec_lit"))) {
         true
@@ -1738,7 +1820,7 @@ pub fn xar_mnorm_check_alts(alts: Val, vars: Val, ref_: Val) -> Val {
         true
     } else {
         let vs = xar_mnorm_alt_vars(head(alts), vars, HashMap::new());
-        if ((vs.len() == ref_.len()) && al_truthy(xar_map_same_keys_loop(map_keys(vs), ref_))) {
+        if ((vs.len() == ref_.len()) && al_truthy(&(xar_map_same_keys_loop(map_keys(vs), ref_)))) {
             xar_mnorm_check_alts(tail(alts), vars, ref_)
         } else {
             panic!("{}", "Match error: or-pattern alternatives must bind identical variables");
@@ -1792,8 +1874,8 @@ pub fn xar_mnorm_disjoint_p(p1: Val, p2: Val, vars: Val) -> Val {
         pairp(p2) &&
         al_eq(head(p1), sym("vec")) &&
         al_eq(head(p2), sym("vec")) &&
-        al_truthy(xar_proper_list_p(p1)) &&
-        al_truthy(xar_proper_list_p(p2))) {
+        al_truthy(&(xar_proper_list_p(p1))) &&
+        al_truthy(&(xar_proper_list_p(p2)))) {
         if (xar_proper_list_len(p1) == xar_proper_list_len(p2)) {
             xar_mnorm_disjoint_list_p(tail(p1), tail(p2), vars)
         } else {
@@ -1803,17 +1885,17 @@ pub fn xar_mnorm_disjoint_p(p1: Val, p2: Val, vars: Val) -> Val {
         pairp(p2) &&
         al_eq(head(p1), sym("list")) &&
         al_eq(head(p2), sym("list")) &&
-        al_truthy(xar_proper_list_p(p1)) &&
-        al_truthy(xar_proper_list_p(p2))) {
+        al_truthy(&(xar_proper_list_p(p1))) &&
+        al_truthy(&(xar_proper_list_p(p2)))) {
         if (xar_proper_list_len(p1) == xar_proper_list_len(p2)) {
             xar_mnorm_disjoint_list_p(tail(p1), tail(p2), vars)
         } else {
             true
         }
-    } else if ((al_truthy(xar_mnorm_seq_kind_p(p1, sym("list"))) &&
-            al_truthy(xar_mnorm_seq_kind_p(p2, sym("vec")))) ||
-        (al_truthy(xar_mnorm_seq_kind_p(p1, sym("vec"))) &&
-            al_truthy(xar_mnorm_seq_kind_p(p2, sym("list"))))) {
+    } else if ((al_truthy(&(xar_mnorm_seq_kind_p(p1, sym("list")))) &&
+            al_truthy(&(xar_mnorm_seq_kind_p(p2, sym("vec"))))) ||
+        (al_truthy(&(xar_mnorm_seq_kind_p(p1, sym("vec")))) &&
+            al_truthy(&(xar_mnorm_seq_kind_p(p2, sym("list")))))) {
         true
     } else {
         None
@@ -1841,7 +1923,7 @@ pub fn xar_mnorm_seq_kind_p(p: Val, kind: Val) -> Val {
 pub fn xar_mnorm_disjoint_list_p(ps1: Val, ps2: Val, vars: Val) -> Val {
     if ((!pairp(ps1)) || (!pairp(ps2))) {
         None
-    } else if al_truthy(xar_mnorm_disjoint_p(head(ps1), head(ps2), vars)) {
+    } else if al_truthy(&(xar_mnorm_disjoint_p(head(ps1), head(ps2), vars))) {
         true
     } else {
         xar_mnorm_disjoint_list_p(tail(ps1), tail(ps2), vars)
@@ -1852,7 +1934,7 @@ pub fn xar_mnorm_disjoint_list_p(ps1: Val, ps2: Val, vars: Val) -> Val {
 pub fn xar_mnorm_alts_disjoint_p(alts: Val, vars: Val) -> Val {
     if alts.is_none() {
         true
-    } else if al_truthy(xar_mnorm_disjoint_all_p(head(alts), tail(alts), vars)) {
+    } else if al_truthy(&(xar_mnorm_disjoint_all_p(head(alts), tail(alts), vars))) {
         xar_mnorm_alts_disjoint_p(tail(alts), vars)
     } else {
         None
@@ -1863,7 +1945,7 @@ pub fn xar_mnorm_alts_disjoint_p(alts: Val, vars: Val) -> Val {
 pub fn xar_mnorm_disjoint_all_p(p: Val, ps: Val, vars: Val) -> Val {
     if ps.is_none() {
         true
-    } else if al_truthy(xar_mnorm_disjoint_p(p, head(ps), vars)) {
+    } else if al_truthy(&(xar_mnorm_disjoint_p(p, head(ps), vars))) {
         xar_mnorm_disjoint_all_p(p, tail(ps), vars)
     } else {
         None
@@ -1873,15 +1955,15 @@ pub fn xar_mnorm_disjoint_all_p(p: Val, ps: Val, vars: Val) -> Val {
 /// Finds a variable-binding `or` the target cannot render faithfully: a guarded overlapping one in
 /// Rust/Erlang (they re-run the guard per alternative, while Alien runs it only on the first match).
 pub fn xar_mnorm_bad_or_p(pat: Val, vars: Val, lang: Val, hasg: Val) -> Val {
-    if (!(pairp(pat) && al_truthy(xar_proper_list_p(pat)) && symbolp(head(pat)))) {
+    if (!(pairp(pat) && al_truthy(&(xar_proper_list_p(pat))) && symbolp(head(pat)))) {
         None
     } else if (al_eq(head(pat), sym("quote")) || al_eq(head(pat), sym("__xa_vec_lit"))) {
         None
     } else if (al_eq(head(pat), sym("or")) &&
         ((xar_mnorm_alt_vars(pat, vars, HashMap::new())).len() > 0) &&
-        al_truthy(hasg) &&
+        al_truthy(&(hasg)) &&
         ((lang == "rust") || (lang == "erl")) &&
-        (!(al_truthy(xar_mnorm_alts_disjoint_p(tail(pat), vars))))) {
+        (!(al_truthy(&(xar_mnorm_alts_disjoint_p(tail(pat), vars)))))) {
         true
     } else {
         xar_mnorm_bad_or_list_p(tail(pat), vars, lang, hasg)
@@ -1892,7 +1974,7 @@ pub fn xar_mnorm_bad_or_p(pat: Val, vars: Val, lang: Val, hasg: Val) -> Val {
 pub fn xar_mnorm_bad_or_list_p(pats: Val, vars: Val, lang: Val, hasg: Val) -> Val {
     if (!pairp(pats)) {
         None
-    } else if al_truthy(xar_mnorm_bad_or_p(head(pats), vars, lang, hasg)) {
+    } else if al_truthy(&(xar_mnorm_bad_or_p(head(pats), vars, lang, hasg))) {
         true
     } else {
         xar_mnorm_bad_or_list_p(tail(pats), vars, lang, hasg)
@@ -1923,7 +2005,7 @@ pub fn xar_mnorm_clauses(cls: Val, vars: Val, lang: Val, racc: Val) -> Val {
             xar_mnorm_clauses(tail(cls), vars, lang, cons(cons(sym("_"), tail(cl)), racc))
         } else {
             xar_mnorm_check_pat(pat, vars);
-            if al_truthy(xar_mnorm_bad_or_p(pat, vars, lang, hasg)) {
+            if al_truthy(&(xar_mnorm_bad_or_p(pat, vars, lang, hasg))) {
                 panic!("{}", concat("Match error: ", lang, " rendering does not support a guarded variable-binding or-pattern", " with overlapping alternatives"));
             }
             xar_mnorm_clauses(tail(cls), vars, lang, cons(cl, racc))
@@ -1946,7 +2028,7 @@ pub fn xar_mnorm_match_form(e: Val, vars: Val, lang: Val) -> Val {
 // local
 fn xar_mnorm_eval(e: Val, vars: HashMap<Val, Val>, lang: String, kstk: Vec<Vec<Val>>) -> Val {
     if ((!pairp(e)) ||
-        (!al_truthy(xar_proper_list_p(e))) ||
+        (!al_truthy(&(xar_proper_list_p(e)))) ||
         al_eq(head(e), sym("quote")) ||
         al_eq(head(e), sym("__xa_vec_lit")) ||
         al_eq(head(e), sym("quasiquote"))) {
@@ -2010,7 +2092,7 @@ fn xar_mnorm_has_match_p(x: Val) -> bool {
             None
         } else if (al_eq(a, sym("match")) || al_eq(a, sym("recv-match"))) {
             true
-        } else if (pairp(a) && al_truthy(xar_mnorm_has_match_p(a))) {
+        } else if (pairp(a) && al_truthy(&(xar_mnorm_has_match_p(a)))) {
             true
         } else {
             xar_mnorm_has_match_p(tail(x))
@@ -2022,21 +2104,21 @@ fn xar_mnorm_has_match_p(x: Val) -> bool {
 // local
 fn xar_mnorm_top_loop(forms: Val, vars: Val, lang: Val, acc: Val, chg: Val) -> Val {
     if forms.is_none() {
-        if al_truthy(chg) {
+        if al_truthy(&(chg)) {
             reverse(acc)
         } else {
             None
         }
     } else {
         let f = head(forms);
-        let nf = (if al_truthy(xar_mnorm_has_match_p(f)) { xar_mnorm_eval(f, vars, lang, None) } else { f });
-        xar_mnorm_top_loop(tail(forms), vars, lang, cons(nf, acc), (if al_truthy(chg) { chg } else { (!(al_eq(nf, f))) }))
+        let nf = (if al_truthy(&(xar_mnorm_has_match_p(f))) { xar_mnorm_eval(f, vars, lang, None) } else { f });
+        xar_mnorm_top_loop(tail(forms), vars, lang, cons(nf, acc), (if al_truthy(&(chg)) { chg } else { (!(al_eq(nf, f))) }))
     }
 }
 
 /// Normalizes every match clause pattern of a program before rendering it in `lang`.
 pub fn xar_mnorm_forms(forms: Val, lang: Val) -> Val {
-    if (!al_truthy(xar_mnorm_has_match_p(forms))) {
+    if (!al_truthy(&(xar_mnorm_has_match_p(forms)))) {
         forms
     } else {
         let vars = xar_mnorm_variants(forms, HashMap::new());
@@ -2072,7 +2154,7 @@ pub fn xar_py_has_param_ann_loop(body: Val, i: Val, n: Val) -> Val {
         let nl = bytes_find_byte(body, i, 10);
         let eol = (if (nl < 0) { n } else { nl });
         let llen = al_wrap((eol - i));
-        if ((llen >= 6) && al_truthy(string_eq_at(body, i, "def "))) {
+        if ((llen >= 6) && al_truthy(&(string_eq_at(body, i, "def ")))) {
             let lp = bytes_find_byte(body, al_wrap((i + 4)), 40);
             if ((lp >= 0) && (lp < eol)) {
                 let col = string_find(body, ": ", al_wrap((lp + 1)));
@@ -2085,18 +2167,18 @@ pub fn xar_py_has_param_ann_loop(body: Val, i: Val, n: Val) -> Val {
                 xar_py_has_param_ann_loop(body, al_wrap((eol + 1)), n)
             }
         } else if ((llen >= 6) &&
-            al_truthy({
+            al_truthy(&({
                 let c0 = al_at(body, i);
                 (((c0 >= 97) && (c0 <= 122)) || (((c0 >= 65) && (c0 <= 90)) || (c0 == 95)))
-            })) {
+            }))) {
             let col = string_find(body, ": ", i);
             if ((col > i) &&
                 (col < eol) &&
-                al_truthy(xar_py_ident_span_p(body, i, col)) &&
-                al_truthy({
+                al_truthy(&(xar_py_ident_span_p(body, i, col))) &&
+                al_truthy(&({
                     let eqp = string_find(body, " = ", al_wrap((col + 2)));
                     ((eqp >= 0) && (eqp < eol))
-                })) {
+                }))) {
                 true
             } else {
                 xar_py_has_param_ann_loop(body, al_wrap((eol + 1)), n)
@@ -2151,8 +2233,9 @@ pub fn xar_py_needs_future_ann_p(body: Val, stbl: Val) -> Val {
     }
 }
 
-/// Full rendering pipeline: match normalization, pre-scan, injective mangling, PascalCase collision
-/// fix, TS import disambiguation, banner, body, minimal `al_*` prelude, and UTF-8 byte escaping.
+/// Full rendering pipeline: match normalization, then per target the Wave-T11 preparation, pre-scan,
+/// injective mangling, PascalCase collision fix, TS import disambiguation, banner, body, minimal
+/// `al_*` prelude, and UTF-8 byte escaping.
 pub fn xar_render_program_with_cases(forms0: Val, lang: Val, annotate: Val, cases: Val, docmap: Val) -> Val {
     let forms = if (lang == "compact") {
         forms0
@@ -2165,7 +2248,11 @@ pub fn xar_render_program_with_cases(forms0: Val, lang: Val, annotate: Val, case
 /// Dispatches a (normalized) program to the compact, Go, Erlang, C++20, or shared py/js/ts/rust renderer.
 pub fn xar_render_program_dispatch(forms: Val, lang: Val, annotate: Val, cases: Val, docmap: Val) -> Val {
     if (lang == "compact") {
-        xar_render_compact(forms, "", (if al_truthy(annotate) { map_put(HashMap::new(), "annotate", true) } else { HashMap::new() }))
+        xar_render_compact(forms, "", if al_truthy(&(annotate)) {
+            map_put(HashMap::new(), "annotate", true)
+        } else {
+            HashMap::new()
+        })
     } else if (lang == "go") {
         xar_render_go_program_full(forms, annotate, cases, docmap)
     } else if (lang == "erl") {
@@ -2174,29 +2261,31 @@ pub fn xar_render_program_dispatch(forms: Val, lang: Val, annotate: Val, cases: 
         xar_render_cpp_program_full(forms, annotate, cases, docmap)
     } else {
         let r = {
-            let stats = xar_prescan_with_cases(forms, cases);
-            let stbl0 = xar_fix_pascal_collisions(map_put(al_at(stats, 7), concat("__kw_", lang), xar_build_mangle(forms, lang, al_at(stats, 7))));
-            let stbl = (if (lang == "ts") { xar_ts_prescan_imports(forms, stbl0) } else { stbl0 });
+            let (forms_2, info) = xar_t11_prepare(forms, lang);
+            let stats = xar_prescan_with_cases(forms_2, cases);
+            let stbl00 = xar_fix_pascal_collisions(map_put(al_at(stats, 7), concat("__kw_", lang), xar_build_mangle(forms_2, lang, al_at(stats, 7))));
+            let stbl0 = xar_t11_stbl(stbl00, info, lang);
+            let stbl = (if (lang == "ts") { xar_ts_prescan_imports(forms_2, stbl0) } else { stbl0 });
             let banner0 = xar_render_banner(stats, lang);
             let body = xar_render_top_loop_env(
-                forms,
+                forms_2,
                 stbl,
                 lang,
                 annotate,
-                xar_env_seed_top_defs_in(forms, xar_env_empty_s(lang, stbl), stbl, lang),
+                xar_env_seed_top_defs_in(forms_2, xar_env_empty_s(lang, stbl), stbl, lang),
                 docmap,
                 "t:",
                 0,
                 None
             );
             let banner = if ((lang == "py") &&
-                    (!(al_truthy(xar_str_contains_p(banner0, "from __future__ import annotations")))) &&
-                    al_truthy(xar_py_needs_future_ann_p(body, stbl))) {
+                    (!(al_truthy(&(xar_str_contains_p(banner0, "from __future__ import annotations"))))) &&
+                    al_truthy(&(xar_py_needs_future_ann_p(body, stbl)))) {
                 concat(banner0, "from __future__ import annotations\n")
             } else {
                 banner0
             };
-            let prelude = xar_render_prelude(body, lang);
+            let prelude = concat(xar_t11_num_prelude(lang, stbl), xar_render_prelude(body, lang));
             let out = xar_fix_bytes((if (body.len() == 0) { banner } else { concat(banner, prelude, "\n", body) }), lang);
             vec![out, al_at(stats, 0), al_at(stats, 1), al_at(stats, 2), xar_count_lines(out)]
         };

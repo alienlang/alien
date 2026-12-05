@@ -4,6 +4,14 @@
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
 // al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
+impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
+impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
+impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
+macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
+alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
+fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
@@ -400,7 +408,7 @@ pub mod acr_net {
             let c = al_at(s, pos);
             if (c == 46) {
                 ipv4_canonical_p(s, al_wrap((pos + 1)), n, true)
-            } else if (al_truthy(at_start) &&
+            } else if (al_truthy(&(at_start)) &&
                 (c == 48) &&
                 (al_wrap((pos + 1)) < n) &&
                 (!(al_at(s, al_wrap((pos + 1))) == 46))) {
@@ -473,7 +481,7 @@ pub mod acr_net {
             } else {
                 -1
             }
-        } else if al_truthy(hex_digit_p(al_at(s, pos))) {
+        } else if al_truthy(&(hex_digit_p(al_at(s, pos)))) {
             if (nd >= 4) {
                 -1
             } else {
@@ -490,7 +498,7 @@ pub mod acr_net {
     // local
     fn ipv6_lit_loop(s: String, pos: i64, end: i64, ng: i64, has_dc: bool) -> bool {
         if (pos >= end) {
-            if al_truthy(has_dc) {
+            if al_truthy(&(has_dc)) {
                 (ng < 8)
             } else {
                 (ng == 8)
@@ -502,10 +510,10 @@ pub mod acr_net {
             if (npos < 0) {
                 None
             } else if ((npos < end) && (al_at(s, npos) == 46)) {
-                if al_truthy((if (ng > 0) { true } else { has_dc })) {
+                if al_truthy(&((if (ng > 0) { true } else { has_dc }))) {
                     if (ng <= 6) {
-                        if al_truthy(ipv4_lit_range_p(s, pos, end)) {
-                            (if al_truthy(has_dc) { (al_wrap((ng + 2)) < 8) } else { (al_wrap((ng + 2)) == 8) })
+                        if al_truthy(&(ipv4_lit_range_p(s, pos, end))) {
+                            (if al_truthy(&(has_dc)) { (al_wrap((ng + 2)) < 8) } else { (al_wrap((ng + 2)) == 8) })
                         } else {
                             None
                         }
@@ -516,7 +524,7 @@ pub mod acr_net {
                     None
                 }
             } else if (npos == end) {
-                if al_truthy(has_dc) {
+                if al_truthy(&(has_dc)) {
                     (al_wrap((ng + 1)) < 8)
                 } else {
                     (al_wrap((ng + 1)) == 8)
@@ -526,7 +534,7 @@ pub mod acr_net {
             } else if (al_wrap((npos + 1)) == end) {
                 None
             } else if (al_at(s, al_wrap((npos + 1))) == 58) {
-                if al_truthy(has_dc) {
+                if al_truthy(&(has_dc)) {
                     None
                 } else {
                     ipv6_lit_loop(s, al_wrap((npos + 2)), end, al_wrap((ng + 1)), true)
@@ -602,7 +610,7 @@ pub mod acr_net {
     /// Skip horizontal whitespace in s[pos..end).
     // local
     fn dns_skip_ws(s: String, pos: i64, end: i64) -> i64 {
-        if ((pos >= end) || (!(al_truthy(dns_ws_p(al_at(s, pos)))))) {
+        if ((pos >= end) || (!(al_truthy(&(dns_ws_p(al_at(s, pos))))))) {
             pos
         } else {
             dns_skip_ws(s, al_wrap((pos + 1)), end)
@@ -612,7 +620,7 @@ pub mod acr_net {
     /// Scan one non-whitespace token in s[pos..end).
     // local
     fn dns_scan_tok(s: String, pos: i64, end: i64) -> i64 {
-        if ((pos >= end) || al_truthy(dns_ws_p(al_at(s, pos)))) {
+        if ((pos >= end) || al_truthy(&(dns_ws_p(al_at(s, pos))))) {
             pos
         } else {
             dns_scan_tok(s, al_wrap((pos + 1)), end)
@@ -626,7 +634,7 @@ pub mod acr_net {
             end
         } else {
             let c = al_at(s, pos);
-            if ((c == 35) || (al_truthy(semi_p) && (c == 59))) {
+            if ((c == 35) || (al_truthy(&(semi_p)) && (c == 59))) {
                 pos
             } else {
                 dns_strip_comment(s, al_wrap((pos + 1)), end, semi_p)
@@ -681,7 +689,7 @@ pub mod acr_net {
             None
         } else {
             let p1 = dns_scan_tok(txt, p0, lim);
-            if ((al_wrap((p1 - p0)) == tlen) && al_truthy(dns_ascii_eq_lc_p(txt, p0, target_lc, 0, tlen))) {
+            if ((al_wrap((p1 - p0)) == tlen) && al_truthy(&(dns_ascii_eq_lc_p(txt, p0, target_lc, 0, tlen)))) {
                 true
             } else {
                 dns_hosts_line_match_p(txt, p1, lim, target_lc, tlen)
@@ -704,10 +712,10 @@ pub mod acr_net {
             } else {
                 let ip1 = dns_scan_tok(txt, ip0, lim);
                 if ((ip1 < lim) &&
-                    al_truthy(dns_hosts_line_match_p(txt, ip1, lim, target_lc, tlen)) &&
-                    (al_truthy(ipv4_lit_range_p(txt, ip0, ip1)) || al_truthy(ipv6_lit_range_p(txt, ip0, ip1)))) {
+                    al_truthy(&(dns_hosts_line_match_p(txt, ip1, lim, target_lc, tlen))) &&
+                    (al_truthy(&(ipv4_lit_range_p(txt, ip0, ip1))) || al_truthy(&(ipv6_lit_range_p(txt, ip0, ip1))))) {
                     let ip = (&txt[ip0..ip1] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-                    if al_truthy(dns_str_mem_p(ip, acc)) {
+                    if al_truthy(&(dns_str_mem_p(ip, acc))) {
                         dns_hosts_loop(txt, next_pos, n, target_lc, tlen, acc)
                     } else {
                         dns_hosts_loop(txt, next_pos, n, target_lc, tlen, cons(ip, acc))
@@ -728,7 +736,7 @@ pub mod acr_net {
             None
         } else {
             let hlen = host.len();
-            let lc = (if al_truthy(dns_has_upper_p(host, 0, hlen)) { string_downcase(host) } else { host });
+            let lc = (if al_truthy(&(dns_has_upper_p(host, 0, hlen))) { string_downcase(host) } else { host });
             dns_hosts_loop(txt, 0, txt.len(), lc, hlen, None)
         }
     }
@@ -747,15 +755,15 @@ pub mod acr_net {
                 dns_resolv_loop(txt, next_pos, n, acc)
             } else {
                 let k1 = dns_scan_tok(txt, k0, lim);
-                if ((al_wrap((k1 - k0)) == 10) && al_truthy(string_eq_at(txt, k0, "nameserver"))) {
+                if ((al_wrap((k1 - k0)) == 10) && al_truthy(&(string_eq_at(txt, k0, "nameserver")))) {
                     let v0 = dns_skip_ws(txt, k1, lim);
                     if (v0 >= lim) {
                         dns_resolv_loop(txt, next_pos, n, acc)
                     } else {
                         let v1 = dns_scan_tok(txt, v0, lim);
-                        if (al_truthy(ipv4_lit_range_p(txt, v0, v1)) || al_truthy(ipv6_lit_range_p(txt, v0, v1))) {
+                        if (al_truthy(&(ipv4_lit_range_p(txt, v0, v1))) || al_truthy(&(ipv6_lit_range_p(txt, v0, v1)))) {
                             let ip = (&txt[v0..v1] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-                            if al_truthy(dns_str_mem_p(ip, acc)) {
+                            if al_truthy(&(dns_str_mem_p(ip, acc))) {
                                 dns_resolv_loop(txt, next_pos, n, acc)
                             } else {
                                 dns_resolv_loop(txt, next_pos, n, cons(ip, acc))
@@ -814,7 +822,7 @@ pub mod acr_net {
             let dot = (if ((dot0 >= 0) && (dot0 < n)) { dot0 } else { -1 });
             let end = (if (dot < 0) { n } else { dot });
             let llen = al_wrap((end - pos));
-            if ((llen <= 0) || (llen > 63) || (!(al_truthy(dns_bytes_clean_p(s, pos, end))))) {
+            if ((llen <= 0) || (llen > 63) || (!(al_truthy(&(dns_bytes_clean_p(s, pos, end)))))) {
                 None
             } else {
                 let acc1 = cons(
@@ -907,7 +915,7 @@ pub mod acr_net {
                     let ptr = (al_wrap(((b & 63) << 8)) | al_at(pkt, al_wrap((off + 1))));
                     if ((ptr < 12) || (ptr >= base)) {
                         -1
-                    } else if al_truthy(dns_validate_name(pkt, ptr, ptr, plen, nlen, 1)) {
+                    } else if al_truthy(&(dns_validate_name(pkt, ptr, ptr, plen, nlen, 1))) {
                         al_wrap((off + 2))
                     } else {
                         -1
@@ -964,7 +972,7 @@ pub mod acr_net {
                 }
             } else if ((al_wrap((al_wrap((qoff + 1)) + qb)) > qlen) || (al_wrap((al_wrap((off + 1)) + pb)) >= plen)) {
                 -1
-            } else if (!(al_truthy(dns_label_eq_ci_p(pkt, al_wrap((off + 1)), qname, al_wrap((qoff + 1)), qb)))) {
+            } else if (!(al_truthy(&(dns_label_eq_ci_p(pkt, al_wrap((off + 1)), qname, al_wrap((qoff + 1)), qb))))) {
                 -1
             } else {
                 dns_match_qname(pkt, al_wrap((al_wrap((off + 1)) + pb)), plen, qname, al_wrap((al_wrap((qoff + 1)) + qb)), qlen)
@@ -1038,7 +1046,7 @@ pub mod acr_net {
             let cp = (if (cur_pos < 0) { i } else { cur_pos });
             let cl = al_wrap((cur_len + 1));
             let better = ((cl >= 2) && (cl > best_len));
-            dns_ipv6_best_run(tail(ws), al_wrap((i + 1)), cp, cl, (if al_truthy(better) { cp } else { best_pos }), (if al_truthy(better) { cl } else { best_len }))
+            dns_ipv6_best_run(tail(ws), al_wrap((i + 1)), cp, cl, (if al_truthy(&(better)) { cp } else { best_pos }), (if al_truthy(&(better)) { cl } else { best_len }))
         } else {
             dns_ipv6_best_run(tail(ws), al_wrap((i + 1)), -1, 0, best_pos, best_len)
         }
@@ -1054,7 +1062,7 @@ pub mod acr_net {
         } else {
             let need_sep = ((i > 0) && (!((blen >= 2) && (i == al_wrap((bpos + blen))))));
             let grp = dns_hex16(head(ws));
-            let acc1 = (if al_truthy(need_sep) { cons(grp, cons(":", acc)) } else { cons(grp, acc) });
+            let acc1 = (if al_truthy(&(need_sep)) { cons(grp, cons(":", acc)) } else { cons(grp, acc) });
             dns_fmt_ipv6_loop(tail(ws), al_wrap((i + 1)), bpos, blen, acc1)
         }
     }
@@ -1113,14 +1121,14 @@ pub mod acr_net {
                 } else {
                     let acc1 = (if ((rclass == 1) && (rtype == 1) && ((want_qtype == 0) || (want_qtype == 1))) { {
                         let ip = dns_fmt_ipv4_rdata(pkt, rdata);
-                        if al_truthy(dns_str_mem_p(ip, acc)) {
+                        if al_truthy(&(dns_str_mem_p(ip, acc))) {
                             acc
                         } else {
                             cons(ip, acc)
                         }
                     } } else { (if ((rclass == 1) && (rtype == 28) && ((want_qtype == 0) || (want_qtype == 28))) { {
                         let ip = dns_fmt_ipv6_rdata(pkt, rdata);
-                        if al_truthy(dns_str_mem_p(ip, acc)) {
+                        if al_truthy(&(dns_str_mem_p(ip, acc))) {
                             acc
                         } else {
                             cons(ip, acc)
@@ -1244,15 +1252,15 @@ pub mod acr_net {
                 let ws = dns_parse_ipv4_words(s, pos, n);
                 let w0 = nth(0, ws);
                 let w1 = nth(1, ws);
-                if al_truthy(in_tail) {
+                if al_truthy(&(in_tail)) {
                     cons(head_2, cons(w1, cons(w0, tail_2)))
                 } else {
                     cons(cons(w1, cons(w0, head_2)), tail_2)
                 }
             } else {
                 let w = dns_parse_hex_val(s, pos, npos, 0);
-                let head1 = (if al_truthy(in_tail) { head_2 } else { cons(w, head_2) });
-                let tail1 = (if al_truthy(in_tail) { cons(w, tail_2) } else { tail_2 });
+                let head1 = (if al_truthy(&(in_tail)) { head_2 } else { cons(w, head_2) });
+                let tail1 = (if al_truthy(&(in_tail)) { cons(w, tail_2) } else { tail_2 });
                 if (npos >= n) {
                     cons(head1, tail1)
                 } else if ((al_wrap((npos + 1)) < n) && (al_at(s, al_wrap((npos + 1))) == 58)) {
@@ -1270,22 +1278,22 @@ pub mod acr_net {
     fn dns_canonical_ip(ip: String, is_v4: bool, is_v6: bool) -> String {
         if (ip == "localhost") {
             "127.0.0.1"
-        } else if al_truthy(is_v4) {
+        } else if al_truthy(&(is_v4)) {
             let n = ip.len();
-            if al_truthy(ipv4_canonical_p(ip, 0, n, true)) {
+            if al_truthy(&(ipv4_canonical_p(ip, 0, n, true))) {
                 ip
             } else {
                 let os = ipv4_octets(ip, 0, n, None);
                 concat((nth(0, os)).to_string(), ".", (nth(1, os)).to_string(), ".", (nth(2, os)).to_string(), ".", (nth(3, os)).to_string())
             }
-        } else if (!al_truthy(is_v6)) {
+        } else if (!al_truthy(&(is_v6))) {
             ip
         } else if ((ip == "::1") || (ip == "::")) {
             ip
         } else {
             let n = ip.len();
             let starts_dc = ((n >= 2) && ((al_at(ip, 0) == 58) && (al_at(ip, 1) == 58)));
-            let parsed = if al_truthy(starts_dc) {
+            let parsed = if al_truthy(&(starts_dc)) {
                 dns_parse_ipv6_groups(ip, 2, n, true, None, None)
             } else {
                 dns_parse_ipv6_groups(ip, 0, n, None, None, None)
@@ -1352,13 +1360,13 @@ pub mod acr_net {
             None
         } else {
             let is_v4 = ipv4_literal_p(server_ip);
-            let is_v6 = (if al_truthy(is_v4) { None } else { ipv6_literal_p(server_ip) });
-            let srv_ok = if al_truthy(is_v4) {
+            let is_v6 = (if al_truthy(&(is_v4)) { None } else { ipv6_literal_p(server_ip) });
+            let srv_ok = if al_truthy(&(is_v4)) {
                 is_v4
             } else {
-                (if al_truthy(is_v6) { is_v6 } else { (server_ip == "localhost") })
+                (if al_truthy(&(is_v6)) { is_v6 } else { (server_ip == "localhost") })
             };
-            if (!al_truthy(srv_ok)) {
+            if (!al_truthy(&(srv_ok))) {
                 None
             } else {
                 let qname = dns_encode_qname(host);
@@ -1371,7 +1379,7 @@ pub mod acr_net {
                     let txid = (if (txid0 == 0) { 1 } else { txid0 });
                     let pkt = dns_build_query_qname(txid, qname, qtype);
                     let canon_srv = dns_canonical_ip(server_ip, is_v4, is_v6);
-                    let bind_host = (if al_truthy(is_v6) { "::" } else { "0.0.0.0" });
+                    let bind_host = (if al_truthy(&(is_v6)) { "::" } else { "0.0.0.0" });
                     let bp = acr_udp_bind_opt(bind_host, 0);
                     if bp.is_none() {
                         None
@@ -1397,7 +1405,7 @@ pub mod acr_net {
     fn dns_merge_filter(xs: Vec<String>, ys: Vec<String>, acc: Vec<String>) -> Vec<String> {
         if ys.is_none() {
             reverse(acc)
-        } else if (al_truthy(dns_str_mem_p(head(ys), xs)) || al_truthy(dns_str_mem_p(head(ys), acc))) {
+        } else if (al_truthy(&(dns_str_mem_p(head(ys), xs))) || al_truthy(&(dns_str_mem_p(head(ys), acc)))) {
             dns_merge_filter(xs, tail(ys), acc)
         } else {
             dns_merge_filter(xs, tail(ys), cons(head(ys), acc))
@@ -1473,9 +1481,9 @@ pub mod acr_net {
     // !caps: (!io !fs-ro !try)
     pub fn acr_dns_resolve(host: String, timeout_ms: i64) -> Vec<String> {
         let hlen = host.len();
-        if ((hlen <= 0) || (hlen > 254) || (!(al_truthy(dns_bytes_clean_p(host, 0, hlen))))) {
+        if ((hlen <= 0) || (hlen > 254) || (!(al_truthy(&(dns_bytes_clean_p(host, 0, hlen)))))) {
             None
-        } else if (al_truthy(ipv4_literal_p(host)) || al_truthy(ipv6_literal_p(host))) {
+        } else if (al_truthy(&(ipv4_literal_p(host))) || al_truthy(&(ipv6_literal_p(host)))) {
             vec![host]
         } else {
             let from_hosts = dns_lookup_hosts(host);

@@ -1272,12 +1272,7 @@ func parseWsReqLine(line string) *string {
 // local
 func wsValidHostP(host string) bool {
 	trimmed := wire.trimOws(host)
-	return alAnd(
-		(alLen(trimmed) > 0),
-		func() any {
-			return alAnd(alEqual(trimmed, host), func() any { return wire.wireAtomP(trimmed) })
-		},
-	)
+	return ((alLen(trimmed) > 0) && alEqual(trimmed, host) && alTruthy(wire.wireAtomP(trimmed)))
 }
 
 // Bind path and hdrs from a parsed HTTP/1.1 Upgrade request head (hdrs is nil unless the request line and

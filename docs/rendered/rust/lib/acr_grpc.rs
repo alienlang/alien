@@ -5,6 +5,14 @@
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
 // al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
+impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
+impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
+impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
+macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
+alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
+fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
@@ -656,13 +664,13 @@ pub mod acr_grpc {
             let end = gc::imin(data.len(), al_wrap((off + 16384)));
             let ready = tls_write_owed(fd, d, until);
             if ((!ready.is_none()) &&
-                al_truthy(gt::tls_record_write(
+                al_truthy(&(gt::tls_record_write(
                     fd,
                     ready,
                     23,
                     (&data[off..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
                     until
-                ))) {
+                )))) {
                 tls_write_data(fd, gt::tls_dir_next(ready), data, end, until)
             } else {
                 None
@@ -680,7 +688,7 @@ pub mod acr_grpc {
         if false {
             let next = (if d.is_none() { None } else { tls_write_data(fd, d, data, 0, gt::tls_until(ms)) });
             let done = (if (d.is_none() || (!next.is_none())) { closed } else { net::acr_tcp_close(fd) });
-            if al_truthy(gt::grpc_send(reply, h2::h2trwriteres(me, (if next.is_none() { None } else { data.len() })))) {
+            if al_truthy(&(gt::grpc_send(reply, h2::h2trwriteres(me, (if next.is_none() { None } else { data.len() }))))) {
                 tls_writer_loop(fd, next, done)
             } else {
                 if next.is_none() {
@@ -708,7 +716,7 @@ pub mod acr_grpc {
                 }
             };
             gt::grpc_send(reply, h2::h2trcloseres(me, done));
-            if al_truthy(done) {
+            if al_truthy(&(done)) {
                 sym("closed")
             } else {
                 panic!("{}", "TLS socket close unconfirmed");
@@ -754,7 +762,7 @@ pub mod acr_grpc {
                     let hdr = bytes_concat(reverse(parts));
                     let typ = al_at(hdr, 0);
                     let size = al_wrap((4 + (gc::rd_u32(hdr, 0) & 16777215)));
-                    if ((al_truthy(client) && (typ == 4) && (size >= 17) && (size <= 131850)) ||
+                    if ((al_truthy(&(client)) && (typ == 4) && (size >= 17) && (size <= 131850)) ||
                         ((typ == 24) && (size == 5))) {
                         tls_post_read(d, body, end, gt::make_grpctlspost(vec![hdr], 4, size), client, writer)
                     } else {
@@ -764,7 +772,7 @@ pub mod acr_grpc {
                     let msg = bytes_concat(reverse(parts));
                     let empty = gt::make_grpctlspost(None, 0, 4);
                     if (al_at(msg, 0) == 4) {
-                        if al_truthy(gt::tls_ticket_ok(msg)) {
+                        if al_truthy(&(gt::tls_ticket_ok(msg))) {
                             tls_post_read(d, body, end, empty, client, writer)
                         } else {
                             None
@@ -773,7 +781,8 @@ pub mod acr_grpc {
                         let request = al_at(msg, 4);
                         if ((end == body.len()) &&
                             (request <= 1) &&
-                            ((request == 0) || al_truthy(gt::grpc_send(writer, acr_grpc::GrpcTlsCtl::GrpcTlsPeerUpdated)))) {
+                            ((request == 0) ||
+                                al_truthy(&(gt::grpc_send(writer, acr_grpc::GrpcTlsCtl::GrpcTlsPeerUpdated))))) {
                             cons(gt::tls_dir_rotate(d), empty)
                         } else {
                             None
@@ -782,7 +791,7 @@ pub mod acr_grpc {
                 }
             }
         };
-        debug_assert!(al_truthy(pair(gt::grpctlsdir, gt::grpctlspost)));
+        debug_assert!(al_truthy(&(pair(gt::grpctlsdir, gt::grpctlspost))));
         result
     }
 
@@ -818,7 +827,7 @@ pub mod acr_grpc {
                 }
             }
         };
-        debug_assert!(al_truthy(pair(gt::grpctlsdir, str)));
+        debug_assert!(al_truthy(&(pair(gt::grpctlsdir, str))));
         result
     }
 
@@ -841,13 +850,13 @@ pub mod acr_grpc {
                 let data = tail(r);
                 let n = data.len();
                 let take = (if (max_bytes > 0) { gc::imin(n, max_bytes) } else { n });
-                if al_truthy(gt::grpc_send(
+                if al_truthy(&(gt::grpc_send(
                     reply,
                     h2::h2trreadres(
                         me,
                         (&data[0..take] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
                     )
-                )) {
+                ))) {
                     tls_reader_loop(fd, head(r), (&data[take..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */), client, writer)
                 } else {
                     sym("reply-failed")
@@ -873,8 +882,8 @@ pub mod acr_grpc {
         if false {
             let c = gt::make_grpctlsdir(cs, ck, ci, al_at(cq, 1), al_at(cq, 2));
             let s = gt::make_grpctlsdir(ss, sk, si, al_at(sq, 1), al_at(sq, 2));
-            let out = (if al_truthy(client) { c } else { s });
-            let in_ = (if al_truthy(client) { s } else { c });
+            let out = (if al_truthy(&(client)) { c } else { s });
+            let in_ = (if al_truthy(&(client)) { s } else { c });
             let wp = spawn(
                 (|| {
                     tls_writer_loop(fd, out, None)
@@ -899,7 +908,7 @@ pub mod acr_grpc {
     /// cannot enforce affine ownership: never reuse it for TLS I/O or call this function twice on it.
     // !caps: (!io !actors !try)
     pub fn grpc_h2_tls_transport(conn: tls::Tlsconnection) -> Option<h2::H2transport> {
-        if ((tls::acr_tls_alpn(conn) == "h2") && (!al_truthy(tls::acr_tls_update_owed(conn)))) {
+        if ((tls::acr_tls_alpn(conn) == "h2") && (!al_truthy(&(tls::acr_tls_update_owed(conn))))) {
             head(tls_split(conn))
         } else {
             let __xar_m = conn;
@@ -991,7 +1000,7 @@ pub mod acr_grpc {
     // local
     // !caps: (!actors !try)
     fn gs_reader_end(coord: Pid<GsMsg>, code: i64, detail: String) -> Symbol {
-        if al_truthy(gt::grpc_send(coord, acr_grpc::GsMsg::GsInEnd(code, detail))) {
+        if al_truthy(&(gt::grpc_send(coord, acr_grpc::GsMsg::GsInEnd(code, detail)))) {
             sym("input-ended")
         } else {
             gs_reader_abort(coord)
@@ -1004,7 +1013,7 @@ pub mod acr_grpc {
     fn gs_reader_loop(tr: h2::H2transport, buf: String, coord: Pid<GsMsg>) -> Symbol {
         let __xar_m = gs_decode_frame(buf);
         if false {
-            if (!(al_truthy(gt::grpc_send(coord, acr_grpc::GsMsg::GsInFrame(frame, net::acr_monotonic_ns()))))) {
+            if (!(al_truthy(&(gt::grpc_send(coord, acr_grpc::GsMsg::GsInFrame(frame, net::acr_monotonic_ns())))))) {
                 gs_reader_abort(coord)
             } else {
                 let __xar_msg = recv_timeout(20000); // recv-match
@@ -1090,15 +1099,15 @@ pub mod acr_grpc {
         let n = block.len();
         let take = gc::imin(al_wrap((n - off)), max_frame);
         let last = (al_wrap((off + take)) >= n);
-        let flags = ((if (al_truthy(first) && al_truthy(es)) { 1 } else { 0 }) | (if al_truthy(last) { 4 } else { 0 }));
+        let flags = ((if (al_truthy(&(first)) && al_truthy(&(es))) { 1 } else { 0 }) | (if al_truthy(&(last)) { 4 } else { 0 }));
         let frame = h2::acr_h2_encode_frame(
-            (if al_truthy(first) { 1 } else { 9 }),
+            (if al_truthy(&(first)) { 1 } else { 9 }),
             flags,
             sid,
             (&block[off..al_wrap((off + take))] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
         );
         let acc1 = cons(frame, acc);
-        if al_truthy(last) {
+        if al_truthy(&(last)) {
             bytes_concat(reverse(acc1))
         } else {
             gs_header_frames(sid, block, al_wrap((off + take)), max_frame, es, None, acc1)
@@ -1199,7 +1208,7 @@ pub mod acr_grpc {
     // !caps: (!actors !e)
     fn gs_reject(st: GsConn, sid: i64, es: bool, status: i64, message: String) -> GsConn {
         let st1 = gs_trailers_only(st, sid, status, message, HashMap::new());
-        gs_drop((if al_truthy(es) { st1 } else { gs_push(st1, h2::acr_h2_frame_rst_stream(sid, 0)) }), sid)
+        gs_drop((if al_truthy(&(es)) { st1 } else { gs_push(st1, h2::acr_h2_frame_rst_stream(sid, 0)) }), sid)
     }
 
     /// Reject with an HTTP status (405, 415) in the same way.
@@ -1207,7 +1216,7 @@ pub mod acr_grpc {
     // !caps: (!actors !e)
     fn gs_reject_http(st: GsConn, sid: i64, es: bool, status: i64) -> GsConn {
         let st1 = gs_http_error(st, sid, status);
-        gs_drop((if al_truthy(es) { st1 } else { gs_push(st1, h2::acr_h2_frame_rst_stream(sid, 0)) }), sid)
+        gs_drop((if al_truthy(&(es)) { st1 } else { gs_push(st1, h2::acr_h2_frame_rst_stream(sid, 0)) }), sid)
     }
 
     /// Store an updated stream record.
@@ -1255,8 +1264,8 @@ pub mod acr_grpc {
                     gsstream_watcher(s),
                     al_wrap((gsstream_send_win(s) - avail)),
                     gsstream_resp_started(s),
-                    (if al_truthy(done) { tail(out) } else { out }),
-                    (if al_truthy(done) { 0 } else { noff }),
+                    (if al_truthy(&(done)) { tail(out) } else { out }),
+                    (if al_truthy(&(done)) { 0 } else { noff }),
                     al_wrap((gsstream_out_bytes(s) - avail)),
                     gsstream_trailers(s),
                     gsstream_finished(s),
@@ -1318,7 +1327,7 @@ pub mod acr_grpc {
             } else {
                 let r = gs_send_one(st, sid, ss.get(sid));
                 let st1 = gs_stream_tail(gspass_st(r), sid);
-                gs_drain_pass(st1, tail(sids), (if al_truthy(progressed) { progressed } else { gspass_progressed(r) }))
+                gs_drain_pass(st1, tail(sids), (if al_truthy(&(progressed)) { progressed } else { gspass_progressed(r) }))
             }
         }
     }
@@ -1335,7 +1344,7 @@ pub mod acr_grpc {
     // !caps: (!actors !e)
     fn gs_drain_from(st: GsConn, win0: i64) -> GsConn {
         let r = gs_drain_pass(st, map_keys(gsconn_streams(st)), None);
-        if (al_truthy(gspass_progressed(r)) &&
+        if (al_truthy(&(gspass_progressed(r))) &&
             (al_wrap((win0 - gsconn_conn_send_win(gspass_st(r)))) < gs_drain_cap())) {
             gs_drain_from(gspass_st(r), win0)
         } else {
@@ -1356,10 +1365,10 @@ pub mod acr_grpc {
     fn gs_sendable_p(st: GsConn, ks: Vec<i64>) -> bool {
         if (ks.is_none() || (gsconn_conn_send_win(st) <= 0)) {
             None
-        } else if al_truthy({
+        } else if al_truthy(&({
             let s = gsconn_streams(st).get(head(ks));
             ((!gsstream_out(s).is_none()) && (gsstream_send_win(s) > 0))
-        }) {
+        })) {
             true
         } else {
             gs_sendable_p(st, tail(ks))
@@ -1370,7 +1379,7 @@ pub mod acr_grpc {
     // local
     // !caps: !e
     fn gs_queue_msg(st: GsConn, sid: i64, s: GsStream, wire: String) -> GsConn {
-        let st1 = if al_truthy(gsstream_resp_started(s)) {
+        let st1 = if al_truthy(&(gsstream_resp_started(s))) {
             st
         } else {
             gs_emit_headers(st, sid, gs_resp_pairs(), None)
@@ -1405,7 +1414,7 @@ pub mod acr_grpc {
         let ss = gsconn_streams(st);
         let waiter = cons(reply_to, token);
         if ((!ss.contains_key(sid)) ||
-            al_truthy(gsstream_finished(ss.get(sid))) ||
+            al_truthy(&(gsstream_finished(ss.get(sid)))) ||
             (!gsstream_waiter(ss.get(sid)).is_none())) {
             gs_ack(waiter, None);
             st
@@ -1434,15 +1443,15 @@ pub mod acr_grpc {
     // !caps: (!actors !e)
     fn gs_on_finish(st: GsConn, sid: i64, status: i64, message: String, payload: String, unary: bool, md: HashMap<String, String>) -> GsConn {
         let ss = gsconn_streams(st);
-        if ((!ss.contains_key(sid)) || al_truthy(gsstream_finished(ss.get(sid)))) {
+        if ((!ss.contains_key(sid)) || al_truthy(&(gsstream_finished(ss.get(sid))))) {
             st
         } else {
-            let too_big = if al_truthy(unary) {
+            let too_big = if al_truthy(&(unary)) {
                 ((status == 0) && (payload.len() > grpcserveropts_max_send(gsconn_opts(st))))
             } else {
                 None
             };
-            let framed = if (al_truthy(unary) && (status == 0) && (!al_truthy(too_big))) {
+            let framed = if (al_truthy(&(unary)) && (status == 0) && (!al_truthy(&(too_big)))) {
                 {
                     let __xar_m = pb::grpc_encode_frame(None, payload);
                     if false {
@@ -1456,12 +1465,12 @@ pub mod acr_grpc {
             } else {
                 ""
             };
-            let status1 = (if (al_truthy(too_big) || framed.is_none()) { 8 } else { status });
-            let message1 = (if al_truthy(too_big) { "response exceeds max send message size" } else { (if framed.is_none() { "response exceeds gRPC framing limit" } else { message }) });
+            let status1 = (if (al_truthy(&(too_big)) || framed.is_none()) { 8 } else { status });
+            let message1 = (if al_truthy(&(too_big)) { "response exceeds max send message size" } else { (if framed.is_none() { "response exceeds gRPC framing limit" } else { message }) });
             let wire = (if framed.is_none() { "" } else { framed });
             let st1 = gs_bump((if (wire.len() > 0) { gs_queue_msg(st, sid, ss.get(sid), wire) } else { st }));
             let s1 = gsconn_streams(st1).get(sid);
-            if ((!al_truthy(gsstream_resp_started(s1))) && gsstream_out(s1).is_none()) {
+            if ((!al_truthy(&(gsstream_resp_started(s1)))) && gsstream_out(s1).is_none()) {
                 gs_drop(gs_trailers_only(st1, sid, status1, message1, md), sid)
             } else {
                 gs_drain(gs_put(st1, sid, gsstream_with_finished(gsstream_with_trailers(s1, gs_status_pairs(status1, message1, md)), true)))
@@ -1615,7 +1624,7 @@ pub mod acr_grpc {
         } else if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
             (|p| (p == hp))(head(tail(__xar_msg)))) {
             let p = head(tail(__xar_msg));
-            if al_truthy(gt::grpc_send(coord, acr_grpc::GsMsg::GsFinish(sid, 2, "handler crashed", "", None, HashMap::new()))) {
+            if al_truthy(&(gt::grpc_send(coord, acr_grpc::GsMsg::GsFinish(sid, 2, "handler crashed", "", None, HashMap::new())))) {
                 None;
             } else {
                 sup::exit_actor(coord, sym("kill"));
@@ -1692,7 +1701,7 @@ pub mod acr_grpc {
     // local
     // !caps: (!actors !e)
     fn gs_expire(st: GsConn, sid: i64, s: GsStream) -> GsConn {
-        if (!al_truthy(gsstream_resp_started(s))) {
+        if (!al_truthy(&(gsstream_resp_started(s)))) {
             gs_reject(st, sid, gsstream_remote_closed(s), 4, "deadline exceeded")
         } else if (gsstream_out_off(s) > 0) {
             gs_reset(st, sid, 8)
@@ -1713,7 +1722,7 @@ pub mod acr_grpc {
         } else if false {
             if (!(frames.len() == 1)) {
                 gs_drop(gs_trailers_only(st, sid, 13, concat("unary request must carry exactly one message, got ", frames.len().to_string()), HashMap::new()), sid)
-            } else if al_truthy(pb::grpcframe_compressed(head(frames))) {
+            } else if al_truthy(&(pb::grpcframe_compressed(head(frames)))) {
                 gs_drop(gs_trailers_only(st, sid, 13, "compressed message without grpc-encoding", HashMap::new()), sid)
             } else if (pb::grpcframe_payload(head(frames)).len() > grpcserveropts_max_recv(gsconn_opts(st))) {
                 gs_drop(gs_trailers_only(st, sid, 8, "request exceeds max receive message size", HashMap::new()), sid)
@@ -1721,7 +1730,7 @@ pub mod acr_grpc {
                 gs_drop(gs_trailers_only(st, sid, 14, "too many in-flight handlers", HashMap::new()), sid)
             } else {
                 let md = gs_handler_md(st, gsstream_headers(s0));
-                if al_truthy(gs_expired_p(s0, net::acr_monotonic_ns())) {
+                if al_truthy(&(gs_expired_p(s0, net::acr_monotonic_ns()))) {
                     gs_expire(st, sid, s0)
                 } else {
                     let w = gs_spawn_handler(self_(), sid, gsconn_routes_dispatch(st), gsstream_path(s0), pb::grpcframe_payload(head(frames)), md);
@@ -1739,7 +1748,7 @@ pub mod acr_grpc {
     // local
     // !caps: (!io !actors !e !try)
     fn gs_dispatch(st: GsConn, sid: i64, s: GsStream) -> GsConn {
-        if al_truthy(gs_expired_p(s, net::acr_monotonic_ns())) {
+        if al_truthy(&(gs_expired_p(s, net::acr_monotonic_ns()))) {
             gs_expire(st, sid, s)
         } else {
             gs_dispatch_body(st, sid, gsstream_with_chunks(s, None), bytes_concat(reverse(gsstream_chunks(s))))
@@ -1761,7 +1770,7 @@ pub mod acr_grpc {
             gs_push(st, h2::acr_h2_frame_rst_stream(sid, 1))
         } else if (!(ps.get(":method") == "POST")) {
             gs_reject_http(st, sid, es, 405)
-        } else if (!(al_truthy(gc::grpc_content_type_p(al_map_get_or(hs, "content-type", ""))))) {
+        } else if (!(al_truthy(&(gc::grpc_content_type_p(al_map_get_or(hs, "content-type", "")))))) {
             gs_reject_http(st, sid, es, 415)
         } else if (!(al_map_get_or(hs, "te", "") == "trailers")) {
             gs_reject(st, sid, es, 13, "te: trailers required")
@@ -1793,9 +1802,9 @@ pub mod acr_grpc {
                 at_ns
             );
             let st1 = gs_put(st, sid, s);
-            if al_truthy(gs_expired_p(s, net::acr_monotonic_ns())) {
+            if al_truthy(&(gs_expired_p(s, net::acr_monotonic_ns()))) {
                 gs_expire(st1, sid, s)
-            } else if al_truthy(es) {
+            } else if al_truthy(&(es)) {
                 gs_dispatch(st1, sid, s)
             } else {
                 st1
@@ -1815,9 +1824,9 @@ pub mod acr_grpc {
             let ss = gsconn_streams(st1);
             if ss.contains_key(sid) {
                 let s = ss.get(sid);
-                if al_truthy(gsstream_remote_closed(s)) {
+                if al_truthy(&(gsstream_remote_closed(s))) {
                     gs_reset(st1, sid, 5)
-                } else if (!al_truthy(es)) {
+                } else if (!al_truthy(&(es))) {
                     gs_reset(st1, sid, 1)
                 } else if (!(gc::gsreqhdrs_err(
                     gc::gs_parse_hdrs(
@@ -1839,7 +1848,7 @@ pub mod acr_grpc {
                 gs_push(st1, h2::acr_h2_frame_rst_stream(sid, 5))
             } else {
                 let st2 = gsconn_with_last_sid(st1, sid);
-                if al_truthy(gsconn_goaway_in(st2)) {
+                if al_truthy(&(gsconn_goaway_in(st2))) {
                     gs_push(st2, h2::acr_h2_frame_rst_stream(sid, 7))
                 } else if ((gsconn_streams(st2).len() >= grpcserveropts_max_streams(gsconn_opts(st2))) ||
                     (gsconn_watchers(st2).len() >= grpcserveropts_max_streams(gsconn_opts(st2)))) {
@@ -1946,11 +1955,11 @@ pub mod acr_grpc {
         } else {
             let st0 = gs_credit_conn(gsconn_with_conn_recv_win(st, cwin), n);
             let ss = gsconn_streams(st0);
-            if ((!ss.contains_key(sid)) && al_truthy(gs_idle_sid_p(st0, sid))) {
+            if ((!ss.contains_key(sid)) && al_truthy(&(gs_idle_sid_p(st0, sid)))) {
                 gs_fatal(st0, 1, "DATA on idle stream")
             } else if (!ss.contains_key(sid)) {
                 st0
-            } else if al_truthy(gsstream_remote_closed(ss.get(sid))) {
+            } else if al_truthy(&(gsstream_remote_closed(ss.get(sid)))) {
                 gs_reset(st0, sid, 5)
             } else if (al_wrap((gsstream_recv_win(ss.get(sid)) - n)) < 0) {
                 gs_reset(st0, sid, 3)
@@ -1962,14 +1971,14 @@ pub mod acr_grpc {
                     gs_reject(st0, sid, es, 8, "request exceeds max receive message size")
                 } else {
                     let un = al_wrap((gsstream_unacked(s) + n));
-                    let credit = ((!al_truthy(es)) && (un >= al_wrap(al_div(gs_stream_window(), 4))));
+                    let credit = ((!al_truthy(&(es))) && (un >= al_wrap(al_div(gs_stream_window(), 4))));
                     let s1 = make_gsstream(
                         gsstream_path(s),
                         gsstream_headers(s),
                         (if (data.len() > 0) { cons(data, gsstream_chunks(s)) } else { gsstream_chunks(s) }),
                         total,
-                        al_wrap((al_wrap((gsstream_recv_win(s) - n)) + (if al_truthy(credit) { un } else { 0 }))),
-                        (if al_truthy(credit) { 0 } else { un }),
+                        al_wrap((al_wrap((gsstream_recv_win(s) - n)) + (if al_truthy(&(credit)) { un } else { 0 }))),
+                        (if al_truthy(&(credit)) { 0 } else { un }),
                         es,
                         gsstream_watcher(s),
                         gsstream_send_win(s),
@@ -1983,8 +1992,8 @@ pub mod acr_grpc {
                         gsstream_deadline(s),
                         (if (data.len() > 0) { at_ns } else { gsstream_rx_at(s) })
                     );
-                    let st1 = gs_put(gs_rx_credit((if al_truthy(credit) { gs_push(st0, h2::acr_h2_frame_window_update(sid, un)) } else { st0 }), data.len()), sid, s1);
-                    if al_truthy(es) {
+                    let st1 = gs_put(gs_rx_credit((if al_truthy(&(credit)) { gs_push(st0, h2::acr_h2_frame_window_update(sid, un)) } else { st0 }), data.len()), sid, s1);
+                    if al_truthy(&(es)) {
                         gs_dispatch(st1, sid, s1)
                     } else {
                         st1
@@ -2002,7 +2011,7 @@ pub mod acr_grpc {
         } else {
             let s = ss.get(head(ks));
             let nw = al_wrap((gsstream_send_win(s) + delta));
-            gs_adjust_wins(map_put(ss, head(ks), gsstream_with_send_win(s, nw)), tail(ks), delta, (if al_truthy(over) { over } else { (nw > 2147483647) }))
+            gs_adjust_wins(map_put(ss, head(ks), gsstream_with_send_win(s, nw)), tail(ks), delta, (if al_truthy(&(over)) { over } else { (nw > 2147483647) }))
         }
     }
 
@@ -2027,7 +2036,7 @@ pub mod acr_grpc {
                     let delta = al_wrap((v - gsconn_peer_init_win(st)));
                     let ss = gsconn_streams(st);
                     let adj = gs_adjust_wins(ss, map_keys(ss), delta, None);
-                    if al_truthy(tail(adj)) {
+                    if al_truthy(&(tail(adj))) {
                         make_gsset(3, st)
                     } else {
                         gs_settings_loop(gsconn_with_peer_init_win(gsconn_with_streams(st, head(adj)), v), p, next)
@@ -2060,7 +2069,7 @@ pub mod acr_grpc {
         let ss = gsconn_streams(st);
         if ((inc == 0) && (sid == 0)) {
             gs_fatal(st, 1, "zero connection WINDOW_UPDATE")
-        } else if ((inc == 0) && (!ss.contains_key(sid)) && al_truthy(gs_idle_sid_p(st, sid))) {
+        } else if ((inc == 0) && (!ss.contains_key(sid)) && al_truthy(&(gs_idle_sid_p(st, sid)))) {
             gs_fatal(st, 1, "WINDOW_UPDATE on idle stream")
         } else if (inc == 0) {
             gs_reset(st, sid, 1)
@@ -2078,7 +2087,7 @@ pub mod acr_grpc {
             } else {
                 gs_drain(gs_put(st, sid, gsstream_with_send_win(ss.get(sid), nw)))
             }
-        } else if al_truthy(gs_idle_sid_p(st, sid)) {
+        } else if al_truthy(&(gs_idle_sid_p(st, sid))) {
             gs_fatal(st, 1, "WINDOW_UPDATE on idle stream")
         } else {
             st
@@ -2095,14 +2104,14 @@ pub mod acr_grpc {
         let payload = h2::h2frame_payload(frame);
         if (!(gsconn_cont_sid(st) == 0)) {
             gs_on_continuation(st, frame)
-        } else if ((!al_truthy(gsconn_got_settings(st))) && (!((ftype == 4) && ((flags & 1) == 0)))) {
+        } else if ((!al_truthy(&(gsconn_got_settings(st)))) && (!((ftype == 4) && ((flags & 1) == 0)))) {
             gs_fatal(st, 1, "first frame must be SETTINGS")
         } else if (ftype == 0) {
             gs_on_data(st, frame, at_ns)
         } else if (ftype == 1) {
             gs_on_headers(st, frame, at_ns)
         } else if (ftype == 3) {
-            if ((!gsconn_streams(st).contains_key(sid)) && al_truthy(gs_idle_sid_p(st, sid))) {
+            if ((!gsconn_streams(st).contains_key(sid)) && al_truthy(&(gs_idle_sid_p(st, sid)))) {
                 gs_fatal(st, 1, "RST_STREAM on idle stream")
             } else {
                 gs_drop(st, sid)
@@ -2111,7 +2120,7 @@ pub mod acr_grpc {
             if (!((flags & 1) == 0)) {
                 st
             } else {
-                let r = gs_settings_loop(if al_truthy(gsconn_got_settings(st)) {
+                let r = gs_settings_loop(if al_truthy(&(gsconn_got_settings(st))) {
                     st
                 } else {
                     gs_bump(gsconn_with_got_settings(st, true))
@@ -2174,11 +2183,11 @@ pub mod acr_grpc {
             true
         } else {
             let end = gc::imin(data.len(), al_wrap((off + gs_write_chunk())));
-            if al_truthy(gt::tr_write_all(
+            if al_truthy(&(gt::tr_write_all(
                     tr,
                     (&data[off..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
                     ms
-                )) {
+                ))) {
                 gs_write_loop(tr, data, end, ms)
             } else {
                 None
@@ -2203,7 +2212,7 @@ pub mod acr_grpc {
     // local
     // !caps: (!io !actors !try !e)
     fn gs_write_out(st: GsConn) -> bool {
-        gs_write_out_ms(st, if al_truthy(gsconn_got_settings(st)) {
+        gs_write_out_ms(st, if al_truthy(&(gsconn_got_settings(st))) {
             gs_write_ms()
         } else {
             gc::ms_until(gsconn_preface_until(st), net::acr_monotonic_ns())
@@ -2239,13 +2248,13 @@ pub mod acr_grpc {
     /// True for a stream still waiting for its request (no END_STREAM yet, so no handler).
     // local
     fn gs_awaiting_p(s: GsStream) -> bool {
-        ((!al_truthy(gsstream_remote_closed(s))) && gsstream_watcher(s).is_none())
+        ((!al_truthy(&(gsstream_remote_closed(s)))) && gsstream_watcher(s).is_none())
     }
 
     /// True for an incomplete request that received no bytes for the idle budget.
     // local
     fn gs_stalled_p(s: GsStream, now: i64, idle_ns: i64) -> bool {
-        if al_truthy(gs_awaiting_p(s)) {
+        if al_truthy(&(gs_awaiting_p(s))) {
             (al_wrap((gsstream_rx_at(s) + idle_ns)) <= now)
         } else {
             None
@@ -2261,7 +2270,7 @@ pub mod acr_grpc {
         } else {
             let sid = head(keys);
             let s = gsconn_streams(st).get(sid);
-            gs_expire_due((if al_truthy(gs_expired_p(s, now)) { gs_expire(st, sid, s) } else { (if al_truthy(gs_stalled_p(s, now, gs_idle_ns(st))) { gs_reject(st, sid, None, 1, "request idle timeout") } else { st }) }), tail(keys), now)
+            gs_expire_due((if al_truthy(&(gs_expired_p(s, now))) { gs_expire(st, sid, s) } else { (if al_truthy(&(gs_stalled_p(s, now, gs_idle_ns(st)))) { gs_reject(st, sid, None, 1, "request idle timeout") } else { st }) }), tail(keys), now)
         }
     }
 
@@ -2281,7 +2290,7 @@ pub mod acr_grpc {
             let s = streams.get(head(keys));
             let d = gsstream_deadline(s);
             let u1 = (if (d > 0) { gc::imin(until, d) } else { until });
-            let u2 = if al_truthy(gs_awaiting_p(s)) {
+            let u2 = if al_truthy(&(gs_awaiting_p(s))) {
                 gc::imin(u1, al_wrap((gsstream_rx_at(s) + idle_ns)))
             } else {
                 u1
@@ -2295,10 +2304,10 @@ pub mod acr_grpc {
     fn gs_busy_p(streams: HashMap<i64, GsStream>, keys: Vec<i64>) -> bool {
         if keys.is_none() {
             None
-        } else if al_truthy({
+        } else if al_truthy(&({
             let s = streams.get(head(keys));
-            ((!gsstream_watcher(s).is_none()) && (!al_truthy(gsstream_finished(s))))
-        }) {
+            ((!gsstream_watcher(s).is_none()) && (!al_truthy(&(gsstream_finished(s)))))
+        })) {
             true
         } else {
             gs_busy_p(streams, tail(keys))
@@ -2338,12 +2347,12 @@ pub mod acr_grpc {
     // !caps: (!io !actors !e !try)
     fn gs_loop(st: GsConn, reader: Pid<GsReadAck>, seen: i64) -> Symbol {
         let now = net::acr_monotonic_ns();
-        let init = (!al_truthy(gsconn_got_settings(st)));
+        let init = (!al_truthy(&(gsconn_got_settings(st))));
         let in_cont = (!(gsconn_cont_sid(st) == 0));
-        let cont_until = (if al_truthy(in_cont) { al_wrap((gsconn_cont_at(st) + 2000000000)) } else { 0 });
+        let cont_until = (if al_truthy(&(in_cont)) { al_wrap((gsconn_cont_at(st) + 2000000000)) } else { 0 });
         let s0 = gs_drain(gs_expire_due(st, map_keys(gsconn_streams(st)), now));
         let busy = gs_busy_p(gsconn_streams(s0), map_keys(gsconn_streams(s0)));
-        let s = if (al_truthy(busy) || (!(gsconn_activity(s0) == seen))) {
+        let s = if (al_truthy(&(busy)) || (!(gsconn_activity(s0) == seen))) {
             gsconn_with_progress_at(s0, now)
         } else {
             s0
@@ -2351,22 +2360,22 @@ pub mod acr_grpc {
         let ss = gsconn_streams(s);
         let idle_ns = gs_idle_ns(s);
         let idle_at = al_wrap((gsconn_progress_at(s) + idle_ns));
-        let base_until = (if al_truthy(init) { gsconn_preface_until(s) } else { idle_at });
-        let until = if al_truthy(gs_sendable_p(s, map_keys(ss))) {
+        let base_until = (if al_truthy(&(init)) { gsconn_preface_until(s) } else { idle_at });
+        let until = if al_truthy(&(gs_sendable_p(s, map_keys(ss)))) {
             now
         } else {
-            gs_next_deadline(ss, map_keys(ss), (if al_truthy(in_cont) { gc::imin(base_until, cont_until) } else { base_until }), idle_ns)
+            gs_next_deadline(ss, map_keys(ss), (if al_truthy(&(in_cont)) { gc::imin(base_until, cont_until) } else { base_until }), idle_ns)
         };
-        if (al_truthy(init) && (now >= gsconn_preface_until(s))) {
+        if (al_truthy(&(init)) && (now >= gsconn_preface_until(s))) {
             gs_shutdown(s);
             sym("preface-timeout")
-        } else if (al_truthy(in_cont) && (now >= cont_until)) {
+        } else if (al_truthy(&(in_cont)) && (now >= cont_until)) {
             gs_fatal(s, 1, "header block timeout");
             sym("header-timeout")
-        } else if ((!al_truthy(init)) && (!al_truthy(busy)) && (now >= idle_at)) {
+        } else if ((!al_truthy(&(init))) && (!al_truthy(&(busy))) && (now >= idle_at)) {
             gs_fatal(s, 0, "idle timeout");
             sym("idle-timeout")
-        } else if (!al_truthy(gs_write_out(s))) {
+        } else if (!al_truthy(&(gs_write_out(s)))) {
             gs_shutdown(s);
             sym("write-failed")
         } else {
@@ -2381,7 +2390,7 @@ pub mod acr_grpc {
                         if matches!(__xar_m, acr_grpc::GsMsg::GsInFrame(..)) {
                             let frame = __xar_m.frame;
                             let at_ns = __xar_m.at_ns;
-                            if al_truthy(gt::grpc_send(reader, acr_grpc::GsReadAck::GsReadNext)) {
+                            if al_truthy(&(gt::grpc_send(reader, acr_grpc::GsReadAck::GsReadNext))) {
                                 gs_on_frame(gs_check_deadlines(s1), frame, at_ns)
                             } else {
                                 gs_shutdown(s1);
@@ -2432,7 +2441,7 @@ pub mod acr_grpc {
             };
             if r.is_none() {
                 sym("closed")
-            } else if (al_truthy(gsconn_goaway_in(r)) && (gsconn_streams(r).len() == 0)) {
+            } else if (al_truthy(&(gsconn_goaway_in(r))) && (gsconn_streams(r).len() == 0)) {
                 gs_write_out_ms(r, 1000);
                 gs_shutdown(r);
                 sym("goaway")
@@ -2521,7 +2530,7 @@ pub mod acr_grpc {
         if ks.is_none() {
             true
         } else {
-            if al_truthy(gt::grpc_send(head(ks), acr_grpc::GsMsg::GsStop)) {
+            if al_truthy(&(gt::grpc_send(head(ks), acr_grpc::GsMsg::GsStop))) {
                 None;
             } else {
                 sup::exit_actor(head(ks), sym("kill"));
@@ -2560,7 +2569,7 @@ pub mod acr_grpc {
     fn gs_mgr_drain(m: GsMgr, deadline_ns: i64) -> bool {
         let left = al_wrap(al_div(al_wrap((deadline_ns - net::acr_monotonic_ns())), 1000000));
         let done = ((gsmgr_conns(m).len() == 0) && (gsmgr_loops(m) <= 0));
-        if (al_truthy(done) || (left <= 0)) {
+        if (al_truthy(&(done)) || (left <= 0)) {
             done
         } else {
             let __xar_msg = recv_timeout(left); // recv-match
@@ -2607,9 +2616,9 @@ pub mod acr_grpc {
                 None
             );
             monitor(c);
-            if al_truthy(gt::grpc_send(acceptor, acr_grpc::GsAcceptAck::GsAcceptAcked(deadline, true))) {
+            if al_truthy(&(gt::grpc_send(acceptor, acr_grpc::GsAcceptAck::GsAcceptAcked(deadline, true)))) {
                 None;
-            } else if al_truthy(gt::grpc_send(c, acr_grpc::GsMsg::GsStop)) {
+            } else if al_truthy(&(gt::grpc_send(c, acr_grpc::GsMsg::GsStop))) {
                 None;
             } else {
                 sup::exit_actor(c, sym("kill"));
@@ -2791,8 +2800,8 @@ pub mod acr_grpc {
     // !caps: (!io !actors !try)
     fn gs_handoff(mgr: Pid<GsMgrMsg>, tr: h2::H2transport, pc: String) -> bool {
         let deadline = al_wrap((net::acr_monotonic_ns() + 1000000000));
-        if (al_truthy(gt::grpc_send(mgr, acr_grpc::GsMgrMsg::GsMgrAccept(tr, pc, self_(), deadline))) &&
-            al_truthy({
+        if (al_truthy(&(gt::grpc_send(mgr, acr_grpc::GsMgrMsg::GsMgrAccept(tr, pc, self_(), deadline)))) &&
+            al_truthy(&({
                 let __xar_msg = recv(); // recv-match
                 if (matches!(__xar_msg, acr_grpc::GsAcceptAck::GsAcceptAcked(..)) &&
                     (|d, owned| (d == deadline))(__xar_msg.deadline, __xar_msg.owned)) {
@@ -2806,7 +2815,7 @@ pub mod acr_grpc {
                 } else {
                     None
                 }
-            })) {
+            }))) {
             true
         } else {
             gt::tr_close(tr);
@@ -2927,7 +2936,7 @@ pub mod acr_grpc {
     pub fn grpc_server_start_dispatch_tls_opts(port: i64, dispatch: GsDispatchOf, paths: HashMap<String, bool>, cert_der: String, key: String, topts: HashMap<Symbol, String>, opts: GrpcServerOpts) -> Option<GrpcServer> {
         let o = gs_norm_opts(opts);
         let tmo = gs_hs_ms(topts, grpcserveropts_handshake_ms(o));
-        let cfg = if (al_truthy(tls_opts_ok(key, cert_der, topts)) && (tmo > 0)) {
+        let cfg = if (al_truthy(&(tls_opts_ok(key, cert_der, topts))) && (tmo > 0)) {
             {
                 let r = xa_try(
                     (|| -> Option<tls::Tlsservercfg> {
@@ -3134,7 +3143,7 @@ pub mod acr_grpc {
                     headers,
                     trailers
                 )
-            } else if ((!(al_truthy(gc::grpc_content_type_p(al_map_get_or(hdrs, "content-type", ""))))) &&
+            } else if ((!(al_truthy(&(gc::grpc_content_type_p(al_map_get_or(hdrs, "content-type", "")))))) &&
                 ((code < 0) || (code == 0))) {
                 make_grpcstreamresponse(2, "invalid response content-type", None, headers, trailers)
             } else if (code < 0) {
@@ -3144,7 +3153,7 @@ pub mod acr_grpc {
                 if false {
                     make_grpcstreamresponse(13, concat("malformed grpc response frame: ", e), None, headers, trailers)
                 } else if false {
-                    if al_truthy(frames_compressed(frames)) {
+                    if al_truthy(&(frames_compressed(frames))) {
                         make_grpcstreamresponse(13, "compressed message without grpc-encoding", None, headers, trailers)
                     } else {
                         make_grpcstreamresponse(code, msg, frame_payloads(frames, None), headers, trailers)
@@ -3173,7 +3182,7 @@ pub mod acr_grpc {
     fn frames_compressed(fs: Vec<pb::Grpcframe>) -> bool {
         if fs.is_none() {
             None
-        } else if al_truthy(pb::grpcframe_compressed(head(fs))) {
+        } else if al_truthy(&(pb::grpcframe_compressed(head(fs)))) {
             true
         } else {
             frames_compressed(tail(fs))
@@ -3210,7 +3219,7 @@ pub mod acr_grpc {
                 client,
                 "POST",
                 path,
-                call_headers(md, (if al_truthy(timeout_p) { left } else { 0 })),
+                call_headers(md, (if al_truthy(&(timeout_p)) { left } else { 0 })),
                 body,
                 left
             );
@@ -3240,10 +3249,10 @@ pub mod acr_grpc {
     fn path_ok_loop(s: String, i: i64, n: i64) -> bool {
         if (i >= n) {
             true
-        } else if al_truthy({
+        } else if al_truthy(&({
             let c = al_at(s, i);
             ((c >= 33) && (c <= 126))
-        }) {
+        })) {
             path_ok_loop(s, al_wrap((i + 1)), n)
         } else {
             None
@@ -3357,7 +3366,7 @@ pub mod acr_grpc {
     /// finishes a call early.
     // !caps: (!io !actors)
     pub fn grpc_call_raw(c: GrpcClient, path: String, body: String, md: HashMap<String, String>, timeout_ms: i64) -> GrpcStreamResponse {
-        if (!al_truthy(grpc_path_ok(path))) {
+        if (!al_truthy(&(grpc_path_ok(path)))) {
             grpc_stream_error(3, "invalid grpc request path")
         } else {
             let wait = (if (timeout_ms > 0) { gc::imin(timeout_ms, 86400000) } else { 3600000 });
@@ -3444,7 +3453,7 @@ pub mod acr_grpc {
                         (|p, reason| (p == writer))(head(tail(__xar_m_2)), head(tail(tail(__xar_m_2))))) {
                         let p = head(tail(__xar_m_2));
                         let reason = head(tail(tail(__xar_m_2)));
-                        (if al_truthy(ok) { al_eq(reason, sym("normal")) } else { None })
+                        (if al_truthy(&(ok)) { al_eq(reason, sym("normal")) } else { None })
                     } else {
                         None
                     }

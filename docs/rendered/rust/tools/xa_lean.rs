@@ -1,10 +1,23 @@
-// [Alien pure view (rust) | 1242 fns, 0 structs | 81 effectful]
+// [Alien pure view (rust) | 1409 fns, 0 structs | 83 effectful]
 // effects: sys-exec=5, spawn=1
+// Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
+// panics past the i128 range, and an integer literal outside it is a compile error.
+pub type AlienInt = i128;
+
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
 // al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
+impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
+impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
+impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
+macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
+alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
+fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
@@ -174,7 +187,7 @@ pub fn xal_append_fast<A>(xs: Vec<A>, ys: Vec<A>) -> Vec<A> {
 pub fn xal_list_all_p<A>(pred: XalPred<A>, xs: Vec<A>) -> bool {
     if xs.is_none() {
         true
-    } else if al_truthy(pred(head(xs))) {
+    } else if al_truthy(&(pred(head(xs)))) {
         xal_list_all_p(pred, tail(xs))
     } else {
         None
@@ -273,14 +286,14 @@ pub fn xal_format_ms(dt_ns: Val) -> Val {
 // !caps: !fs-ro
 pub fn xal_regular_file_p(path: String) -> bool {
     let st = sys_stat(path);
-    ((!st.is_none()) && (!(al_truthy(nth(3, st)))))
+    ((!st.is_none()) && (!(al_truthy(&(nth(3, st))))))
 }
 
 /// Checks that a path is a regular file with any POSIX execute permission bit (0o111) set.
 // !caps: !fs-ro
 pub fn xal_executable_p(path: String) -> bool {
     let st = sys_stat(path);
-    ((!st.is_none()) && ((!(al_truthy(nth(3, st)))) && (!((nth(2, st) & 73) == 0))))
+    ((!st.is_none()) && ((!(al_truthy(&(nth(3, st))))) && (!((nth(2, st) & 73) == 0))))
 }
 
 /// Scans backwards to strip trailing ASCII space, tab, CR, and LF bytes from a string.
@@ -426,14 +439,14 @@ pub fn xal_utf8_valid_p(s: String, i: i64, n: i64) -> bool {
         if (b0 < 128) {
             xal_utf8_valid_p(s, al_wrap((i + 1)), n)
         } else if ((b0 >= 194) && (b0 <= 223)) {
-            if ((al_wrap((i + 1)) < n) && al_truthy(xal_utf8_cont_p(al_at(s, al_wrap((i + 1)))))) {
+            if ((al_wrap((i + 1)) < n) && al_truthy(&(xal_utf8_cont_p(al_at(s, al_wrap((i + 1))))))) {
                 xal_utf8_valid_p(s, al_wrap((i + 2)), n)
             } else {
                 None
             }
         } else if ((b0 >= 224) && (b0 <= 239)) {
             if ((al_wrap((i + 2)) < n) &&
-                al_truthy({
+                al_truthy(&({
                     let b1 = al_at(s, al_wrap((i + 1)));
                     if (b0 == 224) {
                         ((b1 >= 160) && (b1 <= 191))
@@ -442,15 +455,15 @@ pub fn xal_utf8_valid_p(s: String, i: i64, n: i64) -> bool {
                     } else {
                         xal_utf8_cont_p(b1)
                     }
-                }) &&
-                al_truthy(xal_utf8_cont_p(al_at(s, al_wrap((i + 2)))))) {
+                })) &&
+                al_truthy(&(xal_utf8_cont_p(al_at(s, al_wrap((i + 2))))))) {
                 xal_utf8_valid_p(s, al_wrap((i + 3)), n)
             } else {
                 None
             }
         } else if ((b0 >= 240) && (b0 <= 244)) {
             if ((al_wrap((i + 3)) < n) &&
-                al_truthy({
+                al_truthy(&({
                     let b1 = al_at(s, al_wrap((i + 1)));
                     if (b0 == 240) {
                         ((b1 >= 144) && (b1 <= 191))
@@ -459,9 +472,9 @@ pub fn xal_utf8_valid_p(s: String, i: i64, n: i64) -> bool {
                     } else {
                         xal_utf8_cont_p(b1)
                     }
-                }) &&
-                al_truthy(xal_utf8_cont_p(al_at(s, al_wrap((i + 2))))) &&
-                al_truthy(xal_utf8_cont_p(al_at(s, al_wrap((i + 3)))))) {
+                })) &&
+                al_truthy(&(xal_utf8_cont_p(al_at(s, al_wrap((i + 2)))))) &&
+                al_truthy(&(xal_utf8_cont_p(al_at(s, al_wrap((i + 3))))))) {
                 xal_utf8_valid_p(s, al_wrap((i + 4)), n)
             } else {
                 None
@@ -481,14 +494,14 @@ pub fn xal_has_non_utf8_p(stk: Vec<Val>) -> bool {
         let x = head(stk);
         let rest = tail(stk);
         if stringp(x) {
-            if al_truthy(xal_utf8_valid_p(x, 0, x.len())) {
+            if al_truthy(&(xal_utf8_valid_p(x, 0, x.len()))) {
                 xal_has_non_utf8_p(rest)
             } else {
                 true
             }
         } else if symbolp(x) {
             let nm = symbol_to_string(x);
-            if al_truthy(xal_utf8_valid_p(nm, 0, nm.len())) {
+            if al_truthy(&(xal_utf8_valid_p(nm, 0, nm.len()))) {
                 xal_has_non_utf8_p(rest)
             } else {
                 true
@@ -511,12 +524,12 @@ pub fn xal_non_utf8_msg() -> String {
 /// Parses Alien source via the compiler's own parse-lisp reader and fails closed on any f64 or non-UTF-8 literal.
 pub fn xal_parse_lisp(src: String) -> XalResPair {
     let forms = parse_lisp(src);
-    if al_truthy(xal_has_f64_p(vec![forms])) {
+    if al_truthy(&(xal_has_f64_p(vec![forms]))) {
         cons(
             None,
             "float literal is not modelled by the Lean extractor (f64 values are unmodelled; extraction fails closed)"
         )
-    } else if al_truthy(xal_has_non_utf8_p(vec![forms])) {
+    } else if al_truthy(&(xal_has_non_utf8_p(vec![forms]))) {
         cons(None, xal_non_utf8_msg())
     } else {
         cons(true, forms)
@@ -528,12 +541,12 @@ pub fn xal_parse_lisp_guarded(src: String) -> XalResPair {
     let r = try_parse_lisp(src);
     if (!(al_eq(al_at(r, 0), sym("ok")))) {
         cons(None, concat("parse error: ", (al_at(r, 1)).to_string()))
-    } else if al_truthy(xal_has_f64_p(vec![al_at(r, 1)])) {
+    } else if al_truthy(&(xal_has_f64_p(vec![al_at(r, 1)]))) {
         cons(
             None,
             "float literal is not modelled by the Lean extractor (f64 values are unmodelled; extraction fails closed)"
         )
-    } else if al_truthy(xal_has_non_utf8_p(vec![al_at(r, 1)])) {
+    } else if al_truthy(&(xal_has_non_utf8_p(vec![al_at(r, 1)]))) {
         cons(None, xal_non_utf8_msg())
     } else {
         cons(true, al_at(r, 1))
@@ -575,12 +588,12 @@ pub fn xal_when_kw_p(x: Val) -> Val {
 
 /// Returns (vec ok pat has-guard guard body-list)
 pub fn xal_split_match_clause(cl: Val) -> Val {
-    if ((!pairp(cl)) || (!al_truthy(xal_proper_list_p(cl)))) {
+    if ((!pairp(cl)) || (!al_truthy(&(xal_proper_list_p(cl))))) {
         vec![None, None, None, None, None]
     } else {
         let pat = head(cl);
         let rest = tail(cl);
-        if (pairp(rest) && al_truthy(xal_when_kw_p(head(rest)))) {
+        if (pairp(rest) && al_truthy(&(xal_when_kw_p(head(rest))))) {
             if (pairp(tail(rest)) && pairp(tail(tail(rest)))) {
                 vec![true, pat, true, nth(1, rest), tail(tail(rest))]
             } else {
@@ -618,7 +631,7 @@ pub fn xal_push_match_clauses(clauses: Val, stk: Val) -> Val {
             let hasg = al_at(sr, 2);
             let guard = al_at(sr, 3);
             let body = al_at(sr, 4);
-            let __th_1 = (if al_truthy(hasg) { cons(guard, stk) } else { stk });
+            let __th_1 = (if al_truthy(&(hasg)) { cons(guard, stk) } else { stk });
             let __th_2 = xal_rev_append(body, __th_1);
             xal_push_match_clauses(tail(clauses), __th_2)
         }
@@ -826,20 +839,14 @@ pub fn xal_impure_op_p(sym_2: Val) -> Val {
                                                                                                                                                                                                                                                                                                                                                                                             (
                                                                                                                                                                                                                                                                                                                                                                                                 (s == "ffi-write-i64-vec") ||
                                                                                                                                                                                                                                                                                                                                                                                                 (
-                                                                                                                                                                                                                                                                                                                                                                                                    (s == "ffi-f64-dot-ptr") ||
+                                                                                                                                                                                                                                                                                                                                                                                                    (s == "ffi-alloc-buf") ||
                                                                                                                                                                                                                                                                                                                                                                                                     (
-                                                                                                                                                                                                                                                                                                                                                                                                        (s == "ffi-f64-dot-norm-ptr") ||
+                                                                                                                                                                                                                                                                                                                                                                                                        (s == "ffi-free-buf") ||
                                                                                                                                                                                                                                                                                                                                                                                                         (
-                                                                                                                                                                                                                                                                                                                                                                                                            (s == "ffi-alloc-buf") ||
+                                                                                                                                                                                                                                                                                                                                                                                                            (s == "sys-fd-read-ptr") ||
                                                                                                                                                                                                                                                                                                                                                                                                             (
-                                                                                                                                                                                                                                                                                                                                                                                                                (s == "ffi-free-buf") ||
-                                                                                                                                                                                                                                                                                                                                                                                                                (
-                                                                                                                                                                                                                                                                                                                                                                                                                    (s == "sys-fd-read-ptr") ||
-                                                                                                                                                                                                                                                                                                                                                                                                                    (
-                                                                                                                                                                                                                                                                                                                                                                                                                        (s == "sys-fd-read-exact-ptr") ||
-                                                                                                                                                                                                                                                                                                                                                                                                                        ((s == "sys-fd-write-ptr") || ((s == "sys-fd-read-bytes") || (s == "sys-fd-write-bytes")))
-                                                                                                                                                                                                                                                                                                                                                                                                                    )
-                                                                                                                                                                                                                                                                                                                                                                                                                )
+                                                                                                                                                                                                                                                                                                                                                                                                                (s == "sys-fd-read-exact-ptr") ||
+                                                                                                                                                                                                                                                                                                                                                                                                                ((s == "sys-fd-write-ptr") || ((s == "sys-fd-read-bytes") || (s == "sys-fd-write-bytes")))
                                                                                                                                                                                                                                                                                                                                                                                                             )
                                                                                                                                                                                                                                                                                                                                                                                                         )
                                                                                                                                                                                                                                                                                                                                                                                                     )
@@ -988,7 +995,7 @@ pub fn xal_builtin_arity_range(op: Val) -> Val {
     let __xar_case_k = op;
     if __xar_case_k == sym("/") || __xar_case_k == sym("mod") || __xar_case_k == sym("fx+") || __xar_case_k == sym("fx*") || __xar_case_k == sym("fx/") || __xar_case_k == sym("fxmod") || __xar_case_k == sym("fxand") || __xar_case_k == sym("fxor") || __xar_case_k == sym("fxxor") || __xar_case_k == sym("fxshl") || __xar_case_k == sym("fxshr") || __xar_case_k == sym("<") || __xar_case_k == sym(">") || __xar_case_k == sym("<=") || __xar_case_k == sym(">=") || __xar_case_k == sym("=") || __xar_case_k == sym("fx<") || __xar_case_k == sym("fx>") || __xar_case_k == sym("fx<=") || __xar_case_k == sym("fx>=") || __xar_case_k == sym("fx=") || __xar_case_k == sym("eq") || __xar_case_k == sym("equal") || __xar_case_k == sym("cons") || __xar_case_k == sym("nth") || __xar_case_k == sym("assoc") || __xar_case_k == sym("member") || __xar_case_k == sym("vec-ref") || __xar_case_k == sym("i64-vec-make") || __xar_case_k == sym("i64-vec-ref") || __xar_case_k == sym("f32-vec-make") || __xar_case_k == sym("f32-vec-ref") || __xar_case_k == sym("f32-vec-add") || __xar_case_k == sym("f32-vec-scale") || __xar_case_k == sym("i32-vec-make") || __xar_case_k == sym("i32-vec-ref") || __xar_case_k == sym("i32-vec-add") || __xar_case_k == sym("i32-vec-dot") || __xar_case_k == sym("u8-vec-make") || __xar_case_k == sym("u8-vec-ref") || __xar_case_k == sym("map-get") || __xar_case_k == sym("map-has") || __xar_case_k == sym("map-del") || __xar_case_k == sym("get") || __xar_case_k == sym("has") || __xar_case_k == sym("del") || __xar_case_k == sym("char-code-at") || __xar_case_k == sym("byte") || __xar_case_k == sym("at") || __xar_case_k == sym("list-head-or") {
         cons(2, 2)
-    } else if __xar_case_k == sym("car") || __xar_case_k == sym("cdr") || __xar_case_k == sym("cadr") || __xar_case_k == sym("cddr") || __xar_case_k == sym("caar") || __xar_case_k == sym("cdar") || __xar_case_k == sym("reverse") || __xar_case_k == sym("length") || __xar_case_k == sym("null") || __xar_case_k == sym("not") || __xar_case_k == sym("pairp") || __xar_case_k == sym("numberp") || __xar_case_k == sym("symbolp") || __xar_case_k == sym("stringp") || __xar_case_k == sym("vecp") || __xar_case_k == sym("mapp") || __xar_case_k == sym("pidp") || __xar_case_k == sym("i64-vecp") || __xar_case_k == sym("f64-vecp") || __xar_case_k == sym("f32-vecp") || __xar_case_k == sym("i32-vecp") || __xar_case_k == sym("u8-vecp") || __xar_case_k == sym("vec-len") || __xar_case_k == sym("i64-vec-from-list") || __xar_case_k == sym("i64-vec-len") || __xar_case_k == sym("i64-vec-sum") || __xar_case_k == sym("f32-vec-from-list") || __xar_case_k == sym("f32-vec-len") || __xar_case_k == sym("i32-vec-from-list") || __xar_case_k == sym("i32-vec-len") || __xar_case_k == sym("i32-vec-sum") || __xar_case_k == sym("u8-vec-from-list") || __xar_case_k == sym("u8-vec-len") || __xar_case_k == sym("u8-vec-sum") || __xar_case_k == sym("map-len") || __xar_case_k == sym("string-length") || __xar_case_k == sym("symbol-to-string") || __xar_case_k == sym("string-to-symbol") || __xar_case_k == sym("sym") || __xar_case_k == sym("number-to-string") || __xar_case_k == sym("str") || __xar_case_k == sym("string-to-number") || __xar_case_k == sym("int") || __xar_case_k == sym("len") {
+    } else if __xar_case_k == sym("car") || __xar_case_k == sym("cdr") || __xar_case_k == sym("cadr") || __xar_case_k == sym("cddr") || __xar_case_k == sym("caar") || __xar_case_k == sym("cdar") || __xar_case_k == sym("reverse") || __xar_case_k == sym("length") || __xar_case_k == sym("null") || __xar_case_k == sym("not") || __xar_case_k == sym("pairp") || __xar_case_k == sym("numberp") || __xar_case_k == sym("fixnump") || __xar_case_k == sym("symbolp") || __xar_case_k == sym("stringp") || __xar_case_k == sym("vecp") || __xar_case_k == sym("mapp") || __xar_case_k == sym("pidp") || __xar_case_k == sym("i64-vecp") || __xar_case_k == sym("f64-vecp") || __xar_case_k == sym("f32-vecp") || __xar_case_k == sym("i32-vecp") || __xar_case_k == sym("u8-vecp") || __xar_case_k == sym("vec-len") || __xar_case_k == sym("i64-vec-from-list") || __xar_case_k == sym("i64-vec-len") || __xar_case_k == sym("i64-vec-sum") || __xar_case_k == sym("f32-vec-from-list") || __xar_case_k == sym("f32-vec-len") || __xar_case_k == sym("i32-vec-from-list") || __xar_case_k == sym("i32-vec-len") || __xar_case_k == sym("i32-vec-sum") || __xar_case_k == sym("u8-vec-from-list") || __xar_case_k == sym("u8-vec-len") || __xar_case_k == sym("u8-vec-sum") || __xar_case_k == sym("map-len") || __xar_case_k == sym("string-length") || __xar_case_k == sym("symbol-to-string") || __xar_case_k == sym("string-to-symbol") || __xar_case_k == sym("sym") || __xar_case_k == sym("number-to-string") || __xar_case_k == sym("str") || __xar_case_k == sym("string-to-number") || __xar_case_k == sym("int") || __xar_case_k == sym("len") {
         cons(1, 1)
     } else if __xar_case_k == sym("vec-set") || __xar_case_k == sym("i64-vec-set") || __xar_case_k == sym("f32-vec-set") || __xar_case_k == sym("i32-vec-set") || __xar_case_k == sym("u8-vec-set") || __xar_case_k == sym("u8-vec-find") || __xar_case_k == sym("map-put") || __xar_case_k == sym("put") || __xar_case_k == sym("substring") || __xar_case_k == sym("sub") || __xar_case_k == sym("map-get-or") || __xar_case_k == sym("get-or") || __xar_case_k == sym("vec-get-or") {
         cons(3, 3)
@@ -1123,6 +1130,8 @@ pub fn xal_pure_builtin_p(op: Val) -> Val {
     } else if __xar_case_k == sym("pairp") {
         true
     } else if __xar_case_k == sym("numberp") {
+        true
+    } else if __xar_case_k == sym("fixnump") {
         true
     } else if __xar_case_k == sym("symbolp") {
         true
@@ -1283,14 +1292,17 @@ pub fn xal_rest_sym_p(x: Val) -> Val {
 
 /// Parses a let/bind/lambda target into `(vec sym has-ty ty)` (or nil on nil/t/&rest rebinding or bad shape).
 pub fn xal_let_lhs_parts(lhs: Val) -> Val {
-    if (symbolp(lhs) && (!lhs.is_none()) && (!(al_eq(lhs, true))) && (!al_truthy(xal_rest_sym_p(lhs)))) {
+    if (symbolp(lhs) &&
+        (!lhs.is_none()) &&
+        (!(al_eq(lhs, true))) &&
+        (!al_truthy(&(xal_rest_sym_p(lhs))))) {
         vec![lhs, None, None]
     } else if (pairp(lhs) &&
         (xal_proper_list_len(lhs) == 2) &&
         symbolp(head(lhs)) &&
         (!head(lhs).is_none()) &&
-        (!(al_truthy(xaln_tag_p(lhs, true)))) &&
-        (!al_truthy(xal_rest_sym_p(head(lhs))))) {
+        (!(al_truthy(&(xaln_tag_p(lhs, true))))) &&
+        (!al_truthy(&(xal_rest_sym_p(head(lhs)))))) {
         vec![head(lhs), true, head(tail(lhs))]
     } else {
         None
@@ -1334,7 +1346,7 @@ pub fn xal_aval_guard_supported_p(ty: Val) -> Val {
     } else if symbolp(ty) {
         let s = xal_unbang_type_str(ty);
         (!((s == "fn") || (s == "function") || (s == "slice") || (s == "future")))
-    } else if (pairp(ty) && al_truthy(xal_proper_list_p(ty)) && symbolp(head(ty))) {
+    } else if (pairp(ty) && al_truthy(&(xal_proper_list_p(ty))) && symbolp(head(ty))) {
         let s = xal_unbang_type_str(head(ty));
         let args = tail(ty);
         if ((s == "fn") || (s == "function") || (s == "values") || (s == "future")) {
@@ -1369,7 +1381,7 @@ pub fn xal_aval_guard_supported_p(ty: Val) -> Val {
 pub fn xal_opt_types_aval_guard_supported_p(tys: Val) -> Val {
     if tys.is_none() {
         true
-    } else if (head(tys).is_none() || al_truthy(xal_aval_guard_supported_p(head(tys)))) {
+    } else if (head(tys).is_none() || al_truthy(&(xal_aval_guard_supported_p(head(tys))))) {
         xal_opt_types_aval_guard_supported_p(tail(tys))
     } else {
         None
@@ -1388,8 +1400,8 @@ pub fn xal_valid_let_binds_eff_p(binds: Val, tmap: Val, epset: Val) -> Val {
             let lp = xal_let_lhs_parts(head(b));
             if ((!lp.is_none()) &&
                 ((al_at(lp, 1)).is_none() ||
-                    (al_truthy(xal_type_expr_p_with_eff(al_at(lp, 2), tmap, epset, true, true)) &&
-                        al_truthy(xal_type_pure_ok_p(al_at(lp, 2)))))) {
+                    (al_truthy(&(xal_type_expr_p_with_eff(al_at(lp, 2), tmap, epset, true, true))) &&
+                        al_truthy(&(xal_type_pure_ok_p(al_at(lp, 2))))))) {
                 xal_valid_let_binds_eff_p(tail(binds), tmap, epset)
             } else {
                 None
@@ -1429,8 +1441,8 @@ pub fn xal_valid_mv_binders_p(bnds: Val, tmap: Val, epset: Val, seen: Val) -> Va
             let key = string_downcase((al_at(lp, 0)).to_string());
             if ((!seen.contains_key(key)) &&
                 ((al_at(lp, 1)).is_none() ||
-                    (al_truthy(xal_type_expr_p_with_eff(al_at(lp, 2), tmap, epset, None, true)) &&
-                        al_truthy(xal_type_pure_ok_p(al_at(lp, 2)))))) {
+                    (al_truthy(&(xal_type_expr_p_with_eff(al_at(lp, 2), tmap, epset, None, true))) &&
+                        al_truthy(&(xal_type_pure_ok_p(al_at(lp, 2))))))) {
                 xal_valid_mv_binders_p(tail(bnds), tmap, epset, map_put(seen, key, true))
             } else {
                 None
@@ -1445,11 +1457,11 @@ pub fn xal_parse_lambda_params_loop(ps: Val, seen: Val, names: Val, types: Val) 
         cons(true, vec![reverse(names), reverse(types), None, None, None])
     } else if (!pairp(ps)) {
         cons(None, None)
-    } else if al_truthy(xal_rest_sym_p(head(ps))) {
+    } else if al_truthy(&(xal_rest_sym_p(head(ps)))) {
         if (pairp(tail(ps)) && tail(tail(ps)).is_none()) {
             let lp = xal_let_lhs_parts(head(tail(ps)));
             if (lp.is_none() ||
-                (al_truthy(al_at(lp, 1)) &&
+                (al_truthy(&(al_at(lp, 1))) &&
                     ((al_at(lp, 2)).is_none() || al_eq(al_at(lp, 2), true) || al_eq(al_at(lp, 2), sym("_"))))) {
                 cons(None, None)
             } else {
@@ -1464,7 +1476,7 @@ pub fn xal_parse_lambda_params_loop(ps: Val, seen: Val, names: Val, types: Val) 
                             reverse(types),
                             true,
                             al_at(lp, 0),
-                            (if al_truthy(al_at(lp, 1)) { al_at(lp, 2) } else { None })
+                            (if al_truthy(&(al_at(lp, 1))) { al_at(lp, 2) } else { None })
                         ]
                     )
                 }
@@ -1475,7 +1487,7 @@ pub fn xal_parse_lambda_params_loop(ps: Val, seen: Val, names: Val, types: Val) 
     } else {
         let lp = xal_let_lhs_parts(head(ps));
         if (lp.is_none() ||
-            (al_truthy(al_at(lp, 1)) &&
+            (al_truthy(&(al_at(lp, 1))) &&
                 ((al_at(lp, 2)).is_none() || al_eq(al_at(lp, 2), true) || al_eq(al_at(lp, 2), sym("_"))))) {
             cons(None, None)
         } else {
@@ -1483,7 +1495,7 @@ pub fn xal_parse_lambda_params_loop(ps: Val, seen: Val, names: Val, types: Val) 
             if seen.contains_key(key) {
                 cons(None, None)
             } else {
-                xal_parse_lambda_params_loop(tail(ps), map_put(seen, key, true), cons(al_at(lp, 0), names), cons((if al_truthy(al_at(lp, 1)) { al_at(lp, 2) } else { None }), types))
+                xal_parse_lambda_params_loop(tail(ps), map_put(seen, key, true), cons(al_at(lp, 0), names), cons((if al_truthy(&(al_at(lp, 1))) { al_at(lp, 2) } else { None }), types))
             }
         }
     }
@@ -1492,10 +1504,10 @@ pub fn xal_parse_lambda_params_loop(ps: Val, seen: Val, names: Val, types: Val) 
 /// Parses `(lambda ((x T1) y [&rest (xs (list T))]) [-> RetType] body...)` into an 8-slot vector or nil on bad syntax.
 pub fn xal_parse_lambda_form(expr: Val) -> Val {
     if (pairp(expr) &&
-        al_truthy(xal_proper_list_p(expr)) &&
+        al_truthy(&(xal_proper_list_p(expr))) &&
         al_eq(head(expr), sym("lambda")) &&
         (xal_proper_list_len(expr) >= 3) &&
-        al_truthy(xal_proper_list_p(head(tail(expr))))) {
+        al_truthy(&(xal_proper_list_p(head(tail(expr)))))) {
         let pr = xal_parse_lambda_params_loop(head(tail(expr)), HashMap::new(), None, None);
         if head(pr).is_none() {
             None
@@ -1507,7 +1519,7 @@ pub fn xal_parse_lambda_form(expr: Val) -> Val {
             let rname = al_at(pi, 3);
             let rty = al_at(pi, 4);
             let rest = tail(tail(expr));
-            if (pairp(rest) && al_truthy(xal_arrow_sym_p(head(rest)))) {
+            if (pairp(rest) && al_truthy(&(xal_arrow_sym_p(head(rest))))) {
                 if (pairp(tail(rest)) && pairp(tail(tail(rest)))) {
                     vec![params, ptypes, true, head(tail(rest)), tail(tail(rest)), has_rest, rname, rty]
                 } else {
@@ -1532,7 +1544,7 @@ pub fn xal_valid_clauses_p(clauses: Val) -> Val {
         None
     } else {
         let cl = head(clauses);
-        if (pairp(cl) && al_truthy(xal_proper_list_p(cl))) {
+        if (pairp(cl) && al_truthy(&(xal_proper_list_p(cl)))) {
             xal_valid_clauses_p(tail(clauses))
         } else {
             None
@@ -1579,8 +1591,8 @@ pub fn xal_pure_add_pat_vars(pat: Val, bnd: Val, vmap: Val) -> Val {
         } else {
             map_put(bnd, pat, true)
         }
-    } else if (pairp(pat) && al_truthy(xal_proper_list_p(pat)) && symbolp(head(pat))) {
-        if (al_truthy(xaln_tag_p(pat, sym("quote"))) || al_eq(head(pat), sym("__xa_vec_lit"))) {
+    } else if (pairp(pat) && al_truthy(&(xal_proper_list_p(pat))) && symbolp(head(pat))) {
+        if (al_truthy(&(xaln_tag_p(pat, sym("quote")))) || al_eq(head(pat), sym("__xa_vec_lit"))) {
             bnd
         } else {
             xal_pure_add_pat_vars_list(tail(pat), bnd, vmap)
@@ -1630,7 +1642,7 @@ pub fn xal_key_size(expr: Val, bnd: Val, budget: Val) -> Val {
     } else if (expr.is_none() || al_eq(expr, true) || stringp(expr)) {
         1
     } else if numberp(expr) {
-        if al_truthy(xal_is_int_str(expr.to_string())) {
+        if al_truthy(&(xal_is_int_str(expr.to_string()))) {
             1
         } else {
             None
@@ -1644,12 +1656,12 @@ pub fn xal_key_size(expr: Val, bnd: Val, budget: Val) -> Val {
         }
     } else if (!pairp(expr)) {
         None
-    } else if (al_truthy(xaln_tag_p(expr, sym("quote"))) &&
+    } else if (al_truthy(&(xaln_tag_p(expr, sym("quote")))) &&
         (xal_proper_list_len(expr) == 2) &&
         (symbolp(head(tail(expr))) || stringp(head(tail(expr))) || head(tail(expr)).is_none())) {
         1
     } else if ((!bnd.contains_key(head(expr))) &&
-        al_truthy(member(head(expr), vec![sym("map"), sym("vec"), sym("list"), sym("cons")]))) {
+        al_truthy(&(member(head(expr), vec![sym("map"), sym("vec"), sym("list"), sym("cons")])))) {
         let n = xal_key_parts_size(tail(expr), bnd, al_wrap((budget - 1)));
         if n.is_none() {
             None
@@ -1668,7 +1680,7 @@ pub fn xal_map_literal_keys_ok(args: Val, bnd: Val) -> Val {
     } else {
         if pairp(args) {
             if pairp(tail(args)) {
-                if al_truthy(xal_key_size(head(args), bnd, 64)) {
+                if al_truthy(&(xal_key_size(head(args), bnd, 64))) {
                     xal_map_literal_keys_ok(tail(tail(args)), bnd)
                 } else {
                     None
@@ -1687,7 +1699,7 @@ pub fn xal_verified_keys_p(expr: Val, bnd: Val) -> Val {
     let hd = head(expr);
     if al_eq(hd, sym("map")) {
         xal_map_literal_keys_ok(tail(expr), bnd)
-    } else if al_truthy(member(
+    } else if al_truthy(&(member(
         hd,
         vec![
             sym("get"),
@@ -1701,9 +1713,9 @@ pub fn xal_verified_keys_p(expr: Val, bnd: Val) -> Val {
             sym("del"),
             sym("map-del")
         ]
-    )) {
+    ))) {
         (if pairp(tail(tail(expr))) { xal_key_size(nth(2, expr), bnd, 64) } else { None })
-    } else if al_truthy(member(hd, vec![sym("member"), sym("assoc")])) {
+    } else if al_truthy(&(member(hd, vec![sym("member"), sym("assoc")]))) {
         (if pairp(tail(expr)) { xal_key_size(head(tail(expr)), bnd, 64) } else { None })
     } else {
         true
@@ -1714,7 +1726,7 @@ pub fn xal_verified_keys_p(expr: Val, bnd: Val) -> Val {
 pub fn xal_key_refine_then(test: Val, bnd: Val) -> Val {
     if (pairp(test) &&
         (xal_proper_list_len(test) == 2) &&
-        al_truthy(member(head(test), vec![sym("symbolp"), sym("stringp")])) &&
+        al_truthy(&(member(head(test), vec![sym("symbolp"), sym("stringp")]))) &&
         (!bnd.contains_key(head(test))) &&
         symbolp(head(tail(test))) &&
         bnd.contains_key(head(tail(test)))) {
@@ -1734,11 +1746,11 @@ pub fn xal_pure_push_let_loop(binds: Val, eval_bnd: Val, body_bnd: Val, seq_p: V
         let rvals1 = cons(cons(head(tail(b)), eval_bnd), rvals);
         let size = xal_key_size(head(tail(b)), eval_bnd, 64);
         let body_bnd1 = if (symbolp(vsym) && (!vsym.is_none()) && (!(al_eq(vsym, true)))) {
-            map_put(body_bnd, vsym, (if al_truthy(size) { size } else { true }))
+            map_put(body_bnd, vsym, (if al_truthy(&(size)) { size } else { true }))
         } else {
             body_bnd
         };
-        xal_pure_push_let_loop(tail(binds), (if al_truthy(seq_p) { body_bnd1 } else { eval_bnd }), body_bnd1, seq_p, rvals1)
+        xal_pure_push_let_loop(tail(binds), (if al_truthy(&(seq_p)) { body_bnd1 } else { eval_bnd }), body_bnd1, seq_p, rvals1)
     }
 }
 
@@ -1782,7 +1794,7 @@ pub fn xal_pure_push_match_clauses_rev(rclauses: Val, bnd: Val, vmap: Val, stk: 
         } else {
             let arm_bnd = xal_pure_add_pat_vars(al_at(sr, 1), bnd, vmap);
             let stk1 = xal_pure_push(reverse(al_at(sr, 4)), arm_bnd, stk);
-            let stk2 = (if al_truthy(al_at(sr, 2)) { cons(cons(al_at(sr, 3), arm_bnd), stk1) } else { stk1 });
+            let stk2 = (if al_truthy(&(al_at(sr, 2))) { cons(cons(al_at(sr, 3), arm_bnd), stk1) } else { stk1 });
             xal_pure_push_match_clauses_rev(tail(rclauses), bnd, vmap, stk2)
         }
     }
@@ -1807,20 +1819,20 @@ pub fn xal_check_expr_pure_loop(stk: Val, ctx: Val, allowed: Val, effects: Val, 
                     None,
                     concat("Lean verify error: bare nullary constructor ", expr.to_string(), " is a function value at runtime (write (", expr.to_string(), ") to construct it)")
                 )
-            } else if (al_truthy(xal_impure_op_p(expr)) || ((!effects.is_none()) && effects.contains_key(expr))) {
+            } else if (al_truthy(&(xal_impure_op_p(expr))) || ((!effects.is_none()) && effects.contains_key(expr))) {
                 cons(
                     None,
                     concat("Lean verify error: effectful op/function cannot be used as value: ", expr.to_string())
                 )
-            } else if al_truthy(xal_pure_special_p(expr)) {
+            } else if al_truthy(&(xal_pure_special_p(expr))) {
                 cons(None, concat("Lean verify error: special form cannot be used as value: ", expr.to_string()))
-            } else if ((((!allowed.is_none()) && allowed.contains_key(expr)) || al_truthy(xal_pure_builtin_p(expr))) &&
+            } else if ((((!allowed.is_none()) && allowed.contains_key(expr)) || al_truthy(&(xal_pure_builtin_p(expr)))) &&
                 (!((!vmap.is_none()) && vmap.contains_key(expr) && (al_at(vmap.get(expr), 2)).is_none()))) {
                 cons(
                     None,
                     concat("Lean verify error: first-class function value is unsupported: ", expr.to_string())
                 )
-            } else if al_truthy(xal_known_type_sym_p(expr)) {
+            } else if al_truthy(&(xal_known_type_sym_p(expr))) {
                 cons(
                     None,
                     concat("Lean verify error: unbound variable ", expr.to_string(), " in ", ctx, " (a type name used as a value, e.g. a return type written after the parameter list; the compiler rejects it with Unbound variable)")
@@ -1834,8 +1846,9 @@ pub fn xal_check_expr_pure_loop(stk: Val, ctx: Val, allowed: Val, effects: Val, 
                 let li = xal_parse_lambda_form(hd);
                 if li.is_none() {
                     cons(None, concat("purity violation in ", ctx, ": malformed or invalid lambda application"))
-                } else if al_truthy(al_at(li, 5)) {
-                    if ((!(al_at(li, 7)).is_none()) && (!(al_truthy(xal_rest_list_type_p(al_at(li, 7), tmap, epset))))) {
+                } else if al_truthy(&(al_at(li, 5))) {
+                    if ((!(al_at(li, 7)).is_none()) &&
+                        (!(al_truthy(&(xal_rest_list_type_p(al_at(li, 7), tmap, epset)))))) {
                         cons(None, concat("Type error: invalid &rest parameter type in lambda in ", ctx))
                     } else {
                         cons(
@@ -1843,15 +1856,15 @@ pub fn xal_check_expr_pure_loop(stk: Val, ctx: Val, allowed: Val, effects: Val, 
                             concat("Lean verify error: variadic &rest parameter in lambda in ", ctx, " is unsupported in pure Lean extraction")
                         )
                     }
-                } else if (al_truthy(xal_proper_list_p(tail(expr))) &&
+                } else if (al_truthy(&(xal_proper_list_p(tail(expr)))) &&
                     (xal_proper_list_len(tail(expr)) == xal_proper_list_len(al_at(li, 0))) &&
-                    al_truthy(xal_check_opt_types_valid_eff_p(al_at(li, 1), tmap, epset, None, true)) &&
-                    al_truthy(xal_opt_types_pure_ok_p(al_at(li, 1))) &&
-                    al_truthy(xal_opt_types_aval_guard_supported_p(al_at(li, 1))) &&
+                    al_truthy(&(xal_check_opt_types_valid_eff_p(al_at(li, 1), tmap, epset, None, true))) &&
+                    al_truthy(&(xal_opt_types_pure_ok_p(al_at(li, 1)))) &&
+                    al_truthy(&(xal_opt_types_aval_guard_supported_p(al_at(li, 1)))) &&
                     ((al_at(li, 2)).is_none() ||
-                        (al_truthy(xal_type_expr_p_with_eff(al_at(li, 3), tmap, epset, None, true)) &&
-                            al_truthy(xal_type_pure_ok_p(al_at(li, 3))) &&
-                            al_truthy(xal_aval_guard_supported_p(al_at(li, 3)))))) {
+                        (al_truthy(&(xal_type_expr_p_with_eff(al_at(li, 3), tmap, epset, None, true))) &&
+                            al_truthy(&(xal_type_pure_ok_p(al_at(li, 3)))) &&
+                            al_truthy(&(xal_aval_guard_supported_p(al_at(li, 3))))))) {
                     let body_bnd = xal_pure_add_syms(al_at(li, 0), bnd);
                     let stk1 = xal_pure_push(reverse(al_at(li, 4)), body_bnd, rem);
                     let stk2 = xal_pure_push(reverse(tail(expr)), bnd, stk1);
@@ -1863,7 +1876,7 @@ pub fn xal_check_expr_pure_loop(stk: Val, ctx: Val, allowed: Val, effects: Val, 
                 cons(None, concat("purity violation in ", ctx, ": non-symbol call head"))
             } else if (al_eq(hd, sym("quote")) || al_eq(hd, sym("__xa_vec_lit"))) {
                 xal_check_expr_pure_loop(rem, ctx, allowed, effects, vmap, tmap, epset)
-            } else if al_truthy(xal_impure_op_p(hd)) {
+            } else if al_truthy(&(xal_impure_op_p(hd))) {
                 cons(
                     None,
                     concat("purity violation in ", ctx, ": forbidden impure form (", hd.to_string(), " ...)")
@@ -1872,8 +1885,9 @@ pub fn xal_check_expr_pure_loop(stk: Val, ctx: Val, allowed: Val, effects: Val, 
                 let li = xal_parse_lambda_form(expr);
                 if li.is_none() {
                     cons(None, concat("purity violation in ", ctx, ": malformed or invalid lambda form"))
-                } else if al_truthy(al_at(li, 5)) {
-                    if ((!(al_at(li, 7)).is_none()) && (!(al_truthy(xal_rest_list_type_p(al_at(li, 7), tmap, epset))))) {
+                } else if al_truthy(&(al_at(li, 5))) {
+                    if ((!(al_at(li, 7)).is_none()) &&
+                        (!(al_truthy(&(xal_rest_list_type_p(al_at(li, 7), tmap, epset)))))) {
                         cons(None, concat("Type error: invalid &rest parameter type in lambda in ", ctx))
                     } else {
                         cons(
@@ -1881,13 +1895,13 @@ pub fn xal_check_expr_pure_loop(stk: Val, ctx: Val, allowed: Val, effects: Val, 
                             concat("Lean verify error: variadic &rest parameter in lambda in ", ctx, " is unsupported in pure Lean extraction")
                         )
                     }
-                } else if (al_truthy(xal_check_opt_types_valid_eff_p(al_at(li, 1), tmap, epset, None, true)) &&
-                    al_truthy(xal_opt_types_pure_ok_p(al_at(li, 1))) &&
-                    al_truthy(xal_opt_types_aval_guard_supported_p(al_at(li, 1))) &&
+                } else if (al_truthy(&(xal_check_opt_types_valid_eff_p(al_at(li, 1), tmap, epset, None, true))) &&
+                    al_truthy(&(xal_opt_types_pure_ok_p(al_at(li, 1)))) &&
+                    al_truthy(&(xal_opt_types_aval_guard_supported_p(al_at(li, 1)))) &&
                     ((al_at(li, 2)).is_none() ||
-                        (al_truthy(xal_type_expr_p_with_eff(al_at(li, 3), tmap, epset, None, true)) &&
-                            al_truthy(xal_type_pure_ok_p(al_at(li, 3))) &&
-                            al_truthy(xal_aval_guard_supported_p(al_at(li, 3)))))) {
+                        (al_truthy(&(xal_type_expr_p_with_eff(al_at(li, 3), tmap, epset, None, true))) &&
+                            al_truthy(&(xal_type_pure_ok_p(al_at(li, 3)))) &&
+                            al_truthy(&(xal_aval_guard_supported_p(al_at(li, 3))))))) {
                     let body_bnd = xal_pure_add_syms(al_at(li, 0), bnd);
                     let stk1 = xal_pure_push(reverse(al_at(li, 4)), body_bnd, rem);
                     xal_check_expr_pure_loop(stk1, ctx, allowed, effects, vmap, tmap, epset)
@@ -1906,16 +1920,17 @@ pub fn xal_check_expr_pure_loop(stk: Val, ctx: Val, allowed: Val, effects: Val, 
                     ((!effects.is_none()) && effects.contains_key(sym("make-map"))) ||
                     ((!effects.is_none()) && effects.contains_key(sym("map-put"))))) {
                 cons(None, concat("Lean verify error: shadowed map constructor in ", ctx))
-            } else if (!(al_truthy(xal_verified_keys_p(expr, bnd)))) {
+            } else if (!(al_truthy(&(xal_verified_keys_p(expr, bnd))))) {
                 cons(
                     None,
                     concat("Lean verify error: unbounded or identity-sensitive key in ", ctx, " (", hd.to_string(), ")")
                 )
             } else if (al_eq(hd, sym("let")) || al_eq(hd, sym("par-let")) || al_eq(hd, sym("let*"))) {
-                if (al_truthy(xal_proper_list_p(expr)) &&
+                if (al_truthy(&(xal_proper_list_p(expr))) &&
                     (xal_proper_list_len(expr) >= 3) &&
-                    al_truthy(xal_valid_let_binds_eff_p(head(tail(expr)), tmap, epset)) &&
-                    (al_eq(hd, sym("let*")) || al_truthy(xal_let_binds_no_dup_p(head(tail(expr)), HashMap::new())))) {
+                    al_truthy(&(xal_valid_let_binds_eff_p(head(tail(expr)), tmap, epset))) &&
+                    (al_eq(hd, sym("let*")) ||
+                        al_truthy(&(xal_let_binds_no_dup_p(head(tail(expr)), HashMap::new()))))) {
                     xal_check_expr_pure_loop(xal_pure_push_let(head(tail(expr)), tail(tail(expr)), bnd, al_eq(hd, sym("let*")), rem), ctx, allowed, effects, vmap, tmap, epset)
                 } else {
                     cons(
@@ -1924,16 +1939,16 @@ pub fn xal_check_expr_pure_loop(stk: Val, ctx: Val, allowed: Val, effects: Val, 
                     )
                 }
             } else if (al_eq(hd, sym("mv-let")) || al_eq(hd, sym("bind"))) {
-                if (al_truthy(xal_proper_list_p(expr)) &&
+                if (al_truthy(&(xal_proper_list_p(expr))) &&
                     (xal_proper_list_len(expr) >= 4) &&
-                    al_truthy(xal_proper_list_p(head(tail(expr)))) &&
-                    al_truthy(xal_valid_mv_binders_p(head(tail(expr)), tmap, epset, HashMap::new()))) {
+                    al_truthy(&(xal_proper_list_p(head(tail(expr))))) &&
+                    al_truthy(&(xal_valid_mv_binders_p(head(tail(expr)), tmap, epset, HashMap::new())))) {
                     let prod = nth(2, expr);
                     let body_bnd = xal_pure_add_syms(xal_mv_binder_syms(head(tail(expr)), None), bnd);
                     let stk1 = xal_pure_push(reverse(tail(tail(tail(expr)))), body_bnd, rem);
                     let stk2 = if (pairp(prod) &&
-                            al_truthy(xaln_tag_p(prod, sym("values"))) &&
-                            al_truthy(xal_proper_list_p(prod))) {
+                            al_truthy(&(xaln_tag_p(prod, sym("values")))) &&
+                            al_truthy(&(xal_proper_list_p(prod)))) {
                         xal_pure_push(reverse(tail(prod)), bnd, stk1)
                     } else {
                         cons(cons(prod, bnd), stk1)
@@ -1948,22 +1963,22 @@ pub fn xal_check_expr_pure_loop(stk: Val, ctx: Val, allowed: Val, effects: Val, 
                     concat("unsupported in verified model in ", ctx, ": (values ...) with ", xal_proper_list_len(tail(expr)).to_string(), " value(s) is only modelled as the direct producer of bind/mv-let (the runtime returns only the first value in every other context)")
                 )
             } else if al_eq(hd, sym("cond")) {
-                if (al_truthy(xal_proper_list_p(expr)) && al_truthy(xal_valid_clauses_p(tail(expr)))) {
+                if (al_truthy(&(xal_proper_list_p(expr))) && al_truthy(&(xal_valid_clauses_p(tail(expr))))) {
                     xal_check_expr_pure_loop(xal_pure_push_cond_clauses_rev(reverse(tail(expr)), bnd, rem), ctx, allowed, effects, vmap, tmap, epset)
                 } else {
                     cons(None, concat("purity violation in ", ctx, ": malformed cond clauses"))
                 }
             } else if (al_eq(hd, sym("case")) &&
-                al_truthy(xal_proper_list_p(expr)) &&
-                al_truthy(xal_case_bare_vec_key_p(tail(expr)))) {
+                al_truthy(&(xal_proper_list_p(expr))) &&
+                al_truthy(&(xal_case_bare_vec_key_p(tail(expr))))) {
                 cons(
                     None,
                     concat("Lean verify error: bare vector case key in ", ctx, " (the compiler reads #(a ...) as the key list (__xa_vec_lit a ...), so it matches each element", " and the symbol __xa_vec_lit, never the vector; write ((#(a ...)) ...) to match the vector)")
                 )
             } else if al_eq(hd, sym("case")) {
-                if (al_truthy(xal_proper_list_p(expr)) &&
+                if (al_truthy(&(xal_proper_list_p(expr))) &&
                     (xal_proper_list_len(expr) >= 2) &&
-                    al_truthy(xal_valid_case_clauses_p(tail(tail(expr)), None))) {
+                    al_truthy(&(xal_valid_case_clauses_p(tail(tail(expr)), None)))) {
                     let scrut = head(tail(expr));
                     let stk1 = xal_pure_push_case_clauses_rev(reverse(tail(tail(expr))), bnd, rem);
                     xal_check_expr_pure_loop(cons(cons(scrut, bnd), stk1), ctx, allowed, effects, vmap, tmap, epset)
@@ -1971,9 +1986,9 @@ pub fn xal_check_expr_pure_loop(stk: Val, ctx: Val, allowed: Val, effects: Val, 
                     cons(None, concat("purity violation in ", ctx, ": malformed case form"))
                 }
             } else if al_eq(hd, sym("match")) {
-                if (al_truthy(xal_proper_list_p(expr)) &&
+                if (al_truthy(&(xal_proper_list_p(expr))) &&
                     (xal_proper_list_len(expr) >= 2) &&
-                    al_truthy(xal_proper_list_p(tail(tail(expr))))) {
+                    al_truthy(&(xal_proper_list_p(tail(tail(expr)))))) {
                     let scrut = head(tail(expr));
                     let mr = xal_pure_push_match_clauses_rev(reverse(tail(tail(expr))), bnd, vmap, rem);
                     if head(mr).is_none() {
@@ -1992,23 +2007,23 @@ pub fn xal_check_expr_pure_loop(stk: Val, ctx: Val, allowed: Val, effects: Val, 
                     None,
                     concat("purity violation in ", ctx, ": pure code cannot call effectful function ", hd.to_string(), " (", effects.get(hd), ")")
                 )
-            } else if (al_truthy(xal_unmodeled_bytes_p(hd)) && (!bnd.contains_key(hd))) {
+            } else if (al_truthy(&(xal_unmodeled_bytes_p(hd))) && (!bnd.contains_key(hd))) {
                 cons(None, concat("No Lean model for native byte primitive ", hd.to_string(), " in ", ctx))
             } else if (al_eq(hd, sym("ffi-callback")) && (!bnd.contains_key(hd))) {
                 cons(
                     None,
                     concat("purity violation in ", ctx, ": ffi-callback is an opaque !ffi effect (static C callback address) with no Lean 4 model; annotate the function !ffi")
                 )
-            } else if (al_truthy(xal_proper_list_p(tail(expr))) &&
-                al_truthy(xal_pure_builtin_p(hd)) &&
+            } else if (al_truthy(&(xal_proper_list_p(tail(expr)))) &&
+                al_truthy(&(xal_pure_builtin_p(hd))) &&
                 (!bnd.contains_key(hd)) &&
                 (!((!allowed.is_none()) && allowed.contains_key(hd))) &&
-                al_truthy(xal_builtin_arity_problem(hd, tail(expr)))) {
+                al_truthy(&(xal_builtin_arity_problem(hd, tail(expr))))) {
                 cons(None, xal_builtin_arity_problem(hd, tail(expr)))
-            } else if (al_truthy(xal_pure_special_p(hd)) ||
-                al_truthy(xal_pure_builtin_p(hd)) ||
+            } else if (al_truthy(&(xal_pure_special_p(hd))) ||
+                al_truthy(&(xal_pure_builtin_p(hd))) ||
                 ((!allowed.is_none()) && allowed.contains_key(hd))) {
-                if al_truthy(xal_proper_list_p(tail(expr))) {
+                if al_truthy(&(xal_proper_list_p(tail(expr)))) {
                     xal_check_expr_pure_loop(xal_pure_push(reverse(tail(expr)), bnd, rem), ctx, allowed, effects, vmap, tmap, epset)
                 } else {
                     cons(None, concat("purity violation in ", ctx, ": improper call form (", hd.to_string(), " ...)"))
@@ -2051,7 +2066,7 @@ fn xal_packed_vec_base_p(s: String) -> bool {
 fn xal_vec_len_lit_p(n: Val) -> bool {
     if numberp(n) {
         if (!f64p(n)) {
-            (if al_truthy(xal_is_int_str(n.to_string())) { ((n >= 0) && (n <= 1048576)) } else { None })
+            (if al_truthy(&(xal_is_int_str(n.to_string()))) { ((n >= 0) && (n <= 1048576)) } else { None })
         } else {
             None
         }
@@ -2064,13 +2079,13 @@ fn xal_vec_len_lit_p(n: Val) -> bool {
 // local
 fn xal_packed_vec_type_len(ty: Val) -> Val {
     if (pairp(ty) &&
-        al_truthy(xal_proper_list_p(ty)) &&
+        al_truthy(&(xal_proper_list_p(ty))) &&
         (xal_proper_list_len(ty) == 2) &&
         symbolp(head(ty)) &&
         (!head(ty).is_none()) &&
         (!(al_eq(head(ty), true))) &&
-        al_truthy(xal_packed_vec_base_p(xal_unbang_type_str(head(ty)))) &&
-        al_truthy(xal_vec_len_lit_p(head(tail(ty))))) {
+        al_truthy(&(xal_packed_vec_base_p(xal_unbang_type_str(head(ty))))) &&
+        al_truthy(&(xal_vec_len_lit_p(head(tail(ty)))))) {
         head(tail(ty))
     } else {
         None
@@ -2081,13 +2096,13 @@ fn xal_packed_vec_type_len(ty: Val) -> Val {
 // local
 fn xal_vec_type_len(ty: Val) -> Val {
     if (pairp(ty) &&
-        al_truthy(xal_proper_list_p(ty)) &&
+        al_truthy(&(xal_proper_list_p(ty))) &&
         (xal_proper_list_len(ty) == 3) &&
         symbolp(head(ty)) &&
         (!head(ty).is_none()) &&
         (!(al_eq(head(ty), true))) &&
         (xal_unbang_type_str(head(ty)) == "vec") &&
-        al_truthy(xal_vec_len_lit_p(nth(2, ty)))) {
+        al_truthy(&(xal_vec_len_lit_p(nth(2, ty))))) {
         nth(2, ty)
     } else {
         xal_packed_vec_type_len(ty)
@@ -2099,7 +2114,7 @@ pub fn xal_unbang_type_str(sym_2: Val) -> Val {
     let s = string_downcase((if symbolp(sym_2) { sym_2.to_string() } else { sym_2 }));
     if ((s.len() > 1) && (al_at(s, 0) == 33)) {
         let base = (&s[1..s.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-        if al_truthy(xal_bang_base_p(base)) {
+        if al_truthy(&(xal_bang_base_p(base))) {
             base
         } else {
             s
@@ -2120,50 +2135,59 @@ pub fn xal_known_type_sym_p(sym_2: Val) -> Val {
             (
                 (s == "int") ||
                 (
-                    (s == "fixnum") ||
+                    (s == "integer") ||
                     (
-                        (s == "f64") ||
+                        (s == "fixnum") ||
                         (
-                            (s == "float") ||
+                            (s == "num") ||
                             (
-                                (s == "bool") ||
+                                (s == "number") ||
                                 (
-                                    (s == "boolean") ||
+                                    (s == "f64") ||
                                     (
-                                        (s == "str") ||
+                                        (s == "float") ||
                                         (
-                                            (s == "string") ||
+                                            (s == "bool") ||
                                             (
-                                                (s == "sym") ||
+                                                (s == "boolean") ||
                                                 (
-                                                    (s == "symbol") ||
+                                                    (s == "str") ||
                                                     (
-                                                        (s == "slice") ||
+                                                        (s == "string") ||
                                                         (
-                                                            (s == "f64-vec") ||
+                                                            (s == "sym") ||
                                                             (
-                                                                (s == "i64-vec") ||
+                                                                (s == "symbol") ||
                                                                 (
-                                                                    (s == "f32-vec") ||
+                                                                    (s == "slice") ||
                                                                     (
-                                                                        (s == "i32-vec") ||
+                                                                        (s == "f64-vec") ||
                                                                         (
-                                                                            (s == "u8-vec") ||
+                                                                            (s == "i64-vec") ||
                                                                             (
-                                                                                (s == "vec") ||
+                                                                                (s == "f32-vec") ||
                                                                                 (
-                                                                                    (s == "vector") ||
+                                                                                    (s == "i32-vec") ||
                                                                                     (
-                                                                                        (s == "pvec") ||
+                                                                                        (s == "u8-vec") ||
                                                                                         (
-                                                                                            (s == "map") ||
+                                                                                            (s == "vec") ||
                                                                                             (
-                                                                                                (s == "pid") ||
+                                                                                                (s == "vector") ||
                                                                                                 (
-                                                                                                    (s == "any") ||
+                                                                                                    (s == "pvec") ||
                                                                                                     (
-                                                                                                        (s == "val") ||
-                                                                                                        ((s == "list") || ((s == "pair") || ((s == "fn") || ((s == "function") || (s == "future")))))
+                                                                                                        (s == "map") ||
+                                                                                                        (
+                                                                                                            (s == "pid") ||
+                                                                                                            (
+                                                                                                                (s == "any") ||
+                                                                                                                (
+                                                                                                                    (s == "val") ||
+                                                                                                                    ((s == "list") || ((s == "pair") || ((s == "fn") || ((s == "function") || (s == "future")))))
+                                                                                                                )
+                                                                                                            )
+                                                                                                        )
                                                                                                     )
                                                                                                 )
                                                                                             )
@@ -2194,13 +2218,34 @@ pub fn xal_known_type_sym_p(sym_2: Val) -> Val {
 /// Typed runtime guards of the AVal model (see the SOUNDNESS POLICY): AOT enforces runtime parameter, return,
 /// and struct/data constructor field guards across i64 (61-bit fixnum, 64-bit for raw all-i64 structs), nullable
 /// `(? T)`, length-only `(tuple ...)`, `pvec`, primitives, structs, and ADTs.
-/// Tests whether a type annotation denotes a 61-bit fixnum-checked integer (i64, int, or fixnum).
+/// Tests whether a type annotation denotes a 61-bit fixnum-checked integer (Wave-T11: `i64`/`fixnum` only, never
+/// the exact arbitrary-precision `int`, which carries no fix61 range).
 pub fn xal_i64_type_p(ty: Val) -> Val {
     if (ty.is_none() || (!symbolp(ty))) {
         None
     } else {
         let s = xal_unbang_type_str(ty);
-        ((s == "i64") || ((s == "int") || (s == "fixnum")))
+        ((s == "i64") || (s == "fixnum"))
+    }
+}
+
+/// Tests whether a type annotation denotes the exact arbitrary-precision integer type `int` (alias `integer`).
+pub fn xal_int_exact_type_p(ty: Val) -> Val {
+    if (ty.is_none() || (!symbolp(ty))) {
+        None
+    } else {
+        let s = xal_unbang_type_str(ty);
+        ((s == "int") || (s == "integer"))
+    }
+}
+
+/// Tests whether a type annotation denotes the numeric union `num` (alias `number`), which widens i64, int and f64.
+pub fn xal_num_type_p(ty: Val) -> Val {
+    if (ty.is_none() || (!symbolp(ty))) {
+        None
+    } else {
+        let s = xal_unbang_type_str(ty);
+        ((s == "num") || (s == "number"))
     }
 }
 
@@ -2227,7 +2272,7 @@ pub fn xal_struct_raw_i64_p(srec: Val) -> Val {
     let has_t = al_at(srec, 3);
     let tparams = al_at(srec, 4);
     let eparams = (if (srec.len() >= 6) { al_at(srec, 5) } else { None });
-    if al_truthy(has_t) {
+    if al_truthy(&(has_t)) {
         if tparams.is_none() {
             if eparams.is_none() {
                 if pairp(ftypes) {
@@ -2252,7 +2297,7 @@ pub fn xal_struct_raw_f64_p(srec: Val) -> Val {
     let has_t = al_at(srec, 3);
     let tparams = al_at(srec, 4);
     let eparams = (if (srec.len() >= 6) { al_at(srec, 5) } else { None });
-    if al_truthy(has_t) {
+    if al_truthy(&(has_t)) {
         if tparams.is_none() {
             if eparams.is_none() {
                 if pairp(ftypes) {
@@ -2281,9 +2326,9 @@ pub fn xal_struct_raw_f64_p(srec: Val) -> Val {
 pub fn xal_struct_guard_pred(sn: Val, srec: Val) -> Val {
     let tag = xal_lean_str(concat("__struct_", sn.to_string()));
     let nf = (xal_proper_list_len(al_at(srec, 1))).to_string();
-    if al_truthy(xal_struct_raw_i64_p(srec)) {
+    if al_truthy(&(xal_struct_raw_i64_p(srec))) {
         concat("(aIsRawStruct 0 ", tag, " ", nf, ")")
-    } else if al_truthy(xal_struct_raw_f64_p(srec)) {
+    } else if al_truthy(&(xal_struct_raw_f64_p(srec))) {
         concat("(aIsRawStruct 1 ", tag, " ", nf, ")")
     } else {
         concat("(aIsBoxedStruct ", tag, " ", nf, ")")
@@ -2293,7 +2338,7 @@ pub fn xal_struct_guard_pred(sn: Val, srec: Val) -> Val {
 /// Strips one or more leading `(? ...)` nullable wrappers, returning `(cons is-opt inner-type)`.
 pub fn xal_unwrap_opt_type(ty: Val, is_opt: Val) -> Val {
     if (pairp(ty) &&
-        al_truthy(xal_proper_list_p(ty)) &&
+        al_truthy(&(xal_proper_list_p(ty))) &&
         symbolp(head(ty)) &&
         (xal_unbang_type_str(head(ty)) == "?") &&
         pairp(tail(ty)) &&
@@ -2307,18 +2352,18 @@ pub fn xal_unwrap_opt_type(ty: Val, is_opt: Val) -> Val {
 /// Unwraps `(struct Name)` to `Name` only when `Name` is a declared struct or ADT in `tenv`.
 pub fn xal_unwrap_struct_type(ty: Val, tenv: Val) -> Val {
     if (pairp(ty) &&
-        al_truthy(xal_proper_list_p(ty)) &&
+        al_truthy(&(xal_proper_list_p(ty))) &&
         symbolp(head(ty)) &&
         (xal_unbang_type_str(head(ty)) == "struct") &&
         pairp(tail(ty)) &&
         tail(tail(ty)).is_none() &&
         symbolp(head(tail(ty))) &&
-        al_truthy({
+        al_truthy(&({
             let nm = head(tail(ty));
             let smap = xal_tenv_smap(tenv);
             let dmap = xal_tenv_dmap(tenv);
             (((!smap.is_none()) && smap.contains_key(nm)) || ((!dmap.is_none()) && dmap.contains_key(nm)))
-        })) {
+        }))) {
         head(tail(ty))
     } else {
         ty
@@ -2374,18 +2419,18 @@ pub fn xal_parse_param_list_loop(ps: Val, allow_rest: Val, names: Val, types: Va
         cons(None, None)
     } else {
         let p = head(ps);
-        if al_truthy(xal_rest_sym_p(p)) {
-            if (al_truthy(allow_rest) && pairp(tail(ps)) && tail(tail(ps)).is_none()) {
+        if al_truthy(&(xal_rest_sym_p(p))) {
+            if (al_truthy(&(allow_rest)) && pairp(tail(ps)) && tail(tail(ps)).is_none()) {
                 let rp = head(tail(ps));
-                if (symbolp(rp) && (!rp.is_none()) && (!(al_eq(rp, true))) && (!al_truthy(xal_rest_sym_p(rp)))) {
+                if (symbolp(rp) && (!rp.is_none()) && (!(al_eq(rp, true))) && (!al_truthy(&(xal_rest_sym_p(rp))))) {
                     cons(true, vec![reverse(names), reverse(types), has_t, reverse(preqs), true, rp, None])
                 } else if (pairp(rp) &&
-                    al_truthy(xal_proper_list_p(rp)) &&
+                    al_truthy(&(xal_proper_list_p(rp))) &&
                     (xal_proper_list_len(rp) == 2) &&
                     symbolp(head(rp)) &&
                     (!head(rp).is_none()) &&
                     (!(al_eq(head(rp), true))) &&
-                    (!al_truthy(xal_rest_sym_p(head(rp)))) &&
+                    (!al_truthy(&(xal_rest_sym_p(head(rp))))) &&
                     (!head(tail(rp)).is_none()) &&
                     (!(al_eq(head(tail(rp)), true))) &&
                     (!(al_eq(head(tail(rp)), sym("_"))))) {
@@ -2405,13 +2450,13 @@ pub fn xal_parse_param_list_loop(ps: Val, allow_rest: Val, names: Val, types: Va
             (xal_proper_list_len(p) == 2) &&
             symbolp(head(p)) &&
             (!head(p).is_none()) &&
-            (!al_truthy(xal_rest_sym_p(head(p))))) {
+            (!al_truthy(&(xal_rest_sym_p(head(p)))))) {
             xal_parse_param_list_loop(tail(ps), allow_rest, cons(head(p), names), cons(head(tail(p)), types), true, preqs)
         } else if (pairp(p) &&
             (xal_proper_list_len(p) == 3) &&
             symbolp(head(p)) &&
             (!head(p).is_none()) &&
-            (!al_truthy(xal_rest_sym_p(head(p))))) {
+            (!al_truthy(&(xal_rest_sym_p(head(p)))))) {
             xal_parse_param_list_loop(tail(ps), allow_rest, cons(head(p), names), cons(head(tail(p)), types), true, cons(nth(2, p), preqs))
         } else {
             cons(None, None)
@@ -2486,7 +2531,7 @@ pub fn xal_eff_var_sym_p(sym_2: Val) -> Val {
                 (xal_last_slash_loop(low, 0, -1) < 0) &&
                 (
                     (!(low == "pure")) &&
-                    ((!al_truthy(xal_cap_name_valid_p(low))) && (!al_truthy(xal_bang_base_p(low))))
+                    ((!al_truthy(&(xal_cap_name_valid_p(low)))) && (!al_truthy(&(xal_bang_base_p(low)))))
                 )
             )
         }
@@ -2532,12 +2577,12 @@ pub fn xal_type_has_future_p(ty: Val) -> Val {
 pub fn xal_type_has_impure_fn_p(ty: Val) -> Val {
     if (ty.is_none() || (!pairp(ty))) {
         None
-    } else if (al_truthy(xal_proper_list_p(ty)) &&
+    } else if (al_truthy(&(xal_proper_list_p(ty))) &&
         symbolp(head(ty)) &&
-        al_truthy({
+        al_truthy(&({
             let s = xal_unbang_type_str(head(ty));
             ((s == "fn") || (s == "function"))
-        }) &&
+        })) &&
         (xal_proper_list_len(tail(ty)) == 3)) {
         al_or(
             xal_eff_has_concrete_cap_p(nth(3, ty)),
@@ -2551,8 +2596,11 @@ pub fn xal_type_has_impure_fn_p(ty: Val) -> Val {
 /// Checks that a type expression is admissible in pure Lean extraction (no `future`, concrete impure `fn` caps, or impure effect instantiations).
 pub fn xal_type_pure_ok_p(ty: Val) -> Val {
     (
-        (!al_truthy(xal_type_has_future_p(ty))) &&
-        ((!al_truthy(xal_type_has_impure_fn_p(ty))) && (!al_truthy(xal_eff_has_concrete_cap_p(ty))))
+        (!al_truthy(&(xal_type_has_future_p(ty)))) &&
+        (
+            (!al_truthy(&(xal_type_has_impure_fn_p(ty)))) &&
+            (!al_truthy(&(xal_eff_has_concrete_cap_p(ty))))
+        )
     )
 }
 
@@ -2560,7 +2608,7 @@ pub fn xal_type_pure_ok_p(ty: Val) -> Val {
 pub fn xal_opt_types_pure_ok_p(tys: Val) -> Val {
     if tys.is_none() {
         true
-    } else if (head(tys).is_none() || al_truthy(xal_type_pure_ok_p(head(tys)))) {
+    } else if (head(tys).is_none() || al_truthy(&(xal_type_pure_ok_p(head(tys))))) {
         xal_opt_types_pure_ok_p(tail(tys))
     } else {
         None
@@ -2571,7 +2619,7 @@ pub fn xal_opt_types_pure_ok_p(tys: Val) -> Val {
 pub fn xal_variants_types_pure_ok_p(vs: Val) -> Val {
     if vs.is_none() {
         true
-    } else if al_truthy(xal_opt_types_pure_ok_p(al_at(head(vs), 2))) {
+    } else if al_truthy(&(xal_opt_types_pure_ok_p(al_at(head(vs), 2)))) {
         xal_variants_types_pure_ok_p(tail(vs))
     } else {
         None
@@ -2594,9 +2642,10 @@ pub fn xal_fn_eff_list_valid_p(xs: Val, epset: Val, allow_any_eff: Val) -> Val {
                 None
             } else {
                 let low = string_downcase((&raw[1..raw.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
-                if (al_truthy(xal_cap_name_valid_p(low)) ||
-                    (al_truthy(xal_eff_var_sym_p(el)) &&
-                        (al_truthy(allow_any_eff) || ((!epset.is_none()) && epset.contains_key(string_downcase(raw)))))) {
+                if (al_truthy(&(xal_cap_name_valid_p(low))) ||
+                    (al_truthy(&(xal_eff_var_sym_p(el))) &&
+                        (al_truthy(&(allow_any_eff)) ||
+                            ((!epset.is_none()) && epset.contains_key(string_downcase(raw)))))) {
                     xal_fn_eff_list_valid_p(tail(xs), epset, allow_any_eff)
                 } else {
                     None
@@ -2621,8 +2670,8 @@ pub fn xal_fn_eff_spec_valid_with_p(eff: Val, epset: Val, allow_any_eff: Val) ->
             } else {
                 al_or(
                     xal_cap_name_valid_p(low),
-                    || if al_truthy(xal_eff_var_sym_p(eff)) {
-                        if al_truthy(allow_any_eff) {
+                    || if al_truthy(&(xal_eff_var_sym_p(eff))) {
+                        if al_truthy(&(allow_any_eff)) {
                             allow_any_eff
                         } else {
                             ((!epset.is_none()) && epset.contains_key(string_downcase(raw)))
@@ -2633,7 +2682,7 @@ pub fn xal_fn_eff_spec_valid_with_p(eff: Val, epset: Val, allow_any_eff: Val) ->
                 )
             }
         }
-    } else if (pairp(eff) && al_truthy(xal_proper_list_p(eff))) {
+    } else if (pairp(eff) && al_truthy(&(xal_proper_list_p(eff)))) {
         xal_fn_eff_list_valid_p(eff, epset, allow_any_eff)
     } else {
         None
@@ -2668,11 +2717,11 @@ pub fn xal_parse_one_cap_with(sym_2: Val, epset: Val) -> Val {
             let full_low = string_downcase(raw);
             if (low == "pure") {
                 cons(None, "Capability error: functions are pure by default; !pure is removed")
-            } else if al_truthy(xal_cap_name_valid_p(low)) {
+            } else if al_truthy(&(xal_cap_name_valid_p(low))) {
                 cons(true, cons(sym("concrete"), low))
-            } else if (al_truthy(xal_eff_var_sym_p(sym_2)) && (!epset.is_none()) && epset.contains_key(full_low)) {
+            } else if (al_truthy(&(xal_eff_var_sym_p(sym_2))) && (!epset.is_none()) && epset.contains_key(full_low)) {
                 cons(true, cons(sym("evar"), full_low))
-            } else if al_truthy(xal_eff_var_sym_p(sym_2)) {
+            } else if al_truthy(&(xal_eff_var_sym_p(sym_2))) {
                 cons(None, concat("Capability error: undeclared effect variable ", raw))
             } else {
                 cons(None, concat("Unknown capability annotation: ", raw))
@@ -2695,7 +2744,7 @@ pub fn xal_parse_cap_list_loop_with(xs: Val, epset: Val, hasother: Val, has_conc
             cons(
                 true,
                 vec![
-                    (if al_truthy(has_concrete) { sym("effect") } else { sym("pure") }),
+                    (if al_truthy(&(has_concrete)) { sym("effect") } else { sym("pure") }),
                     None,
                     bytes_concat(reverse(cons(")", acc)))
                 ]
@@ -2707,7 +2756,7 @@ pub fn xal_parse_cap_list_loop_with(xs: Val, epset: Val, hasother: Val, has_conc
         xal_let_ok((pr(xal_parse_one_cap_with(head(xs), epset)))(), {
             let sep = (if tail(acc).is_none() { "" } else { " " });
             let nacc = cons(head(xs).to_string(), cons(sep, acc));
-            let nc = (if al_truthy(has_concrete) { has_concrete } else { al_eq(head(pr), sym("concrete")) });
+            let nc = (if al_truthy(&(has_concrete)) { has_concrete } else { al_eq(head(pr), sym("concrete")) });
             xal_parse_cap_list_loop_with(tail(xs), epset, true, nc, nacc)
         })
     }
@@ -2726,7 +2775,7 @@ pub fn xal_parse_fn_cap_spec_with(c0: Val, epset: Val) -> Val {
                 c0.to_string()
             ]
         }
-    } else if (pairp(c0) && al_truthy(xal_proper_list_p(c0))) {
+    } else if (pairp(c0) && al_truthy(&(xal_proper_list_p(c0)))) {
         let res = xal_parse_cap_list_loop_with(c0, epset, None, None, vec!["("]);
         if head(res).is_none() {
             vec![sym("effect"), tail(res), ""]
@@ -2747,7 +2796,7 @@ pub fn xal_parse_fn_cap_spec(c0: Val) -> Val {
 pub fn xal_type_expr_list_eff_p(xs: Val, tmap: Val, epset: Val, allow_bang: Val) -> Val {
     if xs.is_none() {
         true
-    } else if (pairp(xs) && al_truthy(xal_type_expr_p_with_eff(head(xs), tmap, epset, allow_bang, true))) {
+    } else if (pairp(xs) && al_truthy(&(xal_type_expr_p_with_eff(head(xs), tmap, epset, allow_bang, true)))) {
         xal_type_expr_list_eff_p(tail(xs), tmap, epset, allow_bang)
     } else {
         None
@@ -2767,7 +2816,7 @@ pub fn xal_or_member_list_eff_p(xs: Val, tmap: Val, epset: Val, has_non_nil: Val
         None
     } else if head(xs).is_none() {
         xal_or_member_list_eff_p(tail(xs), tmap, epset, has_non_nil)
-    } else if al_truthy(xal_type_expr_p_with_eff(head(xs), tmap, epset, None, true)) {
+    } else if al_truthy(&(xal_type_expr_p_with_eff(head(xs), tmap, epset, None, true))) {
         xal_or_member_list_eff_p(tail(xs), tmap, epset, true)
     } else {
         None
@@ -2780,7 +2829,7 @@ fn xal_tmap_entry_from_params_loop(ps: Val, acc: Val) -> Val {
     if ps.is_none() {
         reverse(acc)
     } else {
-        xal_tmap_entry_from_params_loop(tail(ps), cons((if al_truthy(xal_eff_var_sym_p(head(ps))) { sym("eff") } else { sym("type") }), acc))
+        xal_tmap_entry_from_params_loop(tail(ps), cons((if al_truthy(&(xal_eff_var_sym_p(head(ps)))) { sym("eff") } else { sym("type") }), acc))
     }
 }
 
@@ -2820,12 +2869,12 @@ fn xal_check_type_app_args_eff_p(args: Val, kinds: Val, tmap: Val, epset: Val) -
     } else if (args.is_none() || kinds.is_none() || (!pairp(args)) || (!pairp(kinds))) {
         None
     } else if al_eq(head(kinds), sym("eff")) {
-        if al_truthy(xal_fn_eff_spec_valid_p(head(args), epset)) {
+        if al_truthy(&(xal_fn_eff_spec_valid_p(head(args), epset))) {
             xal_check_type_app_args_eff_p(tail(args), tail(kinds), tmap, epset)
         } else {
             None
         }
-    } else if al_truthy(xal_type_expr_p_with_eff(head(args), tmap, epset, None, true)) {
+    } else if al_truthy(&(xal_type_expr_p_with_eff(head(args), tmap, epset, None, true))) {
         xal_check_type_app_args_eff_p(tail(args), tail(kinds), tmap, epset)
     } else {
         None
@@ -2837,7 +2886,7 @@ fn xal_check_type_app_args_eff_p(args: Val, kinds: Val, tmap: Val, epset: Val) -
 fn xal_filter_type_args(targs: Val, all_params: Val, acc: Val) -> Val {
     if (targs.is_none() || all_params.is_none()) {
         reverse(acc)
-    } else if al_truthy(xal_eff_var_sym_p(head(all_params))) {
+    } else if al_truthy(&(xal_eff_var_sym_p(head(all_params)))) {
         xal_filter_type_args(tail(targs), tail(all_params), acc)
     } else {
         xal_filter_type_args(tail(targs), tail(all_params), cons(head(targs), acc))
@@ -2849,8 +2898,8 @@ fn xal_filter_type_args(targs: Val, all_params: Val, acc: Val) -> Val {
 fn xal_eff_args_pure_p(targs: Val, all_params: Val) -> Val {
     if (targs.is_none() || all_params.is_none()) {
         true
-    } else if al_truthy(xal_eff_var_sym_p(head(all_params))) {
-        if al_truthy(xal_eff_has_concrete_cap_p(head(targs))) {
+    } else if al_truthy(&(xal_eff_var_sym_p(head(all_params)))) {
+        if al_truthy(&(xal_eff_has_concrete_cap_p(head(targs)))) {
             None
         } else {
             xal_eff_args_pure_p(tail(targs), tail(all_params))
@@ -2867,8 +2916,8 @@ pub fn xal_type_expr_p_with_eff(expr: Val, tmap: Val, epset: Val, allow_bang: Va
     } else if symbolp(expr) {
         if (al_eq(expr, true) || al_eq(expr, sym("_"))) {
             in_arg.is_none()
-        } else if al_truthy(xal_sym_bang_p(expr)) {
-            (if al_truthy(allow_bang) { xal_known_type_sym_p(expr) } else { None })
+        } else if al_truthy(&(xal_sym_bang_p(expr))) {
+            (if al_truthy(&(allow_bang)) { xal_known_type_sym_p(expr) } else { None })
         } else {
             al_or(
                 xal_known_type_sym_p(expr),
@@ -2880,22 +2929,22 @@ pub fn xal_type_expr_p_with_eff(expr: Val, tmap: Val, epset: Val, allow_bang: Va
             )
         }
     } else if (pairp(expr) &&
-        al_truthy(xal_proper_list_p(expr)) &&
+        al_truthy(&(xal_proper_list_p(expr))) &&
         symbolp(head(expr)) &&
         (!head(expr).is_none()) &&
-        (!(al_truthy(xaln_tag_p(expr, true))))) {
+        (!(al_truthy(&(xaln_tag_p(expr, true)))))) {
         let hd = head(expr);
         let args = tail(expr);
         let has_bang = xal_sym_bang_p(hd);
         let s = xal_unbang_type_str(hd);
         let n = xal_proper_list_len(args);
-        if al_truthy(has_bang) {
-            if al_truthy(allow_bang) {
-                (if (s == "vec") { (if (n == 1) { xal_type_expr_p_with_eff(head(args), tmap, epset, None, true) } else { (if (n == 2) { if al_truthy(xal_type_expr_p_with_eff(head(args), tmap, epset, None, true)) {
+        if al_truthy(&(has_bang)) {
+            if al_truthy(&(allow_bang)) {
+                (if (s == "vec") { (if (n == 1) { xal_type_expr_p_with_eff(head(args), tmap, epset, None, true) } else { (if (n == 2) { if al_truthy(&(xal_type_expr_p_with_eff(head(args), tmap, epset, None, true))) {
                     xal_vec_len_lit_p(head(tail(args)))
                 } else {
                     None
-                } } else { None }) }) } else { (if al_truthy(xal_packed_vec_base_p(s)) { (if (n == 1) { xal_vec_len_lit_p(head(args)) } else { None }) } else { (if (s == "map") { (if (n == 2) { xal_type_expr_list_eff_p(args, tmap, epset, None) } else { None }) } else { None }) }) })
+                } } else { None }) }) } else { (if al_truthy(&(xal_packed_vec_base_p(s))) { (if (n == 1) { xal_vec_len_lit_p(head(args)) } else { None }) } else { (if (s == "map") { (if (n == 2) { xal_type_expr_list_eff_p(args, tmap, epset, None) } else { None }) } else { None }) }) })
             } else {
                 None
             }
@@ -2903,7 +2952,7 @@ pub fn xal_type_expr_p_with_eff(expr: Val, tmap: Val, epset: Val, allow_bang: Va
             if (n == 1) {
                 xal_type_expr_p_with_eff(head(args), tmap, epset, None, true)
             } else if (n == 2) {
-                if al_truthy(xal_type_expr_p_with_eff(head(args), tmap, epset, None, true)) {
+                if al_truthy(&(xal_type_expr_p_with_eff(head(args), tmap, epset, None, true))) {
                     xal_vec_len_lit_p(head(tail(args)))
                 } else {
                     None
@@ -2911,7 +2960,7 @@ pub fn xal_type_expr_p_with_eff(expr: Val, tmap: Val, epset: Val, allow_bang: Va
             } else {
                 None
             }
-        } else if al_truthy(xal_packed_vec_base_p(s)) {
+        } else if al_truthy(&(xal_packed_vec_base_p(s))) {
             (if (n == 1) { xal_vec_len_lit_p(head(args)) } else { None })
         } else if ((s == "list") || (s == "pvec") || (s == "?") || (s == "future") || (s == "pid")) {
             (if (n == 1) { xal_type_expr_p_with_eff(head(args), tmap, epset, None, true) } else { None })
@@ -2932,7 +2981,7 @@ pub fn xal_type_expr_p_with_eff(expr: Val, tmap: Val, epset: Val, allow_bang: Va
                 if symbolp(head(args)) {
                     if (!head(args).is_none()) {
                         if (!(al_eq(head(args), true))) {
-                            if (!al_truthy(xal_known_type_sym_p(head(args)))) {
+                            if (!al_truthy(&(xal_known_type_sym_p(head(args))))) {
                                 if (!tmap.is_none()) {
                                     if tmap.contains_key(head(args)) {
                                         xal_tmap_entry_is_zero_p(tmap.get(head(args)))
@@ -2959,9 +3008,9 @@ pub fn xal_type_expr_p_with_eff(expr: Val, tmap: Val, epset: Val, allow_bang: Va
             }
         } else if ((s == "fn") || (s == "function")) {
             if ((n == 2) || (n == 3)) {
-                if al_truthy(xal_proper_list_p(head(args))) {
-                    if al_truthy(xal_type_expr_list_eff_p(head(args), tmap, epset, None)) {
-                        if al_truthy(xal_type_expr_p_with_eff(head(tail(args)), tmap, epset, None, true)) {
+                if al_truthy(&(xal_proper_list_p(head(args)))) {
+                    if al_truthy(&(xal_type_expr_list_eff_p(head(args), tmap, epset, None))) {
+                        if al_truthy(&(xal_type_expr_p_with_eff(head(tail(args)), tmap, epset, None, true))) {
                             (if (n == 2) { true } else { xal_fn_eff_spec_valid_p(nth(2, args), epset) })
                         } else {
                             None
@@ -2994,14 +3043,14 @@ pub fn xal_type_expr_p_with_eff(expr: Val, tmap: Val, epset: Val, allow_bang: Va
 
 /// Validates that a `&rest` parameter's expanded type annotation is `list` or `(list T)` with a valid non-unique element type.
 pub fn xal_rest_list_type_p(ty: Val, tmap: Val, epset: Val) -> Val {
-    if (symbolp(ty) && (!ty.is_none()) && (!(al_eq(ty, true))) && (!al_truthy(xal_sym_bang_p(ty)))) {
+    if (symbolp(ty) && (!ty.is_none()) && (!(al_eq(ty, true))) && (!al_truthy(&(xal_sym_bang_p(ty))))) {
         (string_downcase(ty.to_string()) == "list")
     } else if (pairp(ty) &&
-        al_truthy(xal_proper_list_p(ty)) &&
+        al_truthy(&(xal_proper_list_p(ty))) &&
         (xal_proper_list_len(ty) == 2) &&
         symbolp(head(ty)) &&
         (!head(ty).is_none()) &&
-        (!al_truthy(xal_sym_bang_p(head(ty)))) &&
+        (!al_truthy(&(xal_sym_bang_p(head(ty))))) &&
         (string_downcase(head(ty).to_string()) == "list")) {
         xal_type_expr_p_with_eff(head(tail(ty)), tmap, epset, None, true)
     } else {
@@ -3165,7 +3214,7 @@ pub fn xal_split_ret_refinement_in(rawret: Val, tmap: Val, epset: Val, res_is_tp
     if (pairp(rawret) && (xal_proper_list_len(rawret) == 2)) {
         let t0 = head(rawret);
         let p0 = nth(1, rawret);
-        let mres = (if (!al_truthy(res_is_tp)) { xal_ret_mentions_result_p(p0) } else { None });
+        let mres = (if (!al_truthy(&(res_is_tp))) { xal_ret_mentions_result_p(p0) } else { None });
         if (!pairp(p0)) {
             cons(rawret, None)
         } else if (!symbolp(t0)) {
@@ -3184,15 +3233,15 @@ pub fn xal_split_ret_refinement_in(rawret: Val, tmap: Val, epset: Val, res_is_tp
                 cons(rawret, None)
             } else if (nt > 0) {
                 if ((nt == 1) &&
-                    (!al_truthy(mres)) &&
+                    (!al_truthy(&(mres))) &&
                     pairp(ent) &&
-                    al_truthy(if al_eq(head(ent), sym("eff")) {
+                    al_truthy(&(if al_eq(head(ent), sym("eff")) {
                         xal_fn_eff_spec_valid_p(p0, epset)
                     } else {
                         xal_type_expr_p_with_eff(p0, tmap, epset, None, true)
-                    })) {
+                    }))) {
                     cons(rawret, None)
-                } else if al_truthy(mres) {
+                } else if al_truthy(&(mres)) {
                     cons(t0, p0)
                 } else {
                     cons(rawret, None)
@@ -3203,12 +3252,12 @@ pub fn xal_split_ret_refinement_in(rawret: Val, tmap: Val, epset: Val, res_is_tp
                 (ts == "!vec") ||
                 (ts == "future") ||
                 (ts == "pid")) {
-                if ((!al_truthy(mres)) &&
+                if ((!al_truthy(&(mres))) &&
                     symbolp(head(p0)) &&
                     (string_downcase(head(p0).to_string()) == "or") &&
-                    al_truthy(xal_type_expr_p_with_eff(p0, tmap, epset, None, true))) {
+                    al_truthy(&(xal_type_expr_p_with_eff(p0, tmap, epset, None, true)))) {
                     cons(rawret, None)
-                } else if (al_truthy(mres) || al_truthy(xal_ret_pred_head_p(p0))) {
+                } else if (al_truthy(&(mres)) || al_truthy(&(xal_ret_pred_head_p(p0)))) {
                     cons(t0, p0)
                 } else {
                     cons(rawret, None)
@@ -3276,6 +3325,22 @@ pub fn xal_reserved_type_name_p(sym_2: Val) -> Val {
     }
 }
 
+/// Reserved names a DECLARATION may not take. The Wave-T11 numeric names `num` and `number` are not among
+/// them: an explicit user `(struct Num ...)`, `(data Num ...)`, `(type Num i64)` or `(trait (Num a) ...)`
+/// shadows the builtin cleanly, exactly as the compiler, `alien-eval`, `alien-verify` and
+/// `lib/exp/semver.aln` expect. Generic type PARAMETER positions keep using `xal-reserved-type-name-p`
+/// and so keep rejecting both names outright.
+pub fn xal_decl_reserved_type_name_p(sym_2: Val) -> Val {
+    if al_truthy(&(xal_reserved_type_name_p(sym_2))) {
+        {
+            let s = xal_unbang_type_str(sym_2);
+            (!((s == "num") || (s == "number")))
+        }
+    } else {
+        None
+    }
+}
+
 /// Validates a generic type parameter symbol, rejecting constants, wildcards, capabilities, slashes, and builtin types.
 pub fn xal_tparam_sym_valid_p(tp: Val) -> Val {
     if symbolp(tp) {
@@ -3288,7 +3353,7 @@ pub fn xal_tparam_sym_valid_p(tp: Val) -> Val {
                             (s.len() > 0) &&
                             (
                                 (!(al_at(s, 0) == 33)) &&
-                                ((xal_last_slash_loop(s, 0, -1) < 0) && (!al_truthy(xal_reserved_type_name_p(tp))))
+                                ((xal_last_slash_loop(s, 0, -1) < 0) && (!al_truthy(&(xal_reserved_type_name_p(tp)))))
                             )
                         )
                     }
@@ -3314,7 +3379,7 @@ pub fn xal_parse_tparams_checked(tps: Val, nstr: Val, seen: Val, acc: Val) -> Va
         cons(None, concat("Type error: malformed type parameter list in ", nstr))
     } else {
         let tp = head(tps);
-        if (!al_truthy(xal_tparam_sym_valid_p(tp))) {
+        if (!al_truthy(&(xal_tparam_sym_valid_p(tp)))) {
             cons(None, concat("Type error: invalid type parameter ", tp.to_string(), " in ", nstr))
         } else {
             let low = string_downcase(tp.to_string());
@@ -3335,14 +3400,14 @@ pub fn xal_parse_defun_tparams_checked(tps: Val, nstr: Val, seen_tp: Val, seen_e
         cons(None, concat("Type error: malformed type parameter list in ", nstr))
     } else {
         let tp = head(tps);
-        if al_truthy(xal_tparam_sym_valid_p(tp)) {
+        if al_truthy(&(xal_tparam_sym_valid_p(tp))) {
             let low = string_downcase(tp.to_string());
             if seen_tp.contains_key(low) {
                 cons(None, concat("Type error: duplicate type parameter ", low, " in ", nstr))
             } else {
                 xal_parse_defun_tparams_checked(tail(tps), nstr, map_put(seen_tp, low, true), seen_ep, cons(tp, tacc), eacc)
             }
-        } else if al_truthy(xal_eff_var_sym_p(tp)) {
+        } else if al_truthy(&(xal_eff_var_sym_p(tp))) {
             let low = string_downcase(tp.to_string());
             if seen_ep.contains_key(low) {
                 cons(None, concat("Type error: duplicate effect parameter ", low, " in ", nstr))
@@ -3360,7 +3425,7 @@ pub fn xal_parse_defun_header_checked(hdr: Val) -> Val {
     if (symbolp(hdr) && (!hdr.is_none()) && (!(al_eq(hdr, true)))) {
         cons(true, vec![hdr, None, None])
     } else if pairp(hdr) {
-        if (!al_truthy(xal_proper_list_p(hdr))) {
+        if (!al_truthy(&(xal_proper_list_p(hdr)))) {
             cons(None, concat("Type error: malformed function header ", format_sexp(hdr)))
         } else {
             let fn_ = head(hdr);
@@ -3384,13 +3449,13 @@ pub fn xal_parse_defun_header_checked(hdr: Val) -> Val {
 pub fn xal_parse_type_alias_header_checked(hdr: Val) -> Val {
     if (symbolp(hdr) && (!hdr.is_none()) && (!(al_eq(hdr, true))) && (!(al_eq(hdr, sym("_"))))) {
         let s = string_downcase(hdr.to_string());
-        if ((s.len() == 0) || (al_at(s, 0) == 33) || al_truthy(xal_reserved_type_name_p(hdr))) {
+        if ((s.len() == 0) || (al_at(s, 0) == 33) || al_truthy(&(xal_decl_reserved_type_name_p(hdr)))) {
             cons(None, concat("Type error: invalid type alias name ", hdr.to_string()))
         } else {
             cons(true, vec![hdr, None, None, None])
         }
     } else if pairp(hdr) {
-        if (!al_truthy(xal_proper_list_p(hdr))) {
+        if (!al_truthy(&(xal_proper_list_p(hdr)))) {
             cons(None, concat("Type error: malformed type alias header ", format_sexp(hdr)))
         } else {
             let nm = head(hdr);
@@ -3398,14 +3463,14 @@ pub fn xal_parse_type_alias_header_checked(hdr: Val) -> Val {
                 nm.is_none() ||
                 al_eq(nm, true) ||
                 al_eq(nm, sym("_")) ||
-                al_truthy({
+                al_truthy(&({
                     let s = string_downcase(nm.to_string());
                     if (s.len() == 0) {
                         true
                     } else {
-                        (if (al_at(s, 0) == 33) { true } else { xal_reserved_type_name_p(nm) })
+                        (if (al_at(s, 0) == 33) { true } else { xal_decl_reserved_type_name_p(nm) })
                     }
-                })) {
+                }))) {
                 cons(None, concat("Type error: invalid type alias name ", format_sexp(nm)))
             } else if tail(hdr).is_none() {
                 cons(
@@ -3424,10 +3489,10 @@ pub fn xal_parse_type_alias_header_checked(hdr: Val) -> Val {
 /// Returns nil or (vec nm params body ptypes ret-ty has-t reqs ens decs cap-mode cap-err cap-spec tparams eparams has-rest rest-name rest-ty)
 pub fn xal_parse_defun_form_with(f: Val, tmap: Val) -> Val {
     if (pairp(f) &&
-        (al_truthy(xaln_tag_p(f, sym("defun"))) ||
-            al_truthy(xaln_tag_p(f, sym("defun-local"))) ||
-            al_truthy(xaln_tag_p(f, sym("def"))) ||
-            al_truthy(xaln_tag_p(f, sym("def-")))) &&
+        (al_truthy(&(xaln_tag_p(f, sym("defun")))) ||
+            al_truthy(&(xaln_tag_p(f, sym("defun-local")))) ||
+            al_truthy(&(xaln_tag_p(f, sym("def")))) ||
+            al_truthy(&(xaln_tag_p(f, sym("def-"))))) &&
         (xal_proper_list_len(f) >= 4)) {
         xal_let_ok_nil(hdr(xal_parse_defun_header_checked(head(tail(f))))(info(xal_parse_param_list_with(nth(2, f), true))), {
             let fnm = al_at(hdr, 0);
@@ -3447,22 +3512,22 @@ pub fn xal_parse_defun_form_with(f: Val, tmap: Val) -> Val {
             let rest_name = al_at(info, 5);
             let rest_ty = al_at(info, 6);
             let after = tail(tail(tail(f)));
-            if (pairp(after) && al_truthy(xal_arrow_sym_p(head(after)))) {
+            if (pairp(after) && al_truthy(&(xal_arrow_sym_p(head(after))))) {
                 if (xal_proper_list_len(after) >= 3) {
                     let rr = xal_split_ret_refinement_in(head(tail(after)), tmap2, epset, xal_tparams_has_name_p(tparams, "result"));
                     let ret_ty = head(rr);
                     let ret_pred = tail(rr);
                     let rest1 = tail(tail(after));
                     let hascap = (if pairp(rest1) { xal_cap_form_p(head(rest1)) } else { None });
-                    if (al_truthy(hascap) && tail(rest1).is_none()) {
+                    if (al_truthy(&(hascap)) && tail(rest1).is_none()) {
                         None
                     } else {
-                        let cvec = if al_truthy(hascap) {
+                        let cvec = if al_truthy(&(hascap)) {
                             xal_parse_fn_cap_spec_with(head(rest1), epset)
                         } else {
                             vec![sym("pure"), None, ""]
                         };
-                        let bforms = (if al_truthy(hascap) { tail(rest1) } else { rest1 });
+                        let bforms = (if al_truthy(&(hascap)) { tail(rest1) } else { rest1 });
                         let cinfo = xal_split_contracts_loop(bforms, None, None, None);
                         let reqs = xal_append_fast(preqs, al_at(cinfo, 0));
                         let ens = (if ret_pred.is_none() { al_at(cinfo, 1) } else { cons(ret_pred, al_at(cinfo, 1)) });
@@ -3491,15 +3556,15 @@ pub fn xal_parse_defun_form_with(f: Val, tmap: Val) -> Val {
                 }
             } else {
                 let hascap = (if pairp(after) { xal_cap_form_p(head(after)) } else { None });
-                if (al_truthy(hascap) && tail(after).is_none()) {
+                if (al_truthy(&(hascap)) && tail(after).is_none()) {
                     None
                 } else {
-                    let cvec = if al_truthy(hascap) {
+                    let cvec = if al_truthy(&(hascap)) {
                         xal_parse_fn_cap_spec_with(head(after), epset)
                     } else {
                         vec![sym("pure"), None, ""]
                     };
-                    let bforms = (if al_truthy(hascap) { tail(after) } else { after });
+                    let bforms = (if al_truthy(&(hascap)) { tail(after) } else { after });
                     let cinfo = xal_split_contracts_loop(bforms, None, None, None);
                     let reqs = xal_append_fast(preqs, al_at(cinfo, 0));
                     vec![
@@ -3540,7 +3605,7 @@ pub fn xal_check_tparams_loop(tps: Val, seen: Val) -> Val {
         true
     } else {
         let tp = head(tps);
-        if al_truthy(xal_tparam_sym_valid_p(tp)) {
+        if al_truthy(&(xal_tparam_sym_valid_p(tp))) {
             let low = string_downcase(tp.to_string());
             if (!seen.contains_key(low)) {
                 xal_check_tparams_loop(tail(tps), map_put(seen, low, true))
@@ -3561,7 +3626,10 @@ pub fn xal_type_decl_name_valid_p(nm: Val) -> Val {
                 if (!(al_eq(nm, sym("_")))) {
                     {
                         let s = string_downcase(nm.to_string());
-                        ((s.len() > 0) && ((!(al_at(s, 0) == 33)) && (!al_truthy(xal_reserved_type_name_p(nm)))))
+                        (
+                            (s.len() > 0) &&
+                            ((!(al_at(s, 0) == 33)) && (!al_truthy(&(xal_decl_reserved_type_name_p(nm)))))
+                        )
                     }
                 } else {
                     None
@@ -3579,14 +3647,14 @@ pub fn xal_type_decl_name_valid_p(nm: Val) -> Val {
 
 /// Parses a struct or data header (`Name` or `(Name T1 !e ...)`) into `(vec name all-params tparams eparams)` or nil.
 pub fn xal_parse_type_header(hdr: Val) -> Val {
-    if al_truthy(xal_type_decl_name_valid_p(hdr)) {
+    if al_truthy(&(xal_type_decl_name_valid_p(hdr))) {
         vec![hdr, None, None, None]
     } else if (pairp(hdr) &&
-        al_truthy(xal_proper_list_p(hdr)) &&
+        al_truthy(&(xal_proper_list_p(hdr))) &&
         (xal_proper_list_len(hdr) >= 2) &&
-        al_truthy(xal_type_decl_name_valid_p(head(hdr)))) {
+        al_truthy(&(xal_type_decl_name_valid_p(head(hdr))))) {
         let te = xal_parse_defun_tparams_checked(tail(hdr), head(hdr).to_string(), HashMap::new(), HashMap::new(), None, None);
-        if al_truthy(head(te)) {
+        if al_truthy(&(head(te))) {
             vec![head(hdr), tail(hdr), head(tail(te)), tail(tail(te))]
         } else {
             None
@@ -3603,9 +3671,9 @@ pub fn xal_collect_type_names_loop(forms: Vec<Val>, tmap: XalSymAnyUMap) -> XalS
     } else {
         let f = head(forms);
         if (pairp(f) &&
-            (al_truthy(xaln_tag_p(f, sym("defstruct"))) ||
-                al_truthy(xaln_tag_p(f, sym("struct"))) ||
-                al_truthy(xaln_tag_p(f, sym("data")))) &&
+            (al_truthy(&(xaln_tag_p(f, sym("defstruct")))) ||
+                al_truthy(&(xaln_tag_p(f, sym("struct")))) ||
+                al_truthy(&(xaln_tag_p(f, sym("data"))))) &&
             (xal_proper_list_len(f) >= 2)) {
             let hdr = xal_parse_type_header(head(tail(f)));
             if (!hdr.is_none()) {
@@ -3630,9 +3698,9 @@ pub fn xal_defstruct_raw_fields_with(r2: Val, tmap: Val, tparams: Val) -> Val {
         } else if (symbolp(head(f0)) &&
             pairp(tail(f0)) &&
             tail(tail(f0)).is_none() &&
-            (al_truthy(xal_known_type_sym_p(head(tail(f0)))) ||
-                al_truthy(xal_sym_bang_p(head(tail(f0)))) ||
-                al_truthy(xal_reserved_type_name_p(head(tail(f0)))) ||
+            (al_truthy(&(xal_known_type_sym_p(head(tail(f0))))) ||
+                al_truthy(&(xal_sym_bang_p(head(tail(f0))))) ||
+                al_truthy(&(xal_reserved_type_name_p(head(tail(f0))))) ||
                 pairp(head(tail(f0))) ||
                 (symbolp(head(tail(f0))) && (xal_last_slash_loop(head(tail(f0)).to_string(), 0, -1) >= 0)) ||
                 ((!tparams.is_none()) && (!(member(head(tail(f0)), tparams)).is_none())) ||
@@ -3649,7 +3717,7 @@ pub fn xal_defstruct_raw_fields_with(r2: Val, tmap: Val, tparams: Val) -> Val {
 /// Returns nil or (vec sname fields ftypes has-t tparams eparams all-params)
 pub fn xal_parse_defstruct_form_with(f: Val, tmap: Val) -> Val {
     if (pairp(f) &&
-        (al_truthy(xaln_tag_p(f, sym("defstruct"))) || al_truthy(xaln_tag_p(f, sym("struct")))) &&
+        (al_truthy(&(xaln_tag_p(f, sym("defstruct")))) || al_truthy(&(xaln_tag_p(f, sym("struct"))))) &&
         (xal_proper_list_len(f) >= 2)) {
         let hdr = xal_parse_type_header(head(tail(f)));
         if hdr.is_none() {
@@ -3684,7 +3752,7 @@ pub fn xal_parse_defstruct_form(f: Val) -> Val {
 pub fn xal_parse_data_variant(v: Val) -> Val {
     if (symbolp(v) && (!(al_eq(v, true)))) {
         vec![v, None, None]
-    } else if (pairp(v) && al_truthy(xal_proper_list_p(v)) && symbolp(head(v))) {
+    } else if (pairp(v) && al_truthy(&(xal_proper_list_p(v))) && symbolp(head(v))) {
         let pres = xal_parse_param_list(tail(v));
         if (head(pres).is_none() || (!(al_at(tail(pres), 3)).is_none())) {
             None
@@ -3713,7 +3781,7 @@ pub fn xal_parse_data_variants_loop(vs: Val, acc: Val) -> Val {
 
 /// Returns nil or (vec tname variants tparams eparams all-params) where each variant is (vec vname fields ftypes)
 pub fn xal_parse_data_form(f: Val) -> Val {
-    if (pairp(f) && al_truthy(xaln_tag_p(f, sym("data"))) && (xal_proper_list_len(f) >= 2)) {
+    if (pairp(f) && al_truthy(&(xaln_tag_p(f, sym("data")))) && (xal_proper_list_len(f) >= 2)) {
         let hdr = xal_parse_type_header(head(tail(f)));
         if hdr.is_none() {
             None
@@ -3823,7 +3891,7 @@ pub fn xal_collect_allowed_ops_loop(forms: Val, tmap: Val, allowed: Val, effects
         } else if (!darec.is_none()) {
             xal_collect_allowed_ops_loop(tail(forms), tmap, xal_allow_data_variants(al_at(darec, 1), allowed), effects, cons(vec![sym("data"), f, darec], parsed))
         } else if (pairp(f) &&
-            al_truthy(xaln_tag_p(f, sym("extern-c"))) &&
+            al_truthy(&(xaln_tag_p(f, sym("extern-c")))) &&
             pairp(tail(f)) &&
             symbolp(head(tail(f)))) {
             xal_collect_allowed_ops_loop(tail(forms), tmap, allowed, map_put(effects, head(tail(f)), "!ffi"), cons(vec![sym("other"), f, None], parsed))
@@ -3862,7 +3930,7 @@ pub fn xal_check_opt_types_valid_eff_p(tys: Val, tmap: Val, epset: Val, allow_ba
     if tys.is_none() {
         true
     } else if (head(tys).is_none() ||
-        al_truthy(xal_type_expr_p_with_eff(head(tys), tmap, epset, allow_bang, in_arg))) {
+        al_truthy(&(xal_type_expr_p_with_eff(head(tys), tmap, epset, allow_bang, in_arg)))) {
         xal_check_opt_types_valid_eff_p(tail(tys), tmap, epset, allow_bang, in_arg)
     } else {
         None
@@ -3883,7 +3951,7 @@ pub fn xal_check_opt_types_valid_p(tys: Val, tmap: Val) -> Val {
 pub fn xal_check_variants_types_valid_eff_p(vs: Val, tmap: Val, epset: Val) -> Val {
     if vs.is_none() {
         true
-    } else if al_truthy(xal_check_opt_types_valid_eff_p(al_at(head(vs), 2), tmap, epset, None, None)) {
+    } else if al_truthy(&(xal_check_opt_types_valid_eff_p(al_at(head(vs), 2), tmap, epset, None, None))) {
         xal_check_variants_types_valid_eff_p(tail(vs), tmap, epset)
     } else {
         None
@@ -3918,7 +3986,7 @@ pub fn xal_ta_id_subst(tps: Val, acc: Val) -> Val {
         acc
     } else {
         let p = head(tps);
-        if al_truthy(xal_eff_var_sym_p(p)) {
+        if al_truthy(&(xal_eff_var_sym_p(p))) {
             xal_ta_id_subst(tail(tps), map_put(acc, string_downcase(p.to_string()), p))
         } else {
             xal_ta_id_subst(tail(tps), map_put(acc, p, p))
@@ -3932,7 +4000,7 @@ pub fn xal_ta_bind_subst(tps: Val, args: Val, acc: Val) -> Val {
         acc
     } else {
         let p = head(tps);
-        if al_truthy(xal_eff_var_sym_p(p)) {
+        if al_truthy(&(xal_eff_var_sym_p(p))) {
             xal_ta_bind_subst(tail(tps), tail(args), map_put(acc, string_downcase(p.to_string()), head(args)))
         } else {
             xal_ta_bind_subst(tail(tps), tail(args), map_put(acc, p, head(args)))
@@ -3953,7 +4021,7 @@ fn xal_ta_subst_eff_list(xs: Val, subst: Val, acc: Val) -> Val {
         let sv = xal_ta_subst_eff(head(xs), subst);
         if (sv.is_none() || (symbolp(sv) && (string_downcase(sv.to_string()) == "!pure"))) {
             xal_ta_subst_eff_list(tail(xs), subst, acc)
-        } else if (pairp(sv) && al_truthy(xal_proper_list_p(sv))) {
+        } else if (pairp(sv) && al_truthy(&(xal_proper_list_p(sv)))) {
             xal_ta_subst_eff_list(tail(xs), subst, xal_rev_append(reverse(sv), acc))
         } else {
             xal_ta_subst_eff_list(tail(xs), subst, cons(sv, acc))
@@ -3973,7 +4041,7 @@ fn xal_ta_subst_eff(eff: Val, subst: Val) -> Val {
         } else {
             eff
         }
-    } else if (pairp(eff) && al_truthy(xal_proper_list_p(eff))) {
+    } else if (pairp(eff) && al_truthy(&(xal_proper_list_p(eff)))) {
         xal_ta_subst_eff_list(eff, subst, None)
     } else {
         eff
@@ -4004,7 +4072,7 @@ fn xal_ta_expand_app_args_budget(args: Val, kinds: Val, taenv: Val, subst: Val, 
         cons(true, cons(reverse(acc), budget))
     } else if al_eq(head(kinds), sym("eff")) {
         let raw = head(args);
-        if (!al_truthy(xal_fn_eff_spec_shape_p(raw))) {
+        if (!al_truthy(&(xal_fn_eff_spec_shape_p(raw)))) {
             cons(None, concat("Type error: invalid effect argument ", format_sexp(raw)))
         } else {
             let se = xal_ta_subst_eff(raw, subst);
@@ -4032,7 +4100,7 @@ pub fn xal_ta_expand_type_list_budget(xs: Val, amap: Val, subst: Val, active: Va
 /// Wraps a type in `(? ...)` while collapsing idempotent `(? (? T))` to `(? T)`.
 pub fn xal_ta_make_opt(inner: Val) -> Val {
     if (pairp(inner) &&
-        al_truthy(xal_proper_list_p(inner)) &&
+        al_truthy(&(xal_proper_list_p(inner))) &&
         symbolp(head(inner)) &&
         (string_downcase(head(inner).to_string()) == "?") &&
         (xal_proper_list_len(tail(inner)) == 1)) {
@@ -4045,8 +4113,12 @@ pub fn xal_ta_make_opt(inner: Val) -> Val {
 /// Canonicalizes built-in primitive type synonym symbols (int/fixnum -> i64, string -> str, etc.) for union deduplication.
 pub fn xal_canon_prim_sym(s: Val) -> Val {
     let low = string_downcase(s.to_string());
-    if ((low == "i64") || (low == "int") || (low == "fixnum")) {
+    if ((low == "i64") || (low == "fixnum")) {
         sym("i64")
+    } else if ((low == "int") || (low == "integer")) {
+        sym("int")
+    } else if ((low == "num") || (low == "number")) {
+        sym("num")
     } else if ((low == "f64") || (low == "float")) {
         sym("f64")
     } else if ((low == "bool") || (low == "boolean")) {
@@ -4107,7 +4179,7 @@ pub fn xal_canon_prim_type_expr(ty: Val) -> Val {
         ty
     } else if symbolp(ty) {
         xal_canon_prim_sym(ty)
-    } else if (pairp(ty) && al_truthy(xal_proper_list_p(ty)) && symbolp(head(ty)) && (!head(ty).is_none())) {
+    } else if (pairp(ty) && al_truthy(&(xal_proper_list_p(ty))) && symbolp(head(ty)) && (!head(ty).is_none())) {
         let hd = head(ty);
         let hs = string_downcase(hd.to_string());
         let n = xal_proper_list_len(ty);
@@ -4115,7 +4187,7 @@ pub fn xal_canon_prim_type_expr(ty: Val) -> Val {
             ty
         } else if (((hs == "fn") || (hs == "function")) &&
             ((n == 3) || (n == 4)) &&
-            al_truthy(xal_proper_list_p(head(tail(ty))))) {
+            al_truthy(&(xal_proper_list_p(head(tail(ty)))))) {
             let ps = xal_canon_prim_type_list(head(tail(ty)), None);
             let rt = xal_canon_prim_type_expr(nth(2, ty));
             if (n == 4) {
@@ -4167,36 +4239,36 @@ pub fn xal_ta_flatten_or(xs: Val, non_nil_rev: Val, has_nil: Val) -> Val {
             xal_ta_flatten_or(tail(xs), non_nil_rev, true)
         } else if (al_eq(m, true) || al_eq(m, sym("_"))) {
             cons(None, concat("Type error: invalid member ", m.to_string(), " in union type or"))
-        } else if al_truthy(xal_type_is_unique_p(m)) {
+        } else if al_truthy(&(xal_type_is_unique_p(m))) {
             cons(
                 None,
                 concat("Type error: unique '!' type is not allowed inside (or ...) union: ", format_sexp(m))
             )
         } else if (pairp(m) &&
-            al_truthy(xal_proper_list_p(m)) &&
+            al_truthy(&(xal_proper_list_p(m))) &&
             symbolp(head(m)) &&
             (!head(m).is_none()) &&
-            (!al_truthy(xal_sym_bang_p(head(m)))) &&
+            (!al_truthy(&(xal_sym_bang_p(head(m))))) &&
             (string_downcase(head(m).to_string()) == "values")) {
             cons(None, "Type error: (values ...) is not allowed inside (or ...) union")
         } else if (pairp(m) &&
-            al_truthy(xal_proper_list_p(m)) &&
+            al_truthy(&(xal_proper_list_p(m))) &&
             symbolp(head(m)) &&
             (!head(m).is_none()) &&
-            (!al_truthy(xal_sym_bang_p(head(m)))) &&
+            (!al_truthy(&(xal_sym_bang_p(head(m))))) &&
             (string_downcase(head(m).to_string()) == "or")) {
             xal_ta_flatten_or(xal_append_fast(tail(m), tail(xs)), non_nil_rev, has_nil)
         } else if (pairp(m) &&
-            al_truthy(xal_proper_list_p(m)) &&
+            al_truthy(&(xal_proper_list_p(m))) &&
             (xal_proper_list_len(m) == 2) &&
             symbolp(head(m)) &&
             (!head(m).is_none()) &&
-            (!al_truthy(xal_sym_bang_p(head(m)))) &&
+            (!al_truthy(&(xal_sym_bang_p(head(m))))) &&
             (string_downcase(head(m).to_string()) == "?")) {
             xal_ta_flatten_or(cons(head(tail(m)), tail(xs)), non_nil_rev, true)
         } else {
             let cm = xal_canon_prim_type_expr(m);
-            if al_truthy(xal_type_member_p(cm, non_nil_rev)) {
+            if al_truthy(&(xal_type_member_p(cm, non_nil_rev))) {
                 xal_ta_flatten_or(tail(xs), non_nil_rev, has_nil)
             } else {
                 xal_ta_flatten_or(tail(xs), cons(cm, non_nil_rev), has_nil)
@@ -4243,10 +4315,10 @@ pub fn xal_ta_expand_type_budget(ty: Val, taenv: Val, subst: Val, active: Val, d
             cons(true, cons(ty, b1))
         }
     } else if (pairp(ty) &&
-        al_truthy(xal_proper_list_p(ty)) &&
+        al_truthy(&(xal_proper_list_p(ty))) &&
         symbolp(head(ty)) &&
         (!head(ty).is_none()) &&
-        (!(al_truthy(xaln_tag_p(ty, true))))) {
+        (!(al_truthy(&(xaln_tag_p(ty, true)))))) {
         let hd = head(ty);
         let args = tail(ty);
         let n = xal_proper_list_len(args);
@@ -4276,7 +4348,7 @@ pub fn xal_ta_expand_type_budget(ty: Val, taenv: Val, subst: Val, active: Val, d
                     let mems = tail(flat);
                     if mems.is_none() {
                         cons(None, "Type error: union type or cannot contain only nil")
-                    } else if al_truthy(has_nil) {
+                    } else if al_truthy(&(has_nil)) {
                         if tail(mems).is_none() {
                             cons(true, cons(xal_ta_make_opt(head(mems)), tail(eargs)))
                         } else {
@@ -4308,7 +4380,7 @@ pub fn xal_ta_expand_type_budget(ty: Val, taenv: Val, subst: Val, active: Val, d
                 xal_let_ok((er(xal_ta_expand_type_budget(head(args), taenv, subst, active, depth, b1)))(), cons(true, cons(vec![hd, head(er)], tail(er))))
             }
         } else if ((s == "fn") || (s == "function")) {
-            if (((n == 2) || (n == 3)) && al_truthy(xal_proper_list_p(head(args)))) {
+            if (((n == 2) || (n == 3)) && al_truthy(&(xal_proper_list_p(head(args))))) {
                 xal_let_ok((ep(xal_ta_expand_type_list_budget(head(args), taenv, subst, active, depth, b1, None)))(er(xal_ta_expand_type_budget(head(tail(args)), taenv, subst, active, depth, tail(ep)))), if (n == 2) {
                     cons(true, cons(vec![hd, head(ep), head(er)], tail(er)))
                 } else {
@@ -4374,12 +4446,12 @@ pub fn xal_ta_expand_params(ps: Val, amap: Val, subst: Val, depth: Val, acc: Val
     } else {
         let p = head(ps);
         if (pairp(p) &&
-            al_truthy(xal_proper_list_p(p)) &&
+            al_truthy(&(xal_proper_list_p(p))) &&
             (xal_proper_list_len(p) == 2) &&
             symbolp(head(p))) {
             xal_let_ok((et(xal_ta_expand_type(head(tail(p)), amap, subst, HashMap::new(), depth)))(), xal_ta_expand_params(tail(ps), amap, subst, depth, cons(vec![head(p), et], acc)))
         } else if (pairp(p) &&
-            al_truthy(xal_proper_list_p(p)) &&
+            al_truthy(&(xal_proper_list_p(p))) &&
             (xal_proper_list_len(p) == 3) &&
             symbolp(head(p))) {
             xal_let_ok((et(xal_ta_expand_type(head(tail(p)), amap, subst, HashMap::new(), depth)))(ep(xal_ta_expand_expr(nth(2, p), amap, subst, depth))), xal_ta_expand_params(tail(ps), amap, subst, depth, cons(vec![head(p), et, ep], acc)))
@@ -4395,12 +4467,12 @@ pub fn xal_ta_expand_let_binds(bnds: Val, amap: Val, subst: Val, depth: Val, acc
         cons(true, reverse(acc))
     } else {
         let b = head(bnds);
-        if (pairp(b) && al_truthy(xal_proper_list_p(b)) && (xal_proper_list_len(b) == 2)) {
+        if (pairp(b) && al_truthy(&(xal_proper_list_p(b))) && (xal_proper_list_len(b) == 2)) {
             let lhs = head(b);
             let rhs = head(tail(b));
             xal_let_ok((elhs(
                 if (pairp(lhs) &&
-                        al_truthy(xal_proper_list_p(lhs)) &&
+                        al_truthy(&(xal_proper_list_p(lhs))) &&
                         (xal_proper_list_len(lhs) == 2) &&
                         symbolp(head(lhs))) {
                     xal_let_ok((et(xal_ta_expand_type(head(tail(lhs)), amap, subst, HashMap::new(), depth)))(), cons(true, vec![head(lhs), et]))
@@ -4421,7 +4493,7 @@ pub fn xal_ta_expand_mv_binders(bnds: Val, amap: Val, subst: Val, depth: Val, ac
     } else {
         let b = head(bnds);
         if (pairp(b) &&
-            al_truthy(xal_proper_list_p(b)) &&
+            al_truthy(&(xal_proper_list_p(b))) &&
             (xal_proper_list_len(b) == 2) &&
             symbolp(head(b))) {
             xal_let_ok((et(xal_ta_expand_type(head(tail(b)), amap, subst, HashMap::new(), depth)))(), xal_ta_expand_mv_binders(tail(bnds), amap, subst, depth, cons(vec![head(b), et], acc)))
@@ -4437,7 +4509,7 @@ pub fn xal_ta_expand_cond_cls(cls: Val, amap: Val, subst: Val, depth: Val, acc: 
         cons(true, reverse(acc))
     } else {
         let cl = head(cls);
-        if (pairp(cl) && al_truthy(xal_proper_list_p(cl))) {
+        if (pairp(cl) && al_truthy(&(xal_proper_list_p(cl)))) {
             xal_let_ok((ecl(xal_ta_expand_expr_list(cl, amap, subst, depth, None)))(), xal_ta_expand_cond_cls(tail(cls), amap, subst, depth, cons(ecl, acc)))
         } else {
             xal_ta_expand_cond_cls(tail(cls), amap, subst, depth, cons(cl, acc))
@@ -4451,7 +4523,7 @@ pub fn xal_ta_expand_case_cls(cls: Val, amap: Val, subst: Val, depth: Val, acc: 
         cons(true, reverse(acc))
     } else {
         let cl = head(cls);
-        if (pairp(cl) && al_truthy(xal_proper_list_p(cl)) && pairp(tail(cl))) {
+        if (pairp(cl) && al_truthy(&(xal_proper_list_p(cl))) && pairp(tail(cl))) {
             xal_let_ok((eb(xal_ta_expand_expr_list(tail(cl), amap, subst, depth, None)))(), xal_ta_expand_case_cls(tail(cls), amap, subst, depth, cons(cons(head(cl), eb), acc)))
         } else {
             xal_ta_expand_case_cls(tail(cls), amap, subst, depth, cons(cl, acc))
@@ -4473,8 +4545,14 @@ pub fn xal_ta_expand_match_cls(cls: Val, amap: Val, subst: Val, depth: Val, acc:
             let hasg = al_at(sr, 2);
             let guard = al_at(sr, 3);
             let body = al_at(sr, 4);
-            xal_let_ok((eg((if al_truthy(hasg) { xal_ta_expand_expr(guard, amap, subst, depth) } else { cons(true, None) })))(eb(xal_ta_expand_expr_list(body, amap, subst, depth, None))), {
-                let ncl = (if al_truthy(hasg) { cons(pat, cons(sym(":when"), cons(eg, eb))) } else { cons(pat, eb) });
+            xal_let_ok((eg(
+                if al_truthy(&(hasg)) {
+                    xal_ta_expand_expr(guard, amap, subst, depth)
+                } else {
+                    cons(true, None)
+                }
+            ))(eb(xal_ta_expand_expr_list(body, amap, subst, depth, None))), {
+                let ncl = (if al_truthy(&(hasg)) { cons(pat, cons(sym(":when"), cons(eg, eb))) } else { cons(pat, eb) });
                 xal_ta_expand_match_cls(tail(cls), amap, subst, depth, cons(ncl, acc))
             })
         }
@@ -4492,7 +4570,7 @@ pub fn xal_ta_expand_expr_list(xs: Val, amap: Val, subst: Val, depth: Val, acc: 
 
 /// Recursively expands type aliases inside typed `let`/`lambda` annotations within an expression without altering quoted datums.
 pub fn xal_ta_expand_expr(expr: Val, amap: Val, subst: Val, depth: Val) -> Val {
-    if ((!pairp(expr)) || (!al_truthy(xal_proper_list_p(expr)))) {
+    if ((!pairp(expr)) || (!al_truthy(&(xal_proper_list_p(expr))))) {
         cons(true, expr)
     } else if (!symbolp(head(expr))) {
         xal_ta_expand_expr_list(expr, amap, subst, depth, None)
@@ -4503,11 +4581,11 @@ pub fn xal_ta_expand_expr(expr: Val, amap: Val, subst: Val, depth: Val) -> Val {
             cons(true, expr)
         } else if ((al_eq(hd, sym("let")) || al_eq(hd, sym("let*")) || al_eq(hd, sym("par-let"))) &&
             pairp(args) &&
-            al_truthy(xal_proper_list_p(head(args)))) {
+            al_truthy(&(xal_proper_list_p(head(args))))) {
             xal_let_ok((eb(xal_ta_expand_let_binds(head(args), amap, subst, depth, None)))(ebd(xal_ta_expand_expr_list(tail(args), amap, subst, depth, None))), cons(true, cons(hd, cons(eb, ebd))))
         } else if ((al_eq(hd, sym("mv-let")) || al_eq(hd, sym("bind"))) && pairp(args) && pairp(tail(args))) {
             xal_let_ok((eb(
-                if al_truthy(xal_proper_list_p(head(args))) {
+                if al_truthy(&(xal_proper_list_p(head(args)))) {
                     xal_ta_expand_mv_binders(head(args), amap, subst, depth, None)
                 } else {
                     cons(true, head(args))
@@ -4516,11 +4594,11 @@ pub fn xal_ta_expand_expr(expr: Val, amap: Val, subst: Val, depth: Val) -> Val {
                 ep(xal_ta_expand_expr(head(tail(args)), amap, subst, depth)),
                 ebd(xal_ta_expand_expr_list(tail(tail(args)), amap, subst, depth, None))
             ), cons(true, cons(hd, cons(eb, cons(ep, ebd)))))
-        } else if (al_eq(hd, sym("lambda")) && pairp(args) && al_truthy(xal_proper_list_p(head(args)))) {
+        } else if (al_eq(hd, sym("lambda")) && pairp(args) && al_truthy(&(xal_proper_list_p(head(args))))) {
             xal_let_ok((ep(xal_ta_expand_params(head(args), amap, subst, depth, None)))(), {
                 let rest = tail(args);
                 if (pairp(rest) &&
-                    al_truthy(xal_arrow_sym_p(head(rest))) &&
+                    al_truthy(&(xal_arrow_sym_p(head(rest)))) &&
                     pairp(tail(rest)) &&
                     pairp(tail(tail(rest)))) {
                     xal_let_ok((ert(xal_ta_expand_type(head(tail(rest)), amap, subst, HashMap::new(), depth)))(ebd(xal_ta_expand_expr_list(tail(tail(rest)), amap, subst, depth, None))), cons(true, cons(hd, cons(ep, cons(head(rest), cons(ert, ebd))))))
@@ -4547,7 +4625,7 @@ pub fn xal_ta_expand_struct_fields(fields: Val, amap: Val, subst: Val, depth: Va
     } else {
         let fld = head(fields);
         if (pairp(fld) &&
-            al_truthy(xal_proper_list_p(fld)) &&
+            al_truthy(&(xal_proper_list_p(fld))) &&
             (xal_proper_list_len(fld) == 2) &&
             symbolp(head(fld))) {
             xal_let_ok((et(xal_ta_expand_type(head(tail(fld)), amap, subst, HashMap::new(), depth)))(), xal_ta_expand_struct_fields(tail(fields), amap, subst, depth, cons(vec![head(fld), et], acc)))
@@ -4563,7 +4641,7 @@ pub fn xal_ta_expand_data_vars(vs: Val, amap: Val, subst: Val, depth: Val, acc: 
         cons(true, reverse(acc))
     } else {
         let v = head(vs);
-        if (pairp(v) && al_truthy(xal_proper_list_p(v)) && symbolp(head(v))) {
+        if (pairp(v) && al_truthy(&(xal_proper_list_p(v))) && symbolp(head(v))) {
             xal_let_ok((ef(xal_ta_expand_struct_fields(tail(v), amap, subst, depth, None)))(), xal_ta_expand_data_vars(tail(vs), amap, subst, depth, cons(cons(head(v), ef), acc)))
         } else {
             xal_ta_expand_data_vars(tail(vs), amap, subst, depth, cons(v, acc))
@@ -4583,7 +4661,7 @@ pub fn xal_ta_collect_loop(forms: Val, amap: Val, aorder: Val, base_tmap: Val, a
         if (pairp(f) && symbolp(head(f)) && (!head(f).is_none())) {
             let hn = string_downcase(head(f).to_string());
             if (hn == "type") {
-                if (!(al_truthy(xal_proper_list_p(f)) && (xal_proper_list_len(f) == 3))) {
+                if (!(al_truthy(&(xal_proper_list_p(f))) && (xal_proper_list_len(f) == 3))) {
                     cons(
                         None,
                         "Type error: malformed type alias (expected (type Name Target) or (type (Name tp1 ...) Target))"
@@ -4605,7 +4683,7 @@ pub fn xal_ta_collect_loop(forms: Val, amap: Val, aorder: Val, base_tmap: Val, a
                     })
                 }
             } else if ((hn == "struct") || (hn == "defstruct") || (hn == "data")) {
-                if (al_truthy(xal_proper_list_p(f)) && (xal_proper_list_len(f) >= 2)) {
+                if (al_truthy(&(xal_proper_list_p(f))) && (xal_proper_list_len(f) >= 2)) {
                     let hdr = xal_parse_type_header(head(tail(f)));
                     if hdr.is_none() {
                         cons(None, concat("Type error: invalid ", hn, " header ", format_sexp(head(tail(f)))))
@@ -4623,7 +4701,7 @@ pub fn xal_ta_collect_loop(forms: Val, amap: Val, aorder: Val, base_tmap: Val, a
                     xal_ta_collect_loop(tail(forms), amap, aorder, base_tmap, all_tmap, sd_tparams)
                 }
             } else if ((hn == "def") || (hn == "def-") || (hn == "defun") || (hn == "defun-local")) {
-                if (al_truthy(xal_proper_list_p(f)) && (xal_proper_list_len(f) >= 2)) {
+                if (al_truthy(&(xal_proper_list_p(f))) && (xal_proper_list_len(f) >= 2)) {
                     xal_let_ok(_hr(xal_parse_defun_header_checked(head(tail(f))))(), xal_ta_collect_loop(tail(forms), amap, aorder, base_tmap, all_tmap, sd_tparams))
                 } else {
                     xal_ta_collect_loop(tail(forms), amap, aorder, base_tmap, all_tmap, sd_tparams)
@@ -4654,7 +4732,7 @@ pub fn xal_ta_validate_all(aorder: Val, amap: Val, base_tmap: Val, all_tmap: Val
         xal_let_ok((et(xal_ta_expand_type(atarget, taenv, id_subst, map_put(HashMap::new(), aname, true), 64)))(), if ((!et.is_none()) &&
                 (!(al_eq(et, true))) &&
                 (!(al_eq(et, sym("_")))) &&
-                al_truthy(xal_type_expr_p_with_eff(et, xal_tmap_with_tparams(base_tmap, vtps), epset, true, None))) {
+                al_truthy(&(xal_type_expr_p_with_eff(et, xal_tmap_with_tparams(base_tmap, vtps), epset, true, None)))) {
             xal_ta_validate_all(tail(aorder), amap, base_tmap, all_tmap)
         } else {
             cons(None, concat("Type error: invalid target type in type alias ", aname.to_string()))
@@ -4669,7 +4747,7 @@ pub fn xal_ta_rw_forms_loop(forms: Val, amap: Val, all_tmap: Val, wave1_tmap: Va
     } else {
         let f = head(forms);
         let taenv = cons(amap, all_tmap);
-        if (pairp(f) && al_truthy(xal_proper_list_p(f)) && symbolp(head(f)) && (!head(f).is_none())) {
+        if (pairp(f) && al_truthy(&(xal_proper_list_p(f))) && symbolp(head(f)) && (!head(f).is_none())) {
             let hn = string_downcase(head(f).to_string());
             if (hn == "type") {
                 xal_ta_rw_forms_loop(tail(forms), amap, all_tmap, wave1_tmap, acc)
@@ -4702,7 +4780,7 @@ pub fn xal_ta_rw_forms_loop(forms: Val, amap: Val, all_tmap: Val, wave1_tmap: Va
                     xal_let_ok((ev(xal_ta_expand_data_vars(tail(tail(f)), taenv, subst, 64, None)))(), xal_ta_rw_forms_loop(tail(forms), amap, all_tmap, wave1_tmap, cons(cons(sym("data"), cons(head(tail(f)), ev)), acc)))
                 }
             } else if ((hn == "def") || (hn == "def-") || (hn == "defun") || (hn == "defun-local")) {
-                if ((xal_proper_list_len(f) < 4) || (!(al_truthy(xal_proper_list_p(nth(2, f)))))) {
+                if ((xal_proper_list_len(f) < 4) || (!(al_truthy(&(xal_proper_list_p(nth(2, f))))))) {
                     xal_ta_rw_forms_loop(tail(forms), amap, all_tmap, wave1_tmap, cons(f, acc))
                 } else {
                     xal_let_ok(hr(xal_parse_defun_header_checked(head(tail(f))))(), {
@@ -4718,7 +4796,7 @@ pub fn xal_ta_rw_forms_loop(forms: Val, amap: Val, all_tmap: Val, wave1_tmap: Va
                             let hascap = al_at(sig, 2);
                             let rawcap = al_at(sig, 3);
                             xal_let_ok((er(
-                                if al_truthy(hasret) {
+                                if al_truthy(&(hasret)) {
                                     {
                                         let rr = xal_split_ret_refinement_in(al_at(sig, 1), tmap_fn, epset, res_is_tp);
                                         let rt0 = head(rr);
@@ -4733,8 +4811,8 @@ pub fn xal_ta_rw_forms_loop(forms: Val, amap: Val, all_tmap: Val, wave1_tmap: Va
                                     cons(true, None)
                                 }
                             ))(eb(xal_ta_expand_expr_list(al_at(sig, 4), taenv, subst, 64, None))), {
-                                let withcap = (if al_truthy(hascap) { cons(rawcap, eb) } else { eb });
-                                let nrest = (if al_truthy(hasret) { cons(sym("->"), cons(er, withcap)) } else { withcap });
+                                let withcap = (if al_truthy(&(hascap)) { cons(rawcap, eb) } else { eb });
+                                let nrest = (if al_truthy(&(hasret)) { cons(sym("->"), cons(er, withcap)) } else { withcap });
                                 let nf = cons(head(f), cons(head(tail(f)), cons(ep, nrest)));
                                 xal_ta_rw_forms_loop(tail(forms), amap, all_tmap, wave1_tmap, cons(nf, acc))
                             })
@@ -4742,7 +4820,7 @@ pub fn xal_ta_rw_forms_loop(forms: Val, amap: Val, all_tmap: Val, wave1_tmap: Va
                     })
                 }
             } else if ((hn == "law") || (hn == "bidi-law") || (hn == "verify-theorem")) {
-                if al_truthy(xal_law_form_valid_p(f)) {
+                if al_truthy(&(xal_law_form_valid_p(f))) {
                     xal_let_ok((el(xal_ta_expand_expr(nth(3, f), taenv, HashMap::new(), 64)))(er(xal_ta_expand_expr(nth(4, f), taenv, HashMap::new(), 64))), xal_ta_rw_forms_loop(tail(forms), amap, all_tmap, wave1_tmap, cons(vec![head(f), head(tail(f)), nth(2, f), el, er], acc)))
                 } else {
                     xal_ta_rw_forms_loop(tail(forms), amap, all_tmap, wave1_tmap, cons(f, acc))
@@ -4785,10 +4863,10 @@ pub fn xal_has_norm_type_sym_loop(stk: Val) -> Val {
         } else if (symbolp(e) && (!e.is_none()) && (!(al_eq(e, true)))) {
             let s = e.to_string();
             if ((s.len() <= 3) &&
-                al_truthy({
+                al_truthy(&({
                     let low = string_downcase(s);
                     ((low == "or") || (low == "pid"))
-                })) {
+                }))) {
                 true
             } else {
                 xal_has_norm_type_sym_loop(rem)
@@ -4809,7 +4887,7 @@ pub fn xal_expand_type_aliases(forms: Val) -> Val {
         let base_tmap = al_at(col, 2);
         let all_tmap = al_at(col, 3);
         let wave1_tmap = al_at(col, 4);
-        if (aorder.is_none() && (!al_truthy(xal_has_norm_type_sym_loop(vec![forms])))) {
+        if (aorder.is_none() && (!al_truthy(&(xal_has_norm_type_sym_loop(vec![forms]))))) {
             cons(true, forms)
         } else {
             xal_let_ok((_ok(xal_ta_validate_all(aorder, amap, base_tmap, all_tmap)))(), xal_ta_rw_forms_loop(forms, amap, all_tmap, wave1_tmap, None))
@@ -4847,19 +4925,19 @@ pub fn xal_verify_purity_with_parsed(parsed: Val, tmap: Val, fn_tmap: Val, allow
             let local_fn_tmap = (if ftps.is_none() { fn_tmap } else { xal_tmap_with_tparams(tmap, ftps) });
             if (!(al_at(drec, 10)).is_none()) {
                 cons(None, al_at(drec, 10))
-            } else if (!(al_truthy(xal_check_opt_types_valid_eff_p(al_at(drec, 3), local_fn_tmap, epset, true, None)) &&
+            } else if (!(al_truthy(&(xal_check_opt_types_valid_eff_p(al_at(drec, 3), local_fn_tmap, epset, true, None))) &&
                 ((al_at(drec, 4)).is_none() ||
-                    al_truthy(xal_type_expr_p_with_eff(al_at(drec, 4), local_fn_tmap, epset, true, None))))) {
+                    al_truthy(&(xal_type_expr_p_with_eff(al_at(drec, 4), local_fn_tmap, epset, true, None)))))) {
                 cons(None, concat("invalid type annotation in defun ", (al_at(drec, 0)).to_string()))
-            } else if (al_truthy(has_rest) &&
-                al_truthy(xal_param_dup_ci_p(al_at(drec, 1), string_downcase(rest_name.to_string())))) {
+            } else if (al_truthy(&(has_rest)) &&
+                al_truthy(&(xal_param_dup_ci_p(al_at(drec, 1), string_downcase(rest_name.to_string()))))) {
                 cons(
                     None,
                     concat("Type error: duplicate &rest parameter ", rest_name.to_string(), " in defun ", (al_at(drec, 0)).to_string())
                 )
-            } else if (al_truthy(has_rest) &&
+            } else if (al_truthy(&(has_rest)) &&
                 (!rest_ty.is_none()) &&
-                (!(al_truthy(xal_rest_list_type_p(rest_ty, local_fn_tmap, epset))))) {
+                (!(al_truthy(&(xal_rest_list_type_p(rest_ty, local_fn_tmap, epset)))))) {
                 cons(
                     None,
                     concat("Type error: invalid &rest parameter type in defun ", (al_at(drec, 0)).to_string())
@@ -4875,13 +4953,13 @@ pub fn xal_verify_purity_with_parsed(parsed: Val, tmap: Val, fn_tmap: Val, allow
                 } else {
                     xal_verify_purity_with_parsed(tail(parsed), tmap, fn_tmap, allowed, effects, vmap)
                 }
-            } else if al_truthy(has_rest) {
+            } else if al_truthy(&(has_rest)) {
                 cons(
                     None,
                     concat("Lean verify error: variadic &rest parameter in defun ", (al_at(drec, 0)).to_string(), " is unsupported in pure Lean extraction")
                 )
-            } else if (!(al_truthy(xal_opt_types_pure_ok_p(al_at(drec, 3))) &&
-                ((al_at(drec, 4)).is_none() || al_truthy(xal_type_pure_ok_p(al_at(drec, 4)))))) {
+            } else if (!(al_truthy(&(xal_opt_types_pure_ok_p(al_at(drec, 3)))) &&
+                ((al_at(drec, 4)).is_none() || al_truthy(&(xal_type_pure_ok_p(al_at(drec, 4))))))) {
                 cons(
                     None,
                     concat("purity violation in defun ", (al_at(drec, 0)).to_string(), ": impure concurrency or effectful function type is unsupported in pure Lean extraction")
@@ -4901,9 +4979,9 @@ pub fn xal_verify_purity_with_parsed(parsed: Val, tmap: Val, fn_tmap: Val, allow
             let tm2 = xal_tmap_with_tparams(tmap, al_at(srec, 4));
             let seps = (if (srec.len() >= 6) { al_at(srec, 5) } else { None });
             let sepset = (if seps.is_none() { None } else { xal_mod_str_list_to_map(seps, HashMap::new()) });
-            if (!(al_truthy(xal_check_opt_types_valid_eff_p(al_at(srec, 2), tm2, sepset, None, None)))) {
+            if (!(al_truthy(&(xal_check_opt_types_valid_eff_p(al_at(srec, 2), tm2, sepset, None, None))))) {
                 cons(None, concat("invalid type annotation in struct ", (al_at(srec, 0)).to_string()))
-            } else if (!(al_truthy(xal_opt_types_pure_ok_p(al_at(srec, 2))))) {
+            } else if (!(al_truthy(&(xal_opt_types_pure_ok_p(al_at(srec, 2)))))) {
                 cons(
                     None,
                     concat("purity violation in struct ", (al_at(srec, 0)).to_string(), ": impure concurrency or effectful function type is unsupported in pure Lean extraction")
@@ -4916,9 +4994,9 @@ pub fn xal_verify_purity_with_parsed(parsed: Val, tmap: Val, fn_tmap: Val, allow
             let tm2 = xal_tmap_with_tparams(tmap, al_at(darec, 2));
             let deps = (if (darec.len() >= 4) { al_at(darec, 3) } else { None });
             let depset = (if deps.is_none() { None } else { xal_mod_str_list_to_map(deps, HashMap::new()) });
-            if (!(al_truthy(xal_check_variants_types_valid_eff_p(al_at(darec, 1), tm2, depset)))) {
+            if (!(al_truthy(&(xal_check_variants_types_valid_eff_p(al_at(darec, 1), tm2, depset))))) {
                 cons(None, concat("invalid type annotation in data ", (al_at(darec, 0)).to_string()))
-            } else if (!(al_truthy(xal_variants_types_pure_ok_p(al_at(darec, 1))))) {
+            } else if (!(al_truthy(&(xal_variants_types_pure_ok_p(al_at(darec, 1)))))) {
                 cons(
                     None,
                     concat("purity violation in data ", (al_at(darec, 0)).to_string(), ": impure concurrency or effectful function type is unsupported in pure Lean extraction")
@@ -4934,7 +5012,7 @@ pub fn xal_verify_purity_with_parsed(parsed: Val, tmap: Val, fn_tmap: Val, allow
             }
         } else {
             let hd = head(f);
-            if al_truthy(xal_impure_op_p(hd)) {
+            if al_truthy(&(xal_impure_op_p(hd))) {
                 cons(
                     None,
                     concat("purity violation at top level: forbidden impure form (", hd.to_string(), " ...)")
@@ -4942,7 +5020,7 @@ pub fn xal_verify_purity_with_parsed(parsed: Val, tmap: Val, fn_tmap: Val, allow
             } else if (al_eq(hd, sym("export")) || al_eq(hd, sym("extern-c")) || al_eq(hd, sym("export-c"))) {
                 xal_verify_purity_with_parsed(tail(parsed), tmap, fn_tmap, allowed, effects, vmap)
             } else if (al_eq(hd, sym("law")) || al_eq(hd, sym("bidi-law")) || al_eq(hd, sym("verify-theorem"))) {
-                if al_truthy(xal_law_form_valid_p(f)) {
+                if al_truthy(&(xal_law_form_valid_p(f))) {
                     let lname = head(tail(f)).to_string();
                     let lbnd = xal_pure_add_syms(nth(2, f), HashMap::new());
                     let stk0 = xal_pure_push(vec![nth(4, f), nth(3, f)], lbnd, None);
@@ -4963,9 +5041,9 @@ pub fn xal_modeled_name_conflict(names: Val) -> Val {
         None
     } else {
         let name = head(names);
-        if (al_truthy(xal_pure_builtin_p(name)) ||
-            al_truthy(xal_pure_special_p(name)) ||
-            al_truthy(xal_unmodeled_bytes_p(name))) {
+        if (al_truthy(&(xal_pure_builtin_p(name))) ||
+            al_truthy(&(xal_pure_special_p(name))) ||
+            al_truthy(&(xal_unmodeled_bytes_p(name)))) {
             name
         } else {
             xal_modeled_name_conflict(tail(names))
@@ -5080,16 +5158,16 @@ pub fn xal_collect_parsed_loop(parsed: Vec<Val>, defuns: Vec<Val>, tdecls: Vec<V
             let tps = al_at(darec, 2);
             xal_collect_parsed_loop(tail(parsed), defuns, cons(cons(sym("data"), darec), tdecls), laws, top_other, def_map, struct_map, map_put(data_map, tn, darec), xal_reg_variants_loop(tn, vs, tps, variant_map), sop_map)
         } else if (pairp(f) &&
-            (al_truthy(xaln_tag_p(f, sym("law"))) ||
-                al_truthy(xaln_tag_p(f, sym("bidi-law"))) ||
-                al_truthy(xaln_tag_p(f, sym("verify-theorem")))) &&
+            (al_truthy(&(xaln_tag_p(f, sym("law")))) ||
+                al_truthy(&(xaln_tag_p(f, sym("bidi-law")))) ||
+                al_truthy(&(xaln_tag_p(f, sym("verify-theorem"))))) &&
             (xal_proper_list_len(f) >= 5) &&
             symbolp(head(tail(f)))) {
             xal_collect_parsed_loop(tail(parsed), defuns, tdecls, cons(f, laws), top_other, def_map, struct_map, data_map, variant_map, sop_map)
         } else if (pairp(f) &&
-            (al_truthy(xaln_tag_p(f, sym("export"))) ||
-                al_truthy(xaln_tag_p(f, sym("extern-c"))) ||
-                al_truthy(xaln_tag_p(f, sym("export-c"))))) {
+            (al_truthy(&(xaln_tag_p(f, sym("export")))) ||
+                al_truthy(&(xaln_tag_p(f, sym("extern-c")))) ||
+                al_truthy(&(xaln_tag_p(f, sym("export-c")))))) {
             xal_collect_parsed_loop(tail(parsed), defuns, tdecls, laws, top_other, def_map, struct_map, data_map, variant_map, sop_map)
         } else {
             xal_collect_parsed_loop(tail(parsed), defuns, tdecls, laws, cons(f, top_other), def_map, struct_map, data_map, variant_map, sop_map)
@@ -5099,7 +5177,7 @@ pub fn xal_collect_parsed_loop(parsed: Vec<Val>, defuns: Vec<Val>, tdecls: Vec<V
 
 /// Prepends an element to a small list only if it is not already present.
 pub fn xal_add_uniq<A>(x: A, xs: Vec<A>) -> Vec<A> {
-    if al_truthy(member(x, xs)) {
+    if al_truthy(&(member(x, xs))) {
         xs
     } else {
         cons(x, xs)
@@ -5126,7 +5204,7 @@ pub fn xal_collect_calls_loop(stk: Val, def_map: Val, acc: Val) -> Val {
                 let binds = head(tail(expr));
                 let body = tail(tail(expr));
                 let stk1 = xal_rev_append(body, rem);
-                let stk2 = (if al_truthy(xal_proper_list_p(binds)) { xal_push_bind_vals(binds, stk1) } else { stk1 });
+                let stk2 = (if al_truthy(&(xal_proper_list_p(binds))) { xal_push_bind_vals(binds, stk1) } else { stk1 });
                 xal_collect_calls_loop(stk2, def_map, acc)
             } else if ((al_eq(hd, sym("mv-let")) || al_eq(hd, sym("bind"))) &&
                 pairp(tail(expr)) &&
@@ -5135,7 +5213,7 @@ pub fn xal_collect_calls_loop(stk: Val, def_map: Val, acc: Val) -> Val {
             } else if (al_eq(hd, sym("lambda")) && pairp(tail(expr)) && pairp(tail(tail(expr)))) {
                 let rest = tail(tail(expr));
                 let body = if (pairp(rest) &&
-                        al_truthy(xal_arrow_sym_p(head(rest))) &&
+                        al_truthy(&(xal_arrow_sym_p(head(rest)))) &&
                         pairp(tail(rest)) &&
                         pairp(tail(tail(rest)))) {
                     tail(tail(rest))
@@ -5152,11 +5230,11 @@ pub fn xal_collect_calls_loop(stk: Val, def_map: Val, acc: Val) -> Val {
             } else if (al_eq(hd, sym("match")) && pairp(tail(expr))) {
                 let scrut = head(tail(expr));
                 let mr = xal_push_match_clauses(tail(tail(expr)), rem);
-                let stk1 = (if al_truthy(head(mr)) { tail(mr) } else { xal_push_case_clauses(tail(tail(expr)), rem) });
+                let stk1 = (if al_truthy(&(head(mr))) { tail(mr) } else { xal_push_case_clauses(tail(tail(expr)), rem) });
                 xal_collect_calls_loop(cons(scrut, stk1), def_map, acc)
             } else {
                 let acc1 = (if def_map.contains_key(hd) { xal_add_uniq(hd, acc) } else { acc });
-                if al_truthy(xal_proper_list_p(tail(expr))) {
+                if al_truthy(&(xal_proper_list_p(tail(expr)))) {
                     xal_collect_calls_loop(xal_rev_append(tail(expr), rem), def_map, acc1)
                 } else {
                     xal_collect_calls_loop(rem, def_map, acc1)
@@ -5227,7 +5305,7 @@ pub fn xal_scc_scan(stack: Val, cg: Val, seen: Val, active: Val, candidates: Val
         if (!(al_eq(item, caar(candidates)))) {
             xal_scc_scan(rest, cg, seen, active, candidates, preorder, cyclic)
         } else if al_eq(item, caar(active)) {
-            xal_scc_scan(rest, cg, map_put(seen, item, sym("done")), tail(active), tail(candidates), preorder, if al_truthy(member(item, cg.get(item))) {
+            xal_scc_scan(rest, cg, map_put(seen, item, sym("done")), tail(active), tail(candidates), preorder, if al_truthy(&(member(item, cg.get(item)))) {
                 map_put(cyclic, item, sym("self"))
             } else {
                 cyclic
@@ -5272,7 +5350,7 @@ pub fn xal_find_cycles_loop(defuns: Val, cg: Val, seen: Val, cyclic: Val) -> Val
     } else {
         let fn_ = al_at(head(defuns), 0);
         let outgoing = cg.get(fn_);
-        if ((!seen.contains_key(fn_)) && al_truthy(xal_scc_nonterminal_edge_p(outgoing, cg))) {
+        if ((!seen.contains_key(fn_)) && al_truthy(&(xal_scc_nonterminal_edge_p(outgoing, cg)))) {
             let entry = cons(fn_, 1);
             let scan = xal_scc_scan(vec![outgoing, fn_], cg, map_put(seen, fn_, 1), vec![entry], vec![entry], 2, cyclic);
             xal_find_cycles_loop(tail(defuns), cg, head(scan), tail(scan))
@@ -5376,7 +5454,7 @@ pub fn xal_topo_pick(rem: Val, allowed: Val, emitted: Val, cg: Val, skipped: Val
     } else {
         let d = head(rem);
         let nm = al_at(d, 0);
-        if al_truthy(xal_deps_ready_p(cg.get(nm), allowed, emitted)) {
+        if al_truthy(&(xal_deps_ready_p(cg.get(nm), allowed, emitted))) {
             cons(d, xal_append_fast(reverse(skipped), tail(rem)))
         } else {
             xal_topo_pick(tail(rem), allowed, emitted, cg, cons(d, skipped))
@@ -5391,7 +5469,7 @@ pub fn xal_topo_sort_loop(rem: Val, allowed: Val, emitted: Val, cg: Val, acc: Va
     } else {
         let d0 = head(rem);
         let nm0 = al_at(d0, 0);
-        if al_truthy(xal_deps_ready_p(cg.get(nm0), allowed, emitted)) {
+        if al_truthy(&(xal_deps_ready_p(cg.get(nm0), allowed, emitted))) {
             xal_topo_sort_loop(tail(rem), allowed, map_put(emitted, nm0, true), cg, cons(d0, acc))
         } else {
             let pick = xal_topo_pick(tail(rem), allowed, emitted, cg, vec![d0]);
@@ -5482,7 +5560,7 @@ pub fn xal_collect_ty_deps(ty: Val, self_name: Val, tmap: Val, acc: Val) -> Val 
         } else {
             acc
         }
-    } else if (pairp(ty) && al_truthy(xal_proper_list_p(ty))) {
+    } else if (pairp(ty) && al_truthy(&(xal_proper_list_p(ty)))) {
         xal_collect_tylist_deps(ty, self_name, tmap, acc)
     } else {
         acc
@@ -5532,7 +5610,7 @@ pub fn xal_tdecl_topo_pick(rem: Val, allowed: Val, emitted: Val, depmap: Val, sk
     } else {
         let td = head(rem);
         let tn = xal_tdecl_name(td);
-        if al_truthy(xal_deps_ready_p(depmap.get(tn), allowed, emitted)) {
+        if al_truthy(&(xal_deps_ready_p(depmap.get(tn), allowed, emitted))) {
             cons(td, xal_append_fast(reverse(skipped), tail(rem)))
         } else {
             xal_tdecl_topo_pick(tail(rem), allowed, emitted, depmap, cons(td, skipped))
@@ -5605,7 +5683,7 @@ pub fn xal_fx_div_op_p(op: Val) -> Val {
 /// Tests whether a literal divisor evaluates to zero (including multiples of 2^61 for fixnum ops).
 pub fn xal_zero_lit_p(expr: Val, is_fx: Val) -> Val {
     if numberp(expr) {
-        (if al_truthy(is_fx) { (al_mod(expr, xal_fx_mod_const()) == 0) } else { (expr == 0) })
+        (if al_truthy(&(is_fx)) { (al_mod(expr, xal_fx_mod_const()) == 0) } else { (expr == 0) })
     } else {
         None
     }
@@ -5613,7 +5691,7 @@ pub fn xal_zero_lit_p(expr: Val, is_fx: Val) -> Val {
 
 /// Confirms a divisor is a compile-time nonzero integer literal so unboxed Int lowering cannot divide by zero.
 pub fn xal_nonzero_lit_p(expr: Val, is_fx: Val) -> Val {
-    (numberp(expr) && (!(al_truthy(xal_zero_lit_p(expr, is_fx)))))
+    (numberp(expr) && (!(al_truthy(&(xal_zero_lit_p(expr, is_fx))))))
 }
 
 /// Recognizes integer arithmetic/bitwise operators that strictly accept two arguments.
@@ -5712,9 +5790,9 @@ pub fn xal_int_cmp_op_p(op: Val) -> Val {
 pub fn xal_pure_int_cond_p(expr: Val, vars: Val) -> Val {
     if pairp(expr) {
         if symbolp(head(expr)) {
-            if al_truthy(xal_int_cmp_op_p(head(expr))) {
+            if al_truthy(&(xal_int_cmp_op_p(head(expr)))) {
                 if (xal_proper_list_len(expr) == 3) {
-                    if al_truthy(xal_pure_int_expr_p(nth(1, expr), vars)) {
+                    if al_truthy(&(xal_pure_int_expr_p(nth(1, expr), vars))) {
                         xal_pure_int_expr_p(nth(2, expr), vars)
                     } else {
                         None
@@ -5737,7 +5815,7 @@ pub fn xal_pure_int_cond_p(expr: Val, vars: Val) -> Val {
 pub fn xal_pure_int_args_p(args: Val, vars: Val) -> Val {
     if args.is_none() {
         true
-    } else if al_truthy(xal_pure_int_expr_p(head(args), vars)) {
+    } else if al_truthy(&(xal_pure_int_expr_p(head(args), vars))) {
         xal_pure_int_args_p(tail(args), vars)
     } else {
         None
@@ -5753,8 +5831,8 @@ pub fn xal_pure_int_binds_p(binds: Val, vars: Val, seq_p: Val) -> Val {
         let lp = (if (pairp(b) && (xal_proper_list_len(b) == 2)) { xal_let_lhs_parts(head(b)) } else { None });
         if ((!lp.is_none()) &&
             ((al_at(lp, 1)).is_none() || al_eq(xal_scalar_kind(al_at(lp, 2)), sym("int"))) &&
-            al_truthy(xal_pure_int_expr_p(head(tail(b)), vars))) {
-            xal_pure_int_binds_p(tail(binds), (if al_truthy(seq_p) { cons(al_at(lp, 0), vars) } else { vars }), seq_p)
+            al_truthy(&(xal_pure_int_expr_p(head(tail(b)), vars)))) {
+            xal_pure_int_binds_p(tail(binds), (if al_truthy(&(seq_p)) { cons(al_at(lp, 0), vars) } else { vars }), seq_p)
         } else {
             cons(None, None)
         }
@@ -5782,14 +5860,14 @@ pub fn xal_pure_int_expr_p(expr: Val, vars: Val) -> Val {
         None
     } else if (!symbolp(head(expr))) {
         None
-    } else if (!al_truthy(xal_proper_list_p(expr))) {
+    } else if (!al_truthy(&(xal_proper_list_p(expr)))) {
         None
     } else {
         let hd = head(expr);
         let len_2 = xal_proper_list_len(expr);
-        if al_truthy(xal_div_op_p(hd)) {
+        if al_truthy(&(xal_div_op_p(hd))) {
             if (len_2 == 3) {
-                if al_truthy(xal_nonzero_lit_p(nth(2, expr), xal_fx_div_op_p(hd))) {
+                if al_truthy(&(xal_nonzero_lit_p(nth(2, expr), xal_fx_div_op_p(hd)))) {
                     xal_pure_int_expr_p(nth(1, expr), vars)
                 } else {
                     None
@@ -5797,13 +5875,13 @@ pub fn xal_pure_int_expr_p(expr: Val, vars: Val) -> Val {
             } else {
                 None
             }
-        } else if al_truthy(xal_int_bin_only_op_p(hd)) {
+        } else if al_truthy(&(xal_int_bin_only_op_p(hd))) {
             (if (len_2 == 3) { xal_pure_int_args_p(tail(expr), vars) } else { None })
-        } else if al_truthy(xal_int_arith_op_p(hd)) {
+        } else if al_truthy(&(xal_int_arith_op_p(hd))) {
             (if (len_2 >= 2) { xal_pure_int_args_p(tail(expr), vars) } else { None })
         } else if (al_eq(hd, sym("if")) && (len_2 == 4)) {
-            if al_truthy(xal_pure_int_cond_p(nth(1, expr), vars)) {
-                if al_truthy(xal_pure_int_expr_p(nth(2, expr), vars)) {
+            if al_truthy(&(xal_pure_int_cond_p(nth(1, expr), vars))) {
+                if al_truthy(&(xal_pure_int_expr_p(nth(2, expr), vars))) {
                     xal_pure_int_expr_p(nth(3, expr), vars)
                 } else {
                     None
@@ -5813,11 +5891,11 @@ pub fn xal_pure_int_expr_p(expr: Val, vars: Val) -> Val {
             }
         } else if ((al_eq(hd, sym("let")) || al_eq(hd, sym("par-let"))) &&
             (len_2 == 3) &&
-            al_truthy(xal_proper_list_p(head(tail(expr))))) {
-            if al_truthy(xal_let_binds_no_dup_p(head(tail(expr)), HashMap::new())) {
+            al_truthy(&(xal_proper_list_p(head(tail(expr)))))) {
+            if al_truthy(&(xal_let_binds_no_dup_p(head(tail(expr)), HashMap::new()))) {
                 {
                     let rb = xal_pure_int_binds_p(head(tail(expr)), vars, None);
-                    if al_truthy(head(rb)) {
+                    if al_truthy(&(head(rb))) {
                         xal_pure_int_expr_p(nth(2, expr), xal_bind_names(head(tail(expr)), vars))
                     } else {
                         None
@@ -5826,9 +5904,9 @@ pub fn xal_pure_int_expr_p(expr: Val, vars: Val) -> Val {
             } else {
                 None
             }
-        } else if (al_eq(hd, sym("let*")) && (len_2 == 3) && al_truthy(xal_proper_list_p(head(tail(expr))))) {
+        } else if (al_eq(hd, sym("let*")) && (len_2 == 3) && al_truthy(&(xal_proper_list_p(head(tail(expr)))))) {
             let rb = xal_pure_int_binds_p(head(tail(expr)), vars, true);
-            (if al_truthy(head(rb)) { xal_pure_int_expr_p(nth(2, expr), tail(rb)) } else { None })
+            (if al_truthy(&(head(rb))) { xal_pure_int_expr_p(nth(2, expr), tail(rb)) } else { None })
         } else {
             None
         }
@@ -5987,7 +6065,7 @@ pub fn xal_san_loop(s: Val, i: Val, n: Val, start: Val, acc: Val) -> Val {
         }
     } else {
         let c = al_at(s, i);
-        if al_truthy(xal_is_ident_char(c)) {
+        if al_truthy(&(xal_is_ident_char(c))) {
             xal_san_loop(s, al_wrap((i + 1)), n, start, acc)
         } else {
             let acc1 = if (i > start) {
@@ -6008,9 +6086,9 @@ pub fn xal_lean_ident(sym_2: Val) -> Val {
     let c0 = al_at(san1, 0);
     let san2 = (if ((c0 >= 48) && (c0 <= 57)) { concat("v_", san1) } else { san1 });
     let san3 = if (al_at(san2, 0) == 95) {
-        if (al_truthy(xal_str_starts_with_p(san2, "__xal_")) ||
-                al_truthy(xal_str_starts_with_p(san2, "_xa_result")) ||
-                al_truthy(xal_str_starts_with_p(san2, "_h_req")) ||
+        if (al_truthy(&(xal_str_starts_with_p(san2, "__xal_"))) ||
+                al_truthy(&(xal_str_starts_with_p(san2, "_xa_result"))) ||
+                al_truthy(&(xal_str_starts_with_p(san2, "_h_req"))) ||
                 (san2 == "_h") ||
                 (san2 == "_")) {
             concat("u", san2)
@@ -6020,7 +6098,7 @@ pub fn xal_lean_ident(sym_2: Val) -> Val {
     } else {
         san2
     };
-    if al_truthy(xal_lean_keyword_p(san3)) {
+    if al_truthy(&(xal_lean_keyword_p(san3))) {
         concat(san3, "_v")
     } else {
         san3
@@ -6043,7 +6121,7 @@ pub fn xal_var_encode_loop(raw: Val, i: Val, n: Val, start: Val, acc: Val) -> Va
         }
     } else {
         let byte = al_at(raw, i);
-        if (al_truthy(xal_is_ident_char(byte)) && (!(byte == 95))) {
+        if (al_truthy(&(xal_is_ident_char(byte))) && (!(byte == 95))) {
             xal_var_encode_loop(raw, al_wrap((i + 1)), n, start, acc)
         } else {
             let acc1 = if (i > start) {
@@ -6187,6 +6265,20 @@ pub fn xal_decaval_offdiag_loop(ps: Val, all: Val, acc: Val) -> Val {
 pub fn xal_emit_decaval_offdiag() -> Val {
     let ps = xal_decaval_fragments(xal_aval_ctor_pats(), None);
     xal_decaval_offdiag_loop(ps, ps, None)
+}
+
+/// Wave-T11 `fixnump` prelude chunk: `t` exactly for an exact integer inside Alien's 61-bit tagged-fixnum range
+/// [-2^60, 2^60 - 1], so a wider BigInt, a float and every non-number are nil and a true `fixnump` test soundly
+/// narrows an `int` or `num` value into the `i64` domain.
+// local
+fn xal_emit_prelude_fix61() -> String {
+    bytes_concat(
+        vec![
+            "@[simp] def aIsFix61 : AVal -> AVal\n",
+            "  | AVal.int n => if decide (-1152921504606846976 ≤ n ∧ n ≤ 1152921504606846975) then aTrue else AVal.nil\n",
+            "  | _ => AVal.nil\n"
+        ]
+    )
 }
 
 /// Generate one source of truth for standalone extraction and the self-test module build.
@@ -6538,6 +6630,7 @@ fn xal_emit_prelude_parts() -> Vec<(String, String)> {
                     "@[simp] def aNot (x : AVal) : AVal := aBool (!aTruth x)\n",
                     "@[simp] def aPairp : AVal -> AVal | AVal.pair _ _ => aTrue | _ => AVal.nil\n",
                     "@[simp] def aNumP : AVal -> AVal | AVal.int _ => aTrue | _ => AVal.nil\n",
+                    xal_emit_prelude_fix61(),
                     "@[simp] def aSymP : AVal -> AVal | AVal.sym _ => aTrue | _ => AVal.nil\n",
                     "@[simp] def aStrP : AVal -> AVal | AVal.str _ => aTrue | _ => AVal.nil\n",
                     "@[simp] def aVecP : AVal -> AVal | AVal.vec _ => aTrue | AVal.rawStruct _ _ _ => aTrue | _ => AVal.nil\n",
@@ -6687,6 +6780,13 @@ fn xal_emit_prelude_parts() -> Vec<(String, String)> {
                     "@[simp] def aIn64 : AVal -> Bool\n",
                     "  | AVal.int n => decide (-9223372036854775808 <= n ∧ n <= 9223372036854775807)\n",
                     "  | _ => false\n",
+                    "-- Wave-T11 exact `int` and numeric `num`: an `int` is an arbitrary-precision mathematical integer with NO\n",
+                    "-- fix61 range (a typed `int` parameter / return / field only has to BE an integer at runtime), and a `num`\n",
+                    "-- is the numeric union i64 | int | f64.  Neither carries a 61-bit assumption, so no fx wrap/trap fact is\n",
+                    "-- ever available from them; the extractor fails closed on every fx op over `int` and on all arithmetic\n",
+                    "-- over `num` instead of modelling it.\n",
+                    "@[simp] def aIsInt : AVal -> Bool | AVal.int _ => true | _ => false\n",
+                    "@[simp] def aIsNum : AVal -> Bool | AVal.int _ => true | AVal.float _ => true | _ => false\n",
                     "@[simp] def aGuard (ok : Bool) (v : AVal) : AVal := if ok then v else AVal.err \"i64-range\"\n",
                     "@[simp] def aRet61 (v : AVal) : AVal := if aIn61 v then v else AVal.err \"i64-range\"\n",
                     "@[simp] def aGuardTy (ok : Bool) (x v : AVal) : AVal := if ok then v else aUnmodelled \"type\" (AVal.pair x v)\n",
@@ -7293,10 +7393,10 @@ pub fn xal_emit_prelude_exports() -> Val {
             "aFxEq aEq aPairListAny aPairListAll aF64ListEq aF32ListEq aValEq aValListEq aMapFwdEq aMapMemEq ",
             "aF64IsNaN aF32IsNaN aF64ListHasNaN aF32ListHasNaN aHasNaN aHasNaNList aHasNaNPairs aIsDataTagStr aHasDataTagIntCmp aHasDataTagIntCmpList aHasDataTagIntCmpMap aEqual aCaseHit aPatEq aPatAnd aPatOr aPatTake aPatDataTag aCons ",
             "aCar aListHeadOr aCdr aCadr aCddr aCaar aCdar aList aNull aNot ",
-            "aPairp aNumP aSymP aStrP aVecP aI64VecP aF64VecP aF32VecP aI32VecP aU8VecP ",
+            "aPairp aNumP aIsFix61 aSymP aStrP aVecP aI64VecP aF64VecP aF32VecP aI32VecP aU8VecP ",
             "aMapP aKeyEq aMapEmpty aMapAnyDataTagCmp aMapAnyDataTagCmp_sym aMapAnyDataTagCmp_str aMapAnyDataTagCmp_nil aMapGetList aMapGet aMapGetOrList aMapGetOr aMapRemoveList aMapPut aMapHasList ",
             "aMapHas aMapDel aMapLen aKeysDisjoint aMapGetList_remove_ne aMapGetOrList_remove_ne aMapHasList_remove_ne aVecRaw aVecRef aVecGetOr ",
-            "aVecSet aVecLen aIn61 aIn64 aGuard aRet61 aGuardTy aGuardUnion aGuardUnmodelled aGuardOptUnmodelled aIsPid aTruth_if_true_nil aIsUnmodelledTag aIsBoolMember aIsUnion aIsFloat aIsStr aIsSym aIsPair aIsList aIsVec aIsPvec aIsMap aIsI64Vec aIsF64Vec aIsF32Vec aIsI32Vec aIsU8Vec aIsOpt aIsTuple aIsVecLen aIsI64VecLen aIsI32VecLen aIsU8VecLen aIsF64VecLen aIsF32VecLen aIsRawStruct aIsBoxedStruct aIsDataTag aI64VecMake aPairListToInts aI64VecFromList aI64VecLen ",
+            "aVecSet aVecLen aIn61 aIn64 aIsInt aIsNum aGuard aRet61 aGuardTy aGuardUnion aGuardUnmodelled aGuardOptUnmodelled aIsPid aTruth_if_true_nil aIsUnmodelledTag aIsBoolMember aIsUnion aIsFloat aIsStr aIsSym aIsPair aIsList aIsVec aIsPvec aIsMap aIsI64Vec aIsF64Vec aIsF32Vec aIsI32Vec aIsU8Vec aIsOpt aIsTuple aIsVecLen aIsI64VecLen aIsI32VecLen aIsU8VecLen aIsF64VecLen aIsF32VecLen aIsRawStruct aIsBoxedStruct aIsDataTag aI64VecMake aPairListToInts aI64VecFromList aI64VecLen ",
             "aI64VecRef aI64VecSet aSumInts aI64VecSum aI64VecLenTyped aI64VecMakeTyped aI64VecRefTyped aI64VecSetTyped aI64VecLenTyped_set aValToFloat ",
             "aValToF64Bits aF64VecRef aF64VecSet aIntToF32Bits aIntToF32Float aValToF32Bits aI32Wrap aU8Wrap aF32VecMake aPairListToF32Bits ",
             "aF32VecFromList aF32VecLen aF32VecRef aF32VecSet aF32VecAdd aF32VecScale aF32VecDot aF32VecSum aI32VecMake aPairListToI32s ",
@@ -7395,7 +7495,7 @@ pub fn xal_emit_datum(d: Val) -> Val {
         concat("(AVal.sym ", xal_lean_str(d.to_string()), ")")
     } else if vecp(d) {
         concat("(AVal.vec [", xal_join(xal_emit_datum_list(xal_vec_to_list(d), None), ", "), "])")
-    } else if (pairp(d) && al_eq(head(d), sym("__xa_vec_lit")) && al_truthy(xal_proper_list_p(tail(d)))) {
+    } else if (pairp(d) && al_eq(head(d), sym("__xa_vec_lit")) && al_truthy(&(xal_proper_list_p(tail(d))))) {
         concat("(AVal.vec [", xal_join(xal_emit_datum_list(tail(d), None), ", "), "])")
     } else if pairp(d) {
         concat("(AVal.pair ", xal_emit_datum(head(d)), " ", xal_emit_datum(tail(d)), ")")
@@ -7468,7 +7568,7 @@ pub fn xal_emit_or(args: Val, nf: Val, int_vars: Val, tenv: Val, bvars: Val) -> 
 pub fn xal_emit_cond_default_p(test: Val, int_vars: Val, tenv: Val, bvars: Val) -> Val {
     (
         al_eq(test, true) &&
-        ((!(al_truthy(member(test, bvars)))) && (!(al_truthy(member(test, int_vars)))))
+        ((!(al_truthy(&(member(test, bvars))))) && (!(al_truthy(&(member(test, int_vars))))))
     )
 }
 
@@ -7481,8 +7581,8 @@ pub fn xal_emit_cond(clauses: Val, nf: Val, int_vars: Val, tenv: Val, bvars: Val
         let test = head(cl);
         let body = tail(cl);
         let is_def = xal_emit_cond_default_p(test, int_vars, tenv, bvars);
-        let bstr = (if body.is_none() { (if al_truthy(is_def) { "aTrue" } else { xal_emit_expr(test, nf, int_vars, tenv, bvars) }) } else { xal_emit_progn(body, nf, int_vars, tenv, bvars) });
-        if al_truthy(is_def) {
+        let bstr = (if body.is_none() { (if al_truthy(&(is_def)) { "aTrue" } else { xal_emit_expr(test, nf, int_vars, tenv, bvars) }) } else { xal_emit_progn(body, nf, int_vars, tenv, bvars) });
+        if al_truthy(&(is_def)) {
             bstr
         } else {
             concat("(if aTruth ", xal_emit_expr(test, nf, int_vars, tenv, bvars), " then ", bstr, " else ", xal_emit_cond(tail(clauses), nf, int_vars, tenv, bvars), ")")
@@ -7496,17 +7596,17 @@ pub fn xal_valid_case_clauses_p(cls: Val, seen_def: Val) -> Val {
         true
     } else {
         let cl = head(cls);
-        if (!(pairp(cl) && al_truthy(xal_proper_list_p(cl)) && (xal_proper_list_len(cl) >= 2))) {
+        if (!(pairp(cl) && al_truthy(&(xal_proper_list_p(cl))) && (xal_proper_list_len(cl) >= 2))) {
             None
         } else {
             let k = head(cl);
             if (al_eq(k, sym("else")) || al_eq(k, true)) {
-                if al_truthy(seen_def) {
+                if al_truthy(&(seen_def)) {
                     None
                 } else {
                     xal_valid_case_clauses_p(tail(cls), true)
                 }
-            } else if (pairp(k) && (!al_truthy(xal_proper_list_p(k)))) {
+            } else if (pairp(k) && (!al_truthy(&(xal_proper_list_p(k))))) {
                 None
             } else {
                 xal_valid_case_clauses_p(tail(cls), seen_def)
@@ -7633,7 +7733,7 @@ pub fn xal_aval_pat_conds(pat: Val, sv: Val, vmap: Val, smap: Val, acc: Val) -> 
         } else {
             acc
         }
-    } else if (pairp(pat) && al_truthy(xal_proper_list_p(pat)) && symbolp(head(pat))) {
+    } else if (pairp(pat) && al_truthy(&(xal_proper_list_p(pat))) && symbolp(head(pat))) {
         let hd = head(pat);
         let args = tail(pat);
         if (al_eq(hd, sym("quote")) && (xal_proper_list_len(args) == 1)) {
@@ -7713,7 +7813,7 @@ pub fn xal_aval_pat_binds(pat: Val, sv: Val, vmap: Val, smap: Val, bnds: Val, bv
         } else {
             cons(cons(cons(xal_lean_var(pat), sv), bnds), cons(pat, bvs))
         }
-    } else if (pairp(pat) && al_truthy(xal_proper_list_p(pat)) && symbolp(head(pat))) {
+    } else if (pairp(pat) && al_truthy(&(xal_proper_list_p(pat))) && symbolp(head(pat))) {
         let hd = head(pat);
         let args = tail(pat);
         if al_eq(hd, sym("quote")) {
@@ -7749,7 +7849,7 @@ pub fn xal_aval_wrap_binds_rev(rbnds: Val, bstr: Val) -> Val {
 pub fn xal_pat_list_has_adt_p(pats: Val, vmap: Val) -> Val {
     if pats.is_none() {
         None
-    } else if al_truthy(xal_pat_has_adt_p(head(pats), vmap)) {
+    } else if al_truthy(&(xal_pat_has_adt_p(head(pats), vmap))) {
         true
     } else {
         xal_pat_list_has_adt_p(tail(pats), vmap)
@@ -7766,8 +7866,8 @@ pub fn xal_pat_has_adt_p(pat: Val, vmap: Val) -> Val {
         true
     } else if (pairp(pat) &&
         symbolp(head(pat)) &&
-        al_truthy(xaln_tag_p(pat, sym("or"))) &&
-        al_truthy(xal_proper_list_p(pat))) {
+        al_truthy(&(xaln_tag_p(pat, sym("or")))) &&
+        al_truthy(&(xal_proper_list_p(pat)))) {
         xal_pat_list_has_adt_p(tail(pat), vmap)
     } else if (pairp(pat) && symbolp(head(pat)) && vmap.contains_key(head(pat))) {
         true
@@ -7784,7 +7884,7 @@ pub fn xal_match_has_adt_p(clauses: Val, vmap: Val) -> Val {
         let cl = head(clauses);
         if (!pairp(cl)) {
             xal_match_has_adt_p(tail(clauses), vmap)
-        } else if al_truthy(xal_pat_has_adt_p(head(cl), vmap)) {
+        } else if al_truthy(&(xal_pat_has_adt_p(head(cl), vmap))) {
             true
         } else {
             xal_match_has_adt_p(tail(clauses), vmap)
@@ -7830,8 +7930,8 @@ pub fn xal_or_pat_flat_alts(pats: Val, acc: Val) -> Val {
     if pats.is_none() {
         reverse(acc)
     } else if (pairp(head(pats)) &&
-        al_truthy(xal_proper_list_p(head(pats))) &&
-        al_truthy(xaln_tag_p(head(pats), sym("or")))) {
+        al_truthy(&(xal_proper_list_p(head(pats)))) &&
+        al_truthy(&(xaln_tag_p(head(pats), sym("or"))))) {
         xal_or_pat_flat_alts(tail(pats), xal_rev_append(xal_or_pat_flat_alts(cdar(pats), None), acc))
     } else {
         xal_or_pat_flat_alts(tail(pats), cons(head(pats), acc))
@@ -7888,12 +7988,12 @@ pub fn xal_emit_or_guard_alts(alts: Val, guard: Val, body: Val, nf: Val, int_var
         let vmap = xal_tenv_vmap(tenv);
         let smap = xal_tenv_smap(tenv);
         let is_wild = al_eq(pat, sym("_"));
-        let conds = if al_truthy(is_wild) {
+        let conds = if al_truthy(&(is_wild)) {
             None
         } else {
             reverse(xal_aval_pat_conds(pat, "__xal_m", vmap, smap, None))
         };
-        let bres = if al_truthy(is_wild) {
+        let bres = if al_truthy(&(is_wild)) {
             cons(None, None)
         } else {
             xal_aval_pat_binds(pat, "__xal_m", vmap, smap, None, None)
@@ -7915,10 +8015,10 @@ pub fn xal_emit_or_guard_alts(alts: Val, guard: Val, body: Val, nf: Val, int_var
 pub fn xal_dist_pat_or(pat: Val, cap: Val) -> Val {
     if (cap <= 0) {
         vec![pat]
-    } else if (pairp(pat) && al_truthy(xal_proper_list_p(pat)) && al_eq(head(pat), sym("or"))) {
+    } else if (pairp(pat) && al_truthy(&(xal_proper_list_p(pat))) && al_eq(head(pat), sym("or"))) {
         xal_dist_pat_or_alts(tail(pat), cap, None)
     } else if (pairp(pat) &&
-        al_truthy(xal_proper_list_p(pat)) &&
+        al_truthy(&(xal_proper_list_p(pat))) &&
         symbolp(head(pat)) &&
         (!(al_eq(head(pat), sym("quote")))) &&
         (!(al_eq(head(pat), sym("__xa_vec_lit"))))) {
@@ -7998,16 +8098,16 @@ pub fn xal_emit_match_clauses(clauses: Val, nf: Val, int_vars: Val, tenv: Val, b
             let body0 = al_at(sr, 4);
             let body = (if body0.is_none() { vec![None] } else { body0 });
             let top_or = if pairp(pat) {
-                (if al_truthy(xal_proper_list_p(pat)) { xaln_tag_p(pat, sym("or")) } else { None })
+                (if al_truthy(&(xal_proper_list_p(pat))) { xaln_tag_p(pat, sym("or")) } else { None })
             } else {
                 None
             };
-            let nested_or = (if (!al_truthy(top_or)) { xal_pat_has_or_p(pat) } else { None });
-            if (al_truthy(top_or) || al_truthy(nested_or)) {
-                let alts = (if al_truthy(top_or) { tail(pat) } else { xal_dist_pat_or(pat, 64) });
+            let nested_or = (if (!al_truthy(&(top_or))) { xal_pat_has_or_p(pat) } else { None });
+            if (al_truthy(&(top_or)) || al_truthy(&(nested_or))) {
+                let alts = (if al_truthy(&(top_or)) { tail(pat) } else { xal_dist_pat_or(pat, 64) });
                 if alts.is_none() {
                     xal_emit_match_clauses(tail(clauses), nf, int_vars, tenv, bvars, is_adt)
-                } else if al_truthy(hasg) {
+                } else if al_truthy(&(hasg)) {
                     concat("(let __xal_ofall := fun (_ : Unit) => ", xal_emit_match_clauses(tail(clauses), nf, int_vars, tenv, bvars, is_adt), "; ", xal_emit_or_guard_alts(xal_or_pat_flat_alts(alts, None), guard, body, nf, int_vars, tenv, bvars), ")")
                 } else {
                     xal_emit_match_clauses(xal_match_expand_or_tagged_rev(reverse(alts), tail(cl), tail(clauses)), nf, int_vars, tenv, bvars, is_adt)
@@ -8018,14 +8118,14 @@ pub fn xal_emit_match_clauses(clauses: Val, nf: Val, int_vars: Val, tenv: Val, b
                 let is_wild = if al_eq(pat, sym("_")) {
                     true
                 } else {
-                    (if (!al_truthy(from_or)) { (if al_eq(pat, true) { is_adt } else { None }) } else { None })
+                    (if (!al_truthy(&(from_or))) { (if al_eq(pat, true) { is_adt } else { None }) } else { None })
                 };
-                let conds = if al_truthy(is_wild) {
+                let conds = if al_truthy(&(is_wild)) {
                     None
                 } else {
                     reverse(xal_aval_pat_conds(pat, "__xal_m", vmap, smap, None))
                 };
-                let bres = if al_truthy(is_wild) {
+                let bres = if al_truthy(&(is_wild)) {
                     cons(None, None)
                 } else {
                     xal_aval_pat_binds(pat, "__xal_m", vmap, smap, None, None)
@@ -8034,7 +8134,7 @@ pub fn xal_emit_match_clauses(clauses: Val, nf: Val, int_vars: Val, tenv: Val, b
                 let new_bvs = xal_append_fast(tail(bres), bvars);
                 let iv2 = xal_remove_syms(tail(bres), int_vars);
                 let raw_bstr = xal_emit_progn(body, nf, iv2, tenv, new_bvs);
-                if al_truthy(hasg) {
+                if al_truthy(&(hasg)) {
                     let gstr = xal_emit_expr(guard, nf, iv2, tenv, new_bvs);
                     let next_str = xal_emit_match_clauses(tail(clauses), nf, int_vars, tenv, bvars, is_adt);
                     let gbody = xal_aval_wrap_binds_rev(rbnds, concat("(if aTruth ", gstr, " then ", raw_bstr, " else __xal_fall ())"));
@@ -8072,7 +8172,7 @@ pub fn xal_remove_sym(sym_2: Val, xs: Val, acc: Val) -> Val {
     if xs.is_none() {
         reverse(acc)
     } else {
-        xal_remove_sym(sym_2, tail(xs), (if al_truthy(xaln_tag_p(xs, sym_2)) { acc } else { cons(head(xs), acc) }))
+        xal_remove_sym(sym_2, tail(xs), (if al_truthy(&(xaln_tag_p(xs, sym_2))) { acc } else { cons(head(xs), acc) }))
     }
 }
 
@@ -8195,7 +8295,7 @@ pub fn xal_aval_union_member_pred(m: Val, tenv: Val) -> Val {
                 }
             }
         }
-    } else if (pairp(m) && al_truthy(xal_proper_list_p(m)) && symbolp(head(m))) {
+    } else if (pairp(m) && al_truthy(&(xal_proper_list_p(m))) && symbolp(head(m))) {
         let args = tail(m);
         let s = xal_unbang_type_str(head(m));
         if (s == "pid") {
@@ -8248,8 +8348,21 @@ pub fn xal_aval_type_pred_fn(ty: Val, tenv: Val) -> Val {
             None
         } else {
             let s = xal_unbang_type_str(ty);
-            if ((s == "i64") || (s == "int") || (s == "fixnum")) {
+            if (((s == "num") || (s == "number")) && (!smap.is_none()) && smap.contains_key(ty)) {
+                xal_struct_guard_pred(ty, smap.get(ty))
+            } else if (((s == "num") || (s == "number")) && (!dmap.is_none()) && dmap.contains_key(ty)) {
+                let disjs = xal_aval_data_tag_preds(ty, al_at(dmap.get(ty), 1), None);
+                if disjs.is_none() {
+                    "(fun _ => false)"
+                } else {
+                    concat("(fun __xal_v => ", xal_join(disjs, " || "), ")")
+                }
+            } else if ((s == "i64") || (s == "fixnum")) {
                 "aIn61"
+            } else if ((s == "int") || (s == "integer")) {
+                "aIsInt"
+            } else if ((s == "num") || (s == "number")) {
+                "aIsNum"
             } else if ((s == "f64") || (s == "float")) {
                 "aIsFloat"
             } else if ((s == "str") || (s == "string")) {
@@ -8293,7 +8406,7 @@ pub fn xal_aval_type_pred_fn(ty: Val, tenv: Val) -> Val {
                 None
             }
         }
-    } else if (pairp(ty) && al_truthy(xal_proper_list_p(ty)) && symbolp(head(ty))) {
+    } else if (pairp(ty) && al_truthy(&(xal_proper_list_p(ty))) && symbolp(head(ty))) {
         let hd = head(ty);
         let args = tail(ty);
         let s = xal_unbang_type_str(head(ty));
@@ -8315,7 +8428,7 @@ pub fn xal_aval_type_pred_fn(ty: Val, tenv: Val) -> Val {
         } else if (s == "pair") {
             "aIsPair"
         } else if (s == "vec") {
-            if ((xal_proper_list_len(args) == 2) && al_truthy(xal_vec_len_lit_p(head(tail(args))))) {
+            if ((xal_proper_list_len(args) == 2) && al_truthy(&(xal_vec_len_lit_p(head(tail(args)))))) {
                 concat("(aIsVecLen ", head(tail(args)).to_string(), ")")
             } else {
                 "aIsVec"
@@ -8323,31 +8436,31 @@ pub fn xal_aval_type_pred_fn(ty: Val, tenv: Val) -> Val {
         } else if (s == "vector") {
             "aIsVec"
         } else if (s == "i64-vec") {
-            if ((xal_proper_list_len(args) == 1) && al_truthy(xal_vec_len_lit_p(head(args)))) {
+            if ((xal_proper_list_len(args) == 1) && al_truthy(&(xal_vec_len_lit_p(head(args))))) {
                 concat("(aIsI64VecLen ", head(args).to_string(), ")")
             } else {
                 "aIsI64Vec"
             }
         } else if (s == "i32-vec") {
-            if ((xal_proper_list_len(args) == 1) && al_truthy(xal_vec_len_lit_p(head(args)))) {
+            if ((xal_proper_list_len(args) == 1) && al_truthy(&(xal_vec_len_lit_p(head(args))))) {
                 concat("(aIsI32VecLen ", head(args).to_string(), ")")
             } else {
                 "aIsI32Vec"
             }
         } else if (s == "u8-vec") {
-            if ((xal_proper_list_len(args) == 1) && al_truthy(xal_vec_len_lit_p(head(args)))) {
+            if ((xal_proper_list_len(args) == 1) && al_truthy(&(xal_vec_len_lit_p(head(args))))) {
                 concat("(aIsU8VecLen ", head(args).to_string(), ")")
             } else {
                 "aIsU8Vec"
             }
         } else if (s == "f64-vec") {
-            if ((xal_proper_list_len(args) == 1) && al_truthy(xal_vec_len_lit_p(head(args)))) {
+            if ((xal_proper_list_len(args) == 1) && al_truthy(&(xal_vec_len_lit_p(head(args))))) {
                 concat("(aIsF64VecLen ", head(args).to_string(), ")")
             } else {
                 "aIsF64Vec"
             }
         } else if (s == "f32-vec") {
-            if ((xal_proper_list_len(args) == 1) && al_truthy(xal_vec_len_lit_p(head(args)))) {
+            if ((xal_proper_list_len(args) == 1) && al_truthy(&(xal_vec_len_lit_p(head(args))))) {
                 concat("(aIsF32VecLen ", head(args).to_string(), ")")
             } else {
                 "aIsF32Vec"
@@ -8391,7 +8504,7 @@ pub fn xal_aval_wrap_val_guard(ty: Val, val_expr: Val, body_expr: Val, tenv: Val
     let u = xal_unwrap_opt_type(ty, None);
     let is_opt = head(u);
     let inner = xal_unwrap_struct_type(tail(u), tenv);
-    let unm_fn = (if al_truthy(is_opt) { "aGuardOptUnmodelled" } else { "aGuardUnmodelled" });
+    let unm_fn = (if al_truthy(&(is_opt)) { "aGuardOptUnmodelled" } else { "aGuardUnmodelled" });
     if inner.is_none() {
         body_expr
     } else if symbolp(inner) {
@@ -8399,11 +8512,11 @@ pub fn xal_aval_wrap_val_guard(ty: Val, val_expr: Val, body_expr: Val, tenv: Val
             body_expr
         } else {
             let s = xal_unbang_type_str(inner);
-            if ((s == "i64") || (s == "int") || (s == "fixnum")) {
-                if al_truthy(is_opt) {
+            if ((s == "i64") || (s == "fixnum")) {
+                if al_truthy(&(is_opt)) {
                     concat("(aGuardTy (aIsOpt aIn61 ", val_expr, ") ", val_expr, " ", body_expr, ")")
                 } else {
-                    concat("(aGuard (", (if al_truthy(allow_big) { "aIn64" } else { "aIn61" }), " ", val_expr, ") ", body_expr, ")")
+                    concat("(aGuard (", (if al_truthy(&(allow_big)) { "aIn64" } else { "aIn61" }), " ", val_expr, ") ", body_expr, ")")
                 }
             } else if ((s == "bool") || (s == "boolean") || (s == "any") || (s == "val")) {
                 body_expr
@@ -8413,35 +8526,35 @@ pub fn xal_aval_wrap_val_guard(ty: Val, val_expr: Val, body_expr: Val, tenv: Val
                 let p = xal_aval_type_pred_fn(inner, tenv);
                 if p.is_none() {
                     concat("(", unm_fn, " \"guard-unknown\" ", val_expr, " ", body_expr, ")")
-                } else if al_truthy(is_opt) {
+                } else if al_truthy(&(is_opt)) {
                     concat("(aGuardTy (aIsOpt ", p, " ", val_expr, ") ", val_expr, " ", body_expr, ")")
                 } else {
                     concat("(aGuardTy (", p, " ", val_expr, ") ", val_expr, " ", body_expr, ")")
                 }
             }
         }
-    } else if (pairp(inner) && al_truthy(xal_proper_list_p(inner)) && symbolp(head(inner))) {
+    } else if (pairp(inner) && al_truthy(&(xal_proper_list_p(inner))) && symbolp(head(inner))) {
         let hd = head(inner);
         let args = tail(inner);
         let s = xal_unbang_type_str(head(inner));
         if ((s == "values") || (s == "struct")) {
             body_expr
         } else if (s == "pid") {
-            if al_truthy(is_opt) {
+            if al_truthy(&(is_opt)) {
                 concat("(aGuardTy (aIsOpt aIsPid ", val_expr, ") ", val_expr, " ", body_expr, ")")
             } else {
                 concat("(aGuardTy (aIsPid ", val_expr, ") ", val_expr, " ", body_expr, ")")
             }
         } else if (s == "or") {
             let p = xal_aval_type_pred_fn(inner, tenv);
-            if al_truthy(is_opt) {
+            if al_truthy(&(is_opt)) {
                 concat("(aGuardUnion (aIsOpt ", p, " ", val_expr, ") ", val_expr, " ", body_expr, ")")
             } else {
                 concat("(aGuardUnion (", p, " ", val_expr, ") ", val_expr, " ", body_expr, ")")
             }
         } else if (s == "tuple") {
             let n = xal_proper_list_len(args);
-            if al_truthy(is_opt) {
+            if al_truthy(&(is_opt)) {
                 concat("(aGuardTy (aIsOpt (aIsTuple ", n.to_string(), ") ", val_expr, ") ", val_expr, " ", body_expr, ")")
             } else {
                 concat("(aGuardTy (aIsTuple ", n.to_string(), " ", val_expr, ") ", val_expr, " ", body_expr, ")")
@@ -8454,13 +8567,13 @@ pub fn xal_aval_wrap_val_guard(ty: Val, val_expr: Val, body_expr: Val, tenv: Val
             (s == "vector") ||
             (s == "pvec") ||
             (s == "map") ||
-            al_truthy(xal_packed_vec_base_p(s)) ||
+            al_truthy(&(xal_packed_vec_base_p(s))) ||
             ((!smap.is_none()) && smap.contains_key(hd)) ||
             ((!dmap.is_none()) && dmap.contains_key(hd))) {
             let p = xal_aval_type_pred_fn(inner, tenv);
             if p.is_none() {
                 concat("(", unm_fn, " \"guard-unknown\" ", val_expr, " ", body_expr, ")")
-            } else if al_truthy(is_opt) {
+            } else if al_truthy(&(is_opt)) {
                 concat("(aGuardTy (aIsOpt ", p, " ", val_expr, ") ", val_expr, " ", body_expr, ")")
             } else {
                 concat("(aGuardTy (", p, " ", val_expr, ") ", val_expr, " ", body_expr, ")")
@@ -8487,7 +8600,7 @@ pub fn xal_aval_wrap_params_guards(names: Val, types: Val, body_expr: Val, tenv:
 pub fn xal_aval_wrap_ret_guard_def(ret_ty: Val, bstr: Val, tenv: Val) -> Val {
     if ret_ty.is_none() {
         bstr
-    } else if al_truthy(xal_i64_type_p(ret_ty)) {
+    } else if al_truthy(&(xal_i64_type_p(ret_ty))) {
         concat("(aRet61 ", bstr, ")")
     } else {
         let g = xal_aval_wrap_val_guard(ret_ty, "__xal_ret", "__xal_ret", tenv, None);
@@ -8503,11 +8616,11 @@ pub fn xal_aval_wrap_ret_guard_def(ret_ty: Val, bstr: Val, tenv: Val) -> Val {
 pub fn xal_emit_mv_let(vars: Val, prod: Val, body: Val, nf: Val, int_vars: Val, tenv: Val, bvars: Val) -> Val {
     let vs = xal_mv_binder_syms(vars, None);
     let lit_vals = if pairp(prod) {
-        (if al_truthy(xaln_tag_p(prod, sym("values"))) { xal_proper_list_p(prod) } else { None })
+        (if al_truthy(&(xaln_tag_p(prod, sym("values")))) { xal_proper_list_p(prod) } else { None })
     } else {
         None
     };
-    let pes = if al_truthy(lit_vals) {
+    let pes = if al_truthy(&(lit_vals)) {
         xal_emit_expr_list(tail(prod), nf, int_vars, tenv, bvars, None)
     } else {
         vec![xal_emit_expr(prod, nf, int_vars, tenv, bvars)]
@@ -8553,6 +8666,8 @@ pub fn xal_builtin_unary(op: Val) -> Val {
         "aPairp"
     } else if __xar_case_k == sym("numberp") {
         "aNumP"
+    } else if __xar_case_k == sym("fixnump") {
+        "aIsFix61"
     } else if __xar_case_k == sym("symbolp") {
         "aSymP"
     } else if __xar_case_k == sym("stringp") {
@@ -8763,7 +8878,7 @@ pub fn xal_emit_lambda_capture_vals(bvars: Val, seen: Val, int_vars: Val, acc: V
         if seen.contains_key(v) {
             xal_emit_lambda_capture_vals(tail(bvars), seen, int_vars, acc)
         } else {
-            let vstr = if ((!int_vars.is_none()) && al_truthy(member(v, int_vars))) {
+            let vstr = if ((!int_vars.is_none()) && al_truthy(&(member(v, int_vars)))) {
                 concat("(AVal.int ", xal_lean_var(v), ")")
             } else {
                 xal_lean_var(v)
@@ -8786,7 +8901,7 @@ pub fn xal_emit_lambda_guarded(li: Val, nf: Val, int_vars: Val, tenv: Val, bvars
     let bvars2 = xal_append_fast(params, bvars);
     let iv2 = xal_remove_syms(params, int_vars);
     let raw = xal_emit_progn(body, nf, iv2, tenv, bvars2);
-    let rbody = (if al_truthy(has_ret) { xal_aval_wrap_ret_guard_def(ret_ty, raw, tenv) } else { raw });
+    let rbody = (if al_truthy(&(has_ret)) { xal_aval_wrap_ret_guard_def(ret_ty, raw, tenv) } else { raw });
     xal_aval_wrap_params_guards(pnames, ptypes, rbody, tenv, None)
 }
 
@@ -8801,9 +8916,9 @@ pub fn xal_emit_expr(expr: Val, nf: Val, int_vars: Val, tenv: Val, bvars: Val) -
     } else if stringp(expr) {
         concat("(AVal.str ", xal_lean_str(expr), ")")
     } else if symbolp(expr) {
-        if ((!int_vars.is_none()) && al_truthy(member(expr, int_vars))) {
+        if ((!int_vars.is_none()) && al_truthy(&(member(expr, int_vars)))) {
             concat("(AVal.int ", xal_lean_var(expr), ")")
-        } else if al_truthy(member(expr, bvars)) {
+        } else if al_truthy(&(member(expr, bvars))) {
             xal_lean_var(expr)
         } else {
             let vmap = xal_tenv_vmap(tenv);
@@ -8836,7 +8951,7 @@ pub fn xal_emit_expr(expr: Val, nf: Val, int_vars: Val, tenv: Val, bvars: Val) -
             }
         } else if al_eq(hd, sym("quote")) {
             xal_emit_datum(head(args))
-        } else if (al_eq(hd, sym("__xa_vec_lit")) && al_truthy(xal_proper_list_p(args))) {
+        } else if (al_eq(hd, sym("__xa_vec_lit")) && al_truthy(&(xal_proper_list_p(args)))) {
             concat("(AVal.vec [", xal_join(xal_emit_datum_list(args, None), ", "), "])")
         } else if al_eq(hd, sym("lambda")) {
             let li = xal_parse_lambda_form(expr);
@@ -8994,13 +9109,13 @@ pub fn xal_emit_expr(expr: Val, nf: Val, int_vars: Val, tenv: Val, bvars: Val) -
         } else if ((al_eq(hd, sym("fxshl")) || al_eq(hd, sym("fxshr"))) &&
             (xal_proper_list_len(args) == 2) &&
             numberp(nth(1, args)) &&
-            (!(al_truthy(xal_safe_const_for_cmp(nth(1, args), true))))) {
+            (!(al_truthy(&(xal_safe_const_for_cmp(nth(1, args), true)))))) {
             concat("(", (if al_eq(hd, sym("fxshl")) { "aFxShlLit" } else { "aFxShrLit" }), " ", xal_emit_expr(nth(0, args), nf, int_vars, tenv, bvars), " ", xal_lean_int(nth(1, args)), ")")
         } else if ((!xal_builtin_binary(hd).is_none()) && (xal_proper_list_len(args) == 2)) {
             concat("(", xal_builtin_binary(hd), " ", xal_emit_expr(nth(0, args), nf, int_vars, tenv, bvars), " ", xal_emit_expr(nth(1, args), nf, int_vars, tenv, bvars), ")")
         } else if ((!xal_builtin_ternary(hd).is_none()) && (xal_proper_list_len(args) == 3)) {
             concat("(", xal_builtin_ternary(hd), " ", xal_emit_expr(nth(0, args), nf, int_vars, tenv, bvars), " ", xal_emit_expr(nth(1, args), nf, int_vars, tenv, bvars), " ", xal_emit_expr(nth(2, args), nf, int_vars, tenv, bvars), ")")
-        } else if al_truthy({
+        } else if al_truthy(&({
             let vmap = xal_tenv_vmap(tenv);
             (
                 (!vmap.is_none()) &&
@@ -9009,7 +9124,7 @@ pub fn xal_emit_expr(expr: Val, nf: Val, int_vars: Val, tenv: Val, bvars: Val) -
                     (xal_proper_list_len(args) == xal_proper_list_len(al_at(vmap.get(hd), 2)))
                 )
             )
-        }) {
+        })) {
             let vi = xal_tenv_vmap(tenv).get(hd);
             let tag = xal_data_tag(al_at(vi, 0), al_at(vi, 1));
             let es = xal_emit_expr_list(args, nf, int_vars, tenv, bvars, None);
@@ -9019,7 +9134,7 @@ pub fn xal_emit_expr(expr: Val, nf: Val, int_vars: Val, tenv: Val, bvars: Val) -
             let lname = xal_lean_ident(hd);
             let es = xal_emit_expr_list(args, nf, int_vars, tenv, bvars, None);
             let need_f = nf.contains_key(hd);
-            let all_args = (if al_truthy(need_f) { cons("fuel", es) } else { es });
+            let all_args = (if al_truthy(&(need_f)) { cons("fuel", es) } else { es });
             if all_args.is_none() {
                 lname
             } else {
@@ -9176,8 +9291,8 @@ pub fn xal_emit_int_expr(expr: Val) -> Val {
             let cl0 = xal_emit_int_expr(nth(1, c));
             let cr0 = xal_emit_int_expr(nth(2, c));
             let is_fx = xal_fx_cmp_op_p(head(c));
-            let cl = (if al_truthy(is_fx) { concat("(aFxWrap ", cl0, ")") } else { cl0 });
-            let cr = (if al_truthy(is_fx) { concat("(aFxWrap ", cr0, ")") } else { cr0 });
+            let cl = (if al_truthy(&(is_fx)) { concat("(aFxWrap ", cl0, ")") } else { cl0 });
+            let cr = (if al_truthy(&(is_fx)) { concat("(aFxWrap ", cr0, ")") } else { cr0 });
             concat("(if ", cl, " ", cop, " ", cr, " then ", xal_emit_int_expr(nth(1, args)), " else ", xal_emit_int_expr(nth(2, args)), ")")
         } else if (al_eq(hd, sym("let")) || al_eq(hd, sym("par-let"))) {
             xal_emit_int_let(head(args), head(tail(args)))
@@ -9236,9 +9351,9 @@ pub fn xal_lean_pascal_loop(s: Val, i: Val, n: Val, cap: Val, acc: Val) -> Val {
         let c = al_at(s, i);
         if ((c == 45) || (c == 95) || (c == 46) || (c == 47)) {
             xal_lean_pascal_loop(s, al_wrap((i + 1)), n, true, acc)
-        } else if (al_truthy(cap) && (c >= 97) && (c <= 122)) {
+        } else if (al_truthy(&(cap)) && (c >= 97) && (c <= 122)) {
             xal_lean_pascal_loop(s, al_wrap((i + 1)), n, None, cons(bytes_byte(al_wrap((c - 32))), acc))
-        } else if al_truthy(xal_is_ident_char(c)) {
+        } else if al_truthy(&(xal_is_ident_char(c))) {
             xal_lean_pascal_loop(s, al_wrap((i + 1)), n, None, cons(string_ref(s, i), acc))
         } else {
             xal_lean_pascal_loop(s, al_wrap((i + 1)), n, None, cons(xal_san_char(c), acc))
@@ -9291,7 +9406,7 @@ pub fn xal_scalar_kind(ty: Val) -> Val {
         None
     } else {
         let s = string_downcase(ty.to_string());
-        if ((s == "i64") || (s == "int") || (s == "fixnum")) {
+        if ((s == "i64") || (s == "int") || (s == "integer") || (s == "fixnum")) {
             sym("int")
         } else if ((s == "f64") || (s == "float")) {
             sym("float")
@@ -9313,7 +9428,7 @@ pub fn xal_list_kind_p(k: Val) -> Val {
 /// Extracts instantiated type-argument kinds from a parameterized `(data ...)` or `(struct ...)` kind.
 pub fn xal_kind_targs(k: Val) -> Val {
     if (pairp(k) &&
-        (al_truthy(xaln_tag_p(k, sym("data"))) || al_truthy(xaln_tag_p(k, sym("struct")))) &&
+        (al_truthy(&(xaln_tag_p(k, sym("data")))) || al_truthy(&(xaln_tag_p(k, sym("struct"))))) &&
         pairp(tail(k)) &&
         pairp(tail(tail(k)))) {
         nth(2, k)
@@ -9359,7 +9474,7 @@ fn xal_darec_all_params(darec: Val) -> Val {
 /// Resolves an Alien type expression under generic type-parameter bindings into an internal kind descriptor.
 pub fn xal_type_kind_in(ty: Val, tp_env: Val, smap: Val, dmap: Val, allow_aval: Val) -> Val {
     if ty.is_none() {
-        if al_truthy(allow_aval) {
+        if al_truthy(&(allow_aval)) {
             sym("aval")
         } else {
             None
@@ -9389,11 +9504,11 @@ pub fn xal_type_kind_in(ty: Val, tp_env: Val, smap: Val, dmap: Val, allow_aval: 
                     vec![sym("data"), ty, None]
                 } else if ((!smap.is_none()) &&
                     smap.contains_key(ty) &&
-                    al_truthy(al_at(smap.get(ty), 3)) &&
+                    al_truthy(&(al_at(smap.get(ty), 3))) &&
                     xal_srec_all_params(smap.get(ty)).is_none()) {
                     vec![sym("struct"), ty, None]
                 } else {
-                    if al_truthy(allow_aval) {
+                    if al_truthy(&(allow_aval)) {
                         sym("aval")
                     } else {
                         None
@@ -9401,7 +9516,7 @@ pub fn xal_type_kind_in(ty: Val, tp_env: Val, smap: Val, dmap: Val, allow_aval: 
                 }
             }
         }
-    } else if (pairp(ty) && al_truthy(xal_proper_list_p(ty)) && symbolp(head(ty))) {
+    } else if (pairp(ty) && al_truthy(&(xal_proper_list_p(ty))) && symbolp(head(ty))) {
         let hd = head(ty);
         let targs = tail(ty);
         let tlen = xal_proper_list_len(tail(ty));
@@ -9409,22 +9524,22 @@ pub fn xal_type_kind_in(ty: Val, tp_env: Val, smap: Val, dmap: Val, allow_aval: 
         if ((string_downcase(hd.to_string()) == "list") && (tlen == 1)) {
             let ik = xal_type_kind_in(head(targs), tp_env, smap, dmap, true);
             vec![sym("list"), (if ik.is_none() { sym("aval") } else { ik })]
-        } else if ((hs == "i64-vec") && (tlen == 1) && al_truthy(xal_vec_len_lit_p(head(targs)))) {
+        } else if ((hs == "i64-vec") && (tlen == 1) && al_truthy(&(xal_vec_len_lit_p(head(targs))))) {
             sym("i64vec")
-        } else if ((hs == "f64-vec") && (tlen == 1) && al_truthy(xal_vec_len_lit_p(head(targs)))) {
+        } else if ((hs == "f64-vec") && (tlen == 1) && al_truthy(&(xal_vec_len_lit_p(head(targs))))) {
             sym("f64vec")
-        } else if ((hs == "f32-vec") && (tlen == 1) && al_truthy(xal_vec_len_lit_p(head(targs)))) {
+        } else if ((hs == "f32-vec") && (tlen == 1) && al_truthy(&(xal_vec_len_lit_p(head(targs))))) {
             sym("f32vec")
-        } else if ((hs == "i32-vec") && (tlen == 1) && al_truthy(xal_vec_len_lit_p(head(targs)))) {
+        } else if ((hs == "i32-vec") && (tlen == 1) && al_truthy(&(xal_vec_len_lit_p(head(targs))))) {
             sym("i32vec")
-        } else if ((hs == "u8-vec") && (tlen == 1) && al_truthy(xal_vec_len_lit_p(head(targs)))) {
+        } else if ((hs == "u8-vec") && (tlen == 1) && al_truthy(&(xal_vec_len_lit_p(head(targs))))) {
             sym("u8vec")
         } else if (((hs == "vec") && ((tlen == 1) || (tlen == 2))) ||
             (((hs == "pvec") || (hs == "?") || (hs == "pid")) && (tlen == 1)) ||
             (((hs == "map") || (hs == "pair")) && (tlen == 2)) ||
             (((hs == "tuple") || (hs == "values")) && (tlen >= 1)) ||
             ((hs == "or") && (tlen >= 2))) {
-            if al_truthy(allow_aval) {
+            if al_truthy(&(allow_aval)) {
                 sym("aval")
             } else {
                 None
@@ -9433,31 +9548,31 @@ pub fn xal_type_kind_in(ty: Val, tp_env: Val, smap: Val, dmap: Val, allow_aval: 
             let all_ps = xal_darec_all_params(dmap.get(hd));
             if ((!all_ps.is_none()) &&
                 (tlen == xal_proper_list_len(all_ps)) &&
-                al_truthy(xal_eff_args_pure_p(targs, all_ps))) {
+                al_truthy(&(xal_eff_args_pure_p(targs, all_ps)))) {
                 let vtargs = xal_filter_type_args(targs, all_ps, None);
                 xal_let_ok_nil((ksr(xal_type_kind_list(vtargs, tp_env, smap, dmap, allow_aval, None)))(), vec![sym("data"), hd, ksr])
             } else {
                 None
             }
-        } else if ((!smap.is_none()) && smap.contains_key(hd) && al_truthy(al_at(smap.get(hd), 3))) {
+        } else if ((!smap.is_none()) && smap.contains_key(hd) && al_truthy(&(al_at(smap.get(hd), 3)))) {
             let all_ps = xal_srec_all_params(smap.get(hd));
             if ((!all_ps.is_none()) &&
                 (tlen == xal_proper_list_len(all_ps)) &&
-                al_truthy(xal_eff_args_pure_p(targs, all_ps))) {
+                al_truthy(&(xal_eff_args_pure_p(targs, all_ps)))) {
                 let vtargs = xal_filter_type_args(targs, all_ps, None);
                 xal_let_ok_nil((ksr(xal_type_kind_list(vtargs, tp_env, smap, dmap, allow_aval, None)))(), vec![sym("struct"), hd, ksr])
             } else {
                 None
             }
         } else {
-            if al_truthy(allow_aval) {
+            if al_truthy(&(allow_aval)) {
                 sym("aval")
             } else {
                 None
             }
         }
     } else {
-        if al_truthy(allow_aval) {
+        if al_truthy(&(allow_aval)) {
             sym("aval")
         } else {
             None
@@ -9510,7 +9625,7 @@ pub fn xal_aval_field_guarded_p(ty: Val, tps: Val, tp_env: Val, smap: Val, dmap:
 pub fn xal_any_aval_field_guarded_p(ftypes: Val, tps: Val, tp_env: Val, smap: Val, dmap: Val) -> Val {
     if ftypes.is_none() {
         None
-    } else if al_truthy(xal_aval_field_guarded_p(head(ftypes), tps, tp_env, smap, dmap)) {
+    } else if al_truthy(&(xal_aval_field_guarded_p(head(ftypes), tps, tp_env, smap, dmap))) {
         true
     } else {
         xal_any_aval_field_guarded_p(tail(ftypes), tps, tp_env, smap, dmap)
@@ -9533,7 +9648,7 @@ pub fn xal_kind_lean_args(ks: Val, acc: Val) -> Val {
 
 /// Renders an internal type-kind descriptor to Lean 4 type syntax, parenthesizing compound types in arg position.
 pub fn xal_kind_lean_type_inner(k: Val, top_p: Val) -> Val {
-    if (pairp(k) && al_truthy(xaln_tag_p(k, sym("utd")))) {
+    if (pairp(k) && al_truthy(&(xaln_tag_p(k, sym("utd"))))) {
         xal_kind_lean_type_inner(tail(k), top_p)
     } else if al_eq(k, sym("int")) {
         "Int"
@@ -9546,32 +9661,33 @@ pub fn xal_kind_lean_type_inner(k: Val, top_p: Val) -> Val {
     } else if al_eq(k, sym("aval")) {
         "AVal"
     } else if (al_eq(k, sym("i64vec")) || al_eq(k, sym("i32vec")) || al_eq(k, sym("u8vec"))) {
-        if al_truthy(top_p) {
+        if al_truthy(&(top_p)) {
             "List Int"
         } else {
             "(List Int)"
         }
     } else if (al_eq(k, sym("f32vec")) || al_eq(k, sym("f64vec"))) {
-        if al_truthy(top_p) {
+        if al_truthy(&(top_p)) {
             "List Float"
         } else {
             "(List Float)"
         }
-    } else if al_truthy(xal_list_kind_p(k)) {
+    } else if al_truthy(&(xal_list_kind_p(k))) {
         let inner = concat("List ", xal_kind_lean_type_inner(head(tail(k)), None));
-        if al_truthy(top_p) {
+        if al_truthy(&(top_p)) {
             inner
         } else {
             concat("(", inner, ")")
         }
-    } else if (pairp(k) && (al_truthy(xaln_tag_p(k, sym("data"))) || al_truthy(xaln_tag_p(k, sym("struct"))))) {
+    } else if (pairp(k) &&
+        (al_truthy(&(xaln_tag_p(k, sym("data")))) || al_truthy(&(xaln_tag_p(k, sym("struct")))))) {
         let base = xal_lean_type_ident(head(tail(k)));
         let targs = xal_kind_targs(k);
         if targs.is_none() {
             base
         } else {
             let inner = concat(base, " ", xal_join(xal_kind_lean_args(targs, None), " "));
-            if al_truthy(top_p) {
+            if al_truthy(&(top_p)) {
                 inner
             } else {
                 concat("(", inner, ")")
@@ -9605,7 +9721,7 @@ pub fn xal_type_to_lean_inner(ty: Val, tpset: Val, smap: Val, dmap: Val, top_p: 
             xal_lean_ident(ty)
         } else {
             let s = xal_unbang_type_str(ty);
-            if ((s == "i64") || (s == "int") || (s == "fixnum")) {
+            if ((s == "i64") || (s == "int") || (s == "integer") || (s == "fixnum")) {
                 "Int"
             } else if (s == "bool") {
                 "Bool"
@@ -9614,19 +9730,19 @@ pub fn xal_type_to_lean_inner(ty: Val, tpset: Val, smap: Val, dmap: Val, top_p: 
             } else if ((s == "f64") || (s == "float")) {
                 "Float"
             } else if ((s == "i64-vec") || (s == "i32-vec") || (s == "u8-vec")) {
-                if al_truthy(top_p) {
+                if al_truthy(&(top_p)) {
                     "List Int"
                 } else {
                     "(List Int)"
                 }
             } else if ((s == "f32-vec") || (s == "f64-vec")) {
-                if al_truthy(top_p) {
+                if al_truthy(&(top_p)) {
                     "List Float"
                 } else {
                     "(List Float)"
                 }
             } else if (s == "list") {
-                if al_truthy(top_p) {
+                if al_truthy(&(top_p)) {
                     "List AVal"
                 } else {
                     "(List AVal)"
@@ -9639,30 +9755,30 @@ pub fn xal_type_to_lean_inner(ty: Val, tpset: Val, smap: Val, dmap: Val, top_p: 
                 "AVal"
             }
         }
-    } else if (pairp(ty) && al_truthy(xal_proper_list_p(ty)) && symbolp(head(ty))) {
+    } else if (pairp(ty) && al_truthy(&(xal_proper_list_p(ty))) && symbolp(head(ty))) {
         let hd = head(ty);
         let targs = tail(ty);
         let tlen = xal_proper_list_len(tail(ty));
         let hs = xal_unbang_type_str(head(ty));
         if ((string_downcase(hd.to_string()) == "list") && (tlen == 1)) {
             let inner = concat("List ", xal_type_to_lean_inner(head(targs), tpset, smap, dmap, None));
-            if al_truthy(top_p) {
+            if al_truthy(&(top_p)) {
                 inner
             } else {
                 concat("(", inner, ")")
             }
         } else if (((hs == "i64-vec") || (hs == "i32-vec") || (hs == "u8-vec")) &&
             (tlen == 1) &&
-            al_truthy(xal_vec_len_lit_p(head(targs)))) {
-            if al_truthy(top_p) {
+            al_truthy(&(xal_vec_len_lit_p(head(targs))))) {
+            if al_truthy(&(top_p)) {
                 "List Int"
             } else {
                 "(List Int)"
             }
         } else if (((hs == "f32-vec") || (hs == "f64-vec")) &&
             (tlen == 1) &&
-            al_truthy(xal_vec_len_lit_p(head(targs)))) {
-            if al_truthy(top_p) {
+            al_truthy(&(xal_vec_len_lit_p(head(targs))))) {
+            if al_truthy(&(top_p)) {
                 "List Float"
             } else {
                 "(List Float)"
@@ -9683,7 +9799,7 @@ pub fn xal_type_to_lean_inner(ty: Val, tpset: Val, smap: Val, dmap: Val, top_p: 
                 base
             } else {
                 let inner = concat(base, " ", xal_join(astrs, " "));
-                if al_truthy(top_p) {
+                if al_truthy(&(top_p)) {
                     inner
                 } else {
                     concat("(", inner, ")")
@@ -9691,7 +9807,7 @@ pub fn xal_type_to_lean_inner(ty: Val, tpset: Val, smap: Val, dmap: Val, top_p: 
             }
         } else if ((!smap.is_none()) &&
             smap.contains_key(hd) &&
-            al_truthy(al_at(smap.get(hd), 3)) &&
+            al_truthy(&(al_at(smap.get(hd), 3))) &&
             (tlen == xal_proper_list_len(xal_srec_all_params(smap.get(hd))))) {
             let base = xal_lean_type_ident(hd);
             let vtargs = xal_filter_type_args(targs, xal_srec_all_params(smap.get(hd)), None);
@@ -9700,7 +9816,7 @@ pub fn xal_type_to_lean_inner(ty: Val, tpset: Val, smap: Val, dmap: Val, top_p: 
                 base
             } else {
                 let inner = concat(base, " ", xal_join(astrs, " "));
-                if al_truthy(top_p) {
+                if al_truthy(&(top_p)) {
                     inner
                 } else {
                     concat("(", inner, ")")
@@ -9739,7 +9855,7 @@ pub fn xal_type_decidable_eq_memo(ty: Val, tpset: Val, smap: Val, dmap: Val, dep
                 (None, memo)
             } else if ((!smap.is_none()) &&
                 smap.contains_key(ty) &&
-                al_truthy(al_at(smap.get(ty), 3)) &&
+                al_truthy(&(al_at(smap.get(ty), 3))) &&
                 xal_srec_all_params(smap.get(ty)).is_none()) {
                 xal_decl_decidable_eq_memo(sym("struct"), smap.get(ty), smap, dmap, al_wrap((depth - 1)), memo)
             } else if ((!dmap.is_none()) && dmap.contains_key(ty) && xal_darec_all_params(dmap.get(ty)).is_none()) {
@@ -9748,7 +9864,7 @@ pub fn xal_type_decidable_eq_memo(ty: Val, tpset: Val, smap: Val, dmap: Val, dep
                 (true, memo)
             }
         }
-    } else if (pairp(ty) && al_truthy(xal_proper_list_p(ty)) && symbolp(head(ty))) {
+    } else if (pairp(ty) && al_truthy(&(xal_proper_list_p(ty))) && symbolp(head(ty))) {
         let hd = head(ty);
         let targs = tail(ty);
         let tlen = xal_proper_list_len(tail(ty));
@@ -9757,11 +9873,11 @@ pub fn xal_type_decidable_eq_memo(ty: Val, tpset: Val, smap: Val, dmap: Val, dep
             xal_type_decidable_eq_memo(head(targs), tpset, smap, dmap, al_wrap((depth - 1)), memo)
         } else if (((hs == "f32-vec") || (hs == "f64-vec")) &&
             (tlen == 1) &&
-            al_truthy(xal_vec_len_lit_p(head(targs)))) {
+            al_truthy(&(xal_vec_len_lit_p(head(targs))))) {
             (None, memo)
         } else if (((hs == "i64-vec") || (hs == "i32-vec") || (hs == "u8-vec")) &&
             (tlen == 1) &&
-            al_truthy(xal_vec_len_lit_p(head(targs)))) {
+            al_truthy(&(xal_vec_len_lit_p(head(targs))))) {
             (true, memo)
         } else if (((hs == "vec") && ((tlen == 1) || (tlen == 2))) ||
             (((hs == "pvec") || (hs == "?") || (hs == "pid")) && (tlen == 1)) ||
@@ -9771,11 +9887,11 @@ pub fn xal_type_decidable_eq_memo(ty: Val, tpset: Val, smap: Val, dmap: Val, dep
             (true, memo)
         } else if ((!smap.is_none()) &&
             smap.contains_key(hd) &&
-            al_truthy(al_at(smap.get(hd), 3)) &&
+            al_truthy(&(al_at(smap.get(hd), 3))) &&
             (tlen == xal_proper_list_len(xal_srec_all_params(smap.get(hd))))) {
             let vtargs = xal_filter_type_args(targs, xal_srec_all_params(smap.get(hd)), None);
             let (ok, next) = xal_decl_decidable_eq_memo(sym("struct"), smap.get(hd), smap, dmap, al_wrap((depth - 1)), memo);
-            if al_truthy(ok) {
+            if al_truthy(&(ok)) {
                 xal_all_decidable_eq_memo(vtargs, tpset, smap, dmap, al_wrap((depth - 1)), next)
             } else {
                 (None, next)
@@ -9785,7 +9901,7 @@ pub fn xal_type_decidable_eq_memo(ty: Val, tpset: Val, smap: Val, dmap: Val, dep
             (tlen == xal_proper_list_len(xal_darec_all_params(dmap.get(hd))))) {
             let vtargs = xal_filter_type_args(targs, xal_darec_all_params(dmap.get(hd)), None);
             let (ok, next) = xal_decl_decidable_eq_memo(sym("data"), dmap.get(hd), smap, dmap, al_wrap((depth - 1)), memo);
-            if al_truthy(ok) {
+            if al_truthy(&(ok)) {
                 xal_all_decidable_eq_memo(vtargs, tpset, smap, dmap, al_wrap((depth - 1)), next)
             } else {
                 (None, next)
@@ -9809,7 +9925,7 @@ pub fn xal_decl_decidable_eq_memo(tag: Val, rec: Val, smap: Val, dmap: Val, dept
 } else {
     xal_data_decidable_eq_memo(al_at(rec, 1), al_at(rec, 2), smap, dmap, depth, memo)
 };
-        (ok, map_put(next, key, (if al_truthy(ok) { sym("yes") } else { sym("no") })))
+        (ok, map_put(next, key, (if al_truthy(&(ok)) { sym("yes") } else { sym("no") })))
     } else {
         (al_eq(hit, sym("yes")), memo)
     }
@@ -9821,7 +9937,7 @@ pub fn xal_all_decidable_eq_memo(ftypes: Val, tpset: Val, smap: Val, dmap: Val, 
         (true, memo)
     } else {
         let (ok, next) = xal_type_decidable_eq_memo(head(ftypes), tpset, smap, dmap, depth, memo);
-        if al_truthy(ok) {
+        if al_truthy(&(ok)) {
             xal_all_decidable_eq_memo(tail(ftypes), tpset, smap, dmap, depth, next)
         } else {
             (None, next)
@@ -9841,7 +9957,7 @@ pub fn xal_kind_list_decidable_eq_p(ks: Val, smap: Val, dmap: Val) -> Val {
         true
     } else if (al_eq(head(ks), sym("bool")) || al_eq(head(ks), sym("tbool"))) {
         None
-    } else if al_truthy(xal_kind_decidable_eq_p(head(ks), smap, dmap)) {
+    } else if al_truthy(&(xal_kind_decidable_eq_p(head(ks), smap, dmap))) {
         xal_kind_list_decidable_eq_p(tail(ks), smap, dmap)
     } else {
         None
@@ -9859,7 +9975,7 @@ pub fn xal_tyexpr_has_bool_p(ty: Val, smap: Val, dmap: Val, depth: Val) -> Val {
         let s = xal_unbang_type_str(ty);
         if (s == "bool") {
             true
-        } else if ((!smap.is_none()) && smap.contains_key(ty) && al_truthy(al_at(smap.get(ty), 3))) {
+        } else if ((!smap.is_none()) && smap.contains_key(ty) && al_truthy(&(al_at(smap.get(ty), 3)))) {
             xal_tyexpr_list_has_bool_p(al_at(smap.get(ty), 2), smap, dmap, al_wrap((depth - 1)))
         } else if ((!dmap.is_none()) && dmap.contains_key(ty)) {
             xal_variants_have_bool_p(al_at(dmap.get(ty), 1), smap, dmap, al_wrap((depth - 1)))
@@ -9880,7 +9996,7 @@ pub fn xal_tyexpr_has_bool_p(ty: Val, smap: Val, dmap: Val, depth: Val) -> Val {
 pub fn xal_tyexpr_list_has_bool_p(tys: Val, smap: Val, dmap: Val, depth: Val) -> Val {
     if tys.is_none() {
         None
-    } else if al_truthy(xal_tyexpr_has_bool_p(head(tys), smap, dmap, depth)) {
+    } else if al_truthy(&(xal_tyexpr_has_bool_p(head(tys), smap, dmap, depth))) {
         true
     } else {
         xal_tyexpr_list_has_bool_p(tail(tys), smap, dmap, depth)
@@ -9891,7 +10007,7 @@ pub fn xal_tyexpr_list_has_bool_p(tys: Val, smap: Val, dmap: Val, depth: Val) ->
 pub fn xal_variants_have_bool_p(vs: Val, smap: Val, dmap: Val, depth: Val) -> Val {
     if vs.is_none() {
         None
-    } else if al_truthy(xal_tyexpr_list_has_bool_p(al_at(head(vs), 2), smap, dmap, depth)) {
+    } else if al_truthy(&(xal_tyexpr_list_has_bool_p(al_at(head(vs), 2), smap, dmap, depth))) {
         true
     } else {
         xal_variants_have_bool_p(tail(vs), smap, dmap, depth)
@@ -9905,7 +10021,7 @@ pub fn xal_kind_decidable_eq_p(k: Val, smap: Val, dmap: Val) -> Val {
         al_eq(k, sym("f64vec")) ||
         al_eq(k, sym("tbool"))) {
         None
-    } else if al_truthy(xal_list_kind_p(k)) {
+    } else if al_truthy(&(xal_list_kind_p(k))) {
         if (!(al_eq(head(tail(k)), sym("bool")))) {
             if (!(al_eq(head(tail(k)), sym("tbool")))) {
                 xal_kind_decidable_eq_p(head(tail(k)), smap, dmap)
@@ -9915,12 +10031,12 @@ pub fn xal_kind_decidable_eq_p(k: Val, smap: Val, dmap: Val) -> Val {
         } else {
             None
         }
-    } else if (pairp(k) && al_truthy(xaln_tag_p(k, sym("struct")))) {
+    } else if (pairp(k) && al_truthy(&(xaln_tag_p(k, sym("struct"))))) {
         let sn = head(tail(k));
         let targs = xal_kind_targs(k);
         if ((!smap.is_none()) && smap.contains_key(sn)) {
-            if (!(al_truthy(xal_tyexpr_list_has_bool_p(al_at(smap.get(sn), 2), smap, dmap, 16)))) {
-                if al_truthy(xal_all_decidable_eq_p_with(al_at(smap.get(sn), 2), al_at(smap.get(sn), 4), smap, dmap, 16)) {
+            if (!(al_truthy(&(xal_tyexpr_list_has_bool_p(al_at(smap.get(sn), 2), smap, dmap, 16))))) {
+                if al_truthy(&(xal_all_decidable_eq_p_with(al_at(smap.get(sn), 2), al_at(smap.get(sn), 4), smap, dmap, 16))) {
                     xal_kind_list_decidable_eq_p(targs, smap, dmap)
                 } else {
                     None
@@ -9931,12 +10047,12 @@ pub fn xal_kind_decidable_eq_p(k: Val, smap: Val, dmap: Val) -> Val {
         } else {
             None
         }
-    } else if (pairp(k) && al_truthy(xaln_tag_p(k, sym("data")))) {
+    } else if (pairp(k) && al_truthy(&(xaln_tag_p(k, sym("data"))))) {
         let tn = head(tail(k));
         let targs = xal_kind_targs(k);
         if ((!dmap.is_none()) && dmap.contains_key(tn)) {
-            if (!(al_truthy(xal_variants_have_bool_p(al_at(dmap.get(tn), 1), smap, dmap, 16)))) {
-                if al_truthy(xal_data_decidable_eq_p_with(al_at(dmap.get(tn), 1), al_at(dmap.get(tn), 2), smap, dmap, 16)) {
+            if (!(al_truthy(&(xal_variants_have_bool_p(al_at(dmap.get(tn), 1), smap, dmap, 16))))) {
+                if al_truthy(&(xal_data_decidable_eq_p_with(al_at(dmap.get(tn), 1), al_at(dmap.get(tn), 2), smap, dmap, 16))) {
                     xal_kind_list_decidable_eq_p(targs, smap, dmap)
                 } else {
                     None
@@ -10029,7 +10145,7 @@ pub fn xal_struct_acc_fns(sn: Val, gpred: Val, fields: Val, ftypes: Val, allow_b
         let istr = idx.to_string();
         let ft = al_list_head_or(ftypes, None);
         let rref = concat("(aVecRef v (AVal.int ", istr, "))");
-        let rbody = (if al_truthy(allow_big) { rref } else { xal_aval_wrap_ret_guard_def(ft, rref, tenv_s) });
+        let rbody = (if al_truthy(&(allow_big)) { rref } else { xal_aval_wrap_ret_guard_def(ft, rref, tenv_s) });
         let adef = concat("@[simp] def ", aname, " (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int ", istr, ") | _ => aGuardTy (", gpred, " v) v ", rbody, "\n");
         let setv = concat("(aVecSet v (AVal.int ", istr, ") nv)");
         let uinner = xal_aval_wrap_val_guard(ft, "nv", setv, tenv_s, allow_big);
@@ -10058,9 +10174,9 @@ pub fn xal_emit_struct(srec: Val, smap: Val, dmap: Val) -> Val {
     let tp_bind = xal_fmt_tparam_binders_loop(tparams, None);
     let tag = concat("__struct_", sn.to_string());
     let nf = xal_proper_list_len(fields);
-    let sdef = if al_truthy(has_t) {
+    let sdef = if al_truthy(&(has_t)) {
         {
-            let der = if al_truthy(xal_all_decidable_eq_p_with(ftypes, tparams, smap, dmap, 16)) {
+            let der = if al_truthy(&(xal_all_decidable_eq_p_with(ftypes, tparams, smap, dmap, 16))) {
                 "deriving Repr, DecidableEq\n\n"
             } else {
                 "deriving Repr\n\n"
@@ -10078,7 +10194,7 @@ pub fn xal_emit_struct(srec: Val, smap: Val, dmap: Val) -> Val {
     let is_raw_i64 = xal_struct_raw_i64_p(srec);
     let is_raw_f64 = xal_struct_raw_f64_p(srec);
     let allow_big = is_raw_i64;
-    let mk_val = (if al_truthy(is_raw_i64) { concat("(AVal.rawStruct 0 ", xal_lean_str(tag), " [", xal_join(field_vars, ", "), "])") } else { (if al_truthy(is_raw_f64) { concat("(AVal.rawStruct 1 ", xal_lean_str(tag), " [", xal_join(field_vars, ", "), "])") } else { concat("(AVal.vec [", xal_join(cons(concat("AVal.sym ", xal_lean_str(tag)), field_vars), ", "), "])") }) });
+    let mk_val = (if al_truthy(&(is_raw_i64)) { concat("(AVal.rawStruct 0 ", xal_lean_str(tag), " [", xal_join(field_vars, ", "), "])") } else { (if al_truthy(&(is_raw_f64)) { concat("(AVal.rawStruct 1 ", xal_lean_str(tag), " [", xal_join(field_vars, ", "), "])") } else { concat("(AVal.vec [", xal_join(cons(concat("AVal.sym ", xal_lean_str(tag)), field_vars), ", "), "])") }) });
     let mk_body = xal_field_conds(ftypes, field_vars, mk_val, tenv_s, allow_big);
     let mk_def = if (mk_pstr.len() == 0) {
         concat("@[simp] def ", mk_lname, " : AVal := ", mk_body, "\n")
@@ -10087,7 +10203,7 @@ pub fn xal_emit_struct(srec: Val, smap: Val, dmap: Val) -> Val {
     };
     let wilds = xal_struct_wilds(nf, None);
     let pat_elems = cons(concat("AVal.sym ", xal_lean_str(tag)), wilds);
-    let p_def = (if al_truthy(is_raw_i64) { concat("@[simp] def ", p_lname, " : AVal -> AVal\n", "  | AVal.rawStruct 0 ", xal_lean_str(tag), " [", xal_join(wilds, ", "), "] => aTrue\n", "  | _ => AVal.nil\n") } else { (if al_truthy(is_raw_f64) { concat("@[simp] def ", p_lname, " : AVal -> AVal\n", "  | AVal.rawStruct 1 ", xal_lean_str(tag), " [", xal_join(wilds, ", "), "] => aTrue\n", "  | _ => AVal.nil\n") } else { concat("@[simp] def ", p_lname, " : AVal -> AVal\n", "  | AVal.vec [", xal_join(pat_elems, ", "), "] => aTrue\n", "  | _ => AVal.nil\n") }) });
+    let p_def = (if al_truthy(&(is_raw_i64)) { concat("@[simp] def ", p_lname, " : AVal -> AVal\n", "  | AVal.rawStruct 0 ", xal_lean_str(tag), " [", xal_join(wilds, ", "), "] => aTrue\n", "  | _ => AVal.nil\n") } else { (if al_truthy(&(is_raw_f64)) { concat("@[simp] def ", p_lname, " : AVal -> AVal\n", "  | AVal.rawStruct 1 ", xal_lean_str(tag), " [", xal_join(wilds, ", "), "] => aTrue\n", "  | _ => AVal.nil\n") } else { concat("@[simp] def ", p_lname, " : AVal -> AVal\n", "  | AVal.vec [", xal_join(pat_elems, ", "), "] => aTrue\n", "  | _ => AVal.nil\n") }) });
     let gpred = xal_struct_guard_pred(sn, srec);
     let fdefs = xal_struct_acc_fns(sn, gpred, fields, ftypes, allow_big, tenv_s, 1, None);
     concat(sdef, mk_def, p_def, fdefs, "\n")
@@ -10100,7 +10216,7 @@ pub fn xal_data_ctor_params(fields: XalSymList, ftypes: Vec<Val>, tpset: Val, sm
         reverse(acc)
     } else {
         let fn0 = xal_lean_ident(head(fields));
-        let fn_ = (if al_truthy(xal_tparam_ident_clash_p(fn0, tpset)) { concat("__xal_f_", fn0) } else { fn0 });
+        let fn_ = (if al_truthy(&(xal_tparam_ident_clash_p(fn0, tpset))) { concat("__xal_f_", fn0) } else { fn0 });
         let ft = al_list_head_or(ftypes, None);
         let lt = xal_type_to_lean_inner(ft, tpset, smap, dmap, true);
         let seg = concat("(", fn_, " : ", lt, ")");
@@ -10144,7 +10260,7 @@ pub fn xal_data_decidable_eq_memo(vs: Val, tpset: Val, smap: Val, dmap: Val, dep
         (true, memo)
     } else {
         let (ok, next) = xal_all_decidable_eq_memo(al_at(head(vs), 2), tpset, smap, dmap, depth, memo);
-        if al_truthy(ok) {
+        if al_truthy(&(ok)) {
             xal_data_decidable_eq_memo(tail(vs), tpset, smap, dmap, depth, next)
         } else {
             (None, next)
@@ -10166,7 +10282,7 @@ pub fn xal_emit_data(darec: Val, smap: Val, dmap: Val) -> Val {
     let tparams = al_at(darec, 2);
     let tp_bind = xal_fmt_tparam_binders_loop(tparams, None);
     let tret_str = concat(tname_str, xal_fmt_tparam_app_loop(tparams, None));
-    let der = if al_truthy(xal_data_decidable_eq_p_with(vs, tparams, smap, dmap, 16)) {
+    let der = if al_truthy(&(xal_data_decidable_eq_p_with(vs, tparams, smap, dmap, 16))) {
         "  deriving Repr, DecidableEq\n\n"
     } else {
         "  deriving Repr\n\n"
@@ -10180,7 +10296,7 @@ pub fn xal_emit_type_decls_loop(tdecls: Val, smap: Val, dmap: Val, acc: Val) -> 
         bytes_concat(reverse(acc))
     } else {
         let td = head(tdecls);
-        let s = if al_truthy(xaln_tag_p(td, sym("data"))) {
+        let s = if al_truthy(&(xaln_tag_p(td, sym("data")))) {
             xal_emit_data(tail(td), smap, dmap)
         } else {
             xal_emit_struct(tail(td), smap, dmap)
@@ -10192,7 +10308,7 @@ pub fn xal_emit_type_decls_loop(tdecls: Val, smap: Val, dmap: Val, acc: Val) -> 
 /// Non-zero divisor tracking inside vt (integer keys 0=nz-int, 1=nz-fx, disjoint from symbol keys)
 /// Retrieves the map of symbols proven nonzero (either unbounded int or mod-2^61 fixnum) from the value-typing env.
 pub fn xal_vt_get_nz_map(vt: HashMap<Val, Val>, is_fx: bool) -> HashMap<Val, Val> {
-    al_map_get_or(vt, (if al_truthy(is_fx) { 1 } else { 0 }), HashMap::new())
+    al_map_get_or(vt, (if al_truthy(&(is_fx)) { 1 } else { 0 }), HashMap::new())
 }
 
 /// Tests whether a variable symbol is statically known to be nonzero in the current branch.
@@ -10202,7 +10318,7 @@ pub fn xal_vt_is_nz_p(vt: HashMap<Val, Val>, sym_2: Val, is_fx: bool) -> bool {
 
 /// Records that a variable symbol is proven nonzero under the current branch condition.
 pub fn xal_vt_mark_nz(vt: HashMap<Val, Val>, sym_2: Val, is_fx: bool) -> HashMap<Val, Val> {
-    let k = (if al_truthy(is_fx) { 1 } else { 0 });
+    let k = (if al_truthy(&(is_fx)) { 1 } else { 0 });
     map_put(vt, k, map_put(xal_vt_get_nz_map(vt, is_fx), sym_2, true))
 }
 
@@ -10219,6 +10335,17 @@ pub fn xal_vt_is_fix_p(vt: HashMap<Val, Val>, sym_2: Val) -> bool {
 /// Records that a variable is proven to be within the 61-bit signed fixnum range.
 pub fn xal_vt_mark_fix(vt: HashMap<Val, Val>, sym_2: Val) -> HashMap<Val, Val> {
     map_put(vt, 2, map_put(xal_vt_get_fix_map(vt), sym_2, true))
+}
+
+/// Records that a variable's declared type is the exact arbitrary-precision `int`, which carries NO fix61
+/// range: such a variable may hold a bigint at runtime, so no wrap/trap assumption is available for it.
+pub fn xal_vt_mark_exact_int(vt: HashMap<Val, Val>, sym_2: Val) -> HashMap<Val, Val> {
+    map_put(vt, 16, map_put(al_map_get_or(vt, 16, HashMap::new()), sym_2, true))
+}
+
+/// Tests whether a variable was declared with the exact arbitrary-precision `int` type.
+pub fn xal_vt_is_exact_int_p(vt: HashMap<Val, Val>, sym_2: Val) -> bool {
+    (symbolp(sym_2) && (al_map_get_or(vt, 16, HashMap::new())).contains_key(sym_2))
 }
 
 /// Vector bounds & integer interval tracking inside vt (integer keys:
@@ -10302,7 +10429,7 @@ pub fn xal_alist_has_pair_p(xs: Val, a: Val, b: Val) -> Val {
         None
     } else {
         let p = head(xs);
-        if (al_truthy(xaln_tag_p(p, a)) && al_eq(tail(p), b)) {
+        if (al_truthy(&(xaln_tag_p(p, a))) && al_eq(tail(p), b)) {
             true
         } else {
             xal_alist_has_pair_p(tail(xs), a, b)
@@ -10316,7 +10443,7 @@ pub fn xal_alist_drop_sym(xs: Val, sym_2: Val, acc: Val) -> Val {
         reverse(acc)
     } else {
         let p = head(xs);
-        if (al_truthy(xaln_tag_p(p, sym_2)) || al_eq(tail(p), sym_2)) {
+        if (al_truthy(&(xaln_tag_p(p, sym_2))) || al_eq(tail(p), sym_2)) {
             xal_alist_drop_sym(tail(xs), sym_2, acc)
         } else {
             xal_alist_drop_sym(tail(xs), sym_2, cons(p, acc))
@@ -10328,7 +10455,7 @@ pub fn xal_alist_drop_sym(xs: Val, sym_2: Val, acc: Val) -> Val {
 pub fn xal_alist_get_sym(xs: Val, sym_2: Val) -> Val {
     if xs.is_none() {
         None
-    } else if al_truthy(xaln_tag_p(head(xs), sym_2)) {
+    } else if al_truthy(&(xaln_tag_p(head(xs), sym_2))) {
         tail(head(xs))
     } else {
         xal_alist_get_sym(tail(xs), sym_2)
@@ -10338,7 +10465,7 @@ pub fn xal_alist_get_sym(xs: Val, sym_2: Val) -> Val {
 /// Records the strict inequality `isym < len(vsym)` (or `isym < sym`) in `vt` for vector bounds proofs.
 pub fn xal_vt_mark_lt_vlen(vt: Val, isym: Val, vsym: Val) -> Val {
     let xs = xal_vt_get_list_k(vt, 5);
-    if al_truthy(xal_alist_has_pair_p(xs, isym, vsym)) {
+    if al_truthy(&(xal_alist_has_pair_p(xs, isym, vsym))) {
         vt
     } else {
         map_put(vt, 5, cons(cons(isym, vsym), xs))
@@ -10357,7 +10484,7 @@ pub fn xal_vt_is_lt_vlen_p(vt: Val, isym: Val, vsym: Val) -> Val {
 /// Records the non-strict inequality `isym <= len(vsym)` (or `isym <= sym`) in `vt`.
 pub fn xal_vt_mark_le_vlen(vt: Val, isym: Val, vsym: Val) -> Val {
     let xs = xal_vt_get_list_k(vt, 10);
-    if al_truthy(xal_alist_has_pair_p(xs, isym, vsym)) {
+    if al_truthy(&(xal_alist_has_pair_p(xs, isym, vsym))) {
         vt
     } else {
         map_put(vt, 10, cons(cons(isym, vsym), xs))
@@ -10429,7 +10556,7 @@ pub fn xal_vt_mark_eq_vlen(vt: Val, a: Val, b: Val) -> Val {
         vt
     } else {
         let xs = xal_vt_get_list_k(vt, 12);
-        let vt1 = if (al_truthy(xal_alist_has_pair_p(xs, a, b)) || al_truthy(xal_alist_has_pair_p(xs, b, a))) {
+        let vt1 = if (al_truthy(&(xal_alist_has_pair_p(xs, a, b))) || al_truthy(&(xal_alist_has_pair_p(xs, b, a)))) {
             vt
         } else {
             map_put(vt, 12, cons(cons(a, b), xs))
@@ -10490,8 +10617,8 @@ pub fn xal_vt_get_ibound(vt: Val, sym_2: Val) -> Val {
         let b = (xal_vt_get_map_k(vt, 9)).get(sym_2);
         let lo0 = (if b.is_none() { None } else { head(b) });
         let hi0 = (if b.is_none() { None } else { tail(b) });
-        let lo1 = (if (lo0.is_none() && al_truthy(xal_vt_is_nonneg_p(vt, sym_2))) { 0 } else { lo0 });
-        let hi1 = if (hi0.is_none() && al_truthy(xal_vt_is_cap_ok_p(vt, sym_2))) {
+        let lo1 = (if (lo0.is_none() && al_truthy(&(xal_vt_is_nonneg_p(vt, sym_2)))) { 0 } else { lo0 });
+        let hi1 = if (hi0.is_none() && al_truthy(&(xal_vt_is_cap_ok_p(vt, sym_2)))) {
             xal_i64vec_max_len()
         } else {
             hi0
@@ -10610,7 +10737,7 @@ pub fn xal_vec_base_sym(vexpr: Val, vt: Val) -> Val {
         } else {
             al
         }
-    } else if (pairp(vexpr) && al_truthy(xal_proper_list_p(vexpr))) {
+    } else if (pairp(vexpr) && al_truthy(&(xal_proper_list_p(vexpr)))) {
         let hd = head(vexpr);
         let alen = xal_proper_list_len(vexpr);
         if (((al_eq(hd, sym("i64-vec-set")) ||
@@ -10639,13 +10766,13 @@ pub fn xal_i64vec_base_sym(vexpr: Val, vt: Val) -> Val {
 /// Extracts the underlying vector symbol from a `(len v)` or `(*-vec-len v)` expression.
 pub fn xal_vec_len_expr_sym(expr: Val, vt: Val) -> Val {
     if (pairp(expr) &&
-        al_truthy(xal_proper_list_p(expr)) &&
+        al_truthy(&(xal_proper_list_p(expr))) &&
         (xal_proper_list_len(expr) == 2) &&
-        (al_truthy(xaln_tag_p(expr, sym("i64-vec-len"))) ||
-            al_truthy(xaln_tag_p(expr, sym("i32-vec-len"))) ||
-            al_truthy(xaln_tag_p(expr, sym("u8-vec-len"))) ||
-            al_truthy(xaln_tag_p(expr, sym("f32-vec-len"))) ||
-            al_truthy(xaln_tag_p(expr, sym("len"))))) {
+        (al_truthy(&(xaln_tag_p(expr, sym("i64-vec-len")))) ||
+            al_truthy(&(xaln_tag_p(expr, sym("i32-vec-len")))) ||
+            al_truthy(&(xaln_tag_p(expr, sym("u8-vec-len")))) ||
+            al_truthy(&(xaln_tag_p(expr, sym("f32-vec-len")))) ||
+            al_truthy(&(xaln_tag_p(expr, sym("len")))))) {
         xal_vec_base_sym(nth(1, expr), vt)
     } else {
         None
@@ -10662,7 +10789,7 @@ pub fn xal_const_int_val(e: Val) -> Val {
     if numberp(e) {
         e
     } else if (pairp(e) &&
-        al_truthy(xaln_tag_p(e, sym("-"))) &&
+        al_truthy(&(xaln_tag_p(e, sym("-")))) &&
         pairp(tail(e)) &&
         tail(tail(e)).is_none() &&
         numberp(head(tail(e)))) {
@@ -10675,7 +10802,7 @@ pub fn xal_const_int_val(e: Val) -> Val {
 /// Ensures a constant used in fixnum comparison refinement lies within the 61-bit signed fixnum range.
 pub fn xal_safe_const_for_cmp(c: Val, is_fx: Val) -> Val {
     if numberp(c) {
-        if al_truthy(is_fx) {
+        if al_truthy(&(is_fx)) {
             {
                 let half = xal_fx_half_const();
                 ((c >= (0 - half)) && (c < half))
@@ -10692,7 +10819,7 @@ pub fn xal_safe_const_for_cmp(c: Val, is_fx: Val) -> Val {
 pub fn xal_safe_bound_for_cmp(c: Val, is_fx: Val) -> Val {
     if c.is_none() {
         None
-    } else if al_truthy(is_fx) {
+    } else if al_truthy(&(is_fx)) {
         xal_safe_const_for_cmp(c, true)
     } else {
         true
@@ -10705,7 +10832,7 @@ pub fn xal_expr_ibound(expr: Val, vt: Val) -> Val {
         cons(expr, expr)
     } else if symbolp(expr) {
         xal_vt_get_ibound(vt, expr)
-    } else if (pairp(expr) && al_truthy(xal_proper_list_p(expr)) && symbolp(head(expr))) {
+    } else if (pairp(expr) && al_truthy(&(xal_proper_list_p(expr))) && symbolp(head(expr))) {
         let hd = head(expr);
         let alen = xal_proper_list_len(expr);
         if (al_eq(hd, sym("-")) && (alen == 2)) {
@@ -10778,11 +10905,11 @@ pub fn xal_vec_make_max(hd: Val) -> Val {
 pub fn xal_literal_list_elems(expr: Val) -> Val {
     if expr.is_none() {
         cons(true, None)
-    } else if (pairp(expr) && al_truthy(xal_proper_list_p(expr))) {
+    } else if (pairp(expr) && al_truthy(&(xal_proper_list_p(expr)))) {
         let hd = head(expr);
         if (al_eq(hd, sym("quote")) && pairp(tail(expr)) && tail(tail(expr)).is_none()) {
             let q = head(tail(expr));
-            if (q.is_none() || (pairp(q) && al_truthy(xal_proper_list_p(q)))) {
+            if (q.is_none() || (pairp(q) && al_truthy(&(xal_proper_list_p(q))))) {
                 cons(true, q)
             } else {
                 cons(None, None)
@@ -10823,7 +10950,7 @@ pub fn xal_vec_known_len_range(vexpr: Val, vt: Val) -> Val {
         let ex = (if (!ed.is_none()) { ed } else { ea });
         let ml2 = (if ((!ex.is_none()) && (ex > ml)) { ex } else { ml });
         cons(ml2, ex)
-    } else if (pairp(vexpr) && al_truthy(xal_proper_list_p(vexpr))) {
+    } else if (pairp(vexpr) && al_truthy(&(xal_proper_list_p(vexpr)))) {
         let hd = head(vexpr);
         let alen = xal_proper_list_len(vexpr);
         let mmax = (if (alen == 3) { xal_vec_make_max(hd) } else { None });
@@ -10840,7 +10967,7 @@ pub fn xal_vec_known_len_range(vexpr: Val, vt: Val) -> Val {
             let flmax = (if (alen == 2) { xal_vec_from_list_max(hd) } else { None });
             if (!flmax.is_none()) {
                 let lr = xal_literal_list_elems(nth(1, vexpr));
-                if al_truthy(head(lr)) {
+                if al_truthy(&(head(lr))) {
                     let k = xal_proper_list_len(tail(lr));
                     if ((k >= 0) && (k <= flmax)) {
                         cons(k, k)
@@ -10867,7 +10994,7 @@ pub fn xal_vec_known_len_range(vexpr: Val, vt: Val) -> Val {
                 let ent = (xal_vt_get_map_k(vt, 14)).get(hd);
                 let fn_len = head(ent);
                 let pvlens = tail(ent);
-                if ((!fn_len.is_none()) && al_truthy(xal_call_vlens_ok_p(tail(vexpr), pvlens, vt, None))) {
+                if ((!fn_len.is_none()) && al_truthy(&(xal_call_vlens_ok_p(tail(vexpr), pvlens, vt, None)))) {
                     cons(fn_len, fn_len)
                 } else {
                     cons(0, None)
@@ -10896,7 +11023,7 @@ pub fn xal_vec_expr_len_sym(vexpr: Val, vt: Val) -> Val {
         let s2 = (if (!bs.is_none()) { xal_vt_get_vlen_sym(vt, bs) } else { None });
         if (!s2.is_none()) {
             s2
-        } else if (pairp(vexpr) && al_truthy(xal_proper_list_p(vexpr))) {
+        } else if (pairp(vexpr) && al_truthy(&(xal_proper_list_p(vexpr)))) {
             let hd = head(vexpr);
             let alen = xal_proper_list_len(vexpr);
             if ((alen == 3) && (!xal_vec_make_max(hd).is_none()) && symbolp(nth(1, vexpr))) {
@@ -10963,7 +11090,7 @@ pub fn xal_vec_same_len_p(va: Val, vb: Val, vt: Val) -> Val {
         if ((!ba.is_none()) &&
             (!bb.is_none()) &&
             (al_eq(ba, bb) ||
-                al_truthy(xal_eq_vlen_reach_loop(vec![ba], HashMap::new(), bb, xal_vt_get_list_k(vt, 12))))) {
+                al_truthy(&(xal_eq_vlen_reach_loop(vec![ba], HashMap::new(), bb, xal_vt_get_list_k(vt, 12)))))) {
             true
         } else {
             let sa = xal_vec_expr_len_sym(va, vt);
@@ -10997,7 +11124,7 @@ pub fn xal_vt_bind_i64vec_info_in(vt: Val, sym_2: Val, val_expr: Val, ev_vt: Val
         vt3
     };
     let vt5 = if (pairp(val_expr) &&
-            al_truthy(xal_proper_list_p(val_expr)) &&
+            al_truthy(&(xal_proper_list_p(val_expr))) &&
             (xal_proper_list_len(val_expr) == 2) &&
             (!xal_vec_len_op_max(head(val_expr)).is_none())) {
         {
@@ -11034,10 +11161,10 @@ pub fn xal_vt_add_cmp_bounds(hd: Val, a: Val, b: Val, is_fx: Val, vt: Val) -> Va
     let bl = xal_vec_len_expr_sym(b, vt);
     let ba = xal_expr_ibound(a, vt);
     let bb = xal_expr_ibound(b, vt);
-    let blo = (if al_truthy(xal_safe_bound_for_cmp(head(bb), is_fx)) { head(bb) } else { None });
-    let bhi = (if al_truthy(xal_safe_bound_for_cmp(tail(bb), is_fx)) { tail(bb) } else { None });
-    let alo = (if al_truthy(xal_safe_bound_for_cmp(head(ba), is_fx)) { head(ba) } else { None });
-    let ahi = (if al_truthy(xal_safe_bound_for_cmp(tail(ba), is_fx)) { tail(ba) } else { None });
+    let blo = (if al_truthy(&(xal_safe_bound_for_cmp(head(bb), is_fx))) { head(bb) } else { None });
+    let bhi = (if al_truthy(&(xal_safe_bound_for_cmp(tail(bb), is_fx))) { tail(bb) } else { None });
+    let alo = (if al_truthy(&(xal_safe_bound_for_cmp(head(ba), is_fx))) { head(ba) } else { None });
+    let ahi = (if al_truthy(&(xal_safe_bound_for_cmp(tail(ba), is_fx))) { tail(ba) } else { None });
     if (al_eq(hd, sym(">=")) || al_eq(hd, sym("fx>="))) {
         let vt1 = (if (symbolp(a) && (!blo.is_none())) { xal_vt_refine_ibound(vt, a, blo, None) } else { vt });
         let vt2 = (if (symbolp(b) && (!ahi.is_none())) { xal_vt_refine_ibound(vt1, b, None, ahi) } else { vt1 });
@@ -11079,12 +11206,12 @@ pub fn xal_vt_add_cmp_bounds(hd: Val, a: Val, b: Val, is_fx: Val, vt: Val) -> Va
             vt4
         }
     } else if (al_eq(hd, sym("<=")) || al_eq(hd, sym("fx<="))) {
-        xal_vt_add_cmp_bounds((if al_truthy(is_fx) { sym("fx>=") } else { sym(">=") }), b, a, is_fx, vt)
+        xal_vt_add_cmp_bounds((if al_truthy(&(is_fx)) { sym("fx>=") } else { sym(">=") }), b, a, is_fx, vt)
     } else if (al_eq(hd, sym("<")) || al_eq(hd, sym("fx<"))) {
-        xal_vt_add_cmp_bounds((if al_truthy(is_fx) { sym("fx>") } else { sym(">") }), b, a, is_fx, vt)
+        xal_vt_add_cmp_bounds((if al_truthy(&(is_fx)) { sym("fx>") } else { sym(">") }), b, a, is_fx, vt)
     } else if (al_eq(hd, sym("=")) || al_eq(hd, sym("fx="))) {
-        let vt1 = xal_vt_add_cmp_bounds((if al_truthy(is_fx) { sym("fx>=") } else { sym(">=") }), a, b, is_fx, vt);
-        let vt2 = xal_vt_add_cmp_bounds((if al_truthy(is_fx) { sym("fx>=") } else { sym(">=") }), b, a, is_fx, vt1);
+        let vt1 = xal_vt_add_cmp_bounds((if al_truthy(&(is_fx)) { sym("fx>=") } else { sym(">=") }), a, b, is_fx, vt);
+        let vt2 = xal_vt_add_cmp_bounds((if al_truthy(&(is_fx)) { sym("fx>=") } else { sym(">=") }), b, a, is_fx, vt1);
         let vt3 = (if ((!al.is_none()) && (!bl.is_none())) { xal_vt_mark_eq_vlen(vt2, al, bl) } else { vt2 });
         let vt4 = (if ((!al.is_none()) && symbolp(b)) { xal_vt_mark_vlen_sym(vt3, al, b) } else { vt3 });
         let vt5 = (if ((!bl.is_none()) && symbolp(a)) { xal_vt_mark_vlen_sym(vt4, bl, a) } else { vt4 });
@@ -11119,7 +11246,7 @@ pub fn xal_vt_is_fix61_call_p(vt: HashMap<Val, Val>, hd: Val) -> bool {
 pub fn xal_fix61_expr_list_p(args: Val, vt: Val) -> Val {
     if args.is_none() {
         true
-    } else if al_truthy(xal_fix61_expr_p(head(args), vt)) {
+    } else if al_truthy(&(xal_fix61_expr_p(head(args), vt))) {
         xal_fix61_expr_list_p(tail(args), vt)
     } else {
         None
@@ -11132,18 +11259,18 @@ pub fn xal_fix61_expr_p(expr: Val, vt: Val) -> Val {
         xal_safe_const_for_cmp(expr, true)
     } else if symbolp(expr) {
         xal_vt_is_fix_p(vt, expr)
-    } else if (pairp(expr) && al_truthy(xal_proper_list_p(expr)) && symbolp(head(expr))) {
+    } else if (pairp(expr) && al_truthy(&(xal_proper_list_p(expr))) && symbolp(head(expr))) {
         let hd = head(expr);
         let args = tail(expr);
         if (!xal_fx_bin_int_fn(hd).is_none()) {
             xal_fix61_expr_list_p(args, vt)
         } else if (al_eq(hd, sym("if")) && (xal_proper_list_len(args) == 3)) {
-            if al_truthy(xal_fix61_expr_p(nth(1, args), vt)) {
+            if al_truthy(&(xal_fix61_expr_p(nth(1, args), vt))) {
                 xal_fix61_expr_p(nth(2, args), vt)
             } else {
                 None
             }
-        } else if al_truthy(xal_vt_is_fix61_call_p(vt, hd)) {
+        } else if al_truthy(&(xal_vt_is_fix61_call_p(vt, hd))) {
             true
         } else {
             None
@@ -11173,7 +11300,7 @@ pub fn xal_vt_add_nz_from_preds(preds: Val, vt: Val) -> Val {
 
 /// Extracts nonzero-divisor and comparison-bound refinements from a branch condition or `requires` predicate.
 pub fn xal_vt_add_nz_from_pred(pred: Val, vt: Val) -> Val {
-    if (!(pairp(pred) && al_truthy(xal_proper_list_p(pred)) && symbolp(head(pred)))) {
+    if (!(pairp(pred) && al_truthy(&(xal_proper_list_p(pred))) && symbolp(head(pred)))) {
         vt
     } else {
         let hd = head(pred);
@@ -11183,7 +11310,7 @@ pub fn xal_vt_add_nz_from_pred(pred: Val, vt: Val) -> Val {
             xal_vt_add_nz_from_preds(args, vt)
         } else if (al_eq(hd, sym("not")) && (len_2 == 1)) {
             let inner = head(args);
-            if (!(pairp(inner) && al_truthy(xal_proper_list_p(inner)) && symbolp(head(inner)))) {
+            if (!(pairp(inner) && al_truthy(&(xal_proper_list_p(inner))) && symbolp(head(inner)))) {
                 vt
             } else {
                 let ihd = head(inner);
@@ -11197,9 +11324,9 @@ pub fn xal_vt_add_nz_from_pred(pred: Val, vt: Val) -> Val {
                     let a = nth(0, iargs);
                     let b = nth(1, iargs);
                     let is_fx = al_eq(ihd, sym("fx="));
-                    if (symbolp(a) && al_truthy(xal_zero_lit_p(b, is_fx))) {
+                    if (symbolp(a) && al_truthy(&(xal_zero_lit_p(b, is_fx)))) {
                         xal_vt_mark_nz(vt, a, is_fx)
-                    } else if (symbolp(b) && al_truthy(xal_zero_lit_p(a, is_fx))) {
+                    } else if (symbolp(b) && al_truthy(&(xal_zero_lit_p(a, is_fx)))) {
                         xal_vt_mark_nz(vt, b, is_fx)
                     } else {
                         vt
@@ -11228,7 +11355,7 @@ pub fn xal_vt_add_nz_from_pred(pred: Val, vt: Val) -> Val {
             let a = nth(0, args);
             let b = nth(1, args);
             let is_fx = xal_fx_cmp_op_p(hd);
-            let vt1 = (if (al_eq(hd, sym(">")) || al_eq(hd, sym("fx>"))) { (if (symbolp(a) && al_truthy(xal_safe_const_for_cmp(b, is_fx)) && (b >= 0)) { xal_vt_mark_nz(vt, a, is_fx) } else { (if (symbolp(b) && al_truthy(xal_safe_const_for_cmp(a, is_fx)) && (a <= 0)) { xal_vt_mark_nz(vt, b, is_fx) } else { vt }) }) } else { (if (al_eq(hd, sym("<")) || al_eq(hd, sym("fx<"))) { (if (symbolp(a) && al_truthy(xal_safe_const_for_cmp(b, is_fx)) && (b <= 0)) { xal_vt_mark_nz(vt, a, is_fx) } else { (if (symbolp(b) && al_truthy(xal_safe_const_for_cmp(a, is_fx)) && (a >= 0)) { xal_vt_mark_nz(vt, b, is_fx) } else { vt }) }) } else { (if (al_eq(hd, sym(">=")) || al_eq(hd, sym("fx>="))) { (if (symbolp(a) && al_truthy(xal_safe_const_for_cmp(b, is_fx)) && (b >= 1)) { xal_vt_mark_nz(vt, a, is_fx) } else { (if (symbolp(b) && al_truthy(xal_safe_const_for_cmp(a, is_fx)) && (a <= -1)) { xal_vt_mark_nz(vt, b, is_fx) } else { vt }) }) } else { (if (al_eq(hd, sym("<=")) || al_eq(hd, sym("fx<="))) { (if (symbolp(a) && al_truthy(xal_safe_const_for_cmp(b, is_fx)) && (b <= -1)) { xal_vt_mark_nz(vt, a, is_fx) } else { (if (symbolp(b) && al_truthy(xal_safe_const_for_cmp(a, is_fx)) && (a >= 1)) { xal_vt_mark_nz(vt, b, is_fx) } else { vt }) }) } else { (if (al_eq(hd, sym("=")) || al_eq(hd, sym("fx="))) { (if (symbolp(a) && al_truthy(xal_nonzero_lit_p(b, is_fx))) { xal_vt_mark_nz(vt, a, is_fx) } else { (if (symbolp(b) && al_truthy(xal_nonzero_lit_p(a, is_fx))) { xal_vt_mark_nz(vt, b, is_fx) } else { vt }) }) } else { vt }) }) }) }) });
+            let vt1 = (if (al_eq(hd, sym(">")) || al_eq(hd, sym("fx>"))) { (if (symbolp(a) && al_truthy(&(xal_safe_const_for_cmp(b, is_fx))) && (b >= 0)) { xal_vt_mark_nz(vt, a, is_fx) } else { (if (symbolp(b) && al_truthy(&(xal_safe_const_for_cmp(a, is_fx))) && (a <= 0)) { xal_vt_mark_nz(vt, b, is_fx) } else { vt }) }) } else { (if (al_eq(hd, sym("<")) || al_eq(hd, sym("fx<"))) { (if (symbolp(a) && al_truthy(&(xal_safe_const_for_cmp(b, is_fx))) && (b <= 0)) { xal_vt_mark_nz(vt, a, is_fx) } else { (if (symbolp(b) && al_truthy(&(xal_safe_const_for_cmp(a, is_fx))) && (a >= 0)) { xal_vt_mark_nz(vt, b, is_fx) } else { vt }) }) } else { (if (al_eq(hd, sym(">=")) || al_eq(hd, sym("fx>="))) { (if (symbolp(a) && al_truthy(&(xal_safe_const_for_cmp(b, is_fx))) && (b >= 1)) { xal_vt_mark_nz(vt, a, is_fx) } else { (if (symbolp(b) && al_truthy(&(xal_safe_const_for_cmp(a, is_fx))) && (a <= -1)) { xal_vt_mark_nz(vt, b, is_fx) } else { vt }) }) } else { (if (al_eq(hd, sym("<=")) || al_eq(hd, sym("fx<="))) { (if (symbolp(a) && al_truthy(&(xal_safe_const_for_cmp(b, is_fx))) && (b <= -1)) { xal_vt_mark_nz(vt, a, is_fx) } else { (if (symbolp(b) && al_truthy(&(xal_safe_const_for_cmp(a, is_fx))) && (a >= 1)) { xal_vt_mark_nz(vt, b, is_fx) } else { vt }) }) } else { (if (al_eq(hd, sym("=")) || al_eq(hd, sym("fx="))) { (if (symbolp(a) && al_truthy(&(xal_nonzero_lit_p(b, is_fx)))) { xal_vt_mark_nz(vt, a, is_fx) } else { (if (symbolp(b) && al_truthy(&(xal_nonzero_lit_p(a, is_fx)))) { xal_vt_mark_nz(vt, b, is_fx) } else { vt }) }) } else { vt }) }) }) }) });
             xal_vt_add_cmp_bounds(hd, a, b, is_fx, vt1)
         } else {
             vt
@@ -11286,7 +11413,7 @@ pub fn xal_u8_val_safe_p(vexpr: Val, vt: Val) -> Val {
 pub fn xal_f32_args_safe_p(args: Val, vt: Val) -> Val {
     if args.is_none() {
         true
-    } else if al_truthy(xal_f32_val_safe_p(head(args), vt)) {
+    } else if al_truthy(&(xal_f32_val_safe_p(head(args), vt))) {
         xal_f32_args_safe_p(tail(args), vt)
     } else {
         None
@@ -11302,7 +11429,7 @@ pub fn xal_f32_val_safe_p(vexpr: Val, vt: Val) -> Val {
         if al_eq(k, sym("float")) {
             true
         } else {
-            if al_eq(k, sym("int")) {
+            if (al_eq(k, sym("int")) && (!(al_truthy(&(xal_vt_is_exact_int_p(vt, vexpr)))))) {
                 true
             } else {
                 al_or(
@@ -11314,7 +11441,7 @@ pub fn xal_f32_val_safe_p(vexpr: Val, vt: Val) -> Val {
                 )
             }
         }
-    } else if (pairp(vexpr) && al_truthy(xal_proper_list_p(vexpr)) && symbolp(head(vexpr))) {
+    } else if (pairp(vexpr) && al_truthy(&(xal_proper_list_p(vexpr))) && symbolp(head(vexpr))) {
         let hd = head(vexpr);
         let args = tail(vexpr);
         let alen = xal_proper_list_len(args);
@@ -11324,8 +11451,8 @@ pub fn xal_f32_val_safe_p(vexpr: Val, vt: Val) -> Val {
             (if (alen >= 1) { xal_f32_args_safe_p(args, vt) } else { None })
         } else if (al_eq(hd, sym("/")) || al_eq(hd, sym("mod"))) {
             if (alen == 2) {
-                if al_truthy(xal_f32_val_safe_p(nth(0, args), vt)) {
-                    if al_truthy(xal_f32_val_safe_p(nth(1, args), vt)) {
+                if al_truthy(&(xal_f32_val_safe_p(nth(0, args), vt))) {
+                    if al_truthy(&(xal_f32_val_safe_p(nth(1, args), vt))) {
                         xal_div_divisor_safe_p(nth(1, args), vt, None)
                     } else {
                         None
@@ -11368,12 +11495,12 @@ pub fn xal_vec_elems_safe_p(kind: Val, xs: Val, vt: Val, quoted: Val) -> Val {
     } else {
         let x = head(xs);
         let lit_ok = (quoted.is_none() || (numberp(x) || (al_eq(kind, sym("f32")) && f64p(x))));
-        let ok = if al_truthy(lit_ok) {
+        let ok = if al_truthy(&(lit_ok)) {
             (if al_eq(kind, sym("i64")) { xal_i64_val_safe_p(x, vt) } else { (if al_eq(kind, sym("i32")) { xal_i32_val_safe_p(x, vt) } else { (if al_eq(kind, sym("u8")) { xal_u8_val_safe_p(x, vt) } else { xal_f32_val_safe_p(x, vt) }) }) })
         } else {
             None
         };
-        if al_truthy(ok) {
+        if al_truthy(&(ok)) {
             xal_vec_elems_safe_p(kind, tail(xs), vt, quoted)
         } else {
             None
@@ -11525,7 +11652,7 @@ pub fn xal_vec_safe_op_p(hd: Val) -> Val {
 pub fn xal_vec_safe_p(op: Val, args: Val, vt: Val) -> Val {
     let alen = xal_proper_list_len(args);
     if (al_eq(op, sym("i64-vec-make")) && (alen == 2)) {
-        if al_truthy(xal_vec_len_arg_safe_p(nth(0, args), xal_i64vec_max_len(), vt)) {
+        if al_truthy(&(xal_vec_len_arg_safe_p(nth(0, args), xal_i64vec_max_len(), vt))) {
             xal_i64_val_safe_p(nth(1, args), vt)
         } else {
             None
@@ -11535,13 +11662,13 @@ pub fn xal_vec_safe_p(op: Val, args: Val, vt: Val) -> Val {
     } else if (al_eq(op, sym("i64-vec-ref")) && (alen == 2)) {
         xal_vec_idx_safe_p(nth(0, args), nth(1, args), vt)
     } else if (al_eq(op, sym("i64-vec-set")) && (alen == 3)) {
-        if al_truthy(xal_vec_idx_safe_p(nth(0, args), nth(1, args), vt)) {
+        if al_truthy(&(xal_vec_idx_safe_p(nth(0, args), nth(1, args), vt))) {
             xal_i64_val_safe_p(nth(2, args), vt)
         } else {
             None
         }
     } else if (al_eq(op, sym("i32-vec-make")) && (alen == 2)) {
-        if al_truthy(xal_vec_len_arg_safe_p(nth(0, args), xal_i32vec_max_len(), vt)) {
+        if al_truthy(&(xal_vec_len_arg_safe_p(nth(0, args), xal_i32vec_max_len(), vt))) {
             xal_i32_val_safe_p(nth(1, args), vt)
         } else {
             None
@@ -11551,7 +11678,7 @@ pub fn xal_vec_safe_p(op: Val, args: Val, vt: Val) -> Val {
     } else if (al_eq(op, sym("i32-vec-ref")) && (alen == 2)) {
         xal_vec_idx_safe_p(nth(0, args), nth(1, args), vt)
     } else if (al_eq(op, sym("i32-vec-set")) && (alen == 3)) {
-        if al_truthy(xal_vec_idx_safe_p(nth(0, args), nth(1, args), vt)) {
+        if al_truthy(&(xal_vec_idx_safe_p(nth(0, args), nth(1, args), vt))) {
             xal_i32_val_safe_p(nth(2, args), vt)
         } else {
             None
@@ -11559,7 +11686,7 @@ pub fn xal_vec_safe_p(op: Val, args: Val, vt: Val) -> Val {
     } else if ((al_eq(op, sym("i32-vec-add")) || al_eq(op, sym("i32-vec-dot"))) && (alen == 2)) {
         xal_vec_same_len_p(nth(0, args), nth(1, args), vt)
     } else if (al_eq(op, sym("u8-vec-make")) && (alen == 2)) {
-        if al_truthy(xal_vec_len_arg_safe_p(nth(0, args), xal_u8vec_max_len(), vt)) {
+        if al_truthy(&(xal_vec_len_arg_safe_p(nth(0, args), xal_u8vec_max_len(), vt))) {
             xal_u8_val_safe_p(nth(1, args), vt)
         } else {
             None
@@ -11569,19 +11696,19 @@ pub fn xal_vec_safe_p(op: Val, args: Val, vt: Val) -> Val {
     } else if (al_eq(op, sym("u8-vec-ref")) && (alen == 2)) {
         xal_vec_idx_safe_p(nth(0, args), nth(1, args), vt)
     } else if (al_eq(op, sym("u8-vec-set")) && (alen == 3)) {
-        if al_truthy(xal_vec_idx_safe_p(nth(0, args), nth(1, args), vt)) {
+        if al_truthy(&(xal_vec_idx_safe_p(nth(0, args), nth(1, args), vt))) {
             xal_u8_val_safe_p(nth(2, args), vt)
         } else {
             None
         }
     } else if (al_eq(op, sym("u8-vec-find")) && (alen == 3)) {
-        if al_truthy(xal_u8_val_safe_p(nth(1, args), vt)) {
+        if al_truthy(&(xal_u8_val_safe_p(nth(1, args), vt))) {
             xal_vec_start_safe_p(nth(0, args), nth(2, args), vt)
         } else {
             None
         }
     } else if (al_eq(op, sym("f32-vec-make")) && (alen == 2)) {
-        if al_truthy(xal_vec_len_arg_safe_p(nth(0, args), xal_f32vec_max_len(), vt)) {
+        if al_truthy(&(xal_vec_len_arg_safe_p(nth(0, args), xal_f32vec_max_len(), vt))) {
             xal_f32_val_safe_p(nth(1, args), vt)
         } else {
             None
@@ -11591,7 +11718,7 @@ pub fn xal_vec_safe_p(op: Val, args: Val, vt: Val) -> Val {
     } else if (al_eq(op, sym("f32-vec-ref")) && (alen == 2)) {
         xal_vec_idx_safe_p(nth(0, args), nth(1, args), vt)
     } else if (al_eq(op, sym("f32-vec-set")) && (alen == 3)) {
-        if al_truthy(xal_vec_idx_safe_p(nth(0, args), nth(1, args), vt)) {
+        if al_truthy(&(xal_vec_idx_safe_p(nth(0, args), nth(1, args), vt))) {
             xal_f32_val_safe_p(nth(2, args), vt)
         } else {
             None
@@ -11671,16 +11798,16 @@ pub fn xal_unify_type_term(ft: Val, arg_k: Val, tps: Val, tp_env: Val, smap: Val
         } else {
             cons(true, map_put(tp_env, ft, arg_k))
         }
-    } else if (pairp(ft) && al_truthy(xal_proper_list_p(ft)) && symbolp(head(ft))) {
+    } else if (pairp(ft) && al_truthy(&(xal_proper_list_p(ft))) && symbolp(head(ft))) {
         let hs = string_downcase(head(ft).to_string());
         let fargs = tail(ft);
-        if ((hs == "list") && (xal_proper_list_len(fargs) == 1) && al_truthy(xal_list_kind_p(arg_k))) {
+        if ((hs == "list") && (xal_proper_list_len(fargs) == 1) && al_truthy(&(xal_list_kind_p(arg_k)))) {
             xal_unify_type_term(head(fargs), head(tail(arg_k)), tps, tp_env, smap, dmap)
         } else if (pairp(arg_k) &&
-            (al_truthy(xaln_tag_p(arg_k, sym("data"))) || al_truthy(xaln_tag_p(arg_k, sym("struct")))) &&
-            al_truthy(xaln_tag_p(ft, head(tail(arg_k))))) {
+            (al_truthy(&(xaln_tag_p(arg_k, sym("data")))) || al_truthy(&(xaln_tag_p(arg_k, sym("struct"))))) &&
+            al_truthy(&(xaln_tag_p(ft, head(tail(arg_k)))))) {
             let nm = head(tail(arg_k));
-            let all_ps = (if (al_truthy(xaln_tag_p(arg_k, sym("data"))) && (!dmap.is_none()) && dmap.contains_key(nm)) { xal_darec_all_params(dmap.get(nm)) } else { (if (al_truthy(xaln_tag_p(arg_k, sym("struct"))) && (!smap.is_none()) && smap.contains_key(nm)) { xal_srec_all_params(smap.get(nm)) } else { None }) });
+            let all_ps = (if (al_truthy(&(xaln_tag_p(arg_k, sym("data")))) && (!dmap.is_none()) && dmap.contains_key(nm)) { xal_darec_all_params(dmap.get(nm)) } else { (if (al_truthy(&(xaln_tag_p(arg_k, sym("struct")))) && (!smap.is_none()) && smap.contains_key(nm)) { xal_srec_all_params(smap.get(nm)) } else { None }) });
             let vfargs = if ((!all_ps.is_none()) && (xal_proper_list_len(fargs) == xal_proper_list_len(all_ps))) {
                 xal_filter_type_args(fargs, all_ps, None)
             } else {
@@ -11724,7 +11851,7 @@ pub fn xal_typed_infer_ctor_args(args: Val, ftypes: Val, tps: Val, tp_env: Val, 
         cons(None, None)
     } else {
         let ft = head(ftypes);
-        let ek = if (symbolp(ft) && al_truthy(member(ft, tps)) && tp_env.contains_key(ft)) {
+        let ek = if (symbolp(ft) && al_truthy(&(member(ft, tps))) && tp_env.contains_key(ft)) {
             tp_env.get(ft)
         } else {
             None
@@ -11746,7 +11873,7 @@ pub fn xal_contract_infer_ctor_args(args: Val, ftypes: Val, tps: Val, tp_env: Va
         cons(None, None)
     } else {
         let ft = head(ftypes);
-        let ek = if (symbolp(ft) && al_truthy(member(ft, tps)) && tp_env.contains_key(ft)) {
+        let ek = if (symbolp(ft) && al_truthy(&(member(ft, tps))) && tp_env.contains_key(ft)) {
             tp_env.get(ft)
         } else {
             None
@@ -11781,7 +11908,7 @@ pub fn xal_utd_p(k: Val) -> Val {
 
 /// Strip a top-level unvalidated wrapper.
 pub fn xal_strip_utd(k: Val) -> Val {
-    if al_truthy(xal_utd_p(k)) {
+    if al_truthy(&(xal_utd_p(k))) {
         tail(k)
     } else {
         k
@@ -11792,7 +11919,7 @@ pub fn xal_strip_utd(k: Val) -> Val {
 pub fn xal_utd_kind(k: Val) -> Val {
     if (al_eq(k, sym("bool")) || al_eq(k, sym("tbool"))) {
         sym("tbool")
-    } else if (k.is_none() || al_eq(k, sym("aval")) || al_truthy(xal_utd_p(k))) {
+    } else if (k.is_none() || al_eq(k, sym("aval")) || al_truthy(&(xal_utd_p(k)))) {
         k
     } else {
         cons(sym("utd"), k)
@@ -11801,7 +11928,7 @@ pub fn xal_utd_kind(k: Val) -> Val {
 
 /// True for an unvalidated int.
 pub fn xal_utd_int_p(k: Val) -> Val {
-    (if al_truthy(xal_utd_p(k)) { al_eq(tail(k), sym("int")) } else { None })
+    (if al_truthy(&(xal_utd_p(k))) { al_eq(tail(k), sym("int")) } else { None })
 }
 
 /// May a value of kind `actual` flow where `expected` is required at a re-validating boundary? Exact kinds, an
@@ -11811,12 +11938,12 @@ pub fn xal_kind_boundary_ok_p(actual: Val, expected: Val, allow_tbool: Val) -> V
         true
     } else {
         al_or(
-            if al_truthy(xal_utd_p(actual)) {
+            if al_truthy(&(xal_utd_p(actual))) {
                 ((tail(actual) == expected) && (!(al_eq(expected, sym("bool")))))
             } else {
                 None
             },
-            || if al_truthy(allow_tbool) {
+            || if al_truthy(&(allow_tbool)) {
                 (al_eq(actual, sym("tbool")) && al_eq(expected, sym("bool")))
             } else {
                 None
@@ -11829,9 +11956,9 @@ pub fn xal_kind_boundary_ok_p(actual: Val, expected: Val, allow_tbool: Val) -> V
 pub fn xal_kind_join(a: Val, b: Val) -> Val {
     if (a == b) {
         a
-    } else if (al_truthy(xal_utd_p(a)) && (tail(a) == b)) {
+    } else if (al_truthy(&(xal_utd_p(a))) && (tail(a) == b)) {
         a
-    } else if (al_truthy(xal_utd_p(b)) && (tail(b) == a)) {
+    } else if (al_truthy(&(xal_utd_p(b))) && (tail(b) == a)) {
         b
     } else {
         None
@@ -11844,10 +11971,10 @@ pub fn xal_int_operand_pair_ok_p(ka: Val, kb: Val, is_fx: Val) -> Val {
     if (al_eq(ka, sym("int")) && al_eq(kb, sym("int"))) {
         true
     } else {
-        if (!al_truthy(is_fx)) {
+        if (!al_truthy(&(is_fx))) {
             al_or(
                 (if al_eq(ka, sym("int")) { xal_utd_int_p(kb) } else { None }),
-                || (if al_truthy(xal_utd_int_p(ka)) { al_eq(kb, sym("int")) } else { None })
+                || (if al_truthy(&(xal_utd_int_p(ka))) { al_eq(kb, sym("int")) } else { None })
             )
         } else {
             None
@@ -11878,7 +12005,7 @@ pub fn xal_utd_arith_fold(aop: Val, items: Val, acc: Val) -> Val {
 /// operand is a validated int (a non-int operand traps there), else (F1) the model-dependent aUtdInt fold, since float op float
 /// does not trap and an exact identity such as v - v = 0 would let a literal pattern or a proof see a wrong value.
 pub fn xal_int_arith_term(aop: Val, ks: Val, rs: Val) -> Val {
-    if al_truthy(xal_utd_p(xal_int_arith_kind(ks))) {
+    if al_truthy(&(xal_utd_p(xal_int_arith_kind(ks)))) {
         xal_utd_arith_fold(aop, tail(rs), head(rs))
     } else if ((aop == "Int.fdiv") || (aop == "Int.fmod")) {
         concat("(", aop, " ", nth(0, rs), " ", nth(1, rs), ")")
@@ -11891,7 +12018,7 @@ pub fn xal_int_arith_term(aop: Val, ks: Val, rs: Val) -> Val {
 pub fn xal_int_kinds_loop(ks: Val) -> Val {
     if ks.is_none() {
         true
-    } else if (al_eq(head(ks), sym("int")) || al_truthy(xal_utd_int_p(head(ks)))) {
+    } else if (al_eq(head(ks), sym("int")) || al_truthy(&(xal_utd_int_p(head(ks))))) {
         xal_int_kinds_loop(tail(ks))
     } else {
         None
@@ -11953,7 +12080,7 @@ pub fn xal_taint_result(expr: Val, tsigs: Val, r: Val) -> Val {
         al_eq(head(r), sym("bool")) &&
         pairp(expr) &&
         symbolp(head(expr)) &&
-        (!(al_truthy(xal_real_bool_head_p(head(expr), tsigs))))) {
+        (!(al_truthy(&(xal_real_bool_head_p(head(expr), tsigs)))))) {
         cons(sym("tbool"), tail(r))
     } else {
         r
@@ -11986,7 +12113,7 @@ pub fn xal_andor_kind(hd: Val, ks: Val) -> Val {
         sym("bool")
     } else if al_eq(hd, sym("and")) {
         xal_last_kind(ks)
-    } else if al_truthy(xal_kinds_all_real_p(ks)) {
+    } else if al_truthy(&(xal_kinds_all_real_p(ks))) {
         sym("bool")
     } else {
         sym("tbool")
@@ -11999,7 +12126,7 @@ pub fn xal_typed_bool_operands(args: Val, vt: Val, tsigs: Val, tenv: Val, ks: Va
         cons(true, vec![reverse(ks), reverse(ss)])
     } else {
         let r = xal_typed_expr(head(args), vt, tsigs, tenv, None, sym("bool"));
-        if al_truthy(xal_boolish_p(r)) {
+        if al_truthy(&(xal_boolish_p(r))) {
             xal_typed_bool_operands(tail(args), vt, tsigs, tenv, cons(head(r), ks), cons(tail(r), ss))
         } else {
             cons(None, None)
@@ -12013,7 +12140,7 @@ pub fn xal_contract_bool_operands(args: Val, vt: Val, tsigs: Val, tenv: Val, ks:
         cons(true, reverse(ks))
     } else {
         let r = xal_contract_term(head(args), vt, tsigs, tenv, sym("bool"));
-        if al_truthy(xal_boolish_p(r)) {
+        if al_truthy(&(xal_boolish_p(r))) {
             xal_contract_bool_operands(tail(args), vt, tsigs, tenv, cons(head(r), ks))
         } else {
             cons(None, None)
@@ -12021,16 +12148,19 @@ pub fn xal_contract_bool_operands(args: Val, vt: Val, tsigs: Val, tenv: Val, ks:
     }
 }
 
-/// Populates the initial `vt` map with parameter kinds (tainting `bool` -> `tbool` and marking `int` params fix61).
-pub fn xal_typed_bind_vars(params: Val, kinds: Val, vt: Val, allow_big: Val) -> Val {
+/// Seeds the typed companion's value tracker with parameter kinds (tainting `bool` -> `tbool`), marking a
+/// 61-bit fixnum fact only for `i64`/`fixnum` parameters: an exact `int` parameter may hold a bigint, so it
+/// is marked exact-int instead and never gains a wrap/trap assumption.
+pub fn xal_typed_bind_vars(params: Val, kinds: Val, ptypes: Val, vt: Val, allow_big: Val) -> Val {
     if (params.is_none() || kinds.is_none()) {
         vt
     } else {
         let p = head(params);
+        let pt = al_list_head_or(ptypes, None);
         let k = xal_taint_kind(head(kinds));
         let vt1 = map_put(vt, p, k);
-        let vt2 = (if (al_eq(k, sym("int")) && allow_big.is_none()) { xal_vt_mark_fix(vt1, p) } else { vt1 });
-        xal_typed_bind_vars(tail(params), tail(kinds), vt2, allow_big)
+        let vt2 = (if (al_eq(k, sym("int")) && al_truthy(&(xal_int_exact_type_p(pt)))) { xal_vt_mark_exact_int(vt1, p) } else { (if (al_eq(k, sym("int")) && allow_big.is_none() && (!al_truthy(&(xal_int_exact_type_p(pt))))) { xal_vt_mark_fix(vt1, p) } else { vt1 }) });
+        xal_typed_bind_vars(tail(params), tail(kinds), (if pairp(ptypes) { tail(ptypes) } else { None }), vt2, allow_big)
     }
 }
 
@@ -12111,7 +12241,7 @@ pub fn xal_int_args_typed(args: Val, vt: Val, tsigs: Val, tenv: Val, ks: Val, ss
         cons(true, cons(reverse(ks), reverse(ss)))
     } else {
         let r = xal_typed_expr(head(args), vt, tsigs, tenv, None, sym("int"));
-        if (r.is_none() || (!(al_eq(head(r), sym("int")) || al_truthy(xal_utd_int_p(head(r)))))) {
+        if (r.is_none() || (!(al_eq(head(r), sym("int")) || al_truthy(&(xal_utd_int_p(head(r))))))) {
             cons(None, None)
         } else {
             xal_int_args_typed(tail(args), vt, tsigs, tenv, cons(head(r), ks), cons(tail(r), ss))
@@ -12128,7 +12258,7 @@ pub fn xal_typed_call_args(args: Val, param_kinds: Val, vt: Val, tsigs: Val, ten
         cons(None, None)
     } else {
         let r = xal_typed_expr(head(args), vt, tsigs, tenv, None, head(param_kinds));
-        if (r.is_none() || (!(al_truthy(xal_kind_boundary_ok_p(head(r), head(param_kinds), true))))) {
+        if (r.is_none() || (!(al_truthy(&(xal_kind_boundary_ok_p(head(r), head(param_kinds), true)))))) {
             cons(None, None)
         } else {
             xal_typed_call_args(tail(args), tail(param_kinds), vt, tsigs, tenv, cons(tail(r), acc))
@@ -12234,7 +12364,7 @@ fn xal_exact_vlen_let_binds(binds: Val, vt: Val, vt_cur: Val, tsigs: Val, seq_p:
         } else {
             let vsym = al_at(lp, 0);
             let rhs = head(tail(b));
-            let ev_vt = (if al_truthy(seq_p) { vt_cur } else { vt });
+            let ev_vt = (if al_truthy(&(seq_p)) { vt_cur } else { vt });
             let vt1 = xal_vt_clear_nz(vt_cur, vsym);
             let vt2 = xal_vt_bind_i64vec_info_in(vt1, vsym, rhs, ev_vt, bound_set);
             let ex = xal_expr_exact_vec_len(rhs, ev_vt, tsigs);
@@ -12249,7 +12379,7 @@ fn xal_exact_vlen_let_binds(binds: Val, vt: Val, vt_cur: Val, tsigs: Val, seq_p:
 fn xal_expr_exact_vec_len(expr: Val, vt: Val, tsigs: Val) -> Val {
     if symbolp(expr) {
         tail(xal_vec_known_len_range(expr, vt))
-    } else if (pairp(expr) && al_truthy(xal_proper_list_p(expr)) && symbolp(head(expr))) {
+    } else if (pairp(expr) && al_truthy(&(xal_proper_list_p(expr))) && symbolp(head(expr))) {
         let hd = head(expr);
         let args = tail(expr);
         let alen = xal_proper_list_len(args);
@@ -12284,16 +12414,16 @@ fn xal_expr_exact_vec_len(expr: Val, vt: Val, tsigs: Val) -> Val {
             }
         } else if ((al_eq(hd, sym("let")) || al_eq(hd, sym("par-let")) || al_eq(hd, sym("let*"))) &&
             (alen >= 2) &&
-            al_truthy(xal_proper_list_p(head(args)))) {
+            al_truthy(&(xal_proper_list_p(head(args))))) {
             let seq_p = al_eq(hd, sym("let*"));
-            let bset = (if al_truthy(seq_p) { None } else { xal_collect_let_bound_set(head(args), HashMap::new()) });
+            let bset = (if al_truthy(&(seq_p)) { None } else { xal_collect_let_bound_set(head(args), HashMap::new()) });
             let vt2 = xal_exact_vlen_let_binds(head(args), vt, vt, tsigs, seq_p, bset);
             xal_progn_exact_vec_len(tail(args), vt2, tsigs)
         } else if ((!tsigs.is_none()) && tsigs.contains_key(hd)) {
             let sig = tsigs.get(hd);
             let rvl = al_at(sig, 3);
             let pvlens = al_at(sig, 2);
-            if ((!rvl.is_none()) && al_truthy(xal_call_vlens_ok_p(args, pvlens, vt, tsigs))) {
+            if ((!rvl.is_none()) && al_truthy(&(xal_call_vlens_ok_p(args, pvlens, vt, tsigs)))) {
                 rvl
             } else {
                 None
@@ -12302,7 +12432,7 @@ fn xal_expr_exact_vec_len(expr: Val, vt: Val, tsigs: Val) -> Val {
             let ent = (xal_vt_get_map_k(vt, 14)).get(hd);
             let rvl = head(ent);
             let pvlens = tail(ent);
-            if ((!rvl.is_none()) && al_truthy(xal_call_vlens_ok_p(args, pvlens, vt, tsigs))) {
+            if ((!rvl.is_none()) && al_truthy(&(xal_call_vlens_ok_p(args, pvlens, vt, tsigs)))) {
                 rvl
             } else {
                 None
@@ -12354,16 +12484,16 @@ pub fn xal_typed_let_binds_in(binds: Val, vt: Val, tsigs: Val, tenv: Val, seq_p:
             let vsym = al_at(lp, 0);
             let has_ty = al_at(lp, 1);
             let vty = al_at(lp, 2);
-            let req_vl = (if al_truthy(has_ty) { xal_packed_vec_type_len(vty) } else { None });
+            let req_vl = (if al_truthy(&(has_ty)) { xal_packed_vec_type_len(vty) } else { None });
             let ek = if has_ty.is_none() {
                 None
             } else {
                 xal_type_kind(vty, xal_tenv_smap(tenv), xal_tenv_dmap(tenv))
             };
-            if (al_truthy(has_ty) && ek.is_none()) {
+            if (al_truthy(&(has_ty)) && ek.is_none()) {
                 cons(None, None)
             } else {
-                let ev_vt = (if al_truthy(seq_p) { vt_cur } else { vt });
+                let ev_vt = (if al_truthy(&(seq_p)) { vt_cur } else { vt });
                 let r = xal_typed_expr(head(tail(b)), ev_vt, tsigs, tenv, None, ek);
                 let rhs_vl = xal_expr_exact_vec_len(head(tail(b)), ev_vt, tsigs);
                 if (r.is_none() ||
@@ -12372,10 +12502,16 @@ pub fn xal_typed_let_binds_in(binds: Val, vt: Val, tsigs: Val, tenv: Val, seq_p:
                     cons(None, None)
                 } else {
                     let vt1 = xal_vt_put_var(vt_cur, vsym, head(r));
-                    let vt2a = if (al_truthy(xaln_tag_p(r, sym("int"))) && al_truthy(xal_fix61_expr_p(head(tail(b)), ev_vt))) {
-                        xal_vt_mark_fix(vt1, vsym)
+                    let vt1x = if (al_truthy(&(has_ty)) && al_truthy(&(xal_int_exact_type_p(vty)))) {
+                        xal_vt_mark_exact_int(vt1, vsym)
                     } else {
                         vt1
+                    };
+                    let vt2a = if (al_truthy(&(xaln_tag_p(r, sym("int")))) &&
+                            al_truthy(&(xal_fix61_expr_p(head(tail(b)), ev_vt)))) {
+                        xal_vt_mark_fix(vt1x, vsym)
+                    } else {
+                        vt1x
                     };
                     let vt2b = xal_vt_bind_i64vec_info_in(vt2a, vsym, head(tail(b)), ev_vt, bound_set);
                     let vt2 = (if rhs_vl.is_none() { vt2b } else { xal_vt_mark_vlen_exact(vt2b, vsym, rhs_vl) });
@@ -12390,7 +12526,7 @@ pub fn xal_typed_let_binds_in(binds: Val, vt: Val, tsigs: Val, tenv: Val, seq_p:
 
 /// Wrapper around `xal-typed-let-binds-in` computing the parallel bound-name set when not sequential.
 pub fn xal_typed_let_binds(binds: Val, vt: Val, tsigs: Val, tenv: Val, seq_p: Val, pnames: Val, vstrs: Val, vt_cur: Val) -> Val {
-    let bound_set = (if al_truthy(seq_p) { None } else { xal_collect_let_bound_set(binds, HashMap::new()) });
+    let bound_set = (if al_truthy(&(seq_p)) { None } else { xal_collect_let_bound_set(binds, HashMap::new()) });
     xal_typed_let_binds_in(binds, vt, tsigs, tenv, seq_p, bound_set, pnames, vstrs, vt_cur)
 }
 
@@ -12428,7 +12564,7 @@ pub fn xal_typed_cond_default_p(test: Val, vt: Val, tenv: Val) -> Val {
 /// Translates typed `cond` into Lean dependent `if _h : ...` chains while propagating branch refinements.
 pub fn xal_typed_cond(clauses: Val, vt: Val, tsigs: Val, tenv: Val, expected_k: Val) -> Val {
     if clauses.is_none() {
-        if ((!expected_k.is_none()) && al_truthy(xal_list_kind_p(expected_k))) {
+        if ((!expected_k.is_none()) && al_truthy(&(xal_list_kind_p(expected_k)))) {
             cons(expected_k, concat("([] : ", xal_kind_lean_type(expected_k), ")"))
         } else if al_eq(expected_k, sym("bool")) {
             cons(sym("bool"), "false")
@@ -12437,19 +12573,19 @@ pub fn xal_typed_cond(clauses: Val, vt: Val, tsigs: Val, tenv: Val, expected_k: 
         }
     } else {
         let cl = head(clauses);
-        if (!(pairp(cl) && al_truthy(xal_proper_list_p(cl)))) {
+        if (!(pairp(cl) && al_truthy(&(xal_proper_list_p(cl))))) {
             None
         } else {
             let test = head(cl);
             let body = tail(cl);
             let is_default = xal_typed_cond_default_p(test, vt, tenv);
-            let vt_then = (if al_truthy(is_default) { vt } else { xal_vt_add_nz_from_pred(test, vt) });
-            let rb0 = (if (body.is_none() && al_truthy(is_default)) { if (expected_k.is_none() || al_eq(expected_k, sym("bool"))) {
+            let vt_then = (if al_truthy(&(is_default)) { vt } else { xal_vt_add_nz_from_pred(test, vt) });
+            let rb0 = (if (body.is_none() && al_truthy(&(is_default))) { if (expected_k.is_none() || al_eq(expected_k, sym("bool"))) {
                 cons(sym("bool"), "true")
             } else {
                 None
             } } else { (if body.is_none() { xal_typed_expr(test, vt, tsigs, tenv, None, expected_k) } else { xal_typed_progn(body, vt_then, tsigs, tenv, expected_k) }) });
-            if al_truthy(is_default) {
+            if al_truthy(&(is_default)) {
                 rb0
             } else {
                 let rc = xal_typed_expr(test, vt, tsigs, tenv, true, sym("bool"));
@@ -12466,7 +12602,7 @@ pub fn xal_typed_cond(clauses: Val, vt: Val, tsigs: Val, tenv: Val, expected_k: 
                     rb0
                 };
                 if ((!rc.is_none()) &&
-                    al_truthy(xal_boolish_p(rc)) &&
+                    al_truthy(&(xal_boolish_p(rc))) &&
                     (!rb.is_none()) &&
                     (!rr.is_none()) &&
                     (!(xal_kind_join(head(rb), head(rr))).is_none())) {
@@ -12484,7 +12620,7 @@ pub fn xal_typed_cond(clauses: Val, vt: Val, tsigs: Val, tenv: Val, expected_k: 
 
 /// Translates one typed `case` datum literal against validated scalar scrutinee kind `sk` (`'int`, `'str`, or `'bool`).
 pub fn xal_typed_case_one_key(k: Val, svar: Val, sk: Val) -> Val {
-    if (al_eq(sk, sym("int")) && numberp(k) && al_truthy(xal_safe_const_for_cmp(k, None))) {
+    if (al_eq(sk, sym("int")) && numberp(k) && al_truthy(&(xal_safe_const_for_cmp(k, None)))) {
         concat("(", svar, " = ", if (k < 0) {
             concat("(", k.to_string(), " : Int)")
         } else {
@@ -12521,7 +12657,7 @@ pub fn xal_typed_case_keys_cond(ks: Val, svar: Val, sk: Val, acc: Val) -> Val {
 /// Translates typed `case` clauses sequentially into Lean dependent `if _h : ...` chains with int refinements.
 pub fn xal_typed_case_clauses(clauses: Val, svar: Val, sref: Val, sk: Val, vt: Val, tsigs: Val, tenv: Val, expected_k: Val) -> Val {
     if clauses.is_none() {
-        if ((!expected_k.is_none()) && al_truthy(xal_list_kind_p(expected_k))) {
+        if ((!expected_k.is_none()) && al_truthy(&(xal_list_kind_p(expected_k)))) {
             cons(expected_k, concat("([] : ", xal_kind_lean_type(expected_k), ")"))
         } else if al_eq(expected_k, sym("bool")) {
             cons(sym("bool"), "false")
@@ -12537,18 +12673,18 @@ pub fn xal_typed_case_clauses(clauses: Val, svar: Val, sref: Val, sk: Val, vt: V
         } else if keys.is_none() {
             xal_typed_case_clauses(tail(clauses), svar, sref, sk, vt, tsigs, tenv, expected_k)
         } else {
-            let klist = (if (pairp(keys) && al_truthy(xal_proper_list_p(keys))) { keys } else { vec![keys] });
+            let klist = (if (pairp(keys) && al_truthy(&(xal_proper_list_p(keys)))) { keys } else { vec![keys] });
             let cstr = xal_typed_case_keys_cond(klist, svar, sk, None);
             if cstr.is_none() {
                 None
             } else {
                 let single_int = (al_eq(sk, sym("int")) && (symbolp(sref) && (tail(klist).is_none() && numberp(head(klist)))));
-                let vt_then = if al_truthy(single_int) {
+                let vt_then = if al_truthy(&(single_int)) {
                     xal_vt_add_nz_from_pred(vec![sym("="), sref, head(klist)], vt)
                 } else {
                     vt
                 };
-                let vt_else = if al_truthy(single_int) {
+                let vt_else = if al_truthy(&(single_int)) {
                     xal_vt_add_nz_from_pred(vec![sym("not"), vec![sym("="), sref, head(klist)]], vt)
                 } else {
                     vt
@@ -12576,7 +12712,7 @@ pub fn xal_typed_case_clauses(clauses: Val, svar: Val, sref: Val, sk: Val, vt: V
 
 /// Translates a typed `case` expression over a validated scalar scrutinee (`int`, `str`, or `bool`) into Lean.
 pub fn xal_typed_case(scrut: Val, clauses: Val, vt: Val, tsigs: Val, tenv: Val, expected_k: Val) -> Val {
-    if (clauses.is_none() || (!(al_truthy(xal_valid_case_clauses_p(clauses, None))))) {
+    if (clauses.is_none() || (!(al_truthy(&(xal_valid_case_clauses_p(clauses, None)))))) {
         None
     } else {
         let rs = xal_typed_expr(scrut, vt, tsigs, tenv, None, None);
@@ -12588,12 +12724,12 @@ pub fn xal_typed_case(scrut: Val, clauses: Val, vt: Val, tsigs: Val, tenv: Val, 
                 None
             } else {
                 let use_let = (!(symbolp(scrut) && vt.contains_key(scrut)));
-                let svar = (if al_truthy(use_let) { "__xal_tc" } else { tail(rs) });
-                let sref = (if al_truthy(use_let) { None } else { scrut });
+                let svar = (if al_truthy(&(use_let)) { "__xal_tc" } else { tail(rs) });
+                let sref = (if al_truthy(&(use_let)) { None } else { scrut });
                 let res = xal_typed_case_clauses(clauses, svar, sref, sk, vt, tsigs, tenv, expected_k);
                 if res.is_none() {
                     None
-                } else if al_truthy(use_let) {
+                } else if al_truthy(&(use_let)) {
                     cons(head(res), concat("(let __xal_tc := ", tail(rs), "; ", tail(res), ")"))
                 } else {
                     res
@@ -12607,7 +12743,7 @@ pub fn xal_typed_case(scrut: Val, clauses: Val, vt: Val, tsigs: Val, tenv: Val, 
 pub fn xal_pat_list_irrefutable_p(pats: Val, tenv: Val) -> Val {
     if pats.is_none() {
         true
-    } else if al_truthy(xal_pat_irrefutable_p(head(pats), tenv)) {
+    } else if al_truthy(&(xal_pat_irrefutable_p(head(pats), tenv))) {
         xal_pat_list_irrefutable_p(tail(pats), tenv)
     } else {
         None
@@ -12640,9 +12776,11 @@ pub fn xal_pat_irrefutable_p(pat: Val, tenv: Val) -> Val {
         } else {
             true
         }
-    } else if (pairp(pat) && al_truthy(xal_proper_list_p(pat)) && symbolp(head(pat))) {
+    } else if (pairp(pat) && al_truthy(&(xal_proper_list_p(pat))) && symbolp(head(pat))) {
         let smap = xal_tenv_smap(tenv);
-        if ((!smap.is_none()) && smap.contains_key(head(pat)) && al_truthy(al_at(smap.get(head(pat)), 3))) {
+        if ((!smap.is_none()) &&
+            smap.contains_key(head(pat)) &&
+            al_truthy(&(al_at(smap.get(head(pat)), 3)))) {
             xal_pat_list_irrefutable_p(tail(pat), tenv)
         } else {
             None
@@ -12661,11 +12799,11 @@ pub fn xal_pat_top_ctor_covered(pat: Val, tenv: Val) -> Val {
         (al_at(vmap.get(pat), 2)).is_none()) {
         al_at(vmap.get(pat), 1)
     } else if (pairp(pat) &&
-        al_truthy(xal_proper_list_p(pat)) &&
+        al_truthy(&(xal_proper_list_p(pat))) &&
         symbolp(head(pat)) &&
         (!vmap.is_none()) &&
         vmap.contains_key(head(pat)) &&
-        al_truthy(xal_pat_list_irrefutable_p(tail(pat), tenv))) {
+        al_truthy(&(xal_pat_list_irrefutable_p(tail(pat), tenv)))) {
         al_at(vmap.get(head(pat)), 1)
     } else {
         None
@@ -12694,8 +12832,8 @@ pub fn xal_clauses_have_fallback_p(clauses: Val, tenv: Val) -> Val {
         let sr = xal_split_match_clause(cl);
         if ((!(al_at(sr, 0)).is_none()) && (al_at(sr, 2)).is_none()) {
             let p = al_at(sr, 1);
-            if ((!(al_truthy(from_or) && al_truthy(xal_pat_or_lit_t_p(p)))) &&
-                (al_truthy(xal_pat_irrefutable_p(p, tenv)) || (al_eq(p, true) && pairp(clauses)))) {
+            if ((!(al_truthy(&(from_or)) && al_truthy(&(xal_pat_or_lit_t_p(p))))) &&
+                (al_truthy(&(xal_pat_irrefutable_p(p, tenv))) || (al_eq(p, true) && pairp(clauses)))) {
                 true
             } else {
                 xal_clauses_have_fallback_p(tail(clauses), tenv)
@@ -12749,7 +12887,7 @@ pub fn xal_typed_match_subpats(pats: Val, ftypes: Val, tp_env: Val, vt: Val, ten
         xal_let_ok_or(xal_fail_cons, (pinfo(xal_typed_match_pat(head(pats), fk, vt, tenv, None, None)))(), {
             let pstr = al_at(pinfo, 0);
             let vt1 = al_at(pinfo, 1);
-            let seg = (if al_truthy(xal_str_contains_p(pstr, " ")) { concat("(", pstr, ")") } else { pstr });
+            let seg = (if al_truthy(&(xal_str_contains_p(pstr, " "))) { concat("(", pstr, ")") } else { pstr });
             xal_typed_match_subpats(tail(pats), tail(ftypes), tp_env, vt1, tenv, cons(seg, acc))
         })
     }
@@ -12785,11 +12923,11 @@ pub fn xal_literal_pat_p(pat: Val) -> Val {
 /// Pattern compiler behind xal-typed-match-pat: `expected-k` drives the structural checks, `bind-k` is the kind a
 /// variable pattern binds (the possibly-unvalidated scrutinee kind).
 pub fn xal_typed_match_pat_core(pat: Val, expected_k: Val, bind_k: Val, vt: Val, tenv: Val, top_p: Val, is_last: Val) -> Val {
-    if (al_truthy(top_p) &&
+    if (al_truthy(&(top_p)) &&
         (al_eq(pat, sym("_")) ||
-            (al_eq(pat, true) && pairp(expected_k) && al_truthy(xaln_tag_p(expected_k, sym("data")))))) {
+            (al_eq(pat, true) && pairp(expected_k) && al_truthy(&(xaln_tag_p(expected_k, sym("data"))))))) {
         cons(true, vec!["_", vt])
-    } else if (al_truthy(xal_utd_p(bind_k)) && al_truthy(xal_literal_pat_p(pat))) {
+    } else if (al_truthy(&(xal_utd_p(bind_k))) && al_truthy(&(xal_literal_pat_p(pat)))) {
         cons(None, None)
     } else if pat.is_none() {
         if (expected_k == sym("bool")) {
@@ -12823,14 +12961,14 @@ pub fn xal_typed_match_pat_core(pat: Val, expected_k: Val, bind_k: Val, vt: Val,
             vmap.contains_key(pat) &&
             (al_at(vmap.get(pat), 2)).is_none() &&
             pairp(expected_k) &&
-            al_truthy(xaln_tag_p(expected_k, sym("data"))) &&
+            al_truthy(&(xaln_tag_p(expected_k, sym("data")))) &&
             al_eq(head(tail(expected_k)), al_at(vmap.get(pat), 0))) {
             let vi = vmap.get(pat);
             cons(true, vec![concat(".", xal_lean_variant_ident(al_at(vi, 1))), vt])
         } else {
             cons(true, vec![xal_lean_var(pat), xal_vt_put_var(vt, pat, bind_k)])
         }
-    } else if (pairp(pat) && al_truthy(xal_proper_list_p(pat)) && symbolp(head(pat))) {
+    } else if (pairp(pat) && al_truthy(&(xal_proper_list_p(pat))) && symbolp(head(pat))) {
         let hd = head(pat);
         let args = tail(pat);
         let vmap = xal_tenv_vmap(tenv);
@@ -12856,7 +12994,7 @@ pub fn xal_typed_match_pat_core(pat: Val, expected_k: Val, bind_k: Val, vt: Val,
             let ftypes = al_at(vi, 3);
             let tps = al_at(vi, 4);
             if (!(pairp(expected_k) &&
-                al_truthy(xaln_tag_p(expected_k, sym("data"))) &&
+                al_truthy(&(xaln_tag_p(expected_k, sym("data")))) &&
                 al_eq(head(tail(expected_k)), tname) &&
                 (xal_proper_list_len(args) == xal_proper_list_len(fields)))) {
                 cons(None, None)
@@ -12870,15 +13008,15 @@ pub fn xal_typed_match_pat_core(pat: Val, expected_k: Val, bind_k: Val, vt: Val,
                     cons(true, vec![pstr, vt1])
                 })
             }
-        } else if (al_truthy(xal_utd_p(bind_k)) && (!smap.is_none()) && smap.contains_key(hd)) {
+        } else if (al_truthy(&(xal_utd_p(bind_k))) && (!smap.is_none()) && smap.contains_key(hd)) {
             cons(None, None)
-        } else if ((!smap.is_none()) && smap.contains_key(hd) && al_truthy(al_at(smap.get(hd), 3))) {
+        } else if ((!smap.is_none()) && smap.contains_key(hd) && al_truthy(&(al_at(smap.get(hd), 3)))) {
             let srec = smap.get(hd);
             let fields = al_at(srec, 1);
             let ftypes = al_at(srec, 2);
             let tps = al_at(srec, 4);
             if (!(pairp(expected_k) &&
-                al_truthy(xaln_tag_p(expected_k, sym("struct"))) &&
+                al_truthy(&(xaln_tag_p(expected_k, sym("struct")))) &&
                 al_eq(head(tail(expected_k)), hd) &&
                 (xal_proper_list_len(args) == xal_proper_list_len(fields)))) {
                 cons(None, None)
@@ -12905,8 +13043,8 @@ pub fn xal_pat_bool_lit(pat: Val) -> Val {
     } else if al_eq(pat, true) {
         sym("bool_true")
     } else if (pairp(pat) &&
-        al_truthy(xal_proper_list_p(pat)) &&
-        al_truthy(xaln_tag_p(pat, sym("quote"))) &&
+        al_truthy(&(xal_proper_list_p(pat))) &&
+        al_truthy(&(xaln_tag_p(pat, sym("quote")))) &&
         (xal_proper_list_len(pat) == 2)) {
         let q = head(tail(pat));
         if q.is_none() {
@@ -12923,11 +13061,11 @@ pub fn xal_pat_bool_lit(pat: Val) -> Val {
 
 /// Verifies that a typed `match` exhaustively covers its scrutinee (via wildcard, both bools, or all ADT variants).
 pub fn xal_match_cov_complete_p(sk: Val, seen_ctors: Val, cov_wild: Val, tenv: Val) -> Val {
-    if al_truthy(cov_wild) {
+    if al_truthy(&(cov_wild)) {
         true
     } else if al_eq(sk, sym("bool")) {
         (seen_ctors.contains_key(sym("bool_true")) && seen_ctors.contains_key(sym("bool_false")))
-    } else if (pairp(sk) && al_truthy(xaln_tag_p(sk, sym("data")))) {
+    } else if (pairp(sk) && al_truthy(&(xaln_tag_p(sk, sym("data"))))) {
         let drec = xal_tenv_dmap(tenv).get(head(tail(sk)));
         (if (!drec.is_none()) { xal_all_variants_covered_p(al_at(drec, 1), seen_ctors) } else { None })
     } else {
@@ -12937,9 +13075,9 @@ pub fn xal_match_cov_complete_p(sk: Val, seen_ctors: Val, cov_wild: Val, tenv: V
 
 /// True iff pattern `p` is catch-all-like (including inside `(or ...)` alternatives) for V-05 nested-payload checks.
 pub fn xal_pat_wild_or_p(p: Val, tenv: Val) -> Val {
-    if al_truthy(xal_pat_catch_all_like_p(p, tenv)) {
+    if al_truthy(&(xal_pat_catch_all_like_p(p, tenv))) {
         true
-    } else if (pairp(p) && al_truthy(xal_proper_list_p(p)) && al_truthy(xaln_tag_p(p, sym("or")))) {
+    } else if (pairp(p) && al_truthy(&(xal_proper_list_p(p))) && al_truthy(&(xaln_tag_p(p, sym("or"))))) {
         xal_pats_any_wild_or_p(tail(p), tenv)
     } else {
         None
@@ -12950,7 +13088,7 @@ pub fn xal_pat_wild_or_p(p: Val, tenv: Val) -> Val {
 pub fn xal_pats_any_wild_or_p(ps: Val, tenv: Val) -> Val {
     if (!pairp(ps)) {
         None
-    } else if al_truthy(xal_pat_wild_or_p(head(ps), tenv)) {
+    } else if al_truthy(&(xal_pat_wild_or_p(head(ps), tenv))) {
         true
     } else {
         xal_pats_any_wild_or_p(tail(ps), tenv)
@@ -12967,10 +13105,10 @@ pub fn xal_pat_ctor_refut_p(p: Val, tenv: Val) -> Val {
         vmap.contains_key(p) &&
         (al_at(vmap.get(p), 2)).is_none()) {
         true
-    } else if (pairp(p) && al_truthy(xal_proper_list_p(p)) && al_truthy(xaln_tag_p(p, sym("or")))) {
+    } else if (pairp(p) && al_truthy(&(xal_proper_list_p(p))) && al_truthy(&(xaln_tag_p(p, sym("or"))))) {
         xal_pats_any_ctor_refut_p(tail(p), tenv)
     } else if (pairp(p) &&
-        al_truthy(xal_proper_list_p(p)) &&
+        al_truthy(&(xal_proper_list_p(p))) &&
         symbolp(head(p)) &&
         (((!vmap.is_none()) && vmap.contains_key(head(p))) ||
             ((!smap.is_none()) && smap.contains_key(head(p))))) {
@@ -12984,7 +13122,7 @@ pub fn xal_pat_ctor_refut_p(p: Val, tenv: Val) -> Val {
 pub fn xal_pats_any_ctor_refut_p(ps: Val, tenv: Val) -> Val {
     if (!pairp(ps)) {
         None
-    } else if al_truthy(xal_pat_ctor_refut_p(head(ps), tenv)) {
+    } else if al_truthy(&(xal_pat_ctor_refut_p(head(ps), tenv))) {
         true
     } else {
         xal_pats_any_ctor_refut_p(tail(ps), tenv)
@@ -12996,7 +13134,7 @@ pub fn xal_prescan_nested_pat(pat: Val, tenv: Val, marks: Val) -> Val {
     let vmap = xal_tenv_vmap(tenv);
     let smap = xal_tenv_smap(tenv);
     if (pairp(pat) &&
-        al_truthy(xal_proper_list_p(pat)) &&
+        al_truthy(&(xal_proper_list_p(pat))) &&
         symbolp(head(pat)) &&
         (((!vmap.is_none()) && vmap.contains_key(head(pat))) ||
             ((!smap.is_none()) && smap.contains_key(head(pat))))) {
@@ -13008,9 +13146,9 @@ pub fn xal_prescan_nested_pat(pat: Val, tenv: Val, marks: Val) -> Val {
 
 /// Pre-scan one constructor argument at key `k = "ctor:idx"`, walking nested `(or ...)` alternatives sequentially.
 pub fn xal_prescan_ctor_arg(k: Val, a: Val, tenv: Val, marks: Val) -> Val {
-    if (pairp(a) && al_truthy(xal_proper_list_p(a)) && al_truthy(xaln_tag_p(a, sym("or")))) {
+    if (pairp(a) && al_truthy(&(xal_proper_list_p(a))) && al_truthy(&(xaln_tag_p(a, sym("or"))))) {
         xal_prescan_arg_or(k, tail(a), tenv, marks)
-    } else if (marks.contains_key(k) && al_truthy(xal_pat_wild_or_p(a, tenv))) {
+    } else if (marks.contains_key(k) && al_truthy(&(xal_pat_wild_or_p(a, tenv)))) {
         cons(None, true)
     } else {
         let r = xal_prescan_nested_pat(a, tenv, marks);
@@ -13019,7 +13157,7 @@ pub fn xal_prescan_ctor_arg(k: Val, a: Val, tenv: Val, marks: Val) -> Val {
         } else {
             cons(
                 true,
-                (if al_truthy(xal_pat_ctor_refut_p(a, tenv)) { map_put(tail(r), k, true) } else { tail(r) })
+                (if al_truthy(&(xal_pat_ctor_refut_p(a, tenv))) { map_put(tail(r), k, true) } else { tail(r) })
             )
         }
     }
@@ -13056,9 +13194,9 @@ pub fn xal_prescan_ctor_args(cname: Val, args: Val, idx: Val, tenv: Val, marks: 
 
 /// Pre-scan one top-level clause pattern, threading `marks` sequentially across top-level `(or ...)` alternatives.
 pub fn xal_prescan_top_pat(pat: Val, tenv: Val, marks: Val) -> Val {
-    if (pairp(pat) && al_truthy(xal_proper_list_p(pat)) && al_truthy(xaln_tag_p(pat, sym("or")))) {
+    if (pairp(pat) && al_truthy(&(xal_proper_list_p(pat))) && al_truthy(&(xaln_tag_p(pat, sym("or"))))) {
         xal_prescan_top_or(tail(pat), tenv, marks)
-    } else if ((marks.len() > 0) && al_truthy(xal_pat_wild_or_p(pat, tenv))) {
+    } else if ((marks.len() > 0) && al_truthy(&(xal_pat_wild_or_p(pat, tenv)))) {
         cons(None, true)
     } else {
         xal_prescan_nested_pat(pat, tenv, marks)
@@ -13140,9 +13278,9 @@ pub fn xal_eta_flat_binders(args: Val, idx: Val, vmap: Val, acc: Val) -> Val {
 /// constructor arm `(cons pstr bstr)` (`| .C b0.. => (D.C b0.. : D T1..Tn)`) so Lean 4 typechecks the retyping.
 pub fn xal_typed_match_ctor_eta(pat: Val, body: Val, orig_scrut: Val, bk: Val, ret_k: Val, tenv: Val) -> Val {
     if (!(pairp(bk) &&
-        al_truthy(xaln_tag_p(bk, sym("data"))) &&
+        al_truthy(&(xaln_tag_p(bk, sym("data")))) &&
         pairp(ret_k) &&
-        al_truthy(xaln_tag_p(ret_k, sym("data"))) &&
+        al_truthy(&(xaln_tag_p(ret_k, sym("data")))) &&
         al_eq(head(tail(bk)), head(tail(ret_k))) &&
         (!(bk == ret_k)) &&
         pairp(body) &&
@@ -13154,7 +13292,7 @@ pub fn xal_typed_match_ctor_eta(pat: Val, body: Val, orig_scrut: Val, bk: Val, r
         None
     } else {
         let vmap = xal_tenv_vmap(tenv);
-        let hd = (if (pairp(pat) && al_truthy(xal_proper_list_p(pat)) && symbolp(head(pat))) { head(pat) } else { (if (symbolp(pat) && (!pat.is_none())) { pat } else { None }) });
+        let hd = (if (pairp(pat) && al_truthy(&(xal_proper_list_p(pat))) && symbolp(head(pat))) { head(pat) } else { (if (symbolp(pat) && (!pat.is_none())) { pat } else { None }) });
         let args = (if pairp(pat) { tail(pat) } else { None });
         if (hd.is_none() || vmap.is_none() || (!vmap.contains_key(hd))) {
             None
@@ -13173,10 +13311,10 @@ pub fn xal_typed_match_ctor_eta(pat: Val, body: Val, orig_scrut: Val, bk: Val, r
                 let fkb = xal_eta_field_kinds(ftypes, tp_b, tenv, None);
                 let fkr = xal_eta_field_kinds(ftypes, tp_r, tenv, None);
                 let bnds = xal_eta_flat_binders(args, 0, vmap, None);
-                if (!(al_truthy(head(fkb)) &&
-                    al_truthy(head(fkr)) &&
+                if (!(al_truthy(&(head(fkb))) &&
+                    al_truthy(&(head(fkr))) &&
                     (tail(fkb) == tail(fkr)) &&
-                    al_truthy(head(bnds)))) {
+                    al_truthy(&(head(bnds))))) {
                     None
                 } else {
                     let vn = xal_lean_variant_ident(vname);
@@ -13292,7 +13430,7 @@ pub fn xal_first_adt_in_pats(pats: Val, vmap: Val) -> Val {
 pub fn xal_any_all_irref_row_p(rows: Val, tenv: Val) -> Val {
     if rows.is_none() {
         None
-    } else if al_truthy(xal_pat_list_irrefutable_p(head(rows), tenv)) {
+    } else if al_truthy(&(xal_pat_list_irrefutable_p(head(rows), tenv))) {
         true
     } else {
         xal_any_all_irref_row_p(tail(rows), tenv)
@@ -13311,7 +13449,7 @@ pub fn xal_spec_rows_ctor(vn: Val, nf: Val, rows: Val, tenv: Val, acc: Val) -> V
             xal_spec_rows_ctor(vn, nf, tail(rows), tenv, cons(rest, acc))
         } else if (pairp(p0) && al_eq(head(p0), vn) && (xal_proper_list_len(tail(p0)) == nf)) {
             xal_spec_rows_ctor(vn, nf, tail(rows), tenv, cons(xal_append_fast(tail(p0), rest), acc))
-        } else if al_truthy(xal_pat_irrefutable_p(p0, tenv)) {
+        } else if al_truthy(&(xal_pat_irrefutable_p(p0, tenv))) {
             xal_spec_rows_ctor(vn, nf, tail(rows), tenv, cons(xal_append_fast(xal_repeat_pat(nf, sym("_"), None), rest), acc))
         } else {
             xal_spec_rows_ctor(vn, nf, tail(rows), tenv, acc)
@@ -13325,7 +13463,7 @@ pub fn xal_filter_irref_col0(rows: Val, tenv: Val, acc: Val) -> Val {
         reverse(acc)
     } else {
         let row = head(rows);
-        if al_truthy(xal_pat_irrefutable_p(head(row), tenv)) {
+        if al_truthy(&(xal_pat_irrefutable_p(head(row), tenv))) {
             xal_filter_irref_col0(tail(rows), tenv, cons(tail(row), acc))
         } else {
             xal_filter_irref_col0(tail(rows), tenv, acc)
@@ -13342,7 +13480,7 @@ pub fn xal_all_variants_rows_cov_p(vlist: Val, rows: Val, tenv: Val, depth: Val)
         let vn = al_at(v, 0);
         let nf = xal_proper_list_len(al_at(v, 1));
         let srows = xal_spec_rows_ctor(vn, nf, rows, tenv, None);
-        if al_truthy(xal_subpat_rows_exhaustive_p(srows, tenv, al_wrap((depth + 1)))) {
+        if al_truthy(&(xal_subpat_rows_exhaustive_p(srows, tenv, al_wrap((depth + 1))))) {
             xal_all_variants_rows_cov_p(tail(vlist), rows, tenv, depth)
         } else {
             None
@@ -13356,7 +13494,7 @@ pub fn xal_subpat_rows_exhaustive_p(rows: Val, tenv: Val, depth: Val) -> Val {
         None
     } else if head(rows).is_none() {
         true
-    } else if al_truthy(xal_any_all_irref_row_p(rows, tenv)) {
+    } else if al_truthy(&(xal_any_all_irref_row_p(rows, tenv))) {
         true
     } else {
         let col0 = xal_map_car_pats(rows, None);
@@ -13402,7 +13540,7 @@ pub fn xal_adt_pats_exhaustive_p(dname: Val, pats: Val, tenv: Val) -> Val {
 pub fn xal_typed_match_wrap_acc(acc: Val, scrut_str: Val, bk: Val, syn_ctors: Val, syn_wild: Val, tenv: Val, gexpr: Val) -> Val {
     if acc.is_none() {
         gexpr
-    } else if al_truthy(xal_match_cov_complete_p(bk, syn_ctors, syn_wild, tenv)) {
+    } else if al_truthy(&(xal_match_cov_complete_p(bk, syn_ctors, syn_wild, tenv))) {
         concat("(match ", scrut_str, " with ", xal_join(reverse(acc), " "), ")")
     } else {
         concat("(match ", scrut_str, " with ", xal_join(reverse(cons(concat("| _ => ", gexpr), acc)), " "), ")")
@@ -13420,37 +13558,37 @@ pub fn xal_typed_match_guard_alts(alts: Val, from_or: Val, guard: Val, body: Val
         }
     } else {
         let pat = head(alts);
-        let is_or_t_else = (if al_truthy(from_or) { xal_pat_or_lit_t_p(pat) } else { None });
-        if ((al_truthy(is_or_t_else) && pairp(bk) && al_truthy(xaln_tag_p(bk, sym("data")))) ||
-            (al_truthy(xal_utd_p(sk)) &&
+        let is_or_t_else = (if al_truthy(&(from_or)) { xal_pat_or_lit_t_p(pat) } else { None });
+        if ((al_truthy(&(is_or_t_else)) && pairp(bk) && al_truthy(&(xaln_tag_p(bk, sym("data"))))) ||
+            (al_truthy(&(xal_utd_p(sk))) &&
                 pairp(bk) &&
-                (al_truthy(xaln_tag_p(bk, sym("data"))) || al_truthy(xaln_tag_p(bk, sym("struct")))) &&
-                al_truthy(xal_pat_catch_all_like_p(pat, tenv)))) {
+                (al_truthy(&(xaln_tag_p(bk, sym("data")))) || al_truthy(&(xaln_tag_p(bk, sym("struct"))))) &&
+                al_truthy(&(xal_pat_catch_all_like_p(pat, tenv))))) {
             cons(None, None)
         } else {
-            xal_let_ok_or(xal_fail_cons, (pinfo(xal_typed_match_pat(pat, sk, vt, tenv, (!al_truthy(from_or)), None)))(), {
+            xal_let_ok_or(xal_fail_cons, (pinfo(xal_typed_match_pat(pat, sk, vt, tenv, (!al_truthy(&(from_or))), None)))(), {
                 let pstr = al_at(pinfo, 0);
                 let vt1 = al_at(pinfo, 1);
-                let irref = (if al_truthy(is_or_t_else) { None } else { xal_pat_irrefutable_p(pat, tenv) });
+                let irref = (if al_truthy(&(is_or_t_else)) { None } else { xal_pat_irrefutable_p(pat, tenv) });
                 let gr = xal_typed_expr(guard, vt1, tsigs, tenv, true, sym("bool"));
                 let vt_body = xal_vt_add_nz_from_pred(guard, vt1);
                 let br = xal_typed_progn(body, vt_body, tsigs, tenv, ret_k);
                 let jk = (if br.is_none() { None } else { (if ret_k.is_none() { head(br) } else { xal_kind_join(ret_k, head(br)) }) });
-                if ((!al_truthy(xal_boolish_p(gr))) || jk.is_none()) {
+                if ((!al_truthy(&(xal_boolish_p(gr)))) || jk.is_none()) {
                     cons(None, None)
                 } else {
                     let cv = (if al_eq(bk, sym("bool")) { xal_pat_bool_lit(pat) } else { (if (al_eq(pat, true) && pairp(bk) && al_eq(head(bk), sym("data"))) { None } else { xal_pat_top_ctor_covered(pat, tenv) }) });
-                    let is_wild_syn = if al_truthy(irref) {
+                    let is_wild_syn = if al_truthy(&(irref)) {
                         irref
                     } else {
-                        ((!al_truthy(from_or)) && (al_eq(pat, true) && (pairp(bk) && al_eq(head(bk), sym("data")))))
+                        ((!al_truthy(&(from_or))) && (al_eq(pat, true) && (pairp(bk) && al_eq(head(bk), sym("data")))))
                     };
                     let single_cov = xal_match_cov_complete_p(bk, (if cv.is_none() { HashMap::new() } else { map_put(HashMap::new(), cv, true) }), is_wild_syn, tenv);
                     let garm = concat("| ", pstr, " => (if _h_wg : ", tail(gr), " then ", tail(br), " else __xal_fall ())");
                     let rest_r = xal_typed_match_guard_alts(tail(alts), from_or, guard, body, scrut_str, sk, bk, vt, tsigs, tenv, jk);
                     if head(rest_r).is_none() {
                         cons(None, None)
-                    } else if al_truthy(single_cov) {
+                    } else if al_truthy(&(single_cov)) {
                         cons(head(rest_r), concat("(match ", scrut_str, " with ", garm, ")"))
                     } else {
                         cons(head(rest_r), concat("(match ", scrut_str, " with ", garm, " | _ => ", tail(rest_r), ")"))
@@ -13466,7 +13604,7 @@ pub fn xal_typed_match_guard_alts(alts: Val, from_or: Val, guard: Val, body: Val
 pub fn xal_typed_match_rem_expr(rem0: Val, bk: Val, seen_ung: Val, scrut_str: Val, orig_scrut: Val, sk: Val, vt: Val, tsigs: Val, tenv: Val, rk: Val) -> Val {
     let rem_cls = if (pairp(bk) &&
             al_eq(head(bk), sym("data")) &&
-            (!(al_truthy(xal_clauses_have_fallback_p(rem0, tenv))))) {
+            (!(al_truthy(&(xal_clauses_have_fallback_p(rem0, tenv)))))) {
         {
             let rct = xal_clauses_collect_top_ctors(rem0, tenv, HashMap::new());
             xal_append_fast(xal_filter_missing_unguarded(reverse(seen_ung), rct, None), rem0)
@@ -13485,7 +13623,7 @@ pub fn xal_typed_match_clauses_with(clauses: Val, scrut_str: Val, orig_scrut: Va
         let cov_ok = al_or(
             xal_match_cov_complete_p(bk, seen_ctors, cov_wild, tenv),
             || if pairp(bk) {
-                if al_truthy(xaln_tag_p(bk, sym("data"))) {
+                if al_truthy(&(xaln_tag_p(bk, sym("data")))) {
                     xal_adt_pats_exhaustive_p(head(tail(bk)), reverse(ung_pats), tenv)
                 } else {
                     None
@@ -13494,7 +13632,7 @@ pub fn xal_typed_match_clauses_with(clauses: Val, scrut_str: Val, orig_scrut: Va
                 None
             }
         );
-        if (ret_k.is_none() || (!al_truthy(cov_ok))) {
+        if (ret_k.is_none() || (!al_truthy(&(cov_ok)))) {
             cons(None, None)
         } else {
             cons(ret_k, concat("(match ", scrut_str, " with ", xal_join(reverse(acc), " "), ")"))
@@ -13513,21 +13651,21 @@ pub fn xal_typed_match_clauses_with(clauses: Val, scrut_str: Val, orig_scrut: Va
             let guard = al_at(sr, 3);
             let body = al_at(sr, 4);
             let top_or = if pairp(pat) {
-                (if al_truthy(xal_proper_list_p(pat)) { xaln_tag_p(pat, sym("or")) } else { None })
+                (if al_truthy(&(xal_proper_list_p(pat))) { xaln_tag_p(pat, sym("or")) } else { None })
             } else {
                 None
             };
-            let nested_or = (if (!al_truthy(top_or)) { xal_pat_has_or_p(pat) } else { None });
-            let is_or_pat = (if al_truthy(top_or) { top_or } else { nested_or });
-            if (al_truthy(is_or_pat) && hasg.is_none()) {
-                let alts = (if al_truthy(top_or) { tail(pat) } else { xal_dist_pat_or(pat, 64) });
+            let nested_or = (if (!al_truthy(&(top_or))) { xal_pat_has_or_p(pat) } else { None });
+            let is_or_pat = (if al_truthy(&(top_or)) { top_or } else { nested_or });
+            if (al_truthy(&(is_or_pat)) && hasg.is_none()) {
+                let alts = (if al_truthy(&(top_or)) { tail(pat) } else { xal_dist_pat_or(pat, 64) });
                 if alts.is_none() {
                     cons(None, None)
                 } else {
                     xal_typed_match_clauses_with(xal_match_expand_or_tagged_rev(reverse(alts), tail(cl), tail(clauses)), scrut_str, orig_scrut, sk, vt, tsigs, tenv, ret_k, acc, seen_ctors, seen_ung, cov_wild, syn_ctors, syn_wild, ung_pats)
                 }
-            } else if (al_truthy(is_or_pat) && (!hasg.is_none())) {
-                let alts = if al_truthy(top_or) {
+            } else if (al_truthy(&(is_or_pat)) && (!hasg.is_none())) {
+                let alts = if al_truthy(&(top_or)) {
                     xal_or_pat_flat_alts(tail(pat), None)
                 } else {
                     xal_dist_pat_or(pat, 64)
@@ -13557,37 +13695,41 @@ pub fn xal_typed_match_clauses_with(clauses: Val, scrut_str: Val, orig_scrut: Va
                     }
                 }
             } else if (!hasg.is_none()) {
-                let is_or_t_else = (if al_truthy(from_or) { xal_pat_or_lit_t_p(pat) } else { None });
+                let is_or_t_else = (if al_truthy(&(from_or)) { xal_pat_or_lit_t_p(pat) } else { None });
                 let rem0 = tail(clauses);
                 if (rem0.is_none() ||
-                    (al_truthy(is_or_t_else) && pairp(bk) && al_truthy(xaln_tag_p(bk, sym("data")))) ||
-                    (al_truthy(xal_utd_p(sk)) &&
+                    (al_truthy(&(is_or_t_else)) && pairp(bk) && al_truthy(&(xaln_tag_p(bk, sym("data"))))) ||
+                    (al_truthy(&(xal_utd_p(sk))) &&
                         pairp(bk) &&
-                        (al_truthy(xaln_tag_p(bk, sym("data"))) || al_truthy(xaln_tag_p(bk, sym("struct")))) &&
-                        al_truthy(xal_pat_catch_all_like_p(pat, tenv)))) {
+                        (al_truthy(&(xaln_tag_p(bk, sym("data")))) || al_truthy(&(xaln_tag_p(bk, sym("struct"))))) &&
+                        al_truthy(&(xal_pat_catch_all_like_p(pat, tenv))))) {
                     cons(None, None)
                 } else {
-                    xal_let_ok_or(xal_fail_cons, (pinfo(xal_typed_match_pat(pat, sk, vt, tenv, (!al_truthy(from_or)), None)))(), {
+                    xal_let_ok_or(xal_fail_cons, (pinfo(xal_typed_match_pat(pat, sk, vt, tenv, (!al_truthy(&(from_or))), None)))(), {
                         let pstr = al_at(pinfo, 0);
                         let vt1 = al_at(pinfo, 1);
-                        let irref = (if al_truthy(is_or_t_else) { None } else { xal_pat_irrefutable_p(pat, tenv) });
+                        let irref = (if al_truthy(&(is_or_t_else)) { None } else { xal_pat_irrefutable_p(pat, tenv) });
                         let gr = xal_typed_expr(guard, vt1, tsigs, tenv, true, sym("bool"));
                         let vt_body = xal_vt_add_nz_from_pred(guard, vt1);
                         let br = xal_typed_progn(body, vt_body, tsigs, tenv, ret_k);
                         let jk = (if br.is_none() { None } else { (if ret_k.is_none() { head(br) } else { xal_kind_join(ret_k, head(br)) }) });
-                        if ((!al_truthy(xal_boolish_p(gr))) || jk.is_none()) {
+                        if ((!al_truthy(&(xal_boolish_p(gr)))) || jk.is_none()) {
                             cons(None, None)
                         } else {
-                            let pvars = (if al_truthy(irref) { xal_collect_pat_vars(pat, xal_tenv_vmap(tenv), None) } else { None });
-                            let safe_vt_rem = if al_truthy(irref) {
+                            let pvars = (if al_truthy(&(irref)) { xal_collect_pat_vars(pat, xal_tenv_vmap(tenv), None) } else { None });
+                            let safe_vt_rem = if al_truthy(&(irref)) {
                                 (
                                     pvars.is_none() ||
-                                    (!(al_truthy(xal_expr_mentions_any_sym_work(vec![guard], xal_syms_to_map(pvars, HashMap::new())))))
+                                    (!(al_truthy(&(xal_expr_mentions_any_sym_work(vec![guard], xal_syms_to_map(pvars, HashMap::new()))))))
                                 )
                             } else {
                                 None
                             };
-                            let vt_rem = (if al_truthy(safe_vt_rem) { xal_vt_add_nz_from_pred(vec![sym("not"), guard], vt) } else { vt });
+                            let vt_rem = if al_truthy(&(safe_vt_rem)) {
+                                xal_vt_add_nz_from_pred(vec![sym("not"), guard], vt)
+                            } else {
+                                vt
+                            };
                             let rr = xal_typed_match_rem_expr(rem0, bk, seen_ung, scrut_str, orig_scrut, sk, vt_rem, tsigs, tenv, jk);
                             if head(rr).is_none() {
                                 cons(None, None)
@@ -13599,16 +13741,16 @@ pub fn xal_typed_match_clauses_with(clauses: Val, scrut_str: Val, orig_scrut: Va
                                     let fall_ty = xal_kind_lean_type(xal_strip_utd(kres));
                                     let garm = concat("| ", pstr, " => (if _h_wg : ", tail(gr), " then ", tail(br), " else __xal_fall ())");
                                     let cv = (if al_eq(bk, sym("bool")) { xal_pat_bool_lit(pat) } else { (if (al_eq(pat, true) && pairp(bk) && al_eq(head(bk), sym("data"))) { None } else { xal_pat_top_ctor_covered(pat, tenv) }) });
-                                    let is_wild_syn = if al_truthy(irref) {
+                                    let is_wild_syn = if al_truthy(&(irref)) {
                                         irref
                                     } else {
-                                        ((!al_truthy(from_or)) && (al_eq(pat, true) && (pairp(bk) && al_eq(head(bk), sym("data")))))
+                                        ((!al_truthy(&(from_or))) && (al_eq(pat, true) && (pairp(bk) && al_eq(head(bk), sym("data")))))
                                     };
                                     let prev_all_syn = if (!acc.is_none()) {
                                         al_or(
                                             xal_match_cov_complete_p(bk, syn_ctors, syn_wild, tenv),
                                             || if pairp(bk) {
-                                                if al_truthy(xaln_tag_p(bk, sym("data"))) {
+                                                if al_truthy(&(xaln_tag_p(bk, sym("data")))) {
                                                     xal_adt_pats_exhaustive_p(head(tail(bk)), reverse(ung_pats), tenv)
                                                 } else {
                                                     None
@@ -13620,15 +13762,15 @@ pub fn xal_typed_match_clauses_with(clauses: Val, scrut_str: Val, orig_scrut: Va
                                     } else {
                                         None
                                     };
-                                    if al_truthy(prev_all_syn) {
+                                    if al_truthy(&(prev_all_syn)) {
                                         cons(kres, concat("(match ", scrut_str, " with ", xal_join(reverse(acc), " "), ")"))
                                     } else if ((!cv.is_none()) && syn_ctors.contains_key(cv)) {
                                         let inner = concat("(let __xal_fall : Unit → ", fall_ty, " := fun (_ : Unit) => ", tail(rr), "; (match ", scrut_str, " with ", garm, " | _ => __xal_fall ()))");
                                         cons(kres, xal_typed_match_wrap_acc(acc, scrut_str, bk, syn_ctors, syn_wild, tenv, inner))
                                     } else {
                                         let syc2 = (if cv.is_none() { syn_ctors } else { map_put(syn_ctors, cv, true) });
-                                        let all_syn = xal_match_cov_complete_p(bk, syc2, (if al_truthy(syn_wild) { syn_wild } else { is_wild_syn }), tenv);
-                                        let arms = if al_truthy(all_syn) {
+                                        let all_syn = xal_match_cov_complete_p(bk, syc2, (if al_truthy(&(syn_wild)) { syn_wild } else { is_wild_syn }), tenv);
+                                        let arms = if al_truthy(&(all_syn)) {
                                             reverse(cons(garm, acc))
                                         } else {
                                             reverse(cons("| _ => __xal_fall ()", cons(garm, acc)))
@@ -13644,18 +13786,18 @@ pub fn xal_typed_match_clauses_with(clauses: Val, scrut_str: Val, orig_scrut: Va
                     })
                 }
             } else {
-                let is_or_t_else = (if al_truthy(from_or) { xal_pat_or_lit_t_p(pat) } else { None });
-                if ((al_truthy(is_or_t_else) && pairp(bk) && al_truthy(xaln_tag_p(bk, sym("data")))) ||
-                    (al_truthy(xal_utd_p(sk)) &&
+                let is_or_t_else = (if al_truthy(&(from_or)) { xal_pat_or_lit_t_p(pat) } else { None });
+                if ((al_truthy(&(is_or_t_else)) && pairp(bk) && al_truthy(&(xaln_tag_p(bk, sym("data"))))) ||
+                    (al_truthy(&(xal_utd_p(sk))) &&
                         pairp(bk) &&
-                        (al_truthy(xaln_tag_p(bk, sym("data"))) || al_truthy(xaln_tag_p(bk, sym("struct")))) &&
-                        al_truthy(xal_pat_catch_all_like_p(pat, tenv)))) {
+                        (al_truthy(&(xaln_tag_p(bk, sym("data")))) || al_truthy(&(xaln_tag_p(bk, sym("struct"))))) &&
+                        al_truthy(&(xal_pat_catch_all_like_p(pat, tenv))))) {
                     cons(None, None)
                 } else {
-                    xal_let_ok_or(xal_fail_cons, (pinfo(xal_typed_match_pat(pat, sk, vt, tenv, (!al_truthy(from_or)), is_last)))(), {
+                    xal_let_ok_or(xal_fail_cons, (pinfo(xal_typed_match_pat(pat, sk, vt, tenv, (!al_truthy(&(from_or))), is_last)))(), {
                         let pstr = al_at(pinfo, 0);
                         let vt1 = al_at(pinfo, 1);
-                        let irref = (if al_truthy(is_or_t_else) { None } else { xal_pat_irrefutable_p(pat, tenv) });
+                        let irref = (if al_truthy(&(is_or_t_else)) { None } else { xal_pat_irrefutable_p(pat, tenv) });
                         let eta = xal_typed_match_ctor_eta(pat, body, orig_scrut, bk, ret_k, tenv);
                         let pstr_use = (if eta.is_none() { pstr } else { head(eta) });
                         let br = if eta.is_none() {
@@ -13669,10 +13811,10 @@ pub fn xal_typed_match_clauses_with(clauses: Val, scrut_str: Val, orig_scrut: Va
                         } else {
                             let rk = jk;
                             let arm = concat("| ", pstr_use, " => ", tail(br));
-                            let is_wild_cov = if al_truthy(irref) {
+                            let is_wild_cov = if al_truthy(&(irref)) {
                                 irref
                             } else {
-                                ((!al_truthy(from_or)) && (al_eq(pat, true) && (pairp(bk) && al_eq(head(bk), sym("data")))))
+                                ((!al_truthy(&(from_or))) && (al_eq(pat, true) && (pairp(bk) && al_eq(head(bk), sym("data")))))
                             };
                             let cv = (if al_eq(bk, sym("bool")) { xal_pat_bool_lit(pat) } else { (if (al_eq(pat, true) && pairp(bk) && al_eq(head(bk), sym("data"))) { None } else { xal_pat_top_ctor_covered(pat, tenv) }) });
                             let sc2 = (if cv.is_none() { seen_ctors } else { map_put(seen_ctors, cv, true) });
@@ -13682,7 +13824,7 @@ pub fn xal_typed_match_clauses_with(clauses: Val, scrut_str: Val, orig_scrut: Va
                                 al_or(
                                     xal_match_cov_complete_p(bk, syn_ctors, syn_wild, tenv),
                                     || if pairp(bk) {
-                                        if al_truthy(xaln_tag_p(bk, sym("data"))) {
+                                        if al_truthy(&(xaln_tag_p(bk, sym("data")))) {
                                             xal_adt_pats_exhaustive_p(head(tail(bk)), reverse(ung_pats), tenv)
                                         } else {
                                             None
@@ -13695,8 +13837,8 @@ pub fn xal_typed_match_clauses_with(clauses: Val, scrut_str: Val, orig_scrut: Va
                                 None
                             };
                             let dup_ctor = ((!cv.is_none()) && syn_ctors.contains_key(cv));
-                            let acc2 = (if (al_truthy(prev_all_syn) || al_truthy(dup_ctor)) { acc } else { cons(arm, acc) });
-                            xal_typed_match_clauses_with(tail(clauses), scrut_str, orig_scrut, sk, vt, tsigs, tenv, rk, acc2, sc2, su2, (if al_truthy(cov_wild) { cov_wild } else { is_wild_cov }), syc2, (if al_truthy(syn_wild) { syn_wild } else { is_wild_cov }), cons(pat, ung_pats))
+                            let acc2 = (if (al_truthy(&(prev_all_syn)) || al_truthy(&(dup_ctor))) { acc } else { cons(arm, acc) });
+                            xal_typed_match_clauses_with(tail(clauses), scrut_str, orig_scrut, sk, vt, tsigs, tenv, rk, acc2, sc2, su2, (if al_truthy(&(cov_wild)) { cov_wild } else { is_wild_cov }), syc2, (if al_truthy(&(syn_wild)) { syn_wild } else { is_wild_cov }), cons(pat, ung_pats))
                         }
                     })
                 }
@@ -13719,21 +13861,21 @@ pub fn xal_typed_match(scrut: Val, clauses: Val, vt: Val, tsigs: Val, tenv: Val,
             let use_let = if (!symbolp(scrut)) {
                 true
             } else {
-                if al_truthy(xal_match_clauses_have_guard_p(tcls)) {
+                if al_truthy(&(xal_match_clauses_have_guard_p(tcls))) {
                     xal_match_clauses_bind_sym_p(tcls, scrut, xal_tenv_vmap(tenv))
                 } else {
                     None
                 }
             };
-            let sc_id = (if al_truthy(use_let) { "__xal_tm" } else { sstr });
-            let cr = if al_truthy(xal_match_has_unsafe_nested_catchall_p(tcls, tenv, HashMap::new())) {
+            let sc_id = (if al_truthy(&(use_let)) { "__xal_tm" } else { sstr });
+            let cr = if al_truthy(&(xal_match_has_unsafe_nested_catchall_p(tcls, tenv, HashMap::new()))) {
                 cons(None, None)
             } else {
                 xal_typed_match_clauses_with(tcls, sc_id, scrut, head(rs), vt, tsigs, tenv, expected_k, None, HashMap::new(), None, None, HashMap::new(), None, None)
             };
             if head(cr).is_none() {
                 None
-            } else if al_truthy(use_let) {
+            } else if al_truthy(&(use_let)) {
                 cons(
                     head(cr),
                     concat("(let __xal_tm : ", xal_kind_lean_type(head(rs)), " := ", sstr, "; ", tail(cr), ")")
@@ -13761,9 +13903,9 @@ pub fn xal_typed_as_float(expr: Val, vt: Val, tsigs: Val, tenv: Val) -> Val {
     let r = xal_typed_expr(expr, vt, tsigs, tenv, None, sym("float"));
     if r.is_none() {
         None
-    } else if al_truthy(xaln_tag_p(r, sym("float"))) {
+    } else if al_truthy(&(xaln_tag_p(r, sym("float")))) {
         tail(r)
-    } else if al_truthy(xaln_tag_p(r, sym("int"))) {
+    } else if al_truthy(&(xaln_tag_p(r, sym("int")))) {
         concat("(aIntToF32Float ", tail(r), ")")
     } else {
         None
@@ -13790,7 +13932,7 @@ pub fn xal_typed_int_list(xs: Val, vt: Val, tsigs: Val, tenv: Val, wrap_fn: Val,
         cons(true, reverse(acc))
     } else {
         let r = xal_typed_expr(head(xs), vt, tsigs, tenv, None, sym("int"));
-        if (r.is_none() || (!(al_truthy(xaln_tag_p(r, sym("int")))))) {
+        if (r.is_none() || (!(al_truthy(&(xaln_tag_p(r, sym("int"))))))) {
             cons(None, None)
         } else {
             xal_typed_int_list(tail(xs), vt, tsigs, tenv, wrap_fn, cons((if wrap_fn.is_none() { tail(r) } else { concat("(", wrap_fn, " ", tail(r), ")") }), acc))
@@ -13816,7 +13958,7 @@ pub fn xal_expr_has_tsigs_call_p(work: Val, tsigs: Val) -> Val {
             } else if (symbolp(hd) && tsigs.contains_key(hd)) {
                 true
             } else {
-                let next = (if al_truthy(xal_proper_list_p(e)) { xal_rev_append(e, rem) } else { rem });
+                let next = (if al_truthy(&(xal_proper_list_p(e))) { xal_rev_append(e, rem) } else { rem });
                 xal_expr_has_tsigs_call_p(next, tsigs)
             }
         }
@@ -13829,14 +13971,14 @@ pub fn xal_typed_and_dep(args: Val, vt: Val, tsigs: Val, tenv: Val) -> Val {
         cons(sym("bool"), "true")
     } else if tail(args).is_none() {
         let r = xal_typed_expr(head(args), vt, tsigs, tenv, None, sym("bool"));
-        if al_truthy(xal_boolish_p(r)) {
+        if al_truthy(&(xal_boolish_p(r))) {
             r
         } else {
             None
         }
     } else {
         let r1 = xal_typed_expr(head(args), vt, tsigs, tenv, true, sym("bool"));
-        if (!al_truthy(xal_boolish_p(r1))) {
+        if (!al_truthy(&(xal_boolish_p(r1)))) {
             None
         } else {
             let vt1 = xal_vt_add_nz_from_pred(head(args), vt);
@@ -13856,14 +13998,14 @@ pub fn xal_typed_or_dep(args: Val, vt: Val, tsigs: Val, tenv: Val) -> Val {
         cons(sym("bool"), "false")
     } else if tail(args).is_none() {
         let r = xal_typed_expr(head(args), vt, tsigs, tenv, None, sym("bool"));
-        if al_truthy(xal_boolish_p(r)) {
+        if al_truthy(&(xal_boolish_p(r))) {
             r
         } else {
             None
         }
     } else {
         let r1 = xal_typed_expr(head(args), vt, tsigs, tenv, true, sym("bool"));
-        if (!al_truthy(xal_boolish_p(r1))) {
+        if (!al_truthy(&(xal_boolish_p(r1)))) {
             None
         } else {
             let vt1 = xal_vt_add_nz_from_pred(vec![sym("not"), head(args)], vt);
@@ -13929,7 +14071,7 @@ pub fn xal_typed_expr_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, prop_ctx: 
                 if tps.is_none() {
                     cons(vec![sym("data"), tname, None], cname)
                 } else if (pairp(expected_k) &&
-                    al_truthy(xaln_tag_p(expected_k, sym("data"))) &&
+                    al_truthy(&(xaln_tag_p(expected_k, sym("data")))) &&
                     al_eq(head(tail(expected_k)), tname)) {
                     cons(expected_k, concat("(", cname, " : ", xal_kind_lean_type(expected_k), ")"))
                 } else {
@@ -13943,7 +14085,7 @@ pub fn xal_typed_expr_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, prop_ctx: 
         None
     } else if (!symbolp(head(expr))) {
         None
-    } else if (!al_truthy(xal_proper_list_p(expr))) {
+    } else if (!al_truthy(&(xal_proper_list_p(expr)))) {
         None
     } else {
         let hd = head(expr);
@@ -13958,7 +14100,7 @@ pub fn xal_typed_expr_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, prop_ctx: 
         let dmap = xal_tenv_dmap(tenv);
         if (!aop.is_none()) {
             if ((aop == "Int.fdiv") || (aop == "Int.fmod")) {
-                if ((!(len_2 == 2)) || (!(al_truthy(xal_div_divisor_safe_p(nth(1, args), vt, None))))) {
+                if ((!(len_2 == 2)) || (!(al_truthy(&(xal_div_divisor_safe_p(nth(1, args), vt, None)))))) {
                     None
                 } else {
                     xal_let_ok_nil((ir(xal_int_args_typed(args, vt, tsigs, tenv, None, None)))(), cons(xal_int_arith_kind(head(ir)), xal_int_arith_term(aop, head(ir), tail(ir))))
@@ -13973,7 +14115,8 @@ pub fn xal_typed_expr_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, prop_ctx: 
                 }
             } else if (len_2 == 1) {
                 let r = xal_typed_expr(head(args), vt, tsigs, tenv, None, sym("int"));
-                if (r.is_none() || (!(al_truthy(xaln_tag_p(r, sym("int"))) || al_truthy(xal_utd_int_p(head(r)))))) {
+                if (r.is_none() ||
+                    (!(al_truthy(&(xaln_tag_p(r, sym("int")))) || al_truthy(&(xal_utd_int_p(head(r))))))) {
                     None
                 } else if (aop == "-") {
                     cons(sym("int"), concat("(0 - ", tail(r), ")"))
@@ -13984,48 +14127,48 @@ pub fn xal_typed_expr_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, prop_ctx: 
                 xal_let_ok_nil((ir(xal_int_args_typed(args, vt, tsigs, tenv, None, None)))(), cons(xal_int_arith_kind(head(ir)), xal_int_arith_term(aop, head(ir), tail(ir))))
             }
         } else if (!fxop.is_none()) {
-            if (!(al_truthy(xal_fix61_expr_list_p(args, vt)))) {
+            if (!(al_truthy(&(xal_fix61_expr_list_p(args, vt))))) {
                 None
             } else if (al_eq(hd, sym("fx-")) && (len_2 == 1)) {
                 let r = xal_typed_expr(head(args), vt, tsigs, tenv, None, sym("int"));
-                if (r.is_none() || (!(al_truthy(xaln_tag_p(r, sym("int")))))) {
+                if (r.is_none() || (!(al_truthy(&(xaln_tag_p(r, sym("int"))))))) {
                     None
                 } else {
                     cons(sym("int"), concat("(aFxSubInt 0 ", tail(r), ")"))
                 }
             } else if ((al_eq(hd, sym("fx+")) || al_eq(hd, sym("fx*"))) && (len_2 == 1)) {
                 let r = xal_typed_expr(head(args), vt, tsigs, tenv, None, sym("int"));
-                if (r.is_none() || (!(al_truthy(xaln_tag_p(r, sym("int")))))) {
+                if (r.is_none() || (!(al_truthy(&(xaln_tag_p(r, sym("int"))))))) {
                     None
                 } else {
                     cons(sym("int"), concat("(aFxWrap ", tail(r), ")"))
                 }
-            } else if al_truthy(xal_fx_div_op_p(hd)) {
-                if ((!(len_2 == 2)) || (!(al_truthy(xal_div_divisor_safe_p(nth(1, args), vt, true))))) {
+            } else if al_truthy(&(xal_fx_div_op_p(hd))) {
+                if ((!(len_2 == 2)) || (!(al_truthy(&(xal_div_divisor_safe_p(nth(1, args), vt, true)))))) {
                     None
                 } else {
                     xal_let_ok_nil((rs(xal_typed_expr_list(args, vt, tsigs, tenv, sym("int"), None)))(), cons(sym("int"), xal_fold_left(fxop, tail(rs), head(rs))))
                 }
-            } else if al_truthy((if al_truthy(xal_int_bin_only_op_p(hd)) { (len_2 == 2) } else { (len_2 >= 2) })) {
+            } else if al_truthy(&((if al_truthy(&(xal_int_bin_only_op_p(hd))) { (len_2 == 2) } else { (len_2 >= 2) }))) {
                 xal_let_ok_nil((rs(xal_typed_expr_list(args, vt, tsigs, tenv, sym("int"), None)))(), cons(sym("int"), xal_fold_left(fxop, tail(rs), head(rs))))
             } else {
                 None
             }
         } else if (!cop.is_none()) {
             if ((!(len_2 == 2)) ||
-                (al_truthy(xal_fx_cmp_op_p(hd)) && (!(al_truthy(xal_fix61_expr_list_p(args, vt)))))) {
+                (al_truthy(&(xal_fx_cmp_op_p(hd))) && (!(al_truthy(&(xal_fix61_expr_list_p(args, vt))))))) {
                 None
             } else {
                 let r0 = xal_typed_expr(nth(0, args), vt, tsigs, tenv, None, None);
                 let r1 = xal_typed_expr(nth(1, args), vt, tsigs, tenv, None, None);
                 if ((!r0.is_none()) &&
                     (!r1.is_none()) &&
-                    al_truthy(xal_int_operand_pair_ok_p(head(r0), head(r1), xal_fx_cmp_op_p(hd)))) {
+                    al_truthy(&(xal_int_operand_pair_ok_p(head(r0), head(r1), xal_fx_cmp_op_p(hd))))) {
                     let is_fx = xal_fx_cmp_op_p(hd);
-                    let s0 = (if al_truthy(is_fx) { concat("(aFxWrap ", tail(r0), ")") } else { tail(r0) });
-                    let s1 = (if al_truthy(is_fx) { concat("(aFxWrap ", tail(r1), ")") } else { tail(r1) });
+                    let s0 = (if al_truthy(&(is_fx)) { concat("(aFxWrap ", tail(r0), ")") } else { tail(r0) });
+                    let s1 = (if al_truthy(&(is_fx)) { concat("(aFxWrap ", tail(r1), ")") } else { tail(r1) });
                     let cmp = concat(s0, " ", cop, " ", s1);
-                    cons(sym("bool"), (if al_truthy(prop_ctx) { cmp } else { concat("(decide (", cmp, "))") }))
+                    cons(sym("bool"), (if al_truthy(&(prop_ctx)) { cmp } else { concat("(decide (", cmp, "))") }))
                 } else {
                     None
                 }
@@ -14048,9 +14191,9 @@ pub fn xal_typed_expr_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, prop_ctx: 
                 if ((!r0.is_none()) &&
                     (!r1.is_none()) &&
                     (head(r0) == head(r1)) &&
-                    al_truthy(xal_comparison_kind_p(hd, head(r0), tenv))) {
+                    al_truthy(&(xal_comparison_kind_p(hd, head(r0), tenv)))) {
                     let cmp = concat(tail(r0), " = ", tail(r1));
-                    cons(sym("bool"), (if al_truthy(prop_ctx) { cmp } else { concat("(decide (", cmp, "))") }))
+                    cons(sym("bool"), (if al_truthy(&(prop_ctx)) { cmp } else { concat("(decide (", cmp, "))") }))
                 } else {
                     None
                 }
@@ -14060,7 +14203,7 @@ pub fn xal_typed_expr_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, prop_ctx: 
                 None
             } else {
                 let r = xal_typed_expr(head(args), vt, tsigs, tenv, None, sym("bool"));
-                if al_truthy(xal_boolish_p(r)) {
+                if al_truthy(&(xal_boolish_p(r))) {
                     cons(sym("bool"), concat("(!", tail(r), ")"))
                 } else {
                     None
@@ -14068,43 +14211,43 @@ pub fn xal_typed_expr_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, prop_ctx: 
             }
         } else if (al_eq(hd, sym("i64-vec-len")) && (len_2 == 1)) {
             let r = xal_typed_expr(head(args), vt, tsigs, tenv, None, sym("i64vec"));
-            if ((!r.is_none()) && al_truthy(xaln_tag_p(r, sym("i64vec")))) {
+            if ((!r.is_none()) && al_truthy(&(xaln_tag_p(r, sym("i64vec"))))) {
                 cons(sym("int"), concat("(aI64VecLenTyped ", tail(r), ")"))
             } else {
                 None
             }
         } else if (al_eq(hd, sym("i64-vec-make")) && (len_2 == 2)) {
-            if (!(al_truthy(xal_i64vec_safe_p(sym("i64-vec-make"), args, vt)))) {
+            if (!(al_truthy(&(xal_i64vec_safe_p(sym("i64-vec-make"), args, vt))))) {
                 None
             } else {
                 let r0 = xal_typed_expr(nth(0, args), vt, tsigs, tenv, None, sym("int"));
                 let r1 = xal_typed_expr(nth(1, args), vt, tsigs, tenv, None, sym("int"));
                 if ((!r0.is_none()) &&
                     (!r1.is_none()) &&
-                    al_truthy(xaln_tag_p(r0, sym("int"))) &&
-                    al_truthy(xaln_tag_p(r1, sym("int")))) {
+                    al_truthy(&(xaln_tag_p(r0, sym("int")))) &&
+                    al_truthy(&(xaln_tag_p(r1, sym("int"))))) {
                     cons(sym("i64vec"), concat("(aI64VecMakeTyped ", tail(r0), " ", tail(r1), ")"))
                 } else {
                     None
                 }
             }
         } else if (al_eq(hd, sym("i64-vec-ref")) && (len_2 == 2)) {
-            if (!(al_truthy(xal_i64vec_safe_p(sym("i64-vec-ref"), args, vt)))) {
+            if (!(al_truthy(&(xal_i64vec_safe_p(sym("i64-vec-ref"), args, vt))))) {
                 None
             } else {
                 let r0 = xal_typed_expr(nth(0, args), vt, tsigs, tenv, None, sym("i64vec"));
                 let r1 = xal_typed_expr(nth(1, args), vt, tsigs, tenv, None, sym("int"));
                 if ((!r0.is_none()) &&
                     (!r1.is_none()) &&
-                    al_truthy(xaln_tag_p(r0, sym("i64vec"))) &&
-                    al_truthy(xaln_tag_p(r1, sym("int")))) {
+                    al_truthy(&(xaln_tag_p(r0, sym("i64vec")))) &&
+                    al_truthy(&(xaln_tag_p(r1, sym("int"))))) {
                     cons(sym("int"), concat("(aI64VecRefTyped ", tail(r0), " ", tail(r1), ")"))
                 } else {
                     None
                 }
             }
         } else if (al_eq(hd, sym("i64-vec-set")) && (len_2 == 3)) {
-            if (!(al_truthy(xal_i64vec_safe_p(sym("i64-vec-set"), args, vt)))) {
+            if (!(al_truthy(&(xal_i64vec_safe_p(sym("i64-vec-set"), args, vt))))) {
                 None
             } else {
                 let r0 = xal_typed_expr(nth(0, args), vt, tsigs, tenv, None, sym("i64vec"));
@@ -14113,9 +14256,9 @@ pub fn xal_typed_expr_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, prop_ctx: 
                 if ((!r0.is_none()) &&
                     (!r1.is_none()) &&
                     (!r2.is_none()) &&
-                    al_truthy(xaln_tag_p(r0, sym("i64vec"))) &&
-                    al_truthy(xaln_tag_p(r1, sym("int"))) &&
-                    al_truthy(xaln_tag_p(r2, sym("int")))) {
+                    al_truthy(&(xaln_tag_p(r0, sym("i64vec")))) &&
+                    al_truthy(&(xaln_tag_p(r1, sym("int")))) &&
+                    al_truthy(&(xaln_tag_p(r2, sym("int"))))) {
                     cons(sym("i64vec"), concat("(aI64VecSetTyped ", tail(r0), " ", tail(r1), " ", tail(r2), ")"))
                 } else {
                     None
@@ -14123,44 +14266,44 @@ pub fn xal_typed_expr_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, prop_ctx: 
             }
         } else if (al_eq(hd, sym("i64-vec-sum")) && (len_2 == 1)) {
             let r = xal_typed_expr(head(args), vt, tsigs, tenv, None, sym("i64vec"));
-            if ((!r.is_none()) && al_truthy(xaln_tag_p(r, sym("i64vec")))) {
+            if ((!r.is_none()) && al_truthy(&(xaln_tag_p(r, sym("i64vec"))))) {
                 cons(sym("int"), concat("(aSumInts ", tail(r), ")"))
             } else {
                 None
             }
         } else if (al_eq(hd, sym("f32-vec-len")) && (len_2 == 1)) {
             let r = xal_typed_expr(head(args), vt, tsigs, tenv, None, sym("f32vec"));
-            if ((!r.is_none()) && al_truthy(xaln_tag_p(r, sym("f32vec")))) {
+            if ((!r.is_none()) && al_truthy(&(xaln_tag_p(r, sym("f32vec"))))) {
                 cons(sym("int"), concat("(aF32VecLenTyped ", tail(r), ")"))
             } else {
                 None
             }
         } else if (al_eq(hd, sym("f32-vec-make")) && (len_2 == 2)) {
-            if (!(al_truthy(xal_vec_safe_p(sym("f32-vec-make"), args, vt)))) {
+            if (!(al_truthy(&(xal_vec_safe_p(sym("f32-vec-make"), args, vt))))) {
                 None
             } else {
                 let r0 = xal_typed_expr(nth(0, args), vt, tsigs, tenv, None, sym("int"));
                 let s1 = xal_typed_as_float(nth(1, args), vt, tsigs, tenv);
-                if ((!r0.is_none()) && al_truthy(xaln_tag_p(r0, sym("int"))) && (!s1.is_none())) {
+                if ((!r0.is_none()) && al_truthy(&(xaln_tag_p(r0, sym("int")))) && (!s1.is_none())) {
                     cons(sym("f32vec"), concat("(aF32VecMakeTyped ", tail(r0), " ", s1, ")"))
                 } else {
                     None
                 }
             }
         } else if (al_eq(hd, sym("f32-vec-from-list")) && (len_2 == 1)) {
-            if (!(al_truthy(xal_vec_safe_p(sym("f32-vec-from-list"), args, vt)))) {
+            if (!(al_truthy(&(xal_vec_safe_p(sym("f32-vec-from-list"), args, vt))))) {
                 None
             } else {
                 xal_let_ok_nil(lr(xal_literal_list_elems(head(args)))(fr(xal_typed_float_list(lr, vt, tsigs, tenv, None))), cons(sym("f32vec"), concat("[", xal_join(fr, ", "), "]")))
             }
         } else if (al_eq(hd, sym("f32-vec-ref")) && (len_2 == 2)) {
-            if (!(al_truthy(xal_vec_safe_p(sym("f32-vec-ref"), args, vt)))) {
+            if (!(al_truthy(&(xal_vec_safe_p(sym("f32-vec-ref"), args, vt))))) {
                 None
             } else {
                 xaln_emit_binop(xal_typed_expr(nth(0, args), vt, tsigs, tenv, None, sym("f32vec")), xal_typed_expr(nth(1, args), vt, tsigs, tenv, None, sym("int")), sym("f32vec"), sym("int"), sym("float"), "(aF32VecRefTyped ")
             }
         } else if (al_eq(hd, sym("f32-vec-set")) && (len_2 == 3)) {
-            if (!(al_truthy(xal_vec_safe_p(sym("f32-vec-set"), args, vt)))) {
+            if (!(al_truthy(&(xal_vec_safe_p(sym("f32-vec-set"), args, vt))))) {
                 None
             } else {
                 let r0 = xal_typed_expr(nth(0, args), vt, tsigs, tenv, None, sym("f32vec"));
@@ -14169,71 +14312,71 @@ pub fn xal_typed_expr_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, prop_ctx: 
                 if ((!r0.is_none()) &&
                     (!r1.is_none()) &&
                     (!s2.is_none()) &&
-                    al_truthy(xaln_tag_p(r0, sym("f32vec"))) &&
-                    al_truthy(xaln_tag_p(r1, sym("int")))) {
+                    al_truthy(&(xaln_tag_p(r0, sym("f32vec")))) &&
+                    al_truthy(&(xaln_tag_p(r1, sym("int"))))) {
                     cons(sym("f32vec"), concat("(aF32VecSetTyped ", tail(r0), " ", tail(r1), " ", s2, ")"))
                 } else {
                     None
                 }
             }
         } else if (al_eq(hd, sym("f32-vec-add")) && (len_2 == 2)) {
-            if (!(al_truthy(xal_vec_safe_p(sym("f32-vec-add"), args, vt)))) {
+            if (!(al_truthy(&(xal_vec_safe_p(sym("f32-vec-add"), args, vt))))) {
                 None
             } else {
                 xaln_emit_binop(xal_typed_expr(nth(0, args), vt, tsigs, tenv, None, sym("f32vec")), xal_typed_expr(nth(1, args), vt, tsigs, tenv, None, sym("f32vec")), sym("f32vec"), sym("f32vec"), sym("f32vec"), "(aF32VecAddTyped ")
             }
         } else if (al_eq(hd, sym("f32-vec-scale")) && (len_2 == 2)) {
-            if (!(al_truthy(xal_vec_safe_p(sym("f32-vec-scale"), args, vt)))) {
+            if (!(al_truthy(&(xal_vec_safe_p(sym("f32-vec-scale"), args, vt))))) {
                 None
             } else {
                 let r0 = xal_typed_expr(nth(0, args), vt, tsigs, tenv, None, sym("f32vec"));
                 let s1 = xal_typed_as_float(nth(1, args), vt, tsigs, tenv);
-                if ((!r0.is_none()) && al_truthy(xaln_tag_p(r0, sym("f32vec"))) && (!s1.is_none())) {
+                if ((!r0.is_none()) && al_truthy(&(xaln_tag_p(r0, sym("f32vec")))) && (!s1.is_none())) {
                     cons(sym("f32vec"), concat("(aF32VecScaleTyped ", tail(r0), " ", s1, ")"))
                 } else {
                     None
                 }
             }
         } else if (al_eq(hd, sym("f32-vec-dot")) && (len_2 == 2)) {
-            if (!(al_truthy(xal_vec_safe_p(sym("f32-vec-dot"), args, vt)))) {
+            if (!(al_truthy(&(xal_vec_safe_p(sym("f32-vec-dot"), args, vt))))) {
                 None
             } else {
                 xaln_emit_binop(xal_typed_expr(nth(0, args), vt, tsigs, tenv, None, sym("f32vec")), xal_typed_expr(nth(1, args), vt, tsigs, tenv, None, sym("f32vec")), sym("f32vec"), sym("f32vec"), sym("float"), "(aF32VecDotTyped ")
             }
         } else if (al_eq(hd, sym("f32-vec-sum")) && (len_2 == 1)) {
             let r = xal_typed_expr(head(args), vt, tsigs, tenv, None, sym("f32vec"));
-            if ((!r.is_none()) && al_truthy(xaln_tag_p(r, sym("f32vec")))) {
+            if ((!r.is_none()) && al_truthy(&(xaln_tag_p(r, sym("f32vec"))))) {
                 cons(sym("float"), concat("(aF32VecSumTyped ", tail(r), ")"))
             } else {
                 None
             }
         } else if (al_eq(hd, sym("i32-vec-len")) && (len_2 == 1)) {
             let r = xal_typed_expr(head(args), vt, tsigs, tenv, None, sym("i32vec"));
-            if ((!r.is_none()) && al_truthy(xaln_tag_p(r, sym("i32vec")))) {
+            if ((!r.is_none()) && al_truthy(&(xaln_tag_p(r, sym("i32vec"))))) {
                 cons(sym("int"), concat("(aI32VecLenTyped ", tail(r), ")"))
             } else {
                 None
             }
         } else if (al_eq(hd, sym("i32-vec-make")) && (len_2 == 2)) {
-            if (!(al_truthy(xal_vec_safe_p(sym("i32-vec-make"), args, vt)))) {
+            if (!(al_truthy(&(xal_vec_safe_p(sym("i32-vec-make"), args, vt))))) {
                 None
             } else {
                 xaln_emit_binop(xal_typed_expr(nth(0, args), vt, tsigs, tenv, None, sym("int")), xal_typed_expr(nth(1, args), vt, tsigs, tenv, None, sym("int")), sym("int"), sym("int"), sym("i32vec"), "(aI32VecMakeTyped ")
             }
         } else if (al_eq(hd, sym("i32-vec-from-list")) && (len_2 == 1)) {
-            if (!(al_truthy(xal_vec_safe_p(sym("i32-vec-from-list"), args, vt)))) {
+            if (!(al_truthy(&(xal_vec_safe_p(sym("i32-vec-from-list"), args, vt))))) {
                 None
             } else {
                 xal_let_ok_nil(lr(xal_literal_list_elems(head(args)))(ir(xal_typed_int_list(lr, vt, tsigs, tenv, "aI32Wrap", None))), cons(sym("i32vec"), concat("[", xal_join(ir, ", "), "]")))
             }
         } else if (al_eq(hd, sym("i32-vec-ref")) && (len_2 == 2)) {
-            if (!(al_truthy(xal_vec_safe_p(sym("i32-vec-ref"), args, vt)))) {
+            if (!(al_truthy(&(xal_vec_safe_p(sym("i32-vec-ref"), args, vt))))) {
                 None
             } else {
                 xaln_emit_binop(xal_typed_expr(nth(0, args), vt, tsigs, tenv, None, sym("i32vec")), xal_typed_expr(nth(1, args), vt, tsigs, tenv, None, sym("int")), sym("i32vec"), sym("int"), sym("int"), "(aI32VecRefTyped ")
             }
         } else if (al_eq(hd, sym("i32-vec-set")) && (len_2 == 3)) {
-            if (!(al_truthy(xal_vec_safe_p(sym("i32-vec-set"), args, vt)))) {
+            if (!(al_truthy(&(xal_vec_safe_p(sym("i32-vec-set"), args, vt))))) {
                 None
             } else {
                 let r0 = xal_typed_expr(nth(0, args), vt, tsigs, tenv, None, sym("i32vec"));
@@ -14242,60 +14385,60 @@ pub fn xal_typed_expr_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, prop_ctx: 
                 if ((!r0.is_none()) &&
                     (!r1.is_none()) &&
                     (!r2.is_none()) &&
-                    al_truthy(xaln_tag_p(r0, sym("i32vec"))) &&
-                    al_truthy(xaln_tag_p(r1, sym("int"))) &&
-                    al_truthy(xaln_tag_p(r2, sym("int")))) {
+                    al_truthy(&(xaln_tag_p(r0, sym("i32vec")))) &&
+                    al_truthy(&(xaln_tag_p(r1, sym("int")))) &&
+                    al_truthy(&(xaln_tag_p(r2, sym("int"))))) {
                     cons(sym("i32vec"), concat("(aI32VecSetTyped ", tail(r0), " ", tail(r1), " ", tail(r2), ")"))
                 } else {
                     None
                 }
             }
         } else if (al_eq(hd, sym("i32-vec-add")) && (len_2 == 2)) {
-            if (!(al_truthy(xal_vec_safe_p(sym("i32-vec-add"), args, vt)))) {
+            if (!(al_truthy(&(xal_vec_safe_p(sym("i32-vec-add"), args, vt))))) {
                 None
             } else {
                 xaln_emit_binop(xal_typed_expr(nth(0, args), vt, tsigs, tenv, None, sym("i32vec")), xal_typed_expr(nth(1, args), vt, tsigs, tenv, None, sym("i32vec")), sym("i32vec"), sym("i32vec"), sym("i32vec"), "(aI32VecAddTyped ")
             }
         } else if (al_eq(hd, sym("i32-vec-dot")) && (len_2 == 2)) {
-            if (!(al_truthy(xal_vec_safe_p(sym("i32-vec-dot"), args, vt)))) {
+            if (!(al_truthy(&(xal_vec_safe_p(sym("i32-vec-dot"), args, vt))))) {
                 None
             } else {
                 xaln_emit_binop(xal_typed_expr(nth(0, args), vt, tsigs, tenv, None, sym("i32vec")), xal_typed_expr(nth(1, args), vt, tsigs, tenv, None, sym("i32vec")), sym("i32vec"), sym("i32vec"), sym("int"), "(aI32VecDotTyped ")
             }
         } else if (al_eq(hd, sym("i32-vec-sum")) && (len_2 == 1)) {
             let r = xal_typed_expr(head(args), vt, tsigs, tenv, None, sym("i32vec"));
-            if ((!r.is_none()) && al_truthy(xaln_tag_p(r, sym("i32vec")))) {
+            if ((!r.is_none()) && al_truthy(&(xaln_tag_p(r, sym("i32vec"))))) {
                 cons(sym("int"), concat("(aSumInts ((", tail(r), ").map aI32Wrap))"))
             } else {
                 None
             }
         } else if (al_eq(hd, sym("u8-vec-len")) && (len_2 == 1)) {
             let r = xal_typed_expr(head(args), vt, tsigs, tenv, None, sym("u8vec"));
-            if ((!r.is_none()) && al_truthy(xaln_tag_p(r, sym("u8vec")))) {
+            if ((!r.is_none()) && al_truthy(&(xaln_tag_p(r, sym("u8vec"))))) {
                 cons(sym("int"), concat("(aU8VecLenTyped ", tail(r), ")"))
             } else {
                 None
             }
         } else if (al_eq(hd, sym("u8-vec-make")) && (len_2 == 2)) {
-            if (!(al_truthy(xal_vec_safe_p(sym("u8-vec-make"), args, vt)))) {
+            if (!(al_truthy(&(xal_vec_safe_p(sym("u8-vec-make"), args, vt))))) {
                 None
             } else {
                 xaln_emit_binop(xal_typed_expr(nth(0, args), vt, tsigs, tenv, None, sym("int")), xal_typed_expr(nth(1, args), vt, tsigs, tenv, None, sym("int")), sym("int"), sym("int"), sym("u8vec"), "(aU8VecMakeTyped ")
             }
         } else if (al_eq(hd, sym("u8-vec-from-list")) && (len_2 == 1)) {
-            if (!(al_truthy(xal_vec_safe_p(sym("u8-vec-from-list"), args, vt)))) {
+            if (!(al_truthy(&(xal_vec_safe_p(sym("u8-vec-from-list"), args, vt))))) {
                 None
             } else {
                 xal_let_ok_nil(lr(xal_literal_list_elems(head(args)))(ir(xal_typed_int_list(lr, vt, tsigs, tenv, "aU8Wrap", None))), cons(sym("u8vec"), concat("[", xal_join(ir, ", "), "]")))
             }
         } else if (al_eq(hd, sym("u8-vec-ref")) && (len_2 == 2)) {
-            if (!(al_truthy(xal_vec_safe_p(sym("u8-vec-ref"), args, vt)))) {
+            if (!(al_truthy(&(xal_vec_safe_p(sym("u8-vec-ref"), args, vt))))) {
                 None
             } else {
                 xaln_emit_binop(xal_typed_expr(nth(0, args), vt, tsigs, tenv, None, sym("u8vec")), xal_typed_expr(nth(1, args), vt, tsigs, tenv, None, sym("int")), sym("u8vec"), sym("int"), sym("int"), "(aU8VecRefTyped ")
             }
         } else if (al_eq(hd, sym("u8-vec-set")) && (len_2 == 3)) {
-            if (!(al_truthy(xal_vec_safe_p(sym("u8-vec-set"), args, vt)))) {
+            if (!(al_truthy(&(xal_vec_safe_p(sym("u8-vec-set"), args, vt))))) {
                 None
             } else {
                 let r0 = xal_typed_expr(nth(0, args), vt, tsigs, tenv, None, sym("u8vec"));
@@ -14304,16 +14447,16 @@ pub fn xal_typed_expr_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, prop_ctx: 
                 if ((!r0.is_none()) &&
                     (!r1.is_none()) &&
                     (!r2.is_none()) &&
-                    al_truthy(xaln_tag_p(r0, sym("u8vec"))) &&
-                    al_truthy(xaln_tag_p(r1, sym("int"))) &&
-                    al_truthy(xaln_tag_p(r2, sym("int")))) {
+                    al_truthy(&(xaln_tag_p(r0, sym("u8vec")))) &&
+                    al_truthy(&(xaln_tag_p(r1, sym("int")))) &&
+                    al_truthy(&(xaln_tag_p(r2, sym("int"))))) {
                     cons(sym("u8vec"), concat("(aU8VecSetTyped ", tail(r0), " ", tail(r1), " ", tail(r2), ")"))
                 } else {
                     None
                 }
             }
         } else if (al_eq(hd, sym("u8-vec-find")) && (len_2 == 3)) {
-            if (!(al_truthy(xal_vec_safe_p(sym("u8-vec-find"), args, vt)))) {
+            if (!(al_truthy(&(xal_vec_safe_p(sym("u8-vec-find"), args, vt))))) {
                 None
             } else {
                 let r0 = xal_typed_expr(nth(0, args), vt, tsigs, tenv, None, sym("u8vec"));
@@ -14322,9 +14465,9 @@ pub fn xal_typed_expr_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, prop_ctx: 
                 if ((!r0.is_none()) &&
                     (!r1.is_none()) &&
                     (!r2.is_none()) &&
-                    al_truthy(xaln_tag_p(r0, sym("u8vec"))) &&
-                    al_truthy(xaln_tag_p(r1, sym("int"))) &&
-                    al_truthy(xaln_tag_p(r2, sym("int")))) {
+                    al_truthy(&(xaln_tag_p(r0, sym("u8vec")))) &&
+                    al_truthy(&(xaln_tag_p(r1, sym("int")))) &&
+                    al_truthy(&(xaln_tag_p(r2, sym("int"))))) {
                     cons(sym("int"), concat("(aU8VecFindTyped ", tail(r0), " ", tail(r1), " ", tail(r2), ")"))
                 } else {
                     None
@@ -14332,16 +14475,16 @@ pub fn xal_typed_expr_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, prop_ctx: 
             }
         } else if (al_eq(hd, sym("u8-vec-sum")) && (len_2 == 1)) {
             let r = xal_typed_expr(head(args), vt, tsigs, tenv, None, sym("u8vec"));
-            if ((!r.is_none()) && al_truthy(xaln_tag_p(r, sym("u8vec")))) {
+            if ((!r.is_none()) && al_truthy(&(xaln_tag_p(r, sym("u8vec"))))) {
                 cons(sym("int"), concat("(aSumInts ((", tail(r), ").map aU8Wrap))"))
             } else {
                 None
             }
         } else if (al_eq(hd, sym("null")) && (len_2 == 1)) {
             let r = xal_typed_expr(head(args), vt, tsigs, tenv, None, None);
-            if ((!r.is_none()) && al_truthy(xal_list_kind_p(head(r)))) {
+            if ((!r.is_none()) && al_truthy(&(xal_list_kind_p(head(r))))) {
                 let em = concat("(", tail(r), ").isEmpty");
-                cons(sym("bool"), (if al_truthy(prop_ctx) { concat(em, " = true") } else { em }))
+                cons(sym("bool"), (if al_truthy(&(prop_ctx)) { concat(em, " = true") } else { em }))
             } else {
                 None
             }
@@ -14350,11 +14493,11 @@ pub fn xal_typed_expr_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, prop_ctx: 
             let r = xal_typed_expr(head(args), vt, tsigs, tenv, None, None);
             if r.is_none() {
                 None
-            } else if (al_truthy(xaln_tag_p(r, sym("str"))) &&
+            } else if (al_truthy(&(xaln_tag_p(r, sym("str")))) &&
                 (al_eq(hd, sym("len")) || al_eq(hd, sym("string-length")))) {
                 cons(sym("int"), concat("(Int.ofNat (", tail(r), ").utf8ByteSize)"))
-            } else if (((al_eq(hd, sym("length")) || al_eq(hd, sym("len"))) && al_truthy(xal_list_kind_p(head(r)))) ||
-                (al_eq(hd, sym("len")) && al_truthy(xal_typed_vec_len_kind_p(head(r))))) {
+            } else if (((al_eq(hd, sym("length")) || al_eq(hd, sym("len"))) && al_truthy(&(xal_list_kind_p(head(r))))) ||
+                (al_eq(hd, sym("len")) && al_truthy(&(xal_typed_vec_len_kind_p(head(r)))))) {
                 cons(sym("int"), concat("(Int.ofNat (", tail(r), ").length)"))
             } else {
                 None
@@ -14364,12 +14507,12 @@ pub fn xal_typed_expr_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, prop_ctx: 
                 cons(sym("bool"), "true")
             } else if (len_2 == 1) {
                 let r = xal_typed_expr(head(args), vt, tsigs, tenv, None, sym("bool"));
-                if al_truthy(xal_boolish_p(r)) {
+                if al_truthy(&(xal_boolish_p(r))) {
                     r
                 } else {
                     None
                 }
-            } else if al_truthy(xal_expr_has_tsigs_call_p(tail(args), tsigs)) {
+            } else if al_truthy(&(xal_expr_has_tsigs_call_p(tail(args), tsigs))) {
                 xal_typed_and_dep(args, vt, tsigs, tenv)
             } else {
                 let ro = xal_typed_bool_operands(args, vt, tsigs, tenv, None, None);
@@ -14387,12 +14530,12 @@ pub fn xal_typed_expr_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, prop_ctx: 
                 cons(sym("bool"), "false")
             } else if (len_2 == 1) {
                 let r = xal_typed_expr(head(args), vt, tsigs, tenv, None, sym("bool"));
-                if al_truthy(xal_boolish_p(r)) {
+                if al_truthy(&(xal_boolish_p(r))) {
                     r
                 } else {
                     None
                 }
-            } else if al_truthy(xal_expr_has_tsigs_call_p(tail(args), tsigs)) {
+            } else if al_truthy(&(xal_expr_has_tsigs_call_p(tail(args), tsigs))) {
                 xal_typed_or_dep(args, vt, tsigs, tenv)
             } else {
                 let ro = xal_typed_bool_operands(args, vt, tsigs, tenv, None, None);
@@ -14421,7 +14564,7 @@ pub fn xal_typed_expr_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, prop_ctx: 
             if ((!rc.is_none()) &&
                 (!rt.is_none()) &&
                 (!rf.is_none()) &&
-                al_truthy(xal_boolish_p(rc)) &&
+                al_truthy(&(xal_boolish_p(rc))) &&
                 (!(xal_kind_join(head(rt), head(rf))).is_none())) {
                 cons(
                     xal_kind_join(head(rt), head(rf)),
@@ -14440,7 +14583,7 @@ pub fn xal_typed_expr_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, prop_ctx: 
             xal_typed_match(head(args), tail(args), vt, tsigs, tenv, expected_k)
         } else if ((al_eq(hd, sym("let")) || al_eq(hd, sym("par-let")) || al_eq(hd, sym("let*"))) &&
             (len_2 >= 2) &&
-            al_truthy(xal_proper_list_p(head(args)))) {
+            al_truthy(&(xal_proper_list_p(head(args))))) {
             let seq_p = al_eq(hd, sym("let*"));
             xal_let_ok_nil((info(xal_typed_let_binds(head(args), vt, tsigs, tenv, seq_p, None, None, vt)))(), {
                 let pnames = al_at(info, 0);
@@ -14449,7 +14592,7 @@ pub fn xal_typed_expr_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, prop_ctx: 
                 let rbody = xal_typed_progn(tail(args), vt2, tsigs, tenv, expected_k);
                 if rbody.is_none() {
                     None
-                } else if (al_truthy(seq_p) || pnames.is_none() || tail(pnames).is_none()) {
+                } else if (al_truthy(&(seq_p)) || pnames.is_none() || tail(pnames).is_none()) {
                     cons(head(rbody), xal_typed_let_star_emit(pnames, vstrs, tail(rbody)))
                 } else {
                     cons(head(rbody), xal_emit_par_let_temps(pnames, vstrs, tail(rbody), 0, None))
@@ -14465,7 +14608,7 @@ pub fn xal_typed_expr_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, prop_ctx: 
             if (!(len_2 == xal_proper_list_len(ftypes))) {
                 None
             } else if tps.is_none() {
-                if al_truthy(xal_any_aval_field_guarded_p(ftypes, None, None, smap, dmap)) {
+                if al_truthy(&(xal_any_aval_field_guarded_p(ftypes, None, None, smap, dmap))) {
                     None
                 } else {
                     let fkinds = xal_field_kinds_list(ftypes, smap, dmap, None);
@@ -14476,7 +14619,7 @@ pub fn xal_typed_expr_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, prop_ctx: 
                 }
             } else {
                 let exp_targs = if (pairp(expected_k) &&
-                        al_truthy(xaln_tag_p(expected_k, sym("data"))) &&
+                        al_truthy(&(xaln_tag_p(expected_k, sym("data")))) &&
                         al_eq(head(tail(expected_k)), tname)) {
                     xal_kind_targs(expected_k)
                 } else {
@@ -14484,7 +14627,7 @@ pub fn xal_typed_expr_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, prop_ctx: 
                 };
                 if (!exp_targs.is_none()) {
                     let tp_env = xal_make_tp_env(tps, exp_targs, HashMap::new());
-                    if al_truthy(xal_any_aval_field_guarded_p(ftypes, tps, tp_env, smap, dmap)) {
+                    if al_truthy(&(xal_any_aval_field_guarded_p(ftypes, tps, tp_env, smap, dmap))) {
                         None
                     } else {
                         let fkinds = xal_field_kinds_list_in(ftypes, tp_env, smap, dmap, None);
@@ -14500,7 +14643,7 @@ pub fn xal_typed_expr_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, prop_ctx: 
                     } else {
                         let tp_env = head(tail(ir));
                         let astrs = tail(tail(ir));
-                        if al_truthy(xal_any_aval_field_guarded_p(ftypes, tps, tp_env, smap, dmap)) {
+                        if al_truthy(&(xal_any_aval_field_guarded_p(ftypes, tps, tp_env, smap, dmap))) {
                             None
                         } else {
                             xal_let_ok_nil((tr(xal_resolve_targs_from_map(tps, tp_env, None)))(), {
@@ -14523,7 +14666,7 @@ pub fn xal_typed_expr_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, prop_ctx: 
                 if (!(len_2 == xal_proper_list_len(ftypes))) {
                     None
                 } else if tps.is_none() {
-                    if al_truthy(xal_any_aval_field_guarded_p(ftypes, None, None, smap, dmap)) {
+                    if al_truthy(&(xal_any_aval_field_guarded_p(ftypes, None, None, smap, dmap))) {
                         None
                     } else {
                         let fkinds = xal_field_kinds_list(ftypes, smap, dmap, None);
@@ -14534,7 +14677,7 @@ pub fn xal_typed_expr_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, prop_ctx: 
                     }
                 } else {
                     let exp_targs = if (pairp(expected_k) &&
-                            al_truthy(xaln_tag_p(expected_k, sym("struct"))) &&
+                            al_truthy(&(xaln_tag_p(expected_k, sym("struct")))) &&
                             al_eq(head(tail(expected_k)), sn)) {
                         xal_kind_targs(expected_k)
                     } else {
@@ -14542,7 +14685,7 @@ pub fn xal_typed_expr_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, prop_ctx: 
                     };
                     if (!exp_targs.is_none()) {
                         let tp_env = xal_make_tp_env(tps, exp_targs, HashMap::new());
-                        if al_truthy(xal_any_aval_field_guarded_p(ftypes, tps, tp_env, smap, dmap)) {
+                        if al_truthy(&(xal_any_aval_field_guarded_p(ftypes, tps, tp_env, smap, dmap))) {
                             None
                         } else {
                             let fkinds = xal_field_kinds_list_in(ftypes, tp_env, smap, dmap, None);
@@ -14558,7 +14701,7 @@ pub fn xal_typed_expr_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, prop_ctx: 
                         } else {
                             let tp_env = head(tail(ir));
                             let astrs = tail(tail(ir));
-                            if al_truthy(xal_any_aval_field_guarded_p(ftypes, tps, tp_env, smap, dmap)) {
+                            if al_truthy(&(xal_any_aval_field_guarded_p(ftypes, tps, tp_env, smap, dmap))) {
                                 None
                             } else {
                                 xal_let_ok_nil((tr(xal_resolve_targs_from_map(tps, tp_env, None)))(), {
@@ -14574,12 +14717,12 @@ pub fn xal_typed_expr_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, prop_ctx: 
                 let r0 = xal_typed_expr(head(args), vt, tsigs, tenv, None, None);
                 if (r0.is_none() ||
                     (!pairp(xal_strip_utd(head(r0)))) ||
-                    (!(al_truthy(xaln_tag_p(xal_strip_utd(head(r0)), sym("struct"))))) ||
+                    (!(al_truthy(&(xaln_tag_p(xal_strip_utd(head(r0)), sym("struct")))))) ||
                     (!(al_eq(head(tail(xal_strip_utd(head(r0)))), sn)))) {
                     None
                 } else {
                     let tp_env = xal_make_tp_env(tps, xal_kind_targs(xal_strip_utd(head(r0))), HashMap::new());
-                    if al_truthy(xal_aval_field_guarded_p(al_at(opinfo, 3), tps, tp_env, smap, dmap)) {
+                    if al_truthy(&(xal_aval_field_guarded_p(al_at(opinfo, 3), tps, tp_env, smap, dmap))) {
                         None
                     } else {
                         let fk0 = xal_field_type_kind_in(al_at(opinfo, 3), tp_env, smap, dmap);
@@ -14591,17 +14734,17 @@ pub fn xal_typed_expr_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, prop_ctx: 
                 let r0 = xal_typed_expr(nth(0, args), vt, tsigs, tenv, None, None);
                 if (r0.is_none() ||
                     (!pairp(xal_strip_utd(head(r0)))) ||
-                    (!(al_truthy(xaln_tag_p(xal_strip_utd(head(r0)), sym("struct"))))) ||
+                    (!(al_truthy(&(xaln_tag_p(xal_strip_utd(head(r0)), sym("struct")))))) ||
                     (!(al_eq(head(tail(xal_strip_utd(head(r0)))), sn)))) {
                     None
                 } else {
                     let tp_env = xal_make_tp_env(tps, xal_kind_targs(xal_strip_utd(head(r0))), HashMap::new());
-                    if al_truthy(xal_aval_field_guarded_p(al_at(opinfo, 3), tps, tp_env, smap, dmap)) {
+                    if al_truthy(&(xal_aval_field_guarded_p(al_at(opinfo, 3), tps, tp_env, smap, dmap))) {
                         None
                     } else {
                         let fk = xal_field_type_kind_in(al_at(opinfo, 3), tp_env, smap, dmap);
                         let r1 = xal_typed_expr(nth(1, args), vt, tsigs, tenv, None, fk);
-                        if ((!r1.is_none()) && al_truthy(xal_kind_boundary_ok_p(head(r1), fk, true))) {
+                        if ((!r1.is_none()) && al_truthy(&(xal_kind_boundary_ok_p(head(r1), fk, true)))) {
                             cons(
                                 xal_strip_utd(head(r0)),
                                 concat("{ ", tail(r0), " with ", xal_lean_ident(al_at(opinfo, 2)), " := ", tail(r1), " }")
@@ -14619,7 +14762,7 @@ pub fn xal_typed_expr_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, prop_ctx: 
             let rk = al_at(sig, 0);
             let pks = al_at(sig, 1);
             let pvlens = al_at(sig, 2);
-            if (!(al_truthy(xal_call_vlens_ok_p(args, pvlens, vt, tsigs)))) {
+            if (!(al_truthy(&(xal_call_vlens_ok_p(args, pvlens, vt, tsigs))))) {
                 None
             } else {
                 xal_let_ok_nil((ra(xal_typed_call_args(args, pks, vt, tsigs, tenv, None)))(), {
@@ -14669,6 +14812,7 @@ pub fn xal_type_avalfree_p_with(ty: Val, tpset: Val, smap: Val, dmap: Val, depth
             let s = xal_unbang_type_str(ty);
             if ((s == "i64") ||
                 (s == "int") ||
+                (s == "integer") ||
                 (s == "fixnum") ||
                 (s == "bool") ||
                 (s == "str") ||
@@ -14679,7 +14823,7 @@ pub fn xal_type_avalfree_p_with(ty: Val, tpset: Val, smap: Val, dmap: Val, depth
                 true
             } else if ((!smap.is_none()) &&
                 smap.contains_key(ty) &&
-                al_truthy(al_at(smap.get(ty), 3)) &&
+                al_truthy(&(al_at(smap.get(ty), 3))) &&
                 (al_at(smap.get(ty), 4)).is_none()) {
                 xal_all_avalfree_p_with(al_at(smap.get(ty), 2), None, smap, dmap, al_wrap((depth - 1)))
             } else if ((!dmap.is_none()) && dmap.contains_key(ty) && (al_at(dmap.get(ty), 2)).is_none()) {
@@ -14688,7 +14832,7 @@ pub fn xal_type_avalfree_p_with(ty: Val, tpset: Val, smap: Val, dmap: Val, depth
                 None
             }
         }
-    } else if (pairp(ty) && al_truthy(xal_proper_list_p(ty)) && symbolp(head(ty))) {
+    } else if (pairp(ty) && al_truthy(&(xal_proper_list_p(ty))) && symbolp(head(ty))) {
         let hd = head(ty);
         let targs = tail(ty);
         let tlen = xal_proper_list_len(tail(ty));
@@ -14702,9 +14846,9 @@ pub fn xal_type_avalfree_p_with(ty: Val, tpset: Val, smap: Val, dmap: Val, depth
             None
         } else if ((!smap.is_none()) &&
             smap.contains_key(hd) &&
-            al_truthy(al_at(smap.get(hd), 3)) &&
+            al_truthy(&(al_at(smap.get(hd), 3))) &&
             (tlen == xal_proper_list_len(al_at(smap.get(hd), 4)))) {
-            if al_truthy(xal_all_avalfree_p_with(al_at(smap.get(hd), 2), al_at(smap.get(hd), 4), smap, dmap, al_wrap((depth - 1)))) {
+            if al_truthy(&(xal_all_avalfree_p_with(al_at(smap.get(hd), 2), al_at(smap.get(hd), 4), smap, dmap, al_wrap((depth - 1))))) {
                 xal_all_avalfree_p_with(targs, tpset, smap, dmap, al_wrap((depth - 1)))
             } else {
                 None
@@ -14712,7 +14856,7 @@ pub fn xal_type_avalfree_p_with(ty: Val, tpset: Val, smap: Val, dmap: Val, depth
         } else if ((!dmap.is_none()) &&
             dmap.contains_key(hd) &&
             (tlen == xal_proper_list_len(al_at(dmap.get(hd), 2)))) {
-            if al_truthy(xal_data_avalfree_p_with(al_at(dmap.get(hd), 1), al_at(dmap.get(hd), 2), smap, dmap, al_wrap((depth - 1)))) {
+            if al_truthy(&(xal_data_avalfree_p_with(al_at(dmap.get(hd), 1), al_at(dmap.get(hd), 2), smap, dmap, al_wrap((depth - 1))))) {
                 xal_all_avalfree_p_with(targs, tpset, smap, dmap, al_wrap((depth - 1)))
             } else {
                 None
@@ -14729,7 +14873,7 @@ pub fn xal_type_avalfree_p_with(ty: Val, tpset: Val, smap: Val, dmap: Val, depth
 pub fn xal_all_avalfree_p_with(ftypes: Val, tpset: Val, smap: Val, dmap: Val, depth: Val) -> Val {
     if ftypes.is_none() {
         true
-    } else if al_truthy(xal_type_avalfree_p_with(head(ftypes), tpset, smap, dmap, depth)) {
+    } else if al_truthy(&(xal_type_avalfree_p_with(head(ftypes), tpset, smap, dmap, depth))) {
         xal_all_avalfree_p_with(tail(ftypes), tpset, smap, dmap, depth)
     } else {
         None
@@ -14740,7 +14884,7 @@ pub fn xal_all_avalfree_p_with(ftypes: Val, tpset: Val, smap: Val, dmap: Val, de
 pub fn xal_data_avalfree_p_with(vs: Val, tpset: Val, smap: Val, dmap: Val, depth: Val) -> Val {
     if vs.is_none() {
         true
-    } else if al_truthy(xal_all_avalfree_p_with(al_at(head(vs), 2), tpset, smap, dmap, depth)) {
+    } else if al_truthy(&(xal_all_avalfree_p_with(al_at(head(vs), 2), tpset, smap, dmap, depth))) {
         xal_data_avalfree_p_with(tail(vs), tpset, smap, dmap, depth)
     } else {
         None
@@ -14751,7 +14895,7 @@ pub fn xal_data_avalfree_p_with(vs: Val, tpset: Val, smap: Val, dmap: Val, depth
 pub fn xal_kind_list_avalfree_p(ks: Val, smap: Val, dmap: Val) -> Val {
     if ks.is_none() {
         true
-    } else if al_truthy(xal_kind_avalfree_p(head(ks), smap, dmap)) {
+    } else if al_truthy(&(xal_kind_avalfree_p(head(ks), smap, dmap))) {
         xal_kind_list_avalfree_p(tail(ks), smap, dmap)
     } else {
         None
@@ -14767,13 +14911,13 @@ pub fn xal_kind_avalfree_p(k: Val, smap: Val, dmap: Val) -> Val {
         al_eq(k, sym("i32vec")) ||
         al_eq(k, sym("u8vec"))) {
         true
-    } else if al_truthy(xal_list_kind_p(k)) {
+    } else if al_truthy(&(xal_list_kind_p(k))) {
         xal_kind_avalfree_p(head(tail(k)), smap, dmap)
     } else if (pairp(k) && al_eq(head(k), sym("struct"))) {
         let sn = head(tail(k));
         let targs = xal_kind_targs(k);
         if ((!smap.is_none()) && smap.contains_key(sn)) {
-            if al_truthy(xal_all_avalfree_p_with(al_at(smap.get(sn), 2), al_at(smap.get(sn), 4), smap, dmap, 16)) {
+            if al_truthy(&(xal_all_avalfree_p_with(al_at(smap.get(sn), 2), al_at(smap.get(sn), 4), smap, dmap, 16))) {
                 xal_kind_list_avalfree_p(targs, smap, dmap)
             } else {
                 None
@@ -14785,7 +14929,7 @@ pub fn xal_kind_avalfree_p(k: Val, smap: Val, dmap: Val) -> Val {
         let tn = head(tail(k));
         let targs = xal_kind_targs(k);
         if ((!dmap.is_none()) && dmap.contains_key(tn)) {
-            if al_truthy(xal_data_avalfree_p_with(al_at(dmap.get(tn), 1), al_at(dmap.get(tn), 2), smap, dmap, 16)) {
+            if al_truthy(&(xal_data_avalfree_p_with(al_at(dmap.get(tn), 1), al_at(dmap.get(tn), 2), smap, dmap, 16))) {
                 xal_kind_list_avalfree_p(targs, smap, dmap)
             } else {
                 None
@@ -14811,7 +14955,7 @@ pub fn xal_comparison_kind_p(op: Val, kind: Val, tenv: Val) -> Val {
                 al_eq(kind, sym("i64vec")) ||
                 al_eq(kind, sym("i32vec")) ||
                 al_eq(kind, sym("u8vec"))) {
-            if al_truthy(xal_kind_decidable_eq_p(kind, xal_tenv_smap(tenv), xal_tenv_dmap(tenv))) {
+            if al_truthy(&(xal_kind_decidable_eq_p(kind, xal_tenv_smap(tenv), xal_tenv_dmap(tenv)))) {
                 xal_kind_avalfree_p(kind, xal_tenv_smap(tenv), xal_tenv_dmap(tenv))
             } else {
                 None
@@ -14876,7 +15020,7 @@ pub fn xal_int_args_contract(args: Val, vt: Val, tsigs: Val, tenv: Val, ks: Val,
         cons(true, cons(reverse(ks), reverse(ss)))
     } else {
         let r = xal_contract_term(head(args), vt, tsigs, tenv, sym("int"));
-        if (r.is_none() || (!(al_eq(head(r), sym("int")) || al_truthy(xal_utd_int_p(head(r)))))) {
+        if (r.is_none() || (!(al_eq(head(r), sym("int")) || al_truthy(&(xal_utd_int_p(head(r))))))) {
             cons(None, None)
         } else {
             xal_int_args_contract(tail(args), vt, tsigs, tenv, cons(head(r), ks), cons(tail(r), ss))
@@ -14892,7 +15036,7 @@ pub fn xal_contract_call_args(args: Val, param_kinds: Val, vt: Val, tsigs: Val, 
         cons(None, None)
     } else {
         let r = xal_contract_term(head(args), vt, tsigs, tenv, head(param_kinds));
-        if (r.is_none() || (!(al_truthy(xal_kind_boundary_ok_p(head(r), head(param_kinds), true))))) {
+        if (r.is_none() || (!(al_truthy(&(xal_kind_boundary_ok_p(head(r), head(param_kinds), true)))))) {
             cons(None, None)
         } else {
             xal_contract_call_args(tail(args), tail(param_kinds), vt, tsigs, tenv, cons(tail(r), acc))
@@ -14916,16 +15060,17 @@ pub fn xal_contract_let_binds_in(binds: Val, vt: Val, tsigs: Val, tenv: Val, seq
             } else {
                 xal_type_kind(vty, xal_tenv_smap(tenv), xal_tenv_dmap(tenv))
             };
-            if (al_truthy(has_ty) && ek.is_none()) {
+            if (al_truthy(&(has_ty)) && ek.is_none()) {
                 cons(None, None)
             } else {
-                let ev_vt = (if al_truthy(seq_p) { vt_cur } else { vt });
+                let ev_vt = (if al_truthy(&(seq_p)) { vt_cur } else { vt });
                 let r = xal_contract_term(head(tail(b)), ev_vt, tsigs, tenv, ek);
                 if (r.is_none() || ((!ek.is_none()) && (!(head(r) == ek)))) {
                     cons(None, None)
                 } else {
                     let vt1 = xal_vt_put_var(vt_cur, vsym, head(r));
-                    let vt1f = if (al_truthy(xaln_tag_p(r, sym("int"))) && al_truthy(xal_fix61_expr_p(head(tail(b)), ev_vt))) {
+                    let vt1f = if (al_truthy(&(xaln_tag_p(r, sym("int")))) &&
+                            al_truthy(&(xal_fix61_expr_p(head(tail(b)), ev_vt)))) {
                         xal_vt_mark_fix(vt1, vsym)
                     } else {
                         vt1
@@ -14985,7 +15130,7 @@ pub fn xal_contract_progn_prop(exprs: Val, vt: Val, tsigs: Val, tenv: Val) -> Va
 
 /// Wrapper around `xal-contract-let-binds-in` collecting the bound-variable set for parallel `let` blocks.
 pub fn xal_contract_let_binds(binds: Val, vt: Val, tsigs: Val, tenv: Val, seq_p: Val, pnames: Val, vstrs: Val, vt_cur: Val) -> Val {
-    let bound_set = (if al_truthy(seq_p) { None } else { xal_collect_let_bound_set(binds, HashMap::new()) });
+    let bound_set = (if al_truthy(&(seq_p)) { None } else { xal_collect_let_bound_set(binds, HashMap::new()) });
     xal_contract_let_binds_in(binds, vt, tsigs, tenv, seq_p, bound_set, pnames, vstrs, vt_cur)
 }
 
@@ -15004,9 +15149,9 @@ pub fn xal_contract_as_float(expr: Val, vt: Val, tsigs: Val, tenv: Val) -> Val {
     let r = xal_contract_term(expr, vt, tsigs, tenv, sym("float"));
     if r.is_none() {
         None
-    } else if al_truthy(xaln_tag_p(r, sym("float"))) {
+    } else if al_truthy(&(xaln_tag_p(r, sym("float")))) {
         tail(r)
-    } else if al_truthy(xaln_tag_p(r, sym("int"))) {
+    } else if al_truthy(&(xaln_tag_p(r, sym("int")))) {
         concat("(aIntToF32Float ", tail(r), ")")
     } else {
         None
@@ -15033,7 +15178,7 @@ pub fn xal_contract_int_list(xs: Val, vt: Val, tsigs: Val, tenv: Val, wrap_fn: V
         cons(true, reverse(acc))
     } else {
         let r = xal_contract_term(head(xs), vt, tsigs, tenv, sym("int"));
-        if (r.is_none() || (!(al_truthy(xaln_tag_p(r, sym("int")))))) {
+        if (r.is_none() || (!(al_truthy(&(xaln_tag_p(r, sym("int"))))))) {
             cons(None, None)
         } else {
             xal_contract_int_list(tail(xs), vt, tsigs, tenv, wrap_fn, cons((if wrap_fn.is_none() { tail(r) } else { concat("(", wrap_fn, " ", tail(r), ")") }), acc))
@@ -15071,7 +15216,7 @@ pub fn xal_contract_term_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, expecte
                 if tps.is_none() {
                     cons(vec![sym("data"), tname, None], cname)
                 } else if (pairp(expected_k) &&
-                    al_truthy(xaln_tag_p(expected_k, sym("data"))) &&
+                    al_truthy(&(xaln_tag_p(expected_k, sym("data")))) &&
                     al_eq(head(tail(expected_k)), tname)) {
                     cons(expected_k, concat("(", cname, " : ", xal_kind_lean_type(expected_k), ")"))
                 } else {
@@ -15085,7 +15230,7 @@ pub fn xal_contract_term_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, expecte
         None
     } else if (!symbolp(head(expr))) {
         None
-    } else if (!al_truthy(xal_proper_list_p(expr))) {
+    } else if (!al_truthy(&(xal_proper_list_p(expr)))) {
         None
     } else {
         let hd = head(expr);
@@ -15100,7 +15245,7 @@ pub fn xal_contract_term_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, expecte
         let dmap = xal_tenv_dmap(tenv);
         if (!aop.is_none()) {
             if ((aop == "Int.fdiv") || (aop == "Int.fmod")) {
-                if ((!(len_2 == 2)) || (!(al_truthy(xal_div_divisor_safe_p(nth(1, args), vt, None))))) {
+                if ((!(len_2 == 2)) || (!(al_truthy(&(xal_div_divisor_safe_p(nth(1, args), vt, None)))))) {
                     None
                 } else {
                     xal_let_ok_nil((ir(xal_int_args_contract(args, vt, tsigs, tenv, None, None)))(), cons(xal_int_arith_kind(head(ir)), xal_int_arith_term(aop, head(ir), tail(ir))))
@@ -15115,7 +15260,8 @@ pub fn xal_contract_term_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, expecte
                 }
             } else if (len_2 == 1) {
                 let r = xal_contract_term(head(args), vt, tsigs, tenv, sym("int"));
-                if (r.is_none() || (!(al_truthy(xaln_tag_p(r, sym("int"))) || al_truthy(xal_utd_int_p(head(r)))))) {
+                if (r.is_none() ||
+                    (!(al_truthy(&(xaln_tag_p(r, sym("int")))) || al_truthy(&(xal_utd_int_p(head(r))))))) {
                     None
                 } else if (aop == "-") {
                     cons(sym("int"), concat("(0 - ", tail(r), ")"))
@@ -15126,29 +15272,29 @@ pub fn xal_contract_term_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, expecte
                 xal_let_ok_nil((ir(xal_int_args_contract(args, vt, tsigs, tenv, None, None)))(), cons(xal_int_arith_kind(head(ir)), xal_int_arith_term(aop, head(ir), tail(ir))))
             }
         } else if (!fxop.is_none()) {
-            if (!(al_truthy(xal_fix61_expr_list_p(args, vt)))) {
+            if (!(al_truthy(&(xal_fix61_expr_list_p(args, vt))))) {
                 None
             } else if (al_eq(hd, sym("fx-")) && (len_2 == 1)) {
                 let r = xal_contract_term(head(args), vt, tsigs, tenv, sym("int"));
-                if (r.is_none() || (!(al_truthy(xaln_tag_p(r, sym("int")))))) {
+                if (r.is_none() || (!(al_truthy(&(xaln_tag_p(r, sym("int"))))))) {
                     None
                 } else {
                     cons(sym("int"), concat("(aFxSubInt 0 ", tail(r), ")"))
                 }
             } else if ((al_eq(hd, sym("fx+")) || al_eq(hd, sym("fx*"))) && (len_2 == 1)) {
                 let r = xal_contract_term(head(args), vt, tsigs, tenv, sym("int"));
-                if (r.is_none() || (!(al_truthy(xaln_tag_p(r, sym("int")))))) {
+                if (r.is_none() || (!(al_truthy(&(xaln_tag_p(r, sym("int"))))))) {
                     None
                 } else {
                     cons(sym("int"), concat("(aFxWrap ", tail(r), ")"))
                 }
-            } else if al_truthy(xal_fx_div_op_p(hd)) {
-                if ((!(len_2 == 2)) || (!(al_truthy(xal_div_divisor_safe_p(nth(1, args), vt, true))))) {
+            } else if al_truthy(&(xal_fx_div_op_p(hd))) {
+                if ((!(len_2 == 2)) || (!(al_truthy(&(xal_div_divisor_safe_p(nth(1, args), vt, true)))))) {
                     None
                 } else {
                     xal_let_ok_nil((rs(xal_contract_term_list(args, vt, tsigs, tenv, sym("int"), None)))(), cons(sym("int"), xal_fold_left(fxop, tail(rs), head(rs))))
                 }
-            } else if al_truthy((if al_truthy(xal_int_bin_only_op_p(hd)) { (len_2 == 2) } else { (len_2 >= 2) })) {
+            } else if al_truthy(&((if al_truthy(&(xal_int_bin_only_op_p(hd))) { (len_2 == 2) } else { (len_2 >= 2) }))) {
                 xal_let_ok_nil((rs(xal_contract_term_list(args, vt, tsigs, tenv, sym("int"), None)))(), cons(sym("int"), xal_fold_left(fxop, tail(rs), head(rs))))
             } else {
                 None
@@ -15177,43 +15323,43 @@ pub fn xal_contract_term_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, expecte
             }
         } else if (al_eq(hd, sym("i64-vec-len")) && (len_2 == 1)) {
             let r = xal_contract_term(head(args), vt, tsigs, tenv, sym("i64vec"));
-            if ((!r.is_none()) && al_truthy(xaln_tag_p(r, sym("i64vec")))) {
+            if ((!r.is_none()) && al_truthy(&(xaln_tag_p(r, sym("i64vec"))))) {
                 cons(sym("int"), concat("(aI64VecLenTyped ", tail(r), ")"))
             } else {
                 None
             }
         } else if (al_eq(hd, sym("i64-vec-make")) && (len_2 == 2)) {
-            if (!(al_truthy(xal_i64vec_safe_p(sym("i64-vec-make"), args, vt)))) {
+            if (!(al_truthy(&(xal_i64vec_safe_p(sym("i64-vec-make"), args, vt))))) {
                 None
             } else {
                 let r0 = xal_contract_term(nth(0, args), vt, tsigs, tenv, sym("int"));
                 let r1 = xal_contract_term(nth(1, args), vt, tsigs, tenv, sym("int"));
                 if ((!r0.is_none()) &&
                     (!r1.is_none()) &&
-                    al_truthy(xaln_tag_p(r0, sym("int"))) &&
-                    al_truthy(xaln_tag_p(r1, sym("int")))) {
+                    al_truthy(&(xaln_tag_p(r0, sym("int")))) &&
+                    al_truthy(&(xaln_tag_p(r1, sym("int"))))) {
                     cons(sym("i64vec"), concat("(aI64VecMakeTyped ", tail(r0), " ", tail(r1), ")"))
                 } else {
                     None
                 }
             }
         } else if (al_eq(hd, sym("i64-vec-ref")) && (len_2 == 2)) {
-            if (!(al_truthy(xal_i64vec_safe_p(sym("i64-vec-ref"), args, vt)))) {
+            if (!(al_truthy(&(xal_i64vec_safe_p(sym("i64-vec-ref"), args, vt))))) {
                 None
             } else {
                 let r0 = xal_contract_term(nth(0, args), vt, tsigs, tenv, sym("i64vec"));
                 let r1 = xal_contract_term(nth(1, args), vt, tsigs, tenv, sym("int"));
                 if ((!r0.is_none()) &&
                     (!r1.is_none()) &&
-                    al_truthy(xaln_tag_p(r0, sym("i64vec"))) &&
-                    al_truthy(xaln_tag_p(r1, sym("int")))) {
+                    al_truthy(&(xaln_tag_p(r0, sym("i64vec")))) &&
+                    al_truthy(&(xaln_tag_p(r1, sym("int"))))) {
                     cons(sym("int"), concat("(aI64VecRefTyped ", tail(r0), " ", tail(r1), ")"))
                 } else {
                     None
                 }
             }
         } else if (al_eq(hd, sym("i64-vec-set")) && (len_2 == 3)) {
-            if (!(al_truthy(xal_i64vec_safe_p(sym("i64-vec-set"), args, vt)))) {
+            if (!(al_truthy(&(xal_i64vec_safe_p(sym("i64-vec-set"), args, vt))))) {
                 None
             } else {
                 let r0 = xal_contract_term(nth(0, args), vt, tsigs, tenv, sym("i64vec"));
@@ -15222,9 +15368,9 @@ pub fn xal_contract_term_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, expecte
                 if ((!r0.is_none()) &&
                     (!r1.is_none()) &&
                     (!r2.is_none()) &&
-                    al_truthy(xaln_tag_p(r0, sym("i64vec"))) &&
-                    al_truthy(xaln_tag_p(r1, sym("int"))) &&
-                    al_truthy(xaln_tag_p(r2, sym("int")))) {
+                    al_truthy(&(xaln_tag_p(r0, sym("i64vec")))) &&
+                    al_truthy(&(xaln_tag_p(r1, sym("int")))) &&
+                    al_truthy(&(xaln_tag_p(r2, sym("int"))))) {
                     cons(sym("i64vec"), concat("(aI64VecSetTyped ", tail(r0), " ", tail(r1), " ", tail(r2), ")"))
                 } else {
                     None
@@ -15232,44 +15378,44 @@ pub fn xal_contract_term_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, expecte
             }
         } else if (al_eq(hd, sym("i64-vec-sum")) && (len_2 == 1)) {
             let r = xal_contract_term(head(args), vt, tsigs, tenv, sym("i64vec"));
-            if ((!r.is_none()) && al_truthy(xaln_tag_p(r, sym("i64vec")))) {
+            if ((!r.is_none()) && al_truthy(&(xaln_tag_p(r, sym("i64vec"))))) {
                 cons(sym("int"), concat("(aSumInts ", tail(r), ")"))
             } else {
                 None
             }
         } else if (al_eq(hd, sym("f32-vec-len")) && (len_2 == 1)) {
             let r = xal_contract_term(head(args), vt, tsigs, tenv, sym("f32vec"));
-            if ((!r.is_none()) && al_truthy(xaln_tag_p(r, sym("f32vec")))) {
+            if ((!r.is_none()) && al_truthy(&(xaln_tag_p(r, sym("f32vec"))))) {
                 cons(sym("int"), concat("(aF32VecLenTyped ", tail(r), ")"))
             } else {
                 None
             }
         } else if (al_eq(hd, sym("f32-vec-make")) && (len_2 == 2)) {
-            if (!(al_truthy(xal_vec_safe_p(sym("f32-vec-make"), args, vt)))) {
+            if (!(al_truthy(&(xal_vec_safe_p(sym("f32-vec-make"), args, vt))))) {
                 None
             } else {
                 let r0 = xal_contract_term(nth(0, args), vt, tsigs, tenv, sym("int"));
                 let s1 = xal_contract_as_float(nth(1, args), vt, tsigs, tenv);
-                if ((!r0.is_none()) && al_truthy(xaln_tag_p(r0, sym("int"))) && (!s1.is_none())) {
+                if ((!r0.is_none()) && al_truthy(&(xaln_tag_p(r0, sym("int")))) && (!s1.is_none())) {
                     cons(sym("f32vec"), concat("(aF32VecMakeTyped ", tail(r0), " ", s1, ")"))
                 } else {
                     None
                 }
             }
         } else if (al_eq(hd, sym("f32-vec-from-list")) && (len_2 == 1)) {
-            if (!(al_truthy(xal_vec_safe_p(sym("f32-vec-from-list"), args, vt)))) {
+            if (!(al_truthy(&(xal_vec_safe_p(sym("f32-vec-from-list"), args, vt))))) {
                 None
             } else {
                 xal_let_ok_nil(lr(xal_literal_list_elems(head(args)))(fr(xal_contract_float_list(lr, vt, tsigs, tenv, None))), cons(sym("f32vec"), concat("[", xal_join(fr, ", "), "]")))
             }
         } else if (al_eq(hd, sym("f32-vec-ref")) && (len_2 == 2)) {
-            if (!(al_truthy(xal_vec_safe_p(sym("f32-vec-ref"), args, vt)))) {
+            if (!(al_truthy(&(xal_vec_safe_p(sym("f32-vec-ref"), args, vt))))) {
                 None
             } else {
                 xaln_emit_binop(xal_contract_term(nth(0, args), vt, tsigs, tenv, sym("f32vec")), xal_contract_term(nth(1, args), vt, tsigs, tenv, sym("int")), sym("f32vec"), sym("int"), sym("float"), "(aF32VecRefTyped ")
             }
         } else if (al_eq(hd, sym("f32-vec-set")) && (len_2 == 3)) {
-            if (!(al_truthy(xal_vec_safe_p(sym("f32-vec-set"), args, vt)))) {
+            if (!(al_truthy(&(xal_vec_safe_p(sym("f32-vec-set"), args, vt))))) {
                 None
             } else {
                 let r0 = xal_contract_term(nth(0, args), vt, tsigs, tenv, sym("f32vec"));
@@ -15278,71 +15424,71 @@ pub fn xal_contract_term_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, expecte
                 if ((!r0.is_none()) &&
                     (!r1.is_none()) &&
                     (!s2.is_none()) &&
-                    al_truthy(xaln_tag_p(r0, sym("f32vec"))) &&
-                    al_truthy(xaln_tag_p(r1, sym("int")))) {
+                    al_truthy(&(xaln_tag_p(r0, sym("f32vec")))) &&
+                    al_truthy(&(xaln_tag_p(r1, sym("int"))))) {
                     cons(sym("f32vec"), concat("(aF32VecSetTyped ", tail(r0), " ", tail(r1), " ", s2, ")"))
                 } else {
                     None
                 }
             }
         } else if (al_eq(hd, sym("f32-vec-add")) && (len_2 == 2)) {
-            if (!(al_truthy(xal_vec_safe_p(sym("f32-vec-add"), args, vt)))) {
+            if (!(al_truthy(&(xal_vec_safe_p(sym("f32-vec-add"), args, vt))))) {
                 None
             } else {
                 xaln_emit_binop(xal_contract_term(nth(0, args), vt, tsigs, tenv, sym("f32vec")), xal_contract_term(nth(1, args), vt, tsigs, tenv, sym("f32vec")), sym("f32vec"), sym("f32vec"), sym("f32vec"), "(aF32VecAddTyped ")
             }
         } else if (al_eq(hd, sym("f32-vec-scale")) && (len_2 == 2)) {
-            if (!(al_truthy(xal_vec_safe_p(sym("f32-vec-scale"), args, vt)))) {
+            if (!(al_truthy(&(xal_vec_safe_p(sym("f32-vec-scale"), args, vt))))) {
                 None
             } else {
                 let r0 = xal_contract_term(nth(0, args), vt, tsigs, tenv, sym("f32vec"));
                 let s1 = xal_contract_as_float(nth(1, args), vt, tsigs, tenv);
-                if ((!r0.is_none()) && al_truthy(xaln_tag_p(r0, sym("f32vec"))) && (!s1.is_none())) {
+                if ((!r0.is_none()) && al_truthy(&(xaln_tag_p(r0, sym("f32vec")))) && (!s1.is_none())) {
                     cons(sym("f32vec"), concat("(aF32VecScaleTyped ", tail(r0), " ", s1, ")"))
                 } else {
                     None
                 }
             }
         } else if (al_eq(hd, sym("f32-vec-dot")) && (len_2 == 2)) {
-            if (!(al_truthy(xal_vec_safe_p(sym("f32-vec-dot"), args, vt)))) {
+            if (!(al_truthy(&(xal_vec_safe_p(sym("f32-vec-dot"), args, vt))))) {
                 None
             } else {
                 xaln_emit_binop(xal_contract_term(nth(0, args), vt, tsigs, tenv, sym("f32vec")), xal_contract_term(nth(1, args), vt, tsigs, tenv, sym("f32vec")), sym("f32vec"), sym("f32vec"), sym("float"), "(aF32VecDotTyped ")
             }
         } else if (al_eq(hd, sym("f32-vec-sum")) && (len_2 == 1)) {
             let r = xal_contract_term(head(args), vt, tsigs, tenv, sym("f32vec"));
-            if ((!r.is_none()) && al_truthy(xaln_tag_p(r, sym("f32vec")))) {
+            if ((!r.is_none()) && al_truthy(&(xaln_tag_p(r, sym("f32vec"))))) {
                 cons(sym("float"), concat("(aF32VecSumTyped ", tail(r), ")"))
             } else {
                 None
             }
         } else if (al_eq(hd, sym("i32-vec-len")) && (len_2 == 1)) {
             let r = xal_contract_term(head(args), vt, tsigs, tenv, sym("i32vec"));
-            if ((!r.is_none()) && al_truthy(xaln_tag_p(r, sym("i32vec")))) {
+            if ((!r.is_none()) && al_truthy(&(xaln_tag_p(r, sym("i32vec"))))) {
                 cons(sym("int"), concat("(aI32VecLenTyped ", tail(r), ")"))
             } else {
                 None
             }
         } else if (al_eq(hd, sym("i32-vec-make")) && (len_2 == 2)) {
-            if (!(al_truthy(xal_vec_safe_p(sym("i32-vec-make"), args, vt)))) {
+            if (!(al_truthy(&(xal_vec_safe_p(sym("i32-vec-make"), args, vt))))) {
                 None
             } else {
                 xaln_emit_binop(xal_contract_term(nth(0, args), vt, tsigs, tenv, sym("int")), xal_contract_term(nth(1, args), vt, tsigs, tenv, sym("int")), sym("int"), sym("int"), sym("i32vec"), "(aI32VecMakeTyped ")
             }
         } else if (al_eq(hd, sym("i32-vec-from-list")) && (len_2 == 1)) {
-            if (!(al_truthy(xal_vec_safe_p(sym("i32-vec-from-list"), args, vt)))) {
+            if (!(al_truthy(&(xal_vec_safe_p(sym("i32-vec-from-list"), args, vt))))) {
                 None
             } else {
                 xal_let_ok_nil(lr(xal_literal_list_elems(head(args)))(ir(xal_contract_int_list(lr, vt, tsigs, tenv, "aI32Wrap", None))), cons(sym("i32vec"), concat("[", xal_join(ir, ", "), "]")))
             }
         } else if (al_eq(hd, sym("i32-vec-ref")) && (len_2 == 2)) {
-            if (!(al_truthy(xal_vec_safe_p(sym("i32-vec-ref"), args, vt)))) {
+            if (!(al_truthy(&(xal_vec_safe_p(sym("i32-vec-ref"), args, vt))))) {
                 None
             } else {
                 xaln_emit_binop(xal_contract_term(nth(0, args), vt, tsigs, tenv, sym("i32vec")), xal_contract_term(nth(1, args), vt, tsigs, tenv, sym("int")), sym("i32vec"), sym("int"), sym("int"), "(aI32VecRefTyped ")
             }
         } else if (al_eq(hd, sym("i32-vec-set")) && (len_2 == 3)) {
-            if (!(al_truthy(xal_vec_safe_p(sym("i32-vec-set"), args, vt)))) {
+            if (!(al_truthy(&(xal_vec_safe_p(sym("i32-vec-set"), args, vt))))) {
                 None
             } else {
                 let r0 = xal_contract_term(nth(0, args), vt, tsigs, tenv, sym("i32vec"));
@@ -15351,60 +15497,60 @@ pub fn xal_contract_term_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, expecte
                 if ((!r0.is_none()) &&
                     (!r1.is_none()) &&
                     (!r2.is_none()) &&
-                    al_truthy(xaln_tag_p(r0, sym("i32vec"))) &&
-                    al_truthy(xaln_tag_p(r1, sym("int"))) &&
-                    al_truthy(xaln_tag_p(r2, sym("int")))) {
+                    al_truthy(&(xaln_tag_p(r0, sym("i32vec")))) &&
+                    al_truthy(&(xaln_tag_p(r1, sym("int")))) &&
+                    al_truthy(&(xaln_tag_p(r2, sym("int"))))) {
                     cons(sym("i32vec"), concat("(aI32VecSetTyped ", tail(r0), " ", tail(r1), " ", tail(r2), ")"))
                 } else {
                     None
                 }
             }
         } else if (al_eq(hd, sym("i32-vec-add")) && (len_2 == 2)) {
-            if (!(al_truthy(xal_vec_safe_p(sym("i32-vec-add"), args, vt)))) {
+            if (!(al_truthy(&(xal_vec_safe_p(sym("i32-vec-add"), args, vt))))) {
                 None
             } else {
                 xaln_emit_binop(xal_contract_term(nth(0, args), vt, tsigs, tenv, sym("i32vec")), xal_contract_term(nth(1, args), vt, tsigs, tenv, sym("i32vec")), sym("i32vec"), sym("i32vec"), sym("i32vec"), "(aI32VecAddTyped ")
             }
         } else if (al_eq(hd, sym("i32-vec-dot")) && (len_2 == 2)) {
-            if (!(al_truthy(xal_vec_safe_p(sym("i32-vec-dot"), args, vt)))) {
+            if (!(al_truthy(&(xal_vec_safe_p(sym("i32-vec-dot"), args, vt))))) {
                 None
             } else {
                 xaln_emit_binop(xal_contract_term(nth(0, args), vt, tsigs, tenv, sym("i32vec")), xal_contract_term(nth(1, args), vt, tsigs, tenv, sym("i32vec")), sym("i32vec"), sym("i32vec"), sym("int"), "(aI32VecDotTyped ")
             }
         } else if (al_eq(hd, sym("i32-vec-sum")) && (len_2 == 1)) {
             let r = xal_contract_term(head(args), vt, tsigs, tenv, sym("i32vec"));
-            if ((!r.is_none()) && al_truthy(xaln_tag_p(r, sym("i32vec")))) {
+            if ((!r.is_none()) && al_truthy(&(xaln_tag_p(r, sym("i32vec"))))) {
                 cons(sym("int"), concat("(aSumInts ((", tail(r), ").map aI32Wrap))"))
             } else {
                 None
             }
         } else if (al_eq(hd, sym("u8-vec-len")) && (len_2 == 1)) {
             let r = xal_contract_term(head(args), vt, tsigs, tenv, sym("u8vec"));
-            if ((!r.is_none()) && al_truthy(xaln_tag_p(r, sym("u8vec")))) {
+            if ((!r.is_none()) && al_truthy(&(xaln_tag_p(r, sym("u8vec"))))) {
                 cons(sym("int"), concat("(aU8VecLenTyped ", tail(r), ")"))
             } else {
                 None
             }
         } else if (al_eq(hd, sym("u8-vec-make")) && (len_2 == 2)) {
-            if (!(al_truthy(xal_vec_safe_p(sym("u8-vec-make"), args, vt)))) {
+            if (!(al_truthy(&(xal_vec_safe_p(sym("u8-vec-make"), args, vt))))) {
                 None
             } else {
                 xaln_emit_binop(xal_contract_term(nth(0, args), vt, tsigs, tenv, sym("int")), xal_contract_term(nth(1, args), vt, tsigs, tenv, sym("int")), sym("int"), sym("int"), sym("u8vec"), "(aU8VecMakeTyped ")
             }
         } else if (al_eq(hd, sym("u8-vec-from-list")) && (len_2 == 1)) {
-            if (!(al_truthy(xal_vec_safe_p(sym("u8-vec-from-list"), args, vt)))) {
+            if (!(al_truthy(&(xal_vec_safe_p(sym("u8-vec-from-list"), args, vt))))) {
                 None
             } else {
                 xal_let_ok_nil(lr(xal_literal_list_elems(head(args)))(ir(xal_contract_int_list(lr, vt, tsigs, tenv, "aU8Wrap", None))), cons(sym("u8vec"), concat("[", xal_join(ir, ", "), "]")))
             }
         } else if (al_eq(hd, sym("u8-vec-ref")) && (len_2 == 2)) {
-            if (!(al_truthy(xal_vec_safe_p(sym("u8-vec-ref"), args, vt)))) {
+            if (!(al_truthy(&(xal_vec_safe_p(sym("u8-vec-ref"), args, vt))))) {
                 None
             } else {
                 xaln_emit_binop(xal_contract_term(nth(0, args), vt, tsigs, tenv, sym("u8vec")), xal_contract_term(nth(1, args), vt, tsigs, tenv, sym("int")), sym("u8vec"), sym("int"), sym("int"), "(aU8VecRefTyped ")
             }
         } else if (al_eq(hd, sym("u8-vec-set")) && (len_2 == 3)) {
-            if (!(al_truthy(xal_vec_safe_p(sym("u8-vec-set"), args, vt)))) {
+            if (!(al_truthy(&(xal_vec_safe_p(sym("u8-vec-set"), args, vt))))) {
                 None
             } else {
                 let r0 = xal_contract_term(nth(0, args), vt, tsigs, tenv, sym("u8vec"));
@@ -15413,16 +15559,16 @@ pub fn xal_contract_term_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, expecte
                 if ((!r0.is_none()) &&
                     (!r1.is_none()) &&
                     (!r2.is_none()) &&
-                    al_truthy(xaln_tag_p(r0, sym("u8vec"))) &&
-                    al_truthy(xaln_tag_p(r1, sym("int"))) &&
-                    al_truthy(xaln_tag_p(r2, sym("int")))) {
+                    al_truthy(&(xaln_tag_p(r0, sym("u8vec")))) &&
+                    al_truthy(&(xaln_tag_p(r1, sym("int")))) &&
+                    al_truthy(&(xaln_tag_p(r2, sym("int"))))) {
                     cons(sym("u8vec"), concat("(aU8VecSetTyped ", tail(r0), " ", tail(r1), " ", tail(r2), ")"))
                 } else {
                     None
                 }
             }
         } else if (al_eq(hd, sym("u8-vec-find")) && (len_2 == 3)) {
-            if (!(al_truthy(xal_vec_safe_p(sym("u8-vec-find"), args, vt)))) {
+            if (!(al_truthy(&(xal_vec_safe_p(sym("u8-vec-find"), args, vt))))) {
                 None
             } else {
                 let r0 = xal_contract_term(nth(0, args), vt, tsigs, tenv, sym("u8vec"));
@@ -15431,9 +15577,9 @@ pub fn xal_contract_term_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, expecte
                 if ((!r0.is_none()) &&
                     (!r1.is_none()) &&
                     (!r2.is_none()) &&
-                    al_truthy(xaln_tag_p(r0, sym("u8vec"))) &&
-                    al_truthy(xaln_tag_p(r1, sym("int"))) &&
-                    al_truthy(xaln_tag_p(r2, sym("int")))) {
+                    al_truthy(&(xaln_tag_p(r0, sym("u8vec")))) &&
+                    al_truthy(&(xaln_tag_p(r1, sym("int")))) &&
+                    al_truthy(&(xaln_tag_p(r2, sym("int"))))) {
                     cons(sym("int"), concat("(aU8VecFindTyped ", tail(r0), " ", tail(r1), " ", tail(r2), ")"))
                 } else {
                     None
@@ -15441,14 +15587,14 @@ pub fn xal_contract_term_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, expecte
             }
         } else if (al_eq(hd, sym("u8-vec-sum")) && (len_2 == 1)) {
             let r = xal_contract_term(head(args), vt, tsigs, tenv, sym("u8vec"));
-            if ((!r.is_none()) && al_truthy(xaln_tag_p(r, sym("u8vec")))) {
+            if ((!r.is_none()) && al_truthy(&(xaln_tag_p(r, sym("u8vec"))))) {
                 cons(sym("int"), concat("(aSumInts ((", tail(r), ").map aU8Wrap))"))
             } else {
                 None
             }
         } else if (al_eq(hd, sym("null")) && (len_2 == 1)) {
             let r = xal_contract_term(head(args), vt, tsigs, tenv, None);
-            if ((!r.is_none()) && al_truthy(xal_list_kind_p(head(r)))) {
+            if ((!r.is_none()) && al_truthy(&(xal_list_kind_p(head(r))))) {
                 cons(sym("bool"), concat("(", tail(r), ").isEmpty"))
             } else {
                 None
@@ -15458,11 +15604,11 @@ pub fn xal_contract_term_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, expecte
             let r = xal_contract_term(head(args), vt, tsigs, tenv, None);
             if r.is_none() {
                 None
-            } else if (al_truthy(xaln_tag_p(r, sym("str"))) &&
+            } else if (al_truthy(&(xaln_tag_p(r, sym("str")))) &&
                 (al_eq(hd, sym("len")) || al_eq(hd, sym("string-length")))) {
                 cons(sym("int"), concat("(Int.ofNat (", tail(r), ").utf8ByteSize)"))
-            } else if (((al_eq(hd, sym("length")) || al_eq(hd, sym("len"))) && al_truthy(xal_list_kind_p(head(r)))) ||
-                (al_eq(hd, sym("len")) && al_truthy(xal_typed_vec_len_kind_p(head(r))))) {
+            } else if (((al_eq(hd, sym("length")) || al_eq(hd, sym("len"))) && al_truthy(&(xal_list_kind_p(head(r))))) ||
+                (al_eq(hd, sym("len")) && al_truthy(&(xal_typed_vec_len_kind_p(head(r)))))) {
                 cons(sym("int"), concat("(Int.ofNat (", tail(r), ").length)"))
             } else {
                 None
@@ -15493,7 +15639,7 @@ pub fn xal_contract_term_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, expecte
             }
         } else if ((al_eq(hd, sym("let")) || al_eq(hd, sym("par-let")) || al_eq(hd, sym("let*"))) &&
             (len_2 >= 2) &&
-            al_truthy(xal_proper_list_p(head(args)))) {
+            al_truthy(&(xal_proper_list_p(head(args))))) {
             let seq_p = al_eq(hd, sym("let*"));
             xal_let_ok_nil((info(xal_contract_let_binds(head(args), vt, tsigs, tenv, seq_p, None, None, vt)))(), {
                 let pnames = al_at(info, 0);
@@ -15502,7 +15648,7 @@ pub fn xal_contract_term_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, expecte
                 let rbody = xal_contract_progn_term(tail(args), vt2, tsigs, tenv, expected_k);
                 if rbody.is_none() {
                     None
-                } else if (al_truthy(seq_p) || pnames.is_none() || tail(pnames).is_none()) {
+                } else if (al_truthy(&(seq_p)) || pnames.is_none() || tail(pnames).is_none()) {
                     cons(head(rbody), xal_typed_let_star_emit(pnames, vstrs, tail(rbody)))
                 } else {
                     cons(head(rbody), xal_emit_par_let_temps(pnames, vstrs, tail(rbody), 0, None))
@@ -15518,7 +15664,7 @@ pub fn xal_contract_term_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, expecte
             if (!(len_2 == xal_proper_list_len(ftypes))) {
                 None
             } else if tps.is_none() {
-                if al_truthy(xal_any_aval_field_guarded_p(ftypes, None, None, smap, dmap)) {
+                if al_truthy(&(xal_any_aval_field_guarded_p(ftypes, None, None, smap, dmap))) {
                     None
                 } else {
                     let fkinds = xal_field_kinds_list(ftypes, smap, dmap, None);
@@ -15529,7 +15675,7 @@ pub fn xal_contract_term_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, expecte
                 }
             } else {
                 let exp_targs = if (pairp(expected_k) &&
-                        al_truthy(xaln_tag_p(expected_k, sym("data"))) &&
+                        al_truthy(&(xaln_tag_p(expected_k, sym("data")))) &&
                         al_eq(head(tail(expected_k)), tname)) {
                     xal_kind_targs(expected_k)
                 } else {
@@ -15537,7 +15683,7 @@ pub fn xal_contract_term_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, expecte
                 };
                 if (!exp_targs.is_none()) {
                     let tp_env = xal_make_tp_env(tps, exp_targs, HashMap::new());
-                    if al_truthy(xal_any_aval_field_guarded_p(ftypes, tps, tp_env, smap, dmap)) {
+                    if al_truthy(&(xal_any_aval_field_guarded_p(ftypes, tps, tp_env, smap, dmap))) {
                         None
                     } else {
                         let fkinds = xal_field_kinds_list_in(ftypes, tp_env, smap, dmap, None);
@@ -15553,7 +15699,7 @@ pub fn xal_contract_term_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, expecte
                     } else {
                         let tp_env = head(tail(ir));
                         let astrs = tail(tail(ir));
-                        if al_truthy(xal_any_aval_field_guarded_p(ftypes, tps, tp_env, smap, dmap)) {
+                        if al_truthy(&(xal_any_aval_field_guarded_p(ftypes, tps, tp_env, smap, dmap))) {
                             None
                         } else {
                             xal_let_ok_nil((tr(xal_resolve_targs_from_map(tps, tp_env, None)))(), {
@@ -15576,7 +15722,7 @@ pub fn xal_contract_term_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, expecte
                 if (!(len_2 == xal_proper_list_len(ftypes))) {
                     None
                 } else if tps.is_none() {
-                    if al_truthy(xal_any_aval_field_guarded_p(ftypes, None, None, smap, dmap)) {
+                    if al_truthy(&(xal_any_aval_field_guarded_p(ftypes, None, None, smap, dmap))) {
                         None
                     } else {
                         let fkinds = xal_field_kinds_list(ftypes, smap, dmap, None);
@@ -15587,7 +15733,7 @@ pub fn xal_contract_term_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, expecte
                     }
                 } else {
                     let exp_targs = if (pairp(expected_k) &&
-                            al_truthy(xaln_tag_p(expected_k, sym("struct"))) &&
+                            al_truthy(&(xaln_tag_p(expected_k, sym("struct")))) &&
                             al_eq(head(tail(expected_k)), sn)) {
                         xal_kind_targs(expected_k)
                     } else {
@@ -15595,7 +15741,7 @@ pub fn xal_contract_term_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, expecte
                     };
                     if (!exp_targs.is_none()) {
                         let tp_env = xal_make_tp_env(tps, exp_targs, HashMap::new());
-                        if al_truthy(xal_any_aval_field_guarded_p(ftypes, tps, tp_env, smap, dmap)) {
+                        if al_truthy(&(xal_any_aval_field_guarded_p(ftypes, tps, tp_env, smap, dmap))) {
                             None
                         } else {
                             let fkinds = xal_field_kinds_list_in(ftypes, tp_env, smap, dmap, None);
@@ -15611,7 +15757,7 @@ pub fn xal_contract_term_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, expecte
                         } else {
                             let tp_env = head(tail(ir));
                             let astrs = tail(tail(ir));
-                            if al_truthy(xal_any_aval_field_guarded_p(ftypes, tps, tp_env, smap, dmap)) {
+                            if al_truthy(&(xal_any_aval_field_guarded_p(ftypes, tps, tp_env, smap, dmap))) {
                                 None
                             } else {
                                 xal_let_ok_nil((tr(xal_resolve_targs_from_map(tps, tp_env, None)))(), {
@@ -15627,12 +15773,12 @@ pub fn xal_contract_term_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, expecte
                 let r0 = xal_contract_term(head(args), vt, tsigs, tenv, None);
                 if (r0.is_none() ||
                     (!pairp(xal_strip_utd(head(r0)))) ||
-                    (!(al_truthy(xaln_tag_p(xal_strip_utd(head(r0)), sym("struct"))))) ||
+                    (!(al_truthy(&(xaln_tag_p(xal_strip_utd(head(r0)), sym("struct")))))) ||
                     (!(al_eq(head(tail(xal_strip_utd(head(r0)))), sn)))) {
                     None
                 } else {
                     let tp_env = xal_make_tp_env(tps, xal_kind_targs(xal_strip_utd(head(r0))), HashMap::new());
-                    if al_truthy(xal_aval_field_guarded_p(al_at(opinfo, 3), tps, tp_env, smap, dmap)) {
+                    if al_truthy(&(xal_aval_field_guarded_p(al_at(opinfo, 3), tps, tp_env, smap, dmap))) {
                         None
                     } else {
                         let fk0 = xal_field_type_kind_in(al_at(opinfo, 3), tp_env, smap, dmap);
@@ -15644,17 +15790,17 @@ pub fn xal_contract_term_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, expecte
                 let r0 = xal_contract_term(nth(0, args), vt, tsigs, tenv, None);
                 if (r0.is_none() ||
                     (!pairp(xal_strip_utd(head(r0)))) ||
-                    (!(al_truthy(xaln_tag_p(xal_strip_utd(head(r0)), sym("struct"))))) ||
+                    (!(al_truthy(&(xaln_tag_p(xal_strip_utd(head(r0)), sym("struct")))))) ||
                     (!(al_eq(head(tail(xal_strip_utd(head(r0)))), sn)))) {
                     None
                 } else {
                     let tp_env = xal_make_tp_env(tps, xal_kind_targs(xal_strip_utd(head(r0))), HashMap::new());
-                    if al_truthy(xal_aval_field_guarded_p(al_at(opinfo, 3), tps, tp_env, smap, dmap)) {
+                    if al_truthy(&(xal_aval_field_guarded_p(al_at(opinfo, 3), tps, tp_env, smap, dmap))) {
                         None
                     } else {
                         let fk = xal_field_type_kind_in(al_at(opinfo, 3), tp_env, smap, dmap);
                         let r1 = xal_contract_term(nth(1, args), vt, tsigs, tenv, fk);
-                        if ((!r1.is_none()) && al_truthy(xal_kind_boundary_ok_p(head(r1), fk, true))) {
+                        if ((!r1.is_none()) && al_truthy(&(xal_kind_boundary_ok_p(head(r1), fk, true)))) {
                             cons(
                                 xal_strip_utd(head(r0)),
                                 concat("{ ", tail(r0), " with ", xal_lean_ident(al_at(opinfo, 2)), " := ", tail(r1), " }")
@@ -15672,7 +15818,7 @@ pub fn xal_contract_term_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, expecte
             let rk = al_at(sig, 0);
             let pks = al_at(sig, 1);
             let pvlens = al_at(sig, 2);
-            if (!(al_truthy(xal_call_vlens_ok_p(args, pvlens, vt, tsigs)))) {
+            if (!(al_truthy(&(xal_call_vlens_ok_p(args, pvlens, vt, tsigs))))) {
                 None
             } else {
                 xal_let_ok_nil((ra(xal_contract_call_args(args, pks, vt, tsigs, tenv, None)))(), {
@@ -15776,7 +15922,7 @@ pub fn xal_contract_prop(expr: Val, vt: Val, tsigs: Val, tenv: Val) -> Val {
         None
     } else if (!symbolp(head(expr))) {
         None
-    } else if (!al_truthy(xal_proper_list_p(expr))) {
+    } else if (!al_truthy(&(xal_proper_list_p(expr)))) {
         None
     } else {
         let hd = head(expr);
@@ -15785,7 +15931,7 @@ pub fn xal_contract_prop(expr: Val, vt: Val, tsigs: Val, tenv: Val) -> Val {
         let cop = xal_contract_cmp_prop_op(hd);
         if (!cop.is_none()) {
             if ((!(len_2 == 2)) ||
-                (al_truthy(xal_fx_cmp_op_p(hd)) && (!(al_truthy(xal_fix61_expr_list_p(args, vt)))))) {
+                (al_truthy(&(xal_fx_cmp_op_p(hd))) && (!(al_truthy(&(xal_fix61_expr_list_p(args, vt))))))) {
                 None
             } else {
                 let r0a = xal_contract_term(nth(0, args), vt, tsigs, tenv, None);
@@ -15801,14 +15947,14 @@ pub fn xal_contract_prop(expr: Val, vt: Val, tsigs: Val, tenv: Val) -> Val {
                 };
                 if ((!r0.is_none()) &&
                     (!r1.is_none()) &&
-                    al_truthy(if (al_eq(hd, sym("eq")) || al_eq(hd, sym("equal"))) {
+                    al_truthy(&(if (al_eq(hd, sym("eq")) || al_eq(hd, sym("equal"))) {
                         (if (head(r0) == head(r1)) { xal_comparison_kind_p(hd, head(r0), tenv) } else { None })
                     } else {
                         xal_int_operand_pair_ok_p(head(r0), head(r1), xal_fx_cmp_op_p(hd))
-                    })) {
+                    }))) {
                     let is_fx = xal_fx_cmp_op_p(hd);
-                    let s0 = (if al_truthy(is_fx) { concat("(aFxWrap ", tail(r0), ")") } else { tail(r0) });
-                    let s1 = (if al_truthy(is_fx) { concat("(aFxWrap ", tail(r1), ")") } else { tail(r1) });
+                    let s0 = (if al_truthy(&(is_fx)) { concat("(aFxWrap ", tail(r0), ")") } else { tail(r0) });
+                    let s1 = (if al_truthy(&(is_fx)) { concat("(aFxWrap ", tail(r1), ")") } else { tail(r1) });
                     concat(s0, " ", cop, " ", s1)
                 } else {
                     None
@@ -15816,7 +15962,7 @@ pub fn xal_contract_prop(expr: Val, vt: Val, tsigs: Val, tenv: Val) -> Val {
             }
         } else if ((al_eq(hd, sym("let")) || al_eq(hd, sym("par-let")) || al_eq(hd, sym("let*"))) &&
             (len_2 >= 2) &&
-            al_truthy(xal_proper_list_p(head(args)))) {
+            al_truthy(&(xal_proper_list_p(head(args))))) {
             let seq_p = al_eq(hd, sym("let*"));
             xal_let_ok_nil((info(xal_contract_let_binds(head(args), vt, tsigs, tenv, seq_p, None, None, vt)))(), {
                 let pnames = al_at(info, 0);
@@ -15825,7 +15971,7 @@ pub fn xal_contract_prop(expr: Val, vt: Val, tsigs: Val, tenv: Val) -> Val {
                 let pbody = xal_contract_progn_prop(tail(args), vt2, tsigs, tenv);
                 if pbody.is_none() {
                     None
-                } else if (al_truthy(seq_p) || pnames.is_none() || tail(pnames).is_none()) {
+                } else if (al_truthy(&(seq_p)) || pnames.is_none() || tail(pnames).is_none()) {
                     xal_typed_let_star_emit(pnames, vstrs, pbody)
                 } else {
                     xal_emit_par_let_temps(pnames, vstrs, pbody, 0, None)
@@ -15836,7 +15982,7 @@ pub fn xal_contract_prop(expr: Val, vt: Val, tsigs: Val, tenv: Val) -> Val {
                 "True"
             } else if (len_2 == 1) {
                 xal_contract_prop(head(args), vt, tsigs, tenv)
-            } else if al_truthy(xal_expr_has_tsigs_call_p(tail(args), tsigs)) {
+            } else if al_truthy(&(xal_expr_has_tsigs_call_p(tail(args), tsigs))) {
                 xal_contract_prop_and_dep(args, vt, tsigs, tenv)
             } else {
                 xal_let_ok_nil((ps(xal_contract_prop_and_list(args, vt, tsigs, tenv, None)))(), xal_fold_infix("∧", tail(ps), head(ps)))
@@ -15846,7 +15992,7 @@ pub fn xal_contract_prop(expr: Val, vt: Val, tsigs: Val, tenv: Val) -> Val {
                 "False"
             } else if (len_2 == 1) {
                 xal_contract_prop(head(args), vt, tsigs, tenv)
-            } else if al_truthy(xal_expr_has_tsigs_call_p(tail(args), tsigs)) {
+            } else if al_truthy(&(xal_expr_has_tsigs_call_p(tail(args), tsigs))) {
                 xal_contract_prop_or_dep(args, vt, tsigs, tenv)
             } else {
                 xal_let_ok_nil((ps(xal_contract_prop_list(args, vt, tsigs, tenv, None)))(), xal_fold_infix("∨", tail(ps), head(ps)))
@@ -15876,7 +16022,7 @@ pub fn xal_contract_prop(expr: Val, vt: Val, tsigs: Val, tenv: Val) -> Val {
             }
         } else {
             let rt = xal_contract_term(expr, vt, tsigs, tenv, sym("bool"));
-            if al_truthy(xal_boolish_p(rt)) {
+            if al_truthy(&(xal_boolish_p(rt))) {
                 concat(tail(rt), " = true")
             } else {
                 None
@@ -15991,8 +16137,61 @@ fn xal_fmt_try_unfolds(callees: XalStrList, acc: String) -> String {
     }
 }
 
+/// Wave-T11 `i64 <: int` widening: reports whether any type in a list is the fix61-ranged `i64`/`fixnum`.
+pub fn xal_any_i64_type_p(tys: Val) -> Val {
+    if (!pairp(tys)) {
+        None
+    } else if al_truthy(&(xal_i64_type_p(head(tys)))) {
+        true
+    } else {
+        xal_any_i64_type_p(tail(tys))
+    }
+}
+
+/// Reports whether any type in a list is the exact arbitrary-precision `int`.
+pub fn xal_any_int_exact_type_p(tys: Val) -> Val {
+    if (!pairp(tys)) {
+        None
+    } else if al_truthy(&(xal_int_exact_type_p(head(tys)))) {
+        true
+    } else {
+        xal_any_int_exact_type_p(tail(tys))
+    }
+}
+
+/// True exactly where a function widens `i64` into an exact `int` position (an `i64` parameter together with
+/// an exact `int` parameter or return type), the only signatures that need the widened fix61 range facts.
+pub fn xal_widens_i64_to_int_p(ptypes: Val, ret_ty: Val) -> Val {
+    if al_truthy(&(xal_any_i64_type_p(ptypes))) {
+        al_or(xal_int_exact_type_p(ret_ty), || xal_any_int_exact_type_p(ptypes))
+    } else {
+        None
+    }
+}
+
+/// Emits `(_h_fix61_N : -2^60 <= x /\ x <= 2^60-1)` hypothesis binders carrying each `i64` parameter's runtime
+/// range into a `_spec` theorem, so a value widened to the exact `int` keeps its fix61 bounds.  The runtime
+/// `aIn61` parameter guard rejects every out-of-range argument before the body runs, so the hypothesis holds
+/// on exactly the runs the partial-correctness statement is about.
+pub fn xal_fix61_spec_binders(params: Val, ptypes: Val, idx: Val, acc: Val) -> Val {
+    if (params.is_none() || (!pairp(ptypes))) {
+        reverse(acc)
+    } else {
+        let p = head(params);
+        let ty = head(ptypes);
+        xal_fix61_spec_binders(tail(params), tail(ptypes), al_wrap((idx + 1)), if al_truthy(&(xal_i64_type_p(ty))) {
+            cons(
+                concat("(_h_fix61_", idx.to_string(), " : -1152921504606846976 ≤ ", xal_lean_var(p), " ∧ ", xal_lean_var(p), " ≤ 1152921504606846975)"),
+                acc
+            )
+        } else {
+            acc
+        })
+    }
+}
+
 /// Emits a Lean `<name>_spec` theorem (plus `#print axioms`) proving a function's `ensures` contract under its length and `requires` hypotheses.
-pub fn xal_try_emit_spec_theorem(lname: Val, nm: Val, params: Val, pkinds: Val, vfacts: Val, reqs: Val, ens: Val, ret_k: Val, vt0: Val, tsigs: Val, tenv: Val, cg: Val, nf: Val, is_rec: Val, has_reqs: Val) -> Val {
+pub fn xal_try_emit_spec_theorem(lname: Val, nm: Val, params: Val, pkinds: Val, ptypes: Val, ret_ty: Val, vfacts: Val, reqs: Val, ens: Val, ret_k: Val, vt0: Val, tsigs: Val, tenv: Val, cg: Val, nf: Val, is_rec: Val, has_reqs: Val) -> Val {
     if ens.is_none() {
         ""
     } else {
@@ -16001,7 +16200,7 @@ pub fn xal_try_emit_spec_theorem(lname: Val, nm: Val, params: Val, pkinds: Val, 
             ""
         } else {
             let res_binder = "__xal_result";
-            let let_binder = (if al_truthy(xal_expr_mentions_sym_work(ens, sym("result"))) { res_binder } else { "_" });
+            let let_binder = (if al_truthy(&(xal_expr_mentions_sym_work(ens, sym("result")))) { res_binder } else { "_" });
             let vt_req = xal_vt_add_nz_from_preds(reqs, vt0);
             let vt_ens = map_put(xal_vt_put_var(vt_req, sym("result"), ret_k), 8, res_binder);
             let ep_res = xal_contract_prop_list(ens, vt_ens, tsigs, tenv, None);
@@ -16016,11 +16215,16 @@ pub fn xal_try_emit_spec_theorem(lname: Val, nm: Val, params: Val, pkinds: Val, 
                 };
                 let tpstr = xal_fmt_typed_params_loop(params, pkinds, None);
                 let vlstrs = xal_vlen_spec_binders(vfacts, 0, None);
-                let rstrs = xal_append_fast(vlstrs, tail(rparams));
+                let fixstrs = if al_truthy(&(xal_widens_i64_to_int_p(ptypes, ret_ty))) {
+                    xal_fix61_spec_binders(params, ptypes, 0, None)
+                } else {
+                    None
+                };
+                let rstrs = xal_append_fast(vlstrs, xal_append_fast(tail(rparams), fixstrs));
                 let all_binders = (if rstrs.is_none() { tpstr } else { (if (tpstr.len() == 0) { xal_join(rstrs, " ") } else { concat(tpstr, " ", xal_join(rstrs, " ")) }) });
                 let pnames = xal_fmt_param_names(params, None);
                 let vlnames = xal_vlen_arg_names(vfacts, 0, None);
-                let reqnames = (if al_truthy(has_reqs) { xal_rec_req_names(reqs, 0, None) } else { None });
+                let reqnames = (if al_truthy(&(has_reqs)) { xal_rec_req_names(reqs, 0, None) } else { None });
                 let rnames = xal_join(xal_append_fast(vlnames, reqnames), " ");
                 let call_args = (if ((pnames.len() == 0) && (rnames.len() == 0)) { "" } else { (if (pnames.len() == 0) { rnames } else { (if (rnames.len() == 0) { pnames } else { concat(pnames, " ", rnames) }) }) });
                 let call_rhs = if (call_args.len() == 0) {
@@ -16029,7 +16233,7 @@ pub fn xal_try_emit_spec_theorem(lname: Val, nm: Val, params: Val, pkinds: Val, 
                     concat(lname, "_typed ", call_args)
                 };
                 let sig_binders = (if (all_binders.len() == 0) { "" } else { concat(" ", all_binders) });
-                let unfold_callees = if (al_truthy(is_rec) || cg.is_none()) {
+                let unfold_callees = if (al_truthy(&(is_rec)) || cg.is_none()) {
                     vec![concat(lname, "_typed")]
                 } else {
                     {
@@ -16037,7 +16241,7 @@ pub fn xal_try_emit_spec_theorem(lname: Val, nm: Val, params: Val, pkinds: Val, 
                         xal_collect_typed_callees_loop(xal_append_fast(cg.get(nm), c_extra), cg, nf, tsigs, map_put(HashMap::new(), nm, true), vec![concat(lname, "_typed")])
                     }
                 };
-                let proof_tac = if al_truthy(is_rec) {
+                let proof_tac = if al_truthy(&(is_rec)) {
                     concat("  fun_induction ", call_rhs, " <;> (try simp_all +zetaDelta) <;>\n", "    (repeat (first | rfl | omega | apply And.intro | (split <;> try dsimp only) | simp_all +zetaDelta | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega) | decide));\n", "    all_goals (try omega); all_goals (try (simp_all +zetaDelta; omega)); all_goals (try decide)\n")
                 } else {
                     concat("  ", xal_fmt_try_unfolds(unfold_callees, ""), "\n", "    first\n", "    | rfl\n", "    | omega\n", "    | grind (splits := 32)\n", "    | ((repeat (first | rfl | omega | apply And.intro | (split <;> try dsimp only) | simp_all | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega) | decide));\n", "       all_goals (try omega); all_goals (try (simp_all; omega)); all_goals (try decide))\n")
@@ -16061,7 +16265,7 @@ fn xal_try_emit_vlen_theorem(lname: Val, nm: Val, params: Val, pkinds: Val, vfac
         let all_binders = (if rstrs.is_none() { tpstr } else { (if (tpstr.len() == 0) { xal_join(rstrs, " ") } else { concat(tpstr, " ", xal_join(rstrs, " ")) }) });
         let pnames = xal_fmt_param_names(params, None);
         let vlnames = xal_vlen_arg_names(vfacts, 0, None);
-        let reqnames = (if al_truthy(has_reqs) { xal_rec_req_names(reqs, 0, None) } else { None });
+        let reqnames = (if al_truthy(&(has_reqs)) { xal_rec_req_names(reqs, 0, None) } else { None });
         let rnames = xal_join(xal_append_fast(vlnames, reqnames), " ");
         let call_args = (if ((pnames.len() == 0) && (rnames.len() == 0)) { "" } else { (if (pnames.len() == 0) { rnames } else { (if (rnames.len() == 0) { pnames } else { concat(pnames, " ", rnames) }) }) });
         let call_rhs = if (call_args.len() == 0) {
@@ -16098,8 +16302,8 @@ pub fn xal_dec_atom(expr: Val, vt: Val, tsigs: Val, tenv: Val) -> Val {
             al_eq(k, sym("u8vec")) ||
             al_eq(k, sym("f32vec")) ||
             al_eq(k, sym("f64vec")) ||
-            al_truthy(xal_list_kind_p(k)) ||
-            (pairp(k) && al_truthy(xaln_tag_p(k, sym("data"))))) {
+            al_truthy(&(xal_list_kind_p(k))) ||
+            (pairp(k) && al_truthy(&(xaln_tag_p(k, sym("data")))))) {
             concat("sizeOf ", s)
         } else {
             None
@@ -16153,7 +16357,7 @@ pub fn xal_has_data_param_p(pkinds: Val) -> Val {
         None
     } else {
         let k = head(pkinds);
-        if (pairp(k) && al_truthy(xaln_tag_p(k, sym("data")))) {
+        if (pairp(k) && al_truthy(&(xaln_tag_p(k, sym("data"))))) {
             true
         } else {
             xal_has_data_param_p(tail(pkinds))
@@ -16184,15 +16388,28 @@ fn xal_tsigs_ret_vlens_loop(ks: Val, tsigs: Val, acc: Val) -> Val {
 }
 
 /// Extracts the set of `tsigs` functions declared to return `i64` for `vt` key 15: their results are runtime
-/// range-guarded fixnums, so an `fx*` operand may be a call to one.
+/// range-guarded fixnums, so an `fx*` operand may be a call to one.  A function declared `-> int` shares the
+/// `'int` KIND but returns an EXACT integer with no 61-bit guard, so entry 4 of its signature marks it exact
+/// and it is excluded here.
 // local
 fn xal_tsigs_fix61_fns_loop(ks: Val, tsigs: Val, acc: Val) -> Val {
     if ks.is_none() {
         acc
     } else {
         let k = head(ks);
-        xal_tsigs_fix61_fns_loop(tail(ks), tsigs, (if al_eq(al_at(tsigs.get(k), 0), sym("int")) { map_put(acc, k, true) } else { acc }))
+        let sig = tsigs.get(k);
+        xal_tsigs_fix61_fns_loop(tail(ks), tsigs, if (al_eq(al_at(sig, 0), sym("int")) && (!al_truthy(&(xal_tsig_ret_exact_p(sig))))) {
+            map_put(acc, k, true)
+        } else {
+            acc
+        })
     }
+}
+
+/// True when a `tsigs` entry records an exact arbitrary-precision `int` return type.
+// local
+fn xal_tsig_ret_exact_p(sig: Val) -> Val {
+    ((sig.len() >= 5) && (!(al_at(sig, 4)).is_none()))
 }
 
 /// Emits a native `<name>_typed` companion (and optional `<name>_spec` theorem); fails closed if a contracted fn cannot lower.
@@ -16211,7 +16428,7 @@ pub fn xal_try_emit_typed_defun(d: Val, tsigs: Val, tenv: Val, cg: Val, nf: Val,
     let has_contract = if (!reqs.is_none()) {
         true
     } else {
-        (if al_truthy(has_ens) { has_ens } else { (!decs.is_none()) })
+        (if al_truthy(&(has_ens)) { has_ens } else { (!decs.is_none()) })
     };
     let fail_msg = concat("Lean verify error: cannot extract contract for ", nm.to_string());
     let smap = xal_map_del_syms(xal_tenv_smap(tenv), fn_tparams);
@@ -16221,13 +16438,13 @@ pub fn xal_try_emit_typed_defun(d: Val, tsigs: Val, tenv: Val, cg: Val, nf: Val,
     } else {
         vec![smap, dmap, xal_tenv_vmap(tenv), xal_tenv_sop(tenv)]
     };
-    let ret_k = if ((!fn_tparams.is_none()) && (!al_truthy(has_contract))) {
+    let ret_k = if ((!fn_tparams.is_none()) && (!al_truthy(&(has_contract)))) {
         None
     } else {
         xal_type_kind(ret_ty, smap, dmap)
     };
-    if (ret_k.is_none() || body.is_none() || (al_truthy(is_rec) && al_truthy(in_mutual))) {
-        if al_truthy(has_contract) {
+    if (ret_k.is_none() || body.is_none() || (al_truthy(&(is_rec)) && al_truthy(&(in_mutual)))) {
+        if al_truthy(&(has_contract)) {
             vec![None, fail_msg, tsigs]
         } else {
             vec![true, "", tsigs]
@@ -16235,20 +16452,20 @@ pub fn xal_try_emit_typed_defun(d: Val, tsigs: Val, tenv: Val, cg: Val, nf: Val,
     } else {
         let pks_res = xal_typed_param_kinds(ptypes, smap, dmap, None);
         if head(pks_res).is_none() {
-            if al_truthy(has_contract) {
+            if al_truthy(&(has_contract)) {
                 vec![None, fail_msg, tsigs]
             } else {
                 vec![true, "", tsigs]
             }
         } else {
             let pkinds = tail(pks_res);
-            let rec_ok = if (!al_truthy(is_rec)) {
+            let rec_ok = if (!al_truthy(&(is_rec))) {
                 true
             } else {
                 (if (!decs.is_none()) { true } else { xal_has_data_param_p(pkinds) })
             };
-            if (!al_truthy(rec_ok)) {
-                if al_truthy(has_contract) {
+            if (!al_truthy(&(rec_ok))) {
+                if al_truthy(&(has_contract)) {
                     vec![None, fail_msg, tsigs]
                 } else {
                     vec![true, "", tsigs]
@@ -16268,38 +16485,38 @@ pub fn xal_try_emit_typed_defun(d: Val, tsigs: Val, tenv: Val, cg: Val, nf: Val,
                 } else {
                     xal_tsigs_fix61_fns_loop(map_keys(tsigs), tsigs, HashMap::new())
                 };
-                let vt0a = xal_vt_mark_vlen_params(vfacts, xal_typed_bind_vars(params, pkinds, HashMap::new(), allow_big));
+                let vt0a = xal_vt_mark_vlen_params(vfacts, xal_typed_bind_vars(params, pkinds, ptypes, HashMap::new(), allow_big));
                 let vt0b = (if map_keys(fn_vlens).is_none() { vt0a } else { map_put(vt0a, 14, fn_vlens) });
                 let vt0 = (if map_keys(fn_fix61).is_none() { vt0b } else { map_put(vt0b, 15, fn_fix61) });
                 let has_reqs = (!reqs.is_none());
-                let rr_res = if al_truthy(has_reqs) {
+                let rr_res = if al_truthy(&(has_reqs)) {
                     xal_rec_req_binders(reqs, 0, vt0, tsigs, tenv1, None)
                 } else {
                     cons(true, None)
                 };
                 if head(rr_res).is_none() {
-                    if al_truthy(has_contract) {
+                    if al_truthy(&(has_contract)) {
                         vec![None, fail_msg, tsigs]
                     } else {
                         vec![true, "", tsigs]
                     }
                 } else {
                     let vt = xal_vt_add_nz_from_preds(reqs, vt0);
-                    let tsigs_body = map_put(tsigs, nm, vec![ret_k, pkinds, param_vlens, ret_vlen]);
+                    let tsigs_body = map_put(tsigs, nm, vec![ret_k, pkinds, param_vlens, ret_vlen, xal_int_exact_type_p(ret_ty)]);
                     let bres = xal_typed_progn(body, vt, tsigs_body, tenv1, ret_k);
                     if (bres.is_none() ||
-                        (!(al_truthy(xal_kind_boundary_ok_p(head(bres), ret_k, None)))) ||
+                        (!(al_truthy(&(xal_kind_boundary_ok_p(head(bres), ret_k, None))))) ||
                         ((!ret_vlen.is_none()) && (!(xal_progn_exact_vec_len(body, vt, tsigs_body) == ret_vlen)))) {
-                        if al_truthy(has_contract) {
+                        if al_truthy(&(has_contract)) {
                             vec![None, fail_msg, tsigs]
                         } else {
                             vec![true, "", tsigs]
                         }
                     } else {
                         let measure = (if decs.is_none() { "" } else { xal_emit_termination_by(decs, vt, tsigs_body, tenv1) });
-                        let term_str = (if al_truthy(is_rec) { measure } else { "" });
+                        let term_str = (if al_truthy(&(is_rec)) { measure } else { "" });
                         if measure.is_none() {
-                            if al_truthy(has_contract) {
+                            if al_truthy(&(has_contract)) {
                                 vec![None, fail_msg, tsigs]
                             } else {
                                 vec![true, "", tsigs]
@@ -16311,20 +16528,20 @@ pub fn xal_try_emit_typed_defun(d: Val, tsigs: Val, tenv: Val, cg: Val, nf: Val,
                             let all_pstr = (if rrstrs.is_none() { tpstr } else { (if (tpstr.len() == 0) { xal_join(rrstrs, " ") } else { concat(tpstr, " ", xal_join(rrstrs, " ")) }) });
                             let rstr = xal_kind_lean_type(ret_k);
                             let emit_body = tail(bres);
-                            let tsimp_attr = (if ((!al_truthy(is_rec)) && (emit_body.len() < 512)) { "@[simp] " } else { "" });
+                            let tsimp_attr = (if ((!al_truthy(&(is_rec))) && (emit_body.len() < 512)) { "@[simp] " } else { "" });
                             let tdef = if (all_pstr.len() == 0) {
                                 concat(tsimp_attr, "def ", lname, "_typed : ", rstr, " :=\n  ", emit_body, term_str, "\n\n")
                             } else {
                                 concat(tsimp_attr, "def ", lname, "_typed ", all_pstr, " : ", rstr, " :=\n  ", emit_body, term_str, "\n\n")
                             };
-                            let vlen_thm = if ((!al_truthy(is_rec)) && (!al_truthy(has_reqs)) && (!ret_vlen.is_none())) {
+                            let vlen_thm = if ((!al_truthy(&(is_rec))) && (!al_truthy(&(has_reqs))) && (!ret_vlen.is_none())) {
                                 xal_try_emit_vlen_theorem(lname, nm, params, pkinds, vfacts, reqs, ret_vlen, vt0, tsigs_body, tenv1, cg, nf, has_reqs)
                             } else {
                                 ""
                             };
                             let mens = xal_dec_nonneg_obligations(decs, vt0, tsigs_body, tenv1, None);
                             let spec_ens = xal_append_fast(ens, mens);
-                            let spec_thm = xal_try_emit_spec_theorem(lname, nm, params, pkinds, vfacts, reqs, spec_ens, ret_k, vt0, tsigs_body, tenv1, cg, nf, is_rec, has_reqs);
+                            let spec_thm = xal_try_emit_spec_theorem(lname, nm, params, pkinds, ptypes, ret_ty, vfacts, reqs, spec_ens, ret_k, vt0, tsigs_body, tenv1, cg, nf, is_rec, has_reqs);
                             let tsigs_out = if ((!ret_vlen.is_none()) && (vlen_thm.len() == 0)) {
                                 map_put(tsigs, nm, vec![ret_k, pkinds, param_vlens, None])
                             } else {
@@ -16373,7 +16590,7 @@ pub fn xal_emit_nonfuel_defun(d: Val, nf: Val, tsigs: Val, tenv: Val, cg: Val) -
         } else {
             concat("def ", lname, " ", pstr, " : AVal :=\n  ", bstr, "\n\n")
         });
-        let ihead = if al_truthy(xal_defun_pure_int_p(d)) {
+        let ihead = if al_truthy(&(xal_defun_pure_int_p(d))) {
             {
                 let ipstr = xal_fmt_params_loop(params, "Int", None);
                 let ibstr = xal_emit_int_expr(head(body));
@@ -16510,7 +16727,11 @@ pub fn xal_emit_rec_typed_loop(defuns: Val, cyc: Val, cg: Val, nf: Val, tsigs: V
 /// Law / verify-theorem emission
 /// Checks whether both sides of a `law`/`verify-theorem` stay within pure-Int arithmetic to select `Int` vs `AVal` binders.
 pub fn xal_law_is_int_p(vars: Val, lhs: Val, rhs: Val) -> Val {
-    (if al_truthy(xal_pure_int_expr_p(lhs, vars)) { xal_pure_int_expr_p(rhs, vars) } else { None })
+    if al_truthy(&(xal_pure_int_expr_p(lhs, vars))) {
+        xal_pure_int_expr_p(rhs, vars)
+    } else {
+        None
+    }
 }
 
 /// Collects transitive non-fuel user-defined function names called by a law so Lean's `simp` can unfold them safely.
@@ -16535,12 +16756,12 @@ pub fn xal_emit_law(form: Val, nf: Val, def_map: Val, cg: Val, tenv: Val) -> Val
     let vars = nth(2, form);
     let lhs = nth(3, form);
     let rhs = nth(4, form);
-    let is_int = if al_truthy(xal_proper_list_p(vars)) {
-        (if al_truthy(xal_all_symbols_p(vars)) { xal_law_is_int_p(vars, lhs, rhs) } else { None })
+    let is_int = if al_truthy(&(xal_proper_list_p(vars))) {
+        (if al_truthy(&(xal_all_symbols_p(vars))) { xal_law_is_int_p(vars, lhs, rhs) } else { None })
     } else {
         None
     };
-    if al_truthy(is_int) {
+    if al_truthy(&(is_int)) {
         let pstr = xal_fmt_params_loop(vars, "Int", None);
         let lstr = xal_emit_expr(lhs, nf, vars, tenv, vars);
         let rstr = xal_emit_expr(rhs, nf, vars, tenv, vars);
@@ -16611,7 +16832,7 @@ pub fn xal_or_alt_vars(pat: Val, vmap: Val, acc: Val) -> Val {
         } else {
             map_put(acc, pat, true)
         }
-    } else if (pairp(pat) && al_truthy(xal_proper_list_p(pat)) && symbolp(head(pat))) {
+    } else if (pairp(pat) && al_truthy(&(xal_proper_list_p(pat))) && symbolp(head(pat))) {
         if (al_eq(head(pat), sym("quote")) || al_eq(head(pat), sym("__xa_vec_lit"))) {
             acc
         } else if al_eq(head(pat), sym("or")) {
@@ -16665,7 +16886,7 @@ pub fn xal_check_or_alts_sym_loop(arms: Val, vmap: Val, ref_: Val) -> Val {
         cons(true, None)
     } else {
         let vs = xal_or_alt_vars(head(arms), vmap, HashMap::new());
-        if ((vs.len() == ref_.len()) && al_truthy(xal_keys_in_p(map_keys(vs), ref_))) {
+        if ((vs.len() == ref_.len()) && al_truthy(&(xal_keys_in_p(map_keys(vs), ref_)))) {
             xal_check_or_alts_sym_loop(tail(arms), vmap, ref_)
         } else {
             cons(None, "Match error: or-pattern alternatives must bind identical variables")
@@ -16701,7 +16922,7 @@ pub fn xal_check_dup_pvars_pat(pat: Val, seen: Val, vmap: Val, smap: Val) -> Val
                 cons(true, map_put(seen, lid, pat.to_string()))
             }
         }
-    } else if (pairp(pat) && al_truthy(xal_proper_list_p(pat)) && symbolp(head(pat))) {
+    } else if (pairp(pat) && al_truthy(&(xal_proper_list_p(pat))) && symbolp(head(pat))) {
         let hd = head(pat);
         let args = tail(pat);
         if (al_eq(hd, sym("quote")) || al_eq(hd, sym("__xa_vec_lit"))) {
@@ -16731,13 +16952,13 @@ pub fn xal_expand_match_clauses_chk_work(work: Val, acc: Val) -> Val {
             let pat = al_at(sr, 1);
             let hasg = al_at(sr, 2);
             let top_or = if pairp(pat) {
-                (if al_truthy(xal_proper_list_p(pat)) { xaln_tag_p(pat, sym("or")) } else { None })
+                (if al_truthy(&(xal_proper_list_p(pat))) { xaln_tag_p(pat, sym("or")) } else { None })
             } else {
                 None
             };
-            let nested_or = (if (!al_truthy(top_or)) { xal_pat_has_or_p(pat) } else { None });
-            if (al_truthy(top_or) || al_truthy(nested_or)) {
-                let alts = (if al_truthy(top_or) { tail(pat) } else { xal_dist_pat_or(pat, 64) });
+            let nested_or = (if (!al_truthy(&(top_or))) { xal_pat_has_or_p(pat) } else { None });
+            if (al_truthy(&(top_or)) || al_truthy(&(nested_or))) {
+                let alts = (if al_truthy(&(top_or)) { tail(pat) } else { xal_dist_pat_or(pat, 64) });
                 if alts.is_none() {
                     cons(None, None)
                 } else {
@@ -16764,8 +16985,8 @@ pub fn xal_pat_bool_lit_p(pat: Val) -> Val {
             true
         } else {
             if pairp(pat) {
-                if al_truthy(xal_proper_list_p(pat)) {
-                    if al_truthy(xaln_tag_p(pat, sym("quote"))) {
+                if al_truthy(&(xal_proper_list_p(pat))) {
+                    if al_truthy(&(xaln_tag_p(pat, sym("quote")))) {
                         ((xal_proper_list_len(pat) == 2) && (head(tail(pat)).is_none() || al_eq(head(tail(pat)), true)))
                     } else {
                         None
@@ -16812,7 +17033,7 @@ pub fn xal_check_one_adt_pat(pat: Val, has_adt: Val, vmap: Val, smap: Val) -> Va
             concat("Lean verify error: match variant ", pat.to_string(), " expects ", (xal_proper_list_len(al_at(vmap.get(pat), 2))).to_string(), " fields, got 0")
         )
     } else if (pairp(pat) &&
-        al_truthy(xal_proper_list_p(pat)) &&
+        al_truthy(&(xal_proper_list_p(pat))) &&
         symbolp(head(pat)) &&
         vmap.contains_key(head(pat))) {
         let k = xal_proper_list_len(al_at(vmap.get(head(pat)), 2));
@@ -16825,11 +17046,11 @@ pub fn xal_check_one_adt_pat(pat: Val, has_adt: Val, vmap: Val, smap: Val) -> Va
                 concat("Lean verify error: match variant ", head(pat).to_string(), " expects ", k.to_string(), " fields, got ", got.to_string())
             )
         }
-    } else if (al_truthy(has_adt) &&
+    } else if (al_truthy(&(has_adt)) &&
         pairp(pat) &&
-        al_truthy(xal_proper_list_p(pat)) &&
+        al_truthy(&(xal_proper_list_p(pat))) &&
         symbolp(head(pat)) &&
-        (!al_truthy(xal_pat_builtin_head_p(head(pat)))) &&
+        (!al_truthy(&(xal_pat_builtin_head_p(head(pat))))) &&
         (smap.is_none() || (!smap.contains_key(head(pat))))) {
         cons(None, concat("Lean verify error: unknown match constructor ", head(pat).to_string()))
     } else {
@@ -16860,7 +17081,7 @@ pub fn xal_pat_adt_type(pat: Val, vmap: Val) -> Val {
         (al_at(vmap.get(pat), 2)).is_none()) {
         al_at(vmap.get(pat), 0)
     } else if (pairp(pat) &&
-        al_truthy(xal_proper_list_p(pat)) &&
+        al_truthy(&(xal_proper_list_p(pat))) &&
         symbolp(head(pat)) &&
         (!vmap.is_none()) &&
         vmap.contains_key(head(pat))) {
@@ -16876,7 +17097,7 @@ pub fn xal_match_exhaust_step(cls: Val, has_adt: Val, cov_wild: Val, ung_bt: Val
         let vmap = xal_tenv_vmap(tenv);
         let dmap = xal_tenv_dmap(tenv);
         let adt_cov = if (!adt_type.is_none()) {
-            if (!al_truthy(mixed_adt)) {
+            if (!al_truthy(&(mixed_adt))) {
                 if (!dmap.is_none()) {
                     if dmap.contains_key(adt_type) {
                         al_or(
@@ -16895,19 +17116,23 @@ pub fn xal_match_exhaust_step(cls: Val, has_adt: Val, cov_wild: Val, ung_bt: Val
         } else {
             None
         };
-        let bool_cov = (if al_truthy(only_bool) { (if al_truthy(ung_bt) { ung_bf } else { None }) } else { None });
-        if al_truthy(saw_guard) {
-            if (al_truthy(cov_wild) || al_truthy(adt_cov) || al_truthy(bool_cov)) {
+        let bool_cov = if al_truthy(&(only_bool)) {
+            (if al_truthy(&(ung_bt)) { ung_bf } else { None })
+        } else {
+            None
+        };
+        if al_truthy(&(saw_guard)) {
+            if (al_truthy(&(cov_wild)) || al_truthy(&(adt_cov)) || al_truthy(&(bool_cov))) {
                 cons(true, None)
             } else {
                 cons(None, "Lean verify error: non-exhaustive match (guarded arm requires unguarded fallback)")
             }
-        } else if (al_truthy(has_adt) && (!al_truthy(cov_wild)) && (!al_truthy(adt_cov))) {
+        } else if (al_truthy(&(has_adt)) && (!al_truthy(&(cov_wild))) && (!al_truthy(&(adt_cov)))) {
             cons(None, "Lean verify error: non-exhaustive ADT match")
-        } else if (al_truthy(only_bool) &&
-            (al_truthy(ung_bt) || al_truthy(ung_bf)) &&
-            (!al_truthy(cov_wild)) &&
-            (!al_truthy(bool_cov))) {
+        } else if (al_truthy(&(only_bool)) &&
+            (al_truthy(&(ung_bt)) || al_truthy(&(ung_bf))) &&
+            (!al_truthy(&(cov_wild))) &&
+            (!al_truthy(&(bool_cov)))) {
             cons(None, "Lean verify error: non-exhaustive Bool match")
         } else {
             cons(true, None)
@@ -16917,23 +17142,23 @@ pub fn xal_match_exhaust_step(cls: Val, has_adt: Val, cov_wild: Val, ung_bt: Val
         let pat = al_at(item, 0);
         let hasg = al_at(item, 1);
         let from_or = al_at(item, 2);
-        let is_or_t_else = (if al_truthy(from_or) { xal_pat_or_lit_t_p(pat) } else { None });
-        if (al_truthy(has_adt) && al_truthy(is_or_t_else)) {
+        let is_or_t_else = (if al_truthy(&(from_or)) { xal_pat_or_lit_t_p(pat) } else { None });
+        if (al_truthy(&(has_adt)) && al_truthy(&(is_or_t_else))) {
             cons(None, "Lean verify error: t inside (or ...) is not an ADT wildcard")
         } else {
             let is_last = tail(cls).is_none();
             let vmap = xal_tenv_vmap(tenv);
             let dmap = xal_tenv_dmap(tenv);
-            let irref = (if al_truthy(is_or_t_else) { None } else { xal_pat_irrefutable_p(pat, tenv) });
+            let irref = (if al_truthy(&(is_or_t_else)) { None } else { xal_pat_irrefutable_p(pat, tenv) });
             let atp = xal_pat_adt_type(pat, vmap);
             let nadt = (if adt_type.is_none() { atp } else { adt_type });
-            let nmixed = if al_truthy(mixed_adt) {
+            let nmixed = if al_truthy(&(mixed_adt)) {
                 mixed_adt
             } else {
                 ((!adt_type.is_none()) && ((!atp.is_none()) && (!(al_eq(adt_type, atp)))))
             };
             let adt_done = if (!nadt.is_none()) {
-                if (!al_truthy(nmixed)) {
+                if (!al_truthy(&(nmixed))) {
                     if (!dmap.is_none()) {
                         if dmap.contains_key(nadt) {
                             al_or(
@@ -16952,47 +17177,51 @@ pub fn xal_match_exhaust_step(cls: Val, has_adt: Val, cov_wild: Val, ung_bt: Val
             } else {
                 None
             };
-            let now_prev = if al_truthy(prev_cov) {
+            let now_prev = if al_truthy(&(prev_cov)) {
                 prev_cov
             } else {
-                if al_truthy(cov_wild) {
+                if al_truthy(&(cov_wild)) {
                     cov_wild
                 } else {
-                    if al_truthy(adt_done) {
+                    if al_truthy(&(adt_done)) {
                         adt_done
                     } else {
-                        (if al_truthy(only_bool) { (if al_truthy(ung_bt) { ung_bf } else { None }) } else { None })
+                        if al_truthy(&(only_bool)) {
+                            (if al_truthy(&(ung_bt)) { ung_bf } else { None })
+                        } else {
+                            None
+                        }
                     }
                 }
             };
-            if al_truthy(hasg) {
-                if (al_truthy(is_last) && (!al_truthy(now_prev))) {
+            if al_truthy(&(hasg)) {
+                if (al_truthy(&(is_last)) && (!al_truthy(&(now_prev)))) {
                     cons(None, "Lean verify error: non-exhaustive match (guarded arm requires unguarded fallback)")
                 } else {
-                    let nb = if al_truthy(only_bool) {
-                        (if al_truthy(irref) { irref } else { xal_pat_bool_lit_p(pat) })
+                    let nb = if al_truthy(&(only_bool)) {
+                        (if al_truthy(&(irref)) { irref } else { xal_pat_bool_lit_p(pat) })
                     } else {
                         None
                     };
                     xal_match_exhaust_step(tail(cls), has_adt, cov_wild, ung_bt, ung_bf, true, now_prev, nadt, nmixed, ung_adts, ung_pats, nb, tenv)
                 }
             } else {
-                let is_wc = if al_truthy(irref) {
+                let is_wc = if al_truthy(&(irref)) {
                     irref
                 } else {
-                    (if al_truthy(has_adt) { ((!al_truthy(from_or)) && al_eq(pat, true)) } else { None })
+                    (if al_truthy(&(has_adt)) { ((!al_truthy(&(from_or))) && al_eq(pat, true)) } else { None })
                 };
                 let bl = xal_pat_bool_lit(pat);
-                let nbt = (if al_truthy(ung_bt) { ung_bt } else { al_eq(bl, sym("bool_true")) });
-                let nbf = (if al_truthy(ung_bf) { ung_bf } else { al_eq(bl, sym("bool_false")) });
+                let nbt = (if al_truthy(&(ung_bt)) { ung_bt } else { al_eq(bl, sym("bool_true")) });
+                let nbf = (if al_truthy(&(ung_bf)) { ung_bf } else { al_eq(bl, sym("bool_false")) });
                 let cv = xal_pat_top_ctor_covered(pat, tenv);
                 let nuadts = (if cv.is_none() { ung_adts } else { map_put(ung_adts, cv, true) });
-                let nb = if al_truthy(only_bool) {
-                    (if al_truthy(is_wc) { is_wc } else { (!bl.is_none()) })
+                let nb = if al_truthy(&(only_bool)) {
+                    (if al_truthy(&(is_wc)) { is_wc } else { (!bl.is_none()) })
                 } else {
                     None
                 };
-                xal_match_exhaust_step(tail(cls), has_adt, (if al_truthy(cov_wild) { cov_wild } else { is_wc }), nbt, nbf, saw_guard, now_prev, nadt, nmixed, nuadts, cons(pat, ung_pats), nb, tenv)
+                xal_match_exhaust_step(tail(cls), has_adt, (if al_truthy(&(cov_wild)) { cov_wild } else { is_wc }), nbt, nbf, saw_guard, now_prev, nadt, nmixed, nuadts, cons(pat, ung_pats), nb, tenv)
             }
         }
     }
@@ -17030,8 +17259,8 @@ pub fn xal_pats_disjoint_p(p1: Val, p2: Val, vmap: Val) -> Val {
         pairp(p2) &&
         al_eq(head(p1), sym("vec")) &&
         al_eq(head(p2), sym("vec")) &&
-        al_truthy(xal_proper_list_p(p1)) &&
-        al_truthy(xal_proper_list_p(p2))) {
+        al_truthy(&(xal_proper_list_p(p1))) &&
+        al_truthy(&(xal_proper_list_p(p2)))) {
         if (xal_proper_list_len(p1) == xal_proper_list_len(p2)) {
             xal_pats_disjoint_list_p(tail(p1), tail(p2), vmap)
         } else {
@@ -17041,17 +17270,17 @@ pub fn xal_pats_disjoint_p(p1: Val, p2: Val, vmap: Val) -> Val {
         pairp(p2) &&
         al_eq(head(p1), sym("list")) &&
         al_eq(head(p2), sym("list")) &&
-        al_truthy(xal_proper_list_p(p1)) &&
-        al_truthy(xal_proper_list_p(p2))) {
+        al_truthy(&(xal_proper_list_p(p1))) &&
+        al_truthy(&(xal_proper_list_p(p2)))) {
         if (xal_proper_list_len(p1) == xal_proper_list_len(p2)) {
             xal_pats_disjoint_list_p(tail(p1), tail(p2), vmap)
         } else {
             true
         }
-    } else if ((al_truthy(xal_pat_seq_kind_p(p1, sym("list"))) &&
-            al_truthy(xal_pat_seq_kind_p(p2, sym("vec")))) ||
-        (al_truthy(xal_pat_seq_kind_p(p1, sym("vec"))) &&
-            al_truthy(xal_pat_seq_kind_p(p2, sym("list"))))) {
+    } else if ((al_truthy(&(xal_pat_seq_kind_p(p1, sym("list")))) &&
+            al_truthy(&(xal_pat_seq_kind_p(p2, sym("vec"))))) ||
+        (al_truthy(&(xal_pat_seq_kind_p(p1, sym("vec")))) &&
+            al_truthy(&(xal_pat_seq_kind_p(p2, sym("list")))))) {
         true
     } else {
         None
@@ -17079,7 +17308,7 @@ pub fn xal_pat_seq_kind_p(p: Val, kind: Val) -> Val {
 pub fn xal_pats_disjoint_list_p(ps1: Val, ps2: Val, vmap: Val) -> Val {
     if ((!pairp(ps1)) || (!pairp(ps2))) {
         None
-    } else if al_truthy(xal_pats_disjoint_p(head(ps1), head(ps2), vmap)) {
+    } else if al_truthy(&(xal_pats_disjoint_p(head(ps1), head(ps2), vmap))) {
         true
     } else {
         xal_pats_disjoint_list_p(tail(ps1), tail(ps2), vmap)
@@ -17106,7 +17335,7 @@ pub fn xal_pat_ctor_name(pat: Val, vmap: Val) -> Val {
 pub fn xal_pat_disjoint_all_p(p: Val, ps: Val, vmap: Val) -> Val {
     if ps.is_none() {
         true
-    } else if al_truthy(xal_pats_disjoint_p(p, head(ps), vmap)) {
+    } else if al_truthy(&(xal_pats_disjoint_p(p, head(ps), vmap))) {
         xal_pat_disjoint_all_p(p, tail(ps), vmap)
     } else {
         None
@@ -17117,7 +17346,7 @@ pub fn xal_pat_disjoint_all_p(p: Val, ps: Val, vmap: Val) -> Val {
 pub fn xal_or_alts_disjoint_p(alts: Val, vmap: Val) -> Val {
     if alts.is_none() {
         true
-    } else if al_truthy(xal_pat_disjoint_all_p(head(alts), tail(alts), vmap)) {
+    } else if al_truthy(&(xal_pat_disjoint_all_p(head(alts), tail(alts), vmap))) {
         xal_or_alts_disjoint_p(tail(alts), vmap)
     } else {
         None
@@ -17127,12 +17356,12 @@ pub fn xal_or_alts_disjoint_p(alts: Val, vmap: Val) -> Val {
 /// A guarded `or` arm tests its guard only with the first matching alternative (the per-alternative expansion would
 /// retry later ones), so a variable-binding guarded `or` must have pairwise disjoint alternatives or fail closed.
 pub fn xal_check_guarded_or(pat: Val, hasg: Val, vmap: Val) -> Val {
-    if (al_truthy(hasg) &&
+    if (al_truthy(&(hasg)) &&
         pairp(pat) &&
-        al_truthy(xal_proper_list_p(pat)) &&
-        al_truthy(xaln_tag_p(pat, sym("or"))) &&
+        al_truthy(&(xal_proper_list_p(pat))) &&
+        al_truthy(&(xaln_tag_p(pat, sym("or")))) &&
         ((xal_or_alt_vars(pat, vmap, HashMap::new())).len() > 0) &&
-        (!(al_truthy(xal_or_alts_disjoint_p(tail(pat), vmap))))) {
+        (!(al_truthy(&(xal_or_alts_disjoint_p(tail(pat), vmap)))))) {
         cons(
             None,
             "Lean verify error: guarded or-pattern alternatives that bind variables must be disjoint"
@@ -17152,13 +17381,13 @@ pub fn xal_check_match_dups_clauses(clauses: Val, vmap: Val, smap: Val, stk: Val
             xal_check_match_dups_clauses(tail(clauses), vmap, smap, stk, tenv)
         } else {
             let sr = xal_split_match_clause(cl);
-            let pat = (if al_truthy(al_at(sr, 0)) { al_at(sr, 1) } else { head(cl) });
-            let hasg = (if al_truthy(al_at(sr, 0)) { al_at(sr, 2) } else { None });
+            let pat = (if al_truthy(&(al_at(sr, 0))) { al_at(sr, 1) } else { head(cl) });
+            let hasg = (if al_truthy(&(al_at(sr, 0))) { al_at(sr, 2) } else { None });
             let guard = al_at(sr, 3);
-            let body = (if al_truthy(al_at(sr, 0)) { al_at(sr, 4) } else { tail(cl) });
+            let body = (if al_truthy(&(al_at(sr, 0))) { al_at(sr, 4) } else { tail(cl) });
             xal_let_ok((pr(xal_check_dup_pvars_pat(pat, HashMap::new(), vmap, smap)))(), {
-                let stk0 = (if al_truthy(hasg) { cons(guard, stk) } else { stk });
-                let stk1 = (if al_truthy(xal_proper_list_p(body)) { xal_rev_append(body, stk0) } else { stk0 });
+                let stk0 = (if al_truthy(&(hasg)) { cons(guard, stk) } else { stk });
+                let stk1 = (if al_truthy(&(xal_proper_list_p(body))) { xal_rev_append(body, stk0) } else { stk0 });
                 xal_check_match_dups_clauses(tail(clauses), vmap, smap, stk1, tenv)
             })
         }
@@ -17179,7 +17408,7 @@ pub fn xal_check_match_dups_loop(stk: Val, tenv: Val) -> Val {
             let vmap = xal_tenv_vmap(tenv);
             let smap = xal_tenv_smap(tenv);
             if (!symbolp(hd)) {
-                let stk1 = (if al_truthy(xal_proper_list_p(expr)) { xal_rev_append(expr, rem) } else { rem });
+                let stk1 = (if al_truthy(&(xal_proper_list_p(expr))) { xal_rev_append(expr, rem) } else { rem });
                 xal_check_match_dups_loop(stk1, tenv)
             } else if (al_eq(hd, sym("quote")) || al_eq(hd, sym("__xa_vec_lit"))) {
                 xal_check_match_dups_loop(rem, tenv)
@@ -17187,13 +17416,13 @@ pub fn xal_check_match_dups_loop(stk: Val, tenv: Val) -> Val {
                 pairp(tail(expr))) {
                 let binds = head(tail(expr));
                 let body = tail(tail(expr));
-                let stk1 = (if al_truthy(xal_proper_list_p(body)) { xal_rev_append(body, rem) } else { rem });
-                let stk2 = (if al_truthy(xal_proper_list_p(binds)) { xal_push_bind_vals(binds, stk1) } else { stk1 });
+                let stk1 = (if al_truthy(&(xal_proper_list_p(body))) { xal_rev_append(body, rem) } else { rem });
+                let stk2 = (if al_truthy(&(xal_proper_list_p(binds))) { xal_push_bind_vals(binds, stk1) } else { stk1 });
                 xal_check_match_dups_loop(stk2, tenv)
             } else if ((al_eq(hd, sym("mv-let")) || al_eq(hd, sym("bind"))) &&
                 pairp(tail(expr)) &&
                 pairp(tail(tail(expr)))) {
-                let stk1 = if al_truthy(xal_proper_list_p(tail(tail(expr)))) {
+                let stk1 = if al_truthy(&(xal_proper_list_p(tail(tail(expr))))) {
                     xal_rev_append(tail(tail(expr)), rem)
                 } else {
                     rem
@@ -17202,16 +17431,16 @@ pub fn xal_check_match_dups_loop(stk: Val, tenv: Val) -> Val {
             } else if (al_eq(hd, sym("lambda")) && pairp(tail(expr)) && pairp(tail(tail(expr)))) {
                 let rest = tail(tail(expr));
                 let body = if (pairp(rest) &&
-                        al_truthy(xal_arrow_sym_p(head(rest))) &&
+                        al_truthy(&(xal_arrow_sym_p(head(rest)))) &&
                         pairp(tail(rest)) &&
                         pairp(tail(tail(rest)))) {
                     tail(tail(rest))
                 } else {
                     rest
                 };
-                let stk1 = (if al_truthy(xal_proper_list_p(body)) { xal_rev_append(body, rem) } else { rem });
+                let stk1 = (if al_truthy(&(xal_proper_list_p(body))) { xal_rev_append(body, rem) } else { rem });
                 xal_check_match_dups_loop(stk1, tenv)
-            } else if (al_eq(hd, sym("match")) && al_truthy(xal_proper_list_p(expr)) && pairp(tail(expr))) {
+            } else if (al_eq(hd, sym("match")) && al_truthy(&(xal_proper_list_p(expr))) && pairp(tail(expr))) {
                 let cls = tail(tail(expr));
                 let er = xal_expand_match_clauses_chk(cls, None);
                 if head(er).is_none() {
@@ -17224,7 +17453,11 @@ pub fn xal_check_match_dups_loop(stk: Val, tenv: Val) -> Val {
                     })
                 }
             } else {
-                let stk1 = (if al_truthy(xal_proper_list_p(tail(expr))) { xal_rev_append(tail(expr), rem) } else { rem });
+                let stk1 = if al_truthy(&(xal_proper_list_p(tail(expr)))) {
+                    xal_rev_append(tail(expr), rem)
+                } else {
+                    rem
+                };
                 xal_check_match_dups_loop(stk1, tenv)
             }
         }
@@ -17248,15 +17481,15 @@ pub fn xal_collect_match_stk_loop(forms: Val, tmap: Val, acc: Val) -> Val {
         } else if ((!(xal_parse_defstruct_form_with(f, tmap)).is_none()) ||
             (!xal_parse_data_form(f).is_none()) ||
             (pairp(f) &&
-                (al_truthy(xaln_tag_p(f, sym("export"))) ||
-                    al_truthy(xaln_tag_p(f, sym("type"))) ||
-                    al_truthy(xaln_tag_p(f, sym("extern-c"))) ||
-                    al_truthy(xaln_tag_p(f, sym("export-c")))))) {
+                (al_truthy(&(xaln_tag_p(f, sym("export")))) ||
+                    al_truthy(&(xaln_tag_p(f, sym("type")))) ||
+                    al_truthy(&(xaln_tag_p(f, sym("extern-c")))) ||
+                    al_truthy(&(xaln_tag_p(f, sym("export-c"))))))) {
             xal_collect_match_stk_loop(tail(forms), tmap, acc)
         } else if (pairp(f) &&
-            (al_truthy(xaln_tag_p(f, sym("law"))) ||
-                al_truthy(xaln_tag_p(f, sym("bidi-law"))) ||
-                al_truthy(xaln_tag_p(f, sym("verify-theorem")))) &&
+            (al_truthy(&(xaln_tag_p(f, sym("law")))) ||
+                al_truthy(&(xaln_tag_p(f, sym("bidi-law")))) ||
+                al_truthy(&(xaln_tag_p(f, sym("verify-theorem"))))) &&
             (xal_proper_list_len(f) >= 5) &&
             symbolp(head(tail(f)))) {
             xal_collect_match_stk_loop(tail(forms), tmap, cons(nth(3, f), cons(nth(4, f), acc)))
@@ -17406,7 +17639,7 @@ pub fn xal_check_defuns_collisions(defuns: Val, seen_top: Val, seen_sibs: Val) -
         let lname = xal_lean_ident(nm);
         let params = al_at(d, 1);
         xal_let_ok_or(xal_fail_vec3, (pr(
-            if al_truthy(member(true, params)) {
+            if al_truthy(&(member(true, params))) {
                 cons(None, concat("Lean verify error: parameter shadows t in ", nm.to_string()))
             } else {
                 xal_check_unique_sanitized_syms(params, HashMap::new(), concat("defun ", nm.to_string(), " parameter"))
@@ -17414,7 +17647,7 @@ pub fn xal_check_defuns_collisions(defuns: Val, seen_top: Val, seen_sibs: Val) -
         ))(
             top1(xal_reg_top_name(lname, concat("defun ", nm.to_string()), seen_top, seen_sibs)),
             sib1(
-                if al_truthy(xal_defun_pure_int_p(d)) {
+                if al_truthy(&(xal_defun_pure_int_p(d))) {
                     xal_reg_sibling_name(concat(lname, "_int"), concat("unboxed ", nm.to_string(), "_int"), top1, seen_sibs)
                 } else {
                     cons(true, seen_sibs)
@@ -17468,7 +17701,7 @@ pub fn xal_check_laws_collisions(laws: Val, seen_top: Val, seen_sibs: Val) -> Va
         let r0 = xal_reg_top_name(lname, concat("law ", lnm.to_string()), seen_top, seen_sibs);
         if head(r0).is_none() {
             r0
-        } else if (al_truthy(xal_proper_list_p(vars)) && al_truthy(xal_all_symbols_p(vars))) {
+        } else if (al_truthy(&(xal_proper_list_p(vars))) && al_truthy(&(xal_all_symbols_p(vars)))) {
             xal_let_ok((vr(xal_check_unique_sanitized_syms(vars, HashMap::new(), concat("law ", lnm.to_string(), " variable"))))(), xal_check_laws_collisions(tail(laws), tail(r0), seen_sibs))
         } else {
             xal_check_laws_collisions(tail(laws), tail(r0), seen_sibs)
@@ -17494,7 +17727,7 @@ pub fn xal_scope_let(binds: Val, vars: Val, sequential: Val, work: Val) -> Val {
     } else {
         let binding = head(binds);
         let vsym = (if pairp(binding) { xal_let_lhs_sym(head(binding)) } else { None });
-        let next_vars = (if (al_truthy(sequential) && (!vsym.is_none())) { cons(vsym, vars) } else { vars });
+        let next_vars = (if (al_truthy(&(sequential)) && (!vsym.is_none())) { cons(vsym, vars) } else { vars });
         xal_scope_let(tail(binds), next_vars, sequential, cons(cons(head(tail(binding)), vars), work))
     }
 }
@@ -17508,8 +17741,8 @@ pub fn xal_scope_pattern_vars(pat: Val, vars: Val, vmap: Val) -> Val {
         (!(vmap.contains_key(pat) && (al_at(vmap.get(pat), 2)).is_none()))) {
         cons(pat, vars)
     } else if (pairp(pat) &&
-        (!(al_truthy(xaln_tag_p(pat, sym("quote"))))) &&
-        al_truthy(xal_proper_list_p(pat))) {
+        (!(al_truthy(&(xaln_tag_p(pat, sym("quote")))))) &&
+        al_truthy(&(xal_proper_list_p(pat)))) {
         xal_scope_pattern_list(tail(pat), vars, vmap)
     } else {
         vars
@@ -17533,12 +17766,12 @@ pub fn xal_scope_clauses(clauses: Val, kind: Val, vars: Val, vmap: Val, work: Va
         let clause = head(clauses);
         if al_eq(kind, sym("match")) {
             let sr = xal_split_match_clause(clause);
-            let pat = (if al_truthy(al_at(sr, 0)) { al_at(sr, 1) } else { head(clause) });
-            let hasg = (if al_truthy(al_at(sr, 0)) { al_at(sr, 2) } else { None });
+            let pat = (if al_truthy(&(al_at(sr, 0))) { al_at(sr, 1) } else { head(clause) });
+            let hasg = (if al_truthy(&(al_at(sr, 0))) { al_at(sr, 2) } else { None });
             let guard = al_at(sr, 3);
-            let body = (if al_truthy(al_at(sr, 0)) { al_at(sr, 4) } else { tail(clause) });
+            let body = (if al_truthy(&(al_at(sr, 0))) { al_at(sr, 4) } else { tail(clause) });
             let arm_vars = xal_scope_pattern_vars(pat, vars, vmap);
-            let w1 = (if al_truthy(hasg) { cons(cons(guard, arm_vars), work) } else { work });
+            let w1 = (if al_truthy(&(hasg)) { cons(cons(guard, arm_vars), work) } else { work });
             xal_scope_clauses(tail(clauses), kind, vars, vmap, xal_scope_push(body, arm_vars, w1))
         } else {
             xal_scope_clauses(tail(clauses), kind, vars, vmap, xal_scope_push(tail(clause), vars, work))
@@ -17555,7 +17788,7 @@ pub fn xal_scope_cond_clauses(clauses: Val, vars: Val, work: Val) -> Val {
         let test = head(clause);
         if al_eq(test, true) {
             cons(true, xal_scope_push(tail(clause), vars, work))
-        } else if (al_eq(test, sym("else")) && (!(al_truthy(member(sym("else"), vars))))) {
+        } else if (al_eq(test, sym("else")) && (!(al_truthy(&(member(sym("else"), vars)))))) {
             cons(None, "Lean verify error: cond requires a binding for else. Use t for the default clause")
         } else {
             xal_scope_cond_clauses(tail(clauses), vars, xal_scope_push(clause, vars, work))
@@ -17598,14 +17831,14 @@ pub fn xal_check_call_scope_loop(work: Val, vmap: Val) -> Val {
                 xal_check_call_scope_loop(cons(cons(op, vars), xal_scope_push(args, vars, rest)), vmap)
             } else if al_eq(op, sym("cond")) {
                 let res = xal_scope_cond_clauses(args, vars, rest);
-                if al_truthy(head(res)) {
+                if al_truthy(&(head(res))) {
                     xal_check_call_scope_loop(tail(res), vmap)
                 } else {
                     res
                 }
             } else if (al_eq(op, sym("case")) || al_eq(op, sym("match"))) {
                 xal_check_call_scope_loop(xal_scope_clauses(tail(args), op, vars, vmap, cons(cons(head(args), vars), rest)), vmap)
-            } else if (al_truthy(member(op, vars)) && (!al_truthy(xal_pure_special_p(op)))) {
+            } else if (al_truthy(&(member(op, vars))) && (!al_truthy(&(xal_pure_special_p(op))))) {
                 cons(None, concat("Lean verify error: indirect call to local binding ", op.to_string()))
             } else {
                 xal_check_call_scope_loop(xal_scope_push(args, vars, rest), vmap)
@@ -17634,7 +17867,7 @@ pub fn xal_check_law_scopes(laws: Val, vmap: Val) -> Val {
         let f = head(laws);
         let vars = nth(2, f);
         xal_let_ok((res(
-            if (al_truthy(xal_proper_list_p(vars)) && (!(al_truthy(member(true, vars))))) {
+            if (al_truthy(&(xal_proper_list_p(vars))) && (!(al_truthy(&(member(true, vars)))))) {
                 xal_check_call_scope_loop(xal_scope_push(vec![nth(3, f), nth(4, f)], vars, None), vmap)
             } else {
                 cons(None, "Lean verify error: invalid law variables")
@@ -17672,7 +17905,7 @@ pub fn xal_safe_eq_imm_p(e: Val) -> Val {
             al_or(
                 xal_safe_const_for_cmp(e, true),
                 || if pairp(e) {
-                    if al_truthy(xaln_tag_p(e, sym("quote"))) {
+                    if al_truthy(&(xaln_tag_p(e, sym("quote")))) {
                         if pairp(tail(e)) {
                             if tail(tail(e)).is_none() {
                                 {
@@ -17714,7 +17947,7 @@ pub fn xal_check_div0_loop(stk: Val) -> Val {
         } else {
             let hd = head(expr);
             if (!symbolp(hd)) {
-                let stk1 = (if al_truthy(xal_proper_list_p(expr)) { xal_rev_append(expr, rem) } else { rem });
+                let stk1 = (if al_truthy(&(xal_proper_list_p(expr))) { xal_rev_append(expr, rem) } else { rem });
                 xal_check_div0_loop(stk1)
             } else if (al_eq(hd, sym("quote")) || al_eq(hd, sym("__xa_vec_lit"))) {
                 xal_check_div0_loop(rem)
@@ -17722,13 +17955,13 @@ pub fn xal_check_div0_loop(stk: Val) -> Val {
                 pairp(tail(expr))) {
                 let binds = head(tail(expr));
                 let body = tail(tail(expr));
-                let stk1 = (if al_truthy(xal_proper_list_p(body)) { xal_rev_append(body, rem) } else { rem });
-                let stk2 = (if al_truthy(xal_proper_list_p(binds)) { xal_push_bind_vals(binds, stk1) } else { stk1 });
+                let stk1 = (if al_truthy(&(xal_proper_list_p(body))) { xal_rev_append(body, rem) } else { rem });
+                let stk2 = (if al_truthy(&(xal_proper_list_p(binds))) { xal_push_bind_vals(binds, stk1) } else { stk1 });
                 xal_check_div0_loop(stk2)
             } else if ((al_eq(hd, sym("mv-let")) || al_eq(hd, sym("bind"))) &&
                 pairp(tail(expr)) &&
                 pairp(tail(tail(expr)))) {
-                let stk1 = if al_truthy(xal_proper_list_p(tail(tail(expr)))) {
+                let stk1 = if al_truthy(&(xal_proper_list_p(tail(tail(expr))))) {
                     xal_rev_append(tail(tail(expr)), rem)
                 } else {
                     rem
@@ -17737,14 +17970,14 @@ pub fn xal_check_div0_loop(stk: Val) -> Val {
             } else if (al_eq(hd, sym("lambda")) && pairp(tail(expr)) && pairp(tail(tail(expr)))) {
                 let rest = tail(tail(expr));
                 let body = if (pairp(rest) &&
-                        al_truthy(xal_arrow_sym_p(head(rest))) &&
+                        al_truthy(&(xal_arrow_sym_p(head(rest)))) &&
                         pairp(tail(rest)) &&
                         pairp(tail(tail(rest)))) {
                     tail(tail(rest))
                 } else {
                     rest
                 };
-                let stk1 = (if al_truthy(xal_proper_list_p(body)) { xal_rev_append(body, rem) } else { rem });
+                let stk1 = (if al_truthy(&(xal_proper_list_p(body))) { xal_rev_append(body, rem) } else { rem });
                 xal_check_div0_loop(stk1)
             } else if al_eq(hd, sym("cond")) {
                 xal_check_div0_loop(xal_push_cond_clauses(tail(expr), rem))
@@ -17755,21 +17988,25 @@ pub fn xal_check_div0_loop(stk: Val) -> Val {
             } else if (al_eq(hd, sym("match")) && pairp(tail(expr))) {
                 let scrut = head(tail(expr));
                 let mr = xal_push_match_clauses(tail(tail(expr)), rem);
-                let stk1 = (if al_truthy(head(mr)) { tail(mr) } else { xal_push_case_clauses(tail(tail(expr)), rem) });
+                let stk1 = (if al_truthy(&(head(mr))) { tail(mr) } else { xal_push_case_clauses(tail(tail(expr)), rem) });
                 xal_check_div0_loop(cons(scrut, stk1))
-            } else if (al_truthy(xal_div_op_p(hd)) &&
+            } else if (al_truthy(&(xal_div_op_p(hd))) &&
                 (xal_proper_list_len(expr) == 3) &&
-                al_truthy(xal_zero_lit_p(nth(2, expr), xal_fx_div_op_p(hd)))) {
+                al_truthy(&(xal_zero_lit_p(nth(2, expr), xal_fx_div_op_p(hd))))) {
                 cons(None, "Lean verify error: division/mod by zero")
             } else if (al_eq(hd, sym("eq")) &&
                 (xal_proper_list_len(expr) == 3) &&
-                (!(al_truthy(xal_safe_eq_imm_p(nth(1, expr))) || al_truthy(xal_safe_eq_imm_p(nth(2, expr)))))) {
+                (!(al_truthy(&(xal_safe_eq_imm_p(nth(1, expr)))) || al_truthy(&(xal_safe_eq_imm_p(nth(2, expr))))))) {
                 cons(
                     None,
                     "Lean verify error: eq requires at least one immediate literal (sym/nil/t/fixnum); use = or equal"
                 )
             } else {
-                let stk1 = (if al_truthy(xal_proper_list_p(tail(expr))) { xal_rev_append(tail(expr), rem) } else { rem });
+                let stk1 = if al_truthy(&(xal_proper_list_p(tail(expr)))) {
+                    xal_rev_append(tail(expr), rem)
+                } else {
+                    rem
+                };
                 xal_check_div0_loop(stk1)
             }
         }
@@ -17791,7 +18028,7 @@ pub fn xal_bind_i64_params_only(params: XalSymList, ptypes: Vec<Val>, vt: HashMa
         let pt = al_list_head_or(ptypes, None);
         let k = (if pt.is_none() { None } else { xal_type_kind(pt, smap, dmap) });
         let vt0 = (if k.is_none() { vt } else { map_put(vt, p, k) });
-        let vt1 = (if (al_eq(k, sym("int")) && allow_big.is_none()) { xal_vt_mark_fix(vt0, p) } else { vt0 });
+        let vt1 = (if (al_eq(k, sym("int")) && al_truthy(&(xal_int_exact_type_p(pt)))) { xal_vt_mark_exact_int(vt0, p) } else { (if (al_eq(k, sym("int")) && allow_big.is_none()) { xal_vt_mark_fix(vt0, p) } else { vt0 }) });
         let vlen = (if pt.is_none() { None } else { xal_packed_vec_type_len(pt) });
         let vt2 = (if vlen.is_none() { vt1 } else { xal_vt_mark_vlen_exact(vt1, p, vlen) });
         xal_bind_i64_params_only(tail(params), (if pairp(ptypes) { tail(ptypes) } else { None }), vt2, smap, dmap, allow_big)
@@ -17806,7 +18043,7 @@ fn xal_bind_lambda_vlen_params(raw: Val, vt: Val) -> Val {
     } else {
         let p = head(raw);
         if (pairp(p) &&
-            al_truthy(xal_proper_list_p(p)) &&
+            al_truthy(&(xal_proper_list_p(p))) &&
             (xal_proper_list_len(p) == 2) &&
             symbolp(head(p))) {
             let vl = xal_packed_vec_type_len(head(tail(p)));
@@ -17837,8 +18074,8 @@ pub fn xal_collect_pat_vars(pat: Val, vmap: Val, acc: Val) -> Val {
         } else {
             cons(pat, acc)
         }
-    } else if (pairp(pat) && al_truthy(xal_proper_list_p(pat)) && symbolp(head(pat))) {
-        if (al_truthy(xaln_tag_p(pat, sym("quote"))) || al_eq(head(pat), sym("__xa_vec_lit"))) {
+    } else if (pairp(pat) && al_truthy(&(xal_proper_list_p(pat))) && symbolp(head(pat))) {
+        if (al_truthy(&(xaln_tag_p(pat, sym("quote")))) || al_eq(head(pat), sym("__xa_vec_lit"))) {
             acc
         } else {
             xal_collect_pat_vars_list(tail(pat), vmap, acc)
@@ -17877,7 +18114,7 @@ pub fn xal_check_i64vec_list(exprs: Val, vt: Val, fn_name: Val, vmap: Val) -> Va
 pub fn xal_audit_infer_val_kind(rhs: Val, vt: Val) -> Val {
     if symbolp(rhs) {
         vt.get(rhs)
-    } else if (pairp(rhs) && al_truthy(xal_proper_list_p(rhs)) && symbolp(head(rhs))) {
+    } else if (pairp(rhs) && al_truthy(&(xal_proper_list_p(rhs))) && symbolp(head(rhs))) {
         let hd = head(rhs);
         if (al_eq(hd, sym("f32-vec-ref")) ||
             al_eq(hd, sym("f32-vec-dot")) ||
@@ -17916,14 +18153,14 @@ pub fn xal_check_i64vec_let_binds_in(binds: Val, vt: Val, vt_cur: Val, seq_p: Va
     } else {
         let b = head(binds);
         if (pairp(b) && (xal_proper_list_len(b) == 2)) {
-            let ev_vt = (if al_truthy(seq_p) { vt_cur } else { vt });
+            let ev_vt = (if al_truthy(&(seq_p)) { vt_cur } else { vt });
             let vs = (if symbolp(head(b)) { head(b) } else { (if (pairp(head(b)) && symbolp(head(head(b)))) { head(head(b)) } else { None }) });
             let rhs = head(tail(b));
             xal_let_ok((r(xal_check_i64vec_expr(rhs, ev_vt, fn_name, vmap)))(), {
                 let vt1 = (if vs.is_none() { vt_cur } else { xal_vt_clear_nz(vt_cur, vs) });
                 let rk = (if vs.is_none() { None } else { xal_audit_infer_val_kind(rhs, ev_vt) });
                 let vt1b = (if rk.is_none() { vt1 } else { map_put(vt1, vs, rk) });
-                let vt2 = if ((!vs.is_none()) && al_truthy(xal_fix61_expr_p(rhs, ev_vt))) {
+                let vt2 = if ((!vs.is_none()) && al_truthy(&(xal_fix61_expr_p(rhs, ev_vt)))) {
                     xal_vt_mark_fix(vt1b, vs)
                 } else {
                     vt1b
@@ -17939,7 +18176,7 @@ pub fn xal_check_i64vec_let_binds_in(binds: Val, vt: Val, vt_cur: Val, seq_p: Va
 
 /// Wrapper around `xal-check-i64vec-let-binds-in` computing the parallel bound-variable set for non-sequential `let`.
 pub fn xal_check_i64vec_let_binds(binds: Val, vt: Val, vt_cur: Val, seq_p: Val, fn_name: Val, vmap: Val) -> Val {
-    let bound_set = (if al_truthy(seq_p) { None } else { xal_collect_let_bound_set(binds, HashMap::new()) });
+    let bound_set = (if al_truthy(&(seq_p)) { None } else { xal_collect_let_bound_set(binds, HashMap::new()) });
     xal_check_i64vec_let_binds_in(binds, vt, vt_cur, seq_p, bound_set, fn_name, vmap)
 }
 
@@ -17949,24 +18186,24 @@ pub fn xal_check_i64vec_cond(clauses: Val, vt: Val, fn_name: Val, vmap: Val) -> 
         cons(true, None)
     } else {
         let cl = head(clauses);
-        if (!(pairp(cl) && al_truthy(xal_proper_list_p(cl)))) {
+        if (!(pairp(cl) && al_truthy(&(xal_proper_list_p(cl))))) {
             xal_check_i64vec_cond(tail(clauses), vt, fn_name, vmap)
         } else {
             let test = head(cl);
             let body = tail(cl);
             let is_else = al_eq(test, true);
             xal_let_ok((rt(
-                if al_truthy(is_else) {
+                if al_truthy(&(is_else)) {
                     cons(true, None)
                 } else {
                     xal_check_i64vec_expr(test, vt, fn_name, vmap)
                 }
             ))(), {
-                let vt_then = (if al_truthy(is_else) { vt } else { xal_vt_add_nz_from_pred(test, vt) });
+                let vt_then = (if al_truthy(&(is_else)) { vt } else { xal_vt_add_nz_from_pred(test, vt) });
                 let rb = xal_check_i64vec_list(body, vt_then, fn_name, vmap);
                 if head(rb).is_none() {
                     rb
-                } else if al_truthy(is_else) {
+                } else if al_truthy(&(is_else)) {
                     cons(true, None)
                 } else {
                     xal_check_i64vec_cond(tail(clauses), xal_vt_add_nz_from_pred(vec![sym("not"), test], vt), fn_name, vmap)
@@ -17982,9 +18219,9 @@ pub fn xal_check_i64vec_match_clauses(clauses: Val, vt: Val, is_match: Val, fn_n
         cons(true, None)
     } else {
         let cl = head(clauses);
-        if (!(pairp(cl) && al_truthy(xal_proper_list_p(cl)))) {
+        if (!(pairp(cl) && al_truthy(&(xal_proper_list_p(cl))))) {
             xal_check_i64vec_match_clauses(tail(clauses), vt, is_match, fn_name, vmap)
-        } else if al_truthy(is_match) {
+        } else if al_truthy(&(is_match)) {
             let sr = xal_split_match_clause(cl);
             if (al_at(sr, 0)).is_none() {
                 xal_check_i64vec_match_clauses(tail(clauses), vt, is_match, fn_name, vmap)
@@ -17995,13 +18232,13 @@ pub fn xal_check_i64vec_match_clauses(clauses: Val, vt: Val, is_match: Val, fn_n
                 let body = al_at(sr, 4);
                 let vt_arm = xal_vt_clear_syms(vt, xal_collect_pat_vars(pat, vmap, None));
                 xal_let_ok((rg(
-                    if al_truthy(hasg) {
+                    if al_truthy(&(hasg)) {
                         xal_check_i64vec_expr(guard, vt_arm, fn_name, vmap)
                     } else {
                         cons(true, None)
                     }
                 ))(), {
-                    let vt_body = (if al_truthy(hasg) { xal_vt_add_nz_from_pred(guard, vt_arm) } else { vt_arm });
+                    let vt_body = (if al_truthy(&(hasg)) { xal_vt_add_nz_from_pred(guard, vt_arm) } else { vt_arm });
                     xal_let_ok((rb(xal_check_i64vec_list(body, vt_body, fn_name, vmap)))(), xal_check_i64vec_match_clauses(tail(clauses), vt, is_match, fn_name, vmap))
                 })
             }
@@ -18020,7 +18257,7 @@ pub fn xal_check_i64vec_expr(expr: Val, vt: Val, fn_name: Val, vmap: Val) -> Val
     } else {
         let hd = head(expr);
         if (!symbolp(hd)) {
-            if al_truthy(xal_proper_list_p(expr)) {
+            if al_truthy(&(xal_proper_list_p(expr))) {
                 xal_check_i64vec_list(expr, vt, fn_name, vmap)
             } else {
                 cons(true, None)
@@ -18029,13 +18266,13 @@ pub fn xal_check_i64vec_expr(expr: Val, vt: Val, fn_name: Val, vmap: Val) -> Val
             cons(true, None)
         } else if ((al_eq(hd, sym("let")) || al_eq(hd, sym("par-let")) || al_eq(hd, sym("let*"))) &&
             pairp(tail(expr)) &&
-            al_truthy(xal_proper_list_p(head(tail(expr))))) {
+            al_truthy(&(xal_proper_list_p(head(tail(expr)))))) {
             xal_let_ok((rb(xal_check_i64vec_let_binds(head(tail(expr)), vt, vt, al_eq(hd, sym("let*")), fn_name, vmap)))(), xal_check_i64vec_list(tail(tail(expr)), rb, fn_name, vmap))
         } else if ((al_eq(hd, sym("mv-let")) || al_eq(hd, sym("bind"))) &&
             pairp(tail(expr)) &&
             pairp(tail(tail(expr)))) {
             xal_let_ok((rv(xal_check_i64vec_expr(nth(2, expr), vt, fn_name, vmap)))(), {
-                let vt1 = if al_truthy(xal_proper_list_p(head(tail(expr)))) {
+                let vt1 = if al_truthy(&(xal_proper_list_p(head(tail(expr))))) {
                     xal_vt_clear_syms(vt, xal_extract_bind_syms(head(tail(expr)), None))
                 } else {
                     vt
@@ -18043,14 +18280,14 @@ pub fn xal_check_i64vec_expr(expr: Val, vt: Val, fn_name: Val, vmap: Val) -> Val
                 xal_check_i64vec_list(tail(tail(tail(expr))), vt1, fn_name, vmap)
             })
         } else if (al_eq(hd, sym("lambda")) && pairp(tail(expr))) {
-            let vt1 = if al_truthy(xal_proper_list_p(head(tail(expr)))) {
+            let vt1 = if al_truthy(&(xal_proper_list_p(head(tail(expr))))) {
                 xal_bind_lambda_vlen_params(head(tail(expr)), xal_vt_clear_syms(vt, xal_extract_bind_syms(head(tail(expr)), None)))
             } else {
                 vt
             };
             let rest = tail(tail(expr));
             let body = if (pairp(rest) &&
-                    al_truthy(xal_arrow_sym_p(head(rest))) &&
+                    al_truthy(&(xal_arrow_sym_p(head(rest)))) &&
                     pairp(tail(rest)) &&
                     pairp(tail(tail(rest)))) {
                 tail(tail(rest))
@@ -18059,7 +18296,7 @@ pub fn xal_check_i64vec_expr(expr: Val, vt: Val, fn_name: Val, vmap: Val) -> Val
             };
             xal_check_i64vec_list(body, vt1, fn_name, vmap)
         } else if (al_eq(hd, sym("if")) &&
-            al_truthy(xal_proper_list_p(expr)) &&
+            al_truthy(&(xal_proper_list_p(expr))) &&
             ((xal_proper_list_len(expr) == 3) || (xal_proper_list_len(expr) == 4))) {
             let cond_e = nth(1, expr);
             xal_let_ok((rc(xal_check_i64vec_expr(cond_e, vt, fn_name, vmap)))(), {
@@ -18076,16 +18313,16 @@ pub fn xal_check_i64vec_expr(expr: Val, vt: Val, fn_name: Val, vmap: Val) -> Val
             xal_check_i64vec_cond(tail(expr), vt, fn_name, vmap)
         } else if ((al_eq(hd, sym("match")) || al_eq(hd, sym("case"))) && pairp(tail(expr))) {
             xal_let_ok((rs(xal_check_i64vec_expr(head(tail(expr)), vt, fn_name, vmap)))(), xal_check_i64vec_match_clauses(tail(tail(expr)), vt, al_eq(hd, sym("match")), fn_name, vmap))
-        } else if al_truthy(xal_vec_safe_op_p(hd)) {
+        } else if al_truthy(&(xal_vec_safe_op_p(hd))) {
             let args = tail(expr);
-            let ra = if al_truthy(xal_proper_list_p(args)) {
+            let ra = if al_truthy(&(xal_proper_list_p(args))) {
                 xal_check_i64vec_list(args, vt, fn_name, vmap)
             } else {
                 cons(true, None)
             };
             if head(ra).is_none() {
                 ra
-            } else if (al_truthy(xal_proper_list_p(args)) && al_truthy(xal_vec_safe_p(hd, args, vt))) {
+            } else if (al_truthy(&(xal_proper_list_p(args))) && al_truthy(&(xal_vec_safe_p(hd, args, vt)))) {
                 cons(true, None)
             } else {
                 cons(
@@ -18094,7 +18331,7 @@ pub fn xal_check_i64vec_expr(expr: Val, vt: Val, fn_name: Val, vmap: Val) -> Val
                 )
             }
         } else {
-            if al_truthy(xal_proper_list_p(tail(expr))) {
+            if al_truthy(&(xal_proper_list_p(tail(expr)))) {
                 xal_check_i64vec_list(tail(expr), vt, fn_name, vmap)
             } else {
                 cons(true, None)
@@ -18123,7 +18360,7 @@ pub fn xal_has_vec_safe_op_loop(stk: Val) -> Val {
             let hd = head(expr);
             let tl = tail(expr);
             if symbolp(hd) {
-                if al_truthy(xal_vec_safe_op_p(hd)) {
+                if al_truthy(&(xal_vec_safe_op_p(hd))) {
                     true
                 } else {
                     xal_has_vec_safe_op_loop((if tl.is_none() { rem } else { cons(tl, rem) }))
@@ -18171,7 +18408,7 @@ fn xal_collect_defun_ret_vlens_pass(defuns: Val, smap: Val, dmap: Val, acc: Val,
 // local
 fn xal_collect_defun_ret_vlens(defuns: Val, smap: Val, dmap: Val, acc: Val) -> Val {
     let res = xal_collect_defun_ret_vlens_pass(defuns, smap, dmap, acc, None);
-    if al_truthy(head(res)) {
+    if al_truthy(&(head(res))) {
         xal_collect_defun_ret_vlens(defuns, smap, dmap, tail(res))
     } else {
         tail(res)
@@ -18190,7 +18427,7 @@ fn xal_check_i64vec_defuns_loop(defuns: Val, smap: Val, dmap: Val, vmap: Val, fn
         let ens = al_at(d, 7);
         let decs = al_at(d, 8);
         let stk = xal_rev_append(reqs, xal_rev_append(ens, xal_rev_append(decs, body)));
-        if (!al_truthy(xal_has_vec_safe_op_loop(stk))) {
+        if (!al_truthy(&(xal_has_vec_safe_op_loop(stk)))) {
             xal_check_i64vec_defuns_loop(tail(defuns), smap, dmap, vmap, fn_vlens)
         } else {
             let nm = (al_at(d, 0)).to_string();
@@ -18242,7 +18479,7 @@ pub fn xal_check_i64vec_parsed(defuns: Val, laws: Val, top_other: Val, tenv: Val
     let smap = xal_tenv_smap(tenv);
     let dmap = xal_tenv_dmap(tenv);
     let vmap = xal_tenv_vmap(tenv);
-    xal_let_ok((rd(xal_check_i64vec_defuns(defuns, smap, dmap, vmap)))(rl((if laws.is_none() { cons(true, None) } else { xal_check_i64vec_laws(laws, vmap) }))), if (top_other.is_none() || (!al_truthy(xal_has_vec_safe_op_loop(top_other)))) {
+    xal_let_ok((rd(xal_check_i64vec_defuns(defuns, smap, dmap, vmap)))(rl((if laws.is_none() { cons(true, None) } else { xal_check_i64vec_laws(laws, vmap) }))), if (top_other.is_none() || (!al_truthy(&(xal_has_vec_safe_op_loop(top_other))))) {
         cons(true, None)
     } else {
         xal_check_i64vec_top_other(top_other, vmap)
@@ -18259,15 +18496,15 @@ pub fn xal_check_i64vec_top_nondefuns(forms: Val, tmap: Val, vmap: Val) -> Val {
             (!(xal_parse_defstruct_form_with(f, tmap)).is_none()) ||
             (!xal_parse_data_form(f).is_none()) ||
             (pairp(f) &&
-                (al_truthy(xaln_tag_p(f, sym("export"))) ||
-                    al_truthy(xaln_tag_p(f, sym("type"))) ||
-                    al_truthy(xaln_tag_p(f, sym("extern-c"))) ||
-                    al_truthy(xaln_tag_p(f, sym("export-c")))))) {
+                (al_truthy(&(xaln_tag_p(f, sym("export")))) ||
+                    al_truthy(&(xaln_tag_p(f, sym("type")))) ||
+                    al_truthy(&(xaln_tag_p(f, sym("extern-c")))) ||
+                    al_truthy(&(xaln_tag_p(f, sym("export-c"))))))) {
             xal_check_i64vec_top_nondefuns(tail(forms), tmap, vmap)
         } else if (pairp(f) &&
-            (al_truthy(xaln_tag_p(f, sym("law"))) ||
-                al_truthy(xaln_tag_p(f, sym("bidi-law"))) ||
-                al_truthy(xaln_tag_p(f, sym("verify-theorem")))) &&
+            (al_truthy(&(xaln_tag_p(f, sym("law")))) ||
+                al_truthy(&(xaln_tag_p(f, sym("bidi-law")))) ||
+                al_truthy(&(xaln_tag_p(f, sym("verify-theorem"))))) &&
             (xal_proper_list_len(f) >= 5) &&
             symbolp(head(tail(f)))) {
             xal_let_ok((r(xal_check_i64vec_list(vec![nth(3, f), nth(4, f)], HashMap::new(), concat("law ", head(tail(f)).to_string()), vmap)))(), xal_check_i64vec_top_nondefuns(tail(forms), tmap, vmap))
@@ -18285,6 +18522,869 @@ pub fn xal_check_i64vec_forms(defuns: Val, forms: Val, tmap: Val, tenv: Val) -> 
     xal_let_ok((rd(xal_check_i64vec_defuns(defuns, smap, dmap, vmap)))(), xal_check_i64vec_top_nondefuns(forms, tmap, vmap))
 }
 
+/// Classifies a type annotation as the exact `int` ('intx), the numeric union `num` ('num), or neither,
+/// looking through `(? T)` and `(or ...)` so an optional or union-typed value keeps its tag.
+pub fn xal_in_tag_of_type(ty: Val) -> Val {
+    if al_truthy(&(xal_int_exact_type_p(ty))) {
+        sym("intx")
+    } else if al_truthy(&(xal_num_type_p(ty))) {
+        sym("num")
+    } else if (!(pairp(ty) && al_truthy(&(xal_proper_list_p(ty))) && symbolp(head(ty)) && (!head(ty).is_none()))) {
+        None
+    } else {
+        let h = xal_unbang_type_str(head(ty));
+        if ((h == "?") && (xal_proper_list_len(tail(ty)) == 1)) {
+            xal_in_tag_of_type(head(tail(ty)))
+        } else if (h == "or") {
+            xal_in_tag_of_list(tail(ty), None)
+        } else {
+            None
+        }
+    }
+}
+
+/// Joins the tags of a union's members: `num` dominates, then `intx`.
+pub fn xal_in_tag_of_list(tys: Val, acc: Val) -> Val {
+    if (!pairp(tys)) {
+        acc
+    } else {
+        let tg = xal_in_tag_of_type(head(tys));
+        xal_in_tag_of_list(tail(tys), (if al_eq(acc, sym("num")) { acc } else { (if tg.is_none() { acc } else { tg }) }))
+    }
+}
+
+/// Element type of a container type, the type a `car`, `at`, `nth` or `vec-ref` read yields.
+pub fn xal_in_elem_ty(ty: Val) -> Val {
+    if (!(pairp(ty) && al_truthy(&(xal_proper_list_p(ty))) && symbolp(head(ty)) && (!head(ty).is_none()))) {
+        None
+    } else {
+        let h = xal_unbang_type_str(head(ty));
+        let n = xal_proper_list_len(tail(ty));
+        if (((h == "list") || (h == "pvec")) && (n == 1)) {
+            head(tail(ty))
+        } else if ((h == "vec") && (n >= 1)) {
+            head(tail(ty))
+        } else if ((h == "pair") && (n == 2)) {
+            head(tail(ty))
+        } else if ((h == "?") && (n == 1)) {
+            xal_in_elem_ty(head(tail(ty)))
+        } else {
+            None
+        }
+    }
+}
+
+/// Recognizes every fixnum-only (`fx`-prefixed) operator, whose wrap/trap semantics need a proved fix61 range.
+pub fn xal_in_fx_op_p(op: Val) -> Val {
+    if symbolp(op) {
+        if (!op.is_none()) {
+            if (!(al_eq(op, true))) {
+                {
+                    let s = string_downcase(op.to_string());
+                    ((s.len() >= 3) && ((al_at(s, 0) == 102) && (al_at(s, 1) == 120)))
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Recognizes the arithmetic and comparison operators that have no faithful model over the `num` union.
+pub fn xal_in_arith_op_p(op: Val) -> Val {
+    let __xar_case_k = op;
+    if __xar_case_k == sym("+") {
+        true
+    } else if __xar_case_k == sym("-") {
+        true
+    } else if __xar_case_k == sym("*") {
+        true
+    } else if __xar_case_k == sym("/") {
+        true
+    } else if __xar_case_k == sym("mod") {
+        true
+    } else if __xar_case_k == sym("rem") {
+        true
+    } else if __xar_case_k == sym("<") {
+        true
+    } else if __xar_case_k == sym(">") {
+        true
+    } else if __xar_case_k == sym("<=") {
+        true
+    } else if __xar_case_k == sym(">=") {
+        true
+    } else if __xar_case_k == sym("=") {
+        true
+    } else if __xar_case_k == sym("eq") {
+        true
+    } else if __xar_case_k == sym("equal") {
+        true
+    } else {
+        xal_in_fx_op_p(op)
+    }
+}
+
+/// Recognizes the integer arithmetic heads whose result type is the join of their operand types.
+pub fn xal_in_arith_head_p(op: Val) -> Val {
+    let __xar_case_k = op;
+    if __xar_case_k == sym("+") {
+        true
+    } else if __xar_case_k == sym("-") {
+        true
+    } else if __xar_case_k == sym("*") {
+        true
+    } else if __xar_case_k == sym("/") {
+        true
+    } else if __xar_case_k == sym("mod") {
+        true
+    } else if __xar_case_k == sym("rem") {
+        true
+    } else {
+        None
+    }
+}
+
+/// Recognizes the reads that yield a container's element type.
+pub fn xal_in_elem_read_p(op: Val) -> Val {
+    let __xar_case_k = op;
+    if __xar_case_k == sym("car") {
+        true
+    } else if __xar_case_k == sym("cadr") {
+        true
+    } else if __xar_case_k == sym("at") {
+        true
+    } else if __xar_case_k == sym("nth") {
+        true
+    } else if __xar_case_k == sym("vec-ref") {
+        true
+    } else if __xar_case_k == sym("pvec-ref") {
+        true
+    } else if __xar_case_k == sym("list-head-or") {
+        true
+    } else if __xar_case_k == sym("vec-get-or") {
+        true
+    } else if __xar_case_k == sym("pvec-get-or") {
+        true
+    } else {
+        None
+    }
+}
+
+/// Recognizes the packed-vector operations whose element argument the runtime range-checks as `i64` or `f32`.
+pub fn xal_in_packed_op_p(op: Val) -> Val {
+    let __xar_case_k = op;
+    if __xar_case_k == sym("i64-vec-make") {
+        true
+    } else if __xar_case_k == sym("i64-vec-set") {
+        true
+    } else if __xar_case_k == sym("i32-vec-make") {
+        true
+    } else if __xar_case_k == sym("i32-vec-set") {
+        true
+    } else if __xar_case_k == sym("u8-vec-make") {
+        true
+    } else if __xar_case_k == sym("u8-vec-set") {
+        true
+    } else if __xar_case_k == sym("f32-vec-make") {
+        true
+    } else if __xar_case_k == sym("f32-vec-set") {
+        true
+    } else if __xar_case_k == sym("f32-vec-scale") {
+        true
+    } else if __xar_case_k == sym("f64-vec-make") {
+        true
+    } else if __xar_case_k == sym("f64-vec-set") {
+        true
+    } else {
+        None
+    }
+}
+
+/// Joins two static types at a control-flow merge for tag purposes: the more dangerous tag wins.
+pub fn xal_in_join_ty(a: Val, b: Val) -> Val {
+    let ta = xal_in_tag_of_type(a);
+    let tb = xal_in_tag_of_type(b);
+    if (al_eq(ta, sym("num")) || al_eq(tb, sym("num"))) {
+        sym("num")
+    } else if al_eq(ta, sym("intx")) {
+        a
+    } else if al_eq(tb, sym("intx")) {
+        b
+    } else {
+        None
+    }
+}
+
+/// Joins the static types of a list of alternatives.
+pub fn xal_in_join_list(es: Val, env: Val, acc: Val) -> Val {
+    if (!pairp(es)) {
+        acc
+    } else {
+        xal_in_join_list(tail(es), env, xal_in_join_ty(acc, xal_in_ty_of(head(es), env)))
+    }
+}
+
+/// Static type of the last expression of a body, the value a `let`, `progn` or clause produces.
+pub fn xal_in_last_ty(es: Val, env: Val) -> Val {
+    if (!pairp(es)) {
+        None
+    } else if (!pairp(tail(es))) {
+        xal_in_ty_of(head(es), env)
+    } else {
+        xal_in_last_ty(tail(es), env)
+    }
+}
+
+/// Static types of the bodies of `cond`, `case` or `match` clauses, joined.
+pub fn xal_in_clauses_ty(cls: Val, env: Val, skip: Val, acc: Val) -> Val {
+    if (!pairp(cls)) {
+        acc
+    } else {
+        let cl = head(cls);
+        xal_in_clauses_ty(tail(cls), env, skip, if (pairp(cl) && al_truthy(&(xal_proper_list_p(cl)))) {
+            xal_in_join_ty(acc, xal_in_last_ty((if al_truthy(&(skip)) { tail(cl) } else { cl }), env))
+        } else {
+            acc
+        })
+    }
+}
+
+/// Extends the variable-type environment with one `let`/`let*` binding list.
+pub fn xal_in_bind_env(binds: Val, env: Val, cur: Val, seq_p: Val) -> Val {
+    if (!pairp(binds)) {
+        cur
+    } else {
+        let b = head(binds);
+        if (!(pairp(b) && (xal_proper_list_len(b) == 2))) {
+            xal_in_bind_env(tail(binds), env, cur, seq_p)
+        } else {
+            let lp = xal_let_lhs_parts(head(b));
+            xal_in_bind_env(tail(binds), env, if lp.is_none() {
+                cur
+            } else {
+                xal_in_env_put(cur, al_at(lp, 0), if al_truthy(&(al_at(lp, 1))) {
+                    al_at(lp, 2)
+                } else {
+                    xal_in_ty_of(head(tail(b)), (if al_truthy(&(seq_p)) { cur } else { env }))
+                })
+            }, seq_p)
+        }
+    }
+}
+
+/// Records one variable's static type (nil clears a shadowed outer binding).
+pub fn xal_in_env_put(env: Val, nm: Val, ty: Val) -> Val {
+    if (symbolp(nm) && (!nm.is_none()) && (!(al_eq(nm, true)))) {
+        vec![map_put(al_at(env, 0), nm, ty), al_at(env, 1), al_at(env, 2), al_at(env, 3), al_at(env, 4)]
+    } else {
+        env
+    }
+}
+
+/// Clears a list of binder names so an inner binder never inherits an outer type.
+pub fn xal_in_env_clear(env: Val, names: Val) -> Val {
+    if names.is_none() {
+        env
+    } else {
+        xal_in_env_clear(xal_in_env_put(env, head(names), None), tail(names))
+    }
+}
+
+/// Extends the environment with a typed parameter list (`(x int)` annotations; bare names clear).
+pub fn xal_in_env_params(ps: Val, env: Val) -> Val {
+    if (!pairp(ps)) {
+        env
+    } else {
+        let p = head(ps);
+        let nm = (if pairp(p) { head(p) } else { p });
+        let ty = (if (pairp(p) && (xal_proper_list_len(p) >= 2)) { head(tail(p)) } else { None });
+        xal_in_env_params(tail(ps), xal_in_env_put(env, nm, ty))
+    }
+}
+
+/// Binds a `match` pattern: a bare variable takes the scrutinee's type, a data-variant pattern binds each
+/// field to its declared field type, and every other binder is cleared.
+pub fn xal_in_bind_pat(pat: Val, sty: Val, env: Val) -> Val {
+    let vmap = al_at(env, 2);
+    let env0 = xal_in_env_clear(env, xal_collect_pat_vars(pat, vmap, None));
+    if (symbolp(pat) && (!pat.is_none()) && (!(al_eq(pat, true))) && (!vmap.contains_key(pat))) {
+        xal_in_env_put(env0, pat, sty)
+    } else {
+        xal_in_bind_pat_fields(pat, env0, vmap)
+    }
+}
+
+/// Binds the positional fields of a data-variant pattern to their declared field types, at any depth.
+pub fn xal_in_bind_pat_fields(pat: Val, env: Val, vmap: Val) -> Val {
+    if (!(pairp(pat) && al_truthy(&(xal_proper_list_p(pat))))) {
+        env
+    } else if (symbolp(head(pat)) && (!head(pat).is_none()) && vmap.contains_key(head(pat))) {
+        xal_in_bind_pat_args(tail(pat), al_at(vmap.get(head(pat)), 3), env, vmap)
+    } else {
+        xal_in_bind_pat_list(pat, env, vmap)
+    }
+}
+
+/// Binds one data-variant pattern's arguments to the variant's declared field types.
+pub fn xal_in_bind_pat_args(args: Val, ftypes: Val, env: Val, vmap: Val) -> Val {
+    if (!pairp(args)) {
+        env
+    } else {
+        let a = head(args);
+        let ft = al_list_head_or(ftypes, None);
+        let env1 = if (symbolp(a) && (!a.is_none()) && (!(al_eq(a, true)))) {
+            xal_in_env_put(env, a, ft)
+        } else {
+            xal_in_bind_pat_fields(a, env, vmap)
+        };
+        xal_in_bind_pat_args(tail(args), (if pairp(ftypes) { tail(ftypes) } else { None }), env1, vmap)
+    }
+}
+
+/// Walks a sub-pattern list rebinding every nested data-variant pattern it contains.
+pub fn xal_in_bind_pat_list(xs: Val, env: Val, vmap: Val) -> Val {
+    if (!pairp(xs)) {
+        env
+    } else {
+        xal_in_bind_pat_list(tail(xs), xal_in_bind_pat_fields(head(xs), env, vmap), vmap)
+    }
+}
+
+/// Static types of a `match`/`recv-match` arm body list, joined, with pattern binders bound.
+pub fn xal_in_match_ty(cls: Val, sty: Val, env: Val, acc: Val) -> Val {
+    if (!pairp(cls)) {
+        acc
+    } else {
+        let cl = head(cls);
+        if (!(pairp(cl) && al_truthy(&(xal_proper_list_p(cl))))) {
+            xal_in_match_ty(tail(cls), sty, env, acc)
+        } else {
+            let sr = xal_split_match_clause(cl);
+            if (al_at(sr, 0)).is_none() {
+                xal_in_match_ty(tail(cls), sty, env, acc)
+            } else {
+                xal_in_match_ty(tail(cls), sty, env, xal_in_join_ty(acc, xal_in_last_ty(al_at(sr, 4), xal_in_bind_pat(al_at(sr, 1), sty, env))))
+            }
+        }
+    }
+}
+
+/// Binds the targets of a `bind`/`mv-let` to the component types of a direct `(values ...)` producer.
+pub fn xal_in_bind_mv(vars: Val, prod: Val, env: Val) -> Val {
+    let vs = xal_mv_binder_syms(vars, None);
+    if (pairp(prod) &&
+        al_truthy(&(xaln_tag_p(prod, sym("values")))) &&
+        al_truthy(&(xal_proper_list_p(prod)))) {
+        xal_in_bind_mv_loop(vs, tail(prod), env)
+    } else {
+        xal_in_env_clear(env, vs)
+    }
+}
+
+/// Binds each `bind` target to the static type of the matching `(values ...)` component.
+pub fn xal_in_bind_mv_loop(vs: Val, es: Val, env: Val) -> Val {
+    if vs.is_none() {
+        env
+    } else {
+        xal_in_bind_mv_loop(tail(vs), (if pairp(es) { tail(es) } else { None }), xal_in_env_put(env, head(vs), (if pairp(es) { xal_in_ty_of(head(es), env) } else { None })))
+    }
+}
+
+/// Static type of an applied lambda `((lambda (p ...) body) arg ...)`, with its parameters bound to the
+/// argument types so a value passed into an untyped lambda keeps its type.
+pub fn xal_in_lambda_app_ty(hd: Val, args: Val, env: Val) -> Val {
+    if (!(al_truthy(&(xal_proper_list_p(hd))) &&
+        (xal_proper_list_len(hd) >= 3) &&
+        al_truthy(&(xal_proper_list_p(head(tail(hd))))))) {
+        None
+    } else {
+        xal_in_last_ty(tail(tail(hd)), xal_in_lambda_env(head(tail(hd)), args, env))
+    }
+}
+
+/// Binds an applied lambda's parameters to the static types of the arguments at the call.
+pub fn xal_in_lambda_env(ps: Val, args: Val, env: Val) -> Val {
+    if (!pairp(ps)) {
+        env
+    } else {
+        let p = head(ps);
+        let nm = (if pairp(p) { head(p) } else { p });
+        let dty = (if (pairp(p) && (xal_proper_list_len(p) >= 2)) { head(tail(p)) } else { None });
+        let aty = (if pairp(args) { xal_in_ty_of(head(args), env) } else { None });
+        xal_in_lambda_env(tail(ps), (if pairp(args) { tail(args) } else { None }), xal_in_env_put(env, nm, (if dty.is_none() { aty } else { dty })))
+    }
+}
+
+/// Static type of an expression: tracked variables, callee results, struct and variant field reads, element
+/// reads, arithmetic joins and every control-flow merge.  nil means "not tracked", never "safe to wrap".
+pub fn xal_in_ty_of(e: Val, env: Val) -> Val {
+    if numberp(e) {
+        None
+    } else if (symbolp(e) && (!e.is_none()) && (!(al_eq(e, true)))) {
+        al_map_get_or(al_at(env, 0), e, None)
+    } else if (!(pairp(e) && al_truthy(&(xal_proper_list_p(e))))) {
+        None
+    } else if (pairp(head(e)) && al_eq(head(head(e)), sym("lambda"))) {
+        xal_in_lambda_app_ty(head(e), tail(e), env)
+    } else if (!(symbolp(head(e)) && (!head(e).is_none()))) {
+        None
+    } else if (al_at(env, 0)).contains_key(head(e)) {
+        None
+    } else {
+        let hd = head(e);
+        let args = tail(e);
+        let n = xal_proper_list_len(tail(e));
+        if (al_eq(hd, sym("quote")) || al_eq(hd, sym("quasiquote"))) {
+            None
+        } else if (al_eq(hd, sym("if")) && (n >= 3)) {
+            xal_in_join_ty(xal_in_ty_of(nth(2, e), env), xal_in_ty_of(nth(3, e), env))
+        } else if (al_eq(hd, sym("if")) && (n == 2)) {
+            xal_in_ty_of(nth(2, e), env)
+        } else if al_eq(hd, sym("progn")) {
+            xal_in_last_ty(args, env)
+        } else if ((al_eq(hd, sym("let")) || al_eq(hd, sym("let*")) || al_eq(hd, sym("par-let"))) &&
+            (n >= 1) &&
+            al_truthy(&(xal_proper_list_p(head(args))))) {
+            xal_in_last_ty(tail(args), xal_in_bind_env(head(args), env, env, (!(al_eq(hd, sym("let"))))))
+        } else if al_eq(hd, sym("cond")) {
+            xal_in_clauses_ty(args, env, true, None)
+        } else if (al_eq(hd, sym("case")) && (n >= 1)) {
+            xal_in_clauses_ty(tail(args), env, true, None)
+        } else if ((al_eq(hd, sym("match")) || al_eq(hd, sym("recv-match"))) && (n >= 1)) {
+            xal_in_match_ty(tail(args), xal_in_ty_of(head(args), env), env, None)
+        } else if ((al_eq(hd, sym("bind")) || al_eq(hd, sym("mv-let"))) &&
+            (n >= 2) &&
+            al_truthy(&(xal_proper_list_p(head(args))))) {
+            xal_in_last_ty(tail(tail(args)), xal_in_bind_mv(head(args), nth(1, args), env))
+        } else if (al_eq(hd, sym("with-arena")) && (n >= 1)) {
+            xal_in_last_ty(args, env)
+        } else if (al_eq(hd, sym("catch-return")) && (n >= 1)) {
+            xal_in_last_ty(args, env)
+        } else if al_truthy(&(xal_in_arith_head_p(hd))) {
+            xal_in_join_list(args, env, None)
+        } else if (al_truthy(&(xal_in_elem_read_p(hd))) && (n >= 1)) {
+            xal_in_elem_ty(xal_in_ty_of((if al_eq(hd, sym("nth")) { nth(2, e) } else { head(args) }), env))
+        } else if (al_at(env, 3)).contains_key(hd) {
+            let rec = (al_at(env, 3)).get(hd);
+            if al_eq(al_at(rec, 0), sym("get")) {
+                al_at(rec, 3)
+            } else if al_eq(al_at(rec, 0), sym("make")) {
+                al_at(rec, 1)
+            } else {
+                None
+            }
+        } else if (al_at(env, 1)).contains_key(hd) {
+            (al_at(env, 1)).get(hd)
+        } else {
+            None
+        }
+    }
+}
+
+/// The static tag of an expression: the only two tags this pass acts on.
+pub fn xal_in_tag(e: Val, env: Val) -> Val {
+    xal_in_tag_of_type(xal_in_ty_of(e, env))
+}
+
+/// Reports the first argument carrying a rejected tag, or nil when every argument is acceptable.
+pub fn xal_in_bad_arg(args: Val, env: Val, want_num_only: Val) -> Val {
+    if (!pairp(args)) {
+        None
+    } else {
+        let tg = xal_in_tag(head(args), env);
+        if (al_eq(tg, sym("num")) || ((!al_truthy(&(want_num_only))) && al_eq(tg, sym("intx")))) {
+            cons(tg, head(args))
+        } else {
+            xal_in_bad_arg(tail(args), env, want_num_only)
+        }
+    }
+}
+
+/// Rejects an operator application whose operand is statically `int` (fx ops) or `num` (all arithmetic).
+pub fn xal_in_check_op(hd: Val, args: Val, env: Val, where_: Val) -> Val {
+    let is_fx = xal_in_fx_op_p(hd);
+    let is_ar = xal_in_arith_op_p(hd);
+    if (!(al_truthy(&(is_fx)) || al_truthy(&(is_ar)))) {
+        cons(true, None)
+    } else {
+        let bad = xal_in_bad_arg(args, env, (!al_truthy(&(is_fx))));
+        if bad.is_none() {
+            cons(true, None)
+        } else if al_eq(head(bad), sym("intx")) {
+            cons(
+                None,
+                concat("Type error: fixnum-only operator ", hd.to_string(), " applied to the exact integer ", format_sexp(tail(bad)), " in ", where_, ": an int carries no 61-bit fixnum range")
+            )
+        } else {
+            cons(
+                None,
+                concat("Type error: operator ", hd.to_string(), " applied to the num value ", format_sexp(tail(bad)), " in ", where_, ": arithmetic over num is unmodelled float arithmetic")
+            )
+        }
+    }
+}
+
+/// Rejects an `int` or `num` value flowing into a position the runtime range-checks as `i64`: narrowing is
+/// never free, so it fails closed instead of extracting an unchecked boundary.
+pub fn xal_in_check_narrow(ty: Val, e: Val, env: Val, where_: Val, what: Val) -> Val {
+    let tg = xal_in_tag(e, env);
+    if (tg.is_none() || (!(al_truthy(&(xal_i64_type_p(ty))) || al_truthy(&(xal_f64_type_p(ty)))))) {
+        cons(true, None)
+    } else {
+        cons(
+            None,
+            concat("Type error: ", (if al_eq(tg, sym("intx")) { "exact integer " } else { "num value " }), format_sexp(e), " flows into the ", xal_unbang_type_str(ty), " ", what, " in ", where_, ": narrowing needs a proved 61-bit fixnum range")
+        )
+    }
+}
+
+/// Checks every argument of a call against the callee's declared parameter types.
+pub fn xal_in_check_args(args: Val, ptypes: Val, env: Val, where_: Val, callee: Val) -> Val {
+    if ((!pairp(args)) || (!pairp(ptypes))) {
+        cons(true, None)
+    } else {
+        xal_let_ok((r(xal_in_check_narrow(head(ptypes), head(args), env, where_, concat("parameter of ", callee))))(), xal_in_check_args(tail(args), tail(ptypes), env, where_, callee))
+    }
+}
+
+/// Checks the element arguments of a packed-vector operation, whose values the runtime range-checks.
+pub fn xal_in_check_packed(args: Val, env: Val, where_: Val, op: Val) -> Val {
+    if (!pairp(args)) {
+        cons(true, None)
+    } else {
+        let tg = xal_in_tag(head(args), env);
+        if tg.is_none() {
+            xal_in_check_packed(tail(args), env, where_, op)
+        } else {
+            cons(
+                None,
+                concat("Type error: ", (if al_eq(tg, sym("intx")) { "exact integer " } else { "num value " }), format_sexp(head(args)), " passed to ", op.to_string(), " in ", where_, ": a packed vector element needs a proved 61-bit fixnum range")
+            )
+        }
+    }
+}
+
+/// Threads the audit across a list of expressions, stopping at the first rejection.
+pub fn xal_in_check_list(es: Val, env: Val, where_: Val) -> Val {
+    if (!pairp(es)) {
+        cons(true, None)
+    } else {
+        xal_let_ok((r(xal_in_check_expr(head(es), env, where_)))(), xal_in_check_list(tail(es), env, where_))
+    }
+}
+
+/// Checks one `let`/`let*` binding list and returns the extended environment.
+pub fn xal_in_check_binds(binds: Val, env: Val, cur: Val, seq_p: Val, where_: Val) -> Val {
+    if (!pairp(binds)) {
+        cons(true, cur)
+    } else {
+        let b = head(binds);
+        if (!(pairp(b) && (xal_proper_list_len(b) == 2))) {
+            xal_in_check_binds(tail(binds), env, cur, seq_p, where_)
+        } else {
+            let ev = (if al_truthy(&(seq_p)) { cur } else { env });
+            let lp = xal_let_lhs_parts(head(b));
+            xal_let_ok((r(xal_in_check_expr(head(tail(b)), ev, where_)))(
+                _n(
+                    if ((!lp.is_none()) && al_truthy(&(al_at(lp, 1)))) {
+                        xal_in_check_narrow(al_at(lp, 2), head(tail(b)), ev, where_, "binder")
+                    } else {
+                        cons(true, None)
+                    }
+                )
+            ), xal_in_check_binds(tail(binds), env, if lp.is_none() {
+                cur
+            } else {
+                xal_in_env_put(cur, al_at(lp, 0), (if al_truthy(&(al_at(lp, 1))) { al_at(lp, 2) } else { xal_in_ty_of(head(tail(b)), ev) }))
+            }, seq_p, where_))
+        }
+    }
+}
+
+/// Audits every arm of a `match`/`recv-match` with its pattern binders bound.
+pub fn xal_in_check_match(cls: Val, sty: Val, env: Val, where_: Val) -> Val {
+    if (!pairp(cls)) {
+        cons(true, None)
+    } else {
+        let cl = head(cls);
+        if (!(pairp(cl) && al_truthy(&(xal_proper_list_p(cl))))) {
+            xal_in_check_match(tail(cls), sty, env, where_)
+        } else {
+            let sr = xal_split_match_clause(cl);
+            if (al_at(sr, 0)).is_none() {
+                xal_in_check_match(tail(cls), sty, env, where_)
+            } else {
+                let env2 = xal_in_bind_pat(al_at(sr, 1), sty, env);
+                xal_let_ok((rg(
+                    if al_truthy(&(al_at(sr, 2))) {
+                        xal_in_check_expr(al_at(sr, 3), env2, where_)
+                    } else {
+                        cons(true, None)
+                    }
+                ))(rb(xal_in_check_list(al_at(sr, 4), env2, where_))), xal_in_check_match(tail(cls), sty, env, where_))
+            }
+        }
+    }
+}
+
+/// Audits `case` clause bodies only: a clause head holds literal keys, never an applied operator.
+pub fn xal_in_check_case(cls: Val, env: Val, where_: Val) -> Val {
+    if (!pairp(cls)) {
+        cons(true, None)
+    } else {
+        let cl = head(cls);
+        if (!(pairp(cl) && al_truthy(&(xal_proper_list_p(cl))))) {
+            xal_in_check_case(tail(cls), env, where_)
+        } else {
+            xal_let_ok((rb(xal_in_check_list(tail(cl), env, where_)))(), xal_in_check_case(tail(cls), env, where_))
+        }
+    }
+}
+
+/// Collects the binder names of a parameter list so they shadow any outer binding.
+pub fn xal_in_param_syms(ps: Val, acc: Val) -> Val {
+    if (!pairp(ps)) {
+        reverse(acc)
+    } else {
+        let nm = (if pairp(head(ps)) { head(head(ps)) } else { head(ps) });
+        xal_in_param_syms(tail(ps), (if (symbolp(nm) && (!nm.is_none()) && (!(al_eq(nm, true)))) { cons(nm, acc) } else { acc }))
+    }
+}
+
+/// Recognizes `(fixnump x)` on a tracked variable: the Wave-T11 test whose true branch proves the value
+/// is an exact integer inside the 61-bit fixnum range, so an `int` or `num` receiver narrows to `i64` there.
+pub fn xal_in_fixnump_test_p(e: Val, env: Val) -> bool {
+    if pairp(e) {
+        if al_truthy(&(xal_proper_list_p(e))) {
+            (
+                (xal_proper_list_len(e) == 2) &&
+                (
+                    al_eq(head(e), sym("fixnump")) &&
+                    (
+                        (!(al_at(env, 0)).contains_key(sym("fixnump"))) &&
+                        (symbolp(head(tail(e))) && ((!head(tail(e)).is_none()) && (!(al_eq(head(tail(e)), true)))))
+                    )
+                )
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Recursively audits one expression for every Wave-T11 fail-closed rule.
+pub fn xal_in_check_expr(e: Val, env: Val, where_: Val) -> Val {
+    if (!(pairp(e) && al_truthy(&(xal_proper_list_p(e))))) {
+        cons(true, None)
+    } else if (pairp(head(e)) && al_eq(head(head(e)), sym("lambda"))) {
+        xal_let_ok((ra(xal_in_check_list(tail(e), env, where_)))(), xal_in_check_list(tail(tail(head(e))), xal_in_lambda_env(head(tail(head(e))), tail(e), env), where_))
+    } else {
+        let hd = head(e);
+        let args = tail(e);
+        let n = xal_proper_list_len(tail(e));
+        if (al_eq(hd, sym("quote")) || al_eq(hd, sym("quasiquote"))) {
+            cons(true, None)
+        } else if ((al_eq(hd, sym("let")) || al_eq(hd, sym("let*")) || al_eq(hd, sym("par-let"))) &&
+            (n >= 1) &&
+            al_truthy(&(xal_proper_list_p(head(args))))) {
+            xal_let_ok((env2(xal_in_check_binds(head(args), env, env, (!(al_eq(hd, sym("let")))), where_)))(), xal_in_check_list(tail(args), env2, where_))
+        } else if (al_eq(hd, sym("lambda")) && (n >= 1) && al_truthy(&(xal_proper_list_p(head(args))))) {
+            xal_in_check_list(tail(args), xal_in_env_params(head(args), xal_in_env_clear(env, xal_in_param_syms(head(args), None))), where_)
+        } else if (al_eq(hd, sym("if")) && (n >= 2) && al_truthy(&(xal_in_fixnump_test_p(head(args), env)))) {
+            xal_let_ok((rc(xal_in_check_expr(head(args), env, where_)))(rt(xal_in_check_expr(nth(1, args), xal_in_env_put(env, head(tail(head(args))), sym("i64")), where_))), xal_in_check_list(tail(tail(args)), env, where_))
+        } else if ((al_eq(hd, sym("match")) || al_eq(hd, sym("recv-match"))) && (n >= 1)) {
+            xal_let_ok((rs(xal_in_check_expr(head(args), env, where_)))(
+                rn(
+                    if al_truthy(&(xal_in_pats_all_var_p(tail(args)))) {
+                        cons(true, None)
+                    } else {
+                        xal_in_check_no_num(head(args), env, where_, "match")
+                    }
+                )
+            ), xal_in_check_match(tail(args), xal_in_ty_of(head(args), env), env, where_))
+        } else if (al_eq(hd, sym("case")) && (n >= 1)) {
+            xal_let_ok((rs(xal_in_check_expr(head(args), env, where_)))(rn(xal_in_check_no_num(head(args), env, where_, "case"))), xal_in_check_case(tail(args), env, where_))
+        } else if ((al_eq(hd, sym("bind")) || al_eq(hd, sym("mv-let"))) &&
+            (n >= 2) &&
+            al_truthy(&(xal_proper_list_p(head(args))))) {
+            xal_let_ok((rp(xal_in_check_expr(nth(1, args), env, where_)))(), xal_in_check_list(tail(tail(args)), xal_in_bind_mv(head(args), nth(1, args), env), where_))
+        } else if (!(symbolp(hd) && (!hd.is_none()) && (!(al_eq(hd, true))))) {
+            xal_in_check_list(e, env, where_)
+        } else if (al_at(env, 0)).contains_key(hd) {
+            xal_in_check_list(args, env, where_)
+        } else {
+            xal_let_ok((ro(xal_in_check_op(hd, args, env, where_)))(
+                rp(
+                    if al_truthy(&(xal_in_packed_op_p(hd))) {
+                        xal_in_check_packed(tail(args), env, where_, hd)
+                    } else {
+                        cons(true, None)
+                    }
+                ),
+                rc(
+                    if (al_at(env, 4)).contains_key(hd) {
+                        xal_in_check_args(args, (al_at(env, 4)).get(hd), env, where_, hd.to_string())
+                    } else {
+                        cons(true, None)
+                    }
+                ),
+                rs(
+                    if (al_at(env, 3)).contains_key(hd) {
+                        xal_in_check_sop((al_at(env, 3)).get(hd), args, env, where_, hd)
+                    } else {
+                        cons(true, None)
+                    }
+                ),
+                rv(
+                    if (al_at(env, 2)).contains_key(hd) {
+                        xal_in_check_args(args, al_at((al_at(env, 2)).get(hd), 3), env, where_, hd.to_string())
+                    } else {
+                        cons(true, None)
+                    }
+                )
+            ), xal_in_check_list(args, env, where_))
+        }
+    }
+}
+
+/// Rejects dispatching on a `num` scrutinee: a literal key is compared with the runtime's `equal`, which
+/// parts company with the model on a float value.
+pub fn xal_in_check_no_num(e: Val, env: Val, where_: Val, what: Val) -> Val {
+    if (!(al_eq(xal_in_tag(e, env), sym("num")))) {
+        cons(true, None)
+    } else {
+        cons(
+            None,
+            concat("Type error: ", what, " dispatches on the num value ", format_sexp(e), " in ", where_, ": a num key comparison is unmodelled float equality")
+        )
+    }
+}
+
+/// True when every pattern of a `match` is a plain binder, which never compares the scrutinee.
+pub fn xal_in_pats_all_var_p(cls: Val) -> Val {
+    if (!pairp(cls)) {
+        true
+    } else if (!(pairp(head(cls)) && al_truthy(&(xal_proper_list_p(head(cls)))))) {
+        true
+    } else {
+        let sr = xal_split_match_clause(head(cls));
+        if al_truthy(&(if (al_at(sr, 0)).is_none() {
+                true
+            } else {
+                {
+                    let pat = al_at(sr, 1);
+                    (symbolp(pat) && (!pat.is_none()))
+                }
+            })) {
+            xal_in_pats_all_var_p(tail(cls))
+        } else {
+            None
+        }
+    }
+}
+
+/// Checks a struct constructor or `-with-` updater argument against the declared field type.
+pub fn xal_in_check_sop(rec: Val, args: Val, env: Val, where_: Val, op: Val) -> Val {
+    if al_eq(al_at(rec, 0), sym("make")) {
+        xal_in_check_args(args, al_at(rec, 3), env, where_, op.to_string())
+    } else if al_eq(al_at(rec, 0), sym("set")) {
+        if (pairp(args) && pairp(tail(args))) {
+            xal_in_check_narrow(al_at(rec, 3), nth(1, args), env, where_, concat("field of ", op.to_string()))
+        } else {
+            cons(true, None)
+        }
+    } else {
+        cons(true, None)
+    }
+}
+
+/// Indexes every pure function's declared return type and parameter types, so a callee result keeps its tag
+/// and an argument is checked against the parameter the runtime range-checks.
+pub fn xal_in_collect_sigs(defuns: Val, rets: Val, ptys: Val) -> Val {
+    if defuns.is_none() {
+        cons(rets, ptys)
+    } else {
+        xal_in_collect_sigs(tail(defuns), {
+            let rt = al_at(head(defuns), 4);
+            if rt.is_none() {
+                rets
+            } else {
+                map_put(rets, al_at(head(defuns), 0), rt)
+            }
+        }, map_put(ptys, al_at(head(defuns), 0), al_at(head(defuns), 3)))
+    }
+}
+
+/// Rebuilds `(name type)` pairs from a parsed defun's parallel parameter and parameter-type lists.
+pub fn xal_in_zip_params(names: Val, types: Val, acc: Val) -> Val {
+    if (!pairp(names)) {
+        reverse(acc)
+    } else {
+        xal_in_zip_params(tail(names), (if pairp(types) { tail(types) } else { None }), cons(vec![head(names), al_list_head_or(types, None)], acc))
+    }
+}
+
+/// Audits one function: its body, its contracts (where `result` carries the declared return type), its
+/// termination measures, and the narrowing its own return position performs.
+pub fn xal_in_check_defuns(defuns: Val, env: Val) -> Val {
+    if defuns.is_none() {
+        cons(true, None)
+    } else {
+        let d = head(defuns);
+        let nm = concat("function ", (al_at(d, 0)).to_string());
+        let ret = al_at(d, 4);
+        let env1 = xal_in_env_params(xal_in_zip_params(al_at(d, 1), al_at(d, 3), None), env);
+        let env2 = xal_in_env_put(env1, sym("result"), ret);
+        xal_let_ok((rb(xal_in_check_list(al_at(d, 2), env1, nm)))(
+            rr(
+                if ret.is_none() {
+                    cons(true, None)
+                } else {
+                    xal_in_check_narrow(ret, xal_in_body_expr(al_at(d, 2)), env1, nm, "return")
+                }
+            ),
+            rq(xal_in_check_list(al_at(d, 6), env2, nm)),
+            re(xal_in_check_list(al_at(d, 7), env2, nm)),
+            rd(xal_in_check_list(al_at(d, 8), env2, nm))
+        ), xal_in_check_defuns(tail(defuns), env))
+    }
+}
+
+/// The expression a function's body returns, the one its declared return type range-checks.
+pub fn xal_in_body_expr(body: Val) -> Val {
+    if (!pairp(body)) {
+        None
+    } else if (!pairp(tail(body))) {
+        head(body)
+    } else {
+        xal_in_body_expr(tail(body))
+    }
+}
+
+/// Audits both sides of every law under its quantified binders.
+pub fn xal_in_check_laws(laws: Val, env: Val) -> Val {
+    if laws.is_none() {
+        cons(true, None)
+    } else {
+        let f = head(laws);
+        let env2 = xal_in_env_params(nth(2, f), xal_in_env_clear(env, xal_in_param_syms(nth(2, f), None)));
+        xal_let_ok((r(xal_in_check_list(vec![nth(3, f), nth(4, f)], env2, concat("law ", head(tail(f)).to_string()))))(), xal_in_check_laws(tail(laws), env))
+    }
+}
+
+/// Entry point of the Wave-T11 exact-int / num audit over all parsed defuns, laws and top-level forms.
+pub fn xal_check_intnum_parsed(defuns: Val, laws: Val, top_other: Val, tenv: Val) -> Val {
+    let sigs = xal_in_collect_sigs(defuns, HashMap::new(), HashMap::new());
+    let env = vec![HashMap::new(), head(sigs), xal_tenv_vmap(tenv), xal_tenv_sop(tenv), tail(sigs)];
+    xal_let_ok((rd(xal_in_check_defuns(defuns, env)))(rl(xal_in_check_laws(laws, env))), xal_in_check_list(top_other, env, "top-level"))
+}
+
 /// Checks whether a byte is an ASCII letter or underscore allowed to start a module path segment.
 pub fn xal_mod_seg_start_p(c: Val) -> Val {
     (((c >= 65) && (c <= 90)) || (((c >= 97) && (c <= 122)) || (c == 95)))
@@ -18299,7 +19399,7 @@ pub fn xal_mod_seg_char_p(c: Val) -> Val {
 pub fn xal_mod_valid_seg_loop(s: Val, i: Val, n: Val) -> Val {
     if (i >= n) {
         true
-    } else if al_truthy(xal_mod_seg_char_p(al_at(s, i))) {
+    } else if al_truthy(&(xal_mod_seg_char_p(al_at(s, i)))) {
         xal_mod_valid_seg_loop(s, al_wrap((i + 1)), n)
     } else {
         None
@@ -18311,7 +19411,7 @@ pub fn xal_mod_valid_seg_p(s: Val) -> Val {
     if stringp(s) {
         if (s.len() >= 1) {
             if (s.len() <= 64) {
-                if al_truthy(xal_mod_seg_start_p(al_at(s, 0))) {
+                if al_truthy(&(xal_mod_seg_start_p(al_at(s, 0)))) {
                     xal_mod_valid_seg_loop(s, 1, s.len())
                 } else {
                     None
@@ -18340,12 +19440,12 @@ pub fn xal_mod_valid_name_loop(s: Val, i: Val, n: Val, seg_len: Val, seg_cnt: Va
                 xal_mod_valid_name_loop(s, al_wrap((i + 1)), n, 0, al_wrap((seg_cnt + 1)))
             }
         } else if (seg_len == 0) {
-            if al_truthy(xal_mod_seg_start_p(c)) {
+            if al_truthy(&(xal_mod_seg_start_p(c))) {
                 xal_mod_valid_name_loop(s, al_wrap((i + 1)), n, 1, seg_cnt)
             } else {
                 None
             }
-        } else if al_truthy(xal_mod_seg_char_p(c)) {
+        } else if al_truthy(&(xal_mod_seg_char_p(c))) {
             xal_mod_valid_name_loop(s, al_wrap((i + 1)), n, al_wrap((seg_len + 1)), seg_cnt)
         } else {
             None
@@ -18372,7 +19472,7 @@ pub fn xal_mod_has_forms_p(forms: Val) -> Val {
         None
     } else {
         let f = head(forms);
-        if (pairp(f) && symbolp(head(f)) && (!head(f).is_none()) && (!(al_truthy(xaln_tag_p(f, true))))) {
+        if (pairp(f) && symbolp(head(f)) && (!head(f).is_none()) && (!(al_truthy(&(xaln_tag_p(f, true)))))) {
             let hn = string_downcase(head(f).to_string());
             if ((hn == "module") || (hn == "import")) {
                 true
@@ -18414,7 +19514,7 @@ pub fn xal_mod_sym_list_to_str_map(xs: Val, m: Val) -> Val {
         m
     } else {
         let nm = (if pairp(head(xs)) { head(head(xs)) } else { head(xs) });
-        xal_mod_sym_list_to_str_map(tail(xs), if (symbolp(nm) && (!al_truthy(xal_rest_sym_p(nm)))) {
+        xal_mod_sym_list_to_str_map(tail(xs), if (symbolp(nm) && (!al_truthy(&(xal_rest_sym_p(nm))))) {
             map_put(m, string_downcase(nm.to_string()), true)
         } else {
             m
@@ -18494,7 +19594,7 @@ pub fn xal_mod_add_data_vars(tname: Val, vars: Val, defmap: Val, adtset: Val, mn
         let v = head(vars);
         let vsym = (if symbolp(v) { v } else { (if pairp(v) { head(v) } else { None }) });
         xal_let_ok((vn(xal_mod_check_no_slash_sym(vsym, concat("variant of ", tname))))(), {
-            let fspecs = (if symbolp(v) { None } else { (if al_truthy(xal_proper_list_p(tail(v))) { tail(v) } else { None }) });
+            let fspecs = (if symbolp(v) { None } else { (if al_truthy(&(xal_proper_list_p(tail(v)))) { tail(v) } else { None }) });
             let d1 = map_put(map_put(defmap, concat(vn, "-p"), true), vn, true);
             xal_let_ok((dr(xal_mod_add_data_var_defs(vn, fspecs, d1)))(), {
                 let a1 = map_put(adtset, vn, (if fspecs.is_none() { sym("nullary") } else { sym("ctor") }));
@@ -18513,6 +19613,36 @@ pub fn xal_mod_add_exports_loop(syms: Val, mname: Val, exps: Val) -> Val {
     }
 }
 
+/// Registers every trait method name of a module-scoped trait (bodyless specs and default `def` methods) in
+/// the module defmap, so calls to them qualify to `m/cmp` and `(export cmp)` can name them.
+pub fn xal_mod_scan_trait_methods(xs: Val, mname: Val, defmap: Val) -> Val {
+    if xs.is_none() {
+        cons(true, defmap)
+    } else if (!pairp(xs)) {
+        cons(None, concat("Trait error: malformed trait body in module ", mname))
+    } else if al_truthy(&(xal_mod_super_kw_p(head(xs)))) {
+        if (!pairp(tail(xs))) {
+            cons(None, concat("Trait error: :super needs a supertrait list in module ", mname))
+        } else {
+            xal_mod_scan_trait_methods(tail(tail(xs)), mname, defmap)
+        }
+    } else if (!(pairp(head(xs)) && al_truthy(&(xal_proper_list_p(head(xs)))) && pairp(tail(head(xs))))) {
+        cons(None, concat("Trait error: malformed method spec in module ", mname))
+    } else {
+        let m = head(xs);
+        let h = (if symbolp(head(m)) { string_downcase(head(m).to_string()) } else { "" });
+        let is_def = ((h == "def") || (h == "defun"));
+        let nm = (if al_truthy(&(is_def)) { head(tail(m)) } else { head(m) });
+        xal_let_ok((hr(
+            if al_truthy(&(is_def)) {
+                xal_parse_defun_header_checked(nm)
+            } else {
+                cons(true, vec![nm, None])
+            }
+        ))(nr(xal_mod_check_no_slash_sym((if al_truthy(&(is_def)) { al_at(hr, 0) } else { nm }), concat("trait method in module ", mname)))), xal_mod_scan_trait_methods(tail(xs), mname, map_put(defmap, nr, true)))
+    }
+}
+
 /// Returns (cons t (vec (reverse exps) defmap typmap adtset (reverse imps))) or (cons nil err)
 pub fn xal_mod_scan_body(body: Val, mname: Val, body_tmap: Val, exps: Val, defmap: Val, typmap: Val, adtset: Val, imps: Val) -> Val {
     if body.is_none() {
@@ -18524,7 +19654,7 @@ pub fn xal_mod_scan_body(body: Val, mname: Val, body_tmap: Val, exps: Val, defma
             if (hn == "module") {
                 cons(None, "Module error: nested modules are not allowed")
             } else if (hn == "import") {
-                let imps1 = if (al_truthy(xal_proper_list_p(f)) &&
+                let imps1 = if (al_truthy(&(xal_proper_list_p(f))) &&
                         pairp(tail(f)) &&
                         symbolp(head(tail(f))) &&
                         (!head(tail(f)).is_none()) &&
@@ -18535,37 +19665,50 @@ pub fn xal_mod_scan_body(body: Val, mname: Val, body_tmap: Val, exps: Val, defma
                 };
                 xal_mod_scan_body(tail(body), mname, body_tmap, exps, defmap, typmap, adtset, imps1)
             } else if (hn == "export") {
-                if (!al_truthy(xal_proper_list_p(f))) {
+                if (!al_truthy(&(xal_proper_list_p(f)))) {
                     cons(None, concat("Module error: invalid export form in module ", mname))
                 } else {
                     xal_let_ok((er(xal_mod_add_exports_loop(tail(f), mname, exps)))(), xal_mod_scan_body(tail(body), mname, body_tmap, er, defmap, typmap, adtset, imps))
                 }
             } else if ((hn == "def") || (hn == "def-") || (hn == "defun") || (hn == "defun-local")) {
-                if (!(al_truthy(xal_proper_list_p(f)) && (xal_proper_list_len(f) >= 2))) {
+                if (!(al_truthy(&(xal_proper_list_p(f))) && (xal_proper_list_len(f) >= 2))) {
                     cons(None, concat("Module error: malformed ", hn, " in module ", mname))
+                } else if al_truthy(&(xal_mod_constrained_def_p(f))) {
+                    xal_let_ok((nr(xal_mod_check_no_slash_sym(head(head(tail(f))), concat(hn, " in module ", mname))))(), xal_mod_scan_body(tail(body), mname, body_tmap, exps, map_put(defmap, nr, true), typmap, adtset, imps))
                 } else {
                     xal_let_ok(hr(xal_parse_defun_header_checked(head(tail(f))))(nr(xal_mod_check_no_slash_sym(al_at(hr, 0), concat(hn, " in module ", mname)))), xal_mod_scan_body(tail(body), mname, body_tmap, exps, map_put(defmap, nr, true), typmap, adtset, imps))
                 }
             } else if (hn == "defvar") {
-                if (!(al_truthy(xal_proper_list_p(f)) && (xal_proper_list_len(f) >= 2))) {
+                if (!(al_truthy(&(xal_proper_list_p(f))) && (xal_proper_list_len(f) >= 2))) {
                     cons(None, concat("Module error: malformed ", hn, " in module ", mname))
                 } else {
                     xal_let_ok((nr(xal_mod_check_no_slash_sym(head(tail(f)), concat(hn, " in module ", mname))))(), xal_mod_scan_body(tail(body), mname, body_tmap, exps, map_put(defmap, nr, true), typmap, adtset, imps))
                 }
             } else if (hn == "type") {
-                if (!(al_truthy(xal_proper_list_p(f)) && (xal_proper_list_len(f) == 3))) {
+                if (!(al_truthy(&(xal_proper_list_p(f))) && (xal_proper_list_len(f) == 3))) {
                     cons(None, concat("Type error: malformed type alias in module ", mname))
                 } else {
                     xal_let_ok(hr(xal_parse_type_alias_header_checked(head(tail(f))))(aname(xal_mod_check_no_slash_sym(al_at(hr, 0), concat("type alias in module ", mname)))), xal_mod_scan_body(tail(body), mname, body_tmap, exps, map_put(defmap, aname, true), map_put(typmap, aname, xal_tmap_entry_from_params(al_at(hr, 1))), adtset, imps))
                 }
             } else if ((hn == "law") || (hn == "bidi-law") || (hn == "verify-theorem")) {
-                if (al_truthy(xal_proper_list_p(f)) && (xal_proper_list_len(f) >= 5)) {
+                if (al_truthy(&(xal_proper_list_p(f))) && (xal_proper_list_len(f) >= 5)) {
                     xal_let_ok((nr(xal_mod_check_no_slash_sym(head(tail(f)), concat(hn, " in module ", mname))))(), xal_mod_scan_body(tail(body), mname, body_tmap, exps, defmap, typmap, adtset, imps))
                 } else {
                     xal_mod_scan_body(tail(body), mname, body_tmap, exps, defmap, typmap, adtset, imps)
                 }
+            } else if (hn == "trait") {
+                if (!(al_truthy(&(xal_proper_list_p(f))) &&
+                    (xal_proper_list_len(f) >= 3) &&
+                    pairp(head(tail(f))) &&
+                    al_truthy(&(xal_proper_list_p(head(tail(f))))))) {
+                    cons(None, concat("Trait error: malformed trait in module ", mname))
+                } else {
+                    xal_let_ok((tn(xal_mod_check_no_slash_sym(head(head(tail(f))), concat("trait in module ", mname))))(dr(xal_mod_scan_trait_methods(tail(tail(f)), mname, map_put(defmap, tn, true)))), xal_mod_scan_body(tail(body), mname, body_tmap, exps, dr, typmap, adtset, imps))
+                }
+            } else if (hn == "impl") {
+                xal_mod_scan_body(tail(body), mname, body_tmap, exps, defmap, typmap, adtset, imps)
             } else if ((hn == "struct") || (hn == "defstruct")) {
-                if (!(al_truthy(xal_proper_list_p(f)) && pairp(tail(f)))) {
+                if (!(al_truthy(&(xal_proper_list_p(f))) && pairp(tail(f)))) {
                     cons(None, concat("Module error: invalid struct in module ", mname))
                 } else {
                     let hdr = xal_parse_type_header(head(tail(f)));
@@ -18586,7 +19729,7 @@ pub fn xal_mod_scan_body(body: Val, mname: Val, body_tmap: Val, exps: Val, defma
                     }
                 }
             } else if (hn == "data") {
-                if (!(al_truthy(xal_proper_list_p(f)) && pairp(tail(f)))) {
+                if (!(al_truthy(&(xal_proper_list_p(f))) && pairp(tail(f)))) {
                     cons(None, concat("Module error: invalid data type in module ", mname))
                 } else {
                     let hdr = xal_parse_type_header(head(tail(f)));
@@ -18605,6 +19748,73 @@ pub fn xal_mod_scan_body(body: Val, mname: Val, body_tmap: Val, exps: Val, defma
         } else {
             xal_mod_scan_body(tail(body), mname, body_tmap, exps, defmap, typmap, adtset, imps)
         }
+    }
+}
+
+/// Collects each module-scoped trait's method names, so exporting the trait exports its methods too (a trait
+/// is useless to an importer without them, and the compiler exports them with it).
+pub fn xal_mod_trait_methods_map(body: Val, acc: Val) -> Val {
+    if (!pairp(body)) {
+        acc
+    } else {
+        let f = head(body);
+        if (pairp(f) &&
+            al_truthy(&(xal_proper_list_p(f))) &&
+            symbolp(head(f)) &&
+            (!head(f).is_none()) &&
+            (string_downcase(head(f).to_string()) == "trait") &&
+            pairp(tail(f)) &&
+            pairp(head(tail(f))) &&
+            symbolp(head(head(tail(f))))) {
+            xal_mod_trait_methods_map(tail(body), map_put(acc, string_downcase(head(head(tail(f))).to_string()), xal_mod_trait_method_names(tail(tail(f)), None)))
+        } else {
+            xal_mod_trait_methods_map(tail(body), acc)
+        }
+    }
+}
+
+/// Method names declared by one trait body, bodyless specs and default `def` methods alike.
+pub fn xal_mod_trait_method_names(xs: Val, acc: Val) -> Val {
+    if (!pairp(xs)) {
+        reverse(acc)
+    } else if al_truthy(&(xal_mod_super_kw_p(head(xs)))) {
+        if pairp(tail(xs)) {
+            xal_mod_trait_method_names(tail(tail(xs)), acc)
+        } else {
+            reverse(acc)
+        }
+    } else if (pairp(head(xs)) &&
+        al_truthy(&(xal_proper_list_p(head(xs)))) &&
+        pairp(tail(head(xs))) &&
+        symbolp(head(head(xs))) &&
+        (!head(head(xs)).is_none())) {
+        let m = head(xs);
+        let h = string_downcase(head(m).to_string());
+        let nm = if ((h == "def") || (h == "defun")) {
+            (if pairp(head(tail(m))) { head(head(tail(m))) } else { head(tail(m)) })
+        } else {
+            head(m)
+        };
+        xal_mod_trait_method_names(tail(xs), if (symbolp(nm) && (!nm.is_none())) {
+            cons(string_downcase(nm.to_string()), acc)
+        } else {
+            acc
+        })
+    } else {
+        xal_mod_trait_method_names(tail(xs), acc)
+    }
+}
+
+/// Adds the method names of every exported trait to a module's export map.
+pub fn xal_mod_add_trait_exports(keys: Val, tmeths: Val, exps: Val) -> Val {
+    if keys.is_none() {
+        exps
+    } else {
+        xal_mod_add_trait_exports(tail(keys), tmeths, if tmeths.contains_key(head(keys)) {
+            xal_mod_str_list_to_map(tmeths.get(head(keys)), exps)
+        } else {
+            exps
+        })
     }
 }
 
@@ -18631,7 +19841,7 @@ pub fn xal_mod_collect_loop(forms: Val, top_sym_tmap: Val, modmap: Val, mod_orde
         if (pairp(f) && symbolp(head(f)) && (!head(f).is_none())) {
             let hn = string_downcase(head(f).to_string());
             if (hn == "module") {
-                if ((!al_truthy(xal_proper_list_p(f))) ||
+                if ((!al_truthy(&(xal_proper_list_p(f)))) ||
                     (!pairp(tail(f))) ||
                     (!symbolp(head(tail(f)))) ||
                     head(tail(f)).is_none() ||
@@ -18639,7 +19849,7 @@ pub fn xal_mod_collect_loop(forms: Val, top_sym_tmap: Val, modmap: Val, mod_orde
                     cons(None, "Module error: expected (module name ...)")
                 } else {
                     let mname = string_downcase(head(tail(f)).to_string());
-                    if (!al_truthy(xal_mod_valid_name_p(mname))) {
+                    if (!al_truthy(&(xal_mod_valid_name_p(mname)))) {
                         cons(None, concat("Module error: invalid module name ", head(tail(f)).to_string()))
                     } else if modmap.contains_key(mname) {
                         cons(None, concat("Module error: duplicate module ", mname))
@@ -18652,7 +19862,9 @@ pub fn xal_mod_collect_loop(forms: Val, top_sym_tmap: Val, modmap: Val, mod_orde
                             let typmap = al_at(sc, 2);
                             let adtset = al_at(sc, 3);
                             let imps = al_at(sc, 4);
-                            xal_let_ok((vr(xal_mod_verify_exports(exps, defmap, mname, HashMap::new())))(), {
+                            xal_let_ok((vr0(xal_mod_verify_exports(exps, defmap, mname, HashMap::new())))(), {
+                                let tmeths = xal_mod_trait_methods_map(body, HashMap::new());
+                                let vr = xal_mod_add_trait_exports(map_keys(vr0), tmeths, vr0);
                                 let mrec = vec![vr, defmap, typmap, adtset, imps];
                                 xal_mod_collect_loop(tail(forms), top_sym_tmap, map_put(modmap, mname, mrec), cons(mname, mod_order), topdefs, toptypes, topadt)
                             })
@@ -18660,25 +19872,27 @@ pub fn xal_mod_collect_loop(forms: Val, top_sym_tmap: Val, modmap: Val, mod_orde
                     }
                 }
             } else if ((hn == "def") || (hn == "def-") || (hn == "defun") || (hn == "defun-local")) {
-                if (!(al_truthy(xal_proper_list_p(f)) && (xal_proper_list_len(f) >= 2))) {
+                if (!(al_truthy(&(xal_proper_list_p(f))) && (xal_proper_list_len(f) >= 2))) {
                     xal_mod_collect_loop(tail(forms), top_sym_tmap, modmap, mod_order, topdefs, toptypes, topadt)
+                } else if al_truthy(&(xal_mod_constrained_def_p(f))) {
+                    xal_let_ok((nr(xal_mod_check_no_slash_sym(head(head(tail(f))), hn)))(), xal_mod_collect_loop(tail(forms), top_sym_tmap, modmap, mod_order, map_put(topdefs, nr, true), toptypes, topadt))
                 } else {
                     xal_let_ok(hr(xal_parse_defun_header_checked(head(tail(f))))(nr(xal_mod_check_no_slash_sym(al_at(hr, 0), hn))), xal_mod_collect_loop(tail(forms), top_sym_tmap, modmap, mod_order, map_put(topdefs, nr, true), toptypes, topadt))
                 }
             } else if (hn == "defvar") {
-                if (!(al_truthy(xal_proper_list_p(f)) && (xal_proper_list_len(f) >= 2))) {
+                if (!(al_truthy(&(xal_proper_list_p(f))) && (xal_proper_list_len(f) >= 2))) {
                     xal_mod_collect_loop(tail(forms), top_sym_tmap, modmap, mod_order, topdefs, toptypes, topadt)
                 } else {
                     xal_let_ok((nr(xal_mod_check_no_slash_sym(head(tail(f)), hn)))(), xal_mod_collect_loop(tail(forms), top_sym_tmap, modmap, mod_order, map_put(topdefs, nr, true), toptypes, topadt))
                 }
             } else if (hn == "type") {
-                if (!(al_truthy(xal_proper_list_p(f)) && (xal_proper_list_len(f) == 3))) {
+                if (!(al_truthy(&(xal_proper_list_p(f))) && (xal_proper_list_len(f) == 3))) {
                     cons(None, "Type error: malformed type alias")
                 } else {
                     xal_let_ok(hr(xal_parse_type_alias_header_checked(head(tail(f))))(aname(xal_mod_check_no_slash_sym(al_at(hr, 0), "type alias"))), xal_mod_collect_loop(tail(forms), top_sym_tmap, modmap, mod_order, topdefs, map_put(toptypes, aname, xal_tmap_entry_from_params(al_at(hr, 1))), topadt))
                 }
             } else if ((hn == "struct") || (hn == "defstruct")) {
-                if (!(al_truthy(xal_proper_list_p(f)) && pairp(tail(f)))) {
+                if (!(al_truthy(&(xal_proper_list_p(f))) && pairp(tail(f)))) {
                     xal_mod_collect_loop(tail(forms), top_sym_tmap, modmap, mod_order, topdefs, toptypes, topadt)
                 } else {
                     let hdr = xal_parse_type_header(head(tail(f)));
@@ -18689,7 +19903,7 @@ pub fn xal_mod_collect_loop(forms: Val, top_sym_tmap: Val, modmap: Val, mod_orde
                     }
                 }
             } else if (hn == "data") {
-                if (!(al_truthy(xal_proper_list_p(f)) && pairp(tail(f)))) {
+                if (!(al_truthy(&(xal_proper_list_p(f))) && pairp(tail(f)))) {
                     xal_mod_collect_loop(tail(forms), top_sym_tmap, modmap, mod_order, topdefs, toptypes, topadt)
                 } else {
                     let hdr = xal_parse_type_header(head(tail(f)));
@@ -18810,16 +20024,16 @@ pub fn xal_mod_parse_imp_opts(opts: Val, tname: Val, expmap: Val, alias: Val, on
                     cons(None, concat("Module error: invalid :as option in import of ", tname))
                 } else {
                     let al = string_downcase(head(tail(opts)).to_string());
-                    if (!al_truthy(xal_mod_valid_seg_p(al))) {
+                    if (!al_truthy(&(xal_mod_valid_seg_p(al)))) {
                         cons(None, concat("Module error: invalid import alias ", head(tail(opts)).to_string()))
                     } else {
                         xal_mod_parse_imp_opts(tail(tail(opts)), tname, expmap, al, onlyset, hasonly)
                     }
                 }
             } else if (ks == ":only") {
-                if (al_truthy(hasonly) ||
+                if (al_truthy(&(hasonly)) ||
                     (!pairp(tail(opts))) ||
-                    (!al_truthy(xal_proper_list_p(head(tail(opts)))))) {
+                    (!al_truthy(&(xal_proper_list_p(head(tail(opts))))))) {
                     cons(None, concat("Module error: invalid :only option in import of ", tname))
                 } else {
                     xal_let_ok((xal_mod_parse_only_list(head(tail(opts)), tname, expmap, HashMap::new()))(), xal_mod_parse_imp_opts(tail(tail(opts)), tname, expmap, alias, or, true))
@@ -18859,7 +20073,7 @@ pub fn xal_mod_bind_unqual_keys(keys: Val, tname: Val, curmod: Val, localdefs: V
 
 /// Validates an `(import ...)` form (self-import, unknown module, alias clash) and updates unqualified/alias maps.
 pub fn xal_mod_process_import(impform: Val, curmod: Val, localdefs: Val, unqual: Val, aliases: Val, modmap: Val) -> Val {
-    if ((!al_truthy(xal_proper_list_p(impform))) ||
+    if ((!al_truthy(&(xal_proper_list_p(impform)))) ||
         (!pairp(tail(impform))) ||
         (!symbolp(head(tail(impform)))) ||
         head(tail(impform)).is_none() ||
@@ -18867,7 +20081,7 @@ pub fn xal_mod_process_import(impform: Val, curmod: Val, localdefs: Val, unqual:
         cons(None, "Module error: invalid import declaration")
     } else {
         let tname = string_downcase(head(tail(impform)).to_string());
-        if (!al_truthy(xal_mod_valid_name_p(tname))) {
+        if (!al_truthy(&(xal_mod_valid_name_p(tname)))) {
             cons(None, concat("Module error: invalid module name ", head(tail(impform)).to_string()))
         } else if ((!curmod.is_none()) && (tname == curmod)) {
             cons(None, concat("Module error: module cannot import itself: ", curmod))
@@ -18880,7 +20094,7 @@ pub fn xal_mod_process_import(impform: Val, curmod: Val, localdefs: Val, unqual:
                 let alias = al_at(op, 0);
                 let onlyset = al_at(op, 1);
                 let hasonly = al_at(op, 2);
-                let allowed = (if al_truthy(hasonly) { onlyset } else { expmap });
+                let allowed = (if al_truthy(&(hasonly)) { onlyset } else { expmap });
                 let qallowed = (if alias.is_none() { expmap } else { allowed });
                 let apfx = (if alias.is_none() { tname } else { alias });
                 let aprev = aliases.get(apfx);
@@ -18931,7 +20145,7 @@ pub fn xal_mod_is_adt_ctor_p(nm: Val, unqual: Val, env: Val) -> Val {
     let curmod = al_at(env, 0);
     let adtset = al_at(env, 3);
     let modmap = al_at(env, 6);
-    if ((!curmod.is_none()) && al_truthy(xal_mod_is_nullary_adt_p(nm, adtset))) {
+    if ((!curmod.is_none()) && al_truthy(&(xal_mod_is_nullary_adt_p(nm, adtset)))) {
         true
     } else if (unqual.is_none() || (!unqual.contains_key(nm))) {
         None
@@ -18997,12 +20211,12 @@ pub fn xal_mod_rw_sym(s: Val, lex: Val, istype: Val, env: Val) -> Val {
                         cons(true, string_to_symbol(concat(tm, "/", mem)))
                     }
                 }
-            } else if al_truthy(istype) {
+            } else if al_truthy(&(istype)) {
                 if ((!curmod.is_none()) && (!typmap.is_none()) && typmap.contains_key(nm)) {
                     cons(true, string_to_symbol(concat(curmod, "/", nm)))
                 } else if ((!unqual.is_none()) && unqual.contains_key(nm)) {
                     let uhit = unqual.get(nm);
-                    if al_truthy(xal_mod_is_exported_type_p(head(uhit), nm, modmap)) {
+                    if al_truthy(&(xal_mod_is_exported_type_p(head(uhit), nm, modmap))) {
                         cons(true, string_to_symbol(tail(uhit)))
                     } else {
                         cons(true, s)
@@ -19101,7 +20315,7 @@ pub fn xal_mod_type_arity_sym(t0: Val, env: Val) -> Val {
 pub fn xal_mod_type_expr_list_p(xs: Val, env: Val, allow_bang: Val) -> Val {
     if xs.is_none() {
         true
-    } else if (pairp(xs) && al_truthy(xal_mod_type_expr_p_with(head(xs), env, allow_bang, true))) {
+    } else if (pairp(xs) && al_truthy(&(xal_mod_type_expr_p_with(head(xs), env, allow_bang, true)))) {
         xal_mod_type_expr_list_p(tail(xs), env, allow_bang)
     } else {
         None
@@ -19116,7 +20330,7 @@ pub fn xal_mod_or_member_list_p(xs: Val, env: Val, has_non_nil: Val) -> Val {
         None
     } else if head(xs).is_none() {
         xal_mod_or_member_list_p(tail(xs), env, has_non_nil)
-    } else if al_truthy(xal_mod_type_expr_p_with(head(xs), env, None, true)) {
+    } else if al_truthy(&(xal_mod_type_expr_p_with(head(xs), env, None, true))) {
         xal_mod_or_member_list_p(tail(xs), env, true)
     } else {
         None
@@ -19131,12 +20345,12 @@ fn xal_mod_check_type_app_args_p(args: Val, kinds: Val, env: Val) -> Val {
     } else if (args.is_none() || kinds.is_none() || (!pairp(args)) || (!pairp(kinds))) {
         None
     } else if al_eq(head(kinds), sym("eff")) {
-        if al_truthy(xal_fn_eff_spec_shape_p(head(args))) {
+        if al_truthy(&(xal_fn_eff_spec_shape_p(head(args)))) {
             xal_mod_check_type_app_args_p(tail(args), tail(kinds), env)
         } else {
             None
         }
-    } else if al_truthy(xal_mod_type_expr_p_with(head(args), env, None, true)) {
+    } else if al_truthy(&(xal_mod_type_expr_p_with(head(args), env, None, true))) {
         xal_mod_check_type_app_args_p(tail(args), tail(kinds), env)
     } else {
         None
@@ -19150,29 +20364,29 @@ pub fn xal_mod_type_expr_p_with(expr: Val, env: Val, allow_bang: Val, in_arg: Va
     } else if symbolp(expr) {
         if (al_eq(expr, true) || al_eq(expr, sym("_"))) {
             in_arg.is_none()
-        } else if al_truthy(xal_sym_bang_p(expr)) {
-            (if al_truthy(allow_bang) { xal_known_type_sym_p(expr) } else { None })
+        } else if al_truthy(&(xal_sym_bang_p(expr))) {
+            (if al_truthy(&(allow_bang)) { xal_known_type_sym_p(expr) } else { None })
         } else {
             let ar = xal_mod_type_arity_sym(expr, env);
             al_or(xal_known_type_sym_p(expr), || xal_tmap_entry_is_zero_p(ar))
         }
     } else if (pairp(expr) &&
-        al_truthy(xal_proper_list_p(expr)) &&
+        al_truthy(&(xal_proper_list_p(expr))) &&
         symbolp(head(expr)) &&
         (!head(expr).is_none()) &&
-        (!(al_truthy(xaln_tag_p(expr, true))))) {
+        (!(al_truthy(&(xaln_tag_p(expr, true)))))) {
         let hd = head(expr);
         let args = tail(expr);
         let has_bang = xal_sym_bang_p(hd);
         let s = xal_unbang_type_str(hd);
         let n = xal_proper_list_len(args);
-        if al_truthy(has_bang) {
-            if al_truthy(allow_bang) {
-                (if (s == "vec") { (if (n == 1) { xal_mod_type_expr_p_with(head(args), env, None, true) } else { (if (n == 2) { if al_truthy(xal_mod_type_expr_p_with(head(args), env, None, true)) {
+        if al_truthy(&(has_bang)) {
+            if al_truthy(&(allow_bang)) {
+                (if (s == "vec") { (if (n == 1) { xal_mod_type_expr_p_with(head(args), env, None, true) } else { (if (n == 2) { if al_truthy(&(xal_mod_type_expr_p_with(head(args), env, None, true))) {
                     xal_vec_len_lit_p(head(tail(args)))
                 } else {
                     None
-                } } else { None }) }) } else { (if al_truthy(xal_packed_vec_base_p(s)) { (if (n == 1) { xal_vec_len_lit_p(head(args)) } else { None }) } else { (if (s == "map") { (if (n == 2) { xal_mod_type_expr_list_p(args, env, None) } else { None }) } else { None }) }) })
+                } } else { None }) }) } else { (if al_truthy(&(xal_packed_vec_base_p(s))) { (if (n == 1) { xal_vec_len_lit_p(head(args)) } else { None }) } else { (if (s == "map") { (if (n == 2) { xal_mod_type_expr_list_p(args, env, None) } else { None }) } else { None }) }) })
             } else {
                 None
             }
@@ -19180,7 +20394,7 @@ pub fn xal_mod_type_expr_p_with(expr: Val, env: Val, allow_bang: Val, in_arg: Va
             if (n == 1) {
                 xal_mod_type_expr_p_with(head(args), env, None, true)
             } else if (n == 2) {
-                if al_truthy(xal_mod_type_expr_p_with(head(args), env, None, true)) {
+                if al_truthy(&(xal_mod_type_expr_p_with(head(args), env, None, true))) {
                     xal_vec_len_lit_p(head(tail(args)))
                 } else {
                     None
@@ -19188,7 +20402,7 @@ pub fn xal_mod_type_expr_p_with(expr: Val, env: Val, allow_bang: Val, in_arg: Va
             } else {
                 None
             }
-        } else if al_truthy(xal_packed_vec_base_p(s)) {
+        } else if al_truthy(&(xal_packed_vec_base_p(s))) {
             (if (n == 1) { xal_vec_len_lit_p(head(args)) } else { None })
         } else if ((s == "list") || (s == "pvec") || (s == "?") || (s == "future") || (s == "pid")) {
             (if (n == 1) { xal_mod_type_expr_p_with(head(args), env, None, true) } else { None })
@@ -19209,7 +20423,7 @@ pub fn xal_mod_type_expr_p_with(expr: Val, env: Val, allow_bang: Val, in_arg: Va
                 if symbolp(head(args)) {
                     if (!head(args).is_none()) {
                         if (!(al_eq(head(args), true))) {
-                            if (!al_truthy(xal_known_type_sym_p(head(args)))) {
+                            if (!al_truthy(&(xal_known_type_sym_p(head(args))))) {
                                 xal_tmap_entry_is_zero_p(xal_mod_type_arity_sym(head(args), env))
                             } else {
                                 None
@@ -19228,9 +20442,9 @@ pub fn xal_mod_type_expr_p_with(expr: Val, env: Val, allow_bang: Val, in_arg: Va
             }
         } else if ((s == "fn") || (s == "function")) {
             if ((n == 2) || (n == 3)) {
-                if al_truthy(xal_proper_list_p(head(args))) {
-                    if al_truthy(xal_mod_type_expr_list_p(head(args), env, None)) {
-                        if al_truthy(xal_mod_type_expr_p_with(head(tail(args)), env, None, true)) {
+                if al_truthy(&(xal_proper_list_p(head(args)))) {
+                    if al_truthy(&(xal_mod_type_expr_list_p(head(args), env, None))) {
+                        if al_truthy(&(xal_mod_type_expr_p_with(head(tail(args)), env, None, true))) {
                             (if (n == 2) { true } else { xal_fn_eff_spec_shape_p(nth(2, args)) })
                         } else {
                             None
@@ -19294,7 +20508,7 @@ pub fn xal_mod_rw_type_eval(texpr: Val, tpset: Val, env: Val, kstk: Val) -> Val 
                 xal_mod_rw_type_cont(xal_mod_rw_sym(texpr, tpset, true, env), tpset, env, kstk)
             }
         }
-    } else if (pairp(texpr) && al_truthy(xal_proper_list_p(texpr))) {
+    } else if (pairp(texpr) && al_truthy(&(xal_proper_list_p(texpr)))) {
         xal_mod_rw_type_list(texpr, tpset, env, kstk)
     } else {
         xal_mod_rw_type_cont(cons(true, texpr), tpset, env, kstk)
@@ -19334,15 +20548,15 @@ pub fn xal_mod_pat_eval(pat: Val, headp: Val, env: Val, pvars: Val, kstk: Val) -
         let sn = string_downcase(pat.to_string());
         if (sn == "_") {
             xal_mod_pat_cont(cons(true, pat), pvars, env, kstk)
-        } else if al_truthy(headp) {
+        } else if al_truthy(&(headp)) {
             xal_mod_pat_cont(xal_mod_rw_sym(pat, None, None, env), pvars, env, kstk)
         } else if ((xal_last_slash_loop(sn, 0, -1) >= 0) ||
-            al_truthy(xal_mod_is_adt_ctor_p(sn, al_at(env, 4), env))) {
+            al_truthy(&(xal_mod_is_adt_ctor_p(sn, al_at(env, 4), env)))) {
             xal_mod_pat_cont(xal_mod_rw_sym(pat, None, None, env), pvars, env, kstk)
         } else {
             xal_mod_pat_cont(cons(true, pat), map_put(pvars, sn, true), env, kstk)
         }
-    } else if ((!pairp(pat)) || (!al_truthy(xal_proper_list_p(pat)))) {
+    } else if ((!pairp(pat)) || (!al_truthy(&(xal_proper_list_p(pat))))) {
         xal_mod_pat_cont(cons(true, pat), pvars, env, kstk)
     } else {
         let hd = head(pat);
@@ -19405,7 +20619,7 @@ pub fn xal_mod_rw_mv_binders(bnds: Val, tpset: Val, env: Val, acc: Val) -> Val {
     } else {
         let b = head(bnds);
         if (pairp(b) &&
-            al_truthy(xal_proper_list_p(b)) &&
+            al_truthy(&(xal_proper_list_p(b))) &&
             (xal_proper_list_len(b) == 2) &&
             symbolp(head(b))) {
             xal_let_ok((tr(xal_mod_rw_type(head(tail(b)), tpset, env)))(), xal_mod_rw_mv_binders(tail(bnds), tpset, env, cons(vec![head(b), tr], acc)))
@@ -19422,7 +20636,7 @@ pub fn xal_mod_rw_bnd_pair(b: Val, tpset: Val, env: Val) -> Val {
     } else {
         let lhs = head(b);
         if (pairp(lhs) &&
-            al_truthy(xal_proper_list_p(lhs)) &&
+            al_truthy(&(xal_proper_list_p(lhs))) &&
             pairp(tail(lhs)) &&
             tail(tail(lhs)).is_none()) {
             xal_let_ok((tr(xal_mod_rw_type(head(tail(lhs)), tpset, env)))(), cons(true, vec![head(lhs), tr]))
@@ -19463,9 +20677,9 @@ pub fn xal_mod_rw_params_loop(ps: Val, lex: Val, env: Val, acc: Val) -> Val {
         let p = head(ps);
         if symbolp(p) {
             xal_mod_rw_params_loop(tail(ps), lex, env, cons(p, acc))
-        } else if (pairp(p) && al_truthy(xal_proper_list_p(p)) && (xal_proper_list_len(p) == 2)) {
+        } else if (pairp(p) && al_truthy(&(xal_proper_list_p(p))) && (xal_proper_list_len(p) == 2)) {
             xal_let_ok((tr(xal_mod_rw_type(head(tail(p)), None, env)))(), xal_mod_rw_params_loop(tail(ps), lex, env, cons(vec![head(p), tr], acc)))
-        } else if (pairp(p) && al_truthy(xal_proper_list_p(p)) && (xal_proper_list_len(p) == 3)) {
+        } else if (pairp(p) && al_truthy(&(xal_proper_list_p(p))) && (xal_proper_list_len(p) == 3)) {
             xal_let_ok((tr(xal_mod_rw_type(head(tail(p)), None, env)))(pr(xal_mod_rw_expr_eval(nth(2, p), lex, env, None))), xal_mod_rw_params_loop(tail(ps), lex, env, cons(vec![head(p), tr, pr], acc)))
         } else {
             xal_mod_rw_params_loop(tail(ps), lex, env, cons(p, acc))
@@ -19475,7 +20689,7 @@ pub fn xal_mod_rw_params_loop(ps: Val, lex: Val, env: Val, acc: Val) -> Val {
 
 /// Extends lexical scope with parameter names before rewriting their type annotations and refinement clauses.
 pub fn xal_mod_rw_params(ps: Val, lex: Val, env: Val) -> Val {
-    let nlex = (if al_truthy(xal_proper_list_p(ps)) { xal_mod_sym_list_to_str_map(ps, (if lex.is_none() { HashMap::new() } else { lex })) } else { (if lex.is_none() { HashMap::new() } else { lex }) });
+    let nlex = (if al_truthy(&(xal_proper_list_p(ps))) { xal_mod_sym_list_to_str_map(ps, (if lex.is_none() { HashMap::new() } else { lex })) } else { (if lex.is_none() { HashMap::new() } else { lex }) });
     xal_mod_rw_params_loop(ps, nlex, env, None)
 }
 
@@ -19495,7 +20709,7 @@ pub fn xal_mod_rw_cond_step(cls: Val, ndone: Val, lex: Val, env: Val, kstk: Val)
         xal_mod_rw_expr_cont(cons(true, reverse(ndone)), lex, env, kstk)
     } else {
         let cl0 = head(cls);
-        if (pairp(cl0) && al_truthy(xal_proper_list_p(cl0))) {
+        if (pairp(cl0) && al_truthy(&(xal_proper_list_p(cl0)))) {
             xal_mod_rw_expr_list(cl0, lex, env, cons(vec![5, ndone, tail(cls), lex], kstk))
         } else {
             cons(None, "Module error: malformed cond clause")
@@ -19509,7 +20723,7 @@ pub fn xal_mod_rw_case_step(cls: Val, ndone: Val, lex: Val, env: Val, kstk: Val)
         xal_mod_rw_expr_cont(cons(true, reverse(ndone)), lex, env, kstk)
     } else {
         let cl0 = head(cls);
-        if (pairp(cl0) && al_truthy(xal_proper_list_p(cl0))) {
+        if (pairp(cl0) && al_truthy(&(xal_proper_list_p(cl0)))) {
             xal_mod_rw_expr_list(tail(cl0), lex, env, cons(vec![7, ndone, tail(cls), head(cl0), lex], kstk))
         } else {
             cons(None, "Module error: malformed case clause")
@@ -19534,7 +20748,7 @@ pub fn xal_mod_rw_match_step(cls: Val, ndone: Val, lex: Val, env: Val, kstk: Val
             xal_let_ok((pr(xal_mod_pat_eval(pat, None, env, (if lex.is_none() { HashMap::new() } else { lex }), None)))(), {
                 let npat = head(pr);
                 let clex = tail(pr);
-                if al_truthy(hasg) {
+                if al_truthy(&(hasg)) {
                     xal_mod_rw_expr_eval(guard, clex, env, cons(vec![9, ndone, tail(cls), npat, body, clex, lex], kstk))
                 } else {
                     xal_mod_rw_expr_list(body, clex, env, cons(vec![8, ndone, tail(cls), npat, None, None, lex], kstk))
@@ -19554,7 +20768,7 @@ pub fn xal_mod_rw_expr_eval(expr: Val, lex: Val, env: Val, kstk: Val) -> Val {
         } else {
             xal_mod_rw_expr_cont(cons(true, expr), lex, env, kstk)
         }
-    } else if (!al_truthy(xal_proper_list_p(expr))) {
+    } else if (!al_truthy(&(xal_proper_list_p(expr)))) {
         xal_mod_rw_expr_cont(cons(true, expr), lex, env, kstk)
     } else {
         let hd = head(expr);
@@ -19568,7 +20782,7 @@ pub fn xal_mod_rw_expr_eval(expr: Val, lex: Val, env: Val, kstk: Val) -> Val {
             } else if (hn == "module") {
                 cons(None, "Module error: module must be at top level")
             } else if ((hn == "let") || (hn == "par-let") || (hn == "let*")) {
-                if ((!pairp(args)) || (!al_truthy(xal_proper_list_p(head(args))))) {
+                if ((!pairp(args)) || (!al_truthy(&(xal_proper_list_p(head(args)))))) {
                     xal_mod_rw_expr_cont(cons(true, expr), lex, env, kstk)
                 } else {
                     let bnds = head(args);
@@ -19577,7 +20791,7 @@ pub fn xal_mod_rw_expr_eval(expr: Val, lex: Val, env: Val, kstk: Val) -> Val {
                         xal_mod_rw_expr_list(body, lex, env, cons(vec![1, vec![hd, None]], kstk))
                     } else {
                         let b0 = head(bnds);
-                        if (!(pairp(b0) && al_truthy(xal_proper_list_p(b0)) && (xal_proper_list_len(b0) == 2))) {
+                        if (!(pairp(b0) && al_truthy(&(xal_proper_list_p(b0))) && (xal_proper_list_len(b0) == 2))) {
                             xal_mod_rw_expr_cont(cons(true, expr), lex, env, kstk)
                         } else {
                             xal_let_ok((lr(xal_mod_rw_bnd_pair(b0, None, env)))(), xal_mod_rw_expr_eval(head(tail(b0)), lex, env, cons(vec![2, hd, None, tail(bnds), body, lr, lex, (hn == "let*"), lex], kstk)))
@@ -19585,7 +20799,7 @@ pub fn xal_mod_rw_expr_eval(expr: Val, lex: Val, env: Val, kstk: Val) -> Val {
                     }
                 }
             } else if ((hn == "mv-let") || (hn == "bind")) {
-                if ((!pairp(args)) || (!pairp(tail(args))) || (!al_truthy(xal_proper_list_p(head(args))))) {
+                if ((!pairp(args)) || (!pairp(tail(args))) || (!al_truthy(&(xal_proper_list_p(head(args)))))) {
                     xal_mod_rw_expr_cont(cons(true, expr), lex, env, kstk)
                 } else {
                     xal_let_ok((nbnds(xal_mod_rw_mv_binders(head(args), None, env, None)))(), {
@@ -19602,7 +20816,7 @@ pub fn xal_mod_rw_expr_eval(expr: Val, lex: Val, env: Val, kstk: Val) -> Val {
                         let nlex = tail(pr);
                         let rest = tail(args);
                         if (pairp(rest) &&
-                            al_truthy(xal_arrow_sym_p(head(rest))) &&
+                            al_truthy(&(xal_arrow_sym_p(head(rest)))) &&
                             pairp(tail(rest)) &&
                             pairp(tail(tail(rest)))) {
                             xal_let_ok((rt(xal_mod_rw_type(head(tail(rest)), None, env)))(), xal_mod_rw_expr_list(tail(tail(rest)), nlex, env, cons(vec![1, vec![hd, nparams, head(rest), rt]], kstk)))
@@ -19682,14 +20896,14 @@ pub fn xal_mod_rw_expr_cont(res: Val, lex: Val, env: Val, kstk: Val) -> Val {
                 let isstar = al_at(fr, 7);
                 let baselex = al_at(fr, 8);
                 let vn = xal_mod_bnd_var_name(al_at(fr, 5));
-                let nextlex = if (al_truthy(isstar) && (!vn.is_none())) {
+                let nextlex = if (al_truthy(&(isstar)) && (!vn.is_none())) {
                     map_put((if curlex.is_none() { HashMap::new() } else { curlex }), vn, true)
                 } else {
                     curlex
                 };
                 if btodo.is_none() {
                     let rbnds = reverse(ndone);
-                    let flex = if al_truthy(isstar) {
+                    let flex = if al_truthy(&(isstar)) {
                         nextlex
                     } else {
                         xal_mod_add_bnds_lex(rbnds, (if baselex.is_none() { HashMap::new() } else { baselex }))
@@ -19697,7 +20911,7 @@ pub fn xal_mod_rw_expr_cont(res: Val, lex: Val, env: Val, kstk: Val) -> Val {
                     xal_mod_rw_expr_list(body, flex, env, cons(vec![1, vec![hd, rbnds]], rem))
                 } else {
                     let bn = head(btodo);
-                    if (!(pairp(bn) && al_truthy(xal_proper_list_p(bn)) && (xal_proper_list_len(bn) == 2))) {
+                    if (!(pairp(bn) && al_truthy(&(xal_proper_list_p(bn))) && (xal_proper_list_len(bn) == 2))) {
                         cons(None, "Module error: malformed let/let* binding")
                     } else {
                         xal_let_ok((lr(xal_mod_rw_bnd_pair(bn, None, env)))(), xal_mod_rw_expr_eval(head(tail(bn)), nextlex, env, cons(vec![2, hd, ndone, tail(btodo), body, lr, nextlex, isstar, baselex], rem)))
@@ -19724,7 +20938,7 @@ pub fn xal_mod_rw_expr_cont(res: Val, lex: Val, env: Val, kstk: Val) -> Val {
                 let npat = al_at(fr, 3);
                 let hasg = al_at(fr, 4);
                 let gval = al_at(fr, 5);
-                let ncl = if al_truthy(hasg) {
+                let ncl = if al_truthy(&(hasg)) {
                     cons(npat, cons(sym(":when"), cons(gval, val)))
                 } else {
                     cons(npat, val)
@@ -19762,14 +20976,14 @@ pub fn xal_mod_ret_is_refinement_p(rawret: Val, env: Val) -> Val {
     let tpset = al_at(env, 7);
     let res_is_tp = ((!tpset.is_none()) && tpset.contains_key("result"));
     if (al_eq(p0, sym("result")) &&
-        (!al_truthy(res_is_tp)) &&
-        (!(al_truthy(xal_mod_type_expr_p_with(p0, env, None, true))))) {
+        (!al_truthy(&(res_is_tp))) &&
+        (!(al_truthy(&(xal_mod_type_expr_p_with(p0, env, None, true)))))) {
         true
     } else if (!pairp(p0)) {
         None
     } else if symbolp(t0) {
         let ts = string_downcase(t0.to_string());
-        let mres = (if (!al_truthy(res_is_tp)) { xal_ret_mentions_result_p(p0) } else { None });
+        let mres = (if (!al_truthy(&(res_is_tp))) { xal_ret_mentions_result_p(p0) } else { None });
         if ((ts == "values") ||
             (ts == "fn") ||
             (ts == "function") ||
@@ -19787,28 +21001,28 @@ pub fn xal_mod_ret_is_refinement_p(rawret: Val, env: Val) -> Val {
             (ts == "pair") ||
             (ts == "future") ||
             (ts == "pid")) {
-            if ((!al_truthy(mres)) &&
+            if ((!al_truthy(&(mres))) &&
                 symbolp(head(p0)) &&
                 (string_downcase(head(p0).to_string()) == "or") &&
-                al_truthy(xal_mod_type_expr_p_with(p0, env, None, true))) {
+                al_truthy(&(xal_mod_type_expr_p_with(p0, env, None, true)))) {
                 None
             } else {
-                (if al_truthy(mres) { mres } else { xal_ret_pred_head_p(p0) })
+                (if al_truthy(&(mres)) { mres } else { xal_ret_pred_head_p(p0) })
             }
         } else {
             let ent = xal_mod_type_arity_sym(t0, env);
             let ar = xal_tmap_entry_arity(ent);
             if (ar > 0) {
                 if ((ar == 1) &&
-                    (!al_truthy(mres)) &&
+                    (!al_truthy(&(mres))) &&
                     pairp(ent) &&
-                    al_truthy(if al_eq(head(ent), sym("eff")) {
+                    al_truthy(&(if al_eq(head(ent), sym("eff")) {
                         xal_fn_eff_spec_shape_p(p0)
                     } else {
                         xal_mod_type_expr_p_with(p0, env, None, true)
-                    })) {
+                    }))) {
                     None
-                } else if al_truthy(mres) {
+                } else if al_truthy(&(mres)) {
                     true
                 } else {
                     None
@@ -19825,9 +21039,9 @@ pub fn xal_mod_ret_is_refinement_p(rawret: Val, env: Val) -> Val {
 /// Rewrites a function's return type and optional `(ty pred)` refinement predicate (with `result` in lexical scope).
 pub fn xal_mod_rw_ret_sig(rawret: Val, lex: Val, env: Val) -> Val {
     if (pairp(rawret) &&
-        al_truthy(xal_proper_list_p(rawret)) &&
+        al_truthy(&(xal_proper_list_p(rawret))) &&
         (xal_proper_list_len(rawret) == 2) &&
-        al_truthy(xal_mod_ret_is_refinement_p(rawret, env))) {
+        al_truthy(&(xal_mod_ret_is_refinement_p(rawret, env)))) {
         let t0 = head(rawret);
         let p0 = head(tail(rawret));
         xal_let_ok((tr(xal_mod_rw_type(t0, None, env)))(), {
@@ -19842,7 +21056,7 @@ pub fn xal_mod_rw_ret_sig(rawret: Val, lex: Val, env: Val) -> Val {
 /// Splits the tail of a `def`/`defun` after parameters into optional `-> ret`, optional `!cap`, and body forms.
 pub fn xal_mod_split_defun_sig(rest: Val) -> Val {
     let hasret = if pairp(rest) {
-        if al_truthy(xal_arrow_sym_p(head(rest))) {
+        if al_truthy(&(xal_arrow_sym_p(head(rest)))) {
             (pairp(tail(rest)) && pairp(tail(tail(rest))))
         } else {
             None
@@ -19850,15 +21064,15 @@ pub fn xal_mod_split_defun_sig(rest: Val) -> Val {
     } else {
         None
     };
-    let rawret = (if al_truthy(hasret) { head(tail(rest)) } else { None });
-    let afterret = (if al_truthy(hasret) { tail(tail(rest)) } else { rest });
+    let rawret = (if al_truthy(&(hasret)) { head(tail(rest)) } else { None });
+    let afterret = (if al_truthy(&(hasret)) { tail(tail(rest)) } else { rest });
     let hascap = if pairp(afterret) {
         (if pairp(tail(afterret)) { xal_cap_form_p(head(afterret)) } else { None })
     } else {
         None
     };
-    let rawcap = (if al_truthy(hascap) { head(afterret) } else { None });
-    let bforms = (if al_truthy(hascap) { tail(afterret) } else { afterret });
+    let rawcap = (if al_truthy(&(hascap)) { head(afterret) } else { None });
+    let bforms = (if al_truthy(&(hascap)) { tail(afterret) } else { afterret });
     vec![hasret, rawret, hascap, rawcap, bforms]
 }
 
@@ -19934,7 +21148,7 @@ pub fn xal_mod_rw_top_hdr(hdr: Val, curmod: Val) -> Val {
 
 /// Qualifies a module `def`/`defun` name (preserving explicit type parameters) and rewrites its parameters, return signature, contracts, and body.
 pub fn xal_mod_rw_def_form(f: Val, env: Val) -> Val {
-    if ((!al_truthy(xal_proper_list_p(f))) || (xal_proper_list_len(f) < 4)) {
+    if ((!al_truthy(&(xal_proper_list_p(f)))) || (xal_proper_list_len(f) < 4)) {
         cons(true, f)
     } else {
         xal_let_ok(hr(xal_parse_defun_header_checked(head(tail(f))))(), {
@@ -19969,7 +21183,7 @@ pub fn xal_mod_rw_def_form(f: Val, env: Val) -> Val {
                 let sig = xal_mod_split_defun_sig(tail(tail(tail(f))));
                 let hasret = al_at(sig, 0);
                 xal_let_ok((rr(
-                    if al_truthy(hasret) {
+                    if al_truthy(&(hasret)) {
                         xal_mod_rw_ret_sig(al_at(sig, 1), lex0, env2)
                     } else {
                         cons(true, None)
@@ -19978,8 +21192,8 @@ pub fn xal_mod_rw_def_form(f: Val, env: Val) -> Val {
                     let hascap = al_at(sig, 2);
                     let rawcap = al_at(sig, 3);
                     xal_let_ok((br(xal_mod_rw_contracts_body(al_at(sig, 4), lex0, env2, None)))(), {
-                        let withcap = (if al_truthy(hascap) { cons(rawcap, br) } else { br });
-                        let nrest = (if al_truthy(hasret) { cons(sym("->"), cons(rr, withcap)) } else { withcap });
+                        let withcap = (if al_truthy(&(hascap)) { cons(rawcap, br) } else { br });
+                        let nrest = (if al_truthy(&(hasret)) { cons(sym("->"), cons(rr, withcap)) } else { withcap });
                         cons(true, cons(head(f), cons(nhdr, cons(nparams, nrest))))
                     })
                 })
@@ -19990,7 +21204,7 @@ pub fn xal_mod_rw_def_form(f: Val, env: Val) -> Val {
 
 /// Qualifies a module `law`/`bidi-law`/`verify-theorem` name and rewrites its LHS/RHS under its quantified vars.
 pub fn xal_mod_rw_law_form(f: Val, env: Val) -> Val {
-    if (!al_truthy(xal_law_form_valid_p(f))) {
+    if (!al_truthy(&(xal_law_form_valid_p(f)))) {
         xal_malformed_law(f)
     } else {
         let curmod = al_at(env, 0);
@@ -20003,6 +21217,340 @@ pub fn xal_mod_rw_law_form(f: Val, env: Val) -> Val {
         let vars = nth(2, f);
         let lex = xal_mod_sym_list_to_str_map(vars, HashMap::new());
         xal_let_ok((lr(xal_mod_rw_expr(nth(3, f), lex, env)))(rr(xal_mod_rw_expr(nth(4, f), lex, env))), cons(true, vec![head(f), nlnm, vars, lr, rr]))
+    }
+}
+
+/// Qualifies a module-scoped trait or trait-method name with `curmod/`, leaving a top-level name untouched.
+pub fn xal_mod_qual_name(nm: Val, curmod: Val) -> Val {
+    if curmod.is_none() {
+        nm
+    } else {
+        string_to_symbol(concat(curmod, "/", string_downcase(nm.to_string())))
+    }
+}
+
+/// Builds the module rewriting env with one trait or impl type-variable set in scope.
+pub fn xal_mod_env_with_tpset(env: Val, tpset: Val) -> Val {
+    vec![
+        al_at(env, 0),
+        al_at(env, 1),
+        al_at(env, 2),
+        al_at(env, 3),
+        al_at(env, 4),
+        al_at(env, 5),
+        al_at(env, 6),
+        tpset,
+        al_at(env, 8)
+    ]
+}
+
+/// Recognizes the `:super` trait-header keyword in any ASCII case.
+pub fn xal_mod_super_kw_p(x: Val) -> Val {
+    (symbolp(x) && ((!x.is_none()) && (string_downcase(x.to_string()) == ":super")))
+}
+
+/// Resolves one supertrait reference `(Eq a)` or `Eq` to its qualified trait name under import visibility.
+pub fn xal_mod_rw_super_one(s: Val, env: Val) -> Val {
+    if (pairp(s) && al_truthy(&(xal_proper_list_p(s))) && symbolp(head(s)) && (!head(s).is_none())) {
+        xal_let_ok((tr(xal_mod_rw_sym(head(s), None, None, env)))(), cons(true, cons(tr, tail(s))))
+    } else if (symbolp(s) && (!s.is_none())) {
+        xal_mod_rw_sym(s, None, None, env)
+    } else {
+        cons(None, "Trait error: malformed supertrait reference")
+    }
+}
+
+/// Resolves every supertrait of a `:super ((Eq a) (Show a))` list.
+pub fn xal_mod_rw_super_many(ss: Val, env: Val, acc: Val) -> Val {
+    if ss.is_none() {
+        cons(true, reverse(acc))
+    } else {
+        xal_let_ok((sr(xal_mod_rw_super_one(head(ss), env)))(), xal_mod_rw_super_many(tail(ss), env, cons(sr, acc)))
+    }
+}
+
+/// Resolves a `:super` argument, accepting one supertrait application or a list of them.
+pub fn xal_mod_rw_super_list(ss: Val, env: Val) -> Val {
+    if (pairp(ss) && al_truthy(&(xal_proper_list_p(ss))) && symbolp(head(ss)) && (!head(ss).is_none())) {
+        xal_mod_rw_super_one(ss, env)
+    } else if (pairp(ss) && al_truthy(&(xal_proper_list_p(ss)))) {
+        xal_mod_rw_super_many(ss, env, None)
+    } else {
+        cons(None, "Trait error: malformed :super supertrait list")
+    }
+}
+
+/// Rejects a trait or trait-method name that another name already owns in this scope: the flattener rewrites
+/// call sites by name, so a trait method shadowed by an unqualified import would be silently uncallable.
+pub fn xal_mod_check_trait_name(nm: Val, curmod: Val, env: Val, what: Val) -> Val {
+    let want = xal_mod_qual_name(nm, curmod);
+    xal_let_ok((got(xal_mod_rw_sym(nm, None, None, env)))(), if al_eq(got, want) {
+        cons(true, want)
+    } else {
+        cons(
+            None,
+            concat("Trait error: ", what, " ", string_downcase(nm.to_string()), " collides with the imported name ", string_downcase(got.to_string()))
+        )
+    })
+}
+
+/// Rewrites one bodyless trait method spec, qualifying its name and rewriting its types and contracts.
+pub fn xal_mod_rw_trait_spec(m: Val, curmod: Val, env2: Val) -> Val {
+    if (!(pairp(m) &&
+        al_truthy(&(xal_proper_list_p(m))) &&
+        (xal_proper_list_len(m) >= 4) &&
+        symbolp(head(m)) &&
+        (!head(m).is_none()) &&
+        al_eq(nth(2, m), sym("->")))) {
+        cons(None, "Trait error: malformed method spec in a module trait")
+    } else {
+        xal_let_ok((_n(xal_mod_check_no_slash_sym(head(m), "trait method")))(
+            nnm(xal_mod_check_trait_name(head(m), curmod, env2, "trait method")),
+            pr(xal_mod_rw_params(head(tail(m)), None, env2))
+        ), {
+            let lex0 = tail(pr);
+            xal_let_ok((rr(xal_mod_rw_ret_sig(nth(3, m), lex0, env2)))(cr(xal_mod_rw_contracts_body(tail(tail(tail(tail(m)))), lex0, env2, None))), cons(true, cons(nnm, cons(head(pr), cons(sym("->"), cons(rr, cr))))))
+        })
+    }
+}
+
+/// Rewrites a trait body: `:super` options, bodyless method specs and full default-method `def` forms.
+pub fn xal_mod_rw_trait_body(xs: Val, curmod: Val, env2: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        cons(true, reverse(acc))
+    } else if (!pairp(xs)) {
+        cons(None, "Trait error: malformed trait body")
+    } else if al_truthy(&(xal_mod_super_kw_p(head(xs)))) {
+        if (!pairp(tail(xs))) {
+            cons(None, "Trait error: :super needs a supertrait list")
+        } else {
+            xal_let_ok((sr(xal_mod_rw_super_list(head(tail(xs)), env2)))(), xal_mod_rw_trait_body(tail(tail(xs)), curmod, env2, cons(sr, cons(head(xs), acc))))
+        }
+    } else if (pairp(head(xs)) &&
+        al_truthy(&(xal_proper_list_p(head(xs)))) &&
+        symbolp(head(head(xs))) &&
+        (!head(head(xs)).is_none()) &&
+        al_truthy(&({
+            let h = string_downcase(head(head(xs)).to_string());
+            ((h == "def") || (h == "defun"))
+        }))) {
+        xal_let_ok(hr(xal_parse_defun_header_checked(head(tail(head(xs)))))(
+            _c(xal_mod_check_trait_name(al_at(hr, 0), curmod, env2, "trait default method")),
+            dr(xal_mod_rw_def_form(head(xs), env2))
+        ), xal_mod_rw_trait_body(tail(xs), curmod, env2, cons(dr, acc)))
+    } else {
+        xal_let_ok((mr(xal_mod_rw_trait_spec(head(xs), curmod, env2)))(), xal_mod_rw_trait_body(tail(xs), curmod, env2, cons(mr, acc)))
+    }
+}
+
+/// Flattens one `(trait (Ord a) ...)` declaration, qualifying the trait and all of its method names.
+pub fn xal_mod_rw_trait_form(f: Val, env: Val) -> Val {
+    let curmod = al_at(env, 0);
+    let hdr = (if (al_truthy(&(xal_proper_list_p(f))) && pairp(tail(f))) { head(tail(f)) } else { None });
+    if (!(pairp(hdr) &&
+        al_truthy(&(xal_proper_list_p(hdr))) &&
+        (xal_proper_list_len(hdr) == 2) &&
+        symbolp(head(hdr)) &&
+        (!head(hdr).is_none()) &&
+        (!(al_eq(head(hdr), true))))) {
+        cons(None, "Trait error: malformed trait header, expected (TraitName tyvar)")
+    } else {
+        xal_let_ok((_n(xal_mod_check_no_slash_sym(head(hdr), "trait name")))(ntn(xal_mod_check_trait_name(head(hdr), curmod, env, "trait"))), {
+            let tv = head(tail(hdr));
+            let tpset = xal_mod_str_list_to_map(vec![tv], HashMap::new());
+            let env2 = xal_mod_env_with_tpset(env, tpset);
+            let nhdr = vec![ntn, tv];
+            xal_let_ok((mr(xal_mod_rw_trait_body(tail(tail(f)), curmod, env2, None)))(), cons(true, cons(head(f), cons(nhdr, mr))))
+        })
+    }
+}
+
+/// Rewrites one impl member `def`, renaming it to the trait method it implements (resolved through imports).
+pub fn xal_mod_rw_impl_member(f: Val, env: Val, tpfx: Val) -> Val {
+    if (!(pairp(f) &&
+        al_truthy(&(xal_proper_list_p(f))) &&
+        (xal_proper_list_len(f) >= 4) &&
+        symbolp(head(f)) &&
+        (!head(f).is_none()))) {
+        cons(None, "Trait error: an impl member must be a (def name params -> type body) form")
+    } else {
+        let hn = string_downcase(head(f).to_string());
+        if (!((hn == "def") || (hn == "defun"))) {
+            cons(None, concat("Trait error: unsupported form (", hn, ") inside an impl block"))
+        } else {
+            xal_let_ok(hr(xal_parse_defun_header_checked(head(tail(f))))(
+                mn(xal_mod_check_no_slash_sym(al_at(hr, 0), "impl member")),
+                dr(xal_mod_rw_def_form(f, env))
+            ), cons(true, cons(head(dr), cons(xal_sym_perm(concat(tpfx, mn)), tail(tail(dr))))))
+        }
+    }
+}
+
+/// Rewrites every member of an impl block in source order under the trait's own module prefix.
+pub fn xal_mod_rw_impl_members(ms: Val, env: Val, tpfx: Val, acc: Val) -> Val {
+    if ms.is_none() {
+        cons(true, reverse(acc))
+    } else {
+        xal_let_ok((mr(xal_mod_rw_impl_member(head(ms), env, tpfx)))(), xal_mod_rw_impl_members(tail(ms), env, tpfx, cons(mr, acc)))
+    }
+}
+
+/// Module prefix (`m/` or the empty string) of a resolved trait symbol, the prefix its methods carry.
+pub fn xal_mod_trait_prefix(tr: Val) -> Val {
+    head(xal_mod_split_prefix(tr))
+}
+
+/// Rewrites an `(Ord T)` impl head: the trait name through import visibility, the type as a type expression.
+pub fn xal_mod_rw_impl_head(hdr: Val, env: Val, tpset: Val) -> Val {
+    if (!(pairp(hdr) &&
+        al_truthy(&(xal_proper_list_p(hdr))) &&
+        (xal_proper_list_len(hdr) == 2) &&
+        symbolp(head(hdr)) &&
+        (!head(hdr).is_none()) &&
+        (!(al_eq(head(hdr), true))))) {
+        cons(None, "Trait error: malformed impl header, expected (TraitName ConcreteType)")
+    } else {
+        xal_let_ok((tr(xal_mod_rw_sym(head(hdr), None, None, env)))(ty(xal_mod_rw_type(head(tail(hdr)), tpset, env))), cons(true, vec![tr, ty]))
+    }
+}
+
+/// Collects the type variables of a parameterized impl's `((a Ord) (b Ord))` constraint list.
+pub fn xal_mod_impl_cstr_tvs(cs: Val, acc: Val) -> Val {
+    if (!pairp(cs)) {
+        acc
+    } else {
+        xal_mod_impl_cstr_tvs(tail(cs), if (pairp(head(cs)) && symbolp(head(head(cs)))) {
+            map_put(acc, string_downcase(head(head(cs)).to_string()), true)
+        } else {
+            acc
+        })
+    }
+}
+
+/// Resolves the trait names inside a parameterized impl's constraint list `((a Ord) (b Ord))`.
+pub fn xal_mod_rw_impl_cstrs(cs: Val, env: Val, acc: Val) -> Val {
+    if cs.is_none() {
+        cons(true, reverse(acc))
+    } else if (!(pairp(head(cs)) &&
+        al_truthy(&(xal_proper_list_p(head(cs)))) &&
+        (xal_proper_list_len(head(cs)) >= 2))) {
+        cons(None, "Trait error: malformed impl constraint, expected (tyvar Trait ...)")
+    } else {
+        xal_let_ok((br(xal_mod_rw_super_many(tail(head(cs)), env, None)))(), xal_mod_rw_impl_cstrs(tail(cs), env, cons(cons(head(head(cs)), br), acc)))
+    }
+}
+
+/// Flattens one `(impl ...)` block, plain or parameterized, qualifying its trait, type and member names.
+pub fn xal_mod_rw_impl_form(f: Val, env: Val) -> Val {
+    if (!(al_truthy(&(xal_proper_list_p(f))) && (xal_proper_list_len(f) >= 2))) {
+        cons(None, "Trait error: malformed impl block")
+    } else {
+        let a1 = head(tail(f));
+        if (pairp(a1) && pairp(head(a1))) {
+            if (!(al_truthy(&(xal_proper_list_p(f))) && (xal_proper_list_len(f) >= 3))) {
+                cons(None, "Trait error: a parameterized impl needs a trait head after its constraints")
+            } else {
+                let tpset = xal_mod_impl_cstr_tvs(a1, HashMap::new());
+                let env2 = xal_mod_env_with_tpset(env, tpset);
+                xal_let_ok((cr(xal_mod_rw_impl_cstrs(a1, env2, None)))(hr(xal_mod_rw_impl_head(nth(2, f), env2, tpset))), xal_let_ok((mr(xal_mod_rw_impl_members(tail(tail(tail(f))), env2, xal_mod_trait_prefix(head(hr)), None)))(), cons(true, cons(head(f), cons(cr, cons(hr, mr))))))
+            }
+        } else {
+            xal_let_ok((hr(xal_mod_rw_impl_head(a1, env, HashMap::new())))(), xal_let_ok((mr(xal_mod_rw_impl_members(tail(tail(f)), env, xal_mod_trait_prefix(head(hr)), None)))(), cons(true, cons(head(f), cons(hr, mr)))))
+        }
+    }
+}
+
+/// Rewrites one `(tyvar Trait ...)` constraint of a module-scoped constrained generic, resolving every trait
+/// name through import visibility; `!e` effect binders are carried through unchanged.
+pub fn xal_mod_rw_gen_hdr(xs: Val, env: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        cons(true, reverse(acc))
+    } else if (!pairp(xs)) {
+        cons(None, "Trait error: malformed constrained generic header")
+    } else if al_truthy(&(xal_sym_bang_p(head(xs)))) {
+        xal_mod_rw_gen_hdr(tail(xs), env, cons(head(xs), acc))
+    } else if (!(pairp(head(xs)) &&
+        al_truthy(&(xal_proper_list_p(head(xs)))) &&
+        (xal_proper_list_len(head(xs)) >= 2) &&
+        symbolp(head(head(xs))))) {
+        cons(
+            None,
+            "Trait error: every type parameter of a constrained generic must be a (tyvar Trait ...) constraint"
+        )
+    } else {
+        xal_let_ok((br(xal_mod_rw_super_many(tail(head(xs)), env, None)))(), xal_mod_rw_gen_hdr(tail(xs), env, cons(cons(head(head(xs)), br), acc)))
+    }
+}
+
+/// Collects the type variables bound by a constrained generic header so its parameter types resolve locally.
+pub fn xal_mod_gen_tvs(xs: Val, acc: Val) -> Val {
+    if (!pairp(xs)) {
+        acc
+    } else {
+        xal_mod_gen_tvs(tail(xs), if (pairp(head(xs)) && symbolp(head(head(xs)))) {
+            map_put(acc, string_downcase(head(head(xs)).to_string()), true)
+        } else {
+            acc
+        })
+    }
+}
+
+/// Flattens a module-scoped constrained generic `(def (f (a Ord)) ...)`: the function name is qualified and
+/// every trait bound is resolved, so the trait pass sees an ordinary top-level generic over `m/ord`.
+pub fn xal_mod_rw_generic_def(f: Val, env: Val) -> Val {
+    let curmod = al_at(env, 0);
+    let hdr = head(tail(f));
+    let fnm = head(hdr);
+    xal_let_ok((_n(xal_mod_check_no_slash_sym(fnm, "constrained generic")))(
+        nf(xal_mod_check_trait_name(fnm, curmod, env, "constrained generic")),
+        cr(xal_mod_rw_gen_hdr(tail(hdr), env, None))
+    ), {
+        let env2 = xal_mod_env_with_tpset(env, xal_mod_gen_tvs(tail(hdr), HashMap::new()));
+        xal_let_ok((pr(xal_mod_rw_params(nth(2, f), None, env2)))(), {
+            let lex0 = tail(pr);
+            let sig = xal_mod_split_defun_sig(tail(tail(tail(f))));
+            let hasret = al_at(sig, 0);
+            xal_let_ok((rr(
+                if al_truthy(&(hasret)) {
+                    xal_mod_rw_ret_sig(al_at(sig, 1), lex0, env2)
+                } else {
+                    cons(true, None)
+                }
+            ))(br(xal_mod_rw_contracts_body(al_at(sig, 4), lex0, env2, None))), {
+                let withcap = (if al_truthy(&(al_at(sig, 2))) { cons(al_at(sig, 3), br) } else { br });
+                let nrest = (if al_truthy(&(hasret)) { cons(sym("->"), cons(rr, withcap)) } else { withcap });
+                cons(true, cons(head(f), cons(cons(nf, cr), cons(head(pr), nrest))))
+            })
+        })
+    })
+}
+
+/// True for a `def` whose header carries a `(tyvar Trait ...)` trait constraint.
+pub fn xal_mod_constrained_def_p(f: Val) -> Val {
+    if al_truthy(&(xal_proper_list_p(f))) {
+        if pairp(tail(f)) {
+            if pairp(head(tail(f))) {
+                if al_truthy(&(xal_proper_list_p(head(tail(f))))) {
+                    if symbolp(head(head(tail(f)))) {
+                        if (!head(head(tail(f))).is_none()) {
+                            xal_t9c_has_constraint_p(tail(head(tail(f))))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
     }
 }
 
@@ -20057,7 +21605,7 @@ pub fn xal_mod_rw_top_list(forms: Val, env: Val, stk: Val, acc: Val) -> Val {
                     xal_mod_rw_top_list(tail(forms), env, stk, acc)
                 }
             } else if (hn == "type") {
-                if (!(al_truthy(xal_proper_list_p(f)) && (xal_proper_list_len(f) == 3))) {
+                if (!(al_truthy(&(xal_proper_list_p(f))) && (xal_proper_list_len(f) == 3))) {
                     cons(None, "Type error: malformed type alias")
                 } else {
                     xal_let_ok(hr(xal_parse_type_alias_header_checked(head(tail(f))))(), {
@@ -20067,9 +21615,17 @@ pub fn xal_mod_rw_top_list(forms: Val, env: Val, stk: Val, acc: Val) -> Val {
                     })
                 }
             } else if ((hn == "def") || (hn == "def-") || (hn == "defun") || (hn == "defun-local")) {
-                xal_let_ok((dr(xal_mod_rw_def_form(f, env)))(), xal_mod_rw_top_list(tail(forms), env, stk, cons(dr, acc)))
+                if al_truthy(&(xal_mod_constrained_def_p(f))) {
+                    xal_let_ok((gr(xal_mod_rw_generic_def(f, env)))(), xal_mod_rw_top_list(tail(forms), env, stk, cons(gr, acc)))
+                } else {
+                    xal_let_ok((dr(xal_mod_rw_def_form(f, env)))(), xal_mod_rw_top_list(tail(forms), env, stk, cons(dr, acc)))
+                }
             } else if ((hn == "law") || (hn == "bidi-law") || (hn == "verify-theorem")) {
                 xal_let_ok((lr(xal_mod_rw_law_form(f, env)))(), xal_mod_rw_top_list(tail(forms), env, stk, cons(lr, acc)))
+            } else if (hn == "trait") {
+                xal_let_ok((tr(xal_mod_rw_trait_form(f, env)))(), xal_mod_rw_top_list(tail(forms), env, stk, cons(tr, acc)))
+            } else if (hn == "impl") {
+                xal_let_ok((ir(xal_mod_rw_impl_form(f, env)))(), xal_mod_rw_top_list(tail(forms), env, stk, cons(ir, acc)))
             } else if ((hn == "struct") || (hn == "defstruct")) {
                 let hdr = (if pairp(tail(f)) { xal_parse_type_header(head(tail(f))) } else { None });
                 if hdr.is_none() {
@@ -20114,7 +21670,7 @@ pub fn xal_mod_rw_top_list(forms: Val, env: Val, stk: Val, acc: Val) -> Val {
 
 /// Top-level module flattener: collects modules, checks import cycles, validates exports, and rewrites all forms.
 pub fn xal_expand_modules(forms: Val) -> Val {
-    if (!al_truthy(xal_mod_has_forms_p(forms))) {
+    if (!al_truthy(&(xal_mod_has_forms_p(forms)))) {
         cons(true, forms)
     } else {
         let top_sym_tmap = xal_mod_collect_body_tnames(forms, HashMap::new());
@@ -20303,18 +21859,18 @@ pub fn xal_thread_apply_step(st: Val, tsym: Val) -> Val {
     if symbolp(st) {
         if (st.is_none() ||
             al_eq(st, true) ||
-            al_truthy(xal_thread_bad_head_p(string_downcase(st.to_string())))) {
+            al_truthy(&(xal_thread_bad_head_p(string_downcase(st.to_string()))))) {
             cons(None, concat("Invalid ->> step: ", format_sexp(st)))
         } else {
             cons(true, vec![st, tsym])
         }
-    } else if (pairp(st) && al_truthy(xal_proper_list_p(st))) {
+    } else if (pairp(st) && al_truthy(&(xal_proper_list_p(st)))) {
         let shd = head(st);
         if (pairp(shd) ||
             (symbolp(shd) &&
                 (!shd.is_none()) &&
                 (!(al_eq(shd, true))) &&
-                (!al_truthy(xal_thread_bad_head_p(string_downcase(shd.to_string())))))) {
+                (!al_truthy(&(xal_thread_bad_head_p(string_downcase(shd.to_string()))))))) {
             cons(true, append(st, vec![tsym]))
         } else {
             cons(None, concat("Invalid ->> step: ", format_sexp(st)))
@@ -20357,7 +21913,7 @@ pub fn xal_thread_expand_bnds(bnds: Val, n: Val, used: Val, acc: Val) -> Val {
         (true, reverse(acc), n, used)
     } else {
         let b = head(bnds);
-        if (pairp(b) && al_truthy(xal_proper_list_p(b)) && (xal_proper_list_len(b) == 2)) {
+        if (pairp(b) && al_truthy(&(xal_proper_list_p(b))) && (xal_proper_list_len(b) == 2)) {
             let (ok, rv, n1, u1) = xal_thread_expand_expr(head(tail(b)), n, used);
             if ok.is_none() {
                 (None, rv, n1, u1)
@@ -20376,7 +21932,7 @@ pub fn xal_thread_expand_cond(cls: Val, n: Val, used: Val, acc: Val) -> Val {
         (true, reverse(acc), n, used)
     } else {
         let cl = head(cls);
-        if (pairp(cl) && al_truthy(xal_proper_list_p(cl))) {
+        if (pairp(cl) && al_truthy(&(xal_proper_list_p(cl)))) {
             let (ok, cl2, n1, u1) = xal_thread_expand_list(cl, n, used, None);
             if ok.is_none() {
                 (None, cl2, n1, u1)
@@ -20395,7 +21951,7 @@ pub fn xal_thread_expand_case(cls: Val, n: Val, used: Val, acc: Val) -> Val {
         (true, reverse(acc), n, used)
     } else {
         let cl = head(cls);
-        if (pairp(cl) && al_truthy(xal_proper_list_p(cl))) {
+        if (pairp(cl) && al_truthy(&(xal_proper_list_p(cl)))) {
             let (ok, b2, n1, u1) = xal_thread_expand_list(tail(cl), n, used, None);
             if ok.is_none() {
                 (None, b2, n1, u1)
@@ -20414,7 +21970,7 @@ pub fn xal_thread_expand_match(cls: Val, n: Val, used: Val, acc: Val) -> Val {
         (true, reverse(acc), n, used)
     } else {
         let cl = head(cls);
-        if (pairp(cl) && al_truthy(xal_proper_list_p(cl)) && pairp(tail(cl))) {
+        if (pairp(cl) && al_truthy(&(xal_proper_list_p(cl))) && pairp(tail(cl))) {
             let pat = head(cl);
             let rest = tail(cl);
             if (symbolp(head(rest)) &&
@@ -20450,7 +22006,7 @@ pub fn xal_thread_expand_match(cls: Val, n: Val, used: Val, acc: Val) -> Val {
 pub fn xal_thread_expand_expr(expr: Val, n: Val, used: Val) -> Val {
     if (!pairp(expr)) {
         (true, expr, n, used)
-    } else if (!al_truthy(xal_proper_list_p(expr))) {
+    } else if (!al_truthy(&(xal_proper_list_p(expr)))) {
         if (symbolp(head(expr)) && (string_downcase(head(expr).to_string()) == "->>")) {
             (None, "Malformed ->>: improper argument list", n, used)
         } else {
@@ -20481,7 +22037,7 @@ pub fn xal_thread_expand_expr(expr: Val, n: Val, used: Val) -> Val {
                 }
             } else if (((hn == "let") || (hn == "let*") || (hn == "par-let")) &&
                 pairp(args) &&
-                al_truthy(xal_proper_list_p(head(args)))) {
+                al_truthy(&(xal_proper_list_p(head(args))))) {
                 let (ok, b2, n1, u1) = xal_thread_expand_bnds(head(args), n, used, None);
                 if ok.is_none() {
                     (None, b2, n1, u1)
@@ -20508,7 +22064,7 @@ pub fn xal_thread_expand_expr(expr: Val, n: Val, used: Val) -> Val {
             } else if ((hn == "lambda") && pairp(args)) {
                 let rest = tail(args);
                 if (pairp(rest) &&
-                    al_truthy(xal_arrow_sym_p(head(rest))) &&
+                    al_truthy(&(xal_arrow_sym_p(head(rest)))) &&
                     pairp(tail(rest)) &&
                     pairp(tail(tail(rest)))) {
                     let (ok, bd2, n1, u1) = xal_thread_expand_list(tail(tail(rest)), n, used, None);
@@ -20574,7 +22130,7 @@ pub fn xal_thread_expand_params(ps: Val, n: Val, used: Val, acc: Val) -> Val {
         (true, reverse(acc), n, used)
     } else {
         let p = head(ps);
-        if (pairp(p) && al_truthy(xal_proper_list_p(p)) && (xal_proper_list_len(p) == 3)) {
+        if (pairp(p) && al_truthy(&(xal_proper_list_p(p))) && (xal_proper_list_len(p) == 3)) {
             let (ok, pr2, n1, u1) = xal_thread_expand_expr(nth(2, p), n, used);
             if ok.is_none() {
                 (None, pr2, n1, u1)
@@ -20597,7 +22153,7 @@ pub fn xal_thread_expand_rest(rest: Val, n: Val, used: Val) -> Val {
         let rt = head(tail(rest));
         let after = tail(tail(rest));
         let (ok, rt2, n1, u1) = if (pairp(rt) &&
-        al_truthy(xal_proper_list_p(rt)) &&
+        al_truthy(&(xal_proper_list_p(rt))) &&
         (xal_proper_list_len(rt) == 2) &&
         pairp(head(tail(rt)))) {
     {
@@ -20613,7 +22169,7 @@ pub fn xal_thread_expand_rest(rest: Val, n: Val, used: Val) -> Val {
 };
         if ok.is_none() {
             (None, rt2, n1, u1)
-        } else if (pairp(after) && al_truthy(xal_cap_form_p(head(after))) && pairp(tail(after))) {
+        } else if (pairp(after) && al_truthy(&(xal_cap_form_p(head(after)))) && pairp(tail(after))) {
             let (ok2, b2, n2, u2) = xal_thread_expand_list(tail(after), n1, u1, None);
             if ok2.is_none() {
                 (None, b2, n2, u2)
@@ -20628,7 +22184,7 @@ pub fn xal_thread_expand_rest(rest: Val, n: Val, used: Val) -> Val {
                 (true, cons(head(rest), cons(rt2, b2)), n2, u2)
             }
         }
-    } else if (pairp(rest) && al_truthy(xal_cap_form_p(head(rest))) && pairp(tail(rest))) {
+    } else if (pairp(rest) && al_truthy(&(xal_cap_form_p(head(rest)))) && pairp(tail(rest))) {
         let (ok, b2, n1, u1) = xal_thread_expand_list(tail(rest), n, used, None);
         if ok.is_none() {
             (None, b2, n1, u1)
@@ -20646,7 +22202,7 @@ pub fn xal_thread_expand_top_loop(forms: Val, n: Val, used: Val, acc: Val) -> Va
         cons(true, reverse(acc))
     } else {
         let f = head(forms);
-        if (pairp(f) && al_truthy(xal_proper_list_p(f)) && symbolp(head(f))) {
+        if (pairp(f) && al_truthy(&(xal_proper_list_p(f))) && symbolp(head(f))) {
             let hn = string_downcase(head(f).to_string());
             if ((hn == "struct") ||
                 (hn == "defstruct") ||
@@ -20659,7 +22215,7 @@ pub fn xal_thread_expand_top_loop(forms: Val, n: Val, used: Val, acc: Val) -> Va
             } else if (((hn == "def") || (hn == "defun") || (hn == "def-") || (hn == "defun-local")) &&
                 pairp(tail(f)) &&
                 pairp(tail(tail(f))) &&
-                al_truthy(xal_proper_list_p(nth(2, f)))) {
+                al_truthy(&(xal_proper_list_p(nth(2, f))))) {
                 let (ok, ps2, n1, u1) = xal_thread_expand_params(nth(2, f), n, used, None);
                 if ok.is_none() {
                     cons(None, ps2)
@@ -20674,7 +22230,7 @@ pub fn xal_thread_expand_top_loop(forms: Val, n: Val, used: Val, acc: Val) -> Va
             } else if (((hn == "law") || (hn == "bidi-law") || (hn == "verify-theorem")) &&
                 (xal_proper_list_len(f) >= 5) &&
                 symbolp(head(tail(f))) &&
-                al_truthy(xal_proper_list_p(nth(2, f)))) {
+                al_truthy(&(xal_proper_list_p(nth(2, f))))) {
                 let (ok1, l2, n1, u1) = xal_thread_expand_expr(nth(3, f), n, used);
                 if ok1.is_none() {
                     cons(None, l2)
@@ -20710,7 +22266,7 @@ pub fn xal_thread_expand_top_loop(forms: Val, n: Val, used: Val, acc: Val) -> Va
 
 /// Top-level `->>` expansion pass running after module flattening so extractor and compiler desugar identically.
 pub fn xal_expand_thread_forms(forms: Val) -> Val {
-    if (!al_truthy(xal_has_thread_loop(vec![forms]))) {
+    if (!al_truthy(&(xal_has_thread_loop(vec![forms])))) {
         cons(true, forms)
     } else {
         let used = xal_thread_used_loop(vec![forms], HashMap::new());
@@ -20727,7 +22283,7 @@ pub fn xal_fail_mv4(msg: Val) -> Val {
 pub fn xal_pat_has_or_p(pat: Val) -> Val {
     if (!pairp(pat)) {
         None
-    } else if (!al_truthy(xal_proper_list_p(pat))) {
+    } else if (!al_truthy(&(xal_proper_list_p(pat)))) {
         None
     } else if (al_eq(head(pat), sym("quote")) || al_eq(head(pat), sym("__xa_vec_lit"))) {
         None
@@ -20742,7 +22298,7 @@ pub fn xal_pat_has_or_p(pat: Val) -> Val {
 pub fn xal_pats_have_or_p(pats: Val) -> Val {
     if (!pairp(pats)) {
         None
-    } else if al_truthy(xal_pat_has_or_p(head(pats))) {
+    } else if al_truthy(&(xal_pat_has_or_p(head(pats)))) {
         true
     } else {
         xal_pats_have_or_p(tail(pats))
@@ -20752,7 +22308,7 @@ pub fn xal_pats_have_or_p(pats: Val) -> Val {
 /// Counts the or-free disjuncts of a pattern, saturating at 129 so huge products are never built.
 pub fn xal_pat_disj_count(pat: Val) -> Val {
     if ((!pairp(pat)) ||
-        (!al_truthy(xal_proper_list_p(pat))) ||
+        (!al_truthy(&(xal_proper_list_p(pat)))) ||
         al_eq(head(pat), sym("quote")) ||
         al_eq(head(pat), sym("__xa_vec_lit"))) {
         1
@@ -20790,7 +22346,7 @@ pub fn xal_pat_disj_count_prod(args: Val, acc: Val) -> Val {
 /// Lists a pattern's or-free disjuncts, leftmost `or` varying slowest (the compiler's distribution order).
 pub fn xal_pat_disjuncts(pat: Val) -> Val {
     if ((!pairp(pat)) ||
-        (!al_truthy(xal_proper_list_p(pat))) ||
+        (!al_truthy(&(xal_proper_list_p(pat)))) ||
         al_eq(head(pat), sym("quote")) ||
         al_eq(head(pat), sym("__xa_vec_lit"))) {
         vec![pat]
@@ -20843,7 +22399,7 @@ pub fn xal_cons_each(x: Val, xss: Val) -> Val {
 pub fn xal_mnorm_pat(pat: Val) -> Val {
     if (symbolp(pat) && (!pat.is_none()) && (string_downcase(pat.to_string()) == "else")) {
         cons(true, sym("_"))
-    } else if (!al_truthy(xal_pat_has_or_p(pat))) {
+    } else if (!al_truthy(&(xal_pat_has_or_p(pat)))) {
         cons(true, pat)
     } else {
         let n = xal_pat_disj_count(pat);
@@ -20890,7 +22446,7 @@ pub fn xal_mnorm_match_form(e: Val) -> Val {
 /// quoted data and `case` clause key datum lists are left untouched. Returns `(t . expr)` or `(nil . err)`.
 pub fn xal_mnorm_eval(e: Val, kstk: Val) -> Val {
     if ((!pairp(e)) ||
-        (!al_truthy(xal_proper_list_p(e))) ||
+        (!al_truthy(&(xal_proper_list_p(e)))) ||
         al_eq(head(e), sym("quote")) ||
         al_eq(head(e), sym("__xa_vec_lit")) ||
         al_eq(head(e), sym("quasiquote"))) {
@@ -20924,10 +22480,10 @@ pub fn xal_mnorm_cont(res: Val, kstk: Val) -> Val {
         let is_case = al_at(fr, 2);
         if todo.is_none() {
             xal_mnorm_cont(cons(true, reverse(done)), tail(kstk))
-        } else if al_truthy(is_case) {
+        } else if al_truthy(&(is_case)) {
             let cl = head(todo);
             let rem = tail(todo);
-            if (pairp(cl) && al_truthy(xal_proper_list_p(cl)) && pairp(tail(cl))) {
+            if (pairp(cl) && al_truthy(&(xal_proper_list_p(cl))) && pairp(tail(cl))) {
                 xal_mnorm_eval(head(tail(cl)), cons(vec![vec![head(cl)], tail(tail(cl)), None], cons(vec![done, rem, true], tail(kstk))))
             } else {
                 xal_mnorm_cont(cons(true, cl), cons(vec![done, rem, true], tail(kstk)))
@@ -20972,7 +22528,8 @@ pub fn xal_translate_validate(tdecls: Val, defuns: Val, laws: Val, top_other: Va
         _col(xal_check_lean_collisions(tdecls, defuns, laws, tenv)),
         _mat(xal_check_match_dups_loop(stk2, tenv)),
         _dz(xal_check_div0_loop(stk2)),
-        _iv(xal_check_i64vec_parsed(defuns, laws, top_other, tenv))
+        _iv(xal_check_i64vec_parsed(defuns, laws, top_other, tenv)),
+        _in(xal_check_intnum_parsed(defuns, laws, top_other, tenv))
     ), xal_topo_sort_tdecls(tdecls))
 }
 
@@ -21063,7 +22620,7 @@ pub fn xal_translate_emit_opts(mod_name: Val, defuns: Val, tdecls_ord: Val, laws
     let wrapf_ord = xal_topo_sort(wrapf, cg);
     let cg_noself = xal_build_noself_cg_loop(mutf, cg, HashMap::new());
     let mutf_ord = xal_topo_sort(mutf, cg_noself);
-    let s_pre = if al_truthy(use_pre) {
+    let s_pre = if al_truthy(&(use_pre)) {
         xal_emit_prelude_import(mod_name)
     } else {
         xal_emit_prelude(mod_name)
@@ -21140,15 +22697,16 @@ fn xal_mnorm_needed_p(e: Val, pending: Vec<Val>) -> bool {
 /// End-to-end AST-to-Lean 4 pipeline with optional precompiled AlienPrelude import (for --self-test).
 pub fn xal_translate_program_opts(forms0: Val, mod_name: Val, use_pre: Val) -> Val {
     xal_let_ok_or(xal_fail_mv4, (nforms(
-        if al_truthy(xal_mnorm_needed_p(forms0, None)) {
+        if al_truthy(&(xal_mnorm_needed_p(forms0, None))) {
             xal_mnorm_eval(forms0, None)
         } else {
             cons(true, forms0)
         }
     ))(
-        tforms(xal_t9c_desugar(nforms)),
-        mforms(xal_expand_modules(tforms)),
-        forms(xal_expand_thread_forms(mforms)),
+        _pc(xal_t9c_precheck_raw(nforms)),
+        mforms(xal_expand_modules(nforms)),
+        tforms(xal_t9c_desugar(mforms)),
+        forms(xal_expand_thread_forms(tforms)),
         pinfo(xal_verify_purity_and_parse(forms))
     ), {
         let parsed = tail(pinfo);
@@ -21196,7 +22754,7 @@ fn xal_t9c_reserved_hit(stk: Vec<Val>) -> Option<String> {
         None
     } else if (symbolp(head(stk)) &&
         (!head(stk).is_none()) &&
-        al_truthy(xal_str_contains_p(string_downcase(head(stk).to_string()), "__xat_"))) {
+        al_truthy(&(xal_str_contains_p(string_downcase(head(stk).to_string()), "__xat_")))) {
         head(stk).to_string()
     } else if pairp(head(stk)) {
         xal_t9c_reserved_hit(cons(caar(stk), cons(cdar(stk), tail(stk))))
@@ -21212,7 +22770,7 @@ fn xal_t9c_reserved_hit(stk: Vec<Val>) -> Option<String> {
 fn xal_t9c_has_bang(stk: Vec<Val>) -> bool {
     if stk.is_none() {
         None
-    } else if al_truthy(xal_sym_bang_p(head(stk))) {
+    } else if al_truthy(&(xal_sym_bang_p(head(stk)))) {
         true
     } else if pairp(head(stk)) {
         xal_t9c_has_bang(cons(caar(stk), cons(cdar(stk), tail(stk))))
@@ -21227,7 +22785,7 @@ fn xal_t9c_has_constraint_p(xs: Val) -> bool {
     if (!pairp(xs)) {
         None
     } else if (pairp(head(xs)) &&
-        al_truthy(xal_proper_list_p(head(xs))) &&
+        al_truthy(&(xal_proper_list_p(head(xs)))) &&
         (xal_proper_list_len(head(xs)) >= 2)) {
         true
     } else {
@@ -21246,8 +22804,8 @@ fn xal_t9c_kind(f: Val) -> Val {
     } else if (((hn == "def") || (hn == "def-") || (hn == "defun") || (hn == "defun-local")) &&
         pairp(tail(f)) &&
         pairp(head(tail(f))) &&
-        al_truthy(xal_proper_list_p(head(tail(f)))) &&
-        al_truthy(xal_t9c_has_constraint_p(tail(head(tail(f)))))) {
+        al_truthy(&(xal_proper_list_p(head(tail(f))))) &&
+        al_truthy(&(xal_t9c_has_constraint_p(tail(head(tail(f))))))) {
         sym("generic")
     } else {
         None
@@ -21266,8 +22824,9 @@ fn xal_t9c_any_p(forms: Val) -> bool {
     }
 }
 
-/// Lean 4 extraction models top-level traits, impls and constrained generics only: fail closed on module-scoped
-/// trait/impl forms so the module flattener never rewrites them into unmodelled expressions.
+/// Residual guard against an UNFLATTENED module form reaching the trait pass. Module-scoped `(trait ...)` and
+/// `(impl ...)` are fully modelled: the module flattener runs first and hands this pass the qualified `m/Name`
+/// declarations, so this check can only fire on a module body the flattener did not rewrite.
 // local
 fn xal_t9c_check_modules(forms: Val, inmod: bool) -> XalResPair {
     if (!pairp(forms)) {
@@ -21275,12 +22834,12 @@ fn xal_t9c_check_modules(forms: Val, inmod: bool) -> XalResPair {
     } else {
         let f = head(forms);
         let k = xal_t9c_kind(f);
-        if (al_truthy(inmod) && (!k.is_none())) {
+        if (al_truthy(&(inmod)) && (!k.is_none())) {
             cons(
                 None,
                 concat("Trait error: ", k.to_string(), " declarations inside a module are not yet modelled by Lean 4 extraction")
             )
-        } else if ((xal_t9c_head(f) == "module") && al_truthy(xal_proper_list_p(f)) && pairp(tail(f))) {
+        } else if ((xal_t9c_head(f) == "module") && al_truthy(&(xal_proper_list_p(f))) && pairp(tail(f))) {
             xal_let_ok((_r(xal_t9c_check_modules(tail(tail(f)), true)))(), xal_t9c_check_modules(tail(forms), inmod))
         } else {
             xal_t9c_check_modules(tail(forms), inmod)
@@ -21304,7 +22863,7 @@ fn xal_t9c_eff_spec_p(x: Val) -> bool {
     al_or(
         xal_sym_bang_p(x),
         || if pairp(x) {
-            if al_truthy(xal_proper_list_p(x)) {
+            if al_truthy(&(xal_proper_list_p(x))) {
                 xal_list_all_p((|y| {
                     xal_sym_bang_p(y)
                 }), x)
@@ -21324,7 +22883,7 @@ fn xal_t9c_type_eq_p(a: Val, b: Val) -> bool {
     if (symbolp(a) && symbolp(b)) {
         (string_downcase(a.to_string()) == string_downcase(b.to_string()))
     } else if (pairp(a) && pairp(b)) {
-        if al_truthy(xal_t9c_type_eq_p(head(a), head(b))) {
+        if al_truthy(&(xal_t9c_type_eq_p(head(a), head(b)))) {
             xal_t9c_type_eq_p(tail(a), tail(b))
         } else {
             None
@@ -21341,7 +22900,7 @@ fn xal_t9c_param_types_eq_p(a: Val, b: Val) -> bool {
         true
     } else if ((!pairp(a)) || (!pairp(b))) {
         None
-    } else if (!(al_truthy(xal_t9c_type_eq_p(nth(1, head(a)), nth(1, head(b)))))) {
+    } else if (!(al_truthy(&(xal_t9c_type_eq_p(nth(1, head(a)), nth(1, head(b))))))) {
         None
     } else {
         xal_t9c_param_types_eq_p(tail(a), tail(b))
@@ -21390,7 +22949,7 @@ fn xal_t9c_parse_params(ps: Val, what: String, seen: HashMap<String, bool>, acc:
     } else {
         let p = head(ps);
         if (!(pairp(p) &&
-            al_truthy(xal_proper_list_p(p)) &&
+            al_truthy(&(xal_proper_list_p(p))) &&
             (xal_proper_list_len(p) == 2) &&
             symbolp(head(p)) &&
             (!head(p).is_none()))) {
@@ -21418,10 +22977,10 @@ fn xal_t9c_only_contracts(xs: Val, what: String) -> XalResPair {
         cons(true, true)
     } else if (!pairp(xs)) {
         cons(None, concat("Trait error: malformed contract list in ", what))
-    } else if al_truthy({
+    } else if al_truthy(&({
         let hn = xal_t9c_head(head(xs));
         ((hn == "requires") || (hn == "ensures"))
-    }) {
+    })) {
         xal_t9c_only_contracts(tail(xs), what)
     } else {
         cons(None, concat("Trait error: ", what, " must be bodyless with only requires/ensures contracts"))
@@ -21432,10 +22991,10 @@ fn xal_t9c_only_contracts(xs: Val, what: String) -> XalResPair {
 // local
 fn xal_t9c_split_contracts(xs: Val, acc: Vec<Val>) -> (Val, Val) {
     if (pairp(xs) &&
-        al_truthy({
+        al_truthy(&({
             let hn = xal_t9c_head(head(xs));
             ((hn == "requires") || (hn == "ensures"))
-        })) {
+        }))) {
         xal_t9c_split_contracts(tail(xs), cons(head(xs), acc))
     } else {
         cons(reverse(acc), xs)
@@ -21460,92 +23019,105 @@ fn xal_t9c_has_letter_p(s: String, i: i64) -> bool {
 /// A trait method or constrained generic name becomes a call head during resolution, so a name that shadows a
 /// builtin, special form, declaration keyword, contract clause or type name would redirect unrelated calls
 /// into an impl and model a program the compiler never produces; such names are refused.
+/// Rejects a name that would capture an unrelated call: a builtin, special form, declaration keyword, type
+/// name, punctuation-only or `__` name.  A module-qualified `m/cmp` produced by the flattener is exempt from
+/// the builtin and type-name checks (qualification already prevents capture) but keeps the `__` and
+/// has-a-letter rules.
 // local
 fn xal_t9c_reserved_name_p(nm: Val) -> bool {
     if (!(symbolp(nm) && (!nm.is_none()) && (!(al_eq(nm, true))))) {
         true
     } else {
         let low = string_downcase(nm.to_string());
-        al_or(
-            xal_impure_op_p(nm),
+        if al_truthy(&(xal_t9c_qual_name_p(low))) {
+            xal_t9c_reserved_base_p(xal_t9c_base_name(low))
+        } else {
+            al_or(xal_t9c_reserved_base_p(low), || (xal_last_slash_loop(low, 0, -1) >= 0))
+        }
+    }
+}
+
+/// The reserved-name test on one unqualified name, applied to the BASE component of a flattened `m/cmp`
+/// exactly as the compiler's own trait-method check does, so a module trait may not name a method `len`.
+// local
+fn xal_t9c_reserved_base_p(low: String) -> bool {
+    let nm = string_to_symbol(low);
+    al_or(
+        xal_impure_op_p(nm),
+        || al_or(
+            xal_pure_builtin_p(nm),
             || al_or(
-                xal_pure_builtin_p(string_to_symbol(low)),
+                xal_thread_bad_head_p(low),
                 || al_or(
-                    xal_thread_bad_head_p(low),
+                    xal_known_type_sym_p(nm),
                     || al_or(
-                        xal_known_type_sym_p(nm),
+                        xal_reserved_type_name_p(nm),
                         || al_or(
-                            xal_reserved_type_name_p(nm),
-                            || al_or(
-                                xal_rest_sym_p(nm),
-                                || if (low == "type") {
+                            xal_rest_sym_p(nm),
+                            || if (low == "type") {
+                                true
+                            } else {
+                                if (low == "trait") {
                                     true
                                 } else {
-                                    if (low == "trait") {
+                                    if (low == "impl") {
                                         true
                                     } else {
-                                        if (low == "impl") {
+                                        if (low == "result") {
                                             true
                                         } else {
-                                            if (low == "result") {
+                                            if (low == "->") {
                                                 true
                                             } else {
-                                                if (low == "->") {
+                                                if (low == "_") {
                                                     true
                                                 } else {
-                                                    if (low == "_") {
+                                                    if (low == "law") {
                                                         true
                                                     } else {
-                                                        if (low == "law") {
+                                                        if (low == "bidi-law") {
                                                             true
                                                         } else {
-                                                            if (low == "bidi-law") {
+                                                            if (low == "verify-theorem") {
                                                                 true
                                                             } else {
-                                                                if (low == "verify-theorem") {
+                                                                if (low == "requires") {
                                                                     true
                                                                 } else {
-                                                                    if (low == "requires") {
+                                                                    if (low == "ensures") {
                                                                         true
                                                                     } else {
-                                                                        if (low == "ensures") {
+                                                                        if (low == "decreases") {
                                                                             true
                                                                         } else {
-                                                                            if (low == "decreases") {
+                                                                            if (low == "extern-c") {
                                                                                 true
                                                                             } else {
-                                                                                if (low == "extern-c") {
+                                                                                if (low == "export-c") {
                                                                                     true
                                                                                 } else {
-                                                                                    if (low == "export-c") {
+                                                                                    if (low == "recv-match") {
                                                                                         true
                                                                                     } else {
-                                                                                        if (low == "recv-match") {
+                                                                                        if (low == "when") {
                                                                                             true
                                                                                         } else {
-                                                                                            if (low == "when") {
+                                                                                            if (low == "unless") {
                                                                                                 true
                                                                                             } else {
-                                                                                                if (low == "unless") {
+                                                                                                if (low == "assert") {
                                                                                                     true
                                                                                                 } else {
-                                                                                                    if (low == "assert") {
+                                                                                                    if (low == "unquote") {
                                                                                                         true
                                                                                                     } else {
-                                                                                                        if (low == "unquote") {
+                                                                                                        if (low == "unquote-splicing") {
                                                                                                             true
                                                                                                         } else {
-                                                                                                            if (low == "unquote-splicing") {
+                                                                                                            if (low == "quasiquote") {
                                                                                                                 true
                                                                                                             } else {
-                                                                                                                if (low == "quasiquote") {
-                                                                                                                    true
-                                                                                                                } else {
-                                                                                                                    al_or(
-                                                                                                                        xal_str_starts_with_p(low, "__"),
-                                                                                                                        || ((!(al_truthy(xal_t9c_has_letter_p(low, 0)))) || (xal_last_slash_loop(low, 0, -1) >= 0))
-                                                                                                                    )
-                                                                                                                }
+                                                                                                                al_or(xal_str_starts_with_p(low, "__"), || (!(al_truthy(&(xal_t9c_has_letter_p(low, 0))))))
                                                                                                             }
                                                                                                         }
                                                                                                     }
@@ -21566,13 +23138,13 @@ fn xal_t9c_reserved_name_p(nm: Val) -> bool {
                                         }
                                     }
                                 }
-                            )
+                            }
                         )
                     )
                 )
             )
         )
-    }
+    )
 }
 
 /// Registers one struct field's generated accessor and `-with-` updater names.
@@ -21710,24 +23282,146 @@ fn xal_t9c_decl_names(forms: Val, acc: HashMap<String, bool>) -> XalResPair {
 fn xal_t9c_params_have_tv_p(ps: Val, tvlow: String) -> bool {
     if (!pairp(ps)) {
         None
-    } else if al_truthy({
+    } else if al_truthy(&({
         let ty = nth(1, head(ps));
         (symbolp(ty) && ((!ty.is_none()) && (string_downcase(ty.to_string()) == tvlow)))
-    }) {
+    })) {
         true
     } else {
         xal_t9c_params_have_tv_p(tail(ps), tvlow)
     }
 }
 
-/// Validates one bodyless trait method spec and records its name, parameters, return type and contracts.
+/// True when a lowercased name is a module-qualified `mod/base` produced by the flattener: exactly one `/`,
+/// with a non-empty module prefix and a non-empty base component.
+// local
+fn xal_t9c_qual_name_p(low: String) -> bool {
+    let sl = xal_last_slash_loop(low, 0, -1);
+    ((sl > 0) && ((al_wrap((sl + 1)) < low.len()) && (sl == xal_t9c_first_slash(low, 0))))
+}
+
+/// Index of the first `/` byte of a name, or -1 when it has none.
+// local
+fn xal_t9c_first_slash(s: String, i: i64) -> i64 {
+    if (i >= s.len()) {
+        -1
+    } else if (al_at(s, i) == 47) {
+        i
+    } else {
+        xal_t9c_first_slash(s, al_wrap((i + 1)))
+    }
+}
+
+/// The unqualified base component of a flattened `mod/name`, the spelling the compiler's naming contract
+/// uses for the METHOD component of an `__xat_impl_...` helper.
+// local
+fn xal_t9c_base_name(low: String) -> String {
+    let sl = xal_last_slash_loop(low, 0, -1);
+    if (sl < 0) {
+        low
+    } else {
+        (&low[al_wrap((sl + 1))..low.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+    }
+}
+
+/// Tests whether a symbol carries a `/`, the marker of a module-qualified name.
+// local
+fn xal_t9c_slash_sym_p(s: Val) -> bool {
+    (
+        symbolp(s) &&
+        (
+            (!s.is_none()) &&
+            ((!(al_eq(s, true))) && (xal_last_slash_loop(string_downcase(s.to_string()), 0, -1) >= 0))
+        )
+    )
+}
+
+/// Rejects a hand-written `/` in a trait or trait-method declaration name before module flattening: only the
+/// flattener may introduce the qualified `m/ord` spelling, so `(trait (Ord/x a) ...)` stays rejected.
+// local
+fn xal_t9c_precheck_trait_body(xs: Val) -> XalResPair {
+    if (!pairp(xs)) {
+        cons(true, None)
+    } else if al_truthy(&(xal_mod_super_kw_p(head(xs)))) {
+        if pairp(tail(xs)) {
+            xal_t9c_precheck_trait_body(tail(tail(xs)))
+        } else {
+            cons(true, None)
+        }
+    } else if (pairp(head(xs)) &&
+        al_truthy(&(xal_proper_list_p(head(xs)))) &&
+        pairp(tail(head(xs))) &&
+        symbolp(head(head(xs))) &&
+        (!head(head(xs)).is_none())) {
+        let m = head(xs);
+        let h = string_downcase(head(m).to_string());
+        let nm = if ((h == "def") || (h == "defun")) {
+            (if pairp(head(tail(m))) { head(head(tail(m))) } else { head(tail(m)) })
+        } else {
+            head(m)
+        };
+        if al_truthy(&(xal_t9c_slash_sym_p(nm))) {
+            cons(None, concat("Trait error: invalid trait method name ", nm.to_string()))
+        } else {
+            xal_t9c_precheck_trait_body(tail(xs))
+        }
+    } else {
+        xal_t9c_precheck_trait_body(tail(xs))
+    }
+}
+
+/// Pre-flattening scan of one form (recursing into module bodies) for hand-written qualified trait names.
+// local
+fn xal_t9c_precheck_form(f: Val) -> XalResPair {
+    let hn = xal_t9c_head(f);
+    if (hn == "module") {
+        if al_truthy(&(xal_proper_list_p(f))) {
+            xal_t9c_precheck_list(tail(tail(f)))
+        } else {
+            cons(true, None)
+        }
+    } else if (hn == "trait") {
+        let hdr = (if (al_truthy(&(xal_proper_list_p(f))) && pairp(tail(f))) { head(tail(f)) } else { None });
+        if al_truthy(&(xal_t9c_slash_sym_p((if pairp(hdr) { head(hdr) } else { hdr })))) {
+            cons(
+                None,
+                concat("Trait error: invalid trait name ", (if pairp(hdr) { head(hdr) } else { hdr }).to_string())
+            )
+        } else if al_truthy(&(xal_proper_list_p(f))) {
+            xal_t9c_precheck_trait_body(tail(tail(f)))
+        } else {
+            cons(true, None)
+        }
+    } else {
+        cons(true, None)
+    }
+}
+
+/// Threads the pre-flattening trait-name scan across a list of forms.
+// local
+fn xal_t9c_precheck_list(forms: Val) -> XalResPair {
+    if (!pairp(forms)) {
+        cons(true, None)
+    } else {
+        xal_let_ok(r(xal_t9c_precheck_form(head(forms)))(), xal_t9c_precheck_list(tail(forms)))
+    }
+}
+
+/// Wave-T11 entry point: refuses hand-written module-qualified trait and trait-method declaration names
+/// before `xal-expand-modules` introduces the flattener's own `m/ord` and `m/cmp` spellings.
+pub fn xal_t9c_precheck_raw(forms: Val) -> XalResPair {
+    xal_t9c_precheck_list(forms)
+}
+
+/// Validates one bodyless trait method spec and records its name, parameters, return type, contracts and an
+/// empty default body.
 // local
 fn xal_t9c_parse_method(m: Val, tname: Symbol, tvlow: String, decls: HashMap<String, bool>) -> XalResPair {
-    if (!(pairp(m) && al_truthy(xal_proper_list_p(m)) && (xal_proper_list_len(m) >= 4))) {
+    if (!(pairp(m) && al_truthy(&(xal_proper_list_p(m))) && (xal_proper_list_len(m) >= 4))) {
         cons(None, concat("Trait error: malformed method spec in trait ", tname.to_string()))
     } else if (!(symbolp(head(m)) && (!head(m).is_none()) && (!(al_eq(head(m), true))))) {
         cons(None, concat("Trait error: a method name in trait ", tname.to_string(), " must be a symbol"))
-    } else if al_truthy(xal_t9c_reserved_name_p(head(m))) {
+    } else if al_truthy(&(xal_t9c_reserved_name_p(head(m)))) {
         cons(
             None,
             concat("Trait error: reserved name: method ", head(m).to_string(), " of trait ", tname.to_string(), " shadows a builtin, special form, declaration keyword or type name")
@@ -21742,7 +23436,7 @@ fn xal_t9c_parse_method(m: Val, tname: Symbol, tvlow: String, decls: HashMap<Str
             None,
             concat("Trait error: method ", head(m).to_string(), " of trait ", tname.to_string(), " needs an explicit -> return type")
         )
-    } else if al_truthy(xal_t9c_has_bang(m)) {
+    } else if al_truthy(&(xal_t9c_has_bang(m))) {
         cons(
             None,
             concat("Trait error: method ", head(m).to_string(), " of trait ", tname.to_string(), " may not carry an effect tag")
@@ -21750,15 +23444,55 @@ fn xal_t9c_parse_method(m: Val, tname: Symbol, tvlow: String, decls: HashMap<Str
     } else {
         let what = concat("method ", head(m).to_string(), " of trait ", tname.to_string());
         let cs = tail(tail(tail(tail(m))));
-        xal_let_ok((ps(xal_t9c_parse_params(head(tail(m)), what, HashMap::new(), None)))(_c(xal_t9c_only_contracts(cs, what))), if (!(al_truthy(xal_t9c_params_have_tv_p(ps, tvlow)))) {
+        xal_let_ok((ps(xal_t9c_parse_params(head(tail(m)), what, HashMap::new(), None)))(_c(xal_t9c_only_contracts(cs, what))), if (!(al_truthy(&(xal_t9c_params_have_tv_p(ps, tvlow))))) {
             cons(None, concat("Trait error: ", what, " has no receiver parameter of type ", tvlow))
         } else {
-            cons(true, vec![head(m), ps, nth(3, m), cs])
+            cons(true, vec![head(m), ps, nth(3, m), cs, None])
         })
     }
 }
 
-/// Collects a trait's method specs, enforcing name uniqueness inside the trait and across every declared trait.
+/// Validates a trait DEFAULT method `(def m ((x a) ...) -> R contracts... body...)`: an impl that omits the
+/// method inherits this body, instantiated and verified at the impl's concrete type.
+// local
+fn xal_t9c_parse_default_method(d: Val, tname: Symbol, tvlow: String, decls: HashMap<String, bool>) -> XalResPair {
+    if (!(pairp(d) && al_truthy(&(xal_proper_list_p(d))) && (xal_proper_list_len(d) >= 5))) {
+        cons(None, concat("Trait error: malformed default method in trait ", tname.to_string()))
+    } else if (!(symbolp(head(tail(d))) && (!head(tail(d)).is_none()) && (!(al_eq(head(tail(d)), true))))) {
+        cons(
+            None,
+            concat("Trait error: a default method of trait ", tname.to_string(), " needs a plain symbol name (no type parameters)")
+        )
+    } else if al_truthy(&(xal_t9c_has_bang(d))) {
+        cons(
+            None,
+            concat("Trait error: default method ", head(tail(d)).to_string(), " of trait ", tname.to_string(), " may not carry an effect tag")
+        )
+    } else {
+        let nm = head(tail(d));
+        let rest = tail(tail(tail(tail(tail(d)))));
+        let sp = xal_t9c_split_contracts(rest, None);
+        let cs = head(sp);
+        let body = tail(sp);
+        let hdr = cons(nm, cons(nth(2, d), cons(sym("->"), cons(nth(4, d), cs))));
+        if (!(al_eq(nth(3, d), sym("->")))) {
+            cons(
+                None,
+                concat("Trait error: default method ", nm.to_string(), " of trait ", tname.to_string(), " needs an explicit -> return type")
+            )
+        } else if body.is_none() {
+            cons(
+                None,
+                concat("Trait error: default method ", nm.to_string(), " of trait ", tname.to_string(), " has no body")
+            )
+        } else {
+            xal_let_ok((mr(xal_t9c_parse_method(hdr, tname, tvlow, decls)))(), cons(true, vec![al_at(mr, 0), al_at(mr, 1), al_at(mr, 2), al_at(mr, 3), body]))
+        }
+    }
+}
+
+/// Collects a trait's method specs and default methods, enforcing name uniqueness inside the trait and across
+/// every declared trait.
 // local
 fn xal_t9c_parse_methods(ms: Val, tname: Symbol, tvlow: String, owners: HashMap<String, String>, decls: HashMap<String, bool>, acc: Vec<Val>) -> XalResPair {
     if ms.is_none() {
@@ -21766,7 +23500,13 @@ fn xal_t9c_parse_methods(ms: Val, tname: Symbol, tvlow: String, owners: HashMap<
     } else if (!pairp(ms)) {
         cons(None, concat("Trait error: malformed method list in trait ", tname.to_string()))
     } else {
-        xal_let_ok((mr(xal_t9c_parse_method(head(ms), tname, tvlow, decls)))(), {
+        xal_let_ok((mr(
+            if al_truthy(&(xal_t9c_dflt_method_p(head(ms)))) {
+                xal_t9c_parse_default_method(head(ms), tname, tvlow, decls)
+            } else {
+                xal_t9c_parse_method(head(ms), tname, tvlow, decls)
+            }
+        ))(), {
             let low = string_downcase((al_at(mr, 0)).to_string());
             if owners.contains_key(low) {
                 cons(None, concat("Trait error: duplicate trait method name ", low))
@@ -21777,27 +23517,126 @@ fn xal_t9c_parse_methods(ms: Val, tname: Symbol, tvlow: String, owners: HashMap<
     }
 }
 
-/// Validates a `(trait (Name tyvar) spec ...)` declaration and returns its record with the updated owner map.
+/// Recognizes a trait body element written as a full `(def ...)`, which declares a DEFAULT method.
+// local
+fn xal_t9c_dflt_method_p(m: Val) -> bool {
+    let h = xal_t9c_head(m);
+    ((h == "def") || (h == "defun"))
+}
+
+/// Splits an optional leading `:super <supertraits>` option off a trait body, returning the lowercased
+/// supertrait names and the remaining method list.
+// local
+fn xal_t9c_split_super(xs: Val, tname: Symbol, tvlow: String) -> XalResPair {
+    if (!(pairp(xs) && al_truthy(&(xal_mod_super_kw_p(head(xs)))))) {
+        cons(true, cons(None, xs))
+    } else if (!pairp(tail(xs))) {
+        cons(None, concat("Trait error: :super of trait ", tname.to_string(), " needs a supertrait list"))
+    } else {
+        xal_let_ok((_a(xal_t9c_super_args_ok_p(head(tail(xs)), tname, tvlow)))(ss(xal_t9c_super_names(head(tail(xs)), tname, None))), cons(true, cons(ss, tail(tail(xs)))))
+    }
+}
+
+/// A supertrait must be applied to the trait's OWN type variable: `:super (Eq a)` on `(trait (Ord a) ...)`,
+/// never `(Eq i64)` or `(Eq b)`, which would name an unrelated instance.
+// local
+fn xal_t9c_super_args_ok_p(ss: Val, tname: Symbol, tvlow: String) -> XalResPair {
+    if (!pairp(ss)) {
+        cons(true, None)
+    } else if (symbolp(head(ss)) && (!head(ss).is_none()) && (!(al_eq(head(ss), true)))) {
+        if ((xal_proper_list_len(ss) == 2) &&
+            symbolp(nth(1, ss)) &&
+            (string_downcase((nth(1, ss)).to_string()) == tvlow)) {
+            cons(true, None)
+        } else {
+            cons(
+                None,
+                concat("Trait error: supertrait ", format_sexp(ss), " of trait ", tname.to_string(), " must be applied to the trait type parameter ", tvlow)
+            )
+        }
+    } else {
+        xal_t9c_super_args_list_ok_p(ss, tname, tvlow)
+    }
+}
+
+/// Checks every element of a `:super ((Eq a) (Show a))` list.
+// local
+fn xal_t9c_super_args_list_ok_p(ss: Val, tname: Symbol, tvlow: String) -> XalResPair {
+    if (!pairp(ss)) {
+        cons(true, None)
+    } else {
+        xal_let_ok((_r(xal_t9c_super_args_ok_p(head(ss), tname, tvlow)))(), xal_t9c_super_args_list_ok_p(tail(ss), tname, tvlow))
+    }
+}
+
+/// Reads one `:super` argument, accepting a single `(Eq a)` application or a list of them, and returning the
+/// lowercased supertrait names.
+// local
+fn xal_t9c_super_names(ss: Val, tname: Symbol, acc: Vec<String>) -> XalResPair {
+    if (pairp(ss) &&
+        al_truthy(&(xal_proper_list_p(ss))) &&
+        symbolp(head(ss)) &&
+        (!head(ss).is_none()) &&
+        (!(al_eq(head(ss), true)))) {
+        cons(true, vec![string_downcase(head(ss).to_string())])
+    } else if ss.is_none() {
+        cons(None, concat("Trait error: empty :super list on trait ", tname.to_string()))
+    } else if pairp(ss) {
+        xal_t9c_super_names_loop(ss, tname, None)
+    } else if (symbolp(ss) && (!ss.is_none())) {
+        cons(true, vec![string_downcase(ss.to_string())])
+    } else {
+        cons(None, concat("Trait error: malformed :super list on trait ", tname.to_string()))
+    }
+}
+
+/// Reads every element of a `:super ((Eq a) (Show a))` list.
+// local
+fn xal_t9c_super_names_loop(ss: Val, tname: Symbol, acc: Vec<String>) -> XalResPair {
+    if ss.is_none() {
+        cons(true, reverse(acc))
+    } else if (!pairp(ss)) {
+        cons(None, concat("Trait error: malformed :super list on trait ", tname.to_string()))
+    } else {
+        let s = head(ss);
+        if (pairp(s) && al_truthy(&(xal_proper_list_p(s))) && symbolp(head(s)) && (!head(s).is_none())) {
+            xal_t9c_super_names_loop(tail(ss), tname, cons(string_downcase(head(s).to_string()), acc))
+        } else if (symbolp(s) && (!s.is_none()) && (!(al_eq(s, true)))) {
+            xal_t9c_super_names_loop(tail(ss), tname, cons(string_downcase(s.to_string()), acc))
+        } else {
+            cons(None, concat("Trait error: malformed supertrait in :super of trait ", tname.to_string()))
+        }
+    }
+}
+
+/// Validates a `(trait (Name tyvar) [:super ...] spec ...)` declaration and returns its record with the updated owner map.
 // local
 fn xal_t9c_parse_trait(f: Val, owners: HashMap<String, String>, decls: HashMap<String, bool>) -> XalResPair {
-    let hdr = (if (al_truthy(xal_proper_list_p(f)) && pairp(tail(f))) { head(tail(f)) } else { None });
-    if (!(al_truthy(xal_proper_list_p(f)) && (xal_proper_list_len(f) >= 3))) {
+    let hdr = (if (al_truthy(&(xal_proper_list_p(f))) && pairp(tail(f))) { head(tail(f)) } else { None });
+    if (!(al_truthy(&(xal_proper_list_p(f))) && (xal_proper_list_len(f) >= 3))) {
         cons(None, "Trait error: a trait needs a (TraitName tyvar) header and at least one method spec")
     } else if (!(pairp(hdr) &&
-        al_truthy(xal_proper_list_p(hdr)) &&
+        al_truthy(&(xal_proper_list_p(hdr))) &&
         (xal_proper_list_len(hdr) == 2) &&
         symbolp(head(hdr)) &&
         (!head(hdr).is_none()) &&
         (!(al_eq(head(hdr), true))))) {
         cons(None, "Trait error: malformed trait header, expected (TraitName tyvar)")
-    } else if (al_truthy(xal_known_type_sym_p(head(hdr))) ||
-        al_truthy(xal_reserved_type_name_p(head(hdr))) ||
-        (xal_last_slash_loop(string_downcase(head(hdr).to_string()), 0, -1) >= 0)) {
+    } else if (al_truthy(&(xal_decl_reserved_type_name_p(head(hdr)))) ||
+        (al_truthy(&(xal_known_type_sym_p(head(hdr)))) && (!al_truthy(&(xal_num_type_p(head(hdr)))))) ||
+        al_truthy(&({
+            let low = string_downcase(head(hdr).to_string());
+            ((xal_last_slash_loop(low, 0, -1) >= 0) && (!al_truthy(&(xal_t9c_qual_name_p(low)))))
+        }))) {
         cons(None, concat("Trait error: invalid trait name ", head(hdr).to_string()))
-    } else if (!al_truthy(xal_tparam_sym_valid_p(head(tail(hdr))))) {
+    } else if (!al_truthy(&(xal_tparam_sym_valid_p(head(tail(hdr)))))) {
         cons(None, concat("Trait error: invalid trait type parameter ", head(tail(hdr)).to_string()))
     } else {
-        xal_let_ok((mr(xal_t9c_parse_methods(tail(tail(f)), head(hdr), string_downcase(head(tail(hdr)).to_string()), owners, decls, None)))(), cons(true, cons(vec![head(hdr), head(tail(hdr)), head(mr)], tail(mr))))
+        xal_let_ok((sr(xal_t9c_split_super(tail(tail(f)), head(hdr), string_downcase(head(tail(hdr)).to_string()))))(), if tail(sr).is_none() {
+            cons(None, concat("Trait error: trait ", head(hdr).to_string(), " declares no method"))
+        } else {
+            xal_let_ok((mr(xal_t9c_parse_methods(tail(sr), head(hdr), string_downcase(head(tail(hdr)).to_string()), owners, decls, None)))(), cons(true, cons(vec![head(hdr), head(tail(hdr)), head(mr), head(sr)], tail(mr))))
+        })
     }
 }
 
@@ -21849,7 +23688,7 @@ fn xal_t9c_missing_method(ms: Vec<Val>, got: HashMap<String, bool>) -> Option<St
 fn xal_t9c_parse_member(d: Val, what: String) -> XalResPair {
     if (!(xal_t9c_head(d) == "def")) {
         cons(None, concat("Trait error: every member of ", what, " must be a `def` form"))
-    } else if (!(al_truthy(xal_proper_list_p(d)) && (xal_proper_list_len(d) >= 5))) {
+    } else if (!(al_truthy(&(xal_proper_list_p(d))) && (xal_proper_list_len(d) >= 5))) {
         cons(None, concat("Trait error: malformed member def in ", what))
     } else if (!(symbolp(head(tail(d))) && (!head(tail(d)).is_none()) && (!(al_eq(head(tail(d)), true))))) {
         cons(None, concat("Trait error: a member of ", what, " must have a plain method name"))
@@ -21858,7 +23697,7 @@ fn xal_t9c_parse_member(d: Val, what: String) -> XalResPair {
             None,
             concat("Trait error: member ", head(tail(d)).to_string(), " of ", what, " needs an explicit -> return type")
         )
-    } else if al_truthy(xal_t9c_has_bang(d)) {
+    } else if al_truthy(&(xal_t9c_has_bang(d))) {
         cons(
             None,
             concat("Trait error: member ", head(tail(d)).to_string(), " of ", what, " may not carry an effect tag")
@@ -21901,7 +23740,7 @@ fn xal_t9c_contract_targets(ips: Val, acc: HashMap<String, bool>) -> HashMap<Str
 // local
 fn xal_t9c_sc_binder(bv: Val, psub: HashMap<String, Val>, tsub: HashMap<String, Val>, targets: HashMap<String, bool>, seq: i64) -> Vec<Val> {
     let typed = if pairp(bv) {
-        if al_truthy(xal_proper_list_p(bv)) {
+        if al_truthy(&(xal_proper_list_p(bv))) {
             ((xal_proper_list_len(bv) == 2) && (symbolp(head(bv)) && (!head(bv).is_none())))
         } else {
             None
@@ -21909,15 +23748,15 @@ fn xal_t9c_sc_binder(bv: Val, psub: HashMap<String, Val>, tsub: HashMap<String, 
     } else {
         None
     };
-    let nm = (if al_truthy(typed) { head(bv) } else { (if (symbolp(bv) && (!bv.is_none())) { bv } else { None }) });
+    let nm = (if al_truthy(&(typed)) { head(bv) } else { (if (symbolp(bv) && (!bv.is_none())) { bv } else { None }) });
     if nm.is_none() {
         vec![bv, psub, targets, seq]
     } else {
         let low = string_downcase(nm.to_string());
-        let nt = (if al_truthy(typed) { xal_t9c_subst(nth(1, bv), tsub) } else { None });
+        let nt = (if al_truthy(&(typed)) { xal_t9c_subst(nth(1, bv), tsub) } else { None });
         if targets.contains_key(low) {
             let fresh = string_to_symbol(concat("__xat_cv_", seq.to_string()));
-            let nbv = (if al_truthy(typed) { vec![fresh, nt] } else { fresh });
+            let nbv = (if al_truthy(&(typed)) { vec![fresh, nt] } else { fresh });
             vec![
                 nbv,
                 map_put(psub, low, fresh),
@@ -21925,7 +23764,7 @@ fn xal_t9c_sc_binder(bv: Val, psub: HashMap<String, Val>, tsub: HashMap<String, 
                 al_wrap((seq + 1))
             ]
         } else {
-            let nbv = (if al_truthy(typed) { vec![nm, nt] } else { nm });
+            let nbv = (if al_truthy(&(typed)) { vec![nm, nt] } else { nm });
             vec![nbv, (if psub.contains_key(low) { map_del(psub, low) } else { psub }), targets, seq]
         }
     }
@@ -21958,7 +23797,7 @@ fn xal_t9c_sc_pat(pat: Val, psub: HashMap<String, Val>, targets: HashMap<String,
         } else {
             vec![pat, (if psub.contains_key(low) { map_del(psub, low) } else { psub }), targets, seq]
         }
-    } else if (pairp(pat) && al_truthy(xal_proper_list_p(pat))) {
+    } else if (pairp(pat) && al_truthy(&(xal_proper_list_p(pat)))) {
         if (symbolp(head(pat)) &&
             (!head(pat).is_none()) &&
             (al_eq(head(pat), sym("quote")) || al_eq(head(pat), sym("quasiquote")))) {
@@ -22002,14 +23841,14 @@ fn xal_t9c_sc_binds(bs: Val, ipsub: HashMap<String, Val>, cpsub: HashMap<String,
     if (!pairp(bs)) {
         vec![xal_rev_append(acc, bs), cpsub, targets, cnt]
     } else if (!(pairp(head(bs)) &&
-        al_truthy(xal_proper_list_p(head(bs))) &&
+        al_truthy(&(xal_proper_list_p(head(bs)))) &&
         (xal_proper_list_len(head(bs)) == 2))) {
         xal_t9c_sc_binds(tail(bs), ipsub, cpsub, tsub, targets, seq, cnt, cons(head(bs), acc))
     } else {
         let b = head(bs);
         let ir = xal_t9c_subst_contract(nth(1, b), ipsub, tsub, targets, cnt);
         let br = xal_t9c_sc_binder(head(b), cpsub, tsub, targets, tail(ir));
-        xal_t9c_sc_binds(tail(bs), (if al_truthy(seq) { al_at(br, 1) } else { ipsub }), al_at(br, 1), tsub, al_at(br, 2), seq, al_at(br, 3), cons(vec![al_at(br, 0), head(ir)], acc))
+        xal_t9c_sc_binds(tail(bs), (if al_truthy(&(seq)) { al_at(br, 1) } else { ipsub }), al_at(br, 1), tsub, al_at(br, 2), seq, al_at(br, 3), cons(vec![al_at(br, 0), head(ir)], acc))
     }
 }
 
@@ -22026,13 +23865,13 @@ fn xal_t9c_sc_match_cls(cls: Val, psub: HashMap<String, Val>, tsub: HashMap<Stri
             xal_t9c_sc_match_cls(tail(cls), psub, tsub, targets, seq, cons(head(cls), acc))
         } else {
             let pr = xal_t9c_sc_pat(al_at(sp, 1), psub, targets, seq);
-            let gr = if al_truthy(al_at(sp, 2)) {
+            let gr = if al_truthy(&(al_at(sp, 2))) {
                 xal_t9c_subst_contract(al_at(sp, 3), al_at(pr, 1), tsub, al_at(pr, 2), al_at(pr, 3))
             } else {
                 cons(None, al_at(pr, 3))
             };
             let br = xal_t9c_sc_list(al_at(sp, 4), al_at(pr, 1), tsub, al_at(pr, 2), tail(gr), None);
-            let cl2 = if al_truthy(al_at(sp, 2)) {
+            let cl2 = if al_truthy(&(al_at(sp, 2))) {
                 cons(al_at(pr, 0), cons(head(tail(head(cls))), cons(head(gr), head(br))))
             } else {
                 cons(al_at(pr, 0), head(br))
@@ -22049,7 +23888,7 @@ fn xal_t9c_sc_case_cls(cls: Val, psub: HashMap<String, Val>, tsub: HashMap<Strin
         cons(reverse(acc), seq)
     } else if (!pairp(cls)) {
         cons(xal_rev_append(acc, cls), seq)
-    } else if (!(pairp(head(cls)) && al_truthy(xal_proper_list_p(head(cls))))) {
+    } else if (!(pairp(head(cls)) && al_truthy(&(xal_proper_list_p(head(cls)))))) {
         xal_t9c_sc_case_cls(tail(cls), psub, tsub, targets, seq, cons(head(cls), acc))
     } else {
         let br = xal_t9c_sc_list(tail(head(cls)), psub, tsub, targets, seq, None);
@@ -22064,7 +23903,7 @@ fn xal_t9c_sc_cond_cls(cls: Val, psub: HashMap<String, Val>, tsub: HashMap<Strin
         cons(reverse(acc), seq)
     } else if (!pairp(cls)) {
         cons(xal_rev_append(acc, cls), seq)
-    } else if (!(pairp(head(cls)) && al_truthy(xal_proper_list_p(head(cls))))) {
+    } else if (!(pairp(head(cls)) && al_truthy(&(xal_proper_list_p(head(cls)))))) {
         xal_t9c_sc_cond_cls(tail(cls), psub, tsub, targets, seq, cons(head(cls), acc))
     } else {
         let br = xal_t9c_sc_list(head(cls), psub, tsub, targets, seq, None);
@@ -22081,7 +23920,7 @@ fn xal_t9c_subst_contract(e: Val, psub: HashMap<String, Val>, tsub: HashMap<Stri
         cons((if psub.contains_key(low) { psub.get(low) } else { e }), seq)
     } else if (!pairp(e)) {
         cons(e, seq)
-    } else if (!al_truthy(xal_proper_list_p(e))) {
+    } else if (!al_truthy(&(xal_proper_list_p(e)))) {
         cons(e, seq)
     } else if (al_eq(head(e), sym("quote")) ||
         al_eq(head(e), sym("quasiquote")) ||
@@ -22097,8 +23936,8 @@ fn xal_t9c_subst_contract(e: Val, psub: HashMap<String, Val>, tsub: HashMap<Stri
             let pr = xal_t9c_sc_binders(head(tail(e)), psub, tsub, targets, seq, None);
             let rest = tail(tail(e));
             let hasr = (pairp(rest) && (al_eq(head(rest), sym("->")) && pairp(tail(rest))));
-            let pre = (if al_truthy(hasr) { vec![sym("->"), xal_t9c_subst(nth(1, rest), tsub)] } else { None });
-            let bod = xal_t9c_sc_list((if al_truthy(hasr) { tail(tail(rest)) } else { rest }), al_at(pr, 1), tsub, al_at(pr, 2), al_at(pr, 3), None);
+            let pre = (if al_truthy(&(hasr)) { vec![sym("->"), xal_t9c_subst(nth(1, rest), tsub)] } else { None });
+            let bod = xal_t9c_sc_list((if al_truthy(&(hasr)) { tail(tail(rest)) } else { rest }), al_at(pr, 1), tsub, al_at(pr, 2), al_at(pr, 3), None);
             cons(cons(head(e), cons(al_at(pr, 0), xal_append_fast(pre, head(bod)))), tail(bod))
         } else if (((hn == "bind") || (hn == "mv-let")) && pairp(tail(e)) && pairp(tail(tail(e)))) {
             let prod = xal_t9c_subst_contract(nth(2, e), psub, tsub, targets, seq);
@@ -22150,16 +23989,17 @@ fn xal_t9c_zenc(s: String) -> String {
 }
 
 /// The compiler's impl helper name `__xat_impl_<trait>_<type>_<method>`, so an extracted theorem names the very
-/// function the compiled binary calls.
+/// function the compiled binary calls.  The trait component carries the qualified `m/ord`, while the method
+/// component uses the unqualified BASE name `cmp`, matching `xa-tr-base-name`.
 // local
 fn xal_t9c_impl_name(tlow: String, ty: String, mlow: String) -> Symbol {
-    string_to_symbol(concat("__xat_impl_", xal_t9c_zenc(tlow), "_", xal_t9c_zenc(ty), "_", xal_t9c_zenc(mlow)))
+    string_to_symbol(concat("__xat_impl_", xal_t9c_zenc(tlow), "_", xal_t9c_zenc(ty), "_", xal_t9c_zenc(xal_t9c_base_name(mlow))))
 }
 
 /// Checks one impl member against its trait method and lowers it to a concrete `__xat_impl_...` defun whose
 /// trait contracts, renamed positionally without variable capture, precede the impl's own contracts and body.
 // local
-fn xal_t9c_lower_member(mem: Val, trec: Vec<Val>, tlow: String, ctys: String, what: String) -> XalResPair {
+fn xal_t9c_lower_member(mem: Val, trec: Vec<Val>, tlow: String, ctys: String, hty: Val, what: String) -> XalResPair {
     xal_let_ok((mr(xal_t9c_parse_member(mem, what)))(), {
         let mlow = string_downcase((al_at(mr, 0)).to_string());
         let tm = xal_t9c_find_method(al_at(trec, 2), mlow);
@@ -22168,15 +24008,15 @@ fn xal_t9c_lower_member(mem: Val, trec: Vec<Val>, tlow: String, ctys: String, wh
         } else if (!(xal_proper_list_len(al_at(mr, 1)) == xal_proper_list_len(al_at(tm, 1)))) {
             cons(None, concat("Trait error: ", what, " method ", mlow, " has the wrong parameter count"))
         } else {
-            let tsub = map_put(HashMap::new(), string_downcase((al_at(trec, 1)).to_string()), string_to_symbol(ctys));
+            let tsub = map_put(HashMap::new(), string_downcase((al_at(trec, 1)).to_string()), hty);
             let wantp = xal_t9c_subst(al_at(tm, 1), tsub);
             let wantr = xal_t9c_subst(al_at(tm, 2), tsub);
-            if (!(al_truthy(xal_t9c_param_types_eq_p(wantp, al_at(mr, 1))))) {
+            if (!(al_truthy(&(xal_t9c_param_types_eq_p(wantp, al_at(mr, 1)))))) {
                 cons(
                     None,
                     concat("Trait error: ", what, " method ", mlow, " has a parameter type that differs from the trait signature")
                 )
-            } else if (!(al_truthy(xal_t9c_type_eq_p(wantr, al_at(mr, 2))))) {
+            } else if (!(al_truthy(&(xal_t9c_type_eq_p(wantr, al_at(mr, 2)))))) {
                 cons(
                     None,
                     concat("Trait error: ", what, " method ", mlow, " has a return type that differs from the trait signature")
@@ -22212,58 +24052,209 @@ fn xal_t9c_lower_member(mem: Val, trec: Vec<Val>, tlow: String, ctys: String, wh
 
 /// Lowers every member of one impl block in source order, rejecting duplicate members.
 // local
-fn xal_t9c_lower_members(ms: Val, trec: Vec<Val>, tlow: String, ctys: String, what: String, got: HashMap<String, bool>, acc: Vec<Val>) -> XalResPair {
+fn xal_t9c_lower_members(ms: Val, trec: Vec<Val>, tlow: String, ctys: String, hty: Val, what: String, got: HashMap<String, bool>, acc: Vec<Val>) -> XalResPair {
     if ms.is_none() {
         cons(true, cons(reverse(acc), got))
     } else if (!pairp(ms)) {
         cons(None, concat("Trait error: malformed member list in ", what))
     } else {
-        xal_let_ok((lr(xal_t9c_lower_member(head(ms), trec, tlow, ctys, what)))(), if got.contains_key(head(lr)) {
+        xal_let_ok((lr(xal_t9c_lower_member(head(ms), trec, tlow, ctys, hty, what)))(), if got.contains_key(head(lr)) {
             cons(None, concat("Trait error: duplicate member ", head(lr), " in ", what))
         } else {
-            xal_t9c_lower_members(tail(ms), trec, tlow, ctys, what, map_put(got, head(lr), true), cons(tail(lr), acc))
+            xal_t9c_lower_members(tail(ms), trec, tlow, ctys, hty, what, map_put(got, head(lr), true), cons(tail(lr), acc))
+        })
+    }
+}
+
+/// The lowercased supertrait names of a parsed trait record (empty for a trait with no `:super`).
+// local
+fn xal_t9c_trait_supers(trec: Vec<Val>) -> Vec<String> {
+    if (trec.len() >= 4) {
+        al_at(trec, 3)
+    } else {
+        None
+    }
+}
+
+/// The default body of a trait method record, or nil for a bodyless spec.
+// local
+fn xal_t9c_method_body(m: Vec<Val>) -> Val {
+    if (m.len() >= 5) {
+        al_at(m, 4)
+    } else {
+        None
+    }
+}
+
+/// Worklist closure over the supertrait relation: every name must be a declared trait, and the bounded fuel
+/// makes the walk total even on a malformed table.
+// local
+fn xal_t9c_closure_loop(work: Vec<String>, traits: HashMap<String, Val>, fuel: i64, seen: HashMap<String, bool>, acc: Vec<String>) -> XalResPair {
+    if work.is_none() {
+        cons(true, reverse(acc))
+    } else if (fuel <= 0) {
+        cons(None, "Trait error: supertrait chain is too deep")
+    } else if (!traits.contains_key(head(work))) {
+        cons(None, concat("Trait error: undeclared supertrait ", head(work)))
+    } else if seen.contains_key(head(work)) {
+        xal_t9c_closure_loop(tail(work), traits, al_wrap((fuel - 1)), seen, acc)
+    } else {
+        xal_t9c_closure_loop(xal_append_fast(xal_t9c_trait_supers(traits.get(head(work))), tail(work)), traits, al_wrap((fuel - 1)), map_put(seen, head(work), true), cons(head(work), acc))
+    }
+}
+
+/// Transitive supertrait closure of one trait's direct supertraits.
+// local
+fn xal_t9c_supers_of(tlow: String, traits: HashMap<String, Val>) -> XalResPair {
+    xal_t9c_closure_loop(xal_t9c_trait_supers(traits.get(tlow)), traits, 512, HashMap::new(), None)
+}
+
+/// Rejects an undeclared supertrait and any supertrait cycle (a trait that is its own supertrait).
+// local
+fn xal_t9c_check_supers(keys: Vec<String>, traits: HashMap<String, Val>) -> XalResPair {
+    if keys.is_none() {
+        cons(true, None)
+    } else {
+        xal_let_ok((cl(xal_t9c_supers_of(head(keys), traits)))(), if al_truthy(&(xal_t9c_str_mem_p(head(keys), cl))) {
+            cons(None, concat("Trait error: supertrait cycle involving trait ", head(keys)))
+        } else {
+            xal_t9c_check_supers(tail(keys), traits)
+        })
+    }
+}
+
+/// Collects every `(impl (Trait Ty) ...)` pair of the program, so an impl's supertrait obligations can be
+/// checked against impls declared later in the file.
+// local
+fn xal_t9c_impl_pairs(forms: Val, mts: HashMap<String, bool>, acc: Vec<Val>) -> Vec<Val> {
+    if (!pairp(forms)) {
+        reverse(acc)
+    } else {
+        let f = head(forms);
+        if ((!(al_eq(xal_t9c_kind(f), sym("impl")))) || al_truthy(&(xal_t9c_param_impl_p(f)))) {
+            xal_t9c_impl_pairs(tail(forms), mts, acc)
+        } else {
+            let hdr = (if (al_truthy(&(xal_proper_list_p(f))) && pairp(tail(f))) { head(tail(f)) } else { None });
+            xal_t9c_impl_pairs(tail(forms), mts, (if (!(pairp(hdr) &&
+                al_truthy(&(xal_proper_list_p(hdr))) &&
+                (xal_proper_list_len(hdr) == 2) &&
+                symbolp(head(hdr)) &&
+                (!head(hdr).is_none()))) { acc } else { (if (symbolp(nth(1, hdr)) && (!(nth(1, hdr)).is_none())) { cons(cons(string_downcase(head(hdr).to_string()), string_downcase((nth(1, hdr)).to_string())), acc) } else { (if pairp(nth(1, hdr)) { cons(
+                cons(
+                    string_downcase(head(hdr).to_string()),
+                    xal_t9c_ty_key(xal_t9c_ty_of(nth(1, hdr), HashMap::new(), mts))
+                ),
+                acc
+            ) } else { acc }) }) }))
+        }
+    }
+}
+
+/// Tests membership of a `(trait . type)` impl pair in the program's collected impl list.
+// local
+fn xal_t9c_pair_mem_p(tlow: String, ty: String, ps: Vec<Val>) -> bool {
+    if ps.is_none() {
+        None
+    } else if ((head(head(ps)) == tlow) && (tail(head(ps)) == ty)) {
+        true
+    } else {
+        xal_t9c_pair_mem_p(tlow, ty, tail(ps))
+    }
+}
+
+/// Every supertrait of an implemented trait must itself be implemented for the same concrete type.
+// local
+fn xal_t9c_check_super_impls_1(sups: Vec<String>, ty: String, tlow: String, ps: Vec<Val>) -> XalResPair {
+    if sups.is_none() {
+        cons(true, None)
+    } else if al_truthy(&(xal_t9c_pair_mem_p(head(sups), ty, ps))) {
+        xal_t9c_check_super_impls_1(tail(sups), ty, tlow, ps)
+    } else {
+        cons(
+            None,
+            concat("Trait error: impl of trait ", tlow, " for ", ty, " needs an impl of its supertrait ", head(sups), " for ", ty)
+        )
+    }
+}
+
+/// Checks the supertrait obligation of every impl in the program.
+// local
+fn xal_t9c_check_super_impls(ps: Vec<Val>, all: Vec<Val>, traits: HashMap<String, Val>) -> XalResPair {
+    if ps.is_none() {
+        cons(true, None)
+    } else {
+        let tlow = head(head(ps));
+        if (!traits.contains_key(tlow)) {
+            xal_t9c_check_super_impls(tail(ps), all, traits)
+        } else {
+            xal_let_ok((sups(xal_t9c_supers_of(tlow, traits)))(_r(xal_t9c_check_super_impls_1(sups, tail(head(ps)), tlow, all))), xal_t9c_check_super_impls(tail(ps), all, traits))
+        }
+    }
+}
+
+/// Instantiates every trait default method an impl omitted, at the impl's concrete type, and lowers it like an
+/// ordinary member so the trait's contracts are verified at that type; a bodyless method stays mandatory.
+// local
+fn xal_t9c_add_defaults(ms: Vec<Val>, trec: Vec<Val>, tlow: String, ctys: String, hty: Val, what: String, got: HashMap<String, bool>, acc: Vec<Val>) -> XalResPair {
+    if ms.is_none() {
+        cons(true, reverse(acc))
+    } else if got.contains_key(string_downcase((al_at(head(ms), 0)).to_string())) {
+        xal_t9c_add_defaults(tail(ms), trec, tlow, ctys, hty, what, got, acc)
+    } else if xal_t9c_method_body(head(ms)).is_none() {
+        cons(
+            None,
+            concat("Trait error: ", what, " is missing method ", string_downcase((al_at(head(ms), 0)).to_string()))
+        )
+    } else {
+        let m = head(ms);
+        let tvlow = string_downcase((al_at(trec, 1)).to_string());
+        let tsub = map_put(HashMap::new(), tvlow, hty);
+        let tvset = map_put(HashMap::new(), tvlow, true);
+        let nps = xal_t9c_subst_binders(al_at(m, 1), tsub, None);
+        let nret = xal_t9c_subst(al_at(m, 2), tsub);
+        xal_let_ok((nbody(xal_t9c_inst_list(xal_t9c_method_body(m), tsub, tvset, None)))(), {
+            let synth = cons(sym("def"), cons(al_at(m, 0), cons(nps, cons(sym("->"), cons(nret, nbody)))));
+            xal_let_ok((lr(xal_t9c_lower_member(synth, trec, tlow, ctys, hty, what)))(), xal_t9c_add_defaults(tail(ms), trec, tlow, ctys, hty, what, got, cons(tail(lr), acc)))
         })
     }
 }
 
 /// Validates an `(impl (Trait Ty) def ...)` block and returns its key together with the generated defuns.
+/// `Ty` is a type NAME or, for a monomorphized parameterized impl, a concrete container type expression
+/// whose canonical key (`(list i64)`) becomes the type component of the lowered helper names.
 // local
-fn xal_t9c_lower_impl(f: Val, traits: HashMap<String, Val>, impls: HashMap<String, bool>, mts: HashMap<String, bool>) -> XalResPair {
-    let hdr = (if (al_truthy(xal_proper_list_p(f)) && pairp(tail(f))) { head(tail(f)) } else { None });
-    if (!(al_truthy(xal_proper_list_p(f)) && (xal_proper_list_len(f) >= 2))) {
+fn xal_t9c_lower_impl(f: Val, traits: HashMap<String, Val>, impls: HashMap<String, bool>, mts: HashMap<String, bool>, gen: bool) -> XalResPair {
+    let hdr = (if (al_truthy(&(xal_proper_list_p(f))) && pairp(tail(f))) { head(tail(f)) } else { None });
+    if (!(al_truthy(&(xal_proper_list_p(f))) && (xal_proper_list_len(f) >= 2))) {
         cons(None, "Trait error: malformed impl block")
     } else if (!(pairp(hdr) &&
-        al_truthy(xal_proper_list_p(hdr)) &&
+        al_truthy(&(xal_proper_list_p(hdr))) &&
         (xal_proper_list_len(hdr) == 2) &&
         symbolp(head(hdr)) &&
         (!head(hdr).is_none()) &&
-        symbolp(nth(1, hdr)) &&
-        (!(nth(1, hdr)).is_none()))) {
+        ((symbolp(nth(1, hdr)) && (!(nth(1, hdr)).is_none())) ||
+            (pairp(nth(1, hdr)) && al_truthy(&(xal_proper_list_p(nth(1, hdr)))))))) {
         cons(None, "Trait error: malformed impl header, expected (TraitName ConcreteType)")
     } else {
         let tlow = string_downcase(head(hdr).to_string());
-        let ctys = string_downcase((nth(1, hdr)).to_string());
+        let hty = nth(1, hdr);
+        let cty = xal_t9c_ty_of(hty, HashMap::new(), mts);
+        let ctys = (if symbolp(hty) { string_downcase(hty.to_string()) } else { (if cty.is_none() { format_sexp(hty) } else { xal_t9c_ty_key(cty) }) });
         let what = concat("impl (", tlow, " ", ctys, ")");
         let key = concat(tlow, "/", ctys);
         if (!traits.contains_key(tlow)) {
             cons(None, concat("Trait error: impl of undeclared trait ", tlow))
-        } else if (!(al_truthy(xal_t9c_concrete_ty_p(ctys, mts)))) {
+        } else if (!(al_truthy(&(xal_t9c_concrete_ty_p(cty, mts))) ||
+            (al_truthy(&(gen)) && al_truthy(&(xal_t9c_container_ty_p(cty, mts)))))) {
             cons(
                 None,
-                concat("Trait error: unmodeled trait type ", ctys, "; only i64, bool, str and declared pure struct or data types whose fields are", " themselves modelled may carry an impl")
+                concat("Trait error: unmodeled trait type ", ctys, "; only i64, bool, str and declared pure struct or data types whose fields are", " themselves modelled may carry an impl, and a container type only through a", " parameterized impl")
             )
         } else if impls.contains_key(key) {
             cons(None, concat("Trait error: duplicate impl of trait ", tlow, " for ", ctys))
         } else {
             let trec = traits.get(tlow);
-            xal_let_ok((lr(xal_t9c_lower_members(tail(tail(f)), trec, tlow, ctys, what, HashMap::new(), None)))(), {
-                let miss = xal_t9c_missing_method(al_at(trec, 2), tail(lr));
-                if (!miss.is_none()) {
-                    cons(None, concat("Trait error: ", what, " is missing method ", miss))
-                } else {
-                    cons(true, cons(key, head(lr)))
-                }
-            })
+            xal_let_ok((lr(xal_t9c_lower_members(tail(tail(f)), trec, tlow, ctys, hty, what, HashMap::new(), None)))(), xal_let_ok((dr(xal_t9c_add_defaults(al_at(trec, 2), trec, tlow, ctys, hty, what, tail(lr), None)))(), cons(true, cons(key, xal_append_fast(head(lr), dr)))))
         }
     }
 }
@@ -22292,6 +24283,17 @@ fn xal_t9c_parse_bounds(ts: Val, fname: Symbol, tv: Val, traits: HashMap<String,
     }
 }
 
+/// Closes a type variable's declared trait bounds under the supertrait relation: a bound `Ord` whose
+/// `:super` names `Eq` grants `Eq` on that variable inside the constrained generic.
+// local
+fn xal_t9c_close_bounds(bs: Vec<String>, traits: HashMap<String, Val>) -> XalResPair {
+    if bs.is_none() {
+        cons(true, bs)
+    } else {
+        xal_t9c_closure_loop(bs, traits, 512, HashMap::new(), None)
+    }
+}
+
 /// Parses a constrained generic header, partitioning `(tyvar Trait ...)` constraints from preserved `!e` binders
 /// and rejecting a bare value type parameter or a constraint naming an undeclared or duplicate trait.
 // local
@@ -22300,8 +24302,8 @@ fn xal_t9c_parse_hdr(xs: Val, fname: Symbol, traits: HashMap<String, Val>, seen:
         cons(true, cons(reverse(cacc), reverse(eacc)))
     } else if (!pairp(xs)) {
         cons(None, concat("Trait error: malformed header of generic ", fname.to_string()))
-    } else if al_truthy(xal_sym_bang_p(head(xs))) {
-        if (!al_truthy(xal_eff_var_sym_p(head(xs)))) {
+    } else if al_truthy(&(xal_sym_bang_p(head(xs)))) {
+        if (!al_truthy(&(xal_eff_var_sym_p(head(xs))))) {
             cons(
                 None,
                 concat("Trait error: invalid effect binder ", head(xs).to_string(), " in generic ", fname.to_string())
@@ -22310,7 +24312,7 @@ fn xal_t9c_parse_hdr(xs: Val, fname: Symbol, traits: HashMap<String, Val>, seen:
             xal_t9c_parse_hdr(tail(xs), fname, traits, seen, cacc, cons(head(xs), eacc))
         }
     } else if (!(pairp(head(xs)) &&
-        al_truthy(xal_proper_list_p(head(xs))) &&
+        al_truthy(&(xal_proper_list_p(head(xs)))) &&
         (xal_proper_list_len(head(xs)) >= 2))) {
         cons(
             None,
@@ -22318,7 +24320,7 @@ fn xal_t9c_parse_hdr(xs: Val, fname: Symbol, traits: HashMap<String, Val>, seen:
         )
     } else {
         let tv = head(head(xs));
-        if (!al_truthy(xal_tparam_sym_valid_p(tv))) {
+        if (!al_truthy(&(xal_tparam_sym_valid_p(tv)))) {
             cons(
                 None,
                 concat("Trait error: invalid constrained type parameter ", tv.to_string(), " in generic ", fname.to_string())
@@ -22329,7 +24331,7 @@ fn xal_t9c_parse_hdr(xs: Val, fname: Symbol, traits: HashMap<String, Val>, seen:
                 concat("Trait error: duplicate type parameter ", tv.to_string(), " in generic ", fname.to_string())
             )
         } else {
-            xal_let_ok((bnds(xal_t9c_parse_bounds(tail(head(xs)), fname, tv, traits, HashMap::new(), None)))(), xal_t9c_parse_hdr(tail(xs), fname, traits, map_put(seen, string_downcase(tv.to_string()), true), cons(cons(tv, bnds), cacc), eacc))
+            xal_let_ok((bnds0(xal_t9c_parse_bounds(tail(head(xs)), fname, tv, traits, HashMap::new(), None)))(bnds(xal_t9c_close_bounds(bnds0, traits))), xal_t9c_parse_hdr(tail(xs), fname, traits, map_put(seen, string_downcase(tv.to_string()), true), cons(cons(tv, bnds), cacc), eacc))
         }
     }
 }
@@ -22340,7 +24342,7 @@ fn xal_t9c_parse_hdr(xs: Val, fname: Symbol, traits: HashMap<String, Val>, seen:
 fn xal_t9c_ty_proper_p(ty: Val) -> bool {
     if (!pairp(ty)) {
         true
-    } else if (!al_truthy(xal_proper_list_p(ty))) {
+    } else if (!al_truthy(&(xal_proper_list_p(ty)))) {
         None
     } else {
         xal_t9c_ty_proper_list_p(ty)
@@ -22354,7 +24356,7 @@ fn xal_t9c_ty_proper_list_p(xs: Val) -> bool {
         true
     } else if (!pairp(xs)) {
         None
-    } else if (!al_truthy(xal_t9c_ty_proper_p(head(xs)))) {
+    } else if (!al_truthy(&(xal_t9c_ty_proper_p(head(xs))))) {
         None
     } else {
         xal_t9c_ty_proper_list_p(tail(xs))
@@ -22367,9 +24369,9 @@ fn xal_t9c_params_proper_p(ps: Val, fname: Symbol) -> XalResPair {
     if (!pairp(ps)) {
         cons(true, true)
     } else if (pairp(head(ps)) &&
-        al_truthy(xal_proper_list_p(head(ps))) &&
+        al_truthy(&(xal_proper_list_p(head(ps)))) &&
         (xal_proper_list_len(head(ps)) >= 2) &&
-        (!(al_truthy(xal_t9c_ty_proper_p(nth(1, head(ps))))))) {
+        (!(al_truthy(&(xal_t9c_ty_proper_p(nth(1, head(ps)))))))) {
         cons(
             None,
             concat("Trait error: malformed parameter type in constrained generic ", fname.to_string())
@@ -22382,18 +24384,18 @@ fn xal_t9c_params_proper_p(ps: Val, fname: Symbol) -> XalResPair {
 /// Parses a constrained generic def into `(vec keyword name constraints effects params signature tail)`.
 // local
 fn xal_t9c_parse_generic(f: Val, traits: HashMap<String, Val>, decls: HashMap<String, bool>) -> XalResPair {
-    let hdr = (if (al_truthy(xal_proper_list_p(f)) && pairp(tail(f))) { head(tail(f)) } else { None });
-    if (!(al_truthy(xal_proper_list_p(f)) &&
+    let hdr = (if (al_truthy(&(xal_proper_list_p(f))) && pairp(tail(f))) { head(tail(f)) } else { None });
+    if (!(al_truthy(&(xal_proper_list_p(f))) &&
         (xal_proper_list_len(f) >= 4) &&
         pairp(hdr) &&
-        al_truthy(xal_proper_list_p(hdr)) &&
+        al_truthy(&(xal_proper_list_p(hdr))) &&
         symbolp(head(hdr)) &&
         (!head(hdr).is_none()) &&
         (!(al_eq(head(hdr), true))))) {
         cons(None, "Trait error: malformed constrained generic def")
     } else {
         let fname = head(hdr);
-        if (al_truthy(xal_t9c_reserved_name_p(fname)) ||
+        if (al_truthy(&(xal_t9c_reserved_name_p(fname))) ||
             decls.contains_key(string_downcase(fname.to_string()))) {
             cons(
                 None,
@@ -22404,7 +24406,7 @@ fn xal_t9c_parse_generic(f: Val, traits: HashMap<String, Val>, decls: HashMap<St
                 let rest = tail(tail(tail(f)));
                 let n1 = (if (pairp(rest) && al_eq(head(rest), sym("->")) && pairp(tail(rest))) { 2 } else { 0 });
                 let sp1 = xal_t9c_split_at(rest, n1, None);
-                let n2 = (if (pairp(tail(sp1)) && al_truthy(xal_t9c_eff_spec_p(head(tail(sp1))))) { 1 } else { 0 });
+                let n2 = (if (pairp(tail(sp1)) && al_truthy(&(xal_t9c_eff_spec_p(head(tail(sp1)))))) { 1 } else { 0 });
                 let sp2 = xal_t9c_split_at(tail(sp1), n2, None);
                 cons(
                     true,
@@ -22456,9 +24458,9 @@ fn xal_t9c_inst_name(fname: Symbol, tys: Vec<String>, acc: String) -> String {
 /// Rewrites a binder's declared type while leaving the bound name alone (supporting inline-refined params too).
 // local
 fn xal_t9c_subst_binder(bv: Val, sub: HashMap<String, Val>) -> Val {
-    if (pairp(bv) && al_truthy(xal_proper_list_p(bv)) && (xal_proper_list_len(bv) == 2)) {
+    if (pairp(bv) && al_truthy(&(xal_proper_list_p(bv))) && (xal_proper_list_len(bv) == 2)) {
         vec![head(bv), xal_t9c_subst(nth(1, bv), sub)]
-    } else if (pairp(bv) && al_truthy(xal_proper_list_p(bv)) && (xal_proper_list_len(bv) == 3)) {
+    } else if (pairp(bv) && al_truthy(&(xal_proper_list_p(bv))) && (xal_proper_list_len(bv) == 3)) {
         vec![head(bv), xal_t9c_subst(nth(1, bv), sub), nth(2, bv)]
     } else {
         bv
@@ -22530,7 +24532,7 @@ fn xal_t9c_inst_binds(bs: Val, sub: HashMap<String, Val>, tvset: HashMap<String,
     if (!pairp(bs)) {
         cons(true, xal_rev_append(acc, bs))
     } else if (!(pairp(head(bs)) &&
-        al_truthy(xal_proper_list_p(head(bs))) &&
+        al_truthy(&(xal_proper_list_p(head(bs)))) &&
         (xal_proper_list_len(head(bs)) == 2))) {
         xal_let_ok((r(xal_t9c_inst_expr(head(bs), sub, tvset)))(), xal_t9c_inst_binds(tail(bs), sub, tvset, cons(r, acc)))
     } else {
@@ -22547,8 +24549,8 @@ fn xal_t9c_inst_lambda(e: Val, sub: HashMap<String, Val>, tvset: HashMap<String,
         let ps = xal_t9c_subst_binders(head(tail(e)), sub, None);
         let rest = tail(tail(e));
         let hasr = (pairp(rest) && (al_eq(head(rest), sym("->")) && pairp(tail(rest))));
-        let pre = (if al_truthy(hasr) { vec![sym("->"), xal_t9c_subst(nth(1, rest), sub)] } else { None });
-        let body = (if al_truthy(hasr) { tail(tail(rest)) } else { rest });
+        let pre = (if al_truthy(&(hasr)) { vec![sym("->"), xal_t9c_subst(nth(1, rest), sub)] } else { None });
+        let body = (if al_truthy(&(hasr)) { tail(tail(rest)) } else { rest });
         xal_let_ok((br(xal_t9c_inst_list(body, sub, tvset, None)))(), cons(true, cons(head(e), cons(ps, xal_append_fast(pre, br)))))
     }
 }
@@ -22592,7 +24594,7 @@ fn xal_t9c_has_all_impls_p(tr_list: Vec<String>, ty: String, impls: HashMap<Stri
 fn xal_t9c_impl_types(tr_list: Vec<String>, impls: HashMap<String, bool>, cands: Vec<String>, acc: Vec<String>) -> Vec<String> {
     if cands.is_none() {
         reverse(acc)
-    } else if al_truthy(xal_t9c_has_all_impls_p(tr_list, head(cands), impls)) {
+    } else if al_truthy(&(xal_t9c_has_all_impls_p(tr_list, head(cands), impls))) {
         xal_t9c_impl_types(tr_list, impls, tail(cands), cons(head(cands), acc))
     } else {
         xal_t9c_impl_types(tr_list, impls, tail(cands), acc)
@@ -22702,7 +24704,7 @@ fn xal_t9c_str_mem_p(s: String, xs: Val) -> bool {
 fn xal_t9c_bounds_subset_p(req: Vec<String>, have: Val) -> bool {
     if req.is_none() {
         true
-    } else if (!(al_truthy(xal_t9c_str_mem_p(head(req), have)))) {
+    } else if (!(al_truthy(&(xal_t9c_str_mem_p(head(req), have))))) {
         None
     } else {
         xal_t9c_bounds_subset_p(tail(req), have)
@@ -22712,7 +24714,7 @@ fn xal_t9c_bounds_subset_p(req: Vec<String>, have: Val) -> bool {
 /// The scalars this extractor models exactly, the base case of every modelled type.
 // local
 fn xal_t9c_scalar_ty_p(s: Val) -> bool {
-    (stringp(s) && ((s == "i64") || ((s == "bool") || (s == "str"))))
+    (stringp(s) && ((s == "i64") || ((s == "int") || ((s == "bool") || (s == "str")))))
 }
 
 /// Canonical name of a declared type, type variable or scalar, or nil when the extractor does not model it.
@@ -22722,7 +24724,7 @@ fn xal_t9c_named_ty(ty: Val, tvmap: HashMap<String, Val>, mts: HashMap<String, b
         None
     } else {
         let s = string_downcase(ty.to_string());
-        if al_truthy(xal_t9c_scalar_ty_p(s)) {
+        if al_truthy(&(xal_t9c_scalar_ty_p(s))) {
             s
         } else if tvmap.contains_key(s) {
             s
@@ -22742,7 +24744,7 @@ fn xal_t9c_named_ty(ty: Val, tvmap: HashMap<String, Val>, mts: HashMap<String, b
 fn xal_t9c_ty_of(ty: Val, tvmap: HashMap<String, Val>, mts: HashMap<String, bool>) -> Val {
     if symbolp(ty) {
         xal_t9c_named_ty(ty, tvmap, mts)
-    } else if (!(pairp(ty) && al_truthy(xal_proper_list_p(ty)) && symbolp(head(ty)) && (!head(ty).is_none()))) {
+    } else if (!(pairp(ty) && al_truthy(&(xal_proper_list_p(ty))) && symbolp(head(ty)) && (!head(ty).is_none()))) {
         None
     } else {
         let h = string_downcase(head(ty).to_string());
@@ -22809,7 +24811,7 @@ fn xal_t9c_ty_of(ty: Val, tvmap: HashMap<String, Val>, mts: HashMap<String, bool
 /// Head of a container type value produced by `xal-t9c-ty-of`, or the empty string for a named type.
 // local
 fn xal_t9c_cty_head(ty: Val) -> String {
-    if (pairp(ty) && al_truthy(xal_proper_list_p(ty)) && stringp(head(ty))) {
+    if (pairp(ty) && al_truthy(&(xal_proper_list_p(ty))) && stringp(head(ty))) {
         head(ty)
     } else {
         ""
@@ -22880,7 +24882,7 @@ fn xal_t9c_mts_sfields(fs: Val, acc: Vec<Val>) -> (bool, Val) {
         }
     } else if (!(pairp(fs) &&
         pairp(head(fs)) &&
-        al_truthy(xal_proper_list_p(head(fs))) &&
+        al_truthy(&(xal_proper_list_p(head(fs)))) &&
         (xal_proper_list_len(head(fs)) >= 2) &&
         symbolp(head(head(fs))) &&
         (!head(head(fs)).is_none()))) {
@@ -22910,7 +24912,7 @@ fn xal_t9c_mts_dfields(vars: Val, acc: Vec<Val>) -> (bool, Val) {
     } else if (symbolp(head(vars)) && (!head(vars).is_none()) && (!(al_eq(head(vars), true)))) {
         xal_t9c_mts_dfields(tail(vars), acc)
     } else if (pairp(head(vars)) &&
-        al_truthy(xal_proper_list_p(head(vars))) &&
+        al_truthy(&(xal_proper_list_p(head(vars)))) &&
         symbolp(head(head(vars))) &&
         (!head(head(vars)).is_none())) {
         let r = xal_t9c_mts_sfields(tail(head(vars)), None);
@@ -22959,10 +24961,10 @@ fn xal_t9c_mts_fields_ok_p(tys: Val, cur: HashMap<String, bool>) -> bool {
     } else if (!(symbolp(head(tys)) &&
         (!head(tys).is_none()) &&
         (!(al_eq(head(tys), true))) &&
-        al_truthy({
+        al_truthy(&({
             let s = string_downcase(head(tys).to_string());
             al_or(xal_t9c_scalar_ty_p(s), || cur.contains_key(s))
-        }))) {
+        })))) {
         None
     } else {
         xal_t9c_mts_fields_ok_p(tail(tys), cur)
@@ -22975,7 +24977,7 @@ fn xal_t9c_mts_round(keys: Vec<String>, cands: HashMap<String, Val>, cur: HashMa
     if keys.is_none() {
         acc
     } else {
-        xal_t9c_mts_round(tail(keys), cands, cur, if al_truthy(xal_t9c_mts_fields_ok_p(al_map_get_or(cands, head(keys), None), cur)) {
+        xal_t9c_mts_round(tail(keys), cands, cur, if al_truthy(&(xal_t9c_mts_fields_ok_p(al_map_get_or(cands, head(keys), None), cur))) {
             map_put(acc, head(keys), true)
         } else {
             acc
@@ -23086,7 +25088,7 @@ fn xal_t9c_sops(forms: Val, mts: HashMap<String, bool>, acc: HashMap<String, Val
             if head(r).is_none() {
                 xal_t9c_sops(tail(forms), mts, acc)
             } else {
-                xal_t9c_sops(tail(forms), mts, xal_t9c_sop_fields(nstr, nm, xal_t9c_flat_fields(tail(tail(f)), None), HashMap::new(), mts, map_put(map_put(acc, concat("make-", nstr), nstr), concat(nstr, "-p"), "bool")))
+                xal_t9c_sops(tail(forms), mts, xal_t9c_sop_fields(nstr, nm, xal_t9c_flat_fields(tail(tail(f)), None), HashMap::new(), mts, map_put(map_put(acc, string_downcase(xal_struct_op_sym_make(nm).to_string()), nstr), concat(nstr, "-p"), "bool")))
             }
         } else if (hn == "data") {
             let r = xal_t9c_mts_dfields(tail(tail(f)), None);
@@ -23175,8 +25177,8 @@ fn xal_t9c_psig_sfields(nstr: String, self_: Val, fs: Val, mts: HashMap<String, 
     } else {
         let fd = head(fs);
         let ok = (pairp(fd) && (pairp(tail(fd)) && (symbolp(head(fd)) && (!head(fd).is_none()))));
-        let fnm = (if al_truthy(ok) { string_downcase(head(fd).to_string()) } else { "" });
-        xal_t9c_psig_sfields(nstr, self_, tail(fs), mts, if (!al_truthy(ok)) {
+        let fnm = (if al_truthy(&(ok)) { string_downcase(head(fd).to_string()) } else { "" });
+        xal_t9c_psig_sfields(nstr, self_, tail(fs), mts, if (!al_truthy(&(ok))) {
             acc
         } else {
             map_put(map_put(acc, concat(nstr, "-", fnm), vec![self_]), concat(nstr, "-with-", fnm), vec![self_, cons(xal_t9c_ty_of(nth(1, fd), HashMap::new(), mts), nth(1, fd))])
@@ -23304,11 +25306,11 @@ fn xal_t9c_param_env(ps: Val, tvmap: HashMap<String, Val>, mts: HashMap<String, 
     } else {
         let p = head(ps);
         if (pairp(p) &&
-            al_truthy(xal_proper_list_p(p)) &&
-            al_truthy({
+            al_truthy(&(xal_proper_list_p(p))) &&
+            al_truthy(&({
                 let n = xal_proper_list_len(p);
                 ((n == 2) || (n == 3))
-            }) &&
+            })) &&
             symbolp(head(p)) &&
             (!head(p).is_none())) {
             xal_t9c_param_env(tail(ps), tvmap, mts, map_put(env, string_downcase(head(p).to_string()), xal_t9c_ty_of(nth(1, p), tvmap, mts)))
@@ -23377,7 +25379,7 @@ fn xal_t9c_plain_ret_ty(hn: String, atys: Vec<Val>, ctx: Vec<Val>) -> Val {
         (hn == "fxxor") ||
         (hn == "fxshl") ||
         (hn == "fxshr")) {
-        if (al_eq(al_at(ctx, 6), sym("check")) && (!al_truthy(xal_t9c_all_known_p(atys)))) {
+        if (al_eq(al_at(ctx, 6), sym("check")) && (!al_truthy(&(xal_t9c_all_known_p(atys))))) {
             None
         } else {
             "i64"
@@ -23386,7 +25388,7 @@ fn xal_t9c_plain_ret_ty(hn: String, atys: Vec<Val>, ctx: Vec<Val>) -> Val {
         "i64"
     } else if (((hn == "+") || (hn == "-") || (hn == "*")) &&
         pairp(atys) &&
-        al_truthy(xal_t9c_all_i64_tys_p(atys))) {
+        al_truthy(&(xal_t9c_all_i64_tys_p(atys)))) {
         "i64"
     } else if ((hn == "not") ||
         (hn == "null") ||
@@ -23516,7 +25518,7 @@ fn xal_t9c_append_lit_ty(tys: Vec<Val>, acc: Val) -> Val {
 fn xal_t9c_lit_ty(head_2: String, atys: Vec<Val>) -> Val {
     if atys.is_none() {
         vec![head_2]
-    } else if (stringp(head(atys)) && al_truthy(xal_t9c_all_ty_p(tail(atys), head(atys)))) {
+    } else if (stringp(head(atys)) && al_truthy(&(xal_t9c_all_ty_p(tail(atys), head(atys))))) {
         vec![head_2, head(atys)]
     } else {
         None
@@ -23582,8 +25584,8 @@ fn xal_t9c_check_plain_args(hn: String, atys: Vec<Val>, ctx: Vec<Val>) -> XalRes
     let caller = al_at(ctx, 5);
     if (al_at(ctx, 8)).contains_key(hn) {
         xal_t9c_check_psig(hn, (al_at(ctx, 8)).get(hn), atys, caller)
-    } else if al_truthy(xal_t9c_operand_op_p(hn)) {
-        if al_truthy(xal_t9c_some_caller_tv_p(atys, caller)) {
+    } else if al_truthy(&(xal_t9c_operand_op_p(hn))) {
+        if al_truthy(&(xal_t9c_some_caller_tv_p(atys, caller))) {
             cons(
                 None,
                 concat("Trait error: ", hn, " takes a value of a caller type variable inside a constrained generic")
@@ -23665,7 +25667,7 @@ fn xal_t9c_operand_op_p(hn: String) -> bool {
 fn xal_t9c_some_caller_tv_p(tys: Vec<Val>, caller: HashMap<String, Val>) -> bool {
     if tys.is_none() {
         None
-    } else if al_truthy(xal_t9c_ty_mentions_caller_tv_p(head(tys), caller)) {
+    } else if al_truthy(&(xal_t9c_ty_mentions_caller_tv_p(head(tys), caller))) {
         true
     } else {
         xal_t9c_some_caller_tv_p(tail(tys), caller)
@@ -23694,9 +25696,9 @@ fn xal_t9c_check_psig(hn: String, ps: Vec<Val>, atys: Vec<Val>, caller: HashMap<
     if ((!pairp(ps)) || (!pairp(atys))) {
         cons(true, true)
     } else if ((!tail(head(ps)).is_none()) &&
-        (!al_truthy(xal_t9c_any_ann_p(tail(head(ps))))) &&
-        al_truthy(xal_t9c_ty_mentions_caller_tv_p(head(atys), caller)) &&
-        (!((!head(head(ps)).is_none()) && al_truthy(xal_t9c_ty_compat_p(head(head(ps)), head(atys)))))) {
+        (!al_truthy(&(xal_t9c_any_ann_p(tail(head(ps)))))) &&
+        al_truthy(&(xal_t9c_ty_mentions_caller_tv_p(head(atys), caller))) &&
+        (!((!head(head(ps)).is_none()) && al_truthy(&(xal_t9c_ty_compat_p(head(head(ps)), head(atys))))))) {
         cons(
             None,
             concat("Trait error: an argument to ", hn, " of a caller type variable does not have its declared type", " inside a constrained generic")
@@ -23742,10 +25744,10 @@ fn xal_t9c_ty_compat_p(d: Val, i: Val) -> bool {
 fn xal_t9c_bind_ty(nm: Val, ann: Val, dty: Val, ity: Val, ctx: Vec<Val>) -> XalResPair {
     if (!(al_eq(al_at(ctx, 6), sym("check")))) {
         cons(true, dty)
-    } else if ((!dty.is_none()) && (!ity.is_none()) && al_truthy(xal_t9c_ty_compat_p(dty, ity))) {
+    } else if ((!dty.is_none()) && (!ity.is_none()) && al_truthy(&(xal_t9c_ty_compat_p(dty, ity)))) {
         cons(true, dty)
-    } else if (al_truthy(xal_t9c_ty_mentions_caller_tv_p(ity, al_at(ctx, 5))) &&
-        (!al_truthy(xal_t9c_any_ann_p(ann)))) {
+    } else if (al_truthy(&(xal_t9c_ty_mentions_caller_tv_p(ity, al_at(ctx, 5)))) &&
+        (!al_truthy(&(xal_t9c_any_ann_p(ann))))) {
         cons(
             None,
             concat("Trait error: typed binding ", string_downcase(nm.to_string()), " declares another type than its value", " of a caller type variable inside a constrained generic")
@@ -23762,7 +25764,7 @@ fn xal_t9c_rw_binds(bs: Val, ienv: HashMap<String, Val>, cur: HashMap<String, Va
     if (!pairp(bs)) {
         cons(true, vec![reverse(acc), cur])
     } else if (!(pairp(head(bs)) &&
-        al_truthy(xal_proper_list_p(head(bs))) &&
+        al_truthy(&(xal_proper_list_p(head(bs)))) &&
         (xal_proper_list_len(head(bs)) == 2))) {
         xal_t9c_rw_binds(tail(bs), ienv, cur, seq, ctx, cons(head(bs), acc))
     } else {
@@ -23770,7 +25772,7 @@ fn xal_t9c_rw_binds(bs: Val, ienv: HashMap<String, Val>, cur: HashMap<String, Va
         let bv = head(b);
         xal_let_ok((ir(xal_t9c_rw(nth(1, b), ienv, ctx)))(), {
             let typed = if pairp(bv) {
-                if al_truthy(xal_proper_list_p(bv)) {
+                if al_truthy(&(xal_proper_list_p(bv))) {
                     ((xal_proper_list_len(bv) == 2) && (symbolp(head(bv)) && (!head(bv).is_none())))
                 } else {
                     None
@@ -23778,10 +25780,10 @@ fn xal_t9c_rw_binds(bs: Val, ienv: HashMap<String, Val>, cur: HashMap<String, Va
             } else {
                 None
             };
-            let nm = (if al_truthy(typed) { head(bv) } else { (if (symbolp(bv) && (!bv.is_none())) { bv } else { None }) });
+            let nm = (if al_truthy(&(typed)) { head(bv) } else { (if (symbolp(bv) && (!bv.is_none())) { bv } else { None }) });
             xal_let_ok((_sh((if nm.is_none() { cons(true, true) } else { xal_t9c_check_shadow(vec![nm], ctx) })))(
                 ty(
-                    if al_truthy(typed) {
+                    if al_truthy(&(typed)) {
                         xal_t9c_bind_ty(nm, nth(1, bv), xal_t9c_ty_of(nth(1, bv), al_at(ctx, 5), al_at(ctx, 7)), al_at(ir, 1), ctx)
                     } else {
                         cons(true, al_at(ir, 1))
@@ -23789,7 +25791,7 @@ fn xal_t9c_rw_binds(bs: Val, ienv: HashMap<String, Val>, cur: HashMap<String, Va
                 )
             ), {
                 let ncur = (if nm.is_none() { cur } else { map_put(cur, string_downcase(nm.to_string()), ty) });
-                xal_t9c_rw_binds(tail(bs), (if al_truthy(seq) { ncur } else { ienv }), ncur, seq, ctx, cons(vec![bv, al_at(ir, 0)], acc))
+                xal_t9c_rw_binds(tail(bs), (if al_truthy(&(seq)) { ncur } else { ienv }), ncur, seq, ctx, cons(vec![bv, al_at(ir, 0)], acc))
             })
         })
     }
@@ -23862,7 +25864,7 @@ fn xal_t9c_rw_clauses(cls: Val, env: HashMap<String, Val>, ctx: Vec<Val>, acc: V
             let nenv = xal_t9c_clear_pat(vec![al_at(sp, 1)], env);
             xal_let_ok((_sh(xal_t9c_check_shadow(xal_t9c_pat_names(vec![al_at(sp, 1)], None), ctx)))(
                 gr(
-                    if al_truthy(al_at(sp, 2)) {
+                    if al_truthy(&(al_at(sp, 2))) {
                         xal_t9c_rw(al_at(sp, 3), nenv, ctx)
                     } else {
                         cons(true, vec![None, None])
@@ -23870,7 +25872,7 @@ fn xal_t9c_rw_clauses(cls: Val, env: HashMap<String, Val>, ctx: Vec<Val>, acc: V
                 ),
                 br(xal_t9c_rw_list(al_at(sp, 4), nenv, ctx, None))
             ), xal_t9c_rw_clauses(tail(cls), env, ctx, cons(
-                if al_truthy(al_at(sp, 2)) {
+                if al_truthy(&(al_at(sp, 2))) {
                     cons(al_at(sp, 1), cons(head(tail(head(cls))), cons(al_at(gr, 0), br)))
                 } else {
                     cons(al_at(sp, 1), br)
@@ -23898,7 +25900,7 @@ fn xal_t9c_rw_case_cls(cls: Val, env: HashMap<String, Val>, ctx: Vec<Val>, acc: 
         cons(true, reverse(acc))
     } else if (!pairp(cls)) {
         cons(true, xal_rev_append(acc, cls))
-    } else if (!(pairp(head(cls)) && al_truthy(xal_proper_list_p(head(cls))))) {
+    } else if (!(pairp(head(cls)) && al_truthy(&(xal_proper_list_p(head(cls)))))) {
         xal_t9c_rw_case_cls(tail(cls), env, ctx, cons(head(cls), acc))
     } else {
         xal_let_ok((br(xal_t9c_rw_list(tail(head(cls)), env, ctx, None)))(), xal_t9c_rw_case_cls(tail(cls), env, ctx, cons(cons(head(head(cls)), br), acc)))
@@ -23922,7 +25924,7 @@ fn xal_t9c_rw_cond_cls(cls: Val, env: HashMap<String, Val>, ctx: Vec<Val>, acc: 
         cons(true, reverse(acc))
     } else if (!pairp(cls)) {
         cons(true, xal_rev_append(acc, cls))
-    } else if (!(pairp(head(cls)) && al_truthy(xal_proper_list_p(head(cls))))) {
+    } else if (!(pairp(head(cls)) && al_truthy(&(xal_proper_list_p(head(cls)))))) {
         xal_t9c_rw_cond_cls(tail(cls), env, ctx, cons(head(cls), acc))
     } else {
         xal_let_ok((br(xal_t9c_rw_list(head(cls), env, ctx, None)))(), xal_t9c_rw_cond_cls(tail(cls), env, ctx, cons(br, acc)))
@@ -23954,12 +25956,12 @@ fn xal_t9c_find_receiver_ty(tps: Val, atys: Vec<Val>, tvlow: String, cur: Val, h
             xal_t9c_find_receiver_ty(tail(tps), tail(atys), tvlow, cur, hn)
         } else {
             let aty = head(atys);
-            if (aty.is_none() || (!stringp(aty))) {
+            if (aty.is_none() || ((!stringp(aty)) && (!pairp(aty)))) {
                 cons(
                     None,
                     concat("Trait error: unconstrained trait method call ", hn, ": the receiver type cannot be inferred")
                 )
-            } else if ((!cur.is_none()) && (!(cur == aty))) {
+            } else if ((!cur.is_none()) && (!(xal_t9c_ty_key(cur) == xal_t9c_ty_key(aty)))) {
                 cons(None, concat("Trait error: inconsistent receiver types in trait method call ", hn))
             } else {
                 xal_t9c_find_receiver_ty(tail(tps), tail(atys), tvlow, aty, hn)
@@ -23986,10 +25988,11 @@ fn xal_t9c_rw_trait_call(e: Val, hn: String, env: HashMap<String, Val>, ctx: Vec
         cons(None, concat("Trait error: trait method ", hn, " has no receiver argument"))
     } else {
         xal_let_ok((ar(xal_t9c_rw_args(tail(e), env, ctx, None, None)))(rty(xal_t9c_find_receiver_ty(al_at(tm, 1), al_at(ar, 1), string_downcase((al_at(trec, 1)).to_string()), None, hn))), {
-            let rsub = map_put(HashMap::new(), string_downcase((al_at(trec, 1)).to_string()), string_to_symbol(rty));
+            let rkey = xal_t9c_ty_key(rty);
+            let rsub = map_put(HashMap::new(), string_downcase((al_at(trec, 1)).to_string()), xal_t9c_ty_expr(rty));
             let rt = xal_t9c_ty_of(xal_t9c_subst(al_at(tm, 2), rsub), al_at(ctx, 5), al_at(ctx, 7));
-            if (al_at(ctx, 5)).contains_key(rty) {
-                if (!(al_truthy(xal_t9c_str_mem_p(tlow, (al_at(ctx, 5)).get(rty))))) {
+            if (stringp(rty) && (al_at(ctx, 5)).contains_key(rty)) {
+                if (!(al_truthy(&(xal_t9c_str_mem_p(tlow, (al_at(ctx, 5)).get(rty)))))) {
                     cons(
                         None,
                         concat("Trait error: unconstrained trait method call ", hn, ": type variable ", rty, " is not constrained by trait ", tlow)
@@ -23997,14 +26000,738 @@ fn xal_t9c_rw_trait_call(e: Val, hn: String, env: HashMap<String, Val>, ctx: Vec
                 } else {
                     cons(true, vec![cons(head(e), al_at(ar, 0)), rt])
                 }
-            } else if (!(al_truthy(xal_t9c_concrete_ty_p(rty, al_at(ctx, 7))))) {
+            } else if (!(al_truthy(&(xal_t9c_concrete_ty_p(rty, al_at(ctx, 7)))) ||
+                al_truthy(&(xal_t9c_container_ty_p(rty, al_at(ctx, 7)))))) {
                 cons(None, concat("Trait error: unconstrained trait method call ", hn))
-            } else if (!(al_at(ctx, 2)).contains_key(concat(tlow, "/", rty))) {
-                cons(None, concat("Trait error: missing impl of trait ", tlow, " for ", rty))
+            } else if (!(al_at(ctx, 2)).contains_key(concat(tlow, "/", rkey))) {
+                cons(None, concat("Trait error: missing impl of trait ", tlow, " for ", rkey))
             } else {
-                cons(true, vec![cons(xal_t9c_impl_name(tlow, rty, hn), al_at(ar, 0)), rt])
+                cons(true, vec![cons(xal_t9c_impl_name(tlow, rkey, hn), al_at(ar, 0)), rt])
             }
         })
+    }
+}
+
+/// Canonical lowercase s-expression rendering of a `xal-t9c-ty-of` type value, the key a parameterized
+/// impl's type component is z-encoded from: `("list" "i64")` renders as `(list i64)`, exactly as
+/// `xa-tr-ty-key` keys it, so the mangled components stay injective and contain no bare `_`.
+// local
+fn xal_t9c_ty_key(cty: Val) -> String {
+    if stringp(cty) {
+        cty
+    } else if (pairp(cty) && al_truthy(&(xal_proper_list_p(cty)))) {
+        concat("(", xal_join(xal_t9c_ty_key_list(cty, None), " "), ")")
+    } else {
+        ""
+    }
+}
+
+/// Renders every component of a container type value for `xal-t9c-ty-key`.
+// local
+fn xal_t9c_ty_key_list(xs: Val, acc: Vec<String>) -> Vec<String> {
+    if (!pairp(xs)) {
+        reverse(acc)
+    } else {
+        xal_t9c_ty_key_list(tail(xs), cons(xal_t9c_ty_key(head(xs)), acc))
+    }
+}
+
+/// Rebuilds the Alien type EXPRESSION of a type value, so an instantiated impl's parameters and return type
+/// are written in the source language again (`("list" "i64")` -> `(list i64)`).
+// local
+fn xal_t9c_ty_expr(cty: Val) -> Val {
+    if stringp(cty) {
+        string_to_symbol(cty)
+    } else if (pairp(cty) && al_truthy(&(xal_proper_list_p(cty)))) {
+        cons(string_to_symbol(head(cty)), xal_t9c_ty_expr_list(tail(cty), None))
+    } else {
+        None
+    }
+}
+
+/// Rebuilds the type-expression arguments of a container type value.
+// local
+fn xal_t9c_ty_expr_list(xs: Val, acc: Vec<Val>) -> Vec<Val> {
+    if (!pairp(xs)) {
+        reverse(acc)
+    } else {
+        xal_t9c_ty_expr_list(tail(xs), cons(xal_t9c_ty_expr(head(xs)), acc))
+    }
+}
+
+/// True for a container type value a parameterized impl may be attached to: a `list`, `pair`, `vec` or
+/// `pvec` whose component types are themselves modelled.
+// local
+fn xal_t9c_container_ty_p(cty: Val, mts: HashMap<String, bool>) -> bool {
+    if pairp(cty) {
+        if al_truthy(&(xal_proper_list_p(cty))) {
+            if stringp(head(cty)) {
+                if al_truthy(&({
+                        let h = head(cty);
+                        ((h == "list") || ((h == "pair") || (h == "pvec")))
+                    })) {
+                    xal_t9c_container_args_ok_p(tail(cty), mts)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Component check of `xal-t9c-container-ty-p`.
+// local
+fn xal_t9c_container_args_ok_p(xs: Val, mts: HashMap<String, bool>) -> bool {
+    if (!pairp(xs)) {
+        true
+    } else if (al_truthy(&(xal_t9c_concrete_ty_p(head(xs), mts))) ||
+        al_truthy(&(xal_t9c_container_ty_p(head(xs), mts)))) {
+        xal_t9c_container_args_ok_p(tail(xs), mts)
+    } else {
+        None
+    }
+}
+
+/// Nesting depth of a type value, the measure the parameterized-impl recursion cap of 16 bounds.
+// local
+fn xal_t9c_ty_depth(cty: Val) -> i64 {
+    if (!(pairp(cty) && al_truthy(&(xal_proper_list_p(cty))))) {
+        0
+    } else {
+        al_wrap((1 + xal_t9c_ty_depth_list(tail(cty), 0)))
+    }
+}
+
+/// Deepest component of a container type value.
+// local
+fn xal_t9c_ty_depth_list(xs: Val, best: i64) -> i64 {
+    if (!pairp(xs)) {
+        best
+    } else {
+        xal_t9c_ty_depth_list(tail(xs), {
+            let d = xal_t9c_ty_depth(head(xs));
+            if (d > best) {
+                d
+            } else {
+                best
+            }
+        })
+    }
+}
+
+/// Parses one parameterized `(impl ((a Ord) ...) (Trait <pattern>) member ...)` block into the record
+/// (vec trait-low constraints pattern members what), failing closed on every malformed shape.
+// local
+fn xal_t9c_parse_param_impl(f: Val, traits: HashMap<String, Val>) -> XalResPair {
+    let cs = head(tail(f));
+    let hdr = nth(2, f);
+    if (!(al_truthy(&(xal_proper_list_p(f))) && (xal_proper_list_len(f) >= 3))) {
+        cons(None, "Trait error: malformed parameterized impl block")
+    } else if (!(pairp(cs) && al_truthy(&(xal_proper_list_p(cs))))) {
+        cons(None, "Trait error: malformed constraint list of a parameterized impl")
+    } else if (!(pairp(hdr) &&
+        al_truthy(&(xal_proper_list_p(hdr))) &&
+        (xal_proper_list_len(hdr) == 2) &&
+        symbolp(head(hdr)) &&
+        (!head(hdr).is_none()))) {
+        cons(None, "Trait error: malformed parameterized impl header, expected (TraitName Pattern)")
+    } else {
+        let tlow = string_downcase(head(hdr).to_string());
+        if (!traits.contains_key(tlow)) {
+            cons(None, concat("Trait error: impl of undeclared trait ", tlow))
+        } else {
+            xal_let_ok((bs(xal_t9c_parse_impl_cstrs(cs, head(hdr), traits, HashMap::new(), None)))(), cons(
+                true,
+                vec![
+                    tlow,
+                    bs,
+                    nth(1, hdr),
+                    tail(tail(tail(f))),
+                    concat("impl (", tlow, " ", format_sexp(nth(1, hdr)), ")")
+                ]
+            ))
+        }
+    }
+}
+
+/// Validates a parameterized impl's `((a Ord) (b Ord))` constraint list, closing each variable's bounds
+/// under the supertrait relation and rejecting undeclared traits and duplicate variables.
+// local
+fn xal_t9c_parse_impl_cstrs(cs: Val, tname: Val, traits: HashMap<String, Val>, seen: HashMap<String, bool>, acc: Vec<Val>) -> XalResPair {
+    if cs.is_none() {
+        cons(true, reverse(acc))
+    } else if (!(pairp(cs) &&
+        pairp(head(cs)) &&
+        al_truthy(&(xal_proper_list_p(head(cs)))) &&
+        (xal_proper_list_len(head(cs)) >= 2) &&
+        al_truthy(&(xal_tparam_sym_valid_p(head(head(cs))))))) {
+        cons(
+            None,
+            concat("Trait error: every constraint of impl ", tname.to_string(), " must be a (tyvar Trait ...) pair")
+        )
+    } else if seen.contains_key(string_downcase(head(head(cs)).to_string())) {
+        cons(
+            None,
+            concat("Trait error: duplicate type variable ", head(head(cs)).to_string(), " in impl ", tname.to_string())
+        )
+    } else {
+        let tv = head(head(cs));
+        xal_let_ok((bs0(xal_t9c_parse_bounds(tail(head(cs)), tname, tv, traits, HashMap::new(), None)))(bs(xal_t9c_close_bounds(bs0, traits))), xal_t9c_parse_impl_cstrs(tail(cs), tname, traits, map_put(seen, string_downcase(tv.to_string()), true), cons(cons(string_downcase(tv.to_string()), bs), acc)))
+    }
+}
+
+/// Matches a parameterized impl's type pattern against a concrete type value, binding each constraint type
+/// variable; returns (cons t solution) or (cons nil nil) when the pattern does not apply.
+// local
+fn xal_t9c_match_pat(pat: Val, cty: Val, tvs: HashMap<String, Val>, sol: HashMap<String, Val>) -> (bool, Val) {
+    if (symbolp(pat) && (!pat.is_none()) && tvs.contains_key(string_downcase(pat.to_string()))) {
+        let k = string_downcase(pat.to_string());
+        if (!sol.contains_key(k)) {
+            cons(true, map_put(sol, k, cty))
+        } else if (xal_t9c_ty_key(sol.get(k)) == xal_t9c_ty_key(cty)) {
+            cons(true, sol)
+        } else {
+            cons(None, None)
+        }
+    } else if (symbolp(pat) && (!pat.is_none())) {
+        if (stringp(cty) && (string_downcase(pat.to_string()) == cty)) {
+            cons(true, sol)
+        } else {
+            cons(None, None)
+        }
+    } else if (pairp(pat) &&
+        al_truthy(&(xal_proper_list_p(pat))) &&
+        symbolp(head(pat)) &&
+        pairp(cty) &&
+        al_truthy(&(xal_proper_list_p(cty))) &&
+        stringp(head(cty)) &&
+        (string_downcase(head(pat).to_string()) == head(cty)) &&
+        (xal_proper_list_len(tail(pat)) == xal_proper_list_len(tail(cty)))) {
+        xal_t9c_match_pat_list(tail(pat), tail(cty), tvs, sol)
+    } else {
+        cons(None, None)
+    }
+}
+
+/// Matches the arguments of a container pattern componentwise.
+// local
+fn xal_t9c_match_pat_list(ps: Val, cs: Val, tvs: HashMap<String, Val>, sol: HashMap<String, Val>) -> (bool, Val) {
+    if ((!pairp(ps)) && (!pairp(cs))) {
+        cons(true, sol)
+    } else if ((!pairp(ps)) || (!pairp(cs))) {
+        cons(None, None)
+    } else {
+        let r = xal_t9c_match_pat(head(ps), head(cs), tvs, sol);
+        if head(r).is_none() {
+            cons(None, None)
+        } else {
+            xal_t9c_match_pat_list(tail(ps), tail(cs), tvs, tail(r))
+        }
+    }
+}
+
+/// The type-variable set of a parameterized impl's constraint list.
+// local
+fn xal_t9c_pimpl_tvs(bs: Vec<Val>, acc: HashMap<String, Val>) -> HashMap<String, Val> {
+    if bs.is_none() {
+        acc
+    } else {
+        xal_t9c_pimpl_tvs(tail(bs), map_put(acc, head(head(bs)), tail(head(bs))))
+    }
+}
+
+/// True for an `(impl ((a Ord)) (Trait pattern) ...)` block, whose first argument is a constraint list.
+// local
+fn xal_t9c_param_impl_p(f: Val) -> bool {
+    if al_eq(xal_t9c_kind(f), sym("impl")) {
+        if al_truthy(&(xal_proper_list_p(f))) {
+            (pairp(tail(f)) && (pairp(head(tail(f))) && pairp(head(head(tail(f))))))
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Collects and validates every parameterized impl of the program.
+// local
+fn xal_t9c_collect_param_impls(forms: Val, traits: HashMap<String, Val>, acc: Vec<Val>) -> XalResPair {
+    if (!pairp(forms)) {
+        cons(true, reverse(acc))
+    } else if al_truthy(&(xal_t9c_param_impl_p(head(forms)))) {
+        xal_let_ok((pr(xal_t9c_parse_param_impl(head(forms), traits)))(), xal_t9c_collect_param_impls(tail(forms), traits, cons(pr, acc)))
+    } else {
+        xal_t9c_collect_param_impls(tail(forms), traits, acc)
+    }
+}
+
+/// Structural membership of a type value in a demand list, compared by canonical key.
+// local
+fn xal_t9c_ty_mem_p(cty: Val, xs: Vec<Val>) -> bool {
+    if xs.is_none() {
+        None
+    } else if (xal_t9c_ty_key(head(xs)) == xal_t9c_ty_key(cty)) {
+        true
+    } else {
+        xal_t9c_ty_mem_p(cty, tail(xs))
+    }
+}
+
+/// Adds one type value and every sub-component of it to the demand set a parameterized impl is
+/// monomorphized against: a program that reads an element back out of `(list (list i64))` demands the
+/// inner `(list i64)` too.
+// local
+fn xal_t9c_add_demand(cty: Val, acc: Vec<Val>) -> Vec<Val> {
+    if cty.is_none() {
+        acc
+    } else {
+        let acc1 = (if al_truthy(&(xal_t9c_ty_mem_p(cty, acc))) { acc } else { cons(cty, acc) });
+        if (pairp(cty) && al_truthy(&(xal_proper_list_p(cty)))) {
+            xal_t9c_add_demand_list(tail(cty), acc1)
+        } else {
+            acc1
+        }
+    }
+}
+
+/// Adds every component of a container type value to the demand set.
+// local
+fn xal_t9c_add_demand_list(xs: Val, acc: Vec<Val>) -> Vec<Val> {
+    if (!pairp(xs)) {
+        acc
+    } else {
+        xal_t9c_add_demand_list(tail(xs), xal_t9c_add_demand(head(xs), acc))
+    }
+}
+
+/// Walks the elements of a form for `xal-t9c-demand-walk`.
+// local
+fn xal_t9c_demand_walk_list(xs: Val, mts: HashMap<String, bool>, acc: Vec<Val>) -> Vec<Val> {
+    if (!pairp(xs)) {
+        acc
+    } else {
+        xal_t9c_demand_walk_list(tail(xs), mts, xal_t9c_demand_walk(head(xs), mts, acc))
+    }
+}
+
+/// Walks a form collecting every sub-expression that reads as a modelled container type.
+// local
+fn xal_t9c_demand_walk(e: Val, mts: HashMap<String, bool>, acc: Vec<Val>) -> Vec<Val> {
+    if (!(pairp(e) && al_truthy(&(xal_proper_list_p(e))))) {
+        acc
+    } else {
+        let cty = xal_t9c_ty_of(e, HashMap::new(), mts);
+        if al_truthy(&(xal_t9c_container_ty_p(cty, mts))) {
+            xal_t9c_add_demand(cty, acc)
+        } else {
+            xal_t9c_demand_walk_list(e, mts, acc)
+        }
+    }
+}
+
+/// The demand set of the whole program: every modelled container type its forms mention, which is what
+/// drives on-demand monomorphization of the parameterized impls.
+// local
+fn xal_t9c_demand_types(forms: Val, mts: HashMap<String, bool>, acc: Vec<Val>) -> Vec<Val> {
+    if (!pairp(forms)) {
+        reverse(acc)
+    } else {
+        xal_t9c_demand_types(tail(forms), mts, xal_t9c_demand_walk(head(forms), mts, acc))
+    }
+}
+
+/// Substitution mapping each solved impl type variable to the concrete type EXPRESSION it stands for.
+// local
+fn xal_t9c_pimpl_sub(keys: Vec<String>, sol: HashMap<String, Val>, acc: HashMap<String, Val>) -> HashMap<String, Val> {
+    if keys.is_none() {
+        acc
+    } else {
+        xal_t9c_pimpl_sub(tail(keys), sol, map_put(acc, head(keys), xal_t9c_ty_expr(sol.get(head(keys)))))
+    }
+}
+
+/// Component check of `xal-t9c-check-elem-impls` over one type variable's trait bounds.
+// local
+fn xal_t9c_check_elem_bounds(tr_list: Vec<String>, ty: String, impls: HashMap<String, bool>, what: String) -> XalResPair {
+    if tr_list.is_none() {
+        cons(true, None)
+    } else if impls.contains_key(concat(head(tr_list), "/", ty)) {
+        xal_t9c_check_elem_bounds(tail(tr_list), ty, impls, what)
+    } else {
+        cons(None, concat("Trait error: ", what, " needs an impl of trait ", head(tr_list), " for ", ty))
+    }
+}
+
+/// True when every element impl a parameterized instance needs already exists. A container whose elements do
+/// not implement the bounds is not an instance of the impl at all, so it is skipped rather than generated.
+// local
+fn xal_t9c_elem_impls_ok_p(bs: Vec<Val>, sol: HashMap<String, Val>, impls: HashMap<String, bool>) -> (bool, Val) {
+    if bs.is_none() {
+        cons(true, None)
+    } else {
+        let tv = head(head(bs));
+        let ty = xal_t9c_ty_key(sol.get(tv));
+        if (head(xal_t9c_check_elem_bounds(tail(head(bs)), ty, impls, ""))).is_none() {
+            cons(None, None)
+        } else {
+            xal_t9c_elem_impls_ok_p(tail(bs), sol, impls)
+        }
+    }
+}
+
+/// Instantiates one parameterized impl at one demanded concrete type, producing an ordinary concrete
+/// `(impl (Trait <type>) member ...)` form the normal lowering then verifies with full kernel certificates.
+// local
+fn xal_t9c_inst_param_impl(p: Vec<Val>, cty: Val, sol: HashMap<String, Val>) -> XalResPair {
+    let tvs = xal_t9c_pimpl_tvs(al_at(p, 1), HashMap::new());
+    let sub = xal_t9c_pimpl_sub(map_keys(tvs), sol, HashMap::new());
+    let tvset = xal_t9c_tvset_of_keys(map_keys(tvs), HashMap::new());
+    xal_let_ok((members(xal_t9c_inst_members(al_at(p, 3), sub, tvset, None)))(), cons(
+        true,
+        cons(sym("impl"), cons(vec![string_to_symbol(al_at(p, 0)), xal_t9c_ty_expr(cty)], members))
+    ))
+}
+
+/// Marks every impl type variable so one used in a value position fails closed during instantiation.
+// local
+fn xal_t9c_tvset_of_keys(ks: Vec<String>, acc: HashMap<String, Val>) -> HashMap<String, Val> {
+    if ks.is_none() {
+        acc
+    } else {
+        xal_t9c_tvset_of_keys(tail(ks), map_put(acc, head(ks), true))
+    }
+}
+
+/// Capture-avoiding instantiation of one parameterized impl member: the impl type variables are replaced
+/// inside TYPE annotations only, never in value binders or value references.
+// local
+fn xal_t9c_inst_member(d: Val, sub: HashMap<String, Val>, tvset: HashMap<String, Val>) -> XalResPair {
+    if (!(pairp(d) &&
+        al_truthy(&(xal_proper_list_p(d))) &&
+        (xal_proper_list_len(d) >= 5) &&
+        al_eq(nth(3, d), sym("->")))) {
+        cons(None, "Trait error: malformed member def in a parameterized impl")
+    } else {
+        let nps = xal_t9c_subst_binders(nth(2, d), sub, None);
+        let nret = xal_t9c_subst(nth(4, d), sub);
+        xal_let_ok((tail(xal_t9c_inst_list(tail(tail(tail(tail(tail(d))))), sub, tvset, None)))(), cons(true, cons(head(d), cons(head(tail(d)), cons(nps, cons(sym("->"), cons(nret, tail)))))))
+    }
+}
+
+/// Instantiates every member of a parameterized impl in source order.
+// local
+fn xal_t9c_inst_members(ms: Val, sub: HashMap<String, Val>, tvset: HashMap<String, Val>, acc: Vec<Val>) -> XalResPair {
+    if (!pairp(ms)) {
+        cons(true, reverse(acc))
+    } else {
+        xal_let_ok((mr(xal_t9c_inst_member(head(ms), sub, tvset)))(), xal_t9c_inst_members(tail(ms), sub, tvset, cons(mr, acc)))
+    }
+}
+
+/// Structural unifiability of two impl type patterns: a constraint type variable on either side unifies
+/// with anything, so `(list a)` and `(list b)` overlap and `(list a)` and `(pair a b)` do not.
+// local
+fn xal_t9c_pats_unify_p(a: Val, b: Val, atvs: HashMap<String, Val>, btvs: HashMap<String, Val>) -> bool {
+    if (symbolp(a) && (!a.is_none()) && atvs.contains_key(string_downcase(a.to_string()))) {
+        true
+    } else if (symbolp(b) && (!b.is_none()) && btvs.contains_key(string_downcase(b.to_string()))) {
+        true
+    } else if (symbolp(a) && symbolp(b)) {
+        (string_downcase(a.to_string()) == string_downcase(b.to_string()))
+    } else if (pairp(a) &&
+        al_truthy(&(xal_proper_list_p(a))) &&
+        pairp(b) &&
+        al_truthy(&(xal_proper_list_p(b))) &&
+        (xal_proper_list_len(a) == xal_proper_list_len(b))) {
+        xal_t9c_pats_unify_list_p(a, b, atvs, btvs)
+    } else {
+        None
+    }
+}
+
+/// Componentwise unifiability of two impl type patterns.
+// local
+fn xal_t9c_pats_unify_list_p(as_: Val, bs: Val, atvs: HashMap<String, Val>, btvs: HashMap<String, Val>) -> bool {
+    if ((!pairp(as_)) && (!pairp(bs))) {
+        true
+    } else if ((!pairp(as_)) || (!pairp(bs))) {
+        None
+    } else if (!(al_truthy(&(xal_t9c_pats_unify_p(head(as_), head(bs), atvs, btvs))))) {
+        None
+    } else {
+        xal_t9c_pats_unify_list_p(tail(as_), tail(bs), atvs, btvs)
+    }
+}
+
+/// True when some parameterized impl of trait `tlow` has a pattern that unifies with `pat`.
+// local
+fn xal_t9c_pimpl_covers_p(ps: Vec<Val>, tlow: String, pat: Val, tvs: HashMap<String, Val>) -> bool {
+    if ps.is_none() {
+        None
+    } else if ((al_at(head(ps), 0) == tlow) &&
+        al_truthy(&(xal_t9c_pats_unify_p(pat, al_at(head(ps), 2), tvs, xal_t9c_pimpl_tvs(al_at(head(ps), 1), HashMap::new()))))) {
+        true
+    } else {
+        xal_t9c_pimpl_covers_p(tail(ps), tlow, pat, tvs)
+    }
+}
+
+/// Every supertrait of a parameterized impl's trait needs a parameterized impl of its own that covers the
+/// same shape, or the generated instance would call a supertrait method with no impl behind it.
+// local
+fn xal_t9c_check_pimpl_supers(sups: Vec<String>, ps: Vec<Val>, p: Vec<Val>, tvs: HashMap<String, Val>) -> XalResPair {
+    if sups.is_none() {
+        cons(true, None)
+    } else if al_truthy(&(xal_t9c_pimpl_covers_p(ps, head(sups), al_at(p, 2), tvs))) {
+        xal_t9c_check_pimpl_supers(tail(sups), ps, p, tvs)
+    } else {
+        cons(
+            None,
+            concat("Trait error: ", al_at(p, 4), " needs a parameterized impl of its supertrait ", head(sups), " for the same type")
+        )
+    }
+}
+
+/// Rejects two parameterized impls of one trait whose patterns can both match a single concrete type.
+// local
+fn xal_t9c_check_pimpl_overlap(rest: Vec<Val>, p: Vec<Val>, tvs: HashMap<String, Val>) -> XalResPair {
+    if rest.is_none() {
+        cons(true, None)
+    } else if ((al_at(head(rest), 0) == al_at(p, 0)) &&
+        al_truthy(&(xal_t9c_pats_unify_p(al_at(p, 2), al_at(head(rest), 2), tvs, xal_t9c_pimpl_tvs(al_at(head(rest), 1), HashMap::new()))))) {
+        cons(
+            None,
+            concat("Trait error: overlapping impls: ", al_at(p, 4), " and ", al_at(head(rest), 4), " both match one concrete type")
+        )
+    } else {
+        xal_t9c_check_pimpl_overlap(tail(rest), p, tvs)
+    }
+}
+
+/// Rejects a parameterized impl that also matches a concrete impl of the same trait already in the program.
+// local
+fn xal_t9c_check_pimpl_concrete(cs: Vec<Val>, p: Vec<Val>, tvs: HashMap<String, Val>) -> XalResPair {
+    if cs.is_none() {
+        cons(true, None)
+    } else if ((head(head(cs)) == al_at(p, 0)) &&
+        al_truthy(&(head(xal_t9c_match_pat(al_at(p, 2), tail(head(cs)), tvs, HashMap::new()))))) {
+        cons(
+            None,
+            concat("Trait error: overlapping impls: ", al_at(p, 4), " also matches the concrete impl of ", al_at(p, 0), " for ", xal_t9c_ty_key(tail(head(cs))))
+        )
+    } else {
+        xal_t9c_check_pimpl_concrete(tail(cs), p, tvs)
+    }
+}
+
+/// Validates one parameterized impl on its DEFINITION, whether or not the program ever demands an instance:
+/// its members are checked against the trait signature at the pattern type (shape, purity, duplicates,
+/// unknown and missing methods), its supertraits must be covered, and it may not overlap another impl.
+// local
+fn xal_t9c_validate_pimpl(p: Vec<Val>, rest: Vec<Val>, all: Vec<Val>, cs: Vec<Val>, traits: HashMap<String, Val>) -> XalResPair {
+    let tlow = al_at(p, 0);
+    let tvs = xal_t9c_pimpl_tvs(al_at(p, 1), HashMap::new());
+    let trec = traits.get(tlow);
+    let pkey = xal_t9c_ty_key_pat(al_at(p, 2));
+    xal_let_ok((_o(xal_t9c_check_pimpl_overlap(rest, p, tvs)))(
+        _c(xal_t9c_check_pimpl_concrete(cs, p, tvs)),
+        sups(xal_t9c_supers_of(tlow, traits)),
+        _s(xal_t9c_check_pimpl_supers(sups, all, p, tvs)),
+        lr(xal_t9c_lower_members(al_at(p, 3), trec, tlow, pkey, al_at(p, 2), al_at(p, 4), HashMap::new(), None))
+    ), xal_let_ok((_d(xal_t9c_add_defaults(al_at(trec, 2), trec, tlow, pkey, al_at(p, 2), al_at(p, 4), tail(lr), None)))(), cons(true, None)))
+}
+
+/// Canonical rendering of an impl type PATTERN, used only in messages and as a placeholder impl key.
+// local
+fn xal_t9c_ty_key_pat(pat: Val) -> String {
+    if (symbolp(pat) && (!pat.is_none())) {
+        string_downcase(pat.to_string())
+    } else if (pairp(pat) && al_truthy(&(xal_proper_list_p(pat)))) {
+        concat("(", xal_join(xal_t9c_ty_key_pat_list(pat, None), " "), ")")
+    } else {
+        ""
+    }
+}
+
+/// Renders every component of an impl type pattern.
+// local
+fn xal_t9c_ty_key_pat_list(xs: Val, acc: Vec<String>) -> Vec<String> {
+    if (!pairp(xs)) {
+        reverse(acc)
+    } else {
+        xal_t9c_ty_key_pat_list(tail(xs), cons(xal_t9c_ty_key_pat(head(xs)), acc))
+    }
+}
+
+/// Validates every parameterized impl of the program in source order.
+// local
+fn xal_t9c_validate_pimpls(ps: Vec<Val>, all: Vec<Val>, cs: Vec<Val>, traits: HashMap<String, Val>) -> XalResPair {
+    if ps.is_none() {
+        cons(true, None)
+    } else {
+        xal_let_ok((_r(xal_t9c_validate_pimpl(head(ps), tail(ps), all, cs, traits)))(), xal_t9c_validate_pimpls(tail(ps), all, cs, traits))
+    }
+}
+
+/// The `(trait . type-value)` pairs of the program's concrete impls at CONTAINER types, which a
+/// parameterized impl may not overlap.
+// local
+fn xal_t9c_concrete_ctys(forms: Val, mts: HashMap<String, bool>, acc: Vec<Val>) -> Vec<Val> {
+    if (!pairp(forms)) {
+        reverse(acc)
+    } else {
+        let f = head(forms);
+        if ((!(al_eq(xal_t9c_kind(f), sym("impl")))) || al_truthy(&(xal_t9c_param_impl_p(f)))) {
+            xal_t9c_concrete_ctys(tail(forms), mts, acc)
+        } else {
+            let hdr = (if (al_truthy(&(xal_proper_list_p(f))) && pairp(tail(f))) { head(tail(f)) } else { None });
+            xal_t9c_concrete_ctys(tail(forms), mts, if (pairp(hdr) &&
+                    al_truthy(&(xal_proper_list_p(hdr))) &&
+                    (xal_proper_list_len(hdr) == 2) &&
+                    symbolp(head(hdr)) &&
+                    (!head(hdr).is_none()) &&
+                    pairp(nth(1, hdr))) {
+                cons(
+                    cons(string_downcase(head(hdr).to_string()), xal_t9c_ty_of(nth(1, hdr), HashMap::new(), mts)),
+                    acc
+                )
+            } else {
+                acc
+            })
+        }
+    }
+}
+
+/// Tries every parameterized impl against one demanded type: a match that is not implemented yet becomes a
+/// monomorphized instance, while a match on a type that already has an impl of that trait is an overlap.
+// local
+fn xal_t9c_gen_for_ty(ps: Vec<Val>, cty: Val, impls: HashMap<String, bool>, mts: HashMap<String, bool>, news: Vec<Val>) -> XalResPair {
+    if ps.is_none() {
+        cons(true, cons(news, impls))
+    } else {
+        let p = head(ps);
+        let tvs = xal_t9c_pimpl_tvs(al_at(p, 1), HashMap::new());
+        let m = xal_t9c_match_pat(al_at(p, 2), cty, tvs, HashMap::new());
+        if head(m).is_none() {
+            xal_t9c_gen_for_ty(tail(ps), cty, impls, mts, news)
+        } else {
+            let key = concat(al_at(p, 0), "/", xal_t9c_ty_key(cty));
+            let what = concat("impl (", al_at(p, 0), " ", xal_t9c_ty_key(cty), ")");
+            if impls.contains_key(key) {
+                cons(
+                    None,
+                    concat("Trait error: overlapping impls: ", what, " is already implemented by another impl")
+                )
+            } else if (xal_t9c_ty_depth(cty) > 16) {
+                cons(
+                    None,
+                    concat("Trait error: ", what, " exceeds the parameterized impl recursion depth cap of 16")
+                )
+            } else if (!(al_truthy(&(xal_t9c_container_ty_p(cty, mts))))) {
+                cons(None, concat("Trait error: unmodeled trait type ", xal_t9c_ty_key(cty)))
+            } else if (!(al_truthy(&(head(xal_t9c_elem_impls_ok_p(al_at(p, 1), tail(m), impls)))))) {
+                xal_t9c_gen_for_ty(tail(ps), cty, impls, mts, news)
+            } else {
+                xal_let_ok((inst(xal_t9c_inst_param_impl(p, cty, tail(m))))(), xal_t9c_gen_for_ty(tail(ps), cty, map_put(impls, key, true), mts, cons(inst, news)))
+            }
+        }
+    }
+}
+
+/// Monomorphizes the program's parameterized impls against its demanded types, shallowest type first so an
+/// element instance always exists before the container instance that needs it, under a 64-instance budget.
+// local
+fn xal_t9c_gen_param_impls(work: Vec<Val>, ps: Vec<Val>, impls: HashMap<String, bool>, mts: HashMap<String, bool>, n: i64, acc: Vec<Val>) -> XalResPair {
+    if work.is_none() {
+        cons(true, reverse(acc))
+    } else if (n > 64) {
+        cons(None, "Trait error: too many monomorphized parameterized impl instances (cap 64)")
+    } else {
+        xal_let_ok((r(xal_t9c_gen_for_ty(ps, head(work), impls, mts, None)))(), xal_t9c_gen_param_impls(tail(work), ps, tail(r), mts, al_wrap((n + xal_proper_list_len(head(r)))), xal_rev_append(head(r), acc)))
+    }
+}
+
+/// Orders a demand set shallowest type first, the order parameterized monomorphization needs, and fails
+/// closed when a demanded type nests deeper than the recursion cap of 16.
+// local
+fn xal_t9c_sort_demands(xs: Vec<Val>, d: i64, acc: Vec<Val>) -> XalResPair {
+    let deep = xal_t9c_too_deep(xs);
+    if (!deep.is_none()) {
+        cons(
+            None,
+            concat("Trait error: type ", deep, " exceeds the parameterized impl recursion depth cap of 16")
+        )
+    } else {
+        cons(true, xal_t9c_sort_loop(xs, 0, None))
+    }
+}
+
+/// Reports the first demanded type nested deeper than the cap of 16.
+// local
+fn xal_t9c_too_deep(xs: Vec<Val>) -> Option<String> {
+    if xs.is_none() {
+        None
+    } else if (xal_t9c_ty_depth(head(xs)) > 16) {
+        xal_t9c_ty_key(head(xs))
+    } else {
+        xal_t9c_too_deep(tail(xs))
+    }
+}
+
+/// Bucket pass of `xal-t9c-sort-demands`, collecting one nesting depth at a time.
+// local
+fn xal_t9c_sort_loop(xs: Vec<Val>, d: i64, acc: Vec<Val>) -> Vec<Val> {
+    if (d > 16) {
+        reverse(acc)
+    } else {
+        xal_t9c_sort_loop(xs, al_wrap((d + 1)), xal_t9c_take_depth(xs, d, acc))
+    }
+}
+
+/// Collects every demanded type of exactly one nesting depth.
+// local
+fn xal_t9c_take_depth(xs: Vec<Val>, d: i64, acc: Vec<Val>) -> Vec<Val> {
+    if xs.is_none() {
+        acc
+    } else if (xal_t9c_ty_depth(head(xs)) == d) {
+        xal_t9c_take_depth(tail(xs), d, cons(head(xs), acc))
+    } else {
+        xal_t9c_take_depth(tail(xs), d, acc)
+    }
+}
+
+/// The `(trait . type-key)` pairs of the generated concrete instances, for the supertrait obligation check.
+// local
+fn xal_t9c_inst_pairs(forms: Vec<Val>, mts: HashMap<String, bool>, acc: Vec<Val>) -> Vec<Val> {
+    if forms.is_none() {
+        reverse(acc)
+    } else {
+        let hdr = head(tail(head(forms)));
+        xal_t9c_inst_pairs(tail(forms), mts, cons(
+            cons(
+                string_downcase(head(hdr).to_string()),
+                xal_t9c_ty_key(xal_t9c_ty_of(nth(1, hdr), HashMap::new(), mts))
+            ),
+            acc
+        ))
+    }
+}
+
+/// Seeds the impl table with every plain `(impl (Trait Ty) ...)` key, so overlap and element-impl checks see
+/// the impls the program writes by hand.
+// local
+fn xal_t9c_seed_impls(pairs: Vec<Val>, acc: HashMap<String, bool>) -> HashMap<String, bool> {
+    if pairs.is_none() {
+        acc
+    } else {
+        xal_t9c_seed_impls(tail(pairs), map_put(acc, concat(head(head(pairs)), "/", tail(head(pairs))), true))
     }
 }
 
@@ -24017,11 +26744,11 @@ fn xal_t9c_solve(ps: Val, tys: Vec<Val>, tvset: HashMap<String, Val>, caller_tvs
     } else {
         let p = head(ps);
         let pty = if (pairp(p) &&
-                al_truthy(xal_proper_list_p(p)) &&
-                al_truthy({
+                al_truthy(&(xal_proper_list_p(p))) &&
+                al_truthy(&({
                     let n = xal_proper_list_len(p);
                     ((n == 2) || (n == 3))
-                })) {
+                }))) {
             nth(1, p)
         } else {
             None
@@ -24029,7 +26756,8 @@ fn xal_t9c_solve(ps: Val, tys: Vec<Val>, tvset: HashMap<String, Val>, caller_tvs
         let low = (if (symbolp(pty) && (!pty.is_none())) { string_downcase(pty.to_string()) } else { "" });
         if tvset.contains_key(low) {
             let aty = head(tys);
-            if (!(stringp(aty) && (al_truthy(xal_t9c_concrete_ty_p(aty, mts)) || caller_tvs.contains_key(aty)))) {
+            if (!(stringp(aty) &&
+                (al_truthy(&(xal_t9c_concrete_ty_p(aty, mts))) || caller_tvs.contains_key(aty)))) {
                 cons(
                     None,
                     concat("Trait error: cannot infer a concrete type for type variable ", low, " at a constrained generic call")
@@ -24043,7 +26771,7 @@ fn xal_t9c_solve(ps: Val, tys: Vec<Val>, tvset: HashMap<String, Val>, caller_tvs
                 xal_t9c_solve(tail(ps), tail(tys), tvset, caller_tvs, mts, map_put(sol, low, aty))
             }
         } else {
-            if (head(tys).is_none() && al_truthy(xal_t9c_ty_mentions_tv_p(pty, tvset))) {
+            if (head(tys).is_none() && al_truthy(&(xal_t9c_ty_mentions_tv_p(pty, tvset)))) {
                 cons(None, "Trait error: cannot infer the type of an argument at a constrained generic call")
             } else {
                 xal_let_ok((nsol(xal_t9c_unify_ty(pty, head(tys), tvset, sol)))(), xal_t9c_solve(tail(ps), tail(tys), tvset, caller_tvs, mts, nsol))
@@ -24096,10 +26824,10 @@ fn xal_t9c_unify_ty(pty: Val, aty: Val, tvset: HashMap<String, Val>, sol: HashMa
     } else if symbolp(pty) {
         cons(true, sol)
     } else if (!(pairp(pty) &&
-        al_truthy(xal_proper_list_p(pty)) &&
+        al_truthy(&(xal_proper_list_p(pty))) &&
         symbolp(head(pty)) &&
         (!head(pty).is_none()))) {
-        if al_truthy(xal_t9c_ty_mentions_tv_p(pty, tvset)) {
+        if al_truthy(&(xal_t9c_ty_mentions_tv_p(pty, tvset))) {
             cons(
                 None,
                 "Trait error: an argument does not have the declared shape of its type variables at a constrained generic call"
@@ -24129,7 +26857,7 @@ fn xal_t9c_unify_ty(pty: Val, aty: Val, tvset: HashMap<String, Val>, sol: HashMa
             cons(true, sol)
         } else if ((n == 3) && (h == "map") && (ah == "map")) {
             xal_let_ok((s1(xal_t9c_unify_ty(nth(1, pty), nth(1, aty), tvset, sol)))(), xal_t9c_unify_ty(nth(2, pty), nth(2, aty), tvset, s1))
-        } else if al_truthy(xal_t9c_ty_mentions_tv_p(pty, tvset)) {
+        } else if al_truthy(&(xal_t9c_ty_mentions_tv_p(pty, tvset))) {
             cons(
                 None,
                 concat("Trait error: an argument does not have the declared ", h, " shape of its type variables at a constrained generic call")
@@ -24151,7 +26879,7 @@ fn xal_t9c_inst_suffix(cs: Vec<Val>, sol: HashMap<String, String>, impls: HashMa
         let ty = al_map_get_or(sol, tv, None);
         if ty.is_none() {
             cons(None, concat("Trait error: unsolved type variable ", tv, " at a constrained generic call"))
-        } else if (!(al_truthy(xal_t9c_has_all_impls_p(tr_list, ty, impls)))) {
+        } else if (!(al_truthy(&(xal_t9c_has_all_impls_p(tr_list, ty, impls))))) {
             cons(None, concat("Trait error: missing impl: ", ty, " does not implement trait ", head(tr_list)))
         } else {
             xal_t9c_inst_suffix(tail(cs), sol, impls, concat(acc, "_", xal_t9c_zenc(ty)))
@@ -24172,7 +26900,7 @@ fn xal_t9c_check_sol(cs: Vec<Val>, sol: HashMap<String, String>, caller_tvs: Has
         if ty.is_none() {
             cons(None, concat("Trait error: unsolved type variable ", tv, " calling ", hn))
         } else if caller_tvs.contains_key(ty) {
-            if (!(al_truthy(xal_t9c_bounds_subset_p(tr_list, caller_tvs.get(ty))))) {
+            if (!(al_truthy(&(xal_t9c_bounds_subset_p(tr_list, caller_tvs.get(ty)))))) {
                 cons(
                     None,
                     concat("Trait error: unconstrained call to generic ", hn, ": type variable ", ty, " does not satisfy all required trait bounds")
@@ -24180,7 +26908,7 @@ fn xal_t9c_check_sol(cs: Vec<Val>, sol: HashMap<String, String>, caller_tvs: Has
             } else {
                 xal_t9c_check_sol(tail(cs), sol, caller_tvs, impls, hn)
             }
-        } else if (!(al_truthy(xal_t9c_has_all_impls_p(tr_list, ty, impls)))) {
+        } else if (!(al_truthy(&(xal_t9c_has_all_impls_p(tr_list, ty, impls))))) {
             cons(None, concat("Trait error: missing impl: ", ty, " does not satisfy bounds of ", hn))
         } else {
             xal_t9c_check_sol(tail(cs), sol, caller_tvs, impls, hn)
@@ -24210,7 +26938,7 @@ fn xal_t9c_check_gen_call(e: Val, hn: String, env: HashMap<String, Val>, ctx: Ve
                     None
                 };
                 let rt_base = if (pairp(raw_rt) &&
-                        al_truthy(xal_proper_list_p(raw_rt)) &&
+                        al_truthy(&(xal_proper_list_p(raw_rt))) &&
                         (xal_proper_list_len(raw_rt) == 2) &&
                         symbolp(head(raw_rt)) &&
                         pairp(head(tail(raw_rt)))) {
@@ -24293,6 +27021,21 @@ fn xal_t9c_rw_form(e: Val, env: HashMap<String, Val>, ctx: Vec<Val>) -> XalResPa
     }
 }
 
+/// True for an exact integer literal outside the signed 64-bit range: its only source type is the
+/// arbitrary-precision `int`, never `i64`, so a trait call on it must dispatch to the `int` impl.
+// local
+fn xal_t9c_bigint_lit_p(v: Val) -> bool {
+    if numberp(v) {
+        if al_truthy(&(xal_is_int_str(v.to_string()))) {
+            ((v > xal_i64_max_val()) || (v < xal_i64_min_val()))
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
 /// Rewrites one expression, returning the rewritten form and its inferred static type (nil when unknown).
 // local
 fn xal_t9c_rw(e: Val, env: HashMap<String, Val>, ctx: Vec<Val>) -> XalResPair {
@@ -24301,12 +27044,18 @@ fn xal_t9c_rw(e: Val, env: HashMap<String, Val>, ctx: Vec<Val>) -> XalResPair {
     } else if al_eq(e, true) {
         cons(true, vec![e, "bool"])
     } else if numberp(e) {
-        cons(true, vec![e, (if al_truthy(xal_is_int_str(e.to_string())) { "i64" } else { None })])
+        cons(
+            true,
+            vec![
+                e,
+                (if al_truthy(&(xal_t9c_bigint_lit_p(e))) { "int" } else { (if al_truthy(&(xal_is_int_str(e.to_string()))) { "i64" } else { None }) })
+            ]
+        )
     } else if stringp(e) {
         cons(true, vec![e, "str"])
     } else if symbolp(e) {
         cons(true, vec![e, al_map_get_or(env, string_downcase(e.to_string()), None)])
-    } else if (!(pairp(e) && al_truthy(xal_proper_list_p(e)))) {
+    } else if (!(pairp(e) && al_truthy(&(xal_proper_list_p(e))))) {
         cons(true, vec![e, None])
     } else {
         xal_t9c_rw_form(e, env, ctx)
@@ -24326,7 +27075,7 @@ fn xal_t9c_defret(forms: Val, mts: HashMap<String, bool>, acc: HashMap<String, V
         } else {
             let hdr = (if pairp(tail(f)) { head(tail(f)) } else { None });
             let nm = (if (symbolp(hdr) && (!hdr.is_none())) { hdr } else { (if (pairp(hdr) && symbolp(head(hdr)) && (!head(hdr).is_none())) { head(hdr) } else { None }) });
-            let ret = if (al_truthy(xal_proper_list_p(f)) &&
+            let ret = if (al_truthy(&(xal_proper_list_p(f))) &&
                     (xal_proper_list_len(f) >= 5) &&
                     al_eq(nth(3, f), sym("->")) &&
                     symbolp(hdr)) {
@@ -24369,7 +27118,7 @@ fn xal_t9c_rw_params(ps: Val, env: HashMap<String, Val>, ctx: Vec<Val>, acc: Vec
     } else {
         let p = head(ps);
         if (pairp(p) &&
-            al_truthy(xal_proper_list_p(p)) &&
+            al_truthy(&(xal_proper_list_p(p))) &&
             (xal_proper_list_len(p) == 3) &&
             symbolp(head(p))) {
             xal_let_ok((r(xal_t9c_rw(nth(2, p), env, ctx)))(), xal_t9c_rw_params(tail(ps), env, ctx, cons(vec![head(p), nth(1, p), al_at(r, 0)], acc)))
@@ -24397,7 +27146,7 @@ fn xal_t9c_mask_mts(names: Val, mts: HashMap<String, bool>) -> HashMap<String, b
 /// a type variable is never read as a struct or data type the program happens to declare.
 // local
 fn xal_t9c_mask_ctx(ctx: Vec<Val>, hdr: Val) -> Vec<Val> {
-    if (!(pairp(hdr) && al_truthy(xal_proper_list_p(hdr)) && pairp(tail(hdr)))) {
+    if (!(pairp(hdr) && al_truthy(&(xal_proper_list_p(hdr))) && pairp(tail(hdr)))) {
         ctx
     } else {
         vec![
@@ -24417,19 +27166,19 @@ fn xal_t9c_mask_ctx(ctx: Vec<Val>, hdr: Val) -> Vec<Val> {
 /// Resolves every trait and constrained generic call in one def's parameters, return refinement, contracts and body.
 // local
 fn xal_t9c_resolve_def(f: Val, ctx: Vec<Val>) -> XalResPair {
-    if (!(al_truthy(xal_proper_list_p(f)) && (xal_proper_list_len(f) >= 4))) {
+    if (!(al_truthy(&(xal_proper_list_p(f))) && (xal_proper_list_len(f) >= 4))) {
         cons(true, f)
     } else {
         let rest = tail(tail(tail(f)));
         let hasr = (pairp(rest) && (al_eq(head(rest), sym("->")) && pairp(tail(rest))));
-        let sp1 = xal_t9c_split_at(rest, (if al_truthy(hasr) { 2 } else { 0 }), None);
-        let sp2 = xal_t9c_split_at(tail(sp1), (if (pairp(tail(sp1)) && al_truthy(xal_t9c_eff_spec_p(head(tail(sp1))))) { 1 } else { 0 }), None);
-        let raw_rt = (if al_truthy(hasr) { head(tail(rest)) } else { None });
+        let sp1 = xal_t9c_split_at(rest, (if al_truthy(&(hasr)) { 2 } else { 0 }), None);
+        let sp2 = xal_t9c_split_at(tail(sp1), (if (pairp(tail(sp1)) && al_truthy(&(xal_t9c_eff_spec_p(head(tail(sp1)))))) { 1 } else { 0 }), None);
+        let raw_rt = (if al_truthy(&(hasr)) { head(tail(rest)) } else { None });
         let dctx = xal_t9c_mask_ctx(ctx, head(tail(f)));
-        let ret_ty = (if al_truthy(hasr) { xal_t9c_ty_of(raw_rt, al_at(dctx, 5), al_at(dctx, 7)) } else { None });
-        let is_ref = if al_truthy(hasr) {
+        let ret_ty = (if al_truthy(&(hasr)) { xal_t9c_ty_of(raw_rt, al_at(dctx, 5), al_at(dctx, 7)) } else { None });
+        let is_ref = if al_truthy(&(hasr)) {
             if pairp(raw_rt) {
-                if al_truthy(xal_proper_list_p(raw_rt)) {
+                if al_truthy(&(xal_proper_list_p(raw_rt))) {
                     (
                         (xal_proper_list_len(raw_rt) == 2) &&
                         (symbolp(head(raw_rt)) && (pairp(head(tail(raw_rt))) && (!ret_ty.is_none())))
@@ -24447,7 +27196,7 @@ fn xal_t9c_resolve_def(f: Val, ctx: Vec<Val>) -> XalResPair {
         xal_let_ok((_sh(xal_t9c_check_shadow(xal_t9c_binder_names(nth(2, f), None), dctx)))(
             ps2(xal_t9c_rw_params(nth(2, f), env, dctx, None)),
             sp1b(
-                if al_truthy(is_ref) {
+                if al_truthy(&(is_ref)) {
                     xal_let_ok((pr(xal_t9c_rw(head(tail(raw_rt)), map_put(env, "result", ret_ty), dctx)))(), cons(true, vec![sym("->"), vec![head(raw_rt), al_at(pr, 0)]]))
                 } else {
                     cons(true, head(sp1))
@@ -24467,7 +27216,7 @@ fn xal_t9c_resolve_def(f: Val, ctx: Vec<Val>) -> XalResPair {
 /// Resolves trait and constrained generic calls on both sides of a law; its quantified variables stay untyped.
 // local
 fn xal_t9c_resolve_law(f: Val, ctx: Vec<Val>) -> XalResPair {
-    if (!(al_truthy(xal_proper_list_p(f)) && (xal_proper_list_len(f) == 5))) {
+    if (!(al_truthy(&(xal_proper_list_p(f))) && (xal_proper_list_len(f) == 5))) {
         cons(true, f)
     } else {
         let env = xal_t9c_clear_pat(vec![nth(2, f)], HashMap::new());
@@ -24538,13 +27287,15 @@ fn xal_t9c_check_generics(gs: Vec<Val>, ctx: Vec<Val>) -> XalResPair {
 
 /// Second T9C pass: lowers every impl and parses every constrained generic, in source order.
 // local
-fn xal_t9c_collect_defs(forms: Val, traits: HashMap<String, Val>, impls: HashMap<String, bool>, owners: HashMap<String, String>, decls: HashMap<String, bool>, ilow: Vec<Val>, gens: HashMap<String, Val>, glist: Vec<Val>, mts: HashMap<String, bool>) -> XalResPair {
+fn xal_t9c_collect_defs(forms: Val, traits: HashMap<String, Val>, impls: HashMap<String, bool>, owners: HashMap<String, String>, decls: HashMap<String, bool>, ilow: Vec<Val>, gens: HashMap<String, Val>, glist: Vec<Val>, mts: HashMap<String, bool>, insts: Vec<Val>) -> XalResPair {
     if (!pairp(forms)) {
         cons(true, vec![impls, reverse(ilow), gens, reverse(glist)])
     } else {
         let k = xal_t9c_kind(head(forms));
-        if al_eq(k, sym("impl")) {
-            xal_let_ok((lr(xal_t9c_lower_impl(head(forms), traits, impls, mts)))(), xal_t9c_collect_defs(tail(forms), traits, map_put(impls, head(lr), true), owners, decls, cons(tail(lr), ilow), gens, glist, mts))
+        if al_truthy(&(xal_t9c_param_impl_p(head(forms)))) {
+            xal_t9c_collect_defs(tail(forms), traits, impls, owners, decls, ilow, gens, glist, mts, insts)
+        } else if al_eq(k, sym("impl")) {
+            xal_let_ok((lr(xal_t9c_lower_impl(head(forms), traits, impls, mts, xal_t9c_form_mem_p(head(forms), insts))))(), xal_t9c_collect_defs(tail(forms), traits, map_put(impls, head(lr), true), owners, decls, cons(tail(lr), ilow), gens, glist, mts, insts))
         } else if al_eq(k, sym("generic")) {
             xal_let_ok((g(xal_t9c_parse_generic(head(forms), traits, decls)))(), {
                 let low = string_downcase((al_at(g, 1)).to_string());
@@ -24556,12 +27307,25 @@ fn xal_t9c_collect_defs(forms: Val, traits: HashMap<String, Val>, impls: HashMap
                         concat("Trait error: reserved name: constrained generic ", low, " collides with trait method ", low)
                     )
                 } else {
-                    xal_t9c_collect_defs(tail(forms), traits, impls, owners, decls, ilow, map_put(gens, low, g), cons(g, glist), mts)
+                    xal_t9c_collect_defs(tail(forms), traits, impls, owners, decls, ilow, map_put(gens, low, g), cons(g, glist), mts, insts)
                 }
             })
         } else {
-            xal_t9c_collect_defs(tail(forms), traits, impls, owners, decls, ilow, gens, glist, mts)
+            xal_t9c_collect_defs(tail(forms), traits, impls, owners, decls, ilow, gens, glist, mts, insts)
         }
+    }
+}
+
+/// Object-identity membership: the forms the monomorphizer generated, which alone may carry a container
+/// impl target.
+// local
+fn xal_t9c_form_mem_p(f: Val, xs: Vec<Val>) -> bool {
+    if xs.is_none() {
+        None
+    } else if al_eq(head(xs), f) {
+        true
+    } else {
+        xal_t9c_form_mem_p(f, tail(xs))
     }
 }
 
@@ -24585,6 +27349,8 @@ fn xal_t9c_rebuild(forms: Val, ilow: Vec<Val>, ginst: Vec<Val>, acc: Vec<Val>) -
         let k = xal_t9c_kind(head(forms));
         if al_eq(k, sym("trait")) {
             xal_t9c_rebuild(tail(forms), ilow, ginst, acc)
+        } else if al_truthy(&(xal_t9c_param_impl_p(head(forms)))) {
+            xal_t9c_rebuild(tail(forms), ilow, ginst, acc)
         } else if al_eq(k, sym("impl")) {
             xal_t9c_rebuild(tail(forms), tail(ilow), ginst, xal_rev_append(head(ilow), acc))
         } else if al_eq(k, sym("generic")) {
@@ -24597,29 +27363,52 @@ fn xal_t9c_rebuild(forms: Val, ilow: Vec<Val>, ginst: Vec<Val>, acc: Vec<Val>) -
 
 /// Drives the whole lowering once a trait construct is present in the program.
 // local
-fn xal_t9c_run(forms: Val) -> XalResPair {
-    xal_let_ok((decls(xal_t9c_decl_names(forms, HashMap::new())))(), xal_let_ok((tr(xal_t9c_collect_traits(forms, HashMap::new(), HashMap::new(), decls)))(), {
+fn xal_t9c_run(forms0: Val) -> XalResPair {
+    xal_let_ok((decls(xal_t9c_decl_names(forms0, HashMap::new())))(), xal_let_ok((tr(xal_t9c_collect_traits(forms0, HashMap::new(), HashMap::new(), decls)))(), {
         let traits = head(tr);
         let owners = tail(tr);
-        let mr = xal_t9c_mts(forms);
-        let mts = head(mr);
-        let cands = xal_append_fast(vec!["i64", "bool", "str"], tail(mr));
-        let sops = xal_t9c_sops(forms, mts, HashMap::new());
-        xal_let_ok((cr(xal_t9c_collect_defs(forms, traits, HashMap::new(), owners, decls, None, HashMap::new(), None, mts)))(), xal_let_ok((ginst(xal_t9c_expand_all(al_at(cr, 3), al_at(cr, 0), cands, 64, None)))(), {
-            let out = xal_t9c_rebuild(forms, al_at(cr, 1), ginst, None);
-            let ctx = vec![
-                owners,
-                traits,
-                al_at(cr, 0),
-                al_at(cr, 2),
-                xal_t9c_defret_sops(map_keys(sops), sops, xal_t9c_defret(out, mts, HashMap::new())),
-                HashMap::new(),
-                sym("rw"),
-                mts,
-                xal_t9c_psigs(forms, mts, HashMap::new())
-            ];
-            xal_let_ok((_c(xal_t9c_check_generics(al_at(cr, 3), ctx)))(), xal_t9c_resolve_forms(out, ctx, None))
-        }))
+        xal_let_ok((_sup(xal_t9c_check_supers(map_keys(traits), traits)))(), {
+            let mr0 = xal_t9c_mts(forms0);
+            let mts0 = head(mr0);
+            let pairs0 = xal_t9c_impl_pairs(forms0, mts0, None);
+            xal_let_ok((pimpls(xal_t9c_collect_param_impls(forms0, traits, None)))(), xal_let_ok((_vp(xal_t9c_validate_pimpls(pimpls, pimpls, xal_t9c_concrete_ctys(forms0, mts0, None), traits)))(), xal_let_ok((work(
+                if pimpls.is_none() {
+                    cons(true, None)
+                } else {
+                    xal_t9c_sort_demands(xal_t9c_demand_types(forms0, mts0, None), 0, None)
+                }
+            ))(), xal_let_ok((insts(
+                if pimpls.is_none() {
+                    cons(true, None)
+                } else {
+                    xal_t9c_gen_param_impls(work, pimpls, xal_t9c_seed_impls(pairs0, HashMap::new()), mts0, 0, None)
+                }
+            ))(), {
+                let forms = (if insts.is_none() { forms0 } else { xal_append_fast(forms0, insts) });
+                let pairs = xal_append_fast(pairs0, xal_t9c_inst_pairs(insts, mts0, None));
+                xal_let_ok((_si(xal_t9c_check_super_impls(pairs, pairs, traits)))(), {
+                    let mr = xal_t9c_mts(forms);
+                    let mts = head(mr);
+                    let cands = xal_append_fast(vec!["i64", "bool", "str"], tail(mr));
+                    let sops = xal_t9c_sops(forms, mts, HashMap::new());
+                    xal_let_ok((cr(xal_t9c_collect_defs(forms, traits, HashMap::new(), owners, decls, None, HashMap::new(), None, mts, insts)))(), xal_let_ok((ginst(xal_t9c_expand_all(al_at(cr, 3), al_at(cr, 0), cands, 64, None)))(), {
+                        let out = xal_t9c_rebuild(forms, al_at(cr, 1), ginst, None);
+                        let ctx = vec![
+                            owners,
+                            traits,
+                            al_at(cr, 0),
+                            al_at(cr, 2),
+                            xal_t9c_defret_sops(map_keys(sops), sops, xal_t9c_defret(out, mts, HashMap::new())),
+                            HashMap::new(),
+                            sym("rw"),
+                            mts,
+                            xal_t9c_psigs(forms, mts, HashMap::new())
+                        ];
+                        xal_let_ok((_c(xal_t9c_check_generics(al_at(cr, 3), ctx)))(), xal_t9c_resolve_forms(out, ctx, None))
+                    }))
+                })
+            }))))
+        })
     }))
 }
 
@@ -24635,31 +27424,32 @@ fn xal_t9c_has_module_p(forms: Val) -> bool {
     }
 }
 
-/// Wave-T9C pipeline entry point: guards the reserved `__xat_` namespace, refuses trait constructs inside a
-/// module, and monomorphizes traits, impls and constrained generics into ordinary concrete defuns.
+/// Wave-T9C pipeline entry point: guards the reserved `__xat_` namespace, rejects any unflattened module form
+/// still carrying trait constructs, and monomorphizes traits, impls and constrained generics (module-scoped ones
+/// included, through the flattener) into ordinary concrete defuns.
 pub fn xal_t9c_desugar(forms: Val) -> XalResPair {
     let hit = xal_t9c_reserved_hit(vec![forms]);
     if (!hit.is_none()) {
         cons(None, concat("Trait error: symbol ", hit, " uses the reserved __xat_ namespace"))
     } else {
-        xal_let_ok((_m(xal_t9c_check_modules(forms, None)))(), (if (!al_truthy(xal_t9c_any_p(forms))) { cons(true, forms) } else { (if al_truthy(xal_t9c_has_module_p(forms)) { xal_t9c_run(forms) } else { xal_let_ok(xforms(xal_expand_thread_forms(forms))(), xal_t9c_run(xforms)) }) }))
+        xal_let_ok((_m(xal_t9c_check_modules(forms, None)))(), (if (!al_truthy(&(xal_t9c_any_p(forms)))) { cons(true, forms) } else { (if al_truthy(&(xal_t9c_has_module_p(forms))) { xal_t9c_run(forms) } else { xal_let_ok(xforms(xal_expand_thread_forms(forms))(), xal_t9c_run(xforms)) }) }))
     }
 }
 
 /// Locates a trusted Lean 4 binary (explicit path, user-owned ~/.local|~/.elan dirs, PATH, or system bin).
 // !caps: (!fs-ro !exec)
 pub fn xal_resolve_lean(explicit: Val) -> Val {
-    if ((!explicit.is_none()) && al_truthy(xal_executable_p(explicit))) {
+    if ((!explicit.is_none()) && al_truthy(&(xal_executable_p(explicit)))) {
         explicit
     } else {
         let sh_cmd = "chk() { [ -O \"$1\" ] || return 1; m=$(ls -ldL -- \"$1\" 2>/dev/null) || return 1; case \"$m\" in ????????w*) return 1;; ?????w*) set -- \"$1\" $m; g=$(id -gn 2>/dev/null) || return 1; [ \"$5\" = \"$g\" ] || return 1;; esac; return 0; }; nl='\n'; case \"$HOME\" in /*) case \"$HOME\" in */..|*/../*|*\"$nl\"*) ;; *) for c in \"$HOME/.local/lean4/bin/lean\" \"$HOME/.local/bin/lean\" \"$HOME/.elan/bin/lean\"; do if [ -f \"$c\" ] && [ -x \"$c\" ] && chk \"${c%/*}\" && chk \"$c\"; then printf '%s' \"$c\"; exit 0; fi; done ;; esac ;; esac; p=$(command -v lean 2>/dev/null || true); case \"$p\" in /*) if [ -f \"$p\" ] && [ -x \"$p\" ]; then printf '%s' \"$p\"; fi ;; esac";
         let ex = sys_exec(vec!["/bin/sh", "-c", sh_cmd], "");
         let found = (if (nth(0, ex) == 0) { xal_trim_right(nth(1, ex)) } else { "" });
-        if ((found.len() > 0) && al_truthy(xal_executable_p(found))) {
+        if ((found.len() > 0) && al_truthy(&(xal_executable_p(found)))) {
             found
-        } else if al_truthy(xal_executable_p("/usr/local/bin/lean")) {
+        } else if al_truthy(&(xal_executable_p("/usr/local/bin/lean"))) {
             "/usr/local/bin/lean"
-        } else if al_truthy(xal_executable_p("/usr/bin/lean")) {
+        } else if al_truthy(&(xal_executable_p("/usr/bin/lean"))) {
             "/usr/bin/lean"
         } else {
             None
@@ -24674,9 +27464,9 @@ fn xal_st_lean_comment_end(src: String, i: i64, n: i64, depth: i64) -> i64 {
         i
     } else if (i >= n) {
         -1
-    } else if al_truthy(string_eq_at(src, i, "/-")) {
+    } else if al_truthy(&(string_eq_at(src, i, "/-"))) {
         xal_st_lean_comment_end(src, al_wrap((i + 2)), n, al_wrap((depth + 1)))
-    } else if al_truthy(string_eq_at(src, i, "-/")) {
+    } else if al_truthy(&(string_eq_at(src, i, "-/"))) {
         xal_st_lean_comment_end(src, al_wrap((i + 2)), n, al_wrap((depth - 1)))
     } else {
         xal_st_lean_comment_end(src, al_wrap((i + 1)), n, depth)
@@ -24707,10 +27497,10 @@ fn xal_st_lean_hex_run_p(src: String, i: i64, k: i64, n: i64) -> bool {
         true
     } else {
         if (i < n) {
-            if al_truthy({
+            if al_truthy(&({
                     let b = al_at(src, i);
                     al_or(xal_st_digit_p(b), || (((b >= 97) && (b <= 102)) || ((b >= 65) && (b <= 70))))
-                }) {
+                })) {
                 xal_st_lean_hex_run_p(src, al_wrap((i + 1)), al_wrap((k - 1)), n)
             } else {
                 None
@@ -24730,7 +27520,7 @@ fn xal_st_lean_char_end(src: String, i: i64, n: i64) -> i64 {
     } else {
         let b = al_at(src, i);
         let e = (if (al_wrap((i + 1)) < n) { al_at(src, al_wrap((i + 1))) } else { -1 });
-        let body = (if (b == 39) { -1 } else { (if (!(b == 92)) { tail(xal_st_lean_scalar(src, i, n)) } else { (if ((e == 92) || (e == 34) || (e == 39) || (e == 114) || (e == 110) || (e == 116)) { al_wrap((i + 2)) } else { (if ((e == 120) && al_truthy(xal_st_lean_hex_run_p(src, al_wrap((i + 2)), 2, n))) { al_wrap((i + 4)) } else { (if ((e == 117) && al_truthy(xal_st_lean_hex_run_p(src, al_wrap((i + 2)), 4, n))) { al_wrap((i + 6)) } else { -1 }) }) }) }) });
+        let body = (if (b == 39) { -1 } else { (if (!(b == 92)) { tail(xal_st_lean_scalar(src, i, n)) } else { (if ((e == 92) || (e == 34) || (e == 39) || (e == 114) || (e == 110) || (e == 116)) { al_wrap((i + 2)) } else { (if ((e == 120) && al_truthy(&(xal_st_lean_hex_run_p(src, al_wrap((i + 2)), 2, n)))) { al_wrap((i + 4)) } else { (if ((e == 117) && al_truthy(&(xal_st_lean_hex_run_p(src, al_wrap((i + 2)), 4, n)))) { al_wrap((i + 6)) } else { -1 }) }) }) }) });
         if ((body >= 0) && (body < n) && (al_at(src, body) == 39)) {
             al_wrap((body + 1))
         } else {
@@ -24817,7 +27607,7 @@ fn xal_st_lean_unicode_rest_p(cp: i64) -> bool {
 // local
 fn xal_st_lean_id_first_p(cp: i64) -> bool {
     al_or(
-        (if al_truthy(xal_is_ident_char(cp)) { (!al_truthy(xal_st_digit_p(cp))) } else { None }),
+        (if al_truthy(&(xal_is_ident_char(cp))) { (!al_truthy(&(xal_st_digit_p(cp)))) } else { None }),
         || xal_st_lean_letterlike_p(cp)
     )
 }
@@ -24846,7 +27636,7 @@ fn xal_st_lean_name_end(src: String, i: i64, n: i64) -> i64 {
     } else {
         let c = al_at(src, i);
         if (c < 128) {
-            if al_truthy(xal_st_lean_id_first_p(c)) {
+            if al_truthy(&(xal_st_lean_id_first_p(c))) {
                 xal_st_lean_word_end(src, al_wrap((i + 1)), n)
             } else {
                 i
@@ -24862,7 +27652,7 @@ fn xal_st_lean_name_end(src: String, i: i64, n: i64) -> i64 {
                 } else {
                     xal_st_lean_qualified_end(src, al_wrap((ed + 2)), n)
                 }
-            } else if al_truthy(xal_st_lean_id_first_p(cp)) {
+            } else if al_truthy(&(xal_st_lean_id_first_p(cp))) {
                 xal_st_lean_word_end(src, next, n)
             } else {
                 i
@@ -24878,11 +27668,11 @@ fn xal_st_lean_word_end(src: String, i: i64, n: i64) -> i64 {
         i
     } else {
         let c = al_at(src, i);
-        if (al_truthy(xal_is_ident_char(c)) || (c == 39) || (c == 33) || (c == 63)) {
+        if (al_truthy(&(xal_is_ident_char(c))) || (c == 39) || (c == 33) || (c == 63)) {
             xal_st_lean_word_end(src, al_wrap((i + 1)), n)
         } else if (c >= 128) {
             let scalar = xal_st_lean_scalar(src, i, n);
-            if al_truthy(xal_st_lean_unicode_rest_p(head(scalar))) {
+            if al_truthy(&(xal_st_lean_unicode_rest_p(head(scalar)))) {
                 xal_st_lean_word_end(src, tail(scalar), n)
             } else {
                 i
@@ -24906,21 +27696,21 @@ fn xal_st_lean_ws_p(c: i64) -> bool {
 fn xal_st_lean_trivia_end(src: String, i: i64, n: i64) -> i64 {
     if ((i < 0) || (i >= n)) {
         i
-    } else if al_truthy(string_eq_at(src, i, "--")) {
+    } else if al_truthy(&(string_eq_at(src, i, "--"))) {
         let nl = bytes_find_byte(src, al_wrap((i + 2)), 10);
         if (nl < 0) {
             n
         } else {
             xal_st_lean_trivia_end(src, al_wrap((nl + 1)), n)
         }
-    } else if al_truthy(string_eq_at(src, i, "/-")) {
+    } else if al_truthy(&(string_eq_at(src, i, "/-"))) {
         if (al_wrap((i + 2)) >= n) {
             -1
         } else {
             xal_st_lean_trivia_end(src, xal_st_lean_comment_end(src, al_wrap((i + 3)), n, 1), n)
         }
     } else {
-        if al_truthy(xal_st_lean_ws_p(al_at(src, i))) {
+        if al_truthy(&(xal_st_lean_ws_p(al_at(src, i)))) {
             xal_st_lean_trivia_end(src, al_wrap((i + 1)), n)
         } else {
             i
@@ -24947,7 +27737,7 @@ fn xal_st_lean_bang_string_p(src: String, ed: i64, n: i64) -> bool {
 // local
 fn xal_st_lean_trace_string_p(src: String, i: i64, ed: i64, n: i64) -> bool {
     if (al_wrap((ed - i)) == 5) {
-        if al_truthy(string_eq_at(src, i, "trace")) {
+        if al_truthy(&(string_eq_at(src, i, "trace"))) {
             {
                 let j = xal_st_lean_trivia_end(src, ed, n);
                 if (j < 0) {
@@ -24984,7 +27774,7 @@ fn xal_st_lean_trace_string_p(src: String, i: i64, ed: i64, n: i64) -> bool {
 // local
 fn xal_st_lean_simpa_query_p(src: String, i: i64, ed: i64, n: i64) -> bool {
     if (al_wrap((ed - i)) == 5) {
-        if al_truthy(string_eq_at(src, i, "simpa")) {
+        if al_truthy(&(string_eq_at(src, i, "simpa"))) {
             {
                 let j = xal_st_lean_trivia_end(src, ed, n);
                 ((j < 0) || ((j < n) && (al_at(src, j) == 63)))
@@ -25010,7 +27800,7 @@ fn xal_st_lean_dot_run(src: String, i: i64, n: i64, k: i64) -> i64 {
 /// Skip the decimal digits of a projection index such as the 1 in p.1.
 // local
 fn xal_st_lean_digits_end(src: String, i: i64, n: i64) -> i64 {
-    if ((i < n) && al_truthy(xal_st_digit_p(al_at(src, i)))) {
+    if ((i < n) && al_truthy(&(xal_st_digit_p(al_at(src, i))))) {
         xal_st_lean_digits_end(src, al_wrap((i + 1)), n)
     } else {
         i
@@ -25458,13 +28248,13 @@ fn xal_st_lean_ascii_mod_p(src: String, i: i64, ed: i64) -> bool {
     } else {
         {
             let b = al_at(src, i);
-            if al_truthy(al_or(
+            if al_truthy(&(al_or(
                     xal_st_digit_p(b),
                     || (
                         (b == 46) ||
                         ((b == 95) || ((b == 39) || (((b >= 65) && (b <= 90)) || ((b >= 97) && (b <= 122)))))
                     )
-                )) {
+                ))) {
                 xal_st_lean_ascii_mod_p(src, al_wrap((i + 1)), ed)
             } else {
                 None
@@ -25481,7 +28271,7 @@ fn xal_st_lean_ascii_mod_p(src: String, i: i64, ed: i64) -> bool {
 // local
 fn xal_st_lean_import_ok_p(src: String, i: i64, ed: i64) -> bool {
     if (ed > i) {
-        if al_truthy(xal_st_lean_ascii_mod_p(src, i, ed)) {
+        if al_truthy(&(xal_st_lean_ascii_mod_p(src, i, ed))) {
             {
                 let dot = bytes_find_byte(src, i, 46);
                 let ce = (if ((dot >= 0) && (dot < ed)) { dot } else { ed });
@@ -25533,9 +28323,9 @@ fn xal_st_lean_allowed_import_end(src: String, ed: i64, n: i64) -> i64 {
         let me = xal_st_lean_name_end(src, p, n);
         if ((me < 0) || (me == p)) {
             -1
-        } else if ((al_wrap((me - p)) == 3) && al_truthy(string_eq_at(src, p, "all"))) {
+        } else if ((al_wrap((me - p)) == 3) && al_truthy(&(string_eq_at(src, p, "all")))) {
             xal_st_lean_allowed_import_end(src, me, n)
-        } else if al_truthy(xal_st_lean_import_ok_p(src, p, me)) {
+        } else if al_truthy(&(xal_st_lean_import_ok_p(src, p, me))) {
             me
         } else {
             -1
@@ -25553,8 +28343,8 @@ fn xal_st_lean_allowed_set_option_end(src: String, ed: i64, n: i64) -> i64 {
     } else {
         let oe = xal_st_lean_name_end(src, p, n);
         let w = al_wrap((oe - p));
-        if (((w == 22) && al_truthy(string_eq_at(src, p, "linter.unusedVariables"))) ||
-            ((w == 24) && al_truthy(string_eq_at(src, p, "linter.unusedSectionVars")))) {
+        if (((w == 22) && al_truthy(&(string_eq_at(src, p, "linter.unusedVariables")))) ||
+            ((w == 24) && al_truthy(&(string_eq_at(src, p, "linter.unusedSectionVars"))))) {
             oe
         } else {
             -1
@@ -25569,99 +28359,99 @@ fn xal_st_lean_allowed_set_option_end(src: String, ed: i64, n: i64) -> i64 {
 // local
 fn xal_st_lean_guard_kw(src: String, i: i64, ed: i64) -> i64 {
     let w = al_wrap((ed - i));
-    if ((w == 6) && al_truthy(string_eq_at(src, i, "opaque"))) {
+    if ((w == 6) && al_truthy(&(string_eq_at(src, i, "opaque")))) {
         1
-    } else if ((w == 10) && al_truthy(string_eq_at(src, i, "set_option"))) {
+    } else if ((w == 10) && al_truthy(&(string_eq_at(src, i, "set_option")))) {
         3
-    } else if ((w == 6) && al_truthy(string_eq_at(src, i, "import"))) {
+    } else if ((w == 6) && al_truthy(&(string_eq_at(src, i, "import")))) {
         4
     } else if (((w == 4) &&
-            (al_truthy(string_eq_at(src, i, "elab")) || al_truthy(string_eq_at(src, i, "meta")))) ||
+            (al_truthy(&(string_eq_at(src, i, "elab"))) || al_truthy(&(string_eq_at(src, i, "meta"))))) ||
         ((w == 5) &&
-            (al_truthy(string_eq_at(src, i, "admit")) ||
-                al_truthy(string_eq_at(src, i, "axiom")) ||
-                al_truthy(string_eq_at(src, i, "csimp")) ||
-                al_truthy(string_eq_at(src, i, "debug")) ||
-                al_truthy(string_eq_at(src, i, "infix")) ||
-                al_truthy(string_eq_at(src, i, "lcAny")) ||
-                al_truthy(string_eq_at(src, i, "lcInv")) ||
-                al_truthy(string_eq_at(src, i, "macro")) ||
-                al_truthy(string_eq_at(src, i, "sorry")))) ||
+            (al_truthy(&(string_eq_at(src, i, "admit"))) ||
+                al_truthy(&(string_eq_at(src, i, "axiom"))) ||
+                al_truthy(&(string_eq_at(src, i, "csimp"))) ||
+                al_truthy(&(string_eq_at(src, i, "debug"))) ||
+                al_truthy(&(string_eq_at(src, i, "infix"))) ||
+                al_truthy(&(string_eq_at(src, i, "lcAny"))) ||
+                al_truthy(&(string_eq_at(src, i, "lcInv"))) ||
+                al_truthy(&(string_eq_at(src, i, "macro"))) ||
+                al_truthy(&(string_eq_at(src, i, "sorry"))))) ||
         ((w == 6) &&
-            (al_truthy(string_eq_at(src, i, "config")) ||
-                al_truthy(string_eq_at(src, i, "extern")) ||
-                al_truthy(string_eq_at(src, i, "infixl")) ||
-                al_truthy(string_eq_at(src, i, "infixr")) ||
-                al_truthy(string_eq_at(src, i, "lcCast")) ||
-                al_truthy(string_eq_at(src, i, "lcVoid")) ||
-                al_truthy(string_eq_at(src, i, "native")) ||
-                al_truthy(string_eq_at(src, i, "prefix")) ||
-                al_truthy(string_eq_at(src, i, "syntax")) ||
-                al_truthy(string_eq_at(src, i, "unsafe")))) ||
+            (al_truthy(&(string_eq_at(src, i, "config"))) ||
+                al_truthy(&(string_eq_at(src, i, "extern"))) ||
+                al_truthy(&(string_eq_at(src, i, "infixl"))) ||
+                al_truthy(&(string_eq_at(src, i, "infixr"))) ||
+                al_truthy(&(string_eq_at(src, i, "lcCast"))) ||
+                al_truthy(&(string_eq_at(src, i, "lcVoid"))) ||
+                al_truthy(&(string_eq_at(src, i, "native"))) ||
+                al_truthy(&(string_eq_at(src, i, "prefix"))) ||
+                al_truthy(&(string_eq_at(src, i, "syntax"))) ||
+                al_truthy(&(string_eq_at(src, i, "unsafe"))))) ||
         ((w == 7) &&
-            (al_truthy(string_eq_at(src, i, "by_elab")) ||
-                al_truthy(string_eq_at(src, i, "lcProof")) ||
-                al_truthy(string_eq_at(src, i, "partial")) ||
-                al_truthy(string_eq_at(src, i, "postfix")) ||
-                al_truthy(string_eq_at(src, i, "run_cmd")) ||
-                al_truthy(string_eq_at(src, i, "run_tac")) ||
-                al_truthy(string_eq_at(src, i, "simproc")) ||
-                al_truthy(string_eq_at(src, i, "sorryAx")))) ||
+            (al_truthy(&(string_eq_at(src, i, "by_elab"))) ||
+                al_truthy(&(string_eq_at(src, i, "lcProof"))) ||
+                al_truthy(&(string_eq_at(src, i, "partial"))) ||
+                al_truthy(&(string_eq_at(src, i, "postfix"))) ||
+                al_truthy(&(string_eq_at(src, i, "run_cmd"))) ||
+                al_truthy(&(string_eq_at(src, i, "run_tac"))) ||
+                al_truthy(&(string_eq_at(src, i, "simproc"))) ||
+                al_truthy(&(string_eq_at(src, i, "sorryAx"))))) ||
         ((w == 8) &&
-            (al_truthy(string_eq_at(src, i, "bv_check")) ||
-                al_truthy(string_eq_at(src, i, "dsimproc")) ||
-                al_truthy(string_eq_at(src, i, "lcErased")) ||
-                al_truthy(string_eq_at(src, i, "notation")) ||
-                al_truthy(string_eq_at(src, i, "run_elab")) ||
-                al_truthy(string_eq_at(src, i, "run_meta")))) ||
+            (al_truthy(&(string_eq_at(src, i, "bv_check"))) ||
+                al_truthy(&(string_eq_at(src, i, "dsimproc"))) ||
+                al_truthy(&(string_eq_at(src, i, "lcErased"))) ||
+                al_truthy(&(string_eq_at(src, i, "notation"))) ||
+                al_truthy(&(string_eq_at(src, i, "run_elab"))) ||
+                al_truthy(&(string_eq_at(src, i, "run_meta"))))) ||
         ((w == 9) &&
-            (al_truthy(string_eq_at(src, i, "bv_decide")) ||
-                al_truthy(string_eq_at(src, i, "byAsSorry")) ||
-                al_truthy(string_eq_at(src, i, "init_quot")) ||
-                al_truthy(string_eq_at(src, i, "reduceNat")))) ||
+            (al_truthy(&(string_eq_at(src, i, "bv_decide"))) ||
+                al_truthy(&(string_eq_at(src, i, "byAsSorry"))) ||
+                al_truthy(&(string_eq_at(src, i, "init_quot"))) ||
+                al_truthy(&(string_eq_at(src, i, "reduceNat"))))) ||
         ((w == 10) &&
-            (al_truthy(string_eq_at(src, i, "bv_decide?")) ||
-                al_truthy(string_eq_at(src, i, "elab_rules")) ||
-                al_truthy(string_eq_at(src, i, "initialize")) ||
-                al_truthy(string_eq_at(src, i, "reduceBool")) ||
-                al_truthy(string_eq_at(src, i, "unsafeCast")))) ||
+            (al_truthy(&(string_eq_at(src, i, "bv_decide?"))) ||
+                al_truthy(&(string_eq_at(src, i, "elab_rules"))) ||
+                al_truthy(&(string_eq_at(src, i, "initialize"))) ||
+                al_truthy(&(string_eq_at(src, i, "reduceBool"))) ||
+                al_truthy(&(string_eq_at(src, i, "unsafeCast"))))) ||
         ((w == 11) &&
-            (al_truthy(string_eq_at(src, i, "cbv_simproc")) ||
-                al_truthy(string_eq_at(src, i, "macro_rules")) ||
-                al_truthy(string_eq_at(src, i, "ofReduceNat")))) ||
+            (al_truthy(&(string_eq_at(src, i, "cbv_simproc"))) ||
+                al_truthy(&(string_eq_at(src, i, "macro_rules"))) ||
+                al_truthy(&(string_eq_at(src, i, "ofReduceNat"))))) ||
         ((w == 12) &&
-            (al_truthy(string_eq_at(src, i, "DecideConfig")) ||
-                al_truthy(string_eq_at(src, i, "ofReduceBool")) ||
-                al_truthy(string_eq_at(src, i, "proofAsSorry")) ||
-                al_truthy(string_eq_at(src, i, "simproc_decl")) ||
-                al_truthy(string_eq_at(src, i, "skipKernelTC")))) ||
+            (al_truthy(&(string_eq_at(src, i, "DecideConfig"))) ||
+                al_truthy(&(string_eq_at(src, i, "ofReduceBool"))) ||
+                al_truthy(&(string_eq_at(src, i, "proofAsSorry"))) ||
+                al_truthy(&(string_eq_at(src, i, "simproc_decl"))) ||
+                al_truthy(&(string_eq_at(src, i, "skipKernelTC"))))) ||
         ((w == 13) &&
-            (al_truthy(string_eq_at(src, i, "dsimproc_decl")) ||
-                al_truthy(string_eq_at(src, i, "lcUnreachable")) ||
-                al_truthy(string_eq_at(src, i, "native_decide")) ||
-                al_truthy(string_eq_at(src, i, "trustCompiler")))) ||
+            (al_truthy(&(string_eq_at(src, i, "dsimproc_decl"))) ||
+                al_truthy(&(string_eq_at(src, i, "lcUnreachable"))) ||
+                al_truthy(&(string_eq_at(src, i, "native_decide"))) ||
+                al_truthy(&(string_eq_at(src, i, "trustCompiler"))))) ||
         ((w == 14) &&
-            (al_truthy(string_eq_at(src, i, "implemented_by")) ||
-                al_truthy(string_eq_at(src, i, "warningAsError")))) ||
-        ((w == 15) && al_truthy(string_eq_at(src, i, "builtin_simproc"))) ||
+            (al_truthy(&(string_eq_at(src, i, "implemented_by"))) ||
+                al_truthy(&(string_eq_at(src, i, "warningAsError"))))) ||
+        ((w == 15) && al_truthy(&(string_eq_at(src, i, "builtin_simproc")))) ||
         ((w == 16) &&
-            (al_truthy(string_eq_at(src, i, "binder_predicate")) ||
-                al_truthy(string_eq_at(src, i, "builtin_dsimproc")) ||
-                al_truthy(string_eq_at(src, i, "cbv_simproc_decl")) ||
-                al_truthy(string_eq_at(src, i, "grind_propagator")) ||
-                al_truthy(string_eq_at(src, i, "tactic_extension")))) ||
+            (al_truthy(&(string_eq_at(src, i, "binder_predicate"))) ||
+                al_truthy(&(string_eq_at(src, i, "builtin_dsimproc"))) ||
+                al_truthy(&(string_eq_at(src, i, "cbv_simproc_decl"))) ||
+                al_truthy(&(string_eq_at(src, i, "grind_propagator"))) ||
+                al_truthy(&(string_eq_at(src, i, "tactic_extension"))))) ||
         ((w == 18) &&
-            (al_truthy(string_eq_at(src, i, "builtin_initialize")) ||
-                al_truthy(string_eq_at(src, i, "declare_syntax_cat")))) ||
-        ((w == 19) && al_truthy(string_eq_at(src, i, "builtin_cbv_simproc"))) ||
-        ((w == 20) && al_truthy(string_eq_at(src, i, "builtin_simproc_decl"))) ||
-        ((w == 21) && al_truthy(string_eq_at(src, i, "builtin_dsimproc_decl"))) ||
-        ((w == 22) && al_truthy(string_eq_at(src, i, "terminalTacticsAsSorry"))) ||
-        ((w == 23) && al_truthy(string_eq_at(src, i, "allowUnsafeReducibility"))) ||
+            (al_truthy(&(string_eq_at(src, i, "builtin_initialize"))) ||
+                al_truthy(&(string_eq_at(src, i, "declare_syntax_cat"))))) ||
+        ((w == 19) && al_truthy(&(string_eq_at(src, i, "builtin_cbv_simproc")))) ||
+        ((w == 20) && al_truthy(&(string_eq_at(src, i, "builtin_simproc_decl")))) ||
+        ((w == 21) && al_truthy(&(string_eq_at(src, i, "builtin_dsimproc_decl")))) ||
+        ((w == 22) && al_truthy(&(string_eq_at(src, i, "terminalTacticsAsSorry")))) ||
+        ((w == 23) && al_truthy(&(string_eq_at(src, i, "allowUnsafeReducibility")))) ||
         ((w == 24) &&
-            (al_truthy(string_eq_at(src, i, "builtin_cbv_simproc_decl")) ||
-                al_truthy(string_eq_at(src, i, "builtin_grind_propagator")) ||
-                al_truthy(string_eq_at(src, i, "declare_simp_like_tactic"))))) {
+            (al_truthy(&(string_eq_at(src, i, "builtin_cbv_simproc_decl"))) ||
+                al_truthy(&(string_eq_at(src, i, "builtin_grind_propagator"))) ||
+                al_truthy(&(string_eq_at(src, i, "declare_simp_like_tactic")))))) {
         2
     } else {
         0
@@ -25680,17 +28470,19 @@ fn xal_st_lean_inner_opaques(src: String, q: i64, ed: i64, n: i64, count: i64) -
     } else {
         let b = al_at(src, q);
         let idp = (if (b < 128) { xal_st_lean_id_first_p(b) } else { None });
-        let nm_ed = (if al_truthy(idp) { xal_st_lean_name_end(src, q, n) } else { q });
-        let kw = (if (al_truthy(idp) && (nm_ed > q)) { xal_st_lean_guard_kw(src, q, nm_ed) } else { 0 });
-        if (al_truthy(idp) && (nm_ed < 0)) {
+        let nm_ed = (if al_truthy(&(idp)) { xal_st_lean_name_end(src, q, n) } else { q });
+        let kw = (if (al_truthy(&(idp)) && (nm_ed > q)) { xal_st_lean_guard_kw(src, q, nm_ed) } else { 0 });
+        if (al_truthy(&(idp)) && (nm_ed < 0)) {
             -1
         } else if ((kw == 2) || (kw == 3) || (kw == 4)) {
             -1
-        } else if (al_truthy(idp) && (nm_ed > q) && al_truthy(xal_st_lean_name_has_bad_comp_p(src, q, nm_ed))) {
+        } else if (al_truthy(&(idp)) &&
+            (nm_ed > q) &&
+            al_truthy(&(xal_st_lean_name_has_bad_comp_p(src, q, nm_ed)))) {
             -1
-        } else if (al_truthy(idp) && (nm_ed > q) && al_truthy(xal_st_lean_trace_string_p(src, q, nm_ed, n))) {
+        } else if (al_truthy(&(idp)) && (nm_ed > q) && al_truthy(&(xal_st_lean_trace_string_p(src, q, nm_ed, n)))) {
             -1
-        } else if (al_truthy(idp) && (nm_ed > q) && al_truthy(xal_st_lean_simpa_query_p(src, q, nm_ed, n))) {
+        } else if (al_truthy(&(idp)) && (nm_ed > q) && al_truthy(&(xal_st_lean_simpa_query_p(src, q, nm_ed, n)))) {
             -1
         } else if (kw == 1) {
             xal_st_lean_inner_opaques(src, al_wrap((q + 1)), ed, n, al_wrap((count + 1)))
@@ -25713,8 +28505,8 @@ fn xal_st_lean_opaques(src: String, i: i64, n: i64, count: i64) -> i64 {
         -1
     } else if (i >= n) {
         count
-    } else if (al_truthy(string_eq_at(src, i, "--")) || al_truthy(string_eq_at(src, i, "/-"))) {
-        if al_truthy(xal_st_lean_gap_p(src, i)) {
+    } else if (al_truthy(&(string_eq_at(src, i, "--"))) || al_truthy(&(string_eq_at(src, i, "/-")))) {
+        if al_truthy(&(xal_st_lean_gap_p(src, i))) {
             xal_st_lean_opaques(src, xal_st_lean_trivia_end(src, i, n), n, count)
         } else {
             -1
@@ -25727,7 +28519,7 @@ fn xal_st_lean_opaques(src: String, i: i64, n: i64, count: i64) -> i64 {
         if (c == 34) {
             xal_st_lean_opaques(src, xal_st_lean_str_end(src, next, n), n, count)
         } else if (c == 39) {
-            if (al_truthy(xal_st_lean_gap_p(src, i)) || al_truthy(xal_st_lean_open_delim_p(src, i))) {
+            if (al_truthy(&(xal_st_lean_gap_p(src, i))) || al_truthy(&(xal_st_lean_open_delim_p(src, i)))) {
                 xal_st_lean_opaques(src, xal_st_lean_char_end(src, next, n), n, count)
             } else {
                 -1
@@ -25740,7 +28532,7 @@ fn xal_st_lean_opaques(src: String, i: i64, n: i64, count: i64) -> i64 {
             -1
         } else if (dots >= 2) {
             xal_st_lean_opaques(src, al_wrap((i + dots)), n, count)
-        } else if ((dots == 1) && (next < n) && al_truthy(xal_st_digit_p(al_at(src, next)))) {
+        } else if ((dots == 1) && (next < n) && al_truthy(&(xal_st_digit_p(al_at(src, next))))) {
             xal_st_lean_opaques(src, xal_st_lean_digits_end(src, next, n), n, count)
         } else {
             let base = (if ((c == 46) || (c == 96)) { next } else { i });
@@ -25758,27 +28550,27 @@ fn xal_st_lean_opaques(src: String, i: i64, n: i64, count: i64) -> i64 {
                         xal_st_lean_opaques(src, tail(sc), n, count)
                     }
                 }
-            } else if al_truthy(xal_st_lean_bang_string_p(src, ed, n)) {
+            } else if al_truthy(&(xal_st_lean_bang_string_p(src, ed, n))) {
                 -1
-            } else if al_truthy(xal_st_lean_trace_string_p(src, base, ed, n)) {
+            } else if al_truthy(&(xal_st_lean_trace_string_p(src, base, ed, n))) {
                 -1
-            } else if al_truthy(xal_st_lean_simpa_query_p(src, base, ed, n)) {
+            } else if al_truthy(&(xal_st_lean_simpa_query_p(src, base, ed, n))) {
                 -1
-            } else if al_truthy(xal_st_lean_word_raw_tail_p(src, ed, n)) {
+            } else if al_truthy(&(xal_st_lean_word_raw_tail_p(src, ed, n))) {
                 -1
-            } else if al_truthy(xal_st_lean_name_has_bad_comp_p(src, base, ed)) {
+            } else if al_truthy(&(xal_st_lean_name_has_bad_comp_p(src, base, ed))) {
                 -1
-            } else if ((!(al_truthy(xal_st_lean_gap_p(src, base)))) &&
-                al_truthy(xal_st_lean_word_has_prime_p(src, base, ed)) &&
+            } else if ((!(al_truthy(&(xal_st_lean_gap_p(src, base))))) &&
+                al_truthy(&(xal_st_lean_word_has_prime_p(src, base, ed))) &&
                 ((!(base == i)) ||
-                    (!(al_truthy(xal_st_lean_open_delim_p(src, i)))) ||
-                    al_truthy(xal_st_lean_word_prime_char_p(src, base, ed, n)))) {
+                    (!(al_truthy(&(xal_st_lean_open_delim_p(src, i))))) ||
+                    al_truthy(&(xal_st_lean_word_prime_char_p(src, base, ed, n))))) {
                 -1
             } else {
                 let raw_kw = (if ((base == i) || (c == 46)) { xal_st_lean_guard_kw(src, base, ed) } else { 0 });
                 let kw = (if ((c == 46) && (raw_kw == 1)) { 0 } else { raw_kw });
                 let count1 = (if (kw == 1) { al_wrap((count + 1)) } else { count });
-                let inner = if al_truthy(xal_st_lean_gap_p(src, i)) {
+                let inner = if al_truthy(&(xal_st_lean_gap_p(src, i))) {
                     count1
                 } else {
                     xal_st_lean_inner_opaques(src, al_wrap((base + 1)), ed, n, count1)
@@ -25869,7 +28661,7 @@ fn xal_st_prelude_parts_opaque_ok_p(parts: Vec<(String, String)>) -> bool {
     let names = xal_st_prelude_sibling_names();
     let core = xal_st_prelude_module_src(None, xal_st_prelude_module_body(parts, "Core", None));
     let final_ = xal_st_prelude_module_src(names, xal_st_prelude_module_body(parts, "", None));
-    if al_truthy(xal_st_prelude_opaque_ok_p(xal_st_prelude_module_src(None, body))) {
+    if al_truthy(&(xal_st_prelude_opaque_ok_p(xal_st_prelude_module_src(None, body)))) {
         if (xal_st_prelude_sibling_opaques(parts, names, xal_st_lean_opaques(core, 0, core.len(), 0)) == 0) {
             xal_st_prelude_opaque_ok_p(final_)
         } else {
@@ -25890,11 +28682,11 @@ fn xal_st_prelude_seam_mutant(parts: Vec<(String, String)>, stage: i64, acc: Vec
         let name = head(head(parts));
         let body = tail(head(parts));
         let core_p = (name == "Core");
-        if (al_truthy(core_p) && (stage == 0)) {
+        if (al_truthy(&(core_p)) && (stage == 0)) {
             xal_st_prelude_seam_mutant(tail(parts), 1, cons(cons(name, concat(body, "\n/- seam\n")), acc))
         } else if ((name == "Dec") && (stage == 1)) {
             xal_st_prelude_seam_mutant(tail(parts), 1, cons(cons(name, concat(body, "\nopaque reviewExtra : Bool := false\n")), acc))
-        } else if (al_truthy(core_p) && (stage == 1)) {
+        } else if (al_truthy(&(core_p)) && (stage == 1)) {
             xal_st_prelude_seam_mutant(tail(parts), 2, cons(cons(name, concat("-/\n", body)), acc))
         } else {
             xal_st_prelude_seam_mutant(tail(parts), stage, cons(head(parts), acc))
@@ -26155,26 +28947,26 @@ fn xal_st_prelude_opaque() -> bool {
     ];
     let parts = xal_emit_prelude_parts();
     let seam = xal_st_prelude_seam_mutant(parts, 0, None);
-    let ok = if al_truthy(xal_st_prelude_parts_opaque_ok_p(parts)) {
-        if al_truthy(xal_st_prelude_opaque_ok_p(src)) {
-            if al_truthy(xal_str_contains_p(src, "class AValModel where")) {
-                if al_truthy(xal_st_prelude_opaque_ok_p(bytes_concat(
+    let ok = if al_truthy(&(xal_st_prelude_parts_opaque_ok_p(parts))) {
+        if al_truthy(&(xal_st_prelude_opaque_ok_p(src))) {
+            if al_truthy(&(xal_str_contains_p(src, "class AValModel where"))) {
+                if al_truthy(&(xal_st_prelude_opaque_ok_p(bytes_concat(
                         xal_list_map((|p: (String, String)| -> String {
                             tail(p)
                         }), seam)
-                    ))) {
-                    if (!al_truthy(xal_st_prelude_parts_opaque_ok_p(seam))) {
-                        if al_truthy(xal_st_prelude_opaque_ok_p(concat(src, decoys))) {
+                    )))) {
+                    if (!al_truthy(&(xal_st_prelude_parts_opaque_ok_p(seam)))) {
+                        if al_truthy(&(xal_st_prelude_opaque_ok_p(concat(src, decoys)))) {
                             if (xal_st_lean_opaque_count(decoys) == 0) {
-                                if (!(al_truthy(xal_st_prelude_opaque_ok_p("opaque aUnmodelled (tag : String) (v : AVal) : AVal\r\n")))) {
-                                    if (!(al_truthy(xal_st_prelude_opaque_ok_p("opaque reviewExtra : Bool := false\n")))) {
-                                        if al_truthy(xal_list_all_p((|suffix: String| -> bool {
+                                if (!(al_truthy(&(xal_st_prelude_opaque_ok_p("opaque aUnmodelled (tag : String) (v : AVal) : AVal\r\n"))))) {
+                                    if (!(al_truthy(&(xal_st_prelude_opaque_ok_p("opaque reviewExtra : Bool := false\n"))))) {
+                                        if al_truthy(&(xal_list_all_p((|suffix: String| -> bool {
                                                 let mutant = concat(src, suffix);
-                                                ((xal_st_lean_opaque_count(mutant) == 1) && (!al_truthy(xal_st_prelude_opaque_ok_p(mutant))))
-                                            }), extra)) {
-                                            if al_truthy(xal_list_all_p((|term: String| -> bool {
+                                                ((xal_st_lean_opaque_count(mutant) == 1) && (!al_truthy(&(xal_st_prelude_opaque_ok_p(mutant)))))
+                                            }), extra))) {
+                                            if al_truthy(&(xal_list_all_p((|term: String| -> bool {
                                                     (xal_st_lean_opaque_count(term) == -1)
-                                                }), interpolated)) {
+                                                }), interpolated))) {
                                                 xal_list_all_p((|suffix: String| -> bool {
                                                     (xal_st_lean_opaque_count(concat(src, suffix)) == -1)
                                                 }), forbidden)
@@ -26211,7 +29003,7 @@ fn xal_st_prelude_opaque() -> bool {
     } else {
         None
     };
-    xal_st_report("prelude-zero-opaque", ok, if al_truthy(ok) {
+    xal_st_report("prelude-zero-opaque", ok, if al_truthy(&(ok)) {
         "no opaque declarations (AValModel interpretation) in source order or staged modules; retired aUnmodelled marker, extra opaque, #-commands, glued comment/quote/raw seams, focusing-dot tactics, non-prelude set_option, lc*/unsafeCast, decide+native/config, syntax/simproc/meta extensions, trace/trace_state/show_term/suggestion/grind-state printers and forbidden keywords rejected"
     } else {
         "expected zero opaque keywords in source order and staged modules and rejection of the old aUnmodelled marker, extra declarations, #-commands, glued seams, focusing-dot tactics, set_option/lc*/decide+native/meta/simproc bypasses, printers and interpolation"
@@ -26224,7 +29016,7 @@ fn xal_st_prelude_opaque() -> bool {
 pub fn xal_st_run_lean_opts(lean_bin: Val, tmp_dir: Val, path: Val, threads: Val, use_pre: Val, output: Val) -> Val {
     let args = vec![lean_bin, "-j", threads.to_string(), concat("--root=", tmp_dir)];
     let cmd = append(args, (if output.is_none() { vec![path] } else { vec!["-o", output, path] }));
-    let lp = (if al_truthy(use_pre) { tmp_dir } else { "" });
+    let lp = (if al_truthy(&(use_pre)) { tmp_dir } else { "" });
     sys_exec(
         append(
             vec![
@@ -26248,10 +29040,10 @@ fn xal_st_prelude_job(tmp_dir: String, suffix: String, imports: Vec<String>, bod
     let pre_lean = concat(tmp_dir, "/", mod_name, ".lean");
     let pre_olean = concat(tmp_dir, "/", mod_name, ".olean");
     let src = xal_st_prelude_module_src(imports, body);
-    if al_truthy(xal_str_contains_p(src, "sorry")) {
+    if al_truthy(&(xal_str_contains_p(src, "sorry"))) {
         panic!("{}", concat(mod_name, ": forbidden sorry/sorryAx in prelude source"));
     }
-    if (!al_truthy(xal_st_prelude_opaque_ok_p(src))) {
+    if (!al_truthy(&(xal_st_prelude_opaque_ok_p(src)))) {
         panic!("{}", concat(mod_name, ": prelude scanner rejected generated source"));
     }
     write_file(pre_lean, src);
@@ -26267,12 +29059,12 @@ fn xal_st_check_prelude_result(job: Val, ex: Val) -> bool {
     let err = nth(2, ex);
     let has_olean = xal_regular_file_p(nth(2, job));
     if ((rc == 0) &&
-        al_truthy(xal_st_no_sorry_ax_p(out, err)) &&
-        al_truthy(xal_st_no_warn_p(out, err)) &&
-        al_truthy(has_olean)) {
+        al_truthy(&(xal_st_no_sorry_ax_p(out, err))) &&
+        al_truthy(&(xal_st_no_warn_p(out, err))) &&
+        al_truthy(&(has_olean))) {
         true
     } else {
-        xal_st_report(head(job), None, concat("Lean prelude build: rc=", rc.to_string(), " olean=", (if al_truthy(has_olean) { "t" } else { "nil" }), "\n", out, err))
+        xal_st_report(head(job), None, concat("Lean prelude build: rc=", rc.to_string(), " olean=", (if al_truthy(&(has_olean)) { "t" } else { "nil" }), "\n", out, err))
     }
 }
 
@@ -26319,7 +29111,7 @@ fn xal_st_prelude_siblings_ok_p(jobs: Val, results: Val) -> bool {
         {
             let job = head(jobs);
             let ex = al_map_get_or(results, head(job), vec![-1, "", "missing prelude worker result"]);
-            if al_truthy(xal_st_check_prelude_result(job, ex)) {
+            if al_truthy(&(xal_st_check_prelude_result(job, ex))) {
                 xal_st_prelude_siblings_ok_p(tail(jobs), results)
             } else {
                 None
@@ -26338,11 +29130,11 @@ pub fn xal_st_build_prelude(lean_bin: Val, tmp_dir: Val, jobs: Val, threads: Val
         let parts = xal_emit_prelude_parts();
         let names = xal_st_prelude_sibling_names();
         let core = xal_st_prelude_job(tmp_dir, "Core", None, xal_st_prelude_module_body(parts, "Core", None));
-        if al_truthy(xal_st_run_prelude_job(lean_bin, tmp_dir, core, threads, None)) {
+        if al_truthy(&(xal_st_run_prelude_job(lean_bin, tmp_dir, core, threads, None))) {
             {
                 let siblings = xal_st_prelude_sibling_jobs(tmp_dir, parts, names, None);
                 let results = xal_st_run_lean_pool(lean_bin, tmp_dir, siblings, jobs, threads, true);
-                if al_truthy(xal_st_prelude_siblings_ok_p(siblings, results)) {
+                if al_truthy(&(xal_st_prelude_siblings_ok_p(siblings, results))) {
                     xal_st_run_prelude_job(lean_bin, tmp_dir, xal_st_prelude_job(tmp_dir, "", names, xal_st_prelude_module_body(parts, "", None)), threads, true)
                 } else {
                     None
@@ -26357,7 +29149,7 @@ pub fn xal_st_build_prelude(lean_bin: Val, tmp_dir: Val, jobs: Val, threads: Val
 /// Prints a standardized `[PASS]` or `[FAIL]` self-test line with optional diagnostic detail.
 // !caps: !io
 pub fn xal_st_report(name: Val, ok: Val, detail: Val) -> Val {
-    print(concat((if al_truthy(ok) { "[PASS] " } else { "[FAIL] " }), name, (if (detail.len() == 0) { "" } else { concat(" -- ", detail) })));
+    print(concat((if al_truthy(&(ok)) { "[PASS] " } else { "[FAIL] " }), name, (if (detail.len() == 0) { "" } else { concat(" -- ", detail) })));
     ok
 }
 
@@ -26477,14 +29269,14 @@ pub fn xal_st_purity_reject() -> Val {
     ];
     let all_bad_rej = xal_st_all_rejected_p(bad_srcs);
     let p3 = xal_parse_lisp("(def ok-var (a) (list (+ a 1 2) (- a) (fx- a 1) (* a a a) (append a a a) (+) (list))) (def empty () nil) (def ok () (empty)) (def shadow (empty) empty) (defun ok-quote (op) (or (eq op 'defvar) (eq op 'setq))) (data (Opt a) (OEmpty) (OSome (v a))) (def unwrap-opt ((o (Opt a)) (d a)) -> a (match o ((OEmpty) d) ((OSome x) x))) (def ok-any ((x any) (v (vec any))) -> any x) (def ok-uniq ((v (!vec i64)) (m (!map str i64))) -> (!vec i64) v) (struct CBox (v (vec i64)) (m (map str i64)) (pv (pvec i64)) (pr (pair str i64)) (xs (list i64))) (def ok-ct ((v (!vec i64)) (m (!map str i64)) (pv (pvec i64)) (xs (list i64))) -> (pair str i64) (cons \"k\" (+ (map-get-or m \"a\" 0) (get-or m \"b\" 1) (vec-get-or v 0 2) (list-head-or xs 3))))");
-    let r3 = (if al_truthy(head(p3)) { xal_verify_purity_loop(tail(p3)) } else { cons(None, "parse") });
-    let t3 = if (al_truthy(head(p3)) && al_truthy(head(r3))) {
+    let r3 = (if al_truthy(&(head(p3))) { xal_verify_purity_loop(tail(p3)) } else { cons(None, "parse") });
+    let t3 = if (al_truthy(&(head(p3))) && al_truthy(&(head(r3)))) {
         {
             let (ok, lc, _dc, _lc) = xal_translate_program(tail(p3), "ContainerParity");
-            if al_truthy(ok) {
-                if al_truthy(xal_str_contains_p(lc, "aMapGetOr")) {
-                    if al_truthy(xal_str_contains_p(lc, "aMapGetOrList_remove_ne")) {
-                        if al_truthy(xal_str_contains_p(lc, "aVecGetOr")) {
+            if al_truthy(&(ok)) {
+                if al_truthy(&(xal_str_contains_p(lc, "aMapGetOr"))) {
+                    if al_truthy(&(xal_str_contains_p(lc, "aMapGetOrList_remove_ne"))) {
+                        if al_truthy(&(xal_str_contains_p(lc, "aVecGetOr"))) {
                             xal_str_contains_p(lc, "aListHeadOr")
                         } else {
                             None
@@ -26521,11 +29313,15 @@ pub fn xal_st_purity_reject() -> Val {
     ];
     let u8_rej = xal_st_all_parse_fail_p(u8_bad);
     let u8_ok = xal_parse_lisp(concat("(def ok-u8 () (list \"", bytes_byte(195), bytes_byte(169), "\" '|", bytes_byte(240), bytes_byte(159), bytes_byte(152), bytes_byte(128), "|))"));
-    let pass = if al_truthy(all_bad_rej) {
+    let pass = if al_truthy(&(all_bad_rej)) {
         if (!head(r3).is_none()) {
             if (!t3.is_none()) {
-                if al_truthy(fl_rej) {
-                    (if al_truthy(u8_rej) { ((!head(u8_ok).is_none()) && (!head(fl_ok).is_none())) } else { None })
+                if al_truthy(&(fl_rej)) {
+                    if al_truthy(&(u8_rej)) {
+                        ((!head(u8_ok).is_none()) && (!head(fl_ok).is_none()))
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
@@ -26538,7 +29334,7 @@ pub fn xal_st_purity_reject() -> Val {
     } else {
         None
     };
-    xal_st_report("purity-refuses-defvar-setq", pass, if al_truthy(pass) {
+    xal_st_report("purity-refuses-defvar-setq", pass, if al_truthy(&(pass)) {
         concat("rejected ", bad_srcs.len().to_string(), " impure or unmodeled cases + float and ", u8_bad.len().to_string(), " non-UTF-8 literals (fail closed); accepted quoted symbols and UTF-8 text")
     } else {
         "FAILED strict purity/validation check"
@@ -26557,10 +29353,10 @@ pub fn xal_st_ax_items_ok_p(s: String, i: i64, n: i64) -> bool {
     } else {
         let comma = string_find(s, ",", i);
         let inside = ((comma >= 0) && (comma < n));
-        let end = (if al_truthy(inside) { comma } else { n });
+        let end = (if al_truthy(&(inside)) { comma } else { n });
         let item = xal_trim_right(xal_trim_left_ws(s, i, end));
-        let nxt = (if al_truthy(inside) { al_wrap((comma + 1)) } else { al_wrap((n + 1)) });
-        if ((item.len() > 0) && (!al_truthy(xal_st_allowed_axiom_p(item)))) {
+        let nxt = (if al_truthy(&(inside)) { al_wrap((comma + 1)) } else { al_wrap((n + 1)) });
+        if ((item.len() > 0) && (!al_truthy(&(xal_st_allowed_axiom_p(item))))) {
             None
         } else {
             xal_st_ax_items_ok_p(s, nxt, n)
@@ -26588,7 +29384,7 @@ pub fn xal_st_axioms_allowed_loop(s: String, i: i64) -> bool {
         let rb = bytes_find_byte(s, lb, 93);
         if (rb < 0) {
             None
-        } else if (!(al_truthy(xal_st_ax_items_ok_p(s, lb, rb)))) {
+        } else if (!(al_truthy(&(xal_st_ax_items_ok_p(s, lb, rb))))) {
             None
         } else {
             xal_st_axioms_allowed_loop(s, al_wrap((rb + 1)))
@@ -26603,14 +29399,14 @@ pub fn xal_st_axioms_allowed_loop(s: String, i: i64) -> bool {
 /// same favour: a check that trusts the compiler is not a proof, so none may reach a PASS.
 pub fn xal_st_no_sorry_ax_p(out: Val, err: Val) -> Val {
     let both = concat(out, "\n", err);
-    if (!(al_truthy(xal_str_contains_p(both, "sorryAx")))) {
-        if (!(al_truthy(xal_str_contains_p(both, "uses 'sorry'")))) {
-            if (!(al_truthy(xal_str_contains_p(both, "uses `sorry`")))) {
-                if (!(al_truthy(xal_str_contains_p(both, "native_decide")))) {
-                    if (!(al_truthy(xal_str_contains_p(both, "_native.")))) {
-                        if (!(al_truthy(xal_str_contains_p(both, "ofReduceBool")))) {
-                            if (!(al_truthy(xal_str_contains_p(both, "ofReduceNat")))) {
-                                if (!(al_truthy(xal_str_contains_p(both, "trustCompiler")))) {
+    if (!(al_truthy(&(xal_str_contains_p(both, "sorryAx"))))) {
+        if (!(al_truthy(&(xal_str_contains_p(both, "uses 'sorry'"))))) {
+            if (!(al_truthy(&(xal_str_contains_p(both, "uses `sorry`"))))) {
+                if (!(al_truthy(&(xal_str_contains_p(both, "native_decide"))))) {
+                    if (!(al_truthy(&(xal_str_contains_p(both, "_native."))))) {
+                        if (!(al_truthy(&(xal_str_contains_p(both, "ofReduceBool"))))) {
+                            if (!(al_truthy(&(xal_str_contains_p(both, "ofReduceNat"))))) {
+                                if (!(al_truthy(&(xal_str_contains_p(both, "trustCompiler"))))) {
                                     xal_st_axioms_allowed_loop(both, 0)
                                 } else {
                                     None
@@ -26641,8 +29437,8 @@ pub fn xal_st_no_sorry_ax_p(out: Val, err: Val) -> Val {
 /// Confirms Lean kernel compilation produced zero `warning:` diagnostics on stdout or stderr.
 pub fn xal_st_no_warn_p(out: Val, err: Val) -> Val {
     (
-        (!(al_truthy(xal_str_contains_p(out, "warning:")))) &&
-        (!(al_truthy(xal_str_contains_p(err, "warning:"))))
+        (!(al_truthy(&(xal_str_contains_p(out, "warning:"))))) &&
+        (!(al_truthy(&(xal_str_contains_p(err, "warning:")))))
     )
 }
 
@@ -26684,7 +29480,7 @@ pub fn xal_st_lean_worker(parent: Val, lean_bin: Val, tmp_dir: Val, threads: Val
             }
         }
     };
-    if al_truthy(cont) {
+    if al_truthy(&(cont)) {
         xal_st_lean_worker(parent, lean_bin, tmp_dir, threads, use_pre)
     } else {
         None
@@ -26841,7 +29637,7 @@ pub fn xal_st_prep_live(lean_bin: Val, tmp_dir: Val, use_pre: Val) -> Val {
                 let lpath = concat(tmp_dir, "/live.lean");
                 let extra_checks = concat("\n-- Live kernel theorem checks on extracted defs\n", "theorem st_poly_eq (a b c : Int) : SelfTest.poly_expanded_int a b c = SelfTest.poly_factored_int a b c := by\n", "  simp [SelfTest.poly_expanded_int, SelfTest.poly_factored_int, Int.mul_add]\n", "theorem st_env_same (env v : SelfTest.AVal) (s : String) : SelfTest.env_get (SelfTest.env_put env (.sym s) v) (.sym s) = v := by\n", "  cases env <;> simp [SelfTest.env_get, SelfTest.env_put]\n", "theorem st_even_4 : SelfTest.even_p 10 (.int 4) = SelfTest.aTrue := by rfl\n", "theorem st_rev_123 : SelfTest.list_rev 10 (SelfTest.aList [.int 1, .int 2, .int 3]) = SelfTest.aList [.int 3, .int 2, .int 1] := by rfl\n", "#print axioms SelfTest.law_mul_distrib\n", "#print axioms SelfTest.law_sub_add_cancel\n", "#print axioms SelfTest.law_car_cons\n", "#print axioms st_poly_eq\n", "#print axioms st_env_same\n");
                 let full_lean = concat(lean_code, xal_st_lean_model_scope("SelfTest"), extra_checks);
-                let no_sorry_src = (!(al_truthy(xal_str_contains_p(full_lean, "sorry"))));
+                let no_sorry_src = (!(al_truthy(&(xal_str_contains_p(full_lean, "sorry")))));
                 write_file(lpath, full_lean);
                 vec![sym("run"), vec![vec!["live", lpath]], vec![lpath, dcnt, lcnt, no_sorry_src]]
             }
@@ -26868,8 +29664,8 @@ pub fn xal_st_finish_live(lean_bin: Val, tmp_dir: Val, prep: Val, res_map: Val, 
         let out = nth(1, ex);
         let err = nth(2, ex);
         let no_sorry_ax = xal_st_no_sorry_ax_p(out, err);
-        let pass = (if (rc == 0) { (if al_truthy(no_sorry_src) { no_sorry_ax } else { None }) } else { None });
-        xal_st_report("live-lean4-kernel", pass, if al_truthy(pass) {
+        let pass = (if (rc == 0) { (if al_truthy(&(no_sorry_src)) { no_sorry_ax } else { None }) } else { None });
+        xal_st_report("live-lean4-kernel", pass, if al_truthy(&(pass)) {
             concat("exit=0 sorry=0 defuns=", dcnt.to_string(), " lean_lines=", lcnt.to_string(), " bin=", lean_bin)
         } else {
             concat("rc=", rc.to_string(), " err=", err, " out=", out)
@@ -26899,7 +29695,7 @@ pub fn xal_st_prep_typed(lean_bin: Val, tmp_dir: Val, use_pre: Val) -> Val {
                 let has_pair = xal_str_contains_p(lean_code, "structure Tpair where");
                 let extra_checks = concat("\n-- Typed native Lean 4 kernel checks\n", "example : TypedTest.Tpoint := { x := 3, y := 4 }\n", "example : TypedTest.Tbox := { val := 42 }\n", "example : TypedTest.Tpair := { fst := 1, snd := 2 }\n", "theorem st_tadd_comm (x y : Int) : TypedTest.tadd_typed x y = TypedTest.tadd_typed y x := by\n", "  simp [TypedTest.tadd_typed]; omega\n", "theorem st_tclamp_bounds (x lo hi : Int) (h : lo <= hi) :\n", "    lo <= TypedTest.tclamp_typed x lo hi ∧ TypedTest.tclamp_typed x lo hi <= hi := by\n", "  simp [TypedTest.tclamp_typed]; split <;> (try split) <;> omega\n", "theorem st_tin_range (x lo hi : Int) : TypedTest.tin_range_typed x lo hi = true <-> (lo <= x ∧ x <= hi) := by\n", "  simp [TypedTest.tin_range_typed]\n", "theorem st_tpoint_sum (a b : Int) (ha1 : -1152921504606846976 ≤ a) (ha2 : a ≤ 1152921504606846975) (hb1 : -1152921504606846976 ≤ b) (hb2 : b ≤ 1152921504606846975) (hs1 : -1152921504606846976 ≤ a + b) (hs2 : a + b ≤ 1152921504606846975) :\n", "    TypedTest.tpt_sum (TypedTest.make_tpoint (.int a) (.int b)) = .int (a + b) := by\n", "  have h1 : -9223372036854775808 ≤ a := by omega\n", "  have h2 : a ≤ 9223372036854775807 := by omega\n", "  have h3 : -9223372036854775808 ≤ b := by omega\n", "  have h4 : b ≤ 9223372036854775807 := by omega\n", "  simp [TypedTest.tpt_sum, TypedTest.tadd, ha1, ha2, hb1, hb2, hs1, hs2, h1, h2, h3, h4]\n", "theorem st_tpair_sum (a b : Int) (ha1 : -1152921504606846976 ≤ a) (ha2 : a ≤ 1152921504606846975) (hb1 : -1152921504606846976 ≤ b) (hb2 : b ≤ 1152921504606846975) (hs1 : -1152921504606846976 ≤ a + b) (hs2 : a + b ≤ 1152921504606846975) :\n", "    TypedTest.tpair_sum (TypedTest.make_tpair (.int a) (.int b)) = .int (a + b) := by\n", "  have h1 : -9223372036854775808 ≤ a := by omega\n", "  have h2 : a ≤ 9223372036854775807 := by omega\n", "  have h3 : -9223372036854775808 ≤ b := by omega\n", "  have h4 : b ≤ 9223372036854775807 := by omega\n", "  simp [TypedTest.tpair_sum, TypedTest.tadd, ha1, ha2, hb1, hb2, hs1, hs2, h1, h2, h3, h4]\n", "theorem st_short_demo :\n", "    TypedTest.short_demo (.str \"ABC\") (.vec [.int 7]) =\n", "      TypedTest.aList [.int 3, .int 7, .sym \"ab6\", .int 0, .vec [.int 99]] := by\n", "  model_decide\n", "theorem st_fdiv_neg : TypedTest.tdiv_typed 7 (-2) = -4 ∧ TypedTest.tmod_typed 7 (-2) = -1 := by model_decide\n", "theorem st_safe_div : TypedTest.safe_div_typed 7 (-2) = -4 ∧ TypedTest.safe_div_typed 7 0 = 0 := by model_decide\n", "theorem st_div0_err : TypedTest.aDiv (.int 7) (.int 0) = .err \"div0\" ∧ TypedTest.aMod (.int 7) (.int 0) = .err \"div0\" ∧ TypedTest.aFxDiv (.int 7) (.int 0) = .err \"div0\" ∧ TypedTest.aFxMod (.int 7) (.int 0) = .err \"div0\" := by model_decide\n", "theorem st_i64vec_disjoint : TypedTest.aI64VecP (.vec [.str \"a\"]) = .nil ∧ TypedTest.aVecP (TypedTest.aI64VecMake (.int 2) (.int 0)) = .nil ∧ TypedTest.aI64VecP (TypedTest.aI64VecMake (.int 2) (.int 0)) = TypedTest.aTrue := by model_decide\n", "theorem st_neg_idx_set : TypedTest.aVecSet (.vec [.int 1, .int 2]) (.int (-1)) (.int 9) = .vec [.int 1, .int 9] ∧ TypedTest.aI64VecRef (TypedTest.aI64VecSet (TypedTest.aI64VecMake (.int 3) (.int 1)) (.int (-1)) (.int 7)) (.int (-1)) = .int 7 := by model_decide\n", "theorem st_i64vec_sum_exact : TypedTest.aI64VecSum (TypedTest.aI64VecFromList (TypedTest.aList [.int 1152921504606846975, .int 1])) = .int 1152921504606846976 := by model_decide\n", "open TypedTest in\n", "theorem st_f32_int_single_round :\n", "    aValToF32Bits (.int 9007199791611904) = 1509949440 ∧\n", "    aValToF32Bits (.int (-9007199791611905)) = 3657433089 ∧\n", "    aPut (aF32VecMake (.int 1) (.int 0)) (.int 0) (.int 9007199791611905) = .f32vec [1509949441] := by model_decide\n", "theorem st_utf8_bytes : TypedTest.aLen (.str \"\\u00e9\") = .int 2 ∧ TypedTest.aCharCodeAt (.str \"\\u00e9\") (.int 0) = .int 195 ∧ TypedTest.aCharCodeAt (.str \"\\u00e9\") (.int 1) = .int 169 ∧ TypedTest.aCharCodeAt (.str \"\\u00e9\") (.int (-1)) = .int 169 ∧ TypedTest.aSubstring (.str \"\\u00e9a\") (.int 0) (.int 2) = .str \"\\u00e9\" := by model_decide\n", "theorem st_eq_heap_err : TypedTest.aEq (.pair (.int 1) (.int 2)) (.pair (.int 1) (.int 2)) = .err \"eq-heap\" ∧ TypedTest.aEq (.int 1152921504606846976) (.int 1152921504606846976) = .err \"eq-bigint\" ∧ TypedTest.aEqual (.pair (.int 1) (.int 2)) (.pair (.int 1) (.int 2)) = TypedTest.aTrue := by simp\n", "theorem st_map_eq_order : TypedTest.aEqual (TypedTest.aMapPut (TypedTest.aMapPut TypedTest.aMapEmpty (.sym \"a\") (.int 1)) (.sym \"b\") (.int 2)) (TypedTest.aMapPut (TypedTest.aMapPut TypedTest.aMapEmpty (.sym \"b\") (.int 2)) (.sym \"a\") (.int 1)) = TypedTest.aTrue := by simp\n", "open TypedTest in\n", "theorem st_extracted_nested_keys : nested_keys = aList [.int 7, aTrue, .int 1, .int 8, .int 0, .int 1, .int 7] := by simp [nested_keys]\n", "#print axioms st_extracted_nested_keys\n", "theorem st_fx_bigint_err : TypedTest.aFxAdd (.int 1152921504606846976) (.int 0) = .err \"not-fixnum\" ∧ TypedTest.aFxLt (.int 1152921504606846976) (.int 0) = .err \"not-fixnum\" := by model_decide\n", "theorem st_fx_wrap : TypedTest.tfxadd_typed 1152921504606846975 1 = -1152921504606846976 := by model_decide\n", "theorem st_plet_par : TypedTest.tplet_int 10 = 11 := by rfl\n", "theorem st_at_str_byte : TypedTest.aAt (.str \"ABC\") (.int 0) = .int 65 ∧ TypedTest.aAt (.str \"ABC\") (.int (-1)) = .int 67 := by model_decide\n", "theorem st_map_overwrite_len : TypedTest.aMapLen (TypedTest.aMapPut (TypedTest.aMapPut TypedTest.aMapEmpty (.str \"k\") (.int 1)) (.str \"k\") (.int 2)) = .int 1 := by rfl\n", "#print axioms st_tadd_comm\n", "#print axioms st_tclamp_bounds\n", "#print axioms st_tpoint_sum\n", "#print axioms st_tpair_sum\n", "#print axioms st_short_demo\n", "#print axioms st_fdiv_neg\n", "#print axioms st_safe_div\n", "#print axioms st_div0_err\n", "#print axioms st_i64vec_disjoint\n", "#print axioms st_neg_idx_set\n", "#print axioms st_i64vec_sum_exact\n", "#print axioms st_f32_int_single_round\n", "#print axioms st_utf8_bytes\n", "#print axioms st_eq_heap_err\n", "#print axioms st_map_eq_order\n", "#print axioms st_fx_bigint_err\n", "#print axioms st_fx_wrap\n", "#print axioms st_plet_par\n", "#print axioms st_at_str_byte\n", "#print axioms st_map_overwrite_len\n");
                 let full_lean = concat(lean_code, xal_st_lean_model_scope("TypedTest"), extra_checks);
-                let no_sorry_src = (!(al_truthy(xal_str_contains_p(full_lean, "sorry"))));
+                let no_sorry_src = (!(al_truthy(&(xal_str_contains_p(full_lean, "sorry")))));
                 write_file(lpath, full_lean);
                 vec![
                     sym("run"),
@@ -26935,11 +29731,11 @@ pub fn xal_st_finish_typed(lean_bin: Val, tmp_dir: Val, prep: Val, res_map: Val,
         let err = nth(2, ex);
         let no_sorry_ax = xal_st_no_sorry_ax_p(out, err);
         let pass = if (rc == 0) {
-            if al_truthy(has_doc) {
-                if al_truthy(has_struct) {
-                    if al_truthy(has_box) {
-                        if al_truthy(has_pair) {
-                            (if al_truthy(no_sorry_src) { no_sorry_ax } else { None })
+            if al_truthy(&(has_doc)) {
+                if al_truthy(&(has_struct)) {
+                    if al_truthy(&(has_box)) {
+                        if al_truthy(&(has_pair)) {
+                            (if al_truthy(&(no_sorry_src)) { no_sorry_ax } else { None })
                         } else {
                             None
                         }
@@ -26955,10 +29751,10 @@ pub fn xal_st_finish_typed(lean_bin: Val, tmp_dir: Val, prep: Val, res_map: Val,
         } else {
             None
         };
-        xal_st_report("typed-lean4-kernel", pass, if al_truthy(pass) {
+        xal_st_report("typed-lean4-kernel", pass, if al_truthy(&(pass)) {
             concat("exit=0 sorry=0 typed_defuns=", dcnt.to_string(), " lean_lines=", lcnt.to_string())
         } else {
-            concat("rc=", rc.to_string(), " has_doc=", (if al_truthy(has_doc) { "t" } else { "nil" }), " has_struct=", (if al_truthy(has_struct) { "t" } else { "nil" }), " has_box=", (if al_truthy(has_box) { "t" } else { "nil" }), " has_pair=", (if al_truthy(has_pair) { "t" } else { "nil" }), " err=", err, " out=", out)
+            concat("rc=", rc.to_string(), " has_doc=", (if al_truthy(&(has_doc)) { "t" } else { "nil" }), " has_struct=", (if al_truthy(&(has_struct)) { "t" } else { "nil" }), " has_box=", (if al_truthy(&(has_box)) { "t" } else { "nil" }), " has_pair=", (if al_truthy(&(has_pair)) { "t" } else { "nil" }), " err=", err, " out=", out)
         })
     }
 }
@@ -26993,7 +29789,7 @@ pub fn xal_st_prep_contracts(lean_bin: Val, tmp_dir: Val, use_pre: Val) -> Val {
                 let has_axioms = xal_str_contains_p(lean_code, "#print axioms clamp_spec");
                 let extra_checks = concat("\n-- Contract auto-proof axiom verification\n", "#print axioms ContractsTest.clamp_spec\n", "#print axioms ContractsTest.abs_val_spec\n", "#print axioms ContractsTest.max2_spec\n", "#print axioms ContractsTest.half_nonneg_spec\n", "#print axioms ContractsTest.plet_contract_spec\n", "#print axioms ContractsTest.sum_pos_spec\n", "#print axioms ContractsTest.make_len_spec\n", "#print axioms ContractsTest.set_len_spec\n", "#print axioms ContractsTest.ref_set_same_spec\n", "#print axioms ContractsTest.list_nonneg_spec\n", "#print axioms ContractsTest.list_empty_len_spec\n", "theorem st_vec_smoke : ContractsTest.vec_smoke (ContractsTest.aI64VecFromList (ContractsTest.aList [.int 1, .int 2, .int 3])) (.f64vec []) = .int 9 := by rfl\n");
                 let full_lean = concat(lean_code, xal_st_lean_model_scope("ContractsTest"), extra_checks);
-                let no_sorry_src = (!(al_truthy(xal_str_contains_p(full_lean, "sorry"))));
+                let no_sorry_src = (!(al_truthy(&(xal_str_contains_p(full_lean, "sorry")))));
                 write_file(lpath, full_lean);
                 vec![
                     sym("run"),
@@ -27055,20 +29851,20 @@ pub fn xal_st_finish_contracts(lean_bin: Val, tmp_dir: Val, prep: Val, res_map: 
         let no_sorry_ax = xal_st_no_sorry_ax_p(out, err);
         let no_warn = xal_st_no_warn_p(out, err);
         let pass = if (rc == 0) {
-            if al_truthy(has_clamp) {
-                if al_truthy(has_abs) {
-                    if al_truthy(has_max2) {
-                        if al_truthy(has_half) {
-                            if al_truthy(has_plet) {
-                                if al_truthy(has_sumpos) {
-                                    if al_truthy(has_makelen) {
-                                        if al_truthy(has_setlen) {
-                                            if al_truthy(has_refset) {
-                                                if al_truthy(has_listnn) {
-                                                    if al_truthy(has_listemp) {
-                                                        if al_truthy(has_axioms) {
-                                                            if al_truthy(no_sorry_src) {
-                                                                (if al_truthy(no_sorry_ax) { no_warn } else { None })
+            if al_truthy(&(has_clamp)) {
+                if al_truthy(&(has_abs)) {
+                    if al_truthy(&(has_max2)) {
+                        if al_truthy(&(has_half)) {
+                            if al_truthy(&(has_plet)) {
+                                if al_truthy(&(has_sumpos)) {
+                                    if al_truthy(&(has_makelen)) {
+                                        if al_truthy(&(has_setlen)) {
+                                            if al_truthy(&(has_refset)) {
+                                                if al_truthy(&(has_listnn)) {
+                                                    if al_truthy(&(has_listemp)) {
+                                                        if al_truthy(&(has_axioms)) {
+                                                            if al_truthy(&(no_sorry_src)) {
+                                                                (if al_truthy(&(no_sorry_ax)) { no_warn } else { None })
                                                             } else {
                                                                 None
                                                             }
@@ -27111,10 +29907,10 @@ pub fn xal_st_finish_contracts(lean_bin: Val, tmp_dir: Val, prep: Val, res_map: 
         } else {
             None
         };
-        xal_st_report("contracts-lean4-auto-proof", pass, if al_truthy(pass) {
+        xal_st_report("contracts-lean4-auto-proof", pass, if al_truthy(&(pass)) {
             concat("exit=0 sorry=0 theorems=11 defuns=", dcnt.to_string(), " lean_lines=", lcnt.to_string())
         } else {
-            concat("rc=", rc.to_string(), " clamp=", (if al_truthy(has_clamp) { "t" } else { "nil" }), " abs=", (if al_truthy(has_abs) { "t" } else { "nil" }), " max2=", (if al_truthy(has_max2) { "t" } else { "nil" }), " half=", (if al_truthy(has_half) { "t" } else { "nil" }), " plet=", (if al_truthy(has_plet) { "t" } else { "nil" }), " sumpos=", (if al_truthy(has_sumpos) { "t" } else { "nil" }), " makelen=", (if al_truthy(has_makelen) { "t" } else { "nil" }), " setlen=", (if al_truthy(has_setlen) { "t" } else { "nil" }), " refset=", (if al_truthy(has_refset) { "t" } else { "nil" }), " listnn=", (if al_truthy(has_listnn) { "t" } else { "nil" }), " listemp=", (if al_truthy(has_listemp) { "t" } else { "nil" }), " axioms=", (if al_truthy(has_axioms) { "t" } else { "nil" }), " no_sorry=", (if al_truthy(no_sorry_src) { "t" } else { "nil" }), " no_warn=", (if al_truthy(no_warn) { "t" } else { "nil" }), " err=", err, " out=", out)
+            concat("rc=", rc.to_string(), " clamp=", (if al_truthy(&(has_clamp)) { "t" } else { "nil" }), " abs=", (if al_truthy(&(has_abs)) { "t" } else { "nil" }), " max2=", (if al_truthy(&(has_max2)) { "t" } else { "nil" }), " half=", (if al_truthy(&(has_half)) { "t" } else { "nil" }), " plet=", (if al_truthy(&(has_plet)) { "t" } else { "nil" }), " sumpos=", (if al_truthy(&(has_sumpos)) { "t" } else { "nil" }), " makelen=", (if al_truthy(&(has_makelen)) { "t" } else { "nil" }), " setlen=", (if al_truthy(&(has_setlen)) { "t" } else { "nil" }), " refset=", (if al_truthy(&(has_refset)) { "t" } else { "nil" }), " listnn=", (if al_truthy(&(has_listnn)) { "t" } else { "nil" }), " listemp=", (if al_truthy(&(has_listemp)) { "t" } else { "nil" }), " axioms=", (if al_truthy(&(has_axioms)) { "t" } else { "nil" }), " no_sorry=", (if al_truthy(&(no_sorry_src)) { "t" } else { "nil" }), " no_warn=", (if al_truthy(&(no_warn)) { "t" } else { "nil" }), " err=", err, " out=", out)
         })
     }
 }
@@ -27140,7 +29936,7 @@ pub fn xal_st_prep_adt(lean_bin: Val, tmp_dir: Val, use_pre: Val) -> Val {
                 let has_spec = xal_str_contains_p(lean_code, "theorem size_expr_spec");
                 let extra_checks = concat("\n-- Live ADT inductive + structural induction kernel checks\n", "theorem st_eval_expr_typed : AdtTest.eval_expr_typed AdtTest.sample_expr_typed = 5 := by rfl\n", "theorem st_eval_expr_aval : AdtTest.eval_expr 10 AdtTest.sample_expr = .int 5 := by rfl\n", "theorem st_size_expr_typed : AdtTest.size_expr_typed (.add (.lit 1) (.add (.lit 2) (.lit 3))) = 5 := by rfl\n", "theorem st_wild_t : AdtTest.is_lit_typed AdtTest.sample_expr_typed = 0 ∧ AdtTest.is_lit AdtTest.sample_expr = .int 0 := by model_decide\n", "theorem st_wild_else : AdtTest.is_add_typed (.lit 9) = 0 ∧ AdtTest.is_add (.vec [.err \"__data_4:expr:lit\", .int 9]) = .int 0 := by model_decide\n", "#print axioms AdtTest.size_expr_spec\n", "#print axioms st_eval_expr_typed\n", "#print axioms st_eval_expr_aval\n", "#print axioms st_wild_t\n", "#print axioms st_wild_else\n");
                 let full_lean = concat(lean_code, xal_st_lean_model_scope("AdtTest"), extra_checks);
-                let no_sorry_src = (!(al_truthy(xal_str_contains_p(full_lean, "sorry"))));
+                let no_sorry_src = (!(al_truthy(&(xal_str_contains_p(full_lean, "sorry")))));
                 write_file(lpath, full_lean);
                 vec![
                     sym("run"),
@@ -27175,10 +29971,10 @@ pub fn xal_st_finish_adt(lean_bin: Val, tmp_dir: Val, prep: Val, res_map: Val, u
         let err = nth(2, ex);
         let no_sorry_ax = xal_st_no_sorry_ax_p(out, err);
         let pass = if (rc == 0) {
-            if al_truthy(has_ind) {
-                if al_truthy(has_eval) {
-                    if al_truthy(has_spec) {
-                        (if al_truthy(no_sorry_src) { no_sorry_ax } else { None })
+            if al_truthy(&(has_ind)) {
+                if al_truthy(&(has_eval)) {
+                    if al_truthy(&(has_spec)) {
+                        (if al_truthy(&(no_sorry_src)) { no_sorry_ax } else { None })
                     } else {
                         None
                     }
@@ -27191,10 +29987,10 @@ pub fn xal_st_finish_adt(lean_bin: Val, tmp_dir: Val, prep: Val, res_map: Val, u
         } else {
             None
         };
-        xal_st_report("adt-inductive-lean4", pass, if al_truthy(pass) {
+        xal_st_report("adt-inductive-lean4", pass, if al_truthy(&(pass)) {
             concat("exit=0 sorry=0 inductive=Expr defuns=", dcnt.to_string(), " lean_lines=", lcnt.to_string())
         } else {
-            concat("rc=", rc.to_string(), " ind=", (if al_truthy(has_ind) { "t" } else { "nil" }), " eval=", (if al_truthy(has_eval) { "t" } else { "nil" }), " spec=", (if al_truthy(has_spec) { "t" } else { "nil" }), " no_sorry=", (if al_truthy(no_sorry_src) { "t" } else { "nil" }), " err=", err, " out=", out)
+            concat("rc=", rc.to_string(), " ind=", (if al_truthy(&(has_ind)) { "t" } else { "nil" }), " eval=", (if al_truthy(&(has_eval)) { "t" } else { "nil" }), " spec=", (if al_truthy(&(has_spec)) { "t" } else { "nil" }), " no_sorry=", (if al_truthy(&(no_sorry_src)) { "t" } else { "nil" }), " err=", err, " out=", out)
         })
     }
 }
@@ -27228,7 +30024,7 @@ pub fn xal_st_prep_decreases(lean_bin: Val, tmp_dir: Val, use_pre: Val) -> Val {
                     let has_fact = xal_str_contains_p(lean_code, "theorem fact_spec");
                     let extra_checks = concat("\n-- Live recursive termination_by + fun_induction kernel checks\n", "theorem st_sum_to_5 : DecTest.sum_to_typed 5 = 15 := by simp [DecTest.sum_to_typed]\n", "theorem st_double_down_4 : DecTest.double_down_typed 4 = 8 := by simp [DecTest.double_down_typed]\n", "theorem st_fact_5 : DecTest.fact_typed 5 = 120 := by simp [DecTest.fact_typed]\n", "#print axioms DecTest.sum_to_spec\n", "#print axioms DecTest.double_down_spec\n", "#print axioms DecTest.fact_spec\n");
                     let full_lean = concat(lean_code, xal_st_lean_model_scope("DecTest"), extra_checks);
-                    let no_sorry_src = (!(al_truthy(xal_str_contains_p(full_lean, "sorry"))));
+                    let no_sorry_src = (!(al_truthy(&(xal_str_contains_p(full_lean, "sorry")))));
                     write_file(lpath, full_lean);
                     write_file(bpath, blean_code);
                     vec![
@@ -27269,7 +30065,7 @@ pub fn xal_st_finish_decreases(lean_bin: Val, tmp_dir: Val, prep: Val, res_map: 
         let brc = nth(0, bex);
         let bdiag = concat(nth(1, bex), "\n", nth(2, bex));
         let buggy_rejected = if (brc == 1) {
-            if al_truthy(xal_str_contains_p(bdiag, "could not synthesize default value for parameter '_h_req0'")) {
+            if al_truthy(&(xal_str_contains_p(bdiag, "could not synthesize default value for parameter '_h_req0'"))) {
                 (!xal_st_err_lines(bdiag).is_none())
             } else {
                 None
@@ -27279,12 +30075,12 @@ pub fn xal_st_finish_decreases(lean_bin: Val, tmp_dir: Val, prep: Val, res_map: 
         };
         let no_sorry_ax = xal_st_no_sorry_ax_p(out, err);
         let pass = if (rc == 0) {
-            if al_truthy(has_term) {
-                if al_truthy(has_sum) {
-                    if al_truthy(has_dbl) {
-                        if al_truthy(has_fact) {
-                            if al_truthy(no_sorry_src) {
-                                (if al_truthy(no_sorry_ax) { buggy_rejected } else { None })
+            if al_truthy(&(has_term)) {
+                if al_truthy(&(has_sum)) {
+                    if al_truthy(&(has_dbl)) {
+                        if al_truthy(&(has_fact)) {
+                            if al_truthy(&(no_sorry_src)) {
+                                (if al_truthy(&(no_sorry_ax)) { buggy_rejected } else { None })
                             } else {
                                 None
                             }
@@ -27303,10 +30099,10 @@ pub fn xal_st_finish_decreases(lean_bin: Val, tmp_dir: Val, prep: Val, res_map: 
         } else {
             None
         };
-        xal_st_report("recursive-decreases-lean4", pass, if al_truthy(pass) {
+        xal_st_report("recursive-decreases-lean4", pass, if al_truthy(&(pass)) {
             concat("exit=0 sorry=0 theorems=3 buggy_rejected=t defuns=", dcnt.to_string(), " lean_lines=", lcnt.to_string())
         } else {
-            concat("rc=", rc.to_string(), " brc=", brc.to_string(), " term=", (if al_truthy(has_term) { "t" } else { "nil" }), " sum=", (if al_truthy(has_sum) { "t" } else { "nil" }), " dbl=", (if al_truthy(has_dbl) { "t" } else { "nil" }), " fact=", (if al_truthy(has_fact) { "t" } else { "nil" }), " no_sorry=", (if al_truthy(no_sorry_src) { "t" } else { "nil" }), " err=", err, " out=", out)
+            concat("rc=", rc.to_string(), " brc=", brc.to_string(), " term=", (if al_truthy(&(has_term)) { "t" } else { "nil" }), " sum=", (if al_truthy(&(has_sum)) { "t" } else { "nil" }), " dbl=", (if al_truthy(&(has_dbl)) { "t" } else { "nil" }), " fact=", (if al_truthy(&(has_fact)) { "t" } else { "nil" }), " no_sorry=", (if al_truthy(&(no_sorry_src)) { "t" } else { "nil" }), " err=", err, " out=", out)
         })
     }
 }
@@ -27432,7 +30228,7 @@ pub fn xal_st_prep_hardening(lean_bin: Val, tmp_dir: Val, use_pre: Val) -> Val {
                 let has_res_binder = xal_str_contains_p(lean_code, "let __xal_result := res_inc_typed __xal_var_result");
                 let extra_checks = concat("\n-- Hardening F1/F2/F5/F6/F7 + W4 checks\n", "theorem st_neg_vec_ref : HardTest.aVecRef (.vec [.int 10, .int 20]) (.int (-1)) = .int 20 ∧ HardTest.aVecRef (.vec [.int 10]) (.int (-2)) = .nil := by model_decide\n", "theorem st_mb_true : HardTest.mb_typed 0 = 1 ∧ HardTest.mb_typed 5 = 0 := by model_decide\n", "theorem st_mb_aval_strict : HardTest.mb_aval (.int 5) = .int 0 ∧ HardTest.mb_aval HardTest.aTrue = .int 1 := by model_decide\n", "theorem st_match_or : HardTest.match_or_typed 1 = 10 ∧ HardTest.match_or_typed 2 = 10 ∧ HardTest.match_or_typed 3 = 0 ∧ HardTest.match_or (.int 2) = .int 10 ∧ HardTest.match_or (.int 3) = .int 0 := by model_decide\n", "theorem st_match_or_nested : HardTest.match_or_nested (.pair (.int 2) (.int 42)) = .int 42 ∧ HardTest.match_or_nested (.pair (.int 9) (.int 42)) = .int 0 := by model_decide\n", "theorem st_hy_temp : HardTest.hy_temp_typed 1 = 11 ∧ HardTest.hy_temp (.int 1) = .int 11 := by model_decide\n", "theorem st_hy_local : HardTest.hy_local_typed 7 = 7 ∧ HardTest.hy_local (.int 7) = .int 7 ∧ HardTest.hy_local_int 7 = 7 := by model_decide\n", "#print axioms HardTest.hy_contract_spec\n", "#print axioms HardTest.string_identity_spec\n", "theorem st_cond_else : HardTest.cond_else_typed false = 0 ∧ HardTest.cond_else .nil = .int 0 := by model_decide\n", "theorem st_else_pat : HardTest.else_pat_typed (.wrapelse 99) = 99 ∧ HardTest.else_pat (.vec [.err \"__data_5:wrape:wrapelse\", .int 99]) = .int 99 := by model_decide\n", "#print axioms HardTest.else_pat_id_spec\n", "#print axioms HardTest.else_top_spec\n", "theorem st_or_nested_bind : HardTest.or_nested_bind (.vec [.err \"__data_4:wr10:wr10c\", .vec [.err \"__data_3:w10:a10\", .int 5]]) = .int 5 ∧ HardTest.or_nested_bind (.vec [.err \"__data_4:wr10:wr10c\", .vec [.err \"__data_3:w10:b10\", .int 6]]) = .int 6 ∧ HardTest.or_nested_bind (.vec [.err \"__data_4:wr10:wr10c\", .vec [.err \"__data_3:w10:c10\"]]) = .int 0 := by model_decide\n", "theorem st_or_direct_bind : HardTest.or_direct_bind_typed (.a10 5) = 5 ∧ HardTest.or_direct_bind_typed (.b10 6) = 6 ∧ HardTest.or_direct_bind_typed .c10 = 0 := by model_decide\n", "theorem st_guarded_or_disjoint : HardTest.guarded_or_disjoint_typed (.a10 5) = 5 ∧ HardTest.guarded_or_disjoint_typed (.b10 (-2)) = 0 ∧ HardTest.guarded_or_disjoint_typed (.b10 3) = 3 := by model_decide\n", "#print axioms HardTest.cond_else_spec\n", "#print axioms HardTest.nonrec_inc_spec\n", "#print axioms HardTest.mb_spec\n", "#print axioms HardTest.match_or_spec\n", "#print axioms HardTest.f_kw_spec\n", "#print axioms HardTest.res_inc_spec\n", "#print axioms HardTest.proc_item_spec\n", "#print axioms HardTest.ok_i32_quoted_spec\n", "#print axioms HardTest.ok_u8_quoted_spec\n", "theorem st_proc_item : HardTest.call_proc_item_typed 4 = 5 ∧ HardTest.call_proc_item_typed (-3) = 1 := by model_decide\n");
                 let full_lean = concat(lean_code, xal_st_lean_model_scope("HardTest"), extra_checks);
-                let no_sorry_src = (!(al_truthy(xal_str_contains_p(full_lean, "sorry"))));
+                let no_sorry_src = (!(al_truthy(&(xal_str_contains_p(full_lean, "sorry")))));
                 write_file(lpath, full_lean);
                 vec![
                     sym("run"),
@@ -27467,12 +30263,12 @@ pub fn xal_st_finish_hardening(lean_bin: Val, tmp_dir: Val, prep: Val, res_map: 
         let out = nth(1, ex);
         let err = nth(2, ex);
         let no_sorry_ax = xal_st_no_sorry_ax_p(out, err);
-        let pass = if al_truthy(all_rej) {
+        let pass = if al_truthy(&(all_rej)) {
             if (rc == 0) {
-                if al_truthy(has_opt) {
-                    if al_truthy(has_bool_true) {
-                        if al_truthy(has_res_binder) {
-                            (if al_truthy(no_sorry_src) { no_sorry_ax } else { None })
+                if al_truthy(&(has_opt)) {
+                    if al_truthy(&(has_bool_true)) {
+                        if al_truthy(&(has_res_binder)) {
+                            (if al_truthy(&(no_sorry_src)) { no_sorry_ax } else { None })
                         } else {
                             None
                         }
@@ -27488,10 +30284,10 @@ pub fn xal_st_finish_hardening(lean_bin: Val, tmp_dir: Val, prep: Val, res_map: 
         } else {
             None
         };
-        xal_st_report("hardening-f1-f7-lean4", pass, if al_truthy(pass) {
+        xal_st_report("hardening-f1-f7-lean4", pass, if al_truthy(&(pass)) {
             concat("exit=0 sorry=0 rejected=", rej_cnt.to_string(), " defuns=", dcnt.to_string())
         } else {
-            concat("rc=", rc.to_string(), " rej=", (if al_truthy(all_rej) { "t" } else { "nil" }), " opt=", (if al_truthy(has_opt) { "t" } else { "nil" }), " btrue=", (if al_truthy(has_bool_true) { "t" } else { "nil" }), " resb=", (if al_truthy(has_res_binder) { "t" } else { "nil" }), " err=", err, " out=", out)
+            concat("rc=", rc.to_string(), " rej=", (if al_truthy(&(all_rej)) { "t" } else { "nil" }), " opt=", (if al_truthy(&(has_opt)) { "t" } else { "nil" }), " btrue=", (if al_truthy(&(has_bool_true)) { "t" } else { "nil" }), " resb=", (if al_truthy(&(has_res_binder)) { "t" } else { "nil" }), " err=", err, " out=", out)
         })
     }
 }
@@ -27540,14 +30336,14 @@ pub fn xal_st_prep_sprint234(lean_bin: Val, tmp_dir: Val, use_pre: Val) -> Val {
         let pure_err_ok = {
             let p1 = xal_parse_lisp("(def bad-pure ((x i64)) -> i64 !pure x)");
             let p2 = xal_parse_lisp("(def bad-mix ((x i64)) -> i64 (!pure !io) x)");
-            if al_truthy(head(p1)) {
-                if al_truthy(head(p2)) {
+            if al_truthy(&(head(p1))) {
+                if al_truthy(&(head(p2))) {
                     {
                         let (ok1, msg1, _dc1, _lc1) = xal_translate_program(tail(p1), "RejPure");
                         let (ok2, msg2, _dc2, _lc2) = xal_translate_program(tail(p2), "RejMix");
                         if ok1.is_none() {
                             if ok2.is_none() {
-                                if al_truthy(xal_str_contains_p(msg1, "!pure is removed")) {
+                                if al_truthy(&(xal_str_contains_p(msg1, "!pure is removed"))) {
                                     xal_str_contains_p(msg2, "!pure is removed")
                                 } else {
                                     None
@@ -27570,9 +30366,9 @@ pub fn xal_st_prep_sprint234(lean_bin: Val, tmp_dir: Val, use_pre: Val) -> Val {
             let p1 = xal_parse_lisp("(def eff (x) !io (print x)) (def leak-fn () eff)");
             let p2 = xal_parse_lisp("(def leak-bi () sys-exec)");
             let p3 = xal_parse_lisp(concat("(def eff (x) !io (print x))", " (def ok-q () 'eff)", " (def ok-vl () (__xa_vec_lit eff sys-exec))", " (def ok-c (k) (case k (eff 1) (sys-exec 2) (else 0)))", " (def ok-p (sys-exec) sys-exec)", " (def ok-l () (let ((eff 1)) eff))", " (def ok-ls () (let* ((eff 1) (y eff)) y))", " (def ok-b () (bind (eff) (values 1) eff))", " (def ok-m (v) (match v ((cons eff _) eff) (_ 0)))"));
-            if al_truthy(head(p1)) {
-                if al_truthy(head(p2)) {
-                    if al_truthy(head(p3)) {
+            if al_truthy(&(head(p1))) {
+                if al_truthy(&(head(p2))) {
+                    if al_truthy(&(head(p3))) {
                         {
                             let r1 = xal_verify_purity_loop(tail(p1));
                             let r2 = xal_verify_purity_loop(tail(p2));
@@ -27580,7 +30376,7 @@ pub fn xal_st_prep_sprint234(lean_bin: Val, tmp_dir: Val, use_pre: Val) -> Val {
                             if head(r1).is_none() {
                                 if head(r2).is_none() {
                                     if (!head(r3).is_none()) {
-                                        if al_truthy(xal_str_contains_p(tail(r1), "effectful op/function cannot be used as value")) {
+                                        if al_truthy(&(xal_str_contains_p(tail(r1), "effectful op/function cannot be used as value"))) {
                                             xal_str_contains_p(tail(r2), "effectful op/function cannot be used as value")
                                         } else {
                                             None
@@ -27615,8 +30411,8 @@ pub fn xal_st_prep_sprint234(lean_bin: Val, tmp_dir: Val, use_pre: Val) -> Val {
                 vec![sym("done"), None, lean_code]
             } else {
                 let lpath = concat(tmp_dir, "/sprint234.lean");
-                let skipped_io = (!(al_truthy(xal_str_contains_p(lean_code, "io_logger"))));
-                let skipped_dyn = (!(al_truthy(xal_str_contains_p(lean_code, "dyn_wrapper"))));
+                let skipped_io = (!(al_truthy(&(xal_str_contains_p(lean_code, "io_logger")))));
+                let skipped_dyn = (!(al_truthy(&(xal_str_contains_p(lean_code, "dyn_wrapper")))));
                 let has_gen_opt = xal_str_contains_p(lean_code, "inductive MathOption (a : Type)");
                 let has_gen_res = xal_str_contains_p(lean_code, "inductive MathResult (o : Type) (e : Type)");
                 let has_gen_box = xal_str_contains_p(lean_code, "structure MathBox (a : Type)");
@@ -27627,7 +30423,7 @@ pub fn xal_st_prep_sprint234(lean_bin: Val, tmp_dir: Val, use_pre: Val) -> Val {
                 let has_arena_spec = xal_str_contains_p(lean_code, "theorem arena_uniq_demo_spec");
                 let extra_checks = concat("\n-- Sprint 2-4 Parity Lean 4 Kernel Verification\n", "#print axioms Sprint234Test.math_add_pos_spec\n", "#print axioms Sprint234Test.app_bumped_spec\n", "#print axioms Sprint234Test.caller_bumped_spec\n", "#print axioms Sprint234Test.opt_positive_or_spec\n", "#print axioms Sprint234Test.when_fallthrough_spec\n", "#print axioms Sprint234Test.when_or_test_spec\n", "#print axioms Sprint234Test.arena_uniq_demo_spec\n", "#print axioms Sprint234Test.box_str_len_spec\n", "#print axioms Sprint234Test.pt_pos_spec\n", "#print axioms Sprint234Test.list_ne_spec\n", "#print axioms Sprint234Test.i32_safe_add_len_spec\n", "#print axioms Sprint234Test.f32_safe_add_len_spec\n", "#print axioms Sprint234Test.req_pos_spec\n", "#print axioms Sprint234Test.use_req_let_spec\n", "#print axioms Sprint234Test.use_req_contract_spec\n", "#print axioms Sprint234Test.par_let_shadow_spec\n", "#print axioms Sprint234Test.law_math_add_zero\n", "theorem st_nested_res : Sprint234Test.nested_res_typed true 42 = .math_some ⟨42⟩ ∧ Sprint234Test.nested_res_typed false 42 = .math_none := by model_decide\n", "theorem st_when_fall : Sprint234Test.when_fallthrough_typed 12 = 24 ∧ Sprint234Test.when_fallthrough_typed 5 = 5 ∧ Sprint234Test.when_fallthrough_typed (-3) = 0 := by model_decide\n", "theorem st_when_or : Sprint234Test.when_or_test_typed 2 = 12 ∧ Sprint234Test.when_or_test_typed 9 = 1 := by model_decide\n", "theorem st_packed_smoke : Sprint234Test.packed_aval_smoke .nil = Sprint234Test.aList [.int 2, .int 32, .int 1, .int 160] := by model_decide\n", "theorem st_box_str : Sprint234Test.box_str_len_typed ⟨\"abcd\"⟩ = 4 := by model_decide\n", "theorem st_par_let_shadow : Sprint234Test.par_let_shadow_typed 5 3 = 23 ∧ Sprint234Test.par_let_shadow_int 5 3 = 23 := by model_decide\n", "theorem st_par_let_aval : Sprint234Test.par_let_aval (.int 5) = Sprint234Test.aList [.int 10, .int 5] := by model_decide\n", "#print axioms st_nested_res\n", "#print axioms st_when_fall\n", "#print axioms st_when_or\n", "#print axioms st_packed_smoke\n", "#print axioms st_box_str\n", "#print axioms st_par_let_shadow\n", "#print axioms st_par_let_aval\n");
                 let full_lean = concat(lean_code, xal_st_lean_model_scope("Sprint234Test"), extra_checks);
-                let no_sorry_src = (!(al_truthy(xal_str_contains_p(full_lean, "sorry"))));
+                let no_sorry_src = (!(al_truthy(&(xal_str_contains_p(full_lean, "sorry")))));
                 write_file(lpath, full_lean);
                 vec![
                     sym("run"),
@@ -27692,22 +30488,22 @@ pub fn xal_st_finish_sprint234(lean_bin: Val, tmp_dir: Val, prep: Val, res_map: 
         let err = nth(2, ex);
         let no_sorry_ax = xal_st_no_sorry_ax_p(out, err);
         let no_warn = xal_st_no_warn_p(out, err);
-        let pass = if al_truthy(all_rej) {
-            if al_truthy(pure_err_ok) {
-                if al_truthy(val_leak_ok) {
+        let pass = if al_truthy(&(all_rej)) {
+            if al_truthy(&(pure_err_ok)) {
+                if al_truthy(&(val_leak_ok)) {
                     if (rc == 0) {
-                        if al_truthy(skipped_io) {
-                            if al_truthy(skipped_dyn) {
-                                if al_truthy(has_gen_opt) {
-                                    if al_truthy(has_gen_res) {
-                                        if al_truthy(has_gen_box) {
-                                            if al_truthy(has_add_spec) {
-                                                if al_truthy(has_bump_spec) {
-                                                    if al_truthy(has_opt_spec) {
-                                                        if al_truthy(has_when_spec) {
-                                                            if al_truthy(has_arena_spec) {
-                                                                if al_truthy(no_sorry_src) {
-                                                                    (if al_truthy(no_sorry_ax) { no_warn } else { None })
+                        if al_truthy(&(skipped_io)) {
+                            if al_truthy(&(skipped_dyn)) {
+                                if al_truthy(&(has_gen_opt)) {
+                                    if al_truthy(&(has_gen_res)) {
+                                        if al_truthy(&(has_gen_box)) {
+                                            if al_truthy(&(has_add_spec)) {
+                                                if al_truthy(&(has_bump_spec)) {
+                                                    if al_truthy(&(has_opt_spec)) {
+                                                        if al_truthy(&(has_when_spec)) {
+                                                            if al_truthy(&(has_arena_spec)) {
+                                                                if al_truthy(&(no_sorry_src)) {
+                                                                    (if al_truthy(&(no_sorry_ax)) { no_warn } else { None })
                                                                 } else {
                                                                     None
                                                                 }
@@ -27753,10 +30549,10 @@ pub fn xal_st_finish_sprint234(lean_bin: Val, tmp_dir: Val, prep: Val, res_map: 
         } else {
             None
         };
-        xal_st_report("sprint234-parity-lean4", pass, if al_truthy(pass) {
+        xal_st_report("sprint234-parity-lean4", pass, if al_truthy(&(pass)) {
             concat("exit=0 sorry=0 warns=0 rejected=", rej_cnt.to_string(), " defuns=", dcnt.to_string(), " lean_lines=", lcnt.to_string())
         } else {
-            concat("rc=", rc.to_string(), " rej=", (if al_truthy(all_rej) { "t" } else { "nil" }), " pure_err=", (if al_truthy(pure_err_ok) { "t" } else { "nil" }), " val_leak=", (if al_truthy(val_leak_ok) { "t" } else { "nil" }), " skip_io=", (if al_truthy(skipped_io) { "t" } else { "nil" }), " skip_dyn=", (if al_truthy(skipped_dyn) { "t" } else { "nil" }), " gen_opt=", (if al_truthy(has_gen_opt) { "t" } else { "nil" }), " gen_res=", (if al_truthy(has_gen_res) { "t" } else { "nil" }), " gen_box=", (if al_truthy(has_gen_box) { "t" } else { "nil" }), " add_spec=", (if al_truthy(has_add_spec) { "t" } else { "nil" }), " bump_spec=", (if al_truthy(has_bump_spec) { "t" } else { "nil" }), " opt_spec=", (if al_truthy(has_opt_spec) { "t" } else { "nil" }), " when_spec=", (if al_truthy(has_when_spec) { "t" } else { "nil" }), " arena_spec=", (if al_truthy(has_arena_spec) { "t" } else { "nil" }), " no_warn=", (if al_truthy(no_warn) { "t" } else { "nil" }), " err=", err, " out=", out)
+            concat("rc=", rc.to_string(), " rej=", (if al_truthy(&(all_rej)) { "t" } else { "nil" }), " pure_err=", (if al_truthy(&(pure_err_ok)) { "t" } else { "nil" }), " val_leak=", (if al_truthy(&(val_leak_ok)) { "t" } else { "nil" }), " skip_io=", (if al_truthy(&(skipped_io)) { "t" } else { "nil" }), " skip_dyn=", (if al_truthy(&(skipped_dyn)) { "t" } else { "nil" }), " gen_opt=", (if al_truthy(&(has_gen_opt)) { "t" } else { "nil" }), " gen_res=", (if al_truthy(&(has_gen_res)) { "t" } else { "nil" }), " gen_box=", (if al_truthy(&(has_gen_box)) { "t" } else { "nil" }), " add_spec=", (if al_truthy(&(has_add_spec)) { "t" } else { "nil" }), " bump_spec=", (if al_truthy(&(has_bump_spec)) { "t" } else { "nil" }), " opt_spec=", (if al_truthy(&(has_opt_spec)) { "t" } else { "nil" }), " when_spec=", (if al_truthy(&(has_when_spec)) { "t" } else { "nil" }), " arena_spec=", (if al_truthy(&(has_arena_spec)) { "t" } else { "nil" }), " no_warn=", (if al_truthy(&(no_warn)) { "t" } else { "nil" }), " err=", err, " out=", out)
         })
     }
 }
@@ -27867,7 +30663,7 @@ pub fn xal_st_digit_p(c: Val) -> Val {
 
 /// Scans backwards over contiguous ASCII digits to locate the start of a line or column number in Lean diagnostics.
 pub fn xal_st_digits_back(s: Val, j: Val) -> Val {
-    if ((j >= 0) && al_truthy(xal_st_digit_p(al_at(s, j)))) {
+    if ((j >= 0) && al_truthy(&(xal_st_digit_p(al_at(s, j))))) {
         xal_st_digits_back(s, al_wrap((j - 1)))
     } else {
         j
@@ -27895,7 +30691,7 @@ pub fn xal_st_err_lines_loop(out: Val, i: Val, n: Val, acc: Val) -> Val {
             )
         );
         xal_st_err_lines_loop(out, al_wrap((j + 7)), n, cons(
-            if al_truthy(ok) {
+            if al_truthy(&(ok)) {
                 ((&out[al_wrap((lstart + 1))..al_wrap((lend + 1))] /* approximate: byte-string sub, panics off a UTF-8 boundary */) as i64)
             } else {
                 -1
@@ -27914,7 +30710,7 @@ pub fn xal_st_err_lines(out: Val) -> Val {
 pub fn xal_st_sublist_p(xs: Val, ys: Val) -> Val {
     if xs.is_none() {
         true
-    } else if al_truthy(member(head(xs), ys)) {
+    } else if al_truthy(&(member(head(xs), ys))) {
         xal_st_sublist_p(tail(xs), ys)
     } else {
         None
@@ -27947,7 +30743,7 @@ pub fn xal_st_next_err(out: Val, i: Val, n: Val) -> Val {
 pub fn xal_st_any_contains_p(hay: Val, needles: Val) -> Val {
     if needles.is_none() {
         None
-    } else if al_truthy(xal_str_contains_p(hay, head(needles))) {
+    } else if al_truthy(&(xal_str_contains_p(hay, head(needles)))) {
         true
     } else {
         xal_st_any_contains_p(hay, tail(needles))
@@ -27956,7 +30752,7 @@ pub fn xal_st_any_contains_p(hay: Val, needles: Val) -> Val {
 
 /// Ensures a Lean error is a genuine proof refutation rather than a vacuous parse, name, or type-elaboration failure.
 pub fn xal_st_refutation_kind_p(chunk: Val) -> Val {
-    if (!(al_truthy(xal_st_any_contains_p(chunk, vec![
+    if (!(al_truthy(&(xal_st_any_contains_p(chunk, vec![
             "nknown identifier",
             "nknown constant",
             "nknown constructor",
@@ -27968,7 +30764,7 @@ pub fn xal_st_refutation_kind_p(chunk: Val) -> Val {
             "Invalid dotted",
             "Type mismatch",
             "application type mismatch"
-        ])))) {
+        ]))))) {
         xal_st_any_contains_p(chunk, vec![
             "proved that the proposition",
             "made no progress",
@@ -27990,7 +30786,7 @@ pub fn xal_st_kinds_loop(out: Val, i: Val, n: Val) -> Val {
         true
     } else {
         let k = xal_st_next_err(out, al_wrap((j + 7)), n);
-        if al_truthy(xal_st_refutation_kind_p((&out[j..k] /* approximate: byte-string sub, panics off a UTF-8 boundary */))) {
+        if al_truthy(&(xal_st_refutation_kind_p((&out[j..k] /* approximate: byte-string sub, panics off a UTF-8 boundary */)))) {
             xal_st_kinds_loop(out, al_wrap((j + 7)), n)
         } else {
             None
@@ -28022,8 +30818,8 @@ pub fn xal_st_fid_eval_neg(nx: Val, want: Val) -> Val {
     let nout = concat(nth(1, nx), nth(2, nx));
     let got = xal_st_err_lines(nout);
     let ok = if (!(head(nx) == 0)) {
-        if al_truthy(xal_st_sublist_p(want, got)) {
-            (if al_truthy(xal_st_sublist_p(got, want)) { xal_st_err_kinds_ok(nout) } else { None })
+        if al_truthy(&(xal_st_sublist_p(want, got))) {
+            (if al_truthy(&(xal_st_sublist_p(got, want))) { xal_st_err_kinds_ok(nout) } else { None })
         } else {
             None
         }
@@ -28032,7 +30828,7 @@ pub fn xal_st_fid_eval_neg(nx: Val, want: Val) -> Val {
     };
     vec![
         ok,
-        if al_truthy(ok) {
+        if al_truthy(&(ok)) {
             concat("refused=", xal_proper_list_len(want).to_string())
         } else {
             concat("neg_rc=", head(nx).to_string(), " expected_error_lines=", want.to_string(), " got=", got.to_string(), " neg_out=", nout)
@@ -28059,7 +30855,7 @@ pub fn xal_st_prep_model_fidelity(lean_bin: Val, tmp_dir: Val, use_pre: Val) -> 
                 let tab = xal_st_fid_table();
                 let pos_path = concat(tmp_dir, "/fid_pos.lean");
                 let pos_lean = concat(scoped, "\ntheorem st_fid_ext : FidTest.f_sym_eq = FidTest.aTrue ∧ FidTest.f_symstr = .str \"abc\" ∧ FidTest.f_pr = .str \"(1 2)\" := by first | model_decide | (simp [FidTest.f_sym_eq, FidTest.f_symstr, FidTest.f_pr] <;> model_decide)\n", xal_st_fid_pos_checks(), "\n-- TRUE counterparts of every negative below (same tactic): the negatives fail only because they are false\n", xal_join(xal_st_fid_pos_lines(tab), "\n"), "\n");
-                let no_sorry_src = (!(al_truthy(xal_str_contains_p(pos_lean, "sorry"))));
+                let no_sorry_src = (!(al_truthy(&(xal_str_contains_p(pos_lean, "sorry")))));
                 let neg_prep = xal_st_fid_prep_neg(tmp_dir, "fid", scoped, xal_st_fid_neg_lines(tab));
                 let neg_path = al_at(neg_prep, 0);
                 let want = al_at(neg_prep, 1);
@@ -28097,9 +30893,9 @@ pub fn xal_st_finish_model_fidelity(lean_bin: Val, tmp_dir: Val, prep: Val, res_
         let no_sorry_ax = xal_st_no_sorry_ax_p(pout, perr);
         let no_warn = xal_st_no_warn_p(pout, perr);
         let pass = if (prc == 0) {
-            if al_truthy(al_at(nr, 0)) {
-                if al_truthy(no_sorry_src) {
-                    (if al_truthy(no_sorry_ax) { no_warn } else { None })
+            if al_truthy(&(al_at(nr, 0))) {
+                if al_truthy(&(no_sorry_src)) {
+                    (if al_truthy(&(no_sorry_ax)) { no_warn } else { None })
                 } else {
                     None
                 }
@@ -28109,7 +30905,7 @@ pub fn xal_st_finish_model_fidelity(lean_bin: Val, tmp_dir: Val, prep: Val, res_
         } else {
             None
         };
-        xal_st_report("model-fidelity-lean4", pass, if al_truthy(pass) {
+        xal_st_report("model-fidelity-lean4", pass, if al_truthy(&(pass)) {
             concat("exit=0 sorry=0 old_wrong_values_each_refused (true counterparts proved) ", al_at(nr, 1))
         } else {
             concat("pos_rc=", prc.to_string(), " pos_err=", perr, " pos_out=", pout, " ", al_at(nr, 1))
@@ -28153,7 +30949,7 @@ pub fn xal_st_reader_float_bad() -> Val {
 pub fn xal_st_reader_all_agree_p(srcs: XalStrList) -> bool {
     xal_list_all_p((|s| {
         let r = xal_parse_lisp(s);
-        (if al_truthy(head(r)) { (tail(r) == parse_lisp(s)) } else { None })
+        (if al_truthy(&(head(r))) { (tail(r) == parse_lisp(s)) } else { None })
     }), srcs)
 }
 
@@ -28170,15 +30966,15 @@ pub fn xal_st_reader_parity() -> Val {
     let r2 = xal_parse_lisp("'|a\\|b|");
     let esc_ok = (head(tail(head(tail(r2)))).to_string() == "a|b");
     let r3 = xal_parse_lisp("(def f (x) (if (eq (quote |\"|) (quote |\"|)) 111 222))");
-    let lean_ok = if al_truthy(head(r3)) {
+    let lean_ok = if al_truthy(&(head(r3))) {
         xal_st_translates_with_p(tail(r3), "RdrTest", "(aEq (AVal.sym \"\\\"\") (AVal.sym \"\\\"\"))")
     } else {
         None
     };
-    let pass = if al_truthy(agree) {
-        if al_truthy(bad_rej) {
-            if al_truthy(two_args) {
-                (if al_truthy(sym_ok) { (if al_truthy(esc_ok) { lean_ok } else { None }) } else { None })
+    let pass = if al_truthy(&(agree)) {
+        if al_truthy(&(bad_rej)) {
+            if al_truthy(&(two_args)) {
+                (if al_truthy(&(sym_ok)) { (if al_truthy(&(esc_ok)) { lean_ok } else { None }) } else { None })
             } else {
                 None
             }
@@ -28188,10 +30984,10 @@ pub fn xal_st_reader_parity() -> Val {
     } else {
         None
     };
-    xal_st_report("reader-parity-parse-lisp", pass, if al_truthy(pass) {
+    xal_st_report("reader-parity-parse-lisp", pass, if al_truthy(&(pass)) {
         concat("corpus=", xal_proper_list_len(xal_st_reader_corpus()).to_string(), " agrees with builtin parse-lisp; |\"| and |a\\|b| symbols; float literals rejected")
     } else {
-        concat("agree=", (if al_truthy(agree) { "t" } else { "nil" }), " bad_rej=", (if al_truthy(bad_rej) { "t" } else { "nil" }), " two_args=", (if al_truthy(two_args) { "t" } else { "nil" }), " sym=", (if al_truthy(sym_ok) { "t" } else { "nil" }), " esc=", (if al_truthy(esc_ok) { "t" } else { "nil" }), " lean=", (if al_truthy(lean_ok) { "t" } else { "nil" }))
+        concat("agree=", (if al_truthy(&(agree)) { "t" } else { "nil" }), " bad_rej=", (if al_truthy(&(bad_rej)) { "t" } else { "nil" }), " two_args=", (if al_truthy(&(two_args)) { "t" } else { "nil" }), " sym=", (if al_truthy(&(sym_ok)) { "t" } else { "nil" }), " esc=", (if al_truthy(&(esc_ok)) { "t" } else { "nil" }), " lean=", (if al_truthy(&(lean_ok)) { "t" } else { "nil" }))
     })
 }
 
@@ -28199,19 +30995,23 @@ pub fn xal_st_reader_parity() -> Val {
 // !caps: !io
 pub fn xal_st_kernel_trust_reject() -> Val {
     let clean = xal_st_no_sorry_ax_p("'st_ok' does not depend on any axioms\n", "");
-    let sorry_rej = (!(al_truthy(xal_st_no_sorry_ax_p("'st_bad' depends on axioms: [sorryAx]\n", ""))));
-    let nat_rej = (!(al_truthy(xal_st_no_sorry_ax_p("'st_bad' depends on axioms: [st_bad._native.decide.ax_1_1]\n", ""))));
-    let nd_rej = (!(al_truthy(xal_st_no_sorry_ax_p("", "'st_bad' depends on axioms: [st_bad._native.native_decide.ax_1_1]\n"))));
-    let orb_rej = (!(al_truthy(xal_st_no_sorry_ax_p("'st_bad' depends on axioms: [Lean.ofReduceBool]\n", ""))));
-    let tc_rej = (!(al_truthy(xal_st_no_sorry_ax_p("'st_bad' depends on axioms: [Lean.trustCompiler]\n", ""))));
+    let sorry_rej = (!(al_truthy(&(xal_st_no_sorry_ax_p("'st_bad' depends on axioms: [sorryAx]\n", "")))));
+    let nat_rej = (!(al_truthy(&(xal_st_no_sorry_ax_p("'st_bad' depends on axioms: [st_bad._native.decide.ax_1_1]\n", "")))));
+    let nd_rej = (!(al_truthy(&(xal_st_no_sorry_ax_p("", "'st_bad' depends on axioms: [st_bad._native.native_decide.ax_1_1]\n")))));
+    let orb_rej = (!(al_truthy(&(xal_st_no_sorry_ax_p("'st_bad' depends on axioms: [Lean.ofReduceBool]\n", "")))));
+    let tc_rej = (!(al_truthy(&(xal_st_no_sorry_ax_p("'st_bad' depends on axioms: [Lean.trustCompiler]\n", "")))));
     let allow_ok = xal_st_no_sorry_ax_p("'st_ok' depends on axioms: [propext,\n Classical.choice,\n Quot.sound]\n", "");
-    let other_rej = (!(al_truthy(xal_st_no_sorry_ax_p("'st_bad' depends on axioms: [propext, Evil.ax]\n", ""))));
-    let pass = if al_truthy(clean) {
-        if al_truthy(sorry_rej) {
-            if al_truthy(nat_rej) {
-                if al_truthy(nd_rej) {
-                    if al_truthy(orb_rej) {
-                        (if al_truthy(tc_rej) { (if al_truthy(allow_ok) { other_rej } else { None }) } else { None })
+    let other_rej = (!(al_truthy(&(xal_st_no_sorry_ax_p("'st_bad' depends on axioms: [propext, Evil.ax]\n", "")))));
+    let pass = if al_truthy(&(clean)) {
+        if al_truthy(&(sorry_rej)) {
+            if al_truthy(&(nat_rej)) {
+                if al_truthy(&(nd_rej)) {
+                    if al_truthy(&(orb_rej)) {
+                        if al_truthy(&(tc_rej)) {
+                            (if al_truthy(&(allow_ok)) { other_rej } else { None })
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     }
@@ -28227,10 +31027,10 @@ pub fn xal_st_kernel_trust_reject() -> Val {
     } else {
         None
     };
-    xal_st_report("kernel-trust-axioms-rejected", pass, if al_truthy(pass) {
+    xal_st_report("kernel-trust-axioms-rejected", pass, if al_truthy(&(pass)) {
         "sorryAx, _native.decide, native_decide, ofReduceBool and trustCompiler rejected; only propext/Classical.choice/Quot.sound allowed"
     } else {
-        concat("clean=", (if al_truthy(clean) { "t" } else { "nil" }), " sorry=", (if al_truthy(sorry_rej) { "t" } else { "nil" }), " native=", (if al_truthy(nat_rej) { "t" } else { "nil" }), " native_decide=", (if al_truthy(nd_rej) { "t" } else { "nil" }), " ofReduceBool=", (if al_truthy(orb_rej) { "t" } else { "nil" }), " trustCompiler=", (if al_truthy(tc_rej) { "t" } else { "nil" }), " allowlist=", (if al_truthy(allow_ok) { "t" } else { "nil" }), " other_axiom=", (if al_truthy(other_rej) { "t" } else { "nil" }))
+        concat("clean=", (if al_truthy(&(clean)) { "t" } else { "nil" }), " sorry=", (if al_truthy(&(sorry_rej)) { "t" } else { "nil" }), " native=", (if al_truthy(&(nat_rej)) { "t" } else { "nil" }), " native_decide=", (if al_truthy(&(nd_rej)) { "t" } else { "nil" }), " ofReduceBool=", (if al_truthy(&(orb_rej)) { "t" } else { "nil" }), " trustCompiler=", (if al_truthy(&(tc_rej)) { "t" } else { "nil" }), " allowlist=", (if al_truthy(&(allow_ok)) { "t" } else { "nil" }), " other_axiom=", (if al_truthy(&(other_rej)) { "t" } else { "nil" }))
     })
 }
 
@@ -28244,17 +31044,17 @@ pub fn xal_st_bare_ctor_reject() -> Val {
         "(data Opt (Some (v i64)) None) (def m () (list None (Some 1)))"
     ];
     let good = xal_parse_lisp("(data Opt (Some (v i64)) None) (def m () (str (None))) (def n () (match (None) ((Some z) z) (None 0)))");
-    let good_ok = if al_truthy(head(good)) {
+    let good_ok = if al_truthy(&(head(good))) {
         xal_st_translates_with_p(tail(good), "BareTest", "")
     } else {
         None
     };
     let rej = xal_st_all_rejected_p(bad);
-    let pass = (if al_truthy(rej) { good_ok } else { None });
-    xal_st_report("bare-nullary-ctor-fail-closed", pass, if al_truthy(pass) {
+    let pass = (if al_truthy(&(rej)) { good_ok } else { None });
+    xal_st_report("bare-nullary-ctor-fail-closed", pass, if al_truthy(&(pass)) {
         "bare nullary constructor in expression position rejected (function value at runtime); (None) and the pattern None accepted"
     } else {
-        concat("rejected=", (if al_truthy(rej) { "t" } else { "nil" }), " good=", (if al_truthy(good_ok) { "t" } else { "nil" }))
+        concat("rejected=", (if al_truthy(&(rej)) { "t" } else { "nil" }), " good=", (if al_truthy(&(good_ok)) { "t" } else { "nil" }))
     })
 }
 
@@ -28357,7 +31157,7 @@ pub fn xal_st_prep_soundness2(lean_bin: Val, tmp_dir: Val, use_pre: Val) -> Val 
                 let tab = xal_st_sound2_entries();
                 let pos_path = concat(tmp_dir, "/sound2_pos.lean");
                 let pos_lean = concat(scoped, "\n-- TRUE statements (runtime-observed values), same tactic as the negatives\n", xal_join(xal_st_sound2_plain_lines(xal_st_sound2_plain()), "\n"), "\n", xal_join(xal_st_fid_pos_lines(tab), "\n"), "\n", "-- R29: aPrint has no depth-256 vector truncation (length at depth 257 is 772, matching rt_b_format_sexp).\n", "def mkNestR29 : Nat -> Fid2.AVal | 0 => .int 0 | n + 1 => .vec [mkNestR29 n]\n", "theorem pos2_print_nest_len (n : Nat) : (Fid2.aPrint (mkNestR29 n)).utf8ByteSize = 3 * n + 1 := by\n", "  induction n with\n", "  | zero => simp [mkNestR29, Fid2.aPrint]; decide\n", "  | succ k ih =>\n", "    have h1 : \"#(\".utf8ByteSize = 2 := by decide\n", "    have h2 : \")\".utf8ByteSize = 1 := by decide\n", "    simp [mkNestR29, Fid2.aPrint, Fid2.aPrintItems, Fid2.aPrintItemsTail, String.utf8ByteSize_append, ih, h1, h2]; omega\n", "theorem pos2_print_depth_257 : (Fid2.aPrint (mkNestR29 257)).utf8ByteSize = 772 := by\n", "  simpa using pos2_print_nest_len 257\n", "#print axioms pos_data_str\n#print axioms pos_i64_ret_ovf\n#print axioms pos2_data_match\n#print axioms pos2_print_depth_257\n");
-                let no_sorry_src = (!(al_truthy(xal_str_contains_p(pos_lean, "sorry"))));
+                let no_sorry_src = (!(al_truthy(&(xal_str_contains_p(pos_lean, "sorry")))));
                 let neg_prep = xal_st_fid_prep_neg(tmp_dir, "sound2", scoped, xal_st_fid_neg_lines(tab));
                 let neg_path = al_at(neg_prep, 0);
                 let want = al_at(neg_prep, 1);
@@ -28395,9 +31195,9 @@ pub fn xal_st_finish_soundness2(lean_bin: Val, tmp_dir: Val, prep: Val, res_map:
         let no_sorry_ax = xal_st_no_sorry_ax_p(pout, perr);
         let no_warn = xal_st_no_warn_p(pout, perr);
         let pass = if (prc == 0) {
-            if al_truthy(al_at(nr, 0)) {
-                if al_truthy(no_sorry_src) {
-                    (if al_truthy(no_sorry_ax) { no_warn } else { None })
+            if al_truthy(&(al_at(nr, 0))) {
+                if al_truthy(&(no_sorry_src)) {
+                    (if al_truthy(&(no_sorry_ax)) { no_warn } else { None })
                 } else {
                     None
                 }
@@ -28407,7 +31207,7 @@ pub fn xal_st_finish_soundness2(lean_bin: Val, tmp_dir: Val, prep: Val, res_map:
         } else {
             None
         };
-        xal_st_report("soundness-data-i64-lean4", pass, if al_truthy(pass) {
+        xal_st_report("soundness-data-i64-lean4", pass, if al_truthy(&(pass)) {
             concat("exit=0 sorry=0 true runtime values proved; old false statements each refused: ", al_at(nr, 1))
         } else {
             concat("pos_rc=", prc.to_string(), " pos_err=", perr, " pos_out=", pout, " ", al_at(nr, 1))
@@ -28432,7 +31232,7 @@ pub fn xal_st_prep_thread(lean_bin: Val, tmp_dir: Val, use_pre: Val) -> Val {
     ]);
     let imp_res = {
         let pr = xal_parse_lisp("(def b8 () (->> 1 (+ 2) . 3))");
-        if al_truthy(head(pr)) {
+        if al_truthy(&(head(pr))) {
             let (ok, msg, _d, _l) = xal_translate_program(tail(pr), "ImpTest");
             (if ok.is_none() { xal_str_contains_p(msg, "Malformed ->>") } else { None })
         } else {
@@ -28441,7 +31241,7 @@ pub fn xal_st_prep_thread(lean_bin: Val, tmp_dir: Val, use_pre: Val) -> Val {
     };
     let cq_ok = {
         let pr = xal_parse_lisp("(def cq (x) (case x (quote (->> 1 (+ 2))) (else 0)))");
-        if al_truthy(head(pr)) {
+        if al_truthy(&(head(pr))) {
             let (ok, _lc, _d, _l) = xal_translate_program(tail(pr), "CaseQuoteThread");
             (!ok.is_none())
         } else {
@@ -28465,7 +31265,7 @@ pub fn xal_st_prep_thread(lean_bin: Val, tmp_dir: Val, use_pre: Val) -> Val {
         } else {
             let p = concat(tmp_dir, "/thread_test.lean");
             let full = concat(lean_code, xal_st_lean_model_scope("ThreadTest"), "\ntheorem st_thread_eval : ThreadTest.pipe_test_typed 5 = 28 ∧ ThreadTest.pipe_id_typed 42 = 42 ∧ ThreadTest.mt_run_typed 3 = 8 ∧ ThreadTest.cond_t_typed 2 = 20 ∧ ThreadTest.cond_shadow_else = .int 2 := by model_decide\n", "#print axioms st_thread_eval\n");
-            let no_sorry_src = (!(al_truthy(xal_str_contains_p(full, "sorry"))));
+            let no_sorry_src = (!(al_truthy(&(xal_str_contains_p(full, "sorry")))));
             write_file(p, full);
             vec![sym("run"), vec![vec!["thread_test", p]], vec![p, dcnt, no_sorry_src]]
         }
@@ -28492,15 +31292,15 @@ pub fn xal_st_finish_thread(lean_bin: Val, tmp_dir: Val, prep: Val, res_map: Val
         let no_sorry_ax = xal_st_no_sorry_ax_p(out, err);
         let no_warn = xal_st_no_warn_p(out, err);
         let pass = if (rc == 0) {
-            if al_truthy(no_sorry_src) {
-                (if al_truthy(no_sorry_ax) { no_warn } else { None })
+            if al_truthy(&(no_sorry_src)) {
+                (if al_truthy(&(no_sorry_ax)) { no_warn } else { None })
             } else {
                 None
             }
         } else {
             None
         };
-        xal_st_report("thread-last-lean4", pass, if al_truthy(pass) {
+        xal_st_report("thread-last-lean4", pass, if al_truthy(&(pass)) {
             concat("exit=0 sorry=0 bad_rejected=8 defuns=", dcnt.to_string())
         } else {
             concat("rc=", rc.to_string(), " err=", err, " out=", out)
@@ -28533,7 +31333,7 @@ pub fn xal_st_prep_dep_if_req(lean_bin: Val, tmp_dir: Val, use_pre: Val) -> Val 
                 let has_try_unfold = xal_str_contains_p(lean_code, "try unfold");
                 let extra_checks = concat("\n-- W5 dependent-if + requires-only helper axiom verification\n", "#print axioms W5DepIfReq.strict_eq_spec\n", "#print axioms W5DepIfReq.strict_neq_spec\n", "#print axioms W5DepIfReq.agent_check_spec\n", "#print axioms W5DepIfReq.caller_spec\n");
                 let full_lean = concat(lean_code, xal_st_lean_model_scope("W5DepIfReq"), extra_checks);
-                let no_sorry_src = (!(al_truthy(xal_str_contains_p(full_lean, "sorry"))));
+                let no_sorry_src = (!(al_truthy(&(xal_str_contains_p(full_lean, "sorry")))));
                 write_file(lpath, full_lean);
                 vec![
                     sym("run"),
@@ -28570,11 +31370,11 @@ pub fn xal_st_finish_dep_if_req(lean_bin: Val, tmp_dir: Val, prep: Val, res_map:
         let no_sorry_ax = xal_st_no_sorry_ax_p(out, err);
         let no_warn = xal_st_no_warn_p(out, err);
         let pass = if (rc == 0) {
-            if al_truthy(has_agent) {
-                if al_truthy(has_caller) {
-                    if al_truthy(has_try_unfold) {
-                        if al_truthy(no_sorry_src) {
-                            (if al_truthy(no_sorry_ax) { no_warn } else { None })
+            if al_truthy(&(has_agent)) {
+                if al_truthy(&(has_caller)) {
+                    if al_truthy(&(has_try_unfold)) {
+                        if al_truthy(&(no_sorry_src)) {
+                            (if al_truthy(&(no_sorry_ax)) { no_warn } else { None })
                         } else {
                             None
                         }
@@ -28590,10 +31390,10 @@ pub fn xal_st_finish_dep_if_req(lean_bin: Val, tmp_dir: Val, prep: Val, res_map:
         } else {
             None
         };
-        xal_st_report("w5-dep-if-req-lean4", pass, if al_truthy(pass) {
+        xal_st_report("w5-dep-if-req-lean4", pass, if al_truthy(&(pass)) {
             concat("exit=0 sorry=0 theorems=4 defuns=", dcnt.to_string(), " lean_lines=", lcnt.to_string())
         } else {
-            concat("rc=", rc.to_string(), " agent=", (if al_truthy(has_agent) { "t" } else { "nil" }), " caller=", (if al_truthy(has_caller) { "t" } else { "nil" }), " try_unfold=", (if al_truthy(has_try_unfold) { "t" } else { "nil" }), " no_sorry=", (if al_truthy(no_sorry_src) { "t" } else { "nil" }), " no_warn=", (if al_truthy(no_warn) { "t" } else { "nil" }), " err=", err, " out=", out)
+            concat("rc=", rc.to_string(), " agent=", (if al_truthy(&(has_agent)) { "t" } else { "nil" }), " caller=", (if al_truthy(&(has_caller)) { "t" } else { "nil" }), " try_unfold=", (if al_truthy(&(has_try_unfold)) { "t" } else { "nil" }), " no_sorry=", (if al_truthy(&(no_sorry_src)) { "t" } else { "nil" }), " no_warn=", (if al_truthy(&(no_warn)) { "t" } else { "nil" }), " err=", err, " out=", out)
         })
     }
 }
@@ -28633,7 +31433,7 @@ pub fn xal_st_callgraph_cycles() -> Val {
             )
         )
     };
-    let pass = if al_truthy(fuel_ok) {
+    let pass = if al_truthy(&(fuel_ok)) {
         (
             ((xal_find_cycles(diamond, cg)).len() == 0) &&
             (
@@ -28674,7 +31474,7 @@ pub fn xal_st_callgraph_cycles() -> Val {
     } else {
         None
     };
-    xal_st_report("callgraph-cycles", pass, if al_truthy(pass) {
+    xal_st_report("callgraph-cycles", pass, if al_truthy(&(pass)) {
         "diamond, mutual and self recursion in both declaration orders; fuel closure stays in its partition"
     } else {
         "incorrect cycle or fuel membership"
@@ -28686,11 +31486,11 @@ pub fn xal_st_callgraph_cycles() -> Val {
 pub fn xal_st_r5_soundness() -> Val {
     let src1 = "(def match-fall (x) (if (match x (1 10)) 100 200)) (def match-fall-null (x) (null (match x (1 10))))";
     let p1 = xal_parse_lisp(src1);
-    let r1 = if al_truthy(head(p1)) {
+    let r1 = if al_truthy(&(head(p1))) {
         {
             let (ok, lc, _dc, _lc) = xal_translate_program(tail(p1), "R5M");
-            if al_truthy(ok) {
-                if (!(al_truthy(xal_str_contains_p(lc, "AVal.err \"match-failure\"")))) {
+            if al_truthy(&(ok)) {
+                if (!(al_truthy(&(xal_str_contains_p(lc, "AVal.err \"match-failure\""))))) {
                     xal_str_contains_p(lc, "then (AVal.int 10) else AVal.nil")
                 } else {
                     None
@@ -28704,19 +31504,19 @@ pub fn xal_st_r5_soundness() -> Val {
     };
     let src2 = concat("(def nan-eq-self () (let* ((z (f32-vec-ref (f32-vec-make 1 0) 0)) (nan (/ z z))) (equal nan nan)))\n", "(def nan-f32v-eq () (let* ((z (f32-vec-ref (f32-vec-make 1 0) 0)) (nan (/ z z)) (v (f32-vec-from-list (list nan)))) (equal v v)))\n");
     let p2 = xal_parse_lisp(src2);
-    let r2 = if al_truthy(head(p2)) {
+    let r2 = if al_truthy(&(head(p2))) {
         {
             let (ok, lc, _dc, _lc) = xal_translate_program(tail(p2), "R5N");
-            if al_truthy(ok) {
-                if al_truthy(xal_str_contains_p(lc, "aF64IsNaN")) {
-                    if al_truthy(xal_str_contains_p(lc, "aF32IsNaN")) {
-                        if al_truthy(xal_str_contains_p(lc, "aHasNaN")) {
-                            if al_truthy(xal_str_contains_p(lc, "aUnmodelled \"equal-nan\"")) {
-                                if al_truthy(xal_str_contains_p(lc, "aUnmodelled \"map-get-nan\"")) {
-                                    if al_truthy(xal_str_contains_p(lc, "aUnmodelled \"map-put-nan\"")) {
-                                        if al_truthy(xal_str_contains_p(lc, "aUnmodelled \"map-has-nan\"")) {
-                                            if al_truthy(xal_str_contains_p(lc, "aUnmodelled \"map-del-nan\"")) {
-                                                if al_truthy(xal_str_contains_p(lc, "aUnmodelled \"assoc-nan\"")) {
+            if al_truthy(&(ok)) {
+                if al_truthy(&(xal_str_contains_p(lc, "aF64IsNaN"))) {
+                    if al_truthy(&(xal_str_contains_p(lc, "aF32IsNaN"))) {
+                        if al_truthy(&(xal_str_contains_p(lc, "aHasNaN"))) {
+                            if al_truthy(&(xal_str_contains_p(lc, "aUnmodelled \"equal-nan\""))) {
+                                if al_truthy(&(xal_str_contains_p(lc, "aUnmodelled \"map-get-nan\""))) {
+                                    if al_truthy(&(xal_str_contains_p(lc, "aUnmodelled \"map-put-nan\""))) {
+                                        if al_truthy(&(xal_str_contains_p(lc, "aUnmodelled \"map-has-nan\""))) {
+                                            if al_truthy(&(xal_str_contains_p(lc, "aUnmodelled \"map-del-nan\""))) {
+                                                if al_truthy(&(xal_str_contains_p(lc, "aUnmodelled \"assoc-nan\""))) {
                                                     xal_str_contains_p(lc, "aUnmodelled \"member-nan\"")
                                                 } else {
                                                     None
@@ -28754,11 +31554,11 @@ pub fn xal_st_r5_soundness() -> Val {
     };
     let src3 = "(def vec-eval-test (x) #((+ x 1) 2)) (def vec-div0 () #((/ 1 0))) (def vec-impure () #((print 1)))";
     let p3 = xal_parse_lisp(src3);
-    let r3 = if al_truthy(head(p3)) {
+    let r3 = if al_truthy(&(head(p3))) {
         {
             let (ok, lc, _dc, _lc) = xal_translate_program(tail(p3), "R5V");
-            if al_truthy(ok) {
-                if (!(al_truthy(xal_str_contains_p(lc, "aAdd __xal_var_x")))) {
+            if al_truthy(&(ok)) {
+                if (!(al_truthy(&(xal_str_contains_p(lc, "aAdd __xal_var_x"))))) {
                     xal_str_contains_p(lc, "(AVal.vec [(AVal.pair (AVal.sym \"+\") (AVal.pair (AVal.sym \"x\") (AVal.pair (AVal.int 1) AVal.nil))), (AVal.int 2)])")
                 } else {
                     None
@@ -28775,15 +31575,15 @@ pub fn xal_st_r5_soundness() -> Val {
         "(def f (x) (->> x (defmacro a)))",
         "(def f (x) (->> x (quasiquote a)))"
     ]);
-    let pass = if al_truthy(r1) {
-        (if al_truthy(r2) { (if al_truthy(r3) { r4 } else { None }) } else { None })
+    let pass = if al_truthy(&(r1)) {
+        (if al_truthy(&(r2)) { (if al_truthy(&(r3)) { r4 } else { None }) } else { None })
     } else {
         None
     };
-    xal_st_report("r5-soundness-regression", pass, if al_truthy(pass) {
+    xal_st_report("r5-soundness-regression", pass, if al_truthy(&(pass)) {
         "R5-1 match nil fallthrough, R5-2 NaN equal aUnmodelled, R5-3 quoted #(...) vec, R4-13 ->> parity"
     } else {
-        concat("r1=", (if al_truthy(r1) { "t" } else { "nil" }), " r2=", (if al_truthy(r2) { "t" } else { "nil" }), " r3=", (if al_truthy(r3) { "t" } else { "nil" }), " r4=", (if al_truthy(r4) { "t" } else { "nil" }))
+        concat("r1=", (if al_truthy(&(r1)) { "t" } else { "nil" }), " r2=", (if al_truthy(&(r2)) { "t" } else { "nil" }), " r3=", (if al_truthy(&(r3)) { "t" } else { "nil" }), " r4=", (if al_truthy(&(r4)) { "t" } else { "nil" }))
     })
 }
 
@@ -28794,7 +31594,7 @@ pub fn xal_st_all_rejected_with_p(srcs: Val, needle: Val) -> Val {
     } else {
         xal_let_ok_nil(p(xal_parse_lisp(head(srcs)))(), {
             let (ok, msg, _dc, _lc) = xal_translate_program(p, "RejectTest");
-            if (ok.is_none() && al_truthy(xal_str_contains_p(msg, needle))) {
+            if (ok.is_none() && al_truthy(&(xal_str_contains_p(msg, needle)))) {
                 xal_st_all_rejected_with_p(tail(srcs), needle)
             } else {
                 None
@@ -28903,13 +31703,13 @@ pub fn xal_st_prep_wave2(lean_bin: Val, tmp_dir: Val, use_pre: Val) -> Val {
         } else {
             let p = concat(tmp_dir, "/wave2_test.lean");
             let full = concat(lean_code, xal_st_lean_model_scope("Wave2Test"), "\ntheorem st_wave2_eval :\n", "    Wave2Test.id (.int 7) = .int 7 ∧\n", "    Wave2Test.swap (.pair (.int 1) (.str \"a\")) = .pair (.str \"a\") (.int 1) ∧\n", "    Wave2Test.add_scores_typed 3 4 (by omega) (by omega) = 7 ∧\n", "    Wave2Test.outcome_pts_typed (Wave2Test.Outcome.win 99) = 99 ∧\n", "    Wave2Test.m_mbump_typed 41 (by omega) = 42 ∧\n", "    Wave2Test.n_use_m_typed 41 (by omega) = 42 ∧\n", "    Wave2Test.toprefmod_get_top_typed (Wave2Test.ToprefmodWraptop.mk 77) = 77 ∧\n", "    Wave2Test.len_shadow_typed [.int 1, .str \"b\"] = 2 ∧\n", "    Wave2Test.m_mswap (.pair (.int 2) (.int 3)) = .pair (.int 3) (.int 2) := by model_decide\n", "#print axioms st_wave2_eval\n");
-            let no_sorry_src = (!(al_truthy(xal_str_contains_p(full, "sorry"))));
-            let has_specs = if al_truthy(xal_str_contains_p(lean_code, "theorem add_scores_spec")) {
-                if al_truthy(xal_str_contains_p(lean_code, "theorem m_mbump_spec")) {
-                    if al_truthy(xal_str_contains_p(lean_code, "theorem n_use_m_spec")) {
-                        if al_truthy(xal_str_contains_p(lean_code, "theorem len_shadow_spec")) {
-                            if al_truthy(xal_str_contains_p(lean_code, "def len_shadow_typed (__xal_var_xs : List AVal) : Int")) {
-                                if al_truthy(xal_str_contains_p(lean_code, "theorem law_swap_involutive")) {
+            let no_sorry_src = (!(al_truthy(&(xal_str_contains_p(full, "sorry")))));
+            let has_specs = if al_truthy(&(xal_str_contains_p(lean_code, "theorem add_scores_spec"))) {
+                if al_truthy(&(xal_str_contains_p(lean_code, "theorem m_mbump_spec"))) {
+                    if al_truthy(&(xal_str_contains_p(lean_code, "theorem n_use_m_spec"))) {
+                        if al_truthy(&(xal_str_contains_p(lean_code, "theorem len_shadow_spec"))) {
+                            if al_truthy(&(xal_str_contains_p(lean_code, "def len_shadow_typed (__xal_var_xs : List AVal) : Int"))) {
+                                if al_truthy(&(xal_str_contains_p(lean_code, "theorem law_swap_involutive"))) {
                                     xal_str_contains_p(lean_code, "theorem law_mod_swap_invol")
                                 } else {
                                     None
@@ -28956,9 +31756,9 @@ pub fn xal_st_finish_wave2(lean_bin: Val, tmp_dir: Val, prep: Val, res_map: Val,
         let no_sorry_ax = xal_st_no_sorry_ax_p(out, err);
         let no_warn = xal_st_no_warn_p(out, err);
         let pass = if (rc == 0) {
-            if al_truthy(no_sorry_src) {
-                if al_truthy(no_sorry_ax) {
-                    (if al_truthy(no_warn) { has_specs } else { None })
+            if al_truthy(&(no_sorry_src)) {
+                if al_truthy(&(no_sorry_ax)) {
+                    (if al_truthy(&(no_warn)) { has_specs } else { None })
                 } else {
                     None
                 }
@@ -28968,10 +31768,10 @@ pub fn xal_st_finish_wave2(lean_bin: Val, tmp_dir: Val, prep: Val, res_map: Val,
         } else {
             None
         };
-        xal_st_report("wave2-typing-parity-lean4", pass, if al_truthy(pass) {
+        xal_st_report("wave2-typing-parity-lean4", pass, if al_truthy(&(pass)) {
             concat("exit=0 sorry=0 warns=0 neg_rejected=68 defuns=", dcnt.to_string())
         } else {
-            concat("rc=", rc.to_string(), " has_specs=", (if al_truthy(has_specs) { "t" } else { "nil" }), " err=", err, " out=", out)
+            concat("rc=", rc.to_string(), " has_specs=", (if al_truthy(&(has_specs)) { "t" } else { "nil" }), " err=", err, " out=", out)
         })
     }
 }
@@ -29063,7 +31863,7 @@ fn xal_st_neg_chunk(srcs: Vec<String>, prefix: String, idx: i64, remaining: i64,
             None
         } else {
             let (ok, code, _dc, _lc) = xal_translate_program_opts(tail(pr), concat(prefix, idx.to_string()), true);
-            let start = (if al_truthy(ok) { string_find(code, "namespace ", 0) } else { -1 });
+            let start = (if al_truthy(&(ok)) { string_find(code, "namespace ", 0) } else { -1 });
             if (start < 0) {
                 None
             } else {
@@ -29128,7 +31928,7 @@ fn xal_st_error_spans_exact_p(lines: Vec<i64>, spans: Vec<(i64, i64)>, seen: Has
 fn xal_st_neg_batch_ok_p(rx: Val, spans: Vec<(i64, i64)>) -> bool {
     let out = concat(nth(1, rx), "\n", nth(2, rx));
     if (head(rx) == 1) {
-        if al_truthy(xal_st_error_spans_exact_p(xal_st_err_lines(out), spans, HashMap::new())) {
+        if al_truthy(&(xal_st_error_spans_exact_p(xal_st_err_lines(out), spans, HashMap::new()))) {
             xal_st_err_kinds_ok(out)
         } else {
             None
@@ -29148,7 +31948,7 @@ pub fn xal_st_ta_negs_refuted_p(lean_bin: Val, tmp_dir: Val, res_map: Val, keys:
     } else {
         let kp = head(keys);
         let rx = xal_st_get_lean_res(lean_bin, tmp_dir, res_map, al_at(kp, 0), al_at(kp, 1), use_pre);
-        if al_truthy(xal_st_neg_batch_ok_p(rx, al_at(kp, 2))) {
+        if al_truthy(&(xal_st_neg_batch_ok_p(rx, al_at(kp, 2)))) {
             xal_st_ta_negs_refuted_p(lean_bin, tmp_dir, res_map, tail(keys), use_pre)
         } else {
             None
@@ -29173,34 +31973,34 @@ pub fn xal_st_prep_types_audit(lean_bin: Val, tmp_dir: Val, use_pre: Val) -> Val
                 vec![sym("done"), None, concat("positive suite failed to extract: ", lean_code)]
             } else {
                 let ppath = concat(tmp_dir, "/types_audit.lean");
-                let has_specs = if al_truthy(xal_str_contains_p(lean_code, "theorem opt_clamp_spec")) {
-                    if al_truthy(xal_str_contains_p(lean_code, "theorem nr_dec_spec")) {
-                        if al_truthy(xal_str_contains_p(lean_code, "theorem down_spec")) {
-                            if al_truthy(xal_str_contains_p(lean_code, "theorem res_or_spec")) {
-                                if al_truthy(xal_str_contains_p(lean_code, "theorem pt2_x0_spec")) {
-                                    if al_truthy(xal_str_contains_p(lean_code, "theorem or_guard_twin_spec")) {
-                                        if al_truthy(xal_str_contains_p(lean_code, "theorem u8_ref_set_spec")) {
-                                            if al_truthy(xal_str_contains_p(lean_code, "theorem i32_ref_set_spec")) {
-                                                if al_truthy(xal_str_contains_p(lean_code, "theorem or_guard_multi_spec")) {
-                                                    if al_truthy(xal_str_contains_p(lean_code, "theorem law_or_guard_g_59")) {
-                                                        if al_truthy(xal_str_contains_p(lean_code, "theorem opt_diff_spec")) {
-                                                            if al_truthy(xal_str_contains_p(lean_code, "theorem guard_shadow_pick_spec")) {
-                                                                if al_truthy(xal_str_contains_p(lean_code, "theorem guard_shadow_ung_first_spec")) {
-                                                                    if al_truthy(xal_str_contains_p(lean_code, "theorem guard_shadow_scrut_spec")) {
-                                                                        if al_truthy(xal_str_contains_p(lean_code, "theorem guard_shadow_or_spec")) {
-                                                                            if al_truthy(xal_str_contains_p(lean_code, "theorem guard_shadow_irref_spec")) {
-                                                                                if al_truthy(xal_str_contains_p(lean_code, "theorem guard_shadow_struct_spec")) {
-                                                                                    if al_truthy(xal_str_contains_p(lean_code, "theorem guard_shadow_nested_spec")) {
-                                                                                        if al_truthy(xal_str_contains_p(lean_code, "theorem law_guard_shadow_aval_fall")) {
-                                                                                            if al_truthy(xal_str_contains_p(lean_code, "theorem law_guard_shadow_aval_hit")) {
-                                                                                                if al_truthy(xal_str_contains_p(lean_code, "theorem law_guard_shadow_aval_or_fall")) {
-                                                                                                    if al_truthy(xal_str_contains_p(lean_code, "theorem law_guard_shadow_aval_or_hit")) {
-                                                                                                        if al_truthy(xal_str_contains_p(lean_code, "theorem guard_let_rhs_spec")) {
-                                                                                                            if al_truthy(xal_str_contains_p(lean_code, "theorem guard_outer_scrut_spec")) {
-                                                                                                                if al_truthy(xal_str_contains_p(lean_code, "theorem guard_take_pos_spec")) {
-                                                                                                                    if al_truthy(xal_str_contains_p(lean_code, "def guard_take_pos_rec_typed")) {
-                                                                                                                        if al_truthy(xal_str_contains_p(lean_code, "theorem guard_count_a_spec")) {
-                                                                                                                            if al_truthy(xal_str_contains_p(lean_code, "def guard_count_a_rec_typed")) {
+                let has_specs = if al_truthy(&(xal_str_contains_p(lean_code, "theorem opt_clamp_spec"))) {
+                    if al_truthy(&(xal_str_contains_p(lean_code, "theorem nr_dec_spec"))) {
+                        if al_truthy(&(xal_str_contains_p(lean_code, "theorem down_spec"))) {
+                            if al_truthy(&(xal_str_contains_p(lean_code, "theorem res_or_spec"))) {
+                                if al_truthy(&(xal_str_contains_p(lean_code, "theorem pt2_x0_spec"))) {
+                                    if al_truthy(&(xal_str_contains_p(lean_code, "theorem or_guard_twin_spec"))) {
+                                        if al_truthy(&(xal_str_contains_p(lean_code, "theorem u8_ref_set_spec"))) {
+                                            if al_truthy(&(xal_str_contains_p(lean_code, "theorem i32_ref_set_spec"))) {
+                                                if al_truthy(&(xal_str_contains_p(lean_code, "theorem or_guard_multi_spec"))) {
+                                                    if al_truthy(&(xal_str_contains_p(lean_code, "theorem law_or_guard_g_59"))) {
+                                                        if al_truthy(&(xal_str_contains_p(lean_code, "theorem opt_diff_spec"))) {
+                                                            if al_truthy(&(xal_str_contains_p(lean_code, "theorem guard_shadow_pick_spec"))) {
+                                                                if al_truthy(&(xal_str_contains_p(lean_code, "theorem guard_shadow_ung_first_spec"))) {
+                                                                    if al_truthy(&(xal_str_contains_p(lean_code, "theorem guard_shadow_scrut_spec"))) {
+                                                                        if al_truthy(&(xal_str_contains_p(lean_code, "theorem guard_shadow_or_spec"))) {
+                                                                            if al_truthy(&(xal_str_contains_p(lean_code, "theorem guard_shadow_irref_spec"))) {
+                                                                                if al_truthy(&(xal_str_contains_p(lean_code, "theorem guard_shadow_struct_spec"))) {
+                                                                                    if al_truthy(&(xal_str_contains_p(lean_code, "theorem guard_shadow_nested_spec"))) {
+                                                                                        if al_truthy(&(xal_str_contains_p(lean_code, "theorem law_guard_shadow_aval_fall"))) {
+                                                                                            if al_truthy(&(xal_str_contains_p(lean_code, "theorem law_guard_shadow_aval_hit"))) {
+                                                                                                if al_truthy(&(xal_str_contains_p(lean_code, "theorem law_guard_shadow_aval_or_fall"))) {
+                                                                                                    if al_truthy(&(xal_str_contains_p(lean_code, "theorem law_guard_shadow_aval_or_hit"))) {
+                                                                                                        if al_truthy(&(xal_str_contains_p(lean_code, "theorem guard_let_rhs_spec"))) {
+                                                                                                            if al_truthy(&(xal_str_contains_p(lean_code, "theorem guard_outer_scrut_spec"))) {
+                                                                                                                if al_truthy(&(xal_str_contains_p(lean_code, "theorem guard_take_pos_spec"))) {
+                                                                                                                    if al_truthy(&(xal_str_contains_p(lean_code, "def guard_take_pos_rec_typed"))) {
+                                                                                                                        if al_truthy(&(xal_str_contains_p(lean_code, "theorem guard_count_a_spec"))) {
+                                                                                                                            if al_truthy(&(xal_str_contains_p(lean_code, "def guard_count_a_rec_typed"))) {
                                                                                                                                 xal_str_contains_p(lean_code, "theorem guard_cd_spec")
                                                                                                                             } else {
                                                                                                                                 None
@@ -29286,7 +32086,7 @@ pub fn xal_st_prep_types_audit(lean_bin: Val, tmp_dir: Val, use_pre: Val) -> Val
                 } else {
                     None
                 };
-                let no_sorry_src = (!(al_truthy(xal_str_contains_p(lean_code, "sorry"))));
+                let no_sorry_src = (!(al_truthy(&(xal_str_contains_p(lean_code, "sorry")))));
                 let nr = {
                     write_file(ppath, lean_code);
                     xal_st_prep_neg_batches(xal_st_ta_kernel_negs(), tmp_dir, "TaNeg", 0, None, None)
@@ -29325,9 +32125,13 @@ pub fn xal_st_finish_types_audit(lean_bin: Val, tmp_dir: Val, prep: Val, res_map
         let no_sorry_ax = xal_st_no_sorry_ax_p(out, err);
         let kern_ok = xal_st_ta_negs_refuted_p(lean_bin, tmp_dir, res_map, nkeys, use_pre);
         let pass = if (rc == 0) {
-            if al_truthy(no_sorry_src) {
-                if al_truthy(no_sorry_ax) {
-                    (if al_truthy(has_specs) { (if al_truthy(ex_rej) { kern_ok } else { None }) } else { None })
+            if al_truthy(&(no_sorry_src)) {
+                if al_truthy(&(no_sorry_ax)) {
+                    if al_truthy(&(has_specs)) {
+                        (if al_truthy(&(ex_rej)) { kern_ok } else { None })
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
@@ -29337,10 +32141,10 @@ pub fn xal_st_finish_types_audit(lean_bin: Val, tmp_dir: Val, prep: Val, res_map
         } else {
             None
         };
-        xal_st_report("types-audit-v01-v10-lean4", pass, if al_truthy(pass) {
+        xal_st_report("types-audit-v01-v10-lean4", pass, if al_truthy(&(pass)) {
             concat("exit=0 sorry=0 defuns=", dcnt.to_string(), " extract_rejected=", xal_proper_list_len(xal_st_ta_extract_negs()).to_string(), " kernel_refuted=", xal_proper_list_len(xal_st_ta_kernel_negs()).to_string())
         } else {
-            concat("rc=", rc.to_string(), " has_specs=", (if al_truthy(has_specs) { "t" } else { "nil" }), " extract_rejected=", (if al_truthy(ex_rej) { "t" } else { "nil" }), " kernel_refuted=", (if al_truthy(kern_ok) { "t" } else { "nil" }), " err=", err, " out=", out)
+            concat("rc=", rc.to_string(), " has_specs=", (if al_truthy(&(has_specs)) { "t" } else { "nil" }), " extract_rejected=", (if al_truthy(&(ex_rej)) { "t" } else { "nil" }), " kernel_refuted=", (if al_truthy(&(kern_ok)) { "t" } else { "nil" }), " err=", err, " out=", out)
         })
     }
 }
@@ -29509,9 +32313,9 @@ pub fn xal_st_prep_t7_types(lean_bin: Val, tmp_dir: Val, use_pre: Val) -> Val {
         } else {
             let p = concat(tmp_dir, "/t7_parity.lean");
             let full = concat(lean_code, xal_st_lean_model_scope("T7ParityTest"), "\ntheorem st_t7_eval :\n", "    T7ParityTest.opt_or .nil (.int 9) = .int 9 ∧\n", "    T7ParityTest.opt_or (.int 5) (.int 9) = .int 5 ∧\n", "    T7ParityTest.opt_collapse (.int 3) .nil = .pair (.int 3) .nil ∧\n", "    T7ParityTest.opt_collapse .nil (.int 4) = .pair (.int 4) .nil ∧\n", "    T7ParityTest.tup_first (T7ParityTest.mk_tup (.int 7) (.str \"hi\")) = .int 7 ∧\n", "    T7ParityTest.tup_singleton (.int 11) = .vec [.int 11] ∧\n", "    T7ParityTest.bump_e (.int 41) = .int 42 ∧\n", "    T7ParityTest.lam_apply (.int 3) (.int 4) = .int 7 ∧\n", "    T7ParityTest.lam_untyped_ret (.int 5) (.int 6) = .int 11 ∧\n", "    T7ParityTest.use_bind (.int 10) (.int 20) = .int 30 ∧\n", "    T7ParityTest.use_mvlet_mixed (.int 12) (.int 30) = .int 42 ∧\n", "    T7ParityTest.use_mod_call (.int 8) = .vec [.int 8, .str \"ok\"] ∧\n", "    T7ParityTest.c2_tup_len (.vec [.str \"not-an-int\", .int 99]) = .int 0 ∧\n", "    T7ParityTest.c3_bind_noguard (.str \"bad\") = .int 42 ∧\n", "    T7ParityTest.c4_opt_ret .nil = .nil ∧\n", "    T7ParityTest.c4_opt_ret (.int 7) = .int 7 ∧\n", "    T7ParityTest.make_rawpt (.int 1) (.int 2) = .rawStruct 0 \"__struct_rawpt\" [.int 1, .int 2] ∧\n", "    T7ParityTest.raw_pt_get (T7ParityTest.make_rawpt (.int 1) (.int 2)) = .int 1 ∧\n", "    T7ParityTest.raw_pt_get (T7ParityTest.aVecSet (T7ParityTest.make_rawpt (.int 1) (.int 2)) (.int 1) (.int 9)) = .int 9 ∧\n", "    T7ParityTest.raw_pt_vec (T7ParityTest.make_rawpt (.int 1) (.int 2)) = .int 3 ∧\n", "    T7ParityTest.raw_tup3 (.vec [.sym \"__struct_rawpt\", .int 1, .int 2]) = .int 0 ∧\n", "    T7ParityTest.raw_tup3 (T7ParityTest.aVecSet (T7ParityTest.make_rawpt (.int 1) (.int 2)) (.int 1) (.str \"bad\")) = .int 0 ∧\n", "    T7ParityTest.rawpt_p (T7ParityTest.make_rawpt (.int 1) (.int 2)) = T7ParityTest.aTrue ∧\n", "    T7ParityTest.rawpt_p (T7ParityTest.make_rawpt (.int 1) (.int 2)) = T7ParityTest.aTrue ∧\n", "    T7ParityTest.rawpt_p (.vec [.sym \"__struct_rawpt\", .int 1, .int 2]) = .nil ∧\n", "    T7ParityTest.aVecLen (T7ParityTest.make_rawpt (.int 1) (.int 2)) = .int 3 ∧\n", "    T7ParityTest.aLen (T7ParityTest.make_rawpt (.int 1) (.int 2)) = .int 3 ∧\n", "    T7ParityTest.aLength (T7ParityTest.make_rawpt (.int 1) (.int 2)) = .int 3 ∧\n", "    T7ParityTest.aVecRef (T7ParityTest.make_rawpt (.int 1) (.int 2)) (.int 0) = .sym \"__struct_rawpt\" ∧\n", "    T7ParityTest.aVecRef (T7ParityTest.make_rawpt (.int 1) (.int 2)) (.int (-1)) = .int 2 ∧\n", "    T7ParityTest.aAt (T7ParityTest.make_rawpt (.int 1) (.int 2)) (.int 1) = .int 1 ∧\n", "    T7ParityTest.aVecGetOr (T7ParityTest.make_rawpt (.int 1) (.int 2)) (.int 5) (.int 99) = .int 99 ∧\n", "    T7ParityTest.make_optwrap .nil (.vec [.int 1, .str \"a\"]) = .vec [.sym \"__struct_optwrap\", .nil, .vec [.int 1, .str \"a\"]] := by model_decide\n", "theorem st_t7_raw_eq :\n", "    T7ParityTest.aEqual (T7ParityTest.make_rawpt (.int 1) (.int 2)) (.vec [.sym \"__struct_rawpt\", .int 1, .int 2]) = T7ParityTest.aTrue ∧\n", "    T7ParityTest.aEqual (.vec [.sym \"__struct_rawpt\", .int 1, .int 2]) (T7ParityTest.make_rawpt (.int 1) (.int 2)) = T7ParityTest.aTrue ∧\n", "    T7ParityTest.aStr (T7ParityTest.make_rawpt (.int 1) (.int 2)) = .str \"#(__struct_rawpt 1 2)\" := by simp <;> model_decide\n", "#print axioms st_t7_eval\n", "#print axioms st_t7_raw_eq\n");
-            let no_sorry_src = (!(al_truthy(xal_str_contains_p(full, "sorry"))));
-            let no_eff_io = (!(al_truthy(xal_str_contains_p(lean_code, "def eff_io_e"))));
-            let no_spawn = (!(al_truthy(xal_str_contains_p(lean_code, "def spawn_job"))));
+            let no_sorry_src = (!(al_truthy(&(xal_str_contains_p(full, "sorry")))));
+            let no_eff_io = (!(al_truthy(&(xal_str_contains_p(lean_code, "def eff_io_e")))));
+            let no_spawn = (!(al_truthy(&(xal_str_contains_p(lean_code, "def spawn_job")))));
             let nr = {
                 write_file(p, full);
                 xal_st_prep_neg_batches(xal_st_t7_kernel_negs(), tmp_dir, "T7Neg", 0, None, None)
@@ -29548,15 +32352,19 @@ pub fn xal_st_finish_t7_types(lean_bin: Val, tmp_dir: Val, prep: Val, res_map: V
         let err = nth(2, ex);
         let no_sorry_ax = xal_st_no_sorry_ax_p(out, err);
         let no_warn = (
-            (!(al_truthy(xal_str_contains_p(out, "warning")))) &&
-            (!(al_truthy(xal_str_contains_p(err, "warning"))))
+            (!(al_truthy(&(xal_str_contains_p(out, "warning"))))) &&
+            (!(al_truthy(&(xal_str_contains_p(err, "warning")))))
         );
         let kern_ok = xal_st_ta_negs_refuted_p(lean_bin, tmp_dir, res_map, nkeys, use_pre);
         let pass = if (rc == 0) {
-            if al_truthy(no_sorry_src) {
-                if al_truthy(no_sorry_ax) {
-                    if al_truthy(no_warn) {
-                        (if al_truthy(no_eff_io) { (if al_truthy(no_spawn) { kern_ok } else { None }) } else { None })
+            if al_truthy(&(no_sorry_src)) {
+                if al_truthy(&(no_sorry_ax)) {
+                    if al_truthy(&(no_warn)) {
+                        if al_truthy(&(no_eff_io)) {
+                            (if al_truthy(&(no_spawn)) { kern_ok } else { None })
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     }
@@ -29569,10 +32377,10 @@ pub fn xal_st_finish_t7_types(lean_bin: Val, tmp_dir: Val, prep: Val, res_map: V
         } else {
             None
         };
-        xal_st_report("t7-types-parity-lean4", pass, if al_truthy(pass) {
+        xal_st_report("t7-types-parity-lean4", pass, if al_truthy(&(pass)) {
             concat("exit=0 sorry=0 warnings=0 defuns=", dcnt.to_string(), " rejected=", rej_cnt.to_string(), " kernel_refuted=", xal_proper_list_len(xal_st_t7_kernel_negs()).to_string())
         } else {
-            concat("rc=", rc.to_string(), " warn_ok=", (if al_truthy(no_warn) { "t" } else { "nil" }), " no_eff_io=", (if al_truthy(no_eff_io) { "t" } else { "nil" }), " no_spawn=", (if al_truthy(no_spawn) { "t" } else { "nil" }), " kernel_refuted=", (if al_truthy(kern_ok) { "t" } else { "nil" }), " err=", err, " out=", out)
+            concat("rc=", rc.to_string(), " warn_ok=", (if al_truthy(&(no_warn)) { "t" } else { "nil" }), " no_eff_io=", (if al_truthy(&(no_eff_io)) { "t" } else { "nil" }), " no_spawn=", (if al_truthy(&(no_spawn)) { "t" } else { "nil" }), " kernel_refuted=", (if al_truthy(&(kern_ok)) { "t" } else { "nil" }), " err=", err, " out=", out)
         })
     }
 }
@@ -29610,11 +32418,11 @@ pub fn xal_st_prep_r6(lean_bin: Val, tmp_dir: Val, use_pre: Val) -> Val {
                 vec![sym("done"), None, concat("R6 positive suite failed to extract: ", lean_code)]
             } else {
                 let ppath = concat(tmp_dir, "/r6_audit.lean");
-                let has_specs = if al_truthy(xal_str_contains_p(lean_code, "theorem tree_leaf_r6_spec")) {
-                    if al_truthy(xal_str_contains_p(lean_code, "theorem case_int_r6_spec")) {
-                        if al_truthy(xal_str_contains_p(lean_code, "theorem case_str_r6_spec")) {
-                            if al_truthy(xal_str_contains_p(lean_code, "theorem cond_bool_r6_spec")) {
-                                if al_truthy(xal_str_contains_p(lean_code, "theorem letstar_multi_r6_spec")) {
+                let has_specs = if al_truthy(&(xal_str_contains_p(lean_code, "theorem tree_leaf_r6_spec"))) {
+                    if al_truthy(&(xal_str_contains_p(lean_code, "theorem case_int_r6_spec"))) {
+                        if al_truthy(&(xal_str_contains_p(lean_code, "theorem case_str_r6_spec"))) {
+                            if al_truthy(&(xal_str_contains_p(lean_code, "theorem cond_bool_r6_spec"))) {
+                                if al_truthy(&(xal_str_contains_p(lean_code, "theorem letstar_multi_r6_spec"))) {
                                     xal_str_contains_p(lean_code, "theorem wrap_or_r6_spec")
                                 } else {
                                     None
@@ -29631,7 +32439,7 @@ pub fn xal_st_prep_r6(lean_bin: Val, tmp_dir: Val, use_pre: Val) -> Val {
                 } else {
                     None
                 };
-                let no_sorry_src = (!(al_truthy(xal_str_contains_p(lean_code, "sorry"))));
+                let no_sorry_src = (!(al_truthy(&(xal_str_contains_p(lean_code, "sorry")))));
                 write_file(ppath, lean_code);
                 vec![sym("run"), vec![vec!["r6_audit", ppath]], vec![ppath, dcnt, no_sorry_src, has_specs, ex_rej]]
             }
@@ -29660,18 +32468,22 @@ pub fn xal_st_finish_r6(lean_bin: Val, tmp_dir: Val, prep: Val, res_map: Val, us
         let err = nth(2, rx);
         let no_sorry_ax = xal_st_no_sorry_ax_p(out, err);
         let pass = if (rc == 0) {
-            if al_truthy(no_sorry_src) {
-                (if al_truthy(no_sorry_ax) { (if al_truthy(has_specs) { ex_rej } else { None }) } else { None })
+            if al_truthy(&(no_sorry_src)) {
+                if al_truthy(&(no_sorry_ax)) {
+                    (if al_truthy(&(has_specs)) { ex_rej } else { None })
+                } else {
+                    None
+                }
             } else {
                 None
             }
         } else {
             None
         };
-        xal_st_report("r6-soundness-and-regressions-lean4", pass, if al_truthy(pass) {
+        xal_st_report("r6-soundness-and-regressions-lean4", pass, if al_truthy(&(pass)) {
             concat("exit=0 sorry=0 defuns=", dcnt.to_string(), " extract_rejected=", xal_proper_list_len(xal_st_r6_extract_negs()).to_string())
         } else {
-            concat("rc=", rc.to_string(), " has_specs=", (if al_truthy(has_specs) { "t" } else { "nil" }), " extract_rejected=", (if al_truthy(ex_rej) { "t" } else { "nil" }), " err=", err, " out=", out)
+            concat("rc=", rc.to_string(), " has_specs=", (if al_truthy(&(has_specs)) { "t" } else { "nil" }), " extract_rejected=", (if al_truthy(&(ex_rej)) { "t" } else { "nil" }), " err=", err, " out=", out)
         })
     }
 }
@@ -29763,17 +32575,17 @@ pub fn xal_st_prep_w8(lean_bin: Val, tmp_dir: Val, use_pre: Val) -> Val {
                 vec![sym("done"), None, concat("W8 positive suite failed to extract: ", lean_code)]
             } else {
                 let ppath = concat(tmp_dir, "/w8_audit.lean");
-                let has_specs = if al_truthy(xal_str_contains_p(lean_code, "theorem w8_exhaustive_wild_spec")) {
-                    if al_truthy(xal_str_contains_p(lean_code, "theorem w8_col_wild_spec")) {
-                        if al_truthy(xal_str_contains_p(lean_code, "theorem w8_dup_ctor_spec")) {
-                            if al_truthy(xal_str_contains_p(lean_code, "theorem w8_guarded_fall_spec")) {
-                                if al_truthy(xal_str_contains_p(lean_code, "theorem law_true_w8_raw_quote")) {
-                                    if al_truthy(xal_str_contains_p(lean_code, "theorem law_true_w8_veclit")) {
-                                        if al_truthy(xal_str_contains_p(lean_code, "theorem law_true_w8_case_hit")) {
-                                            if al_truthy(xal_str_contains_p(lean_code, "theorem law_true_w8_param_fall")) {
-                                                if al_truthy(xal_str_contains_p(lean_code, "theorem law_true_w8_guard_param_fall")) {
-                                                    if al_truthy(xal_str_contains_p(lean_code, "theorem law_true_r18_member_data")) {
-                                                        if al_truthy(xal_str_contains_p(lean_code, "theorem law_true_r18_assoc_data")) {
+                let has_specs = if al_truthy(&(xal_str_contains_p(lean_code, "theorem w8_exhaustive_wild_spec"))) {
+                    if al_truthy(&(xal_str_contains_p(lean_code, "theorem w8_col_wild_spec"))) {
+                        if al_truthy(&(xal_str_contains_p(lean_code, "theorem w8_dup_ctor_spec"))) {
+                            if al_truthy(&(xal_str_contains_p(lean_code, "theorem w8_guarded_fall_spec"))) {
+                                if al_truthy(&(xal_str_contains_p(lean_code, "theorem law_true_w8_raw_quote"))) {
+                                    if al_truthy(&(xal_str_contains_p(lean_code, "theorem law_true_w8_veclit"))) {
+                                        if al_truthy(&(xal_str_contains_p(lean_code, "theorem law_true_w8_case_hit"))) {
+                                            if al_truthy(&(xal_str_contains_p(lean_code, "theorem law_true_w8_param_fall"))) {
+                                                if al_truthy(&(xal_str_contains_p(lean_code, "theorem law_true_w8_guard_param_fall"))) {
+                                                    if al_truthy(&(xal_str_contains_p(lean_code, "theorem law_true_r18_member_data"))) {
+                                                        if al_truthy(&(xal_str_contains_p(lean_code, "theorem law_true_r18_assoc_data"))) {
                                                             xal_str_contains_p(lean_code, "theorem law_true_r18_case_later")
                                                         } else {
                                                             None
@@ -29808,7 +32620,7 @@ pub fn xal_st_prep_w8(lean_bin: Val, tmp_dir: Val, use_pre: Val) -> Val {
                 } else {
                     None
                 };
-                let no_sorry_src = (!(al_truthy(xal_str_contains_p(lean_code, "sorry"))));
+                let no_sorry_src = (!(al_truthy(&(xal_str_contains_p(lean_code, "sorry")))));
                 let nr = {
                     write_file(ppath, lean_code);
                     xal_st_prep_neg_batches(xal_st_w8_kernel_negs(), tmp_dir, "W8Neg", 0, None, None)
@@ -29847,10 +32659,14 @@ pub fn xal_st_finish_w8(lean_bin: Val, tmp_dir: Val, prep: Val, res_map: Val, us
         let no_warn = xal_st_no_warn_p(out, err);
         let kern_ok = xal_st_ta_negs_refuted_p(lean_bin, tmp_dir, res_map, nkeys, use_pre);
         let pass = if (rc == 0) {
-            if al_truthy(no_sorry_src) {
-                if al_truthy(no_sorry_ax) {
-                    if al_truthy(no_warn) {
-                        (if al_truthy(has_specs) { (if al_truthy(ex_rej) { kern_ok } else { None }) } else { None })
+            if al_truthy(&(no_sorry_src)) {
+                if al_truthy(&(no_sorry_ax)) {
+                    if al_truthy(&(no_warn)) {
+                        if al_truthy(&(has_specs)) {
+                            (if al_truthy(&(ex_rej)) { kern_ok } else { None })
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     }
@@ -29863,17 +32679,17 @@ pub fn xal_st_finish_w8(lean_bin: Val, tmp_dir: Val, prep: Val, res_map: Val, us
         } else {
             None
         };
-        xal_st_report("w8-soundness-and-codegen-lean4", pass, if al_truthy(pass) {
+        xal_st_report("w8-soundness-and-codegen-lean4", pass, if al_truthy(&(pass)) {
             concat("exit=0 sorry=0 warnings=0 defuns=", dcnt.to_string(), " extract_rejected=", xal_proper_list_len(xal_st_w8_extract_negs()).to_string(), " kernel_refuted=", xal_proper_list_len(xal_st_w8_kernel_negs()).to_string())
         } else {
-            concat("rc=", rc.to_string(), " warn_ok=", (if al_truthy(no_warn) { "t" } else { "nil" }), " has_specs=", (if al_truthy(has_specs) { "t" } else { "nil" }), " extract_rejected=", (if al_truthy(ex_rej) { "t" } else { "nil" }), " kernel_refuted=", (if al_truthy(kern_ok) { "t" } else { "nil" }), " err=", err, " out=", out)
+            concat("rc=", rc.to_string(), " warn_ok=", (if al_truthy(&(no_warn)) { "t" } else { "nil" }), " has_specs=", (if al_truthy(&(has_specs)) { "t" } else { "nil" }), " extract_rejected=", (if al_truthy(&(ex_rej)) { "t" } else { "nil" }), " kernel_refuted=", (if al_truthy(&(kern_ok)) { "t" } else { "nil" }), " err=", err, " out=", out)
         })
     }
 }
 
 /// Positive Wave-T9A `(pid M)`, `(or T1 T2 ...)`, and effectful `&rest (xs (list T))` parity source for live Lean 4.36.0.
 pub fn xal_st_t9a_pos_src() -> Val {
-    concat("(type Score9 i64)\n", "(type Atom9 (or Score9 str))\n", "(type OptAtom9 (or Score9 nil))\n", "(type OptAtomRev9 (or nil Score9))\n", "(type PidInt9 (pid Score9))\n", "(type PidMsg9 (pid (or Score9 str)))\n", "(type StrList9 (list str))\n", "(module T9AMod\n", "  (export MUnion MPid m-union-tag m-log-rest)\n", "  (type MUnion (or i64 str))\n", "  (type MPid (pid MUnion))\n", "  (def m-union-tag ((x MUnion)) -> i64 (if (numberp x) (+ x 1) (string-length x)))\n", "  (def m-log-rest (tag &rest (xs (list MUnion))) -> i64 !io (print xs) 0))\n", "(import T9AMod :as t9m)\n", "(struct RawPt9 (x i64) (y i64))\n", "(struct UBox9 (v (or i64 str)) (target (pid i64)))\n", "(data Tag9 (TagA9 (n i64)) (TagB9 (u (or i64 str))) (TagP9 (p (pid str))))\n", "(def u-tag ((x (or i64 str))) -> i64\n", "  (if (numberp x) (+ x 10) (if (equal x \"abc\") 3 99)))\n", "(def u-flat-left ((x (or (or i64 str) sym))) -> i64\n", "  (cond ((numberp x) 1) ((stringp x) 2) (t 3)))\n", "(def u-flat-right ((x (or i64 (or str sym)))) -> i64\n", "  (cond ((numberp x) 1) ((stringp x) 2) (t 3)))\n", "(def u-flat-alias ((x (or Atom9 sym))) -> i64\n", "  (cond ((numberp x) 1) ((stringp x) 2) (t 3)))\n", "(def u-opt-collapse ((x (or i64 nil)) (y (or nil i64))) -> i64\n", "  (+ (if (null x) 0 x) (if (null y) 0 y)))\n", "(def u-opt-alias ((x OptAtom9) (y OptAtomRev9)) -> (or i64 nil)\n", "  (if (null x) y x))\n", "(def u-opt-three ((x (or i64 str nil))) -> (or i64 str)\n", "  (cond ((null x) 0) ((numberp x) x) (t (cat \"s:\" x))))\n", "(def u-ret ((flag i64)) -> (or i64 str)\n", "  (if (> flag 0) 42 \"ok\"))\n", "(def u-ret-list ((flag i64)) -> (list (or i64 str))\n", "  (if (> flag 0) (list 1 \"a\") nil))\n", "(def u-with-pid ((x (or i64 (pid str)))) -> i64\n", "  (if (numberp x) (+ x 1) 99))\n", "(def u-pid-first ((x (or (pid str) i64))) -> i64\n", "  (if (numberp x) (+ x 2) 99))\n", "(def u-with-bool ((x (or i64 bool))) -> i64\n", "  (cond ((null x) 0) ((numberp x) x) (t 1)))\n", "(def u-with-raw ((v (or RawPt9 str))) -> (or i64 str)\n", "  (if (stringp v) v (rawpt9-x v)))\n", "(def u-with-adt ((v (or Tag9 i64))) -> i64\n", "  (if (numberp v) v (match v ((TagA9 n) n) ((TagB9 _) 2) ((TagP9 _) 3) (_ 0))))\n", "(def pid-opt ((p (? (pid i64)))) -> i64\n", "  (if (null p) 0 1))\n", "(def pid-or-nil ((p (or (pid i64) nil))) -> i64\n", "  (if (null p) 7 1))\n", "(def pid-id ((p PidInt9)) -> (pid i64) p)\n", "(def pid-msg-id ((p PidMsg9)) -> (pid (or i64 str)) p)\n", "(def u-let-bind ((x (or i64 str))) -> (or i64 str)\n", "  (let (((a (or i64 str)) x))\n", "    (bind ((b (or i64 str))) (values a)\n", "      (if (numberp b) b (cat \"b:\" b)))))\n", "(def u-lam-apply ((x (or i64 str))) -> i64\n", "  ((lambda ((v (or i64 str))) -> i64 (if (numberp v) (+ v 5) 8)) x))\n", "(def u-lam-val () (lambda ((v (or i64 str)) (p (pid i64))) -> (or i64 str) v))\n", "(def (u-generic a) ((x (or a i64))) -> i64 (if (numberp x) x 0))\n", "(def (pid-or-eff !e) ((p (pid (or i64 (fn (i64) i64 !e))))) -> (pid (or i64 (fn (i64) i64 !e))) p)\n", "(def (list-or-eff !e) ((xs (list (or i64 (fn (i64) i64 !e))))) -> (list (or i64 (fn (i64) i64 !e))) xs)\n", "(def u-mod-call ((x (or i64 str))) -> i64 (t9m/m-union-tag x))\n", "(def ok-p9 ((x i64)) -> bool t)\n", "(def list-or-ref1 ((xs list) (n i64)) -> (list (or (ok-p9 n) (= n 0))) xs)\n", "(def list-or-ref2 ((xs list) (n i64)) -> (list (or (ok-p9 n) (ok-p9 1))) xs)\n", "(def list-or-ref3 ((xs list)) -> (list (or t)) xs)\n", "(def pidp-check ((x (or (pid i64) i64))) -> i64 (if (pidp x) 1 0))\n", "(def u-dedup-same ((x (or i64 i64))) -> i64 (ensures (= result x)) x)\n", "(def u-dedup-syn ((x (or i64 int fixnum))) -> i64 (ensures (= result (+ x 1))) (+ x 1))\n", "(def u-dedup-opt ((x (or (? i64) int))) -> (? i64) x)\n", "(def eff-rest-typed (a &rest (xs (list i64))) -> i64 !io (print xs) a)\n", "(def eff-rest-union (&rest (xs (list (or i64 str)))) -> i64 !io (print xs) 0)\n", "(def eff-rest-bare-list (&rest (xs list)) -> i64 !io (print xs) 0)\n", "(def eff-rest-alias (&rest (xs StrList9)) -> i64 !io (print xs) 0)\n", "(def eff-rest-untyped (a &rest xs) !io (print xs) a)\n", "(law law-t9a-u-int () (u-tag 5) 15)\n", "(law law-t9a-u-str () (u-tag \"abc\") 3)\n", "(law law-t9a-flat-l () (u-flat-left 'k) 3)\n", "(law law-t9a-flat-r () (u-flat-right \"hi\") 2)\n", "(law law-t9a-flat-a () (u-flat-alias 9) 1)\n", "(law law-t9a-opt-c () (u-opt-collapse nil 8) 8)\n", "(law law-t9a-opt-a () (u-opt-alias nil 4) 4)\n", "(law law-t9a-opt3-nil () (u-opt-three nil) 0)\n", "(law law-t9a-opt3-int () (u-opt-three 6) 6)\n", "(law law-t9a-opt3-str () (u-opt-three \"abcd\") \"s:abcd\")\n", "(law law-t9a-ret-i () (u-ret 1) 42)\n", "(law law-t9a-ret-s () (u-ret 0) \"ok\")\n", "(law law-t9a-ret-list () (u-ret-list 1) (list 1 \"a\"))\n", "(law law-t9a-u-pid () (u-with-pid 7) 8)\n", "(law law-t9a-u-pid-first () (u-pid-first 7) 9)\n", "(law law-t9a-u-bool-t () (u-with-bool t) 1)\n", "(law law-t9a-u-bool-nil () (u-with-bool nil) 0)\n", "(law law-t9a-u-bool-int () (u-with-bool 12) 12)\n", "(law law-t9a-u-raw () (u-with-raw (make-rawpt9 11 22)) 11)\n", "(law law-t9a-u-raw-str () (u-with-raw \"xy\") \"xy\")\n", "(law law-t9a-u-adt-a () (u-with-adt (TagA9 13)) 13)\n", "(law law-t9a-u-adt-b () (u-with-adt (TagB9 \"ok\")) 2)\n", "(law law-t9a-pid-opt-nil () (pid-opt nil) 0)\n", "(law law-t9a-pid-ornil () (pid-or-nil nil) 7)\n", "(law law-t9a-let-bind () (u-let-bind \"hello\") \"b:hello\")\n", "(law law-t9a-lam-int () (u-lam-apply 4) 9)\n", "(law law-t9a-lam-str () (u-lam-apply \"ok\") 8)\n", "(law law-t9a-mod () (u-mod-call 20) 21)\n", "(law law-t9a-pidp-refl (x) (pidp x) (pidp x))\n", "(law law-t9a-pidp-same () (if (pidp 5) 7 7) 7)\n", "(law law-t9a-dedup-opt () (u-dedup-opt nil) nil)\n", "(law law-t9a-dedup-opt-i () (u-dedup-opt 9) 9)\n")
+    concat("(type Score9 i64)\n", "(type Atom9 (or Score9 str))\n", "(type OptAtom9 (or Score9 nil))\n", "(type OptAtomRev9 (or nil Score9))\n", "(type PidInt9 (pid Score9))\n", "(type PidMsg9 (pid (or Score9 str)))\n", "(type StrList9 (list str))\n", "(module T9AMod\n", "  (export MUnion MPid m-union-tag m-log-rest)\n", "  (type MUnion (or i64 str))\n", "  (type MPid (pid MUnion))\n", "  (def m-union-tag ((x MUnion)) -> i64 (if (numberp x) (+ x 1) (string-length x)))\n", "  (def m-log-rest (tag &rest (xs (list MUnion))) -> i64 !io (print xs) 0))\n", "(import T9AMod :as t9m)\n", "(struct RawPt9 (x i64) (y i64))\n", "(struct UBox9 (v (or i64 str)) (target (pid i64)))\n", "(data Tag9 (TagA9 (n i64)) (TagB9 (u (or i64 str))) (TagP9 (p (pid str))))\n", "(def u-tag ((x (or i64 str))) -> i64\n", "  (if (numberp x) (+ x 10) (if (equal x \"abc\") 3 99)))\n", "(def u-flat-left ((x (or (or i64 str) sym))) -> i64\n", "  (cond ((numberp x) 1) ((stringp x) 2) (t 3)))\n", "(def u-flat-right ((x (or i64 (or str sym)))) -> i64\n", "  (cond ((numberp x) 1) ((stringp x) 2) (t 3)))\n", "(def u-flat-alias ((x (or Atom9 sym))) -> i64\n", "  (cond ((numberp x) 1) ((stringp x) 2) (t 3)))\n", "(def u-opt-collapse ((x (or i64 nil)) (y (or nil i64))) -> i64\n", "  (+ (if (null x) 0 x) (if (null y) 0 y)))\n", "(def u-opt-alias ((x OptAtom9) (y OptAtomRev9)) -> (or i64 nil)\n", "  (if (null x) y x))\n", "(def u-opt-three ((x (or i64 str nil))) -> (or i64 str)\n", "  (cond ((null x) 0) ((numberp x) x) (t (cat \"s:\" x))))\n", "(def u-ret ((flag i64)) -> (or i64 str)\n", "  (if (> flag 0) 42 \"ok\"))\n", "(def u-ret-list ((flag i64)) -> (list (or i64 str))\n", "  (if (> flag 0) (list 1 \"a\") nil))\n", "(def u-with-pid ((x (or i64 (pid str)))) -> i64\n", "  (if (numberp x) (+ x 1) 99))\n", "(def u-pid-first ((x (or (pid str) i64))) -> i64\n", "  (if (numberp x) (+ x 2) 99))\n", "(def u-with-bool ((x (or i64 bool))) -> i64\n", "  (cond ((null x) 0) ((numberp x) x) (t 1)))\n", "(def u-with-raw ((v (or RawPt9 str))) -> (or i64 str)\n", "  (if (stringp v) v (rawpt9-x v)))\n", "(def u-with-adt ((v (or Tag9 i64))) -> i64\n", "  (if (numberp v) v (match v ((TagA9 n) n) ((TagB9 _) 2) ((TagP9 _) 3) (_ 0))))\n", "(def pid-opt ((p (? (pid i64)))) -> i64\n", "  (if (null p) 0 1))\n", "(def pid-or-nil ((p (or (pid i64) nil))) -> i64\n", "  (if (null p) 7 1))\n", "(def pid-id ((p PidInt9)) -> (pid i64) p)\n", "(def pid-msg-id ((p PidMsg9)) -> (pid (or i64 str)) p)\n", "(def u-let-bind ((x (or i64 str))) -> (or i64 str)\n", "  (let (((a (or i64 str)) x))\n", "    (bind ((b (or i64 str))) (values a)\n", "      (if (numberp b) b (cat \"b:\" b)))))\n", "(def u-lam-apply ((x (or i64 str))) -> i64\n", "  ((lambda ((v (or i64 str))) -> i64 (if (numberp v) (+ v 5) 8)) x))\n", "(def u-lam-val () (lambda ((v (or i64 str)) (p (pid i64))) -> (or i64 str) v))\n", "(def (u-generic a) ((x (or a i64))) -> i64 (if (numberp x) x 0))\n", "(def (pid-or-eff !e) ((p (pid (or i64 (fn (i64) i64 !e))))) -> (pid (or i64 (fn (i64) i64 !e))) p)\n", "(def (list-or-eff !e) ((xs (list (or i64 (fn (i64) i64 !e))))) -> (list (or i64 (fn (i64) i64 !e))) xs)\n", "(def u-mod-call ((x (or i64 str))) -> i64 (t9m/m-union-tag x))\n", "(def ok-p9 ((x i64)) -> bool t)\n", "(def list-or-ref1 ((xs list) (n i64)) -> (list (or (ok-p9 n) (= n 0))) xs)\n", "(def list-or-ref2 ((xs list) (n i64)) -> (list (or (ok-p9 n) (ok-p9 1))) xs)\n", "(def list-or-ref3 ((xs list)) -> (list (or t)) xs)\n", "(def pidp-check ((x (or (pid i64) i64))) -> i64 (if (pidp x) 1 0))\n", "(def u-dedup-same ((x (or i64 i64))) -> i64 (ensures (= result x)) x)\n", "(def u-dedup-syn ((x (or i64 fixnum))) -> i64 (ensures (= result (+ x 1))) (+ x 1))\n", "(def u-dedup-opt ((x (or (? i64) i64))) -> (? i64) x)\n", "(def eff-rest-typed (a &rest (xs (list i64))) -> i64 !io (print xs) a)\n", "(def eff-rest-union (&rest (xs (list (or i64 str)))) -> i64 !io (print xs) 0)\n", "(def eff-rest-bare-list (&rest (xs list)) -> i64 !io (print xs) 0)\n", "(def eff-rest-alias (&rest (xs StrList9)) -> i64 !io (print xs) 0)\n", "(def eff-rest-untyped (a &rest xs) !io (print xs) a)\n", "(law law-t9a-u-int () (u-tag 5) 15)\n", "(law law-t9a-u-str () (u-tag \"abc\") 3)\n", "(law law-t9a-flat-l () (u-flat-left 'k) 3)\n", "(law law-t9a-flat-r () (u-flat-right \"hi\") 2)\n", "(law law-t9a-flat-a () (u-flat-alias 9) 1)\n", "(law law-t9a-opt-c () (u-opt-collapse nil 8) 8)\n", "(law law-t9a-opt-a () (u-opt-alias nil 4) 4)\n", "(law law-t9a-opt3-nil () (u-opt-three nil) 0)\n", "(law law-t9a-opt3-int () (u-opt-three 6) 6)\n", "(law law-t9a-opt3-str () (u-opt-three \"abcd\") \"s:abcd\")\n", "(law law-t9a-ret-i () (u-ret 1) 42)\n", "(law law-t9a-ret-s () (u-ret 0) \"ok\")\n", "(law law-t9a-ret-list () (u-ret-list 1) (list 1 \"a\"))\n", "(law law-t9a-u-pid () (u-with-pid 7) 8)\n", "(law law-t9a-u-pid-first () (u-pid-first 7) 9)\n", "(law law-t9a-u-bool-t () (u-with-bool t) 1)\n", "(law law-t9a-u-bool-nil () (u-with-bool nil) 0)\n", "(law law-t9a-u-bool-int () (u-with-bool 12) 12)\n", "(law law-t9a-u-raw () (u-with-raw (make-rawpt9 11 22)) 11)\n", "(law law-t9a-u-raw-str () (u-with-raw \"xy\") \"xy\")\n", "(law law-t9a-u-adt-a () (u-with-adt (TagA9 13)) 13)\n", "(law law-t9a-u-adt-b () (u-with-adt (TagB9 \"ok\")) 2)\n", "(law law-t9a-pid-opt-nil () (pid-opt nil) 0)\n", "(law law-t9a-pid-ornil () (pid-or-nil nil) 7)\n", "(law law-t9a-let-bind () (u-let-bind \"hello\") \"b:hello\")\n", "(law law-t9a-lam-int () (u-lam-apply 4) 9)\n", "(law law-t9a-lam-str () (u-lam-apply \"ok\") 8)\n", "(law law-t9a-mod () (u-mod-call 20) 21)\n", "(law law-t9a-pidp-refl (x) (pidp x) (pidp x))\n", "(law law-t9a-pidp-same () (if (pidp 5) 7 7) 7)\n", "(law law-t9a-dedup-opt () (u-dedup-opt nil) nil)\n", "(law law-t9a-dedup-opt-i () (u-dedup-opt 9) 9)\n")
 }
 
 /// Extraction-time rejections for Wave-T9A: invalid `(pid M)` / `(or ...)` arity or `!unique`, contracts, and fail-closed `&rest`.
@@ -30046,14 +32862,14 @@ pub fn xal_st_prep_t9a_types(lean_bin: Val, tmp_dir: Val, use_pre: Val) -> Val {
             vec![sym("done"), None, concat("T9A positive suite failed to extract: ", lean_code)]
         } else {
             let p = concat(tmp_dir, "/t9a_parity.lean");
-            let has_model = if al_truthy(xal_str_contains_p(lean_code, "aIsUnion")) {
-                if al_truthy(xal_str_contains_p(lean_code, "aGuardUnion")) {
-                    if al_truthy(xal_str_contains_p(lean_code, "aIsPid")) {
-                        if al_truthy(xal_str_contains_p(lean_code, "if aIsPid ")) {
-                            if al_truthy(xal_str_contains_p(lean_code, "theorem list_or_ref1_spec")) {
-                                if al_truthy(xal_str_contains_p(lean_code, "theorem list_or_ref2_spec")) {
-                                    if al_truthy(xal_str_contains_p(lean_code, "theorem list_or_ref3_spec")) {
-                                        if al_truthy(xal_str_contains_p(lean_code, "theorem u_dedup_same_spec")) {
+            let has_model = if al_truthy(&(xal_str_contains_p(lean_code, "aIsUnion"))) {
+                if al_truthy(&(xal_str_contains_p(lean_code, "aGuardUnion"))) {
+                    if al_truthy(&(xal_str_contains_p(lean_code, "aIsPid"))) {
+                        if al_truthy(&(xal_str_contains_p(lean_code, "if aIsPid "))) {
+                            if al_truthy(&(xal_str_contains_p(lean_code, "theorem list_or_ref1_spec"))) {
+                                if al_truthy(&(xal_str_contains_p(lean_code, "theorem list_or_ref2_spec"))) {
+                                    if al_truthy(&(xal_str_contains_p(lean_code, "theorem list_or_ref3_spec"))) {
+                                        if al_truthy(&(xal_str_contains_p(lean_code, "theorem u_dedup_same_spec"))) {
                                             xal_str_contains_p(lean_code, "theorem u_dedup_syn_spec")
                                         } else {
                                             None
@@ -30080,24 +32896,24 @@ pub fn xal_st_prep_t9a_types(lean_bin: Val, tmp_dir: Val, use_pre: Val) -> Val {
                 None
             };
             let no_eff_rest = (
-                (!(al_truthy(xal_str_contains_p(lean_code, "def eff_rest_typed")))) &&
+                (!(al_truthy(&(xal_str_contains_p(lean_code, "def eff_rest_typed"))))) &&
                 (
-                    (!(al_truthy(xal_str_contains_p(lean_code, "def eff_rest_union")))) &&
+                    (!(al_truthy(&(xal_str_contains_p(lean_code, "def eff_rest_union"))))) &&
                     (
-                        (!(al_truthy(xal_str_contains_p(lean_code, "def eff_rest_bare_list")))) &&
+                        (!(al_truthy(&(xal_str_contains_p(lean_code, "def eff_rest_bare_list"))))) &&
                         (
-                            (!(al_truthy(xal_str_contains_p(lean_code, "def eff_rest_alias")))) &&
+                            (!(al_truthy(&(xal_str_contains_p(lean_code, "def eff_rest_alias"))))) &&
                             (
-                                (!(al_truthy(xal_str_contains_p(lean_code, "def eff_rest_untyped")))) &&
-                                (!(al_truthy(xal_str_contains_p(lean_code, "def t9amod_m_log_rest"))))
+                                (!(al_truthy(&(xal_str_contains_p(lean_code, "def eff_rest_untyped"))))) &&
+                                (!(al_truthy(&(xal_str_contains_p(lean_code, "def t9amod_m_log_rest")))))
                             )
                         )
                     )
                 )
             );
-            let no_sorry_src = (!(al_truthy(xal_str_contains_p(lean_code, "sorry"))));
+            let no_sorry_src = (!(al_truthy(&(xal_str_contains_p(lean_code, "sorry")))));
             let prelude = xal_emit_prelude_body();
-            let no_escapes = (!(al_truthy(xal_st_any_contains_p(prelude, vec!["\nopaque ", "\naxiom ", "sorry"]))));
+            let no_escapes = (!(al_truthy(&(xal_st_any_contains_p(prelude, vec!["\nopaque ", "\naxiom ", "sorry"])))));
             let nr = {
                 write_file(p, concat(lean_code, xal_st_t9a_model_obligations()));
                 xal_st_prep_neg_batches(xal_st_t9a_kernel_negs(), tmp_dir, "T9ANeg", 0, None, None)
@@ -30109,7 +32925,7 @@ pub fn xal_st_prep_t9a_types(lean_bin: Val, tmp_dir: Val, use_pre: Val) -> Val {
                     p,
                     dcnt,
                     rej_cnt,
-                    (if al_truthy(no_sorry_src) { no_escapes } else { None }),
+                    (if al_truthy(&(no_sorry_src)) { no_escapes } else { None }),
                     has_model,
                     no_eff_rest,
                     tail(nr)
@@ -30144,11 +32960,11 @@ pub fn xal_st_finish_t9a_types(lean_bin: Val, tmp_dir: Val, prep: Val, res_map: 
         let no_warn = xal_st_no_warn_p(out, err);
         let kern_ok = xal_st_ta_negs_refuted_p(lean_bin, tmp_dir, res_map, nkeys, use_pre);
         let pass = if (rc == 0) {
-            if al_truthy(no_sorry_src) {
-                if al_truthy(no_sorry_ax) {
-                    if al_truthy(no_warn) {
-                        if al_truthy(has_model) {
-                            (if al_truthy(no_eff_rest) { kern_ok } else { None })
+            if al_truthy(&(no_sorry_src)) {
+                if al_truthy(&(no_sorry_ax)) {
+                    if al_truthy(&(no_warn)) {
+                        if al_truthy(&(has_model)) {
+                            (if al_truthy(&(no_eff_rest)) { kern_ok } else { None })
                         } else {
                             None
                         }
@@ -30164,10 +32980,10 @@ pub fn xal_st_finish_t9a_types(lean_bin: Val, tmp_dir: Val, prep: Val, res_map: 
         } else {
             None
         };
-        xal_st_report("t9a-types-parity-lean4", pass, if al_truthy(pass) {
+        xal_st_report("t9a-types-parity-lean4", pass, if al_truthy(&(pass)) {
             concat("exit=0 sorry=0 warnings=0 defuns=", dcnt.to_string(), " rejected=", rej_cnt.to_string(), " kernel_refuted=", xal_proper_list_len(xal_st_t9a_kernel_negs()).to_string())
         } else {
-            concat("rc=", rc.to_string(), " warn_ok=", (if al_truthy(no_warn) { "t" } else { "nil" }), " has_model=", (if al_truthy(has_model) { "t" } else { "nil" }), " no_eff_rest=", (if al_truthy(no_eff_rest) { "t" } else { "nil" }), " kernel_refuted=", (if al_truthy(kern_ok) { "t" } else { "nil" }), " err=", err, " out=", out)
+            concat("rc=", rc.to_string(), " warn_ok=", (if al_truthy(&(no_warn)) { "t" } else { "nil" }), " has_model=", (if al_truthy(&(has_model)) { "t" } else { "nil" }), " no_eff_rest=", (if al_truthy(&(no_eff_rest)) { "t" } else { "nil" }), " kernel_refuted=", (if al_truthy(&(kern_ok)) { "t" } else { "nil" }), " err=", err, " out=", out)
         })
     }
 }
@@ -30332,7 +33148,11 @@ fn xal_st_t9b_kernel_negs() -> Val {
 fn xal_st_prep_t9b_types(lean_bin: Val, tmp_dir: Val, use_pre: Val) -> Val {
     let negs = xal_st_t9b_extract_negs();
     let f64_negs = vec!["(def bad-vf1 ((v (i64-vec 4.0))) -> i64 0)", "(def bad-vf2 ((v (vec i64 3.5))) -> i64 0)"];
-    let all_rej = (if al_truthy(xal_st_all_rejected_p(negs)) { xal_st_all_parse_fail_p(f64_negs) } else { None });
+    let all_rej = if al_truthy(&(xal_st_all_rejected_p(negs))) {
+        xal_st_all_parse_fail_p(f64_negs)
+    } else {
+        None
+    };
     let rej_cnt = al_wrap((xal_proper_list_len(negs) + xal_proper_list_len(f64_negs)));
     let pres = xal_parse_lisp(xal_st_t9b_pos_src());
     if all_rej.is_none() {
@@ -30347,23 +33167,23 @@ fn xal_st_prep_t9b_types(lean_bin: Val, tmp_dir: Val, use_pre: Val) -> Val {
             vec![sym("done"), None, concat("T9B positive suite failed to extract: ", lean_code)]
         } else {
             let p = concat(tmp_dir, "/t9b_parity.lean");
-            let has_model = if al_truthy(xal_str_contains_p(lean_code, "aIsVecLen 3")) {
-                if al_truthy(xal_str_contains_p(lean_code, "aIsI64VecLen 4")) {
-                    if al_truthy(xal_str_contains_p(lean_code, "aIsI32VecLen 4")) {
-                        if al_truthy(xal_str_contains_p(lean_code, "aIsU8VecLen 4")) {
-                            if al_truthy(xal_str_contains_p(lean_code, "aIsF32VecLen 4")) {
-                                if al_truthy(xal_str_contains_p(lean_code, "aIsF64VecLen 4")) {
-                                    if al_truthy(xal_str_contains_p(lean_code, ".length = 4")) {
-                                        if al_truthy(xal_str_contains_p(lean_code, "def get3_bare_typed")) {
-                                            if al_truthy(xal_str_contains_p(lean_code, "theorem get3_spec_spec")) {
-                                                if al_truthy(xal_str_contains_p(lean_code, "theorem len4_i64_spec")) {
-                                                    if al_truthy(xal_str_contains_p(lean_code, "theorem set_get3_i64_spec")) {
-                                                        if al_truthy(xal_str_contains_p(lean_code, "theorem compose_get3_spec")) {
-                                                            if al_truthy(xal_str_contains_p(lean_code, "theorem compose_mk4_spec")) {
-                                                                if al_truthy(xal_str_contains_p(lean_code, "theorem i32_add4_spec")) {
-                                                                    if al_truthy(xal_str_contains_p(lean_code, "theorem u8_last4_spec")) {
-                                                                        if al_truthy(xal_str_contains_p(lean_code, "theorem f32_add4_spec")) {
-                                                                            if al_truthy(xal_str_contains_p(lean_code, "theorem f64_len4_spec")) {
+            let has_model = if al_truthy(&(xal_str_contains_p(lean_code, "aIsVecLen 3"))) {
+                if al_truthy(&(xal_str_contains_p(lean_code, "aIsI64VecLen 4"))) {
+                    if al_truthy(&(xal_str_contains_p(lean_code, "aIsI32VecLen 4"))) {
+                        if al_truthy(&(xal_str_contains_p(lean_code, "aIsU8VecLen 4"))) {
+                            if al_truthy(&(xal_str_contains_p(lean_code, "aIsF32VecLen 4"))) {
+                                if al_truthy(&(xal_str_contains_p(lean_code, "aIsF64VecLen 4"))) {
+                                    if al_truthy(&(xal_str_contains_p(lean_code, ".length = 4"))) {
+                                        if al_truthy(&(xal_str_contains_p(lean_code, "def get3_bare_typed"))) {
+                                            if al_truthy(&(xal_str_contains_p(lean_code, "theorem get3_spec_spec"))) {
+                                                if al_truthy(&(xal_str_contains_p(lean_code, "theorem len4_i64_spec"))) {
+                                                    if al_truthy(&(xal_str_contains_p(lean_code, "theorem set_get3_i64_spec"))) {
+                                                        if al_truthy(&(xal_str_contains_p(lean_code, "theorem compose_get3_spec"))) {
+                                                            if al_truthy(&(xal_str_contains_p(lean_code, "theorem compose_mk4_spec"))) {
+                                                                if al_truthy(&(xal_str_contains_p(lean_code, "theorem i32_add4_spec"))) {
+                                                                    if al_truthy(&(xal_str_contains_p(lean_code, "theorem u8_last4_spec"))) {
+                                                                        if al_truthy(&(xal_str_contains_p(lean_code, "theorem f32_add4_spec"))) {
+                                                                            if al_truthy(&(xal_str_contains_p(lean_code, "theorem f64_len4_spec"))) {
                                                                                 xal_str_contains_p(lean_code, "theorem use_mod_v4_spec")
                                                                             } else {
                                                                                 None
@@ -30417,16 +33237,16 @@ fn xal_st_prep_t9b_types(lean_bin: Val, tmp_dir: Val, use_pre: Val) -> Val {
                 None
             };
             let no_eff_io = (
-                (!(al_truthy(xal_str_contains_p(lean_code, "def run_io_router")))) &&
+                (!(al_truthy(&(xal_str_contains_p(lean_code, "def run_io_router"))))) &&
                 (
-                    (!(al_truthy(xal_str_contains_p(lean_code, "def run_io_pipe")))) &&
+                    (!(al_truthy(&(xal_str_contains_p(lean_code, "def run_io_pipe"))))) &&
                     (
-                        (!(al_truthy(xal_str_contains_p(lean_code, "def run_io_alias")))) &&
-                        (!(al_truthy(xal_str_contains_p(lean_code, "def t9bmod_m_run_io"))))
+                        (!(al_truthy(&(xal_str_contains_p(lean_code, "def run_io_alias"))))) &&
+                        (!(al_truthy(&(xal_str_contains_p(lean_code, "def t9bmod_m_run_io")))))
                     )
                 )
             );
-            let no_sorry_src = (!(al_truthy(xal_str_contains_p(lean_code, "sorry"))));
+            let no_sorry_src = (!(al_truthy(&(xal_str_contains_p(lean_code, "sorry")))));
             let nr = {
                 write_file(p, lean_code);
                 xal_st_prep_neg_batches(xal_st_t9b_kernel_negs(), tmp_dir, "T9BNeg", 0, None, None)
@@ -30466,10 +33286,14 @@ fn xal_st_finish_t9b_types(lean_bin: Val, tmp_dir: Val, prep: Val, res_map: Val,
         let no_warn = xal_st_no_warn_p(out, err);
         let kern_ok = xal_st_ta_negs_refuted_p(lean_bin, tmp_dir, res_map, nkeys, use_pre);
         let pass = if (rc == 0) {
-            if al_truthy(no_sorry_src) {
-                if al_truthy(no_sorry_ax) {
-                    if al_truthy(no_warn) {
-                        (if al_truthy(has_model) { (if al_truthy(no_eff_io) { kern_ok } else { None }) } else { None })
+            if al_truthy(&(no_sorry_src)) {
+                if al_truthy(&(no_sorry_ax)) {
+                    if al_truthy(&(no_warn)) {
+                        if al_truthy(&(has_model)) {
+                            (if al_truthy(&(no_eff_io)) { kern_ok } else { None })
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     }
@@ -30482,10 +33306,10 @@ fn xal_st_finish_t9b_types(lean_bin: Val, tmp_dir: Val, prep: Val, res_map: Val,
         } else {
             None
         };
-        xal_st_report("t9b-types-parity-lean4", pass, if al_truthy(pass) {
+        xal_st_report("t9b-types-parity-lean4", pass, if al_truthy(&(pass)) {
             concat("exit=0 sorry=0 warnings=0 defuns=", dcnt.to_string(), " rejected=", rej_cnt.to_string(), " kernel_refuted=", xal_proper_list_len(xal_st_t9b_kernel_negs()).to_string())
         } else {
-            concat("rc=", rc.to_string(), " warn_ok=", (if al_truthy(no_warn) { "t" } else { "nil" }), " has_model=", (if al_truthy(has_model) { "t" } else { "nil" }), " no_eff_io=", (if al_truthy(no_eff_io) { "t" } else { "nil" }), " kernel_refuted=", (if al_truthy(kern_ok) { "t" } else { "nil" }), " err=", err, " out=", out)
+            concat("rc=", rc.to_string(), " warn_ok=", (if al_truthy(&(no_warn)) { "t" } else { "nil" }), " has_model=", (if al_truthy(&(has_model)) { "t" } else { "nil" }), " no_eff_io=", (if al_truthy(&(no_eff_io)) { "t" } else { "nil" }), " kernel_refuted=", (if al_truthy(&(kern_ok)) { "t" } else { "nil" }), " err=", err, " out=", out)
         })
     }
 }
@@ -30540,7 +33364,7 @@ fn xal_st_t9c_extract_negs() -> Val {
         "(trait (Ord a) (cmp ((x a) (y a)) -> i64)) (impl (Ord i64) (def cmp ((x i64) (y str)) -> i64 0))",
         "(trait (Ord a) (cmp ((x a) (y a)) -> i64)) (impl (Ord i64) (def cmp ((x i64) (y i64)) -> str \"\"))",
         "(trait (Ord a) (cmp ((x a) (y a)) -> i64)) (impl (Ord f64) (def cmp ((x f64) (y f64)) -> i64 0))",
-        "(trait (Ord a) (cmp ((x a) (y a)) -> i64)) (impl (Ord (vec i64)) (def cmp ((x (vec i64)) (y (vec i64))) -> i64 0))",
+        "(trait (Ord a) (cmp ((x a) (y a)) -> i64)) (impl (Ord (map i64 i64)) (def cmp ((x (map i64 i64)) (y (map i64 i64))) -> i64 0))",
         "(struct Pt (tag str) (v f64)) (trait (Ord a) (cmp ((x a) (y a)) -> i64)) (impl (Ord Pt) (def cmp ((x Pt) (y Pt)) -> i64 0))",
         "(trait (Ord a) (cmp ((x a) (y a)) -> i64)) (impl (Ord Nope) (def cmp ((x Nope) (y Nope)) -> i64 0))",
         "(struct Box (tag str) (v (list i64))) (trait (Ord a) (cmp ((x a) (y a)) -> i64)) (impl (Ord Box) (def cmp ((x Box) (y Box)) -> i64 0))",
@@ -30621,9 +33445,13 @@ fn xal_st_t9c_extract_negs() -> Val {
         "(def __xat_sneaky () -> i64 0)",
         "(def f () -> i64 (__xat_impl_ord_i64_cmp 1 2))",
         "(def f__xat_i64 () -> i64 0)",
-        "(module M (trait (Ord a) (cmp ((x a)) -> i64)))",
-        "(trait (Ord a) (cmp ((x a)) -> i64)) (module M (impl (Ord i64) (def cmp ((x i64)) -> i64 0)))",
-        "(trait (Ord a) (cmp ((x a)) -> i64)) (impl (Ord i64) (def cmp ((x i64)) -> i64 0)) (module M (def (g (a Ord)) ((x a)) -> i64 (cmp x)))",
+        "(module M (trait (Ord a) (cmp ((x a)) -> i64)) (impl (Ord i64) (def cmp ((x i64)) -> i64 0))) (import M) (def f ((x i64)) -> i64 (cmp x))",
+        "(module M (export cmp) (trait (Ord a) (cmp ((x a)) -> i64)) (impl (Ord i64) (def cmp ((x i64)) -> i64 0))) (import M :only (cmp)) (impl (Ord i64) (def cmp ((x i64)) -> i64 1))",
+        "(module M (export Ord cmp) (trait (Ord a) (cmp ((x a)) -> i64)) (impl (Ord i64) (def cmp ((x i64)) -> i64 0))) (import M) (impl (Ord i64) (def cmp ((x i64)) -> i64 1))",
+        "(module M (export Ord cmp) (trait (Ord a) (cmp ((x a)) -> i64))) (import M :only (cmp)) (impl (Ord i64) (def cmp ((x i64)) -> i64 0))",
+        "(module M (trait (Ord a) (cmp ((x a)) -> i64)) (def cmp ((x i64)) -> i64 0))",
+        "(module M (trait (Ord/x a) (cmp ((x a)) -> i64)))",
+        "(module M (trait (Ord a) (cmp/q ((x a)) -> i64)))",
         "(trait (Ord a) (cmp ((x a) (y a)) -> i64)) (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0)) (def bad ((cmp i64) (x i64)) -> i64 (ensures (= result 0)) (cmp x x))",
         "(trait (Ord a) (cmp ((x a) (y a)) -> i64)) (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0)) (def bad ((x i64)) -> i64 (ensures (= result 0)) (let ((cmp 42)) (cmp x x)))",
         "(trait (Ord a) (cmp ((x a) (y a)) -> i64)) (trait (Sh b) (shw ((x b)) -> i64)) (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0)) (impl (Sh i64) (def shw ((x i64)) -> i64 1)) (def (f (a Ord)) ((x a)) -> i64 (cmp x x)) (def (g (b Sh)) ((v b)) -> i64 (ensures (= result 0)) (f v))",
@@ -30690,7 +33518,7 @@ fn xal_st_all_extracted_p(srcs: Vec<String>) -> bool {
     } else {
         xal_let_ok_nil(p(xal_parse_lisp(head(srcs)))(), {
             let (ok, _msg, _dc, _lc) = xal_translate_program(p, "ExtractTest");
-            if al_truthy(ok) {
+            if al_truthy(&(ok)) {
                 xal_st_all_extracted_p(tail(srcs))
             } else {
                 None
@@ -30762,33 +33590,33 @@ fn xal_st_prep_t9c_traits(lean_bin: Val, tmp_dir: Val, use_pre: Val) -> Val {
         } else {
             let p = concat(tmp_dir, "/t9c_parity.lean");
             let thms = xal_st_count_occ(lean_code, "\ntheorem ", 0, 0);
-            let has_model = if al_truthy(xal_str_contains_p(lean_code, "def __xat_impl_ord9_i64_cmp9")) {
-                if al_truthy(xal_str_contains_p(lean_code, "def __xat_impl_ord9_bool_cmp9")) {
-                    if al_truthy(xal_str_contains_p(lean_code, "def __xat_impl_ord9_str_cmp9")) {
-                        if al_truthy(xal_str_contains_p(lean_code, "def __xat_impl_width9_str_width9")) {
-                            if al_truthy(xal_str_contains_p(lean_code, "theorem __xat_impl_ord9_i64_cmp9_spec")) {
-                                if al_truthy(xal_str_contains_p(lean_code, "theorem __xat_impl_width9_i64_width9_spec")) {
-                                    if al_truthy(xal_str_contains_p(lean_code, "def pick9__xat_i64_i64")) {
-                                        if al_truthy(xal_str_contains_p(lean_code, "def pick9__xat_str_str")) {
-                                            if al_truthy(xal_str_contains_p(lean_code, "theorem pick9__xat_bool_str_spec")) {
-                                                if al_truthy(xal_str_contains_p(lean_code, "def width_of9__xat_bool")) {
-                                                    if al_truthy(xal_str_contains_p(lean_code, "def eff_pick9__xat_i64")) {
-                                                        if al_truthy(xal_str_contains_p(lean_code, "theorem use_cmp9_i64_spec")) {
-                                                            if al_truthy(xal_str_contains_p(lean_code, "theorem use_pick9_spec")) {
-                                                                if al_truthy(xal_str_contains_p(lean_code, "theorem use_let9_spec")) {
-                                                                    if al_truthy(xal_str_contains_p(lean_code, "theorem use_cond9_spec")) {
-                                                                        if al_truthy(xal_str_contains_p(lean_code, "theorem use_thread9_spec")) {
-                                                                            if al_truthy(xal_str_contains_p(lean_code, "def mx9__xat_i64")) {
-                                                                                if al_truthy(xal_str_contains_p(lean_code, "theorem mx9__xat_i64_spec")) {
-                                                                                    if al_truthy(xal_str_contains_p(lean_code, "theorem __xat_impl_eqv9_i64_same9_spec")) {
-                                                                                        if al_truthy(xal_str_contains_p(lean_code, "theorem plain_mx9_spec")) {
-                                                                                            if al_truthy(xal_str_contains_p(lean_code, "def __xat_impl_ord9_score9_cmp9")) {
-                                                                                                if al_truthy(xal_str_contains_p(lean_code, "theorem __xat_impl_ord9_score9_cmp9_spec")) {
-                                                                                                    if al_truthy(xal_str_contains_p(lean_code, "def __xat_impl_ord9_lvl9_cmp9")) {
-                                                                                                        if al_truthy(xal_str_contains_p(lean_code, "theorem use_field_recv9_spec")) {
-                                                                                                            if al_truthy(xal_str_contains_p(lean_code, "theorem use_ctor_recv9_spec")) {
-                                                                                                                if al_truthy(xal_str_contains_p(lean_code, "def bigger9__xat_score9")) {
-                                                                                                                    if al_truthy(xal_str_contains_p(lean_code, "def head_cmp9__xat_score9")) {
+            let has_model = if al_truthy(&(xal_str_contains_p(lean_code, "def __xat_impl_ord9_i64_cmp9"))) {
+                if al_truthy(&(xal_str_contains_p(lean_code, "def __xat_impl_ord9_bool_cmp9"))) {
+                    if al_truthy(&(xal_str_contains_p(lean_code, "def __xat_impl_ord9_str_cmp9"))) {
+                        if al_truthy(&(xal_str_contains_p(lean_code, "def __xat_impl_width9_str_width9"))) {
+                            if al_truthy(&(xal_str_contains_p(lean_code, "theorem __xat_impl_ord9_i64_cmp9_spec"))) {
+                                if al_truthy(&(xal_str_contains_p(lean_code, "theorem __xat_impl_width9_i64_width9_spec"))) {
+                                    if al_truthy(&(xal_str_contains_p(lean_code, "def pick9__xat_i64_i64"))) {
+                                        if al_truthy(&(xal_str_contains_p(lean_code, "def pick9__xat_str_str"))) {
+                                            if al_truthy(&(xal_str_contains_p(lean_code, "theorem pick9__xat_bool_str_spec"))) {
+                                                if al_truthy(&(xal_str_contains_p(lean_code, "def width_of9__xat_bool"))) {
+                                                    if al_truthy(&(xal_str_contains_p(lean_code, "def eff_pick9__xat_i64"))) {
+                                                        if al_truthy(&(xal_str_contains_p(lean_code, "theorem use_cmp9_i64_spec"))) {
+                                                            if al_truthy(&(xal_str_contains_p(lean_code, "theorem use_pick9_spec"))) {
+                                                                if al_truthy(&(xal_str_contains_p(lean_code, "theorem use_let9_spec"))) {
+                                                                    if al_truthy(&(xal_str_contains_p(lean_code, "theorem use_cond9_spec"))) {
+                                                                        if al_truthy(&(xal_str_contains_p(lean_code, "theorem use_thread9_spec"))) {
+                                                                            if al_truthy(&(xal_str_contains_p(lean_code, "def mx9__xat_i64"))) {
+                                                                                if al_truthy(&(xal_str_contains_p(lean_code, "theorem mx9__xat_i64_spec"))) {
+                                                                                    if al_truthy(&(xal_str_contains_p(lean_code, "theorem __xat_impl_eqv9_i64_same9_spec"))) {
+                                                                                        if al_truthy(&(xal_str_contains_p(lean_code, "theorem plain_mx9_spec"))) {
+                                                                                            if al_truthy(&(xal_str_contains_p(lean_code, "def __xat_impl_ord9_score9_cmp9"))) {
+                                                                                                if al_truthy(&(xal_str_contains_p(lean_code, "theorem __xat_impl_ord9_score9_cmp9_spec"))) {
+                                                                                                    if al_truthy(&(xal_str_contains_p(lean_code, "def __xat_impl_ord9_lvl9_cmp9"))) {
+                                                                                                        if al_truthy(&(xal_str_contains_p(lean_code, "theorem use_field_recv9_spec"))) {
+                                                                                                            if al_truthy(&(xal_str_contains_p(lean_code, "theorem use_ctor_recv9_spec"))) {
+                                                                                                                if al_truthy(&(xal_str_contains_p(lean_code, "def bigger9__xat_score9"))) {
+                                                                                                                    if al_truthy(&(xal_str_contains_p(lean_code, "def head_cmp9__xat_score9"))) {
                                                                                                                         xal_str_contains_p(lean_code, "AVal.sym \"cmp9\"")
                                                                                                                     } else {
                                                                                                                         None
@@ -30872,22 +33700,22 @@ fn xal_st_prep_t9c_traits(lean_bin: Val, tmp_dir: Val, use_pre: Val) -> Val {
                 None
             };
             let no_poly = (
-                (!(al_truthy(xal_str_contains_p(lean_code, "def cmp9 ")))) &&
+                (!(al_truthy(&(xal_str_contains_p(lean_code, "def cmp9 "))))) &&
                 (
-                    (!(al_truthy(xal_str_contains_p(lean_code, "def width9 ")))) &&
+                    (!(al_truthy(&(xal_str_contains_p(lean_code, "def width9 "))))) &&
                     (
-                        (!(al_truthy(xal_str_contains_p(lean_code, "def pick9 ")))) &&
+                        (!(al_truthy(&(xal_str_contains_p(lean_code, "def pick9 "))))) &&
                         (
-                            (!(al_truthy(xal_str_contains_p(lean_code, "def same9 ")))) &&
+                            (!(al_truthy(&(xal_str_contains_p(lean_code, "def same9 "))))) &&
                             (
-                                (!(al_truthy(xal_str_contains_p(lean_code, "def mx9 ")))) &&
-                                (!(al_truthy(xal_str_contains_p(lean_code, "def width_of9 "))))
+                                (!(al_truthy(&(xal_str_contains_p(lean_code, "def mx9 "))))) &&
+                                (!(al_truthy(&(xal_str_contains_p(lean_code, "def width_of9 ")))))
                             )
                         )
                     )
                 )
             );
-            let no_sorry_src = (!(al_truthy(xal_str_contains_p(lean_code, "sorry"))));
+            let no_sorry_src = (!(al_truthy(&(xal_str_contains_p(lean_code, "sorry")))));
             let nr = {
                 write_file(p, lean_code);
                 xal_st_prep_neg_batches(xal_st_t9c_kernel_negs(), tmp_dir, "T9CNeg", 0, None, None)
@@ -30929,10 +33757,14 @@ fn xal_st_finish_t9c_traits(lean_bin: Val, tmp_dir: Val, prep: Val, res_map: Val
         let no_warn = xal_st_no_warn_p(out, err);
         let kern_ok = xal_st_ta_negs_refuted_p(lean_bin, tmp_dir, res_map, nkeys, use_pre);
         let pass = if (rc == 0) {
-            if al_truthy(no_sorry_src) {
-                if al_truthy(no_sorry_ax) {
-                    if al_truthy(no_warn) {
-                        (if al_truthy(has_model) { (if al_truthy(no_poly) { kern_ok } else { None }) } else { None })
+            if al_truthy(&(no_sorry_src)) {
+                if al_truthy(&(no_sorry_ax)) {
+                    if al_truthy(&(no_warn)) {
+                        if al_truthy(&(has_model)) {
+                            (if al_truthy(&(no_poly)) { kern_ok } else { None })
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     }
@@ -30945,10 +33777,10 @@ fn xal_st_finish_t9c_traits(lean_bin: Val, tmp_dir: Val, prep: Val, res_map: Val
         } else {
             None
         };
-        xal_st_report("t9c-traits-parity-lean4", pass, if al_truthy(pass) {
+        xal_st_report("t9c-traits-parity-lean4", pass, if al_truthy(&(pass)) {
             concat("exit=0 sorry=0 warnings=0 theorems=", thms.to_string(), " defuns=", dcnt.to_string(), " rejected=", rej_cnt.to_string(), " kernel_refuted=", xal_proper_list_len(xal_st_t9c_kernel_negs()).to_string())
         } else {
-            concat("rc=", rc.to_string(), " warn_ok=", (if al_truthy(no_warn) { "t" } else { "nil" }), " has_model=", (if al_truthy(has_model) { "t" } else { "nil" }), " no_poly=", (if al_truthy(no_poly) { "t" } else { "nil" }), " kernel_refuted=", (if al_truthy(kern_ok) { "t" } else { "nil" }), " err=", err, " out=", out)
+            concat("rc=", rc.to_string(), " warn_ok=", (if al_truthy(&(no_warn)) { "t" } else { "nil" }), " has_model=", (if al_truthy(&(has_model)) { "t" } else { "nil" }), " no_poly=", (if al_truthy(&(no_poly)) { "t" } else { "nil" }), " kernel_refuted=", (if al_truthy(&(kern_ok)) { "t" } else { "nil" }), " err=", err, " out=", out)
         })
     }
 }
@@ -31039,7 +33871,7 @@ fn xal_st_prep_scanner_live_bypasses(lean_bin: Val, tmp_dir: Val, use_pre: Val) 
         vec![sym("skip")]
     } else {
         let p = concat(tmp_dir, "/st_scanner_live_bypasses.lean");
-        let hdr = if al_truthy(use_pre) {
+        let hdr = if al_truthy(&(use_pre)) {
             "import AlienPrelude\nnamespace LiveBypassWitness\n"
         } else {
             "namespace LiveBypassWitness\n"
@@ -31070,10 +33902,368 @@ fn xal_st_finish_scanner_live_bypasses(lean_bin: Val, tmp_dir: Val, prep: Val, r
         let err = nth(2, ex);
         let no_warn = xal_st_no_warn_p(out, err);
         let pass = (if (rc == 0) { no_warn } else { None });
-        xal_st_report("prelude-scanner-live-bypasses", pass, if al_truthy(pass) {
+        xal_st_report("prelude-scanner-live-bypasses", pass, if al_truthy(&(pass)) {
             concat(cnt.to_string(), "/", cnt.to_string(), " live Lean 4.36.0 bypasses compile cleanly (rc=0, 0 warnings) and are rejected by scanner")
         } else {
-            concat("rc=", rc.to_string(), " warn_ok=", (if al_truthy(no_warn) { "t" } else { "nil" }), " err=", err, " out=", out)
+            concat("rc=", rc.to_string(), " warn_ok=", (if al_truthy(&(no_warn)) { "t" } else { "nil" }), " err=", err, " out=", out)
+        })
+    }
+}
+
+/// Positive Wave-T11 source for live Lean 4.36.0: exact `int` extracts to an unbounded Lean `Int` with no
+/// fix61 guard anywhere, `i64 <: int` widening keeps the fix61 bounds, `num` is carried without arithmetic,
+/// and module-scoped traits, supertraits and default methods monomorphize into concrete proved impls.
+// local
+fn xal_st_t11_pos_src() -> Val {
+    concat("(def i-add ((x int) (y int)) -> int (ensures (= result (+ x y))) (+ x y))\n", "(def i-big ((x int)) -> int (ensures (= result (* x 4611686018427387904))) (* x 4611686018427387904))\n", "(def i-cmp ((x int) (y int)) -> i64 (ensures (and (>= result -1) (<= result 1)))\n", "  (cond ((< x y) -1) ((> x y) 1) (t 0)))\n", "(def i-div ((x int) (y int)) -> int (requires (> y 0)) (/ x y))\n", "(def i-let ((x int)) -> int (ensures (= result (+ x 2))) (let (((y int) (+ x 1))) (+ y 1)))\n", "(def widen-i64 ((x i64)) -> int\n", "  (ensures (and (>= result -1152921504606846976) (<= result 1152921504606846975)))\n", "  x)\n", "(def widen-call ((x i64) (y i64)) -> int (ensures (= result (+ x y))) (i-add x y))\n", "(def widen-let ((x i64)) -> int (ensures (= result (+ x 1))) (let (((y int) x)) (+ y 1)))\n", "(def num-bind ((n num)) -> bool (numberp n))\n", "(def num-pass ((n num)) -> num n)\n", "(def num-from-i64 ((x i64)) -> num x)\n", "(def num-from-int ((x int)) -> num x)\n", "(struct IBox (tag str) (n int))\n", "(def ibox-get ((b IBox)) -> int (IBox-n b))\n", "(data INum (Small (v i64)) (Large (v int)))\n", "(def inum-rank ((v INum)) -> i64 (ensures (<= result 1)) (match v ((Small n) 0) ((Large n) 1)))\n", "(law law-t11-add () (i-add 2 3) 5)\n", "(law law-t11-big () (i-big 2) 9223372036854775808)\n", "(law law-t11-cmp () (i-cmp 1 2) -1)\n", "(law law-t11-let () (i-let 5) 7)\n", "(module m11\n", "  (export Ord11 Eq11 rank11)\n", "  (trait (Eq11 a)\n", "    (eq11 ((x a) (y a)) -> i64 (ensures (and (>= result 0) (<= result 1)))))\n", "  (trait (Ord11 a) :super (Eq11 a)\n", "    (cmp11 ((x a) (y a)) -> i64 (ensures (and (>= result -1) (<= result 1))))\n", "    (def ne11 ((x a) (y a)) -> i64 (ensures (and (>= result 0) (<= result 1))) (- 1 (eq11 x y))))\n", "  (impl (Eq11 i64) (def eq11 ((x i64) (y i64)) -> i64 (if (= x y) 1 0)))\n", "  (impl (Ord11 i64) (def cmp11 ((x i64) (y i64)) -> i64 (cond ((< x y) -1) ((> x y) 1) (t 0))))\n", "  (impl (Eq11 str) (def eq11 ((x str) (y str)) -> i64 (if (equal x y) 1 0)))\n", "  (impl (Ord11 str)\n", "    (def cmp11 ((x str) (y str)) -> i64 (if (equal x y) 0 1))\n", "    (def ne11 ((x str) (y str)) -> i64 (- 1 (eq11 x y))))\n", "  (def- priv11 ((x i64)) -> i64 (ensures (>= result 0)) (if (< x 0) 0 x))\n", "  (def rank11 ((x i64)) -> i64 (ensures (>= result 0)) (priv11 x)))\n", "(module n11\n", "  (export use-super11)\n", "  (import m11 :only (Ord11 cmp11 Eq11 eq11))\n", "  (def (use-super11 (a Ord11)) ((x a) (y a)) -> i64\n", "    (ensures (and (>= result 0) (<= result 1))) (eq11 x y)))\n", "(import m11 :as a11)\n", "(import n11)\n", "(def top-cmp ((x i64) (y i64)) -> i64 (ensures (<= result 1)) (a11/cmp11 x y))\n", "(def top-ne ((x str)) -> i64 (ensures (<= result 1)) (a11/ne11 x \"q\"))\n", "(def top-super ((x i64)) -> i64 (ensures (<= result 1)) (use-super11 x 7))\n", "(def top-rank ((x i64)) -> i64 (ensures (>= result 0)) (a11/rank11 x))\n", "(trait (Ord4 a) (cmp4 ((x a) (y a)) -> i64 (ensures (and (>= result -1) (<= result 1)))))\n", "(impl (Ord4 i64) (def cmp4 ((x i64) (y i64)) -> i64 (cond ((< x y) -1) ((> x y) 1) (t 0))))\n", "(impl (Ord4 str) (def cmp4 ((x str) (y str)) -> i64 (if (equal x y) 0 1)))\n", "(impl ((b Ord4)) (Ord4 (list b))\n", "  (def cmp4 ((x (list b)) (y (list b))) -> i64 (if (null x) 0 (if (null y) 1 0))))\n", "(def use-lst ((xs (list i64)) (ys (list i64))) -> i64\n", "  (ensures (and (>= result -1) (<= result 1))) (cmp4 xs ys))\n", "(def use-nested ((xs (list (list str))) (ys (list (list str)))) -> i64\n", "  (ensures (<= result 1)) (cmp4 xs ys))\n", "(law law-t11-plst () (use-lst nil nil) 0)\n", "(struct Bar11 (tag str) (v i64))\n", "(def unrelated11 ((bs (list Bar11))) -> i64 (if (null bs) 0 1))\n", "(law law-t11-modcmp () (top-cmp 1 2) -1)\n", "(law law-t11-modne () (top-ne \"q\") 0)\n", "(law law-t11-modsuper () (top-super 7) 1)\n", "(def fix-narrow ((x int)) -> int (if (fixnump x) (fx+ x 1) 0))\n", "(def fix-narrow-num ((n num)) -> int (if (fixnump n) (fx* n 2) 0))\n", "(def fix-test ((x int)) -> bool (fixnump x))\n", "(def fix-test-i64 ((x i64)) -> bool (fixnump x))\n", "(trait (Dbl a) (sq ((x a)) -> a))\n", "(impl (Dbl int) (def sq ((x int)) -> int (* x x)))\n", "(def big-sq () -> int (sq 1000000000000000000000000))\n", "(law law-t11-bigsq () (big-sq) 1000000000000000000000000000000000000000000000000)\n")
+}
+
+/// Wave-T11 extraction-time rejections: the catalogued categories followed by the adversarial-review
+/// counterexamples, joined in their original order so the extractor sees the exact same list of cases.
+// local
+fn xal_st_t11_extract_negs() -> Val {
+    append(xal_st_t11_extract_negs_cat(), xal_st_t11_extract_negs_red())
+}
+
+/// Catalogued Wave-T11 rejections: every `fx` op over an exact `int` (however the value is laundered), every
+/// arithmetic or comparison op over `num`, module trait visibility and coherence violations, supertrait and
+/// default-method errors, the parameterized impl forms this extractor does not model, and the `fixnump`
+/// narrowing shapes that stay fail-closed.
+// local
+fn xal_st_t11_extract_negs_cat() -> Val {
+    vec![
+        "(def f ((x int)) -> int (fx+ x 1))",
+        "(def f ((x int) (y int)) -> int (fx* x y))",
+        "(def f ((x int)) -> i64 (fxand x 7))",
+        "(def f ((x int)) -> i64 (fxshl x 2))",
+        "(def f ((x int) (y int)) -> bool (fx= x y))",
+        "(def f ((x int) (y int)) -> bool (fx< x y))",
+        "(def f ((x int)) -> int (fx- x 1))",
+        "(def f ((x int)) -> int (let ((y x)) (fx+ y 1)))",
+        "(def f ((x int)) -> int (let* ((y x) (z y)) (fx+ z 1)))",
+        "(def g ((x i64)) -> int x) (def f ((x i64)) -> int (fx+ (g x) 1))",
+        "(struct IB (tag str) (n int)) (def f ((b IB)) -> int (fx+ (IB-n b) 1))",
+        "(data IN (Big (v int))) (def f ((v IN)) -> i64 (match v ((Big n) (fx+ n 1))))",
+        "(def f ((x int)) -> int (let (((y int) 1)) (fxor y x)))",
+        "(lambda ((x int)) (fx+ x 1))",
+        "(def f ((n num)) -> num (+ n 1))",
+        "(def f ((n num)) -> num (* n 2))",
+        "(def f ((n num) (m num)) -> bool (< n m))",
+        "(def f ((n num) (m num)) -> bool (= n m))",
+        "(def f ((n num)) -> num (fx+ n 1))",
+        "(def g ((x i64)) -> num x) (def f ((x i64)) -> num (- (g x) 1))",
+        "(def f ((n num)) -> num (let ((m n)) (/ m 2)))",
+        "(module M11 (trait (Ord a) (cmp ((x a)) -> i64)) (impl (Ord i64) (def cmp ((x i64)) -> i64 0))) (import M11) (def f ((x i64)) -> i64 (cmp x))",
+        "(module M11 (export cmp) (trait (Ord a) (cmp ((x a)) -> i64)) (impl (Ord i64) (def cmp ((x i64)) -> i64 0))) (import M11 :only (cmp)) (impl (Ord i64) (def cmp ((x i64)) -> i64 1))",
+        "(module M11 (export Ord cmp) (trait (Ord a) (cmp ((x a)) -> i64)) (impl (Ord i64) (def cmp ((x i64)) -> i64 0))) (import M11) (impl (Ord i64) (def cmp ((x i64)) -> i64 1))",
+        "(module M11 (export Ord cmp) (trait (Ord a) (cmp ((x a)) -> i64))) (import M11 :only (cmp)) (impl (Ord i64) (def cmp ((x i64)) -> i64 0))",
+        "(module M11 (trait (Ord a) (cmp ((x a)) -> i64)) (def cmp ((x i64)) -> i64 0))",
+        "(module M11 (trait (Ord/x a) (cmp ((x a)) -> i64)))",
+        "(module M11 (trait (Ord a) (cmp/q ((x a)) -> i64)))",
+        "(module M11 (trait (Ord a) (cmp ((x a)) -> i64 !io)))",
+        "(module M11 (trait (Ord a) (cmp ((x a)) -> i64)) (impl (Ord f64) (def cmp ((x f64)) -> i64 0)))",
+        "(trait (Ord11 a) :super (Nope11 a) (cmp11 ((x a)) -> i64))",
+        "(trait (A11 a) :super (B11 a) (am ((x a)) -> i64)) (trait (B11 a) :super (A11 a) (bm ((x a)) -> i64))",
+        "(trait (T11 a) :super (T11 a) (m11 ((x a)) -> i64))",
+        "(trait (T11 a) :super () (m11 ((x a)) -> i64))",
+        "(trait (T11 a) :super (Eq11 a))",
+        "(trait (Eq11 a) (eq11 ((x a)) -> i64)) (trait (Ord11 a) :super (Eq11 a) (cmp11 ((x a)) -> i64)) (impl (Ord11 i64) (def cmp11 ((x i64)) -> i64 0))",
+        "(trait (Eq11 a) (eq11 ((x a)) -> i64)) (trait (Ord11 a) :super (Eq11 a) (cmp11 ((x a)) -> i64)) (impl (Eq11 i64) (def eq11 ((x i64)) -> i64 0)) (impl (Ord11 i64) (def cmp11 ((x i64)) -> i64 0)) (def (g (a Eq11)) ((x a)) -> i64 (cmp11 x))",
+        "(trait (T11 a) (def m11 ((x a)) -> i64 0) (def m11 ((x a)) -> i64 1))",
+        "(trait (T11 a) (def m11 ((x a)) -> i64))",
+        "(trait (T11 a) (def m11 ((x a)) -> i64 !io 0))",
+        "(trait (T11 a) (def (m11 b) ((x a)) -> i64 0))",
+        "(trait (T11 a) (def m11 ((x a)) -> i64 0)) (impl (T11 i64) (def m11 ((x i64)) -> str \"\"))",
+        "(struct Foo11 (tag str) (v i64)) (trait (T11 a) (m11 ((x a) (y a)) -> i64)) (impl ((b T11)) (T11 (list b)) (def m11 ((x (list b)) (y (list b))) -> i64 0)) (def f ((p (list Foo11)) (q (list Foo11))) -> i64 (m11 p q))",
+        "(trait (T11 a) (m11 ((x a) (y a)) -> i64)) (impl (T11 i64) (def m11 ((x i64) (y i64)) -> i64 0)) (impl (T11 (list i64)) (def m11 ((x (list i64)) (y (list i64))) -> i64 1)) (impl ((b T11)) (T11 (list b)) (def m11 ((x (list b)) (y (list b))) -> i64 0)) (def f ((p (list i64)) (q (list i64))) -> i64 (m11 p q))",
+        "(trait (T11 a) (m11 ((x a) (y a)) -> i64)) (impl (T11 i64) (def m11 ((x i64) (y i64)) -> i64 0)) (impl ((b T11)) (T11 (list b)) (def m11 ((x (list b)) (y (list b))) -> i64 0)) (impl ((b T11)) (T11 (list b)) (def m11 ((x (list b)) (y (list b))) -> i64 1)) (def f ((p (list i64)) (q (list i64))) -> i64 (m11 p q))",
+        "(trait (T11 a) (m11 ((x a) (y a)) -> i64)) (impl (T11 i64) (def m11 ((x i64) (y i64)) -> i64 0)) (impl ((b T11)) (T11 (list b)) (def m11 ((x (list b)) (y (list b))) -> i64 0)) (def f ((p (list (list (list (list (list (list (list (list (list (list (list (list (list (list (list (list (list i64))))))))))))))))))) -> i64 (m11 p p))",
+        "(trait (T11 a) (m11 ((x a)) -> i64)) (impl (T11 (map i64 i64)) (def m11 ((x (map i64 i64))) -> i64 0))",
+        "(trait (T11 a) (m11 ((x a)) -> i64)) (impl (T11 (list f64)) (def m11 ((x (list f64))) -> i64 0))",
+        "(trait (T11 a) (m11 ((x a) (y a)) -> i64)) (impl ((b T11)) (T11 (list b)) (def m11 ((x (list b)) (y (list b))) -> i64 0)) (def f ((p (list i64)) (q (list i64))) -> i64 (m11 p q))",
+        "(trait (T11 a) (m11 ((x a) (y a)) -> i64)) (impl ((b Nope11)) (T11 (list b)) (def m11 ((x (list b)) (y (list b))) -> i64 0))",
+        "(trait (T11 a) (m11 ((x a) (y a)) -> i64)) (impl ((b T11) (b T11)) (T11 (list b)) (def m11 ((x (list b)) (y (list b))) -> i64 0))",
+        "(struct (Box11 a) (tag str) (v a)) (trait (T11 a) (m11 ((x a) (y a)) -> i64)) (impl (T11 i64) (def m11 ((x i64) (y i64)) -> i64 0)) (impl ((b T11)) (T11 (Box11 b)) (def m11 ((x (Box11 b)) (y (Box11 b))) -> i64 0)) (def f ((p (Box11 i64)) (q (Box11 i64))) -> i64 (m11 p q))",
+        "(data (Opt11 a) (Non11) (Som11 (v a))) (trait (T11 a) (m11 ((x a) (y a)) -> i64)) (impl (T11 i64) (def m11 ((x i64) (y i64)) -> i64 0)) (impl ((b T11)) (T11 (Opt11 b)) (def m11 ((x (Opt11 b)) (y (Opt11 b))) -> i64 0)) (def f ((p (Opt11 i64)) (q (Opt11 i64))) -> i64 (m11 p q))",
+        "(def narrow-int ((x int)) -> i64 (ensures (= result x)) x)",
+        "(def fixneg1 ((x int)) -> int (if (fixnump x) 0 (fx+ x 1)))",
+        "(def fixneg2 ((x int)) -> int (if (not (fixnump x)) (fx+ x 1) 0))",
+        "(def fixneg3 ((x int) (b bool)) -> int (if b (fx+ x 1) 0))",
+        "(def fixneg4 ((x int) (fixnump bool)) -> int (if fixnump (fx+ x 1) 0))",
+        "(def fixneg5 ((x int) (y int)) -> int (if (fixnump x) (fx+ x y) 0))"
+    ]
+}
+
+/// Adversarial-review counterexamples (red team on this wave): every one of these reached the live Lean kernel
+/// before the fix, and each name is the reviewer's label for the shape it pins.
+// local
+fn xal_st_t11_extract_negs_red() -> Val {
+    vec![
+        "(def g ((x int)) -> int (* x x)) (def f ((x int)) -> i64 (ensures (= result 0)) (let ((y (if t (g x) 0))) (fx- y y)))",
+        "(def f ((x int)) -> i64 (ensures (= result x)) x)",
+        "(def f ((x int)) -> int (fx+ (+ x 0) 1))",
+        "(def g ((y i64)) -> int (fx- y y)) (def f ((x int)) -> int (ensures (= result 0)) (g x))",
+        "(struct IBox (tag str) (v i64)) (def f ((x int)) -> i64 (ensures (= result x)) (IBox-v (make-IBox \"a\" x)))",
+        "(data Wrap (Mk (v i64))) (def f ((x int)) -> i64 (ensures (= result x)) (match (Mk x) ((Mk y) y)))",
+        "(def f ((x int)) -> i64 (ensures (= result x)) (let (((y i64) x)) y))",
+        "(def f ((x int)) -> (f32-vec 1) (let ((y (+ x 0))) (f32-vec-make 1 y)))",
+        "(def f ((n num)) -> i64 (case n (1 10) (else 20)))",
+        "(def f ((n num)) -> i64 (match n (1 10) (_ 20)))",
+        "(def f ((n num)) -> bool (eq n 1))",
+        "(def f ((n num) (m num)) -> bool (equal n m))",
+        "(def f ((x int)) -> int (ensures (= (fx+ result 0) result)) x)",
+        "(def f ((x int)) -> int (+ x 1)) (law l ((x int)) (fx+ x 1) (f x))",
+        "(module M (export Ord) (trait (Ord a) (cmp ((x a)) -> i64))) (import M) (impl (Ord i64) (def M/cmp ((x i64)) -> i64 0))",
+        "(module M1 (export Ord cmp) (trait (Ord a) (cmp ((x a)) -> i64))) (module M2 (import M1 :as m) (impl (m/Ord i64) (def m/cmp ((x i64)) -> i64 7))) (import M1 :as q) (def f ((x i64)) -> i64 (ensures (= result 7)) (q/cmp x))",
+        "(trait (Eq a) (eq1 ((x a)) -> i64)) (trait (Ord a) :super (Eq i64) (cmp ((x a)) -> i64)) (impl (Eq i64) (def eq1 ((x i64)) -> i64 0)) (impl (Ord i64) (def cmp ((x i64)) -> i64 0))",
+        "(trait (Eq a) (eq1 ((x a)) -> i64)) (trait (Ord a) :super (Eq a) (cmp ((x a)) -> i64)) (impl (Eq i64) (def eq1 ((x i64)) -> i64 0)) (impl (Ord i64) (def cmp ((x i64)) -> i64 0)) (impl ((a Ord)) (Ord (list a)) (def cmp ((x (list a))) -> i64 0))",
+        "(trait (Tr a) (m ((x a)) -> i64)) (impl (Tr i64) (def m ((x i64)) -> i64 0)) (impl ((a Tr)) (Tr (list a)) (def m ((x (list a))) -> i64 1)) (impl ((a Tr)) (Tr (list (list a))) (def m ((x (list (list a)))) -> i64 2)) (def f ((xs (list i64))) -> i64 (m xs))",
+        "(trait (Tr a) (m ((x a)) -> i64)) (impl ((a Tr)) (Tr (list a)) (def m ((x (list a))) -> str !io (print x) \"oops\")) (def f ((x i64)) -> i64 x)",
+        "(trait (Tr a) (m ((x a)) -> i64)) (impl (Tr i64) (def m ((x i64)) -> i64 0)) (impl ((a Tr) (b Tr)) (Tr (list a)) (def m ((x (list a))) -> i64 0)) (def f ((xs (list i64))) -> i64 (m xs))",
+        "(trait (Eq a) (eq1 ((x a)) -> i64)) (trait (Show a) (sh ((x a)) -> i64)) (impl (Eq i64) (def eq1 ((x i64)) -> i64 0)) (impl ((a Eq)) (Eq (list a)) (def eq1 ((x (list a))) -> i64 0)) (impl ((a Eq)) (Show a) (def sh ((x a)) -> i64 (eq1 x))) (def f ((xs (list i64))) -> i64 (sh xs))",
+        "(trait (Tr a) (m ((x a)) -> i64)) (impl (Tr i64) (def m ((x i64)) -> i64 0)) (impl ((a Tr)) (Tr (list a)) (def m ((x (list a))) -> i64 0)) (type L1 (list i64)) (type L2 (list L1)) (type L3 (list L2)) (type L4 (list L3)) (type L5 (list L4)) (type L6 (list L5)) (type L7 (list L6)) (type L8 (list L7)) (type L9 (list L8)) (type L10 (list L9)) (type L11 (list L10)) (type L12 (list L11)) (type L13 (list L12)) (type L14 (list L13)) (type L15 (list L14)) (type L16 (list L15)) (type L17 (list L16)) (def f ((xs L17)) -> i64 (m xs))",
+        "(trait (Tr a) (m ((x a)) -> i64)) (impl (Tr (vec i64 2)) (def m ((x (vec i64 2))) -> i64 2)) (impl (Tr (vec i64 3)) (def m ((x (vec i64 3))) -> i64 3))",
+        "(struct b (tag str) (v i64)) (trait (Tr a) (def m ((x a) (b i64)) -> i64 (let ((a 0)) (+ a b)))) (impl (Tr b)) (law bogus-default () (m (make-b \"x\" 1) 42) 0)",
+        "(struct b (tag str) (v i64)) (trait (Tr a) (m ((x a) (b i64)) -> i64)) (impl (Tr b) (def m ((x b) (b i64)) -> i64 b)) (impl ((a Tr)) (Tr (list a)) (def m ((x (list a)) (b i64)) -> i64 (let ((a 0)) (+ a b)))) (def use-it ((xs (list b)) (k i64)) -> i64 (m xs k)) (law bogus-pimpl () (use-it nil 42) 0)",
+        "(def f ((x int)) -> int (let (((y i64) x)) (fx+ y 1)))",
+        "(def f ((x (? int))) -> int (if (null x) 0 (fx+ x 1)))",
+        "(def f ((x (or int str))) -> int (if (numberp x) (fx+ x 1) 0))",
+        "(def f ((xs (list int))) -> int (fx+ (car xs) 1))",
+        "(def f ((x int)) -> int ((lambda (y) (fx+ y 1)) x))",
+        "(def f ((x int)) -> int (match x (y (fx+ y 1))))",
+        "(def f ((x int)) -> int (bind (y) (values x) (fx+ y 1)))",
+        "(def f ((n (? num))) -> num (if (null n) 0 (+ n 1)))",
+        "(def f ((n (or num str))) -> num (if (numberp n) (+ n 1) 0))",
+        "(def f ((n num)) -> num ((lambda (m) (+ m 1)) n))",
+        "(def f ((n num)) -> num (+ (if (< 0 1) n 0) 1))",
+        "(module M (export Tr if) (trait (Tr a) (if ((x a)) -> i64)) (impl (Tr i64) (def if ((x i64)) -> i64 42))) (import M) (def f ((x i64)) -> i64 (if (= x 0) 1 2))",
+        "(trait (Tr a) (m ((x a)) -> i64)) (impl (Tr (vec i64 2)) (def m ((x (vec i64 2))) -> i64 2)) (def f ((v (vec i64 5))) -> i64 (m v)) (law l-vec-len () (f (vec 1 2 3 4 5)) 2)",
+        "(trait (Tr a) (m ((x a)) -> i64)) (impl (Tr i64) (def m ((x i64)) -> i64 0)) (impl (Tr str) (def m ((x str)) -> i64 0)) (impl ((a Tr)) (Tr (pair a i64)) (def m ((x (pair a i64))) -> i64 1)) (impl ((b Tr)) (Tr (pair i64 b)) (def m ((x (pair i64 b))) -> i64 2)) (def f1 ((p (pair str i64))) -> i64 (m p)) (def f2 ((p (pair i64 str))) -> i64 (m p))"
+    ]
+}
+
+/// Wave-T11 programs that MUST extract cleanly and then be REFUTED by the live Lean 4.36.0 kernel.  The first
+/// two are the heart of the wave: an exact `int` carries NO fix61 range, so neither bound is provable.
+// local
+fn xal_st_t11_kernel_negs() -> Val {
+    vec![
+        "(def f ((x int)) -> int (ensures (<= result 1152921504606846975)) x)",
+        "(def f ((x int)) -> int (ensures (>= result -1152921504606846976)) x)",
+        "(def f ((x int) (y int)) -> int (ensures (= result 5)) (+ x y))",
+        "(def f ((x int)) -> int (ensures (< result x)) (+ x 1))",
+        "(def f ((x int)) -> int (ensures (= result (* x 2))) (* x 3))",
+        "(def f ((x i64)) -> int (ensures (<= result 10)) x)",
+        "(def f ((x i64)) -> int (ensures (= result (+ x 1))) x)",
+        "(def g ((x int)) -> int (+ x 1)) (def f ((x int)) -> int (ensures (= result x)) (g x))",
+        "(def f ((x int)) -> int (ensures (= result (* x 4611686018427387904))) x)",
+        "(def f ((x int)) -> int x) (law bogus-t11-int () (f 9223372036854775808) 0)",
+        "(def f ((x int)) -> int (* x x)) (law bogus-t11-sq () (f 4611686018427387904) 0)",
+        "(module M11 (export cmp) (trait (Ord a) (cmp ((x a)) -> i64 (ensures (>= result 0)))) (impl (Ord i64) (def cmp ((x i64)) -> i64 -1)))",
+        "(module M11 (export cmp) (trait (Ord a) (cmp ((x a)) -> i64)) (impl (Ord i64) (def cmp ((x i64)) -> i64 (ensures (= result 1)) 2)))",
+        "(module M11 (export cmp) (trait (Ord a) (cmp ((x a)) -> i64)) (impl (Ord i64) (def cmp ((x i64)) -> i64 x))) (import M11) (def u ((x i64)) -> i64 (ensures (= result 5)) (cmp x))",
+        "(module M11 (export cmp) (trait (Ord a) (cmp ((x a)) -> i64)) (impl (Ord i64) (def cmp ((x i64)) -> i64 x))) (import M11 :as a) (law bogus-t11-mod () (a/cmp 3) 99)",
+        "(module M11 (export Ord cmp g) (trait (Ord a) (cmp ((x a)) -> i64)) (impl (Ord i64) (def cmp ((x i64)) -> i64 x)) (def (g (a Ord)) ((x a)) -> i64 (ensures (= result 7)) (cmp x))) (import M11) (def u ((x i64)) -> i64 (g x))",
+        "(trait (Eq11 a) (eq11 ((x a)) -> i64)) (trait (Ord11 a) :super (Eq11 a) (cmp11 ((x a)) -> i64 (ensures (= result (eq11 x))))) (impl (Eq11 i64) (def eq11 ((x i64)) -> i64 1)) (impl (Ord11 i64) (def cmp11 ((x i64)) -> i64 0))",
+        "(trait (T11 a) (def m11 ((x a)) -> i64 (ensures (>= result 0)) -1) (base11 ((x a)) -> i64)) (impl (T11 i64) (def base11 ((x i64)) -> i64 0))",
+        "(trait (T11 a) (base11 ((x a)) -> i64) (def m11 ((x a)) -> i64 (ensures (= result 0)) (base11 x))) (impl (T11 i64) (def base11 ((x i64)) -> i64 1))",
+        "(trait (T11 a) (base11 ((x a)) -> i64) (def m11 ((x a)) -> i64 (base11 x))) (impl (T11 i64) (def base11 ((x i64)) -> i64 1)) (def u ((x i64)) -> i64 (ensures (= result 2)) (m11 x))",
+        "(trait (O4 a) (c4 ((x a) (y a)) -> i64 (ensures (>= result 0)))) (impl (O4 i64) (def c4 ((x i64) (y i64)) -> i64 0)) (impl ((b O4)) (O4 (list b)) (def c4 ((x (list b)) (y (list b))) -> i64 -1)) (def f ((p (list i64)) (q (list i64))) -> i64 (c4 p q))",
+        "(trait (O4 a) (c4 ((x a) (y a)) -> i64)) (impl (O4 i64) (def c4 ((x i64) (y i64)) -> i64 0)) (impl ((b O4)) (O4 (list b)) (def c4 ((x (list b)) (y (list b))) -> i64 (if (null x) 0 1))) (def f ((p (list i64)) (q (list i64))) -> i64 (ensures (= result 7)) (c4 p q))"
+    ]
+}
+
+/// Prepares the Wave-T11 suite: the positive file, the fail-closed rejections, and the buggy programs the
+/// live kernel must refute.
+// local
+// !caps: !fs
+fn xal_st_prep_t11_intnum(lean_bin: Val, tmp_dir: Val, use_pre: Val) -> Val {
+    let negs = xal_st_t11_extract_negs();
+    let all_rej = xal_st_all_rejected_p(negs);
+    let rej_cnt = xal_proper_list_len(negs);
+    let pres = xal_parse_lisp(xal_st_t11_pos_src());
+    if all_rej.is_none() {
+        vec![sym("done"), None, "T11 negative extraction case was not rejected"]
+    } else if head(pres).is_none() {
+        vec![sym("done"), None, tail(pres)]
+    } else if lean_bin.is_none() {
+        vec![sym("skip")]
+    } else {
+        let (ok, lean_code, dcnt, _lcnt) = xal_translate_program_opts(tail(pres), "T11ParityTest", use_pre);
+        if ok.is_none() {
+            vec![sym("done"), None, concat("T11 positive suite failed to extract: ", lean_code)]
+        } else {
+            let p = concat(tmp_dir, "/t11_intnum.lean");
+            let thms = xal_st_count_occ(lean_code, "\ntheorem ", 0, 0);
+            let has_model = if al_truthy(&(xal_str_contains_p(lean_code, "(aGuardTy (aIsInt "))) {
+                if al_truthy(&(xal_str_contains_p(lean_code, "(aGuardTy (aIsNum "))) {
+                    if al_truthy(&(xal_str_contains_p(lean_code, "theorem i_add_spec"))) {
+                        if al_truthy(&(xal_str_contains_p(lean_code, "theorem i_big_spec"))) {
+                            if al_truthy(&(xal_str_contains_p(lean_code, "theorem widen_i64_spec"))) {
+                                if al_truthy(&(xal_str_contains_p(lean_code, "_h_fix61_0 : -1152921504606846976"))) {
+                                    if al_truthy(&(xal_str_contains_p(lean_code, "theorem widen_call_spec"))) {
+                                        if al_truthy(&(xal_str_contains_p(lean_code, "theorem widen_let_spec"))) {
+                                            if al_truthy(&(xal_str_contains_p(lean_code, "theorem law_law_t11_big"))) {
+                                                if al_truthy(&(xal_str_contains_p(lean_code, "def __xat_impl_m11z2feq11_i64_eq11"))) {
+                                                    if al_truthy(&(xal_str_contains_p(lean_code, "def __xat_impl_m11z2ford11_i64_cmp11"))) {
+                                                        if al_truthy(&(xal_str_contains_p(lean_code, "def __xat_impl_m11z2ford11_i64_ne11"))) {
+                                                            if al_truthy(&(xal_str_contains_p(lean_code, "def __xat_impl_m11z2ford11_str_ne11"))) {
+                                                                if al_truthy(&(xal_str_contains_p(lean_code, "theorem __xat_impl_m11z2ford11_i64_ne11_spec"))) {
+                                                                    if al_truthy(&(xal_str_contains_p(lean_code, "def n11_use_super11__xat_i64"))) {
+                                                                        if al_truthy(&(xal_str_contains_p(lean_code, "theorem m11_priv11_spec"))) {
+                                                                            if al_truthy(&(xal_str_contains_p(lean_code, "theorem law_law_t11_modsuper"))) {
+                                                                                if al_truthy(&(xal_str_contains_p(lean_code, "def __xat_impl_ord4_z28listz20i64z29_cmp4"))) {
+                                                                                    if al_truthy(&(xal_str_contains_p(lean_code, "def __xat_impl_ord4_z28listz20strz29_cmp4"))) {
+                                                                                        if al_truthy(&(xal_str_contains_p(lean_code, "def __xat_impl_ord4_z28listz20z28listz20strz29z29_cmp4"))) {
+                                                                                            xal_str_contains_p(lean_code, "theorem use_nested_spec")
+                                                                                        } else {
+                                                                                            None
+                                                                                        }
+                                                                                    } else {
+                                                                                        None
+                                                                                    }
+                                                                                } else {
+                                                                                    None
+                                                                                }
+                                                                            } else {
+                                                                                None
+                                                                            }
+                                                                        } else {
+                                                                            None
+                                                                        }
+                                                                    } else {
+                                                                        None
+                                                                    }
+                                                                } else {
+                                                                    None
+                                                                }
+                                                            } else {
+                                                                None
+                                                            }
+                                                        } else {
+                                                            None
+                                                        }
+                                                    } else {
+                                                        None
+                                                    }
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let no_fix61_int = (
+                (!(al_truthy(&(xal_str_contains_p(lean_code, "def i_add (__xal_var_x : AVal) (__xal_var_y : AVal) : AVal :=\n  (aGuard (aIn61"))))) &&
+                (!(al_truthy(&(xal_str_contains_p(lean_code, "def ibox_get (__xal_var_b : AVal) : AVal :=\n  (aGuard (aIn61")))))
+            );
+            let no_poly = (
+                (!(al_truthy(&(xal_str_contains_p(lean_code, "def cmp11 "))))) &&
+                (
+                    (!(al_truthy(&(xal_str_contains_p(lean_code, "def eq11 "))))) &&
+                    (
+                        (!(al_truthy(&(xal_str_contains_p(lean_code, "def ne11 "))))) &&
+                        (
+                            (!(al_truthy(&(xal_str_contains_p(lean_code, "def use_super11 "))))) &&
+                            (!(al_truthy(&(xal_str_contains_p(lean_code, "def cmp4 ")))))
+                        )
+                    )
+                )
+            );
+            let no_sorry_src = (!(al_truthy(&(xal_str_contains_p(lean_code, "sorry")))));
+            let nr = {
+                write_file(p, lean_code);
+                xal_st_prep_neg_batches(xal_st_t11_kernel_negs(), tmp_dir, "T11Neg", 0, None, None)
+            };
+            vec![
+                sym("run"),
+                cons(vec!["t11_intnum", p], head(nr)),
+                vec![p, dcnt, rej_cnt, no_sorry_src, has_model, no_poly, thms, tail(nr), no_fix61_int]
+            ]
+        }
+    }
+}
+
+/// Checks live Lean 4.36.0 kernel results for the Wave-T11 suite: exact `int`, widening, module traits,
+/// supertraits and default methods proved with 0 sorry and 0 warnings, every fail-closed case rejected, and
+/// every deliberately false contract refuted by the kernel.
+// local
+// !caps: (!io !exec)
+fn xal_st_finish_t11_intnum(lean_bin: Val, tmp_dir: Val, prep: Val, res_map: Val, use_pre: Val) -> Val {
+    let tag = al_at(prep, 0);
+    if al_eq(tag, sym("skip")) {
+        xal_st_skip("t11-int-num-modtraits-lean4")
+    } else if al_eq(tag, sym("done")) {
+        xal_st_report("t11-int-num-modtraits-lean4", al_at(prep, 1), al_at(prep, 2))
+    } else {
+        let st = al_at(prep, 2);
+        let p = al_at(st, 0);
+        let dcnt = al_at(st, 1);
+        let rej_cnt = al_at(st, 2);
+        let no_sorry_src = al_at(st, 3);
+        let has_model = al_at(st, 4);
+        let no_poly = al_at(st, 5);
+        let thms = al_at(st, 6);
+        let nkeys = al_at(st, 7);
+        let no_fix61_int = al_at(st, 8);
+        let ex = xal_st_get_lean_res(lean_bin, tmp_dir, res_map, "t11_intnum", p, use_pre);
+        let rc = nth(0, ex);
+        let out = nth(1, ex);
+        let err = nth(2, ex);
+        let no_sorry_ax = xal_st_no_sorry_ax_p(out, err);
+        let no_warn = xal_st_no_warn_p(out, err);
+        let kern_ok = xal_st_ta_negs_refuted_p(lean_bin, tmp_dir, res_map, nkeys, use_pre);
+        let pass = if (rc == 0) {
+            if al_truthy(&(no_sorry_src)) {
+                if al_truthy(&(no_sorry_ax)) {
+                    if al_truthy(&(no_warn)) {
+                        if al_truthy(&(has_model)) {
+                            if al_truthy(&(no_poly)) {
+                                (if al_truthy(&(no_fix61_int)) { kern_ok } else { None })
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        xal_st_report("t11-int-num-modtraits-lean4", pass, if al_truthy(&(pass)) {
+            concat("exit=0 sorry=0 warnings=0 theorems=", thms.to_string(), " defuns=", dcnt.to_string(), " rejected=", rej_cnt.to_string(), " kernel_refuted=", xal_proper_list_len(xal_st_t11_kernel_negs()).to_string())
+        } else {
+            concat("rc=", rc.to_string(), " warn_ok=", (if al_truthy(&(no_warn)) { "t" } else { "nil" }), " has_model=", (if al_truthy(&(has_model)) { "t" } else { "nil" }), " no_poly=", (if al_truthy(&(no_poly)) { "t" } else { "nil" }), " no_fix61_int=", (if al_truthy(&(no_fix61_int)) { "t" } else { "nil" }), " kernel_refuted=", (if al_truthy(&(kern_ok)) { "t" } else { "nil" }), " err=", err, " out=", out)
         })
     }
 }
@@ -31083,7 +34273,7 @@ fn xal_st_finish_scanner_live_bypasses(lean_bin: Val, tmp_dir: Val, prep: Val, r
 pub fn xal_run_self_test_serial(lean_bin: Val, tmp_dir: Val) -> Val {
     let pre_ok = (if lean_bin.is_none() { true } else { xal_st_build_prelude(lean_bin, tmp_dir, 1, 1) });
     let use_pre = (if (!lean_bin.is_none()) { pre_ok } else { None });
-    if (!al_truthy(pre_ok)) {
+    if (!al_truthy(&(pre_ok))) {
         None
     } else {
         let k1 = xal_st_purity_reject();
@@ -31111,30 +34301,35 @@ pub fn xal_run_self_test_serial(lean_bin: Val, tmp_dir: Val) -> Val {
         let k23 = xal_st_kernel_trust_reject();
         let k24 = xal_st_finish_dep_if_req(lean_bin, tmp_dir, xal_st_prep_dep_if_req(lean_bin, tmp_dir, use_pre), None, use_pre);
         let k25 = xal_st_finish_scanner_live_bypasses(lean_bin, tmp_dir, xal_st_prep_scanner_live_bypasses(lean_bin, tmp_dir, use_pre), None, use_pre);
-        if al_truthy(xal_st_callgraph_cycles()) {
-            if al_truthy(k1) {
-                if al_truthy(k2) {
-                    if al_truthy(k3) {
-                        if al_truthy(k4) {
-                            if al_truthy(k5) {
-                                if al_truthy(k6) {
-                                    if al_truthy(k7) {
-                                        if al_truthy(k8) {
-                                            if al_truthy(k9) {
-                                                if al_truthy(k10) {
-                                                    if al_truthy(k11) {
-                                                        if al_truthy(k12) {
-                                                            if al_truthy(k13) {
-                                                                if al_truthy(k14) {
-                                                                    if al_truthy(k15) {
-                                                                        if al_truthy(k16) {
-                                                                            if al_truthy(k17) {
-                                                                                if al_truthy(k18) {
-                                                                                    if al_truthy(k19) {
-                                                                                        if al_truthy(k20) {
-                                                                                            if al_truthy(k21) {
-                                                                                                if al_truthy(k22) {
-                                                                                                    (if al_truthy(k23) { (if al_truthy(k24) { k25 } else { None }) } else { None })
+        let k26 = xal_st_finish_t11_intnum(lean_bin, tmp_dir, xal_st_prep_t11_intnum(lean_bin, tmp_dir, use_pre), None, use_pre);
+        if al_truthy(&(xal_st_callgraph_cycles())) {
+            if al_truthy(&(k1)) {
+                if al_truthy(&(k2)) {
+                    if al_truthy(&(k3)) {
+                        if al_truthy(&(k4)) {
+                            if al_truthy(&(k5)) {
+                                if al_truthy(&(k6)) {
+                                    if al_truthy(&(k7)) {
+                                        if al_truthy(&(k8)) {
+                                            if al_truthy(&(k9)) {
+                                                if al_truthy(&(k10)) {
+                                                    if al_truthy(&(k11)) {
+                                                        if al_truthy(&(k12)) {
+                                                            if al_truthy(&(k13)) {
+                                                                if al_truthy(&(k14)) {
+                                                                    if al_truthy(&(k15)) {
+                                                                        if al_truthy(&(k16)) {
+                                                                            if al_truthy(&(k17)) {
+                                                                                if al_truthy(&(k18)) {
+                                                                                    if al_truthy(&(k19)) {
+                                                                                        if al_truthy(&(k20)) {
+                                                                                            if al_truthy(&(k21)) {
+                                                                                                if al_truthy(&(k22)) {
+                                                                                                    if al_truthy(&(k23)) {
+                                                                                                        (if al_truthy(&(k24)) { (if al_truthy(&(k25)) { k26 } else { None }) } else { None })
+                                                                                                    } else {
+                                                                                                        None
+                                                                                                    }
                                                                                                 } else {
                                                                                                     None
                                                                                                 }
@@ -31227,7 +34422,7 @@ fn xal_st_prioritize_jobs(jobs: Vec<Vec<String>>, heavy: Vec<Vec<String>>, rest:
 // !caps: (!io !fs !exec !actors !try)
 pub fn xal_run_self_test_parallel(lean_bin: Val, tmp_dir: Val, njobs: Val, threads: Val) -> Val {
     let pre_ok = xal_st_build_prelude(lean_bin, tmp_dir, njobs, threads);
-    if (!al_truthy(pre_ok)) {
+    if (!al_truthy(&(pre_ok))) {
         None
     } else {
         let k1 = xal_st_purity_reject();
@@ -31251,7 +34446,30 @@ pub fn xal_run_self_test_parallel(lean_bin: Val, tmp_dir: Val, njobs: Val, threa
         let p22 = xal_st_prep_t9c_traits(lean_bin, tmp_dir, true);
         let p24 = xal_st_prep_dep_if_req(lean_bin, tmp_dir, true);
         let p25 = xal_st_prep_scanner_live_bypasses(lean_bin, tmp_dir, true);
-        let jobs = xal_st_collect_jobs(vec![p9, p8, p3, p12, p16, p19, p20, p21, p22, p15, p4, p7, p17, p6, p2, p5, p13, p18, p24, p25], None);
+        let p26 = xal_st_prep_t11_intnum(lean_bin, tmp_dir, true);
+        let jobs = xal_st_collect_jobs(vec![
+            p9,
+            p8,
+            p3,
+            p12,
+            p16,
+            p19,
+            p20,
+            p21,
+            p22,
+            p26,
+            p15,
+            p4,
+            p7,
+            p17,
+            p6,
+            p2,
+            p5,
+            p13,
+            p18,
+            p24,
+            p25
+        ], None);
         let all_jobs = xal_st_prioritize_jobs(jobs, None, None);
         let res_map = xal_st_run_lean_pool(lean_bin, tmp_dir, all_jobs, njobs, threads, true);
         let k2 = xal_st_finish_live(lean_bin, tmp_dir, p2, res_map, true);
@@ -31278,30 +34496,35 @@ pub fn xal_run_self_test_parallel(lean_bin: Val, tmp_dir: Val, njobs: Val, threa
         let k23 = xal_st_kernel_trust_reject();
         let k24 = xal_st_finish_dep_if_req(lean_bin, tmp_dir, p24, res_map, true);
         let k25 = xal_st_finish_scanner_live_bypasses(lean_bin, tmp_dir, p25, res_map, true);
-        if al_truthy(xal_st_callgraph_cycles()) {
-            if al_truthy(k1) {
-                if al_truthy(k2) {
-                    if al_truthy(k3) {
-                        if al_truthy(k4) {
-                            if al_truthy(k5) {
-                                if al_truthy(k6) {
-                                    if al_truthy(k7) {
-                                        if al_truthy(k8) {
-                                            if al_truthy(k9) {
-                                                if al_truthy(k10) {
-                                                    if al_truthy(k11) {
-                                                        if al_truthy(k12) {
-                                                            if al_truthy(k13) {
-                                                                if al_truthy(k14) {
-                                                                    if al_truthy(k15) {
-                                                                        if al_truthy(k16) {
-                                                                            if al_truthy(k17) {
-                                                                                if al_truthy(k18) {
-                                                                                    if al_truthy(k19) {
-                                                                                        if al_truthy(k20) {
-                                                                                            if al_truthy(k21) {
-                                                                                                if al_truthy(k22) {
-                                                                                                    (if al_truthy(k23) { (if al_truthy(k24) { k25 } else { None }) } else { None })
+        let k26 = xal_st_finish_t11_intnum(lean_bin, tmp_dir, p26, res_map, true);
+        if al_truthy(&(xal_st_callgraph_cycles())) {
+            if al_truthy(&(k1)) {
+                if al_truthy(&(k2)) {
+                    if al_truthy(&(k3)) {
+                        if al_truthy(&(k4)) {
+                            if al_truthy(&(k5)) {
+                                if al_truthy(&(k6)) {
+                                    if al_truthy(&(k7)) {
+                                        if al_truthy(&(k8)) {
+                                            if al_truthy(&(k9)) {
+                                                if al_truthy(&(k10)) {
+                                                    if al_truthy(&(k11)) {
+                                                        if al_truthy(&(k12)) {
+                                                            if al_truthy(&(k13)) {
+                                                                if al_truthy(&(k14)) {
+                                                                    if al_truthy(&(k15)) {
+                                                                        if al_truthy(&(k16)) {
+                                                                            if al_truthy(&(k17)) {
+                                                                                if al_truthy(&(k18)) {
+                                                                                    if al_truthy(&(k19)) {
+                                                                                        if al_truthy(&(k20)) {
+                                                                                            if al_truthy(&(k21)) {
+                                                                                                if al_truthy(&(k22)) {
+                                                                                                    if al_truthy(&(k23)) {
+                                                                                                        (if al_truthy(&(k24)) { (if al_truthy(&(k25)) { k26 } else { None }) } else { None })
+                                                                                                    } else {
+                                                                                                        None
+                                                                                                    }
                                                                                                 } else {
                                                                                                     None
                                                                                                 }
@@ -31378,13 +34601,16 @@ pub fn xal_run_self_test_parallel(lean_bin: Val, tmp_dir: Val, njobs: Val, threa
 // local
 // !caps: (!fs-ro !exec)
 fn xal_st_cpus() -> i64 {
-    if (!al_truthy(xal_executable_p("/usr/bin/nproc"))) {
+    if (!al_truthy(&(xal_executable_p("/usr/bin/nproc")))) {
         1
     } else {
         let ex = sys_exec(vec!["/bin/sh", "-c", "unset OMP_NUM_THREADS OMP_THREAD_LIMIT; exec /usr/bin/nproc"], "");
         let raw = xal_trim_right(nth(1, ex));
         let nbytes = raw.len();
-        if ((head(ex) == 0) && (nbytes > 0) && (nbytes <= 9) && al_truthy(xal_all_digits(raw, 0, nbytes))) {
+        if ((head(ex) == 0) &&
+            (nbytes > 0) &&
+            (nbytes <= 9) &&
+            al_truthy(&(xal_all_digits(raw, 0, nbytes)))) {
             let n = (raw as i64);
             if (n > 0) {
                 n
@@ -31406,7 +34632,7 @@ pub fn xal_run_self_test_in(opts: HashMap<String, Val>, tmp_dir: String) -> i64 
     let cap = (if (cpus >= 48) { 12 } else { 8 });
     let njobs = xal_min2(cpus, xal_min2(cap, al_map_get_or(opts, "jobs", 12)));
     let threads = xal_min2(3, al_wrap(al_div(xal_min2(24, cpus), njobs)));
-    let all_ok = if al_truthy(xal_st_prelude_opaque()) {
+    let all_ok = if al_truthy(&(xal_st_prelude_opaque())) {
         if (lean_bin.is_none() || (njobs <= 1)) {
             xal_run_self_test_serial(lean_bin, tmp_dir)
         } else {
@@ -31417,7 +34643,7 @@ pub fn xal_run_self_test_in(opts: HashMap<String, Val>, tmp_dir: String) -> i64 
     };
     let ms = xal_format_ms((sys_time_ns() - t0));
     print(
-        concat("SELF-TEST ", if al_truthy(all_ok) {
+        concat("SELF-TEST ", if al_truthy(&(all_ok)) {
             if lean_bin.is_none() {
                 "PASSED WITH 20 SKIPPED CHECKS (lean not found)"
             } else {
@@ -31431,7 +34657,7 @@ pub fn xal_run_self_test_in(opts: HashMap<String, Val>, tmp_dir: String) -> i64 
             ""
         })
     );
-    if al_truthy(all_ok) {
+    if al_truthy(&(all_ok)) {
         0
     } else {
         1
@@ -31505,7 +34731,7 @@ pub fn xal_take_str(flag: String, rest: XalStrList, opts: HashMap<String, Val>, 
 /// Parses and bounds-checks the `--jobs` worker count string as an integer in `1..16`.
 pub fn xal_parse_jobs_str(s: String) -> Val {
     let n = s.len();
-    if ((n == 0) || (!(al_truthy(xal_all_digits(s, 0, n))))) {
+    if ((n == 0) || (!(al_truthy(&(xal_all_digits(s, 0, n)))))) {
         None
     } else {
         let v = (s as i64);
@@ -31564,7 +34790,7 @@ pub fn xal_parse_args_loop(args: XalStrList, opts: HashMap<String, Val>) -> XalR
 
 /// Formats the single-line `LEAN defuns=... pure_ok=... lean_lines=... ms=...` metrics output for `--stats`.
 pub fn xal_format_stats(dcnt: Val, pure_ok: Val, lcnt: Val, ms: Val) -> Val {
-    concat("LEAN defuns=", dcnt.to_string(), " pure_ok=", (if al_truthy(pure_ok) { "t" } else { "nil" }), " lean_lines=", lcnt.to_string(), " ms=", ms.to_string())
+    concat("LEAN defuns=", dcnt.to_string(), " pure_ok=", (if al_truthy(&(pure_ok)) { "t" } else { "nil" }), " lean_lines=", lcnt.to_string(), " ms=", ms.to_string())
 }
 
 /// Reads an Alien source file, extracts it to Lean 4, writes to `--out` or stdout, and optionally prints stats.
@@ -31573,7 +34799,7 @@ pub fn xal_run_extract_file(opts: HashMap<String, Val>) -> i64 {
     let in_path = al_map_get_or(opts, "file", None);
     if in_path.is_none() {
         xal_err("missing --file <in.aln> (or pass --self-test / --help)")
-    } else if (!al_truthy(xal_regular_file_p(in_path))) {
+    } else if (!al_truthy(&(xal_regular_file_p(in_path)))) {
         xal_err(concat("input file not found: ", in_path))
     } else {
         let t0 = sys_time_ns();
@@ -31592,12 +34818,12 @@ pub fn xal_run_extract_file(opts: HashMap<String, Val>) -> i64 {
                 let st_line = xal_format_stats(dcnt, true, lcnt, ms);
                 if (!out_path.is_none()) {
                     write_file(out_path, res);
-                    if al_truthy(want_stats) {
+                    if al_truthy(&(want_stats)) {
                         print(st_line);
                     }
                 } else {
                     xal_write_stdout(res);
-                    if al_truthy(want_stats) {
+                    if al_truthy(&(want_stats)) {
                         xal_write_stderr(concat(st_line, "\n"));
                     }
                 }
@@ -31624,9 +34850,9 @@ pub fn xa_cli_main() -> Val {
             }
         } else {
             let opts = tail(pres);
-            if al_truthy(opts.get("help")) {
+            if al_truthy(&(opts.get("help"))) {
                 xal_print_help()
-            } else if al_truthy(opts.get("self-test")) {
+            } else if al_truthy(&(opts.get("self-test"))) {
                 xal_run_self_test(opts)
             } else {
                 xal_run_extract_file(opts)

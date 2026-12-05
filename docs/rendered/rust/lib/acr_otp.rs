@@ -5,6 +5,14 @@
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
 // al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
+impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
+impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
+impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
+macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
+alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
+fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
@@ -18,7 +26,7 @@ pub mod acr_otp {
     // !caps: !actors
     fn __acr_rt_demonitor(ref_: i64) -> bool {
         let _s = self_();
-        if al_truthy(pidp(_s)) {
+        if al_truthy(&(pidp(_s))) {
             (ref_ >= 0)
         } else {
             None
@@ -222,7 +230,7 @@ pub mod acr_otp {
                         let r2 = __xar_m.ref_;
                         sym("stopped")
                     } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
-                        (|p| (al_truthy(pidp(p)) && (p == srv)))(head(tail(__xar_m)))) {
+                        (|p| (al_truthy(&(pidp(p))) && (p == srv)))(head(tail(__xar_m)))) {
                         let p = head(tail(__xar_m));
                         sym("down")
                     } else if ((is_pair(__xar_m) && (head(__xar_m) == sym(":down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && (is_pair(tail(tail(tail(__xar_m)))) && tail(tail(tail(tail(__xar_m)))).is_none())))) &&
@@ -248,7 +256,7 @@ pub mod acr_otp {
                 }
                 Some(__xar_m) => {
                     if ((is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
-                        (|p| (al_truthy(pidp(p)) && (p == srv)))(head(tail(__xar_m)))) {
+                        (|p| (al_truthy(&(pidp(p))) && (p == srv)))(head(tail(__xar_m)))) {
                         let p = head(tail(__xar_m));
                         true
                     } else {
@@ -338,7 +346,7 @@ pub mod acr_otp {
                     }
                     Some(__xar_m) => {
                         if ((is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
-                            (|p| (al_truthy(pidp(p)) && waiting.contains_key(p)))(head(tail(__xar_m)))) {
+                            (|p| (al_truthy(&(pidp(p))) && waiting.contains_key(p)))(head(tail(__xar_m)))) {
                             let p = head(tail(__xar_m));
                             dsup_await_downs(map_del(waiting, p), deadline_ns)
                         } else {
@@ -461,7 +469,7 @@ pub mod acr_otp {
                 let cpid = children.get(cid);
                 let dead = dsup_kill_all(map_put(HashMap::new(), cid, cpid), 5000);
                 send(from, acr_otp::DynSupReply::DynSupTermed(ref_, dead));
-                dsup_loop(body, dsup_with(st, map_del(children, cid), (if al_truthy(dead) { zombies } else { map_put(zombies, cid, cpid) })))
+                dsup_loop(body, dsup_with(st, map_del(children, cid), (if al_truthy(&(dead)) { zombies } else { map_put(zombies, cid, cpid) })))
             }
         } else if matches!(__xar_msg, acr_otp::DynSupCmd::DynSupWhichChildren(..)) {
             let ref_ = __xar_msg.ref_;
@@ -479,17 +487,17 @@ pub mod acr_otp {
             sym("stopped")
         } else if (is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) {
             let dead_pid = head(tail(__xar_msg));
-            dsup_loop(body, (if al_truthy(pidp(dead_pid)) { dsup_reap_zombie(st, dead_pid) } else { st }))
+            dsup_loop(body, (if al_truthy(&(pidp(dead_pid))) { dsup_reap_zombie(st, dead_pid) } else { st }))
         } else if (is_pair(__xar_msg) && (head(__xar_msg) == sym("exit")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) {
             let dead_pid = head(tail(__xar_msg));
             let reason = head(tail(tail(__xar_msg)));
-            let cid = if al_truthy(pidp(dead_pid)) {
+            let cid = if al_truthy(&(pidp(dead_pid))) {
                 dsup_find_id_by_pid(map_keys(children), children, dead_pid)
             } else {
                 None
             };
             if cid.is_none() {
-                dsup_loop(body, (if al_truthy(pidp(dead_pid)) { dsup_reap_zombie(st, dead_pid) } else { st }))
+                dsup_loop(body, (if al_truthy(&(pidp(dead_pid))) { dsup_reap_zombie(st, dead_pid) } else { st }))
             } else if al_eq(reason, sym("normal")) {
                 dsup_loop(body, dsup_with(st, map_del(children, cid), zombies))
             } else {
@@ -560,12 +568,12 @@ pub mod acr_otp {
     /// Emit a synchronous dynamic-supervisor RPC: flush stale replies, send msg-ctor, match reply-ctor on ref.
     // macro
     pub fn dsup_rpc(sup_pid: Val, msg_ctor: Val, msg_args: Val, reply_ctor: Val, has_val: Val) -> Val {
-        let reply_pat = if al_truthy(has_val) {
+        let reply_pat = if al_truthy(&(has_val)) {
             vec![reply_ctor, sym("r2"), sym("val")]
         } else {
             vec![reply_ctor, sym("r2")]
         };
-        let reply_res = (if al_truthy(has_val) { sym("val") } else { true });
+        let reply_res = (if al_truthy(&(has_val)) { sym("val") } else { true });
         vec![
             sym("progn"),
             vec![sym("dsup-flush-stale")],
@@ -895,7 +903,7 @@ pub mod acr_otp {
             }
         } else if (is_pair(__xar_msg) && (head(__xar_msg) == sym("exit")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) {
             let dead_w = head(tail(__xar_msg));
-            if (al_truthy(pidp(dead_w)) && al_truthy(tp_member(tpstate_all(st), dead_w))) {
+            if (al_truthy(&(pidp(dead_w))) && al_truthy(&(tp_member(tpstate_all(st), dead_w)))) {
                 let busy1 = if busy.contains_key(dead_w) {
                     {
                         let inf = busy.get(dead_w);
@@ -1071,7 +1079,7 @@ pub mod acr_otp {
     fn ps_prune<Q>(topics: HashMap<Symbol, HashMap<Pid<PubSubSubMsg<Q>>, bool>>, monitored: HashMap<Pid<PubSubSubMsg<Q>>, i64>, who: Pid<PubSubSubMsg<Q>>) -> HashMap<Pid<PubSubSubMsg<Q>>, i64> {
         if (monitored.contains_key(who) &&
             (monitored.get(who) > 0) &&
-            (!(al_truthy(ps_subscribed_p(topics, map_keys(topics), who))))) {
+            (!(al_truthy(&(ps_subscribed_p(topics, map_keys(topics), who)))))) {
             otp_demonitor(monitored.get(who));
             map_del(monitored, who)
         } else {
@@ -1170,7 +1178,7 @@ pub mod acr_otp {
             }
         } else if (is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) {
             let dead_pid = head(tail(__xar_msg));
-            if (al_truthy(pidp(dead_pid)) && monitored.contains_key(dead_pid)) {
+            if (al_truthy(&(pidp(dead_pid))) && monitored.contains_key(dead_pid)) {
                 ps_loop(ps_evict_from_all(topics, map_keys(topics), dead_pid), map_del(monitored, dead_pid))
             } else {
                 ps_loop(topics, monitored)
@@ -1178,7 +1186,7 @@ pub mod acr_otp {
         } else if (is_pair(__xar_msg) && (head(__xar_msg) == sym(":down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && (is_pair(tail(tail(tail(__xar_msg)))) && tail(tail(tail(tail(__xar_msg)))).is_none())))) {
             let mr = head(tail(__xar_msg));
             let dead_pid = head(tail(tail(__xar_msg)));
-            if (al_truthy(pidp(dead_pid)) &&
+            if (al_truthy(&(pidp(dead_pid))) &&
                 monitored.contains_key(dead_pid) &&
                 (monitored.get(dead_pid) == mr)) {
                 ps_loop(ps_evict_from_all(topics, map_keys(topics), dead_pid), map_del(monitored, dead_pid))

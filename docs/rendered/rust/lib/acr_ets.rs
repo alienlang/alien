@@ -5,6 +5,14 @@
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
 // al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
+impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
+impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
+impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
+macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
+alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
+fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
@@ -104,7 +112,7 @@ pub mod acr_ets {
     fn ets_parse_fixnum(s: String) -> Option<i64> {
         let n = s.len();
         let neg = ((n > 0) && (al_at(s, 0) == 45));
-        let start = (if al_truthy(neg) { 1 } else { 0 });
+        let start = (if al_truthy(&(neg)) { 1 } else { 0 });
         if (start >= n) {
             None
         } else if (s == "-1152921504606846976") {
@@ -113,7 +121,7 @@ pub mod acr_ets {
             let mag = ets_parse_digits(s, start, n, 0);
             if mag.is_none() {
                 None
-            } else if al_truthy(neg) {
+            } else if al_truthy(&(neg)) {
                 al_wrap((0 - mag))
             } else {
                 mag
@@ -174,7 +182,7 @@ pub mod acr_ets {
         let __xar_msg = recv(); // recv-match
         match __xar_msg {
             acr_ets::EtsShardCmd::EtsCmdPut(key, val, from, ref_, dl) => {
-                if al_truthy(ets_expired_p(dl)) {
+                if al_truthy(&(ets_expired_p(dl))) {
                     ets_shard_loop(data)
                 } else {
                     send(from, acr_ets::EtsShardReply::EtsReplyOk(ref_));
@@ -182,7 +190,7 @@ pub mod acr_ets {
                 }
             }
             acr_ets::EtsShardCmd::EtsCmdGet(key, from, ref_, dl) => {
-                if al_truthy(ets_expired_p(dl)) {
+                if al_truthy(&(ets_expired_p(dl))) {
                     None;
                 } else {
                     send(from, acr_ets::EtsShardReply::EtsReplyVal(ref_, al_map_get_or(data, key, None)));
@@ -190,7 +198,7 @@ pub mod acr_ets {
                 ets_shard_loop(data)
             }
             acr_ets::EtsShardCmd::EtsCmdHas(key, from, ref_, dl) => {
-                if al_truthy(ets_expired_p(dl)) {
+                if al_truthy(&(ets_expired_p(dl))) {
                     None;
                 } else {
                     send(from, acr_ets::EtsShardReply::EtsReplyBool(ref_, data.contains_key(key)));
@@ -198,7 +206,7 @@ pub mod acr_ets {
                 ets_shard_loop(data)
             }
             acr_ets::EtsShardCmd::EtsCmdDel(key, from, ref_, dl) => {
-                if al_truthy(ets_expired_p(dl)) {
+                if al_truthy(&(ets_expired_p(dl))) {
                     ets_shard_loop(data)
                 } else {
                     let data1 = (if data.contains_key(key) { map_del(data, key) } else { data });
@@ -207,7 +215,7 @@ pub mod acr_ets {
                 }
             }
             acr_ets::EtsShardCmd::EtsCmdUpdateCounter(key, delta, from, ref_, dl) => {
-                if al_truthy(ets_expired_p(dl)) {
+                if al_truthy(&(ets_expired_p(dl))) {
                     ets_shard_loop(data)
                 } else {
                     let res = ets_counter_add(al_map_get_or(data, key, None), delta);
@@ -222,7 +230,7 @@ pub mod acr_ets {
                 }
             }
             acr_ets::EtsShardCmd::EtsCmdSize(from, ref_, dl) => {
-                if al_truthy(ets_expired_p(dl)) {
+                if al_truthy(&(ets_expired_p(dl))) {
                     None;
                 } else {
                     send(from, acr_ets::EtsShardReply::EtsReplyInt(ref_, data.len()));
@@ -230,7 +238,7 @@ pub mod acr_ets {
                 ets_shard_loop(data)
             }
             acr_ets::EtsShardCmd::EtsCmdKeys(from, ref_, dl) => {
-                if al_truthy(ets_expired_p(dl)) {
+                if al_truthy(&(ets_expired_p(dl))) {
                     None;
                 } else {
                     send(from, acr_ets::EtsShardReply::EtsReplyKeys(ref_, map_keys(data)));
@@ -238,7 +246,7 @@ pub mod acr_ets {
                 ets_shard_loop(data)
             }
             acr_ets::EtsShardCmd::EtsCmdGetMany(keys, from, ref_, dl) => {
-                if al_truthy(ets_expired_p(dl)) {
+                if al_truthy(&(ets_expired_p(dl))) {
                     None;
                 } else {
                     send(from, acr_ets::EtsShardReply::EtsReplyMany(ref_, ets_read_entries(data, keys, None)));
@@ -246,7 +254,7 @@ pub mod acr_ets {
                 ets_shard_loop(data)
             }
             acr_ets::EtsShardCmd::EtsCmdPutMany(entries, from, ref_, dl) => {
-                if al_truthy(ets_expired_p(dl)) {
+                if al_truthy(&(ets_expired_p(dl))) {
                     ets_shard_loop(data)
                 } else {
                     let data1 = ets_write_entries(data, entries);
@@ -354,10 +362,10 @@ pub mod acr_ets {
     // macro
     pub fn ets_key_rpc(tbl: Val, key: Val, command: Val, args: Val, reply: Val, field: Val, error_reply: Val) -> Val {
         let guard = vec![sym("fx="), sym("r2#"), sym("ref#")];
-        let pat = (if al_truthy(field) { vec![reply, sym("r2#"), field] } else { vec![reply, sym("r2#")] });
-        let ok = vec![pat, sym(":when"), guard, (if al_truthy(field) { field } else { true })];
+        let pat = (if al_truthy(&(field)) { vec![reply, sym("r2#"), field] } else { vec![reply, sym("r2#")] });
+        let ok = vec![pat, sym(":when"), guard, (if al_truthy(&(field)) { field } else { true })];
         let timeout = vec![vec![sym(":after"), vec![sym("ets-wait-ms")]], None];
-        let clauses = if al_truthy(error_reply) {
+        let clauses = if al_truthy(&(error_reply)) {
             vec![ok, vec![vec![error_reply, sym("r2#"), sym("_")], sym(":when"), guard, None], timeout]
         } else {
             vec![ok, timeout]

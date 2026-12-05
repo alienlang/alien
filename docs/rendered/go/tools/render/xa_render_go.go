@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 143 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 150 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -284,7 +284,7 @@ func alDel(m map[any]any, k any) map[any]any {
 }
 func alApply(fn any, args any) any { _ = args; return fn }
 func alAssert(ok bool, kind string) { if !ok { panic(kind + " contract failed") } }
-func alBigInt(s string) any { return s } // arbitrary-precision Alien integer
+func alBigInt(s string) any { panic("Alien integer literal " + s + " exceeds the Go view's 64-bit range") }
 func alNaN() float64 { var z float64; return z / z }
 func alInf(sign float64) float64 { var z float64; return sign / z }
 func alCatchReturn(fn func() any) (res any) {
@@ -1412,8 +1412,12 @@ func xarGoRenderTypeTp(ty0 any, kw any, env any, stbl any, tpset any) any {
 			} else {
 				return xarGoPascalIdent(nm, kw)
 			}
-		} else if (alEqual(nm, "i64") || alEqual(nm, "int") || alEqual(nm, "fixnum")) {
+		} else if alTruthy(xarStrEq2(nm, "i64", "fixnum")) {
 			return "int64"
+		} else if alEqual(nm, "int") {
+			return xarT11IntName(stbl, "go")
+		} else if alTruthy(xarStrEq2(nm, "num", "number")) {
+			return "any"
 		} else if alTruthy(xarStrEq2(nm, "f64", "float")) {
 			return "float64"
 		} else if alTruthy(xarStrEq2(nm, "bool", "boolean")) {
@@ -2250,7 +2254,9 @@ func xarGoRenderLambdaExpr(params any, rest any, env any, stbl any) any {
 }
 
 // Render a Go expression in tail return position, propagating the enclosing function's concrete
-// return type into direct and zero-field generic ADT constructors when present.
+// return type into direct and zero-field generic ADT constructors when present, and rendering a
+// value-position `and`/`or` in boolean context when the function returns `bool` (the lazy
+// `alAnd`/`alOr` thunks yield `any`, which Go will not return as a `bool`).
 func xarGoRenderRetExpr(expr any, env any, stbl any) any {
 	rty := func() any { if (stbl == nil) { return nil }; return alGet(stbl, "__go_cur_ret_ty") }()
 	if (stringp(rty) &&
@@ -2265,6 +2271,15 @@ func xarGoRenderRetExpr(expr any, env any, stbl any) any {
 		(alGet(xarEnvRmap(env), alStr(expr)) == nil) &&
 		alTruthy(xarAdtZeroFieldInP(expr, env, stbl))) {
 		return xarGoRenderAdtLitTy(alStr(expr), nil, env, stbl, rty)
+	} else if (alEqual(rty, "bool") &&
+		pairp(expr) &&
+		symbolp(alHead(expr)) &&
+		alTruthy(xarStrEq2(alStr(alHead(expr)), "and", "or")) &&
+		(alGet(xarEnvRmap(env), alStr(alHead(expr))) == nil) &&
+		alTruthy(xarProperListP(alTail(expr))) &&
+		(xarProperListLen(alTail(expr)) >= 2) &&
+		(!(alTruthy(xarAllStaticBoolP(alTail(expr), env))))) {
+		return xarGoRenderCond(expr, env, stbl)
 	} else {
 		return xarGoRenderExpr(expr, env, stbl)
 	}
@@ -4008,7 +4023,8 @@ func xarGoRenderDefunEnv(form any, kindTag any, env0 any, stbl any) any {
 	modCtx := xarEnvToModCtx(env0)
 	tvars, tpset := xarDisambigTparams(tparams, kw, true)
 	bounds := xarTparamBounds(tparams, xarHdrConstraints(alHead(alTail(form))), nil)
-	tdecl := func() any { if alTruthy(xarAnyBoundsP(bounds)) { return xarGoTparamsDeclB(tvars, bounds, env0, stbl, kw, nil) }; return xarGoFmtTparamsDecl(tvars, nil) }()
+	tdecl := xarGoFmtTparamsDecl(tvars, nil)
+	reqNote := func() any { if alTruthy(xarAnyBoundsP(bounds)) { return alCat("// requires: ", xarSanitizeComment(xarBoundsNote(tvars, bounds, stbl, kw, nil), nil), " (checked by Alien; Go reaches impls through the trait forwarders)\n") }; return "" }()
 	evset := func() any { if (evars == nil) { return nil }; return xarTparamStrsToSet(evars, map[any]any{}) }()
 	stblTp := xarStblWithEvset(xarStblWithTpset(stbl, tpset), evset)
 	if (!((params == nil) || pairp(params) || symbolp(params))) {
@@ -4074,7 +4090,7 @@ func xarGoRenderDefunEnv(form any, kindTag any, env0 any, stbl any) any {
 				return alCat(resBind, xarGoRenderContractAsserts(ens, "ensures", envEns, stblFn, nil), "\treturn ", resNm, "\n")
 			}
 		}()
-		return alCat(kindCmt, capCmt, uniqCmt, "func ", fnName, tdecl, "(", pstr, ")", retSp, " {\n", decS, reqS, bstr, "}\n\n")
+		return alCat(kindCmt, reqNote, capCmt, uniqCmt, "func ", fnName, tdecl, "(", pstr, ")", retSp, " {\n", decS, reqS, bstr, "}\n\n")
 	}
 }
 
@@ -4117,60 +4133,6 @@ func xarGoTraitNameIn(traw string, env any, stbl any, kw any) string {
 // Exported Go name of a trait without module scope.
 func xarGoTraitName(traw string, stbl any, kw any) string {
 	return xarGoTraitNameIn(traw, nil, stbl, kw)
-}
-
-// Go constraint one type parameter carries: the trait interface applied to the parameter itself, or
-// an inline interface when a parameter is constrained by several traits.
-func xarGoBoundStr(cs any, tv string, env any, stbl any, kw any, acc XarStrlist) string {
-	if (cs == nil) {
-		if (alTail(acc) == nil) {
-			return alHead(acc)
-		} else {
-			return alCat("interface { ", stringJoin(reverse(acc), "; "), " }")
-		}
-	} else {
-		tkey := xarResolveTraitKeyEnv(alHead(cs), env, stbl)
-		tf := xarTraitFormOf(tkey, stbl)
-		gen := func() any {
-			if (tf == nil) {
-				return nil
-			} else {
-				_tr, tyv := xarTraitHdr(tf)
-				return (!(alEqual(tyv, "")))
-			}
-		}()
-		nm := xarGoTraitNameIn(alHead(cs), env, stbl, kw)
-		return xarGoBoundStr(
-			alTail(cs),
-			tv,
-			env,
-			stbl,
-			kw,
-			alCons(func() any { if alTruthy(gen) { return alCat(nm, "[", tv, "]") }; return nm }(), acc),
-		)
-	}
-}
-
-// Format a Go type parameter list carrying Wave-T9C bounds resolved in `env`, falling back to `any`
-// where a parameter is unconstrained.
-func xarGoTparamsDeclB(tvars any, bounds any, env any, stbl any, kw any, acc XarStrlist) string {
-	if (tvars == nil) {
-		if (acc == nil) {
-			return ""
-		} else {
-			return alCat("[", stringJoin(reverse(acc), ", "), "]")
-		}
-	} else {
-		cs := func() any { if (bounds == nil) { return nil }; return alHead(bounds) }()
-		return xarGoTparamsDeclB(
-			alTail(tvars),
-			func() any { if (bounds == nil) { return nil }; return alTail(bounds) }(),
-			env,
-			stbl,
-			kw,
-			alCons(alCat(alHead(tvars), " ", func() any { if (cs == nil) { return "any" }; return xarGoBoundStr(cs, alHead(tvars), env, stbl, kw, nil) }()), acc),
-		)
-	}
 }
 
 // Format the `name Type` parameters of a Go trait method or generated forwarder.
@@ -4217,7 +4179,8 @@ func xarGoTraitMethods(ms any, env any, stbl any, kw any, tpset any, acc XarStrl
 	}
 }
 
-// Render a Wave-T9C trait as a Go constraint interface over its type parameter.
+// Render a Wave-T9C trait as a Go constraint interface embedding its supertraits, plus the defaults
+// struct its impls embed.
 func xarGoRenderTraitEnv(f any, env any, stbl any) any {
 	traw, tyvar := xarTraitHdr(f)
 	kw := xarEnvKw(env)
@@ -4226,7 +4189,52 @@ func xarGoRenderTraitEnv(f any, env any, stbl any) any {
 	tpset := func() any { if alEqual(tyvar, "") { return nil }; return alPut(map[any]any{}, tyvar, tv) }()
 	stblTp := xarStblWithTpset(stbl, tpset)
 	body := xarGoTraitMethods(xarTraitMethods(f), env, stblTp, kw, tpset, nil)
-	return alCat("// ", xarSanitizeComment(xarTraitNote(tname), nil), "\n", "type ", tname, func() any { if alEqual(tv, "") { return "" }; return alCat("[", tv, " any]") }(), " interface {\n", body, "}\n\n")
+	sups := xarMapList(
+		xarTraitSuperRaws(f),
+		func(r any) any {
+			return alCat("\t", xarGoTraitNameIn(r, env, stbl, kw), func() any { if alEqual(tv, "") { return "" }; return alCat("[", tv, "]") }(), "\n")
+		},
+	)
+	return alCat("// ", xarSanitizeComment(xarTraitNote(tname), nil), "\n", "type ", tname, func() any { if alEqual(tv, "") { return "" }; return alCat("[", tv, " any]") }(), " interface {\n", bytesConcat(sups), body, "}\n\n", xarGoTraitDefaults(f, tname, tv, env, stblTp, kw, tpset))
+}
+
+// Go spelling of the reference a trait's defaults struct makes to one default's shared function,
+// resolved through the scope like any call so a module-homed function gets its flattened name.
+func xarGoDefaultRef(tf any, mlow string, env any, stbl any, kw any) string {
+	return xarGoRenderExpr(xarTraitDefaultRef(tf, mlow), env, stbl)
+}
+
+// Collision-free Go name of the struct carrying a trait's default methods (`OrdDefaults`).
+func xarGoDefaultsName(tname string, stbl any) string {
+	return xarT11Fresh(alCat(tname, "Defaults"), stbl)
+}
+
+// Emit a trait's Go default-method helper: an empty generic struct whose methods forward to the
+// shared default functions, which every impl struct embeds so an omitted method is promoted from it.
+func xarGoTraitDefaults(f any, tname string, tv string, env any, stbl any, kw any, tpset any) string {
+	ds := xarFilter(
+		xarTraitDefaults(f),
+		func(d any) any {
+			return (!(alTruthy(xarDefaultMonoP(f, d))))
+		},
+	)
+	if (ds == nil) {
+		return ""
+	} else {
+		traw, _tyv := xarTraitHdr(f)
+		dn := xarGoDefaultsName(tname, stbl)
+		recv := func() any { if alEqual(tv, "") { return dn }; return alCat(dn, "[", tv, "]") }()
+		tlow := stringDowncase(traw)
+		return alCat("// ", dn, " supplies ", tname, "'s default methods: an impl struct embeds it and inherits each method it omits.\n", "type ", dn, func() any { if alEqual(tv, "") { return "" }; return alCat("[", tv, " any]") }(), " struct{}\n\n", bytesConcat(
+			xarMapList(
+				ds,
+				func(d any) any {
+					params, hasRet, ret, _body := xarDefaultParts(d)
+					return alCat("func (", recv, ") ", xarGoSanitizeIdent(alStr(alHead(alTail(d))), kw), "(", xarGoSigParams(params, env, stbl, kw, tpset, nil), ") ", func() any { if alTruthy(hasRet) { return xarGoRenderRetTypeTp(ret, kw, env, stbl, tpset) }; return "any" }(), " {\n", "\treturn ", xarGoDefaultRef(f, stringDowncase(alStr(alHead(alTail(d)))), env, stbl, kw), "(", xarGoSigArgs(params, kw, nil), ")\n}\n\n")
+				},
+			),
+		))
+	}
 }
 
 // Resolve a per-impl or forwarder function name in Go for module `mod`, applying the flattened
@@ -4246,14 +4254,15 @@ func xarGoModFnName(raw string, env any, stbl any, kw any) string {
 }
 
 // Emit the Go dictionary methods of one impl, each forwarding to the per-impl function that carries
-// the rendered body.
+// the rendered body (instantiated explicitly with a parameterized impl's type parameters).
 func xarGoImplMethods(ds any, recv string, base string, env any, stbl any, kw any, acc XarStrlist) string {
 	if (ds == nil) {
 		return bytesConcat(reverse(acc))
 	} else {
 		d := alHead(ds)
 		mlow := stringDowncase(xarImplMemberName(d))
-		fn := xarGoModFnName(alCat(base, "-", mlow), env, stbl, kw)
+		lb := stringFind(recv, "[", 0)
+		fn := alCat(xarGoModFnName(alCat(base, "-", mlow), env, stbl, kw), func() any { if (lb < 0) { return "" }; return alSub(recv, lb, alLen(recv)) }())
 		params, hasRet, ret := xarDefSigParts(d)
 		return xarGoImplMethods(
 			alTail(ds),
@@ -4302,7 +4311,9 @@ func xarGoAssertArgs(fnames XarStrlist, params any, env any, stbl any, kw any, a
 }
 
 // Emit one type-asserted `if` clause per impl record in a Go multi-impl forwarder, resolving each
-// impl's helper function and target type in that impl's own module scope.
+// impl's helper function and target type in that impl's own module scope, adding a `len(...)` check
+// for a length-indexed vector impl, instantiating a parameterized impl's function at `any` explicitly
+// (Go cannot infer it through a generic interface ADT), and leaving the last impl unguarded.
 func xarGoForwarderClauses(recs any, tkey string, mlow string, fnames XarStrlist, vn string, env any, stbl any, kw any, acc XarStrlist) string {
 	if (recs == nil) {
 		return bytesConcat(reverse(acc))
@@ -4319,12 +4330,28 @@ func xarGoForwarderClauses(recs any, tkey string, mlow string, fnames XarStrlist
 				return alEqual(stringDowncase(xarImplMemberName(m)), mlow)
 			},
 		))
-		fn := xarGoModFnNameFor(alCat(xarImplBaseRawIn(tkey, imod, ty), "-", mlow), imod, stbl, kw)
-		gty := xarGoRenderType(ty, kw, ienv, stbl)
+		cs := xarImplCons(f)
+		fn := alCat(xarGoModFnNameFor(alCat(xarImplBaseRawIn(tkey, imod, ty), "-", mlow), imod, stbl, kw), func() any {
+			if (cs == nil) {
+				return ""
+			} else {
+				return alCat("[", stringJoin(
+					xarMapList(
+						cs,
+						func(_c any) any {
+							return "any"
+						},
+					),
+					", ",
+				), "]")
+			}
+		}())
+		stblA := xarGoAnyTparamsStbl(f, stbl)
+		gty := xarGoRenderType(ty, kw, ienv, stblA)
 		vlen := xarTySizedLen(ty)
 		lchk := func() any { if (vlen >= 0) { return alCat(" && len(", vn, ".(", gty, ")) == ", alStr(vlen)) }; return "" }()
 		params, _hr, _rt := xarDefSigParts(d)
-		call := alCat(fn, "(", xarGoAssertArgs(fnames, params, ienv, stbl, kw, nil), ")")
+		call := alCat(fn, "(", xarGoAssertArgs(fnames, params, ienv, stblA, kw, nil), ")")
 		return xarGoForwarderClauses(
 			alTail(recs),
 			tkey,
@@ -4335,6 +4362,29 @@ func xarGoForwarderClauses(recs any, tkey string, mlow string, fnames XarStrlist
 			stbl,
 			kw,
 			alCons(func() any { if alTruthy(last) { return alCat("\treturn ", call, "\n") }; return alCat("\tif _, ok := ", vn, ".(", gty, "); ok", lchk, " {\n", "\t\treturn ", call, "\n\t}\n") }(), acc),
+		)
+	}
+}
+
+// Symbol table spelling a parameterized impl's type parameters as `any`, the element type a Go
+// forwarder asserts (`x.([]any)`) since a type switch cannot name a generic instantiation.
+func xarGoAnyTparamsStbl(impl any, stbl any) any {
+	cs := xarImplCons(impl)
+	if (cs == nil) {
+		return stbl
+	} else {
+		return xarStblWithTpset(
+			stbl,
+			xarGoImplTpset(
+				cs,
+				xarMapList(
+					cs,
+					func(_c any) any {
+						return "any"
+					},
+				),
+				map[any]any{},
+			),
 		)
 	}
 }
@@ -4355,7 +4405,7 @@ func xarGoCommonRetType(recs any, mlow string, cur string, env any, stbl any, kw
 			},
 		))
 		_p, hasRet, ret := xarDefSigParts(d)
-		rty := func() any { if alTruthy(hasRet) { return xarGoRenderRetType(ret, kw, ienv, stbl) }; return "any" }()
+		rty := func() any { if alTruthy(hasRet) { return xarGoRenderRetType(ret, kw, ienv, xarGoAnyTparamsStbl(f, stbl)) }; return "any" }()
 		if alEqual(cur, "") {
 			return xarGoCommonRetType(alTail(recs), mlow, rty, env, stbl, kw)
 		} else if alEqual(xarStripBlkCmts(cur), xarStripBlkCmts(rty)) {
@@ -4395,16 +4445,13 @@ func xarGoTraitForwarders(mlows any, tkey string, tf any, recs any, env any, stb
 				} else {
 					r0 := alHead(defs)
 					f0 := xarImplRecForm(r0)
-					m0 := xarImplRecMod(r0)
-					e0 := xarImplRecEnv(r0, env)
 					d := alHead(xarFilter(
 						xarImplMembers(f0),
 						func(m any) any {
 							return alEqual(stringDowncase(xarImplMemberName(m)), mlow)
 						},
 					))
-					params, hasRet, ret := xarDefSigParts(d)
-					vars := xarGoSigArgs(params, kw, nil)
+					params, _hasRet, _ret := xarDefSigParts(d)
 					didx := xarTraitDispatchIdx(mlow, tf)
 					names := xarMapList(
 						xarParamSyms(params, nil),
@@ -4422,22 +4469,12 @@ func xarGoTraitForwarders(mlows any, tkey string, tf any, recs any, env any, stb
 							return defs
 						}
 					}()
-					single := (alTail(ordered) == nil)
-					retS := func() any { if alTruthy(single) { return func() any { if alTruthy(hasRet) { return xarGoRenderRetType(ret, kw, e0, stbl) }; return "any" }() }; return xarGoCommonRetType(ordered, mlow, "", env, stbl, kw) }()
+					retS := xarGoCommonRetType(ordered, mlow, "", env, stbl, kw)
 					fwdNm := xarGoModFnNameFor(mlow, tmod, stbl, kw)
 					return alCons(alCat("// ", xarSanitizeComment(
 						alCat("Alien resolves trait method ", mlow, " statically; this view forwards to the impls."),
 						nil,
-					), "\n", "func ", fwdNm, "(", func() any { if alTruthy(single) { return xarGoSigParams(params, e0, stbl, kw, nil, nil) }; return xarGoAnyParams(params, kw, nil) }(), ") ", retS, " {\n", func() any {
-						if alTruthy(single) {
-							return alCat("\treturn ", func() any {
-								_traw, ty := xarImplHdr(f0)
-								return xarGoModFnNameFor(alCat(xarImplBaseRawIn(tkey, m0, ty), "-", mlow), m0, stbl, kw)
-							}(), "(", vars, ")\n")
-						} else {
-							return xarGoForwarderClauses(ordered, tkey, mlow, names, vn, env, stbl, kw, nil)
-						}
-					}(), "}\n\n"), acc)
+					), "\n", "func ", fwdNm, "(", xarGoAnyParams(params, kw, nil), ") ", retS, " {\n", xarGoForwarderClauses(ordered, tkey, mlow, names, vn, env, stbl, kw, nil), "}\n\n"), acc)
 				}
 			}(),
 		)
@@ -4478,9 +4515,10 @@ func xarGoImplTyLabel(ty any, env any, stbl any) string {
 	}
 }
 
-// Render a Wave-T9C impl in Go: the per-impl functions, an empty dictionary type carrying the trait
-// methods (prefixed by the trait's and target type's modules when non-sole), a compile-time conformance
-// check, and the monomorphic forwarders.
+// Render a Wave-T9C impl in Go: the per-impl functions, a dictionary type (generic for a parameterized
+// impl, embedding supertrait impls and inherited defaults) carrying the trait methods and prefixed by
+// the trait's and target type's modules when non-sole, a compile-time conformance check (concrete
+// impls of declared traits), and the monomorphic forwarders.
 func xarGoRenderImplEnv(f any, env any, stbl any) any {
 	traw, ty := xarImplHdr(f)
 	kw := xarEnvKw(env)
@@ -4488,9 +4526,28 @@ func xarGoRenderImplEnv(f any, env any, stbl any) any {
 	tkey := xarResolveTraitKeyEnv(traw, env, stbl)
 	tname := xarGoTraitNameIn(traw, env, stbl, kw)
 	base := xarImplBaseRawIn(tkey, cm, ty)
-	tyPart := xarGoPascalIdent(xarGoImplTyLabel(ty, env, stbl), kw)
-	recv := xarGoFixHead(alCat(tname, tyPart), kw)
-	ds := xarImplMembers(f)
+	cs := xarImplCons(f)
+	tvars := xarMapList(
+		cs,
+		func(c any) any {
+			return xarGoPascalIdent(stringDowncase(alStr(alHead(c))), kw)
+		},
+	)
+	tpset := xarGoImplTpset(cs, tvars, map[any]any{})
+	stblIp := func() any { if (cs == nil) { return stbl }; return xarStblWithTpset(stbl, tpset) }()
+	recv0 := xarGoImplRecvIn(f, env, stbl, kw)
+	recv := func() any { if (tvars == nil) { return recv0 }; return alCat(recv0, "[", stringJoin(tvars, ", "), "]") }()
+	ds := xarFilter(
+		xarImplMembers(f),
+		func(d any) any {
+			return alOr(
+				(!(alTruthy(xarImplMemberStubP(f, d)))),
+				func() any {
+					return xarStrInListP(stringDowncase(xarImplMemberName(d)), xarImplMonoStubLows(f))
+				},
+			)
+		},
+	)
 	bodies := xarGoRenderImplBodies(xarImplRenamedMembersIn(f, tkey, cm), env, stbl, nil)
 	tf := xarTraitFormOf(tkey, stbl)
 	recs := xarTraitImplRecs(tkey, stbl)
@@ -4502,8 +4559,9 @@ func xarGoRenderImplEnv(f any, env any, stbl any) any {
 			return (!(alEqual(tyv, "")))
 		}
 	}()
-	tystr := xarGoRenderType(ty, kw, env, stbl)
-	conf := func() any { if (tf == nil) { return "" }; return alCat("var _ ", tname, func() any { if alTruthy(gen) { return alCat("[", tystr, "]") }; return "" }(), " = ", recv, "{}\n\n") }()
+	tystr := xarGoRenderType(ty, kw, env, stblIp)
+	embeds := func() any { if (tf == nil) { return nil }; return xarGoImplEmbeds(f, tf, ty, tystr, gen, tpset, env, stbl, kw) }()
+	conf := func() any { if ((tf == nil) || (!(cs == nil))) { return "" }; return alCat("var _ ", tname, func() any { if alTruthy(gen) { return alCat("[", tystr, "]") }; return "" }(), " = ", recv0, "{}\n\n") }()
 	fwd := func() any {
 		if alTruthy(xarImplIsLastRecP(f, cm, recs)) {
 			return xarGoTraitForwarders(
@@ -4520,7 +4578,130 @@ func xarGoRenderImplEnv(f any, env any, stbl any) any {
 			return ""
 		}
 	}()
-	return alCat(bodies, "// ", xarSanitizeComment(alCat("Alien impl (", tname, " ", xarTyExprLabel(ty), ")"), nil), "\n", "type ", recv, " struct{}\n\n", xarGoImplMethods(ds, recv, base, env, stbl, kw, nil), conf, fwd)
+	return alCat(bodies, "// ", xarSanitizeComment(alCat("Alien impl (", tname, " ", xarTyExprLabel(ty), ")"), nil), "\n", "type ", recv0, func() any {
+		if (tvars == nil) {
+			return ""
+		} else {
+			return alCat("[", stringJoin(
+				xarMapList(
+					tvars,
+					func(v any) any {
+						return alCat(v, " any")
+					},
+				),
+				", ",
+			), "]")
+		}
+	}(), func() any {
+		if (embeds == nil) {
+			return " struct{}\n\n"
+		} else {
+			return alCat(" struct {\n", bytesConcat(
+				xarMapList(
+					embeds,
+					func(e any) any {
+						return alCat("\t", e, "\n")
+					},
+				),
+			), "}\n\n")
+		}
+	}(), xarGoImplMethods(ds, recv, base, env, stblIp, kw, nil), conf, fwd)
+}
+
+// Map each lowercased parameterized-impl type parameter to its Go name.
+// local
+func xarGoImplTpset(cs any, tvars any, m any) any {
+	if ((cs == nil) || (tvars == nil)) {
+		return m
+	} else {
+		return xarGoImplTpset(
+			alTail(cs),
+			alTail(tvars),
+			alPut(m, stringDowncase(alStr(alHead(alHead(cs)))), alHead(tvars)),
+		)
+	}
+}
+
+// Fields a Go impl struct embeds: the same type's impl structs of every supertrait (so the struct
+// satisfies the embedded interfaces) and the trait's defaults struct when the impl inherits a default.
+func xarGoImplEmbeds(f any, tf any, ty any, tystr string, gen any, tpset any, env any, stbl any, kw any) any {
+	lab := xarTyExprLabel(ty)
+	supRecs := xarGoSuperImplRecs(xarTraitSuperRaws(tf), lab, env, stbl, nil)
+	supFields := xarMapList(
+		supRecs,
+		func(r any) any {
+			i := xarImplRecForm(r)
+			ienv := xarImplRecEnv(r, env)
+			cs := xarImplCons(i)
+			return alCat(xarGoImplRecvIn(i, ienv, stbl, kw), func() any {
+				if (cs == nil) {
+					return ""
+				} else {
+					return alCat("[", stringJoin(
+						xarMapList(
+							cs,
+							func(c any) any {
+								v := stringDowncase(alStr(alHead(c)))
+								return alMapGetOr(tpset, v, xarGoPascalIdent(v, kw))
+							},
+						),
+						", ",
+					), "]")
+				}
+			}())
+		},
+	)
+	dflt := func() any {
+		if (xarProperListLen(xarImplDefaultStubLows(f)) == xarProperListLen(xarImplMonoStubLows(f))) {
+			return nil
+		} else {
+			traw, _tv := xarTraitHdr(tf)
+			return []any{alCat(xarGoDefaultsName(xarGoTraitNameIn(traw, env, stbl, kw), stbl), func() any { if alTruthy(gen) { return alCat("[", tystr, "]") }; return "" }())}
+		}
+	}()
+	return xarAppendFast(supFields, dflt)
+}
+
+// For each supertrait, the impl record of it for the same type (matched by type label) resolved in
+// `env`, when one exists, so a module-scoped supertrait's impl is found under its canonical key.
+// local
+func xarGoSuperImplRecs(raws any, lab string, env any, stbl any, acc any) any {
+	if (raws == nil) {
+		return reverse(acc)
+	} else {
+		hit := alHead(xarFilter(
+			xarTraitImplRecs(xarResolveTraitKeyEnv(alHead(raws), env, stbl), stbl),
+			func(r any) any {
+				_t, ity := xarImplHdr(xarImplRecForm(r))
+				return alEqual(xarTyExprLabel(ity), lab)
+			},
+		))
+		return xarGoSuperImplRecs(
+			alTail(raws),
+			lab,
+			env,
+			stbl,
+			func() any { if (hit == nil) { return acc }; return alCons(hit, acc) }(),
+		)
+	}
+}
+
+// Collision-free Go name of an impl's dictionary struct resolved in `env` (`OrdI64`, `M__OrdPt`),
+// qualifying a non-sole module's trait and target type so dict types never collide across modules.
+func xarGoImplRecvIn(impl any, env any, stbl any, kw any) string {
+	traw, ty := xarImplHdr(impl)
+	return xarT11Fresh(
+		xarGoFixHead(
+			alCat(xarGoTraitNameIn(traw, env, stbl, kw), xarGoPascalIdent(xarGoImplTyLabel(ty, env, stbl), kw)),
+			kw,
+		),
+		stbl,
+	)
+}
+
+// Collision-free Go name of an impl's dictionary struct without module scope.
+func xarGoImplRecv(impl any, stbl any, kw any) string {
+	return xarGoImplRecvIn(impl, nil, stbl, kw)
 }
 
 // Render the per-impl member functions of an impl with the ordinary Go function renderer.
@@ -5155,7 +5336,7 @@ func xarGoPreludeCode(used any) any {
 		),
 		"alApply"("func alApply(fn any, args any) any { _ = args; return fn }\n"),
 		"alAssert"("func alAssert(ok bool, kind string) { if !ok { panic(kind + \" contract failed\") } }\n"),
-		"alBigInt"("func alBigInt(s string) any { return s } // arbitrary-precision Alien integer\n"),
+		"alBigInt"("func alBigInt(s string) any { panic(\"Alien integer literal \" + s + \" exceeds the Go view's 64-bit range\") }\n"),
 		"alNaN"("func alNaN() float64 { var z float64; return z / z }\n"),
 		"alInf"("func alInf(sign float64) float64 { var z float64; return sign / z }\n"),
 		"alCatchReturn"(
@@ -5312,22 +5493,25 @@ func xarGoPrescanExtras(forms any, modPfx any, kw any, stbl any) any {
 	}
 }
 
-// Full Go rendering pipeline combining prescan, injective mangling, sole-module package detection, selective prelude, and UTF-8 sanitization.
-func xarRenderGoProgramFull(forms any, annotate any, cases any, docs any) (any, any, any, any, any) {
+// Full Go rendering pipeline combining the Wave-T11 preparation, prescan, injective mangling, sole-module package
+// detection, selective prelude, the checked exact-numeric preamble, and UTF-8 sanitization.
+func xarRenderGoProgramFull(forms0 any, annotate any, cases any, docs any) (any, any, any, any, any) {
 	r := func() any {
 		// with-arena
+		forms, info := xarT11Prepare(forms0, "go")
 		stats := xarPrescanWithCases(forms, cases)
 		kw := xarGoBuildMangle(forms, alAt(stats, 7))
 		soleMod := xarGoDetectSoleMod(forms)
 		pkgName := xarGoPkgName(soleMod, kw)
-		stbl0 := xarFixPascalCollisions(alPut(alAt(stats, 7), "__kw_go", kw))
+		stbl0 := xarT11Stbl(xarFixPascalCollisions(alPut(alAt(stats, 7), "__kw_go", kw)), info, "go")
 		stbl1 := func() any { if (soleMod == nil) { return stbl0 }; return alPut(stbl0, "__go_sole_mod", soleMod) }()
 		stbl := xarGoPrescanExtras(forms, nil, kw, stbl1)
 		banner := xarGoRenderBanner(stats, pkgName)
 		env0 := xarGoEnvSeedTopDefs(forms, xarGoEnvEmpty(stbl), stbl)
 		body := xarGoRenderTopLoop(forms, stbl, annotate, env0, docs, "t:", 0, nil)
 		prelude := xarGoRenderPrelude(body)
-		out := xarGoFixUtf8(func() any { if (alLen(body) == 0) { return banner }; return alCat(banner, prelude, body) }())
+		numpre := xarT11NumPrelude("go", stbl)
+		out := xarGoFixUtf8(func() any { if (alLen(body) == 0) { return banner }; return alCat(banner, prelude, numpre, body) }())
 		return []any{out, alAt(stats, 0), alAt(stats, 1), alAt(stats, 2), xarCountLines(out)}
 	}()
 	return alAt(r, 0), alAt(r, 1), alAt(r, 2), alAt(r, 3), alAt(r, 4)

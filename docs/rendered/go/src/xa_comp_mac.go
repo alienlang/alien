@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 874 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 889 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1297,6 +1297,12 @@ func xaBuiltinInfoF(name any) any {
 			} else {
 				return nil
 			}
+		case 105:
+			if alEqual(name, "fixnump") {
+				return []any{1, "rt_b_fixnump", "rt_clo_fixnump"}
+			} else {
+				return nil
+			}
 		case 111:
 			if alEqual(name, "format-sexp") {
 				return []any{1, "rt_b_format_sexp", "rt_clo_format_sexp"}
@@ -1629,10 +1635,12 @@ func xaBuiltinInfoI32(name any) any {
 	}
 }
 
-// Builtin table partition (`i*`): `int` conversion, unboxed `i64-vec*`, and fallback to `i32-vec*`.
+// Builtin table partition (`i*`): `int` conversion, the exact-integer predicate, unboxed `i64-vec*`, and fallback to `i32-vec*`.
 func xaBuiltinInfoI(name any) any {
 	if alEqual(name, "int") {
 		return []any{1, "rt_b_int", "rt_clo_int"}
+	} else if alEqual(name, "integerp") {
+		return []any{1, "rt_b_numberp", "rt_clo_numberp"}
 	} else if alEqual(name, "i64-vec-make") {
 		return []any{2, "rt_b_i64_vec_make", "rt_clo_i64_vec_make"}
 	} else if alEqual(name, "i64-vec-from-list") {
@@ -2143,6 +2151,13 @@ func xaBuiltinTypeCtorP(s any) any {
 		alEqual(s, "or"))
 }
 
+// Recognizes the Wave-T11 numeric type names `num` / `number`. They are ordinary built-in types that any
+// declaration may still shadow (a pre-existing `(trait (Num a) ...)` or `(type num i64)` keeps working), so
+// they stay out of the reserved-name list and are recognized as atomic type arguments here instead.
+func xaNumericTypeNameP(s any) any {
+	return (alEqual(s, "num") || alEqual(s, "number"))
+}
+
 // Recognizes reserved built-in type names so generic declarations reject them as type parameter names.
 func xaBuiltinTypeNameP(s any) any {
 	return xaStrIn(
@@ -2188,6 +2203,50 @@ func xaBuiltinTypeNameP(s any) any {
 		"tuple",
 		"future",
 		"or",
+	)
+}
+
+// True for the two Wave-T11 numeric-tower spellings. They name the `num` primitive in every signature, but a
+// user program may still declare a `Num` struct, ADT, alias or trait that shadows them, so they are kept out
+// of `xa-builtin-type-name-p`, which is what guards declaration names.
+func xaNumPrimNameP(s any) any {
+	return (alEqual(s, "num") || alEqual(s, "number"))
+}
+
+// True for every name a type annotation resolves to a primitive: the builtin type names plus `num` and
+// `number`. This is the predicate a type-parameter name is rejected against, so `(trait (Ord num) ...)`,
+// `(def (pick (num Ord)) ...)` and `(impl ((num Show)) ...)` are refused exactly as `alien-eval` and
+// `alien-verify` refuse them.
+func xaPrimTypeNameP(s any) any {
+	return alOr(xaBuiltinTypeNameP(s), func() any { return xaNumPrimNameP(s) })
+}
+
+// True when the program declares a struct, ADT or type alias named `s`. The normalizer is handed two shapes
+// of declaration table: the `__typ_decl:` map macro expansion builds, and the `struct:` / `data:` /
+// ` ?typmeta:` keys of the struct-type table the later passes carry. Only `num` and `number` ever need this
+// question asked, so both shapes are consulted rather than threading a flag through every caller.
+func xaTdeclAnyP(s any, stbl any) any {
+	return ((!(stbl == nil)) &&
+		((!(xaAvlGet(alCat("__typ_decl:", s), stbl) == nil)) ||
+			(!(xaSbGetVal(alCat(" ?typmeta:", s), stbl) == nil)) ||
+			(!(xaSbHasP(alCat("data:", s), stbl) == nil)) ||
+			(!(xaSbHasP(alCat("struct:", s), stbl) == nil))))
+}
+
+// True when `s` names a primitive *here*: as `xa-prim-type-name-p`, except that a `num` or `number` the
+// program declares a struct, ADT or alias for resolves to that declaration instead. Recognition sites ask
+// this one so a user `(struct Num (v i64))` shadows the primitive cleanly.
+func xaPrimTypeNameInP(s any, stbl any, isstypes any) any {
+	return alOr(
+		xaBuiltinTypeNameP(s),
+		func() any {
+			return alAnd(
+				xaNumPrimNameP(s),
+				func() any {
+					return ((xaLookupTdeclInfo(s, stbl, isstypes) == nil) && (xaTdeclAnyP(s, stbl) == nil))
+				},
+			)
+		},
 	)
 }
 
@@ -2247,7 +2306,7 @@ func xaParseTparamsLoop(ps any, nstr any, seen any, acc any) any {
 			if (alEqual(alLen(raw), 0) ||
 				alEqual(alAt(raw, 0), 33) ||
 				(stringFind(raw, "/", 0) >= 0) ||
-				alTruthy(xaBuiltinTypeNameP(low))) {
+				alTruthy(xaPrimTypeNameP(low))) {
 				panic(alCat("Type error: invalid type parameter ", alCat(raw, alCat(" in ", nstr))))
 			} else if (!(xaSbHasP(low, seen) == nil)) {
 				panic(alCat("Type error: duplicate type parameter ", alCat(low, alCat(" in ", nstr))))
@@ -2292,7 +2351,7 @@ func xaParseTparamsOrdLoop(ps any, nstr any, seen_tp any, seen_eff any, acc any)
 						alCons(low, acc),
 					)
 				}
-			} else if alTruthy(xaBuiltinTypeNameP(low)) {
+			} else if alTruthy(xaPrimTypeNameP(low)) {
 				panic(alCat("Type error: invalid type parameter ", alCat(raw, alCat(" in ", nstr))))
 			} else if (!(xaSbHasP(low, seen_tp) == nil)) {
 				panic(alCat("Type error: duplicate type parameter ", alCat(low, alCat(" in ", nstr))))
@@ -2413,7 +2472,7 @@ func xaParseFnTparamsLoop(ps any, nstr any, seen_tp any, seen_eff any, tp_acc an
 						alCons(ename, eff_acc),
 					)
 				}
-			} else if alTruthy(xaBuiltinTypeNameP(low)) {
+			} else if alTruthy(xaPrimTypeNameP(low)) {
 				panic(alCat("Type error: invalid type parameter ", alCat(raw, alCat(" in ", nstr))))
 			} else if (!(xaSbHasP(low, seen_tp) == nil)) {
 				panic(alCat("Type error: duplicate type parameter ", alCat(low, alCat(" in ", nstr))))
@@ -2747,7 +2806,7 @@ func xaIsTypeExprLoop(stk any, stbl any, isstypes any, tpset any, allow_alltp an
 				} else {
 					return nil
 				}
-			} else if alTruthy(xaBuiltinTypeNameP(s)) {
+			} else if alTruthy(xaPrimTypeNameInP(s, stbl, isstypes)) {
 				if (alEqual(s, "values") ||
 					alEqual(s, "struct") ||
 					alEqual(s, "data") ||
@@ -2978,7 +3037,7 @@ func xaNormTypeValidateCore(stk any, stbl any, isstypes any, tpset any, allow_al
 					_ub := xaTypeUniqueBase(s)
 					return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
 				}
-			} else if alTruthy(xaBuiltinTypeNameP(s)) {
+			} else if alTruthy(xaPrimTypeNameInP(s, stbl, isstypes)) {
 				if alEqual(s, "?") {
 					panic("Type error: Type ? expects 1 type argument, got 0")
 				} else if alEqual(s, "or") {
@@ -3007,6 +3066,8 @@ func xaNormTypeValidateCore(stk any, stbl any, isstypes any, tpset any, allow_al
 				td := xaLookupTdeclInfo(s, stbl, isstypes)
 				if ((!(td == nil)) && (nth(1, td) > 0)) {
 					panic(alCat("Type error: Type ", alCat(s, alCat(" expects ", alCat(alStr(nth(1, td)), alCat(func() any { if alEqual(nth(1, td), 1) { return " type argument" }; return " type arguments" }(), ", got 0"))))))
+				} else if ((td == nil) && alTruthy(intarg) && alTruthy(xaNumericTypeNameP(s))) {
+					return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
 				} else if ((td == nil) && alTruthy(intarg)) {
 					if alTruthy(partial) {
 						return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, true)
@@ -3178,7 +3239,7 @@ func xaNormTypeValidateCore(stk any, stbl any, isstypes any, tpset any, allow_al
 					panic(alCat("Type error: invalid type expression ", alStr(expr)))
 				}
 			} else if (td == nil) {
-				if alTruthy(xaBuiltinTypeNameP(hs)) {
+				if alTruthy(xaPrimTypeNameP(hs)) {
 					panic(alCat("Type error: Type ", alCat(hs, alCat(" expects 0 type arguments, got ", alStr(got)))))
 				} else if alTruthy(partial) {
 					return xaNormTypeValidateCore(
@@ -3361,8 +3422,12 @@ func xaNormTypeIn(typ any, stbl any, isstypes any, tpset any, allow_alltp any) a
 	} else if stringp(typ) {
 		if alEqual(typ, "any") {
 			return 0
-		} else if (alEqual(typ, "i64") || alEqual(typ, "int") || alEqual(typ, "fixnum")) {
+		} else if (alEqual(typ, "i64") || alEqual(typ, "fixnum")) {
 			return 1
+		} else if alEqual(typ, "int") {
+			return "int"
+		} else if (alEqual(typ, "num") || alEqual(typ, "number")) {
+			return "num"
 		} else {
 			return typ
 		}
@@ -3371,6 +3436,9 @@ func xaNormTypeIn(typ any, stbl any, isstypes any, tpset any, allow_alltp any) a
 		if (((!(tpset == nil)) && (!(xaSbHasP(s, tpset) == nil))) ||
 			(alTruthy(allow_alltp) && alTruthy(xaAllTparamsHasP(s, stbl, isstypes)))) {
 			return 0
+		} else if (alTruthy(xaNumPrimNameP(s)) &&
+			((!(xaLookupTdeclInfo(s, stbl, isstypes) == nil)) || alTruthy(xaTdeclAnyP(s, stbl)))) {
+			return alCat("struct:", s)
 		} else {
 			return xaNormSymType(s)
 		}
@@ -3417,8 +3485,12 @@ func xaNormTypeIn(typ any, stbl any, isstypes any, tpset any, allow_alltp any) a
 func xaNormSymType(s any) any {
 	if (alEqual(s, "any") || alEqual(s, "t") || alEqual(s, "nil")) {
 		return 0
-	} else if (alEqual(s, "i64") || alEqual(s, "int") || alEqual(s, "fixnum")) {
+	} else if (alEqual(s, "i64") || alEqual(s, "fixnum")) {
 		return 1
+	} else if alEqual(s, "int") {
+		return "int"
+	} else if (alEqual(s, "num") || alEqual(s, "number")) {
+		return "num"
 	} else if (alEqual(s, "f64") || alEqual(s, "float")) {
 		return "f64"
 	} else if (alEqual(s, "bool") || alEqual(s, "boolean")) {
@@ -3553,11 +3625,26 @@ func xaTypVecnCompatP(t1 any, t2 any) any {
 	}
 }
 
+// Exact-integer and numeric widening of the mono pass's descriptors: `i64 <: int <: num` and `f64 <: num`
+// hold one way only, so a `num` or `int` actual never satisfies a narrower `i64`/`f64` slot and only a
+// predicate refinement (`fixnump`, `integerp`, `f64p`) can recover the narrower type.
+func xaTypNumWidenOkP(t1 any, t2 any) any {
+	if alEqual(t2, "num") {
+		return (alEqual(t1, 1) || alEqual(t1, "int") || alEqual(t1, "f64") || alEqual(t1, "num"))
+	} else if alEqual(t2, "int") {
+		return (alEqual(t1, 1) || alEqual(t1, "int"))
+	} else {
+		return nil
+	}
+}
+
 // Gradual type compatibility predicate for non-optional base types: `any` matches all, structs/tuples match `vec`, and `list`/`pair` interoperate.
 func xaTypCompatCoreP(t1 any, t2 any) any {
 	if (alEqual(t1, 0) || alEqual(t2, 0)) {
 		return true
 	} else if alEqual(t1, t2) {
+		return true
+	} else if alTruthy(xaTypNumWidenOkP(t1, t2)) {
 		return true
 	} else if (alTruthy(xaTypIsVecnP(t1)) || alTruthy(xaTypIsVecnP(t2))) {
 		return xaTypVecnCompatP(t1, t2)
@@ -3597,7 +3684,7 @@ func xaTypCompatP(t1 any, t2 any) any {
 	} else if (alEqual(t1, "nil") && alTruthy(xaNormOrDescP(t2))) {
 		return xaTypNilOkSomeP(alTail(t2))
 	} else if alTruthy(xaNormOrDescP(t2)) {
-		return xaTypCompatSomeP(alTail(t2), t1)
+		return xaTypCompatIntoSomeP(alTail(t2), t1)
 	} else if alTruthy(xaNormOrDescP(t1)) {
 		return xaTypCompatSomeP(alTail(t1), t2)
 	} else if (pairp(t2) && alEq(alHead(t2), alSym("opt"))) {
@@ -3627,6 +3714,18 @@ func xaTypCompatP(t1 any, t2 any) any {
 		)
 	} else {
 		return xaTypCompatCoreP(t1, t2)
+	}
+}
+
+// Tests whether actual type `ta` is mono-compatible with some member of an expected union descriptor,
+// keeping the widening direction (`i64` flows into `(or int str)`, `int` does not flow into `(or i64 str)`).
+func xaTypCompatIntoSomeP(ms any, ta any) any {
+	if (ms == nil) {
+		return nil
+	} else if alTruthy(xaTypCompatP(ta, alHead(ms))) {
+		return true
+	} else {
+		return xaTypCompatIntoSomeP(alTail(ms), ta)
 	}
 }
 
@@ -3897,6 +3996,8 @@ func xaTypBuiltinRetBool(hname any, argc any) any {
 			"not",
 			"pairp",
 			"numberp",
+			"integerp",
+			"fixnump",
 			"stringp",
 			"symbolp",
 			"vecp",
@@ -12981,14 +13082,59 @@ func xaModTraitDeclName(f any, mname any) any {
 	}
 }
 
+// Recognizes a Wave-T11 default method entry of a trait body, `(def le ((x a) (y a)) -> bool ...)` (also
+// spelled `defun`), whose member name is its second element and not its head. A trait method is always a
+// member of the trait, so the private `def-` and `defun-local` heads are not default method entries and
+// `xa-tr-chk-trait-entry` rejects a trait that uses one.
+func xaModTraitDefEntryP(m any) any {
+	return alAnd(
+		pairp(m),
+		func() any {
+			return alAnd(
+				symbolp(alHead(m)),
+				func() any {
+					return alAnd(
+						(!(alHead(m) == nil)),
+						func() any {
+							return alAnd(
+								xaTrTraitDefHeadP(stringDowncase(alStr(alHead(m)))),
+								func() any {
+									return (pairp(alTail(m)) && symbolp(nth(1, m)) && (!(nth(1, m) == nil)))
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
 // Lowercase method names a module trait declares, each a member of the module callable as `m/<method>`; a
-// malformed method is left for the trait validator to report.
+// default method contributes its own name (`le`), never the `def` head that introduces it, so a defaulted
+// method is exported, kept private and imported exactly as a declared one is. The `:super` clause and its
+// operand name no method and are skipped; a malformed method is left for the trait validator to report.
 func xaModTraitMethodNames(ms any, mname any, acc any) any {
 	if (pairp(ms) == nil) {
 		return reverse(acc)
+	} else if alTruthy(xaTrSuperKwP(alHead(ms))) {
+		return xaModTraitMethodNames(
+			func() any { if pairp(alTail(ms)) { return alTail(alTail(ms)) }; return nil }(),
+			mname,
+			acc,
+		)
 	} else {
 		m := alHead(ms)
-		mh := func() any { if pairp(m) { return alHead(m) }; return nil }()
+		_pv := xaTrChkTraitEntry(m, alCat("in module ", mname))
+		mh := func() any {
+			if alTruthy(xaModTraitDefEntryP(m)) {
+				return nth(1, m)
+			} else if pairp(m) {
+				return alHead(m)
+			} else {
+				return nil
+			}
+		}()
 		return xaModTraitMethodNames(
 			alTail(ms),
 			mname,
@@ -16590,9 +16736,15 @@ func xaModRwTraitMsig(rest any, lex any, env any) any {
 }
 
 // Qualifies one `(m ((x a) ...) -> R ...)` trait method declaration: its name becomes a member of the enclosing
-// module and every type and contract expression is resolved in the module's scope.
+// module and every type and contract expression is resolved in the module's scope. A Wave-T11 default method
+// `(def le ((x a) (y a)) -> bool ...)` is qualified like an impl method, so the module prefix lands on the
+// method name (`m/le`, a real exported member) and never on the `def` keyword that heads the entry.
 func xaModRwTraitMethod(m any, curmod any, tpset any, env any, tdisp any) any {
-	if (alAnd(
+	if (xaTrChkTraitEntry(m, tdisp) == nil) {
+		return m
+	} else if alTruthy(xaModTraitDefEntryP(m)) {
+		return xaModRwImplMethod(m, curmod, xaModEnvWithTpset(env, tpset), tdisp)
+	} else if (alAnd(
 		pairp(m),
 		func() any {
 			return alAnd(
@@ -16618,10 +16770,23 @@ func xaModRwTraitMethod(m any, curmod any, tpset any, env any, tdisp any) any {
 	}
 }
 
-// Qualifies every method declaration of one trait.
+// Qualifies every method declaration of one trait, parsing an optional `:super <spec>` clause rather than
+// mistaking the keyword's spec for a method declaration. The spec's trait names resolve in the module's own
+// scope, so `:super (Eq a)` written inside `(module m ...)` becomes `:super (m/Eq a)` and `:super (m1/Eq a)`
+// keeps the one canonical identity of the imported trait; `((Eq a) (Show a))` resolves each entry. Neither the
+// `:super` keyword nor any entry of its spec is ever qualified as a trait method.
 func xaModRwTraitMethods(ms any, curmod any, tpset any, env any, tdisp any, acc any) any {
 	if (pairp(ms) == nil) {
 		return reverse(acc)
+	} else if (alTruthy(xaTrSuperKwP(alHead(ms))) && pairp(alTail(ms))) {
+		return xaModRwTraitMethods(
+			alTail(alTail(ms)),
+			curmod,
+			tpset,
+			env,
+			tdisp,
+			alCons(xaModRwSuperSpec(nth(1, ms), env), alCons(alHead(ms), acc)),
+		)
 	} else {
 		return xaModRwTraitMethods(
 			alTail(ms),
@@ -16631,6 +16796,41 @@ func xaModRwTraitMethods(ms any, curmod any, tpset any, env any, tdisp any, acc 
 			tdisp,
 			alCons(xaModRwTraitMethod(alHead(ms), curmod, tpset, env, tdisp), acc),
 		)
+	}
+}
+
+// Resolves the trait names of a `:super` clause spec in the module's scope. A single `(Eq a)` entry and the
+// `((Eq a) (Show a))` list of several are told apart exactly as `xa-tr-split-super` tells them apart, by
+// whether the spec's first element is the trait name or a nested entry; a malformed spec is left for the
+// trait validator to report.
+func xaModRwSuperSpec(spec any, env any) any {
+	if (alAnd(pairp(spec), func() any { return xaProperListP(spec) }) == nil) {
+		return spec
+	} else if symbolp(alHead(spec)) {
+		return xaModRwSuperEntry(spec, env)
+	} else {
+		return xaModRwSuperList(spec, env, nil)
+	}
+}
+
+// Resolves each entry of a multi-supertrait `:super` spec.
+func xaModRwSuperList(es any, env any, acc any) any {
+	if (es == nil) {
+		return reverse(acc)
+	} else if (!pairp(es)) {
+		return xaRevPrepend(acc, es)
+	} else {
+		return xaModRwSuperList(alTail(es), env, alCons(xaModRwSuperEntry(alHead(es), env), acc))
+	}
+}
+
+// Resolves one `(Super a)` entry of a `:super` clause: only the trait name is qualified, the declaring trait's
+// own type parameter stays exactly as written.
+func xaModRwSuperEntry(e any, env any) any {
+	if (pairp(e) && alTruthy(xaProperListP(e)) && symbolp(alHead(e)) && (!(alHead(e) == nil))) {
+		return alCons(xaModRwSym(alHead(e), nil, nil, env), alTail(e))
+	} else {
+		return e
 	}
 }
 
@@ -16712,11 +16912,22 @@ func xaModRwImplMethods(ds any, curmod any, env any, tdisp any, acc any) any {
 	}
 }
 
-// Qualifies an `(impl (Trait Type) ...)` declaration: the trait name resolves through the module's own
+// Qualifies an `(impl ...)` declaration, concrete or parameterized. The two spellings are told apart by the
+// one shared predicate Pass A uses (`xa-tr-pimpl-form-p`), so module flattening and trait lowering can never
+// disagree about which shape a form has.
+func xaModRwImplForm(f any, env any) any {
+	if alTruthy(xaTrPimplFormP(f)) {
+		return xaModRwPimplForm(f, env)
+	} else {
+		return xaModRwCimplForm(f, env)
+	}
+}
+
+// Qualifies a concrete `(impl (Trait Type) ...)` declaration: the trait name resolves through the module's own
 // declarations and imports to the one canonical identity `m/Trait` (rejecting a trait module `m` keeps private),
 // and the target type through the same type scope every signature uses, so one `(trait, type)` pair names one
 // impl across the whole program wherever either side was declared.
-func xaModRwImplForm(f any, env any) any {
+func xaModRwCimplForm(f any, env any) any {
 	curmod := nth(0, env)
 	hdr := func() any { if pairp(alTail(f)) { return nth(1, f) }; return nil }()
 	_sh := func() any {
@@ -16736,6 +16947,71 @@ func xaModRwImplForm(f any, env any) any {
 	nty := xaModRwType(nth(1, hdr), nil, env)
 	nds := xaModRwImplMethods(alTail(alTail(f)), curmod, env, tdisp, nil)
 	return alCons(alHead(f), alCons([]any{ntr, nty}, nds))
+}
+
+// Qualifies a parameterized `(impl ((a Trait) ...) (Trait (C a ...)) (def method ...) ...)` declaration, the
+// bare `(impl (a) ...)` spelling of an unconstrained parameter included. The impl's own type parameters are
+// put in scope first, so they stay unqualified in the target type and in every method signature, while each
+// constraint trait, the header trait and the target constructor resolve exactly as in a concrete impl. Before
+// Wave-T11 this form fell into the concrete shape check and failed any program that declared a module.
+func xaModRwPimplForm(f any, env any) any {
+	curmod := nth(0, env)
+	tpsraw := nth(1, f)
+	hdr := nth(2, f)
+	_sh := func() any {
+		if (alTruthy(xaProperListP(f)) &&
+			alTruthy(xaProperListP(tpsraw)) &&
+			alTruthy(xaProperListP(hdr)) &&
+			symbolp(alHead(hdr)) &&
+			pairp(alTail(hdr)) &&
+			(alTail(alTail(hdr)) == nil)) {
+			return true
+		} else {
+			panic("Impl error: expected (impl ((a Trait) ...) (Trait (C a ...)) (def method ...) ...)")
+		}
+	}()
+	tpset := xaModPimplTpSet(tpsraw, xaNthSafe(11, env))
+	env1 := xaModEnvWithTpset(env, tpset)
+	tdisp := stringDowncase(alStr(alHead(hdr)))
+	ntps := xaModRwPimplTps(tpsraw, env, nil)
+	ntr := xaModRwSym(alHead(hdr), nil, nil, env)
+	nty := xaModRwType(nth(1, hdr), tpset, env1)
+	nds := xaModRwImplMethods(alTail(alTail(alTail(f))), curmod, env1, tdisp, nil)
+	return alCons(alHead(f), alCons(ntps, alCons([]any{ntr, nty}, nds)))
+}
+
+// Collects the type-parameter names a parameterized impl declares, the bare `a` and the constrained
+// `(a Trait ...)` spellings alike, onto the enclosing type-parameter scope.
+func xaModPimplTpSet(ps any, acc any) any {
+	if (pairp(ps) == nil) {
+		return acc
+	} else {
+		return xaModPimplTpSet(
+			alTail(ps),
+			func() any {
+				p := alHead(ps)
+				if (symbolp(p) && (!(p == nil))) {
+					return xaAvlPut(stringDowncase(alStr(p)), true, acc)
+				} else if (pairp(p) && symbolp(alHead(p)) && (!(alHead(p) == nil))) {
+					return xaAvlPut(stringDowncase(alStr(alHead(p))), true, acc)
+				} else {
+					return acc
+				}
+			}(),
+		)
+	}
+}
+
+// Resolves the trait names constraining each type parameter of a parameterized impl through the module's
+// scope, leaving a bare or malformed parameter for the trait validator to report.
+func xaModRwPimplTps(ps any, env any, acc any) any {
+	if (ps == nil) {
+		return reverse(acc)
+	} else if (!pairp(ps)) {
+		return xaRevPrepend(acc, ps)
+	} else {
+		return xaModRwPimplTps(alTail(ps), env, alCons(xaModRwHdrTcon(alHead(ps), env), acc))
+	}
 }
 
 // Explicit-stack Pass 2 of module expansion returning `(rewritten-forms . top-unqual)`: flattens `module` bodies,
@@ -18529,7 +18805,7 @@ func xaTaValidTparamsP(tps any, seen any) any {
 				} else {
 					return xaTaValidTparamsP(alTail(tps), xaAvlPut(low, true, seen))
 				}
-			} else if alTruthy(xaBuiltinTypeNameP(low)) {
+			} else if alTruthy(xaPrimTypeNameP(low)) {
 				return nil
 			} else if (!(xaSbHasP(low, seen) == nil)) {
 				return nil
@@ -19017,7 +19293,7 @@ func xaTaCheckTarget(etgt any, declstbl any, tpset any) any {
 		s := stringDowncase(alStr(etgt))
 		if ((alLen(s) > 0) && alEqual(alAt(s, 0), 33)) {
 			return true
-		} else if alTruthy(xaBuiltinTypeNameP(s)) {
+		} else if alTruthy(xaPrimTypeNameInP(s, declstbl, nil)) {
 			if (alEqual(s, "values") ||
 				alEqual(s, "struct") ||
 				alEqual(s, "data") ||
