@@ -17814,7 +17814,15 @@ def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
     t1 = xa_air_m4b_tramp_try_unwind_ir_td(t0, tc_r15_p, (lib_p if al_truthy(lib_p) else has_ffi))
     t2 = xa_air_m4b_tramp_par_sb_ir_opts(t1, tc_r15_p)
     tramp_ir = xa_append_fast(reverse(xa_air_m4b_tramp_shani_ir(t2)), tail(pswap))
-    exp_ir = xa_obj_x64_emit_tramps_td(exps, lib_pfx, tgt_desc, fn_lbl_map, None)
+    exp_ir = xa_be_x64_emit_export_c_tramps_td(
+        exps,
+        lib_pfx,
+        tgt_desc,
+        fn_lbl_map,
+        lib_p,
+        xa_air_mod_funcs(lmod),
+        u_irs
+    )
     cb_ir = xa_be_x64_emit_callback_tramps(xa_obj_norm_cbs_for_x64_loop(cbs, None), tgt_desc, fn_lbl_map)
     sa_p = xa_obj_sa_anchor_p(lib_p, exps, cbs)
     sa_slots_p = ((tc_r15_p if al_truthy(tc_r15_p) else win64_p) if al_truthy(sa_p) else None)

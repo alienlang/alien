@@ -20332,7 +20332,7 @@ function xaObjFinishX64(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, exp
   const t1 = xaAirM4bTrampTryUnwindIrTd(t0, tcR15P, (al_truthy(libP) ? libP : hasFfi));
   const t2 = xaAirM4bTrampParSbIrOpts(t1, tcR15P);
   const trampIr = xaAppendFast(reverse(xaAirM4bTrampShaniIr(t2)), tail(pswap));
-  const expIr = xaObjX64EmitTrampsTd(exps, libPfx, tgtDesc, fnLblMap, null);
+  const expIr = xaBeX64EmitExportCTrampsTd(exps, libPfx, tgtDesc, fnLblMap, libP, xaAirModFuncs(lmod), uIrs);
   const cbIr = xaBeX64EmitCallbackTramps(xaObjNormCbsForX64Loop(cbs, null), tgtDesc, fnLblMap);
   const saP = xaObjSaAnchorP(libP, exps, cbs);
   const saSlotsP = (al_truthy(saP) ? (al_truthy(tcR15P) ? tcR15P : win64P) : null);
