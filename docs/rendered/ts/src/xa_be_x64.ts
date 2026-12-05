@@ -10741,6 +10741,8 @@ export function xaBeX64SysNum(sname: unknown): unknown {
     return 10n;
   } else if (al_equal(sname, "munmap")) {
     return 11n;
+  } else if (al_equal(sname, "madvise")) {
+    return 28n;
   } else if (al_equal(sname, "brk")) {
     return 12n;
   } else if (al_equal(sname, "rt_sigaction")) {

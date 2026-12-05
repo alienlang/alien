@@ -515,6 +515,22 @@ pub fn xa_air_rt_pal_core_routines() -> Val {
         ],
         vec![
             sym("routine"),
+            "rt_pal_madvise",
+            vec![vec![sym("addr"), sym("i64")], vec![sym("sz"), sym("i64")], vec![sym("advice"), sym("i64")]],
+            sym("->"),
+            vec![sym("i64")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("impl"),
+                vec![sym("apple"), vec![sym("ret"), 0]],
+                vec![
+                    sym("portable"),
+                    vec![sym("ret"), vec![sym("sys"), sym("madvise"), sym("addr"), sym("sz"), sym("advice")]]
+                ]
+            ]
+        ],
+        vec![
+            sym("routine"),
             "rt_pal_mmap_file_ro",
             vec![vec![sym("fd"), sym("i64")], vec![sym("sz"), sym("i64")]],
             sym("->"),

@@ -8071,6 +8071,7 @@ xa_air_rt_w2p_pool_routines() ->
                             [progn, ['set!', ssz, 16777216], ['set!', mfl, 34], ['set!', ns, [sys, mmap, 0, ssz, 3, 34, -1, 0]]]
                         ],
                         ['if', ['or', ['<=', ns, 0], ['u>', ns, -4096]], [ret, 0]],
+                        ['if', ['==', mfl, 16418], ['call-void', "rt_w1s_thp_hint", ns, ssz, 0]],
                         [
                             'let',
                             [[os, i64, 0], [oe, i64, 0]],
@@ -9453,6 +9454,7 @@ xa_air_rt_w2p_pool_routines() ->
                                             ['call-void', "rt_w2p_pool_init_abort", 0, plk]
                                         ]
                                     ],
+                                    ['if', ['==', mfl, 16418], ['call-void', "rt_w1s_thp_hint", ns, wsz, 0]],
                                     [
                                         'let',
                                         [[os, i64, 0], [oe, i64, 0]],

@@ -11347,6 +11347,8 @@ func xaBeX64SysNum(sname any) any {
 		return 10
 	} else if alEqual(sname, "munmap") {
 		return 11
+	} else if alEqual(sname, "madvise") {
+		return 28
 	} else if alEqual(sname, "brk") {
 		return 12
 	} else if alEqual(sname, "rt_sigaction") {

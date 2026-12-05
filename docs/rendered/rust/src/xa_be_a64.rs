@@ -18407,6 +18407,8 @@ pub fn xa_be_a64_sys_num(sname: Val) -> Val {
         214
     } else if (sname == "munmap") {
         215
+    } else if (sname == "madvise") {
+        233
     } else if (sname == "clone") {
         220
     } else if (sname == "execve") {
