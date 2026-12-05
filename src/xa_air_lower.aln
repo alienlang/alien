@@ -641,7 +641,8 @@
 (def xa-air-l-guard-kind-sym (s)
   (let ((low (string-downcase s)))
     (cond
-      ((or (equal low "i64") (equal low "int") (equal low "fixnum") (equal low "fix")) "fix")
+      ((or (equal low "i64") (equal low "fixnum") (equal low "fix")) "fix")
+      ((or (equal low "int") (equal low "integer")) "int")
       ((or (equal low "num") (equal low "number")) "number")
       ((or (equal low "str") (equal low "string")) "string")
       ((or (equal low "sym") (equal low "symbol")) "symbol")
@@ -1665,8 +1666,16 @@
 ;;; 4. Builtin, Primitive & Refinement Tables
 ;;; ============================================================================
 
-;; Map a single-argument type predicate builtin (e.g. `pairp`, `f64p`) to its AIR `h.is` kind name. `__xa_fixp` is
-;; the fixnum test that only compiler-synthesized guards use (user code cannot name `__xa_` operators).
+;; Builtins the lowerer expands inline rather than via a runtime `rt_clo_*` symbol. `fixnump` is the whole list:
+;; direct calls lower to one `h.is fix` tag test on x86-64 and AArch64, and value-position references synthesize
+;; a zero-capture pure lambda `(lambda (__xa_fp_x) (__xa_b_fixnump __xa_fp_x))` so `(map fixnump xs)` and
+;; Phase 19 builtin parity work without adding a runtime template entry.
+(def xa-air-l-inline-only-builtin-p (bnm)
+  (equal bnm "fixnump"))
+
+;; Map a single-argument type predicate builtin (e.g. `pairp`, `f64p`) to its AIR `h.is` kind name. `fixnump`
+;; and the compiler-synthesized `__xa_fixp` (user code cannot name `__xa_` operators) share the one-op `fix`
+;; tag test, so `fixnump` needs no runtime routine and no x86-64 template entry of its own.
 (def xa-air-l-pred-kind (hn)
   (cond
     ((equal hn "pairp") "pair")
@@ -1685,7 +1694,7 @@
     ((equal hn "i32-vecp") "i32-vec")
     ((equal hn "u8-vecp") "u8-vec")
     ((equal hn "futurep") "future")
-    ((equal hn "__xa_fixp") "fix")
+    ((or (equal hn "fixnump") (equal hn "__xa_fixp")) "fix")
     (t nil)))
 
 ;; Map a binary comparison builtin (generic, fixnum, `eq`, `equal`) to its AIR-H `b1`-producing opcode.
@@ -2068,16 +2077,20 @@
     (cons env st)))
 
 ;; Emit `h.check` runtime guards for each non-nil parameter guard slot on a self-tail-call edge so
-;; recursive iterations enforce declared scalar parameter types identically to function entry.
+;; recursive iterations enforce declared scalar parameter types identically to function entry. A descriptor
+;; with no single AIR kind (the `int` union) re-enforces through the same member chain function entry uses.
 (def xa-air-l-apply-pguards-loop (vnames pguards st acc)
   (cond
     ((or (null vnames) (null pguards))
      (cons (xa-rev-prepend acc vnames) st))
     ((null (car pguards))
      (xa-air-l-apply-pguards-loop (cdr vnames) (cdr pguards) st (cons (car vnames) acc)))
-    (t
+    ((stringp (xa-air-l-gk-expand (car pguards)))
      (let ((r (xa-air-l-emit1 "pg" "val" "h.check"
-                (list (list 'imm-kind (car pguards)) (list 'var (car vnames))) st)))
+                (list (list 'imm-kind (xa-air-l-gk-expand (car pguards))) (list 'var (car vnames))) st)))
+       (xa-air-l-apply-pguards-loop (cdr vnames) (cdr pguards) (cdr r) (cons (car r) acc))))
+    (t
+     (let ((r (xa-air-l-emit-one-retguard-nonopt (car vnames) (xa-air-l-gk-expand (car pguards)) st)))
        (xa-air-l-apply-pguards-loop (cdr vnames) (cdr pguards) (cdr r) (cons (car r) acc))))))
 
 ;; Build a plain conditional `br` terminator without mutable-variable block arguments for local guard checks.
@@ -2238,28 +2251,50 @@
 
 ;; Emit one non-optional return-type guard (scalar `h.check`, boxed/raw struct, ADT, `pvec`, `tup`, or `(or ...)`
 ;; union) on `v`; a nested `(opt ...)` descriptor goes back through the nullable wrapper.
-(def xa-air-l-emit-one-retguard-nonopt (v gk st)
-  (cond
-    ((stringp gk)
-     (xa-air-l-emit1 "rg" "val" "h.check"
-       (list (list 'imm-kind gk) (list 'var v)) st))
-    ((xa-air-l-gk-or-p gk) (xa-air-l-emit-or-retguard v (cdr gk) st))
-    ((and (pairp gk) (eq (car gk) 'opt)) (xa-air-l-emit-one-retguard v gk st))
-    ((and (pairp gk) (eq (car gk) 'adt))
-     (xa-air-l-emit-adt-retguard v (nth 1 gk) (nth 2 gk) nil nil st))
-    ((and (pairp gk) (or (eq (car gk) 'struct) (eq (car gk) 'raw-f64-struct) (eq (car gk) 'raw-i64-struct)))
-     (xa-air-l-emit-struct-retguard v gk nil nil st))
-    ((and (pairp gk) (eq (car gk) 'pvec))
-     (xa-air-l-emit-pvec-retguard v nil nil st))
-    ((and (pairp gk) (eq (car gk) 'tup))
-     (xa-air-l-emit-tup-retguard v (nth 1 gk) nil nil st))
-    ((xa-air-l-gk-tvec-p gk)
-     (xa-air-l-emit-tvec-retguard v (nth 1 gk) (nth 2 gk) nil nil st))
-    (t (cons v st))))
+(def xa-air-l-emit-one-retguard-nonopt (v gk0 st)
+  (let ((gk (xa-air-l-gk-expand gk0)))
+    (cond
+      ((stringp gk)
+       (xa-air-l-emit1 "rg" "val" "h.check"
+         (list (list 'imm-kind gk) (list 'var v)) st))
+      ((xa-air-l-gk-or-p gk) (xa-air-l-emit-or-retguard v (cdr gk) st))
+      ((and (pairp gk) (eq (car gk) 'opt)) (xa-air-l-emit-one-retguard v gk st))
+      ((and (pairp gk) (eq (car gk) 'adt))
+       (xa-air-l-emit-adt-retguard v (nth 1 gk) (nth 2 gk) nil nil st))
+      ((and (pairp gk) (or (eq (car gk) 'struct) (eq (car gk) 'raw-f64-struct) (eq (car gk) 'raw-i64-struct)))
+       (xa-air-l-emit-struct-retguard v gk nil nil st))
+      ((and (pairp gk) (eq (car gk) 'pvec))
+       (xa-air-l-emit-pvec-retguard v nil nil st))
+      ((and (pairp gk) (eq (car gk) 'tup))
+       (xa-air-l-emit-tup-retguard v (nth 1 gk) nil nil st))
+      ((xa-air-l-gk-tvec-p gk)
+       (xa-air-l-emit-tvec-retguard v (nth 1 gk) (nth 2 gk) nil nil st))
+      (t (cons v st)))))
 
 ;; True for a union guard descriptor `(cons 'or members)`: the value must satisfy at least one member.
 (def xa-air-l-gk-or-p (gk)
   (and (pairp gk) (eq (car gk) 'or)))
+
+;; True for the `int` guard descriptor (spelled `int` or `integer` in source): the Alien integer type, whose
+;; values are the 61-bit tagged fixnums and the heap BigInts alike, never an `f64`. It is kept as a descriptor
+;; string rather than an AIR kind because no single header kind covers both representations, so the closed-world
+;; analysis can still reason about it while `xa-air-l-gk-expand` turns it into a test at every emission site.
+(def xa-air-l-gk-int-p (gk)
+  (and (stringp gk) (or (equal gk "int") (equal gk "integer"))))
+
+;; Expand a scalar guard descriptor into one an emitter can lower directly: `int` becomes the `(or fix bigint)`
+;; union matching `integerp` (a BigInt argument must never trap), `num` the `number` kind matching `numberp`
+;; (fixnum, BigInt or `f64`), and every other descriptor passes through untouched. Both expansions use only
+;; kinds `h.is` already lowers, so x86-64 and AArch64, `-O1` and `-O2` enforce the identical test.
+(def xa-air-l-gk-expand (gk)
+  (cond
+    ((xa-air-l-gk-int-p gk) (list 'or "fix" "bigint"))
+    ((and (stringp gk) (equal gk "num")) "number")
+    (t gk)))
+
+;; True for the kinds the `int` guard accepts: a tagged fixnum or a heap BigInt (never `f64`).
+(def xa-air-l-int-kind-p (k)
+  (or (equal k "fix") (equal k "bigint")))
 
 ;; True for the head symbol of a composite guard descriptor, so a descriptor carried as the cdr of a dotted
 ;; `(cons 'opt inner)` is recognized as the whole inner descriptor and never read as a one-element list.
@@ -2302,20 +2337,21 @@
 
 ;; Emit one guard descriptor as a test on `v` branching to `bok` (passes) or `bfail` (fails), never trapping:
 ;; the building block union members chain through. An unrecognized descriptor jumps to `bok` (no check).
-(def xa-air-l-emit-guard-test-br (v gk bok bfail st)
-  (cond
-    ((equal gk 1) (xa-air-l-emit-kind-test-br v "fix" bok bfail st))
-    ((stringp gk) (xa-air-l-emit-kind-test-br v gk bok bfail st))
-    ((not (pairp gk)) (xa-air-l-emit-guard-jump v bok st))
-    ((eq (car gk) 'or) (xa-air-l-emit-or-members-br v (cdr gk) bok bfail st))
-    ((eq (car gk) 'opt) (xa-air-l-emit-opt-test-br v (xa-air-l-gk-opt-inner gk) bok bfail st))
-    ((eq (car gk) 'adt) (xa-air-l-emit-adt-retguard v (nth 1 gk) (nth 2 gk) bok bfail st))
-    ((or (eq (car gk) 'struct) (eq (car gk) 'raw-f64-struct) (eq (car gk) 'raw-i64-struct))
-     (xa-air-l-emit-struct-retguard v gk bok bfail st))
-    ((eq (car gk) 'pvec) (xa-air-l-emit-pvec-retguard v bok bfail st))
-    ((eq (car gk) 'tup) (xa-air-l-emit-tup-retguard v (nth 1 gk) bok bfail st))
-    ((eq (car gk) 'tvec) (xa-air-l-emit-tvec-retguard v (nth 1 gk) (nth 2 gk) bok bfail st))
-    (t (xa-air-l-emit-guard-jump v bok st))))
+(def xa-air-l-emit-guard-test-br (v gk0 bok bfail st)
+  (let ((gk (xa-air-l-gk-expand gk0)))
+    (cond
+      ((equal gk 1) (xa-air-l-emit-kind-test-br v "fix" bok bfail st))
+      ((stringp gk) (xa-air-l-emit-kind-test-br v gk bok bfail st))
+      ((not (pairp gk)) (xa-air-l-emit-guard-jump v bok st))
+      ((eq (car gk) 'or) (xa-air-l-emit-or-members-br v (cdr gk) bok bfail st))
+      ((eq (car gk) 'opt) (xa-air-l-emit-opt-test-br v (xa-air-l-gk-opt-inner gk) bok bfail st))
+      ((eq (car gk) 'adt) (xa-air-l-emit-adt-retguard v (nth 1 gk) (nth 2 gk) bok bfail st))
+      ((or (eq (car gk) 'struct) (eq (car gk) 'raw-f64-struct) (eq (car gk) 'raw-i64-struct))
+       (xa-air-l-emit-struct-retguard v gk bok bfail st))
+      ((eq (car gk) 'pvec) (xa-air-l-emit-pvec-retguard v bok bfail st))
+      ((eq (car gk) 'tup) (xa-air-l-emit-tup-retguard v (nth 1 gk) bok bfail st))
+      ((eq (car gk) 'tvec) (xa-air-l-emit-tvec-retguard v (nth 1 gk) (nth 2 gk) bok bfail st))
+      (t (xa-air-l-emit-guard-jump v bok st)))))
 
 ;; Emit a short-circuiting chain of union member tests: the first member that accepts `v` jumps to `bok`, and
 ;; the last member's failure falls through to `bfail`. An empty member list carries no check.
@@ -2481,6 +2517,9 @@
               ((null g0) "any")
               ;; strbuf has an inline AIR kind check but no compact trampoline code.
               ((equal g0 "strbuf") 'unsupported)
+              ;; `int` is a two-kind union with no `rt_tail_guard` descriptor code, so the caller emits the
+              ;; explicit member chain instead of folding the guard into the tail-call trampoline.
+              ((xa-air-l-gk-int-p g0) 'unsupported)
               ((stringp g0) g0)
               (t 'unsupported))))
          (t 'unsupported)))
@@ -3409,6 +3448,8 @@
                           ((stringp rg0)
                            (cond
                              ((equal rg0 "fix") "fix")
+                             ;; The `int` guard proves `fix` or `bigint`, so no single kind fact holds.
+                             ((xa-air-l-gk-int-p rg0) nil)
                              ((not (null (xa-air-kind-info rg0))) (list "kind" rg0))
                              (t nil)))
                           ((pairp rg0)
@@ -5879,6 +5920,11 @@
                  (st0 (xa-air-l-st-add-cap st fcaps))
                  (r (xa-air-l-emit1-attrs "clo" "val" "h.clo.new" (list (list 'imm-sym nm)) attrs st0)))
             (xa-air-l-return (list 'ok (car r)) in-tail want-mv kstk (cdr r))))
+         ((and (xa-air-l-builtin-sym-p bnm) (xa-air-l-inline-only-builtin-p bnm))
+          (let ((lr (xa-air-l-lower-lambda (list '__xa_fp_x) (list (list (sym (cat "__xa_b_" bnm)) '__xa_fp_x)) nil st)))
+            (if (xa-air-err-p (car lr))
+              (xa-air-l-cont (list 'err (cdr (car lr))) kstk (cdr lr))
+              (xa-air-l-return (list 'ok (cdr (car lr))) in-tail want-mv kstk (cdr lr)))))
          ((xa-air-l-builtin-sym-p bnm)
           ;; A first-class funcall/apply closure needs no `dyn` where indirect calls are already verified pure, exactly
           ;; like a direct (funcall f ...) on an unknown f (xa-air-l-plan-builtin-opts).
@@ -6974,17 +7020,23 @@
     (t (xa-air-l-has-nonnil-p (cdr xs)))))
 
 ;; Emit `h.check` instructions in the entry block for each typed parameter guard, passing checked SSA
-;; values into `body_0`.
+;; values into `body_0`. A descriptor with no single AIR kind (the `int` union) lowers to the same
+;; short-circuiting member chain a return guard uses, trapping `type` when no member accepts the value.
 (def xa-air-l-emit-param-guards-loop (params pguards st arg-acc)
   (if (null params)
     (cons (reverse arg-acc) st)
     (let ((pnm (nth 0 (car params)))
-          (gk (car pguards)))
-      (if (null gk)
-        (xa-air-l-emit-param-guards-loop (cdr params) (cdr pguards) st (cons pnm arg-acc))
-        (let ((r (xa-air-l-emit1 (cat pnm "_g") "val" "h.check"
-                   (list (list 'imm-kind gk) (list 'var pnm)) st)))
-          (xa-air-l-emit-param-guards-loop (cdr params) (cdr pguards) (cdr r) (cons (car r) arg-acc)))))))
+          (gk (xa-air-l-gk-expand (car pguards))))
+      (cond
+        ((null gk)
+         (xa-air-l-emit-param-guards-loop (cdr params) (cdr pguards) st (cons pnm arg-acc)))
+        ((stringp gk)
+         (let ((r (xa-air-l-emit1 (cat pnm "_g") "val" "h.check"
+                    (list (list 'imm-kind gk) (list 'var pnm)) st)))
+           (xa-air-l-emit-param-guards-loop (cdr params) (cdr pguards) (cdr r) (cons (car r) arg-acc))))
+        (t
+         (let ((r (xa-air-l-emit-one-retguard-nonopt pnm gk st)))
+           (xa-air-l-emit-param-guards-loop (cdr params) (cdr pguards) (cdr r) (cons (car r) arg-acc))))))))
 
 ;; Map original parameter names to post-guard `body_0` SSA parameter names and construct `body_0`'s
 ;; block-parameter specs.
@@ -7721,6 +7773,14 @@
 (def xa-air-l-cmod-prim-guard-expr (var-sym pt)
   (cond
     ((equal pt "i64") (list '__xa_fixp var-sym))
+    ;; `int` is `integerp`: a fixnum or a heap BigInt, never an `f64`. `num` is `numberp`, which adds `f64`.
+    ((or (equal pt "int") (equal pt "integer"))
+     (list 'and (list '__xa_b_numberp var-sym) (list '__xa_b_not (list '__xa_b_f64p var-sym))))
+    ;; `__xa_b_numberp` lowers to a `tag == 0 || tag == 6` check (fixnum or BigInt) and deliberately excludes
+    ;; `f64`, so `num`/`number` must add the `f64` tag itself or an `(? num)` / `(or num str)` entry guard
+    ;; traps on every float it is handed.
+    ((or (equal pt "num") (equal pt "number"))
+     (list 'or (list '__xa_b_numberp var-sym) (list '__xa_b_f64p var-sym)))
     ((equal pt "f64") (list '__xa_b_f64p var-sym))
     ((equal pt "str") (list '__xa_b_stringp var-sym))
     ((equal pt "sym") (list '__xa_b_symbolp var-sym))
@@ -7955,6 +8015,7 @@
   (list "__xa_b_vecp" "__xa_b_vec-len" "__xa_b_vec-ref" "__xa_b_eq" "__xa_b_fx=" "__xa_b_fx>="
     "__xa_b_fx<" "__xa_fixp" "__xa_b_numberp" "__xa_b_>=" "__xa_b_<" "__xa_b_<=" "__xa_b_fxand"
     "__xa_b_fxshr" "__xa_b_null" "__xa_b_f64p" "__xa_b_stringp" "__xa_b_symbolp" "__xa_b_pairp"
+    "__xa_b_not"
     "__xa_b_functionp" "__xa_b_mapp" "__xa_b_slicep" "__xa_b_strbufp" "__xa_b_pidp" "__xa_b_futurep"
     "__xa_b_i64-vecp" "__xa_b_f64-vecp" "__xa_b_f32-vecp" "__xa_b_i32-vecp" "__xa_b_u8-vecp"
     "__xa_b_len"
@@ -8500,6 +8561,7 @@
     ((or (not (stringp k)) (not (stringp g))) nil)
     ((equal k g) t)
     ((equal g "list") (xa-air-l-cw-list-k-p k))
+    ((equal g "int") (xa-air-l-int-kind-p k))
     ((equal g "number") (xa-air-l-cw-num-k-p k))
     ((equal g "vec") (xa-air-l-cw-vec-k-p k))
     (t nil)))
@@ -9568,10 +9630,12 @@
 (def xa-air-l-cw-trues (xs acc)
   (if (null xs) acc (xa-air-l-cw-trues (cdr xs) (cons t acc))))
 
-;; Imported fact for guard kind `g`: `fix`, `(kind K)` for a concrete AIR kind, or nil for the `list`/`number` unions.
+;; Imported fact for guard kind `g`: `fix`, `(kind K)` for a concrete AIR kind, or nil for the `int`/`list`/`number`
+;; unions, whose values span several kinds (a fixnum-only `fix` fact on an `int` would let a BigInt be read as one).
 (def xa-air-l-cw-kind-fact (g)
   (cond
     ((equal g "fix") "fix")
+    ((xa-air-l-gk-int-p g) nil)
     ((not (null (xa-air-kind-info g))) (list "kind" g))
     (t nil)))
 
@@ -9601,10 +9665,12 @@
     (xa-air-l-cw-st-drops (cdr cg) (if (pairp proofs) (cdr proofs) nil)
       (cons (and (or (xa-air-l-cw-st-p (car cg)) (xa-air-l-cw-opt-p (car cg))) (pairp proofs) (car proofs) t) acc))))
 
-;; AIR refinement kind string for the inner type of a dropped `(O . inner)` parameter, or nil for unions.
+;; AIR refinement kind string for the inner type of a dropped `(O . inner)` parameter, or nil for unions
+;; (the `int` union included: no single kind covers both a fixnum and a BigInt).
 (def xa-air-l-cw-opt-refine-kind (inner)
   (cond
     ((equal inner "fix") "fix")
+    ((xa-air-l-gk-int-p inner) nil)
     ((stringp inner) (if (not (null (xa-air-kind-info inner))) inner nil))
     ((xa-air-l-cw-st-p inner) (xa-air-l-cw-st-base inner))
     (t nil)))
@@ -13432,7 +13498,9 @@
          (cond
            ((and (equal cname "rt_b_numberp") (fx= (xa-list-len args) 2)
                  (equal (xa-air-v-op-type (nth 1 args) valtbl) "val"))
-            (xa-air-h2l-emit-numberp (nth 1 args) dst st0))
+            (if (xa-air-h2l-arg-fix-p 1 ak1 orig-args args kmap valtbl blocks)
+              (xa-air-h2l-emit-dst dst "val" "h.const" (list (list 'imm-t)) nil st0)
+              (xa-air-h2l-emit-numberp (nth 1 args) dst st0)))
            ((and (not (null dst)) (not (null (xa-air-h2l-vs-len-known dst st0)))
                  (or (xa-air-h2l-vs-tlen-rt-p cname) (equal cname "rt_b_len"))
                  (fx= (xa-list-len args) 2))

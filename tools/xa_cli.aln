@@ -1904,10 +1904,18 @@
     "xa_air_rt_x64_tmpl_par.aln"
     "xa_air_rt_x64_tmpl_pal.aln"
     "xa_air_opt.aln"
+    "xa_air_opt_airh.aln"
+    "xa_air_opt_airl_a.aln"
+    "xa_air_opt_airl_b.aln"
+    "xa_air_opt_selftest.aln"
     "xa_air_ra.aln"
+    "xa_air_ra_live.aln"
+    "xa_air_ra_alloc.aln"
+    "xa_air_ra_emit.aln"
     "xa_be_x64.aln"
     "xa_be_a64.aln"
     "xa_be_wasm.aln"
+    "xa_be_wasm_isel.aln"
     "xa_comp_mac.aln"
     "xa_comp_traits.aln"
     "xa_comp_types.aln"
@@ -1920,6 +1928,7 @@
     "xa_acr_links.aln"
     "xa_acr_runtime.aln"
     "xa_acr_dirty_io.aln"
+    "xa_acr_dirty_io_pool.aln"
     "xa_acr_reactor.aln"
     "xa_acr_par.aln"
     "xa_acr_pass.aln"
@@ -3435,9 +3444,10 @@ $me\" ] || exit 2; exit 0; fi; exit 1"))
               (if tmp-bin (xac-safe-unlink bin-path) nil)
               nrc)))))))
 
-;; Check whether --acr builds a relocatable object for the selected target (Apple Mach-O or Android ELF64).
+;; Check whether --acr builds an object: Apple Mach-O, Android ELF64, or an x86-64-linux / aarch64-linux library ELF64.
 (def xac-acr-obj-target-p ((opts xac-Opts)) -> bool
-  (or (xac-apple-target-p opts) (xac-android-target-p opts)))
+  (or (xac-apple-target-p opts) (xac-android-target-p opts)
+      (and (xac-effective-lib-p opts) (or (equal (xac-target-name opts) "x86-64-linux") (xac-a64-target-p opts)))))
 
 ;; Object format named in --acr object diagnostics ("a Mach-O" on Apple, "an ELF64" on Android).
 (def xac-acr-obj-kind ((opts xac-Opts)) -> str
@@ -3447,7 +3457,7 @@ $me\" ] || exit 2; exit 0; fi; exit 1"))
 ;; Apple, ELF64 with the Linux epoll reactor and Bionic pthreads on aarch64-linux-android) or the tc-r15 x86-64 ACR
 ;; object compiler (x86-64-linux-android). iOS targets always build a library, like the stock object path.
 (def xac-apple-acr-obj-argv ((opts xac-Opts) (compiler str) (obj-path str)) -> xac-StrList
-  (let* ((entry (if (equal (xac-target-name opts) "x86-64-linux-android")
+  (let* ((entry (if (or (equal (xac-target-name opts) "x86-64-linux-android") (equal (xac-target-name opts) "x86-64-linux"))
                   "xa-acr-compile-x64-obj-cli"
                   "xa-acr-compile-a64-obj-cli"))
          (r0 (reverse (list compiler "--call" entry "--" "--target" (xac-target-name opts)
@@ -3455,7 +3465,9 @@ $me\" ] || exit 2; exit 0; fi; exit 1"))
          (r1 (xac-push-opt-flag r0 "--lib" (xac-effective-lib-p opts)))
          (r2 (xac-push-opt-kv r1 "--lib-prefix" (get opts "lib-prefix")))
          (r2a (xac-push-opt-kv r2 "--gc-size" (get opts "gc-size")))
-         (r3 (cons (if (get opts "o2") "-O2" "-O1") r2a))
+         (r2b (xac-push-opt-kv r2a "--emit-header" (get opts "emit-header")))
+         (r2c (xac-push-opt-kv r2b "--emit-modulemap" (get opts "emit-modulemap")))
+         (r3 (cons (if (get opts "o2") "-O2" "-O1") r2c))
          (r4 (xac-push-opt-kv r3 "--file" (get opts "file"))))
     (reverse r4)))
 
@@ -6989,7 +7001,8 @@ $me\" ] || exit 2; exit 0; fi; exit 1"))
   (if (not (symbolp sym))
     nil
     (let ((s (xac-unbang-str sym)))
-      (or (equal s "i64") (equal s "int") (equal s "fixnum")
+      (or (equal s "i64") (equal s "int") (equal s "integer") (equal s "fixnum")
+          (equal s "num") (equal s "number")
           (equal s "f64") (equal s "float") (equal s "bool")
           (equal s "boolean") (equal s "str") (equal s "string")
           (equal s "sym") (equal s "symbol") (equal s "slice")
@@ -7373,9 +7386,51 @@ $me\" ] || exit 2; exit 0; fi; exit 1"))
        (equal (string-downcase (str (car f))) "impl")
        (pairp (cdr f)) (pairp (car (cdr f)))))
 
-;; Method clauses of an impl declaration (its def forms), or nil for any other form.
+;; Test whether an impl declaration is the Wave-T11 parameterized spelling `(impl ((a Ord)) (Ord (list a)) ...)`,
+;; whose first form is a constraint list (its head is itself a pair) rather than the `(Trait Type)` header.
+(def xac-impl-constrained-p ((f any)) -> bool
+  (and (xac-is-impl-form-p f) (pairp (car (car (cdr f))))))
+
+;; Method clauses of an impl declaration (its def forms), skipping a Wave-T11 leading constraint list, or nil
+;; for any other form.
 (def xac-impl-clauses ((f any)) -> any
-  (if (xac-is-impl-form-p f) (cddr f) nil))
+  (cond
+    ((not (xac-is-impl-form-p f)) nil)
+    ((xac-impl-constrained-p f) (if (pairp (cddr f)) (cdr (cddr f)) nil))
+    (t (cddr f))))
+
+;; Test whether a form introduces a trait default method: the `def` and `defun` heads a `(trait ...)` body may
+;; use. The private `def-` and `defun-local` heads are not among them (`xa-tr-trait-def-head-p` in
+;; `src/xa_comp_traits.aln` is the compiler's own answer), so a trait entry written with one is never scanned
+;; here as a default method the compiler then rejects.
+(def xac-def-clause-p ((m any)) -> bool
+  (and (pairp m) (symbolp (car m))
+       (let ((h (string-downcase (str (car m)))))
+         (or (equal h "def") (equal h "defun")))))
+
+;; Test whether a trait body entry is the Wave-T11 `:super` keyword introducing a supertrait specification.
+(def xac-super-kw-p ((x any)) -> bool
+  (and (symbolp x) (not (null x)) (equal (string-downcase (str x)) ":super")))
+
+;; Test whether a top-level form is a `(trait (Ord a) ...)` declaration, whose Wave-T11 body may carry default
+;; `(def ...)` methods the contract and spec scanners must still see.
+(def xac-is-trait-form-p ((f any)) -> bool
+  (and (pairp f) (symbolp (car f))
+       (equal (string-downcase (str (car f))) "trait")
+       (pairp (cdr f))))
+
+;; Collect the default `(def ...)` methods of a trait body, skipping bare method signatures and every
+;; `:super <spec>` pair.
+(def xac-trait-defs-loop ((ms any) (acc any)) -> any
+  (cond
+    ((not (pairp ms)) (reverse acc))
+    ((xac-super-kw-p (car ms)) (xac-trait-defs-loop (if (pairp (cdr ms)) (cddr ms) nil) acc))
+    ((xac-def-clause-p (car ms)) (xac-trait-defs-loop (cdr ms) (cons (car ms) acc)))
+    (t (xac-trait-defs-loop (cdr ms) acc))))
+
+;; Default method clauses of a trait declaration, or nil for any other form.
+(def xac-trait-clauses ((f any)) -> any
+  (if (xac-is-trait-form-p f) (xac-trait-defs-loop (cddr f) nil) nil))
 
 ;; Count functions with ensures/refinement contracts across top-level and module forms to guard against silent proof skipping.
 (def xac-count-contracts-loop ((forms (list any)) (acc i64) (cur-mod any) (base-tmap xac-StrIntMap) (tmap xac-StrIntMap) (mexps xac-Opts) (mtyps xac-ModTypeMap)) -> i64
@@ -7395,6 +7450,9 @@ $me\" ] || exit 2; exit 0; fi; exit 1"))
            (xac-count-contracts-loop rem acc cur-mod base-tmap nt mexps mtyps)))
         ((xac-is-impl-form-p f)
          (let ((sub-cnt (xac-count-contracts-loop (xac-impl-clauses f) 0 cur-mod base-tmap tmap mexps mtyps)))
+           (xac-count-contracts-loop rem (+ acc sub-cnt) cur-mod base-tmap tmap mexps mtyps)))
+        ((xac-is-trait-form-p f)
+         (let ((sub-cnt (xac-count-contracts-loop (xac-trait-clauses f) 0 cur-mod base-tmap tmap mexps mtyps)))
            (xac-count-contracts-loop rem (+ acc sub-cnt) cur-mod base-tmap tmap mexps mtyps)))
         (t
          (xac-count-contracts-loop rem
@@ -7732,6 +7790,9 @@ $me\" ] || exit 2; exit 0; fi; exit 1"))
          (xac-count-native-loop rem s-acc (+ l-acc 1) cur-mod base-tmap tmap mexps mtyps))
         ((xac-is-impl-form-p f)
          (let ((sub (xac-count-native-loop (xac-impl-clauses f) 0 0 cur-mod base-tmap tmap mexps mtyps)))
+           (xac-count-native-loop rem (+ s-acc (car sub)) (+ l-acc (cdr sub)) cur-mod base-tmap tmap mexps mtyps)))
+        ((xac-is-trait-form-p f)
+         (let ((sub (xac-count-native-loop (xac-trait-clauses f) 0 0 cur-mod base-tmap tmap mexps mtyps)))
            (xac-count-native-loop rem (+ s-acc (car sub)) (+ l-acc (cdr sub)) cur-mod base-tmap tmap mexps mtyps)))
         (t
          (xac-count-native-loop rem
@@ -9134,10 +9195,10 @@ $me\" ] || exit 2; exit 0; fi; exit 1"))
        ((get opts "no-actor-fastpath")
         (cons "cli" "--no-actor-fastpath requires --acr (or --runtime acr)"))
        (t nil)))
-    ;; Apple and Android targets: --acr builds an object (Mach-O with the kqueue reactor on Apple, ELF64 with the Linux
-    ;; epoll reactor and Bionic pthreads on Android) through xa-acr-compile-a64-obj-cli / xa-acr-compile-x64-obj-cli,
-    ;; which take one --file plus --lib/--lib-prefix/--gc-size/-O2; reject every flag they cannot honor instead of
-    ;; dropping it.
+    ;; Apple, Android and Linux --lib targets: --acr builds an object (Mach-O with the kqueue reactor on Apple, ELF64 with
+    ;; the epoll reactor and pthreads elsewhere) through xa-acr-compile-a64-obj-cli / xa-acr-compile-x64-obj-cli, which
+    ;; take one --file plus --lib/--lib-prefix/--emit-header/--emit-modulemap/--gc-size/-O2; reject every flag they
+    ;; cannot honor instead of dropping it.
     ((and (xac-acr-obj-target-p opts) (not (xac-obj-mode-p opts)))
      (cons "compile" (cat "--acr on " (get opts "target") " builds " (xac-acr-obj-kind opts)
                           " object: use --out-obj (or --link-*)")))
@@ -9146,12 +9207,11 @@ $me\" ] || exit 2; exit 0; fi; exit 1"))
     ((and (xac-acr-obj-target-p opts) (or (not (null (get opts "acr-workers"))) (get opts "no-actor-fastpath")))
      (cons "cli" "--acr-workers / --no-actor-fastpath apply to --acr runs; set ALIEN_ACR_WORKERS in the host process"))
     ((and (xac-acr-obj-target-p opts)
-          (or (not (null (get opts "manifest"))) (not (null (get opts "emit-header")))
-              (not (null (get opts "emit-modulemap"))) (not (null (get opts "minos")))
+          (or (not (null (get opts "manifest"))) (not (null (get opts "minos")))
               (not (null (get opts "sdk-version")))))
      (cons "compile" (cat "--acr on " (get opts "target")
-                          " supports only --file, --lib, --lib-prefix, --gc-size and -O2 (emit headers with a stock"
-                          " --out-obj build)")))
+                          " supports only --file, --lib, --lib-prefix, --emit-header, --emit-modulemap, --gc-size and"
+                          " -O2")))
     ((and (xac-acr-obj-target-p opts) (or (get opts "strict-types") (get opts "no-typecheck")))
      (cons "compile" (cat "--acr on " (get opts "target") " does not support --strict-types or --no-typecheck")))
     ((and (not (xac-acr-obj-target-p opts)) (not (xac-elf-exe-target-p opts)))

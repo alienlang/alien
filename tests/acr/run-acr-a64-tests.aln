@@ -596,10 +596,18 @@
               ;; The 16 KiB future-block VMA leak (Neon d30c73bc HIGH-3) only reproduces on AArch64.
               (t108 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
                       (run-a64-lib-case t107 acr-comp alien-cli "t_r16_iouring_shutwr_udp_rebind" "4" 180 verbose)
-                      (record-skip t107 "t_r16_iouring_shutwr_udp_rebind [aarch64]: build/alien CLI not found"))))
-         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t108 0))
-                     " FAIL=" (str (at t108 1)) " SKIP=" (str (at t108 2)) " ==="))
-         (if (fx= (at t108 1) 0) 0 1))))))
+                      (record-skip t107 "t_r16_iouring_shutwr_udp_rebind [aarch64]: build/alien CLI not found")))
+              (t109 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                      (run-a64-lib-case-flags t108 acr-comp alien-cli "t_r42_acr_https_linger_close" "4" 180 verbose
+                        (list "--strict-types"))
+                      (record-skip t108 "t_r42_acr_https_linger_close [aarch64]: build/alien CLI not found")))
+              (t110 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                      (run-a64-lib-case-flags t109 acr-comp alien-cli "t_r42_acr_https_gate_stress" "4" 240 verbose
+                        (list "--strict-types"))
+                      (record-skip t109 "t_r42_acr_https_gate_stress [aarch64]: build/alien CLI not found"))))
+         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t110 0))
+                     " FAIL=" (str (at t110 1)) " SKIP=" (str (at t110 2)) " ==="))
+         (if (fx= (at t110 1) 0) 0 1))))))
 
 ;; Build declarative CLI option specs for run-acr-a64-tests.aln.
 (def- cli-specs () -> (list any)

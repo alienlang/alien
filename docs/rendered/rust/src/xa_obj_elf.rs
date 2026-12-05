@@ -4,6 +4,14 @@
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
 // al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
+impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
+impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
+impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
+macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
+alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
+fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
@@ -300,7 +308,7 @@ pub fn xa_obj_elf_push_u64(v: Val, acc: Val) -> Val {
         let hi = (v >> 32);
         xa_obj_elf_push_u32(hi, xa_obj_elf_push_u32(lo, acc))
     } else {
-        let u = (if (v < 0) { (v + bigint("18446744073709551616")) } else { v });
+        let u = (if (v < 0) { (v + 18446744073709551616i128) } else { v });
         let lo = al_mod(u, 4294967296);
         let hi = al_mod(al_div((u - lo), 4294967296), 4294967296);
         xa_obj_elf_push_u32(hi, xa_obj_elf_push_u32(lo, acc))
@@ -353,8 +361,8 @@ pub fn xa_obj_elf_u64_str(v: Val) -> Val {
     if ((v >= -1152921504606846976) && (v <= 1152921504606846975)) {
         bytes_u64(v)
     } else {
-        let r = al_mod(v, bigint("18446744073709551616"));
-        bytes_u64((if (r < 0) { (r + bigint("18446744073709551616")) } else { r }))
+        let r = al_mod(v, 18446744073709551616i128);
+        bytes_u64((if (r < 0) { (r + 18446744073709551616i128) } else { r }))
     }
 }
 
@@ -602,9 +610,9 @@ pub fn xa_obj_elf_strtab_add_blk(s: Val, st: Val) -> Val {
         let n0 = nth(3, st);
         let done0 = nth(4, st);
         let flush = (n0 >= 1024);
-        let blk = (if al_truthy(flush) { None } else { blk0 });
-        let n = (if al_truthy(flush) { 0 } else { n0 });
-        let done = (if al_truthy(flush) { xa_obj_elf_close_blk(blk0, done0) } else { done0 });
+        let blk = (if al_truthy(&(flush)) { None } else { blk0 });
+        let n = (if al_truthy(&(flush)) { 0 } else { n0 });
+        let done = (if al_truthy(&(flush)) { xa_obj_elf_close_blk(blk0, done0) } else { done0 });
         let blk1 = cons(bytes_byte(0), cons(s, blk));
         let noff = al_wrap((off + al_wrap((s.len() + 1))));
         cons(off, vec![map_put(om, s, off), noff, blk1, al_wrap((n + 2)), done])
@@ -638,9 +646,9 @@ pub fn xa_obj_elf_symblk_push(st_name: Val, st_info: Val, st_other: Val, st_shnd
     let n0 = nth(1, sym_st);
     let done0 = nth(2, sym_st);
     let flush = (n0 >= 512);
-    let blk = (if al_truthy(flush) { None } else { blk0 });
-    let n = (if al_truthy(flush) { 0 } else { n0 });
-    let done = (if al_truthy(flush) { xa_obj_elf_close_blk(blk0, done0) } else { done0 });
+    let blk = (if al_truthy(&(flush)) { None } else { blk0 });
+    let n = (if al_truthy(&(flush)) { 0 } else { n0 });
+    let done = (if al_truthy(&(flush)) { xa_obj_elf_close_blk(blk0, done0) } else { done0 });
     let w1 = ((st_info & 255) | (al_wrap(((st_other & 255) << 8)) | al_wrap(((st_shndx & 65535) << 16))));
     let blk1 = cons(
         xa_obj_elf_u64_str(st_size),
@@ -727,9 +735,9 @@ pub fn xa_obj_elf_relablk_push(r_off: Val, sym_idx: Val, r_type: Val, r_addend: 
     let n0 = nth(1, rela_st);
     let done0 = nth(2, rela_st);
     let flush = (n0 >= 512);
-    let blk = (if al_truthy(flush) { None } else { blk0 });
-    let n = (if al_truthy(flush) { 0 } else { n0 });
-    let done = (if al_truthy(flush) { xa_obj_elf_close_blk(blk0, done0) } else { done0 });
+    let blk = (if al_truthy(&(flush)) { None } else { blk0 });
+    let n = (if al_truthy(&(flush)) { 0 } else { n0 });
+    let done = (if al_truthy(&(flush)) { xa_obj_elf_close_blk(blk0, done0) } else { done0 });
     let blk1 = cons(
         xa_obj_elf_u64_str(r_addend),
         cons(
@@ -890,7 +898,7 @@ pub fn xa_obj_elf_emit_trelocs(trelocs: Val, is_x64: Val, text_sz: Val, local_m:
     if trelocs.is_none() {
         acc
     } else {
-        let nacc = if al_truthy(is_x64) {
+        let nacc = if al_truthy(&(is_x64)) {
             xa_obj_elf_emit_x64_treloc(head(trelocs), text_sz, local_m, ext_idx_m, acc)
         } else {
             xa_obj_elf_emit_a64_treloc(head(trelocs), text_sz, local_m, ext_idx_m, acc)
@@ -904,7 +912,7 @@ pub fn xa_obj_elf_emit_trelocs_str(trelocs: Val, is_x64: Val, text_sz: Val, loca
     if trelocs.is_none() {
         xa_obj_elf_blk_finish(rela_st)
     } else {
-        let d = if al_truthy(is_x64) {
+        let d = if al_truthy(&(is_x64)) {
             xa_obj_elf_decode_x64_treloc(head(trelocs), text_sz, local_m, ext_idx_m)
         } else {
             xa_obj_elf_decode_a64_treloc(head(trelocs), text_sz, local_m, ext_idx_m)
@@ -1032,7 +1040,7 @@ pub fn xa_obj_elf_filter_locals(defs: Val, gseen: Val, acc: Val) -> Val {
     } else {
         let d = head(defs);
         let nm = xa_obj_sym_name(d);
-        xa_obj_elf_filter_locals(tail(defs), gseen, if (gseen.contains_key(nm) || al_truthy(xa_obj_elf_private_lbl_p(nm))) {
+        xa_obj_elf_filter_locals(tail(defs), gseen, if (gseen.contains_key(nm) || al_truthy(&(xa_obj_elf_private_lbl_p(nm)))) {
             acc
         } else {
             cons(d, acc)
@@ -1054,7 +1062,7 @@ pub fn xa_obj_elf_emit(bundle: Val) -> Val {
     let raw_exts = xa_obj_b_exts(bundle);
     let is_x64 = (arch == "x86-64");
     let is_a64 = (arch == "aarch64");
-    let e_machine = (if al_truthy(is_x64) { 62 } else { (if al_truthy(is_a64) { 183 } else { panic!("{}", concat("xa-obj-elf-emit: unsupported arch ", arch.to_string())) }) });
+    let e_machine = (if al_truthy(&(is_x64)) { 62 } else { (if al_truthy(&(is_a64)) { 183 } else { panic!("{}", concat("xa-obj-elf-emit: unsupported arch ", arch.to_string())) }) });
     let text_str = xa_obj_elf_payload_str(text_p);
     let data_str = xa_obj_elf_payload_str(data_p);
     let text_sz = text_str.len();
@@ -1089,7 +1097,7 @@ pub fn xa_obj_elf_emit(bundle: Val) -> Val {
     let str_str = xa_obj_elf_strtab_finish(str_st_final);
     let sym_sz = sym_str.len();
     let rt_str = xa_obj_elf_emit_trelocs_str(trelocs, is_x64, text_sz, local_m, ext_idx_m, vec![None, 0, None]);
-    let rd_str = xa_obj_elf_emit_drelocs_str(drelocs, (if al_truthy(is_x64) { 1 } else { 257 }), data_sz, local_m, ext_idx_m, vec![None, 0, None]);
+    let rd_str = xa_obj_elf_emit_drelocs_str(drelocs, (if al_truthy(&(is_x64)) { 1 } else { 257 }), data_sz, local_m, ext_idx_m, vec![None, 0, None]);
     let rt_sz = rt_str.len();
     let rd_sz = rd_str.len();
     let shstr_rev = {
