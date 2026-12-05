@@ -116,6 +116,9 @@ struct RtCompiledPlan {
     bool cg_disabled;
     uint64_t cg_captures;
     uint64_t cg_replays;
+    /* CR1-W2 begin */
+    uint64_t run_count;
+    /* CR1-W2 end */
     /* Persistent CUDA Graph resources and per-input signature so a shape change
      * triggers a clean re-capture. All dev_ptrs are owned by the plan and freed
      * on rt_plan_free_struct via cuMemFree_v2 (never returned to the pool). */
@@ -728,14 +731,29 @@ static bool rt_plan_parse_op(RtState *st, char **toks, int ntoks,
             !rt_plan_parse_f64_tok(toks[13], &op->fparams[2]) ||
             !rt_parse_i64(toks[14], &op->dims[3]) || !rt_parse_i64(toks[15], &op->dims[4]) ||
             !rt_parse_i64(toks[16], &op->dims[5]) ||
-            !rt_parse_u64(toks[17], &sr_seed) || !rt_parse_u64(toks[18], &sr_step) ||
+            !rt_parse_u64(toks[17], &sr_seed) ||
             (op->dims[3] != 0 && op->dims[3] != 1) || op->dims[4] != 1 ||
             (op->dims[5] != 0 && op->dims[5] != 1)) {
             if (!errbuf[0]) snprintf(errbuf, errsz, "bad plan TBE_BWD_ADAGRAD_SR (plan mode requires in_place=1)");
             return false;
         }
+        /* Step token accepts either a plan ref (p:N / r:N / h:N to an i64 scalar)
+         * or a literal starting step that auto-increments with pl->run_count. */
+        if (strchr(toks[18], ':') != NULL) {
+            if (!rt_plan_parse_ref(toks[18], n_inputs, cur_op, last_use, &op->refs[7], errbuf, errsz)) {
+                if (!errbuf[0]) snprintf(errbuf, errsz, "bad plan TBE_BWD_ADAGRAD_SR step ref");
+                return false;
+            }
+            op->dims[7] = 0;
+        } else {
+            if (!rt_parse_u64(toks[18], &sr_step)) {
+                snprintf(errbuf, errsz, "bad plan TBE_BWD_ADAGRAD_SR step");
+                return false;
+            }
+            op->refs[7].kind = REF_NONE;
+            op->dims[7] = (int64_t)sr_step;
+        }
         op->dims[6] = (int64_t)sr_seed;
-        op->dims[7] = (int64_t)sr_step;
         op->kind = POP_TBE_BWD_ADAGRAD;
         return true;
     }
@@ -987,6 +1005,7 @@ static bool rt_plan_create_buf(RtState *st, const char *raw, size_t raw_len,
 
 static bool rt_plan_exec_op(RtState *st, const RtPlanOp *op,
                             const uint64_t *reg_h, RtSlot *const *in_slots,
+                            uint64_t plan_run_idx,
                             uint64_t *out_h, bool *mutated_ext,
                             char *errcode, char *errbuf, size_t errsz) {
     switch (op->kind) {
@@ -1266,11 +1285,26 @@ static bool rt_plan_exec_op(RtState *st, const RtPlanOp *op,
             }
             int64_t active_rows = 0;
             /* CR1-W2 begin */
+            uint64_t sr_step = (uint64_t)op->dims[7] + plan_run_idx;
+            if (op->refs[7].kind != REF_NONE) {
+                RtSlot *sstep = rt_plan_resolve_slot(st, &op->refs[7], reg_h, in_slots);
+                if (!sstep) {
+                    strcpy(errcode, "ERR_STALE_HANDLE"); snprintf(errbuf, errsz, "stale step handle"); return false;
+                }
+                if (sstep->is_cuda || sstep->dtype != DT_I64 || sstep->numel < 1) {
+                    strcpy(errcode, "ERR_INVALID_ARG"); snprintf(errbuf, errsz, "plan TBE_BWD_ADAGRAD_SR step ref must be host i64 scalar"); return false;
+                }
+                int64_t raw_step = *(const int64_t *)sstep->host_ptr;
+                if (raw_step < 0) {
+                    strcpy(errcode, "ERR_INVALID_ARG"); snprintf(errbuf, errsz, "plan TBE_BWD_ADAGRAD_SR step must be non-negative"); return false;
+                }
+                sr_step = (uint64_t)raw_step;
+            }
             if (!rt_op_tbe_bwd_adagrad_ex(st, sw, sa, sd, sro, si, sbo, spsw,
                                           op->dims[0], op->dims[1], op->dims[2],
                                           op->fparams[0], op->fparams[1], op->fparams[2],
                                           (int)op->dims[3], true,
-                                          (int)op->dims[5], (uint64_t)op->dims[6], (uint64_t)op->dims[7],
+                                          (int)op->dims[5], (uint64_t)op->dims[6], sr_step,
                                           NULL, NULL, &active_rows,
                                           errcode, errbuf, errsz)) {
                 return false;
@@ -1594,7 +1628,7 @@ cg_replay_fail:
             for (int i = 0; i < pl->n_ops && warm_ok; ++i) {
                 uint64_t woh = 0;
                 wec[0] = '\0'; web[0] = '\0';
-                if (!rt_plan_exec_op(st, &pl->ops[i], warm_reg_h, in_slots,
+                if (!rt_plan_exec_op(st, &pl->ops[i], warm_reg_h, in_slots, 0,
                                      &woh, NULL, wec, web, sizeof(web))) {
                     warm_ok = false; break;
                 }
@@ -1654,7 +1688,7 @@ cg_replay_fail:
         errcode[0] = '\0';
         errbuf[0] = '\0';
         RtSlot *const *exec_in = cg_in_slot_ptrs_for_exec ? cg_in_slot_ptrs_for_exec : in_slots;
-        bool ok = rt_plan_exec_op(st, &pl->ops[i], reg_h, exec_in, &out_h, &mutated_ext, errcode, errbuf, sizeof(errbuf));
+        bool ok = rt_plan_exec_op(st, &pl->ops[i], reg_h, exec_in, pl->run_count, &out_h, &mutated_ext, errcode, errbuf, sizeof(errbuf));
         /* Error paths in delegated ops may already have released their result. */
         reg_h[i] = (ok || rt_lookup_handle(st, out_h)) ? out_h : 0;
         n_written = i + 1;
@@ -1856,6 +1890,9 @@ cg_replay_fail:
     }
     uint64_t eager_out_h[RT_PLAN_MAX_IO] = {0};
     for (int i = 0; i < pl->n_outputs; ++i) eager_out_h[i] = reg_h[pl->out_regs[i]];
+    /* CR1-W2 begin */
+    pl->run_count++;
+    /* CR1-W2 end */
     rt_plan_send_outputs(st, fd, req_id, eager_out_h, pl->n_outputs);
     return;
 
