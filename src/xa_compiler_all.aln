@@ -223556,30 +223556,43 @@ WE U2 ^ !WE0 xA8w
 ;; True iff f is exactly lib/acr_qos.aln's compile-time stamp `(def- qos-build-flag-p () -> bool nil)`;
 ;; a same-named definition with any other shape (another body, params, or return type) is left alone.
 (def- xa-acr-rt-qos-flag-def-p (f)
-  (equal f '(def- qos-build-flag-p () -> bool nil)))
+  (or (equal f '(def- qos-build-flag-p () -> bool nil))
+      (equal f '(defun-local qos-build-flag-p () -> bool nil))))
+
+;; True iff f is the module-flattened top-level form of lib/acr_qos.aln's compile-time stamp
+;; (produced when Tier-1 macro caching or `--expand-macros` lowers `(module acr_qos ...)` ahead of codegen).
+(def- xa-acr-rt-qos-flat-flag-def-p (f)
+  (or (equal f '(defun-local acr_qos/qos-build-flag-p () -> bool nil))
+      (equal f '(def- acr_qos/qos-build-flag-p () -> bool nil))))
 
 ;; Replace the stamp definition inside one module body; returns (cons hit-count new-body).
 (def- xa-acr-rt-qos-stamp-body (body acc hits)
   (cond
     ((null body) (cons hits (reverse acc)))
     ((xa-acr-rt-qos-flag-def-p (car body))
-     (xa-acr-rt-qos-stamp-body (cdr body) (cons '(def- qos-build-flag-p () -> bool t) acc) (+ hits 1)))
+     (xa-acr-rt-qos-stamp-body (cdr body)
+       (cons (list (car (car body)) 'qos-build-flag-p nil '-> 'bool t) acc) (+ hits 1)))
     (t (xa-acr-rt-qos-stamp-body (cdr body) (cons (car body) acc) hits))))
 
 ;; True iff f is the `(module acr_qos ...)` form.
 (def- xa-acr-rt-qos-module-p (f)
   (and (pairp f) (eq (car f) 'module) (pairp (cdr f)) (eq (nth 1 f) 'acr_qos)))
 
-;; Walk top-level forms, stamping the flag inside every acr_qos module; returns (cons hit-count forms).
+;; Walk top-level forms, stamping the flag inside `(module acr_qos ...)` or its flattened top-level lowering;
+;; returns (cons hit-count forms).
 (def- xa-acr-rt-qos-stamp-loop (forms acc hits)
   (if (null forms)
     (cons hits (reverse acc))
     (let ((f (car forms)))
-      (if (xa-acr-rt-qos-module-p f)
-        (let ((r (xa-acr-rt-qos-stamp-body (cdr (cdr f)) nil 0)))
-          (xa-acr-rt-qos-stamp-loop (cdr forms)
-            (cons (cons 'module (cons 'acr_qos (cdr r))) acc) (+ hits (car r))))
-        (xa-acr-rt-qos-stamp-loop (cdr forms) (cons f acc) hits)))))
+      (cond
+        ((xa-acr-rt-qos-module-p f)
+         (let ((r (xa-acr-rt-qos-stamp-body (cdr (cdr f)) nil 0)))
+           (xa-acr-rt-qos-stamp-loop (cdr forms)
+             (cons (cons 'module (cons 'acr_qos (cdr r))) acc) (+ hits (car r)))))
+        ((xa-acr-rt-qos-flat-flag-def-p f)
+         (xa-acr-rt-qos-stamp-loop (cdr forms)
+           (cons (list (car f) 'acr_qos/qos-build-flag-p nil '-> 'bool t) acc) (+ hits 1)))
+        (t (xa-acr-rt-qos-stamp-loop (cdr forms) (cons f acc) hits))))))
 
 ;; Stamp `--acr-rt-qos` into user forms: lib/acr_qos.aln's `qos-build-flag-p` becomes t. Programs
 ;; that do not import acr_qos compile byte-identically to the stock ACR entry.
@@ -223619,7 +223632,10 @@ WE U2 ^ !WE0 xA8w
                     (def- qos-build-flag-p () -> bool nil)
                     (def other () 2))
                   (module other_mod (def- qos-build-flag-p () -> bool nil))
-                  (module acr_qos (def- qos-build-flag-p () -> bool (user-hook)))))
+                  (module acr_qos (def- qos-build-flag-p () -> bool (user-hook)))
+                  (defun-local acr_qos/qos-build-flag-p () -> bool nil)
+                  (defun-local other_mod/qos-build-flag-p () -> bool nil)
+                  (defun-local acr_qos/qos-build-flag-p () -> bool (user-hook))))
          (res (xa-acr-rt-qos-stamp-loop forms nil 0))
          (out (cdr res))
          (qmod (nth 1 out)))
@@ -223638,13 +223654,19 @@ WE U2 ^ !WE0 xA8w
                  (= (xa-acr-rt-qos-syscall-nr "aarch64" "getcpu") 168)
                  (= (xa-acr-rt-qos-syscall-nr "riscv64" "getcpu") -1)))
        (error "acr-rt-qos-selftest: syscall table"))
-      ((not (= (car res) 1)) (error "acr-rt-qos-selftest: stamp count"))
+      ((not (= (car res) 2)) (error "acr-rt-qos-selftest: stamp count"))
       ((not (equal (nth 0 out) '(def keep () 1))) (error "acr-rt-qos-selftest: unrelated form changed"))
       ((not (equal (nth 3 qmod) '(def- qos-build-flag-p () -> bool t))) (error "acr-rt-qos-selftest: flag not stamped"))
       ((not (equal (nth 2 out) '(module other_mod (def- qos-build-flag-p () -> bool nil))))
        (error "acr-rt-qos-selftest: foreign module stamped"))
       ((not (equal (nth 3 out) '(module acr_qos (def- qos-build-flag-p () -> bool (user-hook)))))
        (error "acr-rt-qos-selftest: non-canonical stamp definition rewritten"))
+      ((not (equal (nth 4 out) '(defun-local acr_qos/qos-build-flag-p () -> bool t)))
+       (error "acr-rt-qos-selftest: flattened macro-cached flag not stamped"))
+      ((not (equal (nth 5 out) '(defun-local other_mod/qos-build-flag-p () -> bool nil)))
+       (error "acr-rt-qos-selftest: foreign flattened flag stamped"))
+      ((not (equal (nth 6 out) '(defun-local acr_qos/qos-build-flag-p () -> bool (user-hook))))
+       (error "acr-rt-qos-selftest: non-canonical flattened stamp rewritten"))
       (t "acr-rt-qos-selftest ok (flag, entries, syscalls 203/204/309 + 122/123/168, stamp)"))))
 
 ;;; ============================================================================

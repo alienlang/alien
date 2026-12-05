@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 82 fns, 0 structs | 9 effectful]
+// [Alien pure view (rust) | 83 fns, 0 structs | 9 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1449,7 +1449,20 @@ pub fn xa_acr_rt_qos_syscall_nr(target: Val, name: Val) -> Val {
 /// a same-named definition with any other shape (another body, params, or return type) is left alone.
 // local
 fn xa_acr_rt_qos_flag_def_p(f: Val) -> Val {
-    (f == vec![sym("def-"), sym("qos-build-flag-p"), None, sym("->"), sym("bool"), None])
+    (
+        (f == vec![sym("def-"), sym("qos-build-flag-p"), None, sym("->"), sym("bool"), None]) ||
+        (f == vec![sym("defun-local"), sym("qos-build-flag-p"), None, sym("->"), sym("bool"), None])
+    )
+}
+
+/// True iff f is the module-flattened top-level form of lib/acr_qos.aln's compile-time stamp
+/// (produced when Tier-1 macro caching or `--expand-macros` lowers `(module acr_qos ...)` ahead of codegen).
+// local
+fn xa_acr_rt_qos_flat_flag_def_p(f: Val) -> Val {
+    (
+        (f == vec![sym("defun-local"), sym("acr_qos/qos-build-flag-p"), None, sym("->"), sym("bool"), None]) ||
+        (f == vec![sym("def-"), sym("acr_qos/qos-build-flag-p"), None, sym("->"), sym("bool"), None])
+    )
 }
 
 /// Replace the stamp definition inside one module body; returns (cons hit-count new-body).
@@ -1458,7 +1471,7 @@ fn xa_acr_rt_qos_stamp_body(body: Val, acc: Val, hits: Val) -> Val {
     if body.is_none() {
         cons(hits, reverse(acc))
     } else if al_truthy(xa_acr_rt_qos_flag_def_p(head(body))) {
-        xa_acr_rt_qos_stamp_body(tail(body), cons(vec![sym("def-"), sym("qos-build-flag-p"), None, sym("->"), sym("bool"), true], acc), (hits + 1))
+        xa_acr_rt_qos_stamp_body(tail(body), cons(vec![head(head(body)), sym("qos-build-flag-p"), None, sym("->"), sym("bool"), true], acc), (hits + 1))
     } else {
         xa_acr_rt_qos_stamp_body(tail(body), cons(head(body), acc), hits)
     }
@@ -1473,7 +1486,8 @@ fn xa_acr_rt_qos_module_p(f: Val) -> Val {
     )
 }
 
-/// Walk top-level forms, stamping the flag inside every acr_qos module; returns (cons hit-count forms).
+/// Walk top-level forms, stamping the flag inside `(module acr_qos ...)` or its flattened top-level lowering;
+/// returns (cons hit-count forms).
 // local
 fn xa_acr_rt_qos_stamp_loop(forms: Val, acc: Val, hits: Val) -> Val {
     if forms.is_none() {
@@ -1483,6 +1497,8 @@ fn xa_acr_rt_qos_stamp_loop(forms: Val, acc: Val, hits: Val) -> Val {
         if al_truthy(xa_acr_rt_qos_module_p(f)) {
             let r = xa_acr_rt_qos_stamp_body(tail(tail(f)), None, 0);
             xa_acr_rt_qos_stamp_loop(tail(forms), cons(cons(sym("module"), cons(sym("acr_qos"), tail(r))), acc), (hits + head(r)))
+        } else if al_truthy(xa_acr_rt_qos_flat_flag_def_p(f)) {
+            xa_acr_rt_qos_stamp_loop(tail(forms), cons(vec![head(f), sym("acr_qos/qos-build-flag-p"), None, sym("->"), sym("bool"), true], acc), (hits + 1))
         } else {
             xa_acr_rt_qos_stamp_loop(tail(forms), cons(f, acc), hits)
         }
@@ -1553,6 +1569,16 @@ pub fn xa_acr_selftest_rt_qos() -> Val {
             sym("module"),
             sym("acr_qos"),
             vec![sym("def-"), sym("qos-build-flag-p"), None, sym("->"), sym("bool"), vec![sym("user-hook")]]
+        ],
+        vec![sym("defun-local"), sym("acr_qos/qos-build-flag-p"), None, sym("->"), sym("bool"), None],
+        vec![sym("defun-local"), sym("other_mod/qos-build-flag-p"), None, sym("->"), sym("bool"), None],
+        vec![
+            sym("defun-local"),
+            sym("acr_qos/qos-build-flag-p"),
+            None,
+            sym("->"),
+            sym("bool"),
+            vec![sym("user-hook")]
         ]
     ];
     let res = xa_acr_rt_qos_stamp_loop(forms, None, 0);
@@ -1576,7 +1602,7 @@ pub fn xa_acr_selftest_rt_qos() -> Val {
         (xa_acr_rt_qos_syscall_nr("aarch64", "getcpu") == 168) &&
         (xa_acr_rt_qos_syscall_nr("riscv64", "getcpu") == -1))) {
         panic!("{}", "acr-rt-qos-selftest: syscall table");
-    } else if (!(head(res) == 1)) {
+    } else if (!(head(res) == 2)) {
         panic!("{}", "acr-rt-qos-selftest: stamp count");
     } else if (!(nth(0, out) == vec![sym("def"), sym("keep"), None, 1])) {
         panic!("{}", "acr-rt-qos-selftest: unrelated form changed");
@@ -1594,6 +1620,19 @@ pub fn xa_acr_selftest_rt_qos() -> Val {
         vec![sym("def-"), sym("qos-build-flag-p"), None, sym("->"), sym("bool"), vec![sym("user-hook")]]
     ])) {
         panic!("{}", "acr-rt-qos-selftest: non-canonical stamp definition rewritten");
+    } else if (!(nth(4, out) == vec![sym("defun-local"), sym("acr_qos/qos-build-flag-p"), None, sym("->"), sym("bool"), true])) {
+        panic!("{}", "acr-rt-qos-selftest: flattened macro-cached flag not stamped");
+    } else if (!(nth(5, out) == vec![sym("defun-local"), sym("other_mod/qos-build-flag-p"), None, sym("->"), sym("bool"), None])) {
+        panic!("{}", "acr-rt-qos-selftest: foreign flattened flag stamped");
+    } else if (!(nth(6, out) == vec![
+        sym("defun-local"),
+        sym("acr_qos/qos-build-flag-p"),
+        None,
+        sym("->"),
+        sym("bool"),
+        vec![sym("user-hook")]
+    ])) {
+        panic!("{}", "acr-rt-qos-selftest: non-canonical flattened stamp rewritten");
     } else {
         "acr-rt-qos-selftest ok (flag, entries, syscalls 203/204/309 + 122/123/168, stamp)"
     }
