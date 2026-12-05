@@ -35448,6 +35448,8 @@ function xaBeA64RtDataPal(appleP) {
       [sym("u64"), 0n],
       [sym("lbl"), "rt_lib_init_state"],
       [sym("u64"), 0n],
+      [sym("lbl"), "rt_lib_err_active"],
+      [sym("u64"), 0n],
       [sym("lbl"), "rt_lib_init_owner"],
       [sym("u64"), 0n],
       [sym("lbl"), "rt_lib_tc_count"],

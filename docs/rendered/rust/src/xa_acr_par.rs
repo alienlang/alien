@@ -480,12 +480,12 @@ fn xa_acr_par_helper_routines() -> Val {
                                                 ],
                                                 vec![sym("set!"), sym("wake_peer"), 1]
                                             ],
-                                            vec![sym("set!"), sym("need_wake"), vec![sym("call"), "rt_acr_claim_worker_wake", sym("w")]],
+                                            vec![sym("set!"), sym("need_wake"), vec![sym("call"), "rt_acr_claim_worker_wake_ex", sym("w")]],
                                             vec![sym("call-void"), "rt_spin_unlock", sym("w")],
                                             vec![
                                                 sym("if"),
                                                 vec![sym("!="), sym("need_wake"), 0],
-                                                vec![sym("sys-void"), sym("futex"), vec![sym("+"), sym("w"), 32], 129, 1, 0, 0, 0]
+                                                vec![sym("call-void"), "rt_acr_signal_worker", sym("w"), sym("need_wake")]
                                             ],
                                             vec![
                                                 sym("if"),

@@ -1,7 +1,14 @@
-;;; tests/acr/t_hunt2b_http_te_token.aln -- Reject malformed HTTP response transfer codings
+;;; tests/acr/t_hunt2b_http_te_token.aln -- HTTP Transfer-Encoding token & RFC 9112 Section 6.1 HTTP/1.0 close tests
 
 (import acr_net :as net)
 (import acr_http :as http)
+(import acr_tls :as tls)
+
+;; Abort with a clear diagnostic when ok is false.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok
+    t
+    (error (cat "t_hunt2b_http_te_token FAIL: " label))))
 
 ;; Serve one malformed response whose transfer-coding only contains "chunked" as a substring.
 (def- malformed-response-server ((lfd i64) (parent (pid sym))) -> bool (!io !actors)
@@ -16,8 +23,8 @@
     (send parent 'server-done)
     t))
 
-;; The client supports only the exact chunked coding and must reject xchunked instead of decoding it.
-(def xa-cli-main () -> i64 (!io !actors !dyn)
+;; Verify the HTTP client rejects a malformed "xchunked" transfer-coding token.
+(def- test-reject-xchunked-response () -> bool (!io !actors !dyn)
   (let ((lp (net/acr-tcp-listen-opt 0)))
     (if (null lp)
       (error "t_hunt2b_http_te_token FAIL: listen")
@@ -28,6 +35,129 @@
              (resp (http/acr-http-get "127.0.0.1" port "/"))
              (_done (recv-match ('server-done t) ((:after 3000) nil))))
         (net/acr-tcp-close lfd)
-        (if (null resp)
-          (progn (print "PASS t_hunt2b_http_te_token") 0)
-          (error (cat "t_hunt2b_http_te_token FAIL: accepted body " (get resp ':body))))))))
+        (check "client rejects xchunked transfer-coding" (null resp))))))
+
+;; Echo /echo request bodies and return SECOND-HIT if /second is ever dispatched.
+(def- (te-close-handler v w) ((req0 (map sym v))) -> (map sym w)
+  (let* ((req (if (fx= 0 1) 'req req0))
+         (path (get req ':path)))
+    (cond
+      ((equal path "/echo") (http/acr-http-text 200 (cat "echo:" (get req ':body))))
+      ((equal path "/second") (http/acr-http-text 200 "SECOND-HIT"))
+      (t (http/acr-http-text 404 "missing")))))
+
+;; Read all bytes from fd until peer EOF, failing on timeout so unclosed sockets fail immediately.
+(def- read-tcp-to-close ((fd i64) (acc (list str))) -> str !io
+  (let ((rd (net/acr-tcp-read-opt fd 4096 3000)))
+    (cond
+      ((null rd) (error "t_hunt2b_http_te_token FAIL: expected TCP EOF"))
+      ((fx= (len rd) 0) (bytes-concat (reverse acc)))
+      (t (read-tcp-to-close fd (cons rd acc))))))
+
+;; Read TLS application data until authenticated close_notify ('eof), closing conn before returning.
+(def- read-tls-to-close ((conn tls/TLSConnection) (acc (list str))) -> str !io
+  (let ((rd (tls/acr-tls-read conn 3000)))
+    (cond
+      ((null rd)
+       (tls/acr-tls-close conn)
+       (error "t_hunt2b_http_te_token FAIL: expected TLS close_notify"))
+      ((eq (cdr rd) 'eof)
+       (tls/acr-tls-close (car rd))
+       (bytes-concat (reverse acc)))
+      ((stringp (cdr rd))
+       (read-tls-to-close (car rd) (cons (cdr rd) acc)))
+      (t
+       (tls/acr-tls-close (car rd))
+       (error "t_hunt2b_http_te_token FAIL: unexpected TLS read result")))))
+
+;; Assert that wire contains exactly one 200 OK response with Connection: close and body "echo:hello".
+(def- verify-http10-te-close-wire ((tag str) (wire str)) -> bool
+  (let* ((sep (string-find wire "\r\n\r\n" 0))
+         (body (if (fx>= sep 0) (sub wire (fx+ sep 4) (len wire)) "")))
+    (check (cat tag ": starts with HTTP/1.1 200 OK") (string-eq-at wire 0 "HTTP/1.1 200 OK\r\n"))
+    (check (cat tag ": emits connection: close") (fx>= (string-find wire "connection: close\r\n" 0) 0))
+    (check (cat tag ": never emits connection: keep-alive") (fx< (string-find wire "connection: keep-alive" 0) 0))
+    (check (cat tag ": zero second HTTP status line") (fx< (string-find wire "HTTP/1." 1) 0))
+    (check (cat tag ": zero SECOND-HIT payload") (fx< (string-find wire "SECOND-HIT" 0) 0))
+    (check (cat tag ": exact response 1 body echo:hello with zero trailing bytes") (equal body "echo:hello"))))
+
+;; Verify RFC 9112 Section 6.1 over plaintext TCP: HTTP/1.0 + Transfer-Encoding closes after response 1,
+;; while HTTP/1.1 + Transfer-Encoding preserves keep-alive for pipelined follow-up requests.
+(def- test-http10-te-close-tcp () -> bool (!io !actors)
+  (let* ((srv (http/acr-http-start 0 te-close-handler (map)))
+         (port (http/acr-http-port srv))
+         (payload10 (cat "POST /echo HTTP/1.0\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\n\r\n"
+                         "5\r\nhello\r\n0\r\n\r\n"
+                         "GET /second HTTP/1.0\r\nConnection: close\r\n\r\n"))
+         (fd1 (net/acr-tcp-connect-opt "127.0.0.1" port 3000)))
+    (if (null fd1)
+      (progn
+        (http/acr-http-stop srv)
+        (error "t_hunt2b_http_te_token FAIL: tcp connect 1"))
+      (let ((nw (net/acr-tcp-write-opt fd1 payload10 3000)))
+        (check "tcp-http10-te: full write" (and (not (null nw)) (fx= nw (len payload10))))
+        (let ((wire1 (read-tcp-to-close fd1 nil)))
+          (net/acr-tcp-close fd1)
+          (verify-http10-te-close-wire "tcp-http10-te" wire1))))
+    ;; Control check: HTTP/1.1 + Transfer-Encoding: chunked keeps the connection alive.
+    (let* ((payload11 (cat "POST /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n"
+                           "Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+                           "GET /second HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"))
+           (fd2 (net/acr-tcp-connect-opt "127.0.0.1" port 3000)))
+      (if (null fd2)
+        (progn
+          (http/acr-http-stop srv)
+          (error "t_hunt2b_http_te_token FAIL: tcp connect 2"))
+        (let ((nw2 (net/acr-tcp-write-opt fd2 payload11 3000)))
+          (check "tcp-http11-te: full write" (and (not (null nw2)) (fx= nw2 (len payload11))))
+          (let ((wire2 (read-tcp-to-close fd2 nil)))
+            (net/acr-tcp-close fd2)
+            (check "tcp-http11-te: response 1 kept alive"
+              (fx>= (string-find wire2 "connection: keep-alive\r\n" 0) 0))
+            (check "tcp-http11-te: pipelined /second served"
+              (fx>= (string-find wire2 "\r\n\r\necho:helloHTTP/1.1 200 OK\r\n" 0) 0))
+            (check "tcp-http11-te: /second body received"
+              (fx>= (string-find wire2 "SECOND-HIT" 0) 0))))))
+    (http/acr-http-stop srv)
+    t))
+
+;; Verify RFC 9112 Section 6.1 over HTTPS (TLS 1.3): HTTP/1.0 + Transfer-Encoding closes after response 1.
+(def- test-http10-te-close-tls () -> bool (!io !fs-ro !actors)
+  (let* ((cp (tls/acr-tls-self-signed-cert))
+         (cert-der (car cp))
+         (seed (cdr cp))
+         (pub (tls/acr-tls-cert-pubkey cert-der))
+         (hsrv (http/acr-https-serve-opts 0 te-close-handler cert-der seed
+                 (map ':handshake-timeout-ms 4000 ':read-timeout-ms 4000 ':accept-poll-ms 50))))
+    (check "tls-http10-te: https server started" (and (mapp hsrv) (not (null pub))))
+    (if (null pub)
+      (progn
+        (if (mapp hsrv) (http/acr-http-stop hsrv) nil)
+        nil)
+      (let* ((hport (http/acr-http-port hsrv))
+             (conn0 (tls/acr-tls-connect-pinned "127.0.0.1" hport pub 10000)))
+        (if (null conn0)
+          (progn
+            (http/acr-http-stop hsrv)
+            (error "t_hunt2b_http_te_token FAIL: tls connect"))
+          (let* ((payload10 (cat "POST /echo HTTP/1.0\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\n\r\n"
+                                 "5\r\nhello\r\n0\r\n\r\n"
+                                 "GET /second HTTP/1.0\r\nConnection: close\r\n\r\n"))
+                 (conn1 (tls/acr-tls-write conn0 payload10)))
+            (if (null conn1)
+              (progn
+                (tls/acr-tls-close conn0)
+                (http/acr-http-stop hsrv)
+                (error "t_hunt2b_http_te_token FAIL: tls write"))
+              (let ((wire (read-tls-to-close conn1 nil)))
+                (verify-http10-te-close-wire "tls-http10-te" wire)))))
+        (http/acr-http-stop hsrv)
+        t))))
+
+;; Run malformed Transfer-Encoding response rejection plus HTTP/1.0 + TE close regressions over TCP and TLS.
+(def xa-cli-main () -> i64 (!io !fs-ro !actors !dyn)
+  (test-reject-xchunked-response)
+  (test-http10-te-close-tcp)
+  (test-http10-te-close-tls)
+  (print "PASS t_hunt2b_http_te_token")
+  0)

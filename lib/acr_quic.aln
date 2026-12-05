@@ -296,9 +296,22 @@
   ;; Concatenated wire encoding of a frame list (a packet payload).
   (def quic-encode-frames ((fs (list QFrame))) -> str (enc-frames-loop fs nil))
 
+  ;; Largest stream count we open or grant (index n has ID 4n+3, so more would pass the fixnum ceiling 2^60-1);
+  ;; received counts up to the RFC 9000 maximum 2^60 are legal and are clamped to it.
+  (def- max-stream-count () -> i64 288230376151711744)
+
   ;; Count a run of zero bytes (consecutive PADDING frames).
   (def- zero-run ((s str) (i i64) (end i64)) -> i64
     (if (and (fx< i end) (fx= (byte s i) 0)) (zero-run s (fx+ i 1) end) i))
+
+  ;; Stream count at off as (count . next-offset), nil when truncated or above the RFC 9000 maximum 2^60 (Sections
+  ;; 4.6, 18.2, 19.11, 19.14); 2^60's only encoding (d0 00 .. 00) exceeds the fixnum ceiling and reads as 2^60-1.
+  (def- stream-count-at ((s str) (off i64) (end i64)) -> (? (pair i64 i64))
+    (cond
+      ((vlq-ok s off end) (cons (vlq-at s off) (fx+ off (vlq-size-at s off))))
+      ((and (fx>= off 0) (fx<= (fx+ off 8) end) (fx= (byte s off) 208) (fx= (zero-run s (fx+ off 1) (fx+ off 8)) (fx+ off 8)))
+       (cons (vlq-ceiling) (fx+ off 8)))
+      (t nil)))
 
   ;; Decode additional ACK ranges, rejecting any that would go below packet number zero.
   (def- dec-ack-ranges ((s str) (p i64) (end i64) (n i64) (prev-lo i64) (acc (list (pair i64 i64))))
@@ -383,10 +396,13 @@
       ((fx= ft 16) (dec-ints s p end 1 (lambda ((v (list i64))) -> QFrame (FMaxData (nth 0 v)))))
       ((fx= ft 17) (dec-ints s p end 2 (lambda ((v (list i64))) -> QFrame (FMaxStreamData (nth 0 v) (nth 1 v)))))
       ((or (fx= ft 18) (fx= ft 19))
-       (dec-ints s p end 1 (lambda ((v (list i64))) -> QFrame (FMaxStreams (fx= ft 18) (nth 0 v)))))
+       (let ((r (stream-count-at s p end)))
+         (if (null r) nil (cons (FMaxStreams (fx= ft 18) (car r)) (cdr r)))))
       ((fx= ft 21) (dec-ints s p end 2 (lambda ((v (list i64))) -> QFrame (FBlocked 21 (nth 0 v) (nth 1 v)))))
-      ((or (fx= ft 20) (fx= ft 22) (fx= ft 23))
-       (dec-ints s p end 1 (lambda ((v (list i64))) -> QFrame (FBlocked ft 0 (nth 0 v)))))
+      ((fx= ft 20) (dec-ints s p end 1 (lambda ((v (list i64))) -> QFrame (FBlocked 20 0 (nth 0 v)))))
+      ((or (fx= ft 22) (fx= ft 23))
+       (let ((r (stream-count-at s p end)))
+         (if (null r) nil (cons (FBlocked ft 0 (car r)) (cdr r)))))
       ((or (fx= ft 26) (fx= ft 27))
        (if (fx> (fx+ p 8) end) nil
          (cons (if (fx= ft 26) (FPathChallenge (sub s p (fx+ p 8))) (FPathResponse (sub s p (fx+ p 8)))) (fx+ p 8))))
@@ -503,7 +519,7 @@
         ((fx< n 1) nil)
         ((fx= (fxand (byte s 0) 64) 0) nil)
         ((fx= (fxand (byte s 0) 128) 0)
-         (if (fx< n (fx+ 1 short-dcid-len)) nil
+         (if (or (fx< short-dcid-len 0) (fx> short-dcid-len 20) (fx< n (fx+ 1 short-dcid-len))) nil
            (make-qhdr nil 3 (sub s 1 (fx+ 1 short-dcid-len)) "" "" (fx+ 1 short-dcid-len) n)))
         ((or (fx< n 7) (not (fx= (rd32 s 1) 1))) nil)
         (t
@@ -943,21 +959,37 @@
              (r (quic-vlq-decode raw 0)))
         (if (and (not (null r)) (fx= (cdr r) (len raw))) (car r) -1))))
 
+  ;; Stream-count transport parameter (initial_max_streams_bidi/uni) clamped to max-stream-count, dflt when
+  ;; absent, or -1 when malformed or above the RFC 9000 Section 18.2 maximum 2^60.
+  (def- tp-stream-count ((m (map i64 str)) (id i64) (dflt i64)) -> i64
+    (if (not (has m id)) dflt
+      (let* ((raw (get m id))
+             (r (stream-count-at raw 0 (len raw))))
+        (if (and (not (null r)) (fx= (cdr r) (len raw))) (imin (car r) (max-stream-count)) -1))))
+
   ;; Apply and authenticate the peer's transport parameters (RFC 9000 Sections 7.3, 18.2): a client must
   ;; not send server-only parameters (0x00, 0x02, 0x0d, 0x10) and, without Retry, neither side sends 0x10.
   (def- apply-peer-tp ((c QConn) (m (map i64 str))) -> QConn
     (let* ((fl (qconn-flow c))
+           (idle (tp-get m 1 0))
+           (udp (tp-get m 3 65527))
            (md (tp-get m 4 0))
            (bl (tp-get m 5 0))
            (br (tp-get m 6 0))
            (uni (tp-get m 7 0))
-           (mb (tp-get m 8 0))
-           (mu (tp-get m 9 0))
+           (mb (tp-stream-count m 8 0))
+           (mu (tp-stream-count m 9 0))
+           (ade (tp-get m 10 3))
+           (mad (tp-get m 11 25))
+           (acl (tp-get m 14 2))
+           (mig-bad (and (has m 12) (not (fx= (len (get m 12)) 0))))
            (cid-ok (and (has m 15) (equal (get m 15) (qconn-dcid c))))
            (odcid-ok (or (not (qconn-client c)) (and (has m 0) (equal (get m 0) (qconn-odcid c)))))
            (role-ok (if (qconn-client c) (not (has m 16))
                       (not (or (has m 0) (has m 2) (has m 13) (has m 16)))))
-           (bad (or (fx< md 0) (fx< bl 0) (fx< br 0) (fx< uni 0) (fx< mb 0) (fx< mu 0))))
+           (bad (or mig-bad (fx< idle 0) (fx< udp 1200) (fx< md 0) (fx< bl 0) (fx< br 0) (fx< uni 0)
+                    (fx< mb 0) (fx< mu 0)
+                    (fx< ade 0) (fx> ade 20) (fx< mad 0) (fx>= mad 16384) (fx< acl 2))))
       (if (or bad (not cid-ok) (not odcid-ok) (not role-ok)) (fail c 8 "transport parameter error")
         (qconn-with-flow c (qflow-with-peer-max-uni (qflow-with-peer-max-bidi (qflow-with-peer-sd-uni
                              (qflow-with-peer-sd-br (qflow-with-peer-sd-bl (qflow-with-peer-max-data fl md) bl) br)
@@ -1249,6 +1281,10 @@
 
   ;; Handle an ACK frame for space i: release acked packets, sample RTT, then detect losses.
   (def- on-ack ((c QConn) (i i64) (rs (list (pair i64 i64))) (now i64)) -> QConn
+    (if (null rs) (fail c 7 "empty ACK ranges") (on-ack-ne c i rs now)))
+
+  ;; on-ack body for a non-empty range list.
+  (def- on-ack-ne ((c QConn) (i i64) (rs (list (pair i64 i64))) (now i64)) -> QConn
     (let* ((sp (cspace c i))
            (largest (car (car rs))))
       (if (fx>= largest (qspace-next-pn sp)) (fail c 10 "ACK of unsent packet")
@@ -1374,7 +1410,7 @@
            (closed (fx+ 1 (if uni (qflow-peer-uni-closed fl) (qflow-peer-bidi-closed fl))))
            (lim (if uni (qflow-our-max-uni fl) (qflow-our-max-bidi fl)))
            (fl1 (if uni (qflow-with-peer-uni-closed fl closed) (qflow-with-peer-bidi-closed fl closed))))
-      (if (fx>= (fx- lim closed) (fx/ w 2)) (qconn-with-flow c fl1)
+      (if (fx>= (fx- lim closed) (imax 1 (fx/ w 2))) (qconn-with-flow c fl1)
         (let ((nl (fx+ closed w)))
           (queue-frame (qconn-with-flow c (if uni (qflow-with-our-max-uni fl1 nl) (qflow-with-our-max-bidi fl1 nl)))
             2 (FMaxStreams (not uni) nl))))))
@@ -1509,6 +1545,29 @@
   (def- count-path-resps ((fs (list QFrame)) (acc i64)) -> i64
     (if (null fs) acc (count-path-resps (cdr fs) (match (car fs) ((FPathResponse _) (fx+ acc 1)) (_ acc)))))
 
+  ;; Validate DATA_BLOCKED, STREAM_DATA_BLOCKED and STREAMS_BLOCKED (RFC 9000 Sections 19.12..19.14); only the
+  ;; stream states of STREAM_DATA_BLOCKED can fail, as STREAMS_BLOCKED counts above 2^60 already fail decoding.
+  (def- on-blocked ((c QConn) (kind i64) (sid i64)) -> QConn
+    (cond
+      ((or (fx= kind 20) (fx= kind 22) (fx= kind 23)) c)
+      ((fx= kind 21)
+       (let* ((local (local-sid c sid))
+              (uni (uni-sid sid))
+              (fl (qconn-flow c))
+              (idx (fxshr sid 2)))
+         (cond
+           ((and local uni) (fail c 5 "STREAM_DATA_BLOCKED on send-only stream"))
+           ((has (qconn-streams c) sid) c)
+           (local (if (fx< idx (qflow-next-bidi fl)) c (fail c 5 "STREAM_DATA_BLOCKED on unopened stream")))
+           (t
+            (let ((cnt (if uni (qflow-peer-uni-count fl) (qflow-peer-bidi-count fl)))
+                  (mlim (if uni (qflow-our-max-uni fl) (qflow-our-max-bidi fl))))
+              (cond
+                ((fx< idx cnt) c)
+                ((fx>= idx mlim) (fail c 4 "stream limit exceeded"))
+                (t (open-peer-streams c uni cnt idx))))))))
+      (t c)))
+
   ;; Process an application-space-only frame.
   (def- on-app-frame ((c QConn) (f QFrame)) -> QConn
     (match f
@@ -1522,10 +1581,13 @@
            (enqueue-all (qconn-with-flow c (qflow-with-peer-max-data fl n)) (map-keys (qconn-streams c))))))
       ((FMaxStreamData sid n)
        (let ((c1 (send-part-frame c sid "MAX_STREAM_DATA"))) (if (conn-done c1) c1 (on-max-stream-data c1 sid n))))
+      ;; Every count up to 2^60 is legal (larger ones fail decoding); keep at most the count we can open.
       ((FMaxStreams bidi n)
-       (let ((fl (qconn-flow c)))
-         (qconn-with-flow c (if bidi (qflow-with-peer-max-bidi fl (imax n (qflow-peer-max-bidi fl)))
-                              (qflow-with-peer-max-uni fl (imax n (qflow-peer-max-uni fl)))))))
+       (let ((fl (qconn-flow c))
+             (lim (imin n (max-stream-count))))
+         (qconn-with-flow c (if bidi (qflow-with-peer-max-bidi fl (imax lim (qflow-peer-max-bidi fl)))
+                              (qflow-with-peer-max-uni fl (imax lim (qflow-peer-max-uni fl)))))))
+      ((FBlocked kind sid _) (on-blocked c kind sid))
       ((FPathChallenge d) (on-path-challenge c d))
       ((FNewToken _) (if (qconn-client c) c (fail c 10 "NEW_TOKEN from client")))
       ((FHandshakeDone)
@@ -1827,12 +1889,12 @@
     (let* ((w (quicconfig-max-stream-data (qconn-cfg c)))
            (cw (quicconfig-max-data (qconn-cfg c)))
            (read (fx+ (qstream-rx-read st) n))
-           (bump (and (fx< (qstream-rx-fin st) 0) (fx< (fx- (qstream-rx-max st) read) (fx/ w 2))))
+           (bump (and (fx< (qstream-rx-fin st) 0) (fx< (fx- (qstream-rx-max st) read) (imax 1 (fx/ w 2)))))
            (st2 (qstream-with-rx-max (qstream-with-rx-read st read) (if bump (fx+ read w) (qstream-rx-max st))))
            (c1 (if bump (queue-frame (put-stream c st2) 2 (FMaxStreamData (qstream-id st) (fx+ read w))) (put-stream c st2)))
            (fl (qconn-flow c1))
            (tot (fx+ (qflow-rx-read fl) n))
-           (cbump (fx< (fx- (qflow-rx-max-data fl) tot) (fx/ cw 2)))
+           (cbump (fx< (fx- (qflow-rx-max-data fl) tot) (imax 1 (fx/ cw 2))))
            (fl2 (qflow-with-rx-max-data (qflow-with-rx-read fl tot) (if cbump (fx+ tot cw) (qflow-rx-max-data fl)))))
       (if cbump (queue-frame (qconn-with-flow c1 fl2) 2 (FMaxData (fx+ tot cw))) (qconn-with-flow c1 fl2))))
 
@@ -2001,7 +2063,9 @@
            (ep (qconn-endpoint c2)))
       (if (and done (fx= (qconn-linger c2) 0))
         (progn
-          (if (null ep) nil (send ep (QConnDown (list (qconn-scid c2) (qconn-odcid c2)))))
+          (if (null ep) nil
+            (send ep (QConnDown (if (fx= (qconn-state c2) 2) (list (qconn-odcid c2))
+                                  (list (qconn-scid c2) (qconn-odcid c2))))))
           (qconn-with-linger c2 (fx+ now (if (qconn-client c2) 3000000000 1000000000))))
         c2)))
 
@@ -2056,7 +2120,8 @@
         ((QRecv reply tag sid tmo)
          (conn-step (qconn-with-reads c (append (qconn-reads c) (list (make-qpend reply tag sid (deadline-after (sys-time-ns) tmo)))))))
         ((QReset reply tag sid code)
-         (let ((ok (and (fx= (qconn-state c) 1) (has (qconn-streams c) sid))))
+         (let ((ok (and (fx= (qconn-state c) 1) (has (qconn-streams c) sid)
+                        (not (and (uni-sid sid) (not (local-sid c sid)))))))
            (send reply (QRBool tag ok))
            (conn-step (if ok (reset-local c sid code) c))))
         ((QAcceptStream reply tag tmo)
@@ -2191,12 +2256,20 @@
       ((equal (get conns (car ks)) p) (keys-of conns (cdr ks) p (cons (car ks) acc)))
       (t (keys-of conns (cdr ks) p acc))))
 
-  ;; A server connection actor exited: forget it and every routing entry still pointing at it.
+  ;; Remove a dead server connection pid from the pending accept queue.
+  (def- drop-pid ((ps (list (pid QMsg))) (p (pid QMsg)) (acc (list (pid QMsg)))) -> (list (pid QMsg))
+    (cond
+      ((null ps) (reverse acc))
+      ((equal (car ps) p) (drop-pid (cdr ps) p acc))
+      (t (drop-pid (cdr ps) p (cons (car ps) acc)))))
+
+  ;; A server connection actor exited: forget it, remove it from the ready queue and drop its routing keys.
   (def- ep-down ((ep QEp) (p (pid QMsg))) -> QEp
     (let ((conns (qep-conns ep))
           (live (qep-live ep)))
-      (qep-with-live (qep-with-conns ep (ep-forget conns (keys-of conns (map-keys conns) p nil)))
-        (if (has live p) (del live p) live))))
+      (qep-with-ready (qep-with-live (qep-with-conns ep (ep-forget conns (keys-of conns (map-keys conns) p nil)))
+                        (if (has live p) (del live p) live))
+        (drop-pid (qep-ready ep) p nil))))
 
   ;; Remove routing entries of a closed connection.
   (def- ep-forget ((conns (map str (pid QMsg))) (cids (list str))) -> (map str (pid QMsg))
@@ -2263,8 +2336,11 @@
            (let ((t1 (sys-time-ns)))
              (ep-loop (ep-service ep (append (qep-waiters ep) (list (make-qpend reply tag -1 (deadline-after t1 tmo)))) nil t1) rd)))
           ((QStop reply tag)
-           (ep-close-all (map-keys (qep-live ep)) nil)
-           (ep-loop (qep-with-stopping ep (make-qpend reply tag -1 (deadline-after (sys-time-ns) 3000))) rd))
+           (if (not (null (qep-stopping ep)))
+             (progn (send reply (QRBool tag nil)) (ep-loop ep rd))
+             (progn
+               (ep-close-all (map-keys (qep-live ep)) nil)
+               (ep-loop (qep-with-stopping ep (make-qpend reply tag -1 (deadline-after (sys-time-ns) 3000))) rd))))
           (_ (ep-loop ep rd))
           ((:after ms) (ep-loop (ep-service ep (qep-waiters ep) nil (sys-time-ns)) rd)))))))
 

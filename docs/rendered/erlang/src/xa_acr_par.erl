@@ -280,9 +280,9 @@ xa_acr_par_helper_routines() ->
                                                 ['!=', [load, i64, ['i64->ptr', w], 8], [load, i64, ['i64->ptr', w], 16]],
                                                 ['set!', wake_peer, 1]
                                             ],
-                                            ['set!', need_wake, [call, "rt_acr_claim_worker_wake", w]],
+                                            ['set!', need_wake, [call, "rt_acr_claim_worker_wake_ex", w]],
                                             ['call-void', "rt_spin_unlock", w],
-                                            ['if', ['!=', need_wake, 0], ['sys-void', futex, ['+', w, 32], 129, 1, 0, 0, 0]],
+                                            ['if', ['!=', need_wake, 0], ['call-void', "rt_acr_signal_worker", w, need_wake]],
                                             [
                                                 'if',
                                                 ['or', ['!=', wake_peer, 0], ['==', need_wake, 0]],
