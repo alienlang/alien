@@ -171,7 +171,8 @@
          (cols (pr/columnarfile-columns f))
          (p (ok "dense plan" (pq/columnar-plan cols (list (pq/project-dense "x")))))
          (b (ok "read only signed column" (pr/columnar-read-batch! f p 0 2))))
-    (unsupported-leaves cols '("u8" "u16" "u32" "u64" "flag" "ts" "day" "date" "decimal"))
+    (unsupported-leaves cols '("u8" "u16" "u32" "u64" "flag" "ts" "day" "date" "decimal" "time32" "time64" "fixed" "nothing"))
+    (if (eq fmt 'arrow) (unsupported-leaves cols '("duration" "interval" "null_list" "zero_fixed")) t)
     (tensor-parity! sess (sh/path-join root "want-") "dense-round" (pr/columnarbatch-dense b))
     (ok "free rounding batch" (pr/columnar-free-batch! f b))
     (ok "close mixed schema" (pr/columnar-close! f))
@@ -272,6 +273,79 @@
     (ok "close large lists" (pr/columnar-close! f))
     t))
 
+;; Builds the full jagged plan in schema order for both pressure scans.
+(def- list-projections ((keys (list str))) -> (list pq/ColumnProjection)
+  (if (null keys) nil
+    (cons (pq/project-ids (car keys) (car keys)) (list-projections (cdr keys)))))
+
+;; Compares every CSR byte and times reads separately from the oracle I/O.
+(def- scan-list-bytes! ((sess rt/RtSession) (f pr/ColumnarFile) (p pq/ColumnarPlan) (prefix str)
+                       (keys (list str)) (row i64) (want i64) (ns i64)) -> i64 (!io !fs-ro !net !try)
+  (let* ((left (fx- (pr/columnarfile-rows f) row))
+         (start (sys-time-ns))
+         (b (ok "read list pressure batch" (pr/columnar-read-batch! f p row want)))
+         (elapsed (fx- (sys-time-ns) start))
+         (n (pr/columnarbatch-rows b)))
+    (same "list pressure rows" n (if (fx< left want) left want))
+    (if (fx= n 0)
+      (progn (same "list pressure EOF" (pr/columnarbatch-handles b) nil) ns)
+      (progn
+        (csr-parity! sess (cat prefix (str row) "-") keys (pr/columnarbatch-jagged b))
+        (ok "free list pressure batch" (pr/columnar-free-batch! f b))
+        (scan-list-bytes! sess f p prefix keys (fx+ row n) want (fx+ ns elapsed))))))
+
+;; Exercises eviction in the middle of a group, then scans it against PyArrow.
+(def- list-pressure! ((sess rt/RtSession) (root str) (name str) (rows i64) (want i64) (keys (list str)))
+  -> i64 (!io !fs-ro !net !try)
+  (let* ((f (ok name (pr/columnar-open! sess 'parquet (sh/path-join root (cat name ".parquet")))))
+         (cols (pr/columnarfile-columns f))
+         (p (ok "list pressure plan" (pq/columnar-plan cols (list-projections keys))))
+         (prefix (sh/path-join root (cat "want-" name "-"))))
+    (same "list pressure file rows" (pr/columnarfile-rows f) rows)
+    (if (fx= (len keys) 6)
+      (let* ((b (ok "prime oversized decode caches" (pr/columnar-read-batch! f p 65536 49152))))
+        (same "large request still fits output budget" (pr/columnarbatch-rows b) 49152)
+        (ok "free oversized batch" (pr/columnar-free-batch! f b))
+        (let ((a (ok "seek within evicted windows" (pr/columnar-read-batch! f p 73728 want))))
+          (csr-parity! sess (cat prefix "73728-") keys (pr/columnarbatch-jagged a))
+          (ok "free post-eviction seek" (pr/columnar-free-batch! f a)))) t)
+    (let ((ns (scan-list-bytes! sess f p prefix keys 0 want 0)))
+      (ok "close list pressure file" (pr/columnar-close! f))
+      ns)))
+
+;; The doubled group must not exhibit the old quadratic window replay cost.
+(def- list-pressure-gates! ((sess rt/RtSession) (root str)) -> bool (!io !fs-ro !net !try)
+  (let* ((long (list-pressure! sess root "long-list" 66000 256 '("l0")))
+         (keys '("l0" "l1" "l2" "l3" "l4" "l5"))
+         (small (list-pressure! sess root "wide-list-1x" 140000 8192 keys))
+         (large (list-pressure! sess root "wide-list-2x" 280000 8192 keys)))
+    (print (cat "[OK] PyArrow-exact long and wide list scans: read ms " (str (fx/ long 1000000))
+                " (66k x 600), " (str (fx/ small 1000000)) " -> " (str (fx/ large 1000000)) " (140k -> 280k x 6 x 100)"))
+    ;; Allow scheduling noise and cache warm-up while rejecting quadratic replay.
+    (same "wide list reads scale linearly" (fx< large (fx+ (fx* small 3) 250000000)) t)))
+
+;; Reads each oversized dictionary independently and checks the decoded row.
+(def- dictionary-row! ((sess rt/RtSession) (f pr/ColumnarFile) (prefix str) (keys (list str)) (row i64))
+  -> bool (!io !fs-ro !net !try)
+  (if (null keys) t
+    (let* ((name (car keys))
+           (plan (ok "large dictionary plan" (pq/columnar-plan (pr/columnarfile-columns f) (list (pq/project-raw name name)))))
+           (b (ok "read large dictionary" (pr/columnar-read-batch! f plan row 1))))
+      (same "dictionary batch rows" (pr/columnarbatch-rows b) 1)
+      (tensor-parity! sess prefix name (get (pr/columnarbatch-scalars b) name))
+      (ok "free dictionary batch" (pr/columnar-free-batch! f b))
+      (dictionary-row! sess f prefix (cdr keys) row))))
+
+;; Large transient dictionaries do not accumulate or lose page checkpoints.
+(def- dictionary-pressure! ((sess rt/RtSession) (root str)) -> bool (!io !fs-ro !net !try)
+  (let* ((f (ok "open large dictionaries" (pr/columnar-open! sess 'parquet (sh/path-join root "large-dicts.parquet"))))
+         (keys '("d0" "d1" "d2" "d3" "d4" "d5")))
+    (dictionary-row! sess f (sh/path-join root "want-dict-0-") keys 0)
+    (dictionary-row! sess f (sh/path-join root "want-dict-65536-") keys 65536)
+    (ok "close large dictionaries" (pr/columnar-close! f))
+    (print "[OK] Large dictionaries reload on demand without accumulating")
+    t))
+
 ;; Builds a differentiable scalar loss on daemon-backed trainer inputs.
 (def- mse ((params (map str ten/Tensor)) (b tr/DataBatch) (policy (? mp/AutocastPolicy))) -> ten/Tensor
   (let* ((d (tr/databatch-dense b))
@@ -353,6 +427,8 @@
   (large-lists! sess root "1.0")
   (large-lists! sess root "2.0")
   (print "[OK] default 1,048,576 x 39 and 9,000,000-row single groups streamed; V1/V2 list windows match")
+  (list-pressure-gates! sess root)
+  (dictionary-pressure! sess root)
   (train! sess root 'parquet "snappy-1-2.0.parquet")
   (train! sess root 'arrow "file.arrow")
   (same "all batch handles released" (get (ok "runtime INFO" (rt/rt-info sess)) "active_handles") "0")
@@ -383,7 +459,7 @@
       (t
        (let* ((root (sh/mktemp-dir "m12-columnar"))
               (result (xa-try (lambda () -> bool
-                               (let ((r (sh/exec-timeout 60 nil
+                               (let ((r (sh/exec-timeout 120 nil
                                           (list python "bench/ml/cpu_recsys/bench_parquet_ref.py" "fixture" root) "")))
                                  (if (not (fx= (at r 0) 0)) (error (at r 2))
                                    (let* ((sess (ok "start daemon" (rt/rt-start daemon "cpu")))
