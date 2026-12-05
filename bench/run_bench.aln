@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
-;;; bench/run_bench.aln -- Alien 6-Language Head-to-Head Benchmark Harness
+;;; bench/run_bench.aln -- Alien 7-Language Head-to-Head Benchmark Harness
 ;;; Replaces bench/run_bench.sh with a pure Alien executable script (zero Python required for harness).
-;;; Optional comparison arms: python3, gcc, rustc, go, erl/erlc.
+;;; Optional comparison arms: python3, node, gcc, rustc, go, erl/erlc.
 
 (import exp.str :as s)
 (import exp.cli :as cli)
@@ -258,8 +258,8 @@
          (strip-erlang-loop src (scan-escaped-lit src (fx+ i 1) n 39) n seg acc))
         (t (strip-erlang-loop src (fx+ i 1) n seg acc))))))
 
-;; Strip C or Go '//' and '/* ... */' comments while preserving strings, chars, and (for Go) backtick literals.
-(def strip-c-go-loop (src i n seg acc is-go)
+;; Strip C, Go, or JS '//' and '/* ... */' comments while preserving strings, chars, and backtick literals (bt-mode: 0=none, 1=raw, 2=escaped).
+(def strip-c-go-loop (src i n seg acc bt-mode)
   (if (fx>= i n)
     (bytes-concat (reverse (if (fx> i seg) (cons (sub src seg i) acc) acc)))
     (let ((c (byte src i)))
@@ -267,21 +267,23 @@
         ((and (fx= c 47) (fx< (fx+ i 1) n) (fx= (byte src (fx+ i 1)) 47))
          (let ((acc2 (if (fx> i seg) (cons (sub src seg i) acc) acc))
                (nxt (skip-to-nl src (fx+ i 2) n)))
-           (strip-c-go-loop src nxt n nxt acc2 is-go)))
+           (strip-c-go-loop src nxt n nxt acc2 bt-mode)))
         ((and (fx= c 47) (fx< (fx+ i 1) n) (fx= (byte src (fx+ i 1)) 42))
          (let* ((acc2 (if (fx> i seg) (cons (sub src seg i) acc) acc))
                 (bc (scan-block-comment src (fx+ i 2) n 0))
                 (nxt (car bc))
                 (nl (cdr bc))
                 (rep (if (fx> nl 0) (s/repeat "\n" nl) " ")))
-           (strip-c-go-loop src nxt n nxt (cons rep acc2) is-go)))
-        ((and is-go (fx= c 96))
-         (strip-c-go-loop src (scan-raw-lit src (fx+ i 1) n 96) n seg acc is-go))
+           (strip-c-go-loop src nxt n nxt (cons rep acc2) bt-mode)))
+        ((and (fx= bt-mode 1) (fx= c 96))
+         (strip-c-go-loop src (scan-raw-lit src (fx+ i 1) n 96) n seg acc bt-mode))
+        ((and (fx= bt-mode 2) (fx= c 96))
+         (strip-c-go-loop src (scan-escaped-lit src (fx+ i 1) n 96) n seg acc bt-mode))
         ((fx= c 34)
-         (strip-c-go-loop src (scan-escaped-lit src (fx+ i 1) n 34) n seg acc is-go))
+         (strip-c-go-loop src (scan-escaped-lit src (fx+ i 1) n 34) n seg acc bt-mode))
         ((fx= c 39)
-         (strip-c-go-loop src (scan-escaped-lit src (fx+ i 1) n 39) n seg acc is-go))
-        (t (strip-c-go-loop src (fx+ i 1) n seg acc is-go))))))
+         (strip-c-go-loop src (scan-escaped-lit src (fx+ i 1) n 39) n seg acc bt-mode))
+        (t (strip-c-go-loop src (fx+ i 1) n seg acc bt-mode))))))
 
 ;; Strip Rust '//' and nested '/* ... */' comments while preserving raw/normal strings and char literals.
 (def strip-rust-loop (src i n seg acc)
@@ -426,11 +428,12 @@
       ((equal lang "python") (strip-python-loop src 0 n 0 nil t nil 0 t))
       ((equal lang "erlang") (strip-erlang-loop src 0 n 0 nil))
       ((equal lang "rust") (strip-rust-loop src 0 n 0 nil))
-      ((equal lang "go") (strip-c-go-loop src 0 n 0 nil t))
-      (t (strip-c-go-loop src 0 n 0 nil nil)))))
+      ((equal lang "go") (strip-c-go-loop src 0 n 0 nil 1))
+      ((equal lang "node") (strip-c-go-loop src 0 n 0 nil 2))
+      (t (strip-c-go-loop src 0 n 0 nil 0)))))
 
 ;; ---------------------------------------------------------------------------
-;; Pure Lexical Token Counters for All 6 Languages
+;; Pure Lexical Token Counters for All 7 Languages
 ;; ---------------------------------------------------------------------------
 
 ;; Scan past an identifier matching ident-body-p starting at i.
@@ -492,17 +495,20 @@
         (scan-c-num-suffix src (fx+ i 1) n)
         i))))
 
-;; Scan a numeric literal for C, Rust, Go, or Python starting at digit src[i].
+;; Scan a numeric literal for C, Rust, Go, Python, or Node.js starting at digit src[i].
 (def scan-std-number (src i n lang)
-  (let ((allow-rad-us (or (equal lang "rust") (equal lang "go") (equal lang "python")))
-        (allow-dec-us (or (equal lang "rust") (equal lang "python"))))
+  (let ((allow-rad-us (or (equal lang "rust") (equal lang "go") (equal lang "python") (equal lang "node")))
+        (allow-dec-us (or (equal lang "rust") (equal lang "python") (equal lang "node"))))
     (if (and (fx= (byte src i) 48)
              (fx< (fx+ i 1) n)
              (let ((c1 (byte src (fx+ i 1))))
                (or (fx= c1 120) (fx= c1 88) (fx= c1 98) (fx= c1 66)
                    (and (not (equal lang "c")) (or (fx= c1 111) (fx= c1 79))))))
       (let ((p1 (scan-radix-digits src (fx+ i 2) n allow-rad-us)))
-        (if (equal lang "c") (scan-c-num-suffix src p1 n) p1))
+        (cond
+          ((equal lang "c") (scan-c-num-suffix src p1 n))
+          ((and (equal lang "node") (fx< p1 n) (fx= (byte src p1) 110)) (fx+ p1 1))
+          (t p1)))
       (let* ((p1 (scan-dec-digits src (fx+ i 1) n allow-dec-us))
              (p2 (if (and (fx< p1 n) (fx= (byte src p1) 46)
                           (fx< (fx+ p1 1) n) (digit-p (byte src (fx+ p1 1))))
@@ -512,6 +518,7 @@
         (cond
           ((equal lang "rust") (scan-rust-num-suffix src p3 n))
           ((equal lang "c") (scan-c-num-suffix src p3 n))
+          ((and (equal lang "node") (fx< p3 n) (fx= (byte src p3) 110)) (fx+ p3 1))
           (t p3))))))
 
 ;; Match the first multi-character operator in ops at src[i], returning its byte length or 0.
@@ -745,7 +752,23 @@
          (let ((ol (match-op-list src i n ops)))
            (lex-python-loop src (fx+ i (if (fx> ol 0) ol 1)) n ops (fx+ cnt 1))))))))
 
-;; Dispatch pure-Alien lexical token counting for any of the 6 benchmark languages.
+;; Count JavaScript/Node.js lexical tokens across comment-stripped source text.
+(def lex-js-loop (src i n ops cnt)
+  (if (fx>= i n)
+    cnt
+    (let ((c (byte src i)))
+      (cond
+        ((ws-p c) (lex-js-loop src (fx+ i 1) n ops cnt))
+        ((fx= c 96) (lex-js-loop src (scan-escaped-lit src (fx+ i 1) n 96) n ops (fx+ cnt 1)))
+        ((fx= c 34) (lex-js-loop src (scan-escaped-lit src (fx+ i 1) n 34) n ops (fx+ cnt 1)))
+        ((fx= c 39) (lex-js-loop src (scan-escaped-lit src (fx+ i 1) n 39) n ops (fx+ cnt 1)))
+        ((digit-p c) (lex-js-loop src (scan-std-number src i n "node") n ops (fx+ cnt 1)))
+        ((or (ident-start-p c) (fx= c 36)) (lex-js-loop src (scan-ident src (fx+ i 1) n) n ops (fx+ cnt 1)))
+        (t
+         (let ((ol (match-op-list src i n ops)))
+           (lex-js-loop src (fx+ i (if (fx> ol 0) ol 1)) n ops (fx+ cnt 1))))))))
+
+;; Dispatch pure-Alien lexical token counting for any of the 7 benchmark languages.
 (def count-lex-tokens (code-text lang)
   (let ((n (len code-text)))
     (cond
@@ -758,6 +781,12 @@
        (lex-go-loop code-text 0 n
          (list "&^=" "<<=" ">>=" "..." ":=" "<-" "&^" "==" "!=" "<=" ">=" "&&" "||" "<<" ">>" "++" "--"
                "+=" "-=" "*=" "/=" "%=" "&=" "|=" "^=")
+         0))
+      ((equal lang "node")
+       (lex-js-loop code-text 0 n
+         (list ">>>=" "===" "!==" "**=" "<<=" ">>=" ">>>" "..." "=>" "??=" "&&=" "||="
+               "??" "**" "==" "!=" "<=" ">=" "&&" "||" "<<" ">>" "++" "--"
+               "+=" "-=" "*=" "/=" "%=" "&=" "|=" "^=" "?.")
          0))
       ((equal lang "rust")
        (lex-rust-loop code-text 0 n
@@ -914,6 +943,40 @@
         ((s/starts-with raw "Python ") (cat "CPython " (sub raw 7 (len raw))))
         ((fx> (len raw) 0) raw)
         (t "CPython")))))
+
+;; Query raw Node.js version string (e.g. "v24.19.0") from `node --version`.
+(def query-node-version (node-bin) !exec
+  (if (null node-bin)
+    ""
+    (let* ((r (sh/exec-cmd (list node-bin "--version") ""))
+           (raw (s/trim (if (fx> (len (s/trim (at r 1))) 0) (at r 1) (at r 2)))))
+      (if (and (fx= (at r 0) 0) (fx> (len raw) 0)) raw ""))))
+
+;; Resolve Node.js process.execPath when node-bin is a wrapper script, validating ownership and permissions.
+(def resolve-real-node (node-bin) (!fs-ro !exec)
+  (if (null node-bin)
+    nil
+    (let* ((r (sh/exec-cmd (list node-bin "-p" "process.execPath") ""))
+           (ep (if (fx= (at r 0) 0) (s/trim (at r 1)) "")))
+      (if (and (fx> (len ep) 0) (s/starts-with ep "/") (not (equal ep node-bin)))
+        (let* ((script (cat (safe-path-chk-sh) "; if chk_hit \"$1\"; then printf '%s' \"$1\"; exit 0; fi; exit 1"))
+               (vr (sh/exec-cmd (list "/bin/sh" "-c" script "_" ep) ""))
+               (vout (s/trim (at vr 1))))
+          (if (and (fx= (at vr 0) 0) (fx> (len vout) 0)) vout node-bin))
+        node-bin))))
+
+;; Resolve Python sys.executable when py-bin is a telemetry wrapper (such as fbpython), validating ownership and permissions.
+(def resolve-real-python (py-bin) (!fs-ro !exec)
+  (if (null py-bin)
+    nil
+    (let* ((r (sh/exec-cmd (list py-bin "-c" "import sys; print(sys.executable)") ""))
+           (ep (if (fx= (at r 0) 0) (s/trim (at r 1)) "")))
+      (if (and (fx> (len ep) 0) (s/starts-with ep "/") (not (equal ep py-bin)))
+        (let* ((script (cat (safe-path-chk-sh) "; if chk_hit \"$1\"; then printf '%s' \"$1\"; exit 0; fi; exit 1"))
+               (vr (sh/exec-cmd (list "/bin/sh" "-c" script "_" ep) ""))
+               (vout (s/trim (at vr 1))))
+          (if (and (fx= (at vr 0) 0) (fx> (len vout) 0)) vout py-bin))
+        py-bin))))
 
 ;; Query Go version string via `go version`.
 (def query-go-version (go-bin) !exec
@@ -1080,6 +1143,7 @@
          (comp (get paths "comp"))
          (s-aln (get paths "src_alien"))
          (s-py (get paths "src_py"))
+         (s-node (get paths "src_node"))
          (b-aln (get paths "bin_alien"))
          (b-o2 (get paths "bin_alien_o2"))
          (b-jit (get paths "bin_alien_jit"))
@@ -1094,6 +1158,7 @@
          (go-bin (get tools "go"))
          (erl (get tools "erl"))
          (erlc (get tools "erlc"))
+         (node-bin (get tools "node"))
          (py (get tools "python3"))
          (a0 (list (vec "alien_pure" (cons (if is-lc b-jit b-aln) wargs) default-reps)))
          (a1 (if (not is-lc)
@@ -1122,10 +1187,13 @@
                                      (append (list erl "+S" "4:4" "-noshell" "-pa" erl-ebin "-run" "mini_alien" "main") wargs)
                                      (if is-lc 3 default-reps))))
                a5))
-         (a7 (if (not (null py))
-               (append a6 (list (vec "python" (cons py (cons s-py wargs)) 3)))
-               a6)))
-    a7))
+         (a7 (if (not (null node-bin))
+               (append a6 (list (vec "node" (cons node-bin (cons s-node wargs)) default-reps)))
+               a6))
+         (a8 (if (not (null py))
+               (append a7 (list (vec "python" (cons py (cons s-py wargs)) 3)))
+               a7)))
+    a8))
 
 ;; Execute all arms of one workload with base-env, enforcing strict bit-for-bit output parity against the first arm.
 (def run-workload-arms-loop (wname arms base-env exp-out acc) (!io !exec)
@@ -1222,10 +1290,11 @@
 (def make-bench-paths (root tmp-dir)
   (let* ((erl-ebin (sh/path-join tmp-dir "erl_ebin"))
          (m0 (map))
-         (m1 (put (put (put (put (put (put (put m0
-                                                "comp" (sh/path-join root "build/alien-compiler"))
-                                           "src_alien" (sh/path-join root "bench/mini_alien.aln"))
-                                      "src_py" (sh/path-join root "bench/mini_alien.py"))
+         (m1 (put (put (put (put (put (put (put (put m0
+                                                     "comp" (sh/path-join root "build/alien-compiler"))
+                                                "src_alien" (sh/path-join root "bench/mini_alien.aln"))
+                                           "src_py" (sh/path-join root "bench/mini_alien.py"))
+                                      "src_node" (sh/path-join root "bench/mini_alien.js"))
                                  "src_c" (sh/path-join root "bench/mini_alien.c"))
                             "src_rs" (sh/path-join root "bench/mini_alien.rs"))
                        "src_go" (sh/path-join root "bench/mini_alien.go"))
@@ -1253,11 +1322,12 @@
          (s4 (if (or (null (get tools "erl")) (null (get tools "erlc")))
                (cons "Erlang arm (erl/erlc not found)" s3)
                s3))
-         (s5 (if (null (get tools "python3")) (cons "Python arm (python3 not found)" s4) s4))
-         (s6 (if (null gzip-bin) (cons "code_gzip_bytes measurement (gzip not found)" s5) s5)))
-    (reverse s6)))
+         (s5 (if (null (get tools "node")) (cons "Node.js arm (node not found)" s4) s4))
+         (s6 (if (null (get tools "python3")) (cons "Python arm (python3 not found)" s5) s5))
+         (s7 (if (null gzip-bin) (cons "code_gzip_bytes measurement (gzip not found)" s6) s6)))
+    (reverse s7)))
 
-;; Execute the complete 6-language benchmark inside tmp-dir, write results JSON, and optionally update docs.
+;; Execute the complete 7-language benchmark inside tmp-dir, write results JSON, and optionally update docs.
 (def run-benchmark-body (root tools base-env tmp-dir) (!io !fs !exec !try)
   (let* ((paths (make-bench-paths root tmp-dir))
          (erl-ebin (get paths "erl_ebin"))
@@ -1274,21 +1344,28 @@
              (gzip-bin (sh/which "gzip"))
              (_gz-skip (if (null gzip-bin) (print "[SKIP] code_gzip_bytes measurement: gzip not found") nil))
              (py-label (query-py-label (get tools "python3")))
+             (node-ver (query-node-version (get tools "node")))
+             (node-label (if (fx> (len node-ver) 0) (cat "Node.js " node-ver) "Node.js"))
              (go-ver (query-go-version (get tools "go")))
              (erl-label (query-erl-label (get tools "erl")))
              (skipped (collect-skipped tools gzip-bin))
              (code-specs (list
                            (cons "alien" (get paths "src_alien"))
                            (cons "python" (get paths "src_py"))
+                           (cons "node" (get paths "src_node"))
                            (cons "erlang" (get paths "src_erl"))
                            (cons "go" (get paths "src_go"))
                            (cons "rust" (get paths "src_rs"))
                            (cons "c" (get paths "src_c"))))
              (code-map (collect-all-code-stats code-specs gzip-bin tmp-dir (map)))
-             (comp-init (if (not (null (get tools "python3")))
-                          (put (map) "python"
-                               (put (put (put (put (map) "med_ms" 0.0) "min_ms" 0.0) "bin_bytes" 0) "ldd" py-label))
-                          (map))))
+             (comp-init0 (if (not (null (get tools "python3")))
+                           (put (map) "python"
+                                (put (put (put (put (map) "med_ms" 0.0) "min_ms" 0.0) "bin_bytes" 0) "ldd" py-label))
+                           (map)))
+             (comp-init (if (not (null (get tools "node")))
+                          (put comp-init0 "node"
+                               (put (put (put (put (put (map) "med_ms" 0.0) "min_ms" 0.0) "bin_bytes" 0) "version" node-ver) "ldd" node-label))
+                          comp-init0)))
         (progn
           (print "")
           (print "--- 1. Cold Compile Times (median of 3) & Binary Sizes ---")
@@ -1343,18 +1420,18 @@
                               (progn
                                 (if full
                                   (print (cat "\n[PASS] ALL 4 WORKLOADS BIT-FOR-BIT IDENTICAL ACROSS Alien (-O1/-O2), C (-O0/-O2), RUST (-O0/-O), GO, ERLANG ("
-                                              erl-label "), AND " (ascii-upcase py-label) "!"))
+                                              erl-label "), " (ascii-upcase node-label) ", AND " (ascii-upcase py-label) "!"))
                                   (progn
                                     (print-skipped-lines skipped)
-                                    (print "[SKIP] PARTIAL RUN: workloads are bit-for-bit identical across the arms that ran, but the full 6-language comparison was NOT performed (not a full PASS); committed bench/results.json left untouched")))
+                                    (print "[SKIP] PARTIAL RUN: workloads are bit-for-bit identical across the arms that ran, but the full 7-language comparison was NOT performed (not a full PASS); committed bench/results.json left untouched")))
                                 (print (cat "Saved results -> " out-json))
                                 (maybe-update-bench-docs root tools base-env full)))))))))))))))))
 
-;; Print usage text for the 6-language benchmark runner.
+;; Print usage text for the 7-language benchmark runner.
 (def print-usage (to-err) !io
   (let ((txt (cat "Usage: bench/run_bench.aln [-h|--help]\n"
                   "\n"
-                  "Run the Alien 6-language head-to-head benchmark (Alien -O1/-O2/JIT, C, Rust, Go, Erlang, Python).\n"
+                  "Run the Alien 7-language head-to-head benchmark (Alien -O1/-O2/JIT, C, Rust, Go, Erlang, Node.js, Python).\n"
                   "Writes bench/results.json on full runs (or bench/results.partial.json if optional arms are skipped).\n"
                   "\n"
                   "Environment variables:\n"
@@ -1395,10 +1472,22 @@
                   (aug-path (build-bench-path))
                   (base-env (if (fx> (len aug-path) 0) (list (cons "PATH" aug-path)) nil)))
              (progn
-               (print "=== Alien 6-Language Head-to-Head Benchmark ===")
+               (print "=== Alien 7-Language Head-to-Head Benchmark ===")
                (print "--- dependency preflight ---")
-               (let ((tools (preflight-tools-loop (list "python3" "gcc" "rustc" "cargo" "go" "erl" "erlc") aug-path (map))))
+               (let* ((tools0 (preflight-tools-loop (list "python3" "node" "gcc" "rustc" "cargo" "go" "erl" "erlc") aug-path (map)))
+                      (raw-py (get tools0 "python3"))
+                      (real-py (resolve-real-python raw-py))
+                      (tools1 (if (not (null real-py)) (put tools0 "python3" real-py) tools0))
+                      (raw-node (get tools1 "node"))
+                      (real-node (resolve-real-node raw-node))
+                      (tools (if (not (null real-node)) (put tools1 "node" real-node) tools1)))
                  (progn
+                   (if (and (not (null raw-py)) (not (equal raw-py real-py)))
+                     (print (cat "  python3 (sys.executable): " real-py))
+                     nil)
+                   (if (and (not (null raw-node)) (not (equal raw-node real-node)))
+                     (print (cat "  node (execPath): " real-node))
+                     nil)
                    (print "--- end preflight ---")
                    (if (not (and (sh/file-p comp) (sh/exec-p comp)))
                      (progn
@@ -1407,6 +1496,9 @@
                      (progn
                        (if (null (get tools "python3"))
                          (print "[SKIP] Python arm (python): python3 not found")
+                         nil)
+                       (if (null (get tools "node"))
+                         (print "[SKIP] Node.js arm (node): node not found")
                          nil)
                        (if (null (get tools "gcc"))
                          (print "[SKIP] C arms (c_o0, c_o2): gcc not found")
