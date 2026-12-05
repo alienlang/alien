@@ -1,0 +1,231 @@
+#ifndef ALIEN_ML_RT_FFI_API_H
+#define ALIEN_ML_RT_FFI_API_H
+
+/* In-process C ABI for the Alien-ML runtime (libalien_ml_rt.so, built from ext/ml/alien_ml_rt_lib.c).
+ *
+ * The library compiles the exact daemon translation unit (ext/ml/alien_ml_rt.c with ALIEN_ML_RT_LIBRARY
+ * defined, which only drops main()), so every call below runs the same RtState, handle_line dispatcher,
+ * BATCH_INLINE / PLAN_RUN executors, rt_op_* kernels and thread pool as the alien-ml-rt daemon, with no
+ * AF_UNIX socket, no SHM ring and no second process.
+ *
+ * Callers:
+ *   - Alien programs through `(extern-c ...)` (lib/exp/ml/runtime_ffi.aln, linked with
+ *     `--link-exe <bin> --link-lib alien_ml_rt --link-dir <dir>`).
+ *   - Python / PyTorch through ctypes: alien_ml_ffi_upload from tensor.data_ptr(), and zero-copy export of a
+ *     runtime tensor through alien_ml_ffi_dlpack_export (a legacy DLPack DLManagedTensor, wrapped in a
+ *     "dltensor" PyCapsule for torch.utils.dlpack.from_dlpack) or alien_ml_ffi_tensor_view.
+ *
+ * Exported symbols use the alien_ml_ffi_ prefix: the Alien compiler reserves the rt_ C namespace for its
+ * own runtime, so `(extern-c ...)` may not name rt_* symbols.
+ *
+ * Contract:
+ *   - One live runtime per process (the runtime keeps process-wide registries: ANN indexes, dynamic
+ *     embedding tables, NCCL groups, batch scratch). alien_ml_ffi_create fails with RT_FFI_E_BUSY while one is
+ *     live; create again after alien_ml_ffi_destroy.
+ *   - Every entry point is serialized by one process-wide mutex, so any thread may call any function.
+ *     The runtime's own worker pool still parallelizes each kernel.
+ *   - Return codes are RT_FFI_OK (0) or a negative RT_FFI_E_*; alien_ml_ffi_last_error() then returns this
+ *     thread's message (for daemon-reported failures, "<ERR_CODE> <message>" exactly as on the wire).
+ *   - alien_ml_ffi_rpc speaks the frozen V1 ASCII line protocol and reports protocol errors as "ERR ..." text
+ *     with status RT_FFI_OK, byte-for-byte as the SHM daemon would answer the same line.
+ *   - Pointers from alien_ml_ffi_tensor_ptr / alien_ml_ffi_tensor_view / alien_ml_ffi_dlpack_export alias runtime memory:
+ *     they stay valid until the handle is freed (FREE, EPOCH_POP, donation to BATCH/PLAN_RUN), the session
+ *     is destroyed, or a SHUTDOWN is processed. Using them afterwards is a caller bug (as with
+ *     torch.from_blob). They must be treated as read-only unless the caller owns the handle; use
+ *     alien_ml_ffi_write to update a tensor in place.
+ */
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#if defined(__GNUC__) || defined(__clang__)
+#define RT_FFI_API __attribute__((visibility("default")))
+#else
+#define RT_FFI_API
+#endif
+
+#define RT_FFI_ABI_VERSION 1u
+
+/* Status codes. */
+#define RT_FFI_OK 0
+#define RT_FFI_SHUTDOWN 1           /* alien_ml_ffi_rpc: SHUTDOWN acknowledged; the session accepts no more calls */
+#define RT_FFI_E_INVAL (-1)         /* NULL/out-of-range argument or malformed request */
+#define RT_FFI_E_BUSY (-2)          /* another runtime is live in this process */
+#define RT_FFI_E_CLOSED (-3)        /* handle is not the live runtime, or SHUTDOWN was processed */
+#define RT_FFI_E_OVERFLOW (-4)      /* response or tensor does not fit the caller's buffer */
+#define RT_FFI_E_RPC (-5)           /* the runtime answered ERR; alien_ml_ffi_last_error() holds code + message */
+#define RT_FFI_E_OOM (-6)           /* allocation failed */
+#define RT_FFI_E_STALE (-7)         /* stale or unknown tensor handle */
+#define RT_FFI_E_DTYPE (-8)         /* dtype mismatch or unknown dtype code */
+#define RT_FFI_E_UNSUPPORTED (-9)   /* not available in-process (SHM_* verbs) or on this backend */
+#define RT_FFI_E_POISONED (-10)     /* a CUDA failure poisoned the session; only destroy is useful */
+#define RT_FFI_E_CUDA (-11)         /* CUDA copy failed */
+#define RT_FFI_E_INIT (-12)         /* backend, cache dir or session dir initialization failed */
+
+/* Dtype codes (identical to the daemon's RtDtype and the SHM binary upload codes). */
+#define RT_FFI_F32 0
+#define RT_FFI_F64 1
+#define RT_FFI_I32 2
+#define RT_FFI_U32 3
+#define RT_FFI_I64 4
+#define RT_FFI_U64 5
+#define RT_FFI_BOOL 6
+#define RT_FFI_F16 7
+#define RT_FFI_BF16 8
+#define RT_FFI_U8 9
+
+/* DLPack device types used in RtFfiTensorView.device_type and RtDLDevice. */
+#define RT_FFI_DEVICE_CPU 1
+#define RT_FFI_DEVICE_CUDA 2
+
+/* Opaque runtime session (the daemon's RtState). */
+typedef struct RtFfiState RtFfiState;
+
+/* Validated description of one live tensor. data is the host pointer for CPU tensors (NULL on CUDA);
+ * dev_ptr is the CUdeviceptr for CUDA tensors (0 on CPU). */
+typedef struct {
+    const void *data;
+    uint64_t dev_ptr;
+    uint64_t handle;
+    int64_t numel;
+    uint64_t nbytes;
+    int32_t dtype;
+    int32_t elem_bytes;
+    int32_t device_type;
+    int32_t device_id;
+    int32_t read_only; /* 1 for read-only file mappings (TBE_MMAP_OPEN) */
+    int32_t reserved;
+} RtFfiTensorView;
+
+/* Binary-compatible with the unversioned (legacy) DLPack structs DLDevice, DLDataType, DLTensor and
+ * DLManagedTensor accepted by torch.utils.dlpack.from_dlpack, numpy.from_dlpack and cupy. */
+typedef struct {
+    int32_t device_type;
+    int32_t device_id;
+} RtDLDevice;
+
+typedef struct {
+    uint8_t code; /* 0 int, 1 uint, 2 float, 4 bfloat, 6 bool */
+    uint8_t bits;
+    uint16_t lanes;
+} RtDLDataType;
+
+typedef struct {
+    void *data;
+    RtDLDevice device;
+    int32_t ndim;
+    RtDLDataType dtype;
+    int64_t *shape;
+    int64_t *strides; /* NULL: compact row-major */
+    uint64_t byte_offset;
+} RtDLTensor;
+
+typedef struct RtDLManagedTensor {
+    RtDLTensor dl_tensor;
+    void *manager_ctx;
+    void (*deleter)(struct RtDLManagedTensor *self);
+} RtDLManagedTensor;
+
+/* Returns RT_FFI_ABI_VERSION of the loaded library. */
+RT_FFI_API uint32_t alien_ml_ffi_abi_version(void);
+
+/* Returns this thread's last error message ("" when none); valid until this thread's next call. */
+RT_FFI_API const char *alien_ml_ffi_last_error(void);
+
+/* Creates the in-process runtime. backend: "cpu", "cuda" or "auto" (NULL = "auto"). threads caps the
+ * kernel worker pool (<= 0 keeps the daemon default: min(ALIEN_ML_THREADS or 8, CPU budget)). Returns NULL
+ * on failure (RT_FFI_E_BUSY / RT_FFI_E_INVAL / RT_FFI_E_INIT in alien_ml_ffi_last_error()). */
+RT_FFI_API RtFfiState *alien_ml_ffi_create(const char *backend, int32_t threads);
+
+/* Frees every live tensor, blob, plan, kernel and pool thread (the daemon's rt_cleanup_all), removes
+ * the session directory, and releases the process-wide runtime slot. Returns RT_FFI_OK, or
+ * RT_FFI_E_CLOSED when st is not the live runtime. */
+RT_FFI_API int32_t alien_ml_ffi_destroy(RtFfiState *st);
+
+/* Executes one V1 request line ("V1 <req_id> <VERB> ...", one optional trailing LF) in-process and
+ * writes the exact response line (with its LF) to out[0..*out_len). Accepts every daemon verb, including
+ * BATCH_INLINE, PLAN_CREATE_INLINE, PLAN_RUN, BLOB_ALLOC/UPLOAD/DOWNLOAD, KERNEL_*, except the SHM_*
+ * transport verbs (answered with ERR_UNSUPPORTED). Returns RT_FFI_OK, RT_FFI_SHUTDOWN after SHUTDOWN,
+ * RT_FFI_E_OVERFLOW when the response exceeds out_cap (out then holds an ERR_INTERNAL line when it fits,
+ * as the SHM daemon reports), or RT_FFI_E_INVAL / RT_FFI_E_CLOSED. */
+RT_FFI_API int32_t alien_ml_ffi_rpc(RtFfiState *st, const char *cmd, uint64_t cmd_len, char *out, uint64_t out_cap,
+                              uint64_t *out_len);
+
+/* Allocates a tensor of numel elements of dtype and copies numel * elem_bytes bytes from src (one memcpy,
+ * or one HtoD copy on CUDA). src may be NULL only when numel == 0. Writes the new handle to *out_h. */
+RT_FFI_API int32_t alien_ml_ffi_upload(RtFfiState *st, int32_t dtype, const void *src, int64_t numel, uint64_t *out_h);
+RT_FFI_API int32_t alien_ml_ffi_upload_f32(RtFfiState *st, const float *src, int64_t numel, uint64_t *out_h);
+/* Uploads numel doubles narrowed to an f32 tensor (round-to-nearest-even, as (float)x). */
+RT_FFI_API int32_t alien_ml_ffi_upload_f32_from_f64(RtFfiState *st, const double *src, int64_t numel, uint64_t *out_h);
+
+/* Overwrites an existing tensor in place; nbytes must equal the tensor's byte size exactly. */
+RT_FFI_API int32_t alien_ml_ffi_write(RtFfiState *st, uint64_t h, const void *src, uint64_t nbytes);
+
+/* Copies a tensor's bytes to dst (dst_cap bytes available) and writes its byte size to *out_nbytes.
+ * Returns RT_FFI_E_OVERFLOW (with *out_nbytes set) when dst_cap is too small. */
+RT_FFI_API int32_t alien_ml_ffi_download(RtFfiState *st, uint64_t h, void *dst, uint64_t dst_cap, uint64_t *out_nbytes);
+/* Typed f32 download: the tensor must be f32 and dst must hold dst_numel floats. */
+RT_FFI_API int32_t alien_ml_ffi_download_f32(RtFfiState *st, uint64_t h, float *dst, int64_t dst_numel,
+                                       int64_t *out_numel);
+/* Downloads an f32 tensor widened to doubles (exact). */
+RT_FFI_API int32_t alien_ml_ffi_download_f32_as_f64(RtFfiState *st, uint64_t h, double *dst, int64_t dst_numel,
+                                              int64_t *out_numel);
+
+/* Fills *out with a validated, generation-checked view of tensor h (no copy). */
+RT_FFI_API int32_t alien_ml_ffi_tensor_view(RtFfiState *st, uint64_t h, RtFfiTensorView *out);
+/* Returns the read-only host pointer of CPU tensor h (NULL on error, including CUDA tensors) and
+ * optionally its dtype and numel. A zero-element tensor yields a non-NULL pointer. */
+RT_FFI_API const void *alien_ml_ffi_tensor_ptr(RtFfiState *st, uint64_t h, int32_t *out_dtype, int64_t *out_numel);
+
+/* Exports tensor h zero-copy as a legacy DLPack DLManagedTensor of the given shape (ndim 0..8;
+ * the product of shape must equal numel; NULL shape with ndim == 1 means [numel]). The consumer calls
+ * deleter exactly once; the deleter frees only the descriptor (never the tensor) and is safe after
+ * alien_ml_ffi_destroy. */
+RT_FFI_API int32_t alien_ml_ffi_dlpack_export(RtFfiState *st, uint64_t h, int32_t ndim, const int64_t *shape,
+                                        RtDLManagedTensor **out);
+
+/* Frees tensor h (the FREE verb). */
+RT_FFI_API int32_t alien_ml_ffi_free(RtFfiState *st, uint64_t h);
+
+/* Reads live accounting: active tensor handles, live tensor bytes, live blobs. Any pointer may be NULL. */
+RT_FFI_API int32_t alien_ml_ffi_stats(RtFfiState *st, int64_t *active_handles, int64_t *active_bytes,
+                                int64_t *active_blobs);
+
+/* Runs compiled plan plan_id (PLAN_RUN) on n_in input handles, donating n_donate handles, and writes up to
+ * out_cap output handles to outputs with their count in *n_out. */
+RT_FFI_API int32_t alien_ml_ffi_plan_run(RtFfiState *st, int64_t plan_id, const uint64_t *inputs, int32_t n_in,
+                                   const uint64_t *donate, int32_t n_donate, uint64_t *outputs, int32_t out_cap,
+                                   int32_t *n_out);
+
+/* Handle slots of alien_ml_ffi_paged_attn_step's hs[] argument. */
+#define RT_FFI_PA_Q 0
+#define RT_FFI_PA_K_POOL 1
+#define RT_FFI_PA_V_POOL 2
+#define RT_FFI_PA_BLOCK_TABLE 3
+#define RT_FFI_PA_Q_LENS 4
+#define RT_FFI_PA_SEQ_LENS 5
+#define RT_FFI_PA_K_NEW 6
+#define RT_FFI_PA_V_NEW 7
+#define RT_FFI_PA_SLOT_MAP 8
+#define RT_FFI_PA_NHANDLES 9
+
+/* One paged-attention decode step: when num_new_tokens > 0, first appends K/V rows hs[K_NEW]/hs[V_NEW]
+ * at hs[SLOT_MAP] into the pools (KV_POOL_APPLY with no CoW copies), then runs PAGED_ATTN with
+ * (batch, n_heads, n_kv_heads, max_blocks, causal, scale) and writes the output handle to *out_h. */
+RT_FFI_API int32_t alien_ml_ffi_paged_attn_step(RtFfiState *st, const uint64_t *hs, int64_t num_new_tokens,
+                                          int64_t batch, int64_t n_heads, int64_t n_kv_heads, int64_t max_blocks,
+                                          int32_t causal, double scale, uint64_t *out_h);
+
+/* Quantized GEMM step C = A @ dequant(QW, S)^T (QGEMM) for mode "q8_0", "q8_vnni" or "q4_g<group>". */
+RT_FFI_API int32_t alien_ml_ffi_qgemm_step(RtFfiState *st, const char *mode, uint64_t a, uint64_t qw, uint64_t s,
+                                     int64_t m, int64_t n, int64_t k, uint64_t *out_h);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* ALIEN_ML_RT_FFI_API_H */

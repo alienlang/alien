@@ -4239,7 +4239,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
 /* -------------------------------------------------------------------------
  * Main Server Loop
  * ------------------------------------------------------------------------- */
-
+#ifndef ALIEN_ML_RT_LIBRARY
 int main(int argc, char **argv) {
     pid_t orig_ppid = getppid();
     prctl(PR_SET_PDEATHSIG, SIGTERM);
@@ -4427,3 +4427,4 @@ int main(int argc, char **argv) {
     free(st);
     return 0;
 }
+#endif /* ALIEN_ML_RT_LIBRARY */
