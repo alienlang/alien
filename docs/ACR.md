@@ -21,7 +21,7 @@ Stock Alien keeps its default OS-thread actor runtime completely unchanged. Defa
 - **Tests & benchmarks**:
   - `tests/acr/` (`make test-acr`, `make test-acr-a64`, `tests/acr/run-acr-tests.aln`, `tests/acr/run-acr-a64-tests.aln`).
   - [`bench/acr/`](../bench/acr/): `make bench-acr` runs the [harness](../bench/acr/run_acr_bench.aln) against the [actor workloads](../bench/acr/acr_vs_stock.aln); [`bench/acr/conc_bench/`](../bench/acr/conc_bench/README.md) compares Alien ACR against Go, Erlang, C, and Rust with zero external dependencies.
-- **Actor-free fast-path delegation**: The driver can delegate standalone x86-64 `--file` builds to stock compilation if the [`xac-acr-source-actor-free-p`](../tools/xa_cli.aln#L4139) sees no actor, import, parallelism, socket, or supported blocking-I/O markers (matched case-insensitively, because the reader folds symbol case). AArch64, `--acr-coop`, `--acr-workers`, and `--no-actor-fastpath` bypass delegation.
+- **Actor-free fast-path delegation**: The driver can delegate standalone x86-64 `--file` builds to stock compilation if the [`xac-acr-source-actor-free-p`](../tools/xa_cli.aln#L4142) sees no actor, import, parallelism, socket, or supported blocking-I/O markers (matched case-insensitively, because the reader folds symbol case). AArch64, `--acr-coop`, `--acr-workers`, and `--no-actor-fastpath` bypass delegation.
 - **Verification of runtime routines**: ACR Alien-S v2 runtime routines are lowered via `xa-air-rt-lower-routines`, verified by `xa-air-verify-mod-opts` (`privileged`), and linked against stock runtime routines shaken from merged user + ACR references without overriding stock runtime routines or x64 template table entries.
 
 ## 2. Architecture and runtime design
@@ -93,6 +93,24 @@ The `acr-http-request` client returns the final response after informational res
 | `--no-actor-fastpath` | Disable automatic stock delegation for eligible actor-free x86-64 `--file` builds. |
 | `--target <x86-64-linux\|aarch64-linux>` | Select x86-64 (default) or AArch64 ACR codegen and ELF64 output. |
 
+### Embedding ACR in a host process (`--acr --lib`)
+
+`--acr --lib` builds a relocatable library object for `x86-64-linux`, `aarch64-linux`, `aarch64-linux-android`, `x86-64-linux-android`, `aarch64-apple-darwin`, `aarch64-apple-ios` and `aarch64-apple-ios-sim` (iOS objects are always libraries). Linux libraries use the same pthread runtime as Android (Bionic-compatible `pthread_create`, raw `epoll`, no raw `clone`, `%gs` or `TPIDR_EL0` writes; `!exec` and `!jit` are denied as on Android), and Apple libraries use the `kqueue` reactor with an `EVFILT_USER` wakeup and libSystem pthreads. `--lib-prefix`, `--emit-header` and `--emit-modulemap` work exactly as for stock objects:
+
+```bash
+build/alien --acr --lib --lib-dir lib --lib-prefix m4_ --target aarch64-apple-ios --file app.aln \
+  --out-obj app.o --emit-header app.h --emit-modulemap module.modulemap
+```
+
+In a library every scheduler worker, reactor, dirty-I/O and control thread is a joinable pthread recorded in a bounded thread table, and the never-unmapped allocator chunks are recorded in a ledger. `<pfx>alien_lib_shutdown()` then:
+
+1. fails closed with `-1` (`EBUSY`) while a host thread is still attached (call `<pfx>alien_lib_thread_detach()` first), while a `node-listen` listener or a node peer exists, or while green actors are still alive after a ~2 s drain;
+2. raises the stop flag, wakes every idle thread (futex bumps, eventfd writes or `NOTE_TRIGGER`), waits for each one to leave the runtime and `pthread_join`s it;
+3. closes the reactor and wakeup fds and every socket still in the ACR handle table, unmaps the shards, fd tables, worker array, timer heaps, actor table and every ledger chunk, and resets the ACR globals;
+4. runs the stock teardown (library threads, pool, TLS key, permanent slabs) and returns `0`, so the host may `dlclose()` the library. Reloading it starts from a fresh image; without unloading, a later `<pfx>alien_lib_init()` fails closed as for every stock library. A runtime thread that does not stop within ~5 s makes shutdown return `-1` and leaves the library refusing new attaches.
+
+Executables and non-library objects never reference this machinery: its runtime routines are tree-shaken out and the stop checks sit in `(impl (acr-lib ...))` arms that only library builds select, so their code and data bytes are unchanged. [`tests/multi_target/acr_lib_mobile_test.aln`](../tests/multi_target/acr_lib_mobile_test.aln) runs 3 `dlopen` / workload / shutdown / `dlclose` cycles on x86-64 Linux (thread and fd counts restored, 0 leaked bytes under `strace`), static Bionic runs for both Android ISAs, and Mach-O audits for the three Apple targets.
+
 `--acr` fails closed (non-zero exit, no ELF) on compile flags its compile entries cannot honor: a restrictive `--caps` (anything but `all`), `--check-contracts`, `--trace`, and `--profile`/`--profile-json`. Without this, an `--acr --caps none` build could still perform I/O. `--acr` is likewise rejected with `--jit-aln`, `--sandbox`/`--safe-jit`, `--fast`, `--xao-cache`/`--auto-xao`, `--eval-fast`, daemon modes and non-compiling modes, and `--acr-coop` cannot be combined with `-O2`.
 
 If QEMU is installed outside `/usr/local/bin`, pass its path to the test runner and make sure `build/alien` can also find it on `PATH` for the module-importing examples:
@@ -103,7 +121,7 @@ build/alien-run --lib-dir lib tests/acr/run-acr-a64-tests.aln --qemu "$(command 
 
 ### `ALIEN_ACR_*` runtime environment variables
 
-Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/xa_acr_runtime.aln#L3543). The dirty pool reads its own setting when the pool starts.
+Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/xa_acr_runtime.aln#L3556). The dirty pool reads its own setting when the pool starts.
 
 | Environment variable | Range | Default | Purpose |
 |---|---|---|---|

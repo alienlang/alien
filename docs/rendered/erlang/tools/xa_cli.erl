@@ -5291,13 +5291,25 @@ xac_run_built(Opts, BinPath, TmpBin, UsedBackend, T0) ->
             end
     end.
 
-%% Check whether --acr builds a relocatable object for the selected target (Apple Mach-O or Android ELF64).
+%% Check whether --acr builds an object: Apple Mach-O, Android ELF64, or an x86-64-linux / aarch64-linux library ELF64.
 % -spec xac_acr_obj_target_p(xac_opts()) -> boolean().
 xac_acr_obj_target_p(Opts) ->
     case xac_apple_target_p(Opts) of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
         _ ->
-            xac_android_target_p(Opts)
+            case xac_android_target_p(Opts) of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    case al_truthy(xac_effective_lib_p(Opts)) of
+                        true ->
+                            case (xac_target_name(Opts) =:= "x86-64-linux") of
+                                AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                                _ ->
+                                    xac_a64_target_p(Opts)
+                            end;
+                        false -> nil
+                    end
+            end
     end.
 
 %% Object format named in --acr object diagnostics ("a Mach-O" on Apple, "an ELF64" on Android).
@@ -5313,7 +5325,8 @@ xac_acr_obj_kind(Opts) ->
 %% object compiler (x86-64-linux-android). iOS targets always build a library, like the stock object path.
 % -spec xac_apple_acr_obj_argv(xac_opts(), string(), string()) -> xac_strlist().
 xac_apple_acr_obj_argv(Opts, Compiler, ObjPath) ->
-    Entry = case (xac_target_name(Opts) =:= "x86-64-linux-android") of
+    Entry = case ((xac_target_name(Opts) =:= "x86-64-linux-android") orelse
+        (xac_target_name(Opts) =:= "x86-64-linux")) of
         true -> "xa-acr-compile-x64-obj-cli";
         false -> "xa-acr-compile-a64-obj-cli"
     end,
@@ -5321,10 +5334,12 @@ xac_apple_acr_obj_argv(Opts, Compiler, ObjPath) ->
     R1 = xac_push_opt_flag(R0, "--lib", xac_effective_lib_p(Opts)),
     R2 = xac_push_opt_kv(R1, "--lib-prefix", maps:get("lib-prefix", Opts, nil)),
     R2a = xac_push_opt_kv(R2, "--gc-size", maps:get("gc-size", Opts, nil)),
+    R2b = xac_push_opt_kv(R2a, "--emit-header", maps:get("emit-header", Opts, nil)),
+    R2c = xac_push_opt_kv(R2b, "--emit-modulemap", maps:get("emit-modulemap", Opts, nil)),
     R3 = al_cons(case al_truthy(maps:get("o2", Opts, nil)) of
     true -> "-O2";
     false -> "-O1"
-end, R2a),
+end, R2c),
     R4 = xac_push_opt_kv(R3, "--file", maps:get("file", Opts, nil)),
     lists:reverse(R4).
 
@@ -15707,11 +15722,9 @@ xac_acr_conflict_err(Opts) ->
                     true -> al_cons("cli", "--acr-workers / --no-actor-fastpath apply to --acr runs; set ALIEN_ACR_WORKERS in the host process");
                     false -> case (al_truthy(xac_acr_obj_target_p(Opts)) andalso
                         ((not al_null(maps:get("manifest", Opts, nil))) orelse
-                            (not al_null(maps:get("emit-header", Opts, nil))) orelse
-                            (not al_null(maps:get("emit-modulemap", Opts, nil))) orelse
                             (not al_null(maps:get("minos", Opts, nil))) orelse
                             (not al_null(maps:get("sdk-version", Opts, nil))))) of
-                        true -> al_cons("compile", ("--acr on " ++ maps:get("target", Opts, nil) ++ " supports only --file, --lib, --lib-prefix, --gc-size and -O2 (emit headers with a stock" ++ " --out-obj build)"));
+                        true -> al_cons("compile", ("--acr on " ++ maps:get("target", Opts, nil) ++ " supports only --file, --lib, --lib-prefix, --emit-header, --emit-modulemap, --gc-size and" ++ " -O2"));
                         false -> case (al_truthy(xac_acr_obj_target_p(Opts)) andalso
                             (al_truthy(maps:get("strict-types", Opts, nil)) orelse
                                 al_truthy(maps:get("no-typecheck", Opts, nil)))) of

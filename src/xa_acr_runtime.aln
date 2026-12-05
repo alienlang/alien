@@ -93,7 +93,10 @@
         (quad-data 0)
         (label "acr_rr_seed")
         (quad-data 0)
-        (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
+        ;; The --acr --lib joinable thread table and chunk ledger (rt_acr_lib_*) reuse this line's padding.
+        (label "acr_lib_thr_lock") (quad-data 0) (label "acr_lib_thr_tab") (quad-data 0)
+        (label "acr_lib_thr_n") (quad-data 0) (label "acr_lib_map_tab") (quad-data 0)
+        (quad-data 0) (quad-data 0) (quad-data 0)
         (label "acr_main_lock")
         (quad-data 0)
         (label "acr_main_act")
@@ -239,7 +242,8 @@
         ;; an unbounded sleeper only while this is zero.
         (label "acr_idle_nappers")
         (quad-data 0)
-        (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0))
+        ;; --acr --lib shutdown stop flag (rt_acr_lib_stop_threads), read only on idle paths.
+        (label "acr_lib_stopping") (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0))
       (xa-rt-data-bclo "acr_apply_list_clo" "rt_acr_apply_list_entry" 0)
       (xa-rt-data-bclo "rt_acr_clo_self" "rt_acr_self" 0)
       (xa-rt-data-bclo "rt_acr_clo_spawn" "rt_acr_spawn" 2)
@@ -256,6 +260,7 @@
     "acr_workers_ptr" "acr_tbl_lock"
     "acr_tbl_ptr" "acr_desc_lock" "acr_desc_ptr" "acr_desc_end" "acr_desc_free"
     "acr_live_actors" "acr_rr_seed" "acr_main_lock" "acr_main_act"
+    "acr_lib_thr_lock" "acr_lib_thr_tab" "acr_lib_thr_n" "acr_lib_map_tab" "acr_lib_stopping"
     "acr_use_fsgsbase" "acr_tc_pgsz" "acr_pool_cap" "acr_steal_enabled"
     "acr_slab_enabled" "acr_nursery_bytes" "acr_slab_free"
     "acr_slab_lock" "acr_slab_cur" "acr_slab_end" "acr_slab_cold_pages" "acr_slab_warm_count"
@@ -637,6 +642,7 @@
                   (progn (call-void "rt_spin_unlock" lk) (ret 0 0 0 0)))
                 (set! cur m)
                 (set! end (+ m chunk_sz))
+                (impl (acr-lib (call-void "rt_acr_lib_track" m chunk_sz)))
                 (store i64 (i64->ptr (sym-addr "acr_slab_end")) 0 end)))
             (set! stk cur)
             (store i64 (i64->ptr (sym-addr "acr_slab_cur")) 0 (+ cur slot_sz)))
@@ -887,6 +893,7 @@
               (if (or (<= m 0) (u> m -4096))
                 (progn (call-void "rt_spin_unlock" lk) (ret 0)))
               (set! cur m)
+              (impl (acr-lib (call-void "rt_acr_lib_track" m (or 4325376 (shl 1 62)))))
               (store i64 (i64->ptr (sym-addr "acr_tcp_end")) 0 (+ m 4325376))))
           (store i64 (i64->ptr (sym-addr "acr_tcp_cur")) 0 (+ cur 135168))
           (call-void "rt_spin_unlock" lk)
@@ -1066,6 +1073,7 @@
                 (let ((m i64 (sys mmap 0 262144 3 32802 -1 0)))
                   (if (or (<= m 0) (u> m -4096)) (ret 0))
                   (set! p m)
+                  (impl (acr-lib (call-void "rt_acr_lib_track" m 262144)))
                   (store i64 (i64->ptr bp) 8 (+ m 262144))))
               (store i64 (i64->ptr bp) 0 (+ p bsz))
               (ret p))))
@@ -1080,6 +1088,7 @@
               (if (or (<= m 0) (u> m -4096))
                 (progn (call-void "rt_spin_unlock" lk) (ret 0)))
               (set! p m)
+              (impl (acr-lib (call-void "rt_acr_lib_track" m 1048576)))
               (store i64 (i64->ptr (sym-addr "acr_cblk_end")) 0 (+ m 1048576))))
           (store i64 (i64->ptr (sym-addr "acr_cblk_ptr")) 0 (+ p bsz))
           (call-void "rt_spin_unlock" lk)
@@ -1372,6 +1381,7 @@
                       (if (or (<= nm 0) (u> nm -4096))
                         (progn (call-void "rt_spin_unlock" lk) (ret m)))
                       (set! p nm)
+                      (impl (acr-lib (call-void "rt_acr_lib_track" nm 1048576)))
                       (store i64 (i64->ptr (sym-addr "acr_sarg_end")) 0 (+ nm 1048576))))
                   (store i64 (i64->ptr (sym-addr "acr_sarg_ptr")) 0 (+ p 256))
                   (set! c p)))
@@ -1495,6 +1505,7 @@
                   (ret 0)))
               (set! p m)
               (set! e (+ m 1048576))
+              (impl (acr-lib (call-void "rt_acr_lib_track" m 1048576)))
               (store i64 (i64->ptr pe) 0 e)))
           (store i64 (i64->ptr pp) 0 (+ p want))
           (call-void "rt_spin_unlock" lk)
@@ -3085,6 +3096,8 @@
               (let* ((wseq_s i64 (load-acq i64 (i64->ptr w) 32))
                      (has_wsh i64 (if (== sim 0) (call "rt_acr_reactor_shard_has_waiters" w) 0))
                      (smode i64 (if (!= has_wsh 0) 2 1)))
+                ;; --acr --lib shutdown: an idle worker exits once rt_acr_lib_stop_threads raised the stop flag.
+                (impl (acr-lib (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_lib_stopping")) 0) 0) (break))))
                 (let* ((tdp ptr (i64->ptr (+ (load i64 (i64->ptr w) 48) 124112)))
                        (td i64 (load i64 tdp 0)))
                   (if (!= td 0)
@@ -5298,25 +5311,6 @@
               (if (== rc 0)
                 (call-void "rt_acr_deliver_rmon_down" self_act ref raw_pid 3)))
             (ret (fix-word (shl ref 3)))))))
-
-    ;; Android --acr --lib alien_lib_shutdown gate (host thread, no TC): ACR scheduler workers, reactor, control,
-    ;; dirty-I/O and node threads are detached Bionic pthreads that live for the process, so once any of them started
-    ;; (or a node peer exists) shutdown fails closed with -1 (EBUSY) and the host must not dlclose the library;
-    ;; otherwise it is the stock rt_lib_shutdown (pool workers joined, globals released).
-    (routine "rt_acr_lib_shutdown" () -> (i64)
-      (attrs noguard no-tc)
-      (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_inited")) 0) 0) (ret -1))
-      (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_reactor_inited")) 0) 0) (ret -1))
-      (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_ctrl_inited")) 0) 0) (ret -1))
-      (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_dio_inited")) 0) 0) (ret -1))
-      (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_dio_fast_inited")) 0) 0) (ret -1))
-      (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_node_listen_claimed")) 0) 0) (ret -1))
-      (let ((bk i64 (sym-addr "rt_peer_buckets"))
-            (b i64 0))
-        (while (< b 256)
-          (if (!= (load-acq i64 (i64->ptr (+ bk (shl b 3))) 0) 0) (ret -1))
-          (set! b (+ b 1))))
-      (tailcall "rt_lib_shutdown"))
    ))
 
 ;; Return the complete list of trusted Alien-S v2 (data ...) and (routine ...) forms for the ACR runtime.
@@ -5454,8 +5448,7 @@
       (list "rt_acr_recv_timeout" (list "val") (list "val"))
       (list "rt_acr_ok_cons" (list "val") (list "val"))
       (list "rt_acr_recv_mbox_raw" (list "val") (list "val"))
-      (list "rt_acr_monitor" (list "val") (list "val"))
-      (list "rt_acr_lib_shutdown" nil (list "i64")))
+      (list "rt_acr_monitor" (list "val") (list "val")))
     (xa-acr-links-expected-sigs)))
 
 ;;; ============================================================================
