@@ -1,3 +1,4 @@
+;;; xa_render_py_js_ts_rust_decls.aln -- Shared traits, declarations and top-level dispatch
 
 ;; Parameter type each target falls back to when a trait method header leaves a parameter untyped.
 (def xar-trait-dflt-ty ((lang str)) -> str
