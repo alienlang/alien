@@ -6305,9 +6305,24 @@ function xaAirRtPalCompatRoutines() {
   ];
 }
 
-/** Return FFI value marshaling, cleanup unwind, error buffer, and foreign-memory builtins (§3.2). */
+/**
+ * Return FFI value marshaling, cleanup unwind, error buffer, and foreign-memory builtins (§3.2). Every builtin that
+ * reads, writes, copies, allocates or frees foreign memory (and the raw-pointer sys-fd-*-ptr ones) starts with the
+ * Tier-1 gate (sandbox == 2 tail-calls rt_ffi_sb_cap_val): a host closure handed to a sandbox reaches these entries
+ * past every static check. ffi-ptr-add, ffi-null-ptr and ffi-ptr-null? only compute or compare integers.
+ */
 function xaAirRtPalFfiRoutines() {
   return [
+    [
+      sym("routine"),
+      "rt_ffi_sb_cap_val",
+      null,
+      sym("->"),
+      [sym("val")],
+      [sym("attrs"), sym("noguard"), sym("noreturn")],
+      [sym("call-void"), "rt_sb_cap_err"],
+      [sym("ret"), [null]]
+    ],
     [
       sym("routine"),
       "rt_ffi_trap_msg",
@@ -7066,6 +7081,11 @@ function xaAirRtPalFfiRoutines() {
       [sym("val")],
       [sym("attrs"), sym("noguard")],
       [
+        sym("if"),
+        [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+        [sym("tailcall"), "rt_ffi_sb_cap_val"]
+      ],
+      [
         sym("let*"),
         [
           [sym("p"), sym("i64"), [sym("call"), "rt_ffi_val_to_u64", sym("pv")]],
@@ -7124,6 +7144,11 @@ function xaAirRtPalFfiRoutines() {
       sym("->"),
       [sym("val")],
       [sym("attrs"), sym("noguard")],
+      [
+        sym("if"),
+        [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+        [sym("tailcall"), "rt_ffi_sb_cap_val"]
+      ],
       [
         sym("let*"),
         [
@@ -7244,6 +7269,11 @@ function xaAirRtPalFfiRoutines() {
       [sym("val")],
       [sym("attrs"), sym("noguard")],
       [
+        sym("if"),
+        [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+        [sym("tailcall"), "rt_ffi_sb_cap_val"]
+      ],
+      [
         sym("let*"),
         [
           [sym("p"), sym("i64"), [sym("call"), "rt_ffi_val_to_u64", sym("pv")]],
@@ -7290,6 +7320,11 @@ function xaAirRtPalFfiRoutines() {
       sym("->"),
       [sym("val")],
       [sym("attrs"), sym("noguard")],
+      [
+        sym("if"),
+        [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+        [sym("tailcall"), "rt_ffi_sb_cap_val"]
+      ],
       [
         sym("let*"),
         [
@@ -7373,6 +7408,11 @@ function xaAirRtPalFfiRoutines() {
       [sym("val")],
       [sym("attrs"), sym("noguard")],
       [
+        sym("if"),
+        [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+        [sym("tailcall"), "rt_ffi_sb_cap_val"]
+      ],
+      [
         sym("let"),
         [
           [sym("wp"), sym("i64"), [sym("val->i64"), sym("pv")]],
@@ -7452,6 +7492,11 @@ function xaAirRtPalFfiRoutines() {
       [sym("val")],
       [sym("attrs"), sym("noguard")],
       [
+        sym("if"),
+        [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+        [sym("tailcall"), "rt_ffi_sb_cap_val"]
+      ],
+      [
         sym("let"),
         [
           [sym("wp"), sym("i64"), [sym("val->i64"), sym("pv")]],
@@ -7527,6 +7572,11 @@ function xaAirRtPalFfiRoutines() {
       [sym("val")],
       [sym("attrs"), sym("noguard")],
       [
+        sym("if"),
+        [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+        [sym("tailcall"), "rt_ffi_sb_cap_val"]
+      ],
+      [
         sym("let"),
         [
           [sym("wp"), sym("i64"), [sym("val->i64"), sym("pv")]],
@@ -7593,6 +7643,11 @@ function xaAirRtPalFfiRoutines() {
       sym("->"),
       [sym("val")],
       [sym("attrs"), sym("noguard")],
+      [
+        sym("if"),
+        [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+        [sym("tailcall"), "rt_ffi_sb_cap_val"]
+      ],
       [
         sym("let"),
         [
@@ -7663,6 +7718,11 @@ function xaAirRtPalFfiRoutines() {
       [sym("val")],
       [sym("attrs"), sym("noguard")],
       [
+        sym("if"),
+        [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+        [sym("tailcall"), "rt_ffi_sb_cap_val"]
+      ],
+      [
         sym("let"),
         [
           [sym("wp"), sym("i64"), [sym("val->i64"), sym("pv")]],
@@ -7729,6 +7789,11 @@ function xaAirRtPalFfiRoutines() {
       sym("->"),
       [sym("val")],
       [sym("attrs"), sym("noguard")],
+      [
+        sym("if"),
+        [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+        [sym("tailcall"), "rt_ffi_sb_cap_val"]
+      ],
       [
         sym("let"),
         [
@@ -7818,6 +7883,11 @@ function xaAirRtPalFfiRoutines() {
       [sym("val")],
       [sym("attrs"), sym("noguard")],
       [
+        sym("if"),
+        [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+        [sym("tailcall"), "rt_ffi_sb_cap_val"]
+      ],
+      [
         sym("let*"),
         [
           [sym("d"), sym("i64"), [sym("call"), "rt_ffi_val_to_u64", sym("dstv")]],
@@ -7862,6 +7932,11 @@ function xaAirRtPalFfiRoutines() {
       sym("->"),
       [sym("val")],
       [sym("attrs"), sym("noguard")],
+      [
+        sym("if"),
+        [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+        [sym("tailcall"), "rt_ffi_sb_cap_val"]
+      ],
       [
         sym("let*"),
         [
@@ -7928,7 +8003,11 @@ function xaAirRtPalFfiRoutines() {
       sym("->"),
       [sym("val")],
       [sym("attrs"), sym("noguard")],
-      [sym("call-void"), "rt_w1s_chk_cap", 512n],
+      [
+        sym("if"),
+        [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+        [sym("tailcall"), "rt_ffi_sb_cap_val"]
+      ],
       [
         sym("let*"),
         [
@@ -7988,7 +8067,11 @@ function xaAirRtPalFfiRoutines() {
       sym("->"),
       [sym("val")],
       [sym("attrs"), sym("noguard")],
-      [sym("call-void"), "rt_w1s_chk_cap", 512n],
+      [
+        sym("if"),
+        [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+        [sym("tailcall"), "rt_ffi_sb_cap_val"]
+      ],
       [
         sym("let"),
         [[sym("wd"), sym("i64"), [sym("val->i64"), sym("dstv")]]],
@@ -8035,7 +8118,11 @@ function xaAirRtPalFfiRoutines() {
       sym("->"),
       [sym("val")],
       [sym("attrs"), sym("noguard")],
-      [sym("call-void"), "rt_w1s_chk_cap", 512n],
+      [
+        sym("if"),
+        [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+        [sym("tailcall"), "rt_ffi_sb_cap_val"]
+      ],
       [
         sym("let"),
         [[sym("wd"), sym("i64"), [sym("val->i64"), sym("dstv")]]],
@@ -8156,6 +8243,11 @@ function xaAirRtPalFfiRoutines() {
       [sym("val")],
       [sym("attrs"), sym("noguard")],
       [
+        sym("if"),
+        [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+        [sym("tailcall"), "rt_ffi_sb_cap_val"]
+      ],
+      [
         sym("let*"),
         [
           [sym("p"), sym("i64"), [sym("call"), "rt_ffi_val_to_u64", sym("pv")]],
@@ -8229,6 +8321,11 @@ function xaAirRtPalFfiRoutines() {
       [sym("val")],
       [sym("attrs"), sym("noguard")],
       [
+        sym("if"),
+        [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+        [sym("tailcall"), "rt_ffi_sb_cap_val"]
+      ],
+      [
         sym("let*"),
         [
           [sym("p"), sym("i64"), [sym("call"), "rt_ffi_val_to_u64", sym("pv")]],
@@ -8256,11 +8353,6 @@ function xaAirRtPalFfiRoutines() {
           sym("if"),
           [sym(">"), sym("n"), 0n],
           [sym("call"), "rt_ffi_ptr_add_raw", sym("p"), [sym("shl"), sym("n"), 3n]]
-        ],
-        [
-          sym("if"),
-          [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
-          [sym("call-void"), "rt_w1d_sb_charge", [sym("+"), [sym("shr"), sym("n"), 6n], 1n]]
         ],
         [
           sym("let*"),
@@ -8292,6 +8384,11 @@ function xaAirRtPalFfiRoutines() {
       sym("->"),
       [sym("val")],
       [sym("attrs"), sym("noguard")],
+      [
+        sym("if"),
+        [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+        [sym("tailcall"), "rt_ffi_sb_cap_val"]
+      ],
       [
         sym("let*"),
         [
@@ -8366,6 +8463,11 @@ function xaAirRtPalFfiRoutines() {
       [sym("val")],
       [sym("attrs"), sym("noguard")],
       [
+        sym("if"),
+        [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+        [sym("tailcall"), "rt_ffi_sb_cap_val"]
+      ],
+      [
         sym("let"),
         [[sym("n"), sym("i64"), [sym("call"), "rt_ffi_val_to_i64", sym("nv")]]],
         [
@@ -8399,6 +8501,11 @@ function xaAirRtPalFfiRoutines() {
       sym("->"),
       [sym("val")],
       [sym("attrs"), sym("noguard")],
+      [
+        sym("if"),
+        [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+        [sym("tailcall"), "rt_ffi_sb_cap_val"]
+      ],
       [
         sym("let*"),
         [
@@ -8439,7 +8546,11 @@ function xaAirRtPalFfiRoutines() {
       sym("->"),
       [sym("val")],
       [sym("attrs"), sym("noguard")],
-      [sym("call-void"), "rt_w1s_chk_cap", 513n],
+      [
+        sym("if"),
+        [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+        [sym("tailcall"), "rt_ffi_sb_cap_val"]
+      ],
       [
         sym("let*"),
         [
@@ -8491,7 +8602,11 @@ function xaAirRtPalFfiRoutines() {
       sym("->"),
       [sym("val")],
       [sym("attrs"), sym("noguard")],
-      [sym("call-void"), "rt_w1s_chk_cap", 513n],
+      [
+        sym("if"),
+        [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+        [sym("tailcall"), "rt_ffi_sb_cap_val"]
+      ],
       [
         sym("let*"),
         [
@@ -8571,7 +8686,11 @@ function xaAirRtPalFfiRoutines() {
       sym("->"),
       [sym("val")],
       [sym("attrs"), sym("noguard")],
-      [sym("call-void"), "rt_w1s_chk_cap", 513n],
+      [
+        sym("if"),
+        [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+        [sym("tailcall"), "rt_ffi_sb_cap_val"]
+      ],
       [
         sym("let*"),
         [
