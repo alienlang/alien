@@ -209,6 +209,7 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
 | `--fmt-in-place`, `-i` | Format `--file` in place (implies `--fmt`; requires a regular file). |
 | `--fmt-check` | Check if `--file` needs formatting (implies `--fmt`; exits non-zero on diff). |
 | `--expand-macros`, `--macroexpand` | Expand pure `defmacro` forms in `--file` via native sandbox (stdout or `--out <path>`). |
+| `--no-macro-cache` | Bypass both tiers of the [macro expansion cache](#macro-expansion-cache). |
 | `--emit-air` | Emit verified AIR-H IR for `--file` (stdout or `--out <path>`). |
 | `--emit-air-l` | Emit verified AIR-L IR for `--file` (stdout or `--out <path>`). |
 | `--setup-git-diff <py\|js\|ts\|rust\|go\|erl>` | Configure Git `diff.alien.textconv` + `.gitattributes` atomically. |
@@ -424,6 +425,21 @@ PATH="$PWD/build:$PATH" ./tools/scripts/alien-flamegraph.aln --check flame.svg -
 - **Diffs**: `--diff BEFORE AFTER` subtracts self weights of two hierarchical profiles (inclusive weights otherwise) and `--normalize` scales BEFORE to the AFTER total. Two profiles whose weight units differ (`cycles`, `ns` or `samples`, for example a `--profile-json` capture against folded stacks) are refused with exit status `1`.
 - **Untrusted names**: each frame name is cleaned once (C0, DEL and C1 control characters become `?`, invalid UTF-8 becomes U+FFFD, names longer than 1024 bytes are cut, a leading UTF-8 byte order mark is ignored) and all SVG text is XML-escaped, so symbol names cannot inject markup or terminal escape sequences. Inputs never raise: counters are capped at 2^59, stacks deeper than 256 frames fold into one `[+N frames]` frame, and the ELF symbolizer bounds every table walk and name scan.
 - **I/O and exit codes**: `--in -` reads stdin, but `alien-run` gives its scripts an empty stdin, so pipe into the binary that `build/alien-run --build-only tools/scripts/alien-flamegraph.aln` prints. With `--out -` the SVG is the only stdout output (tables and the profiled program's stdout move to stderr), so it cannot be combined with `--json`. SVG and `--save` files are written atomically and a symlinked destination is refused. Exit status is `0` on success, `1` for unreadable, malformed or mismatched input or a failed build or run, and `2` for usage errors.
+
+---
+
+### Macro Expansion Cache
+
+On Linux, `alien --file` and direct `--jit-aln` can reuse native sandbox expansions. The source-tooling modes `--opt`, `--lean`, `--render`, `--verify`, and `--expand-macros` share the cache. The compiler still applies the requested optimization, type checking, and capability checks to the compiled program. XAO builds and sandboxed JIT keep their own expansion paths.
+
+1. **Imported module tier.** The CLI caches eligible private-macro modules with no imports or whose transitive imports each resolve to a single macro-free module, including dependencies already expanded by this tier. The key includes only the target and those dependencies; the compiler returns just the expanded target, or the CLI leaves it intact for whole-program expansion.
+2. **Whole-program tier.** If macros remain, the CLI caches the expansion of the complete source or ordered import bundle. A hit uses native SHA-256 verification and does not launch an expansion subprocess. The compiler or JIT still has to build the expanded program.
+
+The cache key includes the source bytes, entry kind, cache format version, and a compiler fingerprint. The fingerprint combines the compiler's resolved path, size, modification time and mode with a SHA-256 digest. Files up to 64 KiB (including typical compiler wrappers) are hashed in full. For larger files, GNU-compatible `dd` reads 4 KiB each from the start, middle and end; if sampling fails, caching is bypassed. A change outside those spans can go undetected if the stat attributes are preserved. Use `--no-macro-cache` or `ALIEN_NO_MACRO_CACHE=1` when testing such replacements or modifying a wrapper's dependencies.
+
+Each payload and SHA-256 sidecar uses mode `0600` inside a private mode-`0700` directory. Unsafe or symlinked paths are bypassed. Use a cache location whose ancestors you trust. Missing or corrupt entries are rebuilt, and successful writes prune the cache to about 512 entries and remove abandoned staging files older than a day.
+
+The directory is `ALIEN_MACRO_CACHE` if set, then `ALIEN_DERIVED_CACHE/macros` (the default for Makefile recipes), then `XDG_CACHE_HOME/alien-macros` or `$HOME/.cache/alien-macros`. A relative `ALIEN_MACRO_CACHE` or `ALIEN_DERIVED_CACHE` disables the cache; a relative `XDG_CACHE_HOME` is ignored. The CLI creates only the leaf, plus the immediate parent for the derived cache and `$HOME/.cache` defaults if needed. Use `--no-macro-cache`, `ALIEN_NO_MACRO_CACHE=1`, `ALIEN_NO_DERIVED_CACHE=1`, or `ALIEN_SCRIPT_NO_CACHE=1` to bypass reads and writes. Make also bypasses the macro cache whenever `NO_CACHE` is not `0`. `make clean-cache` removes marked macro entries in its shared derived cache; it does not remove a standalone override or the user-cache default.
 
 ---
 

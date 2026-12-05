@@ -26372,7 +26372,8 @@ pub fn xa_be_x64_compile_jit(forms: Val, symalist: Val, jitvbase: Val) -> Val {
 /// Hardened sandbox front end (AST shape/cost budget, purity, no defmacro, no std redefinition, static caps) that
 /// compiles untrusted forms into a fuel-ticked x86-64 AIR W^X JIT package. Macros expand once, under the node
 /// budget, and the scan takes that output as is: a second expansion would rerun trait Pass A over its own
-/// `__xat_` helpers and reject them.
+/// `__xat_` helpers and reject them. The defmacro expander's scratch unit compiles only the functions its walker and
+/// user macros reach (`xa-umac-scratch-shake`).
 // !caps: !io
 pub fn xa_be_x64_compile_jit_sandbox(forms0: Val, symalist: Val, jitvbase: Val, caps: Val) -> Val {
     let forms = xa_norm_vec_lits(forms0);
@@ -26391,7 +26392,8 @@ pub fn xa_be_x64_compile_jit_sandbox(forms0: Val, symalist: Val, jitvbase: Val, 
     let expanded = xa_expand_macros_lim(mforms, (if al_truthy(mscratch) { 0 } else { 20000 }));
     let _dchk2 = (if al_truthy(mscratch) { true } else { xa_sbx_check_depth(expanded) });
     let _nstd = xa_sb_check_no_std_redef(expanded);
-    let pforms = xa_append_fast(xa_prep_std_forms(expanded), expanded);
+    let stdforms = xa_prep_std_forms(expanded);
+    let pforms = xa_append_fast(stdforms, expanded);
     let cspec = xa_sandbox_caps_spec(caps);
     let cf = xa_cflags_with_tc(
         vec![None, cspec, true],
@@ -26402,7 +26404,11 @@ pub fn xa_be_x64_compile_jit_sandbox(forms0: Val, symalist: Val, jitvbase: Val, 
     let mod0 = xa_be_x64_cmod_set_pure_o2(mod0a, vec![None, None, None, cf]);
     let mod1 = xa_rstl_lower_cmod(xa_scan_top_loop_pre(pforms, mod0));
     let mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(xa_check_jit_export_uniq(mod1), true));
-    let mod1s = xa_shake_mod(mod1u, None);
+    let mod1s = if al_truthy(mscratch) {
+        xa_umac_scratch_shake(mod1u, expanded, stdforms)
+    } else {
+        xa_shake_mod(mod1u, None)
+    };
     let mod1c = xa_check_caps_mod(xa_check_fn_caps_mod(mod1s, true));
     let mod1f = xa_infer_fixparams(mod1c);
     let mod1ty = xa_infer_types_mod(mod1f);
