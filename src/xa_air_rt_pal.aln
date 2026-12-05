@@ -84,7 +84,7 @@
             (if (!= (and pal_flags 64) 0)  (set! out (or out 16777216))) ;; O_CLOEXEC = 0x1000000
             (if (!= (and pal_flags 128) 0) (set! out (or out 256)))      ;; O_NOFOLLOW = 0x100
             (if (!= (and pal_flags 256) 0) (set! out (or out 1048576)))) ;; O_DIRECTORY = 0x100000
-          (aarch64-linux
+          (aarch64
             (if (!= (and pal_flags 4) 0)   (set! out (or out 64)))       ;; O_CREAT = 0x40
             (if (!= (and pal_flags 8) 0)   (set! out (or out 512)))      ;; O_TRUNC = 0x200
             (if (!= (and pal_flags 16) 0)  (set! out (or out 1024)))     ;; O_APPEND = 0x400
@@ -107,18 +107,49 @@
       (attrs noguard no-tc)
       (impl
         (apple
-          (if (== e 35) (ret 11))   ;; EAGAIN
-          (if (== e 63) (ret 36))   ;; ENAMETOOLONG
-          (if (== e 78) (ret 38))   ;; ENOSYS
+          ;; Darwin 1..34 match Linux except EDEADLK (11); 35 and up are renumbered.
+          (if (<= e 0) (ret 22))
+          (if (== e 11) (ret 35))   ;; EDEADLK
+          (if (< e 35) (ret e))
+          (if (== e 35) (ret 11))   ;; EAGAIN / EWOULDBLOCK
+          (if (== e 36) (ret 115))  ;; EINPROGRESS
+          (if (== e 37) (ret 114))  ;; EALREADY
+          (if (== e 38) (ret 88))   ;; ENOTSOCK
+          (if (== e 39) (ret 89))   ;; EDESTADDRREQ
+          (if (== e 40) (ret 90))   ;; EMSGSIZE
+          (if (== e 41) (ret 91))   ;; EPROTOTYPE
+          (if (== e 42) (ret 92))   ;; ENOPROTOOPT
+          (if (== e 43) (ret 93))   ;; EPROTONOSUPPORT
+          (if (== e 45) (ret 95))   ;; ENOTSUP / EOPNOTSUPP
+          (if (== e 47) (ret 97))   ;; EAFNOSUPPORT
+          (if (== e 48) (ret 98))   ;; EADDRINUSE
+          (if (== e 49) (ret 99))   ;; EADDRNOTAVAIL
+          (if (== e 50) (ret 100))  ;; ENETDOWN
+          (if (== e 51) (ret 101))  ;; ENETUNREACH
+          (if (== e 53) (ret 103))  ;; ECONNABORTED
           (if (== e 54) (ret 104))  ;; ECONNRESET
+          (if (== e 55) (ret 105))  ;; ENOBUFS
+          (if (== e 56) (ret 106))  ;; EISCONN
+          (if (== e 57) (ret 107))  ;; ENOTCONN
           (if (== e 60) (ret 110))  ;; ETIMEDOUT
           (if (== e 61) (ret 111))  ;; ECONNREFUSED
-          (if (== e 36) (ret 115))  ;; EINPROGRESS
-          (ret (if (<= e 0) 22 e)))
+          (if (== e 62) (ret 40))   ;; ELOOP
+          (if (== e 63) (ret 36))   ;; ENAMETOOLONG
+          (if (== e 64) (ret 112))  ;; EHOSTDOWN
+          (if (== e 65) (ret 113))  ;; EHOSTUNREACH
+          (if (== e 66) (ret 39))   ;; ENOTEMPTY
+          (if (== e 69) (ret 122))  ;; EDQUOT
+          (if (== e 77) (ret 37))   ;; ENOLCK
+          (if (== e 78) (ret 38))   ;; ENOSYS
+          (if (== e 84) (ret 75))   ;; EOVERFLOW
+          (if (== e 89) (ret 125))  ;; ECANCELED
+          (if (== e 92) (ret 84))   ;; EILSEQ
+          (if (== e 100) (ret 71))  ;; EPROTO
+          (ret 5))                  ;; anything else: EIO
         (portable
           (ret (if (<= e 0) 22 e)))))
 
-    ;; Class 1 error helper: read thread-local errno via ___error() on Apple and return -PAL_E*.
+    ;; Class 1 error helper: read thread-local errno via ___error() on Apple or __errno() on Android and return -PAL_E*.
     (routine "rt_pal_neg_errno" () -> (i64)
       (attrs noguard)
       (impl
@@ -127,6 +158,11 @@
             (if (== ep 0) (ret -22))
             (let ((e i64 (sext i64 (load i32 (i64->ptr ep) 0))))
               (ret (- 0 (call "rt_pal_map_os_errno" e))))))
+        (android
+          (let ((ep i64 (call-ext-raw "__errno" 0)))
+            (if (== ep 0) (ret -22))
+            (let ((e i64 (sext i64 (load i32 (i64->ptr ep) 0))))
+              (ret (- 0 (if (<= e 0) 22 e))))))
         (portable
           (ret -22))))
 
@@ -139,6 +175,11 @@
             (if (== ep 0) (ret -22))
             (let ((e i64 (sext i64 (load i32 (i64->ptr ep) 0))))
               (ret (- 0 (call "rt_pal_map_os_errno" e))))))
+        (android
+          (let ((ep i64 (call-ext-raw "__errno" 0)))
+            (if (== ep 0) (ret -22))
+            (let ((e i64 (sext i64 (load i32 (i64->ptr ep) 0))))
+              (ret (- 0 (if (<= e 0) 22 e))))))
         (portable
           (ret -22))))
 
@@ -219,6 +260,42 @@
           (let ((prot_on i64 (if (!= write_p 0) 0 1)))
             (call-ext-raw-void "pthread_jit_write_protect_np" 0 prot_on)))
         (ios (ret))
+        (ios-sim (ret))
+        (portable (ret))))
+
+    ;; Allocate sz bytes of MAP_JIT RWX memory on macOS; strictly absent on iOS/iOS-sim.
+    (routine "rt_pal_jit_alloc" ((sz i64)) -> (i64)
+      (attrs noguard)
+      (impl
+        (darwin
+          ;; PROT_READ|PROT_WRITE|PROT_EXEC=7, MAP_PRIVATE|MAP_ANON|MAP_JIT=0x1802 (6146)
+          (let ((m i64 (call-ext-raw "mmap" 0 0 sz 7 6146 -1 0)))
+            (if (== m -1) (tailcall "rt_pal_neg_errno"))
+            (ret m)))
+        (ios (ret -38))
+        (ios-sim (ret -38))
+        (portable
+          (ret (sys mmap 0 sz 7 34 -1 0)))))
+
+    ;; Toggle W^X JIT write-protect on macOS (alias for rt_pal_jit_wx); strictly absent on iOS/iOS-sim.
+    (routine "rt_pal_jit_write_protect" ((write_p i64)) -> ()
+      (attrs noguard)
+      (impl
+        (darwin
+          (let ((prot_on i64 (if (!= write_p 0) 0 1)))
+            (call-ext-raw-void "pthread_jit_write_protect_np" 0 prot_on)))
+        (ios (ret))
+        (ios-sim (ret))
+        (portable (ret))))
+
+    ;; Invalidate instruction cache for [addr, addr+sz) on macOS; strictly absent on iOS/iOS-sim.
+    (routine "rt_pal_jit_icache_invalidate" ((addr i64) (sz i64)) -> ()
+      (attrs noguard)
+      (impl
+        (darwin
+          (call-ext-raw-void "sys_icache_invalidate" 0 addr sz))
+        (ios (ret))
+        (ios-sim (ret))
         (portable (ret))))
    ))
 
@@ -506,8 +583,43 @@
                 (ret n)))))
         (ios
           (ret -38)) ;; -PAL_ENOSYS
+        (ios-sim
+          (ret -38))
         (portable
           (ret -38))))
+
+    ;; Enumerate a directory once via single DIR* (opendir/readdir/closedir) on Apple, returning an Alien cons list of names (skipping . and ..).
+    (routine "rt_pal_dir_list" ((path_cstr i64)) -> (val)
+      (attrs noguard)
+      (impl
+        (apple
+          (let ((dirp i64 (call-ext-raw "opendir" 0 path_cstr)))
+            (if (== dirp 0) (ret (nil)))
+            (let ((acc val (nil)))
+              (while (== 1 1)
+                (let ((ent i64 (call-ext-raw "readdir" 0 dirp)))
+                  (if (== ent 0) (break))
+                  ;; arm64 Darwin 64-bit-inode struct dirent: d_namlen@18:u16, d_name@21
+                  (let* ((namlen i64 (zext i64 (load i16 (i64->ptr ent) 18)))
+                         (name_p i64 (+ ent 21))
+                         (skip i64 0))
+                    (if (== namlen 1)
+                      (if (== (zext i64 (load i8 (i64->ptr name_p) 0)) 46)
+                        (set! skip 1)))
+                    (if (== namlen 2)
+                      (if (and (== (zext i64 (load i8 (i64->ptr name_p) 0)) 46)
+                               (== (zext i64 (load i8 (i64->ptr name_p) 1)) 46))
+                        (set! skip 1)))
+                    (if (== skip 0)
+                      (let* ((s val (call "rt_str_alloc" namlen))
+                             (dst i64 (+ (- (val->i64 s) 2) 16)))
+                        (if (> namlen 0)
+                          (memcpy (i64->ptr dst) (i64->ptr name_p) namlen))
+                        (set! acc (call "rt_b_cons" s acc)))))))
+              (call-ext-raw-void "closedir" 0 dirp)
+              (ret acc))))
+        (portable
+          (ret (nil)))))
 
     ;; Spawn a child process via posix_spawn on macOS (Class 2 direct error code); never emitted on iOS.
     (routine "rt_pal_posix_spawn" ((pid_out i64) (path i64) (file_actions i64) (attrp i64) (argv i64) (envp i64)) -> (i64)
@@ -519,6 +631,87 @@
             (ret 0)))
         (ios
           (ret -38))
+        (ios-sim
+          (ret -38))
+        (portable
+          (ret -38))))
+
+    ;; macOS-only subprocess spawn via posix_spawn with SETSIGDEF (SIGPIPE/SIGXFSZ), CLOEXEC_DEFAULT, and stdio dup2; never emitted on iOS.
+    (routine "rt_pal_spawn_exec" ((path i64) (argv i64) (envp i64) (in_fd i64) (out_fd i64) (err_fd i64)) -> (i64)
+      (attrs noguard)
+      (impl
+        (darwin
+          (let* ((attr_i i64 (ptr->i64 (alloca 8)))
+                 (fa_i i64 (ptr->i64 (alloca 8)))
+                 (sigset_i i64 (ptr->i64 (alloca 8)))
+                 (pid_i i64 (ptr->i64 (alloca 8)))
+                 (rc1 i64 (call-ext-raw "posix_spawnattr_init" 0 attr_i)))
+            (if (!= rc1 0) (ret (- 0 (call "rt_pal_map_os_errno" rc1))))
+            ;; POSIX_SPAWN_SETSIGDEF (0x0004) | POSIX_SPAWN_CLOEXEC_DEFAULT (0x4000) = 0x4004 (16388)
+            (call-ext-raw-void "posix_spawnattr_setflags" 0 attr_i 16388)
+            ;; Reset SIGPIPE (13) and SIGXFSZ (25) to SIG_DFL: (1<<12)|(1<<24) = 16781312
+            (store i32 (i64->ptr sigset_i) 0 (trunc i32 16781312))
+            (call-ext-raw-void "posix_spawnattr_setsigdefault" 0 attr_i sigset_i)
+            (let ((rc2 i64 (call-ext-raw "posix_spawn_file_actions_init" 0 fa_i)))
+              (if (!= rc2 0)
+                (progn
+                  (call-ext-raw-void "posix_spawnattr_destroy" 0 attr_i)
+                  (ret (- 0 (call "rt_pal_map_os_errno" rc2)))))
+              ;; CLOEXEC_DEFAULT closes every fd not named here: dup2 a distinct fd onto 0/1/2, otherwise
+              ;; (fd < 0 or already in place) inherit the parent's stdio slot explicitly.
+              (if (and (>= in_fd 0) (!= in_fd 0))
+                (call-ext-raw-void "posix_spawn_file_actions_adddup2" 0 fa_i in_fd 0)
+                (call-ext-raw-void "posix_spawn_file_actions_addinherit_np" 0 fa_i 0))
+              (if (and (>= out_fd 0) (!= out_fd 1))
+                (call-ext-raw-void "posix_spawn_file_actions_adddup2" 0 fa_i out_fd 1)
+                (call-ext-raw-void "posix_spawn_file_actions_addinherit_np" 0 fa_i 1))
+              (if (and (>= err_fd 0) (!= err_fd 2))
+                (call-ext-raw-void "posix_spawn_file_actions_adddup2" 0 fa_i err_fd 2)
+                (call-ext-raw-void "posix_spawn_file_actions_addinherit_np" 0 fa_i 2))
+              (store i32 (i64->ptr pid_i) 0 (trunc i32 0))
+              (let ((rc3 i64 (call-ext-raw "posix_spawn" 0 pid_i path fa_i attr_i argv envp)))
+                (call-ext-raw-void "posix_spawn_file_actions_destroy" 0 fa_i)
+                (call-ext-raw-void "posix_spawnattr_destroy" 0 attr_i)
+                (if (!= rc3 0)
+                  (ret (- 0 (call "rt_pal_map_os_errno" rc3))))
+                (ret (sext i64 (load i32 (i64->ptr pid_i) 0)))))))
+        (ios
+          (ret -38))
+        (ios-sim
+          (ret -38))
+        (portable
+          (ret -38))))
+    ;; macOS sys-exec / proc-spawn launcher: a command containing '/' is spawned as is; a bare name is tried
+    ;; under /usr/bin/, /bin/ and /usr/local/bin/ (the Linux execve search order). Returns the child pid or -PAL_errno.
+    (routine "rt_pal_spawn_exec_search" ((cmd i64) (argv i64) (envp i64) (in_fd i64) (out_fd i64) (err_fd i64)) -> (i64)
+      (attrs noguard)
+      (impl
+        (darwin
+          (let ((clen i64 0)
+                (has_slash i64 0)
+                (pid i64 -2)
+                (k i64 0)
+                (pbuf i64 (ptr->i64 (alloca 512)))
+                (st_buf i64 (ptr->i64 (alloca 160))))
+            (while (and (< clen 480) (!= (zext i64 (load i8 (i64->ptr cmd) clen)) 0))
+              (if (== (zext i64 (load i8 (i64->ptr cmd) clen)) 47) (set! has_slash 1))
+              (set! clen (+ clen 1)))
+            (if (== clen 0) (ret -2))
+            (if (!= has_slash 0)
+              (tailcall "rt_pal_spawn_exec" cmd argv envp in_fd out_fd err_fd))
+            (while (< k 3)
+              (let* ((pv val (if (== k 0) (data "rt_d_w1s_usrbin")
+                               (if (== k 1) (data "rt_d_w1s_bin") (data "rt_d_w1s_usrlocbin"))))
+                     (po i64 (- (val->i64 pv) 2))
+                     (pl i64 (load i64 (i64->ptr po) 8)))
+                (memcpy (i64->ptr pbuf) (i64->ptr (+ po 16)) pl)
+                (memcpy (i64->ptr (+ pbuf pl)) (i64->ptr cmd) (+ clen 1))
+                (if (== (call-ext-raw "stat" 0 pbuf st_buf) 0)
+                  (progn
+                    (set! pid (call "rt_pal_spawn_exec" pbuf argv envp in_fd out_fd err_fd))
+                    (break))))
+              (set! k (+ k 1)))
+            (ret pid)))
         (portable
           (ret -38))))
    ))
@@ -539,6 +732,85 @@
           (let ((rc i64 (call "rt_clone_thread" fn_ptr arg out_tid 0)))
             (if (< rc 0) (ret rc))
             (ret 0)))))
+
+    ;; Unpack 32-byte pthread start packet {entry_fn, arg, tc, flags} into out_buf[0..24], free packet,
+    ;; set [tc+504] stack limit, and bind --lib TLS key when library mode is active.
+    (routine "rt_pal_pthread_trampoline_prep" ((pkt i64) (out_buf i64)) -> ()
+      (attrs noguard no-tc)
+      (impl
+        (apple
+          (let* ((pp ptr (i64->ptr pkt))
+                 (op ptr (i64->ptr out_buf))
+                 (entry_fn i64 (load i64 pp 0))
+                 (arg i64 (load i64 pp 8))
+                 (tc i64 (load i64 pp 16)))
+            (call-ext-raw-void "free" 0 pkt)
+            (store i64 op 0 entry_fn)
+            (store i64 op 8 arg)
+            (store i64 op 16 tc)
+            (store i64 op 24 0)
+            (let ((slim i64 (call "rt_pal_stack_limit_raw")))
+              (store i64 (i64->ptr (+ tc 504)) 0 slim))
+            (if (== (load-acq i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0) 1)
+              (let ((key i64 (load i64 (i64->ptr (sym-addr "rt_lib_tc_key")) 0)))
+                (call-ext-raw-void "pthread_setspecific" 0 key tc)
+                (store i64 op 24 1)))
+            (ret)))
+        (portable (ret))))
+
+    ;; Clear --lib pthread TLS binding on worker thread exit if it was bound by rt_pal_pthread_trampoline_prep.
+    (routine "rt_pal_pthread_trampoline_fini" ((tls_bound i64)) -> ()
+      (attrs noguard no-tc)
+      (impl
+        (apple
+          (if (!= tls_bound 0)
+            (let ((key i64 (load i64 (i64->ptr (sym-addr "rt_lib_tc_key")) 0)))
+              (call-ext-raw-void "pthread_setspecific" 0 key 0)))
+          (ret))
+        (portable (ret))))
+
+    ;; GC-safe worker thread spawn on Apple: 8 MiB pthread stack, 32-byte start packet {entry_fn, arg, tc, flags},
+    ;; launching the machine-level rt_pal_pthread_trampoline (xa-air-rt-pal-a64-pthread-tramp-ir) so pthread
+    ;; owns and reclaims the stack on exit. Returns 0 or -PAL_E*.
+    (routine "rt_pal_thread_spawn_tc" ((entry_fn i64) (arg i64) (tc i64) (out_tid i64)) -> (i64)
+      (attrs noguard)
+      (impl
+        (apple
+          ;; The trampoline calls these AIR helpers by label: reference them so the runtime shaker keeps them,
+          ;; and reject them as thread entries.
+          (if (or (== entry_fn (sym-addr "rt_pal_pthread_trampoline_prep"))
+                  (== entry_fn (sym-addr "rt_pal_pthread_trampoline_fini")))
+            (ret -22))
+          (let ((pkt i64 (call-ext-raw "malloc" 0 32)))
+            (if (== pkt 0) (ret -12)) ;; -PAL_ENOMEM
+            (let ((pp ptr (i64->ptr pkt)))
+              (store i64 pp 0 entry_fn)
+              (store i64 pp 8 arg)
+              (store i64 pp 16 tc)
+              (store i64 pp 24 0))
+            (let* ((attr_i i64 (ptr->i64 (alloca 64)))
+                   (rc1 i64 (call-ext-raw "pthread_attr_init" 0 attr_i)))
+              (if (!= rc1 0)
+                (progn
+                  (call-ext-raw-void "free" 0 pkt)
+                  (ret (- 0 (call "rt_pal_map_os_errno" rc1)))))
+              ;; 8 MiB stack size (8388608 bytes) reclaimed automatically on thread exit.
+              (let ((rc2 i64 (call-ext-raw "pthread_attr_setstacksize" 0 attr_i 8388608)))
+                (if (!= rc2 0)
+                  (progn
+                    (call-ext-raw-void "pthread_attr_destroy" 0 attr_i)
+                    (call-ext-raw-void "free" 0 pkt)
+                    (ret (- 0 (call "rt_pal_map_os_errno" rc2)))))
+                (let ((rc3 i64 (call-ext-raw "pthread_create" 0 out_tid attr_i
+                                 (sym-addr "rt_pal_pthread_trampoline") pkt)))
+                  (call-ext-raw-void "pthread_attr_destroy" 0 attr_i)
+                  (if (!= rc3 0)
+                    (progn
+                      (call-ext-raw-void "free" 0 pkt)
+                      (ret (- 0 (call "rt_pal_map_os_errno" rc3)))))
+                  (ret 0))))))
+        (portable
+          (ret -38))))
 
     ;; Return the current OS thread ID (pthread_threadid_np on Apple, gettid on Linux).
     (routine "rt_pal_tid" () -> (i64)
@@ -721,7 +993,7 @@
         (portable
           (ret (sys futex addr 129 count 0 0 0)))))
 
-    ;; Helper translating Linux sockaddr_in/sockaddr_un (2B family) into Darwin sockaddr (1B len + 1B family) into dst.
+    ;; Helper translating Linux sockaddr_in/sockaddr_in6/sockaddr_un (2B family) into Darwin sockaddr (1B len + 1B family) into dst.
     (routine "rt_pal_sockaddr_to_darwin" ((src i64) (slen i64) (dst i64)) -> (i64)
       (attrs noguard)
       (if (or (== src 0) (< slen 2) (> slen 128))
@@ -729,22 +1001,37 @@
       (memcpy (i64->ptr dst) (i64->ptr src) slen)
       (let ((b0 i64 (zext i64 (load i8 (i64->ptr dst) 0)))
             (b1 i64 (zext i64 (load i8 (i64->ptr dst) 1))))
-        ;; If Linux little-endian u16 sa_family (1=AF_UNIX or 2=AF_INET) with high byte 0, rewrite Darwin sin_len/sun_len.
-        (if (and (== b1 0) (or (== b0 1) (== b0 2)))
-          (progn
-            (store i8 (i64->ptr dst) 0 (trunc i8 slen))
-            (store i8 (i64->ptr dst) 1 (trunc i8 b0)))))
+        ;; If Linux little-endian u16 sa_family (1=AF_UNIX, 2=AF_INET, 10=AF_INET6->30) with high byte 0, rewrite Darwin sa_len/sa_family.
+        ;; Darwin struct sockaddr_un is 106 bytes (104-byte sun_path), so sun_len is capped there.
+        (if (== b1 0)
+          (if (or (== b0 1) (== b0 2))
+            (progn
+              (store i8 (i64->ptr dst) 0 (trunc i8 (if (and (== b0 1) (> slen 106)) 106 slen)))
+              (store i8 (i64->ptr dst) 1 (trunc i8 b0)))
+            (if (== b0 10)
+              (progn
+                (store i8 (i64->ptr dst) 0 (trunc i8 slen))
+                (store i8 (i64->ptr dst) 1 (trunc i8 30)))))))
       (ret dst))
 
-    ;; Create a socket; on Apple strips Linux SOCK_NONBLOCK/SOCK_CLOEXEC, applies fcntl, and sets SO_NOSIGPIPE=0x1022.
+    ;; Darwin address length for a translated sockaddr: AF_UNIX (family byte 1) is capped at the 106-byte
+    ;; struct sockaddr_un (Linux callers pass 110); every other family keeps slen.
+    (routine "rt_pal_sockaddr_len_darwin" ((sa i64) (slen i64)) -> (i64)
+      (attrs noguard)
+      (if (or (== sa 0) (< slen 2)) (ret slen))
+      (if (and (== (zext i64 (load i8 (i64->ptr sa) 1)) 1) (> slen 106)) (ret 106))
+      (ret slen))
+
+    ;; Create a socket; on Apple maps AF_INET6 (10->30), strips Linux SOCK_NONBLOCK/SOCK_CLOEXEC, applies fcntl, and sets SO_NOSIGPIPE=0x1022.
     (routine "rt_pal_socket" ((domain i64) (stype i64) (proto i64)) -> (i64)
       (attrs noguard)
       (impl
         (apple
-          (let* ((base_ty i64 (and stype 255))
+          (let* ((ddom i64 (if (== domain 10) 30 domain))
+                 (base_ty i64 (and stype 255))
                  (want_nb b1 (!= (and stype 2048) 0))
                  (want_ce b1 (!= (and stype 524288) 0))
-                 (fd i64 (call-ext-raw "socket" 0 domain base_ty proto)))
+                 (fd i64 (call-ext-raw "socket" 0 ddom base_ty proto)))
             (if (< fd 0) (tailcall "rt_pal_neg_errno"))
             (let ((one_i i64 (ptr->i64 (alloca 8))))
               (store i32 (i64->ptr one_i) 0 (trunc i32 1))
@@ -763,7 +1050,7 @@
         (apple
           (let* ((sa_i i64 (ptr->i64 (alloca 128)))
                  (p i64 (call "rt_pal_sockaddr_to_darwin" addr addrlen sa_i))
-                 (rc i64 (call-ext-raw "bind" 0 fd p addrlen)))
+                 (rc i64 (call-ext-raw "bind" 0 fd p (call "rt_pal_sockaddr_len_darwin" p addrlen))))
             (if (< rc 0) (tailcall "rt_pal_neg_errno"))
             (ret 0)))
         (portable
@@ -801,38 +1088,58 @@
         (apple
           (let* ((sa_i i64 (ptr->i64 (alloca 128)))
                  (p i64 (call "rt_pal_sockaddr_to_darwin" addr addrlen sa_i))
-                 (rc i64 (call-ext-raw "connect" 0 fd p addrlen)))
+                 (rc i64 (call-ext-raw "connect" 0 fd p (call "rt_pal_sockaddr_len_darwin" p addrlen))))
             (if (< rc 0) (tailcall "rt_pal_neg_errno"))
             (ret 0)))
         (portable
           (ret (sys connect fd addr addrlen)))))
 
-    ;; Send bytes on socket fd; masks off Linux MSG_NOSIGNAL (0x4000) on Apple (SO_NOSIGPIPE is set on socket).
+    ;; Send bytes on socket fd; masks off Linux MSG_NOSIGNAL (0x4000) and maps MSG_DONTWAIT (0x40->0x80) on Apple.
     (routine "rt_pal_sendto" ((fd i64) (buf i64) (n i64) (flags i64) (addr i64) (addrlen i64)) -> (i64)
       (attrs noguard)
       (impl
         (apple
           (let* ((sa_i i64 (ptr->i64 (alloca 128)))
                  (p i64 (if (!= addr 0) (call "rt_pal_sockaddr_to_darwin" addr addrlen sa_i) 0))
-                 (dfl i64 (and flags -16385)) ;; strip Linux MSG_NOSIGNAL=0x4000
+                 (dfl0 i64 (and flags -16449)) ;; strip Linux MSG_NOSIGNAL=0x4000 and MSG_DONTWAIT=0x40
+                 (dfl i64 (if (!= (and flags 64) 0) (or dfl0 128) dfl0))
                  (rc i64 (call-ext-raw "sendto" 0 fd buf n dfl p addrlen)))
             (if (< rc 0) (tailcall "rt_pal_neg_errno"))
             (ret rc)))
         (portable
           (ret (sys sendto fd buf n flags addr addrlen)))))
 
-    ;; Receive bytes from socket fd; returns byte count >= 0 or -PAL_E*.
+    ;; Send scatter-gather message on socket fd; strips Linux MSG_NOSIGNAL (0x4000) and maps MSG_DONTWAIT (0x40->0x80) on Apple.
+    (routine "rt_pal_sendmsg" ((fd i64) (mh i64) (flags i64)) -> (i64)
+      (attrs noguard)
+      (impl
+        (apple
+          (let* ((dfl0 i64 (and flags -16449))
+                 (dfl i64 (if (!= (and flags 64) 0) (or dfl0 128) dfl0))
+                 (rc i64 (call-ext-raw "sendmsg" 0 fd mh dfl)))
+            (if (< rc 0) (tailcall "rt_pal_neg_errno"))
+            (ret rc)))
+        (portable
+          (ret -38))))
+
+    ;; Receive bytes from socket fd; maps Linux MSG_DONTWAIT (0x40->0x80) and translates returned Darwin sockaddr family on Apple.
     (routine "rt_pal_recvfrom" ((fd i64) (buf i64) (n i64) (flags i64) (addr i64) (addrlen_ptr i64)) -> (i64)
       (attrs noguard)
       (impl
         (apple
-          (let ((rc i64 (call-ext-raw "recvfrom" 0 fd buf n flags addr addrlen_ptr)))
+          (let* ((dfl0 i64 (and flags -65))
+                 (dfl i64 (if (!= (and flags 64) 0) (or dfl0 128) dfl0))
+                 (rc i64 (call-ext-raw "recvfrom" 0 fd buf n dfl addr addrlen_ptr)))
             (if (< rc 0) (tailcall "rt_pal_neg_errno"))
+            (if (!= addr 0)
+              (let ((fam i64 (zext i64 (load i8 (i64->ptr addr) 1))))
+                (if (== fam 30) (set! fam 10))
+                (store i16 (i64->ptr addr) 0 (trunc i16 fam))))
             (ret rc)))
         (portable
           (ret (sys recvfrom fd buf n flags addr addrlen_ptr)))))
 
-    ;; Set socket option; translates Linux SOL_SOCKET=1 and SO_* option IDs to Darwin 0xFFFF / 0x0004..0x1007.
+    ;; Set socket option; translates Linux SOL_SOCKET=1, IPPROTO_IPV6=41, and SO_* option IDs to Darwin values.
     (routine "rt_pal_setsockopt" ((fd i64) (level i64) (optname i64) (optval i64) (optlen i64)) -> (i64)
       (attrs noguard)
       (impl
@@ -841,17 +1148,19 @@
                 (dopt i64 optname))
             (if (== level 1)
               (progn
-                (if (== optname 2)  (set! dopt 4))    ;; SO_REUSEADDR
-                (if (== optname 4)  (set! dopt 4103)) ;; SO_ERROR (0x1007)
-                (if (== optname 20) (set! dopt 4102)) ;; SO_RCVTIMEO (0x1006)
+                (if (== optname 2)  (set! dopt 4))      ;; SO_REUSEADDR
+                (if (== optname 4)  (set! dopt 4103))   ;; SO_ERROR (0x1007)
+                (if (== optname 20) (set! dopt 4102))   ;; SO_RCVTIMEO (0x1006)
                 (if (== optname 21) (set! dopt 4101)))) ;; SO_SNDTIMEO (0x1005)
+            (if (and (== level 41) (== optname 26))
+              (set! dopt 27)) ;; IPV6_V6ONLY
             (let ((rc i64 (call-ext-raw "setsockopt" 0 fd dlvl dopt optval optlen)))
               (if (< rc 0) (tailcall "rt_pal_neg_errno"))
               (ret 0))))
         (portable
           (ret (sys setsockopt fd level optname optval optlen)))))
 
-    ;; Get socket option; translates Linux SOL_SOCKET=1 and SO_* option IDs to Darwin values.
+    ;; Get socket option; translates Linux SOL_SOCKET=1, IPPROTO_IPV6=41, and SO_* option IDs to Darwin values.
     (routine "rt_pal_getsockopt" ((fd i64) (level i64) (optname i64) (optval i64) (optlen_ptr i64)) -> (i64)
       (attrs noguard)
       (impl
@@ -864,6 +1173,8 @@
                 (if (== optname 4)  (set! dopt 4103))
                 (if (== optname 20) (set! dopt 4102))
                 (if (== optname 21) (set! dopt 4101))))
+            (if (and (== level 41) (== optname 26))
+              (set! dopt 27))
             (let ((rc i64 (call-ext-raw "getsockopt" 0 fd dlvl dopt optval optlen_ptr)))
               (if (< rc 0) (tailcall "rt_pal_neg_errno"))
               (ret 0))))
@@ -1111,12 +1422,239 @@
     (routine "rt_pal_sys_enosys4" ((a0 i64) (a1 i64) (a2 i64) (a3 i64)) -> (i64) (attrs noguard) (ret -38))
     (routine "rt_pal_sys_enosys5" ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> (i64) (attrs noguard) (ret -38))
 
-    ;; Wave 0 placeholders for Phase 2B Apple/Windows PAL syscall bridges (implemented by W1 / W4).
-    (routine "rt_pal_sys_sigaction" ((sig i64) (act i64) (oldact i64) (sigsetsize i64)) -> (i64) (attrs noguard) (ret -38))
-    (routine "rt_pal_sys_prlimit64" ((pid i64) (res i64) (newlim i64) (oldlim i64)) -> (i64) (attrs noguard) (ret -38))
-    (routine "rt_pal_sys_getrlimit" ((res i64) (rlim i64)) -> (i64) (attrs noguard) (ret -38))
-    (routine "rt_pal_sys_statx" ((dirfd i64) (path i64) (flags i64) (mask i64) (out_buf i64)) -> (i64) (attrs noguard) (ret -38))
-    (routine "rt_pal_sys_fstatat" ((dirfd i64) (path i64) (out_buf i64) (flags i64)) -> (i64) (attrs noguard) (ret -38))
+    ;; Map Linux RLIMIT_* resource ID (0..9) to Darwin RLIMIT_* resource ID, or -1 if unsupported.
+    (routine "rt_pal_map_rlimit_res" ((res i64)) -> (i64)
+      (attrs noguard)
+      (if (== res 0) (ret 0)) ;; RLIMIT_CPU
+      (if (== res 1) (ret 1)) ;; RLIMIT_FSIZE
+      (if (== res 2) (ret 2)) ;; RLIMIT_DATA
+      (if (== res 3) (ret 3)) ;; RLIMIT_STACK
+      (if (== res 4) (ret 4)) ;; RLIMIT_CORE
+      (if (== res 5) (ret 5)) ;; RLIMIT_RSS
+      (if (== res 6) (ret 7)) ;; RLIMIT_NPROC (6->7)
+      (if (== res 7) (ret 8)) ;; RLIMIT_NOFILE (7->8)
+      (if (== res 8) (ret 6)) ;; RLIMIT_MEMLOCK (8->6)
+      (if (== res 9) (ret 5)) ;; RLIMIT_AS (9->5)
+      (ret -1))
+
+    ;; Map a Linux signal number to the Darwin number, or -1 when Darwin has no equivalent (SIGSTKFLT 16, SIGPWR 30).
+    (routine "rt_pal_map_sig" ((sig i64)) -> (i64)
+      (attrs noguard)
+      (if (or (< sig 1) (> sig 31)) (ret -1))
+      (if (== sig 7) (ret 10))   ;; SIGBUS
+      (if (== sig 10) (ret 30))  ;; SIGUSR1
+      (if (== sig 12) (ret 31))  ;; SIGUSR2
+      (if (== sig 16) (ret -1))  ;; SIGSTKFLT
+      (if (== sig 17) (ret 20))  ;; SIGCHLD
+      (if (== sig 18) (ret 19))  ;; SIGCONT
+      (if (== sig 19) (ret 17))  ;; SIGSTOP
+      (if (== sig 20) (ret 18))  ;; SIGTSTP
+      (if (== sig 23) (ret 16))  ;; SIGURG
+      (if (== sig 29) (ret 23))  ;; SIGIO
+      (if (== sig 30) (ret -1))  ;; SIGPWR
+      (if (== sig 31) (ret 12))  ;; SIGSYS
+      (ret sig))
+
+    ;; Map a Darwin signal number back to the Linux number, or -1 for Darwin-only signals (SIGEMT 7, SIGINFO 29).
+    (routine "rt_pal_unmap_sig" ((dsig i64)) -> (i64)
+      (attrs noguard)
+      (if (or (< dsig 1) (> dsig 31)) (ret -1))
+      (if (== dsig 7) (ret -1))   ;; SIGEMT
+      (if (== dsig 10) (ret 7))   ;; SIGBUS
+      (if (== dsig 12) (ret 31))  ;; SIGSYS
+      (if (== dsig 16) (ret 23))  ;; SIGURG
+      (if (== dsig 17) (ret 19))  ;; SIGSTOP
+      (if (== dsig 18) (ret 20))  ;; SIGTSTP
+      (if (== dsig 19) (ret 18))  ;; SIGCONT
+      (if (== dsig 20) (ret 17))  ;; SIGCHLD
+      (if (== dsig 23) (ret 29))  ;; SIGIO
+      (if (== dsig 29) (ret -1))  ;; SIGINFO
+      (if (== dsig 30) (ret 10))  ;; SIGUSR1
+      (if (== dsig 31) (ret 12))  ;; SIGUSR2
+      (ret dsig))
+
+    ;; Translate a signal mask between numberings: dir 0 maps Linux bits to a Darwin sigset_t, 1 maps back.
+    ;; Bit n-1 stands for signal n in both; signals without an equivalent are dropped.
+    (routine "rt_pal_xlate_sigmask" ((m i64) (dir i64)) -> (i64)
+      (attrs noguard)
+      (let ((out i64 0)
+            (n i64 1))
+        (while (<= n 31)
+          (if (!= (and m (shl 1 (- n 1))) 0)
+            (let ((t2 i64 (if (== dir 0) (call "rt_pal_map_sig" n) (call "rt_pal_unmap_sig" n))))
+              (if (> t2 0) (set! out (or out (shl 1 (- t2 1)))))))
+          (set! n (+ n 1)))
+        (ret out)))
+
+    ;; Translate Linux rt_sigaction(sig, act, oldact, sigsetsize) to Darwin 16-byte struct sigaction and _sigaction.
+    (routine "rt_pal_sys_sigaction" ((sig i64) (act i64) (oldact i64) (sigsetsize i64)) -> (i64)
+      (attrs noguard)
+      (impl
+        (apple
+          (let ((dsig i64 (call "rt_pal_map_sig" sig)))
+            (if (< dsig 0) (ret -22))
+            (let ((dact_i i64 0)
+                  (dold_i i64 0)
+                  (dact_buf ptr (alloca 16))
+                  (dold_buf ptr (alloca 16)))
+              (if (!= act 0)
+                (let* ((ap ptr (i64->ptr act))
+                       (h i64 (load i64 ap 0))
+                       (lf i64 (load i64 ap 8))
+                       (lm i64 (load i64 ap 24))
+                       (df i64 0))
+                  (if (!= (and lf 1) 0)          (set! df (or df 8)))  ;; SA_NOCLDSTOP 1->8
+                  (if (!= (and lf 2) 0)          (set! df (or df 32))) ;; SA_NOCLDWAIT 2->0x20
+                  (if (!= (and lf 4) 0)          (set! df (or df 64))) ;; SA_SIGINFO 4->0x40
+                  (if (!= (and lf 134217728) 0)  (set! df (or df 1)))  ;; SA_ONSTACK 0x08000000->1
+                  (if (!= (and lf 268435456) 0)  (set! df (or df 2)))  ;; SA_RESTART 0x10000000->2
+                  (if (!= (and lf 2147483648) 0) (set! df (or df 4)))  ;; SA_RESETHAND 0x80000000->4
+                  (store i64 dact_buf 0 h)
+                  (store i32 dact_buf 8 (trunc i32 (call "rt_pal_xlate_sigmask" lm 0)))
+                  (store i32 dact_buf 12 (trunc i32 df))
+                  (set! dact_i (ptr->i64 dact_buf))))
+              (if (!= oldact 0)
+                (progn
+                  (memset dold_buf (trunc i8 0) 16)
+                  (set! dold_i (ptr->i64 dold_buf))))
+              (let ((rc i64 (call-ext-raw "sigaction" 0 dsig dact_i dold_i)))
+                (if (< rc 0) (tailcall "rt_pal_neg_errno"))
+                (if (!= oldact 0)
+                  (let* ((op ptr (i64->ptr oldact))
+                         (df i64 (zext i64 (load i32 dold_buf 12)))
+                         (lf i64 0))
+                    (memset op (trunc i8 0) 32)
+                    (store i64 op 0 (load i64 dold_buf 0))
+                    (if (!= (and df 8) 0)  (set! lf (or lf 1)))
+                    (if (!= (and df 32) 0) (set! lf (or lf 2)))
+                    (if (!= (and df 64) 0) (set! lf (or lf 4)))
+                    (if (!= (and df 1) 0)  (set! lf (or lf 134217728)))
+                    (if (!= (and df 2) 0)  (set! lf (or lf 268435456)))
+                    (if (!= (and df 4) 0)  (set! lf (or lf 2147483648)))
+                    (store i64 op 8 lf)
+                    (store i64 op 24 (call "rt_pal_xlate_sigmask" (zext i64 (load i32 dold_buf 8)) 1))))
+                (ret 0)))))
+        (portable
+          (ret (sys rt_sigaction sig act oldact sigsetsize)))))
+
+    ;; Bridge Linux getrlimit(res, rlim) to Darwin _getrlimit with resource ID and RLIM_INFINITY translation.
+    (routine "rt_pal_sys_getrlimit" ((res i64) (rlim i64)) -> (i64)
+      (attrs noguard)
+      (impl
+        (apple
+          (let ((dres i64 (call "rt_pal_map_rlimit_res" res)))
+            (if (< dres 0) (ret -22))
+            (let ((rc i64 (call-ext-raw "getrlimit" 0 dres rlim)))
+              (if (< rc 0) (tailcall "rt_pal_neg_errno"))
+              (let* ((rp ptr (i64->ptr rlim))
+                     (cur i64 (load i64 rp 0))
+                     (mx i64 (load i64 rp 8)))
+                ;; Darwin RLIM_INFINITY (0x7fffffffffffffff) -> Linux RLIM_INFINITY (-1)
+                (if (== cur 9223372036854775807) (store i64 rp 0 -1))
+                (if (== mx 9223372036854775807)  (store i64 rp 8 -1)))
+              (ret 0))))
+        (portable
+          (ret (sys getrlimit res rlim)))))
+
+    ;; Bridge Linux prlimit64(pid, res, newlim, oldlim) to Darwin _getrlimit/_setrlimit with RLIM_INFINITY translation.
+    (routine "rt_pal_sys_prlimit64" ((pid i64) (res i64) (newlim i64) (oldlim i64)) -> (i64)
+      (attrs noguard)
+      (impl
+        (apple
+          (if (!= pid 0) (ret -38))
+          (let ((dres i64 (call "rt_pal_map_rlimit_res" res)))
+            (if (< dres 0) (ret -22))
+            (if (!= oldlim 0)
+              (let ((rc1 i64 (call "rt_pal_sys_getrlimit" res oldlim)))
+                (if (< rc1 0) (ret rc1))))
+            (if (!= newlim 0)
+              (let* ((np ptr (i64->ptr newlim))
+                     (dnew ptr (alloca 16))
+                     (cur i64 (load i64 np 0))
+                     (mx i64 (load i64 np 8)))
+                ;; Linux RLIM_INFINITY (-1) -> Darwin RLIM_INFINITY (0x7fffffffffffffff)
+                (store i64 dnew 0 (if (== cur -1) 9223372036854775807 cur))
+                (store i64 dnew 8 (if (== mx -1) 9223372036854775807 mx))
+                (let ((rc2 i64 (call-ext-raw "setrlimit" 0 dres (ptr->i64 dnew))))
+                  (if (< rc2 0) (tailcall "rt_pal_neg_errno")))))
+            (ret 0)))
+        (portable
+          (ret (sys prlimit64 pid res newlim oldlim)))))
+
+    ;; Translate Linux newfstatat(dirfd, path, out_buf, flags) to Darwin _fstatat/_fstat and AArch64 Linux struct stat.
+    (routine "rt_pal_sys_fstatat" ((dirfd i64) (path i64) (out_buf i64) (flags i64)) -> (i64)
+      (attrs noguard)
+      (impl
+        (apple
+          (let* ((ddirfd i64 (if (== dirfd -100) -2 dirfd))
+                 (dflags i64 (if (!= (and flags 256) 0) 32 0)) ;; AT_SYMLINK_NOFOLLOW 0x100->0x20
+                 (sb ptr (alloca 160))
+                 (sb_i i64 (ptr->i64 sb))
+                 (use_fstat b1 (and (!= (and flags 4096) 0)
+                                    (or (== path 0) (== (zext i64 (load i8 (i64->ptr path) 0)) 0))))
+                 (rc i64 (if use_fstat
+                           (call-ext-raw "fstat" 0 ddirfd sb_i)
+                           (call-ext-raw "fstatat" 0 ddirfd path sb_i dflags))))
+            (if (< rc 0) (tailcall "rt_pal_neg_errno"))
+            (let ((out ptr (i64->ptr out_buf)))
+              (memset out (trunc i8 0) 128)
+              ;; AArch64 Linux struct stat layout from arm64 Darwin 144B struct stat
+              (store i64 out 0 (zext i64 (load i32 sb 0)))    ;; st_dev
+              (store i64 out 8 (load i64 sb 8))               ;; st_ino
+              (store i32 out 16 (zext i32 (load i16 sb 4)))   ;; st_mode
+              (store i32 out 20 (zext i32 (load i16 sb 6)))   ;; st_nlink
+              (store i32 out 24 (load i32 sb 16))             ;; st_uid
+              (store i32 out 28 (load i32 sb 20))             ;; st_gid
+              (store i64 out 48 (load i64 sb 96))             ;; st_size
+              (store i64 out 72 (load i64 sb 32))             ;; st_atime.tv_sec
+              (store i64 out 80 (load i64 sb 40))             ;; st_atime.tv_nsec
+              (store i64 out 88 (load i64 sb 48))             ;; st_mtime.tv_sec
+              (store i64 out 96 (load i64 sb 56))             ;; st_mtime.tv_nsec
+              (store i64 out 104 (load i64 sb 64))            ;; st_ctime.tv_sec
+              (store i64 out 112 (load i64 sb 72))            ;; st_ctime.tv_nsec
+              (ret 0))))
+        (portable
+          (ret (sys newfstatat dirfd path out_buf flags)))))
+
+    ;; Translate Linux statx(dirfd, path, flags, mask, out_buf) to Darwin _fstatat/_fstat and Linux struct statx.
+    (routine "rt_pal_sys_statx" ((dirfd i64) (path i64) (flags i64) (mask i64) (out_buf i64)) -> (i64)
+      (attrs noguard)
+      (impl
+        (apple
+          (let* ((ddirfd i64 (if (== dirfd -100) -2 dirfd))
+                 (dflags i64 (if (!= (and flags 256) 0) 32 0))
+                 (sb ptr (alloca 160))
+                 (sb_i i64 (ptr->i64 sb))
+                 (use_fstat b1 (and (!= (and flags 4096) 0)
+                                    (or (== path 0) (== (zext i64 (load i8 (i64->ptr path) 0)) 0))))
+                 (rc i64 (if use_fstat
+                           (call-ext-raw "fstat" 0 ddirfd sb_i)
+                           (call-ext-raw "fstatat" 0 ddirfd path sb_i dflags))))
+            (if (< rc 0) (tailcall "rt_pal_neg_errno"))
+            (let* ((out ptr (i64->ptr out_buf))
+                   (sdev i64 (zext i64 (load i32 sb 0))))
+              (memset out (trunc i8 0) 256)
+              ;; Linux struct statx layout from arm64 Darwin 144B struct stat
+              (store i32 out 0 (trunc i32 2047))              ;; stx_mask = STATX_BASIC_STATS
+              (store i32 out 16 (zext i32 (load i16 sb 6)))   ;; stx_nlink
+              (store i32 out 20 (load i32 sb 16))             ;; stx_uid
+              (store i32 out 24 (load i32 sb 20))             ;; stx_gid
+              (store i16 out 28 (load i16 sb 4))              ;; stx_mode
+              (store i64 out 32 (load i64 sb 8))              ;; stx_ino
+              (store i64 out 40 (load i64 sb 96))             ;; stx_size
+              (store i64 out 64 (load i64 sb 32))             ;; stx_atime.tv_sec
+              (store i32 out 72 (trunc i32 (load i64 sb 40))) ;; stx_atime.tv_nsec
+              (store i64 out 80 (load i64 sb 80))             ;; stx_btime.tv_sec
+              (store i32 out 88 (trunc i32 (load i64 sb 88))) ;; stx_btime.tv_nsec
+              (store i64 out 96 (load i64 sb 64))             ;; stx_ctime.tv_sec
+              (store i32 out 104 (trunc i32 (load i64 sb 72)));; stx_ctime.tv_nsec
+              (store i64 out 112 (load i64 sb 48))            ;; stx_mtime.tv_sec
+              (store i32 out 120 (trunc i32 (load i64 sb 56)));; stx_mtime.tv_nsec
+              (store i32 out 136 (trunc i32 (and (shr sdev 24) 255)))     ;; stx_dev_major
+              (store i32 out 140 (trunc i32 (and sdev 16777215)))         ;; stx_dev_minor
+              (ret 0))))
+        (portable
+          (ret (sys statx dirfd path flags mask out_buf)))))
    ))
 
 ;; Return FFI value marshaling, cleanup unwind, error buffer, and foreign-memory builtins (§3.2).
@@ -1815,6 +2353,55 @@
             (call-void "rt_lib_lock_release")
             (ret res)))))
    ))
+
+;; Return the Apple AArch64 machine-level pthread start routine rt_pal_pthread_trampoline (C ABI, x0 = start
+;; packet) as AArch64 ASM IR: saves x19..x30, unpacks the packet through rt_pal_pthread_trampoline_prep, sets
+;; x28 = tc, x27 = [tc+16] (hp), x26 = [tc+24] (hl), x19..x22 = nil and a hard-terminated counted frame
+;; ([x29] = 0, [x29-8] = 0 slots), calls entry(arg), publishes [tc+192] = 1 (store-release; the reaper may
+;; free the TC only after this), clears the --lib TLS binding and returns NULL. Appended to Apple objects only.
+(def xa-air-rt-pal-a64-pthread-tramp-ir ()
+  (list
+    (list 'lbl "rt_pal_pthread_trampoline")
+    (list 'stp-pre 29 30 31 -2)
+    (list 'mov-rr 29 31)
+    (list 'stp-pre 19 20 31 -2)
+    (list 'stp-pre 21 22 31 -2)
+    (list 'stp-pre 23 24 31 -2)
+    (list 'stp-pre 25 26 31 -2)
+    (list 'stp-pre 27 28 31 -2)
+    ;; sp+0..31: unpacked {entry, arg, tc, tls_bound}; sp+32: slot count 0; sp+40: frame link 0.
+    (list 'sub-i 31 31 48)
+    (list 'add-i 1 31 0)
+    (list 'bl "rt_pal_pthread_trampoline_prep")
+    (list 'ldr-x 9 31 0)
+    (list 'ldr-x 0 31 8)
+    (list 'ldr-x 28 31 16)
+    (list 'str-x 28 28 0)
+    (list 'ldr-x 27 28 16)
+    (list 'ldr-x 26 28 24)
+    (list 'movz 19 7 0)
+    (list 'movz 20 7 0)
+    (list 'movz 21 7 0)
+    (list 'movz 22 7 0)
+    (list 'add-i 29 31 40)
+    (list 'str-x 31 29 0)
+    (list 'stur-x 31 29 -8)
+    (list 'blr 9)
+    (list 'ldr-x 16 31 16)
+    (list 'add-i 16 16 192)
+    (list 'movz 17 1 0)
+    (list 'stlr-x 17 16)
+    (list 'ldr-x 0 31 24)
+    (list 'bl "rt_pal_pthread_trampoline_fini")
+    (list 'add-i 31 31 48)
+    (list 'ldp-post 27 28 31 2)
+    (list 'ldp-post 25 26 31 2)
+    (list 'ldp-post 23 24 31 2)
+    (list 'ldp-post 21 22 31 2)
+    (list 'ldp-post 19 20 31 2)
+    (list 'ldp-post 29 30 31 2)
+    (list 'movz 0 0 0)
+    (list 'ret)))
 
 ;; Return the complete list of Alien-S v2 PAL, FFI, and --lib lifecycle runtime routines.
 (def xa-air-rt-pal-routines ()

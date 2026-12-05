@@ -947,7 +947,10 @@
       (attrs noguard)
       (let ((si i64 (ptr->i64 (alloca 128)))
             (wrc i64 0))
-        (while (== (sys waitid 1 pid si 16777220 0) -4) (set! pid pid))
+        (impl
+          (apple (set! pid pid))
+          (portable
+            (while (== (sys waitid 1 pid si 16777220 0) -4) (set! pid pid))))
         (call-void "rt_acr_dio_unpublish_child" job)
         (if (>= slot 0)
           (let ((ref_addr i64 (+ (sym-addr "acr_dio_proc_refs") (shl slot 3)))
@@ -1449,46 +1452,62 @@
             (store i64 (i64->ptr job) 56 rc)
             (store i64 (i64->ptr job) 88 0)
             (ret)))
-        ;; OP 9: epoll_wait_fd using epoll_create1 + eventfd2 + epoll_ctl + epoll_wait
+        ;; OP 9: epoll_wait_fd (Linux epoll_create1/ctl/wait; Apple libSystem poll)
         (if (== op 9)
-          (let ((epfd i64 (call "rt_acr_sys_epoll_create1" 524288)))
-            (if (< epfd 0)
-              (progn
-                (store i64 (i64->ptr job) 56 epfd)
-                (store i64 (i64->ptr job) 88 epfd)
-                (ret)))
-            (let ((evfd i64 (call "rt_acr_sys_eventfd2" 0 526336))
-                  (ev_i i64 (ptr->i64 (alloca 16)))
-                  (out_ev_i i64 (ptr->i64 (alloca 16))))
-              (if (>= evfd 0)
-                (progn
-                  (store i32 (i64->ptr ev_i) 0 (trunc i32 1))
-                  (store i64 (i64->ptr ev_i) 4 evfd)
-                  (call "rt_acr_sys_epoll_ctl" epfd 1 evfd ev_i)))
-              (store i32 (i64->ptr ev_i) 0 (trunc i32 arg1))
-              (store i64 (i64->ptr ev_i) 4 arg0)
-              (let ((ctl_rc i64 (call "rt_acr_sys_epoll_ctl" epfd 1 arg0 ev_i)))
-                (if (< ctl_rc 0)
+          (impl
+            (apple
+              (let ((pfd_i i64 (ptr->i64 (alloca 8))))
+                (store i32 (i64->ptr pfd_i) 0 (trunc i32 arg0))
+                (store i16 (i64->ptr pfd_i) 4 (trunc i16 arg1))
+                (store i16 (i64->ptr pfd_i) 6 (trunc i16 0))
+                (let ((rc i64 (call "rt_pal_poll" pfd_i 1 arg2)))
+                  (if (> rc 0)
+                    (progn
+                      (store i64 (i64->ptr job) 56 (and (zext i64 (load i16 (i64->ptr pfd_i) 6)) 65535))
+                      (store i64 (i64->ptr job) 88 0))
+                    (progn
+                      (store i64 (i64->ptr job) 56 rc)
+                      (store i64 (i64->ptr job) 88 (if (< rc 0) rc 0))))
+                  (ret))))
+            (portable
+              (let ((epfd i64 (call "rt_acr_sys_epoll_create1" 524288)))
+                (if (< epfd 0)
                   (progn
+                    (store i64 (i64->ptr job) 56 epfd)
+                    (store i64 (i64->ptr job) 88 epfd)
+                    (ret)))
+                (let ((evfd i64 (call "rt_acr_sys_eventfd2" 0 526336))
+                      (ev_i i64 (ptr->i64 (alloca 16)))
+                      (out_ev_i i64 (ptr->i64 (alloca 16))))
+                  (if (>= evfd 0)
+                    (progn
+                      (store i32 (i64->ptr ev_i) 0 (trunc i32 1))
+                      (store i64 (i64->ptr ev_i) 4 evfd)
+                      (call "rt_acr_sys_epoll_ctl" epfd 1 evfd ev_i)))
+                  (store i32 (i64->ptr ev_i) 0 (trunc i32 arg1))
+                  (store i64 (i64->ptr ev_i) 4 arg0)
+                  (let ((ctl_rc i64 (call "rt_acr_sys_epoll_ctl" epfd 1 arg0 ev_i)))
+                    (if (< ctl_rc 0)
+                      (progn
+                        (if (>= evfd 0) (sys-void close evfd))
+                        (sys-void close epfd)
+                        (store i64 (i64->ptr job) 56 ctl_rc)
+                        (store i64 (i64->ptr job) 88 ctl_rc)
+                        (ret))))
+                  (let ((rc i64 0))
+                    (while (== 1 1)
+                      (set! rc (call "rt_acr_sys_epoll_wait" epfd out_ev_i 1 arg2))
+                      (if (!= rc -4) (break)))
                     (if (>= evfd 0) (sys-void close evfd))
                     (sys-void close epfd)
-                    (store i64 (i64->ptr job) 56 ctl_rc)
-                    (store i64 (i64->ptr job) 88 ctl_rc)
-                    (ret))))
-              (let ((rc i64 0))
-                (while (== 1 1)
-                  (set! rc (call "rt_acr_sys_epoll_wait" epfd out_ev_i 1 arg2))
-                  (if (!= rc -4) (break)))
-                (if (>= evfd 0) (sys-void close evfd))
-                (sys-void close epfd)
-                (if (> rc 0)
-                  (progn
-                    (store i64 (i64->ptr job) 56 (zext i64 (load i32 (i64->ptr out_ev_i) 0)))
-                    (store i64 (i64->ptr job) 88 0))
-                  (progn
-                    (store i64 (i64->ptr job) 56 rc)
-                    (store i64 (i64->ptr job) 88 (if (< rc 0) rc 0))))
-                (ret)))))
+                    (if (> rc 0)
+                      (progn
+                        (store i64 (i64->ptr job) 56 (zext i64 (load i32 (i64->ptr out_ev_i) 0)))
+                        (store i64 (i64->ptr job) 88 0))
+                      (progn
+                        (store i64 (i64->ptr job) 56 rc)
+                        (store i64 (i64->ptr job) 88 (if (< rc 0) rc 0))))
+                    (ret)))))))
         ;; OP 10: sys-lstat
         (if (== op 10)
           (let* ((st_i i64 (ptr->i64 (alloca 48)))
@@ -1549,25 +1568,36 @@
             (call-void "rt_acr_dio_exec_proc_wait" job)
             (ret)))))
 
-    ;; Map one 512 KiB guarded stack plus thread TC and clone a dirty worker thread with id wid.
+    ;; Map one 512 KiB guarded stack plus thread TC and clone a dirty worker thread with id wid (Apple: pthread via
+    ;; rt_pal_thread_spawn_tc).
     ;; Returns 0 on success or -1 (with every partial mapping released) on failure.
     (routine "rt_acr_dio_spawn_worker" ((wid i64)) -> (i64)
       (attrs noguard)
-      (let ((stk i64 (sys mmap 0 524288 3 34 -1 0)))
-        (if (or (<= stk 0) (u> stk -4096)) (ret -1))
-        (if (< (sys mprotect stk 4096 0) 0)
-          (progn (sys-void munmap stk 524288) (ret -1)))
-        (let ((tc i64 (call "rt_w2p_alloc_thread_tc" 0 3 0 (+ stk 65536) 0 0 0)))
-          (if (== tc 0)
-            (progn (sys-void munmap stk 524288) (ret -1)))
-          (let ((tid i64 (call "rt_clone_thread"
-                           (sym-addr "rt_acr_dio_worker_entry") wid (+ stk 524272) tc)))
-            (if (< tid 0)
-              (progn
-                (sys-void munmap tc 131072)
-                (sys-void munmap stk 524288)
-                (ret -1)))
-            (ret 0)))))
+      (impl
+        (apple
+          ;; Apple: libSystem pthread owns the 8 MiB stack (rt_pal_thread_spawn_tc); tc gets no guard base.
+          (let ((tc i64 (call "rt_w2p_alloc_thread_tc" 0 3 0 0 0 0 0))
+                (tid_out i64 (ptr->i64 (alloca 8))))
+            (if (== tc 0) (ret -1))
+            (if (< (call "rt_pal_thread_spawn_tc" (sym-addr "rt_acr_dio_worker_entry") wid tc tid_out) 0)
+              (progn (sys-void munmap tc 131072) (ret -1)))
+            (ret 0)))
+        (portable
+          (let ((stk i64 (sys mmap 0 524288 3 34 -1 0)))
+            (if (or (<= stk 0) (u> stk -4096)) (ret -1))
+            (if (< (sys mprotect stk 4096 0) 0)
+              (progn (sys-void munmap stk 524288) (ret -1)))
+            (let ((tc i64 (call "rt_w2p_alloc_thread_tc" 0 3 0 (+ stk 65536) 0 0 0)))
+              (if (== tc 0)
+                (progn (sys-void munmap stk 524288) (ret -1)))
+              (let ((tid i64 (call "rt_clone_thread"
+                               (sym-addr "rt_acr_dio_worker_entry") wid (+ stk 524272) tc)))
+                (if (< tid 0)
+                  (progn
+                    (sys-void munmap tc 131072)
+                    (sys-void munmap stk 524288)
+                    (ret -1)))
+                (ret 0)))))))
 
     ;; Grow the dirty pool by one worker when queued work exceeds idle workers and workers blocked on an idle
     ;; pipe or stdin (acr_dio_slow) occupy capacity beyond the configured base (hard cap 64), so a job that
