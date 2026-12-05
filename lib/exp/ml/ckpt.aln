@@ -1120,8 +1120,8 @@
              (mm (if (map-has opt-state "m") (map-get opt-state "m") (map)))
              (vm (if (map-has opt-state "v") (map-get opt-state "v") (map))))
          (cond
-           ((not (exact-int-p st))
-            (err "ckpt-save-resumable: opt-state map step must be an integer"))
+           ((not (fixnum-int-p st))
+            (err "ckpt-save-resumable: opt-state map step must be a 61-bit integer"))
            ((or (not (mapp mm)) (not (mapp vm)))
             (err "ckpt-save-resumable: opt-state map m and v must be maps"))
            (t (ok (list st mm vm))))))
@@ -1129,13 +1129,13 @@
        (let ((st (opt/adamstate-step opt-state))
              (mm (opt/adamstate-m opt-state))
              (vm (opt/adamstate-v opt-state)))
-         (if (or (not (exact-int-p st)) (not (mapp mm)) (not (mapp vm)))
+         (if (or (not (fixnum-int-p st)) (not (mapp mm)) (not (mapp vm)))
            (err "ckpt-save-resumable: malformed AdamState")
            (ok (list st mm vm)))))
       ((opt/sgdstate-p opt-state)
        (let ((st (opt/sgdstate-step opt-state))
              (bm (opt/sgdstate-bufs opt-state)))
-         (if (or (not (exact-int-p st)) (not (mapp bm)))
+         (if (or (not (fixnum-int-p st)) (not (mapp bm)))
            (err "ckpt-save-resumable: malformed SgdState")
            (ok (list st bm (map))))))
       (t (err "ckpt-save-resumable: unsupported opt-state (expected AdamState, SgdState, map, or nil)"))))
@@ -1156,12 +1156,41 @@
            (s/starts-with gen-name "ckpt-")
            (all-ascii-digits-p gen-name 5 n))))
 
-  ;; Saves a resumable checkpoint generation under dir/ckpt-<step> via temp dir + atomic rename and latest.manifest.
-  (def ckpt-save-resumable ((dir str) (step i64) (params any) (opt-state any) (rng-key any) (data-offset i64)) -> (pair sym any) (!fs !try)
+  ;; Renders the schema-1 meta.json body with its keys in sorted order.
+  (def- resumable-meta-json ((step i64) (opt-step i64) (rk0 i64) (rk1 i64) (data-offset i64)) -> str
+    (cat "{\"data_offset\":" (str data-offset)
+         ",\"opt_step\":" (str opt-step)
+         ",\"rng_k0\":" (str rk0)
+         ",\"rng_k1\":" (str rk1)
+         ",\"schema_version\":1,\"step\":" (str step) "}"))
+
+  ;; Writes encoded weights, optimizer state, and meta.json into an unpublished temp generation directory.
+  (def- write-resumable-files ((tmp-dir str) (wbytes str) (obytes str) (meta-json str)) -> (pair sym any) (!fs !try)
+    (let ((wpath (sh/path-join tmp-dir "weights.safetensors"))
+          (opath (sh/path-join tmp-dir "optim.safetensors"))
+          (meta-path (sh/path-join tmp-dir "meta.json")))
+      (cond
+        ((not (sh/write-atomic wpath wbytes nil))
+         (err (cat "ckpt-save-resumable: failed to write " wpath)))
+        ((not (sh/write-atomic opath obytes nil))
+         (err (cat "ckpt-save-resumable: failed to write " opath)))
+        ((not (sh/write-atomic meta-path meta-json nil))
+         (err (cat "ckpt-save-resumable: failed to write " meta-path)))
+        (t (ok tmp-dir)))))
+
+  ;; Removes an unpublished temp generation directory so a failed save leaves no .tmp-ckpt-* entry, then returns res.
+  (def- discard-tmp-generation ((tmp-dir str) (res (pair sym any))) -> (pair sym any) (!fs-ro !exec)
+    (progn
+      (sh/rm-rf tmp-dir)
+      res))
+
+  ;; Saves dir/ckpt-<step> via temp dir + atomic rename and latest.manifest, rejecting rng-key halves and optimizer
+  ;; steps outside the 61-bit range load accepts, and removing the temp dir when a write or the publish rename fails.
+  (def ckpt-save-resumable ((dir str) (step i64) (params any) (opt-state any) (rng-key any) (data-offset i64)) -> (pair sym any) (!fs !exec !try)
     (cond
       ((fx< step 0) (err "ckpt-save-resumable: step must be non-negative"))
-      ((or (not (pairp rng-key)) (not (exact-int-p (car rng-key))) (not (exact-int-p (cdr rng-key))))
-       (err "ckpt-save-resumable: rng-key must be a pair of integers"))
+      ((or (not (pairp rng-key)) (not (fixnum-int-p (car rng-key))) (not (fixnum-int-p (cdr rng-key))))
+       (err "ckpt-save-resumable: rng-key must be a pair of 61-bit integers"))
       (t
        (let ((os-res (unpack-opt-state opt-state)))
          (if (not (ok-p os-res))
@@ -1172,58 +1201,52 @@
                   (v-map (car (cdr (cdr os))))
                   (m-keys (map-keys m-map))
                   (v-keys (map-keys v-map)))
-             (if (or (not (json-key-list-p m-keys)) (not (json-key-list-p v-keys)))
-               (err "ckpt-save-resumable: optimizer state keys must be UTF-8 strings")
-               (let ((wenc (safetensors-encode params (map))))
-                 (if (not (ok-p wenc))
-                   wenc
-                   (let* ((opt-tensors (prefix-map-loop v-keys
-                                                        v-map
-                                                        "v."
-                                                        (prefix-map-loop m-keys m-map "m." (map))))
-                          (oenc (safetensors-encode opt-tensors (map))))
-                     (if (not (ok-p oenc))
-                       oenc
-                       (let* ((gen-name (cat "ckpt-" (str step)))
-                              (gen-dir (sh/path-join dir gen-name)))
-                         (cond
-                           ((not (sh/mkdir-p dir))
-                            (err (cat "ckpt-save-resumable: failed to create directory " dir)))
-                           ((or (sh/exists-p gen-dir) (sh/symlink-p gen-dir))
-                            (err (cat "ckpt-save-resumable: generation directory already exists: " gen-dir)))
-                           (t
-                            (let* ((tmp-name (cat ".tmp-ckpt-" (cat (str step) (cat "-" (sh/rand-hex 8)))))
-                                   (tmp-dir (sh/path-join dir tmp-name))
-                                   (wpath (sh/path-join tmp-dir "weights.safetensors"))
-                                   (opath (sh/path-join tmp-dir "optim.safetensors"))
-                                   (meta-path (sh/path-join tmp-dir "meta.json"))
-                                   (manifest-path (sh/path-join dir "latest.manifest"))
-                                   (rk0 (car rng-key))
-                                   (rk1 (cdr rng-key))
-                                   (meta-json (cat "{\"data_offset\":"
-                                                   (cat (str data-offset)
-                                                        (cat ",\"opt_step\":"
-                                                             (cat (str opt-step)
-                                                                  (cat ",\"rng_k0\":"
-                                                                       (cat (str rk0)
-                                                                            (cat ",\"rng_k1\":"
-                                                                                 (cat (str rk1)
-                                                                                      (cat ",\"schema_version\":1,\"step\":"
-                                                                                           (cat (str step) "}"))))))))))))
-                              (cond
-                                ((or (sh/exists-p tmp-dir) (sh/symlink-p tmp-dir) (not (sh/mkdir-p tmp-dir)))
-                                 (err (cat "ckpt-save-resumable: failed to create temp directory " tmp-dir)))
-                                ((not (sh/write-atomic wpath (cdr wenc) nil))
-                                 (err (cat "ckpt-save-resumable: failed to write " wpath)))
-                                ((not (sh/write-atomic opath (cdr oenc) nil))
-                                 (err (cat "ckpt-save-resumable: failed to write " opath)))
-                                ((not (sh/write-atomic meta-path meta-json nil))
-                                 (err (cat "ckpt-save-resumable: failed to write " meta-path)))
-                                ((not (sys-rename tmp-dir gen-dir))
-                                 (err (cat "ckpt-save-resumable: failed to publish generation directory " gen-dir)))
-                                ((not (sh/write-atomic manifest-path gen-name nil))
-                                 (err (cat "ckpt-save-resumable: failed to publish " manifest-path)))
-                                (t (ok gen-dir))))))))))))))))))
+             (cond
+               ((fx< opt-step 0)
+                (err "ckpt-save-resumable: opt-state step must be non-negative"))
+               ((or (not (json-key-list-p m-keys)) (not (json-key-list-p v-keys)))
+                (err "ckpt-save-resumable: optimizer state keys must be UTF-8 strings"))
+               (t
+                (let ((wenc (safetensors-encode params (map))))
+                  (if (not (ok-p wenc))
+                    wenc
+                    (let* ((opt-tensors (prefix-map-loop v-keys
+                                                         v-map
+                                                         "v."
+                                                         (prefix-map-loop m-keys m-map "m." (map))))
+                           (oenc (safetensors-encode opt-tensors (map))))
+                      (if (not (ok-p oenc))
+                        oenc
+                        (let* ((gen-name (cat "ckpt-" (str step)))
+                               (gen-dir (sh/path-join dir gen-name)))
+                          (cond
+                            ((not (sh/mkdir-p dir))
+                             (err (cat "ckpt-save-resumable: failed to create directory " dir)))
+                            ((or (sh/exists-p gen-dir) (sh/symlink-p gen-dir))
+                             (err (cat "ckpt-save-resumable: generation directory already exists: " gen-dir)))
+                            (t
+                             (let* ((tmp-name (cat ".tmp-ckpt-" (cat (str step) (cat "-" (sh/rand-hex 8)))))
+                                    (tmp-dir (sh/path-join dir tmp-name))
+                                    (manifest-path (sh/path-join dir "latest.manifest"))
+                                    (meta-json (resumable-meta-json step opt-step (car rng-key) (cdr rng-key) data-offset)))
+                               (if (or (sh/exists-p tmp-dir) (sh/symlink-p tmp-dir) (not (sh/mkdir-p tmp-dir)))
+                                 (err (cat "ckpt-save-resumable: failed to create temp directory " tmp-dir))
+                                 (let ((wr (xa-try (lambda () -> (pair sym any)
+                                                     (write-resumable-files tmp-dir (cdr wenc) (cdr oenc) meta-json)))))
+                                   (cond
+                                     ((not (eq (at wr 0) 'ok))
+                                      (discard-tmp-generation
+                                        tmp-dir
+                                        (err (cat "ckpt-save-resumable: failed to write checkpoint: " (str (at wr 1))))))
+                                     ((not (ok-p (at wr 1)))
+                                      (discard-tmp-generation tmp-dir (at wr 1)))
+                                     ((not (sys-rename tmp-dir gen-dir))
+                                      (discard-tmp-generation
+                                        tmp-dir
+                                        (err (cat "ckpt-save-resumable: failed to publish generation directory " gen-dir))))
+                                     ((not (sh/write-atomic manifest-path gen-name nil))
+                                      (err (cat "ckpt-save-resumable: failed to publish " manifest-path)))
+                                     (t (ok gen-dir)))))))))))))))))))))
 
   ;; Splits optim.safetensors keys prefixed with "m." and "v." into (m-map . v-map).
   (def- split-opt-tensors-loop ((keys (list str))
