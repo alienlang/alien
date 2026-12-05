@@ -87,6 +87,11 @@
          (bh-out (ok (rt/rt-download-bytes sess (ok (prep/hash-bytes! sess alg seed off bh)))))
          (bh-bucket (ok (rt/rt-download-i64 sess (ok (prep/hash-bucket! sess alg seed 997 off bh))))))
     (check-id-rows alg seed ids hashes odd mask 0)
+    ;; A bucket count above uint32 range must not truncate to a dword mask.
+    (if (eq alg 'murmur32)
+      (let ((wide (ok (prep/hash-bucket! sess alg seed 4294967311 h nil))))
+        (same "wide murmur32 bucket is raw hash" hashes (ok (rt/rt-download-bytes sess wide))))
+      t)
     (check-byte-rows alg seed bytes bh-out bh-bucket 0)
     (rejected "ERR_INVALID_ARG" (prep/hash-ids! sess alg seed bh))
     (rejected "ERR_INVALID_ARG" (prep/hash-bucket! sess alg seed 0 h nil))

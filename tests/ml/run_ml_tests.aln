@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/ml/run_ml_tests.aln -- Standalone opt-in test runner for lib/exp/ml/ suites
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/ml/run_ml_tests.aln [all|m0|m1a|m1b|m2a|m2b|m3a|m3b|m4|m5|m6|m7|m8|m8_llama|m9|cli|verify [--cert <path>]|cuda] (default: all)
-;;;   m0..m9  Milestone suites (pure --caps none probes + tests across -O1, -O2, GC64K)
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/ml/run_ml_tests.aln [all|m0|m1a|m1b|m2a|m2b|m3a|m3b|m4|m5|m6|m7|m8|m8_llama|m9|m10|m11|cli|verify [--cert <path>]|cuda] (default: all)
+;;;   m0..m11  Milestone suites (pure --caps none probes + tests across -O1, -O2, GC64K)
 ;;;   verify  Turnkey Full-Stack Verification Certificate (native + Lean 4 0-sorry + M8/M9 suites -> JSON cert)
 ;;;   cuda    One-command live physical NVIDIA GPU silicon certification (m6_cuda_cert_test --require-gpu)
 
@@ -1278,18 +1278,30 @@
                    t11))
             (t13 (if (or all-p (equal section "m9"))
                    (run-m9 repo-dir alien tmp-dir t12)
-                   t12)))
+                   t12))
+            (t14 (if (or all-p (equal section "m10"))
+                   (run-modes repo-dir alien "m10_tbe_quant_dist_test" "tests/ml/m10_tbe_quant_dist_test.aln"
+                     nil "M10_ALL_TESTS_PASSED" (ml-modes) t13)
+                   t13))
+            (t15 (if (or all-p (equal section "m11"))
+                   (run-modes repo-dir alien "m11_tbe_v2_test" "tests/ml/m11_tbe_v2_test.aln"
+                     nil "M11_TBE_V2_ALL_PASSED" (ml-modes) t14)
+                   t14))
+            (t16 (if (or all-p (equal section "m11"))
+                   (run-modes repo-dir alien "m11_featprep_test" "tests/ml/m11_featprep_test.aln"
+                     nil "M11_FEATPREP_ALL_PASSED" (ml-modes) t15)
+                   t15)))
        (if (or all-p (equal section "cli"))
-         (run-cli repo-dir alien tmp-dir t13)
-         t13)))))
+         (run-cli repo-dir alien tmp-dir t16)
+         t16)))))
 
 ;; Print CLI usage string to stdout or stderr.
 (def usage-str () -> str
-  "usage: tests/ml/run_ml_tests.aln [all|m0|m1a|m1b|m2a|m2b|m3a|m3b|m4|m5|m6|m7|m8|m8_llama|m9|cli|verify [--cert <path>]|cuda]")
+  "usage: tests/ml/run_ml_tests.aln [all|m0|m1a|m1b|m2a|m2b|m3a|m3b|m4|m5|m6|m7|m8|m8_llama|m9|m10|m11|cli|verify [--cert <path>]|cuda]")
 
 ;; Parse CLI arguments into (vec kind section cert-path), where kind is 'help, 'run, or 'err.
 (def parse-cli-args (args)
-  (let ((valid-sections (list "all" "m0" "m1a" "m1b" "m2a" "m2b" "m3a" "m3b" "m4" "m5" "m6" "m7" "m8" "m8_llama" "m9" "cli" "cuda")))
+  (let ((valid-sections (list "all" "m0" "m1a" "m1b" "m2a" "m2b" "m3a" "m3b" "m4" "m5" "m6" "m7" "m8" "m8_llama" "m9" "m10" "m11" "cli" "cuda")))
     (cond
       ((null args) (vec 'run "all" ""))
       ((or (equal (car args) "-h") (equal (car args) "--help")) (vec 'help "" ""))
@@ -1317,7 +1329,7 @@
       ((eq kind 'help)
        (progn
          (print (usage-str))
-         (print "  m0..m9    Milestone suites (pure --caps none probes + tests across -O1, -O2, GC64K)")
+         (print "  m0..m11   Milestone suites (pure --caps none probes + tests across -O1, -O2, GC64K)")
          (print "  m8_llama  Llama-3/Qwen architecture & LoRA suite (--run xa-cli-main across -O1, -O2, GC64K)")
          (print "  verify    Turnkey Full-Stack Verification Certificate [--cert <path>] (7 formal modules, M8+M9 suites)")
          (print "  cuda      Live physical NVIDIA GPU silicon certification (--require-gpu)")
