@@ -568,8 +568,8 @@ pub fn xa_obj_coff_emit(bundle: Val) -> Val {
         let __th_2 = xa_obj_coff_push_fhdr(6, sym_ptr, nsyms, __th_1);
         let __th_3 = xa_obj_coff_push_shdr(".text", text_sz, text_ptr, trel_ptr, nt_rels, 1615855648, __th_2);
         let __th_4 = xa_obj_coff_push_shdr(".rdata", 0, 0, 0, 0, 1077936192, __th_3);
-        let __th_5 = xa_obj_coff_push_shdr(".data", data_sz, data_ptr, drel_ptr, nd_rels, 3225419840, __th_4);
-        let __th_6 = xa_obj_coff_push_shdr(".bss", bss_sz, 0, 0, 0, 3225419904, __th_5);
+        let __th_5 = xa_obj_coff_push_shdr(".data", data_sz, data_ptr, drel_ptr, nd_rels, 3226468416, __th_4);
+        let __th_6 = xa_obj_coff_push_shdr(".bss", bss_sz, 0, 0, 0, 3226468480, __th_5);
         let __th_7 = xa_obj_coff_push_shdr(".xdata", xdata_sz, xdata_ptr, 0, 0, 1076887616, __th_6);
         let __th_8 = xa_obj_coff_push_shdr(".pdata", pdata_sz, pdata_ptr, prel_ptr, np_rels, 1076887616, __th_7);
         let __th_9 = xa_obj_coff_push_payload_patched(text_payload, tpatch_m, __th_8);

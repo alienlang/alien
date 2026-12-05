@@ -618,8 +618,8 @@ function xaObjCoffEmit(bundle) {
     const __th_2 = xaObjCoffPushFhdr(6n, symPtr, nsyms, __th_1);
     const __th_3 = xaObjCoffPushShdr(".text", textSz, textPtr, trelPtr, ntRels, 1615855648n, __th_2);
     const __th_4 = xaObjCoffPushShdr(".rdata", 0n, 0n, 0n, 0n, 1077936192n, __th_3);
-    const __th_5 = xaObjCoffPushShdr(".data", dataSz, dataPtr, drelPtr, ndRels, 3225419840n, __th_4);
-    const __th_6 = xaObjCoffPushShdr(".bss", bssSz, 0n, 0n, 0n, 3225419904n, __th_5);
+    const __th_5 = xaObjCoffPushShdr(".data", dataSz, dataPtr, drelPtr, ndRels, 3226468416n, __th_4);
+    const __th_6 = xaObjCoffPushShdr(".bss", bssSz, 0n, 0n, 0n, 3226468480n, __th_5);
     const __th_7 = xaObjCoffPushShdr(".xdata", xdataSz, xdataPtr, 0n, 0n, 1076887616n, __th_6);
     const __th_8 = xaObjCoffPushShdr(".pdata", pdataSz, pdataPtr, prelPtr, npRels, 1076887616n, __th_7);
     const __th_9 = xaObjCoffPushPayloadPatched(textPayload, tpatchM, __th_8);

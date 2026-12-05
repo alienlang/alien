@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 794 fns, 0 structs | 3 effectful]
+// [Alien pure view (js) | 795 fns, 0 structs | 3 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -30139,35 +30139,36 @@ function xaBeX64EmitExportCTrampWin64(cSym, alienFn, params, retTy) {
   ]);
   const a1 = (() => {
     const __th_1 = a0;
-    const __th_2 = cons([3n, 4n, 192n, 1n], __th_1);
-    const __th_3 = cons([3n, 4n, 200n, 2n], __th_2);
-    const __th_4 = cons([3n, 4n, 208n, 8n], __th_3);
-    const __th_5 = cons([3n, 4n, 216n, 9n], __th_4);
-    const __th_6 = cons([96n, 4n, 224n, 0n], __th_5);
-    const __th_7 = cons([96n, 4n, 232n, 1n], __th_6);
-    const __th_8 = cons([96n, 4n, 240n, 2n], __th_7);
-    const __th_9 = cons([96n, 4n, 248n, 3n], __th_8);
-    const __th_10 = cons([9n, "GetLastError"], __th_9);
-    const __th_11 = cons([3n, 4n, 256n, 0n], __th_10);
-    const __th_12 = cons([9n, "rt_lib_enter"], __th_11);
-    const __th_13 = cons([1n, 15n, 0n], __th_12);
-    const __th_14 = cons([2n, 1n, 4n, 256n], __th_13);
-    const __th_15 = cons([9n, "SetLastError"], __th_14);
-    const __th_16 = cons([10n, 15n, 0n], __th_15);
-    const __th_17 = cons([5n, "e", lFail], __th_16);
-    const __th_18 = cons([70n, 12n, 70016n], __th_17);
-    const __th_19 = cons([70n, 13n, 70024n], __th_18);
-    const __th_20 = cons([70n, 11n, 70040n], __th_19);
-    const __th_21 = cons([11n, 11n, 1n], __th_20);
-    const __th_22 = cons([71n, 70040n, 11n], __th_21);
-    const __th_23 = cons([4n, 3n, 7n], __th_22);
-    const __th_24 = cons([4n, 14n, 7n], __th_23);
-    const __th_25 = cons([1n, 10n, 4n], __th_24);
-    const __th_26 = cons([20n, 0n], __th_25);
-    const __th_27 = cons([1n, 5n, 4n], __th_26);
-    const __th_28 = cons([20n, mSlots], __th_27);
-    const __th_29 = cons([12n, 4n, frameSz], __th_28);
-    return cons([3n, 5n, outerOff, 10n], __th_29);
+    const __th_2 = cons([1n, 5n, 4n], __th_1);
+    const __th_3 = cons([3n, 4n, 192n, 1n], __th_2);
+    const __th_4 = cons([3n, 4n, 200n, 2n], __th_3);
+    const __th_5 = cons([3n, 4n, 208n, 8n], __th_4);
+    const __th_6 = cons([3n, 4n, 216n, 9n], __th_5);
+    const __th_7 = cons([96n, 4n, 224n, 0n], __th_6);
+    const __th_8 = cons([96n, 4n, 232n, 1n], __th_7);
+    const __th_9 = cons([96n, 4n, 240n, 2n], __th_8);
+    const __th_10 = cons([96n, 4n, 248n, 3n], __th_9);
+    const __th_11 = cons([9n, "GetLastError"], __th_10);
+    const __th_12 = cons([3n, 4n, 256n, 0n], __th_11);
+    const __th_13 = cons([9n, "rt_lib_enter"], __th_12);
+    const __th_14 = cons([1n, 15n, 0n], __th_13);
+    const __th_15 = cons([2n, 1n, 4n, 256n], __th_14);
+    const __th_16 = cons([9n, "SetLastError"], __th_15);
+    const __th_17 = cons([10n, 15n, 0n], __th_16);
+    const __th_18 = cons([5n, "e", lFail], __th_17);
+    const __th_19 = cons([70n, 12n, 70016n], __th_18);
+    const __th_20 = cons([70n, 13n, 70024n], __th_19);
+    const __th_21 = cons([70n, 11n, 70040n], __th_20);
+    const __th_22 = cons([11n, 11n, 1n], __th_21);
+    const __th_23 = cons([71n, 70040n, 11n], __th_22);
+    const __th_24 = cons([4n, 3n, 7n], __th_23);
+    const __th_25 = cons([4n, 14n, 7n], __th_24);
+    const __th_26 = cons([1n, 10n, 4n], __th_25);
+    const __th_27 = cons([4n, 11n, 0n], __th_26);
+    const __th_28 = cons([3n, 4n, 0n, 11n], __th_27);
+    const __th_29 = cons([20n, mSlots], __th_28);
+    const __th_30 = cons([12n, 4n, al_wrap((frameSz + 8n))], __th_29);
+    return cons([3n, 5n, outerOff, 10n], __th_30);
   })();
   const a2 = xaBeX64TrampNilSlots(0n, mSlots, a1);
   const a3 = xaBeX64TrampSaveTc(tcOffs, 0n, baseOff, a2);
@@ -30535,10 +30536,13 @@ function xaBeX64EmitExportCTrampLblTd(exportDecl, libPfx, flbl, td) {
   }
 }
 
-/** Emit a Win64 C-ABI 0-arg lifecycle wrapper saving all Win64 nonvol GPRs + xmm6..15 around call target. */
+/**
+ * Emit a Win64 C-ABI 0-arg lifecycle wrapper saving all Win64 nonvol GPRs + xmm6..15 around call target and
+ * preserving the caller's GetLastError value across the runtime call (design 5.2: every C-callable entrypoint).
+ */
 function xaBeX64Win64LifeWrap0(cSym, rtSym) {
   const a0 = xaBeX64Win64SaveXmms(6n, [
-    [12n, 4n, 200n],
+    [12n, 4n, 216n],
     [18n, 15n],
     [18n, 14n],
     [18n, 13n],
@@ -30549,11 +30553,20 @@ function xaBeX64Win64LifeWrap0(cSym, rtSym) {
     [18n, 3n],
     [0n, cSym]
   ]);
-  const a1 = cons([9n, rtSym], a0);
+  const a1 = (() => {
+    const __th_1 = a0;
+    const __th_2 = cons([9n, "GetLastError"], __th_1);
+    const __th_3 = cons([3n, 4n, 192n, 0n], __th_2);
+    const __th_4 = cons([9n, rtSym], __th_3);
+    const __th_5 = cons([3n, 4n, 200n, 0n], __th_4);
+    const __th_6 = cons([2n, 1n, 4n, 192n], __th_5);
+    const __th_7 = cons([9n, "SetLastError"], __th_6);
+    return cons([2n, 0n, 4n, 200n], __th_7);
+  })();
   const a2 = xaBeX64Win64RestoreXmms(6n, a1);
   const a3 = (() => {
     const __th_1 = a2;
-    const __th_2 = cons([11n, 4n, 200n], __th_1);
+    const __th_2 = cons([11n, 4n, 216n], __th_1);
     const __th_3 = cons([19n, 15n], __th_2);
     const __th_4 = cons([19n, 14n], __th_3);
     const __th_5 = cons([19n, 13n], __th_4);
@@ -30580,16 +30593,17 @@ function xaBeX64EmitTcR15LibHelpers() {
     [18n, 14n],
     [18n, 15n],
     [12n, 4n, 8n],
+    [1n, 5n, 4n],
     [1n, 15n, 7n],
     [70n, 12n, 70016n],
     [70n, 13n, 70024n],
     [4n, 3n, 7n],
     [4n, 14n, 7n],
     [1n, 10n, 4n],
+    [4n, 11n, 0n],
+    [3n, 4n, 0n, 11n],
     [20n, 0n],
-    [1n, 5n, 4n],
-    [20n, 0n],
-    [12n, 4n, 16n],
+    [12n, 4n, 24n],
     [3n, 5n, -16n, 10n],
     [71n, 344n, 5n],
     [71n, 352n, 4n],
@@ -30691,6 +30705,7 @@ function xaBeX64EmitX64CMainTd(entryFnLbl, td) {
     const a0 = xaAppendFast(
       reverse(pro),
       [
+        [1n, 5n, 4n],
         [3n, 4n, 192n, 1n],
         [3n, 4n, 200n, 2n],
         [4n, 7n, 131072n],
@@ -30699,8 +30714,7 @@ function xaBeX64EmitX64CMainTd(entryFnLbl, td) {
         [5n, "le", ".Lx64_cmain_fail"],
         [1n, 15n, 0n],
         [3n, 15n, 0n, 15n],
-        [1n, 0n, 4n],
-        [12n, 0n, 6291456n],
+        [9n, "rt_pal_stack_limit_raw"],
         [71n, 504n, 0n],
         [2n, 7n, 4n, 192n],
         [2n, 6n, 4n, 200n],
@@ -30709,8 +30723,9 @@ function xaBeX64EmitX64CMainTd(entryFnLbl, td) {
         [70n, 13n, 70024n],
         [4n, 3n, 7n],
         [4n, 14n, 7n],
+        [4n, 11n, 0n],
+        [3n, 4n, 0n, 11n],
         [20n, 0n],
-        [1n, 5n, 4n],
         [20n, 0n],
         [9n, "xa_init_program"]
       ]
@@ -30861,6 +30876,16 @@ function xaBeX64ResolveCbLbl(fnName, fnLblMap) {
   }
 }
 
+/** Normalize frozen ffi-callback params shaped (name ty) or (name . ty) into (name . ty) pairs for every marshaller. */
+function xaBeX64CbNormParams(params, acc) {
+  if ((params === null)) {
+    return reverse(acc);
+  } else {
+    const p = head(params);
+    return xaBeX64CbNormParams(tail(params), cons((pairp(p) ? cons(head(p), stringToSymbol(xaBeX64ParamFty(p))) : p), acc));
+  }
+}
+
 /** Emit x86-64 static C-ABI callback trampolines for ffi-callback descriptors ((cb-label alien-fn params ret-ty) ...). */
 function xaBeX64EmitCallbackTrampsLoop(cbs, tgtDesc, fnLblMap, acc) {
   if ((cbs === null)) {
@@ -30869,7 +30894,7 @@ function xaBeX64EmitCallbackTrampsLoop(cbs, tgtDesc, fnLblMap, acc) {
     const cb = head(cbs);
     const cbLbl = String(nth(0n, cb));
     const afn = nth(1n, cb);
-    const params = nth(2n, cb);
+    const params = xaBeX64CbNormParams(nth(2n, cb), null);
     const retTy = String(nth(3n, cb));
     const flbl = xaBeX64ResolveCbLbl(afn, fnLblMap);
     const decl = [sym("export-c"), cbLbl, afn, params, retTy];
