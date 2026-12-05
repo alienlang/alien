@@ -77,6 +77,8 @@ xa_acr_rt_data_ir() ->
         quad_data(0),
         label("acr_use_fsgsbase"),
         quad_data(0),
+        label("acr_tc_pgsz"),
+        quad_data(0),
         label("acr_pool_cap"),
         quad_data(64),
         label("acr_steal_enabled"),
@@ -311,6 +313,7 @@ xa_acr_rt_data_labels() ->
         "acr_main_lock",
         "acr_main_act",
         "acr_use_fsgsbase",
+        "acr_tc_pgsz",
         "acr_pool_cap",
         "acr_steal_enabled",
         "acr_slab_enabled",
@@ -1142,9 +1145,17 @@ xa_acr_rt_core_routines() ->
                         'if',
                         ['!=', s, 0],
                         [
-                            progn,
-                            [store, i64, ['i64->ptr', sp], 0, 0],
-                            ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_slab_warm_count"]], 0, keep]
+                            'let',
+                            [[last, i64, s], [k, i64, 1]],
+                            [
+                                while,
+                                ['and', ['<', k, 32], ['!=', [load, i64, ['i64->ptr', last], 112], 0]],
+                                ['set!', last, [load, i64, ['i64->ptr', last], 112]],
+                                ['set!', k, ['+', k, 1]]
+                            ],
+                            [store, i64, ['i64->ptr', sp], 0, [load, i64, ['i64->ptr', last], 112]],
+                            [store, i64, ['i64->ptr', last], 112, 0],
+                            ['call-void', "rt_acr_slab_warm_add_locked", ['-', 0, k]]
                         ]
                     ],
                     [ret, s]
@@ -1153,8 +1164,28 @@ xa_acr_rt_core_routines() ->
         ],
         [
             routine,
+            "rt_acr_slab_reclaim_yield",
+            [[w, i64], [wseq_s, i64], [dl, i64], [epfd, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            ['if', ['!=', ['load-acq', i64, ['i64->ptr', w], 32], wseq_s], [ret, 1]],
+            [
+                'if',
+                ['>', dl, 0],
+                [
+                    'let',
+                    [[now, i64, [call, "rt_w1s_now_ns"]]],
+                    ['if', ['or', ['<', now, 0], ['>=', now, dl]], [ret, 1]]
+                ]
+            ],
+            ['if', ['>=', epfd, 0], ['if', ['>', [call, "rt_w1s_ppoll_fd", epfd, 1, 0], 0], [ret, 1]]],
+            [ret, 0]
+        ],
+        [
+            routine,
             "rt_acr_slab_reclaim_idle",
-            [[w, i64], [wseq_s, i64]],
+            [[w, i64], [wseq_s, i64], [dl, i64]],
             '->',
             nil,
             [attrs, noguard],
@@ -1171,7 +1202,34 @@ xa_acr_rt_core_routines() ->
                     [lk, i64, ['sym-addr', "acr_slab_lock"]],
                     [gb, i64, ['sym-addr', "acr_slab_batches"]],
                     [fp, i64, ['sym-addr', "acr_slab_free"]],
-                    [sp_buf, i64, ['ptr->i64', [alloca, 256]]]
+                    [sp_buf, i64, ['ptr->i64', [alloca, 256]]],
+                    [shs, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_reactor_wshards"]], 0]],
+                    [wid, i64, [load, i64, ['i64->ptr', w], 72]],
+                    [
+                        sh,
+                        i64,
+                        [
+                            'if',
+                            [
+                                'and',
+                                ['!=', shs, 0],
+                                ['>=', wid, 0],
+                                ['<', wid, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_reactor_nwshards"]], 0]]
+                            ],
+                            ['+', shs, [shl, wid, 7]],
+                            0
+                        ]
+                    ],
+                    [
+                        epfd,
+                        i64,
+                        [
+                            'if',
+                            ['and', ['!=', sh, 0], ['>', ['load-acq', i64, ['i64->ptr', sh], 32], 0]],
+                            [load, i64, ['i64->ptr', sh], 8],
+                            -1
+                        ]
+                    ]
                 ],
                 [
                     'if',
@@ -1184,7 +1242,7 @@ xa_acr_rt_core_routines() ->
                             [
                                 'and',
                                 ['>', [load, i64, ['i64->ptr', mslot], 8], pcap],
-                                ['==', ['load-acq', i64, ['i64->ptr', w], 32], wseq_s]
+                                ['==', [call, "rt_acr_slab_reclaim_yield", w, wseq_s, dl, epfd], 0]
                             ],
                             [
                                 'let*',
@@ -1208,7 +1266,7 @@ xa_acr_rt_core_routines() ->
                     [
                         'and',
                         ['>', ['load-acq', i64, ['i64->ptr', warm], 0], keep],
-                        ['==', ['load-acq', i64, ['i64->ptr', w], 32], wseq_s]
+                        ['==', [call, "rt_acr_slab_reclaim_yield", w, wseq_s, dl, epfd], 0]
                     ],
                     [
                         'let',
@@ -1283,7 +1341,7 @@ xa_acr_rt_core_routines() ->
                         [
                             'and',
                             ['!=', ['load-acq', i64, ['i64->ptr', tgb], 0], 0],
-                            ['==', ['load-acq', i64, ['i64->ptr', w], 32], wseq_s]
+                            ['==', [call, "rt_acr_slab_reclaim_yield", w, wseq_s, dl, epfd], 0]
                         ],
                         [
                             'let',
@@ -1331,7 +1389,7 @@ xa_acr_rt_core_routines() ->
                                     [
                                         'let',
                                         [[nx, i64, [load, i64, ['i64->ptr', ['+', c, 122944]], 0]]],
-                                        [call, "rt_acr_madvise", c, 122880, 4],
+                                        ['call-void', "rt_acr_tc_drop_cold_pages", c],
                                         ['set!', c, nx]
                                     ]
                                 ]
@@ -1446,6 +1504,65 @@ xa_acr_rt_core_routines() ->
         ],
         [
             routine,
+            "rt_acr_madvise_pages",
+            [[lo, i64], [hi, i64], [pg, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                'let',
+                [[a, i64, ['and', ['+', lo, ['-', pg, 1]], ['-', 0, pg]]], [b, i64, ['and', hi, ['-', 0, pg]]]],
+                ['if', ['u<', a, b], [call, "rt_acr_madvise", a, ['-', b, a], 4]],
+                [ret]
+            ]
+        ],
+        [
+            routine,
+            "rt_acr_tc_drop_cold_pages",
+            [[tc, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                'let',
+                [
+                    [pg, i64, 0],
+                    [
+                        room,
+                        i64,
+                        [
+                            'if',
+                            [
+                                'u<',
+                                [load, i64, ['i64->ptr', ['+', tc, 69936]], 0],
+                                [load, i64, ['i64->ptr', ['+', tc, 69944]], 0]
+                            ],
+                            1,
+                            0
+                        ]
+                    ]
+                ],
+                [
+                    impl,
+                    [apple, ['set!', pg, 16384]],
+                    [portable, ['set!', pg, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_tc_pgsz"]], 0]]]
+                ],
+                ['if', ['==', pg, 0], [ret]],
+                [
+                    'if',
+                    ['!=', room, 0],
+                    [
+                        progn,
+                        ['call-void', "rt_acr_madvise_pages", tc, ['+', tc, 69632], pg],
+                        ['call-void', "rt_acr_madvise_pages", ['+', tc, 73728], ['+', tc, 122880], pg]
+                    ],
+                    ['call-void', "rt_acr_madvise_pages", tc, ['+', tc, 122880], pg]
+                ],
+                [ret]
+            ]
+        ],
+        [
+            routine,
             "rt_acr_tc_put",
             [[tc, i64]],
             '->',
@@ -1478,7 +1595,7 @@ xa_acr_rt_core_routines() ->
                 [
                     'if',
                     ['<=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_pool_cap"]], 0], 16],
-                    [call, "rt_acr_madvise", tc, 122880, 4]
+                    ['call-void', "rt_acr_tc_drop_cold_pages", tc]
                 ],
                 [
                     'if',
@@ -5492,7 +5609,7 @@ xa_acr_rt_sched_routines() ->
                                                 [
                                                     'if',
                                                     ['and', ['==', sim, 0], ['==', ['and', seen, 1], 0], ['==', lg, 0]],
-                                                    ['call-void', "rt_acr_slab_reclaim_idle", w, wseq_s]
+                                                    ['call-void', "rt_acr_slab_reclaim_idle", w, wseq_s, min_dl]
                                                 ],
                                                 ['set!', ran, 0],
                                                 [
@@ -6146,6 +6263,61 @@ xa_acr_rt_sched_routines() ->
         ],
         [
             routine,
+            "rt_acr_probe_pagesz",
+            nil,
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                impl,
+                [apple, [ret, 16384]],
+                [
+                    portable,
+                    ['if', ['==', ['arch-id'], 0], [ret, 4096]],
+                    [
+                        'let',
+                        [[afd, i64, [sys, openat, -100, ['val->i64', [data, "acr_d_auxv_path"]], 524288, 0]]],
+                        ['if', ['<', afd, 0], [ret, 65536]],
+                        [
+                            'let',
+                            [[abuf, ptr, [alloca, 1024]], [tot, i64, 0], [pg, i64, 0]],
+                            [
+                                while,
+                                ['<', tot, 1024],
+                                [
+                                    'let',
+                                    [[nr, i64, [sys, read, afd, ['+', ['ptr->i64', abuf], tot], ['-', 1024, tot]]]],
+                                    ['if', ['==', nr, -4], [continue]],
+                                    ['if', ['<=', nr, 0], [break]],
+                                    ['set!', tot, ['+', tot, nr]]
+                                ]
+                            ],
+                            ['sys-void', close, afd],
+                            [
+                                'let',
+                                [[off, i64, 0]],
+                                [
+                                    while,
+                                    ['<=', ['+', off, 16], tot],
+                                    [
+                                        'let',
+                                        [[at, i64, [load, i64, abuf, off]]],
+                                        ['if', ['==', at, 0], [break]],
+                                        ['if', ['==', at, 6], [progn, ['set!', pg, [load, i64, abuf, ['+', off, 8]]], [break]]]
+                                    ],
+                                    ['set!', off, ['+', off, 16]]
+                                ]
+                            ],
+                            ['if', ['==', pg, 0], [ret, 65536]],
+                            ['if', ['or', ['==', pg, 4096], ['==', pg, 16384], ['==', pg, 65536]], [ret, pg]],
+                            [ret, 0]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
             "rt_acr_ensure_sched",
             nil,
             '->',
@@ -6257,9 +6429,11 @@ xa_acr_rt_sched_routines() ->
                             i64,
                             [call, "rt_acr_parse_env_u64", ['val->i64', [data, "acr_d_env_fsgsbase"]], 19, 1, 0, 1]
                         ],
-                        [use_fsgs, i64, ['if', ['!=', fsgs_env, 0], [call, "rt_acr_probe_fsgsbase"], 0]]
+                        [use_fsgs, i64, ['if', ['!=', fsgs_env, 0], [call, "rt_acr_probe_fsgsbase"], 0]],
+                        [tc_pgsz, i64, [call, "rt_acr_probe_pagesz"]]
                     ],
                     ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_use_fsgsbase"]], 0, use_fsgs],
+                    ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_tc_pgsz"]], 0, tc_pgsz],
                     ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_sim_seed"]], 0, sim_seed],
                     [store, i64, ['i64->ptr', ['sym-addr', "acr_sim_rng"]], 0, sim_seed],
                     [store, i64, ['i64->ptr', ['sym-addr', "acr_sim_started"]], 0, 0],
@@ -9303,9 +9477,12 @@ xa_acr_rt_expected_sigs() ->
             ["rt_acr_free_actor_region", ["i64", "i64", "i64", "i64", "i64"], nil],
             ["rt_acr_slab_warm_add_locked", ["i64"], nil],
             ["rt_acr_slab_detach_excess", ["i64", "i64", "i64"], ["i64"]],
-            ["rt_acr_slab_reclaim_idle", ["i64", "i64"], nil],
+            ["rt_acr_slab_reclaim_yield", ["i64", "i64", "i64", "i64"], ["i64"]],
+            ["rt_acr_slab_reclaim_idle", ["i64", "i64", "i64"], nil],
             ["rt_acr_tc_get", nil, ["i64"]],
             ["rt_acr_tc_alloc", nil, ["i64"]],
+            ["rt_acr_madvise_pages", ["i64", "i64", "i64"], nil],
+            ["rt_acr_tc_drop_cold_pages", ["i64"], nil],
             ["rt_acr_tc_put", ["i64"], nil],
             ["rt_acr_tc_fresh", nil, ["i64"]],
             ["rt_acr_fn_needs_tc", ["val"], ["i64"]],
@@ -9374,6 +9551,7 @@ xa_acr_rt_expected_sigs() ->
             ["rt_acr_park_wait_io", ["i64"], nil],
             ["rt_acr_wake_from_io", ["i64"], nil],
             ["rt_acr_probe_fsgsbase", nil, ["i64"]],
+            ["rt_acr_probe_pagesz", nil, ["i64"]],
             ["rt_acr_ensure_sched", nil, nil],
             ["rt_acr_reclaim_heap_keep_rb", ["i64"], nil],
             ["rt_acr_actor_catch", ["val"], nil],

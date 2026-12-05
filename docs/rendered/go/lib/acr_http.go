@@ -2732,6 +2732,8 @@ func tlsStreamProxyFinish(wpid AlPid[TlsStreamCmd], caller AlPid[TlsStreamAns], 
 // For HTTPS requests, only the connection actor may call acr-http-stream-start, passing the unmodified
 // map of the current request (missing or mismatched :tls-owner is refused fail-closed without writing);
 // the returned stream handle may then be written and ended from another actor.
+// RFC 9112 Section 6.1: an HTTP/1.0 request never gets Transfer-Encoding, so its body streams raw and the
+// connection closes to delimit it (:raw), while HTTP/1.1 (and any bare fd) keeps chunked framing.
 // !caps: (!io !actors)
 func acrHttpStreamStart[A any, K any, U any, V any](reqOrFd A, status int64, headers *map[K]U) map[AlSym]V {
 	rq := func() any { if (0 == 1) { return alSym("req") }; return reqOrFd }()
@@ -2743,15 +2745,32 @@ func acrHttpStreamStart[A any, K any, U any, V any](reqOrFd A, status int64, hea
 			return alAnd(isReq, func() any { return alEqual(alGet(rq, alSym(":method")), "HEAD") })
 		},
 	)
+	raw := alAnd(
+		isReq,
+		func() any {
+			return ((!alTruthy(noBody)) && alEqual(alGet(rq, alSym(":version")), "HTTP/1.0"))
+		},
+	)
 	ka := func() any { if (alTruthy(isReq) && alHas(rq, alSym(":keep-alive")) && (!alTruthy(statusInterimP(status)))) { return alGet(rq, alSym(":keep-alive")) }; return nil }()
 	tmo := func() any { if (alTruthy(isReq) && alHas(rq, alSym(":write-timeout-ms"))) { return alGet(rq, alSym(":write-timeout-ms")) }; return 15000 }()
 	hdrs := func() any { if mapp(headers) { return headers }; return map[any]any{} }()
-	kaEff := alAnd(ka, func() any { return (!alTruthy(headersClosesConnP(hdrs))) })
+	kaEff := alAnd(ka, func() any { return ((!alTruthy(raw)) && (!alTruthy(headersClosesConnP(hdrs)))) })
 	statusLine := formatStatusLine(status)
-	ft := formatHeadersTracked(hdrs, mapKeys(hdrs), []any{statusLine}, nil, nil, nil, nil, true, true)
+	hdrsOut := func() any { if alTruthy(raw) { return stripFramingLoop(hdrs, mapKeys(hdrs)) }; return hdrs }()
+	ft := formatHeadersTracked(
+		hdrsOut,
+		mapKeys(hdrsOut),
+		[]any{statusLine},
+		nil,
+		nil,
+		nil,
+		nil,
+		true,
+		true,
+	)
 	h1 := alAt(ft, 0)
 	hasConn := alAt(ft, 2)
-	h2 := func() any { if alTruthy(noBody) { return h1 }; return alCons("transfer-encoding: chunked\r\n", h1) }()
+	h2 := func() any { if (alTruthy(noBody) || alTruthy(raw)) { return h1 }; return alCons("transfer-encoding: chunked\r\n", h1) }()
 	h3 := func() any { if alTruthy(hasConn) { return h2 }; return alCons(func() any { if alTruthy(kaEff) { return "connection: keep-alive\r\n" }; return "connection: close\r\n" }(), h2) }()
 	wire := bytesConcat(reverse(alCons("\r\n", h3)))
 	if (alTruthy(isReq) && alHas(rq, alSym(":tls-conn"))) {
@@ -2849,6 +2868,7 @@ func acrHttpStreamStart[A any, K any, U any, V any](reqOrFd A, status int64, hea
 						alSym(":timeout-ms"): tmo,
 						alSym(":ok"): ok,
 						alSym(":no-body"): noBody,
+						alSym(":raw"): raw,
 						alSym(":tls-writer"): wpid,
 						alSym(":tls-starter"): me,
 					},
@@ -2865,12 +2885,14 @@ func acrHttpStreamStart[A any, K any, U any, V any](reqOrFd A, status int64, hea
 				alSym(":timeout-ms"): tmo,
 				alSym(":ok"): ok,
 				alSym(":no-body"): noBody,
+				alSym(":raw"): raw,
 			},
 		)
 	}
 }
 
-// Writes one HTTP/1.1 chunked transfer-encoding frame to stream handle st (HTTP or HTTPS), returning t on success.
+// Writes one HTTP/1.1 chunked transfer-encoding frame (raw bytes for an HTTP/1.0 :raw stream) to stream
+// handle st (HTTP or HTTPS), returning t on success.
 // !caps: (!io !actors)
 func acrHttpStreamChunk[V any](st0 map[AlSym]V, data string) bool {
 	st := func() any { if (0 == 1) { return alSym("stream") }; return st0 }()
@@ -2882,7 +2904,7 @@ func acrHttpStreamChunk[V any](st0 map[AlSym]V, data string) bool {
 			return true
 		} else {
 			tmo := alGet(st, alSym(":timeout-ms"))
-			frame := alCat(intToHex(n), "\r\n", data, "\r\n")
+			frame := func() any { if alTruthy(alGet(st, alSym(":raw"))) { return data }; return alCat(intToHex(n), "\r\n", data, "\r\n") }()
 			if alHas(st, alSym(":tls-writer")) {
 				var me AlPid[TlsStreamAns] = self()
 				wpid := alGet(st, alSym(":tls-writer"))
@@ -2970,8 +2992,8 @@ func acrHttpStreamChunk[V any](st0 map[AlSym]V, data string) bool {
 	}
 }
 
-// Finish a chunked stream (no terminator on header-only responses) and hand back any TLS state.
-// Returns a streamed completion marker map so handlers can return it directly.
+// Finish a chunked stream (no terminator on header-only or HTTP/1.0 :raw responses, whose close ends the
+// body) and hand back any TLS state. Returns a streamed completion marker map so handlers can return it directly.
 // !caps: (!io !actors)
 func acrHttpStreamEnd[U any, V any](st0 map[AlSym]U) map[AlSym]V {
 	st := func() any { if (0 == 1) { return alSym("stream") }; return st0 }()
@@ -2995,7 +3017,7 @@ func acrHttpStreamEnd[U any, V any](st0 map[AlSym]U) map[AlSym]V {
 			waitMs := func() any { if (tmo > 0) { return tmo }; return 15000 }()
 			send(
 				wpid,
-				TlsStreamFinish{ReplyTo: me, Wire: func() any { if alTruthy(alGet(st, alSym(":no-body"))) { return "" }; return "0\r\n\r\n" }()},
+				TlsStreamFinish{ReplyTo: me, Wire: func() any { if (alTruthy(alGet(st, alSym(":no-body"))) || alTruthy(alGet(st, alSym(":raw")))) { return "" }; return "0\r\n\r\n" }()},
 			)
 			__xar_msg := alRecvTimeout(waitMs) // recv-match
 			if __xar_msg == nil {
@@ -3124,7 +3146,7 @@ func acrHttpStreamEnd[U any, V any](st0 map[AlSym]U) map[AlSym]V {
 			_m := monitor(proxy)
 			send(
 				wpid,
-				TlsStreamFinish{ReplyTo: proxy, Wire: func() any { if alTruthy(alGet(st, alSym(":no-body"))) { return "" }; return "0\r\n\r\n" }()},
+				TlsStreamFinish{ReplyTo: proxy, Wire: func() any { if (alTruthy(alGet(st, alSym(":no-body"))) || alTruthy(alGet(st, alSym(":raw")))) { return "" }; return "0\r\n\r\n" }()},
 			)
 			__xar_msg := alRecv() // recv-match
 			if __xar_v, ok := __xar_msg.(TlsStreamProxyFinish); ok {
@@ -3168,7 +3190,7 @@ func acrHttpStreamEnd[U any, V any](st0 map[AlSym]U) map[AlSym]V {
 		}
 	} else if (!(alTruthy(alGet(st, alSym(":ok"))))) {
 		return hrec(map[any]any{alSym(":streamed"): true, alSym(":keep-alive"): nil, alSym(":ok"): nil})
-	} else if alTruthy(alGet(st, alSym(":no-body"))) {
+	} else if (alTruthy(alGet(st, alSym(":no-body"))) || alTruthy(alGet(st, alSym(":raw")))) {
 		return hrec(
 			map[any]any{
 				alSym(":streamed"): true,
@@ -4794,7 +4816,17 @@ func readHttpResponseLoop[V any](fd int64, buf string, method string, timeoutMs 
 					), alAnd(
 						alOr(hasTe, func() any { return hasCl }),
 						func() any {
-							return alAnd((alLen(alAt(br, 2)) == 0), func() any { return shouldKeepAliveP(version, headers) })
+							return alAnd(
+								(alLen(alAt(br, 2)) == 0),
+								func() any {
+									return alAnd(
+										(!(alTruthy(hasTe) && alEqual(version, "HTTP/1.0"))),
+										func() any {
+											return shouldKeepAliveP(version, headers)
+										},
+									)
+								},
+							)
 						},
 					))
 				}

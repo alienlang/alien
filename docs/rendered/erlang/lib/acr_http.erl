@@ -2309,6 +2309,8 @@ tls_stream_proxy_finish(Wpid, Caller, WaitMs, CancelOnly) ->
 %% For HTTPS requests, only the connection actor may call acr-http-stream-start, passing the unmodified
 %% map of the current request (missing or mismatched :tls-owner is refused fail-closed without writing);
 %% the returned stream handle may then be written and ended from another actor.
+%% RFC 9112 Section 6.1: an HTTP/1.0 request never gets Transfer-Encoding, so its body streams raw and the
+%% connection closes to delimit it (:raw), while HTTP/1.1 (and any bare fd) keeps chunked framing.
 % !caps: (!io !actors)
 % -spec acr_http_stream_start(A, integer(), #{K => U} | nil) -> #{atom() => V}.
 acr_http_stream_start(ReqOrFd, Status, Headers) ->
@@ -2326,6 +2328,11 @@ acr_http_stream_start(ReqOrFd, Status, Headers) ->
         _ ->
             case al_truthy(IsReq) of true -> (maps:get(':method', Rq, nil) =:= "HEAD"); false -> nil end
     end,
+    Raw = case al_truthy(IsReq) of
+        true ->
+            ((not al_truthy(NoBody)) andalso (maps:get(':version', Rq, nil) =:= "HTTP/1.0"));
+        false -> nil
+    end,
     Ka = case (al_truthy(IsReq) andalso
         maps:is_key(':keep-alive', Rq) andalso
         (not al_truthy(status_interim_p(Status)))) of
@@ -2340,12 +2347,20 @@ acr_http_stream_start(ReqOrFd, Status, Headers) ->
         true -> Headers;
         false -> #{}
     end,
-    KaEff = case al_truthy(Ka) of true -> (not al_truthy(headers_closes_conn_p(Hdrs))); false -> nil end,
+    KaEff = case al_truthy(Ka) of
+        true ->
+            ((not al_truthy(Raw)) andalso (not al_truthy(headers_closes_conn_p(Hdrs))));
+        false -> nil
+    end,
     StatusLine = format_status_line(Status),
-    Ft = format_headers_tracked(Hdrs, maps:keys(Hdrs), [StatusLine], nil, nil, nil, nil, true, true),
+    HdrsOut = case al_truthy(Raw) of
+        true -> strip_framing_loop(Hdrs, maps:keys(Hdrs));
+        false -> Hdrs
+    end,
+    Ft = format_headers_tracked(HdrsOut, maps:keys(HdrsOut), [StatusLine], nil, nil, nil, nil, true, true),
     H1 = al_at(Ft, 0),
     HasConn = al_at(Ft, 2),
-    H2 = case al_truthy(NoBody) of
+    H2 = case (al_truthy(NoBody) orelse al_truthy(Raw)) of
         true -> H1;
         false -> al_cons("transfer-encoding: chunked\r\n", H1)
     end,
@@ -2405,16 +2420,17 @@ end, H2)
                                 (Wpid ! {tlsstreamcancel}),
                                 nil
                             end,
-                            hrec(#{':fd' => Fd, ':keep-alive' => KaEff, ':timeout-ms' => Tmo, ':ok' => Ok, ':no-body' => NoBody, ':tls-writer' => Wpid, ':tls-starter' => Me})
+                            hrec(#{':fd' => Fd, ':keep-alive' => KaEff, ':timeout-ms' => Tmo, ':ok' => Ok, ':no-body' => NoBody, ':raw' => Raw, ':tls-writer' => Wpid, ':tls-starter' => Me})
                     end
             end;
         false ->
             Nw = acr_net:acr_tcp_write_opt(Fd, Wire, Tmo),
             Ok_1 = ((not (Nw =:= nil orelse Nw =:= [])) andalso (Nw =:= al_len(Wire))),
-            hrec(#{':fd' => Fd, ':keep-alive' => KaEff, ':timeout-ms' => Tmo, ':ok' => Ok_1, ':no-body' => NoBody})
+            hrec(#{':fd' => Fd, ':keep-alive' => KaEff, ':timeout-ms' => Tmo, ':ok' => Ok_1, ':no-body' => NoBody, ':raw' => Raw})
     end.
 
-%% Writes one HTTP/1.1 chunked transfer-encoding frame to stream handle st (HTTP or HTTPS), returning t on success.
+%% Writes one HTTP/1.1 chunked transfer-encoding frame (raw bytes for an HTTP/1.0 :raw stream) to stream
+%% handle st (HTTP or HTTPS), returning t on success.
 % !caps: (!io !actors)
 % -spec acr_http_stream_chunk(#{atom() => V}, string()) -> boolean().
 acr_http_stream_chunk(St0, Data) ->
@@ -2430,7 +2446,10 @@ acr_http_stream_chunk(St0, Data) ->
                 true -> true;
                 false ->
                     Tmo = maps:get(':timeout-ms', St, nil),
-                    Frame = (int_to_hex(N) ++ "\r\n" ++ Data ++ "\r\n"),
+                    Frame = case al_truthy(maps:get(':raw', St, nil)) of
+                        true -> Data;
+                        false -> (int_to_hex(N) ++ "\r\n" ++ Data ++ "\r\n")
+                    end,
                     case maps:is_key(':tls-writer', St) of
                         true ->
                             Me = self(),
@@ -2474,8 +2493,8 @@ acr_http_stream_chunk(St0, Data) ->
             end
     end.
 
-%% Finish a chunked stream (no terminator on header-only responses) and hand back any TLS state.
-%% Returns a streamed completion marker map so handlers can return it directly.
+%% Finish a chunked stream (no terminator on header-only or HTTP/1.0 :raw responses, whose close ends the
+%% body) and hand back any TLS state. Returns a streamed completion marker map so handlers can return it directly.
 % !caps: (!io !actors)
 % -spec acr_http_stream_end(#{atom() => U}) -> #{atom() => V}.
 acr_http_stream_end(St0) ->
@@ -2497,7 +2516,7 @@ acr_http_stream_end(St0) ->
                     true -> Tmo;
                     false -> 15000
                 end,
-                (Wpid ! {tlsstreamfinish, Me, case al_truthy(maps:get(':no-body', St, nil)) of
+                (Wpid ! {tlsstreamfinish, Me, case (al_truthy(maps:get(':no-body', St, nil)) orelse al_truthy(maps:get(':raw', St, nil))) of
     true -> "";
     false -> "0\r\n\r\n"
 end}),
@@ -2529,7 +2548,7 @@ end}),
                     end,
                     Proxy_1 = spawn(fun() -> al_apply(fun() -> tls_stream_proxy_finish(Wpid, Me, WaitMs_1, nil) end, nil) end),
                     _M_1 = erlang:monitor(process, Proxy_1),
-                    (Wpid ! {tlsstreamfinish, Proxy_1, case al_truthy(maps:get(':no-body', St, nil)) of
+                    (Wpid ! {tlsstreamfinish, Proxy_1, case (al_truthy(maps:get(':no-body', St, nil)) orelse al_truthy(maps:get(':raw', St, nil))) of
     true -> "";
     false -> "0\r\n\r\n"
 end}),
@@ -2543,7 +2562,7 @@ end}),
         end;
         false -> case (not al_truthy(maps:get(':ok', St, nil))) of
             true -> hrec(#{':streamed' => true, ':keep-alive' => nil, ':ok' => nil});
-            false -> case al_truthy(maps:get(':no-body', St, nil)) of
+            false -> case (al_truthy(maps:get(':no-body', St, nil)) orelse al_truthy(maps:get(':raw', St, nil))) of
                 true -> hrec(#{':streamed' => true, ':keep-alive' => maps:get(':keep-alive', St, nil), ':ok' => true});
                 false -> Fd = maps:get(':fd', St, nil),
                 Tmo_1 = maps:get(':timeout-ms', St, nil),
@@ -4147,7 +4166,11 @@ read_http_response_loop(Fd, Buf, Method, TimeoutMs, Rem1xx) ->
     true ->
         case (al_len(al_at(Br, 2)) =:= 0) of
             true ->
-                should_keep_alive_p(Version, Headers);
+                case (not (al_truthy(HasTe) andalso (Version =:= "HTTP/1.0"))) of
+                    true ->
+                        should_keep_alive_p(Version, Headers);
+                    false -> nil
+                end;
             false -> nil
         end;
     false -> nil
