@@ -553,24 +553,24 @@ pub mod acr_session {
         }
     }
 
-    /// After the consumer dies, immediately answer further sends with SessionClosed
-    /// and exit once the producer closes or terminates.
+    /// After the consumer dies or close completes, keep answering further sends and closes
+    /// immediately with SessionClosed and exit once the producer terminates.
     // local
     // !caps: !actors
-    fn chan_ctrl_dead(owner: Pid<ChanReply>, reason: Symbol) -> bool {
+    fn chan_ctrl_closed(owner: Pid<ChanReply>, reason: Symbol) -> bool {
         let __xar_msg = recv(); // recv-match
         if matches!(__xar_msg, acr_session::ChanCtrlMsg::ChanSendReq(..)) {
             let reply = __xar_msg.reply;
             send(reply, acr_session::ChanReply::ChanAck(self_(), make_sessionclosed(reason)));
-            chan_ctrl_dead(owner, reason)
+            chan_ctrl_closed(owner, reason)
         } else if matches!(__xar_msg, acr_session::ChanCtrlMsg::ChanCloseReq(..)) {
             let reply = __xar_msg.reply;
             send(reply, acr_session::ChanReply::ChanAck(self_(), make_sessionclosed(reason)));
-            true
+            chan_ctrl_closed(owner, reason)
         } else if matches!(__xar_msg, acr_session::ChanCtrlMsg::ChanCredit(..)) {
-            chan_ctrl_dead(owner, reason)
+            chan_ctrl_closed(owner, reason)
         } else if matches!(__xar_msg, acr_session::ChanCtrlMsg::ChanDrained(..)) {
-            chan_ctrl_dead(owner, reason)
+            chan_ctrl_closed(owner, reason)
         } else if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
             (|from| (from == owner))(head(tail(__xar_msg)))) {
             let from = head(tail(__xar_msg));
@@ -600,10 +600,11 @@ pub mod acr_session {
             let reason = head(tail(tail(__xar_msg)));
             if (al_truthy(drained) && al_eq(reason, sym("normal"))) {
                 send(owner, acr_session::ChanReply::ChanAck(self_(), true));
+                chan_ctrl_closed(owner, sym("closed"))
             } else {
                 send(owner, acr_session::ChanReply::ChanAck(self_(), make_sessionclosed(reason)));
+                chan_ctrl_closed(owner, reason)
             }
-            true
         } else if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
             (|from| (from == owner))(head(tail(__xar_msg)))) {
             let from = head(tail(__xar_msg));
@@ -645,15 +646,10 @@ pub mod acr_session {
             (|from, reason| (from == worker))(head(tail(__xar_msg)), head(tail(tail(__xar_msg))))) {
             let from = head(tail(__xar_msg));
             let reason = head(tail(tail(__xar_msg)));
-            if al_truthy(waiting_close) {
+            if (al_truthy(waiting_close) || al_truthy(pending_send_p(pending_send))) {
                 send(owner, acr_session::ChanReply::ChanAck(self_(), make_sessionclosed(reason)));
-                true
-            } else if al_truthy(pending_send_p(pending_send)) {
-                send(owner, acr_session::ChanReply::ChanAck(self_(), make_sessionclosed(reason)));
-                chan_ctrl_dead(owner, reason)
-            } else {
-                chan_ctrl_dead(owner, reason)
             }
+            chan_ctrl_closed(owner, reason)
         } else if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
             (|from, reason| (from == owner))(head(tail(__xar_msg)), head(tail(tail(__xar_msg))))) {
             let from = head(tail(__xar_msg));
@@ -738,7 +734,7 @@ pub mod acr_session {
     }
 
     /// Atomically enqueue an item through the coordinator, blocking only when no credit is available.
-    /// Repeated sends after SessionClosed return SessionClosed immediately without blocking.
+    /// Repeated sends after SessionClosed or after close return SessionClosed immediately without blocking.
     // !caps: !actors
     pub fn bounded_chan_send<A>(ch: BoundedChan<A>, value: A) -> AlienVal<(bool, SessionClosed)> {
         let owner = boundedchan_owner(ch);
@@ -821,8 +817,9 @@ pub mod acr_session {
         }
     }
 
-    /// Atomically send credited EOF through the coordinator and join the consumer. Closing after
-    /// SessionClosed returns SessionClosed immediately without blocking and cleans up the coordinator.
+    /// Atomically send credited EOF through the coordinator and join the consumer. Repeated closes
+    /// or sends after close or SessionClosed return SessionClosed immediately without blocking;
+    /// the coordinator exits automatically once the owner terminates.
     // !caps: !actors
     pub fn bounded_chan_close<A>(ch: BoundedChan<A>) -> AlienVal<(bool, SessionClosed)> {
         let owner = boundedchan_owner(ch);
@@ -836,7 +833,6 @@ pub mod acr_session {
                 (|from, res| (from == ctrl))(__xar_msg.from, __xar_msg.result)) {
                 let from = __xar_msg.from;
                 let res = __xar_msg.result;
-                await_down(ctrl);
                 res
             } else if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
                 (|from, reason| (from == ctrl))(head(tail(__xar_msg)), head(tail(tail(__xar_msg))))) {
