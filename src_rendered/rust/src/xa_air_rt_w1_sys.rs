@@ -5131,25 +5131,6 @@ pub fn xa_air_rt_w1s_gc_arena_routines() -> Val {
                                     sym("if"),
                                     vec![
                                         sym("or"),
-                                        vec![sym("u<"), vec![sym("-"), sym("ov1"), sym("os")], sym("osz")],
-                                        vec![sym("u<"), vec![sym("-"), sym("ov1"), sym("ns")], sym("nsz")]
-                                    ],
-                                    vec![
-                                        sym("let"),
-                                        vec![
-                                            vec![
-                                                sym("pf"),
-                                                sym("i64"),
-                                                vec![sym("load-vol"), sym("i64"), vec![sym("i64->ptr"), vec![sym("and"), sym("ov1"), -8]], 0]
-                                            ]
-                                        ],
-                                        vec![sym("set!"), sym("pf"), 0]
-                                    ]
-                                ],
-                                vec![
-                                    sym("if"),
-                                    vec![
-                                        sym("or"),
                                         vec![sym("u<"), vec![sym("-"), sym("ov0"), sym("os")], sym("osz")],
                                         vec![sym("u<"), vec![sym("-"), sym("ov0"), sym("ns")], sym("nsz")]
                                     ],
@@ -6534,21 +6515,6 @@ pub fn xa_air_rt_w1s_gc_arena_routines() -> Val {
                                     vec![sym("ov1"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("scan")], 16]]
                                 ],
                                 vec![sym("set!"), sym("scan"), vec![sym("+"), sym("scan"), 24]],
-                                vec![
-                                    sym("if"),
-                                    vec![sym("u<"), vec![sym("-"), sym("ov1"), sym("ns")], sym("tagged_span")],
-                                    vec![
-                                        sym("let"),
-                                        vec![
-                                            vec![
-                                                sym("pf"),
-                                                sym("i64"),
-                                                vec![sym("load-vol"), sym("i64"), vec![sym("i64->ptr"), vec![sym("and"), sym("ov1"), -8]], 0]
-                                            ]
-                                        ],
-                                        vec![sym("set!"), sym("pf"), 0]
-                                    ]
-                                ],
                                 vec![
                                     sym("if"),
                                     vec![sym("u<"), vec![sym("-"), sym("ov0"), sym("ns")], sym("tagged_span")],
@@ -10290,8 +10256,13 @@ pub fn xa_air_rt_w1s_gc_arena_routines() -> Val {
                                                                         vec![sym("dop"), sym("ptr"), vec![sym("i64->ptr"), sym("dobj")]]
                                                                     ],
                                                                     vec![sym("store"), sym("i64"), sym("ndp"), 0, sym("dhdr")],
-                                                                    vec![sym("store"), sym("i64"), sym("ndp"), 8, vec![sym("load"), sym("i64"), sym("dop"), 8]],
-                                                                    vec![sym("store"), sym("i64"), sym("ndp"), 16, vec![sym("load"), sym("i64"), sym("dop"), 16]],
+                                                                    vec![
+                                                                        sym("vstore"),
+                                                                        vec![sym("vec"), sym("i8"), 16],
+                                                                        sym("ndp"),
+                                                                        8,
+                                                                        vec![sym("vload"), vec![sym("vec"), sym("i8"), 16], sym("dop"), 8]
+                                                                    ],
                                                                     vec![sym("store"), sym("i64"), sym("dop"), 0, vec![sym("or"), sym("ndst"), 1]],
                                                                     vec![
                                                                         sym("store"),
