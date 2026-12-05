@@ -8559,6 +8559,7 @@ pub fn xa_air_rt_w1s_gc_arena_routines() -> Val {
                     vec![sym("alt_e"), sym("i64"), vec![sym("tc-load"), sym("old-alt-end")]],
                     vec![sym("maj_req"), sym("i64"), vec![sym("tc-load"), sym("is-major")]]
                 ],
+                vec![sym("tc-store"), sym("is-major"), 0],
                 vec![
                     sym("if"),
                     vec![
@@ -8757,7 +8758,6 @@ pub fn xa_air_rt_w1s_gc_arena_routines() -> Val {
                                 vec![sym("tc-store"), sym("old-alt-start"), sym("ns")],
                                 vec![sym("tc-store"), sym("old-alt-end"), sym("ne")],
                                 vec![sym("tc-store"), sym("old-bump"), 0],
-                                vec![sym("tc-store"), sym("is-major"), 0],
                                 vec![sym("tc-store"), sym("remset-count"), 0],
                                 vec![
                                     sym("tc-store"),
@@ -9176,7 +9176,6 @@ pub fn xa_air_rt_w1s_gc_arena_routines() -> Val {
                                     vec![sym("tc-store"), sym("gc-bytes-live"), sym("live_o")]
                                 ],
                                 vec![sym("tc-store"), sym("remset-count"), 0],
-                                vec![sym("tc-store"), sym("is-major"), 0],
                                 vec![
                                     sym("tc-store"),
                                     sym("gc-major-cnt"),
