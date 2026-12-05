@@ -10398,98 +10398,200 @@
 (def xa-be-a64-emit-call-rt (dsts args loc-map vmap fr valtbl data-map st)
   (xa-be-a64-emit-call-rt-ex dsts args loc-map vmap fr valtbl data-map nil st))
 
-;; Split a list into `(cons (take n xs) (drop n xs))` without recursion overflow.
-(def xa-be-a64-split-at-loop (xs n acc)
-  (if (or (null xs) (fx<= n 0))
-    (cons (reverse acc) xs)
-    (xa-be-a64-split-at-loop (cdr xs) (fx- n 1) (cons (car xs) acc))))
+;; Materialize `sp + off` into GPR rd (using `add rd, sp, #0` for off 0 since `mov` from sp needs the add form).
+(def xa-be-a64-emit-sp-addr (rd off st)
+  (if (fx= off 0)
+    (xa-be-a64-emit (list 'add-i rd 31 0) st)
+    (xa-be-a64-emit-add-off rd 31 off 17 st)))
 
-;; Store promoted Darwin ARM64 variadic tail arguments at `[sp + 0]`, `[sp + 8]`, ... using scratch x16/d16.
-(def xa-be-a64-emit-darwin-varargs-loop (vargs idx valtbl loc-map vmap fr data-map st)
-  (if (null vargs)
+;; Normalize an FFI type token (symbol/string/c-fn AST) to a lowercase string or the c-fn AST itself.
+(def xa-be-a64-ffi-norm-ty (ty)
+  (cond
+    ((symbolp ty) (string-downcase (str ty)))
+    ((stringp ty) (string-downcase ty))
+    (t ty)))
+
+;; Extract the FFI type from a `(name . ty)` (extern/export) or `(name ty)` (callback descriptor) parameter entry.
+(def xa-be-a64-ffi-param-ty (p)
+  (cond
+    ((not (pairp p)) (xa-be-a64-ffi-norm-ty p))
+    ((xa-ffi-c-fn-ty-p p) p)
+    ((xa-ffi-c-fn-ty-p (cdr p)) (cdr p))
+    ((pairp (cdr p)) (xa-be-a64-ffi-norm-ty (car (cdr p))))
+    (t (xa-be-a64-ffi-norm-ty (cdr p)))))
+
+;; Convert FFI parameter entries of either shape to canonical `(name . ty)` pairs for `xa-ffi-classify-args`.
+(def xa-be-a64-ffi-canon-params-loop (ps idx acc)
+  (if (null ps)
+    (reverse acc)
+    (let* ((p (car ps))
+           (nm (if (pairp p) (str (car p)) (cat "a" (str idx)))))
+      (xa-be-a64-ffi-canon-params-loop (cdr ps) (fx+ idx 1) (cons (cons nm (xa-be-a64-ffi-param-ty p)) acc)))))
+
+;; Look up an `extern-c` declaration matching `c-name` inside `exts`, returning its param list or nil.
+(def xa-be-a64-find-extern-params (c-name exts)
+  (cond
+    ((null exts) nil)
+    ((equal (xa-ffi-ext-c-sym (car exts)) c-name) (xa-ffi-ext-params (car exts)))
+    (t (xa-be-a64-find-extern-params c-name (cdr exts)))))
+
+;; Build a list of FFI type descriptors for `cargs` from `extern-c` metadata or AIR operand types.
+(def xa-be-a64-ext-arg-tys-loop (cargs ext-ps valtbl acc)
+  (if (null cargs)
+    (reverse acc)
+    (let* ((op (car cargs))
+           (ty (if (pairp ext-ps)
+                 (xa-be-a64-ffi-param-ty (car ext-ps))
+                 (let ((oty (xa-air-v-op-type op valtbl)))
+                   (if (null oty) "i64" oty))))
+           (next-ps (if (pairp ext-ps) (cdr ext-ps) nil)))
+      (xa-be-a64-ext-arg-tys-loop (cdr cargs) next-ps valtbl (cons ty acc)))))
+
+;; Classify AArch64 FFI arguments via `xa-ffi-classify-args`, failing closed on unexpected shapes.
+(def xa-be-a64-classify-args (params tgt-desc nfixed)
+  (if (null params)
+    nil
+    (let* ((td (if (null tgt-desc) (xa-tgt-lookup "aarch64-linux") tgt-desc))
+           (res (xa-ffi-classify-args (xa-be-a64-ffi-canon-params-loop params 0 nil) td nfixed)))
+      (if (and (pairp res) (fx= (xa-list-len res) (xa-list-len params)))
+        res
+        (error "xa-be-a64-classify-args: xa-ffi-classify-args returned invalid classification")))))
+
+;; Compute the maximum byte offset + slot size across all stack-classified AArch64 C-ABI arguments.
+(def xa-be-a64-stack-arg-bytes-loop (cls-list apple-p mx)
+  (if (null cls-list)
+    mx
+    (let ((e (car cls-list)))
+      (if (equal (nth 1 e) "stack")
+        (let ((end (fx+ (nth 2 e) (if apple-p (nth 3 e) 8))))
+          (xa-be-a64-stack-arg-bytes-loop (cdr cls-list) apple-p (if (fx> end mx) end mx)))
+        (xa-be-a64-stack-arg-bytes-loop (cdr cls-list) apple-p mx)))))
+
+;; Store all stack-spilled `call.ext`/`call.ext.raw` arguments at `[sp + slot]` using scratch x16/x17/d30.
+(def xa-be-a64-emit-ext-stack-args-loop (cls-list cargs arg-tys apple-p nfixed loc-map vmap fr data-map st)
+  (if (null cls-list)
     st
-    (let* ((op (car vargs))
-           (oty (xa-air-v-op-type op valtbl))
-           (off (fx* idx 8))
-           (st1 (cond
-                  ((equal oty "f64")
-                   (->> st
-                     (xa-be-a64-load-op-fpr op 16 loc-map vmap fr data-map)
-                     (xa-be-a64-emit-store-off 'd 16 31 off 17)))
-                  ((equal oty "f32")
-                   (->> st
-                     (xa-be-a64-load-op-fpr-typed op "f32" 16 loc-map vmap fr data-map)
-                     (xa-be-a64-emit (list 'fcvt-ds 16 16))
-                     (xa-be-a64-emit-store-off 'd 16 31 off 17)))
-                  (t
-                   (->> st
-                     (xa-be-a64-load-op-gpr op 16 loc-map vmap fr nil data-map)
-                     (xa-be-a64-emit-store-off 'x 16 31 off 17))))))
-      (xa-be-a64-emit-darwin-varargs-loop (cdr vargs) (fx+ idx 1) valtbl loc-map vmap fr data-map st1))))
+    (let* ((e (car cls-list))
+           (idx (nth 0 e))
+           (cls (nth 1 e))
+           (off (nth 2 e))
+           (sz (nth 3 e)))
+      (if (not (equal cls "stack"))
+        (xa-be-a64-emit-ext-stack-args-loop (cdr cls-list) cargs arg-tys apple-p nfixed loc-map vmap fr data-map st)
+        (let* ((op (nth idx cargs))
+               (fty (nth idx arg-tys))
+               (var-p (and apple-p (fx> nfixed 0) (fx>= idx nfixed)))
+               (st1 (cond
+                      ((equal fty "f64")
+                       (->> st
+                         (xa-be-a64-load-op-fpr op 30 loc-map vmap fr data-map)
+                         (xa-be-a64-emit-store-off 'd 30 31 off 17)))
+                      ((equal fty "f32")
+                       (if var-p
+                         (->> st
+                           (xa-be-a64-load-op-fpr-typed op "f32" 30 loc-map vmap fr data-map)
+                           (xa-be-a64-emit (list 'fcvt-ds 30 30))
+                           (xa-be-a64-emit-store-off 'd 30 31 off 17))
+                         (->> st
+                           (xa-be-a64-load-op-fpr-typed op "f32" 30 loc-map vmap fr data-map)
+                           (xa-be-a64-emit-store-off 's 30 31 off 17))))
+                      (t
+                       (let ((wk (cond
+                                   ((not apple-p) 'x)
+                                   ((fx= sz 1) 'b)
+                                   ((fx= sz 4) 'w)
+                                   (t 'x))))
+                         (->> st
+                           (xa-be-a64-load-op-gpr op 16 loc-map vmap fr nil data-map)
+                           (xa-be-a64-emit-store-off wk 16 31 off 17)))))))
+          (xa-be-a64-emit-ext-stack-args-loop (cdr cls-list) cargs arg-tys apple-p nfixed loc-map vmap fr data-map st1))))))
 
-;; Load fixed C-ABI arguments into `x0..x7` / `d0..d7` (rejecting stack-spilled fixed args so x28 is never touched).
-(def xa-be-a64-emit-ext-fixed-args (fargs valtbl loc-map vmap fr data-map st)
-  (let* ((sp (xa-be-a64-split-call-args fargs 0 0 0 vmap valtbl loc-map nil nil nil))
-         (reg-pairs (nth 0 sp))
-         (imm-regs (nth 1 sp))
-         (extras (nth 2 sp)))
-    (if (not (null extras))
-      (error "A64 call.ext/call.ext.raw exceeds register-only C-ABI arg limit (8 GPR / 8 FPR)")
-      (let ((movs (xa-be-a64-resolve-parcopy-fast reg-pairs)))
-        (if (and (pairp movs) (eq (car movs) 'err))
-          (error (cat "A64 call.ext parcopy error: " (nth 1 movs)))
-          (->> st
-            (xa-be-a64-emit-parcopy-movs movs fr)
-            (xa-be-a64-load-imm-call-args imm-regs loc-map vmap fr data-map)))))))
+;; Partition register-classified C-ABI arguments into parcopy register pairs and immediate loads.
+(def xa-be-a64-ext-reg-pairs-loop (cls-list cargs vmap loc-map reg-pairs imm-regs)
+  (if (null cls-list)
+    (cons (reverse reg-pairs) (reverse imm-regs))
+    (let* ((e (car cls-list))
+           (idx (nth 0 e))
+           (cls (nth 1 e))
+           (slot (nth 2 e)))
+      (cond
+        ((or (equal cls "gpr") (equal cls "fpr"))
+         (let* ((op (nth idx cargs))
+                (tag (xa-air-v-op-tag op))
+                (dst-reg (if (equal cls "fpr")
+                           (nth slot '("d0" "d1" "d2" "d3" "d4" "d5" "d6" "d7"))
+                           (nth slot '("x0" "x1" "x2" "x3" "x4" "x5" "x6" "x7")))))
+           (if (eq tag 'var)
+             (let ((loc0 (get loc-map (get vmap (xa-air-v-op-arg1 op)))))
+               (xa-be-a64-ext-reg-pairs-loop (cdr cls-list) cargs vmap loc-map
+                 (cons (cons dst-reg loc0) reg-pairs) imm-regs))
+             (xa-be-a64-ext-reg-pairs-loop (cdr cls-list) cargs vmap loc-map
+               reg-pairs (cons (cons dst-reg op) imm-regs)))))
+        (t
+         (xa-be-a64-ext-reg-pairs-loop (cdr cls-list) cargs vmap loc-map reg-pairs imm-regs))))))
 
-;; Lower `call.ext` (raw-p=nil) or `call.ext.raw` (raw-p=t) with Darwin variadic stack args and FP-segment chaining.
+;; Load register-classified C-ABI arguments into `x0..x7` / `d0..d7` via parallel copy.
+(def xa-be-a64-emit-ext-reg-args (cls-list cargs loc-map vmap fr data-map st)
+  (let* ((pr (xa-be-a64-ext-reg-pairs-loop cls-list cargs vmap loc-map nil nil))
+         (reg-pairs (car pr))
+         (imm-regs (cdr pr))
+         (movs (xa-be-a64-resolve-parcopy-fast reg-pairs)))
+    (if (and (pairp movs) (eq (car movs) 'err))
+      (error (cat "A64 call.ext parcopy error: " (nth 1 movs)))
+      (->> st
+        (xa-be-a64-emit-parcopy-movs movs fr)
+        (xa-be-a64-load-imm-call-args imm-regs loc-map vmap fr data-map)))))
+
+;; Lower `call.ext` (raw-p=nil) or `call.ext.raw` (raw-p=t) with 0..16 Linux/Apple stack args and one combined 16B-aligned frame.
 ;; Never touches x18; `call.ext.raw` performs zero x28/x27/x26/TC[70056] access.
-(def xa-be-a64-emit-call-ext (raw-p dsts args loc-map vmap fr valtbl data-map tgt-desc st)
+(def xa-be-a64-emit-call-ext (raw-p dsts args loc-map vmap fr valtbl data-map cmod-c tgt-desc st)
   (let* ((c-name (xa-air-v-callee-name args))
          (nfixed (xa-air-v-op-arg1 (nth 1 args)))
          (cargs (cddr args))
          (argc (xa-list-len cargs))
          (apple-p (and (not (null tgt-desc)) (xa-tgt-apple-p tgt-desc)))
-         (var-on-stack-p (and apple-p (fx> nfixed 0) (fx> argc nfixed)))
-         (parts (if var-on-stack-p (xa-be-a64-split-at-loop cargs nfixed nil) (cons cargs nil)))
-         (fixed-args (car parts))
-         (var-args (cdr parts))
-         (nvar (if var-on-stack-p (fx- argc nfixed) 0))
-         (var-bytes (if var-on-stack-p (xa-be-a64-align-up (fx* nvar 8) 16) 0))
-         ;; 1. For call.ext: push 2-qword FP-segment node {prev=[x28+70056], outer_fp=x29} and flush hp/hl
-         (st1 (if raw-p
-                st
-                (->> st
-                  (xa-be-a64-emit (list 'sub-i 31 31 16))
+         (ffi (if (null cmod-c) nil (xa-cmod-ffi cmod-c)))
+         (exts (if (pairp ffi) (car ffi) nil))
+         (ext-ps0 (if raw-p nil (xa-be-a64-find-extern-params c-name exts)))
+         (ext-ps (if (and (not (null ext-ps0)) (fx= (xa-list-len ext-ps0) argc)) ext-ps0 nil))
+         (arg-tys (xa-be-a64-ext-arg-tys-loop cargs ext-ps valtbl nil))
+         (cls-list (xa-be-a64-classify-args arg-tys tgt-desc nfixed))
+         (raw-spill (xa-be-a64-stack-arg-bytes-loop cls-list apple-p 0))
+         (spill-bytes (if (fx> raw-spill 0) (xa-be-a64-align-up raw-spill 16) 0))
+         (fp-seg-bytes (if raw-p 0 16))
+         (total-frame (fx+ spill-bytes fp-seg-bytes))
+         ;; 1. Allocate one combined 16-byte-aligned frame: [sp..sp+spill) args, [sp+spill..sp+total) FP-segment node.
+         (st1 (if (fx> total-frame 0)
+                (xa-be-a64-emit-add-off 31 31 (fx- 0 total-frame) 17 st)
+                st))
+         ;; 2. For call.ext: write FP-segment node {prev=[x28+70056], outer_fp=x29} at [sp + spill-bytes] and flush hp/hl.
+         (st2 (if raw-p
+                st1
+                (->> st1
                   (xa-be-a64-emit-load-off 'x 16 28 70056 17)
-                  (xa-be-a64-emit (list 'stp-off 16 29 31 0))
-                  (xa-be-a64-emit (list 'add-i 16 31 0))
+                  (xa-be-a64-emit-store-off 'x 16 31 spill-bytes 17)
+                  (xa-be-a64-emit-store-off 'x 29 31 (fx+ spill-bytes 8) 17)
+                  (xa-be-a64-emit-sp-addr 16 spill-bytes)
                   (xa-be-a64-emit-store-off 'x 16 28 70056 17)
                   (xa-be-a64-emit-store-off 'x 27 28 70016 17)
                   (xa-be-a64-emit-store-off 'x 26 28 70024 17))))
-         ;; 2. On Apple OSes with variadic tail args: allocate align16(nvar*8) on sp and store [sp+0], [sp+8], ...
-         (st2 (if var-on-stack-p
-                (->> st1
-                  (xa-be-a64-emit-add-off 31 31 (fx- 0 var-bytes) 17)
-                  (xa-be-a64-emit-darwin-varargs-loop var-args 0 valtbl loc-map vmap fr data-map))
-                st1))
-         ;; 3. Load fixed args into x0..x7 / d0..d7 and emit `bl c_name`
+         ;; 3. Store stack-spilled args into [sp + slot] using x16/x17/d30, then load register args and emit `bl`.
          (st3 (->> st2
-                (xa-be-a64-emit-ext-fixed-args fixed-args valtbl loc-map vmap fr data-map)
+                (xa-be-a64-emit-ext-stack-args-loop cls-list cargs arg-tys apple-p nfixed loc-map vmap fr data-map)
+                (xa-be-a64-emit-ext-reg-args cls-list cargs loc-map vmap fr data-map)
                 (xa-be-a64-emit (list 'bl c-name))))
-         ;; 4. Restore variadic stack space if allocated
-         (st4 (if var-on-stack-p
-                (xa-be-a64-emit-add-off 31 31 var-bytes 17 st3)
-                st3))
-         ;; 5. For call.ext: reload hp/hl and pop FP-segment node without clobbering x0/d0
-         (st5 (if raw-p
-                st4
-                (->> st4
+         ;; 4. For call.ext: reload hp/hl and pop FP-segment node from [sp + spill-bytes] without clobbering x0/d0.
+         (st4 (if raw-p
+                st3
+                (->> st3
                   (xa-be-a64-emit-load-off 'x 27 28 70016 17)
                   (xa-be-a64-emit-load-off 'x 26 28 70024 17)
-                  (xa-be-a64-emit (list 'ldr-x 16 31 0))
-                  (xa-be-a64-emit-store-off 'x 16 28 70056 17)
-                  (xa-be-a64-emit (list 'add-i 31 31 16))))))
+                  (xa-be-a64-emit-load-off 'x 16 31 spill-bytes 17)
+                  (xa-be-a64-emit-store-off 'x 16 28 70056 17))))
+         ;; 5. Reclaim the combined frame.
+         (st5 (if (fx> total-frame 0)
+                (xa-be-a64-emit-add-off 31 31 total-frame 17 st4)
+                st4)))
     ;; 6. Store optional single raw return value from x0 or d0
     (if (null dsts)
       st5
@@ -11622,7 +11724,7 @@
       ((call.ext call.ext.raw)
        (let* ((cmod-c (if (fx> (vec-len ctx) 13) (at ctx 13) nil))
               (td (if (null cmod-c) nil (xa-cmod-target-desc cmod-c))))
-         (xa-be-a64-emit-call-ext (eq opsym 'call.ext.raw) dsts args loc-map vmap fr valtbl data-map td st)))
+         (xa-be-a64-emit-call-ext (eq opsym 'call.ext.raw) dsts args loc-map vmap fr valtbl data-map cmod-c td st)))
       ((call.clo h.mv.call)
        (xa-be-a64-emit-call-clo-ex dsts args loc-map vmap fr valtbl data-map (at ctx 8) st))
       (h.clo.new
@@ -22118,100 +22220,98 @@
       (xa-be-a64-tramp-init-gc-slots (fx+ i 1) m
         (xa-be-a64-emit-store-off-onto 'x 16 29 off 17 acc)))))
 
-;; Marshal incoming C arguments from `[sp + base + 160..287]` into Alien `val`s stored in counted GC slots.
-(def xa-be-a64-tramp-marshal-args (params idx gidx fidx base acc)
-  (if (null params)
+;; Marshal incoming C arguments (0..16 params, registers + stack slots) into Alien `val`s in counted GC slots.
+(def xa-be-a64-tramp-marshal-args-cls (params cls-list base frame-sz acc)
+  (if (or (null params) (null cls-list))
     acc
     (let* ((p (car params))
-           (fty (if (pairp p) (cdr p) p))
+           (fty (xa-be-a64-ffi-param-ty p))
+           (e (car cls-list))
+           (idx (nth 0 e))
+           (cls (nth 1 e))
+           (slot (nth 2 e))
            (slot-off (fx- -16 (fx* idx 8)))
-           (gpr-off (fx+ base (fx+ 160 (fx* gidx 8))))
-           (fpr-off (fx+ base (fx+ 224 (fx* fidx 8)))))
+           (src-off (cond
+                      ((equal cls "gpr") (fx+ base (fx+ 160 (fx* slot 8))))
+                      ((equal cls "fpr") (fx+ base (fx+ 224 (fx* slot 8))))
+                      (t (fx+ frame-sz slot)))))
       (cond
         ((equal fty "i64")
          (->> acc
-           (xa-be-a64-emit-load-off-onto 'x 0 31 gpr-off 17)
+           (xa-be-a64-emit-load-off-onto 'x 0 31 src-off 17)
            (cons (list 'bl "rt_ffi_i64_to_val"))
            (xa-be-a64-emit-store-off-onto 'x 0 29 slot-off 17)
-           (xa-be-a64-tramp-marshal-args (cdr params)
-             (fx+ idx 1)
-             (fx+ gidx 1)
-             fidx
-             base)))
-        ((or (equal fty "u64") (equal fty "c-ptr"))
+           (xa-be-a64-tramp-marshal-args-cls (cdr params)
+             (cdr cls-list)
+             base
+             frame-sz)))
+        ((or (equal fty "u64") (equal fty "c-ptr") (xa-ffi-c-fn-ty-p fty))
          (->> acc
-           (xa-be-a64-emit-load-off-onto 'x 0 31 gpr-off 17)
+           (xa-be-a64-emit-load-off-onto 'x 0 31 src-off 17)
            (cons (list 'bl "rt_ffi_u64_to_val"))
            (xa-be-a64-emit-store-off-onto 'x 0 29 slot-off 17)
-           (xa-be-a64-tramp-marshal-args (cdr params)
-             (fx+ idx 1)
-             (fx+ gidx 1)
-             fidx
-             base)))
+           (xa-be-a64-tramp-marshal-args-cls (cdr params)
+             (cdr cls-list)
+             base
+             frame-sz)))
         ((equal fty "i32")
          (->> acc
-           (xa-be-a64-emit-load-off-onto 'sw 0 31 gpr-off 17)
+           (xa-be-a64-emit-load-off-onto 'sw 0 31 src-off 17)
            (cons (list 'ubfm 0 0 61 60))
            (xa-be-a64-emit-store-off-onto 'x 0 29 slot-off 17)
-           (xa-be-a64-tramp-marshal-args (cdr params)
-             (fx+ idx 1)
-             (fx+ gidx 1)
-             fidx
-             base)))
+           (xa-be-a64-tramp-marshal-args-cls (cdr params)
+             (cdr cls-list)
+             base
+             frame-sz)))
         ((equal fty "u32")
          (->> acc
-           (xa-be-a64-emit-load-off-onto 'w 0 31 gpr-off 17)
+           (xa-be-a64-emit-load-off-onto 'w 0 31 src-off 17)
            (cons (list 'ubfm 0 0 61 60))
            (xa-be-a64-emit-store-off-onto 'x 0 29 slot-off 17)
-           (xa-be-a64-tramp-marshal-args (cdr params)
-             (fx+ idx 1)
-             (fx+ gidx 1)
-             fidx
-             base)))
+           (xa-be-a64-tramp-marshal-args-cls (cdr params)
+             (cdr cls-list)
+             base
+             frame-sz)))
         ((equal fty "bool")
          (->> acc
-           (xa-be-a64-emit-load-off-onto 'b 0 31 gpr-off 17)
+           (xa-be-a64-emit-load-off-onto 'b 0 31 src-off 17)
            (cons (list 'adr-ldr-x 16 "rt_val_t"))
            (cons (list 'movz 17 7 0))
            (cons (list 'cmp-i 0 0))
            (cons (list 'csel 0 16 17 "ne"))
            (xa-be-a64-emit-store-off-onto 'x 0 29 slot-off 17)
-           (xa-be-a64-tramp-marshal-args (cdr params)
-             (fx+ idx 1)
-             (fx+ gidx 1)
-             fidx
-             base)))
+           (xa-be-a64-tramp-marshal-args-cls (cdr params)
+             (cdr cls-list)
+             base
+             frame-sz)))
         ((equal fty "f64")
          (->> acc
-           (xa-be-a64-emit-load-off-onto 'd 0 31 fpr-off 17)
+           (xa-be-a64-emit-load-off-onto 'd 0 31 src-off 17)
            (cons (list 'bl "rt_ffi_box_f64"))
            (xa-be-a64-emit-store-off-onto 'x 0 29 slot-off 17)
-           (xa-be-a64-tramp-marshal-args (cdr params)
-             (fx+ idx 1)
-             gidx
-             (fx+ fidx 1)
-             base)))
+           (xa-be-a64-tramp-marshal-args-cls (cdr params)
+             (cdr cls-list)
+             base
+             frame-sz)))
         ((equal fty "f32")
          (->> acc
-           (xa-be-a64-emit-load-off-onto 's 0 31 fpr-off 17)
+           (xa-be-a64-emit-load-off-onto 's 0 31 src-off 17)
            (cons (list 'fcvt-ds 0 0))
            (cons (list 'bl "rt_ffi_box_f64"))
            (xa-be-a64-emit-store-off-onto 'x 0 29 slot-off 17)
-           (xa-be-a64-tramp-marshal-args (cdr params)
-             (fx+ idx 1)
-             gidx
-             (fx+ fidx 1)
-             base)))
+           (xa-be-a64-tramp-marshal-args-cls (cdr params)
+             (cdr cls-list)
+             base
+             frame-sz)))
         ((equal fty "c-str")
          (->> acc
-           (xa-be-a64-emit-load-off-onto 'x 0 31 gpr-off 17)
+           (xa-be-a64-emit-load-off-onto 'x 0 31 src-off 17)
            (cons (list 'bl "rt_ffi_cstr_to_val"))
            (xa-be-a64-emit-store-off-onto 'x 0 29 slot-off 17)
-           (xa-be-a64-tramp-marshal-args (cdr params)
-             (fx+ idx 1)
-             (fx+ gidx 1)
-             fidx
-             base)))
+           (xa-be-a64-tramp-marshal-args-cls (cdr params)
+             (cdr cls-list)
+             base
+             frame-sz)))
         (t (error (cat "xa-be-a64-emit-export-c-tramp: unsupported FFI param type: " (str fty))))))))
 
 ;; Reload marshaled Alien `val`s from counted GC slots into `x0..x7` (and `[x28 + 512..]` if >8 args).
@@ -22265,14 +22365,31 @@
      (cons (list 'fmov-dx 0 31) acc))
     (t (cons (list 'movz 0 0 0) acc))))
 
-;; Emit an AArch64 C-ABI export trampoline targeting resolved AIR label alien-fn-lbl, with hard-terminated
-;; counted Alien frame (`[tramp_fp]=0`), root scrubbing, reentrant TC save/restore, and x18 preservation.
-(def xa-be-a64-emit-export-c-tramp-lbl (export-decl lib-pfx tgt-desc alien-fn-lbl)
-  (let* ((c-sym (xa-ffi-exp-c-sym export-decl))
-         (alien-fn (if (stringp alien-fn-lbl) alien-fn-lbl (str (xa-ffi-exp-alien-fn export-decl))))
-         (params (xa-ffi-exp-params export-decl))
-         (ret-ty (xa-ffi-exp-ret export-decl))
-         (m (xa-list-len params))
+;; Standalone TC acquisition onto acc: x0 = rt_sa_main_tc only when sp lies inside the registered main-thread stack
+;; [TC[504] - 64 KiB, rt_sa_main_sp_hi), else branch to fail-lbl (never trusts the caller's callee-saved x28).
+(def xa-be-a64-tramp-sa-tc-onto (c-sym fail-lbl acc)
+  (let ((ok-lbl (cat ".Ltramp_saok_" c-sym)))
+    (->> acc
+      (cons (list 'adr-ldr-x 0 "rt_sa_main_tc"))
+      (cons (list 'cbz 0 fail-lbl))
+      (cons (list 'adr-ldr-x 17 "rt_sa_main_sp_hi"))
+      (cons (list 'add-i 16 31 0))
+      (cons (list 'cmp-r 16 17))
+      (cons (list 'bcond "hs" fail-lbl))
+      (cons (list 'ldr-x 17 0 504))
+      (cons (list 'movz 9 1 1))
+      (cons (list 'cmp-r 17 9))
+      (cons (list 'bcond "lo" ok-lbl))
+      (cons (list 'sub-r 17 17 9))
+      (cons (list 'cmp-r 16 17))
+      (cons (list 'bcond "lo" fail-lbl))
+      (cons (list 'lbl ok-lbl)))))
+
+;; Emit an AArch64 C-ABI entry trampoline (shared by export-c and static ffi-callback thunks) for 0..16 params.
+;; Preserves x18; uses rt_lib_attach_tc (pthread_getspecific) in --lib mode or the main-thread stack anchor standalone.
+(def xa-be-a64-emit-c-tramp-core (c-sym alien-fn params ret-ty lib-p tgt-desc)
+  (let* ((m (xa-list-len params))
+         (cls-list (xa-be-a64-classify-args params tgt-desc 0))
          (gc-bytes (xa-be-a64-align-up (fx* (fx+ m 3) 8) 16))
          (tramp-fp-off (fx- gc-bytes 16))
          (base gc-bytes)
@@ -22297,9 +22414,11 @@
          (a3 (xa-be-a64-tramp-save-regs 'd c-fprs a2))
          (a4 (xa-be-a64-tramp-save-regs 'x in-gprs a3))
          (a5 (xa-be-a64-tramp-save-regs 'd in-fprs a4))
-         ;; 2. Acquire thread TC (returns NULL on init/attach failure)
-         (a6 (->> a5
-               (cons (list 'bl "rt_lib_attach_tc"))
+         ;; 2. Acquire thread TC (via rt_lib_attach_tc in --lib mode, or the main-thread stack anchor in standalone mode)
+         (a5b (if lib-p
+                (cons (list 'bl "rt_lib_attach_tc") a5)
+                (xa-be-a64-tramp-sa-tc-onto c-sym fail-lbl a5)))
+         (a6 (->> a5b
                (cons (list 'cbz 0 fail-lbl))
                (cons (list 'mov-rr 28 0))
                (xa-be-a64-emit-load-off-onto 'x 27 28 70016 17)
@@ -22359,9 +22478,9 @@
                (cons (list 'adr-lbl 16 "rt_bad_ret"))
                (cons (list 'str-x 16 10 24))
                (cons (list 'str-x 10 28 208))))
-         ;; 6. Marshal args -> GC slots, load Alien args, call alien-fn, marshal return
+         ;; 6. Marshal args (registers + stack) -> GC slots, load Alien args, call alien-fn, marshal return
          (a10 (->> a9
-                (xa-be-a64-tramp-marshal-args params 0 0 0 base)
+                (xa-be-a64-tramp-marshal-args-cls params cls-list base frame-sz)
                 (xa-be-a64-tramp-load-alien-args 0 m)
                 (cons (list 'bl alien-fn))
                 (xa-be-a64-tramp-marshal-ret ret-ty ret-off)))
@@ -22418,6 +22537,37 @@
                 (xa-be-a64-emit-add-off-onto 31 31 frame-sz 17)
                 (cons (list 'ret)))))
     (reverse a15)))
+
+;; Emit an AArch64 C-ABI export trampoline with explicit lib-p mode and resolved AIR function label.
+(def xa-be-a64-emit-export-c-tramp-lbl-opts (export-decl lib-pfx tgt-desc alien-fn-lbl lib-p)
+  (let* ((c-sym (xa-ffi-exp-c-sym export-decl))
+         (alien-fn (if (stringp alien-fn-lbl) alien-fn-lbl (str (xa-ffi-exp-alien-fn export-decl))))
+         (params (xa-ffi-exp-params export-decl))
+         (ret-ty (xa-ffi-exp-ret export-decl)))
+    (xa-be-a64-emit-c-tramp-core c-sym alien-fn params ret-ty lib-p tgt-desc)))
+
+;; Emit an AArch64 C-ABI export trampoline targeting resolved AIR label alien-fn-lbl (defaults to --lib mode).
+(def xa-be-a64-emit-export-c-tramp-lbl (export-decl lib-pfx tgt-desc alien-fn-lbl)
+  (xa-be-a64-emit-export-c-tramp-lbl-opts export-decl lib-pfx tgt-desc alien-fn-lbl t))
+
+;; Tail-recursively emit AArch64 internal-linkage C-ABI trampolines for static ffi-callback descriptors.
+(def xa-be-a64-emit-callback-tramps-loop (cbs lib-p tgt-desc fn-lbl-map acc)
+  (if (null cbs)
+    (reverse acc)
+    (let* ((cb (car cbs))
+           (cb-lbl (nth 0 cb))
+           (afn (nth 1 cb))
+           (params (nth 2 cb))
+           (ret-ty (nth 3 cb))
+           (k (string-downcase (str afn)))
+           (hit (if (null fn-lbl-map) nil (xa-sb-get k fn-lbl-map)))
+           (flbl (if (null hit) (xa-be-a64-fn-lbl k fn-lbl-map) (car (cdr hit))))
+           (tir (xa-be-a64-emit-c-tramp-core cb-lbl flbl params ret-ty lib-p tgt-desc)))
+      (xa-be-a64-emit-callback-tramps-loop (cdr cbs) lib-p tgt-desc fn-lbl-map (xa-rev-prepend tir acc)))))
+
+;; Emit AArch64 static internal-linkage C-ABI callback trampolines for all ffi-callback descriptors.
+(def xa-be-a64-emit-callback-tramps (cbs lib-p tgt-desc fn-lbl-map)
+  (xa-be-a64-emit-callback-tramps-loop cbs lib-p tgt-desc fn-lbl-map nil))
 
 ;; Emit an AArch64 C-ABI export trampoline using the export-decl's alien-fn name directly.
 (def xa-be-a64-emit-export-c-tramp (export-decl lib-pfx tgt-desc)

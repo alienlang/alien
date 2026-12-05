@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 1033 fns, 0 structs | 6 effectful]
+// [Alien pure view (js) | 1046 fns, 0 structs | 6 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -19266,118 +19266,257 @@ function xaBeA64EmitCallRt(dsts, args, locMap, vmap, fr, valtbl, dataMap, st) {
   return xaBeA64EmitCallRtEx(dsts, args, locMap, vmap, fr, valtbl, dataMap, null, st);
 }
 
-/** Split a list into `(cons (take n xs) (drop n xs))` without recursion overflow. */
-function xaBeA64SplitAtLoop(xs, n, acc) {
-  if (((xs === null) || (n <= 0n))) {
-    return cons(reverse(acc), xs);
+/** Materialize `sp + off` into GPR rd (using `add rd, sp, #0` for off 0 since `mov` from sp needs the add form). */
+function xaBeA64EmitSpAddr(rd, off, st) {
+  if ((off === 0n)) {
+    return xaBeA64Emit([sym("add-i"), rd, 31n, 0n], st);
   } else {
-    return xaBeA64SplitAtLoop(tail(xs), al_wrap((n - 1n)), cons(head(xs), acc));
+    return xaBeA64EmitAddOff(rd, 31n, off, 17n, st);
   }
 }
 
-/** Store promoted Darwin ARM64 variadic tail arguments at `[sp + 0]`, `[sp + 8]`, ... using scratch x16/d16. */
-function xaBeA64EmitDarwinVarargsLoop(vargs, idx, valtbl, locMap, vmap, fr, dataMap, st) {
-  if ((vargs === null)) {
-    return st;
+/** Normalize an FFI type token (symbol/string/c-fn AST) to a lowercase string or the c-fn AST itself. */
+function xaBeA64FfiNormTy(ty) {
+  if (symbolp(ty)) {
+    return stringDowncase(String(ty));
+  } else if (stringp(ty)) {
+    return stringDowncase(ty);
   } else {
-    const op = head(vargs);
-    const oty = xaAirVOpType(op, valtbl);
-    const off = al_wrap((idx * 8n));
-    const st1 = (al_equal(oty, "f64") ? (() => {
-      const __th_1 = st;
-      const __th_2 = xaBeA64LoadOpFpr(op, 16n, locMap, vmap, fr, dataMap, __th_1);
-      return xaBeA64EmitStoreOff(sym("d"), 16n, 31n, off, 17n, __th_2);
-    })() : (al_equal(oty, "f32") ? (() => {
-      const __th_1 = st;
-      const __th_2 = xaBeA64LoadOpFprTyped(op, "f32", 16n, locMap, vmap, fr, dataMap, __th_1);
-      const __th_3 = xaBeA64Emit([sym("fcvt-ds"), 16n, 16n], __th_2);
-      return xaBeA64EmitStoreOff(sym("d"), 16n, 31n, off, 17n, __th_3);
-    })() : (() => {
-      const __th_1 = st;
-      const __th_2 = xaBeA64LoadOpGpr(op, 16n, locMap, vmap, fr, null, dataMap, __th_1);
-      return xaBeA64EmitStoreOff(sym("x"), 16n, 31n, off, 17n, __th_2);
-    })()));
-    return xaBeA64EmitDarwinVarargsLoop(tail(vargs), al_wrap((idx + 1n)), valtbl, locMap, vmap, fr, dataMap, st1);
+    return ty;
   }
 }
 
-/** Load fixed C-ABI arguments into `x0..x7` / `d0..d7` (rejecting stack-spilled fixed args so x28 is never touched). */
-function xaBeA64EmitExtFixedArgs(fargs, valtbl, locMap, vmap, fr, dataMap, st) {
-  const sp = xaBeA64SplitCallArgs(fargs, 0n, 0n, 0n, vmap, valtbl, locMap, null, null, null);
-  const regPairs = nth(0n, sp);
-  const immRegs = nth(1n, sp);
-  const extras = nth(2n, sp);
-  if ((!(extras === null))) {
-    throw new Error("A64 call.ext/call.ext.raw exceeds register-only C-ABI arg limit (8 GPR / 8 FPR)");
+/** Extract the FFI type from a `(name . ty)` (extern/export) or `(name ty)` (callback descriptor) parameter entry. */
+function xaBeA64FfiParamTy(p) {
+  if ((!pairp(p))) {
+    return xaBeA64FfiNormTy(p);
+  } else if (al_truthy(xaFfiCFnTyP(p))) {
+    return p;
+  } else if (al_truthy(xaFfiCFnTyP(tail(p)))) {
+    return tail(p);
+  } else if (pairp(tail(p))) {
+    return xaBeA64FfiNormTy(head(tail(p)));
   } else {
-    const movs = xaBeA64ResolveParcopyFast(regPairs);
-    if ((pairp(movs) && al_eq(head(movs), sym("err")))) {
-      throw new Error(("A64 call.ext parcopy error: " + nth(1n, movs)));
+    return xaBeA64FfiNormTy(tail(p));
+  }
+}
+
+/** Convert FFI parameter entries of either shape to canonical `(name . ty)` pairs for `xa-ffi-classify-args`. */
+function xaBeA64FfiCanonParamsLoop(ps, idx, acc) {
+  if ((ps === null)) {
+    return reverse(acc);
+  } else {
+    const p = head(ps);
+    const nm = (pairp(p) ? String(head(p)) : ("a" + String(idx)));
+    return xaBeA64FfiCanonParamsLoop(tail(ps), al_wrap((idx + 1n)), cons(cons(nm, xaBeA64FfiParamTy(p)), acc));
+  }
+}
+
+/** Look up an `extern-c` declaration matching `c-name` inside `exts`, returning its param list or nil. */
+function xaBeA64FindExternParams(cName, exts) {
+  if ((exts === null)) {
+    return null;
+  } else if (al_equal(xaFfiExtCSym(head(exts)), cName)) {
+    return xaFfiExtParams(head(exts));
+  } else {
+    return xaBeA64FindExternParams(cName, tail(exts));
+  }
+}
+
+/** Build a list of FFI type descriptors for `cargs` from `extern-c` metadata or AIR operand types. */
+function xaBeA64ExtArgTysLoop(cargs, extPs, valtbl, acc) {
+  if ((cargs === null)) {
+    return reverse(acc);
+  } else {
+    const op = head(cargs);
+    const ty = (
+      pairp(extPs)
+        ? xaBeA64FfiParamTy(head(extPs))
+        : (() => {
+          const oty = xaAirVOpType(op, valtbl);
+          if ((oty === null)) {
+            return "i64";
+          } else {
+            return oty;
+          }
+        })()
+    );
+    const nextPs = (pairp(extPs) ? tail(extPs) : null);
+    return xaBeA64ExtArgTysLoop(tail(cargs), nextPs, valtbl, cons(ty, acc));
+  }
+}
+
+/** Classify AArch64 FFI arguments via `xa-ffi-classify-args`, failing closed on unexpected shapes. */
+function xaBeA64ClassifyArgs(params, tgtDesc, nfixed) {
+  if ((params === null)) {
+    return null;
+  } else {
+    const td = ((tgtDesc === null) ? xaTgtLookup("aarch64-linux") : tgtDesc);
+    const res = xaFfiClassifyArgs(xaBeA64FfiCanonParamsLoop(params, 0n, null), td, nfixed);
+    if ((pairp(res) && (xaListLen(res) === xaListLen(params)))) {
+      return res;
     } else {
-      const __th_1 = st;
-      const __th_2 = xaBeA64EmitParcopyMovs(movs, fr, __th_1);
-      return xaBeA64LoadImmCallArgs(immRegs, locMap, vmap, fr, dataMap, __th_2);
+      throw new Error("xa-be-a64-classify-args: xa-ffi-classify-args returned invalid classification");
     }
   }
 }
 
+/** Compute the maximum byte offset + slot size across all stack-classified AArch64 C-ABI arguments. */
+function xaBeA64StackArgBytesLoop(clsList, appleP, mx) {
+  if ((clsList === null)) {
+    return mx;
+  } else {
+    const e = head(clsList);
+    if (al_equal(nth(1n, e), "stack")) {
+      const end = al_wrap((nth(2n, e) + (al_truthy(appleP) ? nth(3n, e) : 8n)));
+      return xaBeA64StackArgBytesLoop(tail(clsList), appleP, ((end > mx) ? end : mx));
+    } else {
+      return xaBeA64StackArgBytesLoop(tail(clsList), appleP, mx);
+    }
+  }
+}
+
+/** Store all stack-spilled `call.ext`/`call.ext.raw` arguments at `[sp + slot]` using scratch x16/x17/d30. */
+function xaBeA64EmitExtStackArgsLoop(clsList, cargs, argTys, appleP, nfixed, locMap, vmap, fr, dataMap, st) {
+  if ((clsList === null)) {
+    return st;
+  } else {
+    const e = head(clsList);
+    const idx = nth(0n, e);
+    const cls = nth(1n, e);
+    const off = nth(2n, e);
+    const sz = nth(3n, e);
+    if ((!(al_equal(cls, "stack")))) {
+      return xaBeA64EmitExtStackArgsLoop(tail(clsList), cargs, argTys, appleP, nfixed, locMap, vmap, fr, dataMap, st);
+    } else {
+      const op = nth(idx, cargs);
+      const fty = nth(idx, argTys);
+      const varP = (al_truthy(appleP) ? (al_bool((nfixed > 0n)) && al_bool((idx >= nfixed))) : null);
+      const st1 = (al_equal(fty, "f64") ? (() => {
+        const __th_1 = st;
+        const __th_2 = xaBeA64LoadOpFpr(op, 30n, locMap, vmap, fr, dataMap, __th_1);
+        return xaBeA64EmitStoreOff(sym("d"), 30n, 31n, off, 17n, __th_2);
+      })() : (al_equal(fty, "f32") ? (
+        al_truthy(varP)
+          ? (() => {
+            const __th_1 = st;
+            const __th_2 = xaBeA64LoadOpFprTyped(op, "f32", 30n, locMap, vmap, fr, dataMap, __th_1);
+            const __th_3 = xaBeA64Emit([sym("fcvt-ds"), 30n, 30n], __th_2);
+            return xaBeA64EmitStoreOff(sym("d"), 30n, 31n, off, 17n, __th_3);
+          })()
+          : (() => {
+            const __th_1 = st;
+            const __th_2 = xaBeA64LoadOpFprTyped(op, "f32", 30n, locMap, vmap, fr, dataMap, __th_1);
+            return xaBeA64EmitStoreOff(sym("s"), 30n, 31n, off, 17n, __th_2);
+          })()
+      ) : (() => {
+        const wk = ((!al_truthy(appleP)) ? sym("x") : ((sz === 1n) ? sym("b") : ((sz === 4n) ? sym("w") : sym("x"))));
+        const __th_1 = st;
+        const __th_2 = xaBeA64LoadOpGpr(op, 16n, locMap, vmap, fr, null, dataMap, __th_1);
+        return xaBeA64EmitStoreOff(wk, 16n, 31n, off, 17n, __th_2);
+      })()));
+      return xaBeA64EmitExtStackArgsLoop(tail(clsList), cargs, argTys, appleP, nfixed, locMap, vmap, fr, dataMap, st1);
+    }
+  }
+}
+
+/** Partition register-classified C-ABI arguments into parcopy register pairs and immediate loads. */
+function xaBeA64ExtRegPairsLoop(clsList, cargs, vmap, locMap, regPairs, immRegs) {
+  if ((clsList === null)) {
+    return cons(reverse(regPairs), reverse(immRegs));
+  } else {
+    const e = head(clsList);
+    const idx = nth(0n, e);
+    const cls = nth(1n, e);
+    const slot = nth(2n, e);
+    if ((al_equal(cls, "gpr") || al_equal(cls, "fpr"))) {
+      const op = nth(idx, cargs);
+      const tag = xaAirVOpTag(op);
+      const dstReg = (
+        al_equal(cls, "fpr")
+          ? nth(slot, ["d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7"])
+          : nth(slot, ["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"])
+      );
+      if (al_eq(tag, sym("var"))) {
+        const loc0 = locMap.get(vmap.get(xaAirVOpArg1(op)));
+        return xaBeA64ExtRegPairsLoop(tail(clsList), cargs, vmap, locMap, cons(cons(dstReg, loc0), regPairs), immRegs);
+      } else {
+        return xaBeA64ExtRegPairsLoop(tail(clsList), cargs, vmap, locMap, regPairs, cons(cons(dstReg, op), immRegs));
+      }
+    } else {
+      return xaBeA64ExtRegPairsLoop(tail(clsList), cargs, vmap, locMap, regPairs, immRegs);
+    }
+  }
+}
+
+/** Load register-classified C-ABI arguments into `x0..x7` / `d0..d7` via parallel copy. */
+function xaBeA64EmitExtRegArgs(clsList, cargs, locMap, vmap, fr, dataMap, st) {
+  const pr = xaBeA64ExtRegPairsLoop(clsList, cargs, vmap, locMap, null, null);
+  const regPairs = head(pr);
+  const immRegs = tail(pr);
+  const movs = xaBeA64ResolveParcopyFast(regPairs);
+  if ((pairp(movs) && al_eq(head(movs), sym("err")))) {
+    throw new Error(("A64 call.ext parcopy error: " + nth(1n, movs)));
+  } else {
+    const __th_1 = st;
+    const __th_2 = xaBeA64EmitParcopyMovs(movs, fr, __th_1);
+    return xaBeA64LoadImmCallArgs(immRegs, locMap, vmap, fr, dataMap, __th_2);
+  }
+}
+
 /**
- * Lower `call.ext` (raw-p=nil) or `call.ext.raw` (raw-p=t) with Darwin variadic stack args and FP-segment chaining.
+ * Lower `call.ext` (raw-p=nil) or `call.ext.raw` (raw-p=t) with 0..16 Linux/Apple stack args and one combined 16B-aligned frame.
  * Never touches x18; `call.ext.raw` performs zero x28/x27/x26/TC[70056] access.
  */
-function xaBeA64EmitCallExt(rawP, dsts, args, locMap, vmap, fr, valtbl, dataMap, tgtDesc, st) {
+function xaBeA64EmitCallExt(rawP, dsts, args, locMap, vmap, fr, valtbl, dataMap, cmodC, tgtDesc, st) {
   const cName = xaAirVCalleeName(args);
   const nfixed = xaAirVOpArg1(nth(1n, args));
   const cargs = tail(tail(args));
   const argc = xaListLen(cargs);
   const appleP = ((!(tgtDesc === null)) ? xaTgtAppleP(tgtDesc) : null);
-  const varOnStackP = (al_truthy(appleP) ? (al_bool((nfixed > 0n)) && al_bool((argc > nfixed))) : null);
-  const parts = (al_truthy(varOnStackP) ? xaBeA64SplitAtLoop(cargs, nfixed, null) : cons(cargs, null));
-  const fixedArgs = head(parts);
-  const varArgs = tail(parts);
-  const nvar = (al_truthy(varOnStackP) ? al_wrap((argc - nfixed)) : 0n);
-  const varBytes = (al_truthy(varOnStackP) ? xaBeA64AlignUp(al_wrap((nvar * 8n)), 16n) : 0n);
-  const st1 = (
+  const ffi = ((cmodC === null) ? null : xaCmodFfi(cmodC));
+  const exts = (pairp(ffi) ? head(ffi) : null);
+  const extPs0 = (al_truthy(rawP) ? null : xaBeA64FindExternParams(cName, exts));
+  const extPs = (((!(extPs0 === null)) && (xaListLen(extPs0) === argc)) ? extPs0 : null);
+  const argTys = xaBeA64ExtArgTysLoop(cargs, extPs, valtbl, null);
+  const clsList = xaBeA64ClassifyArgs(argTys, tgtDesc, nfixed);
+  const rawSpill = xaBeA64StackArgBytesLoop(clsList, appleP, 0n);
+  const spillBytes = ((rawSpill > 0n) ? xaBeA64AlignUp(rawSpill, 16n) : 0n);
+  const fpSegBytes = (al_truthy(rawP) ? 0n : 16n);
+  const totalFrame = al_wrap((spillBytes + fpSegBytes));
+  const st1 = ((totalFrame > 0n) ? xaBeA64EmitAddOff(31n, 31n, al_wrap((0n - totalFrame)), 17n, st) : st);
+  const st2 = (
     al_truthy(rawP)
-      ? st
+      ? st1
       : (() => {
-        const __th_1 = st;
-        const __th_2 = xaBeA64Emit([sym("sub-i"), 31n, 31n, 16n], __th_1);
-        const __th_3 = xaBeA64EmitLoadOff(sym("x"), 16n, 28n, 70056n, 17n, __th_2);
-        const __th_4 = xaBeA64Emit([sym("stp-off"), 16n, 29n, 31n, 0n], __th_3);
-        const __th_5 = xaBeA64Emit([sym("add-i"), 16n, 31n, 0n], __th_4);
+        const __th_1 = st1;
+        const __th_2 = xaBeA64EmitLoadOff(sym("x"), 16n, 28n, 70056n, 17n, __th_1);
+        const __th_3 = xaBeA64EmitStoreOff(sym("x"), 16n, 31n, spillBytes, 17n, __th_2);
+        const __th_4 = xaBeA64EmitStoreOff(sym("x"), 29n, 31n, al_wrap((spillBytes + 8n)), 17n, __th_3);
+        const __th_5 = xaBeA64EmitSpAddr(16n, spillBytes, __th_4);
         const __th_6 = xaBeA64EmitStoreOff(sym("x"), 16n, 28n, 70056n, 17n, __th_5);
         const __th_7 = xaBeA64EmitStoreOff(sym("x"), 27n, 28n, 70016n, 17n, __th_6);
         return xaBeA64EmitStoreOff(sym("x"), 26n, 28n, 70024n, 17n, __th_7);
       })()
   );
-  const st2 = (
-    al_truthy(varOnStackP)
-      ? (() => {
-        const __th_1 = st1;
-        const __th_2 = xaBeA64EmitAddOff(31n, 31n, al_wrap((0n - varBytes)), 17n, __th_1);
-        return xaBeA64EmitDarwinVarargsLoop(varArgs, 0n, valtbl, locMap, vmap, fr, dataMap, __th_2);
-      })()
-      : st1
-  );
   const st3 = (() => {
     const __th_1 = st2;
-    const __th_2 = xaBeA64EmitExtFixedArgs(fixedArgs, valtbl, locMap, vmap, fr, dataMap, __th_1);
-    return xaBeA64Emit([sym("bl"), cName], __th_2);
+    const __th_2 = xaBeA64EmitExtStackArgsLoop(clsList, cargs, argTys, appleP, nfixed, locMap, vmap, fr, dataMap, __th_1);
+    const __th_3 = xaBeA64EmitExtRegArgs(clsList, cargs, locMap, vmap, fr, dataMap, __th_2);
+    return xaBeA64Emit([sym("bl"), cName], __th_3);
   })();
-  const st4 = (al_truthy(varOnStackP) ? xaBeA64EmitAddOff(31n, 31n, varBytes, 17n, st3) : st3);
-  const st5 = (
+  const st4 = (
     al_truthy(rawP)
-      ? st4
+      ? st3
       : (() => {
-        const __th_1 = st4;
+        const __th_1 = st3;
         const __th_2 = xaBeA64EmitLoadOff(sym("x"), 27n, 28n, 70016n, 17n, __th_1);
         const __th_3 = xaBeA64EmitLoadOff(sym("x"), 26n, 28n, 70024n, 17n, __th_2);
-        const __th_4 = xaBeA64Emit([sym("ldr-x"), 16n, 31n, 0n], __th_3);
-        const __th_5 = xaBeA64EmitStoreOff(sym("x"), 16n, 28n, 70056n, 17n, __th_4);
-        return xaBeA64Emit([sym("add-i"), 31n, 31n, 16n], __th_5);
+        const __th_4 = xaBeA64EmitLoadOff(sym("x"), 16n, 31n, spillBytes, 17n, __th_3);
+        return xaBeA64EmitStoreOff(sym("x"), 16n, 28n, 70056n, 17n, __th_4);
       })()
   );
+  const st5 = ((totalFrame > 0n) ? xaBeA64EmitAddOff(31n, 31n, totalFrame, 17n, st4) : st4);
   if ((dsts === null)) {
     return st5;
   } else {
@@ -21088,7 +21227,7 @@ function xaBeA64LowerInst(ins, ipos, airFn, ctx, st) {
     {
       const cmodC = ((al_len(ctx) > 13n) ? al_at(ctx, 13n) : null);
       const td = ((cmodC === null) ? null : xaCmodTargetDesc(cmodC));
-      return xaBeA64EmitCallExt(al_eq(opsym, sym("call.ext.raw")), dsts, args, locMap, vmap, fr, valtbl, dataMap, td, st);
+      return xaBeA64EmitCallExt(al_eq(opsym, sym("call.ext.raw")), dsts, args, locMap, vmap, fr, valtbl, dataMap, cmodC, td, st);
     }
     case sym("call.clo"):
     case sym("h.mv.call"):
@@ -37320,68 +37459,71 @@ function xaBeA64TrampInitGcSlots(i, m, acc) {
   }
 }
 
-/** Marshal incoming C arguments from `[sp + base + 160..287]` into Alien `val`s stored in counted GC slots. */
-function xaBeA64TrampMarshalArgs(params, idx, gidx, fidx, base, acc) {
-  if ((params === null)) {
+/** Marshal incoming C arguments (0..16 params, registers + stack slots) into Alien `val`s in counted GC slots. */
+function xaBeA64TrampMarshalArgsCls(params, clsList, base, frameSz, acc) {
+  if (((params === null) || (clsList === null))) {
     return acc;
   } else {
     const p = head(params);
-    const fty = (pairp(p) ? tail(p) : p);
+    const fty = xaBeA64FfiParamTy(p);
+    const e = head(clsList);
+    const idx = nth(0n, e);
+    const cls = nth(1n, e);
+    const slot = nth(2n, e);
     const slotOff = al_wrap((-16n - al_wrap((idx * 8n))));
-    const gprOff = al_wrap((base + al_wrap((160n + al_wrap((gidx * 8n))))));
-    const fprOff = al_wrap((base + al_wrap((224n + al_wrap((fidx * 8n))))));
+    const srcOff = (al_equal(cls, "gpr") ? al_wrap((base + al_wrap((160n + al_wrap((slot * 8n)))))) : (al_equal(cls, "fpr") ? al_wrap((base + al_wrap((224n + al_wrap((slot * 8n)))))) : al_wrap((frameSz + slot))));
     if (al_equal(fty, "i64")) {
       const __th_1 = acc;
-      const __th_2 = xaBeA64EmitLoadOffOnto(sym("x"), 0n, 31n, gprOff, 17n, __th_1);
+      const __th_2 = xaBeA64EmitLoadOffOnto(sym("x"), 0n, 31n, srcOff, 17n, __th_1);
       const __th_3 = cons([sym("bl"), "rt_ffi_i64_to_val"], __th_2);
       const __th_4 = xaBeA64EmitStoreOffOnto(sym("x"), 0n, 29n, slotOff, 17n, __th_3);
-      return xaBeA64TrampMarshalArgs(tail(params), al_wrap((idx + 1n)), al_wrap((gidx + 1n)), fidx, base, __th_4);
-    } else if ((al_equal(fty, "u64") || al_equal(fty, "c-ptr"))) {
+      return xaBeA64TrampMarshalArgsCls(tail(params), tail(clsList), base, frameSz, __th_4);
+    } else if ((al_equal(fty, "u64") || al_equal(fty, "c-ptr") || al_truthy(xaFfiCFnTyP(fty)))) {
       const __th_1 = acc;
-      const __th_2 = xaBeA64EmitLoadOffOnto(sym("x"), 0n, 31n, gprOff, 17n, __th_1);
+      const __th_2 = xaBeA64EmitLoadOffOnto(sym("x"), 0n, 31n, srcOff, 17n, __th_1);
       const __th_3 = cons([sym("bl"), "rt_ffi_u64_to_val"], __th_2);
       const __th_4 = xaBeA64EmitStoreOffOnto(sym("x"), 0n, 29n, slotOff, 17n, __th_3);
-      return xaBeA64TrampMarshalArgs(tail(params), al_wrap((idx + 1n)), al_wrap((gidx + 1n)), fidx, base, __th_4);
+      return xaBeA64TrampMarshalArgsCls(tail(params), tail(clsList), base, frameSz, __th_4);
     } else if (al_equal(fty, "i32")) {
       const __th_1 = acc;
-      const __th_2 = xaBeA64EmitLoadOffOnto(sym("sw"), 0n, 31n, gprOff, 17n, __th_1);
+      const __th_2 = xaBeA64EmitLoadOffOnto(sym("sw"), 0n, 31n, srcOff, 17n, __th_1);
       const __th_3 = cons([sym("ubfm"), 0n, 0n, 61n, 60n], __th_2);
       const __th_4 = xaBeA64EmitStoreOffOnto(sym("x"), 0n, 29n, slotOff, 17n, __th_3);
-      return xaBeA64TrampMarshalArgs(tail(params), al_wrap((idx + 1n)), al_wrap((gidx + 1n)), fidx, base, __th_4);
+      return xaBeA64TrampMarshalArgsCls(tail(params), tail(clsList), base, frameSz, __th_4);
     } else if (al_equal(fty, "u32")) {
       const __th_1 = acc;
-      const __th_2 = xaBeA64EmitLoadOffOnto(sym("w"), 0n, 31n, gprOff, 17n, __th_1);
+      const __th_2 = xaBeA64EmitLoadOffOnto(sym("w"), 0n, 31n, srcOff, 17n, __th_1);
       const __th_3 = cons([sym("ubfm"), 0n, 0n, 61n, 60n], __th_2);
       const __th_4 = xaBeA64EmitStoreOffOnto(sym("x"), 0n, 29n, slotOff, 17n, __th_3);
-      return xaBeA64TrampMarshalArgs(tail(params), al_wrap((idx + 1n)), al_wrap((gidx + 1n)), fidx, base, __th_4);
+      return xaBeA64TrampMarshalArgsCls(tail(params), tail(clsList), base, frameSz, __th_4);
     } else if (al_equal(fty, "bool")) {
       const __th_1 = acc;
-      const __th_2 = xaBeA64EmitLoadOffOnto(sym("b"), 0n, 31n, gprOff, 17n, __th_1);
+      const __th_2 = xaBeA64EmitLoadOffOnto(sym("b"), 0n, 31n, srcOff, 17n, __th_1);
       const __th_3 = cons([sym("adr-ldr-x"), 16n, "rt_val_t"], __th_2);
       const __th_4 = cons([sym("movz"), 17n, 7n, 0n], __th_3);
       const __th_5 = cons([sym("cmp-i"), 0n, 0n], __th_4);
       const __th_6 = cons([sym("csel"), 0n, 16n, 17n, "ne"], __th_5);
       const __th_7 = xaBeA64EmitStoreOffOnto(sym("x"), 0n, 29n, slotOff, 17n, __th_6);
-      return xaBeA64TrampMarshalArgs(tail(params), al_wrap((idx + 1n)), al_wrap((gidx + 1n)), fidx, base, __th_7);
+      return xaBeA64TrampMarshalArgsCls(tail(params), tail(clsList), base, frameSz, __th_7);
     } else if (al_equal(fty, "f64")) {
       const __th_1 = acc;
-      const __th_2 = xaBeA64EmitLoadOffOnto(sym("d"), 0n, 31n, fprOff, 17n, __th_1);
+      const __th_2 = xaBeA64EmitLoadOffOnto(sym("d"), 0n, 31n, srcOff, 17n, __th_1);
       const __th_3 = cons([sym("bl"), "rt_ffi_box_f64"], __th_2);
       const __th_4 = xaBeA64EmitStoreOffOnto(sym("x"), 0n, 29n, slotOff, 17n, __th_3);
-      return xaBeA64TrampMarshalArgs(tail(params), al_wrap((idx + 1n)), gidx, al_wrap((fidx + 1n)), base, __th_4);
+      return xaBeA64TrampMarshalArgsCls(tail(params), tail(clsList), base, frameSz, __th_4);
     } else if (al_equal(fty, "f32")) {
       const __th_1 = acc;
-      const __th_2 = xaBeA64EmitLoadOffOnto(sym("s"), 0n, 31n, fprOff, 17n, __th_1);
+      const __th_2 = xaBeA64EmitLoadOffOnto(sym("s"), 0n, 31n, srcOff, 17n, __th_1);
       const __th_3 = cons([sym("fcvt-ds"), 0n, 0n], __th_2);
       const __th_4 = cons([sym("bl"), "rt_ffi_box_f64"], __th_3);
       const __th_5 = xaBeA64EmitStoreOffOnto(sym("x"), 0n, 29n, slotOff, 17n, __th_4);
-      return xaBeA64TrampMarshalArgs(tail(params), al_wrap((idx + 1n)), gidx, al_wrap((fidx + 1n)), base, __th_5);
+      return xaBeA64TrampMarshalArgsCls(tail(params), tail(clsList), base, frameSz, __th_5);
     } else if (al_equal(fty, "c-str")) {
       const __th_1 = acc;
-      const __th_2 = xaBeA64EmitLoadOffOnto(sym("x"), 0n, 31n, gprOff, 17n, __th_1);
+      const __th_2 = xaBeA64EmitLoadOffOnto(sym("x"), 0n, 31n, srcOff, 17n, __th_1);
       const __th_3 = cons([sym("bl"), "rt_ffi_cstr_to_val"], __th_2);
       const __th_4 = xaBeA64EmitStoreOffOnto(sym("x"), 0n, 29n, slotOff, 17n, __th_3);
-      return xaBeA64TrampMarshalArgs(tail(params), al_wrap((idx + 1n)), al_wrap((gidx + 1n)), fidx, base, __th_4);
+      return xaBeA64TrampMarshalArgsCls(tail(params), tail(clsList), base, frameSz, __th_4);
     } else {
       throw new Error(("xa-be-a64-emit-export-c-tramp: unsupported FFI param type: " + String(fty)));
     }
@@ -37452,15 +37594,35 @@ function xaBeA64TrampZeroRet(retTy, acc) {
 }
 
 /**
- * Emit an AArch64 C-ABI export trampoline targeting resolved AIR label alien-fn-lbl, with hard-terminated
- * counted Alien frame (`[tramp_fp]=0`), root scrubbing, reentrant TC save/restore, and x18 preservation.
+ * Standalone TC acquisition onto acc: x0 = rt_sa_main_tc only when sp lies inside the registered main-thread stack
+ * [TC[504] - 64 KiB, rt_sa_main_sp_hi), else branch to fail-lbl (never trusts the caller's callee-saved x28).
  */
-function xaBeA64EmitExportCTrampLbl(exportDecl, libPfx, tgtDesc, alienFnLbl) {
-  const cSym = xaFfiExpCSym(exportDecl);
-  const alienFn = (stringp(alienFnLbl) ? alienFnLbl : String(xaFfiExpAlienFn(exportDecl)));
-  const params = xaFfiExpParams(exportDecl);
-  const retTy = xaFfiExpRet(exportDecl);
+function xaBeA64TrampSaTcOnto(cSym, failLbl, acc) {
+  const okLbl = (".Ltramp_saok_" + cSym);
+  const __th_1 = acc;
+  const __th_2 = cons([sym("adr-ldr-x"), 0n, "rt_sa_main_tc"], __th_1);
+  const __th_3 = cons([sym("cbz"), 0n, failLbl], __th_2);
+  const __th_4 = cons([sym("adr-ldr-x"), 17n, "rt_sa_main_sp_hi"], __th_3);
+  const __th_5 = cons([sym("add-i"), 16n, 31n, 0n], __th_4);
+  const __th_6 = cons([sym("cmp-r"), 16n, 17n], __th_5);
+  const __th_7 = cons([sym("bcond"), "hs", failLbl], __th_6);
+  const __th_8 = cons([sym("ldr-x"), 17n, 0n, 504n], __th_7);
+  const __th_9 = cons([sym("movz"), 9n, 1n, 1n], __th_8);
+  const __th_10 = cons([sym("cmp-r"), 17n, 9n], __th_9);
+  const __th_11 = cons([sym("bcond"), "lo", okLbl], __th_10);
+  const __th_12 = cons([sym("sub-r"), 17n, 17n, 9n], __th_11);
+  const __th_13 = cons([sym("cmp-r"), 16n, 17n], __th_12);
+  const __th_14 = cons([sym("bcond"), "lo", failLbl], __th_13);
+  return cons([sym("lbl"), okLbl], __th_14);
+}
+
+/**
+ * Emit an AArch64 C-ABI entry trampoline (shared by export-c and static ffi-callback thunks) for 0..16 params.
+ * Preserves x18; uses rt_lib_attach_tc (pthread_getspecific) in --lib mode or the main-thread stack anchor standalone.
+ */
+function xaBeA64EmitCTrampCore(cSym, alienFn, params, retTy, libP, tgtDesc) {
   const m = xaListLen(params);
+  const clsList = xaBeA64ClassifyArgs(params, tgtDesc, 0n);
   const gcBytes = xaBeA64AlignUp(al_wrap((al_wrap((m + 3n)) * 8n)), 16n);
   const trampFpOff = al_wrap((gcBytes - 16n));
   const base = gcBytes;
@@ -37486,13 +37648,17 @@ function xaBeA64EmitExportCTrampLbl(exportDecl, libPfx, tgtDesc, alienFnLbl) {
   const a3 = xaBeA64TrampSaveRegs(sym("d"), cFprs, a2);
   const a4 = xaBeA64TrampSaveRegs(sym("x"), inGprs, a3);
   const a5 = xaBeA64TrampSaveRegs(sym("d"), inFprs, a4);
+  const a5b = (
+    al_truthy(libP)
+      ? cons([sym("bl"), "rt_lib_attach_tc"], a5)
+      : xaBeA64TrampSaTcOnto(cSym, failLbl, a5)
+  );
   const a6 = (() => {
-    const __th_1 = a5;
-    const __th_2 = cons([sym("bl"), "rt_lib_attach_tc"], __th_1);
-    const __th_3 = cons([sym("cbz"), 0n, failLbl], __th_2);
-    const __th_4 = cons([sym("mov-rr"), 28n, 0n], __th_3);
-    const __th_5 = xaBeA64EmitLoadOffOnto(sym("x"), 27n, 28n, 70016n, 17n, __th_4);
-    return xaBeA64EmitLoadOffOnto(sym("x"), 26n, 28n, 70024n, 17n, __th_5);
+    const __th_1 = a5b;
+    const __th_2 = cons([sym("cbz"), 0n, failLbl], __th_1);
+    const __th_3 = cons([sym("mov-rr"), 28n, 0n], __th_2);
+    const __th_4 = xaBeA64EmitLoadOffOnto(sym("x"), 27n, 28n, 70016n, 17n, __th_3);
+    return xaBeA64EmitLoadOffOnto(sym("x"), 26n, 28n, 70024n, 17n, __th_4);
   })();
   const a7 = (() => {
     const __th_1 = a6;
@@ -37552,7 +37718,7 @@ function xaBeA64EmitExportCTrampLbl(exportDecl, libPfx, tgtDesc, alienFnLbl) {
   })();
   const a10 = (() => {
     const __th_1 = a9;
-    const __th_2 = xaBeA64TrampMarshalArgs(params, 0n, 0n, 0n, base, __th_1);
+    const __th_2 = xaBeA64TrampMarshalArgsCls(params, clsList, base, frameSz, __th_1);
     const __th_3 = xaBeA64TrampLoadAlienArgs(0n, m, __th_2);
     const __th_4 = cons([sym("bl"), alienFn], __th_3);
     return xaBeA64TrampMarshalRet(retTy, retOff, __th_4);
@@ -37609,6 +37775,43 @@ function xaBeA64EmitExportCTrampLbl(exportDecl, libPfx, tgtDesc, alienFnLbl) {
     return cons([sym("ret")], __th_7);
   })();
   return reverse(a15);
+}
+
+/** Emit an AArch64 C-ABI export trampoline with explicit lib-p mode and resolved AIR function label. */
+function xaBeA64EmitExportCTrampLblOpts(exportDecl, libPfx, tgtDesc, alienFnLbl, libP) {
+  const cSym = xaFfiExpCSym(exportDecl);
+  const alienFn = (stringp(alienFnLbl) ? alienFnLbl : String(xaFfiExpAlienFn(exportDecl)));
+  const params = xaFfiExpParams(exportDecl);
+  const retTy = xaFfiExpRet(exportDecl);
+  return xaBeA64EmitCTrampCore(cSym, alienFn, params, retTy, libP, tgtDesc);
+}
+
+/** Emit an AArch64 C-ABI export trampoline targeting resolved AIR label alien-fn-lbl (defaults to --lib mode). */
+function xaBeA64EmitExportCTrampLbl(exportDecl, libPfx, tgtDesc, alienFnLbl) {
+  return xaBeA64EmitExportCTrampLblOpts(exportDecl, libPfx, tgtDesc, alienFnLbl, true);
+}
+
+/** Tail-recursively emit AArch64 internal-linkage C-ABI trampolines for static ffi-callback descriptors. */
+function xaBeA64EmitCallbackTrampsLoop(cbs, libP, tgtDesc, fnLblMap, acc) {
+  if ((cbs === null)) {
+    return reverse(acc);
+  } else {
+    const cb = head(cbs);
+    const cbLbl = nth(0n, cb);
+    const afn = nth(1n, cb);
+    const params = nth(2n, cb);
+    const retTy = nth(3n, cb);
+    const k = stringDowncase(String(afn));
+    const hit = ((fnLblMap === null) ? null : xaSbGet(k, fnLblMap));
+    const flbl = ((hit === null) ? xaBeA64FnLbl(k, fnLblMap) : head(tail(hit)));
+    const tir = xaBeA64EmitCTrampCore(cbLbl, flbl, params, retTy, libP, tgtDesc);
+    return xaBeA64EmitCallbackTrampsLoop(tail(cbs), libP, tgtDesc, fnLblMap, xaRevPrepend(tir, acc));
+  }
+}
+
+/** Emit AArch64 static internal-linkage C-ABI callback trampolines for all ffi-callback descriptors. */
+function xaBeA64EmitCallbackTramps(cbs, libP, tgtDesc, fnLblMap) {
+  return xaBeA64EmitCallbackTrampsLoop(cbs, libP, tgtDesc, fnLblMap, null);
 }
 
 /** Emit an AArch64 C-ABI export trampoline using the export-decl's alien-fn name directly. */

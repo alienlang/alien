@@ -8722,6 +8722,8 @@ func xanAuditExpr(expr any, bnd any, ctx any, allowed any, effects any, dmap any
 			}
 		} else if alHas(effects, hd) {
 			return alCons(nil, alCat("Purity violation in ", ctx, ": pure code cannot call effectful function ", alStr(hd)))
+		} else if (alEq(hd, alSym("ffi-callback")) && (!(alHas(bnd, hd)))) {
+			return alCons(nil, alCat("Purity violation in ", ctx, ": ffi-callback is an opaque !ffi effect (static C callback address) and is not modeled in pure verification; annotate the function !ffi"))
 		} else if (alTruthy(xanPureSpecialP(hd)) || alTruthy(xanPureBuiltinP(hd)) || alHas(allowed, hd)) {
 			return xanAuditExprList(alTail(expr), bnd, ctx, allowed, effects, dmap, smap, vmap, tctx)
 		} else {

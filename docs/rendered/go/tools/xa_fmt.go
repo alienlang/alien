@@ -1306,6 +1306,8 @@ func xafThreadBadHeadP(hn any) any {
 		alEqual(hn, "export") ||
 		alEqual(hn, "extern-c") ||
 		alEqual(hn, "export-c") ||
+		alEqual(hn, "ffi-callback") ||
+		alEqual(hn, "c-fn") ||
 		alEqual(hn, "setq") ||
 		alEqual(hn, "defvar") ||
 		alEqual(hn, "while") ||
@@ -12064,6 +12066,11 @@ func xafRunWaveT7SelfTests() any {
 		xafStUnchanged(
 			"ffi-extern-c-export-c-cap-preserve",
 			"(extern-c c-hypot \"hypot\" ((x f64) (y f64)) -> f64)\n(def my-norm ((x f64) (y f64)) -> f64 !ffi\n  (c-hypot x y))\n(def pure-add ((a i64) (b i64)) -> i64\n  (+ a b))\n(export-c \"exact_add\" pure-add ((a i64) (b i64)) -> i64)\n",
+			allFold,
+		),
+		xafStUnchanged(
+			"ffi-v2-c-fn-ffi-callback-preserve",
+			"(extern-c c-apply \"c_apply\" ((f (c-fn ((a i64) (b i64)) -> i64)) (x i64)) -> i64)\n(def add2 ((a i64) (b i64)) -> i64\n  (+ a b))\n(def run ((x i64)) -> i64 !ffi\n  (let* ((cb (ffi-callback add2 ((a i64) (b i64)) -> i64))\n         (r (c-apply cb x)))\n    (c-apply (ffi-callback add2 ((a i64) (b i64)) -> i64) r)))\n",
 			allFold,
 		),
 	)

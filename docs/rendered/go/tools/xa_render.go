@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1510 fns, 0 structs | 106 effectful]
+// [Alien pure view (go) | 1522 fns, 0 structs | 106 effectful]
 // effects: sys-exec=54, spawn=1
 package alien
 
@@ -12953,7 +12953,7 @@ func xarRenderModule(form any, stbl any, lang any, annotate any) any {
 
 // Map an Alien FFI boundary type name to its Rust C-ABI type string.
 func xarFfiRustTy(tname string) string {
-	if alEqual(tname, "i64") {
+	if (alEqual(tname, "i64") || alEqual(tname, "int")) {
 		return "i64"
 	} else if alEqual(tname, "u64") {
 		return "u64"
@@ -12985,9 +12985,195 @@ func xarFfiFmtParamsLoop(ps any, lang any, kw any, acc any) any {
 	} else {
 		p := alHead(ps)
 		pn := func() any { if (pairp(p) && symbolp(alHead(p))) { return xarSanitizeIdent(alStr(alHead(p)), lang, kw) }; return xarSanitizeIdent(alStr(p), lang, kw) }()
-		pt := func() any { if (pairp(p) && pairp(alTail(p))) { return stringDowncase(alStr(alHead(alTail(p)))) }; return "i64" }()
-		ts := func() any { if alEqual(lang, "rust") { return xarFfiRustTy(pt) }; return pt }()
+		pty := func() any { if (pairp(p) && pairp(alTail(p))) { return alHead(alTail(p)) }; return nil }()
+		ts := func() any {
+			if alTruthy(xarFfiCfnTyP(pty)) {
+				return xarFfiCfnText(pty, lang)
+			} else if (pty == nil) {
+				return "i64"
+			} else if alEqual(lang, "rust") {
+				return xarFfiRustTy(stringDowncase(alStr(pty)))
+			} else {
+				return stringDowncase(alStr(pty))
+			}
+		}()
 		return xarFfiFmtParamsLoop(alTail(ps), lang, kw, alCons(alCat(pn, ": ", ts), acc))
+	}
+}
+
+// Recognize a structured FFI v2 callback type `(c-fn ((p t) ...) -> ret)` in an extern-c parameter position.
+func xarFfiCfnTyP(ty any) bool {
+	return (pairp(ty) &&
+		symbolp(alHead(ty)) &&
+		alEqual(stringDowncase(alStr(alHead(ty))), "c-fn") &&
+		pairp(alTail(ty)) &&
+		pairp(alTail(alTail(ty))) &&
+		pairp(alTail(alTail(alTail(ty)))))
+}
+
+// Collect the member type spellings of a `c-fn` parameter list (Rust C-ABI types for `rust`, Alien names otherwise).
+func xarFfiCfnMemberTys(ps any, lang any, acc any) any {
+	if (!pairp(ps)) {
+		return reverse(acc)
+	} else {
+		p := alHead(ps)
+		t0 := func() any { if (pairp(p) && pairp(alTail(p))) { return stringDowncase(alStr(alHead(alTail(p)))) }; return "i64" }()
+		return xarFfiCfnMemberTys(
+			alTail(ps),
+			lang,
+			alCons(func() any { if alEqual(lang, "rust") { return xarFfiRustTy(t0) }; return t0 }(), acc),
+		)
+	}
+}
+
+// Render a `c-fn` callback type: a Rust `extern "C" fn(..) -> R` pointer type, or `c-fn(..) -> R` text in comments.
+func xarFfiCfnText(ty any, lang string) string {
+	ps := alHead(alTail(ty))
+	rty := stringDowncase(alStr(nth(3, ty)))
+	mts := stringJoin(xarFfiCfnMemberTys(ps, lang, nil), ", ")
+	if alEqual(lang, "rust") {
+		return alCat("extern \"C\" fn(", mts, ")", func() any { if alEqual(rty, "void") { return "" }; return alCat(" -> ", xarFfiRustTy(rty)) }())
+	} else {
+		return alCat("c-fn(", mts, ") -> ", rty)
+	}
+}
+
+// Render-side canonical callback signature text `t1,t2->ret` for an `ffi-callback` parameter list and return type.
+func xarFfiCbSigText(ps any, rty any) string {
+	return alCat(stringJoin(xarFfiCfnMemberTys(ps, "alien", nil), ","), "->", stringDowncase(alStr(rty)))
+}
+
+// Rewrite executable callbacks for target-language emitters, keeping syntax and data positions intact.
+func xarFfiCbNormExpr(e any) any {
+	if (!pairp(e)) {
+		return e
+	} else {
+		hd := alHead(e)
+		args := alTail(e)
+		hn := func() any { if symbolp(hd) { return stringDowncase(alStr(hd)) }; return "" }()
+		if (alEqual(hn, "quote") ||
+			alEqual(hn, "__xa_vec_lit") ||
+			alEqual(hn, "extern-c") ||
+			alEqual(hn, "export-c")) {
+			return e
+		} else if (alEqual(hn, "quasiquote") && pairp(args) && (alTail(args) == nil)) {
+			return []any{hd, xarFfiCbNormQq(alHead(args), 1)}
+		} else if (alEqual(hn, "ffi-callback") &&
+			(xarProperListLen(e) == 5) &&
+			symbolp(alHead(alTail(e))) &&
+			symbolp(nth(3, e)) &&
+			alEqual(alStr(nth(3, e)), "->")) {
+			return []any{hd, alHead(alTail(e)), xarFfiCbSigText(nth(2, e), nth(4, e))}
+		} else if ((alEqual(hn, "case") || alEqual(hn, "match")) && pairp(args)) {
+			return alCons(hd, alCons(xarFfiCbNormExpr(alHead(args)), xarFfiCbNormItems(alTail(args), nil)))
+		} else if alEqual(hn, "recv-match") {
+			return alCons(hd, xarFfiCbNormItems(args, nil))
+		} else if alEqual(hn, "cond") {
+			return alCons(hd, xarFfiCbNormClauses(args, nil))
+		} else if ((alEqual(hn, "let") || alEqual(hn, "let*") || alEqual(hn, "par-let")) && pairp(args)) {
+			return alCons(hd, alCons(xarFfiCbNormItems(alHead(args), nil), xarFfiCbNormList(alTail(args), nil)))
+		} else if ((alEqual(hn, "lambda") || alEqual(hn, "bind") || alEqual(hn, "mv-let")) && pairp(args)) {
+			return alCons(hd, alCons(alHead(args), xarFfiCbNormList(alTail(args), nil)))
+		} else if ((alEqual(hn, "def") ||
+				alEqual(hn, "def-") ||
+				alEqual(hn, "defun") ||
+				alEqual(hn, "defun-local") ||
+				alEqual(hn, "defmacro")) &&
+			pairp(args) &&
+			pairp(alTail(args))) {
+			return alCons(hd, alCons(alHead(args), alCons(alHead(alTail(args)), xarFfiCbNormList(alTail(alTail(args)), nil))))
+		} else {
+			return xarFfiCbNormList(e, nil)
+		}
+	}
+}
+
+// Walk quasiquoted data without rewriting it; only depth-one unquotes return to executable code.
+// local
+func xarFfiCbNormQq(e any, depth int64) any {
+	if (!pairp(e)) {
+		return e
+	} else {
+		hd := alHead(e)
+		args := alTail(e)
+		hn := func() any { if (symbolp(hd) && pairp(args) && (alTail(args) == nil)) { return stringDowncase(alStr(hd)) }; return "" }()
+		if alEqual(hn, "quasiquote") {
+			return []any{hd, xarFfiCbNormQq(alHead(args), alWrap((depth + 1)))}
+		} else if (alEqual(hn, "unquote") || alEqual(hn, "unquote-splicing")) {
+			return []any{
+				hd,
+				func() any { if (depth == 1) { return xarFfiCbNormExpr(alHead(args)) }; return xarFfiCbNormQq(alHead(args), alWrap((depth - 1))) }(),
+			}
+		} else {
+			return alCons(xarFfiCbNormQq(hd, depth), xarFfiCbNormQq(args, depth))
+		}
+	}
+}
+
+// Keep case keys, match patterns, and let binders opaque while normalizing each executable tail.
+// local
+func xarFfiCbNormItems(xs any, acc any) any {
+	if (!pairp(xs)) {
+		return xarFfiCbRevOnto(acc, xs)
+	} else {
+		it := alHead(xs)
+		item := func() any { if pairp(it) { return alCons(alHead(it), xarFfiCbNormList(alTail(it), nil)) }; return it }()
+		return xarFfiCbNormItems(alTail(xs), alCons(item, acc))
+	}
+}
+
+// Normalize each executable test and body in a cond clause, not the clause spine itself.
+// local
+func xarFfiCbNormClauses(xs any, acc any) any {
+	if (!pairp(xs)) {
+		return xarFfiCbRevOnto(acc, xs)
+	} else {
+		return xarFfiCbNormClauses(alTail(xs), alCons(xarFfiCbNormList(alHead(xs), nil), acc))
+	}
+}
+
+// Rewrite each element of (possibly improper) list `xs` with `xar-ffi-cb-norm-expr`, preserving any dotted tail.
+func xarFfiCbNormList(xs any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else if pairp(xs) {
+		return xarFfiCbNormList(alTail(xs), alCons(xarFfiCbNormExpr(alHead(xs)), acc))
+	} else {
+		return xarFfiCbRevOnto(acc, xarFfiCbNormExpr(xs))
+	}
+}
+
+// Cons reversed accumulator `racc` back onto tail `tl`, rebuilding a dotted list in original order.
+func xarFfiCbRevOnto(racc any, tl any) any {
+	if (racc == nil) {
+		return tl
+	} else {
+		return xarFfiCbRevOnto(alTail(racc), alCons(alHead(racc), tl))
+	}
+}
+
+// Test whether any `ffi-callback` head occurs in `stk` (iterative), so callback-free programs skip normalization.
+func xarFfiCbAnyP(stk any) bool {
+	if (stk == nil) {
+		return nil
+	} else {
+		e := alHead(stk)
+		if (!pairp(e)) {
+			return xarFfiCbAnyP(alTail(stk))
+		} else if (symbolp(alHead(e)) && alEqual(stringDowncase(alStr(alHead(e))), "ffi-callback")) {
+			return true
+		} else {
+			return xarFfiCbAnyP(alCons(alHead(e), alCons(alTail(e), alTail(stk))))
+		}
+	}
+}
+
+// Normalize `ffi-callback` forms in a whole program before rendering (identity when the program has none).
+func xarFfiCbNormForms(forms any) any {
+	if alTruthy(xarFfiCbAnyP([]any{forms})) {
+		return xarFfiCbNormList(forms, nil)
+	} else {
+		return forms
 	}
 }
 
@@ -15665,7 +15851,7 @@ func xarPyNeedsFutureAnnP(body any, stbl any) any {
 // Full rendering pipeline: match normalization, pre-scan, injective mangling, PascalCase collision
 // fix, TS import disambiguation, banner, body, minimal `al_*` prelude, and UTF-8 byte escaping.
 func xarRenderProgramWithCases(forms0 any, lang any, annotate any, cases any, docmap any) any {
-	forms := func() any { if alEqual(lang, "compact") { return forms0 }; return xarMnormForms(forms0, lang) }()
+	forms := func() any { if alEqual(lang, "compact") { return forms0 }; return xarMnormForms(xarFfiCbNormForms(forms0), lang) }()
 	return xarRenderProgramDispatch(forms, lang, annotate, cases, docmap)
 }
 
@@ -30803,7 +30989,11 @@ func xarCppPartitionScope(forms any, idx any, rawVals any, p1 any, p2 any, split
 				return xarCppPartitionScope(rem, alWrap((idx + 1)), rawVals, alCons(alCons(idx, f), p1), p2, splitMods)
 			}
 		} else if (alTruthy(xarCppTypeDeclFormP(f)) ||
-			(alTruthy(isPair) && (alEqual(hn, "import") || alEqual(hn, "export")))) {
+			(alTruthy(isPair) &&
+				(alEqual(hn, "import") ||
+					alEqual(hn, "export") ||
+					alEqual(hn, "extern-c") ||
+					alEqual(hn, "export-c")))) {
 			return xarCppPartitionScope(rem, alWrap((idx + 1)), rawVals, alCons(alCons(idx, f), p1), p2, splitMods)
 		} else {
 			return xarCppPartitionScope(rem, alWrap((idx + 1)), rawVals, p1, alCons(alCons(idx, f), p2), splitMods)

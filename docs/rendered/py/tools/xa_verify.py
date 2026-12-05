@@ -7093,6 +7093,11 @@ def xan_audit_expr(expr, bnd, ctx, allowed, effects, dmap, smap, vmap, tctx):
                 )(xan_items_has_adt_p(items, vmap)))
         elif (hd in effects):
             return cons(None, ("Purity violation in " + ctx + ": pure code cannot call effectful function " + str(hd)))
+        elif (al_eq(hd, sym("ffi-callback")) and (not (hd in bnd))):
+            return cons(
+                None,
+                ("Purity violation in " + ctx + ": ffi-callback is an opaque !ffi effect (static C callback address) and is not modeled in pure verification; annotate the function !ffi")
+            )
         elif (al_truthy(xan_pure_special_p(hd)) or al_truthy(xan_pure_builtin_p(hd)) or (hd in allowed)):
             return xan_audit_expr_list(tail(expr), bnd, ctx, allowed, effects, dmap, smap, vmap, tctx)
         else:

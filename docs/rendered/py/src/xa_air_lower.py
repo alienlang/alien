@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 898 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 901 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -6237,6 +6237,8 @@ def xa_air_l_eval_call(expr, env, in_tail, want_mv, kstk, st):
             elif (al_num_eq(c0, 95) and al_equal(hn, "__xa_vec_lit")):
                 r = xa_air_l_emit_vec_data(xa_air_list_to_vec(args), st)
                 return xa_air_l_return([sym("ok"), head(r)], in_tail, want_mv, kstk, tail(r))
+            elif (al_num_eq(c0, 95) and al_equal(hn, "__xa_ffi_cb")):
+                return xa_air_l_lower_ffi_cb(expr, in_tail, want_mv, kstk, st)
             elif (al_num_eq(c0, 95) and al_equal(hn, "__xa_uniq")):
                 if (argc < 2):
                     return xa_air_l_cont([sym("err"), "air-lower: malformed __xa_uniq"], kstk, st)
@@ -8738,8 +8740,40 @@ def xa_air_l_ext_marshal_one(v, ty, st):
         return xa_air_l_emit1("fa", "i64", "call.rt", [[sym("imm-sym"), "rt_ffi_val_to_bool"], [sym("var"), v]], st)
     elif al_equal(ty, "c-str"):
         return xa_air_l_emit1("fa", "i64", "call.rt", [[sym("imm-sym"), "rt_ffi_val_to_cstr_buf"], [sym("var"), v]], st)
+    elif al_truthy(xa_ffi_c_fn_ty_p(ty)):
+        return xa_air_l_emit1("fa", "i64", "call.rt", [[sym("imm-sym"), "rt_ffi_val_to_u64"], [sym("var"), v]], st)
     else:
         return xa_air_l_emit1("fa", "i64", "call.rt", [[sym("imm-sym"), "rt_ffi_val_to_i64"], [sym("var"), v]], st)
+
+# Lower a canonical `(__xa_ffi_cb "afn" "names" "sig")` form to the address of its static C-ABI trampoline label
+# (`l.sym.addr`, privileged) boxed as a `c-ptr` value; the label comes from the module callback table seeded in data-tbl.
+def xa_air_l_lower_ffi_cb(expr, in_tail, want_mv, kstk, st):
+    if (not al_truthy(xa_ffi_cb_canon_p(expr))):
+        return xa_air_l_cont([sym("err"), "air-lower: malformed internal ffi-callback form"], kstk, st)
+    else:
+        cb = xa_ffi_cb_decode(expr)
+        lbl = xa_air_l_st_datatbl(st).get(("CB:" + xa_ffi_cb_sig_key(nth(1, cb), nth(2, cb), nth(3, cb))))
+        if (not stringp(lbl)):
+            return xa_air_l_cont([sym("err"), ("air-lower: ffi-callback trampoline label not registered for " + nth(1, cb))], kstk, st)
+        else:
+            st0 = xa_air_l_st_add_cap(st, 512)
+            ra = xa_air_l_emit1("cba", "i64", "l.sym.addr", [[sym("imm-sym"), lbl]], st0)
+            rv = xa_air_l_emit1("cbv", "val", "call.rt", [[sym("imm-sym"), "rt_ffi_u64_to_val"], [sym("var"), head(ra)]], tail(ra))
+            return xa_air_l_return([sym("ok"), head(rv)], in_tail, want_mv, kstk, tail(rv))
+
+# Seed a lowering data table with `"CB:<sig-key>" -> "__alien_cb_<N>_<fn>"` entries from a callback key map.
+def xa_air_l_seed_cb_tbl(ks, cb_map, tbl):
+    if (ks is None):
+        return tbl
+    else:
+        return xa_air_l_seed_cb_tbl(tail(ks), cb_map, map_put(tbl, ("CB:" + head(ks)), cb_map.get(head(ks))))
+
+# Build the initial lowering data table holding the module's callback labels (empty map when there are none).
+def xa_air_l_cb_data_tbl(cb_map):
+    if ((cb_map is None) or al_num_eq(al_len(cb_map), 0)):
+        return {}
+    else:
+        return xa_air_l_seed_cb_tbl(map_keys(cb_map), cb_map, {})
 
 # Tail-recursively marshal all evaluated Alien arguments of an `extern-c` call into raw AIR operands, counting `c-str` args.
 def xa_air_l_ext_marshal_args(vnames, params, acc, cstr_cnt, st):
@@ -8769,7 +8803,8 @@ def xa_air_l_ext_emit_cleanups(cnt, st):
     else:
         return xa_air_l_ext_emit_cleanups(al_wrap((cnt - 1)), xa_air_l_emit_0("call.rt", [[sym("imm-sym"), "rt_ffi_cleanup_pop_one"]], st))
 
-# Unmarshal the raw C-ABI return value of `call.ext` back into a tagged Alien `val`.
+# Unmarshal the raw C-ABI return value of `call.ext` back into a tagged Alien `val` (a C `bool` keeps only its
+# ABI-defined low byte, so garbage above bit 7 in x0/rax never reads as true).
 def xa_air_l_ext_unmarshal_ret(rty, raw_v, st):
     if al_equal(rty, "void"):
         return xa_air_l_emit_nil(st)
@@ -8831,20 +8866,22 @@ def xa_air_l_cmod_add_externs(exts, fn_sigs):
 
 # Lower a module's top-level S-expression forms into an AIR-H module, supporting custom entry name,
 # pure-closure flag, and external function signatures.
-def xa_air_lower_mod_forms_ext(mod_name, forms, top_fn_name, pure_clo_verified, ext_sigs):
+def xa_air_lower_mod_forms_ext(mod_name, forms0, top_fn_name, pure_clo_verified, ext_sigs):
     mn = (lambda s: (s if stringp(s) else "module"))(xa_air_ident_str(mod_name))
     tfn = ("xa_main" if (top_fn_name is None) else (top_fn_name if (stringp(top_fn_name) and (al_len(top_fn_name) > 0)) else (lambda ts: (ts if stringp(ts) else "xa_main"))(xa_air_ident_str(top_fn_name))))
-    if (not al_truthy(xa_air_proper_list_p(forms))):
+    if (not al_truthy(xa_air_proper_list_p(forms0))):
         return xa_air_err("air-lower: forms must be a proper list")
     else:
+        forms = head(xa_ffi_cb_rewrite_body(forms0))
+        cb_map = tail(xa_ffi_collect_callbacks_forms(forms))
         sr = xa_air_l_scan_top_loop(forms, ({} if (ext_sigs is None) else ext_sigs), None, None, tfn)
         if al_truthy(xa_air_err_p(sr)):
             return sr
         else:
             fn_sigs = nth(0, tail(sr))
             defs = nth(1, tail(sr))
-            has_ext = xa_air_l_has_extern_c_sigs_p(fn_sigs)
-            st0 = xa_air_l_mk_st(fn_sigs, {}, None, 0)
+            has_ext = al_or(xa_air_l_has_extern_c_sigs_p(fn_sigs), lambda: al_bool((al_len(cb_map) > 0)))
+            st0 = xa_air_l_mk_st(fn_sigs, xa_air_l_cb_data_tbl(cb_map), None, 0)
             st0a = xa_air_l_st_set_opts(st0, pure_clo_verified, None, None, tfn)
             lr = xa_air_l_lower_defs_loop(defs, st0a, None)
             if al_truthy(xa_air_err_p(lr)):
@@ -12010,8 +12047,10 @@ def xa_air_l_lower_mod_cmod_opts(cmod, top_fn, opts):
     else:
         fn_sigs = nth(0, tail(sr))
         defs = nth(1, tail(sr))
-        has_ext = xa_air_l_has_extern_c_sigs_p(fn_sigs)
-        st0 = xa_air_l_mk_st(fn_sigs, {}, None, 0)
+        cb_map = xa_ffi_collect_callback_map(cmod)
+        has_cb = (al_bool((not (cb_map is None))) and al_bool((al_len(cb_map) > 0)))
+        has_ext = al_or(xa_air_l_has_extern_c_sigs_p(fn_sigs), lambda: has_cb)
+        st0 = xa_air_l_mk_st(fn_sigs, xa_air_l_cb_data_tbl(cb_map), None, 0)
         st0a = xa_air_l_st_set_opts(st0, pure_clo_verified, None, None, tfn)
         lr = xa_air_l_lower_defs_loop(defs, st0a, None)
         if al_truthy(xa_air_err_p(lr)):
