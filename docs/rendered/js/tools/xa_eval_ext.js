@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 1114 fns, 0 structs | 145 effectful]
+// [Alien pure view (js) | 1115 fns, 0 structs | 145 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -20715,6 +20715,26 @@ function xaeBBytesFindByte(args, genv) {
   }
 }
 
+/** Dispatch bounded scans after checking offsets with native fixnum semantics. */
+function xaeBBoundedScan(args, name, mode) {
+  if (al_eq(mode, sym("find"))) {
+    xaeArity4(args, name);
+  } else {
+    xaeArity3(args, name);
+  }
+  const b = (al_eq(mode, sym("find")) ? xaeExpectCidx(nth(3n, args), name) : 0n);
+  const s = xaeExpectStr(head(args), name);
+  const i = xaeExpectCidx(head(tail(args)), name);
+  const end = xaeExpectCidx(nth(2n, args), name);
+  if (al_eq(mode, sym("find"))) {
+    return bytesFindByteIn(s, i, end, b);
+  } else if (al_eq(mode, sym("special"))) {
+    return bytesFindJsonSpecial(s, i, end);
+  } else {
+    return bytesSkipJsonWs(s, i, end);
+  }
+}
+
 xaeDefBBytesAt(xaeBBytesI64At, "bytes-i64-at", 8n, bytesI64At);
 
 /**
@@ -21633,6 +21653,22 @@ function xaeDispatchPure2(bname, argVals, genv) {
     case sym("bytes-find-byte"):
     {
       return xaeBBytesFindByte(argVals, genv);
+    }
+    case sym("bytes-find-byte-in"):
+    {
+      return xaeBBoundedScan(argVals, "bytes-find-byte-in", sym("find"));
+    }
+    case sym("bytes-find-json-special"):
+    {
+      return xaeBBoundedScan(argVals, "bytes-find-json-special", sym("special"));
+    }
+    case sym("bytes-skip-json-ws"):
+    {
+      return xaeBBoundedScan(argVals, "bytes-skip-json-ws", sym("ws"));
+    }
+    case sym("bytes-span-eq"):
+    {
+      return xaeBStringEqAt(argVals, genv);
     }
     case sym("bytes-i64-at"):
     {
@@ -22839,6 +22875,10 @@ function xaeMakeEnvEx(isChild) {
     sym("bytes-scan-atom"),
     sym("bytes-find-byte"),
     sym("bytes-i64-at"),
+    sym("bytes-find-byte-in"),
+    sym("bytes-find-json-special"),
+    sym("bytes-skip-json-ws"),
+    sym("bytes-span-eq"),
     sym("slice"),
     sym("slicep"),
     sym("slice-len"),

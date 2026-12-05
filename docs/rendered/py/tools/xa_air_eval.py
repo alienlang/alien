@@ -5302,6 +5302,12 @@ def xaire_byte_op(key: str):
             return ["rt_b_bytes_scan_atom", 2, sym("atom")]
         case "bytes-find-byte" | "rt_b_bytes_find_byte":
             return ["rt_b_bytes_find_byte", 3, sym("find")]
+        case "bytes-find-byte-in" | "rt_b_bytes_find_byte_in":
+            return ["rt_b_bytes_find_byte_in", 4, sym("find-in")]
+        case "bytes-find-json-special" | "rt_b_bytes_find_json_special":
+            return ["rt_b_bytes_find_json_special", 3, sym("special")]
+        case "bytes-skip-json-ws" | "rt_b_bytes_skip_json_ws":
+            return ["rt_b_bytes_skip_json_ws", 3, sym("json-ws")]
         case "bytes-write-file" | "rt_b_bytes_write_file":
             return ["rt_b_bytes_write_file", 3, sym("write")]
         case _:
@@ -5345,6 +5351,24 @@ def xaire_byte_indexed(op: str, width: Any, text: str, args: XaaeAnyList, dgen: 
             return (None, [sym("trap"), "type", "Expected integer"])
         else:
             return (True, [xaire_wrap_arena(bytes_patch_u32(text, i, (n % 4294967296)), astk)])
+    elif (al_eq(op, sym("find-in")) or al_eq(op, sym("special")) or al_eq(op, sym("json-ws"))):
+        ok_end, end = xaire_deref_mem(head(tail(args)), dgen, mem)
+        if (ok_end is None):
+            return (None, end)
+        elif (not al_truthy(xaire_fixnum_p(end))):
+            return (None, [sym("trap"), "bounds", "Index out of bounds"])
+        elif al_eq(op, sym("special")):
+            return (True, [bytes_find_json_special(text, i, end)])
+        elif al_eq(op, sym("json-ws")):
+            return (True, [bytes_skip_json_ws(text, i, end)])
+        else:
+            ok_byte, n = xaire_deref_mem(nth(2, args), dgen, mem)
+            if (ok_byte is None):
+                return (None, n)
+            elif (not al_truthy(xaire_fixnum_p(n))):
+                return (None, [sym("trap"), "bounds", "Index out of bounds"])
+            else:
+                return (True, [bytes_find_byte_in(text, i, end, n)])
     elif al_eq(op, sym("find")):
         ok_byte, n = xaire_deref_mem(head(tail(args)), dgen, mem)
         if (ok_byte is None):
@@ -8939,7 +8963,7 @@ def xaire_call_builtin_vals(bname: str, vals: XaaeAnyList, st: XaaeState):
         return xaire_call_rt("rt_b_vec_ref", vals, st)
     elif al_equal(bname, "vec-set"):
         return xaire_call_rt("rt_b_vec_set", vals, st)
-    elif al_equal(bname, "string-eq-at"):
+    elif (al_equal(bname, "string-eq-at") or al_equal(bname, "bytes-span-eq")):
         return xaire_call_rt("rt_b_string_eq_at", vals, st)
     elif al_equal(bname, "string-join"):
         return xaire_call_rt("rt_b_string_join", vals, st)

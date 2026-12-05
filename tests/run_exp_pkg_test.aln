@@ -265,11 +265,78 @@
       (cons bin (append rt-flags (list "--call" "atomic-long-basename" "--args" (format-sexp (list tmp-dir)))))
       nil "ATOMIC_LONG_BASENAME_OK" tally)))
 
+;; Require a nonzero exit with the intended error rather than accepting an unrelated failure.
+(def run-strbuf-error ((repo-dir str) (desc str) argv (message str) tally) (!io !exec)
+  (let* ((res (sh/exec-in-dir repo-dir nil argv ""))
+         (out (cat (at res 1) (at res 2))))
+    (if (and (not (fx= (at res 0) 0)) (s/contains out message))
+      (progn (print (cat "[PASS] " desc)) (cons (fx+ (car tally) 1) (cdr tally)))
+      (progn (print (cat "[FAIL] " desc)) (print out) (cons (car tally) (fx+ (cdr tally) 1))))))
+
+;; Check invalid capacity and invalid span on the same native binaries.
+(def run-strbuf-errors ((repo-dir str) (base str) argv tally) (!io !exec)
+  (->> tally
+    (run-strbuf-error repo-dir (cat base " invalid capacity")
+      (append argv (list "--call" "bad-cap" "--args" "(-1)")) "Index out of bounds")
+    (run-strbuf-error repo-dir (cat base " invalid slice")
+      (append argv (list "--call" "bad-slice" "--args" "(2 1)")) "Index out of bounds")))
+
+;; Exercise a gradual parameter and result boundary, without a builtin operation checking the value first.
+(def run-strbuf-guard ((repo-dir str) (alien str) (tmp-dir str) prefix target (opt str) tally) (!io !fs-ro !exec)
+  (let* ((base (cat "strbuf guard " (cat (if (null target) "native" (car (cdr target))) opt)))
+         (bin (sh/path-join tmp-dir base))
+         (built (run-marker-check repo-dir (cat base " build")
+                  (append (list alien opt "--caps" "none" "--file" "tests/exp_strbuf_guard_test.aln" "--bin" bin) target)
+                  nil nil tally))
+         (argv (append prefix (list bin "--gc-size" "65536"))))
+    (if (not (sh/file-p bin)) built
+      (->> built
+        (run-strbuf-error repo-dir (cat base " return")
+          (append argv (list "--call" "bad-result")) "type error")
+        (run-strbuf-error repo-dir (cat base " parameter")
+          (append argv (list "--call" "bad-param" "--args" "(\"wrong\")")) "type error")))))
+
+;; Build and run each new primitive suite with optional AArch64 user-mode emulation.
+(def run-byte-a64 ((repo-dir str) (alien str) (tmp-dir str) (qemu str) (suite str) (opt str) tally) (!io !fs-ro !exec)
+  (let* ((base (cat suite " aarch64 " opt))
+         (bin (sh/path-join tmp-dir (cat suite opt)))
+         (built (run-marker-check repo-dir (cat base " build")
+                  (list alien "--lib-dir" "lib" "--target" "aarch64-linux" "--caps" "none"
+                        "--strict-types" opt "--file" (cat "tests/" (cat suite ".aln")) "--bin" bin)
+                  nil nil tally)))
+    (if (not (sh/file-p bin)) built
+      (let* ((argv (list qemu bin "--gc-size" "65536"))
+             (ran (->> built
+                    (run-marker-check repo-dir base (list qemu bin "--call" "main") nil "ALL_TESTS_PASSED")
+                    (run-marker-check repo-dir (cat base " GC64K")
+                      (append argv (list "--call" "main")) nil "ALL_TESTS_PASSED"))))
+        (if (equal suite "exp_strbuf_test") (run-strbuf-errors repo-dir base argv ran) ran)))))
+
+;; Skip AArch64 checks explicitly when neither QEMU binary is available.
+(def run-bytes-a64 ((repo-dir str) (alien str) (tmp-dir str) tally) (!io !fs-ro !exec)
+  (let ((qemu (or (sh/which "qemu-aarch64") (sh/which "qemu-aarch64-static"))))
+    (if (null qemu)
+      (progn (print "[SKIP] bounded bytes and strbuf aarch64: qemu-aarch64 not found") tally)
+      (->> tally
+        (run-byte-a64 repo-dir alien tmp-dir qemu "exp_bounded_bytes_test" "-O1")
+        (run-byte-a64 repo-dir alien tmp-dir qemu "exp_bounded_bytes_test" "-O2")
+        (run-byte-a64 repo-dir alien tmp-dir qemu "exp_strbuf_test" "-O1")
+        (run-byte-a64 repo-dir alien tmp-dir qemu "exp_strbuf_test" "-O2")
+        (run-strbuf-guard repo-dir alien tmp-dir (list qemu) (list "--target" "aarch64-linux") "-O1")
+        (run-strbuf-guard repo-dir alien tmp-dir (list qemu) (list "--target" "aarch64-linux") "-O2")))))
+
 ;; Section fastpaths: cross-library fast-path checks, atomic replacement at NAME_MAX, and the deleted-cwd contract.
 (def run-fastpaths (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
   (let ((b1 (sh/path-join tmp-dir "fastpaths_o1")))
     (->> tally
       (run-modes repo-dir alien "exp_lib_fastpaths" "tests/exp_lib_fastpaths_test.aln" nil "ALL_TESTS_PASSED" (all-modes))
+      (run-modes repo-dir alien "bounded bytes" "tests/exp_bounded_bytes_test.aln"
+        (list "--caps" "none" "--strict-types") "ALL_TESTS_PASSED" (all-modes))
+      (run-modes repo-dir alien "strbuf" "tests/exp_strbuf_test.aln"
+        (list "--caps" "none" "--strict-types") "ALL_TESTS_PASSED" (all-modes))
+      (run-strbuf-guard repo-dir alien tmp-dir nil nil "-O1")
+      (run-strbuf-guard repo-dir alien tmp-dir nil nil "-O2")
+      (run-bytes-a64 repo-dir alien tmp-dir)
       (build-fastpaths repo-dir alien "-O1" (list "-O1") b1)
       (run-atomic-long-basename repo-dir tmp-dir "-O1" b1 nil)
       (run-atomic-long-basename repo-dir tmp-dir "-O1 GC64K" b1 (list "--gc-size" "65536"))

@@ -6681,7 +6681,10 @@ xaire_byte_op(Key) ->
         AlCase_9 when AlCase_9 =:= "bytes-skip-ws"; AlCase_9 =:= "rt_b_bytes_skip_ws" -> ["rt_b_bytes_skip_ws", 2, ws];
         AlCase_10 when AlCase_10 =:= "bytes-scan-atom"; AlCase_10 =:= "rt_b_bytes_scan_atom" -> ["rt_b_bytes_scan_atom", 2, atom];
         AlCase_11 when AlCase_11 =:= "bytes-find-byte"; AlCase_11 =:= "rt_b_bytes_find_byte" -> ["rt_b_bytes_find_byte", 3, find];
-        AlCase_12 when AlCase_12 =:= "bytes-write-file"; AlCase_12 =:= "rt_b_bytes_write_file" -> ["rt_b_bytes_write_file", 3, write];
+        AlCase_12 when AlCase_12 =:= "bytes-find-byte-in"; AlCase_12 =:= "rt_b_bytes_find_byte_in" -> ["rt_b_bytes_find_byte_in", 4, 'find-in'];
+        AlCase_13 when AlCase_13 =:= "bytes-find-json-special"; AlCase_13 =:= "rt_b_bytes_find_json_special" -> ["rt_b_bytes_find_json_special", 3, special];
+        AlCase_14 when AlCase_14 =:= "bytes-skip-json-ws"; AlCase_14 =:= "rt_b_bytes_skip_json_ws" -> ["rt_b_bytes_skip_json_ws", 3, 'json-ws'];
+        AlCase_15 when AlCase_15 =:= "bytes-write-file"; AlCase_15 =:= "rt_b_bytes_write_file" -> ["rt_b_bytes_write_file", 3, write];
         _ -> nil
     end.
 
@@ -6731,26 +6734,49 @@ xaire_byte_indexed(Op, Width, Text, Args, Dgen, Astk, Mem) ->
                                 false -> {values, true, [xaire_wrap_arena(bytes_patch_u32(Text, I, al_mod(N, 4294967296)), Astk)]}
                             end
                         end;
-                        false -> case (Op =:= find) of
-                            true -> {values, OkByte, N_1} = xaire_deref_mem(al_car(al_cdr(Args)), Dgen, Mem),
-                            case (OkByte =:= nil orelse OkByte =:= []) of
-                                true -> {values, nil, N_1};
-                                false -> case (not al_truthy(xaire_fixnum_p(N_1))) of
+                        false -> case ((Op =:= 'find-in') orelse (Op =:= special) orelse (Op =:= 'json-ws')) of
+                            true -> {values, OkEnd, End} = xaire_deref_mem(al_car(al_cdr(Args)), Dgen, Mem),
+                            case (OkEnd =:= nil orelse OkEnd =:= []) of
+                                true -> {values, nil, End};
+                                false -> case (not al_truthy(xaire_fixnum_p(End))) of
                                     true -> {values, nil, [trap, "bounds", "Index out of bounds"]};
-                                    false -> {values, true, [bytes_find_byte(Text, I, N_1)]}
+                                    false -> case (Op =:= special) of
+                                        true -> {values, true, [bytes_find_json_special(Text, I, End)]};
+                                        false -> case (Op =:= 'json-ws') of
+                                            true -> {values, true, [bytes_skip_json_ws(Text, I, End)]};
+                                            false -> {values, OkByte, N_1} = xaire_deref_mem(al_nth(2, Args), Dgen, Mem),
+                                            case (OkByte =:= nil orelse OkByte =:= []) of
+                                                true -> {values, nil, N_1};
+                                                false -> case (not al_truthy(xaire_fixnum_p(N_1))) of
+                                                    true -> {values, nil, [trap, "bounds", "Index out of bounds"]};
+                                                    false -> {values, true, [bytes_find_byte_in(Text, I, End, N_1)]}
+                                                end
+                                            end
+                                        end
+                                    end
                                 end
                             end;
-                            false -> N_2 = case Op of
-                                'u32-at' -> bytes_u32_at(Text, I);
-                                'u64-at' -> bytes_u64_at(Text, I);
-                                _ -> bytes_i64_at(Text, I)
-                            end,
-                            {values, true, [
-    case al_truthy(xaire_fixnum_p(N_2)) of
-        true -> N_2;
-        false -> xaire_wrap_arena(N_2, Astk)
+                            false -> case (Op =:= find) of
+                                true -> {values, OkByte_1, N_2} = xaire_deref_mem(al_car(al_cdr(Args)), Dgen, Mem),
+                                case (OkByte_1 =:= nil orelse OkByte_1 =:= []) of
+                                    true -> {values, nil, N_2};
+                                    false -> case (not al_truthy(xaire_fixnum_p(N_2))) of
+                                        true -> {values, nil, [trap, "bounds", "Index out of bounds"]};
+                                        false -> {values, true, [bytes_find_byte(Text, I, N_2)]}
+                                    end
+                                end;
+                                false -> N_3 = case Op of
+                                    'u32-at' -> bytes_u32_at(Text, I);
+                                    'u64-at' -> bytes_u64_at(Text, I);
+                                    _ -> bytes_i64_at(Text, I)
+                                end,
+                                {values, true, [
+    case al_truthy(xaire_fixnum_p(N_3)) of
+        true -> N_3;
+        false -> xaire_wrap_arena(N_3, Astk)
     end
 ]}
+                            end
                         end
                     end
                 end
@@ -11913,7 +11939,7 @@ xaire_call_builtin_vals(Bname, Vals, St) ->
                                                                                                     true -> xaire_call_rt("rt_b_vec_ref", Vals, St);
                                                                                                     false -> case (Bname =:= "vec-set") of
                                                                                                         true -> xaire_call_rt("rt_b_vec_set", Vals, St);
-                                                                                                        false -> case (Bname =:= "string-eq-at") of
+                                                                                                        false -> case ((Bname =:= "string-eq-at") orelse (Bname =:= "bytes-span-eq")) of
                                                                                                             true -> xaire_call_rt("rt_b_string_eq_at", Vals, St);
                                                                                                             false -> case (Bname =:= "string-join") of
                                                                                                                 true -> xaire_call_rt("rt_b_string_join", Vals, St);

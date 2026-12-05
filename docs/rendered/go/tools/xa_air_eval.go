@@ -6615,6 +6615,12 @@ func xaireByteOp(key string) any {
 		return []any{"rt_b_bytes_scan_atom", 2, alSym("atom")}
 	case "bytes-find-byte", "rt_b_bytes_find_byte":
 		return []any{"rt_b_bytes_find_byte", 3, alSym("find")}
+	case "bytes-find-byte-in", "rt_b_bytes_find_byte_in":
+		return []any{"rt_b_bytes_find_byte_in", 4, alSym("find-in")}
+	case "bytes-find-json-special", "rt_b_bytes_find_json_special":
+		return []any{"rt_b_bytes_find_json_special", 3, alSym("special")}
+	case "bytes-skip-json-ws", "rt_b_bytes_skip_json_ws":
+		return []any{"rt_b_bytes_skip_json_ws", 3, alSym("json-ws")}
 	case "bytes-write-file", "rt_b_bytes_write_file":
 		return []any{"rt_b_bytes_write_file", 3, alSym("write")}
 	default:
@@ -6662,6 +6668,26 @@ func xaireByteIndexed(op AlSym, width any, text string, args XaaeAnyList, dgen X
 			return alValues(nil, []any{alSym("trap"), "type", "Expected integer"})
 		} else {
 			return alValues(true, []any{xaireWrapArena(bytesPatchU32(text, i, alMod(n, 4294967296)), astk)})
+		}
+	} else if (alEq(op, alSym("find-in")) || alEq(op, alSym("special")) || alEq(op, alSym("json-ws"))) {
+		okEnd, end := xaireDerefMem(alHead(alTail(args)), dgen, mem)
+		if (okEnd == nil) {
+			return alValues(nil, end)
+		} else if (!alTruthy(xaireFixnumP(end))) {
+			return alValues(nil, []any{alSym("trap"), "bounds", "Index out of bounds"})
+		} else if alEq(op, alSym("special")) {
+			return alValues(true, []any{bytesFindJsonSpecial(text, i, end)})
+		} else if alEq(op, alSym("json-ws")) {
+			return alValues(true, []any{bytesSkipJsonWs(text, i, end)})
+		} else {
+			okByte, n := xaireDerefMem(nth(2, args), dgen, mem)
+			if (okByte == nil) {
+				return alValues(nil, n)
+			} else if (!alTruthy(xaireFixnumP(n))) {
+				return alValues(nil, []any{alSym("trap"), "bounds", "Index out of bounds"})
+			} else {
+				return alValues(true, []any{bytesFindByteIn(text, i, end, n)})
+			}
 		}
 	} else if alEq(op, alSym("find")) {
 		okByte, n := xaireDerefMem(alHead(alTail(args)), dgen, mem)
@@ -11350,7 +11376,7 @@ func xaireCallBuiltinVals(bname string, vals XaaeAnyList, st XaaeState) any {
 		return xaireCallRt("rt_b_vec_ref", vals, st)
 	} else if alEqual(bname, "vec-set") {
 		return xaireCallRt("rt_b_vec_set", vals, st)
-	} else if alEqual(bname, "string-eq-at") {
+	} else if (alEqual(bname, "string-eq-at") || alEqual(bname, "bytes-span-eq")) {
 		return xaireCallRt("rt_b_string_eq_at", vals, st)
 	} else if alEqual(bname, "string-join") {
 		return xaireCallRt("rt_b_string_join", vals, st)

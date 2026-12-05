@@ -6590,6 +6590,21 @@ function xaireByteOp(key) {
     {
       return ["rt_b_bytes_find_byte", 3n, sym("find")];
     }
+    case "bytes-find-byte-in":
+    case "rt_b_bytes_find_byte_in":
+    {
+      return ["rt_b_bytes_find_byte_in", 4n, sym("find-in")];
+    }
+    case "bytes-find-json-special":
+    case "rt_b_bytes_find_json_special":
+    {
+      return ["rt_b_bytes_find_json_special", 3n, sym("special")];
+    }
+    case "bytes-skip-json-ws":
+    case "rt_b_bytes_skip_json_ws":
+    {
+      return ["rt_b_bytes_skip_json_ws", 3n, sym("json-ws")];
+    }
     case "bytes-write-file":
     case "rt_b_bytes_write_file":
     {
@@ -6645,6 +6660,26 @@ function xaireByteIndexed(op, width, text, args, dgen, astk, mem) {
       return [null, [sym("trap"), "type", "Expected integer"]];
     } else {
       return [true, [xaireWrapArena(bytesPatchU32(text, i, al_mod(n, 4294967296n)), astk)]];
+    }
+  } else if ((al_eq(op, sym("find-in")) || al_eq(op, sym("special")) || al_eq(op, sym("json-ws")))) {
+    const [okEnd, end] = xaireDerefMem(head(tail(args)), dgen, mem);
+    if ((okEnd === null)) {
+      return [null, end];
+    } else if ((!al_truthy(xaireFixnumP(end)))) {
+      return [null, [sym("trap"), "bounds", "Index out of bounds"]];
+    } else if (al_eq(op, sym("special"))) {
+      return [true, [bytesFindJsonSpecial(text, i, end)]];
+    } else if (al_eq(op, sym("json-ws"))) {
+      return [true, [bytesSkipJsonWs(text, i, end)]];
+    } else {
+      const [okByte, n] = xaireDerefMem(nth(2n, args), dgen, mem);
+      if ((okByte === null)) {
+        return [null, n];
+      } else if ((!al_truthy(xaireFixnumP(n)))) {
+        return [null, [sym("trap"), "bounds", "Index out of bounds"]];
+      } else {
+        return [true, [bytesFindByteIn(text, i, end, n)]];
+      }
     }
   } else if (al_eq(op, sym("find"))) {
     const [okByte, n] = xaireDerefMem(head(tail(args)), dgen, mem);
@@ -10912,7 +10947,7 @@ function xaireCallBuiltinVals(bname, vals, st) {
     return xaireCallRt("rt_b_vec_ref", vals, st);
   } else if (al_equal(bname, "vec-set")) {
     return xaireCallRt("rt_b_vec_set", vals, st);
-  } else if (al_equal(bname, "string-eq-at")) {
+  } else if ((al_equal(bname, "string-eq-at") || al_equal(bname, "bytes-span-eq"))) {
     return xaireCallRt("rt_b_string_eq_at", vals, st);
   } else if (al_equal(bname, "string-join")) {
     return xaireCallRt("rt_b_string_join", vals, st);
