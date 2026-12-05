@@ -19211,7 +19211,9 @@
          (a1 (->> a0
                (cons (list 10 0 0))
                (cons (list 5 "e" l-fail))
-               ;; Save old_gs (rdx), tc (rax), prev TC[70032], install new TC[70032], load hp/hl
+               ;; Save old_gs (rdx), tc (rax), prev TC[70032], install new TC[70032], load hp/hl.
+               ;; Outer C save frame [outer_c_rsp + 0..151]: 0..47 GPR args, 48..111 XMM args,
+               ;; 112 old_gs, 120 tc, 128 prev TC[70032], 136 reent-marker (0=fast, 1=reent), 144 pad.
                (cons (list 3 4 112 2))
                (cons (list 3 4 120 0))
                (cons (list 70 11 70032))
@@ -19249,9 +19251,16 @@
                (cons (list 5 "e" l-clr-f))
                (cons (list 9 "rt_ffi_clear_last_err"))
                (cons (list 0 l-clr-f))
-               ;; Save only TC[504] (stack-limit) in case sandbox modifies it
+               ;; Save TC[320] (sandbox), TC[504] (stack-limit), TC[65496] (arena-depth), TC[216] (mv-count)
+               ;; symmetrically with both fast normal exit and fast catch exit.
+               (cons (list 70 11 320))
+               (cons (list 3 5 (fx- base-off 16) 11))
                (cons (list 70 11 504))
                (cons (list 3 5 (fx- base-off 24) 11))
+               (cons (list 70 11 65496))
+               (cons (list 3 5 (fx- base-off 80) 11))
+               (cons (list 70 11 216))
+               (cons (list 3 5 (fx- base-off 96) 11))
                ;; Install catch target for fast path
                (cons (list 71 344 5))
                (cons (list 71 352 4))
@@ -19345,8 +19354,14 @@
                (cons (list 150 224 0))))
          (a9b (if (fx> nparams 6) (cons (list 150 200 0) a9) a9))
          (a9c (->> a9b
+                (cons (list 2 11 5 (fx- base-off 16)))
+                (cons (list 71 320 11))
                 (cons (list 2 11 5 (fx- base-off 24)))
                 (cons (list 71 504 11))
+                (cons (list 2 11 5 (fx- base-off 80)))
+                (cons (list 71 65496 11))
+                (cons (list 2 11 5 (fx- base-off 96)))
+                (cons (list 71 216 11))
                 (cons (list 71 70016 12))
                 (cons (list 71 70024 13))
                 (cons (list 150 70040 0))
@@ -19394,18 +19409,23 @@
                  (cons (list 4 15 7))
                  (cons (list 1 7 0))
                  (cons (list 9 "rt_ffi_set_last_err_val"))
-                 (cons (list 163 7 7))
+                 (cons (list 2 7 5 (fx- base-off 80)))
                  (cons (list 4 6 1))
                  (cons (list 9 "rt_arena_unwind_to_depth"))
                  (cons (list 163 7 7))
                  (cons (list 9 "rt_ffi_cleanup_unwind"))
                  (cons (list 150 208 0))
                  (cons (list 150 63392 0))
-                 (cons (list 150 320 3))
                  (cons (list 150 200 0))
                  (cons (list 150 224 0))
+                 (cons (list 2 11 5 (fx- base-off 16)))
+                 (cons (list 71 320 11))
                  (cons (list 2 11 5 (fx- base-off 24)))
                  (cons (list 71 504 11))
+                 (cons (list 2 11 5 (fx- base-off 80)))
+                 (cons (list 71 65496 11))
+                 (cons (list 2 11 5 (fx- base-off 96)))
+                 (cons (list 71 216 11))
                  (cons (list 71 70016 12))
                  (cons (list 71 70024 13))
                  (cons (list 150 70040 0))
@@ -19478,7 +19498,9 @@
       (list 7 "rt_lib_shutdown")
       (list 0 (cat pfx "alien_last_error"))
       (list 7 "rt_lib_last_error")
-      ;; rt_lib_enter() -> (rax=tc, rdx=old_gs): inline fast-path pthread_getspecific + switch gs_base to tc
+      ;; rt_lib_enter() -> (rax=tc, rdx=old_gs): inline fast-path pthread_getspecific + switch gs_base to tc.
+      ;; Plain loads of rt_lib_init_state and rt_lib_tc_key have acquire semantics under x86-64 TSO, pairing
+      ;; with the release store to rt_lib_init_state after pthread_key_create in rt_lib_init.
       (list 0 "rt_lib_enter")
       (list 18 3)
       (list 12 4 16)

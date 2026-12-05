@@ -1426,6 +1426,8 @@
         (tc-store ffi-cleanup-top target_top)))
 
     ;; Atomically adjust rt_lib_err_active in --lib/.o builds (no-op in static zero-libc ELF builds).
+    ;; All "raw" PAL globals are 8-byte words emitted 8-byte aligned in .data, satisfying x86-64 lock xadd
+    ;; and AArch64 ldxr/stxr/ldadd alignment requirements. rt_lib_err_active is an aggregate count across TCs.
     (routine "rt_lib_err_active_add" ((delta i64)) -> ()
       (attrs noguard no-tc)
       (impl
