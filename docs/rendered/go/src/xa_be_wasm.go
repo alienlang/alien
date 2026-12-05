@@ -2792,8 +2792,8 @@ func xaBeWasmEmitTcStore(ins any, fx_2 any, mc any, acc any) any {
 	return alCons(xaBeWasmStoreTy(mty, alHead(r1)), alTail(r1))
 }
 
-// Lower l.memcpy dst src n / l.memset dst byte n: a zero count is a no-op, and a count or range outside linear memory
-// raises the recoverable memory-fault error before memory.copy/fill could trap uncatchably.
+// Lower l.memcpy dst src n / l.memset dst byte n: a non-positive count is a no-op (as on x86-64 and AArch64), and a
+// positive count or range outside linear memory raises the recoverable memory fault before memory.copy/fill can trap.
 func xaBeWasmEmitMemBulk(ins any, copyP any, fx_2 any, mc any, acc any) any {
 	args := xaAirInstArgs(ins)
 	tc := alGet(fx_2, "tc")
@@ -2801,16 +2801,16 @@ func xaBeWasmEmitMemBulk(ins any, copyP any, fx_2 any, mc any, acc any) any {
 	a0 := func() any {
 		__th_1 := alHead(r0)
 		__th_2 := xaObjWasmLocalTee(tc, __th_1)
-		__th_3 := xaObjWasmGlobalGet(xaBeWasmGMemlim(), __th_2)
-		__th_4 := xaObjWasmOp(86, __th_3)
+		__th_3 := xaObjWasmI64Const(0, __th_2)
+		__th_4 := xaObjWasmOp(85, __th_3)
 		__th_5 := xaObjWasmIf(64, __th_4)
-		__th_6 := xaObjWasmCall(xaBeWasmFidx("rt_wasm_oob_trap", mc), __th_5)
-		__th_7 := xaObjWasmUnreachable(__th_6)
-		__th_8 := xaObjWasmEnd(__th_7)
-		__th_9 := xaObjWasmLocalGet(tc, __th_8)
-		__th_10 := xaObjWasmOp(80, __th_9)
-		__th_11 := xaObjWasmOp(69, __th_10)
-		return xaObjWasmIf(64, __th_11)
+		__th_6 := xaObjWasmLocalGet(tc, __th_5)
+		__th_7 := xaObjWasmGlobalGet(xaBeWasmGMemlim(), __th_6)
+		__th_8 := xaObjWasmOp(86, __th_7)
+		__th_9 := xaObjWasmIf(64, __th_8)
+		__th_10 := xaObjWasmCall(xaBeWasmFidx("rt_wasm_oob_trap", mc), __th_9)
+		__th_11 := xaObjWasmUnreachable(__th_10)
+		return xaObjWasmEnd(__th_11)
 	}()
 	r1 := xaBeWasmOp(nth(0, args), 126, nil, fx_2, alTail(r0), a0)
 	a1 := xaBeWasmChkRange(tc, fx_2, alTail(r1), xaBeWasmChkAddr(1, fx_2, alTail(r1), alHead(r1)))
@@ -2849,7 +2849,7 @@ func xaBeWasmEmitAtomic(ins any, kind any, fx_2 any, mc any, acc any) any {
 	if alEqual(kind, "cas") {
 		r1 := xaBeWasmOp(nth(2, rem), 126, nil, fx_2, alTail(r0), xaObjWasmLocalGet(tb, a1))
 		a2 := func() any {
-			__th_1 := alHead(r1)
+			__th_1 := xaBeWasmWrap(mty, alHead(r1))
 			__th_2 := xaObjWasmOp(81, __th_1)
 			__th_3 := xaObjWasmLocalTee(alGet(fx_2, "ti2"), __th_2)
 			__th_4 := xaObjWasmIf(64, __th_3)

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 1275 fns, 0 structs | 149 effectful]
+// [Alien pure view (ts) | 1280 fns, 0 structs | 149 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=2, io=9
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -9028,9 +9028,122 @@ export function xaeTcallWalkCond(cls: unknown, pmap: unknown, smap: unknown): un
   }
 }
 
+/** Walks `case` clause bodies without mistaking datum keys for calls. */
+export function xaeTcallWalkCase(cls: unknown, pmap: unknown, smap: unknown): unknown {
+  if ((!pairp(cls))) {
+    return true;
+  } else {
+    if (pairp(head(cls))) {
+      xaeTcallWalk(tail(head(cls)), pmap, smap);
+    } else {
+      true;
+    }
+    return xaeTcallWalkCase(tail(cls), pmap, smap);
+  }
+}
+
+/** Removes every pattern-bound variable (skipping quoted data, wildcards, and ADT constructors) from `pmap`. */
+export function xaeTcallDropPatLoop(pat: unknown, pmap: unknown, smap: unknown): unknown {
+  if (((pat === null) || al_eq(pat, true) || numberp(pat) || stringp(pat))) {
+    return pmap;
+  } else if (symbolp(pat)) {
+    const s = stringDowncase(al_str(pat));
+    if ((al_equal(s, "_") ||
+      al_equal(s, "nil") ||
+      al_equal(s, "t") ||
+      (!(xaeDvarLookup(pat, smap) === null)))) {
+      return pmap;
+    } else {
+      return mapDel(pmap, s);
+    }
+  } else if (pairp(pat)) {
+    if ((symbolp(head(pat)) &&
+      (!(head(pat) === null)) &&
+      al_truthy((() => {
+        const h = stringDowncase(al_str(head(pat)));
+        return (al_equal(h, "quote") || (al_equal(h, "quasiquote") || al_equal(h, "__xa_vec_lit")));
+      })()))) {
+      return pmap;
+    } else {
+      return xaeTcallDropPatLoop(tail(pat), xaeTcallDropPatLoop(head(pat), pmap, smap), smap);
+    }
+  } else {
+    return pmap;
+  }
+}
+
+/** Drops pattern-bound names of a match/recv-match arm (`else` catch-all binds nothing). */
+export function xaeTcallDropPat(pat: unknown, pmap: unknown, smap: unknown): unknown {
+  if ((symbolp(pat) && (!(pat === null)) && al_equal(stringDowncase(al_str(pat)), "else"))) {
+    return pmap;
+  } else {
+    return xaeTcallDropPatLoop(pat, pmap, smap);
+  }
+}
+
+/** Audits `match` / `recv-match` arms, dropping each clause's pattern binders for its guard and body. */
+export function xaeTcallWalkMatchCls(cls: unknown, isRecv: boolean, pmap: unknown, smap: unknown): unknown {
+  if ((!pairp(cls))) {
+    return true;
+  } else {
+    const c = head(cls);
+    if (pairp(c)) {
+      const pat = head(c);
+      const crem = tail(c);
+      if ((al_truthy(isRecv) &&
+        pairp(pat) &&
+        symbolp(head(pat)) &&
+        (!(head(pat) === null)) &&
+        al_equal(stringDowncase(al_str(head(pat))), ":after"))) {
+        xaeTcallWalk(tail(pat), pmap, smap);
+        xaeTcallWalk(crem, pmap, smap);
+      } else {
+        const pm2 = xaeTcallDropPat(pat, pmap, smap);
+        if ((pairp(crem) &&
+          symbolp(head(crem)) &&
+          (!(head(crem) === null)) &&
+          al_equal(stringDowncase(al_str(head(crem))), ":when") &&
+          pairp(tail(crem)))) {
+          xaeTcallWalkOne(head(tail(crem)), pm2, smap);
+          xaeTcallWalk(tail(tail(crem)), pm2, smap);
+        } else {
+          xaeTcallWalk(crem, pm2, smap);
+        }
+      }
+    } else {
+      true;
+    }
+    return xaeTcallWalkMatchCls(tail(cls), isRecv, pmap, smap);
+  }
+}
+
+/** Audits depth-0 unquote holes inside a quasiquote template for unconstrained trait-method calls. */
+export function xaeTcallWalkQq(q: unknown, depth: bigint, pmap: unknown, smap: unknown): unknown {
+  if ((!pairp(q))) {
+    return true;
+  } else if ((symbolp(head(q)) && (!(head(q) === null)) && pairp(tail(q)) && (tail(tail(q)) === null))) {
+    const hn = stringDowncase(al_str(head(q)));
+    if ((al_equal(hn, "unquote") || al_equal(hn, "unquote-splicing"))) {
+      if ((depth === 0n)) {
+        return xaeTcallWalkOne(head(tail(q)), pmap, smap);
+      } else {
+        return xaeTcallWalkQq(head(tail(q)), al_wrap((depth - 1n)), pmap, smap);
+      }
+    } else if (al_equal(hn, "quasiquote")) {
+      return xaeTcallWalkQq(head(tail(q)), al_wrap((depth + 1n)), pmap, smap);
+    } else {
+      xaeTcallWalkQq(head(q), depth, pmap, smap);
+      return xaeTcallWalkQq(tail(q), depth, pmap, smap);
+    }
+  } else {
+    xaeTcallWalkQq(head(q), depth, pmap, smap);
+    return xaeTcallWalkQq(tail(q), depth, pmap, smap);
+  }
+}
+
 /**
- * Walks one body form, dropping names rebound by let/let* /par-let/lambda/bind/mv-let from the audit scope after
- * auditing each binding's RHS in its true lexical scope, and leaving quoted data and pattern-binding forms alone.
+ * Walks one body form, auditing initializers, RHSes, scrutinees, and unquoted quasiquote holes in their true
+ * lexical scope and dropping names rebound by let/let* /par-let/lambda/bind/mv-let/match/recv-match.
  */
 export function xaeTcallWalkOne(f: unknown, pmap: unknown, smap: unknown): unknown {
   if ((al_len(pmap) === 0n)) {
@@ -9044,11 +9157,30 @@ export function xaeTcallWalkOne(f: unknown, pmap: unknown, smap: unknown): unkno
   } else {
     const hn = stringDowncase(al_str(head(f)));
     const rest = tail(f);
-    if ((al_equal(hn, "quote") ||
-      al_equal(hn, "quasiquote") ||
-      al_equal(hn, "match") ||
-      al_equal(hn, "recv-match"))) {
+    if (al_equal(hn, "quote")) {
       return true;
+    } else if (al_equal(hn, "quasiquote")) {
+      if (pairp(rest)) {
+        return xaeTcallWalkQq(head(rest), 0n, pmap, smap);
+      } else {
+        return true;
+      }
+    } else if (al_equal(hn, "match")) {
+      if (pairp(rest)) {
+        xaeTcallWalkOne(head(rest), pmap, smap);
+        return xaeTcallWalkMatchCls(tail(rest), null, pmap, smap);
+      } else {
+        return true;
+      }
+    } else if (al_equal(hn, "recv-match")) {
+      return xaeTcallWalkMatchCls(rest, true, pmap, smap);
+    } else if (al_equal(hn, "case")) {
+      if (pairp(rest)) {
+        xaeTcallWalkOne(head(rest), pmap, smap);
+        return xaeTcallWalkCase(tail(rest), pmap, smap);
+      } else {
+        return true;
+      }
     } else if (al_equal(hn, "cond")) {
       return xaeTcallWalkCond(rest, pmap, smap);
     } else if ((al_equal(hn, "let") || al_equal(hn, "let*") || al_equal(hn, "par-let"))) {
@@ -27278,7 +27410,39 @@ export function xaeTestT9cXat(): unknown {
                                                                                                                                                                                     al_truthy(xaeAssertRun("t10-ma-bare-adt-variant-is-ctor-not-value", "(data Shape Zero (Circle (r i64)))\n       (trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def unused () -> i64 (cmp 5 Zero))\n       42", 42n, xaeMakeEnv()))
                                                                                                                                                                                       ? (
                                                                                                                                                                                         al_truthy(xaeAssertRun("t10-mb-user-def-shadows-builtin-before", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def sub (a b) (- a b))\n       (def go () -> i64 (cmp 1 (sub 5 3)))\n       (go)", -1n, xaeMakeEnv()))
-                                                                                                                                                                                          ? xaeAssertRun("t10-mb-user-def-shadows-builtin-forward", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def go () -> i64 (cmp 1 (sub 5 3)))\n       (def sub (a b) (- a b))\n       (go)", -1n, xaeMakeEnv())
+                                                                                                                                                                                          ? (
+                                                                                                                                                                                            al_truthy(xaeAssertRun("t10-mb-user-def-shadows-builtin-forward", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def go () -> i64 (cmp 1 (sub 5 3)))\n       (def sub (a b) (- a b))\n       (go)", -1n, xaeMakeEnv()))
+                                                                                                                                                                                              ? (
+                                                                                                                                                                                                al_truthy(xaeAssertErrMsg("t9c-tcall-let-init-rejected", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (f (a Ord) b) ((x a) (y b)) -> i64 (let ((y (cmp y y))) 0))\n       (f 1 2)", "Type error: type parameter b lacks required trait constraint ord", xaeMakeEnv()))
+                                                                                                                                                                                                  ? (
+                                                                                                                                                                                                    al_truthy(xaeAssertErrMsg("t9c-tcall-bind-rhs-rejected", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (f (a Ord) b) ((x a) (y b)) -> i64 (bind (y z) (values (cmp y y) 1) z))\n       (f 1 2)", "Type error: type parameter b lacks required trait constraint ord", xaeMakeEnv()))
+                                                                                                                                                                                                      ? (
+                                                                                                                                                                                                        al_truthy(xaeAssertErrMsg("t9c-tcall-match-body-rejected", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (f (a Ord) b) ((x a) (y b)) -> i64 (match x (_ (cmp y y))))\n       (f 1 2)", "Type error: type parameter b lacks required trait constraint ord", xaeMakeEnv()))
+                                                                                                                                                                                                          ? (
+                                                                                                                                                                                                            al_truthy(xaeAssertErrMsg("t9c-tcall-match-scrut-rejected", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (f (a Ord) b) ((x a) (y b)) -> i64 (match (cmp y y) (_ 0)))\n       (f 1 2)", "Type error: type parameter b lacks required trait constraint ord", xaeMakeEnv()))
+                                                                                                                                                                                                              ? (
+                                                                                                                                                                                                                al_truthy(xaeAssertErrMsg("t9c-tcall-recv-after-rejected", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (f (a Ord) b) ((x a) (y b)) -> i64 !actors (recv-match ((cons (quote go) n) n) ((:after 1) (cmp y y))))\n       (f 1 2)", "Type error: type parameter b lacks required trait constraint ord", xaeMakeEnv()))
+                                                                                                                                                                                                                  ? (
+                                                                                                                                                                                                                    al_truthy(xaeAssertErrMsg("t9c-tcall-quasiquote-unquote-rejected", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (f (a Ord) b) ((x a) (y b)) -> i64 (if nil (car `(,(cmp y y))) 0))\n       (f 1 2)", "Type error: type parameter b lacks required trait constraint ord", xaeMakeEnv()))
+                                                                                                                                                                                                                      ? (
+                                                                                                                                                                                                                        al_truthy(xaeAssertErrMsg("t9c-quasiquote-unquote-arity-rejected", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n       (def go () -> i64 (if nil (car `(,(max-of 1))) 5))\n       (go)", "Type error: constrained generic max-of expects 2 arguments", xaeMakeEnv()))
+                                                                                                                                                                                                                          ? xaeAssertRun("t9c-bind-typed-receiver-ok", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n       (bind ((x i64) (y i64)) (values 1 2) (+ (cmp x y) (max-of x y)))", 1n, xaeMakeEnv())
+                                                                                                                                                                                                                          : null
+                                                                                                                                                                                                                      )
+                                                                                                                                                                                                                      : null
+                                                                                                                                                                                                                  )
+                                                                                                                                                                                                                  : null
+                                                                                                                                                                                                              )
+                                                                                                                                                                                                              : null
+                                                                                                                                                                                                          )
+                                                                                                                                                                                                          : null
+                                                                                                                                                                                                      )
+                                                                                                                                                                                                      : null
+                                                                                                                                                                                                  )
+                                                                                                                                                                                                  : null
+                                                                                                                                                                                              )
+                                                                                                                                                                                              : null
+                                                                                                                                                                                          )
                                                                                                                                                                                           : null
                                                                                                                                                                                       )
                                                                                                                                                                                       : null

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1275 fns, 0 structs | 149 effectful]
+// [Alien pure view (rust) | 1280 fns, 0 structs | 149 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=2, io=9
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -8717,8 +8717,118 @@ pub fn xae_tcall_walk_cond(cls: Val, pmap: Val, smap: Val) -> Val {
     }
 }
 
-/// Walks one body form, dropping names rebound by let/let*/par-let/lambda/bind/mv-let from the audit scope after
-/// auditing each binding's RHS in its true lexical scope, and leaving quoted data and pattern-binding forms alone.
+/// Walks `case` clause bodies without mistaking datum keys for calls.
+pub fn xae_tcall_walk_case(cls: Val, pmap: Val, smap: Val) -> Val {
+    if (!pairp(cls)) {
+        true
+    } else {
+        if pairp(head(cls)) {
+            xae_tcall_walk(tail(head(cls)), pmap, smap);
+        } else {
+            true;
+        }
+        xae_tcall_walk_case(tail(cls), pmap, smap)
+    }
+}
+
+/// Removes every pattern-bound variable (skipping quoted data, wildcards, and ADT constructors) from `pmap`.
+pub fn xae_tcall_drop_pat_loop(pat: Val, pmap: Val, smap: Val) -> Val {
+    if (pat.is_none() || al_eq(pat, true) || numberp(pat) || stringp(pat)) {
+        pmap
+    } else if symbolp(pat) {
+        let s = string_downcase(pat.to_string());
+        if ((s == "_") || (s == "nil") || (s == "t") || (!(xae_dvar_lookup(pat, smap)).is_none())) {
+            pmap
+        } else {
+            map_del(pmap, s)
+        }
+    } else if pairp(pat) {
+        if (symbolp(head(pat)) &&
+            (!head(pat).is_none()) &&
+            al_truthy({
+                let h = string_downcase(head(pat).to_string());
+                ((h == "quote") || ((h == "quasiquote") || (h == "__xa_vec_lit")))
+            })) {
+            pmap
+        } else {
+            xae_tcall_drop_pat_loop(tail(pat), xae_tcall_drop_pat_loop(head(pat), pmap, smap), smap)
+        }
+    } else {
+        pmap
+    }
+}
+
+/// Drops pattern-bound names of a match/recv-match arm (`else` catch-all binds nothing).
+pub fn xae_tcall_drop_pat(pat: Val, pmap: Val, smap: Val) -> Val {
+    if (symbolp(pat) && (!pat.is_none()) && (string_downcase(pat.to_string()) == "else")) {
+        pmap
+    } else {
+        xae_tcall_drop_pat_loop(pat, pmap, smap)
+    }
+}
+
+/// Audits `match` / `recv-match` arms, dropping each clause's pattern binders for its guard and body.
+pub fn xae_tcall_walk_match_cls(cls: Val, is_recv: bool, pmap: Val, smap: Val) -> Val {
+    if (!pairp(cls)) {
+        true
+    } else {
+        let c = head(cls);
+        if pairp(c) {
+            let pat = head(c);
+            let crem = tail(c);
+            if (al_truthy(is_recv) &&
+                pairp(pat) &&
+                symbolp(head(pat)) &&
+                (!head(pat).is_none()) &&
+                (string_downcase(head(pat).to_string()) == ":after")) {
+                xae_tcall_walk(tail(pat), pmap, smap);
+                xae_tcall_walk(crem, pmap, smap);
+            } else {
+                let pm2 = xae_tcall_drop_pat(pat, pmap, smap);
+                if (pairp(crem) &&
+                    symbolp(head(crem)) &&
+                    (!head(crem).is_none()) &&
+                    (string_downcase(head(crem).to_string()) == ":when") &&
+                    pairp(tail(crem))) {
+                    xae_tcall_walk_one(head(tail(crem)), pm2, smap);
+                    xae_tcall_walk(tail(tail(crem)), pm2, smap);
+                } else {
+                    xae_tcall_walk(crem, pm2, smap);
+                }
+            }
+        } else {
+            true;
+        }
+        xae_tcall_walk_match_cls(tail(cls), is_recv, pmap, smap)
+    }
+}
+
+/// Audits depth-0 unquote holes inside a quasiquote template for unconstrained trait-method calls.
+pub fn xae_tcall_walk_qq(q: Val, depth: i64, pmap: Val, smap: Val) -> Val {
+    if (!pairp(q)) {
+        true
+    } else if (symbolp(head(q)) && (!head(q).is_none()) && pairp(tail(q)) && tail(tail(q)).is_none()) {
+        let hn = string_downcase(head(q).to_string());
+        if ((hn == "unquote") || (hn == "unquote-splicing")) {
+            if (depth == 0) {
+                xae_tcall_walk_one(head(tail(q)), pmap, smap)
+            } else {
+                xae_tcall_walk_qq(head(tail(q)), al_wrap((depth - 1)), pmap, smap)
+            }
+        } else if (hn == "quasiquote") {
+            xae_tcall_walk_qq(head(tail(q)), al_wrap((depth + 1)), pmap, smap)
+        } else {
+            xae_tcall_walk_qq(head(q), depth, pmap, smap);
+            xae_tcall_walk_qq(tail(q), depth, pmap, smap)
+        }
+    } else {
+        xae_tcall_walk_qq(head(q), depth, pmap, smap);
+        xae_tcall_walk_qq(tail(q), depth, pmap, smap)
+    }
+}
+
+/// Walks one body form, auditing initializers, RHSes, scrutinees, and unquoted quasiquote holes in their true
+/// lexical scope and dropping names rebound by let/let*/par-let/lambda/bind/mv-let/match/recv-match.
 pub fn xae_tcall_walk_one(f: Val, pmap: Val, smap: Val) -> Val {
     if (pmap.len() == 0) {
         true
@@ -8731,8 +8841,30 @@ pub fn xae_tcall_walk_one(f: Val, pmap: Val, smap: Val) -> Val {
     } else {
         let hn = string_downcase(head(f).to_string());
         let rest = tail(f);
-        if ((hn == "quote") || (hn == "quasiquote") || (hn == "match") || (hn == "recv-match")) {
+        if (hn == "quote") {
             true
+        } else if (hn == "quasiquote") {
+            if pairp(rest) {
+                xae_tcall_walk_qq(head(rest), 0, pmap, smap)
+            } else {
+                true
+            }
+        } else if (hn == "match") {
+            if pairp(rest) {
+                xae_tcall_walk_one(head(rest), pmap, smap);
+                xae_tcall_walk_match_cls(tail(rest), None, pmap, smap)
+            } else {
+                true
+            }
+        } else if (hn == "recv-match") {
+            xae_tcall_walk_match_cls(rest, true, pmap, smap)
+        } else if (hn == "case") {
+            if pairp(rest) {
+                xae_tcall_walk_one(head(rest), pmap, smap);
+                xae_tcall_walk_case(tail(rest), pmap, smap)
+            } else {
+                true
+            }
         } else if (hn == "cond") {
             xae_tcall_walk_cond(rest, pmap, smap)
         } else if ((hn == "let") || (hn == "let*") || (hn == "par-let")) {
@@ -25650,7 +25782,39 @@ pub fn xae_test_t9c_xat() -> Val {
                                                                                                                                                                                 if al_truthy(xae_assert_err_msg("t10-m2-dead-trait-arg-type-mismatch", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (impl (Ord str) (def cmp ((x str) (y str)) -> i64 (- (len x) (len y))))\n       (def dead () -> i64 (if nil (cmp 1 \"a\") 7))\n       42", "Type error: argument 2 of trait method cmp expects i64 but got str", xae_make_env())) {
                                                                                                                                                                                     if al_truthy(xae_assert_run("t10-ma-bare-adt-variant-is-ctor-not-value", "(data Shape Zero (Circle (r i64)))\n       (trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def unused () -> i64 (cmp 5 Zero))\n       42", 42, xae_make_env())) {
                                                                                                                                                                                         if al_truthy(xae_assert_run("t10-mb-user-def-shadows-builtin-before", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def sub (a b) (- a b))\n       (def go () -> i64 (cmp 1 (sub 5 3)))\n       (go)", -1, xae_make_env())) {
-                                                                                                                                                                                            xae_assert_run("t10-mb-user-def-shadows-builtin-forward", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def go () -> i64 (cmp 1 (sub 5 3)))\n       (def sub (a b) (- a b))\n       (go)", -1, xae_make_env())
+                                                                                                                                                                                            if al_truthy(xae_assert_run("t10-mb-user-def-shadows-builtin-forward", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def go () -> i64 (cmp 1 (sub 5 3)))\n       (def sub (a b) (- a b))\n       (go)", -1, xae_make_env())) {
+                                                                                                                                                                                                if al_truthy(xae_assert_err_msg("t9c-tcall-let-init-rejected", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (f (a Ord) b) ((x a) (y b)) -> i64 (let ((y (cmp y y))) 0))\n       (f 1 2)", "Type error: type parameter b lacks required trait constraint ord", xae_make_env())) {
+                                                                                                                                                                                                    if al_truthy(xae_assert_err_msg("t9c-tcall-bind-rhs-rejected", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (f (a Ord) b) ((x a) (y b)) -> i64 (bind (y z) (values (cmp y y) 1) z))\n       (f 1 2)", "Type error: type parameter b lacks required trait constraint ord", xae_make_env())) {
+                                                                                                                                                                                                        if al_truthy(xae_assert_err_msg("t9c-tcall-match-body-rejected", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (f (a Ord) b) ((x a) (y b)) -> i64 (match x (_ (cmp y y))))\n       (f 1 2)", "Type error: type parameter b lacks required trait constraint ord", xae_make_env())) {
+                                                                                                                                                                                                            if al_truthy(xae_assert_err_msg("t9c-tcall-match-scrut-rejected", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (f (a Ord) b) ((x a) (y b)) -> i64 (match (cmp y y) (_ 0)))\n       (f 1 2)", "Type error: type parameter b lacks required trait constraint ord", xae_make_env())) {
+                                                                                                                                                                                                                if al_truthy(xae_assert_err_msg("t9c-tcall-recv-after-rejected", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (f (a Ord) b) ((x a) (y b)) -> i64 !actors (recv-match ((cons (quote go) n) n) ((:after 1) (cmp y y))))\n       (f 1 2)", "Type error: type parameter b lacks required trait constraint ord", xae_make_env())) {
+                                                                                                                                                                                                                    if al_truthy(xae_assert_err_msg("t9c-tcall-quasiquote-unquote-rejected", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (f (a Ord) b) ((x a) (y b)) -> i64 (if nil (car `(,(cmp y y))) 0))\n       (f 1 2)", "Type error: type parameter b lacks required trait constraint ord", xae_make_env())) {
+                                                                                                                                                                                                                        if al_truthy(xae_assert_err_msg("t9c-quasiquote-unquote-arity-rejected", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n       (def go () -> i64 (if nil (car `(,(max-of 1))) 5))\n       (go)", "Type error: constrained generic max-of expects 2 arguments", xae_make_env())) {
+                                                                                                                                                                                                                            xae_assert_run("t9c-bind-typed-receiver-ok", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n       (bind ((x i64) (y i64)) (values 1 2) (+ (cmp x y) (max-of x y)))", 1, xae_make_env())
+                                                                                                                                                                                                                        } else {
+                                                                                                                                                                                                                            None
+                                                                                                                                                                                                                        }
+                                                                                                                                                                                                                    } else {
+                                                                                                                                                                                                                        None
+                                                                                                                                                                                                                    }
+                                                                                                                                                                                                                } else {
+                                                                                                                                                                                                                    None
+                                                                                                                                                                                                                }
+                                                                                                                                                                                                            } else {
+                                                                                                                                                                                                                None
+                                                                                                                                                                                                            }
+                                                                                                                                                                                                        } else {
+                                                                                                                                                                                                            None
+                                                                                                                                                                                                        }
+                                                                                                                                                                                                    } else {
+                                                                                                                                                                                                        None
+                                                                                                                                                                                                    }
+                                                                                                                                                                                                } else {
+                                                                                                                                                                                                    None
+                                                                                                                                                                                                }
+                                                                                                                                                                                            } else {
+                                                                                                                                                                                                None
+                                                                                                                                                                                            }
                                                                                                                                                                                         } else {
                                                                                                                                                                                             None
                                                                                                                                                                                         }

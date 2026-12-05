@@ -13885,7 +13885,7 @@
     (list (xa-append-fast pfx (nth 0 r)) nil (nth 2 r))))
 
 ;; Rewrites `bind` / `mv-let`: the producer under the enclosing scope, the body with every bare or typed `(x T)`
-;; binder in scope at its declared type (instantiated inside a specialization).
+;; binder in scope at its declared type (instantiated inside a specialization); the form takes the body's type.
 (def xa-tr-rw-bind (hd args e env tps ctx st)
   (if (null (and (pairp args) (pairp (cdr args))))
     (list e nil st)
@@ -13893,7 +13893,7 @@
            (rp (xa-tr-rw-expr (nth 1 args) env tps ctx st))
            (benv (if (xa-proper-list-p bnds) (xa-tr-params-env bnds env) (xa-tr-pat-env (list bnds) env)))
            (r (xa-tr-rw-body (cdr (cdr args)) benv tps ctx (nth 2 rp) nil)))
-      (list (cons hd (cons bnds (cons (nth 0 rp) (nth 0 r)))) nil (nth 2 r)))))
+      (list (cons hd (cons bnds (cons (nth 0 rp) (nth 0 r)))) (nth 1 r) (nth 2 r)))))
 
 ;; Rewrites `__xa_uniq`, instantiating its quoted type annotation inside a specialization.
 (def xa-tr-rw-uniq (hd args env tps ctx st)

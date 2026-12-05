@@ -20635,7 +20635,7 @@ function xaTrRwLambda(hd, args, env, tps, ctx, st) {
 
 /**
  * Rewrites `bind` / `mv-let`: the producer under the enclosing scope, the body with every bare or typed `(x T)`
- * binder in scope at its declared type (instantiated inside a specialization).
+ * binder in scope at its declared type (instantiated inside a specialization); the form takes the body's type.
  */
 function xaTrRwBind(hd, args, e, env, tps, ctx, st) {
   if (((pairp(args) && pairp(tail(args))) === null)) {
@@ -20645,7 +20645,7 @@ function xaTrRwBind(hd, args, e, env, tps, ctx, st) {
     const rp = xaTrRwExpr(nth(1n, args), env, tps, ctx, st);
     const benv = (al_truthy(xaProperListP(bnds)) ? xaTrParamsEnv(bnds, env) : xaTrPatEnv([bnds], env));
     const r = xaTrRwBody(tail(tail(args)), benv, tps, ctx, nth(2n, rp), null);
-    return [cons(hd, cons(bnds, cons(nth(0n, rp), nth(0n, r)))), null, nth(2n, r)];
+    return [cons(hd, cons(bnds, cons(nth(0n, rp), nth(0n, r)))), nth(1n, r), nth(2n, r)];
   }
 }
 

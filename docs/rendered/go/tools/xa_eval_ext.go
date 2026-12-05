@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1275 fns, 0 structs | 149 effectful]
+// [Alien pure view (go) | 1280 fns, 0 structs | 149 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=2, io=9
 package alien
 
@@ -9218,8 +9218,121 @@ func xaeTcallWalkCond(cls any, pmap any, smap any) any {
 	}
 }
 
-// Walks one body form, dropping names rebound by let/let*/par-let/lambda/bind/mv-let from the audit scope after
-// auditing each binding's RHS in its true lexical scope, and leaving quoted data and pattern-binding forms alone.
+// Walks `case` clause bodies without mistaking datum keys for calls.
+func xaeTcallWalkCase(cls any, pmap any, smap any) any {
+	if (!pairp(cls)) {
+		return true
+	} else {
+		if pairp(alHead(cls)) {
+			xaeTcallWalk(alTail(alHead(cls)), pmap, smap)
+		} else {
+			_ = true
+		}
+		return xaeTcallWalkCase(alTail(cls), pmap, smap)
+	}
+}
+
+// Removes every pattern-bound variable (skipping quoted data, wildcards, and ADT constructors) from `pmap`.
+func xaeTcallDropPatLoop(pat any, pmap any, smap any) any {
+	if ((pat == nil) || alEq(pat, true) || numberp(pat) || stringp(pat)) {
+		return pmap
+	} else if symbolp(pat) {
+		s := stringDowncase(alStr(pat))
+		if (alEqual(s, "_") ||
+			alEqual(s, "nil") ||
+			alEqual(s, "t") ||
+			(!(xaeDvarLookup(pat, smap) == nil))) {
+			return pmap
+		} else {
+			return alDel(pmap, s)
+		}
+	} else if pairp(pat) {
+		if (symbolp(alHead(pat)) &&
+			(!(alHead(pat) == nil)) &&
+			alTruthy(func() any {
+				h := stringDowncase(alStr(alHead(pat)))
+				return (alEqual(h, "quote") || alEqual(h, "quasiquote") || alEqual(h, "__xa_vec_lit"))
+			}())) {
+			return pmap
+		} else {
+			return xaeTcallDropPatLoop(alTail(pat), xaeTcallDropPatLoop(alHead(pat), pmap, smap), smap)
+		}
+	} else {
+		return pmap
+	}
+}
+
+// Drops pattern-bound names of a match/recv-match arm (`else` catch-all binds nothing).
+func xaeTcallDropPat(pat any, pmap any, smap any) any {
+	if (symbolp(pat) && (!(pat == nil)) && alEqual(stringDowncase(alStr(pat)), "else")) {
+		return pmap
+	} else {
+		return xaeTcallDropPatLoop(pat, pmap, smap)
+	}
+}
+
+// Audits `match` / `recv-match` arms, dropping each clause's pattern binders for its guard and body.
+func xaeTcallWalkMatchCls(cls any, isRecv bool, pmap any, smap any) any {
+	if (!pairp(cls)) {
+		return true
+	} else {
+		c := alHead(cls)
+		if pairp(c) {
+			pat := alHead(c)
+			crem := alTail(c)
+			if (alTruthy(isRecv) &&
+				pairp(pat) &&
+				symbolp(alHead(pat)) &&
+				(!(alHead(pat) == nil)) &&
+				alEqual(stringDowncase(alStr(alHead(pat))), ":after")) {
+				xaeTcallWalk(alTail(pat), pmap, smap)
+				xaeTcallWalk(crem, pmap, smap)
+			} else {
+				pm2 := xaeTcallDropPat(pat, pmap, smap)
+				if (pairp(crem) &&
+					symbolp(alHead(crem)) &&
+					(!(alHead(crem) == nil)) &&
+					alEqual(stringDowncase(alStr(alHead(crem))), ":when") &&
+					pairp(alTail(crem))) {
+					xaeTcallWalkOne(alHead(alTail(crem)), pm2, smap)
+					xaeTcallWalk(alTail(alTail(crem)), pm2, smap)
+				} else {
+					xaeTcallWalk(crem, pm2, smap)
+				}
+			}
+		} else {
+			_ = true
+		}
+		return xaeTcallWalkMatchCls(alTail(cls), isRecv, pmap, smap)
+	}
+}
+
+// Audits depth-0 unquote holes inside a quasiquote template for unconstrained trait-method calls.
+func xaeTcallWalkQq(q any, depth int64, pmap any, smap any) any {
+	if (!pairp(q)) {
+		return true
+	} else if (symbolp(alHead(q)) && (!(alHead(q) == nil)) && pairp(alTail(q)) && (alTail(alTail(q)) == nil)) {
+		hn := stringDowncase(alStr(alHead(q)))
+		if (alEqual(hn, "unquote") || alEqual(hn, "unquote-splicing")) {
+			if (depth == 0) {
+				return xaeTcallWalkOne(alHead(alTail(q)), pmap, smap)
+			} else {
+				return xaeTcallWalkQq(alHead(alTail(q)), alWrap((depth - 1)), pmap, smap)
+			}
+		} else if alEqual(hn, "quasiquote") {
+			return xaeTcallWalkQq(alHead(alTail(q)), alWrap((depth + 1)), pmap, smap)
+		} else {
+			xaeTcallWalkQq(alHead(q), depth, pmap, smap)
+			return xaeTcallWalkQq(alTail(q), depth, pmap, smap)
+		}
+	} else {
+		xaeTcallWalkQq(alHead(q), depth, pmap, smap)
+		return xaeTcallWalkQq(alTail(q), depth, pmap, smap)
+	}
+}
+
+// Walks one body form, auditing initializers, RHSes, scrutinees, and unquoted quasiquote holes in their true
+// lexical scope and dropping names rebound by let/let*/par-let/lambda/bind/mv-let/match/recv-match.
 func xaeTcallWalkOne(f any, pmap any, smap any) any {
 	if (alLen(pmap) == 0) {
 		return true
@@ -9232,11 +9345,30 @@ func xaeTcallWalkOne(f any, pmap any, smap any) any {
 	} else {
 		hn := stringDowncase(alStr(alHead(f)))
 		rest := alTail(f)
-		if (alEqual(hn, "quote") ||
-			alEqual(hn, "quasiquote") ||
-			alEqual(hn, "match") ||
-			alEqual(hn, "recv-match")) {
+		if alEqual(hn, "quote") {
 			return true
+		} else if alEqual(hn, "quasiquote") {
+			if pairp(rest) {
+				return xaeTcallWalkQq(alHead(rest), 0, pmap, smap)
+			} else {
+				return true
+			}
+		} else if alEqual(hn, "match") {
+			if pairp(rest) {
+				xaeTcallWalkOne(alHead(rest), pmap, smap)
+				return xaeTcallWalkMatchCls(alTail(rest), nil, pmap, smap)
+			} else {
+				return true
+			}
+		} else if alEqual(hn, "recv-match") {
+			return xaeTcallWalkMatchCls(rest, true, pmap, smap)
+		} else if alEqual(hn, "case") {
+			if pairp(rest) {
+				xaeTcallWalkOne(alHead(rest), pmap, smap)
+				return xaeTcallWalkCase(alTail(rest), pmap, smap)
+			} else {
+				return true
+			}
 		} else if alEqual(hn, "cond") {
 			return xaeTcallWalkCond(rest, pmap, smap)
 		} else if (alEqual(hn, "let") || alEqual(hn, "let*") || alEqual(hn, "par-let")) {
@@ -28235,11 +28367,91 @@ func xaeTestT9cXat() any {
 																																																																																													xaeMakeEnv(),
 																																																																																												),
 																																																																																												func() any {
-																																																																																													return xaeAssertRun(
-																																																																																														"t10-mb-user-def-shadows-builtin-forward",
-																																																																																														"(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def go () -> i64 (cmp 1 (sub 5 3)))\n       (def sub (a b) (- a b))\n       (go)",
-																																																																																														-1,
-																																																																																														xaeMakeEnv(),
+																																																																																													return alAnd(
+																																																																																														xaeAssertRun(
+																																																																																															"t10-mb-user-def-shadows-builtin-forward",
+																																																																																															"(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def go () -> i64 (cmp 1 (sub 5 3)))\n       (def sub (a b) (- a b))\n       (go)",
+																																																																																															-1,
+																																																																																															xaeMakeEnv(),
+																																																																																														),
+																																																																																														func() any {
+																																																																																															return alAnd(
+																																																																																																xaeAssertErrMsg(
+																																																																																																	"t9c-tcall-let-init-rejected",
+																																																																																																	"(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (f (a Ord) b) ((x a) (y b)) -> i64 (let ((y (cmp y y))) 0))\n       (f 1 2)",
+																																																																																																	"Type error: type parameter b lacks required trait constraint ord",
+																																																																																																	xaeMakeEnv(),
+																																																																																																),
+																																																																																																func() any {
+																																																																																																	return alAnd(
+																																																																																																		xaeAssertErrMsg(
+																																																																																																			"t9c-tcall-bind-rhs-rejected",
+																																																																																																			"(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (f (a Ord) b) ((x a) (y b)) -> i64 (bind (y z) (values (cmp y y) 1) z))\n       (f 1 2)",
+																																																																																																			"Type error: type parameter b lacks required trait constraint ord",
+																																																																																																			xaeMakeEnv(),
+																																																																																																		),
+																																																																																																		func() any {
+																																																																																																			return alAnd(
+																																																																																																				xaeAssertErrMsg(
+																																																																																																					"t9c-tcall-match-body-rejected",
+																																																																																																					"(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (f (a Ord) b) ((x a) (y b)) -> i64 (match x (_ (cmp y y))))\n       (f 1 2)",
+																																																																																																					"Type error: type parameter b lacks required trait constraint ord",
+																																																																																																					xaeMakeEnv(),
+																																																																																																				),
+																																																																																																				func() any {
+																																																																																																					return alAnd(
+																																																																																																						xaeAssertErrMsg(
+																																																																																																							"t9c-tcall-match-scrut-rejected",
+																																																																																																							"(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (f (a Ord) b) ((x a) (y b)) -> i64 (match (cmp y y) (_ 0)))\n       (f 1 2)",
+																																																																																																							"Type error: type parameter b lacks required trait constraint ord",
+																																																																																																							xaeMakeEnv(),
+																																																																																																						),
+																																																																																																						func() any {
+																																																																																																							return alAnd(
+																																																																																																								xaeAssertErrMsg(
+																																																																																																									"t9c-tcall-recv-after-rejected",
+																																																																																																									"(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (f (a Ord) b) ((x a) (y b)) -> i64 !actors (recv-match ((cons (quote go) n) n) ((:after 1) (cmp y y))))\n       (f 1 2)",
+																																																																																																									"Type error: type parameter b lacks required trait constraint ord",
+																																																																																																									xaeMakeEnv(),
+																																																																																																								),
+																																																																																																								func() any {
+																																																																																																									return alAnd(
+																																																																																																										xaeAssertErrMsg(
+																																																																																																											"t9c-tcall-quasiquote-unquote-rejected",
+																																																																																																											"(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (f (a Ord) b) ((x a) (y b)) -> i64 (if nil (car `(,(cmp y y))) 0))\n       (f 1 2)",
+																																																																																																											"Type error: type parameter b lacks required trait constraint ord",
+																																																																																																											xaeMakeEnv(),
+																																																																																																										),
+																																																																																																										func() any {
+																																																																																																											return alAnd(
+																																																																																																												xaeAssertErrMsg(
+																																																																																																													"t9c-quasiquote-unquote-arity-rejected",
+																																																																																																													"(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n       (def go () -> i64 (if nil (car `(,(max-of 1))) 5))\n       (go)",
+																																																																																																													"Type error: constrained generic max-of expects 2 arguments",
+																																																																																																													xaeMakeEnv(),
+																																																																																																												),
+																																																																																																												func() any {
+																																																																																																													return xaeAssertRun(
+																																																																																																														"t9c-bind-typed-receiver-ok",
+																																																																																																														"(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n       (bind ((x i64) (y i64)) (values 1 2) (+ (cmp x y) (max-of x y)))",
+																																																																																																														1,
+																																																																																																														xaeMakeEnv(),
+																																																																																																													)
+																																																																																																												},
+																																																																																																											)
+																																																																																																										},
+																																																																																																									)
+																																																																																																								},
+																																																																																																							)
+																																																																																																						},
+																																																																																																					)
+																																																																																																				},
+																																																																																																			)
+																																																																																																		},
+																																																																																																	)
+																																																																																																},
+																																																																																															)
+																																																																																														},
 																																																																																													)
 																																																																																												},
 																																																																																											)

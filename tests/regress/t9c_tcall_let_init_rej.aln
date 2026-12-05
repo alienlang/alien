@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Regression: unconstrained type-param trait call inside a let initializer is rejected in compiler and alien-eval.
+(trait (Ord a) (cmp ((x a) (y a)) -> i64))
+(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+(def (f (a Ord) b) ((x a) (y b)) -> i64 (let ((y (cmp y y))) 0))
+(def main () -> i64 (f 1 2))
