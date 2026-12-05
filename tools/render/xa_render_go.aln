@@ -1,7 +1,6 @@
 ;;; xa_render_go.aln -- Go backend (--lang go / golang)
 ;;;
-;;; Shard 5 of the `alien-render` sources.  Standalone Go renderer: its own expression,
-;;; statement, pattern and top-level layers plus the `al*` Go fidelity prelude.
+;;; Go types, expressions and patterns, plus dispatch macros shared with Erlang and C++20.
 
 ;;; ============================================================================
 ;;; Section 8c: Go Renderer (--lang go / golang)

@@ -1,8 +1,6 @@
-;;; xa_render_selftest.aln -- Built-in `--self-test` suite (51 checks, 8 targets)
+;;; xa_render_selftest.aln -- Shared self-test macros, validation and initial cases
 ;;;
-;;; Shard 8 of the `alien-render` sources.  Parallel self-test harness and every case it runs,
-;;; validating rendered output with python3, node, gofmt, erlc and g++ when present and
-;;; reporting `[SKIP]` for each optional tool that is absent.
+;;; The renderer suite checks eight targets, skipping external validations only when their tools are absent.
 
 ;;; ============================================================================
 ;;; Section 9: Built-in Self-Test (--self-test)

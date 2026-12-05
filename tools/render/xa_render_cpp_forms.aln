@@ -1,3 +1,4 @@
+;;; xa_render_cpp_forms.aln -- C++20 patterns, statements and declaration ordering
 
 ;; Compile a `(vec ...)` match pattern into a C++20 `al_is_vec` + length check conjoined with element predicates.
 (def xar-cpp-pat-vec (pats idx n scrut env stbl acc)
