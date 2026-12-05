@@ -91,6 +91,7 @@
   ;; Reads the current value of a VRAM step counter (returns (ok . i64)).
   (def cs-read-step! ((sess rt/RtSession) (step i64)) -> (pair sym any) (!io !fs-ro !net !try)
     (let ((r (rt/rt-download-i64 sess step)))
-      (if (eq (car r) 'err)
-        r
-        (cons 'ok (i64-vec-ref (cdr r) 0))))))
+      (cond
+        ((eq (car r) 'err) r)
+        ((fx= (i64-vec-len (cdr r)) 0) (cons 'err "cs-read-step!: empty i64 step buffer"))
+        (t (cons 'ok (i64-vec-ref (cdr r) 0)))))))
