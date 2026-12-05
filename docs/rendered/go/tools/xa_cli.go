@@ -1,5 +1,5 @@
-// [Alien pure view (go) | 598 fns, 0 structs | 236 effectful]
-// effects: sys-exec=65, io=3
+// [Alien pure view (go) | 605 fns, 0 structs | 241 effectful]
+// effects: sys-exec=66, io=3
 package alien
 
 // Alien semantics helpers used below
@@ -1844,7 +1844,7 @@ func xacPrintHelp() int64 {
 	print("  --acr-rt-qos              Opt-in soft-real-time QoS build: stamps lib/acr_qos.aln enabled (with --acr)")
 	print("  --acr-workers <N>         ACR worker thread count 1..64 (sets ALIEN_ACR_WORKERS=<N>)")
 	print("  --no-actor-fastpath       Disable automatic stock delegation for actor-free programs under --acr")
-	print("  --target <triple>         Target OS/arch (default: x86-64-linux)")
+	print("  --target <triple>         Target OS/arch (default: x86-64-linux; aarch64-apple-darwin on a macOS arm64 host)")
 	print("                            Supported: x86-64-linux (x86_64-linux, x86-64), aarch64-linux (arm64-linux, aarch64),")
 	print("                            aarch64-apple-darwin (arm64-apple-darwin, arm64-macos),")
 	print("                            aarch64-apple-ios (arm64-ios), aarch64-apple-ios-sim (arm64-ios-sim),")
@@ -1852,7 +1852,8 @@ func xacPrintHelp() int64 {
 	print("                            x86-64-linux-android (x86_64-linux-android, android-x64),")
 	print("                            x86-64-pc-windows-msvc (x86_64-pc-windows-msvc, x86-64-windows, win64),")
 	print("                            wasm32-unknown-unknown (wasm32, wasm32-web), wasm32-wasi (wasm32-wasip1)")
-	print("  --bin, --out-elf <path>   Output ELF64 path (x86-64-linux/aarch64-linux; default: temp file cleaned up after run)")
+	print("  --bin, --out-elf <path>   Output ELF64 path (x86-64-linux/aarch64-linux; a clang-linked Mach-O on a macOS host;")
+	print("                            default: temp file cleaned up after run)")
 	print("  --out-obj <path>          Emit a relocatable object: ELF64 .o (Linux/Android), Mach-O .o (Apple),")
 	print("                            COFF .obj (Windows) or a .wasm module (wasm32); zero external tools")
 	print("  --lib                     Library mode (valid with --out-obj/--link-*; required on iOS targets, implied there)")
@@ -2066,12 +2067,22 @@ func xacNonX64TargetP(opts XacOpts) bool {
 	return ((!(tgt == nil)) && (!(alEqual(tgt, "x86-64-linux"))))
 }
 
-// Check whether any object-emission or host-linking output flag is active.
+// Check whether any object-emission or host-linking output flag is active (including the native macOS temporary
+// link `darwin-tmp-link`).
 func xacObjModeP(opts XacOpts) bool {
-	return ((!(alGet(opts, "out-obj") == nil)) ||
-		(!(alGet(opts, "link-exe") == nil)) ||
-		(!(alGet(opts, "link-shared") == nil)) ||
-		(!(alGet(opts, "link-staticlib") == nil)))
+	return alOr(
+		(!(alGet(opts, "out-obj") == nil)),
+		func() any {
+			return alOr(
+				alGet(opts, "darwin-tmp-link"),
+				func() any {
+					return ((!(alGet(opts, "link-exe") == nil)) ||
+						(!(alGet(opts, "link-shared") == nil)) ||
+						(!(alGet(opts, "link-staticlib") == nil)))
+				},
+			)
+		},
+	)
 }
 
 // Check whether library mode is active (explicit --lib, iOS target, or --link-shared/--link-staticlib).
@@ -3750,6 +3761,65 @@ func xacHostDarwinP() bool {
 	return alEqual(s, "Darwin")
 }
 
+// Report whether this CLI runs on a macOS Apple Silicon host: a zero-fork stat of the macOS SystemVersion.plist
+// gates the `uname -sm` check, so a Linux host only pays one failed stat and never forks.
+// !caps: (!fs-ro !exec !try)
+func xacHostMacosArm64P() bool {
+	return alAnd(
+		xacRegularFileP("/System/Library/CoreServices/SystemVersion.plist"),
+		func() any {
+			return func() any {
+				ex := sysExec([]any{"uname", "-sm"}, "")
+				return ((nth(0, ex) == 0) && alEqual(xacTrim(nth(1, ex)), "Darwin arm64"))
+			}()
+		},
+	)
+}
+
+// True when opts describe a source build (a --file/--aln-manifest input with no non-compile mode such as --fmt,
+// --lean, --verify, --emit-air or --jit-aln), the only invocations whose default target follows the host.
+// local
+func xacSourceBuildP(opts XacOpts) bool {
+	return (((!(alGet(opts, "file") == nil)) || (!(alGet(opts, "manifest") == nil))) &&
+		(alGet(opts, "help") == nil) &&
+		(xacActiveNonCompileFlag(opts) == nil))
+}
+
+// Native macOS Apple Silicon host defaults: a source build without --target targets aarch64-apple-darwin, and an
+// aarch64-apple-darwin build links through host clang: --bin/--out-elf <path> becomes --link-exe <path>, and a build
+// without any output flag links a private temporary executable (`darwin-tmp-link`; run under --run or --acr, then
+// removed). Linux hosts and explicit non-Darwin targets keep their options unchanged.
+// !caps: (!fs-ro !exec !try)
+func xacHostDarwinOpts(opts XacOpts) XacOpts {
+	tgt := alGet(opts, "target")
+	if ((!alTruthy(xacSourceBuildP(opts))) ||
+		(!((tgt == nil) || alEqual(tgt, "aarch64-apple-darwin"))) ||
+		(!alTruthy(xacHostMacosArm64P()))) {
+		return opts
+	} else {
+		o1 := func() any { if (tgt == nil) { return alPut(opts, "target", "aarch64-apple-darwin") }; return opts }()
+		if alTruthy(alGet(o1, "lib")) {
+			return o1
+		} else if ((!(alGet(o1, "bin") == nil)) && (xacOutputModeCount(o1) == 1)) {
+			return alPut(alDel(o1, "bin"), "link-exe", alGet(o1, "bin"))
+		} else if (xacOutputModeCount(o1) == 0) {
+			return alPut(o1, "darwin-tmp-link", true)
+		} else {
+			return o1
+		}
+	}
+}
+
+// Apply `xac-host-darwin-opts` to a successful option parse, passing parse errors through unchanged.
+// !caps: (!fs-ro !exec !try)
+func xacHostDarwinResult(r XacResult[any]) XacResult[any] {
+	if alTruthy(alHead(r)) {
+		return alCons(true, xacHostDarwinOpts(alTail(r)))
+	} else {
+		return r
+	}
+}
+
 // Validate a PATH-discovered helper before exec: absolute, regular, executable and free of control characters, then
 // `chk_hit`: neither it nor its directory is world-writable, every ancestor of the path and of its readlink -f target
 // passes `anc_ok`, and entries under $HOME are owned by the current user.
@@ -5179,12 +5249,40 @@ func xacPreflightLinkTool(opts XacOpts) XacResult[any] {
 			return alCons(true, ln)
 		}
 	} else {
-		cc := xacFindHostBin("cc")
+		cc := func() any { if alTruthy(xacAppleTargetP(opts)) { return xacFindAppleCc() }; return xacFindHostBin("cc") }()
 		if (cc == nil) {
 			return alCons(nil, alCat("--", mode, " requires host C compiler 'cc' (not found on PATH)"))
 		} else {
 			return alCons(true, cc)
 		}
+	}
+}
+
+// Host C driver for Apple links: $CC when it names a vetted absolute executable or a bare tool name found by
+// `xac-find-host-bin` (as `cc` is), else `cc` (Apple clang on macOS; SDKROOT reaches it through the environment).
+// local
+// !caps: (!fs-ro !exec !try)
+func xacFindAppleCc() any {
+	ev := xacGetenv("CC")
+	hit := func() any {
+		if ((ev == nil) || (alLen(ev) == 0) || alTruthy(xacHasBadPathCtrlP(ev))) {
+			return nil
+		} else if alTruthy(xacAbsPathP(ev)) {
+			if alTruthy(xacJitSafeExecP(ev)) {
+				return ev
+			} else {
+				return nil
+			}
+		} else if (stringFind(ev, "/", 0) >= 0) {
+			return nil
+		} else {
+			return xacFindHostBin(ev)
+		}
+	}()
+	if (hit == nil) {
+		return xacFindHostBin("cc")
+	} else {
+		return hit
 	}
 }
 
@@ -5228,7 +5326,7 @@ func xacBuildHostLinkArgv(opts XacOpts, tool string, objPath string, outPath str
 	} else if (!(alGet(opts, "link-shared") == nil)) {
 		head := func() any {
 			if alTruthy(apple) {
-				return []any{tool, "-dynamiclib", objPath}
+				return append([]any{tool, "-dynamiclib"}, xacDarwinLinkArchArgs(opts), []any{objPath})
 			} else if alTruthy(android) {
 				return []any{tool, "-shared", objPath}
 			} else {
@@ -5242,8 +5340,33 @@ func xacBuildHostLinkArgv(opts XacOpts, tool string, objPath string, outPath str
 			func() any { if alTruthy(android) { return []any{"-llog", "-o", outPath} }; return []any{"-o", outPath} }(),
 		)
 	} else {
-		head := func() any { if (alTruthy(apple) || alTruthy(android)) { return []any{tool, objPath} }; return []any{tool, objPath, "-pthread"} }()
-		return append(head, dirArgs, libArgs, []any{"-o", outPath})
+		head := func() any {
+			if alTruthy(apple) {
+				return append([]any{tool}, xacDarwinLinkArchArgs(opts), []any{objPath})
+			} else if alTruthy(android) {
+				return []any{tool, objPath}
+			} else {
+				return []any{tool, objPath, "-pthread"}
+			}
+		}()
+		return append(
+			head,
+			dirArgs,
+			libArgs,
+			[]any{"-o", outPath},
+			func() any { if alTruthy(xacDarwinTargetP(opts)) { return []any{"-lpthread", "-lm"} }; return nil }(),
+		)
+	}
+}
+
+// clang driver flags pinning a macOS link to arm64 and to the object's LC_BUILD_VERSION minos (--minos, else 14.0), so
+// ld64 never warns that the object targets a newer macOS than the link; iOS links keep the toolchain defaults.
+// local
+func xacDarwinLinkArchArgs(opts XacOpts) XacStrList {
+	if alTruthy(xacDarwinTargetP(opts)) {
+		return []any{"-arch", "arm64", alCat("-mmacosx-version-min=", alMapGetOr(opts, "minos", "14.0"))}
+	} else {
+		panic("non-exhaustive")
 	}
 }
 
@@ -5271,8 +5394,29 @@ func xacEchoCrossLinkCmd(opts XacOpts, argv XacStrList) any {
 }
 
 // Compile to a staged .o file and either publish --out-obj or invoke host cc/ar for --link-exe/--link-shared/--link-staticlib.
+// A native macOS `darwin-tmp-link` build links into a private temporary directory that is removed afterwards.
 // !caps: (!io !fs !exec !try)
 func xacDoCompileObj(opts XacOpts, compiler string, t0 int64) int64 {
+	if alTruthy(alGet(opts, "darwin-tmp-link")) {
+		return xacLetOkWith(
+			e(xacErrOpts(opts, "compile", e, 1, t0)),
+			dir(xacMktempDir("xa_cli_bin"))(),
+			func() any {
+				rc := xacDoCompileObjAt(alPut(opts, "link-exe", xacPathJoin(dir, "a.out")), compiler, t0)
+				xacRmTempDir(dir)
+				return rc
+			}(),
+		)
+	} else {
+		return xacDoCompileObjAt(opts, compiler, t0)
+	}
+}
+
+// `xac-do-compile-obj` for a resolved destination: a temporary macOS link runs only under --run or --acr (like the
+// Linux temporary ELF), prints no build line, and its executable is unlinked after the run.
+// local
+// !caps: (!io !fs !exec !try)
+func xacDoCompileObjAt(opts XacOpts, compiler string, t0 int64) int64 {
 	return xacLetOkWith(
 		e(xacErrOpts(opts, "compile", e, 1, t0)),
 		linkTool(xacPreflightLinkTool(opts))(),
@@ -5287,8 +5431,27 @@ func xacDoCompileObj(opts XacOpts, compiler string, t0 int64) int64 {
 					return alOr(linkExe, func() any { return alOr(linkShared, func() any { return linkStatic }) })
 				},
 			)
-			willRun := ((!(linkExe == nil)) && (!(alGet(opts, "run") == nil)))
-			emitOk := func() any { if alTruthy(alGet(opts, "json")) { return (!alTruthy(willRun)) }; return true }()
+			tmpLink := (!(alGet(opts, "darwin-tmp-link") == nil))
+			willRun := alAnd(
+				(!(linkExe == nil)),
+				func() any {
+					return alOr(
+						(!(alGet(opts, "run") == nil)),
+						func() any {
+							return alAnd(tmpLink, func() any { return (!(alGet(opts, "acr") == nil)) })
+						},
+					)
+				},
+			)
+			emitOk := func() any {
+				if alTruthy(alGet(opts, "json")) {
+					return (!alTruthy(willRun))
+				} else if alTruthy(tmpLink) {
+					return nil
+				} else {
+					return true
+				}
+			}()
 			return xacLetOkWith(
 				e(xacErrOpts(opts, "compile", e, 1, t0)),
 				tmpDir(xacBuildStagingDir(dest))(),
@@ -5359,7 +5522,7 @@ func xacDoCompileObj(opts XacOpts, compiler string, t0 int64) int64 {
 								xacEmitBuildOk(opts, dest, bname, lerr, t0)
 							}
 							if alTruthy(willRun) {
-								return xacRunBuilt(opts, dest, nil, bname, t0)
+								return xacRunBuilt(opts, dest, tmpLink, bname, t0)
 							} else {
 								return 0
 							}
@@ -13380,7 +13543,7 @@ func xaCliMain() int64 {
 	} else {
 		return xacLetOkWith(
 			e(func() any { if alTruthy(xacListContainsP(args, "--json")) { return xacEmitJsonErr("cli", e, 1, t0) }; return xacErr(e) }()),
-			(opts0(xacParseArgsLoop(args, xacDefaultOpts())))(_args(xacValidateArgs(alGet(opts0, "args")))),
+			(opts0(xacHostDarwinResult(xacParseArgsLoop(args, xacDefaultOpts()))))(_args(xacValidateArgs(alGet(opts0, "args")))),
 			func() any {
 				sourceOutputErr := xacSourceOutputConflictErr(opts0)
 				preErr := func() any {
