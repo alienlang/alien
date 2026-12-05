@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 708 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 723 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1578,6 +1578,23 @@ func xaAirRaMkMblkHc(bid any, name any, coldP any, handlerP any, params any, min
 	}
 }
 
+// Constructs a MIR basic block carrying both `catch-enters` and the exact normal successor list `norm-succs`
+// (excluding abnormal catch-unwind edges) whenever abnormal edges are present on the block.
+func xaAirRaMkMblkHca(bid any, name any, coldP any, handlerP any, params any, minsts any, succs any, edgeCopies any, catchEnters any, normSuccs any) any {
+	return []any{
+		bid,
+		name,
+		coldP,
+		params,
+		xaAirRaToVec(minsts),
+		succs,
+		edgeCopies,
+		(!(handlerP == nil)),
+		catchEnters,
+		normSuccs,
+	}
+}
+
 // Accessor for the dense integer block ID.
 func xaAirRaMblkId(b any) any {
 	return alVecRef(b, 0)
@@ -1624,6 +1641,20 @@ func xaAirRaMblkCatchEnters(b any) any {
 		return alVecRef(b, 8)
 	} else {
 		return nil
+	}
+}
+
+// Returns true when the block carries an explicit normal-successor list (slot 9) separate from abnormal catch edges.
+func xaAirRaMblkHasNormSuccsP(b any) any {
+	return (alLen(b) > 9)
+}
+
+// Returns the block's normal CFG successor IDs (excluding abnormal catch-unwind edges when slot 9 is populated).
+func xaAirRaMblkNormSuccs(b any) any {
+	if (alLen(b) > 9) {
+		return alVecRef(b, 9)
+	} else {
+		return alVecRef(b, 5)
 	}
 }
 
@@ -2505,7 +2536,8 @@ func xaAirRaBridgeBlocksLoop(blocks any, i any, n any, bmap any, bpvids any, vma
 		hcaseRefs := xaAirRaBridgeHcaseRefsInsts(insts, 0, xaAirVNinsts(insts), bmap, bpvids, vmap, nil, nil)
 		trefs := xaAirRaBridgeBlkRefsLoop(tmArgs, bmap, bpvids, vmap, nil, nil)
 		abnSuccs := alGet(abnEdgesM, i)
-		succs := xaAirRaIsetFromList(xaAppendFast(abnSuccs, xaAppendFast(alHead(hcaseRefs), alHead(trefs))))
+		normSuccs := xaAirRaIsetFromList(xaAppendFast(alHead(hcaseRefs), alHead(trefs)))
+		succs := func() any { if (abnSuccs == nil) { return normSuccs }; return xaAirRaIsetUnion(abnSuccs, normSuccs) }()
 		ecs := xaAppendFast(alTail(hcaseRefs), alTail(trefs))
 		hasCe := xaAirRaBridgeAnyFlagP(minstsBody, 64)
 		ceTargets := func() any { if alTruthy(hasCe) { return xaAirRaBridgeCatchEntersInsts(insts, 0, xaAirVNinsts(insts), bmap, nil) }; return nil }()
@@ -2521,7 +2553,7 @@ func xaAirRaBridgeBlocksLoop(blocks any, i any, n any, bmap any, bpvids any, vma
 			},
 		)
 		blkSp := alOr(blkCatch, func() any { return xaAirRaBridgeAnyFlagP(minsts, 1) })
-		mblk := xaAirRaMkMblkHc(i, bname, coldP, handlerP, params, minsts, succs, ecs, ceTargets)
+		mblk := func() any { if (abnSuccs == nil) { return xaAirRaMkMblkHc(i, bname, coldP, handlerP, params, minsts, succs, ecs, ceTargets) }; return xaAirRaMkMblkHca(i, bname, coldP, handlerP, params, minsts, succs, ecs, ceTargets, normSuccs) }()
 		return xaAirRaBridgeBlocksLoop(
 			blocks,
 			alWrap((i + 1)),
@@ -4751,93 +4783,112 @@ func xaAirRaAssignArenaIdsBlks(blks any, i any, n any, nextRid any, idMap any) a
 }
 
 // Forward CFG propagation of explicit arena region stack (list of enclosing rid ints, innermost at car).
-// Steps the enclosing arena region stack through a block's `h.arena.enter` pushes and `h.arena.exit` pops while
-// snapshotting the exact stack active at each `h.catch.enter` site (`ce-rem`: ascending `(inst-idx . handler-bid)`).
-func xaAirRaArenaBlkStep(minsts any, i any, n any, bid any, idMap any, stk any, ceRem any, hAcc any) any {
+// Steps enclosing arena and catch stacks through a block's instructions, snapshotting `(hid astk cstk)` at each
+// `h.catch.enter` site (`ce-rem`: ascending `(inst-idx . handler-bid)`) and collecting all active handlers `act-acc`.
+func xaAirRaArenaBlkStep(minsts any, i any, n any, bid any, idMap any, astk any, cstk any, ceRem any, hAcc any, actAcc any) any {
 	if (i >= n) {
-		return alCons(stk, reverse(hAcc))
+		return []any{astk, cstk, reverse(hAcc), actAcc}
 	} else {
 		fl := xaAirRaMinstFlags(alVecRef(minsts, i))
 		ceHit := (pairp(ceRem) && (alHead(alHead(ceRem)) == i))
 		ceNext := func() any { if alTruthy(ceHit) { return alTail(ceRem) }; return ceRem }()
-		hAcc1 := func() any { if alTruthy(ceHit) { return alCons(alCons(alTail(alHead(ceRem)), stk), hAcc) }; return hAcc }()
-		if (!((fl & 16) == 0)) {
-			rid0 := alGet(idMap, xaAirRaArenaIdKey(bid, i))
-			rid := func() any { if (rid0 == nil) { return 1 }; return rid0 }()
-			return xaAirRaArenaBlkStep(minsts, alWrap((i + 1)), n, bid, idMap, alCons(rid, stk), ceNext, hAcc1)
-		} else if (!((fl & 32) == 0)) {
-			return xaAirRaArenaBlkStep(
-				minsts,
-				alWrap((i + 1)),
-				n,
-				bid,
-				idMap,
-				func() any { if pairp(stk) { return alTail(stk) }; return nil }(),
-				ceNext,
-				hAcc1,
-			)
-		} else {
-			return xaAirRaArenaBlkStep(minsts, alWrap((i + 1)), n, bid, idMap, stk, ceNext, hAcc1)
-		}
+		hAcc1 := func() any { if alTruthy(ceHit) { return alCons([]any{alTail(alHead(ceRem)), astk, cstk}, hAcc) }; return hAcc }()
+		cstk1 := func() any {
+			if alTruthy(ceHit) {
+				return alCons(alTail(alHead(ceRem)), cstk)
+			} else if (!((fl & 128) == 0)) {
+				if pairp(cstk) {
+					return alTail(cstk)
+				} else {
+					return nil
+				}
+			} else {
+				return cstk
+			}
+		}()
+		act1 := func() any { if alTruthy(ceHit) { return alCons(alTail(alHead(ceRem)), actAcc) }; return actAcc }()
+		astk1 := func() any {
+			if (!((fl & 16) == 0)) {
+				rid0 := alGet(idMap, xaAirRaArenaIdKey(bid, i))
+				rid := func() any { if (rid0 == nil) { return 1 }; return rid0 }()
+				return alCons(rid, astk)
+			} else if (!((fl & 32) == 0)) {
+				if pairp(astk) {
+					return alTail(astk)
+				} else {
+					return nil
+				}
+			} else {
+				return astk
+			}
+		}()
+		return xaAirRaArenaBlkStep(minsts, alWrap((i + 1)), n, bid, idMap, astk1, cstk1, ceNext, hAcc1, act1)
 	}
 }
 
-// Propagates handler entry arena stacks captured at `h.catch.enter` sites to unvisited handler blocks on the BFS queue.
-func xaAirRaArenaPropHandlers(hEdges any, nblks any, arenaIn any, q any, vis any) any {
+// Propagates handler entry arena and catch stacks captured at `h.catch.enter` sites to unvisited handlers.
+func xaAirRaArenaPropHandlers(hEdges any, nblks any, arenaIn any, cstkIn any, q any, vis any) any {
 	if (hEdges == nil) {
-		return []any{arenaIn, q, vis}
+		return []any{arenaIn, cstkIn, q, vis}
 	} else {
 		he := alHead(hEdges)
-		s := alHead(he)
-		hStk := alTail(he)
+		s := nth(0, he)
+		hAstk := nth(1, he)
+		hCstk := nth(2, he)
 		if ((s >= 0) && (s < nblks) && (!(alHas(vis, s)))) {
 			return xaAirRaArenaPropHandlers(
 				alTail(hEdges),
 				nblks,
-				alPut(arenaIn, s, hStk),
+				alPut(arenaIn, s, hAstk),
+				alPut(cstkIn, s, hCstk),
 				xaAirRaQPush(s, q),
 				alPut(vis, s, true),
 			)
 		} else {
-			return xaAirRaArenaPropHandlers(alTail(hEdges), nblks, arenaIn, q, vis)
+			return xaAirRaArenaPropHandlers(alTail(hEdges), nblks, arenaIn, cstkIn, q, vis)
 		}
 	}
 }
 
-// Propagates a block's exit arena stack to unvisited CFG successors on the BFS queue. Handler propagation runs
-// first and its catch frame dominates every block that can unwind, so a snapshotted handler is already seeded and
-// keeps its snapshot; one no `h.catch.enter` names takes this edge rather than going unvisited and untagged.
-func xaAirRaArenaPropSuccs(succs any, outStk any, blks any, nblks any, arenaIn any, q any, vis any) any {
+// Propagates a block's exit arena and catch stacks to unvisited normal CFG successors on the BFS queue, skipping
+// active catch handlers (`exempt`) on hand-built MIR blocks that lack an explicit normal-successor list.
+func xaAirRaArenaPropSuccs(succs any, outAstk any, outCstk any, exempt any, nblks any, arenaIn any, cstkIn any, q any, vis any) any {
 	if (succs == nil) {
-		return []any{arenaIn, q, vis}
+		return []any{arenaIn, cstkIn, q, vis}
 	} else {
 		s := alHead(succs)
-		if ((s >= 0) && (s < nblks) && (!(alHas(vis, s)))) {
+		if ((s >= 0) &&
+			(s < nblks) &&
+			(!(pairp(exempt) && alTruthy(xaAirRaInListP(s, exempt)))) &&
+			(!(alHas(vis, s)))) {
 			return xaAirRaArenaPropSuccs(
 				alTail(succs),
-				outStk,
-				blks,
+				outAstk,
+				outCstk,
+				exempt,
 				nblks,
-				alPut(arenaIn, s, outStk),
+				alPut(arenaIn, s, outAstk),
+				alPut(cstkIn, s, outCstk),
 				xaAirRaQPush(s, q),
 				alPut(vis, s, true),
 			)
 		} else {
-			return xaAirRaArenaPropSuccs(alTail(succs), outStk, blks, nblks, arenaIn, q, vis)
+			return xaAirRaArenaPropSuccs(alTail(succs), outAstk, outCstk, exempt, nblks, arenaIn, cstkIn, q, vis)
 		}
 	}
 }
 
-// Forward CFG BFS computing each reachable block's entry arena region stack.
-func xaAirRaArenaWlLoop(q any, vis any, blks any, nblks any, idMap any, arenaIn any) any {
+// Forward CFG BFS computing each reachable block's entry arena region stack and active catch stack.
+func xaAirRaArenaWlLoop(q any, vis any, blks any, nblks any, idMap any, arenaIn any, cstkIn any) any {
 	if alTruthy(xaAirRaQEmptyP(q)) {
-		return arenaIn
+		return alCons(arenaIn, cstkIn)
 	} else {
 		pop := xaAirRaQPop(q)
 		bid := alHead(pop)
 		q1 := alTail(pop)
 		blk := alVecRef(blks, bid)
-		inStk := alGet(arenaIn, bid)
+		inAstk := alGet(arenaIn, bid)
+		inCstk := alGet(cstkIn, bid)
 		minsts := xaAirRaMblkMinsts(blk)
 		step := xaAirRaArenaBlkStep(
 			minsts,
@@ -4845,23 +4896,39 @@ func xaAirRaArenaWlLoop(q any, vis any, blks any, nblks any, idMap any, arenaIn 
 			alLen(minsts),
 			bid,
 			idMap,
-			inStk,
+			inAstk,
+			inCstk,
 			xaAirRaMblkCatchEnters(blk),
 			nil,
+			inCstk,
 		)
-		outStk := alHead(step)
-		hEdges := alTail(step)
-		r1 := xaAirRaArenaPropHandlers(hEdges, nblks, arenaIn, q1, vis)
+		outAstk := alVecRef(step, 0)
+		outCstk := alVecRef(step, 1)
+		hEdges := alVecRef(step, 2)
+		actH := alVecRef(step, 3)
+		hasNs := xaAirRaMblkHasNormSuccsP(blk)
+		nsuccs := func() any { if alTruthy(hasNs) { return xaAirRaMblkNormSuccs(blk) }; return xaAirRaMblkSuccs(blk) }()
+		r1 := xaAirRaArenaPropHandlers(hEdges, nblks, arenaIn, cstkIn, q1, vis)
 		res := xaAirRaArenaPropSuccs(
-			xaAirRaMblkSuccs(blk),
-			outStk,
+			nsuccs,
+			outAstk,
+			outCstk,
+			func() any { if alTruthy(hasNs) { return nil }; return actH }(),
+			nblks,
+			alVecRef(r1, 0),
+			alVecRef(r1, 1),
+			alVecRef(r1, 2),
+			alVecRef(r1, 3),
+		)
+		return xaAirRaArenaWlLoop(
+			alVecRef(res, 2),
+			alVecRef(res, 3),
 			blks,
 			nblks,
-			nth(0, r1),
-			nth(1, r1),
-			nth(2, r1),
+			idMap,
+			alVecRef(res, 0),
+			alVecRef(res, 1),
 		)
-		return xaAirRaArenaWlLoop(nth(1, res), nth(2, res), blks, nblks, idMap, nth(0, res))
 	}
 }
 
@@ -4878,79 +4945,60 @@ func xaAirRaArenaStkEqP(a any, b any) any {
 	}
 }
 
-// Collects the handler block ids every `h.catch.enter` in the function names, so the region pass can tell a
-// handler that owns a `h.catch.enter` snapshot from one that is only ever entered by an ordinary edge.
-func xaAirRaArenaSnappedLoop(ces any, acc any) any {
-	if (ces == nil) {
-		return acc
-	} else {
-		return xaAirRaArenaSnappedLoop(alTail(ces), alPut(acc, alTail(alHead(ces)), true))
-	}
-}
-
-// Walks every block's `h.catch.enter` list into one set of snapshot-seeded handler block ids.
-func xaAirRaArenaSnappedHandlers(blks any, i any, nblks any, acc any) any {
-	if (i >= nblks) {
-		return acc
-	} else {
-		return xaAirRaArenaSnappedHandlers(
-			blks,
-			alWrap((i + 1)),
-			nblks,
-			xaAirRaArenaSnappedLoop(xaAirRaMblkCatchEnters(alVecRef(blks, i)), acc),
-		)
-	}
-}
-
-// True when the handler block of an `h.catch.enter` snapshot is in range but was either never reached by the
-// forward pass or reached with a different region stack, so its entry region is not determined.
+// True when target block `s` is in range and was either never reached by the forward pass or reached with a
+// different region stack than `stk`, leaving its entry region undetermined.
 func xaAirRaArenaSnapConflictP(s any, stk any, nblks any, arenaIn any) any {
 	return ((s >= 0) &&
 		(s < nblks) &&
 		((!(alHas(arenaIn, s))) || (!(alTruthy(xaAirRaArenaStkEqP(alGet(arenaIn, s), stk))))))
 }
 
-// True when any `h.catch.enter` snapshot of a block disagrees with the stack its handler block was given.
-func xaAirRaArenaHsnapConflictP(hsnaps any, nblks any, arenaIn any) any {
+// Returns the first handler block id whose `h.catch.enter` snapshot disagrees with its recorded entry stack, or nil.
+func xaAirRaArenaHsnapConflictBlk(hsnaps any, nblks any, arenaIn any) any {
 	if (hsnaps == nil) {
 		return nil
-	} else if alTruthy(xaAirRaArenaSnapConflictP(alHead(alHead(hsnaps)), alTail(alHead(hsnaps)), nblks, arenaIn)) {
-		return true
 	} else {
-		return xaAirRaArenaHsnapConflictP(alTail(hsnaps), nblks, arenaIn)
+		he := alHead(hsnaps)
+		s := nth(0, he)
+		if alTruthy(xaAirRaArenaSnapConflictP(s, nth(1, he), nblks, arenaIn)) {
+			return s
+		} else {
+			return xaAirRaArenaHsnapConflictBlk(alTail(hsnaps), nblks, arenaIn)
+		}
 	}
 }
 
-// True when a successor edge invalidates the stack its target was given, by never reaching it or disagreeing with
-// it. Snapshot-seeded handlers are exempt because `xa-air-ra-mblk-succs` merges normal and abnormal edges and an
-// unwind leaves from a call inside the region, not from the block end; `-hsnap-conflict-p` settles those instead.
-func xaAirRaArenaSuccConflictP(succs any, stk any, nblks any, blks any, snapped any, arenaIn any) any {
+// Returns the first normal successor block id whose recorded entry stack is missing or disagrees with `stk`, or nil.
+// When `exempt` is non-nil (hand-built MIR without slot 9), skips handlers active on this block's own catch stack.
+func xaAirRaArenaSuccConflictBlk(succs any, stk any, exempt any, nblks any, arenaIn any) any {
 	if (succs == nil) {
 		return nil
-	} else if ((alHead(succs) < 0) || (alHead(succs) >= nblks)) {
-		return xaAirRaArenaSuccConflictP(alTail(succs), stk, nblks, blks, snapped, arenaIn)
-	} else if alHas(snapped, alHead(succs)) {
-		return xaAirRaArenaSuccConflictP(alTail(succs), stk, nblks, blks, snapped, arenaIn)
-	} else if (!(alHas(arenaIn, alHead(succs)))) {
-		return true
-	} else if (!(alTruthy(xaAirRaArenaStkEqP(alGet(arenaIn, alHead(succs)), stk)))) {
-		return true
 	} else {
-		return xaAirRaArenaSuccConflictP(alTail(succs), stk, nblks, blks, snapped, arenaIn)
+		s := alHead(succs)
+		if ((s < 0) || (s >= nblks)) {
+			return xaAirRaArenaSuccConflictBlk(alTail(succs), stk, exempt, nblks, arenaIn)
+		} else if (pairp(exempt) && alTruthy(xaAirRaInListP(s, exempt))) {
+			return xaAirRaArenaSuccConflictBlk(alTail(succs), stk, exempt, nblks, arenaIn)
+		} else if ((!(alHas(arenaIn, s))) || (!(alTruthy(xaAirRaArenaStkEqP(alGet(arenaIn, s), stk))))) {
+			return s
+		} else {
+			return xaAirRaArenaSuccConflictBlk(alTail(succs), stk, exempt, nblks, arenaIn)
+		}
 	}
 }
 
-// Returns the id of the first reached block whose edges would have given a target a region stack the forward pass
-// did not record, else nil. The pass keeps the first stack seen, exact for the nested regions `with-arena` and
-// `catch-return` lower to but not for hand-written AIR that merges two region stacks into one block.
-func xaAirRaArenaConflictBlk(blks any, i any, nblks any, idMap any, snapped any, arenaIn any) any {
+// Returns the target block id of the first merge reached with two different arena region stacks, else nil.
+// Checks `h.catch.enter` snapshots and normal edges strictly over reached blocks (never exempting unreachable
+// catch-enters or unrelated normal jumps into a handler block).
+func xaAirRaArenaConflictBlk(blks any, i any, nblks any, idMap any, arenaIn any, cstkIn any) any {
 	if (i >= nblks) {
 		return nil
 	} else if (!(alHas(arenaIn, i))) {
-		return xaAirRaArenaConflictBlk(blks, alWrap((i + 1)), nblks, idMap, snapped, arenaIn)
+		return xaAirRaArenaConflictBlk(blks, alWrap((i + 1)), nblks, idMap, arenaIn, cstkIn)
 	} else {
 		blk := alVecRef(blks, i)
 		minsts := xaAirRaMblkMinsts(blk)
+		inCstk := alGet(cstkIn, i)
 		step := xaAirRaArenaBlkStep(
 			minsts,
 			0,
@@ -4958,44 +5006,58 @@ func xaAirRaArenaConflictBlk(blks any, i any, nblks any, idMap any, snapped any,
 			i,
 			idMap,
 			alGet(arenaIn, i),
+			inCstk,
 			xaAirRaMblkCatchEnters(blk),
 			nil,
+			inCstk,
 		)
-		if (alTruthy(xaAirRaArenaHsnapConflictP(alTail(step), nblks, arenaIn)) ||
-			alTruthy(xaAirRaArenaSuccConflictP(xaAirRaMblkSuccs(blk), alHead(step), nblks, blks, snapped, arenaIn))) {
-			return i
+		hc := xaAirRaArenaHsnapConflictBlk(alVecRef(step, 2), nblks, arenaIn)
+		if (!(hc == nil)) {
+			return hc
 		} else {
-			return xaAirRaArenaConflictBlk(blks, alWrap((i + 1)), nblks, idMap, snapped, arenaIn)
+			hasNs := xaAirRaMblkHasNormSuccsP(blk)
+			nsuccs := func() any { if alTruthy(hasNs) { return xaAirRaMblkNormSuccs(blk) }; return xaAirRaMblkSuccs(blk) }()
+			sc := xaAirRaArenaSuccConflictBlk(
+				nsuccs,
+				alVecRef(step, 0),
+				func() any { if alTruthy(hasNs) { return nil }; return alVecRef(step, 3) }(),
+				nblks,
+				arenaIn,
+			)
+			if (!(sc == nil)) {
+				return sc
+			} else {
+				return xaAirRaArenaConflictBlk(blks, alWrap((i + 1)), nblks, idMap, arenaIn, cstkIn)
+			}
 		}
 	}
 }
 
-// Runs the forward region pass over a MIR block vector and returns `(id-map arena-in conflict-bid)` without
-// refusing anything, so the allocator can raise the refusal while self-tests assert the detection itself.
+// Runs the forward region pass over a MIR block vector and returns `(id-map arena-in conflict-bid cstk-in)` without
+// refusing anything, so the allocator can raise the refusal while self-tests and checkers inspect conflicts cleanly.
 func xaAirRaArenaCfgProbe(blks any) any {
 	nblks := alLen(blks)
 	if (nblks == 0) {
-		return []any{map[any]any{}, map[any]any{}, nil}
+		return []any{map[any]any{}, map[any]any{}, nil, map[any]any{}}
 	} else {
 		idMap := xaAirRaAssignArenaIdsBlks(blks, 0, nblks, 1, map[any]any{})
 		if (alLen(idMap) == 0) {
-			return []any{idMap, map[any]any{}, nil}
+			return []any{idMap, map[any]any{}, nil, map[any]any{}}
 		} else {
 			initQ := xaAirRaQPush(0, alCons(nil, nil))
 			initVis := alPut(map[any]any{}, 0, true)
-			arenaIn := xaAirRaArenaWlLoop(initQ, initVis, blks, nblks, idMap, alPut(map[any]any{}, 0, nil))
-			return []any{
+			wl := xaAirRaArenaWlLoop(
+				initQ,
+				initVis,
+				blks,
+				nblks,
 				idMap,
-				arenaIn,
-				xaAirRaArenaConflictBlk(
-					blks,
-					0,
-					nblks,
-					idMap,
-					xaAirRaArenaSnappedHandlers(blks, 0, nblks, map[any]any{}),
-					arenaIn,
-				),
-			}
+				alPut(map[any]any{}, 0, nil),
+				alPut(map[any]any{}, 0, nil),
+			)
+			arenaIn := alHead(wl)
+			cstkIn := alTail(wl)
+			return []any{idMap, arenaIn, xaAirRaArenaConflictBlk(blks, 0, nblks, idMap, arenaIn, cstkIn), cstkIn}
 		}
 	}
 }
@@ -9695,10 +9757,227 @@ func xaAirRaAePassLoop(blks any, wl any, seen any, live any, ncand any, steps an
 	}
 }
 
+// Steps the active catch stack through `minsts[i..lim-1]` (before an arena exit) and returns `(cstk . ce-rem)`.
+func xaAirRaAePostCstkPre(minsts any, i any, lim any, cstk any, ceRem any) any {
+	if (i >= lim) {
+		return alCons(cstk, ceRem)
+	} else {
+		fl := xaAirRaMinstFlags(alVecRef(minsts, i))
+		ceHit := (pairp(ceRem) && (alHead(alHead(ceRem)) == i))
+		ceNext := func() any { if alTruthy(ceHit) { return alTail(ceRem) }; return ceRem }()
+		cstk1 := func() any {
+			if alTruthy(ceHit) {
+				return alCons(alTail(alHead(ceRem)), cstk)
+			} else if (!((fl & 128) == 0)) {
+				if pairp(cstk) {
+					return alTail(cstk)
+				} else {
+					return nil
+				}
+			} else {
+				return cstk
+			}
+		}()
+		return xaAirRaAePostCstkPre(minsts, alWrap((i + 1)), lim, cstk1, ceNext)
+	}
+}
+
+// Collects abnormal handler targets reachable from `minsts[i..n-1]` (strictly after an arena exit).
+func xaAirRaAePostAbnSuf(minsts any, i any, n any, cstk any, ceRem any, abnAcc any) any {
+	if (i >= n) {
+		return abnAcc
+	} else {
+		mi := alVecRef(minsts, i)
+		fl := xaAirRaMinstFlags(mi)
+		ceHit := (pairp(ceRem) && (alHead(alHead(ceRem)) == i))
+		ceNext := func() any { if alTruthy(ceHit) { return alTail(ceRem) }; return ceRem }()
+		if alTruthy(ceHit) {
+			hid := alTail(alHead(ceRem))
+			return xaAirRaAePostAbnSuf(minsts, alWrap((i + 1)), n, alCons(hid, cstk), ceNext, alCons(hid, abnAcc))
+		} else if (!((fl & 128) == 0)) {
+			return xaAirRaAePostAbnSuf(
+				minsts,
+				alWrap((i + 1)),
+				n,
+				func() any { if pairp(cstk) { return alTail(cstk) }; return nil }(),
+				ceNext,
+				abnAcc,
+			)
+		} else if (pairp(cstk) && ((!((fl & 2) == 0)) || alEqual(alVecRef(mi, 0), "h.catch-ret"))) {
+			return xaAirRaAePostAbnSuf(minsts, alWrap((i + 1)), n, cstk, ceNext, xaAppendFast(cstk, abnAcc))
+		} else {
+			return xaAirRaAePostAbnSuf(minsts, alWrap((i + 1)), n, cstk, ceNext, abnAcc)
+		}
+	}
+}
+
+// Exact successor list reachable strictly after instruction index `i0 - 1` (`h.arena.exit`) in a block carrying
+// abnormal catch edges: all normal successors plus handlers active at calls or catches in `minsts[i0..n-1]`.
+func xaAirRaAePostSuccs(blk any, inCstk any, i0 any) any {
+	minsts := xaAirRaMblkMinsts(blk)
+	n := alLen(minsts)
+	iLim := func() any {
+		if (i0 < 0) {
+			return 0
+		} else if (i0 > n) {
+			return n
+		} else {
+			return i0
+		}
+	}()
+	pre := xaAirRaAePostCstkPre(minsts, 0, iLim, inCstk, xaAirRaMblkCatchEnters(blk))
+	abn := xaAirRaAePostAbnSuf(minsts, iLim, n, alHead(pre), alTail(pre), nil)
+	ns := xaAirRaMblkNormSuccs(blk)
+	if (abn == nil) {
+		return ns
+	} else {
+		return xaAirRaIsetUnion(ns, xaAirRaIsetFromList(abn))
+	}
+}
+
+// Adds every vreg in `vids` not in `excl` to live map `m`.
+func xaAirRaAeAddLiveVids(vids any, excl any, m any) any {
+	if (vids == nil) {
+		return m
+	} else if alHas(excl, alHead(vids)) {
+		return xaAirRaAeAddLiveVids(alTail(vids), excl, m)
+	} else {
+		return xaAirRaAeAddLiveVids(alTail(vids), excl, alPut(m, alHead(vids), true))
+	}
+}
+
+// Adds edge-copy source vregs from `pairs` into live map `m`.
+func xaAirRaAeAddEcPairs(pairs any, m any) any {
+	if (pairs == nil) {
+		return m
+	} else {
+		return xaAirRaAeAddEcPairs(alTail(pairs), alPut(m, alTail(alHead(pairs)), true))
+	}
+}
+
+// Adds outgoing edge-copy sources for edges targeting any block in `ps-m` into live map `m`.
+func xaAirRaAeAddEcs(ecs any, psM any, m any) any {
+	if (ecs == nil) {
+		return m
+	} else {
+		e := alHead(ecs)
+		return xaAirRaAeAddEcs(
+			alTail(ecs),
+			psM,
+			func() any { if alHas(psM, nth(0, e)) { return xaAirRaAeAddEcPairs(nth(1, e), m) }; return m }(),
+		)
+	}
+}
+
+// Builds the exact live-out map for successors `succs` (excluding each successor's formal block parameters).
+func xaAirRaAeSuccsLiveOut(succs any, blks any, nblks any, liveIn any, m any) any {
+	if (succs == nil) {
+		return m
+	} else {
+		s := alHead(succs)
+		if ((s >= 0) && (s < nblks) && (s < alLen(liveIn))) {
+			lin := alVecRef(liveIn, s)
+			pm := xaAirRaWlSetLoop(alVecRef(alVecRef(blks, s), 3), map[any]any{})
+			return xaAirRaAeSuccsLiveOut(alTail(succs), blks, nblks, liveIn, xaAirRaAeAddLiveVids(lin, pm, m))
+		} else {
+			return xaAirRaAeSuccsLiveOut(alTail(succs), blks, nblks, liveIn, m)
+		}
+	}
+}
+
+// Backward live-set scan over `minsts[i..stop]` (from block end down to `stop = i_ae + 1`).
+func xaAirRaAeBwdScan(minsts any, i any, stop any, live any) any {
+	if (i < stop) {
+		return live
+	} else {
+		mi := alVecRef(minsts, i)
+		__th_1 := live
+		__th_2 := xaAirRaChkLiveKill(alVecRef(mi, 2), __th_1)
+		__th_3 := xaAirRaChkLiveGen(alVecRef(mi, 1), __th_2)
+		return xaAirRaAeBwdScan(minsts, alWrap((i - 1)), stop, __th_3)
+	}
+}
+
+// Exact locations of `val` vregs truly live across `h.arena.exit` at index `i-ae` in a block carrying abnormal catch
+// edges, excluding handlers that are no longer reachable from the block suffix `minsts[i-ae+1..n-1]`.
+func xaAirRaAeExactLiveLocs(blks any, bid any, iAe any, liveIn any, cstkIn any, locMap any, vrepM any) any {
+	blk := alVecRef(blks, bid)
+	minsts := alVecRef(blk, 4)
+	n := alLen(minsts)
+	i0 := alWrap((iAe + 1))
+	ps := xaAirRaAePostSuccs(blk, alGet(cstkIn, bid), i0)
+	psM := xaAirRaWlSetLoop(ps, map[any]any{})
+	lo0 := xaAirRaAeSuccsLiveOut(ps, blks, alLen(blks), liveIn, map[any]any{})
+	lo1 := xaAirRaAeAddEcs(alVecRef(blk, 6), psM, lo0)
+	liveAfter := xaAirRaAeBwdScan(minsts, alWrap((n - 1)), i0, lo1)
+	dset := func() any { if ((iAe >= 0) && (iAe < n)) { return xaAirRaChkLiveGen(alVecRef(alVecRef(minsts, iAe), 2), map[any]any{}) }; return map[any]any{} }()
+	return xaAirRaChkAeLiveLocs(mapKeys(liveAfter), dset, locMap, vrepM, map[any]any{})
+}
+
+// True when any `h.arena.exit` in `ae-list` resides in a block carrying abnormal catch edges (slot 9 present).
+func xaAirRaAeAnyAbnP(aeList any, blks any, ordRem any, blkSpans any) any {
+	if (aeList == nil) {
+		return nil
+	} else {
+		ord1 := xaAirRaFindPosBlkRest(ordRem, blkSpans, nth(0, alHead(aeList)))
+		if (ord1 == nil) {
+			return xaAirRaAeAnyAbnP(alTail(aeList), blks, ordRem, blkSpans)
+		} else if alTruthy(xaAirRaMblkHasNormSuccsP(alVecRef(blks, alHead(ord1)))) {
+			return true
+		} else {
+			return xaAirRaAeAnyAbnP(alTail(aeList), blks, ord1, blkSpans)
+		}
+	}
+}
+
+// Builds the full-allocator scrub plan when at least one `h.arena.exit` shares a block with abnormal catch edges,
+// using exact post-exit suffix liveness there so dead arena-born roots are scrubbed after an earlier `h.catch.exit`.
+func xaAirRaBuildScrubPlanAbn(aeList any, blks any, ordRem any, blkSpans any, ivs any, locMap any, target any, liveIn any, cstkIn any, vrepM any, acc any) any {
+	if (aeList == nil) {
+		return reverse(acc)
+	} else {
+		ae := alHead(aeList)
+		aePos := nth(0, ae)
+		resVids := nth(1, ae)
+		closingRid := nth(2, ae)
+		ord1 := xaAirRaFindPosBlkRest(ordRem, blkSpans, aePos)
+		aeBid := func() any { if (ord1 == nil) { return nil }; return alHead(ord1) }()
+		liveLocs := func() any {
+			if ((!(aeBid == nil)) && alTruthy(xaAirRaMblkHasNormSuccsP(alVecRef(blks, aeBid)))) {
+				return xaAirRaAeExactLiveLocs(
+					blks,
+					aeBid,
+					alWrap((alWrap(alDiv(alWrap((aePos - alHead(alGet(blkSpans, aeBid)))), 2)) - 1)),
+					liveIn,
+					cstkIn,
+					locMap,
+					vrepM,
+				)
+			} else {
+				return xaAirRaLiveAcrossAeLocs(ivs, aePos, locMap, map[any]any{})
+			}
+		}()
+		scrubLocs := xaAirRaScrubLocsForAe(ivs, closingRid, resVids, liveLocs, locMap, target, map[any]any{}, nil)
+		return xaAirRaBuildScrubPlanAbn(
+			alTail(aeList),
+			blks,
+			func() any { if (ord1 == nil) { return ordRem }; return ord1 }(),
+			blkSpans,
+			ivs,
+			locMap,
+			target,
+			liveIn,
+			cstkIn,
+			vrepM,
+			alCons([]any{aePos, scrubLocs}, acc),
+		)
+	}
+}
+
 // One exact forward liveness pass for ALL candidates `cands` (vid -> t) of the arena exit at `ae-pos` in block `ae-bid`:
-// scans the rest of the exit block from the instruction after the exit, then the reachable CFG. Returns `(vec live steps)`
-// with `live` the candidates used before redefinition on some path, or nil when the step budget runs out.
-func xaAirRaAeLivePass(blks any, aeBid any, aeBs any, aePos any, cands any, steps any, budget any) any {
+// scans the rest of the exit block from the instruction after the exit, then the reachable CFG (filtering abnormal
+// catch edges that are no longer reachable from the block suffix). Returns `(vec live steps)`, or nil on budget exhaust.
+func xaAirRaAeLivePass(blks any, aeBid any, aeBs any, aePos any, cands any, cstkIn any, steps any, budget any) any {
 	blk := alVecRef(blks, aeBid)
 	minsts := alVecRef(blk, 4)
 	n := alLen(minsts)
@@ -9716,15 +9995,20 @@ func xaAirRaAeLivePass(blks any, aeBid any, aeBs any, aePos any, cands any, step
 	if (alLen(pend) == 0) {
 		return []any{alVecRef(ec, 1), alVecRef(sc, 2)}
 	} else {
-		return xaAirRaAePassLoop(
-			blks,
-			xaAirRaAePushSuccs(alVecRef(blk, 5), pend, nil),
-			map[any]any{},
-			alVecRef(ec, 1),
-			alLen(cands),
-			alVecRef(sc, 2),
-			budget,
-		)
+		ps := func() any { if alTruthy(xaAirRaMblkHasNormSuccsP(blk)) { return xaAirRaAePostSuccs(blk, alGet(cstkIn, aeBid), i0) }; return alVecRef(blk, 5) }()
+		if (ps == nil) {
+			return []any{alVecRef(ec, 1), alVecRef(sc, 2)}
+		} else {
+			return xaAirRaAePassLoop(
+				blks,
+				xaAirRaAePushSuccs(ps, pend, nil),
+				map[any]any{},
+				alVecRef(ec, 1),
+				alLen(cands),
+				alVecRef(sc, 2),
+				budget,
+			)
+		}
 	}
 }
 
@@ -9772,10 +10056,9 @@ func xaAirRaAeCountInsts(blks any, i any, n any, acc any) any {
 	}
 }
 
-// Builds the `(ae-pos scrub-locs)` scrub plan for the fast allocator with one exact forward liveness pass per arena exit,
-// so cold/catch siblings laid out after an exit never suppress its scrubs. All passes share one step budget linear in the
-// function size (keeping the fallback allocator strictly O(N)); exits left once it runs out use the linear-span check.
-func xaAirRaBuildScrubPlanFast(aeList any, blks any, ordRem any, blkSpans any, ivs any, locMap any, target any, steps any, budget any, acc any) any {
+// Builds the `(ae-pos scrub-locs)` scrub plan for the fast allocator with exact forward liveness and catch-stack-aware
+// abnormal edge filtering (`cstk-in`), sharing one O(N) step budget across all exits.
+func xaAirRaBuildScrubPlanFastCs(aeList any, blks any, ordRem any, blkSpans any, ivs any, locMap any, target any, cstkIn any, steps any, budget any, acc any) any {
 	if (aeList == nil) {
 		return reverse(acc)
 	} else {
@@ -9787,7 +10070,22 @@ func xaAirRaBuildScrubPlanFast(aeList any, blks any, ordRem any, blkSpans any, i
 		aeBid := func() any { if (ord1 == nil) { return nil }; return alHead(ord1) }()
 		cl := xaAirRaAeSpanCands(ivs, aePos, locMap, map[any]any{}, map[any]any{})
 		cands := alVecRef(cl, 0)
-		pass := func() any { if ((aeBid == nil) || (steps > budget) || (alLen(cands) == 0)) { return nil }; return xaAirRaAeLivePass(blks, aeBid, alHead(alGet(blkSpans, aeBid)), aePos, cands, steps, budget) }()
+		pass := func() any {
+			if ((aeBid == nil) || (steps > budget) || (alLen(cands) == 0)) {
+				return nil
+			} else {
+				return xaAirRaAeLivePass(
+					blks,
+					aeBid,
+					alHead(alGet(blkSpans, aeBid)),
+					aePos,
+					cands,
+					cstkIn,
+					steps,
+					budget,
+				)
+			}
+		}()
 		liveLocs := func() any {
 			if (!(pass == nil)) {
 				return xaAirRaAeLiveLocs(mapKeys(alVecRef(pass, 0)), alVecRef(cl, 1), map[any]any{})
@@ -9807,7 +10105,7 @@ func xaAirRaBuildScrubPlanFast(aeList any, blks any, ordRem any, blkSpans any, i
 			}
 		}()
 		scrubLocs := xaAirRaScrubLocsForAe(ivs, closingRid, resVids, liveLocs, locMap, target, map[any]any{}, nil)
-		return xaAirRaBuildScrubPlanFast(
+		return xaAirRaBuildScrubPlanFastCs(
 			alTail(aeList),
 			blks,
 			func() any { if (ord1 == nil) { return ordRem }; return ord1 }(),
@@ -9815,11 +10113,31 @@ func xaAirRaBuildScrubPlanFast(aeList any, blks any, ordRem any, blkSpans any, i
 			ivs,
 			locMap,
 			target,
+			cstkIn,
 			steps1,
 			budget,
 			alCons([]any{aePos, scrubLocs}, acc),
 		)
 	}
+}
+
+// Builds the `(ae-pos scrub-locs)` scrub plan for the fast allocator with one exact forward liveness pass per arena exit,
+// so cold/catch siblings laid out after an exit never suppress its scrubs. All passes share one step budget linear in the
+// function size (keeping the fallback allocator strictly O(N)); exits left once it runs out use the linear-span check.
+func xaAirRaBuildScrubPlanFast(aeList any, blks any, ordRem any, blkSpans any, ivs any, locMap any, target any, steps any, budget any, acc any) any {
+	return xaAirRaBuildScrubPlanFastCs(
+		aeList,
+		blks,
+		ordRem,
+		blkSpans,
+		ivs,
+		locMap,
+		target,
+		map[any]any{},
+		steps,
+		budget,
+		acc,
+	)
 }
 
 // Resolve edge-copies on all blocks using loc-map, tagging SIMD slots for class-safe cycle breaking
@@ -10153,6 +10471,26 @@ func xaAirRaFinalizeFrameAndResOpts(mode any, mfn any, target any, order any, iv
 // xa-air-ra-finalize-frame-and-res-opts with the linear scan's used-register mask `used-mask` (nil: derive the used
 // registers from `loc-map`).
 func xaAirRaFinalizeFrameAndResUsed(mode any, mfn any, target any, order any, ivinfo any, ivs any, locMap any, gcNext any, rawNext any, rawSizes any, skipParcopyP any, needMovesP any, usedMask any) any {
+	return xaAirRaFinalizeFrameAndResLive(
+		mode,
+		mfn,
+		target,
+		order,
+		ivinfo,
+		ivs,
+		locMap,
+		gcNext,
+		rawNext,
+		rawSizes,
+		skipParcopyP,
+		needMovesP,
+		usedMask,
+		nil,
+	)
+}
+
+// Frame finalizer with optional `live-in` table for exact post-`h.arena.exit` scrubbing in catch-bearing blocks.
+func xaAirRaFinalizeFrameAndResLive(mode any, mfn any, target any, order any, ivinfo any, ivs any, locMap any, gcNext any, rawNext any, rawSizes any, skipParcopyP any, needMovesP any, usedMask any, liveIn any) any {
 	vregs := alVecRef(mfn, 2)
 	nv := alLen(vregs)
 	blks := alVecRef(mfn, 3)
@@ -10240,7 +10578,8 @@ func xaAirRaFinalizeFrameAndResUsed(mode any, mfn any, target any, order any, iv
 		if (aeList == nil) {
 			return nil
 		} else if alEq(mode, alSym("fast")) {
-			return xaAirRaBuildScrubPlanFast(
+			cstkIn := func() any { if alTruthy(xaAirRaAeAnyAbnP(aeList, blks, order, blkSpans)) { return nth(3, xaAirRaArenaCfgProbe(blks)) }; return map[any]any{} }()
+			return xaAirRaBuildScrubPlanFastCs(
 				aeList,
 				blks,
 				order,
@@ -10248,8 +10587,23 @@ func xaAirRaFinalizeFrameAndResUsed(mode any, mfn any, target any, order any, iv
 				ivs,
 				finalLocMap,
 				target,
+				cstkIn,
 				0,
 				alWrap((4096 + alWrap((64 * xaAirRaAeCountInsts(blks, 0, alLen(blks), 0))))),
+				nil,
+			)
+		} else if ((!(liveIn == nil)) && alTruthy(xaAirRaAeAnyAbnP(aeList, blks, order, blkSpans))) {
+			return xaAirRaBuildScrubPlanAbn(
+				aeList,
+				blks,
+				order,
+				blkSpans,
+				ivs,
+				finalLocMap,
+				target,
+				liveIn,
+				nth(3, xaAirRaArenaCfgProbe(blks)),
+				xaAirRaBuildVrepMap(vregs, 0, nv, map[any]any{}),
 				nil,
 			)
 		} else {
@@ -10782,7 +11136,7 @@ func xaAirRaAllocateOpts(mfn any, target any, needMovesP any) any {
 				xaAirRaLxInitSt(target, []any{alSym("lazy"), order, alVecRef(mfn, 3), alVecRef(mfn, 2)}),
 			)
 			homes := xaAirRaLxSpillHomes(st, allowGcP)
-			return xaAirRaFinalizeFrameAndResUsed(
+			return xaAirRaFinalizeFrameAndResLive(
 				alSym("full"),
 				mfn,
 				target,
@@ -10796,6 +11150,7 @@ func xaAirRaAllocateOpts(mfn any, target any, needMovesP any) any {
 				nil,
 				needMovesP,
 				alVecRef(st, 4),
+				liveIn,
 			)
 		}
 	}
@@ -12027,66 +12382,67 @@ func xaAirRaChkAeLive(scrubLocs any, liveLocs any, aePos any, errs any) any {
 }
 
 // Verifies each `h.catch.enter` handler edge from `bid` agrees with the handler block's entry arena stack.
-func xaAirRaChkArenaHEdges(hEdges any, bid any, arenaIn any, errs any) any {
+func xaAirRaChkArenaHEdges(hEdges any, bid any, nblks any, arenaIn any, errs any) any {
 	if (hEdges == nil) {
 		return errs
 	} else {
 		he := alHead(hEdges)
-		hid := alHead(he)
-		hStk := alTail(he)
-		if (alHas(arenaIn, hid) && (!(alEqual(alGet(arenaIn, hid), hStk)))) {
+		hid := nth(0, he)
+		hStk := nth(1, he)
+		if ((hid >= 0) &&
+			(hid < nblks) &&
+			((!(alHas(arenaIn, hid))) || (!(alEqual(alGet(arenaIn, hid), hStk))))) {
 			return xaAirRaChkArenaHEdges(
 				alTail(hEdges),
 				bid,
+				nblks,
 				arenaIn,
 				alCons(alCat("arena-cfg handler stack mismatch from block ", alCat(alStr(bid), alCat(" to ", alStr(hid)))), errs),
 			)
 		} else {
-			return xaAirRaChkArenaHEdges(alTail(hEdges), bid, arenaIn, errs)
+			return xaAirRaChkArenaHEdges(alTail(hEdges), bid, nblks, arenaIn, errs)
 		}
 	}
 }
 
-// Verifies every successor edge from `bid` agrees with `out-stk` on its target's entry arena stack, exempting the
-// snapshot-seeded handlers `xa-air-ra-arena-succ-conflict-p` exempts for the same reason: their entry stack comes
-// from their own `h.catch.enter`, and an unwind leaves from a call inside the region rather than from `out-stk`.
-func xaAirRaChkArenaSuccEdges(succs any, bid any, outStk any, blks any, nblks any, snapped any, arenaIn any, errs any) any {
+// Verifies every normal successor edge from `bid` agrees with `out-stk` on its target's entry arena stack, skipping
+// active catch handlers (`exempt`) only on hand-built MIR blocks without an explicit normal-successor list.
+func xaAirRaChkArenaSuccEdges(succs any, bid any, outStk any, exempt any, nblks any, arenaIn any, errs any) any {
 	if (succs == nil) {
 		return errs
 	} else {
 		s := alHead(succs)
 		if ((s >= 0) &&
 			(s < nblks) &&
-			(!(alHas(snapped, s))) &&
-			alHas(arenaIn, s) &&
-			(!(alEqual(alGet(arenaIn, s), outStk)))) {
+			(!(pairp(exempt) && alTruthy(xaAirRaInListP(s, exempt)))) &&
+			((!(alHas(arenaIn, s))) || (!(alEqual(alGet(arenaIn, s), outStk))))) {
 			return xaAirRaChkArenaSuccEdges(
 				alTail(succs),
 				bid,
 				outStk,
-				blks,
+				exempt,
 				nblks,
-				snapped,
 				arenaIn,
 				alCons(alCat("arena-cfg edge stack mismatch from block ", alCat(alStr(bid), alCat(" to ", alStr(s)))), errs),
 			)
 		} else {
-			return xaAirRaChkArenaSuccEdges(alTail(succs), bid, outStk, blks, nblks, snapped, arenaIn, errs)
+			return xaAirRaChkArenaSuccEdges(alTail(succs), bid, outStk, exempt, nblks, arenaIn, errs)
 		}
 	}
 }
 
 // Walks reachable blocks in `ord` to confirm every normal and `h.catch.enter` edge agrees on arena-region stacks.
-func xaAirRaChkArenaCfgBlks(ord any, blks any, nblks any, idMap any, snapped any, arenaIn any, errs any) any {
+func xaAirRaChkArenaCfgBlks(ord any, blks any, nblks any, idMap any, arenaIn any, cstkIn any, errs any) any {
 	if (ord == nil) {
 		return errs
 	} else {
 		bid := alHead(ord)
 		if (!(alHas(arenaIn, bid))) {
-			return xaAirRaChkArenaCfgBlks(alTail(ord), blks, nblks, idMap, snapped, arenaIn, errs)
+			return xaAirRaChkArenaCfgBlks(alTail(ord), blks, nblks, idMap, arenaIn, cstkIn, errs)
 		} else {
 			blk := alVecRef(blks, bid)
 			minsts := xaAirRaMblkMinsts(blk)
+			inCstk := alGet(cstkIn, bid)
 			step := xaAirRaArenaBlkStep(
 				minsts,
 				0,
@@ -12094,22 +12450,25 @@ func xaAirRaChkArenaCfgBlks(ord any, blks any, nblks any, idMap any, snapped any
 				bid,
 				idMap,
 				alGet(arenaIn, bid),
+				inCstk,
 				xaAirRaMblkCatchEnters(blk),
 				nil,
+				inCstk,
 			)
+			hasNs := xaAirRaMblkHasNormSuccsP(blk)
+			nsuccs := func() any { if alTruthy(hasNs) { return xaAirRaMblkNormSuccs(blk) }; return xaAirRaMblkSuccs(blk) }()
 			__th_1 := errs
-			__th_2 := xaAirRaChkArenaHEdges(alTail(step), bid, arenaIn, __th_1)
+			__th_2 := xaAirRaChkArenaHEdges(alVecRef(step, 2), bid, nblks, arenaIn, __th_1)
 			__th_3 := xaAirRaChkArenaSuccEdges(
-				xaAirRaMblkSuccs(blk),
+				nsuccs,
 				bid,
-				alHead(step),
-				blks,
+				alVecRef(step, 0),
+				func() any { if alTruthy(hasNs) { return nil }; return alVecRef(step, 3) }(),
 				nblks,
-				snapped,
 				arenaIn,
 				__th_2,
 			)
-			return xaAirRaChkArenaCfgBlks(alTail(ord), blks, nblks, idMap, snapped, arenaIn, __th_3)
+			return xaAirRaChkArenaCfgBlks(alTail(ord), blks, nblks, idMap, arenaIn, cstkIn, __th_3)
 		}
 	}
 }
@@ -12706,8 +13065,9 @@ func xaAirRaChkAeLiveLocs(vids any, dset any, locMap any, vrepM any, m any) any 
 // Backward per-instruction liveness over one block from its live-out set, checking every vreg live across each
 // non-tail call, safepoint, cold safepoint or clobbering instruction (calls and default safepoints clobber every
 // caller-saved register; `plan-m` maps cold-safepoint positions to their save entries), precise interference, the
-// save entries, and recording `ae-pos -> live val locations` at arena exits. Returns `(vec errs live occ ae-m)`.
-func xaAirRaChkPreciseInsts(minsts any, i any, blkStart any, live any, occ any, locMap any, vrepM any, target any, countedP any, allCaller any, planM any, ccm any, aeM any, errs any) any {
+// save entries, and recording `ae-pos -> live val locations` at arena exits (using `abn-ctx` for exact suffix
+// liveness when the block carries abnormal catch edges). Returns `(vec errs live occ ae-m)`.
+func xaAirRaChkPreciseInsts(minsts any, i any, blkStart any, live any, occ any, locMap any, vrepM any, target any, countedP any, allCaller any, planM any, ccm any, aeM any, abnCtx any, errs any) any {
 	if (i < 0) {
 		return []any{errs, live, occ, aeM}
 	} else {
@@ -12763,7 +13123,27 @@ func xaAirRaChkPreciseInsts(minsts any, i any, blkStart any, live any, occ any, 
 			return xaAirRaChkEarlyInterf(defs, uses, locMap, ipos, __th_2)
 		}()
 		errs3 := func() any { if alTruthy(cspP) { return xaAirRaChkPlanEnts(alGet(planM, ipos), dset, live, occ, vrepM, map[any]any{}, ipos, errs2) }; return errs2 }()
-		aeM1 := func() any { if ((fl & 32) == 0) { return aeM }; return alPut(aeM, ipos, xaAirRaChkAeLiveLocs(mapKeys(live), dset, locMap, vrepM, map[any]any{})) }()
+		aeM1 := func() any {
+			if ((fl & 32) == 0) {
+				return aeM
+			} else {
+				return alPut(aeM, ipos, func() any {
+					if (!(abnCtx == nil)) {
+						return xaAirRaAeExactLiveLocs(
+							nth(0, abnCtx),
+							nth(1, abnCtx),
+							i,
+							nth(2, abnCtx),
+							nth(3, abnCtx),
+							locMap,
+							vrepM,
+						)
+					} else {
+						return xaAirRaChkAeLiveLocs(mapKeys(live), dset, locMap, vrepM, map[any]any{})
+					}
+				}())
+			}
+		}()
 		live1 := xaAirRaChkLiveKill(defs, live)
 		live2 := xaAirRaChkLiveGen(uses, live1)
 		og := xaAirRaChkOccGen(
@@ -12789,14 +13169,15 @@ func xaAirRaChkPreciseInsts(minsts any, i any, blkStart any, live any, occ any, 
 			planM,
 			ccm,
 			aeM1,
+			abnCtx,
 			alTail(og),
 		)
 	}
 }
 
-// Independent hole-aware crossing and interference check over every block (live-out sets from the shared liveness
-// solver); returns `(errs . ae-m)`.
-func xaAirRaChkPreciseBlks(ord any, blks any, blkSpans any, liveOut any, locMap any, vrepM any, target any, countedP any, planM any, ccm any, aeM any, errs any) any {
+// Independent hole-aware crossing and interference check over every block (live-in/live-out sets from the shared
+// liveness solver and `cstk-in` for exact post-arena-exit suffix liveness); returns `(errs . ae-m)`.
+func xaAirRaChkPreciseBlks(ord any, blks any, blkSpans any, liveIn any, liveOut any, cstkIn any, locMap any, vrepM any, target any, countedP any, planM any, ccm any, aeM any, errs any) any {
 	if (ord == nil) {
 		return alCons(errs, aeM)
 	} else {
@@ -12810,7 +13191,9 @@ func xaAirRaChkPreciseBlks(ord any, blks any, blkSpans any, liveOut any, locMap 
 				alTail(ord),
 				blks,
 				blkSpans,
+				liveIn,
 				liveOut,
+				cstkIn,
 				locMap,
 				vrepM,
 				target,
@@ -12823,6 +13206,7 @@ func xaAirRaChkPreciseBlks(ord any, blks any, blkSpans any, liveOut any, locMap 
 		} else {
 			live0 := xaAirRaWlSetLoop(lo, map[any]any{})
 			og := xaAirRaChkOccGen(lo, live0, map[any]any{}, locMap, ccm, alTail(bs), errs)
+			abnCtx := func() any { if alTruthy(xaAirRaMblkHasNormSuccsP(blk)) { return []any{blks, bid, liveIn, cstkIn} }; return nil }()
 			r := xaAirRaChkPreciseInsts(
 				minsts,
 				alWrap((alLen(minsts) - 1)),
@@ -12837,6 +13221,7 @@ func xaAirRaChkPreciseBlks(ord any, blks any, blkSpans any, liveOut any, locMap 
 				planM,
 				ccm,
 				aeM,
+				abnCtx,
 				alTail(og),
 			)
 			errs1 := xaAirRaChkParamInterf(
@@ -12853,7 +13238,9 @@ func xaAirRaChkPreciseBlks(ord any, blks any, blkSpans any, liveOut any, locMap 
 				alTail(ord),
 				blks,
 				blkSpans,
+				liveIn,
 				liveOut,
+				cstkIn,
 				locMap,
 				vrepM,
 				target,
@@ -12998,16 +13385,17 @@ func xaAirRaChkPlanMap(plan any, m any) any {
 // Post-RA soundness checker entry point. The arena region pass refuses an ambiguous function by raising, which
 // must not escape a verifier whose contract is `(ok-p errs)`, so that case is reported here as an ordinary error.
 func xaAirRaCheckResult(mfn any, target any, res any) any {
-	bid := nth(2, xaAirRaArenaCfgProbe(xaAirRaMfnBlks(mfn)))
+	pr := xaAirRaArenaCfgProbe(xaAirRaMfnBlks(mfn))
+	bid := nth(2, pr)
 	if (bid == nil) {
-		return xaAirRaCheckResultCore(mfn, target, res)
+		return xaAirRaCheckResultCore(mfn, target, res, pr)
 	} else {
 		return []any{nil, []any{alCat("arena-cfg ambiguous region stack at block ", alStr(bid))}}
 	}
 }
 
-// Full post-RA soundness check of one allocation, reached once the arena region CFG is known unambiguous.
-func xaAirRaCheckResultCore(mfn any, target any, res any) any {
+// Full post-RA soundness check of one allocation, reached once the arena region CFG probe `pr` is unambiguous.
+func xaAirRaCheckResultCore(mfn any, target any, res any, pr any) any {
 	order := xaAirRaLinOrder(mfn)
 	liv := xaAirRaLiveness(mfn, order, 0)
 	errs0 := func() any { if (!(nth(3, liv) == nil)) { return []any{"liveness worklist truncated before fixpoint"} }; return nil }()
@@ -13122,11 +13510,16 @@ func xaAirRaCheckResultCore(mfn any, target any, res any) any {
 	plan := xaAirRaResSavePlan(res)
 	ownedM := xaAirRaChkOwnedSlots(vregs, 0, nv, locMap, map[any]any{})
 	gcFloor := xaAirRaChkGcFloor(vregs, 0, nv, locMap, kRoots)
+	acfgIdMap := nth(0, pr)
+	acfgArenaIn := nth(1, pr)
+	acfgCstkIn := nth(3, pr)
 	prec := xaAirRaChkPreciseBlks(
 		order,
 		alVecRef(mfn, 3),
 		xaAirRaIvinfoBlkSpans(ivinfo),
+		nth(0, liv),
 		nth(1, liv),
+		acfgCstkIn,
 		locMap,
 		xaAirRaBuildVrepMap(vregs, 0, nv, map[any]any{}),
 		target,
@@ -13145,18 +13538,17 @@ func xaAirRaCheckResultCore(mfn any, target any, res any) any {
 		alTail(prec),
 		alHead(prec),
 	)
-	acfgChk := xaAirRaComputeArenaCfg(xaAirRaMfnBlks(mfn), order)
 	errs16 := func() any {
-		if (alLen(alHead(acfgChk)) == 0) {
+		if (alLen(acfgIdMap) == 0) {
 			return errs16a
 		} else {
 			return xaAirRaChkArenaCfgBlks(
 				order,
 				xaAirRaMfnBlks(mfn),
 				alLen(xaAirRaMfnBlks(mfn)),
-				alHead(acfgChk),
-				xaAirRaArenaSnappedHandlers(xaAirRaMfnBlks(mfn), 0, alLen(xaAirRaMfnBlks(mfn)), map[any]any{}),
-				alTail(acfgChk),
+				acfgIdMap,
+				acfgArenaIn,
+				acfgCstkIn,
 				errs16a,
 			)
 		}
@@ -13900,6 +14292,307 @@ func xaAirRaAeScrubsLocsP(locMap any, locs any, vids any) any {
 	}
 }
 
+// Self-test suite verifying arena-CFG conflict detection (unreachable catch-enter, normal edge to snapshotted
+// handler in both BFS orders, same-block catch+branch into handler, exact target block reporting) and post-`h.catch.exit`
+// arena-exit root scrubbing across x86-64 and AArch64 (both full and fast allocators).
+func xaAirRaArenaAuditTests(tx64 any, ta64 any) any {
+	vregs := xaAirListToVec(
+		[]any{
+			xaAirRaMkVreg(0, "av0", "val"),
+			xaAirRaMkVreg(1, "av1", "val"),
+			xaAirRaMkVreg(2, "av2", "val"),
+			xaAirRaMkVreg(3, "av3", "val"),
+		},
+	)
+	mDeadCe := xaAirRaMkMfn(
+		"audit_dead_ce",
+		vregs,
+		xaAirListToVec(
+			[]any{
+				xaAirRaMkMblk(
+					0,
+					"entry",
+					nil,
+					nil,
+					[]any{xaAirRaMkMinst("br", nil, nil, nil, 0)},
+					[]any{1, 2},
+					nil,
+				),
+				xaAirRaMkMblk(
+					1,
+					"left",
+					nil,
+					nil,
+					[]any{
+						xaAirRaMkMinst("h.arena.enter", nil, nil, nil, 16),
+						xaAirRaMkMinst("jump", nil, nil, nil, 0),
+					},
+					[]any{3},
+					nil,
+				),
+				xaAirRaMkMblk(
+					2,
+					"right",
+					nil,
+					nil,
+					[]any{
+						xaAirRaMkMinst("h.arena.enter", nil, nil, nil, 16),
+						xaAirRaMkMinst("jump", nil, nil, nil, 0),
+					},
+					[]any{3},
+					nil,
+				),
+				xaAirRaMkMblkH(
+					3,
+					"hjoin",
+					nil,
+					true,
+					nil,
+					[]any{
+						xaAirRaMkMinst(
+							"h.arena.exit",
+							[]any{xaAirRaMkUse(0, alSym("any"))},
+							[]any{xaAirRaMkDef(1, alSym("any"))},
+							nil,
+							33,
+						),
+						xaAirRaMkMinst("ret", []any{xaAirRaMkUse(1, alSym("any"))}, nil, nil, 0),
+					},
+					nil,
+					nil,
+				),
+				xaAirRaMkMblkHc(
+					4,
+					"dead_ce",
+					nil,
+					nil,
+					nil,
+					[]any{
+						xaAirRaMkMinst("h.catch.enter", nil, nil, nil, 64),
+						xaAirRaMkMinst("ret", nil, nil, nil, 0),
+					},
+					[]any{3},
+					nil,
+					[]any{alCons(0, 3)},
+				),
+			},
+		),
+		true,
+		true,
+		nil,
+	)
+	deadCeBid := nth(2, xaAirRaArenaCfgProbe(xaAirRaMfnBlks(mDeadCe)))
+	bCe := xaAirRaMkMblkHc(
+		1,
+		"ce_blk",
+		nil,
+		nil,
+		nil,
+		[]any{
+			xaAirRaMkMinst("h.catch.enter", nil, nil, nil, 64),
+			xaAirRaMkMinst("call", nil, []any{xaAirRaMkDef(0, alSym("any"))}, nil, 3),
+			xaAirRaMkMinst("h.catch.exit", nil, nil, nil, 128),
+			xaAirRaMkMinst("ret", []any{xaAirRaMkUse(0, alSym("any"))}, nil, nil, 0),
+		},
+		[]any{3},
+		nil,
+		[]any{alCons(0, 3)},
+	)
+	bBad := xaAirRaMkMblk(
+		2,
+		"bad_norm",
+		nil,
+		nil,
+		[]any{
+			xaAirRaMkMinst("h.arena.enter", nil, nil, nil, 16),
+			xaAirRaMkMinst("jump", nil, nil, nil, 0),
+		},
+		[]any{3},
+		nil,
+	)
+	bHnd := xaAirRaMkMblkH(
+		3,
+		"hblk",
+		nil,
+		true,
+		nil,
+		[]any{xaAirRaMkMinst("ret", nil, nil, nil, 0)},
+		nil,
+		nil,
+	)
+	mOrd12 := xaAirRaMkMfn(
+		"audit_ord12",
+		vregs,
+		xaAirListToVec(
+			[]any{
+				xaAirRaMkMblk(
+					0,
+					"entry",
+					nil,
+					nil,
+					[]any{xaAirRaMkMinst("br", nil, nil, nil, 0)},
+					[]any{1, 2},
+					nil,
+				),
+				bCe,
+				bBad,
+				bHnd,
+			},
+		),
+		true,
+		true,
+		nil,
+	)
+	mOrd21 := xaAirRaMkMfn(
+		"audit_ord21",
+		vregs,
+		xaAirListToVec(
+			[]any{
+				xaAirRaMkMblk(
+					0,
+					"entry",
+					nil,
+					nil,
+					[]any{xaAirRaMkMinst("br", nil, nil, nil, 0)},
+					[]any{2, 1},
+					nil,
+				),
+				bCe,
+				bBad,
+				bHnd,
+			},
+		),
+		true,
+		true,
+		nil,
+	)
+	ord12Bid := nth(2, xaAirRaArenaCfgProbe(xaAirRaMfnBlks(mOrd12)))
+	ord21Bid := nth(2, xaAirRaArenaCfgProbe(xaAirRaMfnBlks(mOrd21)))
+	airNorm := "(func audit_inner_norm ((c b1)) -> (val)\n                      (attrs (effects alloc trap) (caps))\n                      (block entry ((c b1))\n                        (h.catch.enter (blk hblk))\n                        (h.arena.enter)\n                        (br c nout hblk))\n                      (block nout ()\n                        (= x (h.const (i 1)))\n                        (= ev (h.arena.exit x))\n                        (h.catch.exit)\n                        (ret ev))\n                      (block hblk () (attrs handler)\n                        (= r (h.const (i 2)))\n                        (ret r)))"
+	airJump := "(func audit_jump_to_h ((c b1)) -> (val)\n                      (attrs (effects alloc trap) (caps))\n                      (block entry ((c b1))\n                        (br c ce_blk bad_jmp))\n                      (block ce_blk ()\n                        (h.catch.enter (blk hblk))\n                        (= x (h.const (i 1)))\n                        (h.catch.exit)\n                        (ret x))\n                      (block bad_jmp ()\n                        (h.arena.enter)\n                        (= y (h.const (i 2)))\n                        (jump hblk))\n                      (block hblk () (attrs handler)\n                        (= r (h.const (i 3)))\n                        (ret r)))"
+	mNorm := xaAirRaFromAirFn(alTail(xaAirParseFunc(alHead(xaStdParseLisp(airNorm)))), tx64)
+	mJump := xaAirRaFromAirFn(alTail(xaAirParseFunc(alHead(xaStdParseLisp(airJump)))), tx64)
+	normBid := nth(2, xaAirRaArenaCfgProbe(xaAirRaMfnBlks(mNorm)))
+	jumpBid := nth(2, xaAirRaArenaCfgProbe(xaAirRaMfnBlks(mJump)))
+	chkNorm := xaAirRaCheckResult(mNorm, tx64, nil)
+	chkJump := xaAirRaCheckResult(mJump, tx64, nil)
+	airCeAe := "(func audit_ce_then_ae ((x val)) -> (val)\n                       (attrs (effects read write alloc move hp trap div sync) (caps dyn))\n                       (block entry ((x val))\n                         (h.arena.enter)\n                         (= (p0 ptr) (l.alloc (i 24) (i 6152)))\n                         (l.store (type val) p0 (i 8) x)\n                         (l.store (type val) p0 (i 16) x)\n                         (= (v0 val) (l.tag p0 (i 1)))\n                         (h.catch.enter (blk hblk))\n                         (= (v1 val) (call.clo x v0))\n                         (h.catch.exit)\n                         (= (v2 val) (h.arena.exit v1))\n                         (= (p3 ptr) (l.alloc (i 24) (i 6152)))\n                         (l.store (type val) p3 (i 8) v2)\n                         (l.store (type val) p3 (i 16) v2)\n                         (= (v3 val) (l.tag p3 (i 1)))\n                         (ret v3))\n                       (block hblk () (attrs handler)\n                         (= (pr ptr) (l.alloc (i 24) (i 6152)))\n                         (l.store (type val) pr (i 8) v0)\n                         (l.store (type val) pr (i 16) v0)\n                         (= (r0 val) (l.tag pr (i 1)))\n                         (= (r1 val) (h.arena.exit r0))\n                         (ret r1)))"
+	afCa := alTail(xaAirParseFunc(alHead(xaStdParseLisp(airCeAe))))
+	mxCa := xaAirRaFromAirFn(afCa, tx64)
+	maCa := xaAirRaFromAirFn(afCa, ta64)
+	rxF := xaAirRaAllocate(mxCa, tx64)
+	rxQ := xaAirRaAllocateFast(mxCa, tx64)
+	raF := xaAirRaAllocate(maCa, ta64)
+	raQ := xaAirRaAllocateFast(maCa, ta64)
+	aexF := alHead(xaAirRaIvinfoArenaExits(xaAirRaResIvinfo(rxF)))
+	aexQ := alHead(xaAirRaIvinfoArenaExits(xaAirRaResIvinfo(rxQ)))
+	aeaF := alHead(xaAirRaIvinfoArenaExits(xaAirRaResIvinfo(raF)))
+	aeaQ := alHead(xaAirRaIvinfoArenaExits(xaAirRaResIvinfo(raQ)))
+	sp0 := xaAirRaResScrubPlan(rxF)
+	badSp := alCons([]any{nth(0, alHead(sp0)), nil}, alTail(sp0))
+	badRx := []any{
+		alSym("ra-result"),
+		alSym("full"),
+		"x86-64",
+		xaAirRaResLocMap(rxF),
+		xaAirRaResLocVec(rxF),
+		xaAirRaResCountedP(rxF),
+		xaAirRaResNGcSlots(rxF),
+		xaAirRaResSavedRoots(rxF),
+		xaAirRaResSavedRawsave(rxF),
+		xaAirRaResSavedFpsave(rxF),
+		xaAirRaResRawBytes(rxF),
+		xaAirRaResTotalFrameBytes(rxF),
+		badSp,
+		xaAirRaResParcopies(rxF),
+		xaAirRaResMoves(rxF),
+		xaAirRaResOrder(rxF),
+		xaAirRaResIvinfo(rxF),
+		xaAirRaResSavePlan(rxF),
+	}
+	return alAnd(
+		alEqual(deadCeBid, 3),
+		func() any {
+			return alAnd(
+				alEqual(ord12Bid, 3),
+				func() any {
+					return alAnd(
+						alEqual(ord21Bid, 3),
+						func() any {
+							return alAnd(
+								alEqual(normBid, 2),
+								func() any {
+									return alAnd(
+										alEqual(jumpBid, 3),
+										func() any {
+											return alAnd(
+												(nth(0, chkNorm) == nil),
+												func() any {
+													return alAnd(
+														(nth(0, chkJump) == nil),
+														func() any {
+															return alAnd(
+																alHead(xaAirVerifyFn(afCa, nil, map[any]any{})),
+																func() any {
+																	return alAnd(
+																		nth(0, xaAirRaCheckResult(mxCa, tx64, rxF)),
+																		func() any {
+																			return alAnd(
+																				nth(0, xaAirRaCheckResult(mxCa, tx64, rxQ)),
+																				func() any {
+																					return alAnd(
+																						nth(0, xaAirRaCheckResult(maCa, ta64, raF)),
+																						func() any {
+																							return alAnd(
+																								nth(0, xaAirRaCheckResult(maCa, ta64, raQ)),
+																								func() any {
+																									return alAnd(
+																										(nth(0, xaAirRaCheckResult(mxCa, tx64, badRx)) == nil),
+																										func() any {
+																											return alAnd(
+																												xaAirRaAeScrubsP(rxF, aexF, []any{2, 3}),
+																												func() any {
+																													return alAnd(
+																														xaAirRaAeScrubsP(rxQ, aexQ, []any{2, 3}),
+																														func() any {
+																															return alAnd(
+																																xaAirRaAeScrubsP(raF, aeaF, []any{2, 3}),
+																																func() any {
+																																	return xaAirRaAeScrubsP(raQ, aeaQ, []any{2, 3})
+																																},
+																															)
+																														},
+																													)
+																												},
+																											)
+																										},
+																									)
+																								},
+																							)
+																						},
+																					)
+																				},
+																			)
+																		},
+																	)
+																},
+															)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
 // Self-test and benchmark suite covering parallel copies, AIR bridging, nested arenas, catch handlers, raw safepoints, RPO, allocas, tailcalls, copy chains, and 100-block stress.
 func xaAirRaBenchSuite() any {
 	tx64 := xaAirRaTargetX64()
@@ -14199,68 +14892,81 @@ func xaAirRaBenchSuite() any {
 											return alAnd(
 												xaAirRaAeScrubsP(hrNo, haeNo, []any{0, 2}),
 												func() any {
-													return ((nth(2, xaAirRaArenaCfgProbe(xaAirRaMfnBlks(hmfnCe))) == nil) &&
-														(nth(2, xaAirRaArenaCfgProbe(xaAirRaMfnBlks(hmfnNo))) == nil) &&
-														(!(nth(
-															2,
-															xaAirRaArenaCfgProbe(
-																xaAirListToVec(
-																	[]any{
-																		xaAirRaMkMblk(
-																			0,
-																			"entry",
-																			nil,
-																			nil,
-																			[]any{xaAirRaMkMinst("br", nil, nil, nil, 0)},
-																			[]any{1, 2},
-																			nil,
-																		),
-																		xaAirRaMkMblk(
-																			1,
-																			"left",
-																			nil,
-																			nil,
-																			[]any{
-																				xaAirRaMkMinst("h.arena.enter", nil, nil, nil, 16),
-																				xaAirRaMkMinst("jump", nil, nil, nil, 0),
-																			},
-																			[]any{3},
-																			nil,
-																		),
-																		xaAirRaMkMblk(
+													return alAnd(
+														(nth(2, xaAirRaArenaCfgProbe(xaAirRaMfnBlks(hmfnCe))) == nil),
+														func() any {
+															return alAnd(
+																(nth(2, xaAirRaArenaCfgProbe(xaAirRaMfnBlks(hmfnNo))) == nil),
+																func() any {
+																	return alAnd(
+																		alEqual(3, nth(
 																			2,
-																			"right",
-																			nil,
-																			nil,
-																			[]any{
-																				xaAirRaMkMinst("h.arena.enter", nil, nil, nil, 16),
-																				xaAirRaMkMinst("jump", nil, nil, nil, 0),
-																			},
-																			[]any{3},
-																			nil,
-																		),
-																		xaAirRaMkMblk(
-																			3,
-																			"join",
-																			nil,
-																			[]any{1},
-																			[]any{
-																				xaAirRaMkMinst(
-																					"h.arena.exit",
-																					[]any{xaAirRaMkUse(1, alSym("any"))},
-																					[]any{xaAirRaMkDef(6, alSym("any"))},
-																					nil,
-																					33,
+																			xaAirRaArenaCfgProbe(
+																				xaAirListToVec(
+																					[]any{
+																						xaAirRaMkMblk(
+																							0,
+																							"entry",
+																							nil,
+																							nil,
+																							[]any{xaAirRaMkMinst("br", nil, nil, nil, 0)},
+																							[]any{1, 2},
+																							nil,
+																						),
+																						xaAirRaMkMblk(
+																							1,
+																							"left",
+																							nil,
+																							nil,
+																							[]any{
+																								xaAirRaMkMinst("h.arena.enter", nil, nil, nil, 16),
+																								xaAirRaMkMinst("jump", nil, nil, nil, 0),
+																							},
+																							[]any{3},
+																							nil,
+																						),
+																						xaAirRaMkMblk(
+																							2,
+																							"right",
+																							nil,
+																							nil,
+																							[]any{
+																								xaAirRaMkMinst("h.arena.enter", nil, nil, nil, 16),
+																								xaAirRaMkMinst("jump", nil, nil, nil, 0),
+																							},
+																							[]any{3},
+																							nil,
+																						),
+																						xaAirRaMkMblk(
+																							3,
+																							"join",
+																							nil,
+																							[]any{1},
+																							[]any{
+																								xaAirRaMkMinst(
+																									"h.arena.exit",
+																									[]any{xaAirRaMkUse(1, alSym("any"))},
+																									[]any{xaAirRaMkDef(6, alSym("any"))},
+																									nil,
+																									33,
+																								),
+																								xaAirRaMkMinst("ret", []any{xaAirRaMkUse(6, alSym("any"))}, nil, nil, 0),
+																							},
+																							nil,
+																							nil,
+																						),
+																					},
 																				),
-																				xaAirRaMkMinst("ret", []any{xaAirRaMkUse(6, alSym("any"))}, nil, nil, 0),
-																			},
-																			nil,
-																			nil,
-																		),
-																	},
-																),
-															),
-														) == nil)))
+																			),
+																		)),
+																		func() any {
+																			return xaAirRaArenaAuditTests(tx64, ta64)
+																		},
+																	)
+																},
+															)
+														},
+													)
 												},
 											)
 										},

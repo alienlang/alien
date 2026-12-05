@@ -1866,12 +1866,12 @@
          (env-s (list (cons "PATH" script-path)))
          (ex-jobs (list
                     (xrt-cmd-job "example: hello_pure.aln" ""
-                      (list "build/alien" "--file" "examples/hello_pure.aln" "--run" "demo") env-s wd nil)
+                      (list "build/alien" "--strict-types" "--file" "examples/hello_pure.aln" "--run" "demo") env-s wd nil)
                     (xrt-cmd-job "example: macros_demo.aln" ""
                       (list "build/alien" "--lib-dir" "lib" "--file" "examples/macros_demo.aln" "--run" "demo")
                       env-s wd nil)
                     (xrt-cmd-job "example: multicore_actors.aln" ""
-                      (list "build/alien" "--file" "examples/multicore_actors.aln" "--run" "demo") env-s wd nil)
+                      (list "build/alien" "--strict-types" "--file" "examples/multicore_actors.aln" "--run" "demo") env-s wd nil)
                     (xrt-mk-job 'ex-remote-jit "example: remote_jit_tcp.aln" "" (vec repo need-cd script-path work))
                     (xrt-mk-job 'ex-tcp-actors "example: tcp_actors.aln" "" (vec repo need-cd script-path work)))))
     (if (> jobs 1)

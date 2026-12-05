@@ -1200,19 +1200,23 @@ function xaAirOptDenseCap() {
 /** Start RPO at entry, with bounded dense scratch space and a sparse fallback for larger CFGs. */
 // local
 function xaAirOptRpoDense(blocks, blkidx, scanInstsP, succs) {
-  const s0 = xaAirOptSuccsAt(succs, 0n, blocks, blkidx, scanInstsP);
   const nb = al_len(blocks);
-  if ((s0 === null)) {
-    return [0n];
-  } else if ((nb <= xaAirOptDenseCap())) {
-    return xaAirOptRpoDfsDense(0n, s0, null, i64VecSet(new Array(al_idx(nb)).fill(0n), 0n, 1n), null, blocks, blkidx, scanInstsP, succs);
+  if ((nb <= 0n)) {
+    return null;
   } else {
-    const sm = (
-      (succs === null)
-        ? xaAirOptRpoSuccs(blocks, 1n, nb, blkidx, scanInstsP, mapPut(new Map(), 0n, s0))
-        : succs
-    );
-    return xaAirVDfsRpoLoop([cons(0n, s0)], mapPut(new Map(), 0n, true), null, sm);
+    const s0 = xaAirOptSuccsAt(succs, 0n, blocks, blkidx, scanInstsP);
+    if ((s0 === null)) {
+      return [0n];
+    } else if ((nb <= xaAirOptDenseCap())) {
+      return xaAirOptRpoDfsDense(0n, s0, null, i64VecSet(new Array(al_idx(nb)).fill(0n), 0n, 1n), null, blocks, blkidx, scanInstsP, succs);
+    } else {
+      const sm = (
+        (succs === null)
+          ? xaAirOptRpoSuccs(blocks, 1n, nb, blkidx, scanInstsP, mapPut(new Map(), 0n, s0))
+          : succs
+      );
+      return xaAirVDfsRpoLoop([cons(0n, s0)], mapPut(new Map(), 0n, true), null, sm);
+    }
   }
 }
 
@@ -13117,7 +13121,11 @@ function xaAirOptSelftest() {
     xaAirOptStCheck((
       al_bool((!(head(effV) === null))) &&
       (al_bool((!(fnEffUnpriv === null))) && al_bool((xaAirFnEffects(fnEffUnpriv) === 127n)))
-    ), "l-unpriv-callrt-no-eff-forge")
+    ), "l-unpriv-callrt-no-eff-forge"),
+    xaAirOptStCheck((() => {
+      const er = xaAirOptBlksRpoOpt([], null, null);
+      return (al_bool((head(er) === null)) && al_bool((al_len(tail(er)) === 0n)));
+    })(), "rpo-empty-blocks")
   ];
   const fails = xaAirOptStCollectFails(checks, null);
   if ((fails === null)) {

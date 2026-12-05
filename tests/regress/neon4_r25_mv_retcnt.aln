@@ -1,0 +1,109 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Regression for #163/#164: reused module return-arity map across lifted lambdas and return-val,
+;; plus MV-marker liveness across control-flow merges, tailcalls, >24-block chains, and loops.
+
+;; Return two values for direct, funcall, apply, and shadowed-callee comparisons.
+(def two (n) (values n (+ n 1)))
+
+;; Return three values for forward-reference and merge tests.
+(def three (n) (values n (+ n 1) (+ n 2)))
+
+;; Forward dynamic return arity through a higher-order closure call.
+(def fwd-dyn (f n) (f n))
+
+;; Return a single value for SV/MV merge and MV-marker clearing checks.
+(def sv1 (n) (+ n 10))
+
+;; Exercise lifted lambdas with captured/let/let*/bind shadowing, typed MV annotations,
+;; recursive MV self-passing, nested lambdas, and catch-return inside lambdas.
+(def make-lams (two)
+  (let* ((cap-shadow (lambda (n) (two n)))
+         (cap-funcall (lambda (n) (funcall two n)))
+         (cap-apply (lambda (n) (apply two (list n))))
+         (let-shadow (lambda (n)
+                       (let ((three (lambda (k) (values k (+ k 10) (+ k 20) (+ k 30)))))
+                         (three n))))
+         (letstar-shadow (lambda (n)
+                           (let* ((three (lambda (k) (values k (+ k 1) (+ k 2) (+ k 3) (+ k 4)))))
+                             (funcall three n))))
+         (bind-shadow (lambda (n)
+                        (bind (three a) (values (lambda (k) (values k (+ k 5) (+ k 6) (+ k 7))) 99)
+                          (three (+ n a)))))
+         (nested (lambda (n) ((lambda (m) (fwd-later m)) n)))
+         (typed-mv (lambda ((n i64)) -> (values i64 i64) (values n (+ n 100))))
+         (rec-mv (lambda (self n) (if (<= n 0) (values 10 20 30) (self self (- n 1)))))
+         (catch-lam (lambda (n)
+                      (catch-return (if (> n 0) (return-val (fwd-later n)) nil) (values 0 0 0))))
+         (catch-shadow (lambda (two n)
+                         (catch-return (if (> n 0) (return-val (two n)) nil) (values 0 0 0 0)))))
+    (list (bind (a b c d) (cap-shadow 1) (list a b c d))
+          (bind (a b c d) (cap-funcall 2) (list a b c d))
+          (bind (a b c d) (cap-apply 3) (list a b c d))
+          (bind (a b c d) (let-shadow 4) (list a b c d))
+          (bind (a b c d e) (letstar-shadow 5) (list a b c d e))
+          (bind (a b c d) (bind-shadow 6) (list a b c d))
+          (bind (a b c) (nested 7) (list a b c))
+          (bind (a b) (typed-mv 8) (list a b))
+          (bind (a b c) (rec-mv rec-mv 3) (list a b c))
+          (bind (a b c) (catch-lam 9) (list a b c))
+          (bind (a b c d) (catch-shadow (lambda (x) (values x (+ x 1) (+ x 2) (+ x 3))) 10)
+            (list a b c d)))))
+
+;; Test return-val outside lexical catch-return with known, shadowed, forward, and dynamic callees.
+(def helper-ret-two (n) (return-val (two n)))
+
+;; Forward a shadowed callee's multi-value result through return-val.
+(def helper-ret-shadow (two n) (return-val (two n)))
+
+;; Forward a later-defined multi-value callee through return-val.
+(def helper-ret-fwd (n) (return-val (fwd-later n)))
+
+;; Forward a dynamic multi-value closure result through return-val.
+(def helper-ret-dyn (f n) (return-val (fwd-dyn f n)))
+
+;; Defined after make-lams and helper-ret-fwd to verify forward-referenced return arity.
+(def fwd-later (n) (three n))
+
+;; Merge SV and MV tail returns across a 5-way branch.
+(def mv-tail-merge (k x)
+  (cond
+    ((= k 0) (three x))
+    ((= k 1) (two x))
+    ((= k 2) (sv1 x))
+    ((= k 3) (let ((y (sv1 x))) (three y)))
+    (else (values x (+ x 1) (+ x 2) (+ x 3)))))
+
+;; Loop consuming mixed SV/MV results across iterations.
+(def mv-loop-merge (i n s)
+  (if (>= i n)
+    s
+    (bind (a b c) (mv-tail-merge (mod i 5) i)
+      (mv-loop-merge (+ i 1) n (+ s a (if (null b) 0 b) (if (null c) 0 c))))))
+
+;; Forward a closure tailcall after a recursive countdown to test MV-marker liveness across loops.
+(def mv-fwd-chain (f x) (if (> x 0) (mv-fwd-chain f (- x 1)) (f x)))
+
+;; Run all lifted-lambda return-arity and MV-marker liveness checks.
+(def main ()
+  (let ((r1 (make-lams (lambda (k) (values k (+ k 1) (+ k 2) (+ k 3)))))
+        (r2 (bind (a b) (catch-return (helper-ret-two 11) (values 0 0)) (list a b)))
+        (r3
+          (bind (a b c d)
+            (catch-return
+              (helper-ret-shadow (lambda (x) (values x (+ x 1) (+ x 2) (+ x 3))) 12)
+              (values 0 0 0 0))
+            (list a b c d)))
+        (r4 (bind (a b c) (catch-return (helper-ret-fwd 13) (values 0 0 0)) (list a b c)))
+        (r5
+          (bind (a b c d)
+            (catch-return
+              (helper-ret-dyn (lambda (x) (values x (+ x 1) (+ x 2) (+ x 3))) 14)
+              (values 0 0 0 0))
+            (list a b c d)))
+        (r6 (mv-loop-merge 0 12 0))
+        (r7
+          (bind (a b c)
+            (mv-fwd-chain (lambda (z) (values (+ z 10) (+ z 20) (+ z 30))) 5)
+            (list a b c)))
+        (r8 (bind (a b c) (mv-fwd-chain sv1 5) (list a b c))))
+    (list r1 r2 r3 r4 r5 r6 r7 r8)))

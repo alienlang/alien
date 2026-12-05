@@ -24,7 +24,7 @@ Modern ML engineering splits one problem across four incompatible worlds: Python
 
 ## 60-Second Quickstart
 
-The examples in this guide come from six runnable scripts in [`examples/ml/guide/`](../examples/ml/guide/) plus end-to-end showcases in [`examples/ml/`](../examples/ml/). Run them from the repository root with the Alien toolchain already built. The daemon-backed examples also need a C11 compiler (`cc`, `gcc`, or `clang`); the CPU path needs no CUDA SDK or GPU. The Python and C++20 renderings are pure code-review views, not standalone programs. The Alien excerpts below omit their surrounding imports and helpers; use the linked scripts to run them. The separate [DDP training showcase](../examples/ml/train_ddp_minigpt.aln) always parses its generated PTX with Alien and runs NVIDIA `ptxas` only when it finds the assembler.
+The examples in this guide come from six runnable scripts in [`examples/ml/guide/`](../examples/ml/guide/) plus five end-to-end showcases in [`examples/ml/`](../examples/ml/). Run them from the repository root with the Alien toolchain already built. Use default gradual typing: the experimental ML and serving modules these examples import are not yet `--strict-types` compatible. The daemon-backed examples also need a C11 compiler (`cc`, `gcc`, or `clang`); the CPU path needs no CUDA SDK or GPU. The Python and C++20 renderings are code-review views, not standalone programs. The Alien excerpts below omit their surrounding imports and helpers; use the linked scripts to run them. The separate [DDP training showcase](../examples/ml/train_ddp_minigpt.aln) always parses its generated PTX with Alien and runs NVIDIA `ptxas` only when it finds the assembler.
 
 ```bash
 # Run any guide example directly (compiles to native ELF64 and runs)
@@ -1038,9 +1038,11 @@ For developers who want Triton's tile-level productivity without LLVM, Python tr
 | :--- | :--- | :--- |
 | **Pass 1** | Coalesced lane mapping & masked load/store lowering | Eliminates uncoalesced global accesses and enforces `:mask` / `:other` bounds semantics |
 | **Pass 2** | Shared-memory bank-conflict elimination (`smem-optimal-pad`) | Automatically pads/swizzles `.shared` row strides, collapsing **`16x` / `32x` bank conflicts down to `1x`** |
-| **Pass 3** | 2-stage `cp.async` double-buffered software pipelining | Overlaps next-tile global-to-shared `LDGSTS` loads with current-tile compute |
+| **Pass 3** | 2-stage `cp.async` double-buffered loads | Stages each next tile into the alternate buffer with `LDGSTS`; copies finish before compute resumes, because `gpu_verify` forbids shared-memory access while a `cp.async` is pending |
 | **Pass 4** | Tensor Core `mma.sync.aligned.m16n8k16` & warp `shfl.sync` lowering | Emits real `HMMA` Tensor Core instructions and warp-shuffle reductions |
 | **Pass 5** | Register epilogue fusion | Fuses bias, GELU, SiLU, ReLU, and residual adds directly in registers (zero extra HBM round-trips) |
+
+The specialized families (matmul epilogue, RMSNorm, softmax, FlashAttention-2, Q8 and Q4 GEMV, and paged decode) lower only bodies that match their canonical templates, with local names free to differ. Any other body in those families, such as a Q8 GEMV with an extra epilogue, is rejected with an error instead of being compiled as the template. Generic 1D bodies support i64 index arithmetic and explicit masks.
 
 Here are the bank-conflict padding logic and the built-in `tile_fused_rmsnorm_silu` kernel from [`lib/exp/ml/triton.aln`](../lib/exp/ml/triton.aln), rendered verbatim as C++20 via `./build/alien-render --lang cpp --file lib/exp/ml/triton.aln`:
 
@@ -1301,7 +1303,7 @@ Additional verified speedups and workloads landed in M7R2 and M9 RecSys:
 Reproduce the full CPU/GPU benchmark comparison directly via the pure Alien runner:
 
 ```bash
-./bench/ml/run_bench.aln --backend auto --iters 20 --warmup 5
+./build/alien-run bench/ml/run_bench.aln --backend auto --iters 20 --warmup 5
 ```
 
 ---
@@ -1341,8 +1343,9 @@ nvidia-smi
 ldconfig -p | grep -E 'libcuda\.so\.1|libcublas\.so|libnccl\.so\.2'
 command -v ptxas && ptxas --version
 
-# 2. Build Alien toolchain (if not already built)
+# 2. Build Alien toolchain (if not already built), then expose alien-run for shebang scripts.
 make all
+export PATH="$PWD/build:$PATH"
 
 # 3. Run the CUDA/GPU ML test suite, full ML suite, or turnkey M8 proof certificate
 ./tests/ml/run_ml_tests.aln cuda
@@ -1404,14 +1407,14 @@ export PATH="$PWD/build:$PATH"
 
 The [runner](../tests/ml/run_ml_tests.aln) runs native and Lean verification over five sources, then the formal/runtime parity, differential, and runtime hardening fixtures at `-O1`. The JSON records each module and suite, including failures and skipped subchecks. An optional skip makes the certificate `PARTIAL`, not `PASS`; a required failure makes it `FAIL`. `./tests/ml/run_ml_tests.aln m8` instead runs M8 milestone tests under `-O1`, `-O2`, and `-O1` with a 64 KiB heap. To select a specific Clang build for TSan and ASan/UBSan, set `ALIEN_ML_SANITIZER_CC` to its executable path. The runtime hardening fixture checks malformed runtime and checkpoint inputs and local distributed recovery.
 
-Set `ALIEN_ML_PTXAS` to an executable `ptxas` path or put it on `PATH` to check assembly and register spills for `sm_80` and `sm_90`. Without it, the assembly check is skipped; the SIMT, PTX interpreter, and native C11 comparisons still run. Assembly is not a GPU execution check. Use the [live GPU runbook](#turnkey-nvidia-gpu-runbook-sm_80) for silicon testing.
+Set `ALIEN_ML_PTXAS` to an executable `ptxas` path or put it on `PATH` to check assembly and register spills for `sm_80` and `sm_90`. The Triton auto-tuner accepts the path only when it is absolute and every directory on it is owned by root or the current user and is not group- or world-writable. Without it, the assembly check is skipped; the SIMT, PTX interpreter, and native C11 comparisons still run. Assembly is not a GPU execution check. Use the [live GPU runbook](#turnkey-nvidia-gpu-runbook-sm_80) for silicon testing.
 
 ## Module Map & Further Reading
 
 - **Full Architecture & Design Spec**: [`docs/EXP-ML.md`](EXP-ML.md)
 - **M9 Inference & Closed-Loop RLVR Design Spec**: [`docs/EXP-ML-INFER.md`](EXP-ML-INFER.md)
 - **Guide Examples**: [`examples/ml/guide/`](../examples/ml/guide/) (`guide_01_minigpt.aln` .. `guide_06_cuda_gpu.aln`)
-- **End-to-End Showcases**: [`examples/ml/train_minigpt.aln`](../examples/ml/train_minigpt.aln), [`examples/ml/train_ddp_minigpt.aln`](../examples/ml/train_ddp_minigpt.aln), [`examples/ml/gpt2_lora_demo.aln`](../examples/ml/gpt2_lora_demo.aln), [`examples/ml/train_dlrm.aln`](../examples/ml/train_dlrm.aln)
+- **End-to-End Showcases**: [`examples/ml/train_minigpt.aln`](../examples/ml/train_minigpt.aln), [`examples/ml/train_ddp_minigpt.aln`](../examples/ml/train_ddp_minigpt.aln), [`examples/ml/gpt2_lora_demo.aln`](../examples/ml/gpt2_lora_demo.aln), [`examples/ml/train_dlrm.aln`](../examples/ml/train_dlrm.aln), and the [`serve_llm.aln` HTTP/SSE self-test](../examples/ml/serve_llm.aln), which runs with `./build/alien --acr -O1 --lib-dir lib --file examples/ml/serve_llm.aln --run xa-cli-main`.
 - **Standalone Test & Benchmark Runners**: [`tests/ml/run_ml_tests.aln`](../tests/ml/run_ml_tests.aln), [`bench/ml/run_bench.aln`](../bench/ml/run_bench.aln)
 - **Library Modules (`lib/exp/ml/`)**:
   - Numeric substrate & formal proofs: `num.aln`, `math_pure.aln`, `bin_codec.aln`, `philox.aln`, `shape.aln`, `verify_num.aln`, `verify_pytree.aln`, `verify_gpu.aln`, `verify_fusion_laws.aln`
