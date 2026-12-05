@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 397 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 401 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -6592,27 +6592,105 @@ def xa_obj_x64_unw_pre_ok_p(ins):
 
 # Close a push-rbp / mov-rbp-rsp prologue followed by nk pushes: pad with a virtual 8-byte alloc when nk is odd so
 # rbp == described rsp + 16*F, then append SET_FPREG(rbp, F) so later rsp moves in the body never affect unwinding.
-# Returns the reversed op list, or nil when F would exceed the 4-bit FrameOffset field.
-def xa_obj_x64_unw_fp_close(ops, pro, nk):
-    pad = (8 if al_num_eq((nk & 1), 1) else 0)
-    f = (al_wrap((al_wrap((nk * 8)) + pad)) >> 4)
-    ops1 = (cons([sym("alloc"), pro, 8], ops) if al_num_eq(pad, 8) else ops)
-    if (f > 15):
-        return None
-    else:
+# With more than 30 pushes F would overflow the 4-bit FrameOffset (240 bytes), so SET_FPREG(rbp, 15) goes right after
+# the 30th push and the later pushes (8-byte allocations such as counted-frame nil slots) are left undescribed: the
+# unwinder resets rsp from rbp before undoing the first 30, and the prolog then ends at that SET_FPREG. Returns the
+# reversed op list; a nonvolatile register pushed past the 30th push cannot be described and fails compilation.
+def xa_obj_x64_unw_fp_close(fn, ops, pro, nk):
+    if (nk <= 30):
+        pad = (8 if al_num_eq((nk & 1), 1) else 0)
+        f = (al_wrap((al_wrap((nk * 8)) + pad)) >> 4)
+        ops1 = (cons([sym("alloc"), pro, 8], ops) if al_num_eq(pad, 8) else ops)
         return cons([sym("set-fpreg"), pro, 5, f], ops1)
+    else:
+        kept = xa_obj_x64_unw_drop_allocs(fn, ops, al_wrap((nk - 30)))
+        return cons([sym("set-fpreg"), nth(1, head(kept)), 5, 15], kept)
+
+# Drop the k newest ops of a reversed rbp-frame push list for xa-obj-x64-unw-fp-close; each must be an 8-byte alloc
+# (an immediate or volatile register push), since a nonvolatile push there would never be restored by the unwinder.
+def xa_obj_x64_unw_drop_allocs(fn, ops, k):
+    if (k <= 0):
+        return ops
+    elif al_eq(head(head(ops)), sym("alloc")):
+        return xa_obj_x64_unw_drop_allocs(fn, tail(ops), al_wrap((k - 1)))
+    else:
+        raise RuntimeError(("xa-emit-x64-obj-bundle-opts: Win64 unwind: nonvolatile push past the 30-push SET_FPREG window in " + str(fn)))
+
+# Fail closed when the 255-byte PrologSize limit cuts a prologue short: in an rbp frame the remaining run of pushes is
+# left to the frame register like the pushes past the 30th, so it must hold no nonvolatile register; in an rsp-only
+# prologue a push, stack allocation, xmm save or frame-register set past the limit could never be described.
+def xa_obj_x64_unw_chk_cutoff(fn, mode, insts):
+    if al_eq(mode, sym("fppush")):
+        return xa_obj_x64_unw_chk_tail_pushes(fn, insts)
+    elif (al_eq(mode, sym("nofp")) and
+        pairp(insts) and
+        al_truthy(xa_obj_x64_unw_prolog_op_p(head(insts)))):
+        raise RuntimeError(("xa-emit-x64-obj-bundle-opts: Win64 unwind: prologue longer than 255 bytes in " + str(fn)))
+    else:
+        return True
+
+# Walk the run of pushes (op 18 register, op 20 immediate) at the head of insts, rejecting any nonvolatile register.
+def xa_obj_x64_unw_chk_tail_pushes(fn, insts):
+    if (insts is None):
+        return True
+    elif al_num_eq(head(head(insts)), 20):
+        return xa_obj_x64_unw_chk_tail_pushes(fn, tail(insts))
+    elif (al_num_eq(head(head(insts)), 18) and
+        (not al_truthy(xa_obj_x64_win64_nonvol_p(nth(1, head(insts)))))):
+        return xa_obj_x64_unw_chk_tail_pushes(fn, tail(insts))
+    elif al_num_eq(head(head(insts)), 18):
+        raise RuntimeError(("xa-emit-x64-obj-bundle-opts: Win64 unwind: nonvolatile push past the 30-push SET_FPREG window in " + str(fn)))
+    else:
+        return True
+
+# True for an instruction the rsp-only (nofp) prologue collector would describe: a push, sub rsp by a multiple of 8,
+# mov rbp, rsp, lea rbp, [rsp+d] or an aligned xmm save to [rsp+d].
+def xa_obj_x64_unw_prolog_op_p(ins):
+    op = head(ins)
+    return (
+        al_bool(al_num_eq(op, 18)) or
+        (
+            al_bool(al_num_eq(op, 20)) or
+            (
+                (
+                    al_bool(al_num_eq(op, 1)) and
+                    (al_bool(al_num_eq(nth(1, ins), 5)) and al_bool(al_num_eq(nth(2, ins), 4)))
+                ) or
+                (
+                    (
+                        al_bool(al_num_eq(op, 12)) and
+                        (
+                            al_bool(al_num_eq(nth(1, ins), 4)) and
+                            (al_bool((nth(2, ins) > 0)) and al_bool(al_num_eq((nth(2, ins) & 7), 0)))
+                        )
+                    ) or
+                    (
+                        (
+                            al_bool(al_num_eq(op, 14)) and
+                            (al_bool(al_num_eq(nth(1, ins), 5)) and al_bool(al_num_eq(nth(2, ins), 4)))
+                        ) or
+                        (
+                            (al_bool(al_num_eq(op, 151)) or al_bool(al_num_eq(op, 98))) and
+                            (al_bool(al_num_eq(nth(1, ins), 4)) and al_bool((nth(3, ins) >= 6)))
+                        )
+                    )
+                )
+            )
+        )
+    )
 
 # Finish the reversed op list of the current collection mode (only an open rbp frame needs closing).
-def xa_obj_x64_unw_final(mode, ops, pro, nk):
+def xa_obj_x64_unw_final(fn, mode, ops, pro, nk):
     if al_eq(mode, sym("fppush")):
-        return xa_obj_x64_unw_fp_close(ops, pro, nk)
+        return xa_obj_x64_unw_fp_close(fn, ops, pro, nk)
     else:
         return ops
 
-# Append a finished unwind entry (fn-name start end prolog-size ops-asc) when the function described any op.
+# Append a finished unwind entry (fn-name start end prolog-size ops-asc) when the function described any op. The
+# prolog ends at the newest described op, which is pro except for a SET_FPREG capped by xa-obj-x64-unw-fp-close.
 def xa_obj_x64_unw_emit(fn, start, pos, pro, ops, acc):
     if ((not (fn is None)) and pairp(ops)):
-        return cons([fn, start, pos, pro, reverse(ops)], acc)
+        return cons([fn, start, pos, (nth(1, head(ops)) if (nth(1, head(ops)) < pro) else pro), reverse(ops)], acc)
     else:
         return acc
 
@@ -6640,27 +6718,28 @@ def xa_obj_x64_unw_push_op(r, rel):
 # Each record is (fn-name start-off end-off prolog-size ops-asc) in ascending function order.
 def xa_obj_x64_collect_unwind(insts, pos, tc_r15_p, fn, start, mode, pro, ops, nk, acc):
     if (insts is None):
-        return reverse(xa_obj_x64_unw_emit(fn, start, pos, pro, xa_obj_x64_unw_final(mode, ops, pro, nk), acc))
+        return reverse(xa_obj_x64_unw_emit(fn, start, pos, pro, xa_obj_x64_unw_final(fn, mode, ops, pro, nk), acc))
     else:
         ins = head(insts)
         op = head(ins)
         if al_num_eq(op, 0):
             lbl = nth(1, ins)
             if al_equal(lbl, "rt_tail_guard_ret"):
-                return xa_obj_x64_collect_unwind(tail(insts), pos, tc_r15_p, lbl, pos, sym("done"), 0, [[sym("set-fpreg"), 0, 5, 1], [sym("alloc"), 0, 16], [sym("push-nonvol"), 0, 5]], 0, xa_obj_x64_unw_emit(fn, start, pos, pro, xa_obj_x64_unw_final(mode, ops, pro, nk), acc))
+                return xa_obj_x64_collect_unwind(tail(insts), pos, tc_r15_p, lbl, pos, sym("done"), 0, [[sym("set-fpreg"), 0, 5, 1], [sym("alloc"), 0, 16], [sym("push-nonvol"), 0, 5]], 0, xa_obj_x64_unw_emit(fn, start, pos, pro, xa_obj_x64_unw_final(fn, mode, ops, pro, nk), acc))
             elif al_equal(lbl, "rt_try_catch"):
-                return xa_obj_x64_collect_unwind(tail(insts), pos, tc_r15_p, lbl, pos, sym("done"), 0, xa_obj_x64_unw_zero_offs(xa_obj_x64_unw_final(mode, ops, pro, nk), None), 0, xa_obj_x64_unw_emit(fn, start, pos, pro, xa_obj_x64_unw_final(mode, ops, pro, nk), acc))
+                return xa_obj_x64_collect_unwind(tail(insts), pos, tc_r15_p, lbl, pos, sym("done"), 0, xa_obj_x64_unw_zero_offs(xa_obj_x64_unw_final(fn, mode, ops, pro, nk), None), 0, xa_obj_x64_unw_emit(fn, start, pos, pro, xa_obj_x64_unw_final(fn, mode, ops, pro, nk), acc))
             elif (stringp(lbl) and (not al_truthy(xa_obj_dot_lbl_p(lbl)))):
-                return xa_obj_x64_collect_unwind(tail(insts), pos, tc_r15_p, lbl, pos, sym("pre"), 0, None, 0, xa_obj_x64_unw_emit(fn, start, pos, pro, xa_obj_x64_unw_final(mode, ops, pro, nk), acc))
+                return xa_obj_x64_collect_unwind(tail(insts), pos, tc_r15_p, lbl, pos, sym("pre"), 0, None, 0, xa_obj_x64_unw_emit(fn, start, pos, pro, xa_obj_x64_unw_final(fn, mode, ops, pro, nk), acc))
             elif al_eq(mode, sym("pre")):
                 return xa_obj_x64_collect_unwind(tail(insts), pos, tc_r15_p, fn, start, mode, pro, ops, nk, acc)
             else:
-                return xa_obj_x64_collect_unwind(tail(insts), pos, tc_r15_p, fn, start, sym("done"), pro, xa_obj_x64_unw_final(mode, ops, pro, nk), 0, acc)
+                return xa_obj_x64_collect_unwind(tail(insts), pos, tc_r15_p, fn, start, sym("done"), pro, xa_obj_x64_unw_final(fn, mode, ops, pro, nk), 0, acc)
         else:
             npos = al_wrap((pos + xa_inst_size_opts(ins, pos, tc_r15_p)))
             rel = al_wrap((npos - start))
             if (al_eq(mode, sym("done")) or ((not al_eq(mode, sym("pre"))) and (rel > 255))):
-                return xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, fn, start, sym("done"), pro, xa_obj_x64_unw_final(mode, ops, pro, nk), 0, acc)
+                _cut = xa_obj_x64_unw_chk_cutoff(fn, mode, insts)
+                return xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, fn, start, sym("done"), pro, xa_obj_x64_unw_final(fn, mode, ops, pro, nk), 0, acc)
             elif al_eq(mode, sym("pre")):
                 if (al_num_eq(op, 18) and al_num_eq(nth(1, ins), 5)):
                     return xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, fn, pos, sym("fpwait"), al_wrap((npos - pos)), [[sym("push-nonvol"), al_wrap((npos - pos)), 5]], 0, acc)
@@ -6681,7 +6760,7 @@ def xa_obj_x64_collect_unwind(insts, pos, tc_r15_p, fn, start, mode, pro, ops, n
                 elif al_num_eq(op, 20):
                     return xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, fn, start, sym("fppush"), rel, cons([sym("alloc"), rel, 8], ops), al_wrap((nk + 1)), acc)
                 else:
-                    return xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, fn, start, sym("done"), pro, xa_obj_x64_unw_fp_close(ops, pro, nk), 0, acc)
+                    return xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, fn, start, sym("done"), pro, xa_obj_x64_unw_fp_close(fn, ops, pro, nk), 0, acc)
             else:
                 if al_num_eq(op, 18):
                     return xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, fn, start, sym("nofp"), rel, cons(xa_obj_x64_unw_push_op(nth(1, ins), rel), ops), nk, acc)
