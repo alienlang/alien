@@ -542,6 +542,11 @@
   (def- memo-has-p ((st LowerState) (x ten/Tensor)) -> bool
     (not (null (memo-get (lowerstate-memo st) (lowerstate-is-cuda st) (ten/tensor-id-lo x) (ten/tensor-id-hi x)))))
 
+  ;; True iff x is bound to an ml-plan-compile! placeholder ("p:N"), whose values are only known at run time.
+  (def- memo-plan-input-p ((st LowerState) (x ten/Tensor)) -> bool
+    (let ((ref (memo-get (lowerstate-memo st) (lowerstate-is-cuda st) (ten/tensor-id-lo x) (ten/tensor-id-hi x))))
+      (and (stringp ref) (s/starts-with ref "p:"))))
+
   ;; Records a 120-bit Tensor ID -> ref mapping in LowerState.
   (def- memo-put ((st LowerState) (key (pair i64 i64)) (ref str)) -> LowerState
     (make-lowerstate (lowerstate-ops st)
@@ -2286,7 +2291,41 @@
            (cuda-emit-layernorm-bwd! sess (car in-refs) (car (cdr in-refs)) (car (cdr (cdr in-refs)))
                                      m d (car attrs) has-b st)))
         ;; CR1-W3 end
+        ((cuda-recsys-verb-op-p op)
+         (let ((why (cuda-recsys-unsupported op ins attrs)))
+           (if (null why)
+             (lower-op-node tn op ins in-refs attrs st)
+             (cons 'err (cons (cat "ml-run!: CUDA " (str op) " " why) st)))))
         (t (cons 'err (cons (cat "ml-run!: unsupported op: " (str op)) st))))))
+
+  ;; RecSys ops whose daemon verbs (EMBEDDING_BAG, TBE_FWD, HSTU_ATTN_*, ...) run on the CUDA backend
+  ;; too, so the CUDA lowering emits the same verb lines as the CPU one instead of rejecting the op.
+  (def- cuda-recsys-verb-op-p ((op sym)) -> bool
+    (or (eq op 'embedding-bag) (eq op 'embedding-bag-bwd) (eq op 'rowwise-adagrad-state)
+        (eq op 'rowwise-adagrad-param) (eq op 'jagged-to-padded) (eq op 'padded-to-jagged)
+        (eq op 'argsort) (eq op 'bucketize) (eq op 'hstu-attn-fwd) (eq op 'hstu-attn-bwd)
+        (eq op 'dot-interact-fwd) (eq op 'dot-interact-bwd) (eq op 'tbe-fwd)))
+
+  ;; Returns why the CUDA kernel behind a RecSys verb cannot take these operand dtypes (f32-only kernels,
+  ;; i64 argsort along the innermost axis), or nil when the daemon verb runs on the device as is.
+  (def- cuda-recsys-unsupported ((op sym) (ins (list ten/Tensor)) (attrs any)) -> (? str)
+    (let ((dt0 (ten/tensor-dtype (car ins))))
+      (cond
+        ((or (eq op 'embedding-bag) (eq op 'embedding-bag-bwd) (eq op 'rowwise-adagrad-state)
+             (eq op 'rowwise-adagrad-param) (eq op 'jagged-to-padded) (eq op 'bucketize)
+             (eq op 'dot-interact-fwd) (eq op 'hstu-attn-fwd))
+         (if (eq dt0 'f32) nil (cat "requires f32 inputs, got " (str dt0))))
+        ((or (eq op 'dot-interact-bwd) (eq op 'hstu-attn-bwd))
+         (if (eq (ten/tensor-dtype (car (cdr ins))) 'f32) nil "requires f32 inputs"))
+        ((eq op 'padded-to-jagged)
+         (if (or (eq dt0 'f32) (eq dt0 'f64) (eq dt0 'i32) (eq dt0 'i64)) nil (cat "requires 4- or 8-byte elements, got " (str dt0))))
+        ((eq op 'argsort)
+         (let ((rr (unwrap-sh-res (sh/shape-reduce (ten/tensor-shape (car ins)) (car attrs) nil))))
+           (cond
+             ((not (eq dt0 'i64)) (cat "requires i64 keys, got " (str dt0)))
+             ((or (not (eq (car rr) 'ok)) (not (fx= (at rr 5) 1))) "supports only the innermost axis")
+             (t nil))))
+        (t nil))))
 
   ;; Allocates one uninitialized output register per stored extra output (tensor . _), memoizing each.
   (def- cuda-alloc-stored-loop ((sms (list any)) (numel i64) (st LowerState) (acc (list str))) -> (pair (list str) LowerState)
@@ -2738,7 +2777,14 @@
                 (st (if (and (not (null fz-res)) (eq (car fz-res) 'skip)) (cdr fz-res) st))
                 (fz-view (if (and fz-on (null fz-fold) (null fz-plan)) (fz/fz-view-plan tn (lowerstate-memo st)) nil))
                 ;; CPU only: packed sources of transpose views usable by GEMM/BMM.
-                (tsrc (gemm-trans-sources op inputs st)))
+                (tsrc (gemm-trans-sources op inputs st))
+                ;; Uniform-offset CUDA HSTU keeps its portable decomposition; jagged offsets fall through to the
+                ;; native HSTU_ATTN_FWD verb (lower-op-node-cuda!) instead of failing. Plan-input offsets are only
+                ;; sample values at compile time, so they always take the native verb (never baked uniform).
+                (hstu-dec (if (and (lowerstate-is-cuda st) (eq op 'hstu-attn-fwd)
+                                   (not (memo-plan-input-p st (car (cdr (cdr (cdr inputs)))))))
+                            (try-decompose-cuda-hstu-fwd tn inputs attrs)
+                            nil)))
            (cond
              ((not (null fz-fold))
               (let ((r (lower-node! sess fz-fold st)))
@@ -2760,16 +2806,13 @@
                   (let* ((ref (car (cdr ro)))
                          (st2 (memo-put (cdr (cdr ro)) key ref)))
                     (cons 'ok (cons ref st2))))))
-             ((and (lowerstate-is-cuda st) (eq op 'hstu-attn-fwd))
-              (let ((dec (try-decompose-cuda-hstu-fwd tn inputs attrs)))
-                (if (null dec)
-                  (cons 'err (cons "ml-run!: HSTU_ATTN_FWD on CUDA requires uniform sequence offsets" st))
-                  (let ((r (lower-node! sess dec st)))
-                    (if (eq (car r) 'err)
-                      r
-                      (let* ((ref (car (cdr r)))
-                             (st2 (memo-put (cdr (cdr r)) key ref)))
-                        (cons 'ok (cons ref st2))))))))
+             ((not (null hstu-dec))
+              (let ((r (lower-node! sess hstu-dec st)))
+                (if (eq (car r) 'err)
+                  r
+                  (let* ((ref (car (cdr r)))
+                         (st2 (memo-put (cdr (cdr r)) key ref)))
+                    (cons 'ok (cons ref st2))))))
              ((and (lowerstate-is-cuda st) (eq op 'sum))
               (let ((rdw (try-lower-cuda-dw-gemm! sess tn (car inputs) (car attrs) st)))
                 (cond

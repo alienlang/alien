@@ -5,6 +5,14 @@
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
 // al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
+impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
+impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
+impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
+macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
+alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
+fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_qos_affinity {
@@ -53,7 +61,7 @@ pub mod acr_qos_affinity {
             None
         } else {
             let e = qos_nul_at(env, i, n);
-            if al_truthy(string_eq_at(env, i, pfx)) {
+            if al_truthy(&(string_eq_at(env, i, pfx))) {
                 (&env[al_wrap((i + pfx.len()))..e] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
             } else {
                 qos_environ_scan(env, pfx, al_wrap((e + 1)), n)
@@ -94,7 +102,7 @@ pub mod acr_qos_affinity {
                 qos_cpu_num(s, al_wrap((i + 1)), n, v, true)
             }
         } else {
-            cons((if al_truthy(any) { acc } else { -1 }), i)
+            cons((if al_truthy(&(any)) { acc } else { -1 }), i)
         }
     }
 
@@ -109,7 +117,7 @@ pub mod acr_qos_affinity {
             None
         } else {
             let rng = ((j < n) && (al_at(s, j) == 45));
-            let b = (if al_truthy(rng) { qos_cpu_num(s, al_wrap((j + 1)), n, 0, None) } else { cons(lo, j) });
+            let b = (if al_truthy(&(rng)) { qos_cpu_num(s, al_wrap((j + 1)), n, 0, None) } else { cons(lo, j) });
             let hi = head(b);
             let k = tail(b);
             let cnt1 = al_wrap((cnt + al_wrap((al_wrap((hi - lo)) + 1))));
@@ -265,7 +273,7 @@ pub mod acr_qos_affinity {
     // local
     fn qos_status_field(text: String, key: String) -> Option<String> {
         let pfx = concat(key, ":");
-        let p0 = if al_truthy(string_eq_at(text, 0, pfx)) {
+        let p0 = if al_truthy(&(string_eq_at(text, 0, pfx))) {
             0
         } else {
             string_find(text, concat("\n", pfx), 0)
@@ -439,11 +447,11 @@ pub mod acr_qos_affinity {
     /// First executable regular taskset among the trusted system bin directories, or nil.
     // !caps: (!fs-ro !try)
     pub fn qos_pin_tool() -> Option<String> {
-        if al_truthy(qos_exec_file_p("/usr/bin/taskset")) {
+        if al_truthy(&(qos_exec_file_p("/usr/bin/taskset"))) {
             "/usr/bin/taskset"
-        } else if al_truthy(qos_exec_file_p("/bin/taskset")) {
+        } else if al_truthy(&(qos_exec_file_p("/bin/taskset"))) {
             "/bin/taskset"
-        } else if al_truthy(qos_exec_file_p("/usr/local/bin/taskset")) {
+        } else if al_truthy(&(qos_exec_file_p("/usr/local/bin/taskset"))) {
             "/usr/local/bin/taskset"
         } else {
             None
@@ -476,9 +484,9 @@ pub mod acr_qos_affinity {
             if false {
                 res::err(e)
             } else if false {
-                if (!(al_truthy(qos_all_member(cpus, allowed)))) {
+                if (!(al_truthy(&(qos_all_member(cpus, allowed))))) {
                     res::err(sym(":cpu_not_allowed"))
-                } else if al_truthy(res::err_p(qos_thread_affinity(tid))) {
+                } else if al_truthy(&(res::err_p(qos_thread_affinity(tid)))) {
                     res::err(sym(":no_such_thread"))
                 } else {
                     let tool = qos_pin_tool();
@@ -487,7 +495,7 @@ pub mod acr_qos_affinity {
                     } else {
                         let ex = sys_exec(vec![tool, "-p", "-c", qos_format_cpu_list(cpus), tid.to_string()], "");
                         if (!(nth(0, ex) == 0)) {
-                            if al_truthy(res::err_p(qos_thread_affinity(tid))) {
+                            if al_truthy(&(res::err_p(qos_thread_affinity(tid)))) {
                                 res::err(sym(":no_such_thread"))
                             } else {
                                 res::err(sym(":pin_denied"))

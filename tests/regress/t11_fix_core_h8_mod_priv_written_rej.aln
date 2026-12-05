@@ -1,0 +1,16 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T11 Core-H8 counterpart: only an *inherited* default body carries the trait module's privacy. A
+;; method a foreign impl writes itself is that impl's code and still may not reach `m`'s `def-` helpers.
+(module m
+  (export Ord cmp le)
+  (def- bump ((x i64)) -> i64 (+ x 0))
+  (trait (Ord a)
+    (cmp ((x a) (y a)) -> i64)
+    (def le ((x a) (y a)) -> bool (< (bump (cmp x y)) 1)))
+  (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y))))
+(import m)
+
+(struct S (v i64))
+(impl (m/Ord S) (def cmp ((x S) (y S)) -> i64 (m/bump (- (S-v x) (S-v y)))))
+
+(def main () -> bool (le (make-S 2) (make-S 1)))

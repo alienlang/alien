@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T11 Feature 1: the fixnum comparison primitives reject `num` as well, while the generic `<` accepts it.
+(def bad ((x num) (y i64)) -> bool (fx< x y))
+
+(def main () -> i64 0)
