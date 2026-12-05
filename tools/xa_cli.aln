@@ -1211,7 +1211,7 @@
     (print "  --format-program          Format returned Lisp forms as program")
     (print "  --bench <N>               Run benchmark loop N iterations")
     (print "  --gc-stats                Print GC statistics")
-    (print "  --gc-size <bytes>         Override semispace GC heap size in bytes")
+    (print "  --gc-size <bytes>         Override the GC nursery size (1..4294967296 bytes; clamped to 64 KiB..1 GiB)")
     (print "  --help, -h                Show this help message")
     0))
 
@@ -1251,6 +1251,18 @@
       (if (null val)
         (cons nil (cat "invalid non-negative integer for " flag ": " raw))
         (xac-parse-args-loop (cdr rest) (put opts key raw))))))
+
+;; Consume --gc-size: a positive byte count up to 4294967296, forwarded unchanged to every build and run mode, each
+;; of which clamps it to the runtime's 64 KiB..1 GiB nursery range. 0 is rejected (it used to mean the default heap for
+;; --file / --jit-aln runs but a 64 KiB nursery for --out-obj objects).
+(def xac-take-gc-size ((flag str) (rest xac-StrList) (opts xac-Opts)) -> (xac-Result any)
+  (if (null rest)
+    (cons nil (cat "missing integer value for " flag))
+    (let* ((raw (car rest))
+           (val (xac-parse-uint raw)))
+      (if (or (null val) (< val 1) (> val 4294967296))
+        (cons nil (cat "invalid " flag " (expected a byte count from 1 to 4294967296): " raw))
+        (xac-parse-args-loop (cdr rest) (put opts "gc-size" raw))))))
 
 ;; Validate and store a --runtime value ("stock" or "acr") into opts.
 (def xac-set-runtime ((val str) (rest xac-StrList) (opts xac-Opts)) -> (xac-Result any)
@@ -1715,7 +1727,7 @@
         ((equal a "--gc-stats")
          (xac-parse-args-loop rest (put opts "gc-stats" t)))
         ((equal a "--gc-size")
-         (xac-take-uint a rest opts "gc-size"))
+         (xac-take-gc-size a rest opts))
         ((equal a "--opt")
          (xac-parse-args-loop rest (put opts "opt" t)))
         ((equal a "--opt-laws")
@@ -3343,7 +3355,8 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
                             "--out-obj" obj-path)))
          (r1 (xac-push-opt-flag r0 "--lib" (xac-effective-lib-p opts)))
          (r2 (xac-push-opt-kv r1 "--lib-prefix" (get opts "lib-prefix")))
-         (r3 (cons (if (get opts "o2") "-O2" "-O1") r2))
+         (r2a (xac-push-opt-kv r2 "--gc-size" (get opts "gc-size")))
+         (r3 (cons (if (get opts "o2") "-O2" "-O1") r2a))
          (r4 (xac-push-opt-kv r3 "--file" (get opts "file"))))
     (reverse r4)))
 
@@ -7810,7 +7823,7 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
         (cons "cli" "--no-actor-fastpath requires --acr (or --runtime acr)"))
        (t nil)))
     ;; Apple targets: --acr builds a Mach-O object with the kqueue reactor through xa-acr-compile-a64-obj-cli, which
-    ;; takes one --file plus --lib/--lib-prefix/-O2; reject every flag it cannot honor instead of dropping it.
+    ;; takes one --file plus --lib/--lib-prefix/--gc-size/-O2; reject every flag it cannot honor instead of dropping it.
     ((and (xac-apple-target-p opts) (not (xac-obj-mode-p opts)))
      (cons "compile" (cat "--acr on " (get opts "target") " builds a Mach-O object: use --out-obj (or --link-*)")))
     ((and (xac-apple-target-p opts) (or (get opts "acr-coop") (get opts "acr-rt-qos")))
@@ -7822,7 +7835,8 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
               (not (null (get opts "emit-modulemap"))) (not (null (get opts "minos")))
               (not (null (get opts "sdk-version")))))
      (cons "compile" (cat "--acr on " (get opts "target")
-                          " supports only --file, --lib, --lib-prefix and -O2 (emit headers with a stock --out-obj build)")))
+                          " supports only --file, --lib, --lib-prefix, --gc-size and -O2 (emit headers with a stock"
+                          " --out-obj build)")))
     ((and (xac-apple-target-p opts) (or (get opts "strict-types") (get opts "no-typecheck")))
      (cons "compile" (cat "--acr on " (get opts "target") " does not support --strict-types or --no-typecheck")))
     ((and (not (xac-apple-target-p opts)) (not (xac-elf-exe-target-p opts)))

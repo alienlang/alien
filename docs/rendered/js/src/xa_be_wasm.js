@@ -5830,7 +5830,10 @@ function xaBeWasmGenInitProgram(topFn, mc0) {
   return cons(["xa_init_program", null, null, xaBeWasmGenLocals(), a5], mc3);
 }
 
-/** Generate the one-time runtime initializer (TC, shadow stack, heap via rt_init_main_tc, program init). */
+/**
+ * Generate the one-time runtime initializer (TC, shadow stack, heap via rt_init_main_tc with the --gc-size nursery
+ * recorded in mc, program init).
+ */
 function xaBeWasmGenRtInit(mc) {
   const tc = xaBeWasmTcBase();
   const a = (() => {
@@ -5875,7 +5878,7 @@ function xaBeWasmGenRtInit(mc) {
     const __th_39 = xaObjWasmGlobalSet(xaBeWasmGFp(), __th_38);
     const __th_40 = xaObjWasmI64Const(0n, __th_39);
     const __th_41 = xaObjWasmI64Const(0n, __th_40);
-    const __th_42 = xaObjWasmI64Const(4194304n, __th_41);
+    const __th_42 = xaObjWasmI64Const(xaBeWasmMg(mc, "nursery"), __th_41);
     const __th_43 = xaObjWasmCall(xaBeWasmFidx("rt_init_main_tc", mc), __th_42);
     const __th_44 = xaObjWasmCall(xaBeWasmFidx("xa_init_program", mc), __th_43);
     const __th_45 = xaObjWasmI32Const(2n, __th_44);
@@ -6655,7 +6658,7 @@ function xaBeWasmRtData(bcloRefs) {
 }
 
 /** Compile a verified AIR-L module (plus the shaken portable runtime) to a binary .wasm module byte list. */
-function xaBeWasmCompileMod(cmod, lmod, topFn, fnLblMap, dataMap, libP, libPfx, exps, exts, tgtDesc) {
+function xaBeWasmCompileMod(cmod, lmod, topFn, fnLblMap, dataMap, libP, libPfx, exps, exts, tgtDesc, nurseryBytes) {
   const check = xaAirVerifyModOpts(lmod, true);
   const _ = (
     al_truthy(head(check))
@@ -6748,7 +6751,8 @@ function xaBeWasmCompileMod(cmod, lmod, topFn, fnLblMap, dataMap, libP, libPfx, 
     const __th_10 = xaBeWasmMput("types", mapPut(mapPut(new Map(), formatSexp(cons([126n, 127n, 127n], [126n])), 0n), formatSexp(cons(null, null)), 1n), __th_9);
     const __th_11 = xaBeWasmMput("ntypes", 2n, __th_10);
     const __th_12 = xaBeWasmMput("typelist", [[null, null], [[126n, 127n, 127n], [126n]]], __th_11);
-    return xaBeWasmMput("flm-any", fnLblMap, __th_12);
+    const __th_13 = xaBeWasmMput("flm-any", fnLblMap, __th_12);
+    return xaBeWasmMput("nursery", (numberp(nurseryBytes) ? nurseryBytes : 4194304n), __th_13);
   })();
   const mc0b = (
     al_truthy(wasi)

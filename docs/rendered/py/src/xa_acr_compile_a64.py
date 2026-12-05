@@ -1011,9 +1011,10 @@ def xa_acr_a64_obj_compile_user(funcs, fn_lbl_map, data_map, cmod, preempt_p, ra
 
 # Compile user Alien forms with the AArch64 ACR runtime into a relocatable .o (Mach-O on Apple with the kqueue
 # reactor, pthread trampoline and zero svc; ELF64 on Linux). Mirrors xa-acr-compile-user-forms-a64 (optional
-# routine shaking, post-RA CFG checks, acr_max_frame patch) and xa-obj-finish-a64 (object layout, .bss split).
+# routine shaking, post-RA CFG checks, acr_max_frame patch) and xa-obj-finish-a64 (object layout, .bss split);
+# nursery-bytes (--gc-size, xa-obj-main-nursery-bytes-td) sizes the main TC nursery of a non-library entry point.
 # !caps: (!jit !io !try)
-def xa_acr_compile_a64_obj_td(forms, td, o2_p, preempt_p, lib_p, lib_pfx):
+def xa_acr_compile_a64_obj_td(forms, td, o2_p, preempt_p, lib_p, lib_pfx, nursery_bytes):
     td1 = (xa_tgt_lookup(td) if stringp(td) else td)
     _tchk = (raise_err(("acr-compile-a64-obj: unknown target: " + str(td))) if (td1 is None) else True)
     _achk = (
@@ -1128,7 +1129,7 @@ def xa_acr_compile_a64_obj_td(forms, td, o2_p, preempt_p, lib_p, lib_pfx):
             exp_ir = xa_obj_a64_emit_tramps_opts(exps, pfx, td1, fn_lbl_map, lib_p1, None)
             cb_ir = xa_be_a64_emit_callback_tramps(cbs, lib_p1, td1, fn_lbl_map)
             sa_p = xa_obj_sa_anchor_p(lib_p1, exps, cbs)
-            main_ir0 = (None if al_truthy(lib_p1) else (xa_be_a64_emit_darwin_main(xa_obj_pick_entry_lbl(fn_lbl_map), td1) if al_truthy(apple_p) else xa_be_a64_emit_linux_c_main(xa_obj_pick_entry_lbl(fn_lbl_map), 4194304)))
+            main_ir0 = (None if al_truthy(lib_p1) else (xa_be_a64_emit_darwin_main_sized(xa_obj_pick_entry_lbl(fn_lbl_map), td1, nursery_bytes) if al_truthy(apple_p) else xa_be_a64_emit_linux_c_main(xa_obj_pick_entry_lbl(fn_lbl_map), nursery_bytes)))
             entry_ir = (xa_be_a64_emit_lib_lifecycle_wrappers(pfx) if al_truthy(lib_p1) else (xa_obj_a64_sa_anchor_main(main_ir0) if al_truthy(sa_p) else main_ir0))
             code_all = xa_obj_flatten_irs_rev(
                 [
@@ -1184,7 +1185,8 @@ def xa_acr_compile_a64_obj_td(forms, td, o2_p, preempt_p, lib_p, lib_pfx):
             else:
                 return xa_obj_elf_emit(bundle)
 
-# CLI entrypoint compiling an AArch64 ACR source file to a relocatable .o (e.g. Apple Mach-O with kqueue reactor).
+# CLI entrypoint compiling an AArch64 ACR source file to a relocatable .o (e.g. Apple Mach-O with kqueue reactor);
+# --gc-size sets the entry point's main nursery (16 KiB aligned on Apple).
 # !caps: (!io !fs !try !jit)
 def xa_acr_compile_a64_obj_cli():
     av = xa_obj_cli_after_dd(sys_argv())
@@ -1207,7 +1209,8 @@ def xa_acr_compile_a64_obj_cli():
         else raise_err("xa-acr-compile-a64-obj-cli: missing --file <path.aln>")
     )
     forms = xa_obj_read_forms_loop([file_path], None)
-    bytes = xa_acr_compile_a64_obj_td(forms, tgt, o2, True, lib_p, lib_pfx)
+    nursery_bytes = xa_obj_main_nursery_bytes_td(opts.get("gc-size"), xa_tgt_lookup(tgt))
+    bytes = xa_acr_compile_a64_obj_td(forms, tgt, o2, True, lib_p, lib_pfx, nursery_bytes)
     xa_obj_write_file(out_obj, bytes)
     return out_obj
 

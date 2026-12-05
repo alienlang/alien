@@ -6283,7 +6283,8 @@ def xa_be_wasm_gen_init_program(top_fn, mc0):
     a5 = xa_be_wasm_epi(fx, a4)
     return cons(["xa_init_program", None, None, xa_be_wasm_gen_locals(), a5], mc3)
 
-# Generate the one-time runtime initializer (TC, shadow stack, heap via rt_init_main_tc, program init).
+# Generate the one-time runtime initializer (TC, shadow stack, heap via rt_init_main_tc with the --gc-size nursery
+# recorded in mc, program init).
 def xa_be_wasm_gen_rt_init(mc):
     tc = xa_be_wasm_tc_base()
     a = (
@@ -6392,7 +6393,7 @@ def xa_be_wasm_gen_rt_init(mc):
                                                                                                                                                                                                                                                                                                                                                                     )(xa_obj_wasm_i32_const(2, __th_44))
                                                                                                                                                                                                                                                                                                                                                             )(xa_obj_wasm_call(xa_be_wasm_fidx("xa_init_program", mc), __th_43))
                                                                                                                                                                                                                                                                                                                                                     )(xa_obj_wasm_call(xa_be_wasm_fidx("rt_init_main_tc", mc), __th_42))
-                                                                                                                                                                                                                                                                                                                                            )(xa_obj_wasm_i64_const(4194304, __th_41))
+                                                                                                                                                                                                                                                                                                                                            )(xa_obj_wasm_i64_const(xa_be_wasm_mg(mc, "nursery"), __th_41))
                                                                                                                                                                                                                                                                                                                                     )(xa_obj_wasm_i64_const(0, __th_40))
                                                                                                                                                                                                                                                                                                                             )(xa_obj_wasm_i64_const(0, __th_39))
                                                                                                                                                                                                                                                                                                                     )(xa_obj_wasm_global_set(xa_be_wasm_g_fp(), __th_38))
@@ -7239,7 +7240,7 @@ def xa_be_wasm_rt_data(bclo_refs):
     return xa_append_fast(xa_air_m4b_rt_data_opts(bclo_refs, None), xa_air_m4b_rt_data_pal())
 
 # Compile a verified AIR-L module (plus the shaken portable runtime) to a binary .wasm module byte list.
-def xa_be_wasm_compile_mod(cmod, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx, exps, exts, tgt_desc):
+def xa_be_wasm_compile_mod(cmod, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx, exps, exts, tgt_desc, nursery_bytes):
     check = xa_air_verify_mod_opts(lmod, True)
     _ = (True if al_truthy(head(check)) else raise_err(xa_air_drv_join_errs(nth(1, check), "")))
     td = tgt_desc
@@ -7339,7 +7340,10 @@ def xa_be_wasm_compile_mod(cmod, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_
                                                                                         lambda __th_11:
                                                                                             (
                                                                                                 lambda __th_12:
-                                                                                                    xa_be_wasm_mput("flm-any", fn_lbl_map, __th_12)
+                                                                                                    (
+                                                                                                        lambda __th_13:
+                                                                                                            xa_be_wasm_mput("nursery", (nursery_bytes if numberp(nursery_bytes) else 4194304), __th_13)
+                                                                                                    )(xa_be_wasm_mput("flm-any", fn_lbl_map, __th_12))
                                                                                             )(xa_be_wasm_mput("typelist", [[None, None], [[126, 127, 127], [126]]], __th_11))
                                                                                     )(xa_be_wasm_mput("ntypes", 2, __th_10))
                                                                             )(xa_be_wasm_mput("types", map_put(map_put({}, format_sexp(cons([126, 127, 127], [126])), 0), format_sexp(cons(None, None)), 1), __th_9))

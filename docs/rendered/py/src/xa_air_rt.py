@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 326 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 327 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2945,10 +2945,11 @@ def xa_air_rt_step_expr(form, kstk, st):
             else:
                 return xa_air_rt_apply_k_val(cons(tail(fr), "f64"), kstk, st)
         elif al_equal(hd, "arch-id"):
-            tg = xa_air_rt_st_target(st)
-            ch = xa_air_rt_target_chain(tg)
-            aid = (1 if al_equal(tg, "aarch64") else (1 if (al_truthy(xa_air_rt_in_list_p("android", ch)) and
-                al_truthy(xa_air_rt_in_list_p("aarch64", ch))) else 0))
+            aid = (
+                1
+                if al_truthy(xa_air_rt_in_list_p("aarch64", xa_air_rt_target_chain(xa_air_rt_st_target(st))))
+                else 0
+            )
             return xa_air_rt_apply_k_val(cons([sym("imm-i"), aid], "i64"), kstk, st)
         elif al_equal(hd, "alloca"):
             sz = nth(1, form)
@@ -14889,6 +14890,13 @@ def xa_air_rt_fn_ret_op(fn):
     blocks = xa_air_fn_blocks(fn)
     return xa_air_rt_blks_ret_op(blocks, 0, xa_air_v_nblks(blocks))
 
+# Selftest probe: lowers a one-routine module returning (arch-id) for the named target descriptor and reports
+# whether it folded to the constant want (1 for AArch64 targets, 0 for x86-64).
+def xa_air_rt_selftest_arch_td_p(tname, want):
+    m = xa_air_rt_lower_mod_groups("m4b_arch_td", xa_tgt_lookup(tname), None, [[[sym("routine"), "f_arch_td", None, sym("->"), [sym("i64")], [sym("ret"), [sym("arch-id")]]]]])
+    f = xa_air_rt_find_fn(xa_air_mod_funcs(m), "f_arch_td")
+    return (al_bool((not (f is None))) and al_equal(xa_air_rt_fn_ret_op(f), [sym("imm-i"), want]))
+
 # Self-test suite verifying M4a core and M4b Alien-S v2 lowering, print/parse roundtrip, noguard GC invariants, and regressions.
 def xa_air_rt_selftest():
     m_x64 = xa_air_rt_core_mod("x86-64")
@@ -15261,10 +15269,20 @@ def xa_air_rt_selftest():
         ])
         else cons("indexed runtime merge changed declaration order or override semantics", e11)
     )
-    if (e12 is None):
+    e13 = (
+        e12
+        if (al_truthy(xa_air_rt_selftest_arch_td_p("aarch64-apple-darwin", 1)) and
+            al_truthy(xa_air_rt_selftest_arch_td_p("aarch64-apple-ios", 1)) and
+            al_truthy(xa_air_rt_selftest_arch_td_p("aarch64-linux-android", 1)) and
+            al_truthy(xa_air_rt_selftest_arch_td_p("aarch64-linux", 1)) and
+            al_truthy(xa_air_rt_selftest_arch_td_p("x86-64-linux-android", 0)) and
+            al_truthy(xa_air_rt_selftest_arch_td_p("x86-64-linux", 0)))
+        else cons("(arch-id) ignored the ISA of a target descriptor", e12)
+    )
+    if (e13 is None):
         return [True, "xa-air-rt-selftest", xa_list_len(xa_air_mod_funcs(m_x64))]
     else:
-        return [None, "xa-air-rt-selftest", reverse(e12)]
+        return [None, "xa-air-rt-selftest", reverse(e13)]
 
 # Index each named routine once: keep its first position and last definition, and retain unnamed forms in place.
 def xa_air_rt_index_routine_groups(groups, forms, by_name, order):

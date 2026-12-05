@@ -1187,6 +1187,11 @@ xa_air_rt_w2p_lock_codec_routines() ->
                 impl,
                 [static, [ret]],
                 [linux, [xadd, i64, ['i64->ptr', ['sym-addr', "rt_lib_thr_live"]], 0, -1], [ret]],
+                [
+                    apple,
+                    ['if', ['<', tid, 0], [xadd, i64, ['i64->ptr', ['sym-addr', "rt_lib_thr_live"]], 0, -1]],
+                    [ret]
+                ],
                 [portable, [ret]]
             ]
         ],
@@ -1286,6 +1291,7 @@ xa_air_rt_w2p_lock_codec_routines() ->
                                                     [ssz, i64, [load, i64, ['i64->ptr', cur], 8]],
                                                     [tc, i64, [load, i64, ['i64->ptr', cur], 16]]
                                                 ],
+                                                ['call-void', "rt_pal_thread_join", tid],
                                                 ['if', ['and', ['!=', sb, 0], ['>', ssz, 0]], ['sys-void', munmap, sb, ssz]],
                                                 ['if', ['!=', tc, 0], ['sys-void', munmap, tc, 131072]]
                                             ],
@@ -1366,10 +1372,15 @@ xa_air_rt_w2p_lock_codec_routines() ->
             ['if', ['u>', cap_hint, 67108864], [progn, ['call-void', "rt_prim_oob"], [ret, 0]]],
             [
                 'let',
-                [[need, i64, ['and', ['+', ['+', cap_hint, 24], 4095], -4096]]],
+                [
+                    [need, i64, ['and', ['+', ['+', cap_hint, 24], 4095], -4096]],
+                    [nsz, i64, ['if', ['==', ['arch-id'], 1], 16384, 4096]],
+                    [nsh, i64, ['if', ['==', ['arch-id'], 1], 14, 12]],
+                    [ncap, i64, ['if', ['==', ['arch-id'], 1], 64, 256]]
+                ],
                 [
                     'if',
-                    ['<=', need, 4096],
+                    ['<=', need, nsz],
                     [
                         'let*',
                         [
@@ -1391,7 +1402,7 @@ xa_air_rt_w2p_lock_codec_routines() ->
                                     [store, i64, cnt_a, 0, ['-', [load, i64, cnt_a, 0], 1]],
                                     ['store-rel', i64, lkp, 0, 0],
                                     [store, i64, ['i64->ptr', n], 0, 0],
-                                    [store, i64, ['i64->ptr', n], 8, 4096],
+                                    [store, i64, ['i64->ptr', n], 8, nsz],
                                     [store, i64, ['i64->ptr', n], 16, 0],
                                     [ret, n]
                                 ]
@@ -1400,7 +1411,7 @@ xa_air_rt_w2p_lock_codec_routines() ->
                         ['store-rel', i64, lkp, 0, 0],
                         [
                             'let',
-                            [[bm, i64, [sys, mmap, 0, 65536, 3, 34, -1, 0]]],
+                            [[bm, i64, [sys, mmap, 0, 65536, 3, 34, -1, 0]], [nper, i64, [shr, 65536, nsh]]],
                             [
                                 'if',
                                 ['and', ['>', bm, 0], ['u<=', bm, -4096]],
@@ -1411,8 +1422,8 @@ xa_air_rt_w2p_lock_codec_routines() ->
                                         [[k, i64, 1]],
                                         [
                                             while,
-                                            ['<', k, 15],
-                                            [store, i64, ['i64->ptr', ['+', bm, [shl, k, 12]]], 0, ['+', bm, [shl, ['+', k, 1], 12]]],
+                                            ['<', k, ['-', nper, 1]],
+                                            [store, i64, ['i64->ptr', ['+', bm, [shl, k, nsh]]], 0, ['+', bm, [shl, ['+', k, 1], nsh]]],
                                             ['set!', k, ['+', k, 1]]
                                         ]
                                     ],
@@ -1422,25 +1433,25 @@ xa_air_rt_w2p_lock_codec_routines() ->
                                         [[cnt, i64, [load, i64, cnt_a, 0]]],
                                         [
                                             'if',
-                                            ['<', ['+', cnt, 15], 256],
+                                            ['<', ['+', cnt, ['-', nper, 1]], ncap],
                                             [
                                                 progn,
-                                                [store, i64, ['i64->ptr', ['+', bm, 61440]], 0, [load, i64, hd_a, 0]],
-                                                [store, i64, hd_a, 0, ['+', bm, 4096]],
-                                                [store, i64, cnt_a, 0, ['+', cnt, 15]],
+                                                [store, i64, ['i64->ptr', ['+', bm, ['-', 65536, nsz]]], 0, [load, i64, hd_a, 0]],
+                                                [store, i64, hd_a, 0, ['+', bm, nsz]],
+                                                [store, i64, cnt_a, 0, ['+', cnt, ['-', nper, 1]]],
                                                 ['store-rel', i64, lkp, 0, 0]
                                             ],
-                                            [progn, ['store-rel', i64, lkp, 0, 0], ['sys-void', munmap, ['+', bm, 4096], 61440]]
+                                            [progn, ['store-rel', i64, lkp, 0, 0], ['sys-void', munmap, ['+', bm, nsz], ['-', 65536, nsz]]]
                                         ]
                                     ],
                                     [store, i64, ['i64->ptr', bm], 0, 0],
-                                    [store, i64, ['i64->ptr', bm], 8, 4096],
+                                    [store, i64, ['i64->ptr', bm], 8, nsz],
                                     [store, i64, ['i64->ptr', bm], 16, 0],
                                     [ret, bm]
                                 ]
                             ]
                         ],
-                        ['set!', need, 4096]
+                        ['set!', need, nsz]
                     ]
                 ],
                 [
@@ -1747,7 +1758,7 @@ xa_air_rt_w2p_lock_codec_routines() ->
                 ],
                 [
                     'if',
-                    ['==', ab, 4096],
+                    ['==', ab, ['if', ['==', ['arch-id'], 1], 16384, 4096]],
                     [
                         'let*',
                         [
@@ -1762,7 +1773,7 @@ xa_air_rt_w2p_lock_codec_routines() ->
                             [[cnt, i64, [load, i64, cnt_a, 0]]],
                             [
                                 'if',
-                                ['<', cnt, 256],
+                                ['<', cnt, ['if', ['==', ['arch-id'], 1], 64, 256]],
                                 [
                                     progn,
                                     [store, i64, mp, 0, [load, i64, hd_a, 0]],
@@ -5543,9 +5554,13 @@ xa_air_rt_w2p_lock_codec_routines() ->
                             ['set!', msg, [load, i64, ['i64->ptr', st], 0]],
                             [store, i64, ['i64->ptr', st], 56, 0],
                             [
-                                'if',
-                                ['and', ['<', [call, "rt_w2p_xf_blk_cls", cap], 0], ['>=', ['-', cap, need], 65536]],
-                                [progn, ['sys-void', munmap, ['+', msg, need], ['-', cap, need]], ['set!', cap, need]]
+                                'let',
+                                [[keep, i64, ['if', ['==', ['arch-id'], 1], ['and', ['+', need, 16383], -16384], need]]],
+                                [
+                                    'if',
+                                    ['and', ['<', [call, "rt_w2p_xf_blk_cls", cap], 0], ['>=', ['-', cap, keep], 65536]],
+                                    [progn, ['sys-void', munmap, ['+', msg, keep], ['-', cap, keep]], ['set!', cap, keep]]
+                                ]
                             ],
                             [store, i64, ['i64->ptr', msg], 0, 0],
                             [store, i64, ['i64->ptr', msg], 8, cap]
@@ -9109,6 +9124,10 @@ xa_air_rt_w2p_pool_routines() ->
                         [
                             android,
                             ['if', ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_pool_stop"]], 0], 0], [break]]
+                        ],
+                        [
+                            apple,
+                            ['if', ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_pool_stop"]], 0], 0], [break]]
                         ]
                     ],
                     [
@@ -9359,6 +9378,14 @@ xa_air_rt_w2p_pool_routines() ->
                                                                 ['sys-void', futex, ['sym-addr', "rt_pool_wake_seq"], 128, ws2, 0, 0, 0]
                                                             ]
                                                         ],
+                                                        [
+                                                            apple,
+                                                            [
+                                                                'if',
+                                                                ['==', ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_pool_stop"]], 0], 0],
+                                                                ['sys-void', futex, ['sym-addr', "rt_pool_wake_seq"], 128, ws2, 0, 0, 0]
+                                                            ]
+                                                        ],
                                                         [portable, ['sys-void', futex, ['sym-addr', "rt_pool_wake_seq"], 128, ws2, 0, 0, 0]]
                                                     ]
                                                 ]
@@ -9589,17 +9616,25 @@ xa_air_rt_w2p_pool_routines() ->
                                             [dp, ptr, ['i64->ptr', ['+', descs, ['*', i, 40]]]],
                                             [blk, i64, [load, i64, dp, 0]],
                                             [tc, i64, ['+', blk, 2097152]],
+                                            [hout, i64, ['ptr->i64', [alloca, 8]]],
                                             [
                                                 tid,
                                                 i64,
-                                                [
-                                                    call,
-                                                    "rt_pal_thread_spawn_tc",
-                                                    ['sym-addr', "rt_pool_worker_entry"],
-                                                    0,
-                                                    tc,
-                                                    ['ptr->i64', [alloca, 8]]
-                                                ]
+                                                [call, "rt_pal_thread_spawn_tc_lib", ['sym-addr', "rt_pool_worker_entry"], 0, tc, hout, 0]
+                                            ]
+                                        ],
+                                        [
+                                            'if',
+                                            [
+                                                'and',
+                                                ['>=', tid, 0],
+                                                ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_lib_init_state"]], 0], 0]
+                                            ],
+                                            [
+                                                'let',
+                                                [[ep, ptr, ['i64->ptr', ['+', ['sym-addr', "rt_lib_pool_thr"], [shl, i, 4]]]]],
+                                                [store, i64, ep, 0, ['or', [load, i64, ['i64->ptr', hout], 0], [shl, 1, 63]]],
+                                                [store, i64, ep, 8, tc]
                                             ]
                                         ],
                                         [
@@ -12218,7 +12253,8 @@ xa_air_rt_w2p_actor_routines() ->
                     linux,
                     ['call-void', "rt_ffi_cleanup_unwind", 0],
                     ['call-void', "rt_lib_thr_key_clear", ['tc-load', base]]
-                ]
+                ],
+                [apple, ['call-void', "rt_ffi_cleanup_unwind", 0]]
             ],
             [
                 'let',
@@ -12267,7 +12303,12 @@ xa_air_rt_w2p_actor_routines() ->
                     [progn, ['call-void', "rt_err_expects", [data, "rt_d_w2p_spawn_list"], cur], [ret, [nil]]]
                 ]
             ],
-            [impl, [static, [progn]], [linux, ['call-void', "rt_lib_stop_check"]]],
+            [
+                impl,
+                [static, [progn]],
+                [linux, ['call-void', "rt_lib_stop_check"]],
+                [apple, ['call-void', "rt_lib_stop_check"]]
+            ],
             ['call-void', "rt_w2p_reap_dead_threads"],
             ['call-void', "rt_w2p_enter_multicore"],
             [call, "rt_b_string_to_symbol", [data, "rt_d_w2p_sym_ok"]],
@@ -12385,11 +12426,12 @@ xa_air_rt_w2p_actor_routines() ->
                                                 i64,
                                                 [
                                                     call,
-                                                    "rt_pal_thread_spawn_tc",
+                                                    "rt_pal_thread_spawn_tc_lib",
                                                     ['sym-addr', "rt_w2p_actor_child_entry"],
                                                     act,
                                                     tc,
-                                                    ['ptr->i64', [alloca, 8]]
+                                                    ['ptr->i64', [alloca, 8]],
+                                                    1
                                                 ]
                                             ]
                                         ],
@@ -12912,6 +12954,14 @@ xa_air_rt_w2p_actor_routines() ->
                                                     [static, [progn]],
                                                     [
                                                         linux,
+                                                        [
+                                                            'if',
+                                                            ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_lib_stopping"]], 0], 0],
+                                                            [progn, [xadd, i64, ap, 32, -1], ['call-void', "rt_lib_stop_check"], [ret, [nil], 0]]
+                                                        ]
+                                                    ],
+                                                    [
+                                                        apple,
                                                         [
                                                             'if',
                                                             ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_lib_stopping"]], 0], 0],
@@ -13716,7 +13766,13 @@ xa_air_rt_w2p_tcp_routines() ->
             [attrs, noguard],
             [
                 'let',
-                [[off, i64, 0], [pfd, ptr, [alloca, 8]], [ts, ptr, [alloca, 16]]],
+                [
+                    [off, i64, 0],
+                    [pfd, ptr, [alloca, 8]],
+                    [ts, ptr, [alloca, 16]],
+                    [apfd, i64, ['ptr->i64', [alloca, 8]]],
+                    [ats, i64, ['ptr->i64', [alloca, 16]]]
+                ],
                 [
                     while,
                     ['<', off, n],
@@ -13734,6 +13790,20 @@ xa_air_rt_w2p_tcp_routines() ->
                             [
                                 'let',
                                 [[prc, i64, [sys, ppoll, ['ptr->i64', pfd], 1, ['ptr->i64', ts], 0, 8]]],
+                                ['if', ['or', ['==', prc, 0], ['==', prc, -4]], [continue]]
+                            ]
+                        ],
+                        [
+                            apple,
+                            ['if', ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_lib_stopping"]], 0], 0], [ret, 0]],
+                            [store, i32, ['i64->ptr', apfd], 0, [trunc, i32, fd]],
+                            [store, i16, ['i64->ptr', apfd], 4, [trunc, i16, 1]],
+                            [store, i16, ['i64->ptr', apfd], 6, [trunc, i16, 0]],
+                            [store, i64, ['i64->ptr', ats], 0, 0],
+                            [store, i64, ['i64->ptr', ats], 8, 100000000],
+                            [
+                                'let',
+                                [[prc, i64, [sys, ppoll, apfd, 1, ats, 0, 8]]],
                                 ['if', ['or', ['==', prc, 0], ['==', prc, -4]], [continue]]
                             ]
                         ]
@@ -14451,7 +14521,11 @@ xa_air_rt_w2p_tcp_routines() ->
                             ]
                         ],
                         [store, i32, pfd, 0, [trunc, i32, fd]],
-                        [store, i16, pfd, 4, [trunc, i16, 8192]],
+                        [
+                            impl,
+                            [apple, [store, i16, pfd, 4, [trunc, i16, 0]]],
+                            [portable, [store, i16, pfd, 4, [trunc, i16, 8192]]]
+                        ],
                         [store, i16, pfd, 6, [trunc, i16, 0]],
                         [store, i64, ts, 0, 0],
                         [store, i64, ts, 8, ['*', bms, 1000000]],
@@ -14666,18 +14740,44 @@ xa_air_rt_w2p_tcp_routines() ->
             [attrs, noguard],
             [
                 'let',
-                [[one_i, i64, ['ptr->i64', [alloca, 4]]], [ts_i, i64, ['ptr->i64', [alloca, 16]]]],
+                [
+                    [one_i, i64, ['ptr->i64', [alloca, 4]]],
+                    [ts_i, i64, ['ptr->i64', [alloca, 16]]],
+                    [pfd, i64, ['ptr->i64', [alloca, 8]]],
+                    [pts, i64, ['ptr->i64', [alloca, 16]]]
+                ],
                 [store, i32, ['i64->ptr', one_i], 0, [trunc, i32, 1]],
                 [store, i64, ['i64->ptr', ts_i], 0, 0],
                 [store, i64, ['i64->ptr', ts_i], 8, 50000000],
+                [impl, [apple, ['call-void', "rt_pal_fcntl_nonblock", lfd, 1]], [portable, [progn]]],
                 [
                     while,
                     ['==', 1, 1],
                     ['call-void', "rt_w2p_reap_dead_threads"],
                     [
+                        impl,
+                        [
+                            apple,
+                            ['if', ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_lib_stopping"]], 0], 0], [break]],
+                            [store, i32, ['i64->ptr', pfd], 0, [trunc, i32, lfd]],
+                            [store, i16, ['i64->ptr', pfd], 4, [trunc, i16, 1]],
+                            [store, i16, ['i64->ptr', pfd], 6, [trunc, i16, 0]],
+                            [store, i64, ['i64->ptr', pts], 0, 0],
+                            [store, i64, ['i64->ptr', pts], 8, 100000000],
+                            [
+                                'let',
+                                [[prc, i64, [sys, ppoll, pfd, 1, pts, 0, 8]]],
+                                ['if', ['or', ['==', prc, 0], ['==', prc, -4]], [continue]]
+                            ],
+                            ['if', ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_lib_stopping"]], 0], 0], [break]]
+                        ],
+                        [portable, [progn]]
+                    ],
+                    [
                         'let',
                         [[cfd, i64, [sys, accept4, lfd, 0, 0, 524288]]],
                         ['if', ['==', cfd, -4], [continue]],
+                        [impl, [apple, ['if', ['==', cfd, -11], [continue]]], [portable, [progn]]],
                         [
                             'if',
                             ['<', cfd, 0],
@@ -14708,11 +14808,12 @@ xa_air_rt_w2p_tcp_routines() ->
                                                 i64,
                                                 [
                                                     call,
-                                                    "rt_pal_thread_spawn_tc",
+                                                    "rt_pal_thread_spawn_tc_lib",
                                                     ['sym-addr', "rt_w2p_tcp_conn_loop"],
                                                     cfd,
                                                     tc,
-                                                    ['ptr->i64', [alloca, 8]]
+                                                    ['ptr->i64', [alloca, 8]],
+                                                    1
                                                 ]
                                             ]
                                         ],
@@ -14911,11 +15012,12 @@ xa_air_rt_w2p_tcp_routines() ->
                                                         i64,
                                                         [
                                                             call,
-                                                            "rt_pal_thread_spawn_tc",
+                                                            "rt_pal_thread_spawn_tc_lib",
                                                             ['sym-addr', "rt_w2p_tcp_accept_loop"],
                                                             fd,
                                                             tc,
-                                                            ['ptr->i64', [alloca, 8]]
+                                                            ['ptr->i64', [alloca, 8]],
+                                                            1
                                                         ]
                                                     ]
                                                 ],
@@ -15326,11 +15428,45 @@ xa_air_rt_w2p_pool_grow_routines() ->
                                             ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_pool_nworkers"]], 0, ['+', nw, 1]],
                                             [
                                                 'let',
+                                                [[tid, i64, 0]],
                                                 [
+                                                    impl,
                                                     [
-                                                        tid,
-                                                        i64,
-                                                        [call, "rt_pal_spawn_thread", ['sym-addr', "rt_pool_worker_entry"], 0, blk, 2097152, tc, 0]
+                                                        apple,
+                                                        [
+                                                            'let*',
+                                                            [
+                                                                [hout, i64, ['ptr->i64', [alloca, 8]]],
+                                                                [
+                                                                    rc,
+                                                                    i64,
+                                                                    [call, "rt_pal_thread_spawn_tc_lib", ['sym-addr', "rt_pool_worker_entry"], 0, tc, hout, 0]
+                                                                ]
+                                                            ],
+                                                            [
+                                                                'set!',
+                                                                tid,
+                                                                [
+                                                                    'if',
+                                                                    ['<', rc, 0],
+                                                                    rc,
+                                                                    [
+                                                                        'if',
+                                                                        ['==', ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_lib_init_state"]], 0], 0],
+                                                                        0,
+                                                                        ['or', [load, i64, ['i64->ptr', hout], 0], [shl, 1, 63]]
+                                                                    ]
+                                                                ]
+                                                            ]
+                                                        ]
+                                                    ],
+                                                    [
+                                                        portable,
+                                                        [
+                                                            'set!',
+                                                            tid,
+                                                            [call, "rt_pal_spawn_thread", ['sym-addr', "rt_pool_worker_entry"], 0, blk, 2097152, tc, 0]
+                                                        ]
                                                     ]
                                                 ],
                                                 [
@@ -15356,6 +15492,19 @@ xa_air_rt_w2p_pool_grow_routines() ->
                                                             [[ep, ptr, ['i64->ptr', ['+', ['sym-addr', "rt_lib_pool_thr"], [shl, nw, 4]]]]],
                                                             [store, i64, ep, 0, tid],
                                                             [store, i64, ep, 8, tc]
+                                                        ]
+                                                    ],
+                                                    [
+                                                        apple,
+                                                        [
+                                                            'if',
+                                                            ['!=', tid, 0],
+                                                            [
+                                                                'let',
+                                                                [[ep, ptr, ['i64->ptr', ['+', ['sym-addr', "rt_lib_pool_thr"], [shl, nw, 4]]]]],
+                                                                [store, i64, ep, 0, tid],
+                                                                [store, i64, ep, 8, tc]
+                                                            ]
                                                         ]
                                                     ]
                                                 ]

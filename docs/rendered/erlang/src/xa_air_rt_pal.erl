@@ -24,7 +24,10 @@ xa_pal_open_flag_bit(Name) ->
                                         true -> 128;
                                         false -> case (Name =:= "directory") of
                                             true -> 256;
-                                            false -> -1
+                                            false -> case (Name =:= "excl") of
+                                                true -> 512;
+                                                false -> -1
+                                            end
                                         end
                                     end
                                 end
@@ -193,7 +196,8 @@ xa_air_rt_pal_core_routines() ->
                         ['if', ['!=', ['and', pal_flags, 32], 0], ['set!', out, ['or', out, 4]]],
                         ['if', ['!=', ['and', pal_flags, 64], 0], ['set!', out, ['or', out, 16777216]]],
                         ['if', ['!=', ['and', pal_flags, 128], 0], ['set!', out, ['or', out, 256]]],
-                        ['if', ['!=', ['and', pal_flags, 256], 0], ['set!', out, ['or', out, 1048576]]]
+                        ['if', ['!=', ['and', pal_flags, 256], 0], ['set!', out, ['or', out, 1048576]]],
+                        ['if', ['!=', ['and', pal_flags, 512], 0], ['set!', out, ['or', out, 2048]]]
                     ],
                     [
                         aarch64,
@@ -203,7 +207,8 @@ xa_air_rt_pal_core_routines() ->
                         ['if', ['!=', ['and', pal_flags, 32], 0], ['set!', out, ['or', out, 2048]]],
                         ['if', ['!=', ['and', pal_flags, 64], 0], ['set!', out, ['or', out, 524288]]],
                         ['if', ['!=', ['and', pal_flags, 128], 0], ['set!', out, ['or', out, 32768]]],
-                        ['if', ['!=', ['and', pal_flags, 256], 0], ['set!', out, ['or', out, 16384]]]
+                        ['if', ['!=', ['and', pal_flags, 256], 0], ['set!', out, ['or', out, 16384]]],
+                        ['if', ['!=', ['and', pal_flags, 512], 0], ['set!', out, ['or', out, 128]]]
                     ],
                     [
                         portable,
@@ -213,7 +218,8 @@ xa_air_rt_pal_core_routines() ->
                         ['if', ['!=', ['and', pal_flags, 32], 0], ['set!', out, ['or', out, 2048]]],
                         ['if', ['!=', ['and', pal_flags, 64], 0], ['set!', out, ['or', out, 524288]]],
                         ['if', ['!=', ['and', pal_flags, 128], 0], ['set!', out, ['or', out, 131072]]],
-                        ['if', ['!=', ['and', pal_flags, 256], 0], ['set!', out, ['or', out, 65536]]]
+                        ['if', ['!=', ['and', pal_flags, 256], 0], ['set!', out, ['or', out, 65536]]],
+                        ['if', ['!=', ['and', pal_flags, 512], 0], ['set!', out, ['or', out, 128]]]
                     ]
                 ],
                 [ret, out]
@@ -697,13 +703,19 @@ xa_air_rt_pal_fs_routines() ->
                         ],
                         ['if', ['<', rc, 0], [tailcall, "rt_pal_neg_errno"]],
                         [
-                            'let',
-                            [[sbp, ptr, ['i64->ptr', sb_i]], [out, ptr, ['i64->ptr', out_i]]],
+                            'let*',
+                            [
+                                [sbp, ptr, ['i64->ptr', sb_i]],
+                                [out, ptr, ['i64->ptr', out_i]],
+                                [sdev, i64, [zext, i64, [load, i32, sbp, 0]]]
+                            ],
                             [store, i32, out, 0, [zext, i32, [load, i16, sbp, 4]]],
                             [store, i32, out, 4, [trunc, i32, 0]],
                             [store, i64, out, 8, [load, i64, sbp, 96]],
                             [store, i64, out, 16, [load, i64, sbp, 48]],
                             [store, i64, out, 24, [load, i64, sbp, 56]],
+                            [store, i64, out, 32, [load, i64, sbp, 8]],
+                            [store, i64, out, 40, ['or', [shl, ['and', [shr, sdev, 24], 255], 32], ['and', sdev, 16777215]]],
                             [ret, 0]
                         ]
                     ]
@@ -722,6 +734,8 @@ xa_air_rt_pal_fs_routines() ->
                             [store, i64, out, 8, [load, i64, tmp, 8]],
                             [store, i64, out, 16, [load, i64, tmp, 16]],
                             [store, i64, out, 24, 0],
+                            [store, i64, out, 32, [load, i64, tmp, 24]],
+                            [store, i64, out, 40, [load, i64, tmp, 32]],
                             [ret, 0]
                         ]
                     ]
@@ -747,13 +761,19 @@ xa_air_rt_pal_fs_routines() ->
                         ],
                         ['if', ['<', rc, 0], [tailcall, "rt_pal_neg_errno"]],
                         [
-                            'let',
-                            [[sbp, ptr, ['i64->ptr', sb_i]], [out, ptr, ['i64->ptr', out_i]]],
+                            'let*',
+                            [
+                                [sbp, ptr, ['i64->ptr', sb_i]],
+                                [out, ptr, ['i64->ptr', out_i]],
+                                [sdev, i64, [zext, i64, [load, i32, sbp, 0]]]
+                            ],
                             [store, i32, out, 0, [zext, i32, [load, i16, sbp, 4]]],
                             [store, i32, out, 4, [trunc, i32, 0]],
                             [store, i64, out, 8, [load, i64, sbp, 96]],
                             [store, i64, out, 16, [load, i64, sbp, 48]],
                             [store, i64, out, 24, [load, i64, sbp, 56]],
+                            [store, i64, out, 32, [load, i64, sbp, 8]],
+                            [store, i64, out, 40, ['or', [shl, ['and', [shr, sdev, 24], 255], 32], ['and', sdev, 16777215]]],
                             [ret, 0]
                         ]
                     ]
@@ -772,6 +792,8 @@ xa_air_rt_pal_fs_routines() ->
                             [store, i64, out, 8, [load, i64, tmp, 8]],
                             [store, i64, out, 16, [load, i64, tmp, 16]],
                             [store, i64, out, 24, 0],
+                            [store, i64, out, 32, [load, i64, tmp, 24]],
+                            [store, i64, out, 40, [load, i64, tmp, 32]],
                             [ret, 0]
                         ]
                     ]
@@ -1107,7 +1129,7 @@ xa_air_rt_pal_fs_routines() ->
                         [store, i32, ['i64->ptr', sz_i], 0, [trunc, i32, buflen]],
                         [
                             'let',
-                            [[rc, i64, ['call-ext-raw', "_NSGetExecutablePath", 0, buf, sz_i]]],
+                            [[rc, i64, [sext, i64, [trunc, i32, ['call-ext-raw', "_NSGetExecutablePath", 0, buf, sz_i]]]]],
                             ['if', ['!=', rc, 0], [ret, -34]],
                             [
                                 'let',
@@ -1262,7 +1284,17 @@ xa_air_rt_pal_fs_routines() ->
                     darwin,
                     [
                         'let',
-                        [[rc, i64, ['call-ext-raw', "posix_spawn", 0, pid_out, path, file_actions, attrp, argv, envp]]],
+                        [
+                            [
+                                rc,
+                                i64,
+                                [
+                                    sext,
+                                    i64,
+                                    [trunc, i32, ['call-ext-raw', "posix_spawn", 0, pid_out, path, file_actions, attrp, argv, envp]]
+                                ]
+                            ]
+                        ],
                         ['if', ['!=', rc, 0], [ret, ['-', 0, [call, "rt_pal_map_os_errno", rc]]]],
                         [ret, 0]
                     ]
@@ -1290,7 +1322,7 @@ xa_air_rt_pal_fs_routines() ->
                             [fa_i, i64, ['ptr->i64', [alloca, 8]]],
                             [sigset_i, i64, ['ptr->i64', [alloca, 8]]],
                             [pid_i, i64, ['ptr->i64', [alloca, 8]]],
-                            [rc1, i64, ['call-ext-raw', "posix_spawnattr_init", 0, attr_i]]
+                            [rc1, i64, [sext, i64, [trunc, i32, ['call-ext-raw', "posix_spawnattr_init", 0, attr_i]]]]
                         ],
                         ['if', ['!=', rc1, 0], [ret, ['-', 0, [call, "rt_pal_map_os_errno", rc1]]]],
                         ['call-ext-raw-void', "posix_spawnattr_setflags", 0, attr_i, 16388],
@@ -1298,7 +1330,7 @@ xa_air_rt_pal_fs_routines() ->
                         ['call-ext-raw-void', "posix_spawnattr_setsigdefault", 0, attr_i, sigset_i],
                         [
                             'let',
-                            [[rc2, i64, ['call-ext-raw', "posix_spawn_file_actions_init", 0, fa_i]]],
+                            [[rc2, i64, [sext, i64, [trunc, i32, ['call-ext-raw', "posix_spawn_file_actions_init", 0, fa_i]]]]],
                             [
                                 'if',
                                 ['!=', rc2, 0],
@@ -1334,15 +1366,23 @@ xa_air_rt_pal_fs_routines() ->
                                         rc3,
                                         i64,
                                         [
-                                            'call-ext-raw',
-                                            "posix_spawn",
-                                            0,
-                                            pid_i,
-                                            path,
-                                            fa_i,
-                                            attr_i,
-                                            argv,
-                                            ['if', ['!=', envp, 0], envp, [load, i64, ['i64->ptr', ['call-ext-raw', "_NSGetEnviron", 0]], 0]]
+                                            sext,
+                                            i64,
+                                            [
+                                                trunc,
+                                                i32,
+                                                [
+                                                    'call-ext-raw',
+                                                    "posix_spawn",
+                                                    0,
+                                                    pid_i,
+                                                    path,
+                                                    fa_i,
+                                                    attr_i,
+                                                    argv,
+                                                    ['if', ['!=', envp, 0], envp, [load, i64, ['i64->ptr', ['call-ext-raw', "_NSGetEnviron", 0]], 0]]
+                                                ]
+                                            ]
                                         ]
                                     ]
                                 ],
@@ -1455,7 +1495,7 @@ xa_air_rt_pal_sync_net_routines() ->
                     apple,
                     [
                         'let',
-                        [[rc, i64, ['call-ext-raw', "pthread_create", 0, out_tid, 0, fn_ptr, arg]]],
+                        [[rc, i64, [sext, i64, [trunc, i32, ['call-ext-raw', "pthread_create", 0, out_tid, 0, fn_ptr, arg]]]]],
                         ['if', ['!=', rc, 0], [ret, ['-', 0, [call, "rt_pal_map_os_errno", rc]]]],
                         [ret, 0]
                     ]
@@ -1498,7 +1538,7 @@ xa_air_rt_pal_sync_net_routines() ->
                         [store, i64, ['i64->ptr', hout_i], 0, 0],
                         [
                             'let',
-                            [[arc, i64, ['call-ext-raw', "pthread_attr_init", 0, attr_i]]],
+                            [[arc, i64, [sext, i64, [trunc, i32, ['call-ext-raw', "pthread_attr_init", 0, attr_i]]]]],
                             ['if', ['!=', arc, 0], [ret, ['-', 0, [call, "rt_pal_map_os_errno", arc]]]]
                         ],
                         [
@@ -1507,7 +1547,15 @@ xa_air_rt_pal_sync_net_routines() ->
                                 [
                                     src,
                                     i64,
-                                    ['call-ext-raw', "pthread_attr_setstack", 0, attr_i, ['+', sbase, 4096], ['-', ssz, 4160]]
+                                    [
+                                        sext,
+                                        i64,
+                                        [
+                                            trunc,
+                                            i32,
+                                            ['call-ext-raw', "pthread_attr_setstack", 0, attr_i, ['+', sbase, 4096], ['-', ssz, 4160]]
+                                        ]
+                                    ]
                                 ]
                             ],
                             [
@@ -1527,7 +1575,15 @@ xa_air_rt_pal_sync_net_routines() ->
                                 [
                                     crc,
                                     i64,
-                                    ['call-ext-raw', "pthread_create", 0, hout_i, attr_i, ['sym-addr', "rt_thr_pthread_start"], desc]
+                                    [
+                                        sext,
+                                        i64,
+                                        [
+                                            trunc,
+                                            i32,
+                                            ['call-ext-raw', "pthread_create", 0, hout_i, attr_i, ['sym-addr', "rt_thr_pthread_start"], desc]
+                                        ]
+                                    ]
                                 ]
                             ],
                             ['call-ext-raw-void', "pthread_attr_destroy", 0, attr_i],
@@ -1559,6 +1615,15 @@ xa_air_rt_pal_sync_net_routines() ->
                 impl,
                 [static, [ret, [sys, gettid]]],
                 [linux, [ret, ['call-ext-raw', "pthread_self", 0]]],
+                [
+                    apple,
+                    [
+                        'if',
+                        ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_lib_init_state"]], 0], 0],
+                        [ret, ['or', ['call-ext-raw', "pthread_self", 0], [shl, 1, 63]]]
+                    ],
+                    [ret, 0]
+                ],
                 [portable, [ret, [sys, gettid]]]
             ]
         ],
@@ -1572,7 +1637,15 @@ xa_air_rt_pal_sync_net_routines() ->
             [
                 impl,
                 [static, [ret, 0]],
-                [linux, ['if', ['==', ['call-ext-raw', "pthread_tryjoin_np", 0, h, 0], 0], [ret, 1]], [ret, 0]],
+                [
+                    linux,
+                    [
+                        'if',
+                        ['==', [sext, i64, [trunc, i32, ['call-ext-raw', "pthread_tryjoin_np", 0, h, 0]]], 0],
+                        [ret, 1]
+                    ],
+                    [ret, 0]
+                ],
                 [portable, [ret, 0]]
             ]
         ],
@@ -1588,6 +1661,11 @@ xa_air_rt_pal_sync_net_routines() ->
                 [static, [ret]],
                 [linux, ['if', ['!=', h, 0], ['call-ext-raw-void', "pthread_join", 0, h, 0]], [ret]],
                 [android, ['if', ['!=', h, 0], ['call-ext-raw-void', "pthread_join", 0, h, 0]], [ret]],
+                [
+                    apple,
+                    ['if', ['<', h, 0], ['call-ext-raw-void', "pthread_join", 0, ['and', h, 9223372036854775807], 0]],
+                    [ret]
+                ],
                 [portable, [ret]]
             ]
         ],
@@ -1621,6 +1699,7 @@ xa_air_rt_pal_sync_net_routines() ->
                             [[slim, i64, [call, "rt_pal_stack_limit_raw"]]],
                             [store, i64, ['i64->ptr', ['+', tc, 504]], 0, slim]
                         ],
+                        [store, i64, ['i64->ptr', ['+', tc, 70072]], 0, 1],
                         [
                             'if',
                             ['==', ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_lib_init_state"]], 0], 1],
@@ -1655,6 +1734,7 @@ xa_air_rt_pal_sync_net_routines() ->
                             [[slim, i64, [call, "rt_pal_stack_limit_raw"]]],
                             [store, i64, ['i64->ptr', ['+', tc, 504]], 0, slim]
                         ],
+                        [store, i64, ['i64->ptr', ['+', tc, 70072]], 0, 1],
                         [
                             'if',
                             ['==', ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_lib_init_state"]], 0], 1],
@@ -1725,8 +1805,8 @@ xa_air_rt_pal_sync_net_routines() ->
         ],
         [
             routine,
-            "rt_pal_thread_spawn_tc",
-            [[entry_fn, i64], [arg, i64], [tc, i64], [out_tid, i64]],
+            "rt_pal_thread_spawn_tc_opts",
+            [[entry_fn, i64], [arg, i64], [tc, i64], [out_tid, i64], [joinable, i64], [counted, i64]],
             '->',
             [i64],
             [attrs, noguard],
@@ -1759,17 +1839,23 @@ xa_air_rt_pal_sync_net_routines() ->
                             'let*',
                             [
                                 [attr_i, i64, ['ptr->i64', [alloca, 64]]],
-                                [rc1, i64, ['call-ext-raw', "pthread_attr_init", 0, attr_i]]
+                                [rc1, i64, [sext, i64, [trunc, i32, ['call-ext-raw', "pthread_attr_init", 0, attr_i]]]]
                             ],
                             [
                                 'if',
                                 ['!=', rc1, 0],
                                 [progn, ['call-ext-raw-void', "free", 0, pkt], [ret, ['-', 0, [call, "rt_pal_map_os_errno", rc1]]]]
                             ],
-                            ['call-ext-raw-void', "pthread_attr_setdetachstate", 0, attr_i, 2],
+                            ['if', ['==', joinable, 0], ['call-ext-raw-void', "pthread_attr_setdetachstate", 0, attr_i, 2]],
                             [
                                 'let',
-                                [[rc2, i64, ['call-ext-raw', "pthread_attr_setstacksize", 0, attr_i, 8388608]]],
+                                [
+                                    [
+                                        rc2,
+                                        i64,
+                                        [sext, i64, [trunc, i32, ['call-ext-raw', "pthread_attr_setstacksize", 0, attr_i, 8388608]]]
+                                    ]
+                                ],
                                 [
                                     'if',
                                     ['!=', rc2, 0],
@@ -1780,6 +1866,7 @@ xa_air_rt_pal_sync_net_routines() ->
                                         [ret, ['-', 0, [call, "rt_pal_map_os_errno", rc2]]]
                                     ]
                                 ],
+                                ['if', ['!=', counted, 0], [xadd, i64, ['i64->ptr', ['sym-addr', "rt_lib_thr_live"]], 0, 1]],
                                 [
                                     'let',
                                     [
@@ -1787,13 +1874,21 @@ xa_air_rt_pal_sync_net_routines() ->
                                             rc3,
                                             i64,
                                             [
-                                                'call-ext-raw',
-                                                "pthread_create",
-                                                0,
-                                                out_tid,
-                                                attr_i,
-                                                ['sym-addr', "rt_pal_pthread_trampoline"],
-                                                pkt
+                                                sext,
+                                                i64,
+                                                [
+                                                    trunc,
+                                                    i32,
+                                                    [
+                                                        'call-ext-raw',
+                                                        "pthread_create",
+                                                        0,
+                                                        out_tid,
+                                                        attr_i,
+                                                        ['sym-addr', "rt_pal_pthread_trampoline"],
+                                                        pkt
+                                                    ]
+                                                ]
                                             ]
                                         ]
                                     ],
@@ -1801,7 +1896,12 @@ xa_air_rt_pal_sync_net_routines() ->
                                     [
                                         'if',
                                         ['!=', rc3, 0],
-                                        [progn, ['call-ext-raw-void', "free", 0, pkt], [ret, ['-', 0, [call, "rt_pal_map_os_errno", rc3]]]]
+                                        [
+                                            progn,
+                                            ['if', ['!=', counted, 0], [xadd, i64, ['i64->ptr', ['sym-addr', "rt_lib_thr_live"]], 0, -1]],
+                                            ['call-ext-raw-void', "free", 0, pkt],
+                                            [ret, ['-', 0, [call, "rt_pal_map_os_errno", rc3]]]
+                                        ]
                                     ],
                                     [ret, 0]
                                 ]
@@ -1836,7 +1936,7 @@ xa_air_rt_pal_sync_net_routines() ->
                             'let*',
                             [
                                 [attr_i, i64, ['ptr->i64', [alloca, 64]]],
-                                [rc1, i64, ['call-ext-raw', "pthread_attr_init", 0, attr_i]]
+                                [rc1, i64, [sext, i64, [trunc, i32, ['call-ext-raw', "pthread_attr_init", 0, attr_i]]]]
                             ],
                             [
                                 'if',
@@ -1850,7 +1950,13 @@ xa_air_rt_pal_sync_net_routines() ->
                             ],
                             [
                                 'let',
-                                [[rc2, i64, ['call-ext-raw', "pthread_attr_setstacksize", 0, attr_i, 8388608]]],
+                                [
+                                    [
+                                        rc2,
+                                        i64,
+                                        [sext, i64, [trunc, i32, ['call-ext-raw', "pthread_attr_setstacksize", 0, attr_i, 8388608]]]
+                                    ]
+                                ],
                                 [
                                     'if',
                                     ['!=', rc2, 0],
@@ -1868,13 +1974,21 @@ xa_air_rt_pal_sync_net_routines() ->
                                             rc3,
                                             i64,
                                             [
-                                                'call-ext-raw',
-                                                "pthread_create",
-                                                0,
-                                                out_tid,
-                                                attr_i,
-                                                ['sym-addr', "rt_pal_pthread_trampoline"],
-                                                pkt
+                                                sext,
+                                                i64,
+                                                [
+                                                    trunc,
+                                                    i32,
+                                                    [
+                                                        'call-ext-raw',
+                                                        "pthread_create",
+                                                        0,
+                                                        out_tid,
+                                                        attr_i,
+                                                        ['sym-addr', "rt_pal_pthread_trampoline"],
+                                                        pkt
+                                                    ]
+                                                ]
                                             ]
                                         ]
                                     ],
@@ -1895,6 +2009,36 @@ xa_air_rt_pal_sync_net_routines() ->
         ],
         [
             routine,
+            "rt_pal_thread_spawn_tc",
+            [[entry_fn, i64], [arg, i64], [tc, i64], [out_tid, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [tailcall, "rt_pal_thread_spawn_tc_opts", entry_fn, arg, tc, out_tid, 0, 0]
+        ],
+        [
+            routine,
+            "rt_pal_thread_spawn_tc_lib",
+            [[entry_fn, i64], [arg, i64], [tc, i64], [out_tid, i64], [counted, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                impl,
+                [
+                    apple,
+                    [
+                        'if',
+                        ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_lib_init_state"]], 0], 0],
+                        [tailcall, "rt_pal_thread_spawn_tc_opts", entry_fn, arg, tc, out_tid, 1, counted]
+                    ],
+                    [tailcall, "rt_pal_thread_spawn_tc_opts", entry_fn, arg, tc, out_tid, 0, 0]
+                ],
+                [portable, [ret, -38]]
+            ]
+        ],
+        [
+            routine,
             "rt_pal_tid",
             nil,
             '->',
@@ -1908,7 +2052,7 @@ xa_air_rt_pal_sync_net_routines() ->
                         'let*',
                         [
                             [tid_i, i64, ['ptr->i64', [alloca, 8]]],
-                            ['_rc', i64, ['call-ext-raw', "pthread_threadid_np", 0, 0, tid_i]]
+                            ['_rc', i64, [sext, i64, [trunc, i32, ['call-ext-raw', "pthread_threadid_np", 0, 0, tid_i]]]]
                         ],
                         [ret, [load, i64, ['i64->ptr', tid_i], 0]]
                     ]
@@ -1989,14 +2133,20 @@ xa_air_rt_pal_sync_net_routines() ->
                             [addr_i, i64, ['ptr->i64', [alloca, 8]]],
                             [sz_i, i64, ['ptr->i64', [alloca, 8]]],
                             [self, i64, ['call-ext-raw', "pthread_self", 0]],
-                            [rc1, i64, ['call-ext-raw', "pthread_getattr_np", 0, self, attr_i]]
+                            [rc1, i64, [sext, i64, [trunc, i32, ['call-ext-raw', "pthread_getattr_np", 0, self, attr_i]]]]
                         ],
                         [
                             'if',
                             ['==', rc1, 0],
                             [
                                 'let',
-                                [[rc2, i64, ['call-ext-raw', "pthread_attr_getstack", 0, attr_i, addr_i, sz_i]]],
+                                [
+                                    [
+                                        rc2,
+                                        i64,
+                                        [sext, i64, [trunc, i32, ['call-ext-raw', "pthread_attr_getstack", 0, attr_i, addr_i, sz_i]]]
+                                    ]
+                                ],
                                 ['call-ext-raw-void', "pthread_attr_destroy", 0, attr_i],
                                 [
                                     'if',
@@ -2042,7 +2192,10 @@ xa_air_rt_pal_sync_net_routines() ->
                             ['<', i, 64],
                             [
                                 'let*',
-                                [[b, i64, ['+', base, [shl, i, 7]]], [rc1, i64, ['call-ext-raw', "pthread_mutex_init", 0, b, 0]]],
+                                [
+                                    [b, i64, ['+', base, [shl, i, 7]]],
+                                    [rc1, i64, [sext, i64, [trunc, i32, ['call-ext-raw', "pthread_mutex_init", 0, b, 0]]]]
+                                ],
                                 [
                                     'if',
                                     ['!=', rc1, 0],
@@ -2069,7 +2222,7 @@ xa_air_rt_pal_sync_net_routines() ->
                                 ],
                                 [
                                     'let',
-                                    [[rc2, i64, ['call-ext-raw', "pthread_cond_init", 0, ['+', b, 64], 0]]],
+                                    [[rc2, i64, [sext, i64, [trunc, i32, ['call-ext-raw', "pthread_cond_init", 0, ['+', b, 64], 0]]]]],
                                     [
                                         'if',
                                         ['!=', rc2, 0],
@@ -2160,7 +2313,7 @@ xa_air_rt_pal_sync_net_routines() ->
                         [
                             [idx, i64, ['and', [shr, addr, 3], 63]],
                             [b, i64, ['+', ['sym-addr', "rt_pal_futex_table"], [shl, idx, 7]]],
-                            [rc_lk, i64, ['call-ext-raw', "pthread_mutex_lock", 0, b]]
+                            [rc_lk, i64, [sext, i64, [trunc, i32, ['call-ext-raw', "pthread_mutex_lock", 0, b]]]]
                         ],
                         ['if', ['!=', rc_lk, 0], [ret, ['-', 0, [call, "rt_pal_map_os_errno", rc_lk]]]],
                         [
@@ -2182,13 +2335,21 @@ xa_air_rt_pal_sync_net_routines() ->
                             [
                                 'if',
                                 ['==', timeout_ns, -1],
-                                ['set!', rc_w, ['call-ext-raw', "pthread_cond_wait", 0, ['+', b, 64], b]],
+                                ['set!', rc_w, [sext, i64, [trunc, i32, ['call-ext-raw', "pthread_cond_wait", 0, ['+', b, 64], b]]]],
                                 [
                                     'let*',
                                     [[ts_i, i64, ['ptr->i64', [alloca, 16]]], [ts, ptr, ['i64->ptr', ts_i]]],
                                     [store, i64, ts, 0, [sdiv, timeout_ns, 1000000000]],
                                     [store, i64, ts, 8, [srem, timeout_ns, 1000000000]],
-                                    ['set!', rc_w, ['call-ext-raw', "pthread_cond_timedwait_relative_np", 0, ['+', b, 64], b, ts_i]]
+                                    [
+                                        'set!',
+                                        rc_w,
+                                        [
+                                            sext,
+                                            i64,
+                                            [trunc, i32, ['call-ext-raw', "pthread_cond_timedwait_relative_np", 0, ['+', b, 64], b, ts_i]]
+                                        ]
+                                    ]
                                 ]
                             ],
                             ['call-ext-raw-void', "pthread_mutex_unlock", 0, b],
@@ -2231,12 +2392,12 @@ xa_air_rt_pal_sync_net_routines() ->
                         [
                             [idx, i64, ['and', [shr, addr, 3], 63]],
                             [b, i64, ['+', ['sym-addr', "rt_pal_futex_table"], [shl, idx, 7]]],
-                            [rc_lk, i64, ['call-ext-raw', "pthread_mutex_lock", 0, b]]
+                            [rc_lk, i64, [sext, i64, [trunc, i32, ['call-ext-raw', "pthread_mutex_lock", 0, b]]]]
                         ],
                         ['if', ['!=', rc_lk, 0], [ret, ['-', 0, [call, "rt_pal_map_os_errno", rc_lk]]]],
                         [
                             'let',
-                            [[rc_w, i64, ['call-ext-raw', "pthread_cond_broadcast", 0, ['+', b, 64]]]],
+                            [[rc_w, i64, [sext, i64, [trunc, i32, ['call-ext-raw', "pthread_cond_broadcast", 0, ['+', b, 64]]]]]],
                             ['call-ext-raw-void', "pthread_mutex_unlock", 0, b],
                             ['if', ['==', rc_w, 0], [ret, 0]],
                             [ret, ['-', 0, [call, "rt_pal_map_os_errno", rc_w]]]
@@ -2327,6 +2488,27 @@ xa_air_rt_pal_sync_net_routines() ->
                 [ret, 106]
             ],
             [ret, slen]
+        ],
+        [
+            routine,
+            "rt_pal_sockaddr_from_darwin",
+            [[addr, i64], [addrlen_ptr, i64]],
+            '->',
+            nil,
+            [attrs, noguard, 'no-tc'],
+            ['if', ['==', addr, 0], [ret]],
+            [
+                'if',
+                ['and', ['!=', addrlen_ptr, 0], ['<', [zext, i64, [load, i32, ['i64->ptr', addrlen_ptr], 0]], 2]],
+                [ret]
+            ],
+            [
+                'let',
+                [[fam, i64, [zext, i64, [load, i8, ['i64->ptr', addr], 1]]]],
+                ['if', ['==', fam, 30], ['set!', fam, 10]],
+                [store, i16, ['i64->ptr', addr], 0, [trunc, i16, fam]]
+            ],
+            [ret]
         ],
         [
             routine,
@@ -2433,8 +2615,9 @@ xa_air_rt_pal_sync_net_routines() ->
                         'let',
                         [[cfd, i64, [sext, i64, [trunc, i32, ['call-ext-raw', "accept", 0, fd, addr, addrlen_ptr]]]]],
                         ['if', ['<', cfd, 0], [tailcall, "rt_pal_neg_errno"]],
+                        ['call-void', "rt_pal_sockaddr_from_darwin", addr, addrlen_ptr],
                         ['call-void', "rt_pal_fcntl_cloexec", cfd],
-                        ['if', ['!=', ['and', flags, 2048], 0], ['call-void', "rt_pal_fcntl_nonblock", cfd, 1]],
+                        ['call-void', "rt_pal_fcntl_nonblock", cfd, ['if', ['!=', ['and', flags, 2048], 0], 1, 0]],
                         [ret, cfd]
                     ]
                 ],
@@ -2552,16 +2735,7 @@ xa_air_rt_pal_sync_net_routines() ->
                             [rc, i64, ['call-ext-raw', "recvfrom", 0, fd, buf, n, dfl, addr, addrlen_ptr]]
                         ],
                         ['if', ['<', rc, 0], [tailcall, "rt_pal_neg_errno"]],
-                        [
-                            'if',
-                            ['!=', addr, 0],
-                            [
-                                'let',
-                                [[fam, i64, [zext, i64, [load, i8, ['i64->ptr', addr], 1]]]],
-                                ['if', ['==', fam, 30], ['set!', fam, 10]],
-                                [store, i16, ['i64->ptr', addr], 0, [trunc, i16, fam]]
-                            ]
-                        ],
+                        ['call-void', "rt_pal_sockaddr_from_darwin", addr, addrlen_ptr],
                         [ret, rc]
                     ]
                 ],
@@ -2681,6 +2855,7 @@ xa_air_rt_pal_sync_net_routines() ->
                         'let',
                         [[rc, i64, [sext, i64, [trunc, i32, ['call-ext-raw', "getsockname", 0, fd, addr, addrlen_ptr]]]]],
                         ['if', ['<', rc, 0], [tailcall, "rt_pal_neg_errno"]],
+                        ['call-void', "rt_pal_sockaddr_from_darwin", addr, addrlen_ptr],
                         [ret, 0]
                     ]
                 ],
@@ -2688,8 +2863,8 @@ xa_air_rt_pal_sync_net_routines() ->
                     portable,
                     [
                         'let',
-                        [[rc, i64, ['call-ext-raw', "getsockname", 0, fd, addr, addrlen_ptr]]],
-                        ['if', ['<', rc, 0], [ret, -22]],
+                        [[rc, i64, [sext, i64, [trunc, i32, ['call-ext-raw', "getsockname", 0, fd, addr, addrlen_ptr]]]]],
+                        ['if', ['<', rc, 0], [tailcall, "rt_pal_neg_errno"]],
                         [ret, 0]
                     ]
                 ]
@@ -2798,13 +2973,23 @@ xa_air_rt_pal_compat_routines() ->
                         'let',
                         [[pfl, i64, ['and', lfl, 3]]],
                         ['if', ['!=', ['and', lfl, 64], 0], ['set!', pfl, ['or', pfl, 4]]],
+                        ['if', ['!=', ['and', lfl, 128], 0], ['set!', pfl, ['or', pfl, 512]]],
                         ['if', ['!=', ['and', lfl, 512], 0], ['set!', pfl, ['or', pfl, 8]]],
                         ['if', ['!=', ['and', lfl, 1024], 0], ['set!', pfl, ['or', pfl, 16]]],
                         ['if', ['!=', ['and', lfl, 2048], 0], ['set!', pfl, ['or', pfl, 32]]],
                         ['if', ['!=', ['and', lfl, 524288], 0], ['set!', pfl, ['or', pfl, 64]]],
                         ['if', ['!=', ['and', lfl, 32768], 0], ['set!', pfl, ['or', pfl, 128]]],
                         ['if', ['!=', ['and', lfl, 16384], 0], ['set!', pfl, ['or', pfl, 256]]],
-                        [tailcall, "rt_pal_open", path, pfl, mode]
+                        [
+                            'let*',
+                            [
+                                [dfd, i64, ['if', ['==', dirfd, -100], -2, dirfd]],
+                                [os_fl, i64, [call, "rt_pal_map_open_flags", pfl]],
+                                [fd, i64, [sext, i64, [trunc, i32, ['call-ext-raw', "openat", 3, dfd, path, os_fl, mode]]]]
+                            ],
+                            ['if', ['<', fd, 0], [tailcall, "rt_pal_neg_errno"]],
+                            [ret, fd]
+                        ]
                     ]
                 ],
                 [portable, [ret, [sys, openat, dirfd, path, lfl, mode]]]
@@ -2876,22 +3061,47 @@ xa_air_rt_pal_compat_routines() ->
                 [[cmd, i64, ['and', op, 127]]],
                 [
                     'if',
-                    ['==', cmd, 0],
+                    ['or', ['==', cmd, 0], ['==', cmd, 9]],
                     [
                         'if',
                         ['==', ts_i, 0],
                         [tailcall, "rt_pal_futex_wait", addr, val, -1],
                         [
                             'let*',
+                            [[tp, ptr, ['i64->ptr', ts_i]], [sec, i64, [load, i64, tp, 0]], [nsec, i64, [load, i64, tp, 8]]],
+                            ['if', ['or', ['<', sec, 0], ['<', nsec, 0], ['>=', nsec, 1000000000]], [ret, -22]],
                             [
-                                [tp, ptr, ['i64->ptr', ts_i]],
-                                [ns, i64, ['+', ['*', [load, i64, tp, 0], 1000000000], [load, i64, tp, 8]]]
-                            ],
-                            [tailcall, "rt_pal_futex_wait", addr, val, ns]
+                                'let',
+                                [[ns, i64, ['+', ['*', sec, 1000000000], nsec]]],
+                                [
+                                    'if',
+                                    ['==', cmd, 9],
+                                    [
+                                        'let*',
+                                        [
+                                            [now_ts, i64, ['ptr->i64', [alloca, 16]]],
+                                            [crc, i64, [call, "rt_pal_sys_clock_gettime", ['if', ['!=', ['and', op, 256], 0], 0, 1], now_ts]]
+                                        ],
+                                        ['if', ['<', crc, 0], [ret, crc]],
+                                        [
+                                            'let',
+                                            [
+                                                [
+                                                    now,
+                                                    i64,
+                                                    ['+', ['*', [load, i64, ['i64->ptr', now_ts], 0], 1000000000], [load, i64, ['i64->ptr', now_ts], 8]]
+                                                ]
+                                            ],
+                                            ['set!', ns, ['if', ['>', ns, now], ['-', ns, now], 0]]
+                                        ]
+                                    ]
+                                ],
+                                [tailcall, "rt_pal_futex_wait", addr, val, ns]
+                            ]
                         ]
                     ]
                 ],
-                ['if', ['==', cmd, 1], [tailcall, "rt_pal_futex_wake", addr, val]],
+                ['if', ['or', ['==', cmd, 1], ['==', cmd, 10]], [tailcall, "rt_pal_futex_wake", addr, val]],
                 [ret, -38]
             ]
         ],
@@ -3010,7 +3220,50 @@ xa_air_rt_pal_compat_routines() ->
             '->',
             [i64],
             [attrs, noguard],
-            [tailcall, "rt_pal_pipe", fds]
+            [
+                impl,
+                [
+                    apple,
+                    [
+                        'let',
+                        [[rc, i64, [sext, i64, [trunc, i32, ['call-ext-raw', "pipe", 0, fds]]]]],
+                        ['if', ['<', rc, 0], [tailcall, "rt_pal_neg_errno"]],
+                        [
+                            'let',
+                            [
+                                [rfd, i64, [sext, i64, [load, i32, ['i64->ptr', fds], 0]]],
+                                [wfd, i64, [sext, i64, [load, i32, ['i64->ptr', fds], 4]]],
+                                [err, i64, 0]
+                            ],
+                            [
+                                'if',
+                                ['!=', ['and', flags, 524288], 0],
+                                [
+                                    progn,
+                                    ['set!', err, [call, "rt_pal_fcntl_cloexec", rfd]],
+                                    ['if', ['==', err, 0], ['set!', err, [call, "rt_pal_fcntl_cloexec", wfd]]]
+                                ]
+                            ],
+                            [
+                                'if',
+                                ['and', ['==', err, 0], ['!=', ['and', flags, 2048], 0]],
+                                [
+                                    progn,
+                                    ['set!', err, [call, "rt_pal_fcntl_nonblock", rfd, 1]],
+                                    ['if', ['==', err, 0], ['set!', err, [call, "rt_pal_fcntl_nonblock", wfd, 1]]]
+                                ]
+                            ],
+                            [
+                                'if',
+                                ['!=', err, 0],
+                                [progn, ['call-void', "rt_pal_close", rfd], ['call-void', "rt_pal_close", wfd], [ret, err]]
+                            ],
+                            [ret, 0]
+                        ]
+                    ]
+                ],
+                [portable, [ret, [sys, pipe2, fds, flags]]]
+            ]
         ],
         [
             routine,
@@ -3028,7 +3281,23 @@ xa_air_rt_pal_compat_routines() ->
             '->',
             [i64],
             [attrs, noguard],
-            [tailcall, "rt_pal_unlink", path]
+            [
+                impl,
+                [
+                    apple,
+                    [
+                        'let*',
+                        [
+                            [dfd, i64, ['if', ['==', dirfd, -100], -2, dirfd]],
+                            [dfl, i64, ['if', ['!=', ['and', flags, 512], 0], 128, 0]],
+                            [rc, i64, [sext, i64, [trunc, i32, ['call-ext-raw', "unlinkat", 0, dfd, path, dfl]]]]
+                        ],
+                        ['if', ['<', rc, 0], [tailcall, "rt_pal_neg_errno"]],
+                        [ret, 0]
+                    ]
+                ],
+                [portable, [ret, [sys, unlinkat, dirfd, path, flags]]]
+            ]
         ],
         [
             routine,
@@ -5333,14 +5602,17 @@ xa_air_rt_pal_lib_routines() ->
                     portable,
                     [
                         'let',
-                        [[cur, i64, [xchg, i64, ['i64->ptr', ['sym-addr', "rt_lib_orphan_msgs"]], 0, 0]]],
+                        [
+                            [cur, i64, [xchg, i64, ['i64->ptr', ['sym-addr', "rt_lib_orphan_msgs"]], 0, 0]],
+                            [nsz, i64, ['if', ['==', ['arch-id'], 1], 16384, 4096]]
+                        ],
                         [
                             while,
                             ['!=', cur, 0],
                             [
                                 'let',
                                 [[nxt, i64, [load, i64, ['i64->ptr', cur], 0]], [ab, i64, [load, i64, ['i64->ptr', cur], 8]]],
-                                ['if', ['>', ab, 0], ['call-void', "rt_pal_munmap_raw", cur, ab]],
+                                ['if', ['>=', ab, nsz], ['call-void', "rt_pal_munmap_raw", cur, ab]],
                                 ['set!', cur, nxt]
                             ]
                         ]
@@ -5583,6 +5855,7 @@ xa_air_rt_pal_lib_routines() ->
                 'let',
                 [[nur, i64, [call, "rt_pal_mmap_anon_raw", nursery_bytes]]],
                 ['if', ['or', ['<=', nur, 0], ['u>', nur, -4096]], ['call-void', "rt_pal_exit", 1]],
+                ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_semi_size"]], 0, nursery_bytes],
                 [
                     'let',
                     [['end', i64, ['+', nur, nursery_bytes]]],
@@ -5783,11 +6056,19 @@ xa_air_rt_pal_lib_routines() ->
                                 krc,
                                 i64,
                                 [
-                                    'call-ext-raw',
-                                    "pthread_key_create",
-                                    0,
-                                    ['sym-addr', "rt_lib_tc_key"],
-                                    ['sym-addr', "rt_lib_tc_destroy"]
+                                    sext,
+                                    i64,
+                                    [
+                                        trunc,
+                                        i32,
+                                        [
+                                            'call-ext-raw',
+                                            "pthread_key_create",
+                                            0,
+                                            ['sym-addr', "rt_lib_tc_key"],
+                                            ['sym-addr', "rt_lib_tc_destroy"]
+                                        ]
+                                    ]
                                 ]
                             ]
                         ],
@@ -5990,7 +6271,7 @@ xa_air_rt_pal_lib_routines() ->
                             ],
                             [
                                 'let',
-                                [[src, i64, ['call-ext-raw', "pthread_setspecific", 0, key, tc]]],
+                                [[src, i64, [sext, i64, [trunc, i32, ['call-ext-raw', "pthread_setspecific", 0, key, tc]]]]],
                                 [
                                     'if',
                                     ['!=', src, 0],
@@ -6055,7 +6336,7 @@ xa_air_rt_pal_lib_routines() ->
                         ],
                         [
                             'let',
-                            [[rc, i64, ['call-ext-raw', "pthread_setspecific", 0, key, 0]]],
+                            [[rc, i64, [sext, i64, [trunc, i32, ['call-ext-raw', "pthread_setspecific", 0, key, 0]]]]],
                             ['if', ['!=', rc, 0], [progn, ['call-void', "rt_lib_lock_release"], [ret, -1]]]
                         ],
                         ['call-void', "rt_lib_lock_release"],
@@ -6163,6 +6444,15 @@ xa_air_rt_pal_lib_routines() ->
                     ],
                     [ret]
                 ],
+                [
+                    apple,
+                    [
+                        'if',
+                        ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_lib_stopping"]], 0], 0],
+                        ['call-void', "rt_fatal_str", [data, "rt_d_lib_stopping_msg"]]
+                    ],
+                    [ret]
+                ],
                 [portable, [ret]]
             ]
         ],
@@ -6181,11 +6471,11 @@ xa_air_rt_pal_lib_routines() ->
                     [
                         'let',
                         [
-                            [alp, ptr, ['i64->ptr', ['sym-addr', "rt_actor_lock"]]],
+                            [alp, i64, ['sym-addr', "rt_actor_lock"]],
                             [bkts, i64, ['sym-addr', "rt_actor_buckets"]],
                             [b, i64, 0]
                         ],
-                        [while, ['!=', [xchg, i64, alp, 0, 1], 0], ['spin-hint']],
+                        [while, ['!=', [xchg, i64, ['i64->ptr', alp], 0, 1], 0], ['spin-hint']],
                         [
                             while,
                             ['<', b, 1024],
@@ -6202,7 +6492,37 @@ xa_air_rt_pal_lib_routines() ->
                             ],
                             ['set!', b, ['+', b, 1]]
                         ],
-                        ['store-rel', i64, alp, 0, 0]
+                        ['store-rel', i64, ['i64->ptr', alp], 0, 0]
+                    ],
+                    [ret]
+                ],
+                [
+                    apple,
+                    [
+                        'let',
+                        [
+                            [alp, i64, ['sym-addr', "rt_actor_lock"]],
+                            [bkts, i64, ['sym-addr', "rt_actor_buckets"]],
+                            [b, i64, 0]
+                        ],
+                        [while, ['!=', [xchg, i64, ['i64->ptr', alp], 0, 1], 0], ['spin-hint']],
+                        [
+                            while,
+                            ['<', b, 1024],
+                            [
+                                'let',
+                                [[cur, i64, ['load-acq', i64, ['i64->ptr', ['+', bkts, [shl, b, 3]]], 0]]],
+                                [
+                                    while,
+                                    ['!=', cur, 0],
+                                    [xadd, i64, ['i64->ptr', cur], 32, 2],
+                                    ['call-void', "rt_pal_futex_wake", ['+', cur, 32], 2147483647],
+                                    ['set!', cur, ['load-acq', i64, ['i64->ptr', cur], 8]]
+                                ]
+                            ],
+                            ['set!', b, ['+', b, 1]]
+                        ],
+                        ['store-rel', i64, ['i64->ptr', alp], 0, 0]
                     ],
                     [ret]
                 ],
@@ -6229,21 +6549,56 @@ xa_air_rt_pal_lib_routines() ->
                             ['<', i, 32],
                             [
                                 'let*',
-                                [[sp, ptr, ['i64->ptr', ['+', slots, [shl, i, 3]]]], [cur, i64, ['load-acq', i64, sp, 0]]],
+                                [[sp, i64, ['+', slots, [shl, i, 3]]], [cur, i64, ['load-acq', i64, ['i64->ptr', sp], 0]]],
                                 [
                                     'if',
                                     ['and', ['!=', cur, 0], ['u<', cur, e_bit]],
                                     [
                                         'let-mv',
                                         [[old, i64], [ok, b1]],
-                                        [cas, i64, sp, 0, cur, ['or', cur, e_bit]],
+                                        [cas, i64, ['i64->ptr', sp], 0, cur, ['or', cur, e_bit]],
                                         [
                                             'if',
                                             ok,
                                             [
                                                 progn,
                                                 ['sys-void', shutdown, ['-', cur, 1], 2],
-                                                ['store-rel', i64, sp, 0, ['or', cur, [shl, 1, 41]]]
+                                                ['store-rel', i64, ['i64->ptr', sp], 0, ['or', cur, [shl, 1, 41]]]
+                                            ]
+                                        ]
+                                    ]
+                                ]
+                            ],
+                            ['set!', i, ['+', i, 1]]
+                        ]
+                    ],
+                    [ret]
+                ],
+                [
+                    apple,
+                    [
+                        'let',
+                        [[slots, i64, ['sym-addr', "rt_hs_slots"]], [e_bit, i64, [shl, 1, 40]], [i, i64, 0]],
+                        [
+                            while,
+                            ['<', i, 32],
+                            [
+                                'let*',
+                                [[sp, i64, ['+', slots, [shl, i, 3]]], [cur, i64, ['load-acq', i64, ['i64->ptr', sp], 0]]],
+                                [
+                                    'if',
+                                    ['and', ['!=', cur, 0], ['u<', cur, e_bit]],
+                                    [
+                                        'let-mv',
+                                        [[old, i64], [ok, b1]],
+                                        [cas, i64, ['i64->ptr', sp], 0, cur, ['or', cur, e_bit]],
+                                        [
+                                            'if',
+                                            ok,
+                                            [
+                                                progn,
+                                                ['sys-void', shutdown, ['-', cur, 1], 2],
+                                                ['store-rel', i64, ['i64->ptr', sp], 0, ['or', cur, [shl, 1, 41]]]
                                             ]
                                         ]
                                     ]
@@ -6303,7 +6658,120 @@ xa_air_rt_pal_lib_routines() ->
                     ],
                     [ret]
                 ],
+                [
+                    apple,
+                    [
+                        'let',
+                        [
+                            [lk, ptr, ['i64->ptr', ['sym-addr', "rt_dead_thr_lock"]]],
+                            [hd, ptr, ['i64->ptr', ['sym-addr', "rt_dead_thr_head"]]]
+                        ],
+                        [while, ['!=', [xchg, i64, lk, 0, 1], 0], ['spin-hint']],
+                        [
+                            'let',
+                            [[cur, i64, [load, i64, hd, 0]]],
+                            [store, i64, hd, 0, 0],
+                            ['store-rel', i64, lk, 0, 0],
+                            [
+                                while,
+                                ['!=', cur, 0],
+                                [
+                                    'let',
+                                    [
+                                        [nxt, i64, [load, i64, ['i64->ptr', cur], 32]],
+                                        [sb, i64, [load, i64, ['i64->ptr', cur], 0]],
+                                        [ssz, i64, [load, i64, ['i64->ptr', cur], 8]],
+                                        [tc, i64, [load, i64, ['i64->ptr', cur], 16]],
+                                        [h, i64, [load, i64, ['i64->ptr', cur], 24]]
+                                    ],
+                                    ['call-void', "rt_pal_thread_join", h],
+                                    [
+                                        'if',
+                                        ['and', ['>=', h, 0], ['!=', tc, 0]],
+                                        [
+                                            while,
+                                            ['==', ['load-acq', i64, ['i64->ptr', ['+', tc, 192]], 0], 0],
+                                            ['call-void', "rt_pal_sched_yield_raw"]
+                                        ]
+                                    ],
+                                    ['if', ['!=', tc, 0], ['call-void', "rt_lib_tc_free", tc]],
+                                    ['if', ['and', ['!=', sb, 0], ['>', ssz, 0]], ['call-void', "rt_pal_munmap_raw", sb, ssz]],
+                                    ['set!', cur, nxt]
+                                ]
+                            ]
+                        ]
+                    ],
+                    [ret]
+                ],
                 [portable, [ret]]
+            ]
+        ],
+        [
+            routine,
+            "rt_lib_free_msg_slabs",
+            nil,
+            '->',
+            nil,
+            [attrs, noguard, 'no-tc'],
+            [
+                'let',
+                [
+                    [hd, i64, ['sym-addr', "rt_msg_slab_head"]],
+                    [nsz, i64, ['if', ['==', ['arch-id'], 1], 16384, 4096]],
+                    [cur, i64, 0]
+                ],
+                ['set!', cur, [load, i64, ['i64->ptr', hd], 0]],
+                [store, i64, ['i64->ptr', hd], 0, 0],
+                [store, i64, ['i64->ptr', ['sym-addr', "rt_msg_slab_cnt"]], 0, 0],
+                [
+                    while,
+                    ['!=', cur, 0],
+                    [
+                        'let',
+                        [[nxt, i64, [load, i64, ['i64->ptr', cur], 0]]],
+                        ['call-void', "rt_pal_munmap_raw", cur, nsz],
+                        ['set!', cur, nxt]
+                    ]
+                ],
+                [ret]
+            ]
+        ],
+        [
+            routine,
+            "rt_lib_free_xf_blks",
+            nil,
+            '->',
+            nil,
+            [attrs, noguard, 'no-tc'],
+            [
+                'let',
+                [[cls, i64, 0]],
+                [
+                    while,
+                    ['<', cls, 5],
+                    [
+                        'let*',
+                        [
+                            [hd, i64, ['+', ['sym-addr', "rt_xf_blk_head"], [shl, cls, 3]]],
+                            [bytes, i64, [shl, 65536, [shl, cls, 1]]],
+                            [cur, i64, [load, i64, ['i64->ptr', hd], 0]]
+                        ],
+                        [store, i64, ['i64->ptr', hd], 0, 0],
+                        [store, i64, ['i64->ptr', ['+', ['sym-addr', "rt_xf_blk_cnt"], [shl, cls, 3]]], 0, 0],
+                        [
+                            while,
+                            ['!=', cur, 0],
+                            [
+                                'let',
+                                [[nxt, i64, [load, i64, ['i64->ptr', cur], 0]]],
+                                ['call-void', "rt_pal_munmap_raw", cur, bytes],
+                                ['set!', cur, nxt]
+                            ]
+                        ]
+                    ],
+                    ['set!', cls, ['+', cls, 1]]
+                ],
+                [ret]
             ]
         ],
         [
@@ -6338,9 +6806,9 @@ xa_air_rt_pal_lib_routines() ->
                                 [
                                     'let*',
                                     [
-                                        [ep, ptr, ['i64->ptr', ['+', tab, [shl, i, 4]]]],
-                                        [h, i64, [load, i64, ep, 0]],
-                                        [tc, i64, [load, i64, ep, 8]]
+                                        [ep, i64, ['+', tab, [shl, i, 4]]],
+                                        [h, i64, [load, i64, ['i64->ptr', ep], 0]],
+                                        [tc, i64, [load, i64, ['i64->ptr', ep], 8]]
                                     ],
                                     [
                                         'if',
@@ -6352,8 +6820,8 @@ xa_air_rt_pal_lib_routines() ->
                                             ['call-void', "rt_pal_munmap_raw", ['-', tc, 2097152], 2097152]
                                         ]
                                     ],
-                                    [store, i64, ep, 0, 0],
-                                    [store, i64, ep, 8, 0]
+                                    [store, i64, ['i64->ptr', ep], 0, 0],
+                                    [store, i64, ['i64->ptr', ep], 8, 0]
                                 ],
                                 ['set!', i, ['+', i, 1]]
                             ],
@@ -6368,6 +6836,64 @@ xa_air_rt_pal_lib_routines() ->
                         ['call-void', "rt_lib_free_scratch", sc],
                         ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_pool_l0_scratch"]], 0, 0]
                     ],
+                    ['call-void', "rt_lib_free_msg_slabs"],
+                    ['call-void', "rt_lib_free_xf_blks"],
+                    [ret]
+                ],
+                [
+                    apple,
+                    [
+                        'if',
+                        ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_pool_inited"]], 0], 0],
+                        [
+                            'let',
+                            [
+                                [nw, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_pool_nworkers"]], 0]],
+                                [tab, i64, ['sym-addr', "rt_lib_pool_thr"]],
+                                [i, i64, 0]
+                            ],
+                            ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_pool_stop"]], 0, 1],
+                            [xadd, i64, ['i64->ptr', ['sym-addr', "rt_pool_wake_seq"]], 0, 1],
+                            ['call-void', "rt_pal_futex_wake", ['sym-addr', "rt_pool_wake_seq"], 2147483647],
+                            ['if', ['>', nw, 8], ['set!', nw, 8]],
+                            [
+                                while,
+                                ['<', i, nw],
+                                [
+                                    'let*',
+                                    [
+                                        [ep, i64, ['+', tab, [shl, i, 4]]],
+                                        [h, i64, [load, i64, ['i64->ptr', ep], 0]],
+                                        [tc, i64, [load, i64, ['i64->ptr', ep], 8]]
+                                    ],
+                                    [
+                                        'if',
+                                        ['!=', h, 0],
+                                        [
+                                            progn,
+                                            ['call-void', "rt_pal_thread_join", h],
+                                            ['call-void', "rt_lib_tc_free", tc],
+                                            ['call-void', "rt_pal_munmap_raw", ['-', tc, 2097152], 2097152]
+                                        ]
+                                    ],
+                                    [store, i64, ['i64->ptr', ep], 0, 0],
+                                    [store, i64, ['i64->ptr', ep], 8, 0]
+                                ],
+                                ['set!', i, ['+', i, 1]]
+                            ],
+                            ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_pool_nworkers"]], 0, 0],
+                            ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_pool_inited"]], 0, 0],
+                            ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_pool_stop"]], 0, 0]
+                        ]
+                    ],
+                    [
+                        'let',
+                        [[sc, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_pool_l0_scratch"]], 0]]],
+                        ['call-void', "rt_lib_free_scratch", sc],
+                        ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_pool_l0_scratch"]], 0, 0]
+                    ],
+                    ['call-void', "rt_lib_free_msg_slabs"],
+                    ['call-void', "rt_lib_free_xf_blks"],
                     [ret]
                 ],
                 [
@@ -6392,9 +6918,9 @@ xa_air_rt_pal_lib_routines() ->
                                 [
                                     'let*',
                                     [
-                                        [ep, ptr, ['i64->ptr', ['+', tab, [shl, i, 4]]]],
-                                        [h, i64, [load, i64, ep, 0]],
-                                        [tc, i64, [load, i64, ep, 8]]
+                                        [ep, i64, ['+', tab, [shl, i, 4]]],
+                                        [h, i64, [load, i64, ['i64->ptr', ep], 0]],
+                                        [tc, i64, [load, i64, ['i64->ptr', ep], 8]]
                                     ],
                                     [
                                         'if',
@@ -6406,8 +6932,8 @@ xa_air_rt_pal_lib_routines() ->
                                             ['call-void', "rt_pal_munmap_raw", ['-', tc, 2097152], 2097152]
                                         ]
                                     ],
-                                    [store, i64, ep, 0, 0],
-                                    [store, i64, ep, 8, 0]
+                                    [store, i64, ['i64->ptr', ep], 0, 0],
+                                    [store, i64, ['i64->ptr', ep], 8, 0]
                                 ],
                                 ['set!', i, ['+', i, 1]]
                             ],
@@ -6422,6 +6948,8 @@ xa_air_rt_pal_lib_routines() ->
                         ['call-void', "rt_lib_free_scratch", sc],
                         ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_pool_l0_scratch"]], 0, 0]
                     ],
+                    ['call-void', "rt_lib_free_msg_slabs"],
+                    ['call-void', "rt_lib_free_xf_blks"],
                     [ret]
                 ],
                 [portable, [ret]]
@@ -6449,9 +6977,9 @@ xa_air_rt_pal_lib_routines() ->
                     ['call-void', "rt_lib_evict_handshakes"],
                     [
                         'let',
-                        [[waited, i64, 0], [ts, ptr, [alloca, 16]]],
-                        [store, i64, ts, 0, 0],
-                        [store, i64, ts, 8, 1000000],
+                        [[waited, i64, 0], [ts, i64, ['ptr->i64', [alloca, 16]]]],
+                        [store, i64, ['i64->ptr', ts], 0, 0],
+                        [store, i64, ['i64->ptr', ts], 8, 1000000],
                         [
                             while,
                             ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_lib_thr_live"]], 0], 0],
@@ -6465,7 +6993,57 @@ xa_air_rt_pal_lib_routines() ->
                                 ['==', ['and', waited, 63], 0],
                                 [progn, ['call-void', "rt_lib_wake_actors"], ['call-void', "rt_lib_evict_handshakes"]]
                             ],
-                            ['sys-void', nanosleep, ['ptr->i64', ts], 0],
+                            ['sys-void', nanosleep, ts, 0],
+                            ['set!', waited, ['+', waited, 1]]
+                        ]
+                    ],
+                    ['call-void', "rt_lib_reap_all"],
+                    [
+                        'let',
+                        [[lfd2, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_listen_fd"]], 0]]],
+                        [
+                            'if',
+                            ['>=', lfd2, 0],
+                            [
+                                progn,
+                                ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_listen_fd"]], 0, -1],
+                                ['sys-void', close, lfd2]
+                            ]
+                        ]
+                    ],
+                    ['call-void', "rt_lib_stop_pool"],
+                    ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_lib_stopping"]], 0, 0],
+                    [ret, 0]
+                ],
+                [
+                    apple,
+                    ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_lib_stopping"]], 0, 1],
+                    ['call-void', "rt_lib_wake_actors"],
+                    [
+                        'let',
+                        [[lfd, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_listen_fd"]], 0]]],
+                        ['if', ['>=', lfd, 0], ['sys-void', shutdown, lfd, 2]]
+                    ],
+                    ['call-void', "rt_lib_evict_handshakes"],
+                    [
+                        'let',
+                        [[waited, i64, 0], [ts, i64, ['ptr->i64', [alloca, 16]]]],
+                        [store, i64, ['i64->ptr', ts], 0, 0],
+                        [store, i64, ['i64->ptr', ts], 8, 1000000],
+                        [
+                            while,
+                            ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_lib_thr_live"]], 0], 0],
+                            [
+                                'if',
+                                ['>=', waited, 5000],
+                                [progn, ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_lib_stopping"]], 0, 0], [ret, -1]]
+                            ],
+                            [
+                                'if',
+                                ['==', ['and', waited, 63], 0],
+                                [progn, ['call-void', "rt_lib_wake_actors"], ['call-void', "rt_lib_evict_handshakes"]]
+                            ],
+                            ['sys-void', nanosleep, ts, 0],
                             ['set!', waited, ['+', waited, 1]]
                         ]
                     ],

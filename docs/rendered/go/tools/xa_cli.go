@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 560 fns, 0 structs | 209 effectful]
+// [Alien pure view (go) | 561 fns, 0 structs | 209 effectful]
 // effects: sys-exec=64, io=3
 package alien
 
@@ -1925,7 +1925,7 @@ func xacPrintHelp() int64 {
 	print("  --format-program          Format returned Lisp forms as program")
 	print("  --bench <N>               Run benchmark loop N iterations")
 	print("  --gc-stats                Print GC statistics")
-	print("  --gc-size <bytes>         Override semispace GC heap size in bytes")
+	print("  --gc-size <bytes>         Override the GC nursery size (1..4294967296 bytes; clamped to 64 KiB..1 GiB)")
 	print("  --help, -h                Show this help message")
 	return 0
 }
@@ -1974,6 +1974,23 @@ func xacTakeUint(flag string, rest XacStrList, opts XacOpts, key string) XacResu
 			return alCons(nil, alCat("invalid non-negative integer for ", flag, ": ", raw))
 		} else {
 			return xacParseArgsLoop(alTail(rest), alPut(opts, key, raw))
+		}
+	}
+}
+
+// Consume --gc-size: a positive byte count up to 4294967296, forwarded unchanged to every build and run mode, each
+// of which clamps it to the runtime's 64 KiB..1 GiB nursery range. 0 is rejected (it used to mean the default heap for
+// --file / --jit-aln runs but a 64 KiB nursery for --out-obj objects).
+func xacTakeGcSize(flag string, rest XacStrList, opts XacOpts) XacResult[any] {
+	if (rest == nil) {
+		return alCons(nil, alCat("missing integer value for ", flag))
+	} else {
+		raw := alHead(rest)
+		val := xacParseUint(raw)
+		if ((val == nil) || (val < 1) || (val > 4294967296)) {
+			return alCons(nil, alCat("invalid ", flag, " (expected a byte count from 1 to 4294967296): ", raw))
+		} else {
+			return xacParseArgsLoop(alTail(rest), alPut(opts, "gc-size", raw))
 		}
 	}
 }
@@ -2599,7 +2616,7 @@ func xacParseArgsLoop(args XacStrList, opts XacOpts) XacResult[any] {
 		} else if alEqual(a, "--gc-stats") {
 			return xacParseArgsLoop(rest, alPut(opts, "gc-stats", true))
 		} else if alEqual(a, "--gc-size") {
-			return xacTakeUint(a, rest, opts, "gc-size")
+			return xacTakeGcSize(a, rest, opts)
 		} else if alEqual(a, "--opt") {
 			return xacParseArgsLoop(rest, alPut(opts, "opt", true))
 		} else if alEqual(a, "--opt-laws") {
@@ -4945,7 +4962,8 @@ func xacAppleAcrObjArgv(opts XacOpts, compiler string, objPath string) XacStrLis
 	)
 	r1 := xacPushOptFlag(r0, "--lib", xacEffectiveLibP(opts))
 	r2 := xacPushOptKv(r1, "--lib-prefix", alGet(opts, "lib-prefix"))
-	r3 := alCons(func() any { if alTruthy(alGet(opts, "o2")) { return "-O2" }; return "-O1" }(), r2)
+	r2a := xacPushOptKv(r2, "--gc-size", alGet(opts, "gc-size"))
+	r3 := alCons(func() any { if alTruthy(alGet(opts, "o2")) { return "-O2" }; return "-O1" }(), r2a)
 	r4 := xacPushOptKv(r3, "--file", alGet(opts, "file"))
 	return reverse(r4)
 }
@@ -12298,7 +12316,7 @@ func xacAcrConflictErr(opts XacOpts) any {
 			(!(alGet(opts, "emit-modulemap") == nil)) ||
 			(!(alGet(opts, "minos") == nil)) ||
 			(!(alGet(opts, "sdk-version") == nil)))) {
-		return alCons("compile", alCat("--acr on ", alGet(opts, "target"), " supports only --file, --lib, --lib-prefix and -O2 (emit headers with a stock --out-obj build)"))
+		return alCons("compile", alCat("--acr on ", alGet(opts, "target"), " supports only --file, --lib, --lib-prefix, --gc-size and -O2 (emit headers with a stock", " --out-obj build)"))
 	} else if (alTruthy(xacAppleTargetP(opts)) &&
 		(alTruthy(alGet(opts, "strict-types")) || alTruthy(alGet(opts, "no-typecheck")))) {
 		return alCons("compile", alCat("--acr on ", alGet(opts, "target"), " does not support --strict-types or --no-typecheck"))

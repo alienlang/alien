@@ -1333,9 +1333,10 @@ func xaAcrA64ObjCompileUser(funcs any, fnLblMap any, dataMap any, cmod any, pree
 
 // Compile user Alien forms with the AArch64 ACR runtime into a relocatable .o (Mach-O on Apple with the kqueue
 // reactor, pthread trampoline and zero svc; ELF64 on Linux). Mirrors xa-acr-compile-user-forms-a64 (optional
-// routine shaking, post-RA CFG checks, acr_max_frame patch) and xa-obj-finish-a64 (object layout, .bss split).
+// routine shaking, post-RA CFG checks, acr_max_frame patch) and xa-obj-finish-a64 (object layout, .bss split);
+// nursery-bytes (--gc-size, xa-obj-main-nursery-bytes-td) sizes the main TC nursery of a non-library entry point.
 // !caps: (!jit !io !try)
-func xaAcrCompileA64ObjTd(forms any, td any, o2P any, preemptP any, libP any, libPfx any) any {
+func xaAcrCompileA64ObjTd(forms any, td any, o2P any, preemptP any, libP any, libPfx any, nurseryBytes any) any {
 	td1 := func() any { if stringp(td) { return xaTgtLookup(td) }; return td }()
 	_tchk := func() any { if (td1 == nil) { return func() any { panic(alCat("acr-compile-a64-obj: unknown target: ", alStr(td))) }() }; return true }()
 	_achk := func() any { if alEqual(xaTgtIsa(td1), "aarch64") { return true }; return func() any { panic(alCat("acr-compile-a64-obj: not an AArch64 target: ", alStr(td))) }() }()
@@ -1437,9 +1438,9 @@ func xaAcrCompileA64ObjTd(forms any, td any, o2P any, preemptP any, libP any, li
 				if alTruthy(libP1) {
 					return nil
 				} else if alTruthy(appleP) {
-					return xaBeA64EmitDarwinMain(xaObjPickEntryLbl(fnLblMap), td1)
+					return xaBeA64EmitDarwinMainSized(xaObjPickEntryLbl(fnLblMap), td1, nurseryBytes)
 				} else {
-					return xaBeA64EmitLinuxCMain(xaObjPickEntryLbl(fnLblMap), 4194304)
+					return xaBeA64EmitLinuxCMain(xaObjPickEntryLbl(fnLblMap), nurseryBytes)
 				}
 			}()
 			entryIr := func() any {
@@ -1499,7 +1500,8 @@ func xaAcrCompileA64ObjTd(forms any, td any, o2P any, preemptP any, libP any, li
 	}
 }
 
-// CLI entrypoint compiling an AArch64 ACR source file to a relocatable .o (e.g. Apple Mach-O with kqueue reactor).
+// CLI entrypoint compiling an AArch64 ACR source file to a relocatable .o (e.g. Apple Mach-O with kqueue reactor);
+// --gc-size sets the entry point's main nursery (16 KiB aligned on Apple).
 // !caps: (!io !fs !try !jit)
 func xaAcrCompileA64ObjCli() any {
 	av := xaObjCliAfterDd(sysArgv())
@@ -1514,7 +1516,8 @@ func xaAcrCompileA64ObjCli() any {
 	_chk1 := func() any { if (stringp(outObj) && (alLen(outObj) > 0)) { return true }; return func() any { panic("xa-acr-compile-a64-obj-cli: missing --out-obj <path.o>") }() }()
 	_chk2 := func() any { if (stringp(filePath) && (alLen(filePath) > 0)) { return true }; return func() any { panic("xa-acr-compile-a64-obj-cli: missing --file <path.aln>") }() }()
 	forms := xaObjReadFormsLoop([]any{filePath}, nil)
-	bytes := xaAcrCompileA64ObjTd(forms, tgt, o2, true, libP, libPfx)
+	nurseryBytes := xaObjMainNurseryBytesTd(alGet(opts, "gc-size"), xaTgtLookup(tgt))
+	bytes := xaAcrCompileA64ObjTd(forms, tgt, o2, true, libP, libPfx, nurseryBytes)
 	xaObjWriteFile(outObj, bytes)
 	return outObj
 }

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 326 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 327 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -3390,9 +3390,11 @@ pub fn xa_air_rt_step_expr(form: Val, kstk: Val, st: Val) -> Val {
                 xa_air_rt_apply_k_val(cons(tail(fr), "f64"), kstk, st)
             }
         } else if (hd == "arch-id") {
-            let tg = xa_air_rt_st_target(st);
-            let ch = xa_air_rt_target_chain(tg);
-            let aid = (if (tg == "aarch64") { 1 } else { (if (al_truthy(xa_air_rt_in_list_p("android", ch)) && al_truthy(xa_air_rt_in_list_p("aarch64", ch))) { 1 } else { 0 }) });
+            let aid = if al_truthy(xa_air_rt_in_list_p("aarch64", xa_air_rt_target_chain(xa_air_rt_st_target(st)))) {
+                1
+            } else {
+                0
+            };
             xa_air_rt_apply_k_val(cons(vec![sym("imm-i"), aid], "i64"), kstk, st)
         } else if (hd == "alloca") {
             let sz = nth(1, form);
@@ -16875,6 +16877,25 @@ pub fn xa_air_rt_fn_ret_op(fn_: Val) -> Val {
     xa_air_rt_blks_ret_op(blocks, 0, xa_air_v_nblks(blocks))
 }
 
+/// Selftest probe: lowers a one-routine module returning (arch-id) for the named target descriptor and reports
+/// whether it folded to the constant want (1 for AArch64 targets, 0 for x86-64).
+pub fn xa_air_rt_selftest_arch_td_p(tname: Val, want: Val) -> Val {
+    let m = xa_air_rt_lower_mod_groups("m4b_arch_td", xa_tgt_lookup(tname), None, vec![
+        vec![
+            vec![
+                sym("routine"),
+                "f_arch_td",
+                None,
+                sym("->"),
+                vec![sym("i64")],
+                vec![sym("ret"), vec![sym("arch-id")]]
+            ]
+        ]
+    ]);
+    let f = xa_air_rt_find_fn(xa_air_mod_funcs(m), "f_arch_td");
+    ((!f.is_none()) && (xa_air_rt_fn_ret_op(f) == vec![sym("imm-i"), want]))
+}
+
 /// Self-test suite verifying M4a core and M4b Alien-S v2 lowering, print/parse roundtrip, noguard GC invariants, and regressions.
 pub fn xa_air_rt_selftest() -> Val {
     let m_x64 = xa_air_rt_core_mod("x86-64");
@@ -17299,10 +17320,20 @@ pub fn xa_air_rt_selftest() -> Val {
     } else {
         cons("indexed runtime merge changed declaration order or override semantics", e11)
     };
-    if e12.is_none() {
+    let e13 = if (al_truthy(xa_air_rt_selftest_arch_td_p("aarch64-apple-darwin", 1)) &&
+            al_truthy(xa_air_rt_selftest_arch_td_p("aarch64-apple-ios", 1)) &&
+            al_truthy(xa_air_rt_selftest_arch_td_p("aarch64-linux-android", 1)) &&
+            al_truthy(xa_air_rt_selftest_arch_td_p("aarch64-linux", 1)) &&
+            al_truthy(xa_air_rt_selftest_arch_td_p("x86-64-linux-android", 0)) &&
+            al_truthy(xa_air_rt_selftest_arch_td_p("x86-64-linux", 0))) {
+        e12
+    } else {
+        cons("(arch-id) ignored the ISA of a target descriptor", e12)
+    };
+    if e13.is_none() {
         vec![true, "xa-air-rt-selftest", xa_list_len(xa_air_mod_funcs(m_x64))]
     } else {
-        vec![None, "xa-air-rt-selftest", reverse(e12)]
+        vec![None, "xa-air-rt-selftest", reverse(e13)]
     }
 }
 

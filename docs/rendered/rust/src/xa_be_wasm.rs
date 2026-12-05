@@ -5895,7 +5895,8 @@ pub fn xa_be_wasm_gen_init_program(top_fn: Val, mc0: Val) -> Val {
     cons(vec!["xa_init_program", None, None, xa_be_wasm_gen_locals(), a5], mc3)
 }
 
-/// Generate the one-time runtime initializer (TC, shadow stack, heap via rt_init_main_tc, program init).
+/// Generate the one-time runtime initializer (TC, shadow stack, heap via rt_init_main_tc with the --gc-size nursery
+/// recorded in mc, program init).
 pub fn xa_be_wasm_gen_rt_init(mc: Val) -> Val {
     let tc = xa_be_wasm_tc_base();
     let a = {
@@ -5940,7 +5941,7 @@ pub fn xa_be_wasm_gen_rt_init(mc: Val) -> Val {
         let __th_39 = xa_obj_wasm_global_set(xa_be_wasm_g_fp(), __th_38);
         let __th_40 = xa_obj_wasm_i64_const(0, __th_39);
         let __th_41 = xa_obj_wasm_i64_const(0, __th_40);
-        let __th_42 = xa_obj_wasm_i64_const(4194304, __th_41);
+        let __th_42 = xa_obj_wasm_i64_const(xa_be_wasm_mg(mc, "nursery"), __th_41);
         let __th_43 = xa_obj_wasm_call(xa_be_wasm_fidx("rt_init_main_tc", mc), __th_42);
         let __th_44 = xa_obj_wasm_call(xa_be_wasm_fidx("xa_init_program", mc), __th_43);
         let __th_45 = xa_obj_wasm_i32_const(2, __th_44);
@@ -6720,7 +6721,7 @@ pub fn xa_be_wasm_rt_data(bclo_refs: Val) -> Val {
 }
 
 /// Compile a verified AIR-L module (plus the shaken portable runtime) to a binary .wasm module byte list.
-pub fn xa_be_wasm_compile_mod(cmod: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, data_map: Val, lib_p: Val, lib_pfx: Val, exps: Val, exts: Val, tgt_desc: Val) -> Val {
+pub fn xa_be_wasm_compile_mod(cmod: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, data_map: Val, lib_p: Val, lib_pfx: Val, exps: Val, exts: Val, tgt_desc: Val, nursery_bytes: Val) -> Val {
     let check = xa_air_verify_mod_opts(lmod, true);
     let _ = if al_truthy(head(check)) {
         true
@@ -6813,7 +6814,8 @@ pub fn xa_be_wasm_compile_mod(cmod: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val
         let __th_10 = xa_be_wasm_mput("types", map_put(map_put(HashMap::new(), format_sexp(cons(vec![126, 127, 127], vec![126])), 0), format_sexp(cons(None, None)), 1), __th_9);
         let __th_11 = xa_be_wasm_mput("ntypes", 2, __th_10);
         let __th_12 = xa_be_wasm_mput("typelist", vec![vec![None, None], vec![vec![126, 127, 127], vec![126]]], __th_11);
-        xa_be_wasm_mput("flm-any", fn_lbl_map, __th_12)
+        let __th_13 = xa_be_wasm_mput("flm-any", fn_lbl_map, __th_12);
+        xa_be_wasm_mput("nursery", (if numberp(nursery_bytes) { nursery_bytes } else { 4194304 }), __th_13)
     };
     let mc0b = if al_truthy(wasi) {
         head(xa_be_wasm_reg_named(vec![
