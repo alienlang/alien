@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 178 fns, 9 structs | 94 effectful]
+# [Alien pure view (python) | 180 fns, 9 structs | 96 effectful]
 # effects: spawn=7
 from __future__ import annotations
 from dataclasses import dataclass
@@ -137,6 +137,8 @@ AcrHttp__TlsStreamCmd = AcrHttp__TlsStreamWrite | AcrHttp__TlsStreamFinish | Acr
 # caller's mailbox the moment it hands that connection's TLSConnection to a stream writer actor.
 # From then on the caller's own copy of the TLS state is stale: encrypting with it would reuse an
 # AEAD sequence number, so https-conn-serve-loop checks for this marker before writing a response.
+# TlsStreamGone is the self-addressed stand-in for the stream writer's one down notice (the writer is monitored
+# once, at stream start), left by whichever stream wait consumed that notice.
 @dataclass(frozen=True)
 class AcrHttp__TlsStreamWriteRes:
     from_: Pid[AcrHttp__TlsStreamCmd]
@@ -152,7 +154,11 @@ class AcrHttp__TlsStreamFinishRes:
 class AcrHttp__TlsStreamTaken:
     writer: Pid[AcrHttp__TlsStreamCmd]
 
-AcrHttp__TlsStreamAns = AcrHttp__TlsStreamWriteRes | AcrHttp__TlsStreamFinishRes | AcrHttp__TlsStreamTaken
+@dataclass(frozen=True)
+class AcrHttp__TlsStreamGone:
+    writer: Pid[AcrHttp__TlsStreamCmd]
+
+AcrHttp__TlsStreamAns = AcrHttp__TlsStreamWriteRes | AcrHttp__TlsStreamFinishRes | AcrHttp__TlsStreamTaken | AcrHttp__TlsStreamGone
 
 # Mailbox protocol of a per-connection HTTP/HTTPS actor: the reaper only monitors and kills it, so no
 # module message is ever sent to the handle. The marker names that empty protocol and closes the reaper
@@ -1894,8 +1900,35 @@ def acr_http__tls_stream_writer_loop(conn: tls.Tlsconnection | None, owner: Pid[
         case _:
             return acr_http__tls_stream_writer_loop(conn, owner, reaper_owned)
 
+# A stream wait consumed writer wpid's one down notice: leave a TlsStreamGone marker in its place so every later
+# wait on this stream fails at once instead of timing out, and fail this one (nil).
+# local
+# !caps: !actors
+def acr_http__tls_writer_gone(me: Pid[AcrHttp__TlsStreamAns], wpid: Pid[AcrHttp__TlsStreamCmd]) -> bool:
+    send(me, AcrHttp__TlsStreamGone(wpid))
+    return None
+
+# Consume writer wpid's down notice (or the TlsStreamGone marker standing in for it) once the writer is exiting,
+# so a finished or cancelled stream leaves nothing behind in the connection actor's mailbox.
+# local
+# !caps: !actors
+def acr_http__tls_writer_reap(wpid: Pid[AcrHttp__TlsStreamCmd]) -> bool:
+    __xar_msg = recv_timeout(2000)  # recv-match
+    if __xar_msg is None:
+        return None
+    else:
+        __xar_m = __xar_msg[1]
+        match __xar_m:
+            case [_xa_m0, p, _] if (_xa_m0 == sym("down") and al_equal(p, wpid)):
+                return True
+            case AcrHttp__TlsStreamGone(w) if al_equal(w, wpid):
+                return True
+
 # Start a chunked/SSE response, or a header-only response when the method or status forbids a body.
 # Handler framing fields are replaced; an informational status never keeps the connection alive.
+# For HTTPS requests, only the connection actor may call acr-http-stream-start, passing the unmodified
+# map of the current request (missing or mismatched :tls-owner is refused fail-closed without writing);
+# the returned stream handle may then be written and ended from another actor.
 # !caps: (!io !actors)
 def acr_http__acr_http_stream_start[A, K, U, V](req_or_fd: A, status: int, headers: dict[K, U] | None) -> dict[str, V]:
     rq = (sym("req") if al_num_eq(0, 1) else req_or_fd)
@@ -1931,50 +1964,81 @@ def acr_http__acr_http_stream_start[A, K, U, V](req_or_fd: A, status: int, heade
     )
     wire = bytes_concat(reverse(cons("\r\n", h3)))
     if (al_truthy(is_req) and (sym(":tls-conn") in rq)):
-        me = self()
-        tls_conn = rq.get(sym(":tls-conn"))
-        reaper_opt = (
-            rq.get(sym(":tls-reaper"))
-            if ((sym(":tls-reaper") in rq) and al_truthy(pidp(rq.get(sym(":tls-reaper")))))
-            else None
-        )
-        reaper_owned = al_bool((not (reaper_opt is None)))
-        wait_ms = (tmo if (tmo > 0) else 15000)
-        wpid = spawn(
-            (lambda : (monitor(me), acr_http__tls_stream_writer_loop(tls_conn, me, reaper_owned))[-1]),
-            None
-        )
-        _reg = (send(reaper_opt, [sym("track-writer"), wpid]) if al_truthy(reaper_owned) else None)
-        _m = monitor(wpid)
-        _taken = send(me, AcrHttp__TlsStreamTaken(wpid))
-        _s = send(wpid, AcrHttp__TlsStreamWrite(me, wire))
-        ok = (
-            lambda __xar_msg:
-                (
-                    (send(wpid, AcrHttp__TlsStreamCancel()), None)[-1]
-                    if (__xar_msg is None)
-                    else (
-                        lambda __xar_m:
-                            (
-                                (lambda from_, wok: (True if al_truthy(wok) else (send(wpid, AcrHttp__TlsStreamCancel()), None)[-1]))(__xar_m.from_, __xar_m.ok)
-                                if (isinstance(__xar_m, AcrHttp__TlsStreamWriteRes) and (lambda from_, wok: al_equal(from_, wpid))(__xar_m.from_, __xar_m.ok))
-                                else (
-                                    (lambda p: None)(head(tail(__xar_m)))
-                                    if ((is_pair(__xar_m) and al_equal(head(__xar_m), sym("down")) and (is_pair(tail(__xar_m)) and True and (is_pair(tail(tail(__xar_m))) and True and (tail(tail(tail(__xar_m))) is None)))) and (lambda p: al_equal(p, wpid))(head(tail(__xar_m))))
-                                    else None
-                                )
-                            )
-                    )(__xar_msg[1])
+        me: Pid[AcrHttp__TlsStreamAns] = self()
+        if ((not (sym(":tls-owner") in rq)) or (not al_equal(me, rq.get(sym(":tls-owner"))))):
+            return acr_http__hrec({
+                sym(":fd"): fd,
+                sym(":keep-alive"): None,
+                sym(":timeout-ms"): tmo,
+                sym(":ok"): None,
+                sym(":no-body"): no_body
+            })
+        else:
+            prior = (
+                lambda __xar_msg:
+                    (
+                        None
+                        if (__xar_msg is None)
+                        else (
+                            lambda __xar_m:
+                                ((lambda w: w)(__xar_m.writer) if isinstance(__xar_m, AcrHttp__TlsStreamTaken) else None)
+                        )(__xar_msg[1])
+                    )
+            )(recv_timeout(0))
+            if (not (prior is None)):
+                send(me, AcrHttp__TlsStreamTaken(prior))
+                return acr_http__hrec({
+                    sym(":fd"): fd,
+                    sym(":keep-alive"): None,
+                    sym(":timeout-ms"): tmo,
+                    sym(":ok"): None,
+                    sym(":no-body"): no_body
+                })
+            else:
+                tls_conn = rq.get(sym(":tls-conn"))
+                reaper_opt = (
+                    rq.get(sym(":tls-reaper"))
+                    if ((sym(":tls-reaper") in rq) and al_truthy(pidp(rq.get(sym(":tls-reaper")))))
+                    else None
                 )
-        )(recv_timeout(wait_ms))
-        return acr_http__hrec({
-            sym(":fd"): fd,
-            sym(":keep-alive"): ka_eff,
-            sym(":timeout-ms"): tmo,
-            sym(":ok"): ok,
-            sym(":no-body"): no_body,
-            sym(":tls-writer"): wpid
-        })
+                reaper_owned = al_bool((not (reaper_opt is None)))
+                wait_ms = (tmo if (tmo > 0) else 15000)
+                wpid = spawn(
+                    (lambda : (monitor(me), acr_http__tls_stream_writer_loop(tls_conn, me, reaper_owned))[-1]),
+                    None
+                )
+                _reg = (send(reaper_opt, [sym("track-writer"), wpid]) if al_truthy(reaper_owned) else None)
+                _m = monitor(wpid)
+                _taken = send(me, AcrHttp__TlsStreamTaken(wpid))
+                _s = send(wpid, AcrHttp__TlsStreamWrite(me, wire))
+                ok = (
+                    lambda __xar_msg:
+                        (
+                            (send(wpid, AcrHttp__TlsStreamCancel()), None)[-1]
+                            if (__xar_msg is None)
+                            else (
+                                lambda __xar_m:
+                                    (
+                                        (lambda from_, wok: (True if al_truthy(wok) else (send(wpid, AcrHttp__TlsStreamCancel()), None)[-1]))(__xar_m.from_, __xar_m.ok)
+                                        if (isinstance(__xar_m, AcrHttp__TlsStreamWriteRes) and (lambda from_, wok: al_equal(from_, wpid))(__xar_m.from_, __xar_m.ok))
+                                        else (
+                                            (lambda p: acr_http__tls_writer_gone(me, wpid))(head(tail(__xar_m)))
+                                            if ((is_pair(__xar_m) and al_equal(head(__xar_m), sym("down")) and (is_pair(tail(__xar_m)) and True and (is_pair(tail(tail(__xar_m))) and True and (tail(tail(tail(__xar_m))) is None)))) and (lambda p: al_equal(p, wpid))(head(tail(__xar_m))))
+                                            else None
+                                        )
+                                    )
+                            )(__xar_msg[1])
+                        )
+                )(recv_timeout(wait_ms))
+                return acr_http__hrec({
+                    sym(":fd"): fd,
+                    sym(":keep-alive"): ka_eff,
+                    sym(":timeout-ms"): tmo,
+                    sym(":ok"): ok,
+                    sym(":no-body"): no_body,
+                    sym(":tls-writer"): wpid,
+                    sym(":tls-starter"): me
+                })
     else:
         nw = net.acr_tcp_write_opt(fd, wire, tmo)
         ok = (al_bool((not (nw is None))) and al_bool(al_num_eq(nw, al_len(wire))))
@@ -2000,10 +2064,11 @@ def acr_http__acr_http_stream_chunk[V](st0: dict[str, V], data: str) -> bool:
             tmo = st.get(sym(":timeout-ms"))
             frame = (acr_http__int_to_hex(n) + "\r\n" + data + "\r\n")
             if (sym(":tls-writer") in st):
-                me = self()
+                me: Pid[AcrHttp__TlsStreamAns] = self()
                 wpid = st.get(sym(":tls-writer"))
+                own = (al_bool((sym(":tls-starter") in st)) and al_equal(me, st.get(sym(":tls-starter"))))
+                _m = (None if al_truthy(own) else monitor(wpid))
                 wait_ms = (tmo if (tmo > 0) else 15000)
-                monitor(wpid)
                 send(wpid, AcrHttp__TlsStreamWrite(me, frame))
                 __xar_msg = recv_timeout(wait_ms)  # recv-match
                 if __xar_msg is None:
@@ -2019,7 +2084,12 @@ def acr_http__acr_http_stream_chunk[V](st0: dict[str, V], data: str) -> bool:
                                 send(wpid, AcrHttp__TlsStreamCancel())
                                 return None
                         case [_xa_m0, p, _] if (_xa_m0 == sym("down") and al_equal(p, wpid)):
-                            return None
+                            if al_truthy(own):
+                                return acr_http__tls_writer_gone(me, wpid)
+                            else:
+                                return None
+                        case AcrHttp__TlsStreamGone(w) if (al_truthy(own) and al_equal(w, wpid)):
+                            return acr_http__tls_writer_gone(me, wpid)
             else:
                 fd = st.get(sym(":fd"))
                 nw = net.acr_tcp_write_opt(fd, frame, tmo)
@@ -2031,15 +2101,17 @@ def acr_http__acr_http_stream_chunk[V](st0: dict[str, V], data: str) -> bool:
 def acr_http__acr_http_stream_end[U, V](st0: dict[str, U]) -> dict[str, V]:
     st = (sym("stream") if al_num_eq(0, 1) else st0)
     if (sym(":tls-writer") in st):
-        me = self()
+        me: Pid[AcrHttp__TlsStreamAns] = self()
         wpid = st.get(sym(":tls-writer"))
+        own = (al_bool((sym(":tls-starter") in st)) and al_equal(me, st.get(sym(":tls-starter"))))
+        _m = (None if al_truthy(own) else monitor(wpid))
         tmo = st.get(sym(":timeout-ms"))
         if (not al_truthy(st.get(sym(":ok")))):
             send(wpid, AcrHttp__TlsStreamCancel())
+            acr_http__tls_writer_reap(wpid)
             return acr_http__hrec({sym(":streamed"): True, sym(":keep-alive"): None, sym(":ok"): None, sym(":tls-conn"): None})
         else:
             wait_ms = (tmo if (tmo > 0) else 15000)
-            monitor(wpid)
             send(
                 wpid,
                 AcrHttp__TlsStreamFinish(me, ("" if al_truthy(st.get(sym(":no-body"))) else "0\r\n\r\n"))
@@ -2047,6 +2119,7 @@ def acr_http__acr_http_stream_end[U, V](st0: dict[str, U]) -> dict[str, V]:
             __xar_msg = recv_timeout(wait_ms)  # recv-match
             if __xar_msg is None:
                 send(wpid, AcrHttp__TlsStreamCancel())
+                acr_http__tls_writer_reap(wpid)
                 return acr_http__hrec({sym(":streamed"): True, sym(":keep-alive"): None, sym(":ok"): None, sym(":tls-conn"): None})
             else:
                 __xar_m = __xar_msg[1]
@@ -2054,21 +2127,17 @@ def acr_http__acr_http_stream_end[U, V](st0: dict[str, U]) -> dict[str, V]:
                     case AcrHttp__TlsStreamFinishRes(from_, ok, final_conn) if al_equal(from_, wpid):
                         if (not (final_conn is None)):
                             send(wpid, AcrHttp__TlsStreamFinishAck())
-                        __xar_msg_2 = recv_timeout(200)  # recv-match
-                        if __xar_msg_2 is None:
-                            None
-                        else:
-                            __xar_m_2 = __xar_msg_2[1]
-                            match __xar_m_2:
-                                case [_xa_m0, p, _] if (_xa_m0 == sym("down") and al_equal(p, wpid)):
-                                    True
+                        acr_http__tls_writer_reap(wpid)
                         return acr_http__hrec({
                             sym(":streamed"): True,
                             sym(":keep-alive"): (st.get(sym(":keep-alive")) if al_truthy(ok) else None),
                             sym(":ok"): ok,
-                            sym(":tls-conn"): final_conn
+                            sym(":tls-conn"): final_conn,
+                            sym(":tls-reaped"): own
                         })
                     case [_xa_m0, p, _] if (_xa_m0 == sym("down") and al_equal(p, wpid)):
+                        return acr_http__hrec({sym(":streamed"): True, sym(":keep-alive"): None, sym(":ok"): None, sym(":tls-conn"): None})
+                    case AcrHttp__TlsStreamGone(w) if (al_truthy(own) and al_equal(w, wpid)):
                         return acr_http__hrec({sym(":streamed"): True, sym(":keep-alive"): None, sym(":ok"): None, sym(":tls-conn"): None})
     elif (not al_truthy(st.get(sym(":ok")))):
         return acr_http__hrec({sym(":streamed"): True, sym(":keep-alive"): None, sym(":ok"): None})
@@ -3059,16 +3128,23 @@ def acr_http__https_conn_serve_loop[V, W](conn: tls.Tlsconnection, buf: str, han
             next_buf = al_at(rr, 3)
             ka = (al_bool((rem_reqs > 1)) if al_truthy(req1.get(sym(":keep-alive"))) else None)
             req2 = (req1 if al_eq(req1.get(sym(":keep-alive")), ka) else map_put(req1, sym(":keep-alive"), ka))
-            req = map_put(req2, sym(":tls-reaper"), reaper)
+            req = map_put(map_put(req2, sym(":tls-reaper"), reaper), sym(":tls-owner"), self())
             head_p = al_equal(req.get(sym(":method")), "HEAD")
             resp = (sym("resp") if al_num_eq(0, 1) else handler(req))
             taken = acr_http__tls_drain_taken(None)
             if (mapp(resp) and al_truthy(resp.get(sym(":streamed")))):
                 c2 = (resp.get(sym(":tls-conn")) if (sym(":tls-conn") in resp) else None)
                 if (al_truthy(ka) and al_truthy(resp.get(sym(":keep-alive"))) and (not (c2 is None))):
+                    if ((not (taken is None)) and
+                        (not ((sym(":tls-reaped") in resp) and al_truthy(resp.get(sym(":tls-reaped")))))):
+                        acr_http__tls_writer_reap(taken)
                     return acr_http__https_conn_serve_loop(c2, next_buf, handler, cfg, al_wrap((rem_reqs - 1)), reaper)
-                else:
+                elif (not (c2 is None)):
                     return c2
+                else:
+                    if (not (taken is None)):
+                        send(taken, AcrHttp__TlsStreamCancel())
+                    return None
             elif (not (taken is None)):
                 send(taken, AcrHttp__TlsStreamCancel())
                 return None
@@ -3099,12 +3175,15 @@ def acr_http__https_conn_serve_loop[V, W](conn: tls.Tlsconnection, buf: str, han
 def acr_http__https_conn_actor[V, W](cfd: int, cert_der: str, priv_seed: str, handler: Callable[[dict[str, V]], dict[str, W]], cfg: dict[str, int], reaper: Pid[AcrHttp__HttpsReaperMsg]) -> str:
     conn = tls.acr_tls_accept_fd(cfd, cert_der, priv_seed, cfg.get(sym(":handshake-timeout-ms")))
     if (conn is None):
+        net.acr_tcp_close(cfd)
         send(reaper, cons(sym("closed"), cons(self(), None)))
         return sym("bad-handshake")
     else:
         final_conn = acr_http__https_conn_serve_loop(conn, "", handler, cfg, cfg.get(sym(":max-keep-alive-requests")), reaper)
         if (not (final_conn is None)):
             tls.acr_tls_close(final_conn)
+        else:
+            net.acr_tcp_close(cfd)
         send(reaper, cons(sym("closed"), cons(self(), None)))
         return sym("ok")
 

@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 568 fns, 0 structs | 214 effectful]
+% [Alien pure view (erlang) | 598 fns, 0 structs | 236 effectful]
 % effects: sys-exec=65, io=3
 -module(alien_mod).
--export([xac_write_stdout/1, xac_print_err_raw/2, xac_write_stderr/1, xac_err/1, xac_norm_rc/1, xac_forward_io/2, xac_hex_nibble/1, xac_json_esc_char/1, xac_cont_at_p/5, xac_utf8_len/3, xac_json_esc_loop/5, xac_json_esc/1, xac_json_str/1, xac_bad_ctrl_byte_p/1, xac_has_bad_ctrl_loop/3, xac_has_bad_ctrl_p/1, xac_bad_path_ctrl_byte_p/1, xac_has_bad_path_ctrl_loop/3, xac_has_bad_path_ctrl_p/1, xac_lisp_esc_char/1, xac_lisp_esc_loop/5, xac_lisp_esc/1, xac_lisp_str/1, xac_sh_quote_loop/5, xac_sh_quote/1, xac_list_contains_p/2, xac_ws_byte_p/1, xac_trim_left/3, xac_trim_right/3, xac_trim/1, xac_starts_with_p/2, xac_match_at_loop/5, xac_str_find_loop/5, xac_str_find_from/3, xac_str_contains_p/2, xac_find_nl/3, xac_skip_ws_nl/3, xac_first_err_line/1, xac_classify_err/1, xac_fn_end_loop/3, xac_extract_err_fn/1, xac_emit_json_err_fn/5, xac_emit_json_err/4, xac_err_opts/5, xac_pick_err_msg/3, xac_find_line_with/4, xac_pick_lean_err_msg/3, xac_format_ms/1, xac_parse_uint_loop/4, xac_parse_uint/1, xac_last_slash/2, xac_dirname/1, xac_path_join/2, xac_starts_with_dash/1, xac_try_stat/1, xac_try_lstat/1, xac_regular_file_p/1, xac_executable_p/1, xac_file_size/1, xac_abs_path_p/1, xac_regular_exec_p/1, xac_probe_exec/1, xac_which/1, xac_sh_trust_fns/0, xac_strip_trailing_slashes_loop/2, xac_strip_trailing_slashes/1, xac_lstat_symlink_p/1, xac_lstat_regular_p/1, xac_split_path_segs_loop/5, xac_split_path_segs/1, xac_path_parent/1, xac_realpath_loop/5, xac_realpath_core/2, xac_realpath/1, xac_realpath_missing/1, xac_real_self_dir/1, xac_abs_join/2, xac_join_all_loop/3, xac_join_all/2, xac_find_tool/2, xac_which_first/1, xac_mktemp_dir/1, xac_rm_temp_dir/1, xac_explicit_path/1, xac_exec_ok_p/1, xac_resolve_tool/6, xac_resolve_compiler/2, xac_resolve_xao_linker/2, xac_resolve_opt_bin/2, xac_resolve_lean_bin/2, xac_resolve_verify_bin/2, xac_resolve_render_bin/2, xac_resolve_fmt_bin/2, xac_rev_append/2, xac_safe_unlink/1, xac_print_help/0, xac_default_opts/0, xac_take_str/4, xac_validate_args/1, xac_take_uint/4, xac_take_gc_size/3, xac_set_runtime/3, xac_take_runtime/2, xac_set_acr_workers/3, xac_take_acr_workers/2, xac_target_name/1, xac_a64_target_p/1, xac_darwin_target_p/1, xac_ios_target_p/1, xac_apple_target_p/1, xac_non_x64_target_p/1, xac_obj_mode_p/1, xac_effective_lib_p/1, xac_target_table/0, xac_normalize_target_loop/2, xac_normalize_target/1, xac_target_expected_msg/0, xac_take_target/2, xac_take_android_api/2, xac_android_api/1, xac_android_target_p/1, xac_windows_target_p/1, xac_wasm_target_p/1, xac_elf_exe_target_p/1, xac_obj_only_hint/1, xac_c_ident_head_p/1, xac_c_ident_body_p/1, xac_c_ident_loop/3, xac_c_ident_p/1, xac_take_lib_prefix/2, xac_split_dots_loop/5, xac_apple_ver_part_ok_p/2, xac_valid_apple_ver_p/1, xac_take_apple_ver/4, xac_take_link_arg/4, xac_valid_render_lang_p/1, xac_take_render/2, xac_normalize_git_diff_lang/1, xac_take_git_diff/2, xac_caps_flag_name_ok_p/1, xac_caps_parts_valid_loop/4, xac_caps_valid_p/1, xac_take_caps/2, xac_take_assemble/2, xac_parse_args_loop/2, xac_pos_uint_str/1, xac_push_opt_kv/3, xac_push_opt_flag/3, xac_append_run_flags/2, xac_compiler_modules/0, xac_read_modules_loop/4, xac_do_assemble/4, xac_resolve_daemon_dir/2, xac_check_daemon_sock/2, xac_read_trusted_pid/1, xac_do_daemon/3, xac_ux_rpc_worker/3, xac_ux_rpc/4, xac_ux_rpc_control/2, xac_compiler_fingerprint/1, xac_daemon_identity_matches_p/2, xac_daemon_matches_p/2, xac_wait_daemon_loop/4, xac_emit_daemon_start_ok/5, xac_acquire_start_lock/2, xac_release_start_lock/1, xac_daemon_entry/0, xac_launch_daemon/5, xac_daemon_socket_id/1, xac_reap_stale_daemon_sock/2, xac_daemon_start_locked/5, xac_do_daemon_start/3, xac_stop_managed_daemon/2, xac_daemon_stop_locked/3, xac_do_daemon_stop/2, xac_do_daemon_status/2, xac_gitattributes_unsafe_p/0, xac_ensure_gitattributes/1, xac_in_git_work_tree_p/0, xac_do_setup_git_diff/3, xac_unsupported_sec_flags_err/2, xac_unsupported_xao_flags_err/2, xac_sjit_args_expr/2, xac_sjit_driver_src/8, xac_jit_host_a64_p/0, xac_host_darwin_p/0, xac_host_macos_arm64_p/0, xac_host_darwin_opts/1, xac_host_darwin_result/1, xac_jit_safe_exec_p/1, xac_jit_find_qemu_one/1, xac_jit_find_qemu/0, xac_jit_u16_at/2, xac_jit_u64_at/2, xac_jit_align4/1, xac_jit_collect_loads/6, xac_jit_in_loads_p/3, xac_jit_scan_note_entries/4, xac_jit_scan_note_phdrs/7, xac_jit_inspect_bin/1, xac_jit_resolve_comp_for/3, xac_jit_abs_comp/1, xac_jit_resolve_runner/2, xac_sjit_run_driver/12, xac_do_jit_sandboxed/4, xac_do_jit/3, xac_input_flags/1, xac_build_summary/4, xac_emit_build_ok/5, xac_build_staging_dir/1, xac_finish_build/6, xac_emit_build_fail/6, xac_build_xao/6, xac_air_full_prof_args/1, xac_run_elf_compile/3, xac_build_elf_as/6, xac_build_elf/5, xac_fast_eligible_p/1, xac_current_dir/0, xac_caller_path/2, xac_try_build_fast/3, xac_resolve_ext_bin/1, xac_run_built/5, xac_apple_acr_obj_argv/3, xac_obj_compile_argv/3, xac_stock_obj_compile_argv/3, xac_prefix_link_args_loop/3, xac_find_host_bin/1, xac_android_clang_name/1, xac_ndk_env_probe/2, xac_find_android_clang/1, xac_find_win_linker/0, xac_llvm_ar_path_p/1, xac_find_apple_ar/0, xac_link_mode/1, xac_argv_quote_loop/2, xac_argv_to_cmdline/1, xac_preflight_link_tool/1, xac_wrap_link_args_loop/4, xac_build_win_link_argv/4, xac_build_host_link_argv/4, xac_staged_obj_name/1, xac_echo_cross_link_cmd/2, xac_do_compile_obj/3, xac_do_compile_with/4, xac_cleanup_opt_pair/1, xac_run_egraph_opt/3, xac_run_lean_on/5, xac_do_lean/3, xac_run_render_on/5, xac_do_render/3, xac_path_not_regular_p/1, xac_replace_all_loop/5, xac_replace_all/3, xac_do_fmt/3, xac_ensure_bundle_cached/2, xac_acr_no_needles_p/2, xac_acr_source_actor_free_p/1, xac_do_compile_file/5, xac_output_alias_st_p/3, xac_output_alias_p/2, xac_manifest_output_alias_loop/5, xac_build_output_alias_p/3, xac_dup_def_name/1, xac_dup_scan_forms/4, xac_dup_scan_files/3, xac_manifest_dup_paths/4, xac_manifest_dup_err/2, xac_top_def_name/1, xac_export_names_p/2, xac_run_shadow_scan/3, xac_run_shadowed_p/2, xac_validate_out_path/4, xac_validate_obj_outputs/2, xac_do_compile/3, xac_eval_limit_ok_p/1, xac_do_eval_fast/3, xac_probe_lean_exe/0, xac_count_byte_loop/4, xac_count_substr_loop/5, xac_count_substr/2, xac_count_lines/1, xac_lean_ident_start_p/1, xac_lean_ident_char_p/1, xac_lean_skip_char/3, xac_lean_forbidden_tok_p/1, xac_has_lean_warning_loop/3, xac_has_lean_warning_p/1, xac_lean_skip_line_comment/3, xac_lean_skip_block_comment/4, xac_lean_skip_str/3, xac_lean_skip_interp_str/3, xac_lean_count_hashes/4, xac_lean_match_hashes_p/4, xac_lean_skip_raw_str/4, xac_lean_scan_ident_end/3, xac_lc_first/1, xac_parse_lisp/1, xac_is_ws/1, xac_is_delim/1, xac_skip_comment/3, xac_skip_str_bytes/3, xac_ascii_tolower/1, xac_match_defmacro_at_p/3, xac_bar_unesc_char/1, xac_defmacro_byte/1, xac_scan_bar_defmacro/5, xac_may_have_defmacro_loop/4, xac_skip_shebang/2, xac_may_have_defmacro_p/1, xac_cleanup_mac/1, xac_maybe_expand_macros/3, xac_find_bad_opt_key/3, xac_expand_macros_allowed_key_p/1, xac_expand_macros_bad_key/2, xac_expand_macros_conflict_err/1, xac_validate_expand_out/3, xac_do_expand_macros/3, xac_emit_air_allowed_key_p/1, xac_emit_air_bad_key/2, xac_emit_air_conflict_err/1, xac_emit_air_args_str/1, xac_do_emit_air/3, xac_find_import_case/4, xac_skip_str_body/3, xac_src_may_have_import_code_p/1, xac_may_have_import_p/1, xac_mod_seg_start_p/1, xac_mod_seg_char_p/1, xac_valid_mod_name_loop/5, xac_valid_mod_name_p/1, xac_split_mod_segs_loop/5, xac_split_mod_segs/1, xac_symlink_p/1, xac_dir_p/1, xac_proc_env_find_loop/5, xac_getenv/1, xac_has_dot_seg_p/1, xac_logical_cwd/0, xac_walk_abs_symlink_stack/2, xac_walk_rel_symlink_stack/2, xac_check_abs_symlink_hit/1, xac_check_rel_symlink_hit/1, xac_mod_path_symlink_hit/1, xac_path_symlink_hit/1, xac_validate_lib_dir/1, xac_probe_mod_segs_loop/2, xac_probe_mod_in_root/2, xac_find_mod_file/3, xac_format_bad_mod_arg/1, xac_check_import_form/4, xac_scan_mod_children/4, xac_scan_ast_mods_loop/4, xac_scan_ast_mods_imports/1, xac_filter_ext_imports_loop/3, xac_format_cycle_loop/3, xac_push_visit_frames/3, xac_scan_file_imports/2, xac_resolve_dfs_loop/8, xac_module_output_alias_loop/3, xac_module_output_alias_p/2, xac_resolve_entry_deps/2, xac_concat_pair_contents_loop/2, xac_prepare_bundled_file/2, xac_cleanup_bundle/1, xac_proper_list_len_loop/2, xac_bang_sym_p/1, xac_unbang_str/1, xac_arrow_sym_p/1, xac_valid_cap_name_p/1, xac_valid_cap_sym_p/1, xac_valid_cap_list_p/1, xac_cap_form_p/1, xac_skip_cap_spec/1, xac_known_prim_type_p/1, xac_tparam_cnt/1, xac_type_hdr_name/1, xac_last_slash_idx/3, xac_parse_imp_alias_only/4, xac_bind_imported_tkeys/5, xac_sym_names_loop/2, xac_apply_imp_types/5, xac_collect_tdecls_loop/5, xac_resolve_imp_tmap_loop/5, xac_type_expr_list_p/2, xac_union_member_list_p/2, xac_or_type_expr_p/2, xac_fn_eff_sym_p/2, xac_fn_eff_list_p/1, xac_fn_eff_syntax_p/1, xac_vec_len_max/0, xac_vec_len_ok_p/1, xac_typed_vec_head_p/1, xac_targ_list_p/2, xac_type_expr_p/2, xac_ret_mentions_result_loop/1, xac_ret_pred_head_p/1, xac_ret_has_refinement_p/3, xac_hdr_result_tparam_p/1, xac_sym_list_has_result_p/1, xac_def_header_p/1, xac_split_contracts_has_ens_p/2, xac_defun_has_ensures_with/2, xac_defun_has_ensures_p/1, xac_is_impl_form_p/1, xac_impl_clauses/1, xac_count_contracts_loop/7, xac_collect_mod_tdecls_state/4, xac_count_contracts_file/1, xac_params_have_refinement_p/1, xac_split_contracts_has_any_p/2, xac_defun_has_any_contract_with/2, xac_is_law_form_p/1, xac_law_binders_valid_p/2, xac_law_form_valid_p/1, xac_verify_project_forms/4, xac_sym_base_name/1, xac_push_vec_elems/3, xac_prune_scan_syms/2, xac_prune_def_name/1, xac_prune_maybe_contract_with/2, xac_prune_maybe_contract_p/1, xac_prune_candidate_with/2, xac_prune_candidate_p/1, xac_prune_mod_tmap/3, xac_prune_split_loop/5, xac_prune_split_body/6, xac_prune_pass/5, xac_prune_fix/3, xac_prune_cand_names/2, xac_prune_export_syms/3, xac_prune_body/7, xac_prune_forms_loop/6, xac_prune_dropped/3, xac_prune_verify_forms/1, xac_prune_verify_file/3, xac_verify_runtime_source/2, xac_count_native_loop/8, xac_count_native_specs_and_laws_file/1, xac_scan_digits_end/3, xac_extract_stat_uint_loop/4, xac_extract_stat_uint/2, xac_extract_stat_uint_last_loop/5, xac_extract_stat_uint_last/2, xac_probe_regular/1, xac_resolve_opt_rules_lean/1, xac_str_list_contains_p/2, xac_str_ends_with_p/2, xac_str_starts_with_p/2, xac_list_count_p/3, xac_count_opt_sound_thms/2, xac_run_opt_for_verify/3, xac_lean_scan_loop/9, xac_spec_suffix_p/1, xac_prelude_thm_p/1, xac_spec_thm_p/1, xac_count_spec_thms/2, xac_count_user_thms/2, xac_count_law_thms/2, xac_count_spec_or_law_thms/2, xac_lean_scan_tokens/1, xac_build_print_axioms_loop/3, xac_allowed_axiom_p/1, xac_split_check_axioms_loop/4, xac_extract_quoted_thm/2, xac_scan_axiom_lines/4, xac_check_all_thms_reported/3, xac_verify_axioms_output/3, xac_verify_opt_cert/4, xac_emit_verify_ok/8, xac_verify_lean_kernel/10, xac_verify_file/11, xac_verify_snapshot/9, xac_run_opt_for_verify_native/4, xac_emit_verify_native_ok/11, xac_verify_native_file/12, xac_verify_native_snapshot/8, xac_verify_native_allowed_key_p/1, xac_verify_native_bad_key/2, xac_verify_native_conflict_err/1, xac_do_verify_native/3, xac_do_verify/3, xac_input_cap/0, xac_all_digits_p/1, xac_all_digits_loop/3, xac_has_prefix_p/2, xac_stream_fd/1, xac_read_stream/2, xac_mat_keys/3, xac_mat_keys_seen/5, xac_seen_key/2, xac_mat_note/3, xac_orig_label/2, xac_fmt_allowed_key_p/1, xac_flag_for_key/2, xac_fmt_bad_key/2, xac_fmt_only_opt_err/1, xac_fmt_conflict_err/1, xac_non_compile_mode_p/1, xac_has_action_after_assemble/1, xac_source_output_conflict_err/1, xac_dispatch/3, xac_dispatch_build/3, xac_rc_snippets/0, xac_rc_must_parse_p/0, xac_rc_must_parse_loop/1, xac_rc_form_count_ok_p/0, xac_rc_same/2, xac_rc_check/1, xac_rc_check_all/2, xac_rc_corpus_path/0, xac_reader_self_test/0, xac_strict_types_conflict_err/1, xac_acr_rt_qos_entry/1, xac_acr_conflict_err/1, xac_daemon_like_mode/1, xac_daemon_dropped_flag/2, xac_daemon_flags_conflict_err/1, xac_no_typecheck_conflict_err/1, xac_output_mode_count/1, xac_first_mt_flag/1, xac_active_non_compile_flag/1, xac_mt_conflict_err/1, xa_cli_main/0]).
+-export([xac_write_stdout/1, xac_print_err_raw/2, xac_write_stderr/1, xac_err/1, xac_norm_rc/1, xac_forward_io/2, xac_hex_nibble/1, xac_json_esc_char/1, xac_cont_at_p/5, xac_utf8_len/3, xac_json_esc_loop/5, xac_json_esc/1, xac_json_str/1, xac_bad_ctrl_byte_p/1, xac_has_bad_ctrl_loop/3, xac_has_bad_ctrl_p/1, xac_bad_path_ctrl_byte_p/1, xac_has_bad_path_ctrl_loop/3, xac_has_bad_path_ctrl_p/1, xac_lisp_esc_char/1, xac_lisp_esc_loop/5, xac_lisp_esc/1, xac_lisp_str/1, xac_sh_quote_loop/5, xac_sh_quote/1, xac_list_contains_p/2, xac_ws_byte_p/1, xac_trim_left/3, xac_trim_right/3, xac_trim/1, xac_starts_with_p/2, xac_match_at_loop/5, xac_str_find_loop/5, xac_str_find_from/3, xac_str_contains_p/2, xac_find_nl/3, xac_skip_ws_nl/3, xac_first_err_line/1, xac_classify_err/1, xac_fn_end_loop/3, xac_extract_err_fn/1, xac_emit_json_err_fn/5, xac_emit_json_err/4, xac_err_opts/5, xac_pick_err_msg/3, xac_find_line_with/4, xac_pick_lean_err_msg/3, xac_format_ms/1, xac_parse_uint_loop/4, xac_parse_uint/1, xac_last_slash/2, xac_dirname/1, xac_path_join/2, xac_starts_with_dash/1, xac_try_stat/1, xac_try_lstat/1, xac_regular_file_p/1, xac_executable_p/1, xac_file_size/1, xac_abs_path_p/1, xac_regular_exec_p/1, xac_probe_exec/1, xac_which/1, xac_sh_trust_fns/0, xac_strip_trailing_slashes_loop/2, xac_strip_trailing_slashes/1, xac_lstat_symlink_p/1, xac_lstat_regular_p/1, xac_split_path_segs_loop/5, xac_split_path_segs/1, xac_path_parent/1, xac_realpath_loop/5, xac_realpath_core/2, xac_realpath/1, xac_realpath_missing/1, xac_real_self_dir/1, xac_abs_join/2, xac_join_all_loop/3, xac_join_all/2, xac_find_tool/2, xac_which_first/1, xac_mktemp_dir/1, xac_rm_temp_dir/1, xac_explicit_path/1, xac_exec_ok_p/1, xac_resolve_tool/6, xac_resolve_compiler/2, xac_resolve_xao_linker/2, xac_resolve_opt_bin/2, xac_resolve_lean_bin/2, xac_resolve_verify_bin/2, xac_resolve_render_bin/2, xac_resolve_fmt_bin/2, xac_rev_append/2, xac_safe_unlink/1, xac_print_help/0, xac_default_opts/0, xac_take_str/4, xac_validate_args/1, xac_take_uint/4, xac_take_gc_size/3, xac_set_runtime/3, xac_take_runtime/2, xac_set_acr_workers/3, xac_take_acr_workers/2, xac_target_name/1, xac_a64_target_p/1, xac_darwin_target_p/1, xac_ios_target_p/1, xac_apple_target_p/1, xac_non_x64_target_p/1, xac_obj_mode_p/1, xac_effective_lib_p/1, xac_target_table/0, xac_normalize_target_loop/2, xac_normalize_target/1, xac_target_expected_msg/0, xac_take_target/2, xac_take_android_api/2, xac_android_api/1, xac_android_target_p/1, xac_windows_target_p/1, xac_wasm_target_p/1, xac_elf_exe_target_p/1, xac_obj_only_hint/1, xac_c_ident_head_p/1, xac_c_ident_body_p/1, xac_c_ident_loop/3, xac_c_ident_p/1, xac_take_lib_prefix/2, xac_split_dots_loop/5, xac_apple_ver_part_ok_p/2, xac_valid_apple_ver_p/1, xac_take_apple_ver/4, xac_take_link_arg/4, xac_valid_render_lang_p/1, xac_take_render/2, xac_normalize_git_diff_lang/1, xac_take_git_diff/2, xac_caps_flag_name_ok_p/1, xac_caps_parts_valid_loop/4, xac_caps_valid_p/1, xac_take_caps/2, xac_take_assemble/2, xac_parse_args_loop/2, xac_pos_uint_str/1, xac_push_opt_kv/3, xac_push_opt_flag/3, xac_append_run_flags/2, xac_compiler_modules/0, xac_read_modules_loop/4, xac_do_assemble/4, xac_resolve_daemon_dir/2, xac_check_daemon_sock/2, xac_read_trusted_pid/1, xac_do_daemon/3, xac_ux_rpc_worker/3, xac_ux_rpc/4, xac_ux_rpc_control/2, xac_compiler_fingerprint/1, xac_daemon_identity_matches_p/2, xac_daemon_matches_p/2, xac_wait_daemon_loop/4, xac_emit_daemon_start_ok/5, xac_acquire_start_lock/2, xac_release_start_lock/1, xac_daemon_entry/0, xac_launch_daemon/5, xac_daemon_socket_id/1, xac_reap_stale_daemon_sock/2, xac_daemon_start_locked/5, xac_do_daemon_start/3, xac_stop_managed_daemon/2, xac_daemon_stop_locked/3, xac_do_daemon_stop/2, xac_do_daemon_status/2, xac_gitattributes_unsafe_p/0, xac_ensure_gitattributes/1, xac_in_git_work_tree_p/0, xac_do_setup_git_diff/3, xac_unsupported_sec_flags_err/2, xac_unsupported_xao_flags_err/2, xac_sjit_args_expr/2, xac_sjit_driver_src/8, xac_jit_host_a64_p/0, xac_host_darwin_p/0, xac_jit_safe_exec_p/1, xac_jit_find_qemu_one/1, xac_jit_find_qemu/0, xac_jit_u16_at/2, xac_jit_u64_at/2, xac_jit_align4/1, xac_jit_collect_loads/6, xac_jit_in_loads_p/3, xac_jit_scan_note_entries/4, xac_jit_scan_note_phdrs/7, xac_jit_inspect_bin/1, xac_jit_resolve_comp_for/3, xac_jit_abs_comp/1, xac_jit_resolve_runner/2, xac_sjit_run_driver/12, xac_do_jit_sandboxed/4, xac_do_jit/3, xac_input_flags/1, xac_build_summary/4, xac_emit_build_ok/5, xac_build_staging_dir/1, xac_finish_build/6, xac_emit_build_fail/6, xac_build_xao/6, xac_air_full_prof_args/1, xac_run_elf_compile/3, xac_build_elf_as/6, xac_build_elf/5, xac_fast_eligible_p/1, xac_current_dir/0, xac_caller_path/2, xac_try_build_fast/3, xac_resolve_ext_bin/1, xac_run_built/5, xac_apple_acr_obj_argv/3, xac_obj_compile_argv/3, xac_stock_obj_compile_argv/3, xac_prefix_link_args_loop/3, xac_find_host_bin/1, xac_android_clang_name/1, xac_ndk_env_probe/2, xac_find_android_clang/1, xac_find_win_linker/0, xac_llvm_ar_path_p/1, xac_find_apple_ar/0, xac_link_mode/1, xac_argv_quote_loop/2, xac_argv_to_cmdline/1, xac_preflight_link_tool/1, xac_wrap_link_args_loop/4, xac_build_win_link_argv/4, xac_build_host_link_argv/4, xac_staged_obj_name/1, xac_echo_cross_link_cmd/2, xac_do_compile_obj/3, xac_do_compile_with/4, xac_cleanup_opt_pair/1, xac_run_egraph_opt/3, xac_run_lean_on/5, xac_do_lean/3, xac_run_render_on/5, xac_do_render/3, xac_path_not_regular_p/1, xac_replace_all_loop/5, xac_replace_all/3, xac_do_fmt/3, xac_ensure_bundle_cached/2, xac_acr_no_needles_p/2, xac_acr_source_actor_free_p/1, xac_do_compile_file/5, xac_output_alias_st_p/3, xac_output_alias_p/2, xac_manifest_output_alias_loop/5, xac_build_output_alias_p/3, xac_dup_def_name/1, xac_dup_scan_forms/4, xac_dup_scan_files/3, xac_manifest_dup_paths/4, xac_manifest_dup_err/2, xac_top_def_name/1, xac_export_names_p/2, xac_run_shadow_scan/3, xac_run_shadowed_p/2, xac_validate_out_path/4, xac_validate_obj_outputs/2, xac_do_compile/3, xac_eval_limit_ok_p/1, xac_do_eval_fast/3, xac_probe_lean_exe/0, xac_count_byte_loop/4, xac_count_substr_loop/5, xac_count_substr/2, xac_count_lines/1, xac_lean_ident_start_p/1, xac_lean_ident_char_p/1, xac_lean_skip_char/3, xac_lean_forbidden_tok_p/1, xac_has_lean_warning_loop/3, xac_has_lean_warning_p/1, xac_lean_skip_line_comment/3, xac_lean_skip_block_comment/4, xac_lean_skip_str/3, xac_lean_skip_interp_str/3, xac_lean_count_hashes/4, xac_lean_match_hashes_p/4, xac_lean_skip_raw_str/4, xac_lean_scan_ident_end/3, xac_lc_first/1, xac_parse_lisp/1, xac_is_ws/1, xac_is_delim/1, xac_skip_comment/3, xac_skip_str_bytes/3, xac_ascii_tolower/1, xac_match_defmacro_at_p/3, xac_bar_unesc_char/1, xac_defmacro_byte/1, xac_scan_bar_defmacro/5, xac_may_have_defmacro_loop/4, xac_skip_shebang/2, xac_may_have_defmacro_p/1, xac_cleanup_mac/1, xac_maybe_expand_macros/4, xac_find_bad_opt_key/3, xac_expand_macros_allowed_key_p/1, xac_expand_macros_bad_key/2, xac_expand_macros_conflict_err/1, xac_validate_expand_out/3, xac_do_expand_macros/3, xac_emit_air_allowed_key_p/1, xac_emit_air_bad_key/2, xac_emit_air_conflict_err/1, xac_emit_air_args_str/1, xac_do_emit_air/3, xac_find_import_case/4, xac_skip_str_body/3, xac_src_may_have_import_code_p/1, xac_may_have_import_p/1, xac_mod_seg_start_p/1, xac_mod_seg_char_p/1, xac_valid_mod_name_loop/5, xac_valid_mod_name_p/1, xac_split_mod_segs_loop/5, xac_split_mod_segs/1, xac_symlink_p/1, xac_dir_p/1, xac_proc_env_find_loop/5, xac_getenv/1, xac_has_dot_seg_p/1, xac_logical_cwd/0, xac_walk_abs_symlink_stack/2, xac_walk_rel_symlink_stack/2, xac_check_abs_symlink_hit/1, xac_check_rel_symlink_hit/1, xac_mod_path_symlink_hit/1, xac_path_symlink_hit/1, xac_validate_lib_dir/1, xac_probe_mod_segs_loop/2, xac_probe_mod_in_root/2, xac_find_mod_file/3, xac_format_bad_mod_arg/1, xac_check_import_form/4, xac_scan_mod_children/4, xac_scan_ast_mods_loop/4, xac_scan_ast_mods_imports/1, xac_filter_ext_imports_loop/3, xac_format_cycle_loop/3, xac_push_visit_frames/3, xac_scan_file_imports/2, xac_resolve_dfs_loop/8, xac_module_output_alias_loop/3, xac_module_output_alias_p/2, xac_resolve_entry_deps/2, xac_concat_pair_contents_loop/2, xac_prepare_bundled_file/3, xac_cleanup_bundle/1, xac_proper_list_len_loop/2, xac_bang_sym_p/1, xac_unbang_str/1, xac_arrow_sym_p/1, xac_valid_cap_name_p/1, xac_valid_cap_sym_p/1, xac_valid_cap_list_p/1, xac_cap_form_p/1, xac_skip_cap_spec/1, xac_known_prim_type_p/1, xac_tparam_cnt/1, xac_type_hdr_name/1, xac_last_slash_idx/3, xac_parse_imp_alias_only/4, xac_bind_imported_tkeys/5, xac_sym_names_loop/2, xac_apply_imp_types/5, xac_collect_tdecls_loop/5, xac_resolve_imp_tmap_loop/5, xac_type_expr_list_p/2, xac_union_member_list_p/2, xac_or_type_expr_p/2, xac_fn_eff_sym_p/2, xac_fn_eff_list_p/1, xac_fn_eff_syntax_p/1, xac_vec_len_max/0, xac_vec_len_ok_p/1, xac_typed_vec_head_p/1, xac_targ_list_p/2, xac_type_expr_p/2, xac_ret_mentions_result_loop/1, xac_ret_pred_head_p/1, xac_ret_has_refinement_p/3, xac_hdr_result_tparam_p/1, xac_sym_list_has_result_p/1, xac_def_header_p/1, xac_split_contracts_has_ens_p/2, xac_defun_has_ensures_with/2, xac_defun_has_ensures_p/1, xac_is_impl_form_p/1, xac_impl_clauses/1, xac_count_contracts_loop/7, xac_collect_mod_tdecls_state/4, xac_count_contracts_file/1, xac_params_have_refinement_p/1, xac_split_contracts_has_any_p/2, xac_defun_has_any_contract_with/2, xac_is_law_form_p/1, xac_law_binders_valid_p/2, xac_law_form_valid_p/1, xac_verify_project_forms/4, xac_sym_base_name/1, xac_push_vec_elems/3, xac_prune_scan_syms/2, xac_prune_def_name/1, xac_prune_maybe_contract_with/2, xac_prune_maybe_contract_p/1, xac_prune_candidate_with/2, xac_prune_candidate_p/1, xac_prune_mod_tmap/3, xac_prune_split_loop/5, xac_prune_split_body/6, xac_prune_pass/5, xac_prune_fix/3, xac_prune_cand_names/2, xac_prune_export_syms/3, xac_prune_body/7, xac_prune_forms_loop/6, xac_prune_dropped/3, xac_prune_verify_forms/1, xac_prune_verify_file/3, xac_verify_runtime_source/2, xac_count_native_loop/8, xac_count_native_specs_and_laws_file/1, xac_scan_digits_end/3, xac_extract_stat_uint_loop/4, xac_extract_stat_uint/2, xac_extract_stat_uint_last_loop/5, xac_extract_stat_uint_last/2, xac_probe_regular/1, xac_resolve_opt_rules_lean/1, xac_str_list_contains_p/2, xac_str_ends_with_p/2, xac_str_starts_with_p/2, xac_list_count_p/3, xac_count_opt_sound_thms/2, xac_run_opt_for_verify/3, xac_lean_scan_loop/9, xac_spec_suffix_p/1, xac_prelude_thm_p/1, xac_spec_thm_p/1, xac_count_spec_thms/2, xac_count_user_thms/2, xac_count_law_thms/2, xac_count_spec_or_law_thms/2, xac_lean_scan_tokens/1, xac_build_print_axioms_loop/3, xac_allowed_axiom_p/1, xac_split_check_axioms_loop/4, xac_extract_quoted_thm/2, xac_scan_axiom_lines/4, xac_check_all_thms_reported/3, xac_verify_axioms_output/3, xac_verify_opt_cert/4, xac_emit_verify_ok/8, xac_verify_lean_kernel/10, xac_verify_file/11, xac_verify_snapshot/9, xac_run_opt_for_verify_native/4, xac_emit_verify_native_ok/11, xac_verify_native_file/12, xac_verify_native_snapshot/8, xac_verify_native_allowed_key_p/1, xac_verify_native_bad_key/2, xac_verify_native_conflict_err/1, xac_do_verify_native/3, xac_do_verify/3, xac_input_cap/0, xac_all_digits_p/1, xac_all_digits_loop/3, xac_has_prefix_p/2, xac_stream_fd/1, xac_read_stream/2, xac_mat_keys/3, xac_mat_keys_seen/5, xac_seen_key/2, xac_mat_note/3, xac_orig_label/2, xac_fmt_allowed_key_p/1, xac_flag_for_key/2, xac_fmt_bad_key/2, xac_fmt_only_opt_err/1, xac_fmt_conflict_err/1, xac_non_compile_mode_p/1, xac_has_action_after_assemble/1, xac_source_output_conflict_err/1, xac_dispatch/3, xac_dispatch_build/3, xac_rc_snippets/0, xac_rc_must_parse_p/0, xac_rc_must_parse_loop/1, xac_rc_form_count_ok_p/0, xac_rc_same/2, xac_rc_check/1, xac_rc_check_all/2, xac_rc_corpus_path/0, xac_reader_self_test/0, xac_strict_types_conflict_err/1, xac_acr_rt_qos_entry/1, xac_acr_conflict_err/1, xac_daemon_like_mode/1, xac_daemon_dropped_flag/2, xac_daemon_flags_conflict_err/1, xac_no_typecheck_conflict_err/1, xac_output_mode_count/1, xac_first_mt_flag/1, xac_active_non_compile_flag/1, xac_mt_conflict_err/1, xa_cli_main/0]).
 -export_type([xac_strlist/0, xac_opts/0, xac_strset/0, xac_symset/0, xac_strintmap/0, xac_strmap/0, xac_modtypemap/0, xac_dupseenmap/0, xac_strpair/0, xac_result/1, xac_tagged/1]).
 
 %% List of string tokens, paths, or lines.
@@ -1435,12 +1435,11 @@ xac_staging_dir_safe_for_file_p(Dir) ->
         end
     end.
 
-%% Pre-create a private mode-0600 staging file in dir using 122-bit kernel CSPRNG entropy before spawning the compiler.
-%% Returns ('file . path) on success, or nil to fall back to mktemp -d staging (unlinking any partial file created on failure).
+%% Write a private mode-0600 staging file with a kernel CSPRNG name, or return nil for directory staging.
 % local
 % !caps: (!fs !try)
-% -spec xac_alloc_staging_file(string()) -> any().
-xac_alloc_staging_file(Dir) ->
+% -spec xac_alloc_staging_file(string(), string()) -> any().
+xac_alloc_staging_file(Dir, Body) ->
     case ((al_len(Dir) =:= 0) orelse (not al_truthy(xac_staging_dir_safe_for_file_p(Dir)))) of
         true -> nil;
         false ->
@@ -1452,7 +1451,7 @@ xac_alloc_staging_file(Dir) ->
                     case (not al_null(xac_try_lstat(Path))) of
                         true -> nil;
                         false ->
-                            W = al_try(fun() -> bytes_write_file("", Path, 384) end),
+                            W = al_try(fun() -> bytes_write_file(Body, Path, 384) end),
                             case (not (al_at(W, 0) =:= ok)) of
                                 true ->
                                     StFail = xac_try_lstat(Path),
@@ -1469,7 +1468,7 @@ xac_alloc_staging_file(Dir) ->
                                     case ((not (St =:= nil orelse St =:= [])) andalso
                                         al_null(al_nth(3, St)) andalso
                                         ((al_nth(2, St) band 61440) =:= 32768) andalso
-                                        (al_nth(0, St) =:= 0) andalso
+                                        (al_nth(0, St) =:= al_len(Body)) andalso
                                         ((al_nth(2, St) band 511) =:= 384)) of
                                         true -> al_cons(file, Path);
                                         false ->
@@ -1656,6 +1655,7 @@ xac_print_help() ->
     print("  --file <path>             Input .aln source file to compile or extract"),
     print("  --aln-manifest <path>     Manifest file listing .aln sources to compile"),
     print("  --jit-aln <path>          Run in-process W^X JIT directly via native compiler"),
+    print("  --no-macro-cache          Bypass the private macro expansion cache"),
     print("  --sandbox                 Run --jit-aln in Tier 1 hardened in-process sandbox"),
     print("  --safe-jit                Run --jit-aln in Tier 2 OS-isolated seccomp-bpf sandbox (--caps none)"),
     print("  --compile-daemon          Invoke native compiler --compile-daemon"),
@@ -1689,7 +1689,7 @@ xac_print_help() ->
     print("  --acr-rt-qos              Opt-in soft-real-time QoS build: stamps lib/acr_qos.aln enabled (with --acr)"),
     print("  --acr-workers <N>         ACR worker thread count 1..64 (sets ALIEN_ACR_WORKERS=<N>)"),
     print("  --no-actor-fastpath       Disable automatic stock delegation for actor-free programs under --acr"),
-    print("  --target <triple>         Target OS/arch (default: x86-64-linux; aarch64-apple-darwin on a macOS arm64 host)"),
+    print("  --target <triple>         Target OS/arch (default: x86-64-linux)"),
     print("                            Supported: x86-64-linux (x86_64-linux, x86-64), aarch64-linux (arm64-linux, aarch64),"),
     print("                            aarch64-apple-darwin (arm64-apple-darwin, arm64-macos),"),
     print("                            aarch64-apple-ios (arm64-ios), aarch64-apple-ios-sim (arm64-ios-sim),"),
@@ -1697,8 +1697,7 @@ xac_print_help() ->
     print("                            x86-64-linux-android (x86_64-linux-android, android-x64),"),
     print("                            x86-64-pc-windows-msvc (x86_64-pc-windows-msvc, x86-64-windows, win64),"),
     print("                            wasm32-unknown-unknown (wasm32, wasm32-web), wasm32-wasi (wasm32-wasip1)"),
-    print("  --bin, --out-elf <path>   Output ELF64 path (x86-64-linux/aarch64-linux; a clang-linked Mach-O on a macOS host;"),
-    print("                            default: temp file cleaned up after run)"),
+    print("  --bin, --out-elf <path>   Output ELF64 path (x86-64-linux/aarch64-linux; default: temp file cleaned up after run)"),
     print("  --out-obj <path>          Emit a relocatable object: ELF64 .o (Linux/Android), Mach-O .o (Apple),"),
     print("                            COFF .obj (Windows) or a .wasm module (wasm32); zero external tools"),
     print("  --lib                     Library mode (valid with --out-obj/--link-*; required on iOS targets, implied there)"),
@@ -1912,21 +1911,13 @@ xac_non_x64_target_p(Opts) ->
     Tgt = maps:get("target", Opts, nil),
     ((not (Tgt =:= nil orelse Tgt =:= [])) andalso (not (Tgt =:= "x86-64-linux"))).
 
-%% Check whether any object-emission or host-linking output flag is active (including the native macOS temporary
-%% link `darwin-tmp-link`).
+%% Check whether any object-emission or host-linking output flag is active.
 % -spec xac_obj_mode_p(xac_opts()) -> boolean().
 xac_obj_mode_p(Opts) ->
-    case (not al_null(maps:get("out-obj", Opts, nil))) of
-        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-        _ ->
-            case maps:get("darwin-tmp-link", Opts, nil) of
-                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
-                _ ->
-                    ((not al_null(maps:get("link-exe", Opts, nil))) orelse
-                        (not al_null(maps:get("link-shared", Opts, nil))) orelse
-                        (not al_null(maps:get("link-staticlib", Opts, nil))))
-            end
-    end.
+    ((not al_null(maps:get("out-obj", Opts, nil))) orelse
+        (not al_null(maps:get("link-exe", Opts, nil))) orelse
+        (not al_null(maps:get("link-shared", Opts, nil))) orelse
+        (not al_null(maps:get("link-staticlib", Opts, nil)))).
 
 %% Check whether library mode is active (explicit --lib, iOS target, or --link-shared/--link-staticlib).
 % -spec xac_effective_lib_p(xac_opts()) -> boolean().
@@ -2342,200 +2333,203 @@ xac_parse_args_loop(Args, Opts) ->
                             true -> xac_take_str(A, Rest, Opts, "manifest");
                             false -> case (A =:= "--jit-aln") of
                                 true -> xac_take_str(A, Rest, Opts, "jit-aln");
-                                false -> case (A =:= "--reader-self-test") of
-                                    true -> xac_parse_args_loop(Rest, al_put(Opts, "reader-self-test", true));
-                                    false -> case (A =:= "--sandbox") of
-                                        true -> xac_parse_args_loop(Rest, al_put(Opts, "sandbox", true));
-                                        false -> case (A =:= "--safe-jit") of
-                                            true -> xac_parse_args_loop(Rest, al_put(Opts, "safe-jit", true));
-                                            false -> case (A =:= "--timeout-ms") of
-                                                true -> xac_take_uint(A, Rest, Opts, "timeout-ms");
-                                                false -> case (A =:= "--compile-daemon") of
-                                                    true -> xac_parse_args_loop(Rest, al_put(Opts, "compile-daemon", true));
-                                                    false -> case (A =:= "--daemon-input") of
-                                                        true -> xac_take_str(A, Rest, Opts, "daemon-input");
-                                                        false -> case (A =:= "--daemon-start") of
-                                                            true -> xac_parse_args_loop(Rest, al_put(Opts, "daemon-start", true));
-                                                            false -> case (A =:= "--daemon-stop") of
-                                                                true -> xac_parse_args_loop(Rest, al_put(Opts, "daemon-stop", true));
-                                                                false -> case (A =:= "--daemon-status") of
-                                                                    true -> xac_parse_args_loop(Rest, al_put(Opts, "daemon-status", true));
-                                                                    false -> case (A =:= "--daemon-dir") of
-                                                                        true -> xac_take_str(A, Rest, Opts, "daemon-dir");
-                                                                        false -> case (A =:= "--fast") of
-                                                                            true -> xac_parse_args_loop(Rest, al_put(Opts, "fast", true));
-                                                                            false -> case (A =:= "--eval-fast") of
-                                                                                true -> xac_take_str(A, Rest, Opts, "eval-fast");
-                                                                                false -> case (A =:= "--max-bytes") of
-                                                                                    true -> xac_take_uint(A, Rest, Opts, "max-bytes");
-                                                                                    false -> case (A =:= "--max-steps") of
-                                                                                        true -> xac_take_uint(A, Rest, Opts, "max-steps");
-                                                                                        false -> case (A =:= "--verify") of
-                                                                                            true -> xac_parse_args_loop(Rest, al_put(Opts, "verify", true));
-                                                                                            false -> case (A =:= "--verify-native") of
-                                                                                                true -> xac_parse_args_loop(Rest, al_put(Opts, "verify-native", true));
-                                                                                                false -> case ((A =:= "--expand-macros") orelse (A =:= "--macroexpand")) of
-                                                                                                    true -> xac_parse_args_loop(Rest, al_put(Opts, "expand-macros", true));
-                                                                                                    false -> case (A =:= "--emit-air") of
-                                                                                                        true -> xac_parse_args_loop(Rest, al_put(Opts, "emit-air", true));
-                                                                                                        false -> case (A =:= "--emit-air-l") of
-                                                                                                            true -> xac_parse_args_loop(Rest, al_put(Opts, "emit-air-l", true));
-                                                                                                            false -> case (A =:= "--native") of
-                                                                                                                true -> xac_parse_args_loop(Rest, al_put(Opts, "native", true));
-                                                                                                                false -> case (A =:= "--verify-bin") of
-                                                                                                                    true -> xac_take_str(A, Rest, Opts, "verify-bin");
-                                                                                                                    false -> case (A =:= "--trace") of
-                                                                                                                        true -> xac_take_str(A, Rest, Opts, "trace");
-                                                                                                                        false -> case (A =:= "--json") of
-                                                                                                                            true -> xac_parse_args_loop(Rest, al_put(Opts, "json", true));
-                                                                                                                            false -> case (A =:= "--setup-git-diff") of
-                                                                                                                                true -> xac_take_git_diff(Rest, Opts);
-                                                                                                                                false -> case (A =:= "--dry-run") of
-                                                                                                                                    true -> xac_parse_args_loop(Rest, al_put(Opts, "dry-run", true));
-                                                                                                                                    false -> case (A =:= "--check-contracts") of
-                                                                                                                                        true -> xac_parse_args_loop(Rest, al_put(Opts, "check-contracts", true));
-                                                                                                                                        false -> case (A =:= "--no-typecheck") of
-                                                                                                                                            true -> xac_parse_args_loop(Rest, al_put(Opts, "no-typecheck", true));
-                                                                                                                                            false -> case (A =:= "--strict-types") of
-                                                                                                                                                true -> xac_parse_args_loop(Rest, al_put(Opts, "strict-types", true));
-                                                                                                                                                false -> case (A =:= "--caps") of
-                                                                                                                                                    true -> xac_take_caps(Rest, Opts);
-                                                                                                                                                    false -> case (A =:= "--acr") of
-                                                                                                                                                        true -> xac_parse_args_loop(Rest, al_put(al_put(Opts, "acr", true), "runtime-set", true));
-                                                                                                                                                        false -> case (A =:= "--runtime") of
-                                                                                                                                                            true -> xac_take_runtime(Rest, Opts);
-                                                                                                                                                            false -> case al_truthy(xac_starts_with_p(A, "--runtime=")) of
-                                                                                                                                                                true -> xac_set_runtime(al_sub(A, 10, al_len(A)), Rest, Opts);
-                                                                                                                                                                false -> case (A =:= "--acr-coop") of
-                                                                                                                                                                    true -> xac_parse_args_loop(Rest, al_put(Opts, "acr-coop", true));
-                                                                                                                                                                    false -> case (A =:= "--acr-rt-qos") of
-                                                                                                                                                                        true -> xac_parse_args_loop(Rest, al_put(Opts, "acr-rt-qos", true));
-                                                                                                                                                                        false -> case (A =:= "--acr-workers") of
-                                                                                                                                                                            true -> xac_take_acr_workers(Rest, Opts);
-                                                                                                                                                                            false -> case al_truthy(xac_starts_with_p(A, "--acr-workers=")) of
-                                                                                                                                                                                true -> xac_set_acr_workers(al_sub(A, 14, al_len(A)), Rest, Opts);
-                                                                                                                                                                                false -> case (A =:= "--no-actor-fastpath") of
-                                                                                                                                                                                    true -> xac_parse_args_loop(Rest, al_put(Opts, "no-actor-fastpath", true));
-                                                                                                                                                                                    false -> case (A =:= "--target") of
-                                                                                                                                                                                        true -> xac_take_target(Rest, Opts);
-                                                                                                                                                                                        false -> case ((A =:= "--bin") orelse (A =:= "--out-elf")) of
-                                                                                                                                                                                            true -> xac_take_str(A, Rest, Opts, "bin");
-                                                                                                                                                                                            false -> case (A =:= "--out-obj") of
-                                                                                                                                                                                                true -> xac_take_str(A, Rest, Opts, "out-obj");
-                                                                                                                                                                                                false -> case (A =:= "--lib") of
-                                                                                                                                                                                                    true -> xac_parse_args_loop(Rest, al_put(Opts, "lib", true));
-                                                                                                                                                                                                    false -> case (A =:= "--lib-prefix") of
-                                                                                                                                                                                                        true -> xac_take_lib_prefix(Rest, Opts);
-                                                                                                                                                                                                        false -> case (A =:= "--emit-header") of
-                                                                                                                                                                                                            true -> xac_take_str(A, Rest, Opts, "emit-header");
-                                                                                                                                                                                                            false -> case (A =:= "--emit-modulemap") of
-                                                                                                                                                                                                                true -> xac_take_str(A, Rest, Opts, "emit-modulemap");
-                                                                                                                                                                                                                false -> case (A =:= "--android-api") of
-                                                                                                                                                                                                                    true -> xac_take_android_api(Rest, Opts);
-                                                                                                                                                                                                                    false -> case (A =:= "--minos") of
-                                                                                                                                                                                                                        true -> xac_take_apple_ver(A, Rest, Opts, "minos");
-                                                                                                                                                                                                                        false -> case (A =:= "--sdk-version") of
-                                                                                                                                                                                                                            true -> xac_take_apple_ver(A, Rest, Opts, "sdk-version");
-                                                                                                                                                                                                                            false -> case (A =:= "--link-exe") of
-                                                                                                                                                                                                                                true -> xac_take_str(A, Rest, Opts, "link-exe");
-                                                                                                                                                                                                                                false -> case (A =:= "--link-shared") of
-                                                                                                                                                                                                                                    true -> xac_take_str(A, Rest, Opts, "link-shared");
-                                                                                                                                                                                                                                    false -> case (A =:= "--link-staticlib") of
-                                                                                                                                                                                                                                        true -> xac_take_str(A, Rest, Opts, "link-staticlib");
-                                                                                                                                                                                                                                        false -> case (A =:= "--link-lib") of
-                                                                                                                                                                                                                                            true -> xac_take_link_arg(A, Rest, Opts, "link-libs-rev");
-                                                                                                                                                                                                                                            false -> case (A =:= "--link-dir") of
-                                                                                                                                                                                                                                                true -> xac_take_link_arg(A, Rest, Opts, "link-dirs-rev");
-                                                                                                                                                                                                                                                false -> case ((A =:= "--native-compiler") orelse (A =:= "--compiler")) of
-                                                                                                                                                                                                                                                    true -> xac_take_str(A, Rest, Opts, "compiler");
-                                                                                                                                                                                                                                                    false -> case (A =:= "--xao-cache") of
-                                                                                                                                                                                                                                                        true -> xac_take_str(A, Rest, Opts, "xao-cache");
-                                                                                                                                                                                                                                                        false -> case (A =:= "--auto-xao") of
-                                                                                                                                                                                                                                                            true -> xac_parse_args_loop(Rest, al_put(Opts, "auto-xao", true));
-                                                                                                                                                                                                                                                            false -> case (A =:= "--lib-dir") of
-                                                                                                                                                                                                                                                                true -> xac_take_str(A, Rest, Opts, "lib-dir");
-                                                                                                                                                                                                                                                                false -> case (A =:= "--xao-linker") of
-                                                                                                                                                                                                                                                                    true -> xac_take_str(A, Rest, Opts, "xao-linker");
-                                                                                                                                                                                                                                                                    false -> case (A =:= "--workers") of
-                                                                                                                                                                                                                                                                        true -> xac_take_uint(A, Rest, Opts, "workers");
-                                                                                                                                                                                                                                                                        false -> case ((A =:= "--run") orelse (A =:= "--call")) of
-                                                                                                                                                                                                                                                                            true -> xac_take_str(A, Rest, Opts, "run");
-                                                                                                                                                                                                                                                                            false -> case (A =:= "--args") of
-                                                                                                                                                                                                                                                                                true -> xac_take_str(A, Rest, Opts, "args");
-                                                                                                                                                                                                                                                                                false -> case (A =:= "--file-arg") of
-                                                                                                                                                                                                                                                                                    true -> xac_take_str(A, Rest, Opts, "file-arg");
-                                                                                                                                                                                                                                                                                    false -> case (A =:= "--aln-file-arg") of
-                                                                                                                                                                                                                                                                                        true -> xac_take_str(A, Rest, Opts, "aln-file-arg");
-                                                                                                                                                                                                                                                                                        false -> case (A =:= "--raw") of
-                                                                                                                                                                                                                                                                                            true -> xac_parse_args_loop(Rest, al_put(Opts, "raw", true));
-                                                                                                                                                                                                                                                                                            false -> case (A =:= "--format-program") of
-                                                                                                                                                                                                                                                                                                true -> xac_parse_args_loop(Rest, al_put(Opts, "format-program", true));
-                                                                                                                                                                                                                                                                                                false -> case (A =:= "--bench") of
-                                                                                                                                                                                                                                                                                                    true -> xac_take_uint(A, Rest, Opts, "bench");
-                                                                                                                                                                                                                                                                                                    false -> case (A =:= "--gc-stats") of
-                                                                                                                                                                                                                                                                                                        true -> xac_parse_args_loop(Rest, al_put(Opts, "gc-stats", true));
-                                                                                                                                                                                                                                                                                                        false -> case (A =:= "--gc-size") of
-                                                                                                                                                                                                                                                                                                            true -> xac_take_gc_size(A, Rest, Opts);
-                                                                                                                                                                                                                                                                                                            false -> case (A =:= "--opt") of
-                                                                                                                                                                                                                                                                                                                true -> xac_parse_args_loop(Rest, al_put(Opts, "opt", true));
-                                                                                                                                                                                                                                                                                                                false -> case (A =:= "--opt-laws") of
-                                                                                                                                                                                                                                                                                                                    true -> xac_take_str(A, Rest, Opts, "opt-laws");
-                                                                                                                                                                                                                                                                                                                    false -> case (A =:= "--opt-stats") of
-                                                                                                                                                                                                                                                                                                                        true -> xac_parse_args_loop(Rest, al_put(Opts, "opt-stats", true));
-                                                                                                                                                                                                                                                                                                                        false -> case (A =:= "--opt-bin") of
-                                                                                                                                                                                                                                                                                                                            true -> xac_take_str(A, Rest, Opts, "opt-bin");
-                                                                                                                                                                                                                                                                                                                            false -> case (A =:= "--lean") of
-                                                                                                                                                                                                                                                                                                                                true -> xac_parse_args_loop(Rest, al_put(Opts, "lean", true));
-                                                                                                                                                                                                                                                                                                                                false -> case ((A =:= "--lean-out") orelse (A =:= "--out")) of
-                                                                                                                                                                                                                                                                                                                                    true -> xac_take_str(A, Rest, al_put(Opts, "lean-out-flag", A), "lean-out");
-                                                                                                                                                                                                                                                                                                                                    false -> case ((A =:= "--lean-module") orelse (A =:= "--module")) of
-                                                                                                                                                                                                                                                                                                                                        true -> xac_take_str(A, Rest, Opts, "lean-module");
-                                                                                                                                                                                                                                                                                                                                        false -> case (A =:= "--lean-bin") of
-                                                                                                                                                                                                                                                                                                                                            true -> xac_take_str(A, Rest, Opts, "lean-bin");
-                                                                                                                                                                                                                                                                                                                                            false -> case (A =:= "--render") of
-                                                                                                                                                                                                                                                                                                                                                true -> xac_take_render(Rest, Opts);
-                                                                                                                                                                                                                                                                                                                                                false -> case (A =:= "--render-bin") of
-                                                                                                                                                                                                                                                                                                                                                    true -> xac_take_str(A, Rest, Opts, "render-bin");
-                                                                                                                                                                                                                                                                                                                                                    false -> case (A =:= "--annotate") of
-                                                                                                                                                                                                                                                                                                                                                        true -> xac_parse_args_loop(Rest, al_put(Opts, "annotate", true));
-                                                                                                                                                                                                                                                                                                                                                        false -> case (A =:= "--render-out") of
-                                                                                                                                                                                                                                                                                                                                                            true -> xac_take_str(A, Rest, al_put(Opts, "lean-out-flag", A), "lean-out");
-                                                                                                                                                                                                                                                                                                                                                            false -> case (A =:= "--fmt") of
-                                                                                                                                                                                                                                                                                                                                                                true -> xac_parse_args_loop(Rest, al_put(Opts, "fmt", true));
-                                                                                                                                                                                                                                                                                                                                                                false -> case ((A =:= "--fmt-in-place") orelse (A =:= "-i")) of
-                                                                                                                                                                                                                                                                                                                                                                    true -> xac_parse_args_loop(Rest, al_put(al_put(Opts, "fmt", true), "fmt-in-place", true));
-                                                                                                                                                                                                                                                                                                                                                                    false -> case (A =:= "--fmt-check") of
-                                                                                                                                                                                                                                                                                                                                                                        true -> xac_parse_args_loop(Rest, al_put(al_put(Opts, "fmt", true), "fmt-check", true));
-                                                                                                                                                                                                                                                                                                                                                                        false -> case (A =:= "--fmt-bin") of
-                                                                                                                                                                                                                                                                                                                                                                            true -> xac_take_str(A, Rest, Opts, "fmt-bin");
-                                                                                                                                                                                                                                                                                                                                                                            false -> case (A =:= "--no-letstar") of
-                                                                                                                                                                                                                                                                                                                                                                                true -> xac_parse_args_loop(Rest, al_put(Opts, "no-letstar", true));
-                                                                                                                                                                                                                                                                                                                                                                                false -> case (A =:= "--no-thread") of
-                                                                                                                                                                                                                                                                                                                                                                                    true -> xac_parse_args_loop(Rest, al_put(Opts, "no-thread", true));
-                                                                                                                                                                                                                                                                                                                                                                                    false -> case (A =:= "--no-cond") of
-                                                                                                                                                                                                                                                                                                                                                                                        true -> xac_parse_args_loop(Rest, al_put(Opts, "no-cond", true));
-                                                                                                                                                                                                                                                                                                                                                                                        false -> case (A =:= "--no-and") of
-                                                                                                                                                                                                                                                                                                                                                                                            true -> xac_parse_args_loop(Rest, al_put(Opts, "no-and", true));
-                                                                                                                                                                                                                                                                                                                                                                                            false -> case (A =:= "--stats") of
-                                                                                                                                                                                                                                                                                                                                                                                                true -> xac_parse_args_loop(Rest, al_put(Opts, "stats", true));
-                                                                                                                                                                                                                                                                                                                                                                                                false -> case (A =:= "--shake") of
-                                                                                                                                                                                                                                                                                                                                                                                                    true -> xac_parse_args_loop(Rest, al_put(al_put(Opts, "shake", true), "no-shake", nil));
-                                                                                                                                                                                                                                                                                                                                                                                                    false -> case (A =:= "--no-shake") of
-                                                                                                                                                                                                                                                                                                                                                                                                        true -> xac_parse_args_loop(Rest, al_put(al_put(Opts, "shake", nil), "no-shake", true));
-                                                                                                                                                                                                                                                                                                                                                                                                        false -> case ((A =:= "-O2") orelse (A =:= "--O2")) of
-                                                                                                                                                                                                                                                                                                                                                                                                            true -> xac_parse_args_loop(Rest, al_put(Opts, "o2", true));
-                                                                                                                                                                                                                                                                                                                                                                                                            false -> case ((A =:= "-O1") orelse (A =:= "--O1")) of
-                                                                                                                                                                                                                                                                                                                                                                                                                true -> xac_parse_args_loop(Rest, al_put(al_put(Opts, "o2", nil), "o1-set", true));
-                                                                                                                                                                                                                                                                                                                                                                                                                false -> case (A =:= "--profile") of
-                                                                                                                                                                                                                                                                                                                                                                                                                    true -> xac_parse_args_loop(Rest, al_put(Opts, "profile", true));
-                                                                                                                                                                                                                                                                                                                                                                                                                    false -> case (A =:= "--profile-json") of
-                                                                                                                                                                                                                                                                                                                                                                                                                        true -> xac_parse_args_loop(Rest, al_put(al_put(Opts, "profile", true), "profile-json", true));
-                                                                                                                                                                                                                                                                                                                                                                                                                        false -> case (A =:= "--") of
-                                                                                                                                                                                                                                                                                                                                                                                                                            true -> case (Rest =:= nil orelse Rest =:= []) of
-                                                                                                                                                                                                                                                                                                                                                                                                                                true -> al_cons(true, Opts);
-                                                                                                                                                                                                                                                                                                                                                                                                                                false -> al_cons(nil, ("arguments after -- are not supported (they would be silently ignored): " ++ al_car(Rest) ++ " (use --args for function arguments)"))
-                                                                                                                                                                                                                                                                                                                                                                                                                            end;
-                                                                                                                                                                                                                                                                                                                                                                                                                            false -> al_cons(nil, ("unknown argument: " ++ A))
+                                false -> case (A =:= "--no-macro-cache") of
+                                    true -> xac_parse_args_loop(Rest, al_put(Opts, "no-macro-cache", true));
+                                    false -> case (A =:= "--reader-self-test") of
+                                        true -> xac_parse_args_loop(Rest, al_put(Opts, "reader-self-test", true));
+                                        false -> case (A =:= "--sandbox") of
+                                            true -> xac_parse_args_loop(Rest, al_put(Opts, "sandbox", true));
+                                            false -> case (A =:= "--safe-jit") of
+                                                true -> xac_parse_args_loop(Rest, al_put(Opts, "safe-jit", true));
+                                                false -> case (A =:= "--timeout-ms") of
+                                                    true -> xac_take_uint(A, Rest, Opts, "timeout-ms");
+                                                    false -> case (A =:= "--compile-daemon") of
+                                                        true -> xac_parse_args_loop(Rest, al_put(Opts, "compile-daemon", true));
+                                                        false -> case (A =:= "--daemon-input") of
+                                                            true -> xac_take_str(A, Rest, Opts, "daemon-input");
+                                                            false -> case (A =:= "--daemon-start") of
+                                                                true -> xac_parse_args_loop(Rest, al_put(Opts, "daemon-start", true));
+                                                                false -> case (A =:= "--daemon-stop") of
+                                                                    true -> xac_parse_args_loop(Rest, al_put(Opts, "daemon-stop", true));
+                                                                    false -> case (A =:= "--daemon-status") of
+                                                                        true -> xac_parse_args_loop(Rest, al_put(Opts, "daemon-status", true));
+                                                                        false -> case (A =:= "--daemon-dir") of
+                                                                            true -> xac_take_str(A, Rest, Opts, "daemon-dir");
+                                                                            false -> case (A =:= "--fast") of
+                                                                                true -> xac_parse_args_loop(Rest, al_put(Opts, "fast", true));
+                                                                                false -> case (A =:= "--eval-fast") of
+                                                                                    true -> xac_take_str(A, Rest, Opts, "eval-fast");
+                                                                                    false -> case (A =:= "--max-bytes") of
+                                                                                        true -> xac_take_uint(A, Rest, Opts, "max-bytes");
+                                                                                        false -> case (A =:= "--max-steps") of
+                                                                                            true -> xac_take_uint(A, Rest, Opts, "max-steps");
+                                                                                            false -> case (A =:= "--verify") of
+                                                                                                true -> xac_parse_args_loop(Rest, al_put(Opts, "verify", true));
+                                                                                                false -> case (A =:= "--verify-native") of
+                                                                                                    true -> xac_parse_args_loop(Rest, al_put(Opts, "verify-native", true));
+                                                                                                    false -> case ((A =:= "--expand-macros") orelse (A =:= "--macroexpand")) of
+                                                                                                        true -> xac_parse_args_loop(Rest, al_put(Opts, "expand-macros", true));
+                                                                                                        false -> case (A =:= "--emit-air") of
+                                                                                                            true -> xac_parse_args_loop(Rest, al_put(Opts, "emit-air", true));
+                                                                                                            false -> case (A =:= "--emit-air-l") of
+                                                                                                                true -> xac_parse_args_loop(Rest, al_put(Opts, "emit-air-l", true));
+                                                                                                                false -> case (A =:= "--native") of
+                                                                                                                    true -> xac_parse_args_loop(Rest, al_put(Opts, "native", true));
+                                                                                                                    false -> case (A =:= "--verify-bin") of
+                                                                                                                        true -> xac_take_str(A, Rest, Opts, "verify-bin");
+                                                                                                                        false -> case (A =:= "--trace") of
+                                                                                                                            true -> xac_take_str(A, Rest, Opts, "trace");
+                                                                                                                            false -> case (A =:= "--json") of
+                                                                                                                                true -> xac_parse_args_loop(Rest, al_put(Opts, "json", true));
+                                                                                                                                false -> case (A =:= "--setup-git-diff") of
+                                                                                                                                    true -> xac_take_git_diff(Rest, Opts);
+                                                                                                                                    false -> case (A =:= "--dry-run") of
+                                                                                                                                        true -> xac_parse_args_loop(Rest, al_put(Opts, "dry-run", true));
+                                                                                                                                        false -> case (A =:= "--check-contracts") of
+                                                                                                                                            true -> xac_parse_args_loop(Rest, al_put(Opts, "check-contracts", true));
+                                                                                                                                            false -> case (A =:= "--no-typecheck") of
+                                                                                                                                                true -> xac_parse_args_loop(Rest, al_put(Opts, "no-typecheck", true));
+                                                                                                                                                false -> case (A =:= "--strict-types") of
+                                                                                                                                                    true -> xac_parse_args_loop(Rest, al_put(Opts, "strict-types", true));
+                                                                                                                                                    false -> case (A =:= "--caps") of
+                                                                                                                                                        true -> xac_take_caps(Rest, Opts);
+                                                                                                                                                        false -> case (A =:= "--acr") of
+                                                                                                                                                            true -> xac_parse_args_loop(Rest, al_put(al_put(Opts, "acr", true), "runtime-set", true));
+                                                                                                                                                            false -> case (A =:= "--runtime") of
+                                                                                                                                                                true -> xac_take_runtime(Rest, Opts);
+                                                                                                                                                                false -> case al_truthy(xac_starts_with_p(A, "--runtime=")) of
+                                                                                                                                                                    true -> xac_set_runtime(al_sub(A, 10, al_len(A)), Rest, Opts);
+                                                                                                                                                                    false -> case (A =:= "--acr-coop") of
+                                                                                                                                                                        true -> xac_parse_args_loop(Rest, al_put(Opts, "acr-coop", true));
+                                                                                                                                                                        false -> case (A =:= "--acr-rt-qos") of
+                                                                                                                                                                            true -> xac_parse_args_loop(Rest, al_put(Opts, "acr-rt-qos", true));
+                                                                                                                                                                            false -> case (A =:= "--acr-workers") of
+                                                                                                                                                                                true -> xac_take_acr_workers(Rest, Opts);
+                                                                                                                                                                                false -> case al_truthy(xac_starts_with_p(A, "--acr-workers=")) of
+                                                                                                                                                                                    true -> xac_set_acr_workers(al_sub(A, 14, al_len(A)), Rest, Opts);
+                                                                                                                                                                                    false -> case (A =:= "--no-actor-fastpath") of
+                                                                                                                                                                                        true -> xac_parse_args_loop(Rest, al_put(Opts, "no-actor-fastpath", true));
+                                                                                                                                                                                        false -> case (A =:= "--target") of
+                                                                                                                                                                                            true -> xac_take_target(Rest, Opts);
+                                                                                                                                                                                            false -> case ((A =:= "--bin") orelse (A =:= "--out-elf")) of
+                                                                                                                                                                                                true -> xac_take_str(A, Rest, Opts, "bin");
+                                                                                                                                                                                                false -> case (A =:= "--out-obj") of
+                                                                                                                                                                                                    true -> xac_take_str(A, Rest, Opts, "out-obj");
+                                                                                                                                                                                                    false -> case (A =:= "--lib") of
+                                                                                                                                                                                                        true -> xac_parse_args_loop(Rest, al_put(Opts, "lib", true));
+                                                                                                                                                                                                        false -> case (A =:= "--lib-prefix") of
+                                                                                                                                                                                                            true -> xac_take_lib_prefix(Rest, Opts);
+                                                                                                                                                                                                            false -> case (A =:= "--emit-header") of
+                                                                                                                                                                                                                true -> xac_take_str(A, Rest, Opts, "emit-header");
+                                                                                                                                                                                                                false -> case (A =:= "--emit-modulemap") of
+                                                                                                                                                                                                                    true -> xac_take_str(A, Rest, Opts, "emit-modulemap");
+                                                                                                                                                                                                                    false -> case (A =:= "--android-api") of
+                                                                                                                                                                                                                        true -> xac_take_android_api(Rest, Opts);
+                                                                                                                                                                                                                        false -> case (A =:= "--minos") of
+                                                                                                                                                                                                                            true -> xac_take_apple_ver(A, Rest, Opts, "minos");
+                                                                                                                                                                                                                            false -> case (A =:= "--sdk-version") of
+                                                                                                                                                                                                                                true -> xac_take_apple_ver(A, Rest, Opts, "sdk-version");
+                                                                                                                                                                                                                                false -> case (A =:= "--link-exe") of
+                                                                                                                                                                                                                                    true -> xac_take_str(A, Rest, Opts, "link-exe");
+                                                                                                                                                                                                                                    false -> case (A =:= "--link-shared") of
+                                                                                                                                                                                                                                        true -> xac_take_str(A, Rest, Opts, "link-shared");
+                                                                                                                                                                                                                                        false -> case (A =:= "--link-staticlib") of
+                                                                                                                                                                                                                                            true -> xac_take_str(A, Rest, Opts, "link-staticlib");
+                                                                                                                                                                                                                                            false -> case (A =:= "--link-lib") of
+                                                                                                                                                                                                                                                true -> xac_take_link_arg(A, Rest, Opts, "link-libs-rev");
+                                                                                                                                                                                                                                                false -> case (A =:= "--link-dir") of
+                                                                                                                                                                                                                                                    true -> xac_take_link_arg(A, Rest, Opts, "link-dirs-rev");
+                                                                                                                                                                                                                                                    false -> case ((A =:= "--native-compiler") orelse (A =:= "--compiler")) of
+                                                                                                                                                                                                                                                        true -> xac_take_str(A, Rest, Opts, "compiler");
+                                                                                                                                                                                                                                                        false -> case (A =:= "--xao-cache") of
+                                                                                                                                                                                                                                                            true -> xac_take_str(A, Rest, Opts, "xao-cache");
+                                                                                                                                                                                                                                                            false -> case (A =:= "--auto-xao") of
+                                                                                                                                                                                                                                                                true -> xac_parse_args_loop(Rest, al_put(Opts, "auto-xao", true));
+                                                                                                                                                                                                                                                                false -> case (A =:= "--lib-dir") of
+                                                                                                                                                                                                                                                                    true -> xac_take_str(A, Rest, Opts, "lib-dir");
+                                                                                                                                                                                                                                                                    false -> case (A =:= "--xao-linker") of
+                                                                                                                                                                                                                                                                        true -> xac_take_str(A, Rest, Opts, "xao-linker");
+                                                                                                                                                                                                                                                                        false -> case (A =:= "--workers") of
+                                                                                                                                                                                                                                                                            true -> xac_take_uint(A, Rest, Opts, "workers");
+                                                                                                                                                                                                                                                                            false -> case ((A =:= "--run") orelse (A =:= "--call")) of
+                                                                                                                                                                                                                                                                                true -> xac_take_str(A, Rest, Opts, "run");
+                                                                                                                                                                                                                                                                                false -> case (A =:= "--args") of
+                                                                                                                                                                                                                                                                                    true -> xac_take_str(A, Rest, Opts, "args");
+                                                                                                                                                                                                                                                                                    false -> case (A =:= "--file-arg") of
+                                                                                                                                                                                                                                                                                        true -> xac_take_str(A, Rest, Opts, "file-arg");
+                                                                                                                                                                                                                                                                                        false -> case (A =:= "--aln-file-arg") of
+                                                                                                                                                                                                                                                                                            true -> xac_take_str(A, Rest, Opts, "aln-file-arg");
+                                                                                                                                                                                                                                                                                            false -> case (A =:= "--raw") of
+                                                                                                                                                                                                                                                                                                true -> xac_parse_args_loop(Rest, al_put(Opts, "raw", true));
+                                                                                                                                                                                                                                                                                                false -> case (A =:= "--format-program") of
+                                                                                                                                                                                                                                                                                                    true -> xac_parse_args_loop(Rest, al_put(Opts, "format-program", true));
+                                                                                                                                                                                                                                                                                                    false -> case (A =:= "--bench") of
+                                                                                                                                                                                                                                                                                                        true -> xac_take_uint(A, Rest, Opts, "bench");
+                                                                                                                                                                                                                                                                                                        false -> case (A =:= "--gc-stats") of
+                                                                                                                                                                                                                                                                                                            true -> xac_parse_args_loop(Rest, al_put(Opts, "gc-stats", true));
+                                                                                                                                                                                                                                                                                                            false -> case (A =:= "--gc-size") of
+                                                                                                                                                                                                                                                                                                                true -> xac_take_gc_size(A, Rest, Opts);
+                                                                                                                                                                                                                                                                                                                false -> case (A =:= "--opt") of
+                                                                                                                                                                                                                                                                                                                    true -> xac_parse_args_loop(Rest, al_put(Opts, "opt", true));
+                                                                                                                                                                                                                                                                                                                    false -> case (A =:= "--opt-laws") of
+                                                                                                                                                                                                                                                                                                                        true -> xac_take_str(A, Rest, Opts, "opt-laws");
+                                                                                                                                                                                                                                                                                                                        false -> case (A =:= "--opt-stats") of
+                                                                                                                                                                                                                                                                                                                            true -> xac_parse_args_loop(Rest, al_put(Opts, "opt-stats", true));
+                                                                                                                                                                                                                                                                                                                            false -> case (A =:= "--opt-bin") of
+                                                                                                                                                                                                                                                                                                                                true -> xac_take_str(A, Rest, Opts, "opt-bin");
+                                                                                                                                                                                                                                                                                                                                false -> case (A =:= "--lean") of
+                                                                                                                                                                                                                                                                                                                                    true -> xac_parse_args_loop(Rest, al_put(Opts, "lean", true));
+                                                                                                                                                                                                                                                                                                                                    false -> case ((A =:= "--lean-out") orelse (A =:= "--out")) of
+                                                                                                                                                                                                                                                                                                                                        true -> xac_take_str(A, Rest, al_put(Opts, "lean-out-flag", A), "lean-out");
+                                                                                                                                                                                                                                                                                                                                        false -> case ((A =:= "--lean-module") orelse (A =:= "--module")) of
+                                                                                                                                                                                                                                                                                                                                            true -> xac_take_str(A, Rest, Opts, "lean-module");
+                                                                                                                                                                                                                                                                                                                                            false -> case (A =:= "--lean-bin") of
+                                                                                                                                                                                                                                                                                                                                                true -> xac_take_str(A, Rest, Opts, "lean-bin");
+                                                                                                                                                                                                                                                                                                                                                false -> case (A =:= "--render") of
+                                                                                                                                                                                                                                                                                                                                                    true -> xac_take_render(Rest, Opts);
+                                                                                                                                                                                                                                                                                                                                                    false -> case (A =:= "--render-bin") of
+                                                                                                                                                                                                                                                                                                                                                        true -> xac_take_str(A, Rest, Opts, "render-bin");
+                                                                                                                                                                                                                                                                                                                                                        false -> case (A =:= "--annotate") of
+                                                                                                                                                                                                                                                                                                                                                            true -> xac_parse_args_loop(Rest, al_put(Opts, "annotate", true));
+                                                                                                                                                                                                                                                                                                                                                            false -> case (A =:= "--render-out") of
+                                                                                                                                                                                                                                                                                                                                                                true -> xac_take_str(A, Rest, al_put(Opts, "lean-out-flag", A), "lean-out");
+                                                                                                                                                                                                                                                                                                                                                                false -> case (A =:= "--fmt") of
+                                                                                                                                                                                                                                                                                                                                                                    true -> xac_parse_args_loop(Rest, al_put(Opts, "fmt", true));
+                                                                                                                                                                                                                                                                                                                                                                    false -> case ((A =:= "--fmt-in-place") orelse (A =:= "-i")) of
+                                                                                                                                                                                                                                                                                                                                                                        true -> xac_parse_args_loop(Rest, al_put(al_put(Opts, "fmt", true), "fmt-in-place", true));
+                                                                                                                                                                                                                                                                                                                                                                        false -> case (A =:= "--fmt-check") of
+                                                                                                                                                                                                                                                                                                                                                                            true -> xac_parse_args_loop(Rest, al_put(al_put(Opts, "fmt", true), "fmt-check", true));
+                                                                                                                                                                                                                                                                                                                                                                            false -> case (A =:= "--fmt-bin") of
+                                                                                                                                                                                                                                                                                                                                                                                true -> xac_take_str(A, Rest, Opts, "fmt-bin");
+                                                                                                                                                                                                                                                                                                                                                                                false -> case (A =:= "--no-letstar") of
+                                                                                                                                                                                                                                                                                                                                                                                    true -> xac_parse_args_loop(Rest, al_put(Opts, "no-letstar", true));
+                                                                                                                                                                                                                                                                                                                                                                                    false -> case (A =:= "--no-thread") of
+                                                                                                                                                                                                                                                                                                                                                                                        true -> xac_parse_args_loop(Rest, al_put(Opts, "no-thread", true));
+                                                                                                                                                                                                                                                                                                                                                                                        false -> case (A =:= "--no-cond") of
+                                                                                                                                                                                                                                                                                                                                                                                            true -> xac_parse_args_loop(Rest, al_put(Opts, "no-cond", true));
+                                                                                                                                                                                                                                                                                                                                                                                            false -> case (A =:= "--no-and") of
+                                                                                                                                                                                                                                                                                                                                                                                                true -> xac_parse_args_loop(Rest, al_put(Opts, "no-and", true));
+                                                                                                                                                                                                                                                                                                                                                                                                false -> case (A =:= "--stats") of
+                                                                                                                                                                                                                                                                                                                                                                                                    true -> xac_parse_args_loop(Rest, al_put(Opts, "stats", true));
+                                                                                                                                                                                                                                                                                                                                                                                                    false -> case (A =:= "--shake") of
+                                                                                                                                                                                                                                                                                                                                                                                                        true -> xac_parse_args_loop(Rest, al_put(al_put(Opts, "shake", true), "no-shake", nil));
+                                                                                                                                                                                                                                                                                                                                                                                                        false -> case (A =:= "--no-shake") of
+                                                                                                                                                                                                                                                                                                                                                                                                            true -> xac_parse_args_loop(Rest, al_put(al_put(Opts, "shake", nil), "no-shake", true));
+                                                                                                                                                                                                                                                                                                                                                                                                            false -> case ((A =:= "-O2") orelse (A =:= "--O2")) of
+                                                                                                                                                                                                                                                                                                                                                                                                                true -> xac_parse_args_loop(Rest, al_put(Opts, "o2", true));
+                                                                                                                                                                                                                                                                                                                                                                                                                false -> case ((A =:= "-O1") orelse (A =:= "--O1")) of
+                                                                                                                                                                                                                                                                                                                                                                                                                    true -> xac_parse_args_loop(Rest, al_put(al_put(Opts, "o2", nil), "o1-set", true));
+                                                                                                                                                                                                                                                                                                                                                                                                                    false -> case (A =:= "--profile") of
+                                                                                                                                                                                                                                                                                                                                                                                                                        true -> xac_parse_args_loop(Rest, al_put(Opts, "profile", true));
+                                                                                                                                                                                                                                                                                                                                                                                                                        false -> case (A =:= "--profile-json") of
+                                                                                                                                                                                                                                                                                                                                                                                                                            true -> xac_parse_args_loop(Rest, al_put(al_put(Opts, "profile", true), "profile-json", true));
+                                                                                                                                                                                                                                                                                                                                                                                                                            false -> case (A =:= "--") of
+                                                                                                                                                                                                                                                                                                                                                                                                                                true -> case (Rest =:= nil orelse Rest =:= []) of
+                                                                                                                                                                                                                                                                                                                                                                                                                                    true -> al_cons(true, Opts);
+                                                                                                                                                                                                                                                                                                                                                                                                                                    false -> al_cons(nil, ("arguments after -- are not supported (they would be silently ignored): " ++ al_car(Rest) ++ " (use --args for function arguments)"))
+                                                                                                                                                                                                                                                                                                                                                                                                                                end;
+                                                                                                                                                                                                                                                                                                                                                                                                                                false -> al_cons(nil, ("unknown argument: " ++ A))
+                                                                                                                                                                                                                                                                                                                                                                                                                            end
                                                                                                                                                                                                                                                                                                                                                                                                                         end
                                                                                                                                                                                                                                                                                                                                                                                                                     end
                                                                                                                                                                                                                                                                                                                                                                                                                 end
@@ -3814,68 +3808,6 @@ xac_host_darwin_p() ->
     end,
     (S =:= "Darwin").
 
-%% Report whether this CLI runs on a macOS Apple Silicon host: a zero-fork stat of the macOS SystemVersion.plist
-%% gates the `uname -sm` check, so a Linux host only pays one failed stat and never forks.
-% !caps: (!fs-ro !exec !try)
-% -spec xac_host_macos_arm64_p() -> boolean().
-xac_host_macos_arm64_p() ->
-    case al_truthy(xac_regular_file_p("/System/Library/CoreServices/SystemVersion.plist")) of
-        true ->
-            begin
-                Ex = sys_exec(["uname", "-sm"], ""),
-                ((al_nth(0, Ex) =:= 0) andalso (xac_trim(al_nth(1, Ex)) =:= "Darwin arm64"))
-            end;
-        false -> nil
-    end.
-
-%% True when opts describe a source build (a --file/--aln-manifest input with no non-compile mode such as --fmt,
-%% --lean, --verify, --emit-air or --jit-aln), the only invocations whose default target follows the host.
-% local
-% -spec xac_source_build_p(xac_opts()) -> boolean().
-xac_source_build_p(Opts) ->
-    (((not al_null(maps:get("file", Opts, nil))) orelse
-            (not al_null(maps:get("manifest", Opts, nil)))) andalso
-        al_null(maps:get("help", Opts, nil)) andalso
-        al_null(xac_active_non_compile_flag(Opts))).
-
-%% Native macOS Apple Silicon host defaults: a source build without --target targets aarch64-apple-darwin, and an
-%% aarch64-apple-darwin build links through host clang: --bin/--out-elf <path> becomes --link-exe <path>, and a build
-%% without any output flag links a private temporary executable (`darwin-tmp-link`; run under --run or --acr, then
-%% removed). Linux hosts and explicit non-Darwin targets keep their options unchanged.
-% !caps: (!fs-ro !exec !try)
-% -spec xac_host_darwin_opts(xac_opts()) -> xac_opts().
-xac_host_darwin_opts(Opts) ->
-    Tgt = maps:get("target", Opts, nil),
-    case ((not al_truthy(xac_source_build_p(Opts))) orelse
-        (not ((Tgt =:= nil orelse Tgt =:= []) orelse (Tgt =:= "aarch64-apple-darwin"))) orelse
-        (not al_truthy(xac_host_macos_arm64_p()))) of
-        true -> Opts;
-        false ->
-            O1 = case (Tgt =:= nil orelse Tgt =:= []) of
-                true -> al_put(Opts, "target", "aarch64-apple-darwin");
-                false -> Opts
-            end,
-            case al_truthy(maps:get("lib", O1, nil)) of
-                true -> O1;
-                false -> case ((not al_null(maps:get("bin", O1, nil))) andalso (xac_output_mode_count(O1) =:= 1)) of
-                    true -> al_put(maps:remove("bin", O1), "link-exe", maps:get("bin", O1, nil));
-                    false -> case (xac_output_mode_count(O1) =:= 0) of
-                        true -> al_put(O1, "darwin-tmp-link", true);
-                        false -> O1
-                    end
-                end
-            end
-    end.
-
-%% Apply `xac-host-darwin-opts` to a successful option parse, passing parse errors through unchanged.
-% !caps: (!fs-ro !exec !try)
-% -spec xac_host_darwin_result(xac_result(any())) -> xac_result(any()).
-xac_host_darwin_result(R) ->
-    case al_truthy(al_car(R)) of
-        true -> al_cons(true, xac_host_darwin_opts(al_cdr(R)));
-        false -> R
-    end.
-
 %% Validate a PATH-discovered helper before exec: absolute, regular, executable and free of control characters, then
 %% `chk_hit`: neither it nor its directory is world-writable, every ancestor of the path and of its readlink -f target
 %% passes `anc_ok`, and entries under $HOME are owned by the current user.
@@ -4475,28 +4407,32 @@ xac_do_jit(Opts, SelfDir, T0) ->
                                     case (not al_truthy(xac_regular_file_p(JitPath))) of
                                         true -> xac_err_opts(Opts, "jit", ("JIT input file not found: " ++ JitPath), 1, T0);
                                         false ->
-                                            xac_let_tagged(
+                                            xac_let_ok_with(
                                                 e(xac_err_opts(Opts, "jit", e, 1, T0)),
-                                                bundled,
-                                                'work-path',
-                                                bpair,
-                                                xac_prepare_bundled_file(Opts, JitPath),
-                                                [xac_let_ok_with(
-                                                    e(
-                                                        begin
-                                                            xac_cleanup_bundle(bpair),
-                                                            xac_err_opts(Opts, "jit", e, 1, T0)
-                                                        end
-                                                    ),
-                                                    (runner(xac_jit_resolve_runner(Opts, SelfDir)))(),
+                                                (runner(xac_jit_resolve_runner(Opts, SelfDir)))(),
+                                                [xac_let_tagged(
+                                                    e(xac_err_opts(Opts, "jit", e, 1, T0)),
+                                                    bundled,
+                                                    'bundled-path',
+                                                    bpair,
+                                                    xac_prepare_bundled_file_ex(Opts, JitPath, nil, SelfDir, runner),
                                                     [begin
+                                                        Mac = xac_macro_compile_input(Opts, runner, 'bundled-path', bpair),
+                                                        Mpair = case (al_car(Mac) =:= expanded) of
+                                                            true -> al_cdr(Mac);
+                                                            false -> nil
+                                                        end,
+                                                        WorkPath = case al_truthy(Mpair) of
+                                                            true -> al_cdr(Mpair);
+                                                            false -> 'bundled-path'
+                                                        end,
                                                         Compiler = al_cdr(runner),
                                                         RunFn = maps:get("run", Opts, nil),
                                                         Base0 = (al_car(runner) ++ case al_truthy(maps:get("no-typecheck", Opts, nil)) of
-                                                        true -> [Compiler, "--no-typecheck", "--jit-aln", 'work-path'];
+                                                        true -> [Compiler, "--no-typecheck", "--jit-aln", WorkPath];
                                                         false -> case al_truthy(maps:get("strict-types", Opts, nil)) of
-                                                            true -> [Compiler, "--strict-types", "--jit-aln", 'work-path'];
-                                                            false -> [Compiler, "--jit-aln", 'work-path']
+                                                            true -> [Compiler, "--strict-types", "--jit-aln", WorkPath];
+                                                            false -> [Compiler, "--jit-aln", WorkPath]
                                                         end
                                                     end),
                                                         Base1 = case (RunFn =:= nil orelse RunFn =:= []) of
@@ -4509,6 +4445,7 @@ xac_do_jit(Opts, SelfDir, T0) ->
                                                         Out = al_nth(1, Ex),
                                                         Err = al_nth(2, Ex),
                                                         Nrc = xac_norm_rc(Rc),
+                                                        xac_cleanup_mac(Mpair),
                                                         xac_cleanup_bundle(bpair),
                                                         case al_truthy(maps:get("json", Opts, nil)) of
                                                             true ->
@@ -5452,10 +5389,7 @@ xac_preflight_link_tool(Opts) ->
                             true -> al_cons(nil, ("--" ++ Mode ++ " for " ++ Tgt ++ " requires lld-link or link.exe (not found on PATH);" ++ " exact command: " ++ xac_argv_to_cmdline(xac_build_host_link_argv(Opts, "lld-link", "<staged>/out.obj", Dest))));
                             false -> al_cons(true, Ln)
                         end;
-                        false -> Cc = case al_truthy(xac_apple_target_p(Opts)) of
-                            true -> xac_find_apple_cc();
-                            false -> xac_find_host_bin("cc")
-                        end,
+                        false -> Cc = xac_find_host_bin("cc"),
                         case (Cc =:= nil orelse Cc =:= []) of
                             true -> al_cons(nil, ("--" ++ Mode ++ " requires host C compiler 'cc' (not found on PATH)"));
                             false -> al_cons(true, Cc)
@@ -5464,33 +5398,6 @@ xac_preflight_link_tool(Opts) ->
                 end
             end
         end
-    end.
-
-%% Host C driver for Apple links: $CC when it names a vetted absolute executable or a bare tool name found by
-%% `xac-find-host-bin` (as `cc` is), else `cc` (Apple clang on macOS; SDKROOT reaches it through the environment).
-% local
-% !caps: (!fs-ro !exec !try)
-% -spec xac_find_apple_cc() -> any().
-xac_find_apple_cc() ->
-    Ev = xac_getenv("CC"),
-    Hit = case ((Ev =:= nil orelse Ev =:= []) orelse
-        (al_len(Ev) =:= 0) orelse
-        al_truthy(xac_has_bad_path_ctrl_p(Ev))) of
-        true -> nil;
-        false -> case al_truthy(xac_abs_path_p(Ev)) of
-            true -> case al_truthy(xac_jit_safe_exec_p(Ev)) of
-                true -> Ev;
-                false -> nil
-            end;
-            false -> case (string_find(Ev, "/", 0) >= 0) of
-                true -> nil;
-                false -> xac_find_host_bin(Ev)
-            end
-        end
-    end,
-    case (Hit =:= nil orelse Hit =:= []) of
-        true -> xac_find_host_bin("cc");
-        false -> Hit
     end.
 
 %% Prefix each item in a reversed list with pfx and append sfx in original CLI order (Windows /libpath: and .lib).
@@ -5540,7 +5447,7 @@ xac_build_host_link_argv(Opts, Tool, ObjPath, OutPath) ->
                 true -> xac_build_win_link_argv(Opts, Tool, ObjPath, OutPath);
                 false -> case (not al_null(maps:get("link-shared", Opts, nil))) of
                     true -> Head = case al_truthy(Apple) of
-                        true -> append([Tool, "-dynamiclib"], xac_darwin_link_arch_args(Opts), [ObjPath]);
+                        true -> [Tool, "-dynamiclib", ObjPath];
                         false -> case al_truthy(Android) of
                             true -> [Tool, "-shared", ObjPath];
                             false -> [Tool, "-shared", ObjPath, "-pthread"]
@@ -5555,36 +5462,14 @@ xac_build_host_link_argv(Opts, Tool, ObjPath, OutPath) ->
                             false -> ["-o", OutPath]
                         end
                     );
-                    false -> Head_1 = case al_truthy(Apple) of
-                        true -> append([Tool], xac_darwin_link_arch_args(Opts), [ObjPath]);
-                        false -> case al_truthy(Android) of
-                            true -> [Tool, ObjPath];
-                            false -> [Tool, ObjPath, "-pthread"]
-                        end
+                    false -> Head_1 = case (al_truthy(Apple) orelse al_truthy(Android)) of
+                        true -> [Tool, ObjPath];
+                        false -> [Tool, ObjPath, "-pthread"]
                     end,
-                    append(
-                        Head_1,
-                        DirArgs,
-                        LibArgs,
-                        ["-o", OutPath],
-                        case al_truthy(xac_darwin_target_p(Opts)) of
-                            true -> ["-lpthread", "-lm"];
-                            false -> nil
-                        end
-                    )
+                    append(Head_1, DirArgs, LibArgs, ["-o", OutPath])
                 end
             end
         end
-    end.
-
-%% clang driver flags pinning a macOS link to arm64 and to the object's LC_BUILD_VERSION minos (--minos, else 14.0), so
-%% ld64 never warns that the object targets a newer macOS than the link; iOS links keep the toolchain defaults.
-% local
-% -spec xac_darwin_link_arch_args(xac_opts()) -> xac_strlist().
-xac_darwin_link_arch_args(Opts) ->
-    case al_truthy(xac_darwin_target_p(Opts)) of
-        true -> ["-arch", "arm64", ("-mmacosx-version-min=" ++ al_map_get_or(Opts, "minos", "14.0"))];
-        false -> nil
     end.
 
 %% Return the staged object filename matching the target's object format (out.o, out.obj, or out.wasm).
@@ -5610,30 +5495,9 @@ xac_echo_cross_link_cmd(Opts, Argv) ->
     end.
 
 %% Compile to a staged .o file and either publish --out-obj or invoke host cc/ar for --link-exe/--link-shared/--link-staticlib.
-%% A native macOS `darwin-tmp-link` build links into a private temporary directory that is removed afterwards.
 % !caps: (!io !fs !exec !try)
 % -spec xac_do_compile_obj(xac_opts(), string(), integer()) -> integer().
 xac_do_compile_obj(Opts, Compiler, T0) ->
-    case al_truthy(maps:get("darwin-tmp-link", Opts, nil)) of
-        true ->
-            xac_let_ok_with(
-                e(xac_err_opts(Opts, "compile", e, 1, T0)),
-                (dir(xac_mktemp_dir("xa_cli_bin")))(),
-                [begin
-                    Rc = xac_do_compile_obj_at(al_put(Opts, "link-exe", xac_path_join(dir, "a.out")), Compiler, T0),
-                    xac_rm_temp_dir(dir),
-                    Rc
-                end]
-            );
-        false -> xac_do_compile_obj_at(Opts, Compiler, T0)
-    end.
-
-%% `xac-do-compile-obj` for a resolved destination: a temporary macOS link runs only under --run or --acr (like the
-%% Linux temporary ELF), prints no build line, and its executable is unlinked after the run.
-% local
-% !caps: (!io !fs !exec !try)
-% -spec xac_do_compile_obj_at(xac_opts(), string(), integer()) -> integer().
-xac_do_compile_obj_at(Opts, Compiler, T0) ->
     xac_let_ok_with(
         e(xac_err_opts(Opts, "compile", e, 1, T0)),
         (link_tool(xac_preflight_link_tool(Opts)))(),
@@ -5651,22 +5515,11 @@ xac_do_compile_obj_at(Opts, Compiler, T0) ->
                             case LinkShared of AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3; _ -> LinkStatic end
                     end
             end,
-            TmpLink = (not al_null(maps:get("darwin-tmp-link", Opts, nil))),
-            WillRun = case (not (LinkExe =:= nil orelse LinkExe =:= [])) of
-                true ->
-                    case (not al_null(maps:get("run", Opts, nil))) of
-                        AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
-                        _ ->
-                            case al_truthy(TmpLink) of true -> (not al_null(maps:get("acr", Opts, nil))); false -> nil end
-                    end;
-                false -> nil
-            end,
+            WillRun = ((not (LinkExe =:= nil orelse LinkExe =:= [])) andalso
+                (not al_null(maps:get("run", Opts, nil)))),
             EmitOk = case al_truthy(maps:get("json", Opts, nil)) of
                 true -> (not al_truthy(WillRun));
-                false -> case al_truthy(TmpLink) of
-                    true -> nil;
-                    false -> true
-                end
+                false -> true
             end,
             xac_let_ok_with(
                 e(xac_err_opts(Opts, "compile", e, 1, T0)),
@@ -5742,7 +5595,7 @@ xac_do_compile_obj_at(Opts, Compiler, T0) ->
                                                 false -> nil
                                             end,
                                             case al_truthy(WillRun) of
-                                                true -> xac_run_built(Opts, Dest, TmpLink, Bname, T0);
+                                                true -> xac_run_built(Opts, Dest, nil, Bname, T0);
                                                 false -> 0
                                             end
                                         end
@@ -5767,7 +5620,7 @@ xac_alloc_build_stage(Opts, Destination, XaoDestination) ->
             al_null(maps:get("xao-cache", Opts, nil)) andalso
             (not al_truthy(xac_fast_eligible_p(Opts)))) of
             true -> StageDir = xac_dirname(Destination),
-            Sf = xac_alloc_staging_file(StageDir),
+            Sf = xac_alloc_staging_file(StageDir, ""),
             case ((is_list(Sf) andalso Sf =/= []) andalso (al_car(Sf) =:= file)) of
                 true -> al_cons(true, al_vec([nil, al_cdr(Sf)]));
                 false ->
@@ -6026,7 +5879,7 @@ xac_do_lean(Opts, SelfDir, T0) ->
                         bundled,
                         'work-path0',
                         bpair,
-                        xac_prepare_bundled_file(Opts, FileP),
+                        xac_prepare_bundled_file(Opts, FileP, SelfDir),
                         [xac_let_tagged(
                             e(
                                 begin
@@ -6037,7 +5890,7 @@ xac_do_lean(Opts, SelfDir, T0) ->
                             expanded,
                             'work-path',
                             mpair,
-                            xac_maybe_expand_macros(Opts, SelfDir, 'work-path0'),
+                            xac_maybe_expand_macros(Opts, SelfDir, 'work-path0', bpair),
                             [case al_truthy(maps:get("opt", Opts, nil)) of
                                 true ->
                                     xac_let_ok_with(
@@ -6154,7 +6007,7 @@ xac_do_render(Opts, SelfDir, T0) ->
                     bundled,
                     'work-path0',
                     bpair,
-                    xac_prepare_bundled_file(Opts, FileP),
+                    xac_prepare_bundled_file(Opts, FileP, SelfDir),
                     [xac_let_tagged(
                         e(
                             begin
@@ -6165,7 +6018,7 @@ xac_do_render(Opts, SelfDir, T0) ->
                         expanded,
                         'work-path',
                         mpair,
-                        xac_maybe_expand_macros(Opts, SelfDir, 'work-path0'),
+                        xac_maybe_expand_macros(Opts, SelfDir, 'work-path0', bpair),
                         [case al_truthy(maps:get("opt", Opts, nil)) of
                             true ->
                                 xac_let_ok_with(
@@ -6506,9 +6359,9 @@ xac_do_compile_file_ex(Opts, FileP, Compiler, SelfDir, T0, LibOk) ->
                 bundled,
                 'work-path',
                 bpair,
-                xac_prepare_bundled_file_ex(EffOpts, FileP, LibOk),
+                xac_prepare_bundled_file_ex(EffOpts, FileP, LibOk, SelfDir, al_cons(nil, Compiler)),
                 [begin
-                    OptsW = al_put(EffOpts, "file", 'work-path'),
+                    OptsW = al_put(al_put(EffOpts, "orig-file", xac_orig_label(EffOpts, "file")), "file", 'work-path'),
                     case al_truthy(maps:get("opt", OptsW, nil)) of
                         true ->
                             xac_let_tagged(
@@ -6521,7 +6374,7 @@ xac_do_compile_file_ex(Opts, FileP, Compiler, SelfDir, T0, LibOk) ->
                                 expanded,
                                 'mac-path',
                                 mpair,
-                                xac_maybe_expand_macros(OptsW, SelfDir, 'work-path'),
+                                xac_macro_source_input(OptsW, al_cons(nil, Compiler), 'work-path', bpair, true),
                                 [xac_let_ok_with(
                                     e(
                                         begin
@@ -6541,7 +6394,17 @@ xac_do_compile_file_ex(Opts, FileP, Compiler, SelfDir, T0, LibOk) ->
                                 )]
                             );
                         false ->
-                            Rc_1 = xac_do_compile_with(OptsW, Compiler, SelfDir, T0),
+                            Mac = xac_macro_compile_input(OptsW, al_cons(nil, Compiler), 'work-path', bpair),
+                            Mpair = case (al_car(Mac) =:= expanded) of
+                                true -> al_cdr(Mac);
+                                false -> nil
+                            end,
+                            RunOpts = case al_truthy(Mpair) of
+                                true -> al_put(OptsW, "file", al_cdr(Mpair));
+                                false -> OptsW
+                            end,
+                            Rc_1 = xac_do_compile_with(RunOpts, Compiler, SelfDir, T0),
+                            xac_cleanup_mac(Mpair),
                             xac_cleanup_bundle(bpair),
                             Rc_1
                     end
@@ -7763,49 +7626,653 @@ xac_may_have_defmacro_p(S) ->
             xac_may_have_defmacro_loop(S, xac_skip_shebang(S, N), N, true)
     end.
 
-%% Remove the temporary directory created for macro-expanded source.
-% !caps: !exec
-% -spec xac_cleanup_mac(any()) -> any().
-xac_cleanup_mac(Mpair) ->
-    case (Mpair =:= nil orelse Mpair =:= []) of
-        true -> nil;
-        false -> xac_rm_temp_dir(al_car(Mpair))
+%% Check the CLI and environment bypasses before looking at the cache filesystem.
+% local
+% !caps: (!fs-ro !exec !try)
+% -spec xac_macro_cache_enabled_p(xac_opts()) -> boolean().
+xac_macro_cache_enabled_p(Opts) ->
+    ((not al_truthy(maps:get("no-macro-cache", Opts, nil))) andalso
+        (not (xac_getenv("ALIEN_NO_MACRO_CACHE") =:= "1")) andalso
+        (not (xac_getenv("ALIEN_NO_DERIVED_CACHE") =:= "1")) andalso
+        (not (xac_getenv("ALIEN_SCRIPT_NO_CACHE") =:= "1"))).
+
+%% Treat an empty override as unset so cache directory precedence is unambiguous.
+% local
+% !caps: (!fs-ro !exec !try)
+% -spec xac_macro_cache_env(string()) -> any().
+xac_macro_cache_env(Name) ->
+    Value = xac_getenv(Name),
+    case (al_truthy(Value) andalso (al_len(Value) > 0)) of
+        true -> Value;
+        false -> nil
     end.
 
-%% If src-path contains (defmacro ...), expand macros via alien-compiler into a
-%% private 0700 temp file. Returns:
-%%   ('direct . src-path) | ('expanded . (tmpdir . expanded-path)) | ('err . msg)
+%% Select an absolute cache path and whether its managed immediate parent may be created.
+% local
+% !caps: (!fs-ro !exec !try)
+% -spec xac_macro_cache_root() -> any().
+xac_macro_cache_root() ->
+    Direct = xac_macro_cache_env("ALIEN_MACRO_CACHE"),
+    case al_truthy(Direct) of
+        true ->
+            case al_truthy(xac_abs_path_p(Direct)) of
+                true -> [Direct];
+                false -> nil
+            end;
+        false ->
+            Derived = xac_macro_cache_env("ALIEN_DERIVED_CACHE"),
+            case al_truthy(Derived) of
+                true ->
+                    case al_truthy(xac_abs_path_p(Derived)) of
+                        true -> al_cons(xac_path_join(Derived, "macros"), true);
+                        false -> nil
+                    end;
+                false ->
+                    Xdg = xac_macro_cache_env("XDG_CACHE_HOME"),
+                    case al_truthy(xac_abs_path_p(Xdg)) of
+                        true -> [xac_path_join(Xdg, "alien-macros")];
+                        false ->
+                            Home = xac_macro_cache_env("HOME"),
+                            case al_truthy(xac_abs_path_p(Home)) of
+                                true -> al_cons(xac_path_join(Home, ".cache/alien-macros"), true);
+                                false -> nil
+                            end
+                    end
+            end
+    end.
+
+%% Linux only exposes mode through sys-lstat. Without DAC bypass, successful search of
+%% a mode-0700 directory proves ownership (POSIX ACL masks also exclude group/named users).
+% local
+% !caps: (!fs-ro !try)
+% -spec xac_macro_cache_dac_p() -> boolean().
+xac_macro_cache_dac_p() ->
+    R = al_try(fun() -> read_file("/proc/self/status") end),
+    case (al_at(R, 0) =:= ok) of
+        true ->
+            S = al_at(R, 1),
+            I = string_find(S, "\nCapEff:\t", 0),
+            End = case (I < 0) of
+                true -> -1;
+                false -> bytes_find_byte(S, al_wrap((I + 9)), 10)
+            end,
+            case (End =:= al_wrap((I + 25))) of
+                true ->
+                    case (I >= 0) of
+                        true ->
+                            begin
+                                C = al_at(S, al_wrap((End - 1))),
+                                ((C =:= 48) orelse (C =:= 49) orelse (C =:= 56) orelse (C =:= 57))
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Verify every directory component, returning the first missing path if safe to create.
+%% A standard sticky temp directory must be followed by a private, searchable directory.
+% local
+% !caps: (!fs-ro !try)
+% -spec xac_macro_dir_state(string(), xac_strlist(), boolean()) -> any().
+xac_macro_dir_state(Parent, Segs, Sticky) ->
+    Dir = xac_path_join(Parent, al_car(Segs)),
+    St = xac_try_lstat(Dir),
+    case (St =:= nil orelse St =:= []) of
+        true -> Dir;
+        false ->
+            Mode = al_nth(2, St),
+            case (not al_truthy(al_nth(3, St))) of
+                true -> unsafe;
+                false -> case ((al_truthy(Sticky) orelse al_null(al_cdr(Segs))) andalso
+                    (not (((Mode band 4095) =:= 448) andalso al_truthy(xac_try_lstat((Dir ++ "/.")))))) of
+                    true -> unsafe;
+                    false -> case al_null(al_cdr(Segs)) of
+                        true -> ready;
+                        false -> case ((Mode band 18) =:= 0) of
+                            true -> xac_macro_dir_state(Dir, al_cdr(Segs), nil);
+                            false -> case (((Dir =:= "/tmp") orelse (Dir =:= "/var/tmp") orelse (Dir =:= "/dev/shm")) andalso
+                                (not ((Mode band 512) =:= 0)) andalso
+                                al_truthy(xac_protected_symlinks_p())) of
+                                true -> xac_macro_dir_state(Dir, al_cdr(Segs), true);
+                                false -> unsafe
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Create one component at a time; never chmod or mark an existing user directory.
+% local
+% !caps: !exec
+% -spec xac_macro_create_dir(string(), boolean()) -> any().
+xac_macro_create_dir(Dir, Leaf) ->
+    sys_exec(
+        [
+            "/bin/sh",
+            "-c",
+            "PATH=/usr/bin:/bin:/usr/local/bin; unset -f mkdir chmod printf 2>/dev/null; umask 077; if mkdir -- \"$1\"; then chmod 00700 -- \"$1\" || exit; if [ \"$2\" = yes ]; then printf '%s\\n' 'Alien macro cache' > \"$1/.alien-cache-marker\"; fi; fi",
+            "_",
+            Dir,
+            case al_truthy(Leaf) of
+                true -> "yes";
+                false -> "no"
+            end
+        ],
+        ""
+    ).
+
+%% Only create the leaf and, for a managed path, its immediate parent. Recheck after each creation.
+% local
+% !caps: (!fs-ro !exec !try)
+% -spec xac_macro_ensure_dir(string(), xac_strlist(), boolean()) -> any().
+xac_macro_ensure_dir(Dir, Segs, MakeParent) ->
+    State = xac_macro_dir_state("/", Segs, nil),
+    case (State =:= ready) of
+        true -> Dir;
+        false -> case (State =:= Dir) of
+            true -> al_try(fun() -> xac_macro_create_dir(Dir, true) end),
+            case (xac_macro_dir_state("/", Segs, nil) =:= ready) of
+                true -> Dir;
+                false -> nil
+            end;
+            false -> case (al_truthy(MakeParent) andalso (State =:= xac_path_parent(Dir))) of
+                true -> al_try(fun() -> xac_macro_create_dir(State, nil) end),
+                xac_macro_ensure_dir(Dir, Segs, nil);
+                false -> nil
+            end
+        end
+    end.
+
+%% Return a private, searchable cache directory or nil. Unsafe and unsupported hosts miss silently.
+% local
+% !caps: (!fs-ro !exec !try)
+% -spec xac_macro_cache_dir(xac_opts()) -> any().
+xac_macro_cache_dir(Opts) ->
+    case (not al_truthy(xac_macro_cache_enabled_p(Opts))) of
+        true -> nil;
+        false ->
+            Root = xac_macro_cache_root(),
+            Abs = case al_truthy(Root) of
+                true -> al_car(Root);
+                false -> nil
+            end,
+            Segs = case al_truthy(Abs) of
+                true -> xac_split_path_segs(Abs);
+                false -> nil
+            end,
+            case (al_truthy(Segs) andalso
+                (not al_truthy(xac_has_bad_path_ctrl_p(Abs))) andalso
+                (not al_truthy(xac_has_dot_seg_p(Segs))) andalso
+                al_truthy(xac_macro_cache_dac_p())) of
+                true -> xac_macro_ensure_dir(("/" ++ string_join(Segs, "/")), Segs, al_cdr(Root));
+                false -> nil
+            end
+    end.
+
+%% Encode a raw SHA-256 digest as 64 lowercase hexadecimal bytes for filenames and sidecars.
+% local
+% -spec xac_macro_hex_loop(string(), integer(), xac_strlist()) -> string().
+xac_macro_hex_loop(Raw, I, Acc) ->
+    case (I =:= 32) of
+        true -> bytes_concat(lists:reverse(Acc));
+        false ->
+            B = al_at(Raw, I),
+            xac_macro_hex_loop(
+                Raw,
+                al_wrap((I + 1)),
+                [xac_hex_nibble((B band 15)) | al_cons(xac_hex_nibble((B bsr 4)), Acc)]
+            )
+    end.
+
+%% Format the SHA-256 of source bytes without delegating to a subprocess.
+% local
+% -spec xac_macro_digest(string()) -> string().
+xac_macro_digest(Src) ->
+    xac_macro_hex_loop(sha256(Src), 0, nil).
+
+%% Read a bounded span without copying the entire compiler (Alien's mmap-file is a copied snapshot).
+% local
+% !caps: !exec
+% -spec xac_macro_compiler_span(string(), integer()) -> any().
+xac_macro_compiler_span(Path, Offset) ->
+    R = sys_exec(
+        [
+            "dd",
+            ("if=" ++ Path),
+            "bs=4096",
+            "iflag=skip_bytes,fullblock",
+            ("skip=" ++ al_str(Offset)),
+            "count=1",
+            "status=none"
+        ],
+        ""
+    ),
+    case ((al_car(R) =:= 0) andalso (al_len(al_nth(1, R)) =:= 4096)) of
+        true -> al_nth(1, R);
+        false -> nil
+    end.
+
+%% Hash small compilers and wrappers in full; sample only three 4 KiB spans of larger binaries.
+% local
+% !caps: (!fs-ro !exec !try)
+% -spec xac_macro_compiler_digest(string(), integer()) -> any().
+xac_macro_compiler_digest(Path, Size) ->
+    R = al_try(fun() -> case (Size =< 65536) of
+        true ->
+            Body = read_file(Path),
+            case (al_len(Body) =:= Size) of
+                true -> xac_macro_digest(Body);
+                false -> nil
+            end;
+        false ->
+            Head = xac_macro_compiler_span(Path, 0),
+            Mid = case al_truthy(Head) of
+                true -> xac_macro_compiler_span(Path, al_wrap(((Size bsr 1) - 2048)));
+                false -> nil
+            end,
+            Tail = case al_truthy(Mid) of
+                true -> xac_macro_compiler_span(Path, al_wrap((Size - 4096)));
+                false -> nil
+            end,
+            case al_truthy(Tail) of
+                true -> xac_macro_digest(bytes_concat([Head, Mid, Tail]));
+                false -> nil
+            end
+    end end),
+    case (al_at(R, 0) =:= ok) of
+        true -> al_at(R, 1);
+        false -> nil
+    end.
+
+%% Bind both tiers to the resolved compiler's stat tuple and content fingerprint. Failed probes bypass caching.
+% local
+% !caps: (!fs-ro !exec !try)
+% -spec xac_macro_context(xac_opts(), string()) -> any().
+xac_macro_context(Opts, Compiler) ->
+    Dir = xac_macro_cache_dir(Opts),
+    Path = case al_truthy(Dir) of
+        true -> xac_realpath(Compiler);
+        false -> nil
+    end,
+    St = case al_truthy(Path) of
+        true -> xac_try_stat(Path);
+        false -> nil
+    end,
+    Digest = case al_truthy(xac_stat_regular_p(St)) of
+        true -> xac_macro_compiler_digest(Path, al_car(St));
+        false -> nil
+    end,
+    case (al_truthy(Digest) andalso (St =:= xac_try_stat(Path))) of
+        true -> al_cons(Dir, format_sexp([Path, St, Digest]));
+        false -> nil
+    end.
+
+%% Invalidate old module decisions without evicting compatible whole-program expansions.
+% local
+% -spec xac_macro_key(any(), string(), string()) -> string().
+xac_macro_key(Ctx, Kind, Src) ->
+    xac_macro_digest(
+        (case (Kind =:= "prog") of
+            true -> "alien-macro-cache-v2\n";
+            false -> "alien-macro-cache-v3\n"
+        end ++ Kind ++ "\n" ++ al_cdr(Ctx) ++ "\n" ++ Src)
+    ).
+
+%% Give an entry's payload and sidecar the same basename.
+% local
+% -spec xac_macro_entry(any(), string(), string()) -> string().
+xac_macro_entry(Ctx, Kind, Key) ->
+    xac_path_join(al_car(Ctx), (Kind ++ "_" ++ Key)).
+
+%% Verify a private regular payload and its exact digest; return bytes, never an unchecked path.
+% local
+% !caps: (!fs-ro !try)
+% -spec xac_macro_read(string()) -> any().
+xac_macro_read(Entry) ->
+    Src = (Entry ++ ".aln"),
+    Sum = (Entry ++ ".sha256"),
+    Ss = xac_try_lstat(Sum),
+    Ps = case (al_truthy(Ss) andalso (al_nth(2, Ss) =:= 33152) andalso (al_car(Ss) =:= 64)) of
+        true -> xac_try_lstat(Src);
+        false -> nil
+    end,
+    case (al_truthy(Ps) andalso (al_nth(2, Ps) =:= 33152) andalso (al_car(Ps) =< 33554432)) of
+        true ->
+            R = al_try(fun() -> Body = read_file(Src),
+    case (read_file(Sum) =:= xac_macro_digest(Body)) of
+        true -> Body;
+        false -> nil
+    end end),
+            case (al_at(R, 0) =:= ok) of
+                true -> al_at(R, 1);
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Identify only entries in this cache's namespace for best-effort bounded pruning.
+% local
+% -spec xac_macro_prune_stems(xac_strlist(), xac_strlist()) -> xac_strlist().
+xac_macro_prune_stems(Names, Acc) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> Acc;
+        false ->
+            Name = al_car(Names),
+            N = al_len(Name),
+            Suffix = case al_truthy(xac_str_ends_with_p(Name, ".aln")) of
+                true -> 4;
+                false -> case al_truthy(xac_str_ends_with_p(Name, ".sha256")) of
+                    true -> 7;
+                    false -> 0
+                end
+            end,
+            Stem = al_sub(Name, 0, al_wrap((N - Suffix))),
+            Valid = case (Suffix > 0) of
+                true ->
+                    case (((al_len(Stem) =:= 68) andalso al_truthy(xac_starts_with_p(Stem, "mod_"))) orelse
+                        ((al_len(Stem) =:= 69) andalso
+                            (al_truthy(xac_starts_with_p(Stem, "skip_")) orelse al_truthy(xac_starts_with_p(Stem, "prog_"))))) of
+                        true ->
+                            xac_uuid_chars_p(Stem, al_wrap((al_len(Stem) - 64)), al_len(Stem));
+                        false -> nil
+                    end;
+                false -> nil
+            end,
+            xac_macro_prune_stems(
+                al_cdr(Names),
+                case al_truthy(Valid) of
+                    true -> al_cons(Stem, Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Remove cache pairs when the number of artifact files exceeds twice the entry budget.
+% local
+% !caps: !fs
+% -spec xac_macro_prune_loop(string(), xac_strlist(), string(), integer()) -> any().
+xac_macro_prune_loop(Dir, Stems, Keep, Excess) ->
+    case ((Stems =:= nil orelse Stems =:= []) orelse (Excess =< 0)) of
+        true -> nil;
+        false ->
+            Entry = xac_path_join(Dir, al_car(Stems)),
+            Removed = case (Entry =:= Keep) of
+                true -> 0;
+                false ->
+                    al_wrap((case al_truthy(sys_unlink((Entry ++ ".aln"))) of
+    true -> 1;
+    false -> 0
+end + case al_truthy(sys_unlink((Entry ++ ".sha256"))) of
+    true -> 1;
+    false -> 0
+end))
+            end,
+            xac_macro_prune_loop(Dir, al_cdr(Stems), Keep, al_wrap((Excess - Removed)))
+    end.
+
+%% Reap only regular staging files in our namespace that predate this publication by at least a day.
+% local
+% !caps: (!fs !try)
+% -spec xac_macro_prune_temps(string(), xac_strlist(), integer()) -> any().
+xac_macro_prune_temps(Dir, Names, Cutoff) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> nil;
+        false ->
+            Name = al_car(Names),
+            N = al_len(Name),
+            End = case al_truthy(xac_str_ends_with_p(Name, ".aln")) of
+                true -> al_wrap((N - 4));
+                false -> case al_truthy(xac_str_ends_with_p(Name, ".sha256")) of
+                    true -> al_wrap((N - 7));
+                    false -> 0
+                end
+            end,
+            case ((End >= 41) andalso
+                (End =< 69) andalso
+                al_truthy(xac_starts_with_p(Name, ".tmp.")) andalso
+                al_truthy(xac_uuid_chars_p(Name, 5, End))) of
+                true ->
+                    Path = xac_path_join(Dir, Name),
+                    St = xac_try_lstat(Path),
+                    case (al_truthy(xac_stat_regular_p(St)) andalso (al_nth(1, St) < Cutoff)) of
+                        true -> sys_unlink(Path);
+                        false -> nil
+                    end;
+                false -> nil
+            end,
+            xac_macro_prune_temps(Dir, al_cdr(Names), Cutoff)
+    end.
+
+%% Publish checked pairs atomically. A corrupt pair is replaced, not unlinked by racing readers.
+% local
+% !caps: (!fs !try)
+% -spec xac_macro_publish(any(), string(), string()) -> any().
+xac_macro_publish(Ctx, Entry, Body) ->
+    Id = case (al_len(Body) =< 33554432) of
+        true -> xac_read_proc_uuid();
+        false -> nil
+    end,
+    case al_truthy(Id) of
+        true ->
+            Dir = al_car(Ctx),
+            Tmp = xac_path_join(Dir, (".tmp." ++ Id)),
+            S = (Tmp ++ ".sha256"),
+            P = (Tmp ++ ".aln"),
+            _ = al_try(fun() -> case (al_truthy(bytes_write_file(xac_macro_digest(Body), S, 384)) andalso
+        al_truthy(bytes_write_file(Body, P, 384)) andalso
+        al_truthy(sys_rename(S, (Entry ++ ".sha256"))) andalso
+        al_truthy(sys_rename(P, (Entry ++ ".aln")))) of
+        true ->
+            Names = sys_readdir(Dir),
+            Published = xac_try_lstat((Entry ++ ".aln")),
+            Stems = xac_macro_prune_stems(Names, nil),
+            N = al_len(Stems),
+            case al_truthy(Published) of
+                true -> xac_macro_prune_temps(Dir, Names, (al_nth(1, Published) - 86400));
+                false -> nil
+            end,
+            case (N > 1024) of
+                true -> xac_macro_prune_loop(Dir, Stems, Entry, al_wrap((N - 1024)));
+                false -> nil
+            end;
+        false -> nil
+    end end),
+            sys_unlink(S),
+            sys_unlink(P),
+            nil;
+        false -> nil
+    end.
+
+%% Delete only private staging files or directories. Cache entries are never passed to cleanup.
+% local
 % !caps: (!fs !exec !try)
-% -spec xac_maybe_expand_macros(xac_opts(), string(), string()) -> xac_tagged(any()).
-xac_maybe_expand_macros(Opts, SelfDir, SrcPath) ->
-    Src = read_file(SrcPath),
-    case al_null(xac_may_have_defmacro_p(Src)) of
-        true -> al_cons(direct, SrcPath);
+% -spec xac_cleanup_source_stage(any()) -> any().
+xac_cleanup_source_stage(Pair) ->
+    case al_truthy(Pair) of
+        true ->
+            Tok = al_car(Pair),
+            case (Tok =:= file) of
+                true ->
+                    _ = al_try(fun() -> sys_unlink(al_cdr(Pair)) end),
+                    nil;
+                false -> xac_rm_temp_dir(Tok)
+            end;
+        false -> nil
+    end.
+
+%% Snapshot source in private staging so a later cache replacement or prune cannot change compiler input.
+% local
+% !caps: (!fs !exec !try)
+% -spec xac_stage_source(string()) -> xac_result(any()).
+xac_stage_source(Src) ->
+    Sf = xac_alloc_staging_file(xac_tmp_base(), Src),
+    case al_truthy(Sf) of
+        true -> al_cons(true, Sf);
         false ->
             xac_let_ok_with(
-                e(al_cons(err, e)),
-                (compiler(xac_resolve_compiler(Opts, SelfDir)))(),
-                [xac_let_ok_with(
-                    e(al_cons(err, e)),
-                    (dir(xac_mktemp_dir("xa_mac")))(),
-                    [begin
-                        Dest = xac_path_join(dir, "expanded.aln"),
-                        Ex = sys_exec(
-                            [compiler, "--call", "xa-expand-program-source", "--aln-file-arg", SrcPath, "--raw", "--out", Dest],
-                            ""
-                        ),
-                        Rc = al_nth(0, Ex),
-                        Out = al_nth(1, Ex),
-                        Err = al_nth(2, Ex),
-                        case (not (Rc =:= 0)) of
-                            true ->
-                                xac_rm_temp_dir(dir),
-                                al_cons(err, xac_pick_err_msg(Out, Err, "macro expansion failed"));
-                            false -> [expanded | al_cons(dir, Dest)]
-                        end
-                    end]
-                )]
+                e(al_cons(nil, e)),
+                (dir(xac_mktemp_dir("xa_cli_src")))(),
+                [begin
+                    Path = xac_path_join(dir, "source.aln"),
+                    R = al_try(fun() -> bytes_write_file(Src, Path, 384) end),
+                    case (al_at(R, 0) =:= ok) of
+                        true -> [true | al_cons(dir, Path)];
+                        false ->
+                            xac_rm_temp_dir(dir),
+                            al_cons(nil, "cannot write temporary source")
+                    end
+                end]
             )
+    end.
+
+%% Run the native pure macro expander, preserving the subprocess's status and diagnostics.
+% local
+% !caps: !exec
+% -spec xac_macro_run(any(), string(), string()) -> any().
+xac_macro_run(Runner, Entry, Path) ->
+    sys_exec((al_car(Runner) ++ [al_cdr(Runner), "--call", Entry, "--aln-file-arg", Path, "--raw"]), "").
+
+%% Expand the exact bytes used as the cache key, not an input path that may have changed.
+% local
+% !caps: (!fs !exec !try)
+% -spec xac_macro_run_snapshot(any(), string(), string()) -> any().
+xac_macro_run_snapshot(Runner, Entry, Src) ->
+    St = xac_stage_source(Src),
+    case al_truthy(al_car(St)) of
+        true ->
+            Pair = al_cdr(St),
+            R = al_try(fun() -> xac_macro_run(Runner, Entry, al_cdr(Pair)) end),
+            xac_cleanup_source_stage(Pair),
+            case (al_at(R, 0) =:= ok) of
+                true -> al_at(R, 1);
+                false -> [1, "", format_sexp(al_at(R, 1))]
+            end;
+        false -> [1, "", al_cdr(St)]
+    end.
+
+%% Return the cached whole-program expansion or expand/publish an exact snapshot on a miss.
+% local
+% !caps: (!fs !exec !try)
+% -spec xac_macro_program(any(), any(), string(), string()) -> any().
+xac_macro_program(Runner, Ctx, Path, Src) ->
+    case (Ctx =:= nil orelse Ctx =:= []) of
+        true -> xac_macro_run(Runner, "xa-expand-program-source", Path);
+        false ->
+            Entry = xac_macro_entry(Ctx, "prog", xac_macro_key(Ctx, "prog", Src)),
+            Hit = xac_macro_read(Entry),
+            case is_list(Hit) of
+                true -> [0, Hit, ""];
+                false ->
+                    R = xac_macro_run_snapshot(Runner, "xa-expand-program-source", Src),
+                    case (al_nth(0, R) =:= 0) of
+                        true -> xac_macro_publish(Ctx, Entry, al_nth(1, R));
+                        false -> nil
+                    end,
+                    R
+            end
+    end.
+
+%% Release the staging snapshot of an expansion. It never points at a cache entry.
+% !caps: (!fs !exec !try)
+% -spec xac_cleanup_mac(any()) -> any().
+xac_cleanup_mac(Mpair) ->
+    xac_cleanup_source_stage(Mpair).
+
+%% For compile/JIT, only split out expansion when caching is available. Tooling must expand even without it.
+% local
+% !caps: (!fs !exec !try)
+% -spec xac_expand_macro_input(xac_opts(), any(), string(), string(), any(), boolean()) -> xac_tagged(any()).
+xac_expand_macro_input(Opts, Runner, SrcPath, Src, Bundle, Required) ->
+    Ctx = case al_truthy(Bundle) of
+        true -> al_at(al_car(Bundle), 1);
+        false -> xac_macro_context(Opts, al_cdr(Runner))
+    end,
+    case (al_truthy(Ctx) orelse al_truthy(Required)) of
+        true ->
+            R = xac_macro_program(Runner, Ctx, SrcPath, Src),
+            case (al_nth(0, R) =:= 0) of
+                true -> xac_let_ok_with(
+                    e(
+                        case al_truthy(Required) of
+                            true -> al_cons(err, e);
+                            false -> al_cons(direct, SrcPath)
+                        end
+                    ),
+                    (stage(xac_stage_source(al_nth(1, R))))(),
+                    [al_cons(expanded, stage)]
+                );
+                false -> case al_truthy(Required) of
+                    true -> al_cons(err, xac_pick_err_msg(al_nth(1, R), al_nth(2, R), "macro expansion failed"));
+                    false -> al_cons(direct, SrcPath)
+                end
+            end;
+        false -> al_cons(direct, SrcPath)
+    end.
+
+%% Reuse the validated compiler when the bundler already resolved it for Tier 1.
+% local
+% !caps: (!fs-ro !exec !try)
+% -spec xac_bundle_compiler(xac_opts(), string(), any()) -> xac_result(string()).
+xac_bundle_compiler(Opts, SelfDir, Bundle) ->
+    Runner = case al_truthy(Bundle) of
+        true -> al_at(al_car(Bundle), 2);
+        false -> nil
+    end,
+    case al_truthy(Runner) of
+        true -> al_cons(true, al_cdr(Runner));
+        false -> xac_resolve_compiler(Opts, SelfDir)
+    end.
+
+%% Expand likely macro sources for tooling; return tagged read failures for the caller's bundle cleanup.
+% !caps: (!fs !exec !try)
+% -spec xac_maybe_expand_macros(xac_opts(), string(), string(), any()) -> xac_tagged(any()).
+xac_maybe_expand_macros(Opts, SelfDir, SrcPath, Bundle) ->
+    R = al_try(fun() -> read_file(SrcPath) end),
+    case (not (al_at(R, 0) =:= ok)) of
+        true -> al_cons(err, format_sexp(al_at(R, 1)));
+        false -> case (not al_truthy(xac_may_have_defmacro_p(al_at(R, 1)))) of
+            true -> al_cons(direct, SrcPath);
+            false -> xac_let_ok_with(
+                e(al_cons(err, e)),
+                (compiler(xac_bundle_compiler(Opts, SelfDir, Bundle)))(),
+                [xac_expand_macro_input(Opts, al_cons(nil, compiler), SrcPath, al_at(R, 1), Bundle, true)]
+            )
+        end
+    end.
+
+%% Skip expansion when the source has no macro token. Report required reads as tagged errors so callers can clean up.
+% local
+% !caps: (!fs !exec !try)
+% -spec xac_macro_source_input(xac_opts(), any(), string(), any(), boolean()) -> xac_tagged(any()).
+xac_macro_source_input(Opts, Runner, SrcPath, Bundle, Required) ->
+    R = al_try(fun() -> read_file(SrcPath) end),
+    case (not (al_at(R, 0) =:= ok)) of
+        true -> case al_truthy(Required) of
+            true -> al_cons(err, format_sexp(al_at(R, 1)));
+            false -> al_cons(direct, SrcPath)
+        end;
+        false -> case al_truthy(xac_may_have_defmacro_p(al_at(R, 1))) of
+            true -> xac_expand_macro_input(Opts, Runner, SrcPath, al_at(R, 1), Bundle, Required);
+            false -> al_cons(direct, SrcPath)
+        end
+    end.
+
+%% Opportunistically expand for compile/JIT, falling back to the original compiler path after a failed cache probe.
+% local
+% !caps: (!fs !exec !try)
+% -spec xac_macro_compile_input(xac_opts(), any(), string(), any()) -> xac_tagged(any()).
+xac_macro_compile_input(Opts, Runner, SrcPath, Bundle) ->
+    case al_truthy(xac_macro_cache_enabled_p(Opts)) of
+        true ->
+            R = al_try(fun() -> xac_macro_source_input(Opts, Runner, SrcPath, Bundle, nil) end),
+            case (al_at(R, 0) =:= ok) of
+                true -> al_at(R, 1);
+                false -> al_cons(direct, SrcPath)
+            end;
+        false -> al_cons(direct, SrcPath)
     end.
 
 %% Find the first active CLI option key in ks rejected by a mode's allowed-key predicate.
@@ -7831,6 +8298,7 @@ xac_expand_macros_allowed_key_p(K) ->
         (K =:= "lean-out") orelse
         (K =:= "compiler") orelse
         (K =:= "lib-dir") orelse
+        (K =:= "no-macro-cache") orelse
         (K =:= "json") orelse
         (K =:= "assemble")).
 
@@ -7890,7 +8358,7 @@ xac_do_expand_macros(Opts, SelfDir, T0) ->
                     bundled,
                     'work-path',
                     bpair,
-                    xac_prepare_bundled_file(Opts, FileP),
+                    xac_prepare_bundled_file(Opts, FileP, SelfDir),
                     [xac_let_ok_with(
                         e(
                             begin
@@ -7898,7 +8366,7 @@ xac_do_expand_macros(Opts, SelfDir, T0) ->
                                 xac_err_opts(Opts, "expand-macros", e, 1, T0)
                             end
                         ),
-                        (compiler(xac_resolve_compiler(Opts, SelfDir)))(),
+                        (compiler(xac_bundle_compiler(Opts, SelfDir, bpair)))(),
                         [begin
                             OutP = maps:get("lean-out", Opts, nil),
                             Oerr = xac_validate_expand_out(Opts, OutP, compiler),
@@ -7907,10 +8375,20 @@ xac_do_expand_macros(Opts, SelfDir, T0) ->
                                     xac_cleanup_bundle(bpair),
                                     xac_err_opts(Opts, "expand-macros", Oerr, 1, T0);
                                 false ->
-                                    Ex = sys_exec(
-                                        [compiler, "--call", "xa-expand-program-source", "--aln-file-arg", 'work-path', "--raw"],
-                                        ""
-                                    ),
+                                    Probe = al_try(fun() -> Src = read_file('work-path'),
+                            Ctx = case al_truthy(bpair) of
+                                true -> al_at(al_car(bpair), 1);
+                                false ->
+                                    case al_truthy(xac_may_have_defmacro_p(Src)) of
+                                        true -> xac_macro_context(Opts, compiler);
+                                        false -> nil
+                                    end
+                            end,
+                            xac_macro_program(al_cons(nil, compiler), Ctx, 'work-path', Src) end),
+                                    Ex = case (al_at(Probe, 0) =:= ok) of
+                                        true -> al_at(Probe, 1);
+                                        false -> [1, "", format_sexp(al_at(Probe, 1))]
+                                    end,
                                     Rc = al_nth(0, Ex),
                                     Out = al_nth(1, Ex),
                                     Err = al_nth(2, Ex),
@@ -7988,6 +8466,7 @@ xac_emit_air_allowed_key_p(K) ->
         (K =:= "lean-out") orelse
         (K =:= "emit-air") orelse
         (K =:= "emit-air-l") orelse
+        (K =:= "no-macro-cache") orelse
         (K =:= "file") orelse
         (K =:= "orig-file") orelse
         (K =:= "compiler") orelse
@@ -8063,7 +8542,7 @@ xac_do_emit_air(Opts, SelfDir, T0) ->
                     bundled,
                     'work-path',
                     bpair,
-                    xac_prepare_bundled_file(Opts, FileP),
+                    xac_prepare_bundled_file(Opts, FileP, SelfDir),
                     [xac_let_ok_with(
                         e(
                             begin
@@ -8071,7 +8550,7 @@ xac_do_emit_air(Opts, SelfDir, T0) ->
                                 xac_err_opts(Opts, Stage, e, 1, T0)
                             end
                         ),
-                        (compiler(xac_resolve_compiler(Opts, SelfDir)))(),
+                        (compiler(xac_bundle_compiler(Opts, SelfDir, bpair)))(),
                         [begin
                             OutP = maps:get("lean-out", Opts, nil),
                             Oerr = xac_validate_expand_out(Opts, OutP, compiler),
@@ -8853,12 +9332,22 @@ xac_scan_file_imports(Path, Txt) ->
     xac_let_ok_with(
         e(al_cons(nil, ("parse error in " ++ Path ++ ": " ++ e))),
         (forms(xac_parse_lisp(Txt)))(),
-        [xac_scan_ast_mods_imports(forms)]
+        [xac_let_ok(
+            (info(xac_scan_ast_mods_imports(forms)))(),
+            [al_cons(true, al_vec([
+                al_at(info, 0),
+                al_at(info, 1),
+                ((is_list(forms) andalso forms =/= []) andalso
+                    al_null(al_cdr(forms)) andalso
+                    al_pairp(al_car(forms)) andalso
+                    (al_car(al_car(forms)) =:= module))
+            ]))]
+        )]
     ).
 
-%% Iteratively resolve transitive external (import ...) dependencies in topological order with cycle/depth/count guards.
+%% Resolve dependencies in topological order, retaining each file's name, imports and single-module flag for Tier 1.
 % !caps: (!fs-ro !exec !try)
-% -spec xac_resolve_dfs_loop(list(any()), xac_strset(), xac_strlist(), xac_strset(), integer(), list(xac_strpair()), string(), any()) -> xac_result(any()).
+% -spec xac_resolve_dfs_loop(list(any()), xac_strset(), xac_strlist(), xac_strset(), integer(), list(any()), string(), any()) -> xac_result(any()).
 xac_resolve_dfs_loop(Stack, Visiting, Active, Visited, Cnt, OrderedRev, EntryDir, LibDir) ->
     case (Stack =:= nil orelse Stack =:= []) of
         true -> al_cons(true, lists:reverse(OrderedRev));
@@ -8869,15 +9358,13 @@ xac_resolve_dfs_loop(Stack, Visiting, Active, Visited, Cnt, OrderedRev, EntryDir
             Mname = al_nth(1, Fr),
             case (Tag =:= finish) of
                 true ->
-                    Mpath = al_nth(2, Fr),
-                    Mtxt = al_nth(3, Fr),
                     xac_resolve_dfs_loop(
                         Rem,
                         maps:remove(Mname, Visiting),
                         al_cdr(Active),
                         al_put(Visited, Mname, true),
                         Cnt,
-                        al_cons(al_cons(Mpath, Mtxt), OrderedRev),
+                        al_cons(al_nth(2, Fr), OrderedRev),
                         EntryDir,
                         LibDir
                     );
@@ -8895,9 +9382,9 @@ xac_resolve_dfs_loop(Stack, Visiting, Active, Visited, Cnt, OrderedRev, EntryDir
                                         e(al_cons(nil, e)),
                                         (mpath(xac_find_mod_file(Mname, EntryDir, LibDir)))(),
                                         [begin
-                                            Mtxt_1 = read_file(mpath),
+                                            Mtxt = read_file(mpath),
                                             xac_let_ok(
-                                                (info(xac_scan_file_imports(mpath, Mtxt_1)))(),
+                                                (info(xac_scan_file_imports(mpath, Mtxt)))(),
                                                 [begin
                                                     Inlines = al_at(info, 0),
                                                     Imps = al_at(info, 1),
@@ -8906,7 +9393,8 @@ xac_resolve_dfs_loop(Stack, Visiting, Active, Visited, Cnt, OrderedRev, EntryDir
                                                         false -> case al_truthy(xac_str_list_contains_p(Imps, Mname)) of
                                                             true -> al_cons(nil, ("Module error: circular import detected: " ++ Mname ++ " -> " ++ Mname));
                                                             false -> ExtImps = xac_filter_ext_imports_loop(Imps, Inlines, nil),
-                                                            St1 = al_cons([finish, Mname, mpath, Mtxt_1], Rem),
+                                                            Part = al_vec([al_cons(mpath, Mtxt), Mname, ExtImps, al_at(info, 2)]),
+                                                            St1 = al_cons([finish, Mname, Part], Rem),
                                                             St2 = xac_push_visit_frames(lists:reverse(ExtImps), al_wrap((Depth + 1)), St1),
                                                             xac_resolve_dfs_loop(
                                                                 St2,
@@ -8958,11 +9446,20 @@ xac_module_output_alias_p(Output, Modules) ->
             end
     end.
 
-%% Resolve transitive external imports for an entry file, skipping --lib-dir re-validation when lib-ok is true.
+%% Project resolved records back to source pairs for bundling and output-alias checks.
+% local
+% -spec xac_dep_source_pairs(list(any()), list(xac_strpair())) -> list(xac_strpair()).
+xac_dep_source_pairs(Parts, Acc) ->
+    case (Parts =:= nil orelse Parts =:= []) of
+        true -> lists:reverse(Acc);
+        false -> xac_dep_source_pairs(al_cdr(Parts), al_cons(al_at(al_car(Parts), 0), Acc))
+    end.
+
+%% Resolve transitive imports and retain their metadata for macro expansion, with the entry record last.
 % local
 % !caps: (!fs-ro !exec !try)
-% -spec xac_resolve_entry_deps_ex(xac_opts(), string(), boolean()) -> xac_tagged(any()).
-xac_resolve_entry_deps_ex(Opts, EntryPath, LibOk) ->
+% -spec xac_resolve_entry_deps_info(xac_opts(), string(), boolean()) -> xac_tagged(any()).
+xac_resolve_entry_deps_info(Opts, EntryPath, LibOk) ->
     LibErr = case al_truthy(LibOk) of
         true -> nil;
         false -> xac_validate_lib_dir(Opts)
@@ -8990,17 +9487,31 @@ xac_resolve_entry_deps_ex(Opts, EntryPath, LibOk) ->
                                     xac_let_ok_with(
                                         e(al_cons(err, e)),
                                         (mods(xac_resolve_dfs_loop(InitSt, #{}, nil, #{}, 0, nil, EntryDir, LibDir)))(),
-                                        [case (al_truthy(xac_module_output_alias_p(maps:get("bin", Opts, nil), mods)) orelse
-                                            (al_truthy(maps:get("expand-macros", Opts, nil)) andalso
-                                                al_truthy(xac_module_output_alias_p(maps:get("lean-out", Opts, nil), mods)))) of
-                                            true -> al_cons(err, "output aliases an imported source");
-                                            false -> al_cons(mods, (mods ++ [al_cons(EntryPath, Src)]))
+                                        [begin
+                                            Pairs = xac_dep_source_pairs(mods, nil),
+                                            case (al_truthy(xac_module_output_alias_p(maps:get("bin", Opts, nil), Pairs)) orelse
+                                                (al_truthy(maps:get("expand-macros", Opts, nil)) andalso
+                                                    al_truthy(xac_module_output_alias_p(maps:get("lean-out", Opts, nil), Pairs)))) of
+                                                true -> al_cons(err, "output aliases an imported source");
+                                                false -> al_cons(mods, (mods ++ [al_vec([al_cons(EntryPath, Src), nil, nil, nil])]))
+                                            end
                                         end]
                                     )
                             end
                         end]
                     )
             end
+    end.
+
+%% Return the original source pairs to callers that do not need Tier 1 dependency metadata.
+% local
+% !caps: (!fs-ro !exec !try)
+% -spec xac_resolve_entry_deps_ex(xac_opts(), string(), boolean()) -> xac_tagged(any()).
+xac_resolve_entry_deps_ex(Opts, EntryPath, LibOk) ->
+    R = xac_resolve_entry_deps_info(Opts, EntryPath, LibOk),
+    case (al_car(R) =:= mods) of
+        true -> al_cons(mods, xac_dep_source_pairs(al_cdr(R), nil));
+        false -> R
     end.
 
 %% Resolve transitive external imports for an entry file, guarding --lib-dir and output aliasing.
@@ -9032,104 +9543,226 @@ xac_concat_pair_contents_loop(Pairs, Acc) ->
             xac_concat_pair_contents_loop(al_cdr(Pairs), Acc2)
     end.
 
-%% Return the entry file directly when self-contained, or materialize a private bundle combining all resolved imports.
+%% Check raw bundle parts so macro-free builds never resolve or hash a compiler for the cache.
+% local
+% -spec xac_macro_pairs_p(list(xac_strpair())) -> boolean().
+xac_macro_pairs_p(Pairs) ->
+    case al_truthy(Pairs) of
+        true ->
+            case xac_may_have_defmacro_p(al_cdr(al_car(Pairs))) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    xac_macro_pairs_p(al_cdr(Pairs))
+            end;
+        false -> nil
+    end.
+
+%% Order a target's clean dependency closure by its own imports, independent of the caller's DFS order.
+%% Pending names visit dependencies; pending source pairs finish visits. A missing name fails closed.
+% local
+% -spec xac_macro_deps_loop(list(any()), #{string() => any()}, xac_strset(), list(xac_strpair())) -> xac_result(list(xac_strpair())).
+xac_macro_deps_loop(Pending, CleanDeps, Seen, Acc) ->
+    case (Pending =:= nil orelse Pending =:= []) of
+        true -> al_cons(true, lists:reverse(Acc));
+        false ->
+            Item = al_car(Pending),
+            Rest = al_cdr(Pending),
+            case (is_list(Item) andalso Item =/= []) of
+                true -> xac_macro_deps_loop(Rest, CleanDeps, Seen, al_cons(Item, Acc));
+                false -> case maps:is_key(Item, Seen) of
+                    true -> xac_macro_deps_loop(Rest, CleanDeps, Seen, Acc);
+                    false -> case maps:is_key(Item, CleanDeps) of
+                        true -> Dep = maps:get(Item, CleanDeps, nil),
+                        xac_macro_deps_loop(
+                            (al_at(Dep, 1) ++ al_cons(al_at(Dep, 0), Rest)),
+                            CleanDeps,
+                            al_put(Seen, Item, true),
+                            Acc
+                        );
+                        false -> [nil]
+                    end
+                end
+            end
+    end.
+
+%% Build the exact compiler input, or decline if a dependency cannot be supplied as a macro-free module.
+% local
+% -spec xac_macro_module_input(any(), #{string() => any()}) -> any().
+xac_macro_module_input(Part, CleanDeps) ->
+    case al_truthy(al_at(Part, 3)) of
+        true ->
+            Imports = al_at(Part, 2),
+            Pair = al_at(Part, 0),
+            case (Imports =:= nil orelse Imports =:= []) of
+                true -> al_cdr(Pair);
+                false ->
+                    Deps = xac_macro_deps_loop(Imports, CleanDeps, #{}, nil),
+                    case al_truthy(al_car(Deps)) of
+                        true -> xac_concat_pair_contents_loop((al_cdr(Deps) ++ [Pair]), nil);
+                        false -> nil
+                    end
+            end;
+        false -> nil
+    end.
+
+%% Only a single macro-free module with the target name can replace one source pair in the bundle.
+% local
+% -spec xac_macro_module_output_p(string(), string()) -> boolean().
+xac_macro_module_output_p(Out, Name) ->
+    case (not al_truthy(xac_may_have_defmacro_p(Out))) of
+        true ->
+            begin
+                R = xac_parse_lisp(Out),
+                Forms = al_cdr(R),
+                Form = case (is_list(Forms) andalso Forms =/= []) of
+                    true -> al_car(Forms);
+                    false -> nil
+                end,
+                case al_truthy(al_car(R)) of
+                    true ->
+                        ((is_list(Form) andalso Form =/= []) andalso
+                            al_null(al_cdr(Forms)) andalso
+                            (al_car(Form) =:= module) andalso
+                            al_pairp(al_cdr(Form)) andalso
+                            is_atom(al_car(al_cdr(Form))) andalso
+                            (al_str(al_car(al_cdr(Form))) =:= Name) andalso
+                            (xac_proper_list_len_loop(Form, 0) >= 2));
+                    false -> nil
+                end
+            end;
+        false -> nil
+    end.
+
+%% Cache only the expanded target. Keep its raw text when the closure is incomplete or expansion is rejected.
 % local
 % !caps: (!fs !exec !try)
-% -spec xac_prepare_bundled_file_ex(xac_opts(), string(), boolean()) -> xac_tagged(any()).
-xac_prepare_bundled_file_ex(Opts, EntryPath, LibOk) ->
-    Dres = xac_resolve_entry_deps_ex(Opts, EntryPath, LibOk),
+% -spec xac_macro_module(any(), any(), string(), any(), string()) -> string().
+xac_macro_module(Runner, Ctx, Src, Input, Name) ->
+    Entry = case al_truthy(Input) of
+        true -> xac_macro_entry(Ctx, "mod", xac_macro_key(Ctx, "mod", Input));
+        false -> nil
+    end,
+    Hit = case al_truthy(Entry) of
+        true -> xac_macro_read(Entry);
+        false -> nil
+    end,
+    case is_list(Hit) of
+        true -> Hit;
+        false ->
+            Skip = xac_macro_entry(
+                Ctx,
+                "skip",
+                xac_macro_key(
+                    Ctx,
+                    "skip",
+                    case al_truthy(Input) of
+                        true -> Input;
+                        false -> Src
+                    end
+                )
+            ),
+            case (xac_macro_read(Skip) =:= "skip") of
+                true -> Src;
+                false -> case (Input =:= nil orelse Input =:= []) of
+                    true -> xac_macro_publish(Ctx, Skip, "skip"),
+                    Src;
+                    false -> R = xac_macro_run_snapshot(Runner, "xa-expand-module-private-macros-source", Input),
+                    Rc = al_nth(0, R),
+                    Out = al_nth(1, R),
+                    case ((Rc =:= 0) andalso al_truthy(xac_macro_module_output_p(Out, Name))) of
+                        true ->
+                            xac_macro_publish(Ctx, Entry, Out),
+                            Out;
+                        false ->
+                            Msg = (Out ++ al_nth(2, R)),
+                            case ((Rc =:= 0) orelse
+                                (string_find(Msg, "NOT_PRIVATE_MODULE:", 0) >= 0) orelse
+                                (string_find(Msg, "Unknown exported function", 0) >= 0)) of
+                                true -> xac_macro_publish(Ctx, Skip, "skip");
+                                false -> nil
+                            end,
+                            Src
+                    end
+                end
+            end
+    end.
+
+%% Preserve bundle order and index preceding macro-free modules, including Tier 1 hits and expansions.
+% local
+% !caps: (!fs !exec !try)
+% -spec xac_macro_modules_loop(any(), any(), list(any()), #{string() => any()}, list(xac_strpair())) -> list(xac_strpair()).
+xac_macro_modules_loop(Runner, Ctx, Parts, CleanDeps, Acc) ->
+    Part = al_car(Parts),
+    Item = al_at(Part, 0),
+    case al_null(al_cdr(Parts)) of
+        true -> lists:reverse(al_cons(Item, Acc));
+        false ->
+            Src = al_cdr(Item),
+            Next = case al_truthy(xac_may_have_defmacro_p(Src)) of
+                true -> al_cons(al_car(Item), xac_macro_module(Runner, Ctx, Src, xac_macro_module_input(Part, CleanDeps), al_at(Part, 1)));
+                false -> Item
+            end,
+            Clean = case (al_truthy(al_at(Part, 3)) andalso al_null(xac_may_have_defmacro_p(al_cdr(Next)))) of
+                true -> al_put(CleanDeps, al_at(Part, 1), al_vec([Next, al_at(Part, 2)]));
+                false -> CleanDeps
+            end,
+            xac_macro_modules_loop(Runner, Ctx, al_cdr(Parts), Clean, al_cons(Next, Acc))
+    end.
+
+%% Materialize imports and carry one cache context through both expansion tiers.
+% local
+% !caps: (!fs !exec !try)
+% -spec xac_prepare_bundled_file_ex(xac_opts(), string(), boolean(), string(), any()) -> xac_tagged(any()).
+xac_prepare_bundled_file_ex(Opts, EntryPath, LibOk, SelfDir, Runner) ->
+    Dres = xac_resolve_entry_deps_info(Opts, EntryPath, LibOk),
     case (al_car(Dres) =:= err) of
         true -> Dres;
         false -> case (al_car(Dres) =:= direct) of
             true -> al_cons(direct, EntryPath);
-            false -> BundleSrc = xac_concat_pair_contents_loop(al_cdr(Dres), nil),
-            Tbase = xac_tmp_base(),
-            Sf = case al_truthy(xac_staging_dir_safe_for_file_p(Tbase)) of
+            false -> Resolved = al_cdr(Dres),
+            Pairs = xac_dep_source_pairs(Resolved, nil),
+            MacRunner = case (al_truthy(xac_macro_cache_enabled_p(Opts)) andalso al_truthy(xac_macro_pairs_p(Pairs))) of
                 true ->
-                    Uuid = xac_read_proc_uuid(),
-                    case (Uuid =:= nil orelse Uuid =:= []) of
-                        true -> nil;
+                    case al_truthy(Runner) of
+                        true -> Runner;
                         false ->
-                            Bpath = xac_path_join(Tbase, (".alien-bundle." ++ Uuid ++ ".aln")),
-                            case (not al_null(xac_try_lstat(Bpath))) of
-                                true -> nil;
-                                false ->
-                                    W = al_try(fun() -> bytes_write_file(BundleSrc, Bpath, 384) end),
-                                    case (not (al_at(W, 0) =:= ok)) of
-                                        true ->
-                                            StFail = xac_try_lstat(Bpath),
-                                            case ((not (StFail =:= nil orelse StFail =:= [])) andalso
-                                                al_null(al_nth(3, StFail)) andalso
-                                                ((al_nth(2, StFail) band 61440) =:= 32768)) of
-                                                true ->
-                                                    _ = al_try(fun() -> sys_unlink(Bpath) end),
-                                                    nil;
-                                                false -> nil
-                                            end;
-                                        false ->
-                                            St = xac_try_lstat(Bpath),
-                                            case ((not (St =:= nil orelse St =:= [])) andalso
-                                                al_null(al_nth(3, St)) andalso
-                                                ((al_nth(2, St) band 61440) =:= 32768) andalso
-                                                (al_nth(0, St) =:= al_len(BundleSrc)) andalso
-                                                ((al_nth(2, St) band 511) =:= 384)) of
-                                                true -> Bpath;
-                                                false ->
-                                                    case ((not (St =:= nil orelse St =:= [])) andalso
-                                                        al_null(al_nth(3, St)) andalso
-                                                        ((al_nth(2, St) band 61440) =:= 32768)) of
-                                                        true ->
-                                                            _ = al_try(fun() -> sys_unlink(Bpath) end),
-                                                            nil;
-                                                        false -> nil
-                                                    end,
-                                                    nil
-                                            end
-                                    end
+                            R = xac_resolve_compiler(Opts, SelfDir),
+                            case al_truthy(al_car(R)) of
+                                true -> al_cons(nil, al_cdr(R));
+                                false -> nil
                             end
                     end;
                 false -> nil
             end,
-            case (not (Sf =:= nil orelse Sf =:= [])) of
-                true -> [bundled | al_cons(al_cons(file, Sf), Sf)];
-                false ->
-                    xac_let_ok_with(
-                        e(al_cons(err, e)),
-                        (tmp_dir(xac_mktemp_dir("xa_cli_mod")))(),
-                        [begin
-                            BundlePath = xac_path_join('tmp-dir', "bundle.aln"),
-                            W_1 = al_try(fun() -> bytes_write_file(BundleSrc, BundlePath, 384) end),
-                            case (al_at(W_1, 0) =:= ok) of
-                                true -> [bundled | al_cons('tmp-dir', BundlePath)];
-                                false ->
-                                    xac_rm_temp_dir('tmp-dir'),
-                                    al_cons(err, "cannot write temporary module bundle")
-                            end
-                        end]
-                    )
-            end
+            Ctx = case al_truthy(MacRunner) of
+                true -> xac_macro_context(Opts, al_cdr(MacRunner));
+                false -> nil
+            end,
+            Parts = case al_truthy(Ctx) of
+                true -> xac_macro_modules_loop(MacRunner, Ctx, Resolved, #{}, nil);
+                false -> Pairs
+            end,
+            Src = xac_concat_pair_contents_loop(Parts, nil),
+            xac_let_ok_with(
+                e(al_cons(err, e)),
+                (stage(xac_stage_source(Src)))(),
+                [[bundled | al_cons(al_vec([stage, Ctx, MacRunner]), al_cdr(stage))]]
+            )
         end
     end.
 
-%% Return the entry file directly when self-contained, or materialize a private bundle combining all resolved imports.
+%% Return a self-contained entry directly or snapshot resolved imports for source tooling.
 % !caps: (!fs !exec !try)
-% -spec xac_prepare_bundled_file(xac_opts(), string()) -> xac_tagged(any()).
-xac_prepare_bundled_file(Opts, EntryPath) ->
-    xac_prepare_bundled_file_ex(Opts, EntryPath, nil).
+% -spec xac_prepare_bundled_file(xac_opts(), string(), string()) -> xac_tagged(any()).
+xac_prepare_bundled_file(Opts, EntryPath, SelfDir) ->
+    xac_prepare_bundled_file_ex(Opts, EntryPath, nil, SelfDir, nil).
 
-%% Remove the temporary bundle file or directory created by xac-prepare-bundled-file.
+%% Release only the staging snapshot, not the cache context or any of its entries.
 % !caps: (!fs !exec !try)
 % -spec xac_cleanup_bundle(any()) -> any().
 xac_cleanup_bundle(Bpair) ->
-    case (not (Bpair =:= nil orelse Bpair =:= [])) of
-        true ->
-            Tok = al_car(Bpair),
-            case ((is_list(Tok) andalso Tok =/= []) andalso (al_car(Tok) =:= file)) of
-                true ->
-                    _ = al_try(fun() -> sys_unlink(al_cdr(Tok)) end),
-                    nil;
-                false -> xac_rm_temp_dir(Tok)
-            end;
+    case al_truthy(Bpair) of
+        true -> xac_cleanup_source_stage(al_at(al_car(Bpair), 0));
         false -> nil
     end.
 
@@ -12115,6 +12748,7 @@ xac_verify_native_allowed_key_p(K) ->
         (K =:= "verify-bin") orelse
         (K =:= "compiler") orelse
         (K =:= "lib-dir") orelse
+        (K =:= "no-macro-cache") orelse
         (K =:= "json") orelse
         (K =:= "o2") orelse
         (K =:= "o1-set") orelse
@@ -12169,7 +12803,7 @@ xac_do_verify_native(Opts, SelfDir, T0) ->
                     bundled,
                     'work-src0',
                     bpair,
-                    xac_prepare_bundled_file(Opts, FileP),
+                    xac_prepare_bundled_file(Opts, FileP, SelfDir),
                     [xac_let_tagged(
                         e(
                             begin
@@ -12180,7 +12814,7 @@ xac_do_verify_native(Opts, SelfDir, T0) ->
                         expanded,
                         'work-src',
                         mpair,
-                        xac_maybe_expand_macros(Opts, SelfDir, 'work-src0'),
+                        xac_maybe_expand_macros(Opts, SelfDir, 'work-src0', bpair),
                         [xac_let_ok_with(
                             e(
                                 begin
@@ -12255,7 +12889,7 @@ xac_do_verify(Opts, SelfDir, T0) ->
                                                 bundled,
                                                 'work-src0',
                                                 bpair,
-                                                xac_prepare_bundled_file(Opts, FileP),
+                                                xac_prepare_bundled_file(Opts, FileP, SelfDir),
                                                 [xac_let_tagged(
                                                     e(
                                                         begin
@@ -12266,7 +12900,7 @@ xac_do_verify(Opts, SelfDir, T0) ->
                                                     expanded,
                                                     'work-src',
                                                     mpair,
-                                                    xac_maybe_expand_macros(Opts, SelfDir, 'work-src0'),
+                                                    xac_maybe_expand_macros(Opts, SelfDir, 'work-src0', bpair),
                                                     [xac_let_ok_with(
                                                         e(
                                                             begin
@@ -13659,7 +14293,7 @@ xa_cli_main() ->
                         false -> xac_err(e)
                     end
                 ),
-                (opts0(xac_host_darwin_result(xac_parse_args_loop(Args, xac_default_opts()))))(a__args(xac_validate_args(maps:get("args", opts0, nil)))),
+                (opts0(xac_parse_args_loop(Args, xac_default_opts())))(a__args(xac_validate_args(maps:get("args", opts0, nil)))),
                 [begin
                     SourceOutputErr = xac_source_output_conflict_err(opts0),
                     PreErr = case al_truthy(maps:get("help", opts0, nil)) of

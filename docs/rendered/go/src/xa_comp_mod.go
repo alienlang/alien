@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1037 fns, 0 structs | 117 effectful]
+// [Alien pure view (go) | 1070 fns, 0 structs | 117 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 package alien
 
@@ -830,7 +830,9 @@ func xaInitPreinternQmap(pairs any, slot any, maxs any, w any, mod any) any {
 	return xaInitPreinternQval(pairs, slot, maxs, alWrap((w + 2)), mod)
 }
 
-// Pre-intern a quoted vector literal's elements and compute exact stack-slot watermark.
+// Pre-intern a quoted vector literal's elements and compute exact stack-slot watermark: a staged literal
+// (`xa-init-qvec-staged-p`) holds its `n` elements in slots `slot..slot+n-1`, an in-place one only its heap vector in
+// `slot`, and its elements build above those slots.
 func xaInitPreinternQvec(elems any, slot any, maxs any, w any, mod any) any {
 	if (xaChkPlen(elems, 0) < 0) {
 		panic("Malformed vector literal: improper argument list")
@@ -839,7 +841,7 @@ func xaInitPreinternQvec(elems any, slot any, maxs any, w any, mod any) any {
 		if (n == 0) {
 			return []any{maxs, alWrap((w + 3)), mod}
 		} else {
-			slot1 := alWrap((slot + n))
+			slot1 := func() any { if alTruthy(xaInitQvecStagedP(slot, n)) { return alWrap((slot + n)) }; return alWrap((slot + 1)) }()
 			max1 := func() any { if (slot1 > maxs) { return slot1 }; return maxs }()
 			return xaInitPreinternQelems(elems, slot1, max1, alWrap((w + 3)), mod)
 		}
@@ -952,16 +954,49 @@ func xaInitEmitQvecLoopBuf(elems any, sl any, slot1 any, qenv any, acc any) any 
 	}
 }
 
-// Emit a quoted vector literal `#(...)` into rax as pre-normalized numeric IR onto a reverse accumulator.
+// Emit a quoted vector literal `#(...)` into rax as pre-normalized numeric IR onto a reverse accumulator. A literal too
+// wide for init-frame staging (`xa-init-qvec-staged-p`) is built in place by `xa-init-emit-qvec-heap-buf`.
 func xaInitEmitQvecBuf(elems any, slot any, qenv any, acc any) any {
 	n := xaListLen(elems)
 	if (n == 0) {
 		return alCons([]any{9, "rt_b_vec"}, alCons([]any{4, 6, 0}, alCons([]any{4, 7, 0}, acc)))
-	} else {
+	} else if alTruthy(xaInitQvecStagedP(slot, n)) {
 		slot1 := alWrap((slot + n))
 		topsl := alWrap((slot1 - 1))
 		a1 := xaInitEmitQvecLoopBuf(elems, topsl, slot1, qenv, acc)
 		return alCons([]any{9, "rt_b_vec"}, alCons([]any{14, 6, 5, xaSlotOff(topsl)}, alCons([]any{4, 7, n}, a1)))
+	} else {
+		return xaInitEmitQvecHeapBuf(elems, n, slot, qenv, acc)
+	}
+}
+
+// Emit an in-place quoted vector build as pre-normalized numeric IR: `rt_w2p_alloc_vec_nil` allocates the nil-filled
+// `n`-element vector (from the old generation when it outgrows the nursery) into GC slot `slot`, then every element,
+// built above that slot, is stored through the `rt_rem_slot` write barrier at the vector's current address, reloaded
+// from the slot after each build since a collection may move it. Leaves the vector in rax.
+func xaInitEmitQvecHeapBuf(elems any, n any, slot any, qenv any, acc any) any {
+	voff := xaSlotOff(slot)
+	__th_1 := acc
+	__th_2 := alCons([]any{4, 7, n}, __th_1)
+	__th_3 := alCons([]any{9, "rt_w2p_alloc_vec_nil"}, __th_2)
+	__th_4 := alCons([]any{3, 5, voff, 0}, __th_3)
+	__th_5 := xaInitEmitQvecHeapLoopBuf(elems, 0, voff, alWrap((slot + 1)), qenv, __th_4)
+	return alCons([]any{2, 0, 5, voff}, __th_5)
+}
+
+// Store quoted vector elements `i..` into the heap vector rooted at `[rbp+voff]`: build the element into rsi (nested
+// data uses slots from `slot1`), load the vector, point rdi at its element `i` (tagged address + 16 - 5 + 8i) and
+// call `rt_rem_slot`, which stores and records the slot when an old-generation vector receives a nursery object.
+func xaInitEmitQvecHeapLoopBuf(elems any, i any, voff any, slot1 any, qenv any, acc any) any {
+	if (elems == nil) {
+		return acc
+	} else {
+		__th_1 := acc
+		__th_2 := xaInitEmitQvalDst(alHead(elems), 6, slot1, qenv, __th_1)
+		__th_3 := alCons([]any{2, 7, 5, voff}, __th_2)
+		__th_4 := alCons([]any{11, 7, alWrap((11 + alWrap((8 * i))))}, __th_3)
+		__th_5 := alCons([]any{9, "rt_rem_slot"}, __th_4)
+		return xaInitEmitQvecHeapLoopBuf(alTail(elems), alWrap((i + 1)), voff, slot1, qenv, __th_5)
 	}
 }
 
@@ -1237,7 +1272,8 @@ func xaInitBuildQvecLoop(elems any, sl any, ctx any, mod any) any {
 	}
 }
 
-// Emit startup code constructing a quoted `#(...)` vector literal via `rt_b_vec`.
+// Emit startup code constructing a quoted `#(...)` vector literal via `rt_b_vec`, or in place
+// (`xa-init-build-qvec-heap`) when its elements would overrun the init-frame staging budget.
 func xaInitBuildQvec(elems any, ctx any, mod any) any {
 	if (xaChkPlen(elems, 0) < 0) {
 		panic("Malformed vector literal: improper argument list")
@@ -1245,6 +1281,8 @@ func xaInitBuildQvec(elems any, ctx any, mod any) any {
 		n := xaListLen(elems)
 		if alEqual(n, 0) {
 			return xaInitBuildQvec0In(ctx, mod)
+		} else if (!(alTruthy(xaInitQvecStagedP(xaFnctxXfcslot(ctx), n)))) {
+			return xaInitBuildQvecHeap(elems, n, ctx, mod)
 		} else {
 			saved := xaFnctxXfcslot(ctx)
 			sp := xaCtxAllocSlots(n, ctx)
@@ -1255,6 +1293,40 @@ func xaInitBuildQvec(elems any, ctx any, mod any) any {
 			ctx2 := xaCtxRestoreSlot(saved, alHead(ev))
 			return alCons(ctx2, xaEmit(xaEmit(alTail(ev), movRi(7, n)), leaRm(6, 5, xaSlotOff(topsl)), call("rt_b_vec")))
 		}
+	}
+}
+
+// Emit startup code building a quoted vector literal too wide for init-frame staging (`xa-init-qvec-staged-p`) in
+// place: `rt_w2p_alloc_vec_nil` allocates it nil-filled into one reserved GC slot, then each element, built above that
+// slot, is stored through the `rt_rem_slot` barrier at the vector's current (reloaded) address. Leaves it in rax.
+func xaInitBuildQvecHeap(elems any, n any, ctx any, mod any) any {
+	saved := xaFnctxXfcslot(ctx)
+	sp := xaCtxAllocSlot(ctx)
+	voff := xaSlotOff(alHead(sp))
+	m1 := xaEmit(mod, movRi(7, n), call("rt_w2p_alloc_vec_nil"), movMr(5, voff, 0))
+	ev := xaInitBuildQvecHeapLoop(elems, 0, voff, alTail(sp), m1)
+	ctx2 := xaCtxRestoreSlot(saved, alHead(ev))
+	return alCons(ctx2, xaEmit(alTail(ev), movRm(0, 5, voff)))
+}
+
+// Emit startup code storing quoted vector elements `i..` into the heap vector rooted at `[rbp+voff]`: build the
+// element into rax, move it to rsi, point rdi at element `i` of the reloaded vector (tagged address + 16 - 5 + 8i)
+// and call `rt_rem_slot`, which stores it and records the slot when an old-generation vector gets a nursery object.
+func xaInitBuildQvecHeapLoop(elems any, i any, voff any, ctx any, mod any) any {
+	if (elems == nil) {
+		return alCons(ctx, mod)
+	} else {
+		saved := xaFnctxXfcslot(ctx)
+		rr := xaInitBuildQval(alHead(elems), ctx, mod)
+		ctx1 := xaCtxRestoreSlot(saved, alHead(rr))
+		m1 := xaEmit(
+			alTail(rr),
+			movRr(6, 0),
+			movRm(7, 5, voff),
+			addRi(7, alWrap((11 + alWrap((8 * i))))),
+			call("rt_rem_slot"),
+		)
+		return xaInitBuildQvecHeapLoop(alTail(elems), alWrap((i + 1)), voff, ctx1, m1)
 	}
 }
 
@@ -17731,7 +17803,8 @@ func xaAirM4bMergeBclos(a any, b any) any {
 	return xaAirM4bMergeBclosLoop(xaAppendFast(a, b), map[any]any{}, nil)
 }
 
-// Runtime functions the fixed M4b trampolines, startup and CLI paths call in every static ELF, whatever the program.
+// Runtime functions the fixed M4b trampolines, startup and CLI paths call in every static ELF, whatever the program
+// (`rt_w2p_alloc_vec_nil` and `rt_rem_slot` build a quoted vector too wide for init-frame staging in place).
 func xaAirM4bStaticRtRoots() any {
 	return []any{
 		"rt_gc_run",
@@ -17770,6 +17843,7 @@ func xaAirM4bStaticRtRoots() any {
 		"rt_alloc",
 		"rt_alloc_slow",
 		"rt_rem_slot",
+		"rt_w2p_alloc_vec_nil",
 		"rt_cli_file_arg",
 		"rt_cli_aln_file_arg",
 		"rt_cli_aln_manifest",
@@ -20594,20 +20668,13 @@ func xaObjCbFnNames(cbs any, acc any) any {
 // `-O2` arity precheck and the `apply` proper-list guard prelude is kept, exactly as in `xa-air-prep-cmod-head`.
 // !caps: (!jit !try)
 func xaAirPrepCmodMt(forms any, capsStr any, shk any, o2 any, contracts any, tcMode any, mtOpts any) any {
-	return xaAirPrepCmodMtStash(forms, capsStr, shk, o2, contracts, tcMode, mtOpts, nil)
-}
-
-// `xa-air-prep-cmod-mt` with `allow-stash` admitting the host actor stash ops (`__xa_recv_stash_take` /
-// `__xa_recv_stash_put`) like `xa-compile-air-m4b-elf-eval`, for the trusted `tools/xa_eval_ext.aln` evaluator object.
-// !caps: (!jit !try)
-func xaAirPrepCmodMtStash(forms any, capsStr any, shk any, o2 any, contracts any, tcMode any, mtOpts any, allowStash any) any {
 	cspec := xaParseCapsSpec(capsStr)
 	cflags0 := func() any { if (alTruthy(contracts) || (!(cspec == nil))) { return []any{contracts, cspec, nil, nil} }; return nil }()
 	strictTc := alEq(tcMode, alSym("strict"))
 	noTc := ((!alTruthy(strictTc)) && (!(tcMode == nil)))
 	cflags1 := xaCflagsWithTc(cflags0, noTc, strictTc)
 	cflags := xaCflagsWithMt(cflags1, mtOpts)
-	uforms := xaExpandUserMacrosOpts(forms, allowStash)
+	uforms := xaExpandUserMacrosOpts(forms, nil)
 	hasUserStd := (!(xaPrepUserStdDefs(uforms, nil) == nil))
 	hmask := xaAirNeededHookMask(uforms, true, hasUserStd)
 	needsPlp := xaAirRestApplyPlpP(uforms)
@@ -20617,7 +20684,7 @@ func xaAirPrepCmodMtStash(forms any, capsStr any, shk any, o2 any, contracts any
 			return alOr(needsPlp, func() any { return (!((hmask & 96) == 0)) })
 		},
 	)
-	pforms := xaPrepFormsOpts(uforms, needEmbed, allowStash)
+	pforms := xaPrepFormsOpts(uforms, needEmbed, nil)
 	stdRoots0a := xaAirStdRoots(true, hmask, nil)
 	stdRoots0 := func() any { if alTruthy(needsPlp) { return alCons("xa-std-proper-list-p", stdRoots0a) }; return stdRoots0a }()
 	mod0a := xaCmodNew()
@@ -20644,7 +20711,7 @@ func xaAirPrepCmodMtStash(forms any, capsStr any, shk any, o2 any, contracts any
 
 // Build the extra runtime root list required by --out-obj (--lib lifecycle, FFI marshalers, PAL, and main init).
 // BigInt literals and quoted constants (xa_init_program decodes them with rt_cstr_to_num) add that root in
-// xa-obj-rt-roots-for.
+// xa-obj-rt-roots-for; `rt_w2p_alloc_vec_nil` and `rt_rem_slot` build a quoted vector too wide for init-frame staging.
 func xaObjRtExtraRoots(libP any, hasFfiP any, bcloFlbls any) any {
 	base := []any{
 		"rt_gc_run",
@@ -20660,6 +20727,8 @@ func xaObjRtExtraRoots(libP any, hasFfiP any, bcloFlbls any) any {
 		"rt_intern_buf",
 		"rt_b_vec",
 		"rt_b_f64",
+		"rt_rem_slot",
+		"rt_w2p_alloc_vec_nil",
 		"rt_pal_init_fsgsbase",
 		"rt_pal_mmap_anon_raw",
 		"rt_pal_munmap_raw",
@@ -20924,7 +20993,9 @@ func xaObjX64EmitTramps(exps any, libPfx any, fnLblMap any, acc any) any {
 }
 
 // Emit a GC-scannable 2-root prologue for tc-r15 mode (pushing tagged nil in slot -32 to preserve -40-slot*8 offsets).
+// A frame needing more GC slots than the walkers scan fails the compile (`xa-frame-slots-check`).
 func xaObjX64ProR15(nslots any, acc any) any {
+	_n := xaFrameSlotsCheck(nslots)
 	buf := xaAsm(acc, push(5))
 	buf_2 := xaAsm(buf, movRr(5, 4))
 	buf_3 := xaAsm(buf_2, pushI(nslots))
@@ -21687,30 +21758,6 @@ func xaObjModmapName(libPfx any, hdrPath any) any {
 // End-to-end multi-target object compiler with optional C99 header and Clang/Swift modulemap emission.
 // !caps: (!io !fs !try !jit)
 func xaCompileAirObjOpts(forms any, tgtDesc any, outObjPath any, libP any, libPfx any, hdrPath any, modmapPath any, minos any, sdk any, capsStr any, shk any, o2 any, contracts any, tcMode any, nurseryBytes any) any {
-	return xaCompileAirObjOptsStash(
-		forms,
-		tgtDesc,
-		outObjPath,
-		libP,
-		libPfx,
-		hdrPath,
-		modmapPath,
-		minos,
-		sdk,
-		capsStr,
-		shk,
-		o2,
-		contracts,
-		tcMode,
-		nurseryBytes,
-		nil,
-	)
-}
-
-// `xa-compile-air-obj-opts` with `allow-stash` (`--eval-host`): admits the host actor stash ops for the trusted
-// evaluator, the object-build twin of `xa-compile-air-m4b-elf-eval` (native macOS `build/alien-eval`).
-// !caps: (!io !fs !try !jit)
-func xaCompileAirObjOptsStash(forms any, tgtDesc any, outObjPath any, libP any, libPfx any, hdrPath any, modmapPath any, minos any, sdk any, capsStr any, shk any, o2 any, contracts any, tcMode any, nurseryBytes any, allowStash any) any {
 	td := func() any { if stringp(tgtDesc) { return xaTgtLookup(tgtDesc) }; return tgtDesc }()
 	_tchk := func() any { if (td == nil) { return func() any { panic(alCat("Target error: unknown target: ", alStr(tgtDesc))) }() }; return true }()
 	_ichk := func() any { if (alTruthy(xaTgtIosP(td)) && (!alTruthy(libP))) { return func() any { panic(alCat("Target error: ", alCat(xaTgtName(td), " requires --lib (iOS targets are library-only)"))) }() }; return true }()
@@ -21719,7 +21766,7 @@ func xaCompileAirObjOptsStash(forms any, tgtDesc any, outObjPath any, libP any, 
 	_mchk := func() any { if (alTruthy(hasMm) && (!alTruthy(hasHdr))) { return func() any { panic("Target error: --emit-modulemap requires --emit-header <path>") }() }; return true }()
 	pfx := func() any { if stringp(libPfx) { return libPfx }; return "" }()
 	mtOpts := xaMtOptsMk(td, true, libP, pfx, minos, sdk)
-	cmod0 := xaAirPrepCmodMtStash(forms, capsStr, shk, o2, contracts, tcMode, mtOpts, allowStash)
+	cmod0 := xaAirPrepCmodMt(forms, capsStr, shk, o2, contracts, tcMode, mtOpts)
 	ffi := xaCmodFfi(cmod0)
 	exts := func() any { if pairp(ffi) { return alHead(ffi) }; return nil }()
 	exps := func() any { if pairp(ffi) { return alTail(ffi) }; return nil }()
@@ -21901,8 +21948,6 @@ func xaObjCliParse(av any, opts any) any {
 			return xaObjCliParse(rest, alPut(opts, "shake", nil))
 		} else if alEqual(a, "--check-contracts") {
 			return xaObjCliParse(rest, alPut(opts, "contracts", true))
-		} else if alEqual(a, "--eval-host") {
-			return xaObjCliParse(rest, alPut(opts, "eval-host", true))
 		} else if alEqual(a, "--file") {
 			return xaObjCliParse(alTail(rest), alPut(opts, "file", alHead(rest)))
 		} else if alEqual(a, "--aln-manifest") {
@@ -21983,7 +22028,7 @@ func xaCompileAirObjCli() any {
 	contracts := (!(alGet(opts, "contracts") == nil))
 	tcMode := alGet(opts, "tc")
 	nurseryBytes := xaObjMainNurseryBytesTd(alGet(opts, "gc-size"), td)
-	xaCompileAirObjOptsStash(
+	xaCompileAirObjOpts(
 		forms,
 		td,
 		outObj,
@@ -21999,7 +22044,6 @@ func xaCompileAirObjCli() any {
 		contracts,
 		tcMode,
 		nurseryBytes,
-		(!(alGet(opts, "eval-host") == nil)),
 	)
 	return 0
 }
@@ -22434,6 +22478,519 @@ func xaJitAlnOverlap(uforms any, embed any, symalist any, jitvbase any, entry an
 			return xaJitX64FromCmod(full, symalist, jitvbase)
 		} else {
 			return alTail(r)
+		}
+	}
+}
+
+// Lowercase names of the functions an embedded-stdlib form list defines (the `(__xa_std_begin)` region that
+// `xa-prep-std-forms` prepends), so the macro scratch shake can tell stdlib definitions from user roots.
+func xaUmacStdDefNames(forms any, acc any) any {
+	if (pairp(forms) == nil) {
+		return acc
+	} else {
+		f := alHead(forms)
+		nm := func() any {
+			if (pairp(f) &&
+				symbolp(alHead(f)) &&
+				pairp(alTail(f)) &&
+				alTruthy(func() any {
+					hn := stringDowncase(alStr(alHead(f)))
+					return (alEqual(hn, "def") ||
+						alEqual(hn, "defun") ||
+						alEqual(hn, "def-") ||
+						alEqual(hn, "defun-local"))
+				}())) {
+				return xaDefHdrName(nth(1, f))
+			} else {
+				return nil
+			}
+		}()
+		return xaUmacStdDefNames(
+			alTail(forms),
+			func() any { if ((!(nm == nil)) && symbolp(nm)) { return xaSbPut(alStr(nm), true, acc) }; return acc }(),
+		)
+	}
+}
+
+// Reachability roots of a macro scratch module: every function not defined by the embedded stdlib, in order.
+func xaUmacScratchRoots(names any, stdset any, acc any) any {
+	if (names == nil) {
+		return reverse(acc)
+	} else {
+		return xaUmacScratchRoots(
+			alTail(names),
+			stdset,
+			func() any { if alTruthy(xaSbHasP(alHead(names), stdset)) { return acc }; return alCons(alHead(names), acc) }(),
+		)
+	}
+}
+
+// The defmacro expander's one-shot scratch sandbox (`xa-macro-scratch-caps`) compiles only what the walker and the
+// user macros reach: every non-stdlib function stays a root, plus the variadic `apply` guard and the AIR hook-mask
+// roots. The host runtime serves the runtime-to-stdlib hooks (`format-sexp`, `parse-lisp`, ...) from its own copies,
+// so unreferenced embedded-stdlib functions skip lowering, verification and codegen.
+func xaUmacScratchShake(mod any, uforms any, stdforms any) any {
+	stdset := xaUmacStdDefNames(stdforms, nil)
+	hooks := alCons("xa-std-proper-list-p", xaAirStdRoots(true, xaAirNeededHookMask(uforms, nil, nil), xaCmodTraceFn(mod)))
+	r0 := xaShakeSeedNames(hooks, xaCmodXcmfuns(mod), nil, nil)
+	return xaShakeModFinish(mod, xaUmacScratchRoots(xaCmodXcmfunord(mod), stdset, nil), r0)
+}
+
+// Fail-closed rejection for `xa-expand-module-private-macros-source`: callers treat any error (a non-zero exit) as
+// "fall back to whole-bundle expansion", so every unsupported or unprovable shape raises this one prefixed error.
+func xaMpmReject(why any) any {
+	panic(alCat("NOT_PRIVATE_MODULE: ", why))
+}
+
+// Lowercase head name of a list form, or "" for anything that is not a pair headed by a non-nil symbol.
+func xaMpmHead(f any) any {
+	if (pairp(f) && symbolp(alHead(f)) && (!(alHead(f) == nil))) {
+		return stringDowncase(alStr(alHead(f)))
+	} else {
+		return ""
+	}
+}
+
+// Split a module body into `(headers . rest)`: `(import ...)` / `(export ...)` clauses and every other form, both in
+// source order; a nested `(module ...)` is rejected.
+func xaMpmSplitBody(body any, hdrs any, rest any) any {
+	if (body == nil) {
+		return alCons(reverse(hdrs), reverse(rest))
+	} else if (pairp(body) == nil) {
+		return xaMpmReject("module body is not a proper list")
+	} else {
+		f := alHead(body)
+		hn := xaMpmHead(f)
+		if alEqual(hn, "module") {
+			return xaMpmReject("nested (module ...) form")
+		} else if (alEqual(hn, "import") || alEqual(hn, "export")) {
+			return xaMpmSplitBody(alTail(body), alCons(f, hdrs), rest)
+		} else {
+			return xaMpmSplitBody(alTail(body), hdrs, alCons(f, rest))
+		}
+	}
+}
+
+// AVL set of the lowercase names of the top-level `(defmacro name ...)` forms of a module body.
+func xaMpmMacroNames(forms any, acc any) any {
+	if (forms == nil) {
+		return acc
+	} else {
+		f := alHead(forms)
+		if (alEqual(xaMpmHead(f), "defmacro") &&
+			pairp(alTail(f)) &&
+			symbolp(nth(1, f)) &&
+			(!(nth(1, f) == nil))) {
+			return xaMpmMacroNames(alTail(forms), xaAvlPut(stringDowncase(alStr(nth(1, f))), true, acc))
+		} else {
+			return xaMpmMacroNames(alTail(forms), acc)
+		}
+	}
+}
+
+// Check the symbols of one `(export ...)` clause: `*` or a defined macro name would export a macro (rejected).
+func xaMpmChkExportSyms(syms any, mset any) any {
+	if (syms == nil) {
+		return true
+	} else if (pairp(syms) == nil) {
+		return xaMpmReject("malformed (export ...) clause")
+	} else {
+		s := alHead(syms)
+		if (symbolp(s) && (!(s == nil)) && alEqual(alStr(s), "*")) {
+			return xaMpmReject("(export *) may export a macro")
+		} else if (symbolp(s) && (!(s == nil)) && (!(xaAvlGet(stringDowncase(alStr(s)), mset) == nil))) {
+			return xaMpmReject(alCat("exported defmacro ", stringDowncase(alStr(s))))
+		} else {
+			return xaMpmChkExportSyms(alTail(syms), mset)
+		}
+	}
+}
+
+// Validate the header clauses: no export may name a macro and every clause is a proper list naming its target;
+// imports are resolved (non-partially) against the supplied macro-free dependency modules.
+func xaMpmChkHeaders(hdrs any, mset any) any {
+	if (hdrs == nil) {
+		return true
+	} else {
+		f := alHead(hdrs)
+		hn := xaMpmHead(f)
+		if (xaProperListP(f) == nil) {
+			return xaMpmReject(alCat("malformed (", alCat(hn, " ...) clause")))
+		} else if alEqual(hn, "export") {
+			_c := xaMpmChkExportSyms(alTail(f), mset)
+			return xaMpmChkHeaders(alTail(hdrs), mset)
+		} else if (pairp(alTail(f)) == nil) {
+			return xaMpmReject("malformed (import ...) clause")
+		} else {
+			return xaMpmChkHeaders(alTail(hdrs), mset)
+		}
+	}
+}
+
+// Exported names of the header `(export ...)` clauses, as an AVL set of lowercase strings.
+func xaMpmExportSet(hdrs any, acc any) any {
+	if (hdrs == nil) {
+		return acc
+	} else {
+		f := alHead(hdrs)
+		if alEqual(xaMpmHead(f), "export") {
+			return xaMpmExportSet(alTail(hdrs), xaMpmPutSyms(alTail(f), acc))
+		} else {
+			return xaMpmExportSet(alTail(hdrs), acc)
+		}
+	}
+}
+
+// Add every non-nil symbol of a proper list to an AVL set of lowercase names.
+func xaMpmPutSyms(syms any, acc any) any {
+	if (pairp(syms) == nil) {
+		return acc
+	} else {
+		return xaMpmPutSyms(
+			alTail(syms),
+			func() any { if (symbolp(alHead(syms)) && (!(alHead(syms) == nil))) { return xaAvlPut(stringDowncase(alStr(alHead(syms))), true, acc) }; return acc }(),
+		)
+	}
+}
+
+// AVL set of the lowercase names every top-level def form of `forms` defines.
+func xaMpmDefNames(forms any, acc any) any {
+	if (forms == nil) {
+		return acc
+	} else {
+		nm := xaUmacAnyDefName(alHead(forms))
+		return xaMpmDefNames(
+			alTail(forms),
+			func() any { if (nm == nil) { return acc }; return xaAvlPut(nm, true, acc) }(),
+		)
+	}
+}
+
+// Exported names defined before expansion that are missing afterwards (an exported helper must never be pruned).
+func xaMpmChkExportsKept(names any, before any, after any) any {
+	if (names == nil) {
+		return true
+	} else if ((!(xaAvlGet(alHead(names), before) == nil)) && (xaAvlGet(alHead(names), after) == nil)) {
+		return xaMpmReject(alCat("expansion dropped exported definition ", alHead(names)))
+	} else {
+		return xaMpmChkExportsKept(alTail(names), before, after)
+	}
+}
+
+// Reject any `(module ...)`, `(import ...)` or `(export ...)` form a macro expansion spliced into the module body.
+func xaMpmChkNoDecls(forms any) any {
+	if (forms == nil) {
+		return true
+	} else {
+		hn := xaMpmHead(alHead(forms))
+		if (alEqual(hn, "module") || alEqual(hn, "import") || alEqual(hn, "export")) {
+			return xaMpmReject(alCat("macro expansion emitted (", alCat(hn, " ...)")))
+		} else {
+			return xaMpmChkNoDecls(alTail(forms))
+		}
+	}
+}
+
+// Pre-expansion checks of an unflattened module body (the `xa-umac-prep-opts` checks minus flattening); returns
+// the first free gensym id.
+func xaMpmBodyPrep(body any) any {
+	_chk := xaCheckNoInternalSymsOnlyOpts(body, nil)
+	_chkx := xaUmacChkNoXamDefs(body)
+	_clash := xaUmacChkFnMacroClash(body, xaUmacTopMacroNames(body, nil))
+	_tmc := xaTrChkMacroCollide(body, nil)
+	return (xaUmacMaxMgLoop([]any{body}, 0) + 1)
+}
+
+// Post-expansion checks of the expanded module body (no spliced declarations, no internal ops), then dead private
+// macro-helper pruning.
+func xaMpmBodyPost(out0 any, hset any) any {
+	_dchk := xaMpmChkNoDecls(out0)
+	_ichk := xaCheckNoInternalOpsOpts(out0, nil)
+	return xaUmacPruneDeadHelpers(out0, hset)
+}
+
+// Reference prep: the standard frontend's checks and full (non-partial) module flattening, so every import must
+// resolve to a supplied module; returns `(start-id . flattened-forms)`.
+func xaMpmFlatPrep(forms any) any {
+	_chk := xaCheckNoInternalSymsOnlyOpts(forms, nil)
+	_chkx := xaUmacChkNoXamDefs(forms)
+	_nchk := xaModChkNestedModimp(forms)
+	mforms := xaExpandModulesIfOpt(forms, nil, nil)
+	_pchk := xaModEnforcePrivs(mforms)
+	_clash := xaUmacChkFnMacroClash(mforms, xaUmacTopMacroNames(mforms, nil))
+	_tmc := xaTrChkMacroCollide(mforms, nil)
+	return alCons((xaUmacMaxMgLoop([]any{mforms}, 0) + 1), mforms)
+}
+
+// Reference post: strip macro-time helper copies, enforce module privacy, check internal ops, prune dead helpers.
+func xaMpmFlatPost(out0 any, hset any) any {
+	out1 := xaModEnforcePrivs(xaMhStrip(out0))
+	_ichk := xaCheckNoInternalOpsOpts(out1, nil)
+	return xaUmacPruneDeadHelpers(out1, hset)
+}
+
+// Run the sandboxed macro waves over `forms` (sandbox batches cannot nest in `xa-try`, so the daemon-safe
+// `xa-umac-run-pass-try-h` guards only the host-side steps); returns `(forms . hset)` or rejects.
+// !caps: (!try !jit)
+func xaMpmRunWaves(what any, forms any, startId any) any {
+	res := xaUmacRunPassTryH(forms, startId, 0, nil, xaUmacTotalFuel())
+	if alTruthy(alHead(res)) {
+		return alTail(res)
+	} else {
+		return xaMpmReject(alCat(what, alCat(": ", func() any { if stringp(alTail(res)) { return alTail(res) }; return formatSexp(alTail(res)) }())))
+	}
+}
+
+// Flatten an already macro-free program exactly as a downstream build would (full non-partial flattening).
+func xaMpmFlatten(forms any) any {
+	_chk := xaCheckNoInternalOps(forms)
+	_nchk := xaModChkNestedModimp(forms)
+	return xaModEnforcePrivs(xaExpandModulesIfOpt(forms, nil, nil))
+}
+
+// Gensym id span of a (lowercased) symbol name: `(start . end)` of `__mg_<digits>` (end at the `_` after the digits),
+// or nil when the name carries no gensym.
+func xaMpmMgSpan(s any) any {
+	i := stringFind(s, "__mg_", 0)
+	if (i < 0) {
+		return nil
+	} else {
+		j := xaMpmDigitsEnd(s, (i + 5), alLen(s))
+		if ((j > (i + 5)) && (j < alLen(s)) && alEqual(alAt(s, j), 95)) {
+			return alCons(i, j)
+		} else {
+			return nil
+		}
+	}
+}
+
+// Index of the first non-digit byte of `s` at or after `i`.
+func xaMpmDigitsEnd(s any, i any, n any) any {
+	if ((i < n) && (alAt(s, i) >= 48) && (alAt(s, i) <= 57)) {
+		return xaMpmDigitsEnd(s, (i + 1), n)
+	} else {
+		return i
+	}
+}
+
+// Flatten an S-expression into canonical tokens (reversed), renumbering gensym ids by first occurrence so two
+// expansions that differ only in gensym numbering compare equal; `nid` counts the ids seen so far. Plain symbols
+// keep their exact case (tag "s") and renumbered gensyms use their own tag "g" so they never alias a literal name.
+func xaMpmCanonLoop(stk any, acc any, idmap any, nid any) any {
+	if (stk == nil) {
+		return acc
+	} else {
+		x := alHead(stk)
+		rem := alTail(stk)
+		if (x == nil) {
+			return xaMpmCanonLoop(rem, alCons(alCons("n", nil), acc), idmap, nid)
+		} else if symbolp(x) {
+			s := alStr(x)
+			sp := xaMpmMgSpan(stringDowncase(s))
+			if (sp == nil) {
+				return xaMpmCanonLoop(rem, alCons(alCons("s", s), acc), idmap, nid)
+			} else {
+				id := alSub(s, (alHead(sp) + 5), alTail(sp))
+				hit := xaAvlGet(id, idmap)
+				k := func() any { if (hit == nil) { return nid }; return alTail(hit) }()
+				cs := alCat(alSub(s, 0, alHead(sp)), alCat("__mg_c", alCat(alStr(k), alSub(s, alTail(sp), alLen(s)))))
+				return xaMpmCanonLoop(
+					rem,
+					alCons(alCons("g", cs), acc),
+					func() any { if (hit == nil) { return xaAvlPut(id, k, idmap) }; return idmap }(),
+					func() any { if (hit == nil) { return (nid + 1) }; return nid }(),
+				)
+			}
+		} else if pairp(x) {
+			return xaMpmCanonLoop(
+				alCons(alHead(x), alCons(alTail(x), rem)),
+				alCons(alCons("p", nil), acc),
+				idmap,
+				nid,
+			)
+		} else if vecp(x) {
+			return xaMpmCanonLoop(
+				xaUmacPushVec(x, 0, alLen(x), rem),
+				alCons(alCons("v", alLen(x)), acc),
+				idmap,
+				nid,
+			)
+		} else {
+			return xaMpmCanonLoop(rem, alCons(alCons("a", x), acc), idmap, nid)
+		}
+	}
+}
+
+// Compare two canonical token lists element by element (tag and payload `equal`).
+func xaMpmTokensEq(as any, bs any) any {
+	if ((as == nil) && (bs == nil)) {
+		return true
+	} else if ((as == nil) || (bs == nil)) {
+		return nil
+	} else if (alEqual(alHead(alHead(as)), alHead(alHead(bs))) &&
+		alEqual(alTail(alHead(as)), alTail(alHead(bs)))) {
+		return xaMpmTokensEq(alTail(as), alTail(bs))
+	} else {
+		return nil
+	}
+}
+
+// True when two form lists are identical up to a consistent renumbering of gensym ids.
+func xaMpmAlphaEq(a any, b any) any {
+	return xaMpmTokensEq(xaMpmCanonLoop([]any{a}, nil, nil, 0), xaMpmCanonLoop([]any{b}, nil, nil, 0))
+}
+
+// Unwrap an `xa-try` result vector, turning any failure into a fail-closed `NOT_PRIVATE_MODULE:` rejection.
+func xaMpmUnwrap(what any, r any) any {
+	if alEqual(alAt(r, 0), alSym("ok")) {
+		return alAt(r, 1)
+	} else {
+		return xaMpmReject(alCat(what, alCat(": ", func() any { if stringp(alAt(r, 1)) { return alAt(r, 1) }; return formatSexp(alAt(r, 1)) }())))
+	}
+}
+
+// Validate one module form's shape (proper list, valid module name); `what` names it in the rejection.
+func xaMpmChkModShape(f any, what any) any {
+	if ((!(alEqual(xaMpmHead(f), "module"))) || (xaProperListP(f) == nil)) {
+		return xaMpmReject(alCat(what, " must be a (module ...) form"))
+	} else if ((pairp(alTail(f)) == nil) ||
+		(symbolp(nth(1, f)) == nil) ||
+		(nth(1, f) == nil) ||
+		(xaModValidNameP(stringDowncase(alStr(nth(1, f)))) == nil)) {
+		return xaMpmReject(alCat("invalid module name in ", what))
+	} else {
+		return true
+	}
+}
+
+// Validate the dependency modules preceding the target: each is a well-formed `(module ...)` with no `defmacro`
+// and no nested module, so it expands identically in the reference and the module-preserving pipelines.
+func xaMpmChkDeps(deps any) any {
+	if (alTail(deps) == nil) {
+		return true
+	} else {
+		d := alHead(deps)
+		_s := xaMpmChkModShape(d, "dependency")
+		_m := func() any { if alTruthy(xaUmacHasDefmacroP([]any{d})) { return xaMpmReject(alCat("dependency module ", alCat(stringDowncase(alStr(nth(1, d))), " defines a defmacro"))) }; return true }()
+		_n := xaMpmSplitBody(alTail(alTail(d)), nil, nil)
+		return xaMpmChkDeps(alTail(deps))
+	}
+}
+
+// All but the last element of a non-empty proper list, in order.
+func xaMpmButlast(xs any, acc any) any {
+	if (alTail(xs) == nil) {
+		return reverse(acc)
+	} else {
+		return xaMpmButlast(alTail(xs), alCons(alHead(xs), acc))
+	}
+}
+
+// Last element of a non-empty proper list.
+func xaMpmLast(xs any) any {
+	if (alTail(xs) == nil) {
+		return alHead(xs)
+	} else {
+		return xaMpmLast(alTail(xs))
+	}
+}
+
+// Expand only the private `defmacro`s of the last module of `(dep_1 ... dep_k target)` while keeping its
+// `(module M (import ...) (export ...) ...)` wrapper, so a library module can be pre-expanded and cached
+// independently of its importers. The `dep_i` are macro-free modules the target may import; every import must
+// resolve against them (full non-partial flattening). Fails closed with `NOT_PRIVATE_MODULE: <reason>` unless the
+// target exports no macro and the printed target, read back, prefixed with the deps and flattened, matches the
+// standard flatten-then-expand frontend over the whole program up to gensym numbering. Returns only the target text.
+// !caps: (!try !jit)
+func xaExpandModulePrivateMacrosSource(forms0 any) any {
+	if ((pairp(forms0) == nil) || (xaProperListP(forms0) == nil)) {
+		return xaMpmReject("input must be a non-empty list of (module ...) forms ending in exactly one target module")
+	} else {
+		_d := xaMpmChkDeps(forms0)
+		_t := xaMpmChkModShape(xaMpmLast(forms0), "target")
+		forms := xaMpmUnwrap(
+			"reader",
+			xaTry(
+				func() any {
+					return xaNormVecLits(forms0)
+				},
+			),
+		)
+		deps := xaMpmButlast(forms, nil)
+		mf := xaMpmLast(forms)
+		mname := nth(1, mf)
+		sp := xaMpmSplitBody(alTail(alTail(mf)), nil, nil)
+		hdrs := alHead(sp)
+		body := alTail(sp)
+		mset := xaMpmMacroNames(body, nil)
+		if (mset == nil) {
+			return xaMpmReject("module defines no defmacro")
+		} else {
+			_h := xaMpmChkHeaders(hdrs, mset)
+			rprep := xaMpmUnwrap(
+				"reference expansion",
+				xaTry(
+					func() any {
+						return xaMpmFlatPrep(forms)
+					},
+				),
+			)
+			rres := xaMpmRunWaves("reference expansion", alTail(rprep), alHead(rprep))
+			ref := xaMpmUnwrap(
+				"reference expansion",
+				xaTry(
+					func() any {
+						return xaMpmFlatPost(alHead(rres), alTail(rres))
+					},
+				),
+			)
+			bstart := xaMpmUnwrap(
+				"private expansion",
+				xaTry(
+					func() any {
+						return xaMpmBodyPrep(body)
+					},
+				),
+			)
+			bres := xaMpmRunWaves("private expansion", body, bstart)
+			ebody := xaMpmUnwrap(
+				"private expansion",
+				xaTry(
+					func() any {
+						return xaMpmBodyPost(alHead(bres), alTail(bres))
+					},
+				),
+			)
+			exps := xaMpmExportSet(hdrs, nil)
+			_k := xaMpmChkExportsKept(
+				xaAvlKeysStk([]any{exps}, nil),
+				xaMpmDefNames(body, nil),
+				xaMpmDefNames(ebody, nil),
+			)
+			out := alCons(alSym("module"), alCons(mname, xaAppendFast(hdrs, ebody)))
+			txt := xaFmtSrcProgLoop([]any{out}, nil, xaStdLparen(), xaStdRparen())
+			back := xaMpmUnwrap(
+				"re-read",
+				xaTry(
+					func() any {
+						return xaNormVecLits(xaStdParseLisp(txt))
+					},
+				),
+			)
+			_one := func() any { if (pairp(back) && (alTail(back) == nil)) { return true }; return xaMpmReject("re-read yielded more than one form") }()
+			chk := xaMpmUnwrap(
+				"re-flatten",
+				xaTry(
+					func() any {
+						return xaMpmFlatten(xaAppendFast(deps, back))
+					},
+				),
+			)
+			if alTruthy(xaMpmAlphaEq(xaNormVecLits(ref), xaNormVecLits(chk))) {
+				return txt
+			} else {
+				return xaMpmReject("module-preserving expansion differs from the flattened reference expansion")
+			}
 		}
 	}
 }

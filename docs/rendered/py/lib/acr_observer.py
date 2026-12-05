@@ -2303,27 +2303,32 @@ def acr_observer__handle_http_kill[W](engine: Pid[AcrObserver__ObsCmd], opts: Ac
                                 case _:
                                     return acr_observer__http_json_resp(500, "{\"ok\":false,\"error\":\"internal_error\"}")
 
-# Build the HTTP request handler dispatching dashboard HTML, JSON APIs, and opt-in /api/kill.
+# Dispatch one observer HTTP request to the dashboard HTML, a JSON API, or the opt-in /api/kill.
+# A top-level dispatcher keeps the server's handler a statically effect-checked call, not a dynamic one.
 # local
-# !caps: (!io !actors !dyn !try)
-def acr_observer__make_http_handler[V, W](engine: Pid[AcrObserver__ObsCmd], opts: AcrObserver__ObsOpts, ws_port: int, kill_token: str) -> Callable[[dict[str, V]], dict[str, W]]:
-    html_body = acr_observer__render_dashboard_html(opts, ws_port, kill_token)
-    return (lambda req: (
-        lambda method, path, query:
-            (acr_observer__http_html_resp(200, html_body) if (al_equal(method, "GET") and al_equal(path, "/")) else ((
-                lambda ref:
-                    acr_observer__http_json_rpc_resp(engine, ref, AcrObserver__ObsGetSummaryJson(self(), ref))
-            )(acr_observer__next_rpc_ref()) if (al_equal(method, "GET") and al_equal(path, "/api/summary")) else ((
-                lambda ref:
-                    acr_observer__http_json_rpc_resp(engine, ref, AcrObserver__ObsGetProcessesJson(self(), ref))
-            )(acr_observer__next_rpc_ref()) if (al_equal(method, "GET") and al_equal(path, "/api/processes")) else ((
-                lambda ref:
-                    acr_observer__http_json_rpc_resp(engine, ref, AcrObserver__ObsGetTreeJson(self(), ref))
-            )(acr_observer__next_rpc_ref()) if (al_equal(method, "GET") and al_equal(path, "/api/tree")) else ((
-                lambda ref:
-                    acr_observer__http_json_rpc_resp(engine, ref, AcrObserver__ObsGetEventsJson(self(), ref))
-            )(acr_observer__next_rpc_ref()) if (al_equal(method, "GET") and al_equal(path, "/api/events")) else (acr_observer__handle_http_kill(engine, opts, kill_token, query, acr_observer__req_header(req, "origin"), acr_observer__req_header(req, "x-observer-token")) if (al_equal(method, "POST") and al_equal(path, "/api/kill")) else acr_observer__http_json_resp(404, "{\"error\":\"not_found\"}")))))))
-    )(acr_observer__req_str(req, sym(":method")), acr_observer__req_str(req, sym(":path")), acr_observer__req_str(req, sym(":query"))))
+# !caps: (!io !actors !try)
+def acr_observer__obs_http_dispatch[V, W](engine: Pid[AcrObserver__ObsCmd], opts: AcrObserver__ObsOpts, kill_token: str, html_body: str, req: dict[str, V]) -> dict[str, W]:
+    method = acr_observer__req_str(req, sym(":method"))
+    path = acr_observer__req_str(req, sym(":path"))
+    query = acr_observer__req_str(req, sym(":query"))
+    if (al_equal(method, "GET") and al_equal(path, "/")):
+        return acr_observer__http_html_resp(200, html_body)
+    elif (al_equal(method, "GET") and al_equal(path, "/api/summary")):
+        ref = acr_observer__next_rpc_ref()
+        return acr_observer__http_json_rpc_resp(engine, ref, AcrObserver__ObsGetSummaryJson(self(), ref))
+    elif (al_equal(method, "GET") and al_equal(path, "/api/processes")):
+        ref = acr_observer__next_rpc_ref()
+        return acr_observer__http_json_rpc_resp(engine, ref, AcrObserver__ObsGetProcessesJson(self(), ref))
+    elif (al_equal(method, "GET") and al_equal(path, "/api/tree")):
+        ref = acr_observer__next_rpc_ref()
+        return acr_observer__http_json_rpc_resp(engine, ref, AcrObserver__ObsGetTreeJson(self(), ref))
+    elif (al_equal(method, "GET") and al_equal(path, "/api/events")):
+        ref = acr_observer__next_rpc_ref()
+        return acr_observer__http_json_rpc_resp(engine, ref, AcrObserver__ObsGetEventsJson(self(), ref))
+    elif (al_equal(method, "POST") and al_equal(path, "/api/kill")):
+        return acr_observer__handle_http_kill(engine, opts, kill_token, query, acr_observer__req_header(req, "origin"), acr_observer__req_header(req, "x-observer-token"))
+    else:
+        return acr_observer__http_json_resp(404, "{\"error\":\"not_found\"}")
 
 # Dedicated per-client WebSocket pusher actor receiving WsPushJson frames and acking backpressure.
 # local
@@ -2420,45 +2425,35 @@ def acr_observer__query_engine_http_port(engine: Pid[AcrObserver__ObsCmd]) -> in
                 case _:
                     return -1
 
-# Build the per-connection WebSocket handler validating path & Origin before attaching and streaming.
+# Serve one WebSocket connection, validating path & Origin before attaching and streaming.
+# A top-level handler keeps the server's callback a statically effect-checked call, not a dynamic one.
 # local
-# !caps: (!io !fs-ro !actors !dyn !try)
-def acr_observer__make_ws_handler(engine: Pid[AcrObserver__ObsCmd]) -> Callable[[ws.Wsconn], str]:
-    return (lambda conn: (
-        lambda path:
-            (
-                lambda origin:
-                    (
-                        lambda http_port:
-                            ((ws.acr_ws_close(conn, 1011, "engine unavailable"), sym("unavailable"))[-1] if (http_port < 0) else ((ws.acr_ws_close(conn, 1008, "forbidden origin or path"), sym("forbidden"))[-1] if ((not al_equal(path, "/ws")) or
-                                (not al_truthy(acr_observer__allowed_origin_p(origin, http_port)))) else (
-                                lambda pusher:
-                                    (
-                                        lambda _mon:
-                                            (
-                                                lambda aref:
-                                                    ((
-                                                        (
-                                                            lambda sref:
-                                                                (
-                                                                    lambda snap:
-                                                                        (
-                                                                            acr_observer__ws_recv_loop(conn, engine, pusher)
-                                                                            if ((not (snap is None)) and al_truthy(ws.acr_ws_send_text(conn, snap)))
-                                                                            else None
-                                                                        )
-                                                                )(acr_observer__rpc_json_opt(engine, sref, AcrObserver__ObsGetSnapshotJson(self(), sref), 1500))
-                                                        )(acr_observer__next_rpc_ref())
-                                                        if (al_truthy(acr_observer__try_send_engine(engine, AcrObserver__ObsWsAttach(self(), aref, pusher))) and
-                                                            (not (acr_observer__await_obs_reply_opt(aref, 1500) is None)))
-                                                        else None
-                                                    ), acr_observer__try_send_engine(engine, AcrObserver__ObsWsDetach(pusher)), acr_observer__try_send_ws(pusher, AcrObserver__WsSubStop()), ws.acr_ws_close(conn, 1000, "bye"), sym("ok"))[-1]
-                                            )(acr_observer__next_rpc_ref())
-                                    )(monitor(pusher))
-                            )(spawn((lambda : acr_observer__ws_pusher_loop(conn, engine)), None))))
-                    )(acr_observer__query_engine_http_port(engine))
-            )(al_map_get_or(ws.wsconn_headers(conn), "origin", ""))
-    )(ws.wsconn_path(conn)))
+# !caps: (!io !fs-ro !actors !try)
+def acr_observer__obs_ws_dispatch(engine: Pid[AcrObserver__ObsCmd], conn: ws.Wsconn) -> str:
+    path = ws.wsconn_path(conn)
+    origin = al_map_get_or(ws.wsconn_headers(conn), "origin", "")
+    http_port = acr_observer__query_engine_http_port(engine)
+    if (http_port < 0):
+        ws.acr_ws_close(conn, 1011, "engine unavailable")
+        return sym("unavailable")
+    elif ((not al_equal(path, "/ws")) or
+        (not al_truthy(acr_observer__allowed_origin_p(origin, http_port)))):
+        ws.acr_ws_close(conn, 1008, "forbidden origin or path")
+        return sym("forbidden")
+    else:
+        pusher = spawn((lambda : acr_observer__ws_pusher_loop(conn, engine)), None)
+        _mon = monitor(pusher)
+        aref = acr_observer__next_rpc_ref()
+        if (al_truthy(acr_observer__try_send_engine(engine, AcrObserver__ObsWsAttach(self(), aref, pusher))) and
+            (not (acr_observer__await_obs_reply_opt(aref, 1500) is None))):
+            sref = acr_observer__next_rpc_ref()
+            snap = acr_observer__rpc_json_opt(engine, sref, AcrObserver__ObsGetSnapshotJson(self(), sref), 1500)
+            if ((not (snap is None)) and al_truthy(ws.acr_ws_send_text(conn, snap))):
+                acr_observer__ws_recv_loop(conn, engine, pusher)
+        acr_observer__try_send_engine(engine, AcrObserver__ObsWsDetach(pusher))
+        acr_observer__try_send_ws(pusher, AcrObserver__WsSubStop())
+        ws.acr_ws_close(conn, 1000, "bye")
+        return sym("ok")
 
 # Return default observer options: 256-event ring buffer, kill disabled (fail-closed), WS enabled.
 def acr_observer__observer_default_opts() -> AcrObserver__ObsOpts:
@@ -2490,7 +2485,7 @@ def acr_observer__observer_pid(o: AcrObserver__Observer) -> Pid[AcrObserver__Obs
     return acr_observer__observer_engine(o)
 
 # Start a supervised observer with explicit kill-token; fails closed on invalid port or empty token when allow-kill is t.
-# !caps: (!io !fs-ro !actors !dyn !try)
+# !caps: (!io !fs-ro !actors !try)
 def acr_observer__observer_start_opts_with_token(port: int, opts: AcrObserver__ObsOpts, kill_token: str) -> AcrObserver__Observer | None:
     if ((port < 0) or (port > 65535)):
         return None
@@ -2500,8 +2495,8 @@ def acr_observer__observer_start_opts_with_token(port: int, opts: AcrObserver__O
         active_token = (kill_token if al_truthy(acr_observer__obsopts_allow_kill(opts)) else "")
         start_ns = sys_time_ns()
         me = self()
-        specs = [[sym("obs-engine"), acr_observer__obs_engine_entry, [me, start_ns, opts]]]
-        eng_sup = sup.start_supervisor_opts(sym("one-for-one"), specs, 5, 60)
+        specs = [sup.acr_child_spec(sym("obs-engine"), (lambda : acr_observer__obs_engine_entry(me, start_ns, opts)))]
+        eng_sup = sup.start_supervisor_typed_opts(sym("one-for-one"), specs, 5, 60)
         eng = (
             lambda __xar_msg:
                 (
@@ -2533,14 +2528,19 @@ def acr_observer__observer_start_opts_with_token(port: int, opts: AcrObserver__O
                     )
             )(recv_timeout(2000))
             ws_srv = (
-                ws.acr_ws_serve_opts(0, acr_observer__make_ws_handler(eng), ws.acr_ws_default_opts())
+                ws.acr_ws_serve_opts(
+                    0,
+                    (lambda conn: acr_observer__obs_ws_dispatch(eng, conn)),
+                    ws.acr_ws_default_opts()
+                )
                 if al_truthy(acr_observer__obsopts_ws_enabled(opts))
                 else None
             )
             wport = (0 if (ws_srv is None) else ws.acr_ws_port(ws_srv))
+            html_body = acr_observer__render_dashboard_html(opts, wport, active_token)
             http_srv = http.acr_http_start(
                 port,
-                acr_observer__make_http_handler(eng, opts, wport, active_token),
+                (lambda req: acr_observer__obs_http_dispatch(eng, opts, active_token, html_body, req)),
                 {sym(":read-timeout-ms"): acr_observer__obsopts_read_timeout_ms(opts)}
             )
             if (http_srv is None):
@@ -2569,7 +2569,7 @@ def acr_observer__observer_start_opts_with_token(port: int, opts: AcrObserver__O
                 return acr_observer__make_observer(eng, eng_sup, bound_port, wport, http_srv, ws_srv, opts, active_token)
 
 # Start a supervised observer on port (0 = ephemeral), auto-generating a CSPRNG kill-token when allow-kill is t.
-# !caps: (!io !fs-ro !actors !dyn !try)
+# !caps: (!io !fs-ro !actors !try)
 def acr_observer__observer_start_opts(port: int, opts: AcrObserver__ObsOpts) -> AcrObserver__Observer | None:
     if ((port < 0) or (port > 65535)):
         return None
@@ -2582,7 +2582,7 @@ def acr_observer__observer_start_opts(port: int, opts: AcrObserver__ObsOpts) -> 
         return acr_observer__observer_start_opts_with_token(port, opts, tok)
 
 # Start a supervised observer on port (0 for ephemeral) with default fail-closed options.
-# !caps: (!io !fs-ro !actors !dyn !try)
+# !caps: (!io !fs-ro !actors !try)
 def acr_observer__observer_start(port: int) -> AcrObserver__Observer | None:
     return acr_observer__observer_start_opts(port, acr_observer__observer_default_opts())
 

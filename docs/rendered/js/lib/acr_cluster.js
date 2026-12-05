@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 62 fns, 3 structs | 47 effectful]
+// [Alien pure view (js) | 62 fns, 3 structs | 46 effectful]
 // effects: spawn=4
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -169,7 +169,7 @@ function acr_cluster__namesToAlist(names) {
 
 /** Preserve the existing heterogeneous wire lists at the gradual mailbox boundary. */
 // local
-/** @template M, N @param {Pid<M>} p @param {N} msg @caps (!actors !dyn) @returns {boolean} */
+/** @template M, N @param {Pid<M>} p @param {N} msg @caps !actors @returns {boolean} */
 function acr_cluster__sendWire(p, msg) {
   const wire = ((0n === 1n) ? sym("wire") : msg);
   send(p, wire);
@@ -178,7 +178,7 @@ function acr_cluster__sendWire(p, msg) {
 
 /** Keep a failed asynchronous reply or gossip send from taking down the registry. */
 // local
-/** @template M, N @param {Pid<M>} p @param {N} msg @caps (!actors !try !dyn) @returns {boolean} */
+/** @template M, N @param {Pid<M>} p @param {N} msg @caps (!actors !try) @returns {boolean} */
 function acr_cluster__regSend(p, msg) {
   const res = xaTry(
     (() => {
@@ -190,7 +190,7 @@ function acr_cluster__regSend(p, msg) {
 
 /** Broadcast a wire message to every connected peer registry actor in peers. */
 // local
-/** @template M @param {readonly bigint[]} ks @param {ReadonlyMap<bigint, AcrCluster__RegistryPid>} peers @param {M} msg @caps (!actors !try !dyn) @returns {boolean} */
+/** @template M @param {readonly bigint[]} ks @param {ReadonlyMap<bigint, AcrCluster__RegistryPid>} peers @param {M} msg @caps (!actors !try) @returns {boolean} */
 function acr_cluster__broadcastPeersLoop(ks, peers, msg) {
   if ((ks === null)) {
     return true;
@@ -205,7 +205,7 @@ function acr_cluster__broadcastPeersLoop(ks, peers, msg) {
 
 /** Best-effort broadcast to all peer registry actors without failing on a racing disconnect. */
 // local
-/** @template M @param {ReadonlyMap<bigint, AcrCluster__RegistryPid>} peers @param {M} msg @caps (!actors !try !dyn) @returns {boolean} */
+/** @template M @param {ReadonlyMap<bigint, AcrCluster__RegistryPid>} peers @param {M} msg @caps (!actors !try) @returns {boolean} */
 function acr_cluster__broadcastPeers(peers, msg) {
   return acr_cluster__broadcastPeersLoop(mapKeys(peers), peers, msg);
 }
@@ -286,7 +286,7 @@ function acr_cluster__regUnbindName(name, state) {
 
 /** Retire all bindings for an exited local actor, including any monitor index entries. */
 // local
-/** @param {readonly string[]} ks @param {AcrCluster__RegistryNames} state @param {ReadonlyMap<bigint, AcrCluster__RegistryPid>} peers @caps (!actors !try !dyn) @returns {AcrCluster__RegistryNames} */
+/** @param {readonly string[]} ks @param {AcrCluster__RegistryNames} state @param {ReadonlyMap<bigint, AcrCluster__RegistryPid>} peers @caps (!actors !try) @returns {AcrCluster__RegistryNames} */
 function acr_cluster__evictNamesLoop(ks, state, peers) {
   if ((ks === null)) {
     return state;
@@ -299,7 +299,7 @@ function acr_cluster__evictNamesLoop(ks, state, peers) {
 
 /** Rearm remote monitors across reconnects, but reuse local watchers until their actors exit. */
 // local
-/** @param {string} name @param {AcrCluster__ServicePid} target @param {bigint} nid @param {AcrCluster__RegistryNames} state @caps (!actors !dyn) @returns {AcrCluster__RegistryNames} */
+/** @param {string} name @param {AcrCluster__ServicePid} target @param {bigint} nid @param {AcrCluster__RegistryNames} state @caps !actors @returns {AcrCluster__RegistryNames} */
 function acr_cluster__regBindName(name, target, nid, state) {
   const rmonNames = al_at(state, 1n);
   const nameRmons = al_at(state, 2n);
@@ -325,7 +325,7 @@ function acr_cluster__regBindName(name, target, nid, state) {
 
 /** Merge the peer's snapshot through the same monitor bookkeeping as a local bind. */
 // local
-/** @param {AcrCluster__NameSnapshot} entries @param {bigint} nid @param {AcrCluster__RegistryNames} state @caps (!actors !dyn) @returns {AcrCluster__RegistryNames} */
+/** @param {AcrCluster__NameSnapshot} entries @param {bigint} nid @param {AcrCluster__RegistryNames} state @caps !actors @returns {AcrCluster__RegistryNames} */
 function acr_cluster__regMergeAlist(entries, nid, state) {
   if ((!pairp(entries))) {
     return state;
@@ -348,7 +348,7 @@ function acr_cluster__regMergeAlist(entries, nid, state) {
  * Returns (vec peers2 peer-rmons2 node-rmons2).
  */
 // local
-/** @param {bigint} peerNid @param {AcrCluster__RegistryPid} peerReg @param {ReadonlyMap<bigint, AcrCluster__RegistryPid>} peers @param {ReadonlyMap<bigint, bigint>} peerRmons @param {ReadonlyMap<bigint, bigint>} nodeRmons @caps (!actors !dyn) @returns {[ReadonlyMap<bigint, AcrCluster__RegistryPid>, ReadonlyMap<bigint, bigint>, ReadonlyMap<bigint, bigint>]} */
+/** @param {bigint} peerNid @param {AcrCluster__RegistryPid} peerReg @param {ReadonlyMap<bigint, AcrCluster__RegistryPid>} peers @param {ReadonlyMap<bigint, bigint>} peerRmons @param {ReadonlyMap<bigint, bigint>} nodeRmons @caps !actors @returns {[ReadonlyMap<bigint, AcrCluster__RegistryPid>, ReadonlyMap<bigint, bigint>, ReadonlyMap<bigint, bigint>]} */
 function acr_cluster__regTrackPeer(peerNid, peerReg, peers, peerRmons, nodeRmons) {
   const hadOld = al_bool(nodeRmons.has(peerNid));
   const oldRef = (al_truthy(hadOld) ? nodeRmons.get(peerNid) : 0n);
@@ -367,7 +367,7 @@ function acr_cluster__regTrackPeer(peerNid, peerReg, peers, peerRmons, nodeRmons
 
 /** Bound dynamic wire integers before passing them to fixnum operations. */
 // local
-/** @template A @param {A} field @param {bigint} minVal @param {bigint} maxVal @caps !dyn @returns {boolean} */
+/** @template A @param {A} field @param {bigint} minVal @param {bigint} maxVal @returns {boolean} */
 function acr_cluster__wireIdOk(field, minVal, maxVal) {
   const n = ((0n === 1n) ? sym("wire") : field);
   return (numberp(n) && (al_bool((n >= minVal)) && al_bool((n <= maxVal))));
@@ -382,7 +382,7 @@ function acr_cluster__pidOnNode(p, nid) {
 
 /** Main registry actor event loop handling local commands, peer gossip, and :DOWN eviction. */
 // local
-/** @param {bigint} myNid @param {bigint} myPort @param {AcrCluster__RegistryNames} state @param {ReadonlyMap<bigint, AcrCluster__RegistryPid>} peers @param {ReadonlyMap<bigint, bigint>} peerRmons @param {ReadonlyMap<bigint, bigint>} nodeRmons @param {ReadonlyMap<string, AcrCluster__PendingPeer>} pending @caps (!net !actors !try !dyn) @returns {string} */
+/** @param {bigint} myNid @param {bigint} myPort @param {AcrCluster__RegistryNames} state @param {ReadonlyMap<bigint, AcrCluster__RegistryPid>} peers @param {ReadonlyMap<bigint, bigint>} peerRmons @param {ReadonlyMap<bigint, bigint>} nodeRmons @param {ReadonlyMap<string, AcrCluster__PendingPeer>} pending @caps (!net !actors !try) @returns {string} */
 function acr_cluster__regLoop(myNid, myPort, state, peers, peerRmons, nodeRmons, pending) {
   const names = al_at(state, 0n);
   const __xar_m = recv();
@@ -590,7 +590,7 @@ function acr_cluster__regLoop(myNid, myPort, state, peers, peerRmons, nodeRmons,
 }
 
 /** Start a local ACR distributed node listener on (node-id, port) and spawn its registry actor. */
-/** @param {bigint} nodeId @param {bigint} port @caps (!net !actors !try !dyn) @returns {AcrCluster__ClusterNode} */
+/** @param {bigint} nodeId @param {bigint} port @caps (!net !actors !try) @returns {AcrCluster__ClusterNode} */
 function acr_cluster__clusterStart(nodeId, port) {
   nodeListen(nodeId, port);
   const names = new Map();
@@ -626,7 +626,7 @@ function acr_cluster__clusterRegPid(cluster) {
 
 /** A private wire waiter bounds ACK delivery and isolates responses from later attempts. */
 // local
-/** @template M @param {Pid<M>} caller @caps (!actors !dyn) @returns {boolean} */
+/** @template M @param {Pid<M>} caller @caps !actors @returns {boolean} */
 function acr_cluster__awaitPeer(caller) {
   const ok = (() => {
     const __xar_msg = recvTimeout(5000n); // recv-match
@@ -645,7 +645,7 @@ function acr_cluster__awaitPeer(caller) {
 }
 
 /** Connect a remote registry, publishing it only after its matching handshake ack. */
-/** @param {AcrCluster__ClusterNode} cluster @param {bigint} peerNodeId @param {string} host @param {bigint} peerPort @param {AcrCluster__RegistryPid} peerRegPid @caps (!net !actors !dyn) @returns {boolean} */
+/** @param {AcrCluster__ClusterNode} cluster @param {bigint} peerNodeId @param {string} host @param {bigint} peerPort @param {AcrCluster__RegistryPid} peerRegPid @caps (!net !actors) @returns {boolean} */
 function acr_cluster__clusterConnect(cluster, peerNodeId, host, peerPort, peerRegPid) {
   const reg = acr_cluster__clusternodeRegPid(cluster);
   if (((peerNodeId < 1n) ||
@@ -686,7 +686,7 @@ function acr_cluster__clusterConnect(cluster, peerNodeId, host, peerPort, peerRe
 }
 
 /** Register target-pid under global cluster name, replicating to peers and monitoring target-pid for exit. */
-/** @template M @param {AcrCluster__ClusterNode} cluster @param {string} name @param {Pid<M>} targetPid @caps (!actors !dyn) @returns {boolean} */
+/** @template M @param {AcrCluster__ClusterNode} cluster @param {string} name @param {Pid<M>} targetPid @caps !actors @returns {boolean} */
 function acr_cluster__clusterRegister(cluster, name, targetPid) {
   acr_cluster__sendWire(acr_cluster__clusternodeRegPid(cluster), [sym("cmd-register"), self(), name, targetPid]);
   const __xar_msg = recvTimeout(5000n); // recv-match
@@ -706,7 +706,7 @@ function acr_cluster__clusterRegister(cluster, name, targetPid) {
 }
 
 /** Look up the live pid (local or remote) registered under name across the cluster, or return nil. */
-/** @template M @param {AcrCluster__ClusterNode} cluster @param {string} name @caps (!actors !dyn) @returns {(Pid<M> | null)} */
+/** @template M @param {AcrCluster__ClusterNode} cluster @param {string} name @caps !actors @returns {(Pid<M> | null)} */
 function acr_cluster__clusterWhereis(cluster, name) {
   acr_cluster__sendWire(acr_cluster__clusternodeRegPid(cluster), [sym("cmd-whereis"), self(), name]);
   const __xar_msg = recvTimeout(5000n); // recv-match
@@ -730,7 +730,7 @@ function acr_cluster__clusterWhereis(cluster, name) {
 }
 
 /** Remove name from the cluster registry and propagate unregistration to connected peers. */
-/** @param {AcrCluster__ClusterNode} cluster @param {string} name @caps (!actors !dyn) @returns {boolean} */
+/** @param {AcrCluster__ClusterNode} cluster @param {string} name @caps !actors @returns {boolean} */
 function acr_cluster__clusterUnregister(cluster, name) {
   acr_cluster__sendWire(acr_cluster__clusternodeRegPid(cluster), [sym("cmd-unregister"), self(), name]);
   const __xar_msg = recvTimeout(5000n); // recv-match
@@ -750,7 +750,7 @@ function acr_cluster__clusterUnregister(cluster, name) {
 }
 
 /** Return the list of currently connected live cluster node IDs (including this node). */
-/** @param {AcrCluster__ClusterNode} cluster @caps (!actors !dyn) @returns {readonly bigint[]} */
+/** @param {AcrCluster__ClusterNode} cluster @caps !actors @returns {readonly bigint[]} */
 function acr_cluster__clusterNodes(cluster) {
   acr_cluster__sendWire(acr_cluster__clusternodeRegPid(cluster), [sym("cmd-nodes"), self()]);
   const __xar_msg = recvTimeout(5000n); // recv-match
@@ -767,7 +767,7 @@ function acr_cluster__clusterNodes(cluster) {
 }
 
 /** Cleanly stop the local cluster registry actor and cancel its active remote monitors. */
-/** @param {AcrCluster__ClusterNode} cluster @caps (!actors !dyn) @returns {boolean} */
+/** @param {AcrCluster__ClusterNode} cluster @caps !actors @returns {boolean} */
 function acr_cluster__clusterStop(cluster) {
   acr_cluster__sendWire(acr_cluster__clusternodeRegPid(cluster), [sym("cmd-stop"), self()]);
   const __xar_msg = recvTimeout(5000n); // recv-match
@@ -945,7 +945,7 @@ function acr_cluster__tlsWriteFrame(conn, payload) {
  * Closes the accepted socket on EOF, read/frame errors, handler exceptions, and >4 MiB replies.
  */
 // local
-/** @param {tls.Tlsconnection} conn @param {((a0: string) => string)} handler @param {AcrCluster__TlsCursor} cursor @caps (!io !try !dyn) @returns {boolean} */
+/** @param {tls.Tlsconnection} conn @param {((a0: string) => string)} handler @param {AcrCluster__TlsCursor} cursor @caps (!io !try !e) @returns {boolean} */
 function acr_cluster__tlsConnLoop(conn, handler, cursor) {
   const fr = acr_cluster__tlsReadFrame(conn, 30000n, cursor);
   if ((fr === null)) {
@@ -1028,7 +1028,7 @@ class AcrCluster__TlsAccState {
  * accept actor, then serve its frames (a failed handshake or an unreportable completion closes the fd).
  */
 // local
-/** @param {bigint} fd @param {string} certDer @param {string} privSeed @param {((a0: string) => string)} handler @param {Pid<AcrCluster__TlsAccMsg>} acceptor @caps (!io !fs-ro !actors !try !dyn) @returns {boolean} */
+/** @param {bigint} fd @param {string} certDer @param {string} privSeed @param {((a0: string) => string)} handler @param {Pid<AcrCluster__TlsAccMsg>} acceptor @caps (!io !fs-ro !actors !try !e) @returns {boolean} */
 function acr_cluster__tlsHandshakeConn(fd, certDer, privSeed, handler, acceptor) {
   xaTry(
     (() => {
@@ -1158,7 +1158,7 @@ function acr_cluster__tlsAccShutdown(conns, ks) {
  * worker fails, otherwise start a gated, monitored handshake actor and record it.
  */
 // local
-/** @param {AcrCluster__TlsAccState} st @param {bigint} fd @param {string} certDer @param {string} privSeed @param {((a0: string) => string)} handler @caps (!io !fs-ro !actors !try !dyn) @returns {AcrCluster__TlsAccState} */
+/** @param {AcrCluster__TlsAccState} st @param {bigint} fd @param {string} certDer @param {string} privSeed @param {((a0: string) => string)} handler @caps (!io !fs-ro !actors !try !e) @returns {AcrCluster__TlsAccState} */
 function acr_cluster__tlsAdmit(st, fd, certDer, privSeed, handler) {
   if ((al_len(acr_cluster__tlsaccstateHs(st)) >= acr_cluster__tlsMaxHandshakes())) {
     net.acrTcpClose(fd);
@@ -1221,7 +1221,7 @@ function acr_cluster__tlsStopAcceptor(lfd, st) {
  * after 8 fast errors, and a 'stop arriving during that backoff is never lost.
  */
 // local
-/** @param {bigint} lfd @param {string} certDer @param {string} privSeed @param {((a0: string) => string)} handler @param {bigint} fastErrs @param {AcrCluster__TlsAccState} st0 @caps (!io !fs-ro !actors !try !dyn) @returns {boolean} */
+/** @param {bigint} lfd @param {string} certDer @param {string} privSeed @param {((a0: string) => string)} handler @param {bigint} fastErrs @param {AcrCluster__TlsAccState} st0 @caps (!io !fs-ro !actors !try !e) @returns {boolean} */
 function acr_cluster__tlsAcceptLoop(lfd, certDer, privSeed, handler, fastErrs, st0) {
   const st = acr_cluster__tlsAccDrain(st0, 0n);
   if (al_truthy(acr_cluster__tlsaccstateStop(st))) {
@@ -1256,7 +1256,7 @@ function acr_cluster__tlsAcceptLoop(lfd, certDer, privSeed, handler, fastErrs, s
  * Start a TLS 1.3 encrypted inter-node RPC listener (port=0 picks an ephemeral port).
  * Validates certificate, 32-byte Ed25519 private seed, and listener bind synchronously before spawning.
  */
-/** @param {bigint} port @param {string} certDer @param {string} privSeed @param {((a0: string) => string)} handler @caps (!io !fs-ro !actors !try !dyn) @returns {AcrCluster__ClusterTlsListener} */
+/** @param {bigint} port @param {string} certDer @param {string} privSeed @param {((a0: string) => string)} handler @caps (!io !fs-ro !actors !try !e) @returns {AcrCluster__ClusterTlsListener} */
 function acr_cluster__clusterTlsListen(port, certDer, privSeed, handler) {
   const pub = tls.acrTlsCertPubkey(certDer);
   if (((al_len(certDer) > 262131n) || (pub === null) || (!(al_len(pub) === 32n)))) {

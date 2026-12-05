@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|crypto|wasm|archive|sat|sql|webauth|toml]
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff]
 ;;;   (default: all)
 ;;;   pkg   exp.json/exp.path/exp.jsonl and exp.sse/exp.jsonrpc suites (--caps none) + Lean 4 extraction of exp.path
 ;;;   fs    exp.fs_safe live suite and the round-18 exp.sh/exp.testkit fail-closed and env-order regressions
@@ -33,6 +33,8 @@
 ;;;   toml  exp.toml pure TOML v1.0.0 parser and canonical serializer suite (--strict-types --caps none), zero-caps
 ;;;         module compile check, AArch64 -O2 under qemu-aarch64 ([SKIP] without it), and 1 MiB header + 20k lines
 ;;;         linear-time DoS guard (tests/exp_toml_dos_time.aln, < 1 s).
+;;;   graph exp.graph strict zero-capability compile and certificate suite, also AArch64 -O2 under qemu-aarch64.
+;;;   diff  exp.diff pure Myers/Patience diff, strict unified patch, and 3-way merge suite (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, and 10k-line scale check.
 ;;; Every suite runs at -O1, -O2 and GC64K (-O1/-O2; os: the -O1 binary). [SKIP] lines printed by a suite
 ;;; (missing optional tools) are passed through and never counted as passes.
 
@@ -767,6 +769,57 @@
     (run-modes repo-dir alien "exp_toml 1 MiB header + 20k lines in < 1 s" "tests/exp_toml_dos_time.aln"
       (list "--strict-types" "--caps" "io") "TOML_DOS_OK" (list 'o1 'o2))))
 
+;; Section graph: strict zero-capability compile, native and GC64K parity, and AArch64 execution.
+(def run-graph (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
+  (let* ((flags (list "--strict-types" "--caps" "none"))
+         (file "tests/exp_graph_test.aln")
+         (marker "ALL_TESTS_PASSED")
+         (tally (run-marker-check repo-dir "exp.graph compiles with --caps none --strict-types -O2"
+                  (append (cons alien flags) (list "-O2" "--lib-dir" "lib" "--file" "lib/exp/graph.aln"
+                                             "--bin" (sh/path-join tmp-dir "graph_core"))) nil nil tally))
+         (tally (run-modes repo-dir alien "exp_graph --strict-types --caps none" file flags marker (all-modes) tally))
+         (qemu (sh/find-qemu-aarch64)))
+    (if (null qemu)
+      (progn (print "[SKIP] exp_graph aarch64 -O2: qemu-aarch64 not found") tally)
+      (let* ((bin (sh/path-join tmp-dir "exp_graph_a64"))
+             (tally (run-marker-check repo-dir "exp_graph build aarch64 -O2"
+                      (append (cons alien flags) (list "-O2" "--target" "aarch64-linux" "--lib-dir" "lib"
+                                                 "--file" file "--bin" bin)) nil nil tally)))
+        (if (sh/file-p bin)
+          (run-marker-check repo-dir "exp_graph aarch64 -O2 (qemu-aarch64)" (list qemu bin "--call" "main") nil marker tally)
+          tally)))))
+
+;; Builds the exp.diff suite for AArch64 at -O2 and runs it under qemu-aarch64, or prints [SKIP] without qemu.
+(def run-diff-a64 (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
+  (let ((qemu (sh/find-qemu-aarch64)))
+    (if (null qemu)
+      (progn
+        (print "[SKIP] exp_diff aarch64 -O2: qemu-aarch64 not found")
+        tally)
+      (let* ((bin (sh/path-join tmp-dir "exp_diff_a64"))
+             (t1 (run-marker-check repo-dir "exp_diff build aarch64 -O2"
+                   (list alien "-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file"
+                         "tests/exp_diff_test.aln" "--bin" bin)
+                   nil nil tally)))
+        (if (sh/file-p bin)
+          (run-marker-check repo-dir "exp_diff aarch64 -O2 (qemu-aarch64)" (list qemu bin "--call" "main") nil
+            "ALL_TESTS_PASSED" t1)
+          t1)))))
+
+;; Section diff: exp.diff compiles with zero caps, its pure suite in every mode and on AArch64, and the wall-clock
+;; guard (10000-line files with 100 edits diffed in under 50 ms, adversarial inputs bounded by the limits).
+(def run-diff (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
+  (->> tally
+    (run-marker-check repo-dir "exp.diff compiles with --caps none --strict-types -O2"
+      (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/exp/diff.aln"
+            "--bin" (sh/path-join tmp-dir "diff_core"))
+      nil nil)
+    (run-modes repo-dir alien "exp_diff --strict-types --caps none" "tests/exp_diff_test.aln"
+      (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-diff-a64 repo-dir alien tmp-dir)
+    (run-modes repo-dir alien "exp_diff_scale --strict-types --caps io" "tests/exp_diff_scale_test.aln"
+      (list "--strict-types" "--caps" "io") "SCALE_OK" (list 'o1 'o2))))
+
 ;; Runs the selected experimental test section and returns the (pass . fail) tally.
 (def run-suite (repo-dir alien tmp-dir section) (!io !fs !exec)
   (let* ((all-p (equal section "all"))
@@ -785,8 +838,10 @@
          (t12 (if (or all-p (equal section "archive")) (run-archive repo-dir alien tmp-dir t11) t11))
          (t13 (if (or all-p (equal section "sat")) (run-sat repo-dir alien tmp-dir t12) t12))
          (t14 (if (or all-p (equal section "sql")) (run-sql repo-dir alien tmp-dir t13) t13))
-         (t15 (if (or all-p (equal section "webauth")) (run-webauth repo-dir alien tmp-dir t14) t14)))
-    (if (or all-p (equal section "toml")) (run-toml repo-dir alien tmp-dir t15) t15)))
+         (t15 (if (or all-p (equal section "webauth")) (run-webauth repo-dir alien tmp-dir t14) t14))
+         (t16 (if (or all-p (equal section "toml")) (run-toml repo-dir alien tmp-dir t15) t15))
+         (t17 (if (or all-p (equal section "graph")) (run-graph repo-dir alien tmp-dir t16) t16)))
+    (if (or all-p (equal section "diff")) (run-diff repo-dir alien tmp-dir t17) t17)))
 
 ;; Entry point locating alien, running the requested exp suite section, cleaning up temp files, and printing the summary.
 (def xa-cli-main () (!io !fs !exec)
@@ -794,9 +849,9 @@
          (section (if (pairp args) (car args) "all"))
          (repo-dir (resolve-repo-dir)))
     (cond
-      ((not (member section (list "all" "pkg" "fs" "pure" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "crypto" "wasm" "archive" "sat" "sql" "webauth" "toml")))
+      ((not (member section (list "all" "pkg" "fs" "pure" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "crypto" "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "diff")))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|crypto|wasm|archive|sat|sql|webauth|toml]")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff]")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn

@@ -70,6 +70,8 @@
                       "grep -F '\"compiler path/compiler\" --call' plan"
                       "mkdir -p lib/exp; for f in str cli sh testkit; do : > lib/exp/$f.aln; done"
                       "for f in xa_cli xa_self_test xa_xao_linker xa_eval_ext xa_air_eval xa_opt xa_lean xa_verify xa_render xa_fuzz xa_ir_verify xa_fmt xa_run_tests; do : > tools/$f.aln; done"
+                      "rmods=$(sed -n 's/^RENDER_MODULES := \\$(addprefix tools\\/render\\/xa_render_,\\(.*\\)) tools\\/xa_render.aln$/\\1/p' Makefile)"
+                      "test -n \"$rmods\"; mkdir tools/render; for m in $rmods; do : > \"tools/render/xa_render_$m\"; done"
                       "env -u MAKEFLAGS -u MFLAGS make -n NO_RENDER=0 all render-src > plan"
                       "test \"$(grep -c '/tools/scripts/render-src.aln' plan)\" = 1"
                       "env -u MAKEFLAGS -u MFLAGS make -n NO_RENDER=1 all > plan"
