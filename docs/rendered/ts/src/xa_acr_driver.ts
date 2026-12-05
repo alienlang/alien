@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 82 fns, 0 structs | 9 effectful]
+// [Alien pure view (ts) | 83 fns, 0 structs | 9 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1450,7 +1450,22 @@ export function xaAcrRtQosSyscallNr(target: unknown, name: unknown): unknown {
  */
 // local
 function xaAcrRtQosFlagDefP(f: unknown): unknown {
-  return al_equal(f, [sym("def-"), sym("qos-build-flag-p"), null, sym("->"), sym("bool"), null]);
+  return (
+    al_equal(f, [sym("def-"), sym("qos-build-flag-p"), null, sym("->"), sym("bool"), null]) ||
+    al_equal(f, [sym("defun-local"), sym("qos-build-flag-p"), null, sym("->"), sym("bool"), null])
+  );
+}
+
+/**
+ * True iff f is the module-flattened top-level form of lib/acr_qos.aln's compile-time stamp
+ * (produced when Tier-1 macro caching or `--expand-macros` lowers `(module acr_qos ...)` ahead of codegen).
+ */
+// local
+function xaAcrRtQosFlatFlagDefP(f: unknown): unknown {
+  return (
+    al_equal(f, [sym("defun-local"), sym("acr_qos/qos-build-flag-p"), null, sym("->"), sym("bool"), null]) ||
+    al_equal(f, [sym("def-"), sym("acr_qos/qos-build-flag-p"), null, sym("->"), sym("bool"), null])
+  );
 }
 
 /** Replace the stamp definition inside one module body; returns (cons hit-count new-body). */
@@ -1459,7 +1474,7 @@ function xaAcrRtQosStampBody(body: unknown, acc: unknown, hits: unknown): unknow
   if ((body === null)) {
     return cons(hits, reverse(acc));
   } else if (al_truthy(xaAcrRtQosFlagDefP(head(body)))) {
-    return xaAcrRtQosStampBody(tail(body), cons([sym("def-"), sym("qos-build-flag-p"), null, sym("->"), sym("bool"), true], acc), (hits + 1n));
+    return xaAcrRtQosStampBody(tail(body), cons([head(head(body)), sym("qos-build-flag-p"), null, sym("->"), sym("bool"), true], acc), (hits + 1n));
   } else {
     return xaAcrRtQosStampBody(tail(body), cons(head(body), acc), hits);
   }
@@ -1474,7 +1489,10 @@ function xaAcrRtQosModuleP(f: unknown): unknown {
   );
 }
 
-/** Walk top-level forms, stamping the flag inside every acr_qos module; returns (cons hit-count forms). */
+/**
+ * Walk top-level forms, stamping the flag inside `(module acr_qos ...)` or its flattened top-level lowering;
+ * returns (cons hit-count forms).
+ */
 // local
 function xaAcrRtQosStampLoop(forms: unknown, acc: unknown, hits: unknown): unknown {
   if ((forms === null)) {
@@ -1484,6 +1502,8 @@ function xaAcrRtQosStampLoop(forms: unknown, acc: unknown, hits: unknown): unkno
     if (al_truthy(xaAcrRtQosModuleP(f))) {
       const r = xaAcrRtQosStampBody(tail(tail(f)), null, 0n);
       return xaAcrRtQosStampLoop(tail(forms), cons(cons(sym("module"), cons(sym("acr_qos"), tail(r))), acc), (hits + head(r)));
+    } else if (al_truthy(xaAcrRtQosFlatFlagDefP(f))) {
+      return xaAcrRtQosStampLoop(tail(forms), cons([head(f), sym("acr_qos/qos-build-flag-p"), null, sym("->"), sym("bool"), true], acc), (hits + 1n));
     } else {
       return xaAcrRtQosStampLoop(tail(forms), cons(f, acc), hits);
     }
@@ -1556,6 +1576,16 @@ export function xaAcrSelftestRtQos(): unknown {
       sym("module"),
       sym("acr_qos"),
       [sym("def-"), sym("qos-build-flag-p"), null, sym("->"), sym("bool"), [sym("user-hook")]]
+    ],
+    [sym("defun-local"), sym("acr_qos/qos-build-flag-p"), null, sym("->"), sym("bool"), null],
+    [sym("defun-local"), sym("other_mod/qos-build-flag-p"), null, sym("->"), sym("bool"), null],
+    [
+      sym("defun-local"),
+      sym("acr_qos/qos-build-flag-p"),
+      null,
+      sym("->"),
+      sym("bool"),
+      [sym("user-hook")]
     ]
   ];
   const res = xaAcrRtQosStampLoop(forms, null, 0n);
@@ -1579,7 +1609,7 @@ export function xaAcrSelftestRtQos(): unknown {
     (xaAcrRtQosSyscallNr("aarch64", "getcpu") === 168n) &&
     (xaAcrRtQosSyscallNr("riscv64", "getcpu") === -1n)))) {
     throw new Error("acr-rt-qos-selftest: syscall table");
-  } else if ((!(head(res) === 1n))) {
+  } else if ((!(head(res) === 2n))) {
     throw new Error("acr-rt-qos-selftest: stamp count");
   } else if ((!(al_equal(nth(0n, out), [sym("def"), sym("keep"), null, 1n])))) {
     throw new Error("acr-rt-qos-selftest: unrelated form changed");
@@ -1597,6 +1627,19 @@ export function xaAcrSelftestRtQos(): unknown {
     [sym("def-"), sym("qos-build-flag-p"), null, sym("->"), sym("bool"), [sym("user-hook")]]
   ])))) {
     throw new Error("acr-rt-qos-selftest: non-canonical stamp definition rewritten");
+  } else if ((!(al_equal(nth(4n, out), [sym("defun-local"), sym("acr_qos/qos-build-flag-p"), null, sym("->"), sym("bool"), true])))) {
+    throw new Error("acr-rt-qos-selftest: flattened macro-cached flag not stamped");
+  } else if ((!(al_equal(nth(5n, out), [sym("defun-local"), sym("other_mod/qos-build-flag-p"), null, sym("->"), sym("bool"), null])))) {
+    throw new Error("acr-rt-qos-selftest: foreign flattened flag stamped");
+  } else if ((!(al_equal(nth(6n, out), [
+    sym("defun-local"),
+    sym("acr_qos/qos-build-flag-p"),
+    null,
+    sym("->"),
+    sym("bool"),
+    [sym("user-hook")]
+  ])))) {
+    throw new Error("acr-rt-qos-selftest: non-canonical flattened stamp rewritten");
   } else {
     return "acr-rt-qos-selftest ok (flag, entries, syscalls 203/204/309 + 122/123/168, stamp)";
   }
