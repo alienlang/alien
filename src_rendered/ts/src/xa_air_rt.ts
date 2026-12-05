@@ -15289,7 +15289,9 @@ export function xaAirRtM4bSelftest(): unknown {
     const __th_7 = xaSbPut("rt_clone_thread", ["rt_clone_thread", null, 4n], __th_6);
     const __th_8 = xaSbPut("rt_jit_invoke_tramp", ["rt_jit_invoke_tramp", null, 7n], __th_7);
     const __th_9 = xaSbPut("rt_sb_longjmp", ["rt_sb_longjmp", null, 1n], __th_8);
-    return xaSbPut("rt_sha256_blocks_shani", ["rt_sha256_blocks_shani", null, 3n], __th_9);
+    const __th_10 = xaSbPut("rt_lib_run_init_on_tc", ["rt_lib_run_init_on_tc", null, 1n], __th_9);
+    const __th_11 = xaSbPut("xa_init_program", ["xa_init_program", null, 0n], __th_10);
+    return xaSbPut("rt_sha256_blocks_shani", ["rt_sha256_blocks_shani", null, 3n], __th_11);
   })();
   const e2 = (
     (al_equal(lmap, loweredLmap) &&
@@ -15300,7 +15302,9 @@ export function xaAirRtM4bSelftest(): unknown {
       al_equal(tail(xaSbGet("rt_b_xa_jit_sandbox", lmap)), ["rt_b_xa_jit_sandbox", null, -1n]) &&
       al_equal(tail(xaSbGet("rt_clone_thread", lmap)), ["rt_clone_thread", null, 4n]) &&
       al_equal(tail(xaSbGet("rt_jit_invoke_tramp", lmap)), ["rt_jit_invoke_tramp", null, 7n]) &&
-      al_equal(tail(xaSbGet("rt_call_clo_vec", lmap)), ["rt_call_clo_vec", null, 2n]))
+      al_equal(tail(xaSbGet("rt_call_clo_vec", lmap)), ["rt_call_clo_vec", null, 2n]) &&
+      al_equal(tail(xaSbGet("rt_lib_run_init_on_tc", lmap)), ["rt_lib_run_init_on_tc", null, 1n]) &&
+      al_equal(tail(xaSbGet("xa_init_program", lmap)), ["xa_init_program", null, 0n]))
       ? e1
       : cons("full fn-lbl-map check failed", e1)
   );

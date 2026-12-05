@@ -13231,7 +13231,9 @@ xa_air_rt_m4b_selftest() ->
         _Th7 = xa_sb_put("rt_clone_thread", ["rt_clone_thread", nil, 4], _Th6),
         _Th8 = xa_sb_put("rt_jit_invoke_tramp", ["rt_jit_invoke_tramp", nil, 7], _Th7),
         _Th9 = xa_sb_put("rt_sb_longjmp", ["rt_sb_longjmp", nil, 1], _Th8),
-        xa_sb_put("rt_sha256_blocks_shani", ["rt_sha256_blocks_shani", nil, 3], _Th9)
+        _Th10 = xa_sb_put("rt_lib_run_init_on_tc", ["rt_lib_run_init_on_tc", nil, 1], _Th9),
+        _Th11 = xa_sb_put("xa_init_program", ["xa_init_program", nil, 0], _Th10),
+        xa_sb_put("rt_sha256_blocks_shani", ["rt_sha256_blocks_shani", nil, 3], _Th11)
     end,
     E2 = case ((Lmap =:= LoweredLmap) andalso
         (al_cdr(xa_sb_get("rt_b_sha256", Lmap)) =:= ["rt_b_sha256", nil, 1]) andalso
@@ -13241,7 +13243,9 @@ xa_air_rt_m4b_selftest() ->
         (al_cdr(xa_sb_get("rt_b_xa_jit_sandbox", Lmap)) =:= ["rt_b_xa_jit_sandbox", nil, -1]) andalso
         (al_cdr(xa_sb_get("rt_clone_thread", Lmap)) =:= ["rt_clone_thread", nil, 4]) andalso
         (al_cdr(xa_sb_get("rt_jit_invoke_tramp", Lmap)) =:= ["rt_jit_invoke_tramp", nil, 7]) andalso
-        (al_cdr(xa_sb_get("rt_call_clo_vec", Lmap)) =:= ["rt_call_clo_vec", nil, 2])) of
+        (al_cdr(xa_sb_get("rt_call_clo_vec", Lmap)) =:= ["rt_call_clo_vec", nil, 2]) andalso
+        (al_cdr(xa_sb_get("rt_lib_run_init_on_tc", Lmap)) =:= ["rt_lib_run_init_on_tc", nil, 1]) andalso
+        (al_cdr(xa_sb_get("xa_init_program", Lmap)) =:= ["xa_init_program", nil, 0])) of
         true -> E1;
         false -> al_cons("full fn-lbl-map check failed", E1)
     end,

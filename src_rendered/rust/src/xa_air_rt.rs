@@ -16412,7 +16412,9 @@ pub fn xa_air_rt_m4b_selftest() -> Val {
         let __th_7 = xa_sb_put("rt_clone_thread", vec!["rt_clone_thread", None, 4], __th_6);
         let __th_8 = xa_sb_put("rt_jit_invoke_tramp", vec!["rt_jit_invoke_tramp", None, 7], __th_7);
         let __th_9 = xa_sb_put("rt_sb_longjmp", vec!["rt_sb_longjmp", None, 1], __th_8);
-        xa_sb_put("rt_sha256_blocks_shani", vec!["rt_sha256_blocks_shani", None, 3], __th_9)
+        let __th_10 = xa_sb_put("rt_lib_run_init_on_tc", vec!["rt_lib_run_init_on_tc", None, 1], __th_9);
+        let __th_11 = xa_sb_put("xa_init_program", vec!["xa_init_program", None, 0], __th_10);
+        xa_sb_put("rt_sha256_blocks_shani", vec!["rt_sha256_blocks_shani", None, 3], __th_11)
     };
     let e2 = if ((lmap == lowered_lmap) &&
             (tail(xa_sb_get("rt_b_sha256", lmap)) == vec!["rt_b_sha256", None, 1]) &&
@@ -16422,7 +16424,9 @@ pub fn xa_air_rt_m4b_selftest() -> Val {
             (tail(xa_sb_get("rt_b_xa_jit_sandbox", lmap)) == vec!["rt_b_xa_jit_sandbox", None, -1]) &&
             (tail(xa_sb_get("rt_clone_thread", lmap)) == vec!["rt_clone_thread", None, 4]) &&
             (tail(xa_sb_get("rt_jit_invoke_tramp", lmap)) == vec!["rt_jit_invoke_tramp", None, 7]) &&
-            (tail(xa_sb_get("rt_call_clo_vec", lmap)) == vec!["rt_call_clo_vec", None, 2])) {
+            (tail(xa_sb_get("rt_call_clo_vec", lmap)) == vec!["rt_call_clo_vec", None, 2]) &&
+            (tail(xa_sb_get("rt_lib_run_init_on_tc", lmap)) == vec!["rt_lib_run_init_on_tc", None, 1]) &&
+            (tail(xa_sb_get("xa_init_program", lmap)) == vec!["xa_init_program", None, 0])) {
         e1
     } else {
         cons("full fn-lbl-map check failed", e1)
