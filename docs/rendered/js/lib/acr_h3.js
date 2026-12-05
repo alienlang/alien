@@ -1991,9 +1991,10 @@ function acr_h3__uniStream(c, sid, owner, buf, client) {
 /**
  * Request stream actor: parse, run the handler, write the response with FIN; a frame that may not
  * appear on a request stream closes the connection with its H3 error code.
+ * The !e parameter publishes the handler's capabilities, so calling it needs no dynamic dispatch.
  */
 // local
-/** @param {q.Quicconn} c @param {bigint} sid @param {((a0: AcrH3__H3Request) => AcrH3__H3Response)} handler @caps (!io !actors !dyn) @returns {string} */
+/** @param {q.Quicconn} c @param {bigint} sid @param {((a0: AcrH3__H3Request) => AcrH3__H3Response)} handler @caps (!io !actors !e) @returns {string} */
 function acr_h3__requestActor(c, sid, handler) {
   const wire = acr_h3__readToFin(c, sid, null, 0n, 16777216n, al_wrap((sysTimeNs() + 30000000000n)));
   const code = ((wire === null) ? 0n : acr_h3__requestFrameCode(wire, 0n, null));
@@ -2053,7 +2054,7 @@ function acr_h3__connDrain(c, active, deadline) {
  * registration (claimed types) and graceful GOAWAY shutdown.
  */
 // local
-/** @param {q.Quicconn} c @param {((a0: AcrH3__H3Request) => AcrH3__H3Response)} handler @param {bigint} ctlSid @param {bigint} tag @param {ReadonlyMap<Pid<AcrH3__H3Ctl>, bigint>} active @param {bigint} maxBidi @param {readonly bigint[]} claimed @caps (!io !actors !dyn) @returns {string} */
+/** @param {q.Quicconn} c @param {((a0: AcrH3__H3Request) => AcrH3__H3Response)} handler @param {bigint} ctlSid @param {bigint} tag @param {ReadonlyMap<Pid<AcrH3__H3Ctl>, bigint>} active @param {bigint} maxBidi @param {readonly bigint[]} claimed @caps (!io !actors !e) @returns {string} */
 function acr_h3__serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed) {
   const __xar_msg = recvTimeout(60000n); // recv-match
   if (__xar_msg === null) {
@@ -2128,7 +2129,7 @@ function acr_h3__serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed) {
 
 /** Per-connection actor entry: open the control stream, then serve. */
 // local
-/** @param {q.Quicconn} c @param {((a0: AcrH3__H3Request) => AcrH3__H3Response)} handler @caps (!io !actors !dyn) @returns {string} */
+/** @param {q.Quicconn} c @param {((a0: AcrH3__H3Request) => AcrH3__H3Response)} handler @caps (!io !actors !e) @returns {string} */
 function acr_h3__serverConnStart(c, handler) {
   const ctl = q.quicOpenStream(c, null);
   const tag = sysTimeNs();
@@ -2197,7 +2198,7 @@ function acr_h3__removePid(ps, p, acc) {
 
 /** Acceptor actor: accept QUIC connections and spawn a server actor for each until stopped. */
 // local
-/** @param {q.Quiclistener} l @param {((a0: AcrH3__H3Request) => AcrH3__H3Response)} handler @param {bigint} tag @param {readonly Pid<AcrH3__H3Ctl>[]} conns @caps (!io !actors !dyn) @returns {string} */
+/** @param {q.Quiclistener} l @param {((a0: AcrH3__H3Request) => AcrH3__H3Response)} handler @param {bigint} tag @param {readonly Pid<AcrH3__H3Ctl>[]} conns @caps (!io !actors !e) @returns {string} */
 function acr_h3__acceptor(l, handler, tag, conns) {
   const __xar_msg = recvTimeout(60000n); // recv-match
   if (__xar_msg === null) {
@@ -2244,7 +2245,7 @@ function acr_h3__acceptor(l, handler, tag, conns) {
 }
 
 /** Start an HTTP/3 server on 127.0.0.1-or-any host:port with an Ed25519 identity config. */
-/** @param {string} host @param {bigint} port @param {q.Quicconfig} cfg @param {((a0: AcrH3__H3Request) => AcrH3__H3Response)} handler @caps (!io !actors !fs-ro !dyn) @returns {(AcrH3__H3Server | null)} */
+/** @param {string} host @param {bigint} port @param {q.Quicconfig} cfg @param {((a0: AcrH3__H3Request) => AcrH3__H3Response)} handler @caps (!io !actors !fs-ro !e) @returns {(AcrH3__H3Server | null)} */
 function acr_h3__acrH3Start(host, port, cfg, handler) {
   const l = q.quicListen(host, port, cfg);
   if ((l === null)) {

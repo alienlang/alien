@@ -5640,6 +5640,37 @@ pub fn xa_air_rt_pal_compat_routines() -> Val {
         ],
         vec![
             sym("routine"),
+            "rt_pal_waitid_exited_nowait_nohang",
+            vec![vec![sym("pid"), sym("i64")], vec![sym("si"), sym("i64")]],
+            sym("->"),
+            vec![sym("i64")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("impl"),
+                vec![
+                    sym("apple"),
+                    vec![
+                        sym("let"),
+                        vec![
+                            vec![
+                                sym("rc"),
+                                sym("i64"),
+                                vec![
+                                    sym("sext"),
+                                    sym("i64"),
+                                    vec![sym("trunc"), sym("i32"), vec![sym("call-ext-raw"), "waitid", 0, 1, sym("pid"), sym("si"), 37]]
+                                ]
+                            ]
+                        ],
+                        vec![sym("if"), vec![sym("<"), sym("rc"), 0], vec![sym("tailcall"), "rt_pal_neg_errno"]],
+                        vec![sym("ret"), 0]
+                    ]
+                ],
+                vec![sym("portable"), vec![sym("ret"), -38]]
+            ]
+        ],
+        vec![
+            sym("routine"),
             "rt_pal_sys_kill",
             vec![vec![sym("pid"), sym("i64")], vec![sym("sig"), sym("i64")]],
             sym("->"),
@@ -7354,6 +7385,11 @@ pub fn xa_air_rt_pal_ffi_routines() -> Val {
                     ]
                 ],
                 vec![
+                    sym("if"),
+                    vec![sym(">"), sym("n"), 0],
+                    vec![sym("call"), "rt_ffi_ptr_add_raw", sym("p"), sym("n")]
+                ],
+                vec![
                     sym("let*"),
                     vec![
                         vec![sym("totb"), sym("i64"), vec![sym("and"), vec![sym("+"), vec![sym("+"), 16, sym("n")], 7], -8]],
@@ -7442,10 +7478,14 @@ pub fn xa_air_rt_pal_ffi_routines() -> Val {
                                     sym("if"),
                                     vec![sym(">"), sym("n"), 0],
                                     vec![
-                                        sym("memcpy"),
-                                        vec![sym("i64->ptr"), sym("p")],
-                                        vec![sym("i64->ptr"), vec![sym("+"), sym("obj"), 16]],
-                                        sym("n")
+                                        sym("progn"),
+                                        vec![sym("call"), "rt_ffi_ptr_add_raw", sym("p"), sym("n")],
+                                        vec![
+                                            sym("memcpy"),
+                                            vec![sym("i64->ptr"), sym("p")],
+                                            vec![sym("i64->ptr"), vec![sym("+"), sym("obj"), 16]],
+                                            sym("n")
+                                        ]
                                     ]
                                 ],
                                 vec![sym("tailcall"), "rt_ffi_i64_to_val", sym("n")]
@@ -7480,10 +7520,14 @@ pub fn xa_air_rt_pal_ffi_routines() -> Val {
                             sym("if"),
                             vec![sym(">"), sym("n"), 0],
                             vec![
-                                sym("memcpy"),
-                                vec![sym("i64->ptr"), sym("p")],
-                                vec![sym("i64->ptr"), vec![sym("+"), sym("obj"), 16]],
-                                sym("n")
+                                sym("progn"),
+                                vec![sym("call"), "rt_ffi_ptr_add_raw", sym("p"), sym("n")],
+                                vec![
+                                    sym("memcpy"),
+                                    vec![sym("i64->ptr"), sym("p")],
+                                    vec![sym("i64->ptr"), vec![sym("+"), sym("obj"), 16]],
+                                    sym("n")
+                                ]
                             ]
                         ],
                         vec![sym("tailcall"), "rt_ffi_i64_to_val", sym("n")]
@@ -7521,6 +7565,11 @@ pub fn xa_air_rt_pal_ffi_routines() -> Val {
                         vec![sym("call-void"), "rt_ffi_trap_msg", vec![sym("data"), "rt_d_ffi_oob"]],
                         vec![sym("ret"), vec![None]]
                     ]
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym(">"), sym("n"), 0],
+                    vec![sym("call"), "rt_ffi_ptr_add_raw", sym("p"), sym("n")]
                 ],
                 vec![
                     sym("let*"),
@@ -7575,17 +7624,26 @@ pub fn xa_air_rt_pal_ffi_routines() -> Val {
                         sym("while"),
                         vec![sym("<"), sym("n"), sym("lim")],
                         vec![
-                            sym("if"),
+                            sym("let"),
+                            vec![vec![sym("addr"), sym("i64"), vec![sym("+"), sym("p"), sym("n")]]],
                             vec![
-                                sym("=="),
+                                sym("if"),
+                                vec![sym("and"), vec![sym(">"), sym("n"), 0], vec![sym("u<"), sym("addr"), sym("p")]],
                                 vec![
-                                    sym("zext"),
-                                    sym("i64"),
-                                    vec![sym("load"), sym("i8"), vec![sym("i64->ptr"), vec![sym("+"), sym("p"), sym("n")]], 0]
-                                ],
-                                0
+                                    sym("progn"),
+                                    vec![sym("call-void"), "rt_ffi_trap_msg", vec![sym("data"), "rt_d_ffi_ptr_ovf"]],
+                                    vec![sym("ret"), vec![None]]
+                                ]
                             ],
-                            vec![sym("progn"), vec![sym("set!"), sym("found"), 1], vec![sym("break")]]
+                            vec![
+                                sym("if"),
+                                vec![
+                                    sym("=="),
+                                    vec![sym("zext"), sym("i64"), vec![sym("load"), sym("i8"), vec![sym("i64->ptr"), sym("addr")], 0]],
+                                    0
+                                ],
+                                vec![sym("progn"), vec![sym("set!"), sym("found"), 1], vec![sym("break")]]
+                            ]
                         ],
                         vec![sym("set!"), sym("n"), vec![sym("+"), sym("n"), 1]]
                     ],
@@ -8120,7 +8178,12 @@ pub fn xa_air_rt_pal_ffi_routines() -> Val {
                 vec![
                     sym("if"),
                     vec![sym(">"), sym("n"), 0],
-                    vec![sym("memcpy"), vec![sym("i64->ptr"), sym("d")], vec![sym("i64->ptr"), sym("s")], sym("n")]
+                    vec![
+                        sym("progn"),
+                        vec![sym("call"), "rt_ffi_ptr_add_raw", sym("d"), sym("n")],
+                        vec![sym("call"), "rt_ffi_ptr_add_raw", sym("s"), sym("n")],
+                        vec![sym("memcpy"), vec![sym("i64->ptr"), sym("d")], vec![sym("i64->ptr"), sym("s")], sym("n")]
+                    ]
                 ],
                 vec![sym("tailcall"), "rt_ffi_i64_to_val", sym("n")]
             ]
@@ -8170,17 +8233,21 @@ pub fn xa_air_rt_pal_ffi_routines() -> Val {
                     sym("if"),
                     vec![sym(">"), sym("n"), 0],
                     vec![
-                        sym("let"),
+                        sym("progn"),
+                        vec![sym("call"), "rt_ffi_ptr_add_raw", sym("d"), sym("n")],
                         vec![
-                            vec![sym("i"), sym("i64"), 0],
-                            vec![sym("dp"), sym("ptr"), vec![sym("i64->ptr"), sym("d")]],
-                            vec![sym("bb"), sym("i8"), vec![sym("trunc"), sym("i8"), sym("bi")]]
-                        ],
-                        vec![
-                            sym("while"),
-                            vec![sym("<"), sym("i"), sym("n")],
-                            vec![sym("store"), sym("i8"), sym("dp"), sym("i"), sym("bb")],
-                            vec![sym("set!"), sym("i"), vec![sym("+"), sym("i"), 1]]
+                            sym("let"),
+                            vec![
+                                vec![sym("i"), sym("i64"), 0],
+                                vec![sym("dp"), sym("ptr"), vec![sym("i64->ptr"), sym("d")]],
+                                vec![sym("bb"), sym("i8"), vec![sym("trunc"), sym("i8"), sym("bi")]]
+                            ],
+                            vec![
+                                sym("while"),
+                                vec![sym("<"), sym("i"), sym("n")],
+                                vec![sym("store"), sym("i8"), sym("dp"), sym("i"), sym("bb")],
+                                vec![sym("set!"), sym("i"), vec![sym("+"), sym("i"), 1]]
+                            ]
                         ]
                     ]
                 ],
@@ -8218,6 +8285,11 @@ pub fn xa_air_rt_pal_ffi_routines() -> Val {
                         vec![sym("call-void"), "rt_ffi_trap_msg", vec![sym("data"), "rt_d_ffi_oob"]],
                         vec![sym("ret"), vec![None]]
                     ]
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym(">"), sym("n"), 0],
+                    vec![sym("call"), "rt_ffi_ptr_add_raw", sym("p"), vec![sym("shl"), sym("n"), 3]]
                 ],
                 vec![
                     sym("let*"),
@@ -8398,10 +8470,14 @@ pub fn xa_air_rt_pal_ffi_routines() -> Val {
                             sym("if"),
                             vec![sym(">"), sym("n"), 0],
                             vec![
-                                sym("memcpy"),
-                                vec![sym("i64->ptr"), vec![sym("+"), sym("ov"), 16]],
-                                vec![sym("i64->ptr"), sym("p")],
-                                vec![sym("shl"), sym("n"), 3]
+                                sym("progn"),
+                                vec![sym("call"), "rt_ffi_ptr_add_raw", sym("p"), vec![sym("shl"), sym("n"), 3]],
+                                vec![
+                                    sym("memcpy"),
+                                    vec![sym("i64->ptr"), vec![sym("+"), sym("ov"), 16]],
+                                    vec![sym("i64->ptr"), sym("p")],
+                                    vec![sym("shl"), sym("n"), 3]
+                                ]
                             ]
                         ],
                         vec![sym("ret"), sym("dstv")]
@@ -8466,10 +8542,14 @@ pub fn xa_air_rt_pal_ffi_routines() -> Val {
                                 sym("if"),
                                 vec![sym(">"), sym("n"), 0],
                                 vec![
-                                    sym("memcpy"),
-                                    vec![sym("i64->ptr"), sym("p")],
-                                    vec![sym("i64->ptr"), vec![sym("+"), sym("ov"), 16]],
-                                    vec![sym("shl"), sym("n"), 3]
+                                    sym("progn"),
+                                    vec![sym("call"), "rt_ffi_ptr_add_raw", sym("p"), vec![sym("shl"), sym("n"), 3]],
+                                    vec![
+                                        sym("memcpy"),
+                                        vec![sym("i64->ptr"), sym("p")],
+                                        vec![sym("i64->ptr"), vec![sym("+"), sym("ov"), 16]],
+                                        vec![sym("shl"), sym("n"), 3]
+                                    ]
                                 ]
                             ],
                             vec![sym("tailcall"), "rt_ffi_i64_to_val", sym("n")]
@@ -8508,6 +8588,11 @@ pub fn xa_air_rt_pal_ffi_routines() -> Val {
                         vec![sym("call-void"), "rt_ffi_trap_msg", vec![sym("data"), "rt_d_ffi_oob"]],
                         vec![sym("ret"), vec![None]]
                     ]
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym(">"), sym("n"), 0],
+                    vec![sym("call"), "rt_ffi_ptr_add_raw", sym("p"), vec![sym("shl"), sym("n"), 3]]
                 ],
                 vec![
                     sym("if"),
@@ -8594,10 +8679,14 @@ pub fn xa_air_rt_pal_ffi_routines() -> Val {
                                 sym("if"),
                                 vec![sym(">"), sym("n"), 0],
                                 vec![
-                                    sym("memcpy"),
-                                    vec![sym("i64->ptr"), sym("p")],
-                                    vec![sym("i64->ptr"), vec![sym("+"), sym("ov"), 16]],
-                                    vec![sym("shl"), sym("n"), 3]
+                                    sym("progn"),
+                                    vec![sym("call"), "rt_ffi_ptr_add_raw", sym("p"), vec![sym("shl"), sym("n"), 3]],
+                                    vec![
+                                        sym("memcpy"),
+                                        vec![sym("i64->ptr"), sym("p")],
+                                        vec![sym("i64->ptr"), vec![sym("+"), sym("ov"), 16]],
+                                        vec![sym("shl"), sym("n"), 3]
+                                    ]
                                 ]
                             ],
                             vec![sym("tailcall"), "rt_ffi_i64_to_val", sym("n")]
@@ -8674,6 +8763,7 @@ pub fn xa_air_rt_pal_ffi_routines() -> Val {
                 vec![
                     sym("let"),
                     vec![vec![sym("sz"), sym("i64"), vec![sym("and"), vec![sym("+"), sym("n"), 4095], -4096]]],
+                    vec![sym("call"), "rt_ffi_ptr_add_raw", sym("p"), sym("sz")],
                     vec![sym("call"), "rt_pal_munmap", sym("p"), sym("sz")],
                     vec![sym("ret"), vec![None]]
                 ]
@@ -8712,7 +8802,11 @@ pub fn xa_air_rt_pal_ffi_routines() -> Val {
                         vec![sym("ret"), vec![None]]
                     ]
                 ],
-                vec![sym("if"), vec![sym("<"), sym("fd"), 0], vec![sym("tailcall"), "rt_ffi_i64_to_val", -9]],
+                vec![
+                    sym("if"),
+                    vec![sym("or"), vec![sym("<"), sym("fd"), 0], vec![sym(">"), sym("fd"), 2147483647]],
+                    vec![sym("tailcall"), "rt_ffi_i64_to_val", -9]
+                ],
                 vec![sym("if"), vec![sym("=="), sym("n"), 0], vec![sym("tailcall"), "rt_ffi_i64_to_val", 0]],
                 vec![sym("call"), "rt_ffi_ptr_add_raw", sym("p"), sym("n")],
                 vec![
@@ -8760,7 +8854,11 @@ pub fn xa_air_rt_pal_ffi_routines() -> Val {
                         vec![sym("ret"), vec![None]]
                     ]
                 ],
-                vec![sym("if"), vec![sym("<"), sym("fd"), 0], vec![sym("tailcall"), "rt_ffi_i64_to_val", -9]],
+                vec![
+                    sym("if"),
+                    vec![sym("or"), vec![sym("<"), sym("fd"), 0], vec![sym(">"), sym("fd"), 2147483647]],
+                    vec![sym("tailcall"), "rt_ffi_i64_to_val", -9]
+                ],
                 vec![sym("if"), vec![sym("=="), sym("n"), 0], vec![sym("tailcall"), "rt_ffi_i64_to_val", 0]],
                 vec![sym("call"), "rt_ffi_ptr_add_raw", sym("p"), sym("n")],
                 vec![
@@ -8836,7 +8934,11 @@ pub fn xa_air_rt_pal_ffi_routines() -> Val {
                         vec![sym("ret"), vec![None]]
                     ]
                 ],
-                vec![sym("if"), vec![sym("<"), sym("fd"), 0], vec![sym("tailcall"), "rt_ffi_i64_to_val", -9]],
+                vec![
+                    sym("if"),
+                    vec![sym("or"), vec![sym("<"), sym("fd"), 0], vec![sym(">"), sym("fd"), 2147483647]],
+                    vec![sym("tailcall"), "rt_ffi_i64_to_val", -9]
+                ],
                 vec![sym("if"), vec![sym("=="), sym("n"), 0], vec![sym("tailcall"), "rt_ffi_i64_to_val", 0]],
                 vec![sym("call"), "rt_ffi_ptr_add_raw", sym("p"), sym("n")],
                 vec![

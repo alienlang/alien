@@ -8,10 +8,16 @@ int am_uikit_host_ios_shim_object(void) { return 0; }
 #include "AMUIKitHost.h"
 #import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
+#import <objc/runtime.h>
 #include <math.h>
 
 static CGFloat pt(int32_t q4) { return (CGFloat)q4 / 16.0; }
-static int32_t q4(CGFloat x) { return (int32_t)llround(x * 16.0); }
+static int32_t q4(CGFloat x) {
+  CGFloat units = x * 16.0;
+  if (isnan(units))
+    return 0;
+  return (int32_t)llround(MIN((CGFloat)INT32_MAX, MAX((CGFloat)INT32_MIN, units)));
+}
 static UIColor *color(int32_t rgba) {
   uint32_t u = (uint32_t)rgba;
   return [UIColor colorWithRed:((u >> 24) & 255) / 255.0
@@ -41,6 +47,8 @@ static UIFontWeight weight(int32_t w) {
 @property(nonatomic) uint32_t nodeId;
 @property(nonatomic) AmViewKind kind;
 @property(nonatomic, strong) UIView *view;
+@property(nonatomic, strong) NSMutableArray<UIView *> *children;
+@property(nonatomic) BOOL enabled;
 @property(nonatomic) int32_t fontSize;
 @property(nonatomic) int32_t fontWeight;
 @property(nonatomic) uint32_t textRev;
@@ -52,14 +60,10 @@ static UIFontWeight weight(int32_t w) {
 @property(nonatomic) uint64_t bindIncarnation;
 @property(nonatomic) uint32_t listId;
 @property(nonatomic) uint32_t scrollGen;
-@property(nonatomic) uint32_t windowScrollGen;
 @property(nonatomic) uint32_t jumpSeq;
 @property(nonatomic) int64_t logicalBase;
 @property(nonatomic) int64_t contentHeight;
-@property(nonatomic) int64_t pendingLogicalScroll;
-@property(nonatomic) BOOL hasPendingScroll;
 @property(nonatomic, copy) NSString *committedText;
-@property(nonatomic) uint32_t committedTextRev;
 @property(nonatomic) BOOL committedChecked;
 @property(nonatomic) int64_t committedScrollY;
 @end
@@ -83,8 +87,10 @@ static UIFontWeight weight(int32_t w) {
 @property(nonatomic, strong) NSMutableArray<NSNumber *> *modalScreenIds;
 @property(nonatomic) BOOL suppressCallbacks;
 @property(nonatomic) uint32_t scrollSampleSeq;
+@property(nonatomic) uint32_t scrollSampleEpoch;
+@property(nonatomic) int32_t displayScaleQ4;
 - (int)sendViewportRequestReset:(BOOL)reset;
-- (void)retryPendingScrollForNodeId:(uint32_t)nodeId;
+- (void)retryPendingScrollForNode:(AMUIKitNode *)node;
 - (void)dismissPresentation:(AMUIKitDismissControl *)sender;
 @end
 
@@ -95,11 +101,11 @@ static AMUIKitViewController *VC(void *p) {
 static AMUIKitNode *N(AMUIKitViewController *v, uint32_t i) {
   return v.nodes[@(i)];
 }
+static char nodeIdKey;
 static AMUIKitNode *nodeForView(AMUIKitViewController *vc, UIView *v) {
-  for (AMUIKitNode *n in vc.nodes.allValues)
-    if (n.view == v)
-      return n;
-  return nil;
+  NSNumber *key = v ? objc_getAssociatedObject(v, &nodeIdKey) : nil;
+  AMUIKitNode *n = key ? vc.nodes[key] : nil;
+  return n.view == v ? n : nil;
 }
 static void applyFont(AMUIKitNode *n) {
   CGFloat size = [[UIFontMetrics defaultMetrics] scaledValueForValue:pt(n.fontSize)];
@@ -130,19 +136,21 @@ static void applyPendingText(AMUIKitViewController *vc, AMUIKitNode *n) {
     return;
   if (n.pendingTextRev != n.lastAppliedTextRev &&
       n.pendingTextRev > n.localEditRev) {
+    BOOL wasSuppressed = vc.suppressCallbacks;
     vc.suppressCallbacks = YES;
     ((UITextField *)n.view).text = n.pendingText;
-    vc.suppressCallbacks = NO;
+    vc.suppressCallbacks = wasSuppressed;
     n.lastAppliedTextRev = n.pendingTextRev;
   }
   n.committedText = n.pendingText;
-  n.committedTextRev = n.pendingTextRev;
   n.pendingText = nil;
   n.pendingTextRev = 0;
 }
 
 static int ui_reset(void *c) {
   AMUIKitViewController *v = VC(c);
+  BOOL wasSuppressed = v.suppressCallbacks;
+  v.suppressCallbacks = YES;
   for (AMUIKitNode *n in v.nodes.allValues)
     [n.view removeFromSuperview];
   for (UIView *overlay in v.modalViews)
@@ -151,6 +159,7 @@ static int ui_reset(void *c) {
   [v.modalViews removeAllObjects];
   [v.modalScreenIds removeAllObjects];
   v.rootNodeView = nil;
+  v.suppressCallbacks = wasSuppressed;
   return AM_OK;
 }
 static int ui_create(void *c, uint32_t id, AmViewKind k) {
@@ -170,6 +179,7 @@ static int ui_create(void *c, uint32_t id, AmViewKind k) {
     break;
   case AM_VIEW_TEXT_FIELD: {
     UITextField *x = [UITextField new];
+    x.enabled = NO;
     x.delegate = vc;
     [x addTarget:vc
                   action:@selector(textChanged:)
@@ -194,6 +204,7 @@ static int ui_create(void *c, uint32_t id, AmViewKind k) {
   case AM_VIEW_SCROLL_VIEW:
   case AM_VIEW_LAZY_LIST: {
     UIScrollView *x = [UIScrollView new];
+    x.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
     x.delegate = vc;
     v = x;
     break;
@@ -206,10 +217,13 @@ static int ui_create(void *c, uint32_t id, AmViewKind k) {
   n.nodeId = id;
   n.kind = k;
   n.view = v;
+  n.enabled = YES;
   n.fontSize = 224;
   n.fontWeight = 400;
   n.committedText = @"";
-  vc.nodes[@(id)] = n;
+  NSNumber *key = @(id);
+  vc.nodes[key] = n;
+  objc_setAssociatedObject(v, &nodeIdKey, key, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
   applyFont(n);
   return AM_OK;
 }
@@ -232,16 +246,29 @@ static int ui_root(void *c, uint32_t id) {
   if (!n)
     return AM_ERR_INVALID;
   v.rootNodeView = n.view;
-  [v.view addSubview:n.view];
+  [v.view insertSubview:n.view atIndex:0];
   return AM_OK;
+}
+
+/* Native controls and scroll views can have internal subviews. Alien's
+ * child indices count only Alien siblings, not UIKit-owned decoration. */
+static void ui_place(AMUIKitNode *p, UIView *child, uint32_t at) {
+  if (at < p.children.count)
+    [p.view insertSubview:child belowSubview:p.children[at]];
+  else if (child.superview == p.view)
+    [p.view bringSubviewToFront:child];
+  else
+    [p.view addSubview:child];
+  [p.children insertObject:child atIndex:at];
 }
 static int ui_insert(void *c, uint32_t p, uint32_t id, uint32_t at) {
   AMUIKitViewController *v = VC(c);
   AMUIKitNode *a = N(v, p), *b = N(v, id);
-  if (!a || !b)
+  if (!a || !b || at > a.children.count)
     return AM_ERR_INVALID;
-  NSInteger i = MIN((NSInteger)at, (NSInteger)a.view.subviews.count);
-  [a.view insertSubview:b.view atIndex:i];
+  if (!a.children)
+    a.children = [NSMutableArray new];
+  ui_place(a, b.view, at);
   return AM_OK;
 }
 static int ui_remove(void *c, uint32_t p, uint32_t id) {
@@ -249,19 +276,36 @@ static int ui_remove(void *c, uint32_t p, uint32_t id) {
   AMUIKitNode *a = N(v, p), *b = N(v, id);
   if (!a || !b || b.view.superview != a.view)
     return AM_ERR_INVALID;
+  [a.children removeObjectIdenticalTo:b.view];
   [b.view removeFromSuperview];
   return AM_OK;
 }
 static int ui_move(void *c, uint32_t p, uint32_t id, uint32_t at) {
-  int r = ui_remove(c, p, id);
-  return r == AM_OK ? ui_insert(c, p, id, at) : r;
+  AMUIKitViewController *vc = VC(c);
+  AMUIKitNode *a = N(vc, p), *b = N(vc, id);
+  if (!a || !b || b.view.superview != a.view || at >= a.children.count)
+    return AM_ERR_INVALID;
+  if (a.children[at] != b.view) {
+    [a.children removeObjectIdenticalTo:b.view];
+    ui_place(a, b.view, at);
+  }
+  return AM_OK;
 }
 static int ui_frame(void *c, uint32_t id, int32_t x, int32_t y, int32_t w,
                     int32_t h) {
-  AMUIKitNode *n = N(VC(c), id);
+  AMUIKitViewController *vc = VC(c);
+  AMUIKitNode *n = N(vc, id);
   if (!n)
     return AM_ERR_INVALID;
+  BOOL wasSuppressed = vc.suppressCallbacks;
+  vc.suppressCallbacks = YES;
   n.view.frame = CGRectMake(pt(x), pt(y), pt(w), pt(h));
+  if (n.kind == AM_VIEW_SCROLL_VIEW || n.kind == AM_VIEW_LAZY_LIST) {
+    UIScrollView *s = (UIScrollView *)n.view;
+    if (s.contentSize.width != s.bounds.size.width)
+      s.contentSize = CGSizeMake(s.bounds.size.width, s.contentSize.height);
+  }
+  vc.suppressCallbacks = wasSuppressed;
   return AM_OK;
 }
 static int ui_i32(void *c, uint32_t id, uint16_t p, int32_t x) {
@@ -308,16 +352,19 @@ static int ui_i32(void *c, uint32_t id, uint16_t p, int32_t x) {
     if (n.kind == AM_VIEW_TOGGLE) {
       n.committedChecked = x != 0;
       AMUIKitViewController *vc = VC(c);
+      BOOL wasSuppressed = vc.suppressCallbacks;
       vc.suppressCallbacks = YES;
       [(UISwitch *)v setOn:n.committedChecked animated:NO];
-      vc.suppressCallbacks = NO;
+      vc.suppressCallbacks = wasSuppressed;
     }
     break;
   case AM_PROP_ENABLED:
+    n.enabled = x != 0;
     if ([v isKindOfClass:UIControl.class])
-      ((UIControl *)v).enabled = x != 0;
+      ((UIControl *)v).enabled = n.enabled &&
+          (n.kind != AM_VIEW_TEXT_FIELD || n->_handlers[AM_EV_TEXT_CHANGE] != 0);
     else
-      v.userInteractionEnabled = x != 0;
+      v.userInteractionEnabled = n.enabled;
     break;
   case AM_PROP_CLIP:
     v.clipsToBounds = x != 0;
@@ -342,8 +389,14 @@ static int ui_i32(void *c, uint32_t id, uint16_t p, int32_t x) {
     break;
   }
   case AM_PROP_SCROLL_CONTENT_H:
-    if (n.kind == AM_VIEW_SCROLL_VIEW)
+    if (n.kind == AM_VIEW_SCROLL_VIEW) {
+      AMUIKitViewController *vc = VC(c);
+      BOOL wasSuppressed = vc.suppressCallbacks;
+      vc.suppressCallbacks = YES;
+      n.contentHeight = x;
       ((UIScrollView *)v).contentSize = CGSizeMake(v.bounds.size.width, pt(x));
+      vc.suppressCallbacks = wasSuppressed;
+    }
     break;
   default:
     break;
@@ -351,6 +404,8 @@ static int ui_i32(void *c, uint32_t id, uint16_t p, int32_t x) {
   return AM_OK;
 }
 static NSString *S(const uint8_t *s, uint16_t n) {
+  if (!n)
+    return @"";
   return [[NSString alloc] initWithBytes:s
                                   length:n
                                 encoding:NSUTF8StringEncoding]
@@ -394,7 +449,7 @@ static int ui_bind(void *c, uint32_t id, uint8_t ev, uint32_t hd, uint32_t ep,
                    uint64_t incarnation, uint32_t gen, uint32_t jump) {
   AMUIKitViewController *vc = VC(c);
   AMUIKitNode *n = N(vc, id);
-  if (!n || ev > AM_EV_KIND_MAX)
+  if (!n || ev == 0 || ev > AM_EV_KIND_MAX)
     return AM_ERR_INVALID;
   n->_handlers[ev] = hd;
   n->_epochs[ev] = ep;
@@ -422,13 +477,13 @@ static int ui_bind(void *c, uint32_t id, uint8_t ev, uint32_t hd, uint32_t ep,
         n.tapGesture = [[UITapGestureRecognizer alloc]
             initWithTarget:vc
                     action:@selector(gestureTap:)];
-        n.view.userInteractionEnabled = YES;
+        n.view.userInteractionEnabled = n.enabled;
         [n.view addGestureRecognizer:n.tapGesture];
       }
     }
   }
   if (ev == AM_EV_TEXT_CHANGE && n.kind == AM_VIEW_TEXT_FIELD)
-    ((UITextField *)n.view).enabled = hd != 0;
+    ((UITextField *)n.view).enabled = n.enabled && hd != 0;
   return AM_OK;
 }
 static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
@@ -439,7 +494,8 @@ static AMUIKitDismissControl *dismissControl(AMUIKitViewController *vc,
                                              uint32_t depth,
                                              NSString *title) {
   AMUIKitDismissControl *button =
-      [AMUIKitDismissControl buttonWithType:UIButtonTypeSystem];
+      [[AMUIKitDismissControl alloc] initWithFrame:CGRectZero];
+  [button setTitleColor:vc.view.tintColor forState:UIControlStateNormal];
   button.screenId = entry->screen_id;
   button.resultingDepth = depth;
   [button setTitle:title forState:UIControlStateNormal];
@@ -463,7 +519,7 @@ static int ui_present(void *c, const AmIosPresentation *es, uint8_t depth,
     UIView *overlay = [[UIView alloc] initWithFrame:vc.view.bounds];
     overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth |
                                UIViewAutoresizingFlexibleHeight;
-    overlay.accessibilityViewIsModal = YES;
+    overlay.accessibilityViewIsModal = i + 1U == depth;
     NSString *title = S(es[i].title_utf8, es[i].title_len);
     AMUIKitDismissControl *dismiss =
         dismissControl(vc, &es[i], i, @"Dismiss");
@@ -562,21 +618,23 @@ static int ui_window(void *c, uint32_t id, const AmIosListWindow *w) {
   n.listId = w->list_id;
   n.bindIncarnation = w->bind_incarnation;
   n.scrollGen = w->scroll_gen;
-  n.windowScrollGen = w->scroll_gen;
   n.jumpSeq = w->jump_seq;
   n.committedScrollY = w->restore_scroll_y_q4;
-  int64_t surface =
-      am_lazy_phys_surface_q4(MAX(AM_SCALE_Q4_MIN, q4(s.window.screen.scale)));
+  /* The view may still be detached (e.g. a modal root); use the negotiated
+   * viewport scale that was used to validate the window in Pass 1. */
+  int64_t surface = am_lazy_phys_surface_q4(vc.displayScaleQ4);
+  BOOL wasSuppressed = vc.suppressCallbacks;
   vc.suppressCallbacks = YES;
   [s setContentOffset:s.contentOffset animated:NO];
-  s.contentSize =
-      CGSizeMake(s.bounds.size.width, pt((int32_t)MIN(surface, INT32_MAX)));
+  s.contentSize = CGSizeMake(s.bounds.size.width,
+      pt((int32_t)MIN(surface, w->content_h_q4)));
   s.contentOffset = CGPointMake(
       0, pt((int32_t)(w->restore_scroll_y_q4 - w->logical_base_y_q4)));
-  vc.suppressCallbacks = NO;
-  uint32_t nodeId = id;
+  vc.suppressCallbacks = wasSuppressed;
+  __weak AMUIKitViewController *weakVC = vc;
+  __weak AMUIKitNode *weakNode = n;
   dispatch_async(dispatch_get_main_queue(), ^{
-    [vc retryPendingScrollForNodeId:nodeId];
+    [weakVC retryPendingScrollForNode:weakNode];
   });
   return AM_OK;
 }
@@ -588,11 +646,12 @@ static int ui_scroll(void *c, uint32_t id, int64_t y, uint32_t seq,
   if (!n || ![n.view isKindOfClass:UIScrollView.class])
     return AM_ERR_INVALID;
   UIScrollView *s = (UIScrollView *)n.view;
+  BOOL wasSuppressed = vc.suppressCallbacks;
   vc.suppressCallbacks = YES;
   [s setContentOffset:s.contentOffset animated:NO];
   [s setContentOffset:CGPointMake(0, pt((int32_t)(y - n.logicalBase)))
               animated:NO];
-  vc.suppressCallbacks = NO;
+  vc.suppressCallbacks = wasSuppressed;
   n.committedScrollY = y;
   n.jumpSeq = seq;
   n.bindIncarnation = incarnation;
@@ -650,6 +709,7 @@ AMUIKitOps am_uikit_host_ops(void) {
     _nodes = [NSMutableDictionary new];
     _modalViews = [NSMutableArray new];
     _modalScreenIds = [NSMutableArray new];
+    _displayScaleQ4 = AM_SCALE_Q4_MIN;
     AMUIKitOps o = am_uikit_host_ops();
     _alienHost = am_ios_host_create(mask, &o, (__bridge void *)self);
     [NSNotificationCenter.defaultCenter
@@ -674,14 +734,15 @@ AMUIKitOps am_uikit_host_ops(void) {
   if (!_alienHost || self.view.bounds.size.width <= 0)
     return AM_ERR_INVALID;
   CGFloat sc = self.view.window.screen.scale ?: UIScreen.mainScreen.scale;
+  _displayScaleQ4 = q4(sc);
   UIEdgeInsets x = self.view.safeAreaInsets;
   if (reset)
     return am_ios_host_send_viewport_reset(
         _alienHost, q4(self.view.bounds.size.width),
-        q4(self.view.bounds.size.height), q4(x.top), q4(x.bottom), q4(sc));
+        q4(self.view.bounds.size.height), q4(x.top), q4(x.bottom), _displayScaleQ4);
   return am_ios_host_send_viewport(
       _alienHost, q4(self.view.bounds.size.width), q4(self.view.bounds.size.height),
-      q4(x.top), q4(x.bottom), q4(sc));
+      q4(x.top), q4(x.bottom), _displayScaleQ4);
 }
 - (void)viewDidLayoutSubviews {
   [super viewDidLayoutSubviews];
@@ -710,7 +771,7 @@ AMUIKitOps am_uikit_host_ops(void) {
 - (void)gestureTap:(UITapGestureRecognizer *)g {
   NSCAssert([NSThread isMainThread], @"Alien tap off main thread");
   AMUIKitNode *n = nodeForView(self, g.view);
-  if (n && n->_handlers[AM_EV_TAP])
+  if (n && n.tapGesture == g && n->_handlers[AM_EV_TAP])
     am_ios_host_send_tap(_alienHost, n.nodeId, n->_handlers[AM_EV_TAP],
                          n->_epochs[AM_EV_TAP], 0);
 }
@@ -719,120 +780,111 @@ AMUIKitOps am_uikit_host_ops(void) {
   if (_suppressCallbacks)
     return;
   AMUIKitNode *n = nodeForView(self, s);
-  if (n && n->_handlers[AM_EV_TOGGLE]) {
-    int rc = am_ios_host_send_toggle(
-        _alienHost, n.nodeId, n->_handlers[AM_EV_TOGGLE],
-        n->_epochs[AM_EV_TOGGLE], s.on, 0);
-    if (rc != AM_OK) {
-      _suppressCallbacks = YES;
-      [s setOn:n.committedChecked animated:NO];
-      _suppressCallbacks = NO;
-    }
+  if (!n)
+    return;
+  if (n->_handlers[AM_EV_TOGGLE])
+    (void)am_ios_host_send_toggle(_alienHost, n.nodeId, n->_handlers[AM_EV_TOGGLE],
+                                  n->_epochs[AM_EV_TOGGLE], s.on, 0);
+  /* The model may decline the toggle without emitting a property patch. */
+  if (N(self, n.nodeId) == n && s.on != n.committedChecked) {
+    _suppressCallbacks = YES;
+    [s setOn:n.committedChecked animated:NO];
+    _suppressCallbacks = NO;
   }
 }
 - (void)textChanged:(UITextField *)f {
   NSCAssert([NSThread isMainThread], @"Alien text edit off main thread");
-  if (_suppressCallbacks)
+  if (_suppressCallbacks || f.markedTextRange)
     return;
   AMUIKitNode *n = nodeForView(self, f);
   if (!n || !n->_handlers[AM_EV_TEXT_CHANGE])
     return;
-  NSData *d = [f.text dataUsingEncoding:NSUTF8StringEncoding];
-  uint32_t base = MAX(n.textRev, n.localEditRev);
-  if (base + 2U >= AM_ROLLOVER_LIMIT) {
+  NSData *d = [(f.text ?: @"") dataUsingEncoding:NSUTF8StringEncoding];
+  uint32_t oldRev = n.localEditRev, base = MAX(n.textRev, oldRev);
+  if (base >= AM_ROLLOVER_LIMIT - 2U) {
     _suppressCallbacks = YES;
     f.text = n.committedText ?: @"";
     _suppressCallbacks = NO;
-    n.localEditRev = 0;
-    n.textRev = 0;
     int rc = [self sendViewportRequestReset:YES];
     if (rc != AM_OK)
       NSLog(@"Alien text revision reset: %d", rc);
     return;
   }
-  uint32_t rev = (base + 2U) & ~1U;
-  if (d.length <= UINT16_MAX) {
+  int rc = AM_ERR_INVALID;
+  if (d && d.length <= UINT16_MAX &&
+      d.length <= AM_EVENT_BUF_MAX_BYTES - AM_AMEV_HDR_SIZE - AM_AMEV_REC_HDR_SIZE) {
+    uint32_t rev = (base + 2U) & ~1U;
     n.localEditRev = rev;
-    int rc = am_ios_host_send_text_change(
+    rc = am_ios_host_send_text_change(
         _alienHost, n.nodeId, n->_handlers[AM_EV_TEXT_CHANGE],
         n->_epochs[AM_EV_TEXT_CHANGE], rev, d.bytes, (uint16_t)d.length, 0);
-    if (rc != AM_OK) {
-      _suppressCallbacks = YES;
-      f.text = n.committedText ?: @"";
-      _suppressCallbacks = NO;
-      /* Keep the failed even revision as a watermark so the next edit uses a
-       * fresh revision while the visible value returns to committed state. */
-    }
+  }
+  if (N(self, n.nodeId) != n)
+    return; /* The edit remounted the field, or Pass 2 reset the host. */
+  if (rc == AM_OK) {
+    /* An accepted edit need not echo TEXT/TEXT_REV in the patch. */
+    n.committedText = f.text ?: @"";
+  } else {
+    n.localEditRev = oldRev;
+    _suppressCallbacks = YES;
+    f.text = n.committedText ?: @"";
+    _suppressCallbacks = NO;
   }
 }
 - (void)textSubmitted:(UITextField *)f {
   [self textChanged:f];
+}
+- (void)sendScrollForNode:(AMUIKitNode *)n logicalY:(int64_t)y {
+  UIScrollView *s = (UIScrollView *)n.view;
+  uint32_t epoch = am_ios_host_view_epoch(_alienHost);
+  if (_scrollSampleEpoch != epoch) {
+    _scrollSampleEpoch = epoch;
+    _scrollSampleSeq = 0;
+  }
+  if (_scrollSampleSeq >= AM_ROLLOVER_LIMIT - 1U) {
+    (void)[self sendViewportRequestReset:YES];
+    return;
+  }
+  int32_t h = q4(s.bounds.size.height);
+  y = am_clamp_i64(y, 0, MAX(INT64_C(0), n.contentHeight - h));
+  /* Lazy windows still need scroll samples when there is no app handler. */
+  int rc = am_ios_host_send_scroll_provenance(
+      _alienHost, n.nodeId, n->_handlers[AM_EV_SCROLL], epoch,
+      n.bindIncarnation, n.scrollGen, n.jumpSeq, ++_scrollSampleSeq, y, h, 0, 0);
+  if (rc == AM_ERR_BUSY || N(self, n.nodeId) != n)
+    return; /* An in-flight patch or reset already controls this view. */
+  if (rc == AM_OK) {
+    bool pending = false;
+    (void)am_ios_host_get_scroll_state(_alienHost, n.nodeId, NULL, NULL, NULL,
+                                       NULL, &pending);
+    if (!pending)  /* A window or jump may have corrected the native offset. */
+      n.committedScrollY = am_clamp_i64(n.logicalBase + q4(s.contentOffset.y), 0,
+          MAX(INT64_C(0), n.contentHeight - q4(s.bounds.size.height)));
+  } else {
+    _suppressCallbacks = YES;
+    CGFloat physical = (CGFloat)(n.committedScrollY - n.logicalBase) / 16.0;
+    CGFloat maxY = MAX(0, s.contentSize.height - s.bounds.size.height);
+    [s setContentOffset:CGPointMake(0, MIN(maxY, MAX(0, physical))) animated:NO];
+    _suppressCallbacks = NO;
+  }
 }
 - (void)scrollViewDidScroll:(UIScrollView *)s {
   NSCAssert([NSThread isMainThread], @"Alien scroll off main thread");
   if (_suppressCallbacks)
     return;
   AMUIKitNode *n = nodeForView(self, s);
-  if (!n)
-    return;
-  uint32_t hd = n->_handlers[AM_EV_SCROLL];
-  uint64_t incarnation = n.bindIncarnation;
-  uint32_t epoch = n->_epochs[AM_EV_SCROLL];
-  uint32_t gen = n.scrollGen;
-  uint32_t jump = n.jumpSeq;
-  int64_t y = n.logicalBase + q4(s.contentOffset.y);
-  n.pendingLogicalScroll = y;
-  n.hasPendingScroll = YES;
-  int rc = am_ios_host_send_scroll_provenance(
-      _alienHost, n.nodeId, hd, epoch, incarnation, gen, jump,
-      ++_scrollSampleSeq, y, q4(s.bounds.size.height), 0, 0);
-  int64_t pending = 0;
-  bool hasPending = false;
-  if (rc == AM_OK)
-    (void)am_ios_host_get_scroll_state(_alienHost, n.nodeId, NULL, NULL, NULL,
-                                       &pending, &hasPending);
-  if (rc != AM_OK) {
-    _suppressCallbacks = YES;
-    [s setContentOffset:s.contentOffset animated:NO];
-    [s setContentOffset:CGPointMake(
-                            0, pt((int32_t)(n.committedScrollY - n.logicalBase)))
-                    animated:NO];
-    _suppressCallbacks = NO;
-    n.hasPendingScroll = NO;
-  } else {
-    n.pendingLogicalScroll = pending;
-    n.hasPendingScroll = hasPending;
-    if (!hasPending)
-      n.committedScrollY = y;
-  }
+  if (n)
+    [self sendScrollForNode:n logicalY:n.logicalBase + q4(s.contentOffset.y)];
 }
-- (void)retryPendingScrollForNodeId:(uint32_t)nodeId {
+- (void)retryPendingScrollForNode:(AMUIKitNode *)n {
   NSCAssert([NSThread isMainThread], @"Alien scroll retry off main thread");
-  AMUIKitNode *n = N(self, nodeId);
-  if (!n)
+  if (!n || N(self, n.nodeId) != n)
     return;
-  uint64_t incarnation = 0;
-  uint32_t gen = 0, jump = 0;
   int64_t pending = 0;
   bool hasPending = false;
-  if (am_ios_host_get_scroll_state(_alienHost, nodeId, &incarnation, &gen,
-                                   &jump, &pending, &hasPending) != AM_OK ||
-      !hasPending)
-    return;
-  n.pendingLogicalScroll = pending;
-  n.hasPendingScroll = YES;
-  int rc = am_ios_host_send_scroll_provenance(
-      _alienHost, nodeId, n->_handlers[AM_EV_SCROLL],
-      n->_epochs[AM_EV_SCROLL], incarnation, gen, jump, ++_scrollSampleSeq,
-      pending, q4(((UIScrollView *)n.view).bounds.size.height), 0, 0);
-  if (rc == AM_OK) {
-    bool remains = false;
-    (void)am_ios_host_get_scroll_state(_alienHost, nodeId, NULL, NULL, NULL,
-                                       &pending, &remains);
-    n.hasPendingScroll = remains;
-    if (!remains)
-      n.committedScrollY = n.pendingLogicalScroll;
-  }
+  if (am_ios_host_get_scroll_state(_alienHost, n.nodeId, NULL, NULL, NULL,
+                                   &pending, &hasPending) == AM_OK && hasPending)
+    [self sendScrollForNode:n logicalY:pending];
 }
 - (UIScrollView *)primaryScrollView {
   for (AMUIKitNode *n in _nodes.allValues)
@@ -844,7 +896,8 @@ AMUIKitOps am_uikit_host_ops(void) {
   NSCAssert([NSThread isMainThread], @"Alien dismissal off main thread");
   uint32_t depth = sender.resultingDepth;
   if (depth < _modalScreenIds.count &&
-      _modalScreenIds[depth].unsignedIntValue == sender.screenId)
+      _modalScreenIds[depth].unsignedIntValue == sender.screenId &&
+      [sender isDescendantOfView:_modalViews[depth]])
     (void)am_ios_host_send_dismiss_modal(_alienHost, sender.viewEpoch, depth, 0);
 }
 - (void)dealloc {

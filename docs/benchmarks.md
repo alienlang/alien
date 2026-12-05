@@ -34,7 +34,9 @@ All 7 charts and all tables in Sections 2–7 are generated automatically from [
 
 ## 2. Compile Time
 
-Cold build latency across all 7 languages for the full Mini-Alien core (`1,314–3,178 LOC`). Alien emits static, zero-libc x86-64 ELF64 binaries directly with no external assembler or linker.
+Cold build latency across all 7 languages for the full macro-free Mini-Alien core (`1,314–3,178 LOC`). Alien emits static, zero-libc x86-64 ELF64 binaries directly with no external assembler or linker.
+
+> **Macro expansion caching policy:** For code that uses pure `defmacro`s, `build/alien` caches expansions automatically by content hash across two tiers (per-module private-macro caching for libraries plus whole-program caching for local or exported macros; bypass with `--no-macro-cache` or `ALIEN_NO_MACRO_CACHE=1`, see [CLI & Tooling](cli-and-tooling.md)). Across this repository, compile times for macro-using code are measured after macro expansion caching (with cold expansion reported separately when relevant) rather than hand-unrolling source code to avoid macros.
 
 ![Compile Time](assets/bench-compile-time.svg)
 

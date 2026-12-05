@@ -2638,35 +2638,35 @@ function acr_observer__handleHttpKill(engine, opts, killToken, query, origin, re
   }
 }
 
-/** Build the HTTP request handler dispatching dashboard HTML, JSON APIs, and opt-in /api/kill. */
+/**
+ * Dispatch one observer HTTP request to the dashboard HTML, a JSON API, or the opt-in /api/kill.
+ * A top-level dispatcher keeps the server's handler a statically effect-checked call, not a dynamic one.
+ */
 // local
-/** @template V, W @param {Pid<AcrObserver__ObsCmd>} engine @param {AcrObserver__ObsOpts} opts @param {bigint} wsPort @param {string} killToken @caps (!io !actors !dyn !try) @returns {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} */
-function acr_observer__makeHttpHandler(engine, opts, wsPort, killToken) {
-  const htmlBody = acr_observer__renderDashboardHtml(opts, wsPort, killToken);
-  return ((req) => {
-    const method = acr_observer__reqStr(req, sym(":method"));
-    const path = acr_observer__reqStr(req, sym(":path"));
-    const query = acr_observer__reqStr(req, sym(":query"));
-    if ((al_equal(method, "GET") && al_equal(path, "/"))) {
-      return acr_observer__httpHtmlResp(200n, htmlBody);
-    } else if ((al_equal(method, "GET") && al_equal(path, "/api/summary"))) {
-      const ref = acr_observer__nextRpcRef();
-      return acr_observer__httpJsonRpcResp(engine, ref, AcrObserver__ObsGetSummaryJson(self(), ref));
-    } else if ((al_equal(method, "GET") && al_equal(path, "/api/processes"))) {
-      const ref = acr_observer__nextRpcRef();
-      return acr_observer__httpJsonRpcResp(engine, ref, AcrObserver__ObsGetProcessesJson(self(), ref));
-    } else if ((al_equal(method, "GET") && al_equal(path, "/api/tree"))) {
-      const ref = acr_observer__nextRpcRef();
-      return acr_observer__httpJsonRpcResp(engine, ref, AcrObserver__ObsGetTreeJson(self(), ref));
-    } else if ((al_equal(method, "GET") && al_equal(path, "/api/events"))) {
-      const ref = acr_observer__nextRpcRef();
-      return acr_observer__httpJsonRpcResp(engine, ref, AcrObserver__ObsGetEventsJson(self(), ref));
-    } else if ((al_equal(method, "POST") && al_equal(path, "/api/kill"))) {
-      return acr_observer__handleHttpKill(engine, opts, killToken, query, acr_observer__reqHeader(req, "origin"), acr_observer__reqHeader(req, "x-observer-token"));
-    } else {
-      return acr_observer__httpJsonResp(404n, "{\"error\":\"not_found\"}");
-    }
-  });
+/** @template V, W @param {Pid<AcrObserver__ObsCmd>} engine @param {AcrObserver__ObsOpts} opts @param {string} killToken @param {string} htmlBody @param {ReadonlyMap<string, V>} req @caps (!io !actors !try) @returns {ReadonlyMap<string, W>} */
+function acr_observer__obsHttpDispatch(engine, opts, killToken, htmlBody, req) {
+  const method = acr_observer__reqStr(req, sym(":method"));
+  const path = acr_observer__reqStr(req, sym(":path"));
+  const query = acr_observer__reqStr(req, sym(":query"));
+  if ((al_equal(method, "GET") && al_equal(path, "/"))) {
+    return acr_observer__httpHtmlResp(200n, htmlBody);
+  } else if ((al_equal(method, "GET") && al_equal(path, "/api/summary"))) {
+    const ref = acr_observer__nextRpcRef();
+    return acr_observer__httpJsonRpcResp(engine, ref, AcrObserver__ObsGetSummaryJson(self(), ref));
+  } else if ((al_equal(method, "GET") && al_equal(path, "/api/processes"))) {
+    const ref = acr_observer__nextRpcRef();
+    return acr_observer__httpJsonRpcResp(engine, ref, AcrObserver__ObsGetProcessesJson(self(), ref));
+  } else if ((al_equal(method, "GET") && al_equal(path, "/api/tree"))) {
+    const ref = acr_observer__nextRpcRef();
+    return acr_observer__httpJsonRpcResp(engine, ref, AcrObserver__ObsGetTreeJson(self(), ref));
+  } else if ((al_equal(method, "GET") && al_equal(path, "/api/events"))) {
+    const ref = acr_observer__nextRpcRef();
+    return acr_observer__httpJsonRpcResp(engine, ref, AcrObserver__ObsGetEventsJson(self(), ref));
+  } else if ((al_equal(method, "POST") && al_equal(path, "/api/kill"))) {
+    return acr_observer__handleHttpKill(engine, opts, killToken, query, acr_observer__reqHeader(req, "origin"), acr_observer__reqHeader(req, "x-observer-token"));
+  } else {
+    return acr_observer__httpJsonResp(404n, "{\"error\":\"not_found\"}");
+  }
 }
 
 /** Dedicated per-client WebSocket pusher actor receiving WsPushJson frames and acking backpressure. */
@@ -2783,43 +2783,44 @@ function acr_observer__queryEngineHttpPort(engine) {
   }
 }
 
-/** Build the per-connection WebSocket handler validating path & Origin before attaching and streaming. */
+/**
+ * Serve one WebSocket connection, validating path & Origin before attaching and streaming.
+ * A top-level handler keeps the server's callback a statically effect-checked call, not a dynamic one.
+ */
 // local
-/** @param {Pid<AcrObserver__ObsCmd>} engine @caps (!io !fs-ro !actors !dyn !try) @returns {((a0: ws.Wsconn) => string)} */
-function acr_observer__makeWsHandler(engine) {
-  return ((conn) => {
-    const path = ws.wsconnPath(conn);
-    const origin = al_map_get_or(ws.wsconnHeaders(conn), "origin", "");
-    const httpPort = acr_observer__queryEngineHttpPort(engine);
-    if ((httpPort < 0n)) {
-      ws.acrWsClose(conn, 1011n, "engine unavailable");
-      return sym("unavailable");
-    } else if (((!(al_equal(path, "/ws"))) || (!(al_truthy(acr_observer__allowedOriginP(origin, httpPort)))))) {
-      ws.acrWsClose(conn, 1008n, "forbidden origin or path");
-      return sym("forbidden");
-    } else {
-      const pusher = spawn(
-        (() => {
-          return acr_observer__wsPusherLoop(conn, engine);
-        }),
-        null
-      );
-      const _mon = monitor(pusher);
-      const aref = acr_observer__nextRpcRef();
-      if ((al_truthy(acr_observer__trySendEngine(engine, AcrObserver__ObsWsAttach(self(), aref, pusher))) &&
-        (!(acr_observer__awaitObsReplyOpt(aref, 1500n) === null)))) {
-        const sref = acr_observer__nextRpcRef();
-        const snap = acr_observer__rpcJsonOpt(engine, sref, AcrObserver__ObsGetSnapshotJson(self(), sref), 1500n);
-        if (((!(snap === null)) && al_truthy(ws.acrWsSendText(conn, snap)))) {
-          acr_observer__wsRecvLoop(conn, engine, pusher);
-        }
+/** @param {Pid<AcrObserver__ObsCmd>} engine @param {ws.Wsconn} conn @caps (!io !fs-ro !actors !try) @returns {string} */
+function acr_observer__obsWsDispatch(engine, conn) {
+  const path = ws.wsconnPath(conn);
+  const origin = al_map_get_or(ws.wsconnHeaders(conn), "origin", "");
+  const httpPort = acr_observer__queryEngineHttpPort(engine);
+  if ((httpPort < 0n)) {
+    ws.acrWsClose(conn, 1011n, "engine unavailable");
+    return sym("unavailable");
+  } else if (((!(al_equal(path, "/ws"))) || (!(al_truthy(acr_observer__allowedOriginP(origin, httpPort)))))) {
+    ws.acrWsClose(conn, 1008n, "forbidden origin or path");
+    return sym("forbidden");
+  } else {
+    const pusher = spawn(
+      (() => {
+        return acr_observer__wsPusherLoop(conn, engine);
+      }),
+      null
+    );
+    const _mon = monitor(pusher);
+    const aref = acr_observer__nextRpcRef();
+    if ((al_truthy(acr_observer__trySendEngine(engine, AcrObserver__ObsWsAttach(self(), aref, pusher))) &&
+      (!(acr_observer__awaitObsReplyOpt(aref, 1500n) === null)))) {
+      const sref = acr_observer__nextRpcRef();
+      const snap = acr_observer__rpcJsonOpt(engine, sref, AcrObserver__ObsGetSnapshotJson(self(), sref), 1500n);
+      if (((!(snap === null)) && al_truthy(ws.acrWsSendText(conn, snap)))) {
+        acr_observer__wsRecvLoop(conn, engine, pusher);
       }
-      acr_observer__trySendEngine(engine, AcrObserver__ObsWsDetach(pusher));
-      acr_observer__trySendWs(pusher, AcrObserver__WsSubStop());
-      ws.acrWsClose(conn, 1000n, "bye");
-      return sym("ok");
     }
-  });
+    acr_observer__trySendEngine(engine, AcrObserver__ObsWsDetach(pusher));
+    acr_observer__trySendWs(pusher, AcrObserver__WsSubStop());
+    ws.acrWsClose(conn, 1000n, "bye");
+    return sym("ok");
+  }
 }
 
 /** Return default observer options: 256-event ring buffer, kill disabled (fail-closed), WS enabled. */
@@ -2870,7 +2871,7 @@ function acr_observer__observerPid(o) {
 }
 
 /** Start a supervised observer with explicit kill-token; fails closed on invalid port or empty token when allow-kill is t. */
-/** @param {bigint} port @param {AcrObserver__ObsOpts} opts @param {string} killToken @caps (!io !fs-ro !actors !dyn !try) @returns {(AcrObserver__Observer | null)} */
+/** @param {bigint} port @param {AcrObserver__ObsOpts} opts @param {string} killToken @caps (!io !fs-ro !actors !try) @returns {(AcrObserver__Observer | null)} */
 function acr_observer__observerStartOptsWithToken(port, opts, killToken) {
   if (((port < 0n) || (port > 65535n))) {
     return null;
@@ -2880,8 +2881,15 @@ function acr_observer__observerStartOptsWithToken(port, opts, killToken) {
     const activeToken = (al_truthy(acr_observer__obsoptsAllowKill(opts)) ? killToken : "");
     const startNs = sysTimeNs();
     const me = self();
-    const specs = [[sym("obs-engine"), acr_observer__obsEngineEntry, [me, startNs, opts]]];
-    const engSup = sup.startSupervisorOpts(sym("one-for-one"), specs, 5n, 60n);
+    const specs = [
+      sup.acrChildSpec(
+        sym("obs-engine"),
+        (() => {
+          return acr_observer__obsEngineEntry(me, startNs, opts);
+        })
+      )
+    ];
+    const engSup = sup.startSupervisorTypedOpts(sym("one-for-one"), specs, 5n, 60n);
     const eng = (() => {
       const __xar_msg = recvTimeout(5000n); // recv-match
       if (__xar_msg === null) {
@@ -2916,13 +2924,22 @@ function acr_observer__observerStartOptsWithToken(port, opts, killToken) {
       })();
       const wsSrv = (
         al_truthy(acr_observer__obsoptsWsEnabled(opts))
-          ? ws.acrWsServeOpts(0n, acr_observer__makeWsHandler(eng), ws.acrWsDefaultOpts())
+          ? ws.acrWsServeOpts(
+            0n,
+            ((conn) => {
+              return acr_observer__obsWsDispatch(eng, conn);
+            }),
+            ws.acrWsDefaultOpts()
+          )
           : null
       );
       const wport = ((wsSrv === null) ? 0n : ws.acrWsPort(wsSrv));
+      const htmlBody = acr_observer__renderDashboardHtml(opts, wport, activeToken);
       const httpSrv = http.acrHttpStart(
         port,
-        acr_observer__makeHttpHandler(eng, opts, wport, activeToken),
+        ((req) => {
+          return acr_observer__obsHttpDispatch(eng, opts, activeToken, htmlBody, req);
+        }),
         new Map([[sym(":read-timeout-ms"), acr_observer__obsoptsReadTimeoutMs(opts)]])
       );
       if ((httpSrv === null)) {
@@ -2961,7 +2978,7 @@ function acr_observer__observerStartOptsWithToken(port, opts, killToken) {
 }
 
 /** Start a supervised observer on port (0 = ephemeral), auto-generating a CSPRNG kill-token when allow-kill is t. */
-/** @param {bigint} port @param {AcrObserver__ObsOpts} opts @caps (!io !fs-ro !actors !dyn !try) @returns {(AcrObserver__Observer | null)} */
+/** @param {bigint} port @param {AcrObserver__ObsOpts} opts @caps (!io !fs-ro !actors !try) @returns {(AcrObserver__Observer | null)} */
 function acr_observer__observerStartOpts(port, opts) {
   if (((port < 0n) || (port > 65535n))) {
     return null;
@@ -2972,7 +2989,7 @@ function acr_observer__observerStartOpts(port, opts) {
 }
 
 /** Start a supervised observer on port (0 for ephemeral) with default fail-closed options. */
-/** @param {bigint} port @caps (!io !fs-ro !actors !dyn !try) @returns {(AcrObserver__Observer | null)} */
+/** @param {bigint} port @caps (!io !fs-ro !actors !try) @returns {(AcrObserver__Observer | null)} */
 function acr_observer__observerStart(port) {
   return acr_observer__observerStartOpts(port, acr_observer__observerDefaultOpts());
 }

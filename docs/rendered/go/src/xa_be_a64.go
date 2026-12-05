@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1186 fns, 0 structs | 6 effectful]
+// [Alien pure view (go) | 1188 fns, 0 structs | 6 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -18394,6 +18394,7 @@ func xaBeA64SaveCountedGc(savedRoots any, kRoots any, nTot any, st any) any {
 
 // Emit AArch64 function prologue: entry label(s), `[x28 + 504]` stack guard, optional sandbox fuel check,
 // counted/uncounted/frameless `stp x29, x30` setup, `[x29 - 8]` GC header, callee saves, and profiler hook.
+// A counted frame whose GC slot count the GC walkers could not scan fails the compile (`xa-frame-slots-check`).
 func xaBeA64EmitPrologueOpts(fnLbl any, aliases any, noguardP any, fr any, st any) any {
 	countedP := xaBeA64FrCountedP(fr)
 	framelessP := xaBeA64FrFramelessP(fr)
@@ -18403,6 +18404,7 @@ func xaBeA64EmitPrologueOpts(fnLbl any, aliases any, noguardP any, fr any, st an
 	totBelow := xaBeA64FrTotBelow(fr)
 	sbP := alAnd((!alTruthy(noguardP)), func() any { return xaCmodSandboxP(nth(2, st)) })
 	_sbFchk := func() any { if (alTruthy(sbP) && (totBelow > 32768)) { return func() any { panic("Sandbox frame size limit exceeded") }() }; return true }()
+	_gcFchk := func() any { if alTruthy(countedP) { return xaFrameSlotsCheck(nTot) }; return 0 }()
 	st0 := xaBeA64EmitEntryAliases(aliases, xaBeA64Emit([]any{alSym("lbl"), fnLbl}, st))
 	st1a := func() any {
 		if alTruthy(noguardP) {
@@ -39083,6 +39085,56 @@ func xaBeA64QInitVecLoop(elems any, slot any, subSlot any, maxSlot any, cmod any
 	}
 }
 
+// Emit startup code building a quoted vector literal too wide for init-frame staging (`xa-init-qvec-staged-p`) in
+// place: `rt_w2p_alloc_vec_nil` allocates it nil-filled into GC slot `next-slot`, then each element, built above
+// that slot, is stored through the `rt_rem_slot` barrier at the vector's current (reloaded) address. Leaves it in x0.
+func xaBeA64InitQvecHeap(elems any, n any, nextSlot any, maxSlot any, cmod any, acc any) any {
+	voff := xaBeA64GcSlotOff(nextSlot)
+	a1 := func() any {
+		__th_1 := acc
+		__th_2 := xaBeA64EmitImm64Onto(0, n, __th_1)
+		__th_3 := alCons([]any{alSym("bl"), "rt_w2p_alloc_vec_nil"}, __th_2)
+		return xaBeA64EmitStoreOffOnto(alSym("x"), 0, 29, voff, 17, __th_3)
+	}()
+	rv := xaBeA64QInitVecHeapLoop(
+		elems,
+		0,
+		voff,
+		alWrap((nextSlot + 1)),
+		xaBeA64Max2(maxSlot, alWrap((nextSlot + 1))),
+		cmod,
+		a1,
+	)
+	return []any{nth(0, rv), nth(1, rv), xaBeA64EmitLoadOffOnto(alSym("x"), 0, 29, voff, 17, nth(2, rv))}
+}
+
+// Emit startup code storing quoted vector elements `i..` into the heap vector rooted at `[x29+voff]`: build the element
+// into x0 (nested data uses slots from `sub-slot`), move it to x1, point x0 at element `i` of the reloaded vector
+// (tagged address + 16 - 5 + 8i) and call `rt_rem_slot`, which stores it and records an old-to-young slot.
+func xaBeA64QInitVecHeapLoop(elems any, i any, voff any, subSlot any, maxSlot any, cmod any, acc any) any {
+	if (elems == nil) {
+		return []any{maxSlot, cmod, acc}
+	} else {
+		r0 := xaBeA64InitQval(alHead(elems), subSlot, maxSlot, cmod, acc)
+		a1 := func() any {
+			__th_1 := nth(2, r0)
+			__th_2 := alCons([]any{alSym("mov-rr"), 1, 0}, __th_1)
+			__th_3 := xaBeA64EmitLoadOffOnto(alSym("x"), 0, 29, voff, 17, __th_2)
+			__th_4 := xaBeA64EmitAddOffOnto(0, 0, alWrap((11 + alWrap((8 * i)))), 17, __th_3)
+			return alCons([]any{alSym("bl"), "rt_rem_slot"}, __th_4)
+		}()
+		return xaBeA64QInitVecHeapLoop(
+			alTail(elems),
+			alWrap((i + 1)),
+			voff,
+			subSlot,
+			nth(0, r0),
+			nth(1, r0),
+			a1,
+		)
+	}
+}
+
 // Emit startup code building a quoted cons list right-to-left via `rt_b_cons` with GC-rooted tail.
 func xaBeA64QInitListLoop(revs any, stail any, slot any, maxSlot any, cmod any, acc any) any {
 	if (revs == nil) {
@@ -39198,6 +39250,8 @@ func xaBeA64InitQval(qv any, nextSlot any, maxSlot any, cmod any, acc any) any {
 					return alCons([]any{alSym("bl"), "rt_b_vec"}, __th_3)
 				}(),
 			}
+		} else if (!(alTruthy(xaInitQvecStagedP(nextSlot, n)))) {
+			return xaBeA64InitQvecHeap(elems, n, nextSlot, maxSlot, cmod, acc)
 		} else {
 			subSlot := alWrap((nextSlot + n))
 			topsl := alWrap((subSlot - 1))
@@ -39243,7 +39297,7 @@ func xaBeA64InitProgramIrAs(initlbl any, allowskip any, cmod any, topFn any, fnL
 	nq0 := nth(0, qr)
 	cmod1 := nth(1, qr)
 	quocodeRev := nth(2, qr)
-	nslots := func() any { if (alMod(alWrap((1 + nq0)), 2) == 1) { return alWrap((nq0 + 1)) }; return nq0 }()
+	nslots := xaFrameSlotsCheck(func() any { if (alMod(alWrap((1 + nq0)), 2) == 1) { return alWrap((nq0 + 1)) }; return nq0 }())
 	totBelow := alWrap((8 * alWrap((1 + nslots))))
 	sbP := xaCmodSandboxP(cmod1)
 	_sbFchk := func() any { if (alTruthy(sbP) && (totBelow > 32768)) { return func() any { panic("Sandbox frame size limit exceeded") }() }; return true }()
@@ -39637,7 +39691,8 @@ func xaBeA64CollectLblsInto(forms any, tbl any) any {
 	}
 }
 
-// Assemble the required runtime shaker roots for `_start`/trampolines, builtin closures, quotes/bigints, and optional JIT.
+// Assemble the required runtime shaker roots for `_start`/trampolines, builtin closures, quotes/bigints, and optional JIT
+// (`rt_w2p_alloc_vec_nil` and `rt_rem_slot` build a quoted vector too wide for init-frame staging in place).
 func xaBeA64ExtraRoots(cmod0c any, bcloFlbls any, usesJitP any) any {
 	baseRoots := []any{
 		"rt_gc_run",
@@ -39651,6 +39706,8 @@ func xaBeA64ExtraRoots(cmod0c any, bcloFlbls any, usesJitP any) any {
 		"rt_err_not_vec",
 		"rt_fatal_str",
 		"rt_b_vec",
+		"rt_rem_slot",
+		"rt_w2p_alloc_vec_nil",
 		"rt_arena_unwind_to",
 		"rt_arena_unwind_to_depth",
 		"rt_sigaction_ign_pipe",
@@ -40244,7 +40301,8 @@ func xaBeA64CompileJit(forms any, symalist any, jitvbase any) any {
 }
 
 // Validate AST depth/purity/capabilities and compile untrusted forms into a fuel-checked AArch64 sandbox JIT image.
-// Macros expand once, under the node budget, and the scan takes that output as is (as on x86-64).
+// Macros expand once, under the node budget, and the scan takes that output as is (as on x86-64); the defmacro
+// expander's scratch unit compiles only the functions its walker and user macros reach (`xa-umac-scratch-shake`).
 // !caps: !io
 func xaBeA64CompileJitSandbox(forms0 any, symalist any, jitvbase any, caps any) any {
 	forms := xaNormVecLits(forms0)
@@ -40259,14 +40317,15 @@ func xaBeA64CompileJitSandbox(forms0 any, symalist any, jitvbase any, caps any) 
 	expanded := xaExpandMacrosLim(mforms, func() any { if alTruthy(mscratch) { return 0 }; return 20000 }())
 	_dchk2 := func() any { if alTruthy(mscratch) { return true }; return xaSbxCheckDepth(expanded) }()
 	_nstd := xaSbCheckNoStdRedef(expanded)
-	pforms := xaAppendFast(xaPrepStdForms(expanded), expanded)
+	stdforms := xaPrepStdForms(expanded)
+	pforms := xaAppendFast(stdforms, expanded)
 	cspec := xaSandboxCapsSpec(caps)
 	cf := xaCflagsWithTc([]any{nil, cspec, true}, xaCliNoTypecheckDirectP(), xaCliStrictTypesDirectP())
 	mod0a := xaCmodNew()
 	mod0 := xaCmodUpd(mod0a, _pure, true, _o2, []any{nil, nil, nil, cf})
 	mod1 := xaRstlLowerCmod(xaScanTopLoopPre(pforms, mod0))
 	mod1u := xaCheckUniqueMod(xaCheckFnCapsMod(xaCheckJitExportUniq(mod1), true))
-	mod1s := xaShakeMod(mod1u, nil)
+	mod1s := func() any { if alTruthy(mscratch) { return xaUmacScratchShake(mod1u, expanded, stdforms) }; return xaShakeMod(mod1u, nil) }()
 	mod1c := xaCheckCapsMod(xaCheckFnCapsMod(mod1s, true))
 	mod1f := xaInferFixparams(mod1c)
 	mod1ty := xaInferTypesMod(mod1f)

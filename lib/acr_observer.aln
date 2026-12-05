@@ -1654,35 +1654,34 @@
                         ((ObsKillReply _ st body) (http-json-resp st body))
                         (_ (http-json-resp 500 "{\"ok\":false,\"error\":\"internal_error\"}"))))))))))))))
 
-  ;; Build the HTTP request handler dispatching dashboard HTML, JSON APIs, and opt-in /api/kill.
-  (def- (make-http-handler v w) ((engine (pid ObsCmd)) (opts ObsOpts) (ws-port i64) (kill-token str))
-                                -> (fn ((map sym v)) (map sym w) (!io !actors !try)) (!io !actors !dyn !try)
-    (let ((html-body (render-dashboard-html opts ws-port kill-token)))
-      (lambda ((req (map sym v))) -> (map sym w)
-        (let ((method (req-str req ':method))
-              (path (req-str req ':path))
-              (query (req-str req ':query)))
-          (cond
-            ((and (equal method "GET") (equal path "/"))
-             (http-html-resp 200 html-body))
-            ((and (equal method "GET") (equal path "/api/summary"))
-             (let ((ref (next-rpc-ref)))
-               (http-json-rpc-resp engine ref (ObsGetSummaryJson (self) ref))))
-            ((and (equal method "GET") (equal path "/api/processes"))
-             (let ((ref (next-rpc-ref)))
-               (http-json-rpc-resp engine ref (ObsGetProcessesJson (self) ref))))
-            ((and (equal method "GET") (equal path "/api/tree"))
-             (let ((ref (next-rpc-ref)))
-               (http-json-rpc-resp engine ref (ObsGetTreeJson (self) ref))))
-            ((and (equal method "GET") (equal path "/api/events"))
-             (let ((ref (next-rpc-ref)))
-               (http-json-rpc-resp engine ref (ObsGetEventsJson (self) ref))))
-            ((and (equal method "POST") (equal path "/api/kill"))
-             (handle-http-kill engine opts kill-token query
-               (req-header req "origin")
-               (req-header req "x-observer-token")))
-            (t
-             (http-json-resp 404 "{\"error\":\"not_found\"}")))))))
+  ;; Dispatch one observer HTTP request to the dashboard HTML, a JSON API, or the opt-in /api/kill.
+  ;; A top-level dispatcher keeps the server's handler a statically effect-checked call, not a dynamic one.
+  (def- (obs-http-dispatch v w) ((engine (pid ObsCmd)) (opts ObsOpts) (kill-token str) (html-body str)
+                                 (req (map sym v))) -> (map sym w) (!io !actors !try)
+    (let ((method (req-str req ':method))
+          (path (req-str req ':path))
+          (query (req-str req ':query)))
+      (cond
+        ((and (equal method "GET") (equal path "/"))
+         (http-html-resp 200 html-body))
+        ((and (equal method "GET") (equal path "/api/summary"))
+         (let ((ref (next-rpc-ref)))
+           (http-json-rpc-resp engine ref (ObsGetSummaryJson (self) ref))))
+        ((and (equal method "GET") (equal path "/api/processes"))
+         (let ((ref (next-rpc-ref)))
+           (http-json-rpc-resp engine ref (ObsGetProcessesJson (self) ref))))
+        ((and (equal method "GET") (equal path "/api/tree"))
+         (let ((ref (next-rpc-ref)))
+           (http-json-rpc-resp engine ref (ObsGetTreeJson (self) ref))))
+        ((and (equal method "GET") (equal path "/api/events"))
+         (let ((ref (next-rpc-ref)))
+           (http-json-rpc-resp engine ref (ObsGetEventsJson (self) ref))))
+        ((and (equal method "POST") (equal path "/api/kill"))
+         (handle-http-kill engine opts kill-token query
+           (req-header req "origin")
+           (req-header req "x-observer-token")))
+        (t
+         (http-json-resp 404 "{\"error\":\"not_found\"}")))))
 
   ;; Dedicated per-client WebSocket pusher actor receiving WsPushJson frames and acking backpressure.
   (def- ws-pusher-loop ((conn ws/WsConn) (engine (pid ObsCmd))) -> sym (!io !fs-ro !actors !try)
@@ -1748,36 +1747,36 @@
               ((ObsIdReply _ p) p)
               (_ -1)))))))
 
-  ;; Build the per-connection WebSocket handler validating path & Origin before attaching and streaming.
-  (def- make-ws-handler ((engine (pid ObsCmd))) -> (fn (ws/WsConn) sym (!io !fs-ro !actors !try)) (!io !fs-ro !actors !dyn !try)
-    (lambda ((conn ws/WsConn)) -> sym
-      (let* ((path (ws/wsconn-path conn))
-             (origin (get-or (ws/wsconn-headers conn) "origin" ""))
-             (http-port (query-engine-http-port engine)))
-        (cond
-          ((fx< http-port 0)
-           (ws/acr-ws-close conn 1011 "engine unavailable")
-           'unavailable)
-          ((or (not (equal path "/ws"))
-               (not (allowed-origin-p origin http-port)))
-           (ws/acr-ws-close conn 1008 "forbidden origin or path")
-           'forbidden)
-          (t
-           (let* ((pusher (spawn (lambda () (ws-pusher-loop conn engine)) nil))
-                  (_mon (monitor pusher))
-                  (aref (next-rpc-ref)))
-             (if (and (try-send-engine engine (ObsWsAttach (self) aref pusher))
-                      (not (null (await-obs-reply-opt aref 1500))))
-               (let* ((sref (next-rpc-ref))
-                      (snap (rpc-json-opt engine sref (ObsGetSnapshotJson (self) sref) 1500)))
-                 (if (and (not (null snap)) (ws/acr-ws-send-text conn snap))
-                   (ws-recv-loop conn engine pusher)
-                   nil))
-               nil)
-             (try-send-engine engine (ObsWsDetach pusher))
-             (try-send-ws pusher (WsSubStop))
-             (ws/acr-ws-close conn 1000 "bye")
-             'ok))))))
+  ;; Serve one WebSocket connection, validating path & Origin before attaching and streaming.
+  ;; A top-level handler keeps the server's callback a statically effect-checked call, not a dynamic one.
+  (def- obs-ws-dispatch ((engine (pid ObsCmd)) (conn ws/WsConn)) -> sym (!io !fs-ro !actors !try)
+    (let* ((path (ws/wsconn-path conn))
+           (origin (get-or (ws/wsconn-headers conn) "origin" ""))
+           (http-port (query-engine-http-port engine)))
+      (cond
+        ((fx< http-port 0)
+         (ws/acr-ws-close conn 1011 "engine unavailable")
+         'unavailable)
+        ((or (not (equal path "/ws"))
+             (not (allowed-origin-p origin http-port)))
+         (ws/acr-ws-close conn 1008 "forbidden origin or path")
+         'forbidden)
+        (t
+         (let* ((pusher (spawn (lambda () (ws-pusher-loop conn engine)) nil))
+                (_mon (monitor pusher))
+                (aref (next-rpc-ref)))
+           (if (and (try-send-engine engine (ObsWsAttach (self) aref pusher))
+                    (not (null (await-obs-reply-opt aref 1500))))
+             (let* ((sref (next-rpc-ref))
+                    (snap (rpc-json-opt engine sref (ObsGetSnapshotJson (self) sref) 1500)))
+               (if (and (not (null snap)) (ws/acr-ws-send-text conn snap))
+                 (ws-recv-loop conn engine pusher)
+                 nil))
+             nil)
+           (try-send-engine engine (ObsWsDetach pusher))
+           (try-send-ws pusher (WsSubStop))
+           (ws/acr-ws-close conn 1000 "bye")
+           'ok)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Public API: Configuration & Lifecycle
@@ -1811,7 +1810,7 @@
 
   ;; Start a supervised observer with explicit kill-token; fails closed on invalid port or empty token when allow-kill is t.
   (def observer-start-opts-with-token ((port i64) (opts ObsOpts) (kill-token str))
-                                      -> (? Observer) (!io !fs-ro !actors !dyn !try)
+                                      -> (? Observer) (!io !fs-ro !actors !try)
     (cond
       ((or (fx< port 0) (fx> port 65535)) nil)
       ((and (obsopts-allow-kill opts) (fx<= (len kill-token) 0)) nil)
@@ -1819,8 +1818,9 @@
        (let* ((active-token (if (obsopts-allow-kill opts) kill-token ""))
               (start-ns (sys-time-ns))
               (me (self))
-              (specs (list (list 'obs-engine obs-engine-entry (list me start-ns opts))))
-              (eng-sup (sup/start-supervisor-opts 'one-for-one specs 5 60))
+              (specs (list (sup/acr-child-spec 'obs-engine
+                             (lambda () -> sym (obs-engine-entry me start-ns opts)))))
+              (eng-sup (sup/start-supervisor-typed-opts 'one-for-one specs 5 60))
               (eng
                 (recv-match
                   ((ObsEngineReady p) p)
@@ -1833,11 +1833,15 @@
                                 ((list 'sup-ready p _) :when (equal p eng-sup) 'ok)
                                 ((:after 2000) 'ok)))
                   (ws-srv (if (obsopts-ws-enabled opts)
-                            (ws/acr-ws-serve-opts 0 (make-ws-handler eng) (ws/acr-ws-default-opts))
+                            (ws/acr-ws-serve-opts 0
+                              (lambda ((conn ws/WsConn)) -> sym (obs-ws-dispatch eng conn))
+                              (ws/acr-ws-default-opts))
                             nil))
                   (wport (if (null ws-srv) 0 (ws/acr-ws-port ws-srv)))
+                  (html-body (render-dashboard-html opts wport active-token))
                   (http-srv (http/acr-http-start port
-                              (make-http-handler eng opts wport active-token)
+                              (lambda (req)
+                                (obs-http-dispatch eng opts active-token html-body req))
                               (map ':read-timeout-ms (obsopts-read-timeout-ms opts)))))
              (if (null http-srv)
                (let ((sref (next-rpc-ref)))
@@ -1854,14 +1858,14 @@
                  (make-observer eng eng-sup bound-port wport http-srv ws-srv opts active-token)))))))))
 
   ;; Start a supervised observer on port (0 = ephemeral), auto-generating a CSPRNG kill-token when allow-kill is t.
-  (def observer-start-opts ((port i64) (opts ObsOpts)) -> (? Observer) (!io !fs-ro !actors !dyn !try)
+  (def observer-start-opts ((port i64) (opts ObsOpts)) -> (? Observer) (!io !fs-ro !actors !try)
     (if (or (fx< port 0) (fx> port 65535))
       nil
       (let ((tok (if (obsopts-allow-kill opts) (generate-kill-token) "")))
         (observer-start-opts-with-token port opts tok))))
 
   ;; Start a supervised observer on port (0 for ephemeral) with default fail-closed options.
-  (def observer-start ((port i64)) -> (? Observer) (!io !fs-ro !actors !dyn !try)
+  (def observer-start ((port i64)) -> (? Observer) (!io !fs-ro !actors !try)
     (observer-start-opts port (observer-default-opts)))
 
   ;; Cleanly stop the observer HTTP server, WebSocket server, engine actor, and engine supervisor.
