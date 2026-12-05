@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1141 fns, 0 structs | 77 effectful]
+# [Alien pure view (python) | 1142 fns, 0 structs | 77 effectful]
 # effects: sys-exec=5, spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -830,6 +830,11 @@ def xal_builtin_arity_problem(hd, args):
             return None
         else:
             return xal_arity_error_text(str(hd), rng, n)
+
+# Reserve native byte primitives without admitting them to the Lean model (Alien strings can contain arbitrary bytes).
+# local
+def xal_unmodeled_bytes_p(op: str) -> bool:
+    return (al_eq(op, sym("bytes-find-non-ascii")) or al_eq(op, sym("u8-vec-copy-str")))
 
 # Whitelists every pure Alien builtin that has a faithful definition in the Lean AVal prelude.
 def xal_pure_builtin_p(op):
@@ -1686,6 +1691,8 @@ def xal_check_expr_pure_loop(stk, ctx, allowed, effects, vmap, tmap, epset):
                     None,
                     ("purity violation in " + ctx + ": pure code cannot call effectful function " + str(hd) + " (" + effects.get(hd) + ")")
                 )
+            elif (al_truthy(xal_unmodeled_bytes_p(hd)) and (not (hd in bnd))):
+                return cons(None, ("No Lean model for native byte primitive " + str(hd) + " in " + ctx))
             elif (al_eq(hd, sym("ffi-callback")) and (not (hd in bnd))):
                 return cons(
                     None,
@@ -4391,7 +4398,9 @@ def xal_modeled_name_conflict(names):
         return None
     else:
         name = head(names)
-        if (al_truthy(xal_pure_builtin_p(name)) or al_truthy(xal_pure_special_p(name))):
+        if (al_truthy(xal_pure_builtin_p(name)) or
+            al_truthy(xal_pure_special_p(name)) or
+            al_truthy(xal_unmodeled_bytes_p(name))):
             return name
         else:
             return xal_modeled_name_conflict(tail(names))

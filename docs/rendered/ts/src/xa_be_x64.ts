@@ -448,6 +448,8 @@ export function xaBeX64RtVariadicP(rtName: string): boolean {
 export function xaBeX64RtNogcP(rtName: string): boolean {
   if ((al_len(rtName) < 6n)) {
     return null;
+  } else if (al_equal(rtName, "rt_w1d_in_nursery")) {
+    return true;
   } else if (((al_at(rtName, 3n) === 98n) && (al_at(rtName, 4n) === 95n))) {
     switch (al_at(rtName, 5n)) {
       case 98n:
@@ -456,7 +458,10 @@ export function xaBeX64RtNogcP(rtName: string): boolean {
           al_equal(rtName, "rt_b_bytes_byte") ||
           (
             al_equal(rtName, "rt_b_bytes_u32_at") ||
-            (al_equal(rtName, "rt_b_bytes_find_byte") || al_equal(rtName, "rt_b_bytes_skip_ws"))
+            (
+              al_equal(rtName, "rt_b_bytes_find_byte") ||
+              (al_equal(rtName, "rt_b_bytes_find_non_ascii") || al_equal(rtName, "rt_b_bytes_skip_ws"))
+            )
           )
         );
       }
@@ -752,6 +757,7 @@ export function xaBeX64RtFixedArityB(rtName: unknown): unknown {
         al_equal(rtName, "rt_b_bytes_u64_at") ||
         al_equal(rtName, "rt_b_bytes_i64_at") ||
         al_equal(rtName, "rt_b_bytes_skip_ws") ||
+        al_equal(rtName, "rt_b_bytes_find_non_ascii") ||
         al_equal(rtName, "rt_b_bytes_scan_atom"))) {
         return 2n;
       } else if ((al_equal(rtName, "rt_b_bytes_patch_u32") ||

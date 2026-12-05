@@ -1839,15 +1839,40 @@ def xa_air_rt_w1s_gc_arena_routines():
                     [sym("ns"), sym("i64"), [sym("tc-load"), sym("nursery-start")]],
                     [sym("ne"), sym("i64"), [sym("tc-load"), sym("nursery-end")]],
                     [sym("step"), sym("i64"), [sym("tc-load"), sym("nursery-size")]],
+                    [sym("lib_end"), sym("i64"), [sym("tc-load"), sym("ffi-nursery-reserve-end")]],
+                    [
+                        sym("lib_match"),
+                        sym("i64"),
+                        [
+                            sym("if"),
+                            [
+                                sym("and"),
+                                [sym("!="), sym("ns"), 0],
+                                [sym("=="), sym("lib_end"), [sym("+"), sym("ns"), 16777216]]
+                            ],
+                            1,
+                            0
+                        ]
+                    ],
                     [
                         sym("rb"),
                         sym("i64"),
-                        [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_nur_rsv_base"]], 0]
+                        [
+                            sym("if"),
+                            [sym("!="), sym("lib_match"), 0],
+                            sym("ns"),
+                            [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_nur_rsv_base"]], 0]
+                        ]
                     ],
                     [
                         sym("re"),
                         sym("i64"),
-                        [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_nur_rsv_end"]], 0]
+                        [
+                            sym("if"),
+                            [sym("!="), sym("lib_match"), 0],
+                            sym("lib_end"),
+                            [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_nur_rsv_end"]], 0]
+                        ]
                     ]
                 ],
                 [
@@ -1892,14 +1917,19 @@ def xa_air_rt_w1s_gc_arena_routines():
                         sym("rb"),
                         sym("i64"),
                         [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_nur_rsv_base"]], 0]
-                    ]
+                    ],
+                    [sym("lib_end"), sym("i64"), [sym("tc-load"), sym("ffi-nursery-reserve-end")]]
                 ],
                 [
                     sym("if"),
                     [
                         sym("or"),
-                        [sym("=="), sym("rb"), 0],
-                        [sym("!="), sym("ns"), sym("rb")],
+                        [sym("=="), sym("ns"), 0],
+                        [
+                            sym("and"),
+                            [sym("!="), sym("ns"), sym("rb")],
+                            [sym("!="), sym("lib_end"), [sym("+"), sym("ns"), 16777216]]
+                        ],
                         [sym("=="), [sym("tc-load"), sym("sandbox")], 2]
                     ],
                     [sym("ret"), sym("ne")]
@@ -1945,6 +1975,20 @@ def xa_air_rt_w1s_gc_arena_routines():
             sym("->"),
             None,
             [sym("attrs"), sym("noguard")],
+            [
+                sym("if"),
+                [
+                    sym("and"),
+                    [sym("!="), sym("ns"), 0],
+                    [sym("=="), [sym("tc-load"), sym("ffi-nursery-reserve-end")], [sym("+"), sym("ns"), 16777216]]
+                ],
+                [
+                    sym("progn"),
+                    [sym("tc-store"), sym("ffi-nursery-reserve-end"), 0],
+                    [sym("sys-void"), sym("munmap"), sym("ns"), 16777216],
+                    [sym("ret")]
+                ]
+            ],
             [
                 sym("let*"),
                 [
