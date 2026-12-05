@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 312 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 314 fns, 0 structs | 0 effectful]
 # effects: pmap=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -559,10 +559,90 @@ def xa_fncap_bind_lam_params(rawps, bnd):
         else:
             return xa_fncap_bind_lam_params(tail(rawps), bnd)
 
+# True when `ps` is a proper list of plain 2-element `(param type)` pairs with no `&rest`, refinements, or
+# `error` parameter shadowing the builtin `error`.
+def xa_fncap_stub_params_ok_p(ps):
+    if (ps is None):
+        return True
+    elif (pairp(ps) is None):
+        return None
+    else:
+        p = head(ps)
+        if (pairp(p) and
+            al_truthy(xa_proper_list_p(p)) and
+            al_equal(xa_list_len(p), 2) and
+            symbolp(head(p)) and
+            (not al_equal(string_downcase(str(head(p))), "error")) and
+            (not al_equal(string_downcase(str(head(p))), "&rest"))):
+            return xa_fncap_stub_params_ok_p(tail(ps))
+        else:
+            return None
+
+# True when `val` is a literal 5-element `(lambda ((p0 T0) ...) -> R (error "<msg>"))` stub with no header
+# contracts/refinements and unshadowed builtin `error` (not in `bnd`, `funs`, or its own parameters), so its
+# declared effect annotation stays sound even under `--no-typecheck`.
+def xa_fncap_pure_err_lam_p(val, bnd, funs):
+    return (
+        (
+            (
+                (
+                    (
+                        (
+                            (
+                                (
+                                    (
+                                        (
+                                            (
+                                                lambda body:
+                                                    (
+                                                        (
+                                                            (
+                                                                al_equal(xa_list_len(body), 2) and
+                                                                (symbolp(head(body)) and (al_equal(str(head(body)), "error") and stringp(nth(1, body))))
+                                                            )
+                                                            if al_truthy(xa_proper_list_p(body))
+                                                            else None
+                                                        )
+                                                        if pairp(body)
+                                                        else None
+                                                    )
+                                            )(nth(4, val))
+                                            if (xa_sb_has_p("error", funs) is None)
+                                            else None
+                                        )
+                                        if (xa_sb_has_p("error", bnd) is None)
+                                        else None
+                                    )
+                                    if al_equal(str(nth(2, val)), "->")
+                                    else None
+                                )
+                                if symbolp(nth(2, val))
+                                else None
+                            )
+                            if al_truthy(xa_fncap_stub_params_ok_p(nth(1, val)))
+                            else None
+                        )
+                        if al_equal(string_downcase(str(head(val))), "lambda")
+                        else None
+                    )
+                    if symbolp(head(val))
+                    else None
+                )
+                if al_equal(xa_list_len(val), 5)
+                else None
+            )
+            if al_truthy(xa_proper_list_p(val))
+            else None
+        )
+        if pairp(val)
+        else None
+    )
+
 # Extracts an explicit `(fn ... eff)` effect annotation from a typed `let` binding's 3-arg `(__xa_uniq _ rhs (quote T))`
-# RHS, trusting it only for a literal lambda whose body the checker itself walks, never for an opaque value.
-def xa_fncap_let_bnd_peff(b, notc):
-    if (al_truthy(notc) or (pairp(b) is None) or (pairp(tail(b)) is None)):
+# RHS, trusting it only for a literal lambda whose body the checker itself walks (or an unshadowed pure
+# `(error "<msg>")` stub when `--no-typecheck` is set), never for an opaque value.
+def xa_fncap_let_bnd_peff(b, notc, bnd, funs):
+    if ((pairp(b) is None) or (pairp(tail(b)) is None)):
         return None
     else:
         rhs = nth(1, b)
@@ -577,7 +657,11 @@ def xa_fncap_let_bnd_peff(b, notc):
             pairp(tail(nth(3, rhs)))):
             pe = xa_fncap_rawt_fn_eff(nth(1, nth(3, rhs)))
             val = nth(2, rhs)
-            if (pairp(val) and symbolp(head(val)) and al_equal(string_downcase(str(head(val))), "lambda")):
+            if (pairp(val) and
+                symbolp(head(val)) and
+                al_equal(string_downcase(str(head(val))), "lambda") and
+                ((notc is None) or
+                    ((not al_eq(funs, sym("no-funs"))) and al_truthy(xa_fncap_pure_err_lam_p(val, bnd, funs))))):
                 return pe
             else:
                 return None
@@ -592,7 +676,7 @@ def xa_fncap_bind_let_bnds(bnds, bnd, notc):
         b = head(bnds)
         if (pairp(b) and pairp(tail(b))):
             nm = str(xa_mac_bnd_var(b))
-            pe = xa_fncap_let_bnd_peff(b, notc)
+            pe = xa_fncap_let_bnd_peff(b, notc, bnd, sym("no-funs"))
             return xa_fncap_bind_let_bnds(tail(bnds), xa_fncap_put_bnd(nm, (True if (pe is None) else pe), bnd), notc)
         else:
             return xa_fncap_bind_let_bnds(tail(bnds), bnd, notc)
@@ -608,7 +692,7 @@ def xa_fncap_push_letstar_eff(bnds, bnd, stk, notc):
         else:
             s1 = cons(cons(nth(1, b), bnd), stk)
             nm = str(xa_mac_bnd_var(b))
-            pe = xa_fncap_let_bnd_peff(b, notc)
+            pe = xa_fncap_let_bnd_peff(b, notc, bnd, sym("no-funs"))
             return xa_fncap_push_letstar_eff(tail(bnds), xa_fncap_put_bnd(nm, (True if (pe is None) else pe), bnd), s1, notc)
 
 # Effect carried by a parameter whose EFFECT-POLYMORPHIC callbacks sit INSIDE a container
@@ -939,8 +1023,8 @@ def xa_fncap_eff_tracked_ctx_p(rhs, bnd, effctx):
 # Binding value a `let`/`let*` name takes in the capability scanner: a trusted explicit `(fn ... eff)`
 # annotation when there is one, `'tracked-val` when the initializer is an effect-tracked projection (so
 # calling the name later stays an accounted dynamic call), else an opaque `t`.
-def xa_fncap_let_bnd_val(b, rhs, bnd, effctx):
-    pe = xa_fncap_let_bnd_peff(b, xa_nth_safe(3, effctx))
+def xa_fncap_let_bnd_val(b, rhs, bnd, funs, effctx):
+    pe = xa_fncap_let_bnd_peff(b, xa_nth_safe(3, effctx), bnd, funs)
     if (not (pe is None)):
         return pe
     elif al_truthy(xa_fncap_eff_tracked_ctx_p(rhs, bnd, effctx)):
@@ -1783,13 +1867,13 @@ def xa_fncap_var_direct_loop(stk, nm):
 # Processes parallel `let` bindings for `xa-fncap-scan-loop`: inlines non-escaping local lambda bodies directly into
 # the enclosing scan state (binding `'local-lam` in `nbnd`) so direct calls require no `!dyn`. An initializer is
 # scanned outside return position, and a name bound to an effect-tracked projection keeps that status.
-def xa_fncap_scan_let_bnds(bnds, allb, body, obnd, nbnd, st, stk, effctx):
+def xa_fncap_scan_let_bnds(bnds, allb, body, obnd, nbnd, funs, st, stk, effctx):
     if (pairp(bnds) is None):
         return [nbnd, st, stk]
     else:
         b = head(bnds)
         if ((pairp(b) is None) or (pairp(tail(b)) is None)):
-            return xa_fncap_scan_let_bnds(tail(bnds), allb, body, obnd, nbnd, st, stk, effctx)
+            return xa_fncap_scan_let_bnds(tail(bnds), allb, body, obnd, nbnd, funs, st, stk, effctx)
         else:
             v0 = head(b)
             rhs = nth(1, b)
@@ -1812,19 +1896,19 @@ def xa_fncap_scan_let_bnds(bnds, allb, body, obnd, nbnd, st, stk, effctx):
                 st1 = (xa_fncap_st_uniq(st) if al_truthy(xa_uq_ps_has_uniq_p(nth(0, lh))) else st)
                 st2 = xa_fncap_st_uniq_bit(st1, (10 if (al_truthy(xa_pure_typed_binder_p(nth(0, lh))) or al_truthy(nth(2, lh))) else 8))
                 stk1 = xa_push_exprs_with(lbnd, stk, nth(4, lh))
-                return xa_fncap_scan_let_bnds(tail(bnds), allb, body, obnd, xa_avl_put(nm, sym("local-lam"), nbnd), st2, stk1, effctx)
+                return xa_fncap_scan_let_bnds(tail(bnds), allb, body, obnd, xa_avl_put(nm, sym("local-lam"), nbnd), funs, st2, stk1, effctx)
             else:
-                return xa_fncap_scan_let_bnds(tail(bnds), allb, body, obnd, xa_fncap_put_bnd(nm, xa_fncap_let_bnd_val(b, rhs, obnd, effctx), nbnd), st, cons(cons(rhs, xa_fncap_noret(obnd, effctx)), stk), effctx)
+                return xa_fncap_scan_let_bnds(tail(bnds), allb, body, obnd, xa_fncap_put_bnd(nm, xa_fncap_let_bnd_val(b, rhs, obnd, funs, effctx), nbnd), funs, st, cons(cons(rhs, xa_fncap_noret(obnd, effctx)), stk), effctx)
 
 # Processes sequential `let*` bindings for `xa-fncap-scan-loop`, inlining non-escaping local lambda bodies directly
 # into the enclosing scan state (binding `'local-lam`) when remaining bindings and body only direct-call it.
-def xa_fncap_scan_letstar_bnds(bnds, body, cbnd, st, stk, effctx):
+def xa_fncap_scan_letstar_bnds(bnds, body, cbnd, funs, st, stk, effctx):
     if (pairp(bnds) is None):
         return [cbnd, st, stk]
     else:
         b = head(bnds)
         if ((pairp(b) is None) or (pairp(tail(b)) is None)):
-            return xa_fncap_scan_letstar_bnds(tail(bnds), body, cbnd, st, stk, effctx)
+            return xa_fncap_scan_letstar_bnds(tail(bnds), body, cbnd, funs, st, stk, effctx)
         else:
             v0 = head(b)
             rhs = nth(1, b)
@@ -1850,9 +1934,9 @@ def xa_fncap_scan_letstar_bnds(bnds, body, cbnd, st, stk, effctx):
                 st1 = (xa_fncap_st_uniq(st) if al_truthy(xa_uq_ps_has_uniq_p(nth(0, lh))) else st)
                 st2 = xa_fncap_st_uniq_bit(st1, (10 if (al_truthy(xa_pure_typed_binder_p(nth(0, lh))) or al_truthy(nth(2, lh))) else 8))
                 stk1 = xa_push_exprs_with(lbnd, stk, nth(4, lh))
-                return xa_fncap_scan_letstar_bnds(tail_2, body, xa_avl_put(nm, sym("local-lam"), cbnd), st2, stk1, effctx)
+                return xa_fncap_scan_letstar_bnds(tail_2, body, xa_avl_put(nm, sym("local-lam"), cbnd), funs, st2, stk1, effctx)
             else:
-                return xa_fncap_scan_letstar_bnds(tail_2, body, xa_fncap_put_bnd(nm, xa_fncap_let_bnd_val(b, rhs, cbnd, effctx), cbnd), st, cons(cons(rhs, xa_fncap_noret(cbnd, effctx)), stk), effctx)
+                return xa_fncap_scan_letstar_bnds(tail_2, body, xa_fncap_put_bnd(nm, xa_fncap_let_bnd_val(b, rhs, cbnd, funs, effctx), cbnd), funs, st, cons(cons(rhs, xa_fncap_noret(cbnd, effctx)), stk), effctx)
 
 # Component types of a declared `(values T0 T1 ...)` return type, or `nil` for any other return type.
 def xa_fncap_values_comps(rawret):
@@ -1948,14 +2032,14 @@ def xa_fncap_scan_loop(stk, funs, st, effctx):
                     else:
                         bnds = head(args)
                         body = tail(args)
-                        lr = xa_fncap_scan_let_bnds(bnds, bnds, body, bnd, bnd, st, rem, effctx)
+                        lr = xa_fncap_scan_let_bnds(bnds, bnds, body, bnd, bnd, funs, st, rem, effctx)
                         return xa_fncap_scan_loop(xa_push_exprs_with(nth(0, lr), nth(2, lr), body), funs, nth(1, lr), effctx)
                 elif al_equal(__xar_case_k, sym("let*")):
                     if ((pairp(args) is None) or (pairp(tail(args)) is None)):
                         return xa_fncap_scan_loop(rem, funs, st, effctx)
                     else:
                         body = tail(args)
-                        lr = xa_fncap_scan_letstar_bnds(head(args), body, bnd, st, rem, effctx)
+                        lr = xa_fncap_scan_letstar_bnds(head(args), body, bnd, funs, st, rem, effctx)
                         return xa_fncap_scan_loop(xa_push_exprs_with(nth(0, lr), nth(2, lr), body), funs, nth(1, lr), effctx)
                 elif al_equal(__xar_case_k, sym("mv-let")) or al_equal(__xar_case_k, sym("bind")):
                     if ((pairp(args) is None) or (pairp(tail(args)) is None) or (pairp(tail(tail(args))) is None)):
