@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 95 fns, 21 structs | 71 effectful]
+% [Alien pure view (erlang) | 97 fns, 21 structs | 73 effectful]
 % effects: spawn=9
 -module(acr_ws).
 -export([acr_ws_sha1/1, acr_ws_base64_encode/1, acr_ws_accept_key/1, acr_ws_rand_bytes/1, acr_ws_default_opts/0, acr_ws_upgrade/2, acr_ws_connect_opts/4, acr_ws_connect/3, acr_ws_send_text/2, acr_ws_send_binary/2, acr_ws_send_fragment/4, acr_ws_ping/2, acr_ws_recv_timeout/2, acr_ws_recv/1, acr_ws_close/3, acr_ws_serve_opts/3, acr_ws_serve/2, acr_ws_port/1, acr_ws_stop/1, acr_wss_connect_pinned/5, acr_wss_connect_ca/6, acr_wss_serve_opts/5, acr_wss_serve/4]).
@@ -178,46 +178,68 @@ acr_ws_accept_key(ClientKey) ->
 acr_ws_rand_bytes(N) ->
     acr_ws_wire:acr_ws_rand_bytes(N).
 
-%% Read HTTP headers until "\r\n\r\n" (bounded by max-bytes), returning WsHdrReadRes.
+%% Read HTTP headers until "\r\n\r\n" (bounded by max-bytes and one deadline of timeout-ms across all reads,
+%% like the WSS handshake, so a 1-byte trickle cannot hold the handshake open), returning WsHdrReadRes.
 % local
 % !caps: !io
 % -spec read_http_hdr_block(integer(), string(), integer(), integer(), integer()) -> wshdrreadres().
 read_http_hdr_block(Fd, Buf, MaxBytes, TimeoutMs, ScanFrom) ->
+    read_http_hdr_loop(Fd, Buf, MaxBytes, wss_deadline(TimeoutMs), ScanFrom).
+
+%% Timeout for the next header read: -1 (wait forever) for the infinite deadline -1, 0 once it expired.
+% local
+% !caps: !io
+% -spec ws_hdr_ms_left(integer()) -> integer().
+ws_hdr_ms_left(DeadlineNs) ->
+    case (DeadlineNs < 0) of
+        true -> -1;
+        false -> wss_ms_left(DeadlineNs)
+    end.
+
+%% Header-read loop behind read-http-hdr-block; every read waits at most until deadline-ns.
+% local
+% !caps: !io
+% -spec read_http_hdr_loop(integer(), string(), integer(), integer(), integer()) -> wshdrreadres().
+read_http_hdr_loop(Fd, Buf, MaxBytes, DeadlineNs, ScanFrom) ->
     Blen = al_len(Buf),
+    Ms = ws_hdr_ms_left(DeadlineNs),
     case (Blen =:= 0) of
-        true ->
-            Want = case (MaxBytes < 4096) of
-                true -> al_wrap((MaxBytes + 4));
-                false -> 4096
-            end,
-            Chunk = acr_net:acr_tcp_read_opt(Fd, Want, TimeoutMs),
-            case (Chunk =:= nil orelse Chunk =:= []) of
-                true -> {wshdrerr, timeout, "header read timeout"};
-                false -> case (al_len(Chunk) =:= 0) of
-                    true -> {wshdrerr, eof, "unexpected eof"};
-                    false -> read_http_hdr_block(Fd, Chunk, MaxBytes, TimeoutMs, 0)
-                end
-            end;
-        false ->
-            Idx = string_find(Buf, "\r\n\r\n", ScanFrom),
-            case (Idx >= 0) of
-                true -> case (Idx > MaxBytes) of
-                    true -> {wshdrerr, 'too-large', "header too large"};
-                    false ->
-                        After = al_wrap((Idx + 4)),
-                        {wshdrok, al_sub(Buf, 0, Idx), case (After =:= Blen) of
+        true -> Want = case (MaxBytes < 4096) of
+            true -> al_wrap((MaxBytes + 4));
+            false -> 4096
+        end,
+        Chunk = case (Ms =:= 0) of
+            true -> nil;
+            false -> acr_net:acr_tcp_read_opt(Fd, Want, Ms)
+        end,
+        case (Chunk =:= nil orelse Chunk =:= []) of
+            true -> {wshdrerr, timeout, "header read timeout"};
+            false -> case (al_len(Chunk) =:= 0) of
+                true -> {wshdrerr, eof, "unexpected eof"};
+                false -> read_http_hdr_loop(Fd, Chunk, MaxBytes, DeadlineNs, 0)
+            end
+        end;
+        false -> Idx = string_find(Buf, "\r\n\r\n", ScanFrom),
+        case (Idx >= 0) of
+            true -> case (Idx > MaxBytes) of
+                true -> {wshdrerr, 'too-large', "header too large"};
+                false ->
+                    After = al_wrap((Idx + 4)),
+                    {wshdrok, al_sub(Buf, 0, Idx), case (After =:= Blen) of
     true -> "";
     false -> al_sub(Buf, After, Blen)
 end}
-                end;
-                false -> case (Blen >= al_wrap((MaxBytes + 4))) of
-                    true -> {wshdrerr, 'too-large', "header too large"};
+            end;
+            false -> case (Blen >= al_wrap((MaxBytes + 4))) of
+                true -> {wshdrerr, 'too-large', "header too large"};
+                false -> case (Ms =:= 0) of
+                    true -> {wshdrerr, timeout, "header read timeout"};
                     false -> Rem = al_wrap((al_wrap((MaxBytes + 4)) - Blen)),
                     Want_1 = case (Rem < 4096) of
                         true -> Rem;
                         false -> 4096
                     end,
-                    Chunk_1 = acr_net:acr_tcp_read_opt(Fd, Want_1, TimeoutMs),
+                    Chunk_1 = acr_net:acr_tcp_read_opt(Fd, Want_1, Ms),
                     case (Chunk_1 =:= nil orelse Chunk_1 =:= []) of
                         true -> {wshdrerr, timeout, "header read timeout"};
                         false -> case (al_len(Chunk_1) =:= 0) of
@@ -227,11 +249,12 @@ end}
                                 true -> al_wrap((Blen - 3));
                                 false -> 0
                             end,
-                            read_http_hdr_block(Fd, NextBuf, MaxBytes, TimeoutMs, NextScan)
+                            read_http_hdr_loop(Fd, NextBuf, MaxBytes, DeadlineNs, NextScan)
                         end
                     end
                 end
             end
+        end
     end.
 
 %% Read remaining bytes into reversed chunk list until at least want bytes have been gathered.
@@ -576,10 +599,11 @@ ws_writer_loop(Fd, IsClient, WriteTmo, CloseSent, FdClosed, Owner) ->
     end.
 
 %% Read one complete WebSocket message (handling fragmentation, auto-Pong on Ping, and Close reply).
+%% frag-count counts the frames of an open fragmented message, capped like WSS by wss-max-fragments.
 % local
 % !caps: (!io !actors)
-% -spec ws_read_message_loop(integer(), string(), boolean(), integer(), integer(), pid(), integer(), integer(), list(string())) -> wsreadstep().
-ws_read_message_loop(Fd, Buf, IsClient, MaxFrameBytes, TimeoutMs, Writer, FragOp, FragLen, FragParts) ->
+% -spec ws_read_message_loop(integer(), string(), boolean(), integer(), integer(), pid(), integer(), integer(), list(string()), integer()) -> wsreadstep().
+ws_read_message_loop(Fd, Buf, IsClient, MaxFrameBytes, TimeoutMs, Writer, FragOp, FragLen, FragParts, FragCount) ->
     case read_one_frame(Fd, Buf, IsClient, MaxFrameBytes, TimeoutMs) of
         {wsframetimeout} -> case (FragOp =:= 0) of
             true -> make_wsreadstep(nil, Buf, nil);
@@ -599,7 +623,8 @@ ws_read_message_loop(Fd, Buf, IsClient, MaxFrameBytes, TimeoutMs, Writer, FragOp
                 Writer,
                 FragOp,
                 FragLen,
-                FragParts
+                FragParts,
+                FragCount
             );
             false -> case (Opcode =:= 10) of
                 true -> case (FragOp > 0) of
@@ -613,7 +638,8 @@ ws_read_message_loop(Fd, Buf, IsClient, MaxFrameBytes, TimeoutMs, Writer, FragOp
                             Writer,
                             FragOp,
                             FragLen,
-                            FragParts
+                            FragParts,
+                            FragCount
                         );
                     false -> make_wsreadstep(make_wsmessage(pong, Payload, 0), Buf1_1, nil)
                 end;
@@ -653,36 +679,41 @@ ws_read_message_loop(Fd, Buf, IsClient, MaxFrameBytes, TimeoutMs, Writer, FragOp
                                     Buf1_1,
                                     true
                                 );
-                                false -> Parts1 = case (al_len(Payload) =:= 0) of
-                                    true -> FragParts;
-                                    false -> al_cons(Payload, FragParts)
-                                end,
-                                case al_truthy(Fin) of
-                                    true ->
-                                        Full = bytes_concat(lists:reverse(Parts1)),
-                                        case ((FragOp =:= 1) andalso (not al_truthy(acr_ws_wire:ws_valid_utf8_p(Full)))) of
-                                            true ->
-                                                writer_send_close(Writer, 1007, "invalid UTF-8 in text message", nil),
-                                                make_wsreadstep(make_wsmessage(error, "invalid UTF-8 in text message", 1007), Buf1_1, true);
-                                            false ->
-                                                Kind = case (FragOp =:= 1) of
-                                                    true -> text;
-                                                    false -> binary
-                                                end,
-                                                make_wsreadstep(make_wsmessage(Kind, Full, 0), Buf1_1, nil)
-                                        end;
-                                    false ->
-                                        ws_read_message_loop(
-                                            Fd,
-                                            Buf1_1,
-                                            IsClient,
-                                            MaxFrameBytes,
-                                            TimeoutMs,
-                                            Writer,
-                                            FragOp,
-                                            al_wrap((FragLen + al_len(Payload))),
-                                            Parts1
-                                        )
+                                false -> case (FragCount >= wss_max_fragments()) of
+                                    true -> writer_send_close(Writer, 1009, "fragmented message has too many frames", nil),
+                                    make_wsreadstep(make_wsmessage(error, "fragmented message has too many frames", 1009), Buf1_1, true);
+                                    false -> Parts1 = case (al_len(Payload) =:= 0) of
+                                        true -> FragParts;
+                                        false -> al_cons(Payload, FragParts)
+                                    end,
+                                    case al_truthy(Fin) of
+                                        true ->
+                                            Full = bytes_concat(lists:reverse(Parts1)),
+                                            case ((FragOp =:= 1) andalso (not al_truthy(acr_ws_wire:ws_valid_utf8_p(Full)))) of
+                                                true ->
+                                                    writer_send_close(Writer, 1007, "invalid UTF-8 in text message", nil),
+                                                    make_wsreadstep(make_wsmessage(error, "invalid UTF-8 in text message", 1007), Buf1_1, true);
+                                                false ->
+                                                    Kind = case (FragOp =:= 1) of
+                                                        true -> text;
+                                                        false -> binary
+                                                    end,
+                                                    make_wsreadstep(make_wsmessage(Kind, Full, 0), Buf1_1, nil)
+                                            end;
+                                        false ->
+                                            ws_read_message_loop(
+                                                Fd,
+                                                Buf1_1,
+                                                IsClient,
+                                                MaxFrameBytes,
+                                                TimeoutMs,
+                                                Writer,
+                                                FragOp,
+                                                al_wrap((FragLen + al_len(Payload))),
+                                                Parts1,
+                                                al_wrap((FragCount + 1))
+                                            )
+                                    end
                                 end
                             end
                         end;
@@ -717,7 +748,8 @@ ws_read_message_loop(Fd, Buf, IsClient, MaxFrameBytes, TimeoutMs, Writer, FragOp
                                     case (al_len(Payload) =:= 0) of
                                         true -> nil;
                                         false -> [Payload]
-                                    end
+                                    end,
+                                    1
                                 )
                             end
                         end
@@ -738,7 +770,7 @@ ws_drain_close_loop(Fd, Buf, IsClient, MaxFrameBytes, Writer, DeadlineNs) ->
     case (RemMs =< 0) of
         true -> nil;
         false ->
-            Step = ws_read_message_loop(Fd, Buf, IsClient, MaxFrameBytes, RemMs, Writer, 0, 0, nil),
+            Step = ws_read_message_loop(Fd, Buf, IsClient, MaxFrameBytes, RemMs, Writer, 0, 0, nil, 0),
             Msg = wsreadstep_msg(Step),
             case ((Msg =:= nil orelse Msg =:= []) orelse al_truthy(wsreadstep_terminal(Step))) of
                 true -> Msg;
@@ -763,7 +795,7 @@ ws_reader_loop(Fd, Buf, IsClient, MaxFrameBytes, Writer, Closed, Owner) ->
                 (ReplyTo ! {wsreadans, Rself, nil}),
                 ws_reader_loop(Fd, "", IsClient, MaxFrameBytes, Writer, true, Owner);
             false ->
-                Step = ws_read_message_loop(Fd, Buf, IsClient, MaxFrameBytes, TimeoutMs, Writer, 0, 0, nil),
+                Step = ws_read_message_loop(Fd, Buf, IsClient, MaxFrameBytes, TimeoutMs, Writer, 0, 0, nil, 0),
                 Msg = wsreadstep_msg(Step),
                 Buf1 = wsreadstep_next_buf(Step),
                 IsTerm = wsreadstep_terminal(Step),
@@ -1715,7 +1747,7 @@ wss_parse_frame(Buf, Off, IsClient, MaxFrameBytes) ->
             end
     end.
 
-%% Maximum frames (including empty continuations) in one fragmented message.
+%% Maximum frames (including empty continuations) in one fragmented message, for ws:// and wss://.
 % local
 % -spec wss_max_fragments() -> integer().
 wss_max_fragments() ->

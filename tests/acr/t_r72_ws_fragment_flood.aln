@@ -1,0 +1,158 @@
+;;; tests/acr/t_r72_ws_fragment_flood.aln -- plain WebSocket fragment-count cap (RFC 6455 5.4)
+;;; Bug: the WSS reader caps one fragmented message at 65536 frames, but the plain ws:// reader
+;;; (ws-read-message-loop, used by acr-ws-serve and acr-ws-connect) had no frame cap at all. Each
+;;; non-empty continuation was kept as its own list cell plus string until FIN, so a peer streaming
+;;; 1-byte continuations held about 45 bytes of heap per payload byte (1,000,002 frames grew RSS by
+;;; 45 MB; the 4 MiB max-frame-bytes budget allows about 180 MB per connection), and a stream of
+;;; empty continuations kept the reader busy forever without ever finishing a message.
+;;; The plain reader now enforces the same 65536-frame cap as WSS and fails with Close 1009.
+;;;   (a) 65536 frames (data + 65534 continuations + final) are still delivered intact to a server.
+;;;   (b) 65537 one-byte frames make the server answer Close 1009 instead of assembling the message.
+;;;   (c) 70002 frames that are mostly empty continuations are rejected the same way.
+;;;   (d) a client reading from a raw server that streams 65537 frames also fails with code 1009.
+
+(import acr_net :as net)
+(import acr_ws :as ws)
+
+;; Abort with a focused diagnostic if ok is false.
+(def- assert-ok ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "t_r72_ws_fragment_flood FAIL: " label))))
+
+;; Unwrap an optional value or abort with label.
+(def- (need v) ((label str) (value (? v))) -> v
+  (if (null value) (error (cat "t_r72_ws_fragment_flood FAIL (nil): " label)) value))
+
+;; Server handler outcome reported to the driver: message kind, payload length and close code.
+(data FragNotice
+  (FragGot (kind sym) (size i64) (code i64)))
+
+;; Report the first message (or nil as 'none) the server reader assembled for this connection.
+(def- frag-handler ((conn ws/WsConn) (parent (pid FragNotice))) -> bool (!io !actors)
+  (let ((m (ws/acr-ws-recv-timeout conn 30000)))
+    (if (null m)
+      (send parent (FragGot 'none 0 0))
+      (send parent (FragGot (ws/wsmessage-kind m) (len (ws/wsmessage-data m)) (ws/wsmessage-code m))))
+    t))
+
+;; One client frame with header byte b0 and the all-zero mask key, so the payload goes out unchanged.
+(def- masked-frame ((b0 i64) (payload str)) -> str
+  (cat (bytes-byte b0) (bytes-byte (fxor 128 (len payload))) (bytes-byte 0) (bytes-byte 0)
+       (bytes-byte 0) (bytes-byte 0) payload))
+
+;; One unmasked server frame with header byte b0 (payload under 126 bytes).
+(def- plain-frame ((b0 i64) (payload str)) -> str
+  (cat (bytes-byte b0) (bytes-byte (len payload)) payload))
+
+;; A whole fragmented text message: an opening data frame, n continuations and a FIN continuation.
+(def- frag-wire ((frame (fn (i64 str) str)) (n i64) (fill str)) -> str
+  (cat (funcall frame 1 "a") (repeat-str (funcall frame 0 fill) n nil) (funcall frame 128 "z")))
+
+;; Concatenate n copies of piece.
+(def- repeat-str ((piece str) (n i64) (acc (list str))) -> str
+  (if (fx<= n 0) (bytes-concat acc) (repeat-str piece (fx- n 1) (cons piece acc))))
+
+;; Read at least n bytes from fd onto buf; returns what arrived before EOF, an error or a timeout.
+(def- read-at-least ((fd i64) (buf str) (n i64)) -> str !io
+  (if (fx>= (len buf) n)
+    buf
+    (let ((chunk (net/acr-tcp-read-opt fd 65536 10000)))
+      (if (or (null chunk) (fx= (len chunk) 0))
+        buf
+        (read-at-least fd (cat buf chunk) n)))))
+
+;; Raw HTTP upgrade from a TCP client, returning (cons fd leftover-bytes).
+(def- raw-upgrade ((port i64)) -> (pair i64 str) !io
+  (let* ((fd (need "connect" (net/acr-tcp-connect-opt "127.0.0.1" port 5000)))
+         (req (cat "GET /frag HTTP/1.1\r\nHost: 127.0.0.1:" (str port) "\r\n"
+                   "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                   "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"))
+         (_w (assert-ok "upgrade write" (equal (net/acr-tcp-write-opt fd req 5000) (len req))))
+         (buf (read-at-least fd "" 12))
+         (head (read-head fd buf)))
+    (assert-ok "upgrade 101" (and (fx>= (len head) 12) (equal (sub head 0 12) "HTTP/1.1 101")))
+    (cons fd (sub head (fx+ (string-find head "\r\n\r\n" 0) 4) (len head)))))
+
+;; Keep reading until the response head terminator has arrived.
+(def- read-head ((fd i64) (buf str)) -> str !io
+  (if (fx>= (string-find buf "\r\n\r\n" 0) 0)
+    buf
+    (let ((chunk (net/acr-tcp-read-opt fd 4096 10000)))
+      (if (or (null chunk) (fx= (len chunk) 0)) buf (read-head fd (cat buf chunk))))))
+
+;; Close code of the first server frame in buf when it is a Close, else -1.
+(def- close-code ((buf str)) -> i64
+  (if (and (fx>= (len buf) 4) (fx= (fxand (byte buf 0) 15) 8) (fx>= (fxand (byte buf 1) 127) 2))
+    (fxor (fxshl (byte buf 2) 8) (byte buf 3))
+    -1))
+
+;; Send one fragmented message to the server and return (server-notice . close-code-seen-by-client).
+(def- server-case ((port i64) (n i64) (fill str)) -> (pair FragNotice i64) (!io !actors)
+  (let* ((hs (raw-upgrade port))
+         (fd (car hs))
+         (wire (frag-wire masked-frame n fill)))
+    ;; The server may close mid-stream, so a short write here is expected after the fix.
+    (net/acr-tcp-write-opt fd wire 10000)
+    (let* ((notice (recv-match
+                     ((FragGot k sz c) (FragGot k sz c))
+                     ((:after 30000) (FragGot 'timeout 0 0))))
+           (code (close-code (read-at-least fd (cdr hs) 4))))
+      (net/acr-tcp-close fd)
+      (cons notice code))))
+
+;; Assert the server saw a 1009 error, not an assembled text message, and closed with 1009.
+(def- expect-rejected ((label str) (r (pair FragNotice i64))) -> bool
+  (match (car r)
+    ((FragGot k sz c)
+     (assert-ok (cat label ": server reader reports error 1009, got " (format-sexp k) " size "
+                     (str sz) " code " (str c))
+       (and (eq k 'error) (fx= c 1009)))
+     (assert-ok (cat label ": client receives Close 1009, got " (str (cdr r))) (fx= (cdr r) 1009)))))
+
+;; Raw server for (d): finish the upgrade for one client, then stream a 65537-frame message unmasked.
+(def- raw-server ((lfd i64) (parent (pid sym))) -> bool (!io !actors)
+  (let* ((fd (need "raw accept" (net/acr-tcp-accept-opt lfd 10000)))
+         (req (read-head fd ""))
+         (ki (string-find req "Sec-WebSocket-Key: " 0))
+         (key (sub req (fx+ ki 19) (string-find req "\r\n" ki)))
+         (resp (cat "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                    "Sec-WebSocket-Accept: " (ws/acr-ws-accept-key key) "\r\n\r\n")))
+    (net/acr-tcp-write-opt fd (cat resp (frag-wire plain-frame 65535 "b")) 10000)
+    (recv-timeout 3000)
+    (net/acr-tcp-close fd)
+    (send parent 'raw-done)
+    t))
+
+;; (d) A client connected to a hostile server must fail the message with 1009 too.
+(def- client-case () -> bool (!io !fs-ro !actors)
+  (let* ((lp (need "raw listen" (net/acr-tcp-listen-opt 0)))
+         (_srv (spawn raw-server (list (car lp) (self))))
+         (conn (need "client connect" (ws/acr-ws-connect "127.0.0.1" (cdr lp) "/frag")))
+         (m (ws/acr-ws-recv-timeout conn 30000)))
+    (assert-ok (cat "client reader rejects 65537 frames, got "
+                    (if (null m) "nil" (cat (format-sexp (ws/wsmessage-kind m)) " size "
+                                            (str (len (ws/wsmessage-data m))) " code "
+                                            (str (ws/wsmessage-code m)))))
+      (and (not (null m)) (eq (ws/wsmessage-kind m) 'error) (fx= (ws/wsmessage-code m) 1009)))
+    (ws/acr-ws-close conn 1000 "")
+    (recv-match ('raw-done t) ((:after 10000) nil))
+    (net/acr-tcp-close (car lp))))
+
+;; Run the server boundary, rejection and empty-continuation cases, then the client case.
+(def xa-cli-main () -> i64 (!io !fs-ro !actors !dyn)
+  (let* (((me (pid FragNotice)) (self))
+         (srv (need "ws server"
+                (ws/acr-ws-serve-opts 0 (lambda ((conn ws/WsConn)) (frag-handler conn me))
+                  (ws/make-wsopts 4194304 30000 15000 100))))
+         (port (ws/acr-ws-port srv))
+         (ok (server-case port 65534 "b")))
+    (match (car ok)
+      ((FragGot k sz c)
+       (assert-ok (cat "65536 frames deliver the message, got " (format-sexp k) " size " (str sz)
+                       " code " (str c))
+         (and (eq k 'text) (fx= sz 65536)))))
+    (expect-rejected "65537 one-byte frames" (server-case port 65535 "b"))
+    (expect-rejected "70002 mostly empty frames" (server-case port 70000 ""))
+    (client-case)
+    (ws/acr-ws-stop srv)
+    (print "PASS t_r72_ws_fragment_flood: 65536 frames delivered, 65537 rejected with 1009 (server, empty, client)")
+    0))
