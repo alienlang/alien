@@ -6122,7 +6122,7 @@ static Val builtin_xa_jit_sandbox(VM *vm, const Val *a, uint32_t argc) {
     if (vm->in_xa_try) vm_errorf(vm, "Nested sandbox calls are not allowed");
     if (!is_obj_kind(a[1], OBJ_STR)) vm_errorf(vm, "xa-jit-sandbox expects string function name");
     /* Caps are a string spec or a vector. The compiler's defmacro expander passes `(xa-macro-scratch-caps)`, the
-       1-slot vector #(xa-macro-scratch) (src/xa_comp_analysis.aln), and the native runtime (rt_sb_parse_caps) and
+       1-slot vector #(xa-macro-scratch) (src/xa_comp_traits.aln), and the native runtime (rt_sb_parse_caps) and
        xa-parse-caps-spec read any vector as "none". Stage-0 maps a vector to the pure "none" sandbox the same way:
        it only ever drops capabilities, never grants them. */
     const char *caps_data = "none";

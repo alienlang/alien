@@ -1044,7 +1044,8 @@
         "src/xa_air_rt_x64_tmpl_core.aln" "src/xa_air_rt_x64_tmpl_num.aln" "src/xa_air_rt_x64_tmpl_data.aln"
         "src/xa_air_rt_x64_tmpl_sys.aln" "src/xa_air_rt_x64_tmpl_sb.aln" "src/xa_air_rt_x64_tmpl_par.aln"
         "src/xa_air_rt_x64_tmpl_pal.aln"
-        "src/xa_air_opt.aln" "src/xa_air_ra.aln" "src/xa_be_x64.aln" "src/xa_be_a64.aln" "src/xa_be_wasm.aln" "src/xa_comp_analysis.aln"
+        "src/xa_air_opt.aln" "src/xa_air_ra.aln" "src/xa_be_x64.aln" "src/xa_be_a64.aln" "src/xa_be_wasm.aln"
+        "src/xa_comp_mac.aln" "src/xa_comp_traits.aln" "src/xa_comp_types.aln" "src/xa_comp_o2.aln" "src/xa_comp_caps.aln"
         "src/xa_comp_mod.aln"
         "src/xa_acr_driver.aln" "src/xa_acr_x64_switch.aln" "src/xa_acr_a64_switch.aln"
         "src/xa_acr_links.aln" "src/xa_acr_runtime.aln" "src/xa_acr_dirty_io.aln"
@@ -1671,7 +1672,7 @@
                        "lib/exp/deflate.aln" "lib/exp/crypto.aln" "lib/exp/webauth.aln" "lib/exp/wasm.aln" "lib/exp/archive.aln"
                        "lib/exp/sat.aln"
                        "lib/exp/sql.aln"
-                       "lib/exp/toml.aln" "lib/exp/graph.aln" "lib/exp/diff.aln" "lib/exp/datetime.aln" "lib/exp/markdown.aln" "lib/exp/semver.aln" "lib/exp/http1.aln"))
+                       "lib/exp/toml.aln" "lib/exp/graph.aln" "lib/exp/diff.aln" "lib/exp/datetime.aln" "lib/exp/markdown.aln" "lib/exp/semver.aln" "lib/exp/http1.aln" "lib/exp/csv.aln"))
          (ex-fs (xrt-list-matching-files repo-root "examples" "" ".aln" nil))
          (bench-fs (list "bench/mini_alien.aln" "bench/workload_eval.aln"
                          "bench/f64_bench_run.aln" "bench/hmac_bench_run.aln"
@@ -1708,7 +1709,7 @@
                         "tests/exp_sat_test.aln"
                         "tests/exp_sql_test.aln"
                         "tests/exp_toml_test.aln" "tests/exp_toml_dos_time.aln"
-                        "tests/exp_graph_test.aln" "tests/exp_diff_test.aln" "tests/exp_diff_scale_test.aln" "tests/exp_datetime_test.aln" "tests/exp_datetime_cron_time.aln" "tests/exp_markdown_test.aln" "tests/exp_markdown_redos_test.aln" "tests/exp_semver_test.aln" "tests/exp_http1_test.aln")))
+                        "tests/exp_graph_test.aln" "tests/exp_diff_test.aln" "tests/exp_diff_scale_test.aln" "tests/exp_datetime_test.aln" "tests/exp_datetime_cron_time.aln" "tests/exp_markdown_test.aln" "tests/exp_markdown_redos_test.aln" "tests/exp_semver_test.aln" "tests/exp_http1_test.aln" "tests/exp_csv_test.aln" "tests/exp_csv_scale_test.aln")))
     (append src-fs
       (append tool-fs
         (append lib-fs
@@ -1833,6 +1834,8 @@
         (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "semver")) env-s wd nil)
       (xrt-cmd-job "exp-http1-test" ""
         (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "http1")) env-s wd nil)
+      (xrt-cmd-job "exp-csv-test" ""
+        (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "csv")) env-s wd nil)
       (xrt-cmd-job "alien-run --self-test" "" (list "build/alien-run" "--self-test") env-s wd nil)
       (xrt-cmd-job "alien-air-eval --self-test" "" (list "build/alien-air-eval" "--self-test") env-s wd nil)
       (xrt-cmd-job "tooling-harness-check" ""

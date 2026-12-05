@@ -10452,6 +10452,7 @@ func xaAirRtW1sGcArenaRoutines() any {
 					[]any{alSym("alt_e"), alSym("i64"), []any{alSym("tc-load"), alSym("old-alt-end")}},
 					[]any{alSym("maj_req"), alSym("i64"), []any{alSym("tc-load"), alSym("is-major")}},
 				},
+				[]any{alSym("tc-store"), alSym("is-major"), 0},
 				[]any{
 					alSym("if"),
 					[]any{
@@ -10710,7 +10711,6 @@ func xaAirRtW1sGcArenaRoutines() any {
 								[]any{alSym("tc-store"), alSym("old-alt-start"), alSym("ns")},
 								[]any{alSym("tc-store"), alSym("old-alt-end"), alSym("ne")},
 								[]any{alSym("tc-store"), alSym("old-bump"), 0},
-								[]any{alSym("tc-store"), alSym("is-major"), 0},
 								[]any{alSym("tc-store"), alSym("remset-count"), 0},
 								[]any{
 									alSym("tc-store"),
@@ -11249,7 +11249,6 @@ func xaAirRtW1sGcArenaRoutines() any {
 									[]any{alSym("tc-store"), alSym("gc-bytes-live"), alSym("live_o")},
 								},
 								[]any{alSym("tc-store"), alSym("remset-count"), 0},
-								[]any{alSym("tc-store"), alSym("is-major"), 0},
 								[]any{
 									alSym("tc-store"),
 									alSym("gc-major-cnt"),

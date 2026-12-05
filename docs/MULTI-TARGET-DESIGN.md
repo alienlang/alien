@@ -85,7 +85,7 @@ A Linux `.o` or `.a` compiled in `--lib` mode references standard POSIX libc/pth
 
 Add capability `"ffi"` as **bit 9 (`512`)**. Every independent parser, decoder, validator, and scanner in the repository must be updated in lockstep:
 
-1. `src/xa_comp_analysis.aln`:
+1. `src/xa_comp_mac.aln`:
    - `xa-cap-name-valid-p`: accept `"ffi"`.
    - `xa-cap-one-mask`: `("ffi" 512)`.
    - `xa-mask-to-caps`: decode bit `512` -> `"ffi"`.
@@ -153,7 +153,7 @@ Alien's source `i64` type enforces a **61-bit signed fixnum** guard (`[-2^60, 2^
 (export-c "exact_compute" my-compute ((a i64) (b f64)) -> f64)
 ```
 
-**Static validation (`src/xa_comp_analysis.aln`):**
+**Static validation (`src/xa_comp_caps.aln`):**
 1. Validate `--lib-prefix` (if non-empty) and every `export-c` / `extern-c` C name against `^[A-Za-z_][A-Za-z0-9_]*$`.
 2. Normalize final linker symbol names by applying target `sym-pfx` (`""` on Linux, `"_"` on Darwin) to: (a) user `export-c` names (unprefixed by `--lib-prefix`), (b) the 5 lifecycle exports (`<pfx>alien_{abi_version,lib_init,lib_thread_detach,lib_shutdown,last_error}`), (c) user `extern-c` names (unprefixed by `--lib-prefix`), and (d) reserved entry names (`main`, `_start`). Reject any collision across these sets.
 3. If two `extern-c` declarations reference the same C linker symbol name, their C signatures must match identically (else compile error).
@@ -518,7 +518,7 @@ Lands compile-verified, Stage-0-compliant shared definitions so WS-1..WS-4 branc
 
 | Worker | Branch / Worktree | Strictly Disjoint Owned Files | Concrete Deliverables & Self-Tests |
 |---|---|---|---|
-| **WS-1: Frontend, `!ffi`, AIR Lowering & Header Gen** | `feat/mt-ws1-frontend` | `src/xa_comp_analysis.aln`, `src/xa_air_lower.aln`, `src/xa_ffi_abi.aln`, `tools/bootstrap/stage0_vm.c` | `!ffi` (bit 9) in analysis/typecheck/Stage-0, `(extern-c ...)` / `(export-c ...)` parsing/validation/typechecking, `ffi-*` builtins, lowering to `call.ext`, C99 `--emit-header` generator, pure unit tests |
+| **WS-1: Frontend, `!ffi`, AIR Lowering & Header Gen** | `feat/mt-ws1-frontend` | `src/xa_comp_mac.aln`, `src/xa_comp_caps.aln`, `src/xa_air_lower.aln`, `src/xa_ffi_abi.aln`, `tools/bootstrap/stage0_vm.c` | `!ffi` (bit 9) in analysis/typecheck/Stage-0, `(extern-c ...)` / `(export-c ...)` parsing/validation/typechecking, `ffi-*` builtins, lowering to `call.ext`, C99 `--emit-header` generator, pure unit tests |
 | **WS-2: OS PAL (Linux + Darwin/iOS `libSystem`) & Reentrant GC Walk** | `feat/mt-ws2-pal` | `src/xa_air_rt_pal.aln`, `src/xa_air_rt.aln`, `src/xa_air_rt_w1_data.aln`, `src/xa_air_rt_w1_sys.aln`, `src/xa_air_rt_w2_par.aln`, `src/xa_air_rt_w2_sb.aln` | Hierarchical `(impl ...)` chain dispatch, complete `rt_pal_*` (Linux static, Linux `--lib`, Darwin, iOS with verified flags/4-class errnos/144B `stat`/64-bucket `pthread_mutex+cond` parking table), GC walker `TC[70056]` FP-segment hop, linearizable `rt_lib_lifecycle_lock` init/attach/detach/shutdown + tracked `rt_perm_chunk_head` teardown + full freeze of `xa_const_globals`/`rt_static_roots`/`rt_sym_buckets`, `rt_lib_tc_free`/`rt_lib_tc_destroy` (`no-tc`), sandbox `"all"=191` & `"ffi"` rejection |
 | **WS-3: ELF64 `.o` Writer + x86-64 `call.ext` & C-Export Trampoline** | `feat/mt-ws3-x64-elf` | `src/xa_obj_elf.aln`, `src/xa_ir_asm.aln`, `src/xa_be_x64.aln` | Full ELF64 `ET_REL` emitter (`EM_X86_64` & `EM_AARCH64` + `.note.GNU-stack`), x86-64 reloc-collecting stream emitter (bypassing templates for `--out-obj`), `call.ext` & `call.ext.raw` (`FSGSBASE`/`arch_prctl` `gs:` save/restore, FP-segment push/pop), x86-64 `export-c` trampoline (`[tramp_fp]=0`, root scrub, `rt_arena_unwind_to_depth`) + `readelf`/`gcc` unit tests |
 | **WS-4: Mach-O 64-bit `.o` Writer + AArch64 `call.ext` / Darwin Trampolines** | `feat/mt-ws4-a64-macho` | `src/xa_obj_macho.aln`, `src/xa_be_a64.aln` | Full Mach-O `MH_OBJECT` emitter (verified against `clang`/`llvm-readobj`/`llvm-objdump`), AArch64 reloc-collecting emitter (for both ELF `.o` and Mach-O `.o`), AArch64 `call.ext` & `call.ext.raw` (Darwin promoted variadic stack args, FP-segment push/pop, `x18` preserved), AArch64 `export-c` trampoline (`[tramp_fp]=0`, root scrub) + Darwin `_main` |

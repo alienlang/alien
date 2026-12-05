@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1093 fns, 0 structs | 124 effectful]
+# [Alien pure view (python) | 1092 fns, 0 structs | 122 effectful]
 # effects: sys-exec=2, xa-jit-call=3, io=5
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -14231,6 +14231,39 @@ def xa_air_m4b_tramp_try_unwind_ir_td(acc, tc_r15_p, ffi_p):
     else:
         return xa_air_m4b_tramp_try_unwind_ir_opts(acc, ffi_p)
 
+# Emit M4b concurrency and sandbox trampolines for target flags: x86-64 Android (android-p, tc-r15) gets a raw-mode
+# `rt_jit_invoke_tramp` that tail-jumps to the entry with its arguments unpacked (the actor error hook runs through
+# it, so a trapping actor unwinds to its catch point instead of exiting the process) and returns nil for every
+# sandboxed (!jit) mode; Win64 and SysV keep xa-air-m4b-tramp-par-sb-ir-opts.
+def xa_air_m4b_tramp_par_sb_ir_td(acc, tc_r15_p, android_p):
+    if (al_truthy(tc_r15_p) and al_truthy(android_p)):
+        return xa_asm(
+            acc,
+            label("rt_clone_thread"),
+            mov_ri(0, -38),
+            ret(),
+            label("rt_sb_longjmp"),
+            mov_rr(0, 7),
+            mov_rgs(5, 344),
+            mov_rgs(4, 352),
+            mov_rgs(3, 376),
+            mov_rgs(14, 384),
+            mov_rgs(11, 360),
+            jmp_r(11),
+            label("rt_jit_invoke_tramp"),
+            cmp_ri(1, 0),
+            jcc("ne", ".Lm4b_jit_r15_deny"),
+            mov_ri(0, 0),
+            mov_gsr(200, 0),
+            mov_rr(11, 7),
+            jmp(".Lm4b_cclo_unpack"),
+            label(".Lm4b_jit_r15_deny"),
+            mov_ri(0, 7),
+            ret()
+        )
+    else:
+        return xa_air_m4b_tramp_par_sb_ir_opts(acc, tc_r15_p)
+
 # Emit M4b concurrency and sandbox trampolines with optional tc-r15 mode (no Linux syscall/arch_prctl or r15 clobber).
 def xa_air_m4b_tramp_par_sb_ir_opts(acc, tc_r15_p):
     if al_truthy(tc_r15_p):
@@ -17565,19 +17598,13 @@ def xa_obj_cb_fn_names(cbs, acc):
 # `-O2` arity precheck and the `apply` proper-list guard prelude is kept, exactly as in `xa-air-prep-cmod-head`.
 # !caps: (!jit !try)
 def xa_air_prep_cmod_mt(forms, caps_str, shk, o2, contracts, tc_mode, mt_opts):
-    return xa_air_prep_cmod_mt_stash(forms, caps_str, shk, o2, contracts, tc_mode, mt_opts, None)
-
-# `xa-air-prep-cmod-mt` with `allow-stash` admitting the host actor stash ops (`__xa_recv_stash_take` /
-# `__xa_recv_stash_put`) like `xa-compile-air-m4b-elf-eval`, for the trusted `tools/xa_eval_ext.aln` evaluator object.
-# !caps: (!jit !try)
-def xa_air_prep_cmod_mt_stash(forms, caps_str, shk, o2, contracts, tc_mode, mt_opts, allow_stash):
     cspec = xa_parse_caps_spec(caps_str)
     cflags0 = ([contracts, cspec, None, None] if (al_truthy(contracts) or (not (cspec is None))) else None)
     strict_tc = al_eq(tc_mode, sym("strict"))
     no_tc = (al_bool((not al_truthy(strict_tc))) and al_bool((not (tc_mode is None))))
     cflags1 = xa_cflags_with_tc(cflags0, no_tc, strict_tc)
     cflags = xa_cflags_with_mt(cflags1, mt_opts)
-    uforms = xa_expand_user_macros_opts(forms, allow_stash)
+    uforms = xa_expand_user_macros_opts(forms, None)
     has_user_std = al_bool((not (xa_prep_user_std_defs(uforms, None) is None)))
     hmask = xa_air_needed_hook_mask(uforms, True, has_user_std)
     needs_plp = xa_air_rest_apply_plp_p(uforms)
@@ -17586,7 +17613,7 @@ def xa_air_prep_cmod_mt_stash(forms, caps_str, shk, o2, contracts, tc_mode, mt_o
         if al_truthy(has_user_std)
         else (needs_plp if al_truthy(needs_plp) else al_bool((not al_num_eq((hmask & 96), 0))))
     )
-    pforms = xa_prep_forms_opts(uforms, need_embed, allow_stash)
+    pforms = xa_prep_forms_opts(uforms, need_embed, None)
     std_roots0a = xa_air_std_roots(True, (0 if al_truthy(shk) else hmask), None)
     std_roots0 = (cons("xa-std-proper-list-p", std_roots0a) if al_truthy(needs_plp) else std_roots0a)
     mod0a = xa_cmod_new()
@@ -18138,7 +18165,7 @@ def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
     bclo_refs = xa_air_m4b_merge_bclos(bclo_refs1, xa_air_rt_collect_bclo_refs(None, modf))
     t0 = xa_air_m4b_tramp_clo_ir_opts(None, tc_r15_p)
     t1 = xa_air_m4b_tramp_try_unwind_ir_td(t0, tc_r15_p, (lib_p if al_truthy(lib_p) else has_ffi))
-    t2 = xa_air_m4b_tramp_par_sb_ir_opts(t1, tc_r15_p)
+    t2 = xa_air_m4b_tramp_par_sb_ir_td(t1, tc_r15_p, (xa_tgt_android_p(tgt_desc) if (not (tgt_desc is None)) else None))
     tramp_ir = xa_append_fast(reverse(xa_air_m4b_tramp_shani_ir(t2)), tail(pswap))
     exp_ir = xa_be_x64_emit_export_c_tramps_td(
         exps,
@@ -18497,12 +18524,6 @@ def xa_obj_modmap_name(lib_pfx, hdr_path):
 # End-to-end multi-target object compiler with optional C99 header and Clang/Swift modulemap emission.
 # !caps: (!io !fs !try !jit)
 def xa_compile_air_obj_opts(forms, tgt_desc, out_obj_path, lib_p, lib_pfx, hdr_path, modmap_path, minos, sdk, caps_str, shk, o2, contracts, tc_mode, nursery_bytes):
-    return xa_compile_air_obj_opts_stash(forms, tgt_desc, out_obj_path, lib_p, lib_pfx, hdr_path, modmap_path, minos, sdk, caps_str, shk, o2, contracts, tc_mode, nursery_bytes, None)
-
-# `xa-compile-air-obj-opts` with `allow-stash` (`--eval-host`): admits the host actor stash ops for the trusted
-# evaluator, the object-build twin of `xa-compile-air-m4b-elf-eval` (native macOS `build/alien-eval`).
-# !caps: (!io !fs !try !jit)
-def xa_compile_air_obj_opts_stash(forms, tgt_desc, out_obj_path, lib_p, lib_pfx, hdr_path, modmap_path, minos, sdk, caps_str, shk, o2, contracts, tc_mode, nursery_bytes, allow_stash):
     td = (xa_tgt_lookup(tgt_desc) if stringp(tgt_desc) else tgt_desc)
     _tchk = (raise_err(("Target error: unknown target: " + str(tgt_desc))) if (td is None) else True)
     _ichk = (
@@ -18519,7 +18540,7 @@ def xa_compile_air_obj_opts_stash(forms, tgt_desc, out_obj_path, lib_p, lib_pfx,
     )
     pfx = (lib_pfx if stringp(lib_pfx) else "")
     mt_opts = xa_mt_opts_mk(td, True, lib_p, pfx, minos, sdk)
-    cmod0 = xa_air_prep_cmod_mt_stash(forms, caps_str, shk, o2, contracts, tc_mode, mt_opts, allow_stash)
+    cmod0 = xa_air_prep_cmod_mt(forms, caps_str, shk, o2, contracts, tc_mode, mt_opts)
     ffi = xa_cmod_ffi(cmod0)
     exts = (head(ffi) if pairp(ffi) else None)
     exps = (tail(ffi) if pairp(ffi) else None)
@@ -18643,8 +18664,6 @@ def xa_obj_cli_parse(av, opts):
             return xa_obj_cli_parse(rest, map_put(opts, "shake", None))
         elif al_equal(a, "--check-contracts"):
             return xa_obj_cli_parse(rest, map_put(opts, "contracts", True))
-        elif al_equal(a, "--eval-host"):
-            return xa_obj_cli_parse(rest, map_put(opts, "eval-host", True))
         elif al_equal(a, "--file"):
             return xa_obj_cli_parse(tail(rest), map_put(opts, "file", head(rest)))
         elif al_equal(a, "--aln-manifest"):
@@ -18705,7 +18724,7 @@ def xa_compile_air_obj_cli():
     contracts = al_bool((not (opts.get("contracts") is None)))
     tc_mode = opts.get("tc")
     nursery_bytes = xa_obj_main_nursery_bytes_td(opts.get("gc-size"), td)
-    xa_compile_air_obj_opts_stash(forms, td, out_obj, lib_p, lib_pfx, hdr, modmap, minos, sdk, caps, shk, o2, contracts, tc_mode, nursery_bytes, al_bool((not (opts.get("eval-host") is None))))
+    xa_compile_air_obj_opts(forms, td, out_obj, lib_p, lib_pfx, hdr, modmap, minos, sdk, caps, shk, o2, contracts, tc_mode, nursery_bytes)
     return 0
 
 # The first cell of `symalist` (or nil) whose entry name is a string with length bit set in `lmask` (lengths of 60

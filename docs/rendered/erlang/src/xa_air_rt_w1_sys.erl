@@ -5009,6 +5009,7 @@ xa_air_rt_w1s_gc_arena_routines() ->
                     [alt_e, i64, ['tc-load', 'old-alt-end']],
                     [maj_req, i64, ['tc-load', 'is-major']]
                 ],
+                ['tc-store', 'is-major', 0],
                 [
                     'if',
                     [
@@ -5122,7 +5123,6 @@ xa_air_rt_w1s_gc_arena_routines() ->
                                 ['tc-store', 'old-alt-start', ns],
                                 ['tc-store', 'old-alt-end', ne],
                                 ['tc-store', 'old-bump', 0],
-                                ['tc-store', 'is-major', 0],
                                 ['tc-store', 'remset-count', 0],
                                 ['tc-store', 'gc-minor-cnt', ['+', ['tc-load', 'gc-minor-cnt'], 1]],
                                 ['tc-store', 'gc-bytes-live', ['-', new_hp, to_s]],
@@ -5345,7 +5345,6 @@ xa_air_rt_w1s_gc_arena_routines() ->
                                     ['tc-store', 'gc-bytes-live', live_o]
                                 ],
                                 ['tc-store', 'remset-count', 0],
-                                ['tc-store', 'is-major', 0],
                                 ['tc-store', 'gc-major-cnt', ['+', ['tc-load', 'gc-major-cnt'], 1]],
                                 [
                                     'if',
