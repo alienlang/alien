@@ -182,12 +182,29 @@ static inline __m512 rt_cfo_join_ps(__m512d lo, __m512d hi) {
                                                _mm256_castps_pd(h), 1));
 }
 
-/* exp(d) for d <= 0 (NaN preserved, d < -87 flushed to 0) via rt_avx512_exp_ps. */
-static inline __m512 rt_cfo_exp_neg_ps(__m512 d) {
+/* exp(d) for non-NaN d <= 0 (d < -87 flushed to 0) when caller already ruled out NaN/d > 87. */
+static inline __m512 rt_cfo_exp_neg_nonnan_ps(__m512 d) {
     const __m512 lim = _mm512_set1_ps(-87.0f);
     __mmask16 small = _mm512_cmp_ps_mask(d, lim, _CMP_LT_OQ);
     __m512 e = rt_avx512_exp_ps(_mm512_max_ps(lim, d));
     return _mm512_mask_mov_ps(e, small, _mm512_setzero_ps());
+}
+
+/* exp(d) for d <= 0 (NaN preserved, d < -87 flushed to 0) via rt_avx512_exp_ps, trap-free on NaN. */
+static inline __m512 rt_cfo_exp_neg_ps(__m512 d) {
+    const __m512 vzero = _mm512_setzero_ps();
+    const __m512i vabs_mask = _mm512_set1_epi32(0x7fffffff);
+    const __m512i vinf_i = _mm512_set1_epi32(0x7f800000);
+    const __m512i v87_i = _mm512_set1_epi32(0x42ae0000);
+    const __m512i vm87_i = _mm512_set1_epi32((int)0xc2ae0000u);
+    __m512i di = _mm512_castps_si512(d);
+    __m512i abits = _mm512_and_si512(di, vabs_mask);
+    __mmask16 over = _mm512_cmpgt_epi32_mask(abits, v87_i);
+    __m512 e = rt_avx512_exp_ps(_mm512_mask_mov_ps(d, over, vzero));
+    __mmask16 nan_m = _mm512_cmpgt_epi32_mask(abits, vinf_i);
+    __mmask16 small = _mm512_cmpgt_epu32_mask(di, vm87_i);
+    e = _mm512_maskz_mov_ps((__mmask16)~small, e);
+    return _mm512_mask_mov_ps(e, nan_m, d);
 }
 
 /* Stable logistic sigmoid; lanes with |g| > 87 saturate to exactly 0 or 1. */
@@ -362,10 +379,11 @@ static inline float rt_cfo_fdot_f32(const float *a, const float *b, int64_t n) {
 /* y += alpha * x over n floats. */
 static inline void rt_cfo_axpy_f32(float *y, float alpha, const float *x, int64_t n) {
 #if defined(__AVX512F__)
-    __m512 va = _mm512_set1_ps(alpha);
+    __m512i vai = _mm512_set1_epi32((int)rt_f32_bits(alpha));
     for (int64_t j = 0; j < n; j += 16) {
         __mmask16 m = rt_cfo_m16(n - j);
         __m512 vy = _mm512_maskz_loadu_ps(m, y + j);
+        __m512 va = _mm512_castsi512_ps(_mm512_maskz_mov_epi32(m, vai));
         _mm512_mask_storeu_ps(y + j, m, _mm512_fmadd_ps(va, _mm512_maskz_loadu_ps(m, x + j), vy));
     }
 #else
@@ -373,38 +391,67 @@ static inline void rt_cfo_axpy_f32(float *y, float alpha, const float *x, int64_
 #endif
 }
 
-/* Row max that also reports whether any element is NaN. */
+/* Row max that also reports whether any element is NaN (trap-free on qNaN/sNaN). */
 static inline float rt_cfo_rowmax_f32(const float *x, int64_t n, bool *has_nan) {
 #if defined(__AVX512F__)
-    __m512 vm = _mm512_set1_ps(-INFINITY);
-    unsigned nm = 0;
-    for (int64_t j = 0; j < n; j += 16) {
-        __m512 v = _mm512_mask_loadu_ps(_mm512_set1_ps(-INFINITY), rt_cfo_m16(n - j), x + j);
-        nm |= (unsigned)_mm512_cmp_ps_mask(v, v, _CMP_UNORD_Q);
+    const __m512 ninf = _mm512_set1_ps(-INFINITY);
+    const __m512i vabs_mask = _mm512_set1_epi32(0x7fffffff);
+    const __m512i vinf_i = _mm512_set1_epi32(0x7f800000);
+    __m512 vm0 = ninf, vm1 = ninf;
+    int64_t j = 0;
+    for (; j + 64 <= n; j += 64) {
+        __m512 v0 = _mm512_loadu_ps(x + j);
+        __m512 v1 = _mm512_loadu_ps(x + j + 16);
+        __m512 v2 = _mm512_loadu_ps(x + j + 32);
+        __m512 v3 = _mm512_loadu_ps(x + j + 48);
+        __m512i a0 = _mm512_and_si512(_mm512_castps_si512(v0), vabs_mask);
+        __m512i a1 = _mm512_and_si512(_mm512_castps_si512(v1), vabs_mask);
+        __m512i a2 = _mm512_and_si512(_mm512_castps_si512(v2), vabs_mask);
+        __m512i a3 = _mm512_and_si512(_mm512_castps_si512(v3), vabs_mask);
+        __m512i am = _mm512_max_epi32(_mm512_max_epi32(a0, a1), _mm512_max_epi32(a2, a3));
+        if (__builtin_expect(_mm512_cmpgt_epi32_mask(am, vinf_i) != 0, 0)) {
+            *has_nan = true;
+            return (float)NAN;
+        }
+        vm0 = _mm512_max_ps(vm0, _mm512_max_ps(v0, v1));
+        vm1 = _mm512_max_ps(vm1, _mm512_max_ps(v2, v3));
+    }
+    __m512 vm = _mm512_max_ps(vm0, vm1);
+    for (; j < n; j += 16) {
+        __m512 v = (j + 16 <= n) ? _mm512_loadu_ps(x + j) : _mm512_mask_loadu_ps(ninf, rt_cfo_m16(n - j), x + j);
+        __m512i abits = _mm512_and_si512(_mm512_castps_si512(v), vabs_mask);
+        if (__builtin_expect(_mm512_cmpgt_epi32_mask(abits, vinf_i) != 0, 0)) {
+            *has_nan = true;
+            return (float)NAN;
+        }
         vm = _mm512_max_ps(vm, v);
     }
-    *has_nan = nm != 0;
+    *has_nan = false;
     return _mm512_reduce_max_ps(vm);
 #else
     float m = -INFINITY;
-    bool nn = false;
     for (int64_t j = 0; j < n; ++j) {
-        if (isnan(x[j])) nn = true;
-        else if (x[j] > m) m = x[j];
+        if (rt_f32_abs_bits(x[j]) > 0x7f800000u) {
+            *has_nan = true;
+            return (float)NAN;
+        }
+        if (x[j] > m) m = x[j];
     }
-    *has_nan = nn;
+    *has_nan = false;
     return m;
 #endif
 }
 
 static inline double rt_cfo_rowmax_f64(const double *x, int64_t n, bool *has_nan) {
     double m = -INFINITY;
-    bool nn = false;
     for (int64_t j = 0; j < n; ++j) {
-        if (isnan(x[j])) nn = true;
-        else if (x[j] > m) m = x[j];
+        if (rt_f64_abs_bits(x[j]) > UINT64_C(0x7ff0000000000000)) {
+            *has_nan = true;
+            return (double)NAN;
+        }
+        if (x[j] > m) m = x[j];
     }
-    *has_nan = nn;
+    *has_nan = false;
     return m;
 }
 
@@ -415,7 +462,7 @@ static inline double rt_cfo_exp_sub_f32(const float *x, float *e, int64_t n, flo
     __m512 vm = _mm512_set1_ps(m);
     int64_t j = 0;
     for (; j + 16 <= n; j += 16) {
-        __m512 ev = rt_cfo_exp_neg_ps(_mm512_sub_ps(_mm512_loadu_ps(x + j), vm));
+        __m512 ev = rt_cfo_exp_neg_nonnan_ps(_mm512_sub_ps(_mm512_loadu_ps(x + j), vm));
         if (e) _mm512_storeu_ps(e + j, ev);
         a0 = _mm512_add_pd(a0, rt_cfo_lo_pd(ev));
         a1 = _mm512_add_pd(a1, rt_cfo_hi_pd(ev));
@@ -424,7 +471,7 @@ static inline double rt_cfo_exp_sub_f32(const float *x, float *e, int64_t n, flo
         /* Masked-off tail lanes take m, so they evaluate exp(0) instead of exp(0 - m), which
          * raises FE_OVERFLOW / FE_INVALID when m is very negative; they are zeroed after. */
         __mmask16 k = rt_cfo_m16(n - j);
-        __m512 ev = _mm512_maskz_mov_ps(k, rt_cfo_exp_neg_ps(_mm512_sub_ps(_mm512_mask_loadu_ps(vm, k, x + j), vm)));
+        __m512 ev = _mm512_maskz_mov_ps(k, rt_cfo_exp_neg_nonnan_ps(_mm512_sub_ps(_mm512_mask_loadu_ps(vm, k, x + j), vm)));
         if (e) _mm512_mask_storeu_ps(e + j, k, ev);
         a0 = _mm512_add_pd(a0, rt_cfo_lo_pd(ev));
         a1 = _mm512_add_pd(a1, rt_cfo_hi_pd(ev));
@@ -482,32 +529,53 @@ static inline void rt_cfo_scale_f32(float *y, float s, int64_t n) {
 #endif
 }
 
-/* Scalar activation references (f64 and portable f32 fallbacks). */
+/* Scalar activation references (f64 and portable f32 fallbacks, bit-guarded against FP traps). */
 static inline double rt_cfo_sigmoid_d(double g) {
-    return g >= 0.0 ? (1.0 / (1.0 + exp(-g))) : (exp(g) / (1.0 + exp(g)));
+    uint64_t u = rt_f64_bits(g);
+    if ((u & UINT64_C(0x7fffffffffffffff)) > UINT64_C(0x7ff0000000000000)) return g;
+    if (u >> 63) {
+        double e = exp(g);
+        return e / (1.0 + e);
+    }
+    return 1.0 / (1.0 + exp(-g));
 }
 
 static inline double rt_cfo_silu_d(double g) {
-    if (isinf(g)) return g > 0.0 ? g : 0.0;
+    uint64_t u = rt_f64_bits(g), ax = u & UINT64_C(0x7fffffffffffffff);
+    if (ax > UINT64_C(0x7ff0000000000000)) return g;
+    if (ax == UINT64_C(0x7ff0000000000000)) return (u >> 63) ? 0.0 : g;
     return g * rt_cfo_sigmoid_d(g);
 }
 
 static inline double rt_cfo_dsilu_d(double g) {
-    if (isinf(g)) return g > 0.0 ? 1.0 : 0.0;
+    uint64_t u = rt_f64_bits(g), ax = u & UINT64_C(0x7fffffffffffffff);
+    if (ax > UINT64_C(0x7ff0000000000000)) return g;
+    if (ax == UINT64_C(0x7ff0000000000000)) return (u >> 63) ? 0.0 : 1.0;
     double s = rt_cfo_sigmoid_d(g);
     return s * (1.0 + g * (1.0 - s));
 }
 
 /* Portable f32 SwiGLU element i for rt_cfo_swiglu_k's mode: silu or dsilu in f64, one rounding to
- * f32, then the f32 products. The AVX-512 path reuses it for gates below -87 so both builds agree. */
+ * f32, then the f32 products. The AVX-512 path reuses it for |g| > 87 / NaN so both builds agree. */
 static inline float rt_cfo_swiglu1_f32(int mode, const float *g, const float *u, const float *d, int64_t i) {
+    if (rt_f32_abs_bits(g[i]) > 0x7f800000u) return g[i];
     if (mode == 0) return (float)rt_cfo_silu_d((double)g[i]) * u[i];
     if (mode == 1) return (d[i] * u[i]) * (float)rt_cfo_dsilu_d((double)g[i]);
     return d[i] * (float)rt_cfo_silu_d((double)g[i]);
 }
 
+static inline float rt_cfo_gelu_edge_f32(float x) {
+    uint32_t u = rt_f32_bits(x), ax = u & 0x7fffffffu;
+    if (ax > 0x7f800000u || !(u >> 31)) return x;
+    return ax == 0x7f800000u ? (float)NAN : -0.0f;
+}
+
 static inline double rt_cfo_gelu_tanh_d(double x) {
-    if (isinf(x)) return x > 0.0 ? x : (double)NAN;
+    uint64_t u = rt_f64_bits(x), ax = u & UINT64_C(0x7fffffffffffffff);
+    if (ax > UINT64_C(0x7ff0000000000000)) return x;
+    if (ax == UINT64_C(0x7ff0000000000000)) return (u >> 63) ? (double)NAN : x;
+    /* Beyond |x| = 100, tanh(z) is exactly +-1; avoid x^3 overflow on huge finite doubles. */
+    if (ax > UINT64_C(0x4059000000000000)) return (u >> 63) ? -0.0 : x;
     double z = 0.7978845608028654 * (x + 0.044715 * (x * x * x));
     return 0.5 * x * (1.0 + tanh(z));
 }
@@ -822,27 +890,33 @@ static void rt_cfo_gelu_k(const RtCfoArgs *a, int tid, int64_t i0, int64_t i1) {
         float *y = (float *)a->out;
 #if defined(__AVX512F__)
         const __m512 c0 = _mm512_set1_ps(0.7978845608028654f), c1 = _mm512_set1_ps(0.044715f);
-        const __m512 m2 = _mm512_set1_ps(-2.0f), one = _mm512_set1_ps(1.0f);
+        const __m512 m2 = _mm512_set1_ps(-2.0f), one = _mm512_set1_ps(1.0f), zero = _mm512_setzero_ps();
         const __m512 hi = _mm512_set1_ps(87.0f), lo = _mm512_set1_ps(-87.0f);
-        const __m512 ninf = _mm512_set1_ps(-INFINITY), qnan = _mm512_set1_ps(NAN);
         for (int64_t i = i0; i < i1; i += 16) {
-            __mmask16 k = rt_cfo_m16(i1 - i);
-            __m512 v = _mm512_maskz_loadu_ps(k, x + i);
-            __m512 x3 = _mm512_mul_ps(_mm512_mul_ps(v, v), v);
-            __m512 z = _mm512_mul_ps(c0, _mm512_add_ps(v, _mm512_mul_ps(c1, x3)));
+            bool full = (i + 16 <= i1);
+            __mmask16 k = full ? (__mmask16)0xFFFF : rt_cfo_m16(i1 - i);
+            __m512 v = full ? _mm512_loadu_ps(x + i) : _mm512_maskz_loadu_ps(k, x + i);
+            __mmask16 bad = rt_avx512_out_of_range(v, 10.0f);
+            __m512 vc = __builtin_expect(bad == 0, 1) ? v : _mm512_mask_mov_ps(v, bad, zero);
+            __m512 x3 = _mm512_mul_ps(_mm512_mul_ps(vc, vc), vc);
+            __m512 z = _mm512_mul_ps(c0, _mm512_add_ps(vc, _mm512_mul_ps(c1, x3)));
             __m512 t = _mm512_mul_ps(m2, z);
             __mmask16 big = _mm512_cmp_ps_mask(t, hi, _CMP_GT_OQ);
             __mmask16 small = _mm512_cmp_ps_mask(t, lo, _CMP_LT_OQ);
             __m512 tc = _mm512_min_ps(hi, _mm512_max_ps(lo, t));
             /* x * sigmoid(2z) == 0.5 * x * (1 + tanh(z)) without the 1 + tanh cancellation. */
-            __m512 r = _mm512_div_ps(v, _mm512_add_ps(one, rt_avx512_exp_ps(tc)));
-            r = _mm512_mask_mov_ps(r, big, _mm512_mul_ps(v, _mm512_setzero_ps()));
-            r = _mm512_mask_mov_ps(r, small, v);
-            r = _mm512_mask_mov_ps(r, _mm512_cmp_ps_mask(v, ninf, _CMP_EQ_OQ), qnan);
-            _mm512_mask_storeu_ps(y + i, k, r);
+            __m512 r = _mm512_div_ps(vc, _mm512_add_ps(one, rt_avx512_exp_ps(tc)));
+            r = _mm512_mask_mov_ps(r, big, _mm512_mul_ps(vc, zero));
+            r = _mm512_mask_mov_ps(r, small, vc);
+            if (__builtin_expect(bad != 0, 0)) r = rt_avx512_fix_lanes_ps(r, v, bad, rt_cfo_gelu_edge_f32);
+            if (full) _mm512_storeu_ps(y + i, r);
+            else _mm512_mask_storeu_ps(y + i, k, r);
         }
 #else
-        for (int64_t i = i0; i < i1; ++i) y[i] = (float)rt_cfo_gelu_tanh_d((double)x[i]);
+        for (int64_t i = i0; i < i1; ++i) {
+            if (rt_f32_abs_bits(x[i]) > 0x7f800000u) y[i] = x[i];
+            else y[i] = (float)rt_cfo_gelu_tanh_d((double)x[i]);
+        }
 #endif
     } else {
         const double *x = (const double *)a->x;
@@ -860,37 +934,53 @@ static void rt_cfo_swiglu_k(const RtCfoArgs *a, int tid, int64_t i0, int64_t i1)
         float *o = (float *)a->out;
 #if defined(__AVX512F__)
         const __m512 one = _mm512_set1_ps(1.0f), zero = _mm512_setzero_ps();
-        const __m512 lo = _mm512_set1_ps(-87.0f), hi = _mm512_set1_ps(87.0f);
+        const __m512i vabs_mask = _mm512_set1_epi32(0x7fffffff);
+        const __m512i v87_i = _mm512_set1_epi32(0x42ae0000);
+        const __m512i vzero_i = _mm512_setzero_si512();
         for (int64_t i = i0; i < i1; i += 16) {
-            __mmask16 k = rt_cfo_m16(i1 - i);
-            __m512 vg = _mm512_maskz_loadu_ps(k, g + i);
-            __m512 s = rt_cfo_sigmoid_ps(vg);
-            __mmask16 gneg = _mm512_cmp_ps_mask(vg, lo, _CMP_LT_OQ);
-            __mmask16 gpos = _mm512_cmp_ps_mask(vg, hi, _CMP_GT_OQ);
+            bool full = (i + 16 <= i1);
+            __mmask16 k = full ? (__mmask16)0xFFFF : rt_cfo_m16(i1 - i);
+            __m512 vg = full ? _mm512_loadu_ps(g + i) : _mm512_maskz_loadu_ps(k, g + i);
+            __m512i abits = _mm512_and_si512(_mm512_castps_si512(vg), vabs_mask);
+            __mmask16 bad = _mm512_cmpgt_epi32_mask(abits, v87_i);
+            __m512 vgc, ax;
+            if (__builtin_expect(bad == 0, 1)) {
+                vgc = vg;
+                ax = _mm512_castsi512_ps(abits);
+            } else {
+                vgc = _mm512_mask_mov_ps(vg, bad, zero);
+                ax = _mm512_castsi512_ps(_mm512_maskz_mov_epi32((__mmask16)~bad, abits));
+            }
+            /* Every lane of ax is in [0, 87], so -ax is in [-87, 0]: exp cannot overflow or trap. */
+            __m512 e = rt_avx512_exp_ps(_mm512_sub_ps(zero, ax));
+            __m512 inv = _mm512_div_ps(one, _mm512_add_ps(one, e));
+            __mmask16 neg = _mm512_cmplt_epi32_mask(_mm512_castps_si512(vgc), vzero_i);
+            __m512 s = _mm512_mask_mov_ps(inv, neg, _mm512_mul_ps(e, inv));
+            __mmask16 in_m = k & (__mmask16)~bad;
             __m512 r;
             if (mode == 1) {
-                __m512 ds = _mm512_mul_ps(s, _mm512_add_ps(one, _mm512_mul_ps(vg, _mm512_sub_ps(one, s))));
-                ds = _mm512_mask_mov_ps(ds, gneg, zero);
-                ds = _mm512_mask_mov_ps(ds, gpos, one);
-                __m512 du = _mm512_mul_ps(_mm512_maskz_loadu_ps(k, d + i), _mm512_maskz_loadu_ps(k, u + i));
+                __m512 ds = _mm512_mul_ps(s, _mm512_add_ps(one, _mm512_mul_ps(vgc, _mm512_sub_ps(one, s))));
+                __m512 du = (full && bad == 0)
+                    ? _mm512_mul_ps(_mm512_loadu_ps(d + i), _mm512_loadu_ps(u + i))
+                    : _mm512_mul_ps(_mm512_maskz_loadu_ps(in_m, d + i), _mm512_maskz_loadu_ps(in_m, u + i));
                 r = _mm512_mul_ps(du, ds);
             } else {
-                __m512 si = _mm512_mask_mov_ps(_mm512_mul_ps(vg, s), gneg, zero);
-                __m512 other = _mm512_maskz_loadu_ps(k, mode == 0 ? u + i : d + i);
+                __m512 si = _mm512_mul_ps(vgc, s);
+                const float *optr = mode == 0 ? u + i : d + i;
+                __m512 other = (full && bad == 0) ? _mm512_loadu_ps(optr) : _mm512_maskz_loadu_ps(in_m, optr);
                 r = mode == 0 ? _mm512_mul_ps(si, other) : _mm512_mul_ps(other, si);
             }
-            /* The vector sigmoid saturates to exactly 0 for gates below -87, but silu and dsilu are
-             * still tiny nonzero values there, which a large up or dout scales back into range (and
-             * an infinite one turns into -+Inf, not NaN). Like the EW_UNARY silu fallback, those rare
-             * lanes take the portable formula, so AVX-512 and -mno-avx512f builds agree exactly. */
-            if (__builtin_expect(gneg != 0, 0)) {
+            /* Lanes outside |g| <= 87 (including +-Inf and NaN) take the bit-guarded portable formula
+             * so huge/nonfinite gates never trigger Inf*0 / NaN traps and AVX-512 matches scalar. */
+            if (__builtin_expect(bad != 0, 0)) {
                 float lane[16];
                 _mm512_storeu_ps(lane, r);
                 for (int j = 0; j < 16; ++j)
-                    if ((gneg >> j) & 1u) lane[j] = rt_cfo_swiglu1_f32(mode, g, u, d, i + j);
+                    if ((bad >> j) & 1u) lane[j] = rt_cfo_swiglu1_f32(mode, g, u, d, i + j);
                 r = _mm512_loadu_ps(lane);
             }
-            _mm512_mask_storeu_ps(o + i, k, r);
+            if (full) _mm512_storeu_ps(o + i, r);
+            else _mm512_mask_storeu_ps(o + i, k, r);
         }
 #else
         for (int64_t i = i0; i < i1; ++i) o[i] = rt_cfo_swiglu1_f32(mode, g, u, d, i);
@@ -899,7 +989,8 @@ static void rt_cfo_swiglu_k(const RtCfoArgs *a, int tid, int64_t i0, int64_t i1)
         const double *g = (const double *)a->x, *u = (const double *)a->w, *d = (const double *)a->y;
         double *o = (double *)a->out;
         for (int64_t i = i0; i < i1; ++i) {
-            if (mode == 0) o[i] = rt_cfo_silu_d(g[i]) * u[i];
+            if (rt_f64_abs_bits(g[i]) > UINT64_C(0x7ff0000000000000)) o[i] = g[i];
+            else if (mode == 0) o[i] = rt_cfo_silu_d(g[i]) * u[i];
             else if (mode == 1) o[i] = (d[i] * u[i]) * rt_cfo_dsilu_d(g[i]);
             else o[i] = d[i] * rt_cfo_silu_d(g[i]);
         }
@@ -1170,23 +1261,28 @@ static inline double rt_cfo_sdpa_probs_f32(const RtCfoArgs *a, const float *q, c
         __m512 s[4];
         int nb = (int)((jn + 15) / 16);
         __m512 vm = ninf;
-        unsigned nm = 0;
+        const __m512i vabs_mask = _mm512_set1_epi32(0x7fffffff);
+        const __m512i vinf_i = _mm512_set1_epi32(0x7f800000);
         for (int b = 0; b < nb; ++b) {
             int64_t nk = jn - 16 * b < 16 ? jn - 16 * b : 16;
             s[b] = rt_cfo_sdpa_score16_f32(q, K + 16 * b * D, D, nk, vsc);
             __m512 v = _mm512_mask_mov_ps(ninf, rt_cfo_m16(nk), s[b]);
-            nm |= (unsigned)_mm512_cmp_ps_mask(v, v, _CMP_UNORD_Q);
+            __m512i abits = _mm512_and_si512(_mm512_castps_si512(v), vabs_mask);
+            if (__builtin_expect(_mm512_cmpgt_epi32_mask(abits, vinf_i) != 0, 0)) {
+                *m_out = (float)NAN;
+                return (double)NAN;
+            }
             vm = _mm512_max_ps(vm, v);
         }
         float m = _mm512_reduce_max_ps(vm);
         *m_out = m;
-        if (nm != 0 || isinf(m)) return (double)NAN;
+        if (isinf(m)) return (double)NAN;
         __m512d a0 = _mm512_setzero_pd(), a1 = _mm512_setzero_pd();
         __m512 vmb = _mm512_set1_ps(m);
         for (int b = 0; b < nb; ++b) {
             __mmask16 k = rt_cfo_m16(jn - 16 * b);
             /* Masked-off lanes take m (exp(0), zeroed after): exp(0 - m) can raise FP exceptions. */
-            __m512 ev = _mm512_maskz_mov_ps(k, rt_cfo_exp_neg_ps(_mm512_sub_ps(_mm512_mask_mov_ps(vmb, k, s[b]), vmb)));
+            __m512 ev = _mm512_maskz_mov_ps(k, rt_cfo_exp_neg_nonnan_ps(_mm512_sub_ps(_mm512_mask_mov_ps(vmb, k, s[b]), vmb)));
             s[b] = ev;
             a0 = _mm512_add_pd(a0, rt_cfo_lo_pd(ev));
             a1 = _mm512_add_pd(a1, rt_cfo_hi_pd(ev));
@@ -2179,15 +2275,20 @@ static bool rt_cfo_ce(RtCfoCtx *c, bool bwd) {
         /* Row losses and their sum stay in long double (range far beyond DBL_MAX), so finite
          * means such as 11 rows of DBL_MAX or (2 * DBL_MAX + 0) / 2 round once, at the end. */
         long double total = 0.0L, lo = INFINITY, hi = -INFINITY;
+        bool all_finite = true;
         for (int64_t i = 0; i < N; ++i) {
             total += part[i];
             if (rt_cfo_target(&a, i) == ign) continue;
-            if (part[i] < lo) lo = part[i];
-            if (part[i] > hi) hi = part[i];
+            if (!isfinite(part[i])) {
+                all_finite = false;
+            } else {
+                if (part[i] < lo) lo = part[i];
+                if (part[i] > hi) hi = part[i];
+            }
         }
         long double loss = valid > 0 ? total / (long double)valid : 0.0L;
         /* A mean of finite rows lies in [min, max]; clamp away the division's rounding. */
-        if (valid > 0 && isfinite(lo) && isfinite(hi) && !isnan(loss)) {
+        if (valid > 0 && all_finite && isfinite(loss)) {
             if (loss < lo) loss = lo;
             if (loss > hi) loss = hi;
         }

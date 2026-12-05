@@ -83,52 +83,43 @@ static inline float rt_gelu_tanh_f32(float x) {
 /* Applies activation in-place to contiguous flat f32 slice [0, n) through the lane-wise kernels of
  * rt_op_ew_unary, so the result never depends on where the slice starts or how a caller tiles it. */
 static void rt_gemm_epi_act_flat_f32(float * __restrict__ p, int64_t n, RtGemmEpiAct act) {
-    int64_t i = 0;
     switch (act) {
         case RT_EPI_NONE:
         case RT_EPI_RELU_BWD:
             return;
-        case RT_EPI_RELU: {
+        case RT_EPI_RELU:
 #if defined(__AVX512F__)
-            __m512 vzero = _mm512_setzero_ps();
-            for (; i + 16 <= n; i += 16) {
-                __m512 vx = _mm512_loadu_ps(p + i);
-                __mmask16 m = _mm512_cmp_ps_mask(vx, vzero, _CMP_NLE_UQ);
-                _mm512_storeu_ps(p + i, _mm512_mask_mov_ps(vzero, m, vx));
-            }
+            rt_avx512_map_ps(p, p, n, rt_avx512_relu_ps);
+#else
+            for (int64_t i = 0; i < n; ++i) p[i] = rt_relu_f32(p[i]);
 #endif
-            for (; i < n; ++i) {
-                float x = p[i];
-                p[i] = isnan(x) ? x : (x > 0.0f ? x : 0.0f);
-            }
             return;
-        }
         case RT_EPI_SIGMOID:
 #if defined(__AVX512F__)
             rt_avx512_map_ps(p, p, n, rt_avx512_sigmoid_ps);
 #else
-            for (; i < n; ++i) p[i] = rt_sigmoid_f32(p[i]);
+            for (int64_t i = 0; i < n; ++i) p[i] = rt_sigmoid_f32(p[i]);
 #endif
             return;
         case RT_EPI_SILU:
 #if defined(__AVX512F__)
             rt_avx512_map_ps(p, p, n, rt_avx512_silu_ps);
 #else
-            for (; i < n; ++i) p[i] = rt_silu_f32(p[i]);
+            for (int64_t i = 0; i < n; ++i) p[i] = rt_silu_f32(p[i]);
 #endif
             return;
         case RT_EPI_GELU_ERF:
 #if defined(__AVX512F__)
             rt_avx512_map_ps(p, p, n, rt_avx512_gelu_ps);
 #else
-            for (; i < n; ++i) p[i] = rt_gelu_f32(p[i]);
+            for (int64_t i = 0; i < n; ++i) p[i] = rt_gelu_f32(p[i]);
 #endif
             return;
         case RT_EPI_GELU_TANH:
 #if defined(__AVX512F__)
             rt_avx512_map_ps(p, p, n, rt_avx512_gelu_tanh_ps);
 #else
-            for (; i < n; ++i) p[i] = rt_gelu_tanh_f32(p[i]);
+            for (int64_t i = 0; i < n; ++i) p[i] = rt_gelu_tanh_f32(p[i]);
 #endif
             return;
     }
@@ -155,12 +146,12 @@ static void rt_gemm_epi_apply_tile(float * __restrict__ C,
             for (; j + 16 <= nc; j += 16) {
                 __m512 vc = _mm512_loadu_ps(cr + j);
                 __m512 vz = _mm512_loadu_ps(zr + j);
-                __mmask16 m = _mm512_cmp_ps_mask(vz, vzero, _CMP_LE_OQ);
+                __mmask16 m = rt_avx512_le_zero_mask_ps(vz);
                 _mm512_storeu_ps(cr + j, _mm512_mask_mov_ps(vc, m, vzero));
             }
 #endif
             for (; j < nc; ++j) {
-                if (zr[j] <= 0.0f) cr[j] = 0.0f;
+                if (rt_f32_le_zero(zr[j])) cr[j] = 0.0f;
             }
         }
         return;
@@ -174,19 +165,17 @@ static void rt_gemm_epi_apply_tile(float * __restrict__ C,
         int64_t j = 0;
 #if defined(__AVX512F__)
         if (act == RT_EPI_RELU) {
-            __m512 vzero = _mm512_setzero_ps();
             for (; j + 16 <= nc; j += 16) {
                 __m512 v = _mm512_loadu_ps(cr + j);
                 if (br) v = _mm512_add_ps(v, _mm512_loadu_ps(br + j));
                 if (rr) v = _mm512_add_ps(v, _mm512_loadu_ps(rr + j));
-                __mmask16 m = _mm512_cmp_ps_mask(v, vzero, _CMP_NLE_UQ);
-                _mm512_storeu_ps(cr + j, _mm512_mask_mov_ps(vzero, m, v));
+                _mm512_storeu_ps(cr + j, rt_avx512_relu_ps(v));
             }
             for (; j < nc; ++j) {
                 float v = cr[j];
                 if (br) v += br[j];
                 if (rr) v += rr[j];
-                cr[j] = isnan(v) ? v : (v > 0.0f ? v : 0.0f);
+                cr[j] = rt_relu_f32(v);
             }
             continue;
         }
@@ -443,22 +432,46 @@ static inline float rt_f32_pair_finish(const RtF32PairSum *ps) {
 static inline bool rt_ln_row_stats(const float *xr, int64_t D, float eps,
                                    float *out_mu, float *out_inv_std) {
     const float d_f = (float)D;
+    /* Guard element magnitudes in integer bits before any f32 sum or square so finite wide rows
+     * (e.g. +-1e20f with zero mean) and NaN/Inf fall through to rt_ln_row_stats_wide without
+     * raising FE_OVERFLOW or FE_INVALID under FP traps. */
+    const uint32_t lim_bits = rt_f32_abs_bits(D <= 16384 ? 1.0e15f : 1.0e13f);
     RtF32PairSum ps_sum;
     rt_f32_pair_init(&ps_sum);
     int64_t j = 0;
 #if defined(__AVX512F__)
+    const __m512i vabs_mask = _mm512_set1_epi32(0x7fffffff);
+    const __m512i vlim_bits = _mm512_set1_epi32((int)lim_bits);
     for (; j + 64 <= D; j += 64) {
-        __m512 v0 = _mm512_add_ps(_mm512_loadu_ps(xr + j), _mm512_loadu_ps(xr + j + 16));
-        __m512 v1 = _mm512_add_ps(_mm512_loadu_ps(xr + j + 32), _mm512_loadu_ps(xr + j + 48));
+        __m512 a0 = _mm512_loadu_ps(xr + j);
+        __m512 a1 = _mm512_loadu_ps(xr + j + 16);
+        __m512 a2 = _mm512_loadu_ps(xr + j + 32);
+        __m512 a3 = _mm512_loadu_ps(xr + j + 48);
+        __m512i m0 = _mm512_and_si512(_mm512_castps_si512(a0), vabs_mask);
+        __m512i m1 = _mm512_and_si512(_mm512_castps_si512(a1), vabs_mask);
+        __m512i m2 = _mm512_and_si512(_mm512_castps_si512(a2), vabs_mask);
+        __m512i m3 = _mm512_and_si512(_mm512_castps_si512(a3), vabs_mask);
+        __m512i mx = _mm512_max_epu32(_mm512_max_epu32(m0, m1), _mm512_max_epu32(m2, m3));
+        if (__builtin_expect(_mm512_cmpgt_epu32_mask(mx, vlim_bits) != 0, 0)) return false;
+        __m512 v0 = _mm512_add_ps(a0, a1);
+        __m512 v1 = _mm512_add_ps(a2, a3);
         rt_f32_pair_add(&ps_sum, _mm512_reduce_add_ps(_mm512_add_ps(v0, v1)));
     }
     if (j + 16 <= D) {
         __m512 vt = _mm512_setzero_ps();
-        for (; j + 16 <= D; j += 16) vt = _mm512_add_ps(vt, _mm512_loadu_ps(xr + j));
+        for (; j + 16 <= D; j += 16) {
+            __m512 a0 = _mm512_loadu_ps(xr + j);
+            __m512i m0 = _mm512_and_si512(_mm512_castps_si512(a0), vabs_mask);
+            if (__builtin_expect(_mm512_cmpgt_epu32_mask(m0, vlim_bits) != 0, 0)) return false;
+            vt = _mm512_add_ps(vt, a0);
+        }
         rt_f32_pair_add(&ps_sum, _mm512_reduce_add_ps(vt));
     }
 #else
     for (; j + 64 <= D; j += 64) {
+        for (int64_t t = 0; t < 64; ++t) {
+            if (__builtin_expect(rt_f32_abs_bits(xr[j + t]) > lim_bits, 0)) return false;
+        }
         float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
         for (int64_t t = 0; t < 64; t += 4) {
             s0 += xr[j + t];
@@ -471,7 +484,10 @@ static inline bool rt_ln_row_stats(const float *xr, int64_t D, float eps,
 #endif
     if (j < D) {
         float tail = 0.0f;
-        for (; j < D; ++j) tail += xr[j];
+        for (; j < D; ++j) {
+            if (__builtin_expect(rt_f32_abs_bits(xr[j]) > lim_bits, 0)) return false;
+            tail += xr[j];
+        }
         rt_f32_pair_add(&ps_sum, tail);
     }
     float mu0 = rt_f32_pair_finish(&ps_sum) / d_f;
