@@ -16,6 +16,7 @@
   (import acr_pg :as pg)
   (import exp.db.types :as dbt)
   (import exp.db.store :as st)
+  (import exp.db.sql_compat :as sqlc)
   (import exp.db.acr_shard :as sh)
 
   ;; Configuration for the loopback PostgreSQL v3.0 wire server.
@@ -154,78 +155,30 @@
           ((fx< start 0) (split-ws-loop s (fx+ i 1) n i acc))
           (t (split-ws-loop s (fx+ i 1) n start acc))))))
 
-  ;; Find 0-based column index by lowercase name in ColDef list, or -1 if absent.
-  (def- find-col-idx ((cols (list dbt/ColDef)) (cname str) (i i64)) -> i64
+  ;; Detect statement separators outside SQL single-quoted strings, honoring doubled quote escapes.
+  (def- unquoted-semicolon-p ((s str) (i i64) (quoted bool)) -> bool
     (cond
-      ((null cols) -1)
-      ((equal (string-downcase (dbt/coldef-name (car cols))) cname) i)
-      (t (find-col-idx (cdr cols) cname (fx+ i 1)))))
+      ((fx>= i (len s)) nil)
+      ((fx= (at s i) 39)
+       (if (and quoted (fx< (fx+ i 1) (len s)) (fx= (at s (fx+ i 1)) 39))
+         (unquoted-semicolon-p s (fx+ i 2) quoted)
+         (unquoted-semicolon-p s (fx+ i 1) (not quoted))))
+      ((and (not quoted) (fx= (at s i) 59)) t)
+      (t (unquoted-semicolon-p s (fx+ i 1) quoted))))
 
-  ;; Sum integer values at column cidx across all rows using checked 61-bit addition.
-  (def- sum-col-loop ((rws (list dbt/DbRow)) (cidx i64) (acc i64)) -> (res/Result i64 str)
-    (if (null rws)
-      (res/Ok acc)
-      (let ((vs (dbt/dbrow-vals (car rws))))
-        (if (fx>= cidx (len vs))
-          (sum-col-loop (cdr rws) cidx acc)
-          (match (at vs cidx)
-            ((dbt/DbInt v)
-             (match (dbt/db-i64-add acc v)
-               ((res/Err e) (res/Err (dbt/db-err-msg e)))
-               ((res/Ok nxt) (sum-col-loop (cdr rws) cidx nxt))))
-            (_ (sum-col-loop (cdr rws) cidx acc)))))))
-
-  ;; Project all rows of table td into PG text rows (fails closed if row count exceeds 10,000 cap).
-  (def- rows-to-dbvals ((rws (list dbt/DbRow)) (rem i64) (acc (list (list dbt/DbVal))))
-      -> (res/Result (list (list dbt/DbVal)) str)
-    (cond
-      ((null rws) (res/Ok (reverse acc)))
-      ((fx<= rem 0) (res/Err "result exceeds 10000-row M0 cap"))
-      (t
-       (let* ((vs (dbt/dbrow-vals (car rws)))
-              (lst (vec-to-list vs 0 (len vs) nil)))
-         (rows-to-dbvals (cdr rws) (fx- rem 1) (cons lst acc))))))
-
-  ;; Convert a DbVal vector to a list in index order.
-  (def- vec-to-list ((vs (vec dbt/DbVal)) (i i64) (n i64) (acc (list dbt/DbVal))) -> (list dbt/DbVal)
-    (if (fx>= i n) (reverse acc) (vec-to-list vs (fx+ i 1) n (cons (at vs i) acc))))
-
-  ;; Collect schema column names in order.
-  (def- schema-col-names ((cs (list dbt/ColDef)) (acc (list str))) -> (list str)
-    (if (null cs) (reverse acc) (schema-col-names (cdr cs) (cons (dbt/coldef-name (car cs)) acc))))
-
-  ;; Lightweight ACR-safe Simple Query evaluator strictly requiring exact 4-token SELECT */COUNT(*)/SUM(col) FROM <table>.
+  ;; Evaluate one read-only SQL statement through the shared SQL compatibility engine.
   (def- eval-pg-simple-sql ((snap st/DbSnap) (qstr str)) -> (res/Result (pair (list str) (list (list dbt/DbVal))) str)
     (let ((toks (split-ws-loop qstr 0 (len qstr) -1 nil)))
-      (if (or (null toks) (not (equal (string-downcase (car toks)) "select")) (not (fx= (len toks) 4)))
-        (res/Err "M0 PG wire strictly supports 4-token SELECT */COUNT(*)/SUM(col) FROM <table> (no WHERE/LIMIT)")
-        (let* ((sel (string-downcase (nth 1 toks)))
-               (kw-from (string-downcase (nth 2 toks)))
-               (tname (string-downcase (nth 3 toks))))
-          (if (not (equal kw-from "from"))
-            (res/Err "expected FROM clause")
-            (match (st/db-table-by-name snap tname)
-              ((res/Err e) (res/Err (dbt/db-err-msg e)))
-              ((res/Ok td)
-               (let* ((sc (st/tabledata-schema td))
-                      (tid (dbt/tableschema-id sc))
-                      (rws (st/db-snap-all-rows snap tid)))
-                 (cond
-                   ((equal sel "*")
-                    (match (rows-to-dbvals rws 10000 nil)
-                      ((res/Err m) (res/Err m))
-                      ((res/Ok drows) (res/Ok (cons (schema-col-names (dbt/tableschema-cols sc) nil) drows)))))
-                   ((equal sel "count(*)")
-                    (res/Ok (cons (list "count") (list (list (dbt/DbInt (len rws)))))))
-                   ((and (fx> (len sel) 5) (string-eq-at sel 0 "sum(") (fx= (at sel (fx- (len sel) 1)) 41))
-                    (let* ((cname (sub sel 4 (fx- (len sel) 1)))
-                           (cidx (find-col-idx (dbt/tableschema-cols sc) cname 0)))
-                      (if (fx< cidx 0)
-                        (res/Err (cat "unknown column: " cname))
-                        (match (sum-col-loop rws cidx 0)
-                          ((res/Err m) (res/Err m))
-                          ((res/Ok tot) (res/Ok (cons (list "sum") (list (list (dbt/DbInt tot))))))))))
-                   (t (res/Err (cat "unsupported SELECT target: " sel))))))))))))
+      (if (or (null toks)
+              (not (equal (string-downcase (car toks)) "select"))
+              (unquoted-semicolon-p qstr 0 nil))
+        (res/Err "PG Simple Query accepts exactly one read-only SELECT statement")
+        (match (sqlc/db-sql-query snap qstr nil)
+          ((res/Err e) (res/Err (dbt/db-err-msg e)))
+          ((res/Ok qr)
+           (if (fx> (len (sqlc/sqlcompatresult-rows qr)) 10000)
+             (res/Err "result exceeds 10000-row cap")
+             (res/Ok (cons (sqlc/sqlcompatresult-cols qr) (sqlc/sqlcompatresult-rows qr)))))))))
 
   ;; Execute a Simple Query string against DbShard snapshot and send RowDescription + DataRows + CommandComplete + Ready.
   (def- handle-simple-query ((h i64) (shard sh/DbShard) (qstr str) (tmo i64)) -> bool (!actors !io)
