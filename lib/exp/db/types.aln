@@ -194,48 +194,56 @@
            ((fx> ba bb) 1)
            (t (cmp-bytes-loop a b (fx+ i 1) la lb)))))))
 
+  ;; Compare two IEEE-754 doubles under canonical DbVal total order (-0.0 == +0.0).
+  (def- cmp-real ((ra f64) (rb f64)) -> i64
+    (let ((fa (db-f64-finite-p ra))
+          (fb (db-f64-finite-p rb)))
+      (cond
+        ((and (not fa) (not fb)) 0)
+        ((not fa) -1)
+        ((not fb) 1)
+        (t
+         (let ((na (if (f64= ra 0.0) 0.0 ra))
+               (nb (if (f64= rb 0.0) 0.0 rb)))
+           (cond ((f64< na nb) -1) ((f64> na nb) 1) (t 0)))))))
+
   ;; Deterministic total order over DbVal (-0.0 normalizes to +0.0 for key ordering).
   (def dbval-compare ((a DbVal) (b DbVal)) -> i64
-    (let ((ta (dbval-type-tag a))
-          (tb (dbval-type-tag b)))
-      (if (not (fx= ta tb))
-        (if (fx< ta tb) -1 1)
-        (match a
-          (DbNull 0)
-          ((DbBool ba)
-           (match b
-             ((DbBool bb) (cond ((eq ba bb) 0) (ba 1) (t -1)))
-             (_ 0)))
-          ((DbInt na)
-           (match b
-             ((DbInt nb) (cond ((fx< na nb) -1) ((fx> na nb) 1) (t 0)))
-             (_ 0)))
-          ((DbReal ra)
-           (match b
-             ((DbReal rb)
-              (let ((fa (db-f64-finite-p ra))
-                    (fb (db-f64-finite-p rb)))
-                (cond
-                  ((and (not fa) (not fb)) 0)
-                  ((not fa) -1)
-                  ((not fb) 1)
-                  (t
-                   (let ((na (if (f64= ra 0.0) 0.0 ra))
-                         (nb (if (f64= rb 0.0) 0.0 rb)))
-                     (cond ((f64< na nb) -1) ((f64> na nb) 1) (t 0)))))))
-             (_ 0)))
-          ((DbText sa)
-           (match b
-             ((DbText sb) (cmp-bytes-loop sa sb 0 (len sa) (len sb)))
-             (_ 0)))
-          ((DbBytes sa)
-           (match b
-             ((DbBytes sb) (cmp-bytes-loop sa sb 0 (len sa) (len sb)))
-             (_ 0)))))))
+    (match a
+      ((DbInt na)
+       (match b
+         ((DbInt nb) (cond ((fx< na nb) -1) ((fx> na nb) 1) (t 0)))
+         (_ (if (fx< 2 (dbval-type-tag b)) -1 1))))
+      ((DbText sa)
+       (match b
+         ((DbText sb) (if (equal sa sb) 0 (cmp-bytes-loop sa sb 0 (len sa) (len sb))))
+         (_ (if (fx< 4 (dbval-type-tag b)) -1 1))))
+      ((DbReal ra)
+       (match b
+         ((DbReal rb) (cmp-real ra rb))
+         (_ (if (fx< 3 (dbval-type-tag b)) -1 1))))
+      ((DbBool ba)
+       (match b
+         ((DbBool bb) (cond ((eq ba bb) 0) (ba 1) (t -1)))
+         (_ (if (fx< 1 (dbval-type-tag b)) -1 1))))
+      (DbNull
+       (match b
+         (DbNull 0)
+         (_ -1)))
+      ((DbBytes sa)
+       (match b
+         ((DbBytes sb) (if (equal sa sb) 0 (cmp-bytes-loop sa sb 0 (len sa) (len sb))))
+         (_ 1)))))
 
   ;; Exact structural equality on DbVal under canonical key ordering.
   (def dbval-eq ((a DbVal) (b DbVal)) -> bool
-    (fx= (dbval-compare a b) 0))
+    (match a
+      ((DbInt na) (match b ((DbInt nb) (fx= na nb)) (_ nil)))
+      ((DbText sa) (match b ((DbText sb) (equal sa sb)) (_ nil)))
+      ((DbBool ba) (match b ((DbBool bb) (eq ba bb)) (_ nil)))
+      (DbNull (match b (DbNull t) (_ nil)))
+      ((DbReal ra) (match b ((DbReal rb) (fx= (cmp-real ra rb) 0)) (_ nil)))
+      ((DbBytes sa) (match b ((DbBytes sb) (equal sa sb)) (_ nil)))))
 
   ;; Canonical unambiguous string key representation for hash secondary index maps.
   (def dbval-key-str ((v DbVal)) -> str
