@@ -643,11 +643,16 @@
              (s2 (put s1 (quant/quantweight-s-handle qw) t)))
         (collect-q-handles (cdr ks) m s2))))
 
-  ;; Frees each unique handle ID in the list, returning on first error.
+  ;; Frees each unique handle ID in the list. Every free is attempted even after one fails (a stale
+  ;; handle must not leak the rest), and the first failure is returned.
   (def- free-handle-set! ((sess rt/RtSession) (hs (list i64))) -> (pair sym any) (!io !fs !net !try)
-    (if (null hs) (ok t)
+    (free-handle-set-loop sess hs (ok t)))
+
+  ;; Frees every handle in hs, keeping the first failure in acc.
+  (def- free-handle-set-loop ((sess rt/RtSession) (hs (list i64)) (acc (pair sym any))) -> (pair sym any) (!io !fs !net !try)
+    (if (null hs) acc
       (let ((r (rt/rt-free sess (car hs))))
-        (if (not (ok-p r)) r (free-handle-set! sess (cdr hs))))))
+        (free-handle-set-loop sess (cdr hs) (if (and (ok-p acc) (not (ok-p r))) r acc)))))
 
   ;; Frees all handles owned by ModelWeights, deduplicating tied embed/lm_head aliases.
   (def infer-free-weights! ((sess rt/RtSession) (mw ModelWeights)) -> (pair sym any) (!io !fs !net !try)
@@ -655,13 +660,11 @@
                                        (modelweights-fp-handles mw) (map)))
            (q-set (collect-q-handles (map-keys (modelweights-q-weights mw))
                                      (modelweights-q-weights mw) (map)))
-           (rq (free-handle-set! sess (map-keys q-set))))
-      (cond
-        ((not (ok-p rq)) rq)
-        ((modelweights-owns-handles mw)
-         (free-handle-set! sess (map-keys fp-set)))
-        ;; Caller-owned resident handles survive, but uploads made by the binding never leak.
-        (t (free-handle-set! sess (map-keys (modelweights-uploaded mw)))))))
+           (rq (free-handle-set! sess (map-keys q-set)))
+           ;; Caller-owned resident handles survive, but uploads made by the binding never leak. Both sets
+           ;; are always freed: a failed quantized free must not leak the fp handles.
+           (rf (free-handle-set! sess (map-keys (if (modelweights-owns-handles mw) fp-set (modelweights-uploaded mw))))))
+      (if (not (ok-p rq)) rq rf)))
 
   ;; Frees all handles owned by LoraAdapterWeights (always its own uploads), deduplicating.
   (def infer-free-lora! ((sess rt/RtSession) (lw LoraAdapterWeights)) -> (pair sym any) (!io !fs !net !try)

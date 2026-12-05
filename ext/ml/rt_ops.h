@@ -351,19 +351,110 @@ static void rt_int_unary(RtUnaryOp uop, const RtSlot *in, RtSlot *out, int64_t n
     }
 }
 
-/* Scalar f32 SiLU/GELU (vector-lane fallbacks and tails). Infinite inputs take the
- * limits (silu(-inf) == gelu(-inf) == 0, +inf -> +inf) instead of -inf * 0 == NaN. */
-static inline float rt_silu_f32(float x) {
+/* libm f32 SiLU/GELU: the whole function on builds without AVX-512 and, with AVX-512, only the
+ * lanes outside the polynomial range (|x| > 87 for SiLU, |x| > 12 for GELU, or NaN). Infinite
+ * inputs take the limits (silu(-inf) == gelu(-inf) == 0, +inf -> +inf) instead of -inf * 0 == NaN. */
+/* |x|'s IEEE bit pattern: for non-negative floats the integer order is the numeric order, and every
+ * NaN or infinity sorts above every finite value, so range tests on it never touch the FPU (a compiler
+ * may turn a quiet FP compare into a signaling one, raising FE_INVALID on NaN). */
+static inline uint32_t rt_f32_abs_bits(float x) {
+    uint32_t u;
+    memcpy(&u, &x, sizeof u);
+    return u & 0x7fffffffu;
+}
+
+static inline float rt_silu_libm_f32(float x) {
+    if (rt_f32_abs_bits(x) > 0x7f800000u) return x;  /* NaN propagates without FE_INVALID */
     if (isinf(x)) return x > 0.0f ? x : 0.0f;
     float s = x >= 0.0f ? (1.0f / (1.0f + expf(-x))) : (expf(x) / (1.0f + expf(x)));
     return x * s;
 }
 
-static inline float rt_gelu_f32(float x) {
+static inline float rt_gelu_libm_f32(float x) {
     static const float INV_SQRT2_F = 0.7071067811865475f;
+    if (rt_f32_abs_bits(x) > 0x7f800000u) return x;
     if (isinf(x)) return x > 0.0f ? x : 0.0f;
     return (x < -2.0f) ? (0.5f * x * erfcf(-x * INV_SQRT2_F))
                        : (0.5f * x * (1.0f + erff(x * INV_SQRT2_F)));
+}
+
+#if defined(__AVX512F__)
+/* SiLU of 16 lanes through the polynomial exp; a lane's result is meaningful only for |x| <= 87. */
+static inline __m512 rt_avx512_silu_poly_ps(__m512 vx) {
+    const __m512 vone = _mm512_set1_ps(1.0f);
+    __m512 ax = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(vx), _mm512_set1_epi32(0x7fffffff)));
+    __m512 e = rt_avx512_exp_ps(_mm512_mul_ps(_mm512_set1_ps(-1.0f), ax));
+    __m512 inv = _mm512_div_ps(vone, _mm512_add_ps(vone, e));
+    __mmask16 neg = _mm512_cmp_ps_mask(vx, _mm512_setzero_ps(), _CMP_LT_OQ);
+    return _mm512_mul_ps(vx, _mm512_mask_mov_ps(inv, neg, _mm512_mul_ps(e, inv)));
+}
+
+/* Erf-form GELU of 16 lanes (A&S 7.1.26 erfc approximation times the polynomial exp); a lane's result
+ * is meaningful only for |x| <= 12. */
+static inline __m512 rt_avx512_gelu_poly_ps(__m512 vx) {
+    const __m512 vone = _mm512_set1_ps(1.0f);
+    __m512 ax = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(vx), _mm512_set1_epi32(0x7fffffff)));
+    __m512 y = _mm512_mul_ps(ax, _mm512_set1_ps(0.7071067811865475f));
+    __m512 t = _mm512_div_ps(vone, _mm512_add_ps(vone, _mm512_mul_ps(_mm512_set1_ps(0.3275911f), y)));
+    __m512 poly = _mm512_add_ps(_mm512_mul_ps(_mm512_set1_ps(1.061405429f), t), _mm512_set1_ps(-1.453152027f));
+    poly = _mm512_add_ps(_mm512_mul_ps(poly, t), _mm512_set1_ps(1.421413741f));
+    poly = _mm512_add_ps(_mm512_mul_ps(poly, t), _mm512_set1_ps(-0.284496736f));
+    poly = _mm512_add_ps(_mm512_mul_ps(poly, t), _mm512_set1_ps(0.254829592f));
+    poly = _mm512_mul_ps(poly, t);
+    __m512 erfc_y = _mm512_mul_ps(poly, rt_avx512_exp_ps(_mm512_mul_ps(_mm512_set1_ps(-1.0f), _mm512_mul_ps(y, y))));
+    __mmask16 neg = _mm512_cmp_ps_mask(vx, _mm512_setzero_ps(), _CMP_LT_OQ);
+    __m512 factor = _mm512_mask_mov_ps(_mm512_sub_ps(_mm512_set1_ps(2.0f), erfc_y), neg, erfc_y);
+    return _mm512_mul_ps(_mm512_mul_ps(_mm512_set1_ps(0.5f), vx), factor);
+}
+
+/* Lanes of vx whose |x| exceeds lim, or that are NaN (outside the polynomial's range), compared on
+ * the bit patterns (see rt_f32_abs_bits) so no NaN lane can raise FE_INVALID. */
+static inline __mmask16 rt_avx512_out_of_range(__m512 vx, float lim) {
+    __m512i abits = _mm512_and_si512(_mm512_castps_si512(vx), _mm512_set1_epi32(0x7fffffff));
+    return _mm512_cmpgt_epi32_mask(abits, _mm512_set1_epi32((int)rt_f32_abs_bits(lim)));
+}
+
+/* Replaces the bad lanes of r with f of the matching lanes of vx, keeping every other lane of r. */
+static inline __m512 rt_avx512_fix_lanes_ps(__m512 r, __m512 vx, __mmask16 bad, float (*f)(float)) {
+    float lanes[16];
+    _mm512_storeu_ps(lanes, vx);
+    for (int j = 0; j < 16; ++j)
+        if ((bad >> j) & 1u) lanes[j] = f(lanes[j]);
+    return _mm512_mask_loadu_ps(r, bad, lanes);
+}
+
+/* Lane-wise SiLU / GELU: every lane is a function of its own input alone (the polynomial in range,
+ * libm outside it), so an element's value never depends on its flat offset or its neighbours. The
+ * out-of-range lanes are zeroed before the polynomial runs, so +-Inf, +-FLT_MAX or NaN never reach it
+ * (no spurious FE_INVALID / FE_OVERFLOW, hence no SIGFPE under FP traps); libm fills them afterwards. */
+static inline __m512 rt_avx512_silu_ps(__m512 vx) {
+    __mmask16 bad = rt_avx512_out_of_range(vx, 87.0f);
+    __m512 r = rt_avx512_silu_poly_ps(_mm512_mask_mov_ps(vx, bad, _mm512_setzero_ps()));
+    return __builtin_expect(bad == 0, 1) ? r : rt_avx512_fix_lanes_ps(r, vx, bad, rt_silu_libm_f32);
+}
+
+static inline __m512 rt_avx512_gelu_ps(__m512 vx) {
+    __mmask16 bad = rt_avx512_out_of_range(vx, 12.0f);
+    __m512 r = rt_avx512_gelu_poly_ps(_mm512_mask_mov_ps(vx, bad, _mm512_setzero_ps()));
+    return __builtin_expect(bad == 0, 1) ? r : rt_avx512_fix_lanes_ps(r, vx, bad, rt_gelu_libm_f32);
+}
+#endif
+
+/* Scalar f32 SiLU/GELU equal to one lane of the AVX-512 kernels above, so the scalar tails and
+ * per-element fallbacks of EW_UNARY, GEMM_EPI, EW_CHAIN and CPU_FUSED plans all match their vector
+ * bodies bit for bit (a [1, d] row equals that row inside [m, d] for any d). libm without AVX-512. */
+static inline float rt_silu_f32(float x) {
+#if defined(__AVX512F__)
+    if (rt_f32_abs_bits(x) <= rt_f32_abs_bits(87.0f)) return _mm_cvtss_f32(_mm512_castps512_ps128(rt_avx512_silu_poly_ps(_mm512_set1_ps(x))));
+#endif
+    return rt_silu_libm_f32(x);
+}
+
+static inline float rt_gelu_f32(float x) {
+#if defined(__AVX512F__)
+    if (rt_f32_abs_bits(x) <= rt_f32_abs_bits(12.0f)) return _mm_cvtss_f32(_mm512_castps512_ps128(rt_avx512_gelu_poly_ps(_mm512_set1_ps(x))));
+#endif
+    return rt_gelu_libm_f32(x);
 }
 
 static bool rt_op_ew_unary(RtState *st, const char *op, const RtSlot *in, uint64_t *out_h,
@@ -453,6 +544,9 @@ static bool rt_op_ew_unary(RtState *st, const char *op, const RtSlot *in, uint64
                 for (; i < n; ++i) op_p[i] = 1.0f / sqrtf(ip[i]);
                 break;
             }
+            /* exp, tanh and sigmoid keep the 16-lane polynomial body with a libm tail and whole-group libm
+             * fallback: CPU_FUSED plans (rt_plan.h rt_cpu_fused_scalar/rt_cpu_fused_activation) mirror
+             * exactly this grouping bit for bit, so the two must switch to lane-wise kernels together. */
             case UOP_EXP: {
 #if defined(__AVX512F__)
                 __m512i vabs_mask = _mm512_set1_epi32(0x7fffffff);
@@ -548,24 +642,13 @@ static bool rt_op_ew_unary(RtState *st, const char *op, const RtSlot *in, uint64
             }
             case UOP_SILU: {
 #if defined(__AVX512F__)
-                __m512i vabs_mask = _mm512_set1_epi32(0x7fffffff);
-                __m512 vlim = _mm512_set1_ps(87.0f);
-                __m512 vzero = _mm512_setzero_ps();
-                __m512 vone = _mm512_set1_ps(1.0f);
-                __m512 vm1 = _mm512_set1_ps(-1.0f);
-                for (; i + 16 <= n; i += 16) {
-                    __m512 vx = _mm512_loadu_ps(ip + i);
-                    __m512 ax = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(vx), vabs_mask));
-                    __mmask16 bad = _mm512_cmp_ps_mask(ax, vlim, _CMP_NLE_UQ);
-                    if (__builtin_expect(bad == 0, 1)) {
-                        __m512 e = rt_avx512_exp_ps(_mm512_mul_ps(vm1, ax));
-                        __m512 inv = _mm512_div_ps(vone, _mm512_add_ps(vone, e));
-                        __mmask16 neg = _mm512_cmp_ps_mask(vx, vzero, _CMP_LT_OQ);
-                        __m512 s = _mm512_mask_mov_ps(inv, neg, _mm512_mul_ps(e, inv));
-                        _mm512_storeu_ps(op_p + i, _mm512_mul_ps(vx, s));
-                    } else {
-                        for (int64_t j = 0; j < 16; ++j) op_p[i + j] = rt_silu_f32(ip[i + j]);
-                    }
+                for (; i + 16 <= n; i += 16)
+                    _mm512_storeu_ps(op_p + i, rt_avx512_silu_ps(_mm512_loadu_ps(ip + i)));
+                if (i < n) {
+                    /* The < 16 tail runs the same lane-wise kernel under a mask. */
+                    __mmask16 m = (__mmask16)((1u << (unsigned)(n - i)) - 1u);
+                    _mm512_mask_storeu_ps(op_p + i, m, rt_avx512_silu_ps(_mm512_maskz_loadu_ps(m, ip + i)));
+                    i = n;
                 }
 #endif
                 for (; i < n; ++i) op_p[i] = rt_silu_f32(ip[i]);
@@ -573,40 +656,12 @@ static bool rt_op_ew_unary(RtState *st, const char *op, const RtSlot *in, uint64
             }
             case UOP_GELU: {
 #if defined(__AVX512F__)
-                static const float INV_SQRT2_F = 0.7071067811865475f;
-                __m512i vabs_mask = _mm512_set1_epi32(0x7fffffff);
-                __m512 vlim = _mm512_set1_ps(12.0f);
-                __m512 vzero = _mm512_setzero_ps();
-                __m512 vhalf = _mm512_set1_ps(0.5f);
-                __m512 vone = _mm512_set1_ps(1.0f);
-                __m512 vtwo = _mm512_set1_ps(2.0f);
-                __m512 vm1 = _mm512_set1_ps(-1.0f);
-                __m512 vinv_s2 = _mm512_set1_ps(INV_SQRT2_F);
-                __m512 vp = _mm512_set1_ps(0.3275911f);
-                __m512 va1 = _mm512_set1_ps(0.254829592f);
-                __m512 va2 = _mm512_set1_ps(-0.284496736f);
-                __m512 va3 = _mm512_set1_ps(1.421413741f);
-                __m512 va4 = _mm512_set1_ps(-1.453152027f);
-                __m512 va5 = _mm512_set1_ps(1.061405429f);
-                for (; i + 16 <= n; i += 16) {
-                    __m512 vx = _mm512_loadu_ps(ip + i);
-                    __m512 ax = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(vx), vabs_mask));
-                    __mmask16 bad = _mm512_cmp_ps_mask(ax, vlim, _CMP_NLE_UQ);
-                    if (__builtin_expect(bad == 0, 1)) {
-                        __m512 y = _mm512_mul_ps(ax, vinv_s2);
-                        __m512 t = _mm512_div_ps(vone, _mm512_add_ps(vone, _mm512_mul_ps(vp, y)));
-                        __m512 poly = _mm512_add_ps(_mm512_mul_ps(va5, t), va4);
-                        poly = _mm512_add_ps(_mm512_mul_ps(poly, t), va3);
-                        poly = _mm512_add_ps(_mm512_mul_ps(poly, t), va2);
-                        poly = _mm512_add_ps(_mm512_mul_ps(poly, t), va1);
-                        poly = _mm512_mul_ps(poly, t);
-                        __m512 erfc_y = _mm512_mul_ps(poly, rt_avx512_exp_ps(_mm512_mul_ps(vm1, _mm512_mul_ps(y, y))));
-                        __mmask16 neg = _mm512_cmp_ps_mask(vx, vzero, _CMP_LT_OQ);
-                        __m512 factor = _mm512_mask_mov_ps(_mm512_sub_ps(vtwo, erfc_y), neg, erfc_y);
-                        _mm512_storeu_ps(op_p + i, _mm512_mul_ps(_mm512_mul_ps(vhalf, vx), factor));
-                    } else {
-                        for (int64_t j = 0; j < 16; ++j) op_p[i + j] = rt_gelu_f32(ip[i + j]);
-                    }
+                for (; i + 16 <= n; i += 16)
+                    _mm512_storeu_ps(op_p + i, rt_avx512_gelu_ps(_mm512_loadu_ps(ip + i)));
+                if (i < n) {
+                    __mmask16 m = (__mmask16)((1u << (unsigned)(n - i)) - 1u);
+                    _mm512_mask_storeu_ps(op_p + i, m, rt_avx512_gelu_ps(_mm512_maskz_loadu_ps(m, ip + i)));
+                    i = n;
                 }
 #endif
                 for (; i < n; ++i) op_p[i] = rt_gelu_f32(ip[i]);
@@ -3891,11 +3946,16 @@ static inline RtQgemmImpl rt_qgemm_select_impl_env(void) {
 }
 
 /* The SIMD tier is fixed for the daemon's lifetime, so resolve ALIEN_ML_QGEMM_IMPL once instead of
- * scanning the environment on every QGEMM (only the single dispatch thread calls this). */
+ * scanning the environment on every QGEMM. The cache is atomic so a call from any thread is race-free;
+ * a race only recomputes the same value. */
 static inline RtQgemmImpl rt_qgemm_select_impl(void) {
-    static int cached = -1;
-    if (cached < 0) cached = (int)rt_qgemm_select_impl_env();
-    return (RtQgemmImpl)cached;
+    static _Atomic int cached = -1;
+    int v = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (v < 0) {
+        v = (int)rt_qgemm_select_impl_env();
+        atomic_store_explicit(&cached, v, memory_order_relaxed);
+    }
+    return (RtQgemmImpl)v;
 }
 
 /* Work (multiply-accumulates or equivalent) below which a QGEMM, PAGED_ATTN, or KV_POOL_APPLY runs
@@ -4449,7 +4509,7 @@ static void rt_qgemm_q8_m1_avx512(const float *a, const int8_t *wi, const float 
 /* q8_vnni M == 1 over columns [n0, n1). dpbusd(w ^ 0x80, a_s8) sums (w + 128) * a_q, so each dot is
  * that minus 128 * sum(a_q): the same integer as the reference sum(a_u8 * w) - 128 * sum(w), hence
  * bit-identical outputs, with one dpbusd per 64 weights instead of two and an 8-column transposed
- * reduction. Per-chunk int32 lanes stay below 2^31 for K chunks of 16384 (|(w+128) * a| <= 32385). */
+ * reduction. Per-chunk int32 lanes stay below 2^31 for K chunks of 16384 (|(w+128) * a| <= 32640). */
 static void rt_qgemm_vnni_m1_avx512(const uint8_t *au, const int8_t *wi, const float *sw, float *crow,
                                     int64_t k, int64_t n0, int64_t n1, double as) {
     const int64_t CHUNK = 16384;
