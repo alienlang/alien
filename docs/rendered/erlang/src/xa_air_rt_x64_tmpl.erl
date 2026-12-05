@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 39 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 46 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_m4b_tmpl_corrupt/0, xa_air_m4b_tmpl_b64_val/1, xa_air_m4b_tmpl_lut/2, xa_air_m4b_tmpl_ch/3, xa_air_m4b_tmpl_idx/3, xa_air_m4b_tmpl_num_loop/4, xa_air_m4b_tmpl_num/3, xa_air_m4b_tmpl_digits_p/3, xa_air_m4b_tmpl_int/3, xa_air_m4b_tmpl_tok_end/3, xa_air_m4b_tmpl_w48/3, xa_air_m4b_tmpl_wpart/6, xa_air_m4b_tmpl_run_len/2, xa_air_m4b_tmpl_run/5, xa_air_m4b_tmpl_bytes/4, xa_air_m4b_tmpl_words/4, xa_air_m4b_tmpl_pieces/5, xa_air_m4b_tmpl_records/8, xa_air_m4b_tmpl_max_shards/0, xa_air_m4b_tmpl_shard/5, xa_air_m4b_tmpl_index_loop/6, xa_air_m4b_tmpl_index/1, xa_air_m4b_tmpl_find/3, xa_air_m4b_tmpl_align_op_p/1, xa_air_m4b_tmpl_align_p/1, xa_air_m4b_tmpl_align/1, xa_air_m4b_cmod_set_id/2, xa_air_m4b_tmpl_event/7, xa_air_m4b_tmpl_events/8, xa_air_m4b_tmpl_label/3, xa_air_m4b_tmpl_bclos/6, xa_air_m4b_tmpl_defs/9, xa_air_m4b_tmpl_data_ins/6, xa_air_m4b_tmpl_data/7, xa_air_m4b_tmpl_code/8, xa_air_m4b_tmpl_link/5, xa_air_m4b_tmpl_texts/0, xa_air_m4b_tmpl_any_text_p/1, xa_air_m4b_tmpl_have_p/0]).
+-export([xa_air_m4b_tmpl_corrupt/0, xa_air_m4b_tmpl_b64_val/1, xa_air_m4b_tmpl_lut/2, xa_air_m4b_tmpl_ch/3, xa_air_m4b_tmpl_idx/3, xa_air_m4b_tmpl_num_loop/4, xa_air_m4b_tmpl_num/3, xa_air_m4b_tmpl_digits_p/3, xa_air_m4b_tmpl_int/3, xa_air_m4b_tmpl_tok_end/3, xa_air_m4b_tmpl_w48/3, xa_air_m4b_tmpl_wpart/6, xa_air_m4b_tmpl_run_len/2, xa_air_m4b_tmpl_run/5, xa_air_m4b_tmpl_bytes/4, xa_air_m4b_tmpl_words/4, xa_air_m4b_tmpl_pieces/5, xa_air_m4b_tmpl_records/8, xa_air_m4b_tmpl_max_shards/0, xa_air_m4b_tmpl_shard/5, xa_air_m4b_tmpl_index_loop/6, xa_air_m4b_tmpl_index/1, xa_air_m4b_tmpl_find/3, xa_air_m4b_tmpl_align_op_p/1, xa_air_m4b_tmpl_align_p/1, xa_air_m4b_tmpl_align/1, xa_air_m4b_cmod_set_id/2, xa_air_m4b_tmpl_event/7, xa_air_m4b_tmpl_events/8, xa_air_m4b_tmpl_label/3, xa_air_m4b_tmpl_bclos/6, xa_air_m4b_tmpl_defs/9, xa_air_m4b_tmpl_data_ins/6, xa_air_m4b_tmpl_data/7, xa_air_m4b_tmpl_skip_deps/3, xa_air_m4b_tmpl_push_deps/6, xa_air_m4b_tmpl_deps/3, xa_air_m4b_tmpl_code/8, xa_air_m4b_tmpl_link/5, xa_air_m4b_tmpl_texts/0, xa_air_m4b_tmpl_any_text_p/1, xa_air_m4b_tmpl_have_p/0, xa_air_m4b_full_runtime_ref_p/1, xa_air_m4b_any_full_runtime_ref_p/1, xa_air_m4b_mod_uses_jit_p/2, xa_air_m4b_unbacked_jit_roots/3]).
 
 %% Abort an air-m4b compile on a malformed template table instead of linking wrong code.
 xa_air_m4b_tmpl_corrupt() ->
@@ -486,6 +486,59 @@ xa_air_m4b_tmpl_data(Lut, S, I, End, Dict, Labels, Mod) ->
             )
     end.
 
+%% Locate the end of the optional dependency token at record offset i.
+xa_air_m4b_tmpl_skip_deps(S, I, End) ->
+    case ((I < End) andalso (al_at(S, I) =:= 94)) of
+        true -> al_wrap((xa_air_m4b_tmpl_tok_end(S, I, End) + 1));
+        false -> I
+    end.
+
+%% Prepend decoded dependencies to the link worklist; all tokens are compiler-generated label indices.
+xa_air_m4b_tmpl_push_deps(Lut, Dict, S, I, End, Wl) ->
+    case (I =:= End) of
+        true -> Wl;
+        false -> case (al_wrap((I + 2)) > End) of
+            true -> xa_air_m4b_tmpl_corrupt();
+            false -> xa_air_m4b_tmpl_push_deps(
+                Lut,
+                Dict,
+                S,
+                al_wrap((I + 2)),
+                End,
+                al_cons(al_at(Dict, xa_air_m4b_tmpl_idx(Lut, S, I)), Wl)
+            )
+        end
+    end.
+
+%% Read a routine's target-specific dependency prefix without decoding code, data, or events.
+%% A missing record/prefix (live bootstrap or an older table) requires the raw-body scanner.
+xa_air_m4b_tmpl_deps(Index, Name, Wl) ->
+    Start = case (Index =:= nil orelse Index =:= []) of
+        true -> nil;
+        false -> xa_sb_get_val(Name, al_at(Index, 3))
+    end,
+    case (Start =:= nil orelse Start =:= []) of
+        true -> nil;
+        false ->
+            Sub = al_at(al_at(Index, 0), (Start band 15)),
+            S = al_at(Sub, 0),
+            Off = (Start bsr 4),
+            End = string_find(S, "\n", Off),
+            I = al_wrap((xa_air_m4b_tmpl_tok_end(S, al_wrap((Off + 3)), End) + 1)),
+            case ((I < End) andalso (al_at(S, I) =:= 94)) of
+                true ->
+                    al_cons(true, xa_air_m4b_tmpl_push_deps(
+    al_at(Index, 4),
+    al_at(Sub, 1),
+    S,
+    al_wrap((I + 1)),
+    xa_air_m4b_tmpl_tok_end(S, I, End),
+    Wl
+));
+                false -> nil
+            end
+    end.
+
 %% Append a record's code runs, pool pieces and deferred rel32 references at the chunk position, reading the labels
 %% and pool of the record's own shard sub-index. Returns (pos . acc).
 xa_air_m4b_tmpl_code(Lut, S, I, End, Sub, Pos, Labels, Acc) ->
@@ -554,7 +607,16 @@ xa_air_m4b_tmpl_link(Index, Start, Mod, Sst, Sdefs) ->
     H = al_wrap((Off + 3)),
     Hend = xa_air_m4b_tmpl_tok_end(S, H, End),
     Kind = al_at(S, H),
-    Ev = xa_air_m4b_tmpl_events(Lut, S, al_wrap((Hend + 1)), End, Dict, 1, Mod, nil),
+    Ev = xa_air_m4b_tmpl_events(
+        Lut,
+        S,
+        xa_air_m4b_tmpl_skip_deps(S, al_wrap((Hend + 1)), End),
+        End,
+        Dict,
+        1,
+        Mod,
+        nil
+    ),
     Labels = al_nth(2, Ev),
     Bc = xa_air_m4b_tmpl_bclos(Lut, S, al_car(Ev), End, Dict, nil),
     Sst1 = case (Kind =:= 65) of
@@ -607,6 +669,48 @@ xa_air_m4b_tmpl_any_text_p(Texts) ->
 %% Test whether an air-m4b compile can link preassembled records instead of lowering the whole runtime.
 xa_air_m4b_tmpl_have_p() ->
     xa_air_m4b_tmpl_any_text_p(xa_air_m4b_tmpl_texts()).
+
+%% An xa-jit-call reference by itself does not make a standalone ELF a JIT host. It checks the
+%% immutable export table for xa-jit-compile BEFORE building or consuming the runtime symbol table.
+%% Keep the builtin itself (and its diagnostic) via normal reachability. Any compiler hook or other
+%% JIT/sandbox capability still takes the full-runtime path.
+xa_air_m4b_full_runtime_ref_p(Ref) ->
+    case al_truthy(xa_air_rt_jit_ref_p(Ref)) of
+        true ->
+            ((not (Ref =:= "rt_b_xa_jit_call")) andalso (not (Ref =:= "rt_clo_xa_jit_call")));
+        false -> nil
+    end.
+
+%% Detect runtime references that require the reflective export table, not just a JIT-related name.
+xa_air_m4b_any_full_runtime_ref_p(Refs) ->
+    case (Refs =:= nil orelse Refs =:= []) of
+        true -> nil;
+        false -> case al_truthy(xa_air_m4b_full_runtime_ref_p(al_car(Refs))) of
+            true -> true;
+            false -> xa_air_m4b_any_full_runtime_ref_p(al_cdr(Refs))
+        end
+    end.
+
+%% Use the same policy in unfused AIR-L compiles, retaining the full set for embedded compiler hooks.
+xa_air_m4b_mod_uses_jit_p(Lmod, Bclos) ->
+    case xa_air_rt_any_jit_fn_p(xa_air_mod_funcs(Lmod)) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case xa_air_m4b_any_full_runtime_ref_p(xa_air_rt_shake_scan_mod_fns(xa_air_mod_funcs(Lmod), nil)) of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    xa_air_m4b_any_full_runtime_ref_p(Bclos)
+            end
+    end.
+
+%% Keep the original CLI and worker implementations when just the unavailable xa-jit-call path is
+%% linked: --jit-aln must still report the no-compiler diagnostic and sandbox-worker retain its ABI.
+xa_air_m4b_unbacked_jit_roots(Refs, Bclos, Roots) ->
+    case (al_truthy(xa_air_rt_m4b_str_in_p("rt_b_xa_jit_call", Refs)) orelse
+        al_truthy(xa_air_rt_m4b_str_in_p("rt_clo_xa_jit_call", Bclos))) of
+        true -> ["rt_sandbox_worker_main" | ["rt_w2s_jit_cli_exec" | al_cons("rt_w2s_jit_cli_cleanup", Roots)]];
+        false -> Roots
+    end.
 
 %% Alien semantics helpers
 

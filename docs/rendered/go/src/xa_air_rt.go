@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 306 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 309 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -19000,10 +19000,9 @@ func xaAirRtDropPalData(forms any, palM any, acc any) any {
 	}
 }
 
-// Pre-shakes raw merged runtime routines WITHOUT lowering them, returning (data kept-rforms sigs full-lbl-map)
-// so callers can lower the kept routines lazily (e.g. inside parallel codegen workers). Static targets also drop
-// the PAL-only data forms.
-func xaAirRtShakenRawFromRefs(target any, uRefs any, extraRoots any) any {
+// Select reachable raw routines and, for static x86 ELFs only, their portable data pre-interns (also dropping PAL-only
+// data on static targets), keeping complete signatures and function label map for lowering and lookup.
+func xaAirRtShakenRawFromRefsOpts(target any, uRefs any, extraRoots any, trimData any, index any) any {
 	forms := xaAirRtFullMergedForms()
 	maps := xaAirRtRawBuildMapsAndLbls(
 		forms,
@@ -19050,11 +19049,16 @@ func xaAirRtShakenRawFromRefs(target any, uRefs any, extraRoots any) any {
 	}
 	wl0 := xaRevPrepend(errRoots, xaRevPrepend(coreRoots, xaRevPrepend(extraRoots, uRefs)))
 	bcloTbl := xaAirRtBcloTable()
-	visited := xaAirRtRawWorklist(wl0, map[any]any{}, aliasM, bodyM, target, bcloTbl)
+	visited := func() any { if alTruthy(trimData) { return xaAirRtRawWorklistIndexed(wl0, map[any]any{}, aliasM, bodyM, target, bcloTbl, index) }; return xaAirRtRawWorklist(wl0, map[any]any{}, aliasM, bodyM, target, bcloTbl) }()
 	keptForms0 := xaAirRtRawFilterForms(forms, visited, nil)
 	keptForms := func() any { if alTruthy(xaAirRtStaticTargetP(target)) { return xaAirRtDropPalData(keptForms0, xaAirRtPalDataLabelSet(xaAirRtPalData(), map[any]any{}), nil) }; return keptForms0 }()
 	dr := xaAirRtSplitModItems(keptForms, nil, nil)
-	return []any{alHead(dr), alTail(dr), sigs, lblMap}
+	return []any{
+		func() any { if alTruthy(trimData) { return xaAirRtRawLiveData(alHead(dr), visited, nil) }; return alHead(dr) }(),
+		alTail(dr),
+		sigs,
+		lblMap,
+	}
 }
 
 // Pre-shakes raw merged runtime routines before lowering to skip dead routines, returning (rt-mod . full-lbl-map).
@@ -20478,5 +20482,57 @@ func xaAirRtEmitRoutineGroups(order any, byName any, acc any) any {
 func xaAirRtMergeRoutineGroupsIndexed(groups any) any {
 	indexed := xaAirRtIndexRoutineGroups(groups, nil, map[any]any{}, nil)
 	return xaAirRtEmitRoutineGroups(alTail(indexed), alHead(indexed), nil)
+}
+
+// Pre-shake raw merged runtime routines for backends that need all portable data records.
+func xaAirRtShakenRawFromRefs(target any, uRefs any, extraRoots any) any {
+	return xaAirRtShakenRawFromRefsOpts(target, uRefs, extraRoots, nil, nil)
+}
+
+// Compute raw runtime reachability, also recording references to non-routine labels for static-data liveness.
+func xaAirRtRawWorklistIndexed(wl any, visited any, aliasM any, bodyM any, target any, bcloTbl any, index any) any {
+	if (wl == nil) {
+		return visited
+	} else {
+		sym := alHead(wl)
+		rest := alTail(wl)
+		canon := func() any { if stringp(sym) { return xaSbGetVal(sym, aliasM) }; return nil }()
+		key := func() any { if (canon == nil) { return sym }; return canon }()
+		if ((!stringp(key)) || alTruthy(xaSbHasP(key, visited))) {
+			return xaAirRtRawWorklistIndexed(rest, visited, aliasM, bodyM, target, bcloTbl, index)
+		} else {
+			visited1 := xaSbPut(key, true, visited)
+			deps := func() any { if (canon == nil) { return nil }; return xaAirM4bTmplDeps(index, canon, rest) }()
+			next := func() any {
+				if (canon == nil) {
+					clo := func() any { if ((alLen(key) >= 7) && alEqual(alSub(key, 0, 7), "rt_clo_")) { return xaSbGetVal(key, bcloTbl) }; return nil }()
+					if (clo == nil) {
+						return rest
+					} else {
+						return alCons(alHead(clo), rest)
+					}
+				} else if alTruthy(deps) {
+					return alTail(deps)
+				} else {
+					return xaAirRtRawScanBody(xaSbGetVal(canon, bodyM), target, bcloTbl, rest)
+				}
+			}()
+			return xaAirRtRawWorklistIndexed(next, visited1, aliasM, bodyM, target, bcloTbl, index)
+		}
+	}
+}
+
+// Filter portable data by label; only data referenced by a kept routine needs eager interning in a static ELF.
+func xaAirRtRawLiveData(data any, visited any, acc any) any {
+	if (data == nil) {
+		return reverse(acc)
+	} else {
+		item := alHead(data)
+		return xaAirRtRawLiveData(
+			alTail(data),
+			visited,
+			func() any { if alTruthy(xaSbHasP(alHead(item), visited)) { return alCons(item, acc) }; return acc }(),
+		)
+	}
 }
 

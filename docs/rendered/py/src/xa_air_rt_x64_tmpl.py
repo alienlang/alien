@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 39 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 46 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -9,6 +9,21 @@ def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
+def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand
+def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
+    if a is b: return True
+    if (a is None or a is False) and (b is None or b is False): return True
+    if type(a) is not type(b): return None
+    if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
+    if isinstance(a, dict):
+        if len(a) != len(b): return None
+        bm = {(type(bk), bk): (bk, bv) for bk, bv in b.items()}
+        for k, v in a.items():
+            hit = bm.get((type(k), k))
+            if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
+        return True
+    if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
+    return True if a == b else None
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
@@ -359,6 +374,42 @@ def xa_air_m4b_tmpl_data(lut, s, i, end, dict_2, labels, mod):
         j = xa_air_m4b_tmpl_tok_end(s, i, end)
         return xa_air_m4b_tmpl_data(lut, s, al_wrap((j + 1)), end, dict_2, labels, xa_cmod_emit_data(xa_air_m4b_tmpl_data_ins(lut, s, i, j, dict_2, labels), mod))
 
+# Locate the end of the optional dependency token at record offset i.
+def xa_air_m4b_tmpl_skip_deps(s, i, end):
+    if ((i < end) and al_num_eq(al_at(s, i), 94)):
+        return al_wrap((xa_air_m4b_tmpl_tok_end(s, i, end) + 1))
+    else:
+        return i
+
+# Prepend decoded dependencies to the link worklist; all tokens are compiler-generated label indices.
+def xa_air_m4b_tmpl_push_deps(lut, dict_2, s, i, end, wl):
+    if al_num_eq(i, end):
+        return wl
+    elif (al_wrap((i + 2)) > end):
+        return xa_air_m4b_tmpl_corrupt()
+    else:
+        return xa_air_m4b_tmpl_push_deps(lut, dict_2, s, al_wrap((i + 2)), end, cons(al_at(dict_2, xa_air_m4b_tmpl_idx(lut, s, i)), wl))
+
+# Read a routine's target-specific dependency prefix without decoding code, data, or events.
+# A missing record/prefix (live bootstrap or an older table) requires the raw-body scanner.
+def xa_air_m4b_tmpl_deps(index, name, wl):
+    start = (None if (index is None) else xa_sb_get_val(name, al_at(index, 3)))
+    if (start is None):
+        return None
+    else:
+        sub = al_at(al_at(index, 0), (start & 15))
+        s = al_at(sub, 0)
+        off = (start >> 4)
+        end = string_find(s, "\n", off)
+        i = al_wrap((xa_air_m4b_tmpl_tok_end(s, al_wrap((off + 3)), end) + 1))
+        if ((i < end) and al_num_eq(al_at(s, i), 94)):
+            return cons(
+                True,
+                xa_air_m4b_tmpl_push_deps(al_at(index, 4), al_at(sub, 1), s, al_wrap((i + 1)), xa_air_m4b_tmpl_tok_end(s, i, end), wl)
+            )
+        else:
+            return None
+
 # Append a record's code runs, pool pieces and deferred rel32 references at the chunk position, reading the labels
 # and pool of the record's own shard sub-index. Returns (pos . acc).
 def xa_air_m4b_tmpl_code(lut, s, i, end, sub, pos, labels, acc):
@@ -396,7 +447,7 @@ def xa_air_m4b_tmpl_link(index, start, mod, sst, sdefs):
     h = al_wrap((off + 3))
     hend = xa_air_m4b_tmpl_tok_end(s, h, end)
     kind = al_at(s, h)
-    ev = xa_air_m4b_tmpl_events(lut, s, al_wrap((hend + 1)), end, dict_2, 1, mod, None)
+    ev = xa_air_m4b_tmpl_events(lut, s, xa_air_m4b_tmpl_skip_deps(s, al_wrap((hend + 1)), end), end, dict_2, 1, mod, None)
     labels = nth(2, ev)
     bc = xa_air_m4b_tmpl_bclos(lut, s, head(ev), end, dict_2, None)
     sst1 = (xa_air_m4b_tmpl_align(sst) if al_num_eq(kind, 65) else (sst if al_num_eq(kind, 85) else xa_air_m4b_tmpl_corrupt()))
@@ -441,4 +492,46 @@ def xa_air_m4b_tmpl_any_text_p(texts):
 # Test whether an air-m4b compile can link preassembled records instead of lowering the whole runtime.
 def xa_air_m4b_tmpl_have_p():
     return xa_air_m4b_tmpl_any_text_p(xa_air_m4b_tmpl_texts())
+
+# An xa-jit-call reference by itself does not make a standalone ELF a JIT host. It checks the
+# immutable export table for xa-jit-compile BEFORE building or consuming the runtime symbol table.
+# Keep the builtin itself (and its diagnostic) via normal reachability. Any compiler hook or other
+# JIT/sandbox capability still takes the full-runtime path.
+def xa_air_m4b_full_runtime_ref_p(ref):
+    return (
+        (
+            al_bool((not al_equal(ref, "rt_b_xa_jit_call"))) and
+            al_bool((not al_equal(ref, "rt_clo_xa_jit_call")))
+        )
+        if al_truthy(xa_air_rt_jit_ref_p(ref))
+        else None
+    )
+
+# Detect runtime references that require the reflective export table, not just a JIT-related name.
+def xa_air_m4b_any_full_runtime_ref_p(refs):
+    if (refs is None):
+        return None
+    elif al_truthy(xa_air_m4b_full_runtime_ref_p(head(refs))):
+        return True
+    else:
+        return xa_air_m4b_any_full_runtime_ref_p(tail(refs))
+
+# Use the same policy in unfused AIR-L compiles, retaining the full set for embedded compiler hooks.
+def xa_air_m4b_mod_uses_jit_p(lmod, bclos):
+    return al_or(
+        xa_air_rt_any_jit_fn_p(xa_air_mod_funcs(lmod)),
+        lambda: al_or(
+            xa_air_m4b_any_full_runtime_ref_p(xa_air_rt_shake_scan_mod_fns(xa_air_mod_funcs(lmod), None)),
+            lambda: xa_air_m4b_any_full_runtime_ref_p(bclos)
+        )
+    )
+
+# Keep the original CLI and worker implementations when just the unavailable xa-jit-call path is
+# linked: --jit-aln must still report the no-compiler diagnostic and sandbox-worker retain its ABI.
+def xa_air_m4b_unbacked_jit_roots(refs, bclos, roots):
+    if (al_truthy(xa_air_rt_m4b_str_in_p("rt_b_xa_jit_call", refs)) or
+        al_truthy(xa_air_rt_m4b_str_in_p("rt_clo_xa_jit_call", bclos))):
+        return cons("rt_sandbox_worker_main", cons("rt_w2s_jit_cli_exec", cons("rt_w2s_jit_cli_cleanup", roots)))
+    else:
+        return roots
 
