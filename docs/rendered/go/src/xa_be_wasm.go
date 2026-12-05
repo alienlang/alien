@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 285 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 287 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2801,6 +2801,40 @@ func xaBeWasmSysConst(nm any) any {
 	}
 }
 
+// Format a user-facing diagnostic for an unsupported syscall on wasm32.
+func xaBeWasmUnsupSysMsg(nm any, wasi any) any {
+	if (alEqual(nm, "openat") ||
+		alEqual(nm, "open") ||
+		alEqual(nm, "statx") ||
+		alEqual(nm, "newfstatat") ||
+		alEqual(nm, "fstat") ||
+		alEqual(nm, "stat") ||
+		alEqual(nm, "lstat") ||
+		alEqual(nm, "unlinkat") ||
+		alEqual(nm, "unlink") ||
+		alEqual(nm, "mkdirat") ||
+		alEqual(nm, "mkdir") ||
+		alEqual(nm, "renameat") ||
+		alEqual(nm, "rename") ||
+		alEqual(nm, "getdents64") ||
+		alEqual(nm, "readlinkat") ||
+		alEqual(nm, "getcwd") ||
+		alEqual(nm, "ftruncate") ||
+		alEqual(nm, "lseek")) {
+		return alCat("unsupported on ", func() any { if alTruthy(wasi) { return "wasm32-wasi" }; return "wasm32" }(), ": filesystem access (", func() any {
+			if alEqual(nm, "openat") {
+				return "open"
+			} else if alEqual(nm, "statx") {
+				return "stat"
+			} else {
+				return nm
+			}
+		}(), ")")
+	} else {
+		return alCat("unsupported on wasm32: syscall ", nm)
+	}
+}
+
 // Lower a supported syscall to emulation or a documented probe result.
 func xaBeWasmEmitSys(ins any, bi any, ii any, fx_2 any, mc any, acc any) any {
 	args := xaAirInstArgs(ins)
@@ -2817,7 +2851,7 @@ func xaBeWasmEmitSys(ins any, bi any, ii any, fx_2 any, mc any, acc any) any {
 	} else {
 		v := xaBeWasmSysConst(nm)
 		if (v == nil) {
-			panic(alCat("unsupported on wasm32: syscall ", nm))
+			panic(xaBeWasmUnsupSysMsg(nm, alGet(mc, "wasi")))
 		} else {
 			return alCons(func() any { if pairp(dsts) { return xaBeWasmSet(xaAirVDstName(alHead(dsts)), 126, fx_2, xaObjWasmI64Const(v, acc)) }; return acc }(), mc)
 		}
@@ -3937,6 +3971,15 @@ func xaBeWasmUnsupBlks(blks any, i any, n any, mc any) any {
 	}
 }
 
+// Format a user-facing reason for calling a native-only runtime routine on wasm32.
+func xaBeWasmUnsupRtMsg(nm any, kind any) any {
+	if alEqual(nm, "rt_b_xa_try") {
+		return "xa-try"
+	} else {
+		return alCat(kind, " to native-only routine ", alStr(nm))
+	}
+}
+
 // Scan instructions for unsupported constructs.
 func xaBeWasmUnsupInsts(insts any, i any, n any, mc any) any {
 	if (i >= n) {
@@ -3963,7 +4006,7 @@ func xaBeWasmUnsupInsts(insts any, i any, n any, mc any) any {
 			} else if (alEqual(op, "call") || alEqual(op, "call.u") || alEqual(op, "call.rt")) {
 				nm := xaAirVCalleeName(args)
 				if (xaBeWasmFnInfo(nm, mc) == nil) {
-					return alCat("call to native-only routine ", alStr(nm))
+					return xaBeWasmUnsupRtMsg(nm, "call")
 				} else {
 					return nil
 				}
@@ -4009,7 +4052,7 @@ func xaBeWasmUnsupTerm(tm any, mc any) any {
 		} else if (alEqual(op, "tailcall") || alEqual(op, "tailcall.u") || alEqual(op, "tailcall.rt")) {
 			nm := xaAirVCalleeName(args)
 			if (xaBeWasmFnInfo(nm, mc) == nil) {
-				return alCat("tail call to native-only routine ", alStr(nm))
+				return xaBeWasmUnsupRtMsg(nm, "tail call")
 			} else {
 				return nil
 			}
@@ -5291,7 +5334,11 @@ func xaBeWasmThunkBody(nm any, mc any) any {
 			return xaObjWasmGlobalSet(xaBeWasmGClo(), __th_12)
 		}()
 		a1 := xaBeWasmThunkArgs(ptys, 0, a0)
-		return xaBeWasmThunkRet(rvt, xaObjWasmCall(nth(0, info), a1))
+		if ((!(rvt == nil)) && (rvt == 126)) {
+			return xaObjWasmReturnCall(nth(0, info), a1)
+		} else {
+			return xaBeWasmThunkRet(rvt, xaObjWasmCall(nth(0, info), a1))
+		}
 	}
 }
 
@@ -6036,6 +6083,7 @@ func xaBeWasmGenExport(d any, mc any) any {
 	info := xaBeWasmFnInfo(afn, mc)
 	_ = func() any { if (info == nil) { return func() any { panic(alCat("xa-be-wasm: export-c target not found: ", alStr(afn))) }() }; return true }()
 	fx_2 := xaBeWasmGenFx(np, func() any { if (np > 0) { return np }; return 1 }())
+	adLoc := alWrap((np + 13))
 	bt := func() any { if (rvt == nil) { return 64 }; return rvt }()
 	call := func() any {
 		a := xaObjWasmCall(nth(0, info), xaBeWasmPushSlots(0, np, fx_2, nil))
@@ -6051,31 +6099,41 @@ func xaBeWasmGenExport(d any, mc any) any {
 		__th_3 := xaObjWasmLocalSet(alGet(fx_2, "tc"), __th_2)
 		__th_4 := xaObjWasmGlobalGet(xaBeWasmGFp(), __th_3)
 		__th_5 := xaObjWasmLocalSet(alGet(fx_2, "tb"), __th_4)
-		__th_6 := xaObjWasmTry(bt, __th_5)
-		__th_7 := xaObjWasmCall(xaBeWasmFidx("__wasm_rt_init", mc), __th_6)
-		__th_8 := xaObjWasmI32Const((xaBeWasmScratch() + 24), __th_7)
-		__th_9 := xaObjWasmI32Const(0, __th_8)
-		__th_10 := xaObjWasmMem(54, 2, 0, __th_9)
-		__th_11 := xaObjWasmI32Const(xaBeWasmLasterr(), __th_10)
+		__th_6 := xaObjWasmI32Const((xaBeWasmTcBase() + 65496), __th_5)
+		__th_7 := xaObjWasmMem(41, 3, 0, __th_6)
+		__th_8 := xaObjWasmLocalSet(adLoc, __th_7)
+		__th_9 := xaObjWasmTry(bt, __th_8)
+		__th_10 := xaObjWasmCall(xaBeWasmFidx("__wasm_rt_init", mc), __th_9)
+		__th_11 := xaObjWasmI32Const((xaBeWasmScratch() + 24), __th_10)
 		__th_12 := xaObjWasmI32Const(0, __th_11)
-		__th_13 := xaObjWasmMem(58, 0, 0, __th_12)
-		__th_14 := xaBeWasmPro(fx_2, mc, __th_13)
-		__th_15 := xaBeWasmExpParams(ps, 0, fx_2, mc, __th_14)
-		__th_16 := xaBeWasmAccAppend(call, __th_15)
-		__th_17 := xaBeWasmFfiOut(ret, mc, __th_16)
-		__th_18 := xaObjWasmCatch(xaBeWasmExitTag(), __th_17)
-		__th_19 := xaBeWasmFfiZero(ret, __th_18)
-		__th_20 := xaObjWasmEnd(__th_19)
-		__th_21 := xaObjWasmLocalGet(alGet(fx_2, "tc"), __th_20)
-		__th_22 := xaObjWasmGlobalSet(xaBeWasmGSsp(), __th_21)
-		__th_23 := xaObjWasmLocalGet(alGet(fx_2, "tb"), __th_22)
-		return xaObjWasmGlobalSet(xaBeWasmGFp(), __th_23)
+		__th_13 := xaObjWasmMem(54, 2, 0, __th_12)
+		__th_14 := xaObjWasmI32Const(xaBeWasmLasterr(), __th_13)
+		__th_15 := xaObjWasmI32Const(0, __th_14)
+		__th_16 := xaObjWasmMem(58, 0, 0, __th_15)
+		__th_17 := xaBeWasmPro(fx_2, mc, __th_16)
+		__th_18 := xaBeWasmExpParams(ps, 0, fx_2, mc, __th_17)
+		__th_19 := xaBeWasmAccAppend(call, __th_18)
+		__th_20 := xaBeWasmFfiOut(ret, mc, __th_19)
+		__th_21 := xaObjWasmCatch(xaBeWasmExitTag(), __th_20)
+		__th_22 := xaObjWasmLocalGet(alGet(fx_2, "tc"), __th_21)
+		__th_23 := xaObjWasmGlobalSet(xaBeWasmGSsp(), __th_22)
+		__th_24 := xaObjWasmLocalGet(alGet(fx_2, "tb"), __th_23)
+		__th_25 := xaObjWasmGlobalSet(xaBeWasmGFp(), __th_24)
+		__th_26 := xaObjWasmLocalGet(adLoc, __th_25)
+		__th_27 := xaObjWasmI64Const(1, __th_26)
+		__th_28 := xaObjWasmCall(xaBeWasmFidx("rt_arena_unwind_to_depth", mc), __th_27)
+		__th_29 := xaBeWasmFfiZero(ret, __th_28)
+		__th_30 := xaObjWasmEnd(__th_29)
+		__th_31 := xaObjWasmLocalGet(alGet(fx_2, "tc"), __th_30)
+		__th_32 := xaObjWasmGlobalSet(xaBeWasmGSsp(), __th_31)
+		__th_33 := xaObjWasmLocalGet(alGet(fx_2, "tb"), __th_32)
+		return xaObjWasmGlobalSet(xaBeWasmGFp(), __th_33)
 	}()
 	return []any{
 		csym,
 		pvts,
 		func() any { if (rvt == nil) { return nil }; return []any{rvt} }(),
-		xaBeWasmGenLocals(),
+		xaAppendFast(xaBeWasmGenLocals(), []any{126}),
 		a0,
 	}
 }
@@ -6089,10 +6147,11 @@ func xaBeWasmFfiPvts(ps any, acc any) any {
 	}
 }
 
-// Generate the host helper exports (allocator, ABI version, last error, output capture, exit code, init).
-func xaBeWasmGenHelpers(mc any) any {
+// Generate the host helper exports (allocator, prefixed lifecycle, last error, output capture, exit code).
+func xaBeWasmGenHelpers(mc any, libPfx any) any {
 	scr := xaBeWasmScratch()
 	init := xaBeWasmFidx("__wasm_rt_init", mc)
+	pfx := func() any { if stringp(libPfx) { return libPfx }; return "" }()
 	return []any{
 		[]any{
 			"alien_wasm_alloc",
@@ -6130,9 +6189,9 @@ func xaBeWasmGenHelpers(mc any) any {
 				return xaObjWasmEnd(__th_9)
 			}(),
 		},
-		[]any{"alien_abi_version", nil, []any{127}, nil, xaObjWasmI32Const(1, nil)},
+		[]any{alCat(pfx, "alien_abi_version"), nil, []any{127}, nil, xaObjWasmI32Const(1, nil)},
 		[]any{
-			"alien_last_error",
+			alCat(pfx, "alien_last_error"),
 			nil,
 			[]any{127},
 			nil,
@@ -6189,7 +6248,7 @@ func xaBeWasmGenHelpers(mc any) any {
 			xaObjWasmMem(40, 2, 0, xaObjWasmI32Const((scr + 8), nil)),
 		},
 		[]any{
-			"alien_lib_init",
+			alCat(pfx, "alien_lib_init"),
 			nil,
 			[]any{127},
 			nil,
@@ -6203,6 +6262,8 @@ func xaBeWasmGenHelpers(mc any) any {
 				return xaObjWasmEnd(__th_6)
 			}(),
 		},
+		[]any{alCat(pfx, "alien_lib_thread_detach"), nil, []any{127}, nil, xaObjWasmI32Const(0, nil)},
+		[]any{alCat(pfx, "alien_lib_shutdown"), nil, []any{127}, nil, xaObjWasmI32Const(0, nil)},
 	}
 }
 
@@ -6581,9 +6642,10 @@ func xaBeWasmEntryName(mc any) any {
 // Specs (name air-params air-rets) of the generated functions in emission order.
 func xaBeWasmGenSpecs(libP any, exps any) any {
 	base := []any{[]any{"xa_init_program", nil, nil}, []any{"__wasm_rt_init", nil, nil}}
+	especs := xaBeWasmExpSpecs(exps, nil)
 	return xaAppendFast(
 		base,
-		func() any { if alTruthy(libP) { return xaBeWasmExpSpecs(exps, nil) }; return []any{[]any{"__wasm_main", nil, nil}} }(),
+		func() any { if alTruthy(libP) { return especs }; return alCons([]any{"__wasm_main", nil, nil}, especs) }(),
 	)
 }
 
@@ -6636,6 +6698,7 @@ func xaBeWasmCompileMod(cmod any, lmod any, topFn any, fnLblMap any, dataMap any
 			"rt_arena_enter",
 			"rt_arena_exit",
 			"rt_arena_exit_mv",
+			"rt_arena_unwind_to_depth",
 			"rt_div_zero",
 			"rt_err_type",
 			"rt_b_error",
@@ -6731,7 +6794,7 @@ func xaBeWasmCompileMod(cmod any, lmod any, topFn any, fnLblMap any, dataMap any
 	r4 := xaBeWasmRegNamed(stubSpecs, alTail(r3), alHead(r3))
 	gspecs := xaBeWasmGenSpecs(libP, exps)
 	r5 := xaBeWasmRegNamed(gspecs, alTail(r4), alHead(r4))
-	helpersN := 11
+	helpersN := 13
 	genBase := alTail(r4)
 	thunkBase := alWrap((alTail(r5) + helpersN))
 	lbl2 := xaBeWasmRtLblMap(
@@ -6768,8 +6831,9 @@ func xaBeWasmCompileMod(cmod any, lmod any, topFn any, fnLblMap any, dataMap any
 	gi := xaBeWasmGenInitProgram(topFn, mc2)
 	mc3 := alTail(gi)
 	rti := xaBeWasmGenRtInit(mc3)
-	gens := func() any { if alTruthy(libP) { return xaBeWasmGenExports(exps, mc3, nil) }; return []any{xaBeWasmGenMain(xaBeWasmEntryName(mc3), mc3)} }()
-	helpers := xaBeWasmGenHelpers(mc3)
+	expRecs := xaBeWasmGenExports(exps, mc3, nil)
+	gens := func() any { if alTruthy(libP) { return expRecs }; return alCons(xaBeWasmGenMain(xaBeWasmEntryName(mc3), mc3), expRecs) }()
+	helpers := xaBeWasmGenHelpers(mc3, libPfx)
 	cm3 := alGet(mc3, "cmod")
 	udata := xaNormInsts(xaBuildUserData(cm3))
 	rtdata := xaNormInsts(xaAirM4bRtDataOpts(bcloRefs1, nil))

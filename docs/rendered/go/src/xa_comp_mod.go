@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 903 fns, 0 structs | 108 effectful]
+// [Alien pure view (go) | 904 fns, 0 structs | 108 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 package alien
 
@@ -15987,16 +15987,32 @@ func xaAirM4bTrampTryUnwindIr(acc any) any {
 	)
 }
 
-// Patch reversed M4b try/unwind IR for tc-r15 mode: replace (push 15) with (push-i 7) and drop r15 save/reload.
+// Drop the first n elements of list xs (tail-recursive).
+func xaAirM4bDropN(n any, xs any) any {
+	if ((n <= 0) || (xs == nil)) {
+		return xs
+	} else {
+		return xaAirM4bDropN((n - 1), alTail(xs))
+	}
+}
+
+// Patch forward numeric M4b try/unwind IR for tc-r15: push 15 (18 15) becomes push-i 7 (20 7); r15 save/reload is dropped.
+// The 14-instruction realigned arena-unwind call of rt_unwind_return (push rdi; push r9; ...; pop rdi) becomes a call
+// to rt_m4b_ur_arena_r15, an rbp-framed helper whose Win64 SEH record can describe its dynamic stack alignment.
 func xaAirM4bPatchR15TryLoop(ir any, acc any) any {
 	if (ir == nil) {
 		return reverse(acc)
 	} else {
 		ins := alHead(ir)
-		if alEqual(ins, []any{alSym("push"), 15}) {
-			return xaAirM4bPatchR15TryLoop(alTail(ir), alCons([]any{alSym("push-i"), 7}, acc))
-		} else if (alEqual(ins, []any{alSym("mov-gsr"), 392, 15}) ||
-			alEqual(ins, []any{alSym("mov-rm"), 15, 5, -32})) {
+		if alEqual(ins, []any{18, 15}) {
+			return xaAirM4bPatchR15TryLoop(alTail(ir), alCons([]any{20, 7}, acc))
+		} else if (alEqual(ins, []any{18, 7}) &&
+			pairp(alTail(ir)) &&
+			alEqual(alHead(alTail(ir)), []any{18, 9}) &&
+			alEqual(nth(8, ir), []any{9, "rt_arena_unwind_to"}) &&
+			alEqual(nth(13, ir), []any{19, 7})) {
+			return xaAirM4bPatchR15TryLoop(xaAirM4bDropN(14, ir), alCons([]any{9, "rt_m4b_ur_arena_r15"}, acc))
+		} else if (alEqual(ins, []any{71, 392, 15}) || alEqual(ins, []any{2, 15, 5, -32})) {
 			return xaAirM4bPatchR15TryLoop(alTail(ir), acc)
 		} else {
 			return xaAirM4bPatchR15TryLoop(alTail(ir), alCons(ins, acc))
@@ -16007,7 +16023,23 @@ func xaAirM4bPatchR15TryLoop(ir any, acc any) any {
 // Emit M4b try/unwind trampolines with optional tc-r15 2-root mode (preserving exact stack frame offsets).
 func xaAirM4bTrampTryUnwindIrOpts(acc any, tcR15P any) any {
 	if alTruthy(tcR15P) {
-		return xaRevPrepend(reverse(xaAirM4bPatchR15TryLoop(reverse(xaAirM4bTrampTryUnwindIr(nil)), nil)), acc)
+		return xaAsm(
+			xaRevPrepend(xaAirM4bPatchR15TryLoop(reverse(xaAirM4bTrampTryUnwindIr(nil)), nil), acc),
+			label("rt_m4b_ur_arena_r15"),
+			push(5),
+			movRr(5, 4),
+			push(7),
+			push(9),
+			andRi(4, -16),
+			movRm(7, 9, 8),
+			movRr(6, 9),
+			call("rt_arena_unwind_to"),
+			leaRm(4, 5, -16),
+			pop(9),
+			pop(7),
+			pop(5),
+			ret(),
+		)
 	} else {
 		return xaAirM4bTrampTryUnwindIr(acc)
 	}

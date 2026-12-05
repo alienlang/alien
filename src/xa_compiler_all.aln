@@ -4489,7 +4489,8 @@
 (def xa-obj-dot-lbl-p (s)
   (and (stringp s) (fx> (len s) 0) (fx= (char-code-at s 0) 46)))
 
-;; Pass 1 for relocatable .text/.data: compute section size, label map (name -> off), and ordered (name . off) list.
+;; Pass 1 for relocatable .text/.data: compute section size, label map (name -> off), and ordered (name . off) list;
+;; a label defined twice is a hard error (it would silently alias two symbols, e.g. an export and a trampoline).
 (def xa-obj-x64-pass1 (insts pos lmap rev-ord)
   (if (null insts)
     (list pos lmap (reverse rev-ord))
@@ -4497,7 +4498,9 @@
            (op (car ins)))
       (if (fx= op 0)
         (let ((lbl (nth 1 ins)))
-          (xa-obj-x64-pass1 (cdr insts) pos (put lmap lbl pos) (cons (cons lbl pos) rev-ord)))
+          (if (has lmap lbl)
+            (error (cat "xa-emit-x64-obj-bundle: duplicate label definition: " (str lbl)))
+            (xa-obj-x64-pass1 (cdr insts) pos (put lmap lbl pos) (cons (cons lbl pos) rev-ord))))
         (xa-obj-x64-pass1 (cdr insts) (fx+ pos (xa-inst-size ins pos)) lmap rev-ord)))))
 
 ;; Find the next non-dot label offset in ordered (name . off) pairs, or sec-end if none.
@@ -4534,7 +4537,8 @@
     ((has ext-m lbl) 'ext)
     (t (error (cat "xa-emit-x64-obj-bundle: undefined symbol reference: " lbl)))))
 
-;; Pass 2 for relocatable .text: resolve intra-.text branches directly, record cross-section RIP and external PLT32 relocs.
+;; Pass 2 for relocatable .text: resolve intra-.text branches and RIP refs to gensym labels directly, record cross-section
+;; RIP and external PLT32 relocs.
 (def xa-obj-x64-pass2-code (insts pos text-m data-m bss-m ext-m bytes-acc rels-acc)
   (if (null insts)
     (cons (reverse bytes-acc) (reverse rels-acc))
@@ -4570,8 +4574,11 @@
                 (r (if (fx= op 17) (nth 2 ins) (nth 1 ins)))
                 (opc (case op (15 141) (16 139) (else 137)))
                 (skind (xa-obj-x64-classify-lbl lbl text-m data-m bss-m ext-m))
-                (nb (cons (xa-pk3-u32 (xa-rex-w1 (xa-reg-hi r) 0) opc (xa-modrm 0 (xa-reg-lo r) 5) 0) bytes-acc))
-                (nr (cons (list (fx+ pos 3) 'x64-pc32 skind lbl 0 (fx+ pos 7)) rels-acc)))
+                ;; Non-string (gensym) labels have no symbol: resolve them in place (intra-.text rel32).
+                (local-p (and (eq skind 'text) (not (stringp lbl))))
+                (disp (if local-p (fx- (get text-m lbl) (fx+ pos 7)) 0))
+                (nb (cons (xa-pk3-u32 (xa-rex-w1 (xa-reg-hi r) 0) opc (xa-modrm 0 (xa-reg-lo r) 5) disp) bytes-acc))
+                (nr (if local-p rels-acc (cons (list (fx+ pos 3) 'x64-pc32 skind lbl 0 (fx+ pos 7)) rels-acc))))
            (xa-obj-x64-pass2-code (cdr insts) (fx+ pos sz) text-m data-m bss-m ext-m nb nr)))
         (47 (error (cat "xa-emit-x64-obj-bundle: quad-label (op 47) is not permitted in .text: " (str (nth 1 ins)))))
         (else
@@ -4710,6 +4717,7 @@
       (cond
         ((or (fx= op 70) (fx= op 71)) 7)
         ((fx= op 150) 11)
+        ((fx= op 179) 8)
         (t (xa-inst-size ins pos))))
     (xa-inst-size ins pos)))
 
@@ -4727,9 +4735,11 @@
        (xa-enc-r15op-raw 137 (nth 2 ins) (nth 1 ins) acc))
       ((and tc-r15-p (fx= op 150))
        (xa-enc-mov-r15i64-raw (nth 1 ins) (nth 2 ins) acc))
+      ((and win64-p (fx= op 179))
+       (cons (xa-pk-u32 (xa-chk-i32 (nth 1 ins) "win64-probe")) (cons (xa-pk4 72 133 164 36) acc)))
       (t (xa-enc-inst-raw ins vaddr lbls acc)))))
 
-;; Pass 1 for relocatable .text/.data with optional tc-r15 instruction sizing.
+;; Pass 1 for relocatable .text/.data with optional tc-r15 instruction sizing (duplicate labels are a hard error).
 (def xa-obj-x64-pass1-opts (insts pos lmap rev-ord tc-r15-p)
   (if (null insts)
     (list pos lmap (reverse rev-ord))
@@ -4737,10 +4747,13 @@
            (op (car ins)))
       (if (fx= op 0)
         (let ((lbl (nth 1 ins)))
-          (xa-obj-x64-pass1-opts (cdr insts) pos (put lmap lbl pos) (cons (cons lbl pos) rev-ord) tc-r15-p))
+          (if (has lmap lbl)
+            (error (cat "xa-emit-x64-obj-bundle-opts: duplicate label definition: " (str lbl)))
+            (xa-obj-x64-pass1-opts (cdr insts) pos (put lmap lbl pos) (cons (cons lbl pos) rev-ord) tc-r15-p)))
         (xa-obj-x64-pass1-opts (cdr insts) (fx+ pos (xa-inst-size-opts ins pos tc-r15-p)) lmap rev-ord tc-r15-p)))))
 
-;; Pass 2 for relocatable .text honoring tc-r15 encoding and Win64 fail-closed checks.
+;; Pass 2 for relocatable .text honoring tc-r15 encoding, Win64 page probes and fail-closed checks (RIP refs to gensym labels
+;; are resolved in place).
 (def xa-obj-x64-pass2-code-opts (insts pos text-m data-m bss-m ext-m bytes-acc rels-acc tc-r15-p win64-p)
   (if (null insts)
     (cons (reverse bytes-acc) (reverse rels-acc))
@@ -4776,8 +4789,11 @@
                 (r (if (fx= op 17) (nth 2 ins) (nth 1 ins)))
                 (opc (case op (15 141) (16 139) (else 137)))
                 (skind (xa-obj-x64-classify-lbl lbl text-m data-m bss-m ext-m))
-                (nb (cons (xa-pk3-u32 (xa-rex-w1 (xa-reg-hi r) 0) opc (xa-modrm 0 (xa-reg-lo r) 5) 0) bytes-acc))
-                (nr (cons (list (fx+ pos 3) 'x64-pc32 skind lbl 0 (fx+ pos 7)) rels-acc)))
+                ;; Non-string (gensym) labels have no symbol: resolve them in place (intra-.text rel32).
+                (local-p (and (eq skind 'text) (not (stringp lbl))))
+                (disp (if local-p (fx- (get text-m lbl) (fx+ pos 7)) 0))
+                (nb (cons (xa-pk3-u32 (xa-rex-w1 (xa-reg-hi r) 0) opc (xa-modrm 0 (xa-reg-lo r) 5) disp) bytes-acc))
+                (nr (if local-p rels-acc (cons (list (fx+ pos 3) 'x64-pc32 skind lbl 0 (fx+ pos 7)) rels-acc))))
            (xa-obj-x64-pass2-code-opts (cdr insts) (fx+ pos sz) text-m data-m bss-m ext-m nb nr tc-r15-p win64-p)))
         (47 (error (cat "xa-emit-x64-obj-bundle-opts: quad-label (op 47) is not permitted in .text: " (str (nth 1 ins)))))
         (else
@@ -4789,59 +4805,155 @@
   (or (fx= r 3) (fx= r 5) (fx= r 6) (fx= r 7)
       (fx= r 12) (fx= r 13) (fx= r 14) (fx= r 15)))
 
-;; Collect per-function Win64 SEH prologue unwind records from normalized .text IR.
-;; Each record is (fn-name start-off end-off prolog-size ops-list) in ascending function order.
-(def xa-obj-x64-collect-unwind (insts pos tc-r15-p cur-fn cur-start in-pro pro-sz ops acc)
+;; Return true when an IR instruction outside a frame (before the prologue) leaves rsp and rbp untouched: GPR-destination
+;; ops must not target rsp/rbp, pop is rejected; stores, compares, branches, calls and SSE ops never write them.
+(def xa-obj-x64-unw-pre-ok-p (ins)
+  (let ((op (car ins)))
+    (case op
+      ((19) nil)
+      ((1 2 4 11 12 14 15 16 23 24 25 26 27 29 30 31 32 33 34 35 36 37 38 40 42 44 52 56 57 58 61 62 63 64 65 66 67 69
+        70 77 78 80 84 93 120 132 135 138 139 141 143 145 148 163)
+       (let ((d (nth 1 ins))) (not (or (equal d 4) (equal d 5)))))
+      ((76) (let ((d (nth 2 ins))) (not (or (equal d 4) (equal d 5)))))
+      (else t))))
+
+;; Close a push-rbp / mov-rbp-rsp prologue followed by nk pushes: pad with a virtual 8-byte alloc when nk is odd so
+;; rbp == described rsp + 16*F, then append SET_FPREG(rbp, F) so later rsp moves in the body never affect unwinding.
+;; Returns the reversed op list, or nil when F would exceed the 4-bit FrameOffset field.
+(def xa-obj-x64-unw-fp-close (ops pro nk)
+  (let* ((pad (if (fx= (fxand nk 1) 1) 8 0))
+         (f (fxshr (fx+ (fx* nk 8) pad) 4))
+         (ops1 (if (fx= pad 8) (cons (list 'alloc pro 8) ops) ops)))
+    (if (fx> f 15) nil (cons (list 'set-fpreg pro 5 f) ops1))))
+
+;; Finish the reversed op list of the current collection mode (only an open rbp frame needs closing).
+(def xa-obj-x64-unw-final (mode ops pro nk)
+  (if (eq mode 'fppush) (xa-obj-x64-unw-fp-close ops pro nk) ops))
+
+;; Append a finished unwind entry (fn-name start end prolog-size ops-asc) when the function described any op.
+(def xa-obj-x64-unw-emit (fn start pos pro ops acc)
+  (if (and (not (null fn)) (pairp ops)) (cons (list fn start pos pro (reverse ops)) acc) acc))
+
+;; Rewrite a reversed op list so every op applies from offset 0 (a continuation label entered with the frame of the
+;; preceding function already established, e.g. rt_try_catch inside rt_b_xa_try's frame after rt_sb_longjmp).
+(def xa-obj-x64-unw-zero-offs (ops acc)
+  (if (null ops)
+    (reverse acc)
+    (let ((o (car ops)))
+      (xa-obj-x64-unw-zero-offs (cdr ops) (cons (cons (car o) (cons 0 (cdr (cdr o)))) acc)))))
+
+;; Return the unwind op for a push of GPR r (PUSH_NONVOL for Win64 nonvolatile registers, else an 8-byte alloc).
+(def xa-obj-x64-unw-push-op (r rel)
+  (if (xa-obj-x64-win64-nonvol-p r) (list 'push-nonvol rel r) (list 'alloc rel 8)))
+
+;; Collect per-function Win64 SEH unwind records from normalized .text IR (design 5.3).
+;; Modes: pre (stack check / tests before the frame), fpwait (after push rbp), fppush (rbp frame established; pushes
+;; follow), nofp (rsp-only prologue: pushes, sub rsp, xmm saves, optional SET_FPREG last), done.
+;; rbp frames are described with SET_FPREG so body pushes and call.ext areas stay unwindable; the continuation labels
+;; rt_tail_guard_ret and rt_try_catch run inside an already established rbp frame and get offset-0 records.
+;; Each record is (fn-name start-off end-off prolog-size ops-asc) in ascending function order.
+(def xa-obj-x64-collect-unwind (insts pos tc-r15-p fn start mode pro ops nk acc)
   (if (null insts)
-    (let ((acc1 (if (and (not (null cur-fn)) (pairp ops))
-                  (cons (list cur-fn cur-start pos pro-sz (reverse ops)) acc)
-                  acc)))
-      (reverse acc1))
+    (reverse (xa-obj-x64-unw-emit fn start pos pro (xa-obj-x64-unw-final mode ops pro nk) acc))
     (let* ((ins (car insts))
            (op (car ins)))
       (if (fx= op 0)
         (let ((lbl (nth 1 ins)))
-          (if (and (stringp lbl) (not (xa-obj-dot-lbl-p lbl)))
-            (let ((acc1 (if (and (not (null cur-fn)) (pairp ops))
-                          (cons (list cur-fn cur-start pos pro-sz (reverse ops)) acc)
-                          acc)))
-              (xa-obj-x64-collect-unwind (cdr insts) pos tc-r15-p lbl pos t 0 nil acc1))
-            (xa-obj-x64-collect-unwind (cdr insts) pos tc-r15-p cur-fn cur-start nil pro-sz ops acc)))
-        (let* ((sz (xa-inst-size-opts ins pos tc-r15-p))
-               (npos (fx+ pos sz)))
-          (if (not in-pro)
-            (xa-obj-x64-collect-unwind (cdr insts) npos tc-r15-p cur-fn cur-start nil pro-sz ops acc)
-            (let ((rel-end (fx- npos cur-start)))
-              (if (fx> rel-end 255)
-                (xa-obj-x64-collect-unwind (cdr insts) npos tc-r15-p cur-fn cur-start nil pro-sz ops acc)
-                (cond
-                  ((fx= op 18)
-                   (let* ((r (nth 1 ins))
-                          (uop (if (xa-obj-x64-win64-nonvol-p r)
-                                 (list 'push-nonvol rel-end r)
-                                 (list 'alloc rel-end 8))))
-                     (xa-obj-x64-collect-unwind (cdr insts) npos tc-r15-p cur-fn cur-start t rel-end (cons uop ops) acc)))
-                  ((fx= op 20)
-                   (xa-obj-x64-collect-unwind (cdr insts) npos tc-r15-p cur-fn cur-start t rel-end
-                     (cons (list 'alloc rel-end 8) ops) acc))
-                  ((and (fx= op 1) (fx= (nth 1 ins) 5) (fx= (nth 2 ins) 4))
-                   (xa-obj-x64-collect-unwind (cdr insts) npos tc-r15-p cur-fn cur-start t rel-end
-                     (cons (list 'set-fpreg rel-end 5 0) ops) acc))
-                  ((and (fx= op 12) (fx= (nth 1 ins) 4) (fx> (nth 2 ins) 0) (fx= (fxand (nth 2 ins) 7) 0))
-                   (xa-obj-x64-collect-unwind (cdr insts) npos tc-r15-p cur-fn cur-start t rel-end
-                     (cons (list 'alloc rel-end (nth 2 ins)) ops) acc))
-                  ((and (fx= op 14) (fx= (nth 1 ins) 5) (fx= (nth 2 ins) 4) (fx>= (nth 3 ins) 0) (fx<= (nth 3 ins) 240) (fx= (fxand (nth 3 ins) 15) 0))
-                   (xa-obj-x64-collect-unwind (cdr insts) npos tc-r15-p cur-fn cur-start t rel-end
-                     (cons (list 'set-fpreg rel-end 5 (fxshr (nth 3 ins) 4)) ops) acc))
-                  ((and (or (fx= op 151) (fx= op 98))
-                        (fx= (nth 1 ins) 4)
-                        (fx>= (nth 3 ins) 6)
-                        (fx>= (nth 2 ins) 0)
-                        (fx= (fxand (nth 2 ins) 15) 0))
-                   (xa-obj-x64-collect-unwind (cdr insts) npos tc-r15-p cur-fn cur-start t rel-end
-                     (cons (list 'save-xmm128 rel-end (nth 3 ins) (nth 2 ins)) ops) acc))
-                  (t
-                   (xa-obj-x64-collect-unwind (cdr insts) npos tc-r15-p cur-fn cur-start nil pro-sz ops acc)))))))))))
+          (cond
+            ((equal lbl "rt_tail_guard_ret")
+             (xa-obj-x64-collect-unwind (cdr insts) pos tc-r15-p lbl pos 'done 0
+               (list (list 'set-fpreg 0 5 1) (list 'alloc 0 16) (list 'push-nonvol 0 5)) 0
+               (xa-obj-x64-unw-emit fn start pos pro (xa-obj-x64-unw-final mode ops pro nk) acc)))
+            ((equal lbl "rt_try_catch")
+             (xa-obj-x64-collect-unwind (cdr insts) pos tc-r15-p lbl pos 'done 0
+               (xa-obj-x64-unw-zero-offs (xa-obj-x64-unw-final mode ops pro nk) nil) 0
+               (xa-obj-x64-unw-emit fn start pos pro (xa-obj-x64-unw-final mode ops pro nk) acc)))
+            ((and (stringp lbl) (not (xa-obj-dot-lbl-p lbl)))
+             (xa-obj-x64-collect-unwind (cdr insts) pos tc-r15-p lbl pos 'pre 0 nil 0
+               (xa-obj-x64-unw-emit fn start pos pro (xa-obj-x64-unw-final mode ops pro nk) acc)))
+            ((eq mode 'pre)
+             (xa-obj-x64-collect-unwind (cdr insts) pos tc-r15-p fn start mode pro ops nk acc))
+            (t
+             (xa-obj-x64-collect-unwind (cdr insts) pos tc-r15-p fn start 'done pro
+               (xa-obj-x64-unw-final mode ops pro nk) 0 acc))))
+        (let* ((npos (fx+ pos (xa-inst-size-opts ins pos tc-r15-p)))
+               (rel (fx- npos start)))
+          (cond
+            ((or (eq mode 'done) (and (not (eq mode 'pre)) (fx> rel 255)))
+             (xa-obj-x64-collect-unwind (cdr insts) npos tc-r15-p fn start 'done pro
+               (xa-obj-x64-unw-final mode ops pro nk) 0 acc))
+            ;; Frameless code before the prologue needs no record (Win64 treats it as leaf code), so the record
+            ;; (RUNTIME_FUNCTION BeginAddress) starts at the first prologue instruction (shrink-wrapped frames).
+            ((eq mode 'pre)
+             (cond
+               ((and (fx= op 18) (fx= (nth 1 ins) 5))
+                (xa-obj-x64-collect-unwind (cdr insts) npos tc-r15-p fn pos 'fpwait (fx- npos pos)
+                  (list (list 'push-nonvol (fx- npos pos) 5)) 0 acc))
+               ((or (fx= op 18) (fx= op 20) (and (fx= op 12) (fx= (nth 1 ins) 4)))
+                (xa-obj-x64-collect-unwind insts pos tc-r15-p fn pos 'nofp 0 ops nk acc))
+               ((xa-obj-x64-unw-pre-ok-p ins)
+                (xa-obj-x64-collect-unwind (cdr insts) npos tc-r15-p fn start 'pre pro ops nk acc))
+               (t (xa-obj-x64-collect-unwind (cdr insts) npos tc-r15-p fn start 'done pro ops 0 acc))))
+            ((eq mode 'fpwait)
+             (if (and (fx= op 1) (fx= (nth 1 ins) 5) (fx= (nth 2 ins) 4))
+               (xa-obj-x64-collect-unwind (cdr insts) npos tc-r15-p fn start 'fppush rel ops 0 acc)
+               (xa-obj-x64-collect-unwind insts pos tc-r15-p fn start 'nofp pro ops nk acc)))
+            ((eq mode 'fppush)
+             (cond
+               ((fx= op 18)
+                (xa-obj-x64-collect-unwind (cdr insts) npos tc-r15-p fn start 'fppush rel
+                  (cons (xa-obj-x64-unw-push-op (nth 1 ins) rel) ops) (fx+ nk 1) acc))
+               ((fx= op 20)
+                (xa-obj-x64-collect-unwind (cdr insts) npos tc-r15-p fn start 'fppush rel
+                  (cons (list 'alloc rel 8) ops) (fx+ nk 1) acc))
+               (t
+                (xa-obj-x64-collect-unwind (cdr insts) npos tc-r15-p fn start 'done pro
+                  (xa-obj-x64-unw-fp-close ops pro nk) 0 acc))))
+            (t
+             (cond
+               ((fx= op 18)
+                (xa-obj-x64-collect-unwind (cdr insts) npos tc-r15-p fn start 'nofp rel
+                  (cons (xa-obj-x64-unw-push-op (nth 1 ins) rel) ops) nk acc))
+               ((fx= op 20)
+                (xa-obj-x64-collect-unwind (cdr insts) npos tc-r15-p fn start 'nofp rel
+                  (cons (list 'alloc rel 8) ops) nk acc))
+               ((fx= op 179)
+                (xa-obj-x64-collect-unwind (cdr insts) npos tc-r15-p fn start 'nofp pro ops nk acc))
+               ((and (fx= op 1) (fx= (nth 1 ins) 5) (fx= (nth 2 ins) 4))
+                (xa-obj-x64-collect-unwind (cdr insts) npos tc-r15-p fn start 'done rel
+                  (cons (list 'set-fpreg rel 5 0) ops) 0 acc))
+               ((and (fx= op 12) (fx= (nth 1 ins) 4) (fx> (nth 2 ins) 0) (fx= (fxand (nth 2 ins) 7) 0))
+                (xa-obj-x64-collect-unwind (cdr insts) npos tc-r15-p fn start 'nofp rel
+                  (cons (list 'alloc rel (nth 2 ins)) ops) nk acc))
+               ((and (fx= op 14) (fx= (nth 1 ins) 5) (fx= (nth 2 ins) 4) (fx>= (nth 3 ins) 0) (fx<= (nth 3 ins) 240)
+                     (fx= (fxand (nth 3 ins) 15) 0))
+                (xa-obj-x64-collect-unwind (cdr insts) npos tc-r15-p fn start 'done rel
+                  (cons (list 'set-fpreg rel 5 (fxshr (nth 3 ins) 4)) ops) 0 acc))
+               ((and (or (fx= op 151) (fx= op 98))
+                     (fx= (nth 1 ins) 4)
+                     (fx>= (nth 3 ins) 6)
+                     (fx>= (nth 2 ins) 0)
+                     (fx= (fxand (nth 2 ins) 15) 0))
+                (xa-obj-x64-collect-unwind (cdr insts) npos tc-r15-p fn start 'nofp rel
+                  (cons (list 'save-xmm128 rel (nth 3 ins) (nth 2 ins)) ops) nk acc))
+               (t
+                (xa-obj-x64-collect-unwind (cdr insts) npos tc-r15-p fn start 'done pro ops 0 acc))))))))))
+
+;; Emit Win64 page probes (op 179 = test [rsp+d], rsp) for every 4 KiB page from rsp-4096 down to rsp-n.
+(def xa-obj-x64-win64-probes (k n acc)
+  (if (fx> k n)
+    (if (fx= (fxand n 4095) 0) acc (cons (list 179 (fx- 0 n)) acc))
+    (xa-obj-x64-win64-probes (fx+ k 4096) n (cons (list 179 (fx- 0 k)) acc))))
+
+;; Precede each Win64 `sub rsp, N` with N >= 4096 by page probes (the __chkstk rule) so a large frame can never
+;; skip the thread's guard page on a partially committed stack.
+(def xa-obj-x64-win64-probe-expand (insts acc)
+  (if (null insts)
+    (reverse acc)
+    (let ((ins (car insts)))
+      (if (and (fx= (car ins) 12) (fx= (nth 1 ins) 4) (fx>= (nth 2 ins) 4096))
+        (xa-obj-x64-win64-probe-expand (cdr insts) (cons ins (xa-obj-x64-win64-probes 4096 (nth 2 ins) acc)))
+        (xa-obj-x64-win64-probe-expand (cdr insts) (cons ins acc))))))
 
 ;; Assemble x86-64 code/data IR into a relocatable ObjBundle honoring tc-r15 and win64 COFF/.pdata options.
 (def xa-emit-x64-obj-bundle-opts (code-insts data-insts bss-size global-defs ext-syms opts)
@@ -4849,7 +4961,8 @@
          (win64-p (not (null (xa-obj-x64-opt-get opts 'win64 nil)))))
     (if (and (not tc-r15-p) (not win64-p))
       (xa-emit-x64-obj-bundle code-insts data-insts bss-size global-defs ext-syms opts)
-      (let* ((ncode (xa-norm-insts code-insts))
+      (let* ((ncode0 (xa-norm-insts code-insts))
+             (ncode (if win64-p (xa-obj-x64-win64-probe-expand ncode0 nil) ncode0))
              (ndata (xa-norm-insts data-insts))
              (cp1 (xa-obj-x64-pass1-opts ncode 0 (map) nil tc-r15-p))
              (text-sz (nth 0 cp1))
@@ -4885,7 +4998,7 @@
              (os-name (if win64-p "windows" "android"))
              (obj-fmt (if win64-p "coff64" "elf64")))
         (if win64-p
-          (let ((unw (xa-obj-x64-collect-unwind ncode 0 tc-r15-p nil 0 nil 0 nil nil)))
+          (let ((unw (xa-obj-x64-collect-unwind ncode 0 tc-r15-p nil 0 'pre 0 nil 0 nil)))
             (list "x86-64" os-name obj-fmt lib-p lib-pfx 0 0
                   text-bytes data-bytes bss-size
                   trelocs drelocs local-defs gdefs-resolved ext-syms unw))
@@ -6515,10 +6628,10 @@
                     (xa-obj-coff-push-shdr ".text" text-sz text-ptr trel-ptr nt-rels 1615855648)
                     ;; [2] .rdata: CNT_INITIALIZED_DATA|ALIGN_8BYTES|MEM_READ = 0x40400040 (1077936192)
                     (xa-obj-coff-push-shdr ".rdata" 0 0 0 0 1077936192)
-                    ;; [3] .data: CNT_INITIALIZED_DATA|ALIGN_8BYTES|MEM_READ|MEM_WRITE = 0xC0400040 (3225419840)
-                    (xa-obj-coff-push-shdr ".data" data-sz data-ptr drel-ptr nd-rels 3225419840)
-                    ;; [4] .bss: CNT_UNINITIALIZED_DATA|ALIGN_8BYTES|MEM_READ|MEM_WRITE = 0xC0400080 (3225419904)
-                    (xa-obj-coff-push-shdr ".bss" bss-sz 0 0 0 3225419904)
+                    ;; [3] .data: CNT_INITIALIZED_DATA|ALIGN_16BYTES|MEM_READ|MEM_WRITE = 0xC0500040 (3226468416), like ELF
+                    (xa-obj-coff-push-shdr ".data" data-sz data-ptr drel-ptr nd-rels 3226468416)
+                    ;; [4] .bss: CNT_UNINITIALIZED_DATA|ALIGN_16BYTES|MEM_READ|MEM_WRITE = 0xC0500080 (3226468480), like ELF
+                    (xa-obj-coff-push-shdr ".bss" bss-sz 0 0 0 3226468480)
                     ;; [5] .xdata: CNT_INITIALIZED_DATA|ALIGN_4BYTES|MEM_READ = 0x40300040 (1076887616)
                     (xa-obj-coff-push-shdr ".xdata" xdata-sz xdata-ptr 0 0 1076887616)
                     ;; [6] .pdata: CNT_INITIALIZED_DATA|ALIGN_4BYTES|MEM_READ = 0x40300040 (1076887616)
@@ -43861,8 +43974,17 @@
 ;;; Overrides all POSIX/Linux rt_pal_* and rt_lib_* routines on x86-64-pc-windows-msvc using
 ;;; standard public Win32 APIs (kernel32.lib, ws2_32.lib, bcrypt.lib; zero Synchronization.lib,
 ;;; zero pthread_*, zero Linux syscalls).
+;;;
+;;; Win64 C calls return BOOL/DWORD/int in eax with rax[63:32] undefined, so every 32-bit result is
+;;; truncated (and sign-extended for signed int) before it is tested. HANDLE and SOCKET values never
+;;; reach the portable runtime: they live in a 4096-entry PAL fd table and the runtime sees small fds.
+;;;
+;;; rt_pal_futex_table layout (8192 zero-initialized bytes): [0,512) SRWLOCK[64], [512,1024)
+;;; CONDITION_VARIABLE[64] (SRWLOCK_INIT / CONDITION_VARIABLE_INIT are all zero, so no runtime init),
+;;; 1032 QPC frequency, 1040 WSAStartup state, [1048,1456) WSADATA, 1568 fd table pointer,
+;;; [2048,2560) per-bucket waiter counts.
 
-;; Return static (data ...) forms for the Win32 PAL (all Win32 PAL state lives inside rt_pal_futex_table[0..1559]).
+;; Return static (data ...) forms for the Win32 PAL (all Win32 PAL state lives inside rt_pal_futex_table).
 (def xa-air-rt-pal-win-data ()
   nil)
 
@@ -43890,25 +44012,47 @@
       (if (== e 87) (ret 22))                        ;; EINVAL
       (if (or (== e 80) (== e 183)) (ret 17))        ;; EEXIST
       (if (or (== e 109) (== e 232)) (ret 32))       ;; EPIPE
+      (if (== e 112) (ret 28))                       ;; ENOSPC
+      (if (or (== e 122) (== e 206)) (ret 34))       ;; ERANGE (insufficient buffer) / ENAMETOOLONG-ish
       (if (== e 145) (ret 39))                       ;; ENOTEMPTY
+      (if (== e 267) (ret 20))                       ;; ENOTDIR
       (if (or (== e 258) (== e 1460) (== e 10060)) (ret 110)) ;; ETIMEDOUT
+      (if (== e 10004) (ret 4))                      ;; EINTR
+      (if (== e 10009) (ret 9))                      ;; EBADF
+      (if (== e 10013) (ret 13))                     ;; EACCES
+      (if (== e 10014) (ret 14))                     ;; EFAULT
+      (if (== e 10022) (ret 22))                     ;; EINVAL
+      (if (== e 10024) (ret 24))                     ;; EMFILE
       (if (== e 10035) (ret 11))                     ;; EAGAIN / WSAEWOULDBLOCK
       (if (== e 10036) (ret 115))                    ;; EINPROGRESS
+      (if (== e 10037) (ret 114))                    ;; EALREADY
+      (if (== e 10038) (ret 88))                     ;; ENOTSOCK
+      (if (== e 10040) (ret 90))                     ;; EMSGSIZE
+      (if (== e 10042) (ret 92))                     ;; ENOPROTOOPT
+      (if (== e 10047) (ret 97))                     ;; EAFNOSUPPORT
       (if (== e 10048) (ret 98))                     ;; EADDRINUSE
+      (if (== e 10049) (ret 99))                     ;; EADDRNOTAVAIL
+      (if (== e 10051) (ret 101))                    ;; ENETUNREACH
+      (if (== e 10053) (ret 103))                    ;; ECONNABORTED
       (if (== e 10054) (ret 104))                    ;; ECONNRESET
+      (if (== e 10055) (ret 105))                    ;; ENOBUFS
+      (if (== e 10056) (ret 106))                    ;; EISCONN
+      (if (== e 10057) (ret 107))                    ;; ENOTCONN
+      (if (== e 10058) (ret 32))                     ;; EPIPE (WSAESHUTDOWN)
       (if (== e 10061) (ret 111))                    ;; ECONNREFUSED
+      (if (== e 10065) (ret 113))                    ;; EHOSTUNREACH
       (ret 5))                                       ;; EIO fallback
 
-    ;; Capture GetLastError() and return negative canonical PAL_E*.
+    ;; Capture GetLastError() (a DWORD: only eax is defined) and return negative canonical PAL_E*.
     (routine "rt_pal_neg_errno" () -> (i64)
       (attrs noguard)
-      (let ((e i64 (call-ext-raw "GetLastError" 0)))
+      (let ((e i64 (zext i64 (trunc i32 (call-ext-raw "GetLastError" 0)))))
         (ret (- 0 (call "rt_pal_map_os_errno" e)))))
 
     ;; No-TC variant of rt_pal_neg_errno for early init and library lifecycle code.
     (routine "rt_pal_neg_errno_raw" () -> (i64)
       (attrs noguard no-tc)
-      (let ((e i64 (call-ext-raw "GetLastError" 0)))
+      (let ((e i64 (zext i64 (trunc i32 (call-ext-raw "GetLastError" 0)))))
         (ret (- 0 (call "rt_pal_map_os_errno" e)))))
 
     ;; ========================================================================
@@ -43930,25 +44074,33 @@
     ;; Release a VirtualAlloc region via VirtualFree(addr, 0, MEM_RELEASE=0x8000).
     (routine "rt_pal_munmap" ((addr i64) (sz i64)) -> (i64)
       (attrs noguard)
-      (let ((ok i64 (call-ext-raw "VirtualFree" 0 addr 0 32768)))
+      (let ((ok i64 (zext i64 (trunc i32 (call-ext-raw "VirtualFree" 0 addr 0 32768)))))
         (if (== ok 0) (ret (call "rt_pal_neg_errno")) (ret 0))))
 
     ;; No-TC variant of rt_pal_munmap.
     (routine "rt_pal_munmap_raw" ((addr i64) (sz i64)) -> (i64)
       (attrs noguard no-tc)
-      (let ((ok i64 (call-ext-raw "VirtualFree" 0 addr 0 32768)))
+      (let ((ok i64 (zext i64 (trunc i32 (call-ext-raw "VirtualFree" 0 addr 0 32768)))))
         (if (== ok 0) (ret (call "rt_pal_neg_errno_raw")) (ret 0))))
+
+    ;; Map POSIX PROT_* bits (READ=1, WRITE=2, EXEC=4) onto the closest Win32 PAGE_* constant that grants at
+    ;; least the requested access (Win32 has no write-only page, so WRITE implies READ).
+    (routine "rt_pal_win_prot" ((prot i64)) -> (i64)
+      (attrs noguard no-tc)
+      (let ((p i64 (and prot 7)))
+        (if (== p 0) (ret 1))                ;; PAGE_NOACCESS
+        (if (== p 1) (ret 2))                ;; PAGE_READONLY
+        (if (or (== p 2) (== p 3)) (ret 4))  ;; PAGE_READWRITE
+        (if (== p 4) (ret 16))               ;; PAGE_EXECUTE
+        (if (== p 5) (ret 32))               ;; PAGE_EXECUTE_READ
+        (ret 64)))                           ;; PAGE_EXECUTE_READWRITE (6, 7)
 
     ;; Change memory page protection via VirtualProtect, mapping POSIX prot bits to Win32 PAGE_* constants.
     (routine "rt_pal_mprotect" ((addr i64) (sz i64) (prot i64)) -> (i64)
       (attrs noguard)
-      (let ((wp i64 1)
+      (let ((wp i64 (call "rt_pal_win_prot" prot))
             (oldp ptr (alloca 8)))
-        (if (== prot 1) (set! wp 2))         ;; PAGE_READONLY
-        (if (== prot 3) (set! wp 4))         ;; PAGE_READWRITE
-        (if (== prot 5) (set! wp 32))        ;; PAGE_EXECUTE_READ
-        (if (== prot 7) (set! wp 64))        ;; PAGE_EXECUTE_READWRITE
-        (let ((ok i64 (call-ext-raw "VirtualProtect" 0 addr sz wp (ptr->i64 oldp))))
+        (let ((ok i64 (zext i64 (trunc i32 (call-ext-raw "VirtualProtect" 0 addr sz wp (ptr->i64 oldp))))))
           (if (== ok 0) (ret (call "rt_pal_neg_errno")) (ret 0)))))
 
     ;; Read-only file mapping unsupported in Win32 PAL v1 (-ENOSYS).
@@ -43962,72 +44114,156 @@
       (ret))
 
     ;; ========================================================================
-    ;; 3. File & Console I/O (kernel32)
+    ;; 3. PAL fd Table, File & Console I/O (kernel32)
     ;; ========================================================================
 
-    ;; Translate POSIX standard fd 0/1/2 to Win32 console HANDLE, or pass through Win32 HANDLE unchanged.
+    ;; Return the lazily VirtualAlloc'd 4096-entry PAL fd table (entry fd at fd*16: [0] HANDLE/SOCKET, [8] kind:
+    ;; 0 free, -1 reserved, 1 file, 2 socket, 3 append-by-seek file), published once with CAS; 0 on OOM.
+    (routine "rt_win_fdt" () -> (i64)
+      (attrs noguard no-tc)
+      (let* ((sp ptr (i64->ptr (+ (sym-addr "rt_pal_futex_table") 1568)))
+             (cur i64 (load-acq i64 sp 0)))
+        (if (!= cur 0) (ret cur))
+        (let ((nt i64 (call-ext-raw "VirtualAlloc" 0 0 65536 12288 4)))
+          (if (== nt 0) (ret 0))
+          (let-mv ((old i64) (ok b1)) (cas i64 sp 0 0 nt)
+            (if ok (ret nt))
+            (call-ext-raw-void "VirtualFree" 0 nt 0 32768)
+            (ret old)))))
+
+    ;; Publish a Win32 HANDLE/SOCKET in the first free PAL fd slot >= 3; returns the fd, -24 (EMFILE) when all 4093
+    ;; slots are used, or -12 (ENOMEM) when the table cannot be mapped. The caller closes h on failure.
+    (routine "rt_win_fd_alloc" ((h i64) (kind i64)) -> (i64)
+      (attrs noguard no-tc)
+      (let ((ft i64 (call "rt_win_fdt"))
+            (i i64 3))
+        (if (== ft 0) (ret -12))
+        (while (< i 4096)
+          (let ((kp ptr (i64->ptr (+ ft (+ (shl i 4) 8)))))
+            (if (== (load-acq i64 kp 0) 0)
+              (let-mv ((old i64) (ok b1)) (cas i64 kp 0 0 -1)
+                (if ok
+                  (progn
+                    (store i64 (i64->ptr (+ ft (shl i 4))) 0 h)
+                    (store-rel i64 kp 0 kind)
+                    (ret i))))))
+          (set! i (+ i 1)))
+        (ret -24)))
+
+    ;; Return the PAL fd kind (1 file, 2 socket, 3 append file; 0 when fd is not open); fds 0..2 are console files.
+    (routine "rt_win_fd_kind" ((fd i64)) -> (i64)
+      (attrs noguard no-tc)
+      (if (and (>= fd 0) (< fd 3)) (ret 1))
+      (if (or (< fd 3) (>= fd 4096)) (ret 0))
+      (let ((ft i64 (load-acq i64 (i64->ptr (+ (sym-addr "rt_pal_futex_table") 1568)) 0)))
+        (if (== ft 0) (ret 0))
+        (let ((k i64 (load-acq i64 (i64->ptr (+ ft (+ (shl fd 4) 8))) 0)))
+          (if (< k 0) (ret 0) (ret k)))))
+
+    ;; Translate a PAL fd to its Win32 HANDLE/SOCKET (fds 0/1/2 are the console handles); -1 when not open.
     (routine "rt_win_fd_to_handle" ((fd i64)) -> (i64)
       (attrs noguard no-tc)
       (if (== fd 0) (ret (call-ext-raw "GetStdHandle" 0 -10)))
       (if (== fd 1) (ret (call-ext-raw "GetStdHandle" 0 -11)))
       (if (== fd 2) (ret (call-ext-raw "GetStdHandle" 0 -12)))
-      (ret fd))
+      (if (== (call "rt_win_fd_kind" fd) 0) (ret -1))
+      (let ((ft i64 (load-acq i64 (i64->ptr (+ (sym-addr "rt_pal_futex_table") 1568)) 0)))
+        (ret (load i64 (i64->ptr (+ ft (shl fd 4))) 0))))
 
-    ;; Open or create a file via CreateFileA, translating canonical PAL open flags (rdonly=0,wronly=1,rdwr=2,creat=4,trunc=8,append=16).
+    ;; Free a PAL fd slot after its handle was closed.
+    (routine "rt_win_fd_release" ((fd i64)) -> ()
+      (attrs noguard no-tc)
+      (if (or (< fd 3) (>= fd 4096)) (ret))
+      (let ((ft i64 (load-acq i64 (i64->ptr (+ (sym-addr "rt_pal_futex_table") 1568)) 0)))
+        (if (== ft 0) (ret))
+        (store i64 (i64->ptr (+ ft (shl fd 4))) 0 0)
+        (store-rel i64 (i64->ptr (+ ft (+ (shl fd 4) 8))) 0 0)
+        (ret)))
+
+    ;; Open or create a file via CreateFileA, translating canonical PAL open flags (rdonly=0,wronly=1,rdwr=2,creat=4,
+    ;; trunc=8,append=16). Append without trunc opens with FILE_APPEND_DATA|SYNCHRONIZE (no FILE_WRITE_DATA), so
+    ;; every WriteFile lands at end-of-file; append+trunc needs GENERIC_WRITE and seeks to the end before each write.
     (routine "rt_pal_open" ((path i64) (pal_flags i64) (mode i64)) -> (i64)
       (attrs noguard)
       (let ((amode i64 (and pal_flags 3))
             (access i64 2147483648)   ;; GENERIC_READ (0x80000000)
-            (disp i64 3))             ;; OPEN_EXISTING
+            (disp i64 3)              ;; OPEN_EXISTING
+            (kind i64 1))
         (if (== amode 1) (set! access 1073741824))     ;; GENERIC_WRITE (0x40000000)
         (if (== amode 2) (set! access 3221225472))     ;; GENERIC_READ | GENERIC_WRITE
-        (if (!= (and pal_flags 16) 0) (set! access (or access 4))) ;; FILE_APPEND_DATA
         (let ((creat i64 (and pal_flags 4))
               (trunc_f i64 (and pal_flags 8)))
+          (if (!= (and pal_flags 16) 0)
+            (if (== trunc_f 0)
+              (set! access (or (if (== amode 2) 2147483648 0) 1048580)) ;; [GENERIC_READ |] FILE_APPEND_DATA | SYNCHRONIZE
+              (set! kind 3)))
           (if (and (!= creat 0) (!= trunc_f 0)) (set! disp 2)    ;; CREATE_ALWAYS
             (if (!= creat 0) (set! disp 4)                       ;; OPEN_ALWAYS
               (if (!= trunc_f 0) (set! disp 5)))))               ;; TRUNCATE_EXISTING
         (let ((h i64 (call-ext-raw "CreateFileA" 0 path access 7 0 disp 128 0)))
-          (if (== h -1) (ret (call "rt_pal_neg_errno")) (ret h)))))
+          (if (== h -1) (ret (call "rt_pal_neg_errno")))
+          (let ((fd i64 (call "rt_win_fd_alloc" h kind)))
+            (if (< fd 0) (call-ext-raw-void "CloseHandle" 0 h))
+            (ret fd)))))
 
-    ;; Close a Win32 HANDLE via CloseHandle.
+    ;; Close a PAL fd: closesocket for sockets, CloseHandle for files and the console handles 0..2.
     (routine "rt_pal_close" ((fd i64)) -> (i64)
       (attrs noguard)
-      (let ((ok i64 (call-ext-raw "CloseHandle" 0 fd)))
-        (if (== ok 0) (ret (call "rt_pal_neg_errno")) (ret 0))))
+      (let ((k i64 (call "rt_win_fd_kind" fd)))
+        (if (== k 0) (ret -9))
+        (let ((h i64 (call "rt_win_fd_to_handle" fd)))
+          (if (== k 2)
+            (let ((rc i64 (sext i64 (trunc i32 (call-ext-raw "closesocket" 0 h)))))
+              (if (!= rc 0) (ret (call "rt_win_wsa_neg_errno")))
+              (call-void "rt_win_fd_release" fd)
+              (ret 0)))
+          (let ((ok i64 (zext i64 (trunc i32 (call-ext-raw "CloseHandle" 0 h)))))
+            (if (== ok 0) (ret (call "rt_pal_neg_errno")))
+            (call-void "rt_win_fd_release" fd)
+            (ret 0)))))
 
-    ;; Read up to n bytes from a Win32 HANDLE or stdin (fd=0) via ReadFile.
+    ;; Read up to n bytes from a PAL fd (ReadFile for files/console, recv for sockets).
     (routine "rt_pal_read" ((fd i64) (buf i64) (n i64)) -> (i64)
       (attrs noguard)
-      (let ((h i64 (call "rt_win_fd_to_handle" fd))
-            (nr ptr (alloca 8))
-            (cnt i64 n))
-        (if (> cnt 2147483647) (set! cnt 2147483647))
-        (store i64 nr 0 0)
-        (let ((ok i64 (call-ext-raw "ReadFile" 0 h buf cnt (ptr->i64 nr) 0)))
-          (if (== ok 0)
-            (let ((e i64 (call-ext-raw "GetLastError" 0)))
-              (if (== e 109) (ret 0))
-              (ret (- 0 (call "rt_pal_map_os_errno" e)))))
-          (ret (zext i64 (load i32 nr 0))))))
+      (let ((k i64 (call "rt_win_fd_kind" fd)))
+        (if (== k 0) (ret -9))
+        (if (== k 2) (ret (call "rt_pal_recvfrom" fd buf n 0 0 0)))
+        (let ((h i64 (call "rt_win_fd_to_handle" fd))
+              (nr ptr (alloca 8))
+              (cnt i64 n))
+          (if (> cnt 2147483647) (set! cnt 2147483647))
+          (store i64 nr 0 0)
+          (let ((ok i64 (zext i64 (trunc i32 (call-ext-raw "ReadFile" 0 h buf cnt (ptr->i64 nr) 0)))))
+            (if (== ok 0)
+              (let ((e i64 (zext i64 (trunc i32 (call-ext-raw "GetLastError" 0)))))
+                (if (== e 109) (ret 0))
+                (ret (- 0 (call "rt_pal_map_os_errno" e)))))
+            (ret (zext i64 (load i32 nr 0)))))))
 
-    ;; Write up to n bytes to a Win32 HANDLE or stdout/stderr (fd=1/2) via WriteFile.
+    ;; Write up to n bytes to a PAL fd (WriteFile for files/console, send for sockets; append-by-seek files first
+    ;; move the file pointer to end-of-file).
     (routine "rt_pal_write" ((fd i64) (buf i64) (n i64)) -> (i64)
       (attrs noguard)
-      (let ((h i64 (call "rt_win_fd_to_handle" fd))
-            (nw ptr (alloca 8))
-            (cnt i64 n))
-        (if (> cnt 2147483647) (set! cnt 2147483647))
-        (store i64 nw 0 0)
-        (let ((ok i64 (call-ext-raw "WriteFile" 0 h buf cnt (ptr->i64 nw) 0)))
-          (if (== ok 0) (ret (call "rt_pal_neg_errno")))
-          (ret (zext i64 (load i32 nw 0))))))
+      (let ((k i64 (call "rt_win_fd_kind" fd)))
+        (if (== k 0) (ret -9))
+        (if (== k 2) (ret (call "rt_pal_sendto" fd buf n 0 0 0)))
+        (let ((h i64 (call "rt_win_fd_to_handle" fd))
+              (nw ptr (alloca 8))
+              (cnt i64 n))
+          (if (== k 3)
+            (let ((sk i64 (zext i64 (trunc i32 (call-ext-raw "SetFilePointerEx" 0 h 0 0 2)))))
+              (if (== sk 0) (ret (call "rt_pal_neg_errno")))))
+          (if (> cnt 2147483647) (set! cnt 2147483647))
+          (store i64 nw 0 0)
+          (let ((ok i64 (zext i64 (trunc i32 (call-ext-raw "WriteFile" 0 h buf cnt (ptr->i64 nw) 0)))))
+            (if (== ok 0) (ret (call "rt_pal_neg_errno")))
+            (ret (zext i64 (load i32 nw 0)))))))
 
     ;; Query file metadata via GetFileAttributesExA, populating out_i (size@0, mode@8, mtime_ns@16).
     (routine "rt_pal_stat" ((path i64) (nofollow i64) (out_i i64)) -> (i64)
       (attrs noguard)
       (let ((fad ptr (alloca 40)))
-        (let ((ok i64 (call-ext-raw "GetFileAttributesExA" 0 path 0 (ptr->i64 fad))))
+        (let ((ok i64 (zext i64 (trunc i32 (call-ext-raw "GetFileAttributesExA" 0 path 0 (ptr->i64 fad))))))
           (if (== ok 0) (ret (call "rt_pal_neg_errno")))
           (let* ((attrs i64 (zext i64 (load i32 fad 0)))
                  (sz_hi i64 (zext i64 (load i32 fad 28)))
@@ -44049,10 +44285,11 @@
     ;; Query open handle size via GetFileSizeEx, populating out_i (size@0, mode@8, mtime_ns@16).
     (routine "rt_pal_fstat" ((fd i64) (out_i i64)) -> (i64)
       (attrs noguard)
+      (if (== (call "rt_win_fd_kind" fd) 0) (ret -9))
       (let ((h i64 (call "rt_win_fd_to_handle" fd))
             (szp ptr (alloca 8)))
         (store i64 szp 0 0)
-        (let ((ok i64 (call-ext-raw "GetFileSizeEx" 0 h (ptr->i64 szp))))
+        (let ((ok i64 (zext i64 (trunc i32 (call-ext-raw "GetFileSizeEx" 0 h (ptr->i64 szp))))))
           (if (== ok 0) (ret (call "rt_pal_neg_errno")))
           (let ((op ptr (i64->ptr out_i)))
             (store i64 op 0 (load i64 szp 0))
@@ -44063,41 +44300,55 @@
     ;; Create a directory via CreateDirectoryA.
     (routine "rt_pal_mkdir" ((path i64) (mode i64)) -> (i64)
       (attrs noguard)
-      (let ((ok i64 (call-ext-raw "CreateDirectoryA" 0 path 0)))
+      (let ((ok i64 (zext i64 (trunc i32 (call-ext-raw "CreateDirectoryA" 0 path 0)))))
         (if (== ok 0) (ret (call "rt_pal_neg_errno")) (ret 0))))
 
     ;; Delete a file via DeleteFileA.
     (routine "rt_pal_unlink" ((path i64)) -> (i64)
       (attrs noguard)
-      (let ((ok i64 (call-ext-raw "DeleteFileA" 0 path)))
+      (let ((ok i64 (zext i64 (trunc i32 (call-ext-raw "DeleteFileA" 0 path)))))
         (if (== ok 0) (ret (call "rt_pal_neg_errno")) (ret 0))))
 
     ;; Rename/replace a file via MoveFileExA(src, dst, MOVEFILE_REPLACE_EXISTING=1).
     (routine "rt_pal_rename" ((src i64) (dst i64)) -> (i64)
       (attrs noguard)
-      (let ((ok i64 (call-ext-raw "MoveFileExA" 0 src dst 1)))
+      (let ((ok i64 (zext i64 (trunc i32 (call-ext-raw "MoveFileExA" 0 src dst 1)))))
         (if (== ok 0) (ret (call "rt_pal_neg_errno")) (ret 0))))
 
-    ;; Query current working directory via GetCurrentDirectoryA.
+    ;; Query current working directory via GetCurrentDirectoryA (Linux getcwd contract: length including NUL).
+    ;; A too-small buffer makes GetCurrentDirectoryA return the required size (>= buflen): report -ERANGE.
     (routine "rt_pal_getcwd" ((buf i64) (buflen i64)) -> (i64)
       (attrs noguard)
-      (let ((n i64 (call-ext-raw "GetCurrentDirectoryA" 0 buflen buf)))
-        (if (== n 0) (ret (call "rt_pal_neg_errno")) (ret (+ n 1)))))
+      (let ((n i64 (zext i64 (trunc i32 (call-ext-raw "GetCurrentDirectoryA" 0 buflen buf)))))
+        (if (== n 0) (ret (call "rt_pal_neg_errno")))
+        (if (>= n buflen) (ret -34))
+        (ret (+ n 1))))
 
-    ;; Query executable image path via GetModuleFileNameA(NULL, buf, buflen).
+    ;; Query executable image path via GetModuleFileNameA(NULL, buf, buflen); a truncated path is -ERANGE.
     (routine "rt_pal_self_exe" ((buf i64) (buflen i64)) -> (i64)
       (attrs noguard)
-      (let ((n i64 (call-ext-raw "GetModuleFileNameA" 0 0 buf buflen)))
-        (if (== n 0) (ret (call "rt_pal_neg_errno")) (ret n))))
+      (let ((n i64 (zext i64 (trunc i32 (call-ext-raw "GetModuleFileNameA" 0 0 buf buflen)))))
+        (if (== n 0) (ret (call "rt_pal_neg_errno")))
+        (if (>= n buflen) (ret -34))
+        (ret n)))
 
     ;; Unsupported POSIX filesystem/fd helpers return -38 (-ENOSYS) explicitly.
     (routine "rt_pal_readlink" ((path i64) (buf i64) (buflen i64)) -> (i64) (attrs noguard) (ret -38))
     (routine "rt_pal_chmod" ((path i64) (mode i64)) -> (i64) (attrs noguard) (ret -38))
-    (routine "rt_pal_fcntl_nonblock" ((fd i64) (on i64)) -> (i64) (attrs noguard) (ret -38))
     (routine "rt_pal_fcntl_cloexec" ((fd i64)) -> (i64) (attrs noguard) (ret 0))
     (routine "rt_pal_pipe" ((fds_ptr i64)) -> (i64) (attrs noguard) (ret -38))
     (routine "rt_pal_posix_spawn" ((pid_out i64) (path i64) (file_actions i64) (attrp i64) (argv i64) (envp i64)) -> (i64)
       (attrs noguard) (ret -38))
+
+    ;; Toggle non-blocking mode on a socket fd via ioctlsocket(FIONBIO); files have no O_NONBLOCK on Win32 (-ENOSYS).
+    (routine "rt_pal_fcntl_nonblock" ((fd i64) (on i64)) -> (i64)
+      (attrs noguard)
+      (if (!= (call "rt_win_fd_kind" fd) 2) (ret -38))
+      (let ((argp ptr (alloca 8)))
+        (store i64 argp 0 (if (!= on 0) 1 0))
+        (let ((rc i64 (sext i64 (trunc i32 (call-ext-raw "ioctlsocket" 0 (call "rt_win_fd_to_handle" fd) 2147772030
+                                                 (ptr->i64 argp))))))
+          (if (!= rc 0) (ret (call "rt_win_wsa_neg_errno")) (ret 0)))))
 
     ;; ========================================================================
     ;; 4. Clocks, Sleep, Random, Process, Threads & Stack Limits (kernel32 + bcrypt)
@@ -44106,8 +44357,8 @@
     ;; Monotonic clock in nanoseconds via QueryPerformanceCounter / QueryPerformanceFrequency (overflow-safe).
     (routine "rt_pal_clock_ns" () -> (i64)
       (attrs noguard)
-      (let ((fp ptr (i64->ptr (+ (sym-addr "rt_pal_futex_table") 1032)))
-            (freq i64 (load i64 fp 0)))
+      (let* ((fp ptr (i64->ptr (+ (sym-addr "rt_pal_futex_table") 1032)))
+             (freq i64 (load i64 fp 0)))
         (if (== freq 0)
           (let ((fbuf ptr (alloca 8)))
             (call-ext-raw-void "QueryPerformanceFrequency" 0 (ptr->i64 fbuf))
@@ -44132,10 +44383,10 @@
         (call-ext-raw-void "Sleep" 0 ms)
         (ret 0)))
 
-    ;; Fill buf[0..n) with cryptographically secure random bytes via BCryptGenRandom (bcrypt.lib).
+    ;; Fill buf[0..n) with cryptographically secure random bytes via BCryptGenRandom (bcrypt.lib, NTSTATUS result).
     (routine "rt_pal_getrandom" ((buf i64) (n i64)) -> (i64)
       (attrs noguard)
-      (let ((st i64 (call-ext-raw "BCryptGenRandom" 0 0 buf n 2)))
+      (let ((st i64 (zext i64 (trunc i32 (call-ext-raw "BCryptGenRandom" 0 0 buf n 2)))))
         (if (== st 0) (ret n) (ret -5))))
 
     ;; Terminate the current process via kernel32 ExitProcess.
@@ -44144,10 +44395,10 @@
       (call-ext-raw-void "ExitProcess" 0 code)
       (ret))
 
-    ;; Return the current Win32 thread ID via GetCurrentThreadId.
+    ;; Return the current Win32 thread ID via GetCurrentThreadId (a DWORD).
     (routine "rt_pal_tid" () -> (i64)
       (attrs noguard)
-      (ret (call-ext-raw "GetCurrentThreadId" 0)))
+      (ret (zext i64 (trunc i32 (call-ext-raw "GetCurrentThreadId" 0)))))
 
     ;; Yield the current thread's timeslice via SwitchToThread.
     (routine "rt_pal_sched_yield" () -> ()
@@ -44165,7 +44416,7 @@
         (let ((v i64 (load i64 lo 0)))
           (if (== v 0) (ret 0) (ret (+ v 65536))))))
 
-    ;; No-TC variant of rt_pal_stack_limit.
+    ;; No-TC variant of rt_pal_stack_limit (also used by the Win64 standalone C main for TC[504]).
     (routine "rt_pal_stack_limit_raw" () -> (i64)
       (attrs noguard no-tc)
       (let ((lo ptr (alloca 8))
@@ -44189,172 +44440,383 @@
     ;; 5. 64-Bucket SRWLOCK + CONDITION_VARIABLE Futex Table (kernel32 only!)
     ;; ========================================================================
 
-    ;; Initialize the 64-bucket Win32 SRWLOCK and CONDITION_VARIABLE futex parking table.
+    ;; The futex table needs no runtime initialization: SRWLOCK_INIT and CONDITION_VARIABLE_INIT are all-zero and
+    ;; rt_pal_futex_table is zero-initialized static data, so there is no lazy-init race.
     (routine "rt_pal_futex_table_init" () -> (i64)
       (attrs noguard no-tc)
-      (let* ((tbl i64 (sym-addr "rt_pal_futex_table"))
-             (dp ptr (i64->ptr (+ tbl 1024))))
-        (if (!= (load-acq i64 dp 0) 0) (ret 0))
-        (let ((srw_base i64 tbl)
-              (cv_base i64 (+ tbl 512))
-              (i i64 0))
-          (while (< i 64)
-            (call-ext-raw-void "InitializeSRWLock" 0 (+ srw_base (* i 8)))
-            (call-ext-raw-void "InitializeConditionVariable" 0 (+ cv_base (* i 8)))
-            (set! i (+ i 1))))
-        (store-rel i64 dp 0 1)
-        (ret 0)))
+      (ret 0))
 
-    ;; Reset futex table init flag (SRWLOCK and CONDITION_VARIABLE require no OS teardown).
+    ;; Futex table teardown is a no-op (SRWLOCK and CONDITION_VARIABLE require no OS teardown).
     (routine "rt_pal_futex_table_destroy" () -> ()
       (attrs noguard no-tc)
-      (store-rel i64 (i64->ptr (+ (sym-addr "rt_pal_futex_table") 1024)) 0 0)
       (ret))
 
-    ;; Park the calling thread on 32-bit word *addr == expected using the 64-bucket SRWLOCK+CV table.
+    ;; Park on 32-bit word *addr == expected using the 64-bucket SRWLOCK+CV table. timeout_ns: -1 waits forever,
+    ;; 0 returns -ETIMEDOUT after the value check, < -1 is -EINVAL. Returns 0 (woken, possibly spuriously), -11
+    ;; (value changed), -110 (timeout). Waiters are counted per bucket so rt_pal_futex_wake knows whom to wake.
     (routine "rt_pal_futex_wait" ((addr i64) (expected i64) (timeout_ns i64)) -> (i64)
       (attrs noguard)
-      (let ((tbl i64 (sym-addr "rt_pal_futex_table")))
-        (if (== (load-acq i64 (i64->ptr (+ tbl 1024)) 0) 0)
-          (call-void "rt_pal_futex_table_init"))
-        (let* ((b i64 (and (xor (shr addr 3) (shr addr 11)) 63))
-               (srw i64 (+ tbl (* b 8)))
-               (cv i64 (+ (+ tbl 512) (* b 8))))
-          (call-ext-raw-void "AcquireSRWLockExclusive" 0 srw)
-          (let ((cur i64 (zext i64 (load-acq i32 (i64->ptr addr) 0))))
-            (if (!= cur (and expected 4294967295))
-              (progn
-                (call-ext-raw-void "ReleaseSRWLockExclusive" 0 srw)
-                (ret -11))))
-          (let ((tms i64 4294967295)) ;; INFINITE
-            (if (> timeout_ns 0)
-              (progn
-                (set! tms (sdiv timeout_ns 1000000))
-                (if (== tms 0) (set! tms 1))))
-            (let ((ok i64 (call-ext-raw "SleepConditionVariableSRW" 0 cv srw tms 0)))
-              (if (== ok 0)
-                (let ((e i64 (call-ext-raw "GetLastError" 0)))
-                  (call-ext-raw-void "ReleaseSRWLockExclusive" 0 srw)
-                  (if (== e 1460) (ret -110))
-                  (ret (- 0 (call "rt_pal_map_os_errno" e)))))
+      (if (< timeout_ns -1) (ret -22))
+      (let* ((tbl i64 (sym-addr "rt_pal_futex_table"))
+             (b i64 (and (xor (shr addr 3) (shr addr 11)) 63))
+             (srw i64 (+ tbl (* b 8)))
+             (cv i64 (+ (+ tbl 512) (* b 8)))
+             (wc ptr (i64->ptr (+ (+ tbl 2048) (* b 8)))))
+        (call-ext-raw-void "AcquireSRWLockExclusive" 0 srw)
+        (let ((cur i64 (zext i64 (load-acq i32 (i64->ptr addr) 0))))
+          (if (!= cur (and expected 4294967295))
+            (progn
               (call-ext-raw-void "ReleaseSRWLockExclusive" 0 srw)
-              (ret 0))))))
+              (ret -11))))
+        (if (== timeout_ns 0)
+          (progn
+            (call-ext-raw-void "ReleaseSRWLockExclusive" 0 srw)
+            (ret -110)))
+        (let ((tms i64 4294967295)) ;; INFINITE
+          (if (> timeout_ns 0)
+            (progn
+              (set! tms (sdiv (+ timeout_ns 999999) 1000000))
+              (if (> tms 4294967294) (set! tms 4294967294))))
+          (store i64 wc 0 (+ (load i64 wc 0) 1))
+          (let ((ok i64 (zext i64 (trunc i32 (call-ext-raw "SleepConditionVariableSRW" 0 cv srw tms 0)))))
+            (if (== ok 0)
+              (let ((e i64 (zext i64 (trunc i32 (call-ext-raw "GetLastError" 0)))))
+                (store i64 wc 0 (- (load i64 wc 0) 1))
+                (call-ext-raw-void "ReleaseSRWLockExclusive" 0 srw)
+                (if (== e 1460) (ret -110))
+                (ret (- 0 (call "rt_pal_map_os_errno" e)))))
+            (store i64 wc 0 (- (load i64 wc 0) 1))
+            (call-ext-raw-void "ReleaseSRWLockExclusive" 0 srw)
+            (ret 0)))))
 
-    ;; Wake 1 or all waiters parked on the bucket corresponding to addr.
+    ;; Wake waiters parked on addr. Buckets are shared by unrelated addresses, so waking one CV waiter could pick a
+    ;; thread parked on another address and lose the wakeup: every non-empty bucket is woken with WakeAll (waiters
+    ;; re-check their word). Returns min(count, bucket waiters), an upper bound on the threads woken for addr.
     (routine "rt_pal_futex_wake" ((addr i64) (count i64)) -> (i64)
       (attrs noguard)
-      (let ((tbl i64 (sym-addr "rt_pal_futex_table")))
-        (if (== (load-acq i64 (i64->ptr (+ tbl 1024)) 0) 0)
-          (call-void "rt_pal_futex_table_init"))
-        (let* ((b i64 (and (xor (shr addr 3) (shr addr 11)) 63))
-               (srw i64 (+ tbl (* b 8)))
-               (cv i64 (+ (+ tbl 512) (* b 8))))
-          (call-ext-raw-void "AcquireSRWLockExclusive" 0 srw)
-          (if (== count 1)
-            (call-ext-raw-void "WakeConditionVariable" 0 cv)
-            (call-ext-raw-void "WakeAllConditionVariable" 0 cv))
+      (if (<= count 0) (ret 0))
+      (let* ((tbl i64 (sym-addr "rt_pal_futex_table"))
+             (b i64 (and (xor (shr addr 3) (shr addr 11)) 63))
+             (srw i64 (+ tbl (* b 8)))
+             (cv i64 (+ (+ tbl 512) (* b 8)))
+             (wc ptr (i64->ptr (+ (+ tbl 2048) (* b 8)))))
+        (call-ext-raw-void "AcquireSRWLockExclusive" 0 srw)
+        (let ((w i64 (load i64 wc 0)))
+          (if (> w 0) (call-ext-raw-void "WakeAllConditionVariable" 0 cv))
           (call-ext-raw-void "ReleaseSRWLockExclusive" 0 srw)
-          (ret count))))
+          (if (< w count) (ret w) (ret count)))))
 
     ;; ========================================================================
     ;; 6. Winsock2 Sockets (ws2_32.lib)
     ;; ========================================================================
+    ;; Every Winsock int result (bind, listen, connect, send/recv, sockopts, getsockname, shutdown, WSAPoll,
+    ;; closesocket, ioctlsocket, WSAStartup) is sign-extended from 32 bits before it is tested.
 
-    ;; Lazily initialize Winsock2 (WSAStartup 2.2) once per process.
+    ;; Lazily initialize Winsock2 (WSAStartup 2.2) once per process; the state flag is only set on success.
     (routine "rt_win_wsa_ensure" () -> ()
       (attrs noguard)
       (let* ((tbl i64 (sym-addr "rt_pal_futex_table"))
              (sp ptr (i64->ptr (+ tbl 1040))))
         (if (== (load-acq i64 sp 0) 0)
-          (progn
-            (call-ext-raw-void "WSAStartup" 0 514 (+ tbl 1048))
-            (store-rel i64 sp 0 1))))
+          (let ((rc i64 (sext i64 (trunc i32 (call-ext-raw "WSAStartup" 0 514 (+ tbl 1048))))))
+            (if (== rc 0) (store-rel i64 sp 0 1)))))
       (ret))
 
-    ;; Capture WSAGetLastError() and return negative canonical PAL_E*.
+    ;; Capture WSAGetLastError() (an int) and return negative canonical PAL_E*.
     (routine "rt_win_wsa_neg_errno" () -> (i64)
       (attrs noguard)
-      (let ((e i64 (call-ext-raw "WSAGetLastError" 0)))
+      (let ((e i64 (zext i64 (trunc i32 (call-ext-raw "WSAGetLastError" 0)))))
         (ret (- 0 (call "rt_pal_map_os_errno" e)))))
 
-    ;; Create a Winsock2 socket.
+    ;; Resolve a socket PAL fd to its SOCKET, or -1 when fd is not an open socket.
+    (routine "rt_win_sock_of" ((fd i64)) -> (i64)
+      (attrs noguard no-tc)
+      (if (!= (call "rt_win_fd_kind" fd) 2) (ret -1))
+      (ret (call "rt_win_fd_to_handle" fd)))
+
+    ;; Copy an inbound Linux sockaddr (2 <= len <= 128) into tmp and rewrite AF_INET6 (Linux 10) to Win32 23.
+    ;; Returns the pointer to pass to Winsock (addr unchanged when it is NULL or out of range).
+    (routine "rt_win_sa_in" ((addr i64) (len i64) (tmp i64)) -> (i64)
+      (attrs noguard no-tc)
+      (if (or (== addr 0) (< len 2) (> len 128)) (ret addr))
+      (memcpy (i64->ptr tmp) (i64->ptr addr) len)
+      (if (== (zext i64 (load i16 (i64->ptr tmp) 0)) 10)
+        (store i16 (i64->ptr tmp) 0 (trunc i16 23)))
+      (ret tmp))
+
+    ;; Rewrite a sockaddr returned by Winsock in place from AF_INET6 23 to the Linux value 10.
+    (routine "rt_win_sa_out" ((addr i64)) -> ()
+      (attrs noguard no-tc)
+      (if (!= addr 0)
+        (if (== (zext i64 (load i16 (i64->ptr addr) 0)) 23)
+          (store i16 (i64->ptr addr) 0 (trunc i16 10))))
+      (ret))
+
+    ;; Translate Linux MSG_* send/recv flags for Winsock: MSG_OOB/MSG_PEEK are identical, MSG_WAITALL 0x100 -> 0x8;
+    ;; MSG_NOSIGNAL (Winsock never raises SIGPIPE) and MSG_DONTWAIT (emulated by a readiness probe) are dropped.
+    (routine "rt_win_msg_flags" ((fl i64)) -> (i64)
+      (attrs noguard no-tc)
+      (let ((w i64 (and fl 3)))
+        (if (!= (and fl 256) 0) (set! w (or w 8)))
+        (ret w)))
+
+    ;; Return 1 when SOCKET s is ready now for want (WSAPoll POLLRDNORM 0x100 / POLLWRNORM 0x10), else 0.
+    (routine "rt_win_sock_ready" ((s i64) (want i64)) -> (i64)
+      (attrs noguard)
+      (let ((p ptr (alloca 16)))
+        (store i64 p 0 s)
+        (store i16 p 8 (trunc i16 want))
+        (store i16 p 10 (trunc i16 0))
+        (let ((rc i64 (sext i64 (trunc i32 (call-ext-raw "WSAPoll" 0 (ptr->i64 p) 1 0)))))
+          (if (> rc 0) (ret 1) (ret 0)))))
+
+    ;; Put SOCKET s into non-blocking mode when the Linux type/flags word carries SOCK_NONBLOCK (0x800).
+    (routine "rt_win_sock_flags" ((s i64) (fl i64)) -> ()
+      (attrs noguard)
+      (if (!= (and fl 2048) 0)
+        (let ((argp ptr (alloca 8)))
+          (store i64 argp 0 1)
+          (call-ext-raw-void "ioctlsocket" 0 s 2147772030 (ptr->i64 argp))))
+      (ret))
+
+    ;; Create a Winsock2 socket (AF_INET6 10 -> 23) and publish it as a PAL fd.
     (routine "rt_pal_socket" ((domain i64) (stype i64) (proto i64)) -> (i64)
       (attrs noguard)
       (call-void "rt_win_wsa_ensure")
-      (let ((s i64 (call-ext-raw "socket" 0 domain (and stype 15) proto)))
-        (if (== s -1) (ret (call "rt_win_wsa_neg_errno")) (ret s))))
+      (let* ((wd i64 (if (== domain 10) 23 domain))
+             (s i64 (call-ext-raw "socket" 0 wd (and stype 15) proto)))
+        (if (== s -1) (ret (call "rt_win_wsa_neg_errno")))
+        (call-void "rt_win_sock_flags" s stype)
+        (let ((fd i64 (call "rt_win_fd_alloc" s 2)))
+          (if (< fd 0) (call-ext-raw-void "closesocket" 0 s))
+          (ret fd))))
 
     ;; Bind a Winsock2 socket.
     (routine "rt_pal_bind" ((fd i64) (addr i64) (addrlen i64)) -> (i64)
       (attrs noguard)
-      (let ((rc i64 (call-ext-raw "bind" 0 fd addr addrlen)))
-        (if (< rc 0) (ret (call "rt_win_wsa_neg_errno")) (ret 0))))
+      (let ((s i64 (call "rt_win_sock_of" fd))
+            (tmp ptr (alloca 128)))
+        (if (== s -1) (ret -88))
+        (let ((rc i64 (sext i64 (trunc i32 (call-ext-raw "bind" 0 s (call "rt_win_sa_in" addr addrlen (ptr->i64 tmp))
+                                                addrlen)))))
+          (if (< rc 0) (ret (call "rt_win_wsa_neg_errno")) (ret 0)))))
 
     ;; Listen on a Winsock2 socket.
     (routine "rt_pal_listen" ((fd i64) (backlog i64)) -> (i64)
       (attrs noguard)
-      (let ((rc i64 (call-ext-raw "listen" 0 fd backlog)))
-        (if (< rc 0) (ret (call "rt_win_wsa_neg_errno")) (ret 0))))
+      (let ((s i64 (call "rt_win_sock_of" fd)))
+        (if (== s -1) (ret -88))
+        (let ((rc i64 (sext i64 (trunc i32 (call-ext-raw "listen" 0 s backlog)))))
+          (if (< rc 0) (ret (call "rt_win_wsa_neg_errno")) (ret 0)))))
 
-    ;; Accept an incoming connection on a Winsock2 socket.
+    ;; Accept an incoming connection (honouring SOCK_NONBLOCK in flags) and publish it as a PAL fd.
     (routine "rt_pal_accept" ((fd i64) (addr i64) (addrlen_ptr i64) (flags i64)) -> (i64)
       (attrs noguard)
-      (let ((s i64 (call-ext-raw "accept" 0 fd addr addrlen_ptr)))
-        (if (== s -1) (ret (call "rt_win_wsa_neg_errno")) (ret s))))
+      (let ((ls i64 (call "rt_win_sock_of" fd)))
+        (if (== ls -1) (ret -88))
+        (let ((s i64 (call-ext-raw "accept" 0 ls addr addrlen_ptr)))
+          (if (== s -1) (ret (call "rt_win_wsa_neg_errno")))
+          (call-void "rt_win_sa_out" addr)
+          (call-void "rt_win_sock_flags" s flags)
+          (let ((nfd i64 (call "rt_win_fd_alloc" s 2)))
+            (if (< nfd 0) (call-ext-raw-void "closesocket" 0 s))
+            (ret nfd)))))
 
     ;; Connect a Winsock2 socket to a remote endpoint.
     (routine "rt_pal_connect" ((fd i64) (addr i64) (addrlen i64)) -> (i64)
       (attrs noguard)
-      (let ((rc i64 (call-ext-raw "connect" 0 fd addr addrlen)))
-        (if (< rc 0) (ret (call "rt_win_wsa_neg_errno")) (ret 0))))
+      (let ((s i64 (call "rt_win_sock_of" fd))
+            (tmp ptr (alloca 128)))
+        (if (== s -1) (ret -88))
+        (let ((rc i64 (sext i64 (trunc i32 (call-ext-raw "connect" 0 s (call "rt_win_sa_in" addr addrlen (ptr->i64 tmp))
+                                                addrlen)))))
+          (if (< rc 0) (ret (call "rt_win_wsa_neg_errno")) (ret 0)))))
 
-    ;; Send bytes on a Winsock2 socket via sendto.
+    ;; Send bytes on a Winsock2 socket via sendto (Linux MSG_* translated, MSG_DONTWAIT emulated with WSAPoll).
     (routine "rt_pal_sendto" ((fd i64) (buf i64) (n i64) (flags i64) (addr i64) (addrlen i64)) -> (i64)
       (attrs noguard)
-      (let ((rc i64 (call-ext-raw "sendto" 0 fd buf n flags addr addrlen)))
-        (if (< rc 0) (ret (call "rt_win_wsa_neg_errno")) (ret rc))))
+      (let ((s i64 (call "rt_win_sock_of" fd))
+            (tmp ptr (alloca 128))
+            (cnt i64 n))
+        (if (== s -1) (ret -88))
+        (if (> cnt 2147483647) (set! cnt 2147483647))
+        (if (!= (and flags 64) 0)
+          (if (== (call "rt_win_sock_ready" s 16) 0) (ret -11)))
+        (let ((rc i64 (sext i64 (trunc i32 (call-ext-raw "sendto" 0 s buf cnt (call "rt_win_msg_flags" flags)
+                                                (call "rt_win_sa_in" addr addrlen (ptr->i64 tmp)) addrlen)))))
+          (if (< rc 0) (ret (call "rt_win_wsa_neg_errno")) (ret rc)))))
 
-    ;; Receive bytes on a Winsock2 socket via recvfrom.
+    ;; Receive bytes on a Winsock2 socket via recvfrom (Linux MSG_* translated, MSG_DONTWAIT emulated with WSAPoll).
     (routine "rt_pal_recvfrom" ((fd i64) (buf i64) (n i64) (flags i64) (addr i64) (addrlen_ptr i64)) -> (i64)
       (attrs noguard)
-      (let ((rc i64 (call-ext-raw "recvfrom" 0 fd buf n flags addr addrlen_ptr)))
-        (if (< rc 0) (ret (call "rt_win_wsa_neg_errno")) (ret rc))))
+      (let ((s i64 (call "rt_win_sock_of" fd))
+            (cnt i64 n))
+        (if (== s -1) (ret -88))
+        (if (> cnt 2147483647) (set! cnt 2147483647))
+        (if (!= (and flags 64) 0)
+          (if (== (call "rt_win_sock_ready" s 256) 0) (ret -11)))
+        (let ((rc i64 (sext i64 (trunc i32 (call-ext-raw "recvfrom" 0 s buf cnt (call "rt_win_msg_flags" flags)
+                                                addr addrlen_ptr)))))
+          (if (< rc 0) (ret (call "rt_win_wsa_neg_errno")))
+          (call-void "rt_win_sa_out" addr)
+          (ret rc))))
 
-    ;; Set a Winsock2 socket option (translating Linux SOL_SOCKET=1 -> 0xffff, SO_REUSEADDR=2 -> 4).
+    ;; Map a Linux SOL_SOCKET option name to Winsock (-1 when Winsock has no equivalent, e.g. SO_REUSEPORT).
+    (routine "rt_win_sol_opt" ((opt i64)) -> (i64)
+      (attrs noguard no-tc)
+      (if (== opt 2) (ret 4))         ;; SO_REUSEADDR
+      (if (== opt 3) (ret 4104))      ;; SO_TYPE
+      (if (== opt 4) (ret 4103))      ;; SO_ERROR
+      (if (== opt 6) (ret 32))        ;; SO_BROADCAST
+      (if (== opt 7) (ret 4097))      ;; SO_SNDBUF
+      (if (== opt 8) (ret 4098))      ;; SO_RCVBUF
+      (if (== opt 9) (ret 8))         ;; SO_KEEPALIVE
+      (if (== opt 13) (ret 128))      ;; SO_LINGER
+      (if (== opt 20) (ret 4102))     ;; SO_RCVTIMEO
+      (if (== opt 21) (ret 4101))     ;; SO_SNDTIMEO
+      (ret -1))
+
+    ;; Set a Winsock2 socket option, translating SOL_SOCKET (1 -> 0xffff) names, struct timeval timeouts to DWORD
+    ;; milliseconds, struct linger {int,int} to {u_short,u_short}, and IPV6_V6ONLY (26 -> 27).
     (routine "rt_pal_setsockopt" ((fd i64) (level i64) (optname i64) (optval i64) (optlen i64)) -> (i64)
       (attrs noguard)
-      (let ((wl i64 (if (== level 1) 65535 level))
-            (wo i64 optname))
-        (if (and (== level 1) (== optname 2)) (set! wo 4))
-        (let ((rc i64 (call-ext-raw "setsockopt" 0 fd wl wo optval optlen)))
+      (let ((s i64 (call "rt_win_sock_of" fd))
+            (wl i64 level)
+            (wo i64 optname)
+            (vp i64 optval)
+            (vl i64 optlen)
+            (tmp ptr (alloca 16)))
+        (if (== s -1) (ret -88))
+        (if (== level 1)
+          (progn
+            (set! wl 65535)
+            (set! wo (call "rt_win_sol_opt" optname))
+            (if (< wo 0) (ret -92))
+            (if (and (or (== optname 20) (== optname 21)) (>= optlen 16))
+              (let* ((tv ptr (i64->ptr optval))
+                     (ms i64 (+ (* (load i64 tv 0) 1000) (sdiv (load i64 tv 8) 1000))))
+                (if (and (== ms 0) (> (load i64 tv 8) 0)) (set! ms 1))
+                (store i32 tmp 0 (trunc i32 ms))
+                (set! vp (ptr->i64 tmp))
+                (set! vl 4)))
+            (if (and (== optname 13) (>= optlen 8))
+              (let ((lp ptr (i64->ptr optval)))
+                (store i16 tmp 0 (trunc i16 (load i32 lp 0)))
+                (store i16 tmp 2 (trunc i16 (load i32 lp 4)))
+                (set! vp (ptr->i64 tmp))
+                (set! vl 4)))))
+        (if (and (== level 41) (== optname 26)) (set! wo 27))
+        (let ((rc i64 (sext i64 (trunc i32 (call-ext-raw "setsockopt" 0 s wl wo vp vl)))))
           (if (< rc 0) (ret (call "rt_win_wsa_neg_errno")) (ret 0)))))
 
-    ;; Query a Winsock2 socket option.
+    ;; Query a Winsock2 socket option (SO_ERROR values are mapped from Winsock codes to Linux errno).
     (routine "rt_pal_getsockopt" ((fd i64) (level i64) (optname i64) (optval i64) (optlen_ptr i64)) -> (i64)
       (attrs noguard)
-      (let ((wl i64 (if (== level 1) 65535 level))
+      (let ((s i64 (call "rt_win_sock_of" fd))
+            (wl i64 level)
             (wo i64 optname))
-        (if (and (== level 1) (== optname 4)) (set! wo 4103)) ;; SO_ERROR
-        (let ((rc i64 (call-ext-raw "getsockopt" 0 fd wl wo optval optlen_ptr)))
-          (if (< rc 0) (ret (call "rt_win_wsa_neg_errno")) (ret 0)))))
+        (if (== s -1) (ret -88))
+        (if (== level 1)
+          (progn
+            (set! wl 65535)
+            (set! wo (call "rt_win_sol_opt" optname))
+            (if (< wo 0) (ret -92))))
+        (if (and (== level 41) (== optname 26)) (set! wo 27))
+        (let ((rc i64 (sext i64 (trunc i32 (call-ext-raw "getsockopt" 0 s wl wo optval optlen_ptr)))))
+          (if (< rc 0) (ret (call "rt_win_wsa_neg_errno")))
+          (if (and (== level 1) (== optname 4))
+            (let ((ev i64 (zext i64 (load i32 (i64->ptr optval) 0))))
+              (store i32 (i64->ptr optval) 0 (trunc i32 (call "rt_pal_map_os_errno" ev)))))
+          (ret 0))))
 
     ;; Query local socket address via getsockname.
     (routine "rt_pal_getsockname" ((fd i64) (addr i64) (addrlen_ptr i64)) -> (i64)
       (attrs noguard)
-      (let ((rc i64 (call-ext-raw "getsockname" 0 fd addr addrlen_ptr)))
-        (if (< rc 0) (ret (call "rt_win_wsa_neg_errno")) (ret 0))))
+      (let ((s i64 (call "rt_win_sock_of" fd)))
+        (if (== s -1) (ret -88))
+        (let ((rc i64 (sext i64 (trunc i32 (call-ext-raw "getsockname" 0 s addr addrlen_ptr)))))
+          (if (< rc 0) (ret (call "rt_win_wsa_neg_errno")))
+          (call-void "rt_win_sa_out" addr)
+          (ret 0))))
 
-    ;; Shut down part or all of a Winsock2 connection.
+    ;; Shut down part or all of a Winsock2 connection (SHUT_RD/WR/RDWR == SD_RECEIVE/SEND/BOTH).
     (routine "rt_pal_shutdown" ((fd i64) (how i64)) -> (i64)
       (attrs noguard)
-      (let ((rc i64 (call-ext-raw "shutdown" 0 fd how)))
-        (if (< rc 0) (ret (call "rt_win_wsa_neg_errno")) (ret 0))))
+      (let ((s i64 (call "rt_win_sock_of" fd)))
+        (if (== s -1) (ret -88))
+        (let ((rc i64 (sext i64 (trunc i32 (call-ext-raw "shutdown" 0 s how)))))
+          (if (< rc 0) (ret (call "rt_win_wsa_neg_errno")) (ret 0)))))
 
-    ;; Poll Winsock2 sockets via WSAPoll.
+    ;; Translate WSAPoll revents to Linux poll bits (IN 1, PRI 2, OUT 4, ERR 8, HUP 16, NVAL 32).
+    (routine "rt_win_poll_rev" ((w i64)) -> (i64)
+      (attrs noguard no-tc)
+      (let ((r i64 0))
+        (if (!= (and w 768) 0) (set! r (or r 1)))
+        (if (!= (and w 1024) 0) (set! r (or r 2)))
+        (if (!= (and w 48) 0) (set! r (or r 4)))
+        (if (!= (and w 1) 0) (set! r (or r 8)))
+        (if (!= (and w 2) 0) (set! r (or r 16)))
+        (if (!= (and w 4) 0) (set! r (or r 32)))
+        (ret r)))
+
+    ;; Poll Linux struct pollfd {int fd; short events; short revents} entries (at most 64). Socket fds are polled
+    ;; with WSAPoll on translated 16-byte WSAPOLLFD records; files and the console are always ready for the
+    ;; requested POLLIN/POLLOUT; closed fds report POLLNVAL; negative fds are ignored. Returns the ready count.
     (routine "rt_pal_poll" ((fds i64) (nfds i64) (timeout_ms i64)) -> (i64)
       (attrs noguard)
-      (let ((rc i64 (call-ext-raw "WSAPoll" 0 fds nfds timeout_ms)))
-        (if (< rc 0) (ret (call "rt_win_wsa_neg_errno")) (ret rc))))
+      (if (or (< nfds 0) (> nfds 64)) (ret -22))
+      (let ((wp ptr (alloca 1024))
+            (i i64 0)
+            (nsock i64 0)
+            (nready i64 0))
+        (while (< i nfds)
+          (let* ((lp ptr (i64->ptr (+ fds (* i 8))))
+                 (fd i64 (sext i64 (load i32 lp 0)))
+                 (ev i64 (zext i64 (load i16 lp 4)))
+                 (wq ptr (i64->ptr (+ (ptr->i64 wp) (* i 16)))))
+            (store i16 lp 6 (trunc i16 0))
+            (store i64 wq 0 -1)
+            (store i16 wq 8 (trunc i16 0))
+            (store i16 wq 10 (trunc i16 0))
+            (if (>= fd 0)
+              (let ((k i64 (call "rt_win_fd_kind" fd)))
+                (if (== k 2)
+                  (let ((wev i64 0))
+                    (if (!= (and ev 1) 0) (set! wev (or wev 256)))
+                    (if (!= (and ev 4) 0) (set! wev (or wev 16)))
+                    (store i64 wq 0 (call "rt_win_fd_to_handle" fd))
+                    (store i16 wq 8 (trunc i16 wev))
+                    (set! nsock (+ nsock 1)))
+                  (if (== k 0)
+                    (progn
+                      (store i16 lp 6 (trunc i16 32))
+                      (set! nready (+ nready 1)))
+                    (let ((rv i64 (and ev 5)))
+                      (if (!= rv 0)
+                        (progn
+                          (store i16 lp 6 (trunc i16 rv))
+                          (set! nready (+ nready 1))))))))))
+          (set! i (+ i 1)))
+        (if (== nsock 0)
+          (progn
+            (if (== nready 0)
+              (if (> timeout_ms 0)
+                (call-ext-raw-void "Sleep" 0 timeout_ms)
+                (if (< timeout_ms 0) (call-ext-raw-void "Sleep" 0 4294967295))))
+            (ret nready)))
+        (let ((rc i64 (sext i64 (trunc i32 (call-ext-raw "WSAPoll" 0 (ptr->i64 wp) nfds (if (> nready 0) 0 timeout_ms))))))
+          (if (< rc 0) (ret (call "rt_win_wsa_neg_errno")))
+          (set! i 0)
+          (while (< i nfds)
+            (let ((wq ptr (i64->ptr (+ (ptr->i64 wp) (* i 16)))))
+              (if (!= (load i64 wq 0) -1)
+                (let ((lr i64 (call "rt_win_poll_rev" (zext i64 (load i16 wq 10)))))
+                  (if (!= lr 0)
+                    (progn
+                      (store i16 (i64->ptr (+ fds (* i 8))) 6 (trunc i16 lr))
+                      (set! nready (+ nready 1)))))))
+            (set! i (+ i 1)))
+          (ret nready))))
 
     ;; ========================================================================
     ;; 7. Win32 Bridges for Linux (sys ...) Compatibility Layer
@@ -44381,15 +44843,32 @@
       (attrs noguard)
       (ret (call "rt_pal_getrandom" buf n)))
 
-    ;; Bridge Linux clock_gettime syscall to QPC (monotonic) or GetSystemTimePreciseAsFileTime (realtime).
+    ;; Read a FILETIME (100 ns units) pair kernel+user at kp/up and return their sum in nanoseconds.
+    (routine "rt_win_ft_sum_ns" ((kp i64) (up i64)) -> (i64)
+      (attrs noguard no-tc)
+      (ret (* (+ (load i64 (i64->ptr kp) 0) (load i64 (i64->ptr up) 0)) 100)))
+
+    ;; Bridge Linux clock_gettime: REALTIME(_COARSE) 0/5 -> GetSystemTimePreciseAsFileTime; MONOTONIC(_RAW/_COARSE)
+    ;; and BOOTTIME 1/4/6/7 -> QPC; PROCESS/THREAD_CPUTIME_ID 2/3 -> GetProcessTimes/GetThreadTimes; else -EINVAL.
     (routine "rt_pal_sys_clock_gettime" ((clk i64) (ts_i i64)) -> (i64)
       (attrs noguard)
-      (let ((ns i64 0))
-        (if (== clk 0)
-          (let ((ftbuf ptr (alloca 8)))
-            (call-ext-raw-void "GetSystemTimePreciseAsFileTime" 0 (ptr->i64 ftbuf))
-            (set! ns (* (- (load i64 ftbuf 0) 116444736000000000) 100)))
-          (set! ns (call "rt_pal_clock_ns")))
+      (let ((ns i64 0)
+            (fb ptr (alloca 32)))
+        (if (or (== clk 0) (== clk 5))
+          (progn
+            (call-ext-raw-void "GetSystemTimePreciseAsFileTime" 0 (ptr->i64 fb))
+            (set! ns (* (- (load i64 fb 0) 116444736000000000) 100)))
+          (if (or (== clk 1) (== clk 4) (== clk 6) (== clk 7))
+            (set! ns (call "rt_pal_clock_ns"))
+            (if (or (== clk 2) (== clk 3))
+              (let* ((hp i64 (if (== clk 2) -1 -2))  ;; GetCurrentProcess() / GetCurrentThread() pseudo-handles
+                     (b i64 (ptr->i64 fb))
+                     (ok i64 (if (== clk 2)
+                               (zext i64 (trunc i32 (call-ext-raw "GetProcessTimes" 0 hp b (+ b 8) (+ b 16) (+ b 24))))
+                               (zext i64 (trunc i32 (call-ext-raw "GetThreadTimes" 0 hp b (+ b 8) (+ b 16) (+ b 24)))))))
+                (if (== ok 0) (ret (call "rt_pal_neg_errno")))
+                (set! ns (call "rt_win_ft_sum_ns" (+ b 16) (+ b 24))))
+              (ret -22))))
         (let ((tsp ptr (i64->ptr ts_i)))
           (store i64 tsp 0 (sdiv ns 1000000000))
           (store i64 tsp 8 (srem ns 1000000000)))
@@ -44402,15 +44881,19 @@
              (ns i64 (+ (* (load i64 rp 0) 1000000000) (load i64 rp 8))))
         (ret (call "rt_pal_nanosleep" ns))))
 
-    ;; Bridge Linux futex syscall to the 64-bucket Win32 SRWLOCK+CV futex table.
+    ;; Bridge Linux futex(addr, op, val, timespec*) to the Win32 futex table: a NULL timespec waits forever (-1);
+    ;; a negative timespec is -EINVAL.
     (routine "rt_pal_sys_futex" ((addr i64) (op i64) (val i64) (ts_i i64) (u2 i64) (v3 i64)) -> (i64)
       (attrs noguard)
       (let ((cmd i64 (and op 127)))
         (if (== cmd 0)
-          (let ((tns i64 0))
+          (let ((tns i64 -1))
             (if (!= ts_i 0)
-              (let ((tp ptr (i64->ptr ts_i)))
-                (set! tns (+ (* (load i64 tp 0) 1000000000) (load i64 tp 8)))))
+              (let* ((tp ptr (i64->ptr ts_i))
+                     (sec i64 (load i64 tp 0))
+                     (nsec i64 (load i64 tp 8)))
+                (if (or (< sec 0) (< nsec 0) (>= nsec 1000000000)) (ret -22))
+                (set! tns (+ (* sec 1000000000) nsec))))
             (ret (call "rt_pal_futex_wait" addr val tns))))
         (if (== cmd 1)
           (ret (call "rt_pal_futex_wake" addr val)))
@@ -44537,7 +45020,7 @@
               (call-void "rt_lib_set_init_err" (+ (- (val->i64 (data "rt_d_lib_attach_fail")) 2) 16))
               (call-void "rt_lib_lock_release")
               (ret 0)))
-          (let ((ok i64 (call-ext-raw "TlsSetValue" 0 key tc)))
+          (let ((ok i64 (zext i64 (trunc i32 (call-ext-raw "TlsSetValue" 0 key tc)))))
             (if (== ok 0)
               (progn
                 (call-void "rt_lib_tc_free" tc)
@@ -44561,7 +45044,7 @@
           (progn (call-void "rt_lib_lock_release") (ret 0)))
         (if (!= (load i64 (i64->ptr (+ tc 70040)) 0) 0)
           (progn (call-void "rt_lib_lock_release") (ret -1)))
-        (let ((ok i64 (call-ext-raw "TlsSetValue" 0 key 0)))
+        (let ((ok i64 (zext i64 (trunc i32 (call-ext-raw "TlsSetValue" 0 key 0)))))
           (if (== ok 0)
             (progn (call-void "rt_lib_lock_release") (ret -1))))
         (call-void "rt_lib_lock_release")
@@ -116317,8 +116800,10 @@ pC U2 !pC0 xA8w
                      (list 18 15) (list 18 14) (list 18 13) (list 18 12)
                      (list 18 6) (list 18 7) (list 18 5) (list 18 3)
                      (list 0 c-sym))))
+         ;; rbp = post-prologue rsp (SEH SET_FPREG, constant until the epilogue so body rsp moves stay unwindable).
          ;; Spill volatile Win64 args (rcx,rdx,r8,r9 -> 192..216; xmm0..3 -> 224..248), preserve LastError around rt_lib_enter
          (a1 (->> a0
+               (cons (list 1 5 4))
                (cons (list 3 4 192 1))
                (cons (list 3 4 200 2))
                (cons (list 3 4 208 8))
@@ -116343,12 +116828,12 @@ pC U2 !pC0 xA8w
                (cons (list 71 70040 11))
                (cons (list 4 3 7))
                (cons (list 4 14 7))
-               ;; Build counted inner Alien frame
+               ;; Build counted inner Alien frame at tramp_fp = rbp = outer_c_rsp: [rbp]=0, [rbp-8]=M
                (cons (list 1 10 4))
-               (cons (list 20 0))
-               (cons (list 1 5 4))
+               (cons (list 4 11 0))
+               (cons (list 3 4 0 11))
                (cons (list 20 m-slots))
-               (cons (list 12 4 frame-sz))
+               (cons (list 12 4 (fx+ frame-sz 8)))
                (cons (list 3 5 outer-off 10))))
          (a2 (xa-be-x64-tramp-nil-slots 0 m-slots a1))
          (a3 (xa-be-x64-tramp-save-tc tc-offs 0 base-off a2))
@@ -116605,17 +117090,25 @@ pC U2 !pC0 xA8w
            (xa-be-x64-emit-export-c-tramp-lbl export-decl lib-pfx flbl)
            (xa-be-x64-emit-export-c-tramp-sysv-v2 c-sym alien-fn params ret-ty nil)))))))
 
-;; Emit a Win64 C-ABI 0-arg lifecycle wrapper saving all Win64 nonvol GPRs + xmm6..15 around call target.
+;; Emit a Win64 C-ABI 0-arg lifecycle wrapper saving all Win64 nonvol GPRs + xmm6..15 around call target and
+;; preserving the caller's GetLastError value across the runtime call (design 5.2: every C-callable entrypoint).
 (def xa-be-x64-win64-life-wrap0 (c-sym rt-sym)
   (let* ((a0 (xa-be-x64-win64-save-xmms 6
-               (list (list 12 4 200)
+               (list (list 12 4 216)
                      (list 18 15) (list 18 14) (list 18 13) (list 18 12)
                      (list 18 6) (list 18 7) (list 18 5) (list 18 3)
                      (list 0 c-sym))))
-         (a1 (cons (list 9 rt-sym) a0))
+         (a1 (->> a0
+               (cons (list 9 "GetLastError"))
+               (cons (list 3 4 192 0))
+               (cons (list 9 rt-sym))
+               (cons (list 3 4 200 0))
+               (cons (list 2 1 4 192))
+               (cons (list 9 "SetLastError"))
+               (cons (list 2 0 4 200))))
          (a2 (xa-be-x64-win64-restore-xmms 6 a1))
          (a3 (->> a2
-               (cons (list 11 4 200))
+               (cons (list 11 4 216))
                (cons (list 19 15)) (cons (list 19 14)) (cons (list 19 13)) (cons (list 19 12))
                (cons (list 19 6)) (cons (list 19 7)) (cons (list 19 5)) (cons (list 19 3))
                (cons (list 21)))))
@@ -116631,15 +117124,16 @@ pC U2 !pC0 xA8w
     (list 0 "rt_lib_run_init_on_tc")
     (list 18 3) (list 18 5) (list 18 12) (list 18 13) (list 18 14) (list 18 15)
     (list 12 4 8)
+    (list 1 5 4)
     (list 1 15 7)
     (list 70 12 70016)
     (list 70 13 70024)
     (list 4 3 7) (list 4 14 7)
     (list 1 10 4)
+    (list 4 11 0)
+    (list 3 4 0 11)
     (list 20 0)
-    (list 1 5 4)
-    (list 20 0)
-    (list 12 4 16)
+    (list 12 4 24)
     (list 3 5 -16 10)
     (list 71 344 5)
     (list 71 352 4)
@@ -116705,8 +117199,10 @@ pC U2 !pC0 xA8w
                            (list 18 15) (list 18 14) (list 18 13) (list 18 12)
                            (list 18 6) (list 18 7) (list 18 5) (list 18 3)
                            (list 0 "main"))))
+              ;; rbp = post-prologue rsp (SEH SET_FPREG); TC[504] = real thread stack limit (1 MiB default reserve).
               (a0 (xa-append-fast (reverse pro)
                     (list
+                      (list 1 5 4)
                       (list 3 4 192 1)
                       (list 3 4 200 2)
                       (list 4 7 131072)
@@ -116715,8 +117211,7 @@ pC U2 !pC0 xA8w
                       (list 5 "le" ".Lx64_cmain_fail")
                       (list 1 15 0)
                       (list 3 15 0 15)
-                      (list 1 0 4)
-                      (list 12 0 6291456)
+                      (list 9 "rt_pal_stack_limit_raw")
                       (list 71 504 0)
                       (list 2 7 4 192)
                       (list 2 6 4 200)
@@ -116724,8 +117219,9 @@ pC U2 !pC0 xA8w
                       (list 70 12 70016)
                       (list 70 13 70024)
                       (list 4 3 7) (list 4 14 7)
+                      (list 4 11 0)
+                      (list 3 4 0 11)
                       (list 20 0)
-                      (list 1 5 4)
                       (list 20 0)
                       (list 9 "xa_init_program"))))
               (a1 (if (and (stringp entry-fn-lbl) (fx> (len entry-fn-lbl) 0))
@@ -116821,6 +117317,14 @@ pC U2 !pC0 xA8w
              (h2 (if (null fn-lbl-map) nil (xa-sb-get s2 fn-lbl-map))))
         (if (not (null h2)) (car (cdr h2)) s2)))))
 
+;; Normalize frozen ffi-callback params shaped (name ty) or (name . ty) into (name . ty) pairs for every marshaller.
+(def xa-be-x64-cb-norm-params (params acc)
+  (if (null params)
+    (reverse acc)
+    (let ((p (car params)))
+      (xa-be-x64-cb-norm-params (cdr params)
+        (cons (if (pairp p) (cons (car p) (sym (xa-be-x64-param-fty p))) p) acc)))))
+
 ;; Emit x86-64 static C-ABI callback trampolines for ffi-callback descriptors ((cb-label alien-fn params ret-ty) ...).
 (def xa-be-x64-emit-callback-tramps-loop (cbs tgt-desc fn-lbl-map acc)
   (if (null cbs)
@@ -116828,7 +117332,7 @@ pC U2 !pC0 xA8w
     (let* ((cb (car cbs))
            (cb-lbl (str (nth 0 cb)))
            (afn (nth 1 cb))
-           (params (nth 2 cb))
+           (params (xa-be-x64-cb-norm-params (nth 2 cb) nil))
            (ret-ty (str (nth 3 cb)))
            (flbl (xa-be-x64-resolve-cb-lbl afn fn-lbl-map))
            (decl (list 'export-c cb-lbl afn params ret-ty))
@@ -143870,6 +144374,17 @@ pC U2 !pC0 xA8w
     ((or (equal nm "getuid") (equal nm "geteuid") (equal nm "getgid") (equal nm "getegid")) 0)
     (t nil)))
 
+;; Format a user-facing diagnostic for an unsupported syscall on wasm32.
+(def xa-be-wasm-unsup-sys-msg (nm wasi)
+  (if (or (equal nm "openat") (equal nm "open") (equal nm "statx") (equal nm "newfstatat")
+          (equal nm "fstat") (equal nm "stat") (equal nm "lstat") (equal nm "unlinkat")
+          (equal nm "unlink") (equal nm "mkdirat") (equal nm "mkdir") (equal nm "renameat")
+          (equal nm "rename") (equal nm "getdents64") (equal nm "readlinkat") (equal nm "getcwd")
+          (equal nm "ftruncate") (equal nm "lseek"))
+    (cat "unsupported on " (if wasi "wasm32-wasi" "wasm32") ": filesystem access ("
+         (cond ((equal nm "openat") "open") ((equal nm "statx") "stat") (t nm)) ")")
+    (cat "unsupported on wasm32: syscall " nm)))
+
 ;; Lower a supported syscall to emulation or a documented probe result.
 (def xa-be-wasm-emit-sys (ins bi ii fx mc acc)
   (let* ((args (xa-air-inst-args ins))
@@ -143884,7 +144399,7 @@ pC U2 !pC0 xA8w
              (a1 (xa-obj-wasm-call (nth 0 info) (car r))))
         (cons (if (pairp dsts) (xa-be-wasm-set (xa-air-v-dst-name (car dsts)) 126 fx a1) (xa-obj-wasm-drop a1)) (cdr r)))
       (let ((v (xa-be-wasm-sys-const nm)))
-        (if (null v) (error (cat "unsupported on wasm32: syscall " nm))
+        (if (null v) (error (xa-be-wasm-unsup-sys-msg nm (get mc "wasi")))
           (cons (if (pairp dsts)
                   (xa-be-wasm-set (xa-air-v-dst-name (car dsts)) 126 fx (xa-obj-wasm-i64-const v acc))
                   acc)
@@ -144579,6 +145094,12 @@ pC U2 !pC0 xA8w
         (let ((m2 (xa-be-wasm-unsup-term (xa-air-blk-term b) mc)))
           (if (not (null m2)) m2 (xa-be-wasm-unsup-blks blks (fx+ i 1) n mc)))))))
 
+;; Format a user-facing reason for calling a native-only runtime routine on wasm32.
+(def xa-be-wasm-unsup-rt-msg (nm kind)
+  (if (equal nm "rt_b_xa_try")
+    "xa-try"
+    (cat kind " to native-only routine " (str nm))))
+
 ;; Scan instructions for unsupported constructs.
 (def xa-be-wasm-unsup-insts (insts i n mc)
   (if (fx>= i n)
@@ -144598,7 +145119,7 @@ pC U2 !pC0 xA8w
                      nil)))
                 ((or (equal op "call") (equal op "call.u") (equal op "call.rt"))
                  (let ((nm (xa-air-v-callee-name args)))
-                   (if (null (xa-be-wasm-fn-info nm mc)) (cat "call to native-only routine " (str nm)) nil)))
+                   (if (null (xa-be-wasm-fn-info nm mc)) (xa-be-wasm-unsup-rt-msg nm "call") nil)))
                 ((equal op "l.sym.addr")
                  (let ((s (str (xa-air-v-op-arg1 (car args)))))
                    (if (and (null (xa-be-wasm-code-lbl-name s mc)) (not (xa-be-wasm-data-lbl-known-p s mc)))
@@ -144623,7 +145144,7 @@ pC U2 !pC0 xA8w
          nil)
         ((or (equal op "tailcall") (equal op "tailcall.u") (equal op "tailcall.rt"))
          (let ((nm (xa-air-v-callee-name args)))
-           (if (null (xa-be-wasm-fn-info nm mc)) (cat "tail call to native-only routine " (str nm)) nil)))
+           (if (null (xa-be-wasm-fn-info nm mc)) (xa-be-wasm-unsup-rt-msg nm "tail call") nil)))
         ((equal op "trap")
          (let ((kind (str (xa-air-v-op-arg1 (car args)))))
            (if (or (equal kind "user") (not (null (xa-be-wasm-fn-info (xa-be-wasm-trap-fn kind) mc))))
@@ -145256,7 +145777,9 @@ pC U2 !pC0 xA8w
                    (xa-obj-wasm-end)
                    (xa-obj-wasm-local-get 0) (xa-obj-wasm-global-set (xa-be-wasm-g-clo))))
              (a1 (xa-be-wasm-thunk-args ptys 0 a0)))
-        (xa-be-wasm-thunk-ret rvt (xa-obj-wasm-call (nth 0 info) a1))))))
+        (if (and (not (null rvt)) (fx= rvt 126))
+          (xa-obj-wasm-return-call (nth 0 info) a1)
+          (xa-be-wasm-thunk-ret rvt (xa-obj-wasm-call (nth 0 info) a1)))))))
 
 ;; Load thunk arguments argv[i] converted to the callee's parameter valtypes.
 (def xa-be-wasm-thunk-args (ptys i acc)
@@ -145625,12 +146148,15 @@ pC U2 !pC0 xA8w
          (info (xa-be-wasm-fn-info afn mc))
          (_ (if (null info) (error (cat "xa-be-wasm: export-c target not found: " (str afn))) t))
          (fx (xa-be-wasm-gen-fx np (if (fx> np 0) np 1)))
+         (ad-loc (fx+ np 13))
          (bt (if (null rvt) 64 rvt))
          (call (let ((a (xa-obj-wasm-call (nth 0 info) (xa-be-wasm-push-slots 0 np fx nil))))
                  (if (null (xa-be-wasm-info-rvt info)) (xa-obj-wasm-i64-const 7 a) (xa-be-wasm-conv (xa-be-wasm-info-rvt info) 126 a))))
          (a0 (->> nil
                (xa-obj-wasm-global-get (xa-be-wasm-g-ssp)) (xa-obj-wasm-local-set (get fx "tc"))
                (xa-obj-wasm-global-get (xa-be-wasm-g-fp)) (xa-obj-wasm-local-set (get fx "tb"))
+               (xa-obj-wasm-i32-const (+ (xa-be-wasm-tc-base) 65496)) (xa-obj-wasm-mem 41 3 0)
+               (xa-obj-wasm-local-set ad-loc)
                (xa-obj-wasm-try bt)
                (xa-obj-wasm-call (xa-be-wasm-fidx "__wasm_rt_init" mc))
                (xa-obj-wasm-i32-const (+ (xa-be-wasm-scratch) 24)) (xa-obj-wasm-i32-const 0) (xa-obj-wasm-mem 54 2 0)
@@ -145640,20 +146166,26 @@ pC U2 !pC0 xA8w
                (xa-be-wasm-acc-append call)
                (xa-be-wasm-ffi-out ret mc)
                (xa-obj-wasm-catch (xa-be-wasm-exit-tag))
+               (xa-obj-wasm-local-get (get fx "tc")) (xa-obj-wasm-global-set (xa-be-wasm-g-ssp))
+               (xa-obj-wasm-local-get (get fx "tb")) (xa-obj-wasm-global-set (xa-be-wasm-g-fp))
+               (xa-obj-wasm-local-get ad-loc)
+               (xa-obj-wasm-i64-const 1)
+               (xa-obj-wasm-call (xa-be-wasm-fidx "rt_arena_unwind_to_depth" mc))
                (xa-be-wasm-ffi-zero ret)
                (xa-obj-wasm-end)
                (xa-obj-wasm-local-get (get fx "tc")) (xa-obj-wasm-global-set (xa-be-wasm-g-ssp))
                (xa-obj-wasm-local-get (get fx "tb")) (xa-obj-wasm-global-set (xa-be-wasm-g-fp)))))
-    (list csym pvts (if (null rvt) nil (list rvt)) (xa-be-wasm-gen-locals) a0)))
+    (list csym pvts (if (null rvt) nil (list rvt)) (xa-append-fast (xa-be-wasm-gen-locals) (list 126)) a0)))
 
 ;; Wasm valtypes of FFI parameters.
 (def xa-be-wasm-ffi-pvts (ps acc)
   (if (null ps) (reverse acc) (xa-be-wasm-ffi-pvts (cdr ps) (cons (xa-be-wasm-ffi-vt (cdr (car ps))) acc))))
 
-;; Generate the host helper exports (allocator, ABI version, last error, output capture, exit code, init).
-(def xa-be-wasm-gen-helpers (mc)
+;; Generate the host helper exports (allocator, prefixed lifecycle, last error, output capture, exit code).
+(def xa-be-wasm-gen-helpers (mc lib-pfx)
   (let ((scr (xa-be-wasm-scratch))
-        (init (xa-be-wasm-fidx "__wasm_rt_init" mc)))
+        (init (xa-be-wasm-fidx "__wasm_rt_init" mc))
+        (pfx (if (stringp lib-pfx) lib-pfx "")))
     (list
       (list "alien_wasm_alloc" (list 127) (list 127) nil
         (->> nil (xa-obj-wasm-try 127) (xa-obj-wasm-call init) (xa-obj-wasm-local-get 0) (xa-obj-wasm-op 173)
@@ -145664,8 +146196,8 @@ pC U2 !pC0 xA8w
           (xa-obj-wasm-local-get 1) (xa-obj-wasm-op 173)
           (xa-obj-wasm-call (xa-be-wasm-fidx "rt_wasm_ffi_free" mc))
           (xa-obj-wasm-catch (xa-be-wasm-exit-tag)) (xa-obj-wasm-end)))
-      (list "alien_abi_version" nil (list 127) nil (xa-obj-wasm-i32-const 1 nil))
-      (list "alien_last_error" nil (list 127) nil
+      (list (cat pfx "alien_abi_version") nil (list 127) nil (xa-obj-wasm-i32-const 1 nil))
+      (list (cat pfx "alien_last_error") nil (list 127) nil
         (->> nil
           (xa-obj-wasm-i32-const (xa-be-wasm-lasterr)) (xa-obj-wasm-mem 45 0 0)
           (xa-obj-wasm-if 127) (xa-obj-wasm-i32-const (xa-be-wasm-lasterr))
@@ -145679,14 +146211,16 @@ pC U2 !pC0 xA8w
       (list "alien_out_reset" nil nil nil
         (->> nil (xa-obj-wasm-i32-const scr) (xa-obj-wasm-i32-const 0) (xa-obj-wasm-mem 54 2 0)))
       (list "alien_exit_code" nil (list 127) nil (xa-obj-wasm-mem 40 2 0 (xa-obj-wasm-i32-const (+ scr 8) nil)))
-      (list "alien_lib_init" nil (list 127) nil
+      (list (cat pfx "alien_lib_init") nil (list 127) nil
         (->> nil
           (xa-obj-wasm-try 127)
           (xa-obj-wasm-call init)
           (xa-obj-wasm-i32-const 0)
           (xa-obj-wasm-catch (xa-be-wasm-exit-tag))
           (xa-obj-wasm-i32-const -1)
-          (xa-obj-wasm-end))))))
+          (xa-obj-wasm-end)))
+      (list (cat pfx "alien_lib_thread_detach") nil (list 127) nil (xa-obj-wasm-i32-const 0 nil))
+      (list (cat pfx "alien_lib_shutdown") nil (list 127) nil (xa-obj-wasm-i32-const 0 nil)))))
 
 ;;; ============================================================================
 ;;; 10. Static data image (runtime + user data IR -> linear memory bytes)
@@ -145888,9 +146422,10 @@ pC U2 !pC0 xA8w
 
 ;; Specs (name air-params air-rets) of the generated functions in emission order.
 (def xa-be-wasm-gen-specs (lib-p exps)
-  (let ((base (list (list "xa_init_program" nil nil) (list "__wasm_rt_init" nil nil))))
+  (let ((base (list (list "xa_init_program" nil nil) (list "__wasm_rt_init" nil nil)))
+        (especs (xa-be-wasm-exp-specs exps nil)))
     (xa-append-fast base
-      (if lib-p (xa-be-wasm-exp-specs exps nil) (list (list "__wasm_main" nil nil))))))
+      (if lib-p especs (cons (list "__wasm_main" nil nil) especs)))))
 
 ;; Specs of export-c wrappers.
 (def xa-be-wasm-exp-specs (exps acc)
@@ -145915,6 +146450,7 @@ pC U2 !pC0 xA8w
                         (list "rt_init_main_tc" "rt_intern_buf" "rt_cstr_to_num" "rt_b_cons" "rt_b_vec"
                               "rt_b_map_from_pairs" "rt_err_arity_clo" "rt_err_notfn" "rt_err_not_vec" "rt_fatal_str"
                               "rt_alloc_clo" "rt_rem_slot" "rt_arena_enter" "rt_arena_exit" "rt_arena_exit_mv"
+                              "rt_arena_unwind_to_depth"
                               "rt_div_zero" "rt_err_type" "rt_b_error" "rt_sb_stack_err" "rt_gc_run"
                               "rt_w1s_io_err" "rt_w1s_chk_cap" "rt_u64_to_val"
                               "rt_ffi_i64_to_val" "rt_ffi_u64_to_val" "rt_ffi_val_to_i64" "rt_ffi_val_to_u64"
@@ -145962,7 +146498,7 @@ pC U2 !pC0 xA8w
          (r4 (xa-be-wasm-reg-named stub-specs (cdr r3) (car r3)))
          (gspecs (xa-be-wasm-gen-specs lib-p exps))
          (r5 (xa-be-wasm-reg-named gspecs (cdr r4) (car r4)))
-         (helpers-n 11)
+         (helpers-n 13)
          (gen-base (cdr r4))
          (thunk-base (fx+ (cdr r5) helpers-n))
          (lbl2 (xa-be-wasm-rt-lbl-map rt-lbl-map (map-keys rt-lbl-map)
@@ -145983,10 +146519,11 @@ pC U2 !pC0 xA8w
          (gi (xa-be-wasm-gen-init-program top-fn mc2))
          (mc3 (cdr gi))
          (rti (xa-be-wasm-gen-rt-init mc3))
+         (exp-recs (xa-be-wasm-gen-exports exps mc3 nil))
          (gens (if lib-p
-                 (xa-be-wasm-gen-exports exps mc3 nil)
-                 (list (xa-be-wasm-gen-main (xa-be-wasm-entry-name mc3) mc3))))
-         (helpers (xa-be-wasm-gen-helpers mc3))
+                 exp-recs
+                 (cons (xa-be-wasm-gen-main (xa-be-wasm-entry-name mc3) mc3) exp-recs)))
+         (helpers (xa-be-wasm-gen-helpers mc3 lib-pfx))
          ;; static data layout (may allocate more closure thunks for code labels in data)
          (cm3 (get mc3 "cmod"))
          (udata (xa-norm-insts (xa-build-user-data cm3)))
@@ -177322,11 +177859,13 @@ pC U2 !pC0 xA8w
     ((or (equal hn "__xa_par_vec")
        (equal hn "__xa_par_ref")
        (equal hn "__xa_par_run")
-       (equal hn "__xa_future"))
+       (equal hn "__xa_future")
+       (equal hn "__xa_ffi_cb"))
      (let ((_ac
              (cond
                ((equal hn "__xa_par_vec") t)
                ((equal hn "__xa_par_ref") (xa-arity-check hn (cons 2 2) argc))
+               ((equal hn "__xa_ffi_cb") (progn (xa-o2-pre-cap-guard hn cspec) (xa-arity-check hn (cons 3 3) argc)))
                (t (xa-arity-check hn (cons 1 1) argc)))))
        (xa-o2-pre-loop (xa-push-exprs-with lex rem args) funs globs cspec intop)))
     ((not (null (xa-sb-has-p hn lex)))
@@ -192998,15 +193537,24 @@ pC U2 !pC0 xA8w
     (add-ri 7 2)
     (jmp "rt_fatal_str")))
 
-;; Patch reversed M4b try/unwind IR for tc-r15 mode: replace (push 15) with (push-i 7) and drop r15 save/reload.
+;; Drop the first n elements of list xs (tail-recursive).
+(def xa-air-m4b-drop-n (n xs)
+  (if (or (<= n 0) (null xs)) xs (xa-air-m4b-drop-n (- n 1) (cdr xs))))
+
+;; Patch forward numeric M4b try/unwind IR for tc-r15: push 15 (18 15) becomes push-i 7 (20 7); r15 save/reload is dropped.
+;; The 14-instruction realigned arena-unwind call of rt_unwind_return (push rdi; push r9; ...; pop rdi) becomes a call
+;; to rt_m4b_ur_arena_r15, an rbp-framed helper whose Win64 SEH record can describe its dynamic stack alignment.
 (def xa-air-m4b-patch-r15-try-loop (ir acc)
   (if (null ir)
     (reverse acc)
     (let ((ins (car ir)))
       (cond
-        ((equal ins '(push 15))
-         (xa-air-m4b-patch-r15-try-loop (cdr ir) (cons '(push-i 7) acc)))
-        ((or (equal ins '(mov-gsr 392 15)) (equal ins '(mov-rm 15 5 -32)))
+        ((equal ins (list 18 15))
+         (xa-air-m4b-patch-r15-try-loop (cdr ir) (cons (list 20 7) acc)))
+        ((and (equal ins (list 18 7)) (pairp (cdr ir)) (equal (car (cdr ir)) (list 18 9))
+              (equal (nth 8 ir) (list 9 "rt_arena_unwind_to")) (equal (nth 13 ir) (list 19 7)))
+         (xa-air-m4b-patch-r15-try-loop (xa-air-m4b-drop-n 14 ir) (cons (list 9 "rt_m4b_ur_arena_r15") acc)))
+        ((or (equal ins (list 71 392 15)) (equal ins (list 2 15 5 -32)))
          (xa-air-m4b-patch-r15-try-loop (cdr ir) acc))
         (t
          (xa-air-m4b-patch-r15-try-loop (cdr ir) (cons ins acc)))))))
@@ -193014,7 +193562,23 @@ pC U2 !pC0 xA8w
 ;; Emit M4b try/unwind trampolines with optional tc-r15 2-root mode (preserving exact stack frame offsets).
 (def xa-air-m4b-tramp-try-unwind-ir-opts (acc tc-r15-p)
   (if tc-r15-p
-    (xa-rev-prepend (reverse (xa-air-m4b-patch-r15-try-loop (reverse (xa-air-m4b-tramp-try-unwind-ir nil)) nil)) acc)
+    (xa-asm (xa-rev-prepend (xa-air-m4b-patch-r15-try-loop (reverse (xa-air-m4b-tramp-try-unwind-ir nil)) nil) acc)
+      ;; rt_m4b_ur_arena_r15(rdi=val, r9=catch frame): rt_arena_unwind_to(frame rbp, frame) on a 16-aligned stack,
+      ;; preserving rdi and r9; rbp-framed so the Win64 unwinder never depends on the dynamic `and rsp, -16`.
+      (label "rt_m4b_ur_arena_r15")
+      (push 5)
+      (mov-rr 5 4)
+      (push 7)
+      (push 9)
+      (and-ri 4 -16)
+      (mov-rm 7 9 8)
+      (mov-rr 6 9)
+      (call "rt_arena_unwind_to")
+      (lea-rm 4 5 -16)
+      (pop 9)
+      (pop 7)
+      (pop 5)
+      (ret))
     (xa-air-m4b-tramp-try-unwind-ir acc)))
 
 ;; Emit M4b concurrency and sandbox trampolines with optional tc-r15 mode (no Linux syscall/arch_prctl or r15 clobber).
