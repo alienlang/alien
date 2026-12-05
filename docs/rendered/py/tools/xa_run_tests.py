@@ -2114,7 +2114,10 @@ def xrt_fmt_check_files(repo_root):
         "lib/exp/jsonrpc.aln",
         "lib/exp/fs_safe.aln",
         "lib/exp/path.aln",
-        "lib/exp/lsp.aln"
+        "lib/exp/lsp.aln",
+        "lib/exp/prop.aln",
+        "lib/exp/prop_json.aln",
+        "lib/exp/prop_try.aln"
     ]
     ex_fs = xrt_list_matching_files(repo_root, "examples", "", ".aln", None)
     bench_fs = [
@@ -2133,7 +2136,8 @@ def xrt_fmt_check_files(repo_root):
         "tools/scripts/update-bench-docs.aln",
         "tools/scripts/sync-doc-links.aln",
         "tools/scripts/alien-flamegraph.aln",
-        "tools/scripts/alien-lsp.aln"
+        "tools/scripts/alien-lsp.aln",
+        "tools/scripts/alien-prop.aln"
     ]
     test_fs = [
         "tests/tooling_harness_check.aln",
@@ -2167,7 +2171,9 @@ def xrt_fmt_check_files(repo_root):
         "tests/exp_jsonrpc_regress_test.aln",
         "tests/exp_lib_fastpaths_test.aln",
         "tests/exp_lsp_test.aln",
-        "tests/exp_lsp_e2e_test.aln"
+        "tests/exp_lsp_e2e_test.aln",
+        "tests/exp_prop_test.aln",
+        "tests/exp_prop_cli_test.aln"
     ]
     return append(
         src_fs,
@@ -2237,6 +2243,7 @@ def xrt_wave1_jobs(cfg, irv_log):
         xrt_cmd_job("exp-script-os-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["os"]), env_s, wd, None),
         xrt_cmd_job("exp-lib-fastpaths-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["fastpaths"]), env_s, wd, None),
         xrt_cmd_job("exp-lsp-e2e-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["lsp"]), env_s, wd, None),
+        xrt_cmd_job("exp-prop-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["prop"]), env_s, wd, None),
         xrt_cmd_job("alien-run --self-test", "", ["build/alien-run", "--self-test"], env_s, wd, None),
         xrt_cmd_job("alien-air-eval --self-test", "", ["build/alien-air-eval", "--self-test"], env_s, wd, None),
         xrt_cmd_job("tooling-harness-check", "", xrt_aln_script(repo, "tests/tooling_harness_check.aln", None), env_s, wd, None),
