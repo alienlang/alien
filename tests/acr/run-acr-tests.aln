@@ -759,6 +759,7 @@
                                     "t56_acr_https_security"
                                     "t_r42_acr_https_linger_close"
                                     "t_r42_acr_https_gate_stress"
+                                    "t_r45_acr_https_tiny_records"
                                     "t_r15_acr_readfile_pipe_fifo"
                                     "t_r16_acr_remset_detach_and_w4g"
                                     "t_hunt_acr_cluster"

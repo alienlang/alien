@@ -604,10 +604,14 @@
               (t110 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
                       (run-a64-lib-case-flags t109 acr-comp alien-cli "t_r42_acr_https_gate_stress" "4" 240 verbose
                         (list "--strict-types"))
-                      (record-skip t109 "t_r42_acr_https_gate_stress [aarch64]: build/alien CLI not found"))))
-         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t110 0))
-                     " FAIL=" (str (at t110 1)) " SKIP=" (str (at t110 2)) " ==="))
-         (if (fx= (at t110 1) 0) 0 1))))))
+                      (record-skip t109 "t_r42_acr_https_gate_stress [aarch64]: build/alien CLI not found")))
+              (t111 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                      (run-a64-lib-case-flags t110 acr-comp alien-cli "t_r45_acr_https_tiny_records" "4" 240 verbose
+                        (list "--strict-types"))
+                      (record-skip t110 "t_r45_acr_https_tiny_records [aarch64]: build/alien CLI not found"))))
+         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t111 0))
+                     " FAIL=" (str (at t111 1)) " SKIP=" (str (at t111 2)) " ==="))
+         (if (fx= (at t111 1) 0) 0 1))))))
 
 ;; Build declarative CLI option specs for run-acr-a64-tests.aln.
 (def- cli-specs () -> (list any)

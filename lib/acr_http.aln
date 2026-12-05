@@ -873,34 +873,67 @@
   (def- tls-read-chunk ((conn tls/TLSConnection) (timeout-ms i64)) -> (? (pair tls/TLSConnection str)) !io
     (tls-read-chunk-loop conn (tls-chunk-deadline timeout-ms) 16))
 
+  ;; The last n bytes of s (all of s when shorter): the only bytes where a delimiter split across records can start.
+  (def- tls-tail ((s str) (n i64)) -> str
+    (let ((m (len s)))
+      (if (fx<= m n) s (sub s (fx- m n) m))))
+
+  ;; Pushes s on a stack of pieces (newest on top, lengths growing strictly downward), merging while the top is no
+  ;; longer than the merged piece: O(log n) pieces and O(n log n) copying, however small the records are.
+  (def- tls-piece-push ((pieces (list str)) (s str)) -> (list str)
+    (if (and (not (null pieces)) (fx<= (len (car pieces)) (len s)))
+      (tls-piece-push (cdr pieces) (cat (car pieces) s))
+      (cons s pieces)))
+
+  ;; Gathers decrypted records after the total bytes held in pieces until delim appears, searching only each new record
+  ;; and the tail before it, so a peer sending 1-byte records costs neither quadratic copying nor a heap object per
+  ;; byte. Returns #(tag conn joined idx): 'ok with the delimiter offset, 'cap once cap bytes hold no delimiter,
+  ;; 'timeout or 'eof (idx is then the byte count held, 0 for a clean EOF).
+  (def- tls-gather-delim ((conn tls/TLSConnection) (pieces (list str)) (total i64) (tail str) (delim str)
+                          (cap i64) (timeout-ms i64)) -> (tuple sym tls/TLSConnection str i64) !io
+    (let ((rd (tls-read-chunk conn timeout-ms)))
+      (cond
+        ((null rd) (vec 'timeout conn "" total))
+        ((fx= (len (cdr rd)) 0) (vec 'eof (car rd) "" total))
+        (t
+         (let* ((data (cdr rd))
+                (probe (if (fx= (len tail) 0) data (cat tail data)))
+                (k (string-find probe delim 0))
+                (n (fx+ total (len data))))
+           (cond
+             ((fx>= k 0)
+              (vec 'ok (car rd) (if (null pieces) data (bytes-concat (reverse (cons data pieces))))
+                   (fx+ (fx- total (len tail)) k)))
+             ((fx>= n cap) (vec 'cap (car rd) "" n))
+             (t (tls-gather-delim (car rd) (tls-piece-push pieces data) n (tls-tail probe (fx- (len delim) 1))
+                                  delim cap timeout-ms))))))))
+
+  ;; Splits buf at the header delimiter offset idx, refusing a header block longer than max-bytes.
+  (def- tls-header-split ((conn tls/TLSConnection) (buf str) (idx i64) (max-bytes i64)) -> TlsHdrRes
+    (if (fx> idx max-bytes)
+      (TlsHdrErr conn 'too-large "header too large")
+      (let ((after (fx+ idx 4)) (blen (len buf)))
+        (TlsHdrOk conn (sub buf 0 idx) (if (fx= after blen) "" (sub buf after blen))))))
+
   ;; Reads bytes over TLS until "\r\n\r\n" is found (bounded by max-bytes), returning TlsHdrRes.
   (def- tls-read-header-block ((conn tls/TLSConnection) (buf str) (max-bytes i64)
                                (timeout-ms i64) (scan-from i64)) -> TlsHdrRes !io
-    (let ((blen (len buf)))
-      (if (fx= blen 0)
-        (let ((rd (tls-read-chunk conn timeout-ms)))
-          (cond
-            ((null rd) (TlsHdrErr conn 'timeout "header read timeout"))
-            ((fx= (len (cdr rd)) 0) (TlsHdrErr (car rd) 'eof "clean eof"))
-            (t (tls-read-header-block (car rd) (cdr rd) max-bytes timeout-ms 0))))
-        (let ((idx (string-find buf "\r\n\r\n" scan-from)))
-          (cond
-            ((fx>= idx 0)
-             (if (fx> idx max-bytes)
-               (TlsHdrErr conn 'too-large "header too large")
-               (let ((after (fx+ idx 4)))
-                 (TlsHdrOk conn (sub buf 0 idx) (if (fx= after blen) "" (sub buf after blen))))))
-            ((fx>= blen (fx+ max-bytes 4))
-             (TlsHdrErr conn 'too-large "header too large"))
-            (t
-             (let ((rd (tls-read-chunk conn timeout-ms)))
-               (cond
-                 ((null rd) (TlsHdrErr conn 'timeout "header read timeout"))
-                 ((fx= (len (cdr rd)) 0) (TlsHdrErr (car rd) 'eof-partial "unexpected eof in headers"))
-                 (t
-                  (let ((next-buf (cat buf (cdr rd)))
-                        (next-scan (if (fx> blen 3) (fx- blen 3) 0)))
-                    (tls-read-header-block (car rd) next-buf max-bytes timeout-ms next-scan)))))))))))
+    (let* ((blen (len buf))
+           (idx (if (fx= blen 0) -1 (string-find buf "\r\n\r\n" scan-from))))
+      (cond
+        ((fx>= idx 0) (tls-header-split conn buf idx max-bytes))
+        ((fx>= blen (fx+ max-bytes 4)) (TlsHdrErr conn 'too-large "header too large"))
+        (t
+         (let* ((g (tls-gather-delim conn (if (fx= blen 0) nil (list buf)) blen (tls-tail buf 3) "\r\n\r\n"
+                     (fx+ max-bytes 4) timeout-ms))
+                (tag (at g 0))
+                (c1 (at g 1)))
+           (cond
+             ((eq tag 'ok) (tls-header-split c1 (at g 2) (at g 3) max-bytes))
+             ((eq tag 'cap) (TlsHdrErr c1 'too-large "header too large"))
+             ((eq tag 'timeout) (TlsHdrErr c1 'timeout "header read timeout"))
+             ((fx= (at g 3) 0) (TlsHdrErr c1 'eof "clean eof"))
+             (t (TlsHdrErr c1 'eof-partial "unexpected eof in headers"))))))))
 
   ;; Reads remaining TLS bytes into reversed chunk list until at least want bytes are collected.
   (def- tls-read-exact-loop ((conn tls/TLSConnection) (want i64) (got i64)
@@ -927,25 +960,30 @@
         (t
          (tls-read-exact-loop conn want blen timeout-ms (list buf))))))
 
+  ;; Splits buf at the CRLF offset idx, refusing a line longer than max-line.
+  (def- tls-line-split ((conn tls/TLSConnection) (buf str) (idx i64) (max-line i64)) -> TlsBufRes
+    (if (fx> idx max-line)
+      (TlsBufErr conn "line too long")
+      (TlsBufOk conn (sub buf 0 idx) (sub buf (fx+ idx 2) (len buf)))))
+
   ;; Reads bytes over TLS until "\r\n" (bounded by max-line), returning TlsBufRes.
   (def- tls-read-line-crlf ((conn tls/TLSConnection) (buf str) (max-line i64)
                             (timeout-ms i64) (scan-from i64)) -> TlsBufRes !io
-    (let ((idx (string-find buf "\r\n" scan-from)))
-      (if (fx>= idx 0)
-        (if (fx> idx max-line)
-          (TlsBufErr conn "line too long")
-          (TlsBufOk conn (sub buf 0 idx) (sub buf (fx+ idx 2) (len buf))))
-        (let ((blen (len buf)))
-          (if (fx>= blen (fx+ max-line 2))
-            (TlsBufErr conn "line too long")
-            (let ((rd (tls-read-chunk conn timeout-ms)))
-              (cond
-                ((null rd) (TlsBufErr conn "unexpected eof or timeout reading line"))
-                ((fx= (len (cdr rd)) 0) (TlsBufErr (car rd) "unexpected eof reading line"))
-                (t
-                 (let ((next-buf (if (fx= blen 0) (cdr rd) (cat buf (cdr rd))))
-                       (next-scan (if (fx> blen 1) (fx- blen 1) 0)))
-                   (tls-read-line-crlf (car rd) next-buf max-line timeout-ms next-scan))))))))))
+    (let ((idx (string-find buf "\r\n" scan-from))
+          (blen (len buf)))
+      (cond
+        ((fx>= idx 0) (tls-line-split conn buf idx max-line))
+        ((fx>= blen (fx+ max-line 2)) (TlsBufErr conn "line too long"))
+        (t
+         (let* ((g (tls-gather-delim conn (if (fx= blen 0) nil (list buf)) blen (tls-tail buf 1) "\r\n"
+                     (fx+ max-line 2) timeout-ms))
+                (tag (at g 0))
+                (c1 (at g 1)))
+           (cond
+             ((eq tag 'ok) (tls-line-split c1 (at g 2) (at g 3) max-line))
+             ((eq tag 'cap) (TlsBufErr c1 "line too long"))
+             ((eq tag 'timeout) (TlsBufErr c1 "unexpected eof or timeout reading line"))
+             (t (TlsBufErr c1 "unexpected eof reading line"))))))))
 
   ;; Consumes trailing chunked headers over TLS until an empty CRLF line.
   (def- tls-consume-trailers ((conn tls/TLSConnection) (buf str) (timeout-ms i64) (max-lines i64)) -> TlsBufRes !io
