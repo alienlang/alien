@@ -1,0 +1,360 @@
+;;; tests/ml/m10_bug_swarm_sol2_r63_test.aln -- BugSwarm Round 63 (sol-2): exactness and aliasing
+;;; regressions in the ml-infer fast path (11843c86 + 136b9968): batched multi-query verification,
+;;; live speculative decoding, and the daemon greedy argmax.
+;;; Run from repo root:
+;;;   build/alien -O1 --lib-dir lib --file tests/ml/m10_bug_swarm_sol2_r63_test.aln --run main
+;;;   build/alien -O2 --lib-dir lib --file tests/ml/m10_bug_swarm_sol2_r63_test.aln --run main
+;;;   build/alien -O1 --gc-size 65536 --lib-dir lib --file tests/ml/m10_bug_swarm_sol2_r63_test.aln --run main
+;;; ALIEN_R63_RT_BIN runs every case on a prebuilt daemon (an ASan+UBSan, TSan, AVX2-only or scalar build).
+;;;
+;;; R1 A rows forward (one single-token query per position, the target's speculative verify) must equal
+;;;    sequential one-token decode logits bit for bit for any d_ff. The AVX-512 daemon evaluates a flat
+;;;    EW_UNARY silu in 16-lane chunks (vector exp, scalar expf for the flat tail and for any chunk with
+;;;    |x| > 87), so with d_ff % 16 != 0 a row's gate lanes took the other path than in decode: 87 of
+;;;    768 logits differed (FP32, d_ff = 72) and 28 (q8_0, d_ff = 40). Rows now run silu per row.
+;;; R2 infer-spec-generate! must be token-for-token identical to a standalone target request even when
+;;;    the scheduler's chunked prefill (prefill-chunk-size = min(block_size, 128) tokens) ends in a
+;;;    one-token chunk: that row runs the M = 1 GEMV, whose reduction tree differs from the dense M >= 2
+;;;    GEMM the one-pass speculative prefill used. A crafted cancellation model (up_proj sums
+;;;    8 + 2^-21 - 8) made the first token differ (standalone 0, speculative 1). The target now prefills
+;;;    in the scheduler's chunks.
+;;; R3 Passing one engine as both draft and target must fail closed: it returned two engine values
+;;;    whose pagers share one set of KV pools and weights (the second teardown hit ERR_STALE_HANDLE).
+;;; R4 A draft engine with less context (max_seq_len or KV blocks) than the target must not shorten
+;;;    the target's output: generation was capped at the smaller of the two limits (41 of the
+;;;    standalone 73 tokens for a 12x4 draft and a 20x4 target, 1 of 5 for a draft holding just the
+;;;    prompt). The draft now only stops proposing; the target finishes with plain steps.
+;;; P1 Pins the daemon greedy argmax edges: ties pick the lowest id, a maximum in the 16-lane tail,
+;;;    all-zero and all-negative rows, vocab 1, and NaN / +Inf / -Inf rows falling back to full logits.
+
+(import exp.sh :as sh)
+(import exp.ml.runtime :as rt)
+(import exp.ml.tensor :as ten)
+(import exp.ml.sampling :as samp)
+(import exp.ml.hf_llama :as llama)
+(import exp.ml.infer_model :as mdl)
+(import exp.ml.infer_engine :as eng)
+
+;; ---------------------------------------------------------------------------
+;; Assertions and small helpers
+;; ---------------------------------------------------------------------------
+
+;; Raises with label unless cond-val holds.
+(def- assert-true ((label str) (cond-val bool)) -> bool
+  (if cond-val t (error (cat "ASSERTION FAILED: " label))))
+
+;; Unwraps an (ok . v) result or raises with label.
+(def- assert-ok ((label str) (res any)) -> any
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "ASSERTION FAILED (" label "): " (format-sexp res)))))
+
+;; Raises with label unless expected and actual are equal.
+(def- assert-eq ((label str) (expected any) (actual any)) -> bool
+  (if (equal expected actual) t
+    (error (cat "ASSERTION FAILED (" label "): expected " (format-sexp expected) " got " (format-sexp actual)))))
+
+;; Asserts the session holds no live handles.
+(def- assert-zero-handles! ((label str) (sess rt/RtSession)) -> bool (!io !net !try)
+  (assert-eq (cat label " active_handles") "0"
+             (map-get-or (assert-ok "rt-info" (rt/rt-info sess)) "active_handles" "-1")))
+
+;; Greedy sampling with neutral penalties (the daemon-argmax path).
+(def- greedy-cfg () -> samp/SamplingConfig
+  (samp/make-samplingconfig 0.0 0 1.0 0.0 1.0 0.0 0.0 42 (list 255) nil))
+
+;; Returns (start start+1 ... start+n-1).
+(def- iota ((start i64) (n i64)) -> (list i64)
+  (if (fx<= n 0) nil (cons start (iota (fx+ start 1) (fx- n 1)))))
+
+;; Returns n copies of v.
+(def- repeat-int ((v i64) (n i64)) -> (list i64)
+  (if (fx<= n 0) nil (cons v (repeat-int v (fx- n 1)))))
+
+;; Concatenates n copies of bt.
+(def- repeat-bt ((bt (list i64)) (n i64)) -> (list i64)
+  (if (fx<= n 0) nil (append bt (repeat-bt bt (fx- n 1)))))
+
+;; Flattens positions into (block offset) slot pairs for block size 4 and blocks 0, 1, 2.
+(def- slot-pairs ((poss (list i64))) -> (list i64)
+  (if (null poss) nil
+    (cons (fx/ (car poss) 4) (cons (fxmod (car poss) 4) (slot-pairs (cdr poss))))))
+
+;; Returns a list of n zeros.
+(def- zeros ((n i64) (acc (list f64))) -> (list f64)
+  (if (fx<= n 0) acc (zeros (fx- n 1) (cons 0.0 acc))))
+
+;; Returns xs with index i set to v.
+(def- set-nth ((xs (list f64)) (i i64) (v f64)) -> (list f64)
+  (if (fx= i 0) (cons v (cdr xs)) (cons (car xs) (set-nth (cdr xs) (fx- i 1) v))))
+
+;; Applies (row col value) entries to a row-major list with cols columns.
+(def- sparse-fill ((xs (list f64)) (cols i64) (entries (list any))) -> (list f64)
+  (if (null entries) xs
+    (let ((en (car entries)))
+      (sparse-fill (set-nth xs (fx+ (fx* (nth 0 en) cols) (nth 1 en)) (nth 2 en)) cols (cdr entries)))))
+
+;; Builds a [rows, cols] f32 matrix of zeros with the given (row col value) entries.
+(def- sparse-mat ((rows i64) (cols i64) (entries (list any))) -> ten/Tensor
+  (ten/tensor-from-f32-list (list rows cols) (sparse-fill (zeros (fx* rows cols) nil) cols entries)))
+
+;; Counts the elementwise f32 bit differences of two equally shaped logits row lists.
+(def- count-diff ((a (list (list f64))) (b (list (list f64))) (acc i64)) -> i64
+  (if (or (null a) (null b)) acc
+    (count-diff (cdr a) (cdr b) (count-diff-row (car a) (car b) acc))))
+
+;; Counts the differing elements of one row.
+(def- count-diff-row ((a (list f64)) (b (list f64)) (acc i64)) -> i64
+  (if (or (null a) (null b)) acc
+    (count-diff-row (cdr a) (cdr b) (if (f64= (car a) (car b)) acc (fx+ acc 1)))))
+
+;; ---------------------------------------------------------------------------
+;; R1: rows forward == sequential decode for d_ff % 16 != 0
+;; ---------------------------------------------------------------------------
+
+;; Runs one forward over blocks (0 1 2 -1) of block size 4 at pos-ids, as one query (rows nil) or one
+;; single-token query per token (rows t).
+(def- fwd! ((sess rt/RtSession) (e eng/InferEngine) (toks (list i64)) (start i64) (rows bool))
+  -> (pair sym any) (!io !fs !net !try)
+  (let* ((snap (car (eng/inferengine-weight-snaps e)))
+         (n (list-len toks))
+         (poss (iota start n))
+         (bt (list 0 1 2 -1)))
+    (mdl/infer-ragged-forward-plan! sess (eng/weightsnapshot-weights snap) (eng/weightsnapshot-plan snap)
+                                    (eng/inferengine-k-pools e) (eng/inferengine-v-pools e)
+                                    nil 0 (slot-pairs poss) toks poss
+                                    (if rows (repeat-int 1 n) (list n))
+                                    (if rows (iota (fx+ start 1) n) (list (fx+ start n)))
+                                    (if rows (repeat-bt bt n) bt) 4 nil nil rows)))
+
+;; Decodes toks one position at a time from pos, collecting each step's logits row.
+(def- seq-decode! ((sess rt/RtSession) (e eng/InferEngine) (toks (list i64)) (pos i64)
+                   (acc (list (list f64)))) -> (list (list f64)) (!io !fs !net !try)
+  (if (null toks) (reverse acc)
+    (let ((r (assert-ok "sequential decode" (fwd! sess e (list (car toks)) pos nil))))
+      (seq-decode! sess e (cdr toks) (fx+ pos 1) (cons (car r) acc)))))
+
+;; One-layer Llama (d 128, 4 heads, 2 KV heads, head_dim 32, V 256) with the given d_ff.
+(def- r1-cfg ((dff i64)) -> mdl/InferModelConfig
+  (mdl/make-infermodelconfig 'llama 1 4 2 128 32 dff 256 512 1.0e-5 10000.0 0 (list 255) nil))
+
+;; Deterministic weights for r1-cfg.
+(def- r1-params ((dff i64)) -> (map str ten/Tensor)
+  (llama/llama-init-params (llama/make-llamaconfig 256 128 dff 1 4 2 512 1.0e-5 10000.0 nil) 42))
+
+;; Checks that the three-token rows forward equals three sequential decode steps bit for bit.
+(def- check-rows-exact! ((sess rt/RtSession) (dff i64) (mode sym)) -> bool (!io !fs !net !try)
+  (let* ((label (cat "R1 d_ff=" (str dff) " " (symbol-to-string mode)))
+         (e (assert-ok (cat label " init") (eng/infer-engine-init-live! sess (r1-cfg dff) (r1-params dff) mode 16 4 t)))
+         (_p (assert-ok (cat label " prefill") (fwd! sess e (list 3 7 1 9 4 2) 0 nil)))
+         (tail (list 11 5 8))
+         (seq (seq-decode! sess e tail 6 nil))
+         (rows (assert-ok (cat label " rows") (fwd! sess e tail 6 t)))
+         (nd (count-diff seq rows 0)))
+    (assert-eq (cat label " rows forward rows") 3 (list-len rows))
+    (assert-eq (cat label " differing logits (rows forward vs sequential decode)") 0 nd)
+    (assert-ok (cat label " teardown") (eng/infer-engine-teardown! e))
+    (print (cat "  [OK] " label ": rows forward == sequential decode bit for bit (768 logits)"))
+    t))
+
+;; Checks spec decoding on the d_ff = 72 model against a standalone FP32 target.
+(def- check-spec-dff72! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((cfg (r1-cfg 72))
+         (params (r1-params 72))
+         (prompt (list 10 1 2 3 4 5 6 7))
+         (ref (assert-ok "R1 spec ref init" (eng/infer-engine-init-live! sess cfg params 'none 128 4 t)))
+         (rr (assert-ok "R1 spec ref generate" (eng/infer-generate-batch! ref (list prompt) "" (greedy-cfg) nil 24)))
+         (want (eng/rolloutresult-gen-ids (car (cdr rr))))
+         (d (assert-ok "R1 spec draft init" (eng/infer-engine-init-live! sess cfg params 'q8_0 128 4 t)))
+         (tg (assert-ok "R1 spec target init" (eng/infer-engine-init-live! sess cfg params 'none 128 4 t)))
+         (sr (assert-ok "R1 spec generate" (eng/infer-spec-generate! d tg prompt (greedy-cfg) 4 24))))
+    (assert-eq "R1 d_ff=72 spec == standalone target" want (nth 0 sr))
+    (assert-ok "R1 spec ref teardown" (eng/infer-engine-teardown! (car rr)))
+    (assert-ok "R1 spec draft teardown" (eng/infer-engine-teardown! (nth 5 sr)))
+    (assert-ok "R1 spec target teardown" (eng/infer-engine-teardown! (nth 6 sr)))
+    (print (cat "  [OK] R1 d_ff=72 q8_0-draft speculation == standalone target (" (str (list-len want)) " tokens)"))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; R2: speculative prefill follows the scheduler's chunks
+;; ---------------------------------------------------------------------------
+
+;; One-layer Llama whose last prompt token (id 7, embedding 2^24 e_0 + e_1 - 2^24 e_4) normalizes to
+;; h = 8 e_0 + 2^-21 e_1 - 8 e_4: up_proj row 0 sums 8 + 2^-21 - 8, which a k-order reduction (the
+;; dense M >= 2 GEMM, and the scalar-tier GEMV) rounds to 0 while the AVX2 / AVX-512 M = 1 GEMV
+;; cancels lanes 0 and 4 first and keeps 2^-21. down_proj lifts that into the residual and lm_head
+;; reads it as logit 0 against logit 1 = 2^-21, so the first token is 0 exactly when the row's
+;; reductions cancelled first.
+(def- r2-params () -> (map str ten/Tensor)
+  (let* ((base (llama/llama-init-params (llama/make-llamaconfig 256 128 256 1 4 2 512 1.0e-5 10000.0 nil) 42))
+         (p1 (put base "model.embed_tokens.weight"
+                  (sparse-mat 256 128 (list (list 7 0 16777216.0) (list 7 1 1.0) (list 7 4 -16777216.0)))))
+         (p2 (put p1 "model.layers.0.self_attn.o_proj.weight" (ten/tensor-zeros (list 128 128) 'f32)))
+         (p3 (put p2 "model.layers.0.mlp.gate_proj.weight" (sparse-mat 256 128 (list (list 0 1 2097152.0)))))
+         (p4 (put p3 "model.layers.0.mlp.up_proj.weight"
+                  (sparse-mat 256 128 (list (list 0 0 1.0) (list 0 1 1.0) (list 0 4 1.0)))))
+         (p5 (put p4 "model.layers.0.mlp.down_proj.weight" (sparse-mat 128 256 (list (list 5 0 1073741824.0))))))
+    (put p5 "lm_head.weight" (sparse-mat 256 128 (list (list 0 5 1.0) (list 1 1 1.0))))))
+
+;; Checks that speculation emits the standalone target's tokens for a prompt whose chunked prefill
+;; (block size 4) ends in the one-token chunk holding token 7. The cancellation is live (standalone
+;; first token 0) on AVX2 and AVX-512 daemons; a scalar-tier daemon reduces both paths in k order.
+(def- check-spec-chunked-prefill! ((sess rt/RtSession) (prompt (list i64))) -> bool (!io !fs !net !try)
+  (let* ((cfg (mdl/make-infermodelconfig 'llama 1 4 2 128 32 256 256 512 1.0e-5 10000.0 0 (list 255) nil))
+         (params (r2-params))
+         (label (cat "R2 prompt length " (str (list-len prompt))))
+         (ref (assert-ok (cat label " ref init") (eng/infer-engine-init-live! sess cfg params 'none 32 4 t)))
+         (rr (assert-ok (cat label " ref generate") (eng/infer-generate-batch! ref (list prompt) "" (greedy-cfg) nil 3)))
+         (want (eng/rolloutresult-gen-ids (car (cdr rr))))
+         (d (assert-ok (cat label " draft init") (eng/infer-engine-init-live! sess cfg params 'none 32 4 t)))
+         (tg (assert-ok (cat label " target init") (eng/infer-engine-init-live! sess cfg params 'none 32 4 t)))
+         (sr (assert-ok (cat label " spec generate") (eng/infer-spec-generate! d tg prompt (greedy-cfg) 2 3))))
+    (assert-eq (cat label " spec == standalone target") want (nth 0 sr))
+    (assert-ok (cat label " ref teardown") (eng/infer-engine-teardown! (car rr)))
+    (assert-ok (cat label " draft teardown") (eng/infer-engine-teardown! (nth 5 sr)))
+    (assert-ok (cat label " target teardown") (eng/infer-engine-teardown! (nth 6 sr)))
+    (print (cat "  [OK] " label ": speculation emits " (format-sexp (nth 0 sr)) " == standalone target ("
+                (if (fx= (car want) 0) "cancellation live" "cancellation inert on this SIMD tier") ")"))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; R3: one engine as both draft and target fails closed
+;; ---------------------------------------------------------------------------
+
+;; Checks the aliased call is rejected before any forward, and the engine stays usable.
+(def- check-spec-alias! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((cfg (r1-cfg 256))
+         (e (assert-ok "R3 init" (eng/infer-engine-init-live! sess cfg (r1-params 256) 'none 32 4 t)))
+         (r (eng/infer-spec-generate! e e (list 3 7 1) (greedy-cfg) 2 4))
+         (g (assert-ok "R3 engine still generates" (eng/infer-generate-batch! e (list (list 3 7 1)) "" (greedy-cfg) nil 2))))
+    (assert-true (cat "R3 same engine as draft and target is rejected: " (format-sexp r)) (not (eq (car r) 'ok)))
+    (assert-eq "R3 generation after the rejected call" 2 (list-len (eng/rolloutresult-gen-ids (car (cdr g)))))
+    (assert-ok "R3 teardown" (eng/infer-engine-teardown! (car g)))
+    (print "  [OK] R3 one engine as both draft and target fails closed (no aliased engines returned)")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; R4: a draft with less context than the target never shortens the output
+;; ---------------------------------------------------------------------------
+
+;; Checks speculation with a dblocks x 4 draft against a tblocks x 4 target and its standalone run.
+(def- check-spec-small-draft! ((sess rt/RtSession) (dmode sym) (dblocks i64) (tblocks i64) (want-len i64))
+  -> bool (!io !fs !net !try)
+  (let* ((cfg (r1-cfg 256))
+         (params (r1-params 256))
+         (prompt (list 10 1 2 3 4 5 6 7))
+         (label (cat "R4 " (symbol-to-string dmode) " draft " (str dblocks) "x4 / target " (str tblocks) "x4"))
+         (ref (assert-ok (cat label " ref init") (eng/infer-engine-init-live! sess cfg params 'none tblocks 4 t)))
+         (rr (assert-ok (cat label " ref generate") (eng/infer-generate-batch! ref (list prompt) "" (greedy-cfg) nil 200)))
+         (want (eng/rolloutresult-gen-ids (car (cdr rr))))
+         (d (assert-ok (cat label " draft init") (eng/infer-engine-init-live! sess cfg params dmode dblocks 4 t)))
+         (tg (assert-ok (cat label " target init") (eng/infer-engine-init-live! sess cfg params 'none tblocks 4 t)))
+         (sr (assert-ok (cat label " spec generate") (eng/infer-spec-generate! d tg prompt (greedy-cfg) 4 200))))
+    (assert-eq (cat label " standalone length (target context cap)") want-len (list-len want))
+    (assert-eq (cat label " spec == standalone target") want (nth 0 sr))
+    (assert-eq (cat label " finish reason") 'length (nth 4 sr))
+    (assert-ok (cat label " ref teardown") (eng/infer-engine-teardown! (car rr)))
+    (assert-ok (cat label " draft teardown") (eng/infer-engine-teardown! (nth 5 sr)))
+    (assert-ok (cat label " target teardown") (eng/infer-engine-teardown! (nth 6 sr)))
+    (print (cat "  [OK] " label ": " (str (list-len want)) " tokens == standalone target (accepted "
+                (str (nth 1 sr)) "/" (str (nth 2 sr)) ")"))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; P1: daemon greedy argmax edges on zero-layer models
+;; ---------------------------------------------------------------------------
+
+;; Runs a two-token zero-layer forward (token 0 embeds e_0, so logit j = 2 sqrt(2) * lm_head[j][0]) with
+;; and without greedy; returns (greedy-rows . host-rows).
+(def- greedy-rows! ((sess rt/RtSession) (v i64) (lm (list any))) -> (pair any any) (!io !fs !net !try)
+  (let* ((cfg (mdl/make-infermodelconfig 'llama 0 2 1 8 4 16 v 64 1.0e-5 10000.0 0 (list 0) nil))
+         (params (put (put (put (map) "model.embed_tokens.weight" (sparse-mat v 8 (list (list 0 0 1.0))))
+                           "lm_head.weight" (sparse-mat v 8 lm))
+                      "model.norm.weight" (ten/tensor-ones (list 8) 'f32)))
+         (e (assert-ok "P1 init" (eng/infer-engine-init-live! sess cfg params 'none 8 4 t)))
+         (snap (car (eng/inferengine-weight-snaps e)))
+         (mw (eng/weightsnapshot-weights snap))
+         (plan (eng/weightsnapshot-plan snap))
+         (host (assert-ok "P1 host" (mdl/infer-ragged-forward-plan! sess mw plan nil nil nil 0 nil (list 0 0) (list 0 1)
+                                                                    (list 1 1) (list 1 2) (list 0 0) 1 nil nil nil)))
+         (grd (assert-ok "P1 greedy" (mdl/infer-ragged-forward-plan! sess mw plan nil nil nil 0 nil (list 0 0) (list 0 1)
+                                                                     (list 1 1) (list 1 2) (list 0 0) 1 nil t nil))))
+    (assert-ok "P1 teardown" (eng/infer-engine-teardown! e))
+    (cons grd host)))
+
+;; Checks a greedy case that must return argmax id want for both rows.
+(def- check-greedy-id! ((sess rt/RtSession) (label str) (v i64) (lm (list any)) (want i64)) -> bool (!io !fs !net !try)
+  (let ((r (greedy-rows! sess v lm)))
+    (assert-eq (cat "P1 " label " greedy ids") (list want want) (car r))
+    (assert-eq (cat "P1 " label " host logits rows") 2 (list-len (cdr r)))
+    t))
+
+;; Checks a greedy case with a non-finite logit: both rows fall back to the full logits.
+(def- check-greedy-fallback! ((sess rt/RtSession) (label str) (lm (list any))) -> bool (!io !fs !net !try)
+  (let ((r (greedy-rows! sess 40 lm)))
+    (assert-true (cat "P1 " label " greedy falls back to logits lists") (pairp (car (car r))))
+    (assert-eq (cat "P1 " label " fallback row length") 40 (list-len (car (car r))))
+    t))
+
+;; Runs every greedy pin.
+(def- check-greedy-edges! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (check-greedy-id! sess "tie (5, 37)" 40 (list (list 5 0 1.0) (list 37 0 1.0)) 5)
+  (check-greedy-id! sess "max in the 16-lane tail (V=33)" 33 (list (list 0 0 1.0) (list 32 0 2.0)) 32)
+  (check-greedy-id! sess "all-zero logits" 33 nil 0)
+  (check-greedy-id! sess "first zero after negatives" 40 (list (list 0 0 -1.0) (list 1 0 -0.5) (list 2 0 -0.5)) 3)
+  (check-greedy-id! sess "vocab 1" 1 (list (list 0 0 1.0)) 0)
+  (check-greedy-fallback! sess "NaN" (list (list 3 0 (f64/ 0.0 0.0)) (list 5 0 1.0)))
+  (check-greedy-fallback! sess "+Inf" (list (list 4 0 3.0e38) (list 5 0 1.0)))
+  (check-greedy-fallback! sess "-Inf" (list (list 6 0 -3.0e38) (list 5 0 1.0)))
+  (print "  [OK] P1 greedy argmax: ties, tail maximum, zero/negative rows, vocab 1, NaN/+Inf/-Inf fallbacks")
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Main entrypoint
+;; ---------------------------------------------------------------------------
+
+;; Builds the runtime (-O3 -march=native, strict warnings), or uses ALIEN_R63_RT_BIN when set.
+(def- build-daemon! ((tmpdir str)) -> str (!io !fs !fs-ro !exec !try)
+  (let ((override (sh/getenv "ALIEN_R63_RT_BIN")))
+    (if (and (not (null override)) (fx> (len override) 0))
+      override
+      (let* ((gcc-bin (sh/sys-which "gcc"))
+             (out (sh/path-join tmpdir "rt_native")))
+        (if (null gcc-bin) (error "FAIL CLOSED: gcc not found")
+          (let ((rc (sh/exec-cmd (list gcc-bin "-std=c11" "-O3" "-march=native" "-ffp-contract=off" "-fno-fast-math"
+                                       "-Wall" "-Wextra" "-Werror" "ext/ml/alien_ml_rt.c" "-o" out
+                                       "-pthread" "-ldl" "-lm") "")))
+            (if (fx= (at rc 0) 0) out (error (cat "gcc build failed: " (at rc 2))))))))))
+
+;; Runs every case, failing closed on the first error.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((tmpdir (sh/mktemp-dir "m10-r63"))
+         (res (xa-try
+                (lambda ()
+                  (print "=== M10 BugSwarm R63 (sol-2) ml-infer exactness and aliasing ===")
+                  (let* ((sess (assert-ok "start rt" (rt/rt-start (build-daemon! tmpdir) "cpu")))
+                         (inner (xa-try
+                                  (lambda ()
+                                    (check-rows-exact! sess 72 'none)
+                                    (check-rows-exact! sess 40 'q8_0)
+                                    (check-rows-exact! sess 72 'q4_g32)
+                                    (check-rows-exact! sess 256 'none)
+                                    (check-spec-dff72! sess)
+                                    (check-spec-chunked-prefill! sess (list 3 3 3 3 7))
+                                    (check-spec-chunked-prefill! sess (list 3 3 3 3 3 3 3 3 7))
+                                    (check-spec-alias! sess)
+                                    (check-spec-small-draft! sess 'none 12 20 73)
+                                    (check-spec-small-draft! sess 'q4_g32 2 3 5)
+                                    (check-greedy-edges! sess)
+                                    (assert-zero-handles! "r63 session" sess)
+                                    t)))
+                         (_st (rt/rt-stop sess)))
+                    (if (and (vecp inner) (eq (at inner 0) 'ok)) t (error (format-sexp inner))))))))
+    (sh/rm-rf tmpdir)
+    (if (and (vecp res) (eq (at res 0) 'ok))
+      (let ((_p (print "M10_BUG_SWARM_SOL2_R63_ALL_PASSED"))) 0)
+      (error (cat "M10_BUG_SWARM_SOL2_R63 TEST FAILED: " (format-sexp res))))))
+
+;; Counts elements in a list.
+(def- list-len ((xs (list any))) -> i64
+  (if (null xs) 0 (fx+ 1 (list-len (cdr xs)))))

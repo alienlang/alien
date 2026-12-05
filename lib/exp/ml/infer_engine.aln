@@ -1372,6 +1372,17 @@
   (def infer-engine-vocab-size ((eng InferEngine)) -> i64
     (mdl/infermodelconfig-vocab-size (inferengine-cfg eng)))
 
+  ;; Returns t iff any handle of xs is in ys.
+  (def- any-member-i64 ((xs (list i64)) (ys (list i64))) -> bool
+    (and (not (null xs)) (or (member-i64 (car xs) ys) (any-member-i64 (cdr xs) ys))))
+
+  ;; Returns t iff a and b hold a KV pool of one daemon session (the same engine passed twice, or two
+  ;; values of one engine): each side's pager would hand the other's committed blocks out as free.
+  (def- shared-kv-pools-p ((a InferEngine) (b InferEngine)) -> bool
+    (and (equal (rt/rtsession-dir (inferengine-sess a)) (rt/rtsession-dir (inferengine-sess b)))
+         (any-member-i64 (list-append (inferengine-k-pools a) (inferengine-v-pools a))
+                         (list-append (inferengine-k-pools b) (inferengine-v-pools b)))))
+
   ;; Repeats xs n times (the per-query block tables of a multi-query verify).
   (def- repeat-list ((xs (list i64)) (n i64) (acc (list i64))) -> (list i64)
     (if (fx<= n 0) acc (repeat-list xs (fx- n 1) (list-append xs acc))))
@@ -1420,6 +1431,19 @@
   (def- spec-pick ((row any) (cfg samp/SamplingConfig) (seen (map i64 i64))) -> (pair sym any)
     (if (numberp row) (ok row) (samp/sample-token row cfg seen nil 0 0)))
 
+  ;; Prefills toks for sid in the scheduler's chunks (prefill-chunk-size tokens from the current length,
+  ;; each committed by its own forward), returning the last chunk's spec-forward! result. A one-pass
+  ;; prefill would sum a short final chunk's rows in the dense M >= 2 GEMM order rather than the M = 1
+  ;; decode order a standalone request uses there, so the target's KV and first token could differ.
+  (def- spec-prefill! ((eng InferEngine) (sid i64) (toks (list i64)) (greedy bool))
+    -> (pair sym any) (!io !fs !net !try)
+    (let ((chunk (inferengine-prefill-chunk-size eng)))
+      (if (fx<= (length toks) chunk)
+        (spec-forward! eng sid toks nil greedy)
+        (let ((r (spec-forward! eng sid (take-i64 toks chunk) nil greedy)))
+          (if (not (ok-p r)) r
+            (spec-prefill! (car (cdr r)) sid (drop-i64 toks chunk) greedy))))))
+
   ;; Greedy live speculative decoding returning (tokens accepted drafted rounds reason draft target),
   ;; token-for-token identical to a standalone target request. Each round the draft proposes up to
   ;; k-draft tokens, the target verifies them all in ONE multi-query forward, the longest agreeing prefix
@@ -1432,6 +1456,8 @@
           (vc (samp/sampling-validate-config cfg)))
       (cond
         ((or (fx<= dv 0) (not (fx= dv tv))) (err "infer-spec: draft and target vocab_size mismatch"))
+        ((shared-kv-pools-p draft-eng target-eng)
+         (err "infer-spec: draft and target share KV pools (pass two distinct engines)"))
         ((or (null prompt-ids) (not (ids-in-vocab-p prompt-ids tv))) (err "infer-spec: invalid prompt"))
         ((fx< k-draft 1) (err "infer-spec: k_draft must be positive"))
         ((fx< max-new 0) (err "infer-spec: max_new must be nonnegative"))
@@ -1446,7 +1472,8 @@
   ;; Allocates run-local sequences and prefills only the uncached prompt suffix on each engine (each in
   ;; its engine's base-model Radix namespace, quant mode included, exactly as a scheduler request). The
   ;; target's prefill yields the first token; like the scheduler's context cap, generation ends 'length
-  ;; once a further KV write would cross either engine's context limit.
+  ;; once a further target KV write would cross the target's context limit (a draft that runs out of
+  ;; context only stops proposing, see spec-round!).
   (def- spec-allocate! ((draft-eng InferEngine) (target-eng InferEngine) (prompt-ids (list i64))
                        (cfg samp/SamplingConfig) (k-draft i64) (max-new i64)) -> (pair sym any) (!io !fs !net !try)
     (let* ((d-sid (inferengine-next-seq-id draft-eng))
@@ -1467,12 +1494,11 @@
                 (t-done (kp/pager-seq-len (inferengine-pager t-eng) t-sid))
                 (rd (spec-forward! d-eng d-sid (extract-range prompt-ids d-done (fx- plen d-done)) nil greedy)))
            (if (not (ok-p rd)) rd
-             (let ((rt (spec-forward! t-eng t-sid (extract-range prompt-ids t-done (fx- plen t-done)) nil greedy)))
+             (let ((rt (spec-prefill! t-eng t-sid (extract-range prompt-ids t-done (fx- plen t-done)) greedy)))
                (if (not (ok-p rt)) rt
                  (let* ((pt (spec-pick (car (cdr (cdr rt))) cfg (map))))
                    (if (not (ok-p pt)) pt
-                     (let* ((lim (if (fx< (ctx-limit d-eng) (ctx-limit t-eng)) (ctx-limit d-eng) (ctx-limit t-eng)))
-                            (cap (fx+ (fx- lim plen) 1))
+                     (let* ((cap (fx+ (fx- (ctx-limit t-eng) plen) 1))
                             (n-max (if (fx< max-new cap) max-new cap)))
                        (spec-emit (car (cdr rd)) d-sid (car (cdr rt)) t-sid cfg
                                   (effective-eos-ids cfg (inferengine-cfg target-eng)) k-draft 1 n-max greedy
@@ -1604,15 +1630,22 @@
   ;; One speculative round with pending (emitted, not yet in either KV cache). The draft first consumes
   ;; d-feed (verified tokens only, so that forward commits normally) and picks its first proposal; any
   ;; further proposals run inside a safe tentative reservation, as does the target's verification of
-  ;; pending plus every proposal in one multi-query forward. k-eff = min(kcur, budget - 1); when no
-  ;; room or no safe reservation remains it is one plain target step. kcur (1 <= kcur <= k) adapts per
-  ;; round: it starts at 1, grows by one after a fully accepted round, and otherwise drops to one past
-  ;; the accepted prefix, so drafting stops paying for proposals a weak draft keeps losing.
+  ;; pending plus every proposal in one multi-query forward. k-eff = min(kcur, budget - 1, draft room)
+  ;; where the draft room keeps d-feed plus k-eff - 1 tentative writes within the draft's context limit;
+  ;; when no room or no safe reservation remains it is one plain target step, so a draft with less
+  ;; context than the target never shortens the output. kcur (1 <= kcur <= k) adapts per round: it
+  ;; starts at 1, grows by one after a fully accepted round, and otherwise drops to one past the
+  ;; accepted prefix, so drafting stops paying for proposals a weak draft keeps losing.
   (def- spec-round! ((d-eng InferEngine) (d-sid i64) (t-eng InferEngine) (t-sid i64)
                      (cfg samp/SamplingConfig) (eos-ids (list i64)) (k i64) (kcur i64) (n-max i64) (greedy bool)
                      (pending i64) (d-feed (list i64)) (acc (list i64)) (n i64) (seen (map i64 i64))
                      (accepted i64) (drafted i64) (rounds i64)) -> (pair sym any) (!io !fs !net !try)
-    (let ((k-eff (if (fx< kcur (fx- n-max (fx+ n 1))) kcur (fx- n-max (fx+ n 1)))))
+    (let* ((budget (fx- n-max (fx+ n 1)))
+           (d-room (fx+ (fx- (fx- (ctx-limit d-eng) (kp/pager-seq-len (inferengine-pager d-eng) d-sid))
+                             (length d-feed))
+                        1))
+           (k-cap (if (fx< budget d-room) budget d-room))
+           (k-eff (if (fx< kcur k-cap) kcur k-cap)))
       (if (fx<= k-eff 0)
         (spec-plain-step! d-eng d-sid t-eng t-sid cfg eos-ids k kcur n-max greedy pending d-feed acc n seen
                           accepted drafted rounds)

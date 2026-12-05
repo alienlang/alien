@@ -864,6 +864,24 @@
                    (ob-op b2 (cat "CONCAT2 " acc " " (ob-ref b2) " 1 " (str (fx* r n)) " " (str n))))))
         (ob-matmul-rows b3 head x mid tail k n (fx+ r 1) m (ob-ref b3)))))
 
+  ;; Appends SiLU over the [m, n] gate g. The AVX-512 daemon runs a flat EW_UNARY silu in 16-element
+  ;; chunks (a vector exp, falling back to scalar expf for the flat tail and for a whole chunk holding
+  ;; any |x| > 87), so an element's bits depend on where its row starts. With rows and n not a multiple
+  ;; of 16, each row therefore runs as its own [n] silu, aligned exactly like a decode step's gate.
+  (def- ob-silu ((b OpBatch) (g str) (m i64) (n i64) (rows bool)) -> OpBatch
+    (if (or (not rows) (fx= m 1) (fx= (fxmod n 16) 0))
+      (ob-op b (cat "EW_UNARY silu " g))
+      (ob-silu-rows b g n 0 m "")))
+
+  ;; Appends the one-row SiLU of rows [r, m) of g, stacking each onto acc (the stack so far).
+  (def- ob-silu-rows ((b OpBatch) (g str) (n i64) (r i64) (m i64) (acc str)) -> OpBatch
+    (if (fx>= r m) b
+      (let* ((b1 (ob-slice b g (fx* r n) n))
+             (b2 (ob-op b1 (cat "EW_UNARY silu " (ob-ref b1))))
+             (b3 (if (fx= r 0) b2
+                   (ob-op b2 (cat "CONCAT2 " acc " " (ob-ref b2) " 1 " (str (fx* r n)) " " (str n))))))
+        (ob-silu-rows b3 g n (fx+ r 1) m (ob-ref b3)))))
+
   ;; ---------------------------------------------------------------------------
   ;; Forward plans: every weight operand pre-rendered once per weight snapshot
   ;; ---------------------------------------------------------------------------
@@ -1446,7 +1464,7 @@
                                (b7 (ob-op b6 (cat "EW_BINARY add " (href x1-h) " " (ob-ref b6)))))
                           (fwd-layer-tail! ctx (cdr lps) k-rest v-rest b7 (list x1-h fc-h (cdr ru))))))))))
             (let* ((g-r (ob-ref b5))
-                   (b6 (ob-op b5 (cat "EW_UNARY silu " g-r)))
+                   (b6 (ob-silu b5 g-r m (projplan-out-n (layerplan-gate lp)) (fwdctx-rows ctx)))
                    (sg-r (ob-ref b6))
                    (b7 (ob-proj b6 (layerplan-up lp) h2-r m ad cfg (fwdctx-rows ctx)))
                    (b8 (ob-op b7 (cat "EW_BINARY mul " sg-r " " (ob-ref b7))))
