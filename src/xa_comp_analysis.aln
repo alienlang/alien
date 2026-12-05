@@ -702,6 +702,15 @@
     ((equal name "ffi-write-i64")   (list 3 "rt_ffi_write_i64" "rt_clo_ffi_write_i64"))
     ((equal name "ffi-read-f64")    (list 2 "rt_ffi_read_f64" "rt_clo_ffi_read_f64"))
     ((equal name "ffi-write-f64")   (list 3 "rt_ffi_write_f64" "rt_clo_ffi_write_f64"))
+    ((equal name "ffi-read-u8")     (list 2 "rt_ffi_read_u8" "rt_clo_ffi_read_u8"))
+    ((equal name "ffi-write-u8")    (list 3 "rt_ffi_write_u8" "rt_clo_ffi_write_u8"))
+    ((equal name "ffi-memcpy")      (list 3 "rt_ffi_memcpy" "rt_clo_ffi_memcpy"))
+    ((equal name "ffi-memset")      (list 3 "rt_ffi_memset" "rt_clo_ffi_memset"))
+    ((equal name "ffi-read-f64-vec")       (list 2 "rt_ffi_read_f64_vec" "rt_clo_ffi_read_f64_vec"))
+    ((equal name "ffi-read-f64-vec-into!") (list 3 "rt_ffi_read_f64_vec_into" "rt_clo_ffi_read_f64_vec_into"))
+    ((equal name "ffi-write-f64-vec")      (list 3 "rt_ffi_write_f64_vec" "rt_clo_ffi_write_f64_vec"))
+    ((equal name "ffi-read-i64-vec")       (list 2 "rt_ffi_read_i64_vec" "rt_clo_ffi_read_i64_vec"))
+    ((equal name "ffi-write-i64-vec")      (list 3 "rt_ffi_write_i64_vec" "rt_clo_ffi_write_i64_vec"))
     (t nil)))
 
 ;; Second-char dispatcher for `f*` builtins (`fx*`, `f64*`, `f32*`, `ffi-*`, function/future/format/force).
@@ -2208,10 +2217,11 @@
     ((equal argc 2)
      (if (xa-str-in hname "fx-" "fx+" "fx*" "fx/" "fxmod" "fxand" "fxor" "fxxor"
            "fxshl" "fxshr" "char-code-at" "byte" "bytes-skip-ws" "bytes-scan-atom"
-           "slice-ref" "i32-vec-ref" "u8-vec-ref" "ffi-ptr-add" "ffi-read-i64")
+           "slice-ref" "i32-vec-ref" "u8-vec-ref" "ffi-ptr-add" "ffi-read-i64" "ffi-read-u8")
        1 0))
     ((equal argc 3)
-     (if (xa-str-in hname "string-find" "bytes-find-byte" "u8-vec-find" "ffi-write-bytes") 1 0))
+     (if (xa-str-in hname "string-find" "bytes-find-byte" "u8-vec-find" "ffi-write-bytes"
+           "ffi-memcpy" "ffi-memset" "ffi-write-f64-vec" "ffi-write-i64-vec") 1 0))
     (t 0)))
 
 ;; Builtin gradual-type return table partition for boolean (`"bool"`) predicates and comparisons by arity.
@@ -2259,7 +2269,8 @@
                "f64")
               ((or (and (equal argc 1) (equal hname "f64-vec-from-list"))
                    (and (equal argc 2) (xa-str-in hname "f64-vec-add" "f64-vec-mul" "f64-vec-scale"))
-                   (and (equal argc 3) (xa-str-in hname "f64-vec-axpy" "f64-vec-set")))
+                   (and (equal argc 2) (equal hname "ffi-read-f64-vec"))
+                   (and (equal argc 3) (xa-str-in hname "f64-vec-axpy" "f64-vec-set" "ffi-read-f64-vec-into!")))
                "f64-vec")
               ((or (and (equal argc 1) (equal hname "f32-vec-from-list"))
                    (and (equal argc 2) (xa-str-in hname "f32-vec-make" "f32-vec-add" "f32-vec-scale"))
@@ -2267,6 +2278,7 @@
                "f32-vec")
               ((or (and (equal argc 2) (equal hname "i64-vec-make"))
                    (and (equal argc 1) (equal hname "i64-vec-from-list"))
+                   (and (equal argc 2) (equal hname "ffi-read-i64-vec"))
                    (and (equal argc 3) (equal hname "i64-vec-set")))
                "i64-vec")
               ((or (and (equal argc 1) (equal hname "i32-vec-from-list"))
@@ -14198,7 +14210,11 @@
                  (equal nm "ffi-write-bytes") (equal nm "ffi-read-str")
                  (equal nm "ffi-read-cstr") (equal nm "ffi-read-i64")
                  (equal nm "ffi-write-i64") (equal nm "ffi-read-f64")
-                 (equal nm "ffi-write-f64"))
+                 (equal nm "ffi-write-f64") (equal nm "ffi-read-u8")
+                 (equal nm "ffi-write-u8") (equal nm "ffi-memcpy")
+                 (equal nm "ffi-memset") (equal nm "ffi-read-f64-vec")
+                 (equal nm "ffi-read-f64-vec-into!") (equal nm "ffi-write-f64-vec")
+                 (equal nm "ffi-read-i64-vec") (equal nm "ffi-write-i64-vec"))
            "ffi"
            nil))
         (109

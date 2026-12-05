@@ -2563,6 +2563,24 @@ def xa_air_l_rt_builtin_lo(hn):
         return [2, 2, "rt_ffi_read_f64", "ffi"]
     elif al_equal(hn, "ffi-write-f64"):
         return [3, 3, "rt_ffi_write_f64", "ffi"]
+    elif al_equal(hn, "ffi-read-u8"):
+        return [2, 2, "rt_ffi_read_u8", "ffi"]
+    elif al_equal(hn, "ffi-write-u8"):
+        return [3, 3, "rt_ffi_write_u8", "ffi"]
+    elif al_equal(hn, "ffi-memcpy"):
+        return [3, 3, "rt_ffi_memcpy", "ffi"]
+    elif al_equal(hn, "ffi-memset"):
+        return [3, 3, "rt_ffi_memset", "ffi"]
+    elif al_equal(hn, "ffi-read-f64-vec"):
+        return [2, 2, "rt_ffi_read_f64_vec", "ffi"]
+    elif al_equal(hn, "ffi-read-f64-vec-into!"):
+        return [3, 3, "rt_ffi_read_f64_vec_into", "ffi"]
+    elif al_equal(hn, "ffi-write-f64-vec"):
+        return [3, 3, "rt_ffi_write_f64_vec", "ffi"]
+    elif al_equal(hn, "ffi-read-i64-vec"):
+        return [2, 2, "rt_ffi_read_i64_vec", "ffi"]
+    elif al_equal(hn, "ffi-write-i64-vec"):
+        return [3, 3, "rt_ffi_write_i64_vec", "ffi"]
     elif al_equal(hn, "cli-args"):
         return [0, 0, "rt_b_cli_args", "io"]
     elif al_equal(hn, "append-file"):

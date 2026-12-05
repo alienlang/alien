@@ -1127,6 +1127,24 @@ export function xaBuiltinInfoFfi(name: unknown): unknown {
     return [2n, "rt_ffi_read_f64", "rt_clo_ffi_read_f64"];
   } else if (al_equal(name, "ffi-write-f64")) {
     return [3n, "rt_ffi_write_f64", "rt_clo_ffi_write_f64"];
+  } else if (al_equal(name, "ffi-read-u8")) {
+    return [2n, "rt_ffi_read_u8", "rt_clo_ffi_read_u8"];
+  } else if (al_equal(name, "ffi-write-u8")) {
+    return [3n, "rt_ffi_write_u8", "rt_clo_ffi_write_u8"];
+  } else if (al_equal(name, "ffi-memcpy")) {
+    return [3n, "rt_ffi_memcpy", "rt_clo_ffi_memcpy"];
+  } else if (al_equal(name, "ffi-memset")) {
+    return [3n, "rt_ffi_memset", "rt_clo_ffi_memset"];
+  } else if (al_equal(name, "ffi-read-f64-vec")) {
+    return [2n, "rt_ffi_read_f64_vec", "rt_clo_ffi_read_f64_vec"];
+  } else if (al_equal(name, "ffi-read-f64-vec-into!")) {
+    return [3n, "rt_ffi_read_f64_vec_into", "rt_clo_ffi_read_f64_vec_into"];
+  } else if (al_equal(name, "ffi-write-f64-vec")) {
+    return [3n, "rt_ffi_write_f64_vec", "rt_clo_ffi_write_f64_vec"];
+  } else if (al_equal(name, "ffi-read-i64-vec")) {
+    return [2n, "rt_ffi_read_i64_vec", "rt_clo_ffi_read_i64_vec"];
+  } else if (al_equal(name, "ffi-write-i64-vec")) {
+    return [3n, "rt_ffi_write_i64_vec", "rt_clo_ffi_write_i64_vec"];
   } else {
     return null;
   }
@@ -3463,13 +3481,13 @@ export function xaTypBuiltinRetFix(hname: unknown, argc: unknown): unknown {
       return 0n;
     }
   } else if (al_equal(argc, 2n)) {
-    if (al_truthy(xaStrIn(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref", "ffi-ptr-add", "ffi-read-i64"))) {
+    if (al_truthy(xaStrIn(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref", "ffi-ptr-add", "ffi-read-i64", "ffi-read-u8"))) {
       return 1n;
     } else {
       return 0n;
     }
   } else if (al_equal(argc, 3n)) {
-    if (al_truthy(xaStrIn(hname, "string-find", "bytes-find-byte", "u8-vec-find", "ffi-write-bytes"))) {
+    if (al_truthy(xaStrIn(hname, "string-find", "bytes-find-byte", "u8-vec-find", "ffi-write-bytes", "ffi-memcpy", "ffi-memset", "ffi-write-f64-vec", "ffi-write-i64-vec"))) {
       return 1n;
     } else {
       return 0n;
@@ -3545,7 +3563,9 @@ export function xaTypBuiltinRet(hname: unknown, argc: unknown): unknown {
         return "f64";
       } else if (((al_equal(argc, 1n) && al_equal(hname, "f64-vec-from-list")) ||
         (al_equal(argc, 2n) && al_truthy(xaStrIn(hname, "f64-vec-add", "f64-vec-mul", "f64-vec-scale"))) ||
-        (al_equal(argc, 3n) && al_truthy(xaStrIn(hname, "f64-vec-axpy", "f64-vec-set"))))) {
+        (al_equal(argc, 2n) && al_equal(hname, "ffi-read-f64-vec")) ||
+        (al_equal(argc, 3n) &&
+          al_truthy(xaStrIn(hname, "f64-vec-axpy", "f64-vec-set", "ffi-read-f64-vec-into!"))))) {
         return "f64-vec";
       } else if (((al_equal(argc, 1n) && al_equal(hname, "f32-vec-from-list")) ||
         (al_equal(argc, 2n) &&
@@ -3554,6 +3574,7 @@ export function xaTypBuiltinRet(hname: unknown, argc: unknown): unknown {
         return "f32-vec";
       } else if (((al_equal(argc, 2n) && al_equal(hname, "i64-vec-make")) ||
         (al_equal(argc, 1n) && al_equal(hname, "i64-vec-from-list")) ||
+        (al_equal(argc, 2n) && al_equal(hname, "ffi-read-i64-vec")) ||
         (al_equal(argc, 3n) && al_equal(hname, "i64-vec-set")))) {
         return "i64-vec";
       } else if (((al_equal(argc, 1n) && al_equal(hname, "i32-vec-from-list")) ||
@@ -21039,7 +21060,16 @@ export function xaOpRequiredCap(hname0: unknown): unknown {
           al_equal(nm, "ffi-read-i64") ||
           al_equal(nm, "ffi-write-i64") ||
           al_equal(nm, "ffi-read-f64") ||
-          al_equal(nm, "ffi-write-f64"))) {
+          al_equal(nm, "ffi-write-f64") ||
+          al_equal(nm, "ffi-read-u8") ||
+          al_equal(nm, "ffi-write-u8") ||
+          al_equal(nm, "ffi-memcpy") ||
+          al_equal(nm, "ffi-memset") ||
+          al_equal(nm, "ffi-read-f64-vec") ||
+          al_equal(nm, "ffi-read-f64-vec-into!") ||
+          al_equal(nm, "ffi-write-f64-vec") ||
+          al_equal(nm, "ffi-read-i64-vec") ||
+          al_equal(nm, "ffi-write-i64-vec"))) {
           return "ffi";
         } else {
           return null;

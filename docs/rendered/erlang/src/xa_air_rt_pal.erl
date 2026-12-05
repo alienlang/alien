@@ -2719,6 +2719,23 @@ xa_air_rt_pal_ffi_routines() ->
             [val],
             [attrs, noguard],
             [
+                'let',
+                [[wp, i64, ['val->i64', pv]], [wo, i64, ['val->i64', offv]]],
+                [
+                    'if',
+                    ['and', ['==', ['and', ['or', wp, wo], 7], 0], ['>', wp, 0]],
+                    [
+                        'let',
+                        [[sum, i64, ['+', wp, wo]]],
+                        [
+                            'if',
+                            ['and', ['>=', sum, 0], ['if', ['>=', wo, 0], ['>=', sum, wp], ['<=', sum, wp]]],
+                            [ret, ['i64->val', sum]]
+                        ]
+                    ]
+                ]
+            ],
+            [
                 'let*',
                 [
                     [p, i64, [call, "rt_ffi_val_to_u64", pv]],
@@ -2788,6 +2805,21 @@ xa_air_rt_pal_ffi_routines() ->
                 [
                     'let',
                     [[w, i64, ['val->i64', b]]],
+                    [
+                        'if',
+                        ['==', ['and', w, 7], 2],
+                        [
+                            'let*',
+                            [[obj, i64, ['-', w, 2]], [n, i64, [load, i64, ['i64->ptr', obj], 8]]],
+                            [
+                                'if',
+                                ['or', ['<', cap, 0], ['u>', n, cap]],
+                                [progn, ['call-void', "rt_ffi_trap_msg", [data, "rt_d_ffi_oob"]], [ret, [nil]]]
+                            ],
+                            ['if', ['>', n, 0], [memcpy, ['i64->ptr', p], ['i64->ptr', ['+', obj, 16]], n]],
+                            [tailcall, "rt_ffi_i64_to_val", n]
+                        ]
+                    ],
                     ['if', ['!=', ['and', w, 7], 5], [progn, ['call-void', "rt_err_not_u8v", w], [ret, [nil]]]],
                     [
                         'let*',
@@ -2887,6 +2919,28 @@ xa_air_rt_pal_ffi_routines() ->
             [val],
             [attrs, noguard],
             [
+                'let',
+                [[wp, i64, ['val->i64', pv]], [wo, i64, ['val->i64', offv]]],
+                [
+                    'if',
+                    ['and', ['==', ['and', ['or', wp, wo], 7], 0], ['>', wp, 0]],
+                    [
+                        'let',
+                        [[sum, i64, ['+', wp, wo]]],
+                        [
+                            'if',
+                            ['and', ['>=', sum, 0], ['if', ['>=', wo, 0], ['>=', sum, wp], ['<=', sum, wp]]],
+                            [
+                                'let*',
+                                [[x, i64, [load, i64, ['i64->ptr', [sar, sum, 3]], 0]], [s, i64, [shl, x, 3]]],
+                                ['if', ['==', [sar, s, 3], x], [ret, ['i64->val', s]]],
+                                [tailcall, "rt_i64_to_val", x]
+                            ]
+                        ]
+                    ]
+                ]
+            ],
+            [
                 'let*',
                 [
                     [p, i64, [call, "rt_ffi_val_to_u64", pv]],
@@ -2904,6 +2958,23 @@ xa_air_rt_pal_ffi_routines() ->
             '->',
             [val],
             [attrs, noguard],
+            [
+                'let',
+                [[wp, i64, ['val->i64', pv]], [wo, i64, ['val->i64', offv]], [wv, i64, ['val->i64', v]]],
+                [
+                    'if',
+                    ['and', ['==', ['and', ['or', ['or', wp, wo], wv], 7], 0], ['>', wp, 0]],
+                    [
+                        'let',
+                        [[sum, i64, ['+', wp, wo]]],
+                        [
+                            'if',
+                            ['and', ['>=', sum, 0], ['if', ['>=', wo, 0], ['>=', sum, wp], ['<=', sum, wp]]],
+                            [progn, [store, i64, ['i64->ptr', [sar, sum, 3]], 0, [sar, wv, 3]], [ret, [nil]]]
+                        ]
+                    ]
+                ]
+            ],
             [
                 'let*',
                 [
@@ -2924,6 +2995,23 @@ xa_air_rt_pal_ffi_routines() ->
             [val],
             [attrs, noguard],
             [
+                'let',
+                [[wp, i64, ['val->i64', pv]], [wo, i64, ['val->i64', offv]]],
+                [
+                    'if',
+                    ['and', ['==', ['and', ['or', wp, wo], 7], 0], ['>', wp, 0]],
+                    [
+                        'let',
+                        [[sum, i64, ['+', wp, wo]]],
+                        [
+                            'if',
+                            ['and', ['>=', sum, 0], ['if', ['>=', wo, 0], ['>=', sum, wp], ['<=', sum, wp]]],
+                            [tailcall, "rt_f64_box", [load, f64, ['i64->ptr', [sar, sum, 3]], 0]]
+                        ]
+                    ]
+                ]
+            ],
+            [
                 'let*',
                 [
                     [p, i64, [call, "rt_ffi_val_to_u64", pv]],
@@ -2942,6 +3030,28 @@ xa_air_rt_pal_ffi_routines() ->
             [val],
             [attrs, noguard],
             [
+                'let',
+                [[wp, i64, ['val->i64', pv]], [wo, i64, ['val->i64', offv]]],
+                [
+                    'if',
+                    ['and', ['==', ['and', ['or', wp, wo], 7], 0], ['>', wp, 0]],
+                    [
+                        'let',
+                        [[sum, i64, ['+', wp, wo]]],
+                        [
+                            'if',
+                            ['and', ['>=', sum, 0], ['if', ['>=', wo, 0], ['>=', sum, wp], ['<=', sum, wp]]],
+                            [
+                                'let',
+                                [[x, f64, [call, "rt_f64_unbox", v]]],
+                                [store, f64, ['i64->ptr', [sar, sum, 3]], 0, x],
+                                [ret, [nil]]
+                            ]
+                        ]
+                    ]
+                ]
+            ],
+            [
                 'let*',
                 [
                     [p, i64, [call, "rt_ffi_val_to_u64", pv]],
@@ -2951,6 +3061,343 @@ xa_air_rt_pal_ffi_routines() ->
                 ],
                 [store, f64, ['i64->ptr', addr], 0, x],
                 [ret, [nil]]
+            ]
+        ],
+        [
+            routine,
+            "rt_ffi_read_u8",
+            [[pv, val], [offv, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let',
+                [[wp, i64, ['val->i64', pv]], [wo, i64, ['val->i64', offv]]],
+                [
+                    'if',
+                    ['and', ['==', ['and', ['or', wp, wo], 7], 0], ['>', wp, 0]],
+                    [
+                        'let',
+                        [[sum, i64, ['+', wp, wo]]],
+                        [
+                            'if',
+                            ['and', ['>=', sum, 0], ['if', ['>=', wo, 0], ['>=', sum, wp], ['<=', sum, wp]]],
+                            [
+                                'let',
+                                [[b, i8, [load, i8, ['i64->ptr', [sar, sum, 3]], 0]]],
+                                [ret, ['i64->val', [shl, [zext, i64, b], 3]]]
+                            ]
+                        ]
+                    ]
+                ]
+            ],
+            [
+                'let*',
+                [
+                    [p, i64, [call, "rt_ffi_val_to_u64", pv]],
+                    [off, i64, [call, "rt_ffi_val_to_i64", offv]],
+                    [addr, i64, [call, "rt_ffi_ptr_add_raw", p, off]],
+                    [b, i8, [load, i8, ['i64->ptr', addr], 0]]
+                ],
+                [ret, ['i64->val', [shl, [zext, i64, b], 3]]]
+            ]
+        ],
+        [
+            routine,
+            "rt_ffi_write_u8",
+            [[pv, val], [offv, val], [bv, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let',
+                [[wp, i64, ['val->i64', pv]], [wo, i64, ['val->i64', offv]], [wb, i64, ['val->i64', bv]]],
+                [
+                    'if',
+                    ['and', ['==', ['and', ['or', ['or', wp, wo], wb], 7], 0], ['>', wp, 0]],
+                    [
+                        'let',
+                        [[sum, i64, ['+', wp, wo]], [bi, i64, [sar, wb, 3]]],
+                        [
+                            'if',
+                            [
+                                'and',
+                                ['and', ['>=', sum, 0], ['if', ['>=', wo, 0], ['>=', sum, wp], ['<=', sum, wp]]],
+                                ['and', ['>=', bi, 0], ['<=', bi, 255]]
+                            ],
+                            [progn, [store, i8, ['i64->ptr', [sar, sum, 3]], 0, [trunc, i8, bi]], [ret, [nil]]]
+                        ]
+                    ]
+                ]
+            ],
+            [
+                'let*',
+                [
+                    [p, i64, [call, "rt_ffi_val_to_u64", pv]],
+                    [off, i64, [call, "rt_ffi_val_to_i64", offv]],
+                    [addr, i64, [call, "rt_ffi_ptr_add_raw", p, off]],
+                    [bi, i64, [call, "rt_ffi_val_to_i64", bv]]
+                ],
+                [
+                    'if',
+                    ['or', ['<', bi, 0], ['>', bi, 255]],
+                    [progn, ['call-void', "rt_ffi_trap_msg", [data, "rt_d_ffi_int_ovf"]], [ret, [nil]]]
+                ],
+                [store, i8, ['i64->ptr', addr], 0, [trunc, i8, bi]],
+                [ret, [nil]]
+            ]
+        ],
+        [
+            routine,
+            "rt_ffi_memcpy",
+            [[dstv, val], [srcv, val], [nv, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let*',
+                [
+                    [d, i64, [call, "rt_ffi_val_to_u64", dstv]],
+                    [s, i64, [call, "rt_ffi_val_to_u64", srcv]],
+                    [n, i64, [call, "rt_ffi_val_to_i64", nv]]
+                ],
+                [
+                    'if',
+                    ['or', ['==', d, 0], ['==', s, 0]],
+                    [progn, ['call-void', "rt_ffi_trap_msg", [data, "rt_d_ffi_null_ptr"]], [ret, [nil]]]
+                ],
+                [
+                    'if',
+                    ['or', ['<', n, 0], ['u>', n, 268435456]],
+                    [progn, ['call-void', "rt_ffi_trap_msg", [data, "rt_d_ffi_oob"]], [ret, [nil]]]
+                ],
+                ['if', ['>', n, 0], [memcpy, ['i64->ptr', d], ['i64->ptr', s], n]],
+                [tailcall, "rt_ffi_i64_to_val", n]
+            ]
+        ],
+        [
+            routine,
+            "rt_ffi_memset",
+            [[dstv, val], [bv, val], [nv, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let*',
+                [
+                    [d, i64, [call, "rt_ffi_val_to_u64", dstv]],
+                    [bi, i64, [call, "rt_ffi_val_to_i64", bv]],
+                    [n, i64, [call, "rt_ffi_val_to_i64", nv]]
+                ],
+                [
+                    'if',
+                    ['==', d, 0],
+                    [progn, ['call-void', "rt_ffi_trap_msg", [data, "rt_d_ffi_null_ptr"]], [ret, [nil]]]
+                ],
+                [
+                    'if',
+                    ['or', ['<', bi, 0], ['>', bi, 255]],
+                    [progn, ['call-void', "rt_ffi_trap_msg", [data, "rt_d_ffi_int_ovf"]], [ret, [nil]]]
+                ],
+                [
+                    'if',
+                    ['or', ['<', n, 0], ['u>', n, 268435456]],
+                    [progn, ['call-void', "rt_ffi_trap_msg", [data, "rt_d_ffi_oob"]], [ret, [nil]]]
+                ],
+                [
+                    'if',
+                    ['>', n, 0],
+                    [
+                        'let',
+                        [[i, i64, 0], [dp, ptr, ['i64->ptr', d]], [bb, i8, [trunc, i8, bi]]],
+                        [while, ['<', i, n], [store, i8, dp, i, bb], ['set!', i, ['+', i, 1]]]
+                    ]
+                ],
+                [tailcall, "rt_ffi_i64_to_val", n]
+            ]
+        ],
+        [
+            routine,
+            "rt_ffi_read_f64_vec",
+            [[pv, val], [nv, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let*',
+                [[p, i64, [call, "rt_ffi_val_to_u64", pv]], [n, i64, [call, "rt_ffi_val_to_i64", nv]]],
+                [
+                    'if',
+                    ['==', p, 0],
+                    [progn, ['call-void', "rt_ffi_trap_msg", [data, "rt_d_ffi_null_ptr"]], [ret, [nil]]]
+                ],
+                [
+                    'if',
+                    ['or', ['<', n, 0], ['u>', n, 33554432]],
+                    [progn, ['call-void', "rt_ffi_trap_msg", [data, "rt_d_ffi_oob"]], [ret, [nil]]]
+                ],
+                ['if', ['==', ['tc-load', sandbox], 2], ['call-void', "rt_w1d_sb_charge", ['+', [shr, n, 6], 1]]],
+                [
+                    'let*',
+                    [
+                        [totb, i64, ['+', 16, [shl, n, 3]]],
+                        [raw, i64, [call, "rt_alloc", totb]],
+                        [pp, ptr, ['i64->ptr', raw]]
+                    ],
+                    [store, i64, pp, 0, ['or', [shl, totb, 8], 56]],
+                    [store, i64, pp, 8, n],
+                    ['if', ['>', n, 0], [memcpy, ['i64->ptr', ['+', raw, 16]], ['i64->ptr', p], [shl, n, 3]]],
+                    [ret, ['i64->val', ['or', raw, 5]]]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_ffi_read_f64_vec_into",
+            [[dstv, val], [pv, val], [nv, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let',
+                [[wd, i64, ['val->i64', dstv]]],
+                ['if', ['!=', ['and', wd, 7], 5], [tailcall, "rt_w1d_err_not_f64v_val", wd]],
+                [
+                    'let*',
+                    [[ov, i64, ['-', wd, 5]], [hdr, i64, [load, i64, ['i64->ptr', ov], 0]]],
+                    ['if', ['!=', ['and', hdr, 248], 56], [tailcall, "rt_w1d_err_not_f64v_val", wd]],
+                    [
+                        'let*',
+                        [
+                            [p, i64, [call, "rt_ffi_val_to_u64", pv]],
+                            [n, i64, [call, "rt_ffi_val_to_i64", nv]],
+                            [dlen, i64, [load, i64, ['i64->ptr', ov], 8]]
+                        ],
+                        [
+                            'if',
+                            ['==', p, 0],
+                            [progn, ['call-void', "rt_ffi_trap_msg", [data, "rt_d_ffi_null_ptr"]], [ret, [nil]]]
+                        ],
+                        [
+                            'if',
+                            ['or', ['<', n, 0], ['!=', n, dlen]],
+                            [progn, ['call-void', "rt_ffi_trap_msg", [data, "rt_d_ffi_oob"]], [ret, [nil]]]
+                        ],
+                        ['if', ['>', n, 0], [memcpy, ['i64->ptr', ['+', ov, 16]], ['i64->ptr', p], [shl, n, 3]]],
+                        [ret, dstv]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_ffi_write_f64_vec",
+            [[pv, val], [capv, val], [v, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let*',
+                [[p, i64, [call, "rt_ffi_val_to_u64", pv]], [cap, i64, [call, "rt_ffi_val_to_i64", capv]]],
+                [
+                    'if',
+                    ['==', p, 0],
+                    [progn, ['call-void', "rt_ffi_trap_msg", [data, "rt_d_ffi_null_ptr"]], [ret, [nil]]]
+                ],
+                [
+                    'let',
+                    [[w, i64, ['val->i64', v]]],
+                    ['if', ['!=', ['and', w, 7], 5], [tailcall, "rt_w1d_err_not_f64v_val", w]],
+                    [
+                        'let*',
+                        [[ov, i64, ['-', w, 5]], [hdr, i64, [load, i64, ['i64->ptr', ov], 0]]],
+                        ['if', ['!=', ['and', hdr, 248], 56], [tailcall, "rt_w1d_err_not_f64v_val", w]],
+                        [
+                            'let',
+                            [[n, i64, [load, i64, ['i64->ptr', ov], 8]]],
+                            [
+                                'if',
+                                ['or', ['<', cap, 0], ['u>', n, cap]],
+                                [progn, ['call-void', "rt_ffi_trap_msg", [data, "rt_d_ffi_oob"]], [ret, [nil]]]
+                            ],
+                            ['if', ['>', n, 0], [memcpy, ['i64->ptr', p], ['i64->ptr', ['+', ov, 16]], [shl, n, 3]]],
+                            [tailcall, "rt_ffi_i64_to_val", n]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_ffi_read_i64_vec",
+            [[pv, val], [nv, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let*',
+                [[p, i64, [call, "rt_ffi_val_to_u64", pv]], [n, i64, [call, "rt_ffi_val_to_i64", nv]]],
+                [
+                    'if',
+                    ['==', p, 0],
+                    [progn, ['call-void', "rt_ffi_trap_msg", [data, "rt_d_ffi_null_ptr"]], [ret, [nil]]]
+                ],
+                [
+                    'if',
+                    ['or', ['<', n, 0], ['u>', n, 33554432]],
+                    [progn, ['call-void', "rt_ffi_trap_msg", [data, "rt_d_ffi_oob"]], [ret, [nil]]]
+                ],
+                ['if', ['==', ['tc-load', sandbox], 2], ['call-void', "rt_w1d_sb_charge", ['+', [shr, n, 6], 1]]],
+                [
+                    'let*',
+                    [
+                        [totb, i64, ['+', 16, [shl, n, 3]]],
+                        [raw, i64, [call, "rt_alloc", totb]],
+                        [pp, ptr, ['i64->ptr', raw]]
+                    ],
+                    [store, i64, pp, 0, ['or', [shl, totb, 8], 136]],
+                    [store, i64, pp, 8, n],
+                    ['if', ['>', n, 0], [memcpy, ['i64->ptr', ['+', raw, 16]], ['i64->ptr', p], [shl, n, 3]]],
+                    [ret, ['i64->val', ['or', raw, 5]]]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_ffi_write_i64_vec",
+            [[pv, val], [capv, val], [v, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let*',
+                [[p, i64, [call, "rt_ffi_val_to_u64", pv]], [cap, i64, [call, "rt_ffi_val_to_i64", capv]]],
+                [
+                    'if',
+                    ['==', p, 0],
+                    [progn, ['call-void', "rt_ffi_trap_msg", [data, "rt_d_ffi_null_ptr"]], [ret, [nil]]]
+                ],
+                [
+                    'let',
+                    [[w, i64, ['val->i64', v]]],
+                    ['if', ['!=', ['and', w, 7], 5], [tailcall, "rt_w1d_err_not_i64v_val", w]],
+                    [
+                        'let*',
+                        [[ov, i64, ['-', w, 5]], [hdr, i64, [load, i64, ['i64->ptr', ov], 0]]],
+                        ['if', ['!=', ['and', hdr, 248], 136], [tailcall, "rt_w1d_err_not_i64v_val", w]],
+                        [
+                            'let',
+                            [[n, i64, [load, i64, ['i64->ptr', ov], 8]]],
+                            [
+                                'if',
+                                ['or', ['<', cap, 0], ['u>', n, cap]],
+                                [progn, ['call-void', "rt_ffi_trap_msg", [data, "rt_d_ffi_oob"]], [ret, [nil]]]
+                            ],
+                            ['if', ['>', n, 0], [memcpy, ['i64->ptr', p], ['i64->ptr', ['+', ov, 16]], [shl, n, 3]]],
+                            [tailcall, "rt_ffi_i64_to_val", n]
+                        ]
+                    ]
+                ]
             ]
         ]
     ].
