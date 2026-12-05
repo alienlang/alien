@@ -47,6 +47,65 @@
             (set! cur nxt)))
         (ret 0)))
 
+    ;; Remove act's link node to the (possibly already unregistered) actor with local id lid, or report that
+    ;; its reaper is mid-propagation (node peer word tagged | 1). Caller MUST hold act.mbox_lock.
+    ;; Returns 1 if a node was removed, 2 if a propagation to act is in flight, or 0 if no link remains.
+    (routine "rt_acr_otp_link_remove_lid_locked" ((act i64) (lid i64)) -> (i64)
+      (attrs noguard)
+      (let ((cur i64 (load i64 (i64->ptr act) 176))
+            (prev i64 0))
+        (while (!= cur 0)
+          (let* ((nxt i64 (load i64 (i64->ptr cur) 8))
+                 (praw i64 (load i64 (i64->ptr cur) 0))
+                 (peer i64 (and praw -2)))
+            ;; Each node pins its peer descriptor, so the peer id word stays readable here.
+            (if (and (!= peer 0) (== (and (load i64 (i64->ptr peer) 0) 4294967295) lid))
+              (progn
+                (if (!= (and praw 1) 0) (ret 2))
+                (if (== prev 0)
+                  (store i64 (i64->ptr act) 176 nxt)
+                  (store i64 (i64->ptr prev) 8 nxt))
+                (call-void "rt_w2p_mon_free" cur)
+                (call-void "rt_acr_desc_release" peer)
+                (ret 1)))
+            (set! prev cur)
+            (set! cur nxt)))
+        (ret 0)))
+
+    ;; Tag act's link node to peer as in-flight (peer | 1) so a concurrent unlink waits for the exit signal
+    ;; to land instead of returning early. Caller MUST hold act.mbox_lock. Returns 1 iff a live node was tagged.
+    (routine "rt_acr_otp_link_mark_locked" ((act i64) (peer i64)) -> (i64)
+      (attrs noguard)
+      (let ((cur i64 (load i64 (i64->ptr act) 176)))
+        (while (!= cur 0)
+          (if (== (load i64 (i64->ptr cur) 0) peer)
+            (progn
+              (store i64 (i64->ptr cur) 0 (or peer 1))
+              (ret 1)))
+          (set! cur (load i64 (i64->ptr cur) 8)))
+        (ret 0)))
+
+    ;; Drop act's in-flight link node tagged by rt_acr_otp_link_mark_locked, freeing it and its pin on peer.
+    ;; Caller MUST hold act.mbox_lock. Returns 1 if removed, or 0 if act's own reaper already detached it.
+    (routine "rt_acr_otp_link_unmark_locked" ((act i64) (peer i64)) -> (i64)
+      (attrs noguard)
+      (let ((cur i64 (load i64 (i64->ptr act) 176))
+            (prev i64 0)
+            (tag i64 (or peer 1)))
+        (while (!= cur 0)
+          (let ((nxt i64 (load i64 (i64->ptr cur) 8)))
+            (if (== (load i64 (i64->ptr cur) 0) tag)
+              (progn
+                (if (== prev 0)
+                  (store i64 (i64->ptr act) 176 nxt)
+                  (store i64 (i64->ptr prev) 8 nxt))
+                (call-void "rt_w2p_mon_free" cur)
+                (call-void "rt_acr_desc_release" peer)
+                (ret 1)))
+            (set! prev cur)
+            (set! cur nxt)))
+        (ret 0)))
+
     ;; Mark a live non-main green actor with pending forced exit (act+192 = 2) and wake it if parked in recv (4).
     ;; A dirty-I/O park (ST_WAITING_IO, 5) still finishes its job first, but an epoll reactor wait is cancelled
     ;; (-EINTR, once mlk is dropped since that wake takes it) so the actor reaches its exit poll promptly.
@@ -246,7 +305,19 @@
                         (_r2 i64 (call "rt_acr_otp_link_remove_locked" target self_act)))
                     (call-void "rt_spin_unlock" hi_lk)
                     (call-void "rt_spin_unlock" lo_lk))))
-              (if (!= target 0) (call-void "rt_acr_desc_release" target))))
+              (if (!= target 0) (call-void "rt_acr_desc_release" target))
+              ;; A dying target (unregistered, or already propagating while still looked up) may still hold our
+              ;; link: drop our node by id and wait out any in-flight propagation (tagged node), so no exit
+              ;; signal from this link lands after unlink returns.
+              (if (!= target self_act)
+                (let ((mlk i64 (+ self_act 64))
+                      (st i64 0))
+                  (while (== 1 1)
+                    (call-void "rt_spin_lock" mlk)
+                    (set! st (call "rt_acr_otp_link_remove_lid_locked" self_act dst_local))
+                    (call-void "rt_spin_unlock" mlk)
+                    (if (!= st 2) (break))
+                    (sys-void sched_yield))))))
           (ret (true)))))
 
     ;; Set current actor's trap_exit flag (act+184) and return the previous boolean value.
@@ -337,8 +408,9 @@
               (ret (true))))))))
 
     ;; Propagate exit signals to all actors linked to dying_act during off-stack reaping.
-    ;; Unlinks peers, delivers (exit dying_pid normal|error) to trapping peers, and forces
-    ;; abnormal exit on non-trapping peers when is_err != 0 (skipping peers that already unlinked).
+    ;; Tags each peer's back-link in flight, delivers (exit dying_pid normal|error) to trapping peers or forces
+    ;; abnormal exit on non-trapping peers when is_err != 0, then drops the back-link (skipping peers that
+    ;; already unlinked), so a racing unlink only returns once the signal has landed.
     (routine "rt_acr_propagate_links" ((dying_act i64) (is_err i64)) -> ()
       (attrs noguard)
       (let ((mlk i64 (+ dying_act 64))
@@ -353,24 +425,31 @@
                (raw_pid i64 (or (shl nid 32) lid))
                (cur i64 links))
           (while (!= cur 0)
-            (let ((peer i64 (load i64 (i64->ptr cur) 0))
+            ;; A peer that is itself mid-propagation may have tagged this node (peer | 1).
+            (let ((peer i64 (and (load i64 (i64->ptr cur) 0) -2))
                   (nxt i64 (load i64 (i64->ptr cur) 8)))
               (call-void "rt_w2p_mon_free" cur)
               (if (and (!= peer 0) (!= peer dying_act))
                 (let ((plk i64 (+ peer 64))
-                      (removed i64 0)
+                      (marked i64 0)
                       (palive i64 0)
                       (ptrap i64 0))
                   (call-void "rt_spin_lock" plk)
-                  (set! removed (call "rt_acr_otp_link_remove_locked" peer dying_act))
+                  (set! marked (call "rt_acr_otp_link_mark_locked" peer dying_act))
                   (set! palive (load-acq i64 (i64->ptr peer) 88))
                   (set! ptrap (load-acq i64 (i64->ptr peer) 184))
                   (call-void "rt_spin_unlock" plk)
-                  (if (and (!= removed 0) (!= palive 0))
+                  (if (and (!= marked 0) (!= palive 0))
                     (if (!= ptrap 0)
                       (call-void "rt_acr_otp_deliver_exit_sym" peer raw_pid (if (== is_err 0) 0 1))
                       (if (!= is_err 0)
-                        (call-void "rt_acr_otp_force_exit" peer))))))
+                        (call-void "rt_acr_otp_force_exit" peer))))
+                  (if (!= marked 0)
+                    (progn
+                      ;; The peer's own reaper frees the tagged node instead if it detached its list meanwhile.
+                      (call-void "rt_spin_lock" plk)
+                      (let ((_r i64 (call "rt_acr_otp_link_unmark_locked" peer dying_act)))
+                        (call-void "rt_spin_unlock" plk))))))
               (call-void "rt_acr_desc_release" peer)
               (set! cur nxt))))))
 
@@ -902,6 +981,9 @@
   (list
     (list "rt_acr_otp_link_has_locked" (list "i64" "i64") (list "i64"))
     (list "rt_acr_otp_link_remove_locked" (list "i64" "i64") (list "i64"))
+    (list "rt_acr_otp_link_remove_lid_locked" (list "i64" "i64") (list "i64"))
+    (list "rt_acr_otp_link_mark_locked" (list "i64" "i64") (list "i64"))
+    (list "rt_acr_otp_link_unmark_locked" (list "i64" "i64") (list "i64"))
     (list "rt_acr_otp_force_exit" (list "i64") nil)
     (list "rt_acr_otp_deliver_exit_sym" (list "i64" "i64" "i64") nil)
     (list "rt_acr_link" (list "val") (list "val"))

@@ -87,6 +87,131 @@ function xaAcrLinksRoutines() {
     ],
     [
       sym("routine"),
+      "rt_acr_otp_link_remove_lid_locked",
+      [[sym("act"), sym("i64")], [sym("lid"), sym("i64")]],
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("let"),
+        [
+          [sym("cur"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("act")], 176n]],
+          [sym("prev"), sym("i64"), 0n]
+        ],
+        [
+          sym("while"),
+          [sym("!="), sym("cur"), 0n],
+          [
+            sym("let*"),
+            [
+              [sym("nxt"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 8n]],
+              [sym("praw"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 0n]],
+              [sym("peer"), sym("i64"), [sym("and"), sym("praw"), -2n]]
+            ],
+            [
+              sym("if"),
+              [
+                sym("and"),
+                [sym("!="), sym("peer"), 0n],
+                [
+                  sym("=="),
+                  [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("peer")], 0n], 4294967295n],
+                  sym("lid")
+                ]
+              ],
+              [
+                sym("progn"),
+                [sym("if"), [sym("!="), [sym("and"), sym("praw"), 1n], 0n], [sym("ret"), 2n]],
+                [
+                  sym("if"),
+                  [sym("=="), sym("prev"), 0n],
+                  [sym("store"), sym("i64"), [sym("i64->ptr"), sym("act")], 176n, sym("nxt")],
+                  [sym("store"), sym("i64"), [sym("i64->ptr"), sym("prev")], 8n, sym("nxt")]
+                ],
+                [sym("call-void"), "rt_w2p_mon_free", sym("cur")],
+                [sym("call-void"), "rt_acr_desc_release", sym("peer")],
+                [sym("ret"), 1n]
+              ]
+            ],
+            [sym("set!"), sym("prev"), sym("cur")],
+            [sym("set!"), sym("cur"), sym("nxt")]
+          ]
+        ],
+        [sym("ret"), 0n]
+      ]
+    ],
+    [
+      sym("routine"),
+      "rt_acr_otp_link_mark_locked",
+      [[sym("act"), sym("i64")], [sym("peer"), sym("i64")]],
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("let"),
+        [[sym("cur"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("act")], 176n]]],
+        [
+          sym("while"),
+          [sym("!="), sym("cur"), 0n],
+          [
+            sym("if"),
+            [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 0n], sym("peer")],
+            [
+              sym("progn"),
+              [sym("store"), sym("i64"), [sym("i64->ptr"), sym("cur")], 0n, [sym("or"), sym("peer"), 1n]],
+              [sym("ret"), 1n]
+            ]
+          ],
+          [sym("set!"), sym("cur"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 8n]]
+        ],
+        [sym("ret"), 0n]
+      ]
+    ],
+    [
+      sym("routine"),
+      "rt_acr_otp_link_unmark_locked",
+      [[sym("act"), sym("i64")], [sym("peer"), sym("i64")]],
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("let"),
+        [
+          [sym("cur"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("act")], 176n]],
+          [sym("prev"), sym("i64"), 0n],
+          [sym("tag"), sym("i64"), [sym("or"), sym("peer"), 1n]]
+        ],
+        [
+          sym("while"),
+          [sym("!="), sym("cur"), 0n],
+          [
+            sym("let"),
+            [[sym("nxt"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 8n]]],
+            [
+              sym("if"),
+              [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 0n], sym("tag")],
+              [
+                sym("progn"),
+                [
+                  sym("if"),
+                  [sym("=="), sym("prev"), 0n],
+                  [sym("store"), sym("i64"), [sym("i64->ptr"), sym("act")], 176n, sym("nxt")],
+                  [sym("store"), sym("i64"), [sym("i64->ptr"), sym("prev")], 8n, sym("nxt")]
+                ],
+                [sym("call-void"), "rt_w2p_mon_free", sym("cur")],
+                [sym("call-void"), "rt_acr_desc_release", sym("peer")],
+                [sym("ret"), 1n]
+              ]
+            ],
+            [sym("set!"), sym("prev"), sym("cur")],
+            [sym("set!"), sym("cur"), sym("nxt")]
+          ]
+        ],
+        [sym("ret"), 0n]
+      ]
+    ],
+    [
+      sym("routine"),
       "rt_acr_otp_force_exit",
       [[sym("target"), sym("i64")]],
       sym("->"),
@@ -558,6 +683,27 @@ function xaAcrLinksRoutines() {
                 sym("if"),
                 [sym("!="), sym("target"), 0n],
                 [sym("call-void"), "rt_acr_desc_release", sym("target")]
+              ],
+              [
+                sym("if"),
+                [sym("!="), sym("target"), sym("self_act")],
+                [
+                  sym("let"),
+                  [[sym("mlk"), sym("i64"), [sym("+"), sym("self_act"), 64n]], [sym("st"), sym("i64"), 0n]],
+                  [
+                    sym("while"),
+                    [sym("=="), 1n, 1n],
+                    [sym("call-void"), "rt_spin_lock", sym("mlk")],
+                    [
+                      sym("set!"),
+                      sym("st"),
+                      [sym("call"), "rt_acr_otp_link_remove_lid_locked", sym("self_act"), sym("dst_local")]
+                    ],
+                    [sym("call-void"), "rt_spin_unlock", sym("mlk")],
+                    [sym("if"), [sym("!="), sym("st"), 2n], [sym("break")]],
+                    [sym("sys-void"), sym("sched_yield")]
+                  ]
+                ]
               ]
             ]
           ],
@@ -842,7 +988,11 @@ function xaAcrLinksRoutines() {
             [
               sym("let"),
               [
-                [sym("peer"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 0n]],
+                [
+                  sym("peer"),
+                  sym("i64"),
+                  [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 0n], -2n]
+                ],
                 [sym("nxt"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 8n]]
               ],
               [sym("call-void"), "rt_w2p_mon_free", sym("cur")],
@@ -853,22 +1003,22 @@ function xaAcrLinksRoutines() {
                   sym("let"),
                   [
                     [sym("plk"), sym("i64"), [sym("+"), sym("peer"), 64n]],
-                    [sym("removed"), sym("i64"), 0n],
+                    [sym("marked"), sym("i64"), 0n],
                     [sym("palive"), sym("i64"), 0n],
                     [sym("ptrap"), sym("i64"), 0n]
                   ],
                   [sym("call-void"), "rt_spin_lock", sym("plk")],
                   [
                     sym("set!"),
-                    sym("removed"),
-                    [sym("call"), "rt_acr_otp_link_remove_locked", sym("peer"), sym("dying_act")]
+                    sym("marked"),
+                    [sym("call"), "rt_acr_otp_link_mark_locked", sym("peer"), sym("dying_act")]
                   ],
                   [sym("set!"), sym("palive"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("peer")], 88n]],
                   [sym("set!"), sym("ptrap"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("peer")], 184n]],
                   [sym("call-void"), "rt_spin_unlock", sym("plk")],
                   [
                     sym("if"),
-                    [sym("and"), [sym("!="), sym("removed"), 0n], [sym("!="), sym("palive"), 0n]],
+                    [sym("and"), [sym("!="), sym("marked"), 0n], [sym("!="), sym("palive"), 0n]],
                     [
                       sym("if"),
                       [sym("!="), sym("ptrap"), 0n],
@@ -883,6 +1033,25 @@ function xaAcrLinksRoutines() {
                         sym("if"),
                         [sym("!="), sym("is_err"), 0n],
                         [sym("call-void"), "rt_acr_otp_force_exit", sym("peer")]
+                      ]
+                    ]
+                  ],
+                  [
+                    sym("if"),
+                    [sym("!="), sym("marked"), 0n],
+                    [
+                      sym("progn"),
+                      [sym("call-void"), "rt_spin_lock", sym("plk")],
+                      [
+                        sym("let"),
+                        [
+                          [
+                            sym("_r"),
+                            sym("i64"),
+                            [sym("call"), "rt_acr_otp_link_unmark_locked", sym("peer"), sym("dying_act")]
+                          ]
+                        ],
+                        [sym("call-void"), "rt_spin_unlock", sym("plk")]
                       ]
                     ]
                   ]
@@ -2108,6 +2277,9 @@ function xaAcrLinksExpectedSigs() {
   return [
     ["rt_acr_otp_link_has_locked", ["i64", "i64"], ["i64"]],
     ["rt_acr_otp_link_remove_locked", ["i64", "i64"], ["i64"]],
+    ["rt_acr_otp_link_remove_lid_locked", ["i64", "i64"], ["i64"]],
+    ["rt_acr_otp_link_mark_locked", ["i64", "i64"], ["i64"]],
+    ["rt_acr_otp_link_unmark_locked", ["i64", "i64"], ["i64"]],
     ["rt_acr_otp_force_exit", ["i64"], null],
     ["rt_acr_otp_deliver_exit_sym", ["i64", "i64", "i64"], null],
     ["rt_acr_link", ["val"], ["val"]],
