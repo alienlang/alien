@@ -14447,8 +14447,8 @@
     ((not (null (xal-t9c-kind (car forms)))) t)
     (t (xal-t9c-any-p (cdr forms)))))
 
-;; Traits, impls and constrained generics are top level only: inside a `(module ...)` body they are rejected
-;; instead of being silently rewritten into unmodelled expressions by the flattener.
+;; Lean 4 extraction models top-level traits, impls and constrained generics only: fail closed on module-scoped
+;; trait/impl forms so the module flattener never rewrites them into unmodelled expressions.
 (def- xal-t9c-check-modules ((forms any) (inmod bool)) -> xal-ResPair
   (if (not (pairp forms))
     (cons t nil)
@@ -14457,7 +14457,7 @@
       (cond
         ((and inmod (not (null k)))
          (cons nil (cat "Trait error: " (str k)
-                        " declarations are only allowed at top level, not inside a module")))
+                        " declarations inside a module are not yet modelled by Lean 4 extraction")))
         ((and (equal (xal-t9c-head f) "module") (xal-proper-list-p f) (pairp (cdr f)))
          (xal-let-ok ((_r (xal-t9c-check-modules (cddr f) t)))
            (xal-t9c-check-modules (cdr forms) inmod)))

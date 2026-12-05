@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 2668 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 2699 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 package alien
 
@@ -12977,6 +12977,80 @@ func xaModCheckNoSlashSym(sym any, what any) any {
 	}
 }
 
+// Lowercase name of a `(trait (Name a) ...)` declaration inside a module, rejecting a hand-written `/`.
+func xaModTraitDeclName(f any, mname any) any {
+	hdr := func() any { if pairp(alTail(f)) { return nth(1, f) }; return nil }()
+	if (pairp(hdr) && symbolp(alHead(hdr))) {
+		return xaModCheckNoSlashSym(alHead(hdr), alCat("trait in module ", mname))
+	} else {
+		panic(alCat("Trait error: expected (trait (Name a) (method ((x a) ...) -> R) ...) in module ", mname))
+	}
+}
+
+// Lowercase method names a module trait declares, each a member of the module callable as `m/<method>`; a
+// malformed method is left for the trait validator to report.
+func xaModTraitMethodNames(ms any, mname any, acc any) any {
+	if (pairp(ms) == nil) {
+		return reverse(acc)
+	} else {
+		m := alHead(ms)
+		mh := func() any { if pairp(m) { return alHead(m) }; return nil }()
+		return xaModTraitMethodNames(
+			alTail(ms),
+			mname,
+			func() any { if (symbolp(mh) && (!(mh == nil))) { return alCons(xaModCheckNoSlashSym(mh, alCat("trait method in module ", mname)), acc) }; return acc }(),
+		)
+	}
+}
+
+// Registers a module trait and its methods in the module definition table, so they are qualified, exported,
+// kept private and imported exactly as the module's functions and types are.
+func xaModAddTraitDefs(names any, defmap any) any {
+	if (names == nil) {
+		return defmap
+	} else {
+		return xaModAddTraitDefs(alTail(names), xaAvlPut(alHead(names), true, defmap))
+	}
+}
+
+// Maps each trait a module declares to its method names, so `(export Ord)` exports the trait's methods with it.
+func xaModTraitExpMap(body any, mname any, acc any) any {
+	if (body == nil) {
+		return acc
+	} else {
+		f := alHead(body)
+		if (pairp(f) &&
+			symbolp(alHead(f)) &&
+			alEqual(stringDowncase(alStr(alHead(f))), "trait") &&
+			pairp(alTail(f))) {
+			return xaModTraitExpMap(
+				alTail(body),
+				mname,
+				xaAvlPut(
+					xaModTraitDeclName(f, mname),
+					xaModTraitMethodNames(alTail(alTail(f)), mname, nil),
+					acc,
+				),
+			)
+		} else {
+			return xaModTraitExpMap(alTail(body), mname, acc)
+		}
+	}
+}
+
+// Extends an export list with the methods of every exported trait: exporting a trait exports the interface it
+// declares, while an unexported trait and its methods stay private to the module.
+func xaModAddTraitExports(exps any, tmap any, acc any) any {
+	if (exps == nil) {
+		return reverse(acc)
+	} else {
+		e := alHead(exps)
+		hit := xaAvlGet(e, tmap)
+		nacc := func() any { if (hit == nil) { return alCons(e, acc) }; return xaRevPrepend(alTail(hit), alCons(e, acc)) }()
+		return xaModAddTraitExports(alTail(exps), tmap, nacc)
+	}
+}
+
 // Registers generated `<struct>-<field>` and `<struct>-with-<field>` names in a module's definition table, stopping
 // at an improper tail so the field validator (not a car of a non-pair) reports a malformed field list.
 func xaModAddStructDefs(nstr any, fields any, defmap any) any {
@@ -13418,6 +13492,20 @@ func xaModScanBody(body any, mname any, exps any, defmap any, typmap any, adtset
 						modExptyps,
 					)
 				}
+			} else if alEqual(hn, "trait") {
+				return xaModScanBody(
+					alTail(body),
+					mname,
+					exps,
+					xaModAddTraitDefs(
+						alCons(xaModTraitDeclName(f, mname), xaModTraitMethodNames(alTail(alTail(f)), mname, nil)),
+						defmap,
+					),
+					typmap,
+					adtset,
+					fieldDecls,
+					modExptyps,
+				)
 			} else {
 				return xaModScanBody(alTail(body), mname, exps, defmap, typmap, adtset, fieldDecls, modExptyps)
 			}
@@ -13479,7 +13567,7 @@ func xaModCollectLoop(forms any, modmap any, topdefs any, toptypes any, topadt a
 					} else {
 						pretyps := xaModPrescanTypes(alTail(alTail(f)), nil)
 						sc := xaModScanBody(alTail(alTail(f)), mname, nil, nil, pretyps, nil, globalDecls, modExptyps)
-						exps := nth(0, sc)
+						exps := xaModAddTraitExports(nth(0, sc), xaModTraitExpMap(alTail(alTail(f)), mname, nil), nil)
 						defmap := nth(1, sc)
 						typmap := nth(2, sc)
 						adtset := nth(3, sc)
@@ -16228,6 +16316,51 @@ func xaModEnvWithTpset(env any, tpset any) any {
 	}
 }
 
+// Resolves the trait names of one `(a Ord ...)` constrained type parameter of a `def` header in the module's
+// scope, so a generic constrained by a module trait names the one canonical trait `m/Ord`.
+func xaModRwHdrTnames(ts any, env any, acc any) any {
+	if (ts == nil) {
+		return reverse(acc)
+	} else if (!pairp(ts)) {
+		return xaRevPrepend(acc, ts)
+	} else {
+		return xaModRwHdrTnames(
+			alTail(ts),
+			env,
+			alCons(func() any { if symbolp(alHead(ts)) { return xaModRwSym(alHead(ts), nil, nil, env) }; return alHead(ts) }(), acc),
+		)
+	}
+}
+
+// Resolves the trait constraints of one header type parameter, leaving a plain or malformed one untouched.
+func xaModRwHdrTcon(p any, env any) any {
+	if (pairp(p) && alTruthy(xaProperListP(p)) && symbolp(alHead(p)) && pairp(alTail(p))) {
+		return alCons(alHead(p), xaModRwHdrTnames(alTail(p), env, nil))
+	} else {
+		return p
+	}
+}
+
+// Resolves every trait constraint of a `(f (a Ord) !e)` generic header; a plain `f` header has none.
+func xaModRwHdrTcons(ps any, env any, acc any) any {
+	if (ps == nil) {
+		return reverse(acc)
+	} else if (!pairp(ps)) {
+		return xaRevPrepend(acc, ps)
+	} else {
+		return xaModRwHdrTcons(alTail(ps), env, alCons(xaModRwHdrTcon(alHead(ps), env), acc))
+	}
+}
+
+// Resolves the trait constraints of a definition header before it is qualified.
+func xaModRwDefHdrCons(hdr any, env any) any {
+	if (pairp(hdr) && alTruthy(xaProperListP(hdr)) && symbolp(alHead(hdr))) {
+		return alCons(alHead(hdr), xaModRwHdrTcons(alTail(hdr), env, nil))
+	} else {
+		return hdr
+	}
+}
+
 // Rewrites a `def`/`defun` form: qualifies its name, marks non-exported module defs `defun-local`, and
 // qualifies signature/body.
 func xaModRwDefForm(f any, env any) any {
@@ -16237,7 +16370,7 @@ func xaModRwDefForm(f any, env any) any {
 	isgen := pairp(hdr)
 	hinfo := func() any { if alTruthy(isgen) { return xaParseFnHdr(hdr, "Function error") }; return nil }()
 	lowfn := func() any { if alTruthy(isgen) { return nth(0, hinfo) }; return stringDowncase(alStr(hdr)) }()
-	nhdr := xaModRwTopHdr(hdr, curmod)
+	nhdr := xaModRwTopHdr(xaModRwDefHdrCons(hdr, env), curmod)
 	env1 := func() any { if alTruthy(isgen) { return xaModEnvWithTpset(env, xaStrListToAvl(nth(2, hinfo), nil)) }; return env }()
 	expmap := func() any { if (curmod == nil) { return nil }; return nth(0, alTail(xaAvlGet(curmod, nth(6, env)))) }()
 	isloc := (alEqual(hn, "def-") ||
@@ -16377,6 +16510,240 @@ func xaModRwDefmacroForm(f any, env any) any {
 	}
 }
 
+// Qualifies the name a `trait` declaration binds inside a module (`Ord` -> `m/Ord`). A declared name is a
+// binder, never a reference, so a `/` written by hand is rejected with the trait pass's own diagnostic: a
+// qualified binder would otherwise claim a name another module owns.
+func xaModRwTraitName(s any, curmod any) any {
+	nm := stringDowncase(alStr(s))
+	if (stringFind(nm, "/", 0) >= 0) {
+		panic(alCat("Trait error: invalid trait name ", nm))
+	} else if (curmod == nil) {
+		return alSym(nm)
+	} else {
+		return alSym(alCat(curmod, alCat("/", nm)))
+	}
+}
+
+// Qualifies a method name a `trait` or `impl` block declares inside a module (`cmp` -> `m/cmp`). An impl of
+// another module's trait defines its methods under the module writing it, which is what keeps each impl body
+// with the privacy of its own module; a `/` written by hand is rejected as in a trait declaration.
+func xaModRwMethodName(s any, curmod any, tdisp any) any {
+	nm := stringDowncase(alStr(s))
+	if (stringFind(nm, "/", 0) >= 0) {
+		panic(alCat("Trait error: invalid method name ", alCat(nm, alCat(" in trait ", tdisp))))
+	} else if (curmod == nil) {
+		return alSym(nm)
+	} else {
+		return alSym(alCat(curmod, alCat("/", nm)))
+	}
+}
+
+// Collects the type-parameter names of a `(Name a)` trait header into a lexical set, so the trait's own type
+// parameter stays unqualified in every method signature.
+func xaModTpSet(ps any, acc any) any {
+	if (pairp(ps) == nil) {
+		return acc
+	} else {
+		return xaModTpSet(
+			alTail(ps),
+			func() any { if symbolp(alHead(ps)) { return xaAvlPut(stringDowncase(alStr(alHead(ps))), true, acc) }; return acc }(),
+		)
+	}
+}
+
+// Qualifies the `requires` / `ensures` / `decreases` clauses that may follow a trait method's signature (no body
+// follows them, so unlike a function's contracts every remaining clause is one).
+func xaModRwTraitCtrs(cs any, lex any, env any, acc any) any {
+	if (pairp(cs) == nil) {
+		return reverse(acc)
+	} else {
+		c := alHead(cs)
+		if (pairp(c) && symbolp(alHead(c)) && alTruthy(xaProperListP(c))) {
+			elex := func() any { if alEqual(stringDowncase(alStr(alHead(c))), "ensures") { return xaAvlPut("result", true, lex) }; return lex }()
+			return xaModRwTraitCtrs(
+				alTail(cs),
+				lex,
+				env,
+				alCons(alCons(alHead(c), xaModRwExprs(alTail(c), elex, env)), acc),
+			)
+		} else {
+			return xaModRwTraitCtrs(alTail(cs), lex, env, alCons(c, acc))
+		}
+	}
+}
+
+// Qualifies the `-> R [!eff] [contracts ...]` tail of one trait method signature, leaving a malformed tail for
+// the trait validator to report.
+func xaModRwTraitMsig(rest any, lex any, env any) any {
+	if ((pairp(rest) &&
+		symbolp(alHead(rest)) &&
+		alEqual(alStr(alHead(rest)), "->") &&
+		pairp(alTail(rest))) == nil) {
+		return rest
+	} else {
+		nret := xaModRwType(nth(1, rest), xaNthSafe(11, env), env)
+		tail := alTail(alTail(rest))
+		has := alAnd(pairp(tail), func() any { return xaTrCapSpecP(alHead(tail)) })
+		ctrs := xaModRwTraitCtrs(
+			func() any { if alTruthy(has) { return alTail(tail) }; return tail }(),
+			lex,
+			env,
+			nil,
+		)
+		wcap := func() any { if alTruthy(has) { return alCons(alHead(tail), ctrs) }; return ctrs }()
+		return alCons(alHead(rest), alCons(nret, wcap))
+	}
+}
+
+// Qualifies one `(m ((x a) ...) -> R ...)` trait method declaration: its name becomes a member of the enclosing
+// module and every type and contract expression is resolved in the module's scope.
+func xaModRwTraitMethod(m any, curmod any, tpset any, env any, tdisp any) any {
+	if (alAnd(
+		pairp(m),
+		func() any {
+			return alAnd(
+				symbolp(alHead(m)),
+				func() any {
+					return alAnd(
+						(!(alHead(m) == nil)),
+						func() any {
+							return alAnd(xaProperListP(m), func() any { return pairp(alTail(m)) })
+						},
+					)
+				},
+			)
+		},
+	) == nil) {
+		return m
+	} else {
+		nm := xaModRwMethodName(alHead(m), curmod, tdisp)
+		env1 := xaModEnvWithTpset(env, tpset)
+		pr := xaModRwParams(nth(1, m), nil, env1)
+		nsig := xaModRwTraitMsig(alTail(alTail(m)), nth(1, pr), env1)
+		return alCons(nm, alCons(nth(0, pr), nsig))
+	}
+}
+
+// Qualifies every method declaration of one trait.
+func xaModRwTraitMethods(ms any, curmod any, tpset any, env any, tdisp any, acc any) any {
+	if (pairp(ms) == nil) {
+		return reverse(acc)
+	} else {
+		return xaModRwTraitMethods(
+			alTail(ms),
+			curmod,
+			tpset,
+			env,
+			tdisp,
+			alCons(xaModRwTraitMethod(alHead(ms), curmod, tpset, env, tdisp), acc),
+		)
+	}
+}
+
+// Qualifies a `(trait (Name a) ...)` declaration written inside `(module m ...)`: the trait becomes `m/Name` and
+// each method `m/<method>`, the names an importer of `m` reaches them by, so a trait is exported, kept private
+// and aliased exactly as a struct or a function of the same module is.
+func xaModRwTraitForm(f any, env any) any {
+	curmod := nth(0, env)
+	hdr := func() any { if pairp(alTail(f)) { return nth(1, f) }; return nil }()
+	_sh := func() any {
+		if (alTruthy(xaProperListP(f)) &&
+			pairp(hdr) &&
+			alTruthy(xaProperListP(hdr)) &&
+			symbolp(alHead(hdr))) {
+			return true
+		} else {
+			panic("Trait error: expected (trait (Name a) (method ((x a) ...) -> R) ...)")
+		}
+	}()
+	tdisp := stringDowncase(alStr(alHead(hdr)))
+	nname := xaModRwTraitName(alHead(hdr), curmod)
+	tpset := xaModTpSet(alTail(hdr), nil)
+	nms := xaModRwTraitMethods(alTail(alTail(f)), curmod, tpset, env, tdisp, nil)
+	return alCons(alHead(f), alCons(alCons(nname, alTail(hdr)), nms))
+}
+
+// Qualifies one `(def method ((x T) ...) -> R body)` of an impl block: the method name is qualified by the
+// module writing the impl, and its signature, contracts and body are resolved in that module's scope.
+func xaModRwImplMethod(d any, curmod any, env any, tdisp any) any {
+	if (alAnd(
+		pairp(d),
+		func() any {
+			return alAnd(
+				symbolp(alHead(d)),
+				func() any {
+					return alAnd(
+						xaProperListP(d),
+						func() any {
+							return alAnd(
+								xaStrIn(stringDowncase(alStr(alHead(d))), "def", "defun"),
+								func() any {
+									return (pairp(alTail(d)) && symbolp(nth(1, d)) && (!(nth(1, d) == nil)) && pairp(alTail(alTail(d))))
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	) == nil) {
+		return d
+	} else {
+		nm := xaModRwMethodName(nth(1, d), curmod, tdisp)
+		pr := xaModRwParams(nth(2, d), nil, env)
+		lex := nth(1, pr)
+		sig := xaSplitDefunSig(alTail(alTail(alTail(d))))
+		hasret := nth(0, sig)
+		nret := func() any { if alTruthy(hasret) { return xaModRwRetSig(nth(1, sig), lex, env) }; return nil }()
+		hascap := nth(2, sig)
+		nbody := xaModRwContractsBody(nth(4, sig), lex, env, nil)
+		withcap := func() any { if alTruthy(hascap) { return alCons(nth(3, sig), nbody) }; return nbody }()
+		nrest := func() any { if alTruthy(hasret) { return alCons(alSym("->"), alCons(nret, withcap)) }; return withcap }()
+		return alCons(alHead(d), alCons(nm, alCons(nth(0, pr), nrest)))
+	}
+}
+
+// Qualifies every method of one impl block.
+func xaModRwImplMethods(ds any, curmod any, env any, tdisp any, acc any) any {
+	if (pairp(ds) == nil) {
+		return reverse(acc)
+	} else {
+		return xaModRwImplMethods(
+			alTail(ds),
+			curmod,
+			env,
+			tdisp,
+			alCons(xaModRwImplMethod(alHead(ds), curmod, env, tdisp), acc),
+		)
+	}
+}
+
+// Qualifies an `(impl (Trait Type) ...)` declaration: the trait name resolves through the module's own
+// declarations and imports to the one canonical identity `m/Trait` (rejecting a trait module `m` keeps private),
+// and the target type through the same type scope every signature uses, so one `(trait, type)` pair names one
+// impl across the whole program wherever either side was declared.
+func xaModRwImplForm(f any, env any) any {
+	curmod := nth(0, env)
+	hdr := func() any { if pairp(alTail(f)) { return nth(1, f) }; return nil }()
+	_sh := func() any {
+		if (alTruthy(xaProperListP(f)) &&
+			pairp(hdr) &&
+			alTruthy(xaProperListP(hdr)) &&
+			symbolp(alHead(hdr)) &&
+			pairp(alTail(hdr)) &&
+			(alTail(alTail(hdr)) == nil)) {
+			return true
+		} else {
+			panic("Impl error: expected (impl (Trait Type) (def method ((x T) ...) -> R body) ...)")
+		}
+	}()
+	tdisp := stringDowncase(alStr(alHead(hdr)))
+	ntr := xaModRwSym(alHead(hdr), nil, nil, env)
+	nty := xaModRwType(nth(1, hdr), nil, env)
+	nds := xaModRwImplMethods(alTail(alTail(f)), curmod, env, tdisp, nil)
+	return alCons(alHead(f), alCons([]any{ntr, nty}, nds))
+}
+
 // Explicit-stack Pass 2 of module expansion: flattens `module` bodies, processes `import`s, emits helper
 // copies, and qualifies forms.
 func xaModRwTopList(globalDecls any, partial any, forms any, env any, stk any, acc any) any {
@@ -16458,12 +16825,24 @@ func xaModRwTopList(globalDecls any, partial any, forms any, env any, stk any, a
 					stk,
 					func() any { if (cp == nil) { return alCons(xaModRwDefForm(f, env), acc) }; return alCons(cp, alCons(xaModRwDefForm(f, env), acc)) }(),
 				)
-			} else if (alEqual(hn, "trait") || alEqual(hn, "impl")) {
-				if (curmod == nil) {
-					return xaModRwTopList(globalDecls, partial, alTail(forms), env, stk, alCons(f, acc))
-				} else {
-					panic("Trait error: trait and impl declarations must appear outside (module ...)")
-				}
+			} else if alEqual(hn, "trait") {
+				return xaModRwTopList(
+					globalDecls,
+					partial,
+					alTail(forms),
+					env,
+					stk,
+					alCons(xaModRwTraitForm(f, env), acc),
+				)
+			} else if alEqual(hn, "impl") {
+				return xaModRwTopList(
+					globalDecls,
+					partial,
+					alTail(forms),
+					env,
+					stk,
+					alCons(xaModRwImplForm(f, env), acc),
+				)
 			} else if alEqual(hn, "defmacro") {
 				return xaModRwTopList(
 					globalDecls,
@@ -17866,6 +18245,44 @@ func xaModXamMangledP(nm any) any {
 	)
 }
 
+// Owning module of a definition the enforcement pass walks: the module prefix of a `mod/name` definition, or,
+// for an impl helper the trait lowering generated under the shared global naming contract, the module whose
+// `(impl ...)` wrote it, recorded by Pass B under `__xat_own:<helper>`.
+func xaModOwnOfDef(lowfn any, hassl any, privmap any) any {
+	if alTruthy(hassl) {
+		return xaModPrivOfFn(lowfn)
+	} else {
+		hit := func() any { if alTruthy(xaTrImplHelperP(lowfn)) { return xaAvlGet(alCat("__xat_own:", lowfn), privmap) }; return nil }()
+		if (hit == nil) {
+			return nil
+		} else {
+			return alTail(hit)
+		}
+	}
+}
+
+// Tests whether a name is one of the `__xat_impl_` helpers the trait lowering owns.
+func xaTrImplHelperP(nm any) any {
+	return (stringp(nm) && (alLen(nm) >= 11) && alEqual(alSub(nm, 0, 11), "__xat_impl_"))
+}
+
+// Module that wrote one surface `(trait ...)` or `(impl ...)` block, read from the names module flattening
+// qualified: a trait declares itself under its module, and an impl defines its methods under the module that
+// wrote it, whichever module declared the trait. A top-level declaration is owned by no module.
+func xaModDeclOwn(f any) any {
+	hn := stringDowncase(alStr(alHead(f)))
+	if alEqual(hn, "trait") {
+		hdr := func() any { if pairp(alTail(f)) { return nth(1, f) }; return nil }()
+		if (pairp(hdr) && symbolp(alHead(hdr))) {
+			return xaTrNameMod(stringDowncase(alStr(alHead(hdr))))
+		} else {
+			return nil
+		}
+	} else {
+		return xaTrImplOwner(f)
+	}
+}
+
 // Post-expansion module security pass stripping `__xa_mod_*` wrappers, enforcing privacy, and verifying
 // authorized `/` defs (`chk-types-p` enables type-annotation privacy checks before type-alias expansion).
 func xaModEnforceLoop(forms any, privmap any, hasauth any, authcounts any, chkTypesP any, acc any) any {
@@ -17896,7 +18313,7 @@ func xaModEnforceLoop(forms any, privmap any, hasauth any, authcounts any, chkTy
 					hassl := ((!alTruthy(isXamp)) && (stringFind(lowfn, "/", 0) >= 0))
 					cr := func() any { if (alTruthy(hassl) && alTruthy(hasauth)) { return xaModAcConsume(alCat("fn:", lowfn), authcounts) }; return alCons(true, authcounts) }()
 					_auth := func() any { if (alHead(cr) == nil) { return func() any { panic(alCat("Module error: identifier cannot contain '/': ", alStr(fn0))) }() }; return true }()
-					ownmod := func() any { if alTruthy(hassl) { return xaModPrivOfFn(lowfn) }; return nil }()
+					ownmod := xaModOwnOfDef(lowfn, hassl, privmap)
 					_ok := xaModChkDefunPrivInEx(f, privmap, ownmod, chkTypesP)
 					nf := func() any { if ((alEqual(hn, "defun") || alEqual(hn, "def")) && (!(xaSbHasP(lowfn, privmap) == nil))) { return alCons(alSym("defun-local"), alTail(f)) }; return f }()
 					return xaModEnforceLoop(alTail(forms), privmap, hasauth, alTail(cr), chkTypesP, alCons(nf, acc))
@@ -17948,6 +18365,9 @@ func xaModEnforceLoop(forms any, privmap any, hasauth any, authcounts any, chkTy
 				}
 			} else if alEqual(hn, "export") {
 				_ok := xaModChkExportPriv(alTail(f), privmap)
+				return xaModEnforceLoop(alTail(forms), privmap, hasauth, authcounts, chkTypesP, alCons(f, acc))
+			} else if (alEqual(hn, "trait") || alEqual(hn, "impl")) {
+				_ok := xaModChkPrivLoopEx([]any{f}, privmap, xaModDeclOwn(f), chkTypesP)
 				return xaModEnforceLoop(alTail(forms), privmap, hasauth, authcounts, chkTypesP, alCons(f, acc))
 			} else if (alEqual(hn, "__xa_struct_meta") || alEqual(hn, "__xa_data_meta")) {
 				if (alTruthy(hasauth) && pairp(alTail(f)) && stringp(nth(1, f))) {
@@ -19396,9 +19816,53 @@ func xaTrZenc(s any) any {
 	return xaTrZencLoop(low, 0, alLen(low), "")
 }
 
-// Builds the impl helper name `__xat_impl_<trait>_<type>_<method>` of the shared naming contract.
+// Base name of a possibly module-qualified lowercase name: everything after the last `/`, the name itself when
+// it carries no module prefix.
+func xaTrBaseName(nm any) any {
+	sl := xaModLastSlash(nm, 0, -1)
+	if (sl < 0) {
+		return nm
+	} else {
+		return alSub(nm, (sl + 1), alLen(nm))
+	}
+}
+
+// Module a qualified lowercase name belongs to, or nil for an unqualified one.
+func xaTrNameMod(nm any) any {
+	sl := xaModLastSlash(nm, 0, -1)
+	if (sl <= 0) {
+		return nil
+	} else {
+		return alSub(nm, 0, sl)
+	}
+}
+
+// Tests whether a declared trait or trait-method name is a plain name, or the `mod/name` form module flattening
+// gives a declaration written inside `(module ...)`: one `/`, a valid module name before it and a non-empty base
+// name after it. User source can spell neither (`xa-mod-rw-mem-name` rejects a `/` in a declared name), so this
+// keeps a forged qualified name out of the trait table.
+func xaTrQualNameOkP(nm any) any {
+	sl := xaModLastSlash(nm, 0, -1)
+	if alEqual(alLen(nm), 0) {
+		return nil
+	} else if (sl < 0) {
+		return true
+	} else if (alEqual(sl, 0) || alEqual(sl, (alLen(nm) - 1))) {
+		return nil
+	} else if (stringFind(alSub(nm, 0, sl), "/", 0) >= 0) {
+		return nil
+	} else {
+		return xaModValidNameP(alSub(nm, 0, sl))
+	}
+}
+
+// Builds the impl helper name `__xat_impl_<trait>_<type>_<method>` of the shared naming contract. The method
+// component is the trait's own base name: a trait declared inside `(module m ...)` names its methods `m/cmp`
+// and an impl written inside another module defines them under its own prefix, while both describe the one
+// method `cmp` of the one trait `m/Ord`, whose qualified name already keeps the helper apart from every other
+// trait's.
 func xaTrImplName(tr any, ty any, m any) any {
-	return alCat("__xat_impl_", alCat(xaTrZenc(tr), alCat("_", alCat(xaTrZenc(ty), alCat("_", xaTrZenc(m))))))
+	return alCat("__xat_impl_", alCat(xaTrZenc(tr), alCat("_", alCat(xaTrZenc(ty), alCat("_", xaTrZenc(xaTrBaseName(m)))))))
 }
 
 // Appends one `_<type>` component per concrete type argument of a monomorphized instance.
@@ -19889,13 +20353,11 @@ func xaTrParseMethod(m any, tdisp any, tp any) any {
 	mdisp := alStr(alHead(m))
 	mlow := stringDowncase(mdisp)
 	_nm := func() any {
-		if (alEqual(alLen(mdisp), 0) ||
-			(stringFind(mdisp, "/", 0) >= 0) ||
-			alTruthy(xaSymBangP(alHead(m)))) {
+		if (alEqual(alLen(mdisp), 0) || (xaTrQualNameOkP(mlow) == nil) || alTruthy(xaSymBangP(alHead(m)))) {
 			panic(alCat("Trait error: invalid method name ", alCat(mdisp, alCat(" in trait ", tdisp))))
 		} else if alTruthy(xaTrReservedNameP(mlow)) {
 			panic(alCat("Trait error: forbidden internal compiler name ", alCat(mlow, ": the __xat_ prefix is reserved for trait lowering")))
-		} else if alTruthy(xaTrBuiltinNameP(mlow)) {
+		} else if alTruthy(xaTrBuiltinNameP(xaTrBaseName(mlow))) {
 			panic(alCat("Trait error: method ", alCat(mdisp, alCat(" of trait ", alCat(tdisp, " may not take the name of a builtin, special form or keyword")))))
 		} else {
 			return true
@@ -19951,6 +20413,19 @@ func xaTrAddMethods(recs any, tlow any, ctx any) any {
 	}
 }
 
+// Fails closed when a trait method is not owned by the trait's own module: module flattening qualifies every
+// method of a trait declared inside `(module m ...)` with that module, so a record naming another module (or a
+// qualified method on an unqualified trait) could only come from a forged lowered form.
+func xaTrChkMethodMods(recs any, tmod any, tdisp any) any {
+	if (recs == nil) {
+		return true
+	} else if alEqual(xaTrNameMod(nth(0, alHead(recs))), tmod) {
+		return xaTrChkMethodMods(alTail(recs), tmod, tdisp)
+	} else {
+		panic(alCat("Trait error: method ", alCat(nth(1, alHead(recs)), alCat(" of trait ", alCat(tdisp, " is not owned by the module declaring the trait")))))
+	}
+}
+
 // Validates one `(trait (Name a) (method ...) ...)` declaration into the shared trait table.
 func xaTrAddTrait(f any, ctx any) any {
 	hdr := func() any { if pairp(alTail(f)) { return nth(1, f) }; return nil }()
@@ -19972,11 +20447,12 @@ func xaTrAddTrait(f any, ctx any) any {
 	tpraw := alStr(alHead(tps))
 	tp := stringDowncase(tpraw)
 	_tpok := func() any { if (alTruthy(xaBuiltinTypeNameP(tp)) || (stringFind(tpraw, "/", 0) >= 0)) { return func() any { panic(alCat("Trait error: invalid type parameter ", alCat(tpraw, alCat(" in trait ", disp)))) }() }; return true }()
-	_nmok := func() any { if (alTruthy(xaBuiltinTypeNameP(low)) || (stringFind(disp, "/", 0) >= 0)) { return func() any { panic(alCat("Trait error: invalid trait name ", disp)) }() }; return true }()
+	_nmok := func() any { if (alTruthy(xaBuiltinTypeNameP(xaTrBaseName(low))) || (xaTrQualNameOkP(low) == nil)) { return func() any { panic(alCat("Trait error: invalid trait name ", disp)) }() }; return true }()
 	_dup := func() any { if alTruthy(xaSbHasP(alCat("t:", low), ctx)) { return func() any { panic(alCat("Trait error: duplicate trait ", disp)) }() }; return true }()
 	ms := alTail(alTail(f))
 	_m0 := func() any { if pairp(ms) { return true }; return func() any { panic(alCat("Trait error: trait ", alCat(disp, " declares no methods"))) }() }()
 	recs := xaTrExpRecs(xaTrParseMethods(ms, disp, tp, ctx, nil, nil), tp, ctx, nil)
+	_mm := xaTrChkMethodMods(recs, xaTrNameMod(low), disp)
 	ctx1 := xaAvlPut(alCat("t:", low), []any{disp, tp, recs}, ctx)
 	return xaTrAddMethods(recs, low, ctx1)
 }
@@ -20123,6 +20599,8 @@ func xaTrFindMethod(recs any, mlow any) any {
 		return nil
 	} else if alEqual(nth(0, alHead(recs)), mlow) {
 		return alHead(recs)
+	} else if alEqual(xaTrBaseName(nth(0, alHead(recs))), xaTrBaseName(mlow)) {
+		return alHead(recs)
 	} else {
 		return xaTrFindMethod(alTail(recs), mlow)
 	}
@@ -20160,9 +20638,10 @@ func xaTrLowerMethod(d any, trec any, tlow any, tdisp any, tylow any, tydisp any
 		}
 	}()
 	mdisp := alStr(nth(1, d))
-	mlow := stringDowncase(mdisp)
+	mlow0 := stringDowncase(mdisp)
 	tp := nth(1, trec)
-	mrec := xaTrFindMethod(nth(2, trec), mlow)
+	mrec := xaTrFindMethod(nth(2, trec), mlow0)
+	mlow := func() any { if (mrec == nil) { return mlow0 }; return nth(0, mrec) }()
 	_known := func() any { if (mrec == nil) { return func() any { panic(alCat("Impl error: trait ", alCat(tdisp, alCat(" has no method ", mdisp)))) }() }; return true }()
 	_dup := func() any { if alTruthy(xaSbHasP(mlow, seen)) { return func() any { panic(alCat("Impl error: duplicate method ", alCat(mdisp, alCat(" in impl of trait ", alCat(tdisp, alCat(" for ", tydisp)))))) }() }; return true }()
 	ips := nth(2, d)
@@ -20573,6 +21052,39 @@ func xaTrIfmNeedsP(ifm any) any {
 	}
 }
 
+// Module a surface `(impl ...)` block was written in: the prefix module flattening gave its method definitions,
+// or nil for an impl written at the top level. The lowered helpers of a module's impl keep that module's
+// privacy, so its methods may call the module's own private helpers exactly as its functions do.
+func xaTrImplOwner(f any) any {
+	if ((pairp(f) && pairp(alTail(f)) && pairp(alTail(alTail(f)))) == nil) {
+		return nil
+	} else {
+		d := nth(2, f)
+		nm := func() any { if (pairp(d) && pairp(alTail(d)) && symbolp(nth(1, d))) { return stringDowncase(alStr(nth(1, d))) }; return nil }()
+		if (nm == nil) {
+			return nil
+		} else {
+			return xaTrNameMod(nm)
+		}
+	}
+}
+
+// Records the module that wrote one impl against each helper its methods lowered to, under the `io:` keys
+// `xa-tr-own-privs` reads back. The helpers carry the shared global naming contract, so their own names cannot
+// say which module's private helpers their bodies may call.
+func xaTrNoteOwners(ds any, owner any, ctx any) any {
+	if (ds == nil) {
+		return ctx
+	} else {
+		nm := xaTrDefName(alHead(ds))
+		return xaTrNoteOwners(
+			alTail(ds),
+			owner,
+			func() any { if (nm == nil) { return ctx }; return xaAvlPut(alCat("io:", nm), owner, ctx) }(),
+		)
+	}
+}
+
 // Rewrites the program, dropping trait declarations and replacing each impl with its lowered methods.
 func xaTrLowerLoop(forms any, ctx any, acc any) any {
 	if (forms == nil) {
@@ -20585,7 +21097,9 @@ func xaTrLowerLoop(forms any, ctx any, acc any) any {
 				return xaTrLowerLoop(alTail(forms), ctx, acc)
 			} else if alEqual(hn, "impl") {
 				r := xaTrLowerImpl(f, ctx)
-				return xaTrLowerLoop(alTail(forms), alTail(r), xaAppendFast(reverse(alHead(r)), acc))
+				own := xaTrImplOwner(f)
+				ctx1 := func() any { if (own == nil) { return alTail(r) }; return xaTrNoteOwners(alHead(r), own, alTail(r)) }()
+				return xaTrLowerLoop(alTail(forms), ctx1, xaAppendFast(reverse(alHead(r)), acc))
 			} else {
 				return xaTrLowerLoop(alTail(forms), ctx, alCons(f, acc))
 			}
@@ -20674,7 +21188,7 @@ func xaTrImplMetaMethods(ds any, tlow any, tylow any, acc any) any {
 				pairp(alTail(d)) &&
 				symbolp(nth(1, d)) &&
 				alTruthy(xaStrIn(stringDowncase(alStr(alHead(d))), "def", "defun"))) {
-				return stringDowncase(alStr(nth(1, d)))
+				return xaTrBaseName(stringDowncase(alStr(nth(1, d))))
 			} else {
 				return nil
 			}
@@ -22534,9 +23048,9 @@ func xaTrChkCollisions(ks any, ctx any) any {
 	} else if ((alLen(alHead(ks)) > 2) && alEqual(alSub(alHead(ks), 0, 2), "m:")) {
 		nm := alSub(alHead(ks), 2, alLen(alHead(ks)))
 		tlow := alTail(xaAvlGet(alHead(ks), ctx))
-		if ((stringFind(nm, "/", 0) >= 0) ||
+		if ((xaTrQualNameOkP(nm) == nil) ||
 			alTruthy(xaTrReservedNameP(nm)) ||
-			alTruthy(xaTrBuiltinNameP(nm))) {
+			alTruthy(xaTrBuiltinNameP(xaTrBaseName(nm)))) {
 			panic(alCat("Trait error: invalid method name ", alCat(nm, alCat(" in trait ", tlow))))
 		} else if (alTruthy(xaSbHasP(alCat("f:", nm), ctx)) ||
 			alTruthy(xaSbHasP(alCat("g:", nm), ctx)) ||
@@ -22867,8 +23381,23 @@ func xaTrAuthPriv(names any, pm any) any {
 	}
 }
 
-// Rewrites the first module privacy record with the generated names authorized.
-func xaTrAuthModLoop(forms any, names any, done any, acc any) any {
+// Carries the owning module of every impl helper Pass A lowered into the module privacy map, under the
+// `__xat_own:<helper>` keys the enforcement pass reads. A key of that shape names no symbol a program can
+// reference, so it extends the map without changing what it says about any name.
+func xaTrOwnPrivs(owners any, pm any) any {
+	if (owners == nil) {
+		return pm
+	} else {
+		return xaTrOwnPrivs(
+			alTail(owners),
+			xaAvlPut(alCat("__xat_own:", alHead(alHead(owners))), alTail(alHead(owners)), pm),
+		)
+	}
+}
+
+// Rewrites the first module privacy record with the generated names authorized and every module impl helper's
+// owning module recorded.
+func xaTrAuthModLoop(forms any, names any, owners any, done any, acc any) any {
 	if (forms == nil) {
 		return reverse(acc)
 	} else {
@@ -22880,28 +23409,46 @@ func xaTrAuthModLoop(forms any, names any, done any, acc any) any {
 			return xaTrAuthModLoop(
 				alTail(forms),
 				names,
+				owners,
 				true,
 				alCons([]any{
 					alSym("__xa_mod_priv_meta"),
-					xaTrAuthPriv(names, nth(1, f)),
+					xaTrAuthPriv(names, xaTrOwnPrivs(owners, nth(1, f))),
 					xaTrAuthCounts(names, xaNthSafe(2, f)),
 				}, acc),
 			)
 		} else {
-			return xaTrAuthModLoop(alTail(forms), names, done, alCons(f, acc))
+			return xaTrAuthModLoop(alTail(forms), names, owners, done, alCons(f, acc))
 		}
 	}
 }
 
 // Module flattening authorizes every `mod/name` definition it emits, and the enforcement pass rejects any other
 // one as forged. A constrained generic declared inside a `(module ...)` is specialized under its qualified
-// name, so the generated names are authorized here, keeping each owned by its module for privacy.
-func xaTrAuthMod(forms any) any {
+// name, so the generated names are authorized here, keeping each owned by its module for privacy; the impl
+// helpers of a module's `(impl ...)` keep that module's privacy through their recorded owner.
+func xaTrAuthMod(forms any, ctx any) any {
 	names := xaTrGenQualNames(forms, nil)
-	if (names == nil) {
+	owners := xaTrOwnKs(xaAvlKeysStk([]any{ctx}, nil), ctx, nil)
+	if ((names == nil) && (owners == nil)) {
 		return forms
 	} else {
-		return xaTrAuthModLoop(forms, names, nil, nil)
+		return xaTrAuthModLoop(forms, names, owners, nil, nil)
+	}
+}
+
+// The impl helpers a module's impl lowered to, each paired with the module that wrote it, read back from the
+// `io:` keys of the trait table.
+func xaTrOwnKs(ks any, ctx any, acc any) any {
+	if (ks == nil) {
+		return reverse(acc)
+	} else {
+		k := alHead(ks)
+		return xaTrOwnKs(
+			alTail(ks),
+			ctx,
+			func() any { if ((alLen(k) > 3) && alEqual(alSub(k, 0, 3), "io:")) { return alCons(alCons(alSub(k, 3, alLen(k)), alTail(xaAvlGet(k, ctx))), acc) }; return acc }(),
+		)
 	}
 }
 
@@ -22912,7 +23459,7 @@ func xaTrPassB(forms any, ctx0 any) any {
 	_col := xaTrChkCollisions(xaAvlKeysStk([]any{ctx}, nil), ctx)
 	r := xaTrRwTop(forms, ctx, []any{nil, nil, 0}, nil)
 	d := xaTrDrain(nth(1, r), ctx, nil)
-	return xaTrAuthMod(xaAppendFast(nth(0, r), alHead(d)))
+	return xaTrAuthMod(xaAppendFast(nth(0, r), alHead(d)), ctx)
 }
 
 // Seeds the macro table with a sibling module's `__xa_struct_meta` declaration for separate `.xao` compilation.

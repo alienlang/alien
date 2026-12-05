@@ -23049,8 +23049,8 @@ xal_t9c_any_p(Forms) ->
         end
     end.
 
-%% Traits, impls and constrained generics are top level only: inside a `(module ...)` body they are rejected
-%% instead of being silently rewritten into unmodelled expressions by the flattener.
+%% Lean 4 extraction models top-level traits, impls and constrained generics only: fail closed on module-scoped
+%% trait/impl forms so the module flattener never rewrites them into unmodelled expressions.
 % local
 % -spec xal_t9c_check_modules(any(), boolean()) -> xal_respair().
 xal_t9c_check_modules(Forms, Inmod) ->
@@ -23060,7 +23060,7 @@ xal_t9c_check_modules(Forms, Inmod) ->
             F = al_car(Forms),
             K = xal_t9c_kind(F),
             case (al_truthy(Inmod) andalso (not (K =:= nil orelse K =:= []))) of
-                true -> al_cons(nil, ("Trait error: " ++ al_str(K) ++ " declarations are only allowed at top level, not inside a module"));
+                true -> al_cons(nil, ("Trait error: " ++ al_str(K) ++ " declarations inside a module are not yet modelled by Lean 4 extraction"));
                 false -> case ((xal_t9c_head(F) =:= "module") andalso
                     al_truthy(xal_proper_list_p(F)) andalso
                     al_pairp(al_cdr(F))) of
