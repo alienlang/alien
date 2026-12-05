@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 183 fns, 25 structs | 110 effectful]
+% [Alien pure view (erlang) | 189 fns, 28 structs | 113 effectful]
 % effects: spawn=12
 -module(acr_grpc).
--export([grpc_ok/0, grpc_cancelled/0, grpc_unknown/0, grpc_invalid_argument/0, grpc_deadline_exceeded/0, grpc_not_found/0, grpc_already_exists/0, grpc_permission_denied/0, grpc_resource_exhausted/0, grpc_failed_precondition/0, grpc_aborted/0, grpc_out_of_range/0, grpc_unimplemented/0, grpc_internal/0, grpc_unavailable/0, grpc_data_loss/0, grpc_unauthenticated/0, grpc_status_name/1, grpc_code/1, grpc_pct_encode/1, grpc_pct_decode/1, grpc_base64_encode/1, grpc_base64_decode/1, grpc_binary_metadata_values/2, grpc_parse_timeout/1, grpc_format_timeout/1, grpc_http_status_to_code/1, grpc_reply_full/4, grpc_ok/1, grpc_error/2, grpc_status_ok/0, grpc_status_error/2, grpc_new_routes/0, grpc_route_unary/4, grpc_route_stream/4, grpc_default_server_opts/0, grpc_max_message/0, grpc_h2_tls_transport/1, grpc_h2_start_tls/4, grpc_h2_connect_tls/4, grpc_h2_tls_rekey/2, grpc_dispatch_unary/5, grpc_dispatch_stream/5, grpc_emit/2, grpc_server_start_dispatch_opts/4, grpc_server_start_opts/3, grpc_server_start/2, grpc_server_start_dispatch_tls_opts/7, grpc_server_start_tls_opts/6, grpc_server_start_tls/5, grpc_server_port/1, grpc_server_stop/1, grpc_connect/2, grpc_connect_tls/4, grpc_call_raw/5, grpc_call_stream/6, grpc_call/6, grpc_rekey/2, grpc_close/1]).
+-export([grpc_ok/0, grpc_cancelled/0, grpc_unknown/0, grpc_invalid_argument/0, grpc_deadline_exceeded/0, grpc_not_found/0, grpc_already_exists/0, grpc_permission_denied/0, grpc_resource_exhausted/0, grpc_failed_precondition/0, grpc_aborted/0, grpc_out_of_range/0, grpc_unimplemented/0, grpc_internal/0, grpc_unavailable/0, grpc_data_loss/0, grpc_unauthenticated/0, grpc_status_name/1, grpc_code/1, grpc_pct_encode/1, grpc_pct_decode/1, grpc_base64_encode/1, grpc_base64_decode/1, grpc_binary_metadata_values/2, grpc_parse_timeout/1, grpc_format_timeout/1, grpc_http_status_to_code/1, grpc_reply_full/4, grpc_ok/1, grpc_error/2, grpc_status_ok/0, grpc_status_error/2, grpc_new_routes/0, make_grpcroutes/2, grpcroutes_unary/1, grpcroutes_stream/1, grpc_route_unary/4, grpc_route_stream/4, grpc_default_server_opts/0, grpc_max_message/0, grpc_h2_tls_transport/1, grpc_h2_start_tls/4, grpc_h2_connect_tls/4, grpc_h2_tls_rekey/2, grpc_dispatch_unary/5, grpc_dispatch_stream/5, grpc_emit/2, grpc_server_start_dispatch_opts/4, grpc_server_start_opts/3, grpc_server_start/2, grpc_server_start_dispatch_tls_opts/7, grpc_server_start_tls_opts/6, grpc_server_start_tls/5, grpc_server_port/1, grpc_server_stop/1, grpc_connect/2, grpc_connect_tls/4, grpc_call_raw/5, grpc_call_stream/6, grpc_call/6, grpc_rekey/2, grpc_close/1]).
 -export_type([gsdispatchof/0, gshs/0]).
 
 %% An established TLS 1.3 ALPN h2 link: the actor-backed H2 transport, the writer's control handle,
@@ -15,11 +15,18 @@
 %% Final status of a server-streaming handler (its messages were already sent by emit).
 -record(grpcstatus, {status, message, trailers}).
 
+%% One registered unary method; the nominal wrapper keeps route maps free of raw callback containers.
+-record(grpcunarym, {f}).
+
 %% Handle given to a server-streaming handler for sending response messages with grpc-emit.
 -record(grpcemitter, {coord, sid, me}).
 
-%% Route tables keyed by "/<service>/<method>" for unary and server-streaming methods.
--record(grpcroutes, {unary, stream}).
+%% One registered server-streaming method, wrapped like GrpcUnaryM.
+-record(grpcstreamm, {f}).
+
+%% Route tables keyed by "/<service>/<method>"; the covariant !e publishes every handler's effects,
+%% so one table may mix pure and effectful methods and the server dispatches them statically.
+-record(grpcroutesof, {unary, stream}).
 
 %% Outcome of a unary call: status code, decoded grpc-message, response message bytes ("" unless OK),
 %% initial response headers, and trailers (empty for trailers-only responses).
@@ -29,10 +36,8 @@
 -record(grpcstreamresponse, {status, message, messages, headers, trailers}).
 
 %% Server bounds: message sizes (clamped to the 16 MiB framing limit), streams per connection, RPC
-%% lifetime (0 = only grpc-timeout), acceptors (kept for compatibility; TLS servers now run one accept
-%% loop with a handshake actor per socket, at most 256 at once), handshake timeout, and the idle budget:
-%% a connection with no running handler that makes no request or response progress for idle-ms is
-%% closed with GOAWAY, and a stalled incomplete request is cancelled. 256 live connections per server.
+%% lifetime (0 = only grpc-timeout), acceptors (compatibility only), handshake timeout, and the idle
+%% budget after which a connection with no progress is closed with GOAWAY. 256 connections per server.
 -record(grpcserveropts, {max_recv, max_send, max_streams, max_handler_ms, acceptors, handshake_ms, idle_ms}).
 
 %% A connected gRPC client: the multiplexed HTTP/2 client, its transport, the TLS control handle (nil
@@ -42,16 +47,17 @@
 %% Running gRPC server handle.
 -record(grpcserver, {lfd, port, mgr}).
 
-%% Per-stream server state: request path, headers and body chunks, receive window accounting,
-%% dispatch and watcher, send window, queued response bytes, pending trailers, an emit waiter, the
-%% RPC deadline, and when the stream last received request bytes (for stalled-request cancellation).
+%% Per-stream server state: path, headers and body chunks, receive and send window accounting, queued
+%% response bytes, pending trailers, an emit waiter, the RPC deadline, and the last request-byte time.
 -record(gsstream, {path, headers, chunks, recv_bytes, recv_win, unacked, remote_closed, watcher, send_win, resp_started, out, out_off, out_bytes, trailers, finished, waiter, deadline, rx_at}).
 
-%% Server connection coordinator state threaded through its actor loop; wbuf holds wire bytes
-%% (newest first) written once per handled message. progress-at is the last progress event (first
-%% SETTINGS, handler start or finish, response DATA, or gs-rx-unit request body bytes); activity counts
-%% those events and rx-progress the body bytes since the last unit. watchers holds every live handler
-%% watcher, including cancelled ones.
+%% What a running server dispatches through: a caller-supplied thunk or a route table (use-routes
+%% selects). Both publish their handlers' effects as the covariant !e, so no call here is dynamic.
+-record(gsdisp, {thunk, routes, use_routes}).
+
+%% Server connection coordinator state threaded through its actor loop; wbuf holds wire bytes (newest
+%% first), progress-at the last progress event, activity its count, rx-progress the body bytes since
+%% the last unit, and watchers every live handler watcher, cancelled ones included.
 -record(gsconn, {tr, dec, enc, streams, last_sid, cont_sid, cont_chunks, cont_es, conn_recv_win, conn_unacked, conn_send_win, peer_init_win, peer_max_frame, got_settings, goaway_in, wbuf, routes_dispatch, routes_paths, opts, peer_cert, preface_until, cont_at, progress_at, activity, rx_progress, watchers}).
 
 %% Result of applying a SETTINGS payload: err is 0 or an HTTP/2 error code.
@@ -67,11 +73,20 @@
 %% Control messages accepted by a TLS transport writer actor besides the H2TransportCmd protocol.
 %% -type grpctlsctl() :: {grpctlskeyupdate, boolean()} | {grpctlspeerupdated}.
 
-%% Unary method implementation: (request bytes, metadata) -> GrpcReply.
-%% -type grpcunaryfn() :: fun((string(), #{string() => string()}) -> grpcreply()).
+%% Unary method implementation: (request bytes, metadata) -> GrpcReply, publishing its own effects !e.
+%% -type grpcunaryfnof() :: fun((string(), #{string() => string()}) -> grpcreply()).
 
-%% Server-streaming method implementation: (request bytes, metadata, emitter) -> GrpcStatus.
-%% -type grpcstreamfn() :: fun((string(), #{string() => string()}, grpcemitter()) -> grpcstatus()).
+%% Unary handler at the default ACR handler effects, for callers naming the type without an !e.
+%% -type grpcunaryfn() :: grpcunaryfnof().
+
+%% Server-streaming method implementation: (request, metadata, emitter) -> GrpcStatus, effects !e.
+%% -type grpcstreamfnof() :: fun((string(), #{string() => string()}, grpcemitter()) -> grpcstatus()).
+
+%% Server-streaming handler at the default ACR handler effects.
+%% -type grpcstreamfn() :: grpcstreamfnof().
+
+%% Route table at the default ACR handler effects.
+%% -type grpcroutes() :: grpcroutesof().
 
 %% Messages handled by a server connection coordinator: frames and end-of-input from its reader,
 %% streamed messages and final statuses from handler actors, and the stop signal.
@@ -99,8 +114,7 @@
 %% -type gsmgrreply() :: {gsmgrstopped, boolean()}.
 
 %% Dispatch thunk of a running server: starts the method registered at path for one stream, in the
-%% handler actor itself. The !e parameter publishes the route table's handler capabilities, so the
-%% whole connection engine starts handlers statically instead of through a dynamic call.
+%% handler actor itself. Its !e publishes the handler capabilities, so no dispatch here is dynamic.
 -type gsdispatchof() :: fun((pid(), integer(), string(), string(), #{string() => string()}) -> boolean()).
 
 %% Live connections: coordinator pid to its transport (closed by the manager if the coordinator crashes).
@@ -296,6 +310,11 @@ grpcstatus_with_message(Rec, Val) -> Rec#grpcstatus{message = Val}.
 grpcstatus_trailers(#grpcstatus{trailers = Val}) -> Val.
 grpcstatus_with_trailers(Rec, Val) -> Rec#grpcstatus{trailers = Val}.
 
+make_grpcunarym(F) -> #grpcunarym{f = F}.
+grpcunarym_p(X) -> is_record(X, grpcunarym).
+grpcunarym_f(#grpcunarym{f = Val}) -> Val.
+grpcunarym_with_f(Rec, Val) -> Rec#grpcunarym{f = Val}.
+
 make_grpcemitter(Coord, Sid, Me) -> #grpcemitter{coord = Coord, sid = Sid, me = Me}.
 grpcemitter_p(X) -> is_record(X, grpcemitter).
 grpcemitter_coord(#grpcemitter{coord = Val}) -> Val.
@@ -305,12 +324,17 @@ grpcemitter_with_sid(Rec, Val) -> Rec#grpcemitter{sid = Val}.
 grpcemitter_me(#grpcemitter{me = Val}) -> Val.
 grpcemitter_with_me(Rec, Val) -> Rec#grpcemitter{me = Val}.
 
-make_grpcroutes(Unary, Stream) -> #grpcroutes{unary = Unary, stream = Stream}.
-grpcroutes_p(X) -> is_record(X, grpcroutes).
-grpcroutes_unary(#grpcroutes{unary = Val}) -> Val.
-grpcroutes_with_unary(Rec, Val) -> Rec#grpcroutes{unary = Val}.
-grpcroutes_stream(#grpcroutes{stream = Val}) -> Val.
-grpcroutes_with_stream(Rec, Val) -> Rec#grpcroutes{stream = Val}.
+make_grpcstreamm(F) -> #grpcstreamm{f = F}.
+grpcstreamm_p(X) -> is_record(X, grpcstreamm).
+grpcstreamm_f(#grpcstreamm{f = Val}) -> Val.
+grpcstreamm_with_f(Rec, Val) -> Rec#grpcstreamm{f = Val}.
+
+make_grpcroutesof(Unary, Stream) -> #grpcroutesof{unary = Unary, stream = Stream}.
+grpcroutesof_p(X) -> is_record(X, grpcroutesof).
+grpcroutesof_unary(#grpcroutesof{unary = Val}) -> Val.
+grpcroutesof_with_unary(Rec, Val) -> Rec#grpcroutesof{unary = Val}.
+grpcroutesof_stream(#grpcroutesof{stream = Val}) -> Val.
+grpcroutesof_with_stream(Rec, Val) -> Rec#grpcroutesof{stream = Val}.
 
 make_grpcresponse(Status, Message, Payload, Headers, Trailers) -> #grpcresponse{status = Status, message = Message, payload = Payload, headers = Headers, trailers = Trailers}.
 grpcresponse_p(X) -> is_record(X, grpcresponse).
@@ -419,6 +443,15 @@ gsstream_deadline(#gsstream{deadline = Val}) -> Val.
 gsstream_with_deadline(Rec, Val) -> Rec#gsstream{deadline = Val}.
 gsstream_rx_at(#gsstream{rx_at = Val}) -> Val.
 gsstream_with_rx_at(Rec, Val) -> Rec#gsstream{rx_at = Val}.
+
+make_gsdisp(Thunk, Routes, UseRoutes) -> #gsdisp{thunk = Thunk, routes = Routes, use_routes = UseRoutes}.
+gsdisp_p(X) -> is_record(X, gsdisp).
+gsdisp_thunk(#gsdisp{thunk = Val}) -> Val.
+gsdisp_with_thunk(Rec, Val) -> Rec#gsdisp{thunk = Val}.
+gsdisp_routes(#gsdisp{routes = Val}) -> Val.
+gsdisp_with_routes(Rec, Val) -> Rec#gsdisp{routes = Val}.
+gsdisp_use_routes(#gsdisp{use_routes = Val}) -> Val.
+gsdisp_with_use_routes(Rec, Val) -> Rec#gsdisp{use_routes = Val}.
 
 make_gsconn(Tr, Dec, Enc, Streams, LastSid, ContSid, ContChunks, ContEs, ConnRecvWin, ConnUnacked, ConnSendWin, PeerInitWin, PeerMaxFrame, GotSettings, GoawayIn, Wbuf, RoutesDispatch, RoutesPaths, Opts, PeerCert, PrefaceUntil, ContAt, ProgressAt, Activity, RxProgress, Watchers) -> #gsconn{tr = Tr, dec = Dec, enc = Enc, streams = Streams, last_sid = LastSid, cont_sid = ContSid, cont_chunks = ContChunks, cont_es = ContEs, conn_recv_win = ConnRecvWin, conn_unacked = ConnUnacked, conn_send_win = ConnSendWin, peer_init_win = PeerInitWin, peer_max_frame = PeerMaxFrame, got_settings = GotSettings, goaway_in = GoawayIn, wbuf = Wbuf, routes_dispatch = RoutesDispatch, routes_paths = RoutesPaths, opts = Opts, peer_cert = PeerCert, preface_until = PrefaceUntil, cont_at = ContAt, progress_at = ProgressAt, activity = Activity, rx_progress = RxProgress, watchers = Watchers}.
 gsconn_p(X) -> is_record(X, gsconn).
@@ -556,29 +589,49 @@ grpc_status_ok() ->
 grpc_status_error(Status, Message) ->
     make_grpcstatus(Status, Message, #{}).
 
-%% An empty route table.
-% -spec grpc_new_routes() -> grpcroutes().
+%% An empty route table. It is pure, so covariance widens it into whatever effects its methods use.
+% -spec grpc_new_routes() -> grpcroutesof().
 grpc_new_routes() ->
-    make_grpcroutes(#{}, #{}).
+    U = #{},
+    S = #{},
+    make_grpcroutesof(U, S).
+
+%% Build a route table from its unary and server-streaming method maps (back-compat constructor).
+% !caps: !e
+% -spec make_grpcroutes(#{string() => grpcunarym()}, #{string() => grpcstreamm()}) -> grpcroutesof().
+make_grpcroutes(Unary, Stream) ->
+    make_grpcroutesof(Unary, Stream).
+
+%% Unary method map of a route table (back-compat accessor).
+% !caps: !e
+% -spec grpcroutes_unary(grpcroutesof()) -> #{string() => grpcunarym()}.
+grpcroutes_unary(Routes) ->
+    grpcroutesof_unary(Routes).
+
+%% Server-streaming method map of a route table (back-compat accessor).
+% !caps: !e
+% -spec grpcroutes_stream(grpcroutesof()) -> #{string() => grpcstreamm()}.
+grpcroutes_stream(Routes) ->
+    grpcroutesof_stream(Routes).
 
 %% Register a unary method under /<service>/<method> (replacing any method at that path).
-% !caps: (!io !actors !dyn)
-% -spec grpc_route_unary(grpcroutes(), string(), string(), grpcunaryfn()) -> grpcroutes().
+% !caps: !e
+% -spec grpc_route_unary(grpcroutesof(), string(), string(), grpcunaryfnof()) -> grpcroutesof().
 grpc_route_unary(Routes, Service, Method, F) ->
     Path = ("/" ++ Service ++ "/" ++ Method),
-    make_grpcroutes(
-        al_put(grpcroutes_unary(Routes), Path, F),
-        maps:remove(Path, grpcroutes_stream(Routes))
+    make_grpcroutesof(
+        al_put(grpcroutesof_unary(Routes), Path, make_grpcunarym(F)),
+        maps:remove(Path, grpcroutesof_stream(Routes))
     ).
 
 %% Register a server-streaming method under /<service>/<method> (replacing any method at that path).
-% !caps: (!io !actors !dyn)
-% -spec grpc_route_stream(grpcroutes(), string(), string(), grpcstreamfn()) -> grpcroutes().
+% !caps: !e
+% -spec grpc_route_stream(grpcroutesof(), string(), string(), grpcstreamfnof()) -> grpcroutesof().
 grpc_route_stream(Routes, Service, Method, F) ->
     Path = ("/" ++ Service ++ "/" ++ Method),
-    make_grpcroutes(
-        maps:remove(Path, grpcroutes_unary(Routes)),
-        al_put(grpcroutes_stream(Routes), Path, F)
+    make_grpcroutesof(
+        maps:remove(Path, grpcroutesof_unary(Routes)),
+        al_put(grpcroutesof_stream(Routes), Path, make_grpcstreamm(F))
     ).
 
 %% Add every key of a method map to a path set.
@@ -593,11 +646,12 @@ path_set_add(Ks, Acc) ->
 %% Registered method paths of a route table. The connection engine answers unknown methods from
 %% this set, so it never has to hold the handlers themselves to know a path exists.
 % local
-% -spec route_paths(grpcroutes()) -> #{string() => boolean()}.
+% !caps: !e
+% -spec route_paths(grpcroutesof()) -> #{string() => boolean()}.
 route_paths(Routes) ->
     path_set_add(
-        maps:keys(grpcroutes_unary(Routes)),
-        path_set_add(maps:keys(grpcroutes_stream(Routes)), #{})
+        maps:keys(grpcroutesof_unary(Routes)),
+        path_set_add(maps:keys(grpcroutesof_stream(Routes)), #{})
     ).
 
 %% Default server bounds: 4 MiB messages, 100 streams, no extra handler limit, acceptors 4 (unused),
@@ -953,9 +1007,8 @@ tls_link(Conn) ->
         end
     end.
 
-%% Accept one TLS 1.3 connection on listener lfd with ALPN forced to "h2" (other acr-tls-accept-opts
-%% options such as 'key-kind, 'cipher-pref, 'client-ca-pem, 'require-client-cert, 'timeout-ms apply);
-%% nil on timeout, handshake failure, or a client that negotiated no ALPN.
+%% Accept one TLS 1.3 connection on listener lfd with ALPN forced to "h2" (every other
+%% acr-tls-accept-opts option applies); nil on timeout, handshake failure, or no negotiated ALPN.
 % !caps: (!io !fs-ro !actors !try)
 % -spec grpc_h2_start_tls(integer(), string(), string(), #{atom() => string()}) -> grpctlslink() | nil.
 grpc_h2_start_tls(Lfd, CertDer, Key, Opts) ->
@@ -1579,25 +1632,33 @@ grpc_emit(Em, Msg) ->
     (Coord ! {gsemit, Sid, Msg, grpcemitter_me(Em), Token}),
     gs_await_emit(Coord, Sid, Token, al_wrap((Token + 60000000000))).
 
-%% Run the method registered at path (unary or server-streaming) for stream sid.
-%% A legacy untyped route table publishes no handler effects, so this adapter, and only this
-%% adapter, pays for the dynamic call; grpc-server-dispatch wraps it into a GsDispatchOf thunk.
+%% Run the method registered at path (unary or server-streaming) for stream sid. The route table
+%% publishes its handlers' effects through !e, so the call is statically checked and never dynamic.
 % local
-% !caps: (!io !actors !dyn)
-% -spec gs_run_handler(pid(), integer(), grpcroutes(), string(), string(), #{string() => string()}) -> boolean().
+% !caps: (!io !actors !e)
+% -spec gs_run_handler(pid(), integer(), grpcroutesof(), string(), string(), #{string() => string()}) -> boolean().
 gs_run_handler(Coord, Sid, Routes, Path, Req, Md) ->
-    case maps:is_key(Path, grpcroutes_unary(Routes)) of
-        true -> gs_run_unary(Coord, Sid, maps:get(Path, grpcroutes_unary(Routes), nil), Req, Md);
-        false -> gs_run_stream(Coord, Sid, maps:get(Path, grpcroutes_stream(Routes), nil), Req, Md)
+    case maps:is_key(Path, grpcroutesof_unary(Routes)) of
+        true -> gs_run_unary(Coord, Sid, grpcunarym_f(maps:get(Path, grpcroutesof_unary(Routes), nil)), Req, Md);
+        false -> gs_run_stream(Coord, Sid, grpcstreamm_f(maps:get(Path, grpcroutesof_stream(Routes), nil)), Req, Md)
     end.
 
-%% Dispatch thunk of a legacy untyped route table, instantiated at !e = !dyn: the connection engine
-%% itself stays free of dynamic calls, and only this closure carries the untyped handlers.
+%% Placeholder thunk stored by a route-table dispatch source; it is never called.
 % local
-% !caps: (!io !actors !dyn)
-% -spec gs_legacy_dispatch(grpcroutes()) -> gsdispatchof().
-gs_legacy_dispatch(Routes) ->
-    fun(Coord, Sid, Path, Req, Md) -> gs_run_handler(Coord, Sid, Routes, Path, Req, Md) end.
+% !caps: !e
+% -spec gs_no_dispatch(pid(), integer(), string(), string(), #{string() => string()}) -> boolean().
+gs_no_dispatch(Coord, Sid, Path, Req, Md) ->
+    nil.
+
+%% Start the method a dispatch source names for stream sid, in the handler actor itself.
+% local
+% !caps: (!io !actors !e)
+% -spec gs_run_disp(gsdisp(), pid(), integer(), string(), string(), #{string() => string()}) -> boolean().
+gs_run_disp(Disp, Coord, Sid, Path, Req, Md) ->
+    case al_truthy(gsdisp_use_routes(Disp)) of
+        true -> gs_run_handler(Coord, Sid, gsdisp_routes(Disp), Path, Req, Md);
+        false -> (gsdisp_thunk(Disp))(Coord, Sid, Path, Req, Md)
+    end.
 
 %% Kill the handler and exit only once it is really gone (a handler in dirty I/O dies late), so the
 %% watcher's exit, which frees the coordinator's in-flight slot, never precedes the handler's.
@@ -1629,10 +1690,10 @@ gs_watch(Coord, Sid, Hp) ->
 %% Spawn a watcher that spawns, monitors and supervises the handler actor for stream sid.
 % local
 % !caps: (!io !actors !e !try)
-% -spec gs_spawn_handler(pid(), integer(), gsdispatchof(), string(), string(), #{string() => string()}) -> pid().
+% -spec gs_spawn_handler(pid(), integer(), gsdisp(), string(), string(), #{string() => string()}) -> pid().
 gs_spawn_handler(Coord, Sid, Dispatch, Path, Req, Md) ->
     spawn(fun() -> al_apply(fun() -> Wme = self(),
-    Hp = spawn(fun() -> al_apply(fun() -> Dispatch(Coord, Sid, Path, Req, Md),
+    Hp = spawn(fun() -> al_apply(fun() -> gs_run_disp(Dispatch, Coord, Sid, Path, Req, Md),
     (Wme ! {gshandlerfin}),
     done end, nil) end),
     erlang:monitor(process, Hp),
@@ -1700,9 +1761,8 @@ gs_expire(St, Sid, S) ->
         end
     end.
 
-%% Validate a complete request body: exactly one uncompressed message within max-recv is required
-%% (anything else is INTERNAL or RESOURCE_EXHAUSTED), then the handler actor starts unless max-streams
-%% handlers (cancelled ones included) are still live, which keeps rapid resets bounded.
+%% Validate a complete request body (exactly one uncompressed message within max-recv, else INTERNAL or
+%% RESOURCE_EXHAUSTED), then start the handler actor unless max-streams handlers are already live.
 % local
 % !caps: (!io !actors !e !try)
 % -spec gs_dispatch_body(gsconn(), integer(), gsstream(), string()) -> gsconn().
@@ -2414,11 +2474,9 @@ gs_cancel_emit(St, Sid, Token) ->
 gs_watcher_down(St, W) ->
     gsconn_with_watchers(St, maps:remove(W, gsconn_watchers(St))).
 
-%% Handle protocol input, actor exits and timers while the coordinator owns the transport. seen is
-%% the activity count at the last progress mark. A connection with no running handler whose
-%% progress-at is older than the idle budget is closed cleanly with GOAWAY(NO_ERROR), whatever
-%% half-open streams, PINGs or other control frames it carries. A header block left unfinished
-%% (CONTINUATION pending) for 2 s is a connection error, GOAWAY(PROTOCOL_ERROR), busy or not.
+%% Handle protocol input, actor exits and timers while the coordinator owns the transport. seen is the
+%% activity count at the last progress mark; an idle connection is closed with GOAWAY(NO_ERROR), and a
+%% header block left unfinished (CONTINUATION pending) for 2 s is GOAWAY(PROTOCOL_ERROR).
 % local
 % !caps: (!io !actors !e !try)
 % -spec gs_loop(gsconn(), pid(), integer()) -> atom().
@@ -2510,7 +2568,7 @@ gs_loop(St, Reader, Seen) ->
 %% increment, then enter the coordinator loop.
 % local
 % !caps: (!io !actors !e !try)
-% -spec gs_conn_run(acr_h2:h2transport(), gsdispatchof(), #{string() => boolean()}, grpcserveropts(), string()) -> atom().
+% -spec gs_conn_run(acr_h2:h2transport(), gsdisp(), #{string() => boolean()}, grpcserveropts(), string()) -> atom().
 gs_conn_run(Tr, Dispatch, Paths, Opts, PeerCert) ->
     Me = self(),
     Now = acr_net:acr_monotonic_ns(),
@@ -2734,9 +2792,8 @@ gs_hs_drain(Hs, Until) ->
             end
     end.
 
-%% TLS accept loop: accept raw TCP sockets like h2c and give each its own handshake actor, so silent
-%% or slow clients never delay the next accept. At most gs-hs-cap handshakes run at once (excess
-%% sockets are closed); once the listener closes, in-flight handshake sockets are closed too.
+%% TLS accept loop: accept raw TCP sockets like h2c and give each its own handshake actor, at most
+%% gs-hs-cap at once (excess and, once the listener closes, in-flight handshake sockets are closed).
 % local
 % !caps: (!io !fs-ro !actors !try)
 % -spec gs_tls_accept_loop(integer(), acr_tls:tlsservercfg(), integer(), pid(), gshs()) -> atom().
@@ -2768,9 +2825,8 @@ gs_tls_accept_loop(Lfd, Cfg, Tmo, Mgr, Hs) ->
         end
     end.
 
-%% Transfer a transport only after acknowledged admission. The manager answers every offer (a stale one, past
-%% deadline, with owned nil), so waiting for that answer or its down notice with no racing timeout keeps a single
-%% owner: either a coordinator owns tr, or this acceptor closes it.
+%% Transfer a transport only after acknowledged admission. The manager answers every offer, so waiting for
+%% that answer or its down notice keeps one owner: either a coordinator owns tr, or this acceptor closes it.
 % local
 % !caps: (!io !actors !try)
 % -spec gs_handoff(pid(), acr_h2:h2transport(), string()) -> boolean().
@@ -2810,36 +2866,44 @@ gs_tcp_accept_loop(Lfd, Mgr) ->
 %% Spawn the server manager actor expecting loops acceptor-loop done reports.
 % local
 % !caps: (!io !actors !e !try)
-% -spec gs_spawn_mgr(gsdispatchof(), #{string() => boolean()}, grpcserveropts(), integer()) -> pid().
+% -spec gs_spawn_mgr(gsdisp(), #{string() => boolean()}, grpcserveropts(), integer()) -> pid().
 gs_spawn_mgr(Dispatch, Paths, Opts, Loops) ->
     spawn(fun() -> al_apply(fun() -> gs_mgr_loop(make_gsmgr(Dispatch, Paths, Opts, #{}, Loops)) end, nil) end).
 
-%% Start a cleartext h2c gRPC server dispatching through a statically effect-checked thunk: paths
-%% names every method the server answers (anything else is UNIMPLEMENTED) and dispatch starts the
-%% method at path in its handler actor. Needs no !dyn, whatever capabilities the handlers use.
+%% Bind port (0 picks an ephemeral one) and run an h2c server over a dispatch source; nil when the
+%% port cannot be bound.
+% local
 % !caps: (!io !actors !e !try)
-% -spec grpc_server_start_dispatch_opts(integer(), gsdispatchof(), #{string() => boolean()}, grpcserveropts()) -> grpcserver() | nil.
-grpc_server_start_dispatch_opts(Port, Dispatch, Paths, Opts) ->
+% -spec gs_start_h2c(integer(), gsdisp(), #{string() => boolean()}, grpcserveropts()) -> grpcserver() | nil.
+gs_start_h2c(Port, Disp, Paths, Opts) ->
     Lr = acr_net:acr_tcp_listen_opt(Port),
     case (Lr =:= nil orelse Lr =:= []) of
         true -> nil;
         false ->
             Lfd = al_car(Lr),
-            Mgr = gs_spawn_mgr(Dispatch, Paths, gs_norm_opts(Opts), 1),
+            Mgr = gs_spawn_mgr(Disp, Paths, gs_norm_opts(Opts), 1),
             spawn(fun() -> al_apply(fun() -> erlang:monitor(process, Mgr),
     gs_tcp_accept_loop(Lfd, Mgr) end, nil) end),
             make_grpcserver(Lfd, al_cdr(Lr), Mgr)
     end.
 
+%% Start a cleartext h2c gRPC server dispatching through a statically effect-checked thunk: paths
+%% names every method the server answers (anything else is UNIMPLEMENTED) and dispatch starts the
+%% method at path in its handler actor. No dynamic dispatch, whatever capabilities the handlers use.
+% !caps: (!io !actors !e !try)
+% -spec grpc_server_start_dispatch_opts(integer(), gsdispatchof(), #{string() => boolean()}, grpcserveropts()) -> grpcserver() | nil.
+grpc_server_start_dispatch_opts(Port, Dispatch, Paths, Opts) ->
+    gs_start_h2c(Port, make_gsdisp(Dispatch, grpc_new_routes(), nil), Paths, Opts).
+
 %% Start a cleartext h2c gRPC server on port (0 picks an ephemeral port) with explicit bounds.
-% !caps: (!io !actors !dyn !try)
-% -spec grpc_server_start_opts(integer(), grpcroutes(), grpcserveropts()) -> grpcserver() | nil.
+% !caps: (!io !actors !e !try)
+% -spec grpc_server_start_opts(integer(), grpcroutesof(), grpcserveropts()) -> grpcserver() | nil.
 grpc_server_start_opts(Port, Routes, Opts) ->
-    grpc_server_start_dispatch_opts(Port, gs_legacy_dispatch(Routes), route_paths(Routes), Opts).
+    gs_start_h2c(Port, make_gsdisp(fun gs_no_dispatch/5, Routes, true), route_paths(Routes), Opts).
 
 %% Start a cleartext h2c gRPC server with default bounds.
-% !caps: (!io !actors !dyn !try)
-% -spec grpc_server_start(integer(), grpcroutes()) -> grpcserver() | nil.
+% !caps: (!io !actors !e !try)
+% -spec grpc_server_start(integer(), grpcroutesof()) -> grpcserver() | nil.
 grpc_server_start(Port, Routes) ->
     grpc_server_start_opts(Port, Routes, grpc_default_server_opts()).
 
@@ -2868,15 +2932,12 @@ gs_hs_ms(Topts, Dflt) ->
         end
     end.
 
-%% Start a TLS 1.3 ALPN h2 gRPC server: cert-der and key (32-byte Ed25519 seed or P-256 scalar per
-%% 'key-kind) plus acr-tls-accept-opts options ('cipher-pref, 'client-ca-pem, 'require-client-cert for
-%% mTLS, 'timeout-ms); ALPN is always "h2". The options are parsed once; one accept loop hands every
-%% socket to its own handshake actor, so silent sockets cannot block new clients. nil when the options
-%% are invalid (an unreadable 'client-ca-pem path included) or the port cannot be bound. Methods are
-%% dispatched through the statically effect-checked thunk, exactly as for h2c.
+%% Bind port and run a TLS 1.3 ALPN h2 server over a dispatch source: the options are parsed once and
+%% one accept loop hands every socket to its own handshake actor. nil on invalid options or bind failure.
+% local
 % !caps: (!io !fs-ro !actors !e !try)
-% -spec grpc_server_start_dispatch_tls_opts(integer(), gsdispatchof(), #{string() => boolean()}, string(), string(), #{atom() => string()}, grpcserveropts()) -> grpcserver() | nil.
-grpc_server_start_dispatch_tls_opts(Port, Dispatch, Paths, CertDer, Key, Topts, Opts) ->
+% -spec gs_start_tls(integer(), gsdisp(), #{string() => boolean()}, string(), string(), #{atom() => string()}, grpcserveropts()) -> grpcserver() | nil.
+gs_start_tls(Port, Disp, Paths, CertDer, Key, Topts, Opts) ->
     O = gs_norm_opts(Opts),
     Tmo = gs_hs_ms(Topts, grpcserveropts_handshake_ms(O)),
     Cfg = case (al_truthy(tls_opts_ok(Key, CertDer, Topts)) andalso (Tmo > 0)) of
@@ -2896,20 +2957,28 @@ grpc_server_start_dispatch_tls_opts(Port, Dispatch, Paths, CertDer, Key, Topts, 
                 true -> nil;
                 false ->
                     Lfd = al_car(Lr),
-                    Mgr = gs_spawn_mgr(Dispatch, Paths, O, 1),
+                    Mgr = gs_spawn_mgr(Disp, Paths, O, 1),
                     spawn(fun() -> al_apply(fun() -> erlang:monitor(process, Mgr),
     gs_tls_accept_loop(Lfd, Cfg, Tmo, Mgr, #{}) end, nil) end),
                     make_grpcserver(Lfd, al_cdr(Lr), Mgr)
             end
     end.
 
-%% Start a TLS 1.3 ALPN h2 gRPC server from a legacy untyped route table, with explicit bounds.
-% !caps: (!io !fs-ro !actors !dyn !try)
-% -spec grpc_server_start_tls_opts(integer(), grpcroutes(), string(), string(), #{atom() => string()}, grpcserveropts()) -> grpcserver() | nil.
+%% Start a TLS 1.3 ALPN h2 gRPC server dispatching through a statically effect-checked thunk: cert-der
+%% and key (32-byte Ed25519 seed or P-256 scalar per 'key-kind) plus acr-tls-accept-opts options
+%% ('cipher-pref, 'client-ca-pem, 'require-client-cert for mTLS, 'timeout-ms); ALPN is always "h2".
+% !caps: (!io !fs-ro !actors !e !try)
+% -spec grpc_server_start_dispatch_tls_opts(integer(), gsdispatchof(), #{string() => boolean()}, string(), string(), #{atom() => string()}, grpcserveropts()) -> grpcserver() | nil.
+grpc_server_start_dispatch_tls_opts(Port, Dispatch, Paths, CertDer, Key, Topts, Opts) ->
+    gs_start_tls(Port, make_gsdisp(Dispatch, grpc_new_routes(), nil), Paths, CertDer, Key, Topts, Opts).
+
+%% Start a TLS 1.3 ALPN h2 gRPC server from a route table, with explicit bounds.
+% !caps: (!io !fs-ro !actors !e !try)
+% -spec grpc_server_start_tls_opts(integer(), grpcroutesof(), string(), string(), #{atom() => string()}, grpcserveropts()) -> grpcserver() | nil.
 grpc_server_start_tls_opts(Port, Routes, CertDer, Key, Topts, Opts) ->
-    grpc_server_start_dispatch_tls_opts(
+    gs_start_tls(
         Port,
-        gs_legacy_dispatch(Routes),
+        make_gsdisp(fun gs_no_dispatch/5, Routes, true),
         route_paths(Routes),
         CertDer,
         Key,
@@ -2918,8 +2987,8 @@ grpc_server_start_tls_opts(Port, Routes, CertDer, Key, Topts, Opts) ->
     ).
 
 %% Start a TLS 1.3 ALPN h2 gRPC server with default bounds.
-% !caps: (!io !fs-ro !actors !dyn !try)
-% -spec grpc_server_start_tls(integer(), grpcroutes(), string(), string(), #{atom() => string()}) -> grpcserver() | nil.
+% !caps: (!io !fs-ro !actors !e !try)
+% -spec grpc_server_start_tls(integer(), grpcroutesof(), string(), string(), #{atom() => string()}) -> grpcserver() | nil.
 grpc_server_start_tls(Port, Routes, CertDer, Key, Topts) ->
     grpc_server_start_tls_opts(Port, Routes, CertDer, Key, Topts, grpc_default_server_opts()).
 
@@ -2928,9 +2997,8 @@ grpc_server_start_tls(Port, Routes, CertDer, Key, Topts) ->
 grpc_server_port(Srv) ->
     grpcserver_port(Srv).
 
-%% Stop a server: close the listener (waking every acceptor), GOAWAY and close every connection, and
-%% wait until acceptors and connections are gone; t when shutdown completed in time. The manager exits right
-%% after replying and its down notice is consumed, so the caller's mailbox is left as it was.
+%% Stop a server: close the listener, GOAWAY and close every connection, and wait until acceptors and
+%% connections are gone; t on a timely shutdown. The caller's mailbox is left exactly as it was.
 % !caps: (!io !actors)
 % -spec grpc_server_stop(grpcserver()) -> boolean().
 grpc_server_stop(Srv) ->
@@ -3112,9 +3180,8 @@ frame_payloads(Fs, Acc) ->
         false -> frame_payloads(al_cdr(Fs), al_cons(acr_proto:grpcframe_payload(al_car(Fs)), Acc))
     end.
 
-%% Use only the time left after H2 admission. Every wait here (admission, response) ends by the deadline and a
-%% timed-out request is cancelled without waiting for an answer, so the proxy running this exits right after the
-%% deadline and grpc-call-raw can always collect its exit.
+%% Use only the time left after H2 admission; every wait here ends by the deadline and a timed-out request
+%% is cancelled at once, so the proxy exits right after the deadline and its exit is always collectable.
 % local
 % !caps: (!io !actors)
 % -spec call_h2(acr_h2:h2client(), string(), string(), #{string() => string()}, boolean(), integer()) -> acr_h2:h2result().
@@ -3178,9 +3245,8 @@ grpc_path_ok(Path) ->
         false -> nil
     end.
 
-%% Upper bound on how long a call waits for its proxy's down notice once the proxy has replied or the deadline
-%% passed. The proxy exits right after replying and every wait it makes ends by the deadline, so this is only
-%% reached when the scheduler cannot run it for that long.
+%% Upper bound on how long a call waits for its proxy's down notice after the reply or the deadline; the
+%% proxy exits right after replying, so this is reached only when the scheduler cannot run it for that long.
 % local
 % -spec call_reap_ms() -> integer().
 call_reap_ms() ->
@@ -3211,9 +3277,8 @@ call_wind_down(Proxy) ->
         acr_h2:h2err("request timeout")
     end.
 
-%% Wait for the proxy's reply until the deadline, consuming its down notice on every path (reply, crash, deadline).
-%% A normal exit without a reply means the proxy saw the deadline pass first, so it is DEADLINE_EXCEEDED rather than
-%% a failure, whichever of that notice and this actor's own timer arrives first.
+%% Wait for the proxy's reply until the deadline, consuming its down notice on every path. A normal exit with
+%% no reply means the proxy saw the deadline first, so that is DEADLINE_EXCEEDED rather than a failure.
 % local
 % !caps: (!io !actors)
 % -spec call_await(pid(), integer()) -> acr_h2:h2result().
@@ -3231,8 +3296,7 @@ call_await(Proxy, Until) ->
 
 %% Count admission and response time against one deadline in a monitored proxy actor, which absorbs every late H2
 %% reply and replies at most once, before the deadline. The caller's mailbox is left exactly as it was: the proxy's
-%% reply and down notice are both consumed. H2 owns uploads; it must discard queued outbound DATA if trailers-only
-%% finishes a call early.
+%% reply and down notice are both consumed.
 % !caps: (!io !actors)
 % -spec grpc_call_raw(grpcclient(), string(), string(), #{string() => string()}, integer()) -> grpcstreamresponse().
 grpc_call_raw(C, Path, Body, Md, TimeoutMs) ->
