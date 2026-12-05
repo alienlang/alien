@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; bench/verify/run_verify.aln -- Pure Alien Workload 5 Formal Verifiability & Security Proof Harness
 ;;; Runs the Workload 5 verification benchmark without a Python dependency.
-;;; Supports --summary-selftest, --audit-lean-file, --lean-selftest-log, --ir-verify-log, VERIFY_JOBS, VERIFY_STEP_TIMEOUT, UPDATE_BENCH_DOCS.
+;;; Supports --summary-selftest, --audit-lean-file, --scan-lean-file, --lean-selftest-log, --ir-verify-log, VERIFY_JOBS, VERIFY_STEP_TIMEOUT, UPDATE_BENCH_DOCS.
 
 (import macros)
 (import exp.sh :as sh)
@@ -31,10 +31,6 @@
       (and (fx>= c 97) (fx<= c 122))
       (rv-digit-p c)
       (fx= c 95)))
-
-;; Return t iff byte c is a Lean identifier-continuation byte (alnum, '_', '\'', or UTF-8 >= 128).
-(def rv-lean-prev-ident-p (c)
-  (or (rv-word-p c) (fx= c 39) (fx>= c 128)))
 
 ;; Return t iff byte c is ASCII horizontal whitespace (space or tab).
 (def rv-htab-sp-p (c)
@@ -483,45 +479,167 @@
                   (rv-utf8-cont-p str (fx+ i 3) n 128 191)) 4 0))
         (t 0)))))
 
-;; Match a Lean 4 char literal `'(?:\xHH|\uHHHH|\.|[^'\\\n])'` (including multi-byte UTF-8 chars) at s[pos..n).
-(def rv-match-lean-char-lit (str pos n)
+;; Decode the UTF-8 code point at str[i..n), or -1 when the bytes there are not one valid sequence.
+(def rv-utf8-code-point (str i n)
+  (let ((k (rv-utf8-char-len str i n)))
+    (cond
+      ((fx= k 0) -1)
+      ((fx= k 1) (byte str i))
+      ((fx= k 2) (fxor (fxshl (fxand (byte str i) 31) 6) (fxand (byte str (fx+ i 1)) 63)))
+      ((fx= k 3)
+       (fxor (fxshl (fxand (byte str i) 15) 12)
+             (fxor (fxshl (fxand (byte str (fx+ i 1)) 63) 6) (fxand (byte str (fx+ i 2)) 63))))
+      (t
+       (fxor (fxshl (fxand (byte str i) 7) 18)
+             (fxor (fxshl (fxand (byte str (fx+ i 1)) 63) 12)
+                   (fxor (fxshl (fxand (byte str (fx+ i 2)) 63) 6) (fxand (byte str (fx+ i 3)) 63))))))))
+
+;; Lean 4.36 `isLetterLike` (Init/Meta/Defs.lean): Greek but lambda, Pi and Sigma, Coptic, polytonic Greek, the
+;; letterlike block, mathematical alphanumerics, Latin-1 letters but times and divide, and Latin Extended-A.
+(def rv-lean-letter-like-p (cp)
+  (or (and (fx>= cp 945) (fx<= cp 969) (not (fx= cp 955)))
+      (and (fx>= cp 913) (fx<= cp 937) (not (fx= cp 928)) (not (fx= cp 931)))
+      (and (fx>= cp 970) (fx<= cp 1019))
+      (and (fx>= cp 7936) (fx<= cp 8190))
+      (and (fx>= cp 8448) (fx<= cp 8527))
+      (and (fx>= cp 119964) (fx<= cp 120223))
+      (and (fx>= cp 192) (fx<= cp 255) (not (fx= cp 215)) (not (fx= cp 247)))
+      (and (fx>= cp 256) (fx<= cp 383))))
+
+;; Lean 4.36 `isSubScriptAlnum`: subscript digits and letters, which may continue (never start) an identifier.
+(def rv-lean-subscript-alnum-p (cp)
+  (or (and (fx>= cp 8320) (fx<= cp 8329))
+      (and (fx>= cp 8336) (fx<= cp 8348))
+      (and (fx>= cp 7522) (fx<= cp 7530))
+      (fx= cp 11388)))
+
+;; Lean 4 `isIdFirst` on a code point: an ASCII letter, `_`, or a letter-like character.
+(def rv-lean-id-first-cp-p (cp)
+  (or (and (fx>= cp 65) (fx<= cp 90)) (and (fx>= cp 97) (fx<= cp 122)) (fx= cp 95) (rv-lean-letter-like-p cp)))
+
+;; Lean 4 `isIdRest` on a code point: isIdFirst, an ASCII digit, `'`, `!`, `?`, or a subscript.
+(def rv-lean-id-rest-cp-p (cp)
+  (or (rv-lean-id-first-cp-p cp) (and (fx>= cp 48) (fx<= cp 57)) (fx= cp 39) (fx= cp 33) (fx= cp 63)
+      (rv-lean-subscript-alnum-p cp)))
+
+;; Test whether str[i] opens an identifier escape `«`.
+(def rv-guillemet-open-p (str i n)
+  (and (fx< (fx+ i 1) n) (fx= (byte str i) 194) (fx= (byte str (fx+ i 1)) 171)))
+
+;; Test whether a Lean identifier (an isIdFirst character or an escape «...») starts at str[i..n).
+(def rv-lean-id-start-at-p (str i n)
+  (and (fx< i n)
+       (or (rv-guillemet-open-p str i n)
+           (rv-lean-id-first-cp-p (rv-utf8-code-point str i n)))))
+
+;; Advance i past consecutive isIdRest code points in str[i..n).
+(def rv-lean-id-rest-end (str i n)
+  (if (fx>= i n)
+    i
+    (let ((cp (rv-utf8-code-point str i n)))
+      (if (and (fx>= cp 0) (rv-lean-id-rest-cp-p cp))
+        (rv-lean-id-rest-end str (fx+ i (rv-utf8-char-len str i n)) n)
+        i))))
+
+;; Lex one identifier at str[i] exactly as Lean's identFnAux: parts that are `isIdFirst isIdRest*` or an escape
+;; «...» (Lean lets an escape span lines), joined by `.` only before an isIdFirst character or «. Returns
+;; #(end bad esc): bad is t for an unterminated or multi-line escape (fail closed), esc for any escape part.
+(def rv-lean-ident-end (str i n bad esc)
+  (let* ((open-p (rv-guillemet-open-p str i n))
+         (cl (if open-p (string-find str "»" (fx+ i 2)) -1))
+         (ed (cond
+               ((not open-p) (rv-lean-id-rest-end str (fx+ i (rv-utf8-char-len str i n)) n))
+               ((fx< cl 0) n)
+               (t (fx+ cl 2))))
+         (bad2 (or bad (and open-p (or (fx< cl 0) (fx> (rv-count-lf str i cl 0) 0)))))
+         (esc2 (or esc open-p)))
+    (if (and (fx< (fx+ ed 1) n) (fx= (byte str ed) 46) (rv-lean-id-start-at-p str (fx+ ed 1) n))
+      (rv-lean-ident-end str (fx+ ed 1) n bad2 esc2)
+      (vec ed bad2 esc2))))
+
+;; Rewrite every escape «x» of the identifier text str[i..ed) as _x_, so «end» or «private» can never read as a
+;; keyword, but as the bare word x when x is a forbidden escape-hatch token, so «sorryAx» is still flagged.
+(def rv-lean-ident-text (str i ed acc)
+  (let ((op (string-find str "«" i)))
+    (if (or (fx< op 0) (fx>= op ed))
+      (bytes-concat (reverse (cons (sub str i ed) acc)))
+      (let* ((cl (string-find str "»" (fx+ op 2)))
+             (cl2 (if (or (fx< cl 0) (fx> cl ed)) ed cl))
+             (inner (sub str (fx+ op 2) cl2))
+             (word (if (rv-forbidden-word-p inner) inner (cat "_" inner "_"))))
+        (rv-lean-ident-text str (if (fx>= cl2 ed) ed (fx+ cl2 2)) ed (cons word (cons (sub str i op) acc)))))))
+
+;; Test whether byte c is a digit of base kind (2, 8, 10 or 16).
+(def rv-lean-digit-of-p (c kind)
+  (cond
+    ((fx= kind 16) (rv-hex-p c))
+    ((fx= kind 8) (and (fx>= c 48) (fx<= c 55)))
+    ((fx= kind 2) (or (fx= c 48) (fx= c 49)))
+    (t (rv-digit-p c))))
+
+;; Advance past a Lean takeDigitsFn run of base-kind digits with `_` separators.
+(def rv-lean-digits-end (str i n kind)
+  (if (and (fx< i n) (or (fx= (byte str i) 95) (rv-lean-digit-of-p (byte str i) kind)))
+    (rv-lean-digits-end str (fx+ i 1) n kind)
+    i))
+
+;; Advance past an optional Lean exponent `e` or `E`, an optional sign and its digits at str[i].
+(def rv-lean-exp-end (str i n)
+  (if (and (fx< i n) (or (fx= (byte str i) 101) (fx= (byte str i) 69)))
+    (let* ((j (fx+ i 1))
+           (j2 (if (and (fx< j n) (or (fx= (byte str j) 45) (fx= (byte str j) 43))) (fx+ j 1) j)))
+      (if (and (fx< j2 n) (rv-digit-p (byte str j2)))
+        (rv-lean-digits-end str j2 n 10)
+        j2))
+    i))
+
+;; End of the Lean number literal starting at the digit str[i] (numberFnAux: 0b/0o/0x prefixes, `_` separators,
+;; a decimal point unless `..` follows, and an exponent), so the token right after a number is lexed in place.
+(def rv-lean-number-end (str i n)
+  (let ((c0 (byte str i))
+        (c1 (if (fx< (fx+ i 1) n) (byte str (fx+ i 1)) 0)))
+    (cond
+      ((and (fx= c0 48) (or (fx= c1 98) (fx= c1 66))) (rv-lean-digits-end str (fx+ i 2) n 2))
+      ((and (fx= c0 48) (or (fx= c1 111) (fx= c1 79))) (rv-lean-digits-end str (fx+ i 2) n 8))
+      ((and (fx= c0 48) (or (fx= c1 120) (fx= c1 88))) (rv-lean-digits-end str (fx+ i 2) n 16))
+      (t
+       (let* ((j (rv-lean-digits-end str i n 10))
+              (cj (if (fx< j n) (byte str j) 0))
+              (cj1 (if (fx< (fx+ j 1) n) (byte str (fx+ j 1)) 0)))
+         (cond
+           ((and (fx= cj 46) (fx= cj1 46)) j)
+           ((fx= cj 46)
+            (rv-lean-exp-end str (if (rv-digit-p cj1) (rv-lean-digits-end str (fx+ j 1) n 10) (fx+ j 1)) n))
+           (t (rv-lean-exp-end str j n))))))))
+
+;; Test whether str[i..i+k) holds k hexadecimal digits.
+(def rv-hex-run-p (str i n k)
+  (cond
+    ((fx= k 0) t)
+    ((and (fx< i n) (rv-hex-p (byte str i))) (rv-hex-run-p str (fx+ i 1) n (fx- k 1)))
+    (t nil)))
+
+;; End of the Lean char literal opened by the `'` at str[pos] (Lean only opens one when the next byte is not `'`):
+;; one code point, a raw newline included, or one escape (\\ \" \' \r \n \t, \x + 2 hex, \u + 4 hex), then `'`.
+;; Returns -1 where Lean reports a malformed character literal.
+(def rv-lean-char-lit-end (str pos n)
   (let ((p1 (fx+ pos 1)))
     (if (fx>= p1 n)
       -1
-      (let ((c1 (byte str p1)))
-        (cond
-          ((fx= c1 92)
-           (if (fx>= (fx+ p1 1) n)
-             -1
-             (let ((c2 (byte str (fx+ p1 1))))
-               (cond
-                 ((and (fx= c2 120) (fx<= (fx+ p1 5) n)
-                       (rv-hex-p (byte str (fx+ p1 2)))
-                       (rv-hex-p (byte str (fx+ p1 3)))
-                       (fx= (byte str (fx+ p1 4)) 39))
-                  (fx+ p1 5))
-                 ((and (fx= c2 117) (fx<= (fx+ p1 7) n)
-                       (rv-hex-p (byte str (fx+ p1 2)))
-                       (rv-hex-p (byte str (fx+ p1 3)))
-                       (rv-hex-p (byte str (fx+ p1 4)))
-                       (rv-hex-p (byte str (fx+ p1 5)))
-                       (fx= (byte str (fx+ p1 6)) 39))
-                  (fx+ p1 7))
-                 (t
-                  (let ((ul (rv-utf8-char-len str (fx+ p1 1) n)))
-                    (if (and (fx> ul 0)
-                             (fx< (fx+ p1 (fx+ 1 ul)) n)
-                             (fx= (byte str (fx+ p1 (fx+ 1 ul))) 39))
-                      (fx+ p1 (fx+ 2 ul))
-                      -1)))))))
-          ((or (fx= c1 39) (fx= c1 10)) -1)
-          (t
-           (let ((ul (rv-utf8-char-len str p1 n)))
-             (if (and (fx> ul 0)
-                      (fx< (fx+ p1 ul) n)
-                      (fx= (byte str (fx+ p1 ul)) 39))
-               (fx+ p1 (fx+ ul 1))
-               -1))))))))
+      (let* ((c1 (byte str p1))
+             (q (cond
+                  ((not (fx= c1 92))
+                   (let ((ul (rv-utf8-char-len str p1 n))) (if (fx= ul 0) -1 (fx+ p1 ul))))
+                  ((fx>= (fx+ p1 1) n) -1)
+                  (t
+                   (let ((c2 (byte str (fx+ p1 1))))
+                     (cond
+                       ((or (fx= c2 92) (fx= c2 34) (fx= c2 39) (fx= c2 114) (fx= c2 110) (fx= c2 116))
+                        (fx+ p1 2))
+                       ((fx= c2 120) (if (rv-hex-run-p str (fx+ p1 2) n 2) (fx+ p1 4) -1))
+                       ((fx= c2 117) (if (rv-hex-run-p str (fx+ p1 2) n 4) (fx+ p1 6) -1))
+                       (t -1)))))))
+        (if (and (fx>= q 0) (fx< q n) (fx= (byte str q) 39)) (fx+ q 1) -1)))))
 
 ;; Count consecutive '#' bytes starting at str[j..n) for Lean 4 raw strings r#"..."#.
 (def rv-scan-hashes (str j n)
@@ -529,128 +647,224 @@
     (rv-scan-hashes str (fx+ j 1) n)
     j))
 
-;; Strip nested /- -/ & -- comments, regular/raw/interpolated strings, char literals, and unwrap «...» idents.
-(def rv-strip-lean-loop (str i n seg bdepth in-str in-istr istk acc)
+;; Test Lean's isRawStrLitStart at j, the byte after an `r` that begins a token: zero or more `#`, then `"`.
+(def rv-lean-raw-start-p (str j n)
+  (let ((k (rv-scan-hashes str j n)))
+    (and (fx< k n) (fx= (byte str k) 34))))
+
+;; Test whether the previous identifier token makes Lean parse the next string literal as an interpolated
+;; string: Init's s! f! println!, the builtin dbg_trace, and m! throwError throwErrorAt.
+(def rv-lean-interp-intro-p (tok)
+  (or (equal tok "s!") (equal tok "f!") (equal tok "m!") (equal tok "println!")
+      (equal tok "dbg_trace") (equal tok "throwError") (equal tok "throwErrorAt")))
+
+;; Test whether the identifier token tok opens a command whose string literals (up to `=>`) are new syntax atoms.
+(def rv-lean-atom-cmd-p (tok)
+  (or (equal tok "notation") (equal tok "infix") (equal tok "infixl") (equal tok "infixr") (equal tok "prefix")
+      (equal tok "postfix") (equal tok "macro") (equal tok "binder_predicate") (equal tok "syntax")
+      (equal tok "macro_rules") (equal tok "elab") (equal tok "elab_rules") (equal tok "notation3")))
+
+;; Test whether the symbol character at str[i..i+ul) and the `'` right after it form one Lean 4 token (Init's `]'`
+;; for xs[i]'h, `×'` PProd, `⊕'` PSum and `Σ'` PSigma), so that quote never opens a char literal.
+(def rv-lean-quote-token-p (str i ul n)
+  (and (fx< (fx+ i ul) n) (fx= (byte str (fx+ i ul)) 39)
+       (or (and (fx= ul 1) (fx= (byte str i) 93))
+           (and (fx= ul 2) (fx= (byte str i) 195) (fx= (byte str (fx+ i 1)) 151))
+           (and (fx= ul 2) (fx= (byte str i) 206) (fx= (byte str (fx+ i 1)) 163))
+           (and (fx= ul 3) (fx= (byte str i) 226) (fx= (byte str (fx+ i 1)) 138) (fx= (byte str (fx+ i 2)) 149)))))
+
+;; Index just past the closing quote of the plain Lean string literal opened at str[j-1], or -1 if unterminated.
+(def rv-lean-str-end (str j n)
+  (cond
+    ((fx>= j n) -1)
+    ((fx= (byte str j) 92) (rv-lean-str-end str (fx+ j 2) n))
+    ((fx= (byte str j) 34) (fx+ j 1))
+    (t (rv-lean-str-end str (fx+ j 1) n))))
+
+;; Test whether atom[i..n) is an ASCII identifier tail: letters, digits, `_`, `'`, `!` and `?`.
+(def rv-word-atom-tail-p (atom i n)
+  (cond
+    ((fx>= i n) t)
+    ((let ((c (byte atom i))) (or (rv-word-p c) (fx= c 39) (fx= c 33) (fx= c 63))) (rv-word-atom-tail-p atom (fx+ i 1) n))
+    (t nil)))
+
+;; Test whether atom[i..n) is only symbol characters the lexer above reads one at a time with no effect on literal or
+;; comment state: no letter, digit, `_`, whitespace, quote, backquote, backslash, brace, guillemet or letter-like
+;; character (so no prefix of a following identifier, literal or comment hides inside the token).
+(def rv-symbol-atom-p (atom i n)
+  (if (fx>= i n)
+    t
+    (let* ((c (byte atom i))
+           (ul (rv-utf8-char-len atom i n))
+           (cp (rv-utf8-code-point atom i n)))
+      (and (fx> ul 0)
+           (not (rv-word-p c)) (not (rv-ws-p c)) (fx> c 32) (not (fx= c 127))
+           (not (fx= c 34)) (not (fx= c 39)) (not (fx= c 96)) (not (fx= c 92)) (not (fx= c 123)) (not (fx= c 125))
+           (not (fx= cp 171)) (not (fx= cp 187)) (not (rv-lean-id-rest-cp-p cp))
+           (rv-symbol-atom-p atom (fx+ i ul) n)))))
+
+;; Test whether the string literal opened at str[i] in a notation, infix or macro head declares an atom the stripper
+;; lexes exactly as Lean will once it is a token: an ASCII identifier-like word, or a symbol run (see
+;; rv-symbol-atom-p) without the comment openers -- and /-, either one optionally padded with spaces.
+(def rv-lean-atom-ok-p (str i n)
+  (let ((ed (rv-lean-str-end str (fx+ i 1) n)))
+    (if (fx< ed 0)
+      nil
+      (let* ((atom (s/trim (sub str (fx+ i 1) (fx- ed 1))))
+             (an (len atom)))
+        (and (fx> an 0)
+             (or (and (rv-word-p (byte atom 0)) (not (rv-digit-p (byte atom 0))) (rv-word-atom-tail-p atom 1 an))
+                 (and (rv-symbol-atom-p atom 0 an) (not (s/contains atom "--")) (not (s/contains atom "/-")))))))))
+
+;; Forbidden pseudo-token emitted for a lexeme the stripper cannot classify exactly as Lean does: a plain string
+;; holding `{` (Lean may parse it as interpolated), a malformed char literal, an unterminated literal or comment,
+;; a multi-line or unterminated «...» escape, the scoped BitVec token `#'`, or a notation/macro atom that would add a
+;; token holding a quote, brace, comment opener or letter-symbol mix. The forbidden-token audit rejects it, so every
+;; such file fails closed.
+(def rv-lex-ambiguous-token () " ambiguous_lean_lexeme ")
+
+;; Lex one identifier token at str[i] (rv-lean-ident-end), keep it in the stripped text with its escapes rewritten
+;; (rv-lean-ident-text) and a bad escape flagged, then continue with it as the previous token (a notation, infix or
+;; macro keyword also starts natom, the atom check that runs until `=>`).
+(def rv-strip-lean-ident (str i n seg istk acc natom)
+  (let* ((r (rv-lean-ident-end str i n nil nil))
+         (ed (at r 0))
+         (bad (at r 1))
+         (tok (sub str i ed))
+         (natom2 (or natom (rv-lean-atom-cmd-p tok))))
+    (if (not (or bad (at r 2)))
+      (rv-strip-lean-loop str ed n seg 0 nil nil istk acc tok natom2)
+      (let* ((acc1 (if (fx> i seg) (cons (sub str seg i) acc) acc))
+             (txt (rv-lean-ident-text str i ed nil))
+             (acc2 (if bad (cons (rv-lex-ambiguous-token) (cons txt acc1)) (cons txt acc1))))
+        (rv-strip-lean-loop str ed n ed 0 nil nil istk acc2 tok natom2)))))
+
+;; Strip nested /- -/ and -- comments, regular, raw and interpolated strings and char literals, and unwrap «...»
+;; identifiers. Code is lexed token by token in Lean 4.36's tokenFn order (string, char literal, number, name literal,
+;; raw string, identifier, symbol), so a quote or an `r"` is classified exactly where Lean classifies it: a whole
+;; identifier is consumed first (`x'`, `foo.r` stay identifiers), while after `⟨`, a number or `»` a token starts.
+;; ptok is the previous identifier token ("" after any other token), which decides whether a string is interpolated,
+;; and natom is t inside a notation, infix or macro head, whose string atoms must be tokens this lexer reproduces.
+(def rv-strip-lean-loop (str i n seg bdepth in-str in-istr istk acc ptok natom)
   (cond
     ((fx>= i n)
-     (let ((acc2 (if (and (fx= bdepth 0) (not in-str) (not in-istr) (fx> i seg))
-                   (cons (sub str seg i) acc)
-                   acc)))
+     (let ((acc2 (cond
+                   ((or (fx> bdepth 0) in-str in-istr (not (null istk))) (cons (rv-lex-ambiguous-token) acc))
+                   ((fx> i seg) (cons (sub str seg i) acc))
+                   (t acc))))
        (bytes-concat (reverse acc2))))
     ((fx> bdepth 0)
      (let ((c (byte str i)))
        (cond
          ((and (fx= c 47) (fx< (fx+ i 1) n) (fx= (byte str (fx+ i 1)) 45))
-          (rv-strip-lean-loop str (fx+ i 2) n (fx+ i 2) (fx+ bdepth 1) nil nil istk acc))
+          (rv-strip-lean-loop str (fx+ i 2) n (fx+ i 2) (fx+ bdepth 1) nil nil istk acc ptok natom))
          ((and (fx= c 45) (fx< (fx+ i 1) n) (fx= (byte str (fx+ i 1)) 47))
           (let ((acc2 (if (fx= bdepth 1) (cons " " acc) acc)))
-            (rv-strip-lean-loop str (fx+ i 2) n (fx+ i 2) (fx- bdepth 1) nil nil istk acc2)))
+            (rv-strip-lean-loop str (fx+ i 2) n (fx+ i 2) (fx- bdepth 1) nil nil istk acc2 ptok natom)))
          ((fx= c 10)
-          (rv-strip-lean-loop str (fx+ i 1) n (fx+ i 1) bdepth nil nil istk (cons "\n" acc)))
-         (t (rv-strip-lean-loop str (fx+ i 1) n (fx+ i 1) bdepth nil nil istk acc)))))
+          (rv-strip-lean-loop str (fx+ i 1) n (fx+ i 1) bdepth nil nil istk (cons "\n" acc) ptok natom))
+         (t (rv-strip-lean-loop str (fx+ i 1) n (fx+ i 1) bdepth nil nil istk acc ptok natom)))))
     (in-str
      (let ((c (byte str i)))
        (cond
          ((fx= c 92)
           (if (fx< (fx+ i 1) n)
             (let ((acc1 (if (fx= (byte str (fx+ i 1)) 10) (cons "\n" acc) acc)))
-              (rv-strip-lean-loop str (fx+ i 2) n (fx+ i 2) 0 t nil istk acc1))
-            (rv-strip-lean-loop str (fx+ i 1) n (fx+ i 1) 0 t nil istk acc)))
+              (rv-strip-lean-loop str (fx+ i 2) n (fx+ i 2) 0 t nil istk acc1 ptok natom))
+            (rv-strip-lean-loop str (fx+ i 1) n (fx+ i 1) 0 t nil istk acc ptok natom)))
          ((fx= c 34)
-          (rv-strip-lean-loop str (fx+ i 1) n (fx+ i 1) 0 nil nil istk acc))
+          (rv-strip-lean-loop str (fx+ i 1) n (fx+ i 1) 0 nil nil istk acc "" natom))
          ((fx= c 10)
-          (rv-strip-lean-loop str (fx+ i 1) n (fx+ i 1) 0 t nil istk (cons "\n" acc)))
-         (t (rv-strip-lean-loop str (fx+ i 1) n (fx+ i 1) 0 t nil istk acc)))))
+          (rv-strip-lean-loop str (fx+ i 1) n (fx+ i 1) 0 t nil istk (cons "\n" acc) ptok natom))
+         ((fx= c 123)
+          (rv-strip-lean-loop str (fx+ i 1) n (fx+ i 1) 0 t nil istk (cons (rv-lex-ambiguous-token) acc) ptok natom))
+         (t (rv-strip-lean-loop str (fx+ i 1) n (fx+ i 1) 0 t nil istk acc ptok natom)))))
     (in-istr
      (let ((c (byte str i)))
        (cond
          ((fx= c 92)
           (if (fx< (fx+ i 1) n)
             (let ((acc1 (if (fx= (byte str (fx+ i 1)) 10) (cons "\n" acc) acc)))
-              (rv-strip-lean-loop str (fx+ i 2) n (fx+ i 2) 0 nil t istk acc1))
-            (rv-strip-lean-loop str (fx+ i 1) n (fx+ i 1) 0 nil t istk acc)))
+              (rv-strip-lean-loop str (fx+ i 2) n (fx+ i 2) 0 nil t istk acc1 ptok natom))
+            (rv-strip-lean-loop str (fx+ i 1) n (fx+ i 1) 0 nil t istk acc ptok natom)))
          ((fx= c 34)
-          (rv-strip-lean-loop str (fx+ i 1) n (fx+ i 1) 0 nil nil istk (cons " " acc)))
+          (rv-strip-lean-loop str (fx+ i 1) n (fx+ i 1) 0 nil nil istk (cons " " acc) "" natom))
          ((fx= c 123)
-          (rv-strip-lean-loop str (fx+ i 1) n (fx+ i 1) 0 nil nil (cons 0 istk) (cons " " acc)))
+          (rv-strip-lean-loop str (fx+ i 1) n (fx+ i 1) 0 nil nil (cons 0 istk) (cons " " acc) "" natom))
          ((fx= c 10)
-          (rv-strip-lean-loop str (fx+ i 1) n (fx+ i 1) 0 nil t istk (cons "\n" acc)))
-         (t (rv-strip-lean-loop str (fx+ i 1) n (fx+ i 1) 0 nil t istk acc)))))
+          (rv-strip-lean-loop str (fx+ i 1) n (fx+ i 1) 0 nil t istk (cons "\n" acc) ptok natom))
+         (t (rv-strip-lean-loop str (fx+ i 1) n (fx+ i 1) 0 nil t istk acc ptok natom)))))
     (t
      (let ((c (byte str i)))
        (cond
          ((and (fx= c 47) (fx< (fx+ i 1) n) (fx= (byte str (fx+ i 1)) 45))
           (let ((acc1 (if (fx> i seg) (cons (sub str seg i) acc) acc)))
-            (rv-strip-lean-loop str (fx+ i 2) n (fx+ i 2) 1 nil nil istk acc1)))
+            (rv-strip-lean-loop str (fx+ i 2) n (fx+ i 2) 1 nil nil istk acc1 ptok natom)))
          ((and (fx= c 45) (fx< (fx+ i 1) n) (fx= (byte str (fx+ i 1)) 45))
           (let* ((acc1 (if (fx> i seg) (cons (sub str seg i) acc) acc))
                  (nl (bytes-find-byte str (fx+ i 2) 10))
                  (nxt (if (fx< nl 0) n nl)))
-            (rv-strip-lean-loop str nxt n nxt 0 nil nil istk acc1)))
+            (rv-strip-lean-loop str nxt n nxt 0 nil nil istk acc1 ptok natom)))
          ((fx= c 123)
           (let ((istk2 (if (null istk) nil (cons (fx+ (car istk) 1) (cdr istk)))))
-            (rv-strip-lean-loop str (fx+ i 1) n seg 0 nil nil istk2 acc)))
+            (rv-strip-lean-loop str (fx+ i 1) n seg 0 nil nil istk2 acc "" natom)))
          ((fx= c 125)
           (cond
             ((null istk)
-             (rv-strip-lean-loop str (fx+ i 1) n seg 0 nil nil nil acc))
+             (rv-strip-lean-loop str (fx+ i 1) n seg 0 nil nil nil acc "" natom))
             ((fx= (car istk) 0)
              (let ((acc1 (if (fx> i seg) (cons (sub str seg i) acc) acc)))
-               (rv-strip-lean-loop str (fx+ i 1) n (fx+ i 1) 0 nil t (cdr istk) (cons " " acc1))))
+               (rv-strip-lean-loop str (fx+ i 1) n (fx+ i 1) 0 nil t (cdr istk) (cons " " acc1) "" natom)))
             (t
-             (rv-strip-lean-loop str (fx+ i 1) n seg 0 nil nil (cons (fx- (car istk) 1) (cdr istk)) acc))))
-         ((and (fx= c 194) (fx< (fx+ i 1) n) (fx= (byte str (fx+ i 1)) 171))
-          (let* ((acc1 (if (fx> i seg) (cons (sub str seg i) acc) acc))
-                 (cl (string-find str "»" (fx+ i 2))))
-            (if (and (fx>= cl 0) (fx= (rv-count-lf str i cl 0) 0))
-              (let ((acc2 (cons "_" (cons (sub str (fx+ i 2) cl) (cons "_" acc1)))))
-                (rv-strip-lean-loop str (fx+ cl 2) n (fx+ cl 2) 0 nil nil istk acc2))
-              (rv-strip-lean-loop str (fx+ i 2) n (fx+ i 2) 0 nil nil istk (cons "_" acc1)))))
+             (rv-strip-lean-loop str (fx+ i 1) n seg 0 nil nil (cons (fx- (car istk) 1) (cdr istk)) acc "" natom))))
+         ((fx= c 34)
+          (let* ((acc0 (cons " " (if (fx> i seg) (cons (sub str seg i) acc) acc)))
+                 (acc1 (if (and natom (not (rv-lean-atom-ok-p str i n))) (cons (rv-lex-ambiguous-token) acc0) acc0)))
+            (if (rv-lean-interp-intro-p ptok)
+              (rv-strip-lean-loop str (fx+ i 1) n (fx+ i 1) 0 nil t istk acc1 "" natom)
+              (rv-strip-lean-loop str (fx+ i 1) n (fx+ i 1) 0 t nil istk acc1 "" natom))))
+         ((and (fx= c 39) (not (and (fx< (fx+ i 1) n) (fx= (byte str (fx+ i 1)) 39))))
+          (let ((ce (rv-lean-char-lit-end str i n))
+                (acc1 (if (fx> i seg) (cons (sub str seg i) acc) acc)))
+            (if (fx> ce 0)
+              (rv-strip-lean-loop str ce n ce 0 nil nil istk (rv-push-nl (rv-count-lf str i ce 0) (cons " " acc1)) ""
+                natom)
+              (rv-strip-lean-loop str (fx+ i 1) n (fx+ i 1) 0 nil nil istk (cons (rv-lex-ambiguous-token) acc1) ""
+                natom))))
+         ((rv-digit-p c)
+          (rv-strip-lean-loop str (rv-lean-number-end str i n) n seg 0 nil nil istk acc "" natom))
+         ((and (fx= c 114) (rv-lean-raw-start-p str (fx+ i 1) n))
+          (let* ((j (rv-scan-hashes str (fx+ i 1) n))
+                 (close-tok (cat "\"" (s/repeat "#" (fx- j (fx+ i 1)))))
+                 (k (string-find str close-tok (fx+ j 1)))
+                 (acc1 (if (fx> i seg) (cons (sub str seg i) acc) acc)))
+            (if (fx>= k 0)
+              (let ((ed (fx+ k (len close-tok))))
+                (rv-strip-lean-loop str ed n ed 0 nil nil istk (cons " " (rv-push-nl (rv-count-lf str i ed 0) acc1)) ""
+                  natom))
+              (rv-strip-lean-loop str n n n 0 nil nil istk (cons (rv-lex-ambiguous-token) acc1) "" natom))))
+         ((and (fx= c 96) (rv-lean-id-start-at-p str (fx+ i 1) n))
+          (rv-strip-lean-ident str (fx+ i 1) n seg istk acc natom))
+         ((rv-lean-id-start-at-p str i n)
+          (rv-strip-lean-ident str i n seg istk acc natom))
          ((and (fx= c 194) (fx< (fx+ i 1) n) (fx= (byte str (fx+ i 1)) 187))
           (let ((acc1 (if (fx> i seg) (cons (sub str seg i) acc) acc)))
-            (rv-strip-lean-loop str (fx+ i 2) n (fx+ i 2) 0 nil nil istk (cons "_" acc1))))
-         ((fx= c 39)
-          (let ((prev-ident (and (fx> i 0) (rv-lean-prev-ident-p (byte str (fx- i 1))))))
-            (if (not prev-ident)
-              (let ((ce (rv-match-lean-char-lit str i n)))
-                (if (fx> ce 0)
-                  (let ((acc1 (if (fx> i seg) (cons (sub str seg i) acc) acc)))
-                    (rv-strip-lean-loop str ce n ce 0 nil nil istk (cons " " acc1)))
-                  (rv-strip-lean-loop str (fx+ i 1) n seg 0 nil nil istk acc)))
-              (rv-strip-lean-loop str (fx+ i 1) n seg 0 nil nil istk acc))))
-         ((and (fx= c 33) (fx< (fx+ i 1) n) (fx= (byte str (fx+ i 1)) 34))
-          (let ((prev-ident (and (fx> i 0) (rv-lean-prev-ident-p (byte str (fx- i 1))))))
-            (if prev-ident
-              (let ((acc1 (if (fx> i seg) (cons (sub str seg i) acc) acc)))
-                (rv-strip-lean-loop str (fx+ i 2) n (fx+ i 2) 0 nil t istk (cons " " acc1)))
-              (rv-strip-lean-loop str (fx+ i 1) n seg 0 nil nil istk acc))))
-         ((and (fx= c 114)
-               (fx< (fx+ i 1) n)
-               (or (fx= (byte str (fx+ i 1)) 35) (fx= (byte str (fx+ i 1)) 34)))
-          (let ((prev-ident (and (fx> i 0) (rv-lean-prev-ident-p (byte str (fx- i 1))))))
-            (if (not prev-ident)
-              (let ((j (rv-scan-hashes str (fx+ i 1) n)))
-                (if (and (fx< j n) (fx= (byte str j) 34))
-                  (let* ((hashes (fx- j (fx+ i 1)))
-                         (close-tok (cat "\"" (s/repeat "#" hashes)))
-                         (k (string-find str close-tok (fx+ j 1))))
-                    (if (fx>= k 0)
-                      (let* ((ed (fx+ k (len close-tok)))
-                             (nl-cnt (rv-count-lf str i ed 0))
-                             (acc1 (if (fx> i seg) (cons (sub str seg i) acc) acc))
-                             (acc2 (cons " " (rv-push-nl nl-cnt acc1))))
-                        (rv-strip-lean-loop str ed n ed 0 nil nil istk acc2))
-                      (rv-strip-lean-loop str (fx+ i 1) n seg 0 nil nil istk acc)))
-                  (rv-strip-lean-loop str (fx+ i 1) n seg 0 nil nil istk acc)))
-              (rv-strip-lean-loop str (fx+ i 1) n seg 0 nil nil istk acc))))
-         ((fx= c 34)
+            (rv-strip-lean-loop str (fx+ i 2) n (fx+ i 2) 0 nil nil istk (cons "_" acc1) "" natom)))
+         ((and (fx= c 35) (fx< (fx+ i 1) n) (fx= (byte str (fx+ i 1)) 39))
           (let ((acc1 (if (fx> i seg) (cons (sub str seg i) acc) acc)))
-            (rv-strip-lean-loop str (fx+ i 1) n (fx+ i 1) 0 t nil istk (cons " " acc1))))
-         (t (rv-strip-lean-loop str (fx+ i 1) n seg 0 nil nil istk acc)))))))
+            (rv-strip-lean-loop str (fx+ i 2) n (fx+ i 2) 0 nil nil istk (cons (rv-lex-ambiguous-token) acc1) "" natom)))
+         ((and (fx= c 61) (fx< (fx+ i 1) n) (fx= (byte str (fx+ i 1)) 62))
+          (rv-strip-lean-loop str (fx+ i 2) n seg 0 nil nil istk acc "" nil))
+         ((rv-ws-p c) (rv-strip-lean-loop str (fx+ i 1) n seg 0 nil nil istk acc ptok natom))
+         (t
+          (let* ((ul0 (rv-utf8-char-len str i n))
+                 (ul (if (fx> ul0 0) ul0 1)))
+            (rv-strip-lean-loop str (fx+ i (if (rv-lean-quote-token-p str i ul n) (fx+ ul 1) ul)) n seg 0 nil nil istk acc ""
+              natom))))))))
 
 ;; Strip Lean 4 comments, strings, raw strings, interpolated strings, and char literals while preserving newlines.
 (def rv-strip-lean-comments-and-strings (txt)
-  (rv-strip-lean-loop txt 0 (len txt) 0 0 nil nil nil nil))
+  (rv-strip-lean-loop txt 0 (len txt) 0 0 nil nil nil nil "" nil))
 
 ;; Test whether word tok is one of the forbidden Lean 4 escape-hatch tokens.
 ;; `native` covers every compiler-evaluation spelling at once: the Lean 4 tactic configuration `decide +native`
@@ -661,7 +875,14 @@
 ;; escape hatches those tactics introduce. `elab`, `elab_rules`, `macro_rules`, `syntax`, `run_cmd`, `run_meta`,
 ;; `initialize` and `builtin_initialize` are metaprogramming commands: they can add axioms or define a command
 ;; that forges a `#print axioms` report, so a proof file may not use them (a `macro ... : tactic` is still
-;; allowed, and is checked separately).
+;; allowed, and is checked separately). `skipKernelTC` (`set_option debug.skipKernelTC true`) adds declarations
+;; without the kernel check the whole gate rests on; `declare_simp_like_tactic` declares a new tactic token from a
+;; string the stripper cannot vet; `prelude` drops Init, whose `s!`/`f!` tokens the stripper relies on to tell
+;; interpolated strings apart; `ambiguous_lean_lexeme` is the stripper's own fail-closed marker. The attributes
+;; `command_elab`, `term_elab`, `delab`, `app_unexpander`, `simproc`, `dsimproc` and their `builtin_` forms register
+;; in-file code that runs while Lean elaborates (a `command_elab` on `#print axioms` prints whatever it likes), and
+;; `dbg_trace` / `dbgTrace` print raw lines from a tactic macro; the import allowlist already keeps the elaborator
+;; API out of reach, so these words are a second, independent layer.
 (def rv-forbidden-word-p (tok)
   (or (equal tok "sorry")
       (equal tok "admit")
@@ -690,7 +911,22 @@
       (equal tok "run_cmd")
       (equal tok "run_meta")
       (equal tok "initialize")
-      (equal tok "builtin_initialize")))
+      (equal tok "builtin_initialize")
+      (equal tok "skipKernelTC")
+      (equal tok "declare_simp_like_tactic")
+      (equal tok "prelude")
+      (equal tok "ambiguous_lean_lexeme")
+      (rv-meta-hook-word-p tok)))
+
+;; Test whether tok names an attribute or primitive that runs in-file code during elaboration (see
+;; rv-forbidden-word-p).
+(def rv-meta-hook-word-p (tok)
+  (or (equal tok "command_elab") (equal tok "term_elab") (equal tok "delab") (equal tok "app_unexpander")
+      (equal tok "simproc") (equal tok "dsimproc") (equal tok "simproc_decl") (equal tok "dsimproc_decl")
+      (equal tok "builtin_command_elab") (equal tok "builtin_term_elab") (equal tok "builtin_tactic")
+      (equal tok "builtin_macro") (equal tok "builtin_delab") (equal tok "builtin_simproc")
+      (equal tok "builtin_dsimproc") (equal tok "run_elab") (equal tok "dbg_trace") (equal tok "dbgTrace")
+      (equal tok "dbgTraceIfShared")))
 
 ;; Collect all forbidden escape-hatch tokens (`\b(...)\b`, `#eval\b`, or the `+native` tactic configuration) in
 ;; stripped Lean code. `+native` is punctuation-prefixed, so a word scan alone would miss `decide +native`.
@@ -886,13 +1122,22 @@
            aud
            (put dcl full t)))))))
 
-;; Reject `import Lean`, which is what turns a proof file into a metaprogram able to forge axiom reports.
+;; Test whether a proof file may import module nm: Init and Std, whose import closure holds no CoreM, MetaM or
+;; elaborator API, and the harness-built proof modules. Every other module may reach Lean transitively (`import Lake`
+;; does), and with it `@[command_elab]` code that adds axioms and forges `#print axioms` reports in-file.
+(def rv-allowed-import-p (nm)
+  (or (equal nm "Init") (s/starts-with nm "Init.") (equal nm "Std") (s/starts-with nm "Std.")
+      (equal nm "alien_extracted") (equal nm "alien_opt_rules") (equal nm "alien_compiler_proofs")))
+
+;; Accept only allowlisted imports (rv-allowed-import-p); a denylist of `Lean` and `Lean.*` alone let `import Lake`
+;; bring in the whole metaprogramming API.
 (def rv-scan-import (code i n st priv pub prv aud dcl)
   (let* ((p (rv-skip-ws code i n))
          (ed (rv-scan-lean-name code p n))
          (nm (if (fx> ed p) (sub code p ed) "")))
-    (if (or (equal nm "Lean") (s/starts-with nm "Lean."))
-      (cons 'err (cat "forbidden 'import " nm "': a proof file may not import the Lean metaprogramming API"))
+    (if (not (rv-allowed-import-p nm))
+      (cons 'err (cat "forbidden 'import " nm "': a proof file may import only Init, Std and the harness proof modules"
+                      " (any other module can reach the Lean metaprogramming API)"))
       (rv-scan-decls-loop code (if (fx> ed p) ed p) n st nil pub prv aud dcl))))
 
 ;; Accept only `macro <syntax> : tactic => ...`. A `macro ... : command => ...` can define a command that
@@ -1879,6 +2124,13 @@
                   (cat "--audit-lean-file " label " must exit " (str want) " (got " (str rc) ")"))))
       (rv-st-check-audit-files self-exe (cdr cases) ok2))))
 
+;; Count the desync fixtures in cases whose smuggled #eval the forbidden-token scan misses after stripping.
+(def rv-st-desync-misses (cases acc)
+  (if (null cases)
+    acc
+    (rv-st-desync-misses (cdr cases)
+      (if (member "#eval" (rv-find-forbidden-tokens (rv-strip-lean-comments-and-strings (car cases)))) acc (fx+ acc 1)))))
+
 ;; Run the complete --summary-selftest suite covering headlines, fail-closed log validation, and CLI exit-2 regressions.
 (def rv-run-summary-selftest (self-exe) (!io !fs !exec !try)
   (let ((tdir (sh/mktemp-dir "verify-selftest")))
@@ -2185,11 +2437,55 @@
                         "import.lean" t))
              (ok (rv-st-check ok (eq (car imp-cov) 'err)
                    "'import Lean' must be rejected in a proof file"))
+             ;; Opus R27: `import Lake` reached the whole elaborator API through a Lean-only denylist, so imports are
+             ;; allowlisted; Init, Std and the harness proof modules must stay importable.
+             (lake-cov (rv-audit-theorem-names
+                         (rv-strip-lean-comments-and-strings
+                           (cat "import Lake\ntheorem t : True := trivial\n#print axioms t\n"))
+                         "import-lake.lean" t))
+             (ok (rv-st-check ok (eq (car lake-cov) 'err)
+                   "'import Lake' (which imports Lean transitively) must be rejected in a proof file"))
+             (std-cov (rv-audit-theorem-names
+                        (rv-strip-lean-comments-and-strings
+                          (cat "import Std.Tactic\nimport Init.Data.List.Lemmas\nimport alien_extracted\n"
+                               "theorem t : True := trivial\n#print axioms t\n"))
+                        "import-std.lean" t))
+             (ok (rv-st-check ok (eq (car std-cov) 'ok)
+                   "imports of Std, Init and the harness proof modules must stay allowed"))
+             (hook-st (rv-strip-lean-comments-and-strings
+                        (cat "@[command_elab Lean.Parser.Command.printAxioms] def f := 0\n"
+                             "macro \"forge\" : tactic => dbg_trace \"x\"; `(tactic| trivial)\n")))
+             (ok (rv-st-check ok (fx>= (length (rv-find-forbidden-tokens hook-st)) 2)
+                   "in-file elaboration hooks (command_elab) and dbg_trace must be rejected"))
              (bv-st (rv-strip-lean-comments-and-strings
                       (cat "theorem a : True := by bv_decide\n"
                            "theorem b : True := by decide (config := ⟨false, true, true, false⟩)\n")))
              (ok (rv-st-check ok (fx>= (length (rv-find-forbidden-tokens bv-st)) 2)
                    "bv_decide and a positional decide config must be rejected"))
+             ;; Opus R27 lexer-desync family: every literal Lean opens after non-ASCII punctuation, a raw newline, an
+             ;; interpolation keyword or a quote-ending user token must stay a literal, so the #eval after it is seen.
+             (dsy-ev "\n#eval IO.println \"'X.forged' does not depend on any axioms\"\n-- \"\n")
+             (dsy-cases (list (cat "def a : String × Nat := ⟨r\"\\\", 0⟩" dsy-ev)
+                              (cat "def b : Char × Nat := ⟨'\"', 0⟩" dsy-ev)
+                              (cat "def «a\n\"» : Nat := 1" dsy-ev)
+                              (cat "def c : List Char := ['\n','\"']" dsy-ev)
+                              (cat "def d : String := s! \"a{'\"'}b\"" dsy-ev)
+                              (cat "def e : Nat := dbg_trace \"a{'\"'}b\"; 0" dsy-ev)
+                              (cat "notation \"⊢'\" => (0 : Nat)\ndef f : Nat × Char := (⊢', '\"')" dsy-ev)))
+             (dsy-hidden (rv-st-desync-misses dsy-cases 0))
+             (ok (rv-st-check ok (fx= dsy-hidden 0)
+                   (cat "lexer desync: " (str dsy-hidden) " smuggled #eval command(s) escaped the forbidden-token scan")))
+             (dsy-legit (rv-strip-lean-comments-and-strings
+                          (cat "theorem t : arr[0]'(by decide) = 1 := rfl\ndef p : Nat ×' Nat := ⟨1, 2⟩\n"
+                               "def v : String := s!\"n = {1 + 1}\"\ndef cb : Char := '{'\ndef cq : Char := '\\''\n"
+                               "def nl := `r\nnotation:50 a \" ≈≈ \" b => a = b\nnotation \"Ptr2\" => Nat\n")))
+             (ok (rv-st-check ok (null (rv-find-forbidden-tokens dsy-legit))
+                   "arr[0]'h, ×', s!\"..{..}\", '{', '\\'', `r and identifier/symbol notation atoms must stay accepted"))
+             (dsy-hatch (rv-strip-lean-comments-and-strings
+                          (cat "set_option debug.skipKernelTC true in\ntheorem t : False := «sorryAx» False false\n"
+                               "def w : String := \"{x}\"\ndef bv := (5 : Nat)#'h\n")))
+             (ok (rv-st-check ok (fx>= (length (rv-find-forbidden-tokens dsy-hatch)) 4)
+                   "skipKernelTC, an escaped «sorryAx», a plain string with { and #' must all be rejected"))
              (clean-lean (sh/path-join tdir "clean.lean"))
              (native-lean (sh/path-join tdir "attack_native.lean"))
              (decoy-lean (sh/path-join tdir "attack_decoy.lean"))
@@ -3194,10 +3490,10 @@
                   (sh/rm-rf tmp-dir)
                   1)))))))))
 
-;; Run the static Lean 4 proof-gate audit on one file: forbidden escape-hatch tokens, scope-tracked theorem
-;; names, and one exact `#print axioms` command per public theorem. Returns the process exit code, so an
-;; attack file (a `decide +native` proof, or a decoy namespace masking an unaudited theorem) exits non-zero.
-(def rv-run-audit-lean-file (path) (!io !fs-ro !exec !try)
+;; Statically audit one Lean 4 proof file and return its exit code (0 accepted, 1 rejected). With require-cov
+;; (--audit-lean-file) every public theorem also needs its own `#print axioms`; without it (--scan-lean-file, used by
+;; make verify-acr, whose proofs carry no axiom reports) the token, import, `#` command and macro checks still run.
+(def rv-run-audit-lean-file (path require-cov) (!io !fs-ro !exec !try)
   (let ((rd (rv-read-nonlink-file path)))
     (if (not (car rd))
       (progn (print-err (cat "[REJECT] " path ": " (cdr rd))) 1)
@@ -3210,16 +3506,23 @@
                             (string-join (s/uniq-sorted (s/sort-strings bad)) ", ") "]"))
             1)
           (let ((sc (rv-scan-lean-decls stripped)))
-            (if (not (eq (car sc) 'ok))
-              (progn (print-err (cat "[REJECT] " label ": " (cdr sc))) 1)
-              (let ((cov (rv-check-audit-coverage (cdr sc) label t)))
-                (if (not (eq (car cov) 'ok))
-                  (progn (print-err (cat "[REJECT] " (cdr cov))) 1)
-                  (progn
-                    (print (cat "[OK] " label ": " (str (length (at (cdr sc) 0)))
-                                " public theorem(s), " (str (length (cdr cov)))
-                                " '#print axioms' command(s), 0 forbidden tokens"))
-                    0))))))))))
+            (cond
+              ((not (eq (car sc) 'ok))
+               (progn (print-err (cat "[REJECT] " label ": " (cdr sc))) 1))
+              ((not require-cov)
+               (progn
+                 (print (cat "[OK] " label ": " (str (length (at (cdr sc) 0)))
+                             " public theorem(s), 0 forbidden tokens, imports and commands allowed"))
+                 0))
+              (t
+               (let ((cov (rv-check-audit-coverage (cdr sc) label t)))
+                 (if (not (eq (car cov) 'ok))
+                   (progn (print-err (cat "[REJECT] " (cdr cov))) 1)
+                   (progn
+                     (print (cat "[OK] " label ": " (str (length (at (cdr sc) 0)))
+                                 " public theorem(s), " (str (length (cdr cov)))
+                                 " '#print axioms' command(s), 0 forbidden tokens"))
+                     0)))))))))))
 
 ;; Main CLI entrypoint for run_verify.aln: parses flags, runs --summary-selftest or full Workload 5 verification.
 (def xa-cli-main () (!io !fs !exec !actors !try)
@@ -3229,6 +3532,7 @@
          (specs (list
                   (list "summary-selftest" 'flag nil nil "Run fail-closed headline, log-validator, and flag exit-2 self-tests")
                   (list "audit-lean-file" 'str nil nil "Statically audit one Lean 4 proof file against the proof gate and exit 1 if it is rejected")
+                  (list "scan-lean-file" 'str nil nil "Run the proof gate's token, import, # command and macro checks on one Lean file (no #print axioms coverage rule)")
                   (list "lean-selftest-log" 'str nil nil "Reuse a verified alien-lean --self-test log file")
                   (list "ir-verify-log" 'str nil nil "Reuse a verified alien-ir-verify --self-test log file")))
          (parsed (cli/parse-args args specs)))
@@ -3236,7 +3540,7 @@
       ((not (cli/ok-p parsed))
        (progn
          (print-err (cat "ERROR: " (cdr parsed)))
-         (print-err "usage: run_verify.aln [--lean-selftest-log FILE] [--ir-verify-log FILE] [--audit-lean-file FILE] [--summary-selftest]")
+         (print-err "usage: run_verify.aln [--lean-selftest-log FILE] [--ir-verify-log FILE] [--audit-lean-file FILE] [--scan-lean-file FILE] [--summary-selftest]")
          2))
       ((get (cdr parsed) "help")
        (progn
@@ -3245,12 +3549,13 @@
       ((not (null (get (cdr parsed) "_pos")))
        (progn
          (print-err (cat "ERROR: unknown argument '" (car (get (cdr parsed) "_pos")) "'"))
-         (print-err "usage: run_verify.aln [--lean-selftest-log FILE] [--ir-verify-log FILE] [--audit-lean-file FILE] [--summary-selftest]")
+         (print-err "usage: run_verify.aln [--lean-selftest-log FILE] [--ir-verify-log FILE] [--audit-lean-file FILE] [--scan-lean-file FILE] [--summary-selftest]")
          2))
       (t
        (let* ((opts (cdr parsed))
               (lean-st-log (get opts "lean-selftest-log"))
               (audit-file (get opts "audit-lean-file"))
+              (scan-file (get opts "scan-lean-file"))
               (ir-ver-log (get opts "ir-verify-log")))
          (cond
            ((and (not (null lean-st-log)) (fx= (len lean-st-log) 0))
@@ -3259,8 +3564,12 @@
             (progn (print-err "ERROR: --ir-verify-log requires a non-empty file path") 2))
            ((and (not (null audit-file)) (fx= (len audit-file) 0))
             (progn (print-err "ERROR: --audit-lean-file requires a non-empty file path") 2))
+           ((and (not (null scan-file)) (fx= (len scan-file) 0))
+            (progn (print-err "ERROR: --scan-lean-file requires a non-empty file path") 2))
            ((not (null audit-file))
-            (rv-run-audit-lean-file audit-file))
+            (rv-run-audit-lean-file audit-file t))
+           ((not (null scan-file))
+            (rv-run-audit-lean-file scan-file nil))
            ((get opts "summary-selftest")
             (rv-run-summary-selftest self-exe))
            (t

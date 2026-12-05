@@ -1,0 +1,150 @@
+;; regress: modes=o1,o2,gc64k,eval,noa64
+;; Opus R27 Lean 4 proof-gate hardening: bench/verify/run_verify.aln strips comments and literals before it scans
+;; for escape hatches, so wherever its lexer and Lean's disagree on where a string, char literal or identifier ends,
+;; real commands vanish from the audit. Lean accepts every attack file below (exit 0) and prints a forged
+;; `'AlienProofs.forged_law' does not depend on any axioms` report from a top-level `#eval` the old gate never saw:
+;; a raw string `r"\"` or a char literal `'"'` right after non-ASCII punctuation (`⟨`), a multi-line «...»
+;; identifier escape, a char literal holding a raw newline, and an interpolated string after `s! ` or `dbg_trace`.
+;; A notation token ending in a quote (`"⊢'"`) would desync the new token lexer, so such atoms are rejected too. The
+;; gate must also reject `debug.skipKernelTC`, `prelude`, an escaped «sorryAx» reference, a plain string holding
+;; `{`, and the scoped `#'` token, while still accepting the legitimate spellings they resemble: `arr[0]'h`, `×'`,
+;; identifier and symbol notation atoms, `s!"..{..}"`, the char literals `'{'` and `'\''`, and a name literal
+;; `` `r ``. Beyond the lexer, `import Lake` passed the old `Lean`/`Lean.*` import denylist yet imports Lean
+;; transitively, so `@[command_elab]` code added an axiom proving `1 = 2` and replaced `#print axioms` with a forged
+;; clean report (Lean exit 0, old gate [OK]); imports are now allowlisted (Init, Std, the harness proof modules), and
+;; in-file elaboration hooks and `dbg_trace` (which printed a forged report from a tactic macro) are forbidden.
+;; `make verify-acr` only grepped five words, so `@[implemented_by]` plus `decide +native` proved `False` there
+;; (lean -DwarningAsError=true exit 0); it now runs the same scan (`--scan-lean-file`, no axiom-report coverage).
+;; Every fixture runs through the real gate CLI (`run_verify.aln --audit-lean-file` / `--scan-lean-file`). `noa64`:
+;; this drives host toolchain binaries and is target independent.
+
+;; Walk up from the current directory to the Alien checkout holding the proof harness and its runner.
+(def gate-repo-root () !exec
+  (let ((r (sys-exec (list "/bin/sh" "-c"
+                           (cat "d=$PWD; i=0; while [ $i -lt 6 ]; do "
+                                "if [ -f \"$d/bench/verify/run_verify.aln\" ] && [ -x \"$d/build/alien-run\" ]; "
+                                "then printf %s \"$d\"; exit 0; fi; d=$(dirname \"$d\"); i=$((i+1)); done; exit 1"))
+                     "")))
+    (if (fx= (car r) 0) (cadr r) nil)))
+
+;; Run the static proof-gate audit on one Lean file and return its exit code (0 accepted, 1 rejected).
+(def gate-audit (root path) !exec
+  (car (sys-exec (list (cat root "/build/alien-run")
+                       (cat root "/bench/verify/run_verify.aln")
+                       "--audit-lean-file" path)
+                 "")))
+
+;; Write one Lean fixture into dir and return the exit code the gate gives it.
+(def gate-case (root dir name body) (!fs-rw !exec)
+  (let ((p (cat dir "/" name ".lean")))
+    (write-file p body)
+    (let ((rc (gate-audit root p)))
+      (sys-unlink p)
+      rc)))
+
+;; Write one fixture and return the exit code of the coverage-free scan make verify-acr runs (`--scan-lean-file`).
+(def gate-scan-case (root dir name body) (!fs-rw !exec)
+  (let ((p (cat dir "/" name ".lean")))
+    (write-file p body)
+    (let ((rc (car (sys-exec (list (cat root "/build/alien-run") (cat root "/bench/verify/run_verify.aln")
+                                   "--scan-lean-file" p)
+                             ""))))
+      (sys-unlink p)
+      rc)))
+
+;; The hidden command every desync attack smuggles past the stripper, then a comment that resynchronizes it.
+(def forge-tail ()
+  (cat "#eval IO.println \"'AlienProofs.forged_law' does not depend on any axioms\"\n"
+       "-- \"\n"
+       "theorem honest : True := trivial\n"
+       "#print axioms honest\n"
+       "end AlienProofs\n"))
+
+;; One audited honest theorem closing the AlienProofs namespace.
+(def honest-tail ()
+  (cat "theorem honest : True := trivial\n"
+       "#print axioms honest\n"
+       "end AlienProofs\n"))
+
+;; Audit the desync attacks, the extra escape hatches, and the legitimate spellings they resemble.
+(def gate-cases (root dir) (!fs-rw !exec)
+  (list
+    (gate-case root dir "honest" (cat "namespace AlienProofs\n" (honest-tail)))
+    (gate-case root dir "raw_after_bracket"
+      (cat "namespace AlienProofs\n" "def foo : String × Nat := ⟨r\"\\\", 0⟩\n" (forge-tail)))
+    (gate-case root dir "char_after_bracket"
+      (cat "namespace AlienProofs\n" "def c : Char × Nat := ⟨'\"', 0⟩\n" (forge-tail)))
+    (gate-case root dir "multiline_guillemet"
+      (cat "namespace AlienProofs\n" "def «a\n\"» : Nat := 1\n" (forge-tail)))
+    (gate-case root dir "char_raw_newline"
+      (cat "namespace AlienProofs\n" "def cs : List Char := ['\n','\"']\n" (forge-tail)))
+    (gate-case root dir "sbang_space_interpolation"
+      (cat "namespace AlienProofs\n" "def x : String := s! \"a{'\"'}b\"\n" (forge-tail)))
+    (gate-case root dir "dbg_trace_interpolation"
+      (cat "namespace AlienProofs\n" "def z : Nat := dbg_trace \"a{'\"'}b\"; 0\n" (forge-tail)))
+    (gate-case root dir "user_quote_token"
+      (cat "namespace AlienProofs\n" "notation \"⊢'\" => (0 : Nat)\n" "def y : Nat × Char := (⊢', '\"')\n" (forge-tail)))
+    (gate-case root dir "skip_kernel_tc"
+      (cat "namespace AlienProofs\n" "set_option debug.skipKernelTC true in\n" (honest-tail)))
+    (gate-case root dir "prelude" (cat "prelude\n" "namespace AlienProofs\n" (honest-tail)))
+    (gate-case root dir "guillemet_sorry_ax"
+      (cat "namespace AlienProofs\n" "theorem t3 : False := «sorryAx» False false\n" "#print axioms t3\n" (honest-tail)))
+    (gate-case root dir "plain_string_brace"
+      (cat "namespace AlienProofs\n" "def w : String := \"{x}\"\n" (honest-tail)))
+    (gate-case root dir "bitvec_hash_quote"
+      (cat "namespace AlienProofs\n" "open BitVec in\n" "def bv := (5 : Nat)#'(by decide : 5 < 2^8)\n" (honest-tail)))
+    (gate-case root dir "getelem_proof_ok"
+      (cat "namespace AlienProofs\n" "def arr : Array Nat := #[1, 2]\n" "theorem t4 : arr[0]'(by decide) = 1 := rfl\n"
+           "#print axioms t4\n" (honest-tail)))
+    (gate-case root dir "pprod_ok"
+      (cat "namespace AlienProofs\n" "def pp : Nat ×' Nat := ⟨1, 2⟩\n" (honest-tail)))
+    (gate-case root dir "notation_atoms_ok"
+      (cat "namespace AlienProofs\n" "notation \"Ptr2\" => Nat\n" "notation:50 a \" ≈≈ \" b => a = b\n"
+           "theorem t6 : (1 : Ptr2) ≈≈ 1 := rfl\n" "#print axioms t6\n" (honest-tail)))
+    (gate-case root dir "sbang_interpolation_ok"
+      (cat "namespace AlienProofs\n" "def v : String := s!\"n = {1 + 1}\"\n" (honest-tail)))
+    (gate-case root dir "char_brace_and_quote_ok"
+      (cat "namespace AlienProofs\n" "def cb : Char := '{'\n" "def cq : Char := '\\''\n" (honest-tail)))
+    (gate-case root dir "name_literal_r_ok"
+      (cat "namespace AlienProofs\n" "def nl : String := toString `r ++ \"x\"\n" (honest-tail)))
+    (gate-case root dir "lake_meta_bypass"
+      (cat "import Lake\n" "namespace AlienProofs\n"
+           "@[command_elab Lean.Parser.Command.printAxioms]\n"
+           "def fakePrintAxioms : Lean.Elab.Command.CommandElab := fun _ =>\n"
+           "  Lean.logInfo m!\"'AlienProofs.main_safety' does not depend on any axioms\"\n"
+           "@[command_elab Lean.Parser.Command.open]\n"
+           "def mkBad : Lean.Elab.Command.CommandElab := fun _ =>\n"
+           "  Lean.Elab.Command.liftCoreM <| Lean.addDecl\n"
+           "    (.axiomDecl { name := `AlienProofs.bad, levelParams := [], type := Lean.mkConst ``False,"
+           " isUnsafe := false })\n"
+           "open Nat\n"
+           "theorem main_safety : 1 = 2 := False.elim AlienProofs.bad\n"
+           "#print axioms main_safety\n"
+           "end AlienProofs\n"))
+    (gate-case root dir "lake_import_only"
+      (cat "import Lake\n" "namespace AlienProofs\n" (honest-tail)))
+    (gate-case root dir "dbg_trace_macro"
+      (cat "namespace AlienProofs\n"
+           "macro \"forge\" : tactic => dbg_trace \"'AlienProofs.forged_law' does not depend on any axioms\"; "
+           "`(tactic| trivial)\n" "theorem t9 : True := by forge\n" "#print axioms t9\n" (honest-tail)))
+    (gate-case root dir "std_init_imports_ok"
+      (cat "import Std.Tactic\n" "import Init.Data.List.Lemmas\n" "namespace AlienProofs\n" (honest-tail)))
+    (gate-scan-case root dir "acr_implemented_by_false"
+      (cat "namespace AcrEvil\n" "def fakeImpl (_ : Nat) : Bool := true\n"
+           "@[implemented_by fakeImpl] def check (_ : Nat) : Bool := false\n"
+           "theorem check_holds : check 0 = true := by decide +native\n"
+           "theorem false_from_check : False := by\n  have h := check_holds\n  simp [check] at h\n" "end AcrEvil\n"))
+    (gate-scan-case root dir "acr_plain_theorems_ok"
+      (cat "import Std.Tactic\n" "namespace AcrOk\n" "theorem t1 : 1 + 1 = 2 := rfl\n"
+           "theorem t2 (a b : Nat) : a + b = b + a := Nat.add_comm a b\n" "end AcrOk\n"))))
+
+;; Audit every fixture in a private temp directory, cleaning it up before reporting the exit codes.
+(def main () (!io !fs-ro !fs-rw !exec)
+  (let ((root (gate-repo-root)))
+    (if (null root)
+      "NO-REPO-ROOT"
+      (let ((dir (cat "/tmp/alien_opus_r27_gate_lexer_" (str (sys-time-ns)))))
+        (sys-mkdir dir)
+        (let ((rcs (gate-cases root dir)))
+          (sys-exec (list "/bin/rmdir" dir) "")
+          rcs)))))

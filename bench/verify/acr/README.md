@@ -144,7 +144,7 @@ Separately, it models the `act.mlk`-serialized race between `rt_acr_dio_publish_
 - **Single slot, single job.** `DirtyIO` models one process-table slot. The kill model treats the TC and job attachments as fixed per trace.
 - **Progress, not fairness.** Liveness results show that an enabled step exists. They do not prove that a fair scheduler eventually takes it.
 - **One reactor shard per waiter.** The reactor is sharded by fd number. A waiter is linked only in its fd's shard, and `rt_acr_reactor_cancel_where` visits every shard under that shard's lock, so cancelling one waiter is still the single atomic `cancelReactor` step.
-- **Gate wiring.** `make verify` depends on `make verify-acr`, which rejects `sorry`, `axiom`, `admit` and `native_decide` and checks every `bench/verify/acr/*.lean` with `lean -DwarningAsError=true`. `bench/verify/run_verify.aln` does not run these files.
+- **Gate wiring.** `make verify` depends on `make verify-acr`. For every `bench/verify/acr/*.lean` it first runs the proof gate's static scan, `bench/verify/run_verify.aln --scan-lean-file`: the file is stripped of comments and literals the way Lean lexes it, then rejected for any escape hatch (`sorry`, `axiom`, `admit`, `native_decide`, `decide +native`, `implemented_by`, `extern` and the rest of the gate's list), any import outside Init and Std, and any `#` command other than `#print axioms`. It then checks the file with `lean -DwarningAsError=true`. These files carry no `#print axioms` reports, so the scan skips the gate's one-report-per-theorem rule. Before the scan, a grep for five words let `@[implemented_by]` plus `decide +native` prove `False` here.
 
 ## Reproduce
 
@@ -153,7 +153,7 @@ From the repository root:
 ```sh
 command -v lean
 lean bench/verify/acr/AcrProtocols.lean
-grep -En '\b(sorry|axiom|admit|native_decide|sorryAx)\b' bench/verify/acr/AcrProtocols.lean
+build/alien-run --lib-dir lib bench/verify/run_verify.aln --scan-lean-file bench/verify/acr/AcrProtocols.lean
 ```
 
-The Lean command exits with status 0 and prints nothing (no warnings, no errors). The grep command exits with status 1 and prints no matches.
+The Lean command exits with status 0 and prints nothing (no warnings, no errors). The scan exits with status 0 and prints `[OK] AcrProtocols.lean: 28 public theorem(s), 0 forbidden tokens, imports and commands allowed`.
