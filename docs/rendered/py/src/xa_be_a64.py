@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1186 fns, 0 structs | 6 effectful]
+# [Alien pure view (python) | 1188 fns, 0 structs | 6 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -13123,6 +13123,7 @@ def xa_be_a64_save_counted_gc(saved_roots, k_roots, n_tot, st):
 
 # Emit AArch64 function prologue: entry label(s), `[x28 + 504]` stack guard, optional sandbox fuel check,
 # counted/uncounted/frameless `stp x29, x30` setup, `[x29 - 8]` GC header, callee saves, and profiler hook.
+# A counted frame whose GC slot count the GC walkers could not scan fails the compile (`xa-frame-slots-check`).
 def xa_be_a64_emit_prologue_opts(fn_lbl, aliases, noguard_p, fr, st):
     counted_p = xa_be_a64_fr_counted_p(fr)
     frameless_p = xa_be_a64_fr_frameless_p(fr)
@@ -13136,6 +13137,7 @@ def xa_be_a64_emit_prologue_opts(fn_lbl, aliases, noguard_p, fr, st):
         if (al_truthy(sb_p) and (tot_below > 32768))
         else True
     )
+    _gc_fchk = (xa_frame_slots_check(n_tot) if al_truthy(counted_p) else 0)
     st0 = xa_be_a64_emit_entry_aliases(aliases, xa_be_a64_emit([sym("lbl"), fn_lbl], st))
     st1a = (
         st0
@@ -30428,6 +30430,47 @@ def xa_be_a64_q_init_vec_loop(elems, slot, sub_slot, max_slot, cmod, acc):
         a2 = xa_be_a64_emit_store_off_onto(sym("x"), 0, 29, off, 17, a1)
         return xa_be_a64_q_init_vec_loop(tail(elems), al_wrap((slot - 1)), sub_slot, m1, cm1, a2)
 
+# Emit startup code building a quoted vector literal too wide for init-frame staging (`xa-init-qvec-staged-p`) in
+# place: `rt_w2p_alloc_vec_nil` allocates it nil-filled into GC slot `next-slot`, then each element, built above
+# that slot, is stored through the `rt_rem_slot` barrier at the vector's current (reloaded) address. Leaves it in x0.
+def xa_be_a64_init_qvec_heap(elems, n, next_slot, max_slot, cmod, acc):
+    voff = xa_be_a64_gc_slot_off(next_slot)
+    a1 = (
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    (
+                        lambda __th_3:
+                            xa_be_a64_emit_store_off_onto(sym("x"), 0, 29, voff, 17, __th_3)
+                    )(cons([sym("bl"), "rt_w2p_alloc_vec_nil"], __th_2))
+            )(xa_be_a64_emit_imm64_onto(0, n, __th_1))
+    )(acc)
+    rv = xa_be_a64_q_init_vec_heap_loop(elems, 0, voff, al_wrap((next_slot + 1)), xa_be_a64_max2(max_slot, al_wrap((next_slot + 1))), cmod, a1)
+    return [nth(0, rv), nth(1, rv), xa_be_a64_emit_load_off_onto(sym("x"), 0, 29, voff, 17, nth(2, rv))]
+
+# Emit startup code storing quoted vector elements `i..` into the heap vector rooted at `[x29+voff]`: build the element
+# into x0 (nested data uses slots from `sub-slot`), move it to x1, point x0 at element `i` of the reloaded vector
+# (tagged address + 16 - 5 + 8i) and call `rt_rem_slot`, which stores it and records an old-to-young slot.
+def xa_be_a64_q_init_vec_heap_loop(elems, i, voff, sub_slot, max_slot, cmod, acc):
+    if (elems is None):
+        return [max_slot, cmod, acc]
+    else:
+        r0 = xa_be_a64_init_qval(head(elems), sub_slot, max_slot, cmod, acc)
+        a1 = (
+            lambda __th_1:
+                (
+                    lambda __th_2:
+                        (
+                            lambda __th_3:
+                                (
+                                    lambda __th_4:
+                                        cons([sym("bl"), "rt_rem_slot"], __th_4)
+                                )(xa_be_a64_emit_add_off_onto(0, 0, al_wrap((11 + al_wrap((8 * i)))), 17, __th_3))
+                        )(xa_be_a64_emit_load_off_onto(sym("x"), 0, 29, voff, 17, __th_2))
+                )(cons([sym("mov-rr"), 1, 0], __th_1))
+        )(nth(2, r0))
+        return xa_be_a64_q_init_vec_heap_loop(tail(elems), al_wrap((i + 1)), voff, sub_slot, nth(0, r0), nth(1, r0), a1)
+
 # Emit startup code building a quoted cons list right-to-left via `rt_b_cons` with GC-rooted tail.
 def xa_be_a64_q_init_list_loop(revs, stail, slot, max_slot, cmod, acc):
     if (revs is None):
@@ -30537,6 +30580,8 @@ def xa_be_a64_init_qval(qv, next_slot, max_slot, cmod, acc):
                         )(cons([sym("movz"), 0, 0, 0], __th_1))
                 )(acc)
             ]
+        elif (not al_truthy(xa_init_qvec_staged_p(next_slot, n))):
+            return xa_be_a64_init_qvec_heap(elems, n, next_slot, max_slot, cmod, acc)
         else:
             sub_slot = al_wrap((next_slot + n))
             topsl = al_wrap((sub_slot - 1))
@@ -30577,7 +30622,7 @@ def xa_be_a64_init_program_ir_as(initlbl, allowskip, cmod, top_fn, fn_lbl_map):
     nq0 = nth(0, qr)
     cmod1 = nth(1, qr)
     quocode_rev = nth(2, qr)
-    nslots = (al_wrap((nq0 + 1)) if al_num_eq((al_wrap((1 + nq0)) % 2), 1) else nq0)
+    nslots = xa_frame_slots_check((al_wrap((nq0 + 1)) if al_num_eq((al_wrap((1 + nq0)) % 2), 1) else nq0))
     tot_below = al_wrap((8 * al_wrap((1 + nslots))))
     sb_p = xa_cmod_sandbox_p(cmod1)
     _sb_fchk = (
@@ -30989,7 +31034,8 @@ def xa_be_a64_collect_lbls_into(forms, tbl):
         else:
             return xa_be_a64_collect_lbls_into(tail(forms), tbl)
 
-# Assemble the required runtime shaker roots for `_start`/trampolines, builtin closures, quotes/bigints, and optional JIT.
+# Assemble the required runtime shaker roots for `_start`/trampolines, builtin closures, quotes/bigints, and optional JIT
+# (`rt_w2p_alloc_vec_nil` and `rt_rem_slot` build a quoted vector too wide for init-frame staging in place).
 def xa_be_a64_extra_roots(cmod0c, bclo_flbls, uses_jit_p):
     base_roots = [
         "rt_gc_run",
@@ -31003,6 +31049,8 @@ def xa_be_a64_extra_roots(cmod0c, bclo_flbls, uses_jit_p):
         "rt_err_not_vec",
         "rt_fatal_str",
         "rt_b_vec",
+        "rt_rem_slot",
+        "rt_w2p_alloc_vec_nil",
         "rt_arena_unwind_to",
         "rt_arena_unwind_to_depth",
         "rt_sigaction_ign_pipe",

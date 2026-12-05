@@ -4425,6 +4425,7 @@ export function xaBeX64EmitStackGuard(frameBytes: unknown, st: unknown): unknown
 /**
  * Emit the function entry label(s), gs:[504] stack overflow guard (unless noguard), the sandbox frame-size cap and
  * fuel tick (sandbox JIT units), counted/uncounted/frameless frame setup, callee-root saves, and optional profiler hook.
+ * A counted frame whose GC slot count the GC walkers could not scan fails the compile (`xa-frame-slots-check`).
  */
 export function xaBeX64EmitPrologueOpts(fnLbl: unknown, aliases: unknown, noguardP: unknown, fr: unknown, st: unknown): unknown {
   const countedP = xaBeX64FrCountedP(fr);
@@ -4440,6 +4441,7 @@ export function xaBeX64EmitPrologueOpts(fnLbl: unknown, aliases: unknown, noguar
       ? (() => { throw new Error("Sandbox frame size limit exceeded"); })()
       : true
   );
+  const _gcFchk = (al_truthy(countedP) ? xaFrameSlotsCheck(nTot) : 0n);
   const st0 = xaBeX64EmitEntryAliases(aliases, xaBeX64Emit([0n, fnLbl], st));
   const st1a = (
     al_truthy(noguardP)
