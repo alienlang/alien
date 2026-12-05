@@ -147,7 +147,8 @@ function xaAcrDioDataIr() {
       const __th_16 = xaRtDataBclo("rt_acr_clo_io_sys_lstat", "rt_acr_io_sys_lstat", 1n, __th_15);
       const __th_17 = xaRtDataBclo("rt_acr_clo_io_sys_readlink", "rt_acr_io_sys_readlink", 1n, __th_16);
       const __th_18 = xaRtDataBclo("rt_acr_clo_io_sys_getcwd", "rt_acr_io_sys_getcwd", 0n, __th_17);
-      return xaRtDataBclo("rt_acr_clo_io_sys_readdir", "rt_acr_io_sys_readdir", 1n, __th_18);
+      const __th_19 = xaRtDataBclo("rt_acr_clo_io_sys_readdir", "rt_acr_io_sys_readdir", 1n, __th_18);
+      return xaRtDataBclo("rt_acr_clo_io_shm_ring_call", "rt_acr_io_shm_ring_call", 3n, __th_19);
     })()
   );
 }
@@ -186,7 +187,8 @@ function xaAcrDioDataLabels() {
     "rt_acr_clo_io_sys_lstat",
     "rt_acr_clo_io_sys_readlink",
     "rt_acr_clo_io_sys_getcwd",
-    "rt_acr_clo_io_sys_readdir"
+    "rt_acr_clo_io_sys_readdir",
+    "rt_acr_clo_io_shm_ring_call"
   ];
 }
 
@@ -210,7 +212,8 @@ function xaAcrDioRelocTargets() {
     "rt_acr_io_sys_lstat",
     "rt_acr_io_sys_readlink",
     "rt_acr_io_sys_getcwd",
-    "rt_acr_io_sys_readdir"
+    "rt_acr_io_sys_readdir",
+    "rt_acr_io_shm_ring_call"
   ];
 }
 
@@ -3791,6 +3794,74 @@ function xaAcrDioPoolRoutines() {
           sym("if"),
           [sym("=="), sym("op"), 19n],
           [sym("progn"), [sym("call-void"), "rt_acr_dio_exec_proc_wait", sym("job")], [sym("ret")]]
+        ],
+        [
+          sym("if"),
+          [sym("=="), sym("op"), 20n],
+          [
+            sym("let"),
+            [
+              [sym("wst"), sym("i64"), 0n],
+              [sym("spin"), sym("i64"), 4000n],
+              [sym("scnt"), sym("i64"), [sym("sym-addr"), "acr_dio_slow"]],
+              [sym("blocked"), sym("i64"), 0n]
+            ],
+            [
+              sym("while"),
+              [sym("=="), 1n, 1n],
+              [
+                sym("let*"),
+                [
+                  [sym("now"), sym("i64"), [sym("call"), "rt_w1s_now_ns"]],
+                  [
+                    sym("slice_dl"),
+                    sym("i64"),
+                    [
+                      sym("if"),
+                      [sym("or"), [sym("<"), sym("now"), 0n], [sym("<"), [sym("-"), sym("arg1"), sym("now")], 100000000n]],
+                      sym("arg1"),
+                      [sym("+"), sym("now"), 100000000n]
+                    ]
+                  ]
+                ],
+                [
+                  sym("set!"),
+                  sym("wst"),
+                  [sym("call"), "rt_w1s_shm_call_wait", sym("arg0"), sym("spin"), sym("slice_dl")]
+                ],
+                [sym("set!"), sym("spin"), 0n],
+                [sym("if"), [sym("!="), sym("wst"), 0n], [sym("break")]],
+                [
+                  sym("let"),
+                  [[sym("now2"), sym("i64"), [sym("call"), "rt_w1s_now_ns"]]],
+                  [
+                    sym("if"),
+                    [sym("or"), [sym("<"), sym("now2"), 0n], [sym(">="), sym("now2"), sym("arg1")]],
+                    [sym("break")]
+                  ]
+                ],
+                [sym("if"), [sym("!="), [sym("call"), "rt_acr_dio_cancelled", sym("job")], 0n], [sym("break")]],
+                [
+                  sym("if"),
+                  [sym("=="), sym("blocked"), 0n],
+                  [
+                    sym("progn"),
+                    [sym("set!"), sym("blocked"), 1n],
+                    [sym("xadd"), sym("i64"), [sym("i64->ptr"), sym("scnt")], 0n, 1n]
+                  ]
+                ],
+                [sym("call-void"), "rt_acr_dio_maybe_grow"]
+              ]
+            ],
+            [
+              sym("if"),
+              [sym("!="), sym("blocked"), 0n],
+              [sym("xadd"), sym("i64"), [sym("i64->ptr"), sym("scnt")], 0n, -1n]
+            ],
+            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 56n, sym("wst")],
+            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 88n, 0n],
+            [sym("ret")]
+          ]
         ]
       ]
     ],
@@ -3972,7 +4043,11 @@ function xaAcrDioPoolRoutines() {
             [
               sym("or"),
               [sym("=="), sym("op"), 14n],
-              [sym("or"), [sym("=="), sym("op"), 18n], [sym("=="), sym("op"), 19n]]
+              [
+                sym("or"),
+                [sym("=="), sym("op"), 18n],
+                [sym("or"), [sym("=="), sym("op"), 19n], [sym("=="), sym("op"), 20n]]
+              ]
             ],
             1n,
             0n
@@ -5756,6 +5831,60 @@ function xaAcrDioAbiRoutines() {
           ]
         ]
       ]
+    ],
+    [
+      sym("routine"),
+      "rt_acr_io_shm_ring_call",
+      [[sym("h"), sym("val")], [sym("req"), sym("val")], [sym("timeout_ms"), sym("val")]],
+      sym("->"),
+      [sym("val")],
+      [
+        sym("let*"),
+        [
+          [sym("act"), sym("i64"), [sym("call"), "rt_acr_current_actor"]],
+          [
+            sym("idx"),
+            sym("i64"),
+            [sym("call"), "rt_w1s_shm_call_begin", sym("h"), sym("req"), sym("timeout_ms")]
+          ]
+        ],
+        [sym("if"), [sym("<"), sym("idx"), 0n], [sym("ret"), [null]]],
+        [
+          sym("let*"),
+          [
+            [
+              sym("dl"),
+              sym("i64"),
+              [sym("call"), "rt_w1s_shm_deadline", [sym("sar"), [sym("val->i64"), sym("timeout_ms")], 3n]]
+            ],
+            [sym("wst"), sym("i64"), [sym("call"), "rt_w1s_shm_call_wait", sym("idx"), 256n, -1n]]
+          ],
+          [
+            sym("if"),
+            [sym("and"), [sym("=="), sym("wst"), 0n], [sym(">="), sym("dl"), 0n]],
+            [
+              sym("let"),
+              [[sym("job"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 128n]]]],
+              [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 16n, 20n],
+              [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 24n, sym("idx")],
+              [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 32n, sym("dl")],
+              [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 40n, 0n],
+              [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 48n, 0n],
+              [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 56n, 0n],
+              [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 88n, 0n],
+              [sym("call-void"), "rt_acr_dio_submit_and_wait", sym("act"), sym("job")],
+              [sym("set!"), sym("wst"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("job")], 56n]]
+            ]
+          ],
+          [
+            sym("tailcall"),
+            "rt_w1s_shm_call_finish",
+            [sym("sar"), [sym("val->i64"), sym("h")], 3n],
+            sym("idx"),
+            sym("wst")
+          ]
+        ]
+      ]
     ]
   ];
 }
@@ -5823,7 +5952,8 @@ function xaAcrDioExpectedSigs() {
     ["rt_acr_io_proc_spawn", ["val"], ["val"]],
     ["rt_acr_io_proc_write", ["val", "val"], ["val"]],
     ["rt_acr_io_proc_read_line", ["val"], ["val"]],
-    ["rt_acr_io_proc_wait", ["val"], ["val"]]
+    ["rt_acr_io_proc_wait", ["val"], ["val"]],
+    ["rt_acr_io_shm_ring_call", ["val", "val", "val"], ["val"]]
   ];
 }
 
@@ -5859,7 +5989,12 @@ function xaAcrDioBcloFnLbls(fnLblMap) {
     __th_16
   );
   const __th_18 = xaSbPut("__acr_b_sys_getcwd", ["rt_acr_io_sys_getcwd", "rt_acr_clo_io_sys_getcwd", 0n], __th_17);
-  return xaSbPut("__acr_b_sys_readdir", ["rt_acr_io_sys_readdir", "rt_acr_clo_io_sys_readdir", 1n], __th_18);
+  const __th_19 = xaSbPut("__acr_b_sys_readdir", ["rt_acr_io_sys_readdir", "rt_acr_clo_io_sys_readdir", 1n], __th_18);
+  return xaSbPut(
+    "__acr_b_shm_ring_call",
+    ["rt_acr_io_shm_ring_call", "rt_acr_clo_io_shm_ring_call", 3n],
+    __th_19
+  );
 }
 
 /** Construct the combined ACR runtime + dirty I/O manifest for compilation & verification. */

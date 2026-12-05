@@ -573,6 +573,7 @@
                                   "t09_work_stealing"
                                   "t10_pool_fsgsbase_churn"
                                   "t11_dirty_io_nonblocking"
+                                  "t31_acr_shm_ring_dio"
                                   "t15_small_stack_deep_equal"
                                   "t16_guard_headroom"
                                   "t27_large_frame_stack_guard"
