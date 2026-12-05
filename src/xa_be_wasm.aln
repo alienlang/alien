@@ -53,7 +53,7 @@
 ;; Base address of the static data image (runtime + user data).
 (def xa-be-wasm-data-base () 2240512)
 
-;; Size of the non-moving host FFI exchange arena placed right after static data.
+;; Initial extent of the non-moving host FFI exchange arena, placed right after static data.
 (def xa-be-wasm-ffi-size () 4194304)
 
 ;; Maximum linear memory pages (256 MiB ceiling).
@@ -2839,7 +2839,13 @@
       ((equal nm "rt_clone_thread")
        (list nil (xa-obj-wasm-i64-const -38 nil)))
       ((equal nm "rt_wasm_memory_size")
-       (list nil (->> nil (xa-obj-wasm-memory-size) (xa-obj-wasm-op 173))))
+       ;; An embedding host can also grow the exported memory. Resync checked accesses even if we need no grow.
+       (list (list 126)
+         (->> nil
+           (xa-obj-wasm-memory-size) (xa-obj-wasm-op 173) (xa-obj-wasm-local-tee 0)
+           (xa-obj-wasm-i64-const 16) (xa-obj-wasm-op 134)
+           (xa-obj-wasm-i64-const 4096) (xa-obj-wasm-op 125) (xa-obj-wasm-global-set (xa-be-wasm-g-memlim))
+           (xa-obj-wasm-local-get 0))))
       ((equal nm "rt_wasm_memory_grow")
        (list (list 127)
          (->> nil
@@ -2994,47 +3000,92 @@
     ((null rvt) (->> acc (xa-obj-wasm-i32-const 1) (xa-obj-wasm-global-set (xa-be-wasm-g-mvn)) (xa-obj-wasm-i64-const 7)))
     (t (xa-be-wasm-conv rvt 126 acc))))
 
-;; FFI exchange arena allocator (first-fit free list, 16-byte granular) backing alien_wasm_alloc/free.
+;;; The exchange starts at 4 MiB and grows from the linear-memory tail shared with mmap. The 256 MiB
+;;; instance limit includes runtime/heap, static data, and headers. Hosts must refresh views after growth.
+;; Allocate contiguous, non-moving FFI blocks and return 0 if no range can satisfy a request.
 (def xa-be-wasm-rt-ffi-routines ()
   '(
+    ;; Claim a block and leave any aligned remainder (including a header-only fragment) on the free list.
+    (routine "rt_wasm_ffi_take" ((h i64) (sz i64) (avail i64) (link i64) (next i64)) -> (i64)
+      (attrs noguard)
+      (if (u> avail sz)
+        (let ((rem i64 (+ h sz)))
+          (store i64 (i64->ptr rem) 0 next)
+          (store i64 (i64->ptr rem) 8 (- avail sz))
+          (store i64 (i64->ptr link) 0 rem))
+        (store i64 (i64->ptr link) 0 next))
+      (store i64 (i64->ptr h) 8 (or sz 1))
+      (ret (+ h 16)))
+
+    ;; Extend the newest extent when contiguous; otherwise link a new extent with its own bounds.
+    (routine "rt_wasm_ffi_grow" ((sz i64) (last i64) (last-link i64)) -> (i64)
+      (attrs noguard)
+      (let* ((head i64 (sym-addr "rt_wasm_ffi_free_head"))
+             (extent-cell i64 (sym-addr "rt_wasm_ffi_extent"))
+             (extent i64 (load i64 (i64->ptr extent-cell) 0))
+             (end i64 (load i64 (i64->ptr extent) 8))
+             (mm i64 (sym-addr "rt_wasm_mm_brk"))
+             (brk i64 (load i64 (i64->ptr mm) 0))
+             (h i64 (+ brk 16))
+             (link i64 last))
+        (if (== brk end)
+          (progn
+            (set! h brk)
+            (if (!= last head)
+              (if (== (+ last (load i64 (i64->ptr last) 8)) brk)
+                (progn (set! h last) (set! link last-link))))))
+        (let* ((need i64 (and (+ h sz 65535) -65536))
+               (top i64 (shl (call "rt_wasm_memory_size") 16)))
+          ;; The memory section enforces the 4096-page maximum. Failure changes no allocator state.
+          (if (u> need top)
+            (if (< (call "rt_wasm_memory_grow" (shr (- need top) 16)) 0) (ret 0)))
+          (if (!= brk end)
+            (progn
+              (store i64 (i64->ptr brk) 0 extent)
+              (store i64 (i64->ptr extent-cell) 0 brk)
+              (set! extent brk)))
+          (store i64 (i64->ptr extent) 8 need)
+          (store i64 (i64->ptr mm) 0 need)
+          (ret (call "rt_wasm_ffi_take" h sz (- need h) link 0)))))
+
+    ;; Allocate first fit across the existing extents before claiming more linear memory.
     (routine "rt_wasm_ffi_alloc" ((n i64)) -> (i64)
       (attrs noguard)
       (if (<= n 0) (set! n 16))
       (let* ((sz i64 (+ (and (+ n 15) -16) 16))
              (prev i64 (sym-addr "rt_wasm_ffi_free_head"))
+             (prev-link i64 prev)
              (cur i64 (load i64 (i64->ptr prev) 0)))
         (while (!= cur 0)
           (let ((csz i64 (load i64 (i64->ptr cur) 8))
                 (nxt i64 (load i64 (i64->ptr cur) 0)))
-            (if (u>= csz sz)
-              (progn
-                (if (u>= (- csz sz) 16)
-                  (let ((rem i64 (+ cur sz)))
-                    (store i64 (i64->ptr rem) 0 nxt)
-                    (store i64 (i64->ptr rem) 8 (- csz sz))
-                    (store i64 (i64->ptr prev) 0 rem))
-                  (store i64 (i64->ptr prev) 0 nxt))
-                (store i64 (i64->ptr cur) 8 (or sz 1))
-                (ret (+ cur 16))))
+            (if (u>= csz sz) (ret (call "rt_wasm_ffi_take" cur sz csz prev nxt)))
+            (set! prev-link prev)
             (set! prev cur)
             (set! cur nxt)))
-        (ret 0)))
+        (ret (call "rt_wasm_ffi_grow" sz prev prev-link))))
 
     ;; Return a matching live block to the address-ordered free list and merge either neighbor.
     (routine "rt_wasm_ffi_free" ((p i64) (n i64)) -> ()
       (attrs noguard)
-      (let* ((base i64 (sym-addr "rt_wasm_ffi_base"))
-             (lim i64 (sym-addr "rt_wasm_ffi_limit")))
-        (if (or (u< p (+ base 16)) (u>= p lim) (!= (and p 15) 0)) (ret))
+      (let ((base i64 (sym-addr "rt_wasm_ffi_base")))
+        (if (or (u< p (+ base 32)) (!= (and p 15) 0)) (ret))
         (if (<= n 0) (set! n 16))
         (let* ((h i64 (- p 16))
                (sz i64 (+ (and (+ n 15) -16) 16))
                (end i64 (+ h sz))
+               (extent i64 (load i64 (i64->ptr (sym-addr "rt_wasm_ffi_extent")) 0))
                (head i64 (sym-addr "rt_wasm_ffi_free_head"))
                (prev i64 head)
                (cur i64 (load i64 (i64->ptr head) 0))
                (left-sz i64 0))
-          (if (or (u> end lim) (!= (load i64 (i64->ptr h) 8) (or sz 1))) (ret))
+          ;; Extents are newest/highest first. Never read a candidate header outside its extent,
+          ;; including managed mmap ranges between extents and the extent headers themselves.
+          (while (and (!= extent 0) (u< h (+ extent 16)))
+            (set! extent (load i64 (i64->ptr extent) 0)))
+          (if (== extent 0) (ret))
+          (if (u> end (load i64 (i64->ptr extent) 8)) (ret))
+          (if (!= (load i64 (i64->ptr h) 8) (or sz 1)) (ret))
           (while (and (!= cur 0) (u< cur h))
             (set! prev cur)
             (set! cur (load i64 (i64->ptr cur) 0)))
@@ -3252,8 +3303,11 @@
               (xa-obj-wasm-i32-const tc) (xa-obj-wasm-i64-const tc) (xa-obj-wasm-mem 55 3 0)
               (xa-obj-wasm-i32-const (+ tc 504)) (xa-obj-wasm-i64-const 266240) (xa-obj-wasm-mem 55 3 0)
               (xa-be-wasm-addr32 "rt_wasm_mm_brk" 0) (xa-be-wasm-addr64 "rt_wasm_mmap_base" 0) (xa-obj-wasm-mem 55 3 0)
-              (xa-be-wasm-addr32 "rt_wasm_ffi_free_head" 0) (xa-be-wasm-addr64 "rt_wasm_ffi_base" 0) (xa-obj-wasm-mem 55 3 0)
-              (xa-be-wasm-addr32 "rt_wasm_ffi_base" 0) (xa-obj-wasm-i64-const (xa-be-wasm-ffi-size)) (xa-obj-wasm-mem 55 3 8)
+              ;; The initial extent has no predecessor. Its 16-byte header precedes the first free block.
+              (xa-be-wasm-addr32 "rt_wasm_ffi_extent" 0) (xa-be-wasm-addr64 "rt_wasm_ffi_base" 0) (xa-obj-wasm-mem 55 3 0)
+              (xa-be-wasm-addr32 "rt_wasm_ffi_base" 0) (xa-be-wasm-addr64 "rt_wasm_ffi_limit" 0) (xa-obj-wasm-mem 55 3 8)
+              (xa-be-wasm-addr32 "rt_wasm_ffi_free_head" 0) (xa-be-wasm-addr64 "rt_wasm_ffi_base" 16) (xa-obj-wasm-mem 55 3 0)
+              (xa-be-wasm-addr32 "rt_wasm_ffi_base" 16) (xa-obj-wasm-i64-const (- (xa-be-wasm-ffi-size) 16)) (xa-obj-wasm-mem 55 3 8)
               (xa-obj-wasm-i64-const (xa-be-wasm-shadow-hi)) (xa-obj-wasm-global-set (xa-be-wasm-g-ssp))
               (xa-obj-wasm-i64-const 0) (xa-obj-wasm-global-set (xa-be-wasm-g-fp))
               (xa-obj-wasm-i64-const 0) (xa-obj-wasm-i64-const 0)
@@ -3510,6 +3564,7 @@
   (list (list 50)
         (list 0 "rt_wasm_mm_free") (list 46 0)
         (list 0 "rt_wasm_mm_brk") (list 46 0)
+        (list 0 "rt_wasm_ffi_extent") (list 46 0)
         (list 0 "rt_wasm_ffi_free_head") (list 46 0)
         (list 0 "rt_wasm_tail_argv") (list 49 8192)
         (list 0 "rt_wasm_image_end")))
