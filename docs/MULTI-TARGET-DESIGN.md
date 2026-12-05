@@ -135,10 +135,15 @@ Alien's source `i64` type enforces a **61-bit signed fixnum** guard (`[-2^60, 2^
 - `(ffi-ptr-null? p)` (`int -> bool`, pure): returns `(= p 0)`.
 - `(ffi-ptr-add p off)` (`int int -> int`, `!ffi`): rejects `p == 0`, checks 64-bit wraparound overflow, returns `p + off`.
 - `(ffi-read-bytes ptr len)` (`int i64 -> u8-vec`, `!ffi`): checks `ptr != 0`, `0 <= len <= 268435456` (256 MiB), copies into immutable Alien `u8-vec`.
-- `(ffi-write-bytes ptr cap bytes)` (`int i64 u8-vec -> i64`, `!ffi`): checks `ptr != 0`, `(len bytes) <= cap`, copies into `ptr`, returns `(len bytes)`.
+- `(ffi-write-bytes ptr cap bytes)` (`int i64 (or u8-vec str) -> i64`, `!ffi`): checks `ptr != 0`, `(len bytes) <= cap`, copies into `ptr`, returns `(len bytes)`. Accepts both `u8-vec` and `str` (zero intermediate copy for Alien strings).
 - `(ffi-read-str ptr len)` (`int i64 -> str`, `!ffi`): checks `ptr != 0`, `0 <= len <= 268435456`, copies into Alien `str`.
 - `(ffi-read-cstr ptr max-len)` (`int i64 -> (? str)`, `!ffi`): returns `nil` if `ptr == 0`; else scans up to `min(max-len, 16 MiB)` for NUL (traps if unterminated) and returns copied Alien `str`.
-- `(ffi-read-i64 ptr off)` / `(ffi-write-i64 ptr off val)` / `(ffi-read-f64 ptr off)` / `(ffi-write-f64 ptr off val)` (`!ffi`): null-checked (`ptr != 0`) and wrap-checked (`ptr + off`) scalar foreign loads/stores (explicitly unsafe foreign memory ops; C caller owns pointer validity).
+- `(ffi-read-i64 ptr off)` / `(ffi-write-i64 ptr off val)` / `(ffi-read-f64 ptr off)` / `(ffi-write-f64 ptr off val)` (`!ffi`): null-checked (`ptr != 0`) and wrap-checked (`ptr + off`) scalar foreign loads/stores. Inline fast path (fixnum pointer + fixnum offset) eliminates helper call overhead; `ffi-read-i64` boxes full 64-bit signed values outside `[-2^60, 2^60-1]` cleanly via `rt_i64_to_val`.
+- `(ffi-read-u8 ptr off) -> int` / `(ffi-write-u8 ptr off b) -> nil` (`!ffi`): unsigned 1-byte foreign load/store (`b` in `[0, 255]`). Same inline fast path.
+- `(ffi-memcpy dst src n) -> int` / `(ffi-memset dst byte n) -> int` (`!ffi`): raw foreign `memcpy`/`memset` with null and `0 <= n <= 268435456` (256 MiB) checks; returns `n`.
+- `(ffi-read-f64-vec ptr n) -> f64-vec` / `(ffi-write-f64-vec ptr cap v) -> int` (`!ffi`): bulk `memcpy` of `n` doubles into / from an Alien `f64-vec` (`0 <= n <= 33554432`).
+- `(ffi-read-f64-vec-into! dst ptr n) -> !f64-vec` (`!ffi`): zero-alloc in-place `memcpy` into a unique `!f64-vec` `dst` when `n == (f64-vec-len dst)`.
+- `(ffi-read-i64-vec ptr n) -> i64-vec` / `(ffi-write-i64-vec ptr cap v) -> int` (`!ffi`): bulk `memcpy` of `n` i64s into / from an Alien `i64-vec`.
 
 ### 3.3 Top-Level Forms & Validation Rules
 
