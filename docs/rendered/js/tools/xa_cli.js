@@ -11110,15 +11110,14 @@ function xacTypedVecHeadP(s) {
 }
 
 /**
- * Check whether every argument of a user-declared parameterized type parses, allowing an effect argument
- * (`(Router !io)`, `(Router !pure)`, `(Router !e)`) wherever the declaration binds an effect parameter.
+ * Check whether every argument of a user-declared parameterized type parses, allowing effect arguments
+ * (`(Router !io)`, `(Router !pure)`, `(Router !e)`, `(Handler ())`, `(Handler (!io !fs))`) where bound.
  */
 /** @param {unknown} xs @param {XacStrIntMap} tmap @returns {boolean} */
 function xacTargListP(xs, tmap) {
   if ((xs === null)) {
     return true;
-  } else if ((pairp(xs) &&
-    (al_truthy(xacFnEffSymP(head(xs), true)) || al_truthy(xacTypeExprP(head(xs), tmap))))) {
+  } else if ((pairp(xs) && (al_truthy(xacFnEffSyntaxP(head(xs))) || al_truthy(xacTypeExprP(head(xs), tmap))))) {
     return xacTargListP(tail(xs), tmap);
   } else {
     return null;

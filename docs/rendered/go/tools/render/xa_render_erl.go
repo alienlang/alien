@@ -3711,7 +3711,9 @@ func xarErlRenderStruct(form any, env any, stbl any, doc any, annotate any) (any
 	cm := xarErlEnvCurmod(env)
 	rname := xarErlFlatFnName(snameRaw, cm, kw, stbl)
 	modCtx := xarEnvToModCtx(xarEnvWithMod(xarEnvEmpty("py"), cm, xarErlEnvAliases(env), xarErlEnvUnqual(env)))
-	fields := xarStructFieldsCtx(form, stbl, xarTparamStrsToSet(tparams, map[any]any{}), modCtx)
+	tpset := xarTparamStrsToSet(tparams, map[any]any{})
+	stblTp := xarStblWithHdrParams(stbl, tpset, tparams0)
+	fields := xarStructFieldsCtx(form, stblTp, tpset, modCtx)
 	fentries := xarErlStructFieldPairs(fields, kw, nil)
 	fatoms := xarErlPairCdrs(fentries, nil)
 	ann := func() any { if alTruthy(annotate) { return xarErlAnnotateLine(form) }; return "" }()
@@ -3799,8 +3801,9 @@ func xarErlRenderData(form any, env any, stbl any, doc any, annotate any) any {
 	cm := xarErlEnvCurmod(env)
 	tatom := xarErlFlatFnName(tnameRaw, cm, kw, stbl)
 	tpset := xarTparamStrsToSet(tparams, map[any]any{})
+	stblTp := xarStblWithHdrParams(stbl, tpset, tparams0)
 	tvars := xarErlTparamsVars(tparams, nil)
-	vstrs := xarErlDataVariantsTypes(alTail(alTail(form)), env, stbl, tpset, nil)
+	vstrs := xarErlDataVariantsTypes(alTail(alTail(form)), env, stblTp, tpset, nil)
 	ann := func() any { if alTruthy(annotate) { return xarErlAnnotateLine(form) }; return "" }()
 	rhs := func() any { if (vstrs == nil) { return "none()" }; return stringJoin(vstrs, " | ") }()
 	return alCat(ann, doc, "%% -type ", tatom, "(", stringJoin(tvars, ", "), ") :: ", rhs, ".\n\n")
@@ -4162,7 +4165,7 @@ func xarErlCollectTypeAliasesLoop(forms any, env any, stbl any, posPfx any, idx 
 						nidx,
 						builtins,
 						alPut(seen, taKey, true),
-						alCons([]any{taKey, posKey, tparams, alHead(alTail(alTail(f))), env}, acc),
+						alCons([]any{taKey, posKey, tparams, alHead(alTail(alTail(f))), env, tparams0}, acc),
 					)
 				}
 			} else {
@@ -4182,11 +4185,13 @@ func xarErlFilterSafeOnce(entries any, stbl any, safeSet any, nextSet any, dropp
 		tparams := alAt(e, 2)
 		target := alAt(e, 3)
 		eenv := alAt(e, 4)
+		tparams0 := func() any { if (alLen(e) > 5) { return alAt(e, 5) }; return tparams }()
 		if (!(alHas(safeSet, taKey))) {
 			return xarErlFilterSafeOnce(alTail(entries), stbl, safeSet, nextSet, dropped)
 		} else {
 			tpset := func() any { if (tparams == nil) { return nil }; return xarTparamStrsToSet(tparams, map[any]any{}) }()
-			if alTruthy(xarErlTypeSafeP(target, eenv, stbl, tpset, safeSet)) {
+			stblTp := xarStblWithHdrParams(stbl, tpset, tparams0)
+			if alTruthy(xarErlTypeSafeP(target, eenv, stblTp, tpset, safeSet)) {
 				return xarErlFilterSafeOnce(alTail(entries), stbl, safeSet, alPut(nextSet, taKey, true), dropped)
 			} else {
 				return xarErlFilterSafeOnce(alTail(entries), stbl, safeSet, nextSet, true)
@@ -4235,7 +4240,7 @@ func xarErlRenderTypeAlias(form any, env any, stbl any, doc any, annotate any, p
 	cm := xarErlEnvCurmod(env)
 	tatom := xarErlFlatFnName(tnameRaw, cm, kw, stbl)
 	tpset := func() any { if (tparams == nil) { return nil }; return xarTparamStrsToSet(tparams, map[any]any{}) }()
-	stblTp := xarStblWithTpset(stbl, tpset)
+	stblTp := xarStblWithHdrParams(stbl, tpset, tparams0)
 	tvars := xarErlAliasTparamsVars(tparams, targetTy, nil)
 	rhs := xarErlRenderType(targetTy, env, stblTp, tpset)
 	ann := func() any { if alTruthy(annotate) { return xarErlAnnotateLine(form) }; return "" }()

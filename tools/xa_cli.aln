@@ -7198,12 +7198,12 @@ $me\" ] || exit 2; exit 0; fi; exit 1"))
   (or (equal s "f64-vec") (equal s "i64-vec") (equal s "f32-vec")
       (equal s "i32-vec") (equal s "u8-vec")))
 
-;; Check whether every argument of a user-declared parameterized type parses, allowing an effect argument
-;; (`(Router !io)`, `(Router !pure)`, `(Router !e)`) wherever the declaration binds an effect parameter.
+;; Check whether every argument of a user-declared parameterized type parses, allowing effect arguments
+;; (`(Router !io)`, `(Router !pure)`, `(Router !e)`, `(Handler ())`, `(Handler (!io !fs))`) where bound.
 (def xac-targ-list-p ((xs any) (tmap xac-StrIntMap)) -> bool
   (cond
     ((null xs) t)
-    ((and (pairp xs) (or (xac-fn-eff-sym-p (car xs) t) (xac-type-expr-p (car xs) tmap)))
+    ((and (pairp xs) (or (xac-fn-eff-syntax-p (car xs)) (xac-type-expr-p (car xs) tmap)))
      (xac-targ-list-p (cdr xs) tmap))
     (t nil)))
 
