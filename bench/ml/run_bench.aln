@@ -398,18 +398,26 @@
   (or (null keys)
       (and (not (null (j/jget-f64 m (car keys) nil))) (has-metrics m (cdr keys)))))
 
-;; Prevents missing Alien measurements from being printed as fabricated zeroes.
+;; Checks the exact integer launch counts consumed by the Markdown formatter, not just numeric fields.
+(def- has-launch-counts ((m any)) -> bool
+  (let ((unfused (j/jget-int m "unfused_ops" nil))
+        (fused (j/jget-int m "fused_launches" nil)))
+    (and (not (null unfused)) (>= unfused 0) (not (null fused)) (>= fused 0))))
+
+;; Prevents missing or malformed Alien measurements from being printed as fabricated zeroes.
 (def- alien-report-complete-p ((data (map str any))) -> bool
-  (let ((w (j/jget-map data "workloads" nil)))
+  (let* ((w (j/jget-map data "workloads" nil))
+         (fused (j/jget-map w "fused_rmsnorm_gelu_block" nil))
+         (cold (j/jget-map w "cold_compile_plan" nil)))
     (and (has-metrics (j/jget-map w "gemm_f32_256" nil)
                       '("median_ms" "gflops" "batch_median_ms" "batch_gflops"))
          (has-metrics (j/jget-map w "minigpt_step_small" nil) '("median_ms" "tok_per_sec"))
-         (has-metrics (j/jget-map w "fused_rmsnorm_gelu_block" nil)
-                      '("eager_median_ms" "fused_median_ms" "speedup" "unfused_ops" "fused_launches" "compile_ms"))
+         (has-metrics fused '("eager_median_ms" "fused_median_ms" "speedup" "compile_ms"))
+         (has-launch-counts fused)
          (has-metrics (j/jget-map w "gpt2_kv_decode" nil)
                       '("kv_ms_per_tok" "kv_tok_per_sec" "recompute_ms_per_tok" "recompute_tok_per_sec"))
-         (has-metrics (j/jget-map w "cold_compile_plan" nil)
-                      '("first_cold_ms" "median_ms" "unfused_ops" "fused_launches")))))
+         (has-metrics cold '("first_cold_ms" "median_ms"))
+         (has-launch-counts cold))))
 
 ;; Validates both child reports before publishing files or printing measured comparisons.
 (def- finish-bench ((repo-dir str) (backend str) (device i64) (iters i64) (warmup i64)

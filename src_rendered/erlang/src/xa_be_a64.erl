@@ -14918,7 +14918,11 @@ end),
             HcaseRefs = xa_air_ra_bridge_hcase_refs_insts(Insts, 0, Ni, Bmap, Bpvids, Vmap, nil, nil),
             Trefs = xa_air_ra_bridge_blk_refs_loop(TmArgs, Bmap, Bpvids, Vmap, nil, nil),
             AbnSuccs = maps:get(I, AbnEdgesM, nil),
-            Succs = xa_air_ra_iset_from_list(xa_append_fast(AbnSuccs, xa_append_fast(al_car(HcaseRefs), al_car(Trefs)))),
+            NormSuccs = xa_air_ra_iset_from_list(xa_append_fast(al_car(HcaseRefs), al_car(Trefs))),
+            Succs = case (AbnSuccs =:= nil orelse AbnSuccs =:= []) of
+                true -> NormSuccs;
+                false -> xa_air_ra_iset_union(AbnSuccs, NormSuccs)
+            end,
             Ecs = xa_append_fast(al_cdr(HcaseRefs), al_cdr(Trefs)),
             CeTargets = case (not ((BodyFmask band 64) =:= 0)) of
                 true -> xa_air_ra_bridge_catch_enters_insts(Insts, 0, Ni, Bmap, nil);
@@ -14938,7 +14942,10 @@ end),
                 _ ->
                     (not ((AllFmask band 1) =:= 0))
             end,
-            Mblk = xa_air_ra_mk_mblk_hc(I, Bname, ColdP, HandlerP, Params, Minsts, Succs, Ecs, CeTargets),
+            Mblk = case (AbnSuccs =:= nil orelse AbnSuccs =:= []) of
+                true -> xa_air_ra_mk_mblk_hc(I, Bname, ColdP, HandlerP, Params, Minsts, Succs, Ecs, CeTargets);
+                false -> xa_air_ra_mk_mblk_hca(I, Bname, ColdP, HandlerP, Params, Minsts, Succs, Ecs, CeTargets, NormSuccs)
+            end,
             xa_be_a64_mir_blocks_loop(
                 Blocks,
                 al_wrap((I + 1)),

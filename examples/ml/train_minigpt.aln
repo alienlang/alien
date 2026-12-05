@@ -30,12 +30,15 @@
     t
     (error (cat "ASSERTION FAILED: " name))))
 
-;; Parses a CLI flag value (--flag val) from args, returning default-val if absent.
-(def cli-get (args flag default-val)
+;; Launch arguments default only when the option is absent, not when its value is missing.
+(def- cli-get ((args (list str)) (flag str)) -> (? str)
   (cond
-    ((or (null args) (null (cdr args))) default-val)
-    ((equal (car args) flag) (car (cdr args)))
-    (t (cli-get (cdr args) flag default-val))))
+    ((null args) nil)
+    ((equal (car args) flag)
+     (if (null (cdr args))
+       (error (cat "Missing value for " flag))
+       (car (cdr args))))
+    (t (cli-get (cdr args) flag))))
 
 ;; Returns t if backend is one of "cpu", "cuda", or "auto".
 (def valid-backend-p (b)
@@ -253,12 +256,12 @@
 ;; Entry point for the MiniGPT training demo; supports --backend, --device, and --steps.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((args (cdr (sys-argv)))
-         (backend (cli-get args "--backend" "cpu"))
+         (backend (or (cli-get args "--backend") "cpu"))
          (_vb (assert-true (cat "valid --backend (cpu|cuda|auto), got " backend)
                            (valid-backend-p backend)))
-         (raw-device (cli-get args "--device" nil))
+         (raw-device (cli-get args "--device"))
          (device (if (null raw-device) 0 (parse-int-flag "--device" raw-device 0)))
-         (total-steps (parse-int-flag "--steps" (cli-get args "--steps" "50") 1))
+         (total-steps (parse-int-flag "--steps" (or (cli-get args "--steps") "50") 1))
          (rt-bin (assert-ok "rt-build-daemon" (rt/rt-build-daemon "." nil)))
          (sess (assert-ok "rt-start"
                  (if (null raw-device)

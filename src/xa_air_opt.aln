@@ -743,15 +743,17 @@
 
 ;; Start RPO at entry, with bounded dense scratch space and a sparse fallback for larger CFGs.
 (def- xa-air-opt-rpo-dense (blocks blkidx scan-insts-p succs)
-  (let ((s0 (xa-air-opt-succs-at succs 0 blocks blkidx scan-insts-p))
-        (nb (vec-len blocks)))
-    (cond
-      ((null s0) (list 0))
-      ((fx<= nb (xa-air-opt-dense-cap))
-       (xa-air-opt-rpo-dfs-dense 0 s0 nil (i64-vec-set (i64-vec-make nb 0) 0 1) nil blocks blkidx scan-insts-p succs))
-      (t
-       (let ((sm (if (null succs) (xa-air-opt-rpo-succs blocks 1 nb blkidx scan-insts-p (put (map) 0 s0)) succs)))
-         (xa-air-v-dfs-rpo-loop (list (cons 0 s0)) (put (map) 0 t) nil sm))))))
+  (let ((nb (vec-len blocks)))
+    (if (fx<= nb 0)
+      nil
+      (let ((s0 (xa-air-opt-succs-at succs 0 blocks blkidx scan-insts-p)))
+        (cond
+          ((null s0) (list 0))
+          ((fx<= nb (xa-air-opt-dense-cap))
+           (xa-air-opt-rpo-dfs-dense 0 s0 nil (i64-vec-set (i64-vec-make nb 0) 0 1) nil blocks blkidx scan-insts-p succs))
+          (t
+           (let ((sm (if (null succs) (xa-air-opt-rpo-succs blocks 1 nb blkidx scan-insts-p (put (map) 0 s0)) succs)))
+             (xa-air-v-dfs-rpo-loop (list (cons 0 s0)) (put (map) 0 t) nil sm))))))))
 
 ;; Computes reachable RPO ordering and block-to-RPO-rank map from entry block 0, skipping instruction scans when no handler exists.
 (def xa-air-opt-blks-rpo-opt (blocks blkidx has-hnd)
@@ -9601,7 +9603,9 @@
              (xa-air-opt-st-check (not (null (car e2e-lv))) "e2e-l-verify")
              (xa-air-opt-st-check (and (not (null (car eff-v)))
                                        (not (null fn-eff-unpriv))
-                                       (fx= (xa-air-fn-effects fn-eff-unpriv) 127)) "l-unpriv-callrt-no-eff-forge")))
+                                       (fx= (xa-air-fn-effects fn-eff-unpriv) 127)) "l-unpriv-callrt-no-eff-forge")
+             (xa-air-opt-st-check (let ((er (xa-air-opt-blks-rpo-opt (vec) nil nil)))
+                                    (and (null (car er)) (fx= (map-len (cdr er)) 0))) "rpo-empty-blocks")))
          (fails (xa-air-opt-st-collect-fails checks nil)))
     (if (null fails)
       (list t "xa-air-opt-selftest" (xa-list-len checks))

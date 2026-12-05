@@ -2609,9 +2609,9 @@ pub fn xrt_run_examples_work(st: Val, cfg: Val, work: Val, jobs: Val) -> Val {
     let script_path = cfg.get("script-path");
     let env_s = vec![cons("PATH", script_path)];
     let ex_jobs = vec![
-        xrt_cmd_job("example: hello_pure.aln", "", vec!["build/alien", "--file", "examples/hello_pure.aln", "--run", "demo"], env_s, wd, None),
+        xrt_cmd_job("example: hello_pure.aln", "", vec!["build/alien", "--strict-types", "--file", "examples/hello_pure.aln", "--run", "demo"], env_s, wd, None),
         xrt_cmd_job("example: macros_demo.aln", "", vec!["build/alien", "--lib-dir", "lib", "--file", "examples/macros_demo.aln", "--run", "demo"], env_s, wd, None),
-        xrt_cmd_job("example: multicore_actors.aln", "", vec!["build/alien", "--file", "examples/multicore_actors.aln", "--run", "demo"], env_s, wd, None),
+        xrt_cmd_job("example: multicore_actors.aln", "", vec!["build/alien", "--strict-types", "--file", "examples/multicore_actors.aln", "--run", "demo"], env_s, wd, None),
         xrt_mk_job(sym("ex-remote-jit"), "example: remote_jit_tcp.aln", "", vec![repo, need_cd, script_path, work]),
         xrt_mk_job(sym("ex-tcp-actors"), "example: tcp_actors.aln", "", vec![repo, need_cd, script_path, work])
     ];
