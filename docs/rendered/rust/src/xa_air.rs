@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 532 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 546 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -799,6 +799,31 @@ pub fn xa_air_cap_allowed_p(req: Val, allowed: Val) -> bool {
     }
 }
 
+/// Named target capability-deny bitmasks derived directly from canonical capability bits (io=1..ffi=512).
+pub fn xa_tgt_cap_deny_ios() -> i64 {
+    (xa_air_cap_bit("exec") | xa_air_cap_bit("jit"))
+}
+
+/// Return the Windows x64 denied capability bitmask (!jit until W^X JIT support is added).
+pub fn xa_tgt_cap_deny_win64() -> i64 {
+    xa_air_cap_bit("jit")
+}
+
+/// Return the Android NDK denied capability bitmask (!exec | !actors | !jit).
+pub fn xa_tgt_cap_deny_android() -> i64 {
+    (xa_air_cap_bit("exec") | (xa_air_cap_bit("actors") | xa_air_cap_bit("jit")))
+}
+
+/// Reject capabilities without a runtime implementation on browser wasm32.
+pub fn xa_tgt_cap_deny_wasm_unknown() -> i64 {
+    (xa_air_cap_bit("try") | (xa_air_cap_bit("fs-ro") | (xa_air_cap_bit("fs-rw") | (xa_air_cap_bit("net") | (xa_air_cap_bit("exec") | (xa_air_cap_bit("actors") | xa_air_cap_bit("jit")))))))
+}
+
+/// WASI implements stdio and clocks but not filesystem access or xa-try, so use the same deny mask.
+pub fn xa_tgt_cap_deny_wasm_wasi() -> i64 {
+    xa_tgt_cap_deny_wasm_unknown()
+}
+
 /// Lookup canonical target descriptor (name isa os obj-fmt sym-pfx macho-plat caps-deny impl-chain) or nil.
 pub fn xa_tgt_lookup(raw_name: Val) -> Val {
     if (!stringp(raw_name)) {
@@ -814,7 +839,7 @@ pub fn xa_tgt_lookup(raw_name: Val) -> Val {
                 "",
                 0,
                 0,
-                vec!["x86-64-linux", "linux", "x86-64", "portable"]
+                vec!["x86-64-linux", "linux-glibc", "linux", "linux-kernel", "x86-64", "portable"]
             ]
         } else if ((s == "aarch64-linux") || (s == "arm64-linux") || (s == "aarch64")) {
             vec![
@@ -825,7 +850,7 @@ pub fn xa_tgt_lookup(raw_name: Val) -> Val {
                 "",
                 0,
                 0,
-                vec!["aarch64-linux", "linux", "aarch64", "portable"]
+                vec!["aarch64-linux", "linux-glibc", "linux", "linux-kernel", "aarch64", "portable"]
             ]
         } else if ((s == "aarch64-apple-darwin") || (s == "arm64-apple-darwin") || (s == "arm64-macos")) {
             vec![
@@ -846,7 +871,7 @@ pub fn xa_tgt_lookup(raw_name: Val) -> Val {
                 "macho64",
                 "_",
                 2,
-                80,
+                xa_tgt_cap_deny_ios(),
                 vec!["aarch64-apple-ios", "ios", "apple", "aarch64", "portable"]
             ]
         } else if ((s == "aarch64-apple-ios-sim") || (s == "arm64-ios-sim")) {
@@ -857,8 +882,66 @@ pub fn xa_tgt_lookup(raw_name: Val) -> Val {
                 "macho64",
                 "_",
                 7,
-                80,
+                xa_tgt_cap_deny_ios(),
                 vec!["aarch64-apple-ios-sim", "ios-sim", "ios", "apple", "aarch64", "portable"]
+            ]
+        } else if ((s == "aarch64-linux-android") || (s == "arm64-android") || (s == "android-arm64")) {
+            vec![
+                "aarch64-linux-android",
+                "aarch64",
+                "android",
+                "elf64",
+                "",
+                0,
+                xa_tgt_cap_deny_android(),
+                vec!["aarch64-linux-android", "android", "linux-kernel", "aarch64", "portable"]
+            ]
+        } else if ((s == "x86-64-linux-android") || (s == "x86_64-linux-android") || (s == "android-x64")) {
+            vec![
+                "x86-64-linux-android",
+                "x86-64",
+                "android",
+                "elf64",
+                "",
+                0,
+                xa_tgt_cap_deny_android(),
+                vec!["x86-64-linux-android", "android", "linux-kernel", "x86-64", "portable"]
+            ]
+        } else if ((s == "x86-64-pc-windows-msvc") ||
+            (s == "x86_64-pc-windows-msvc") ||
+            (s == "x86-64-windows") ||
+            (s == "win64")) {
+            vec![
+                "x86-64-pc-windows-msvc",
+                "x86-64",
+                "windows",
+                "coff64",
+                "",
+                0,
+                xa_tgt_cap_deny_win64(),
+                vec!["x86-64-pc-windows-msvc", "windows", "x86-64", "portable"]
+            ]
+        } else if ((s == "wasm32-unknown-unknown") || (s == "wasm32") || (s == "wasm32-web")) {
+            vec![
+                "wasm32-unknown-unknown",
+                "wasm32",
+                "wasm",
+                "wasm32",
+                "",
+                0,
+                xa_tgt_cap_deny_wasm_unknown(),
+                vec!["wasm32-unknown-unknown", "wasm32", "portable"]
+            ]
+        } else if ((s == "wasm32-wasi") || (s == "wasm32-wasip1")) {
+            vec![
+                "wasm32-wasi",
+                "wasm32",
+                "wasi",
+                "wasm32",
+                "",
+                0,
+                xa_tgt_cap_deny_wasm_wasi(),
+                vec!["wasm32-wasi", "wasi", "wasm32", "portable"]
             ]
         } else {
             None
@@ -871,32 +954,32 @@ pub fn xa_tgt_name(td: Val) -> Val {
     nth(0, td)
 }
 
-/// Return the ISA string ("x86-64" or "aarch64") of a target descriptor.
+/// Return the ISA string ("x86-64", "aarch64", or "wasm32") of a target descriptor.
 pub fn xa_tgt_isa(td: Val) -> Val {
     nth(1, td)
 }
 
-/// Return the OS string ("linux", "darwin", "ios", or "ios-sim") of a target descriptor.
+/// Return the OS string ("linux", "darwin", "ios", "ios-sim", "android", "windows", "wasm", or "wasi").
 pub fn xa_tgt_os(td: Val) -> Val {
     nth(2, td)
 }
 
-/// Return the object format string ("elf64" or "macho64") of a target descriptor.
+/// Return the object format string ("elf64", "macho64", "coff64", or "wasm32") of a target descriptor.
 pub fn xa_tgt_obj_fmt(td: Val) -> Val {
     nth(3, td)
 }
 
-/// Return the C symbol prefix string ("" on Linux, "_" on Apple) of a target descriptor.
+/// Return the C symbol prefix string ("" on Linux/Android/Win64/Wasm32, "_" on Apple).
 pub fn xa_tgt_sym_pfx(td: Val) -> Val {
     nth(4, td)
 }
 
-/// Return the Mach-O LC_BUILD_VERSION platform ID (0 Linux, 1 macOS, 2 iOS, 7 iOS-sim).
+/// Return the Mach-O LC_BUILD_VERSION platform ID (0 non-Apple, 1 macOS, 2 iOS, 7 iOS-sim).
 pub fn xa_tgt_macho_plat(td: Val) -> Val {
     nth(5, td)
 }
 
-/// Return the bitmask of capabilities denied at compile time on this target (e.g. !jit|!exec on iOS).
+/// Return the bitmask of capabilities denied at compile time on this target.
 pub fn xa_tgt_caps_deny(td: Val) -> Val {
     nth(6, td)
 }
@@ -921,9 +1004,57 @@ pub fn xa_tgt_ios_p(td: Val) -> Val {
     ((nth(2, td) == "ios") || (nth(2, td) == "ios-sim"))
 }
 
-/// Return true when target descriptor represents Linux (x86-64 or AArch64).
+/// Return true when target descriptor represents pure GNU/static Linux (x86-64 or AArch64).
 pub fn xa_tgt_linux_p(td: Val) -> Val {
     (nth(2, td) == "linux")
+}
+
+/// Return true when target descriptor represents Android NDK (aarch64 or x86-64).
+pub fn xa_tgt_android_p(td: Val) -> Val {
+    (nth(2, td) == "android")
+}
+
+/// Return true when target descriptor uses the Linux kernel ABI (Linux or Android).
+pub fn xa_tgt_linux_kernel_p(td: Val) -> Val {
+    al_or(xa_tgt_linux_p(td), || xa_tgt_android_p(td))
+}
+
+/// Return true when target descriptor represents Windows x64.
+pub fn xa_tgt_windows_p(td: Val) -> Val {
+    (nth(2, td) == "windows")
+}
+
+/// Return true when target descriptor uses the Windows x64 ABI.
+pub fn xa_tgt_win64_abi_p(td: Val) -> Val {
+    (if al_truthy(xa_tgt_x64_p(td)) { xa_tgt_windows_p(td) } else { None })
+}
+
+/// Return true when x86-64 target pins r15 as TC instead of gs: (Windows x64 and x86-64 Android).
+pub fn xa_tgt_tc_r15_p(td: Val) -> Val {
+    al_or(
+        xa_tgt_win64_abi_p(td),
+        || (if al_truthy(xa_tgt_x64_p(td)) { xa_tgt_android_p(td) } else { None })
+    )
+}
+
+/// Return true when target descriptor uses the WebAssembly 32-bit ISA.
+pub fn xa_tgt_wasm_p(td: Val) -> Val {
+    (nth(1, td) == "wasm32")
+}
+
+/// Return true when target descriptor represents WASI Preview 1 (wasm32-wasi).
+pub fn xa_tgt_wasi_p(td: Val) -> Val {
+    (nth(2, td) == "wasi")
+}
+
+/// Return true when target descriptor emits ELF64 relocatable objects.
+pub fn xa_tgt_elf_p(td: Val) -> Val {
+    (nth(3, td) == "elf64")
+}
+
+/// Return true when target descriptor emits PE/COFF x86-64 relocatable objects.
+pub fn xa_tgt_coff_p(td: Val) -> Val {
+    (nth(3, td) == "coff64")
 }
 
 /// Return true when target descriptor uses the x86-64 ISA.

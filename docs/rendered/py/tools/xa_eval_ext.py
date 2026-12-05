@@ -7229,6 +7229,8 @@ def xae_eval_special_d(hd, args, lenv, genv, d: int):
             return (head(args), genv)
         else:
             return xae_raise("quote expects 1 arg")
+    elif al_equal(__xar_case_k, sym("ffi-callback")):
+        return xae_raise(("FFI error: cannot execute ffi-callback '" + (str(head(args)) if (pairp(args) and symbolp(head(args))) else "?") + "' in alien-eval interpreter (static C callbacks are an opaque !ffi effect; compile with --out-obj)"))
     elif al_equal(__xar_case_k, sym("let")):
         if ((not pairp(args)) or (not pairp(tail(args)))):
             return xae_raise("Malformed let")

@@ -630,6 +630,7 @@
       (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local")
       (equal hn "struct") (equal hn "defstruct") (equal hn "data") (equal hn "module")
       (equal hn "import") (equal hn "export") (equal hn "extern-c") (equal hn "export-c")
+      (equal hn "ffi-callback") (equal hn "c-fn")
       (equal hn "setq") (equal hn "defvar")
       (equal hn "while") (equal hn "with-arena") (equal hn "catch-return")
       (equal hn "return-val") (equal hn "values") (equal hn "future")
@@ -7686,6 +7687,9 @@
         all-fold)
       (xaf-st-unchanged "ffi-extern-c-export-c-cap-preserve"
         "(extern-c c-hypot \"hypot\" ((x f64) (y f64)) -> f64)\n(def my-norm ((x f64) (y f64)) -> f64 !ffi\n  (c-hypot x y))\n(def pure-add ((a i64) (b i64)) -> i64\n  (+ a b))\n(export-c \"exact_add\" pure-add ((a i64) (b i64)) -> i64)\n"
+        all-fold)
+      (xaf-st-unchanged "ffi-v2-c-fn-ffi-callback-preserve"
+        "(extern-c c-apply \"c_apply\" ((f (c-fn ((a i64) (b i64)) -> i64)) (x i64)) -> i64)\n(def add2 ((a i64) (b i64)) -> i64\n  (+ a b))\n(def run ((x i64)) -> i64 !ffi\n  (let* ((cb (ffi-callback add2 ((a i64) (b i64)) -> i64))\n         (r (c-apply cb x)))\n    (c-apply (ffi-callback add2 ((a i64) (b i64)) -> i64) r)))\n"
         all-fold))))
 
 ;; Self-test suite covering Wave-T9A typing features: closed unions `(or ...)`, typed actors `(pid M)`,
