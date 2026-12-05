@@ -239524,7 +239524,7 @@ WE U2 ^ !WE0 xA8w
 
     ;; Make the ring owner of a closing fd's home shard sp (of every worker shard once fd moved off a ring with
     ;; undrained cancels) run all cancels taken so far: the owner here, others on a request, a nudge and a wait.
-    ;; req = 0 only serves this worker's own queued work.
+    ;; req = 0 only serves this worker's own queued work. A poisoned ring is retired at once, outside the lock.
     (routine "rt_acr_uring_close_sync" ((sp i64) (moved i64) (req i64)) -> ()
       (attrs noguard)
       (let ((shs i64 (load-acq i64 (i64->ptr (sym-addr "acr_reactor_wshards")) 0))
@@ -239534,7 +239534,8 @@ WE U2 ^ !WE0 xA8w
           (let ((sb i64 (if (== moved 0) sp (+ shs (shl i 7)))) (r i64 0) (tk i64 0) (own i64 0) (bad i64 0))
             (call-void "rt_spin_lock" sb)
             (set! r (if (== (load i64 (i64->ptr sb) 64) 0) 0 (load i64 (i64->ptr sb) 48)))
-            (if (and (!= r 0) (!= (load i64 (i64->ptr r) 232) 0) (== (load-acq i64 (i64->ptr r) 216) 0))
+            (set! bad (if (and (!= r 0) (!= (load-acq i64 (i64->ptr r) 216) 0)) 1 0))
+            (if (and (== bad 0) (!= r 0) (!= (load i64 (i64->ptr r) 232) 0))
               (progn
                 (if (and (!= req 0) (!= (load i64 (i64->ptr r) 296) (load i64 (i64->ptr r) 288)))
                   (progn (store-rel i64 (i64->ptr r) 312 1) (set! tk (load i64 (i64->ptr r) 288))))
@@ -239648,25 +239649,24 @@ WE U2 ^ !WE0 xA8w
         (if (or (== base 0) (> want (load-acq i64 (i64->ptr (sym-addr "acr_reactor_nwshards")) 0))) (ret 0))
         (if (and (== (load i64 (i64->ptr sp) 64) 0) (!= (load i64 (i64->ptr sp) 40) 0)) (ret 0))
         (if (!= (load i64 (i64->ptr (call "rt_acr_reactor_fdwt_ptr" fd)) 0) 0) (ret 0))
-        (let* ((stp i64 (call "rt_acr_reactor_fdst_ptr" fd))
+        (let* ((stp i64 (call "rt_acr_reactor_fdst_ptr" fd)) (wt i64 (load i64 (i64->ptr stp) 24))
                (st i64 (zext i64 (load i32 (i64->ptr stp) 0))) (r i64 (if (== (load i64 (i64->ptr sp) 64) 0) 0 (load i64 (i64->ptr sp) 48)))
                (nsb i64 (if (== want 0)
                           (call "rt_acr_reactor_default_shard" fd)
                           (+ base (shl (- want 1) 7)))))
           ;; A new multishot on the destination samples readiness again. Preserve the
           ;; two-wait hysteresis used by epoll, except for native main leaving a sole worker.
-          (if (!= (load i64 (i64->ptr stp) 24) 0)
+          (if (and (!= wt 0) (!= want 0) (< (shr cell 8) 1))
+            (progn (store-rel i64 (i64->ptr hp) 0 (+ cell 256)) (ret 0)))
+          (if (and (!= wt 0) (!= (call "rt_acr_uring_forget_locked" sp fd) 0)) (ret 3))
+          ;; Sticky bit 5 makes the final close drain every ring while this one may still pin the file, also once a
+          ;; kill or a terminal CQE forgot the watch. Change the epoch: a drain token must not skip sampling readiness.
+          (if (or (!= wt 0) (and (!= r 0) (== (and st 128) 0)))
             (progn
-              (if (and (!= want 0) (< (shr cell 8) 1))
-                (progn (store-rel i64 (i64->ptr hp) 0 (+ cell 256)) (ret 0)))
-              (if (!= (call "rt_acr_uring_forget_locked" sp fd) 0) (ret 3))
-              ;; Sticky bit 5 makes the final close drain every ring while this one may still pin the file.
-              ;; Change the epoch before dropping the old home: a drain token must not skip sampling readiness.
               (store i32 (i64->ptr stp) 0
                 (trunc i32 (or (and st -224) (if (and (!= r 0) (!= (load i64 (i64->ptr r) 296) (load i64 (i64->ptr r) 288))) 32 0))))
-              (store-rel i32 (i64->ptr stp) 4 (trunc i32 (+ (zext i64 (load i32 (i64->ptr stp) 4)) 1)))
-              (store-rel i64 (i64->ptr hp) 0 want)
-              (ret 1)))
+              (store-rel i32 (i64->ptr stp) 4 (trunc i32 (+ (zext i64 (load i32 (i64->ptr stp) 4)) 1)))))
+          (if (!= wt 0) (progn (store-rel i64 (i64->ptr hp) 0 want) (ret 1)))
           (if (== (and st 128) 0)
             (let ((nws i64 (load-acq i64 (i64->ptr (sym-addr "acr_reactor_nwshards")) 0)))
               (if (or (== want 0) (<= nws 1))
