@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 941 fns, 0 structs | 107 effectful]
+// [Alien pure view (rust) | 956 fns, 0 structs | 109 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -1963,6 +1963,242 @@ pub fn xa_jit_host_kind(symalist: Val, air_x64_p: Val) -> Val {
     }
 }
 
+/// Embedded-stdlib functions a demand-compiled `--jit-aln` unit keeps as roots: every hook the whole-program JIT
+/// shake keeps (`xa-shake-mod`), the variadic `apply` proper-list guard, and the AIR builds' hook-mask roots
+/// (`xa-air-std-roots`), since lowering may call them by label; a root the program does not define is ignored.
+pub fn xa_jit_aln_std_roots(mod_: Val, uforms: Val) -> Val {
+    let aot = xa_air_std_roots(None, xa_air_needed_hook_mask(uforms, None, None), xa_cmod_trace_fn(mod_));
+    cons(
+        "xa-std-proper-list-p",
+        cons(
+            "xa-std-parse-lisp",
+            cons(
+                "xa-std-format-sexp",
+                cons("xa-std-format-program", cons("xa-std-sort-keys", cons("xa-std-f64-parse", aot)))
+            )
+        )
+    )
+}
+
+/// Restrict a fully checked JIT module to the functions reachable from `entry`, the top-level forms and the stdlib
+/// roots (BFS over the call graph, as AIR builds shake); lowering and codegen then see only the kept functions.
+pub fn xa_jit_aln_demand_shake(mod_: Val, uforms: Val, entry: Val) -> Val {
+    let r0 = xa_shake_seed_names(xa_jit_aln_std_roots(mod_, uforms), xa_cmod_xcmfuns(mod_), None, None);
+    xa_shake_mod_finish(mod_, vec![entry], r0)
+}
+
+/// True when the module declares an `extern-c` or `export-c` binding. The x86-64 JIT host links no FFI runtime, so such
+/// a unit keeps the whole-program compile and fails exactly as it does, unreachable FFI calls included.
+pub fn xa_jit_aln_ffi_p(mod_: Val) -> Val {
+    let ffi = xa_cmod_ffi(mod_);
+    (pairp(ffi) && ((!head(ffi).is_none()) || (!tail(ffi).is_none())))
+}
+
+/// Scan instructions `i..n-1` of one AIR block: nil on a `call.ext`/`call.ext.raw` (an FFI call the JIT cannot link),
+/// else `need` extended with the name of every `call.rt` runtime target.
+pub fn xa_jit_aln_scan_insts(insts: Val, i: Val, n: Val, need: Val) -> Val {
+    if (i >= n) {
+        need
+    } else {
+        let ins = xa_air_v_inst_at(insts, i);
+        let op = xa_air_inst_op(ins);
+        if ((op == "call.ext") || (op == "call.ext.raw")) {
+            None
+        } else if (op == "call.rt") {
+            let a0 = head(xa_air_inst_args(ins));
+            let nm = (if (pairp(a0) && al_eq(head(a0), sym("imm-sym"))) { nth(1, a0) } else { None });
+            xa_jit_aln_scan_insts(insts, al_wrap((i + 1)), n, (if (stringp(nm) && (!need.contains_key(nm))) { map_put(need, nm, true) } else { need }))
+        } else {
+            xa_jit_aln_scan_insts(insts, al_wrap((i + 1)), n, need)
+        }
+    }
+}
+
+/// Scan blocks `i..n-1` of one AIR function with `xa-jit-aln-scan-insts` (nil stays nil).
+pub fn xa_jit_aln_scan_blks(blks: Val, i: Val, n: Val, need: Val) -> Val {
+    if need.is_none() {
+        None
+    } else if (i >= n) {
+        need
+    } else {
+        let insts = xa_air_blk_insts(xa_air_v_blk_at(blks, i));
+        xa_jit_aln_scan_blks(blks, al_wrap((i + 1)), n, xa_jit_aln_scan_insts(insts, 0, xa_air_v_ninsts(insts), need))
+    }
+}
+
+/// Scan every function of a lowered AIR module: the set of `call.rt` target names, or nil on an FFI call.
+pub fn xa_jit_aln_scan_fns(fns: Val, need: Val) -> Val {
+    if need.is_none() {
+        None
+    } else if fns.is_none() {
+        need
+    } else {
+        let blks = xa_air_fn_blocks(head(fns));
+        xa_jit_aln_scan_fns(tail(fns), xa_jit_aln_scan_blks(blks, 0, xa_air_v_nblks(blks), need))
+    }
+}
+
+/// `vec` or `map` when quoted datum `qv` is a cons headed by the `__xa_vec_lit` / `__xa_map_lit` literal tag that
+/// `xa-init-build-qval` decodes, else nil.
+pub fn xa_jit_aln_qtag(qv: Val) -> Val {
+    if (pairp(qv) && symbolp(head(qv))) {
+        let s = head(qv).to_string();
+        if (s == "__xa_vec_lit") {
+            sym("vec")
+        } else if (s == "__xa_map_lit") {
+            sym("map")
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Push the elements of a quoted list spine and its tail onto `stk`, stopping like `xa-qpair-split` at a cell headed
+/// by a literal tag (the init builder decodes that tail as a vector or map literal).
+pub fn xa_jit_aln_qspine(xs: Val, stk: Val) -> Val {
+    if (!pairp(xs)) {
+        cons(xs, stk)
+    } else if (!xa_jit_aln_qtag(xs).is_none()) {
+        cons(xs, stk)
+    } else {
+        xa_jit_aln_qspine(tail(xs), cons(head(xs), stk))
+    }
+}
+
+/// Push the entries of a quoted map literal's pair list onto `stk`, or `bad` unless it is a proper list whose every
+/// entry builds a cons (`rt_b_map_from_pairs` raises "Expected pair" at JIT init on anything else; conservative).
+pub fn xa_jit_aln_qmap_entries(pairs: Val, stk: Val) -> Val {
+    if pairs.is_none() {
+        stk
+    } else if (!pairp(pairs)) {
+        sym("bad")
+    } else if ((!pairp(head(pairs))) || (!xa_jit_aln_qtag(head(pairs)).is_none())) {
+        sym("bad")
+    } else {
+        xa_jit_aln_qmap_entries(tail(pairs), cons(head(pairs), stk))
+    }
+}
+
+/// True when every quoted datum on `stk` (normalized as `xa-cmod-add-quote` receives it) builds at JIT init without
+/// error: the atoms `xa-init-build-qval` accepts, proper `__xa_vec_lit` element lists, list spines and map literals
+/// whose entries are conses. Anything else is reported unsafe.
+pub fn xa_jit_aln_qv_ok_p(stk: Val) -> Val {
+    if stk.is_none() {
+        true
+    } else {
+        let qv = head(stk);
+        let rest = tail(stk);
+        if (qv.is_none() || numberp(qv) || stringp(qv) || symbolp(qv) || f64p(qv)) {
+            xa_jit_aln_qv_ok_p(rest)
+        } else if (!pairp(qv)) {
+            None
+        } else {
+            let __xar_case_k = xa_jit_aln_qtag(qv);
+            if __xar_case_k == sym("vec") {
+                if (xa_chk_plen(tail(qv), 0) < 0) {
+                    None
+                } else {
+                    xa_jit_aln_qv_ok_p(xa_append_fast(tail(qv), rest))
+                }
+            } else if __xar_case_k == sym("map") {
+                let s2 = xa_jit_aln_qmap_entries(tail(qv), rest);
+                if al_eq(s2, sym("bad")) {
+                    None
+                } else {
+                    xa_jit_aln_qv_ok_p(s2)
+                }
+            } else {
+                xa_jit_aln_qv_ok_p(xa_jit_aln_qspine(qv, rest))
+            }
+        }
+    }
+}
+
+/// True when elements `i..n-1` of a typed-vector data payload are all fixnums.
+pub fn xa_jit_aln_tvec_loop(v: Val, i: Val, n: Val) -> Val {
+    if (i >= n) {
+        true
+    } else if al_truthy({
+        let x = al_vec_ref(v, i);
+        (if numberp(x) { xa_fixnum_fits(x) } else { None })
+    }) {
+        xa_jit_aln_tvec_loop(v, al_wrap((i + 1)), n)
+    } else {
+        None
+    }
+}
+
+/// True when every data item of a lowered module (`(label kind payload)`) is one the x86-64 backend emits and the JIT
+/// init builds without error: quoted pair/vector/map literals pass `xa-jit-aln-qv-ok-p`, typed-vector payloads are nil
+/// or vectors of fixnums, and other kinds never fail.
+pub fn xa_jit_aln_data_ok_p(items: Val) -> Val {
+    if items.is_none() {
+        true
+    } else {
+        let it = head(items);
+        let kind = nth(1, it);
+        let payload = nth(2, it);
+        let ok = (if ((kind == "pair") || (kind == "vec") || (kind == "map")) { xa_jit_aln_qv_ok_p(vec![xa_be_x64_norm_qval(payload)]) } else { (if ((kind == "u8-vec") || (kind == "i32-vec") || (kind == "i64-vec")) { if payload.is_none() {
+            true
+        } else {
+            (if vecp(payload) { xa_jit_aln_tvec_loop(payload, 0, payload.len()) } else { None })
+        } } else { true }) });
+        if al_truthy(ok) {
+            xa_jit_aln_data_ok_p(tail(items))
+        } else {
+            None
+        }
+    }
+}
+
+/// True when the whole module, lowered for diagnostics, holds something whose codegen, linking or init could fail:
+/// an FFI call, a `call.rt` target missing from the host JIT symbol table, or quoted/typed-vector data the init could
+/// reject. Such a unit keeps the whole-program compile, so unreachable code fails exactly as it does there.
+pub fn xa_jit_aln_whole_p(hmod: Val, symalist: Val) -> Val {
+    let need = xa_jit_aln_scan_fns(xa_air_mod_funcs(hmod), HashMap::new());
+    if need.is_none() {
+        true
+    } else if (!al_truthy(xa_jit_aln_data_ok_p(xa_air_mod_data(hmod)))) {
+        true
+    } else if (need.len() == 0) {
+        None
+    } else {
+        (!((xa_be_x64_jit_ext_need(symalist, need, HashMap::new())).len() == need.len()))
+    }
+}
+
+/// Demand-driven x86-64 compile of the top-level `--jit-aln <file> --call <entry>` unit. The whole program goes through
+/// the front end and (when the shake drops anything) the same AIR lowering call the whole-program compile makes, so
+/// every front-end and lowering diagnostic fires in code that never runs. A unit with FFI declarations, or whose
+/// lowered module `xa-jit-aln-whole-p` flags (codegen, link or init failures the shaken compile would skip), takes
+/// the whole-program compile; otherwise only the functions that `entry` and the top-level forms reach are lowered for
+/// codegen, optimized, register-allocated and JIT-compiled.
+// !caps: (!jit !io !try)
+pub fn xa_jit_aln_compile_x64(forms: Val, symalist: Val, jitvbase: Val, entry: Val) -> Val {
+    let fr = xa_be_x64_jit_frontend(forms);
+    let full = head(fr);
+    let kept = xa_jit_aln_demand_shake(full, tail(fr), entry);
+    if (xa_list_len(xa_cmod_xcmfunord(kept)) == xa_list_len(xa_cmod_xcmfunord(full))) {
+        xa_be_x64_compile_jit_from_cmod(kept, symalist, jitvbase)
+    } else if al_truthy(xa_jit_aln_ffi_p(full)) {
+        xa_be_x64_compile_jit_from_cmod(full, symalist, jitvbase)
+    } else {
+        let lr = xa_air_l_lower_mod_cmod_opts(
+            full,
+            xa_air_pick_top_fn(xa_cmod_xcmfuns(full), 0),
+            vec!["jit", true, None]
+        );
+        let hmod = (if al_truthy(xa_air_err_p(lr)) { panic!("{}", tail(lr)) } else { tail(lr) });
+        if al_truthy(xa_jit_aln_whole_p(hmod, symalist)) {
+            xa_be_x64_compile_jit_from_cmod(full, symalist, jitvbase)
+        } else {
+            xa_be_x64_compile_jit_from_cmod(kept, symalist, jitvbase)
+        }
+    }
+}
+
 /// W^X JIT entry the runtime looks up by name: compile user forms into a relocatable code/data payload at `jitvbase`
 /// with the AIR backend matching the host runtime's architecture marker; raises when the host carries no marker.
 // !caps: (!jit !io !try)
@@ -1972,6 +2208,26 @@ pub fn xa_jit_compile(forms: Val, symalist: Val, jitvbase: Val) -> Val {
         xa_be_a64_compile_jit(forms, symalist, jitvbase)
     } else if __xar_case_k == sym("air-x64") {
         xa_be_x64_compile_jit(forms, symalist, jitvbase)
+    } else {
+        panic!("{}", "xa-jit-compile: the JIT host runtime carries no architecture marker");
+    }
+}
+
+/// W^X JIT entry `rt_w2s_jit_cli_exec` alone calls (out of band, by export name) for the top-level
+/// `--jit-aln <file> --call <entry>` unit; nested `xa-jit-call` compiles and source forms cannot reach it. The x86-64
+/// backend compiles only what `entry` and the top-level forms reach (`xa-jit-aln-compile-x64`); AArch64 compiles the
+/// whole program.
+// !caps: (!jit !io !try)
+pub fn xa_jit_compile_demand(forms: Val, symalist: Val, jitvbase: Val, entry: Val) -> Val {
+    let __xar_case_k = xa_jit_host_kind(symalist, None);
+    if __xar_case_k == sym("air-a64") {
+        xa_be_a64_compile_jit(forms, symalist, jitvbase)
+    } else if __xar_case_k == sym("air-x64") {
+        if (stringp(entry) && (entry.len() > 0)) {
+            xa_jit_aln_compile_x64(forms, symalist, jitvbase, entry)
+        } else {
+            xa_be_x64_compile_jit(forms, symalist, jitvbase)
+        }
     } else {
         panic!("{}", "xa-jit-compile: the JIT host runtime carries no architecture marker");
     }

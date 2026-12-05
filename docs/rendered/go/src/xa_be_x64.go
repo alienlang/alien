@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 836 fns, 0 structs | 3 effectful]
+// [Alien pure view (go) | 858 fns, 0 structs | 4 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -54,6 +54,7 @@ func alEqual(a, b any) bool { // structural equality
 		return alEq(a, b)
 	}
 }
+func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
 func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
 func alShl(a, b int64) int64 { return int64(uint64(a) << (uint(b) & 63)) }
@@ -27933,6 +27934,58 @@ func xaBeX64JitCollectIrsLbls(irs any, tbl any) any {
 	}
 }
 
+// Add to `need` every string label that a label-referencing opcode in the normalized list `insts` names and the unit
+// does not define: `jmp`/`jmps`/`call`/`mov-ripr`/`quad-label` keep it in slot 1, `jcc`/`jccs`/`lea-rip`/`mov-rrip`
+// in slot 2 (exactly the forms `xa-be-x64-jit-rw-ins` and `xa-be-x64-jit-rewrite-data` resolve against the host).
+func xaBeX64JitNeedLbls(insts any, localLbls any, need any) any {
+	if (insts == nil) {
+		return need
+	} else {
+		ins := alHead(insts)
+		lbl := func() any {
+			__xar_case_k := alHead(ins)
+			switch __xar_case_k {
+			case 7, 8, 9, 17, 47:
+				return nth(1, ins)
+			case 5, 6, 15, 16:
+				return nth(2, ins)
+			default:
+				return nil
+			}
+		}()
+		return xaBeX64JitNeedLbls(
+			alTail(insts),
+			localLbls,
+			func() any { if (stringp(lbl) && (!(alHas(localLbls, lbl))) && (!(alHas(need, lbl)))) { return alPut(need, lbl, true) }; return need }(),
+		)
+	}
+}
+
+// Collect the external labels referenced by every normalized function IR in `irs`.
+func xaBeX64JitNeedIrs(irs any, localLbls any, need any) any {
+	if (irs == nil) {
+		return need
+	} else {
+		return xaBeX64JitNeedIrs(alTail(irs), localLbls, xaBeX64JitNeedLbls(alHead(irs), localLbls, need))
+	}
+}
+
+// Bind the host symbols a unit references to their `rt_jit_symtab` addresses in one pass over the alist. Only names in
+// `need` are inserted (a later duplicate wins, as in a full-table build), so a unit pays one hash probe per host
+// symbol instead of two full 1,100+ entry map builds; the result is both the external table and the assembler seed.
+func xaBeX64JitExtNeed(symalist any, need any, tbl any) any {
+	if (symalist == nil) {
+		return tbl
+	} else {
+		ent := alHead(symalist)
+		return xaBeX64JitExtNeed(
+			alTail(symalist),
+			need,
+			func() any { if alHas(need, alHead(ent)) { return alPut(tbl, alHead(ent), alTail(ent)) }; return tbl }(),
+		)
+	}
+}
+
 // Normalize every function IR in `irs` to numeric opcodes, preserving order.
 func xaBeX64JitNormIrs(irs any, acc any) any {
 	if (irs == nil) {
@@ -28141,7 +28194,9 @@ func xaBeX64JitStreamIrs(irs any, jc any, nextId any, venMap any, venRev any, ss
 }
 
 // Link user, init, and top-level IR plus data into a W^X JIT package at `jitvbase`: user functions precede
-// `xa_init_program` (the backtrace symbolization bound), top-level code and far veneers follow it.
+// `xa_init_program` (the backtrace symbolization bound), top-level code and far veneers follow it. The host-symbol
+// table holds only the externals the unit references (per call, so nothing is shared or stale across threads or
+// units); it doubles as the assembler seed since no referenced external is a unit-local label.
 func xaBeX64EmitJit(uIrs any, initIr any, topIrs any, udata any, symalist any, jitvbase any) any {
 	uN := xaBeX64JitNormIrs(uIrs, nil)
 	initN := xaNormInsts(initIr)
@@ -28154,9 +28209,16 @@ func xaBeX64EmitJit(uIrs any, initIr any, topIrs any, udata any, symalist any, j
 		__th_4 := xaBeX64JitCollectIrsLbls(topN, __th_3)
 		return xaBeX64JitCollectLbls(udataN, __th_4)
 	}()
-	extTbl := xaBeX64JitExtTbl(symalist, map[any]any{})
+	need := func() any {
+		__th_1 := map[any]any{}
+		__th_2 := xaBeX64JitNeedIrs(uN, localLbls, __th_1)
+		__th_3 := xaBeX64JitNeedLbls(initN, localLbls, __th_2)
+		__th_4 := xaBeX64JitNeedIrs(topN, localLbls, __th_3)
+		return xaBeX64JitNeedLbls(udataN, localLbls, __th_4)
+	}()
+	extTbl := func() any { if (alLen(need) == 0) { return map[any]any{} }; return xaBeX64JitExtNeed(symalist, need, map[any]any{}) }()
 	jc := []any{localLbls, extTbl, jitvbase}
-	sst0 := xaStreamNew(0, xaBeX64JitSeedTbl(symalist, localLbls, nil))
+	sst0 := xaStreamNew(0, extTbl)
 	r1 := xaBeX64JitStreamIrs(uN, jc, 0, map[any]any{}, nil, sst0)
 	r2 := xaBeX64JitStreamIrs([]any{initN}, jc, nth(1, r1), nth(2, r1), nth(3, r1), nth(0, r1))
 	r3 := xaBeX64JitStreamIrs(topN, jc, nth(1, r2), nth(2, r2), nth(3, r2), nth(0, r2))
@@ -28197,9 +28259,9 @@ func xaBeX64JitInitProgramIr(cmod any, topFn any, fnLblMap any) any {
 	return alCons(smod3, xaPeepholeForMod(reverse(b7), smod3))
 }
 
-// Compile AIR-L functions to peepholed x86-64 IR lists (`o2-peep-p`: the AOT O2 peephole used for non-sandbox
-// user code, else the module peephole), threading cmod intern tables; returns (irs . cmod).
-func xaBeX64JitCompileIrs(funcs any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, o2PeepP any, target any, acc any) any {
+// Compile AIR-L functions to peepholed x86-64 IR lists one after another (`o2-peep-p`: the AOT O2 peephole used for
+// non-sandbox user code, else the module peephole), threading cmod intern tables; returns (irs . cmod).
+func xaBeX64JitCompileIrsSeq(funcs any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, o2PeepP any, target any, acc any) any {
 	if (funcs == nil) {
 		return alCons(reverse(acc), cmod)
 	} else {
@@ -28211,7 +28273,7 @@ func xaBeX64JitCompileIrs(funcs any, fnLblMap any, dataMap any, cmod any, fastRa
 			cmod1 := xaBeX64CmodResetHot(nth(1, payload))
 			ir := nth(0, payload)
 			opt := func() any { if alTruthy(o2PeepP) { return xaPeepholeO2(ir) }; return xaPeepholeForMod(ir, cmod1) }()
-			return xaBeX64JitCompileIrs(
+			return xaBeX64JitCompileIrsSeq(
 				alTail(funcs),
 				fnLblMap,
 				dataMap,
@@ -28223,6 +28285,349 @@ func xaBeX64JitCompileIrs(funcs any, fnLblMap any, dataMap any, cmod any, fastRa
 				alCons(opt, acc),
 			)
 		}
+	}
+}
+
+// Label-id span reserved for each parallel JIT codegen chunk (chunk k counts up from `id0 + (k+1) * span`), so worker
+// labels never collide; a chunk that would outgrow it fails closed in `xa-be-x64-jit-par-merge`.
+func xaBeX64JitParSpan() any {
+	return 10000000
+}
+
+// Worker cmod for one chunk: the fork-time module (its intern maps resolve what earlier code interned) with empty code,
+// cold code, intern order lists, quotes and data, and the chunk's private label-id base.
+func xaBeX64JitParCmod(mod any, baseId any) any {
+	v := alTail(alTail(alTail(mod)))
+	return alCons(nil, alCons(nil, alCons(baseId, alPut(alPut(alPut(alPut(alPut(v, 7, nil), 9, nil), 11, nil), 12, nil), 13, nil))))
+}
+
+// `pmap-vec` worker: compile one contiguous chunk of functions in order, exactly as the sequential loop would from the
+// fork-time module; returns #(irs symord strord bigord quos data cold base-id final-id), the lists holding only
+// what the chunk added (newest first).
+func xaBeX64JitParChunk(task any) any {
+	r := xaBeX64JitCompileIrsSeq(
+		alAt(task, 1),
+		alAt(task, 3),
+		alAt(task, 4),
+		alAt(task, 2),
+		alAt(task, 5),
+		alAt(task, 6),
+		alAt(task, 7),
+		xaAirRaTargetX64(),
+		nil,
+	)
+	cm := alTail(r)
+	return []any{
+		alHead(r),
+		xaCmodXcmsymord(cm),
+		xaCmodXcmstrord(cm),
+		xaCmodXcmbigord(cm),
+		xaCmodXcmquos(cm),
+		xaCmodXcmdata(cm),
+		xaCmodXcmcold(cm),
+		alAt(task, 0),
+		xaCmodXcmid(cm),
+	}
+}
+
+// Build the contiguous, order-preserving chunk tasks from the chunk lists of `xa-be-x64-jit-par-split`.
+func xaBeX64JitParTasks(chunks any, k any, id0 any, cmod any, fnLblMap any, dataMap any, fastRaP any, checkP any, o2PeepP any, acc any) any {
+	if (chunks == nil) {
+		return xaAirListToVec(reverse(acc))
+	} else {
+		base := alWrap((id0 + alWrap((alWrap((k + 1)) * xaBeX64JitParSpan()))))
+		return xaBeX64JitParTasks(
+			alTail(chunks),
+			alWrap((k + 1)),
+			id0,
+			cmod,
+			fnLblMap,
+			dataMap,
+			fastRaP,
+			checkP,
+			o2PeepP,
+			alCons([]any{
+				base,
+				alHead(chunks),
+				xaBeX64JitParCmod(cmod, base),
+				fnLblMap,
+				dataMap,
+				fastRaP,
+				checkP,
+				o2PeepP,
+			}, acc),
+		)
+	}
+}
+
+// Codegen cost proxy of one AIR-L function: its instruction count plus one per block.
+func xaBeX64JitFnWeightLoop(blks any, i any, n any, acc any) any {
+	if (i >= n) {
+		return acc
+	} else {
+		return xaBeX64JitFnWeightLoop(
+			blks,
+			alWrap((i + 1)),
+			n,
+			alWrap((acc + alWrap((1 + xaAirVNinsts(xaAirBlkInsts(xaAirVBlkAt(blks, i))))))),
+		)
+	}
+}
+
+// Weights of `funcs` in order.
+func xaBeX64JitFnWeights(funcs any, acc any) any {
+	if (funcs == nil) {
+		return reverse(acc)
+	} else {
+		blks := xaAirFnBlocks(alHead(funcs))
+		return xaBeX64JitFnWeights(
+			alTail(funcs),
+			alCons(xaBeX64JitFnWeightLoop(blks, 0, xaAirVNblks(blks), 0), acc),
+		)
+	}
+}
+
+// Index of the first chunk boundary `j*wt/k` (j <= k) that cumulative weight `c` has not reached.
+func xaBeX64JitParNextJ(c any, k any, wt any, j any) any {
+	if ((j < k) && (alWrap((c * k)) >= alWrap((j * wt)))) {
+		return xaBeX64JitParNextJ(c, k, wt, alWrap((j + 1)))
+	} else {
+		return j
+	}
+}
+
+// Cut `funcs` (weights `ws`, total `wt`) into at most `k` contiguous non-empty chunks of about `wt/k` weight each,
+// closing a chunk once the running weight `c` passes the next boundary; deterministic in the input alone.
+func xaBeX64JitParSplit(funcs any, ws any, k any, wt any, c any, j any, cur any, acc any) any {
+	if (funcs == nil) {
+		return reverse(func() any { if (cur == nil) { return acc }; return alCons(reverse(cur), acc) }())
+	} else {
+		c1 := alWrap((c + alHead(ws)))
+		cur1 := alCons(alHead(funcs), cur)
+		if ((j < k) && (alWrap((c1 * k)) >= alWrap((j * wt)))) {
+			return xaBeX64JitParSplit(
+				alTail(funcs),
+				alTail(ws),
+				k,
+				wt,
+				c1,
+				xaBeX64JitParNextJ(c1, k, wt, j),
+				nil,
+				alCons(reverse(cur1), acc),
+			)
+		} else {
+			return xaBeX64JitParSplit(alTail(funcs), alTail(ws), k, wt, c1, j, cur1, acc)
+		}
+	}
+}
+
+// Sum of a weight list.
+func xaBeX64JitSum(ws any, acc any) any {
+	if (ws == nil) {
+		return acc
+	} else {
+		return xaBeX64JitSum(alTail(ws), alWrap((acc + alHead(ws))))
+	}
+}
+
+// Fold one chunk's new intern entries (`fwd`, oldest first) into the module table `tbl` and order list `mord`: a key
+// that an earlier chunk already interned keeps the module's id, and the chunk's label (`pfx` + id) for it is mapped to
+// the module label in `ren`, exactly the dedup a sequential compile performs; returns (tbl mord ren).
+func xaBeX64JitParMergeOrd(fwd any, pfx any, mod any, tbl any, mord any, ren any) any {
+	if (fwd == nil) {
+		return []any{tbl, mord, ren}
+	} else {
+		it := alHead(fwd)
+		hit := xaSbGetVal(alTail(it), tbl)
+		if (hit == nil) {
+			return xaBeX64JitParMergeOrd(
+				alTail(fwd),
+				pfx,
+				mod,
+				xaSbPut(alTail(it), alHead(it), tbl),
+				alCons(it, mord),
+				ren,
+			)
+		} else {
+			return xaBeX64JitParMergeOrd(
+				alTail(fwd),
+				pfx,
+				mod,
+				tbl,
+				mord,
+				alPut(ren, xaObjSym(pfx, alHead(it), mod), xaObjSym(pfx, hit, mod)),
+			)
+		}
+	}
+}
+
+// The renamed label operand of one IR instruction (label-bearing opcodes as in `xa-be-x64-jit-need-lbls`, symbolic or
+// numeric), or nil when it carries no label from `ren`.
+func xaBeX64JitParRenLbl(ins any, ren any) any {
+	op := func() any { if numberp(alHead(ins)) { return alHead(ins) }; return xaOpId(alHead(ins)) }()
+	__xar_case_k := op
+	switch __xar_case_k {
+	case 7, 8, 9, 17, 47:
+		return alGet(ren, nth(1, ins))
+	case 5, 6, 15, 16:
+		return alGet(ren, nth(2, ins))
+	default:
+		return nil
+	}
+}
+
+// True when some instruction of `insts` references a label renamed in `ren`.
+func xaBeX64JitParRenHitP(insts any, ren any) any {
+	if (insts == nil) {
+		return nil
+	} else if (xaBeX64JitParRenLbl(alHead(insts), ren) == nil) {
+		return xaBeX64JitParRenHitP(alTail(insts), ren)
+	} else {
+		return true
+	}
+}
+
+// Rewrite the label operands of `insts` through `ren` (renamed instructions come out in numeric-opcode form).
+func xaBeX64JitParRenInsts(insts any, ren any, acc any) any {
+	if (insts == nil) {
+		return reverse(acc)
+	} else {
+		ins := alHead(insts)
+		nl := xaBeX64JitParRenLbl(ins, ren)
+		op := func() any { if numberp(alHead(ins)) { return alHead(ins) }; return xaOpId(alHead(ins)) }()
+		return xaBeX64JitParRenInsts(
+			alTail(insts),
+			ren,
+			alCons(func() any {
+				if (nl == nil) {
+					return ins
+				} else if alTruthy(func() any {
+					__xar_case_k := op
+					switch __xar_case_k {
+					case 7, 8, 9, 17, 47:
+						return true
+					default:
+						return nil
+					}
+				}()) {
+					return alCons(op, alCons(nl, alTail(alTail(ins))))
+				} else {
+					return alCons(op, alCons(nth(1, ins), alCons(nl, alTail(alTail(alTail(ins))))))
+				}
+			}(), acc),
+		)
+	}
+}
+
+// Apply `ren` to each function IR of a chunk, copying only the IRs that reference a renamed label.
+func xaBeX64JitParRenIrs(irs any, ren any, acc any) any {
+	if (irs == nil) {
+		return reverse(acc)
+	} else {
+		return xaBeX64JitParRenIrs(
+			alTail(irs),
+			ren,
+			alCons(func() any { if alTruthy(xaBeX64JitParRenHitP(alHead(irs), ren)) { return xaBeX64JitParRenInsts(alHead(irs), ren, nil) }; return alHead(irs) }(), acc),
+		)
+	}
+}
+
+// Merge chunk results in chunk order into the fork-time module `mod`: intern entries are deduplicated and renamed as
+// above, quotes, data and cold code are prepended chunk by chunk, so the module and every IR match what the
+// sequential loop produces up to label names; returns (irs . cmod) with the id counter past every chunk's span.
+func xaBeX64JitParMerge(resVec any, idx any, mod any, syms any, symord any, strs any, strord any, bigs any, bigord any, quos any, data any, cold any, irsRev any) any {
+	if (idx >= alLen(resVec)) {
+		v := alTail(alTail(alTail(mod)))
+		return alCons(reverse(irsRev), alCons(nil, alCons(cold, alCons(alWrap((xaCmodXcmid(mod) + alWrap((alWrap((idx + 1)) * xaBeX64JitParSpan())))), alPut(alPut(alPut(alPut(alPut(alPut(alPut(alPut(v, 6, syms), 7, symord), 8, strs), 9, strord), 10, bigs), 11, bigord), 12, quos), 13, data)))))
+	} else {
+		res := alAt(resVec, idx)
+		if (alAt(res, 8) >= alWrap((alAt(res, 7) + xaBeX64JitParSpan()))) {
+			panic("x86-64 JIT parallel codegen: chunk label-id span exhausted")
+		} else {
+			ms := xaBeX64JitParMergeOrd(reverse(alAt(res, 1)), "xsym_", mod, syms, symord, map[any]any{})
+			mt := xaBeX64JitParMergeOrd(reverse(alAt(res, 2)), "xstr_", mod, strs, strord, nth(2, ms))
+			mb := xaBeX64JitParMergeOrd(reverse(alAt(res, 3)), "xbig_", mod, bigs, bigord, nth(2, mt))
+			ren := nth(2, mb)
+			dupP := (alLen(ren) > 0)
+			cirs := func() any { if alTruthy(dupP) { return xaBeX64JitParRenIrs(alAt(res, 0), ren, nil) }; return alAt(res, 0) }()
+			cdata := func() any { if alTruthy(dupP) { return xaBeX64JitParRenInsts(alAt(res, 5), ren, nil) }; return alAt(res, 5) }()
+			return xaBeX64JitParMerge(
+				resVec,
+				alWrap((idx + 1)),
+				mod,
+				nth(0, ms),
+				nth(1, ms),
+				nth(0, mt),
+				nth(1, mt),
+				nth(0, mb),
+				nth(1, mb),
+				xaAppendFast(alAt(res, 4), quos),
+				xaAppendFast(cdata, data),
+				xaAppendFast(alAt(res, 6), cold),
+				xaRevPrepend(cirs, irsRev),
+			)
+		}
+	}
+}
+
+// Compile `n` (>= the parallel threshold) non-sandbox functions as up to `k` weight-balanced contiguous chunks over
+// `pmap-vec` (the pool claims chunks dynamically; the runtime runs them inline inside an `xa-jit-call`, a sandbox or a
+// non-main thread), then merge them deterministically.
+func xaBeX64JitParCompileIrs(funcs any, n any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, o2PeepP any) any {
+	ws := xaBeX64JitFnWeights(funcs, nil)
+	k := xaBeX64JitParNchunks(n)
+	chunks := xaBeX64JitParSplit(funcs, ws, k, xaBeX64JitSum(ws, 0), 0, 1, nil, nil)
+	tasks := xaBeX64JitParTasks(
+		chunks,
+		0,
+		xaCmodXcmid(cmod),
+		cmod,
+		fnLblMap,
+		dataMap,
+		fastRaP,
+		checkP,
+		o2PeepP,
+		nil,
+	)
+	resVec := pmapVec(xaBeX64JitParChunk, tasks)
+	return xaBeX64JitParMerge(
+		resVec,
+		0,
+		cmod,
+		xaCmodXcmsyms(cmod),
+		xaCmodXcmsymord(cmod),
+		xaCmodXcmstrs(cmod),
+		xaCmodXcmstrord(cmod),
+		xaCmodXcmbigs(cmod),
+		xaCmodXcmbigord(cmod),
+		xaCmodXcmquos(cmod),
+		xaCmodXcmdata(cmod),
+		xaCmodXcmcold(cmod),
+		nil,
+	)
+}
+
+// Chunk count for `n` functions: about three functions per chunk, between 8 and 24, so the 8-thread pool can balance.
+func xaBeX64JitParNchunks(n any) any {
+	k := alWrap(alDiv(n, 3))
+	if (k < 8) {
+		return 8
+	} else if (k > 24) {
+		return 24
+	} else {
+		return k
+	}
+}
+
+// Compile AIR-L functions to peepholed x86-64 IR lists, returning (irs . cmod). From 24 functions, non-sandbox units
+// fan out over parallel chunk workers whose deterministic merge yields the sequential loop's IRs and module tables up
+// to label names (so the linked package bytes are identical); sandbox units and smaller lists stay sequential.
+func xaBeX64JitCompileIrs(funcs any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, o2PeepP any, target any, acc any) any {
+	n := func() any { if ((acc == nil) && (xaCmodSandboxP(cmod) == nil)) { return xaListLen(funcs) }; return 0 }()
+	if (n >= 24) {
+		return xaBeX64JitParCompileIrs(funcs, n, fnLblMap, dataMap, cmod, fastRaP, checkP, o2PeepP)
+	} else {
+		return xaBeX64JitCompileIrsSeq(funcs, fnLblMap, dataMap, cmod, fastRaP, checkP, o2PeepP, target, acc)
 	}
 }
 
@@ -28265,10 +28670,11 @@ func xaBeX64CompileJitFromCmod(cmod0 any, symalist any, jitvbase any) any {
 	)
 }
 
-// Compile raw Alien forms (user macros, std prelude, scan, shake, fixparam and type inference) into an x86-64
-// AIR W^X JIT package linked against the host runtime symbols in `symalist`.
+// Run the x86-64 JIT front end over raw Alien forms on the whole program (user macros, std prelude, scan, &rest
+// lowering, export uniqueness, function caps, uniqueness, shake, fixparams and type inference), so every checked
+// error is raised before any codegen; returns `(cmod . uforms)` with the user-macro-expanded forms.
 // !caps: (!jit !io !try)
-func xaBeX64CompileJit(forms any, symalist any, jitvbase any) any {
+func xaBeX64JitFrontend(forms any) any {
 	uforms := xaExpandUserMacros(forms)
 	mforms := xaPrepFormsWith(
 		uforms,
@@ -28283,7 +28689,14 @@ func xaBeX64CompileJit(forms any, symalist any, jitvbase any) any {
 	mod1s := xaShakeMod(xaCheckUniqueMod(xaCheckFnCapsMod(xaCheckJitExportUniq(mod1), nil)), nil)
 	mod1f := xaInferFixparams(mod1s)
 	mod1ty := xaInferTypesMod(mod1f)
-	return xaBeX64CompileJitFromCmod(mod1ty, symalist, jitvbase)
+	return alCons(mod1ty, uforms)
+}
+
+// Compile raw Alien forms (user macros, std prelude, scan, shake, fixparam and type inference) into an x86-64
+// AIR W^X JIT package linked against the host runtime symbols in `symalist`.
+// !caps: (!jit !io !try)
+func xaBeX64CompileJit(forms any, symalist any, jitvbase any) any {
+	return xaBeX64CompileJitFromCmod(alHead(xaBeX64JitFrontend(forms)), symalist, jitvbase)
 }
 
 // Hardened sandbox front end (AST shape/cost budget, purity, no defmacro, no std redefinition, static caps) that
