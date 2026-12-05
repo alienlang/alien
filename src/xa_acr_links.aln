@@ -13,9 +13,8 @@
     (data "acr_d_msg_noproc" "string" "link: target process does not exist\n")
     (data "acr_d_msg_killed" "string" "actor exited by signal\n")))
 
-;; Return Alien-S v2 runtime routines implementing actor links, trap-exit, exit signals,
-;; and reap-time link propagation.
-(def xa-acr-links-routines ()
+;; Collect the locked link-list operations that manage peer pins and in-flight nodes.
+(def- xa-acr-links-link-nodes ()
   '(
     ;; Each node owns a descriptor pin on its peer until removed or propagated.
     ;; Return 1 iff peer is already present in act.link_head (caller MUST hold act.mbox_lock).
@@ -105,7 +104,11 @@
             (set! prev cur)
             (set! cur nxt)))
         (ret 0)))
+   ))
 
+;; Collect helpers to force a local exit or deliver a detached exit message.
+(def- xa-acr-links-exit-delivery ()
+  '(
     ;; Mark a live non-main green actor with pending forced exit (act+192 = 2) and wake it if parked in recv (4).
     ;; A dirty-I/O park (ST_WAITING_IO, 5) still finishes its job first, but an epoll reactor wait is cancelled
     ;; (-EINTR, once mlk is dropped since that wake takes it) so the actor reaches its exit poll promptly.
@@ -222,7 +225,11 @@
           (store i64 (i64->ptr enc) 16 plen)
           (if (<= (call "rt_acr_deliver_msg" dst_act enc 0) 0)
             (call-void "rt_w2p_msg_free" enc)))))
+   ))
 
+;; Collect local link, unlink, liveness and trap-exit entry points.
+(def- xa-acr-links-link-api ()
+  '(
     ;; Establish a bidirectional supervision link between current actor and target_pid_val under address-ordered locks.
     ;; If target is already reaped: deliver (exit pid noproc) when trap_exit == 1, else raise error.
     (routine "rt_acr_link" ((target_pid_val val)) -> (val)
@@ -357,7 +364,11 @@
         (store-rel i64 (i64->ptr self_act) 184 new_f)
         (call-void "rt_spin_unlock" mlk)
         (ret (if (!= prev 0) (true) (nil)))))
+   ))
 
+;; Collect the explicit exit-signal entry point and the reaper propagation hook.
+(def- xa-acr-links-exit-propagation ()
+  '(
     ;; Send an supervision exit signal to target_pid_val with reason_val.
     ;; Forces exit on non-main targets for kill or non-trapping abnormal signals; delivers detached
     ;; (exit sender_pid reason) to trapping targets for non-kill reasons.
@@ -478,7 +489,11 @@
                         (call-void "rt_spin_unlock" plk))))))
               (call-void "rt_acr_desc_release" peer)
               (set! cur nxt))))))
+   ))
 
+;; Collect connection lifecycle and outgoing remote-monitor bookkeeping routines.
+(def- xa-acr-links-remote-monitor-nodes ()
+  '(
     ;; Allocate a 48B refcounted AcrConn [lock@0, fd@8, refcnt@16, peer_node@24, rwatch_cnt@32, pad@40].
     (routine "rt_acr_conn_alloc" () -> (i64)
       (attrs noguard)
@@ -599,7 +614,11 @@
               (set! cur nxt))))
         (call-void "rt_spin_unlock" lk)
         (ret node)))
+   ))
 
+;; Collect the encoding and authenticated delivery routines for remote DOWN messages.
+(def- xa-acr-links-remote-monitor-delivery ()
+  '(
     ;; Zero-GC wire-encode and deliver (:DOWN ref remote_pid reason) to local actor dst_act.
     ;; reason_code: 0=normal, 1=error, 2=noproc, 3=:noconnection. Safe from any OS thread stack.
     (routine "rt_acr_deliver_rmon_down" ((dst_act i64) (ref i64) (remote_pid i64) (reason_code i64)) -> ()
@@ -716,7 +735,11 @@
                 (progn
                   (call-void "rt_acr_deliver_rmon_down" wact ref remote_pid reason_code)
                   (call-void "rt_acr_desc_release" wact))))))))
+   ))
 
+;; Collect generation-scoped remote-monitor cleanup and incoming watcher allocation.
+(def- xa-acr-links-remote-monitor-cleanup ()
+  '(
     ;; Flush ONLY local remote-monitors matching (peer_node, conn_gen) with (:DOWN ref remote_pid :noconnection).
     ;; Generation tagging guarantees a fast reconnect publishing conn_gen + 1 never loses fresh monitors.
     (routine "rt_acr_rmon_flush_node_gen" ((peer_node i64) (conn_gen i64)) -> ()
@@ -816,7 +839,11 @@
         (store i64 (i64->ptr n) 0 (load i64 (i64->ptr fl) 0))
         (store i64 (i64->ptr fl) 0 n)
         (call-void "rt_spin_unlock" lk)))
+   ))
 
+;; Collect the operations that attach, remove and purge incoming watchers.
+(def- xa-acr-links-remote-watcher-registry ()
+  '(
     ;; Linearizably attach a remote watcher to live local actor target_lid under target.mbox_lock -> acr_rwatch_lock.
     ;; Enforces deduplication on (watcher_node, watcher_lid, ref) and hard caps (4096/peer conn, 16384 global).
     ;; Returns: 1 = attached (+1 ref on conn), 2 = duplicate (already tracked), 0 = target dead/missing, -1 = quota/OOM.
@@ -938,7 +965,11 @@
               (call-void "rt_acr_rwatch_free" c)
               (call-void "rt_acr_conn_release" conn)
               (set! c nxt))))))
+   ))
 
+;; Collect the reaper notification and outgoing demonitor routines.
+(def- xa-acr-links-remote-watch-exit ()
+  '(
     ;; Off-stack reap hook: detach all remote watchers of target_lid and enqueue async MON_DOWN jobs
     ;; onto the dedicated control sender thread so the ACR worker thread never blocks on TCP I/O.
     (routine "rt_acr_rwatch_on_exit" ((target_lid i64) (is_err i64)) -> ()
@@ -1001,6 +1032,18 @@
                 (call-void "rt_acr_node_send_demon_async" rpid tn wn my_lid ref cgen)))
             (ret (true))))))
    ))
+
+;; Return the ACR supervision and remote-monitor runtime routines in manifest order.
+(def xa-acr-links-routines ()
+  (xa-append-fast (xa-acr-links-link-nodes)
+    (xa-append-fast (xa-acr-links-exit-delivery)
+      (xa-append-fast (xa-acr-links-link-api)
+        (xa-append-fast (xa-acr-links-exit-propagation)
+          (xa-append-fast (xa-acr-links-remote-monitor-nodes)
+            (xa-append-fast (xa-acr-links-remote-monitor-delivery)
+              (xa-append-fast (xa-acr-links-remote-monitor-cleanup)
+                (xa-append-fast (xa-acr-links-remote-watcher-registry)
+                  (xa-acr-links-remote-watch-exit))))))))))
 
 ;; Return the exact signature allowlist matching every (routine ...) in xa-acr-links-routines.
 (def xa-acr-links-expected-sigs ()
