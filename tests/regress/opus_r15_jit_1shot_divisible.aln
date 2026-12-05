@@ -1,0 +1,95 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; (fx= (fxmod x C) 0) for a constant C whose |C| has an odd factor >= 3 lowers to a multiply divisibility test on
+;; the dividend (x + K*|C| as a u64, times the odd factor's inverse, rotated by the power-of-two exponent, compared
+;; unsigned). Every rewritten predicate must agree with the same fxmod by a runtime (unrewritten) divisor across
+;; signs, divisor parity, extreme fixnums and nearby multiples; the multi-use case keeps the remainder value too.
+
+;; Each predicate is a separate function so its divisor is a compile-time constant (the rewritten form).
+(def- dv3 (x) (fx= (fxmod x 3) 0))
+(def- dv5 (x) (fx= 0 (fxmod x 5)))
+(def- dv6 (x) (fx= (fxmod x 6) 0))
+(def- dv7 (x) (fx= (fxmod x 7) 0))
+(def- dv12 (x) (fx= (fxmod x 12) 0))
+(def- dv22 (x) (fx= (fxmod x 22) 0))
+(def- dv96 (x) (fx= (fxmod x 96) 0))
+(def- dvm3 (x) (fx= (fxmod x -3) 0))
+(def- dvm12 (x) (fx= 0 (fxmod x -12)))
+(def- dvp (x) (fx= (fxmod x 1000000007) 0))
+(def- dvbig (x) (fx= (fxmod x 1152921504606846975) 0))
+(def- dvbige (x) (fx= (fxmod x 768614336404564650) 0))
+(def- dvbigm (x) (fx= (fxmod x -1152921504606846975) 0))
+(def- dvhalf (x) (fx= (fxmod x 576460752303423488) 0))
+(def- dvq (x) (fx= (fxmod x 432345564227567616) 0))
+(def- dvmin (x) (fx= (fxmod x -1152921504606846976) 0))
+
+;; Reference: the same fxmod with the divisor passed at runtime (never rewritten).
+(def- rf (x c) (fx= (fxmod x c) 0))
+
+;; Divisors in the same order as `preds`.
+(def- divs ()
+  (list 3 5 6 7 12 22 96 -3 -12 1000000007 1152921504606846975 768614336404564650 -1152921504606846975
+    576460752303423488 432345564227567616 -1152921504606846976))
+
+;; The rewritten predicates (plus power-of-two controls) paired with `divs`.
+(def- preds ()
+  (list dv3 dv5 dv6 dv7 dv12 dv22 dv96 dvm3 dvm12 dvp dvbig dvbige dvbigm dvhalf dvq dvmin))
+
+;; Probe values for divisor c: signs, neighbours of multiples, both fixnum extremes and the extreme multiples, all
+;; computed without leaving the fixnum range.
+(def- probes (c)
+  (let* ((mx 1152921504606846975)
+         (mn (fx- -1152921504606846975 1))
+         (ac
+           (cond
+             ((fx= c mn) mx)
+             ((fx< c 0) (fx- 0 c))
+             (t c)))
+         (hi (fx- mx (fxmod mx ac)))
+         (r (fxmod mn ac))
+         (lo (if (fx= r 0) mn (fx+ mn (fx- ac r)))))
+    (list 0 1 -1 2 -2 ac (fx- 0 ac) (fx- ac 1) (if (fx< ac mx) (fx+ ac 1) 0) (fx- 1 ac) (fx- -1 ac)
+      mx mn (fx+ mn 1) (fx- mx 1) hi lo (fx- hi 1) (fx+ lo 1)
+      (if (fx< ac 1000000) (fx* ac 1000) 7) (if (fx< ac 1000000) (fx* ac -999) -7) 123456789 -987654321)))
+
+;; 28-bit LCG step (products stay far inside the fixnum range).
+(def- lcg (s) (fxand (fx+ (fx* s 1103515245) 12345) 268435455))
+
+;; Compare one predicate against the reference over a probe list, accumulating (mismatches . trues).
+(def- cmp-probes (p c xs mis tru)
+  (if (null xs)
+    (cons mis tru)
+    (let* ((x (car xs))
+           (a (funcall p x))
+           (b (rf x c)))
+      (cmp-probes p c (cdr xs) (if (eq a b) mis (fx+ mis 1)) (if a (fx+ tru 1) tru)))))
+
+;; Compare one predicate on n pseudo-random values of both signs spread over the fixnum range (seed s).
+(def- cmp-lcg (p c s n mis tru)
+  (if (fx<= n 0)
+    (cons mis tru)
+    (let* ((s1 (lcg s))
+           (m (fx* s1 4294967291))
+           (x (if (fx= (fxand s1 1) 0) m (fx- 0 m)))
+           (a (funcall p x))
+           (b (rf x c)))
+      (cmp-lcg p c s1 (fx- n 1) (if (eq a b) mis (fx+ mis 1)) (if a (fx+ tru 1) tru)))))
+
+;; Run every predicate; returns (mismatches trues).
+(def- run-all (ps cs mis tru)
+  (if (null ps)
+    (list mis tru)
+    (let* ((r1 (cmp-probes (car ps) (car cs) (probes (car cs)) mis tru))
+           (r2 (cmp-lcg (car ps) (car cs) (fxand (fx+ (car cs) 99) 268435455) 2000 (car r1) (cdr r1))))
+      (run-all (cdr ps) (cdr cs) (car r2) (cdr r2)))))
+
+;; Multi-use remainder: the compare is rewritten while the remainder value itself stays live.
+(def- multi (x) (let ((r (fxmod x 9))) (if (fx= r 0) 100 r)))
+
+;; Divisibility inside a counted loop (the live-codegen shape), counting multiples of 14 in [-500, 500).
+(def- loop-count (i n acc)
+  (if (fx>= i n) acc (loop-count (fx+ i 1) n (if (fx= (fxmod (fx- i 500) 14) 0) (fx+ acc 1) acc))))
+
+(def main ()
+  (list (run-all (preds) (divs) 0 0)
+        (list (multi 81) (multi 82) (multi -1) (multi -81) (multi 0))
+        (loop-count 0 1000 0)))

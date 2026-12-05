@@ -610,29 +610,160 @@
   (def- cp-sat ((n i64)) -> i64
     (if (fx> n 0) 1 0))
 
-  ;; Re-run a loop body from the saturated join of its head and end-of-body cp.async counts and div-returned flag
-  ;; until stable (at most two joins); preserves the first pass's access list so static access counts are not duplicated.
-  (def- loop-cp-fixpoint ((head BankState) (body (list any)) (pass BankState) (fuel i64)) -> BankState
-    (let* ((u0 (cp-sat (bankstate-cp-uncommitted head)))
-           (c0 (cp-sat (bankstate-cp-committed head)))
-           (d0 (bankstate-div-returned head))
-           (u1 (max2 u0 (cp-sat (bankstate-cp-uncommitted pass))))
-           (c1 (max2 c0 (cp-sat (bankstate-cp-committed pass))))
-           (d1 (or d0 (bankstate-div-returned pass))))
+  ;; ---------------------------------------------------------------------------
+  ;; Loop re-analysis over 5-bit sync codes (cp.async counts, barrier and return flags)
+  ;; ---------------------------------------------------------------------------
+  ;; A loop re-run changes only the head's cp.async counts and div-returned flag, and its only surviving outputs are
+  ;; whether each count is nonzero, cp-async-ok, bar-uniform-ok and div-returned; intervals, lanes and accesses never
+  ;; depend on them. Every count transfer (issue, commit, wait, branch max, loop join) commutes with cp-sat, so re-runs
+  ;; use a sync code (bit 0 uncommitted > 0, bit 1 committed > 0, bit 2 cp-async-ok, bit 3 bar-uniform-ok, bit 4
+  ;; div-returned) and tabulate each statement list as a 32-entry code map, summarizing each nested body once per
+  ;; enclosing table. This yields the same report as re-running full passes, in linear rather than 2^depth time.
+
+  ;; Packs the cp.async counts (saturated), cp-async-ok, bar-uniform-ok and div-returned of st into a sync code.
+  (def- sync-encode ((st BankState)) -> i64
+    (sync-make (cp-sat (bankstate-cp-uncommitted st)) (cp-sat (bankstate-cp-committed st))
+               (bankstate-cp-async-ok st) (bankstate-bar-uniform-ok st) (bankstate-div-returned st)))
+
+  ;; Builds a sync code from saturated counts u and c and the three safety flags.
+  (def- sync-make ((u i64) (c i64) (ok bool) (bar bool) (dret bool)) -> i64
+    (fx+ u (fx+ (fx* 2 c) (fx+ (if ok 4 0) (fx+ (if bar 8 0) (if dret 16 0))))))
+
+  ;; Saturated uncommitted cp.async count (0 or 1) of sync code x.
+  (def- sync-u ((x i64)) -> i64
+    (fxand x 1))
+
+  ;; Saturated committed cp.async group count (0 or 1) of sync code x.
+  (def- sync-c ((x i64)) -> i64
+    (fxand (fxshr x 1) 1))
+
+  ;; cp-async-ok flag of sync code x.
+  (def- sync-ok-p ((x i64)) -> bool
+    (fx= (fxand x 4) 4))
+
+  ;; bar-uniform-ok flag of sync code x.
+  (def- sync-bar-p ((x i64)) -> bool
+    (fx= (fxand x 8) 8))
+
+  ;; div-returned flag of sync code x.
+  (def- sync-dret-p ((x i64)) -> bool
+    (fx= (fxand x 16) 16))
+
+  ;; Applies the sync transfer of one non-compound statement at divergence depth dd, mirroring analyze-stmt.
+  (def- sync-step-simple ((x i64) (s any) (dd i64)) -> i64
+    (let ((tag (ir/stmt-tag s))
+          (u (sync-u x))
+          (c (sync-c x)))
       (cond
-        ((and (fx= u1 u0) (fx= c1 c0) (eq d1 d0))
-         (bankstate-with-div-returned
-           (bankstate-with-cp-committed (bankstate-with-cp-uncommitted pass u1) c1)
-           d1))
+        ((eq tag 's-cp-async)
+         (sync-make (cp-sat (vgpu/cp-async-issue u)) c (sync-ok-p x) (sync-bar-p x) (sync-dret-p x)))
+        ((eq tag 's-cp-async-commit)
+         (sync-make 0 (cp-sat (vgpu/cp-async-commit u c)) (sync-ok-p x) (sync-bar-p x) (sync-dret-p x)))
+        ((eq tag 's-cp-async-wait)
+         (let* ((wn (nth 1 s))
+                (w-nonneg (if (fx< wn 0) 0 wn)))
+           (sync-make u (cp-sat (vgpu/cp-async-wait c w-nonneg)) (sync-ok-p x) (sync-bar-p x) (sync-dret-p x))))
+        ((eq tag 's-sync)
+         (sync-make u c
+                    (and (sync-ok-p x) (fx= (vgpu/cp-async-outstanding-safe u c) 1))
+                    (and (sync-bar-p x) (not (sync-dret-p x)) (fx= (vgpu/bar-uniform-depth-safe dd) 1))
+                    (sync-dret-p x)))
+        ((eq tag 's-return)
+         (sync-make u c
+                    (and (sync-ok-p x) (fx= (vgpu/cp-async-outstanding-safe u c) 1))
+                    (sync-bar-p x)
+                    (or (sync-dret-p x) (fx> dd 0))))
+        (t x))))
+
+  ;; Sync code after an s-if entered with code x, given then/else tables tt and et (mirrors the s-if case).
+  (def- sync-if-code ((x i64) (tt i64-vec) (et i64-vec)) -> i64
+    (let* ((t-out (i64-vec-ref tt x))
+           (e-out (i64-vec-ref et (sync-make (sync-u x) (sync-c x) (sync-ok-p t-out) (sync-bar-p t-out) (sync-dret-p x)))))
+      (sync-make (max2 (sync-u t-out) (sync-u e-out))
+                 (max2 (sync-c t-out) (sync-c e-out))
+                 (sync-ok-p e-out)
+                 (sync-bar-p e-out)
+                 (or (sync-dret-p t-out) (sync-dret-p e-out)))))
+
+  ;; Joins loop-head code head with end-of-body code pass and re-runs body table bt (built lazily from b-ss when nil)
+  ;; until counts and div-returned settle; at most two re-runs, after which cp-async-ok fails closed.
+  (def- loop-sync-iter ((head i64) (pass i64) (bt any) (b-ss (list any)) (dd-in i64) (fuel i64)) -> i64
+    (let* ((u1 (max2 (sync-u head) (sync-u pass)))
+           (c1 (max2 (sync-c head) (sync-c pass)))
+           (d1 (or (sync-dret-p head) (sync-dret-p pass))))
+      (cond
+        ((and (fx= u1 (sync-u head)) (fx= c1 (sync-c head)) (eq d1 (sync-dret-p head)))
+         (sync-make u1 c1 (sync-ok-p pass) (sync-bar-p pass) d1))
         ((fx<= fuel 0)
-         (bankstate-with-div-returned
-           (bankstate-with-cp-async-ok (bankstate-with-cp-committed (bankstate-with-cp-uncommitted pass u1) c1) nil)
-           d1))
+         (sync-make u1 c1 nil (sync-bar-p pass) d1))
         (t
-         (let ((head1 (bankstate-with-div-returned
-                        (bankstate-with-cp-committed (bankstate-with-cp-uncommitted head u1) c1)
-                        d1)))
-           (loop-cp-fixpoint head1 body (analyze-stmts head1 body) (fx- fuel 1)))))))
+         (let ((tbl (if (null bt) (sync-table-stmts (sync-table-id) b-ss dd-in) bt))
+               (head1 (sync-make u1 c1 (sync-ok-p head) (sync-bar-p head) d1)))
+           (loop-sync-iter head1 (i64-vec-ref tbl head1) tbl b-ss dd-in (fx- fuel 1)))))))
+
+  ;; Final sync code of an s-while from entry code x, first-pass code p1 and body table bt (nil until needed).
+  (def- loop-sync-code ((x i64) (p1 i64) (bt any) (b-ss (list any)) (dd-in i64)) -> i64
+    (let ((fix (loop-sync-iter x p1 bt b-ss dd-in 2)))
+      (sync-make (sync-u fix) (sync-c fix) (sync-ok-p fix)
+                 (and (sync-bar-p p1) (sync-bar-p fix)) (sync-dret-p fix))))
+
+  ;; Fills entries x..31 of the identity sync table.
+  (def- sync-id-loop ((x i64) (out !i64-vec)) -> !i64-vec
+    (if (fx>= x 32)
+      out
+      (sync-id-loop (fx+ x 1) (put out x x))))
+
+  ;; Builds the identity sync table (every code maps to itself).
+  (def- sync-table-id () -> i64-vec
+    (let (((v !i64-vec) (i64-vec-make 32 0)))
+      (sync-id-loop 0 v)))
+
+  ;; Maps entries x..31 of tbl through one non-compound statement.
+  (def- sync-map-simple ((tbl i64-vec) (s any) (dd i64) (x i64) (out !i64-vec)) -> !i64-vec
+    (if (fx>= x 32)
+      out
+      (sync-map-simple tbl s dd (fx+ x 1) (put out x (sync-step-simple (i64-vec-ref tbl x) s dd)))))
+
+  ;; Maps entries x..31 of tbl through an s-if with then/else tables tt and et.
+  (def- sync-map-if ((tbl i64-vec) (tt i64-vec) (et i64-vec) (x i64) (out !i64-vec)) -> !i64-vec
+    (if (fx>= x 32)
+      out
+      (sync-map-if tbl tt et (fx+ x 1) (put out x (sync-if-code (i64-vec-ref tbl x) tt et)))))
+
+  ;; Maps entries x..31 of tbl through an s-while whose body table is bt.
+  (def- sync-map-loop ((tbl i64-vec) (bt i64-vec) (b-ss (list any)) (dd-in i64) (x i64) (out !i64-vec)) -> !i64-vec
+    (if (fx>= x 32)
+      out
+      (let ((y (i64-vec-ref tbl x)))
+        (sync-map-loop tbl bt b-ss dd-in (fx+ x 1) (put out x (loop-sync-code y (i64-vec-ref bt y) bt b-ss dd-in))))))
+
+  ;; Threads sync table tbl through statement s at divergence depth dd, tabulating each nested body once.
+  (def- sync-table-stmt ((tbl i64-vec) (s any) (dd i64)) -> i64-vec
+    (let ((tag (ir/stmt-tag s)))
+      (cond
+        ((eq tag 's-if)
+         (let* ((dd-in (if (nth 4 s) dd (vgpu/bar-enter-div dd)))
+                (tt (sync-table-stmts (sync-table-id) (nth 2 s) dd-in))
+                (et (sync-table-stmts (sync-table-id) (nth 3 s) dd-in))
+                ((out !i64-vec) (i64-vec-make 32 0)))
+           (sync-map-if tbl tt et 0 out)))
+        ((eq tag 's-while)
+         (let* ((dd-in (if (nth 3 s) dd (vgpu/bar-enter-div dd)))
+                (b-ss (nth 2 s))
+                (bt (sync-table-stmts (sync-table-id) b-ss dd-in))
+                ((out !i64-vec) (i64-vec-make 32 0)))
+           (sync-map-loop tbl bt b-ss dd-in 0 out)))
+        ((or (eq tag 's-cp-async) (eq tag 's-cp-async-commit) (eq tag 's-cp-async-wait)
+             (eq tag 's-sync) (eq tag 's-return))
+         (let (((out !i64-vec) (i64-vec-make 32 0)))
+           (sync-map-simple tbl s dd 0 out)))
+        (t tbl))))
+
+  ;; Threads sync table tbl through statement list ss at divergence depth dd.
+  (def- sync-table-stmts ((tbl i64-vec) (ss (list any)) (dd i64)) -> i64-vec
+    (if (null ss)
+      tbl
+      (sync-table-stmts (sync-table-stmt tbl (car ss) dd) (cdr ss) dd)))
 
   ;; Analyze a single GirKernel statement, returning updated BankState.
   (def- analyze-stmt ((st BankState) (s any)) -> BankState
@@ -750,7 +881,7 @@
                 (st0 (scan-expr st-w cond-e))
                 (st-b0 (refine-loop-body (bankstate-with-div-depth st0 div-in) st cond-e b-ss muts))
                 (st-b1 (analyze-stmts st-b0 b-ss))
-                (cp-fix (loop-cp-fixpoint st-b0 b-ss st-b1 2))
+                (fix (loop-sync-code (sync-encode st-b0) (sync-encode st-b1) nil b-ss div-in))
                 (div-out (if unif-p div0 (vgpu/bar-exit-div div-in))))
            (bankstate-with-div-returned
              (bankstate-with-bar-uniform-ok
@@ -762,11 +893,11 @@
                          (bankstate-with-div-depth st-b1 div-out)
                          widened-ivs)
                        widened-lns)
-                     (bankstate-cp-uncommitted cp-fix))
-                   (bankstate-cp-committed cp-fix))
-                 (bankstate-cp-async-ok cp-fix))
-               (and (bankstate-bar-uniform-ok st-b1) (bankstate-bar-uniform-ok cp-fix)))
-             (bankstate-div-returned cp-fix))))
+                     (sync-u fix))
+                   (sync-c fix))
+                 (sync-ok-p fix))
+               (sync-bar-p fix))
+             (sync-dret-p fix))))
         (t st))))
 
   ;; Analyze a list of statements sequentially.
