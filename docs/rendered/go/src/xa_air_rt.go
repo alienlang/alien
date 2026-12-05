@@ -17044,6 +17044,15 @@ func xaAirRtCoreVecIoRoutines() any {
 			alSym("->"),
 			[]any{alSym("val")},
 			[]any{
+				alSym("if"),
+				[]any{
+					alSym("and"),
+					[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
+					[]any{alSym("=="), []any{alSym("and"), []any{alSym("tc-load"), alSym("caps-mask")}, 1}, 0},
+				},
+				[]any{alSym("call-void"), "rt_sb_cap_err"},
+			},
+			[]any{
 				alSym("let"),
 				[]any{
 					[]any{alSym("av"), alSym("i64"), []any{alSym("ptr->i64"), alSym("argv")}},

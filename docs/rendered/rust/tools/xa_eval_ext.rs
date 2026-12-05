@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1309 fns, 0 structs | 147 effectful]
+// [Alien pure view (rust) | 1312 fns, 0 structs | 147 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=2, io=9
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -8957,6 +8957,57 @@ pub fn xae_xat_sanitize(s: String) -> String {
     xae_xat_sanitize_loop(low, 0, low.len(), "")
 }
 
+/// Value of one lowercase hex digit of a `z<hh>` escape, or -1 for any other byte.
+pub fn xae_xat_hex_val(c: i64) -> i64 {
+    if ((c >= 48) && (c <= 57)) {
+        al_wrap((c - 48))
+    } else if ((c >= 97) && (c <= 102)) {
+        al_wrap((c - 87))
+    } else {
+        -1
+    }
+}
+
+/// Decodes one z-encoded component left to right, the inverse of `xae-xat-sanitize-loop` (the compiler's
+/// `xa-tr-zdec-loop`); nil when the component is not a well-formed encoding.
+pub fn xae_xat_unsanitize_loop(s: String, i: i64, n: i64, acc: String) -> Val {
+    if (i >= n) {
+        acc
+    } else if (!(al_at(s, i) == 122)) {
+        xae_xat_unsanitize_loop(s, al_wrap((i + 1)), n, concat(acc, (&s[i..al_wrap((i + 1))] /* approximate: byte-string sub, panics off a UTF-8 boundary */)))
+    } else if ((al_wrap((i + 1)) < n) && (al_at(s, al_wrap((i + 1))) == 122)) {
+        xae_xat_unsanitize_loop(s, al_wrap((i + 2)), n, concat(acc, "z"))
+    } else if (al_wrap((i + 2)) >= n) {
+        None
+    } else {
+        let hi = xae_xat_hex_val(al_at(s, al_wrap((i + 1))));
+        let lo = xae_xat_hex_val(al_at(s, al_wrap((i + 2))));
+        if ((hi < 0) || (lo < 0)) {
+            None
+        } else {
+            xae_xat_unsanitize_loop(s, al_wrap((i + 3)), n, concat(acc, bytes_byte(al_wrap((al_wrap((hi * 16)) + lo)))))
+        }
+    }
+}
+
+/// Trait an impl helper `__xat_impl_<trait>_<type>_<method>` implements a method of (`mz2ford` -> `m/ord`), or nil for
+/// any other name; module privacy checks a helper reference as this trait (the compiler's `xa-tr-helper-trait`).
+pub fn xae_xat_helper_trait(nm: String) -> Val {
+    if ((nm.len() > 11) &&
+        (al_at(nm, 0) == 95) &&
+        (al_at(nm, 4) == 116) &&
+        ((&nm[0..11] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xat_impl_")) {
+        let e = string_find(nm, "_", 11);
+        if (e < 12) {
+            None
+        } else {
+            xae_xat_unsanitize_loop((&nm[11..e] /* approximate: byte-string sub, panics off a UTF-8 boundary */), 0, al_wrap((e - 11)), "")
+        }
+    } else {
+        None
+    }
+}
+
 /// Builds the impl helper name `__xat_impl_<trait>_<type>_<method>` an impl method is also bound to. The method
 /// component is the trait's base name: a trait declared inside `(module m ...)` names its methods `m/cmp` and an
 /// impl written in another module defines them under its own prefix, while both describe the one method `cmp`
@@ -16829,6 +16880,7 @@ pub fn xae_mod_priv_of_fn(fnm: String) -> Val {
 }
 
 /// Iteratively scans an AST tree and raises a Module error if any private symbol is referenced outside its owning module.
+/// A reference to an impl helper is checked as the trait it implements (`xae-xat-helper-trait`), as the compiler does.
 pub fn xae_mod_chk_priv_stk(stk: Vec<Val>, privmap: XaeStrMap, ownmod: Val) -> bool {
     if ((privmap.len() == 0) || stk.is_none()) {
         true
@@ -16836,7 +16888,9 @@ pub fn xae_mod_chk_priv_stk(stk: Vec<Val>, privmap: XaeStrMap, ownmod: Val) -> b
         let x = head(stk);
         let rem = tail(stk);
         if symbolp(x) {
-            let low = string_downcase(x.to_string());
+            let low0 = string_downcase(x.to_string());
+            let tr = (if privmap.get(low0).is_none() { xae_xat_helper_trait(low0) } else { None });
+            let low = (if ((!tr.is_none()) && (string_find(tr, "/", 0) >= 0)) { tr } else { low0 });
             let pmod = privmap.get(low);
             if ((!pmod.is_none()) && (ownmod.is_none() || (!(pmod == ownmod)))) {
                 let sl = xae_mod_last_slash(low, 0, -1);

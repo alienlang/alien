@@ -64,6 +64,37 @@
   (let ((low (string-downcase s)))
     (xa-tr-zenc-loop low 0 (len low) "")))
 
+;; Value of one lowercase hex digit of a `z<hh>` escape, or -1 for any other byte.
+(def xa-tr-hex-val (c)
+  (cond
+    ((and (>= c 48) (<= c 57)) (- c 48))
+    ((and (>= c 97) (<= c 102)) (- c 87))
+    (t -1)))
+
+;; Decodes one z-encoded component left to right, the inverse of `xa-tr-zenc-loop` (`zz` is `z`, `z<hh>` the byte
+;; with those hex digits, any other byte itself); nil when the component is not a well-formed encoding.
+(def xa-tr-zdec-loop (s i n acc)
+  (cond
+    ((>= i n) acc)
+    ((not (equal (at s i) 122)) (xa-tr-zdec-loop s (+ i 1) n (cat acc (sub s i (+ i 1)))))
+    ((and (< (+ i 1) n) (equal (at s (+ i 1)) 122)) (xa-tr-zdec-loop s (+ i 2) n (cat acc "z")))
+    ((>= (+ i 2) n) nil)
+    (t
+     (let ((hi (xa-tr-hex-val (at s (+ i 1))))
+           (lo (xa-tr-hex-val (at s (+ i 2)))))
+       (if (or (< hi 0) (< lo 0))
+         nil
+         (xa-tr-zdec-loop s (+ i 3) n (cat acc (bytes-byte (+ (* hi 16) lo)))))))))
+
+;; Trait an impl helper `__xat_impl_<trait>_<type>_<method>` implements a method of, decoded from the first component
+;; (`mz2ford` -> `m/ord`), or nil for any other name: a z-encoded component never contains `_`, so the first `_` after
+;; the prefix ends it. Module privacy checks a helper reference as this trait (`xa-mod-priv-fail`).
+(def xa-tr-helper-trait (nm)
+  (if (and (> (len nm) 11) (equal (at nm 0) 95) (equal (at nm 4) 116) (equal (sub nm 0 11) "__xat_impl_"))
+    (let ((e (string-find nm "_" 11)))
+      (if (< e 12) nil (xa-tr-zdec-loop (sub nm 11 e) 0 (- e 11) "")))
+    nil))
+
 ;; Base name of a possibly module-qualified lowercase name: everything after the last `/`, the name itself when
 ;; it carries no module prefix.
 (def xa-tr-base-name (nm)

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1309 fns, 0 structs | 147 effectful]
+// [Alien pure view (go) | 1312 fns, 0 structs | 147 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=2, io=9
 package alien
 
@@ -9508,6 +9508,62 @@ func xaeXatSanitize(s string) string {
 	return xaeXatSanitizeLoop(low, 0, alLen(low), "")
 }
 
+// Value of one lowercase hex digit of a `z<hh>` escape, or -1 for any other byte.
+func xaeXatHexVal(c int64) int64 {
+	if ((c >= 48) && (c <= 57)) {
+		return alWrap((c - 48))
+	} else if ((c >= 97) && (c <= 102)) {
+		return alWrap((c - 87))
+	} else {
+		return -1
+	}
+}
+
+// Decodes one z-encoded component left to right, the inverse of `xae-xat-sanitize-loop` (the compiler's
+// `xa-tr-zdec-loop`); nil when the component is not a well-formed encoding.
+func xaeXatUnsanitizeLoop(s string, i int64, n int64, acc string) any {
+	if (i >= n) {
+		return acc
+	} else if (!(alAt(s, i) == 122)) {
+		return xaeXatUnsanitizeLoop(s, alWrap((i + 1)), n, alCat(acc, alSub(s, i, alWrap((i + 1)))))
+	} else if ((alWrap((i + 1)) < n) && (alAt(s, alWrap((i + 1))) == 122)) {
+		return xaeXatUnsanitizeLoop(s, alWrap((i + 2)), n, alCat(acc, "z"))
+	} else if (alWrap((i + 2)) >= n) {
+		return nil
+	} else {
+		hi := xaeXatHexVal(alAt(s, alWrap((i + 1))))
+		lo := xaeXatHexVal(alAt(s, alWrap((i + 2))))
+		if ((hi < 0) || (lo < 0)) {
+			return nil
+		} else {
+			return xaeXatUnsanitizeLoop(
+				s,
+				alWrap((i + 3)),
+				n,
+				alCat(acc, bytesByte(alWrap((alWrap((hi * 16)) + lo)))),
+			)
+		}
+	}
+}
+
+// Trait an impl helper `__xat_impl_<trait>_<type>_<method>` implements a method of (`mz2ford` -> `m/ord`), or nil for
+// any other name; module privacy checks a helper reference as this trait (the compiler's `xa-tr-helper-trait`).
+func xaeXatHelperTrait(nm string) any {
+	if ((alLen(nm) > 11) &&
+		(alAt(nm, 0) == 95) &&
+		(alAt(nm, 4) == 116) &&
+		alEqual(alSub(nm, 0, 11), "__xat_impl_")) {
+		e := stringFind(nm, "_", 11)
+		if (e < 12) {
+			return nil
+		} else {
+			return xaeXatUnsanitizeLoop(alSub(nm, 11, e), 0, alWrap((e - 11)), "")
+		}
+	} else {
+		return nil
+	}
+}
+
 // Builds the impl helper name `__xat_impl_<trait>_<type>_<method>` an impl method is also bound to. The method
 // component is the trait's base name: a trait declared inside `(module m ...)` names its methods `m/cmp` and an
 // impl written in another module defines them under its own prefix, while both describe the one method `cmp`
@@ -18011,6 +18067,7 @@ func xaeModPrivOfFn(fnm string) any {
 }
 
 // Iteratively scans an AST tree and raises a Module error if any private symbol is referenced outside its owning module.
+// A reference to an impl helper is checked as the trait it implements (`xae-xat-helper-trait`), as the compiler does.
 func xaeModChkPrivStk(stk []any, privmap XaeStrMap, ownmod any) bool {
 	if ((alLen(privmap) == 0) || (stk == nil)) {
 		return true
@@ -18018,7 +18075,9 @@ func xaeModChkPrivStk(stk []any, privmap XaeStrMap, ownmod any) bool {
 		x := alHead(stk)
 		rem := alTail(stk)
 		if symbolp(x) {
-			low := stringDowncase(alStr(x))
+			low0 := stringDowncase(alStr(x))
+			tr := func() any { if (alGet(privmap, low0) == nil) { return xaeXatHelperTrait(low0) }; return nil }()
+			low := func() any { if ((!(tr == nil)) && (stringFind(tr, "/", 0) >= 0)) { return tr }; return low0 }()
 			pmod := alGet(privmap, low)
 			if ((!(pmod == nil)) && ((ownmod == nil) || (!(alEqual(pmod, ownmod))))) {
 				sl := xaeModLastSlash(low, 0, -1)

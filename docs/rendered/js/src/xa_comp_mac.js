@@ -16826,11 +16826,20 @@ function xaModPrivOfFn(fnm) {
   }
 }
 
-/** Checks a symbol against `privmap` and raises a privacy error if referenced from outside its owning module. */
+/**
+ * Checks a symbol against `privmap` and raises a privacy error if referenced from outside its owning module. A
+ * reference to an impl helper is checked as the trait it implements (`xa-tr-helper-trait`): the helper of a module
+ * trait is one of that trait's methods, so outside the module it is exactly as private as the trait.
+ */
 function xaModPrivFail(low, privmap, ownmod) {
   const hit = xaAvlGet(low, privmap);
   if ((hit === null)) {
-    return true;
+    const tr = xaTrHelperTrait(low);
+    if (((tr === null) || (stringFind(tr, "/", 0n) < 0n))) {
+      return true;
+    } else {
+      return xaModPrivFail(tr, privmap, ownmod);
+    }
   } else {
     const pmod = tail(hit);
     if (((ownmod === null) || (!(al_equal(pmod, ownmod))))) {

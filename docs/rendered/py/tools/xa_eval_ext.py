@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1309 fns, 0 structs | 147 effectful]
+# [Alien pure view (python) | 1312 fns, 0 structs | 147 effectful]
 # effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=2, io=9
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -7736,6 +7736,49 @@ def xae_xat_sanitize(s: str) -> str:
     low = string_downcase(s)
     return xae_xat_sanitize_loop(low, 0, al_len(low), "")
 
+# Value of one lowercase hex digit of a `z<hh>` escape, or -1 for any other byte.
+def xae_xat_hex_val(c: int) -> int:
+    if ((c >= 48) and (c <= 57)):
+        return al_wrap((c - 48))
+    elif ((c >= 97) and (c <= 102)):
+        return al_wrap((c - 87))
+    else:
+        return -1
+
+# Decodes one z-encoded component left to right, the inverse of `xae-xat-sanitize-loop` (the compiler's
+# `xa-tr-zdec-loop`); nil when the component is not a well-formed encoding.
+def xae_xat_unsanitize_loop(s: str, i: int, n: int, acc: str):
+    if (i >= n):
+        return acc
+    elif (not al_num_eq(al_at(s, i), 122)):
+        return xae_xat_unsanitize_loop(s, al_wrap((i + 1)), n, (acc + al_sub(s, i, al_wrap((i + 1)))))
+    elif ((al_wrap((i + 1)) < n) and al_num_eq(al_at(s, al_wrap((i + 1))), 122)):
+        return xae_xat_unsanitize_loop(s, al_wrap((i + 2)), n, (acc + "z"))
+    elif (al_wrap((i + 2)) >= n):
+        return None
+    else:
+        hi = xae_xat_hex_val(al_at(s, al_wrap((i + 1))))
+        lo = xae_xat_hex_val(al_at(s, al_wrap((i + 2))))
+        if ((hi < 0) or (lo < 0)):
+            return None
+        else:
+            return xae_xat_unsanitize_loop(s, al_wrap((i + 3)), n, (acc + bytes_byte(al_wrap((al_wrap((hi * 16)) + lo)))))
+
+# Trait an impl helper `__xat_impl_<trait>_<type>_<method>` implements a method of (`mz2ford` -> `m/ord`), or nil for
+# any other name; module privacy checks a helper reference as this trait (the compiler's `xa-tr-helper-trait`).
+def xae_xat_helper_trait(nm: str):
+    if ((al_len(nm) > 11) and
+        al_num_eq(al_at(nm, 0), 95) and
+        al_num_eq(al_at(nm, 4), 116) and
+        al_equal(al_sub(nm, 0, 11), "__xat_impl_")):
+        e = string_find(nm, "_", 11)
+        if (e < 12):
+            return None
+        else:
+            return xae_xat_unsanitize_loop(al_sub(nm, 11, e), 0, al_wrap((e - 11)), "")
+    else:
+        return None
+
 # Builds the impl helper name `__xat_impl_<trait>_<type>_<method>` an impl method is also bound to. The method
 # component is the trait's base name: a trait declared inside `(module m ...)` names its methods `m/cmp` and an
 # impl written in another module defines them under its own prefix, while both describe the one method `cmp`
@@ -14722,6 +14765,7 @@ def xae_mod_priv_of_fn(fnm: str):
         return al_sub(low, 0, sl)
 
 # Iteratively scans an AST tree and raises a Module error if any private symbol is referenced outside its owning module.
+# A reference to an impl helper is checked as the trait it implements (`xae-xat-helper-trait`), as the compiler does.
 def xae_mod_chk_priv_stk(stk: list[Any], privmap: XaeStrMap, ownmod) -> bool:
     if (al_num_eq(al_len(privmap), 0) or (stk is None)):
         return True
@@ -14729,7 +14773,9 @@ def xae_mod_chk_priv_stk(stk: list[Any], privmap: XaeStrMap, ownmod) -> bool:
         x = head(stk)
         rem = tail(stk)
         if symbolp(x):
-            low = string_downcase(str(x))
+            low0 = string_downcase(str(x))
+            tr = (xae_xat_helper_trait(low0) if (privmap.get(low0) is None) else None)
+            low = (tr if ((not (tr is None)) and (string_find(tr, "/", 0) >= 0)) else low0)
             pmod = privmap.get(low)
             if ((not (pmod is None)) and ((ownmod is None) or (not al_equal(pmod, ownmod)))):
                 sl = xae_mod_last_slash(low, 0, -1)

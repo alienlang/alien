@@ -13918,6 +13918,15 @@ pub fn xa_air_rt_core_vec_io_routines() -> Val {
             sym("->"),
             vec![sym("val")],
             vec![
+                sym("if"),
+                vec![
+                    sym("and"),
+                    vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
+                    vec![sym("=="), vec![sym("and"), vec![sym("tc-load"), sym("caps-mask")], 1], 0]
+                ],
+                vec![sym("call-void"), "rt_sb_cap_err"]
+            ],
+            vec![
                 sym("let"),
                 vec![
                     vec![sym("av"), sym("i64"), vec![sym("ptr->i64"), sym("argv")]],

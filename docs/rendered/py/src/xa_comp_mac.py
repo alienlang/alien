@@ -14217,11 +14217,17 @@ def xa_mod_priv_of_fn(fnm):
     else:
         return al_sub(low, 0, sl)
 
-# Checks a symbol against `privmap` and raises a privacy error if referenced from outside its owning module.
+# Checks a symbol against `privmap` and raises a privacy error if referenced from outside its owning module. A
+# reference to an impl helper is checked as the trait it implements (`xa-tr-helper-trait`): the helper of a module
+# trait is one of that trait's methods, so outside the module it is exactly as private as the trait.
 def xa_mod_priv_fail(low, privmap, ownmod):
     hit = xa_avl_get(low, privmap)
     if (hit is None):
-        return True
+        tr = xa_tr_helper_trait(low)
+        if ((tr is None) or (string_find(tr, "/", 0) < 0)):
+            return True
+        else:
+            return xa_mod_priv_fail(tr, privmap, ownmod)
     else:
         pmod = tail(hit)
         if ((ownmod is None) or (not al_equal(pmod, ownmod))):
