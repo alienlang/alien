@@ -1,0 +1,29 @@
+;;; R72 regression fixture: 18 rows of 16 distinct labels (288 texts, 576 measurements per frame),
+;;; more than the AM_SLAB_COMPACT measurement cache (256 entries) can hold at once.
+;;; Compiled to AMBC by run_mobile_tests.aln for tests/mobile/test_r72_mcache_thrash.c.
+(struct State (rows i64))
+
+;; Start with all 18 rows on screen.
+(def init () -> State (make-State 18))
+
+;; Events never change the label count.
+(def update ((s State) (ev Event)) (cons s nil))
+
+;; Build the 16 TEXT cells of one row, each with its own label.
+(def- build-cells ((row i64) (col i64) (acc (vec VNode))) -> (vec VNode)
+  (if (>= col 16)
+    acc
+    (build-cells row (+ col 1)
+      (vec-push acc (v-text (+ 100 (+ (* row 16) col)) (default-style)
+                      (str-cat "L" (int->str (+ (* row 16) col))))))))
+
+;; Build one HSTACK per row (small per-row vecs keep the frame arena compact).
+(def- build-rows ((row i64) (n i64) (acc (vec VNode))) -> (vec VNode)
+  (if (>= row n)
+    acc
+    (build-rows (+ row 1) n
+      (vec-push acc (v-hstack (+ 2 row) (default-style) (build-cells row 0 (vec)))))))
+
+;; Root VSTACK of all rows.
+(def view ((s State))
+  (v-vstack 1 (default-style) (build-rows 0 (State-rows s) (vec))))

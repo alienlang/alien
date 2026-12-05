@@ -350,6 +350,12 @@ int am_mcache_insert(AmApp *app, const AmMKey *k, int32_t w, int32_t h) {
     if (am_mcache_lookup(app, k, &ow, &oh)) return AM_OK;
     if (app->mcache_count >= app->cfg.mcache_max_entries ||
         (uint32_t)k->text_len > app->cfg.mcache_pool_bytes - app->mcache_pool_used) {
+        /* Every layout round restarts from scratch and needs all of the turn's measurements at
+         * once. After one capacity flush the cache holds only this turn's entries, so a second
+         * one proves the working set exceeds the slab tier's cache: each further round would
+         * evict its own results and re-request them until AM_ERR_MEASURE_LIMIT. Fail closed. */
+        if (app->turn.mcache_evicted) return AM_ERR_OOM;
+        app->turn.mcache_evicted = true;
         am_mcache_flush(app, app->mcache_env_gen);
     }
     uint64_t hs = mk_hash(k);
