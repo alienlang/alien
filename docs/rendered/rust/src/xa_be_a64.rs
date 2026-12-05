@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1158 fns, 0 structs | 6 effectful]
+// [Alien pure view (rust) | 1159 fns, 0 structs | 6 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2280,9 +2280,18 @@ pub fn xa_be_a64_push_phdr(flags: Val, off: Val, vaddr: Val, filesz: Val, memsz:
     xa_push_u64_raw(align, __th_8)
 }
 
+/// File offset and virtual address of the RW data segment behind `code-end` code bytes, as (offset . vaddr). The
+/// offset is only 16-byte aligned, so no zero padding fills the file up to a 64 KiB boundary; the address keeps
+/// it congruent modulo the 64 KiB maximum page size and starts past the code segment's last 64 KiB page, so
+/// 4/16/64 KiB page kernels and qemu-aarch64 map the two segments without overlap.
+pub fn xa_be_a64_data_seg_layout(code_end: i64, vbase: i64) -> Val {
+    let off = xa_be_a64_align_up(code_end, 16);
+    cons(off, ((vbase + xa_be_a64_align_up(code_end, 65536)) + (off & 65535)))
+}
+
 /// Two-segment static Linux AArch64 ELF64 writer:
 /// Segment 0 (RX): ELF header + 2 Phdrs (176B) + code-forms
-/// Segment 1 (RW): 64KiB-aligned data-forms + bss
+/// Segment 1 (RW): data-forms + bss, unpadded in the file and 64 KiB page-congruent in memory
 pub fn xa_be_a64_emit_elf(code_forms: Val, data_forms: Val, bss_size: Val) -> Val {
     let vbase = 4194304;
     let code_off = 176;
@@ -2290,8 +2299,9 @@ pub fn xa_be_a64_emit_elf(code_forms: Val, data_forms: Val, bss_size: Val) -> Va
     let code_end = nth(0, cinfo);
     let tbl1 = nth(1, cinfo);
     let wcode = nth(2, cinfo);
-    let data_off = xa_be_a64_align_up(code_end, 65536);
-    let data_vaddr = (vbase + data_off);
+    let dseg = xa_be_a64_data_seg_layout(code_end, vbase);
+    let data_off = head(dseg);
+    let data_vaddr = tail(dseg);
     let dlay = xa_be_a64_layout_loop(data_forms, 0, data_vaddr, None, tbl1);
     let data_sz = head(dlay);
     let tbl2 = tail(dlay);
@@ -11174,8 +11184,9 @@ fn xa_be_a64_par_merge_packed_bss(code_chunks: Val, data_forms: Val, bss_size: V
     let code_end = nth(0, sh);
     let tbl1 = nth(1, sh);
     let placed = nth(2, sh);
-    let data_off = xa_be_a64_align_up(code_end, 65536);
-    let data_vaddr = (vbase + data_off);
+    let dseg = xa_be_a64_data_seg_layout(code_end, vbase);
+    let data_off = head(dseg);
+    let data_vaddr = tail(dseg);
     let dlay = xa_be_a64_layout_loop(data_forms, 0, data_vaddr, None, tbl1);
     let data_sz = head(dlay);
     let tbl2 = tail(dlay);
@@ -39346,7 +39357,11 @@ pub fn xa_be_a64_selftest() -> Val {
         vec![sym("movz"), 8, 94, 0],
         vec![sym("svc"), 0]
     ], vec![vec![sym("lbl"), "msg"], vec![sym("bytes"), "ok"], vec![sym("zeros"), 6]], 0);
-    let _e2 = if ((head(raw_elf) > 120) && (head(seg2_elf) > 65536)) {
+    let _e2 = if ((head(raw_elf) > 120) &&
+            (head(seg2_elf) > 176) &&
+            (head(seg2_elf) < 65536) &&
+            (xa_be_a64_data_seg_layout(290001, 4194304) == cons(290016, 4549856)) &&
+            (xa_be_a64_data_seg_layout(65536, 4194304) == cons(65536, 4259840))) {
         None
     } else {
         panic!("{}", "elf size check failed")
@@ -39711,7 +39726,7 @@ pub fn xa_be_a64_selftest() -> Val {
                                                                                 if al_truthy(xa_be_a64_ir_has_lbl_def_p(tr_ir, "rt_b_xa_try")) {
                                                                                     if al_truthy(xa_be_a64_ir_has_lbl_def_p(tr_ir, "rt_try_catch")) {
                                                                                         if al_truthy(xa_be_a64_ir_has_lbl_def_p(tr_ir, "rt_unwind_return")) {
-                                                                                            if (head(tr_elf) > 65536) {
+                                                                                            if (head(tr_elf) > 176) {
                                                                                                 if al_truthy(nth(3, xa_be_a64_rt_abi("rt_b_i64_vec_ref"))) {
                                                                                                     if (nth(1, xa_be_a64_rt_abi("rt_call_clo_vec")) == 2) {
                                                                                                         if (nth(1, xa_be_a64_rt_abi("rt_clone_thread")) == 4) {
@@ -40712,7 +40727,7 @@ pub fn xa_be_a64_selftest() -> Val {
                                                                                                                                                                                         if (!(xa_air_rt_find_fn(xa_air_mod_funcs(shk_f64), "rt_bt_scan_any")).is_none()) {
                                                                                                                                                                                             if (!(xa_air_rt_find_fn(xa_air_mod_funcs(shk_f64), "rt_bt_scan_tbl")).is_none()) {
                                                                                                                                                                                                 if (nth(2, btbl_a64) == vec![sym("u64"), 1112817986]) {
-                                                                                                                                                                                                    (if (head(pk_elf) > 65536) { r1_ok } else { None })
+                                                                                                                                                                                                    (if (head(pk_elf) > 176) { (if (head(pk_elf) < 65536) { r1_ok } else { None }) } else { None })
                                                                                                                                                                                                 } else {
                                                                                                                                                                                                     None
                                                                                                                                                                                                 }

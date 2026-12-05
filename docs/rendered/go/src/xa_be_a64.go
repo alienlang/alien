@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1158 fns, 0 structs | 6 effectful]
+// [Alien pure view (go) | 1159 fns, 0 structs | 6 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2517,9 +2517,18 @@ func xaBeA64PushPhdr(flags any, off any, vaddr any, filesz any, memsz any, align
 	return xaPushU64Raw(align, __th_8)
 }
 
+// File offset and virtual address of the RW data segment behind `code-end` code bytes, as (offset . vaddr). The
+// offset is only 16-byte aligned, so no zero padding fills the file up to a 64 KiB boundary; the address keeps
+// it congruent modulo the 64 KiB maximum page size and starts past the code segment's last 64 KiB page, so
+// 4/16/64 KiB page kernels and qemu-aarch64 map the two segments without overlap.
+func xaBeA64DataSegLayout(codeEnd int64, vbase int64) any {
+	off := xaBeA64AlignUp(codeEnd, 16)
+	return alCons(off, ((vbase + xaBeA64AlignUp(codeEnd, 65536)) + (off & 65535)))
+}
+
 // Two-segment static Linux AArch64 ELF64 writer:
 // Segment 0 (RX): ELF header + 2 Phdrs (176B) + code-forms
-// Segment 1 (RW): 64KiB-aligned data-forms + bss
+// Segment 1 (RW): data-forms + bss, unpadded in the file and 64 KiB page-congruent in memory
 func xaBeA64EmitElf(codeForms any, dataForms any, bssSize any) any {
 	vbase := 4194304
 	codeOff := 176
@@ -2527,8 +2536,9 @@ func xaBeA64EmitElf(codeForms any, dataForms any, bssSize any) any {
 	codeEnd := nth(0, cinfo)
 	tbl1 := nth(1, cinfo)
 	wcode := nth(2, cinfo)
-	dataOff := xaBeA64AlignUp(codeEnd, 65536)
-	dataVaddr := (vbase + dataOff)
+	dseg := xaBeA64DataSegLayout(codeEnd, vbase)
+	dataOff := alHead(dseg)
+	dataVaddr := alTail(dseg)
 	dlay := xaBeA64LayoutLoop(dataForms, 0, dataVaddr, nil, tbl1)
 	dataSz := alHead(dlay)
 	tbl2 := alTail(dlay)
@@ -14305,8 +14315,9 @@ func xaBeA64ParMergePackedBss(codeChunks any, dataForms any, bssSize any, jitNot
 	codeEnd := nth(0, sh)
 	tbl1 := nth(1, sh)
 	placed := nth(2, sh)
-	dataOff := xaBeA64AlignUp(codeEnd, 65536)
-	dataVaddr := (vbase + dataOff)
+	dseg := xaBeA64DataSegLayout(codeEnd, vbase)
+	dataOff := alHead(dseg)
+	dataVaddr := alTail(dseg)
 	dlay := xaBeA64LayoutLoop(dataForms, 0, dataVaddr, nil, tbl1)
 	dataSz := alHead(dlay)
 	tbl2 := alTail(dlay)
@@ -45261,7 +45272,17 @@ func xaBeA64Selftest() any {
 		[]any{[]any{alSym("lbl"), "msg"}, []any{alSym("bytes"), "ok"}, []any{alSym("zeros"), 6}},
 		0,
 	)
-	_e2 := func() any { if ((alHead(rawElf) > 120) && (alHead(seg2Elf) > 65536)) { return nil }; return func() any { panic("elf size check failed") }() }()
+	_e2 := func() any {
+		if ((alHead(rawElf) > 120) &&
+			(alHead(seg2Elf) > 176) &&
+			(alHead(seg2Elf) < 65536) &&
+			alEqual(xaBeA64DataSegLayout(290001, 4194304), alCons(290016, 4549856)) &&
+			alEqual(xaBeA64DataSegLayout(65536, 4194304), alCons(65536, 4259840))) {
+			return nil
+		} else {
+			panic("elf size check failed")
+		}
+	}()
 	pr := xaAirParseStr(xaBeA64SelftestSrc())
 	hmod := func() any { if alTruthy(alHead(pr)) { return alTail(pr) }; return func() any { panic(alCat("selftest parse error: ", alTail(pr))) }() }()
 	lr := xaAirH2lMod(hmod)
@@ -45674,7 +45695,7 @@ func xaBeA64Selftest() any {
 																																												xaBeA64IrHasLblDefP(trIr, "rt_unwind_return"),
 																																												func() any {
 																																													return alAnd(
-																																														(alHead(trElf) > 65536),
+																																														(alHead(trElf) > 176),
 																																														func() any {
 																																															return alAnd(
 																																																nth(3, xaBeA64RtAbi("rt_b_i64_vec_ref")),
@@ -47019,7 +47040,12 @@ func xaBeA64Selftest() any {
 																																																																																															return alAnd(
 																																																																																																alEqual(nth(2, btblA64), []any{alSym("u64"), 1112817986}),
 																																																																																																func() any {
-																																																																																																	return alAnd((alHead(pkElf) > 65536), func() any { return r1Ok })
+																																																																																																	return alAnd(
+																																																																																																		(alHead(pkElf) > 176),
+																																																																																																		func() any {
+																																																																																																			return alAnd((alHead(pkElf) < 65536), func() any { return r1Ok })
+																																																																																																		},
+																																																																																																	)
 																																																																																																},
 																																																																																															)
 																																																																																														},

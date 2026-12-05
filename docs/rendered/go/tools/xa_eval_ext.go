@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1280 fns, 0 structs | 149 effectful]
+// [Alien pure view (go) | 1286 fns, 0 structs | 150 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=2, io=9
 package alien
 
@@ -5490,6 +5490,8 @@ func xaeSubstEff(eff any, submap any) any {
 }
 
 // Hygienically expands type aliases with simultaneous substitution, cycle detection, and a shared 4096-node budget.
+// A form whose argument list (or `fn` parameter list) is not a proper list is left unexpanded for the caller's
+// validation to report, so an unvalidated annotation such as `(fn i64 str)` never crashes the walker.
 func xaeExpandTypeIn(texpr any, smap any, tpset any, submap any, visiting any, budget any) any {
 	if (budget <= 0) {
 		return xaeRaise("Type error: type alias expansion limit exceeded")
@@ -5545,15 +5547,16 @@ func xaeExpandTypeIn(texpr any, smap any, tpset any, submap any, visiting any, b
 			hd := alHead(texpr)
 			args := alTail(texpr)
 			hs := stringDowncase(alStr(hd))
-			if (alEqual(hs, "fn") || alEqual(hs, "function")) {
-				if (pairp(args) && pairp(alTail(args)) && (alTail(alTail(args)) == nil)) {
+			if (xaeProperListLenLoop(args, 0) < 0) {
+				return alValues(texpr, 1, b0)
+			} else if (alEqual(hs, "fn") || alEqual(hs, "function")) {
+				if (!(pairp(args) && (xaeProperListLenLoop(alHead(args), 0) >= 0))) {
+					return alValues(texpr, 1, b0)
+				} else if (pairp(alTail(args)) && (alTail(alTail(args)) == nil)) {
 					eparams, _pszs, psz, b1 := xaeExpandTypeListIn(alHead(args), smap, tpset, submap, visiting, b0, nil, nil, 0)
 					eret, rsz, b2 := xaeExpandTypeIn(alHead(alTail(args)), smap, tpset, submap, visiting, b1)
 					return alValues([]any{hd, eparams, eret}, alWrap((1 + alWrap((psz + rsz)))), b2)
-				} else if (pairp(args) &&
-					pairp(alTail(args)) &&
-					pairp(alTail(alTail(args))) &&
-					(alTail(alTail(alTail(args))) == nil)) {
+				} else if (pairp(alTail(args)) && pairp(alTail(alTail(args))) && (alTail(alTail(alTail(args))) == nil)) {
 					eparams, _pszs, psz, b1 := xaeExpandTypeListIn(alHead(args), smap, tpset, submap, visiting, b0, nil, nil, 0)
 					eret, rsz, b2 := xaeExpandTypeIn(alHead(alTail(args)), smap, tpset, submap, visiting, b1)
 					return alValues([]any{hd, eparams, eret, xaeSubstEff(nth(2, args), submap)}, alWrap((2 + alWrap((psz + rsz)))), b2)
@@ -8652,12 +8655,70 @@ func xaeImplChkArity(params any, rec any, mlow string, tname string, ty string) 
 	}
 }
 
+// Tests whether every list in a worklist of type annotation trees is proper: the alias expander walks nested lists
+// with car/cdr, so an unvalidated annotation holding a dotted pair anywhere must not reach it.
+func xaeTypeTreeProperP(stk any) bool {
+	if (!pairp(stk)) {
+		return true
+	} else if (!pairp(alHead(stk))) {
+		return xaeTypeTreeProperP(alTail(stk))
+	} else if (xaeProperListLenLoop(alHead(stk), 0) < 0) {
+		return nil
+	} else {
+		return xaeTypeTreeProperP(append(alHead(stk), alTail(stk)))
+	}
+}
+
+// Recognizes a `(struct X)` reference, the spelling alias expansion writes for a struct type.
+func xaeStructRefTypeP(ty any) bool {
+	return (pairp(ty) &&
+		symbolp(alHead(ty)) &&
+		(!(alHead(ty) == nil)) &&
+		alEqual(stringDowncase(alStr(alHead(ty))), "struct") &&
+		pairp(alTail(ty)) &&
+		(alTail(alTail(ty)) == nil) &&
+		symbolp(alHead(alTail(ty))) &&
+		(!(alHead(alTail(ty)) == nil)))
+}
+
+// Replaces every `(struct X)` reference inside a type expression with `X`, as the compiler's xa-tr-unstruct does
+// before it compares signature types (a dotted tail is kept as it is).
+func xaeTypeUnstruct(ty any) any {
+	if alTruthy(xaeStructRefTypeP(ty)) {
+		return alHead(alTail(ty))
+	} else if pairp(ty) {
+		return xaeTypeUnstructList(ty, nil)
+	} else {
+		return ty
+	}
+}
+
+// Spine walk of xae-type-unstruct over the elements of one type expression.
+func xaeTypeUnstructList(xs any, acc any) any {
+	if pairp(xs) {
+		return xaeTypeUnstructList(alTail(xs), alCons(xaeTypeUnstruct(alHead(xs)), acc))
+	} else {
+		return xaeRevOnto(acc, xs)
+	}
+}
+
+// Alias-expanded, struct-unwrapped form of one side of an impl signature check, the type the compiler's
+// xa-tr-exp-ty gives it. A malformed annotation comes back unexpanded (the expander leaves it to validation).
+func xaeImplSigType(texpr any, smap any) any {
+	return xaeTypeUnstruct(xaeExpandType(texpr, smap, map[any]any{}, map[any]any{}, map[any]any{}))
+}
+
 // Rejects an impl parameter or return type that is not the trait signature type with the type parameter bound
-// to the impl's concrete type (normalised comparison, so aliases and struct/data spellings agree). `pre` names
-// the offending position and `verb` carries the compiler's wording for it.
+// to the impl's concrete type. Both sides are compared as the compiler's xa-tr-ty-key compares them, by the
+// case-insensitive structure of their alias-expanded, struct-unwrapped forms: aliases and `(struct X)` spellings
+// agree, while a different type and a malformed one (`(fn i64 str)`, `(fn i64)`, `(list Bogus 1 2)`, `(1 2)`, an
+// annotation holding a dotted pair) never equal the validated trait type and are the compiler's mismatch, reported
+// before any later parameter validation. An alias arity error in the annotation is raised by the expansion, as
+// in the compiler. `pre` names the offending position and `verb` carries the compiler's wording for it.
 func xaeImplChkType(actual any, expected any, pre string, verb string, tname string, ty string, tp string, tysym any, smap any) any {
-	want := xaeSubstTparam(expected, tp, tysym)
-	if alEqual(xaeNormType(want, map[any]any{}, smap), xaeNormType(actual, map[any]any{}, smap)) {
+	want := xaeImplSigType(xaeSubstTparam(expected, tp, tysym), smap)
+	if (alTruthy(xaeTypeTreeProperP([]any{actual})) &&
+		alEqual(stringDowncase(xaeFormatSexp(want)), stringDowncase(xaeFormatSexp(xaeImplSigType(actual, smap))))) {
 		return true
 	} else {
 		return xaeRaise(alCat("Impl error: ", pre, " of trait ", tname, " for ", ty, " ", verb, " ", xaeFormatSexp(want), ", got ", xaeFormatSexp(actual)))
@@ -9665,9 +9726,10 @@ func xaeXatChkCons(cns any, ps any, args any, hn string, smap any) any {
 }
 
 // Resolves a declared type expression to a concrete impl target type name (expanding aliases and ignoring active
-// type parameters), or "" when the type is generic, container-shaped, or unknown.
+// type parameters), or "" when the type is generic, container-shaped, unknown, or not well formed. The prescan and
+// the audits read unvalidated annotations, so a malformed one (dotted, bad arity) is left to the def's own check.
 func xaeXatDeclTyname(texpr any, tpset any, smap any) string {
-	if (texpr == nil) {
+	if ((texpr == nil) || (!(alTruthy(xaeTypeExprP(texpr, smap, tpset))))) {
 		return ""
 	} else {
 		typ := xaeExpandType(texpr, smap, tpset, map[any]any{}, map[any]any{})
@@ -28431,11 +28493,215 @@ func xaeTestT9cXat() any {
 																																																																																																													xaeMakeEnv(),
 																																																																																																												),
 																																																																																																												func() any {
-																																																																																																													return xaeAssertRun(
-																																																																																																														"t9c-bind-typed-receiver-ok",
-																																																																																																														"(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n       (bind ((x i64) (y i64)) (values 1 2) (+ (cmp x y) (max-of x y)))",
-																																																																																																														1,
-																																																																																																														xaeMakeEnv(),
+																																																																																																													return alAnd(
+																																																																																																														xaeAssertRun(
+																																																																																																															"t9c-bind-typed-receiver-ok",
+																																																																																																															"(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n       (bind ((x i64) (y i64)) (values 1 2) (+ (cmp x y) (max-of x y)))",
+																																																																																																															1,
+																																																																																																															xaeMakeEnv(),
+																																																																																																														),
+																																																																																																														func() any {
+																																																																																																															return alAnd(
+																																																																																																																xaeAssertErrMsg(
+																																																																																																																	"t10-prescan-dotted-ret-type",
+																																																																																																																	"(def f () -> (i64 . 1) 1)\n       42",
+																																																																																																																	"Type error: invalid type expression (i64 . 1)",
+																																																																																																																	xaeMakeEnv(),
+																																																																																																																),
+																																																																																																																func() any {
+																																																																																																																	return alAnd(
+																																																																																																																		xaeAssertErrMsg(
+																																																																																																																			"t10-prescan-dotted-ret-forward-trait-call",
+																																																																																																																			"(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def g () -> i64 (cmp 1 (f)))\n       (def f () -> (i64 . 1) 1)\n       42",
+																																																																																																																			"Type error: invalid type expression (i64 . 1)",
+																																																																																																																			xaeMakeEnv(),
+																																																																																																																		),
+																																																																																																																		func() any {
+																																																																																																																			return alAnd(
+																																																																																																																				xaeAssertErrMsg(
+																																																																																																																					"t10-prescan-keeps-def-diagnostic-order",
+																																																																																																																					"(type (Box a) (list a))\n       (def f ((x Q)) -> Box 1)\n       42",
+																																																																																																																					"Type error: unknown type q",
+																																																																																																																					xaeMakeEnv(),
+																																																																																																																				),
+																																																																																																																				func() any {
+																																																																																																																					return alAnd(
+																																																																																																																						xaeAssertErrMsg(
+																																																																																																																							"t10-impl-dotted-param-type-mismatch",
+																																																																																																																							"(trait (Show a) (show ((x a)) -> str))\n       (impl (Show i64) (def show ((x (list (i64 . 1)))) -> str \"i\"))\n       42",
+																																																																																																																							"Impl error: parameter x of method show of trait show for i64 must have type i64, got (list (i64 . 1))",
+																																																																																																																							xaeMakeEnv(),
+																																																																																																																						),
+																																																																																																																						func() any {
+																																																																																																																							return alAnd(
+																																																																																																																								xaeAssertErrMsg(
+																																																																																																																									"t10-impl-dotted-ret-type-mismatch",
+																																																																																																																									"(trait (Show a) (show ((x a)) -> str))\n       (impl (Show i64) (def show ((x i64)) -> (list (str . 1)) \"i\"))\n       42",
+																																																																																																																									"Impl error: method show of trait show for i64 must return str, got (list (str . 1))",
+																																																																																																																									xaeMakeEnv(),
+																																																																																																																								),
+																																																																																																																								func() any {
+																																																																																																																									return alAnd(
+																																																																																																																										xaeAssertImplSigRejects(
+																																																																																																																											"t10-impl-malformed",
+																																																																																																																											[]any{
+																																																																																																																												"(fn i64 str)",
+																																																																																																																												"(fn i64 str !io)",
+																																																																																																																												"(function i64 str)",
+																																																																																																																												"(fn 123 str)",
+																																																																																																																												"(list (fn i64 str))",
+																																																																																																																												"(vec (fn i64 str))",
+																																																																																																																												"(? (fn i64 str))",
+																																																																																																																												"(or (fn i64 str) str)",
+																																																																																																																												"(pair i64 (fn i64 str))",
+																																																																																																																												"(map str (fn 1 2))",
+																																																																																																																												"(fn (i64 . str) str)",
+																																																																																																																												"(fn i64)",
+																																																																																																																												"(fn)",
+																																																																																																																												"(list . i64)",
+																																																																																																																												"int",
+																																																																																																																											},
+																																																																																																																										),
+																																																																																																																										func() any {
+																																																																																																																											return alAnd(
+																																																																																																																												xaeAssertErrMsg(
+																																																																																																																													"t10-impl-fn-nonlist-vs-fn-ret",
+																																																																																																																													"(trait (Show a) (show ((x a)) -> (fn (i64) str)))\n       (impl (Show i64) (def show ((x i64)) -> (fn i64 str) (lambda ((n i64)) -> str \"i\")))\n       42",
+																																																																																																																													"Impl error: method show of trait show for i64 must return (fn (i64) str), got (fn i64 str)",
+																																																																																																																													xaeMakeEnv(),
+																																																																																																																												),
+																																																																																																																												func() any {
+																																																																																																																													return alAnd(
+																																																																																																																														xaeAssertErrMsg(
+																																																																																																																															"t10-impl-fn-nonlist-vs-fn-param",
+																																																																																																																															"(trait (Show a) (show ((x a) (f (fn (i64) str))) -> str))\n       (impl (Show i64) (def show ((x i64) (f (fn i64 str))) -> str \"i\"))\n       42",
+																																																																																																																															"Impl error: parameter f of method show of trait show for i64 must have type (fn (i64) str), got (fn i64 str)",
+																																																																																																																															xaeMakeEnv(),
+																																																																																																																														),
+																																																																																																																														func() any {
+																																																																																																																															return alAnd(
+																																																																																																																																xaeAssertErrMsg(
+																																																																																																																																	"t10-impl-fn-no-ret-vs-fn-ret",
+																																																																																																																																	"(trait (Show a) (show ((x a)) -> (fn (i64) str)))\n       (impl (Show i64) (def show ((x i64)) -> (fn i64) (lambda ((n i64)) -> str \"i\")))\n       (show 1)",
+																																																																																																																																	"Impl error: method show of trait show for i64 must return (fn (i64) str), got (fn i64)",
+																																																																																																																																	xaeMakeEnv(),
+																																																																																																																																),
+																																																																																																																																func() any {
+																																																																																																																																	return alAnd(
+																																																																																																																																		xaeAssertErrMsg(
+																																																																																																																																			"t10-impl-fn-no-ret-vs-fn-param",
+																																																																																																																																			"(trait (Show a) (show ((x a) (f (fn (i64) str))) -> str))\n       (impl (Show i64) (def show ((x i64) (f (fn i64))) -> str \"i\"))\n       42",
+																																																																																																																																			"Impl error: parameter f of method show of trait show for i64 must have type (fn (i64) str), got (fn i64)",
+																																																																																																																																			xaeMakeEnv(),
+																																																																																																																																		),
+																																																																																																																																		func() any {
+																																																																																																																																			return alAnd(
+																																																																																																																																				xaeAssertErrMsg(
+																																																																																																																																					"t10-impl-list-bad-arity-ret",
+																																																																																																																																					"(trait (Show a) (show ((x a)) -> (list i64)))\n       (impl (Show i64) (def show ((x i64)) -> (list Bogus 1 2) nil))\n       (show 1)",
+																																																																																																																																					"Impl error: method show of trait show for i64 must return (list i64), got (list bogus 1 2)",
+																																																																																																																																					xaeMakeEnv(),
+																																																																																																																																				),
+																																																																																																																																				func() any {
+																																																																																																																																					return alAnd(
+																																																																																																																																						xaeAssertErrMsg(
+																																																																																																																																							"t10-impl-non-type-ret",
+																																																																																																																																							"(trait (Show a) (show ((x a)) -> any))\n       (impl (Show i64) (def show ((x i64)) -> (1 2) 42))\n       (show 1)",
+																																																																																																																																							"Impl error: method show of trait show for i64 must return any, got (1 2)",
+																																																																																																																																							xaeMakeEnv(),
+																																																																																																																																						),
+																																																																																																																																						func() any {
+																																																																																																																																							return alAnd(
+																																																																																																																																								xaeAssertErrMsg(
+																																																																																																																																									"t10-impl-fn-param-type-mismatch-ret",
+																																																																																																																																									"(trait (Show a) (show ((x a)) -> (fn (i64) str)))\n       (impl (Show i64) (def show ((x i64)) -> (fn (str) str) (lambda ((n str)) -> str n)))\n       42",
+																																																																																																																																									"Impl error: method show of trait show for i64 must return (fn (i64) str), got (fn (str) str)",
+																																																																																																																																									xaeMakeEnv(),
+																																																																																																																																								),
+																																																																																																																																								func() any {
+																																																																																																																																									return alAnd(
+																																																																																																																																										xaeAssertErrMsg(
+																																																																																																																																											"t10-impl-list-elem-mismatch-ret",
+																																																																																																																																											"(trait (Show a) (show ((x a)) -> (list i64)))\n       (impl (Show i64) (def show ((x i64)) -> (list str) nil))\n       42",
+																																																																																																																																											"Impl error: method show of trait show for i64 must return (list i64), got (list str)",
+																																																																																																																																											xaeMakeEnv(),
+																																																																																																																																										),
+																																																																																																																																										func() any {
+																																																																																																																																											return alAnd(
+																																																																																																																																												xaeAssertErrMsg(
+																																																																																																																																													"t10-impl-fn-alias-mismatch-ret",
+																																																																																																																																													"(type F (fn (i64) str))\n       (trait (Show a) (show ((x a)) -> F))\n       (impl (Show i64) (def show ((x i64)) -> (fn (str) str) (lambda ((n str)) -> str n)))\n       42",
+																																																																																																																																													"Impl error: method show of trait show for i64 must return (fn (i64) str), got (fn (str) str)",
+																																																																																																																																													xaeMakeEnv(),
+																																																																																																																																												),
+																																																																																																																																												func() any {
+																																																																																																																																													return alAnd(
+																																																																																																																																														xaeAssertErrMsg(
+																																																																																																																																															"t10-impl-alias-param-shown-expanded",
+																																																																																																																																															"(type Num i64)\n       (trait (Show a) (show ((x a) (k Num)) -> str))\n       (impl (Show i64) (def show ((x i64) (k str)) -> str \"i\"))\n       42",
+																																																																																																																																															"Impl error: parameter k of method show of trait show for i64 must have type i64, got str",
+																																																																																																																																															xaeMakeEnv(),
+																																																																																																																																														),
+																																																																																																																																														func() any {
+																																																																																																																																															return alAnd(
+																																																																																																																																																xaeAssertErrMsg(
+																																																																																																																																																	"t10-impl-alias-arity-type-error",
+																																																																																																																																																	"(type (Box a) (list a))\n       (trait (Show a) (show ((x a)) -> str))\n       (impl (Show i64) (def show ((x Box)) -> str \"i\"))\n       42",
+																																																																																																																																																	"Type error: type box expects 1 type argument, got 0",
+																																																																																																																																																	xaeMakeEnv(),
+																																																																																																																																																),
+																																																																																																																																																func() any {
+																																																																																																																																																	return alAnd(
+																																																																																																																																																		xaeAssertRun(
+																																																																																																																																																			"t10-impl-fn-sig-ok",
+																																																																																																																																																			"(type F (fn (i64) str))\n       (struct Pt (v i64))\n       (trait (Show a) (show ((x a) (f (fn (i64) str))) -> F))\n       (impl (Show i64) (def show ((x i64) (f F)) -> (fn (i64) str) f))\n       (impl (Show Pt) (def show ((x (struct Pt)) (f (FN (I64) STR))) -> F\n         (lambda ((n i64)) -> str (funcall f (+ n (pt-v x))))))\n       (cat (funcall (show 1 (lambda ((n i64)) -> str \"a\")) 0)\n            (funcall (show (make-pt 2) (lambda ((n i64)) -> str (str n))) 3))",
+																																																																																																																																																			"a5",
+																																																																																																																																																			xaeMakeEnv(),
+																																																																																																																																																		),
+																																																																																																																																																		func() any {
+																																																																																																																																																			return xaeAssertRun(
+																																																																																																																																																				"t10-impl-fn-nil-params-ok",
+																																																																																																																																																				"(trait (Mk a) (mk ((x a)) -> (fn () str)))\n       (impl (Mk i64) (def mk ((x i64)) -> (fn nil str) (lambda () -> str \"ok\")))\n       (funcall (mk 1))",
+																																																																																																																																																				"ok",
+																																																																																																																																																				xaeMakeEnv(),
+																																																																																																																																																			)
+																																																																																																																																																		},
+																																																																																																																																																	)
+																																																																																																																																																},
+																																																																																																																																															)
+																																																																																																																																														},
+																																																																																																																																													)
+																																																																																																																																												},
+																																																																																																																																											)
+																																																																																																																																										},
+																																																																																																																																									)
+																																																																																																																																								},
+																																																																																																																																							)
+																																																																																																																																						},
+																																																																																																																																					)
+																																																																																																																																				},
+																																																																																																																																			)
+																																																																																																																																		},
+																																																																																																																																	)
+																																																																																																																																},
+																																																																																																																															)
+																																																																																																																														},
+																																																																																																																													)
+																																																																																																																												},
+																																																																																																																											)
+																																																																																																																										},
+																																																																																																																									)
+																																																																																																																								},
+																																																																																																																							)
+																																																																																																																						},
+																																																																																																																					)
+																																																																																																																				},
+																																																																																																																			)
+																																																																																																																		},
+																																																																																																																	)
+																																																																																																																},
+																																																																																																															)
+																																																																																																														},
 																																																																																																													)
 																																																																																																												},
 																																																																																																											)
@@ -28545,6 +28811,30 @@ func xaeTestT9cXat() any {
 			)
 		},
 	)
+}
+
+// Asserts that each impl annotation in `tys` (source text, printed back verbatim) is the compiler's signature
+// mismatch, never an evaluator crash or a silent acceptance, as a parameter and as a return type of a `Show` impl.
+// !caps: (!io !fs !net !exec !actors !jit !try)
+func xaeAssertImplSigRejects(label string, tys any) any {
+	if (!pairp(tys)) {
+		return true
+	} else if (alTruthy(xaeAssertErrMsg(
+			alCat(label, "-param ", alHead(tys)),
+			alCat("(trait (Show a) (show ((x a)) -> str)) (impl (Show i64) (def show ((x ", alHead(tys), ")) -> str \"i\")) 42"),
+			alCat("Impl error: parameter x of method show of trait show for i64 must have type i64, got ", alHead(tys)),
+			xaeMakeEnv(),
+		)) &&
+		alTruthy(xaeAssertErrMsg(
+			alCat(label, "-ret ", alHead(tys)),
+			alCat("(trait (Show a) (show ((x a)) -> str)) (impl (Show i64) (def show ((x i64)) -> ", alHead(tys), " \"i\")) 42"),
+			alCat("Impl error: method show of trait show for i64 must return str, got ", alHead(tys)),
+			xaeMakeEnv(),
+		))) {
+		return xaeAssertImplSigRejects(label, alTail(tys))
+	} else {
+		return nil
+	}
 }
 
 // Dispatches a single built-in self-test suite by short name across all 16 verification suites.
