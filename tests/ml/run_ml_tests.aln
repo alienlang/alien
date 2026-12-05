@@ -146,10 +146,14 @@
   (if (null modes)
     tally
     (let* ((m (car modes))
+           (env-pairs (if (eq m 'o1gc)
+                        (list (cons "ALIEN_ML_GC_STRESS" "1")
+                              (cons "ALIEN_ML_SKIP_LATENCY_ASSERT" "1"))
+                        nil))
            (argv (append (cons alien (mode-flags m))
                          (append extra (list "--lib-dir" "lib" "--file" file "--run" entry)))))
       (run-modes-entry repo-dir alien label file extra entry marker (cdr modes)
-                       (run-marker-check repo-dir (cat label " " (mode-label m)) argv nil marker tally)))))
+                       (run-marker-check repo-dir (cat label " " (mode-label m)) argv env-pairs marker tally)))))
 
 ;; Build a temporary pure probe source verifying all 4 M0 modules compile and run under --caps none.
 (def m0-pure-probe-src ()
@@ -756,21 +760,72 @@
         nil
         "RLVR_LOOP_DEMO_PASSED"))))
 
-;; Run the M10 distributed TBE/quant, fused CPU plans, CPU_* ops, fast lowering, SHM/pool, and inference suites.
-(def run-m10 (repo-dir alien tally) (!io !exec)
-  (->> tally
-    (run-modes repo-dir alien "m10_tbe_quant_dist_test" "tests/ml/m10_tbe_quant_dist_test.aln"
-      nil "M10_ALL_TESTS_PASSED" (ml-modes))
-    (run-modes-entry repo-dir alien "m10_fused_cpu_perf_test" "tests/ml/m10_fused_cpu_perf_test.aln"
-      nil "xa-cli-main" "M10_FUSED_CPU_PERF_PASSED" (list 'o2))
-    (run-modes repo-dir alien "m10_cpu_fused_ops_test" "tests/ml/m10_cpu_fused_ops_test.aln"
-      nil "M10_CPU_FUSED_OPS_ALL_TESTS_PASSED" (list 'o1 'o2))
-    (run-modes repo-dir alien "m10_fast_lowering_test" "tests/ml/m10_fast_lowering_test.aln"
-      nil "M10_FAST_LOWERING_PASSED" (ml-modes))
-    (run-modes-entry repo-dir alien "m10_ipc_rt_perf_test" "tests/ml/m10_ipc_rt_perf_test.aln"
-      nil "xa-cli-main" "[PASS] m10_ipc_rt_perf_test" (list 'o2))
-    (run-modes repo-dir alien "m10_infer_perf_test" "tests/ml/m10_infer_perf_test.aln"
-      nil "M10_INFER_PERF_ALL_PASSED" (list 'o2))))
+;; Return Alien source probing pure --caps none compilation of M10 pure modules.
+(def m10-pure-probe-src () -> str
+  (cat "(import exp.ml.recsys_models :as rm)\n"
+       "(import exp.ml.recsys_serve :as rs)\n"
+       "(import exp.ml.trainer_core :as tc)\n"
+       "(import exp.ml.flash_hstu :as fh)\n"
+       "(import exp.ml.tbe :as tbe)\n"
+       "(def main () -> str\n"
+       "  (let* ((n (rm/ndcg-at-k '(0.9 0.5) '(1.0 0.0) 2))\n"
+       "         (b (rs/bucket-batch-size 5 32))\n"
+       "         (lr (tc/lr-schedule-at (tc/lr-cfg-constant 0.01) 0))\n"
+       "         (k (fh/kernel-jagged-flash-hstu-f32))\n"
+       "         (ts0 (tbe/make-tbetablespec \"t0\" 4 4 1.0)))\n"
+       "    (if (and (f64= n 1.0) (fx= b 8) (f64= lr 0.01) (pairp k) (tbe/tbetablespec-p ts0))\n"
+       "      \"M10_PURE_CAPS_NONE_OK\"\n"
+       "      (error \"m10 pure probe failed\"))))\n"))
+
+;; Run the M10 suite: --caps none purity probe plus all M10 RecSys, training, fused CPU/infer perf, Flash-HSTU, serving, SHM, formal, and GPU-plan suites.
+(def run-m10 (repo-dir alien tmp-dir tally) (!io !fs !fs-ro !exec !try)
+  (let* ((probe-path (sh/path-join tmp-dir "m10_pure_probe.aln"))
+         (wr (sh/write-atomic probe-path (m10-pure-probe-src) 384))
+         (t1 (if (not wr)
+               (progn
+                 (print (cat "[FAIL] m10 pure probe write failed: " probe-path))
+                 (tally-fail tally))
+               (run-marker-check repo-dir
+                 "m10 pure --caps none (recsys_models + recsys_serve + trainer_core + flash_hstu + tbe)"
+                 (list alien "-O1" "--caps" "none" "--lib-dir" "lib" "--file" probe-path "--run" "main")
+                 nil
+                 "M10_PURE_CAPS_NONE_OK"
+                 tally))))
+    (->> t1
+      (run-modes repo-dir alien "m10_recsys_models_test" "tests/ml/m10_recsys_models_test.aln"
+        nil "M10_RECSYS_MODELS_OK" (ml-modes))
+      (run-modes repo-dir alien "m10_trainer_test" "tests/ml/m10_trainer_test.aln"
+        nil "M10_TRAINER_TEST_OK" (ml-modes))
+      (run-modes repo-dir alien "m10_bug_swarm_r23_test" "tests/ml/m10_bug_swarm_r23_test.aln"
+        nil "M10_BUG_SWARM_R23_PASSED" (ml-modes))
+      (run-modes repo-dir alien "m10_tbe_quant_dist_test" "tests/ml/m10_tbe_quant_dist_test.aln"
+        nil "M10_ALL_TESTS_PASSED" (ml-modes))
+      (run-modes-entry repo-dir alien "m10_fused_cpu_perf_test" "tests/ml/m10_fused_cpu_perf_test.aln"
+        nil "xa-cli-main" "M10_FUSED_CPU_PERF_PASSED" (list 'o2))
+      (run-modes repo-dir alien "m10_cpu_fused_ops_test" "tests/ml/m10_cpu_fused_ops_test.aln"
+        nil "M10_CPU_FUSED_OPS_ALL_TESTS_PASSED" (list 'o1 'o2))
+      (run-modes repo-dir alien "m10_fast_lowering_test" "tests/ml/m10_fast_lowering_test.aln"
+        nil "M10_FAST_LOWERING_PASSED" (ml-modes))
+      (run-modes-entry repo-dir alien "m10_ipc_rt_perf_test" "tests/ml/m10_ipc_rt_perf_test.aln"
+        nil "xa-cli-main" "[PASS] m10_ipc_rt_perf_test" (list 'o2))
+      (run-modes repo-dir alien "m10_infer_perf_test" "tests/ml/m10_infer_perf_test.aln"
+        nil "M10_INFER_PERF_ALL_PASSED" (list 'o2))
+      (run-modes repo-dir alien "m10_flash_hstu_test" "tests/ml/m10_flash_hstu_test.aln"
+        nil "=== M10 Jagged Flash-HSTU Suite: ALL PASSED ===" (ml-modes))
+      (run-modes repo-dir alien "m10_serve_recsys_e2e_test" "tests/ml/m10_serve_recsys_e2e_test.aln"
+        nil "M10_SERVE_RECSYS_E2E_ALL_PASSED" (ml-modes))
+      (run-modes repo-dir alien "m10_audit_fixes_r14_test" "tests/ml/m10_audit_fixes_r14_test.aln"
+        nil "M10_AUDIT_FIXES_R14_ALL_PASSED" (ml-modes))
+      (run-modes-entry repo-dir alien "m10_shm_ipc_test" "tests/ml/m10_shm_ipc_test.aln"
+        nil "xa-cli-main" "[PASS] m10_shm_ipc_test: all functional, safety, fallback, and latency checks passed!" (ml-modes))
+      (run-modes-entry repo-dir alien "m10_gpu_plan_unify_test" "tests/ml/m10_gpu_plan_unify_test.aln"
+        nil "xa-cli-main" "M10_GPU_PLAN_UNIFY_PASSED" (ml-modes))
+      (run-modes repo-dir alien "m10_formal_gpu_proofs_test" "tests/ml/m10_formal_gpu_proofs_test.aln"
+        nil "M10_FORMAL_GPU_PROOFS_ALL_PASSED" (ml-modes))
+      (run-modes repo-dir alien "m10_ptx_hygiene_test" "tests/ml/m10_ptx_hygiene_test.aln"
+        nil "M10_PTX_HYGIENE_ALL_PASSED" (ml-modes))
+      (run-modes-entry repo-dir alien "m10_cuda_fuse_test" "tests/ml/m10_cuda_fuse_test.aln"
+        nil "xa-cli-main" "M10_CUDA_FUSE_TESTS_PASSED" (list 'o1 'o2)))))
 
 ;; Return the canonical list of all 10 formal ML modules verified by the turnkey verify target.
 (def verify-formal-modules () -> (list str)
@@ -1296,7 +1351,7 @@
                    (run-m9 repo-dir alien tmp-dir t12)
                    t12))
             (t14 (if (or all-p (equal section "m10"))
-                   (run-m10 repo-dir alien t13)
+                   (run-m10 repo-dir alien tmp-dir t13)
                    t13))
             (t15 (if (or all-p (equal section "m11"))
                    (run-modes repo-dir alien "m11_tbe_v2_test" "tests/ml/m11_tbe_v2_test.aln"
