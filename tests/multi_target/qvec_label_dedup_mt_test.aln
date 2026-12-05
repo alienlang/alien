@@ -1,13 +1,17 @@
 #!/usr/bin/env alien-run
-;;; tests/multi_target/qvec_label_dedup_mt_test.aln -- One quoted vector keeps one identity on every target and codegen path.
+;;; tests/multi_target/qvec_label_dedup_mt_test.aln -- One quoted vector keeps one identity while distinct equal literals
+;;;   stay unaliased on every target and codegen path.
 ;;;   AIR-H inlining copies a callee's `h.const (data vec_N)` into each caller (W2C fae45d4a); each backend must resolve
-;;;   every copy of one data label to a single `xq_` quote object. The generated program inlines 4 literal families into
-;;;   N first-class users each and checks `eq` against direct calls, funcall, apply and a map-stored closure (a private
-;;;   helper with one call site keeps the -O2 private-inlining plan non-empty, so -O2 takes the single-pass inline path):
+;;;   every copy of one data label to a single `xq_` quote object while distinct lexical vector literals with identical
+;;;   contents (compact, plain, and empty) never alias under `eq`. The generated program inlines 4 literal families into
+;;;   N first-class users each, checks `eq` against direct calls, funcall, apply, a map-stored closure, macro-duplicated
+;;;   single literals, and equal-content distinct twins (a private helper with one call site keeps the -O2 private-inlining
+;;;   plan non-empty, so -O2 takes the single-pass inline path):
 ;;;   * x86-64 -O1 / -O2 / -O2 + 64 KiB heap at N = 3, 12, 24 (sequential, parallel module, single-pass parallel and
 ;;;     par-fused codegen),
 ;;;   * --jit-aln (sequential and parallel x86-64 JIT codegen),
-;;;   * AArch64 -O1 / -O2 under qemu-aarch64 (SKIP when absent),
+;;;   * x86-64 --caps none -O1 / -O2 and --acr -O1 / -O2,
+;;;   * AArch64 -O1 / -O2 / --caps none / --acr under qemu-aarch64 (SKIP when absent),
 ;;;   * wasm32-unknown-unknown -O1 / -O2 under node and bun (SKIP when absent),
 ;;;   * x86-64-pc-windows-msvc COFF object build.
 ;;; Usage: build/alien-run --lib-dir lib tests/multi_target/qvec_label_dedup_mt_test.aln
@@ -15,9 +19,10 @@
 (import exp.str :as s)
 (import exp.sh :as sh)
 
-;; The line every target must print: identities t, the different-contents check nil, then the values.
+;; The line every target must print: shared-literal identities t, different-contents and distinct-equal-literal checks
+;; nil, macro-duplicated single literal t, structural equal checks t, then the values.
 (def- qd-want () -> str
-  "(t t t t t t t t t t t t t t t t t nil t t t \"#(#(1 2) (x . y) \\\"s\\\")\" 200 199 \"(alpha (beta 2) #(3 4))\")")
+  "(t t t t t t t t t t t t t t t t t nil nil nil nil t t t t t t \"#(#(1 2) (x . y) \\\"s\\\")\" 200 199 \"(alpha (beta 2) #(3 4))\")")
 
 ;; Record one check result into a (pass . fail) counter pair and print PASS/FAIL.
 (def- qd-check ((st (pair i64 i64)) (name str) (ok bool)) -> (pair i64 i64) !io
@@ -66,17 +71,22 @@
     (string-join (reverse acc) " ")
     (qd-pairs (fx+ i 1) n (cons (cat "(" (str i) " . " (str (fx+ i 1)) ")") acc))))
 
-;; Generated program with n inlining users per vector family; `qd-entry` returns the identity list and
-;; `xa-cli-main` prints it.
-(def- qd-src ((n i64)) -> str
+;; Pure generated program body with n inlining users per vector family and distinct equal-content twins; `qd-entry`
+;; returns the identity list (usable directly with `--caps none --call qd-entry`).
+(def- qd-body ((n i64)) -> str
   (string-join
     (append
       (list "(def- qv () '#(10 20 30))"
+            "(def- qv2 () '#(10 20 30))"
             "(def- lv () #(1 2 3))"
+            "(def- lv2 () #(1 2 3))"
+            "(def- ev1 () '#())"
+            "(def- ev2 () #())"
             "(def- qn () '#(#(1 2) (x . y) \"s\"))"
             (cat "(def- qw () '#(" (qd-pairs 0 200 nil) "))")
             "(def- ql () '(alpha (beta 2) #(3 4)))"
-            "(def- qd () '#(10 20 31))")
+            "(def- qd () '#(10 20 31))"
+            "(defmacro qd-dup2 (e) (list 'list e e))")
       (reverse (qd-users "qvu" "qv" 0 n nil))
       (reverse (qd-users "lvu" "lv" 0 n nil))
       (reverse (qd-users "qnu" "qn" 0 n nil))
@@ -85,17 +95,21 @@
       (list "(def- all-eq (v fs) (cond ((null fs) t) ((eq v (funcall (car fs))) (all-eq v (cdr fs))) (t nil)))"
             "(def- once (xs) (car (list xs)))"
             "(def qd-entry ()"
-            "  (let ((v (qv)) (l (lv)) (n (qn)) (w (qw)) (q (ql)))"
+            "  (let ((v (qv)) (l (lv)) (n (qn)) (w (qw)) (q (ql)) (dp (qd-dup2 '#(40 50))))"
             "    (once (list (eq v (qv)) (eq v (funcall qv)) (eq v (apply qv nil)) (eq v (funcall (get (put (map) 'k qv) 'k)))"
             (cat "          (all-eq v (list " (qd-refs "qvu" 0 n nil) "))")
             (cat "          (eq l (lv)) (eq l (funcall lv)) (all-eq l (list " (qd-refs "lvu" 0 n nil) "))")
             (cat "          (eq n (qn)) (eq (vec-ref n 0) (vec-ref (funcall qn) 0)) (all-eq n (list " (qd-refs "qnu" 0 n nil) "))")
             (cat "          (eq w (qw)) (eq w (funcall qw)) (all-eq w (list " (qd-refs "qwu" 0 n nil) "))")
             (cat "          (eq q (ql)) (eq q (funcall ql)) (all-eq q (list " (qd-refs "qlu" 0 4 nil) "))")
-            "          (eq v (qd)) (equal v #(10 20 30)) (equal (qd) #(10 20 31)) (equal l #(1 2 3))"
-            "          (format-sexp n) (len w) (car (vec-ref w 199)) (format-sexp q)))))"
-            "(def xa-cli-main () !io (progn (print (qd-entry)) 0))"))
+            "          (eq v (qd)) (eq v (qv2)) (eq l (lv2)) (eq (ev1) (ev2)) (eq (ev1) (ev1)) (eq (car dp) (car (cdr dp)))"
+            "          (equal v (qv2)) (equal v #(10 20 30)) (equal (qd) #(10 20 31)) (equal l #(1 2 3))"
+            "          (format-sexp n) (len w) (car (vec-ref w 199)) (format-sexp q)))))"))
     "\n"))
+
+;; Generated program with `xa-cli-main` printing `qd-entry` for standalone ELF, wasm32, and `--acr` targets.
+(def- qd-src ((n i64)) -> str
+  (cat (qd-body n) "\n(def xa-cli-main () !io (progn (print (qd-entry)) 0))"))
 
 ;; Node/Bun host running a standalone wasm32-unknown-unknown program and copying its stdout buffer.
 (def- qd-js () -> str
@@ -168,14 +182,49 @@
                               "--out-obj" (cat tmp "/qd_win.obj")))))
     (qd-check st "x86-64-pc-windows-msvc -O2 COFF build" (fx= (car r) 0))))
 
+;; Capability-restricted (`--caps none`) and ACR (`--acr`) x86-64 and AArch64 checks on the N=12 program.
+(def- qd-caps-acr ((st (pair i64 i64)) (tmp str) (qemu (? str))) -> (pair i64 i64) (!io !fs !exec)
+  (let* ((psrc (cat tmp "/qd_pure.aln"))
+         (asrc (cat tmp "/qd_acr.aln"))
+         (_wp (write-file psrc (qd-body 12)))
+         (_wa (write-file asrc (qd-src 12)))
+         (xc1 (cat tmp "/qd_caps_o1"))
+         (xc2 (cat tmp "/qd_caps_o2"))
+         (xa1 (cat tmp "/qd_acr_o1"))
+         (xa2 (cat tmp "/qd_acr_o2"))
+         (rc1 (qd-run "x64 --caps none -O1" (list "build/alien" "-O1" "--caps" "none" "--file" psrc "--out-elf" xc1)))
+         (st (qd-check st "x86-64 --caps none -O1"
+               (and (fx= (car rc1) 0) (qd-out-ok (qd-run "run caps -O1" (list xc1 "--call" "qd-entry"))))))
+         (rc2 (qd-run "x64 --caps none -O2" (list "build/alien" "-O2" "--caps" "none" "--file" psrc "--out-elf" xc2)))
+         (st (qd-check st "x86-64 --caps none -O2"
+               (and (fx= (car rc2) 0) (qd-out-ok (qd-run "run caps -O2" (list xc2 "--call" "qd-entry"))))))
+         (ra1 (qd-run "x64 --acr -O1" (list "build/alien" "-O1" "--acr" "--file" asrc "--out-elf" xa1)))
+         (st (qd-check st "x86-64 --acr -O1"
+               (and (fx= (car ra1) 0) (qd-out-ok (qd-run "run acr -O1" (list xa1))))))
+         (ra2 (qd-run "x64 --acr -O2" (list "build/alien" "-O2" "--acr" "--file" asrc "--out-elf" xa2)))
+         (st (qd-check st "x86-64 --acr -O2"
+               (and (fx= (car ra2) 0) (qd-out-ok (qd-run "run acr -O2" (list xa2))))))
+         (ac1 (cat tmp "/qd_a64_caps"))
+         (aa1 (cat tmp "/qd_a64_acr"))
+         (rac (qd-run "a64 --caps none" (list "build/alien" "-O1" "--target" "aarch64-linux" "--caps" "none" "--file" psrc "--out-elf" ac1)))
+         (raa (qd-run "a64 --acr" (list "build/alien" "-O1" "--target" "aarch64-linux" "--acr" "--file" asrc "--out-elf" aa1)))
+         (st (qd-check st "aarch64-linux --caps none / --acr cross-compile" (and (fx= (car rac) 0) (fx= (car raa) 0)))))
+    (if (null qemu)
+      (qd-skip st "aarch64 --caps none / --acr qemu runs" "qemu-aarch64")
+      (let ((st (qd-check st "aarch64 --caps none (qemu)"
+                  (qd-out-ok (qd-run "qemu caps" (list qemu ac1 "--call" "qd-entry"))))))
+        (qd-check st "aarch64 --acr (qemu)" (qd-out-ok (qd-run "qemu acr" (list qemu aa1))))))))
+
 ;; Run every target and print the summary; returns 0 when nothing failed.
 (def xa-cli-main () -> i64 (!io !fs !exec)
   (let* ((_h (print "=== Quoted-vector identity across targets and codegen paths (W2C label dedup) ==="))
          (tmp (sh/mktemp-dir "alien-qvec-dedup"))
+         (qemu (qd-tool "qemu-aarch64"))
          (st (qd-x64 (cons 0 0) tmp 3))
          (st (qd-x64 st tmp 12))
          (st (qd-x64 st tmp 24))
-         (st (qd-a64 st tmp (qd-tool "qemu-aarch64")))
+         (st (qd-caps-acr st tmp qemu))
+         (st (qd-a64 st tmp qemu))
          (st (qd-wasm st tmp))
          (st (qd-win64 st tmp)))
     (sh/rm-rf tmp)

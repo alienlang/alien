@@ -365,14 +365,6 @@
              (st1 (xa-air-l-st-set-data st ntbl ndata (fx+ did 1))))
         (cons lbl st1)))))
 
-;; Allocate a fresh deterministic module data label without string-key deduplication (for huge literal tables).
-(def xa-air-l-alloc-data (pfx kind payload st)
-  (let* ((did (xa-air-l-st-dataid st))
-         (lbl (cat pfx (number-to-string did)))
-         (ndata (cons (list lbl kind payload) (xa-air-l-st-datarev st)))
-         (st1 (xa-air-l-st-set-data st (xa-air-l-st-datatbl st) ndata (fx+ did 1))))
-    (cons lbl st1)))
-
 ;; Push vector elements `i..n-1` onto the bounded-size traversal stack `stk` tail-recursively.
 (def xa-air-l-small-vec-push (v i n stk)
   (if (fx>= i n)
@@ -575,25 +567,65 @@
     (xa-air-l-ml-loop (list (list 'v x)) nil)
     x))
 
-;; Intern a quoted cons-list constant in module data (deduplicating compact lists; avoiding megabyte key
-;; formatting on giant literal tables) and emit an `h.const` referencing its label. No `(kind pair)` fact is
-;; attached: speculative tag-5 header reads (`rt_b_at`, `vecp`) inside a branch the optimizer has not yet proven
-;; dead would then be bounds-checked against the pair window `[-1..15]` and rejected by `xa-air-verify-mod`.
-(def xa-air-l-emit-pair-data (p0 st)
+;; Find the data label recorded for the identical source datum object `src` in bucket `ents`, or nil.
+(def xa-air-l-ident-find (ents src)
+  (cond
+    ((null ents) nil)
+    ((eq (car (car ents)) src) (cdr (car ents)))
+    (t (xa-air-l-ident-find (cdr ents) src))))
+
+;; Compute a cheap deterministic `datatbl` bucket key for source-identity lookup so distinct literals do not trigger
+;; O(n^2) linear scans and large (>128-node) literals avoid megabyte formatting.
+(def xa-air-l-ident-bkey (kind payload)
+  (cond
+    ((equal kind "vec")
+     (if (xa-air-l-small-sexp-p payload nil 128)
+       (cat "QV:" (xa-std-format-sexp payload))
+       (cat "QVL:" (number-to-string (vec-len payload)))))
+    ((xa-air-l-small-sexp-p payload nil 128)
+     (cat "QP:" (xa-std-format-sexp payload)))
+    ((symbolp (car payload)) (cat "QPL:S:" (symbol-to-string (car payload))))
+    (t "QPL:")))
+
+;; Reuse the module data label recorded for the identical source datum object `src` (bucketed by `kind` and compact
+;; content or coarse shape), or allocate a fresh label preserving per-occurrence identity.
+(def xa-air-l-ident-data (pfx kind src payload st)
+  (let* ((tbl (xa-air-l-st-datatbl st))
+         (bkey (xa-air-l-ident-bkey kind payload))
+         (ents (get tbl bkey))
+         (hit (xa-air-l-ident-find ents src)))
+    (if (not (null hit))
+      (cons hit st)
+      (let* ((did (xa-air-l-st-dataid st))
+             (lbl (cat pfx (number-to-string did)))
+             (ntbl (put tbl bkey (cons (cons src lbl) ents)))
+             (ndata (cons (list lbl kind payload) (xa-air-l-st-datarev st)))
+             (st1 (xa-air-l-st-set-data st ntbl ndata (fx+ did 1))))
+        (cons lbl st1)))))
+
+;; Emit a quoted cons-list constant keyed by source datum identity `src` (distinct source literals never alias under
+;; `eq`, while copies sharing one source datum share its label). No `(kind pair)` fact is attached: speculative tag-5
+;; header reads (`rt_b_at`, `vecp`) inside a branch the optimizer has not yet proven dead would then be bounds-checked
+;; against the pair window `[-1..15]` and rejected by `xa-air-verify-mod`.
+(def xa-air-l-emit-pair-data-src (src p0 st)
   (let* ((p (xa-air-l-materialize-vec-lits p0))
-         (dr (if (xa-air-l-small-sexp-p p nil 128)
-               (xa-air-l-intern-data "pair_" "pair" (cat "P:" (xa-std-format-sexp p)) p st)
-               (xa-air-l-alloc-data "pair_" "pair" p st))))
+         (dr (xa-air-l-ident-data "pair_" "pair" src p st)))
     (xa-air-l-emit1 "v" "val" "h.const" (list (list 'imm-data (car dr))) (cdr dr))))
 
-;; Intern a constant vector literal in module data (deduplicating compact vectors) and emit an `h.const`
-;; referencing its label with `(kind vec)` fact.
-(def xa-air-l-emit-vec-data (v0 st)
+;; Emit a quoted cons-list constant keyed by `p0`'s own object identity.
+(def xa-air-l-emit-pair-data (p0 st)
+  (xa-air-l-emit-pair-data-src p0 p0 st))
+
+;; Emit a constant vector literal keyed by source datum identity `src` (distinct source literals never alias under
+;; `eq`, while copies sharing one source datum share its label) with `(kind vec)` fact.
+(def xa-air-l-emit-vec-data-src (src v0 st)
   (let* ((v (xa-air-l-materialize-vec-lits v0))
-         (dr (if (xa-air-l-small-sexp-p v nil 128)
-               (xa-air-l-intern-data "vec_" "vec" (cat "V:" (xa-std-format-sexp v)) v st)
-               (xa-air-l-alloc-data "vec_" "vec" v st))))
+         (dr (xa-air-l-ident-data "vec_" "vec" src v st)))
     (xa-air-l-emit1-facts "v" "val" "h.const" (list (list 'imm-data (car dr))) (list (list "kind" "vec")) (cdr dr))))
+
+;; Emit a constant vector literal keyed by `v0`'s own object identity.
+(def xa-air-l-emit-vec-data (v0 st)
+  (xa-air-l-emit-vec-data-src v0 v0 st))
 
 ;; Emit an `h.const` producing an immediate symbol value.
 (def xa-air-l-emit-sym (s st)
@@ -1653,12 +1685,12 @@
     ((f64p qval) (xa-air-l-emit-f64 qval st))
     ((stringp qval) (xa-air-l-emit-str-const qval st))
     ((symbolp qval) (xa-air-l-emit-sym (symbol-to-string qval) st))
-    ((vecp qval) (xa-air-l-emit-vec-data qval st))
+    ((vecp qval) (xa-air-l-emit-vec-data-src qval qval st))
     ((pairp qval)
      (if (and (xa-air-proper-list-p qval) (symbolp (car qval))
               (xa-air-l-sym-eq (car qval) "__xa_vec_lit"))
-       (xa-air-l-emit-vec-data (xa-air-list-to-vec (cdr qval)) st)
-       (xa-air-l-emit-pair-data qval st)))
+       (xa-air-l-emit-vec-data-src qval (xa-air-list-to-vec (cdr qval)) st)
+       (xa-air-l-emit-pair-data-src qval qval st)))
     (t (xa-air-l-emit-nil st))))
 
 ;;; ============================================================================
@@ -5155,7 +5187,7 @@
                (let ((qr (xa-air-l-quote-eval (car args) st)))
                  (xa-air-l-return (list 'ok (car qr)) in-tail want-mv kstk (cdr qr)))))
             ((and (fx= c0 95) (equal hn "__xa_vec_lit"))
-             (let ((r (xa-air-l-emit-vec-data (xa-air-list-to-vec args) st)))
+             (let ((r (xa-air-l-emit-vec-data-src expr (xa-air-list-to-vec args) st)))
                (xa-air-l-return (list 'ok (car r)) in-tail want-mv kstk (cdr r))))
             ((and (fx= c0 95) (equal hn "__xa_ffi_cb"))
              (xa-air-l-lower-ffi-cb expr in-tail want-mv kstk st))
