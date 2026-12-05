@@ -635,6 +635,9 @@
                                  "t29_acr_kind_guard_fold"
                                  "t31_acr_slab_sim"
                                  "t_r12_acr_kill_handoff"
+                                 "t_r14_acr_fanout_churn"
+                                 "t_r15_acr_timer_handoff_race"
+                                 "t_r15_acr_http_churn_rss"
                                  "t_hunt_acr_rt"))
              ;; Built with --strict-types: TLS/HTTPS, Wave-T7 interop, recv-match TCO, WS/Dist v2, and ACR lib regressions.
              (strict-fixtures (list "t21_acr_tls_https"
