@@ -5256,8 +5256,9 @@ func xaAirOptHInlineMultiBlksOkP(blocks any, b any, nb any, nrets any, valtbl an
 }
 
 // Classifies a small leaf or bounded acyclic decision tree for inlining under the caller's growth budget. The raised
-// `190`-byte multi-block instruction cap and the 7..32-block window apply only to pure (`caps == 0`) callees; impure
-// callees keep the original `<= 35` per-callee cap and the `<= 6`-block window.
+// `320`-inst multi-block instruction cap and the 7..48-block window apply only to pure (`caps == 0`) callees (paired
+// with a 360-inst pure caller budget in `xa-air-opt-h-inline-insts`); impure callees keep the original `<= 35`
+// per-callee cap and the `<= 6`-block window.
 func xaAirOptHInlineCalleeOkP(fn any, dataKinds any) any {
 	if alTruthy(xaAirOptHInlineFnForbiddenAttrP(fn)) {
 		return nil
@@ -5267,7 +5268,7 @@ func xaAirOptHInlineCalleeOkP(fn any, dataKinds any) any {
 		valtbl := xaAirFnValtbl(fn)
 		nrets := xaListLen(xaAirFnRets(fn))
 		pureP := alEqual(xaAirFnCaps(fn), 0)
-		maxInsts := func() any { if alTruthy(pureP) { return 190 }; return 35 }()
+		maxInsts := func() any { if alTruthy(pureP) { return 320 }; return 35 }()
 		if (nb == 1) {
 			blk0 := alVecRef(blocks, 0)
 			insts := xaAirBlkInsts(blk0)
@@ -5298,7 +5299,7 @@ func xaAirOptHInlineCalleeOkP(fn any, dataKinds any) any {
 					)
 				},
 			)
-		} else if ((nb >= 2) && (nrets <= 1) && ((alTruthy(pureP) && (nb <= 32)) || (nb <= 6))) {
+		} else if ((nb >= 2) && (nrets <= 1) && ((alTruthy(pureP) && (nb <= 48)) || (nb <= 6))) {
 			blk0 := alVecRef(blocks, 0)
 			blkidx := xaAirFnBlkidx(fn)
 			return alAnd(
@@ -5901,11 +5902,12 @@ func xaAirOptHInlineInsts(insts any, i any, n any, callerName any, callerCaps an
 			totCni := func() any { if (cnb == 1) { return alLen(xaAirBlkInsts(cblk0)) }; return xaAirOptHInlineCountInstsBlks(cblocks, 0, cnb, 0) }()
 			estMax := alWrap((totCni + alWrap((xaListLen(cargs) + alWrap((xaListLen(dsts) + cnb))))))
 			retsOk := func() any { if (cnb == 1) { return (xaListLen(dsts) == xaListLen(xaAirTermArgs(xaAirBlkTerm(cblk0)))) }; return ((xaListLen(dsts) <= 1) && (xaListLen(dsts) == xaListLen(xaAirFnRets(callee)))) }()
+			callerBudget := func() any { if (calleeCaps == 0) { return 360 }; return 200 }()
 			canInline := alAnd(
 				xaAirCapAllowedP(calleeCaps, callerCaps),
 				func() any {
 					return alAnd(
-						(alWrap((added + estMax)) <= 200),
+						(alWrap((added + estMax)) <= callerBudget),
 						func() any {
 							return alAnd(
 								xaAirOptHInlineArgsMatchP(cargs, cparams, curVt),
@@ -6234,26 +6236,35 @@ func xaAirOptHInlineFn(fn any, candMap any) any {
 	}
 }
 
-// Applies AIR-H inlining to every function in a module's function list.
-func xaAirOptHInlineFnsLoop(fns any, candMap any, acc any) any {
+// Applies AIR-H inlining to every function in a module's function list, preserving list identity when unchanged.
+func xaAirOptHInlineFnsLoop(fns any, orig any, candMap any, acc any, chg any) any {
 	if (fns == nil) {
-		return reverse(acc)
+		if alTruthy(chg) {
+			return reverse(acc)
+		} else {
+			return orig
+		}
 	} else {
+		fn := alHead(fns)
+		nfn := xaAirOptHInlineFn(fn, candMap)
 		return xaAirOptHInlineFnsLoop(
 			alTail(fns),
+			orig,
 			candMap,
-			alCons(xaAirOptHInlineFn(alHead(fns), candMap), acc),
+			alCons(nfn, acc),
+			alOr(chg, func() any { return (!(alEq(nfn, fn))) }),
 		)
 	}
 }
 
-// True when `callee` is a 1-block, pure, single-return, non-forbidden leaf whose tailcall we may devirtualize
-// into a plain `call` + `ret` sequence (so the existing inliner can splice it into the caller's block).
+// True when `callee` is a pure, single-return, non-forbidden acyclic callee whose tailcall we may devirtualize into
+// a plain `call` + `ret` sequence (so the existing inliner can splice it into the caller's block). Multi-block pure
+// DAG callees are allowed since `cand-map` already validates acyclicity, zero calls/tailcalls, and `<= 320` insts
+// (within the 360-inst pure caller budget). Callsite additionally requires `(null attrs)` to preserve `ret-guard`.
 func xaAirOptHTcDevirtOkP(callee any) any {
 	return ((!(callee == nil)) &&
 		(!alTruthy(xaAirOptHInlineFnForbiddenAttrP(callee))) &&
 		alEqual(xaAirFnCaps(callee), 0) &&
-		(alLen(xaAirFnBlocks(callee)) == 1) &&
 		(xaListLen(xaAirFnRets(callee)) == 1))
 }
 
@@ -6371,31 +6382,51 @@ func xaAirOptHTcDevirtFn(fn any, candMap any) any {
 	}
 }
 
-// Devirt every function in the module list before the main inliner runs.
-func xaAirOptHTcDevirtFnsLoop(fns any, candMap any, acc any) any {
+// Devirt every function in the module list before the main inliner runs, preserving list identity when unchanged.
+func xaAirOptHTcDevirtFnsLoop(fns any, orig any, candMap any, acc any, chg any) any {
 	if (fns == nil) {
-		return reverse(acc)
+		if alTruthy(chg) {
+			return reverse(acc)
+		} else {
+			return orig
+		}
 	} else {
+		fn := alHead(fns)
+		nfn := xaAirOptHTcDevirtFn(fn, candMap)
 		return xaAirOptHTcDevirtFnsLoop(
 			alTail(fns),
+			orig,
 			candMap,
-			alCons(xaAirOptHTcDevirtFn(alHead(fns), candMap), acc),
+			alCons(nfn, acc),
+			alOr(chg, func() any { return (!(alEq(nfn, fn))) }),
 		)
 	}
 }
 
 // Inline bounded calls among functions sharing the same data namespace, including a fused worker slice. Runs the
-// tailcall-to-call+ret devirtualization pre-pass first so tailcalls into 1-block pure leaf constructors (such as
-// nullary ADT variants) become direct calls the inliner can splice. The cand-map is rebuilt after devirt because
-// devirted functions (now with multiple `ret` blocks) may become eligible candidates themselves.
+// tailcall-to-call+ret devirtualization pre-pass first so tailcalls into pure leaf / multi-block pure DAG callees
+// become direct calls the inliner can splice. Rebuilds `cand-map` and runs a bounded second pass only when pass 1
+// actually changed a function so 2-hop pure DAG chains (A -> B -> C) collapse cleanly without wasting compile time.
 func xaAirOptHInlineLocalFns(funcs any, dataKinds any) any {
 	candMap := xaAirOptHInlineBuildCands(funcs, dataKinds, map[any]any{})
 	if (alLen(candMap) == 0) {
 		return funcs
 	} else {
-		devirtFns := xaAirOptHTcDevirtFnsLoop(funcs, candMap, nil)
+		devirtFns := xaAirOptHTcDevirtFnsLoop(funcs, funcs, candMap, nil, nil)
 		candMap2 := func() any { if alEq(devirtFns, funcs) { return candMap }; return xaAirOptHInlineBuildCands(devirtFns, dataKinds, map[any]any{}) }()
-		return xaAirOptHInlineFnsLoop(devirtFns, candMap2, nil)
+		pass1 := xaAirOptHInlineFnsLoop(devirtFns, devirtFns, candMap2, nil, nil)
+		if alEq(pass1, devirtFns) {
+			return pass1
+		} else {
+			candP1 := xaAirOptHInlineBuildCands(pass1, dataKinds, map[any]any{})
+			devirt2 := func() any { if (alLen(candP1) == 0) { return pass1 }; return xaAirOptHTcDevirtFnsLoop(pass1, pass1, candP1, nil, nil) }()
+			candMap3 := func() any { if alEq(devirt2, pass1) { return candP1 }; return xaAirOptHInlineBuildCands(devirt2, dataKinds, map[any]any{}) }()
+			if (alLen(candMap3) == 0) {
+				return devirt2
+			} else {
+				return xaAirOptHInlineFnsLoop(devirt2, devirt2, candMap3, nil, nil)
+			}
+		}
 	}
 }
 
