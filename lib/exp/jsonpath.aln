@@ -1157,8 +1157,9 @@
   (struct Intern (strs (map str i64)) (bigs (map str i64)) (keys (map str i64)) (next i64))
 
   ;; Interned id tree of a value: its id and, for an array or object, the trees of its elements or members (IdNone: not
-  ;; interned yet). An array diff builds the trees of the element pairs it diffs and hands them down, so the arrays
-  ;; nested below a changed element never re-intern their values level after level.
+  ;; interned yet; IdLeaf: a scalar, or a container of more than 65,536 children, whose children are not interned). An
+  ;; array diff builds the trees of the container pairs it diffs and hands them down, so the arrays nested below a
+  ;; changed element never re-intern their values level after level.
   (data IdT
     (IdNone)
     (IdLeaf (id i64))
@@ -1179,7 +1180,7 @@
       ((res/Ok acc) (res/Ok (reverse (dacc-ops acc))))))
 
   ;; Diffs a against b at the location named by the reversed raw tokens loc; ia and ib are their id trees when an
-  ;; enclosing array diff already built them, else IdNone.
+  ;; enclosing array diff already built them, else IdNone (only IdArr and IdObj trees carry the trees of children).
   (def- diff-val ((a JVal) (b JVal) (ia IdT) (ib IdT) (loc (list str)) (depth i64) (acc DAcc)) -> (res/Result DAcc str)
     (if (fx>= depth (max-nesting))
       (res/Err (diff-nest-msg))
@@ -1325,39 +1326,47 @@
       ((IdArr i _) i)
       ((IdObj i _) i)))
 
-  ;; Id tree of v in tab, keyed exactly as intern-id keys v (so ids of both kinds compare); its id is -1 past 1024
-  ;; nested containers.
+  ;; Id tree of v in tab, keyed exactly as intern-id keys v (so ids of both kinds compare): its id is -1 past 1024
+  ;; nested containers, and a container of more than 65,536 children is a leaf with a fresh id whose children are never
+  ;; visited (a diff that reaches it interns them then, from level 0, as intern-id would).
   (def- intern-tree ((v JVal) (tab Intern) (depth i64)) -> (values IdT Intern)
     (match v
-      ((JArr xs) (if (fx>= depth (max-nesting)) (values (IdLeaf -1) tab) (tree-elems xs 0 (len xs) (fx+ depth 1) tab nil (list "["))))
-      ((JObj m) (if (fx>= depth (max-nesting)) (values (IdLeaf -1) tab) (tree-mems m (map-keys m) (fx+ depth 1) tab (map) (list "{"))))
+      ((JArr xs)
+       (cond
+         ((fx>= depth (max-nesting)) (values (IdLeaf -1) tab))
+         ((fx> (len xs) 65536) (fresh-leaf tab))
+         (t (tree-elems xs 0 (len xs) (fx+ depth 1) tab nil (list "[")))))
+      ((JObj m)
+       (cond
+         ((fx>= depth (max-nesting)) (values (IdLeaf -1) tab))
+         ((fx> (len m) 65536) (fresh-leaf tab))
+         (t (tree-mems m (map-keys m) (fx+ depth 1) tab (map) (list "{")))))
       (_ (bind ((id i64) (t2 Intern)) (intern-id v tab depth) (values (IdLeaf id) t2)))))
 
-  ;; Interns the elements xs[i, n) onto the reversed trees kids and their ids into the array key pieces acc (an array of
-  ;; more than 65,536 elements takes a fresh id instead of a key).
+  ;; Leaf tree with a fresh id, for a container too wide to key (its children stay uninterned).
+  (def- fresh-leaf ((tab Intern)) -> (values IdT Intern)
+    (bind ((id i64) (t2 Intern)) (fresh-id tab) (values (IdLeaf id) t2)))
+
+  ;; Interns the elements xs[i, n) onto the reversed trees kids and their ids into the array key pieces acc.
   (def- tree-elems ((xs (vec JVal)) (i i64) (n i64) (depth i64) (tab Intern) (kids (list IdT)) (acc (list str)))
                     -> (values IdT Intern)
     (if (fx>= i n)
-      (bind ((id i64) (t2 Intern)) (if (fx> n 65536) (fresh-id tab) (intern-key (bytes-concat (reverse acc)) tab))
-        (values (IdArr id (apply vec (reverse kids))) t2))
+      (bind ((id i64) (t2 Intern)) (intern-key (bytes-concat (reverse acc)) tab) (values (IdArr id (apply vec (reverse kids))) t2))
       (bind ((kt IdT) (t2 Intern)) (intern-tree (at xs i) tab depth)
         (if (fx< (idt-id kt) 0)
           (values kt t2)
-          (tree-elems xs (fx+ i 1) n depth t2 (cons kt kids) (if (fx> n 65536) acc (cons "," (cons (str (idt-id kt)) acc))))))))
+          (tree-elems xs (fx+ i 1) n depth t2 (cons kt kids) (cons "," (cons (str (idt-id kt)) acc)))))))
 
-  ;; Interns the members named by ks into the trees kids and their name and value ids into the object key pieces acc (an
-  ;; object of more than 65,536 members takes a fresh id instead of a key).
+  ;; Interns the members named by ks into the trees kids and their name and value ids into the object key pieces acc.
   (def- tree-mems ((m (map str JVal)) (ks (list str)) (depth i64) (tab Intern) (kids (map str IdT)) (acc (list str)))
                    -> (values IdT Intern)
     (if (null ks)
-      (bind ((id i64) (t2 Intern)) (if (fx> (len m) 65536) (fresh-id tab) (intern-key (bytes-concat (reverse acc)) tab))
-        (values (IdObj id kids) t2))
+      (bind ((id i64) (t2 Intern)) (intern-key (bytes-concat (reverse acc)) tab) (values (IdObj id kids) t2))
       (bind ((kid i64) (t1 Intern)) (intern-str (car ks) tab)
         (bind ((vt IdT) (t2 Intern)) (intern-tree (get m (car ks)) t1 depth)
           (if (fx< (idt-id vt) 0)
             (values vt t2)
-            (tree-mems m (cdr ks) depth t2 (put kids (car ks) vt)
-                       (if (fx> (len m) 65536) acc (cons "," (cons (str (idt-id vt)) (cons ":" (cons (str kid) acc)))))))))))
+            (tree-mems m (cdr ks) depth t2 (put kids (car ks) vt) (cons "," (cons (str (idt-id vt)) (cons ":" (cons (str kid) acc))))))))))
 
   ;; Tree of member k of an interned object, or IdNone.
   (def- kid-tree ((it IdT) (k str)) -> IdT
@@ -1551,7 +1560,8 @@
        (lcs-walk a b off n m tab (fx+ i 1) j (cons 1 acc)))
       (t (lcs-walk a b off n m tab i (fx+ j 1) (cons 2 acc)))))
 
-  ;; The two arrays of one array diff: their elements, element ids and id trees (or IdNone).
+  ;; The two arrays of one array diff: their elements, element ids and id trees (IdNone, or the IdLeaf of an array too
+  ;; wide to key, when they carry no element trees).
   (data EdArrs
     (EdArrs (xa (vec JVal)) (xb (vec JVal)) (va i64-vec) (vb i64-vec) (ta IdT) (tb IdT)))
 
@@ -1572,26 +1582,20 @@
       (t (gen-edits (cdr codes) ar i (fx+ j 1) pos dels (cons j adds) loc depth acc))))
 
   ;; Emits one changed region at index pos: paired elements (by index) with equal ids are identical and kept, other
-  ;; pairs are diffed in place with their id trees (built here once when the arrays have none), extra old elements are
-  ;; removed and extra new elements added; returns the operations and the index after the region.
+  ;; pairs are diffed in place (diff-pair), extra old elements are removed and extra new elements added; returns the
+  ;; operations and the index after the region.
   (def- gen-region ((dels (list i64)) (adds (list i64)) (ar EdArrs) (pos i64) (loc (list str)) (depth i64) (acc DAcc))
                     -> (res/Result (pair DAcc i64) str)
     (match ar
-      ((EdArrs xa xb va vb ta tb)
+      ((EdArrs _ xb va vb _ _)
        (let ((here (cons (str pos) loc)))
          (cond
            ((and (pairp dels) (pairp adds) (fx= (i64-vec-ref va (car dels)) (i64-vec-ref vb (car adds))))
             (gen-region (cdr dels) (cdr adds) ar (fx+ pos 1) loc depth acc))
            ((and (pairp dels) (pairp adds))
-            (match (elem-tree xa ta (car dels) acc)
+            (match (diff-pair ar (car dels) (car adds) here (fx+ depth 1) acc)
               ((res/Err e) (res/Err e))
-              ((res/Ok ra)
-               (match (elem-tree xb tb (car adds) (cdr ra))
-                 ((res/Err e) (res/Err e))
-                 ((res/Ok rb)
-                  (match (diff-val (at xa (car dels)) (at xb (car adds)) (car ra) (car rb) here (fx+ depth 1) (cdr rb))
-                    ((res/Err e) (res/Err e))
-                    ((res/Ok a2) (gen-region (cdr dels) (cdr adds) ar (fx+ pos 1) loc depth a2))))))))
+              ((res/Ok a2) (gen-region (cdr dels) (cdr adds) ar (fx+ pos 1) loc depth a2))))
            ((pairp dels)
             (match (emit-op acc 1 here (JNull))
               ((res/Err e) (res/Err e))
@@ -1601,6 +1605,30 @@
               ((res/Err e) (res/Err e))
               ((res/Ok a2) (gen-region nil (cdr adds) ar (fx+ pos 1) loc depth a2))))
            (t (res/Ok (cons acc pos))))))))
+
+  ;; Diffs element i of the old array against element j of the new one at here. diff-val descends only into two arrays
+  ;; or two objects, so only such a pair gets its id trees (read from the arrays' trees, else built here once); any
+  ;; other pair is kept or replaced without building a tree for either side.
+  (def- diff-pair ((ar EdArrs) (i i64) (j i64) (here (list str)) (depth i64) (acc DAcc)) -> (res/Result DAcc str)
+    (match ar
+      ((EdArrs xa xb _ _ ta tb)
+       (let ((a (at xa i))
+             (b (at xb j)))
+         (if (not (same-container-kind? a b))
+           (diff-val a b (IdNone) (IdNone) here depth acc)
+           (match (elem-tree xa ta i acc)
+             ((res/Err e) (res/Err e))
+             ((res/Ok ra)
+              (match (elem-tree xb tb j (cdr ra))
+                ((res/Err e) (res/Err e))
+                ((res/Ok rb) (diff-val a b (car ra) (car rb) here depth (cdr rb)))))))))))
+
+  ;; True when a and b are both arrays or both objects.
+  (def- same-container-kind? ((a JVal) (b JVal)) -> bool
+    (match a
+      ((JArr _) (match b ((JArr _) t) (_ nil)))
+      ((JObj _) (match b ((JObj _) t) (_ nil)))
+      (_ nil)))
 
   ;; ---------------------------------------------------------------------------
   ;; RFC 9535 JSONPath: options and syntax tree
