@@ -949,10 +949,29 @@
                        (or (u< roots_lo data_lo) (u> roots_lo roots_hi) (u> roots_hi end)
                            (!= (and (or roots_lo roots_hi) 7) 0))))
             (ret 0 0 0 0))
-          (let ((chunks val (load val (i64->ptr (- cur 1)) 8)))
-            (if (!= (call "rt_w2s_unpack_chunks" base chunks end) 0) (ret 0 0 0 0)))
-          (icache-flush base code)
-          (if (< (sys mprotect base code 5) 0) (ret 0 0 0 0))
+          (impl
+            ;; macOS: a MAP_JIT buffer (rt_w2s_jit_mmap flag at +33554344, read before the unpack overwrites it)
+            ;; keeps only the code pages MAP_JIT: the data pages [code, 33488896) are first replaced by ordinary RW
+            ;; memory (the GC and JIT code write them in execute mode), then the code is written inside a
+            ;; pthread_jit_write_protect_np window and the icache invalidated. A plain RW buffer keeps the mprotect RX.
+            (darwin
+              (let ((mj i64 (load i64 (i64->ptr base) 33554344))
+                    (chunks val (load val (i64->ptr (- cur 1)) 8)))
+                (if (and (!= mj 0) (u< code 33488896))
+                  (if (!= (sys mmap (+ base code) (- 33488896 code) 3 50 -1 0) (+ base code))
+                    (ret 0 0 0 0)))
+                (call-void "rt_pal_jit_write_protect" 1)
+                (let ((urc i64 (call "rt_w2s_unpack_chunks" base chunks end)))
+                  (call-void "rt_pal_jit_write_protect" 0)
+                  (if (!= urc 0) (ret 0 0 0 0)))
+                (call-void "rt_pal_jit_icache_invalidate" base code)
+                (if (== mj 0)
+                  (if (< (sys mprotect base code 5) 0) (ret 0 0 0 0)))))
+            (portable
+              (let ((chunks val (load val (i64->ptr (- cur 1)) 8)))
+                (if (!= (call "rt_w2s_unpack_chunks" base chunks end) 0) (ret 0 0 0 0)))
+              (icache-flush base code)
+              (if (< (sys mprotect base code 5) 0) (ret 0 0 0 0))))
           (store i64 (i64->ptr base) 33554408 roots_lo)
           (store i64 (i64->ptr base) 33554416 roots_hi)
           (ret entry exports roots_lo roots_hi))))
@@ -961,8 +980,22 @@
     ;;   * x86-64 (arch-id == 0): tries MAP_PRIVATE|MAP_ANONYMOUS|MAP_32BIT (98) first,
     ;;     falling back to MAP_PRIVATE|MAP_ANONYMOUS (34) if needed.
     ;;   * AArch64 (arch-id == 1): NEVER passes MAP_32BIT; always uses flags=34.
+    ;;   * macOS: a 32 MiB MAP_JIT RWX region (rt_pal_jit_alloc) whose last 64 KiB (the node trailer, written before
+    ;;     install) is remapped as ordinary RW memory, flagged at +33554344 for rt_w2s_install_jit; falls back to the
+    ;;     plain RW mapping when MAP_JIT is refused (hardened runtime without the allow-jit entitlement).
     (routine "rt_w2s_jit_mmap" () -> (i64)
       (attrs noguard)
+      (impl
+        (darwin
+          (let ((mj i64 (call "rt_pal_jit_alloc" 33554432)))
+            (if (and (> mj 0) (u<= mj -4096))
+              (progn
+                (if (== (sys mmap (+ mj 33488896) 65536 3 50 -1 0) (+ mj 33488896))
+                  (progn
+                    (store i64 (i64->ptr mj) 33554344 1)
+                    (ret mj)))
+                (sys-void munmap mj 33554432)))))
+        (portable))
       (if (== (arch-id) 0)
         (let ((m i64 (sys mmap 0 33554432 3 98 -1 0)))
           (if (and (> m 0) (u<= m -4096))

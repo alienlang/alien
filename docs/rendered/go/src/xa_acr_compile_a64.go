@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 44 fns, 0 structs | 6 effectful]
+// [Alien pure view (go) | 54 fns, 0 structs | 8 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -109,6 +109,16 @@ func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok 
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
+func alGet(m map[any]any, k any) any { return m[k] }
+func alPut(m any, k, v any) any {
+	if mp, ok := m.(map[any]any); ok {
+		out := make(map[any]any, len(mp)+1)
+		for mk, mv := range mp { out[mk] = mv }
+		out[k] = v
+		return out
+	}
+	return m
+}
 
 // Compare AArch64 labels in place, as on x86-64.
 // local
@@ -227,15 +237,75 @@ func xaAcrA64ScanAsmLbls(insts any, seen any, acc any) any {
 	}
 }
 
-// Build the combined AArch64 ACR runtime + dirty-I/O + epoll reactor handwritten ASM IR.
+// Rewrite Linux svc 0 traps/stubs in xa-acr-a64-switch-runtime-ir to public libSystem calls for Apple targets (zero svc).
 // local
-func xaAcrA64FullAsmIr() any {
-	return xaAppendFast(xaAcrA64SwitchRuntimeIr(), xaAcrReactorA64AsmIr())
+func xaAcrA64StripSvcApple(ir any, acc any) any {
+	if (ir == nil) {
+		return reverse(acc)
+	} else if alEqual(alHead(ir), []any{alSym("lbl"), "rt_acr_sys_epoll_wait"}) {
+		return xaAcrA64StripSvcApple(xaAcrA64SkipToRet(alTail(ir)), acc)
+	} else if alEqual(alHead(ir), []any{alSym("lbl"), "rt_acr_madvise"}) {
+		return xaAcrA64StripSvcApple(
+			xaAcrA64SkipToRet(alTail(ir)),
+			xaRevPrepend(
+				[]any{
+					[]any{alSym("lbl"), "rt_acr_madvise"},
+					[]any{alSym("stp-pre"), 29, 30, 31, -2},
+					[]any{alSym("mov-rr"), 29, 31},
+					[]any{alSym("movz"), 2, 5, 0},
+					[]any{alSym("bl"), "madvise"},
+					[]any{alSym("sbfm"), 0, 0, 0, 31},
+					[]any{alSym("ldp-post"), 29, 30, 31, 2},
+					[]any{alSym("ret")},
+				},
+				acc,
+			),
+		)
+	} else if alEqual(alHead(ir), []any{alSym("lbl"), "rt_acr_sys_mremap"}) {
+		return xaAcrA64StripSvcApple(
+			xaAcrA64SkipToRet(alTail(ir)),
+			alCons([]any{alSym("ret")}, alCons([]any{alSym("movn"), 0, 21, 0}, alCons([]any{alSym("lbl"), "rt_acr_sys_mremap"}, acc))),
+		)
+	} else if (alEqual(alHead(ir), []any{alSym("movz"), 8, 94, 0}) &&
+		pairp(alTail(ir)) &&
+		alEqual(alHead(alTail(ir)), []any{alSym("svc"), 0})) {
+		return xaAcrA64StripSvcApple(alTail(alTail(ir)), alCons([]any{alSym("bl"), "_exit"}, acc))
+	} else {
+		return xaAcrA64StripSvcApple(alTail(ir), alCons(alHead(ir), acc))
+	}
 }
 
-// Build the validated AArch64 ACR runtime + dirty-I/O + epoll reactor manifest record using label
-// placeholders derived directly from the real AArch64 handwritten ASM IR.
-func xaAcrA64Manifest(a64AsmIr any) any {
+// Skip instructions up to and including the next (ret) instruction.
+// local
+func xaAcrA64SkipToRet(ir any) any {
+	if (ir == nil) {
+		return nil
+	} else if alEqual(alHead(ir), []any{alSym("ret")}) {
+		return alTail(ir)
+	} else {
+		return xaAcrA64SkipToRet(alTail(ir))
+	}
+}
+
+// Build the combined AArch64 ACR runtime + dirty-I/O + optional Linux epoll reactor handwritten ASM IR.
+// Emits the 6 raw Linux svc reactor stubs ONLY when td is nil or a Linux-kernel target (zero svc on Apple).
+// local
+func xaAcrA64FullAsmIrFor(td any) any {
+	if ((td == nil) || alTruthy(xaTgtLinuxKernelP(td))) {
+		return xaAppendFast(xaAcrA64SwitchRuntimeIr(), xaAcrReactorA64AsmIr())
+	} else {
+		return xaAcrA64StripSvcApple(xaAcrA64SwitchRuntimeIr(), nil)
+	}
+}
+
+// Build the default Linux AArch64 ACR handwritten ASM IR (context switch + Linux epoll svc stubs).
+// local
+func xaAcrA64FullAsmIr() any {
+	return xaAcrA64FullAsmIrFor(nil)
+}
+
+// Build the validated AArch64 ACR runtime + dirty-I/O + reactor manifest for target descriptor td (nil = Linux).
+func xaAcrA64ManifestFor(a64AsmIr any, td any) any {
 	chk := xaBeA64CheckIrOpts(a64AsmIr, nil, 0, true)
 	if (alHead(chk) == nil) {
 		panic(alCat("acr-compile-a64: AArch64 ASM IR check failed: ", xaBeA64JoinErrs(alTail(chk))))
@@ -244,27 +314,44 @@ func xaAcrA64Manifest(a64AsmIr any) any {
 		if (!alTruthy(xaAcrOkP(lsr))) {
 			panic(alTail(lsr))
 		} else {
+			linuxK := alOr((td == nil), func() any { return xaTgtLinuxKernelP(td) })
 			dioForms := xaAcrCDropDioEpollForms(xaAcrDioForms(), nil)
 			dioSigs := xaAcrCDropDioEpollSigs(xaAcrDioExpectedSigs(), nil)
+			asmRoots := func() any {
+				if alTruthy(linuxK) {
+					return xaAppendFast(
+						xaAcrRtAsmRoots(),
+						xaAppendFast(
+							xaAcrReactorAsmRoots(),
+							[]any{[]any{"rt_acr_sys_epoll_wait", []any{"i64", "i64", "i64", "i64"}, []any{"i64"}}},
+						),
+					)
+				} else {
+					return xaAcrRtAsmRoots()
+				}
+			}()
 			return xaAcrMkManifest(
 				"xa_acr_runtime_dio_reactor_par_a64",
 				xaAppendFast(
 					xaAcrRtForms(),
-					xaAppendFast(dioForms, xaAppendFast(xaAcrReactorForms(), xaAcrParForms())),
+					xaAppendFast(
+						dioForms,
+						xaAppendFast(xaAcrReactorForms(), xaAppendFast(xaAcrReactorAppleFormsFor(td), xaAcrParForms())),
+					),
 				),
 				xaAppendFast(
 					xaAcrRtExpectedSigs(),
-					xaAppendFast(dioSigs, xaAppendFast(xaAcrReactorExpectedSigs(), xaAcrParExpectedSigs())),
+					xaAppendFast(
+						dioSigs,
+						xaAppendFast(
+							xaAcrReactorExpectedSigs(),
+							xaAppendFast(xaAcrReactorAppleSigsFor(td), xaAcrParExpectedSigs()),
+						),
+					),
 				),
 				nil,
 				alTail(lsr),
-				xaAppendFast(
-					xaAcrRtAsmRoots(),
-					xaAppendFast(
-						xaAcrReactorAsmRoots(),
-						[]any{[]any{"rt_acr_sys_epoll_wait", []any{"i64", "i64", "i64", "i64"}, []any{"i64"}}},
-					),
-				),
+				asmRoots,
 				xaAppendFast(
 					xaAcrRtDataIr(),
 					xaAppendFast(xaAcrDioDataIr(), xaAppendFast(xaAcrReactorDataIr(), xaAcrParDataIr())),
@@ -283,6 +370,11 @@ func xaAcrA64Manifest(a64AsmIr any) any {
 			)
 		}
 	}
+}
+
+// Build the validated AArch64 ACR runtime + dirty-I/O + epoll reactor manifest record for Linux AArch64.
+func xaAcrA64Manifest(a64AsmIr any) any {
+	return xaAcrA64ManifestFor(a64AsmIr, nil)
 }
 
 // Return t iff external target label lbl is a known noreturn error trap or unwind/guard exit.
@@ -1169,10 +1261,303 @@ func xaAcrA64StExpectCfgErr(label any, fnName any, ir any) any {
 	}
 }
 
-// Verify AArch64 ACR manifest, ASM IR legality, "aarch64" Alien-S live-lowering + AIR verification,
+// Lower optional ACR routines for target td and verify AIR together with PAL routines when td uses PAL syscall bridges.
+// local
+func xaAcrA64LowerAndVerifyOpt(man any, optData any, optRforms any, mergedSigs any, td any) any {
+	optFns0 := xaAirRtLowerRoutines(optRforms, td, mergedSigs)
+	palFns := func() any { if alTruthy(xaAirRtTargetPalSysP(td)) { return xaAirRtLowerRoutines(xaAirRtPalRoutines(), td, mergedSigs) }; return nil }()
+	allFns := xaAirLFixEffectsOpts(xaAppendFast(optFns0, palFns), true)
+	optFns := xaAcrA64TakeN(allFns, xaListLen(optFns0), nil)
+	_asmOk := xaAcrA64CheckAsmCalls(optFns, xaAcrManAsmRoots(man))
+	vdata := func() any {
+		if alTruthy(xaAirRtTargetPalSysP(td)) {
+			return xaAppendFast(
+				optData,
+				alHead(xaAirRtSplitModItems(xaAppendFast(xaAirRtPalData(), xaAirRtW1sData()), nil, nil)),
+			)
+		} else {
+			return optData
+		}
+	}()
+	vmod := xaAirMkMod(xaAcrManName(man), vdata, allFns, []any{"privileged"})
+	ver := xaAirVerifyModOpts(vmod, true)
+	if (nth(0, ver) == nil) {
+		panic(alCat("acr-compile-a64: optional AIR verification failed: ", xaBeA64JoinErrs(nth(1, ver))))
+	} else {
+		return alCons(optFns, xaAirMkMod(xaAcrManName(man), optData, optFns, []any{"privileged"}))
+	}
+}
+
+// Return the first n elements of xs tail-recursively.
+// local
+func xaAcrA64TakeN(xs any, n any, acc any) any {
+	if ((n <= 0) || (xs == nil)) {
+		return reverse(acc)
+	} else {
+		return xaAcrA64TakeN(alTail(xs), alWrap((n - 1)), alCons(alHead(xs), acc))
+	}
+}
+
+// Compile user AIR-L functions to AArch64 IR lists for an ACR object, verifying the post-RA preemption CFG
+// when preempt-p is set. Returns (list cmod irs-rev max-frame-bytes).
+// local
+func xaAcrA64ObjCompileUser(funcs any, fnLblMap any, dataMap any, cmod any, preemptP any, raTgt any, svM any, irs any, mf any) any {
+	if (funcs == nil) {
+		return []any{cmod, irs, mf}
+	} else {
+		afn := alHead(funcs)
+		fname := xaAirFnName(afn)
+		oldData := xaCmodXcmdata(cmod)
+		res := xaBeA64CompileFnWithTgtSv(afn, fnLblMap, dataMap, cmod, nil, nil, raTgt, svM)
+		if alTruthy(xaAirErrP(res)) {
+			panic(alTail(res))
+		} else {
+			payload := alTail(res)
+			irList := nth(0, payload)
+			newCmod := nth(1, payload)
+			jtblMap := func() any { if alTruthy(preemptP) { return xaAcrA64ExtractJtbls(xaCmodXcmdata(newCmod), oldData, nil, map[any]any{}) }; return nil }()
+			xaAcrA64VerifyUserIr(fname, irList, jtblMap, preemptP)
+			return xaAcrA64ObjCompileUser(
+				alTail(funcs),
+				fnLblMap,
+				dataMap,
+				xaBeA64CmodResetCode(newCmod),
+				preemptP,
+				raTgt,
+				svM,
+				alCons(irList, irs),
+				xaAcrA64MaxFrame(mf, irList),
+			)
+		}
+	}
+}
+
+// Compile user Alien forms with the AArch64 ACR runtime into a relocatable .o (Mach-O on Apple with the kqueue
+// reactor, pthread trampoline and zero svc; ELF64 on Linux). Mirrors xa-acr-compile-user-forms-a64 (optional
+// routine shaking, post-RA CFG checks, acr_max_frame patch) and xa-obj-finish-a64 (object layout, .bss split).
+// !caps: (!jit !io !try)
+func xaAcrCompileA64ObjTd(forms any, td any, o2P any, preemptP any, libP any, libPfx any) any {
+	td1 := func() any { if stringp(td) { return xaTgtLookup(td) }; return td }()
+	_tchk := func() any { if (td1 == nil) { return func() any { panic(alCat("acr-compile-a64-obj: unknown target: ", alStr(td))) }() }; return true }()
+	_achk := func() any { if alEqual(xaTgtIsa(td1), "aarch64") { return true }; return func() any { panic(alCat("acr-compile-a64-obj: not an AArch64 target: ", alStr(td))) }() }()
+	appleP := xaTgtAppleP(td1)
+	libP1 := alOr(libP, func() any { return xaTgtIosP(td1) })
+	pfx := func() any { if stringp(libPfx) { return libPfx }; return "" }()
+	s1 := xaAirM4bStage1UserMt(forms, "all", true, true, o2P, xaMtOptsMk(td1, true, libP1, pfx, nil, nil))
+	topFn := nth(0, s1)
+	fnLblMap0 := nth(1, s1)
+	cmod0b := nth(2, s1)
+	dataMap := nth(3, s1)
+	lmod0 := nth(4, s1)
+	usesJitP := nth(5, s1)
+	bcloRefs0 := nth(6, s1)
+	if alTruthy(usesJitP) {
+		panic("acr-compile-a64-obj: JIT-host compilation is not supported by the ACR runtime")
+	} else {
+		passRes := xaAcrAuditAndRewriteMod(lmod0, cmod0b, bcloRefs0, preemptP)
+		lmod1 := nth(0, passRes)
+		bcloRefs1 := nth(1, passRes)
+		fnLblMap := xaAcrParBcloFnLbls(xaAcrReactorBcloFnLbls(xaAcrDioBcloFnLbls(xaAcrRtBcloFnLbls(fnLblMap0))))
+		a64AsmIr := xaAcrA64FullAsmIrFor(td1)
+		man := xaAcrA64ManifestFor(a64AsmIr, td1)
+		manifest := xaAcrPrepareManifest(man)
+		stockRaw := alTail(manifest)
+		vr := alHead(manifest)
+		if (!alTruthy(xaAcrOkP(vr))) {
+			panic(alTail(vr))
+		} else if (!(xaAcrManBridgeMap(man) == nil)) {
+			panic("acr-compile-a64-obj: unexpected bridge-map in bundled AArch64 ACR runtime manifest")
+		} else {
+			vv := alTail(vr)
+			optData := nth(0, vv)
+			optRforms0 := nth(1, vv)
+			optSigs := nth(2, vv)
+			optLbls := nth(3, vv)
+			dataNorm0 := nth(5, vv)
+			userLfuncs := xaAirModFuncs(lmod1)
+			uRefs0 := xaAirRtShakeScanModFns(userLfuncs, nil)
+			optUserRefs := func() any { if (bcloRefs1 == nil) { return uRefs0 }; return xaRevPrepend(bcloRefs1, uRefs0) }()
+			asmOptRefs := xaAcrScanA64AsmRefs(a64AsmIr, nil)
+			shaken := xaAcrShakeOptBundle(optRforms0, dataNorm0, asmOptRefs, optUserRefs, fnLblMap, td1)
+			optRforms := nth(0, shaken)
+			dataNorm := nth(1, shaken)
+			mergedSigs := xaAcrMergeMap(optSigs, nth(2, stockRaw))
+			mergedLbls := xaAcrMergeMap(optLbls, nth(3, stockRaw))
+			lvPr := xaAcrA64LowerAndVerifyOpt(man, optData, optRforms, mergedSigs, td1)
+			optFns := alHead(lvPr)
+			optLmod := alTail(lvPr)
+			cmod0p := xaAirPreinternDataLoop(xaAirModData(lmod1), cmod0b)
+			raTgt := xaAirRaTargetA64()
+			svM := xaBeA64ComputeSvLbls(userLfuncs, fnLblMap)
+			ur := xaAcrA64ObjCompileUser(userLfuncs, fnLblMap, dataMap, cmod0p, preemptP, raTgt, svM, nil, 0)
+			cmod0c := nth(0, ur)
+			uIrs := reverse(nth(1, ur))
+			mf := nth(2, ur)
+			bcloTbl := xaAirRtBcloTable()
+			bcloRefs2 := xaBeA64MergeBclos(bcloRefs1, xaAirRtCollectBcloRefs(optLmod, cmod0c))
+			bcloFlbls := xaBeA64CollectBcloFlbls(bcloRefs2, bcloTbl, nil)
+			uRefs1 := xaAirRtShakeScanModFns(optFns, uRefs0)
+			asmRefs := xaAcrRtStockAsmRefs()
+			uRefs := func() any { if (asmRefs == nil) { return uRefs1 }; return xaAppendFast(asmRefs, uRefs1) }()
+			ffi := xaCmodFfi(cmod0b)
+			exts := func() any { if pairp(ffi) { return alHead(ffi) }; return nil }()
+			exps := func() any { if pairp(ffi) { return alTail(ffi) }; return nil }()
+			cbs := xaFfiCollectCallbacks(cmod0b)
+			hasFfi := ((!(exps == nil)) || (!(exts == nil)) || (!(cbs == nil)))
+			extraRoots := xaObjA64DarwinMainRoots(
+				appleP,
+				libP1,
+				xaAppendFast(uRefs, xaObjRtExtraRoots(libP1, hasFfi, bcloFlbls)),
+			)
+			rtPr := xaAirRtShakenModAndLblMapOpts(td1, nil, extraRoots, nil)
+			rtMod := alHead(rtPr)
+			rtFnLblMap := alTail(rtPr)
+			bcloRefs3 := xaBeA64MergeBclos(bcloRefs2, xaAirRtCollectBcloRefs(rtMod, cmod0c))
+			rtModData := xaAirModData(rtMod)
+			rtDm := xaBeA64BuildDataMapLoop(rtModData, map[any]any{})
+			cmod0r := xaAirPreinternDataLoop(rtModData, cmod0c)
+			rtFns := func() any { if alTruthy(appleP) { return xaAirRtPalDropFallbackTramp(xaAirModFuncs(rtMod), nil) }; return xaAirModFuncs(rtMod) }()
+			rr := xaObjA64CompileFns(rtFns, rtFnLblMap, rtDm, cmod0r, raTgt, nil)
+			cmod1 := alHead(rr)
+			rtIrs := alTail(rr)
+			optDm := xaBeA64BuildDataMapLoop(optData, map[any]any{})
+			cmod1p := xaAirPreinternDataLoop(optData, cmod1)
+			or1 := xaObjA64CompileFns(optFns, mergedLbls, optDm, cmod1p, raTgt, nil)
+			cmod2 := alHead(or1)
+			optIrs := alTail(or1)
+			ipr := xaBeA64InitProgramIr(cmod2, topFn, fnLblMap)
+			modf := alHead(ipr)
+			initIr := alTail(ipr)
+			bcloRefsF := xaBeA64MergeBclos(bcloRefs3, xaAirRtCollectBcloRefs(nil, modf))
+			trampIr := func() any {
+				if alTruthy(appleP) {
+					return xaAppendFast(
+						xaObjA64RtTramps(true, alOr(libP1, func() any { return hasFfi })),
+						xaAirRtPalA64PthreadTrampIr(),
+					)
+				} else {
+					return xaObjA64RtTramps(nil, alOr(libP1, func() any { return hasFfi }))
+				}
+			}()
+			expIr := xaObjA64EmitTrampsOpts(exps, pfx, td1, fnLblMap, libP1, nil)
+			cbIr := xaBeA64EmitCallbackTramps(cbs, libP1, td1, fnLblMap)
+			saP := xaObjSaAnchorP(libP1, exps, cbs)
+			mainIr0 := func() any {
+				if alTruthy(libP1) {
+					return nil
+				} else if alTruthy(appleP) {
+					return xaBeA64EmitDarwinMain(xaObjPickEntryLbl(fnLblMap), td1)
+				} else {
+					return xaBeA64EmitLinuxCMain(xaObjPickEntryLbl(fnLblMap), 4194304)
+				}
+			}()
+			entryIr := func() any {
+				if alTruthy(libP1) {
+					return xaBeA64EmitLibLifecycleWrappers(pfx)
+				} else if alTruthy(saP) {
+					return xaObjA64SaAnchorMain(mainIr0)
+				} else {
+					return mainIr0
+				}
+			}()
+			codeAll := xaObjFlattenIrsRev(
+				[]any{
+					entryIr,
+					expIr,
+					cbIr,
+					trampIr,
+					func() any { if alTruthy(appleP) { return nil }; return xaBeA64EmitPthreadStartTramp() }(),
+					a64AsmIr,
+					xaObjFlattenIrsRev(rtIrs, nil),
+					xaObjFlattenIrsRev(optIrs, nil),
+					xaObjFlattenIrsRev(uIrs, nil),
+					initIr,
+				},
+				nil,
+			)
+			rtSplit := xaRtBssSplit(
+				xaAppendFast(xaBeA64RtDataForOpts(bcloRefsF, nil), xaBeA64RtDataPal(appleP)),
+				alSym("lbl"),
+				alSym("zeros"),
+			)
+			acrData := alCons([]any{alSym("align8")}, xaBeA64X86dataToA64Loop(
+				xaAcrA64PatchMaxFrame(dataNorm, func() any { if (mf > 4096) { return mf }; return 4096 }(), nil),
+				nil,
+			))
+			udata0 := xaBeA64X86dataToA64Loop(xaBuildUserData(modf), nil)
+			udata := func() any { if alTruthy(saP) { return xaAppendFast(udata0, xaObjA64SaAnchorData()) }; return udata0 }()
+			dataAll := xaAppendFast(alHead(rtSplit), xaAppendFast(acrData, udata))
+			expCsyms := xaObjExportCSyms(exps, nil)
+			gdefs := func() any { if alTruthy(libP1) { return xaAppendFast(xaFfiLifecycleNames(pfx), expCsyms) }; return alCons("main", expCsyms) }()
+			opts := []any{
+				alCons(alSym("lib-p"), libP1),
+				alCons(alSym("lib-pfx"), pfx),
+				alCons(alSym("minos"), nil),
+				alCons(alSym("sdk"), nil),
+				alCons(alSym("bss-lbls"), alTail(alTail(rtSplit))),
+			}
+			bundle := xaBeA64EmitObjBundle(codeAll, dataAll, alHead(alTail(rtSplit)), gdefs, nil, td1, opts)
+			if alTruthy(appleP) {
+				return xaObjMachoEmit(bundle)
+			} else {
+				return xaObjElfEmit(bundle)
+			}
+		}
+	}
+}
+
+// CLI entrypoint compiling an AArch64 ACR source file to a relocatable .o (e.g. Apple Mach-O with kqueue reactor).
+// !caps: (!io !fs !try !jit)
+func xaAcrCompileA64ObjCli() any {
+	av := xaObjCliAfterDd(sysArgv())
+	defaults := alPut(alPut(map[any]any{}, "target", "aarch64-apple-darwin"), "lib-prefix", "")
+	opts := xaObjCliParse(av, defaults)
+	tgt := alGet(opts, "target")
+	outObj := alGet(opts, "out-obj")
+	filePath := alGet(opts, "file")
+	libP := (!(alGet(opts, "lib") == nil))
+	libPfx := alGet(opts, "lib-prefix")
+	o2 := (!(alGet(opts, "o2") == nil))
+	_chk1 := func() any { if (stringp(outObj) && (alLen(outObj) > 0)) { return true }; return func() any { panic("xa-acr-compile-a64-obj-cli: missing --out-obj <path.o>") }() }()
+	_chk2 := func() any { if (stringp(filePath) && (alLen(filePath) > 0)) { return true }; return func() any { panic("xa-acr-compile-a64-obj-cli: missing --file <path.aln>") }() }()
+	forms := xaObjReadFormsLoop([]any{filePath}, nil)
+	bytes := xaAcrCompileA64ObjTd(forms, tgt, o2, true, libP, libPfx)
+	xaObjWriteFile(outObj, bytes)
+	return outObj
+}
+
+// Check that an AArch64 ASM IR list contains zero raw svc instructions.
+// local
+func xaAcrA64IrHasSvcP(ir any) any {
+	if (ir == nil) {
+		return nil
+	} else if (pairp(alHead(ir)) && alEq(alHead(alHead(ir)), alSym("svc"))) {
+		return true
+	} else {
+		return xaAcrA64IrHasSvcP(alTail(ir))
+	}
+}
+
+// Verify AArch64 ACR manifest, ASM IR legality, "aarch64" and "aarch64-apple-darwin" Alien-S live-lowering + AIR verification,
 // and positive/negative post-RA AArch64 preemption CFG checks.
 // !caps: (!jit !io !try)
 func xaAcrSelftestA64() any {
+	darwinTd := xaTgtLookup("aarch64-apple-darwin")
+	darwinAsmIr := xaAcrA64FullAsmIrFor(darwinTd)
+	_noSvc := func() any { if alTruthy(xaAcrA64IrHasSvcP(darwinAsmIr)) { return func() any { panic("acr-a64-selftest: Apple ACR ASM IR must contain zero svc instructions") }() }; return true }()
+	darwinMan := xaAcrA64ManifestFor(darwinAsmIr, darwinTd)
+	darwinVr := xaAcrValidateManifest(darwinMan)
+	_dOk := func() any {
+		if (!alTruthy(xaAcrOkP(darwinVr))) {
+			panic(alCat("acr-a64-selftest: Darwin manifest failed: ", alTail(darwinVr)))
+		} else {
+			dvv := alTail(darwinVr)
+			stockRaw := xaAirRtFullRawAndLblMap()
+			dsigs := xaAcrMergeMap(nth(2, dvv), nth(2, stockRaw))
+			_dlv := xaAcrA64LowerAndVerifyOpt(darwinMan, nth(0, dvv), nth(1, dvv), dsigs, darwinTd)
+			return true
+		}
+	}()
 	a64AsmIr := xaAcrA64FullAsmIr()
 	man := xaAcrA64Manifest(a64AsmIr)
 	vr := xaAcrValidateManifest(man)

@@ -2506,29 +2506,98 @@ pub fn xa_air_rt_w2s_jit_helpers() -> Val {
                         vec![sym("ret"), 0, 0, 0, 0]
                     ],
                     vec![
-                        sym("let"),
+                        sym("impl"),
                         vec![
+                            sym("darwin"),
                             vec![
-                                sym("chunks"),
-                                sym("val"),
-                                vec![sym("load"), sym("val"), vec![sym("i64->ptr"), vec![sym("-"), sym("cur"), 1]], 8]
+                                sym("let"),
+                                vec![
+                                    vec![
+                                        sym("mj"),
+                                        sym("i64"),
+                                        vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("base")], 33554344]
+                                    ],
+                                    vec![
+                                        sym("chunks"),
+                                        sym("val"),
+                                        vec![sym("load"), sym("val"), vec![sym("i64->ptr"), vec![sym("-"), sym("cur"), 1]], 8]
+                                    ]
+                                ],
+                                vec![
+                                    sym("if"),
+                                    vec![sym("and"), vec![sym("!="), sym("mj"), 0], vec![sym("u<"), sym("code"), 33488896]],
+                                    vec![
+                                        sym("if"),
+                                        vec![
+                                            sym("!="),
+                                            vec![
+                                                sym("sys"),
+                                                sym("mmap"),
+                                                vec![sym("+"), sym("base"), sym("code")],
+                                                vec![sym("-"), 33488896, sym("code")],
+                                                3,
+                                                50,
+                                                -1,
+                                                0
+                                            ],
+                                            vec![sym("+"), sym("base"), sym("code")]
+                                        ],
+                                        vec![sym("ret"), 0, 0, 0, 0]
+                                    ]
+                                ],
+                                vec![sym("call-void"), "rt_pal_jit_write_protect", 1],
+                                vec![
+                                    sym("let"),
+                                    vec![
+                                        vec![
+                                            sym("urc"),
+                                            sym("i64"),
+                                            vec![sym("call"), "rt_w2s_unpack_chunks", sym("base"), sym("chunks"), sym("end")]
+                                        ]
+                                    ],
+                                    vec![sym("call-void"), "rt_pal_jit_write_protect", 0],
+                                    vec![sym("if"), vec![sym("!="), sym("urc"), 0], vec![sym("ret"), 0, 0, 0, 0]]
+                                ],
+                                vec![sym("call-void"), "rt_pal_jit_icache_invalidate", sym("base"), sym("code")],
+                                vec![
+                                    sym("if"),
+                                    vec![sym("=="), sym("mj"), 0],
+                                    vec![
+                                        sym("if"),
+                                        vec![sym("<"), vec![sym("sys"), sym("mprotect"), sym("base"), sym("code"), 5], 0],
+                                        vec![sym("ret"), 0, 0, 0, 0]
+                                    ]
+                                ]
                             ]
                         ],
                         vec![
-                            sym("if"),
+                            sym("portable"),
                             vec![
-                                sym("!="),
-                                vec![sym("call"), "rt_w2s_unpack_chunks", sym("base"), sym("chunks"), sym("end")],
-                                0
+                                sym("let"),
+                                vec![
+                                    vec![
+                                        sym("chunks"),
+                                        sym("val"),
+                                        vec![sym("load"), sym("val"), vec![sym("i64->ptr"), vec![sym("-"), sym("cur"), 1]], 8]
+                                    ]
+                                ],
+                                vec![
+                                    sym("if"),
+                                    vec![
+                                        sym("!="),
+                                        vec![sym("call"), "rt_w2s_unpack_chunks", sym("base"), sym("chunks"), sym("end")],
+                                        0
+                                    ],
+                                    vec![sym("ret"), 0, 0, 0, 0]
+                                ]
                             ],
-                            vec![sym("ret"), 0, 0, 0, 0]
+                            vec![sym("icache-flush"), sym("base"), sym("code")],
+                            vec![
+                                sym("if"),
+                                vec![sym("<"), vec![sym("sys"), sym("mprotect"), sym("base"), sym("code"), 5], 0],
+                                vec![sym("ret"), 0, 0, 0, 0]
+                            ]
                         ]
-                    ],
-                    vec![sym("icache-flush"), sym("base"), sym("code")],
-                    vec![
-                        sym("if"),
-                        vec![sym("<"), vec![sym("sys"), sym("mprotect"), sym("base"), sym("code"), 5], 0],
-                        vec![sym("ret"), 0, 0, 0, 0]
                     ],
                     vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("base")], 33554408, sym("roots_lo")],
                     vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("base")], 33554416, sym("roots_hi")],
@@ -2543,6 +2612,38 @@ pub fn xa_air_rt_w2s_jit_helpers() -> Val {
             sym("->"),
             vec![sym("i64")],
             vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("impl"),
+                vec![
+                    sym("darwin"),
+                    vec![
+                        sym("let"),
+                        vec![vec![sym("mj"), sym("i64"), vec![sym("call"), "rt_pal_jit_alloc", 33554432]]],
+                        vec![
+                            sym("if"),
+                            vec![sym("and"), vec![sym(">"), sym("mj"), 0], vec![sym("u<="), sym("mj"), -4096]],
+                            vec![
+                                sym("progn"),
+                                vec![
+                                    sym("if"),
+                                    vec![
+                                        sym("=="),
+                                        vec![sym("sys"), sym("mmap"), vec![sym("+"), sym("mj"), 33488896], 65536, 3, 50, -1, 0],
+                                        vec![sym("+"), sym("mj"), 33488896]
+                                    ],
+                                    vec![
+                                        sym("progn"),
+                                        vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("mj")], 33554344, 1],
+                                        vec![sym("ret"), sym("mj")]
+                                    ]
+                                ],
+                                vec![sym("sys-void"), sym("munmap"), sym("mj"), 33554432]
+                            ]
+                        ]
+                    ]
+                ],
+                vec![sym("portable")]
+            ],
             vec![
                 sym("if"),
                 vec![sym("=="), vec![sym("arch-id")], 0],
