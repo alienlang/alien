@@ -987,6 +987,28 @@
             ((and (not neg) (<= u 9223372036854775807)) (SqlInt (make-int64 u)))
             (t (let ((r (f64 s))) (SqlReal (if neg (f64* r -1.0) r)))))))))
 
+  ;; Most SELECT and VALUES terms in one compound (SQLite's SQLITE_MAX_COMPOUND_SELECT).
+  (def- max-compound () -> i64 500)
+
+  ;; Most columns of a table, result set, VALUES row, index or SET list, and most GROUP BY or ORDER BY terms
+  ;; (SQLite's SQLITE_MAX_COLUMN).
+  (def- max-columns () -> i64 2000)
+
+  ;; Most arguments of a function call (SQLite's SQLITE_MAX_FUNCTION_ARG).
+  (def- max-func-args () -> i64 127)
+
+  ;; Most distinct aggregate calls of one query level: SQLite 3.34 rejects 2002 or more with "more than 2000
+  ;; aggregate terms".
+  (def- max-agg-terms () -> i64 2001)
+
+  ;; Raises msg when a list of n items passes the limit, as SQLite does for its compile-time limits.
+  (def- check-count ((n i64) (limit i64) (msg str)) -> bool
+    (if (fx> n limit) (fail msg) t))
+
+  ;; Terms SQLite counts in a compound: a leading VALUES list counts each row, every later term counts once.
+  (def- compound-terms ((cores (list Core))) -> i64
+    (fx+ (match (car cores) ((Core _d _c _f _w _g _h vals) (if (pairp vals) (length vals) 1))) (fx- (length cores) 1)))
+
   ;; Raises when expression nesting passes the configured depth.
   (def- check-depth ((p Ps) (d i64)) -> bool
     (if (fx> d (ps-maxdepth p)) (fail "expression tree is too large (maximum depth exceeded)") t))
@@ -1169,17 +1191,40 @@
         (p-cat-tail p (EBin 6 a b) j (deeper p d)))
       (values a i)))
 
-  ;; Unary - + ~ (a minus directly before a number literal folds into the literal, as in SQLite).
+  ;; Unary - + ~ (a minus before a number literal folds into the literal, as in SQLite, also through parentheses:
+  ;; -(9223372036854775808) is the integer -2^63 and -(0.0) is -0.0).
   (def- p-unary ((p Ps) (i i64) (d i64)) -> (values Expr i64)
     (let ((op (cond ((is p i "-") 1) ((is p i "+") 2) ((is p i "~") 4) (t 0))))
       (cond
         ((fx= op 0) (p-postfix p i d))
         ((and (fx= op 1) (or (fx= (tok-kind (tk p (fx+ i 1))) 3) (fx= (tok-kind (tk p (fx+ i 1))) 4)))
          (p-postfix-lit p (fx+ i 1) d))
+        ((and (fx= op 1) (paren-num-p p (fx+ i 1)))
+         (let ((k (open-parens p (fx+ i 1) 0)))
+           (progn
+             (check-depth p (fx+ d k))
+             (p-collate p (ELit (num-lit (tk p (fx+ (fx+ i 1) k)) t)) (fx+ (fx+ i 2) (fx* 2 k))))))
         (t (progn
              (check-depth p d)
              (bind (a j) (p-unary p (fx+ i 1) (fx+ d 1))
                (values (EUn op a) j)))))))
+
+  ;; Number of consecutive "(" tokens from i.
+  (def- open-parens ((p Ps) (i i64) (k i64)) -> i64
+    (if (is p i "(") (open-parens p (fx+ i 1) (fx+ k 1)) k))
+
+  ;; True when the k tokens from i are all ")".
+  (def- close-parens-p ((p Ps) (i i64) (k i64)) -> bool
+    (cond
+      ((fx<= k 0) t)
+      ((is p i ")") (close-parens-p p (fx+ i 1) (fx- k 1)))
+      (t nil)))
+
+  ;; True when tokens from i are k >= 1 "(" around a single number literal, which SQLite parses as the literal.
+  (def- paren-num-p ((p Ps) (i i64)) -> bool
+    (let* ((k (open-parens p i 0))
+           (kind (tok-kind (tk p (fx+ i k)))))
+      (and (fx> k 0) (or (fx= kind 3) (fx= kind 4)) (close-parens-p p (fx+ (fx+ i k) 1) k))))
 
   ;; Negative number literal at i, with optional COLLATE.
   (def- p-postfix-lit ((p Ps) (i i64) (d i64)) -> (values Expr i64)
@@ -1226,7 +1271,7 @@
            (values (EExists q) (expect p j ")"))))
         ((and (or (fx= k 1) (fx= k 2)) (is p (fx+ i 1) "(")
               (or (fx= k 2) (not (reserved-p (tok-text t0))) (equal (tok-text t0) "like")))
-         (p-call p (string-downcase (tok-text t0)) (fx+ i 2) (fx+ d 1)))
+         (p-call p (string-downcase (tok-text t0)) (sub (ps-src p) (tok-pos t0) (tok-end t0)) (fx+ i 2) (fx+ d 1)))
         ((ident-p p i)
          (cond
            ((and (is p (fx+ i 1) ".") (is p (fx+ i 2) "*")) (values (EStar (ident-at p i)) (fx+ i 3)))
@@ -1235,15 +1280,18 @@
         ((is p i "*") (values (EStar "") (fx+ i 1)))
         (t (values (ELit (sql-int (perr p i))) i)))))
 
-  ;; Function call arguments after "name(": *, DISTINCT, or an expression list.
-  (def- p-call ((p Ps) (name str) (i i64) (d i64)) -> (values Expr i64)
+  ;; Function call arguments after "name(": *, DISTINCT, or an expression list (at most max-func-args; raw is the
+  ;; name as written, for the error message).
+  (def- p-call ((p Ps) (name str) (raw str) (i i64) (d i64)) -> (values Expr i64)
     (cond
       ((is p i "*") (values (EFunc name nil nil t) (expect p (fx+ i 1) ")")))
       ((is p i ")") (values (EFunc name nil nil nil) (fx+ i 1)))
       (t (let* ((dist (is p i "distinct"))
                 (i1 (if dist (fx+ i 1) i)))
            (bind (xs j) (p-expr-list p i1 d nil)
-             (values (EFunc name xs dist nil) (expect p j ")")))))))
+             (progn
+               (check-count (length xs) (max-func-args) (cat "too many arguments on function " raw))
+               (values (EFunc name xs dist nil) (expect p j ")"))))))))
 
   ;; CASE [base] WHEN .. THEN .. [ELSE ..] END.
   (def- p-case ((p Ps) (i i64) (d i64)) -> (values Expr i64)
@@ -1294,9 +1342,14 @@
       (bind (ctes i1) (if (is p i "with") (p-ctes p (fx+ i 1) d nil) (values nil i))
         (bind (core i2) (p-core p i1 d)
           (bind (cores ops i3) (p-compound p i2 d (list core) nil)
-            (bind (order i4) (if (and (is p i3 "order") (is p (fx+ i3 1) "by"))
-                               (p-order p (fx+ i3 2) d nil)
-                               (values nil i3))
+            (bind (order i4) (progn
+                               (if (pairp ops) (check-count (compound-terms cores) (max-compound) "too many terms in compound SELECT") t)
+                               (if (and (is p i3 "order") (is p (fx+ i3 1) "by"))
+                                 (bind (ts k) (p-order p (fx+ i3 2) d nil)
+                                   (progn
+                                     (check-count (length ts) (max-columns) "too many terms in ORDER BY clause")
+                                     (values ts k)))
+                                 (values nil i3)))
               (if (is p i4 "limit")
                 (bind (lim i5) (p-expr p (fx+ i4 1) d)
                   (cond
@@ -1386,7 +1439,10 @@
            (bind (from i3) (if (is p i2 "from") (p-from p (fx+ i2 1) d) (values nil i2))
              (bind (wh i4) (if (is p i3 "where") (p-opt-expr p (fx+ i3 1) d) (values nil i3))
                (bind (gb i5) (if (and (is p i4 "group") (is p (fx+ i4 1) "by"))
-                               (p-expr-list p (fx+ i4 2) d nil)
+                               (bind (gs k) (p-expr-list p (fx+ i4 2) d nil)
+                                 (progn
+                                   (check-count (length gs) (max-columns) "too many terms in GROUP BY clause")
+                                   (values gs k)))
                                (values nil i4))
                  (bind (hv i6) (if (is p i5 "having") (p-opt-expr p (fx+ i5 1) d) (values nil i5))
                    (values (Core dist cols from wh gb hv nil) i6))))))))
@@ -1524,7 +1580,9 @@
   (def- p-update ((p Ps) (i i64)) -> (values Stmt i64)
     (let ((tbl (ident-at p i)))
       (bind (names vals j) (p-sets p (expect p (fx+ i 1) "set") nil nil)
-        (bind (wh k) (if (is p j "where") (p-opt-expr p (fx+ j 1) 1) (values nil j))
+        (bind (wh k) (progn
+                       (check-count (length names) (max-columns) "too many columns in set list")
+                       (if (is p j "where") (p-opt-expr p (fx+ j 1) 1) (values nil j)))
           (values (SUpdate tbl names vals wh) k)))))
 
   ;; SET assignments.
@@ -1550,13 +1608,15 @@
       (bind (cols j) (p-index-cols p (expect p (fx+ k 3) "(") nil)
         (values (SCreateIndex name tbl cols uniq ifne) j))))
 
-  ;; Indexed column names (ASC/DESC accepted) up to ")".
+  ;; Indexed column names (ASC/DESC accepted) up to ")", at most max-columns of them.
   (def- p-index-cols ((p Ps) (i i64) (acc (list str))) -> (values (list str) i64)
     (let* ((n (ident-at p i))
            (j (if (or (is p (fx+ i 1) "asc") (is p (fx+ i 1) "desc")) (fx+ i 2) (fx+ i 1))))
       (if (is p j ",")
         (p-index-cols p (fx+ j 1) (cons n acc))
-        (values (reverse (cons n acc)) (expect p j ")")))))
+        (progn
+          (check-count (fx+ (length acc) 1) (max-columns) "too many columns in index")
+          (values (reverse (cons n acc)) (expect p j ")"))))))
 
   ;; CREATE TABLE [IF NOT EXISTS] t (defs) | AS query.
   (def- p-create ((p Ps) (i i64)) -> (values Stmt i64)
@@ -1567,7 +1627,9 @@
         (bind (q j) (p-query p (fx+ k 2) 1)
           (values (SCreate name ifne nil nil (list q)) j))
         (bind (cols cons j) (p-defs p (expect p (fx+ k 1) "(") nil nil)
-          (values (SCreate name ifne cols cons nil) j)))))
+          (progn
+            (check-count (length cols) (max-columns) (cat "too many columns on " name))
+            (values (SCreate name ifne cols cons nil) j))))))
 
   ;; Column definitions and table constraints up to ")".
   (def- p-defs ((p Ps) (i i64) (cs (list ColDef)) (ks (list TblCons))) -> (values (list ColDef) (list TblCons) i64)
@@ -2275,27 +2337,45 @@
       ((EFunc name args _d star) (fx> (agg-code name (length args) star) 0))
       (_ nil)))
 
-  ;; Aggregate calls in e outside subqueries, appended to acc without duplicates.
-  (def- collect-aggs ((e Expr) (acc (list Expr))) -> (list Expr)
+  ;; Distinct aggregate calls found so far (membership map) and the new ones, newest first.
+  (struct AggAcc (seen (map Expr bool)) (rev (list Expr)))
+
+  ;; Membership map of the expressions xs added to m.
+  (def- expr-set ((xs (list Expr)) (m (map Expr bool))) -> (map Expr bool)
+    (if (null xs) m (expr-set (cdr xs) (put m (car xs) t))))
+
+  ;; Aggregate calls in e outside subqueries, in order, added to aa unless already seen.
+  (def- agg-walk ((e Expr) (aa AggAcc)) -> AggAcc
     (match e
       ((EFunc _n args _d _s)
-       (if (agg-call-p e)
-         (if (member e acc) acc (append acc (list e)))
-         (collect-aggs-list args acc)))
-      ((EUn _o x) (collect-aggs x acc))
-      ((EBin _o a b) (collect-aggs b (collect-aggs a acc)))
-      ((EIsNull x _n) (collect-aggs x acc))
-      ((EBetween x lo hi _n) (collect-aggs hi (collect-aggs lo (collect-aggs x acc))))
-      ((EInList x items _n) (collect-aggs-list items (collect-aggs x acc)))
-      ((EInSel x _q _n) (collect-aggs x acc))
-      ((ELike x pat esc _n) (collect-aggs-list esc (collect-aggs pat (collect-aggs x acc))))
-      ((ECase base ws ts els) (collect-aggs-list els (collect-aggs-list ts (collect-aggs-list ws (collect-aggs-list base acc)))))
-      ((ECast x _t) (collect-aggs x acc))
-      (_ acc)))
+       (cond
+         ((not (agg-call-p e)) (agg-walk-list args aa))
+         ((has (aggacc-seen aa) e) aa)
+         (t (make-aggacc (put (aggacc-seen aa) e t) (cons e (aggacc-rev aa))))))
+      ((EUn _o x) (agg-walk x aa))
+      ((EBin _o a b) (agg-walk b (agg-walk a aa)))
+      ((EIsNull x _n) (agg-walk x aa))
+      ((EBetween x lo hi _n) (agg-walk hi (agg-walk lo (agg-walk x aa))))
+      ((EInList x items _n) (agg-walk-list items (agg-walk x aa)))
+      ((EInSel x _q _n) (agg-walk x aa))
+      ((ELike x pat esc _n) (agg-walk-list esc (agg-walk pat (agg-walk x aa))))
+      ((ECase base ws ts els) (agg-walk-list els (agg-walk-list ts (agg-walk-list ws (agg-walk-list base aa)))))
+      ((ECast x _t) (agg-walk x aa))
+      (_ aa)))
 
-  ;; Aggregate calls of a list of expressions.
+  ;; Aggregate calls of a list of expressions added to aa.
+  (def- agg-walk-list ((es (list Expr)) (aa AggAcc)) -> AggAcc
+    (if (null es) aa (agg-walk-list (cdr es) (agg-walk (car es) aa))))
+
+  ;; Aggregate calls in e outside subqueries, appended to acc without duplicates.
+  (def- collect-aggs ((e Expr) (acc (list Expr))) -> (list Expr)
+    (collect-aggs-list (list e) acc))
+
+  ;; Aggregate calls of a list of expressions appended to acc in first-occurrence order without duplicates, in time
+  ;; linear in the calls (a membership map instead of a list search per call).
   (def- collect-aggs-list ((es (list Expr)) (acc (list Expr))) -> (list Expr)
-    (if (null es) acc (collect-aggs-list (cdr es) (collect-aggs (car es) acc))))
+    (let ((aa (agg-walk-list es (make-aggacc (expr-set acc (map)) nil))))
+      (if (null (aggacc-rev aa)) acc (append acc (reverse (aggacc-rev aa))))))
 
   ;; Position of e in xs from i (structural equality), or -1.
   (def- expr-pos ((xs (list Expr)) (e Expr) (i i64)) -> i64
@@ -3158,6 +3238,7 @@
       ((Core dist cols from where groupby having vals)
        (if (pairp vals)
          (let* ((n (length (car vals)))
+                (_vn (check-count n (max-columns) "too many columns in result set"))
                 (vcx (cx-level cx (cons nil (cx-scopes cx)) (cx-ctes cx)))
                 (brows (bind-rows vals n vcx nil)))
            (bind (keys hidden) (bind-order-single order nil (zero-exprs n nil) vcx 1 nil nil)
@@ -3167,6 +3248,7 @@
                        keys nil (outward (rows-reports brows nil) nil)))))
          (bind (src srcs width) (if (null from) (values (SrcNone) nil 0) (bind-from-item (car from) cx 0))
            (let* ((rcs (expand-cols cols srcs nil))
+                  (_rn (check-count (length rcs) (max-columns) "too many columns in result set"))
                   (exprs (rc-exprs rcs nil))
                   (cands-out (collect-aggs-list exprs nil))
                   (cands (collect-aggs-list (order-exprs order nil) (collect-aggs-list having cands-out)))
@@ -3175,6 +3257,8 @@
                   (ocm (if (fx= (cx-cm cx) 0) 0 2))
                   (own (outer-cands cands base0 nil))
                   (local-out (local-cands cands-out base0 nil))
+                  (local-all (local-cands cands base0 nil))
+                  (_an (check-count (length local-all) (max-agg-terms) "more than 2000 aggregate terms"))
                   (where-cx (cx-aliases base0 rcs))
                   (wb (split-and-list (bind-list where where-cx nil) nil))
                   (gb (bind-groupby groupby rcs where-cx 1 nil))
@@ -3183,10 +3267,11 @@
                   (disc1 (taken-here (exprs-reports outs1 nil) local-out))
                   (agg (or (pairp groupby) (pairp local-out) (pairp disc1)))
                   (walk (reverse (walk-aggs-list having (walk-aggs-list (order-exprs order nil) (walk-aggs-list exprs nil)))))
-                  (aggs1 (if agg (order-aggs (add-new disc1 (local-cands cands base0 nil)) walk nil) nil)))
+                  (aggs1 (if agg (order-aggs (add-new disc1 local-all) walk nil) nil)))
              (bind (outs2 hv2 keys2 hidden2) (bind-outputs exprs having order rcs groupby (cx-with-aggs base0 aggs1) agg gks ocm)
                (let* ((disc2 (if agg (taken-here (exprs-reports (append outs2 (append hv2 hidden2)) nil) aggs1) nil))
-                      (aggs (if (null disc2) aggs1 (order-aggs (append aggs1 disc2) walk nil))))
+                      (aggs (if (null disc2) aggs1 (order-aggs (append aggs1 disc2) walk nil)))
+                      (_an2 (check-count (length aggs) (max-agg-terms) "more than 2000 aggregate terms")))
                  (bind (outs hv keys hidden)
                        (if (null disc2)
                          (values outs2 hv2 keys2 hidden2)
@@ -3206,10 +3291,16 @@
 
   ;; Aggregate calls in the order SQLite numbers them: kept in walk order (first occurrence), any others last.
   (def- order-aggs ((aggs (list Expr)) (walk (list Expr)) (acc (list Expr))) -> (list Expr)
+    (order-aggs-loop aggs (expr-set aggs (map)) walk (expr-set acc (map)) (reverse acc)))
+
+  ;; order-aggs over membership maps of aggs (in) and of the calls already taken, so a walk costs O(its length).
+  (def- order-aggs-loop ((aggs (list Expr)) (in (map Expr bool)) (walk (list Expr)) (taken (map Expr bool)) (rev (list Expr)))
+    -> (list Expr)
     (cond
-      ((null walk) (add-new aggs (reverse acc)))
-      ((and (member (car walk) aggs) (not (member (car walk) acc))) (order-aggs aggs (cdr walk) (cons (car walk) acc)))
-      (t (order-aggs aggs (cdr walk) acc))))
+      ((null walk) (add-new aggs (reverse rev)))
+      ((and (has in (car walk)) (not (has taken (car walk))))
+       (order-aggs-loop aggs in (cdr walk) (put taken (car walk) t) (cons (car walk) rev)))
+      (t (order-aggs-loop aggs in (cdr walk) taken rev))))
 
   ;; Aggregate calls met by SQLite's aggregate analysis walk (pre-order, entering subqueries), newest first.
   (def- walk-aggs ((e Expr) (acc (list Expr))) -> (list Expr)
@@ -3267,12 +3358,16 @@
                    ((FJoin _k l r on _u _n) (walk-aggs-list on (walk-from (list r) (walk-from (list l) acc))))
                    (_ acc)))))
 
-  ;; Items of xs missing from acc, appended to it in order.
+  ;; Items of xs missing from acc, appended to it in order (each only once).
   (def- add-new ((xs (list Expr)) (acc (list Expr))) -> (list Expr)
+    (add-new-loop xs (expr-set acc (map)) (reverse acc)))
+
+  ;; add-new over a membership map of the items kept so far (newest first in rev).
+  (def- add-new-loop ((xs (list Expr)) (seen (map Expr bool)) (rev (list Expr))) -> (list Expr)
     (cond
-      ((null xs) acc)
-      ((member (car xs) acc) (add-new (cdr xs) acc))
-      (t (add-new (cdr xs) (append acc (list (car xs)))))))
+      ((null xs) (reverse rev))
+      ((has seen (car xs)) (add-new-loop (cdr xs) seen rev))
+      (t (add-new-loop (cdr xs) (put seen (car xs) t) (cons (car xs) rev)))))
 
   ;; Binds result columns, HAVING and ORDER BY of a core: (outputs, HAVING conjuncts, sort keys, hidden keys).
   ;; HAVING and ORDER BY may use aggregates only when the result columns or GROUP BY made the core an aggregate.
@@ -3312,14 +3407,17 @@
       ((EFunc _n args _d _s) (outer-depth (bind-list args cx nil)))
       (_ 0)))
 
-  ;; Calls reported at relative depth 0 (taken over by this level) that are not already in aggs.
+  ;; Calls reported at relative depth 0 (taken over by this level) that are not already in aggs, once each.
   (def- taken-here ((reps (list (pair i64 Expr))) (aggs (list Expr))) -> (list Expr)
+    (taken-loop reps (expr-set aggs (map)) nil))
+
+  ;; taken-here over a membership map of the calls seen so far (newest first in rev).
+  (def- taken-loop ((reps (list (pair i64 Expr))) (seen (map Expr bool)) (rev (list Expr))) -> (list Expr)
     (cond
-      ((null reps) nil)
-      ((and (fx= (car (car reps)) 0) (not (member (cdr (car reps)) aggs)))
-       (let ((e (cdr (car reps))))
-         (cons e (taken-here (cdr reps) (cons e aggs)))))
-      (t (taken-here (cdr reps) aggs))))
+      ((null reps) (reverse rev))
+      ((and (fx= (car (car reps)) 0) (not (has seen (cdr (car reps)))))
+       (taken-loop (cdr reps) (put seen (cdr (car reps)) t) (cons (cdr (car reps)) rev)))
+      (t (taken-loop (cdr reps) seen rev))))
 
   ;; Reports that reach past this level.
   (def- outward ((reps (list (pair i64 Expr))) (acc (list (pair i64 Expr)))) -> (list (pair i64 Expr))
@@ -4083,15 +4181,45 @@
           (dedupe (cdr rows) n seen acc)
           (dedupe (cdr rows) n (put seen k t) (cons (car rows) acc))))))
 
-  ;; Key set of rows (first n columns).
-  (def- row-set ((rows (list (vec SqlValue))) (n i64) (m (map (list SqlValue) bool))) -> (map (list SqlValue) bool)
-    (if (null rows) m (row-set (cdr rows) n (put m (prefix-key (car rows) 0 n nil) t))))
-
-  ;; Rows whose key is (keep = t) or is not (keep = nil) in the set.
-  (def- filter-set ((rows (list (vec SqlValue))) (n i64) (m (map (list SqlValue) bool)) (keep bool) (acc (list (vec SqlValue)))) -> (list (vec SqlValue))
+  ;; Distinct set m (key of the first n columns -> row) with rows added in order, as SQLite picks a key's row: with
+  ;; last set a row replaces a stored row with the same key (the union index of a compound without ORDER BY, so
+  ;; SELECT 1 UNION SELECT 1.0 yields 1.0), else the first row of each key stays (the sorted merge under ORDER BY).
+  (def- set-add-rows ((rows (list (vec SqlValue))) (n i64) (m (map (list SqlValue) (vec SqlValue))) (last bool))
+    -> (map (list SqlValue) (vec SqlValue))
     (if (null rows)
-      (reverse acc)
-      (filter-set (cdr rows) n m keep (if (eq (has m (prefix-key (car rows) 0 n nil)) keep) (cons (car rows) acc) acc))))
+      m
+      (let ((k (prefix-key (car rows) 0 n nil)))
+        (set-add-rows (cdr rows) n (if (or last (not (has m k))) (put m k (car rows)) m) last))))
+
+  ;; m with each key of rows mapped to bm's row for it (the first row of that key in rows): the ORDER BY merge of
+  ;; a UNION outputs the right operand's row whenever both operands hold the key.
+  (def- set-put-first ((rows (list (vec SqlValue))) (n i64) (m (map (list SqlValue) (vec SqlValue)))
+                       (bm (map (list SqlValue) (vec SqlValue)))) -> (map (list SqlValue) (vec SqlValue))
+    (if (null rows)
+      m
+      (let ((k (prefix-key (car rows) 0 n nil)))
+        (set-put-first (cdr rows) n (put m k (get bm k)) bm))))
+
+  ;; The entries of distinct set m whose keys also occur in rows (INTERSECT keeps the left row of each key).
+  (def- set-keep-rows ((rows (list (vec SqlValue))) (n i64) (m (map (list SqlValue) (vec SqlValue)))
+                       (acc (map (list SqlValue) (vec SqlValue)))) -> (map (list SqlValue) (vec SqlValue))
+    (if (null rows)
+      acc
+      (let ((k (prefix-key (car rows) 0 n nil)))
+        (set-keep-rows (cdr rows) n m (if (has m k) (put acc k (get m k)) acc)))))
+
+  ;; Distinct set m without the keys of rows (EXCEPT).
+  (def- set-drop-rows ((rows (list (vec SqlValue))) (n i64) (m (map (list SqlValue) (vec SqlValue)))) -> (map (list SqlValue) (vec SqlValue))
+    (if (null rows) m (set-drop-rows (cdr rows) n (del m (prefix-key (car rows) 0 n nil)))))
+
+  ;; Rows of distinct set m for keys ks, prepended to acc.
+  (def- set-vals ((m (map (list SqlValue) (vec SqlValue))) (ks (list (list SqlValue))) (acc (list (vec SqlValue)))) -> (list (vec SqlValue))
+    (if (null ks) acc (set-vals m (cdr ks) (cons (get m (car ks)) acc))))
+
+  ;; Rows of distinct set m in ascending order of all n columns (keys are distinct, so their order is total).
+  (def- set-sorted ((m (map (list SqlValue) (vec SqlValue))) (n i64)) -> (list (vec SqlValue))
+    (let ((rows (set-vals m (map-keys m) nil)))
+      (sort-rows rows (length rows) (all-keys 0 n nil))))
 
   ;; Rows passing every predicate.
   (def- filter-rows ((rows (list (vec SqlValue))) (conds (list BExpr)) (env Ctx) (acc (list (vec SqlValue)))) -> (list (vec SqlValue))
@@ -4275,8 +4403,9 @@
   (def- group-posts ((groups (list (list (vec SqlValue)))) (width i64) (specs (list AggSpec)) (gb (list BExpr)) (env Ctx) (acc (list (vec SqlValue)))) -> (list (vec SqlValue))
     (if (null groups) (reverse acc) (group-posts (cdr groups) width specs gb env (cons (group-row (car groups) width specs gb env) acc))))
 
-  ;; Rows of a SELECT core (outputs followed by hidden sort keys).
-  (def- run-core ((c CorePlan) (env Ctx)) -> (list (vec SqlValue))
+  ;; Rows of a SELECT core (outputs followed by hidden sort keys). A false dist-ok skips the core's DISTINCT, which
+  ;; SQLite drops from a compound term whose rows go into a set operator's index (see run-compound).
+  (def- run-core ((c CorePlan) (env Ctx) (dist-ok bool)) -> (list (vec SqlValue))
     (match c
       ((CorePlan src width where agg gb specs having outs nout dist vals)
        (if (pairp vals)
@@ -4295,27 +4424,76 @@
                           (if (null posts) nil (project-rows posts (hoist-maybe outs env) env nil))))
                        ((null rows) nil)
                        (t (project-rows rows (hoist-maybe outs env) env nil)))))
-           (if dist (dedupe out nout (map) nil) out))))))
+           (if (and dist dist-ok) (dedupe out nout (map) nil) out))))))
 
   ;; Rows of a VALUES list.
   (def- values-rows ((vals (list (list BExpr))) (env Ctx) (acc (list (vec SqlValue)))) -> (list (vec SqlValue))
     (if (null vals) (reverse acc) (values-rows (cdr vals) env (cons (project-row (car vals) (vec) env) acc))))
 
-  ;; Combines core results with compound operators; set operators return distinct rows in sorted order.
-  (def- run-compound ((acc (list (vec SqlValue))) (cores (list CorePlan)) (ops (list i64)) (n i64) (env Ctx)) -> (list (vec SqlValue))
+  ;; Partial result of a compound SELECT: rows in order (newest first, with their count) or, after a set operator,
+  ;; the distinct rows by key (set-add-rows says which row of a key SQLite keeps).
+  (data CompAcc (CBag (rev (list (vec SqlValue))) (cnt i64)) (CSet (m (map (list SqlValue) (vec SqlValue)))))
+
+  ;; Distinct set of a partial result; a bag keeps the last row of a key, or the first under ORDER BY (sorted).
+  (def- comp-set ((st CompAcc) (n i64) (sorted bool)) -> (map (list SqlValue) (vec SqlValue))
+    (match st
+      ((CSet m) m)
+      ((CBag rev _c) (set-add-rows (reverse rev) n (map) (not sorted)))))
+
+  ;; Rows of a partial result in output order, newest first (a distinct set is sorted on all n columns first).
+  (def- comp-rev ((st CompAcc) (n i64)) -> (list (vec SqlValue))
+    (match st
+      ((CSet m) (reverse (set-sorted m n)))
+      ((CBag rev _c) rev)))
+
+  ;; xs reversed onto acc (appends xs to a newest-first row list in O(|xs|)).
+  (def- rows-onto ((xs (list (vec SqlValue))) (acc (list (vec SqlValue)))) -> (list (vec SqlValue))
+    (if (null xs) acc (rows-onto (cdr xs) (cons (car xs) acc))))
+
+  ;; Row count of a partial result.
+  (def- comp-count ((st CompAcc)) -> i64
+    (match st
+      ((CSet m) (len m))
+      ((CBag _r c) c)))
+
+  ;; Applies the compound operators to the remaining cores in O(rows read) per step, never re-reading the rows
+  ;; combined so far. sets counts the set operators (UNION, INTERSECT, EXCEPT) left in ops: while one is still to
+  ;; come, a UNION ALL adds its rows straight into the distinct set, as SQLite inserts them into the set operator's
+  ;; index, so the set is never re-sorted or rebuilt per term. sorted is set when the compound has an ORDER BY, which
+  ;; changes the row SQLite keeps per key.
+  (def- comp-loop ((st CompAcc) (cores (list CorePlan)) (ops (list i64)) (sets i64) (n i64) (sorted bool) (env Ctx))
+    -> CompAcc
     (if (null ops)
-      acc
-      (let* ((rows (run-core (car cores) env))
-             (op (car ops))
-             (r (cond
-                  ((fx= op 2) (append acc rows))
-                  ((fx= op 1) (dedupe (append acc rows) n (map) nil))
-                  ((fx= op 3) (filter-set (dedupe acc n (map) nil) n (row-set rows n (map)) t nil))
-                  (t (filter-set (dedupe acc n (map) nil) n (row-set rows n (map)) nil nil))))
-             (r2 (if (fx= op 2) r (sort-rows r (length r) (all-keys 0 n nil)))))
+      st
+      (let* ((op (car ops))
+             (rows (run-core (car cores) env (or sorted (fx= sets 0))))
+             (st2 (cond
+                    ((and (fx= op 2) (fx> sets 0)) (CSet (set-add-rows rows n (comp-set st n sorted) (not sorted))))
+                    ((fx= op 2) (CBag (rows-onto rows (comp-rev st n)) (fx+ (comp-count st) (length rows))))
+                    ((and (fx= op 1) sorted) (CSet (set-put-first rows n (comp-set st n t) (set-add-rows rows n (map) nil))))
+                    ((fx= op 1) (CSet (set-add-rows rows n (comp-set st n nil) t)))
+                    ((fx= op 3) (CSet (set-keep-rows rows n (comp-set st n sorted) (map))))
+                    (t (CSet (set-drop-rows rows n (comp-set st n sorted)))))))
         (progn
-          (check-rows (length r2) env)
-          (run-compound r2 (cdr cores) (cdr ops) n env)))))
+          (check-rows (comp-count st2) env)
+          (comp-loop st2 (cdr cores) (cdr ops) (if (fx= op 2) sets (fx- sets 1)) n sorted env)))))
+
+  ;; Number of set operators (codes 1, 3 and 4; 2 is UNION ALL) in ops, plus k.
+  (def- count-sets ((ops (list i64)) (k i64)) -> i64
+    (cond
+      ((null ops) k)
+      ((fx= (car ops) 2) (count-sets (cdr ops) k))
+      (t (count-sets (cdr ops) (fx+ k 1)))))
+
+  ;; Combines core results with compound operators; set operators return distinct rows in sorted order. Without
+  ;; ORDER BY, SQLite ignores the DISTINCT of every term up to the last set operator, whose rows go straight into
+  ;; that operator's index (so SELECT 5 UNION SELECT DISTINCT a over the rows 1.0 and 1 keeps the later 1).
+  (def- run-compound ((cores (list CorePlan)) (ops (list i64)) (n i64) (sorted bool) (env Ctx)) -> (list (vec SqlValue))
+    (let* ((sets (count-sets ops 0))
+           (acc (run-core (car cores) env (or sorted (fx= sets 0)))))
+      (match (comp-loop (CBag (reverse acc) (length acc)) (cdr cores) ops sets n sorted env)
+        ((CSet m) (set-sorted m n))
+        ((CBag rev _c) (reverse rev)))))
 
   ;; LIMIT or OFFSET value: an integer after numeric affinity, else "datatype mismatch".
   (def- limit-value ((es (list BExpr)) (env Ctx) (dflt i64)) -> i64
@@ -4338,7 +4516,7 @@
          (if (fx= lv 0)
            nil
            (let* ((ov (limit-value off env 0))
-                  (rows0 (if (null ops) (run-core (car cores) env) (run-compound (run-core (car cores) env) (cdr cores) ops ncols env)))
+                  (rows0 (if (null ops) (run-core (car cores) env t) (run-compound cores ops ncols (pairp sort) env)))
                   (rows1 (if (pairp sort) (sort-rows rows0 (length rows0) sort) rows0))
                   (rows2 (if (fx> ov 0) (drop-list rows1 ov) rows1))
                   (rows3 (if (fx>= lv 0) (take-n rows2 lv nil) rows2)))
