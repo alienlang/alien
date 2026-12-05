@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 129 fns, 22 structs | 82 effectful]
+// [Alien pure view (js) | 129 fns, 22 structs | 79 effectful]
 // effects: spawn=5
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1093,19 +1093,22 @@ class AcrReload__VersionSpecE {
  */
 /** @template S, Q, R, K, X @typedef {AcrReload__VersionSpecE<S, Q, R, K, X>} AcrReload__VersionSpec */
 
-/** Stable accessor name for the version symbol at any effect instantiation. */
+/**
+ * Stable accessor name for the version symbol at any effect instantiation. Reading a field runs no
+ * callback, so it stays pure like the pre-port struct accessor (a !dyn spec must not demand !dyn here).
+ */
 /** @template S, Q, R, K, X @param {AcrReload__VersionSpecE<S, Q, R, K, X>} spec @caps !e @returns {string} */
 function acr_reload__versionspecVersion(spec) {
   return acr_reload__versionspeceVersion(spec);
 }
 
-/** Stable accessor name for the release metadata at any effect instantiation. */
+/** Stable, pure accessor name for the release metadata at any effect instantiation. */
 /** @template S, Q, R, K, X @param {AcrReload__VersionSpecE<S, Q, R, K, X>} spec @caps !e @returns {ReadonlyMap<string, string>} */
 function acr_reload__versionspecMetadata(spec) {
   return acr_reload__versionspeceMetadata(spec);
 }
 
-/** Stable accessor name for the attached artifact record at any effect instantiation. */
+/** Stable, pure accessor name for the attached artifact record at any effect instantiation. */
 /** @template S, Q, R, K, X @param {AcrReload__VersionSpecE<S, Q, R, K, X>} spec @caps !e @returns {(AcrReload__XaoInfo | null)} */
 function acr_reload__versionspecXaoInfo(spec) {
   return acr_reload__versionspeceXaoInfo(spec);

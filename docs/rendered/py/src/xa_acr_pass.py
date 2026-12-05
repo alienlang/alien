@@ -87,6 +87,8 @@ def xa_acr_p_hook_info(nm):
             return ["rt_acr_link", "actors", 1]
         elif al_equal(b, "__acr_rt_unlink"):
             return ["rt_acr_unlink", "actors", 1]
+        elif al_equal(b, "__acr_rt_pid_alive"):
+            return ["rt_acr_pid_alive", "actors", 1]
         elif al_equal(b, "__acr_rt_trap_exit"):
             return ["rt_acr_trap_exit", "actors", 1]
         elif al_equal(b, "__acr_rt_exit_signal"):
