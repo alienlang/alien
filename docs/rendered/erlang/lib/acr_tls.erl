@@ -721,7 +721,6 @@ zero_bytes(N) ->
 
 %% Carry base-2^17 digits toward the high limb, wrapping the final carry at coefficient 19.
 % local
-% !unique: V: !i64-vec, -> !i64-vec
 % -spec fp_carry(list(integer()), integer(), integer()) -> list(integer()).
 fp_carry(V, I, C) ->
     case (I =:= 15) of
@@ -734,8 +733,7 @@ fp_carry(V, I, C) ->
 
 %% Normalize a convolution without any secret-dependent carry termination.
 % local
-% !unique: V: !i64-vec
-% -spec fp_normalize(list(integer())) -> list(integer()).
+% -spec fp_normalize(list(integer())) -> field().
 fp_normalize(V) ->
     V_1 = fp_carry(V, 0, 0),
     V_2 = fp_carry(V_1, 0, 0),
@@ -743,7 +741,6 @@ fp_normalize(V) ->
 
 %% Add or subtract limbs, keeping the intermediate within the fixed carry-pass bounds.
 % local
-% !unique: V: !i64-vec
 % -spec fp_addsub(field(), field(), integer(), list(integer()), integer()) -> field().
 fp_addsub(A, B, Sign, V, I) ->
     case (I =:= 15) of
@@ -822,7 +819,6 @@ fp_mul(A, B) ->
 
 %% Multiply by the public Montgomery coefficient without a full convolution.
 % local
-% !unique: V: !i64-vec
 % -spec fp_scale_loop(field(), integer(), list(integer()), integer()) -> field().
 fp_scale_loop(A, K, V, I) ->
     case (I =:= 15) of
@@ -840,7 +836,6 @@ fp_small(X) ->
 
 %% Load successive 17-bit little-endian digits, ignoring bit 255.
 % local
-% !unique: V: !i64-vec
 % -spec fp_load(string(), integer(), list(integer())) -> field().
 fp_load(S, I, V) ->
     case (I =:= 15) of
@@ -901,7 +896,6 @@ fp_eq(A, B) ->
 
 %% Select complete field coordinates with a mask, not a branch on an X25519 scalar bit.
 % local
-% !unique: V: !i64-vec
 % -spec fp_select_loop(field(), field(), integer(), list(integer()), integer()) -> field().
 fp_select_loop(A, B, Mask, V, I) ->
     case (I =:= 15) of
@@ -1062,7 +1056,6 @@ x25519_base(K) ->
 
 %% Update one ChaCha20 quarter-round in a uniquely owned, packed state.
 % local
-% !unique: S: !i64-vec, -> !i64-vec
 % -spec qr_state(list(integer()), integer(), integer(), integer(), integer()) -> list(integer()).
 qr_state(S, A, B, C, D) ->
     X = al_at(S, A),
@@ -1081,7 +1074,6 @@ qr_state(S, A, B, C, D) ->
 
 %% Pack constants, key, counter and nonce into the RFC 8439 layout.
 % local
-% !unique: -> !i64-vec
 % -spec chacha20_init_state(string(), integer(), string()) -> list(integer()).
 chacha20_init_state(Key, Counter, Nonce) ->
     al_vec([
@@ -1105,7 +1097,6 @@ chacha20_init_state(Key, Counter, Nonce) ->
 
 %% Apply ten column/diagonal double rounds without allocating intermediate states.
 % local
-% !unique: S: !i64-vec, -> !i64-vec
 % -spec chacha20_rounds(integer(), list(integer())) -> list(integer()).
 chacha20_rounds(R, S) ->
     case (R =:= 10) of
@@ -2387,7 +2378,6 @@ ed_point_double(P) ->
 
 %% Copy the four 15-limb coordinates of one point into its 60-limb slot of a flat table.
 % local
-% !unique: Tbl: !i64-vec, -> !i64-vec
 % -spec ed_table_store(list(integer()), list(field()), integer(), integer()) -> list(integer()).
 ed_table_store(Tbl, Pt, Base, I) ->
     case (I =:= 60) of
@@ -2399,7 +2389,6 @@ ed_table_store(Tbl, Pt, Base, I) ->
 
 %% Append [j]P for j = 2..15, doubling once and then adding the base point to the previous entry.
 % local
-% !unique: Tbl: !i64-vec
 % -spec ed_table_fill(list(integer()), list(field()), list(field()), integer()) -> list(integer()).
 ed_table_fill(Tbl, P, Prev, J) ->
     case (J =:= 16) of
@@ -2423,7 +2412,6 @@ ed_table(P) ->
 
 %% Build all-ones/all-zero masks for a secret digit with arithmetic only, so no entry choice branches.
 % local
-% !unique: M: !i64-vec
 % -spec ed_digit_masks(integer(), list(integer()), integer()) -> list(integer()).
 ed_digit_masks(Digit, M, J) ->
     case (J =:= 16) of
@@ -2451,7 +2439,6 @@ ed_table_limb(Tbl, Masks, Off, J, Acc) ->
 
 %% Materialize coordinate c of the selected entry, either under masks or (masks nil) by direct index.
 % local
-% !unique: V: !i64-vec
 % -spec ed_table_coord(list(integer()), list(integer()) | nil, integer(), integer(), list(integer()), integer()) -> field().
 ed_table_coord(Tbl, Masks, Digit, C, V, I) ->
     case (I =:= 15) of
@@ -7517,7 +7504,7 @@ https_max_header() ->
 
 %% Serve one accepted socket, then tell the reaper it finished normally; a crash leaves that to the reaper.
 % local
-% !caps: (!io !fs-ro !actors !dyn)
+% !caps: (!io !fs-ro !actors !e)
 % -spec https_conn_actor(integer(), string(), string(), fun((#{atom() => string()}) -> #{atom() => R}), pid()) -> boolean().
 https_conn_actor(Fd, CertDer, PrivSeed, Handler, Reaper) ->
     acr_https_handle_conn(Fd, CertDer, PrivSeed, Handler),
@@ -7531,7 +7518,7 @@ https_conn_actor(Fd, CertDer, PrivSeed, Handler, Reaper) ->
 %% killed (a stale handle close is a no-op), so handler failures never leak descriptors or hang clients.
 %% After 'stop it exits once every worker has finished.
 % local
-% !caps: (!io !fs-ro !actors !dyn)
+% !caps: (!io !fs-ro !actors !e)
 % -spec https_reaper(string(), string(), fun((#{atom() => string()}) -> #{atom() => R}), #{pid() => integer()}, boolean()) -> boolean().
 https_reaper(CertDer, PrivSeed, Handler, Active, Stopping) ->
     case (al_truthy(Stopping) andalso (al_len(Active) =:= 0)) of
@@ -7584,7 +7571,7 @@ acr_https_accept_loop(Lfd, Reaper) ->
 
 %% Start HTTPS with a handler receiving :method, :path, :query and :body strings.
 %% The returned listener handle supplies the bound port and supports stop.
-% !caps: (!io !fs-ro !actors !dyn)
+% !caps: (!io !fs-ro !actors !e)
 % -spec acr_https_start(integer(), fun((#{atom() => string()}) -> #{atom() => R}), string(), string()) -> #{atom() => integer()}.
 acr_https_start(Port, Handler, CertDer, PrivSeed) ->
     Lr = acr_tcp_listen(Port),
@@ -7752,7 +7739,7 @@ acr_https_read_req_loop(Conn, Deadline, Acc, MaxLen, RemEmpty) ->
 
 %% Handle one HTTPS connection: a 10 s handshake and 30 s request budget, then one response.
 % local
-% !caps: (!io !fs-ro !actors !dyn)
+% !caps: (!io !fs-ro !actors !e)
 % -spec acr_https_handle_conn(integer(), string(), string(), fun((#{atom() => string()}) -> #{atom() => R})) -> boolean().
 acr_https_handle_conn(Fd, CertDer, PrivSeed, Handler) ->
     Conn = tls_server_hs(Fd, tls_server_cfg(CertDer, PrivSeed), tls_deadline(10000)),
@@ -7775,7 +7762,7 @@ acr_https_handle_conn(Fd, CertDer, PrivSeed, Handler) ->
 
 %% Dispatch a simple HTTP/1.1 request as a string-valued map; headers are not exposed by this profile.
 % local
-% !caps: !dyn
+% !caps: !e
 % -spec call_http_handler(fun((#{atom() => string()}) -> #{atom() => R}), string()) -> #{atom() => R}.
 call_http_handler(Handler, Data) ->
     Nl = string_find(Data, "\r\n", 0),
