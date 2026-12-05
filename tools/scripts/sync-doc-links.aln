@@ -54,6 +54,12 @@
 ;; Pure map from builtin names to runtime routine aliases.
 (type AliasMap (map str str))
 
+;; One contiguous line-range relocation entry: #(old-start old-end new-rel new-start).
+(type MoveRange (vec any))
+
+;; Relocation table pairing symbol-move map with per-file contiguous line-range entries.
+(type MoveMap (pair (map str str) (map str (list MoveRange))))
+
 ;; ===========================================================================
 ;; Pure Core: ASCII, String & Character Helpers
 ;; ===========================================================================
@@ -1460,8 +1466,12 @@
   (cond
     ((or (equal rel-path "tools/xa_lean.aln")
          (s/ends-with rel-path "/xa_lean.aln")
+         (s/starts-with rel-path "tools/lean/")
+         (s/contains rel-path "/tools/lean/")
          (equal rel-path "tools/xa_opt.aln")
-         (s/ends-with rel-path "/xa_opt.aln"))
+         (s/ends-with rel-path "/xa_opt.aln")
+         (s/starts-with rel-path "tools/opt/")
+         (s/contains rel-path "/tools/opt/"))
      'lean)
     ((or (equal rel-path "tools/xa_render.aln")
          (s/ends-with rel-path "/xa_render.aln")
@@ -1627,6 +1637,159 @@
     (cat fp "#L" (str start-ln))
     (cat fp "#L" (str start-ln) "-L" (str end-ln))))
 
+;; Lowercases ASCII uppercase letters in s for case-insensitive move-map fallback lookup.
+(def- ascii-lower-loop ((s str) (i i64) (n i64) (acc StrList)) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (let ((b (lower-byte (byte s i))))
+      (ascii-lower-loop s (fx+ i 1) n (cons (bytes-byte b) acc)))))
+
+;; Returns s with ASCII A-Z converted to lowercase.
+(def- ascii-lower ((s str)) -> str
+  (ascii-lower-loop s 0 (len s) nil))
+
+;; Builds the flat lookup key for a (source-path, symbol) pair in a MoveMap.
+(def- move-map-key ((old-rel str) (sym str)) -> str
+  (cat old-rel "\n" sym))
+
+;; Returns an empty MoveMap with no symbol moves and no line ranges.
+(def- empty-move-map () -> MoveMap
+  (cons (map) (map)))
+
+;; Returns t iff mm contains neither symbol moves nor line-range entries.
+(def- move-map-empty-p ((mm MoveMap)) -> bool
+  (and (fx= (len (car mm)) 0) (fx= (len (cdr mm)) 0)))
+
+;; Inserts a (old-p, sym-s) -> new-p symbol relocation (exact and lowercase) into sym-map.
+(def- put-move-sym ((sm (map str str)) (old-p str) (sym-s str) (new-p str)) -> (map str str)
+  (let* ((sm1 (put sm (move-map-key old-p sym-s) new-p))
+         (low (ascii-lower sym-s)))
+    (if (equal low sym-s) sm1 (put sm1 (move-map-key old-p low) new-p))))
+
+;; Returns t iff v is an exact positive integer (not a float) >= lo.
+(def- pos-int-ge-p (v (lo i64)) -> bool
+  (and (numberp v) (not (f64p v)) (fx>= v lo)))
+
+;; Inserts one validated move-map entry supporting (range ...), (move ...), and legacy bare forms.
+(def- parse-move-map-entry (ent (mm MoveMap)) -> (pair sym any)
+  (if (not (pairp ent))
+    (cons 'err "move-map entry must be a list")
+    (let ((n (length ent))
+          (sm (car mm))
+          (rm (cdr mm)))
+      (cond
+        ((and (fx= n 6) (eq (car ent) 'range)
+              (stringp (nth 1 ent)) (pos-int-ge-p (nth 2 ent) 1) (pos-int-ge-p (nth 3 ent) 1)
+              (stringp (nth 4 ent)) (pos-int-ge-p (nth 5 ent) 1))
+         (let ((old-p (path/normalize-lexical (nth 1 ent)))
+               (os (nth 2 ent))
+               (oe (nth 3 ent))
+               (new-p (path/normalize-lexical (nth 4 ent)))
+               (ns (nth 5 ent)))
+           (if (fx< oe os)
+             (cons 'err "move-map range entry has end-line < start-line")
+             (let ((prev (map-get-or rm old-p nil)))
+               (cons 'ok (cons sm (put rm old-p (cons (vec os oe new-p ns) prev))))))))
+        ((and (fx= n 4) (eq (car ent) 'move) (stringp (nth 1 ent)) (stringp (nth 3 ent)))
+         (let* ((old-p (path/normalize-lexical (nth 1 ent)))
+                (mid (nth 2 ent))
+                (new-p (path/normalize-lexical (nth 3 ent)))
+                (sym-s (cond
+                         ((stringp mid) mid)
+                         ((and (pairp mid) (fx= (length mid) 2) (stringp (nth 1 mid))) (nth 1 mid))
+                         (t nil))))
+           (if (null sym-s)
+             (cons 'err "move-map (move ...) entry must have string or (scope \"sym\") symbol")
+             (cons 'ok (cons (put-move-sym sm old-p sym-s new-p) rm)))))
+        ((and (fx= n 3) (stringp (car ent)) (stringp (nth 2 ent)))
+         (let* ((old-p (path/normalize-lexical (car ent)))
+                (mid (nth 1 ent))
+                (new-p (path/normalize-lexical (nth 2 ent)))
+                (sym-s (cond
+                         ((stringp mid) mid)
+                         ((and (pairp mid) (fx= (length mid) 2) (stringp (nth 1 mid))) (nth 1 mid))
+                         (t nil))))
+           (if (null sym-s)
+             (cons 'err "move-map 3-element entry must have string or (scope \"sym\") second element")
+             (cons 'ok (cons (put-move-sym sm old-p sym-s new-p) rm)))))
+        ((and (fx= n 4) (stringp (car ent)) (stringp (nth 2 ent)) (stringp (nth 3 ent)))
+         (let* ((old-p (path/normalize-lexical (car ent)))
+                (sym-s (nth 2 ent))
+                (new-p (path/normalize-lexical (nth 3 ent))))
+           (cons 'ok (cons (put-move-sym sm old-p sym-s new-p) rm))))
+        (t (cons 'err "invalid move-map entry; expected (range old os oe new ns), (move old sym new), or (old sym new)"))))))
+
+;; Parses all entries inside a (move-map ...) s-expression into a MoveMap.
+(def- parse-move-map-entries (xs (mm MoveMap)) -> (pair sym any)
+  (if (null xs)
+    (cons 'ok mm)
+    (let ((r (parse-move-map-entry (car xs) mm)))
+      (if (not (eq (car r) 'ok))
+        r
+        (parse-move-map-entries (cdr xs) (cdr r))))))
+
+;; Loads and validates a --move-map s-expression file of (range ...) and (move ...) entries.
+(def- load-move-map ((mm-path str)) -> (pair sym any) (!fs-ro !try)
+  (let ((raw (sh/read-file-or mm-path nil)))
+    (if (null raw)
+      (cons 'err (cat "failed to read --move-map file: " mm-path))
+      (let ((pr (xa-try (lambda () (parse-lisp raw)))))
+        (if (not (eq (at pr 0) 'ok))
+          (cons 'err (cat "failed to parse --move-map file '" mm-path "': " (str (at pr 1))))
+          (let ((forms (at pr 1)))
+            (if (or (null forms) (not (null (cdr forms)))
+                    (not (pairp (car forms))) (not (eq (caar forms) 'move-map)))
+              (cons 'err (cat "--move-map file must contain a single (move-map ...) form: " mm-path))
+              (parse-move-map-entries (cdar forms) (empty-move-map)))))))))
+
+;; Searches a file's range list for a contiguous range containing old-ln, returning #(new-rel translated-ln) or nil.
+(def- lookup-move-range-loop ((ranges (list MoveRange)) (old-ln i64))
+  (if (null ranges)
+    nil
+    (let* ((r (car ranges))
+           (os (at r 0))
+           (oe (at r 1)))
+      (if (and (fx>= old-ln os) (fx<= old-ln oe))
+        (vec (at r 2) (fx+ (at r 3) (fx- old-ln os)))
+        (lookup-move-range-loop (cdr ranges) old-ln)))))
+
+;; Looks up an exact translated #(new-rel new-ln) for (old-rel, old-ln) in the range table, or nil.
+(def- lookup-move-range ((mm MoveMap) (old-rel str) (old-ln i64))
+  (let ((rm (cdr mm)))
+    (if (fx= (len rm) 0)
+      nil
+      (lookup-move-range-loop (map-get-or rm old-rel nil) old-ln))))
+
+;; Looks up a relocated target path for (old-rel, sym) in the symbol move-map, or nil if unchanged.
+(def- lookup-move-map ((mm MoveMap) (old-rel str) (sym str)) -> (? str)
+  (let ((sm (car mm)))
+    (if (fx= (len sm) 0)
+      nil
+      (let ((hit (map-get-or sm (move-map-key old-rel sym) nil)))
+        (if (not (null hit))
+          hit
+          (map-get-or sm (move-map-key old-rel (ascii-lower sym)) nil))))))
+
+;; Drops identical leading directory segments from two split path lists.
+(def- drop-common-segs ((a StrList) (b StrList)) -> (pair StrList StrList)
+  (if (and (not (null a)) (not (null b)) (equal (car a) (car b)))
+    (drop-common-segs (cdr a) (cdr b))
+    (cons a b)))
+
+;; Prepends one ".." segment per remaining directory in rem onto tail.
+(def- prepend-dotdots ((rem StrList) (tail StrList)) -> StrList
+  (if (null rem) tail (prepend-dotdots (cdr rem) (cons ".." tail))))
+
+;; Computes a repo-relative Markdown link path from doc-rel's directory to target-rel.
+(def- relative-doc-path ((doc-rel str) (target-rel str)) -> str
+  (let ((doc-dir (sh/dirname doc-rel)))
+    (if (equal doc-dir ".")
+      target-rel
+      (let* ((dparts (s/split-char doc-dir "/"))
+             (tparts (s/split-char target-rel "/"))
+             (rem (drop-common-segs dparts tparts)))
+        (string-join (prepend-dotdots (car rem) (cdr rem)) "/")))))
+
 ;; ===========================================================================
 ;; Imperative Shell: Repo Discovery, Caching & Safe Atomic I/O
 ;; ===========================================================================
@@ -1774,9 +1937,9 @@
                (ent (vec t canon kind)))
           (vec ent (put path-cache rel ent)))))))
 
-;; Validates a resolved #L<start> or #L<start>-L<end> link against sym-idx and nlines.
-(def- check-source-line-link ((loc str) (lbl str) (tgt str) (fp str) (rel str) (in-bench bool)
-                              (tstart i64) (tend i64) (old-start i64) old-end
+;; Validates a resolved #L<start> or #L<start>-L<end> link against sym-idx and nlines using ref-line as coordinate hint.
+(def- check-source-line-link ((loc str) (lbl str) (tgt str) (fp str) (rel str) (in-bench bool) (file-moved bool)
+                              (tstart i64) (tend i64) (old-start i64) old-end (ref-line i64)
                               (sym-idx SymIndex) (nlines i64) (aliases AliasMap)
                               (idx-cache FileIdxCache) (slug-cache SlugCache) (path-cache PathCache)
                               (edits-rev EditList) (errs-rev StrList)
@@ -1785,8 +1948,8 @@
          (cands (lookup-symbol-lines sym-idx aliases sym)))
     (cond
       ((not (null cands))
-       (let ((best (select-nearest-line cands old-start)))
-         (if (fx= best old-start)
+       (let ((best (select-nearest-line cands ref-line)))
+         (if (and (not file-moved) (fx= best old-start))
            (if (and (not (null old-end)) (fx> old-end nlines))
              (vec idx-cache slug-cache path-cache edits-rev
                   (cons (cat "[ERROR] " loc ": line range end #L" (str old-end) " out of bounds (1.." (str nlines) ") in " rel) errs-rev)
@@ -1807,21 +1970,56 @@
                         (cons (cat "[DRIFT] " loc ": [" lbl "](" tgt ") -> " new-tgt) drifts-rev)
                         bench-drifts-rev))))))))
       ((path-labeled-sym-p sym)
-       (let ((hi (if (null old-end) old-start old-end)))
-         (if (and (fx>= old-start 1) (fx<= hi nlines))
-           (vec idx-cache slug-cache path-cache edits-rev errs-rev drifts-rev bench-drifts-rev)
-           (vec idx-cache slug-cache path-cache edits-rev
-                (cons (cat "[ERROR] " loc ": line #L" (str hi) " out of bounds (1.." (str nlines) ") in " rel) errs-rev)
-                drifts-rev bench-drifts-rev))))
+       (let* ((new-start ref-line)
+              (new-end (if (null old-end) nil (fx+ new-start (fx- old-end old-start))))
+              (hi (if (null new-end) new-start new-end)))
+         (cond
+           ((or (fx< new-start 1) (fx> hi nlines))
+            (vec idx-cache slug-cache path-cache edits-rev
+                 (cons (cat "[ERROR] " loc ": line #L" (str hi) " out of bounds (1.." (str nlines) ") in " rel) errs-rev)
+                 drifts-rev bench-drifts-rev))
+           ((and (not file-moved) (fx= new-start old-start))
+            (vec idx-cache slug-cache path-cache edits-rev errs-rev drifts-rev bench-drifts-rev))
+           (t
+            (let ((new-tgt (format-line-target fp new-start new-end)))
+              (if in-bench
+                (vec idx-cache slug-cache path-cache edits-rev errs-rev drifts-rev
+                     (cons (cat "[DRIFT] " loc ": [" lbl "](" tgt ") -> " new-tgt " (inside BENCH block; not rewritten)") bench-drifts-rev))
+                (vec idx-cache slug-cache path-cache
+                     (cons (vec tstart tend new-tgt) edits-rev)
+                     errs-rev
+                     (cons (cat "[DRIFT] " loc ": [" lbl "](" tgt ") -> " new-tgt) drifts-rev)
+                     bench-drifts-rev)))))))
       (t
        (vec idx-cache slug-cache path-cache edits-rev
             (cons (cat "[ERROR] " loc ": unresolved symbol '" sym "' in " rel " (link: [" lbl "](" tgt "))") errs-rev)
             drifts-rev bench-drifts-rev)))))
 
+;; Resolves a possibly relocated source target via move-map (range-first, then symbol fallback).
+;; Returns #(eff-rel eff-fp file-moved ref-line-or-nil).
+(def- maybe-relocate-link ((doc-rel str) (lbl str) (fp-raw str) (rel str) frag (move-map MoveMap)) -> (vec any)
+  (if (or (move-map-empty-p move-map) (null frag) (fx= (len frag) 0) (s/ends-with rel ".md"))
+    (vec rel fp-raw nil nil)
+    (let ((lspec (parse-line-spec frag)))
+      (if (or (null lspec) (not (eq (at lspec 0) 'ok)))
+        (vec rel fp-raw nil nil)
+        (let* ((old-ln (at lspec 1))
+               (rng (lookup-move-range move-map rel old-ln)))
+          (if (not (null rng))
+            (let* ((new-rel (at rng 0))
+                   (new-ln (at rng 1))
+                   (moved-p (not (equal new-rel rel)))
+                   (eff-fp (if moved-p (relative-doc-path doc-rel new-rel) fp-raw)))
+              (vec new-rel eff-fp moved-p new-ln))
+            (let ((moved (lookup-move-map move-map rel (extract-sym lbl))))
+              (if (or (null moved) (equal moved rel))
+                (vec rel fp-raw nil old-ln)
+                (vec moved (relative-doc-path doc-rel moved) t 1)))))))))
+
 ;; Validates and optionally queues a rewrite for one local Markdown link on a line.
 ;; Returns #(idx-cache slug-cache path-cache edits-rev errs-rev drifts-rev bench-drifts-rev).
 (def- check-one-link ((root str) (doc-rel str) (ln i64) (in-bench bool) (link LinkSpan)
-                      (aliases AliasMap) (idx-cache FileIdxCache) (slug-cache SlugCache)
+                      (aliases AliasMap) (move-map MoveMap) (idx-cache FileIdxCache) (slug-cache SlugCache)
                       (path-cache PathCache)
                       (edits-rev EditList) (errs-rev StrList) (drifts-rev StrList)
                       (bench-drifts-rev StrList)) -> (vec any) (!fs-ro !try)
@@ -1841,7 +2039,12 @@
       (vec idx-cache slug-cache path-cache edits-rev
            (cons (cat "[ERROR] " loc ": " (cdr rel-r) " in [" lbl "](" tgt ")") errs-rev)
            drifts-rev bench-drifts-rev)
-      (let* ((rel (cdr rel-r))
+      (let* ((orig-rel (cdr rel-r))
+             (rloc (maybe-relocate-link doc-rel lbl fp-raw orig-rel frag move-map))
+             (rel (at rloc 0))
+             (eff-fp (at rloc 1))
+             (file-moved (at rloc 2))
+             (ref-ln-opt (at rloc 3))
              (pr (resolve-target-cached root rel path-cache))
              (pent (at pr 0))
              (pc2 (at pr 1)))
@@ -1902,14 +2105,15 @@
                              (cons (cat "[ERROR] " loc ": " (at ir 1)) errs-rev)
                              drifts-rev bench-drifts-rev)
                         (let ((ic2 (at ir 2))
-                              (entry (at ir 1)))
-                          (check-source-line-link loc lbl tgt fp-raw rel in-bench tstart tend
-                            (at lspec 1) (at lspec 2) (car entry) (cdr entry) aliases
+                              (entry (at ir 1))
+                              (ref-ln (if (null ref-ln-opt) (at lspec 1) ref-ln-opt)))
+                          (check-source-line-link loc lbl tgt eff-fp rel in-bench file-moved tstart tend
+                            (at lspec 1) (at lspec 2) ref-ln (car entry) (cdr entry) aliases
                             ic2 slug-cache pc2 edits-rev errs-rev drifts-rev bench-drifts-rev)))))))))))))))
 
 ;; Processes all links found on a single Markdown line, accumulating edits and diagnostics.
 (def- check-line-links-loop ((root str) (doc-rel str) (ln i64) (in-bench bool) (links LinkList)
-                             (aliases AliasMap) (idx-cache FileIdxCache) (slug-cache SlugCache)
+                             (aliases AliasMap) (move-map MoveMap) (idx-cache FileIdxCache) (slug-cache SlugCache)
                              (path-cache PathCache)
                              (edits-rev EditList) (errs-rev StrList) (drifts-rev StrList)
                              (bench-drifts-rev StrList) (link-cnt i64)) -> (vec any) (!fs-ro !try)
@@ -1918,11 +2122,11 @@
     (let* ((lk (car links))
            (tgt (at lk 1)))
       (if (external-url-p tgt)
-        (check-line-links-loop root doc-rel ln in-bench (cdr links) aliases idx-cache slug-cache path-cache
+        (check-line-links-loop root doc-rel ln in-bench (cdr links) aliases move-map idx-cache slug-cache path-cache
           edits-rev errs-rev drifts-rev bench-drifts-rev link-cnt)
-        (let ((r (check-one-link root doc-rel ln in-bench lk aliases idx-cache slug-cache path-cache
+        (let ((r (check-one-link root doc-rel ln in-bench lk aliases move-map idx-cache slug-cache path-cache
                    edits-rev errs-rev drifts-rev bench-drifts-rev)))
-          (check-line-links-loop root doc-rel ln in-bench (cdr links) aliases
+          (check-line-links-loop root doc-rel ln in-bench (cdr links) aliases move-map
             (at r 0) (at r 1) (at r 2) (at r 3) (at r 4) (at r 5) (at r 6) (fx+ link-cnt 1)))))))
 
 ;; Collects unique referenced Markdown and source target files from links on one line, warming path-cache.
@@ -2056,7 +2260,7 @@
 
 ;; Verifies pre-scanned lines of one Markdown document in order using pre-populated caches.
 (def- verify-scanned-lines ((root str) (doc-rel str) (slines (list any)) (ln i64)
-                            (aliases AliasMap) (idx-cache FileIdxCache) (slug-cache SlugCache)
+                            (aliases AliasMap) (move-map MoveMap) (idx-cache FileIdxCache) (slug-cache SlugCache)
                             (path-cache PathCache)
                             (out-rev StrList) (changed-cnt i64) (errs-rev StrList)
                             (drifts-rev StrList) (bench-drifts-rev StrList) (link-cnt i64)) -> (vec any) (!fs-ro !try)
@@ -2066,18 +2270,18 @@
            (line (at sl 0))
            (links (at sl 2)))
       (if (null links)
-        (verify-scanned-lines root doc-rel (cdr slines) (fx+ ln 1) aliases
+        (verify-scanned-lines root doc-rel (cdr slines) (fx+ ln 1) aliases move-map
           idx-cache slug-cache path-cache (cons line out-rev) changed-cnt errs-rev drifts-rev bench-drifts-rev link-cnt)
-        (let* ((lr (check-line-links-loop root doc-rel ln (at sl 1) links aliases
+        (let* ((lr (check-line-links-loop root doc-rel ln (at sl 1) links aliases move-map
                      idx-cache slug-cache path-cache nil errs-rev drifts-rev bench-drifts-rev link-cnt))
                (edits (at lr 3))
                (new-line (apply-line-rewrites line edits))
                (chg2 (fx+ changed-cnt (length edits))))
-          (verify-scanned-lines root doc-rel (cdr slines) (fx+ ln 1) aliases
+          (verify-scanned-lines root doc-rel (cdr slines) (fx+ ln 1) aliases move-map
             (at lr 0) (at lr 1) (at lr 2) (cons new-line out-rev) chg2 (at lr 4) (at lr 5) (at lr 6) (at lr 7)))))))
 
 ;; Verifies all pre-scanned Markdown documents in deterministic order against pre-built caches.
-(def- verify-all-scanned-docs ((root str) (sdocs (list any)) (aliases AliasMap)
+(def- verify-all-scanned-docs ((root str) (sdocs (list any)) (aliases AliasMap) (move-map MoveMap)
                                (idx-cache FileIdxCache) (slug-cache SlugCache) (path-cache PathCache)
                                (updates-rev (list any)) (errs-rev StrList) (drifts-rev StrList)
                                (bench-drifts-rev StrList) (link-cnt i64)) -> (vec any) (!fs-ro !try)
@@ -2088,28 +2292,28 @@
            (doc-rel (at sd 1)))
       (cond
         ((eq tag 'err)
-         (verify-all-scanned-docs root (cdr sdocs) aliases idx-cache slug-cache path-cache updates-rev
+         (verify-all-scanned-docs root (cdr sdocs) aliases move-map idx-cache slug-cache path-cache updates-rev
            (cons (cat "[ERROR] " doc-rel ": " (at sd 2)) errs-rev)
            drifts-rev bench-drifts-rev link-cnt))
         ((eq tag 'read-err)
-         (verify-all-scanned-docs root (cdr sdocs) aliases idx-cache slug-cache path-cache updates-rev
+         (verify-all-scanned-docs root (cdr sdocs) aliases move-map idx-cache slug-cache path-cache updates-rev
            (cons (cat "[ERROR] " doc-rel ": failed to read file") errs-rev)
            drifts-rev bench-drifts-rev link-cnt))
         (t
          (let* ((raw-doc (at sd 2))
                 (eol (at sd 3))
                 (had-nl (at sd 4))
-                (res (verify-scanned-lines root doc-rel (at sd 5) 1 aliases
+                (res (verify-scanned-lines root doc-rel (at sd 5) 1 aliases move-map
                        idx-cache slug-cache path-cache nil 0 errs-rev drifts-rev bench-drifts-rev link-cnt))
                 (chg (at res 4))
                 (upd2 (if (fx> chg 0)
                         (cons (vec doc-rel raw-doc (rejoin-lines (at res 3) eol had-nl) chg) updates-rev)
                         updates-rev)))
-           (verify-all-scanned-docs root (cdr sdocs) aliases (at res 0) (at res 1) (at res 2)
+           (verify-all-scanned-docs root (cdr sdocs) aliases move-map (at res 0) (at res 1) (at res 2)
              upd2 (at res 5) (at res 6) (at res 7) (at res 8))))))))
 
 ;; Processes all target Markdown files via 3-pass pre-scan, pure pmap-vec parallel indexing, and ordered verification.
-(def- process-all-docs ((root str) (docs StrList) (aliases AliasMap)) -> (vec any) (!fs-ro !try)
+(def- process-all-docs ((root str) (docs StrList) (aliases AliasMap) (move-map MoveMap)) -> (vec any) (!fs-ro !try)
   (let* ((pre (prescan-all-docs root docs (map) (map) (map) (map) nil))
          (sdocs (at pre 0))
          (path-cache (at pre 1))
@@ -2117,7 +2321,7 @@
          (need-md (at pre 3))
          (need-src (at pre 4))
          (caches (build-parallel-caches need-md need-src doc-raws)))
-    (verify-all-scanned-docs root sdocs aliases (car caches) (cdr caches) path-cache nil nil nil nil 0)))
+    (verify-all-scanned-docs root sdocs aliases move-map (car caches) (cdr caches) path-cache nil nil nil nil 0)))
 
 ;; Prints every diagnostic line in xs to stderr.
 (def- print-err-lines ((xs StrList)) !io
@@ -2161,7 +2365,7 @@
           (apply-writes (cdr updates) quiet (fx+ n-links chg)))))))
 
 ;; Executes the full check or synchronization pipeline for the resolved repository root.
-(def- run-sync ((root str) (check-mode bool) (quiet bool)) -> i64 (!io !fs !try)
+(def- run-sync ((root str) (check-mode bool) (quiet bool) (move-map MoveMap)) -> i64 (!io !fs !try)
   (let ((docs-r (discover-doc-files root)))
     (if (not (eq (at docs-r 0) 'ok))
       (progn
@@ -2173,7 +2377,7 @@
             (print-err (cat "ERROR: no target documentation files found under " root))
             1)
           (let* ((aliases (builtin-alias-map))
-                 (res (process-all-docs root docs aliases))
+                 (res (process-all-docs root docs aliases move-map))
                  (updates (at res 0))
                  (errs (at res 1))
                  (drifts (at res 2))
@@ -2261,6 +2465,7 @@
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((specs (list
                   (list "root" 'str nil nil "Repository root directory (default: auto-detected repo root)")
+                  (list "move-map" 'str nil nil "S-expression (move-map (\"old\" \"sym\" \"new\") ...) file for cross-file link relocation")
                   (list "check" 'flag nil nil "Verify all doc links without writing files (exit 1 on drift or errors)")
                   (list "quiet" 'flag "-q" nil "Suppress routine [OK] status output")))
          (usage (cli/format-usage "sync-doc-links.aln"
@@ -2292,4 +2497,10 @@
                    (progn
                      (print-err (cat "ERROR: --root is not a directory: " root))
                      1)
-                   (run-sync root (not (null (get opts "check"))) (not (null (get opts "quiet"))))))))))))))
+                   (let* ((mm-path (get opts "move-map"))
+                          (mm-r (if (null mm-path) (cons 'ok (empty-move-map)) (load-move-map mm-path))))
+                     (if (not (eq (car mm-r) 'ok))
+                       (progn
+                         (print-err (cat "ERROR: " (cdr mm-r)))
+                         1)
+                       (run-sync root (not (null (get opts "check"))) (not (null (get opts "quiet"))) (cdr mm-r))))))))))))))
