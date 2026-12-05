@@ -20,9 +20,10 @@
 
 ;; Scan candidate executable paths.
 (def find-tool-in ((paths (list str))) -> (? str) !fs-ro
-  (if (null paths)
-    nil
-    (if (sh/exec-p (car paths)) (car paths) (find-tool-in (cdr paths)))))
+  (cond
+    ((null paths) nil)
+    ((sh/exec-p (car paths)) (car paths))
+    (t (find-tool-in (cdr paths)))))
 
 ;; Freeze a reproducer bundle directory on failure and print REPRO_DIR / FAILURE_SIG markers.
 (def freeze-repro ((repro-root str) (seed i64) (tag str) (aln-src str) (c-src str) (cmd-str str) (out-s str) (err-s str)) -> str (!io !fs)
@@ -230,37 +231,39 @@
            (ext (cond (is-wasm ".wasm") ((s/contains tgt "windows") ".obj") (t ".o")))
            (out-p (cat scratch "/xval_" tgt ext))
            (cr (sh/exec-cmd (list alien-bin "--target" tgt "--out-obj" out-p "--lib" "-O2" "--file" src-p) "")))
-      (if (not (fx= (at cr 0) 0))
-        (progn
-          (print (cat "  [SKIP] structural " tgt ": fail-closed"))
-          (validate-targets-loop alien-bin readobj node-bin src-p aln-src scratch repro-root seed (cdr tgts) pass fail (fx+ skip 1)))
-        (if is-wasm
-          (if (null node-bin)
-            (progn
-              (print (cat "  [SKIP] wasm validate " tgt ": node not found"))
-              (validate-targets-loop alien-bin readobj node-bin src-p aln-src scratch repro-root seed (cdr tgts) pass fail (fx+ skip 1)))
-            (let* ((v-cmd (list node-bin "-e" (cat "const fs=require('fs'); if(!WebAssembly.validate(fs.readFileSync('" out-p "'))) process.exit(1);")))
-                   (vr (sh/exec-cmd v-cmd "")))
-              (if (fx= (at vr 0) 0)
-                (progn
-                  (print (cat "  [PASS] WebAssembly.validate " tgt))
-                  (validate-targets-loop alien-bin readobj node-bin src-p aln-src scratch repro-root seed (cdr tgts) (fx+ pass 1) fail skip))
-                (progn
-                  (freeze-repro repro-root seed (cat "wasm_val_" tgt) aln-src "" (string-join v-cmd " ") (at vr 1) (at vr 2))
-                  (validate-targets-loop alien-bin readobj node-bin src-p aln-src scratch repro-root seed (cdr tgts) pass (fx+ fail 1) skip)))))
-          (if (null readobj)
-            (progn
-              (print (cat "  [SKIP] llvm-readobj " tgt ": llvm-readobj not found"))
-              (validate-targets-loop alien-bin readobj node-bin src-p aln-src scratch repro-root seed (cdr tgts) pass fail (fx+ skip 1)))
-            (let* ((r-cmd (list readobj "--file-headers" "--sections" "--relocations" out-p))
-                   (rr (sh/exec-cmd r-cmd "")))
-              (if (fx= (at rr 0) 0)
-                (progn
-                  (print (cat "  [PASS] llvm-readobj " tgt))
-                  (validate-targets-loop alien-bin readobj node-bin src-p aln-src scratch repro-root seed (cdr tgts) (fx+ pass 1) fail skip))
-                (progn
-                  (freeze-repro repro-root seed (cat "readobj_" tgt) aln-src "" (string-join r-cmd " ") (at rr 1) (at rr 2))
-                  (validate-targets-loop alien-bin readobj node-bin src-p aln-src scratch repro-root seed (cdr tgts) pass (fx+ fail 1) skip))))))))))
+      (cond
+        ((not (fx= (at cr 0) 0))
+         (progn
+           (print (cat "  [SKIP] structural " tgt ": fail-closed"))
+           (validate-targets-loop alien-bin readobj node-bin src-p aln-src scratch repro-root seed (cdr tgts) pass fail (fx+ skip 1))))
+        (is-wasm
+         (if (null node-bin)
+           (progn
+             (print (cat "  [SKIP] wasm validate " tgt ": node not found"))
+             (validate-targets-loop alien-bin readobj node-bin src-p aln-src scratch repro-root seed (cdr tgts) pass fail (fx+ skip 1)))
+           (let* ((v-cmd (list node-bin "-e" (cat "const fs=require('fs'); if(!WebAssembly.validate(fs.readFileSync('" out-p "'))) process.exit(1);")))
+                  (vr (sh/exec-cmd v-cmd "")))
+             (if (fx= (at vr 0) 0)
+               (progn
+                 (print (cat "  [PASS] WebAssembly.validate " tgt))
+                 (validate-targets-loop alien-bin readobj node-bin src-p aln-src scratch repro-root seed (cdr tgts) (fx+ pass 1) fail skip))
+               (progn
+                 (freeze-repro repro-root seed (cat "wasm_val_" tgt) aln-src "" (string-join v-cmd " ") (at vr 1) (at vr 2))
+                 (validate-targets-loop alien-bin readobj node-bin src-p aln-src scratch repro-root seed (cdr tgts) pass (fx+ fail 1) skip))))))
+        ((null readobj)
+         (progn
+           (print (cat "  [SKIP] llvm-readobj " tgt ": llvm-readobj not found"))
+           (validate-targets-loop alien-bin readobj node-bin src-p aln-src scratch repro-root seed (cdr tgts) pass fail (fx+ skip 1))))
+        (t
+         (let* ((r-cmd (list readobj "--file-headers" "--sections" "--relocations" out-p))
+                (rr (sh/exec-cmd r-cmd "")))
+           (if (fx= (at rr 0) 0)
+             (progn
+               (print (cat "  [PASS] llvm-readobj " tgt))
+               (validate-targets-loop alien-bin readobj node-bin src-p aln-src scratch repro-root seed (cdr tgts) (fx+ pass 1) fail skip))
+             (progn
+               (freeze-repro repro-root seed (cat "readobj_" tgt) aln-src "" (string-join r-cmd " ") (at rr 1) (at rr 2))
+               (validate-targets-loop alien-bin readobj node-bin src-p aln-src scratch repro-root seed (cdr tgts) pass (fx+ fail 1) skip)))))))))
 
 ;; Parse flag value from CLI args.
 (def parse-flag ((args (list str)) (flag str) (default-val str)) -> str
@@ -320,38 +323,37 @@
              (x-res (validate-targets-loop alien-bin readobj node-bin x-path x-src scratch repro-root seed tgts 0 0 0))
              (x-pass (nth 0 x-res))
              (x-fail (nth 1 x-res))
-             (x-skip (nth 2 x-res)))
-
-        ;; 3. Native vs Wasm32 differential execution check (runs automatically once wasm32 emits).
-        (let* ((wasm-p (cat scratch "/xval_wasm32-unknown-unknown.wasm"))
-               (w-fail
-                 (if (or (not (sh/file-p wasm-p)) (null node-bin))
-                   (progn (print "  [SKIP] native vs wasm32 differential: wasm32 backend unavailable") 0)
-                   (let* ((d-cmd (list node-bin "-e"
-                                       (cat "const fs=require('fs'); WebAssembly.instantiate(fs.readFileSync('" wasm-p "'),{}).then(r=>{const v=r.instance.exports.xval_add(19n,23n); if(v!==42n) process.exit(1);});")))
-                          (dr (sh/exec-cmd d-cmd "")))
-                     (if (fx= (at dr 0) 0)
-                       (progn (print "  [PASS] native vs wasm32 differential") 0)
-                       (progn
-                         (freeze-repro repro-root seed "wasm_diff" x-src "" (string-join d-cmd " ") (at dr 1) (at dr 2))
-                         1)))))
-               ;; 4. alien-ir-verify and alien-air-eval invariant checks.
-               (ir-fail
-                 (if (not (sh/exec-p ir-verify))
-                   (progn (print "  [SKIP] alien-ir-verify: build/alien-ir-verify not found") 0)
-                   (let ((ir (sh/exec-cmd (list ir-verify "--file" x-path) "")))
-                     (if (fx= (at ir 0) 0)
-                       (progn (print "  [PASS] alien-ir-verify") 0)
-                       (progn (freeze-repro repro-root seed "ir_verify" x-src "" ir-verify (at ir 1) (at ir 2)) 1)))))
-               (ae-fail
-                 (if (not (sh/exec-p air-eval))
-                   (progn (print "  [SKIP] alien-air-eval: build/alien-air-eval not found") 0)
-                   (let ((ae (sh/exec-cmd (list air-eval "--file" x-path) "")))
-                     (if (fx= (at ae 0) 0)
-                       (progn (print "  [PASS] alien-air-eval") 0)
-                       (progn (freeze-repro repro-root seed "air_eval" x-src "" air-eval (at ae 1) (at ae 2)) 1)))))
-               (tot-fail (fx+ (fx+ ffi-fail x-fail) (fx+ w-fail (fx+ ir-fail ae-fail)))))
-          (print (cat "=== FUZZ ORACLE SUMMARY: FFI_PASS=" (str ffi-pass)
-                      " STRUCT_PASS=" (str x-pass) " STRUCT_SKIP=" (str x-skip)
-                      " TOTAL_FAIL=" (str tot-fail) " ==="))
-          (if (fx= tot-fail 0) 0 1))))))
+             (x-skip (nth 2 x-res))
+             ;; 3. Native vs Wasm32 differential execution check (runs automatically once wasm32 emits).
+             (wasm-p (cat scratch "/xval_wasm32-unknown-unknown.wasm"))
+             (w-fail
+               (if (or (not (sh/file-p wasm-p)) (null node-bin))
+                 (progn (print "  [SKIP] native vs wasm32 differential: wasm32 backend unavailable") 0)
+                 (let* ((d-cmd (list node-bin "-e"
+                                     (cat "const fs=require('fs'); WebAssembly.instantiate(fs.readFileSync('" wasm-p "'),{}).then(r=>{const v=r.instance.exports.xval_add(19n,23n); if(v!==42n) process.exit(1);});")))
+                        (dr (sh/exec-cmd d-cmd "")))
+                   (if (fx= (at dr 0) 0)
+                     (progn (print "  [PASS] native vs wasm32 differential") 0)
+                     (progn
+                       (freeze-repro repro-root seed "wasm_diff" x-src "" (string-join d-cmd " ") (at dr 1) (at dr 2))
+                       1)))))
+             ;; 4. alien-ir-verify and alien-air-eval invariant checks.
+             (ir-fail
+               (if (not (sh/exec-p ir-verify))
+                 (progn (print "  [SKIP] alien-ir-verify: build/alien-ir-verify not found") 0)
+                 (let ((ir (sh/exec-cmd (list ir-verify "--file" x-path) "")))
+                   (if (fx= (at ir 0) 0)
+                     (progn (print "  [PASS] alien-ir-verify") 0)
+                     (progn (freeze-repro repro-root seed "ir_verify" x-src "" ir-verify (at ir 1) (at ir 2)) 1)))))
+             (ae-fail
+               (if (not (sh/exec-p air-eval))
+                 (progn (print "  [SKIP] alien-air-eval: build/alien-air-eval not found") 0)
+                 (let ((ae (sh/exec-cmd (list air-eval "--file" x-path) "")))
+                   (if (fx= (at ae 0) 0)
+                     (progn (print "  [PASS] alien-air-eval") 0)
+                     (progn (freeze-repro repro-root seed "air_eval" x-src "" air-eval (at ae 1) (at ae 2)) 1)))))
+             (tot-fail (fx+ (fx+ ffi-fail x-fail) (fx+ w-fail (fx+ ir-fail ae-fail)))))
+        (print (cat "=== FUZZ ORACLE SUMMARY: FFI_PASS=" (str ffi-pass)
+                    " STRUCT_PASS=" (str x-pass) " STRUCT_SKIP=" (str x-skip)
+                    " TOTAL_FAIL=" (str tot-fail) " ==="))
+        (if (fx= tot-fail 0) 0 1)))))
