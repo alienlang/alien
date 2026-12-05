@@ -5820,22 +5820,6 @@
          (a1 (xa-macho-push-str-loop s 0 take acc)))
     (xa-macho-push-zeros (fx- width take) a1)))
 
-;; Push a NUL-terminated ASCII string onto a reversed byte accumulator.
-(def xa-macho-push-cstr (s acc)
-  (cons 0 (xa-macho-push-str-loop s 0 (len s) acc)))
-
-;; Push a list of byte integers onto a reversed byte accumulator.
-(def xa-macho-push-byte-list (bs acc)
-  (if (null bs)
-    acc
-    (xa-macho-push-byte-list (cdr bs) (cons (fxand (car bs) 255) acc))))
-
-;; Push a vector of byte integers onto a reversed byte accumulator.
-(def xa-macho-push-byte-vec (v i n acc)
-  (if (fx>= i n)
-    acc
-    (xa-macho-push-byte-vec v (fx+ i 1) n (cons (fxand (vec-ref v i) 255) acc))))
-
 ;; Convert a vector of byte integers into a plain list of byte integers.
 (def xa-macho-vec-to-list-loop (v i n acc)
   (if (fx>= i n)
@@ -5857,26 +5841,68 @@
     ((pairp bs) bs)
     (t (error "xa-obj-macho-emit: section bytes must be list, vec, or string"))))
 
-;; Record an 8-byte little-endian 64-bit patch into an immutable offset->byte map.
-(def xa-macho-patch-u64-map (pm off val)
-  (let* ((lo (fxand val 4294967295))
-         (hi (fxand (fxshr val 32) 4294967295))
-         (p0 (put pm off (fxand lo 255)))
-         (p1 (put p0 (fx+ off 1) (fxand (fxshr lo 8) 255)))
-         (p2 (put p1 (fx+ off 2) (fxand (fxshr lo 16) 255)))
-         (p3 (put p2 (fx+ off 3) (fxand (fxshr lo 24) 255)))
-         (p4 (put p3 (fx+ off 4) (fxand hi 255)))
-         (p5 (put p4 (fx+ off 5) (fxand (fxshr hi 8) 255)))
-         (p6 (put p5 (fx+ off 6) (fxand (fxshr hi 16) 255))))
-    (put p6 (fx+ off 7) (fxand (fxshr hi 24) 255))))
+;; Close a reversed block of small byte strings into one string pushed onto the reversed done list (no-op when empty).
+(def xa-macho-close-blk (blk done)
+  (if (null blk) done (cons (bytes-concat (reverse blk)) done)))
 
-;; Push a byte list onto a reversed byte accumulator, applying any byte overrides from patch-map.
-(def xa-macho-push-patched-bytes (bs idx pm acc)
-  (if (null bs)
-    acc
-    (let ((ov (if (null pm) nil (get pm idx))))
-      (xa-macho-push-patched-bytes (cdr bs) (fx+ idx 1) pm
-        (cons (fxand (if (null ov) (car bs) ov) 255) acc)))))
+;; Join a reversed list of finished chunk strings into one flat string ("" when empty).
+(def xa-macho-join-done (done)
+  (if (null done) "" (bytes-concat (reverse done))))
+
+;; Convert a byte-integer list into a flat string, packing 4 bytes per chunk and closing a 4 KiB block every 1024 chunks
+;; so the transient garbage stays bounded and only flat strings stay live (avoids OOM on multi-MB sections).
+(def xa-macho-blist-str-loop (bs blk nblk done)
+  (cond
+    ((null bs) (xa-macho-join-done (xa-macho-close-blk blk done)))
+    ((fx>= nblk 1024) (xa-macho-blist-str-loop bs nil 0 (xa-macho-close-blk blk done)))
+    ((and (not (null (cdr bs))) (not (null (cddr bs))) (not (null (cdr (cddr bs)))))
+     (let ((w (fxor (fxand (car bs) 255)
+                (fxor (fxshl (fxand (cadr bs) 255) 8)
+                  (fxor (fxshl (fxand (car (cddr bs)) 255) 16)
+                        (fxshl (fxand (cadr (cddr bs)) 255) 24))))))
+       (xa-macho-blist-str-loop (cddr (cddr bs)) (cons (bytes-u32 w) blk) (fx+ nblk 1) done)))
+    (t (xa-macho-blist-str-loop (cdr bs) (cons (bytes-byte (fxand (car bs) 255)) blk) (fx+ nblk 1) done))))
+
+;; Convert raw section bytes (list of ints, vector of ints, or string) into a flat string.
+(def xa-macho-bytes-str (bs)
+  (cond
+    ((null bs) "")
+    ((stringp bs) bs)
+    ((vecp bs) (xa-macho-blist-str-loop (xa-macho-vec-to-list-loop bs 0 (vec-len bs) nil) nil 0 nil))
+    ((pairp bs) (xa-macho-blist-str-loop bs nil 0 nil))
+    (t (error "xa-obj-macho-emit: section bytes must be list, vec, or string"))))
+
+;; Return a string of n zero bytes (n is a small alignment pad).
+(def xa-macho-zeros-str (n)
+  (xa-macho-blist-str-loop (xa-macho-push-zeros n nil) nil 0 nil))
+
+;; Return the 8-byte little-endian encoding of a 64-bit value (two's complement for negative addends).
+(def xa-macho-u64-str (v)
+  (bytes-concat (list (bytes-u32 (fxand v 4294967295)) (bytes-u32 (fxand (fxshr v 32) 4294967295)))))
+
+;; Convert __data bytes into a flat string, writing each ascending (off . addend) relocation patch as an 8-byte
+;; little-endian addend over the original bytes. Overlapping data relocations fail closed.
+(def xa-macho-data-str-loop (bs idx pats blk nblk done)
+  (cond
+    ((and (not (null pats)) (fx< (car (car pats)) idx))
+     (error (cat "xa-obj-macho-emit: overlapping .data relocations at offset " (str (car (car pats))))))
+    ((null bs) (xa-macho-join-done (xa-macho-close-blk blk done)))
+    ((fx>= nblk 1024) (xa-macho-data-str-loop bs idx pats nil 0 (xa-macho-close-blk blk done)))
+    ((and (not (null pats)) (fx= (car (car pats)) idx))
+     (xa-macho-data-str-loop (xa-macho-list-drop bs 8) (fx+ idx 8) (cdr pats)
+       (cons (xa-macho-u64-str (cdr (car pats))) blk) (fx+ nblk 1) done))
+    ((and (or (null pats) (fx>= (car (car pats)) (fx+ idx 4)))
+          (not (null (cdr bs))) (not (null (cddr bs))) (not (null (cdr (cddr bs)))))
+     (let ((w (fxor (fxand (car bs) 255)
+                (fxor (fxshl (fxand (cadr bs) 255) 8)
+                  (fxor (fxshl (fxand (car (cddr bs)) 255) 16)
+                        (fxshl (fxand (cadr (cddr bs)) 255) 24))))))
+       (xa-macho-data-str-loop (cddr (cddr bs)) (fx+ idx 4) pats (cons (bytes-u32 w) blk) (fx+ nblk 1) done)))
+    (t (xa-macho-data-str-loop (cdr bs) (fx+ idx 1) pats (cons (bytes-byte (fxand (car bs) 255)) blk) (fx+ nblk 1) done))))
+
+;; Drop the first n elements of a list (fewer when the list is shorter).
+(def xa-macho-list-drop (xs n)
+  (if (or (null xs) (fx<= n 0)) xs (xa-macho-list-drop (cdr xs) (fx- n 1))))
 
 ;; Deduplicate and sort a list of strings in ascending lexicographic order (insertion/merge helper).
 (def xa-macho-dedup-strs-loop (xs seen acc)
@@ -6101,10 +6127,11 @@
                  (cons (cons off w-lo) acc1))))
             (t (error (cat "xa-obj-macho-emit: unsupported AArch64 text reloc kind: " (str kind))))))))))
 
-;; Encode all .data 64-bit pointer relocations into ARM64_RELOC_UNSIGNED pairs and record addend patches.
+;; Encode all .data 64-bit pointer relocations into ARM64_RELOC_UNSIGNED pairs and collect (off . addend) patches;
+;; returns (ascending-patches . descending-relocs).
 (def xa-macho-encode-drelocs (drelocs data-sz loc-map ext-map pm acc)
   (if (null drelocs)
-    (cons pm (xa-macho-sort-relocs-desc (reverse acc)))
+    (cons (reverse (xa-macho-sort-relocs-desc (reverse pm))) (xa-macho-sort-relocs-desc (reverse acc)))
     (let* ((r (car drelocs))
            (off (xa-obj-dr-off r))
            (skind (xa-obj-dr-skind r))
@@ -6114,24 +6141,25 @@
         (error (cat "xa-obj-macho-emit: invalid .data reloc offset " (str off) " for " (str sname)))
         (let* ((tgt (xa-macho-resolve-target skind sname loc-map ext-map))
                (sidx (car tgt))
-               (pm1 (xa-macho-patch-u64-map pm off addend))
+               (pm1 (cons (cons off addend) pm))
                (w1 (xa-macho-reloc-word1 sidx 0 3 1 0)))
           (xa-macho-encode-drelocs (cdr drelocs) data-sz loc-map ext-map pm1
             (cons (cons off w1) acc)))))))
 
 ;; Build the NUL-terminated string table and assign n_strx offsets to each symbol record (name n_type n_sect n_value).
+;; str-acc is a reversed list of chunk strings; returns (size flat-string nlists).
 (def xa-macho-build-strtab (syms cur-off str-acc nlist-acc)
   (if (null syms)
     (let* ((pad (fx- (xa-macho-align-up cur-off 8) cur-off))
-           (str-acc2 (xa-macho-push-zeros pad str-acc)))
-      (list (fx+ cur-off pad) str-acc2 (reverse nlist-acc)))
+           (str-acc2 (cons (xa-macho-zeros-str pad) str-acc)))
+      (list (fx+ cur-off pad) (bytes-concat (reverse str-acc2)) (reverse nlist-acc)))
     (let* ((s (car syms))
            (nm (nth 0 s))
            (nty (nth 1 s))
            (nsec (nth 2 s))
            (nval (nth 3 s))
            (slen (fx+ (len nm) 1))
-           (str-acc1 (xa-macho-push-cstr nm str-acc)))
+           (str-acc1 (cons (bytes-byte 0) (cons nm str-acc))))
       (xa-macho-build-strtab (cdr syms) (fx+ cur-off slen) str-acc1
         (cons (list cur-off nty nsec nval) nlist-acc)))))
 
@@ -6151,28 +6179,33 @@
     (xa-macho-push-u32 0)
     (xa-macho-push-u32 0)))
 
-;; Push a list of Mach-O relocation_info (r_address . r_word1) pairs onto the reversed byte accumulator.
-(def xa-macho-push-relocs (rels acc)
-  (if (null rels)
-    acc
-    (let ((r (car rels)))
-      (xa-macho-push-relocs (cdr rels)
-        (xa-macho-push-u32 (cdr r) (xa-macho-push-u32 (car r) acc))))))
+;; Encode Mach-O relocation_info (r_address . r_word1) pairs as a flat string in bounded 512-entry blocks.
+(def xa-macho-relocs-str-loop (rels blk nblk done)
+  (cond
+    ((null rels) (xa-macho-join-done (xa-macho-close-blk blk done)))
+    ((fx>= nblk 512) (xa-macho-relocs-str-loop rels nil 0 (xa-macho-close-blk blk done)))
+    (t (let ((r (car rels)))
+         (xa-macho-relocs-str-loop (cdr rels)
+           (cons (bytes-u32 (fxand (cdr r) 4294967295)) (cons (bytes-u32 (fxand (car r) 4294967295)) blk))
+           (fx+ nblk 1) done)))))
 
-;; Push a list of nlist_64 records (n_strx n_type n_sect n_value) onto the reversed byte accumulator.
-(def xa-macho-push-nlists (nlists acc)
-  (if (null nlists)
-    acc
-    (let ((nl (car nlists)))
-      (xa-macho-push-nlists (cdr nlists)
-        (->> acc
-          (xa-macho-push-u32 (nth 0 nl))
-          (xa-macho-push-u8 (nth 1 nl))
-          (xa-macho-push-u8 (nth 2 nl))
-          (xa-macho-push-u16 0)
-          (xa-macho-push-u64 (nth 3 nl)))))))
+;; Encode nlist_64 records (n_strx n_type n_sect n_value) as a flat string in bounded 512-entry blocks.
+(def xa-macho-nlists-str-loop (nlists blk nblk done)
+  (cond
+    ((null nlists) (xa-macho-join-done (xa-macho-close-blk blk done)))
+    ((fx>= nblk 512) (xa-macho-nlists-str-loop nlists nil 0 (xa-macho-close-blk blk done)))
+    (t (let ((nl (car nlists)))
+         (xa-macho-nlists-str-loop (cdr nlists)
+           (cons (xa-macho-u64-str (nth 3 nl))
+             (cons (bytes-byte 0)
+               (cons (bytes-byte 0)
+                 (cons (bytes-byte (fxand (nth 2 nl) 255))
+                   (cons (bytes-byte (fxand (nth 1 nl) 255))
+                     (cons (bytes-u32 (fxand (nth 0 nl) 4294967295)) blk))))))
+           (fx+ nblk 1) done)))))
 
-;; Emit a standard Mach-O 64-bit ARM64 relocatable object (MH_OBJECT) byte list from an ObjBundle.
+;; Emit a standard Mach-O 64-bit ARM64 relocatable object (MH_OBJECT) from an ObjBundle as one flat byte string
+;; (sections are packed into bounded string blocks, never one cons cell per output byte).
 (def xa-obj-macho-emit (bundle)
   (let* ((arch (xa-obj-b-arch bundle))
          (os (xa-obj-b-os bundle))
@@ -6183,9 +6216,9 @@
          (minos (if (and (numberp minos0) (fx> minos0 0)) minos0 (xa-macho-default-minos os)))
          (sdk0 (xa-obj-b-sdk bundle))
          (sdk (if (and (numberp sdk0) (fx> sdk0 0)) sdk0 0))
-         (text-bs (xa-macho-norm-bytes-list (xa-obj-b-text bundle)))
+         (text-str (xa-macho-bytes-str (xa-obj-b-text bundle)))
          (data-bs (xa-macho-norm-bytes-list (xa-obj-b-data bundle)))
-         (text-sz (xa-list-len text-bs))
+         (text-sz (len text-str))
          (data-sz (xa-list-len data-bs))
          (bss-sz (let ((b (xa-obj-b-bss bundle))) (if (and (numberp b) (fx> b 0)) b 0)))
          ;; Layout offsets: header(32) + cmds(440) = 472 -> pad 8B -> 480
@@ -6216,8 +6249,8 @@
          (all-syms (xa-append-fast loc-syms (xa-append-fast glob-syms ext-syms)))
          ;; Encode & validate relocations (descending r_address, ADDEND before PAGE21/PAGEOFF12)
          (trel-enc (xa-macho-encode-trelocs (xa-obj-b-trelocs bundle) text-sz loc-map ext-map nil))
-         (drel-res (xa-macho-encode-drelocs (xa-obj-b-drelocs bundle) data-sz loc-map ext-map (map) nil))
-         (data-pm (car drel-res))
+         (drel-res (xa-macho-encode-drelocs (xa-obj-b-drelocs bundle) data-sz loc-map ext-map nil nil))
+         (data-pats (car drel-res))
          (drel-enc (cdr drel-res))
          (n-trel (xa-list-len trel-enc))
          (n-drel (xa-list-len drel-enc))
@@ -6231,9 +6264,9 @@
          (sym-off (xa-macho-align-up (fx+ drel-base (fx* n-drel 8)) 8))
          (str-off (fx+ sym-off (fx* nsyms 16)))
          ;; Build string table (starts with leading NUL byte) & nlist_64 entries
-         (st-res (xa-macho-build-strtab all-syms 1 (list 0) nil))
+         (st-res (xa-macho-build-strtab all-syms 1 (list (bytes-byte 0)) nil))
          (str-sz (nth 0 st-res))
-         (str-bytes-rev (nth 1 st-res))
+         (str-bytes (nth 1 st-res))
          (nlists (nth 2 st-res))
          ;; Emit mach_header_64 (32 B)
          (a0 (->> nil
@@ -6290,20 +6323,19 @@
                (xa-macho-push-u32 after-glob) ;; iundefsym
                (xa-macho-push-u32 n-undef)    ;; nundefsym
                (xa-macho-push-zeros 48)))     ;; remaining 12 u32 fields = 0
-         ;; 8-byte pad from 472 -> 480, then __text, pad to align16, __data, align8 pad
-         (a6 (->> a5
-               (xa-macho-push-zeros 8)
-               (xa-macho-push-byte-list text-bs)
-               (xa-macho-push-zeros text-pad)
-               (xa-macho-push-patched-bytes data-bs 0 data-pm)
-               (xa-macho-push-zeros rel-pad))))
-    ;; Relocations, nlist_64 symbol table, and string table
-    (->> a6
-      (xa-macho-push-relocs trel-enc)
-      (xa-macho-push-relocs drel-enc)
-      (xa-macho-push-nlists nlists)
-      (xa-append-fast str-bytes-rev)
-      reverse)))
+         ;; 8-byte pad from 472 -> 480
+         (hdr-str (xa-macho-blist-str-loop (reverse (xa-macho-push-zeros 8 a5)) nil 0 nil)))
+    ;; __text, pad to align16, __data (addend-patched), align8 pad, relocations, nlist_64 symbols, string table
+    (bytes-concat
+      (list hdr-str
+            text-str
+            (xa-macho-zeros-str text-pad)
+            (xa-macho-data-str-loop data-bs 0 data-pats nil 0 nil)
+            (xa-macho-zeros-str rel-pad)
+            (xa-macho-relocs-str-loop trel-enc nil 0 nil)
+            (xa-macho-relocs-str-loop drel-enc nil 0 nil)
+            (xa-macho-nlists-str-loop nlists nil 0 nil)
+            str-bytes))))
 
 ;;; src/xa_obj_coff.aln -- PE/COFF x86-64 Relocatable Object (.obj) Emitter with .pdata/.xdata SEH Unwind
 ;;; Stage-0 compliant, pure Alien, zero external assembler/linker dependencies.
@@ -44982,7 +45014,8 @@
                  (p i64 (if (!= addr 0) (call "rt_pal_sockaddr_to_darwin" addr addrlen sa_i) 0))
                  (dfl0 i64 (and flags -16449)) ;; strip Linux MSG_NOSIGNAL=0x4000 and MSG_DONTWAIT=0x40
                  (dfl i64 (if (!= (and flags 64) 0) (or dfl0 128) dfl0))
-                 (rc i64 (call-ext-raw "sendto" 0 fd buf n dfl p addrlen)))
+                 (dlen i64 (if (!= p 0) (call "rt_pal_sockaddr_len_darwin" p addrlen) 0))
+                 (rc i64 (call-ext-raw "sendto" 0 fd buf n dfl p dlen)))
             (if (< rc 0) (tailcall "rt_pal_neg_errno"))
             (ret rc)))
         (portable
@@ -45033,7 +45066,9 @@
       (if (== optname 9) (ret 8))        ;; SO_KEEPALIVE
       (if (== optname 10) (ret 256))     ;; SO_OOBINLINE (0x100)
       (if (== optname 13) (ret 4224))    ;; SO_LINGER -> SO_LINGER_SEC (0x1080, seconds like Linux)
-      (if (== optname 15) (ret 512))     ;; SO_REUSEPORT (0x200)
+      ;; SO_REUSEPORT (0x200). XNU has no SO_REUSEPORT_LB (that is FreeBSD's 0x10000): Darwin shares the port
+      ;; but does not load-balance accepts across listeners, so one listener may take every connection.
+      (if (== optname 15) (ret 512))
       (if (== optname 18) (ret 4100))    ;; SO_RCVLOWAT (0x1004)
       (if (== optname 19) (ret 4099))    ;; SO_SNDLOWAT (0x1003)
       (if (== optname 20) (ret 4102))    ;; SO_RCVTIMEO (0x1006)
@@ -45196,20 +45231,31 @@
           (tailcall "rt_pal_futex_wake" addr val))
         (ret -38)))
 
-    ;; Bridge Linux fcntl(fd, cmd, arg) to Apple variadic fcntl(2).
+    ;; Bridge Linux fcntl(fd, cmd, arg) to Apple variadic fcntl(2), translating every command the runtime issues.
+    ;; F_DUPFD/F_GETFD pass through, F_DUPFD_CLOEXEC 1030 -> 67, O_NONBLOCK/O_APPEND flags map both ways, others -EINVAL.
     (routine "rt_pal_sys_fcntl" ((fd i64) (cmd i64) (arg i64)) -> (i64)
       (attrs noguard)
       (impl
         (apple
-          (if (== cmd 2) (tailcall "rt_pal_fcntl_cloexec" fd))
-          (if (== cmd 3)
+          (let ((dcmd i64 (if (== cmd 1030) 67 (if (or (== cmd 0) (== cmd 1)) cmd -1))))
+            (if (>= dcmd 0)
+              (let ((rc i64 (sext i64 (trunc i32 (call-ext-raw "fcntl" 2 fd dcmd arg)))))
+                (if (< rc 0) (tailcall "rt_pal_neg_errno"))
+                (ret rc))))
+          (if (== cmd 2)
+            (let ((rc i64 (sext i64 (trunc i32 (call-ext-raw "fcntl" 2 fd 2 (and arg 1))))))
+              (if (< rc 0) (tailcall "rt_pal_neg_errno"))
+              (ret 0)))
+          (if (or (== cmd 3) (== cmd 4))
             (let ((fl i64 (sext i64 (trunc i32 (call-ext-raw "fcntl" 2 fd 3)))))
               (if (< fl 0) (tailcall "rt_pal_neg_errno"))
-              (ret (if (!= (and fl 4) 0) 2048 0))))
-          (if (== cmd 4) (tailcall "rt_pal_fcntl_nonblock" fd (if (!= (and arg 2048) 0) 1 0)))
-          (let ((rc i64 (sext i64 (trunc i32 (call-ext-raw "fcntl" 2 fd cmd arg)))))
-            (if (< rc 0) (tailcall "rt_pal_neg_errno"))
-            (ret rc)))
+              (if (== cmd 3)
+                (ret (or (and fl 3) (or (if (!= (and fl 4) 0) 2048 0) (if (!= (and fl 8) 0) 1024 0)))))
+              (let* ((nfl i64 (or (and fl -13) (or (if (!= (and arg 2048) 0) 4 0) (if (!= (and arg 1024) 0) 8 0))))
+                     (rc i64 (sext i64 (trunc i32 (call-ext-raw "fcntl" 2 fd 4 nfl)))))
+                (if (< rc 0) (tailcall "rt_pal_neg_errno"))
+                (ret 0))))
+          (ret -22))
         (portable
           (ret (sys fcntl fd cmd arg)))))
 
@@ -71853,7 +71899,11 @@
     ;;   * AArch64 (arch-id == 1): NEVER passes MAP_32BIT; always uses flags=34.
     ;;   * macOS: a 32 MiB MAP_JIT RWX region (rt_pal_jit_alloc) whose last 64 KiB (the node trailer, written before
     ;;     install) is remapped as ordinary RW memory, flagged at +33554344 for rt_w2s_install_jit; falls back to the
-    ;;     plain RW mapping when MAP_JIT is refused (hardened runtime without the allow-jit entitlement).
+    ;;     plain RW mapping when MAP_JIT is refused (hardened runtime without the allow-jit entitlement) or when XNU
+    ;;     refuses the overlay. Code and data must be contiguous, and XNU rejects MAP_JIT|MAP_FIXED (EINVAL in mmap()),
+    ;;     so the JIT region comes first and MAP_FIXED replaces its tail atomically: XNU's mmap overwrite path
+    ;;     (vm_map_enter -> vm_map_delete) has no used_for_jit restriction (only vm_map_copy_overwrite and mprotect
+    ;;     refuse JIT entries), and an unmap-then-remap would race other threads for the freed range.
     (routine "rt_w2s_jit_mmap" () -> (i64)
       (attrs noguard)
       (impl
@@ -213016,6 +213066,33 @@ zD U2 ^ !zD0 #AA
       (xa-obj-coff-emit bundle)
       (xa-obj-elf-emit bundle))))
 
+;; Shaker roots for a JIT host object: the JIT CLI entry points, every `rt_jit_symtab` candidate and the target of
+;; every builtin closure (all `rt_clo_*` are emitted), so JIT-compiled units, which link against the host runtime by
+;; name, find the full runtime, matching the `--out-elf` JIT build.
+(def xa-obj-a64-jit-roots (uses-jit-p roots)
+  (if uses-jit-p
+    (let ((bclo-tbl (xa-air-rt-bclo-table)))
+      (cons "rt_sandbox_worker_main"
+        (cons "rt_w2s_jit_cli_exec"
+          (cons "rt_w2s_jit_cli_cleanup"
+            (xa-be-a64-collect-bclo-flbls (map-keys bclo-tbl) bclo-tbl (xa-rev-prepend (xa-air-rt-jit-syms) roots))))))
+    roots))
+
+;; Add the labels of every IR list in `irs` to a membership map.
+(def xa-obj-a64-irs-label-set (irs m)
+  (if (null irs) m (xa-obj-a64-irs-label-set (cdr irs) (xa-obj-a64-label-set (car irs) m))))
+
+;; `rt_jit_symtab` entries for a JIT host object: every JIT candidate symbol defined by the runtime trampolines, runtime
+;; code, runtime data or .bss (the `--out-elf` rule), or nil for non-JIT objects, which keep the empty `(0, 0)` table.
+(def xa-obj-a64-jit-syms (uses-jit-p rt-lbl-map tramp-ir rt-irs rt-data0)
+  (if uses-jit-p
+    (let ((def-lbls (->> (put (map) "xa_bss_base" t)
+                      (xa-obj-a64-label-set tramp-ir)
+                      (xa-obj-a64-irs-label-set rt-irs)
+                      (xa-obj-a64-label-set rt-data0))))
+      (xa-air-rt-filter-defined-syms (xa-air-rt-jit-syms-from rt-lbl-map) def-lbls nil))
+    nil))
+
 ;; Emit AArch64 relocatable ELF64 or Apple Mach-O .o bytes from prepared cmod, user lmod, and target options.
 (def xa-obj-finish-a64 (cmod0 lmod top-fn fn-lbl-map data-map lib-p lib-pfx minos sdk exps exts tgt-desc nursery-bytes)
   (let* ((apple-p (xa-tgt-apple-p tgt-desc))
@@ -213024,7 +213101,9 @@ zD U2 ^ !zD0 #AA
          (bclo-flbls (xa-be-a64-collect-bclo-flbls bclo-refs0 bclo-tbl nil))
          (cbs (xa-ffi-collect-callbacks cmod0))
          (has-ffi (or (not (null exps)) (not (null exts)) (not (null cbs))))
-         (extra-roots (xa-obj-a64-darwin-main-roots apple-p lib-p (xa-obj-rt-roots-for cmod0 lib-p has-ffi bclo-flbls)))
+         (uses-jit-p (xa-air-rt-mod-uses-jit-p lmod))
+         (extra-roots (xa-obj-a64-jit-roots uses-jit-p
+                        (xa-obj-a64-darwin-main-roots apple-p lib-p (xa-obj-rt-roots-for cmod0 lib-p has-ffi bclo-flbls))))
          (rt-pr (xa-air-rt-shaken-mod-and-lbl-map-opts tgt-desc lmod extra-roots nil))
          (rt-mod (car rt-pr))
          (rt-lbl-map (cdr rt-pr))
@@ -213044,7 +213123,9 @@ zD U2 ^ !zD0 #AA
          (ipr (xa-be-a64-init-program-ir cmod3 top-fn fn-lbl-map))
          (modf (car ipr))
          (init-ir (cdr ipr))
-         (bclo-refs (xa-be-a64-merge-bclos bclo-refs1 (xa-air-rt-collect-bclo-refs nil modf)))
+         (bclo-refs (if uses-jit-p
+                      (map-keys bclo-tbl)
+                      (xa-be-a64-merge-bclos bclo-refs1 (xa-air-rt-collect-bclo-refs nil modf))))
          ;; Apple and Android drop the raw clone trampoline (Android: its msr TPIDR_EL0 would clobber Bionic's TLS).
          (tramp-ir (xa-append-fast (xa-obj-a64-rt-tramps (or apple-p (xa-tgt-android-p tgt-desc)) (or lib-p has-ffi))
                      (cdr pswap)))
@@ -213066,7 +213147,10 @@ zD U2 ^ !zD0 #AA
                      nil))
          (udata0 (xa-be-a64-x86data-to-a64-loop (xa-build-user-data modf) nil))
          (udata (if sa-p (xa-append-fast udata0 (xa-obj-a64-sa-anchor-data)) udata0))
-         (rt-split (xa-rt-bss-split (xa-append-fast (xa-be-a64-rt-data-for-opts bclo-refs nil) (xa-be-a64-rt-data-pal apple-p))
+         (rt-data-pal (xa-be-a64-rt-data-pal apple-p))
+         (jit-syms (xa-obj-a64-jit-syms uses-jit-p rt-lbl-map tramp-ir rt-irs
+                     (xa-append-fast (xa-be-a64-rt-data-for-opts bclo-refs nil) rt-data-pal)))
+         (rt-split (xa-rt-bss-split (xa-append-fast (xa-be-a64-rt-data-for-opts bclo-refs jit-syms) rt-data-pal)
                      'lbl
                      'zeros))
          (data-all (xa-append-fast (car rt-split) udata))
@@ -234363,7 +234447,7 @@ zD U2 ^ !zD0 #AA
                   (cbs (xa-ffi-collect-callbacks cmod0b))
                   (has-ffi (or (not (null exps)) (not (null exts)) (not (null cbs))))
                   (extra-roots (xa-obj-a64-darwin-main-roots apple-p lib-p1
-                                 (xa-append-fast u-refs (xa-obj-rt-extra-roots lib-p1 has-ffi bclo-flbls))))
+                                 (xa-append-fast u-refs (xa-obj-rt-roots-for cmod0c lib-p1 has-ffi bclo-flbls))))
                   (rt-pr (xa-air-rt-shaken-mod-and-lbl-map-opts td1 nil extra-roots nil))
                   (rt-mod (car rt-pr))
                   (rt-fn-lbl-map (cdr rt-pr))
@@ -234371,10 +234455,10 @@ zD U2 ^ !zD0 #AA
                   (rt-mod-data (xa-air-mod-data rt-mod))
                   (rt-dm (xa-be-a64-build-data-map-loop rt-mod-data (map)))
                   (cmod0r (xa-air-preintern-data-loop rt-mod-data cmod0c))
-                  ;; Apple: the machine-level pthread trampoline replaces the fail-closed AIR placeholder.
-                  (rt-fns (if apple-p
-                            (xa-air-rt-pal-drop-fallback-tramp (xa-air-mod-funcs rt-mod) nil)
-                            (xa-air-mod-funcs rt-mod)))
+                  ;; Apple: the machine-level pthread trampoline replaces the fail-closed AIR placeholder, only when the
+                  ;; shaker kept it (objects that never start a thread must not reference its prep/fini helpers).
+                  (pswap (xa-obj-a64-apple-pthread-swap apple-p (xa-air-mod-funcs rt-mod)))
+                  (rt-fns (car pswap))
                   (rr (xa-obj-a64-compile-fns rt-fns rt-fn-lbl-map rt-dm cmod0r ra-tgt nil))
                   (cmod1 (car rr))
                   (rt-irs (cdr rr))
@@ -234387,11 +234471,8 @@ zD U2 ^ !zD0 #AA
                   (modf (car ipr))
                   (init-ir (cdr ipr))
                   (bclo-refs-f (xa-be-a64-merge-bclos bclo-refs3 (xa-air-rt-collect-bclo-refs nil modf)))
-                  ;; Apple objects also carry the machine-level pthread start trampoline (x28/x27/x26 setup).
-                  (tramp-ir (if apple-p
-                              (xa-append-fast (xa-obj-a64-rt-tramps t (or lib-p1 has-ffi))
-                                (xa-air-rt-pal-a64-pthread-tramp-ir))
-                              (xa-obj-a64-rt-tramps nil (or lib-p1 has-ffi))))
+                  ;; Apple objects that start threads also carry the machine-level pthread start trampoline (pswap).
+                  (tramp-ir (xa-append-fast (xa-obj-a64-rt-tramps apple-p (or lib-p1 has-ffi)) (cdr pswap)))
                   ;; export-c entry points and ffi-callback trampolines (R8 #3), as in xa-obj-finish-a64.
                   (exp-ir (xa-obj-a64-emit-tramps-opts exps pfx td1 fn-lbl-map lib-p1 nil))
                   (cb-ir (xa-be-a64-emit-callback-tramps cbs lib-p1 td1 fn-lbl-map))
@@ -234429,7 +234510,13 @@ zD U2 ^ !zD0 #AA
                            (cons "main" exp-csyms)))
                   (opts (list (cons 'lib-p lib-p1) (cons 'lib-pfx pfx) (cons 'minos nil) (cons 'sdk nil)
                               (cons 'bss-lbls (cddr rt-split))))
-                  (bundle (xa-be-a64-emit-obj-bundle code-all data-all (cadr rt-split) gdefs nil td1 opts)))
+                  (bundle (xa-be-a64-emit-obj-bundle code-all data-all (cadr rt-split) gdefs nil td1 opts))
+                  ;; Fail closed on any unresolved internal symbol (a runtime routine the shaker dropped), as stock does.
+                  ;; Legitimate imports: the PAL and user extern-c set, every call-ext of the ACR runtime routines, and
+                  ;; the madvise/_exit calls xa-acr-a64-strip-svc-apple substitutes for Linux svc traps.
+                  (acr-exts (xa-air-rt-pal-ext-names-loop opt-rforms0 (list "madvise" "_exit")))
+                  (_xchk (xa-obj-check-exts (xa-obj-b-exts bundle)
+                           (xa-obj-str-set-loop acr-exts (xa-obj-allowed-exts-td exts td1)))))
              (if apple-p
                (xa-obj-macho-emit bundle)
                (xa-obj-elf-emit bundle)))))))))

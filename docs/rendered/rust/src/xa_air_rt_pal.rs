@@ -3764,6 +3764,16 @@ pub fn xa_air_rt_pal_sync_net_routines() -> Val {
                                 ]
                             ],
                             vec![
+                                sym("dlen"),
+                                sym("i64"),
+                                vec![
+                                    sym("if"),
+                                    vec![sym("!="), sym("p"), 0],
+                                    vec![sym("call"), "rt_pal_sockaddr_len_darwin", sym("p"), sym("addrlen")],
+                                    0
+                                ]
+                            ],
+                            vec![
                                 sym("rc"),
                                 sym("i64"),
                                 vec![
@@ -3775,7 +3785,7 @@ pub fn xa_air_rt_pal_sync_net_routines() -> Val {
                                     sym("n"),
                                     sym("dfl"),
                                     sym("p"),
-                                    sym("addrlen")
+                                    sym("dlen")
                                 ]
                             ]
                         ],
@@ -4575,13 +4585,76 @@ pub fn xa_air_rt_pal_compat_routines() -> Val {
                 vec![
                     sym("apple"),
                     vec![
-                        sym("if"),
-                        vec![sym("=="), sym("cmd"), 2],
-                        vec![sym("tailcall"), "rt_pal_fcntl_cloexec", sym("fd")]
+                        sym("let"),
+                        vec![
+                            vec![
+                                sym("dcmd"),
+                                sym("i64"),
+                                vec![
+                                    sym("if"),
+                                    vec![sym("=="), sym("cmd"), 1030],
+                                    67,
+                                    vec![
+                                        sym("if"),
+                                        vec![sym("or"), vec![sym("=="), sym("cmd"), 0], vec![sym("=="), sym("cmd"), 1]],
+                                        sym("cmd"),
+                                        -1
+                                    ]
+                                ]
+                            ]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![sym(">="), sym("dcmd"), 0],
+                            vec![
+                                sym("let"),
+                                vec![
+                                    vec![
+                                        sym("rc"),
+                                        sym("i64"),
+                                        vec![
+                                            sym("sext"),
+                                            sym("i64"),
+                                            vec![
+                                                sym("trunc"),
+                                                sym("i32"),
+                                                vec![sym("call-ext-raw"), "fcntl", 2, sym("fd"), sym("dcmd"), sym("arg")]
+                                            ]
+                                        ]
+                                    ]
+                                ],
+                                vec![sym("if"), vec![sym("<"), sym("rc"), 0], vec![sym("tailcall"), "rt_pal_neg_errno"]],
+                                vec![sym("ret"), sym("rc")]
+                            ]
+                        ]
                     ],
                     vec![
                         sym("if"),
-                        vec![sym("=="), sym("cmd"), 3],
+                        vec![sym("=="), sym("cmd"), 2],
+                        vec![
+                            sym("let"),
+                            vec![
+                                vec![
+                                    sym("rc"),
+                                    sym("i64"),
+                                    vec![
+                                        sym("sext"),
+                                        sym("i64"),
+                                        vec![
+                                            sym("trunc"),
+                                            sym("i32"),
+                                            vec![sym("call-ext-raw"), "fcntl", 2, sym("fd"), 2, vec![sym("and"), sym("arg"), 1]]
+                                        ]
+                                    ]
+                                ]
+                            ],
+                            vec![sym("if"), vec![sym("<"), sym("rc"), 0], vec![sym("tailcall"), "rt_pal_neg_errno"]],
+                            vec![sym("ret"), 0]
+                        ]
+                    ],
+                    vec![
+                        sym("if"),
+                        vec![sym("or"), vec![sym("=="), sym("cmd"), 3], vec![sym("=="), sym("cmd"), 4]],
                         vec![
                             sym("let"),
                             vec![
@@ -4596,39 +4669,54 @@ pub fn xa_air_rt_pal_compat_routines() -> Val {
                                 ]
                             ],
                             vec![sym("if"), vec![sym("<"), sym("fl"), 0], vec![sym("tailcall"), "rt_pal_neg_errno"]],
-                            vec![sym("ret"), vec![sym("if"), vec![sym("!="), vec![sym("and"), sym("fl"), 4], 0], 2048, 0]]
-                        ]
-                    ],
-                    vec![
-                        sym("if"),
-                        vec![sym("=="), sym("cmd"), 4],
-                        vec![
-                            sym("tailcall"),
-                            "rt_pal_fcntl_nonblock",
-                            sym("fd"),
-                            vec![sym("if"), vec![sym("!="), vec![sym("and"), sym("arg"), 2048], 0], 1, 0]
-                        ]
-                    ],
-                    vec![
-                        sym("let"),
-                        vec![
                             vec![
-                                sym("rc"),
-                                sym("i64"),
+                                sym("if"),
+                                vec![sym("=="), sym("cmd"), 3],
                                 vec![
-                                    sym("sext"),
-                                    sym("i64"),
+                                    sym("ret"),
                                     vec![
-                                        sym("trunc"),
-                                        sym("i32"),
-                                        vec![sym("call-ext-raw"), "fcntl", 2, sym("fd"), sym("cmd"), sym("arg")]
+                                        sym("or"),
+                                        vec![sym("and"), sym("fl"), 3],
+                                        vec![
+                                            sym("or"),
+                                            vec![sym("if"), vec![sym("!="), vec![sym("and"), sym("fl"), 4], 0], 2048, 0],
+                                            vec![sym("if"), vec![sym("!="), vec![sym("and"), sym("fl"), 8], 0], 1024, 0]
+                                        ]
                                     ]
                                 ]
+                            ],
+                            vec![
+                                sym("let*"),
+                                vec![
+                                    vec![
+                                        sym("nfl"),
+                                        sym("i64"),
+                                        vec![
+                                            sym("or"),
+                                            vec![sym("and"), sym("fl"), -13],
+                                            vec![
+                                                sym("or"),
+                                                vec![sym("if"), vec![sym("!="), vec![sym("and"), sym("arg"), 2048], 0], 4, 0],
+                                                vec![sym("if"), vec![sym("!="), vec![sym("and"), sym("arg"), 1024], 0], 8, 0]
+                                            ]
+                                        ]
+                                    ],
+                                    vec![
+                                        sym("rc"),
+                                        sym("i64"),
+                                        vec![
+                                            sym("sext"),
+                                            sym("i64"),
+                                            vec![sym("trunc"), sym("i32"), vec![sym("call-ext-raw"), "fcntl", 2, sym("fd"), 4, sym("nfl")]]
+                                        ]
+                                    ]
+                                ],
+                                vec![sym("if"), vec![sym("<"), sym("rc"), 0], vec![sym("tailcall"), "rt_pal_neg_errno"]],
+                                vec![sym("ret"), 0]
                             ]
-                        ],
-                        vec![sym("if"), vec![sym("<"), sym("rc"), 0], vec![sym("tailcall"), "rt_pal_neg_errno"]],
-                        vec![sym("ret"), sym("rc")]
-                    ]
+                        ]
+                    ],
+                    vec![sym("ret"), -22]
                 ],
                 vec![
                     sym("portable"),

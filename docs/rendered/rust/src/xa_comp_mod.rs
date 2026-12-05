@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1030 fns, 0 structs | 115 effectful]
+// [Alien pure view (rust) | 1033 fns, 0 structs | 115 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -20207,6 +20207,56 @@ pub fn xa_obj_finish_x64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
     }
 }
 
+/// Shaker roots for a JIT host object: the JIT CLI entry points, every `rt_jit_symtab` candidate and the target of
+/// every builtin closure (all `rt_clo_*` are emitted), so JIT-compiled units, which link against the host runtime by
+/// name, find the full runtime, matching the `--out-elf` JIT build.
+pub fn xa_obj_a64_jit_roots(uses_jit_p: Val, roots: Val) -> Val {
+    if al_truthy(uses_jit_p) {
+        let bclo_tbl = xa_air_rt_bclo_table();
+        cons(
+            "rt_sandbox_worker_main",
+            cons(
+                "rt_w2s_jit_cli_exec",
+                cons(
+                    "rt_w2s_jit_cli_cleanup",
+                    xa_be_a64_collect_bclo_flbls(
+                        map_keys(bclo_tbl),
+                        bclo_tbl,
+                        xa_rev_prepend(xa_air_rt_jit_syms(), roots)
+                    )
+                )
+            )
+        )
+    } else {
+        roots
+    }
+}
+
+/// Add the labels of every IR list in `irs` to a membership map.
+pub fn xa_obj_a64_irs_label_set(irs: Val, m: Val) -> Val {
+    if irs.is_none() {
+        m
+    } else {
+        xa_obj_a64_irs_label_set(tail(irs), xa_obj_a64_label_set(head(irs), m))
+    }
+}
+
+/// `rt_jit_symtab` entries for a JIT host object: every JIT candidate symbol defined by the runtime trampolines, runtime
+/// code, runtime data or .bss (the `--out-elf` rule), or nil for non-JIT objects, which keep the empty `(0, 0)` table.
+pub fn xa_obj_a64_jit_syms(uses_jit_p: Val, rt_lbl_map: Val, tramp_ir: Val, rt_irs: Val, rt_data0: Val) -> Val {
+    if al_truthy(uses_jit_p) {
+        let def_lbls = {
+            let __th_1 = map_put(HashMap::new(), "xa_bss_base", true);
+            let __th_2 = xa_obj_a64_label_set(tramp_ir, __th_1);
+            let __th_3 = xa_obj_a64_irs_label_set(rt_irs, __th_2);
+            xa_obj_a64_label_set(rt_data0, __th_3)
+        };
+        xa_air_rt_filter_defined_syms(xa_air_rt_jit_syms_from(rt_lbl_map), def_lbls, None)
+    } else {
+        None
+    }
+}
+
 /// Emit AArch64 relocatable ELF64 or Apple Mach-O .o bytes from prepared cmod, user lmod, and target options.
 pub fn xa_obj_finish_a64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, data_map: Val, lib_p: Val, lib_pfx: Val, minos: Val, sdk: Val, exps: Val, exts: Val, tgt_desc: Val, nursery_bytes: Val) -> Val {
     let apple_p = xa_tgt_apple_p(tgt_desc);
@@ -20215,7 +20265,8 @@ pub fn xa_obj_finish_a64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
     let bclo_flbls = xa_be_a64_collect_bclo_flbls(bclo_refs0, bclo_tbl, None);
     let cbs = xa_ffi_collect_callbacks(cmod0);
     let has_ffi = ((!exps.is_none()) || ((!exts.is_none()) || (!cbs.is_none())));
-    let extra_roots = xa_obj_a64_darwin_main_roots(apple_p, lib_p, xa_obj_rt_roots_for(cmod0, lib_p, has_ffi, bclo_flbls));
+    let uses_jit_p = xa_air_rt_mod_uses_jit_p(lmod);
+    let extra_roots = xa_obj_a64_jit_roots(uses_jit_p, xa_obj_a64_darwin_main_roots(apple_p, lib_p, xa_obj_rt_roots_for(cmod0, lib_p, has_ffi, bclo_flbls)));
     let rt_pr = xa_air_rt_shaken_mod_and_lbl_map_opts(tgt_desc, lmod, extra_roots, None);
     let rt_mod = head(rt_pr);
     let rt_lbl_map = tail(rt_pr);
@@ -20234,7 +20285,11 @@ pub fn xa_obj_finish_a64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
     let ipr = xa_be_a64_init_program_ir(cmod3, top_fn, fn_lbl_map);
     let modf = head(ipr);
     let init_ir = tail(ipr);
-    let bclo_refs = xa_be_a64_merge_bclos(bclo_refs1, xa_air_rt_collect_bclo_refs(None, modf));
+    let bclo_refs = if al_truthy(uses_jit_p) {
+        map_keys(bclo_tbl)
+    } else {
+        xa_be_a64_merge_bclos(bclo_refs1, xa_air_rt_collect_bclo_refs(None, modf))
+    };
     let tramp_ir = xa_append_fast(
         xa_obj_a64_rt_tramps((if al_truthy(apple_p) { apple_p } else { xa_tgt_android_p(tgt_desc) }), (if al_truthy(lib_p) { lib_p } else { has_ffi })),
         tail(pswap)
@@ -20256,8 +20311,10 @@ pub fn xa_obj_finish_a64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
     ], None);
     let udata0 = xa_be_a64_x86data_to_a64_loop(xa_build_user_data(modf), None);
     let udata = (if al_truthy(sa_p) { xa_append_fast(udata0, xa_obj_a64_sa_anchor_data()) } else { udata0 });
+    let rt_data_pal = xa_be_a64_rt_data_pal(apple_p);
+    let jit_syms = xa_obj_a64_jit_syms(uses_jit_p, rt_lbl_map, tramp_ir, rt_irs, xa_append_fast(xa_be_a64_rt_data_for_opts(bclo_refs, None), rt_data_pal));
     let rt_split = xa_rt_bss_split(
-        xa_append_fast(xa_be_a64_rt_data_for_opts(bclo_refs, None), xa_be_a64_rt_data_pal(apple_p)),
+        xa_append_fast(xa_be_a64_rt_data_for_opts(bclo_refs, jit_syms), rt_data_pal),
         sym("lbl"),
         sym("zeros")
     );
