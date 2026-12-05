@@ -11360,6 +11360,7 @@ def xa_air_rt_pal_lib_routines():
             [
                 sym("impl"),
                 [sym("static"), [sym("ret"), -1]],
+                [sym("acr-lib"), [sym("tailcall"), "rt_acr_lib_init_rollback", sym("itc")]],
                 [
                     sym("portable"),
                     [

@@ -1427,7 +1427,7 @@ xa_acr_compile_a64_obj_td(Forms, Td, O2P, PreemptP, LibP, LibPfx, NurseryBytes) 
                     ),
                     RtPr = xa_air_rt_shaken_mod_and_lbl_map_opts(Td1, nil, ExtraRoots, nil),
                     RtMod = al_car(RtPr),
-                    RtFnLblMap = al_cdr(RtPr),
+                    RtFnLblMap = xa_acr_lib_rt_lbls(LibP1, MergedLbls, al_cdr(RtPr)),
                     BcloRefs3 = xa_be_a64_merge_bclos(BcloRefs2, xa_air_rt_collect_bclo_refs(RtMod, Cmod0c)),
                     RtModData = xa_air_mod_data(RtMod),
                     RtDm = xa_be_a64_build_data_map_loop(RtModData, #{}),
