@@ -71,14 +71,131 @@ void am_set_allocator(AmAllocFn alloc_fn, AmFreeFn free_fn) {
 }
 
 /* ========================================================================= */
+/* Slab tier presets and validation (feat-compact-slab)                      */
+/*                                                                           */
+/* Three self-contained freestanding presets:                                */
+/*   AM_SLAB_COMPACT  <4 MiB   simple control-surface apps (counter, forms)  */
+/*   AM_SLAB_FEED     <8 MiB   virtualized feeds up to 2^24 logical rows     */
+/*   AM_SLAB_MAX     ~114 MiB  historical worst-case (matches am_app_required_bytes) */
+/*                                                                           */
+/* Every field MUST respect am_slab_config_valid(): non-zero, <= historical  */
+/* protocol worst-case, mcache_slots a power of two, max_entries < slots.    */
+/* ========================================================================= */
+
+/* Historical worst-case: identical to the compile-time constants used by the
+ * pre-compact-slab am_app_required_bytes() and am_app_create() paths, so any
+ * host that passes &AM_SLAB_MAX is byte-for-byte compatible with the legacy
+ * 120 MiB slab plan. Do NOT change these without bumping the derived caches. */
+const AmSlabConfig AM_SLAB_MAX = {
+    .frame_arena_bytes       = AM_FRAME_ARENA_BYTES,
+    .state_nursery_bytes     = AM_STATE_NURSERY_BYTES,
+    .old_gen_bytes           = AM_OLD_GEN_BYTES,
+    .layout_scratch_bytes    = AM_LAYOUT_SCRATCH_BYTES,
+    .patch_buf_bytes         = AM_PATCH_BUF_BYTES,
+    .effect_buf_bytes        = AM_EFFECT_BUF_BYTES,
+    .tree_snapshot_bytes     = AM_TREE_SNAPSHOT_BYTES,
+    .mmq_buf_bytes           = AM_MMQ_BUF_BYTES,
+    .mcache_slots            = AM_MCACHE_SLOTS,
+    .mcache_max_entries      = AM_MCACHE_MAX_ENTRIES,
+    .mcache_pool_bytes       = AM_MCACHE_POOL_BYTES,
+    .reload_amst_bytes       = AM_RELOAD_AMST_BYTES,
+    .bc_max_bytes            = AM_BC_MAX_BYTES,
+    .bc_max_consts           = AM_BC_MAX_CONSTS,
+    .bc_max_strs             = AM_BC_MAX_STRS,
+    .code_str_arena_bytes    = AM_CODE_STR_ARENA_BYTES,
+    .bc_verify_scratch_bytes = AM_BC_VERIFY_SCRATCH,
+};
+
+/* COMPACT tier: targeted at zero-list / low-widget control surfaces. Sized to
+ * stay <4 MiB while still passing the full counter.ambc Wave 1B suite with
+ * identical AMBP output. */
+const AmSlabConfig AM_SLAB_COMPACT = {
+    .frame_arena_bytes       = 128U  * 1024U,
+    .state_nursery_bytes     = 64U   * 1024U,
+    .old_gen_bytes           = 128U  * 1024U,
+    .layout_scratch_bytes    = 128U  * 1024U,
+    .patch_buf_bytes         = 64U   * 1024U,
+    .effect_buf_bytes        = 16U   * 1024U,
+    .tree_snapshot_bytes     = 96U   * 1024U,
+    .mmq_buf_bytes           = 64U   * 1024U,
+    .mcache_slots            = 512U,
+    .mcache_max_entries      = 256U,
+    .mcache_pool_bytes       = 64U   * 1024U,
+    .reload_amst_bytes       = 128U  * 1024U,
+    .bc_max_bytes            = 128U  * 1024U,
+    .bc_max_consts           = 2048U,
+    .bc_max_strs             = 2048U,
+    .code_str_arena_bytes    = 256U  * 1024U,
+    .bc_verify_scratch_bytes = 32U   * 1024U,
+};
+
+/* FEED tier: targeted at virtualized lists up to AM_MAX_LAZY_TOTAL (2^24).
+ * The tree only ever materializes the visible window + overscan (<=
+ * AM_MAX_LAZY_ROWS = 256 rows), so tree_snapshot and old_gen budgets scale
+ * with VISIBLE rows, not total rows; 384 KiB of tree_snapshot holds ~2,600
+ * AmTNode records with props/binds, comfortably above the 256-row ceiling
+ * even with deep per-row sub-trees. Sized to stay <8 MiB on the 10,000-row
+ * pulse_feed fixture with identical AMBP output. */
+const AmSlabConfig AM_SLAB_FEED = {
+    .frame_arena_bytes       = 256U  * 1024U,
+    .state_nursery_bytes     = 256U  * 1024U,
+    .old_gen_bytes           = 512U  * 1024U,
+    .layout_scratch_bytes    = 384U  * 1024U,
+    .patch_buf_bytes         = 192U  * 1024U,
+    .effect_buf_bytes        = 32U   * 1024U,
+    .tree_snapshot_bytes     = 384U  * 1024U,
+    .mmq_buf_bytes           = 128U  * 1024U,
+    .mcache_slots            = 2048U,
+    .mcache_max_entries      = 1024U,
+    .mcache_pool_bytes       = 128U  * 1024U,
+    .reload_amst_bytes       = 384U  * 1024U,
+    .bc_max_bytes            = 256U  * 1024U,
+    .bc_max_consts           = 4096U,
+    .bc_max_strs             = 4096U,
+    .code_str_arena_bytes    = 256U  * 1024U,
+    .bc_verify_scratch_bytes = 32U   * 1024U,
+};
+
+/* Fail-closed predicate on an AmSlabConfig: non-zero, within the historical
+ * worst-case ceiling, mcache_slots a power of two, mcache_max_entries
+ * strictly < mcache_slots. Invalid configs are refused by
+ * am_app_init_with_config() / am_app_create_with_config(). */
+bool am_slab_config_valid(const AmSlabConfig *cfg) {
+    if (cfg == NULL) return false;
+    if (cfg->frame_arena_bytes == 0U || cfg->frame_arena_bytes > AM_FRAME_ARENA_BYTES) return false;
+    if (cfg->state_nursery_bytes == 0U || cfg->state_nursery_bytes > AM_STATE_NURSERY_BYTES) return false;
+    if (cfg->old_gen_bytes == 0U || cfg->old_gen_bytes > AM_OLD_GEN_BYTES) return false;
+    if (cfg->layout_scratch_bytes == 0U || cfg->layout_scratch_bytes > AM_LAYOUT_SCRATCH_BYTES) return false;
+    if (cfg->patch_buf_bytes < AM_AMBP_HDR_SIZE || cfg->patch_buf_bytes > AM_PATCH_BUF_BYTES) return false;
+    if (cfg->effect_buf_bytes < AM_AMEF_HDR_SIZE || cfg->effect_buf_bytes > AM_EFFECT_BUF_BYTES) return false;
+    if (cfg->tree_snapshot_bytes < 64U + sizeof(AmTNode) ||
+        cfg->tree_snapshot_bytes > AM_TREE_SNAPSHOT_BYTES ||
+        (cfg->tree_snapshot_bytes & 7U) != 0U) return false;
+    if (cfg->mmq_buf_bytes < AM_AMMQ_HDR_SIZE + 20U ||
+        cfg->mmq_buf_bytes > AM_MMQ_BUF_BYTES) return false;
+    if (cfg->mcache_slots == 0U || cfg->mcache_slots > AM_MCACHE_SLOTS) return false;
+    if ((cfg->mcache_slots & (cfg->mcache_slots - 1U)) != 0U) return false;
+    if (cfg->mcache_max_entries == 0U || cfg->mcache_max_entries >= cfg->mcache_slots) return false;
+    if (cfg->mcache_pool_bytes == 0U || cfg->mcache_pool_bytes > AM_MCACHE_POOL_BYTES) return false;
+#ifndef ALIEN_MOBILE_RELEASE
+    if (cfg->reload_amst_bytes == 0U || cfg->reload_amst_bytes > AM_RELOAD_AMST_BYTES) return false;
+#endif
+    if (cfg->bc_max_bytes < (uint32_t)AM_AMBC_HDR_SIZE + AM_BC_SHA256_BYTES ||
+        cfg->bc_max_bytes > AM_BC_MAX_BYTES) return false;
+    if (cfg->bc_max_consts == 0U || cfg->bc_max_consts > AM_BC_MAX_CONSTS) return false;
+    if (cfg->bc_max_strs == 0U || cfg->bc_max_strs > AM_BC_MAX_STRS) return false;
+    if (cfg->code_str_arena_bytes == 0U ||
+        cfg->code_str_arena_bytes > AM_CODE_STR_ARENA_BYTES) return false;
+    if (cfg->bc_verify_scratch_bytes == 0U ||
+        cfg->bc_verify_scratch_bytes > AM_BC_VERIFY_SCRATCH) return false;
+    return true;
+}
+
+/* ========================================================================= */
 /* Slab plan (one contiguous zero-pointer-chasing layout)                    */
 /* ========================================================================= */
 
 #define AM_SLAB_ALIGN        64U
-#define AM_FWD_FRAME_WORDS   ((AM_FRAME_ARENA_BYTES / 8U) * 2U)
-#define AM_FWD_NURSERY_WORDS ((AM_STATE_NURSERY_BYTES / 8U) * 2U)
-#define AM_FWD_OLD_WORDS     (AM_OLD_GEN_BYTES / 8U)
-#define AM_FWD_CODE_WORDS    ((AM_CODE_STR_ARENA_BYTES / 8U) * 2U)
 #define AM_ARENA_SCRATCH_ID  ((uint8_t)AM_ARENA_COUNT)
 
 typedef struct {
@@ -92,78 +209,104 @@ static uint8_t *slab_take(SlabCursor *c, size_t n) {
     return c->base != NULL ? c->base + off : NULL;
 }
 
-/* Computes the slab size and, when app != NULL, carves every buffer. */
-static size_t slab_plan(AmApp *app, uint8_t *base) {
+/* Forwarding word counts derived from runtime arena sizes. The GC packs two
+ * forwarding slots (nursery / old) per 8-byte source word, except the old
+ * space which only needs one slot. */
+static size_t fwd_pair_words(uint32_t arena_bytes) {
+    return ((size_t)arena_bytes / 8U) * 2U;
+}
+static size_t fwd_single_words(uint32_t arena_bytes) {
+    return (size_t)arena_bytes / 8U;
+}
+
+/* Computes the slab size and, when app != NULL, carves every buffer.
+ * cfg MUST be non-NULL and have already passed am_slab_config_valid(). */
+static size_t slab_plan(AmApp *app, uint8_t *base, const AmSlabConfig *cfg) {
     SlabCursor c;
     c.base = base;
     c.off = 0;
     (void)slab_take(&c, sizeof(AmApp));
-    uint8_t *p = slab_take(&c, AM_FRAME_ARENA_BYTES);
-    if (app != NULL) am_arena_init(&app->frame, p, AM_FRAME_ARENA_BYTES, AM_ARENA_FRAME);
+    uint8_t *p = slab_take(&c, cfg->frame_arena_bytes);
+    if (app != NULL) am_arena_init(&app->frame, p, cfg->frame_arena_bytes, AM_ARENA_FRAME);
     for (uint32_t i = 0; i < 2U; ++i) {
-        p = slab_take(&c, AM_STATE_NURSERY_BYTES);
-        if (app != NULL) am_arena_init(&app->nursery[i], p, AM_STATE_NURSERY_BYTES, (uint8_t)(AM_ARENA_STATE_0 + i));
+        p = slab_take(&c, cfg->state_nursery_bytes);
+        if (app != NULL) am_arena_init(&app->nursery[i], p, cfg->state_nursery_bytes,
+                                       (uint8_t)(AM_ARENA_STATE_0 + i));
     }
     for (uint32_t i = 0; i < 2U; ++i) {
-        p = slab_take(&c, AM_OLD_GEN_BYTES);
-        if (app != NULL) am_arena_init(&app->old_gen[i], p, AM_OLD_GEN_BYTES, (uint8_t)(AM_ARENA_OLD_0 + i));
+        p = slab_take(&c, cfg->old_gen_bytes);
+        if (app != NULL) am_arena_init(&app->old_gen[i], p, cfg->old_gen_bytes,
+                                       (uint8_t)(AM_ARENA_OLD_0 + i));
     }
-    p = slab_take(&c, AM_LAYOUT_SCRATCH_BYTES);
-    if (app != NULL) am_arena_init(&app->scratch, p, AM_LAYOUT_SCRATCH_BYTES, AM_ARENA_SCRATCH_ID);
-    p = slab_take(&c, AM_PATCH_BUF_BYTES);
+    p = slab_take(&c, cfg->layout_scratch_bytes);
+    if (app != NULL) am_arena_init(&app->scratch, p, cfg->layout_scratch_bytes, AM_ARENA_SCRATCH_ID);
+    p = slab_take(&c, cfg->patch_buf_bytes);
     if (app != NULL) app->patch_buf = p;
-    p = slab_take(&c, AM_EFFECT_BUF_BYTES);
+    p = slab_take(&c, cfg->effect_buf_bytes);
     if (app != NULL) app->effect_buf = p;
     for (uint32_t i = 0; i < 2U; ++i) {
-        p = slab_take(&c, AM_TREE_SNAPSHOT_BYTES);
+        p = slab_take(&c, cfg->tree_snapshot_bytes);
         if (app != NULL) app->tree_buf[i] = p;
     }
-    p = slab_take(&c, AM_MMQ_BUF_BYTES);
+    p = slab_take(&c, cfg->mmq_buf_bytes);
     if (app != NULL) app->mmq_buf = p;
-    p = slab_take(&c, 4U * (size_t)AM_FWD_FRAME_WORDS);
+    p = slab_take(&c, 4U * fwd_pair_words(cfg->frame_arena_bytes));
     if (app != NULL) app->fwd_frame = (uint32_t *)(void *)p;
-    p = slab_take(&c, 4U * (size_t)AM_FWD_NURSERY_WORDS);
+    p = slab_take(&c, 4U * fwd_pair_words(cfg->state_nursery_bytes));
     if (app != NULL) app->fwd_nursery = (uint32_t *)(void *)p;
-    p = slab_take(&c, 4U * (size_t)AM_FWD_OLD_WORDS);
+    p = slab_take(&c, 4U * fwd_single_words(cfg->old_gen_bytes));
     if (app != NULL) app->fwd_old = (uint32_t *)(void *)p;
     for (uint32_t i = 0; i < 2U; ++i) {
-        p = slab_take(&c, 4U * (size_t)AM_FWD_CODE_WORDS);
+        p = slab_take(&c, 4U * fwd_pair_words(cfg->code_str_arena_bytes));
         if (app != NULL) app->fwd_code[i] = (uint32_t *)(void *)p;
     }
-    p = slab_take(&c, AM_BC_VERIFY_SCRATCH);
+    p = slab_take(&c, cfg->bc_verify_scratch_bytes);
     if (app != NULL) app->verify_scratch = p;
 #ifndef ALIEN_MOBILE_RELEASE
-    p = slab_take(&c, AM_RELOAD_AMST_BYTES);
+    p = slab_take(&c, cfg->reload_amst_bytes);
     if (app != NULL) app->reload_buf = p;
 #endif
-    p = slab_take(&c, (size_t)AM_MCACHE_SLOTS * sizeof(AmMEntry));
+    p = slab_take(&c, (size_t)cfg->mcache_slots * sizeof(AmMEntry));
     if (app != NULL) app->mcache = (AmMEntry *)(void *)p;
-    p = slab_take(&c, AM_MCACHE_POOL_BYTES);
+    p = slab_take(&c, cfg->mcache_pool_bytes);
     if (app != NULL) app->mcache_pool = p;
     p = slab_take(&c, (size_t)AM_VM_REG_WORDS * sizeof(AmVal));
     if (app != NULL) app->vm_regs = (AmVal *)(void *)p;
     for (uint32_t i = 0; i < 2U; ++i) {
-        p = slab_take(&c, AM_BC_MAX_BYTES);
+        p = slab_take(&c, cfg->bc_max_bytes);
         if (app != NULL) app->code[i].bc = p;
-        p = slab_take(&c, (size_t)AM_BC_MAX_CONSTS * sizeof(AmVal));
+        p = slab_take(&c, (size_t)cfg->bc_max_consts * sizeof(AmVal));
         if (app != NULL) app->code[i].consts = (AmVal *)(void *)p;
-        p = slab_take(&c, (size_t)AM_BC_MAX_STRS * sizeof(AmVal));
+        p = slab_take(&c, (size_t)cfg->bc_max_strs * sizeof(AmVal));
         if (app != NULL) app->code[i].strs = (AmVal *)(void *)p;
-        p = slab_take(&c, AM_CODE_STR_ARENA_BYTES);
-        if (app != NULL) am_arena_init(&app->code[i].str_arena, p, AM_CODE_STR_ARENA_BYTES, AM_ARENA_CODE);
+        p = slab_take(&c, cfg->code_str_arena_bytes);
+        if (app != NULL) am_arena_init(&app->code[i].str_arena, p,
+                                       cfg->code_str_arena_bytes, AM_ARENA_CODE);
     }
     return (c.off + (AM_SLAB_ALIGN - 1U)) & ~(size_t)(AM_SLAB_ALIGN - 1U);
 }
 
-size_t am_app_required_bytes(void) {
-    return slab_plan(NULL, NULL);
+size_t am_app_required_bytes_for(const AmSlabConfig *cfg) {
+    if (!am_slab_config_valid(cfg)) return 0;
+    return slab_plan(NULL, NULL, cfg);
 }
 
-static AmApp *app_init_in(void *mem, size_t len, uint32_t policy, bool owns, AmFreeFn fr) {
-    if (mem == NULL || ((uintptr_t)mem & 15U) != 0U || len < am_app_required_bytes()) return NULL;
+size_t am_app_required_bytes(void) {
+    return slab_plan(NULL, NULL, &AM_SLAB_MAX);
+}
+
+static AmApp *app_init_in(void *mem, size_t len, uint32_t policy, bool owns, AmFreeFn fr,
+                          const AmSlabConfig *cfg) {
+    if (cfg == NULL || !am_slab_config_valid(cfg)) return NULL;
+    if (mem == NULL || ((uintptr_t)mem & 15U) != 0U) return NULL;
+    size_t need = slab_plan(NULL, NULL, cfg);
+    if (len < need) return NULL;
     AmApp *app = (AmApp *)mem;
     am_memset(app, 0, sizeof(*app));
-    (void)slab_plan(app, (uint8_t *)mem);
+    app->cfg = *cfg;
+    app->mcache_mask = cfg->mcache_slots - 1U;
+    app->slab_bytes = need;
+    (void)slab_plan(app, (uint8_t *)mem, cfg);
     app->magic = AM_APP_MAGIC;
     app->host_policy_mask = policy;
     app->owner_tid = am_current_tid();
@@ -171,7 +314,7 @@ static AmApp *app_init_in(void *mem, size_t len, uint32_t policy, bool owns, AmF
     app->owns_slab = owns;
     app->slab = (uint8_t *)mem;
     app->slab_free = fr;
-    am_memset(app->mcache, 0, (size_t)AM_MCACHE_SLOTS * sizeof(AmMEntry));
+    am_memset(app->mcache, 0, (size_t)cfg->mcache_slots * sizeof(AmMEntry));
     app->mcache_count = 0;
     app->mcache_pool_used = 0;
     app->mcache_env_gen = 0;
@@ -195,17 +338,27 @@ static AmApp *app_init_in(void *mem, size_t len, uint32_t policy, bool owns, AmF
 }
 
 AmApp *am_app_create_in_buffer(uint32_t host_policy_mask, void *buf, size_t len) {
-    return app_init_in(buf, len, host_policy_mask, false, NULL);
+    return app_init_in(buf, len, host_policy_mask, false, NULL, &AM_SLAB_MAX);
+}
+
+AmApp *am_app_init_with_config(uint32_t host_policy_mask, void *slab, size_t slab_bytes,
+                               const AmSlabConfig *cfg) {
+    return app_init_in(slab, slab_bytes, host_policy_mask, false, NULL, cfg);
 }
 
 AmApp *am_app_create(uint32_t host_policy_mask) {
+    return am_app_create_with_config(host_policy_mask, &AM_SLAB_MAX);
+}
+
+AmApp *am_app_create_with_config(uint32_t host_policy_mask, const AmSlabConfig *cfg) {
     AmAllocFn a = g_alloc_fn;
     AmFreeFn f = g_free_fn;
     if (a == NULL || f == NULL) return NULL;
-    size_t need = am_app_required_bytes();
+    size_t need = am_app_required_bytes_for(cfg);
+    if (need == 0U) return NULL;
     void *mem = a(need);
     if (mem == NULL) return NULL;
-    AmApp *app = app_init_in(mem, need, host_policy_mask, true, f);
+    AmApp *app = app_init_in(mem, need, host_policy_mask, true, f, cfg);
     if (app == NULL) f(mem);
     return app;
 }
@@ -626,7 +779,7 @@ int am_turn_begin(AmApp *app, AmTurnKind kind) {
     ctx->depth = 0;
     ctx->trap = 0;
     am_ctx_setup(app, ctx, &app->code[t->staged_code_slot]);
-    am_amef_begin(&t->ef, app->effect_buf, AM_EFFECT_BUF_BYTES);
+    am_amef_begin(&t->ef, app->effect_buf, app->cfg.effect_buf_bytes);
     return AM_OK;
 }
 
@@ -1160,7 +1313,7 @@ static int step_quarantine(AmApp *app, const AmEvHdr *h, AmPatchEnvelope *op) {
     rc->id = r->arg1_u;
     t->consumed_count = 1;
     AmPw w;
-    am_pw_begin(&w, app->patch_buf, AM_PATCH_BUF_BYTES, false);
+    am_pw_begin(&w, app->patch_buf, app->cfg.patch_buf_bytes, false);
     am_pw_finish(&w, 0, app->committed_view_epoch, app->committed_frame_seq);
     t->tree_changed = false;
     t->state_changed = false;
@@ -1317,7 +1470,12 @@ int am_app_provide_measures(AmApp *app, uint64_t token, const uint8_t *ammr, siz
         key.max_w_q4 = q->max_w_q4;
         key.text = app->mmq_buf + q->text_off;
         key.text_len = q->text_len;
-        (void)am_mcache_insert(app, &key, am_rd_i32(p + 4), am_rd_i32(p + 8));
+        int mrc = am_mcache_insert(app, &key, am_rd_i32(p + 4), am_rd_i32(p + 8));
+        if (mrc != AM_OK) {
+            am_turn_rollback(app);
+            am_app_leave(app);
+            return mrc;
+        }
     }
     rc = am_turn_pipeline(app, out_patch, out_measure);
     am_app_leave(app);
