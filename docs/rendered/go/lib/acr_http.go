@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 150 fns, 9 structs | 82 effectful]
+// [Alien pure view (go) | 153 fns, 9 structs | 83 effectful]
 // effects: spawn=7
 package acr_http
 
@@ -157,7 +157,7 @@ func alRecvTimeout(ms int64) any { _ = ms; return nil }
 
 // module acr_http
 
-// export: acr-http-start, acr-http-listen, acr-http-serve, acr-http-serve-multi, acr-http-stop, acr-http-port, acr-http-response, acr-http-json, acr-http-text, acr-http-stream-start, acr-http-stream-chunk, acr-http-stream-end, acr-http-router, acr-http-router-typed, acr-http-route, acr-http-route-prefix, route, acr-http-request, acr-http-get, acr-http-post, acr-http-pool-start, acr-http-pool-request, acr-http-pool-stats, acr-http-pool-stop, httppoolcmd, httpssession, acr-https-serve, acr-https-serve-opts, acr-https-serve-routes, acr-https-serve-routes-opts, acr-https-fetch-pinned, acr-https-connect-pinned, acr-https-session-request, acr-https-session-close
+// export: acr-http-start, acr-http-listen, acr-http-serve, acr-http-serve-multi, acr-http-stop, acr-http-port, acr-http-response, acr-http-json, acr-http-text, acr-http-stream-start, acr-http-stream-chunk, acr-http-stream-end, acr-http-send-file, acr-http-router, acr-http-router-typed, acr-http-route, acr-http-route-prefix, route, acr-http-request, acr-http-get, acr-http-post, acr-http-pool-start, acr-http-pool-request, acr-http-pool-stats, acr-http-pool-stop, httppoolcmd, httpssession, acr-https-serve, acr-https-serve-opts, acr-https-serve-routes, acr-https-serve-routes-opts, acr-https-fetch-pinned, acr-https-connect-pinned, acr-https-session-request, acr-https-session-close
 
 // import acr_net as net
 
@@ -2350,6 +2350,121 @@ func acrHttpStreamEnd[U any, V any](st0 map[AlSym]U) map[AlSym]V {
 				alSym(":ok"): ok,
 			},
 		)
+	}
+}
+
+// Drops Content-Length, Transfer-Encoding and every Connection header variant from handler headers
+// hdrs, so a send-file response emits one canonical Connection value across plain TCP and HTTPS.
+// local
+func stripFramingLoop[K any, U any](hdrs map[K]U, keys []K) map[K]U {
+	if (keys == nil) {
+		return hdrs
+	} else {
+		k0 := alHead(keys)
+		name := trimOws(alStr(k0))
+		n := alLen(name)
+		drop := alOr(
+			alAnd((n == 14), func() any { return eqCiSliceP(name, 0, 14, "content-length") }),
+			func() any {
+				return alOr(
+					alAnd((n == 17), func() any { return eqCiSliceP(name, 0, 17, "transfer-encoding") }),
+					func() any {
+						return alAnd((n == 10), func() any { return eqCiSliceP(name, 0, 10, "connection") })
+					},
+				)
+			},
+		)
+		return stripFramingLoop(
+			func() any { if alTruthy(drop) { return alDel(hdrs, k0) }; return hdrs }(),
+			alTail(keys),
+		)
+	}
+}
+
+// Copy headers into a canonical (map str str) so HTTPS fallback can attach canonical framing headers.
+// local
+func copyStrHeaders[K any, U any](hdrs map[K]U, keys []K, acc map[string]string) map[string]string {
+	if (keys == nil) {
+		return acc
+	} else {
+		k0 := alHead(keys)
+		return copyStrHeaders(hdrs, alTail(keys), alPut(acc, alStr(k0), alStr(alGet(hdrs, k0))))
+	}
+}
+
+// Serves regular file path as a complete response from inside a handler. Handler Content-Length,
+// Transfer-Encoding and Connection entries are normalized (one canonical Connection: close is emitted
+// if closing), on both transports. Over plain TCP (including HEAD/304) the runtime reopens path
+// non-blocking and validates regular-file mode & size before writing headers + zero-copy body; over
+// HTTPS the fallback catches open/read failures cleanly as 404. A missing, unreadable, or non-regular
+// path (directory, FIFO, socket, device) yields a 404 map; a size beyond the fixnum range yields 500.
+// !caps: (!io !actors !fs-ro !try)
+func acrHttpSendFile[K any, U any, V any](req map[AlSym]V, status int64, headers *map[K]U, path string) map[AlSym]V {
+	rq := func() any { if (0 == 1) { return alSym("req") }; return req }()
+	st := sysStat(path)
+	hdrs0 := func() any { if mapp(headers) { return headers }; return map[any]any{} }()
+	closes := headersClosesConnP(hdrs0)
+	hdrs := stripFramingLoop(hdrs0, mapKeys(hdrs0))
+	if ((st == nil) || (!((nth(2, st) & 61440) == 32768))) {
+		return acrHttpText(404, "Not Found")
+	} else if (alHead(st) > 1152921504606846975) {
+		return acrHttpText(500, "Internal Server Error")
+	} else if (alHas(rq, alSym(":tls-conn")) || (!(alHas(rq, alSym(":fd"))))) {
+		rd := xaTry(
+			func() string {
+				return readFile(path)
+			},
+		)
+		hdrsTls := copyStrHeaders(
+			hdrs,
+			mapKeys(hdrs),
+			func() any { if alTruthy(closes) { return map[any]any{"connection": "close"} }; return map[any]any{} }(),
+		)
+		if (vecp(rd) && alEq(alAt(rd, 0), alSym("ok")) && stringp(alAt(rd, 1))) {
+			return acrHttpResponse(status, hdrsTls, alAt(rd, 1))
+		} else {
+			return acrHttpText(404, "Not Found")
+		}
+	} else {
+		size := alHead(st)
+		fd := alGet(rq, alSym(":fd"))
+		bodyless := alOr(statusNoBodyP(status), func() any { return alEqual(alGet(rq, alSym(":method")), "HEAD") })
+		ka := func() any { if (alHas(rq, alSym(":keep-alive")) && (!alTruthy(statusInterimP(status)))) { return alGet(rq, alSym(":keep-alive")) }; return nil }()
+		tmo := func() any { if alHas(rq, alSym(":write-timeout-ms")) { return alGet(rq, alSym(":write-timeout-ms")) }; return 15000 }()
+		kaEff := alAnd(ka, func() any { return (!alTruthy(closes)) })
+		ft := formatHeadersTracked(
+			hdrs,
+			mapKeys(hdrs),
+			[]any{formatStatusLine(status)},
+			nil,
+			nil,
+			nil,
+			nil,
+			true,
+			true,
+		)
+		h1 := alAt(ft, 0)
+		h2 := func() any { if alTruthy(statusNoBodyP(status)) { return h1 }; return alCons(alCat("content-length: ", alStr(size), "\r\n"), h1) }()
+		h3 := alCons(func() any { if alTruthy(kaEff) { return "connection: keep-alive\r\n" }; return "connection: close\r\n" }(), h2)
+		wire := bytesConcat(reverse(alCons("\r\n", h3)))
+		bodyCnt := func() any { if alTruthy(bodyless) { return 0 }; return size }()
+		if ((bodyCnt + alLen(wire)) > 1152921504606846975) {
+			return acrHttpText(500, "Internal Server Error")
+		} else {
+			nw := net.acrNetSendfileStatus(fd, wire, path, 0, bodyCnt, tmo)
+			if ((!(nw == nil)) && (nw < 0)) {
+				return acrHttpText(404, "Not Found")
+			} else {
+				ok := ((!(nw == nil)) && (nw == alWrap((alLen(wire) + bodyCnt))))
+				return hrec(
+					map[any]any{
+						alSym(":streamed"): true,
+						alSym(":keep-alive"): alAnd(ok, func() any { return kaEff }),
+						alSym(":ok"): ok,
+					},
+				)
+			}
+		}
 	}
 }
 

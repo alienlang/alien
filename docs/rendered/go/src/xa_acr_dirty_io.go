@@ -4144,7 +4144,7 @@ func xaAcrDioPoolRoutines() any {
 								alSym("i64"),
 								[]any{
 									alSym("or"),
-									524288,
+									526336,
 									[]any{alSym("if"), []any{alSym("=="), alSym("sb"), 2}, alSym("nofollow"), 0},
 								},
 							},

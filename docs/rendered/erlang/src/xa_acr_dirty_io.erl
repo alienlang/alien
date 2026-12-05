@@ -2065,7 +2065,7 @@ xa_acr_dio_pool_routines() ->
                         'let*',
                         [
                             [sb, i64, arg3],
-                            [oflags, i64, ['or', 524288, ['if', ['==', sb, 2], nofollow, 0]]],
+                            [oflags, i64, ['or', 526336, ['if', ['==', sb, 2], nofollow, 0]]],
                             [fd, i64, [sys, openat, -100, arg0, oflags, 0]]
                         ],
                         ['if', ['<', fd, 0], [progn, [store, i64, ['i64->ptr', job], 88, 1], [ret]]],

@@ -3158,7 +3158,7 @@ function xaAcrDioPoolRoutines(): unknown {
               [
                 sym("oflags"),
                 sym("i64"),
-                [sym("or"), 524288n, [sym("if"), [sym("=="), sym("sb"), 2n], sym("nofollow"), 0n]]
+                [sym("or"), 526336n, [sym("if"), [sym("=="), sym("sb"), 2n], sym("nofollow"), 0n]]
               ],
               [sym("fd"), sym("i64"), [sym("sys"), sym("openat"), -100n, sym("arg0"), sym("oflags"), 0n]]
             ],
