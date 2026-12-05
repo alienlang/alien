@@ -399,26 +399,56 @@
                 (strip-tmp-prefixes-loop s seg-start n (cons (sub s pos seg-start) acc))
                 (strip-tmp-prefixes-loop s after n (cons (sub s pos hit) acc)))))))))
 
-  ;; Collects unique normalized `[SKIP]` lines. Identical adjacent skip records need neither a copy nor a lookup.
-  (def- collect-explicit-skips ((text str) (pos i64) (n i64) (prev str) (seen (map str bool)) (acc StrList)) -> StrList
+  ;; Scans backwards from hit to the preceding LF or start of text, returning t iff only horizontal whitespace precedes hit.
+  (def- line-leading-hws-p ((text str) (i i64)) -> bool
+    (if (fx<= i 0)
+      t
+      (let ((b (byte text (fx- i 1))))
+        (cond
+          ((fx= b 10) t)
+          ((or (fx= b 32) (fx= b 9) (and (fx>= b 11) (fx<= b 13)))
+           (line-leading-hws-p text (fx- i 1)))
+          (t nil)))))
+
+  ;; Collects unique normalized `[SKIP]` lines by jumping directly to "[SKIP]" markers via SIMD string-find.
+  ;; Inlines the 0- and 1-space line-start fast paths and skips LF scanning and normalization on repeated records.
+  (def- collect-explicit-skips ((text str) (pos i64) (n i64) (prev str) (prev-len i64) (seen (map str bool)) (acc StrList)) -> StrList
     (if (fx>= pos n)
       acc
-      (let* ((nl (bytes-find-byte text pos 10))
-             (end (if (fx< nl 0) n nl))
-             (st (skip-hws text pos end))
-             (next (fx+ end 1)))
-        (cond
-          ((or (fx> (fx+ st 6) end) (not (string-eq-at text st "[SKIP]")))
-           (collect-explicit-skips text next n prev seen acc))
-          ((and (fx= (fx- end st) (len prev)) (string-eq-at text st prev))
-           (collect-explicit-skips text next n prev seen acc))
-          (t
-           (let* ((raw (sub text st end))
-                  (trimmed (strip-cr raw))
-                  (norm (strip-tmp-prefixes-loop trimmed 0 (len trimmed) nil)))
-             (if (has seen norm)
-               (collect-explicit-skips text next n raw seen acc)
-               (collect-explicit-skips text next n raw (put seen norm t) (cons norm acc)))))))))
+      (let ((hit (string-find text "[SKIP]" pos)))
+        (if (fx< hit 0)
+          acc
+          (let ((leading-ok
+                  (cond
+                    ((fx= hit 0) t)
+                    ((fx= (byte text (fx- hit 1)) 10) t)
+                    ((and (fx= (byte text (fx- hit 1)) 32)
+                          (or (fx= hit 1) (fx= (byte text (fx- hit 2)) 10)))
+                     t)
+                    (t (line-leading-hws-p text hit)))))
+            (cond
+              ((not leading-ok)
+               (let ((nl (bytes-find-byte text (fx+ hit 6) 10)))
+                 (if (fx< nl 0) acc (collect-explicit-skips text (fx+ nl 1) n prev prev-len seen acc))))
+              ((and (fx> prev-len 0)
+                    (let ((cand-end (fx+ hit prev-len)))
+                      (and (fx<= cand-end n)
+                           (or (fx= cand-end n) (fx= (byte text cand-end) 10))
+                           (string-eq-at text hit prev))))
+               (collect-explicit-skips text (fx+ (fx+ hit prev-len) 1) n prev prev-len seen acc))
+              (t
+               (let* ((nl (bytes-find-byte text (fx+ hit 6) 10))
+                      (end (if (fx< nl 0) n nl))
+                      (next (fx+ end 1))
+                      (raw (sub text hit end))
+                      (raw-len (fx- end hit))
+                      (trimmed (if (and (fx> raw-len 0) (fx= (byte raw (fx- raw-len 1)) 13))
+                                 (sub raw 0 (fx- raw-len 1))
+                                 raw))
+                      (norm (strip-tmp-prefixes-loop trimmed 0 (len trimmed) nil)))
+                 (if (has seen norm)
+                   (collect-explicit-skips text next n raw raw-len seen acc)
+                   (collect-explicit-skips text next n raw raw-len (put seen norm t) (cons norm acc)))))))))))
 
   ;; Recognizes the explicit encoder skip that the legacy summary repeats, without dropping unrelated skips.
   (def- detailed-gas-skip-p ((reason str) (explicit StrList)) -> bool
@@ -455,7 +485,7 @@
   (def skip-scan ((text CheckValue)) -> StrList
     (if (not (stringp text))
       (error "exp.testkit/skip-scan: text must be a string (pass the captured output, not the result vector)")
-      (let ((explicit (collect-explicit-skips text 0 (len text) "" (map) nil)))
+      (let ((explicit (collect-explicit-skips text 0 (len text) "" 0 (map) nil)))
         (sort-uniq-strs (collect-gas-skips-loop text 0 explicit explicit)))))
 
   ;; Test whether byte c belongs to the tool-name character class `[A-Za-z0-9_/.-]`.

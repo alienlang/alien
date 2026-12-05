@@ -2601,19 +2601,20 @@ http_shared_listeners(Fd, N) ->
         false -> al_cons(Fd, http_shared_listeners(Fd, al_wrap((N - 1))))
     end.
 
-%% Builds supervisor specs for all listeners so shutdown covers the entire group.
+%% Builds supervisor specs for all listeners so shutdown covers the entire group; each listener child gets a
+%% distinct id (http-listener-<i>) because the supervisor rejects duplicate child ids.
 %% Each spec carries the listener's accept-actor thunk, so the supervisor starts it statically.
 % local
 % !caps: (!io !actors !e)
-% -spec http_listener_specs(list(integer()), pid(), integer()) -> list().
-http_listener_specs(Listeners, Reaper, PollMs) ->
+% -spec http_listener_specs(list(integer()), pid(), integer(), integer()) -> list().
+http_listener_specs(Listeners, Reaper, PollMs, Idx) ->
     Result_1 = case (Listeners =:= nil orelse Listeners =:= []) of
         true -> nil;
         false ->
             al_cons(acr_supervisor:acr_child_spec(
-    'http-listener',
+    al_sym(("http-listener-" ++ al_str(Idx))),
     fun() -> accept_loop_actor(al_car(Listeners), Reaper, PollMs) end
-), http_listener_specs(al_cdr(Listeners), Reaper, PollMs))
+), http_listener_specs(al_cdr(Listeners), Reaper, PollMs, al_wrap((Idx + 1))))
     end,
     al_assert(al_truthy(acr_supervisor:childspec(sym, sym, '!e')), "ensures"),
     Result_1.
@@ -2654,7 +2655,7 @@ http_start_impl(Port, Handler, Opts, N, Reuseport) ->
                     Cfg = #{':read-timeout-ms' => opt_i64(Opts, ':read-timeout-ms', 15000), ':write-timeout-ms' => opt_i64(Opts, ':write-timeout-ms', 15000), ':max-header-bytes' => opt_i64(Opts, ':max-header-bytes', 65536), ':max-body-bytes' => opt_i64(Opts, ':max-body-bytes', 16777216), ':max-keep-alive-requests' => opt_i64(Opts, ':max-keep-alive-requests', 1000)},
                     PollMs = opt_i64(Opts, ':accept-poll-ms', 200),
                     Reaper = spawn(fun() -> al_apply(fun() -> conn_reaper_loop(Handler, Cfg, self(), #{}) end, nil) end),
-                    Specs = http_listener_specs(AcceptListeners, Reaper, PollMs),
+                    Specs = http_listener_specs(AcceptListeners, Reaper, PollMs, 0),
                     SupPid = acr_supervisor:start_supervisor_typed_opts('one-for-one', Specs, 100, 60),
                     Handle = hrec(#{':lfd' => Lfd, ':listeners' => Listeners, ':port' => BoundPort, ':sup' => SupPid, ':reaper' => Reaper}),
                     receive
@@ -4020,6 +4021,9 @@ al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
 al_str(X) when is_atom(X) -> atom_to_list(X);
 al_str(X) when is_list(X) -> X;
 al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
+
+al_sym(S) when is_list(S) -> list_to_atom(S);
+al_sym(A) when is_atom(A) -> A.
 
 al_apply(F, Args) when is_function(F) -> erlang:apply(F, Args).
 

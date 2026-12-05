@@ -14,7 +14,7 @@
 
 (module exp.json
   (export parse json-parse
-          stringify json-stringify
+          stringify json-stringify try-stringify-at-depth
           get-str json-get-str
           get-int json-get-int
           get-bool json-get-bool
@@ -176,58 +176,82 @@
   (def- f64-finite-p ((x f64)) -> bool
     (let ((d (f64- x x))) (f64= d d)))
 
-  ;; Folds an already validated run of at most 18 decimal digits into a fixnum without a token copy.
-  (def- small-decimal ((s str) (i i64) (end i64) (acc i64)) -> i64
-    (if (fx>= i end)
-      acc
-      (small-decimal s (fx+ i 1) end (fx+ (fx* acc 10) (fx- (byte s i) 48)))))
+  ;; Scans and folds up to 18 decimal digits in a single pass without a token copy, returning (values acc end-pos).
+  (def- scan-int-fast ((s str) (i i64) (lim i64) (acc i64)) -> (values i64 i64)
+    (if (fx>= i lim)
+      (values acc i)
+      (let ((d (fx- (byte s i) 48)))
+        (if (and (fx>= d 0) (fx<= d 9))
+          (scan-int-fast s (fx+ i 1) lim (fx+ (fx* acc 10) d))
+          (values acc i)))))
 
-  ;; Parses an RFC 8259 strict numeric token, rejecting leading zeros, non-finite floats, and integer literals over
-  ;; 4300 digits (the BigInt conversion is quadratic; the cap keeps parse linear in the input size).
+  ;; Finishes parsing a JSON float or >18-digit exact integer after the single-pass fixnum scan stops at i2-in.
+  (def- parse-number-slow ((s str) (start i64) (i1 i64) (i2-in i64) (n i64)) -> (values bool any i64)
+    (let* ((i2 (scan-digits s i2-in n))
+           (digits (fx- i2 i1))
+           (has-frac (and (fx< i2 n) (fx= (byte s i2) 46)))
+           (i3 (if has-frac (scan-digits s (fx+ i2 1) n) i2)))
+      (if (and has-frac (fx= i3 (fx+ i2 1)))
+        (values nil "invalid fraction in JSON number" i2)
+        (let* ((has-exp (and (fx< i3 n)
+                             (let ((eb (byte s i3)))
+                               (or (fx= eb 101) (fx= eb 69)))))
+               (exp-digits-start
+                 (if has-exp
+                   (let ((e1 (fx+ i3 1)))
+                     (if (and (fx< e1 n)
+                              (let ((sb (byte s e1)))
+                                (or (fx= sb 43) (fx= sb 45))))
+                       (fx+ e1 1)
+                       e1))
+                   i3))
+               (i4 (if has-exp (scan-digits s exp-digits-start n) i3)))
+          (cond
+            ((and has-exp (fx= i4 exp-digits-start))
+             (values nil "invalid exponent in JSON number" i3))
+            ((or has-frac has-exp)
+             (let ((fv (f64 (sub s start i4))))
+               (if (f64-finite-p fv)
+                 (values t fv i4)
+                 (values nil "JSON float overflow (non-finite)" start))))
+            ((fx> digits 4300)
+             (values nil "JSON integer literal exceeds 4300 digits" start))
+            (t (values t (int (sub s start i4)) i4)))))))
+
+  ;; Parses an RFC 8259 strict numeric token in one pass on the <=18-digit integer fast path, rejecting leading zeros,
+  ;; non-finite floats, and integer literals over 4300 digits (keeping BigInt parsing linear in input size).
   (def- parse-number ((s str) (i i64) (n i64)) -> (values bool any i64)
-    (let* ((start i)
-           (neg (fx= (byte s i) 45))
-           (i1 (if neg (fx+ i 1) i))
-           (i2 (scan-digits s i1 n))
-           (digits (fx- i2 i1)))
-      (cond
-        ((fx= i2 i1)
-         (values nil "invalid JSON number" start))
-        ;; RFC 8259 forbids leading zeros like 01, -01, 00
-        ((and (fx> digits 1) (fx= (byte s i1) 48))
-         (values nil "leading zero in JSON number" start))
-        (t
-         (let* ((has-frac (and (fx< i2 n) (fx= (byte s i2) 46)))
-                (i3 (if has-frac (scan-digits s (fx+ i2 1) n) i2)))
-           (if (and has-frac (fx= i3 (fx+ i2 1)))
-             (values nil "invalid fraction in JSON number" i2)
-             (let* ((has-exp (and (fx< i3 n)
-                                  (let ((eb (byte s i3)))
-                                    (or (fx= eb 101) (fx= eb 69)))))
-                    (exp-digits-start
-                      (if has-exp
-                        (let ((e1 (fx+ i3 1)))
-                          (if (and (fx< e1 n)
-                                   (let ((sb (byte s e1)))
-                                     (or (fx= sb 43) (fx= sb 45))))
-                            (fx+ e1 1)
-                            e1))
-                        i3))
-                    (i4 (if has-exp (scan-digits s exp-digits-start n) i3)))
-               (cond
-                 ((and has-exp (fx= i4 exp-digits-start))
-                  (values nil "invalid exponent in JSON number" i3))
-                 ((or has-frac has-exp)
-                  (let ((fv (f64 (sub s start i4))))
-                    (if (f64-finite-p fv)
-                      (values t fv i4)
-                      (values nil "JSON float overflow (non-finite)" start))))
-                 ((fx<= digits 18)
-                  (let ((v (small-decimal s i1 i2 0)))
-                    (values t (if neg (fx- 0 v) v) i4)))
-                 ((fx> digits 4300)
-                  (values nil "JSON integer literal exceeds 4300 digits" start))
-                 (t (values t (int (sub s start i4)) i4))))))))))
+    (let* ((neg (fx= (byte s i) 45))
+           (i1 (if neg (fx+ i 1) i)))
+      (if (fx>= i1 n)
+        (values nil "invalid JSON number" i)
+        (let ((d0 (fx- (byte s i1) 48)))
+          (cond
+            ((or (fx< d0 0) (fx> d0 9))
+             (values nil "invalid JSON number" i))
+            ;; RFC 8259 forbids leading zeros like 01, -01, 00
+            ((fx= d0 0)
+             (let ((next (fx+ i1 1)))
+               (if (fx>= next n)
+                 (values t 0 next)
+                 (let ((nb (byte s next)))
+                   (cond
+                     ((and (fx>= nb 48) (fx<= nb 57))
+                      (values nil "leading zero in JSON number" i))
+                     ((or (fx= nb 46) (fx= nb 101) (fx= nb 69))
+                      (parse-number-slow s i i1 next n))
+                     (t (values t 0 next)))))))
+            (t
+             (let* ((cap (fx+ i1 18))
+                    (lim (if (fx< cap n) cap n)))
+               (bind ((acc i64) (i2 i64)) (scan-int-fast s (fx+ i1 1) lim d0)
+                 (if (fx>= i2 n)
+                   (values t (if neg (fx- 0 acc) acc) i2)
+                   (let ((nb (byte s i2)))
+                     (if (or (fx= nb 46) (fx= nb 101) (fx= nb 69)
+                             (and (fx>= nb 48) (fx<= nb 57)))
+                       (parse-number-slow s i i1 i2 n)
+                       (values t (if neg (fx- 0 acc) acc) i2))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Array & Object parser
@@ -238,7 +262,7 @@
     (bind ((ok bool) val (next i64)) (parse-value s i n (fx+ depth 1) unique-keys)
       (if (not ok)
         (values nil val next)
-        (let ((j (skip-ws s next n)))
+        (let ((j (bytes-skip-ws s next)))
           (if (fx>= j n)
             (values nil "unterminated JSON array" j)
             (let ((b (byte s j))
@@ -247,7 +271,7 @@
                 ((fx= b 93)
                  (values t (apply vec (reverse acc1)) (fx+ j 1)))
                 ((fx= b 44)
-                 (parse-array-loop s (skip-ws s (fx+ j 1) n) n acc1 depth unique-keys))
+                 (parse-array-loop s (bytes-skip-ws s (fx+ j 1)) n acc1 depth unique-keys))
                 (t
                  (values nil "expected ',' or ']' in JSON array" j)))))))))
 
@@ -258,17 +282,17 @@
       (bind ((kok bool) (key str) (k-next i64)) (parse-string s i n)
         (if (not kok)
           (values nil key k-next)
-          (let ((cpos (skip-ws s k-next n)))
+          (let ((cpos (bytes-skip-ws s k-next)))
             (cond
               ((or (fx>= cpos n) (not (fx= (byte s cpos) 58)))
                (values nil "expected ':' after JSON object key" cpos))
               ((and unique-keys (has m key))
                (values nil (cat "duplicate JSON object key at offset " (str i)) i))
               (t
-               (bind ((vok bool) val (v-next i64)) (parse-value s (skip-ws s (fx+ cpos 1) n) n (fx+ depth 1) unique-keys)
+               (bind ((vok bool) val (v-next i64)) (parse-value s (bytes-skip-ws s (fx+ cpos 1)) n (fx+ depth 1) unique-keys)
                  (if (not vok)
                    (values nil val v-next)
-                   (let* ((j (skip-ws s v-next n))
+                   (let* ((j (bytes-skip-ws s v-next))
                           (m1 (put m key val)))
                      (if (fx>= j n)
                        (values nil "unterminated JSON object" j)
@@ -277,7 +301,7 @@
                            ((fx= b 125)
                             (values t m1 (fx+ j 1)))
                            ((fx= b 44)
-                            (parse-object-loop s (skip-ws s (fx+ j 1) n) n m1 depth unique-keys))
+                            (parse-object-loop s (bytes-skip-ws s (fx+ j 1)) n m1 depth unique-keys))
                            (t
                             (values nil "expected ',' or '}' in JSON object" j)))))))))))))))
 
@@ -322,7 +346,7 @@
       (bind ((ok bool) val (pos i64)) (parse-value s (bytes-skip-ws s 0) n depth unique-keys)
         (if (not ok)
           (cons nil val)
-          (let ((end (skip-ws s pos n)))
+          (let ((end (bytes-skip-ws s pos)))
             (if (fx= end n)
               (cons t val)
               (cons nil (cat "trailing characters at offset " (str end)))))))))
@@ -343,7 +367,7 @@
   (def json-parse ((s str)) -> ParseResult (parse s))
 
   ;; ---------------------------------------------------------------------------
-  ;; JSON Serializer
+  ;; JSON Serializer (flat chunk accumulator + single-pass UTF-8 map path)
   ;; ---------------------------------------------------------------------------
 
   ;; Converts a 4-bit nibble value 0..15 to lowercase hex ASCII character byte.
@@ -365,14 +389,22 @@
             (hex-nibble (fxand (fxshr b 4) 15))
             (hex-nibble (fxand b 15))))))
 
-  ;; Escapes only special or invalid bytes, leaving the surrounding UTF-8 runs intact.
-  (def- escape-loop ((s str) (i i64) (j i64) (n i64) (acc StrParts)) -> str
+  ;; Appends escaped segments and closing quote directly onto the reversed chunk accumulator.
+  (def- emit-escape-loop ((s str) (i i64) (j i64) (n i64) (acc StrParts)) -> StrParts
     (let ((chunks (if (fx> j i) (cons (sub s i j) acc) acc)))
       (if (fx>= j n)
-        (bytes-concat (reverse (cons "\"" chunks)))
+        (cons "\"" chunks)
         (let ((next (fx+ j 1)))
-          (escape-loop s next (scan/scan-plain s next n) n
-                       (cons (esc-byte (byte s j)) chunks))))))
+          (emit-escape-loop s next (scan/scan-plain s next n) n
+                            (cons (esc-byte (byte s j)) chunks))))))
+
+  ;; Appends a double-quoted JSON string literal onto chunks (zero copy when plain ASCII/UTF-8).
+  (def- emit-quoted-str ((s str) (chunks StrParts)) -> StrParts
+    (let* ((n (len s))
+           (j (scan/scan-plain s 0 n)))
+      (if (fx= j n)
+        (cons "\"" (cons s (cons "\"" chunks)))
+        (emit-escape-loop s 0 j n (cons "\"" chunks)))))
 
   ;; Quotes a raw string as JSON, writing invalid UTF-8 bytes as lossy Latin-1 \u00XX escapes.
   (def quote-str ((s str)) -> str
@@ -380,33 +412,42 @@
            (j (scan/scan-plain s 0 n)))
       (if (fx= j n)
         (cat "\"" s "\"")
-        (escape-loop s 0 j n (list "\"")))))
+        (bytes-concat (reverse (emit-escape-loop s 0 j n (list "\"")))))))
 
   ;; Serializes a raw string into double-quoted JSON string literal (alias for quote-str).
   (def json-quote-str ((s str)) -> str (quote-str s))
 
-  ;; Serializes vector elements into a comma-separated bracketed JSON array string at nesting depth depth.
-  (def- stringify-vec-loop ((v JsonArr) (i i64) (n i64) (acc StrParts) (depth i64)) -> str
-    (if (fx>= i n)
-      (cat "[" (string-join (reverse acc) ",") "]")
-      (stringify-vec-loop v (fx+ i 1) n (cons (stringify-d (at v i) depth) acc) depth)))
+  ;; Escapes a map key onto chunks while verifying valid UTF-8 in one pass; returns nil on invalid UTF-8.
+  (def- emit-valid-key-loop ((s str) (i i64) (j i64) (n i64) (acc StrParts)) -> (? StrParts)
+    (let ((chunks (if (fx> j i) (cons (sub s i j) acc) acc)))
+      (if (fx>= j n)
+        (cons "\":" chunks)
+        (let ((b (byte s j)))
+          (if (fx>= b 128)
+            nil
+            (let ((next (fx+ j 1)))
+              (emit-valid-key-loop s next (scan/scan-plain s next n) n
+                                   (cons (esc-byte b) chunks))))))))
 
-  ;; Finds the first byte index in s[i..n) that does not start a valid UTF-8 sequence, or n if valid UTF-8.
-  (def- scan-invalid-utf8 ((s str) (i i64) (n i64)) -> i64
-    (cond
-      ((fx>= i n) n)
-      ((and (fx<= (fx+ i 4) n) (fx= (fxand (bytes-u32-at s i) 2155905152) 0))
-       (scan-invalid-utf8 s (fx+ i 4) n))
-      ((fx< (byte s i) 128) (scan-invalid-utf8 s (fx+ i 1) n))
-      (t (let ((ul (scan/utf8-len s i n)))
-           (if (fx= ul 0) i (scan-invalid-utf8 s (fx+ i ul) n))))))
+  ;; Emits "\"<key>\":" onto chunks in one pass when k is valid UTF-8, or returns nil on invalid UTF-8.
+  (def- emit-valid-key ((k str) (chunks StrParts)) -> (? StrParts)
+    (let* ((n (len k))
+           (j (scan/scan-plain k 0 n)))
+      (if (fx= j n)
+        (cons "\":" (cons k (cons "\"" chunks)))
+        (let ((b (byte k j)))
+          (if (fx>= b 128)
+            nil
+            (let ((c1 (if (fx> j 0) (cons (sub k 0 j) (cons "\"" chunks)) (cons "\"" chunks))))
+              (emit-valid-key-loop k (fx+ j 1) (scan/scan-plain k (fx+ j 1) n) n
+                                   (cons (esc-byte b) c1))))))))
 
   ;; Rebuilds string s replacing each invalid UTF-8 byte b with its 2-byte UTF-8 encoding of U+00XX (matching quote-str).
   (def- canonical-json-key-loop ((s str) (i i64) (n i64) (acc StrParts)) -> str
-    (let ((j (scan-invalid-utf8 s i n)))
+    (let ((j (scan/scan-utf8 s i n)))
       (if (fx>= j n)
         (let ((acc1 (if (fx> j i) (cons (sub s i j) acc) acc)))
-          (string-join (reverse acc1) ""))
+          (bytes-concat (reverse acc1)))
         (let ((acc1 (if (fx> j i) (cons (sub s i j) acc) acc))
               (enc (utf8-encode (byte s j))))
           (canonical-json-key-loop s (fx+ j 1) n (cons enc acc1))))))
@@ -414,28 +455,12 @@
   ;; Returns the exact decoded UTF-8 member name that quote-str produces (zero-copy when s is already valid UTF-8).
   (def- canonical-json-key ((s str)) -> str
     (let* ((n (len s))
-           (j (scan-invalid-utf8 s 0 n)))
+           (j (scan/scan-utf8 s 0 n)))
       (if (fx>= j n)
         s
         (canonical-json-key-loop s (fx+ j 1) n
                                  (cons (utf8-encode (byte s j))
                                        (if (fx> j 0) (list (sub s 0 j)) nil))))))
-
-  ;; Detects when map keys can be serialized as-is, without coercion or deduplication.
-  (def- valid-string-keys-p ((keys (list any))) -> bool
-    (if (null keys)
-      t
-      (let ((k (car keys)))
-        (and (stringp k)
-             (let ((n (len k))) (fx= (scan-invalid-utf8 k 0 n) n))
-             (valid-string-keys-p (cdr keys))))))
-
-  ;; Serializes maps with distinct, valid UTF-8 string keys in the existing canonical order.
-  (def- stringify-string-map ((m (map any any)) (keys (list str)) (acc StrParts) (depth i64)) -> str
-    (if (null keys)
-      (cat "{" (string-join (reverse acc) ",") "}")
-      (let ((k (car keys)))
-        (stringify-string-map m (cdr keys) (cons (cat (quote-str k) ":" (stringify-d (get m k) depth)) acc) depth))))
 
   ;; Precomputes (cons valid-utf8-string-keys all-canonical-string-keys) so valid UTF-8 keys take precedence over
   ;; colliding invalid-UTF-8 string keys and all string keys take precedence over colliding coerced non-string keys.
@@ -445,47 +470,14 @@
       ((stringp (car keys))
        (let* ((k (car keys))
               (n (len k))
-              (j (scan-invalid-utf8 k 0 n)))
+              (j (scan/scan-utf8 k 0 n)))
          (if (fx>= j n)
            (string-key-sets (cdr keys) (put valid k t) (put all k t))
            (let ((ck (canonical-json-key-loop k (fx+ j 1) n
-                                              (cons (utf8-encode (char-code-at k j))
+                                              (cons (utf8-encode (byte k j))
                                                     (if (fx> j 0) (list (sub k 0 j)) nil)))))
              (string-key-sets (cdr keys) valid (put all ck t))))))
       (t (string-key-sets (cdr keys) valid all))))
-
-  ;; Serializes map entries in canonical key order while deduplicating on decoded UTF-8 member names (valid UTF-8
-  ;; string keys first, then invalid-UTF-8 string keys, then coerced non-string keys) so no member name ever repeats.
-  (def- stringify-map-loop ((m (map any any)) (keys (list any)) (acc StrParts) (valid-strs KeySet) (all-strs KeySet) (seen-bad KeySet) (coerced KeySet) (depth i64)) -> str
-    (if (null keys)
-      (cat "{" (string-join (reverse acc) ",") "}")
-      (let ((k (car keys)))
-        (if (stringp k)
-          (if (has valid-strs k)
-            (stringify-map-loop m (cdr keys) (cons (cat (quote-str k) ":" (stringify-d (get m k) depth)) acc) valid-strs all-strs seen-bad coerced depth)
-            (let ((ck (canonical-json-key k)))
-              (if (or (has valid-strs ck) (has seen-bad ck))
-                (stringify-map-loop m (cdr keys) acc valid-strs all-strs seen-bad coerced depth)
-                (stringify-map-loop m
-                                    (cdr keys)
-                                    (cons (cat (quote-str k) ":" (stringify-d (get m k) depth)) acc)
-                                    valid-strs
-                                    all-strs
-                                    (put seen-bad ck t)
-                                    coerced
-                                    depth))))
-          (let* ((ks (str k))
-                 (ck (canonical-json-key ks)))
-            (if (or (has all-strs ck) (has coerced ck))
-              (stringify-map-loop m (cdr keys) acc valid-strs all-strs seen-bad coerced depth)
-              (stringify-map-loop m
-                                  (cdr keys)
-                                  (cons (cat (quote-str ks) ":" (stringify-d (get m k) depth)) acc)
-                                  valid-strs
-                                  all-strs
-                                  seen-bad
-                                  (put coerced ck t)
-                                  depth)))))))
 
   ;; Builds the first unencodable integer via binary squaring, without decimal parsing or formatting.
   (def- pow-int-loop ((base JsonInt) (e i64) (acc JsonInt)) -> JsonInt
@@ -496,47 +488,179 @@
        (let ((next-acc (if (fx= (fxand e 1) 0) acc (* acc base))))
          (pow-int-loop (* base base) (fxshr e 1) next-acc)))))
 
-  ;; Integers with magnitude below 2^128 fit; build the exact decimal bound only for larger BigInts.
-  (def- stringify-int ((val JsonInt)) -> str
-    (let ((negative (< val 0)))
-      (if (if negative
-            (> val -340282366920938463463374607431768211456)
-            (< val 340282366920938463463374607431768211456))
-        (str val)
-        (let ((bound (pow-int-loop 10 4300 1)))
-          (if (if negative (> val (- 0 bound)) (< val bound))
-            (str val)
-            (error "exp.json/stringify: integer exceeds 4300 digits"))))))
+  ;; Checks the inline fixnum range first so common integers never touch BigInt comparison; wider BigInts check 2^128
+  ;; before building 10^4300. Returns updated chunks on success or an error string when exceeding 4300 digits.
+  (def- emit-int ((val JsonInt) (chunks StrParts)) -> any
+    (if (and (>= val -1152921504606846976) (<= val 1152921504606846975))
+      (cons (number-to-string val) chunks)
+      (let ((negative (< val 0)))
+        (if (if negative
+              (> val -340282366920938463463374607431768211456)
+              (< val 340282366920938463463374607431768211456))
+          (cons (number-to-string val) chunks)
+          (let ((bound (pow-int-loop 10 4300 1)))
+            (if (if negative (> val (- 0 bound)) (< val bound))
+              (cons (number-to-string val) chunks)
+              "exp.json/stringify: integer exceeds 4300 digits"))))))
 
-  ;; Serializes one value at container depth depth, enforcing the same depth and integer limits as parse.
-  ;; val is any Alien value, not only decoded JSON: symbols and unsupported values become JSON strings.
-  (def- stringify-d ((val any) (depth i64)) -> str
+  ;; Appends comma-separated array elements onto the flat reversed chunk accumulator.
+  (def- emit-vec-loop ((v JsonArr) (i i64) (n i64) (depth i64) (chunks StrParts)) -> any
+    (if (fx>= i n)
+      (cons "]" chunks)
+      (let* ((c1 (if (fx= i 0) chunks (cons "," chunks)))
+             (c2 (emit-val (at v i) depth c1)))
+        (if (stringp c2)
+          c2
+          (emit-vec-loop v (fx+ i 1) n depth c2)))))
+
+  ;; Validates all elements of vector v against container depth and 4300-digit integer limits.
+  (def- validate-vec ((v JsonArr) (i i64) (n i64) (depth i64)) -> (? str)
+    (if (fx>= i n)
+      nil
+      (let ((err (validate-val (at v i) depth)))
+        (if (null err) (validate-vec v (fx+ i 1) n depth) err))))
+
+  ;; Validates all values of map m (including keys shadowed on coercion) against depth and integer limits.
+  (def- validate-map ((m (map any any)) (keys (list any)) (depth i64)) -> (? str)
+    (if (null keys)
+      nil
+      (let ((err (validate-val (get m (car keys)) depth)))
+        (if (null err) (validate-map m (cdr keys) depth) err))))
+
+  ;; Validates a shadowed map value against the same nesting depth (<= 128) and integer (<= 4300 digits) limits as emit-val.
+  (def- validate-val ((val any) (depth i64)) -> (? str)
     (cond
-      ((eq val 'json-null) "null")
-      ((eq val 'json-true) "true")
-      ((eq val 'json-false) "false")
-      ((null val) "null")
-      ((eq val t) "true")
-      ((stringp val) (quote-str val))
-      ((f64p val) (if (f64-finite-p val) (f64->str val) "null"))
-      ((numberp val) (stringify-int val))
-      ((and (or (vecp val) (mapp val)) (fx>= depth 128))
-       (error "exp.json/stringify: nesting depth exceeds 128"))
-      ((vecp val) (stringify-vec-loop val 0 (len val) nil (fx+ depth 1)))
+      ((numberp val)
+       (if (and (>= val -1152921504606846976) (<= val 1152921504606846975))
+         nil
+         (let ((negative (< val 0)))
+           (if (if negative
+                 (> val -340282366920938463463374607431768211456)
+                 (< val 340282366920938463463374607431768211456))
+             nil
+             (let ((bound (pow-int-loop 10 4300 1)))
+               (if (if negative (> val (- 0 bound)) (< val bound))
+                 nil
+                 "exp.json/stringify: integer exceeds 4300 digits"))))))
+      ((vecp val)
+       (if (fx>= depth 128)
+         "exp.json/stringify: nesting depth exceeds 128"
+         (validate-vec val 0 (len val) (fx+ depth 1))))
       ((mapp val)
-       (let ((keys (map-keys val))
-             (next-depth (fx+ depth 1)))
-         (if (valid-string-keys-p keys)
-           (stringify-string-map val keys nil next-depth)
-           (let ((ksets (string-key-sets keys (map) (map))))
-             (stringify-map-loop val keys nil (car ksets) (cdr ksets) (map) (map) next-depth)))))
-      ((symbolp val) (quote-str (str val)))
-      (t (quote-str (format-sexp val)))))
+       (if (fx>= depth 128)
+         "exp.json/stringify: nesting depth exceeds 128"
+         (validate-map val (map-keys val) (fx+ depth 1))))
+      (t nil)))
+
+  ;; Serializes map entries with deduplication on decoded UTF-8 member names (valid UTF-8 string keys first, then
+  ;; invalid-UTF-8 string keys, then coerced non-string keys) directly onto the flat chunk accumulator.
+  ;; Shadowed entries are still validated against nesting depth and integer digit bounds.
+  (def- emit-map-slow ((m (map any any)) (keys (list any)) (first bool) (valid-strs KeySet) (all-strs KeySet) (seen-bad KeySet) (coerced KeySet) (depth i64) (chunks StrParts)) -> any
+    (if (null keys)
+      (cons "}" chunks)
+      (let ((k (car keys)))
+        (if (stringp k)
+          (if (has valid-strs k)
+            (let* ((c1 (if first chunks (cons "," chunks)))
+                   (c2 (cons ":" (emit-quoted-str k c1)))
+                   (c3 (emit-val (get m k) depth c2)))
+              (if (stringp c3)
+                c3
+                (emit-map-slow m (cdr keys) nil valid-strs all-strs seen-bad coerced depth c3)))
+            (let ((ck (canonical-json-key k)))
+              (if (or (has valid-strs ck) (has seen-bad ck))
+                (let ((err (validate-val (get m k) depth)))
+                  (if (null err)
+                    (emit-map-slow m (cdr keys) first valid-strs all-strs seen-bad coerced depth chunks)
+                    err))
+                (let* ((c1 (if first chunks (cons "," chunks)))
+                       (c2 (cons ":" (emit-quoted-str k c1)))
+                       (c3 (emit-val (get m k) depth c2)))
+                  (if (stringp c3)
+                    c3
+                    (emit-map-slow m (cdr keys) nil valid-strs all-strs (put seen-bad ck t) coerced depth c3))))))
+          (let* ((ks (str k))
+                 (ck (canonical-json-key ks)))
+            (if (or (has all-strs ck) (has coerced ck))
+              (let ((err (validate-val (get m k) depth)))
+                (if (null err)
+                  (emit-map-slow m (cdr keys) first valid-strs all-strs seen-bad coerced depth chunks)
+                  err))
+              (let* ((c1 (if first chunks (cons "," chunks)))
+                     (c2 (cons ":" (emit-quoted-str ks c1)))
+                     (c3 (emit-val (get m k) depth c2)))
+                (if (stringp c3)
+                  c3
+                  (emit-map-slow m (cdr keys) nil valid-strs all-strs seen-bad (put coerced ck t) depth c3)))))))))
+
+  ;; Single-pass map serializer for the common valid-UTF-8 string-key case; falls back to emit-map-slow if any key is
+  ;; non-string or invalid UTF-8 without having mutated any external state.
+  (def- emit-map-fast ((m (map any any)) (all-keys (list any)) (keys (list any)) (first bool) (depth i64) (chunks StrParts) (chunks0 StrParts)) -> any
+    (if (null keys)
+      (cons "}" chunks)
+      (let ((k (car keys)))
+        (if (not (stringp k))
+          (let ((ksets (string-key-sets all-keys (map) (map))))
+            (emit-map-slow m all-keys t (car ksets) (cdr ksets) (map) (map) depth (cons "{" chunks0)))
+          (let* ((c1 (if first chunks (cons "," chunks)))
+                 (c2 (emit-valid-key k c1)))
+            (if (null c2)
+              (let ((ksets (string-key-sets all-keys (map) (map))))
+                (emit-map-slow m all-keys t (car ksets) (cdr ksets) (map) (map) depth (cons "{" chunks0)))
+              (let ((c3 (emit-val (get m k) depth c2)))
+                (if (stringp c3)
+                  c3
+                  (emit-map-fast m all-keys (cdr keys) nil depth c3 chunks0)))))))))
+
+  ;; Appends RFC 8259 JSON fragments for val onto chunks at container depth depth; returns updated chunks or error str.
+  ;; val is any Alien value, not only decoded JSON: symbols and unsupported values become JSON strings.
+  (def- emit-val ((val any) (depth i64) (chunks StrParts)) -> any
+    (cond
+      ((stringp val) (emit-quoted-str val chunks))
+      ((numberp val) (emit-int val chunks))
+      ((vecp val)
+       (if (fx>= depth 128)
+         "exp.json/stringify: nesting depth exceeds 128"
+         (let ((n (len val)))
+           (if (fx= n 0)
+             (cons "[]" chunks)
+             (emit-vec-loop val 0 n (fx+ depth 1) (cons "[" chunks))))))
+      ((mapp val)
+       (if (fx>= depth 128)
+         "exp.json/stringify: nesting depth exceeds 128"
+         (let ((keys (map-keys val)))
+           (if (null keys)
+             (cons "{}" chunks)
+             (emit-map-fast val keys keys t (fx+ depth 1) (cons "{" chunks) chunks)))))
+      ((eq val 'json-null) (cons "null" chunks))
+      ((eq val 'json-true) (cons "true" chunks))
+      ((eq val 'json-false) (cons "false" chunks))
+      ((null val) (cons "null" chunks))
+      ((eq val t) (cons "true" chunks))
+      ((f64p val) (cons (if (f64-finite-p val) (f64->str val) "null") chunks))
+      ((symbolp val) (emit-quoted-str (str val) chunks))
+      (t (emit-quoted-str (format-sexp val) chunks))))
+
+  ;; Materializes a non-empty reversed chunk list into a single string, avoiding reverse/concat for 1-chunk scalars.
+  (def- finish-chunks ((chunks StrParts)) -> str
+    (if (null (cdr chunks))
+      (car chunks)
+      (bytes-concat (reverse chunks))))
+
+  ;; Non-throwing serializer starting at enclosing container depth start-depth, returning (t . json) or (nil . err).
+  (def try-stringify-at-depth ((val any) (start-depth i64)) -> (pair bool str)
+    (let ((res (emit-val val start-depth nil)))
+      (if (stringp res)
+        (cons nil res)
+        (cons t (finish-chunks res)))))
 
   ;; Serializes any Alien value to RFC 8259 JSON: non-finite floats become null, symbols and other values become
   ;; strings, non-string map keys are coerced without ever duplicating a member name, nesting is capped at 128.
   (def stringify ((val any)) -> str
-    (stringify-d val 0))
+    (let ((res (emit-val val 0 nil)))
+      (if (stringp res)
+        (error res)
+        (finish-chunks res))))
 
   ;; Serializes any Alien data structure to RFC 8259 JSON (alias for stringify).
   (def json-stringify ((val any)) -> str (stringify val))
@@ -574,11 +698,12 @@
   ;; Retrieves a boolean at key k ('json-true/t -> t, 'json-false/nil -> nil), or fallback for non-objects, missing
   ;; keys, and non-boolean values.
   (def get-bool ((m JsonValue) (k str) (fallback bool)) -> bool
-    (if (and (mapp m) (has m k))
+    (if (mapp m)
       (let ((v (get m k)))
         (cond
           ((or (eq v 'json-true) (eq v t)) t)
-          ((or (eq v 'json-false) (null v)) nil)
+          ((eq v 'json-false) nil)
+          ((null v) (if (has m k) nil fallback))
           (t fallback)))
       fallback))
 

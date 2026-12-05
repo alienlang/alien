@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 94 fns, 0 structs | 6 effectful]
+// [Alien pure view (js) | 128 fns, 0 structs | 9 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -44,6 +44,20 @@ function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vector
 function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
   if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
   return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
+}
+function al_div(a, b) { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
+  if (typeof a === "bigint" && typeof b === "bigint") {
+    if (b === 0n) throw new Error("division by zero");
+    const q = a / b; return (a % b !== 0n && (a < 0n) !== (b < 0n)) ? q - 1n : q;
+  }
+  if (typeof a === "number" && typeof b === "number") return a / b;
+  throw new TypeError("Cannot mix integer and float operands");
+}
+function al_mod(a, b) { // integer floored modulo: result has the sign of b
+  if (typeof a !== "bigint" || typeof b !== "bigint") throw new TypeError("mod expects integer operands");
+  if (b === 0n) throw new Error("division by zero");
+  const m = a % b;
+  return (m !== 0n && (m < 0n) !== (b < 0n)) ? m + b : m;
 }
 const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
@@ -1336,9 +1350,182 @@ function xaAcrPProcFns(fns, userFns, preemptP, pollInst, acc, nFns, nRw, nPolls)
   }
 }
 
+/** Minimum function count before an ACR phase pays for the worker pool; smaller modules stay sequential. */
+function xaAcrPgMinFns() {
+  return 48n;
+}
+
+/**
+ * Target number of weight-balanced groups per phase: enough to balance the 8 pool threads while staying
+ * below pmap-vec's 126-task direct dispatch limit (a group-split pass yields at most 2x + 1 groups).
+ */
+function xaAcrPgNtasks() {
+  return 48n;
+}
+
+/** Pair every AIR function with its size weight (2 + instruction count per block) in order: (witems . total). */
+function xaAcrPgWeighFns(fns, acc, tot) {
+  if ((fns === null)) {
+    return cons(reverse(acc), tot);
+  } else {
+    const w = xaAirHfnWeight(head(fns));
+    return xaAcrPgWeighFns(tail(fns), cons(cons(w, head(fns)), acc), al_wrap((tot + w)));
+  }
+}
+
+/**
+ * Split weighted items into contiguous groups in order: a group closes once it reaches cap, and an item that would
+ * push a non-empty group past cap opens a new group, so heavy items run alone. Returns the groups in order.
+ */
+function xaAcrPgGroupLoop(witems, cap, cur, curW, acc) {
+  if ((witems === null)) {
+    return reverse(((cur === null) ? acc : cons(reverse(cur), acc)));
+  } else {
+    const w = head(head(witems));
+    const it = tail(head(witems));
+    const nw = al_wrap((curW + w));
+    if (((!(cur === null)) && (nw > cap))) {
+      if ((w >= cap)) {
+        return xaAcrPgGroupLoop(tail(witems), cap, null, 0n, cons([it], cons(reverse(cur), acc)));
+      } else {
+        return xaAcrPgGroupLoop(tail(witems), cap, [it], w, cons(reverse(cur), acc));
+      }
+    } else if ((nw >= cap)) {
+      return xaAcrPgGroupLoop(tail(witems), cap, null, 0n, cons(reverse(cons(it, cur)), acc));
+    } else {
+      return xaAcrPgGroupLoop(tail(witems), cap, cons(it, cur), nw, acc);
+    }
+  }
+}
+
+/** Group cap for a total weight: total / ntasks, at least 1. */
+function xaAcrPgCap(tot, ntasks) {
+  const c = al_wrap(al_div(tot, ntasks));
+  if ((c < 1n)) {
+    return 1n;
+  } else {
+    return c;
+  }
+}
+
+/** Partition AIR functions into contiguous weight-balanced groups for ordered pmap-vec dispatch. */
+function xaAcrPgFnGroups(fns, ntasks) {
+  const wr = xaAcrPgWeighFns(fns, null, 0n);
+  return xaAcrPgGroupLoop(head(wr), xaAcrPgCap(tail(wr), ntasks), null, 0n, null);
+}
+
+/** True when a function list is large enough for a parallel ACR phase. */
+function xaAcrPgP(fns) {
+  return al_bool((xaListLen(fns) >= xaAcrPgMinFns()));
+}
+
+/** pmap-vec worker: audit, rewrite and poll one contiguous group of functions; returns (fns n-fns n-rw n-polls). */
+// local
+function xaAcrPProcChunk(task) {
+  return xaAcrPProcFns(nth(0n, task), nth(1n, task), nth(2n, task), nth(3n, task), null, 0n, 0n, 0n);
+}
+
+/** Build the proc-chunk task vector (group user-fns preempt-p poll-inst), one task per group in order. */
+// local
+function xaAcrPMkProcTasks(groups, userFns, preemptP, pollInst, acc) {
+  if ((groups === null)) {
+    return xaAirListToVec(reverse(acc));
+  } else {
+    return xaAcrPMkProcTasks(tail(groups), userFns, preemptP, pollInst, cons([head(groups), userFns, preemptP, pollInst], acc));
+  }
+}
+
+/** Concatenate proc-chunk results in group order and sum their function, rewrite and poll counts. */
+// local
+function xaAcrPMergeProc(resVec, i, n, accRev, nFns, nRw, nPolls) {
+  if ((i >= n)) {
+    return [reverse(accRev), nFns, nRw, nPolls];
+  } else {
+    const r = al_at(resVec, i);
+    return xaAcrPMergeProc(resVec, al_wrap((i + 1n)), n, xaRevPrepend(nth(0n, r), accRev), al_wrap((nFns + nth(1n, r))), al_wrap((nRw + nth(2n, r))), al_wrap((nPolls + nth(3n, r))));
+  }
+}
+
+/** xa-acr-p-proc-fns over contiguous weight-balanced groups in parallel: the same functions, counts and first error. */
+// local
+function xaAcrPProcFnsPar(fns, userFns, preemptP, pollInst) {
+  if ((!al_truthy(xaAcrPgP(fns)))) {
+    return xaAcrPProcFns(fns, userFns, preemptP, pollInst, null, 0n, 0n, 0n);
+  } else {
+    const tasks = xaAcrPMkProcTasks(xaAcrPgFnGroups(fns, xaAcrPgNtasks()), userFns, preemptP, pollInst, null);
+    const resVec = pmapVec(xaAcrPProcChunk, tasks);
+    return xaAcrPMergeProc(resVec, 0n, al_len(resVec), null, 0n, 0n, 0n);
+  }
+}
+
+/**
+ * pmap-vec worker: verify one contiguous group of AIR functions against the shared module context, returning
+ * the reversed diagnostic accumulator xa-air-v-verify-funcs-loop builds.
+ */
+// local
+function xaAcrVerifyChunk(task) {
+  return xaAirVVerifyFuncsLoop(
+    nth(0n, task),
+    nth(1n, task),
+    nth(2n, task),
+    nth(3n, task),
+    nth(4n, task),
+    null
+  );
+}
+
+/** Build the verify-chunk task vector (group mod-attrs fn-map data-map allow-priv-p) in group order. */
+// local
+function xaAcrMkVerifyTasks(groups, modAttrs, fnMap, dataMap, allowPrivP, acc) {
+  if ((groups === null)) {
+    return xaAirListToVec(reverse(acc));
+  } else {
+    return xaAcrMkVerifyTasks(tail(groups), modAttrs, fnMap, dataMap, allowPrivP, cons([head(groups), modAttrs, fnMap, dataMap, allowPrivP], acc));
+  }
+}
+
+/** Stack the reversed per-group accumulators onto acc in group order, as the sequential loop would. */
+// local
+function xaAcrVerifyMerge(resVec, i, n, acc) {
+  if ((i >= n)) {
+    return acc;
+  } else {
+    return xaAcrVerifyMerge(resVec, al_wrap((i + 1n)), n, xaAppendFast(al_at(resVec, i), acc));
+  }
+}
+
+/**
+ * Parallel twin of xa-air-verify-mod-opts: the same module-level data, name and entry-alias checks, then every
+ * function verified in contiguous parallel groups, returning the identical (ok-p errors) result in order.
+ */
+function xaAcrVerifyModPar(mod, allowPrivP) {
+  const funcs = xaAirModFuncs(mod);
+  if ((!al_truthy(xaAcrPgP(funcs)))) {
+    return xaAirVerifyModOpts(mod, allowPrivP);
+  } else {
+    const modAttrs = xaAirModAttrs(mod);
+    const ep = (
+      ((allowPrivP === null) && al_truthy(xaAirVHasAttrP(modAttrs, "privileged")))
+        ? [("[AIR verify] " + (String(xaAirModName(mod)) + ": Module declares privileged attr without allow-privileged-p"))]
+        : null
+    );
+    const modPrivP = (al_truthy(allowPrivP) ? xaAirVHasAttrP(modAttrs, "privileged") : null);
+    const dmRes = xaAirVBuildDataMapOpts(xaAirModData(mod), new Map(), modPrivP, ep);
+    const dataMap = head(dmRes);
+    const fmRes = xaAirVBuildFnMap(funcs, new Map(), tail(dmRes));
+    const fnMap = head(fmRes);
+    const e1b = xaAirVCheckAllEntryAliases(funcs, fnMap, new Map(), tail(fmRes));
+    const tasks = xaAcrMkVerifyTasks(xaAcrPgFnGroups(funcs, xaAcrPgNtasks()), modAttrs, fnMap, dataMap, allowPrivP, null);
+    const resVec = pmapVec(xaAcrVerifyChunk, tasks);
+    const errs = reverse(xaAcrVerifyMerge(resVec, 0n, al_len(resVec), e1b));
+    return [al_bool((errs === null)), errs];
+  }
+}
+
 /**
  * Audit lmod/cmod0b/bclo-refs0 for unsupported features, rewrite actor ops/closures, optionally
  * insert entry and loop-header rt_acr_poll calls, fix effects, and verify via stock AIR verifier.
+ * Large modules audit/rewrite and verify in ordered parallel groups (same result and first error).
  */
 function xaAcrAuditAndRewriteMod(lmod, cmod0b, bcloRefs0, preemptP) {
   const _d0 = xaAcrPAuditSexpStk([xaAirModData(lmod)], "lmod-data");
@@ -1348,14 +1535,342 @@ function xaAcrAuditAndRewriteMod(lmod, cmod0b, bcloRefs0, preemptP) {
   const fns0 = xaAirModFuncs(lmod);
   const userFns = xaAcrPFnNameSet(fns0, new Map());
   const pollInst = xaAcrPMkPollInst();
-  const pr = xaAcrPProcFns(fns0, userFns, preemptP, pollInst, null, 0n, 0n, 0n);
+  const pr = xaAcrPProcFnsPar(fns0, userFns, preemptP, pollInst);
   const fns1 = xaAirLFixEffectsOpts(nth(0n, pr), null);
   const lmodNew = xaAirMkMod(xaAirModName(lmod), xaAirModData(lmod), fns1, xaAirModAttrs(lmod));
-  const ver = xaAirVerifyModOpts(lmodNew, null);
+  const ver = xaAcrVerifyModPar(lmodNew, null);
   if ((nth(0n, ver) === null)) {
     throw new Error(("acr-pass: AIR verification failed: " + xaBeX64JoinErrs(nth(1n, ver))));
   } else {
     return [lmodNew, bcloNew, [nth(1n, pr), nth(2n, pr), nth(3n, pr)]];
+  }
+}
+
+/**
+ * Lower the 8 stage-1 def chunks in order on this thread, as xa-air-m4b-par-vhl-chunk lowers each chunk, raising
+ * a chunk's lowering error; returns a list of (hfuncs chunk-data data-kinds) in chunk order.
+ */
+// local
+function xaAcrFrLowerChunks(tasks, i, n, acc) {
+  if ((i >= n)) {
+    return reverse(acc);
+  } else {
+    const task = al_at(tasks, i);
+    const st0 = xaAirLMkSt(nth(2n, task), new Map(), null, nth(0n, task));
+    const st0a = xaAirLStSetOpts(st0, nth(4n, task), null, null, nth(3n, task));
+    const lr = xaAirLLowerDefsLoop(nth(1n, task), st0a, null);
+    if (al_truthy(xaAirErrP(lr))) {
+      throw new Error(tail(lr));
+    } else {
+      const chunkData = tail(tail(lr));
+      return xaAcrFrLowerChunks(tasks, al_wrap((i + 1n)), n, cons([head(tail(lr)), chunkData, xaAirH2lBuildDataKinds(chunkData, new Map())], acc));
+    }
+  }
+}
+
+/** Concatenate every chunk's lowered functions in chunk order. */
+// local
+function xaAcrFrAllHfns(chunks, accRev) {
+  if ((chunks === null)) {
+    return reverse(accRev);
+  } else {
+    return xaAcrFrAllHfns(tail(chunks), xaRevPrepend(nth(0n, head(chunks)), accRev));
+  }
+}
+
+/** Concatenate every chunk's AIR data in chunk order (the stage-1 module data). */
+// local
+function xaAcrFrAllData(chunks, accRev) {
+  if ((chunks === null)) {
+    return reverse(accRev);
+  } else {
+    return xaAcrFrAllData(tail(chunks), xaRevPrepend(nth(1n, head(chunks)), accRev));
+  }
+}
+
+/** Total size weight of one function group. */
+// local
+function xaAcrFrGroupWeight(fns, acc) {
+  if ((fns === null)) {
+    return acc;
+  } else {
+    return xaAcrFrGroupWeight(tail(fns), al_wrap((acc + xaAirHfnWeight(head(fns)))));
+  }
+}
+
+/** Push (weight . (canonical-index . task)) for every group of one chunk; returns (next-index . acc). */
+// local
+function xaAcrFrPushGroups(groups, dk, ctx, idx, acc) {
+  if ((groups === null)) {
+    return cons(idx, acc);
+  } else {
+    return xaAcrFrPushGroups(tail(groups), dk, ctx, al_wrap((idx + 1n)), cons(cons(xaAcrFrGroupWeight(head(groups), 0n), cons(idx, cons(head(groups), cons(dk, ctx)))), acc));
+  }
+}
+
+/** Build the weighted fused-pass tasks of all chunks in canonical (chunk, group) order. */
+// local
+function xaAcrFrMkTasks(chunks, cap, ctx, idx, acc) {
+  if ((chunks === null)) {
+    return reverse(acc);
+  } else {
+    const c = head(chunks);
+    const groups = xaAcrPgGroupLoop(head(xaAcrPgWeighFns(nth(0n, c), null, 0n)), cap, null, 0n, null);
+    const r = xaAcrFrPushGroups(groups, nth(2n, c), ctx, idx, acc);
+    return xaAcrFrMkTasks(tail(chunks), cap, ctx, head(r), tail(r));
+  }
+}
+
+/**
+ * Name set of the fused pass, built before the functions are optimized: every function name maps to t, or to its
+ * hook triple when its base name is a hook stub. It equals the xa-acr-p-fn-name-set map of the canonical path
+ * whenever every stub passes xa-acr-p-check-hook-stub, which xa-acr-fr-check-stubs applies in the pool.
+ */
+// local
+function xaAcrFrNameSet(fns, acc) {
+  if ((fns === null)) {
+    return acc;
+  } else {
+    const nm = xaAirFnName(head(fns));
+    const hk = xaAcrPHookInfo(nm);
+    return xaAcrFrNameSet(tail(fns), xaSbPut(nm, ((hk === null) ? true : hk), acc));
+  }
+}
+
+/**
+ * Apply xa-acr-p-check-hook-stub to every optimized, not yet rewritten function of a group that user-fns maps to a
+ * hook triple (the same function form xa-acr-p-fn-name-set checks on the canonical path); raises on a bad stub.
+ */
+// local
+function xaAcrFrCheckStubs(fns, userFns) {
+  if ((fns === null)) {
+    return true;
+  } else if (pairp(xaSbGetVal(xaAirFnName(head(fns)), userFns))) {
+    const _ok = xaAcrPCheckHookStub(head(fns), xaSbGetVal(xaAirFnName(head(fns)), userFns));
+    return xaAcrFrCheckStubs(tail(fns), userFns);
+  } else {
+    return xaAcrFrCheckStubs(tail(fns), userFns);
+  }
+}
+
+/**
+ * pmap-vec worker of the fused pass over one group (fns data-kinds user-fns preempt-p poll-inst bclo-tbl): stock
+ * AIR-H opt -> H2L -> AIR-L opt, the stage-1 JIT/builtin-closure scans of the optimized functions, the hook-stub
+ * checks, then the ACR audit/rewrite/poll. Returns (rewritten-fns n-fns n-rw n-polls jit-p bclo-refs-in-first-use-order).
+ */
+// local
+function xaAcrFrChunk(task) {
+  const lfns = xaAirParVhlList(nth(0n, task), nth(1n, task), null, null);
+  const jitP = al_or(xaAirRtAnyJitFnP(lfns), () => xaAirRtAnyJitRefP(xaAirRtShakeScanModFns(lfns, null)));
+  const br = xaAirRtCollectFnsBclos(lfns, nth(5n, task), new Map(), null);
+  const _stubs = xaAcrFrCheckStubs(lfns, nth(2n, task));
+  const pr = xaAcrPProcFns(lfns, nth(2n, task), nth(3n, task), nth(4n, task), null, 0n, 0n, 0n);
+  return [nth(0n, pr), nth(1n, pr), nth(2n, pr), nth(3n, pr), jitP, reverse(tail(br))];
+}
+
+/** Strip weights and canonical indices from LPT-sorted tasks: (task-vec . canonical-index-list). */
+// local
+function xaAcrFrUnzip(sorted, tasksRev, idxsRev) {
+  if ((sorted === null)) {
+    return cons(xaAirListToVec(reverse(tasksRev)), reverse(idxsRev));
+  } else {
+    const it = tail(head(sorted));
+    return xaAcrFrUnzip(tail(sorted), cons(tail(it), tasksRev), cons(head(it), idxsRev));
+  }
+}
+
+/** Index pool results by canonical task index. */
+// local
+function xaAcrFrIndexRes(resVec, p, idxs, m) {
+  if ((idxs === null)) {
+    return m;
+  } else {
+    return xaAcrFrIndexRes(resVec, al_wrap((p + 1n)), tail(idxs), xaSbPut(head(idxs), al_at(resVec, p), m));
+  }
+}
+
+/** Add the builtin-closure labels of one group (in first-use order) to the running first-use set. */
+// local
+function xaAcrFrMergeRefs(refs, seen, acc) {
+  if ((refs === null)) {
+    return cons(seen, acc);
+  } else if (al_truthy(xaSbHasP(head(refs), seen))) {
+    return xaAcrFrMergeRefs(tail(refs), seen, acc);
+  } else {
+    return xaAcrFrMergeRefs(tail(refs), xaSbPut(head(refs), true, seen), cons(head(refs), acc));
+  }
+}
+
+/** Fold group results in canonical order: (rewritten-fns n-fns n-rw n-polls jit-p bclo-seen bclo-acc-rev). */
+// local
+function xaAcrFrFold(rm, i, n, accRev, nFns, nRw, nPolls, jitP, seen, bacc) {
+  if ((i >= n)) {
+    return [reverse(accRev), nFns, nRw, nPolls, jitP, seen, bacc];
+  } else {
+    const r = xaSbGetVal(i, rm);
+    const mr = xaAcrFrMergeRefs(nth(5n, r), seen, bacc);
+    return xaAcrFrFold(rm, al_wrap((i + 1n)), n, xaRevPrepend(nth(0n, r), accRev), al_wrap((nFns + nth(1n, r))), al_wrap((nRw + nth(2n, r))), al_wrap((nPolls + nth(3n, r))), (al_truthy(jitP) ? jitP : nth(4n, r)), head(mr), tail(mr));
+  }
+}
+
+/**
+ * Fused parallel front half for a parallel-size stage 1 (see the section comment); raises on any error, which
+ * xa-acr-front answers by replaying the canonical front half.
+ */
+// local
+function xaAcrFrFast(cmod0, topFn, fnLblMap0, preemptP, jitMsg) {
+  const sr = xaAirLScanCmod(cmod0, topFn, null);
+  if (al_truthy(xaAirErrP(sr))) {
+    throw new Error(tail(sr));
+  } else {
+    const defs = nth(1n, tail(sr));
+    const nDefs = xaListLen(defs);
+    const tasks = xaAirSplitChunksLoop(
+      defs,
+      0n,
+      8n,
+      al_div(nDefs, 8n),
+      al_mod(nDefs, 8n),
+      0n,
+      1000000n,
+      nth(0n, tail(sr)),
+      topFn,
+      xaAirLCmodPureCloP(cmod0, true),
+      null,
+      null,
+      null
+    );
+    const chunks = xaAcrFrLowerChunks(tasks, 0n, al_len(tasks), null);
+    const hfns = xaAcrFrAllHfns(chunks, null);
+    const modData = xaAcrFrAllData(chunks, null);
+    const bcloTbl = xaAirRtBcloTable();
+    const ctx = [xaAcrFrNameSet(hfns, new Map()), preemptP, xaAcrPMkPollInst(), bcloTbl];
+    const cap = xaAcrPgCap(tail(xaAcrPgWeighFns(hfns, null, 0n)), xaAcrPgNtasks());
+    const wtasks = xaAcrFrMkTasks(chunks, cap, ctx, 0n, null);
+    const uz = xaAcrFrUnzip(xaAirWsortDesc(wtasks), null, null);
+    const resVec = pmapVec(xaAcrFrChunk, head(uz));
+    const fr = xaAcrFrFold(xaAcrFrIndexRes(resVec, 0n, tail(uz), new Map()), 0n, al_len(resVec), null, 0n, 0n, 0n, null, new Map(), null);
+    const lfns = nth(0n, fr);
+    const fnLblMap = xaAirRegLiftedLamsLoop(lfns, fnLblMap0, 0n);
+    const cmod0b = xaAirEmitLamClos(lfns, fnLblMap, topFn, cmod0);
+    const dataMap = xaAirBuildDataMapLoop(modData, new Map());
+    const b1 = xaAirRtScanSexpBclos(modData, bcloTbl, nth(5n, fr), nth(6n, fr));
+    if ((al_truthy(nth(4n, fr)) || al_truthy(xaAirRtAnyJitRefP(tail(b1))))) {
+      throw new Error(jitMsg);
+    } else {
+      const b2 = xaAirRtScanSexpBclos(xaCmodXcmdata(cmod0b), bcloTbl, head(b1), tail(b1));
+      const b3 = xaAirRtScanSexpBclos(xaCmodXcmquos(cmod0b), bcloTbl, head(b2), tail(b2));
+      const _d0 = xaAcrPAuditSexpStk([modData], "lmod-data");
+      const _d1 = xaAcrPAuditSexpStk([xaCmodXcmdata(cmod0b)], "cmod-data");
+      const _d2 = xaAcrPAuditSexpStk([xaCmodXcmquos(cmod0b)], "cmod-quotes");
+      const bcloNew = xaAcrPFilterBcloRefs(reverse(tail(b3)), null);
+      const lmod1 = xaAirMkMod("module", modData, xaAirLFixEffectsOpts(lfns, null), ["target-independent"]);
+      const ver = xaAcrVerifyModPar(lmod1, null);
+      if ((nth(0n, ver) === null)) {
+        throw new Error(("acr-pass: AIR verification failed: " + xaBeX64JoinErrs(nth(1n, ver))));
+      } else {
+        return [topFn, fnLblMap, cmod0b, dataMap, lmod1, bcloNew, [nth(1n, fr), nth(2n, fr), nth(3n, fr)]];
+      }
+    }
+  }
+}
+
+/**
+ * Canonical front half from a prepared module: the stock stage-1 body after frontend preparation (parallel
+ * 8-chunk or sequential lowering exactly as xa-air-m4b-stage1-user), the JIT-host rejection with jit-msg, and
+ * xa-acr-audit-and-rewrite-mod. Returns (top-fn fn-lbl-map cmod0b data-map lmod1 bclo-refs1 stats).
+ */
+// local
+function xaAcrFrSeq(cmod0, topFn, fnLblMap0, parP, preemptP, jitMsg) {
+  const resPr = (
+    al_truthy(parP)
+      ? (() => {
+        const sr = xaAirLScanCmod(cmod0, topFn, null);
+        if (al_truthy(xaAirErrP(sr))) {
+          throw new Error(tail(sr));
+        } else {
+          const fnSigs = nth(0n, tail(sr));
+          const defs = nth(1n, tail(sr));
+          const pureClo = xaAirLCmodPureCloP(cmod0, true);
+          const nDefs = xaListLen(defs);
+          const nworkers = 8n;
+          const qd = al_div(nDefs, nworkers);
+          const rd = al_mod(nDefs, nworkers);
+          const tasks = xaAirSplitChunksLoop(
+            defs,
+            0n,
+            nworkers,
+            qd,
+            rd,
+            0n,
+            1000000n,
+            fnSigs,
+            topFn,
+            pureClo,
+            null,
+            null,
+            null
+          );
+          const resVec = pmapVec(xaAirM4bParVhlChunk, tasks);
+          const mpr = xaAirMergeLowerChunks(resVec, 0n, null, null);
+          const lfuncs = head(mpr);
+          const modData = tail(mpr);
+          const fnLblMap = xaAirRegLiftedLamsLoop(lfuncs, fnLblMap0, 0n);
+          const cmod0b = xaAirEmitLamClos(lfuncs, fnLblMap, topFn, cmod0);
+          const dataMap = xaAirBuildDataMapLoop(modData, new Map());
+          const lmod = xaAirMkMod("module", modData, lfuncs, ["target-independent"]);
+          return [fnLblMap, cmod0b, dataMap, lmod];
+        }
+      })()
+      : (() => {
+        const lr = xaAirLLowerModCmodOpts(cmod0, topFn, ["module", true, null]);
+        const hmod = (al_truthy(xaAirErrP(lr)) ? (() => { throw new Error(tail(lr)); })() : tail(lr));
+        const hfuncs0 = xaAirModFuncs(hmod);
+        const modData = xaAirModData(hmod);
+        const fnLblMap = xaAirRegLiftedLamsLoop(hfuncs0, fnLblMap0, 0n);
+        const cmod0b = xaAirEmitLamClos(hfuncs0, fnLblMap, topFn, cmod0);
+        const dataMap = xaAirBuildDataMapLoop(modData, new Map());
+        const lmod = xaAirOptCompileHmod(null, hmod);
+        return [fnLblMap, cmod0b, dataMap, lmod];
+      })()
+  );
+  const fnLblMap = nth(0n, resPr);
+  const cmod0b = nth(1n, resPr);
+  const lmod = nth(3n, resPr);
+  if (al_truthy(xaAirRtModUsesJitP(lmod))) {
+    throw new Error(jitMsg);
+  } else {
+    const passRes = xaAcrAuditAndRewriteMod(lmod, cmod0b, xaAirRtCollectBcloRefs(lmod, cmod0b), preemptP);
+    return [topFn, fnLblMap, cmod0b, nth(2n, resPr), nth(0n, passRes), nth(1n, passRes), nth(2n, passRes)];
+  }
+}
+
+/**
+ * ACR front half shared by the x86-64 and AArch64 pipelines: prepare the user module once (as stock stage 1 does),
+ * then take the fused parallel fast path for parallel-size programs, replaying the canonical front half on any
+ * fast-path error; returns (top-fn fn-lbl-map cmod0b data-map lmod1 bclo-refs1 stats).
+ */
+/** @caps (!jit !io !try) */
+function xaAcrFront(forms, o2P, preemptP, jitMsg) {
+  const cmod0 = xaAirPrepCmodOpts(forms, "all", true, null, true, o2P, null, null, true);
+  const topFn = xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0n);
+  const nF0 = al_wrap((xaListLen(xaCmodXcmfunord(cmod0)) + xaListLen(xaCmodXcmtops(cmod0))));
+  const fnLblMap0 = xaAirBuildFnLblMap(cmod0, topFn);
+  const sb = xaCmodSandboxP(cmod0);
+  const parP = (al_bool((sb === null)) && (al_bool((xaCmodCaps(cmod0) === null)) && al_bool((nF0 >= 160n))));
+  if ((!al_truthy(parP))) {
+    return xaAcrFrSeq(cmod0, topFn, fnLblMap0, null, preemptP, jitMsg);
+  } else {
+    const r = xaTry(
+      (() => {
+        return xaAcrFrFast(cmod0, topFn, fnLblMap0, preemptP, jitMsg);
+      })
+    );
+    if (al_eq(al_at(r, 0n), sym("ok"))) {
+      return al_at(r, 1n);
+    } else {
+      return xaAcrFrSeq(cmod0, topFn, fnLblMap0, true, preemptP, jitMsg);
+    }
   }
 }
 
@@ -2202,6 +2717,78 @@ function xaAcrStAssert(condP, msg) {
   }
 }
 
+/**
+ * Cons n trivial filler definitions (st-fill-<i>) onto acc, so a selftest module reaches the parallel size of the
+ * fused front half.
+ */
+// local
+function xaAcrStFillForms(i, n, acc) {
+  if ((i >= n)) {
+    return acc;
+  } else {
+    return xaAcrStFillForms(al_wrap((i + 1n)), n, cons(
+      [
+        sym("def"),
+        stringToSymbol(("st-fill-" + numberToString(i))),
+        [sym("x")],
+        [sym("fx+"), sym("x"), i]
+      ],
+      acc
+    ));
+  }
+}
+
+/** Prepare forms as xa-acr-front does, then run the fused fast path (fast-p) or the canonical front half on them. */
+// local
+/** @caps (!jit !io !try) */
+function xaAcrStFrontRun(forms, o2P, fastP) {
+  const cmod0 = xaAirPrepCmodOpts(forms, "all", true, null, true, o2P, null, null, true);
+  const topFn = xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0n);
+  const lm = xaAirBuildFnLblMap(cmod0, topFn);
+  if (al_truthy(fastP)) {
+    return xaAcrFrFast(cmod0, topFn, lm, true, "acr-st: jit");
+  } else {
+    return xaAcrFrSeq(cmod0, topFn, lm, true, true, "acr-st: jit");
+  }
+}
+
+/**
+ * Assert that the fused fast path returns exactly the canonical front half (-O1 and -O2) on a parallel-size module
+ * with a hook stub, and that a malformed stub there fails the fast path and draws the canonical rejection.
+ */
+// local
+/** @caps (!jit !io !try) */
+function xaAcrStFrontFastPath() {
+  const good = xaAcrStFillForms(0n, 180n, [
+    [
+      sym("def"),
+      sym("__acr_rt_link"),
+      [sym("p")],
+      [sym("!actors")],
+      [sym("let"), [[sym("s"), [sym("self")]]], [sym("eq"), sym("p"), sym("s")]]
+    ],
+    [sym("def"), sym("do-link"), [sym("p")], [sym("!actors")], [sym("__acr_rt_link"), sym("p")]]
+  ]);
+  const bad = xaAcrStFillForms(0n, 180n, [
+    [sym("def"), sym("__acr_rt_link"), [sym("p")], [sym("eq"), sym("p"), sym("p")]],
+    [sym("def"), sym("do-link"), [sym("p")], [sym("!actors")], [sym("__acr_rt_link"), sym("p")]]
+  ]);
+  const fastBad = xaTry(
+    (() => {
+      return xaAcrStFrontRun(bad, null, true);
+    })
+  );
+  const frontBad = xaTry(
+    (() => {
+      return xaAcrFront(bad, null, true, "acr-st: jit");
+    })
+  );
+  xaAcrStAssert(al_equal(xaAcrStFrontRun(good, null, true), xaAcrStFrontRun(good, null, null)), "fused front half differs from the canonical front half (-O1)");
+  xaAcrStAssert(al_equal(xaAcrStFrontRun(good, true, true), xaAcrStFrontRun(good, true, null)), "fused front half differs from the canonical front half (-O2)");
+  xaAcrStAssert(al_eq(al_at(fastBad, 0n), sym("err")), "fused front half accepted a malformed hook stub");
+  return xaAcrStExpectMsg("front-fast-path-bad-stub", frontBad, "must declare !actors");
+}
+
 /** Check that no stock actor rt_clo_* label remains in bclo-refs. */
 // local
 function xaAcrStNoStockActorBclos(refs) {
@@ -2995,6 +3582,7 @@ function xaAcrSelftestPass() {
     xaAcrStExpectCfgErrJt("jtbl-missing-table", "jt_missing", jtOkIr, xaSbPut("xjtbl_9", ["xjta_b_3"], new Map()));
     xaAcrStAssert(al_eq(head(jtOk), true), "exact jump-table wiring rejected a valid dispatch");
   }
+  xaAcrStFrontFastPath();
   return ("acr-pass-selftest ok: funcs=" + String(head(cv)) + " rewrites=" + String(nth(1n, stats)) + " polls=" + String(nth(2n, stats)) + " max_nonpoll=" + String(tail(cv)));
 }
 
