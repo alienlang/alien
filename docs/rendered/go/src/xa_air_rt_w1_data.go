@@ -26270,9 +26270,24 @@ func xaAirRtW1dPvecRoutines() any {
 						[]any{
 							alSym("if"),
 							[]any{
-								alSym("or"),
-								[]any{alSym("u<"), alSym("ov"), alSym("lo")},
-								[]any{alSym("u>="), alSym("ov"), alSym("ne")},
+								alSym("and"),
+								[]any{
+									alSym("or"),
+									[]any{alSym("u<"), alSym("ov"), alSym("lo")},
+									[]any{alSym("u>="), alSym("ov"), alSym("ne")},
+								},
+								[]any{
+									alSym("or"),
+									[]any{alSym("!="), alSym("ab"), 0},
+									[]any{alSym("!="), []any{alSym("tc-load"), alSym("arena-depth")}, 0},
+									[]any{
+										alSym("and"),
+										[]any{alSym("!="), []any{alSym("tc-load"), alSym("sandbox")}, 0},
+										[]any{alSym("!="), []any{alSym("tc-load"), alSym("sandbox")}, 3},
+									},
+									[]any{alSym("u<"), alSym("ov"), []any{alSym("tc-load"), alSym("old-start")}},
+									[]any{alSym("u>="), alSym("ov"), []any{alSym("tc-load"), alSym("old-bump")}},
+								},
 							},
 							[]any{alSym("tailcall"), "rt_b_i64_vec_set", alSym("v"), alSym("idx"), alSym("val_v")},
 						},
@@ -27038,9 +27053,24 @@ func xaAirRtW1dPvecRoutines() any {
 						[]any{
 							alSym("if"),
 							[]any{
-								alSym("or"),
-								[]any{alSym("u<"), alSym("ov"), alSym("lo")},
-								[]any{alSym("u>="), alSym("ov"), alSym("ne")},
+								alSym("and"),
+								[]any{
+									alSym("or"),
+									[]any{alSym("u<"), alSym("ov"), alSym("lo")},
+									[]any{alSym("u>="), alSym("ov"), alSym("ne")},
+								},
+								[]any{
+									alSym("or"),
+									[]any{alSym("!="), alSym("ab"), 0},
+									[]any{alSym("!="), []any{alSym("tc-load"), alSym("arena-depth")}, 0},
+									[]any{
+										alSym("and"),
+										[]any{alSym("!="), []any{alSym("tc-load"), alSym("sandbox")}, 0},
+										[]any{alSym("!="), []any{alSym("tc-load"), alSym("sandbox")}, 3},
+									},
+									[]any{alSym("u<"), alSym("ov"), []any{alSym("tc-load"), alSym("old-start")}},
+									[]any{alSym("u>="), alSym("ov"), []any{alSym("tc-load"), alSym("old-bump")}},
+								},
 							},
 							[]any{alSym("tailcall"), "rt_b_f64_vec_set", alSym("v"), alSym("idx"), alSym("val_v")},
 						},
@@ -30461,9 +30491,24 @@ func xaAirRtW1dPvecRoutines() any {
 						[]any{
 							alSym("if"),
 							[]any{
-								alSym("or"),
-								[]any{alSym("u<"), alSym("ov"), alSym("lo")},
-								[]any{alSym("u>="), alSym("ov"), alSym("ne")},
+								alSym("and"),
+								[]any{
+									alSym("or"),
+									[]any{alSym("u<"), alSym("ov"), alSym("lo")},
+									[]any{alSym("u>="), alSym("ov"), alSym("ne")},
+								},
+								[]any{
+									alSym("or"),
+									[]any{alSym("!="), alSym("ab"), 0},
+									[]any{alSym("!="), []any{alSym("tc-load"), alSym("arena-depth")}, 0},
+									[]any{
+										alSym("and"),
+										[]any{alSym("!="), []any{alSym("tc-load"), alSym("sandbox")}, 0},
+										[]any{alSym("!="), []any{alSym("tc-load"), alSym("sandbox")}, 3},
+									},
+									[]any{alSym("u<"), alSym("ov"), []any{alSym("tc-load"), alSym("old-start")}},
+									[]any{alSym("u>="), alSym("ov"), []any{alSym("tc-load"), alSym("old-bump")}},
+								},
 							},
 							[]any{alSym("tailcall"), "rt_b_f32_vec_set", alSym("v"), alSym("idx"), alSym("val_v")},
 						},
@@ -32954,9 +32999,24 @@ func xaAirRtW1dPvecRoutines() any {
 						[]any{
 							alSym("if"),
 							[]any{
-								alSym("or"),
-								[]any{alSym("u<"), alSym("ov"), alSym("lo")},
-								[]any{alSym("u>="), alSym("ov"), alSym("ne")},
+								alSym("and"),
+								[]any{
+									alSym("or"),
+									[]any{alSym("u<"), alSym("ov"), alSym("lo")},
+									[]any{alSym("u>="), alSym("ov"), alSym("ne")},
+								},
+								[]any{
+									alSym("or"),
+									[]any{alSym("!="), alSym("ab"), 0},
+									[]any{alSym("!="), []any{alSym("tc-load"), alSym("arena-depth")}, 0},
+									[]any{
+										alSym("and"),
+										[]any{alSym("!="), []any{alSym("tc-load"), alSym("sandbox")}, 0},
+										[]any{alSym("!="), []any{alSym("tc-load"), alSym("sandbox")}, 3},
+									},
+									[]any{alSym("u<"), alSym("ov"), []any{alSym("tc-load"), alSym("old-start")}},
+									[]any{alSym("u>="), alSym("ov"), []any{alSym("tc-load"), alSym("old-bump")}},
+								},
 							},
 							[]any{alSym("tailcall"), "rt_b_i32_vec_set", alSym("v"), alSym("idx"), alSym("val_v")},
 						},
@@ -34749,9 +34809,24 @@ func xaAirRtW1dPvecRoutines() any {
 						[]any{
 							alSym("if"),
 							[]any{
-								alSym("or"),
-								[]any{alSym("u<"), alSym("ov"), alSym("lo")},
-								[]any{alSym("u>="), alSym("ov"), alSym("ne")},
+								alSym("and"),
+								[]any{
+									alSym("or"),
+									[]any{alSym("u<"), alSym("ov"), alSym("lo")},
+									[]any{alSym("u>="), alSym("ov"), alSym("ne")},
+								},
+								[]any{
+									alSym("or"),
+									[]any{alSym("!="), alSym("ab"), 0},
+									[]any{alSym("!="), []any{alSym("tc-load"), alSym("arena-depth")}, 0},
+									[]any{
+										alSym("and"),
+										[]any{alSym("!="), []any{alSym("tc-load"), alSym("sandbox")}, 0},
+										[]any{alSym("!="), []any{alSym("tc-load"), alSym("sandbox")}, 3},
+									},
+									[]any{alSym("u<"), alSym("ov"), []any{alSym("tc-load"), alSym("old-start")}},
+									[]any{alSym("u>="), alSym("ov"), []any{alSym("tc-load"), alSym("old-bump")}},
+								},
 							},
 							[]any{alSym("tailcall"), "rt_b_u8_vec_set", alSym("v"), alSym("idx"), alSym("val_v")},
 						},

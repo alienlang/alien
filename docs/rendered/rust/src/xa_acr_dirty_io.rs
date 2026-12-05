@@ -3474,7 +3474,7 @@ fn xa_acr_dio_pool_routines() -> Val {
                             vec![
                                 sym("oflags"),
                                 sym("i64"),
-                                vec![sym("or"), 524288, vec![sym("if"), vec![sym("=="), sym("sb"), 2], sym("nofollow"), 0]]
+                                vec![sym("or"), 526336, vec![sym("if"), vec![sym("=="), sym("sb"), 2], sym("nofollow"), 0]]
                             ],
                             vec![sym("fd"), sym("i64"), vec![sym("sys"), sym("openat"), -100, sym("arg0"), sym("oflags"), 0]]
                         ],

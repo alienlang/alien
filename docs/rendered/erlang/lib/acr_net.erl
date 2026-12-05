@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 89 fns, 0 structs | 49 effectful]
+% [Alien pure view (erlang) | 95 fns, 0 structs | 55 effectful]
 -module(acr_net).
--export([acr_monotonic_ns/0, acr_tcp_listen_opt/1, acr_tcp_accept_opt/2, acr_tcp_connect_opt/3, acr_tcp_read_opt/3, acr_tcp_write_opt/3, acr_tcp_listen_reuseport_opt/1, acr_tcp_listen_reuseport/1, acr_tcp6_listen_opt/1, acr_tcp6_connect_opt/3, acr_tcp6_listen_reuseport_opt/1, acr_tcp6_listen_reuseport/1, acr_udp_bind_opt/2, acr_udp_send_to_opt/5, acr_udp_recv_from_opt/3, acr_tcp_listen/1, acr_tcp_accept/2, acr_tcp_connect/3, acr_tcp_read/3, acr_tcp_write/3, acr_tcp_close/1, acr_tcp6_listen/1, acr_tcp6_connect/3, acr_udp_bind/2, acr_udp_send_to/5, acr_udp_recv_from/3, acr_udp_close/1, acr_dns_query_server/5, acr_dns_resolve/2]).
--export_type([fdport/0, udpdatagram/0, parseposval/0, dnsparsedresp/0]).
+-export([acr_monotonic_ns/0, acr_tcp_listen_opt/1, acr_tcp_accept_opt/2, acr_tcp_connect_opt/3, acr_tcp_read_opt/3, acr_tcp_write_opt/3, acr_tcp_listen_reuseport_opt/1, acr_tcp_listen_reuseport/1, acr_tcp6_listen_opt/1, acr_tcp6_connect_opt/3, acr_tcp6_listen_reuseport_opt/1, acr_tcp6_listen_reuseport/1, acr_udp_bind_opt/2, acr_udp_send_to_opt/5, acr_udp_recv_from_opt/3, acr_tcp_listen/1, acr_tcp_accept/2, acr_tcp_connect/3, acr_tcp_read/3, acr_tcp_write/3, acr_tcp_close/1, acr_tcp6_listen/1, acr_tcp6_connect/3, acr_udp_bind/2, acr_udp_send_to/5, acr_udp_recv_from/3, acr_udp_close/1, acr_dns_query_server/5, acr_dns_resolve/2, acr_net_sendfile/5, acr_net_sendfile_with_head/6, acr_net_sendfile_status/6, acr_net_splice/4, acr_net_uring_probe/0]).
+-export_type([fdport/0, udpdatagram/0, parseposval/0, dnsparsedresp/0, xferspec/0]).
 
 %% Bound socket descriptor and port pair returned by TCP/UDP listen and bind calls.
 -type fdport() :: {integer(), integer()}.
@@ -14,6 +14,11 @@
 
 %% Parsed RFC-1035 DNS response pairing status symbol 'ok with resolved IP strings.
 -type dnsparsedresp() :: {atom(), list(string())}.
+
+%% Zero-copy transfer spec #(op path a b head): __acr_rt_tcp_sendfile takes op 1 (write head, then
+%% sendfile b bytes of path from offset a); __acr_rt_tcp_write accepts op 2 (splice b bytes from TCP
+%% handle a) and op 3 (probe io_uring) in place of bytes.
+-type xferspec() :: {integer(), string(), integer(), integer(), string()}.
 
 % module acr_net
 
@@ -78,12 +83,27 @@ a___acr_rt_tcp_read(Fd, MaxBytes, TimeoutMs) ->
 %% Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
 % local
 % !caps: !io
-% -spec a___acr_rt_tcp_write(integer(), string(), integer()) -> integer() | nil.
+% -spec a___acr_rt_tcp_write(integer(), string() | xferspec(), integer()) -> integer() | nil.
 a___acr_rt_tcp_write(Fd, Data, TimeoutMs) ->
     _T = sys_time_ns(),
     case (_T =:= 0) of
         true -> nil;
         false -> case ((Fd >= 0) andalso is_list(Data) andalso (TimeoutMs >= -1)) of
+            true -> 0;
+            false -> nil
+        end
+    end.
+
+%% Non-inlinable file transfer hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_tcp_sendfile) fd
+%% spec timeout-ms). It opens paths, so acr-pass requires it (and so every caller) to hold !io and !fs-ro.
+% local
+% !caps: (!io !fs-ro)
+% -spec a___acr_rt_tcp_sendfile(integer(), xferspec(), integer()) -> integer() | nil.
+a___acr_rt_tcp_sendfile(Fd, Spec, TimeoutMs) ->
+    _T = sys_time_ns(),
+    case (_T =:= 0) of
+        true -> nil;
+        false -> case ((Fd >= 0) andalso (al_at(Spec, 0) =:= 1) andalso (TimeoutMs >= -1)) of
             true -> 0;
             false -> nil
         end
@@ -1389,6 +1409,65 @@ acr_dns_resolve(Host, TimeoutMs) ->
         end
     end.
 
+%% Zero-copy send of count bytes (count < 0 = to EOF) of regular file path from byte offset onto TCP
+%% socket fd via sendfile(2), with one timeout-ms deadline for the whole transfer (< 0 infinite).
+%% Returns bytes sent (fewer only if the file shrank meanwhile), or nil when path cannot be opened as a
+%% regular file holding count bytes past offset (nothing is sent then), or the socket fails, times
+%% out or the actor is killed. FIFOs and devices are rejected without blocking; cold files may still
+%% block the worker on disk reads, as with any sendfile(2) server.
+% !caps: (!io !fs-ro)
+% -spec acr_net_sendfile(integer(), string(), integer(), integer(), integer()) -> integer() | nil.
+acr_net_sendfile(Fd, Path, Offset, Count, TimeoutMs) ->
+    acr_net_sendfile_with_head(Fd, "", Path, Offset, Count, TimeoutMs).
+
+%% Like acr-net-sendfile, but first writes head (e.g. HTTP response headers) corked with MSG_MORE so
+%% it shares packets with the file bytes. head is only written once path proved to be a regular file
+%% holding count bytes past offset. Returns head length plus file bytes sent, or nil.
+% !caps: (!io !fs-ro)
+% -spec acr_net_sendfile_with_head(integer(), string(), string(), integer(), integer(), integer()) -> integer() | nil.
+acr_net_sendfile_with_head(Fd, Head, Path, Offset, Count, TimeoutMs) ->
+    R = acr_net_sendfile_status(Fd, Head, Path, Offset, Count, TimeoutMs),
+    case ((not (R =:= nil orelse R =:= [])) andalso (R < 0)) of
+        true -> nil;
+        false -> R
+    end.
+
+%% Like acr-net-sendfile-with-head, but tells a file that cannot be served apart from a socket failure:
+%% returns head length plus file bytes sent, -1 when path is not a regular file holding count bytes past
+%% offset (or the total would not fit a fixnum) and nothing was written, so the caller may still send an
+%% error response, or nil when the socket fails, times out or the actor is killed.
+% !caps: (!io !fs-ro)
+% -spec acr_net_sendfile_status(integer(), string(), string(), integer(), integer(), integer()) -> integer() | nil.
+acr_net_sendfile_status(Fd, Head, Path, Offset, Count, TimeoutMs) ->
+    case ((Offset < 0) orelse (al_len(Path) =:= 0)) of
+        true -> -1;
+        false -> a___acr_rt_tcp_sendfile(Fd, al_vec([1, Path, Offset, Count, Head]), TimeoutMs)
+    end.
+
+%% Zero-copy relay of up to count bytes (count < 0 = until EOF) from TCP socket src-fd onto TCP socket
+%% dst-fd through a kernel pipe via splice(2), with one timeout-ms deadline for the whole relay (< 0
+%% infinite). Closing either socket ends the relay. Returns bytes delivered (fewer when src-fd reached
+%% EOF first), or nil on error, timeout or a kill of the relaying actor.
+% !caps: !io
+% -spec acr_net_splice(integer(), integer(), integer(), integer()) -> integer() | nil.
+acr_net_splice(SrcFd, DstFd, Count, TimeoutMs) ->
+    case (SrcFd =:= DstFd) of
+        true -> nil;
+        false -> a___acr_rt_tcp_write(DstFd, al_vec([2, "", SrcFd, Count, ""]), TimeoutMs)
+    end.
+
+%% Probe whether the kernel grants io_uring rings to this process: 1 when it does, else the negative
+%% errno io_uring_setup(2) returned (-38 ENOSYS, -1 EPERM under a sysctl/seccomp policy, ...).
+%% The ACR reactor always uses epoll, so this is informational and needs no fallback.
+% !caps: !io
+% -spec acr_net_uring_probe() -> integer().
+acr_net_uring_probe() ->
+    R = a___acr_rt_tcp_write(0, al_vec([3, "", 0, 0, ""]), 0),
+    case (R =:= nil orelse R =:= []) of
+        true -> -38;
+        false -> R
+    end.
+
 %% Alien semantics helpers
 
 al_truthy(nil) -> false;
@@ -1406,6 +1485,8 @@ al_div(A, B) when is_float(A), is_float(B) ->
 
 al_wrap(X) when is_integer(X) ->
     ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
+
+al_vec(Xs) -> {al_vec, Xs}.
 
 al_at(nil, _) -> nil;
 al_at({al_vec, L}, I) ->

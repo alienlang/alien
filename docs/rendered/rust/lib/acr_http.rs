@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 150 fns, 9 structs | 82 effectful]
+// [Alien pure view (rust) | 153 fns, 9 structs | 83 effectful]
 // effects: spawn=7
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -10,7 +10,7 @@ fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_http {
-    // export: acr-http-start, acr-http-listen, acr-http-serve, acr-http-serve-multi, acr-http-stop, acr-http-port, acr-http-response, acr-http-json, acr-http-text, acr-http-stream-start, acr-http-stream-chunk, acr-http-stream-end, acr-http-router, acr-http-router-typed, acr-http-route, acr-http-route-prefix, route, acr-http-request, acr-http-get, acr-http-post, acr-http-pool-start, acr-http-pool-request, acr-http-pool-stats, acr-http-pool-stop, httppoolcmd, httpssession, acr-https-serve, acr-https-serve-opts, acr-https-serve-routes, acr-https-serve-routes-opts, acr-https-fetch-pinned, acr-https-connect-pinned, acr-https-session-request, acr-https-session-close
+    // export: acr-http-start, acr-http-listen, acr-http-serve, acr-http-serve-multi, acr-http-stop, acr-http-port, acr-http-response, acr-http-json, acr-http-text, acr-http-stream-start, acr-http-stream-chunk, acr-http-stream-end, acr-http-send-file, acr-http-router, acr-http-router-typed, acr-http-route, acr-http-route-prefix, route, acr-http-request, acr-http-get, acr-http-post, acr-http-pool-start, acr-http-pool-request, acr-http-pool-stats, acr-http-pool-stop, httppoolcmd, httpssession, acr-https-serve, acr-https-serve-opts, acr-https-serve-routes, acr-https-serve-routes-opts, acr-https-fetch-pinned, acr-https-connect-pinned, acr-https-session-request, acr-https-session-close
 
     use acr_net as net;
 
@@ -2072,6 +2072,110 @@ pub mod acr_http {
                 (sym(":keep-alive"), (if al_truthy(ok) { st.get(sym(":keep-alive")) } else { None })),
                 (sym(":ok"), ok)
             ]))
+        }
+    }
+
+    /// Drops Content-Length, Transfer-Encoding and every Connection header variant from handler headers
+    /// hdrs, so a send-file response emits one canonical Connection value across plain TCP and HTTPS.
+    // local
+    fn strip_framing_loop<K, U>(hdrs: HashMap<K, U>, keys: Vec<K>) -> HashMap<K, U> {
+        if keys.is_none() {
+            hdrs
+        } else {
+            let k0 = head(keys);
+            let name = trim_ows(k0.to_string());
+            let n = name.len();
+            let drop = al_or(
+                (if (n == 14) { eq_ci_slice_p(name, 0, 14, "content-length") } else { None }),
+                || al_or(
+                    (if (n == 17) { eq_ci_slice_p(name, 0, 17, "transfer-encoding") } else { None }),
+                    || (if (n == 10) { eq_ci_slice_p(name, 0, 10, "connection") } else { None })
+                )
+            );
+            strip_framing_loop((if al_truthy(drop) { map_del(hdrs, k0) } else { hdrs }), tail(keys))
+        }
+    }
+
+    /// Copy headers into a canonical (map str str) so HTTPS fallback can attach canonical framing headers.
+    // local
+    fn copy_str_headers<K, U>(hdrs: HashMap<K, U>, keys: Vec<K>, acc: HashMap<String, String>) -> HashMap<String, String> {
+        if keys.is_none() {
+            acc
+        } else {
+            let k0 = head(keys);
+            copy_str_headers(hdrs, tail(keys), map_put(acc, k0.to_string(), hdrs.get(k0).to_string()))
+        }
+    }
+
+    /// Serves regular file path as a complete response from inside a handler. Handler Content-Length,
+    /// Transfer-Encoding and Connection entries are normalized (one canonical Connection: close is emitted
+    /// if closing), on both transports. Over plain TCP (including HEAD/304) the runtime reopens path
+    /// non-blocking and validates regular-file mode & size before writing headers + zero-copy body; over
+    /// HTTPS the fallback catches open/read failures cleanly as 404. A missing, unreadable, or non-regular
+    /// path (directory, FIFO, socket, device) yields a 404 map; a size beyond the fixnum range yields 500.
+    // !caps: (!io !actors !fs-ro !try)
+    pub fn acr_http_send_file<K, U, V>(req: HashMap<Symbol, V>, status: i64, headers: Option<HashMap<K, U>>, path: String) -> HashMap<Symbol, V> {
+        let rq = (if (0 == 1) { sym("req") } else { req });
+        let st = sys_stat(path);
+        let hdrs0 = (if mapp(headers) { headers } else { HashMap::new() });
+        let closes = headers_closes_conn_p(hdrs0);
+        let hdrs = strip_framing_loop(hdrs0, map_keys(hdrs0));
+        if (st.is_none() || (!((nth(2, st) & 61440) == 32768))) {
+            acr_http_text(404, "Not Found")
+        } else if (head(st) > 1152921504606846975) {
+            acr_http_text(500, "Internal Server Error")
+        } else if (rq.contains_key(sym(":tls-conn")) || (!rq.contains_key(sym(":fd")))) {
+            let rd = xa_try(
+                (|| -> String {
+                    read_file(path)
+                })
+            );
+            let hdrs_tls = copy_str_headers(hdrs, map_keys(hdrs), (if al_truthy(closes) { HashMap::from([("connection", "close")]) } else { HashMap::new() }));
+            if (vecp(rd) && al_eq(al_at(rd, 0), sym("ok")) && stringp(al_at(rd, 1))) {
+                acr_http_response(status, hdrs_tls, al_at(rd, 1))
+            } else {
+                acr_http_text(404, "Not Found")
+            }
+        } else {
+            let size = head(st);
+            let fd = rq.get(sym(":fd"));
+            let bodyless = al_or(status_no_body_p(status), || (rq.get(sym(":method")) == "HEAD"));
+            let ka = if (rq.contains_key(sym(":keep-alive")) && (!al_truthy(status_interim_p(status)))) {
+                rq.get(sym(":keep-alive"))
+            } else {
+                None
+            };
+            let tmo = if rq.contains_key(sym(":write-timeout-ms")) {
+                rq.get(sym(":write-timeout-ms"))
+            } else {
+                15000
+            };
+            let ka_eff = (if al_truthy(ka) { (!al_truthy(closes)) } else { None });
+            let ft = format_headers_tracked(hdrs, map_keys(hdrs), vec![format_status_line(status)], None, None, None, None, true, true);
+            let h1 = al_at(ft, 0);
+            let h2 = if al_truthy(status_no_body_p(status)) {
+                h1
+            } else {
+                cons(concat("content-length: ", size.to_string(), "\r\n"), h1)
+            };
+            let h3 = cons((if al_truthy(ka_eff) { "connection: keep-alive\r\n" } else { "connection: close\r\n" }), h2);
+            let wire = bytes_concat(reverse(cons("\r\n", h3)));
+            let body_cnt = (if al_truthy(bodyless) { 0 } else { size });
+            if ((body_cnt + wire.len()) > 1152921504606846975) {
+                acr_http_text(500, "Internal Server Error")
+            } else {
+                let nw = net::acr_net_sendfile_status(fd, wire, path, 0, body_cnt, tmo);
+                if ((!nw.is_none()) && (nw < 0)) {
+                    acr_http_text(404, "Not Found")
+                } else {
+                    let ok = ((!nw.is_none()) && (nw == al_wrap((wire.len() + body_cnt))));
+                    hrec(HashMap::from([
+                        (sym(":streamed"), true),
+                        (sym(":keep-alive"), (if al_truthy(ok) { ka_eff } else { None })),
+                        (sym(":ok"), ok)
+                    ]))
+                }
+            }
         }
     }
 

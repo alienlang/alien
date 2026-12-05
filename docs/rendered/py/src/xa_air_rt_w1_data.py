@@ -18643,7 +18643,22 @@ def xa_air_rt_w1d_pvec_routines():
                             ],
                             [
                                 sym("if"),
-                                [sym("or"), [sym("u<"), sym("ov"), sym("lo")], [sym("u>="), sym("ov"), sym("ne")]],
+                                [
+                                    sym("and"),
+                                    [sym("or"), [sym("u<"), sym("ov"), sym("lo")], [sym("u>="), sym("ov"), sym("ne")]],
+                                    [
+                                        sym("or"),
+                                        [sym("!="), sym("ab"), 0],
+                                        [sym("!="), [sym("tc-load"), sym("arena-depth")], 0],
+                                        [
+                                            sym("and"),
+                                            [sym("!="), [sym("tc-load"), sym("sandbox")], 0],
+                                            [sym("!="), [sym("tc-load"), sym("sandbox")], 3]
+                                        ],
+                                        [sym("u<"), sym("ov"), [sym("tc-load"), sym("old-start")]],
+                                        [sym("u>="), sym("ov"), [sym("tc-load"), sym("old-bump")]]
+                                    ]
+                                ],
                                 [sym("tailcall"), "rt_b_i64_vec_set", sym("v"), sym("idx"), sym("val_v")]
                             ],
                             [
@@ -19177,7 +19192,22 @@ def xa_air_rt_w1d_pvec_routines():
                             ],
                             [
                                 sym("if"),
-                                [sym("or"), [sym("u<"), sym("ov"), sym("lo")], [sym("u>="), sym("ov"), sym("ne")]],
+                                [
+                                    sym("and"),
+                                    [sym("or"), [sym("u<"), sym("ov"), sym("lo")], [sym("u>="), sym("ov"), sym("ne")]],
+                                    [
+                                        sym("or"),
+                                        [sym("!="), sym("ab"), 0],
+                                        [sym("!="), [sym("tc-load"), sym("arena-depth")], 0],
+                                        [
+                                            sym("and"),
+                                            [sym("!="), [sym("tc-load"), sym("sandbox")], 0],
+                                            [sym("!="), [sym("tc-load"), sym("sandbox")], 3]
+                                        ],
+                                        [sym("u<"), sym("ov"), [sym("tc-load"), sym("old-start")]],
+                                        [sym("u>="), sym("ov"), [sym("tc-load"), sym("old-bump")]]
+                                    ]
+                                ],
                                 [sym("tailcall"), "rt_b_f64_vec_set", sym("v"), sym("idx"), sym("val_v")]
                             ],
                             [
@@ -21592,7 +21622,22 @@ def xa_air_rt_w1d_pvec_routines():
                             ],
                             [
                                 sym("if"),
-                                [sym("or"), [sym("u<"), sym("ov"), sym("lo")], [sym("u>="), sym("ov"), sym("ne")]],
+                                [
+                                    sym("and"),
+                                    [sym("or"), [sym("u<"), sym("ov"), sym("lo")], [sym("u>="), sym("ov"), sym("ne")]],
+                                    [
+                                        sym("or"),
+                                        [sym("!="), sym("ab"), 0],
+                                        [sym("!="), [sym("tc-load"), sym("arena-depth")], 0],
+                                        [
+                                            sym("and"),
+                                            [sym("!="), [sym("tc-load"), sym("sandbox")], 0],
+                                            [sym("!="), [sym("tc-load"), sym("sandbox")], 3]
+                                        ],
+                                        [sym("u<"), sym("ov"), [sym("tc-load"), sym("old-start")]],
+                                        [sym("u>="), sym("ov"), [sym("tc-load"), sym("old-bump")]]
+                                    ]
+                                ],
                                 [sym("tailcall"), "rt_b_f32_vec_set", sym("v"), sym("idx"), sym("val_v")]
                             ],
                             [
@@ -23369,7 +23414,22 @@ def xa_air_rt_w1d_pvec_routines():
                             ],
                             [
                                 sym("if"),
-                                [sym("or"), [sym("u<"), sym("ov"), sym("lo")], [sym("u>="), sym("ov"), sym("ne")]],
+                                [
+                                    sym("and"),
+                                    [sym("or"), [sym("u<"), sym("ov"), sym("lo")], [sym("u>="), sym("ov"), sym("ne")]],
+                                    [
+                                        sym("or"),
+                                        [sym("!="), sym("ab"), 0],
+                                        [sym("!="), [sym("tc-load"), sym("arena-depth")], 0],
+                                        [
+                                            sym("and"),
+                                            [sym("!="), [sym("tc-load"), sym("sandbox")], 0],
+                                            [sym("!="), [sym("tc-load"), sym("sandbox")], 3]
+                                        ],
+                                        [sym("u<"), sym("ov"), [sym("tc-load"), sym("old-start")]],
+                                        [sym("u>="), sym("ov"), [sym("tc-load"), sym("old-bump")]]
+                                    ]
+                                ],
                                 [sym("tailcall"), "rt_b_i32_vec_set", sym("v"), sym("idx"), sym("val_v")]
                             ],
                             [
@@ -24490,7 +24550,22 @@ def xa_air_rt_w1d_pvec_routines():
                             ],
                             [
                                 sym("if"),
-                                [sym("or"), [sym("u<"), sym("ov"), sym("lo")], [sym("u>="), sym("ov"), sym("ne")]],
+                                [
+                                    sym("and"),
+                                    [sym("or"), [sym("u<"), sym("ov"), sym("lo")], [sym("u>="), sym("ov"), sym("ne")]],
+                                    [
+                                        sym("or"),
+                                        [sym("!="), sym("ab"), 0],
+                                        [sym("!="), [sym("tc-load"), sym("arena-depth")], 0],
+                                        [
+                                            sym("and"),
+                                            [sym("!="), [sym("tc-load"), sym("sandbox")], 0],
+                                            [sym("!="), [sym("tc-load"), sym("sandbox")], 3]
+                                        ],
+                                        [sym("u<"), sym("ov"), [sym("tc-load"), sym("old-start")]],
+                                        [sym("u>="), sym("ov"), [sym("tc-load"), sym("old-bump")]]
+                                    ]
+                                ],
                                 [sym("tailcall"), "rt_b_u8_vec_set", sym("v"), sym("idx"), sym("val_v")]
                             ],
                             [
