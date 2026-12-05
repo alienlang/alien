@@ -649,7 +649,9 @@
                                     "t_hunt_acr_cluster"
                                     "t_hunt_acr_libs_w2"
                                     "t_r23_wss_ping_flood"
-                                    "t_r23_pubsub_monitor_churn"))
+                                    "t_r23_pubsub_monitor_churn"
+                                    "t_r12_acr_perf_ws"
+                                    "t_r12_acr_net_sup_cluster"))
              (strict-p (get opts "strict"))
              (t0 (mk-tally))
              (t1 (run-stage-selftests t0 acr-comp stock-cli work-dir verbose))

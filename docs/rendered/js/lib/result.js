@@ -208,11 +208,15 @@ function result__optionToResult(o, e) {
   return null;
 }
 
-/** Safe map lookup returning Some even when the stored value is nil, or None if absent. */
+/**
+ * Safe map lookup returning Some even when the stored value is nil, or None if absent;
+ * uses one HAMT lookup on the common non-nil hit path and re-probes only on nil.
+ */
 /** @template K, V @param {ReadonlyMap<K, V>} m @param {K} key @returns {Result__Option<V>} */
 function result__mapGetOpt(m, key) {
-  if (m.has(key)) {
-    return Result__Some(m.get(key));
+  const val = m.get(key);
+  if (((!(val === null)) || m.has(key))) {
+    return Result__Some(val);
   } else {
     return Result__None();
   }

@@ -304,9 +304,18 @@
            (rp (xa-std-rparen)))
       (xa-std-format-prog-loop forms nil lp rp))))
 
-;; Recognizes ASCII whitespace bytes (space, tab, LF, CR) for the Lisp tokenizer.
+;; Recognizes ASCII whitespace bytes (space, LF, tab, CR) for the Lisp tokenizer.
 (def xa-std-is-ws (cc)
-  (or (equal cc 32) (equal cc 9) (equal cc 10) (equal cc 13)))
+  (or (fx= cc 32) (fx= cc 10) (fx= cc 9) (fx= cc 13)))
+
+;; Advances past contiguous ASCII whitespace in a tight 3-argument loop (Stage-0 compliant).
+(def xa-std-skip-ws ((s str) (idx i64) (n i64)) -> i64
+  (if (fx>= idx n)
+    idx
+    (let ((cc (char-code-at s idx)))
+      (if (or (fx= cc 32) (fx= cc 10) (fx= cc 9) (fx= cc 13))
+        (xa-std-skip-ws s (fx+ idx 1) n)
+        idx))))
 
 ;; Recognizes whitespace and punctuation that terminate a bare atom. The mask marks bytes
 ;; 9, 10, 13, 32, 34, 39, 40, 41, 44, 59; backtick (96) is outside fixnum-mask range.
@@ -318,11 +327,18 @@
 (def xa-std-skip-comment (s idx n)
   (let ((end (string-find s "\n" idx))) (if (fx< end 0) n end)))
 
-;; Scans from after a bare atom's first byte to its delimiter or EOF, without allocating byte strings.
-(def xa-std-scan-atom (s idx n)
-  (if (or (fx>= idx n) (xa-std-is-delim (char-code-at s idx)))
+;; Scans from after a bare atom's first byte to its delimiter or EOF, with inlined delimiter test.
+(def xa-std-scan-atom ((s str) (idx i64) (n i64)) -> i64
+  (if (fx>= idx n)
     idx
-    (xa-std-scan-atom s (fx+ idx 1) n)))
+    (let ((cc (char-code-at s idx)))
+      (cond
+        ((fx> cc 96) (xa-std-scan-atom s (fx+ idx 1) n))
+        ((fx>= cc 60)
+         (if (fx= cc 96) idx (xa-std-scan-atom s (fx+ idx 1) n)))
+        ((fx= (fxand (fxshr 576482214255011328 cc) 1) 0)
+         (xa-std-scan-atom s (fx+ idx 1) n))
+        (t idx)))))
 
 ;; Decodes single-character escape codes (n, t, r, ", \), passing unrecognized escaped chars literally.
 (def xa-std-unesc (ch)
@@ -441,22 +457,64 @@
           (let ((e3 (xa-std-fl-exp-end s e2 n)))
             (and (equal e3 n) (or dot (> e3 e2)))))))))
 
-;; Converts an atom span without allocating lowercase copies or testing number syntax on symbols.
+;; Folds up to 18 ASCII decimal digits directly from s[idx..end) without slicing; returns -1 on any non-digit.
+(def xa-std-parse-fixnum ((s str) (idx i64) (end i64) (acc i64)) -> i64
+  (if (fx>= idx end)
+    acc
+    (let ((d (fx- (char-code-at s idx) 48)))
+      (if (and (fx>= d 0) (fx<= d 9))
+        (xa-std-parse-fixnum s (fx+ idx 1) end (fx+ (fx* acc 10) d))
+        -1))))
+
+;; Converts an atom span with zero heap allocation for t, nil, +, -, and <=18-digit fixnums.
 (def xa-std-parse-atom (s idx end cc)
   (let ((n (fx- end idx)))
     (cond
-      ((and (fx= n 1) (fx= cc 46)) (xa-std-dot-marker))
-      ((and (fx= n 1) (or (fx= cc 116) (fx= cc 84))) t)
-      (t
-       (let ((text (sub s idx end)))
-         (cond
-           ((and (or (fx= cc 45) (fx= cc 43) (and (fx>= cc 48) (fx<= cc 57))))
+      ((and (fx>= cc 48) (fx<= cc 57))
+       (cond
+         ((fx= n 1) (fx- cc 48))
+         ((fx<= n 18)
+          (let ((v (xa-std-parse-fixnum s (fx+ idx 1) end (fx- cc 48))))
+            (if (fx>= v 0)
+              v
+              (let ((text (sub s idx end)))
+                (if (xa-std-fl-lit-p text) (xa-std-f64-parse text) (sym text))))))
+         (t
+          (let ((text (sub s idx end)))
             (cond
               ((xa-std-is-int-str text) (int text))
               ((xa-std-fl-lit-p text) (xa-std-f64-parse text))
-              (t (sym text))))
-           ((and (fx= n 3) (or (fx= cc 110) (fx= cc 78)) (equal (string-downcase text) "nil")) nil)
-           (t (sym text))))))))
+              (t (sym text)))))))
+      ((fx= cc 45)
+       (cond
+         ((fx= n 1) '-)
+         ((fx<= n 19)
+          (let ((v (xa-std-parse-fixnum s (fx+ idx 1) end 0)))
+            (if (fx>= v 0)
+              (fx- 0 v)
+              (let ((text (sub s idx end)))
+                (if (xa-std-fl-lit-p text) (xa-std-f64-parse text) (sym text))))))
+         (t
+          (let ((text (sub s idx end)))
+            (cond
+              ((xa-std-is-int-str text) (int text))
+              ((xa-std-fl-lit-p text) (xa-std-f64-parse text))
+              (t (sym text)))))))
+      ((and (fx= n 1) (or (fx= cc 116) (fx= cc 84))) t)
+      ((and (fx= n 3)
+            (or (fx= cc 110) (fx= cc 78))
+            (let ((c1 (char-code-at s (fx+ idx 1)))
+                  (c2 (char-code-at s (fx+ idx 2))))
+              (and (or (fx= c1 105) (fx= c1 73))
+                   (or (fx= c2 108) (fx= c2 76)))))
+       nil)
+      ((fx= cc 43)
+       (if (fx= n 1)
+         '+
+         (let ((text (sub s idx end)))
+           (if (xa-std-fl-lit-p text) (xa-std-f64-parse text) (sym text)))))
+      ((and (fx= n 1) (fx= cc 46)) (xa-std-dot-marker))
+      (t (sym (sub s idx end))))))
 
 ;; Wraps a datum in accumulated reader-prefix symbols (quote/quasiquote/unquote*) from innermost out.
 (def xa-std-wrap-quotes (val pfxs)
@@ -497,9 +555,13 @@
 ;; Closes a vector after the caller has rejected dotted-pair syntax.
 (def xa-std-close-vec ((items list)) (apply vec (xa-std-fix-dots items nil)))
 
-;; Constructs the active frame's value after its delimiter and prefixes have been checked.
+;; Constructs the active frame's value: dot-free frames use native reverse directly without scanning for sentinels.
 (def xa-std-close-frame ((kind i64) (items list))
-  (if (fx= kind 2) (xa-std-close-vec items) (xa-std-close-list items)))
+  (cond
+    ((fx= kind 1) (reverse items))
+    ((fx= kind 2) (apply vec (reverse items)))
+    ((fx= kind 5) (xa-std-close-list items))
+    (t (xa-std-close-vec items))))
 
 ;; Finalizes the top-level frame or reports an unmatched opening delimiter or prefix.
 (def xa-std-parse-end (items pfx parents) -> (tuple sym any)
@@ -507,9 +569,9 @@
     (vec 'err "Unclosed '(' or '#(' or dangling quote")
     (vec 'ok (xa-std-fix-dots items nil))))
 
-;; Wraps pending prefixes (neutralizing a quoted dot) and adds the value to the current frame.
+;; Wraps pending prefixes and adds a non-dot value to the current frame.
 (def xa-std-attach (val (s str) (idx i64) (n i64) items pfx (kind i64) parents) -> (tuple sym any)
-  (let ((v (if (null pfx) val (xa-std-wrap-quotes (xa-std-undot val) pfx))))
+  (let ((v (if (null pfx) val (xa-std-wrap-quotes val pfx))))
     (xa-std-parse-loop s idx n (cons v items) nil kind parents)))
 
 ;; Closes the active frame, restoring the suspended list, prefixes, and delimiter kind.
@@ -517,7 +579,7 @@
   (cond
     ((null parents) (xa-std-tok-loop s idx n "Unexpected ')'"))
     ((not (null pfx)) (xa-std-tok-loop s idx n "Dangling quote before ')'"))
-    ((and (fx= kind 2) (xa-std-dot-penult-p items))
+    ((and (fx= kind 6) (xa-std-dot-penult-p items))
      (xa-std-tok-loop s idx n "Dotted pair syntax not allowed inside vector literal"))
     (t
      (let* ((val (xa-std-close-frame kind items))
@@ -532,32 +594,38 @@
       (vec 'err sv)
       (xa-std-attach (if (fx= cc 124) (sym sv) sv) s nidx n items pfx kind parents))))
 
-;; Reads directly into reversed frame elements instead of building and then walking a token list.
+;; Reads directly into reversed frame elements; bit 2 of kind marks frames containing a bare '.' sentinel.
 (def xa-std-parse-loop ((s str) (idx i64) (n i64) items pfx (kind i64) parents) -> (tuple sym any)
-  (if (fx>= idx n)
-    (xa-std-parse-end items pfx parents)
-    (let ((cc (char-code-at s idx))
-          (next (fx+ idx 1)))
-      (cond
-        ((xa-std-is-ws cc) (xa-std-parse-loop s next n items pfx kind parents))
-        ((fx= cc 40)
-         (xa-std-parse-loop s next n nil nil 1 (cons (cons (cons kind items) pfx) parents)))
-        ((fx= cc 41) (xa-std-parse-rparen s next n items pfx kind parents))
-        ((fx= cc 59) (xa-std-parse-loop s (xa-std-skip-comment s next n) n items pfx kind parents))
-        ((and (fx= cc 35) (fx< next n) (fx= (char-code-at s next) 40))
-         (xa-std-parse-loop s (fx+ next 1) n nil nil 2 (cons (cons (cons kind items) pfx) parents)))
-        ((fx= cc 39) (xa-std-parse-loop s next n items (cons 'quote pfx) kind parents))
-        ((fx= cc 96) (xa-std-parse-loop s next n items (cons 'quasiquote pfx) kind parents))
-        ((fx= cc 44)
-         (if (and (fx< next n) (fx= (char-code-at s next) 64))
-           (xa-std-parse-loop s (fx+ next 1) n items (cons 'unquote-splicing pfx) kind parents)
-           (xa-std-parse-loop s next n items (cons 'unquote pfx) kind parents)))
-        ((or (fx= cc 34) (fx= cc 124)) (xa-std-parse-delimited s next n items pfx kind parents cc))
-        (t
-         (let* ((end (xa-std-scan-atom s next n))
-                (val (xa-std-parse-atom s idx end cc))
-                (v (if (null pfx) val (xa-std-wrap-quotes (xa-std-undot val) pfx))))
-           (xa-std-parse-loop s end n (cons v items) nil kind parents)))))))
+  (let ((idx (xa-std-skip-ws s idx n)))
+    (if (fx>= idx n)
+      (if (and (null parents) (null pfx) (fx= kind 0))
+        (vec 'ok (reverse items))
+        (xa-std-parse-end items pfx parents))
+      (let ((cc (char-code-at s idx))
+            (next (fx+ idx 1)))
+        (cond
+          ((fx= cc 40)
+           (xa-std-parse-loop s next n nil nil 1 (cons (cons (cons kind items) pfx) parents)))
+          ((fx= cc 41) (xa-std-parse-rparen s next n items pfx kind parents))
+          ((fx= cc 59) (xa-std-parse-loop s (xa-std-skip-comment s next n) n items pfx kind parents))
+          ((and (fx= cc 35) (fx< next n) (fx= (char-code-at s next) 40))
+           (xa-std-parse-loop s (fx+ next 1) n nil nil 2 (cons (cons (cons kind items) pfx) parents)))
+          ((fx= cc 39) (xa-std-parse-loop s next n items (cons 'quote pfx) kind parents))
+          ((fx= cc 96) (xa-std-parse-loop s next n items (cons 'quasiquote pfx) kind parents))
+          ((fx= cc 44)
+           (if (and (fx< next n) (fx= (char-code-at s next) 64))
+             (xa-std-parse-loop s (fx+ next 1) n items (cons 'unquote-splicing pfx) kind parents)
+             (xa-std-parse-loop s next n items (cons 'unquote pfx) kind parents)))
+          ((or (fx= cc 34) (fx= cc 124)) (xa-std-parse-delimited s next n items pfx kind parents cc))
+          (t
+           (let ((end (xa-std-scan-atom s next n)))
+             (if (and (fx= end next) (fx= cc 46))
+               (if (null pfx)
+                 (xa-std-parse-loop s end n (cons (xa-std-dot-marker) items) nil (fxor kind 4) parents)
+                 (xa-std-parse-loop s end n (cons (xa-std-wrap-quotes '. pfx) items) nil kind parents))
+               (let* ((val (xa-std-parse-atom s idx end cc))
+                      (v (if (null pfx) val (xa-std-wrap-quotes val pfx))))
+                 (xa-std-parse-loop s end n (cons v items) nil kind parents))))))))))
 
 ;; Pure shared reader core, skipping a line-0 shebang and returning #(ok forms) or #(err msg).
 (def xa-std-parse-lisp-try (src) -> (tuple sym any)
@@ -1330,6 +1398,132 @@
               (t
                (xa-std-sms-loop (xa-std-sms-runs4 r4 (cons (xa-std-sort4-str a b c d) nil)) t)))))))))
 
+;; Compares two pairs directly with eq and string fast paths before falling back to the iterative worklist.
+(def xa-std-cmp-pair (a b)
+  (if (eq a b)
+    0
+    (let ((ah (car a))
+          (bh (car b)))
+      (cond
+        ((eq ah bh)
+         (let ((at (cdr a))
+               (bt (cdr b)))
+           (cond
+             ((eq at bt) 0)
+             ((and (stringp at) (stringp bt)) (xa-std-cmp-str at bt))
+             (t (xa-std-kcmp-loop (cons (cons at bt) nil))))))
+        ((and (stringp ah) (stringp bh))
+         (let ((c (xa-std-cmp-str ah bh)))
+           (if (fx= c 0) (xa-std-kcmp-loop (cons (cons (cdr a) (cdr b)) nil)) c)))
+        (t
+         (xa-std-kcmp-loop (cons (cons ah bh) (cons (cons (cdr a) (cdr b)) nil))))))))
+
+;; Compares equal-length vectors from index i with eq and string fast paths, falling back to the iterative worklist.
+(def xa-std-cmp-vec-at (a b i n)
+  (if (fx>= i n)
+    0
+    (let ((av (vec-ref a i))
+          (bv (vec-ref b i))
+          (next (fx+ i 1)))
+      (cond
+        ((eq av bv) (xa-std-cmp-vec-at a b next n))
+        ((and (stringp av) (stringp bv))
+         (let ((c (xa-std-cmp-str av bv)))
+           (if (fx= c 0) (xa-std-cmp-vec-at a b next n) c)))
+        (t (xa-std-kcmp-loop (xa-std-push-elems a b (fx- n 1) nil)))))))
+
+;; Compares two vectors directly by length then elements without rank decoration overhead.
+(def xa-std-cmp-vec (a b)
+  (if (eq a b)
+    0
+    (let ((la (vec-len a))
+          (lb (vec-len b)))
+      (cond
+        ((fx< la lb) -1)
+        ((fx> la lb) 1)
+        (t (xa-std-cmp-vec-at a b 0 la))))))
+
+;; Merges two same-rank undecorated runs of direction dir (1 asc / -1 desc) into a reversed-direction run.
+(def xa-std-rms-merge (r a b acc dir)
+  (cond
+    ((null a) (xa-std-ms-rev-onto b acc))
+    ((null b) (xa-std-ms-rev-onto a acc))
+    ((let ((c (cond
+                ((fx= r 5) (xa-std-cmp-pair (car a) (car b)))
+                ((fx= r 6) (xa-std-cmp-vec (car a) (car b)))
+                ((fx= r 0) (xa-std-cmp-num (car a) (car b)))
+                (t (xa-std-cmp-f64 (car a) (car b))))))
+       (if (fx= dir 1) (fx<= c 0) (fx>= c 0)))
+     (xa-std-rms-merge r (cdr a) b (cons (car a) acc) dir))
+    (t (xa-std-rms-merge r a (cdr b) (cons (car b) acc) dir))))
+
+;; Merges adjacent pairs of undecorated same-rank runs in one bottom-up pass.
+(def xa-std-rms-pass (r runs dir acc)
+  (cond
+    ((null runs) acc)
+    ((null (cdr runs)) (cons (reverse (car runs)) acc))
+    (t (xa-std-rms-pass r (cdr (cdr runs)) dir
+         (cons (xa-std-rms-merge r (car runs) (car (cdr runs)) nil dir) acc)))))
+
+;; Alternates bottom-up merge passes over same-rank runs until one ascending list remains.
+(def xa-std-rms-loop (r runs dir)
+  (if (null (cdr runs))
+    (if (fx= dir 1) (car runs) (reverse (car runs)))
+    (xa-std-rms-loop r (xa-std-rms-pass r runs dir nil) (fx- 0 dir))))
+
+;; Pairs raw keys into descending 2-element runs to skip pass 1 of undecorated same-rank merge sort.
+(def xa-std-rms-pairs (r ks acc)
+  (if (null ks)
+    acc
+    (let ((a (car ks))
+          (t1 (cdr ks)))
+      (if (null t1)
+        (cons ks acc)
+        (let* ((b (car t1))
+               (c (cond
+                    ((fx= r 5) (xa-std-cmp-pair a b))
+                    ((fx= r 6) (xa-std-cmp-vec a b))
+                    ((fx= r 0) (xa-std-cmp-num a b))
+                    (t (xa-std-cmp-f64 a b)))))
+          (xa-std-rms-pairs r (cdr t1) (cons (if (fx<= c 0) (list b a) (list a b)) acc)))))))
+
+;; Sorts a homogeneous same-rank bucket without allocating decoration tuples.
+(def xa-std-sort-rank (r ks)
+  (if (or (null ks) (null (cdr ks)))
+    ks
+    (xa-std-rms-loop r (xa-std-rms-pairs r ks nil) -1)))
+
+;; Concatenates two sorted rank buckets without copying when either side is empty.
+(def xa-std-cat-bucket (a b)
+  (cond
+    ((null a) b)
+    ((null b) a)
+    (t (append a b))))
+
+;; Partitions mixed keys by canonical type rank in one pass, sorts each non-empty bucket undecorated, and joins them.
+(def xa-std-bucket-loop (ks b0 b1 b2 b3 b4 b5 b6 b7)
+  (if (null ks)
+    (->> (if (or (null b7) (null (cdr b7))) b7 (xa-std-sort-decorated b7))
+      (xa-std-cat-bucket (xa-std-sort-rank 6 b6))
+      (xa-std-cat-bucket (xa-std-sort-rank 5 b5))
+      (xa-std-cat-bucket b4)
+      (xa-std-cat-bucket
+        (if (or (null b3) (null (cdr b3))) b3 (xa-std-sort-decorated b3)))
+      (xa-std-cat-bucket (xa-std-sort-keys b2))
+      (xa-std-cat-bucket (xa-std-sort-rank 1 b1))
+      (xa-std-cat-bucket (xa-std-sort-rank 0 b0)))
+    (let ((k (car ks))
+          (rest (cdr ks)))
+      (cond
+        ((stringp k) (xa-std-bucket-loop rest b0 b1 (cons k b2) b3 b4 b5 b6 b7))
+        ((numberp k) (xa-std-bucket-loop rest (cons k b0) b1 b2 b3 b4 b5 b6 b7))
+        ((symbolp k) (xa-std-bucket-loop rest b0 b1 b2 (cons k b3) b4 b5 b6 b7))
+        ((pairp k) (xa-std-bucket-loop rest b0 b1 b2 b3 b4 (cons k b5) b6 b7))
+        ((vecp k) (xa-std-bucket-loop rest b0 b1 b2 b3 b4 b5 (cons k b6) b7))
+        ((null k) (xa-std-bucket-loop rest b0 b1 b2 b3 (cons k b4) b5 b6 b7))
+        ((f64p k) (xa-std-bucket-loop rest b0 (cons k b1) b2 b3 b4 b5 b6 b7))
+        (t (xa-std-bucket-loop rest b0 b1 b2 b3 b4 b5 b6 (cons k b7)))))))
+
 ;; Runtime hook (xfn___xa_sort_keys) sorting raw HAMT map-keys into deterministic canonical order.
 (def xa-std-sort-keys (ks)
   (if (null ks)
@@ -1347,18 +1541,18 @@
               (if (null t3)
                 (if (and (stringp a) (stringp b) (stringp c))
                   (xa-std-sort3-str a b c ks)
-                  (xa-std-sort-decorated ks))
+                  (xa-std-bucket-loop ks nil nil nil nil nil nil nil nil))
                 (let ((d (car t3))
                       (t4 (cdr t3)))
                   (cond
                     ((null t4)
                      (if (and (stringp a) (stringp b) (stringp c) (stringp d))
                        (xa-std-sort4-str a b c d)
-                       (xa-std-sort-decorated ks)))
+                       (xa-std-bucket-loop ks nil nil nil nil nil nil nil nil)))
                     ((and (stringp a)
                           (stringp b)
                           (stringp c)
                           (stringp d)
                           (xa-std-all-str-p t4))
                      (xa-std-sort-str-keys a b c d t4))
-                    (t (xa-std-sort-decorated ks))))))))))))
+                    (t (xa-std-bucket-loop ks nil nil nil nil nil nil nil nil))))))))))))

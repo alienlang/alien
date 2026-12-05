@@ -2790,23 +2790,24 @@ export namespace acr_http {
   }
 
   /**
-   * Builds supervisor specs for all listeners so shutdown covers the entire group.
+   * Builds supervisor specs for all listeners so shutdown covers the entire group; each listener child gets a
+   * distinct id (http-listener-<i>) because the supervisor rejects duplicate child ids.
    * Each spec carries the listener's accept-actor thunk, so the supervisor starts it statically.
    */
   // local
   /** @caps (!io !actors !e) @ensures al_truthy(sup.childspec(sym, sym, Bange)) */
-  function httpListenerSpecs(listeners: readonly bigint[], reaper: Pid<HttpReaperMsg>, pollMs: bigint): readonly unknown[] {
+  function httpListenerSpecs(listeners: readonly bigint[], reaper: Pid<HttpReaperMsg>, pollMs: bigint, idx: bigint): readonly unknown[] {
     if ((listeners === null)) {
       return null;
     } else {
       return cons(
         sup.acrChildSpec(
-          sym("http-listener"),
+          stringToSymbol(("http-listener-" + String(idx))),
           (() => {
             return acceptLoopActor(head(listeners), reaper, pollMs);
           })
         ),
-        httpListenerSpecs(tail(listeners), reaper, pollMs)
+        httpListenerSpecs(tail(listeners), reaper, pollMs, al_wrap((idx + 1n)))
       );
     }
   }
@@ -2844,7 +2845,7 @@ export namespace acr_http {
           }),
           null
         );
-        const specs = httpListenerSpecs(acceptListeners, reaper, pollMs);
+        const specs = httpListenerSpecs(acceptListeners, reaper, pollMs, 0n);
         const supPid = sup.startSupervisorTypedOpts(sym("one-for-one"), specs, 100n, 60n);
         const handle = hrec(new Map([
           [sym(":lfd"), lfd],

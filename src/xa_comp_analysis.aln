@@ -176,12 +176,13 @@
       (nth 3 cf)
       nil)))
 
-;; Returns t when `fname` is an internal embedded stdlib helper excluded from `--trace "*"`
-;; (preventing recursive tracing when the tracer calls `xa-std-json-str` -> `xa-json-plain-*`).
+;; Returns t when `fname` is an internal embedded stdlib helper excluded from `--trace "*"` (preventing recursive
+;; tracing when the tracer calls `xa-std-json-str` -> `xa-json-*` escapers, or traced key sorts reach `xa-u32-cmp`).
 (def xa-trace-std-helper-p ((fname str)) -> bool
   (let ((n (len fname)))
     (or (and (>= n 7) (equal (sub fname 0 7) "xa-std-"))
-        (and (>= n 14) (equal (sub fname 0 14) "xa-json-plain-"))
+        (and (>= n 8) (equal (sub fname 0 8) "xa-json-"))
+        (and (>= n 7) (equal (sub fname 0 7) "xa-u32-"))
         (and (>= n 8) (equal (sub fname 0 8) "xa-kcmp-"))
         (and (>= n 8) (equal (sub fname 0 8) "xa-pvec-")))))
 

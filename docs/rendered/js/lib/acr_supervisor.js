@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 36 fns, 1 structs | 26 effectful]
+// [Alien pure view (js) | 34 fns, 1 structs | 25 effectful]
 // effects: spawn=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -78,7 +78,7 @@ class AcrSupervisor__ChildSpec {
 /** Child summary pair (list id pid) sent in sup-ready, children, and children-restarted notices. */
 /** @typedef {[AcrSupervisor__ChildId, readonly AcrSupervisor__SupPid[]]} AcrSupervisor__ChildSummaryItem */
 
-/** Split result around a crashed child: #(prefix-entries crashed-entry suffix-entries). */
+/** Split result around a crashed child: #(reversed-prefix-entries crashed-entry suffix-entries). */
 /** @template I, R @typedef {[readonly AcrSupervisor__ChildEntry<I, R>[], AcrSupervisor__ChildEntry<I, R>, readonly AcrSupervisor__ChildEntry<I, R>[]]} AcrSupervisor__ChildSplit */
 
 /**
@@ -200,30 +200,70 @@ function acr_supervisor__supProperListP(xs0) {
   }
 }
 
-/** A child spec is exactly three fields, with a callable and proper argument list. */
+/** Return t iff child id cid already appears in seen (by structural equality). */
 // local
-/** @template A @param {A} spec0 @returns {boolean} */
-function acr_supervisor__supChildSpecP(spec0) {
-  const spec = ((0n === 1n) ? sym("spec") : spec0);
-  const __xar_m = spec;
-  if ((isPair(__xar_m) && true && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
-    const fn = head(tail(__xar_m));
-    const args = head(tail(tail(__xar_m)));
-    return (al_truthy(functionp(fn)) ? acr_supervisor__supProperListP(args) : null);
+/** @template A @param {A} cid @param {readonly A[]} seen @returns {boolean} */
+function acr_supervisor__supIdMemP(cid, seen) {
+  if ((seen === null)) {
+    return null;
+  } else if (al_equal(cid, head(seen))) {
+    return true;
+  } else {
+    return acr_supervisor__supIdMemP(cid, tail(seen));
   }
-  return null;
 }
 
-/** Reject a malformed child spec before starting the supervisor or any of its children. */
+/**
+ * Validate every legacy child spec synchronously before spawning: proper spec list, exact
+ * (list id fn args) shape, callable fn, proper args list, and unique child ids across the supervisor.
+ */
 // local
-/** @template E @param {readonly E[]} specs @returns {boolean} */
-function acr_supervisor__supCheckChildSpecs(specs) {
+/** @template E @param {readonly E[]} specs @param {readonly E[]} seen @caps !dyn @returns {boolean} */
+function acr_supervisor__supValidateSpecs(specs, seen) {
   if ((specs === null)) {
     return true;
-  } else if (al_truthy(acr_supervisor__supChildSpecP(head(specs)))) {
-    return acr_supervisor__supCheckChildSpecs(tail(specs));
+  } else if ((!pairp(specs))) {
+    throw new Error("supervisor: child-specs must be a proper list");
   } else {
-    throw new Error("supervisor: child spec must be (list id fn args)");
+    const sp0 = head(specs);
+    const sp = ((0n === 1n) ? sym("spec") : sp0);
+    if ((!(pairp(sp) && pairp(tail(sp)) && pairp(tail(tail(sp))) && (tail(tail(tail(sp))) === null)))) {
+      throw new Error("supervisor: child spec must be (list id fn args)");
+    } else if ((!(al_truthy(functionp(nth(1n, sp)))))) {
+      throw new Error(("supervisor: child fn must be callable for id: " + String(nth(0n, sp))));
+    } else if ((!(al_truthy(acr_supervisor__supProperListP(nth(2n, sp)))))) {
+      throw new Error(("supervisor: child args must be a proper list for id: " + String(nth(0n, sp))));
+    } else if (al_truthy(acr_supervisor__supIdMemP(nth(0n, sp), seen))) {
+      throw new Error(("supervisor: duplicate child id: " + String(nth(0n, sp))));
+    } else {
+      return acr_supervisor__supValidateSpecs(tail(specs), cons(nth(0n, sp), seen));
+    }
+  }
+}
+
+/** Reject duplicate child ids among typed child specs (by structural equality) before spawning anything. */
+// local
+/** @template I, R @param {readonly AcrSupervisor__ChildSpec<I, R>[]} specs @param {readonly I[]} seen @caps !e @returns {boolean} */
+function acr_supervisor__supCheckTypedIds(specs, seen) {
+  if ((specs === null)) {
+    return true;
+  } else if (al_truthy(acr_supervisor__supIdMemP(acr_supervisor__childspecId(head(specs)), seen))) {
+    throw new Error(("supervisor: duplicate child id: " + String(acr_supervisor__childspecId(head(specs)))));
+  } else {
+    return acr_supervisor__supCheckTypedIds(tail(specs), cons(acr_supervisor__childspecId(head(specs)), seen));
+  }
+}
+
+/** Validate restart-intensity bounds: max-restarts >= 0 and max-seconds >= 1. */
+// local
+/** @param {bigint} maxRestarts @param {bigint} maxSeconds @returns {boolean} */
+function acr_supervisor__supCheckIntensity(maxRestarts, maxSeconds) {
+  if ((maxRestarts < 0n)) {
+    throw new Error(("supervisor: max-restarts must be >= 0, got: " + String(maxRestarts)));
+  } else if ((maxSeconds < 1n)) {
+    throw new Error(("supervisor: max-seconds must be >= 1, got: " + String(maxSeconds)));
+  } else {
+    return true;
   }
 }
 
@@ -266,72 +306,26 @@ function acr_supervisor__supChildSummary(children, acc) {
   }
 }
 
-/** Look up a child entry by pid, or return nil. */
+/** Reverse child entry list xs onto acc without allocating an intermediate reversed list. */
 // local
-/** @template I, R @param {readonly AcrSupervisor__ChildEntry<I, R>[]} children @param {AcrSupervisor__SupPid} targetPid @caps !e @returns {(AcrSupervisor__ChildEntry<I, R> | null)} */
-function acr_supervisor__supFindChild(children, targetPid) {
-  if ((children === null)) {
-    return null;
-  } else if (al_equal(al_at(head(children), 0n), targetPid)) {
-    return head(children);
+/** @template I, R @param {readonly AcrSupervisor__ChildEntry<I, R>[]} xs @param {readonly AcrSupervisor__ChildEntry<I, R>[]} acc @caps !e @returns {readonly AcrSupervisor__ChildEntry<I, R>[]} */
+function acr_supervisor__supRevAppend(xs, acc) {
+  if ((xs === null)) {
+    return acc;
   } else {
-    return acr_supervisor__supFindChild(tail(children), targetPid);
+    return acr_supervisor__supRevAppend(tail(xs), cons(head(xs), acc));
   }
 }
 
-/** Remove the child entry matching dead-pid from children. */
-// local
-/** @template I, R @param {readonly AcrSupervisor__ChildEntry<I, R>[]} children @param {AcrSupervisor__SupPid} deadPid @param {readonly AcrSupervisor__ChildEntry<I, R>[]} acc @caps !e @returns {readonly AcrSupervisor__ChildEntry<I, R>[]} */
-function acr_supervisor__supRemoveChild(children, deadPid, acc) {
-  if ((children === null)) {
-    return reverse(acc);
-  } else {
-    const ent = head(children);
-    if (al_equal(al_at(ent, 0n), deadPid)) {
-      return acr_supervisor__supRemoveChild(tail(children), deadPid, acc);
-    } else {
-      return acr_supervisor__supRemoveChild(tail(children), deadPid, cons(ent, acc));
-    }
-  }
-}
-
-/** Replace the pid of the child entry matching dead-pid with new-pid. */
-// local
-/** @template I, R @param {readonly AcrSupervisor__ChildEntry<I, R>[]} children @param {AcrSupervisor__SupPid} deadPid @param {AcrSupervisor__SupPid} newPid @param {readonly AcrSupervisor__ChildEntry<I, R>[]} acc @caps !e @returns {readonly AcrSupervisor__ChildEntry<I, R>[]} */
-function acr_supervisor__supReplaceChild(children, deadPid, newPid, acc) {
-  if ((children === null)) {
-    return reverse(acc);
-  } else {
-    const ent = head(children);
-    if (al_equal(al_at(ent, 0n), deadPid)) {
-      return acr_supervisor__supReplaceChild(tail(children), deadPid, newPid, cons([newPid, al_at(ent, 1n), al_at(ent, 2n)], acc));
-    } else {
-      return acr_supervisor__supReplaceChild(tail(children), deadPid, newPid, cons(ent, acc));
-    }
-  }
-}
-
-/** Monitor, unlink, and send untrappable 'kill to every child in children order before awaiting exits. */
-// local
-/** @template I, R @param {readonly AcrSupervisor__ChildEntry<I, R>[]} children @caps !actors @returns {boolean} */
-function acr_supervisor__supSendKills(children) {
-  if ((children === null)) {
-    return true;
-  } else {
-    const cpid = al_at(head(children), 0n);
-    monitor(cpid);
-    acr_supervisor__unlink(cpid);
-    acr_supervisor__exitActor(cpid, sym("kill"));
-    return acr_supervisor__supSendKills(tail(children));
-  }
-}
-
-/** Block until a 'down notice arrives for cpid, re-sending 'kill every 5s until it terminates. */
+/**
+ * Block until a 'down notice arrives for cpid, re-sending untrappable 'kill every 250ms,
+ * then drain any stale (exit cpid _) signal already queued in the supervisor mailbox.
+ */
 // local
 /** @param {AcrSupervisor__SupPid} cpid @caps !actors @returns {boolean} */
 function acr_supervisor__supAwaitDown(cpid) {
   const done = (() => {
-    const __xar_msg = recvTimeout(5000n); // recv-match
+    const __xar_msg = recvTimeout(250n); // recv-match
     if (__xar_msg === null) {
       return null;
     } else {
@@ -346,6 +340,19 @@ function acr_supervisor__supAwaitDown(cpid) {
     }
   })();
   if (al_truthy(done)) {
+    {
+      const __xar_msg = recvTimeout(0n); // recv-match
+      if (__xar_msg === null) {
+        null;
+      } else {
+        const __xar_m = __xar_msg[1];
+        if (((isPair(__xar_m) && (head(__xar_m) === sym("exit")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null)))) &&
+          ((p) => al_equal(p, cpid))(head(tail(__xar_m))))) {
+          const p = head(tail(__xar_m));
+          true;
+        }
+      }
+    }
     return true;
   } else {
     acr_supervisor__exitActor(cpid, sym("kill"));
@@ -353,54 +360,54 @@ function acr_supervisor__supAwaitDown(cpid) {
   }
 }
 
-/** Wait for every child in children to deliver its 'down notice. */
-// local
-/** @template I, R @param {readonly AcrSupervisor__ChildEntry<I, R>[]} children @caps !actors @returns {boolean} */
-function acr_supervisor__supAwaitAll(children) {
-  if ((children === null)) {
-    return true;
-  } else {
-    acr_supervisor__supAwaitDown(al_at(head(children), 0n));
-    return acr_supervisor__supAwaitAll(tail(children));
-  }
-}
-
 /**
- * Monitor, unlink, and send untrappable 'kill to all children first, then await every 'down
- * notice so old children are dead before replacements spawn or stop confirmation is sent.
+ * Terminate children sequentially in list order (callers pass reversed spec order): monitor, unlink,
+ * send untrappable 'kill, and await 'down for each child before stopping the next, so old children are
+ * dead before replacements spawn or stop confirmation is sent.
  */
 // local
 /** @template I, R @param {readonly AcrSupervisor__ChildEntry<I, R>[]} children @caps !actors @returns {boolean} */
 function acr_supervisor__supKillAll(children) {
-  acr_supervisor__supSendKills(children);
-  return acr_supervisor__supAwaitAll(children);
+  if ((children === null)) {
+    return true;
+  } else {
+    const cpid = al_at(head(children), 0n);
+    monitor(cpid);
+    acr_supervisor__unlink(cpid);
+    acr_supervisor__exitActor(cpid, sym("kill"));
+    acr_supervisor__supAwaitDown(cpid);
+    return acr_supervisor__supKillAll(tail(children));
+  }
 }
 
-/** Split children around target-pid into #(prefix entry suffix) preserving spec order, or nil if absent. */
+/** Split children around target-pid into #(prefix-rev entry suffix) in a single pass, or nil if absent. */
 // local
 /** @template I, R @param {readonly AcrSupervisor__ChildEntry<I, R>[]} children @param {AcrSupervisor__SupPid} targetPid @param {readonly AcrSupervisor__ChildEntry<I, R>[]} prefixRev @caps !e @returns {(AcrSupervisor__ChildSplit<I, R> | null)} */
 function acr_supervisor__supSplitAt(children, targetPid, prefixRev) {
   if ((children === null)) {
     return null;
   } else if (al_equal(al_at(head(children), 0n), targetPid)) {
-    return [reverse(prefixRev), head(children), tail(children)];
+    return [prefixRev, head(children), tail(children)];
   } else {
     return acr_supervisor__supSplitAt(tail(children), targetPid, cons(head(children), prefixRev));
   }
 }
 
-/** Prune restart timestamps strictly older than cutoff (now - window_ns). */
+/**
+ * Prune newest-first restart timestamps strictly older than window-ns relative to now,
+ * using overflow-proof age comparison (now - t0 <= window-ns) and stopping at the first expired entry.
+ */
 // local
-/** @param {readonly bigint[]} tsList @param {bigint} cutoff @param {readonly bigint[]} acc @returns {readonly bigint[]} */
-function acr_supervisor__supPruneTs(tsList, cutoff, acc) {
+/** @param {readonly bigint[]} tsList @param {bigint} now @param {bigint} windowNs @param {readonly bigint[]} acc @returns {readonly bigint[]} */
+function acr_supervisor__supPruneTs(tsList, now, windowNs, acc) {
   if ((tsList === null)) {
     return reverse(acc);
   } else {
     const t0 = head(tsList);
-    if ((t0 >= cutoff)) {
-      return acr_supervisor__supPruneTs(tail(tsList), cutoff, cons(t0, acc));
+    if ((al_wrap((now - t0)) <= windowNs)) {
+      return acr_supervisor__supPruneTs(tail(tsList), now, windowNs, cons(t0, acc));
     } else {
-      return acr_supervisor__supPruneTs(tail(tsList), cutoff, acc);
+      return reverse(acc);
     }
   }
 }
@@ -423,134 +430,144 @@ function acr_supervisor__supCheckStrategy(strategy) {
  * Parent notices are consed so every element checks against the typed SupNotice handle protocol.
  */
 // local
-/** @template I, R @param {Pid<AcrSupervisor__SupNotice>} parent @param {string} strategy @param {readonly AcrSupervisor__ChildEntry<I, R>[]} children @param {readonly bigint[]} restartTs @param {bigint} maxRestarts @param {bigint} maxSeconds @caps (!io !actors !e) @returns {string} */
-function acr_supervisor__supLoop(parent, strategy, children, restartTs, maxRestarts, maxSeconds) {
+/** @template I, R @param {Pid<AcrSupervisor__SupNotice>} parent @param {string} strategy @param {readonly AcrSupervisor__ChildEntry<I, R>[]} children @param {readonly bigint[]} restartTs @param {bigint} maxRestarts @param {bigint} windowNs @caps (!io !actors !e) @returns {string} */
+function acr_supervisor__supLoop(parent, strategy, children, restartTs, maxRestarts, windowNs) {
   const msg = recv();
   if (al_eq(msg, sym("stop"))) {
     acr_supervisor__supKillAll(reverse(children));
     send(parent, cons(sym("sup-stopped"), cons(self(), null)));
     return sym("stopped");
-  } else if ((pairp(msg) && al_eq(head(msg), sym("stop")) && pairp(tail(msg)))) {
-    acr_supervisor__supKillAll(reverse(children));
-    {
-      const replyTo = nth(1n, msg);
-      if (al_truthy(pidp(replyTo))) {
-        send(replyTo, [sym("sup-stopped"), self()]);
-      } else {
-        send(parent, cons(sym("sup-stopped"), cons(self(), null)));
-      }
-    }
-    return sym("stopped");
-  } else if ((pairp(msg) && al_eq(head(msg), sym("which-children")) && pairp(tail(msg)))) {
-    {
-      const replyTo = nth(1n, msg);
-      if (al_truthy(pidp(replyTo))) {
-        send(replyTo, [sym("children"), acr_supervisor__supChildSummary(children, null)]);
-      }
-    }
-    return acr_supervisor__supLoop(parent, strategy, children, restartTs, maxRestarts, maxSeconds);
-  } else if ((pairp(msg) && al_eq(head(msg), sym("exit")) && pairp(tail(msg)) && pairp(tail(tail(msg))))) {
-    const deadPid = nth(1n, msg);
-    const reason = nth(2n, msg);
-    const entry = (al_truthy(pidp(deadPid)) ? acr_supervisor__supFindChild(children, deadPid) : null);
-    if ((al_truthy(pidp(deadPid)) && al_equal(deadPid, parent))) {
-      acr_supervisor__supKillAll(reverse(children));
-      if (al_eq(reason, sym("normal"))) {
-        return sym("parent-exit");
-      } else {
-        throw new Error(("supervisor: parent exited: " + String(reason)));
-      }
-    } else if (((entry === null) || (!al_truthy(pidp(deadPid))))) {
-      return acr_supervisor__supLoop(parent, strategy, children, restartTs, maxRestarts, maxSeconds);
-    } else if (al_eq(reason, sym("normal"))) {
-      send(parent, cons(sym("child-done"), cons(al_at(entry, 1n), cons(deadPid, null))));
-      return acr_supervisor__supLoop(parent, strategy, acr_supervisor__supRemoveChild(children, deadPid, null), restartTs, maxRestarts, maxSeconds);
-    } else {
-      const now = sysTimeNs();
-      const winSec = ((maxSeconds < 1n) ? 1n : ((maxSeconds > 1000000000n) ? 1000000000n : maxSeconds));
-      const windowNs = (winSec * 1000000000n);
-      const cutoff = (now - windowNs);
-      const recent = cons(now, acr_supervisor__supPruneTs(restartTs, cutoff, null));
-      const recentCount = al_len(recent);
-      const cid = al_at(entry, 1n);
-      if ((recentCount > maxRestarts)) {
-        acr_supervisor__supKillAll(reverse(acr_supervisor__supRemoveChild(children, deadPid, null)));
-        send(
-          parent,
-          cons(sym("sup-max-restarts"), cons(cid, cons(deadPid, cons(al_wrap((recentCount - 1n)), null))))
-        );
-        return sym("max-restarts");
-      } else if (al_eq(strategy, sym("one-for-all"))) {
-        const others = acr_supervisor__supRemoveChild(children, deadPid, null);
-        const _kill = acr_supervisor__supKillAll(reverse(others));
-        const nextChildren = acr_supervisor__supRespawnAll(children, null);
-        send(
-          parent,
-          cons(
-            sym("children-restarted"),
-            cons(
-              strategy,
-              cons(
-                cid,
-                cons(deadPid, cons(acr_supervisor__supChildSummary(nextChildren, null), cons(recentCount, null)))
-              )
-            )
-          )
-        );
-        return acr_supervisor__supLoop(parent, strategy, nextChildren, recent, maxRestarts, maxSeconds);
-      } else if (al_eq(strategy, sym("rest-for-one"))) {
-        const sp = acr_supervisor__supSplitAt(children, deadPid, null);
-        if ((sp === null)) {
-          return acr_supervisor__supLoop(parent, strategy, children, recent, maxRestarts, maxSeconds);
+  } else if ((!pairp(msg))) {
+    return acr_supervisor__supLoop(parent, strategy, children, restartTs, maxRestarts, windowNs);
+  } else {
+    const tag = head(msg);
+    const rest1 = tail(msg);
+    if ((al_eq(tag, sym("exit")) && pairp(rest1) && pairp(tail(rest1)))) {
+      const deadPid = head(rest1);
+      const reason = head(tail(rest1));
+      if ((!al_truthy(pidp(deadPid)))) {
+        return acr_supervisor__supLoop(parent, strategy, children, restartTs, maxRestarts, windowNs);
+      } else if (al_equal(deadPid, parent)) {
+        acr_supervisor__supKillAll(reverse(children));
+        if (al_eq(reason, sym("normal"))) {
+          return sym("parent-exit");
         } else {
-          const prefix = al_at(sp, 0n);
-          const crashed = al_at(sp, 1n);
-          const suffix = al_at(sp, 2n);
-          const _kill = acr_supervisor__supKillAll(reverse(suffix));
-          const restarted = acr_supervisor__supRespawnAll(cons(crashed, suffix), null);
-          const nextChildren = append(prefix, restarted);
-          send(
-            parent,
-            cons(
-              sym("children-restarted"),
-              cons(
-                strategy,
-                cons(
-                  cid,
-                  cons(deadPid, cons(acr_supervisor__supChildSummary(nextChildren, null), cons(recentCount, null)))
-                )
-              )
-            )
-          );
-          return acr_supervisor__supLoop(parent, strategy, nextChildren, recent, maxRestarts, maxSeconds);
+          throw new Error(("supervisor: parent exited: " + String(reason)));
         }
       } else {
-        const sp = al_at(entry, 2n);
-        const newPid = acr_supervisor__supSpawnChild(sp);
-        const nextChildren = acr_supervisor__supReplaceChild(children, deadPid, newPid, null);
-        send(
-          parent,
-          cons(sym("child-restarted"), cons(cid, cons(deadPid, cons(newPid, cons(recentCount, null)))))
-        );
-        return acr_supervisor__supLoop(parent, strategy, nextChildren, recent, maxRestarts, maxSeconds);
+        const sp = acr_supervisor__supSplitAt(children, deadPid, null);
+        if ((sp === null)) {
+          return acr_supervisor__supLoop(parent, strategy, children, restartTs, maxRestarts, windowNs);
+        } else {
+          const prefixRev = al_at(sp, 0n);
+          const entry = al_at(sp, 1n);
+          const suffix = al_at(sp, 2n);
+          const childPid = al_at(entry, 0n);
+          const cid = al_at(entry, 1n);
+          if (al_eq(reason, sym("normal"))) {
+            send(parent, cons(sym("child-done"), cons(cid, cons(childPid, null))));
+            return acr_supervisor__supLoop(parent, strategy, acr_supervisor__supRevAppend(prefixRev, suffix), restartTs, maxRestarts, windowNs);
+          } else {
+            const now = sysTimeNs();
+            const recent = cons(now, acr_supervisor__supPruneTs(restartTs, now, windowNs, null));
+            const recentCount = al_len(recent);
+            if ((recentCount > maxRestarts)) {
+              acr_supervisor__supKillAll(acr_supervisor__supRevAppend(suffix, prefixRev));
+              send(
+                parent,
+                cons(sym("sup-max-restarts"), cons(cid, cons(childPid, cons(al_wrap((recentCount - 1n)), null))))
+              );
+              return sym("max-restarts");
+            } else if (al_eq(strategy, sym("one-for-all"))) {
+              const _kill = acr_supervisor__supKillAll(acr_supervisor__supRevAppend(suffix, prefixRev));
+              const nextChildren = acr_supervisor__supRespawnAll(children, null);
+              send(
+                parent,
+                cons(
+                  sym("children-restarted"),
+                  cons(
+                    strategy,
+                    cons(
+                      cid,
+                      cons(childPid, cons(acr_supervisor__supChildSummary(nextChildren, null), cons(recentCount, null)))
+                    )
+                  )
+                )
+              );
+              return acr_supervisor__supLoop(parent, strategy, nextChildren, recent, maxRestarts, windowNs);
+            } else if (al_eq(strategy, sym("rest-for-one"))) {
+              const _kill = acr_supervisor__supKillAll(reverse(suffix));
+              const restarted = acr_supervisor__supRespawnAll(cons(entry, suffix), null);
+              const nextChildren = acr_supervisor__supRevAppend(prefixRev, restarted);
+              send(
+                parent,
+                cons(
+                  sym("children-restarted"),
+                  cons(
+                    strategy,
+                    cons(
+                      cid,
+                      cons(childPid, cons(acr_supervisor__supChildSummary(nextChildren, null), cons(recentCount, null)))
+                    )
+                  )
+                )
+              );
+              return acr_supervisor__supLoop(parent, strategy, nextChildren, recent, maxRestarts, windowNs);
+            } else {
+              const spec = al_at(entry, 2n);
+              const newPid = acr_supervisor__supSpawnChild(spec);
+              const newEntry = [newPid, cid, spec];
+              const nextChildren = acr_supervisor__supRevAppend(prefixRev, cons(newEntry, suffix));
+              send(
+                parent,
+                cons(sym("child-restarted"), cons(cid, cons(childPid, cons(newPid, cons(recentCount, null)))))
+              );
+              return acr_supervisor__supLoop(parent, strategy, nextChildren, recent, maxRestarts, windowNs);
+            }
+          }
+        }
       }
+    } else if ((al_eq(tag, sym("which-children")) && pairp(rest1))) {
+      {
+        const replyTo = head(rest1);
+        if (al_truthy(pidp(replyTo))) {
+          send(replyTo, [sym("children"), acr_supervisor__supChildSummary(children, null)]);
+        }
+      }
+      return acr_supervisor__supLoop(parent, strategy, children, restartTs, maxRestarts, windowNs);
+    } else if ((al_eq(tag, sym("stop")) && pairp(rest1))) {
+      acr_supervisor__supKillAll(reverse(children));
+      {
+        const replyTo = head(rest1);
+        if (al_truthy(pidp(replyTo))) {
+          send(replyTo, [sym("sup-stopped"), self()]);
+        } else {
+          send(parent, cons(sym("sup-stopped"), cons(self(), null)));
+        }
+      }
+      return sym("stopped");
+    } else {
+      return acr_supervisor__supLoop(parent, strategy, children, restartTs, maxRestarts, windowNs);
     }
-  } else {
-    return acr_supervisor__supLoop(parent, strategy, children, restartTs, maxRestarts, maxSeconds);
   }
 }
 
-/** Supervisor actor entry: enables trap-exit, spawns/links children, notifies parent, and loops. */
+/**
+ * Supervisor actor entry: enables trap-exit, precomputes the clamped restart window, spawns/links
+ * children, notifies parent, and loops.
+ */
 // local
 /** @template I, R @param {Pid<AcrSupervisor__SupNotice>} parent @param {string} strategy @param {readonly AcrSupervisor__ChildSpec<I, R>[]} childSpecs @param {bigint} maxRestarts @param {bigint} maxSeconds @caps (!io !actors !e) @returns {string} */
 function acr_supervisor__supEntry(parent, strategy, childSpecs, maxRestarts, maxSeconds) {
   acr_supervisor__trapExit(true);
+  const winSec = ((maxSeconds < 1n) ? 1n : ((maxSeconds > 1000000000n) ? 1000000000n : maxSeconds));
+  const windowNs = al_wrap((winSec * 1000000000n));
   const children = acr_supervisor__supSpawnAll(childSpecs, null);
   send(
     parent,
     cons(sym("sup-ready"), cons(self(), cons(acr_supervisor__supChildSummary(children, null), null)))
   );
-  return acr_supervisor__supLoop(parent, strategy, children, null, maxRestarts, maxSeconds);
+  return acr_supervisor__supLoop(parent, strategy, children, null, maxRestarts, windowNs);
 }
 
 /** Spawn the supervisor actor itself, which owns starting and restarting the given specs. */
@@ -580,6 +597,8 @@ function acr_supervisor__acrChildSpec(id, start) {
  */
 /** @template I, R @param {string} strategy @param {readonly AcrSupervisor__ChildSpec<I, R>[]} childSpecs @param {bigint} maxRestarts @param {bigint} maxSeconds @caps (!io !actors !e) @returns {Pid<AcrSupervisor__SupCtl>} */
 function acr_supervisor__startSupervisorTypedOpts(strategy, childSpecs, maxRestarts, maxSeconds) {
+  acr_supervisor__supCheckIntensity(maxRestarts, maxSeconds);
+  acr_supervisor__supCheckTypedIds(childSpecs, null);
   return acr_supervisor__supStart(self(), acr_supervisor__supCheckStrategy(strategy), childSpecs, maxRestarts, maxSeconds);
 }
 
@@ -621,11 +640,15 @@ function acr_supervisor__legacyChildSpecs(specs, acc) {
   }
 }
 
-/** Validate the complete legacy child list in the caller, then start the supervisor on typed specs. */
+/**
+ * Validate restart limits and the complete legacy child list in the caller, then start the supervisor on
+ * typed specs.
+ */
 // local
 /** @template E @param {Pid<AcrSupervisor__SupNotice>} parent @param {string} strategy @param {readonly E[]} childSpecs @param {bigint} maxRestarts @param {bigint} maxSeconds @caps (!io !actors !dyn) @returns {Pid<AcrSupervisor__SupCtl>} */
 function acr_supervisor__supStartLegacy(parent, strategy, childSpecs, maxRestarts, maxSeconds) {
-  acr_supervisor__supCheckChildSpecs(childSpecs);
+  acr_supervisor__supCheckIntensity(maxRestarts, maxSeconds);
+  acr_supervisor__supValidateSpecs(childSpecs, null);
   return acr_supervisor__supStart(parent, strategy, acr_supervisor__legacyChildSpecs(childSpecs, null), maxRestarts, maxSeconds);
 }
 

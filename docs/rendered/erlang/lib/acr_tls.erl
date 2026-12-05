@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 415 fns, 12 structs | 61 effectful]
+% [Alien pure view (erlang) | 428 fns, 12 structs | 61 effectful]
 % effects: spawn=3
 -module(acr_tls).
 -export([acr_tls_hostname_match/4, acr_tls_parse_pem/1, acr_tls_load_system_ca/0, x25519_scalarmult/2, x25519_base/1, chacha20_block/3, chacha20_encrypt/4, poly1305_mac/2, aead_encrypt/4, aead_decrypt/4, aes128_gcm_encrypt/4, aes128_gcm_decrypt/4, hkdf_extract/2, hkdf_expand/3, hkdf_expand_label/4, derive_secret/3, sha512/1, ed25519_sign/2, ed25519_verify/3, ecdsa_p256_verify/3, ecdsa_p256_public_key/1, ecdsa_p256_sign/2, acr_tls_parse_ec_key/1, rsa_pss_sha256_verify/4, rsa_pkcs1_sha256_verify/4, acr_tls_self_signed_cert/0, acr_tls_self_check/0, acr_tls_connect_pinned/4, acr_tls_connect/3, acr_tls_connect_ca/4, acr_tls_connect_opts/4, acr_tls_cert_pubkey/1, acr_tls_accept/4, acr_tls_accept_opts/4, acr_tls_accept_fd/4, acr_tls_write/2, acr_tls_key_update/2, acr_tls_read/2, acr_tls_close/1, acr_tls_cipher/1, acr_tls_alpn/1, acr_tls_update_owed/1, acr_tls_peer_cert/1, acr_https_start/4, acr_https_port/1, acr_https_stop/1, acr_https_get/3, acr_https_get_pinned/4, acr_https_get_ca/4, acr_https_request/6, acr_https_request_pinned/7, acr_https_request_ca/8]).
@@ -7,7 +7,8 @@
 %% Represent an unsigned 64-bit word as two independent fixnum lanes.
 -record(word64, {hi, lo}).
 
-%% Jacobian P-256 point. Decimal coordinates keep BigInts out of typed fields.
+%% Jacobian P-256 point. Decimal coordinates keep BigInts out of typed fields: each function parses the coordinates
+%% it needs into local exact integers and binds the field prime p (115792...) or the group order n locally.
 -record(p256point, {x, y, z}).
 
 %% Per-connection metadata: whether this side owes the peer a KeyUpdate, the negotiated suite (4865 or
@@ -306,15 +307,56 @@ encode_ipv6_groups(Gs, Acc) ->
         false -> encode_ipv6_groups(al_cdr(Gs), al_cons(bytes_u16_be(al_car(Gs)), Acc))
     end.
 
-%% Parse an RFC 4291 IPv6 literal (supporting :: compression and optional brackets) to 16 bytes, or nil.
+%% Format a 16-bit value as four lowercase hex digits (one IPv6 group).
+% local
+% -spec ipv6_hex16(integer()) -> string().
+ipv6_hex16(V) ->
+    (ipv6_nibble_char(((V bsr 12) band 15)) ++ ipv6_nibble_char(((V bsr 8) band 15)) ++ ipv6_nibble_char(((V bsr 4) band 15)) ++ ipv6_nibble_char((V band 15))).
+
+%% Index of the last ":" in s at or before byte i, or -1.
+% local
+% -spec ipv6_last_colon(string(), integer()) -> integer().
+ipv6_last_colon(S, I) ->
+    case (I < 0) of
+        true -> -1;
+        false -> case (al_at(S, I) =:= 58) of
+            true -> I;
+            false -> ipv6_last_colon(S, al_wrap((I - 1)))
+        end
+    end.
+
+%% Rewrite the RFC 4291 section 2.2 trailing dotted quad (x:x:x:x:x:x:d.d.d.d, e.g. ::ffff:127.0.0.1) as its two
+%% 16-bit groups. Returns s unchanged when it has no dot, and "" (never a valid literal) when the text after the
+%% last colon is not a canonical IPv4 literal.
+% local
+% -spec ipv6_expand_dotted_tail(string()) -> string().
+ipv6_expand_dotted_tail(S) ->
+    case (bytes_find_byte(S, 0, 46) < 0) of
+        true -> S;
+        false ->
+            C = ipv6_last_colon(S, al_wrap((al_len(S) - 1))),
+            V4 = case (C < 0) of
+                true -> nil;
+                false -> parse_ipv4_bytes(al_sub(S, al_wrap((C + 1)), al_len(S)))
+            end,
+            case (V4 =:= nil orelse V4 =:= []) of
+                true -> "";
+                false -> (al_sub(S, 0, al_wrap((C + 1))) ++ ipv6_hex16((al_wrap((al_at(V4, 0) bsl 8)) bor al_at(V4, 1))) ++ ":" ++ ipv6_hex16((al_wrap((al_at(V4, 2) bsl 8)) bor al_at(V4, 3))))
+            end
+    end.
+
+%% Parse an RFC 4291 IPv6 literal (supporting :: compression, a trailing dotted-quad IPv4 part and optional
+%% brackets) to 16 bytes, or nil.
 % local
 % -spec parse_ipv6_bytes(string()) -> string() | nil.
 parse_ipv6_bytes(S0) ->
     N0 = al_len(S0),
-    S = case ((N0 >= 2) andalso (al_at(S0, 0) =:= 91) andalso (al_at(S0, al_wrap((N0 - 1))) =:= 93)) of
-        true -> al_sub(S0, 1, al_wrap((N0 - 1)));
-        false -> S0
-    end,
+    S = ipv6_expand_dotted_tail(
+        case ((N0 >= 2) andalso (al_at(S0, 0) =:= 91) andalso (al_at(S0, al_wrap((N0 - 1))) =:= 93)) of
+            true -> al_sub(S0, 1, al_wrap((N0 - 1)));
+            false -> S0
+        end
+    ),
     N = al_len(S),
     Dpos = string_find(S, "::", 0),
     case (Dpos < 0) of
@@ -360,29 +402,56 @@ hostname_ip_literal(S) ->
         (not al_null(parse_ipv4_bytes(S))) orelse
         (not al_null(parse_ipv6_bytes(S)))).
 
-%% Match one RFC 6125 DNS identity (exact or single left-most wildcard), rejecting IP literals and NULs.
+%% Drop one trailing root dot from an absolute DNS name; RFC 6125 compares names without it.
+% local
+% -spec dns_strip_root_dot(string()) -> string().
+dns_strip_root_dot(S) ->
+    case ((al_len(S) > 0) andalso (al_at(S, al_wrap((al_len(S) - 1))) =:= 46)) of
+        true -> al_sub(S, 0, al_wrap((al_len(S) - 1)));
+        false -> S
+    end.
+
+%% Return t if DNS name s is empty or has an empty label (a leading or trailing dot, or two adjacent dots).
+% local
+% -spec dns_empty_label_p(string()) -> boolean().
+dns_empty_label_p(S) ->
+    ((al_len(S) =:= 0) orelse
+        (al_at(S, 0) =:= 46) orelse
+        (al_at(S, al_wrap((al_len(S) - 1))) =:= 46) orelse
+        (string_find(S, "..", 0) >= 0)).
+
+%% Match one RFC 6125 DNS identity after dropping one trailing root dot from each side: an exact name, or a
+%% single left-most "*" label standing for one non-empty host label over a suffix of at least two labels.
+%% Empty labels, NULs, IP literals (as host or pattern), a "*" in the host and any other "*" never match.
 % local
 % -spec hostname_dns_pattern_match(string(), string()) -> boolean().
-hostname_dns_pattern_match(Host, Pattern) ->
-    case ((al_len(Host) =:= 0) orelse
-        (al_len(Pattern) =:= 0) orelse
+hostname_dns_pattern_match(Host0, Pattern0) ->
+    Host = dns_strip_root_dot(Host0),
+    Pattern = dns_strip_root_dot(Pattern0),
+    case (al_truthy(dns_empty_label_p(Host)) orelse
+        al_truthy(dns_empty_label_p(Pattern)) orelse
         (bytes_find_byte(Host, 0, 0) >= 0) orelse
         (bytes_find_byte(Pattern, 0, 0) >= 0) orelse
+        (bytes_find_byte(Host, 0, 42) >= 0) orelse
         al_truthy(hostname_ip_literal(Host)) orelse
         al_truthy(hostname_ip_literal(Pattern))) of
         true -> nil;
         false -> case (not ((al_len(Pattern) > 2) andalso (al_at(Pattern, 0) =:= 42) andalso (al_at(Pattern, 1) =:= 46))) of
-            true -> dns_equal(Host, Pattern);
+            true -> case (bytes_find_byte(Pattern, 0, 42) < 0) of true -> dns_equal(Host, Pattern); false -> nil end;
             false -> Suffix = al_sub(Pattern, 1, al_len(Pattern)),
             Dot2 = bytes_find_byte(Suffix, 1, 46),
             Split = bytes_find_byte(Host, 0, 46),
-            case (Dot2 >= 0) of
+            case (bytes_find_byte(Suffix, 0, 42) < 0) of
                 true ->
-                    case (Split > 0) of
+                    case (Dot2 >= 0) of
                         true ->
-                            case (al_wrap((al_len(Host) - Split)) =:= al_len(Suffix)) of
+                            case (Split > 0) of
                                 true ->
-                                    dns_equal(al_sub(Host, Split, al_len(Host)), Suffix);
+                                    case (al_wrap((al_len(Host) - Split)) =:= al_len(Suffix)) of
+                                        true ->
+                                            dns_equal(al_sub(Host, Split, al_len(Host)), Suffix);
+                                        false -> nil
+                                    end;
                                 false -> nil
                             end;
                         false -> nil
@@ -685,16 +754,23 @@ u16_be_at(S, I) ->
 u24_be_at(S, I) ->
     (al_wrap((al_at(S, I) bsl 16)) bor (al_wrap((al_at(S, al_wrap((I + 1))) bsl 8)) bor al_at(S, al_wrap((I + 2))))).
 
-%% Ed25519 scalar reduction uses exact local arithmetic and crosses function boundaries as bytes.
-%% Each macro evaluates its input once; field arithmetic itself uses bounded fixnums.
-% @macro
-exact_to_bytes32(Value) ->
-    ['let*', [['number#', Value], ['radix#', 18446744073709551616], ['hi#', ['/', 'number#', 'radix#']], ['hi2#', ['/', 'hi#', 'radix#']]], [cat, ['bytes-u64', [mod, 'number#', 'radix#']], ['bytes-u64', [mod, 'hi#', 'radix#']], ['bytes-u64', [mod, 'hi2#', 'radix#']], ['bytes-u64', ['/', 'hi2#', 'radix#']]]].
+%% Encode the exact integer written in decimal text as 32 little-endian bytes. Ed25519 scalar reduction uses exact
+%% local arithmetic and crosses function boundaries as decimal text or bytes (strict typing has no BigInt type).
+% local
+% -spec decimal_to_le32(string()) -> string().
+decimal_to_le32(Dec) ->
+    Number = al_int(Dec),
+    Radix = 18446744073709551616,
+    Hi = al_div(Number, Radix),
+    Hi2 = al_div(Hi, Radix),
+    (bytes_u64(al_mod(Number, Radix)) ++ bytes_u64(al_mod(Hi, Radix)) ++ bytes_u64(al_mod(Hi2, Radix)) ++ bytes_u64(al_div(Hi2, Radix))).
 
-%% Load four exact little-endian words, without introducing a fixnum guard on the result.
-% @macro
-bytes32_to_exact(Value) ->
-    ['let', [['input#', Value], ['radix#', 18446744073709551616]], ['+', ['bytes-u64-at', 'input#', 0], ['*', 'radix#', ['+', ['bytes-u64-at', 'input#', 8], ['*', 'radix#', ['+', ['bytes-u64-at', 'input#', 16], ['*', 'radix#', ['bytes-u64-at', 'input#', 24]]]]]]]].
+%% Decode four exact little-endian words as decimal text, without introducing a fixnum guard on the value.
+% local
+% -spec le32_decimal(string()) -> string().
+le32_decimal(Input) ->
+    Radix = 18446744073709551616,
+    al_str((bytes_u64_at(Input, 0) + (Radix * (bytes_u64_at(Input, 8) + (Radix * (bytes_u64_at(Input, 16) + (Radix * bytes_u64_at(Input, 24)))))))).
 
 %% Mask a fixnum to the low 32 bits.
 % local
@@ -1058,90 +1134,228 @@ x25519_base(K) ->
     Base9 = (bytes_byte(9) ++ zero_bytes(31)),
     x25519_scalarmult(K, Base9).
 
-%% Update one ChaCha20 quarter-round in a uniquely owned, packed state.
+%% Run the remaining ChaCha20 double rounds (r of 10 done) on the sixteen state words held in locals, then return
+%% the mixed words as one vector. Every quarter-round step is inline word arithmetic (a + b mod 2^32, then the
+%% xor and the 32-bit rotation of u32-rotl), with no calls or state-vector updates.
 % local
-% -spec qr_state(list(integer()), integer(), integer(), integer(), integer()) -> list(integer()).
-qr_state(S, A, B, C, D) ->
-    X = al_at(S, A),
-    Y = al_at(S, B),
-    Z = al_at(S, C),
-    W = al_at(S, D),
-    X_1 = u32_plus_(X, Y),
-    W_1 = u32_rotl((W bxor X_1), 16),
-    Z_1 = u32_plus_(Z, W_1),
-    Y_1 = u32_rotl((Y bxor Z_1), 12),
-    X_2 = u32_plus_(X_1, Y_1),
-    W_2 = u32_rotl((W_1 bxor X_2), 8),
-    Z_2 = u32_plus_(Z_1, W_2),
-    Y_2 = u32_rotl((Y_1 bxor Z_2), 7),
-    i64_vec_set(i64_vec_set(i64_vec_set(i64_vec_set(S, A, X_2), B, Y_2), C, Z_2), D, W_2).
-
-%% Pack constants, key, counter and nonce into the RFC 8439 layout.
-% local
-% -spec chacha20_init_state(string(), integer(), string()) -> list(integer()).
-chacha20_init_state(Key, Counter, Nonce) ->
-    al_vec([
-    1634760805,
-    857760878,
-    2036477234,
-    1797285236,
-    bytes_u32_at(Key, 0),
-    bytes_u32_at(Key, 4),
-    bytes_u32_at(Key, 8),
-    bytes_u32_at(Key, 12),
-    bytes_u32_at(Key, 16),
-    bytes_u32_at(Key, 20),
-    bytes_u32_at(Key, 24),
-    bytes_u32_at(Key, 28),
-    Counter,
-    bytes_u32_at(Nonce, 0),
-    bytes_u32_at(Nonce, 4),
-    bytes_u32_at(Nonce, 8)
-]).
-
-%% Apply ten column/diagonal double rounds without allocating intermediate states.
-% local
-% -spec chacha20_rounds(integer(), list(integer())) -> list(integer()).
-chacha20_rounds(R, S) ->
+% -spec cc20_rounds(integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer()) -> list(integer()).
+cc20_rounds(R, X0, X1, X2, X3, X4, X5, X6, X7, X8, X9, X10, X11, X12, X13, X14, X15) ->
     case (R =:= 10) of
-        true -> S;
+        true -> al_vec([X0, X1, X2, X3, X4, X5, X6, X7, X8, X9, X10, X11, X12, X13, X14, X15]);
         false ->
-            S_1 = qr_state(S, 0, 4, 8, 12),
-            S_2 = qr_state(S_1, 1, 5, 9, 13),
-            S_3 = qr_state(S_2, 2, 6, 10, 14),
-            S_4 = qr_state(S_3, 3, 7, 11, 15),
-            S_5 = qr_state(S_4, 0, 5, 10, 15),
-            S_6 = qr_state(S_5, 1, 6, 11, 12),
-            S_7 = qr_state(S_6, 2, 7, 8, 13),
-            S_8 = qr_state(S_7, 3, 4, 9, 14),
-            chacha20_rounds(al_wrap((R + 1)), S_8)
-    end.
-
-%% Add the initial state back into the mixed state and serialize little-endian.
-% local
-% -spec chacha20_serialize(list(integer()), list(integer()), integer(), list(string())) -> string().
-chacha20_serialize(Init, Mixed, I, Acc) ->
-    case (I =:= 16) of
-        true -> bytes_concat(lists:reverse(Acc));
-        false ->
-            chacha20_serialize(
-                Init,
-                Mixed,
-                al_wrap((I + 1)),
-                al_cons(bytes_u32(u32_plus_(al_at(Init, I), al_at(Mixed, I))), Acc)
+            X0_1 = (al_wrap((X0 + X4)) band 4294967295),
+            X12_1 = (X12 bxor X0_1),
+            X12_2 = ((al_wrap((X12_1 bsl 16)) bor (X12_1 bsr 16)) band 4294967295),
+            X8_1 = (al_wrap((X8 + X12_2)) band 4294967295),
+            X4_1 = (X4 bxor X8_1),
+            X4_2 = ((al_wrap((X4_1 bsl 12)) bor (X4_1 bsr 20)) band 4294967295),
+            X0_2 = (al_wrap((X0_1 + X4_2)) band 4294967295),
+            X12_3 = (X12_2 bxor X0_2),
+            X12_4 = ((al_wrap((X12_3 bsl 8)) bor (X12_3 bsr 24)) band 4294967295),
+            X8_2 = (al_wrap((X8_1 + X12_4)) band 4294967295),
+            X4_3 = (X4_2 bxor X8_2),
+            X4_4 = ((al_wrap((X4_3 bsl 7)) bor (X4_3 bsr 25)) band 4294967295),
+            X1_1 = (al_wrap((X1 + X5)) band 4294967295),
+            X13_1 = (X13 bxor X1_1),
+            X13_2 = ((al_wrap((X13_1 bsl 16)) bor (X13_1 bsr 16)) band 4294967295),
+            X9_1 = (al_wrap((X9 + X13_2)) band 4294967295),
+            X5_1 = (X5 bxor X9_1),
+            X5_2 = ((al_wrap((X5_1 bsl 12)) bor (X5_1 bsr 20)) band 4294967295),
+            X1_2 = (al_wrap((X1_1 + X5_2)) band 4294967295),
+            X13_3 = (X13_2 bxor X1_2),
+            X13_4 = ((al_wrap((X13_3 bsl 8)) bor (X13_3 bsr 24)) band 4294967295),
+            X9_2 = (al_wrap((X9_1 + X13_4)) band 4294967295),
+            X5_3 = (X5_2 bxor X9_2),
+            X5_4 = ((al_wrap((X5_3 bsl 7)) bor (X5_3 bsr 25)) band 4294967295),
+            X2_1 = (al_wrap((X2 + X6)) band 4294967295),
+            X14_1 = (X14 bxor X2_1),
+            X14_2 = ((al_wrap((X14_1 bsl 16)) bor (X14_1 bsr 16)) band 4294967295),
+            X10_1 = (al_wrap((X10 + X14_2)) band 4294967295),
+            X6_1 = (X6 bxor X10_1),
+            X6_2 = ((al_wrap((X6_1 bsl 12)) bor (X6_1 bsr 20)) band 4294967295),
+            X2_2 = (al_wrap((X2_1 + X6_2)) band 4294967295),
+            X14_3 = (X14_2 bxor X2_2),
+            X14_4 = ((al_wrap((X14_3 bsl 8)) bor (X14_3 bsr 24)) band 4294967295),
+            X10_2 = (al_wrap((X10_1 + X14_4)) band 4294967295),
+            X6_3 = (X6_2 bxor X10_2),
+            X6_4 = ((al_wrap((X6_3 bsl 7)) bor (X6_3 bsr 25)) band 4294967295),
+            X3_1 = (al_wrap((X3 + X7)) band 4294967295),
+            X15_1 = (X15 bxor X3_1),
+            X15_2 = ((al_wrap((X15_1 bsl 16)) bor (X15_1 bsr 16)) band 4294967295),
+            X11_1 = (al_wrap((X11 + X15_2)) band 4294967295),
+            X7_1 = (X7 bxor X11_1),
+            X7_2 = ((al_wrap((X7_1 bsl 12)) bor (X7_1 bsr 20)) band 4294967295),
+            X3_2 = (al_wrap((X3_1 + X7_2)) band 4294967295),
+            X15_3 = (X15_2 bxor X3_2),
+            X15_4 = ((al_wrap((X15_3 bsl 8)) bor (X15_3 bsr 24)) band 4294967295),
+            X11_2 = (al_wrap((X11_1 + X15_4)) band 4294967295),
+            X7_3 = (X7_2 bxor X11_2),
+            X7_4 = ((al_wrap((X7_3 bsl 7)) bor (X7_3 bsr 25)) band 4294967295),
+            X0_3 = (al_wrap((X0_2 + X5_4)) band 4294967295),
+            X15_5 = (X15_4 bxor X0_3),
+            X15_6 = ((al_wrap((X15_5 bsl 16)) bor (X15_5 bsr 16)) band 4294967295),
+            X10_3 = (al_wrap((X10_2 + X15_6)) band 4294967295),
+            X5_5 = (X5_4 bxor X10_3),
+            X5_6 = ((al_wrap((X5_5 bsl 12)) bor (X5_5 bsr 20)) band 4294967295),
+            X0_4 = (al_wrap((X0_3 + X5_6)) band 4294967295),
+            X15_7 = (X15_6 bxor X0_4),
+            X15_8 = ((al_wrap((X15_7 bsl 8)) bor (X15_7 bsr 24)) band 4294967295),
+            X10_4 = (al_wrap((X10_3 + X15_8)) band 4294967295),
+            X5_7 = (X5_6 bxor X10_4),
+            X5_8 = ((al_wrap((X5_7 bsl 7)) bor (X5_7 bsr 25)) band 4294967295),
+            X1_3 = (al_wrap((X1_2 + X6_4)) band 4294967295),
+            X12_5 = (X12_4 bxor X1_3),
+            X12_6 = ((al_wrap((X12_5 bsl 16)) bor (X12_5 bsr 16)) band 4294967295),
+            X11_3 = (al_wrap((X11_2 + X12_6)) band 4294967295),
+            X6_5 = (X6_4 bxor X11_3),
+            X6_6 = ((al_wrap((X6_5 bsl 12)) bor (X6_5 bsr 20)) band 4294967295),
+            X1_4 = (al_wrap((X1_3 + X6_6)) band 4294967295),
+            X12_7 = (X12_6 bxor X1_4),
+            X12_8 = ((al_wrap((X12_7 bsl 8)) bor (X12_7 bsr 24)) band 4294967295),
+            X11_4 = (al_wrap((X11_3 + X12_8)) band 4294967295),
+            X6_7 = (X6_6 bxor X11_4),
+            X6_8 = ((al_wrap((X6_7 bsl 7)) bor (X6_7 bsr 25)) band 4294967295),
+            X2_3 = (al_wrap((X2_2 + X7_4)) band 4294967295),
+            X13_5 = (X13_4 bxor X2_3),
+            X13_6 = ((al_wrap((X13_5 bsl 16)) bor (X13_5 bsr 16)) band 4294967295),
+            X8_3 = (al_wrap((X8_2 + X13_6)) band 4294967295),
+            X7_5 = (X7_4 bxor X8_3),
+            X7_6 = ((al_wrap((X7_5 bsl 12)) bor (X7_5 bsr 20)) band 4294967295),
+            X2_4 = (al_wrap((X2_3 + X7_6)) band 4294967295),
+            X13_7 = (X13_6 bxor X2_4),
+            X13_8 = ((al_wrap((X13_7 bsl 8)) bor (X13_7 bsr 24)) band 4294967295),
+            X8_4 = (al_wrap((X8_3 + X13_8)) band 4294967295),
+            X7_7 = (X7_6 bxor X8_4),
+            X7_8 = ((al_wrap((X7_7 bsl 7)) bor (X7_7 bsr 25)) band 4294967295),
+            X3_3 = (al_wrap((X3_2 + X4_4)) band 4294967295),
+            X14_5 = (X14_4 bxor X3_3),
+            X14_6 = ((al_wrap((X14_5 bsl 16)) bor (X14_5 bsr 16)) band 4294967295),
+            X9_3 = (al_wrap((X9_2 + X14_6)) band 4294967295),
+            X4_5 = (X4_4 bxor X9_3),
+            X4_6 = ((al_wrap((X4_5 bsl 12)) bor (X4_5 bsr 20)) band 4294967295),
+            X3_4 = (al_wrap((X3_3 + X4_6)) band 4294967295),
+            X14_7 = (X14_6 bxor X3_4),
+            X14_8 = ((al_wrap((X14_7 bsl 8)) bor (X14_7 bsr 24)) band 4294967295),
+            X9_4 = (al_wrap((X9_3 + X14_8)) band 4294967295),
+            X4_7 = (X4_6 bxor X9_4),
+            X4_8 = ((al_wrap((X4_7 bsl 7)) bor (X4_7 bsr 25)) band 4294967295),
+            cc20_rounds(
+                al_wrap((R + 1)),
+                X0_4,
+                X1_4,
+                X2_4,
+                X3_4,
+                X4_8,
+                X5_8,
+                X6_8,
+                X7_8,
+                X8_4,
+                X9_4,
+                X10_4,
+                X11_4,
+                X12_8,
+                X13_8,
+                X14_8,
+                X15_8
             )
     end.
+
+%% Pack the eight key words and three nonce words of an RFC 8439 block input once per message.
+% local
+% -spec cc20_key_words(string(), string()) -> list(integer()).
+cc20_key_words(Key, Nonce) ->
+    al_vec([
+        bytes_u32_at(Key, 0),
+        bytes_u32_at(Key, 4),
+        bytes_u32_at(Key, 8),
+        bytes_u32_at(Key, 12),
+        bytes_u32_at(Key, 16),
+        bytes_u32_at(Key, 20),
+        bytes_u32_at(Key, 24),
+        bytes_u32_at(Key, 28),
+        bytes_u32_at(Nonce, 0),
+        bytes_u32_at(Nonce, 4),
+        bytes_u32_at(Nonce, 8)
+    ]).
+
+%% Mix block ctr of the packed key/nonce words kn through the 20 rounds (constants, key, counter, nonce layout).
+% local
+% -spec cc20_mix(list(integer()), integer()) -> list(integer()).
+cc20_mix(Kn, Ctr) ->
+    cc20_rounds(
+        0,
+        1634760805,
+        857760878,
+        2036477234,
+        1797285236,
+        al_at(Kn, 0),
+        al_at(Kn, 1),
+        al_at(Kn, 2),
+        al_at(Kn, 3),
+        al_at(Kn, 4),
+        al_at(Kn, 5),
+        al_at(Kn, 6),
+        al_at(Kn, 7),
+        Ctr,
+        al_at(Kn, 8),
+        al_at(Kn, 9),
+        al_at(Kn, 10)
+    ).
+
+%% Serialize one keystream block little-endian: every mixed word m[i] plus its input word (the feed-forward).
+% local
+% -spec cc20_block_bytes(list(integer()), list(integer()), integer()) -> string().
+cc20_block_bytes(M, Kn, Ctr) ->
+    bytes_concat(
+        [
+            bytes_u32((al_wrap((al_at(M, 0) + 1634760805)) band 4294967295)),
+            bytes_u32((al_wrap((al_at(M, 1) + 857760878)) band 4294967295)),
+            bytes_u32((al_wrap((al_at(M, 2) + 2036477234)) band 4294967295)),
+            bytes_u32((al_wrap((al_at(M, 3) + 1797285236)) band 4294967295)),
+            bytes_u32((al_wrap((al_at(M, 4) + al_at(Kn, 0))) band 4294967295)),
+            bytes_u32((al_wrap((al_at(M, 5) + al_at(Kn, 1))) band 4294967295)),
+            bytes_u32((al_wrap((al_at(M, 6) + al_at(Kn, 2))) band 4294967295)),
+            bytes_u32((al_wrap((al_at(M, 7) + al_at(Kn, 3))) band 4294967295)),
+            bytes_u32((al_wrap((al_at(M, 8) + al_at(Kn, 4))) band 4294967295)),
+            bytes_u32((al_wrap((al_at(M, 9) + al_at(Kn, 5))) band 4294967295)),
+            bytes_u32((al_wrap((al_at(M, 10) + al_at(Kn, 6))) band 4294967295)),
+            bytes_u32((al_wrap((al_at(M, 11) + al_at(Kn, 7))) band 4294967295)),
+            bytes_u32((al_wrap((al_at(M, 12) + Ctr)) band 4294967295)),
+            bytes_u32((al_wrap((al_at(M, 13) + al_at(Kn, 8))) band 4294967295)),
+            bytes_u32((al_wrap((al_at(M, 14) + al_at(Kn, 9))) band 4294967295)),
+            bytes_u32((al_wrap((al_at(M, 15) + al_at(Kn, 10))) band 4294967295))
+        ]
+    ).
+
+%% XOR the full 64-byte block of data at off with the keystream of mixed words m, pushing the 16 output words onto
+%% the reversed chunk list acc in wire order (the same words chacha20-xor-block emits for a full block).
+% local
+% -spec cc20_xor_full(string(), integer(), list(integer()), list(integer()), integer(), list(string())) -> list(string()).
+cc20_xor_full(Data, Off, M, Kn, Ctr, Acc) ->
+    _Th1 = Acc,
+    _Th2 = al_cons(bytes_u32((bytes_u32_at(Data, Off) bxor (al_wrap((al_at(M, 0) + 1634760805)) band 4294967295))), _Th1),
+    _Th3 = al_cons(bytes_u32((bytes_u32_at(Data, al_wrap((Off + 4))) bxor (al_wrap((al_at(M, 1) + 857760878)) band 4294967295))), _Th2),
+    _Th4 = al_cons(bytes_u32((bytes_u32_at(Data, al_wrap((Off + 8))) bxor (al_wrap((al_at(M, 2) + 2036477234)) band 4294967295))), _Th3),
+    _Th5 = al_cons(bytes_u32((bytes_u32_at(Data, al_wrap((Off + 12))) bxor (al_wrap((al_at(M, 3) + 1797285236)) band 4294967295))), _Th4),
+    _Th6 = al_cons(bytes_u32((bytes_u32_at(Data, al_wrap((Off + 16))) bxor (al_wrap((al_at(M, 4) + al_at(Kn, 0))) band 4294967295))), _Th5),
+    _Th7 = al_cons(bytes_u32((bytes_u32_at(Data, al_wrap((Off + 20))) bxor (al_wrap((al_at(M, 5) + al_at(Kn, 1))) band 4294967295))), _Th6),
+    _Th8 = al_cons(bytes_u32((bytes_u32_at(Data, al_wrap((Off + 24))) bxor (al_wrap((al_at(M, 6) + al_at(Kn, 2))) band 4294967295))), _Th7),
+    _Th9 = al_cons(bytes_u32((bytes_u32_at(Data, al_wrap((Off + 28))) bxor (al_wrap((al_at(M, 7) + al_at(Kn, 3))) band 4294967295))), _Th8),
+    _Th10 = al_cons(bytes_u32((bytes_u32_at(Data, al_wrap((Off + 32))) bxor (al_wrap((al_at(M, 8) + al_at(Kn, 4))) band 4294967295))), _Th9),
+    _Th11 = al_cons(bytes_u32((bytes_u32_at(Data, al_wrap((Off + 36))) bxor (al_wrap((al_at(M, 9) + al_at(Kn, 5))) band 4294967295))), _Th10),
+    _Th12 = al_cons(bytes_u32((bytes_u32_at(Data, al_wrap((Off + 40))) bxor (al_wrap((al_at(M, 10) + al_at(Kn, 6))) band 4294967295))), _Th11),
+    _Th13 = al_cons(bytes_u32((bytes_u32_at(Data, al_wrap((Off + 44))) bxor (al_wrap((al_at(M, 11) + al_at(Kn, 7))) band 4294967295))), _Th12),
+    _Th14 = al_cons(bytes_u32((bytes_u32_at(Data, al_wrap((Off + 48))) bxor (al_wrap((al_at(M, 12) + Ctr)) band 4294967295))), _Th13),
+    _Th15 = al_cons(bytes_u32((bytes_u32_at(Data, al_wrap((Off + 52))) bxor (al_wrap((al_at(M, 13) + al_at(Kn, 8))) band 4294967295))), _Th14),
+    _Th16 = al_cons(bytes_u32((bytes_u32_at(Data, al_wrap((Off + 56))) bxor (al_wrap((al_at(M, 14) + al_at(Kn, 9))) band 4294967295))), _Th15),
+    al_cons(bytes_u32((bytes_u32_at(Data, al_wrap((Off + 60))) bxor (al_wrap((al_at(M, 15) + al_at(Kn, 10))) band 4294967295))), _Th16).
 
 %% Produce a block after the caller has checked key, nonce and counter bounds.
 % local
 % -spec chacha20_block_core(string(), integer(), string()) -> string().
 chacha20_block_core(Key, Counter, Nonce) ->
-    chacha20_serialize(
-        chacha20_init_state(Key, Counter, Nonce),
-        chacha20_rounds(0, chacha20_init_state(Key, Counter, Nonce)),
-        0,
-        nil
-    ).
+    Kn = cc20_key_words(Key, Nonce),
+    cc20_block_bytes(cc20_mix(Kn, Counter), Kn, Counter).
 
 %% Check the IETF key and nonce sizes and that the last block cannot wrap the 32-bit counter.
 % local
@@ -1187,39 +1401,31 @@ chacha20_xor_block(Data, Block, Off, I, N, Acc) ->
         end
     end.
 
-%% Encrypt/decrypt without slicing or copying each input block.
+%% Encrypt/decrypt without slicing or copying each input block: full blocks XOR straight from the mixed words,
+%% and only a short final block is serialized first.
 % local
-% -spec chacha20_stream(string(), integer(), string(), string(), integer(), list(string())) -> string().
-chacha20_stream(Key, Ctr, Nonce, Data, Off, Acc) ->
+% -spec chacha20_stream(list(integer()), integer(), string(), integer(), list(string())) -> string().
+chacha20_stream(Kn, Ctr, Data, Off, Acc) ->
     Rem = al_wrap((al_len(Data) - Off)),
     case (Rem =< 0) of
         true -> bytes_concat(lists:reverse(Acc));
-        false ->
-            chacha20_stream(
-                Key,
+        false -> case (Rem >= 64) of
+            true -> chacha20_stream(
+                Kn,
                 al_wrap((Ctr + 1)),
-                Nonce,
                 Data,
                 al_wrap((Off + 64)),
-                chacha20_xor_block(
-                    Data,
-                    chacha20_block_core(Key, Ctr, Nonce),
-                    Off,
-                    0,
-                    case (Rem < 64) of
-                        true -> Rem;
-                        false -> 64
-                    end,
-                    Acc
-                )
-            )
+                cc20_xor_full(Data, Off, cc20_mix(Kn, Ctr), Kn, Ctr, Acc)
+            );
+            false -> bytes_concat(lists:reverse(chacha20_xor_block(Data, cc20_block_bytes(cc20_mix(Kn, Ctr), Kn, Ctr), Off, 0, Rem, Acc)))
+        end
     end.
 
 %% Encrypt/decrypt a stream without ever reusing block counter zero on overflow.
 % -spec chacha20_encrypt(string(), integer(), string(), string()) -> string().
 chacha20_encrypt(Key, Counter, Nonce, Plaintext) ->
     case al_truthy(chacha20_inputs_ok(Key, Counter, Nonce, al_len(Plaintext))) of
-        true -> chacha20_stream(Key, Counter, Nonce, Plaintext, 0, nil);
+        true -> chacha20_stream(cc20_key_words(Key, Nonce), Counter, Plaintext, 0, nil);
         false -> error("Invalid ChaCha20 key, nonce or counter range")
     end.
 
@@ -2246,11 +2452,6 @@ ed_d() ->
     83981
 ]).
 
-%% Ed25519 group order L.
-% @macro
-ed_l() ->
-    7237005577332262213973186563042994240857116359379907606001950938285454250989.
-
 %% Ed25519 base point y coordinate (4/5 mod p).
 % local
 % -spec ed_by() -> field().
@@ -2502,7 +2703,7 @@ ed_scalarmult(Scalar, Tbl, Secret) ->
 ed_window_self_check() ->
     Tbl = ed_table(ed_b()),
     K = (bytes_u64(-1) ++ bytes_u64(81985529216486895) ++ zero_bytes(15) ++ bytes_byte(15)),
-    Lb = exact_to_bytes32(ed_l()),
+    Lb = decimal_to_le32("7237005577332262213973186563042994240857116359379907606001950938285454250989"),
     ((ed_encode_point(ed_scalarmult(K, Tbl, true)) =:= ed_encode_point(ed_scalarmult(K, Tbl, nil))) andalso
         (ed_encode_point(ed_scalarmult(Lb, Tbl, true)) =:= ed_encode_point(ed_identity()))).
 
@@ -2586,7 +2787,7 @@ ed25519_pubkey(Seed) ->
 % local
 % -spec ed_hash_to_scalar(string()) -> string().
 ed_hash_to_scalar(H) ->
-    exact_to_bytes32(al_mod((bytes32_to_exact(al_sub(H, 0, 32)) + (115792089237316195423570985008687907853269984665640564039457584007913129639936 * bytes32_to_exact(al_sub(H, 32, 64)))), ed_l())).
+    decimal_to_le32(al_str(al_mod((al_int(le32_decimal(al_sub(H, 0, 32))) + (115792089237316195423570985008687907853269984665640564039457584007913129639936 * al_int(le32_decimal(al_sub(H, 32, 64))))), 7237005577332262213973186563042994240857116359379907606001950938285454250989))).
 
 %% Sign a message with Ed25519 (returns 64-byte signature). Both secret scalar multiplications
 %% share one base-point table and use the masked fixed-window lookup, so no table read depends on a key bit.
@@ -2605,7 +2806,7 @@ ed25519_sign(Seed, Msg) ->
             REnc = ed_encode_point(ed_scalarmult(RSc, Btbl, true)),
             KHash = sha512((REnc ++ Pub ++ Msg)),
             K = ed_hash_to_scalar(KHash),
-            Sv = exact_to_bytes32(al_mod((bytes32_to_exact(RSc) + (bytes32_to_exact(K) * bytes32_to_exact(A))), ed_l())),
+            Sv = decimal_to_le32(al_str(al_mod((al_int(le32_decimal(RSc)) + (al_int(le32_decimal(K)) * al_int(le32_decimal(A)))), 7237005577332262213973186563042994240857116359379907606001950938285454250989))),
             (REnc ++ Sv)
     end.
 
@@ -2641,7 +2842,7 @@ ed25519_verify(Pub, Msg, Sig) ->
         true -> nil;
         false ->
             Sv = al_sub(Sig, 32, 64),
-            case (bytes32_to_exact(Sv) >= ed_l()) of
+            case (al_int(le32_decimal(Sv)) >= 7237005577332262213973186563042994240857116359379907606001950938285454250989) of
                 true -> nil;
                 false ->
                     RBytes = al_sub(Sig, 0, 32),
@@ -2696,11 +2897,6 @@ be_to_decimal_loop(S, I, V) ->
             )
     end.
 
-%% Decode an unsigned big-endian value inside its caller, preserving BigInt promotion.
-% @macro
-be_to_int(Value) ->
-    [int, ['be-to-decimal-loop', Value, 0, "0"]].
-
 %% Emit fixed-width bytes while carrying the exact value as a decimal string.
 % local
 % -spec int_string_to_be_loop(string(), integer(), list(string())) -> string().
@@ -2716,11 +2912,6 @@ int_string_to_be_loop(V, N, Acc) ->
             )
     end.
 
-%% Encode an unsigned local exact integer without imposing an i64 function guard.
-% @macro
-int_to_be(Value, Count) ->
-    ['int-string-to-be-loop', [str, Value], Count, nil].
-
 %% Count significant bits while carrying the exact value as decimal text.
 % local
 % -spec int_bit_length(string(), integer()) -> integer().
@@ -2730,21 +2921,6 @@ int_bit_length(V, N) ->
         true -> N;
         false -> int_bit_length(al_str(al_div(Number, 2)), al_wrap((N + 1)))
     end.
-
-%% NIST P-256 field prime.
-% @macro
-p256_p() ->
-    115792089210356248762697446949407573530086143415290314195533631308867097853951.
-
-%% NIST P-256 subgroup order.
-% @macro
-p256_n() ->
-    115792089210356248762697446949407573529996955224135760342422259061068512044369.
-
-%% Reduce a local exact integer to its canonical P-256 field representative.
-% @macro
-p256_mod(Value) ->
-    [mod, Value, ['p256-p']].
 
 %% Binary modular exponentiation with exact state serialized across recursive calls.
 % local
@@ -2768,11 +2944,6 @@ mod_pow_loop(BaseStr, ExpStr, MStr, AccStr) ->
             )
     end.
 
-%% Raise a value modulo m without applying an i64 guard to exact operands.
-% @macro
-mod_pow(Base, Exp, Modulus) ->
-    [int, ['mod-pow-loop', [str, [mod, Base, Modulus]], [str, Exp], [str, Modulus], "1"]].
-
 make_p256point(X, Y, Z) -> #p256point{x = X, y = Y, z = Z}.
 p256point_p(X) -> is_record(X, p256point).
 p256point_x(#p256point{x = Val}) -> Val.
@@ -2781,21 +2952,6 @@ p256point_y(#p256point{y = Val}) -> Val.
 p256point_with_y(Rec, Val) -> Rec#p256point{y = Val}.
 p256point_z(#p256point{z = Val}) -> Val.
 p256point_with_z(Rec, Val) -> Rec#p256point{z = Val}.
-
-%% Read a serialized Jacobian x coordinate as a local exact integer.
-% @macro
-p256_x(Point) ->
-    [int, ['p256point-x', Point]].
-
-%% Read a serialized Jacobian y coordinate as a local exact integer.
-% @macro
-p256_y(Point) ->
-    [int, ['p256point-y', Point]].
-
-%% Read a serialized Jacobian z coordinate as a local exact integer.
-% @macro
-p256_z(Point) ->
-    [int, ['p256point-z', Point]].
 
 %% Return the P-256 identity point.
 % local
@@ -2807,20 +2963,21 @@ p256_infinity() ->
 % local
 % -spec p256_double(p256point()) -> p256point().
 p256_double(P) ->
-    case ((p256_z(P) == 0) orelse (p256_y(P) == 0)) of
+    Y = al_int(p256point_y(P)),
+    Z = al_int(p256point_z(P)),
+    case ((Z == 0) orelse (Y == 0)) of
         true -> p256_infinity();
         false ->
-            X = p256_x(P),
-            Y = p256_y(P),
-            Z = p256_z(P),
-            Yy = p256_mod((Y * Y)),
-            Yyyy = p256_mod((Yy * Yy)),
-            Zz = p256_mod((Z * Z)),
-            S = p256_mod((4 * (X * Yy))),
-            M = p256_mod((3 * (p256_mod((X - Zz)) * p256_mod((X + Zz))))),
-            Nx = p256_mod(((M * M) - (2 * S))),
-            Ny = p256_mod(((M * p256_mod((S - Nx))) - (8 * Yyyy))),
-            Nz = p256_mod((2 * (Y * Z))),
+            Pp = 115792089210356248762697446949407573530086143415290314195533631308867097853951,
+            X = al_int(p256point_x(P)),
+            Yy = al_mod((Y * Y), Pp),
+            Yyyy = al_mod((Yy * Yy), Pp),
+            Zz = al_mod((Z * Z), Pp),
+            S = al_mod((4 * (X * Yy)), Pp),
+            M = al_mod((3 * (al_mod((X - Zz), Pp) * al_mod((X + Zz), Pp))), Pp),
+            Nx = al_mod(((M * M) - (2 * S)), Pp),
+            Ny = al_mod(((M * al_mod((S - Nx), Pp)) - (8 * Yyyy)), Pp),
+            Nz = al_mod((2 * (Y * Z)), Pp),
             make_p256point(al_str(Nx), al_str(Ny), al_str(Nz))
     end.
 
@@ -2828,16 +2985,19 @@ p256_double(P) ->
 % local
 % -spec p256_add(p256point(), p256point()) -> p256point().
 p256_add(P, Q) ->
-    case (p256_z(P) == 0) of
+    Pz = al_int(p256point_z(P)),
+    Qz = al_int(p256point_z(Q)),
+    case (Pz == 0) of
         true -> Q;
-        false -> case (p256_z(Q) == 0) of
+        false -> case (Qz == 0) of
             true -> P;
-            false -> Z1z1 = p256_mod((p256_z(P) * p256_z(P))),
-            Z2z2 = p256_mod((p256_z(Q) * p256_z(Q))),
-            U1 = p256_mod((p256_x(P) * Z2z2)),
-            U2 = p256_mod((p256_x(Q) * Z1z1)),
-            S1 = p256_mod((p256_y(P) * (p256_z(Q) * Z2z2))),
-            S2 = p256_mod((p256_y(Q) * (p256_z(P) * Z1z1))),
+            false -> Pp = 115792089210356248762697446949407573530086143415290314195533631308867097853951,
+            Z1z1 = al_mod((Pz * Pz), Pp),
+            Z2z2 = al_mod((Qz * Qz), Pp),
+            U1 = al_mod((al_int(p256point_x(P)) * Z2z2), Pp),
+            U2 = al_mod((al_int(p256point_x(Q)) * Z1z1), Pp),
+            S1 = al_mod((al_int(p256point_y(P)) * (Qz * Z2z2)), Pp),
+            S2 = al_mod((al_int(p256point_y(Q)) * (Pz * Z1z1)), Pp),
             case (U1 == U2) of
                 true ->
                     case (S1 == S2) of
@@ -2845,14 +3005,14 @@ p256_add(P, Q) ->
                         false -> p256_infinity()
                     end;
                 false ->
-                    H = p256_mod((U2 - U1)),
-                    R = p256_mod((S2 - S1)),
-                    Hh = p256_mod((H * H)),
-                    Hhh = p256_mod((H * Hh)),
-                    V = p256_mod((U1 * Hh)),
-                    Nx = p256_mod((((R * R) - Hhh) - (2 * V))),
-                    Ny = p256_mod(((R * p256_mod((V - Nx))) - (S1 * Hhh))),
-                    Nz = p256_mod((H * (p256_z(P) * p256_z(Q)))),
+                    H = al_mod((U2 - U1), Pp),
+                    R = al_mod((S2 - S1), Pp),
+                    Hh = al_mod((H * H), Pp),
+                    Hhh = al_mod((H * Hh), Pp),
+                    V = al_mod((U1 * Hh), Pp),
+                    Nx = al_mod((((R * R) - Hhh) - (2 * V)), Pp),
+                    Ny = al_mod(((R * al_mod((V - Nx), Pp)) - (S1 * Hhh)), Pp),
+                    Nz = al_mod((H * (Pz * Qz)), Pp),
                     make_p256point(al_str(Nx), al_str(Ny), al_str(Nz))
             end
         end
@@ -2876,18 +3036,14 @@ p256_mul_loop(KStr, P, Acc) ->
             )
     end.
 
-%% Multiply a P-256 point by a local exact scalar.
-% @macro
-p256_mul(Scalar, Point) ->
-    ['p256-mul-loop', [str, Scalar], Point, ['p256-infinity']].
-
 %% Convert a non-infinity Jacobian x coordinate to serialized affine form.
 % local
 % -spec p256_affine_x(p256point()) -> string().
 p256_affine_x(P) ->
-    Zi = mod_pow(p256_z(P), (p256_p() - 2), p256_p()),
-    Zi2 = p256_mod((Zi * Zi)),
-    al_str(p256_mod((p256_x(P) * Zi2))).
+    Pp = 115792089210356248762697446949407573530086143415290314195533631308867097853951,
+    Zi = al_int(mod_pow_loop(al_str(al_mod(al_int(p256point_z(P)), Pp)), al_str((Pp - 2)), al_str(Pp), "1")),
+    Zi2 = al_mod((Zi * Zi), Pp),
+    al_str(al_mod((al_int(p256point_x(P)) * Zi2), Pp)).
 
 %% Validate and decode an uncompressed SEC1 P-256 public point.
 % local
@@ -2896,11 +3052,12 @@ p256_decode_public(Wire) ->
     case ((not (al_len(Wire) =:= 65)) orelse (not (al_at(Wire, 0) =:= 4))) of
         true -> nil;
         false ->
-            X = be_to_int(al_sub(Wire, 1, 33)),
-            Y = be_to_int(al_sub(Wire, 33, 65)),
-            case ((X >= p256_p()) orelse
-                (Y >= p256_p()) orelse
-                (not (p256_mod((Y * Y)) == p256_mod(((((X * X) * X) - (3 * X)) + 41058363725152142129326129780047268409114441015993725554835256314039467401291))))) of
+            Pp = 115792089210356248762697446949407573530086143415290314195533631308867097853951,
+            X = al_int(be_to_decimal_loop(al_sub(Wire, 1, 33), 0, "0")),
+            Y = al_int(be_to_decimal_loop(al_sub(Wire, 33, 65), 0, "0")),
+            case ((X >= Pp) orelse
+                (Y >= Pp) orelse
+                (not (al_mod((Y * Y), Pp) == al_mod(((((X * X) * X) - (3 * X)) + 41058363725152142129326129780047268409114441015993725554835256314039467401291), Pp)))) of
                 true -> nil;
                 false -> make_p256point(al_str(X), al_str(Y), "1")
             end
@@ -2924,7 +3081,7 @@ der_positive_integer(S, Off, End) ->
                     (al_at(S, Start) =:= 0) andalso
                     ((al_at(S, al_wrap((Start + 1))) band 128) =:= 0))) of
                 true -> nil;
-                false -> al_cons(al_str(be_to_int(al_sub(S, Start, Next))), Next)
+                false -> al_cons(al_str(al_int(be_to_decimal_loop(al_sub(S, Start, Next), 0, "0"))), Next)
             end
     end.
 
@@ -2950,7 +3107,7 @@ ecdsa_der_rs(Sig) ->
             end
     end.
 
-%% Verify ASN.1 DER ECDSA-P256-SHA256 with strict point, scalar and integer validation.
+%% Verify ASN.1 DER ECDSA-P256-SHA256 with strict point, scalar and integer validation (n is the group order).
 % -spec ecdsa_p256_verify(string(), string(), string()) -> boolean().
 ecdsa_p256_verify(PublicKey, Msg, Signature) ->
     Q = p256_decode_public(PublicKey),
@@ -2958,29 +3115,29 @@ ecdsa_p256_verify(PublicKey, Msg, Signature) ->
     case ((Q =:= nil orelse Q =:= []) orelse (Rs =:= nil orelse Rs =:= [])) of
         true -> nil;
         false ->
+            Pn = 115792089210356248762697446949407573529996955224135760342422259061068512044369,
             R = al_int(al_car(Rs)),
             S = al_int(al_cdr(Rs)),
-            case ((R =< 0) orelse (R >= p256_n()) orelse (S =< 0) orelse (S >= p256_n())) of
+            case ((R =< 0) orelse (R >= Pn) orelse (S =< 0) orelse (S >= Pn)) of
                 true -> nil;
                 false ->
-                    W = mod_pow(S, (p256_n() - 2), p256_n()),
-                    Z = be_to_int(sha256(Msg)),
-                    U1 = al_mod((Z * W), p256_n()),
-                    U2 = al_mod((R * W), p256_n()),
+                    W = al_int(mod_pow_loop(al_str(al_mod(S, Pn)), al_str((Pn - 2)), al_str(Pn), "1")),
+                    Z = al_int(be_to_decimal_loop(sha256(Msg), 0, "0")),
+                    U1 = al_mod((Z * W), Pn),
+                    U2 = al_mod((R * W), Pn),
                     G = make_p256point(
                         "48439561293906451759052585252797914202762949526041747995844080717082404635286",
                         "36134250956749795798585127919587881956611106672985015071877198253568414405109",
                         "1"
                     ),
-                    Rpoint = p256_add(p256_mul(U1, G), p256_mul(U2, Q)),
-                    ((not (p256_z(Rpoint) == 0)) andalso (al_mod(al_int(p256_affine_x(Rpoint)), p256_n()) == R))
+                    Rpoint = p256_add(
+                        p256_mul_loop(al_str(U1), G, p256_infinity()),
+                        p256_mul_loop(al_str(U2), Q, p256_infinity())
+                    ),
+                    ((not (al_int(p256point_z(Rpoint)) == 0)) andalso
+                        (al_mod(al_int(p256_affine_x(Rpoint)), Pn) == R))
             end
     end.
-
-%% 2^256: ladder scalars are shifted into [2^256, 2^257) so every signature runs 257 ladder steps.
-% @macro
-p256_two_256() ->
-    115792089237316195423570985008687907853269984665640564039457584007913129639936.
 
 %% The NIST P-256 base point G in Jacobian form.
 % local
@@ -3014,26 +3171,33 @@ p256_ladder(Kb, I, R0, R1) ->
             end
     end.
 
-%% Multiply G by a secret scalar 1 <= k < n given as 32 bytes. k + n (or k + 2n) has bit 256 set and
-%% is congruent to k, so the ladder length never depends on the leading zero bits of k.
+%% Multiply G by a secret scalar 1 <= k < n given as 32 bytes. k + n (or k + 2n) lies in [2^256, 2^257) and is
+%% congruent to k, so every signature runs 257 ladder steps whatever the leading zero bits of k (n is the order).
 % local
 % -spec p256_mul_base_secret(string()) -> p256point().
 p256_mul_base_secret(Kb) ->
-    K1 = (be_to_int(Kb) + p256_n()),
-    K2 = case (K1 < p256_two_256()) of
-        true -> (K1 + p256_n());
+    Pn = 115792089210356248762697446949407573529996955224135760342422259061068512044369,
+    K1 = (al_int(be_to_decimal_loop(Kb, 0, "0")) + Pn),
+    K2 = case (K1 < 115792089237316195423570985008687907853269984665640564039457584007913129639936) of
+        true -> (K1 + Pn);
         false -> K1
     end,
-    p256_ladder(int_to_be(K2, 33), 255, p256_generator(), p256_double(p256_generator())).
+    p256_ladder(
+        int_string_to_be_loop(al_str(K2), 33, nil),
+        255,
+        p256_generator(),
+        p256_double(p256_generator())
+    ).
 
-%% Encode a non-infinity Jacobian point as an uncompressed 65-byte SEC1 point.
+%% Encode a non-infinity Jacobian point as an uncompressed 65-byte SEC1 point (p is the field prime).
 % local
 % -spec p256_encode_affine(p256point()) -> string().
 p256_encode_affine(P) ->
-    Zi = mod_pow(p256_z(P), (p256_p() - 2), p256_p()),
-    Zi2 = p256_mod((Zi * Zi)),
-    Zi3 = p256_mod((Zi2 * Zi)),
-    (bytes_byte(4) ++ int_to_be(p256_mod((p256_x(P) * Zi2)), 32) ++ int_to_be(p256_mod((p256_y(P) * Zi3)), 32)).
+    Pp = 115792089210356248762697446949407573530086143415290314195533631308867097853951,
+    Zi = al_int(mod_pow_loop(al_str(al_mod(al_int(p256point_z(P)), Pp)), al_str((Pp - 2)), al_str(Pp), "1")),
+    Zi2 = al_mod((Zi * Zi), Pp),
+    Zi3 = al_mod((Zi2 * Zi), Pp),
+    (bytes_byte(4) ++ int_string_to_be_loop(al_str(al_mod((al_int(p256point_x(P)) * Zi2), Pp)), 32, nil) ++ int_string_to_be_loop(al_str(al_mod((al_int(p256point_y(P)) * Zi3), Pp)), 32, nil)).
 
 %% A usable P-256 private scalar is exactly 32 big-endian bytes encoding 1 <= d < n.
 % local
@@ -3042,8 +3206,9 @@ p256_scalar_ok(D) ->
     case (al_len(D) =:= 32) of
         true ->
             begin
-                V = be_to_int(D),
-                ((V > 0) andalso (V < p256_n()))
+                V = al_int(be_to_decimal_loop(D, 0, "0")),
+                ((V > 0) andalso
+                    (V < 115792089210356248762697446949407573529996955224135760342422259061068512044369))
             end;
         false -> nil
     end.
@@ -3072,14 +3237,15 @@ der_uint32_bytes(V, I) ->
 % local
 % -spec ecdsa_p256_sign_with(string(), string(), string()) -> string() | nil.
 ecdsa_p256_sign_with(DBytes, ZBytes, Kb) ->
-    D = be_to_int(DBytes),
-    Z = be_to_int(ZBytes),
-    K = be_to_int(Kb),
-    R = al_mod(al_int(p256_affine_x(p256_mul_base_secret(Kb))), p256_n()),
-    S = al_mod((mod_pow(K, (p256_n() - 2), p256_n()) * (Z + (R * D))), p256_n()),
+    Pn = 115792089210356248762697446949407573529996955224135760342422259061068512044369,
+    D = al_int(be_to_decimal_loop(DBytes, 0, "0")),
+    Z = al_int(be_to_decimal_loop(ZBytes, 0, "0")),
+    K = al_int(be_to_decimal_loop(Kb, 0, "0")),
+    R = al_mod(al_int(p256_affine_x(p256_mul_base_secret(Kb))), Pn),
+    S = al_mod((al_int(mod_pow_loop(al_str(al_mod(K, Pn)), al_str((Pn - 2)), al_str(Pn), "1")) * (Z + (R * D))), Pn),
     case ((R == 0) orelse (S == 0)) of
         true -> nil;
-        false -> der_seq((der_uint32_bytes(int_to_be(R, 32), 0) ++ der_uint32_bytes(int_to_be(S, 32), 0)))
+        false -> der_seq((der_uint32_bytes(int_string_to_be_loop(al_str(R), 32, nil), 0) ++ der_uint32_bytes(int_string_to_be_loop(al_str(S), 32, nil), 0)))
     end.
 
 %% RFC 6979 3.2 step h for qlen = hlen = 256: T = V = HMAC_K(V); sign when 1 <= T < n and r, s are
@@ -3110,7 +3276,11 @@ ecdsa_p256_sign(PrivateKey, Msg) ->
     case (not al_truthy(p256_scalar_ok(PrivateKey))) of
         true -> nil;
         false ->
-            H1 = int_to_be(al_mod(be_to_int(sha256(Msg)), p256_n()), 32),
+            H1 = int_string_to_be_loop(
+                al_str(al_mod(al_int(be_to_decimal_loop(sha256(Msg), 0, "0")), 115792089210356248762697446949407573529996955224135760342422259061068512044369)),
+                32,
+                nil
+            ),
             One = bytes_u64(72340172838076673),
             V0 = (One ++ One ++ One ++ One),
             K1 = hmac_sha256(zero_bytes(32), (V0 ++ bytes_byte(0) ++ PrivateKey ++ H1)),
@@ -3353,8 +3523,8 @@ pss_db_prefix_ok(Db, I, One) ->
 % local
 % -spec rsa_recover(string(), integer(), string()) -> string() | nil.
 rsa_recover(Modulus, Exponent, Signature) ->
-    N = be_to_int(Modulus),
-    S = be_to_int(Signature),
+    N = al_int(be_to_decimal_loop(Modulus, 0, "0")),
+    S = al_int(be_to_decimal_loop(Signature, 0, "0")),
     K = al_len(Modulus),
     case ((K < 256) orelse
         (K > 512) orelse
@@ -3366,7 +3536,7 @@ rsa_recover(Modulus, Exponent, Signature) ->
         (al_mod(N, 2) == 0) orelse
         (not ((al_at(Modulus, 0) band 128) =:= 128))) of
         true -> nil;
-        false -> int_to_be(mod_pow(S, Exponent, N), K)
+        false -> int_string_to_be_loop(mod_pow_loop(al_str(al_mod(S, N)), al_str(Exponent), al_str(N), "1"), K, nil)
     end.
 
 %% Verify RSA-PSS-SHA256 with MGF1-SHA256 and the TLS-required 32-byte salt.
@@ -4341,7 +4511,8 @@ tls_shared_secret(Priv, Peer) ->
 
 %% Check profile invariants without sockets, random inputs, or unreproducible sequence counts.
 %% Also covers the HelloRetryRequest random, maximal padded records, the masked Ed25519 window,
-%% post-handshake reassembly, the HTTP reader and validators, and CertificateEntry extensions.
+%% post-handshake reassembly, the HTTP reader and validators, CertificateEntry extensions, strict
+%% X.509 extension DER, identity matching and the certificate validity window.
 % -spec acr_tls_self_check() -> boolean().
 acr_tls_self_check() ->
     Last = make_word64(4294967295, 4294967294),
@@ -4397,7 +4568,11 @@ acr_tls_self_check() ->
                                                                                                                                                                                 true ->
                                                                                                                                                                                     case al_truthy(https_self_check()) of
                                                                                                                                                                                         true ->
-                                                                                                                                                                                            case al_truthy(tls_cert_msg_self_check()) of true -> tls_aes_alpn_self_check(); false -> nil end;
+                                                                                                                                                                                            case al_truthy(tls_cert_msg_self_check()) of
+                                                                                                                                                                                                true ->
+                                                                                                                                                                                                    case al_truthy(tls_aes_alpn_self_check()) of true -> x509_self_check(); false -> nil end;
+                                                                                                                                                                                                false -> nil
+                                                                                                                                                                                            end;
                                                                                                                                                                                         false -> nil
                                                                                                                                                                                     end;
                                                                                                                                                                                 false -> nil
@@ -4612,6 +4787,191 @@ tls_cert_msg_self_check() ->
     ((tls_extract_leaf_cert(tls_cert_msg_fixture(Der, "")) =:= Der) andalso
         al_null(tls_extract_leaf_cert(tls_cert_msg_fixture(Der, (bytes_u16_be(18) ++ bytes_u16_be(0))))) andalso
         al_null(tls_extract_cert_chain(tls_cert_msg_fixture(Der, (bytes_u16_be(5) ++ bytes_u16_be(0)))))).
+
+%% Decode a BasicConstraints extnValue given as a byte list, or nil when x509-parse-basic-constraints rejects it.
+% local
+% -spec x509_bc_probe(list(integer()), list(string())) -> x509extensions() | nil.
+x509_bc_probe(Bytes, Acc) ->
+    case (Bytes =:= nil orelse Bytes =:= []) of
+        true ->
+            Der = bytes_concat(lists:reverse(Acc)),
+            x509_parse_basic_constraints(Der, 0, al_len(Der), x509_extension_defaults());
+        false -> x509_bc_probe(al_cdr(Bytes), al_cons(bytes_byte(al_car(Bytes)), Acc))
+    end.
+
+%% A CA certificate stub valid from nb through na, for validity-window checks.
+% local
+% -spec x509_window_cert(integer(), integer()) -> x509certificate().
+x509_window_cert(Nb, Na) ->
+    make_x509certificate(
+        "",
+        "",
+        none,
+        "",
+        "",
+        "",
+        Nb,
+        Na,
+        "",
+        nil,
+        nil,
+        nil,
+        true,
+        -1,
+        nil,
+        nil,
+        nil,
+        true,
+        make_x509publickey(none, "", 0),
+        true
+    ).
+
+%% Regression checks for strict BasicConstraints DER, RFC 6125 DNS identities, dotted-quad IPv6 literals and the
+%% certificate validity window under the trailing epoch clock.
+% local
+% -spec x509_self_check() -> boolean().
+x509_self_check() ->
+    Empty = x509_bc_probe([48, 0], nil),
+    Ca = x509_bc_probe([48, 3, 1, 1, 255], nil),
+    Ca0 = x509_bc_probe([48, 6, 1, 1, 255, 2, 1, 0], nil),
+    V6 = parse_ipv6_bytes("::ffff:127.0.0.1"),
+    case (not (Empty =:= nil orelse Empty =:= [])) of
+        true ->
+            case (not al_truthy(x509extensions_is_ca(Empty))) of
+                true ->
+                    case (x509extensions_path_len(Empty) =:= -1) of
+                        true ->
+                            case (not (Ca =:= nil orelse Ca =:= [])) of
+                                true ->
+                                    case al_truthy(x509extensions_is_ca(Ca)) of
+                                        true ->
+                                            case (x509extensions_path_len(Ca) =:= -1) of
+                                                true ->
+                                                    case (not (Ca0 =:= nil orelse Ca0 =:= [])) of
+                                                        true ->
+                                                            case al_truthy(x509extensions_is_ca(Ca0)) of
+                                                                true ->
+                                                                    case (x509extensions_path_len(Ca0) =:= 0) of
+                                                                        true ->
+                                                                            case al_null(x509_bc_probe([48, 2, 255, 255], nil)) of
+                                                                                true ->
+                                                                                    case al_null(x509_bc_probe([48, 3, 1, 1, 1], nil)) of
+                                                                                        true ->
+                                                                                            case al_null(x509_bc_probe([48, 4, 1, 2, 255, 255], nil)) of
+                                                                                                true ->
+                                                                                                    case al_null(x509_bc_probe([48, 5, 1, 1, 255, 255, 255], nil)) of
+                                                                                                        true ->
+                                                                                                            case al_null(x509_bc_probe([48, 8, 1, 1, 255, 2, 1, 0, 5, 0], nil)) of
+                                                                                                                true ->
+                                                                                                                    case al_null(x509_bc_probe([48, 3, 4, 1, 0], nil)) of
+                                                                                                                        true ->
+                                                                                                                            case (not al_truthy(hostname_dns_pattern_match("bank.com.", "*.com."))) of
+                                                                                                                                true ->
+                                                                                                                                    case (not al_truthy(hostname_dns_pattern_match("bank.com", "*.com"))) of
+                                                                                                                                        true ->
+                                                                                                                                            case (not al_truthy(hostname_dns_pattern_match("a..com", "*..com"))) of
+                                                                                                                                                true ->
+                                                                                                                                                    case (not al_truthy(hostname_dns_pattern_match("a.b.com", "*.*.com"))) of
+                                                                                                                                                        true ->
+                                                                                                                                                            case (not al_truthy(hostname_dns_pattern_match("127.0.0.1.", "127.0.0.1."))) of
+                                                                                                                                                                true ->
+                                                                                                                                                                    case (not al_truthy(hostname_dns_pattern_match("www.example.com..", "www.example.com"))) of
+                                                                                                                                                                        true ->
+                                                                                                                                                                            case al_truthy(hostname_dns_pattern_match("www.example.com.", "www.example.com")) of
+                                                                                                                                                                                true ->
+                                                                                                                                                                                    case al_truthy(hostname_dns_pattern_match("a.example.com", "*.example.com.")) of
+                                                                                                                                                                                        true ->
+                                                                                                                                                                                            case (not (V6 =:= nil orelse V6 =:= [])) of
+                                                                                                                                                                                                true ->
+                                                                                                                                                                                                    case (V6 =:= parse_ipv6_bytes("0:0:0:0:0:ffff:7f00:1")) of
+                                                                                                                                                                                                        true ->
+                                                                                                                                                                                                            case (not al_null(parse_ipv6_bytes("[::1.2.3.4]"))) of
+                                                                                                                                                                                                                true ->
+                                                                                                                                                                                                                    case (parse_ipv6_bytes("[::1.2.3.4]") =:= parse_ipv6_bytes("::102:304")) of
+                                                                                                                                                                                                                        true ->
+                                                                                                                                                                                                                            case al_null(parse_ipv6_bytes("::ffff:127.0.0.256")) of
+                                                                                                                                                                                                                                true ->
+                                                                                                                                                                                                                                    case al_null(parse_ipv6_bytes("1:2:3:4:5:6:7:1.2.3.4")) of
+                                                                                                                                                                                                                                        true ->
+                                                                                                                                                                                                                                            case al_null(parse_ipv6_bytes("::ffff:1.2.3.4:5")) of
+                                                                                                                                                                                                                                                true ->
+                                                                                                                                                                                                                                                    case al_null(parse_ipv6_bytes("1.2.3.4")) of
+                                                                                                                                                                                                                                                        true ->
+                                                                                                                                                                                                                                                            case al_truthy(x509_issuer_valid(x509_window_cert(1001, 2000), 1000)) of
+                                                                                                                                                                                                                                                                true ->
+                                                                                                                                                                                                                                                                    case (not al_truthy(x509_issuer_valid(x509_window_cert(1002, 2000), 1000))) of
+                                                                                                                                                                                                                                                                        true ->
+                                                                                                                                                                                                                                                                            case al_truthy(x509_issuer_valid(x509_window_cert(0, 1000), 1000)) of
+                                                                                                                                                                                                                                                                                true ->
+                                                                                                                                                                                                                                                                                    (not al_truthy(x509_issuer_valid(x509_window_cert(0, 999), 1000)));
+                                                                                                                                                                                                                                                                                false -> nil
+                                                                                                                                                                                                                                                                            end;
+                                                                                                                                                                                                                                                                        false -> nil
+                                                                                                                                                                                                                                                                    end;
+                                                                                                                                                                                                                                                                false -> nil
+                                                                                                                                                                                                                                                            end;
+                                                                                                                                                                                                                                                        false -> nil
+                                                                                                                                                                                                                                                    end;
+                                                                                                                                                                                                                                                false -> nil
+                                                                                                                                                                                                                                            end;
+                                                                                                                                                                                                                                        false -> nil
+                                                                                                                                                                                                                                    end;
+                                                                                                                                                                                                                                false -> nil
+                                                                                                                                                                                                                            end;
+                                                                                                                                                                                                                        false -> nil
+                                                                                                                                                                                                                    end;
+                                                                                                                                                                                                                false -> nil
+                                                                                                                                                                                                            end;
+                                                                                                                                                                                                        false -> nil
+                                                                                                                                                                                                    end;
+                                                                                                                                                                                                false -> nil
+                                                                                                                                                                                            end;
+                                                                                                                                                                                        false -> nil
+                                                                                                                                                                                    end;
+                                                                                                                                                                                false -> nil
+                                                                                                                                                                            end;
+                                                                                                                                                                        false -> nil
+                                                                                                                                                                    end;
+                                                                                                                                                                false -> nil
+                                                                                                                                                            end;
+                                                                                                                                                        false -> nil
+                                                                                                                                                    end;
+                                                                                                                                                false -> nil
+                                                                                                                                            end;
+                                                                                                                                        false -> nil
+                                                                                                                                    end;
+                                                                                                                                false -> nil
+                                                                                                                            end;
+                                                                                                                        false -> nil
+                                                                                                                    end;
+                                                                                                                false -> nil
+                                                                                                            end;
+                                                                                                        false -> nil
+                                                                                                    end;
+                                                                                                false -> nil
+                                                                                            end;
+                                                                                        false -> nil
+                                                                                    end;
+                                                                                false -> nil
+                                                                            end;
+                                                                        false -> nil
+                                                                    end;
+                                                                false -> nil
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
 
 %% Build EncryptedExtensions carrying only the selected ALPN protocol, if any.
 % local
@@ -5604,7 +5964,8 @@ x509_apply_extension(Buf, Ext, State) ->
             end
     end.
 
-%% Decode BasicConstraints cA and optional pathLenConstraint.
+%% Decode BasicConstraints strictly: the SEQUENCE holds an optional cA BOOLEAN (exactly one 0x00 or 0xFF octet)
+%% and then an optional canonical pathLenConstraint INTEGER, nothing else; any other or trailing content is nil.
 % local
 % -spec x509_parse_basic_constraints(string(), integer(), integer(), x509extensions()) -> x509extensions() | nil.
 x509_parse_basic_constraints(Buf, Start, End, State) ->
@@ -5614,35 +5975,40 @@ x509_parse_basic_constraints(Buf, Start, End, State) ->
         (not (al_nth(3, Seq) =:= End))) of
         true -> nil;
         false ->
-            First = case (al_nth(1, Seq) =:= al_nth(2, Seq)) of
+            Cend = al_nth(2, Seq),
+            First = case (al_nth(1, Seq) =:= Cend) of
                 true -> nil;
-                false -> der_read_tlv(Buf, al_nth(1, Seq), al_nth(2, Seq))
+                false -> der_read_tlv(Buf, al_nth(1, Seq), Cend)
             end,
-            Ca = ((not (First =:= nil orelse First =:= [])) andalso
-                (al_nth(0, First) =:= 1) andalso
-                (al_wrap((al_nth(2, First) - al_nth(1, First))) =:= 1) andalso
-                (not (al_at(Buf, al_nth(1, First)) =:= 0))),
-            Poff = case ((not (First =:= nil orelse First =:= [])) andalso (al_nth(0, First) =:= 1)) of
+            BoolP = ((not (First =:= nil orelse First =:= [])) andalso (al_nth(0, First) =:= 1)),
+            Bval = case (al_truthy(BoolP) andalso (al_wrap((al_nth(2, First) - al_nth(1, First))) =:= 1)) of
+                true -> al_at(Buf, al_nth(1, First));
+                false -> -1
+            end,
+            Poff = case al_truthy(BoolP) of
                 true -> al_nth(3, First);
                 false -> al_nth(1, Seq)
             end,
-            Pt = case (Poff =:= al_nth(2, Seq)) of
+            Pt = case (Poff =:= Cend) of
                 true -> nil;
-                false -> der_read_tlv(Buf, Poff, al_nth(2, Seq))
+                false -> der_read_tlv(Buf, Poff, Cend)
             end,
             Pv = case (Pt =:= nil orelse Pt =:= []) of
                 true -> -1;
                 false -> der_unsigned_value(Buf, Pt)
             end,
-            case (((not (Pt =:= nil orelse Pt =:= [])) andalso (Pv =:= nil orelse Pv =:= [])) orelse
-                ((not (Pt =:= nil orelse Pt =:= [])) andalso (not (al_nth(3, Pt) =:= al_nth(2, Seq))))) of
+            case (((First =:= nil orelse First =:= []) andalso (not (al_nth(1, Seq) =:= Cend))) orelse
+                (al_truthy(BoolP) andalso (not (Bval =:= 0)) andalso (not (Bval =:= 255))) orelse
+                ((Pt =:= nil orelse Pt =:= []) andalso (not (Poff =:= Cend))) orelse
+                ((not (Pt =:= nil orelse Pt =:= [])) andalso
+                    ((Pv =:= nil orelse Pv =:= []) orelse (not (al_nth(3, Pt) =:= Cend))))) of
                 true -> nil;
                 false ->
                     make_x509extensions(
                         x509extensions_san_dns_names(State),
                         x509extensions_san_ip_names(State),
                         x509extensions_san_present(State),
-                        Ca,
+                        (Bval =:= 255),
                         case (Pt =:= nil orelse Pt =:= []) of
                             true -> -1;
                             false -> al_int(Pv)
@@ -5965,22 +6331,33 @@ x509_verify_signature(Cert, Issuer) ->
         end
     end.
 
+%% Whole seconds the true time may exceed x509-now-seconds: that clock is floor(btime) + floor(uptime), trailing
+%% true time by under 2 s, so a certificate whose notBefore is the next second may already be valid.
+% local
+% -spec x509_clock_slack() -> integer().
+x509_clock_slack() ->
+    1.
+
+%% Return t if cert's validity period can contain the true time, which lies in [now, now + 2) seconds: a
+%% certificate issued within the last 2 s is never read as not yet valid (notAfter keeps the lower bound).
+% local
+% -spec x509_time_valid(x509certificate(), integer()) -> boolean().
+x509_time_valid(Cert, Now) ->
+    ((al_wrap((Now + x509_clock_slack())) >= x509certificate_not_before(Cert)) andalso
+        (Now =< x509certificate_not_after(Cert))).
+
 %% Require current validity and CA/keyCertSign constraints for an issuing certificate.
 % local
 % -spec x509_issuer_valid(x509certificate(), integer()) -> boolean().
 x509_issuer_valid(Cert, Now) ->
-    case (Now >= x509certificate_not_before(Cert)) of
+    case al_truthy(x509_time_valid(Cert, Now)) of
         true ->
-            case (Now =< x509certificate_not_after(Cert)) of
+            case al_truthy(x509certificate_is_ca(Cert)) of
                 true ->
-                    case al_truthy(x509certificate_is_ca(Cert)) of
-                        true ->
-                            case (not al_truthy(x509certificate_key_usage_present(Cert))) of
-                                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                                _ ->
-                                    x509certificate_key_cert_sign(Cert)
-                            end;
-                        false -> nil
+                    case (not al_truthy(x509certificate_key_usage_present(Cert))) of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            x509certificate_key_cert_sign(Cert)
                     end;
                 false -> nil
             end;
@@ -6015,25 +6392,6 @@ x509_issuer_eligible(Cert, Issuer, Now, CaBelow) ->
         false -> nil
     end.
 
-%% Try every matching trust anchor in roots so key-rotated bundles with duplicate Subject DNs succeed,
-%% charging each signature check against budget.
-% local
-% -spec x509_try_roots(x509certificate(), list(x509certificate()), integer(), integer(), integer()) -> x509pathres().
-x509_try_roots(Cert, Roots, Now, CaBelow, Budget) ->
-    case (Roots =:= nil orelse Roots =:= []) of
-        true -> make_x509pathres(nil, Budget);
-        false -> case (Budget =< 0) of
-            true -> make_x509pathres(nil, 0);
-            false -> case (not al_truthy(x509_issuer_eligible(Cert, al_car(Roots), Now, CaBelow))) of
-                true -> x509_try_roots(Cert, al_cdr(Roots), Now, CaBelow, Budget);
-                false -> case al_truthy(x509_verify_signature(Cert, al_car(Roots))) of
-                    true -> make_x509pathres(true, al_wrap((Budget - 1)));
-                    false -> x509_try_roots(Cert, al_cdr(Roots), Now, CaBelow, al_wrap((Budget - 1)))
-                end
-            end
-        end
-    end.
-
 %% EKU permits purpose: clientAuth when client-auth, else serverAuth (both hold when EKU is absent).
 % local
 % -spec x509_eku_permits(x509certificate(), boolean()) -> boolean().
@@ -6041,6 +6399,26 @@ x509_eku_permits(Cert, ClientAuth) ->
     case al_truthy(ClientAuth) of
         true -> x509certificate_eku_client_auth(Cert);
         false -> x509certificate_eku_server_auth(Cert)
+    end.
+
+%% Try every matching trust anchor in roots so key-rotated bundles with duplicate Subject DNs succeed,
+%% enforcing purpose EKU (serverAuth or clientAuth) and charging each signature check against budget.
+% local
+% -spec x509_try_roots(x509certificate(), list(x509certificate()), integer(), integer(), boolean(), integer()) -> x509pathres().
+x509_try_roots(Cert, Roots, Now, CaBelow, ClientAuth, Budget) ->
+    case (Roots =:= nil orelse Roots =:= []) of
+        true -> make_x509pathres(nil, Budget);
+        false -> case (Budget =< 0) of
+            true -> make_x509pathres(nil, 0);
+            false -> case ((not al_truthy(x509_eku_permits(al_car(Roots), ClientAuth))) orelse
+                (not al_truthy(x509_issuer_eligible(Cert, al_car(Roots), Now, CaBelow)))) of
+                true -> x509_try_roots(Cert, al_cdr(Roots), Now, CaBelow, ClientAuth, Budget);
+                false -> case al_truthy(x509_verify_signature(Cert, al_car(Roots))) of
+                    true -> make_x509pathres(true, al_wrap((Budget - 1)));
+                    false -> x509_try_roots(Cert, al_cdr(Roots), Now, CaBelow, ClientAuth, al_wrap((Budget - 1)))
+                end
+            end
+        end
     end.
 
 %% Drop every intermediate whose DER equals used, so a path never revisits a certificate.
@@ -6139,7 +6517,7 @@ x509_validate_path_loop(Cert, Intermediates, Roots, Now, CaBelow, Depth, ClientA
                 end
             );
         false ->
-            R = x509_try_roots(Cert, Roots, Now, CaBelow, Budget),
+            R = x509_try_roots(Cert, Roots, Now, CaBelow, ClientAuth, Budget),
             case al_truthy(x509pathres_ok(R)) of
                 true -> R;
                 false ->
@@ -6183,23 +6561,19 @@ x509_validate_chain(Chain, Roots, Hostname, Now) ->
                                 true ->
                                     begin
                                         Leaf = al_car(Chain),
-                                        case (Now >= x509certificate_not_before(Leaf)) of
+                                        case al_truthy(x509_time_valid(Leaf, Now)) of
                                             true ->
-                                                case (Now =< x509certificate_not_after(Leaf)) of
+                                                case al_truthy(x509_leaf_usage_ok(Leaf, nil)) of
                                                     true ->
-                                                        case al_truthy(x509_leaf_usage_ok(Leaf, nil)) of
+                                                        case al_truthy(x509_endpoint_match(
+                                                            Hostname,
+                                                            x509certificate_san_dns_names(Leaf),
+                                                            x509certificate_san_ip_names(Leaf),
+                                                            x509certificate_common_name(Leaf),
+                                                            x509certificate_san_present(Leaf)
+                                                        )) of
                                                             true ->
-                                                                case al_truthy(x509_endpoint_match(
-                                                                    Hostname,
-                                                                    x509certificate_san_dns_names(Leaf),
-                                                                    x509certificate_san_ip_names(Leaf),
-                                                                    x509certificate_common_name(Leaf),
-                                                                    x509certificate_san_present(Leaf)
-                                                                )) of
-                                                                    true ->
-                                                                        x509pathres_ok(x509_validate_path_loop(Leaf, al_cdr(Chain), Roots, Now, 0, 0, nil, x509_max_sig_checks()));
-                                                                    false -> nil
-                                                                end;
+                                                                x509pathres_ok(x509_validate_path_loop(Leaf, al_cdr(Chain), Roots, Now, 0, 0, nil, x509_max_sig_checks()));
                                                             false -> nil
                                                         end;
                                                     false -> nil
@@ -6231,15 +6605,11 @@ x509_validate_client_chain(Chain, Roots, Now) ->
                                 true ->
                                     begin
                                         Leaf = al_car(Chain),
-                                        case (Now >= x509certificate_not_before(Leaf)) of
+                                        case al_truthy(x509_time_valid(Leaf, Now)) of
                                             true ->
-                                                case (Now =< x509certificate_not_after(Leaf)) of
+                                                case al_truthy(x509_leaf_usage_ok(Leaf, true)) of
                                                     true ->
-                                                        case al_truthy(x509_leaf_usage_ok(Leaf, true)) of
-                                                            true ->
-                                                                x509pathres_ok(x509_validate_path_loop(Leaf, al_cdr(Chain), Roots, Now, 0, 0, true, x509_max_sig_checks()));
-                                                            false -> nil
-                                                        end;
+                                                        x509pathres_ok(x509_validate_path_loop(Leaf, al_cdr(Chain), Roots, Now, 0, 0, true, x509_max_sig_checks()));
                                                     false -> nil
                                                 end;
                                             false -> nil

@@ -128,38 +128,51 @@
 
   ;; Formats a single special, control, or invalid UTF-8 byte as its RFC 8259 JSON escape sequence.
   (def- esc-byte ((cc i64)) -> str
-    (cond
-      ((fx= cc 92) "\\\\")
-      ((fx= cc 34) "\\\"")
-      ((fx= cc 8) "\\b")
-      ((fx= cc 12) "\\f")
-      ((fx= cc 10) "\\n")
-      ((fx= cc 13) "\\r")
-      ((fx= cc 9) "\\t")
-      (t (cat "\\u00"
-              (hex-nibble (fxand (fxshr cc 4) 15))
-              (hex-nibble (fxand cc 15))))))
+    (case cc
+      (92 "\\\\")
+      (34 "\\\"")
+      (8  "\\b")
+      (12 "\\f")
+      (10 "\\n")
+      (13 "\\r")
+      (9  "\\t")
+      (else
+       (cat "\\u00"
+            (hex-nibble (fxand (fxshr cc 4) 15))
+            (hex-nibble (fxand cc 15))))))
 
-  ;; Escapes strings by copying plain runs; strict encoding rejects the first invalid UTF-8 sequence.
-  (def- json-escape-loop ((s str) (start i64) (n i64) (acc StrChunks) (strict bool)) -> str
+  ;; Escapes strings by copying plain runs for lossy json-escape (mapping invalid UTF-8 bytes to \u00XX).
+  (def- json-escape-loop ((s str) (start i64) (n i64) (acc StrChunks)) -> str
     (let ((i (scan/scan-plain s start n)))
       (cond
         ((and (fx= i n) (null acc)) s)
         ((fx= i n) (bytes-concat (reverse (if (fx> i start) (cons (sub s start i) acc) acc))))
         (t
-         (let ((b (byte s i)))
-           (if (and strict (fx>= b 128))
-             (error "exp.sjson/encode: string is not valid UTF-8")
-             (let ((chunks (if (fx> i start) (cons (sub s start i) acc) acc)))
-               (json-escape-loop s (fx+ i 1) n (cons (esc-byte b) chunks) strict))))))))
+         (let ((chunks (if (fx> i start) (cons (sub s start i) acc) acc)))
+           (json-escape-loop s (fx+ i 1) n (cons (esc-byte (byte s i)) chunks)))))))
 
   ;; Escapes a JSON string body, mapping each invalid byte to \u00XX rather than rejecting it.
   (def json-escape ((s str)) -> str
-    (json-escape-loop s 0 (len s) nil nil))
+    (json-escape-loop s 0 (len s) nil))
 
-  ;; Escapes a string for encode without rewriting any invalid UTF-8 bytes.
-  (def- encode-str ((s str)) -> str
-    (json-escape-loop s 0 (len s) nil t))
+  ;; Appends escaped segments and closing suffix directly onto chunks, rejecting any invalid UTF-8 byte.
+  (def- emit-strict-str-loop ((s str) (start i64) (i i64) (n i64) (suffix str) (chunks StrChunks)) -> StrChunks
+    (let ((c1 (if (fx> i start) (cons (sub s start i) chunks) chunks)))
+      (if (fx>= i n)
+        (cons suffix c1)
+        (let ((b (byte s i)))
+          (if (fx>= b 128)
+            (error "exp.sjson/encode: string is not valid UTF-8")
+            (let ((next (fx+ i 1)))
+              (emit-strict-str-loop s next (scan/scan-plain s next n) n suffix (cons (esc-byte b) c1))))))))
+
+  ;; Emits a double-quoted strict UTF-8 JSON string followed by suffix directly onto chunks without intermediate copies.
+  (def- emit-strict-str ((s str) (suffix str) (chunks StrChunks)) -> StrChunks
+    (let* ((n (len s))
+           (i (scan/scan-plain s 0 n)))
+      (if (fx= i n)
+        (cons suffix (cons s (cons "\"" chunks)))
+        (emit-strict-str-loop s 0 i n suffix (cons "\"" chunks)))))
 
   ;; ---- JSON encoding ----
 
@@ -181,34 +194,6 @@
   (def- make-spaces ((n i64)) -> str
     (if (fx<= n 0) "" (spaces-loop " " n nil)))
 
-  ;; Encodes elements of flat vector v from index i..n-1 into the reversed chunk list.
-  (def- encode-vec-items ((v JsonArr) (i i64) (n i64) (pretty bool) (indent i64) (depth i64) (chunks StrChunks)) -> StrChunks
-    (if (fx>= i n)
-      chunks
-      (let ((c1 (if (fx= i 0)
-                  chunks
-                  (cons (if pretty ",\n" ",") chunks))))
-        (->> (if pretty (cons (make-spaces indent) c1) c1)
-          (encode-chunks (at v i) pretty indent depth)
-          (encode-vec-items v (fx+ i 1) n pretty indent depth)))))
-
-  ;; Encodes sorted key/value entries of map m into the reversed chunk list, requiring string keys.
-  (def- encode-map-items ((m (map any any)) (ks (list any)) (first bool) (pretty bool) (indent i64) (depth i64) (chunks StrChunks)) -> StrChunks
-    (if (null ks)
-      chunks
-      (let ((k (car ks)))
-        (if (not (stringp k))
-          (error "exp.sjson/encode: JSON object keys must be strings")
-          (let* ((c1 (if first
-                       chunks
-                       (cons (if pretty ",\n" ",") chunks)))
-                 (c2 (if pretty (cons (make-spaces indent) c1) c1)))
-            (->>
-              (cons (if pretty "\": " "\":")
-                    (cons (encode-str k) (cons "\"" c2)))
-              (encode-chunks (get m k) pretty indent depth)
-              (encode-map-items m (cdr ks) nil pretty indent depth)))))))
-
   ;; Builds the exact decimal limit by squaring, without converting a wide integer to decimal text.
   (def- pow-int-loop ((base JsonInt) (e i64) (acc JsonInt)) -> JsonInt
     (cond
@@ -218,27 +203,102 @@
        (let ((next-acc (if (fx= (fxand e 1) 0) acc (* acc base))))
          (pow-int-loop (* base base) (fxshr e 1) next-acc)))))
 
-  ;; Keeps common integers on the cheap path; reject wider values before formatting so our decoder can read the result.
+  ;; Checks inline fixnum bounds first so common integers never hit BigInt comparison; rejects wider values > 4300 digits.
   (def- encode-int ((v JsonInt)) -> str
-    (let ((negative (< v 0)))
-      (if (if negative
-            (> v -340282366920938463463374607431768211456)
-            (< v 340282366920938463463374607431768211456))
-        (str v)
-        (let ((bound (pow-int-loop 10 4300 1)))
-          (if (if negative (> v (- 0 bound)) (< v bound))
-            (str v)
-            (error "exp.sjson/encode: integer exceeds 4300 digits"))))))
+    (if (and (>= v -1152921504606846976) (<= v 1152921504606846975))
+      (number-to-string v)
+      (let ((negative (< v 0)))
+        (if (if negative
+              (> v -340282366920938463463374607431768211456)
+              (< v 340282366920938463463374607431768211456))
+          (number-to-string v)
+          (let ((bound (pow-int-loop 10 4300 1)))
+            (if (if negative (> v (- 0 bound)) (< v bound))
+              (number-to-string v)
+              (error "exp.sjson/encode: integer exceeds 4300 digits")))))))
 
-  ;; Appends RFC 8259 JSON text fragments for value v onto the reversed chunk accumulator (depth <= 128, integers <= 4300 digits).
+  ;; Encodes compact array elements directly onto the reversed chunk list without pretty-printing checks.
+  (def- encode-vec-compact ((v JsonArr) (i i64) (n i64) (depth i64) (chunks StrChunks)) -> StrChunks
+    (if (fx>= i n)
+      chunks
+      (->> (if (fx= i 0) chunks (cons "," chunks))
+        (encode-chunks-compact (at v i) depth)
+        (encode-vec-compact v (fx+ i 1) n depth))))
+
+  ;; Encodes compact sorted map entries directly onto the reversed chunk list, requiring string keys.
+  (def- encode-map-compact ((m (map any any)) (ks (list any)) (first bool) (depth i64) (chunks StrChunks)) -> StrChunks
+    (if (null ks)
+      chunks
+      (let ((k (car ks)))
+        (if (not (stringp k))
+          (error "exp.sjson/encode: JSON object keys must be strings")
+          (->> (if first chunks (cons "," chunks))
+            (emit-strict-str k "\":")
+            (encode-chunks-compact (get m k) depth)
+            (encode-map-compact m (cdr ks) nil depth))))))
+
+  ;; Compact encoder specialized without pretty/indent arguments or branches (depth <= 128, integers <= 4300 digits).
   ;; v is any Alien value, not only decoded JSON: nil is JSON null; non-empty lists, other symbols, pairs and
   ;; invalid UTF-8 strings raise errors.
-  (def- encode-chunks ((v any) (pretty bool) (indent i64) (depth i64) (chunks StrChunks)) -> StrChunks
+  (def- encode-chunks-compact ((v any) (depth i64) (chunks StrChunks)) -> StrChunks
+    (cond
+      ((stringp v) (emit-strict-str v "\"" chunks))
+      ((numberp v) (cons (encode-int v) chunks))
+      ((vecp v)
+       (if (fx>= depth 128)
+         (error "exp.sjson/encode: nesting depth exceeds 128")
+         (let ((n (len v)))
+           (if (fx= n 0)
+             (cons "[]" chunks)
+             (cons "]" (encode-vec-compact v 0 n (fx+ depth 1) (cons "[" chunks)))))))
+      ((mapp v)
+       (if (fx>= depth 128)
+         (error "exp.sjson/encode: nesting depth exceeds 128")
+         (let ((ks (map-keys v)))
+           (if (null ks)
+             (cons "{}" chunks)
+             (cons "}" (encode-map-compact v ks t (fx+ depth 1) (cons "{" chunks)))))))
+      ((or (eq v '__sjson_null) (null v)) (cons "null" chunks))
+      ((or (eq v '__sjson_true) (eq v t)) (cons "true" chunks))
+      ((eq v '__sjson_false) (cons "false" chunks))
+      ((f64p v)
+       (if (f64-finite-p v)
+         (cons (f64->str v) chunks)
+         (cons "null" chunks)))
+      ((pairp v) (error "exp.sjson/encode: lists are not JSON values (use vec for arrays)"))
+      (t (error "exp.sjson/encode: unsupported value type for JSON encoding"))))
+
+  ;; Encodes pretty-printed array elements reusing the hoisted child indentation string.
+  (def- encode-vec-pretty ((v JsonArr) (i i64) (n i64) (pad str) (indent i64) (depth i64) (chunks StrChunks)) -> StrChunks
+    (if (fx>= i n)
+      chunks
+      (let ((c1 (if (fx= i 0) chunks (cons ",\n" chunks))))
+        (->> (cons pad c1)
+          (encode-chunks-pretty (at v i) indent depth)
+          (encode-vec-pretty v (fx+ i 1) n pad indent depth)))))
+
+  ;; Encodes pretty-printed sorted map entries reusing the hoisted child indentation string.
+  (def- encode-map-pretty ((m (map any any)) (ks (list any)) (first bool) (pad str) (indent i64) (depth i64) (chunks StrChunks)) -> StrChunks
+    (if (null ks)
+      chunks
+      (let ((k (car ks)))
+        (if (not (stringp k))
+          (error "exp.sjson/encode: JSON object keys must be strings")
+          (let ((c1 (if first chunks (cons ",\n" chunks))))
+            (->> (cons pad c1)
+              (emit-strict-str k "\": ")
+              (encode-chunks-pretty (get m k) indent depth)
+              (encode-map-pretty m (cdr ks) nil pad indent depth)))))))
+
+  ;; Appends 2-space pretty-printed RFC 8259 JSON fragments for value v onto chunks (depth <= 128, integers <= 4300 digits).
+  ;; v is any Alien value, not only decoded JSON: nil is JSON null; non-empty lists, other symbols, pairs and
+  ;; invalid UTF-8 strings raise errors.
+  (def- encode-chunks-pretty ((v any) (indent i64) (depth i64) (chunks StrChunks)) -> StrChunks
     (cond
       ((or (sjnull-p v) (null v)) (cons "null" chunks))
       ((or (sjtrue-p v) (eq v t)) (cons "true" chunks))
       ((sjfalse-p v) (cons "false" chunks))
-      ((stringp v) (cons "\"" (cons (encode-str v) (cons "\"" chunks))))
+      ((stringp v) (emit-strict-str v "\"" chunks))
       ((numberp v) (cons (encode-int v) chunks))
       ((f64p v)
        (if (f64-finite-p v)
@@ -250,36 +310,38 @@
          (let ((n (len v)))
            (if (fx= n 0)
              (cons "[]" chunks)
-             (let* ((c1 (cons (if pretty "[\n" "[") chunks))
-                    (child-indent (fx+ indent 2))
-                    (c2 (encode-vec-items v 0 n pretty child-indent (fx+ depth 1) c1)))
-               (if pretty
-                 (cons "]" (cons (make-spaces indent) (cons "\n" c2)))
-                 (cons "]" c2)))))))
+             (let* ((child-indent (fx+ indent 2))
+                    (pad (make-spaces child-indent))
+                    (c2 (encode-vec-pretty v 0 n pad child-indent (fx+ depth 1) (cons "[\n" chunks))))
+               (cons "]" (cons (make-spaces indent) (cons "\n" c2))))))))
       ((mapp v)
        (if (fx>= depth 128)
          (error "exp.sjson/encode: nesting depth exceeds 128")
          (let ((ks (map-keys v)))
            (if (null ks)
              (cons "{}" chunks)
-             (let* ((c1 (cons (if pretty "{\n" "{") chunks))
-                    (child-indent (fx+ indent 2))
-                    (c2 (encode-map-items v ks t pretty child-indent (fx+ depth 1) c1)))
-               (if pretty
-                 (cons "}" (cons (make-spaces indent) (cons "\n" c2)))
-                 (cons "}" c2)))))))
+             (let* ((child-indent (fx+ indent 2))
+                    (pad (make-spaces child-indent))
+                    (c2 (encode-map-pretty v ks t pad child-indent (fx+ depth 1) (cons "{\n" chunks))))
+               (cons "}" (cons (make-spaces indent) (cons "\n" c2))))))))
       ((pairp v) (error "exp.sjson/encode: lists are not JSON values (use vec for arrays)"))
       (t (error "exp.sjson/encode: unsupported value type for JSON encoding"))))
 
   ;; Encodes an Alien value into compact RFC 8259 JSON with sorted object keys.
   (def encode ((v any)) -> str
-    (bytes-concat (reverse (encode-chunks v nil 0 0 nil))))
+    (let ((chunks (encode-chunks-compact v 0 nil)))
+      (if (null (cdr chunks))
+        (car chunks)
+        (bytes-concat (reverse chunks)))))
 
   ;; Encodes an Alien value into 2-space indented RFC 8259 JSON with sorted object keys.
   (def encode-pretty ((v any)) -> str
-    (bytes-concat (reverse (encode-chunks v t 0 0 nil))))
+    (let ((chunks (encode-chunks-pretty v 0 0 nil)))
+      (if (null (cdr chunks))
+        (car chunks)
+        (bytes-concat (reverse chunks)))))
 
-  ;; ---- Strict RFC 8259 JSON decoding ----
+  ;; ---- Strict RFC 8259 JSON decoding (unboxed multi-value internal parser) ----
 
   ;; Advances to the next byte outside the four RFC 8259 whitespace bytes.
   (def- skip-ws ((s str) (i i64) (n i64)) -> i64
@@ -331,11 +393,11 @@
                (bytes-byte (fxor 128 (fxand cp 63))))))))
 
   ;; Decodes a \uXXXX escape (and required paired \uYYYY for high surrogates), continuing the string loop.
-  (def- parse-str-unicode ((s str) (i i64) (n i64) (acc StrChunks)) -> DecodeResult
+  (def- parse-str-unicode ((s str) (i i64) (n i64) (acc StrChunks)) -> (values bool any i64)
     (let ((u1 (parse-hex4 s (fx+ i 2) n)))
       (cond
         ((fx< u1 0)
-         (cons 'err (cat "sjson: invalid \\uXXXX escape at offset " (str i))))
+         (values nil (cat "sjson: invalid \\uXXXX escape at offset " (str i)) i))
         ((and (fx>= u1 55296) (fx<= u1 56319))
          (if (and (fx<= (fx+ i 12) n)
                   (fx= (byte s (fx+ i 6)) 92)
@@ -346,30 +408,30 @@
                               (fx+ (fxshl (fx- u1 55296) 10)
                                    (fx- u2 56320)))))
                  (parse-str-loop s (fx+ i 12) n (cons (encode-utf8-cp cp) acc)))
-               (cons 'err (cat "sjson: invalid low surrogate at offset " (str (fx+ i 6))))))
-           (cons 'err (cat "sjson: lone high surrogate at offset " (str i)))))
+               (values nil (cat "sjson: invalid low surrogate at offset " (str (fx+ i 6))) (fx+ i 6))))
+           (values nil (cat "sjson: lone high surrogate at offset " (str i)) i)))
         ((and (fx>= u1 56320) (fx<= u1 57343))
-         (cons 'err (cat "sjson: lone low surrogate at offset " (str i))))
+         (values nil (cat "sjson: lone low surrogate at offset " (str i)) i))
         (t
          (parse-str-loop s (fx+ i 6) n (cons (encode-utf8-cp u1) acc))))))
 
   ;; Scans a JSON string body, copying plain runs only when an escape requires reconstruction.
-  (def- parse-str-loop ((s str) (start i64) (n i64) (acc StrChunks)) -> DecodeResult
+  (def- parse-str-loop ((s str) (start i64) (n i64) (acc StrChunks)) -> (values bool any i64)
     (let ((i (scan/scan-plain s start n)))
       (if (fx>= i n)
-        (cons 'err "sjson: unterminated string")
+        (values nil "sjson: unterminated string" i)
         (let ((b (byte s i)))
           (cond
             ((fx= b 34)
              (let ((body (if (null acc)
                            (sub s start i)
                            (bytes-concat (reverse (if (fx> i start) (cons (sub s start i) acc) acc))))))
-               (cons 'ok (cons body (fx+ i 1)))))
+               (values t body (fx+ i 1))))
             ((fx< b 32)
-             (cons 'err (cat "sjson: unescaped control character at offset " (str i))))
+             (values nil (cat "sjson: unescaped control character at offset " (str i)) i))
             ((fx>= b 128)
-             (cons 'err (cat "sjson: invalid UTF-8 sequence at offset " (str i))))
-            ((fx>= (fx+ i 1) n) (cons 'err "sjson: unterminated escape sequence"))
+             (values nil (cat "sjson: invalid UTF-8 sequence at offset " (str i)) i))
+            ((fx>= (fx+ i 1) n) (values nil "sjson: unterminated escape sequence" i))
             (t
              (let ((chunks (if (fx> i start) (cons (sub s start i) acc) acc))
                    (next (fx+ i 2)))
@@ -383,171 +445,178 @@
                  (114 (parse-str-loop s next n (cons "\r" chunks)))
                  (116 (parse-str-loop s next n (cons "\t" chunks)))
                  (117 (parse-str-unicode s i n chunks))
-                 (else (cons 'err (cat "sjson: invalid escape sequence at offset " (str i))))))))))))
+                 (else (values nil (cat "sjson: invalid escape sequence at offset " (str i)) i))))))))))
 
   ;; Parses a JSON string literal starting at the byte immediately after its opening quote.
-  (def- parse-string ((s str) (i i64) (n i64)) -> DecodeResult
+  (def- parse-string ((s str) (i i64) (n i64)) -> (values bool any i64)
     (parse-str-loop s i n nil))
 
-  ;; Folds a validated run of at most 18 digits directly, without a substring or general number parser.
-  (def- small-decimal ((s str) (i i64) (end i64) (acc i64)) -> i64
-    (if (fx>= i end)
-      acc
-      (small-decimal s (fx+ i 1) end (fx+ (fx* acc 10) (fx- (byte s i) 48)))))
+  ;; Scans and folds up to 18 decimal digits in a single pass without a token copy, returning (values acc end-pos).
+  (def- scan-int-fast ((s str) (i i64) (lim i64) (acc i64)) -> (values i64 i64)
+    (if (fx>= i lim)
+      (values acc i)
+      (let ((d (fx- (byte s i) 48)))
+        (if (and (fx>= d 0) (fx<= d 9))
+          (scan-int-fast s (fx+ i 1) lim (fx+ (fx* acc 10) d))
+          (values acc i)))))
 
-  ;; Parses optional exponent and finalizes an exact integer or finite f64 for a validated JSON number; integer
-  ;; literals over 4300 digits are rejected (the BigInt conversion is quadratic, so this keeps decode linear).
-  (def- parse-num-exp ((s str) (start i64) (p3 i64) (n i64) (is-float bool)) -> DecodeResult
-    (cond
-      ((and (fx< p3 n) (or (fx= (byte s p3) 101) (fx= (byte s p3) 69)))
-       (let* ((pe1 (fx+ p3 1))
-              (pe2 (if (and (fx< pe1 n)
-                            (or (fx= (byte s pe1) 43) (fx= (byte s pe1) 45)))
-                     (fx+ pe1 1)
-                     pe1)))
-         (if (or (fx>= pe2 n) (not (digit-p (byte s pe2))))
-           (cons 'err (cat "sjson: expected digit in exponent at offset " (str pe2)))
-           (let* ((p4 (scan-digits s (fx+ pe2 1) n))
-                  (fv (f64 (sub s start p4))))
-             (if (f64-finite-p fv)
-               (cons 'ok (cons fv p4))
-               (cons 'err (cat "sjson: number overflows f64 range at offset " (str start))))))))
-      (is-float
-       (let ((fv (f64 (sub s start p3))))
-         (if (f64-finite-p fv)
-           (cons 'ok (cons fv p3))
-           (cons 'err (cat "sjson: number overflows f64 range at offset " (str start))))))
-      (t
-       (let* ((neg (fx= (byte s start) 45))
-              (first (if neg (fx+ start 1) start))
-              (ndig (fx- p3 first)))
-         (cond
-           ((fx<= ndig 18)
-            (let ((v (small-decimal s first p3 0)))
-              (cons 'ok (cons (if neg (fx- 0 v) v) p3))))
-           ((fx> ndig 4300)
-            (cons 'err (cat "sjson: integer literal exceeds 4300 digits at offset " (str start))))
-           (t (cons 'ok (cons (string-to-number (sub s start p3)) p3))))))))
-
-  ;; Parses optional fractional part after the validated integer digits of a JSON number.
-  (def- parse-num-frac ((s str) (start i64) (p2 i64) (n i64)) -> DecodeResult
-    (if (and (fx< p2 n) (fx= (byte s p2) 46))
-      (let ((pf (fx+ p2 1)))
-        (if (or (fx>= pf n) (not (digit-p (byte s pf))))
-          (cons 'err (cat "sjson: expected digit after decimal point at offset " (str pf)))
-          (parse-num-exp s start (scan-digits s (fx+ pf 1) n) n t)))
-      (parse-num-exp s start p2 n nil)))
-
-  ;; Parses a strict RFC 8259 number at s[start..n), rejecting leading zeros and malformed fractions/exponents.
-  (def- parse-number ((s str) (start i64) (n i64)) -> DecodeResult
-    (let ((p1 (if (and (fx< start n) (fx= (byte s start) 45)) (fx+ start 1) start)))
-      (if (fx>= p1 n)
-        (cons 'err (cat "sjson: expected digit in number at offset " (str p1)))
-        (let ((b (byte s p1)))
+  ;; Parses optional fraction/exponent or >18-digit exact integer after the single-pass fixnum scan stops at p2-in.
+  (def- parse-number-slow ((s str) (start i64) (p1 i64) (p2-in i64) (n i64)) -> (values bool any i64)
+    (let* ((p2 (scan-digits s p2-in n))
+           (has-frac (and (fx< p2 n) (fx= (byte s p2) 46))))
+      (if (and has-frac (or (fx>= (fx+ p2 1) n) (not (digit-p (byte s (fx+ p2 1))))))
+        (values nil (cat "sjson: expected digit after decimal point at offset " (str (fx+ p2 1))) (fx+ p2 1))
+        (let ((p3 (if has-frac (scan-digits s (fx+ p2 2) n) p2)))
           (cond
-            ((fx= b 48)
+            ((and (fx< p3 n) (or (fx= (byte s p3) 101) (fx= (byte s p3) 69)))
+             (let* ((pe1 (fx+ p3 1))
+                    (pe2 (if (and (fx< pe1 n)
+                                  (or (fx= (byte s pe1) 43) (fx= (byte s pe1) 45)))
+                           (fx+ pe1 1)
+                           pe1)))
+               (if (or (fx>= pe2 n) (not (digit-p (byte s pe2))))
+                 (values nil (cat "sjson: expected digit in exponent at offset " (str pe2)) pe2)
+                 (let* ((p4 (scan-digits s (fx+ pe2 1) n))
+                        (fv (f64 (sub s start p4))))
+                   (if (f64-finite-p fv)
+                     (values t fv p4)
+                     (values nil (cat "sjson: number overflows f64 range at offset " (str start)) start))))))
+            (has-frac
+             (let ((fv (f64 (sub s start p3))))
+               (if (f64-finite-p fv)
+                 (values t fv p3)
+                 (values nil (cat "sjson: number overflows f64 range at offset " (str start)) start))))
+            ((fx> (fx- p3 p1) 4300)
+             (values nil (cat "sjson: integer literal exceeds 4300 digits at offset " (str start)) start))
+            (t (values t (string-to-number (sub s start p3)) p3)))))))
+
+  ;; Parses a strict RFC 8259 number at s[start..n) in one pass on the <=18-digit integer fast path.
+  (def- parse-number ((s str) (start i64) (n i64)) -> (values bool any i64)
+    (let* ((neg (and (fx< start n) (fx= (byte s start) 45)))
+           (p1 (if neg (fx+ start 1) start)))
+      (if (fx>= p1 n)
+        (values nil (cat "sjson: expected digit in number at offset " (str p1)) p1)
+        (let ((d0 (fx- (byte s p1) 48)))
+          (cond
+            ((or (fx< d0 0) (fx> d0 9))
+             (values nil (cat "sjson: expected digit in number at offset " (str p1)) p1))
+            ((fx= d0 0)
              (let ((p2 (fx+ p1 1)))
-               (if (and (fx< p2 n) (digit-p (byte s p2)))
-                 (cons 'err (cat "sjson: leading zero not allowed at offset " (str p1)))
-                 (parse-num-frac s start p2 n))))
-            ((and (fx>= b 49) (fx<= b 57))
-             (parse-num-frac s start (scan-digits s (fx+ p1 1) n) n))
-            (t (cons 'err (cat "sjson: expected digit in number at offset " (str p1)))))))))
+               (if (fx>= p2 n)
+                 (values t 0 p2)
+                 (let ((nb (byte s p2)))
+                   (cond
+                     ((and (fx>= nb 48) (fx<= nb 57))
+                      (values nil (cat "sjson: leading zero not allowed at offset " (str p1)) p1))
+                     ((or (fx= nb 46) (fx= nb 101) (fx= nb 69))
+                      (parse-number-slow s start p1 p2 n))
+                     (t (values t 0 p2)))))))
+            (t
+             (let* ((cap (fx+ p1 18))
+                    (lim (if (fx< cap n) cap n)))
+               (bind ((acc i64) (p2 i64)) (scan-int-fast s (fx+ p1 1) lim d0)
+                 (if (fx>= p2 n)
+                   (values t (if neg (fx- 0 acc) acc) p2)
+                   (let ((nb (byte s p2)))
+                     (if (or (fx= nb 46) (fx= nb 101) (fx= nb 69)
+                             (and (fx>= nb 48) (fx<= nb 57)))
+                       (parse-number-slow s start p1 p2 n)
+                       (values t (if neg (fx- 0 acc) acc) p2))))))))))))
 
   ;; Tail-recursively parses comma-separated JSON array elements after '[' into a flat vector.
-  (def- parse-array-loop ((s str) (i i64) (n i64) (depth i64) (acc (list any))) -> DecodeResult
-    (let ((vr (parse-value s i n depth)))
-      (if (not (eq (car vr) 'ok))
-        vr
-        (let* ((val (car (cdr vr)))
-               (acc2 (cons val acc))
-               (p1 (skip-ws s (cdr (cdr vr)) n)))
+  (def- parse-array-loop ((s str) (i i64) (n i64) (depth i64) (acc (list any))) -> (values bool any i64)
+    (bind ((ok bool) val (next i64)) (parse-value s i n depth)
+      (if (not ok)
+        (values nil val next)
+        (let ((acc2 (cons val acc))
+              (p1 (bytes-skip-ws s next)))
           (cond
-            ((fx>= p1 n) (cons 'err "sjson: unterminated array"))
+            ((fx>= p1 n) (values nil "sjson: unterminated array" p1))
             ((fx= (byte s p1) 93)
-             (cons 'ok (cons (apply vec (reverse acc2)) (fx+ p1 1))))
+             (values t (apply vec (reverse acc2)) (fx+ p1 1)))
             ((fx= (byte s p1) 44)
-             (let ((p2 (skip-ws s (fx+ p1 1) n)))
+             (let ((p2 (bytes-skip-ws s (fx+ p1 1))))
                (if (or (fx>= p2 n) (fx= (byte s p2) 93))
-                 (cons 'err (cat "sjson: trailing comma or unexpected end in array at offset " (str p1)))
+                 (values nil (cat "sjson: trailing comma or unexpected end in array at offset " (str p1)) p1)
                  (parse-array-loop s p2 n depth acc2))))
-            (t (cons 'err (cat "sjson: expected ',' or ']' in array at offset " (str p1)))))))))
+            (t (values nil (cat "sjson: expected ',' or ']' in array at offset " (str p1)) p1)))))))
 
   ;; Parses a JSON array starting immediately after '[' at incremented nesting depth.
-  (def- parse-array ((s str) (i i64) (n i64) (depth i64)) -> DecodeResult
-    (let ((p0 (skip-ws s i n)))
+  (def- parse-array ((s str) (i i64) (n i64) (depth i64)) -> (values bool any i64)
+    (let ((p0 (bytes-skip-ws s i)))
       (cond
-        ((fx>= p0 n) (cons 'err "sjson: unterminated array"))
-        ((fx= (byte s p0) 93) (cons 'ok (cons (vec) (fx+ p0 1))))
+        ((fx>= p0 n) (values nil "sjson: unterminated array" p0))
+        ((fx= (byte s p0) 93) (values t #() (fx+ p0 1)))
         (t (parse-array-loop s p0 n depth nil)))))
 
   ;; Tail-recursively parses comma-separated JSON object string-key/value pairs into a HAMT map, rejecting duplicate
   ;; keys (I-JSON, RFC 7493) so parsers cannot disagree about which value wins.
-  (def- parse-object-loop ((s str) (i i64) (n i64) (depth i64) (m JsonObj)) -> DecodeResult
+  (def- parse-object-loop ((s str) (i i64) (n i64) (depth i64) (m JsonObj)) -> (values bool any i64)
     (if (or (fx>= i n) (not (fx= (byte s i) 34)))
-      (cons 'err (cat "sjson: expected string key in object at offset " (str i)))
-      (let ((kr (parse-string s (fx+ i 1) n)))
-        (if (not (eq (car kr) 'ok))
-          kr
-          (let* ((k (car (cdr kr)))
-                 (p1 (skip-ws s (cdr (cdr kr)) n)))
+      (values nil (cat "sjson: expected string key in object at offset " (str i)) i)
+      (bind ((kok bool) k (k-next i64)) (parse-string s (fx+ i 1) n)
+        (if (not kok)
+          (values nil k k-next)
+          (let ((p1 (bytes-skip-ws s k-next)))
             (if (or (fx>= p1 n) (not (fx= (byte s p1) 58)))
-              (cons 'err (cat "sjson: expected ':' after object key at offset " (str p1)))
-              (let* ((p2 (skip-ws s (fx+ p1 1) n))
-                     (vr (parse-value s p2 n depth)))
-                (cond
-                  ((not (eq (car vr) 'ok)) vr)
-                  ((has m k) (cons 'err (cat "sjson: duplicate object key at offset " (str i))))
-                  (t
-                   (let* ((m2 (put m k (car (cdr vr))))
-                          (p3 (skip-ws s (cdr (cdr vr)) n)))
-                     (cond
-                       ((fx>= p3 n) (cons 'err "sjson: unterminated object"))
-                       ((fx= (byte s p3) 125) (cons 'ok (cons m2 (fx+ p3 1))))
-                       ((fx= (byte s p3) 44)
-                        (let ((p4 (skip-ws s (fx+ p3 1) n)))
-                          (if (or (fx>= p4 n) (fx= (byte s p4) 125))
-                            (cons 'err (cat "sjson: trailing comma or unexpected end in object at offset " (str p3)))
-                            (parse-object-loop s p4 n depth m2))))
-                       (t (cons 'err (cat "sjson: expected ',' or '}' in object at offset " (str p3)))))))))))))))
+              (values nil (cat "sjson: expected ':' after object key at offset " (str p1)) p1)
+              (let ((p2 (bytes-skip-ws s (fx+ p1 1))))
+                (bind ((vok bool) val (v-next i64)) (parse-value s p2 n depth)
+                  (cond
+                    ((not vok) (values nil val v-next))
+                    ((has m k) (values nil (cat "sjson: duplicate object key at offset " (str i)) i))
+                    (t
+                     (let ((m2 (put m k val))
+                           (p3 (bytes-skip-ws s v-next)))
+                       (cond
+                         ((fx>= p3 n) (values nil "sjson: unterminated object" p3))
+                         ((fx= (byte s p3) 125) (values t m2 (fx+ p3 1)))
+                         ((fx= (byte s p3) 44)
+                          (let ((p4 (bytes-skip-ws s (fx+ p3 1))))
+                            (if (or (fx>= p4 n) (fx= (byte s p4) 125))
+                              (values nil (cat "sjson: trailing comma or unexpected end in object at offset " (str p3)) p3)
+                              (parse-object-loop s p4 n depth m2))))
+                         (t (values nil (cat "sjson: expected ',' or '}' in object at offset " (str p3)) p3))))))))))))))
 
   ;; Parses a JSON object starting immediately after '{' at incremented nesting depth.
-  (def- parse-object ((s str) (i i64) (n i64) (depth i64)) -> DecodeResult
-    (let ((p0 (skip-ws s i n)))
+  (def- parse-object ((s str) (i i64) (n i64) (depth i64)) -> (values bool any i64)
+    (let ((p0 (bytes-skip-ws s i)))
       (cond
-        ((fx>= p0 n) (cons 'err "sjson: unterminated object"))
-        ((fx= (byte s p0) 125) (cons 'ok (cons (map) (fx+ p0 1))))
-        (t (parse-object-loop s p0 n depth (map))))))
+        ((fx>= p0 n) (values nil "sjson: unterminated object" p0))
+        ((fx= (byte s p0) 125) (values t (map) (fx+ p0 1)))
+        (t
+         (let (((m0 JsonObj) (map)))
+           (parse-object-loop s p0 n depth m0))))))
 
   ;; Parses one RFC 8259 JSON value at s[i..n), enforcing a maximum container nesting depth of 128.
-  (def- parse-value ((s str) (i i64) (n i64) (depth i64)) -> DecodeResult
+  (def- parse-value ((s str) (i i64) (n i64) (depth i64)) -> (values bool any i64)
     (if (fx>= i n)
-      (cons 'err "sjson: unexpected end of input")
+      (values nil "sjson: unexpected end of input" i)
       (let ((b (byte s i)))
         (cond
+          ((fx= b 34) (parse-string s (fx+ i 1) n))
           ((fx= b 123)
            (if (fx>= depth 128)
-             (cons 'err "sjson: nesting depth exceeds 128")
+             (values nil "sjson: nesting depth exceeds 128" i)
              (parse-object s (fx+ i 1) n (fx+ depth 1))))
           ((fx= b 91)
            (if (fx>= depth 128)
-             (cons 'err "sjson: nesting depth exceeds 128")
+             (values nil "sjson: nesting depth exceeds 128" i)
              (parse-array s (fx+ i 1) n (fx+ depth 1))))
-          ((fx= b 34) (parse-string s (fx+ i 1) n))
           ((fx= b 116)
            (if (and (fx<= (fx+ i 4) n) (string-eq-at s i "true"))
-             (cons 'ok (cons (SJTrue) (fx+ i 4)))
-             (cons 'err (cat "sjson: invalid literal at offset " (str i)))))
+             (values t '__sjson_true (fx+ i 4))
+             (values nil (cat "sjson: invalid literal at offset " (str i)) i)))
           ((fx= b 102)
            (if (and (fx<= (fx+ i 5) n) (string-eq-at s i "false"))
-             (cons 'ok (cons (SJFalse) (fx+ i 5)))
-             (cons 'err (cat "sjson: invalid literal at offset " (str i)))))
+             (values t '__sjson_false (fx+ i 5))
+             (values nil (cat "sjson: invalid literal at offset " (str i)) i)))
           ((fx= b 110)
            (if (and (fx<= (fx+ i 4) n) (string-eq-at s i "null"))
-             (cons 'ok (cons (SJNull) (fx+ i 4)))
-             (cons 'err (cat "sjson: invalid literal at offset " (str i)))))
+             (values t '__sjson_null (fx+ i 4))
+             (values nil (cat "sjson: invalid literal at offset " (str i)) i)))
           ((or (fx= b 45) (digit-p b)) (parse-number s i n))
-          (t (cons 'err (cat "sjson: unexpected token at offset " (str i))))))))
+          (t (values nil (cat "sjson: unexpected token at offset " (str i)) i))))))
 
   ;; Decodes a strict RFC 8259 JSON string, returning (ok . value) or (err . message). src is validated rather
   ;; than guarded, so a non-string input returns (err . "sjson: expected string input") instead of raising.
@@ -555,14 +624,13 @@
     (if (not (stringp src))
       (cons 'err "sjson: expected string input")
       (let* ((n (len src))
-             (i0 (skip-ws src 0 n)))
+             (i0 (bytes-skip-ws src 0)))
         (if (fx>= i0 n)
           (cons 'err "sjson: empty input")
-          (let ((r (parse-value src i0 n 0)))
-            (if (not (eq (car r) 'ok))
-              r
-              (let* ((val (car (cdr r)))
-                     (pos (skip-ws src (cdr (cdr r)) n)))
+          (bind ((ok bool) val (next i64)) (parse-value src i0 n 0)
+            (if (not ok)
+              (cons 'err val)
+              (let ((pos (bytes-skip-ws src next)))
                 (if (fx< pos n)
                   (cons 'err (cat "sjson: unexpected trailing content at offset " (str pos)))
                   (cons 'ok val)))))))))
