@@ -59,10 +59,10 @@
   (def- json-nesting () -> i64
     128)
 
-  ;; Erases a value's static type without touching its representation, so classified raw JSON values and BigInts
-  ;; never meet a narrowing parameter guard.
+  ;; Erases a value's static type via a non-constant index read without touching its representation, so classified
+  ;; raw JSON values and BigInts never meet a narrowing parameter guard.
   (def- (cast a b) ((x a)) -> b
-    (vec-ref (vec 0 x) 1))
+    (let ((k 1)) (vec-ref (vec 0 x) k)))
 
   ;; Builds a JSON array value from a list of elements.
   (def jval-array ((xs (list JVal))) -> JVal

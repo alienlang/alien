@@ -698,7 +698,7 @@
 
   ;; Raw records of a proper list of PbField values (at most 2^28), or nil for any other item or tail.
   (def- (as-fields a) ((xs a) (acc (list PbField)) (n i64)) -> (? (list PbField))
-    (let ((p (vec-ref (vec 0 xs) 1)))
+    (let ((p (let ((k 1)) (vec-ref (vec 0 xs) k))))
       (cond
         ((null p) (reverse acc))
         ((or (not (pairp p)) (fx>= n 268435456)) nil)
@@ -749,7 +749,7 @@
   ;; Packed items of a proper list of at most 2^28 values (mode 0 PbU64, 1 integers in [lo, hi] compared exactly,
   ;; 2 binary32 and 3 binary64 numbers), or nil for any other item or an improper tail.
   (def- (as-items a) ((xs a) (mode i64) (lo i64) (hi i64) (mask bool) (acc (list PbVal)) (n i64)) -> (? (list PbVal))
-    (let ((p (vec-ref (vec 0 xs) 1)))
+    (let ((p (let ((k 1)) (vec-ref (vec 0 xs) k))))
       (cond
         ((null p) (reverse acc))
         ((or (not (pairp p)) (fx>= n 268435456)) nil)
@@ -2004,7 +2004,7 @@
 
   ;; Pushes list items onto acc in order (at most 2^28 items), marking a bad item or tail with an empty PbMapV.
   (def- (list-to-pvec a) ((xs a) (acc (pvec PbVal)) (n i64)) -> (pvec PbVal)
-    (let ((p (vec-ref (vec 0 xs) 1)))
+    (let ((p (let ((k 1)) (vec-ref (vec 0 xs) k))))
       (cond
         ((null p) acc)
         ((or (not (pairp p)) (fx>= n 268435456)) (pvec-push acc (bad-item)))

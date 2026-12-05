@@ -43,10 +43,10 @@
   ;; Tagged parse result: the payload is either a raw JSON value or an error string.
   (type (ParseResult v) (pair bool v))
 
-  ;; Erase just the representation of a parsed node for legacy heterogeneous storage.
+  ;; Erase just the representation of a parsed node for legacy heterogeneous storage via a non-constant index read.
   ;; Consumers narrow values with a tag predicate before accessing them.
   (def- (json-node input output) ((value input)) -> output
-    (vec-ref (vec 0 value) 1))
+    (let ((k 1)) (vec-ref (vec 0 value) k)))
 
   ;; Reserved symbol representation of JSON null, true, and false.
   (type JsonAtom sym)
