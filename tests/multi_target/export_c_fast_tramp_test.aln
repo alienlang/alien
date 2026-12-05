@@ -125,6 +125,9 @@
     "int64_t outer_fast(int64_t x);\n"
     "int64_t arena_then_err(int64_t n);\n"
     "int64_t arena_ok(int64_t n);\n"
+    "#ifdef CHECK_ERR_ACTIVE\n"
+    "extern volatile int64_t rt_lib_err_active;\n"
+    "#endif\n"
     "static const char *err_s(void) { const char *e = alien_last_error(); return e ? e : \"NULL\"; }\n"
     "#define CHECK(c) do { if (!(c)) { fprintf(stderr, \"FAIL line %d: %s (err=%s)\\n\", __LINE__, #c, err_s()); return 1; } } while (0)\n"
     "static int count_maps(void) {\n"
@@ -200,8 +203,14 @@
     "    (void)do_err(i);\n"
     "    const char *e = alien_last_error();\n"
     "    CHECK(e != NULL && strstr(e, \"boom-\") != NULL);\n"
+    "#ifdef CHECK_ERR_ACTIVE\n"
+    "    CHECK(rt_lib_err_active == 1);\n"
+    "#endif\n"
     "    CHECK(leaf_id(1000 + i) == 1000 + i);\n"
     "    CHECK(alien_last_error() == NULL);\n"
+    "#ifdef CHECK_ERR_ACTIVE\n"
+    "    CHECK(rt_lib_err_active == 0);\n"
+    "#endif\n"
     "  }\n"
     "  pthread_t ew[4], lw[2];\n"
     "  for (int i = 0; i < 4; i++) CHECK(pthread_create(&ew[i], NULL, err_worker, (void *)(intptr_t)(i + 1)) == 0);\n"
@@ -209,6 +218,9 @@
     "  for (int i = 0; i < 4; i++) { void *r = NULL; CHECK(pthread_join(ew[i], &r) == 0 && r == NULL); }\n"
     "  for (int i = 0; i < 2; i++) { void *r = NULL; CHECK(pthread_join(lw[i], &r) == 0 && r == NULL); }\n"
     "  CHECK(leaf_id(777) == 777 && alien_last_error() == NULL);\n"
+    "#ifdef CHECK_ERR_ACTIVE\n"
+    "  CHECK(rt_lib_err_active == 0);\n"
+    "#endif\n"
     "  printf(\"SCEN2_OK\\n\");\n"
     "  /* === Scenario 3: Fast -> reentrant callback -> fast on a single thread === */\n"
     "  for (int i = 0; i < 20; i++) {\n"
@@ -343,18 +355,37 @@
            (a64-obj (cat tmp "/ft_full_a64.o"))
            (_wf (write-file full-src (ft-lib-src)))
            (ra64 (ft-run "compile full a64" (list alien "--target" "aarch64-linux" "--out-obj" a64-obj "--lib" "--file" full-src)))
-           (st5 (ft-check st4 "S1-4-aarch64-linux-full-obj-compiles" (fx= (nth 0 ra64) 0)))
+           (st5a (ft-check st4 "S1-4-aarch64-linux-full-obj-compiles" (fx= (nth 0 ra64) 0)))
+           ;; Neon-4 R37: verify x86-64-linux-android (tc-r15) compiles bytes-find-json-special (op 179 paddb-xx)
+           ;; without colliding with Win64 stack probe (op 180).
+           (p179-src (cat tmp "/op179_android.aln"))
+           (p179-obj (cat tmp "/op179_android.o"))
+           (_w179 (write-file p179-src
+                    "(def scan-js ((s str)) -> i64 (bytes-find-json-special s 0 (len s)))\n(export-c \"scan_js\" scan-js ((s c-str)) -> i64)\n"))
+           (r179 (ft-run "compile op179 android-x64"
+                   (list alien "--target" "x86-64-linux-android" "--out-obj" p179-obj "--lib" "--file" p179-src)))
+           (st5 (ft-check st5a "S6-x86-64-android-paddb-op179-compiles" (fx= (nth 0 r179) 0)))
            ;; Live x86-64 C host checks for scenarios 1-4
            (st6 (if (null (sh/which "gcc"))
                   (ft-skip st5 "S1-4-live-x86-64-host-checks" "gcc")
                   (let* ((x64-obj (cat tmp "/ft_full_x64.o"))
+                         (x64-obj-g (cat tmp "/ft_full_x64_g.o"))
                          (host-c (cat tmp "/ft_host.c"))
                          (host-exe (cat tmp "/ft_host"))
                          (_wc (write-file host-c (ft-host-c)))
                          (rx64 (ft-run "compile full x64" (list alien "--target" "x86-64-linux" "--out-obj" x64-obj "--lib" "--file" full-src)))
                          (s5a (ft-check st5 "S1-4-x86-64-full-obj-compiles" (fx= (nth 0 rx64) 0)))
+                         (has-oc (not (null (sh/which "objcopy"))))
+                         (roc (if (and (fx= (nth 0 rx64) 0) has-oc)
+                                (ft-run "objcopy globalize rt_lib_err_active"
+                                  (list "objcopy" "--globalize-symbol=rt_lib_err_active" x64-obj x64-obj-g))
+                                rx64))
+                         (link-obj (if (and has-oc (fx= (nth 0 roc) 0)) x64-obj-g x64-obj))
+                         (gcc-cmd (if (and has-oc (fx= (nth 0 roc) 0))
+                                    (list "gcc" "-std=gnu11" "-O2" "-Wall" "-DCHECK_ERR_ACTIVE" "-o" host-exe host-c link-obj "-lm" "-pthread")
+                                    (list "gcc" "-std=gnu11" "-O2" "-Wall" "-o" host-exe host-c link-obj "-lm" "-pthread")))
                          (rgcc (if (fx= (nth 0 rx64) 0)
-                                 (ft-run "gcc ft_host" (list "gcc" "-std=gnu11" "-O2" "-Wall" "-o" host-exe host-c x64-obj "-lm" "-pthread"))
+                                 (ft-run "gcc ft_host" gcc-cmd)
                                  rx64))
                          (rrun (if (fx= (nth 0 rgcc) 0)
                                  (ft-run "run ft_host" (list "timeout" "60" host-exe))
