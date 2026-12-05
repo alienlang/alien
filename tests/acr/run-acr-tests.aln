@@ -665,6 +665,7 @@
                                     "t41_acr_wire_drivers"
                                     "t42_acr_sessions"
                                     "t43_acr_uring_sendfile"
+                                    "t44_acr_linear_send"
                                     "t45_acr_hot_reload"
                                     "t47_acr_grpc_h2_tls"
                                     "t48_acr_http_fastpath"

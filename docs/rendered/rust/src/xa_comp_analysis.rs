@@ -4441,6 +4441,8 @@ pub fn xa_cc_mut_finish_call(hn: Val, pvals: Val, env: Val, mut_: Val, kstk: Val
             if (tidx >= 0) {
                 let tp = nth(tidx, pvals);
                 xa_cc_mut_cont(tp, xa_cc_mut_mark(tp, mut_), kstk, state)
+            } else if ((bhn == "send") && (xa_list_len(pvals) == 2)) {
+                xa_cc_mut_cont(None, xa_cc_mut_mark(nth(1, pvals), mut_), kstk, state)
             } else {
                 xa_cc_mut_cont(None, mut_, kstk, state)
             }

@@ -2924,7 +2924,9 @@
             (if (>= tidx 0)
               (let ((tp (nth tidx pvals)))
                 (xa-cc-mut-cont tp (xa-cc-mut-mark tp mut) kstk state))
-              (xa-cc-mut-cont nil mut kstk state))))))))
+              (if (and (equal bhn "send") (equal (xa-list-len pvals) 2))
+                (xa-cc-mut-cont nil (xa-cc-mut-mark (nth 1 pvals) mut) kstk state)
+                (xa-cc-mut-cont nil mut kstk state)))))))))
 
 ;; Explicit-stack provenance evaluator tracking which `!T` parameters reach an FBIP updater or `!T` callee slot.
 (def xa-cc-mut-eval (expr env mut kstk state)
