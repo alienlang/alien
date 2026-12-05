@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # One-time idempotent dependency setup for Alien development, testing,
-# formal verification, and 6-language benchmarking on Linux x86-64.
+# formal verification, and 7-language benchmarking on Linux x86-64.
 #
 # NOTE: Compiled Alien binaries and Stage-2 self-hosting have ZERO external
 # runtime/compiler dependencies (0 gcc, 0 as/ld, 0 libc, 0 Python).
 # These tools are only needed for:
 #   - make / cc               : Makefile driver & cold Stage-0 bootstrap
 #   - as / ld / objdump       : GAS parity & ELF disassembly checks in make test
-#   - node                    : JS syntax/runtime parity in alien-render --self-test
+#   - node                    : JS syntax/runtime parity in alien-render --self-test & Node.js arms in make bench / conc_bench
 #   - lean                    : Lean 4 kernel checks in make verify & alien-lean
 #   - gcc / cc / rustc / go / erl / erlc : C, Rust, Go & Erlang baselines in make bench
 #
