@@ -14204,8 +14204,17 @@ func xaAirVCheckOpCapsEff(op any, args any, attrs any, src any, privP any, fnCap
 	hasAttrEff := alHead(aeres)
 	attrEff := alTail(aeres)
 	extraCap := xaAirVOpExtraCap(info)
+	ffiI2pP := alAnd(
+		alEqual(opstr, "l.i64.to.ptr"),
+		func() any {
+			return func() any {
+				ca := xaAirVGetAttr(attrs, "cap")
+				return ((!(ca == nil)) && alEqual(alStr(alTail(ca)), "ffi"))
+			}()
+		},
+	)
 	e0 := func() any {
-		if ((privP == nil) && (!((opFlags & 1024) == 0))) {
+		if ((privP == nil) && (ffiI2pP == nil) && (!((opFlags & 1024) == 0))) {
 			return xaAirVPushErr(
 				errs,
 				fnName,
