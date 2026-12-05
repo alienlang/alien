@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 1091 fns, 0 structs | 122 effectful]
+// [Alien pure view (js) | 1092 fns, 0 structs | 122 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -16524,6 +16524,43 @@ function xaAirM4bTrampTryUnwindIrTd(acc, tcR15P, ffiP) {
   }
 }
 
+/**
+ * Emit M4b concurrency and sandbox trampolines for target flags: x86-64 Android (android-p, tc-r15) gets a raw-mode
+ * `rt_jit_invoke_tramp` that tail-jumps to the entry with its arguments unpacked (the actor error hook runs through
+ * it, so a trapping actor unwinds to its catch point instead of exiting the process) and returns nil for every
+ * sandboxed (!jit) mode; Win64 and SysV keep xa-air-m4b-tramp-par-sb-ir-opts.
+ */
+function xaAirM4bTrampParSbIrTd(acc, tcR15P, androidP) {
+  if ((al_truthy(tcR15P) && al_truthy(androidP))) {
+    return xaAsm(
+      acc,
+      label("rt_clone_thread"),
+      movRi(0n, -38n),
+      ret(),
+      label("rt_sb_longjmp"),
+      movRr(0n, 7n),
+      movRgs(5n, 344n),
+      movRgs(4n, 352n),
+      movRgs(3n, 376n),
+      movRgs(14n, 384n),
+      movRgs(11n, 360n),
+      jmpR(11n),
+      label("rt_jit_invoke_tramp"),
+      cmpRi(1n, 0n),
+      jcc("ne", ".Lm4b_jit_r15_deny"),
+      movRi(0n, 0n),
+      movGsr(200n, 0n),
+      movRr(11n, 7n),
+      jmp(".Lm4b_cclo_unpack"),
+      label(".Lm4b_jit_r15_deny"),
+      movRi(0n, 7n),
+      ret()
+    );
+  } else {
+    return xaAirM4bTrampParSbIrOpts(acc, tcR15P);
+  }
+}
+
 /** Emit M4b concurrency and sandbox trampolines with optional tc-r15 mode (no Linux syscall/arch_prctl or r15 clobber). */
 function xaAirM4bTrampParSbIrOpts(acc, tcR15P) {
   if (al_truthy(tcR15P)) {
@@ -20718,7 +20755,7 @@ function xaObjFinishX64(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, exp
   const bcloRefs = xaAirM4bMergeBclos(bcloRefs1, xaAirRtCollectBcloRefs(null, modf));
   const t0 = xaAirM4bTrampCloIrOpts(null, tcR15P);
   const t1 = xaAirM4bTrampTryUnwindIrTd(t0, tcR15P, (al_truthy(libP) ? libP : hasFfi));
-  const t2 = xaAirM4bTrampParSbIrOpts(t1, tcR15P);
+  const t2 = xaAirM4bTrampParSbIrTd(t1, tcR15P, ((!(tgtDesc === null)) ? xaTgtAndroidP(tgtDesc) : null));
   const trampIr = xaAppendFast(reverse(xaAirM4bTrampShaniIr(t2)), tail(pswap));
   const expIr = xaBeX64EmitExportCTrampsTd(exps, libPfx, tgtDesc, fnLblMap, libP, xaAirModFuncs(lmod), uIrs);
   const cbIr = xaBeX64EmitCallbackTramps(xaObjNormCbsForX64Loop(cbs, null), tgtDesc, fnLblMap);
