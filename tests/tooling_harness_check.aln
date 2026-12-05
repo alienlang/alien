@@ -229,6 +229,40 @@
       (progn (tr-print-skips (s/split-lines (at r 1))) 0)
       (tr-expect r 0 "derived cache and merge driver OK" "derived cache and merge driver"))))
 
+;; Run split-file.aln --self-test: lossless round-trip, reader-exact chunking (a 128-byte differential fuzz against
+;; parse-lisp), Phase 0 definition keys, fail-closed ratchet re-keying, and the same-line split refusal.
+(def- tr-split-file (root runner) (!io !exec)
+  (tr-expect (sh/exec-cmd (list runner (sh/path-join root "tools/scripts/split-file.aln") "--self-test") "")
+             0 "[PASS] split-file.aln --self-test" "split-file --self-test"))
+
+;; Run Phase 0 on a disposable mirror of the checkout (symlinked src/, lib/, tests/ and Makefile, real tools/
+;; directories of symlinked files): files two or more levels under tools/ (tools/cli included) must meet the size caps
+;; while a symlink loop under tools/ is skipped, a missing tools/size_ratchet.sexp must fail closed while the root has a
+;; Makefile, and a scratch root without one must skip the ratchet cleanly.
+(def- tr-size-lint (root work) (!io !exec)
+  (let* ((cmd (string-join
+                (list "set -eu; root=$1; work=$2; t=\"$work/sizelint\"; log=\"$work/sizelint.log\""
+                      "mkdir -p \"$t/tools/sub/deep\"; for d in src lib tests Makefile; do ln -s \"$root/$d\" \"$t/$d\"; done"
+                      "(cd \"$root/tools\" && find . -type d) | while IFS= read -r d; do mkdir -p \"$t/tools/$d\"; done"
+                      "(cd \"$root/tools\" && find . -type f ! -path ./size_ratchet.sexp) | while IFS= read -r f; do ln -s \"$root/tools/$f\" \"$t/tools/$f\"; done"
+                      "cp \"$root/tools/size_ratchet.sexp\" \"$t/tools/size_ratchet.sexp\"; ln -s .. \"$t/tools/sub/deep/loop\""
+                      "awk 'BEGIN { for (i = 0; i < 3001; i++) print \";; filler\" }' > \"$t/tools/cli/xa_r0_big.aln\""
+                      "awk 'BEGIN { print \"(def xa-r0-deep ()\"; for (i = 0; i < 153; i++) print \"  1\"; print \"  0)\" }' > \"$t/tools/sub/deep/xa_r0_deep.aln\""
+                      "p0() { rc=0; \"$root/build/alien-test\" --only 0 --dir \"$t/src\" --regress-dir \"$root/tests/regress\" --work-dir \"$work\" > \"$log\" 2>&1 || rc=$?; }"
+                      "fail() { echo \"[FAIL] size lint: $1\"; cat \"$log\"; exit 1; }"
+                      "p0; [ \"$rc\" != 0 ] || fail 'over-cap files two levels under tools/ passed'"
+                      "grep -qF 'tools/cli/xa_r0_big.aln: 3001 LOC exceeds the 3000-LOC file cap' \"$log\" || fail 'tools/cli file cap not enforced'"
+                      "grep -qF 'tools/sub/deep/xa_r0_deep.aln:1 top \"xa-r0-deep\": 155 LOC exceeds the 150-LOC fn cap' \"$log\" || fail 'tools/sub/deep fn cap not enforced'"
+                      "rm -f \"$t/tools/cli/xa_r0_big.aln\" \"$t/tools/sub/deep/xa_r0_deep.aln\" \"$t/tools/size_ratchet.sexp\""
+                      "p0; [ \"$rc\" != 0 ] || fail 'a checkout without tools/size_ratchet.sexp passed'"
+                      "grep -qF 'tools/size_ratchet.sexp is missing from a checkout' \"$log\" || fail 'missing ratchet did not fail closed'"
+                      "rm -f \"$t/Makefile\"; p0; [ \"$rc\" = 0 ] || fail 'a scratch root without a Makefile failed'"
+                      "grep -qF 'size ratchet skipped (scratch --dir' \"$log\" || fail 'scratch root did not report the skip'"
+                      "echo 'size lint fixtures OK'")
+                "\n"))
+         (r (sh/exec-cmd (list "/bin/sh" "-c" cmd "sh" root work) "")))
+    (tr-expect r 0 "size lint fixtures OK" "size lint fixtures")))
+
 ;; Execute fast CLI/build regressions from the checkout, cleaning the private fixtures on completion.
 (def xa-cli-main () (!io !fs !exec)
   (let* ((root (sys-getcwd))
@@ -236,7 +270,8 @@
          (runner (sh/path-join root "build/alien-run")))
     (if (null work)
       (progn (print-err "[FAIL] could not allocate tooling self-test scratch") 1)
-      (let ((fails (+ (tr-clauses root work runner) (+ (tr-build root work) (tr-derived root work)))))
+      (let ((fails (+ (tr-clauses root work runner) (+ (tr-build root work) (tr-derived root work))
+                      (+ (tr-split-file root runner) (tr-size-lint root work)))))
         (cond
           ((not (sh/rm-rf work))
            (progn (print-err (cat "[FAIL] could not remove " work)) 1))

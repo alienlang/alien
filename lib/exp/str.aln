@@ -10,7 +10,7 @@
           repeat pad-left pad-right trunc fmt-commas fmt-f64-1 fmt-f64-2
           fmt-ms-from-ns fmt-table
           parse-uint parse-pos-int parse-int-strict
-          Ord sort-ord sort-strings sort-ints sort-f64s uniq-sorted
+          Ord sort-ord sort-strings sort-ints sort-i64s sort-f64s uniq-sorted
           median-i64 min-i64 max-i64 median-f64 min-f64 max-f64
           bytes-to-hex hex-to-bytes)
 
@@ -20,8 +20,9 @@
   ;; List of 64-bit floating-point values for statistical helpers.
   (type F64List (list f64))
 
-  ;; List of exact integers (fixnums or BigInts) for integer sorting and statistics helpers.
-  (type IntList (list i64))
+  ;; List of exact integers for sorting and statistics; `int` admits fixnums and BigInts alike, and
+  ;; `i64 <: int` widens a `(list i64)` argument without a copy.
+  (type IntList (list int))
 
   ;; One table row of cells rendered via cell-str; stays gradual because mixed rows like `(list "a" 1)` infer
   ;; as heterogeneous lists that only unify with `(list any)`.
@@ -642,10 +643,17 @@
   (impl (Ord str)
     (def cmp ((x str) (y str)) -> i64 (str-cmp-loop x y 0 (len x) (len y))))
 
-  ;; Ascending numeric order over fixnums; BigInt payloads never reach it, because an `i64` parameter
-  ;; guard rejects values outside the 61-bit range (see `sort-ints`, which keeps integers gradual).
+  ;; Ascending numeric order over fixnums, the monomorphization `sort-ord` picks for a `(list i64)`.
   (impl (Ord i64)
     (def cmp ((x i64) (y i64)) -> i64
+      (cond
+        ((< x y) -1)
+        ((> x y) 1)
+        (t 0))))
+
+  ;; Ascending exact order over every integer, fixnum or BigInt, so one engine sorts unbounded magnitudes.
+  (impl (Ord int)
+    (def cmp ((x int) (y int)) -> i64
       (cond
         ((< x y) -1)
         ((> x y) 1)
@@ -702,31 +710,15 @@
   (def sort-strings ((xs StrList)) -> StrList
     (sort-ord xs))
 
-  ;; Merges two adjacent integer runs, keeping elements gradual: a scalar `i64` guard would reject the
-  ;; BigInt payloads this family sorts, so integers compare inline instead of through `Ord`'s `cmp`.
-  (def- merge-int-run ((xs IntList) (ys IntList) (nx i64) (ny i64) (acc IntList)) -> IntList
-    (cond
-      ((or (fx<= nx 0) (null xs)) (push-run ys ny acc))
-      ((or (fx<= ny 0) (null ys)) (push-run xs nx acc))
-      ((<= (car xs) (car ys)) (merge-int-run (cdr xs) ys (fx- nx 1) ny (cons (car xs) acc)))
-      (t (merge-int-run xs (cdr ys) nx (fx- ny 1) (cons (car ys) acc)))))
-
-  ;; Runs one bottom-up integer pass over adjacent width-w runs, leaving the pass output reversed in acc.
-  (def- merge-int-pass ((xs IntList) (w i64) (acc IntList)) -> IntList
-    (if (null xs)
-      acc
-      (let ((ys (drop-run xs w)))
-        (merge-int-pass (drop-run ys w) w (merge-int-run xs ys w w acc)))))
-
-  ;; Doubles the integer run width until one run spans the list, undoing each pass reversal as it goes.
-  (def- merge-int-rounds ((xs IntList) (w i64) (n i64)) -> IntList
-    (if (fx>= w n)
-      xs
-      (merge-int-rounds (rev-append (merge-int-pass xs w nil) nil) (fx* w 2) n)))
-
   ;; Stably sorts a list of exact integers (fixnums or BigInts) in ascending order in O(n log n) time and O(1) stack.
   (def sort-ints ((xs IntList)) -> IntList
-    (merge-int-rounds xs 1 (length xs)))
+    (sort-ord xs))
+
+  ;; Fixnum-preserving entry to the same engine, returning `(list i64)` where `sort-ints` would widen to
+  ;; `(list int)`. Separately compiled units must call this instead of `sort-ord`, which monomorphizes
+  ;; per type and so leaves no linkable symbol in a standalone `exp.str` unit.
+  (def sort-i64s ((xs (list i64))) -> (list i64)
+    (sort-ord xs))
 
   ;; Stably sorts a list of f64 values in ascending order (placing NaNs last) in O(n log n) time and O(1) stack.
   (def sort-f64s ((xs F64List)) -> F64List
@@ -748,7 +740,7 @@
       (uniq-sorted-loop (cdr xs) (car xs) (list (car xs)))))
 
   ;; Scans xs to find the minimum exact integer against running best.
-  (def- min-i64-loop ((xs IntList) best)
+  (def- min-i64-loop ((xs IntList) (best int)) -> int
     (if (null xs)
       best
       (let ((v (car xs)))
@@ -759,7 +751,7 @@
     (if (null xs) nil (min-i64-loop (cdr xs) (car xs))))
 
   ;; Scans xs to find the maximum exact integer against running best.
-  (def- max-i64-loop ((xs IntList) best)
+  (def- max-i64-loop ((xs IntList) (best int)) -> int
     (if (null xs)
       best
       (let ((v (car xs)))

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 190 fns, 9 structs | 105 effectful]
+// [Alien pure view (go) | 191 fns, 9 structs | 106 effectful]
 // effects: spawn=7
 package acr_http
 
@@ -321,9 +321,17 @@ func (HttpPoolCheckout) isHttpPoolCmd() {}
 
 type HttpPoolClaim struct {
 	ReplyTo AlPid[HttpPoolReply]
+	ClaimNonce int64
 }
 
 func (HttpPoolClaim) isHttpPoolCmd() {}
+
+type HttpPoolRelease struct {
+	ReplyTo AlPid[HttpPoolReply]
+	ClaimNonce int64
+}
+
+func (HttpPoolRelease) isHttpPoolCmd() {}
 
 type HttpPoolCheckin struct {
 	ReplyTo AlPid[HttpPoolReply]
@@ -361,6 +369,7 @@ type HttpPoolReply interface {
 type HttpPoolSocket struct {
 	From AlPid[HttpPoolCmd]
 	Nonce int64
+	ClaimNonce int64
 	Fd *int64
 }
 
@@ -5015,10 +5024,12 @@ func poolExpireEntries(entries []struct{ Head int64; Tail int64 }, now int64, st
 	}
 }
 
-// Unclaimed checkouts expire so a timed-out or dead caller cannot strand an idle socket.
-type HttpPoolPending = map[AlPid[HttpPoolReply]]struct{ Head int64; Tail int64 }
+// Unclaimed checkouts are retained until reconciliation, release, or sweep expiry.
+// Each pending entry stores #(fd deadline claim-nonce) keyed by caller PID.
+type HttpPoolPending = map[AlPid[HttpPoolReply]][]any
 
-// Reclaims unclaimed checkout replies once their monotonic deadline has passed.
+// Sweeps unclaimed checkouts 30 s after their deadline so queued claims have time to land.
+// Checkout reconciliation, explicit release and graceful stop still close immediately.
 // local
 // !caps: !io
 func poolExpirePending(pending HttpPoolPending, keys []AlPid[HttpPoolReply], now int64, stop bool) HttpPoolPending {
@@ -5026,8 +5037,8 @@ func poolExpirePending(pending HttpPoolPending, keys []AlPid[HttpPoolReply], now
 		return pending
 	} else {
 		entry := alGet(pending, alHead(keys))
-		if (alTruthy(stop) || (alTail(entry) <= now)) {
-			net.acrTcpClose(alHead(entry))
+		if (alTruthy(stop) || (alWrap((alAt(entry, 1) + 30000000000)) <= now)) {
+			net.acrTcpClose(alAt(entry, 0))
 			return poolExpirePending(alDel(pending, alHead(keys)), alTail(keys), now, stop)
 		} else {
 			return poolExpirePending(pending, alTail(keys), now, stop)
@@ -5076,14 +5087,32 @@ func poolExchange(fd int64, wire string, method string, timeoutMs int64) []any {
 	}
 }
 
+// Pops the first non-expired idle socket for an origin, closing any expired entries found.
+// local
+// !caps: !io
+func poolPopLive(entries []struct{ Head int64; Tail int64 }, now int64) struct{ Head *int64; Tail []struct{ Head int64; Tail int64 } } {
+	if (entries == nil) {
+		return alCons(nil, nil)
+	} else if (alTail(alHead(entries)) <= now) {
+		net.acrTcpClose(alHead(alHead(entries)))
+		return poolPopLive(alTail(entries), now)
+	} else {
+		return alCons(alHead(alHead(entries)), alTail(entries))
+	}
+}
+
 // Only manages idle ownership and statistics; no connect/read/write can stall other callers.
+// Full map sweeps run on idle timeout, every 64 messages, or on stats/stop; checkout and
+// full-origin checkin still enforce exact per-entry expiry and pending reconciliation immediately.
 // local
 // !caps: (!io !actors)
-func poolActorLoop(limit int64, idleNs int64, oldIdle HttpPoolIdle, oldPending HttpPoolPending, hits int64, misses int64) AlSym {
+func poolActorLoop(limit int64, idleNs int64, oldIdle HttpPoolIdle, oldPending HttpPoolPending, hits int64, misses int64, sweepCnt int64, seq int64) AlSym {
 	got := recvTimeout(1000)
 	now := net.acrMonotonicNs()
-	idle := poolExpireIdle(oldIdle, mapKeys(oldIdle), now, nil)
-	pending := poolExpirePending(oldPending, mapKeys(oldPending), now, nil)
+	sweepDue := ((got == nil) || (sweepCnt >= 63))
+	nextSweep := func() any { if alTruthy(sweepDue) { return 0 }; return alWrap((sweepCnt + 1)) }()
+	idle := func() any { if (alTruthy(sweepDue) && (alLen(oldIdle) > 0)) { return poolExpireIdle(oldIdle, mapKeys(oldIdle), now, nil) }; return oldIdle }()
+	pending := func() any { if (alTruthy(sweepDue) && (alLen(oldPending) > 0)) { return poolExpirePending(oldPending, mapKeys(oldPending), now, nil) }; return oldPending }()
 	__xar_m := func() any { if (got == nil) { return nil }; return alTail(got) }()
 	if __xar_v, ok := __xar_m.(HttpPoolCheckout); ok {
 		replyTo := __xar_v.ReplyTo
@@ -5095,33 +5124,66 @@ func poolActorLoop(limit int64, idleNs int64, oldIdle HttpPoolIdle, oldPending H
 		deadline := __xar_v.Deadline
 		_ = deadline
 		entries := alMapGetOr(idle, key, nil)
-		cached := func() any { if ((entries == nil) || (now >= deadline)) { return nil }; return alHead(entries) }()
+		popped := func() any { if ((entries == nil) || (now >= deadline)) { return alCons(nil, entries) }; return poolPopLive(entries, now) }()
+		cached := alHead(popped)
+		remEntries := alTail(popped)
 		rest := func() any {
-			if (cached == nil) {
+			if (entries == nil) {
 				return idle
-			} else if (alTail(entries) == nil) {
+			} else if (remEntries == nil) {
 				return alDel(idle, key)
+			} else if ((cached == nil) && (now >= deadline)) {
+				return idle
 			} else {
-				return alPut(idle, key, alTail(entries))
+				return alPut(idle, key, remEntries)
 			}
 		}()
+		prevPend := alMapGetOr(pending, replyTo, nil)
+		pending1 := func() any {
+			if (prevPend == nil) {
+				return pending
+			} else {
+				net.acrTcpClose(alAt(prevPend, 0))
+				return alDel(pending, replyTo)
+			}
+		}()
+		nextSeq := func() any { if (cached == nil) { return seq }; return alWrap((seq + 1)) }()
+		nextPending := func() any { if (cached == nil) { return pending1 }; return alPut(pending1, replyTo, []any{cached, deadline, nextSeq}) }()
 		send(
 			replyTo,
-			HttpPoolSocket{From: self(), Nonce: nonce, Fd: func() any { if (cached == nil) { return nil }; return alHead(cached) }()},
+			HttpPoolSocket{From: self(), Nonce: nonce, ClaimNonce: func() any { if (cached == nil) { return 0 }; return nextSeq }(), Fd: cached},
 		)
-		return poolActorLoop(
-			limit,
-			idleNs,
-			rest,
-			func() any { if (cached == nil) { return pending }; return alPut(pending, replyTo, alCons(alHead(cached), deadline)) }(),
-			hits,
-			misses,
-		)
+		return poolActorLoop(limit, idleNs, rest, nextPending, hits, misses, nextSweep, nextSeq)
 	}
 	if __xar_v, ok := __xar_m.(HttpPoolClaim); ok {
 		replyTo := __xar_v.ReplyTo
 		_ = replyTo
-		return poolActorLoop(limit, idleNs, idle, alDel(pending, replyTo), hits, misses)
+		claimNonce := __xar_v.ClaimNonce
+		_ = claimNonce
+		cur := alMapGetOr(pending, replyTo, nil)
+		return poolActorLoop(
+			limit,
+			idleNs,
+			idle,
+			func() any { if ((!(cur == nil)) && (alAt(cur, 2) == claimNonce)) { return alDel(pending, replyTo) }; return pending }(),
+			hits,
+			misses,
+			nextSweep,
+			seq,
+		)
+	}
+	if __xar_v, ok := __xar_m.(HttpPoolRelease); ok {
+		replyTo := __xar_v.ReplyTo
+		_ = replyTo
+		claimNonce := __xar_v.ClaimNonce
+		_ = claimNonce
+		cur := alMapGetOr(pending, replyTo, nil)
+		if ((!(cur == nil)) && (alAt(cur, 2) == claimNonce)) {
+			net.acrTcpClose(alAt(cur, 0))
+			return poolActorLoop(limit, idleNs, idle, alDel(pending, replyTo), hits, misses, nextSweep, seq)
+		} else {
+			return poolActorLoop(limit, idleNs, idle, pending, hits, misses, nextSweep, seq)
+		}
 	}
 	if __xar_v, ok := __xar_m.(HttpPoolCheckin); ok {
 		replyTo := __xar_v.ReplyTo
@@ -5137,8 +5199,19 @@ func poolActorLoop(limit int64, idleNs int64, oldIdle HttpPoolIdle, oldPending H
 		miss := __xar_v.Miss
 		_ = miss
 		entries := alMapGetOr(idle, key, nil)
-		retain := ((!(fd == nil)) && (idleNs > 0) && (alLen(entries) < limit))
-		nextIdle := func() any { if alTruthy(retain) { return alPut(idle, key, alCons(alCons(fd, alWrap((now + idleNs))), entries)) }; return idle }()
+		live := func() any { if ((!(fd == nil)) && (idleNs > 0) && (alLen(entries) >= limit)) { return poolExpireEntries(entries, now, nil) }; return entries }()
+		retain := ((!(fd == nil)) && (idleNs > 0) && (alLen(live) < limit))
+		nextIdle := func() any {
+			if alTruthy(retain) {
+				return alPut(idle, key, alCons(alCons(fd, alWrap((now + idleNs))), live))
+			} else if ((!(entries == nil)) && (live == nil)) {
+				return alDel(idle, key)
+			} else if ((!(entries == nil)) && (alLen(live) < alLen(entries))) {
+				return alPut(idle, key, live)
+			} else {
+				return idle
+			}
+		}()
 		if ((!(fd == nil)) && (!alTruthy(retain))) {
 			net.acrTcpClose(fd)
 		}
@@ -5150,6 +5223,8 @@ func poolActorLoop(limit int64, idleNs int64, oldIdle HttpPoolIdle, oldPending H
 			pending,
 			func() any { if alTruthy(hit) { return alWrap((hits + 1)) }; return hits }(),
 			func() any { if alTruthy(miss) { return alWrap((misses + 1)) }; return misses }(),
+			nextSweep,
+			seq,
 		)
 	}
 	if __xar_v, ok := __xar_m.(HttpPoolStats); ok {
@@ -5157,15 +5232,17 @@ func poolActorLoop(limit int64, idleNs int64, oldIdle HttpPoolIdle, oldPending H
 		_ = replyTo
 		nonce := __xar_v.Nonce
 		_ = nonce
+		sIdle := func() any { if ((!alTruthy(sweepDue)) && (alLen(idle) > 0)) { return poolExpireIdle(idle, mapKeys(idle), now, nil) }; return idle }()
+		sPending := func() any { if ((!alTruthy(sweepDue)) && (alLen(pending) > 0)) { return poolExpirePending(pending, mapKeys(pending), now, nil) }; return pending }()
 		send(
 			replyTo,
 			HttpPoolCounts{From: self(), Nonce: nonce, Counts: map[any]any{
 				alSym("hits"): hits,
 				alSym("misses"): misses,
-				alSym("idle"): poolIdleCount(idle, mapKeys(idle)),
+				alSym("idle"): poolIdleCount(sIdle, mapKeys(sIdle)),
 			}},
 		)
-		return poolActorLoop(limit, idleNs, idle, pending, hits, misses)
+		return poolActorLoop(limit, idleNs, sIdle, sPending, hits, misses, 0, seq)
 	}
 	if __xar_v, ok := __xar_m.(HttpPoolStop); ok {
 		replyTo := __xar_v.ReplyTo
@@ -5177,7 +5254,7 @@ func poolActorLoop(limit int64, idleNs int64, oldIdle HttpPoolIdle, oldPending H
 		send(replyTo, HttpPoolStopped{From: self(), Nonce: nonce})
 		return alSym("stopped")
 	}
-	return poolActorLoop(limit, idleNs, idle, pending, hits, misses)
+	return poolActorLoop(limit, idleNs, idle, pending, hits, misses, nextSweep, seq)
 }
 
 // Rejects caller-controlled framing and connection headers, including case aliases and lists.
@@ -5279,7 +5356,16 @@ func acrHttpPoolStart(maxIdlePerHost int64, idleTimeoutMs int64) AlPid[HttpPoolC
 	}()
 	return spawn(
 		func() any {
-			return poolActorLoop(maxIdlePerHost, alWrap((idleMs * 1000000)), map[any]any{}, map[any]any{}, 0, 0)
+			return poolActorLoop(
+				maxIdlePerHost,
+				alWrap((idleMs * 1000000)),
+				map[any]any{},
+				map[any]any{},
+				0,
+				0,
+				0,
+				0,
+			)
 		},
 		nil,
 	)
@@ -5320,16 +5406,20 @@ func poolRequestImpl[K any, U any](pool AlPid[HttpPoolCmd], host string, port in
 				_ = from
 				tag := __xar_v.Nonce
 				_ = tag
+				claimNonce := __xar_v.ClaimNonce
+				_ = claimNonce
 				fd := __xar_v.Fd
 				_ = fd
 				if (alEqual(from, pool) && (tag == nonce)) {
-					if (net.acrMonotonicNs() >= deadline) {
+					if (net.acrMonotonicNs() >= alWrap((deadline - 50000000))) {
 						if (!(fd == nil)) {
-							net.acrTcpClose(fd)
+							send(pool, HttpPoolRelease{ReplyTo: self(), ClaimNonce: claimNonce})
 						}
 						return nil
 					} else {
-						send(pool, HttpPoolClaim{ReplyTo: self()})
+						if (!(fd == nil)) {
+							send(pool, HttpPoolClaim{ReplyTo: self(), ClaimNonce: claimNonce})
+						}
 						return poolCallerExchange(pool, key, fd, host, port, method, wire, ioMs)
 					}
 				}

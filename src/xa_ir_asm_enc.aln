@@ -48,13 +48,14 @@
     (5 6)
     ((6 8 52 53 54 68 75) 2)
     ((7 9 69 79 80 92 93) 5)
-    ((10 11 12 31 32 33) (xa-aluri-size (nth 2 ins)))
+    ((10 11 12 31 32 33) (xa-aluri-size (nth 1 ins) (nth 2 ins)))
     (13 (xa-testri-size (nth 1 ins) (nth 2 ins)))
     ((15 16 17) 7)
     ((18 19) (fx+ 1 (xa-reg-hi (nth 1 ins))))
     (20 (xa-pushi-size (nth 1 ins)))
     (21 1)
-    ((34 35 36 37 76 78 139) 4)
+    ((34 35 36) (xa-shiftri-size (nth 2 ins)))
+    ((37 76 78 139) 4)
     (38 (fx+ 3 (xa-mem-tail-len (nth 2 ins) (nth 3 ins))))
     (40 (fx+ 3 (xa-idx-disp-tail-len (nth 2 ins) (xa-idx-disp ins))))
     ((41 43 45) (fx+ 2 (xa-idx-disp-tail-len (nth 1 ins) (xa-idx-disp ins))))
@@ -68,7 +69,7 @@
     ((70 71) 9)
     ((72 74) (fx+ 4 (xa-mem-tail-len (nth 1 ins) (nth 2 ins))))
     (73 (fx+ 3 (xa-mem-tail-len (nth 1 ins) (nth 2 ins))))
-    (77 (xa-aluri-size (nth 3 ins)))
+    (77 (xa-imm8-or32-size (nth 3 ins)))
     (81
       (let ((tl (xa-mem-tail-len (nth 2 ins) (nth 3 ins))))
         (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) (fx+ 4 tl) (fx+ 3 tl))))
@@ -133,8 +134,15 @@
     ((fx<= dst 3) 3)
     (t 4)))
 
-;; Return exact byte size of REX.W ALU r64, imm (4 bytes for sign-extended i8, else 7 for i32).
-(def xa-aluri-size (imm) (if (xa-i8-fits imm) 4 7))
+;; Size immediate encodings with ModR/M and either a sign-extended byte or a full imm32.
+(def xa-imm8-or32-size (imm) (if (xa-i8-fits imm) 4 7))
+
+;; Wide immediates targeting RAX can use the accumulator opcode without a ModR/M byte.
+(def xa-aluri-size (dst imm)
+  (cond ((xa-i8-fits imm) 4) ((fx= dst 0) 6) (t 7)))
+
+;; x86 has an implicit-one immediate shift encoding that omits the count byte.
+(def xa-shiftri-size (cnt) (if (fx= cnt 1) 3 4))
 
 ;; Map register-register ALU/compare/test IR opcodes to their primary x86-64 opcode byte.
 (def xa-alu-rr-opcode (op)
@@ -973,11 +981,12 @@
          (mrm (xa-modrm 3 (xa-reg-lo dst) (xa-reg-lo src))))
     (cons (xa-pk4 rex 15 175 mrm) acc)))
 
-;; Encode 64-bit immediate shift (REX.W 0xC1 /ext imm8).
+;; Encode 64-bit immediate shift, using 0xD1 with an implicit count of one.
 (def xa-enc-shiftr-raw (op dst cnt acc)
   (let* ((rex (xa-rex 1 0 0 (xa-reg-hi dst)))
          (mrm (xa-modrm 3 (xa-shift-ext op) (xa-reg-lo dst))))
-    (cons (xa-pk4 rex 193 mrm cnt) acc)))
+    (if (fx= cnt 1) (cons (xa-pk3 rex 209 mrm) acc)
+      (cons (xa-pk4 rex 193 mrm cnt) acc))))
 
 ;; Encode 64-bit 0xF7 unary/wide-mul/div ops (not, neg, mul, imul, div, idiv).
 (def xa-enc-unary-raw (op dst acc)
@@ -1001,13 +1010,15 @@
     ((fx<= dst 7) (cons (xa-pk4 64 246 (xa-modrm 3 0 dst) imm) acc))
     (t (cons (xa-pk4 65 246 (xa-modrm 3 0 (xa-reg-lo dst)) imm) acc))))
 
-;; Encode 64-bit ALU/cmp r64, imm using 0x83 (sign-extended i8) or 0x81 (i32).
+;; Prefer the sign-extended imm8 form, then the shorter accumulator imm32 form when available.
 (def xa-enc-aluri-raw (op dst imm acc)
   (let* ((rex (xa-rex 1 0 0 (xa-reg-hi dst)))
-         (mrm (xa-modrm 3 (xa-alu-ri-ext op) (xa-reg-lo dst))))
-    (if (xa-i8-fits imm)
-      (cons (xa-pk4 rex 131 mrm imm) acc)
-      (cons (xa-pk3-u32 rex 129 mrm (xa-chk-i32 imm "alu-ri")) acc))))
+         (ext (xa-alu-ri-ext op))
+         (mrm (xa-modrm 3 ext (xa-reg-lo dst))))
+    (cond
+      ((xa-i8-fits imm) (cons (xa-pk4 rex 131 mrm imm) acc))
+      ((fx= dst 0) (cons (xa-pk2-u32 rex (fx+ 5 (fxshl ext 3)) (xa-chk-i32 imm "alu-ri")) acc))
+      (t (cons (xa-pk3-u32 rex 129 mrm (xa-chk-i32 imm "alu-ri")) acc)))))
 
 ;; Assembler pass 1: walk numeric IR computing exact section size and recording label addresses.
 ;; Return nil on a symbolic opcode so callers with mixed input can normalize and retry.
@@ -1145,19 +1156,19 @@
             (xa-pass1-align-loop (cdr insts) (fx+ pos sz) vbase (fx+ acnt 1) tbl)
             (xa-pass1-align-loop (cdr insts) (fx+ pos sz) vbase acnt tbl)))))))
 
-;; Conservatively prove a branch fits in rel8 even if intervening align directives add up to 15 bytes each.
-(def xa-can-short-br-p (lbl va acnt tbl)
+;; Bound rel8 using the full signed range, accounting for the branch's own shrink on forward edges.
+;; Intervening instructions never grow; each alignment directive can add at most 15 bytes.
+(def- xa-rel8-span-p (dst pos aligns near-size)
+  (let* ((gap (fx- dst pos)) (pad (fx* (xa-abs-val aligns) 15)))
+    (if (fx> gap 0)
+      (fx<= (fx+ (fx- gap near-size) pad) 127)
+      (fx<= (fx+ (fx- 2 gap) pad) 128))))
+
+;; Test a branch's short displacement against the pre-relaxation label table.
+(def xa-can-short-br-p (lbl va acnt tbl near-size)
   (let ((info (xa-sb-get-val lbl tbl)))
-    (if (null info)
-      nil
-      (let* ((dstva (car info))
-             (dstac (cdr info))
-             (delta (fx- (fx- dstva va) 2))
-             (dist (xa-abs-val delta))
-             (ddelta (fx- dstac acnt))
-             (dac (xa-abs-val ddelta))
-             (pad (fx* dac 15)))
-        (fx<= (fx+ dist pad) 120)))))
+    (and (not (null info))
+         (xa-rel8-span-p (car info) va (fx- (cdr info) acnt) near-size))))
 
 ;; Single-pass branch relaxation: shrink qualifying jmp/jcc to 2-byte short forms while recording final label vaddrs.
 (def xa-relax-pass1-loop (insts oldp newp vbase acnt tbla tbl1 acc)
@@ -1175,9 +1186,9 @@
         (t
          (let ((va (fx+ vbase oldp)))
            (cond
-             ((and (fx= op 5) (xa-can-short-br-p (nth 2 ins) va acnt tbla))
+             ((and (fx= op 5) (xa-can-short-br-p (nth 2 ins) va acnt tbla 6))
               (xa-relax-pass1-loop (cdr insts) (fx+ oldp 6) (fx+ newp 2) vbase acnt tbla tbl1 (cons (list 6 (nth 1 ins) (nth 2 ins)) acc)))
-             ((and (fx= op 7) (xa-can-short-br-p (nth 1 ins) va acnt tbla))
+             ((and (fx= op 7) (xa-can-short-br-p (nth 1 ins) va acnt tbla 5))
               (xa-relax-pass1-loop (cdr insts) (fx+ oldp 5) (fx+ newp 2) vbase acnt tbla tbl1 (cons (list 8 (nth 1 ins)) acc)))
              (t
               (let ((sz (xa-inst-size ins oldp)))
@@ -1195,9 +1206,37 @@
          (nsz (xa-align8-pad newp)))
     (xa-relax-pass1-loop rem (fx+ oldp osz) (fx+ newp nsz) vbase (fx+ acnt 1) tbla tbl1 (cons ins acc))))
 
+;; A straight-line immediate load or self-XOR already supplies the exact qword for a TC store.
+;; Never look past a label (alternate entry), nor change an out-of-range immediate diagnostic.
+(def- xa-x64-tc-store-src (prev ins)
+  (let ((imm (nth 2 ins)) (op (car prev)))
+    (cond
+      ((and (eq op 4) (equal (nth 2 prev) imm) (xa-i32-fits imm)) (cadr prev))
+      ((and (or (eq op 27) (eq op 163)) (eq imm 0) (eq (cadr prev) (nth 2 prev))) (cadr prev))
+      (t nil))))
+
+;; Copy just the prefix leading up to a rewrite. The unchanged tail can be shared with the original IR.
+(def- xa-x64-compact-tc-prefix (xs end acc)
+  (if (eq xs end) acc (xa-x64-compact-tc-prefix (cdr xs) end (cons (car xs) acc))))
+
+;; Replace immediate TC stores after existing producers, saving four bytes without new instructions or clobbers.
+(def- xa-x64-compact-tc-loop (xs prev start acc)
+  (cond
+    ((null xs) (xa-rev-prepend acc start))
+    ((eq (caar xs) 150)
+     (let ((reg (xa-x64-tc-store-src prev (car xs))))
+       (if (null reg)
+         (xa-x64-compact-tc-loop (cdr xs) (car xs) start acc)
+         (xa-x64-compact-tc-loop (cdr xs) (car xs) (cdr xs)
+           (cons (list 71 (cadr (car xs)) reg) (xa-x64-compact-tc-prefix start xs acc))))))
+    (t (xa-x64-compact-tc-loop (cdr xs) (car xs) start acc))))
+
+;; Compact numeric x86 code after the IR optimizers and ABI checks, before sizing and relocations.
+(def xa-x64-compact-tc-stores (insts) (xa-x64-compact-tc-loop insts nil insts nil))
+
 ;; Normalize, pre-measure, and relax a code IR chunk into final size, label table, and shrunk IR.
 (def xa-relax-code-chunk (insts startpos vbase seedtbl)
-  (let* ((ninsts (xa-norm-insts insts))
+  (let* ((ninsts (xa-x64-compact-tc-stores (xa-norm-insts insts)))
          (p1a (xa-pass1-align-loop ninsts startpos vbase 0 nil)))
     (xa-relax-pass1-loop ninsts startpos startpos vbase 0 (cdr p1a) seedtbl nil)))
 
@@ -1301,20 +1340,14 @@
     (fxor (fxshl pos 20) acnt)
     (cons pos acnt)))
 
-;; Conservatively tests whether a branch can relax to a 2-byte `rel8` encoding, adding 15 bytes per
-;; intervening align directive and requiring total distance <= 120.
-(def xa-can-short-br-pos-p (lbl pos acnt tbl)
+;; Apply the same rel8 bound to the compact streaming label table.
+(def xa-can-short-br-pos-p (lbl pos acnt tbl near-size)
   (let ((info (xa-lbl-get-val lbl tbl)))
     (if (null info)
       nil
       (let* ((dstp (if (pairp info) (car info) (fxshr info 20)))
-             (dstac (if (pairp info) (cdr info) (fxand info 1048575)))
-             (delta (fx- (fx- dstp pos) 2))
-             (dist (if (fx< delta 0) (fx- 0 delta) delta))
-             (ddelta (fx- dstac acnt))
-             (dac (if (fx< ddelta 0) (fx- 0 ddelta) ddelta))
-             (pad (fx* dac 15)))
-        (fx<= (fx+ dist pad) 120)))))
+             (dstac (if (pairp info) (cdr info) (fxand info 1048575))))
+        (xa-rel8-span-p dstp pos (fx- dstac acnt) near-size)))))
 
 ;; Fused pass-1 scan over one function's numeric IR. The public cursor is a byte run since the last event;
 ;; the inner loop keeps the run's origin fixed and only computes its length when it records an event.
@@ -1371,7 +1404,7 @@
              (cons (cons (fxor (fxshl (fx- pos origin) 6) 7) (cons pa lbl)) evts) (fxor meta 1))))
         (9 (xa-stream-pass1-align-cursor rest (fx+ pos 5) origin evts meta))
         ((10 11 12 31 32 33)
-         (let* ((imm (car (cdr (cdr ins)))) (sz (if (and (fx>= imm -128) (fx<= imm 127)) 4 7)))
+         (let* ((args (cdr ins)) (sz (xa-aluri-size (car args) (cadr args))))
            (xa-stream-pass1-align-cursor rest (fx+ pos sz) origin evts meta)))
         (13
          (let* ((t1 (cdr ins)) (sz (xa-testri-size (car t1) (car (cdr t1)))))
@@ -1381,7 +1414,8 @@
          (let ((sz (if (fx>= (car (cdr ins)) 8) 2 1)))
            (xa-stream-pass1-align-cursor rest (fx+ pos sz) origin evts meta)))
         (21 (xa-stream-pass1-align-cursor rest (fx+ pos 1) origin evts meta))
-        ((34 35 36 37) (xa-stream-pass1-align-cursor rest (fx+ pos 4) origin evts meta))
+        ((34 35 36) (xa-stream-pass1-align-cursor rest (fx+ pos (xa-shiftri-size (nth 2 ins))) origin evts meta))
+        (37 (xa-stream-pass1-align-cursor rest (fx+ pos 4) origin evts meta))
         ((50 51)
          (let ((next (fx+ pos (if (fx= op 51) (xa-align16-pad pos) (xa-align8-pad pos)))))
            (xa-stream-pass1-align-cursor rest next next
@@ -1454,13 +1488,13 @@
             (5
              (let ((oldp (if (pairp pa) (car pa) (fxshr pa 20)))
                    (acnt (if (pairp pa) (cdr pa) (fxand pa 1048575))))
-               (if (xa-can-short-br-pos-p lbl oldp acnt tbla)
+               (if (xa-can-short-br-pos-p lbl oldp acnt tbla 6)
                  (xa-relax-fn-events rest (fx+ p0 2) vbase tbla usemap gtbl ltbl (cons t brflags))
                  (xa-relax-fn-events rest (fx+ p0 6) vbase tbla usemap gtbl ltbl (cons nil brflags)))))
             (else
              (let ((oldp (if (pairp pa) (car pa) (fxshr pa 20)))
                    (acnt (if (pairp pa) (cdr pa) (fxand pa 1048575))))
-               (if (xa-can-short-br-pos-p lbl oldp acnt tbla)
+               (if (xa-can-short-br-pos-p lbl oldp acnt tbla 5)
                  (xa-relax-fn-events rest (fx+ p0 2) vbase tbla usemap gtbl ltbl (cons t brflags))
                  (xa-relax-fn-events rest (fx+ p0 5) vbase tbla usemap gtbl ltbl (cons nil brflags)))))))
         (let* ((op (fxand ev 63))
@@ -1581,12 +1615,9 @@
          (let ((lbl (car (cdr ins))))
            (xa-stream-fn-pass2-loop rest (fx+ va 5) gtbl ltbl brflags (xa-stream-enc-rel5 232 lbl va (if (numberp lbl) ltbl gtbl) acc))))
         ((10 11 12 31 32 33)
-         (let* ((t1 (cdr ins)) (dst (car t1)) (imm (car (cdr t1)))
-                (rex (xa-rex-b (xa-reg-hi dst)))
-                (mrm (xa-modrm 3 (xa-alu-ri-ext op) (xa-reg-lo dst))))
-           (if (and (fx>= imm -128) (fx<= imm 127))
-             (xa-stream-fn-pass2-loop rest (fx+ va 4) gtbl ltbl brflags (cons (fxor 288230376151745280 (fxor rex (fxor (fxshl mrm 16) (fxshl (fxand imm 255) 24)))) acc))
-             (xa-stream-fn-pass2-loop rest (fx+ va 7) gtbl ltbl brflags (cons (fxor 504403158265528576 (fxor rex (fxor (fxshl mrm 16) (fxshl (fxand (xa-chk-i32 imm "alu-ri") 4294967295) 24)))) acc)))))
+         (let* ((args (cdr ins)) (dst (car args)) (imm (cadr args)))
+           (xa-stream-fn-pass2-loop rest (fx+ va (xa-aluri-size dst imm)) gtbl ltbl brflags
+             (xa-enc-aluri-raw op dst imm acc))))
         (13
          (let* ((t1 (cdr ins)) (dst (car t1)) (imm (car (cdr t1))))
            (if (and (>= imm 0) (<= imm 127))
@@ -1623,11 +1654,9 @@
            (xa-stream-fn-pass2-loop rest (fx+ va 3) gtbl ltbl brflags
              (cons (xa-enc-rr-word (xa-alu-rr-opcode op) (car fields) (car (cdr fields))) acc))))
         ((34 35 36)
-         (let* ((t1 (cdr ins)) (dst (car t1)) (cnt (car (cdr t1)))
-                (ext (case op (34 4) (35 5) (else 7)))
-                (rex (xa-rex-b (xa-reg-hi dst)))
-                (mrm (xa-modrm 3 ext (xa-reg-lo dst))))
-           (xa-stream-fn-pass2-loop rest (fx+ va 4) gtbl ltbl brflags (cons (fxor 288230376151761152 (fxor rex (fxor (fxshl mrm 16) (fxshl (fxand cnt 255) 24)))) acc))))
+         (let* ((args (cdr ins)) (dst (car args)) (cnt (cadr args)))
+           (xa-stream-fn-pass2-loop rest (fx+ va (xa-shiftri-size cnt)) gtbl ltbl brflags
+             (xa-enc-shiftr-raw op dst cnt acc))))
         (37
          (let ((t1 (cdr ins)))
            (xa-stream-fn-pass2-loop rest (fx+ va 4) gtbl ltbl brflags (xa-enc-imulrr-raw (car t1) (car (cdr t1)) acc))))
@@ -1706,7 +1735,8 @@
 
 ;; Relax and stream-encode one function's IR without polluting the global label table with numeric local labels.
 (def xa-stream-add-fn-ir (insts vbase sst)
-  (xa-stream-add-fn-ir-norm insts (car sst) vbase (nth 1 sst) (nth 2 sst)))
+  (xa-stream-add-fn-ir-norm (xa-x64-compact-tc-stores (xa-norm-insts insts))
+    (car sst) vbase (nth 1 sst) (nth 2 sst)))
 
 ;; Resolves reversed XAO chunk relocations against the final label table into an `i64-vec` of
 ;; `(fwd-idx, packed-rel32)` patches, failing on unknown labels or `i32` overflow.
@@ -2206,7 +2236,9 @@
 
 ;; Assemble x86-64 code/data IR, selecting the payload representation after encoding the packed chunks.
 (def- xa-emit-x64-obj-bundle-format (code-insts data-insts bss-size global-defs ext-syms opts flat-p)
-  (let* ((ncode (xa-norm-insts code-insts))
+  (let* ((ncode0 (xa-norm-insts code-insts))
+         ;; Same-section offsets survive linking, including a PIE load bias. Externals stay rel32/PLT32.
+         (ncode (if flat-p (nth 2 (xa-relax-code-chunk ncode0 0 0 nil)) ncode0))
          (ndata (xa-norm-insts data-insts))
          (cp1 (xa-obj-x64-pass1 ncode 0 (map) nil))
          (text-sz (nth 0 cp1))

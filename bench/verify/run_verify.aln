@@ -3700,6 +3700,16 @@
                    (list "missing-ir-log" "ir_fail" "ir_dup" "ir_dup_skip" "ir_skip_bad" "ir_none" "ir_link")
                    ok))
              (ok (rv-st-check-good-ir-logs tdir (list "ir_ok" "ir_skip_ok") ok))
+             ;; Wave 63 regression: --verify-acr-file runs the --lean binary it is given (a stub that prints a marker and
+             ;; fails), never whichever lean sh/find-lean would locate, so a lean outside the search path still works;
+             ;; a world-writable stub fails tool discovery's checks and is refused.
+             (fake-lean (sh/path-join tdir "fake-lean"))
+             (ww-lean (sh/path-join tdir "ww-lean"))
+             (fake-acr (sh/path-join tdir "fake_lean_acr.lean"))
+             (_ (sh/write-atomic fake-lean "#!/bin/sh\necho alien-fake-lean-ran\nexit 3\n" 493))
+             (_ (sh/write-atomic ww-lean "#!/bin/sh\necho alien-fake-lean-ran\nexit 3\n" 493))
+             (_ (sh/chmod "777" ww-lean))
+             (_ (rv-try-write-file fake-acr "namespace FakeLean\ntheorem t : True := trivial\nend FakeLean\n"))
              (ok (rv-st-check-cli-exit2 self-exe
                    (list (cons "--bogus-flag" (list "--bogus-flag"))
                          (cons "--lean-selftest-log" (list "--lean-selftest-log"))
@@ -3713,8 +3723,19 @@
                          (cons "--ir-verify-log ''" (list "--ir-verify-log" ""))
                          (cons "--verify-acr-file" (list "--verify-acr-file"))
                          (cons "--verify-acr-file=" (list "--verify-acr-file="))
-                         (cons "--verify-acr-file ''" (list "--verify-acr-file" "")))
+                         (cons "--verify-acr-file ''" (list "--verify-acr-file" ""))
+                         (cons "--lean" (list "--lean"))
+                         (cons "--lean ''" (list "--lean" "" "--scan-lean-file" f-none))
+                         (cons "--lean <non-executable file>" (list "--lean" f-none "--scan-lean-file" f-none))
+                         ;; A relative path is refused even when it resolves to a safe executable from any directory.
+                         (cons "--lean <relative path>"
+                               (list "--lean" (cat (s/repeat "../" 64) (sub fake-lean 1 (len fake-lean)))
+                                     "--scan-lean-file" f-none))
+                         (cons "--lean <world-writable file>" (list "--lean" ww-lean "--scan-lean-file" f-none)))
                    ok))
+             (fl (sh/exec-cmd (list self-exe "--verify-acr-file" fake-acr "--lean" fake-lean) ""))
+             (ok (rv-st-check ok (and (fx= (at fl 0) 1) (s/contains (cat (at fl 1) (at fl 2)) "alien-fake-lean-ran"))
+                   "--verify-acr-file must run the --lean binary it is given"))
              ;; Adversarial Lean stripper & axiom scanner regressions (C1, C2, H1)
              (c1-src (cat "def c : Char := '«' def s := \"»\"\n"
                           "axiom forged_ax : False\n"
@@ -6152,8 +6173,8 @@
 ;; `lean -DwarningAsError=true` on that snapshot under a bounded timeout (`VERIFY_STEP_TIMEOUT`, default 300s).
 ;; When a file declares public theorems without explicit `#print axioms` commands, synthetic `#print axioms _root_.<t>`
 ;; commands are appended to the snapshot so every public theorem's kernel axiom footprint is verified.
-;; Returns the process exit code.
-(def rv-run-verify-acr-file (path) (!io !fs !exec !try)
+;; lean-opt is the `--lean` binary to run (nil: the first lean sh/find-lean locates). Returns the process exit code.
+(def rv-run-verify-acr-file (path lean-opt) (!io !fs !exec !try)
   (let ((rd (rv-read-nonlink-file path)))
     (if (not (car rd))
       (progn (print-err (cat "[REJECT] " path ": " (cdr rd))) 1)
@@ -6165,7 +6186,7 @@
                     g)))
         (if (not (eq (car cov) 'ok))
           (progn (print-err (cat "[REJECT] " (cdr cov))) 1)
-          (let ((lean-bin (sh/find-lean)))
+          (let ((lean-bin (if (null lean-opt) (sh/find-lean) lean-opt)))
             (if (null lean-bin)
               (progn (print-err (cat "[REJECT] " label ": lean not found")) 1)
               (let ((snap-dir (sh/mktemp-dir "alien_acr_snap")))
@@ -6210,6 +6231,7 @@
                   (list "audit-lean-file" 'str nil nil "Statically audit one Lean 4 proof file against the proof gate and exit 1 if it is rejected")
                   (list "scan-lean-file" 'str nil nil "Statically scan one Lean 4 file with no axiom reports: the audit without coverage, and no macro")
                   (list "verify-acr-file" 'str nil nil "Verify one ACR proof file for make verify-acr: the static gate, then lean -DwarningAsError=true with exit 0 and no output but the file's own axiom reports")
+                  (list "lean" 'str nil nil "Lean 4 binary for --verify-acr-file and the full run (default: the first lean sh/find-lean locates)")
                   (list "lean-selftest-log" 'str nil nil "Reuse a verified alien-lean --self-test log file")
                   (list "ir-verify-log" 'str nil nil "Reuse a verified alien-ir-verify --self-test log file")))
          (parsed (cli/parse-args args specs)))
@@ -6217,7 +6239,7 @@
       ((not (cli/ok-p parsed))
        (progn
          (print-err (cat "ERROR: " (cdr parsed)))
-         (print-err "usage: run_verify.aln [--lean-selftest-log FILE] [--ir-verify-log FILE] [--audit-lean-file FILE] [--scan-lean-file FILE] [--verify-acr-file FILE] [--summary-selftest]")
+         (print-err "usage: run_verify.aln [--lean-selftest-log FILE] [--ir-verify-log FILE] [--audit-lean-file FILE] [--scan-lean-file FILE] [--verify-acr-file FILE] [--lean FILE] [--summary-selftest]")
          2))
       ((get (cdr parsed) "help")
        (progn
@@ -6226,7 +6248,7 @@
       ((not (null (get (cdr parsed) "_pos")))
        (progn
          (print-err (cat "ERROR: unknown argument '" (car (get (cdr parsed) "_pos")) "'"))
-         (print-err "usage: run_verify.aln [--lean-selftest-log FILE] [--ir-verify-log FILE] [--audit-lean-file FILE] [--scan-lean-file FILE] [--verify-acr-file FILE] [--summary-selftest]")
+         (print-err "usage: run_verify.aln [--lean-selftest-log FILE] [--ir-verify-log FILE] [--audit-lean-file FILE] [--scan-lean-file FILE] [--verify-acr-file FILE] [--lean FILE] [--summary-selftest]")
          2))
       (t
        (let* ((opts (cdr parsed))
@@ -6234,6 +6256,7 @@
               (audit-file (get opts "audit-lean-file"))
               (scan-file (get opts "scan-lean-file"))
               (acr-file (get opts "verify-acr-file"))
+              (lean-opt (get opts "lean"))
               (ir-ver-log (get opts "ir-verify-log")))
          (cond
            ((and (not (null lean-st-log)) (fx= (len lean-st-log) 0))
@@ -6246,12 +6269,17 @@
             (progn (print-err "ERROR: --scan-lean-file requires a non-empty file path") 2))
            ((and (not (null acr-file)) (fx= (len acr-file) 0))
             (progn (print-err "ERROR: --verify-acr-file requires a non-empty file path") 2))
+           ((and (not (null lean-opt)) (not (s/starts-with lean-opt "/")))
+            (progn (print-err (cat "ERROR: --lean needs an absolute path, got '" lean-opt "'")) 2))
+           ((and (not (null lean-opt)) (not (sh/safe-exe-p lean-opt)))
+            (progn (print-err (cat "ERROR: --lean '" lean-opt "' is not an executable file passing the ownership and "
+                                   "permission checks of sh/find-lean")) 2))
            ((not (null audit-file))
             (rv-run-audit-lean-file audit-file nil))
            ((not (null scan-file))
             (rv-run-audit-lean-file scan-file t))
            ((not (null acr-file))
-            (rv-run-verify-acr-file acr-file))
+            (rv-run-verify-acr-file acr-file lean-opt))
            ((get opts "summary-selftest")
             (rv-run-summary-selftest self-exe))
            (t
@@ -6268,7 +6296,7 @@
                        (cpus (sh/nproc))
                        (verify-jobs (rv-detect-verify-jobs env-map cpus))
                        (step-timeout (rv-detect-step-timeout env-map))
-                       (lean-bin (sh/find-lean))
+                       (lean-bin (if (null lean-opt) (sh/find-lean) lean-opt))
                        (lean-ver (if (null lean-bin)
                                    ""
                                    (let* ((vr (sh/exec-cmd (list lean-bin "--version") ""))

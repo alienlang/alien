@@ -6444,9 +6444,9 @@ func xaFeScanFormB(hd any, hn any, args any, istop any, rem any, flags any) any 
 		f2 := xaFeFlagSet(f1, 1, alAnd(alEqual((f1 & 1), 0), func() any { return xaNvlHasVec(args) }))
 		return xaFeScanLoop(rem, f2)
 	} else if (alTruthy(istop) && alEqual(hn, "trait")) {
-		_dok := xaChkDeclLoop(xaChkPushList(args, nil))
 		f1 := xaFeFlagSet(flags, 4, true)
-		return xaFeScanLoop(rem, f1)
+		f2 := xaFeFlagSet(f1, 1, alAnd(alEqual((f1 & 1), 0), func() any { return xaNvlHasVec(args) }))
+		return xaFeScanLoop(xaChkTraitArgs(args, rem), f2)
 	} else if (alTruthy(istop) && alEqual(hn, "impl")) {
 		if pairp(args) {
 			_dok := xaChkDeclLoop([]any{alHead(args)})

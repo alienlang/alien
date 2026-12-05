@@ -15,6 +15,9 @@ XEOF
     %Lp*) o="$o$(printf %o $((m & 511)))"; f=${f#%Lp};;
     %Xp*) o="$o$(printf %x $m)"; f=${f#%Xp};;
     %Sp*) o="$o$A"; f=${f#%Sp};;
+    %HT*) case $A in
+        -*) kind='Regular File';; d*) kind=Directory;; l*) kind='Symbolic Link';; *) kind=Other;;
+      esac; o="$o$kind"; f=${f#%HT};;
     %Sm*) o="${o}m$y"; f=${f#%Sm};;
     %Sc*) o="${o}c$z"; f=${f#%Sc};;
     %l*) o="$o$h"; f=${f#%l};;

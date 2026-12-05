@@ -1064,10 +1064,10 @@
          (gcc-bin (cond ((stringp g1) g1)
                         ((stringp g2) g2)
                         (t (error "no C compiler found for guard-page test"))))
-         (c1 (sh/which "clang.par"))
+         (c1 (sh/getenv "ALIEN_ML_SAN_CC"))
          (c2 (sh/which "clang"))
-         (clang-bin (cond ((stringp c1) c1)
-                          ((stringp c2) c2)
+         (clang-bin (cond ((and (stringp c1) (fx> (len c1) 0) (sh/file-p c1)) c1)
+                          ((and (stringp c2) (fx> (len c2) 0) (sh/file-p c2)) c2)
                           (t ""))))
     (progn
       (run-guard-cc! tmp "gcc" gcc-bin)

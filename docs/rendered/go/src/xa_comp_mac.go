@@ -11688,8 +11688,7 @@ func xaChkInternalFormB(hd any, hn any, args any, istop any, rem any, allowStash
 	} else if alTruthy(xaChkBadOpHeadOpts(hn, allowStash)) {
 		panic(alCat("Forbidden internal compiler op in user code: ", alStr(hd)))
 	} else if (alTruthy(istop) && alEqual(hn, "trait")) {
-		_dok := xaChkDeclLoop(xaChkPushList(args, nil))
-		return xaCheckInternalLoop(rem, allowStash)
+		return xaCheckInternalLoop(xaChkTraitArgs(args, rem), allowStash)
 	} else if (alTruthy(istop) && alEqual(hn, "impl")) {
 		if pairp(args) {
 			_dok := xaChkDeclLoop([]any{alHead(args)})
