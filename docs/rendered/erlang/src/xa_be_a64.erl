@@ -12360,7 +12360,8 @@ xa_be_a64_rt_fixed_arity_1(RtName) ->
                     (RtName =:= "rt_b_u8_vec_ref") orelse
                     (RtName =:= "rt_b_unix_write") orelse
                     (RtName =:= "rt_b_write_file") orelse
-                    (RtName =:= "rt_call_clo_vec")) of
+                    (RtName =:= "rt_call_clo_vec") orelse
+                    (RtName =:= "rt_ffi_free_buf")) of
                     true -> 2;
                     false -> case ((RtName =:= "rt_b_u8_vec_set") orelse
                         (RtName =:= "rt_fbip_map_put") orelse
@@ -12388,6 +12389,7 @@ xa_be_a64_rt_fixed_arity_1(RtName) ->
                 (RtName =:= "rt_b_sys_readdir") orelse
                 (RtName =:= "rt_b_unix_accept") orelse
                 (RtName =:= "rt_b_unix_listen") orelse
+                (RtName =:= "rt_ffi_alloc_buf") orelse
                 (RtName =:= "rt_unwind_return")) of
                 true -> 1;
                 false -> case ((RtName =:= "rt_b_append_file") orelse
@@ -12488,7 +12490,9 @@ xa_be_a64_rt_fixed_arity_1(RtName) ->
                     (RtName =:= "rt_b_map_get_sym_raw") orelse
                     (RtName =:= "rt_b_map_has_sym_raw")) of
                     true -> 2;
-                    false -> case ((RtName =:= "rt_b_bytes_find_byte") orelse (RtName =:= "rt_b_bytes_patch_u32")) of
+                    false -> case ((RtName =:= "rt_b_bytes_find_byte") orelse
+                        (RtName =:= "rt_b_bytes_patch_u32") orelse
+                        (RtName =:= "rt_b_sys_fd_read_ptr")) of
                         true -> 3;
                         false -> case (RtName =:= "rt_map_get_str_range") of
                             true -> 4;
@@ -12504,7 +12508,7 @@ xa_be_a64_rt_fixed_arity_1(RtName) ->
             (RtName =:= "rt_b_symbol_to_string") orelse
             (RtName =:= "rt_b_u8_vec_from_list")) of
             true -> 1;
-            false -> case (RtName =:= "rt_b_bytes_write_file") of
+            false -> case ((RtName =:= "rt_b_bytes_write_file") orelse (RtName =:= "rt_b_sys_fd_write_ptr")) of
                 true -> 3;
                 false -> -1
             end
@@ -12514,17 +12518,27 @@ xa_be_a64_rt_fixed_arity_1(RtName) ->
             (RtName =:= "rt_b_i32_vec_from_list") orelse
             (RtName =:= "rt_b_i64_vec_from_list")) of
             true -> 1;
-            false -> case (RtName =:= "rt_sha256_blocks_shani") of
-                true -> 3;
-                false -> -1
+            false -> case (RtName =:= "rt_b_sys_fd_read_bytes") of
+                true -> 2;
+                false -> case (RtName =:= "rt_sha256_blocks_shani") of
+                    true -> 3;
+                    false -> -1
+                end
             end
         end;
         23 -> case (RtName =:= "rt_b_unix_write_bounded") of
             true -> 3;
-            false -> -1
+            false -> case (RtName =:= "rt_b_sys_fd_write_bytes") of
+                true -> 4;
+                false -> -1
+            end
         end;
         24 -> case (RtName =:= "rt_arena_unwind_to_depth") of
             true -> 2;
+            false -> -1
+        end;
+        26 -> case (RtName =:= "rt_b_sys_fd_read_exact_ptr") of
+            true -> 3;
             false -> -1
         end;
         27 -> case (RtName =:= "rt_b_unix_read_line_bounded") of

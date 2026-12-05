@@ -2563,6 +2563,10 @@ def xa_air_l_rt_builtin_lo(hn):
         return [2, 2, "rt_ffi_read_f64", "ffi"]
     elif al_equal(hn, "ffi-write-f64"):
         return [3, 3, "rt_ffi_write_f64", "ffi"]
+    elif al_equal(hn, "ffi-alloc-buf"):
+        return [1, 1, "rt_ffi_alloc_buf", "ffi"]
+    elif al_equal(hn, "ffi-free-buf"):
+        return [2, 2, "rt_ffi_free_buf", "ffi"]
     elif al_equal(hn, "cli-args"):
         return [0, 0, "rt_b_cli_args", "io"]
     elif al_equal(hn, "append-file"):
@@ -2661,6 +2665,16 @@ def xa_air_l_rt_builtin_hi(hn):
         return [0, 0, "rt_b_sys_argv", "io"]
     elif al_equal(hn, "sys-time-ns"):
         return [0, 0, "rt_b_sys_time_ns", "io"]
+    elif al_equal(hn, "sys-fd-read-ptr"):
+        return [3, 3, "rt_b_sys_fd_read_ptr", "io+ffi"]
+    elif al_equal(hn, "sys-fd-read-exact-ptr"):
+        return [3, 3, "rt_b_sys_fd_read_exact_ptr", "io+ffi"]
+    elif al_equal(hn, "sys-fd-write-ptr"):
+        return [3, 3, "rt_b_sys_fd_write_ptr", "io+ffi"]
+    elif al_equal(hn, "sys-fd-read-bytes"):
+        return [2, 2, "rt_b_sys_fd_read_bytes", "io"]
+    elif al_equal(hn, "sys-fd-write-bytes"):
+        return [4, 4, "rt_b_sys_fd_write_bytes", "io"]
     elif al_equal(hn, "write-file"):
         return [2, 2, "rt_b_write_file", "fs-rw"]
     elif al_equal(hn, "write-stdout"):

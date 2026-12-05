@@ -1011,6 +1011,7 @@ export function xaBeX64RtFixedArityB(rtName: unknown): unknown {
         al_equal(rtName, "rt_b_send") ||
         al_equal(rtName, "rt_b_sys_rename") ||
         al_equal(rtName, "rt_b_sys_exec") ||
+        al_equal(rtName, "rt_b_sys_fd_read_bytes") ||
         al_equal(rtName, "rt_b_slice_ref") ||
         al_equal(rtName, "rt_b_slice_eq"))) {
         return 2n;
@@ -1018,8 +1019,13 @@ export function xaBeX64RtFixedArityB(rtName: unknown): unknown {
         al_equal(rtName, "rt_b_string_eq_at") ||
         al_equal(rtName, "rt_b_string_find") ||
         al_equal(rtName, "rt_b_slice") ||
-        al_equal(rtName, "rt_b_shm_ring_call"))) {
+        al_equal(rtName, "rt_b_shm_ring_call") ||
+        al_equal(rtName, "rt_b_sys_fd_read_ptr") ||
+        al_equal(rtName, "rt_b_sys_fd_read_exact_ptr") ||
+        al_equal(rtName, "rt_b_sys_fd_write_ptr"))) {
         return 3n;
+      } else if (al_equal(rtName, "rt_b_sys_fd_write_bytes")) {
+        return 4n;
       } else if ((al_equal(rtName, "rt_b_sys_argv") ||
         al_equal(rtName, "rt_b_sys_time_ns") ||
         al_equal(rtName, "rt_b_sys_getcwd") ||
@@ -1162,8 +1168,11 @@ export function xaBeX64RtFixedArity2(rtName: unknown): unknown {
         al_equal(rtName, "rt_f64_box") ||
         al_equal(rtName, "rt_f64_box_slow") ||
         al_equal(rtName, "rt_f64_to_str_raw") ||
-        al_equal(rtName, "rt_fbip_reverse"))) {
+        al_equal(rtName, "rt_fbip_reverse") ||
+        al_equal(rtName, "rt_ffi_alloc_buf"))) {
         return 1n;
+      } else if (al_equal(rtName, "rt_ffi_free_buf")) {
+        return 2n;
       } else if ((al_equal(rtName, "rt_fbip_vec_set") || al_equal(rtName, "rt_fbip_map_put"))) {
         return 3n;
       } else {

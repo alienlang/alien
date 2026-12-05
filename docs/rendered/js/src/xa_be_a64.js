@@ -13820,7 +13820,8 @@ function xaBeA64RtFixedArity1(rtName) {
         al_equal(rtName, "rt_b_u8_vec_ref") ||
         al_equal(rtName, "rt_b_unix_write") ||
         al_equal(rtName, "rt_b_write_file") ||
-        al_equal(rtName, "rt_call_clo_vec"))) {
+        al_equal(rtName, "rt_call_clo_vec") ||
+        al_equal(rtName, "rt_ffi_free_buf"))) {
         return 2n;
       } else if ((al_equal(rtName, "rt_b_u8_vec_set") ||
         al_equal(rtName, "rt_fbip_map_put") ||
@@ -13848,6 +13849,7 @@ function xaBeA64RtFixedArity1(rtName) {
         al_equal(rtName, "rt_b_sys_readdir") ||
         al_equal(rtName, "rt_b_unix_accept") ||
         al_equal(rtName, "rt_b_unix_listen") ||
+        al_equal(rtName, "rt_ffi_alloc_buf") ||
         al_equal(rtName, "rt_unwind_return"))) {
         return 1n;
       } else if ((al_equal(rtName, "rt_b_append_file") ||
@@ -13955,7 +13957,9 @@ function xaBeA64RtFixedArity1(rtName) {
         al_equal(rtName, "rt_b_map_get_sym_raw") ||
         al_equal(rtName, "rt_b_map_has_sym_raw"))) {
         return 2n;
-      } else if ((al_equal(rtName, "rt_b_bytes_find_byte") || al_equal(rtName, "rt_b_bytes_patch_u32"))) {
+      } else if ((al_equal(rtName, "rt_b_bytes_find_byte") ||
+        al_equal(rtName, "rt_b_bytes_patch_u32") ||
+        al_equal(rtName, "rt_b_sys_fd_read_ptr"))) {
         return 3n;
       } else if (al_equal(rtName, "rt_map_get_str_range")) {
         return 4n;
@@ -13971,7 +13975,7 @@ function xaBeA64RtFixedArity1(rtName) {
         al_equal(rtName, "rt_b_symbol_to_string") ||
         al_equal(rtName, "rt_b_u8_vec_from_list"))) {
         return 1n;
-      } else if (al_equal(rtName, "rt_b_bytes_write_file")) {
+      } else if ((al_equal(rtName, "rt_b_bytes_write_file") || al_equal(rtName, "rt_b_sys_fd_write_ptr"))) {
         return 3n;
       } else {
         return -1n;
@@ -13984,6 +13988,8 @@ function xaBeA64RtFixedArity1(rtName) {
         al_equal(rtName, "rt_b_i32_vec_from_list") ||
         al_equal(rtName, "rt_b_i64_vec_from_list"))) {
         return 1n;
+      } else if (al_equal(rtName, "rt_b_sys_fd_read_bytes")) {
+        return 2n;
       } else if (al_equal(rtName, "rt_sha256_blocks_shani")) {
         return 3n;
       } else {
@@ -13994,6 +14000,8 @@ function xaBeA64RtFixedArity1(rtName) {
     {
       if (al_equal(rtName, "rt_b_unix_write_bounded")) {
         return 3n;
+      } else if (al_equal(rtName, "rt_b_sys_fd_write_bytes")) {
+        return 4n;
       } else {
         return -1n;
       }
@@ -14002,6 +14010,14 @@ function xaBeA64RtFixedArity1(rtName) {
     {
       if (al_equal(rtName, "rt_arena_unwind_to_depth")) {
         return 2n;
+      } else {
+        return -1n;
+      }
+    }
+    case 26n:
+    {
+      if (al_equal(rtName, "rt_b_sys_fd_read_exact_ptr")) {
+        return 3n;
       } else {
         return -1n;
       }

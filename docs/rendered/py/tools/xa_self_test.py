@@ -16097,8 +16097,8 @@ def xat_p19_drop_jit(names, acc):
             else cons(head(names), acc)
         ))
 
-# Drop the `!ffi` foreign-memory builtins (every `ffi-*` name except the pure `ffi-null-ptr` / `ffi-ptr-null?`): the
-# ffi capability exists only in relocatable --out-obj builds, never in static ELF, --jit-aln or sandbox code.
+# Drop `!ffi` foreign-memory and raw-pointer FD builtins (every `ffi-*` except pure `ffi-null-ptr`/`ffi-ptr-null?`,
+# plus `sys-fd-*-ptr`): the Tier-1 sandbox never grants `!ffi`, so Phase 19 checks non-`!ffi` builtins there.
 def xat_p19_drop_ffi(names, acc):
     if (names is None):
         return reverse(acc)
@@ -16106,10 +16106,13 @@ def xat_p19_drop_ffi(names, acc):
         nm = head(names)
         return xat_p19_drop_ffi(tail(names), (
             acc
-            if ((al_len(nm) >= 4) and
-                al_equal(al_sub(nm, 0, 4), "ffi-") and
-                (not al_equal(nm, "ffi-null-ptr")) and
-                (not al_equal(nm, "ffi-ptr-null?")))
+            if (((al_len(nm) >= 4) and
+                    al_equal(al_sub(nm, 0, 4), "ffi-") and
+                    (not al_equal(nm, "ffi-null-ptr")) and
+                    (not al_equal(nm, "ffi-ptr-null?"))) or
+                al_equal(nm, "sys-fd-read-ptr") or
+                al_equal(nm, "sys-fd-read-exact-ptr") or
+                al_equal(nm, "sys-fd-write-ptr"))
             else cons(nm, acc)
         ))
 

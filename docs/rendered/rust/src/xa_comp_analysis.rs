@@ -1076,6 +1076,10 @@ pub fn xa_builtin_info_ffi(name: Val) -> Val {
         vec![2, "rt_ffi_read_f64", "rt_clo_ffi_read_f64"]
     } else if (name == "ffi-write-f64") {
         vec![3, "rt_ffi_write_f64", "rt_clo_ffi_write_f64"]
+    } else if (name == "ffi-alloc-buf") {
+        vec![1, "rt_ffi_alloc_buf", "rt_clo_ffi_alloc_buf"]
+    } else if (name == "ffi-free-buf") {
+        vec![2, "rt_ffi_free_buf", "rt_clo_ffi_free_buf"]
     } else {
         None
     }
@@ -1297,6 +1301,16 @@ pub fn xa_builtin_info_sy(name: Val) -> Val {
         vec![1, "rt_b_sys_readdir", "rt_clo_sys_readdir"]
     } else if (name == "sys-exec") {
         vec![2, "rt_b_sys_exec", "rt_clo_sys_exec"]
+    } else if (name == "sys-fd-read-ptr") {
+        vec![3, "rt_b_sys_fd_read_ptr", "rt_clo_sys_fd_read_ptr"]
+    } else if (name == "sys-fd-read-exact-ptr") {
+        vec![3, "rt_b_sys_fd_read_exact_ptr", "rt_clo_sys_fd_read_exact_ptr"]
+    } else if (name == "sys-fd-write-ptr") {
+        vec![3, "rt_b_sys_fd_write_ptr", "rt_clo_sys_fd_write_ptr"]
+    } else if (name == "sys-fd-read-bytes") {
+        vec![2, "rt_b_sys_fd_read_bytes", "rt_clo_sys_fd_read_bytes"]
+    } else if (name == "sys-fd-write-bytes") {
+        vec![4, "rt_b_sys_fd_write_bytes", "rt_clo_sys_fd_write_bytes"]
     } else {
         None
     }
@@ -3367,7 +3381,7 @@ pub fn xa_typ_builtin_ret_fix(hname: Val, argc: Val) -> Val {
             0
         }
     } else if (argc == 1) {
-        if al_truthy(xa_str_in(hname, "fx-", "string-length", "char-code", "length", "vec-len", "len", "map-len", "pvec-len", "slice-len", "f64-vec-len", "i64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "u8-vec-sum")) {
+        if al_truthy(xa_str_in(hname, "fx-", "string-length", "char-code", "length", "vec-len", "len", "map-len", "pvec-len", "slice-len", "f64-vec-len", "i64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "u8-vec-sum", "ffi-alloc-buf")) {
             1
         } else {
             0
@@ -3379,7 +3393,13 @@ pub fn xa_typ_builtin_ret_fix(hname: Val, argc: Val) -> Val {
             0
         }
     } else if (argc == 3) {
-        if al_truthy(xa_str_in(hname, "string-find", "bytes-find-byte", "u8-vec-find", "ffi-write-bytes")) {
+        if al_truthy(xa_str_in(hname, "string-find", "bytes-find-byte", "u8-vec-find", "ffi-write-bytes", "sys-fd-read-ptr", "sys-fd-read-exact-ptr", "sys-fd-write-ptr")) {
+            1
+        } else {
+            0
+        }
+    } else if (argc == 4) {
+        if (hname == "sys-fd-write-bytes") {
             1
         } else {
             0
@@ -3469,7 +3489,8 @@ pub fn xa_typ_builtin_ret(hname: Val, argc: Val) -> Val {
                 ((argc == 3) && (hname == "i32-vec-set"))) {
                 "i32-vec"
             } else if (((argc == 1) && (hname == "u8-vec-from-list")) ||
-                ((argc == 2) && al_truthy(xa_str_in(hname, "u8-vec-make", "ffi-read-bytes"))) ||
+                ((argc == 2) &&
+                    al_truthy(xa_str_in(hname, "u8-vec-make", "ffi-read-bytes", "sys-fd-read-bytes"))) ||
                 ((argc == 3) && (hname == "u8-vec-set"))) {
                 "u8-vec"
             } else if ((argc == 2) && (hname == "ffi-read-cstr")) {
@@ -20518,7 +20539,9 @@ pub fn xa_op_required_cap(hname0: Val) -> Val {
                     (nm == "ffi-read-i64") ||
                     (nm == "ffi-write-i64") ||
                     (nm == "ffi-read-f64") ||
-                    (nm == "ffi-write-f64")) {
+                    (nm == "ffi-write-f64") ||
+                    (nm == "ffi-alloc-buf") ||
+                    (nm == "ffi-free-buf")) {
                     "ffi"
                 } else {
                     None
@@ -20568,8 +20591,13 @@ pub fn xa_op_required_cap(hname0: Val) -> Val {
                 }
             }
             115 => {
-                if ((nm == "sys-argv") || (nm == "sys-time-ns")) {
+                if ((nm == "sys-argv") ||
+                    (nm == "sys-time-ns") ||
+                    (nm == "sys-fd-read-bytes") ||
+                    (nm == "sys-fd-write-bytes")) {
                     "io"
+                } else if ((nm == "sys-fd-read-ptr") || (nm == "sys-fd-read-exact-ptr") || (nm == "sys-fd-write-ptr")) {
+                    "io+ffi"
                 } else if ((nm == "sys-stat") ||
                     (nm == "sys-readdir") ||
                     (nm == "sys-lstat") ||
@@ -20652,6 +20680,12 @@ pub fn xa_cap_allowed_p(reqcap: String, allowed_list: XaCompAnaStrList) -> bool 
         al_or(xa_str_in_list_p("fs", allowed_list), || xa_str_in_list_p("fs-rw", allowed_list))
     } else if (reqcap == "fs-rw") {
         xa_str_in_list_p("fs", allowed_list)
+    } else if (reqcap == "io+ffi") {
+        if al_truthy(xa_str_in_list_p("io", allowed_list)) {
+            xa_str_in_list_p("ffi", allowed_list)
+        } else {
+            None
+        }
     } else {
         if (reqcap == "fs") {
             if al_truthy(xa_str_in_list_p("fs-ro", allowed_list)) {
@@ -20956,16 +20990,10 @@ pub fn xa_caps_from_deny_mask(deny_mask: Val) -> Val {
     xa_mask_to_caps((1023 & (1023 ^ deny_mask)))
 }
 
-/// Return the capability deny mask enforced on mod: the target's mask, plus ffi (bit 9, 512) for every build that is
-/// not a relocatable --out-obj (static ELF binaries contain no C ABI). `fxor` is Alien's bitwise inclusive OR
-/// (`fxxor` is exclusive OR), so bit 9 is set whether or not the target already denies it.
+/// Return the target-level capability deny mask enforced on mod. Static zero-libc ELF builds allow PAL-backed
+/// `!ffi` raw-buffer/FD builtins (while `extern-c` / `export-c` remain strictly gated on `--out-obj` / `--lib`).
 pub fn xa_caps_eff_deny_mask(mod_: Val) -> Val {
-    let deny_mask = xa_tgt_caps_deny(xa_cmod_target_desc(mod_));
-    if al_truthy(xa_cmod_out_obj_p(mod_)) {
-        deny_mask
-    } else {
-        (deny_mask | 512)
-    }
+    xa_tgt_caps_deny(xa_cmod_target_desc(mod_))
 }
 
 /// Module-level static `--caps`, target-denied capability, and FFI validation gate. Target denial walks every function
@@ -47239,7 +47267,7 @@ pub fn xa_o2_function_single_ret_p(callee: Val, funs: Val, globs: Val, retcnts: 
 /// Maps one capability name to its bitmask (`io`=1, `fs-ro`=2, `fs-rw`=4, `fs`=6, `net`=8, `exec`=16,
 /// `actors`=32, `jit`=64, `try`=128, `dyn`=256, `ffi`=512).
 pub fn xa_cap_one_mask(c: Val) -> Val {
-    xa_str_case(c, "io"(1), "fs-ro"(2), "fs-rw"(4), "fs"(6), "net"(8), "exec"(16), "actors"(32), "jit"(64), "try"(128), "dyn"(256), "ffi"(512), t(0))
+    xa_str_case(c, "io"(1), "fs-ro"(2), "fs-rw"(4), "fs"(6), "net"(8), "exec"(16), "actors"(32), "jit"(64), "try"(128), "dyn"(256), "ffi"(512), "io+ffi"(513), t(0))
 }
 
 /// Folds a list of capability names into a combined capability bitmask.

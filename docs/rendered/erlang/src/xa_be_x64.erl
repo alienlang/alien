@@ -688,6 +688,7 @@ xa_be_x64_rt_fixed_arity_b(RtName) ->
                 (RtName =:= "rt_b_send") orelse
                 (RtName =:= "rt_b_sys_rename") orelse
                 (RtName =:= "rt_b_sys_exec") orelse
+                (RtName =:= "rt_b_sys_fd_read_bytes") orelse
                 (RtName =:= "rt_b_slice_ref") orelse
                 (RtName =:= "rt_b_slice_eq")) of
                 true -> 2;
@@ -695,14 +696,20 @@ xa_be_x64_rt_fixed_arity_b(RtName) ->
                     (RtName =:= "rt_b_string_eq_at") orelse
                     (RtName =:= "rt_b_string_find") orelse
                     (RtName =:= "rt_b_slice") orelse
-                    (RtName =:= "rt_b_shm_ring_call")) of
+                    (RtName =:= "rt_b_shm_ring_call") orelse
+                    (RtName =:= "rt_b_sys_fd_read_ptr") orelse
+                    (RtName =:= "rt_b_sys_fd_read_exact_ptr") orelse
+                    (RtName =:= "rt_b_sys_fd_write_ptr")) of
                     true -> 3;
-                    false -> case ((RtName =:= "rt_b_sys_argv") orelse
-                        (RtName =:= "rt_b_sys_time_ns") orelse
-                        (RtName =:= "rt_b_sys_getcwd") orelse
-                        (RtName =:= "rt_b_self")) of
-                        true -> 0;
-                        false -> -1
+                    false -> case (RtName =:= "rt_b_sys_fd_write_bytes") of
+                        true -> 4;
+                        false -> case ((RtName =:= "rt_b_sys_argv") orelse
+                            (RtName =:= "rt_b_sys_time_ns") orelse
+                            (RtName =:= "rt_b_sys_getcwd") orelse
+                            (RtName =:= "rt_b_self")) of
+                            true -> 0;
+                            false -> -1
+                        end
                     end
                 end
             end
@@ -814,11 +821,15 @@ xa_be_x64_rt_fixed_arity_2(RtName) ->
             (RtName =:= "rt_f64_box") orelse
             (RtName =:= "rt_f64_box_slow") orelse
             (RtName =:= "rt_f64_to_str_raw") orelse
-            (RtName =:= "rt_fbip_reverse")) of
+            (RtName =:= "rt_fbip_reverse") orelse
+            (RtName =:= "rt_ffi_alloc_buf")) of
             true -> 1;
-            false -> case ((RtName =:= "rt_fbip_vec_set") orelse (RtName =:= "rt_fbip_map_put")) of
-                true -> 3;
-                false -> -1
+            false -> case (RtName =:= "rt_ffi_free_buf") of
+                true -> 2;
+                false -> case ((RtName =:= "rt_fbip_vec_set") orelse (RtName =:= "rt_fbip_map_put")) of
+                    true -> 3;
+                    false -> -1
+                end
             end
         end;
         105 -> case (RtName =:= "rt_i64_to_val") of

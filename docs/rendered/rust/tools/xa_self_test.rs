@@ -17556,17 +17556,20 @@ pub fn xat_p19_drop_jit(names: Val, acc: Val) -> Val {
     }
 }
 
-/// Drop the `!ffi` foreign-memory builtins (every `ffi-*` name except the pure `ffi-null-ptr` / `ffi-ptr-null?`): the
-/// ffi capability exists only in relocatable --out-obj builds, never in static ELF, --jit-aln or sandbox code.
+/// Drop `!ffi` foreign-memory and raw-pointer FD builtins (every `ffi-*` except pure `ffi-null-ptr`/`ffi-ptr-null?`,
+/// plus `sys-fd-*-ptr`): the Tier-1 sandbox never grants `!ffi`, so Phase 19 checks non-`!ffi` builtins there.
 pub fn xat_p19_drop_ffi(names: Val, acc: Val) -> Val {
     if names.is_none() {
         reverse(acc)
     } else {
         let nm = head(names);
-        xat_p19_drop_ffi(tail(names), if ((nm.len() >= 4) &&
-                ((&nm[0..4] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "ffi-") &&
-                (!(nm == "ffi-null-ptr")) &&
-                (!(nm == "ffi-ptr-null?"))) {
+        xat_p19_drop_ffi(tail(names), if (((nm.len() >= 4) &&
+                    ((&nm[0..4] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "ffi-") &&
+                    (!(nm == "ffi-null-ptr")) &&
+                    (!(nm == "ffi-ptr-null?"))) ||
+                (nm == "sys-fd-read-ptr") ||
+                (nm == "sys-fd-read-exact-ptr") ||
+                (nm == "sys-fd-write-ptr")) {
             acc
         } else {
             cons(nm, acc)

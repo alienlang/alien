@@ -8782,7 +8782,8 @@ def xa_be_a64_rt_fixed_arity_1(rt_name):
             al_equal(rt_name, "rt_b_u8_vec_ref") or
             al_equal(rt_name, "rt_b_unix_write") or
             al_equal(rt_name, "rt_b_write_file") or
-            al_equal(rt_name, "rt_call_clo_vec")):
+            al_equal(rt_name, "rt_call_clo_vec") or
+            al_equal(rt_name, "rt_ffi_free_buf")):
             return 2
         elif (al_equal(rt_name, "rt_b_u8_vec_set") or
             al_equal(rt_name, "rt_fbip_map_put") or
@@ -8807,6 +8808,7 @@ def xa_be_a64_rt_fixed_arity_1(rt_name):
             al_equal(rt_name, "rt_b_sys_readdir") or
             al_equal(rt_name, "rt_b_unix_accept") or
             al_equal(rt_name, "rt_b_unix_listen") or
+            al_equal(rt_name, "rt_ffi_alloc_buf") or
             al_equal(rt_name, "rt_unwind_return")):
             return 1
         elif (al_equal(rt_name, "rt_b_append_file") or
@@ -8902,7 +8904,9 @@ def xa_be_a64_rt_fixed_arity_1(rt_name):
             al_equal(rt_name, "rt_b_map_get_sym_raw") or
             al_equal(rt_name, "rt_b_map_has_sym_raw")):
             return 2
-        elif (al_equal(rt_name, "rt_b_bytes_find_byte") or al_equal(rt_name, "rt_b_bytes_patch_u32")):
+        elif (al_equal(rt_name, "rt_b_bytes_find_byte") or
+            al_equal(rt_name, "rt_b_bytes_patch_u32") or
+            al_equal(rt_name, "rt_b_sys_fd_read_ptr")):
             return 3
         elif al_equal(rt_name, "rt_map_get_str_range"):
             return 4
@@ -8915,7 +8919,7 @@ def xa_be_a64_rt_fixed_arity_1(rt_name):
             al_equal(rt_name, "rt_b_symbol_to_string") or
             al_equal(rt_name, "rt_b_u8_vec_from_list")):
             return 1
-        elif al_equal(rt_name, "rt_b_bytes_write_file"):
+        elif (al_equal(rt_name, "rt_b_bytes_write_file") or al_equal(rt_name, "rt_b_sys_fd_write_ptr")):
             return 3
         else:
             return -1
@@ -8925,6 +8929,8 @@ def xa_be_a64_rt_fixed_arity_1(rt_name):
             al_equal(rt_name, "rt_b_i32_vec_from_list") or
             al_equal(rt_name, "rt_b_i64_vec_from_list")):
             return 1
+        elif al_equal(rt_name, "rt_b_sys_fd_read_bytes"):
+            return 2
         elif al_equal(rt_name, "rt_sha256_blocks_shani"):
             return 3
         else:
@@ -8932,11 +8938,18 @@ def xa_be_a64_rt_fixed_arity_1(rt_name):
     elif al_equal(__xar_case_k, 23):
         if al_equal(rt_name, "rt_b_unix_write_bounded"):
             return 3
+        elif al_equal(rt_name, "rt_b_sys_fd_write_bytes"):
+            return 4
         else:
             return -1
     elif al_equal(__xar_case_k, 24):
         if al_equal(rt_name, "rt_arena_unwind_to_depth"):
             return 2
+        else:
+            return -1
+    elif al_equal(__xar_case_k, 26):
+        if al_equal(rt_name, "rt_b_sys_fd_read_exact_ptr"):
+            return 3
         else:
             return -1
     elif al_equal(__xar_case_k, 27):

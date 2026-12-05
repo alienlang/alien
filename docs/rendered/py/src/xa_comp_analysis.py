@@ -962,6 +962,10 @@ def xa_builtin_info_ffi(name):
         return [2, "rt_ffi_read_f64", "rt_clo_ffi_read_f64"]
     elif al_equal(name, "ffi-write-f64"):
         return [3, "rt_ffi_write_f64", "rt_clo_ffi_write_f64"]
+    elif al_equal(name, "ffi-alloc-buf"):
+        return [1, "rt_ffi_alloc_buf", "rt_clo_ffi_alloc_buf"]
+    elif al_equal(name, "ffi-free-buf"):
+        return [2, "rt_ffi_free_buf", "rt_clo_ffi_free_buf"]
     else:
         return None
 
@@ -1159,6 +1163,16 @@ def xa_builtin_info_sy(name):
         return [1, "rt_b_sys_readdir", "rt_clo_sys_readdir"]
     elif al_equal(name, "sys-exec"):
         return [2, "rt_b_sys_exec", "rt_clo_sys_exec"]
+    elif al_equal(name, "sys-fd-read-ptr"):
+        return [3, "rt_b_sys_fd_read_ptr", "rt_clo_sys_fd_read_ptr"]
+    elif al_equal(name, "sys-fd-read-exact-ptr"):
+        return [3, "rt_b_sys_fd_read_exact_ptr", "rt_clo_sys_fd_read_exact_ptr"]
+    elif al_equal(name, "sys-fd-write-ptr"):
+        return [3, "rt_b_sys_fd_write_ptr", "rt_clo_sys_fd_write_ptr"]
+    elif al_equal(name, "sys-fd-read-bytes"):
+        return [2, "rt_b_sys_fd_read_bytes", "rt_clo_sys_fd_read_bytes"]
+    elif al_equal(name, "sys-fd-write-bytes"):
+        return [4, "rt_b_sys_fd_write_bytes", "rt_clo_sys_fd_write_bytes"]
     else:
         return None
 
@@ -2881,7 +2895,7 @@ def xa_typ_builtin_ret_fix(hname, argc):
         else:
             return 0
     elif al_equal(argc, 1):
-        if al_truthy(xa_str_in(hname, "fx-", "string-length", "char-code", "length", "vec-len", "len", "map-len", "pvec-len", "slice-len", "f64-vec-len", "i64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "u8-vec-sum")):
+        if al_truthy(xa_str_in(hname, "fx-", "string-length", "char-code", "length", "vec-len", "len", "map-len", "pvec-len", "slice-len", "f64-vec-len", "i64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "u8-vec-sum", "ffi-alloc-buf")):
             return 1
         else:
             return 0
@@ -2891,7 +2905,12 @@ def xa_typ_builtin_ret_fix(hname, argc):
         else:
             return 0
     elif al_equal(argc, 3):
-        if al_truthy(xa_str_in(hname, "string-find", "bytes-find-byte", "u8-vec-find", "ffi-write-bytes")):
+        if al_truthy(xa_str_in(hname, "string-find", "bytes-find-byte", "u8-vec-find", "ffi-write-bytes", "sys-fd-read-ptr", "sys-fd-read-exact-ptr", "sys-fd-write-ptr")):
+            return 1
+        else:
+            return 0
+    elif al_equal(argc, 4):
+        if al_equal(hname, "sys-fd-write-bytes"):
             return 1
         else:
             return 0
@@ -2972,7 +2991,8 @@ def xa_typ_builtin_ret(hname, argc):
                 (al_equal(argc, 3) and al_equal(hname, "i32-vec-set"))):
                 return "i32-vec"
             elif ((al_equal(argc, 1) and al_equal(hname, "u8-vec-from-list")) or
-                (al_equal(argc, 2) and al_truthy(xa_str_in(hname, "u8-vec-make", "ffi-read-bytes"))) or
+                (al_equal(argc, 2) and
+                    al_truthy(xa_str_in(hname, "u8-vec-make", "ffi-read-bytes", "sys-fd-read-bytes"))) or
                 (al_equal(argc, 3) and al_equal(hname, "u8-vec-set"))):
                 return "u8-vec"
             elif (al_equal(argc, 2) and al_equal(hname, "ffi-read-cstr")):
@@ -17687,7 +17707,9 @@ def xa_op_required_cap(hname0):
                 al_equal(nm, "ffi-read-i64") or
                 al_equal(nm, "ffi-write-i64") or
                 al_equal(nm, "ffi-read-f64") or
-                al_equal(nm, "ffi-write-f64")):
+                al_equal(nm, "ffi-write-f64") or
+                al_equal(nm, "ffi-alloc-buf") or
+                al_equal(nm, "ffi-free-buf")):
                 return "ffi"
             else:
                 return None
@@ -17727,8 +17749,15 @@ def xa_op_required_cap(hname0):
             else:
                 return None
         elif al_equal(__xar_case_k, 115):
-            if (al_equal(nm, "sys-argv") or al_equal(nm, "sys-time-ns")):
+            if (al_equal(nm, "sys-argv") or
+                al_equal(nm, "sys-time-ns") or
+                al_equal(nm, "sys-fd-read-bytes") or
+                al_equal(nm, "sys-fd-write-bytes")):
                 return "io"
+            elif (al_equal(nm, "sys-fd-read-ptr") or
+                al_equal(nm, "sys-fd-read-exact-ptr") or
+                al_equal(nm, "sys-fd-write-ptr")):
+                return "io+ffi"
             elif (al_equal(nm, "sys-stat") or
                 al_equal(nm, "sys-readdir") or
                 al_equal(nm, "sys-lstat") or
@@ -17799,6 +17828,12 @@ def xa_cap_allowed_p(reqcap: str, allowed_list: XaCompAnaStrList) -> bool:
         return al_or(xa_str_in_list_p("fs", allowed_list), lambda: xa_str_in_list_p("fs-rw", allowed_list))
     elif al_equal(reqcap, "fs-rw"):
         return xa_str_in_list_p("fs", allowed_list)
+    elif al_equal(reqcap, "io+ffi"):
+        return (
+            xa_str_in_list_p("ffi", allowed_list)
+            if al_truthy(xa_str_in_list_p("io", allowed_list))
+            else None
+        )
     else:
         return (
             (
@@ -18057,15 +18092,10 @@ def xa_cap_check_funs(names, funs, allowed, exts):
 def xa_caps_from_deny_mask(deny_mask):
     return xa_mask_to_caps((1023 & (1023 ^ deny_mask)))
 
-# Return the capability deny mask enforced on mod: the target's mask, plus ffi (bit 9, 512) for every build that is
-# not a relocatable --out-obj (static ELF binaries contain no C ABI). `fxor` is Alien's bitwise inclusive OR
-# (`fxxor` is exclusive OR), so bit 9 is set whether or not the target already denies it.
+# Return the target-level capability deny mask enforced on mod. Static zero-libc ELF builds allow PAL-backed
+# `!ffi` raw-buffer/FD builtins (while `extern-c` / `export-c` remain strictly gated on `--out-obj` / `--lib`).
 def xa_caps_eff_deny_mask(mod):
-    deny_mask = xa_tgt_caps_deny(xa_cmod_target_desc(mod))
-    if al_truthy(xa_cmod_out_obj_p(mod)):
-        return deny_mask
-    else:
-        return (deny_mask | 512)
+    return xa_tgt_caps_deny(xa_cmod_target_desc(mod))
 
 # Module-level static `--caps`, target-denied capability, and FFI validation gate. Target denial walks every function
 # body and the top-level forms for builtin references the target denies: declared capabilities alone are not enough,
@@ -40984,7 +41014,7 @@ def xa_o2_function_single_ret_p(callee, funs, globs, retcnts):
 # Maps one capability name to its bitmask (`io`=1, `fs-ro`=2, `fs-rw`=4, `fs`=6, `net`=8, `exec`=16,
 # `actors`=32, `jit`=64, `try`=128, `dyn`=256, `ffi`=512).
 def xa_cap_one_mask(c):
-    return xa_str_case(c, "io"(1), "fs-ro"(2), "fs-rw"(4), "fs"(6), "net"(8), "exec"(16), "actors"(32), "jit"(64), "try"(128), "dyn"(256), "ffi"(512), t(0))
+    return xa_str_case(c, "io"(1), "fs-ro"(2), "fs-rw"(4), "fs"(6), "net"(8), "exec"(16), "actors"(32), "jit"(64), "try"(128), "dyn"(256), "ffi"(512), "io+ffi"(513), t(0))
 
 # Folds a list of capability names into a combined capability bitmask.
 def xa_caps_to_mask_loop(caps, acc):
