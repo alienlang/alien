@@ -22,16 +22,30 @@
 ;;;      bitwise, and a clang TSan build reports no race.
 ;;;  10. Round 2: warmed 4x2 speculation (eviction under pressure) emits the standalone tokens with
 ;;;      consistent, reusable engines; a failed publish drain leaks nothing; greedy argmax id range.
+;;;  11. Round 3 (exactness): EW_UNARY silu/gelu are lane-wise on AVX-512 ([1, 100] == row 0 of
+;;;      [2, 100] bitwise; a lane never depends on an out-of-range neighbour), so a d_ff = 100 rows
+;;;      verify forward equals sequential decode bitwise; speculative prefill is chunked like the
+;;;      scheduler (5- and 13-token prompts at block size 4 write bit-identical KV).
+;;;  12. Round 3 (Radix integrity): a speculative run whose 5-block draft runs out of KV after the
+;;;      7-block target overwrote warm Radix blocks ends 'error with engines that no longer map them,
+;;;      and a scheduler forward failing after its prefill took a warm block finishes its batch
+;;;      'error: either returned engine then serves the warm prompt exactly like a fresh warm engine.
+;;;  13. Round 4: draft/target sharing KV pools are refused before any forward; a failed fork and a
+;;;      failed weight drain (stale handle) return the corrected engine (no stale Radix cache, every free
+;;;      attempted, 0 live handles after teardown); silu/gelu raise no FE_INVALID/FE_OVERFLOW on +-Inf,
+;;;      +-FLT_MAX or NaN under a trapping daemon.
 ;;; ALIEN_ML_SKIP_PERF=1 skips the wall-clock Gate 6 (sanitizer or debug daemons).
 ;;;
 ;;; Run from repo root:
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m10_infer_perf_test.aln --run main
 
 (import exp.sh :as sh)
+(import exp.ml.num :as num)
 (import exp.ml.runtime :as rt)
 (import exp.ml.tensor :as ten)
 (import exp.ml.quant :as qnt)
 (import exp.ml.sampling :as samp)
+(import exp.ml.lora :as lora)
 (import exp.ml.hf_llama :as llama)
 (import exp.ml.infer_model :as mdl)
 (import exp.ml.infer_engine :as eng)
@@ -97,11 +111,19 @@
 
 ;; 2L Llama, d=128, heads=4, kv=2, head_dim=32, ff=256, V=256, max_seq=512.
 (def- bench-cfg () -> mdl/InferModelConfig
-  (mdl/make-infermodelconfig 'llama 2 4 2 128 32 256 256 512 1.0e-5 10000.0 0 (list 255) nil))
+  (ff-cfg 256))
 
 ;; Deterministic weights for bench-cfg.
 (def- bench-params () -> (map str ten/Tensor)
-  (llama/llama-init-params (llama/make-llamaconfig 256 128 256 2 4 2 512 1.0e-5 10000.0 nil) 42))
+  (ff-params 256))
+
+;; The bench model with feed-forward width ff (a width that is not a multiple of 16 puts SiLU tails mid-row).
+(def- ff-cfg ((ff i64)) -> mdl/InferModelConfig
+  (mdl/make-infermodelconfig 'llama 2 4 2 128 32 ff 256 512 1.0e-5 10000.0 0 (list 255) nil))
+
+;; Deterministic weights for ff-cfg.
+(def- ff-params ((ff i64)) -> (map str ten/Tensor)
+  (llama/llama-init-params (llama/make-llamaconfig 256 128 ff 2 4 2 512 1.0e-5 10000.0 nil) 42))
 
 ;; Greedy sampling with neutral penalties (the daemon-argmax path).
 (def- greedy-cfg () -> samp/SamplingConfig
@@ -159,7 +181,12 @@
 
 ;; Checks resident-plan == host-plan bitwise, greedy == first argmax, and rows == sequential decode.
 (def- test-forward-parity! ((sess rt/RtSession) (params (map str ten/Tensor)) (mode sym)) -> bool (!io !fs !net !try)
-  (let* ((e (assert-ok "engine init" (eng/infer-engine-init-live! sess (bench-cfg) params mode 16 4 t)))
+  (forward-parity-cfg! sess (bench-cfg) params mode (symbol-to-string mode)))
+
+;; test-forward-parity! for any model config; label names the case in assertions and the [OK] line.
+(def- forward-parity-cfg! ((sess rt/RtSession) (cfg mdl/InferModelConfig) (params (map str ten/Tensor)) (mode sym)
+                           (label str)) -> bool (!io !fs !net !try)
+  (let* ((e (assert-ok "engine init" (eng/infer-engine-init-live! sess cfg params mode 16 4 t)))
          (plan (eng/weightsnapshot-plan (car (eng/inferengine-weight-snaps e))))
          (prompt (list 3 7 1 9 4 2))
          (host (assert-ok "host-plan prefill" (fwd! sess e nil prompt 0 nil nil)))
@@ -169,13 +196,13 @@
          (seq (seq-decode! sess e plan tail 6 nil))
          (rows (assert-ok "rows verify" (fwd! sess e plan tail 6 nil t)))
          (rows-g (assert-ok "rows verify greedy" (fwd! sess e plan tail 6 t t))))
-    (assert-true (cat (symbol-to-string mode) " resident plan has RoPE tables") (fx> (mdl/fwdplan-n-pos plan) 0))
-    (assert-eq (cat (symbol-to-string mode) " resident == host plan logits (bitwise)") host res)
-    (assert-eq (cat (symbol-to-string mode) " greedy == first argmax") (argmax-rows res) greedy)
-    (assert-eq (cat (symbol-to-string mode) " rows forward == sequential decode (bitwise)") seq rows)
-    (assert-eq (cat (symbol-to-string mode) " rows greedy == sequential argmax") (argmax-rows seq) rows-g)
+    (assert-true (cat label " resident plan has RoPE tables") (fx> (mdl/fwdplan-n-pos plan) 0))
+    (assert-eq (cat label " resident == host plan logits (bitwise)") host res)
+    (assert-eq (cat label " greedy == first argmax") (argmax-rows res) greedy)
+    (assert-eq (cat label " rows forward == sequential decode (bitwise)") seq rows)
+    (assert-eq (cat label " rows greedy == sequential argmax") (argmax-rows seq) rows-g)
     (assert-ok "parity teardown" (eng/infer-engine-teardown! e))
-    (print (cat "  [OK] Gate 1-3 (" (symbol-to-string mode) "): resident == host bitwise, greedy argmax exact, rows == sequential decode bitwise"))
+    (print (cat "  [OK] Gate 1-3 (" label "): resident == host bitwise, greedy argmax exact, rows == sequential decode bitwise"))
     t))
 
 ;; ---------------------------------------------------------------------------
@@ -582,20 +609,21 @@
     (print (cat "  [OK] Gate 10a: warmed 4x2 speculation emits " (format-sexp (nth 0 sr)) " == warm standalone, reusable engines"))
     t))
 
-;; Rev-W6-r2 #2: a publish whose drain of the old snapshot fails (its plan's RoPE table was freed
-;; behind the engine's back) returns the error and releases the replacement snapshot: only the KV
-;; pools stay live, and the engine teardown then frees them.
+;; Rev-W6-r2 #2 / r4 HIGH #3: a publish whose drain of the old snapshot fails (its plan's RoPE table was
+;; freed behind the engine's back) keeps the new snapshot live, drops the old one after attempting every
+;; free, and records the failure in the engine's faults; teardown reports it and leaves 0 live handles.
 (def- test-publish-rollback! ((sess rt/RtSession) (params (map str ten/Tensor))) -> bool (!io !fs !net !try)
   (let* ((e (assert-ok "publish init" (eng/infer-engine-init-live! sess (bench-cfg) params 'none 16 4 t)))
          (plan (eng/weightsnapshot-plan (car (eng/inferengine-weight-snaps e))))
          (_k (assert-ok "free plan table behind the engine" (rt/rt-free sess (mdl/fwdplan-cos-h plan))))
-         (rp (eng/infer-publish-weights! e params t)))
-    (assert-true "publish reports the drain failure" (not (eq (car rp) 'ok)))
-    (assert-eq "failed publish leaves only the 4 KV pools live" "4"
-               (map-get-or (assert-ok "rt-info" (rt/rt-info sess)) "active_handles" "-1"))
-    (let ((_td (eng/infer-engine-teardown! e))) t)
-    (assert-zero-handles! "after failed publish teardown" sess)
-    (print "  [OK] Gate 10b: failed publish drain releases the replacement snapshot (no leaked handles)")
+         (e2 (assert-ok "publish survives the failed drain" (eng/infer-publish-weights! e params t)))
+         (st (eng/infer-engine-stats e2)))
+    (assert-eq "old snapshot dropped, new one live" (list 1 2)
+               (list (get st "weight_snapshots") (eng/weightsnapshot-weight-ver (car (eng/inferengine-weight-snaps e2)))))
+    (assert-eq "drain failure recorded" 1 (get st "faults"))
+    (assert-true "teardown reports the recorded drain failure" (not (eq (car (eng/infer-engine-teardown! e2)) 'ok)))
+    (assert-zero-handles! "after failed-drain publish teardown" sess)
+    (print "  [OK] Gate 10b: failed publish drain keeps the new snapshot, records the fault, leaks no handle")
     t))
 
 ;; Rev-W6-r2 #3: the f32 greedy argmax only serves vocabularies whose ids f32 represents exactly.
@@ -605,6 +633,337 @@
   (assert-true "greedy argmax off at vocab 2^24 + 2" (not (mdl/infer-greedy-argmax-ok-p 16777218)))
   (print "  [OK] Gate 10c: daemon greedy argmax disabled for vocab > 2^24 (f32 id range)")
   t)
+
+;; ---------------------------------------------------------------------------
+;; Gate 11: review round 3 exactness (lane-wise activations, chunked speculative prefill)
+;; ---------------------------------------------------------------------------
+
+;; Runs EW_UNARY op over xs and returns its output as (raw-f32-bytes values).
+(def- ew-unary! ((sess rt/RtSession) (op str) (xs (list f64))) -> (list any) (!io !fs !fs-ro !net !try)
+  (let* ((h (assert-ok "upload unary input" (rt/rt-upload-f32 sess (f32-vec-from-list xs))))
+         (o (assert-ok (cat "EW_UNARY " op) (rt/rt-ew-unary sess op h)))
+         (raw (assert-ok "download unary output" (rt/rt-download-bytes sess o)))
+         (vals (dl! sess o)))
+    (free-all! sess (list h o))
+    (list raw vals)))
+
+;; Returns xs with element i replaced by v.
+(def- set-nth-f64 ((xs (list f64)) (i i64) (v f64)) -> (list f64)
+  (cond ((null xs) nil)
+        ((fx= i 0) (cons v (cdr xs)))
+        (t (cons (car xs) (set-nth-f64 (cdr xs) (fx- i 1) v)))))
+
+;; Rev-W6-r3 MEDIUM #1: on AVX-512 builds EW_UNARY op is lane-wise. The < 16 tail runs the same masked
+;; kernel as the body ([1, 100] == row 0 of [2, 100] bitwise), and an out-of-range lane (|x| above the
+;; polynomial range, or NaN) takes libm alone without moving its 15 neighbours off the polynomial.
+(def- unary-lanes-op! ((sess rt/RtSession) (op str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((row (lcg-list 100 7 6.0 nil))
+         (one (car (ew-unary! sess op row)))
+         (two (car (ew-unary! sess op (append row (lcg-list 100 9 6.0 nil)))))
+         (base (lcg-list 32 11 6.0 nil))
+         (base-out (car (ew-unary! sess op base)))
+         (bad-r (ew-unary! sess op (set-nth-f64 (set-nth-f64 base 5 1.0e30) 20 (num/f64-nan))))
+         (bad-out (car bad-r))
+         (big (f32-vec-ref (f32-vec-from-list (list 1.0e30)) 0)))
+    (assert-true (cat op " [1,100] == row 0 of [2,100] (bitwise)") (equal one (sub two 0 400)))
+    (assert-true (cat op " in-range lanes ignore an out-of-range neighbour (bitwise)")
+                 (equal (list (sub base-out 0 20) (sub base-out 24 80) (sub base-out 84 128))
+                        (list (sub bad-out 0 20) (sub bad-out 24 80) (sub bad-out 84 128))))
+    (assert-true (cat op "(1e30) == 1e30 (libm limit)") (f64= (nth 5 (car (cdr bad-r))) big))
+    (assert-true (cat op "(NaN) is NaN") (num/f64-nan-p (nth 20 (car (cdr bad-r)))))
+    t))
+
+;; Gate 11a/11b: lane-wise silu/gelu, then a d_ff = 100 model (SiLU tails mid-row) whose multi-query
+;; rows verify equals sequential one-token decode bit for bit.
+(def- test-unary-lanes! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (unary-lanes-op! sess "silu")
+  (unary-lanes-op! sess "gelu")
+  (print "  [OK] Gate 11a: EW_UNARY silu/gelu lane-wise ([1,100] == row 0 of [2,100], out-of-range lanes isolated, bitwise)")
+  (forward-parity-cfg! sess (ff-cfg 100) (ff-params 100) 'none "fp32 d_ff=100")
+  (print "  [OK] Gate 11b: d_ff = 100 multi-query verify == sequential decode (0/768 logit diffs)")
+  t)
+
+;; A bench-model engine of nb four-token blocks.
+(def- fresh-engine! ((sess rt/RtSession) (params (map str ten/Tensor)) (mode sym) (nb i64)) -> eng/InferEngine (!io !fs !net !try)
+  (assert-ok "engine init" (eng/infer-engine-init-live! sess (bench-cfg) params mode nb 4 t)))
+
+;; Returns the raw bytes of every K and V pool of e, layer by layer.
+(def- pool-bytes! ((sess rt/RtSession) (e eng/InferEngine)) -> (list str) (!io !fs !fs-ro !net !try)
+  (handles-bytes! sess (append (eng/inferengine-k-pools e) (eng/inferengine-v-pools e))))
+
+;; Downloads the raw bytes of each handle in hs.
+(def- handles-bytes! ((sess rt/RtSession) (hs (list i64))) -> (list str) (!io !fs !fs-ro !net !try)
+  (if (null hs) nil
+    (cons (assert-ok "download KV pool" (rt/rt-download-bytes sess (car hs))) (handles-bytes! sess (cdr hs)))))
+
+;; Rev-W6-r3 MEDIUM #2: speculation prefills in the scheduler's prefill-chunk-size chunks, so a prompt
+;; that leaves a 1-token final chunk (the M = 1 matvec path) writes the standalone request's KV bit for
+;; bit (every K/V pool equal after a 1-token run) and emits its tokens.
+(def- test-spec-chunked-prefill! ((sess rt/RtSession) (params (map str ten/Tensor)) (prompt (list i64))) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((sa (assert-ok "1-token standalone" (eng/infer-generate-batch! (fresh-engine! sess params 'none 16) (list prompt) "" (greedy-cfg) nil 1)))
+         (sp (assert-ok "1-token spec" (eng/infer-spec-generate! (fresh-engine! sess params 'q4_g32 16) (fresh-engine! sess params 'none 16)
+                                                                 prompt (greedy-cfg) 2 1)))
+         (label (cat (str (list-len prompt)) "-token prompt")))
+    (assert-eq (cat label " first token") (eng/rolloutresult-gen-ids (car (cdr sa))) (nth 0 sp))
+    (assert-true (cat label " spec prefill KV == standalone chunked prefill KV (bitwise)")
+                 (equal (pool-bytes! sess (car sa)) (pool-bytes! sess (nth 6 sp))))
+    (assert-ok "standalone teardown" (eng/infer-engine-teardown! (car sa)))
+    (assert-ok "spec draft teardown" (eng/infer-engine-teardown! (nth 5 sp)))
+    (assert-ok "spec target teardown" (eng/infer-engine-teardown! (nth 6 sp)))
+    (spec-case! sess params 'none 2 (greedy-cfg) prompt 24)
+    (print (cat "  [OK] Gate 11c: " label " (1-token final chunk) spec prefill KV bit-identical to standalone"))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Gate 12: review round 3 Radix integrity after failed speculation or forwards
+;; ---------------------------------------------------------------------------
+
+;; A bench-model engine of nb four-token blocks warmed by one greedy request for w, whose full blocks stay
+;; Radix-cached after it finishes.
+(def- warm-engine! ((sess rt/RtSession) (params (map str ten/Tensor)) (w (list i64)) (nb i64)) -> eng/InferEngine (!io !fs !net !try)
+  (car (assert-ok "warm generate" (eng/infer-generate-batch! (fresh-engine! sess params 'none nb) (list w) "" (greedy-cfg) nil 1))))
+
+;; Runs n scheduler steps.
+(def- step-n! ((e eng/InferEngine) (n i64)) -> eng/InferEngine (!io !fs !net !try)
+  (if (fx<= n 0) e (step-n! (assert-ok "scheduler step" (eng/infer-step-scheduler! e)) (fx- n 1))))
+
+;; Returns the first n elements of xs.
+(def- take-i64 ((xs (list i64)) (n i64)) -> (list i64)
+  (if (or (fx<= n 0) (null xs)) nil (cons (car xs) (take-i64 (cdr xs) (fx- n 1)))))
+
+;; Counts the Radix entries of before's pager that after's pager no longer holds.
+(def- evicted-count ((before eng/InferEngine) (after eng/InferEngine)) -> i64
+  (count-missing (map-keys (kp/kvpagerstate-radix-by-id (eng/inferengine-pager before)))
+                 (kp/kvpagerstate-radix-by-id (eng/inferengine-pager after)) 0))
+
+;; Counts the ids absent from the map now.
+(def- count-missing ((ids (list i64)) (now any) (acc i64)) -> i64
+  (cond ((null ids) acc)
+        ((has now (car ids)) (count-missing (cdr ids) now acc))
+        (t (count-missing (cdr ids) now (fx+ acc 1)))))
+
+;; Returns the finish reason of every rollout result.
+(def- finish-reasons ((rs (list eng/RolloutResult))) -> (list sym)
+  (if (null rs) nil (cons (eng/rolloutresult-finish-reason (car rs)) (finish-reasons (cdr rs)))))
+
+;; Returns the generated ids of a one-prompt infer-generate-batch! result.
+(def- gen-ids ((r any)) -> (list i64)
+  (eng/rolloutresult-gen-ids (car (cdr r))))
+
+;; Rev-W6-r3 HIGH: a speculative run fails after the 7-block warmed target's committed forwards
+;; evicted and overwrote warm Radix blocks (its 5-block draft runs out of KV behind a live request).
+;; It must not hand back a stale cache: it ends 'error (detail "OOM") with the standalone tokens so far
+;; and engines whose pagers no longer map those blocks, so the returned target serves the warm prompt
+;; exactly like a fresh warmed engine (the input engines would emit wrong tokens there).
+(def- test-spec-failure-cache! ((sess rt/RtSession) (params (map str ten/Tensor))) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((w (iota 30 24))
+         (q (iota 70 8))
+         (tgw (warm-engine! sess params w 7))
+         (rs (assert-ok "draft live request" (eng/infer-submit-request! (fresh-engine! sess params 'none 5) (iota 60 8) ""
+                                                                         (greedy-cfg) nil 50)))
+         (d1 (step-n! (car rs) 2))
+         (ref (assert-ok "standalone q" (eng/infer-generate-batch! (fresh-engine! sess params 'none 128) (list q) "" (greedy-cfg) nil 13)))
+         (sr (assert-ok "failed spec returns its engines" (eng/infer-spec-generate! d1 tgw q (greedy-cfg) 2 13)))
+         (got (nth 0 sr))
+         (t2 (nth 6 sr))
+         (reuse (assert-ok "returned target reuse" (eng/infer-generate-batch! t2 (list w) "" (greedy-cfg) nil 4)))
+         (fresh (assert-ok "fresh warm reuse" (eng/infer-generate-batch! (warm-engine! sess params w 7) (list w) "" (greedy-cfg) nil 4))))
+    (assert-eq "warm target caches 6 of 7 blocks" (list 1 6)
+               (list (list-len (kp/kvpagerstate-free-list (eng/inferengine-pager tgw))) (len (kp/kvpagerstate-radix-ref (eng/inferengine-pager tgw)))))
+    (assert-eq "draft live request holds 2 of 5 blocks" 3 (list-len (kp/kvpagerstate-free-list (eng/inferengine-pager d1))))
+    (assert-eq "spec ends 'error with detail OOM" (list 'error "OOM") (list (nth 4 sr) (nth 7 sr)))
+    (assert-true "spec emitted tokens before the draft OOM" (fx> (list-len got) 1))
+    (assert-eq "tokens before the failure are the standalone prefix" (take-i64 (gen-ids ref) (list-len got)) got)
+    (assert-true "the target evicted warm entries W can match" (fx>= (evicted-count tgw t2) 2))
+    (assert-ok "returned draft pager invariants" (kp/pager-check-invariants (eng/inferengine-pager (nth 5 sr))))
+    (assert-ok "returned target pager invariants" (kp/pager-check-invariants (eng/inferengine-pager t2)))
+    (assert-eq "returned target serves the warm prompt like a fresh warm engine" (gen-ids fresh) (gen-ids reuse))
+    (assert-ok "standalone teardown" (eng/infer-engine-teardown! (car ref)))
+    (assert-ok "failed-spec draft teardown" (eng/infer-engine-teardown! (nth 5 sr)))
+    (assert-ok "failed-spec target teardown" (eng/infer-engine-teardown! (car reuse)))
+    (assert-ok "fresh warm teardown" (eng/infer-engine-teardown! (car fresh)))
+    (print (cat "  [OK] Gate 12a: failed spec (draft OOM after target eviction) ends 'error after " (format-sexp got)
+                ", returned target == fresh warm " (format-sexp (gen-ids reuse))))
+    t))
+
+;; Rev-W6-r3 HIGH (scheduler): a forward that fails after its prefill took a warm Radix block (layer 1's
+;; LoRA projection was freed behind the engine, so layer 0 and 1 KV are already written) finishes its
+;; batch 'error on the prepared pager instead of returning the error with the stale input engine; the
+;; returned engine serves w plus one token (which would reuse the overwritten block) like a fresh warm one.
+(def- test-sched-failure-cache! ((sess rt/RtSession) (params (map str ten/Tensor))) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((w (iota 30 24))
+         (w1 (append w (list 99)))
+         (ka "model.layers.1.mlp.down_proj.weight.lora_A")
+         (kb "model.layers.1.mlp.down_proj.weight.lora_B")
+         (ad (put (put (map) ka (ten/tensor-from-f32-list (list 128 2) (lcg-list 256 31 0.05 nil)))
+                  kb (ten/tensor-from-f32-list (list 2 256) (lcg-list 512 32 0.05 nil))))
+         (e0 (warm-engine! sess params w 7))
+         (e1 (assert-ok "publish late adapter" (eng/infer-publish-lora! e0 "late" (lora/make-loraconfig 2 1.0 (list "down_proj.weight")) ad t)))
+         (hs (mdl/loraadapterweights-handles (eng/adaptersnapshot-weights (car (eng/inferengine-adapter-snaps e1)))))
+         (_k (assert-ok "free lora_A behind the engine" (rt/rt-free sess (get hs ka))))
+         (rs (assert-ok "submit adapter request" (eng/infer-submit-request! e1 (iota 70 8) "late" (greedy-cfg) nil 3)))
+         (e2 (assert-ok "failed forward step returns its engine" (eng/infer-step-scheduler! (car rs))))
+         (p (assert-ok "poll failed request" (eng/infer-poll-request e2 (cdr rs))))
+         (pg (eng/inferengine-pager e2))
+         (reuse (assert-ok "returned engine w+1" (eng/infer-generate-batch! e2 (list w1) "" (greedy-cfg) nil 3)))
+         (fresh (assert-ok "fresh warm w+1" (eng/infer-generate-batch! (warm-engine! sess params w 7) (list w1) "" (greedy-cfg) nil 3))))
+    (assert-eq "failed batch finishes 'error" (list t 'error) (list (nth 1 p) (nth 2 p)))
+    (assert-true "the failed prefill evicted a warm entry" (fx>= (evicted-count e0 e2) 1))
+    (assert-ok "failed step pager invariants" (kp/pager-check-invariants pg))
+    (assert-eq "failed step leaves no live sequence" 0 (len (kp/kvpagerstate-seq-tables pg)))
+    (assert-eq "returned engine serves w+1 like a fresh warm engine" (gen-ids fresh) (gen-ids reuse))
+    ;; The adapter free reports the stale lora_A (and may stop before lora_B, freed here if so).
+    (let* ((_td (eng/infer-engine-teardown! (car reuse)))
+           (_fb (rt/rt-free sess (get hs kb))))
+      t)
+    (assert-ok "fresh warm teardown" (eng/infer-engine-teardown! (car fresh)))
+    (print (cat "  [OK] Gate 12b: scheduler forward failure after eviction finishes 'error; returned engine == fresh warm "
+                (format-sexp (gen-ids reuse))))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Gate 13: review round 4 (shared pools, fork and drain recovery, FP traps)
+;; ---------------------------------------------------------------------------
+
+;; Rev-W6-r4 HIGH #1: one engine (or an engine derived from it) as both draft and target would hand the
+;; same physical KV blocks to two pagers; infer-spec-generate! refuses before any forward or handle use.
+(def- test-spec-shared-pools! ((sess rt/RtSession) (params (map str ten/Tensor))) -> bool (!io !fs !net !try)
+  (let* ((e (fresh-engine! sess params 'none 16))
+         (same (eng/infer-spec-generate! e e (list 3 7 1) (greedy-cfg) 2 4))
+         (sr (assert-ok "distinct engines" (eng/infer-spec-generate! (fresh-engine! sess params 'none 16) e (list 3 7 1) (greedy-cfg) 2 4)))
+         (derived (eng/infer-spec-generate! (nth 6 sr) e (list 3 7 1) (greedy-cfg) 2 4)))
+    (assert-eq "same engine as draft and target is refused"
+               (cons 'err "infer-spec-generate!: draft and target engines cannot share KV pools") same)
+    (assert-eq "an engine derived from the target is refused" 'err (car derived))
+    (assert-ok "refused run left the pager untouched" (kp/pager-check-invariants (eng/inferengine-pager e)))
+    (assert-ok "spec draft teardown" (eng/infer-engine-teardown! (nth 5 sr)))
+    (assert-ok "spec target teardown" (eng/infer-engine-teardown! (nth 6 sr)))
+    (print "  [OK] Gate 13a: draft/target sharing KV pools refused before any forward")
+    t))
+
+;; Rev-W6-r4 HIGH #2: a fork whose parent's prefill forward fails after evicting a warm Radix block
+;; (layer 1's LoRA lora_A freed behind the engine) returns the latest engine with group-size 'error
+;; results instead of an error that leaves the caller on the stale engine; it serves w + 1 like a
+;; fresh warm engine.
+(def- test-fork-failure-cache! ((sess rt/RtSession) (params (map str ten/Tensor))) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((w (iota 30 24))
+         (w1 (append w (list 99)))
+         (ka "model.layers.1.mlp.down_proj.weight.lora_A")
+         (kb "model.layers.1.mlp.down_proj.weight.lora_B")
+         (ad (put (put (map) ka (ten/tensor-from-f32-list (list 128 2) (lcg-list 256 31 0.05 nil)))
+                  kb (ten/tensor-from-f32-list (list 2 256) (lcg-list 512 32 0.05 nil))))
+         (e0 (warm-engine! sess params w 7))
+         (e1 (assert-ok "publish late adapter" (eng/infer-publish-lora! e0 "late" (lora/make-loraconfig 2 1.0 (list "down_proj.weight")) ad t)))
+         (hs (mdl/loraadapterweights-handles (eng/adaptersnapshot-weights (car (eng/inferengine-adapter-snaps e1)))))
+         (_k (assert-ok "free lora_A behind the engine" (rt/rt-free sess (get hs ka))))
+         (rf (assert-ok "failed fork returns its engine" (eng/infer-fork-rollouts! e1 (iota 70 9) 3 "late" (greedy-cfg) 3)))
+         (e2 (car rf))
+         (pg (eng/inferengine-pager e2))
+         (reuse (assert-ok "returned engine w+1" (eng/infer-generate-batch! e2 (list w1) "" (greedy-cfg) nil 3)))
+         (fresh (assert-ok "fresh warm w+1" (eng/infer-generate-batch! (warm-engine! sess params w 7) (list w1) "" (greedy-cfg) nil 3))))
+    (assert-eq "every rollout reports 'error" (list 'error 'error 'error) (finish-reasons (cdr rf)))
+    (assert-true "the failed prefill evicted a warm entry" (fx>= (evicted-count e0 e2) 1))
+    (assert-ok "failed fork pager invariants" (kp/pager-check-invariants pg))
+    (assert-eq "failed fork leaves no live sequence or request" (list 0 0)
+               (list (len (kp/kvpagerstate-seq-tables pg)) (get (eng/infer-engine-stats e2) "total_requests")))
+    (assert-eq "returned engine serves w+1 like a fresh warm engine" (gen-ids fresh) (gen-ids reuse))
+    (let* ((_td (eng/infer-engine-teardown! (car reuse)))
+           (_fb (rt/rt-free sess (get hs kb))))
+      t)
+    (assert-ok "fresh warm teardown" (eng/infer-engine-teardown! (car fresh)))
+    (print "  [OK] Gate 13b: failed fork (parent prefill error after eviction) returns its engine; == fresh warm")
+    t))
+
+;; Returns the fp handle of key k in e's oldest weight snapshot.
+(def- snap-handle ((e eng/InferEngine) (k str)) -> i64
+  (get (mdl/modelweights-fp-handles (eng/weightsnapshot-weights (car (eng/inferengine-weight-snaps e)))) k))
+
+;; Rev-W6-r4 HIGH #3: the last request of a retired snapshot whose weight handle was freed behind the
+;; engine ends (by cancel, or 'error when its forward hits the stale handle); the drain attempts every free
+;; and the call returns the corrected engine (snapshot dropped, fault recorded) instead of an error. That
+;; engine serves like a fresh one and its teardown reports the fault with 0 live handles.
+(def- test-drain-failure! ((sess rt/RtSession) (params (map str ten/Tensor)) (by-cancel bool)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((p0 (list 5 9 2 8 1 7))
+         (rs (assert-ok "submit on v1" (eng/infer-submit-request! (fresh-engine! sess params 'none 16) p0 "" (greedy-cfg) nil 4)))
+         (e1 (step-n! (car rs) 1))
+         (e2 (assert-ok "publish v2 while v1 serves" (eng/infer-publish-weights! e1 params t)))
+         (_k (assert-ok "free a v1 weight behind the engine" (rt/rt-free sess (snap-handle e2 "model.layers.1.mlp.down_proj.weight"))))
+         (e3 (if by-cancel
+               (assert-ok "cancel drains v1 and returns its engine" (eng/infer-cancel-request! e2 (cdr rs)))
+               (assert-ok "failed step drains v1 and returns its engine" (eng/infer-step-scheduler! e2))))
+         (p (assert-ok "poll" (eng/infer-poll-request e3 (cdr rs))))
+         (st (eng/infer-engine-stats e3))
+         (got (assert-ok "v2 generate on the returned engine" (eng/infer-generate-batch! e3 (list p0) "" (greedy-cfg) nil 3)))
+         (want (assert-ok "fresh generate" (eng/infer-generate-batch! (fresh-engine! sess params 'none 16) (list p0) "" (greedy-cfg) nil 3)))
+         (label (if by-cancel "cancel" "failed forward")))
+    (assert-eq (cat label " finishes the v1 request") (list t (if by-cancel 'cancelled 'error)) (list (nth 1 p) (nth 2 p)))
+    (assert-eq (cat label " drops v1 and records the drain fault") (list 1 1) (list (get st "weight_snapshots") (get st "faults")))
+    (assert-ok (cat label " pager invariants") (kp/pager-check-invariants (eng/inferengine-pager e3)))
+    (assert-eq (cat label " returned engine serves like a fresh one") (gen-ids want) (gen-ids got))
+    (assert-ok "fresh teardown" (eng/infer-engine-teardown! (car want)))
+    (assert-true (cat label " teardown reports the drain fault") (not (eq (car (eng/infer-engine-teardown! (car got))) 'ok)))
+    (assert-zero-handles! (cat label " drain failure") sess)
+    (print (cat "  [OK] Gate 13c: drain failure via " label " returns the corrected engine; every free attempted, 0 live handles"))
+    t))
+
+;; Writes and builds (with cc) the runtime with FE_INVALID | FE_OVERFLOW | FE_DIVBYZERO trapping
+;; enabled in main.
+(def- build-trap-daemon! ((tmpdir str) (cc (? str)) (tag str)) -> str (!io !fs !fs-ro !exec !try)
+  (let* ((src (sh/path-join tmpdir "rt_trap.c"))
+         (out (sh/path-join tmpdir (cat "rt_trap_" tag)))
+         (_w (write-file src (cat "#define main rt_daemon_main\n#include \"alien_ml_rt.c\"\n#undef main\n#include <fenv.h>\n"
+                                  "int feenableexcept(int);\nint main(int argc, char **argv) {\n"
+                                  "    feenableexcept(FE_INVALID | FE_OVERFLOW | FE_DIVBYZERO);\n"
+                                  "    return rt_daemon_main(argc, argv);\n}\n")))
+         (rc (sh/exec-cmd (list cc "-std=c11" "-O3" "-march=native" "-ffp-contract=off" "-fno-fast-math"
+                                "-Wall" "-Wextra" "-Werror" "-I" (sh/abs-path "ext/ml") src "-o" out "-pthread" "-ldl" "-lm") "")))
+    (if (fx= (at rc 0) 0) out (error (cat "trap daemon build failed: " (at rc 2))))))
+
+;; Checks op on the trapping daemon ts against the normal daemon sess: bitwise equal on the 16-lane body
+;; xs (edge values at 6..10) and the masked tail, with the libm limits on the edge lanes.
+(def- fp-trap-op! ((ts rt/RtSession) (sess rt/RtSession) (op str) (xs (list f64)) (tail (list f64)) (fmax f64))
+  -> bool (!io !fs !fs-ro !net !try)
+  (let* ((a (ew-unary! ts op xs))
+         (b (ew-unary! sess op xs))
+         (c (ew-unary! ts op tail))
+         (d (ew-unary! sess op tail))
+         (v (car (cdr a))))
+    (assert-true (cat op " trap daemon == normal daemon (bitwise)") (and (equal (car a) (car b)) (equal (car c) (car d))))
+    (assert-true (cat op "(+Inf) == +Inf") (f64= (nth 6 v) (num/f64-inf)))
+    (assert-true (cat op "(-Inf) == 0") (f64= (nth 7 v) 0.0))
+    (assert-true (cat op "(FLT_MAX) == FLT_MAX") (f64= (nth 8 v) fmax))
+    (assert-true (cat op "(-FLT_MAX) == 0") (f64= (nth 9 v) 0.0))
+    (assert-true (cat op "(NaN) is NaN") (num/f64-nan-p (nth 10 v)))))
+
+;; Rev-W6-r4 MEDIUM #4: AVX-512 silu/gelu never feed rejected lanes (+-Inf, +-FLT_MAX, NaN) to the
+;; polynomial, so a daemon trapping FE_INVALID / FE_OVERFLOW survives them in a 16-lane body and in a
+;; masked tail, returns the libm limits there, and matches the normal daemon bitwise on in-range lanes.
+;; A sqrt(-1) control then proves the traps are live. clang gets its own build: it may emit signaling
+;; vector compares for quiet predicates, so the range tests must not compare NaN lanes in the FPU.
+(def- test-unary-fp-traps! ((sess rt/RtSession) (tmpdir str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let ((clang (sh/sys-which "clang")))
+    (unary-fp-traps-cc! sess tmpdir (sh/sys-which "gcc") "gcc")
+    (if (null clang)
+      (let ((_p (print "  [SKIP] Gate 13d clang trapping daemon: clang not found"))) t)
+      (unary-fp-traps-cc! sess tmpdir clang "clang"))))
+
+;; Runs the Gate 13d checks on a trapping daemon built with cc.
+(def- unary-fp-traps-cc! ((sess rt/RtSession) (tmpdir str) (cc (? str)) (tag str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((fmax 3.4028234663852886e38)
+         (edge2 (list (num/f64-inf) (num/f64-ninf) fmax (f64- 0.0 fmax) (num/f64-nan)))
+         (xs (append (lcg-list 6 41 4.0 nil) (append edge2 (lcg-list 7 42 4.0 nil))))
+         (tail (append (lcg-list 3 43 4.0 nil) edge2))
+         (ts (assert-ok "start trap daemon" (rt/rt-start (build-trap-daemon! tmpdir cc tag) "cpu"))))
+    (fp-trap-op! ts sess "silu" xs tail fmax)
+    (fp-trap-op! ts sess "gelu" xs tail fmax)
+    (assert-zero-handles! "trap daemon" ts)
+    (let* ((h (assert-ok "upload -1" (rt/rt-upload-f32 ts (f32-vec-from-list (list -1.0)))))
+           (ctl (xa-try (lambda () (rt/rt-ew-unary ts "sqrt" h))))
+           (_st (xa-try (lambda () (rt/rt-stop ts)))))
+      (assert-true "control: sqrt(-1) kills the trapping daemon (traps are live)"
+                   (not (and (vecp ctl) (eq (at ctl 0) 'ok) (pairp (at ctl 1)) (eq (car (at ctl 1)) 'ok)))))
+    (print (cat "  [OK] Gate 13d (" tag "): silu/gelu on +-Inf, +-FLT_MAX, NaN raise no FE_INVALID/FE_OVERFLOW (trapping daemon), libm limits"))
+    t))
 
 ;; ---------------------------------------------------------------------------
 ;; Main entrypoint
@@ -645,6 +1004,16 @@
                                     (test-spec-warm-eviction! sess params)
                                     (test-publish-rollback! sess params)
                                     (test-greedy-vocab-range!)
+                                    (test-unary-lanes! sess)
+                                    (test-spec-chunked-prefill! sess params (list 10 1 2 3 4))
+                                    (test-spec-chunked-prefill! sess params (iota 20 13))
+                                    (test-spec-failure-cache! sess params)
+                                    (test-sched-failure-cache! sess params)
+                                    (test-spec-shared-pools! sess params)
+                                    (test-fork-failure-cache! sess params)
+                                    (test-drain-failure! sess params t)
+                                    (test-drain-failure! sess params nil)
+                                    (test-unary-fp-traps! sess tmpdir)
                                     (test-throughput! sess params)
                                     (assert-zero-handles! "main session" sess)
                                     (print "  [OK] Gate 7: active_handles == 0 after every teardown")
