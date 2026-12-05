@@ -1,0 +1,474 @@
+;;; lib/exp/ml/fuse_rt_cpu.aln -- Pure CPU graph-level fusion analysis (GEMM_EPI, 2D transpose folding,
+;;; EW_CHAIN) for exp.ml.fuse_rt ml-compile-fast plans.
+;;; Internal macro-free helper sub-module imported by exp.ml.fuse_rt.
+
+(module exp.ml.fuse_rt_cpu
+  (import exp.ml.shape :as sh)
+  (import exp.ml.tensor :as ten)
+  (import exp.ml.graph :as gr)
+  (import exp.ml.fuse_rt_util)
+  (export build-cpu-fuse-info)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Use counts and node predicates
+  ;; ---------------------------------------------------------------------------
+
+  ;; Increments use counts and appends consumer index for each input of a node.
+  (def- cpu-count-inputs-loop ((in-idxs (list i64)) (cidx i64) (uc any) (cm any)) -> (pair any any)
+    (if (null in-idxs)
+      (cons uc cm)
+      (let* ((i (car in-idxs))
+             (uc1 (put uc i (fx+ (map-get-or uc i 0) 1)))
+             (cm1 (put cm i (cons cidx (map-get-or cm i nil)))))
+        (cpu-count-inputs-loop (cdr in-idxs) cidx uc1 cm1))))
+
+  ;; Marks all graph outputs in out-set and adds +1 to their use counts so outputs are never absorbed.
+  (def- cpu-mark-outputs-loop ((out-idxs (list i64)) (uc any) (os any)) -> (pair any any)
+    (if (null out-idxs)
+      (cons uc os)
+      (let ((o (car out-idxs)))
+        (cpu-mark-outputs-loop (cdr out-idxs)
+                               (put uc o (fx+ (map-get-or uc o 0) 1))
+                               (put os o t)))))
+
+  ;; Builds (use-cnt consumers out-set) across all graph nodes and output indices.
+  (def- cpu-build-use-info-loop ((nodes (list gr/MlNode)) (uc any) (cm any)) -> (pair any any)
+    (if (null nodes)
+      (cons uc cm)
+      (let* ((nd (car nodes))
+             (p (cpu-count-inputs-loop (gr/mlnode-input-idxs nd) (gr/mlnode-idx nd) uc cm)))
+        (cpu-build-use-info-loop (cdr nodes) (car p) (cdr p)))))
+
+  ;; Returns t iff two i64 shape lists are elementwise equal.
+  (def- cpu-shape-eq ((a (list i64)) (b (list i64))) -> bool
+    (cond
+      ((and (null a) (null b)) t)
+      ((or (null a) (null b)) nil)
+      ((fx= (car a) (car b)) (cpu-shape-eq (cdr a) (cdr b)))
+      (t nil)))
+
+  ;; Returns t iff nd is a 2D f32 transpose swapping axes 0 and 1.
+  (def- cpu-is-2d-transpose-p ((nd gr/MlNode) (node-map any)) -> bool
+    (and (eq (gr/mlnode-kind nd) 'op)
+         (eq (gr/mlnode-op nd) 'transpose)
+         (eq (gr/mlnode-dtype nd) 'f32)
+         (fx= (sh/shape-rank (gr/mlnode-shape nd)) 2)
+         (pairp (gr/mlnode-input-idxs nd))
+         (let* ((src (get node-map (car (gr/mlnode-input-idxs nd))))
+                (attrs (gr/mlnode-attrs nd))
+                (a0 (car attrs))
+                (a1 (car (cdr attrs)))
+                (n0 (if (fx< a0 0) (fx+ a0 2) a0))
+                (n1 (if (fx< a1 0) (fx+ a1 2) a1)))
+           (and (eq (gr/mlnode-dtype src) 'f32)
+                (fx= (sh/shape-rank (gr/mlnode-shape src)) 2)
+                (not (fx= n0 n1))))))
+
+  ;; Returns t iff nd is an f32 expand of a 1D (N,) or (1, N) bias tensor to (M, N).
+  (def- cpu-is-bias-expand-p ((nd gr/MlNode) (node-map any) (m i64) (n i64)) -> bool
+    (and (eq (gr/mlnode-kind nd) 'op)
+         (eq (gr/mlnode-op nd) 'expand)
+         (eq (gr/mlnode-dtype nd) 'f32)
+         (cpu-shape-eq (gr/mlnode-shape nd) (list m n))
+         (pairp (gr/mlnode-input-idxs nd))
+         (let* ((src (get node-map (car (gr/mlnode-input-idxs nd))))
+                (ssh (gr/mlnode-shape src)))
+           (and (eq (gr/mlnode-dtype src) 'f32)
+                (or (cpu-shape-eq ssh (list n))
+                    (cpu-shape-eq ssh (list 1 n)))))))
+
+  ;; Extracts (ok . f64-val) if nd is a uniform f32 scalar/const/fill/expand-of-const, else nil.
+  (def- cpu-extract-uniform-f32 ((nd gr/MlNode) (node-map any) (depth i64)) -> any
+    (cond
+      ((fx> depth 4) nil)
+      ((not (eq (gr/mlnode-dtype nd) 'f32)) nil)
+      ((eq (gr/mlnode-kind nd) 'const)
+       (let* ((ct (gr/mlnode-const-tensor nd))
+              (n (ten/tensor-numel ct)))
+         (if (and (ten/tensor-is-pure-p ct) (fx> n 0) (fx<= n 64))
+           (let ((vals (ten/tensor-to-list ct)))
+             (if (and (pairp vals) (uniform-const-val-loop (cdr vals) (car vals)))
+               (cons 'ok (to-f64 (car vals)))
+               nil))
+           nil)))
+      ((and (eq (gr/mlnode-kind nd) 'op) (eq (gr/mlnode-op nd) 'fill))
+       (cons 'ok (to-f64 (car (gr/mlnode-attrs nd)))))
+      ((and (eq (gr/mlnode-kind nd) 'op) (eq (gr/mlnode-op nd) 'expand) (pairp (gr/mlnode-input-idxs nd)))
+       (cpu-extract-uniform-f32 (get node-map (car (gr/mlnode-input-idxs nd))) node-map (fx+ depth 1)))
+      (t nil)))
+
+  ;; Returns t iff nd is a uniform f32 constant tensor of all zeros (0.0 or -0.0).
+  (def- cpu-is-zero-f32-p ((nd gr/MlNode) (node-map any)) -> bool
+    (let ((u (cpu-extract-uniform-f32 nd node-map 0)))
+      (and (pairp u) (f64= (cdr u) 0.0))))
+
+  ;; Returns t iff op is a supported GEMM_EPI forward activation symbol.
+  (def- cpu-gemm-epi-act-p ((op sym)) -> bool
+    (or (eq op 'relu) (eq op 'silu) (eq op 'gelu) (eq op 'sigmoid)))
+
+  ;; Inserts a list of node indices into map m mapped to t.
+  (def- cpu-mark-set-loop ((idxs (list i64)) (m any)) -> any
+    (if (null idxs)
+      m
+      (cpu-mark-set-loop (cdr idxs) (put m (car idxs) t))))
+
+  ;; Returns the other input index of a 2-input node, or -1 if both inputs equal self-idx.
+  (def- cpu-binary-other-idx ((ins (list i64)) (self-idx i64)) -> i64
+    (let ((i0 (car ins))
+          (i1 (car (cdr ins))))
+      (cond
+        ((and (fx= i0 self-idx) (not (fx= i1 self-idx))) i1)
+        ((and (fx= i1 self-idx) (not (fx= i0 self-idx))) i0)
+        (t -1))))
+
+  ;; Checks whether tip (use-cnt == 2, non-output) feeds exactly relu(tip) and le(tip, 0.0)
+  ;; with relu before le so relu_bwd / training graphs can fuse GEMM_EPI relu and redirect tip -> relu.
+  (def- cpu-match-train-relu ((tip-idx i64) (cs (list i64)) (node-map any) (claimed any)) -> i64
+    (if (and (pairp cs) (pairp (cdr cs)) (null (cddr cs)))
+      (let* ((n0 (get node-map (car cs)))
+             (n1 (get node-map (cadr cs)))
+             (relu-nd (cond ((eq (gr/mlnode-op n0) 'relu) n0)
+                            ((eq (gr/mlnode-op n1) 'relu) n1)
+                            (t nil)))
+             (le-nd (cond ((eq (gr/mlnode-op n0) 'le) n0)
+                          ((eq (gr/mlnode-op n1) 'le) n1)
+                          (t nil))))
+        (if (and (not (null relu-nd)) (not (null le-nd))
+                 (not (has claimed (gr/mlnode-idx relu-nd)))
+                 (fx< (gr/mlnode-idx relu-nd) (gr/mlnode-idx le-nd))
+                 (let ((lins (gr/mlnode-input-idxs le-nd)))
+                   (and (fx= (car lins) tip-idx)
+                        (cpu-is-zero-f32-p (get node-map (cadr lins)) node-map))))
+          (gr/mlnode-idx relu-nd)
+          -1))
+      -1))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Pass 1: GEMM_EPI / transposed GEMM matching
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns t iff transpose input t-nd of a matmul is a single-use, non-output, unclaimed 2D transpose
+  ;; that can be folded into the GEMM transpose flag.
+  (def- cpu-foldable-transpose-p ((t-nd gr/MlNode) (node-map any) (uc any) (out-set any) (claimed any)) -> bool
+    (and (cpu-is-2d-transpose-p t-nd node-map)
+         (not (has out-set (gr/mlnode-idx t-nd)))
+         (fx= (map-get-or uc (gr/mlnode-idx t-nd) 0) 1)
+         (not (has claimed (gr/mlnode-idx t-nd)))))
+
+  ;; Matches relu_bwd where(le(z, 0.0), 0.0, g) consuming single-use matmul g; returns
+  ;; (list where-idx z-idx cond-idx true-idx zero-idx) or nil.
+  (def- cpu-match-relu-bwd ((gidx i64) (gsh (list i64)) (g-uc i64) (g-cs any) (node-map any) (claimed any)) -> any
+    (if (and (fx= g-uc 1) (pairp g-cs))
+      (let ((wnd (get node-map (car g-cs))))
+        (if (and (eq (gr/mlnode-kind wnd) 'op)
+                 (eq (gr/mlnode-op wnd) 'where)
+                 (eq (gr/mlnode-dtype wnd) 'f32)
+                 (cpu-shape-eq (gr/mlnode-shape wnd) gsh)
+                 (not (has claimed (gr/mlnode-idx wnd))))
+          (let* ((wins (gr/mlnode-input-idxs wnd))
+                 (cidx (car wins))
+                 (tidx (cadr wins))
+                 (fidx (car (cddr wins)))
+                 (cnd (get node-map cidx))
+                 (tnd (get node-map tidx)))
+            (if (and (fx= fidx gidx)
+                     (cpu-is-zero-f32-p tnd node-map)
+                     (eq (gr/mlnode-kind cnd) 'op)
+                     (eq (gr/mlnode-op cnd) 'le))
+              (let* ((lins (gr/mlnode-input-idxs cnd))
+                     (zidx (car lins))
+                     (zzidx (cadr lins))
+                     (znd (get node-map zidx)))
+                (if (and (cpu-is-zero-f32-p (get node-map zzidx) node-map)
+                         (eq (gr/mlnode-dtype znd) 'f32)
+                         (cpu-shape-eq (gr/mlnode-shape znd) gsh)
+                         (fx< zidx (gr/mlnode-idx wnd)))
+                  (list (gr/mlnode-idx wnd) zidx cidx tidx zzidx)
+                  nil))
+              nil))
+          nil))
+      nil))
+
+  ;; Claims a matched relu_bwd where node as one GEMM_EPI relu_bwd spec, skipping the matmul and the
+  ;; single-use le / zero-expand feeders; returns (list fuse-map skip-set claimed).
+  (def- cpu-fuse-relu-bwd ((bwd-hit (list i64)) (gidx i64) (gemm (list i64)) (base-skips (list i64))
+                           (node-map any) (uc any) (out-set any) (fmap any) (skips any) (claimed any)) -> (list any)
+    (let* ((widx (car bwd-hit))
+           (zidx (cadr bwd-hit))
+           (cidx (car (cddr bwd-hit)))
+           (tidx (car (cdr (cddr bwd-hit))))
+           (zzidx (car (cddr (cddr bwd-hit))))
+           (skip-cidx (and (fx= (map-get-or uc cidx 0) 1) (not (has out-set cidx))))
+           (extra-skips
+             (append base-skips
+                     (cons gidx
+                           (append (if skip-cidx (list cidx) nil)
+                                   (append (if (and (eq (gr/mlnode-op (get node-map tidx)) 'expand)
+                                                    (fx= (map-get-or uc tidx 0) 1)
+                                                    (not (has out-set tidx)))
+                                             (list tidx) nil)
+                                           (if (and skip-cidx
+                                                    (eq (gr/mlnode-op (get node-map zzidx)) 'expand)
+                                                    (not (fx= zzidx tidx))
+                                                    (fx= (map-get-or uc zzidx 0) 1)
+                                                    (not (has out-set zzidx)))
+                                             (list zzidx) nil))))))
+           (spec (list 'gemm-epi "relu_bwd" (at gemm 0) (at gemm 1) -1 zidx
+                       (at gemm 2) (at gemm 3) (at gemm 4) (at gemm 5) (at gemm 6) -1)))
+      (list (put fmap widx spec)
+            (cpu-mark-set-loop extra-skips skips)
+            (cpu-mark-set-loop (cons widx extra-skips) claimed))))
+
+  ;; Returns the single-use same-shape f32 add consumer of node idx (with use count uc-n and consumers cs),
+  ;; or nil.
+  (def- cpu-add-consumer ((uc-n i64) (cs any) (gsh (list i64)) (node-map any) (claimed any)) -> any
+    (if (and (fx= uc-n 1) (pairp cs))
+      (let ((c (get node-map (car cs))))
+        (if (and (eq (gr/mlnode-kind c) 'op)
+                 (eq (gr/mlnode-op c) 'add)
+                 (eq (gr/mlnode-dtype c) 'f32)
+                 (cpu-shape-eq (gr/mlnode-shape c) gsh)
+                 (not (has claimed (gr/mlnode-idx c))))
+          c
+          nil))
+      nil))
+
+  ;; After the bias add c1idx, absorbs an optional residual add; returns (list tip bias-src res skips).
+  (def- cpu-match-residual ((c1idx i64) (bsrc i64) (s1 (list i64)) (gsh (list i64))
+                            (node-map any) (uc any) (cm any) (skips any) (claimed any)) -> (list any)
+    (let ((c2 (cpu-add-consumer (map-get-or uc c1idx 0) (map-get-or cm c1idx nil) gsh node-map claimed)))
+      (if (null c2)
+        (list c1idx bsrc -1 s1)
+        (let ((o2 (cpu-binary-other-idx (gr/mlnode-input-idxs c2) c1idx)))
+          (if (and (fx>= o2 0) (not (has skips o2)))
+            (list (gr/mlnode-idx c2) bsrc o2 (cons c1idx s1))
+            (list c1idx bsrc -1 s1))))))
+
+  ;; Follows matmul gidx through an optional bias-expand add (then an optional residual add) or a plain
+  ;; residual add; returns (list tip-idx bias-src-idx res-idx skips) with -1 for an absent operand.
+  (def- cpu-match-bias-res ((gidx i64) (gsh (list i64)) (m i64) (n i64) (base-skips (list i64))
+                            (node-map any) (uc any) (cm any) (out-set any) (skips any) (claimed any)) -> (list any)
+    (let ((c1 (cpu-add-consumer (map-get-or uc gidx 0) (map-get-or cm gidx nil) gsh node-map claimed)))
+      (if (null c1)
+        (list gidx -1 -1 base-skips)
+        (let ((o1 (cpu-binary-other-idx (gr/mlnode-input-idxs c1) gidx)))
+          (if (not (and (fx>= o1 0) (not (has skips o1))))
+            (list gidx -1 -1 base-skips)
+            (let ((o1nd (get node-map o1)))
+              (if (cpu-is-bias-expand-p o1nd node-map m n)
+                (let ((s1 (cons gidx (if (and (fx= (map-get-or uc o1 0) 1) (not (has out-set o1)))
+                                       (cons o1 base-skips) base-skips))))
+                  (cpu-match-residual (gr/mlnode-idx c1) (car (gr/mlnode-input-idxs o1nd)) s1 gsh
+                                      node-map uc cm skips claimed))
+                (list (gr/mlnode-idx c1) -1 o1 (cons gidx base-skips)))))))))
+
+  ;; Absorbs a single-use activation after tip1 (or the training relu + le pair); returns
+  ;; (list root-idx act-str skips alias-idx).
+  (def- cpu-match-act ((tip1 i64) (skips1 (list i64)) (node-map any) (uc any) (cm any) (out-set any)
+                       (claimed any)) -> (list any)
+    (let ((t1-uc (map-get-or uc tip1 0))
+          (t1-cs (map-get-or cm tip1 nil)))
+      (cond
+        ((and (fx= t1-uc 1) (pairp t1-cs))
+         (let ((ca (get node-map (car t1-cs))))
+           (if (and (eq (gr/mlnode-kind ca) 'op)
+                    (cpu-gemm-epi-act-p (gr/mlnode-op ca))
+                    (eq (gr/mlnode-dtype ca) 'f32)
+                    (not (has claimed (gr/mlnode-idx ca))))
+             (list (gr/mlnode-idx ca) (str (gr/mlnode-op ca)) (cons tip1 skips1) -1)
+             (list tip1 "none" skips1 -1))))
+        ((and (fx= t1-uc 2) (not (has out-set tip1)))
+         (let ((ridx (cpu-match-train-relu tip1 t1-cs node-map claimed)))
+           (if (fx>= ridx 0)
+             (list ridx "relu" (cons tip1 skips1) tip1)
+             (list tip1 "none" skips1 -1))))
+        (t (list tip1 "none" skips1 -1)))))
+
+  ;; Fuses the forward chain matmul -> (+ bias) -> (+ res) -> (act) into GEMM_EPI, or a transposed-only
+  ;; matmul into GEMM; an unfused plain matmul is left alone. Returns (list fuse-map skip-set claimed).
+  (def- cpu-fuse-forward ((gidx i64) (gsh (list i64)) (gemm (list i64)) (base-skips (list i64))
+                          (node-map any) (uc any) (cm any) (out-set any) (fmap any) (skips any) (claimed any))
+    -> (list any)
+    (let* ((step1 (cpu-match-bias-res gidx gsh (at gemm 2) (at gemm 3) base-skips node-map uc cm out-set skips claimed))
+           (bias-idx (cadr step1))
+           (res-idx (car (cddr step1)))
+           (step2 (cpu-match-act (car step1) (car (cdr (cddr step1))) node-map uc cm out-set claimed))
+           (root-idx (car step2))
+           (act-str (cadr step2))
+           (all-skips (car (cddr step2)))
+           (alias-idx (car (cdr (cddr step2))))
+           (ta (at gemm 5))
+           (tb (at gemm 6)))
+      (cond
+        ((and (fx= ta 0) (fx= tb 0) (fx< bias-idx 0) (fx< res-idx 0) (equal act-str "none"))
+         (list fmap skips claimed))
+        ((and (fx< bias-idx 0) (fx< res-idx 0) (equal act-str "none"))
+         (let ((spec (list 'gemm-trans (at gemm 0) (at gemm 1) (at gemm 2) (at gemm 3) (at gemm 4) ta tb)))
+           (list (put fmap root-idx spec)
+                 (cpu-mark-set-loop all-skips skips)
+                 (cpu-mark-set-loop (cons root-idx all-skips) claimed))))
+        (t
+         (let ((spec (list 'gemm-epi act-str (at gemm 0) (at gemm 1) bias-idx res-idx
+                           (at gemm 2) (at gemm 3) (at gemm 4) ta tb alias-idx)))
+           (list (put fmap root-idx spec)
+                 (cpu-mark-set-loop all-skips skips)
+                 (cpu-mark-set-loop (cons root-idx all-skips) claimed)))))))
+
+  ;; Attempts to match a 2D f32 matmul node into GEMM_EPI (forward or relu_bwd) or transposed GEMM,
+  ;; folding single-use 2D transposes of either operand. Returns updated (list fuse-map skip-set claimed).
+  (def- cpu-try-fuse-matmul ((g-nd gr/MlNode) (node-map any) (uc any) (cm any) (out-set any)
+                             (fmap any) (skips any) (claimed any)) -> (list any)
+    (let* ((gidx (gr/mlnode-idx g-nd))
+           (gsh (gr/mlnode-shape g-nd))
+           (gins (gr/mlnode-input-idxs g-nd))
+           (a-nd (get node-map (car gins)))
+           (b-nd (get node-map (cadr gins))))
+      (if (or (has claimed gidx)
+              (not (eq (gr/mlnode-dtype g-nd) 'f32))
+              (not (fx= (sh/shape-rank gsh) 2))
+              (not (fx= (sh/shape-rank (gr/mlnode-shape a-nd)) 2))
+              (not (fx= (sh/shape-rank (gr/mlnode-shape b-nd)) 2)))
+        (list fmap skips claimed)
+        (let* ((fold-a (cpu-foldable-transpose-p a-nd node-map uc out-set claimed))
+               (fold-b (cpu-foldable-transpose-p b-nd node-map uc out-set claimed))
+               ;; (a-idx b-idx m n k ta tb)
+               (gemm (list (if fold-a (car (gr/mlnode-input-idxs a-nd)) (gr/mlnode-idx a-nd))
+                           (if fold-b (car (gr/mlnode-input-idxs b-nd)) (gr/mlnode-idx b-nd))
+                           (car gsh) (cadr gsh) (cadr (gr/mlnode-shape a-nd))
+                           (if fold-a 1 0) (if fold-b 1 0)))
+               (base-skips (append (if fold-a (list (gr/mlnode-idx a-nd)) nil)
+                                   (if fold-b (list (gr/mlnode-idx b-nd)) nil)))
+               (bwd-hit (cpu-match-relu-bwd gidx gsh (map-get-or uc gidx 0) (map-get-or cm gidx nil) node-map claimed)))
+          (if (not (null bwd-hit))
+            (cpu-fuse-relu-bwd bwd-hit gidx gemm base-skips node-map uc out-set fmap skips claimed)
+            (cpu-fuse-forward gidx gsh gemm base-skips node-map uc cm out-set fmap skips claimed))))))
+
+  ;; Pass 1: scans all nodes for 2D f32 matmul fusion opportunities.
+  (def- cpu-fuse-matmuls-loop ((nodes (list gr/MlNode)) (node-map any) (uc any) (cm any) (out-set any)
+                                (fmap any) (skips any) (claimed any)) -> (list any)
+    (if (null nodes)
+      (list fmap skips claimed)
+      (let ((nd (car nodes)))
+        (if (and (eq (gr/mlnode-kind nd) 'op) (eq (gr/mlnode-op nd) 'matmul))
+          (let ((r (cpu-try-fuse-matmul nd node-map uc cm out-set fmap skips claimed)))
+            (cpu-fuse-matmuls-loop (cdr nodes) node-map uc cm out-set (car r) (cadr r) (car (cddr r))))
+          (cpu-fuse-matmuls-loop (cdr nodes) node-map uc cm out-set fmap skips claimed)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Pass 2: EW_CHAIN matching
+  ;; ---------------------------------------------------------------------------
+
+  ;; Classifies a single f32 node as an EW_CHAIN step:
+  ;; returns (list in-idx step-token opt-skip-const-idx) or nil if not chainable.
+  (def- cpu-ew-chain-step-info ((nd gr/MlNode) (node-map any) (uc any) (out-set any) (skips any) (claimed any)) -> any
+    (let ((idx (gr/mlnode-idx nd))
+          (op (gr/mlnode-op nd)))
+      (cond
+        ((or (not (eq (gr/mlnode-kind nd) 'op))
+             (not (eq (gr/mlnode-dtype nd) 'f32))
+             (has claimed idx)
+             (has skips idx))
+         nil)
+        ((rt-unary-op-p op)
+         (let* ((in-idx (car (gr/mlnode-input-idxs nd)))
+                (in-nd (get node-map in-idx)))
+           (if (and (not (has skips in-idx)) (eq (gr/mlnode-dtype in-nd) 'f32))
+             (list in-idx (str op) -1)
+             nil)))
+        ((or (eq op 'add) (eq op 'sub) (eq op 'mul) (eq op 'div) (eq op 'max) (eq op 'min) (eq op 'pow))
+         (let* ((ins (gr/mlnode-input-idxs nd))
+                (i0 (car ins))
+                (i1 (cadr ins))
+                (n0 (get node-map i0))
+                (n1 (get node-map i1))
+                (c1 (cpu-extract-uniform-f32 n1 node-map 0))
+                (c0 (if (null c1) (cpu-extract-uniform-f32 n0 node-map 0) nil)))
+           (cond
+             ((and (pairp c1) (not (has skips i0)) (eq (gr/mlnode-dtype n0) 'f32)
+                   (cpu-shape-eq (gr/mlnode-shape n0) (gr/mlnode-shape nd)))
+              (let ((wf (format-wire-scalar 'f32 (cdr c1)))
+                    (cskip (if (and (eq (gr/mlnode-kind n1) 'op) (eq (gr/mlnode-op n1) 'expand)
+                                    (fx= (map-get-or uc i1 0) 1) (not (has out-set i1)))
+                             i1 -1)))
+                (if (eq (car wf) 'ok)
+                  (let ((sname (cond ((eq op 'add) "adds") ((eq op 'sub) "subs") ((eq op 'mul) "muls")
+                                     ((eq op 'div) "divs") ((eq op 'max) "maxs") ((eq op 'min) "mins")
+                                     (t "pows"))))
+                    (list i0 (cat sname ":" (cdr wf)) cskip))
+                  nil)))
+             ((and (pairp c0) (not (eq op 'pow)) (not (has skips i1)) (eq (gr/mlnode-dtype n1) 'f32)
+                   (cpu-shape-eq (gr/mlnode-shape n1) (gr/mlnode-shape nd)))
+              (let ((wf (format-wire-scalar 'f32 (cdr c0)))
+                    (cskip (if (and (eq (gr/mlnode-kind n0) 'op) (eq (gr/mlnode-op n0) 'expand)
+                                    (fx= (map-get-or uc i0 0) 1) (not (has out-set i0)))
+                             i0 -1)))
+                (if (eq (car wf) 'ok)
+                  (let ((sname (cond ((eq op 'add) "adds") ((eq op 'sub) "rsubs") ((eq op 'mul) "muls")
+                                     ((eq op 'div) "rdivs") ((eq op 'max) "maxs") (t "mins"))))
+                    (list i1 (cat sname ":" (cdr wf)) cskip))
+                  nil)))
+             (t nil))))
+        (t nil))))
+
+  ;; Extends an EW_CHAIN forward along single-use consumers up to 16 steps.
+  (def- cpu-extend-ew-chain ((cur-idx i64) (steps-rev (list str)) (mids (list i64)) (cskips (list i64))
+                             (depth i64) (node-map any) (uc any) (cm any) (out-set any) (skips any) (claimed any))
+    -> (list any)
+    (if (or (fx>= depth 16)
+            (not (fx= (map-get-or uc cur-idx 0) 1))
+            (has out-set cur-idx))
+      (list cur-idx (reverse steps-rev) mids cskips)
+      (let* ((cs (map-get-or cm cur-idx nil))
+             (next-idx (if (pairp cs) (car cs) -1))
+             (next-nd (if (fx>= next-idx 0) (get node-map next-idx) nil))
+             (info (if (not (null next-nd))
+                     (cpu-ew-chain-step-info next-nd node-map uc out-set skips claimed)
+                     nil)))
+        (if (and (pairp info) (fx= (car info) cur-idx))
+          (let* ((tok (cadr info))
+                 (csk (car (cddr info)))
+                 (cskips1 (if (fx>= csk 0) (cons csk cskips) cskips)))
+            (cpu-extend-ew-chain next-idx (cons tok steps-rev) (cons cur-idx mids) cskips1
+                                 (fx+ depth 1) node-map uc cm out-set skips claimed))
+          (list cur-idx (reverse steps-rev) mids cskips)))))
+
+  ;; Pass 2: greedily fuses unclaimed single-use f32 unary/binary-scalar chains of length >= 2.
+  (def- cpu-fuse-ew-chains-loop ((nodes (list gr/MlNode)) (node-map any) (uc any) (cm any) (out-set any)
+                                 (fmap any) (skips any) (claimed any)) -> (list any)
+    (if (null nodes)
+      (list fmap skips claimed)
+      (let* ((nd (car nodes))
+             (idx (gr/mlnode-idx nd))
+             (info (cpu-ew-chain-step-info nd node-map uc out-set skips claimed)))
+        (if (null info)
+          (cpu-fuse-ew-chains-loop (cdr nodes) node-map uc cm out-set fmap skips claimed)
+          (let* ((in-idx (car info))
+                 (tok0 (cadr info))
+                 (csk0 (car (cddr info)))
+                 (csk-init (if (fx>= csk0 0) (list csk0) nil))
+                 (ext (cpu-extend-ew-chain idx (list tok0) nil csk-init 1 node-map uc cm out-set skips claimed))
+                 (root-idx (car ext))
+                 (toks (cadr ext))
+                 (mids (car (cddr ext)))
+                 (cskips (car (cdr (cddr ext)))))
+            (if (fx>= (length toks) 2)
+              (let* ((all-skips (append mids cskips))
+                     (spec (list 'ew-chain in-idx toks))
+                     (fmap1 (put fmap root-idx spec))
+                     (skips1 (cpu-mark-set-loop all-skips skips))
+                     (claimed1 (cpu-mark-set-loop (cons root-idx all-skips) claimed)))
+                (cpu-fuse-ew-chains-loop (cdr nodes) node-map uc cm out-set fmap1 skips1 claimed1))
+              (cpu-fuse-ew-chains-loop (cdr nodes) node-map uc cm out-set fmap skips claimed)))))))
+
+  ;; Builds (cons fuse-map skip-set) for CPU ml-compile-fast plans.
+  (def build-cpu-fuse-info ((g gr/MlGraph) (node-map any)) -> (pair any any)
+    (let* ((nodes (gr/mlgraph-nodes g))
+           (out-idxs (gr/mlgraph-output-idxs g))
+           (p0 (cpu-build-use-info-loop nodes (map) (map)))
+           (p1 (cpu-mark-outputs-loop out-idxs (car p0) (map)))
+           (uc (car p1))
+           (cm (cdr p0))
+           (out-set (cdr p1))
+           (r1 (cpu-fuse-matmuls-loop nodes node-map uc cm out-set (map) (map) (map)))
+           (r2 (cpu-fuse-ew-chains-loop nodes node-map uc cm out-set (car r1) (cadr r1) (car (cddr r1)))))
+      (cons (car r2) (cadr r2)))))
