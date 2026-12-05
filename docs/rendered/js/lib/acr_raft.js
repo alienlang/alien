@@ -270,6 +270,50 @@ class AcrRaft__RaftRouterSt {
   }
 }
 
+/** Thread a struct through a sequence of (setter-fn value) updates in left-to-right order. */
+// macro
+function acr_raft__setSt(st, ...updates) {
+  const go = ((self, acc, us) => {
+    if ((us === null)) {
+      return acc;
+    } else {
+      return self(self, [head(head(us)), acc, head(tail(head(us)))], tail(us));
+    }
+  });
+  return go(go, st, updates);
+}
+
+/** Emit a correlated router control RPC allocating ref via new-ref and awaiting reply up to 2000 ms. */
+// macro
+function acr_raft__rcall(cluster, msgCtor, ...args) {
+  return [
+    sym("let"),
+    [[sym("__ref"), [sym("new-ref"), cluster]]],
+    [
+      sym("router-call"),
+      cluster,
+      sym("__ref"),
+      cons(msgCtor, cons([sym("self")], cons(sym("__ref"), args))),
+      2000n
+    ]
+  ];
+}
+
+/** Emit a correlated router RPC and extract one RaftResult variant, returning default on nil or mismatch. */
+// macro
+function acr_raft__rcallAs(cluster, msgCtor, args, default_, pat, expr) {
+  return [
+    sym("let"),
+    [[sym("__res"), cons(sym("rcall"), cons(cluster, cons(msgCtor, args)))]],
+    [
+      sym("if"),
+      [sym("null"), sym("__res")],
+      default_,
+      [sym("match"), sym("__res"), [pat, expr], [sym("_"), default_]]
+    ]
+  ];
+}
+
 /** Logical clock period in milliseconds: one heartbeat per tick on leaders. */
 // local
 /** @returns {bigint} */
@@ -388,16 +432,7 @@ function acr_raft__logDropRange(m, from, to) {
 // local
 /** @param {AcrRaft__RaftNodeState} st @param {AcrRaft__RaftLogEntry} e @returns {AcrRaft__RaftNodeState} */
 function acr_raft__stAppend(st, e) {
-  return acr_raft__raftnodestateWithLastTerm(
-    acr_raft__raftnodestateWithLastIndex(
-      acr_raft__raftnodestateWithLog(
-        st,
-        mapPut(acr_raft__raftnodestateLog(st), acr_raft__raftlogentryIndex(e), e)
-      ),
-      acr_raft__raftlogentryIndex(e)
-    ),
-    acr_raft__raftlogentryTerm(e)
-  );
+  return acr_raft__setSt(st, acr_raft__raftnodestateWithLog(mapPut(acr_raft__raftnodestateLog(st), acr_raft__raftlogentryIndex(e), e)), acr_raft__raftnodestateWithLastIndex(acr_raft__raftlogentryIndex(e)), acr_raft__raftnodestateWithLastTerm(acr_raft__raftlogentryTerm(e)));
 }
 
 /** Drop every entry after keep-index (conflict truncation), recomputing the cached tail. */
@@ -405,16 +440,7 @@ function acr_raft__stAppend(st, e) {
 /** @param {AcrRaft__RaftNodeState} st @param {bigint} keepIndex @returns {AcrRaft__RaftNodeState} */
 function acr_raft__stTruncateAfter(st, keepIndex) {
   const keepTerm = acr_raft__raftTermAt(st, keepIndex);
-  return acr_raft__raftnodestateWithLastTerm(
-    acr_raft__raftnodestateWithLastIndex(
-      acr_raft__raftnodestateWithLog(
-        st,
-        acr_raft__logDropRange(acr_raft__raftnodestateLog(st), al_wrap((keepIndex + 1n)), acr_raft__raftnodestateLastIndex(st))
-      ),
-      keepIndex
-    ),
-    keepTerm
-  );
+  return acr_raft__setSt(st, acr_raft__raftnodestateWithLog(acr_raft__logDropRange(acr_raft__raftnodestateLog(st), al_wrap((keepIndex + 1n)), acr_raft__raftnodestateLastIndex(st))), acr_raft__raftnodestateWithLastIndex(keepIndex), acr_raft__raftnodestateWithLastTerm(keepTerm));
 }
 
 /** Insert chronological entries into an indexed log map. */
@@ -472,10 +498,7 @@ function acr_raft__raftMakeNode(id, term, role, votedFor, entries, commitIndex, 
 /** @param {AcrRaft__RaftNodeState} st @param {bigint} rpcTerm @returns {AcrRaft__RaftNodeState} */
 function acr_raft__stepDownIfHigher(st, rpcTerm) {
   if ((rpcTerm > acr_raft__raftnodestateTerm(st))) {
-    return acr_raft__raftnodestateWithVotedFor(
-      acr_raft__raftnodestateWithRole(acr_raft__raftnodestateWithTerm(st, rpcTerm), sym("follower")),
-      null
-    );
+    return acr_raft__setSt(st, acr_raft__raftnodestateWithTerm(rpcTerm), acr_raft__raftnodestateWithRole(sym("follower")), acr_raft__raftnodestateWithVotedFor(null));
   } else {
     return st;
   }
@@ -1845,16 +1868,7 @@ function acr_raft__routerForward(rs, from, to, rpc) {
       ));
     } else if ((al_truthy(acr_raft__chaosHit(acr_raft__raftrouterstReorderEvery(rs1), c)) &&
       (acr_raft__raftrouterstHeld(rs1) === null))) {
-      return acr_raft__raftrouterstWithHeld(
-        acr_raft__raftrouterstWithHeldTo(
-          acr_raft__raftrouterstWithHeldFrom(
-            acr_raft__raftrouterstWithStatReord(rs1, al_wrap((acr_raft__raftrouterstStatReord(rs1) + 1n))),
-            from
-          ),
-          to
-        ),
-        rpc
-      );
+      return acr_raft__setSt(rs1, acr_raft__raftrouterstWithStatReord(al_wrap((acr_raft__raftrouterstStatReord(rs1) + 1n))), acr_raft__raftrouterstWithHeldFrom(from), acr_raft__raftrouterstWithHeldTo(to), acr_raft__raftrouterstWithHeld(rpc));
     } else {
       acr_raft__routerDeliver(rs1, from, to, rpc);
       return acr_raft__releaseHeld(acr_raft__raftrouterstWithStatFwd(rs1, al_wrap((acr_raft__raftrouterstStatFwd(rs1) + 1n))));
@@ -2014,10 +2028,7 @@ function acr_raft__routerLoop(rs) {
     const dropEvery = __xar_msg.dropEvery;
     const dupEvery = __xar_msg.dupEvery;
     const reorderEvery = __xar_msg.reorderEvery;
-    const rs1 = acr_raft__raftrouterstWithReorderEvery(
-      acr_raft__raftrouterstWithDupEvery(acr_raft__raftrouterstWithDropEvery(rs, dropEvery), dupEvery),
-      reorderEvery
-    );
+    const rs1 = acr_raft__setSt(rs, acr_raft__raftrouterstWithDropEvery(dropEvery), acr_raft__raftrouterstWithDupEvery(dupEvery), acr_raft__raftrouterstWithReorderEvery(reorderEvery));
     const rs2 = ((reorderEvery > 0n) ? rs1 : acr_raft__releaseHeld(rs1));
     send(replyTo, AcrRaft__RaftReply(ref, AcrRaft__ResBool(true)));
     return acr_raft__routerLoop(rs2);
@@ -2304,87 +2315,43 @@ function acr_raft__raftKvCasOn(cluster, nodeId, key, expected, newVal, timeoutMs
 /** Split the transport into group-a, group-b, and a third group of all unlisted nodes. */
 /** @param {AcrRaft__RaftCluster} cluster @param {readonly bigint[]} groupA @param {readonly bigint[]} groupB @caps !actors @returns {boolean} */
 function acr_raft__raftPartition(cluster, groupA, groupB) {
-  return acr_raft__resultBool((() => {
-    const ref = acr_raft__newRef(cluster);
-    return acr_raft__routerCall(cluster, ref, AcrRaft__RouterPartition(self(), ref, groupA, groupB), 2000n);
-  })());
+  return acr_raft__resultBool(acr_raft__rcall(cluster, acr_raft__routerpartition, groupA, groupB));
 }
 
 /** Restore full transport connectivity. */
 /** @param {AcrRaft__RaftCluster} cluster @caps !actors @returns {boolean} */
 function acr_raft__raftHeal(cluster) {
-  return acr_raft__resultBool((() => {
-    const ref = acr_raft__newRef(cluster);
-    return acr_raft__routerCall(cluster, ref, AcrRaft__RouterHeal(self(), ref), 2000n);
-  })());
+  return acr_raft__resultBool(acr_raft__rcall(cluster, acr_raft__routerheal));
 }
 
 /** Crash one replica: it stops participating but keeps persistent state for restart. */
 /** @param {AcrRaft__RaftCluster} cluster @param {bigint} id @caps !actors @returns {boolean} */
 function acr_raft__raftKillNode(cluster, id) {
-  return acr_raft__resultBool((() => {
-    const ref = acr_raft__newRef(cluster);
-    return acr_raft__routerCall(cluster, ref, AcrRaft__RouterAlive(self(), ref, id, null), 2000n);
-  })());
+  return acr_raft__resultBool(acr_raft__rcall(cluster, acr_raft__routeralive, id, null));
 }
 
 /** Restart one replica; it catches up from AppendEntries or an InstallSnapshot. */
 /** @param {AcrRaft__RaftCluster} cluster @param {bigint} id @caps !actors @returns {boolean} */
 function acr_raft__raftRestartNode(cluster, id) {
-  return acr_raft__resultBool((() => {
-    const ref = acr_raft__newRef(cluster);
-    return acr_raft__routerCall(cluster, ref, AcrRaft__RouterAlive(self(), ref, id, true), 2000n);
-  })());
+  return acr_raft__resultBool(acr_raft__rcall(cluster, acr_raft__routeralive, id, true));
 }
 
 /** Enable deterministic transport chaos: drop, duplicate, or reorder every k-th peer RPC (0 = off). */
 /** @param {AcrRaft__RaftCluster} cluster @param {bigint} dropEvery @param {bigint} dupEvery @param {bigint} reorderEvery @caps !actors @returns {boolean} */
 function acr_raft__raftSetChaos(cluster, dropEvery, dupEvery, reorderEvery) {
-  return acr_raft__resultBool((() => {
-    const ref = acr_raft__newRef(cluster);
-    return acr_raft__routerCall(cluster, ref, AcrRaft__RouterChaos(self(), ref, dropEvery, dupEvery, reorderEvery), 2000n);
-  })());
+  return acr_raft__resultBool(acr_raft__rcall(cluster, acr_raft__routerchaos, dropEvery, dupEvery, reorderEvery));
 }
 
 /** Return #(forwarded dropped duplicated reordered) peer RPC counters, or nil on timeout. */
 /** @param {AcrRaft__RaftCluster} cluster @caps !actors @returns {([bigint, bigint, bigint, bigint] | null)} */
 function acr_raft__raftChaosStats(cluster) {
-  const res = (() => {
-    const ref = acr_raft__newRef(cluster);
-    return acr_raft__routerCall(cluster, ref, AcrRaft__RouterStats(self(), ref), 2000n);
-  })();
-  if ((res === null)) {
-    return null;
-  } else {
-    const __xar_m = res;
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrRaft__ResStats")) {
-      const f = __xar_m.forwarded;
-      const d = __xar_m.dropped;
-      const u = __xar_m.duplicated;
-      const r = __xar_m.reordered;
-      return [f, d, u, r];
-    }
-    return null;
-  }
+  return acr_raft__rcallAs(cluster, acr_raft__routerstats, null, null, AcrRaft__ResStats(f, d, u, r), [f, d, u, r]);
 }
 
 /** Return the discovered majority-backed leader id, or -1 while none is known. */
 /** @param {AcrRaft__RaftCluster} cluster @caps !actors @returns {bigint} */
 function acr_raft__raftLeader(cluster) {
-  const res = (() => {
-    const ref = acr_raft__newRef(cluster);
-    return acr_raft__routerCall(cluster, ref, AcrRaft__RouterLeader(self(), ref), 2000n);
-  })();
-  if ((res === null)) {
-    return -1n;
-  } else {
-    const __xar_m = res;
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrRaft__ResLeader")) {
-      const id = __xar_m.leaderId;
-      return id;
-    }
-    return -1n;
-  }
+  return acr_raft__rcallAs(cluster, acr_raft__routerleader, null, -1n, AcrRaft__ResLeader(id), id);
 }
 
 /** Poll for a majority-backed leader for up to timeout-ms, returning its id or -1. */
@@ -2402,37 +2369,18 @@ function acr_raft__raftAwaitLeader(cluster, timeoutMs) {
 /** Return a snapshot of one replica's Raft state (alive is nil while crashed), or nil. */
 /** @param {AcrRaft__RaftCluster} cluster @param {bigint} id @caps !actors @returns {(AcrRaft__RaftNodeState | null)} */
 function acr_raft__raftNodeState(cluster, id) {
-  const res = (() => {
-    const ref = acr_raft__newRef(cluster);
-    return acr_raft__routerCall(cluster, ref, AcrRaft__RouterInspect(self(), ref, id), 2000n);
-  })();
-  if ((res === null)) {
-    return null;
-  } else {
-    const __xar_m = res;
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrRaft__ResState")) {
-      const st = __xar_m.st;
-      return st;
-    }
-    return null;
-  }
+  return acr_raft__rcallAs(cluster, acr_raft__routerinspect, id(), null, AcrRaft__ResState(st), st);
 }
 
 /** Compact the discovered leader at lastApplied; lagging peers then receive InstallSnapshot. */
 /** @param {AcrRaft__RaftCluster} cluster @caps !actors @returns {boolean} */
 function acr_raft__raftSnapshot(cluster) {
-  return acr_raft__resultBool((() => {
-    const ref = acr_raft__newRef(cluster);
-    return acr_raft__routerCall(cluster, ref, AcrRaft__RouterSnapshot(self(), ref), 2000n);
-  })());
+  return acr_raft__resultBool(acr_raft__rcall(cluster, acr_raft__routersnapshot));
 }
 
 /** Stop the router and every replica actor. */
 /** @param {AcrRaft__RaftCluster} cluster @caps !actors @returns {boolean} */
 function acr_raft__raftClusterStop(cluster) {
-  return acr_raft__resultBool((() => {
-    const ref = acr_raft__newRef(cluster);
-    return acr_raft__routerCall(cluster, ref, AcrRaft__RouterStop(self(), ref), 2000n);
-  })());
+  return acr_raft__resultBool(acr_raft__rcall(cluster, acr_raft__routerstop));
 }
 

@@ -622,20 +622,111 @@ pub mod acr_redis {
         }
     }
 
+    /// Unwrap Result bindings sequentially, short-circuiting immediately on Err.
+    // macro
+    pub fn let_ok(bnds: Val, body: Val) -> Val {
+        let go = (|self_, bs| {
+            if bs.is_none() {
+                if tail(body).is_none() {
+                    head(body)
+                } else {
+                    cons(sym("progn"), body)
+                }
+            } else {
+                let v = head(head(bs));
+                let expr = head(tail(head(bs)));
+                vec![
+                    sym("match"),
+                    expr,
+                    vec![vec![sym("err"), sym("__e")], vec![sym("err"), sym("__e")]],
+                    vec![vec![sym("ok"), v], self_(self_, tail(bs))]
+                ]
+            }
+        });
+        go(go, bnds)
+    }
+
+    /// Find the header CRLF at lstart, binding cr-var on success or returning the standard RESP header Err.
+    // macro
+    pub fn with_crlf(cr_var: Val, buf: Val, n: Val, lstart: Val, body: Val) -> Val {
+        vec![
+            sym("let"),
+            vec![vec![cr_var, vec![sym("find-crlf"), buf, n, lstart, 65536]]],
+            vec![
+                sym("cond"),
+                vec![vec![sym("fx="), cr_var, -1], vec![sym("err"), "incomplete: header line awaiting CRLF"]],
+                vec![vec![sym("fx="), cr_var, -2], vec![sym("err"), "limit: RESP header line exceeds 64 KiB"]],
+                vec![vec![sym("fx="), cr_var, -3], vec![sym("err"), "protocol: bare CR or LF in RESP header line"]],
+                vec![true, body]
+            ]
+        ]
+    }
+
+    /// Emit an inline bounds + CRLF check for a fast-path RESP bulk string slice.
+    // macro
+    pub fn decode_bulk_slice(buf: Val, n: Val, bstart: Val, blen: Val) -> Val {
+        vec![
+            sym("let*"),
+            vec![
+                vec![sym("__bl"), blen],
+                vec![sym("__bs"), bstart],
+                vec![sym("__end"), vec![sym("fx+"), sym("__bs"), sym("__bl")]]
+            ],
+            vec![
+                sym("cond"),
+                vec![
+                    vec![sym("fx>"), vec![sym("fx+"), sym("__end"), 2], n],
+                    vec![sym("err"), "incomplete: bulk payload truncated"]
+                ],
+                vec![
+                    vec![
+                        sym("and"),
+                        vec![sym("fx="), vec![sym("byte"), buf, sym("__end")], 13],
+                        vec![sym("fx="), vec![sym("byte"), buf, vec![sym("fx+"), sym("__end"), 1]], 10]
+                    ],
+                    vec![
+                        sym("ok"),
+                        vec![
+                            sym("cons"),
+                            vec![sym("respbulk"), vec![sym("sub"), buf, sym("__bs"), sym("__end")]],
+                            vec![sym("fx+"), sym("__end"), 2]
+                        ]
+                    ]
+                ],
+                vec![true, vec![sym("err"), "protocol: missing CRLF after RESP bulk payload"]]
+            ]
+        ]
+    }
+
+    /// Decode a length-bounded RESP collection (Map/Set/Push) of items or pairs and wrap with ctor.
+    // macro
+    pub fn decode_resp_coll(buf: Val, n: Val, lstart: Val, cr: Val, next: Val, depth: Val, label: Val, dec_fn: Val, ctor: Val) -> Val {
+        vec![
+            sym("let-ok"),
+            vec![vec![sym("__cnt"), vec![sym("parse-resp-len-range"), buf, lstart, cr, None]]],
+            vec![
+                sym("if"),
+                vec![sym("or"), vec![sym("fx<"), sym("__cnt"), 0], vec![sym("fx>"), sym("__cnt"), 65536]],
+                vec![sym("err"), concat("limit: ", label, " length out of bounds")],
+                vec![
+                    sym("let-ok"),
+                    vec![vec![sym("__p"), vec![dec_fn, buf, n, next, sym("__cnt"), vec![sym("fx+"), depth, 1], None]]],
+                    vec![
+                        sym("ok"),
+                        vec![sym("cons"), vec![ctor, vec![sym("car"), sym("__p")]], vec![sym("cdr"), sym("__p")]]
+                    ]
+                ]
+            ]
+        ]
+    }
+
     /// Decode count consecutive RESP values at depth+1 into a list.
     // local
     fn decode_n_items(buf: String, n: i64, pos: i64, rem: i64, depth: i64, acc: Vec<RespVal>) -> Result<(Vec<RespVal>, i64), String> {
         if (rem == 0) {
             ok(cons(reverse(acc), pos))
         } else {
-            let __xar_m = decode_resp_depth(buf, n, pos, depth);
-            if false {
-                err(e)
-            } else if false {
-                decode_n_items(buf, n, tail(p), al_wrap((rem - 1)), depth, cons(head(p), acc))
-            } else {
-                None
-            }
+            let_ok((p(decode_resp_depth(buf, n, pos, depth)))(), decode_n_items(buf, n, tail(p), al_wrap((rem - 1)), depth, cons(head(p), acc)))
         }
     }
 
@@ -645,55 +736,18 @@ pub mod acr_redis {
         if (rem == 0) {
             ok(cons(reverse(acc), pos))
         } else {
-            let __xar_m = decode_resp_depth(buf, n, pos, depth);
-            if false {
-                err(e)
-            } else if false {
-                let __xar_m_2 = decode_resp_depth(buf, n, tail(kp), depth);
-                if false {
-                    err(e)
-                } else if false {
-                    decode_n_pairs(buf, n, tail(vp), al_wrap((rem - 1)), depth, cons(cons(head(kp), head(vp)), acc))
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
+            let_ok((kp(decode_resp_depth(buf, n, pos, depth)))(vp(decode_resp_depth(buf, n, tail(kp), depth))), decode_n_pairs(buf, n, tail(vp), al_wrap((rem - 1)), depth, cons(cons(head(kp), head(vp)), acc)))
         }
     }
 
     /// General bulk string decoder fallback after prefix '$' when length is not 1-2 ASCII digits.
     // local
     fn decode_bulk_slow(buf: String, n: i64, lstart: i64) -> Result<(RespVal, i64), String> {
-        let cr = find_crlf(buf, n, lstart, 65536);
-        if (cr == -1) {
-            err("incomplete: header line awaiting CRLF")
-        } else if (cr == -2) {
-            err("limit: RESP header line exceeds 64 KiB")
-        } else if (cr == -3) {
-            err("protocol: bare CR or LF in RESP header line")
+        with_crlf(cr, buf, n, lstart, let_ok((blen(parse_resp_len_range(buf, lstart, cr, true)))(), if (blen == -1) {
+            ok(cons(acr_redis::RespVal::RespNull, al_wrap((cr + 2))))
         } else {
-            let __xar_m = parse_resp_len_range(buf, lstart, cr, true);
-            if false {
-                err(e)
-            } else if false {
-                if (blen == -1) {
-                    ok(cons(acr_redis::RespVal::RespNull, al_wrap((cr + 2))))
-                } else {
-                    let __xar_m_2 = decode_bulk_payload(buf, n, al_wrap((cr + 2)), blen);
-                    if false {
-                        err(e)
-                    } else if false {
-                        ok(cons(acr_redis::RespVal::RespBulk(head(p)), tail(p)))
-                    } else {
-                        None
-                    }
-                }
-            } else {
-                None
-            }
-        }
+            let_ok((p(decode_bulk_payload(buf, n, al_wrap((cr + 2)), blen)))(), ok(cons(acr_redis::RespVal::RespBulk(head(p)), tail(p))))
+        }))
     }
 
     /// Fast-path bulk string decode after prefix '$': handles 1-digit and 2-digit lengths without
@@ -704,41 +758,13 @@ pub mod acr_redis {
         if ((b0 >= 48) && (b0 <= 57) && (al_wrap((lstart + 2)) < n)) {
             let b1 = al_at(buf, al_wrap((lstart + 1)));
             if ((b1 == 13) && (al_at(buf, al_wrap((lstart + 2))) == 10)) {
-                let blen = al_wrap((b0 - 48));
-                let bstart = al_wrap((lstart + 3));
-                let end = al_wrap((bstart + blen));
-                if (al_wrap((end + 2)) > n) {
-                    err("incomplete: bulk payload truncated")
-                } else if ((al_at(buf, end) == 13) && (al_at(buf, al_wrap((end + 1))) == 10)) {
-                    ok(
-                        cons(
-                            acr_redis::RespVal::RespBulk((&buf[bstart..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */)),
-                            al_wrap((end + 2))
-                        )
-                    )
-                } else {
-                    err("protocol: missing CRLF after RESP bulk payload")
-                }
+                decode_bulk_slice(buf, n, al_wrap((lstart + 3)), al_wrap((b0 - 48)))
             } else if ((b1 >= 48) &&
                 (b1 <= 57) &&
                 (al_wrap((lstart + 3)) < n) &&
                 (al_at(buf, al_wrap((lstart + 2))) == 13) &&
                 (al_at(buf, al_wrap((lstart + 3))) == 10)) {
-                let blen = al_wrap((al_wrap((al_wrap((b0 - 48)) * 10)) + al_wrap((b1 - 48))));
-                let bstart = al_wrap((lstart + 4));
-                let end = al_wrap((bstart + blen));
-                if (al_wrap((end + 2)) > n) {
-                    err("incomplete: bulk payload truncated")
-                } else if ((al_at(buf, end) == 13) && (al_at(buf, al_wrap((end + 1))) == 10)) {
-                    ok(
-                        cons(
-                            acr_redis::RespVal::RespBulk((&buf[bstart..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */)),
-                            al_wrap((end + 2))
-                        )
-                    )
-                } else {
-                    err("protocol: missing CRLF after RESP bulk payload")
-                }
+                decode_bulk_slice(buf, n, al_wrap((lstart + 4)), al_wrap((al_wrap((al_wrap((b0 - 48)) * 10)) + al_wrap((b1 - 48)))))
             } else {
                 decode_bulk_slow(buf, n, lstart)
             }
@@ -760,37 +786,10 @@ pub mod acr_redis {
             if (prefix == 36) {
                 decode_bulk_fast(buf, n, lstart)
             } else {
-                let cr = find_crlf(buf, n, lstart, 65536);
-                if (cr == -1) {
-                    err("incomplete: header line awaiting CRLF")
-                } else if (cr == -2) {
-                    err("limit: RESP header line exceeds 64 KiB")
-                } else if (cr == -3) {
-                    err("protocol: bare CR or LF in RESP header line")
-                } else {
+                with_crlf(cr, buf, n, lstart, {
                     let next = al_wrap((cr + 2));
                     if (prefix == 42) {
-                        let __xar_m = parse_resp_len_range(buf, lstart, cr, true);
-                        if false {
-                            err(e)
-                        } else if false {
-                            if (cnt == -1) {
-                                ok(cons(acr_redis::RespVal::RespNull, next))
-                            } else if ((cnt < 0) || (cnt > 65536)) {
-                                err("limit: RESP array length out of bounds")
-                            } else {
-                                let __xar_m_2 = decode_n_items(buf, n, next, cnt, al_wrap((depth + 1)), None);
-                                if false {
-                                    err(e)
-                                } else if false {
-                                    ok(cons(acr_redis::RespVal::RespArray(head(p)), tail(p)))
-                                } else {
-                                    None
-                                }
-                            }
-                        } else {
-                            None
-                        }
+                        let_ok((cnt(parse_resp_len_range(buf, lstart, cr, true)))(), (if (cnt == -1) { ok(cons(acr_redis::RespVal::RespNull, next)) } else { (if ((cnt < 0) || (cnt > 65536)) { err("limit: RESP array length out of bounds") } else { let_ok((p(decode_n_items(buf, n, next, cnt, al_wrap((depth + 1)), None)))(), ok(cons(acr_redis::RespVal::RespArray(head(p)), tail(p)))) }) }))
                     } else if (prefix == 43) {
                         ok(
                             cons(
@@ -799,14 +798,7 @@ pub mod acr_redis {
                             )
                         )
                     } else if (prefix == 58) {
-                        let __xar_m = parse_strict_int_range(buf, lstart, cr);
-                        if false {
-                            err(e)
-                        } else if false {
-                            ok(cons(acr_redis::RespVal::RespInt(v), next))
-                        } else {
-                            None
-                        }
+                        let_ok((v(parse_strict_int_range(buf, lstart, cr)))(), ok(cons(acr_redis::RespVal::RespInt(v), next)))
                     } else if (prefix == 45) {
                         ok(
                             cons(
@@ -834,34 +826,9 @@ pub mod acr_redis {
                             err("protocol: invalid RESP3 boolean (expected t or f)")
                         }
                     } else if (prefix == 37) {
-                        let __xar_m = parse_resp_len_range(buf, lstart, cr, None);
-                        if false {
-                            err(e)
-                        } else if false {
-                            if ((cnt < 0) || (cnt > 65536)) {
-                                err("limit: RESP3 map length out of bounds")
-                            } else {
-                                let __xar_m_2 = decode_n_pairs(buf, n, next, cnt, al_wrap((depth + 1)), None);
-                                if false {
-                                    err(e)
-                                } else if false {
-                                    ok(cons(acr_redis::RespVal::RespMap(head(p)), tail(p)))
-                                } else {
-                                    None
-                                }
-                            }
-                        } else {
-                            None
-                        }
+                        decode_resp_coll(buf, n, lstart, cr, next, depth, "RESP3 map", decode_n_pairs, respmap)
                     } else if (prefix == 44) {
-                        let __xar_m = parse_resp_double((&buf[lstart..cr] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
-                        if false {
-                            err(e)
-                        } else if false {
-                            ok(cons(acr_redis::RespVal::RespDouble(d), next))
-                        } else {
-                            None
-                        }
+                        let_ok((d(parse_resp_double((&buf[lstart..cr] /* approximate: byte-string sub, panics off a UTF-8 boundary */))))(), ok(cons(acr_redis::RespVal::RespDouble(d), next)))
                     } else if (prefix == 40) {
                         let line = (&buf[lstart..cr] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
                         if al_truthy(valid_bignum_p(line)) {
@@ -870,118 +837,42 @@ pub mod acr_redis {
                             err("protocol: invalid RESP3 bignum")
                         }
                     } else if (prefix == 33) {
-                        let __xar_m = parse_resp_len_range(buf, lstart, cr, None);
-                        if false {
-                            err(e)
-                        } else if false {
-                            let __xar_m_2 = decode_bulk_payload(buf, n, next, blen);
-                            if false {
-                                err(e)
-                            } else if false {
-                                ok(cons(acr_redis::RespVal::RespBlobError(head(p)), tail(p)))
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
+                        let_ok((blen(parse_resp_len_range(buf, lstart, cr, None)))(p(decode_bulk_payload(buf, n, next, blen))), ok(cons(acr_redis::RespVal::RespBlobError(head(p)), tail(p))))
                     } else if (prefix == 61) {
-                        let __xar_m = parse_resp_len_range(buf, lstart, cr, None);
-                        if false {
-                            err(e)
-                        } else if false {
-                            if (blen < 4) {
-                                err("protocol: RESP3 verbatim length < 4")
-                            } else {
-                                let __xar_m_2 = decode_bulk_payload(buf, n, next, blen);
-                                if false {
-                                    err(e)
-                                } else if false {
-                                    let body = head(p);
-                                    if (!(al_at(body, 3) == 58)) {
-                                        err("protocol: RESP3 verbatim missing ':' separator")
-                                    } else {
-                                        ok(
-                                            cons(
-                                                acr_redis::RespVal::RespVerbatim(
-                                                    (&body[0..3] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
-                                                    (&body[4..body.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-                                                ),
-                                                tail(p)
-                                            )
+                        let_ok((blen(parse_resp_len_range(buf, lstart, cr, None)))(), if (blen < 4) {
+                            err("protocol: RESP3 verbatim length < 4")
+                        } else {
+                            let_ok((p(decode_bulk_payload(buf, n, next, blen)))(), {
+                                let body = head(p);
+                                if (!(al_at(body, 3) == 58)) {
+                                    err("protocol: RESP3 verbatim missing ':' separator")
+                                } else {
+                                    ok(
+                                        cons(
+                                            acr_redis::RespVal::RespVerbatim(
+                                                (&body[0..3] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                                                (&body[4..body.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+                                            ),
+                                            tail(p)
                                         )
-                                    }
-                                } else {
-                                    None
+                                    )
                                 }
-                            }
-                        } else {
-                            None
-                        }
+                            })
+                        })
                     } else if (prefix == 126) {
-                        let __xar_m = parse_resp_len_range(buf, lstart, cr, None);
-                        if false {
-                            err(e)
-                        } else if false {
-                            if ((cnt < 0) || (cnt > 65536)) {
-                                err("limit: RESP3 set length out of bounds")
-                            } else {
-                                let __xar_m_2 = decode_n_items(buf, n, next, cnt, al_wrap((depth + 1)), None);
-                                if false {
-                                    err(e)
-                                } else if false {
-                                    ok(cons(acr_redis::RespVal::RespSet(head(p)), tail(p)))
-                                } else {
-                                    None
-                                }
-                            }
-                        } else {
-                            None
-                        }
+                        decode_resp_coll(buf, n, lstart, cr, next, depth, "RESP3 set", decode_n_items, respset)
                     } else if (prefix == 62) {
-                        let __xar_m = parse_resp_len_range(buf, lstart, cr, None);
-                        if false {
-                            err(e)
-                        } else if false {
-                            if ((cnt < 0) || (cnt > 65536)) {
-                                err("limit: RESP3 push length out of bounds")
-                            } else {
-                                let __xar_m_2 = decode_n_items(buf, n, next, cnt, al_wrap((depth + 1)), None);
-                                if false {
-                                    err(e)
-                                } else if false {
-                                    ok(cons(acr_redis::RespVal::RespPush(head(p)), tail(p)))
-                                } else {
-                                    None
-                                }
-                            }
-                        } else {
-                            None
-                        }
+                        decode_resp_coll(buf, n, lstart, cr, next, depth, "RESP3 push", decode_n_items, resppush)
                     } else if (prefix == 124) {
-                        let __xar_m = parse_resp_len_range(buf, lstart, cr, None);
-                        if false {
-                            err(e)
-                        } else if false {
-                            if ((cnt < 0) || (cnt > 65536)) {
-                                err("limit: RESP3 attribute length out of bounds")
-                            } else {
-                                let __xar_m_2 = decode_n_pairs(buf, n, next, cnt, al_wrap((depth + 1)), None);
-                                if false {
-                                    err(e)
-                                } else if false {
-                                    decode_resp_depth(buf, n, tail(p), al_wrap((depth + 1)))
-                                } else {
-                                    None
-                                }
-                            }
+                        let_ok((cnt(parse_resp_len_range(buf, lstart, cr, None)))(), if ((cnt < 0) || (cnt > 65536)) {
+                            err("limit: RESP3 attribute length out of bounds")
                         } else {
-                            None
-                        }
+                            let_ok((p(decode_n_pairs(buf, n, next, cnt, al_wrap((depth + 1)), None)))(), decode_resp_depth(buf, n, tail(p), al_wrap((depth + 1))))
+                        })
                     } else {
                         err("protocol: unknown RESP prefix byte")
                     }
-                }
+                })
             }
         }
     }
@@ -997,14 +888,7 @@ pub mod acr_redis {
 
     /// Decode a single RESP3/RESP2 frame from buf starting at offset 0.
     pub fn resp_decode(buf: String) -> Result<RespVal, String> {
-        let __xar_m = resp_decode_at(buf, 0);
-        if false {
-            err(e)
-        } else if false {
-            ok(head(p))
-        } else {
-            None
-        }
+        let_ok((p(resp_decode_at(buf, 0)))(), ok(head(p)))
     }
 
     /// Return t iff err starts with "incomplete:" (meaning more TCP bytes are required).
@@ -1429,197 +1313,97 @@ pub mod acr_redis {
         }
     }
 
+    /// Emit a synchronous Redis connection-actor RPC: drain stale replies, send req, match reply on ref.
+    // macro
+    pub fn conn_rpc(conn: Val, req_ctor: Val, req_args: Val, reply_ctor: Val, timeout_val: Val) -> Val {
+        vec![
+            sym("progn"),
+            vec![sym("drain-conn-replies")],
+            vec![
+                sym("let"),
+                vec![
+                    vec![sym("actor"), vec![sym("redisconn-actor"), conn]],
+                    vec![sym("ref"), vec![sym("fresh-ref")]],
+                    vec![sym("wait"), vec![sym("reply-wait-ms"), conn]]
+                ],
+                vec![sym("send"), sym("actor"), cons(req_ctor, cons(vec![sym("self")], cons(sym("ref"), req_args)))],
+                vec![
+                    sym("recv-match"),
+                    vec![
+                        vec![reply_ctor, sym("r"), sym("val")],
+                        sym(":when"),
+                        vec![sym("fx="), sym("r"), sym("ref")],
+                        sym("val")
+                    ],
+                    vec![vec![sym(":after"), sym("wait")], timeout_val]
+                ]
+            ]
+        ]
+    }
+
+    /// Run a Redis command and match its RespVal against clauses, mapping RespError/RespBlobError/unexpected to Err.
+    // macro
+    pub fn redis_cmd_match(conn: Val, cmd_expr: Val, cmd_name: Val, clauses: Val) -> Val {
+        vec![
+            sym("let-ok"),
+            vec![vec![sym("__v"), vec![sym("redis-cmd"), conn, cmd_expr]]],
+            cons(
+                sym("match"),
+                cons(
+                    sym("__v"),
+                    append(
+                        clauses,
+                        vec![
+                            vec![vec![sym("resperror"), sym("__msg")], vec![sym("err"), sym("__msg")]],
+                            vec![vec![sym("respbloberror"), sym("__msg")], vec![sym("err"), sym("__msg")]],
+                            vec![sym("_"), vec![sym("err"), concat("protocol: unexpected RESP type for ", cmd_name)]]
+                        ]
+                    )
+                )
+            )
+        ]
+    }
+
     /// Execute a raw Redis command (list of argument strings) and return the decoded RespVal.
     // !caps: (!io !actors)
     pub fn redis_cmd(conn: RedisConn, args: Vec<String>) -> Result<RespVal, String> {
-        drain_conn_replies();
-        let actor = redisconn_actor(conn);
-        let ref_ = fresh_ref();
-        let wait = reply_wait_ms(conn);
-        send(actor, acr_redis::RedisConnMsg::RConnCmd(self_(), ref_, args));
-        let __xar_msg = recv_timeout(wait); // recv-match
-        match __xar_msg {
-            None => {
-                err("io: redis-cmd actor reply timeout")
-            }
-            Some(__xar_m) => {
-                match __xar_m {
-                    acr_redis::RedisConnReply::RConnValReply(r, res) if (r == ref_) => {
-                        res
-                    }
-                    _ => None
-                }
-            }
-        }
+        conn_rpc(conn, rconncmd, args(), rconnvalreply, err("io: redis-cmd actor reply timeout"))
     }
 
     /// Execute GET key, returning (Ok nil) on RESP null, (Ok val) on string, or (Err msg).
     // !caps: (!io !actors)
     pub fn redis_get(conn: RedisConn, key: String) -> Result<Option<String>, String> {
-        let __xar_m = redis_cmd(conn, vec!["GET", key]);
-        if false {
-            err(e)
-        } else if false {
-            match v {
-                acr_redis::RespVal::RespNull => {
-                    ok(None)
-                }
-                acr_redis::RespVal::RespBulk(s) => {
-                    ok(s)
-                }
-                acr_redis::RespVal::RespSimple(s) => {
-                    ok(s)
-                }
-                acr_redis::RespVal::RespError(msg) => {
-                    err(msg)
-                }
-                acr_redis::RespVal::RespBlobError(msg) => {
-                    err(msg)
-                }
-                _ => {
-                    err("protocol: unexpected RESP type for GET")
-                }
-            }
-        } else {
-            None
-        }
+        redis_cmd_match(conn, vec!["GET", key], "GET", acr_redis::RespVal::RespNull(ok(None)), acr_redis::RespVal::RespBulk(s)(ok(s)), acr_redis::RespVal::RespSimple(s)(ok(s)))
     }
 
     /// Execute SET key val, returning (Ok t) on success or (Err msg) on error.
     // !caps: (!io !actors)
     pub fn redis_set(conn: RedisConn, key: String, val: String) -> Result<bool, String> {
-        let __xar_m = redis_cmd(conn, vec!["SET", key, val]);
-        if false {
-            err(e)
-        } else if false {
-            match v {
-                acr_redis::RespVal::RespSimple(s) => {
-                    if (s == "OK") {
-                        ok(true)
-                    } else {
-                        err(s)
-                    }
-                }
-                acr_redis::RespVal::RespBulk(s) => {
-                    if (s == "OK") {
-                        ok(true)
-                    } else {
-                        err(s)
-                    }
-                }
-                acr_redis::RespVal::RespError(msg) => {
-                    err(msg)
-                }
-                acr_redis::RespVal::RespBlobError(msg) => {
-                    err(msg)
-                }
-                _ => {
-                    err("protocol: unexpected RESP type for SET")
-                }
-            }
-        } else {
-            None
-        }
+        redis_cmd_match(conn, vec!["SET", key, val], "SET", acr_redis::RespVal::RespSimple(s)((if (s == "OK") { ok(true) } else { err(s) })), acr_redis::RespVal::RespBulk(s)((if (s == "OK") { ok(true) } else { err(s) })))
     }
 
     /// Execute DEL key, returning the integer count of removed keys.
     // !caps: (!io !actors)
     pub fn redis_del(conn: RedisConn, key: String) -> Result<i64, String> {
-        let __xar_m = redis_cmd(conn, vec!["DEL", key]);
-        if false {
-            err(e)
-        } else if false {
-            match v {
-                acr_redis::RespVal::RespInt(n) => {
-                    ok(n)
-                }
-                acr_redis::RespVal::RespError(msg) => {
-                    err(msg)
-                }
-                acr_redis::RespVal::RespBlobError(msg) => {
-                    err(msg)
-                }
-                _ => {
-                    err("protocol: unexpected RESP type for DEL")
-                }
-            }
-        } else {
-            None
-        }
+        redis_cmd_match(conn, vec!["DEL", key], "DEL", acr_redis::RespVal::RespInt(n)(ok(n)))
     }
 
     /// Execute INCR key, returning the incremented integer value.
     // !caps: (!io !actors)
     pub fn redis_incr(conn: RedisConn, key: String) -> Result<i64, String> {
-        let __xar_m = redis_cmd(conn, vec!["INCR", key]);
-        if false {
-            err(e)
-        } else if false {
-            match v {
-                acr_redis::RespVal::RespInt(n) => {
-                    ok(n)
-                }
-                acr_redis::RespVal::RespError(msg) => {
-                    err(msg)
-                }
-                acr_redis::RespVal::RespBlobError(msg) => {
-                    err(msg)
-                }
-                _ => {
-                    err("protocol: unexpected RESP type for INCR")
-                }
-            }
-        } else {
-            None
-        }
+        redis_cmd_match(conn, vec!["INCR", key], "INCR", acr_redis::RespVal::RespInt(n)(ok(n)))
     }
 
     /// Send a batch of Redis commands in a single TCP write and return all RespVal replies in order.
     // !caps: (!io !actors)
     pub fn redis_pipeline(conn: RedisConn, cmds: Vec<Vec<String>>) -> Result<Vec<RespVal>, String> {
-        drain_conn_replies();
-        let actor = redisconn_actor(conn);
-        let ref_ = fresh_ref();
-        let wait = reply_wait_ms(conn);
-        send(actor, acr_redis::RedisConnMsg::RConnPipeline(self_(), ref_, cmds));
-        let __xar_msg = recv_timeout(wait); // recv-match
-        match __xar_msg {
-            None => {
-                err("io: redis-pipeline actor reply timeout")
-            }
-            Some(__xar_m) => {
-                match __xar_m {
-                    acr_redis::RedisConnReply::RConnPipeReply(r, res) if (r == ref_) => {
-                        res
-                    }
-                    _ => None
-                }
-            }
-        }
+        conn_rpc(conn, rconnpipeline, cmds(), rconnpipereply, err("io: redis-pipeline actor reply timeout"))
     }
 
     /// Close the underlying Redis TCP connection and stop its connection actor.
     // !caps: (!io !actors)
     pub fn redis_close(conn: RedisConn) -> bool {
-        drain_conn_replies();
-        let actor = redisconn_actor(conn);
-        let ref_ = fresh_ref();
-        let wait = reply_wait_ms(conn);
-        send(actor, acr_redis::RedisConnMsg::RConnClose(self_(), ref_));
-        let __xar_msg = recv_timeout(wait); // recv-match
-        match __xar_msg {
-            None => {
-                None
-            }
-            Some(__xar_m) => {
-                match __xar_m {
-                    acr_redis::RedisConnReply::RConnCloseReply(r, ok) if (r == ref_) => {
-                        ok
-                    }
-                    _ => None
-                }
-            }
-        }
+        conn_rpc(conn, rconnclose, None, rconnclosereply, None)
     }
 
     /// Static pool configuration used by background connector actors.
@@ -2221,50 +2005,41 @@ pub mod acr_redis {
         redis_pool_cmd_opts(pool, args, 30000)
     }
 
+    /// Emit a synchronous Redis pool-actor RPC: drain stale replies, send req, match reply on ref.
+    // macro
+    pub fn pool_rpc(pool: Val, req_ctor: Val, reply_ctor: Val, timeout_ms: Val) -> Val {
+        vec![
+            sym("progn"),
+            vec![sym("drain-pool-replies")],
+            vec![
+                sym("let"),
+                vec![vec![sym("ref"), vec![sym("fresh-ref")]]],
+                vec![sym("send"), vec![sym("redispool-actor"), pool], vec![req_ctor, vec![sym("self")], sym("ref")]],
+                vec![
+                    sym("recv-match"),
+                    vec![
+                        vec![reply_ctor, sym("r"), sym("val")],
+                        sym(":when"),
+                        vec![sym("fx="), sym("r"), sym("ref")],
+                        sym("val")
+                    ],
+                    vec![vec![sym(":after"), timeout_ms], None]
+                ]
+            ]
+        ]
+    }
+
     /// Query pool accounting, returning nil if the pool does not answer within 5 seconds.
     // !caps: (!io !actors)
     pub fn redis_pool_stats(pool: RedisPool) -> Option<RedisPoolStats> {
-        drain_pool_replies();
-        let ref_ = fresh_ref();
-        send(redispool_actor(pool), acr_redis::RedisPoolMsg::RPoolStats(self_(), ref_));
-        let __xar_msg = recv_timeout(5000); // recv-match
-        match __xar_msg {
-            None => {
-                None
-            }
-            Some(__xar_m) => {
-                match __xar_m {
-                    acr_redis::RedisPoolReply::RPoolStatsReply(r, s) if (r == ref_) => {
-                        s
-                    }
-                    _ => None
-                }
-            }
-        }
+        pool_rpc(pool, rpoolstats, rpoolstatsreply, 5000)
     }
 
     /// Stop a Redis connection pool: reject new checkouts, fail queued waiters, shut down idle conns now,
     /// and shut down leased conns as they are returned or their holders exit.
     // !caps: (!io !actors)
     pub fn redis_pool_stop(pool: RedisPool) -> bool {
-        drain_pool_replies();
-        let pactor = redispool_actor(pool);
-        let ref_ = fresh_ref();
-        send(pactor, acr_redis::RedisPoolMsg::RPoolStop(self_(), ref_));
-        let __xar_msg = recv_timeout(10000); // recv-match
-        match __xar_msg {
-            None => {
-                None
-            }
-            Some(__xar_m) => {
-                match __xar_m {
-                    acr_redis::RedisPoolReply::RPoolStopReply(r, ok) if (r == ref_) => {
-                        ok
-                    }
-                    _ => None
-                }
-            }
-        }
+        pool_rpc(pool, rpoolstop, rpoolstopreply, 10000)
     }
 
 }

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 128 fns, 22 structs | 81 effectful]
+// [Alien pure view (js) | 129 fns, 22 structs | 82 effectful]
 // effects: spawn=5
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1589,6 +1589,21 @@ class AcrReload__RegState {
   }
 }
 
+/** Emit a synchronous registry gen-call extracting one ReloadRegResp variant, returning default on nil/other. */
+// macro
+function acr_reload__regRpc(reg, msgForm, timeoutExpr, default_, pat, expr) {
+  return [
+    sym("let"),
+    [[sym("__resp"), [sym("otp/gen-call"), reg, msgForm, timeoutExpr]]],
+    [
+      sym("if"),
+      [sym("null"), sym("__resp")],
+      default_,
+      [sym("match"), sym("__resp"), [pat, expr], [sym("_"), default_]]
+    ]
+  ];
+}
+
 /** Append a timestamped audit entry to the registry state. */
 // local
 /** @template S, Q, R, K, X @param {AcrReload__RegState<S, Q, R, K, X>} st @param {string} action @param {(string | null)} fromVsn @param {string} toVsn @param {string} outcome @param {string} detail @caps !io @returns {AcrReload__RegState<S, Q, R, K, X>} */
@@ -1779,22 +1794,14 @@ function acr_reload__regRecordAudit(reg, action, fromVsn, toVsn, outcome, detail
   return al_bool((!(resp === null)));
 }
 
-/**
- * Register an immutable version identity. Reusing a version name would invalidate saved entries.
- * The spec's !e instantiation carries the callbacks' capabilities to this caller, so installing them
- * needs no dynamic dispatch.
- */
-/** @template S, Q, R, K, X @param {AcrReload__ReloadRegPid<S, Q, R, K, X>} reg @param {AcrReload__VersionSpecE<S, Q, R, K, X>} spec @caps (!io !actors !try !e) @returns {res.Result<string, string>} */
-function acr_reload__reloadRegisterVersion(reg, spec) {
+/** Spawn a behavior actor for spec and register it under action/detail, stopping the actor on rejection. */
+// local
+/** @template S, Q, R, K, X @param {AcrReload__ReloadRegPid<S, Q, R, K, X>} reg @param {AcrReload__VersionSpecE<S, Q, R, K, X>} spec @param {(AcrReload__XaoInfo | null)} xao @param {string} action @param {string} detail @caps (!io !actors !try !e) @returns {res.Result<string, string>} */
+function acr_reload__regInstallVersion(reg, spec, xao, action, detail) {
   const vsn = acr_reload__versionspeceVersion(spec);
   const mpid = acr_reload__spawnModActor(spec);
-  const ent = acr_reload__makeRegmodentry(
-    vsn,
-    mpid,
-    acr_reload__versionspeceMetadata(spec),
-    acr_reload__versionspeceXaoInfo(spec)
-  );
-  const resp = otp.genCall(reg, AcrReload__RegRegister(ent, sym("register"), "registered"), 5000n);
+  const ent = acr_reload__makeRegmodentry(vsn, mpid, acr_reload__versionspeceMetadata(spec), xao);
+  const resp = otp.genCall(reg, AcrReload__RegRegister(ent, action, detail), 5000n);
   if ((resp === null)) {
     send(mpid, AcrReload__ModStop());
     return res.err("registry call failed");
@@ -1815,6 +1822,16 @@ function acr_reload__reloadRegisterVersion(reg, spec) {
 }
 
 /**
+ * Register an immutable version identity. Reusing a version name would invalidate saved entries.
+ * The spec's !e instantiation carries the callbacks' capabilities to this caller, so installing them
+ * needs no dynamic dispatch.
+ */
+/** @template S, Q, R, K, X @param {AcrReload__ReloadRegPid<S, Q, R, K, X>} reg @param {AcrReload__VersionSpecE<S, Q, R, K, X>} spec @caps (!io !actors !try !e) @returns {res.Result<string, string>} */
+function acr_reload__reloadRegisterVersion(reg, spec) {
+  return acr_reload__regInstallVersion(reg, spec, acr_reload__versionspeceXaoInfo(spec), sym("register"), "registered");
+}
+
+/**
  * Verify the compiled artifact manifest/checksum alongside the registered in-process behavior.
  * This neither loads the XAO's code nor proves that the behavior was built from the artifact.
  */
@@ -1827,26 +1844,15 @@ function acr_reload__reloadLoadXaoVersion(reg, spec, xaoPath, expectedSha256, ex
     return res.err(reason);
   }
   if (false) {
-    const mpid = acr_reload__spawnModActor(spec);
-    const ent = acr_reload__makeRegmodentry(vsn, mpid, acr_reload__versionspeceMetadata(spec), info);
     const detail = ("manifest-only (behavior registered separately): xao=" + acr_reload__xaoinfoObjId(info) + " sha256=" + acr_reload__xaoinfoSha256Hex(info));
-    const resp = otp.genCall(reg, AcrReload__RegRegister(ent, sym("load-xao"), detail), 5000n);
-    if ((resp === null)) {
-      send(mpid, AcrReload__ModStop());
-      return res.err("registry call failed");
-    } else {
-      const __xar_m_2 = resp;
-      if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "AcrReload__RegOk")) {
-        return res.ok(info);
-      }
-      if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "AcrReload__RegErr")) {
-        const reason = __xar_m_2.reason;
-        send(mpid, AcrReload__ModStop());
-        return res.err(reason);
-      }
-      send(mpid, AcrReload__ModStop());
-      return res.err("unexpected registry reply");
+    const __xar_m_2 = acr_reload__regInstallVersion(reg, spec, info, sym("load-xao"), detail);
+    if (false) {
+      return res.ok(info);
     }
+    if (false) {
+      return res.err(e);
+    }
+    return null;
   }
   return null;
 }
@@ -1854,66 +1860,26 @@ function acr_reload__reloadLoadXaoVersion(reg, spec, xaoPath, expectedSha256, ex
 /** Look up a registered module entry by version symbol, returning nil if absent. */
 /** @template S, Q, R, K, X @param {AcrReload__ReloadRegPid<S, Q, R, K, X>} reg @param {string} vsn @caps (!io !actors) @returns {(AcrReload__RegModEntry<S, Q, R, K, X> | null)} */
 function acr_reload__reloadGetVersion(reg, vsn) {
-  const resp = otp.genCall(reg, AcrReload__RegGetEntry(vsn), 5000n);
-  if ((resp === null)) {
-    return null;
-  } else {
-    const __xar_m = resp;
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrReload__RegEntry")) {
-      const ent = __xar_m.entry;
-      return ent;
-    }
-    return null;
-  }
+  return acr_reload__regRpc(reg, AcrReload__RegGetEntry(vsn), 5000n, null, AcrReload__RegEntry(ent), ent);
 }
 
 /** Query the registry's current active version symbol. */
 /** @template S, Q, R, K, X @param {AcrReload__ReloadRegPid<S, Q, R, K, X>} reg @caps (!io !actors) @returns {(string | null)} */
 function acr_reload__reloadCurrentVersion(reg) {
-  const resp = otp.genCall(reg, AcrReload__RegGetCurrent(), 5000n);
-  if ((resp === null)) {
-    return null;
-  } else {
-    const __xar_m = resp;
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrReload__RegCurrent")) {
-      const vsn = __xar_m.vsn;
-      return vsn;
-    }
-    return null;
-  }
+  return acr_reload__regRpc(reg, AcrReload__RegGetCurrent(), 5000n, null, AcrReload__RegCurrent(vsn), vsn);
 }
 
 /** Return the chronological audit history of all registry and reload events. */
 /** @template S, Q, R, K, X @param {AcrReload__ReloadRegPid<S, Q, R, K, X>} reg @caps (!io !actors) @returns {readonly AcrReload__ReloadAuditEntry[]} */
 function acr_reload__reloadHistory(reg) {
-  const resp = otp.genCall(reg, AcrReload__RegGetHistory(), 5000n);
-  if ((resp === null)) {
-    return null;
-  } else {
-    const __xar_m = resp;
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrReload__RegHistory")) {
-      const entries = __xar_m.entries;
-      return entries;
-    }
-    return null;
-  }
+  return acr_reload__regRpc(reg, AcrReload__RegGetHistory(), 5000n, null, AcrReload__RegHistory(entries), entries);
 }
 
 /** Read the entry using only the remaining shared transition budget. */
 // local
 /** @template S, Q, R, K, X @param {AcrReload__ReloadRegPid<S, Q, R, K, X>} reg @param {string} vsn @param {bigint} deadline @caps (!io !actors) @returns {(AcrReload__RegModEntry<S, Q, R, K, X> | null)} */
 function acr_reload__regGetBefore(reg, vsn, deadline) {
-  const answer = otp.genCall(reg, AcrReload__RegGetEntry(vsn), acr_reload__remainingMs(deadline));
-  if ((answer === null)) {
-    return null;
-  } else {
-    const __xar_m = answer;
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrReload__RegEntry")) {
-      const ent = __xar_m.entry;
-      return ent;
-    }
-    return null;
-  }
+  return acr_reload__regRpc(reg, AcrReload__RegGetEntry(vsn), acr_reload__remainingMs(deadline), null, AcrReload__RegEntry(ent), ent);
 }
 
 /** Recover the fleet decision, keeping absence distinct from a failed registry query. */
@@ -2069,61 +2035,80 @@ function acr_reload__srvMakeStatus(st) {
   );
 }
 
+/** Emit a make-SrvState expression replacing only the specified (:field expr) pairs on st. */
+// macro
+function acr_reload__updSrvstate(st, ...updates) {
+  const fields = [
+    cons(sym(":reg"), sym("srvstate-reg")),
+    cons(sym(":entry"), sym("srvstate-entry")),
+    cons(sym(":app"), sym("srvstate-app")),
+    cons(sym(":lease"), sym("srvstate-lease")),
+    cons(sym(":queue"), sym("srvstate-queue")),
+    cons(sym(":snap"), sym("srvstate-snap")),
+    cons(sym(":ups"), sym("srvstate-ups")),
+    cons(sym(":downs"), sym("srvstate-downs")),
+    cons(sym(":rollbacks"), sym("srvstate-rollbacks")),
+    cons(sym(":last-error"), sym("srvstate-last-error")),
+    cons(sym(":divergences"), sym("srvstate-divergences"))
+  ];
+  const findU = ((self, f, accFn, us) => {
+    if ((us === null)) {
+      return [accFn, st];
+    } else if (al_eq(head(head(us)), f)) {
+      return head(tail(head(us)));
+    } else {
+      return self(self, f, accFn, tail(us));
+    }
+  });
+  const args = ((self, fs, acc) => {
+    if ((fs === null)) {
+      return reverse(acc);
+    } else {
+      return self(self, tail(fs), cons(findU(findU, head(head(fs)), tail(head(fs)), updates), acc));
+    }
+  });
+  return cons(sym("make-srvstate"), args(args, fields, null));
+}
+
+/** Emit a synchronous server RPC via srv-rpc (using __from in msg-form), returning default on nil/mismatch. */
+// macro
+function acr_reload__srvCallRpc(srv, msgForm, deadlineExpr, default_, pat, expr) {
+  return [
+    sym("let"),
+    [
+      [
+        sym("__reply"),
+        [sym("srv-rpc"), srv, [sym("lambda"), [sym("__from")], [sym("send"), srv, msgForm]], deadlineExpr]
+      ]
+    ],
+    [
+      sym("if"),
+      [sym("null"), sym("__reply")],
+      default_,
+      [sym("match"), sym("__reply"), [pat, expr], [sym("_"), default_]]
+    ]
+  ];
+}
+
 /** Change only the lease and queue, preserving the exact committed application state. */
 // local
 /** @template S, Q, R, K, X @param {AcrReload__SrvState<S, Q, R, K, X>} st @param {(AcrReload__Lease | null)} lease @param {AcrReload__ReloadQueue<Q, R, K>} qu @returns {AcrReload__SrvState<S, Q, R, K, X>} */
 function acr_reload__srvFlow(st, lease, qu) {
-  return acr_reload__makeSrvstate(
-    acr_reload__srvstateReg(st),
-    acr_reload__srvstateEntry(st),
-    acr_reload__srvstateApp(st),
-    lease,
-    qu,
-    acr_reload__srvstateSnap(st),
-    acr_reload__srvstateUps(st),
-    acr_reload__srvstateDowns(st),
-    acr_reload__srvstateRollbacks(st),
-    acr_reload__srvstateLastError(st),
-    acr_reload__srvstateDivergences(st)
-  );
+  return acr_reload__updSrvstate(st, _lease(lease), _queue(qu));
 }
 
 /** Commit application state or update the rollback shadow without changing queue order. */
 // local
 /** @template S, Q, R, K, X @param {AcrReload__SrvState<S, Q, R, K, X>} st @param {S} app @param {(AcrReload__RollbackSnap<S, Q, R, K, X> | null)} snap @param {string} err @returns {AcrReload__SrvState<S, Q, R, K, X>} */
 function acr_reload__srvApp(st, app, snap, err) {
-  return acr_reload__makeSrvstate(
-    acr_reload__srvstateReg(st),
-    acr_reload__srvstateEntry(st),
-    app,
-    acr_reload__srvstateLease(st),
-    acr_reload__srvstateQueue(st),
-    snap,
-    acr_reload__srvstateUps(st),
-    acr_reload__srvstateDowns(st),
-    acr_reload__srvstateRollbacks(st),
-    err,
-    acr_reload__srvstateDivergences(st)
-  );
+  return acr_reload__updSrvstate(st, _app(app), _snap(snap), _lastError(err));
 }
 
 /** Count one canary request the old version could not replay and record why as the last error. */
 // local
 /** @template S, Q, R, K, X @param {AcrReload__SrvState<S, Q, R, K, X>} st @param {string} why @returns {AcrReload__SrvState<S, Q, R, K, X>} */
 function acr_reload__srvDiverged(st, why) {
-  return acr_reload__makeSrvstate(
-    acr_reload__srvstateReg(st),
-    acr_reload__srvstateEntry(st),
-    acr_reload__srvstateApp(st),
-    acr_reload__srvstateLease(st),
-    acr_reload__srvstateQueue(st),
-    acr_reload__srvstateSnap(st),
-    acr_reload__srvstateUps(st),
-    acr_reload__srvstateDowns(st),
-    acr_reload__srvstateRollbacks(st),
-    ("canary shadow diverged: " + why),
-    al_wrap((acr_reload__srvstateDivergences(st) + 1n))
-  );
+  return acr_reload__updSrvstate(st, _lastError(("canary shadow diverged: " + why)), _divergences(al_wrap((acr_reload__srvstateDivergences(st) + 1n))));
 }
 
 /**
@@ -2352,19 +2337,7 @@ function acr_reload__srvRestore(st, snap, ref, reason) {
     acr_reload__srvRegCast(reg, AcrReload__RegSetCurrent(vsn, 0n));
   }
   acr_reload__regAuditAsync(reg, sym("rollback"), failed, vsn, sym("rolled-back"), reason);
-  return acr_reload__makeSrvstate(
-    reg,
-    old,
-    app,
-    acr_reload__srvstateLease(st),
-    acr_reload__srvstateQueue(st),
-    saved,
-    acr_reload__srvstateUps(st),
-    acr_reload__srvstateDowns(st),
-    al_wrap((acr_reload__srvstateRollbacks(st) + 1n)),
-    reason,
-    acr_reload__srvstateDivergences(st)
-  );
+  return acr_reload__updSrvstate(st, _entry(old), _app(app), _snap(saved), _rollbacks(al_wrap((acr_reload__srvstateRollbacks(st) + 1n))), _lastError(reason));
 }
 
 /**
@@ -2521,19 +2494,7 @@ function acr_reload__srvAccept(st, item, value, snap) {
 function acr_reload__srvTransitionError(st, vsn, reason) {
   acr_reload__regAuditAsync(acr_reload__srvstateReg(st), sym("rollback"), acr_reload__regmodentryVersion(acr_reload__srvstateEntry(st)), vsn, sym("rolled-back"), reason);
   return cons(
-    acr_reload__makeSrvstate(
-      acr_reload__srvstateReg(st),
-      acr_reload__srvstateEntry(st),
-      acr_reload__srvstateApp(st),
-      acr_reload__srvstateLease(st),
-      acr_reload__srvstateQueue(st),
-      acr_reload__srvstateSnap(st),
-      acr_reload__srvstateUps(st),
-      acr_reload__srvstateDowns(st),
-      al_wrap((acr_reload__srvstateRollbacks(st) + 1n)),
-      reason,
-      acr_reload__srvstateDivergences(st)
-    ),
+    acr_reload__updSrvstate(st, _rollbacks(al_wrap((acr_reload__srvstateRollbacks(st) + 1n))), _lastError(reason)),
     res.err(reason)
   );
 }
@@ -2580,19 +2541,7 @@ function acr_reload__srvRunTransition(st, target, extra, deadline, canaryMs, own
         }
         if (false) {
           const snap = acr_reload__makeRollbacksnap(old, app, app, acr_reload__deadlineIn(canaryMs), null);
-          const next = acr_reload__makeSrvstate(
-            reg,
-            ent,
-            migrated,
-            lease,
-            acr_reload__srvstateQueue(st),
-            snap,
-            al_wrap((acr_reload__srvstateUps(st) + (al_truthy(down) ? 0n : 1n))),
-            al_wrap((acr_reload__srvstateDowns(st) + (al_truthy(down) ? 1n : 0n))),
-            acr_reload__srvstateRollbacks(st),
-            "",
-            acr_reload__srvstateDivergences(st)
-          );
+          const next = acr_reload__updSrvstate(st, _entry(ent), _app(migrated), _snap(snap), _ups(al_wrap((acr_reload__srvstateUps(st) + (al_truthy(down) ? 0n : 1n)))), _downs(al_wrap((acr_reload__srvstateDowns(st) + (al_truthy(down) ? 1n : 0n)))), _lastError(""));
           if ((acr_reload__remainingMs(limit) === 0n)) {
             return acr_reload__srvTransitionError(st, target, "reload: upgrade deadline expired");
           } else {
@@ -3038,20 +2987,8 @@ function acr_reload__reloadCast(srv, msg) {
 function acr_reload__requestUpgrade(srv, vsn, extra, timeoutMs, canary, owner, down) {
   const deadline = acr_reload__deadlineIn(acr_reload__boundedMs(timeoutMs, 5000n));
   const window = acr_reload__boundedMs(canary, 0n);
-  const reply = acr_reload__srvRpc(srv, ((from) => {
-    return send(srv, AcrReload__SrvUpgrade(0n, from, vsn, extra, deadline, window, owner, down));
-  }), al_wrap((deadline + 100000000n)));
-  const err = "reload: upgrade reply timed out or server unavailable";
-  if ((reply === null)) {
-    return res.err(err);
-  } else {
-    const __xar_m = reply;
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrReload__SrvUpgradeReply")) {
-      const outcome = __xar_m.res;
-      return outcome;
-    }
-    return res.err(err);
-  }
+  const err = res.err("reload: upgrade reply timed out or server unavailable");
+  return acr_reload__srvCallRpc(srv, AcrReload__SrvUpgrade(0n, __from, vsn, extra, deadline, window, owner, down), al_wrap((deadline + 100000000n)), err, AcrReload__SrvUpgradeReply(_, outcome), outcome);
 }
 
 /** Migrate and health-check under one caller deadline, optionally protecting canary writes. */
@@ -3072,19 +3009,7 @@ function acr_reload__reloadDowngrade(srv, vsn, extra, timeoutMs) {
 function acr_reload__requestSuspend(srv, timeoutMs, leaseMs, owner, hold) {
   const deadline = acr_reload__deadlineIn(acr_reload__boundedMs(timeoutMs, 5000n));
   const lease = acr_reload__deadlineIn(leaseMs);
-  const reply = acr_reload__srvRpc(srv, ((from) => {
-    return send(srv, AcrReload__SrvSuspend(0n, from, deadline, lease, owner, hold));
-  }), deadline);
-  if ((reply === null)) {
-    return null;
-  } else {
-    const __xar_m = reply;
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrReload__SrvBoolReply")) {
-      const ok = __xar_m.ok;
-      return ok;
-    }
-    return null;
-  }
+  return acr_reload__srvCallRpc(srv, AcrReload__SrvSuspend(0n, __from, deadline, lease, owner, hold), deadline, null, AcrReload__SrvBoolReply(_, ok), ok);
 }
 
 /** Buffer business traffic until explicitly resumed or the positive suspend lease elapses. */
@@ -3107,19 +3032,7 @@ function acr_reload__reloadSuspend(srv, timeoutMs) {
 // local
 /** @template S, Q, R, K, X @param {AcrReload__ReloadSrvPid<S, Q, R, K, X>} srv @param {bigint} timeoutMs @param {(Pid<string> | null)} owner @param {boolean} commit @caps (!io !actors !try) @returns {boolean} */
 function acr_reload__requestResume(srv, timeoutMs, owner, commit) {
-  const reply = acr_reload__srvRpc(srv, ((from) => {
-    return send(srv, AcrReload__SrvResume(0n, from, owner, commit));
-  }), acr_reload__deadlineIn(acr_reload__boundedMs(timeoutMs, 5000n)));
-  if ((reply === null)) {
-    return null;
-  } else {
-    const __xar_m = reply;
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrReload__SrvBoolReply")) {
-      const ok = __xar_m.ok;
-      return ok;
-    }
-    return null;
-  }
+  return acr_reload__srvCallRpc(srv, AcrReload__SrvResume(0n, __from, owner, commit), acr_reload__deadlineIn(acr_reload__boundedMs(timeoutMs, 5000n)), null, AcrReload__SrvBoolReply(_, ok), ok);
 }
 
 /** Resume pending work in FIFO order without waiting for handlers to finish. */
@@ -3131,36 +3044,13 @@ function acr_reload__reloadResume(srv, timeoutMs) {
 /** Query committed live status, or return nil if the server does not respond. */
 /** @template S, Q, R, K, X @param {AcrReload__ReloadSrvPid<S, Q, R, K, X>} srv @param {bigint} timeoutMs @caps (!io !actors !try) @returns {(AcrReload__ReloadStatus | null)} */
 function acr_reload__reloadStatus(srv, timeoutMs) {
-  const reply = acr_reload__srvRpc(srv, ((from) => {
-    return send(srv, AcrReload__SrvGetStatus(0n, from));
-  }), acr_reload__deadlineIn(acr_reload__boundedMs(timeoutMs, 5000n)));
-  if ((reply === null)) {
-    return null;
-  } else {
-    const __xar_m = reply;
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrReload__SrvStatusReply")) {
-      const st = __xar_m.status;
-      return st;
-    }
-    return null;
-  }
+  return acr_reload__srvCallRpc(srv, AcrReload__SrvGetStatus(0n, __from), acr_reload__deadlineIn(acr_reload__boundedMs(timeoutMs, 5000n)), null, AcrReload__SrvStatusReply(_, st), st);
 }
 
 /** Stop at the next FIFO control opportunity, even when business traffic is suspended. */
 /** @template S, Q, R, K, X @param {AcrReload__ReloadSrvPid<S, Q, R, K, X>} srv @param {bigint} timeoutMs @caps (!io !actors !try) @returns {boolean} */
 function acr_reload__reloadServerStop(srv, timeoutMs) {
-  const reply = acr_reload__srvRpc(srv, ((from) => {
-    return send(srv, AcrReload__SrvStop(0n, from));
-  }), acr_reload__deadlineIn(acr_reload__boundedMs(timeoutMs, 5000n)));
-  if ((reply === null)) {
-    return null;
-  } else {
-    const __xar_m = reply;
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrReload__SrvStopped")) {
-      return true;
-    }
-    return null;
-  }
+  return acr_reload__srvCallRpc(srv, AcrReload__SrvStop(0n, __from), acr_reload__deadlineIn(acr_reload__boundedMs(timeoutMs, 5000n)), null, AcrReload__SrvStopped(_), true);
 }
 
 /** Kill servers started by a fleet start that failed part-way, so no orphan keeps running. */
@@ -3358,19 +3248,7 @@ function acr_reload__fleetMigrate(items, owner, target, extra, timeout, leaseMs,
 // local
 /** @template S, Q, R, K, X @param {AcrReload__ReloadSrvPid<S, Q, R, K, X>} srv @param {Pid<string>} owner @param {bigint} timeout @caps (!io !actors !try) @returns {(AcrReload__ReloadStatus | null)} */
 function acr_reload__requestFleetStatus(srv, owner, timeout) {
-  const reply = acr_reload__srvRpc(srv, ((from) => {
-    return send(srv, AcrReload__SrvGetFleetStatus(0n, from, owner));
-  }), acr_reload__deadlineIn(timeout));
-  if ((reply === null)) {
-    return null;
-  } else {
-    const __xar_m = reply;
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrReload__SrvStatusReply")) {
-      const st = __xar_m.status;
-      return st;
-    }
-    return null;
-  }
+  return acr_reload__srvCallRpc(srv, AcrReload__SrvGetFleetStatus(0n, __from, owner), acr_reload__deadlineIn(timeout), null, AcrReload__SrvStatusReply(_, st), st);
 }
 
 /** Check every held worker and reject missing status or uncommitted versions before publication. */
@@ -3393,19 +3271,7 @@ function acr_reload__fleetReady(items, owner, target, timeout, rev) {
 // local
 /** @template S, Q, R, K, X @param {AcrReload__ReloadSrvPid<S, Q, R, K, X>} srv @param {Pid<string>} owner @param {bigint} timeout @caps (!io !actors !try) @returns {string} */
 function acr_reload__requestRestore(srv, owner, timeout) {
-  const reply = acr_reload__srvRpc(srv, ((from) => {
-    return send(srv, AcrReload__SrvRestoreSnapshot(0n, from, owner));
-  }), acr_reload__deadlineIn(timeout));
-  if ((reply === null)) {
-    return sym("restore-failed");
-  } else {
-    const __xar_m = reply;
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrReload__SrvRestored")) {
-      const outcome = __xar_m.outcome;
-      return outcome;
-    }
-    return sym("restore-failed");
-  }
+  return acr_reload__srvCallRpc(srv, AcrReload__SrvRestoreSnapshot(0n, __from, owner), acr_reload__deadlineIn(timeout), sym("restore-failed"), AcrReload__SrvRestored(_, outcome), outcome);
 }
 
 /** Verify restore and resume independently, and report unavailable versions explicitly as nil. */

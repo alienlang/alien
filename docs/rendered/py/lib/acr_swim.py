@@ -255,176 +255,61 @@ def acr_swim__swim_default_config() -> AcrSwim__SwimConfig:
 def acr_swim__idle_probe() -> AcrSwim__SwimProbe:
     return acr_swim__make_swimprobe(sym("idle"), 0, "", None, 0)
 
-# Copy of st with a new membership map.
+# Emit one SwimState construction, copying all fields not explicitly replaced by an update.
+# macro
+def acr_swim__swim_copy_state(st, *updates):
+    field_value = (lambda self, field, xs: (tail(field) if (xs is None) else (head(tail(head(xs))) if al_eq(head(field), head(head(xs))) else self(self, field, tail(xs)))))
+    fields = (lambda self, xs, acc: (
+        reverse(acc)
+        if (xs is None)
+        else self(self, tail(xs), cons(field_value(field_value, head(xs), updates), acc))
+    ))
+    return [sym("make-swimstate"), *(fields(fields, [[sym("id"), sym("swimstate-id"), st], [sym("me"), sym("swimstate-me"), st], [sym("cfg"), sym("swimstate-cfg"), st], [sym("incarnation"), sym("swimstate-incarnation"), st], [sym("members"), sym("swimstate-members"), st], [sym("crdts"), sym("swimstate-crdts"), st], [sym("probe"), sym("swimstate-probe"), st], [sym("next-seq"), sym("swimstate-next-seq"), st], [sym("next-probe-ns"), sym("swimstate-next-probe-ns"), st], [sym("rng"), sym("swimstate-rng"), st], [sym("relays"), sym("swimstate-relays"), st], [sym("next-tick-ns"), sym("swimstate-next-tick-ns"), st], [sym("probe-cursor"), sym("swimstate-probe-cursor"), st]], None))]
+
+# Replace the membership map without changing other state.
 # local
 def acr_swim__with_members(st: AcrSwim__SwimState, m: dict[str, AcrSwim__SwimMember]) -> AcrSwim__SwimState:
-    return acr_swim__make_swimstate(
-        acr_swim__swimstate_id(st),
-        acr_swim__swimstate_me(st),
-        acr_swim__swimstate_cfg(st),
-        acr_swim__swimstate_incarnation(st),
-        m,
-        acr_swim__swimstate_crdts(st),
-        acr_swim__swimstate_probe(st),
-        acr_swim__swimstate_next_seq(st),
-        acr_swim__swimstate_next_probe_ns(st),
-        acr_swim__swimstate_rng(st),
-        acr_swim__swimstate_relays(st),
-        acr_swim__swimstate_next_tick_ns(st),
-        acr_swim__swimstate_probe_cursor(st)
-    )
+    return acr_swim__swim_copy_state(st, members(m))
 
-# Copy of st with a new incarnation and membership map (self-refutation).
+# Commit the new incarnation and membership map together during self-refutation.
 # local
 def acr_swim__with_inc_members(st: AcrSwim__SwimState, inc: int, m: dict[str, AcrSwim__SwimMember]) -> AcrSwim__SwimState:
-    return acr_swim__make_swimstate(
-        acr_swim__swimstate_id(st),
-        acr_swim__swimstate_me(st),
-        acr_swim__swimstate_cfg(st),
-        inc,
-        m,
-        acr_swim__swimstate_crdts(st),
-        acr_swim__swimstate_probe(st),
-        acr_swim__swimstate_next_seq(st),
-        acr_swim__swimstate_next_probe_ns(st),
-        acr_swim__swimstate_rng(st),
-        acr_swim__swimstate_relays(st),
-        acr_swim__swimstate_next_tick_ns(st),
-        acr_swim__swimstate_probe_cursor(st)
-    )
+    return acr_swim__swim_copy_state(st, incarnation(inc), members(m))
 
-# Copy of st with a new CRDT map.
+# Replace the local CRDT map after a gossip merge or update.
 # local
 def acr_swim__with_crdts(st: AcrSwim__SwimState, cm: dict[str, crdt.Crdtval]) -> AcrSwim__SwimState:
-    return acr_swim__make_swimstate(
-        acr_swim__swimstate_id(st),
-        acr_swim__swimstate_me(st),
-        acr_swim__swimstate_cfg(st),
-        acr_swim__swimstate_incarnation(st),
-        acr_swim__swimstate_members(st),
-        cm,
-        acr_swim__swimstate_probe(st),
-        acr_swim__swimstate_next_seq(st),
-        acr_swim__swimstate_next_probe_ns(st),
-        acr_swim__swimstate_rng(st),
-        acr_swim__swimstate_relays(st),
-        acr_swim__swimstate_next_tick_ns(st),
-        acr_swim__swimstate_probe_cursor(st)
-    )
+    return acr_swim__swim_copy_state(st, crdts(cm))
 
-# Copy of st with a new probe record.
+# Replace the outstanding probe record.
 # local
 def acr_swim__with_probe(st: AcrSwim__SwimState, pr: AcrSwim__SwimProbe) -> AcrSwim__SwimState:
-    return acr_swim__make_swimstate(
-        acr_swim__swimstate_id(st),
-        acr_swim__swimstate_me(st),
-        acr_swim__swimstate_cfg(st),
-        acr_swim__swimstate_incarnation(st),
-        acr_swim__swimstate_members(st),
-        acr_swim__swimstate_crdts(st),
-        pr,
-        acr_swim__swimstate_next_seq(st),
-        acr_swim__swimstate_next_probe_ns(st),
-        acr_swim__swimstate_rng(st),
-        acr_swim__swimstate_relays(st),
-        acr_swim__swimstate_next_tick_ns(st),
-        acr_swim__swimstate_probe_cursor(st)
-    )
+    return acr_swim__swim_copy_state(st, probe(pr))
 
-# Copy of st with a new PRNG state.
+# Advance the stored PRNG state.
 # local
 def acr_swim__with_rng(st: AcrSwim__SwimState, rng: int) -> AcrSwim__SwimState:
-    return acr_swim__make_swimstate(
-        acr_swim__swimstate_id(st),
-        acr_swim__swimstate_me(st),
-        acr_swim__swimstate_cfg(st),
-        acr_swim__swimstate_incarnation(st),
-        acr_swim__swimstate_members(st),
-        acr_swim__swimstate_crdts(st),
-        acr_swim__swimstate_probe(st),
-        acr_swim__swimstate_next_seq(st),
-        acr_swim__swimstate_next_probe_ns(st),
-        rng,
-        acr_swim__swimstate_relays(st),
-        acr_swim__swimstate_next_tick_ns(st),
-        acr_swim__swimstate_probe_cursor(st)
-    )
+    return acr_swim__swim_copy_state(st, rng(rng))
 
-# Copy of st with a new relay table.
+# Replace the outstanding ping-req relays.
 # local
 def acr_swim__with_relays(st: AcrSwim__SwimState, rs: list[AcrSwim__SwimRelay]) -> AcrSwim__SwimState:
-    return acr_swim__make_swimstate(
-        acr_swim__swimstate_id(st),
-        acr_swim__swimstate_me(st),
-        acr_swim__swimstate_cfg(st),
-        acr_swim__swimstate_incarnation(st),
-        acr_swim__swimstate_members(st),
-        acr_swim__swimstate_crdts(st),
-        acr_swim__swimstate_probe(st),
-        acr_swim__swimstate_next_seq(st),
-        acr_swim__swimstate_next_probe_ns(st),
-        acr_swim__swimstate_rng(st),
-        rs,
-        acr_swim__swimstate_next_tick_ns(st),
-        acr_swim__swimstate_probe_cursor(st)
-    )
+    return acr_swim__swim_copy_state(st, relays(rs))
 
-# Copy of st with new probe, sequence counter, next-probe deadline and PRNG state.
+# Record the probe, next sequence and deadline, and PRNG state for a new round.
 # local
 def acr_swim__with_probe_round(st: AcrSwim__SwimState, pr: AcrSwim__SwimProbe, seq: int, next_p: int, rng: int) -> AcrSwim__SwimState:
-    return acr_swim__make_swimstate(
-        acr_swim__swimstate_id(st),
-        acr_swim__swimstate_me(st),
-        acr_swim__swimstate_cfg(st),
-        acr_swim__swimstate_incarnation(st),
-        acr_swim__swimstate_members(st),
-        acr_swim__swimstate_crdts(st),
-        pr,
-        seq,
-        next_p,
-        rng,
-        acr_swim__swimstate_relays(st),
-        acr_swim__swimstate_next_tick_ns(st),
-        acr_swim__swimstate_probe_cursor(st)
-    )
+    return acr_swim__swim_copy_state(st, probe(pr), next_seq(seq), next_probe_ns(next_p), rng(rng))
 
-# Copy of st with a new round-robin probe cursor (id of the last probed member).
+# Advance the round-robin probe cursor to the last probed member.
 # local
 def acr_swim__with_cursor(st: AcrSwim__SwimState, c: str) -> AcrSwim__SwimState:
-    return acr_swim__make_swimstate(
-        acr_swim__swimstate_id(st),
-        acr_swim__swimstate_me(st),
-        acr_swim__swimstate_cfg(st),
-        acr_swim__swimstate_incarnation(st),
-        acr_swim__swimstate_members(st),
-        acr_swim__swimstate_crdts(st),
-        acr_swim__swimstate_probe(st),
-        acr_swim__swimstate_next_seq(st),
-        acr_swim__swimstate_next_probe_ns(st),
-        acr_swim__swimstate_rng(st),
-        acr_swim__swimstate_relays(st),
-        acr_swim__swimstate_next_tick_ns(st),
-        c
-    )
+    return acr_swim__swim_copy_state(st, probe_cursor(c))
 
-# Copy of st with a new monotonic next-tick deadline.
+# Set the monotonic deadline for the next tick.
 # local
 def acr_swim__with_next_tick(st: AcrSwim__SwimState, t_ns: int) -> AcrSwim__SwimState:
-    return acr_swim__make_swimstate(
-        acr_swim__swimstate_id(st),
-        acr_swim__swimstate_me(st),
-        acr_swim__swimstate_cfg(st),
-        acr_swim__swimstate_incarnation(st),
-        acr_swim__swimstate_members(st),
-        acr_swim__swimstate_crdts(st),
-        acr_swim__swimstate_probe(st),
-        acr_swim__swimstate_next_seq(st),
-        acr_swim__swimstate_next_probe_ns(st),
-        acr_swim__swimstate_rng(st),
-        acr_swim__swimstate_relays(st),
-        t_ns,
-        acr_swim__swimstate_probe_cursor(st)
-    )
+    return acr_swim__swim_copy_state(st, next_tick_ns(t_ns))
 
 # Advance a deterministic 31-bit linear congruential PRNG state (callers use only its high bits,
 # since the low bits of a power-of-two LCG have tiny periods).

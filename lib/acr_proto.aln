@@ -144,46 +144,36 @@
       (bytes-concat (reverse (cons (byte-str n) acc)))
       (encode-varint-pos-loop (fxshr n 7) (cons (byte-str (fxor (fxand n 127) 128)) acc))))
 
+  ;; Emit a little-endian word of at most five varint bytes. Fold from the top byte down
+  ;; to keep the existing hot path's XOR association and register use.
+  (defmacro varint-word (value first width terminal)
+    (let* ((last (- width 1))
+           (fold (lambda (self i acc)
+                   (if (< i 0) acc
+                     (let* ((shift (* 7 (+ first i)))
+                            (bits (if (= shift 0) value (list 'fxshr value shift)))
+                            (group (if (and terminal (= i last)) bits
+                                     (list 'fxor (list 'fxand bits 127) 128)))
+                            (part (if (= i 0) group (list 'fxshl group (* 8 i)))))
+                       (self self (- i 1) (if (= i last) part (list 'fxor part acc))))))))
+      (fold fold last nil)))
+
   ;; Fast-path base-128 varint encoder for non-negative 61-bit integers (1-2 allocations for 1..5 bytes).
   (def- encode-varint-pos ((n i64)) -> str
     (cond
       ((fx< n 128) (bytes-byte n))
-      ((fx< n 16384)
-       (sub (bytes-u32 (fxor (fxor (fxand n 127) 128) (fxshl (fxshr n 7) 8))) 0 2))
-      ((fx< n 2097152)
-       (sub (bytes-u32
-              (fxor (fxor (fxand n 127) 128)
-                (fxor (fxshl (fxor (fxand (fxshr n 7) 127) 128) 8)
-                  (fxshl (fxshr n 14) 16))))
-            0 3))
-      ((fx< n 268435456)
-       (bytes-u32
-         (fxor (fxor (fxand n 127) 128)
-           (fxor (fxshl (fxor (fxand (fxshr n 7) 127) 128) 8)
-             (fxor (fxshl (fxor (fxand (fxshr n 14) 127) 128) 16)
-               (fxshl (fxshr n 21) 24))))))
-      ((fx< n 34359738368)
-       (sub (bytes-u64
-              (fxor (fxor (fxand n 127) 128)
-                (fxor (fxshl (fxor (fxand (fxshr n 7) 127) 128) 8)
-                  (fxor (fxshl (fxor (fxand (fxshr n 14) 127) 128) 16)
-                    (fxor (fxshl (fxor (fxand (fxshr n 21) 127) 128) 24)
-                      (fxshl (fxshr n 28) 32))))))
-            0 5))
+      ((fx< n 16384) (sub (bytes-u32 (varint-word n 0 2 t)) 0 2))
+      ((fx< n 2097152) (sub (bytes-u32 (varint-word n 0 3 t)) 0 3))
+      ((fx< n 268435456) (bytes-u32 (varint-word n 0 4 t)))
+      ((fx< n 34359738368) (sub (bytes-u64 (varint-word n 0 5 t)) 0 5))
       (t (encode-varint-pos-loop n nil))))
 
   ;; Encode a negative 61-bit signed integer as a canonical 10-byte 64-bit two's-complement varint.
   (def- encode-varint-neg ((n i64)) -> str
-    (let ((w0 (fxor (fxor (fxand n 127) 128)
-                (fxor (fxshl (fxor (fxand (fxshr n 7) 127) 128) 8)
-                  (fxor (fxshl (fxor (fxand (fxshr n 14) 127) 128) 16)
-                    (fxshl (fxor (fxand (fxshr n 21) 127) 128) 24)))))
-          (w1 (fxor (fxor (fxand (fxshr n 28) 127) 128)
-                (fxor (fxshl (fxor (fxand (fxshr n 35) 127) 128) 8)
-                  (fxor (fxshl (fxor (fxand (fxshr n 42) 127) 128) 16)
-                    (fxshl (fxor (fxand (fxshr n 49) 127) 128) 24))))))
+    (let ((w0 (varint-word n 0 4 nil))
+          (w1 (varint-word n 4 4 nil)))
       (cat (bytes-u32 w0) (bytes-u32 w1)
-           (bytes-byte (fxor (fxand (fxshr n 56) 127) 128))
+           (bytes-byte (varint-word n 8 1 nil))
            (bytes-byte 1))))
 
   ;; Encode a 64-bit unsigned (hi, lo) with hi > 0 into base-128 varint bytes without ProtoU64 allocs.
@@ -610,16 +600,20 @@
            (Err "proto: length-delimited field exceeds 16 MiB bound")
            (pack-varints (cdr xs) (fx+ cnt 1) next-bytes (cons chunk acc)))))))
 
+  ;; Emit a packed field encoder body, validating the field number before eliding an empty payload.
+  (defmacro packed-field (num xs payload-expr)
+    `(match (proto-encode-tag ,num 2)
+       ((Err e) (Err e))
+       ((Ok tag)
+        (if (null ,xs)
+          (Ok "")
+          (match ,payload-expr
+            ((Err e) (Err e))
+            ((Ok payload) (Ok (cat tag (encode-varint-pos (len payload)) payload))))))))
+
   ;; Encode a packed repeated varint field with field number num (always validating num).
   (def proto-encode-packed-varint ((num i64) (xs (list i64))) -> (Result str str)
-    (match (proto-encode-tag num 2)
-      ((Err e) (Err e))
-      ((Ok tag)
-       (if (null xs)
-         (Ok "")
-         (match (pack-varints xs 0 0 nil)
-           ((Err e) (Err e))
-           ((Ok payload) (Ok (cat tag (encode-varint-pos (len payload)) payload))))))))
+    (packed-field num xs (pack-varints xs 0 0 nil)))
 
   ;; Decode packed repeated varints from a length-delimited byte slice with 1-2 byte fast path.
   (def- unpack-varints ((data str) (n i64) (pos i64) (count i64) (acc (list i64))) -> (Result (list i64) str)
@@ -661,14 +655,7 @@
 
   ;; Encode a packed repeated sint64 field with field number num (always validating num).
   (def proto-encode-packed-sint64 ((num i64) (xs (list i64))) -> (Result str str)
-    (match (proto-encode-tag num 2)
-      ((Err e) (Err e))
-      ((Ok tag)
-       (if (null xs)
-         (Ok "")
-         (match (pack-sint64s xs 0 0 nil)
-           ((Err e) (Err e))
-           ((Ok payload) (Ok (cat tag (encode-varint-pos (len payload)) payload))))))))
+    (packed-field num xs (pack-sint64s xs 0 0 nil)))
 
   ;; Decode packed repeated sint64 values from a length-delimited byte slice.
   (def- unpack-sint64s ((data str) (n i64) (pos i64) (count i64) (acc (list i64))) -> (Result (list i64) str)
@@ -695,14 +682,7 @@
 
   ;; Encode a packed repeated fixed32 field with field number num (always validating num).
   (def proto-encode-packed-fixed32 ((num i64) (xs (list i64))) -> (Result str str)
-    (match (proto-encode-tag num 2)
-      ((Err e) (Err e))
-      ((Ok tag)
-       (if (null xs)
-         (Ok "")
-         (match (pack-fixed32s xs 0 nil)
-           ((Err e) (Err e))
-           ((Ok payload) (Ok (cat tag (encode-varint-pos (len payload)) payload))))))))
+    (packed-field num xs (pack-fixed32s xs 0 nil)))
 
   ;; Decode packed repeated fixed32 values from a length-delimited byte slice.
   (def- unpack-fixed32s ((data str) (n i64) (pos i64) (count i64) (acc (list i64))) -> (Result (list i64) str)
@@ -731,14 +711,7 @@
 
   ;; Encode a packed repeated fixed64 field with field number num (always validating num).
   (def proto-encode-packed-fixed64 ((num i64) (xs (list i64))) -> (Result str str)
-    (match (proto-encode-tag num 2)
-      ((Err e) (Err e))
-      ((Ok tag)
-       (if (null xs)
-         (Ok "")
-         (match (pack-fixed64s xs 0 nil)
-           ((Err e) (Err e))
-           ((Ok payload) (Ok (cat tag (encode-varint-pos (len payload)) payload))))))))
+    (packed-field num xs (pack-fixed64s xs 0 nil)))
 
   ;; Decode packed repeated fixed64 values from a length-delimited byte slice.
   (def- unpack-fixed64s ((data str) (n i64) (pos i64) (count i64) (acc (list i64))) -> (Result (list i64) str)

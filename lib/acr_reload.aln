@@ -903,6 +903,13 @@
     (next-seq i64)
     (committed (list (pid sym))))
 
+  ;; Emit a synchronous registry gen-call extracting one ReloadRegResp variant, returning default on nil/other.
+  (defmacro reg-rpc (reg msg-form timeout-expr default pat expr)
+    (list 'let (list (list '__resp (list 'otp/gen-call reg msg-form timeout-expr)))
+      (list 'if '(null __resp)
+        default
+        (list 'match '__resp (list pat expr) (list '_ default)))))
+
   ;; Append a timestamped audit entry to the registry state.
   (def- (reg-append-audit s q r k x)
         ((st (RegState s q r k x)) (action sym) (from-vsn (? sym))
@@ -910,10 +917,8 @@
     (let* ((seq (regstate-next-seq st))
            (entry (make-ReloadAuditEntry seq (sys-time-ns) action from-vsn
                                          to-vsn outcome detail)))
-      (make-RegState (regstate-entries st)
-                     (regstate-current st)
-                     (cons entry (regstate-history-rev st))
-                     (fx+ seq 1) (regstate-committed st))))
+      (make-RegState (regstate-entries st) (regstate-current st)
+                     (cons entry (regstate-history-rev st)) (fx+ seq 1) (regstate-committed st))))
 
   ;; Stop all behavior module actors registered in entries.
   (def- (reg-stop-mods-loop s q r k x)
@@ -1000,16 +1005,15 @@
     (let ((resp (otp/gen-call reg (RegRecordAudit action from-vsn to-vsn outcome detail) 5000)))
       (not (null resp))))
 
-  ;; Register an immutable version identity. Reusing a version name would invalidate saved entries.
-  ;; The spec's !e instantiation carries the callbacks' capabilities to this caller, so installing them
-  ;; needs no dynamic dispatch.
-  (def (reload-register-version s q r k x !e)
-       ((reg (ReloadRegPid s q r k x)) (spec (VersionSpecE s q r k x !e)))
-       -> (res/Result sym str) (!io !actors !try !e)
+  ;; Spawn a behavior actor for spec and register it under action/detail, stopping the actor on rejection.
+  (def- (reg-install-version s q r k x !e)
+        ((reg (ReloadRegPid s q r k x)) (spec (VersionSpecE s q r k x !e))
+         (xao (? XaoInfo)) (action sym) (detail str))
+        -> (res/Result sym str) (!io !actors !try !e)
     (let* ((vsn (versionspece-version spec))
            (mpid (spawn-mod-actor spec))
-           (ent (make-RegModEntry vsn mpid (versionspece-metadata spec) (versionspece-xao-info spec)))
-           (resp (otp/gen-call reg (RegRegister ent 'register "registered") 5000)))
+           (ent (make-RegModEntry vsn mpid (versionspece-metadata spec) xao))
+           (resp (otp/gen-call reg (RegRegister ent action detail) 5000)))
       (if (null resp)
         (progn
           (send mpid (ModStop))
@@ -1022,6 +1026,14 @@
           (_
            (send mpid (ModStop))
            (res/Err "unexpected registry reply"))))))
+
+  ;; Register an immutable version identity. Reusing a version name would invalidate saved entries.
+  ;; The spec's !e instantiation carries the callbacks' capabilities to this caller, so installing them
+  ;; needs no dynamic dispatch.
+  (def (reload-register-version s q r k x !e)
+       ((reg (ReloadRegPid s q r k x)) (spec (VersionSpecE s q r k x !e)))
+       -> (res/Result sym str) (!io !actors !try !e)
+    (reg-install-version reg spec (versionspece-xao-info spec) 'register "registered"))
 
   ;; Verify the compiled artifact manifest/checksum alongside the registered in-process behavior.
   ;; This neither loads the XAO's code nor proves that the behavior was built from the artifact.
@@ -1037,58 +1049,31 @@
          (reg-record-audit reg 'load-xao (reload-current-version reg) vsn 'rejected reason)
          (res/Err reason))
         ((res/Ok info)
-         (let* ((mpid (spawn-mod-actor spec))
-                (ent (make-RegModEntry vsn mpid (versionspece-metadata spec) info))
-                (detail (cat "manifest-only (behavior registered separately): xao=" (xaoinfo-obj-id info) " sha256=" (xaoinfo-sha256-hex info)))
-                (resp (otp/gen-call reg (RegRegister ent 'load-xao detail) 5000)))
-           (if (null resp)
-             (progn
-               (send mpid (ModStop))
-               (res/Err "registry call failed"))
-             (match resp
-               ((RegOk _) (res/Ok info))
-               ((RegErr reason)
-                (send mpid (ModStop))
-                (res/Err reason))
-               (_
-                (send mpid (ModStop))
-                (res/Err "unexpected registry reply")))))))))
+         (let ((detail (cat "manifest-only (behavior registered separately): xao=" (xaoinfo-obj-id info)
+                            " sha256=" (xaoinfo-sha256-hex info))))
+           (match (reg-install-version reg spec info 'load-xao detail)
+             ((res/Ok _) (res/Ok info))
+             ((res/Err e) (res/Err e))))))))
 
   ;; Look up a registered module entry by version symbol, returning nil if absent.
   (def (reload-get-version s q r k x)
        ((reg (ReloadRegPid s q r k x)) (vsn sym)) -> (? (RegModEntry s q r k x)) (!io !actors)
-    (let ((resp (otp/gen-call reg (RegGetEntry vsn) 5000)))
-      (if (null resp)
-        nil
-        (match resp
-          ((RegEntry ent) ent)
-          (_ nil)))))
+    (reg-rpc reg (RegGetEntry vsn) 5000 nil (RegEntry ent) ent))
 
   ;; Query the registry's current active version symbol.
   (def (reload-current-version s q r k x)
        ((reg (ReloadRegPid s q r k x))) -> (? sym) (!io !actors)
-    (let ((resp (otp/gen-call reg (RegGetCurrent) 5000)))
-      (if (null resp)
-        nil
-        (match resp
-          ((RegCurrent vsn) vsn)
-          (_ nil)))))
+    (reg-rpc reg (RegGetCurrent) 5000 nil (RegCurrent vsn) vsn))
 
   ;; Return the chronological audit history of all registry and reload events.
   (def (reload-history s q r k x)
        ((reg (ReloadRegPid s q r k x))) -> (list ReloadAuditEntry) (!io !actors)
-    (let ((resp (otp/gen-call reg (RegGetHistory) 5000)))
-      (if (null resp)
-        nil
-        (match resp
-          ((RegHistory entries) entries)
-          (_ nil)))))
+    (reg-rpc reg (RegGetHistory) 5000 nil (RegHistory entries) entries))
 
   ;; Read the entry using only the remaining shared transition budget.
   (def- (reg-get-before s q r k x) ((reg (ReloadRegPid s q r k x)) (vsn sym) (deadline i64))
         -> (? (RegModEntry s q r k x)) (!io !actors)
-    (let ((answer (otp/gen-call reg (RegGetEntry vsn) (remaining-ms deadline))))
-      (if (null answer) nil (match answer ((RegEntry ent) ent) (_ nil)))))
+    (reg-rpc reg (RegGetEntry vsn) (remaining-ms deadline) nil (RegEntry ent) ent))
 
   ;; Recover the fleet decision, keeping absence distinct from a failed registry query.
   (def- (reg-fleet-decision s q r k x) ((reg (ReloadRegPid s q r k x)) (owner (pid sym))) -> sym (!io !actors)
@@ -1169,24 +1154,45 @@
                        (srvstate-rollbacks st) (srv-canary-active st) (srvstate-last-error st)
                        (srvstate-divergences st)))
 
+  ;; Emit a make-SrvState expression replacing only the specified (:field expr) pairs on st.
+  (defmacro upd-srvstate (st &rest updates)
+    (let* ((fields (list (cons ':reg 'srvstate-reg) (cons ':entry 'srvstate-entry)
+                         (cons ':app 'srvstate-app) (cons ':lease 'srvstate-lease)
+                         (cons ':queue 'srvstate-queue) (cons ':snap 'srvstate-snap)
+                         (cons ':ups 'srvstate-ups) (cons ':downs 'srvstate-downs)
+                         (cons ':rollbacks 'srvstate-rollbacks) (cons ':last-error 'srvstate-last-error)
+                         (cons ':divergences 'srvstate-divergences)))
+           (find-u (lambda (self f acc-fn us)
+                     (cond
+                       ((null us) (list acc-fn st))
+                       ((eq (car (car us)) f) (car (cdr (car us))))
+                       (t (self self f acc-fn (cdr us))))))
+           (args (lambda (self fs acc)
+                   (if (null fs)
+                     (reverse acc)
+                     (self self (cdr fs) (cons (find-u find-u (car (car fs)) (cdr (car fs)) updates) acc))))))
+      (cons 'make-SrvState (args args fields nil))))
+
+  ;; Emit a synchronous server RPC via srv-rpc (using __from in msg-form), returning default on nil/mismatch.
+  (defmacro srv-call-rpc (srv msg-form deadline-expr default pat expr)
+    (list 'let (list (list '__reply (list 'srv-rpc srv (list 'lambda '(__from) (list 'send srv msg-form)) deadline-expr)))
+      (list 'if '(null __reply)
+        default
+        (list 'match '__reply (list pat expr) (list '_ default)))))
+
   ;; Change only the lease and queue, preserving the exact committed application state.
   (def- (srv-flow s q r k x) ((st (SrvState s q r k x)) (lease (? Lease)) (qu (ReloadQueue q r k)))
         -> (SrvState s q r k x)
-    (make-SrvState (srvstate-reg st) (srvstate-entry st) (srvstate-app st) lease qu (srvstate-snap st)
-                   (srvstate-ups st) (srvstate-downs st) (srvstate-rollbacks st) (srvstate-last-error st)
-                   (srvstate-divergences st)))
+    (upd-srvstate st (:lease lease) (:queue qu)))
 
   ;; Commit application state or update the rollback shadow without changing queue order.
   (def- (srv-app s q r k x) ((st (SrvState s q r k x)) (app s) (snap (? (RollbackSnap s q r k x))) (err str))
         -> (SrvState s q r k x)
-    (make-SrvState (srvstate-reg st) (srvstate-entry st) app (srvstate-lease st) (srvstate-queue st) snap
-                   (srvstate-ups st) (srvstate-downs st) (srvstate-rollbacks st) err (srvstate-divergences st)))
+    (upd-srvstate st (:app app) (:snap snap) (:last-error err)))
 
   ;; Count one canary request the old version could not replay and record why as the last error.
   (def- (srv-diverged s q r k x) ((st (SrvState s q r k x)) (why str)) -> (SrvState s q r k x)
-    (make-SrvState (srvstate-reg st) (srvstate-entry st) (srvstate-app st) (srvstate-lease st) (srvstate-queue st)
-                   (srvstate-snap st) (srvstate-ups st) (srvstate-downs st) (srvstate-rollbacks st)
-                   (cat "canary shadow diverged: " why) (fx+ (srvstate-divergences st) 1)))
+    (upd-srvstate st (:last-error (cat "canary shadow diverged: " why)) (:divergences (fx+ (srvstate-divergences st) 1))))
 
   ;; Send from a long-lived server without letting a failed send (a message nested past the wire
   ;; encoder's depth limit, a full mailbox) raise and kill it: t when the runtime took the message, nil
@@ -1290,9 +1296,8 @@
                     (make-RollbackSnap old (rollbacksnap-old-state snap) app (rollbacksnap-canary-deadline snap) t))))
       (if (null owner) (srv-reg-cast reg (RegSetCurrent vsn 0)) nil)
       (reg-audit-async reg 'rollback failed vsn 'rolled-back reason)
-      (make-SrvState reg old app (srvstate-lease st) (srvstate-queue st) saved
-                     (srvstate-ups st) (srvstate-downs st) (fx+ (srvstate-rollbacks st) 1) reason
-                     (srvstate-divergences st))))
+      (upd-srvstate st (:entry old) (:app app) (:snap saved)
+        (:rollbacks (fx+ (srvstate-rollbacks st) 1)) (:last-error reason))))
 
   ;; Replay an operation the new version already served on the old version, advancing the rollback
   ;; shadow. The replay is diagnostic only: when the old version cannot handle it, the divergence is
@@ -1361,9 +1366,7 @@
   (def- (srv-transition-error s q r k x) ((st (SrvState s q r k x)) (vsn sym) (reason str))
         -> (pair (SrvState s q r k x) (res/Result sym str)) (!actors !try)
     (reg-audit-async (srvstate-reg st) 'rollback (regmodentry-version (srvstate-entry st)) vsn 'rolled-back reason)
-    (cons (make-SrvState (srvstate-reg st) (srvstate-entry st) (srvstate-app st) (srvstate-lease st)
-                         (srvstate-queue st) (srvstate-snap st) (srvstate-ups st) (srvstate-downs st)
-                         (fx+ (srvstate-rollbacks st) 1) reason (srvstate-divergences st))
+    (cons (upd-srvstate st (:rollbacks (fx+ (srvstate-rollbacks st) 1)) (:last-error reason))
           (res/Err reason)))
 
   ;; Registry lookup, migration and health check all share the caller's absolute deadline.
@@ -1391,10 +1394,10 @@
                   ((res/Ok (WorkRefused why)) (srv-transition-error st target why))
                   ((res/Ok (WorkHealth))
                    (let* ((snap (make-RollbackSnap old app app (deadline-in canary-ms) nil))
-                          (next (make-SrvState reg ent migrated lease (srvstate-queue st) snap
-                                              (fx+ (srvstate-ups st) (if down 0 1))
-                                              (fx+ (srvstate-downs st) (if down 1 0)) (srvstate-rollbacks st) ""
-                                              (srvstate-divergences st))))
+                          (next (upd-srvstate st (:entry ent) (:app migrated) (:snap snap)
+                                  (:ups (fx+ (srvstate-ups st) (if down 0 1)))
+                                  (:downs (fx+ (srvstate-downs st) (if down 1 0)))
+                                  (:last-error ""))))
                      (if (fx= (remaining-ms limit) 0)
                        (srv-transition-error st target "reload: upgrade deadline expired")
                        (progn
@@ -1597,11 +1600,9 @@
                                      (canary i64) (owner (? (pid sym))) (down bool))
         -> (res/Result sym str) (!io !actors !try)
     (let* ((deadline (deadline-in (bounded-ms timeout-ms 5000))) (window (bounded-ms canary 0))
-           (reply (srv-rpc srv (lambda (from) (send srv (SrvUpgrade 0 from vsn extra deadline window owner down)))
-                           (fx+ deadline 100000000)))
-           (err "reload: upgrade reply timed out or server unavailable"))
-      (if (null reply) (res/Err err)
-        (match reply ((SrvUpgradeReply _ outcome) outcome) (_ (res/Err err))))))
+           (err (res/Err "reload: upgrade reply timed out or server unavailable")))
+      (srv-call-rpc srv (SrvUpgrade 0 __from vsn extra deadline window owner down)
+        (fx+ deadline 100000000) err (SrvUpgradeReply _ outcome) outcome)))
 
   ;; Migrate and health-check under one caller deadline, optionally protecting canary writes.
   (def (reload-upgrade s q r k x) ((srv (ReloadSrvPid s q r k x)) (vsn sym) (extra x) (timeout-ms i64)
@@ -1617,9 +1618,8 @@
   (def- (request-suspend s q r k x) ((srv (ReloadSrvPid s q r k x)) (timeout-ms i64) (lease-ms i64)
                                      (owner (? (pid sym))) (hold bool)) -> bool (!io !actors !try)
     (let* ((deadline (deadline-in (bounded-ms timeout-ms 5000)))
-           (lease (deadline-in lease-ms))
-           (reply (srv-rpc srv (lambda (from) (send srv (SrvSuspend 0 from deadline lease owner hold))) deadline)))
-      (if (null reply) nil (match reply ((SrvBoolReply _ ok) ok) (_ nil)))))
+           (lease (deadline-in lease-ms)))
+      (srv-call-rpc srv (SrvSuspend 0 __from deadline lease owner hold) deadline nil (SrvBoolReply _ ok) ok)))
 
   ;; Buffer business traffic until explicitly resumed or the positive suspend lease elapses.
   (def (reload-suspend-lease s q r k x) ((srv (ReloadSrvPid s q r k x)) (timeout-ms i64) (lease-ms i64))
@@ -1633,9 +1633,8 @@
   ;; End a reservation only for its owner and never release an unrestored abort snapshot.
   (def- (request-resume s q r k x) ((srv (ReloadSrvPid s q r k x)) (timeout-ms i64) (owner (? (pid sym)))
                                     (commit bool)) -> bool (!io !actors !try)
-    (let ((reply (srv-rpc srv (lambda (from) (send srv (SrvResume 0 from owner commit)))
-                          (deadline-in (bounded-ms timeout-ms 5000)))))
-      (if (null reply) nil (match reply ((SrvBoolReply _ ok) ok) (_ nil)))))
+    (srv-call-rpc srv (SrvResume 0 __from owner commit) (deadline-in (bounded-ms timeout-ms 5000))
+      nil (SrvBoolReply _ ok) ok))
 
   ;; Resume pending work in FIFO order without waiting for handlers to finish.
   (def (reload-resume s q r k x) ((srv (ReloadSrvPid s q r k x)) (timeout-ms i64)) -> bool (!io !actors !try)
@@ -1643,15 +1642,13 @@
 
   ;; Query committed live status, or return nil if the server does not respond.
   (def (reload-status s q r k x) ((srv (ReloadSrvPid s q r k x)) (timeout-ms i64)) -> (? ReloadStatus) (!io !actors !try)
-    (let ((reply (srv-rpc srv (lambda (from) (send srv (SrvGetStatus 0 from)))
-                          (deadline-in (bounded-ms timeout-ms 5000)))))
-      (if (null reply) nil (match reply ((SrvStatusReply _ st) st) (_ nil)))))
+    (srv-call-rpc srv (SrvGetStatus 0 __from) (deadline-in (bounded-ms timeout-ms 5000))
+      nil (SrvStatusReply _ st) st))
 
   ;; Stop at the next FIFO control opportunity, even when business traffic is suspended.
   (def (reload-server-stop s q r k x) ((srv (ReloadSrvPid s q r k x)) (timeout-ms i64)) -> bool (!io !actors !try)
-    (let ((reply (srv-rpc srv (lambda (from) (send srv (SrvStop 0 from)))
-                          (deadline-in (bounded-ms timeout-ms 5000)))))
-      (if (null reply) nil (match reply ((SrvStopped _) t) (_ nil)))))
+    (srv-call-rpc srv (SrvStop 0 __from) (deadline-in (bounded-ms timeout-ms 5000))
+      nil (SrvStopped _) t))
 
   ;; ==========================================================================
   ;; 6. Rolling / Canary-First & Atomic Fleet Upgrade Coordinator
@@ -1765,8 +1762,7 @@
   ;; Ensure the held worker still belongs to this transaction when checking its version.
   (def- (request-fleet-status s q r k x) ((srv (ReloadSrvPid s q r k x)) (owner (pid sym)) (timeout i64))
         -> (? ReloadStatus) (!io !actors !try)
-    (let ((reply (srv-rpc srv (lambda (from) (send srv (SrvGetFleetStatus 0 from owner))) (deadline-in timeout))))
-      (if (null reply) nil (match reply ((SrvStatusReply _ st) st) (_ nil)))))
+    (srv-call-rpc srv (SrvGetFleetStatus 0 __from owner) (deadline-in timeout) nil (SrvStatusReply _ st) st))
 
   ;; Check every held worker and reject missing status or uncommitted versions before publication.
   (def- (fleet-ready s q r k x) ((items (list (FleetItem s q r k x))) (owner (pid sym)) (target sym) (timeout i64)
@@ -1783,8 +1779,7 @@
   ;; Ask the worker to restore its own saved entry and state, and distinguish failure from no-op.
   (def- (request-restore s q r k x) ((srv (ReloadSrvPid s q r k x)) (owner (pid sym)) (timeout i64))
         -> sym (!io !actors !try)
-    (let ((reply (srv-rpc srv (lambda (from) (send srv (SrvRestoreSnapshot 0 from owner))) (deadline-in timeout))))
-      (if (null reply) 'restore-failed (match reply ((SrvRestored _ outcome) outcome) (_ 'restore-failed)))))
+    (srv-call-rpc srv (SrvRestoreSnapshot 0 __from owner) (deadline-in timeout) 'restore-failed (SrvRestored _ outcome) outcome))
 
   ;; Verify restore and resume independently, and report unavailable versions explicitly as nil.
   (def- (fleet-finish s q r k x) ((items (list (FleetItem s q r k x))) (owner (pid sym)) (timeout i64)

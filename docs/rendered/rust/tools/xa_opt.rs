@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 849 fns, 0 structs | 88 effectful]
+// [Alien pure view (rust) | 856 fns, 0 structs | 92 effectful]
 // effects: sys-exec=25, spawn=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -9414,129 +9414,81 @@ pub fn xao_sat_loop(eg: Val, root_nid: Val, law_idx: Val, iter: Val, max_iters: 
 ///   expensive ops:  40 (4) (fx*, *, /, mod, fx/, fxmod, reverse, append)
 pub fn xao_op_cost(op: Val) -> Val {
     let __xar_case_k = op;
-    if __xar_case_k == sym("fxshl") {
+    if __xar_case_k == sym("fxshl") || __xar_case_k == sym("fxshr") {
         10
-    } else if __xar_case_k == sym("fxshr") {
-        10
-    } else if __xar_case_k == sym("+") {
+    } else if __xar_case_k == sym("+") || __xar_case_k == sym("-") || __xar_case_k == sym("fx+") || __xar_case_k == sym("fx-") || __xar_case_k == sym("fxand") || __xar_case_k == sym("fxor") || __xar_case_k == sym("fxxor") || __xar_case_k == sym("not") || __xar_case_k == sym("car") || __xar_case_k == sym("cdr") {
         20
-    } else if __xar_case_k == sym("-") {
-        20
-    } else if __xar_case_k == sym("fx+") {
-        20
-    } else if __xar_case_k == sym("fx-") {
-        20
-    } else if __xar_case_k == sym("fxand") {
-        20
-    } else if __xar_case_k == sym("fxor") {
-        20
-    } else if __xar_case_k == sym("fxxor") {
-        20
-    } else if __xar_case_k == sym("not") {
-        20
-    } else if __xar_case_k == sym("car") {
-        20
-    } else if __xar_case_k == sym("cdr") {
-        20
-    } else if __xar_case_k == sym("fx*") {
-        40
-    } else if __xar_case_k == sym("*") {
-        40
-    } else if __xar_case_k == sym("/") {
-        40
-    } else if __xar_case_k == sym("mod") {
-        40
-    } else if __xar_case_k == sym("fx/") {
-        40
-    } else if __xar_case_k == sym("fxmod") {
-        40
-    } else if __xar_case_k == sym("reverse") {
-        40
-    } else if __xar_case_k == sym("append") {
+    } else if __xar_case_k == sym("fx*") || __xar_case_k == sym("*") || __xar_case_k == sym("/") || __xar_case_k == sym("mod") || __xar_case_k == sym("fx/") || __xar_case_k == sym("fxmod") || __xar_case_k == sym("reverse") || __xar_case_k == sym("append") {
         40
     } else {
         30
     }
 }
 
-/// Relax in the original class/member order, indexing each class's cost and chosen node in two packed slots.
-// !unique: costs: !i64-vec, -> !i64-vec
-pub fn xao_cost_relax_all(all_ckeys: XaoIntList, ckeys: XaoIntList, nids: XaoIntList, cid: i64, cur_nid: i64, cur_args: XaoIntList, cur_acc: i64, cls: XaoClassMap, costs: Vec<i64>, uf: XaoIntMap, rawtbl: XaoRawTable, red: XaoIntSet, chg: bool, lim: i64) -> Vec<i64> {
-    if (!cur_args.is_none()) {
-        let rc = xao_find(head(cur_args), uf);
-        let cost = al_at(costs, al_wrap((rc * 2)));
-        let sum_2 = al_wrap((cur_acc + cost));
-        if ((cost < 0) || (sum_2 < 0)) {
-            xao_cost_relax_all(all_ckeys, ckeys, nids, cid, 0, None, -1, cls, costs, uf, rawtbl, red, chg, lim)
-        } else {
-            xao_cost_relax_all(all_ckeys, ckeys, nids, cid, cur_nid, tail(cur_args), sum_2, cls, costs, uf, rawtbl, red, chg, lim)
-        }
-    } else if (cur_acc >= 0) {
-        let slot = al_wrap((cid * 2));
-        let cur = al_at(costs, slot);
-        let best_slot = al_wrap((slot + 1));
-        if ((cur < 0) || (cur_acc < cur) || ((cur_acc == cur) && (cur_nid < al_at(costs, best_slot)))) {
-            let c1: Vec<i64> = map_put(costs, slot, cur_acc); // !unique
-            xao_cost_relax_all(all_ckeys, ckeys, nids, cid, 0, None, -1, cls, map_put(c1, best_slot, cur_nid), uf, rawtbl, red, true, lim)
-        } else {
-            xao_cost_relax_all(all_ckeys, ckeys, nids, cid, 0, None, -1, cls, costs, uf, rawtbl, red, chg, lim)
-        }
-    } else if (!nids.is_none()) {
-        let nid = head(nids);
-        let enode = xao_nd_enode(rawtbl.get(nid));
-        let pen = (if red.contains_key(nid) { 1 } else { 0 });
-        if al_eq(head(enode), sym("leaf")) {
-            xao_cost_relax_all(all_ckeys, ckeys, tail(nids), cid, nid, None, al_wrap((10 + pen)), cls, costs, uf, rawtbl, red, chg, lim)
-        } else {
-            let base = al_wrap((xao_op_cost(head(tail(enode))) + pen));
-            xao_cost_relax_all(all_ckeys, ckeys, tail(nids), cid, nid, head(tail(tail(enode))), base, cls, costs, uf, rawtbl, red, chg, lim)
-        }
-    } else if (!ckeys.is_none()) {
-        let ncid = head(ckeys);
-        xao_cost_relax_all(all_ckeys, tail(ckeys), cls.get(ncid), ncid, 0, None, -1, cls, costs, uf, rawtbl, red, chg, lim)
-    } else if (chg.is_none() || (lim <= 1)) {
-        costs
+/// Generate packed and sparse relaxation from one class/member traversal.
+/// Only cost lookup and updates differ; both preserve tail calls and the node ID tie-break.
+// macro
+pub fn xao_define_cost_relax(name: Val, cost_type: Val, packed: Val) -> Val {
+    let skip = vec![name, sym("all-ckeys"), sym("ckeys"), sym("nids"), sym("cid"), 0, None, -1, sym("cls"), sym("costs"), sym("uf"), sym("rawtbl"), sym("red"), sym("chg"), sym("lim")];
+    let total = if al_truthy(packed) {
+        vec![
+            vec![sym("cost"), vec![sym("at"), sym("costs"), vec![sym("fx*"), sym("rc"), 2]]],
+            vec![sym("sum"), vec![sym("fx+"), sym("cur-acc"), sym("cost")]]
+        ]
     } else {
-        xao_cost_relax_all(all_ckeys, all_ckeys, None, 0, 0, None, -1, cls, costs, uf, rawtbl, red, None, al_wrap((lim - 1)))
-    }
-}
-
-/// Relax extraction costs for very large graphs without requiring one contiguous vector.
-pub fn xao_cost_relax_sparse(all_ckeys: XaoIntList, ckeys: XaoIntList, nids: XaoIntList, cid: i64, cur_nid: i64, cur_args: XaoIntList, cur_acc: i64, cls: XaoClassMap, costs: XaoUniqSparseCosts, uf: XaoIntMap, rawtbl: XaoRawTable, red: XaoIntSet, chg: bool, lim: i64) -> XaoUniqSparseCosts {
-    if (!cur_args.is_none()) {
-        let rc = xao_find(head(cur_args), uf);
-        let entry = costs.get(rc);
-        let sum_2 = (if entry.is_none() { -1 } else { al_wrap((cur_acc + head(entry))) });
-        if (sum_2 < 0) {
-            xao_cost_relax_sparse(all_ckeys, ckeys, nids, cid, 0, None, -1, cls, costs, uf, rawtbl, red, chg, lim)
-        } else {
-            xao_cost_relax_sparse(all_ckeys, ckeys, nids, cid, cur_nid, tail(cur_args), sum_2, cls, costs, uf, rawtbl, red, chg, lim)
-        }
-    } else if (cur_acc >= 0) {
-        let cur = costs.get(cid);
-        if (cur.is_none() || (cur_acc < head(cur)) || ((cur_acc == head(cur)) && (cur_nid < tail(cur)))) {
-            xao_cost_relax_sparse(all_ckeys, ckeys, nids, cid, 0, None, -1, cls, map_put(costs, cid, cons(cur_acc, cur_nid)), uf, rawtbl, red, true, lim)
-        } else {
-            xao_cost_relax_sparse(all_ckeys, ckeys, nids, cid, 0, None, -1, cls, costs, uf, rawtbl, red, chg, lim)
-        }
-    } else if (!nids.is_none()) {
-        let nid = head(nids);
-        let enode = xao_nd_enode(rawtbl.get(nid));
-        let pen = (if red.contains_key(nid) { 1 } else { 0 });
-        if al_eq(head(enode), sym("leaf")) {
-            xao_cost_relax_sparse(all_ckeys, ckeys, tail(nids), cid, nid, None, al_wrap((10 + pen)), cls, costs, uf, rawtbl, red, chg, lim)
-        } else {
-            let base = al_wrap((xao_op_cost(head(tail(enode))) + pen));
-            xao_cost_relax_sparse(all_ckeys, ckeys, tail(nids), cid, nid, head(tail(tail(enode))), base, cls, costs, uf, rawtbl, red, chg, lim)
-        }
-    } else if (!ckeys.is_none()) {
-        let ncid = head(ckeys);
-        xao_cost_relax_sparse(all_ckeys, tail(ckeys), cls.get(ncid), ncid, 0, None, -1, cls, costs, uf, rawtbl, red, chg, lim)
-    } else if (chg.is_none() || (lim <= 1)) {
-        costs
+        vec![
+            vec![sym("entry"), vec![sym("get"), sym("costs"), sym("rc")]],
+            vec![
+                sym("sum"),
+                vec![
+                    sym("if"),
+                    vec![sym("null"), sym("entry")],
+                    -1,
+                    vec![sym("fx+"), sym("cur-acc"), vec![sym("car"), sym("entry")]]
+                ]
+            ]
+        ]
+    };
+    let best = if al_truthy(packed) {
+        vec![
+            vec![sym("slot"), vec![sym("fx*"), sym("cid"), 2]],
+            vec![sym("cur"), vec![sym("at"), sym("costs"), sym("slot")]],
+            vec![sym("best-slot"), vec![sym("fx+"), sym("slot"), 1]]
+        ]
     } else {
-        xao_cost_relax_sparse(all_ckeys, all_ckeys, None, 0, 0, None, -1, cls, costs, uf, rawtbl, red, None, al_wrap((lim - 1)))
-    }
+        vec![vec![sym("cur"), vec![sym("get"), sym("costs"), sym("cid")]]]
+    };
+    vec![sym("def"), name, vec![vec![sym("all-ckeys"), sym("xao-int-list")], vec![sym("ckeys"), sym("xao-int-list")], vec![sym("nids"), sym("xao-int-list")], vec![sym("cid"), sym("i64")], vec![sym("cur-nid"), sym("i64")], vec![sym("cur-args"), sym("xao-int-list")], vec![sym("cur-acc"), sym("i64")], vec![sym("cls"), sym("xao-class-map")], vec![sym("costs"), cost_type], vec![sym("uf"), sym("xao-int-map")], vec![sym("rawtbl"), sym("xao-raw-table")], vec![sym("red"), sym("xao-int-set")], vec![sym("chg"), sym("bool")], vec![sym("lim"), sym("i64")]], sym("->"), cost_type, vec![sym("cond"), vec![vec![sym("not"), vec![sym("null"), sym("cur-args")]], vec![sym("let*"), vec![vec![sym("rc"), vec![sym("xao-find"), vec![sym("car"), sym("cur-args")], sym("uf")]], unquote_splicing(total)], vec![sym("if"), if al_truthy(packed) {
+        vec![sym("or"), vec![sym("fx<"), sym("cost"), 0], vec![sym("fx<"), sym("sum"), 0]]
+    } else {
+        vec![sym("fx<"), sym("sum"), 0]
+    }, skip, vec![name, sym("all-ckeys"), sym("ckeys"), sym("nids"), sym("cid"), sym("cur-nid"), vec![sym("cdr"), sym("cur-args")], sym("sum"), sym("cls"), sym("costs"), sym("uf"), sym("rawtbl"), sym("red"), sym("chg"), sym("lim")]]]], vec![vec![sym("fx>="), sym("cur-acc"), 0], vec![sym("let*"), best, vec![sym("if"), if al_truthy(packed) {
+        vec![
+            sym("or"),
+            vec![sym("fx<"), sym("cur"), 0],
+            vec![sym("fx<"), sym("cur-acc"), sym("cur")],
+            vec![
+                sym("and"),
+                vec![sym("fx="), sym("cur-acc"), sym("cur")],
+                vec![sym("fx<"), sym("cur-nid"), vec![sym("at"), sym("costs"), sym("best-slot")]]
+            ]
+        ]
+    } else {
+        vec![
+            sym("or"),
+            vec![sym("null"), sym("cur")],
+            vec![sym("fx<"), sym("cur-acc"), vec![sym("car"), sym("cur")]],
+            vec![
+                sym("and"),
+                vec![sym("fx="), sym("cur-acc"), vec![sym("car"), sym("cur")]],
+                vec![sym("fx<"), sym("cur-nid"), vec![sym("cdr"), sym("cur")]]
+            ]
+        ]
+    }, if al_truthy(packed) {
+        vec![sym("let"), vec![vec![vec![sym("c1"), sym("!i64-vec")], vec![sym("put"), sym("costs"), sym("slot"), sym("cur-acc")]]], vec![name, sym("all-ckeys"), sym("ckeys"), sym("nids"), sym("cid"), 0, None, -1, sym("cls"), vec![sym("put"), sym("c1"), sym("best-slot"), sym("cur-nid")], sym("uf"), sym("rawtbl"), sym("red"), true, sym("lim")]]
+    } else {
+        vec![name, sym("all-ckeys"), sym("ckeys"), sym("nids"), sym("cid"), 0, None, -1, sym("cls"), vec![sym("put"), sym("costs"), sym("cid"), vec![sym("cons"), sym("cur-acc"), sym("cur-nid")]], sym("uf"), sym("rawtbl"), sym("red"), true, sym("lim")]
+    }, skip]]], vec![vec![sym("not"), vec![sym("null"), sym("nids")]], vec![sym("let*"), vec![vec![sym("nid"), vec![sym("car"), sym("nids")]], vec![sym("enode"), vec![sym("xao-nd-enode"), vec![sym("get"), sym("rawtbl"), sym("nid")]]], vec![sym("pen"), vec![sym("if"), vec![sym("has"), sym("red"), sym("nid")], 1, 0]]], vec![sym("if"), vec![sym("eq"), vec![sym("car"), sym("enode")], vec![sym("quote"), sym("leaf")]], vec![name, sym("all-ckeys"), sym("ckeys"), vec![sym("cdr"), sym("nids")], sym("cid"), sym("nid"), None, vec![sym("fx+"), 10, sym("pen")], sym("cls"), sym("costs"), sym("uf"), sym("rawtbl"), sym("red"), sym("chg"), sym("lim")], vec![sym("let"), vec![vec![sym("base"), vec![sym("fx+"), vec![sym("xao-op-cost"), vec![sym("cadr"), sym("enode")]], sym("pen")]]], vec![name, sym("all-ckeys"), sym("ckeys"), vec![sym("cdr"), sym("nids")], sym("cid"), sym("nid"), vec![sym("car"), vec![sym("cddr"), sym("enode")]], sym("base"), sym("cls"), sym("costs"), sym("uf"), sym("rawtbl"), sym("red"), sym("chg"), sym("lim")]]]]], vec![vec![sym("not"), vec![sym("null"), sym("ckeys")]], vec![sym("let"), vec![vec![sym("ncid"), vec![sym("car"), sym("ckeys")]]], vec![name, sym("all-ckeys"), vec![sym("cdr"), sym("ckeys")], vec![sym("get"), sym("cls"), sym("ncid")], sym("ncid"), 0, None, -1, sym("cls"), sym("costs"), sym("uf"), sym("rawtbl"), sym("red"), sym("chg"), sym("lim")]]], vec![vec![sym("or"), vec![sym("null"), sym("chg")], vec![sym("fx<="), sym("lim"), 1]], sym("costs")], vec![true, vec![name, sym("all-ckeys"), sym("all-ckeys"), None, 0, 0, None, -1, sym("cls"), sym("costs"), sym("uf"), sym("rawtbl"), sym("red"), None, vec![sym("fx-"), sym("lim"), 1]]]]]
 }
 
 /// Use two packed slots per node ID for ordinary graphs; keep a sparse fallback for large inputs.
@@ -9549,7 +9501,22 @@ pub fn xao_compute_costs(eg: Vec<Val>) -> Val {
     let raw = xao_eg_raw(eg);
     let red = xao_eg_reduced(eg);
     if (n > 65536) {
-        xao_cost_relax_sparse(ckeys, ckeys, None, 0, 0, None, -1, cls, HashMap::new(), uf, raw, red, None, lim)
+        xao_cost_relax_sparse(
+            ckeys,
+            ckeys,
+            None,
+            0,
+            0,
+            None,
+            -1,
+            cls,
+            HashMap::new(),
+            uf,
+            raw,
+            red,
+            None,
+            lim
+        )
     } else {
         let costs: Vec<i64> = vec![-1; (al_wrap((n * 2))) as usize]; // !unique
         xao_cost_relax_all(ckeys, ckeys, None, 0, 0, None, -1, cls, costs, uf, raw, red, None, lim)
@@ -10266,85 +10233,69 @@ pub fn xao_opt_case_clauses(clauses: Val, laws: Val, max_iters: Val, node_cap: V
     }
 }
 
-/// Optimize match :when guards and bodies with pattern-bound variables shadowed (and marked `'non-int` when scrutinee may be non-int).
-pub fn xao_opt_match_clauses(clauses: Val, laws: Val, max_iters: Val, node_cap: Val, impure_fns: Val, shadow: Val, int_vars: Val, has_setq: Val, epset: Val, scrut_ni: bool, acc: Val, certs: Val, all_ok: Val, any_chg: Val) -> Val {
-    if clauses.is_none() {
-        (reverse(acc), all_ok, any_chg, vec![sym("opaque"), certs])
+/// Optimize a pattern clause without leaking pattern bindings or guard mutations into adjacent clauses.
+// local
+fn xao_opt_pattern_clause(cl: Val, laws: Val, max_iters: i64, node_cap: i64, impure_fns: Val, shadow: Val, int_vars: Val, has_setq: bool, epset: Val, scrut_ni: bool) -> Val {
+    let (pat, has_g, guard, body, wkw) = xao_split_match_clause(cl);
+    let pvars = xao_collect_match_pat_vars(pat, None);
+    let csh = xao_shadow_add_syms(pvars, shadow);
+    let civ = if al_truthy(scrut_ni) {
+        xao_intvars_mark_non_int_syms(pvars, int_vars)
     } else {
-        let cl = head(clauses);
-        if (pairp(cl) && al_truthy(xao_proper_list_p(cl)) && pairp(tail(cl))) {
-            let (pat, has_g, guard, body, wkw) = xao_split_match_clause(cl);
-            let pvars = xao_collect_match_pat_vars(pat, None);
-            let csh = xao_shadow_add_syms(pvars, shadow);
-            let civ = if al_truthy(scrut_ni) {
-                xao_intvars_mark_non_int_syms(pvars, int_vars)
-            } else {
-                xao_intvars_del_syms(pvars, int_vars)
-            };
-            if al_truthy(has_g) {
-                let (og, _gs, ok1, chg1, gpc) = xao_optimize_expr_rec(guard, laws, max_iters, node_cap, impure_fns, csh, civ, has_setq, epset);
-                let civ1 = xao_drop_setq_iv(guard, has_setq, civ);
-                let (obody, ok2, chg2, bcerts) = xao_opt_expr_list(body, laws, max_iters, node_cap, impure_fns, csh, civ1, has_setq, epset, None, None, true, None);
-                xao_opt_match_clauses(tail(clauses), laws, max_iters, node_cap, impure_fns, shadow, int_vars, has_setq, epset, scrut_ni, cons(cons(pat, cons(wkw, cons(og, obody))), acc), xao_append_fast(cons(gpc, bcerts), certs), (if al_truthy(all_ok) { (if al_truthy(ok1) { ok2 } else { None }) } else { None }), (if al_truthy(any_chg) { any_chg } else { (if al_truthy(chg1) { chg1 } else { chg2 }) }))
-            } else {
-                let (obody0, ok, chg0, bcerts) = xao_opt_expr_list(body, laws, max_iters, node_cap, impure_fns, csh, civ, has_setq, epset, None, None, true, None);
-                let obody = xao_guardless_body_fix(body, obody0);
-                let chg = (if al_truthy(chg0) { (al_eq(obody, obody0) || (!(obody == body))) } else { None });
-                let bcerts1 = (if al_eq(obody, obody0) { bcerts } else { cons(None, tail(bcerts)) });
-                xao_opt_match_clauses(tail(clauses), laws, max_iters, node_cap, impure_fns, shadow, int_vars, has_setq, epset, scrut_ni, cons(cons(pat, obody), acc), xao_append_fast(bcerts1, certs), (if al_truthy(all_ok) { ok } else { None }), (if al_truthy(any_chg) { any_chg } else { chg }))
-            }
-        } else {
-            xao_opt_match_clauses(tail(clauses), laws, max_iters, node_cap, impure_fns, shadow, int_vars, has_setq, epset, scrut_ni, cons(cl, acc), certs, all_ok, any_chg)
-        }
+        xao_intvars_del_syms(pvars, int_vars)
+    };
+    if al_truthy(has_g) {
+        let (og, _gs, ok1, chg1, gpc) = xao_optimize_expr_rec(guard, laws, max_iters, node_cap, impure_fns, csh, civ, has_setq, epset);
+        let civ1 = xao_drop_setq_iv(guard, has_setq, civ);
+        let (obody, ok2, chg2, bcerts) = xao_opt_expr_list(body, laws, max_iters, node_cap, impure_fns, csh, civ1, has_setq, epset, None, None, true, None);
+        (cons(pat, cons(wkw, cons(og, obody))), (if al_truthy(ok1) { ok2 } else { None }), (if al_truthy(chg1) { chg1 } else { chg2 }), cons(gpc, bcerts))
+    } else {
+        let (obody0, ok, chg0, bcerts) = xao_opt_expr_list(body, laws, max_iters, node_cap, impure_fns, csh, civ, has_setq, epset, None, None, true, None);
+        let obody = xao_guardless_body_fix(body, obody0);
+        let chg = (if al_truthy(chg0) { (al_eq(obody, obody0) || (!(obody == body))) } else { None });
+        let bcerts1 = (if al_eq(obody, obody0) { bcerts } else { cons(None, tail(bcerts)) });
+        (cons(pat, obody), ok, chg, bcerts1)
     }
 }
 
-/// Optimize recv-match timeout expressions, :when guards, and branch bodies while respecting pattern bindings.
-pub fn xao_opt_recv_clauses(clauses: Val, laws: Val, max_iters: Val, node_cap: Val, impure_fns: Val, shadow: Val, int_vars: Val, has_setq: Val, epset: Val, acc: Val, certs: Val, all_ok: Val, any_chg: Val) -> Val {
+/// Optimize a receive timeout before its body so assignments in the timeout invalidate body type facts.
+// local
+fn xao_opt_timeout_clause(cl: Val, laws: Val, max_iters: i64, node_cap: i64, impure_fns: Val, shadow: Val, int_vars: Val, has_setq: bool, epset: Val) -> Val {
+    let a0 = head(cl);
+    if pairp(tail(a0)) {
+        let (oto, _ts, ok1, chg1, tpc) = xao_optimize_expr_rec(head(tail(a0)), laws, max_iters, node_cap, impure_fns, shadow, int_vars, has_setq, epset);
+        let iv1 = xao_drop_setq_iv(head(tail(a0)), has_setq, int_vars);
+        let (obody, ok2, chg2, bcerts) = xao_opt_expr_list(tail(cl), laws, max_iters, node_cap, impure_fns, shadow, iv1, has_setq, epset, None, None, true, None);
+        (cons(cons(head(a0), cons(oto, tail(tail(a0)))), obody), (if al_truthy(ok1) { ok2 } else { None }), (if al_truthy(chg1) { chg1 } else { chg2 }), cons(tpc, bcerts))
+    } else {
+        let (obody, ok, chg, bcerts) = xao_opt_expr_list(tail(cl), laws, max_iters, node_cap, impure_fns, shadow, int_vars, has_setq, epset, None, None, true, None);
+        (cons(a0, obody), ok, chg, bcerts)
+    }
+}
+
+/// Traverse match and receive clauses in source order, keeping opaque certificate order and malformed clauses intact.
+// local
+fn xao_opt_pattern_clauses(clauses: Val, laws: Val, max_iters: i64, node_cap: i64, impure_fns: Val, shadow: Val, int_vars: Val, has_setq: bool, epset: Val, recv: bool, scrut_ni: bool, acc: Val, certs: Val, all_ok: bool, any_chg: bool) -> Val {
     if clauses.is_none() {
         (reverse(acc), all_ok, any_chg, vec![sym("opaque"), certs])
     } else {
         let cl = head(clauses);
-        if (pairp(cl) && al_truthy(xao_proper_list_p(cl))) {
-            if (pairp(head(cl)) &&
-                symbolp(head(head(cl))) &&
-                (string_downcase(head(head(cl)).to_string()) == ":after")) {
-                let a0 = head(cl);
-                let has_to = pairp(tail(a0));
-                if al_truthy(has_to) {
-                    let (oto, _ts, ok1, chg1, tpc) = xao_optimize_expr_rec(head(tail(a0)), laws, max_iters, node_cap, impure_fns, shadow, int_vars, has_setq, epset);
-                    let iv1 = xao_drop_setq_iv(head(tail(a0)), has_setq, int_vars);
-                    let (obody, ok2, chg2, bcerts) = xao_opt_expr_list(tail(cl), laws, max_iters, node_cap, impure_fns, shadow, iv1, has_setq, epset, None, None, true, None);
-                    let na0 = cons(head(a0), cons(oto, tail(tail(a0))));
-                    xao_opt_recv_clauses(tail(clauses), laws, max_iters, node_cap, impure_fns, shadow, int_vars, has_setq, epset, cons(cons(na0, obody), acc), xao_append_fast(cons(tpc, bcerts), certs), (if al_truthy(all_ok) { (if al_truthy(ok1) { ok2 } else { None }) } else { None }), (if al_truthy(any_chg) { any_chg } else { (if al_truthy(chg1) { chg1 } else { chg2 }) }))
-                } else {
-                    let (obody, ok, chg, bcerts) = xao_opt_expr_list(tail(cl), laws, max_iters, node_cap, impure_fns, shadow, int_vars, has_setq, epset, None, None, true, None);
-                    xao_opt_recv_clauses(tail(clauses), laws, max_iters, node_cap, impure_fns, shadow, int_vars, has_setq, epset, cons(cons(a0, obody), acc), xao_append_fast(bcerts, certs), (if al_truthy(all_ok) { ok } else { None }), (if al_truthy(any_chg) { any_chg } else { chg }))
-                }
-            } else if pairp(tail(cl)) {
-                let (pat, has_g, guard, body, wkw) = xao_split_match_clause(cl);
-                let pvars = xao_collect_match_pat_vars(pat, None);
-                let csh = xao_shadow_add_syms(pvars, shadow);
-                let civ = xao_intvars_mark_non_int_syms(pvars, int_vars);
-                if al_truthy(has_g) {
-                    let (og, _gs, ok1, chg1, gpc) = xao_optimize_expr_rec(guard, laws, max_iters, node_cap, impure_fns, csh, civ, has_setq, epset);
-                    let civ1 = xao_drop_setq_iv(guard, has_setq, civ);
-                    let (obody, ok2, chg2, bcerts) = xao_opt_expr_list(body, laws, max_iters, node_cap, impure_fns, csh, civ1, has_setq, epset, None, None, true, None);
-                    xao_opt_recv_clauses(tail(clauses), laws, max_iters, node_cap, impure_fns, shadow, int_vars, has_setq, epset, cons(cons(pat, cons(wkw, cons(og, obody))), acc), xao_append_fast(cons(gpc, bcerts), certs), (if al_truthy(all_ok) { (if al_truthy(ok1) { ok2 } else { None }) } else { None }), (if al_truthy(any_chg) { any_chg } else { (if al_truthy(chg1) { chg1 } else { chg2 }) }))
-                } else {
-                    let (obody0, ok, chg0, bcerts) = xao_opt_expr_list(body, laws, max_iters, node_cap, impure_fns, csh, civ, has_setq, epset, None, None, true, None);
-                    let obody = xao_guardless_body_fix(body, obody0);
-                    let chg = (if al_truthy(chg0) { (al_eq(obody, obody0) || (!(obody == body))) } else { None });
-                    let bcerts1 = (if al_eq(obody, obody0) { bcerts } else { cons(None, tail(bcerts)) });
-                    xao_opt_recv_clauses(tail(clauses), laws, max_iters, node_cap, impure_fns, shadow, int_vars, has_setq, epset, cons(cons(pat, obody), acc), xao_append_fast(bcerts1, certs), (if al_truthy(all_ok) { ok } else { None }), (if al_truthy(any_chg) { any_chg } else { chg }))
-                }
-            } else {
-                xao_opt_recv_clauses(tail(clauses), laws, max_iters, node_cap, impure_fns, shadow, int_vars, has_setq, epset, cons(cl, acc), certs, all_ok, any_chg)
-            }
-        } else {
-            xao_opt_recv_clauses(tail(clauses), laws, max_iters, node_cap, impure_fns, shadow, int_vars, has_setq, epset, cons(cl, acc), certs, all_ok, any_chg)
-        }
+        let (out, ok, chg, local_certs) = (if (!(pairp(cl) && al_truthy(xao_proper_list_p(cl)))) { (cl, true, None, None) } else { (if (al_truthy(recv) &&
+    pairp(head(cl)) &&
+    symbolp(head(head(cl))) &&
+    (string_downcase(head(head(cl)).to_string()) == ":after")) { xao_opt_timeout_clause(cl, laws, max_iters, node_cap, impure_fns, shadow, int_vars, has_setq, epset) } else { (if pairp(tail(cl)) { xao_opt_pattern_clause(cl, laws, max_iters, node_cap, impure_fns, shadow, int_vars, has_setq, epset, scrut_ni) } else { (cl, true, None, None) }) }) });
+        xao_opt_pattern_clauses(tail(clauses), laws, max_iters, node_cap, impure_fns, shadow, int_vars, has_setq, epset, recv, scrut_ni, cons(out, acc), xao_append_fast(local_certs, certs), (if al_truthy(all_ok) { ok } else { None }), (if al_truthy(any_chg) { any_chg } else { chg }))
     }
+}
+
+/// Match patterns inherit the caller's scrutinee classification.
+pub fn xao_opt_match_clauses(clauses: Val, laws: Val, max_iters: Val, node_cap: Val, impure_fns: Val, shadow: Val, int_vars: Val, has_setq: Val, epset: Val, scrut_ni: bool, acc: Val, certs: Val, all_ok: Val, any_chg: Val) -> Val {
+    xao_opt_pattern_clauses(clauses, laws, max_iters, node_cap, impure_fns, shadow, int_vars, has_setq, epset, None, scrut_ni, acc, certs, all_ok, any_chg)
+}
+
+/// Actor messages may be non-integer, and only receive allows an `:after` timeout clause.
+pub fn xao_opt_recv_clauses(clauses: Val, laws: Val, max_iters: Val, node_cap: Val, impure_fns: Val, shadow: Val, int_vars: Val, has_setq: Val, epset: Val, acc: Val, certs: Val, all_ok: Val, any_chg: Val) -> Val {
+    xao_opt_pattern_clauses(clauses, laws, max_iters, node_cap, impure_fns, shadow, int_vars, has_setq, epset, true, true, acc, certs, all_ok, any_chg)
 }
 
 /// Single-pass classification of a regular call's subexpressions:
@@ -13640,52 +13591,128 @@ pub fn xao_st_check_text(name: Val, src: Val, expected_text: Val, laws: Val) -> 
     }
 }
 
+/// Run a table of kept-expression checks in order, printing every result even after a failure.
+// local
+// !caps: !io
+fn xao_st_kept_list(cases: Vec<(String, Val)>, laws: Vec<Vec<Val>>) -> bool {
+    if cases.is_none() {
+        true
+    } else {
+        let ok = xao_st_check_opt(head(head(cases)), tail(head(cases)), tail(head(cases)), laws);
+        let rest = xao_st_kept_list(tail(cases), laws);
+        (if al_truthy(ok) { rest } else { None })
+    }
+}
+
+/// Run a table of (name expr expected) expression checks in order, printing every result even after a failure.
+// local
+// !caps: !io
+fn xao_st_opt_list(cases: Vec<Vec<Val>>, laws: Vec<Vec<Val>>) -> bool {
+    if cases.is_none() {
+        true
+    } else {
+        let ok = xao_st_check_opt(nth(0, head(cases)), nth(1, head(cases)), nth(2, head(cases)), laws);
+        let rest = xao_st_opt_list(tail(cases), laws);
+        (if al_truthy(ok) { rest } else { None })
+    }
+}
+
+/// Run a table of (name src expected-text) whole-program text checks in order.
+// local
+// !caps: !io
+fn xao_st_text_list(cases: Vec<Vec<String>>, laws: Vec<Vec<Val>>) -> bool {
+    if cases.is_none() {
+        true
+    } else {
+        let ok = xao_st_check_text(nth(0, head(cases)), nth(1, head(cases)), nth(2, head(cases)), laws);
+        let rest = xao_st_text_list(tail(cases), laws);
+        (if al_truthy(ok) { rest } else { None })
+    }
+}
+
+/// Run a table of (name . src) guarded kept-program checks in order.
+// local
+// !caps: (!io !fs-ro !try)
+fn xao_st_kept_guarded_list(cases: Vec<(String, String)>, dir: String, laws: Vec<Vec<Val>>) -> bool {
+    if cases.is_none() {
+        true
+    } else {
+        let ok = xao_st_kept_guarded(head(head(cases)), tail(head(cases)), dir, laws);
+        let rest = xao_st_kept_guarded_list(tail(cases), dir, laws);
+        (if al_truthy(ok) { rest } else { None })
+    }
+}
+
+/// Type expressions that are not refinements must come back intact, with an empty predicate slot.
+// local
+fn xao_st_unsplit_type_p(ty: Val) -> bool {
+    (xao_split_ret_refinement_with(ty, None) == cons(ty, None))
+}
+
 /// f64 literals: every arithmetic law needs a proven fixnum/integer operand, so none may fire on a float operand;
 /// 0.0 / -0.0 must stay distinct leaves; NaN-producing / sign-sensitive shapes must survive untouched.
 // !caps: !io
 pub fn xao_st_test_float_literals(laws: Val) -> Val {
-    let f1 = xao_st_check_text("float-add-zero-kept", "(def f (u) (+ 1.5 0))", "(def f (u) (+ 1.5 0))\n", laws);
-    let f2 = xao_st_check_text("float-add-zero-neg0-kept", "(def f (u) (+ -0.0 0))", "(def f (u) (+ -0.0 0))\n", laws);
-    let f3 = xao_st_check_text("float-mul-zero-kept", "(def f (u) (* 1.5 0))", "(def f (u) (* 1.5 0))\n", laws);
-    let f4 = xao_st_check_text("float-sub-self-kept", "(def f (u) (- 1.5 1.5))", "(def f (u) (- 1.5 1.5))\n", laws);
-    let f5 = xao_st_check_text("float-var-laws-kept", "(def f (u) (let ((y 2.5)) (list (+ y 0) (* 0 y) (- y y) (* y 1))))", "(def f (u) (let ((y 2.5)) (list (+ y 0) (* 0 y) (- y y) (* y 1))))\n", laws);
-    let f6 = xao_st_check_text("float-signed-zero-distinct", "(def f (a) (list (f64/ a 0.0) (f64/ a -0.0) (if (f64< a 1e0) 0.0 -0.0)))", "(def f (a) (list (f64/ a 0.0) (f64/ a -0.0) (if (f64< a 1.0) 0.0 -0.0)))\n", laws);
-    let f7 = xao_st_check_text("float-quoted-signed-zero", "(def f (u) (list '(0.0) '(-0.0) 1e22 5e-324))", "(def f (u) (list '(0.0) '(-0.0) 1.0e+22 5.0e-324))\n", laws);
-    let f8 = xao_st_check_text("float-if-same-and-int-fold", "(def f (c) (list (if c 1.5 1.5) (fx+ 2 3)))", "(def f (c) (list 1.5 5))\n", laws);
-    if al_truthy(f1) {
-        if al_truthy(f2) {
-            if al_truthy(f3) {
-                if al_truthy(f4) {
-                    if al_truthy(f5) {
-                        (if al_truthy(f6) { (if al_truthy(f7) { f8 } else { None }) } else { None })
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    }
+    xao_st_text_list(vec![
+        vec!["float-add-zero-kept", "(def f (u) (+ 1.5 0))", "(def f (u) (+ 1.5 0))\n"],
+        vec!["float-add-zero-neg0-kept", "(def f (u) (+ -0.0 0))", "(def f (u) (+ -0.0 0))\n"],
+        vec!["float-mul-zero-kept", "(def f (u) (* 1.5 0))", "(def f (u) (* 1.5 0))\n"],
+        vec!["float-sub-self-kept", "(def f (u) (- 1.5 1.5))", "(def f (u) (- 1.5 1.5))\n"],
+        vec![
+            "float-var-laws-kept",
+            "(def f (u) (let ((y 2.5)) (list (+ y 0) (* 0 y) (- y y) (* y 1))))",
+            "(def f (u) (let ((y 2.5)) (list (+ y 0) (* 0 y) (- y y) (* y 1))))\n"
+        ],
+        vec![
+            "float-signed-zero-distinct",
+            "(def f (a) (list (f64/ a 0.0) (f64/ a -0.0) (if (f64< a 1e0) 0.0 -0.0)))",
+            "(def f (a) (list (f64/ a 0.0) (f64/ a -0.0) (if (f64< a 1.0) 0.0 -0.0)))\n"
+        ],
+        vec![
+            "float-quoted-signed-zero",
+            "(def f (u) (list '(0.0) '(-0.0) 1e22 5e-324))",
+            "(def f (u) (list '(0.0) '(-0.0) 1.0e+22 5.0e-324))\n"
+        ],
+        vec![
+            "float-if-same-and-int-fold",
+            "(def f (c) (list (if c 1.5 1.5) (fx+ 2 3)))",
+            "(def f (c) (list 1.5 5))\n"
+        ]
+    ], laws)
 }
 
 /// Comprehensive soundness regression suite covering typing, shadowing, trap-order, identity, and binder edge cases.
 // !caps: !io
 pub fn xao_st_test_soundness(laws: Val) -> Val {
-    xao_all_pass(xao_st_kept("unsound-not-not-kept", vec![sym("not"), vec![sym("not"), sym("x")]], laws), xao_st_kept("unsound-and-x-t-kept", vec![sym("and"), sym("x"), true], laws), xao_st_kept("unsound-or-x-nil-kept", vec![sym("or"), sym("x"), None], laws), xao_st_kept("untyped-mul-zero-kept", vec![sym("*"), sym("x"), 0], laws), xao_st_kept("untyped-sub-self-kept", vec![sym("-"), sym("x"), sym("x")], laws), xao_st_kept("untyped-add-zero-kept", vec![sym("+"), sym("x"), 0], laws), xao_st_kept("untyped-mul-one-kept", vec![sym("*"), sym("x"), 1], laws), xao_st_kept("untyped-cancel-kept", vec![sym("-"), vec![sym("+"), sym("x"), sym("y")], sym("y")], laws), xao_st_kept("partial-vec-ref-if-same", vec![sym("if"), sym("c"), vec![sym("vec-ref"), sym("v"), 0], vec![sym("vec-ref"), sym("v"), 0]], laws), xao_st_kept("shadow-op-let", vec![
-        sym("let"),
-        vec![vec![sym("fx*"), vec![sym("lambda"), vec![sym("a"), sym("b")], vec![sym("+"), sym("a"), sym("b")]]]],
-        vec![sym("fx*"), sym("x"), 8]
-    ], laws), xao_st_kept("shadow-rhs-op-let", vec![
-        sym("let"),
-        vec![vec![sym("fxshl"), vec![sym("lambda"), vec![sym("a"), sym("b")], 0]]],
-        vec![sym("fx*"), sym("x"), 8]
+    xao_all_pass(xao_st_kept_list(vec![
+        cons("unsound-not-not-kept", vec![sym("not"), vec![sym("not"), sym("x")]]),
+        cons("unsound-and-x-t-kept", vec![sym("and"), sym("x"), true]),
+        cons("unsound-or-x-nil-kept", vec![sym("or"), sym("x"), None]),
+        cons("untyped-mul-zero-kept", vec![sym("*"), sym("x"), 0]),
+        cons("untyped-sub-self-kept", vec![sym("-"), sym("x"), sym("x")]),
+        cons("untyped-add-zero-kept", vec![sym("+"), sym("x"), 0]),
+        cons("untyped-mul-one-kept", vec![sym("*"), sym("x"), 1]),
+        cons("untyped-cancel-kept", vec![sym("-"), vec![sym("+"), sym("x"), sym("y")], sym("y")]),
+        cons(
+            "partial-vec-ref-if-same",
+            vec![sym("if"), sym("c"), vec![sym("vec-ref"), sym("v"), 0], vec![sym("vec-ref"), sym("v"), 0]]
+        ),
+        cons(
+            "shadow-op-let",
+            vec![
+                sym("let"),
+                vec![vec![sym("fx*"), vec![sym("lambda"), vec![sym("a"), sym("b")], vec![sym("+"), sym("a"), sym("b")]]]],
+                vec![sym("fx*"), sym("x"), 8]
+            ]
+        ),
+        cons(
+            "shadow-rhs-op-let",
+            vec![
+                sym("let"),
+                vec![vec![sym("fxshl"), vec![sym("lambda"), vec![sym("a"), sym("b")], 0]]],
+                vec![sym("fx*"), sym("x"), 8]
+            ]
+        )
     ], laws), xao_st_check_prog("def-typed-int-laws", "(def f1 ((x i64)) -> i64 (requires (>= x 0)) (fx* x 0))\n(def- f2 ((x i64)) -> i64 (fx+ x 0))", vec![
         vec![
             sym("def"),
@@ -13700,7 +13727,16 @@ pub fn xao_st_test_soundness(laws: Val) -> Val {
     ], laws), {
         let (opt, _st, ok) = xao_optimize_expr(vec![sym("fx*"), sym("x"), 8], laws, 0, 0);
         xao_st_report("zero-cap-cutoff-safe", (if al_truthy(ok) { (opt == vec![sym("fx*"), sym("x"), 8]) } else { None }), "cutoff preserved expr")
-    }, xao_st_kept("untyped-rev-rev-kept", vec![sym("reverse"), vec![sym("reverse"), sym("x")]], laws), xao_st_kept("untyped-append-nil-r-kept", vec![sym("append"), sym("x"), None], laws), xao_st_kept("improper-list-rev-rev-kept", vec![sym("reverse"), vec![sym("reverse"), vec![sym("quote"), cons(1, 2)]]], laws), xao_st_kept("improper-list-append-nil-r-kept", vec![sym("append"), vec![sym("quote"), cons(1, 2)], None], laws), xao_st_kept("proper-list-rev-rev-keeps-copy", vec![sym("reverse"), vec![sym("reverse"), vec![sym("list"), sym("a"), sym("b")]]], laws), xao_st_kept("proper-list-append-keeps-copy", vec![sym("append"), vec![sym("cons"), sym("a"), None], None], laws), xao_st_check_prog("list-copy-identity", "(def f (a b) (let ((xs (list a b))) (list (eq xs (append xs nil)) (eq xs (reverse (reverse xs))))))", vec![
+    }, xao_st_kept_list(vec![
+        cons("untyped-rev-rev-kept", vec![sym("reverse"), vec![sym("reverse"), sym("x")]]),
+        cons("untyped-append-nil-r-kept", vec![sym("append"), sym("x"), None])
+    ], laws), xao_st_kept("improper-list-rev-rev-kept", vec![sym("reverse"), vec![sym("reverse"), vec![sym("quote"), cons(1, 2)]]], laws), xao_st_kept("improper-list-append-nil-r-kept", vec![sym("append"), vec![sym("quote"), cons(1, 2)], None], laws), xao_st_kept_list(vec![
+        cons(
+            "proper-list-rev-rev-keeps-copy",
+            vec![sym("reverse"), vec![sym("reverse"), vec![sym("list"), sym("a"), sym("b")]]]
+        ),
+        cons("proper-list-append-keeps-copy", vec![sym("append"), vec![sym("cons"), sym("a"), None], None])
+    ], laws), xao_st_check_prog("list-copy-identity", "(def f (a b) (let ((xs (list a b))) (list (eq xs (append xs nil)) (eq xs (reverse (reverse xs))))))", vec![
         vec![
             sym("def"),
             sym("f"),
@@ -13715,7 +13751,15 @@ pub fn xao_st_test_soundness(laws: Val) -> Val {
                 ]
             ]
         ]
-    ], laws), xao_st_kept("trapping-cond-if-same-kept", vec![sym("if"), vec![sym("car"), 42], 1, 1], laws), xao_st_kept("trapping-cdr-car-cons-kept", vec![sym("car"), vec![sym("cons"), 1, vec![sym("car"), 42]]], laws), xao_st_kept("trapping-car-cdr-cons-kept", vec![sym("cdr"), vec![sym("cons"), vec![sym("car"), 42], 1]], laws), xao_st_kept("impure-fxadd-assoc-kept", vec![sym("fx+"), vec![sym("fx+"), sym("a"), sym("b")], vec![sym("print"), 1]], laws), xao_st_check_prog("bignum-fxmul-zero-kept", "(def f ((x i64) (y i64)) (fx* (+ x y) 0))", vec![
+    ], laws), xao_st_kept_list(vec![
+        cons("trapping-cond-if-same-kept", vec![sym("if"), vec![sym("car"), 42], 1, 1]),
+        cons("trapping-cdr-car-cons-kept", vec![sym("car"), vec![sym("cons"), 1, vec![sym("car"), 42]]]),
+        cons("trapping-car-cdr-cons-kept", vec![sym("cdr"), vec![sym("cons"), vec![sym("car"), 42], 1]]),
+        cons(
+            "impure-fxadd-assoc-kept",
+            vec![sym("fx+"), vec![sym("fx+"), sym("a"), sym("b")], vec![sym("print"), 1]]
+        )
+    ], laws), xao_st_check_prog("bignum-fxmul-zero-kept", "(def f ((x i64) (y i64)) (fx* (+ x y) 0))", vec![
         vec![
             sym("def"),
             sym("f"),
@@ -14146,8 +14190,38 @@ fn xao_st_extraction_cost_overflow() -> bool {
     let slots: Vec<i64> = vec![-1; (4) as usize]; // !unique
     let slots_2: Vec<i64> = map_put(slots, 0, max_cost); // !unique
     let sparse: XaoUniqSparseCosts = map_put(HashMap::new(), 0, cons(max_cost, 0));
-    let d = xao_cost_relax_all(None, None, None, 1, 1, args, 10, HashMap::new(), slots_2, HashMap::new(), HashMap::new(), HashMap::new(), None, 1);
-    let s = xao_cost_relax_sparse(None, None, None, 1, 1, args, 10, HashMap::new(), sparse, HashMap::new(), HashMap::new(), HashMap::new(), None, 1);
+    let d = xao_cost_relax_all(
+        None,
+        None,
+        None,
+        1,
+        1,
+        args,
+        10,
+        HashMap::new(),
+        slots_2,
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new(),
+        None,
+        1
+    );
+    let s = xao_cost_relax_sparse(
+        None,
+        None,
+        None,
+        1,
+        1,
+        args,
+        10,
+        HashMap::new(),
+        sparse,
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new(),
+        None,
+        1
+    );
     ((xao_cost_best_nid(d, 1) == -1) && (!s.contains_key(1)))
 }
 
@@ -14255,128 +14329,54 @@ pub fn xao_st_test_emit_lean_proof(laws: Val) -> Val {
 /// Self-test covering packed typed vectors, with-arena, refinements, match :when, recv-match :after, and module/import shadows.
 // !caps: !io
 pub fn xao_st_test_sprint234(laws: Val) -> Val {
-    let vec_ops_ok = if al_truthy(xao_pure_op_p(sym("f32-vec-make"))) {
-        if al_truthy(xao_pure_op_p(sym("f32-vec-from-list"))) {
-            if al_truthy(xao_pure_op_p(sym("f32-vecp"))) {
-                if al_truthy(xao_pure_op_p(sym("f32-vec-len"))) {
-                    if al_truthy(xao_pure_op_p(sym("f32-vec-ref"))) {
-                        if al_truthy(xao_pure_op_p(sym("f32-vec-set"))) {
-                            if al_truthy(xao_pure_op_p(sym("f32-vec-dot"))) {
-                                if al_truthy(xao_pure_op_p(sym("f32-vec-add"))) {
-                                    if al_truthy(xao_pure_op_p(sym("f32-vec-scale"))) {
-                                        if al_truthy(xao_pure_op_p(sym("f32-vec-sum"))) {
-                                            if al_truthy(xao_pure_op_p(sym("i32-vec-make"))) {
-                                                if al_truthy(xao_pure_op_p(sym("i32-vec-from-list"))) {
-                                                    if al_truthy(xao_pure_op_p(sym("i32-vecp"))) {
-                                                        if al_truthy(xao_pure_op_p(sym("i32-vec-len"))) {
-                                                            if al_truthy(xao_pure_op_p(sym("i32-vec-ref"))) {
-                                                                if al_truthy(xao_pure_op_p(sym("i32-vec-set"))) {
-                                                                    if al_truthy(xao_pure_op_p(sym("i32-vec-add"))) {
-                                                                        if al_truthy(xao_pure_op_p(sym("i32-vec-dot"))) {
-                                                                            if al_truthy(xao_pure_op_p(sym("i32-vec-sum"))) {
-                                                                                if al_truthy(xao_pure_op_p(sym("u8-vec-make"))) {
-                                                                                    if al_truthy(xao_pure_op_p(sym("u8-vec-from-list"))) {
-                                                                                        if al_truthy(xao_pure_op_p(sym("u8-vecp"))) {
-                                                                                            if al_truthy(xao_pure_op_p(sym("u8-vec-len"))) {
-                                                                                                if al_truthy(xao_pure_op_p(sym("u8-vec-ref"))) {
-                                                                                                    if al_truthy(xao_pure_op_p(sym("u8-vec-set"))) {
-                                                                                                        if al_truthy(xao_pure_op_p(sym("u8-vec-find"))) {
-                                                                                                            if al_truthy(xao_pure_op_p(sym("u8-vec-sum"))) {
-                                                                                                                if al_truthy(xao_pure_expr_p(vec![sym("f32-vec-dot"), sym("a"), sym("b")])) {
-                                                                                                                    if al_truthy(xao_pure_expr_p(vec![sym("i32-vec-sum"), sym("v")])) {
-                                                                                                                        if al_truthy(xao_pure_expr_p(vec![sym("u8-vec-find"), sym("buf"), 65, 0])) {
-                                                                                                                            if al_truthy(xao_pure_expr_p(vec![sym("with-arena"), vec![sym("+"), sym("x"), 0]])) {
-                                                                                                                                if (xao_pure_expr_p(vec![sym("with-arena"), vec![sym("print"), 1]])).is_none() {
-                                                                                                                                    if (xao_pure_expr_p(vec![sym("recv-match"), vec![sym("_"), 1]])).is_none() {
-                                                                                                                                        if (xao_pure_expr_p(vec![sym("module"), sym("m")])).is_none() {
-                                                                                                                                            if (xao_pure_expr_p(vec![sym("import"), sym("m")])).is_none() {
-                                                                                                                                                if (xao_pure_expr_p(vec![sym("defvar"), sym("g"), 1])).is_none() {
-                                                                                                                                                    if (xao_pure_expr_p(vec![sym("setq"), sym("x"), 1])).is_none() {
-                                                                                                                                                        if (xao_pure_expr_p(vec![sym("while"), None, 1])).is_none() {
-                                                                                                                                                            if al_truthy(xao_valid_cap_spec_p(sym("!dyn"))) {
-                                                                                                                                                                if al_truthy(xao_valid_cap_spec_p(vec![sym("!io"), sym("!dyn")])) {
-                                                                                                                                                                    (
-                                                                                                                                                                        xao_valid_cap_spec_p(sym("!pure")).is_none() &&
-                                                                                                                                                                        (xao_valid_cap_spec_p(vec![sym("!pure"), sym("!io")])).is_none()
-                                                                                                                                                                    )
-                                                                                                                                                                } else {
-                                                                                                                                                                    None
-                                                                                                                                                                }
-                                                                                                                                                            } else {
-                                                                                                                                                                None
-                                                                                                                                                            }
-                                                                                                                                                        } else {
-                                                                                                                                                            None
-                                                                                                                                                        }
-                                                                                                                                                    } else {
-                                                                                                                                                        None
-                                                                                                                                                    }
-                                                                                                                                                } else {
-                                                                                                                                                    None
-                                                                                                                                                }
-                                                                                                                                            } else {
-                                                                                                                                                None
-                                                                                                                                            }
-                                                                                                                                        } else {
-                                                                                                                                            None
-                                                                                                                                        }
-                                                                                                                                    } else {
-                                                                                                                                        None
-                                                                                                                                    }
-                                                                                                                                } else {
-                                                                                                                                    None
-                                                                                                                                }
-                                                                                                                            } else {
-                                                                                                                                None
-                                                                                                                            }
-                                                                                                                        } else {
-                                                                                                                            None
-                                                                                                                        }
-                                                                                                                    } else {
-                                                                                                                        None
-                                                                                                                    }
-                                                                                                                } else {
-                                                                                                                    None
-                                                                                                                }
-                                                                                                            } else {
-                                                                                                                None
-                                                                                                            }
-                                                                                                        } else {
-                                                                                                            None
-                                                                                                        }
-                                                                                                    } else {
-                                                                                                        None
-                                                                                                    }
-                                                                                                } else {
-                                                                                                    None
-                                                                                                }
-                                                                                            } else {
-                                                                                                None
-                                                                                            }
-                                                                                        } else {
-                                                                                            None
-                                                                                        }
-                                                                                    } else {
-                                                                                        None
-                                                                                    }
-                                                                                } else {
-                                                                                    None
-                                                                                }
-                                                                            } else {
-                                                                                None
-                                                                            }
-                                                                        } else {
-                                                                            None
-                                                                        }
-                                                                    } else {
-                                                                        None
-                                                                    }
-                                                                } else {
-                                                                    None
-                                                                }
-                                                            } else {
-                                                                None
-                                                            }
+    let vec_ops_ok = if al_truthy(xao_proper_list_all_p(vec![
+            sym("f32-vec-make"),
+            sym("f32-vec-from-list"),
+            sym("f32-vecp"),
+            sym("f32-vec-len"),
+            sym("f32-vec-ref"),
+            sym("f32-vec-set"),
+            sym("f32-vec-dot"),
+            sym("f32-vec-add"),
+            sym("f32-vec-scale"),
+            sym("f32-vec-sum"),
+            sym("i32-vec-make"),
+            sym("i32-vec-from-list"),
+            sym("i32-vecp"),
+            sym("i32-vec-len"),
+            sym("i32-vec-ref"),
+            sym("i32-vec-set"),
+            sym("i32-vec-add"),
+            sym("i32-vec-dot"),
+            sym("i32-vec-sum"),
+            sym("u8-vec-make"),
+            sym("u8-vec-from-list"),
+            sym("u8-vecp"),
+            sym("u8-vec-len"),
+            sym("u8-vec-ref"),
+            sym("u8-vec-set"),
+            sym("u8-vec-find"),
+            sym("u8-vec-sum")
+        ], (|op| {
+            xao_pure_op_p(op)
+        }))) {
+        if al_truthy(xao_pure_expr_p(vec![sym("f32-vec-dot"), sym("a"), sym("b")])) {
+            if al_truthy(xao_pure_expr_p(vec![sym("i32-vec-sum"), sym("v")])) {
+                if al_truthy(xao_pure_expr_p(vec![sym("u8-vec-find"), sym("buf"), 65, 0])) {
+                    if al_truthy(xao_pure_expr_p(vec![sym("with-arena"), vec![sym("+"), sym("x"), 0]])) {
+                        if (xao_pure_expr_p(vec![sym("with-arena"), vec![sym("print"), 1]])).is_none() {
+                            if (xao_pure_expr_p(vec![sym("recv-match"), vec![sym("_"), 1]])).is_none() {
+                                if (xao_pure_expr_p(vec![sym("module"), sym("m")])).is_none() {
+                                    if (xao_pure_expr_p(vec![sym("import"), sym("m")])).is_none() {
+                                        if (xao_pure_expr_p(vec![sym("defvar"), sym("g"), 1])).is_none() {
+                                            if (xao_pure_expr_p(vec![sym("setq"), sym("x"), 1])).is_none() {
+                                                if (xao_pure_expr_p(vec![sym("while"), None, 1])).is_none() {
+                                                    if al_truthy(xao_valid_cap_spec_p(sym("!dyn"))) {
+                                                        if al_truthy(xao_valid_cap_spec_p(vec![sym("!io"), sym("!dyn")])) {
+                                                            (
+                                                                xao_valid_cap_spec_p(sym("!pure")).is_none() &&
+                                                                (xao_valid_cap_spec_p(vec![sym("!pure"), sym("!io")])).is_none()
+                                                            )
                                                         } else {
                                                             None
                                                         }
@@ -15642,133 +15642,140 @@ pub fn xao_st_test_w2c(laws: Val, tmp_dir: Val) -> Val {
     } else {
         None
     };
-    let helpers_sound_ok = if al_truthy(xao_st_kept("w2c-map-get-or-cond-kept", vec![sym("if"), vec![sym("map-get-or"), sym("m"), sym("k"), 0], 1, 1], laws)) {
-        if al_truthy(xao_st_kept("w2c-get-or-carcons-kept", vec![sym("car"), vec![sym("cons"), 1, vec![sym("get-or"), sym("m"), sym("k"), 0]]], laws)) {
-            if al_truthy(xao_st_kept("w2c-vec-get-or-cdrcons-kept", vec![sym("cdr"), vec![sym("cons"), vec![sym("vec-get-or"), sym("v"), 0, 0], 1]], laws)) {
-                if al_truthy(xao_st_kept("w2c-pvec-get-or-mul0-kept", vec![sym("*"), vec![sym("pvec-get-or"), sym("pv"), 0, 0], 0], laws)) {
-                    if al_truthy(xao_st_kept("w2c-list-head-or-cond-kept", vec![sym("if"), vec![sym("list-head-or"), sym("xs"), 0], 1, 1], laws)) {
-                        if al_truthy(xao_st_kept("w2c-try-parse-lisp-cond-kept", vec![sym("if"), vec![sym("try-parse-lisp"), sym("s")], 1, 1], laws)) {
-                            if al_truthy(xao_st_kept("w2c-try-parse-lisp-carcons-kept", vec![sym("car"), vec![sym("cons"), 1, vec![sym("try-parse-lisp"), sym("s")]]], laws)) {
-                                if al_truthy(xao_st_check_opt("w2c-map-get-or-ifsame", vec![
-                                        sym("let"),
-                                        vec![vec![sym("c"), 1]],
-                                        vec![
-                                            sym("if"),
-                                            sym("c"),
-                                            vec![sym("map-get-or"), sym("m"), sym("k"), 0],
-                                            vec![sym("map-get-or"), sym("m"), sym("k"), 0]
-                                        ]
-                                    ], vec![sym("let"), vec![vec![sym("c"), 1]], vec![sym("map-get-or"), sym("m"), sym("k"), 0]], laws)) {
-                                    if al_truthy(xao_st_check_opt("w2c-get-or-ifsame", vec![
-                                            sym("let"),
-                                            vec![vec![sym("c"), 1]],
-                                            vec![
-                                                sym("if"),
-                                                sym("c"),
-                                                vec![sym("get-or"), sym("m"), sym("k"), 0],
-                                                vec![sym("get-or"), sym("m"), sym("k"), 0]
-                                            ]
-                                        ], vec![sym("let"), vec![vec![sym("c"), 1]], vec![sym("get-or"), sym("m"), sym("k"), 0]], laws)) {
-                                        if al_truthy(xao_st_check_opt("w2c-vec-get-or-ifsame", vec![
-                                                sym("let"),
-                                                vec![vec![sym("c"), 1]],
-                                                vec![
-                                                    sym("if"),
-                                                    sym("c"),
-                                                    vec![sym("vec-get-or"), sym("v"), sym("i"), 0],
-                                                    vec![sym("vec-get-or"), sym("v"), sym("i"), 0]
-                                                ]
-                                            ], vec![sym("let"), vec![vec![sym("c"), 1]], vec![sym("vec-get-or"), sym("v"), sym("i"), 0]], laws)) {
-                                            if al_truthy(xao_st_check_opt("w2c-pvec-get-or-ifsame", vec![
-                                                    sym("let"),
-                                                    vec![vec![sym("c"), 1]],
-                                                    vec![
-                                                        sym("if"),
-                                                        sym("c"),
-                                                        vec![sym("pvec-get-or"), sym("pv"), sym("i"), 0],
-                                                        vec![sym("pvec-get-or"), sym("pv"), sym("i"), 0]
-                                                    ]
-                                                ], vec![sym("let"), vec![vec![sym("c"), 1]], vec![sym("pvec-get-or"), sym("pv"), sym("i"), 0]], laws)) {
-                                                if al_truthy(xao_st_check_opt("w2c-list-head-or-ifsame", vec![
-                                                        sym("let"),
-                                                        vec![vec![sym("c"), 1]],
-                                                        vec![
-                                                            sym("if"),
-                                                            sym("c"),
-                                                            vec![sym("list-head-or"), sym("xs"), 0],
-                                                            vec![sym("list-head-or"), sym("xs"), 0]
-                                                        ]
-                                                    ], vec![sym("let"), vec![vec![sym("c"), 1]], vec![sym("list-head-or"), sym("xs"), 0]], laws)) {
-                                                    if al_truthy(xao_st_check_opt("w2c-try-parse-lisp-ifsame", vec![
-                                                            sym("let"),
-                                                            vec![vec![sym("c"), 1]],
-                                                            vec![
-                                                                sym("if"),
-                                                                sym("c"),
-                                                                vec![sym("try-parse-lisp"), sym("s")],
-                                                                vec![sym("try-parse-lisp"), sym("s")]
-                                                            ]
-                                                        ], vec![sym("let"), vec![vec![sym("c"), 1]], vec![sym("try-parse-lisp"), sym("s")]], laws)) {
-                                                        if al_truthy(xao_st_kept("w2c-map-get-or-impure-arg", vec![
-                                                                sym("if"),
-                                                                sym("c"),
-                                                                vec![sym("map-get-or"), vec![sym("print"), 1], sym("k"), 0],
-                                                                vec![sym("map-get-or"), vec![sym("print"), 1], sym("k"), 0]
-                                                            ], laws)) {
-                                                            xao_st_check_prog("w2c-shadow-map-get-or", "(def map-get-or (m k d) !io (print k) d)\n(def f (c m k) (if c (map-get-or m k 0) (map-get-or m k 0)))", vec![
-                                                                vec![
-                                                                    sym("def"),
-                                                                    sym("map-get-or"),
-                                                                    vec![sym("m"), sym("k"), sym("d")],
-                                                                    sym("!io"),
-                                                                    vec![sym("print"), sym("k")],
-                                                                    sym("d")
-                                                                ],
-                                                                vec![
-                                                                    sym("def"),
-                                                                    sym("f"),
-                                                                    vec![sym("c"), sym("m"), sym("k")],
-                                                                    vec![
-                                                                        sym("if"),
-                                                                        sym("c"),
-                                                                        vec![sym("map-get-or"), sym("m"), sym("k"), 0],
-                                                                        vec![sym("map-get-or"), sym("m"), sym("k"), 0]
-                                                                    ]
-                                                                ]
-                                                            ], laws)
-                                                        } else {
-                                                            None
-                                                        }
-                                                    } else {
-                                                        None
-                                                    }
-                                                } else {
-                                                    None
-                                                }
-                                            } else {
-                                                None
-                                            }
-                                        } else {
-                                            None
-                                        }
-                                    } else {
-                                        None
-                                    }
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
+    let helpers_sound_ok = if al_truthy(xao_st_kept_list(vec![
+            cons(
+                "w2c-map-get-or-cond-kept",
+                vec![sym("if"), vec![sym("map-get-or"), sym("m"), sym("k"), 0], 1, 1]
+            ),
+            cons(
+                "w2c-get-or-carcons-kept",
+                vec![sym("car"), vec![sym("cons"), 1, vec![sym("get-or"), sym("m"), sym("k"), 0]]]
+            ),
+            cons(
+                "w2c-vec-get-or-cdrcons-kept",
+                vec![sym("cdr"), vec![sym("cons"), vec![sym("vec-get-or"), sym("v"), 0, 0], 1]]
+            ),
+            cons("w2c-pvec-get-or-mul0-kept", vec![sym("*"), vec![sym("pvec-get-or"), sym("pv"), 0, 0], 0]),
+            cons("w2c-list-head-or-cond-kept", vec![sym("if"), vec![sym("list-head-or"), sym("xs"), 0], 1, 1]),
+            cons("w2c-try-parse-lisp-cond-kept", vec![sym("if"), vec![sym("try-parse-lisp"), sym("s")], 1, 1]),
+            cons(
+                "w2c-try-parse-lisp-carcons-kept",
+                vec![sym("car"), vec![sym("cons"), 1, vec![sym("try-parse-lisp"), sym("s")]]]
+            )
+        ], laws)) {
+        if al_truthy(xao_st_opt_list(vec![
+                vec![
+                    "w2c-map-get-or-ifsame",
+                    vec![
+                        sym("let"),
+                        vec![vec![sym("c"), 1]],
+                        vec![
+                            sym("if"),
+                            sym("c"),
+                            vec![sym("map-get-or"), sym("m"), sym("k"), 0],
+                            vec![sym("map-get-or"), sym("m"), sym("k"), 0]
+                        ]
+                    ],
+                    vec![sym("let"), vec![vec![sym("c"), 1]], vec![sym("map-get-or"), sym("m"), sym("k"), 0]]
+                ],
+                vec![
+                    "w2c-get-or-ifsame",
+                    vec![
+                        sym("let"),
+                        vec![vec![sym("c"), 1]],
+                        vec![
+                            sym("if"),
+                            sym("c"),
+                            vec![sym("get-or"), sym("m"), sym("k"), 0],
+                            vec![sym("get-or"), sym("m"), sym("k"), 0]
+                        ]
+                    ],
+                    vec![sym("let"), vec![vec![sym("c"), 1]], vec![sym("get-or"), sym("m"), sym("k"), 0]]
+                ],
+                vec![
+                    "w2c-vec-get-or-ifsame",
+                    vec![
+                        sym("let"),
+                        vec![vec![sym("c"), 1]],
+                        vec![
+                            sym("if"),
+                            sym("c"),
+                            vec![sym("vec-get-or"), sym("v"), sym("i"), 0],
+                            vec![sym("vec-get-or"), sym("v"), sym("i"), 0]
+                        ]
+                    ],
+                    vec![sym("let"), vec![vec![sym("c"), 1]], vec![sym("vec-get-or"), sym("v"), sym("i"), 0]]
+                ],
+                vec![
+                    "w2c-pvec-get-or-ifsame",
+                    vec![
+                        sym("let"),
+                        vec![vec![sym("c"), 1]],
+                        vec![
+                            sym("if"),
+                            sym("c"),
+                            vec![sym("pvec-get-or"), sym("pv"), sym("i"), 0],
+                            vec![sym("pvec-get-or"), sym("pv"), sym("i"), 0]
+                        ]
+                    ],
+                    vec![sym("let"), vec![vec![sym("c"), 1]], vec![sym("pvec-get-or"), sym("pv"), sym("i"), 0]]
+                ],
+                vec![
+                    "w2c-list-head-or-ifsame",
+                    vec![
+                        sym("let"),
+                        vec![vec![sym("c"), 1]],
+                        vec![
+                            sym("if"),
+                            sym("c"),
+                            vec![sym("list-head-or"), sym("xs"), 0],
+                            vec![sym("list-head-or"), sym("xs"), 0]
+                        ]
+                    ],
+                    vec![sym("let"), vec![vec![sym("c"), 1]], vec![sym("list-head-or"), sym("xs"), 0]]
+                ],
+                vec![
+                    "w2c-try-parse-lisp-ifsame",
+                    vec![
+                        sym("let"),
+                        vec![vec![sym("c"), 1]],
+                        vec![
+                            sym("if"),
+                            sym("c"),
+                            vec![sym("try-parse-lisp"), sym("s")],
+                            vec![sym("try-parse-lisp"), sym("s")]
+                        ]
+                    ],
+                    vec![sym("let"), vec![vec![sym("c"), 1]], vec![sym("try-parse-lisp"), sym("s")]]
+                ]
+            ], laws)) {
+            if al_truthy(xao_st_kept("w2c-map-get-or-impure-arg", vec![
+                    sym("if"),
+                    sym("c"),
+                    vec![sym("map-get-or"), vec![sym("print"), 1], sym("k"), 0],
+                    vec![sym("map-get-or"), vec![sym("print"), 1], sym("k"), 0]
+                ], laws)) {
+                xao_st_check_prog("w2c-shadow-map-get-or", "(def map-get-or (m k d) !io (print k) d)\n(def f (c m k) (if c (map-get-or m k 0) (map-get-or m k 0)))", vec![
+                    vec![
+                        sym("def"),
+                        sym("map-get-or"),
+                        vec![sym("m"), sym("k"), sym("d")],
+                        sym("!io"),
+                        vec![sym("print"), sym("k")],
+                        sym("d")
+                    ],
+                    vec![
+                        sym("def"),
+                        sym("f"),
+                        vec![sym("c"), sym("m"), sym("k")],
+                        vec![
+                            sym("if"),
+                            sym("c"),
+                            vec![sym("map-get-or"), sym("m"), sym("k"), 0],
+                            vec![sym("map-get-or"), sym("m"), sym("k"), 0]
+                        ]
+                    ]
+                ], laws)
             } else {
                 None
             }
@@ -17383,14 +17390,53 @@ pub fn xao_st_kept_guarded(name: Val, src: Val, dir: Val, laws: Val) -> Val {
 /// def header slot, guardless match/recv-match :when slot, cond catch-all test), while legal rewrites still happen.
 // !caps: (!io !fs-ro !try)
 pub fn xao_st_test_syntax_slots(laws: Val, tmp_dir: Val) -> Val {
-    xao_all_pass(xao_st_kept_guarded("opt1-dyn-head-and", "(def f (and) ((if t and and) 10 20))", tmp_dir, laws), xao_st_kept_guarded("opt1-dyn-head-if", "(def f (if) ((if t if if) 10 20))", tmp_dir, laws), xao_st_kept_guarded("opt1-dyn-head-if-carcons", "(def f (if) ((car (cons if 0)) 10 20))", tmp_dir, laws), xao_st_kept_guarded("opt1-dyn-head-progn", "(def f (progn) ((if t progn progn) 10 20))", tmp_dir, laws), xao_st_kept_guarded("opt1-dyn-head-or", "(def f (or) ((if t or or) 10 20))", tmp_dir, laws), xao_st_kept_guarded("opt1-dyn-head-values", "(def f (values) ((if t values values) 10 20))", tmp_dir, laws), xao_st_kept_guarded("opt1-dyn-head-let", "(def f (let) ((if t let let) 10 20))", tmp_dir, laws), xao_st_kept_guarded("opt1-dyn-head-arrow-kw", "(def f (-> :when) (list ((if t -> ->) 1) ((if t :when :when) 2)))", tmp_dir, laws), xao_st_kept_guarded("opt1-dyn-head-plain-sym", "(def f (g) ((car (cons g 0)) 1 2))", tmp_dir, laws), xao_st_kept_guarded("opt1-dyn-head-literals", "(def f (c) (list ((if t 5 5) 1) ((if t 1.5 1.5) 1) ((if c \"s\" \"s\") 1)))", tmp_dir, laws), xao_st_kept_guarded("opt1-dyn-head-new-lambda", "(def f (c) (if c ((if t (lambda (x) x) 0) 1 2) 7))", tmp_dir, laws), xao_st_kept_guarded("opt1-dyn-head-carcons-lambda", "(def f (c) (if c ((car (cons (lambda (x) x) 0)) 1 2) 7))", tmp_dir, laws), xao_st_kept_guarded("opt1-dyn-head-verbatim", "(def f (c (x i64) h) ((if c (fx+ x 0) h) 10 20)) (def g (c (x i64) h) ((if t (fx+ x 1) h) 1))", tmp_dir, laws), xao_st_kept_guarded("opt1-dyn-head-lambda-body-kept", "(def f ((y i64)) ((lambda (x) (fx+ y 0)) 1))", tmp_dir, laws), xao_st_check_guarded("opt1-dyn-head-args-opt", "(def f (and (y i64)) ((if t and and) (fx+ y 0) 20))", vec![
+    xao_all_pass(xao_st_kept_guarded_list(vec![
+        cons("opt1-dyn-head-and", "(def f (and) ((if t and and) 10 20))"),
+        cons("opt1-dyn-head-if", "(def f (if) ((if t if if) 10 20))"),
+        cons("opt1-dyn-head-if-carcons", "(def f (if) ((car (cons if 0)) 10 20))"),
+        cons("opt1-dyn-head-progn", "(def f (progn) ((if t progn progn) 10 20))"),
+        cons("opt1-dyn-head-or", "(def f (or) ((if t or or) 10 20))"),
+        cons("opt1-dyn-head-values", "(def f (values) ((if t values values) 10 20))"),
+        cons("opt1-dyn-head-let", "(def f (let) ((if t let let) 10 20))"),
+        cons("opt1-dyn-head-arrow-kw", "(def f (-> :when) (list ((if t -> ->) 1) ((if t :when :when) 2)))"),
+        cons("opt1-dyn-head-plain-sym", "(def f (g) ((car (cons g 0)) 1 2))"),
+        cons(
+            "opt1-dyn-head-literals",
+            "(def f (c) (list ((if t 5 5) 1) ((if t 1.5 1.5) 1) ((if c \"s\" \"s\") 1)))"
+        ),
+        cons("opt1-dyn-head-new-lambda", "(def f (c) (if c ((if t (lambda (x) x) 0) 1 2) 7))"),
+        cons("opt1-dyn-head-carcons-lambda", "(def f (c) (if c ((car (cons (lambda (x) x) 0)) 1 2) 7))"),
+        cons(
+            "opt1-dyn-head-verbatim",
+            "(def f (c (x i64) h) ((if c (fx+ x 0) h) 10 20)) (def g (c (x i64) h) ((if t (fx+ x 1) h) 1))"
+        ),
+        cons("opt1-dyn-head-lambda-body-kept", "(def f ((y i64)) ((lambda (x) (fx+ y 0)) 1))")
+    ], tmp_dir, laws), xao_st_check_guarded("opt1-dyn-head-args-opt", "(def f (and (y i64)) ((if t and and) (fx+ y 0) 20))", vec![
         vec![
             sym("def"),
             sym("f"),
             vec![sym("and"), vec![sym("y"), sym("i64")]],
             vec![vec![sym("if"), true, sym("and"), sym("and")], sym("y"), 20]
         ]
-    ], 1, tmp_dir, laws), xao_st_kept_guarded("opt2-hdr-requires", "(def requires (s) !io (print s) nil) (def f () !io (if t (requires \"SIDE_EFFECT_RAN\") (requires \"SIDE_EFFECT_RAN\")) 42)", tmp_dir, laws), xao_st_kept_guarded("opt2-hdr-cap-call", "(def !io () (/ 1 0)) (def f () (if t (!io) (!io)) 42)", tmp_dir, laws), xao_st_kept_guarded("opt2-hdr-arrow-trap", "(def f (-> i64) (if t -> ->) (i64 (/ 1 0)) 42)", tmp_dir, laws), xao_st_kept_guarded("opt2-hdr-arrow-type", "(def f (-> i64 x) (if t -> ->) i64 x)", tmp_dir, laws), xao_st_kept_guarded("opt2-hdr-bang-sym", "(def f (!x) (if t !x !x) 42)", tmp_dir, laws), xao_st_kept_guarded("opt2-hdr-unknown-cap-list", "(def !foo (a) a) (def f () (if t (!foo 1) (!foo 1)) 42)", tmp_dir, laws), xao_st_kept_guarded("opt2-hdr-after-ret-and-cap", "(def ensures (x) !io (print x) t) (def f () -> i64 !io (if t (ensures 1) (ensures 1)) 42)", tmp_dir, laws), xao_st_kept_guarded("opt2-hdr-after-contract", "(def decreases (x) x) (def f ((n i64)) (requires (> n 0)) (if t (decreases n) (decreases n)) n)", tmp_dir, laws), xao_st_check_guarded("opt2-hdr-rest-still-opt", "(def requires (s) !io (print s) nil) (def f ((x i64)) !io (if t (requires \"S\") (requires \"S\")) (fx+ x 0))", vec![
+    ], 1, tmp_dir, laws), xao_st_kept_guarded_list(vec![
+        cons(
+            "opt2-hdr-requires",
+            "(def requires (s) !io (print s) nil) (def f () !io (if t (requires \"SIDE_EFFECT_RAN\") (requires \"SIDE_EFFECT_RAN\")) 42)"
+        ),
+        cons("opt2-hdr-cap-call", "(def !io () (/ 1 0)) (def f () (if t (!io) (!io)) 42)"),
+        cons("opt2-hdr-arrow-trap", "(def f (-> i64) (if t -> ->) (i64 (/ 1 0)) 42)"),
+        cons("opt2-hdr-arrow-type", "(def f (-> i64 x) (if t -> ->) i64 x)"),
+        cons("opt2-hdr-bang-sym", "(def f (!x) (if t !x !x) 42)"),
+        cons("opt2-hdr-unknown-cap-list", "(def !foo (a) a) (def f () (if t (!foo 1) (!foo 1)) 42)"),
+        cons(
+            "opt2-hdr-after-ret-and-cap",
+            "(def ensures (x) !io (print x) t) (def f () -> i64 !io (if t (ensures 1) (ensures 1)) 42)"
+        ),
+        cons(
+            "opt2-hdr-after-contract",
+            "(def decreases (x) x) (def f ((n i64)) (requires (> n 0)) (if t (decreases n) (decreases n)) n)"
+        )
+    ], tmp_dir, laws), xao_st_check_guarded("opt2-hdr-rest-still-opt", "(def requires (s) !io (print s) nil) (def f ((x i64)) !io (if t (requires \"S\") (requires \"S\")) (fx+ x 0))", vec![
         vec![sym("def"), sym("requires"), vec![sym("s")], sym("!io"), vec![sym("print"), sym("s")], None],
         vec![
             sym("def"),
@@ -17400,7 +17446,15 @@ pub fn xao_st_test_syntax_slots(laws: Val, tmp_dir: Val) -> Val {
             vec![sym("if"), true, vec![sym("requires"), "S"], vec![sym("requires"), "S"]],
             sym("x")
         ]
-    ], 1, tmp_dir, laws), xao_st_kept_guarded("opt2-hdr-single-form-kept", "(def f (->) (if t -> ->)) (def g (!x) (if t !x !x))", tmp_dir, laws), xao_st_kept_guarded("opt3-match-when", "(def f (:when) (match 1 (_ (if t :when :when) nil 42) (_ 99)))", tmp_dir, laws), xao_st_kept_guarded("opt3-match-when-2-forms", "(def f (:when) (match 1 (_ (if t :when :when) 42) (_ 99)))", tmp_dir, laws), xao_st_kept_guarded("opt3-recv-match-when", "(def f (:when) !actors (recv-match (_ (if t :when :when) nil 42) (_ 99)))", tmp_dir, laws), xao_st_check_guarded("opt3-match-rest-still-opt", "(def f (:when (x i64)) (match 1 (_ (if t :when :when) (fx+ x 0) 42)))", vec![
+    ], 1, tmp_dir, laws), xao_st_kept_guarded_list(vec![
+        cons("opt2-hdr-single-form-kept", "(def f (->) (if t -> ->)) (def g (!x) (if t !x !x))"),
+        cons("opt3-match-when", "(def f (:when) (match 1 (_ (if t :when :when) nil 42) (_ 99)))"),
+        cons("opt3-match-when-2-forms", "(def f (:when) (match 1 (_ (if t :when :when) 42) (_ 99)))"),
+        cons(
+            "opt3-recv-match-when",
+            "(def f (:when) !actors (recv-match (_ (if t :when :when) nil 42) (_ 99)))"
+        )
+    ], tmp_dir, laws), xao_st_check_guarded("opt3-match-rest-still-opt", "(def f (:when (x i64)) (match 1 (_ (if t :when :when) (fx+ x 0) 42)))", vec![
         vec![
             sym("def"),
             sym("f"),
@@ -17418,7 +17472,10 @@ pub fn xao_st_test_syntax_slots(laws: Val, tmp_dir: Val) -> Val {
             vec![sym(":when"), vec![sym("x"), sym("i64")]],
             vec![sym("match"), 1, vec![sym("_"), sym(":when"), true, sym(":when"), sym("x")]]
         ]
-    ], 1, tmp_dir, laws), xao_st_kept_guarded("opt3-cond-else-test", "(def f (c) (cond ((if c else else) 1) (t 2)))", tmp_dir, laws), xao_st_kept_guarded("opt3-cond-otherwise-test", "(def f (c) (cond ((if c otherwise otherwise) 1) (t 2)))", tmp_dir, laws), xao_st_check_guarded("opt3-cond-test-still-opt", "(def f ((x i64)) (cond ((> (fx+ x 0) 0) 1) (t 2)))", vec![
+    ], 1, tmp_dir, laws), xao_st_kept_guarded_list(vec![
+        cons("opt3-cond-else-test", "(def f (c) (cond ((if c else else) 1) (t 2)))"),
+        cons("opt3-cond-otherwise-test", "(def f (c) (cond ((if c otherwise otherwise) 1) (t 2)))")
+    ], tmp_dir, laws), xao_st_check_guarded("opt3-cond-test-still-opt", "(def f ((x i64)) (cond ((> (fx+ x 0) 0) 1) (t 2)))", vec![
         vec![
             sym("def"),
             sym("f"),
@@ -17502,7 +17559,44 @@ pub fn xao_st_test_macro_guard_2(laws: Val, tmp_dir: Val) -> Val {
     let o9_file = xao_parse_program_file(o9_path, None);
     let o9_miss = xao_parse_program_file(o9b_path, None);
     let big_src = concat("(defmacro idm (x) x) (def __xao-kept (n) n) (def a (x) (idm x)) (def b1 (x) (__xao-kept 1000000000000000000000))", " (def b2 (x) (__xao-kept -1)) (def b3 (x) (__xao-kept 99)) (def b4 (x) (__xao-kept 0))");
-    xao_all_pass(xao_st_report("opt4-strict-lean-honest", o4_lean_ok, "top-level macro call: rewritten=0 verified=0, no opt_f_sound theorem"), xao_st_kept_guarded("opt4-strict-car", o4_src, tmp_dir, laws), xao_st_kept_guarded("opt4-strict-plus", "(defmacro gen-plus () (quote (def fx+ (a b) 999))) (gen-plus) (def f ((x i64)) -> i64 (fx+ x 0))", tmp_dir, laws), xao_st_kept_guarded("opt4-strict-fxmul", "(defmacro gen-fxmul () (quote (def fx* (a b) 999))) (gen-fxmul) (def f ((x i64)) -> i64 (fx* x 8))", tmp_dir, laws), xao_st_kept_guarded("opt4-strict-in-module", "(defmacro gen-fx () (quote (def fx* (a b) 999))) (module M (gen-fx)) (def f ((x i64)) -> i64 (fx* x 8))", tmp_dir, laws), xao_st_kept_guarded("opt4-strict-toplevel-expr", "(print 1) (def f ((x i64)) -> i64 (fx+ x 0))", tmp_dir, laws), xao_st_kept_guarded("opt4-unresolved-import", "(import o4nosuch) (def f ((x i64)) -> i64 (fx* x 8)) (def g ((y i64)) -> i64 (fx+ y 0))", tmp_dir, laws), xao_st_report("opt4-lib-dir-import-shadows", o4_lib_ok, "--lib-dir module exporting fx* keeps (fx* x 8), still rewrites (fx+ y 0)"), xao_st_kept_guarded("opt5-ext-module-macro-call", "(import genmod) (def f ((x i64)) -> i64 (fx* x 8)) (def main () (f 42))", tmp_dir, laws), xao_st_kept_guarded("opt5-transitive-ext-macro-call", "(import o5mid) (def f ((x i64)) -> i64 (fx* x 8))", tmp_dir, laws), xao_st_kept_guarded("opt5-ext-macro-generating-macro", "(import o5mm) (def f ((x i64)) -> i64 (fx* x 8))", tmp_dir, laws), xao_st_kept_guarded("opt6-case-quote-clause", "(defmacro mym (x) (list (quote quote) x)) (def f (k) (case k (quote (mym (fx+ 1 2))) (else 0)))", tmp_dir, laws), xao_st_kept_guarded("opt6-cond-quote-clause", "(defmacro mym (x) (list (quote quote) x)) (def f (quote) (cond (quote (mym (fx+ 1 2))) (t 0)))", tmp_dir, laws), xao_st_kept_guarded("opt6-let-quote-binding", "(defmacro mym (x) (list (quote quote) x)) (def f () (let ((quote (mym (fx+ 1 2)))) quote))", tmp_dir, laws), xao_st_check_guarded("opt6-other-defs-still-opt", "(defmacro mym (x) (list (quote quote) x)) (def f (k) (case k (quote (mym (fx+ 1 2))) (else 0))) (def g ((y i64)) -> i64 (fx+ y 0))", vec![
+    xao_all_pass(xao_st_report("opt4-strict-lean-honest", o4_lean_ok, "top-level macro call: rewritten=0 verified=0, no opt_f_sound theorem"), xao_st_kept_guarded("opt4-strict-car", o4_src, tmp_dir, laws), xao_st_kept_guarded_list(vec![
+        cons(
+            "opt4-strict-plus",
+            "(defmacro gen-plus () (quote (def fx+ (a b) 999))) (gen-plus) (def f ((x i64)) -> i64 (fx+ x 0))"
+        ),
+        cons(
+            "opt4-strict-fxmul",
+            "(defmacro gen-fxmul () (quote (def fx* (a b) 999))) (gen-fxmul) (def f ((x i64)) -> i64 (fx* x 8))"
+        ),
+        cons(
+            "opt4-strict-in-module",
+            "(defmacro gen-fx () (quote (def fx* (a b) 999))) (module M (gen-fx)) (def f ((x i64)) -> i64 (fx* x 8))"
+        ),
+        cons("opt4-strict-toplevel-expr", "(print 1) (def f ((x i64)) -> i64 (fx+ x 0))"),
+        cons(
+            "opt4-unresolved-import",
+            "(import o4nosuch) (def f ((x i64)) -> i64 (fx* x 8)) (def g ((y i64)) -> i64 (fx+ y 0))"
+        )
+    ], tmp_dir, laws), xao_st_report("opt4-lib-dir-import-shadows", o4_lib_ok, "--lib-dir module exporting fx* keeps (fx* x 8), still rewrites (fx+ y 0)"), xao_st_kept_guarded_list(vec![
+        cons(
+            "opt5-ext-module-macro-call",
+            "(import genmod) (def f ((x i64)) -> i64 (fx* x 8)) (def main () (f 42))"
+        ),
+        cons("opt5-transitive-ext-macro-call", "(import o5mid) (def f ((x i64)) -> i64 (fx* x 8))"),
+        cons("opt5-ext-macro-generating-macro", "(import o5mm) (def f ((x i64)) -> i64 (fx* x 8))"),
+        cons(
+            "opt6-case-quote-clause",
+            "(defmacro mym (x) (list (quote quote) x)) (def f (k) (case k (quote (mym (fx+ 1 2))) (else 0)))"
+        ),
+        cons(
+            "opt6-cond-quote-clause",
+            "(defmacro mym (x) (list (quote quote) x)) (def f (quote) (cond (quote (mym (fx+ 1 2))) (t 0)))"
+        ),
+        cons(
+            "opt6-let-quote-binding",
+            "(defmacro mym (x) (list (quote quote) x)) (def f () (let ((quote (mym (fx+ 1 2)))) quote))"
+        )
+    ], tmp_dir, laws), xao_st_check_guarded("opt6-other-defs-still-opt", "(defmacro mym (x) (list (quote quote) x)) (def f (k) (case k (quote (mym (fx+ 1 2))) (else 0))) (def g ((y i64)) -> i64 (fx+ y 0))", vec![
         vec![
             sym("defmacro"),
             sym("mym"),
@@ -17537,7 +17631,20 @@ pub fn xao_st_test_macro_guard_2(laws: Val, tmp_dir: Val) -> Val {
             vec![sym("def"), sym("f"), vec![sym("x")], vec![sym("idm"), sym("x")]],
             vec![sym("def"), sym("h"), vec![vec![sym("z"), sym("i64")]], sym("->"), sym("i64"), sym("z")]
         ]
-    ], 2, tmp_dir, laws), xao_st_kept_guarded("opt8-dotted-qq", "(def f (x) `(,x . 1)) (def g (x) `((,x . 1) (2 . ,x) . 3)) (def h (x) `(a ,@x . 3))", tmp_dir, laws), xao_st_kept_guarded("opt8-nested-dotted-qq", "(def f (x) `(a (quasiquote (b . (unquote (c . d)))))) (def g (x) `(1 . #(2 ,x)))", tmp_dir, laws), xao_st_kept_guarded("opt8-defmacro-dotted-rest", "(defmacro mylist (a . rest) `(list ,a ,@rest)) (def main () (mylist 1 2 3))", tmp_dir, laws), xao_st_report("opt8-improper-still-rejected", (
+    ], 2, tmp_dir, laws), xao_st_kept_guarded_list(vec![
+        cons(
+            "opt8-dotted-qq",
+            "(def f (x) `(,x . 1)) (def g (x) `((,x . 1) (2 . ,x) . 3)) (def h (x) `(a ,@x . 3))"
+        ),
+        cons(
+            "opt8-nested-dotted-qq",
+            "(def f (x) `(a (quasiquote (b . (unquote (c . d)))))) (def g (x) `(1 . #(2 ,x)))"
+        ),
+        cons(
+            "opt8-defmacro-dotted-rest",
+            "(defmacro mylist (a . rest) `(list ,a ,@rest)) (def main () (mylist 1 2 3))"
+        )
+    ], tmp_dir, laws), xao_st_report("opt8-improper-still-rejected", (
         (head(xao_parse_program("(def f (x) `(a ,(b . c)))"))).is_none() &&
         (
             (head(xao_parse_program("(def f () (quote a . 1.5))"))).is_none() &&
@@ -17649,14 +17756,41 @@ pub fn xao_st_test_redteam_fixes(laws: Val, tmp_dir: Val) -> Val {
     } else {
         None
     };
-    xao_all_pass(xao_st_kept_guarded("rev1-type-macro-local", "(defmacro type (x) (quote (def fx* (a b) 999))) (type foo) (def f ((x i64)) -> i64 (fx* x 8)) (def main () (f 42))", tmp_dir, laws), xao_st_kept_guarded("rev1-type-macro-imported", "(import o10typ) (def f ((x i64)) -> i64 (fx* x 8)) (def main () (f 42))", tmp_dir, laws), xao_st_kept_guarded("rev1-type-macro-generates-macro", "(defmacro type (a b) (list (sym (cat \"def\" \"macro\")) (quote mym) (quote (x)) (quote (list (quote quote) x)))) (type foo bar) (def f () (mym (fx+ 1 2))) (def g () (mym (->>)))", tmp_dir, laws), xao_st_kept_guarded("rev2-single-form-contract-in-module", "(def ensures (x) (+ x 1000)) (module M (export f) (def ensures (x) (+ x 1)) (def f (x) (if t (ensures x) (ensures x)))) (import M :as m) (def main () (m/f 5))", tmp_dir, laws), xao_st_kept_guarded("rev2-single-form-requires-decreases", "(def requires (x) x) (def decreases (x) x) (def f ((x i64)) (if t (requires x) (requires x))) (def g ((x i64)) (requires (> x 0)) (if t (decreases x) (decreases x)))", tmp_dir, laws), xao_st_kept_guarded("rev3-lambda-typed-let", "(def f (c) (if c (let (((g (fn (i64) i64)) (if t (lambda (x y) x) (lambda (x y) x)))) (g 1)) 7))", tmp_dir, laws), xao_st_kept_guarded("rev3-lambda-ho-arg", "(def apply1 ((g (fn (i64) i64))) -> i64 (g 1)) (def f (c) (if c (apply1 (if t (lambda (x y) x) (lambda (x y) x))) 7))", tmp_dir, laws), xao_st_kept_guarded("rev3-lambda-pmap-xa-try", "(def f (c) (if c (pmap (if t (lambda (x y) x) (lambda (x y) x)) (list 1 2)) 7)) (def g () !try (xa-try (if t (lambda () 1) (lambda () 1))))", tmp_dir, laws), xao_st_check_guarded("rev3-lambda-unmoved-still-opt", "(def f ((y i64)) (list (lambda (x) x) (fx+ y 0)))", vec![
+    xao_all_pass(xao_st_kept_guarded_list(vec![
+        cons(
+            "rev1-type-macro-local",
+            "(defmacro type (x) (quote (def fx* (a b) 999))) (type foo) (def f ((x i64)) -> i64 (fx* x 8)) (def main () (f 42))"
+        ),
+        cons(
+            "rev1-type-macro-imported",
+            "(import o10typ) (def f ((x i64)) -> i64 (fx* x 8)) (def main () (f 42))"
+        )
+    ], tmp_dir, laws), xao_st_kept_guarded("rev1-type-macro-generates-macro", "(defmacro type (a b) (list (sym (cat \"def\" \"macro\")) (quote mym) (quote (x)) (quote (list (quote quote) x)))) (type foo bar) (def f () (mym (fx+ 1 2))) (def g () (mym (->>)))", tmp_dir, laws), xao_st_kept_guarded("rev2-single-form-contract-in-module", "(def ensures (x) (+ x 1000)) (module M (export f) (def ensures (x) (+ x 1)) (def f (x) (if t (ensures x) (ensures x)))) (import M :as m) (def main () (m/f 5))", tmp_dir, laws), xao_st_kept_guarded("rev2-single-form-requires-decreases", "(def requires (x) x) (def decreases (x) x) (def f ((x i64)) (if t (requires x) (requires x))) (def g ((x i64)) (requires (> x 0)) (if t (decreases x) (decreases x)))", tmp_dir, laws), xao_st_kept_guarded_list(vec![
+        cons(
+            "rev3-lambda-typed-let",
+            "(def f (c) (if c (let (((g (fn (i64) i64)) (if t (lambda (x y) x) (lambda (x y) x)))) (g 1)) 7))"
+        ),
+        cons(
+            "rev3-lambda-ho-arg",
+            "(def apply1 ((g (fn (i64) i64))) -> i64 (g 1)) (def f (c) (if c (apply1 (if t (lambda (x y) x) (lambda (x y) x))) 7))"
+        )
+    ], tmp_dir, laws), xao_st_kept_guarded("rev3-lambda-pmap-xa-try", "(def f (c) (if c (pmap (if t (lambda (x y) x) (lambda (x y) x)) (list 1 2)) 7)) (def g () !try (xa-try (if t (lambda () 1) (lambda () 1))))", tmp_dir, laws), xao_st_check_guarded("rev3-lambda-unmoved-still-opt", "(def f ((y i64)) (list (lambda (x) x) (fx+ y 0)))", vec![
         vec![
             sym("def"),
             sym("f"),
             vec![vec![sym("y"), sym("i64")]],
             vec![sym("list"), vec![sym("lambda"), vec![sym("x")], sym("x")], sym("y")]
         ]
-    ], 1, tmp_dir, laws), xao_st_kept_guarded("rev4-dotted-macro-arg", "(defmacro car-of-pair (p) (list (quote quote) (car p))) (def main () (car-of-pair (1 . 2)))", tmp_dir, laws), xao_st_kept_guarded("rev4-dotted-toplevel-macro-arg", "(defmacro mk-def (spec) (list (quote def) (car spec) nil (cdr spec))) (mk-def (foo . 42)) (def main () (foo))", tmp_dir, laws), xao_st_kept_guarded("rev4-dotted-case-key-and-pattern", "(def f () (case (quote (1 . 2)) (((1 . 2)) 42) (else 0))) (def g (x) (match x ((quote (1 . 2)) 42) (_ 0))) (def h () !actors (recv-match ((quote (1 . 2)) 42) ((:after 5) 0)))", tmp_dir, laws), xao_st_report("rev4-dotted-code-still-rejected", (
+    ], 1, tmp_dir, laws), xao_st_kept_guarded_list(vec![
+        cons(
+            "rev4-dotted-macro-arg",
+            "(defmacro car-of-pair (p) (list (quote quote) (car p))) (def main () (car-of-pair (1 . 2)))"
+        ),
+        cons(
+            "rev4-dotted-toplevel-macro-arg",
+            "(defmacro mk-def (spec) (list (quote def) (car spec) nil (cdr spec))) (mk-def (foo . 42)) (def main () (foo))"
+        )
+    ], tmp_dir, laws), xao_st_kept_guarded("rev4-dotted-case-key-and-pattern", "(def f () (case (quote (1 . 2)) (((1 . 2)) 42) (else 0))) (def g (x) (match x ((quote (1 . 2)) 42) (_ 0))) (def h () !actors (recv-match ((quote (1 . 2)) 42) ((:after 5) 0)))", tmp_dir, laws), xao_st_report("rev4-dotted-code-still-rejected", (
         (head(xao_parse_program("(def f (x) `(1 . #(2 ,(a . b))))"))).is_none() &&
         (
             (head(xao_parse_program("(def f () (case 1 (1 (a . b)) (else 0)))"))).is_none() &&
@@ -17805,7 +17939,11 @@ pub fn xao_st_test_r2_fixes(laws: Val, tmp_dir: Val) -> Val {
             None
         }
     };
-    xao_all_pass(xao_st_kept_guarded("r2-f1-vec-pvec-tag", "(def take-vec ((v (vec any))) -> i64 (len v)) (def f () (take-vec (vec (if t (quote __pvec) (quote __pvec)) 1 2 3 4)))", tmp_dir, laws), xao_st_kept_guarded("r2-f1-vec-struct-tag", "(struct box (x str)) (def take-vec ((v (vec any))) -> i64 (len v)) (def f () (take-vec (vec (if t (quote __struct_box) (quote __struct_box)) \"hi\")))", tmp_dir, laws), xao_st_kept_guarded("r2-f1-vec-adt-tag-const-fold", "(data myadt (mk (x i64))) (def take-vec ((v (vec any))) -> i64 (len v)) (def f () (take-vec (vec (fx+ 4416359 1) 1)))", tmp_dir, laws), xao_st_kept_guarded("r2-f1-vec-tag-separate-args", "(def f () (vec (fx+ 4416359 1) (lambda (x) x)))", tmp_dir, laws), xao_st_kept_guarded("r2-f1-vec-tag-shadowed-vec", "(def vec (a b) a) (def g () (vec (fx+ 1 2) 3))", tmp_dir, laws), xao_st_kept_guarded("r2-f1-raw-struct-tag", "(def f () (__xa_raw_i64_struct (fx+ 4416359 1) 1))", tmp_dir, laws), xao_st_check_guarded("r2-f1-vec-other-slots-still-opt", "(def f ((y i64)) (list (vec (quote __pvec) (fx+ y 0) 2 3 4) (vec y (fx* y 2))))", vec![
+    xao_all_pass(xao_st_kept_guarded("r2-f1-vec-pvec-tag", "(def take-vec ((v (vec any))) -> i64 (len v)) (def f () (take-vec (vec (if t (quote __pvec) (quote __pvec)) 1 2 3 4)))", tmp_dir, laws), xao_st_kept_guarded("r2-f1-vec-struct-tag", "(struct box (x str)) (def take-vec ((v (vec any))) -> i64 (len v)) (def f () (take-vec (vec (if t (quote __struct_box) (quote __struct_box)) \"hi\")))", tmp_dir, laws), xao_st_kept_guarded("r2-f1-vec-adt-tag-const-fold", "(data myadt (mk (x i64))) (def take-vec ((v (vec any))) -> i64 (len v)) (def f () (take-vec (vec (fx+ 4416359 1) 1)))", tmp_dir, laws), xao_st_kept_guarded_list(vec![
+        cons("r2-f1-vec-tag-separate-args", "(def f () (vec (fx+ 4416359 1) (lambda (x) x)))"),
+        cons("r2-f1-vec-tag-shadowed-vec", "(def vec (a b) a) (def g () (vec (fx+ 1 2) 3))"),
+        cons("r2-f1-raw-struct-tag", "(def f () (__xa_raw_i64_struct (fx+ 4416359 1) 1))")
+    ], tmp_dir, laws), xao_st_check_guarded("r2-f1-vec-other-slots-still-opt", "(def f ((y i64)) (list (vec (quote __pvec) (fx+ y 0) 2 3 4) (vec y (fx* y 2))))", vec![
         vec![
             sym("def"),
             sym("f"),
@@ -17816,12 +17954,28 @@ pub fn xao_st_test_r2_fixes(laws: Val, tmp_dir: Val) -> Val {
                 vec![sym("vec"), sym("y"), vec![sym("fxshl"), sym("y"), 1]]
             ]
         ]
-    ], 1, tmp_dir, laws), xao_st_kept("r2-f2-and-true-kept", vec![sym("and"), true, sym("x")], laws), xao_st_kept("r2-f2-or-false-kept", vec![sym("or"), None, sym("x")], laws), xao_st_kept("r2-f2-and-false-kept", vec![sym("and"), None, sym("x")], laws), xao_st_kept("r2-f2-or-true-kept", vec![sym("or"), true, sym("x")], laws), xao_st_kept("r2-f2-car-cons-kept", vec![sym("car"), vec![sym("cons"), "bad", 0]], laws), xao_st_kept("r2-f2-cdr-cons-kept", vec![sym("cdr"), vec![sym("cons"), 0, "bad"]], laws), xao_st_kept("r2-f2-append-nil-kept", vec![sym("append"), None, vec![sym("list"), 1]], laws), xao_st_kept("r2-f2-generic-fold-kept", vec![sym("list"), vec![sym("+"), 1, 2], vec![sym("-"), 0, 5], vec![sym("*"), 62, 65536]], laws), xao_st_kept("r2-f2-if-mixed-kept", vec![
-        sym("list"),
-        vec![sym("if"), true, "s", 0],
-        vec![sym("if"), true, true, 0],
-        vec![sym("if"), None, 0, sym("two")],
-        vec![sym("if"), true, bigint("99999999999999999999"), 1]
+    ], 1, tmp_dir, laws), xao_st_kept_list(vec![
+        cons("r2-f2-and-true-kept", vec![sym("and"), true, sym("x")]),
+        cons("r2-f2-or-false-kept", vec![sym("or"), None, sym("x")]),
+        cons("r2-f2-and-false-kept", vec![sym("and"), None, sym("x")]),
+        cons("r2-f2-or-true-kept", vec![sym("or"), true, sym("x")]),
+        cons("r2-f2-car-cons-kept", vec![sym("car"), vec![sym("cons"), "bad", 0]]),
+        cons("r2-f2-cdr-cons-kept", vec![sym("cdr"), vec![sym("cons"), 0, "bad"]]),
+        cons("r2-f2-append-nil-kept", vec![sym("append"), None, vec![sym("list"), 1]]),
+        cons(
+            "r2-f2-generic-fold-kept",
+            vec![sym("list"), vec![sym("+"), 1, 2], vec![sym("-"), 0, 5], vec![sym("*"), 62, 65536]]
+        ),
+        cons(
+            "r2-f2-if-mixed-kept",
+            vec![
+                sym("list"),
+                vec![sym("if"), true, "s", 0],
+                vec![sym("if"), true, true, 0],
+                vec![sym("if"), None, 0, sym("two")],
+                vec![sym("if"), true, bigint("99999999999999999999"), 1]
+            ]
+        )
     ], laws), xao_st_check_opt("r2-f2-if-same-class-int", vec![sym("if"), true, 1, 2], 1, laws), xao_st_check_opt("r2-f2-if-same-class-str", vec![sym("if"), None, "a", "b"], "b", laws), xao_st_check_prog("r2-f2-typed-arith-kept", "(def f (c (y i64)) (if c (list (string-length (+ y 0)) (string-length (* y 1)) (string-length (- y y)) (string-length (- (+ y 1) 1))) 7))", vec![
         vec![
             sym("def"),
@@ -18051,7 +18205,10 @@ pub fn xao_st_test_r3_root(laws: Val, tmp_dir: Val, certs: Val) -> Val {
     } else {
         None
     };
-    xao_all_pass(xao_st_check_guarded("r3-root-cancel-demo", cd_src, cd_exp, 1, tmp_dir, laws), xao_st_report("r3-root-cancel-demo-lean", cd_lean_ok, "cancel-demo rewritten and certified (opt_cancel_demo_sound) in Lean-cert mode"), xao_st_kept_guarded("r3-root-no-return-type", "(def cancel-demo ((x i64) (y i64)) (- (+ x y) y))", tmp_dir, laws), xao_st_kept_guarded("r3-root-mismatched-type", "(def cancel-demo ((x i64) (y i64)) -> str (- (+ x y) y))", tmp_dir, laws), xao_st_kept_guarded("r3-root-excluded-defs", concat("(def f1 ((x i64) (y i64)) -> i64 1 (- (+ x y) y)) (def (f2 a) ((x i64) (y i64) (z a)) -> i64 (- (+ x y) y))", " (def f3 ((x i64) (y i64)) -> i64 (ensures (> result 0)) (- (+ x y) y))", " (def f4 ((x i64) (y i64)) -> (i64 (> result 0)) (- (+ x y) y)) (def f5 ((x i64) (y i64)) -> bool (- (+ x y) y))"), tmp_dir, laws), xao_st_check_guarded("r3-root-forms", concat("(def a () -> i64 (+ 1 2)) (def b ((x i64)) -> int (car (cons x 0))) (def c () -> string (and t \"s\"))", " (def e () -> symbol (car (cons (quote q) 0))) (def g ((x i64)) -> fixnum (* x 1))"), vec![
+    xao_all_pass(xao_st_check_guarded("r3-root-cancel-demo", cd_src, cd_exp, 1, tmp_dir, laws), xao_st_report("r3-root-cancel-demo-lean", cd_lean_ok, "cancel-demo rewritten and certified (opt_cancel_demo_sound) in Lean-cert mode"), xao_st_kept_guarded_list(vec![
+        cons("r3-root-no-return-type", "(def cancel-demo ((x i64) (y i64)) (- (+ x y) y))"),
+        cons("r3-root-mismatched-type", "(def cancel-demo ((x i64) (y i64)) -> str (- (+ x y) y))")
+    ], tmp_dir, laws), xao_st_kept_guarded("r3-root-excluded-defs", concat("(def f1 ((x i64) (y i64)) -> i64 1 (- (+ x y) y)) (def (f2 a) ((x i64) (y i64) (z a)) -> i64 (- (+ x y) y))", " (def f3 ((x i64) (y i64)) -> i64 (ensures (> result 0)) (- (+ x y) y))", " (def f4 ((x i64) (y i64)) -> (i64 (> result 0)) (- (+ x y) y)) (def f5 ((x i64) (y i64)) -> bool (- (+ x y) y))"), tmp_dir, laws), xao_st_check_guarded("r3-root-forms", concat("(def a () -> i64 (+ 1 2)) (def b ((x i64)) -> int (car (cons x 0))) (def c () -> string (and t \"s\"))", " (def e () -> symbol (car (cons (quote q) 0))) (def g ((x i64)) -> fixnum (* x 1))"), vec![
         vec![sym("def"), sym("a"), None, sym("->"), sym("i64"), 3],
         vec![sym("def"), sym("b"), vec![vec![sym("x"), sym("i64")]], sym("->"), sym("int"), sym("x")],
         vec![sym("def"), sym("c"), None, sym("->"), sym("string"), "s"],
@@ -18835,61 +18992,54 @@ pub fn xao_st_test_t9a(laws: Val, tmp_dir: Val) -> Val {
         None
     };
     let r1 = xao_st_report("t9a-type-validation", t_types_ok, "(pid M) and (or T1 T2 ...) validation, nested or, (or T nil), and !unique/arity rejections");
-    let ret_ok = (
-        (xao_split_ret_refinement_with(vec![sym("or"), sym("i64"), sym("str")], None) == cons(vec![sym("or"), sym("i64"), sym("str")], None)) &&
-        (
-            (xao_split_ret_refinement_with(vec![sym("or"), sym("i64"), sym("str"), sym("bool")], None) == cons(vec![sym("or"), sym("i64"), sym("str"), sym("bool")], None)) &&
-            (
-                (xao_split_ret_refinement_with(vec![sym("or"), sym("i64"), None], None) == cons(vec![sym("or"), sym("i64"), None], None)) &&
+    let ret_ok = if al_truthy(xao_proper_list_all_p(vec![
+            vec![sym("or"), sym("i64"), sym("str")],
+            vec![sym("or"), sym("i64"), sym("str"), sym("bool")],
+            vec![sym("or"), sym("i64"), None]
+        ], (|ty| {
+            xao_st_unsplit_type_p(ty)
+        }))) {
+        if (xao_split_ret_refinement_with(vec![vec![sym("or"), sym("i64"), sym("str")], vec![sym("not"), vec![sym("null"), sym("result")]]], None) == cons(vec![sym("or"), sym("i64"), sym("str")], vec![sym("not"), vec![sym("null"), sym("result")]])) {
+            if al_truthy(xao_proper_list_all_p(vec![
+                    vec![sym("pid"), sym("i64")],
+                    vec![sym("pid"), vec![sym("list"), sym("i64")]],
+                    vec![sym("pid"), vec![sym("or"), sym("i64"), sym("str")]],
+                    vec![sym("list"), vec![sym("or"), sym("i64"), sym("str")]],
+                    vec![sym("option"), vec![sym("or"), sym("i64"), sym("str")]]
+                ], (|ty| {
+                    xao_st_unsplit_type_p(ty)
+                }))) {
                 (
-                    (xao_split_ret_refinement_with(vec![vec![sym("or"), sym("i64"), sym("str")], vec![sym("not"), vec![sym("null"), sym("result")]]], None) == cons(vec![sym("or"), sym("i64"), sym("str")], vec![sym("not"), vec![sym("null"), sym("result")]])) &&
+                    (xao_split_ret_refinement_with(vec![vec![sym("pid"), sym("i64")], vec![sym("not"), vec![sym("null"), sym("result")]]], None) == cons(vec![sym("pid"), sym("i64")], vec![sym("not"), vec![sym("null"), sym("result")]])) &&
                     (
-                        (xao_split_ret_refinement_with(vec![sym("pid"), sym("i64")], None) == cons(vec![sym("pid"), sym("i64")], None)) &&
+                        (xao_split_ret_refinement_with(vec![sym("pid"), vec![sym("not"), vec![sym("null"), sym("result")]]], None) == cons(sym("pid"), vec![sym("not"), vec![sym("null"), sym("result")]])) &&
                         (
-                            (xao_split_ret_refinement_with(vec![sym("pid"), vec![sym("list"), sym("i64")]], None) == cons(vec![sym("pid"), vec![sym("list"), sym("i64")]], None)) &&
+                            (xao_split_ret_refinement_with(vec![
+                                sym("pid"),
+                                vec![sym("or"), vec![sym("eq"), sym("result"), sym("p")], vec![sym("null"), sym("result")]]
+                            ], None) == cons(
+                                sym("pid"),
+                                vec![sym("or"), vec![sym("eq"), sym("result"), sym("p")], vec![sym("null"), sym("result")]]
+                            )) &&
                             (
-                                (xao_split_ret_refinement_with(vec![sym("pid"), vec![sym("or"), sym("i64"), sym("str")]], None) == cons(vec![sym("pid"), vec![sym("or"), sym("i64"), sym("str")]], None)) &&
+                                (xao_split_ret_refinement_with(vec![sym("list"), vec![sym("or"), vec![sym(">"), sym("x"), 0], vec![sym("<"), sym("x"), 10]]], None) == cons(sym("list"), vec![sym("or"), vec![sym(">"), sym("x"), 0], vec![sym("<"), sym("x"), 10]])) &&
                                 (
-                                    (xao_split_ret_refinement_with(vec![sym("list"), vec![sym("or"), sym("i64"), sym("str")]], None) == cons(vec![sym("list"), vec![sym("or"), sym("i64"), sym("str")]], None)) &&
+                                    (xao_split_ret_refinement_with(vec![
+                                        sym("i64"),
+                                        vec![sym("or"), vec![sym(">"), sym("result"), 0], vec![sym("="), sym("result"), -1]]
+                                    ], None) == cons(
+                                        sym("i64"),
+                                        vec![sym("or"), vec![sym(">"), sym("result"), 0], vec![sym("="), sym("result"), -1]]
+                                    )) &&
                                     (
-                                        (xao_split_ret_refinement_with(vec![sym("option"), vec![sym("or"), sym("i64"), sym("str")]], None) == cons(vec![sym("option"), vec![sym("or"), sym("i64"), sym("str")]], None)) &&
+                                        (xao_user_struct_ret_p(vec![sym("or"), sym("i64"), sym("str")])).is_none() &&
                                         (
-                                            (xao_split_ret_refinement_with(vec![vec![sym("pid"), sym("i64")], vec![sym("not"), vec![sym("null"), sym("result")]]], None) == cons(vec![sym("pid"), sym("i64")], vec![sym("not"), vec![sym("null"), sym("result")]])) &&
+                                            (xao_user_struct_ret_p(vec![sym("pid"), sym("i64")])).is_none() &&
                                             (
-                                                (xao_split_ret_refinement_with(vec![sym("pid"), vec![sym("not"), vec![sym("null"), sym("result")]]], None) == cons(sym("pid"), vec![sym("not"), vec![sym("null"), sym("result")]])) &&
+                                                (xao_user_struct_ret_p(vec![vec![sym("or"), sym("i64"), sym("str")], vec![sym("not"), vec![sym("null"), sym("result")]]])).is_none() &&
                                                 (
-                                                    (xao_split_ret_refinement_with(vec![
-                                                        sym("pid"),
-                                                        vec![sym("or"), vec![sym("eq"), sym("result"), sym("p")], vec![sym("null"), sym("result")]]
-                                                    ], None) == cons(
-                                                        sym("pid"),
-                                                        vec![sym("or"), vec![sym("eq"), sym("result"), sym("p")], vec![sym("null"), sym("result")]]
-                                                    )) &&
-                                                    (
-                                                        (xao_split_ret_refinement_with(vec![sym("list"), vec![sym("or"), vec![sym(">"), sym("x"), 0], vec![sym("<"), sym("x"), 10]]], None) == cons(sym("list"), vec![sym("or"), vec![sym(">"), sym("x"), 0], vec![sym("<"), sym("x"), 10]])) &&
-                                                        (
-                                                            (xao_split_ret_refinement_with(vec![
-                                                                sym("i64"),
-                                                                vec![sym("or"), vec![sym(">"), sym("result"), 0], vec![sym("="), sym("result"), -1]]
-                                                            ], None) == cons(
-                                                                sym("i64"),
-                                                                vec![sym("or"), vec![sym(">"), sym("result"), 0], vec![sym("="), sym("result"), -1]]
-                                                            )) &&
-                                                            (
-                                                                (xao_user_struct_ret_p(vec![sym("or"), sym("i64"), sym("str")])).is_none() &&
-                                                                (
-                                                                    (xao_user_struct_ret_p(vec![sym("pid"), sym("i64")])).is_none() &&
-                                                                    (
-                                                                        (xao_user_struct_ret_p(vec![vec![sym("or"), sym("i64"), sym("str")], vec![sym("not"), vec![sym("null"), sym("result")]]])).is_none() &&
-                                                                        (
-                                                                            (!(head(xao_parse_program("(def f ((x i64)) -> (or i64 str) (->> x (+ 1)))"))).is_none()) &&
-                                                                            (head(xao_parse_program("(def f ((x i64)) -> ((or i64 str) (->>)) x)"))).is_none()
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
+                                                    (!(head(xao_parse_program("(def f ((x i64)) -> (or i64 str) (->> x (+ 1)))"))).is_none()) &&
+                                                    (head(xao_parse_program("(def f ((x i64)) -> ((or i64 str) (->>)) x)"))).is_none()
                                                 )
                                             )
                                         )
@@ -18899,9 +19049,15 @@ pub fn xao_st_test_t9a(laws: Val, tmp_dir: Val) -> Val {
                         )
                     )
                 )
-            )
-        )
-    );
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let r2 = xao_st_report("t9a-ret-union-vs-refinement", ret_ok, "-> (or i64 str) and -> (pid M) parsed as types, not refinements; true refinements preserved");
     let params_ok = if al_truthy({
             let (ok, fp, rp) = xao_parse_params(vec![vec![sym("a"), sym("i64")], sym("&rest"), vec![sym("xs"), vec![sym("list"), sym("str")]]]);
@@ -20017,6 +20173,12 @@ pub fn xao_st_test_t9a(laws: Val, tmp_dir: Val) -> Val {
     }
 }
 
+/// Check a type-declaration fixture without involving the optimizer or relying on a particular error message.
+// local
+fn xao_st_invalid_decl_p(src: String) -> bool {
+    (head(xao_collect_and_validate_aliases(tail(xao_parse_program(src)), HashMap::new()))).is_none()
+}
+
 /// Self-test Wave-T9B support: !e effect parameters in struct/data/type headers, length-indexed vectors, return-refinement preservation, end-to-end round-trips, and adversarial review regressions (F1..F8).
 // !caps: (!io !fs !exec !try)
 pub fn xao_st_test_t9b(laws: Val, tmp_dir: Val, certs: Val) -> Val {
@@ -20033,95 +20195,61 @@ pub fn xao_st_test_t9b(laws: Val, tmp_dir: Val, certs: Val) -> Val {
                                 if (xao_type_hdr_tparams(vec![sym("pipe"), sym("a"), sym("!e")]) == vec![sym("a")]) {
                                     if (xao_type_hdr_eparams(vec![sym("pipe"), sym("a"), sym("!e")]) == vec![sym("!e")]) {
                                         if al_truthy(xao_type_hdr_valid_p(vec![sym("handler"), sym("!e1"), sym("!e2")])) {
-                                            (
-                                                (xao_type_hdr_eparams(vec![sym("handler"), sym("!e1"), sym("!e2")]) == vec![sym("!e1"), sym("!e2")]) &&
-                                                (
-                                                    (xao_type_hdr_valid_p(vec![sym("router"), sym("!io")])).is_none() &&
+                                            if (xao_type_hdr_eparams(vec![sym("handler"), sym("!e1"), sym("!e2")]) == vec![sym("!e1"), sym("!e2")]) {
+                                                if al_truthy(xao_proper_list_all_p(vec![
+                                                        sym("!io"),
+                                                        sym("!dyn"),
+                                                        sym("!fs"),
+                                                        sym("!fs-ro"),
+                                                        sym("!fs-rw"),
+                                                        sym("!net"),
+                                                        sym("!exec"),
+                                                        sym("!actors"),
+                                                        sym("!jit"),
+                                                        sym("!try"),
+                                                        sym("!pure"),
+                                                        sym("!vec"),
+                                                        sym("!map"),
+                                                        sym("!i64-vec"),
+                                                        sym("!f64-vec"),
+                                                        sym("!f32-vec"),
+                                                        sym("!i32-vec"),
+                                                        sym("!u8-vec"),
+                                                        sym("!")
+                                                    ], (|binder| {
+                                                        (xao_type_hdr_valid_p(vec![sym("router"), binder])).is_none()
+                                                    }))) {
                                                     (
-                                                        (xao_type_hdr_valid_p(vec![sym("router"), sym("!dyn")])).is_none() &&
+                                                        (xao_type_hdr_valid_p(vec![sym("pipe"), true, sym("!e")])).is_none() &&
                                                         (
-                                                            (xao_type_hdr_valid_p(vec![sym("router"), sym("!fs")])).is_none() &&
+                                                            (xao_type_hdr_valid_p(vec![sym("pipe"), sym("i64"), sym("!e")])).is_none() &&
                                                             (
-                                                                (xao_type_hdr_valid_p(vec![sym("router"), sym("!fs-ro")])).is_none() &&
+                                                                (xao_fn_hdr_valid_p(vec![sym("f"), true])).is_none() &&
                                                                 (
-                                                                    (xao_type_hdr_valid_p(vec![sym("router"), sym("!fs-rw")])).is_none() &&
+                                                                    (xao_fn_hdr_valid_p(vec![sym("f"), sym("i64")])).is_none() &&
                                                                     (
-                                                                        (xao_type_hdr_valid_p(vec![sym("router"), sym("!net")])).is_none() &&
+                                                                        (xao_type_hdr_valid_p(vec![sym("router"), sym("!e"), sym("!e")])).is_none() &&
                                                                         (
-                                                                            (xao_type_hdr_valid_p(vec![sym("router"), sym("!exec")])).is_none() &&
+                                                                            (xao_type_hdr_valid_p(vec![sym("router"), sym("!e"), sym("!e")])).is_none() &&
                                                                             (
-                                                                                (xao_type_hdr_valid_p(vec![sym("router"), sym("!actors")])).is_none() &&
+                                                                                (xao_type_hdr_valid_p(vec![sym("pipe"), sym("a"), sym("a")])).is_none() &&
                                                                                 (
-                                                                                    (xao_type_hdr_valid_p(vec![sym("router"), sym("!jit")])).is_none() &&
+                                                                                    (xao_type_hdr_valid_p(vec![sym("pipe"), sym("a"), sym("a")])).is_none() &&
                                                                                     (
-                                                                                        (xao_type_hdr_valid_p(vec![sym("router"), sym("!try")])).is_none() &&
+                                                                                        (xao_type_hdr_valid_p(vec![sym("router"), string_to_symbol("!e/x")])).is_none() &&
                                                                                         (
-                                                                                            (xao_type_hdr_valid_p(vec![sym("router"), sym("!pure")])).is_none() &&
+                                                                                            (xao_type_hdr_valid_p(vec![sym("router"), string_to_symbol("!mod/e")])).is_none() &&
                                                                                             (
-                                                                                                (xao_type_hdr_valid_p(vec![sym("router"), sym("!vec")])).is_none() &&
+                                                                                                (xao_type_hdr_valid_p(vec![sym("router"), string_to_symbol("!/")])).is_none() &&
                                                                                                 (
-                                                                                                    (xao_type_hdr_valid_p(vec![sym("router"), sym("!map")])).is_none() &&
+                                                                                                    (xao_type_hdr_valid_p(vec![sym("pipe"), string_to_symbol("a/b"), sym("!e")])).is_none() &&
                                                                                                     (
-                                                                                                        (xao_type_hdr_valid_p(vec![sym("router"), sym("!i64-vec")])).is_none() &&
+                                                                                                        xao_eparam_sym_p(string_to_symbol("!e/x")).is_none() &&
                                                                                                         (
-                                                                                                            (xao_type_hdr_valid_p(vec![sym("router"), sym("!f64-vec")])).is_none() &&
+                                                                                                            (xao_fn_hdr_valid_p(vec![sym("f"), string_to_symbol("!e/x")])).is_none() &&
                                                                                                             (
-                                                                                                                (xao_type_hdr_valid_p(vec![sym("router"), sym("!f32-vec")])).is_none() &&
-                                                                                                                (
-                                                                                                                    (xao_type_hdr_valid_p(vec![sym("router"), sym("!i32-vec")])).is_none() &&
-                                                                                                                    (
-                                                                                                                        (xao_type_hdr_valid_p(vec![sym("router"), sym("!u8-vec")])).is_none() &&
-                                                                                                                        (
-                                                                                                                            (xao_type_hdr_valid_p(vec![sym("router"), sym("!")])).is_none() &&
-                                                                                                                            (
-                                                                                                                                (xao_type_hdr_valid_p(vec![sym("pipe"), true, sym("!e")])).is_none() &&
-                                                                                                                                (
-                                                                                                                                    (xao_type_hdr_valid_p(vec![sym("pipe"), sym("i64"), sym("!e")])).is_none() &&
-                                                                                                                                    (
-                                                                                                                                        (xao_fn_hdr_valid_p(vec![sym("f"), true])).is_none() &&
-                                                                                                                                        (
-                                                                                                                                            (xao_fn_hdr_valid_p(vec![sym("f"), sym("i64")])).is_none() &&
-                                                                                                                                            (
-                                                                                                                                                (xao_type_hdr_valid_p(vec![sym("router"), sym("!e"), sym("!e")])).is_none() &&
-                                                                                                                                                (
-                                                                                                                                                    (xao_type_hdr_valid_p(vec![sym("router"), sym("!e"), sym("!e")])).is_none() &&
-                                                                                                                                                    (
-                                                                                                                                                        (xao_type_hdr_valid_p(vec![sym("pipe"), sym("a"), sym("a")])).is_none() &&
-                                                                                                                                                        (
-                                                                                                                                                            (xao_type_hdr_valid_p(vec![sym("pipe"), sym("a"), sym("a")])).is_none() &&
-                                                                                                                                                            (
-                                                                                                                                                                (xao_type_hdr_valid_p(vec![sym("router"), string_to_symbol("!e/x")])).is_none() &&
-                                                                                                                                                                (
-                                                                                                                                                                    (xao_type_hdr_valid_p(vec![sym("router"), string_to_symbol("!mod/e")])).is_none() &&
-                                                                                                                                                                    (
-                                                                                                                                                                        (xao_type_hdr_valid_p(vec![sym("router"), string_to_symbol("!/")])).is_none() &&
-                                                                                                                                                                        (
-                                                                                                                                                                            (xao_type_hdr_valid_p(vec![sym("pipe"), string_to_symbol("a/b"), sym("!e")])).is_none() &&
-                                                                                                                                                                            (
-                                                                                                                                                                                xao_eparam_sym_p(string_to_symbol("!e/x")).is_none() &&
-                                                                                                                                                                                (
-                                                                                                                                                                                    (xao_fn_hdr_valid_p(vec![sym("f"), string_to_symbol("!e/x")])).is_none() &&
-                                                                                                                                                                                    (
-                                                                                                                                                                                        xao_type_hdr_valid_p(vec![sym("router")]).is_none() &&
-                                                                                                                                                                                        (xao_type_hdr_valid_p(vec![sym("router"), empty_sym])).is_none()
-                                                                                                                                                                                    )
-                                                                                                                                                                                )
-                                                                                                                                                                            )
-                                                                                                                                                                        )
-                                                                                                                                                                    )
-                                                                                                                                                                )
-                                                                                                                                                            )
-                                                                                                                                                        )
-                                                                                                                                                    )
-                                                                                                                                                )
-                                                                                                                                            )
-                                                                                                                                        )
-                                                                                                                                    )
-                                                                                                                                )
-                                                                                                                            )
-                                                                                                                        )
-                                                                                                                    )
-                                                                                                                )
+                                                                                                                xao_type_hdr_valid_p(vec![sym("router")]).is_none() &&
+                                                                                                                (xao_type_hdr_valid_p(vec![sym("router"), empty_sym])).is_none()
                                                                                                             )
                                                                                                         )
                                                                                                     )
@@ -20137,8 +20265,12 @@ pub fn xao_st_test_t9b(laws: Val, tmp_dir: Val, certs: Val) -> Val {
                                                             )
                                                         )
                                                     )
-                                                )
-                                            )
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            }
                                         } else {
                                             None
                                         }
@@ -20199,287 +20331,35 @@ pub fn xao_st_test_t9b(laws: Val, tmp_dir: Val, certs: Val) -> Val {
                                                                         if al_truthy(xao_type_expr_p_with_eff(vec![sym("extrouter"), sym("!io")], None, None, true)) {
                                                                             if al_truthy(xao_type_expr_p_with_eff(vec![sym("extpipe"), sym("i64"), sym("!e")], None, ep_e, true)) {
                                                                                 if al_truthy(xao_type_expr_p_with_eff(vec![sym("extrouter"), vec![sym("!io"), sym("!e")]], None, ep_e, true)) {
-                                                                                    (
-                                                                                        (xao_type_expr_p_with_eff(vec![sym("extrouter"), sym("!e")], None, None, true)).is_none() &&
-                                                                                        (
-                                                                                            (xao_type_expr_p_with_eff(vec![sym("extrouter"), sym("!vec")], None, ep_e, true)).is_none() &&
-                                                                                            (
-                                                                                                (xao_type_expr_p_with_eff(vec![sym("extrouter"), vec![sym("!vec"), sym("i64")]], None, ep_e, true)).is_none() &&
-                                                                                                (
-                                                                                                    (xao_type_expr_p_with_eff(sym("router"), None, tctx_e, true)).is_none() &&
-                                                                                                    (
-                                                                                                        (xao_type_expr_p_with_eff(vec![sym("router")], None, tctx_e, true)).is_none() &&
-                                                                                                        (
-                                                                                                            (xao_type_expr_p_with_eff(vec![sym("router"), sym("!io"), sym("!fs")], None, tctx_e, true)).is_none() &&
-                                                                                                            (
-                                                                                                                (xao_type_expr_p_with_eff(vec![sym("router"), sym("i64")], None, tctx_e, true)).is_none() &&
-                                                                                                                (
-                                                                                                                    (xao_type_expr_p_with_eff(vec![sym("router"), sym("!vec")], None, tctx_e, true)).is_none() &&
-                                                                                                                    (
-                                                                                                                        (xao_type_expr_p_with_eff(vec![sym("router"), sym("!e")], None, tctx_0, true)).is_none() &&
-                                                                                                                        (
-                                                                                                                            (xao_type_expr_p_with_eff(vec![sym("pipe"), sym("i64")], None, tctx_e, true)).is_none() &&
-                                                                                                                            (
-                                                                                                                                (xao_type_expr_p_with_eff(vec![sym("pipe"), sym("!io"), sym("i64")], None, tctx_e, true)).is_none() &&
-                                                                                                                                (
-                                                                                                                                    (xao_type_expr_p_with_eff(vec![sym("pipe"), vec![sym("!vec"), sym("i64")], sym("!io")], None, tctx_0, true)).is_none() &&
-                                                                                                                                    (
-                                                                                                                                        (xao_type_expr_p_with_eff(sym("handler"), None, tctx_e, true)).is_none() &&
-                                                                                                                                        (
-                                                                                                                                            (xao_type_expr_p_with_eff(vec![sym("handler")], None, tctx_e, true)).is_none() &&
-                                                                                                                                            (
-                                                                                                                                                (xao_type_expr_p_with_eff(vec![sym("handler"), sym("i64")], None, tctx_e, true)).is_none() &&
-                                                                                                                                                (
-                                                                                                                                                    (xao_type_expr_p_with_eff(vec![sym("handler"), sym("!e")], None, tctx_0, true)).is_none() &&
-                                                                                                                                                    (
-                                                                                                                                                        (head(xao_collect_and_validate_aliases(tail(xao_parse_program("(struct (Router !e) (handler (fn (i64) i64 !other)))")), HashMap::new()))).is_none() &&
-                                                                                                                                                        (
-                                                                                                                                                            (head(xao_collect_and_validate_aliases(tail(xao_parse_program("(struct Router (handler (fn (i64) i64 !e)))")), HashMap::new()))).is_none() &&
-                                                                                                                                                            (
-                                                                                                                                                                (head(xao_collect_and_validate_aliases(tail(xao_parse_program("(defstruct (Router !e) (handler (fn (i64) i64 !bad)))")), HashMap::new()))).is_none() &&
-                                                                                                                                                                (
-                                                                                                                                                                    (head(xao_collect_and_validate_aliases(tail(xao_parse_program("(data (Pipe a !e) (PNone) (PStep (f (fn (a) a !other))))")), HashMap::new()))).is_none() &&
-                                                                                                                                                                    (
-                                                                                                                                                                        (head(xao_collect_and_validate_aliases(tail(xao_parse_program("(data (Pipe a) (PNone) (PStep (f (fn (a) a !e))))")), HashMap::new()))).is_none() &&
-                                                                                                                                                                        (
-                                                                                                                                                                            (head(xao_collect_and_validate_aliases(tail(xao_parse_program("(type (Handler !e) (fn (i64) i64 !other))")), HashMap::new()))).is_none() &&
-                                                                                                                                                                            (
-                                                                                                                                                                                (head(xao_collect_and_validate_aliases(tail(xao_parse_program("(type Handler (fn (i64) i64 !e))")), HashMap::new()))).is_none() &&
-                                                                                                                                                                                (
-                                                                                                                                                                                    (head(xao_collect_and_validate_aliases(tail(xao_parse_program("(struct (Bad !e) (x !e))")), HashMap::new()))).is_none() &&
-                                                                                                                                                                                    (head(xao_collect_and_validate_aliases(tail(xao_parse_program("(type (Bad !e) !e)")), HashMap::new()))).is_none()
-                                                                                                                                                                                )
-                                                                                                                                                                            )
-                                                                                                                                                                        )
-                                                                                                                                                                    )
-                                                                                                                                                                )
-                                                                                                                                                            )
-                                                                                                                                                        )
-                                                                                                                                                    )
-                                                                                                                                                )
-                                                                                                                                            )
-                                                                                                                                        )
-                                                                                                                                    )
-                                                                                                                                )
-                                                                                                                            )
-                                                                                                                        )
-                                                                                                                    )
-                                                                                                                )
-                                                                                                            )
-                                                                                                        )
-                                                                                                    )
-                                                                                                )
-                                                                                            )
-                                                                                        )
-                                                                                    )
-                                                                                } else {
-                                                                                    None
-                                                                                }
-                                                                            } else {
-                                                                                None
-                                                                            }
-                                                                        } else {
-                                                                            None
-                                                                        }
-                                                                    } else {
-                                                                        None
-                                                                    }
-                                                                } else {
-                                                                    None
-                                                                }
-                                                            } else {
-                                                                None
-                                                            }
-                                                        } else {
-                                                            None
-                                                        }
-                                                    } else {
-                                                        None
-                                                    }
-                                                } else {
-                                                    None
-                                                }
-                                            } else {
-                                                None
-                                            }
-                                        } else {
-                                            None
-                                        }
-                                    } else {
-                                        None
-                                    }
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    let r2 = xao_st_report("t9b-eparam-decls-and-uses", decls_ok, "struct/defstruct/data/type !e bodies, arity, and use-site validation verified");
-    let vlen_ok = if al_truthy(xao_builtin_type_ctor_p("i64-vec")) {
-        if al_truthy(xao_builtin_type_ctor_p("!i64-vec")) {
-            if al_truthy(xao_builtin_type_ctor_p("f64-vec")) {
-                if al_truthy(xao_builtin_type_ctor_p("!f64-vec")) {
-                    if al_truthy(xao_builtin_type_ctor_p("f32-vec")) {
-                        if al_truthy(xao_builtin_type_ctor_p("!f32-vec")) {
-                            if al_truthy(xao_builtin_type_ctor_p("i32-vec")) {
-                                if al_truthy(xao_builtin_type_ctor_p("!i32-vec")) {
-                                    if al_truthy(xao_builtin_type_ctor_p("u8-vec")) {
-                                        if al_truthy(xao_builtin_type_ctor_p("!u8-vec")) {
-                                            if al_truthy(xao_type_expr_p_with(vec![sym("vec"), sym("i64"), 0], None, None)) {
-                                                if al_truthy(xao_type_expr_p_with(vec![sym("vec"), sym("i64"), 4], None, None)) {
-                                                    if al_truthy(xao_type_expr_p_with(vec![sym("vec"), sym("i64"), 1048576], None, None)) {
-                                                        if al_truthy(xao_type_expr_p_with(vec![sym("vec"), sym("a"), 4], tp_a, None)) {
-                                                            if al_truthy(xao_type_expr_p_with(vec![sym("vec"), vec![sym("i64-vec"), 4], 8], None, None)) {
-                                                                if al_truthy(xao_type_expr_p_with(vec![sym("!vec"), sym("i64"), 0], None, None)) {
-                                                                    if al_truthy(xao_type_expr_p_with(vec![sym("!vec"), sym("i64"), 4], None, None)) {
-                                                                        if al_truthy(xao_type_expr_p_with(vec![sym("!vec"), sym("i64"), 1048576], None, None)) {
-                                                                            if al_truthy(xao_type_expr_p_with(vec![sym("i64-vec"), 0], None, None)) {
-                                                                                if al_truthy(xao_type_expr_p_with(vec![sym("i64-vec"), 4], None, None)) {
-                                                                                    if al_truthy(xao_type_expr_p_with(vec![sym("i64-vec"), 1048576], None, None)) {
-                                                                                        if al_truthy(xao_type_expr_p_with(vec![sym("!i64-vec"), 4], None, None)) {
-                                                                                            if al_truthy(xao_type_expr_p_with(vec![sym("f64-vec"), 8], None, None)) {
-                                                                                                if al_truthy(xao_type_expr_p_with(vec![sym("!f64-vec"), 8], None, None)) {
-                                                                                                    if al_truthy(xao_type_expr_p_with(vec![sym("f32-vec"), 3], None, None)) {
-                                                                                                        if al_truthy(xao_type_expr_p_with(vec![sym("!f32-vec"), 3], None, None)) {
-                                                                                                            if al_truthy(xao_type_expr_p_with(vec![sym("i32-vec"), 2], None, None)) {
-                                                                                                                if al_truthy(xao_type_expr_p_with(vec![sym("!i32-vec"), 2], None, None)) {
-                                                                                                                    if al_truthy(xao_type_expr_p_with(vec![sym("u8-vec"), 16], None, None)) {
-                                                                                                                        if al_truthy(xao_type_expr_p_with(vec![sym("!u8-vec"), 16], None, None)) {
-                                                                                                                            if al_truthy(xao_type_expr_p_with(vec![sym("list"), vec![sym("i64-vec"), 4]], None, None)) {
-                                                                                                                                if al_truthy(xao_type_expr_p_with(vec![sym("or"), vec![sym("i64-vec"), 4], sym("str")], None, None)) {
-                                                                                                                                    if al_truthy(xao_type_expr_p_with(vec![sym("pid"), vec![sym("u8-vec"), 16]], None, None)) {
-                                                                                                                                        if al_truthy(xao_type_expr_p_with_eff(vec![sym("fn"), vec![vec![sym("f32-vec"), 4]], vec![sym("f64-vec"), 4], sym("!e")], None, ep_e, None)) {
-                                                                                                                                            if (xao_type_expr_p_with(vec![sym("i64-vec"), -1], None, true)).is_none() {
-                                                                                                                                                if (xao_type_expr_p_with(vec![sym("!i64-vec"), -1], None, true)).is_none() {
-                                                                                                                                                    if (xao_type_expr_p_with(vec![sym("vec"), sym("i64"), -1], None, true)).is_none() {
-                                                                                                                                                        if (xao_type_expr_p_with(vec![sym("!vec"), sym("i64"), -1], None, true)).is_none() {
-                                                                                                                                                            if (xao_type_expr_p_with(vec![sym("f64-vec"), -5], None, true)).is_none() {
-                                                                                                                                                                if (xao_type_expr_p_with(vec![sym("i64-vec"), 1048577], None, true)).is_none() {
-                                                                                                                                                                    if (xao_type_expr_p_with(vec![sym("!vec"), sym("i64"), 1048577], None, true)).is_none() {
-                                                                                                                                                                        if (xao_type_expr_p_with(vec![sym("u8-vec"), 1048577], None, true)).is_none() {
-                                                                                                                                                                            if (xao_type_expr_p_with(vec![sym("i64-vec"), bigint("999999999999999999999999999")], None, true)).is_none() {
-                                                                                                                                                                                if (xao_type_expr_p_with(vec![sym("i64-vec"), f64("4.0")], None, true)).is_none() {
-                                                                                                                                                                                    if (xao_type_expr_p_with(vec![sym("i64-vec"), vec![sym("%f64"), "4.0"]], None, true)).is_none() {
-                                                                                                                                                                                        if (xao_type_expr_p_with(vec![sym("i64-vec"), "4"], None, true)).is_none() {
-                                                                                                                                                                                            if (xao_type_expr_p_with(vec![sym("i64-vec"), sym("n")], None, true)).is_none() {
-                                                                                                                                                                                                if (xao_type_expr_p_with(vec![sym("vec"), sym("i64"), sym("str")], None, true)).is_none() {
-                                                                                                                                                                                                    if (xao_type_expr_p_with(vec![sym("i64-vec")], None, true)).is_none() {
-                                                                                                                                                                                                        if (xao_type_expr_p_with(vec![sym("!i64-vec")], None, true)).is_none() {
-                                                                                                                                                                                                            if (xao_type_expr_p_with(vec![sym("i64-vec"), 4, 5], None, true)).is_none() {
-                                                                                                                                                                                                                if (xao_type_expr_p_with(vec![sym("vec"), sym("i64"), 4, 5], None, true)).is_none() {
-                                                                                                                                                                                                                    if (xao_type_expr_p_with(vec![sym("!vec"), sym("i64"), 4, 5], None, true)).is_none() {
-                                                                                                                                                                                                                        if (xao_type_expr_p_with(vec![sym("list"), vec![sym("!i64-vec"), 4]], None, true)).is_none() {
-                                                                                                                                                                                                                            if (xao_type_expr_p_with(vec![sym("vec"), vec![sym("!i64-vec"), 4], 2], None, true)).is_none() {
-                                                                                                                                                                                                                                if (xao_type_expr_p_with(vec![sym("vec"), vec![sym("!vec"), sym("i64"), 4], 2], None, true)).is_none() {
-                                                                                                                                                                                                                                    if (xao_type_expr_p_with(vec![sym("or"), vec![sym("!i64-vec"), 4], sym("str")], None, true)).is_none() {
-                                                                                                                                                                                                                                        if (xao_type_expr_p_with(vec![sym("pid"), vec![sym("!u8-vec"), 16]], None, true)).is_none() {
-                                                                                                                                                                                                                                            if (xao_valid_lambda_form_p(vec![sym("lambda"), vec![vec![sym("v"), vec![sym("!i64-vec"), 4]]], sym("v")])).is_none() {
-                                                                                                                                                                                                                                                if (xao_valid_lambda_form_p(vec![sym("lambda"), vec![sym("v")], sym("->"), vec![sym("!i64-vec"), 4], sym("v")])).is_none() {
-                                                                                                                                                                                                                                                    if al_truthy(xao_valid_lambda_form_p(vec![
-                                                                                                                                                                                                                                                            sym("lambda"),
-                                                                                                                                                                                                                                                            vec![vec![sym("v"), vec![sym("i64-vec"), 4]]],
-                                                                                                                                                                                                                                                            sym("->"),
-                                                                                                                                                                                                                                                            vec![sym("i64-vec"), 4],
-                                                                                                                                                                                                                                                            sym("v")
-                                                                                                                                                                                                                                                        ])) {
-                                                                                                                                                                                                                                                        if (xao_pure_expr_p(vec![sym("bind"), vec![vec![sym("v"), vec![sym("!vec"), sym("i64"), 4]]], sym("q"), sym("v")])).is_none() {
-                                                                                                                                                                                                                                                            xao_pure_expr_p(vec![sym("bind"), vec![vec![sym("v"), vec![sym("i64-vec"), 4]]], sym("q"), sym("v")])
-                                                                                                                                                                                                                                                        } else {
-                                                                                                                                                                                                                                                            None
-                                                                                                                                                                                                                                                        }
-                                                                                                                                                                                                                                                    } else {
-                                                                                                                                                                                                                                                        None
-                                                                                                                                                                                                                                                    }
-                                                                                                                                                                                                                                                } else {
-                                                                                                                                                                                                                                                    None
-                                                                                                                                                                                                                                                }
-                                                                                                                                                                                                                                            } else {
-                                                                                                                                                                                                                                                None
-                                                                                                                                                                                                                                            }
-                                                                                                                                                                                                                                        } else {
-                                                                                                                                                                                                                                            None
-                                                                                                                                                                                                                                        }
-                                                                                                                                                                                                                                    } else {
-                                                                                                                                                                                                                                        None
-                                                                                                                                                                                                                                    }
-                                                                                                                                                                                                                                } else {
-                                                                                                                                                                                                                                    None
-                                                                                                                                                                                                                                }
-                                                                                                                                                                                                                            } else {
-                                                                                                                                                                                                                                None
-                                                                                                                                                                                                                            }
-                                                                                                                                                                                                                        } else {
-                                                                                                                                                                                                                            None
-                                                                                                                                                                                                                        }
-                                                                                                                                                                                                                    } else {
-                                                                                                                                                                                                                        None
-                                                                                                                                                                                                                    }
-                                                                                                                                                                                                                } else {
-                                                                                                                                                                                                                    None
-                                                                                                                                                                                                                }
-                                                                                                                                                                                                            } else {
-                                                                                                                                                                                                                None
-                                                                                                                                                                                                            }
-                                                                                                                                                                                                        } else {
-                                                                                                                                                                                                            None
-                                                                                                                                                                                                        }
-                                                                                                                                                                                                    } else {
-                                                                                                                                                                                                        None
-                                                                                                                                                                                                    }
-                                                                                                                                                                                                } else {
-                                                                                                                                                                                                    None
-                                                                                                                                                                                                }
-                                                                                                                                                                                            } else {
-                                                                                                                                                                                                None
-                                                                                                                                                                                            }
-                                                                                                                                                                                        } else {
-                                                                                                                                                                                            None
-                                                                                                                                                                                        }
-                                                                                                                                                                                    } else {
-                                                                                                                                                                                        None
-                                                                                                                                                                                    }
-                                                                                                                                                                                } else {
-                                                                                                                                                                                    None
-                                                                                                                                                                                }
-                                                                                                                                                                            } else {
-                                                                                                                                                                                None
-                                                                                                                                                                            }
-                                                                                                                                                                        } else {
-                                                                                                                                                                            None
-                                                                                                                                                                        }
-                                                                                                                                                                    } else {
-                                                                                                                                                                        None
-                                                                                                                                                                    }
-                                                                                                                                                                } else {
-                                                                                                                                                                    None
-                                                                                                                                                                }
-                                                                                                                                                            } else {
-                                                                                                                                                                None
-                                                                                                                                                            }
-                                                                                                                                                        } else {
-                                                                                                                                                            None
-                                                                                                                                                        }
-                                                                                                                                                    } else {
-                                                                                                                                                        None
-                                                                                                                                                    }
+                                                                                    if (xao_type_expr_p_with_eff(vec![sym("extrouter"), sym("!e")], None, None, true)).is_none() {
+                                                                                        if (xao_type_expr_p_with_eff(vec![sym("extrouter"), sym("!vec")], None, ep_e, true)).is_none() {
+                                                                                            if (xao_type_expr_p_with_eff(vec![sym("extrouter"), vec![sym("!vec"), sym("i64")]], None, ep_e, true)).is_none() {
+                                                                                                if (xao_type_expr_p_with_eff(sym("router"), None, tctx_e, true)).is_none() {
+                                                                                                    if (xao_type_expr_p_with_eff(vec![sym("router")], None, tctx_e, true)).is_none() {
+                                                                                                        if (xao_type_expr_p_with_eff(vec![sym("router"), sym("!io"), sym("!fs")], None, tctx_e, true)).is_none() {
+                                                                                                            if (xao_type_expr_p_with_eff(vec![sym("router"), sym("i64")], None, tctx_e, true)).is_none() {
+                                                                                                                if (xao_type_expr_p_with_eff(vec![sym("router"), sym("!vec")], None, tctx_e, true)).is_none() {
+                                                                                                                    if (xao_type_expr_p_with_eff(vec![sym("router"), sym("!e")], None, tctx_0, true)).is_none() {
+                                                                                                                        if (xao_type_expr_p_with_eff(vec![sym("pipe"), sym("i64")], None, tctx_e, true)).is_none() {
+                                                                                                                            if (xao_type_expr_p_with_eff(vec![sym("pipe"), sym("!io"), sym("i64")], None, tctx_e, true)).is_none() {
+                                                                                                                                if (xao_type_expr_p_with_eff(vec![sym("pipe"), vec![sym("!vec"), sym("i64")], sym("!io")], None, tctx_0, true)).is_none() {
+                                                                                                                                    if (xao_type_expr_p_with_eff(sym("handler"), None, tctx_e, true)).is_none() {
+                                                                                                                                        if (xao_type_expr_p_with_eff(vec![sym("handler")], None, tctx_e, true)).is_none() {
+                                                                                                                                            if (xao_type_expr_p_with_eff(vec![sym("handler"), sym("i64")], None, tctx_e, true)).is_none() {
+                                                                                                                                                if (xao_type_expr_p_with_eff(vec![sym("handler"), sym("!e")], None, tctx_0, true)).is_none() {
+                                                                                                                                                    xao_proper_list_all_p(vec![
+                                                                                                                                                        "(struct (Router !e) (handler (fn (i64) i64 !other)))",
+                                                                                                                                                        "(struct Router (handler (fn (i64) i64 !e)))",
+                                                                                                                                                        "(defstruct (Router !e) (handler (fn (i64) i64 !bad)))",
+                                                                                                                                                        "(data (Pipe a !e) (PNone) (PStep (f (fn (a) a !other))))",
+                                                                                                                                                        "(data (Pipe a) (PNone) (PStep (f (fn (a) a !e))))",
+                                                                                                                                                        "(type (Handler !e) (fn (i64) i64 !other))",
+                                                                                                                                                        "(type Handler (fn (i64) i64 !e))",
+                                                                                                                                                        "(struct (Bad !e) (x !e))",
+                                                                                                                                                        "(type (Bad !e) !e)"
+                                                                                                                                                    ], (|src| {
+                                                                                                                                                        xao_st_invalid_decl_p(src)
+                                                                                                                                                    }))
                                                                                                                                                 } else {
                                                                                                                                                     None
                                                                                                                                                 }
@@ -20588,81 +20468,183 @@ pub fn xao_st_test_t9b(laws: Val, tmp_dir: Val, certs: Val) -> Val {
     } else {
         None
     };
+    let r2 = xao_st_report("t9b-eparam-decls-and-uses", decls_ok, "struct/defstruct/data/type !e bodies, arity, and use-site validation verified");
+    let vlen_ok = if al_truthy(xao_proper_list_all_p(vec![
+            "i64-vec",
+            "!i64-vec",
+            "f64-vec",
+            "!f64-vec",
+            "f32-vec",
+            "!f32-vec",
+            "i32-vec",
+            "!i32-vec",
+            "u8-vec",
+            "!u8-vec"
+        ], (|name| {
+            xao_builtin_type_ctor_p(name)
+        }))) {
+        if al_truthy(xao_type_expr_p_with(vec![sym("vec"), sym("i64"), 0], None, None)) {
+            if al_truthy(xao_type_expr_p_with(vec![sym("vec"), sym("i64"), 4], None, None)) {
+                if al_truthy(xao_type_expr_p_with(vec![sym("vec"), sym("i64"), 1048576], None, None)) {
+                    if al_truthy(xao_type_expr_p_with(vec![sym("vec"), sym("a"), 4], tp_a, None)) {
+                        if al_truthy(xao_proper_list_all_p(vec![
+                                vec![sym("vec"), vec![sym("i64-vec"), 4], 8],
+                                vec![sym("!vec"), sym("i64"), 0],
+                                vec![sym("!vec"), sym("i64"), 4],
+                                vec![sym("!vec"), sym("i64"), 1048576],
+                                vec![sym("i64-vec"), 0],
+                                vec![sym("i64-vec"), 4],
+                                vec![sym("i64-vec"), 1048576],
+                                vec![sym("!i64-vec"), 4],
+                                vec![sym("f64-vec"), 8],
+                                vec![sym("!f64-vec"), 8],
+                                vec![sym("f32-vec"), 3],
+                                vec![sym("!f32-vec"), 3],
+                                vec![sym("i32-vec"), 2],
+                                vec![sym("!i32-vec"), 2],
+                                vec![sym("u8-vec"), 16],
+                                vec![sym("!u8-vec"), 16],
+                                vec![sym("list"), vec![sym("i64-vec"), 4]],
+                                vec![sym("or"), vec![sym("i64-vec"), 4], sym("str")],
+                                vec![sym("pid"), vec![sym("u8-vec"), 16]]
+                            ], (|ty| {
+                                xao_type_expr_p_with(ty, None, None)
+                            }))) {
+                            if al_truthy(xao_type_expr_p_with_eff(vec![sym("fn"), vec![vec![sym("f32-vec"), 4]], vec![sym("f64-vec"), 4], sym("!e")], None, ep_e, None)) {
+                                if al_truthy(xao_proper_list_all_p(vec![
+                                        vec![sym("i64-vec"), -1],
+                                        vec![sym("!i64-vec"), -1],
+                                        vec![sym("vec"), sym("i64"), -1],
+                                        vec![sym("!vec"), sym("i64"), -1],
+                                        vec![sym("f64-vec"), -5],
+                                        vec![sym("i64-vec"), 1048577],
+                                        vec![sym("!vec"), sym("i64"), 1048577],
+                                        vec![sym("u8-vec"), 1048577],
+                                        vec![sym("i64-vec"), bigint("999999999999999999999999999")]
+                                    ], (|ty| {
+                                        (xao_type_expr_p_with(ty, None, true)).is_none()
+                                    }))) {
+                                    if (xao_type_expr_p_with(vec![sym("i64-vec"), f64("4.0")], None, true)).is_none() {
+                                        if al_truthy(xao_proper_list_all_p(vec![
+                                                vec![sym("i64-vec"), vec![sym("%f64"), "4.0"]],
+                                                vec![sym("i64-vec"), "4"],
+                                                vec![sym("i64-vec"), sym("n")],
+                                                vec![sym("vec"), sym("i64"), sym("str")],
+                                                vec![sym("i64-vec")],
+                                                vec![sym("!i64-vec")],
+                                                vec![sym("i64-vec"), 4, 5],
+                                                vec![sym("vec"), sym("i64"), 4, 5],
+                                                vec![sym("!vec"), sym("i64"), 4, 5],
+                                                vec![sym("list"), vec![sym("!i64-vec"), 4]],
+                                                vec![sym("vec"), vec![sym("!i64-vec"), 4], 2],
+                                                vec![sym("vec"), vec![sym("!vec"), sym("i64"), 4], 2],
+                                                vec![sym("or"), vec![sym("!i64-vec"), 4], sym("str")],
+                                                vec![sym("pid"), vec![sym("!u8-vec"), 16]]
+                                            ], (|ty| {
+                                                (xao_type_expr_p_with(ty, None, true)).is_none()
+                                            }))) {
+                                            if (xao_valid_lambda_form_p(vec![sym("lambda"), vec![vec![sym("v"), vec![sym("!i64-vec"), 4]]], sym("v")])).is_none() {
+                                                if (xao_valid_lambda_form_p(vec![sym("lambda"), vec![sym("v")], sym("->"), vec![sym("!i64-vec"), 4], sym("v")])).is_none() {
+                                                    if al_truthy(xao_valid_lambda_form_p(vec![
+                                                            sym("lambda"),
+                                                            vec![vec![sym("v"), vec![sym("i64-vec"), 4]]],
+                                                            sym("->"),
+                                                            vec![sym("i64-vec"), 4],
+                                                            sym("v")
+                                                        ])) {
+                                                        if (xao_pure_expr_p(vec![sym("bind"), vec![vec![sym("v"), vec![sym("!vec"), sym("i64"), 4]]], sym("q"), sym("v")])).is_none() {
+                                                            xao_pure_expr_p(vec![sym("bind"), vec![vec![sym("v"), vec![sym("i64-vec"), 4]]], sym("q"), sym("v")])
+                                                        } else {
+                                                            None
+                                                        }
+                                                    } else {
+                                                        None
+                                                    }
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let r3 = xao_st_report("t9b-length-indexed-vecs", vlen_ok, "length-indexed vec/!vec/i64-vec/f64-vec/f32-vec/i32-vec/u8-vec validation and bounds enforced");
-    let split_ok = if (xao_split_ret_refinement_with(vec![sym("i64-vec"), 4], None) == cons(vec![sym("i64-vec"), 4], None)) {
-        if (xao_split_ret_refinement_with(vec![sym("i64-vec"), vec![sym("%f64"), "4.0"]], None) == cons(vec![sym("i64-vec"), vec![sym("%f64"), "4.0"]], None)) {
-            if (xao_split_ret_refinement_with(vec![sym("!i64-vec"), 4], None) == cons(vec![sym("!i64-vec"), 4], None)) {
-                if (xao_split_ret_refinement_with(vec![sym("f64-vec"), 8], None) == cons(vec![sym("f64-vec"), 8], None)) {
-                    if (xao_split_ret_refinement_with(vec![sym("!f64-vec"), 8], None) == cons(vec![sym("!f64-vec"), 8], None)) {
-                        if (xao_split_ret_refinement_with(vec![sym("f32-vec"), 3], None) == cons(vec![sym("f32-vec"), 3], None)) {
-                            if (xao_split_ret_refinement_with(vec![sym("i32-vec"), 2], None) == cons(vec![sym("i32-vec"), 2], None)) {
-                                if (xao_split_ret_refinement_with(vec![sym("u8-vec"), 16], None) == cons(vec![sym("u8-vec"), 16], None)) {
-                                    if (xao_split_ret_refinement_with(vec![sym("!u8-vec"), 16], None) == cons(vec![sym("!u8-vec"), 16], None)) {
-                                        if (xao_split_ret_refinement_with(vec![sym("vec"), sym("i64"), 4], None) == cons(vec![sym("vec"), sym("i64"), 4], None)) {
-                                            if (xao_split_ret_refinement_with(vec![sym("!vec"), sym("i64"), 4], None) == cons(vec![sym("!vec"), sym("i64"), 4], None)) {
-                                                if (xao_split_ret_refinement_with(vec![vec![sym("i64-vec"), 4], vec![sym(">"), vec![sym("i64-vec-len"), sym("result")], 0]], None) == cons(vec![sym("i64-vec"), 4], vec![sym(">"), vec![sym("i64-vec-len"), sym("result")], 0])) {
-                                                    if (xao_split_ret_refinement_with(vec![vec![sym("!i64-vec"), 4], vec![sym(">"), vec![sym("i64-vec-len"), sym("result")], 0]], None) == cons(vec![sym("!i64-vec"), 4], vec![sym(">"), vec![sym("i64-vec-len"), sym("result")], 0])) {
-                                                        if (xao_split_ret_refinement_with(vec![vec![sym("vec"), sym("i64"), 4], vec![sym(">"), vec![sym("vec-len"), sym("result")], 0]], None) == cons(vec![sym("vec"), sym("i64"), 4], vec![sym(">"), vec![sym("vec-len"), sym("result")], 0])) {
-                                                            if (xao_split_ret_refinement_with(vec![sym("i64-vec"), vec![sym(">"), vec![sym("i64-vec-len"), sym("result")], 0]], None) == cons(sym("i64-vec"), vec![sym(">"), vec![sym("i64-vec-len"), sym("result")], 0])) {
-                                                                if (xao_split_ret_refinement_with_eff(vec![sym("router"), sym("!e")], None, ep_e) == cons(vec![sym("router"), sym("!e")], None)) {
-                                                                    if (xao_split_ret_refinement_with_eff(vec![sym("router"), sym("!io")], None, None) == cons(vec![sym("router"), sym("!io")], None)) {
-                                                                        if (xao_split_ret_refinement_with_eff(vec![sym("router"), vec![sym("!io"), sym("!e")]], None, ep_e) == cons(vec![sym("router"), vec![sym("!io"), sym("!e")]], None)) {
-                                                                            if (xao_split_ret_refinement_with_eff(vec![vec![sym("router"), sym("!e")], vec![sym("not"), vec![sym("null"), sym("result")]]], None, ep_e) == cons(vec![sym("router"), sym("!e")], vec![sym("not"), vec![sym("null"), sym("result")]])) {
-                                                                                if (xao_split_ret_refinement_with_eff(vec![sym("pipe"), sym("i64"), sym("!e")], None, ep_e) == cons(vec![sym("pipe"), sym("i64"), sym("!e")], None)) {
-                                                                                    if (xao_split_ret_refinement_with(vec![sym("option"), vec![sym("i64-vec"), 4]], None) == cons(vec![sym("option"), vec![sym("i64-vec"), 4]], None)) {
-                                                                                        if (xao_split_ret_refinement_with_eff(vec![sym("option"), vec![sym("router"), sym("!e")]], None, ep_e) == cons(vec![sym("option"), vec![sym("router"), sym("!e")]], None)) {
-                                                                                            if (xao_split_ret_refinement_with(vec![sym("pid"), vec![sym("or"), vec![sym("i64-vec"), 4], sym("str")]], None) == cons(vec![sym("pid"), vec![sym("or"), vec![sym("i64-vec"), 4], sym("str")]], None)) {
-                                                                                                if (xao_split_ret_refinement_with(vec![sym("list"), vec![sym("or"), vec![sym("vec"), sym("i64"), 4], sym("str")]], None) == cons(vec![sym("list"), vec![sym("or"), vec![sym("vec"), sym("i64"), 4], sym("str")]], None)) {
-                                                                                                    if (xao_user_struct_ret_p(vec![sym("i64-vec"), 4])).is_none() {
-                                                                                                        if (xao_user_struct_ret_p(vec![sym("!i64-vec"), 4])).is_none() {
-                                                                                                            if (xao_user_struct_ret_p(vec![sym("f64-vec"), 8])).is_none() {
-                                                                                                                if (xao_user_struct_ret_p(vec![sym("!u8-vec"), 16])).is_none() {
-                                                                                                                    if (xao_user_struct_ret_p(vec![sym("vec"), sym("i64"), 4])).is_none() {
-                                                                                                                        if (xao_user_struct_ret_p(vec![sym("!vec"), sym("i64"), 4])).is_none() {
-                                                                                                                            if (xao_user_struct_ret_p(vec![vec![sym("i64-vec"), 4], vec![sym(">"), vec![sym("i64-vec-len"), sym("result")], 0]])).is_none() {
-                                                                                                                                if al_truthy(xao_user_struct_ret_p_with_eff(vec![sym("router"), sym("!e")], None, ep_e)) {
-                                                                                                                                    if al_truthy(xao_user_struct_ret_p_with_eff(vec![sym("pipe"), sym("i64"), sym("!e")], None, ep_e)) {
-                                                                                                                                        if al_truthy(xao_user_struct_ret_p_with_eff(vec![vec![sym("router"), sym("!e")], vec![sym("not"), vec![sym("null"), sym("result")]]], None, ep_e)) {
-                                                                                                                                            (
-                                                                                                                                                (!(head(xao_parse_program("(def f ((v (i64-vec 4))) -> (i64-vec 4) (->> v))"))).is_none()) &&
-                                                                                                                                                (
-                                                                                                                                                    (!(head(xao_parse_program("(def f ((v (i64-vec 4))) -> ((i64-vec 4) (> (i64-vec-len result) 0)) (->> v))"))).is_none()) &&
-                                                                                                                                                    (
-                                                                                                                                                        (head(xao_parse_program("(def f ((v (i64-vec 4))) -> ((i64-vec 4) (->>)) v)"))).is_none() &&
-                                                                                                                                                        (head(xao_parse_program("(def (f !e) ((r (Router !e))) -> ((Router !e) (->>)) !e r)"))).is_none()
-                                                                                                                                                    )
-                                                                                                                                                )
-                                                                                                                                            )
-                                                                                                                                        } else {
-                                                                                                                                            None
-                                                                                                                                        }
-                                                                                                                                    } else {
-                                                                                                                                        None
-                                                                                                                                    }
-                                                                                                                                } else {
-                                                                                                                                    None
-                                                                                                                                }
-                                                                                                                            } else {
-                                                                                                                                None
-                                                                                                                            }
-                                                                                                                        } else {
-                                                                                                                            None
-                                                                                                                        }
-                                                                                                                    } else {
-                                                                                                                        None
-                                                                                                                    }
-                                                                                                                } else {
-                                                                                                                    None
-                                                                                                                }
-                                                                                                            } else {
-                                                                                                                None
-                                                                                                            }
-                                                                                                        } else {
-                                                                                                            None
-                                                                                                        }
-                                                                                                    } else {
-                                                                                                        None
-                                                                                                    }
+    let split_ok = if al_truthy(xao_proper_list_all_p(vec![
+            vec![sym("i64-vec"), 4],
+            vec![sym("i64-vec"), vec![sym("%f64"), "4.0"]],
+            vec![sym("!i64-vec"), 4],
+            vec![sym("f64-vec"), 8],
+            vec![sym("!f64-vec"), 8],
+            vec![sym("f32-vec"), 3],
+            vec![sym("i32-vec"), 2],
+            vec![sym("u8-vec"), 16],
+            vec![sym("!u8-vec"), 16],
+            vec![sym("vec"), sym("i64"), 4],
+            vec![sym("!vec"), sym("i64"), 4]
+        ], (|ty| {
+            xao_st_unsplit_type_p(ty)
+        }))) {
+        if (xao_split_ret_refinement_with(vec![vec![sym("i64-vec"), 4], vec![sym(">"), vec![sym("i64-vec-len"), sym("result")], 0]], None) == cons(vec![sym("i64-vec"), 4], vec![sym(">"), vec![sym("i64-vec-len"), sym("result")], 0])) {
+            if (xao_split_ret_refinement_with(vec![vec![sym("!i64-vec"), 4], vec![sym(">"), vec![sym("i64-vec-len"), sym("result")], 0]], None) == cons(vec![sym("!i64-vec"), 4], vec![sym(">"), vec![sym("i64-vec-len"), sym("result")], 0])) {
+                if (xao_split_ret_refinement_with(vec![vec![sym("vec"), sym("i64"), 4], vec![sym(">"), vec![sym("vec-len"), sym("result")], 0]], None) == cons(vec![sym("vec"), sym("i64"), 4], vec![sym(">"), vec![sym("vec-len"), sym("result")], 0])) {
+                    if (xao_split_ret_refinement_with(vec![sym("i64-vec"), vec![sym(">"), vec![sym("i64-vec-len"), sym("result")], 0]], None) == cons(sym("i64-vec"), vec![sym(">"), vec![sym("i64-vec-len"), sym("result")], 0])) {
+                        if (xao_split_ret_refinement_with_eff(vec![sym("router"), sym("!e")], None, ep_e) == cons(vec![sym("router"), sym("!e")], None)) {
+                            if (xao_split_ret_refinement_with_eff(vec![sym("router"), sym("!io")], None, None) == cons(vec![sym("router"), sym("!io")], None)) {
+                                if (xao_split_ret_refinement_with_eff(vec![sym("router"), vec![sym("!io"), sym("!e")]], None, ep_e) == cons(vec![sym("router"), vec![sym("!io"), sym("!e")]], None)) {
+                                    if (xao_split_ret_refinement_with_eff(vec![vec![sym("router"), sym("!e")], vec![sym("not"), vec![sym("null"), sym("result")]]], None, ep_e) == cons(vec![sym("router"), sym("!e")], vec![sym("not"), vec![sym("null"), sym("result")]])) {
+                                        if (xao_split_ret_refinement_with_eff(vec![sym("pipe"), sym("i64"), sym("!e")], None, ep_e) == cons(vec![sym("pipe"), sym("i64"), sym("!e")], None)) {
+                                            if (xao_split_ret_refinement_with(vec![sym("option"), vec![sym("i64-vec"), 4]], None) == cons(vec![sym("option"), vec![sym("i64-vec"), 4]], None)) {
+                                                if (xao_split_ret_refinement_with_eff(vec![sym("option"), vec![sym("router"), sym("!e")]], None, ep_e) == cons(vec![sym("option"), vec![sym("router"), sym("!e")]], None)) {
+                                                    if (xao_split_ret_refinement_with(vec![sym("pid"), vec![sym("or"), vec![sym("i64-vec"), 4], sym("str")]], None) == cons(vec![sym("pid"), vec![sym("or"), vec![sym("i64-vec"), 4], sym("str")]], None)) {
+                                                        if (xao_split_ret_refinement_with(vec![sym("list"), vec![sym("or"), vec![sym("vec"), sym("i64"), 4], sym("str")]], None) == cons(vec![sym("list"), vec![sym("or"), vec![sym("vec"), sym("i64"), 4], sym("str")]], None)) {
+                                                            if (xao_user_struct_ret_p(vec![sym("i64-vec"), 4])).is_none() {
+                                                                if (xao_user_struct_ret_p(vec![sym("!i64-vec"), 4])).is_none() {
+                                                                    if (xao_user_struct_ret_p(vec![sym("f64-vec"), 8])).is_none() {
+                                                                        if (xao_user_struct_ret_p(vec![sym("!u8-vec"), 16])).is_none() {
+                                                                            if (xao_user_struct_ret_p(vec![sym("vec"), sym("i64"), 4])).is_none() {
+                                                                                if (xao_user_struct_ret_p(vec![sym("!vec"), sym("i64"), 4])).is_none() {
+                                                                                    if (xao_user_struct_ret_p(vec![vec![sym("i64-vec"), 4], vec![sym(">"), vec![sym("i64-vec-len"), sym("result")], 0]])).is_none() {
+                                                                                        if al_truthy(xao_user_struct_ret_p_with_eff(vec![sym("router"), sym("!e")], None, ep_e)) {
+                                                                                            if al_truthy(xao_user_struct_ret_p_with_eff(vec![sym("pipe"), sym("i64"), sym("!e")], None, ep_e)) {
+                                                                                                if al_truthy(xao_user_struct_ret_p_with_eff(vec![vec![sym("router"), sym("!e")], vec![sym("not"), vec![sym("null"), sym("result")]]], None, ep_e)) {
+                                                                                                    (
+                                                                                                        (!(head(xao_parse_program("(def f ((v (i64-vec 4))) -> (i64-vec 4) (->> v))"))).is_none()) &&
+                                                                                                        (
+                                                                                                            (!(head(xao_parse_program("(def f ((v (i64-vec 4))) -> ((i64-vec 4) (> (i64-vec-len result) 0)) (->> v))"))).is_none()) &&
+                                                                                                            (
+                                                                                                                (head(xao_parse_program("(def f ((v (i64-vec 4))) -> ((i64-vec 4) (->>)) v)"))).is_none() &&
+                                                                                                                (head(xao_parse_program("(def (f !e) ((r (Router !e))) -> ((Router !e) (->>)) !e r)"))).is_none()
+                                                                                                            )
+                                                                                                        )
+                                                                                                    )
                                                                                                 } else {
                                                                                                     None
                                                                                                 }
@@ -21890,21 +21872,36 @@ pub fn xao_run_self_test_in(tmp_dir: Val) -> Val {
             sym("i64"),
             sym("y")
         ]
-    ], laws), xao_st_check_opt("strength-reduce-8", vec![sym("fx*"), sym("x"), 8], vec![sym("fxshl"), sym("x"), 3], laws), xao_st_check_opt("strength-reduce-4-l", vec![sym("fx*"), 4, sym("x")], vec![sym("fxshl"), sym("x"), 2], laws), xao_st_check_opt("dead-branch-same", vec![
-        sym("let"),
-        vec![vec![sym("c"), 1]],
-        vec![sym("if"), sym("c"), vec![sym("+"), sym("a"), sym("b")], vec![sym("+"), sym("a"), sym("b")]]
-    ], vec![sym("let"), vec![vec![sym("c"), 1]], vec![sym("+"), sym("a"), sym("b")]], laws), xao_st_check_opt("dead-branch-const", vec![sym("if"), true, 1, vec![sym("if"), None, 2, 3]], 1, laws), xao_st_check_prog("keep-reverse-copies", "(def f (a b) (reverse (reverse (list a b))))", vec![
+    ], laws), xao_st_opt_list(vec![
+        vec!["strength-reduce-8", vec![sym("fx*"), sym("x"), 8], vec![sym("fxshl"), sym("x"), 3]],
+        vec!["strength-reduce-4-l", vec![sym("fx*"), 4, sym("x")], vec![sym("fxshl"), sym("x"), 2]],
+        vec![
+            "dead-branch-same",
+            vec![
+                sym("let"),
+                vec![vec![sym("c"), 1]],
+                vec![sym("if"), sym("c"), vec![sym("+"), sym("a"), sym("b")], vec![sym("+"), sym("a"), sym("b")]]
+            ],
+            vec![sym("let"), vec![vec![sym("c"), 1]], vec![sym("+"), sym("a"), sym("b")]]
+        ]
+    ], laws), xao_st_check_opt("dead-branch-const", vec![sym("if"), true, 1, vec![sym("if"), None, 2, 3]], 1, laws), xao_st_check_prog("keep-reverse-copies", "(def f (a b) (reverse (reverse (list a b))))", vec![
         vec![
             sym("def"),
             sym("f"),
             vec![sym("a"), sym("b")],
             vec![sym("reverse"), vec![sym("reverse"), vec![sym("list"), sym("a"), sym("b")]]]
         ]
-    ], laws), xao_st_kept("stream-fusion-car-cons-typed-any-kept", vec![sym("car"), vec![sym("cons"), vec![sym("append"), None, sym("xs")], sym("ys")]], laws), xao_st_check_opt("const-fold-fx", vec![sym("fx+"), vec![sym("fx*"), 3, 4], vec![sym("fx-"), 10, 5]], 17, laws), xao_st_kept("side-effect-mul-zero", vec![sym("*"), vec![sym("print"), 1], 0], laws), xao_st_kept("side-effect-if-same", vec![sym("if"), vec![sym("print"), 1], sym("a"), sym("a")], laws), xao_st_kept("side-effect-distrib", vec![
-        sym("+"),
-        vec![sym("*"), vec![sym("print"), 1], sym("b")],
-        vec![sym("*"), vec![sym("print"), 1], sym("c")]
+    ], laws), xao_st_kept("stream-fusion-car-cons-typed-any-kept", vec![sym("car"), vec![sym("cons"), vec![sym("append"), None, sym("xs")], sym("ys")]], laws), xao_st_check_opt("const-fold-fx", vec![sym("fx+"), vec![sym("fx*"), 3, 4], vec![sym("fx-"), 10, 5]], 17, laws), xao_st_kept_list(vec![
+        cons("side-effect-mul-zero", vec![sym("*"), vec![sym("print"), 1], 0]),
+        cons("side-effect-if-same", vec![sym("if"), vec![sym("print"), 1], sym("a"), sym("a")]),
+        cons(
+            "side-effect-distrib",
+            vec![
+                sym("+"),
+                vec![sym("*"), vec![sym("print"), 1], sym("b")],
+                vec![sym("*"), vec![sym("print"), 1], sym("c")]
+            ]
+        )
     ], laws), xao_st_test_custom_laws(laws, tmp_dir), xao_st_test_tampered(laws), xao_st_e2e_parity(laws, tmp_dir), xao_st_test_soundness(laws), xao_st_test_emit_lean_proof(laws), xao_st_test_sprint234(laws), xao_st_test_parallel_parity(laws), xao_st_check_prog("par-let-no-ast-corrupt", "(def f () (par-let ((car (cons 1 2))) (let ((y 1)) y)))", vec![
         vec![
             sym("def"),
@@ -23056,5 +23053,7 @@ pub fn al_toplevel() {
         rxs_total(vec![cons(sym("xs"), sym("total"))]),
         rab_total(vec![cons(sym("a"), sym("total")), cons(sym("b"), sym("total"))])
     ), xao_def_law(add_zero_r, None, x(), (x + 0), x, None, None, rx_fix), xao_def_law(add_zero_l, None, x(), (0 + x), x, None, None, rx_fix), xao_def_law(sub_zero_r, None, x(), (x - 0), x, None, None, rx_fix), xao_def_law(sub_self, None, x(), (x - x), 0, x(), None, rx_tint), xao_def_law(mul_one_r, None, x(), (x * 1), x, None, None, rx_fix), xao_def_law(mul_one_l, None, x(), (1 * x), x, None, None, rx_fix), xao_def_law(mul_zero_r, None, x(), (x * 0), 0, x(), None, rx_tint), xao_def_law(mul_zero_l, None, x(), (0 * x), 0, x(), None, rx_tint), xao_def_law(add_sub_cancel, None, x(y), ((x - y) + y), x, y(), None, rxy_fix_int), xao_def_law(sub_add_cancel, None, x(y), ((x + y) - y), x, y(), None, rxy_fix_int), xao_def_law(fxadd_zero_r, None, x(), al_wrap((x + 0)), x, None, None, rx_fix), xao_def_law(fxadd_zero_l, None, x(), al_wrap((0 + x)), x, None, None, rx_fix), xao_def_law(fxsub_zero_r, None, x(), al_wrap((x - 0)), x, None, None, rx_fix), xao_def_law(fxsub_self, None, x(), al_wrap((x - x)), 0, x(), None, rx_tfix), xao_def_law(fxadd_sub_cancel, None, x(y), al_wrap((al_wrap((x - y)) + y)), x, y(), None, rxy_fix), xao_def_law(fxsub_add_cancel, None, x(y), al_wrap((al_wrap((x + y)) - y)), x, y(), None, rxy_fix), xao_def_law(fxmul_one_r, None, x(), al_wrap((x * 1)), x, None, None, rx_fix), xao_def_law(fxmul_one_l, None, x(), al_wrap((1 * x)), x, None, None, rx_fix), xao_def_law(fxmul_zero_r, None, x(), al_wrap((x * 0)), 0, x(), None, rx_tfix), xao_def_law(fxmul_zero_l, None, x(), al_wrap((0 * x)), 0, x(), None, rx_tfix), xao_def_law(fxmul_2_r, None, x(), al_wrap((x * 2)), al_wrap((x << 1))), xao_def_law(fxmul_4_r, None, x(), al_wrap((x * 4)), al_wrap((x << 2))), xao_def_law(fxmul_8_r, None, x(), al_wrap((x * 8)), al_wrap((x << 3))), xao_def_law(fxmul_2_l, None, x(), al_wrap((2 * x)), al_wrap((x << 1))), xao_def_law(fxmul_4_l, None, x(), al_wrap((4 * x)), al_wrap((x << 2))), xao_def_law(fxmul_8_l, None, x(), al_wrap((8 * x)), al_wrap((x << 3))), xao_def_law(fxand_zero_r, None, x(), (x & 0), 0, x(), None, rx_tfix), xao_def_law(fxand_zero_l, None, x(), (0 & x), 0, x(), None, rx_tfix), xao_def_law(fxor_zero_r, None, x(), (x | 0), x, None, None, rx_fix), xao_def_law(fxor_zero_l, None, x(), (0 | x), x, None, None, rx_fix), xao_def_law(fxxor_zero_r, None, x(), (x ^ 0), x, None, None, rx_fix), xao_def_law(fxxor_zero_l, None, x(), (0 ^ x), x, None, None, rx_fix), xao_def_law(fxxor_self, None, x(), (x ^ x), 0, x(), None, rx_tfix), xao_def_law(fxshl_zero, None, x(), al_wrap((x << 0)), x, None, None, rx_fix), xao_def_law(fxshr_zero, None, x(), (x >> 0), x, None, None, rx_fix), xao_def_law(add_comm, true, x(y), (x + y), (y + x), x(y), x(y), rxy_tint, rxy_tint), xao_def_law(add_assoc, true, x(y, z), ((x + y) + z), (x + (y + z)), x(y, z), x(y, z), rxyz_tint, rxyz_tint), xao_def_law(mul_comm, true, x(y), (x * y), (y * x), x(y), x(y), rxy_tint, rxy_tint), xao_def_law(mul_distrib, true, x(y, z), (x * (y + z)), ((x * y) + (x * z)), x(y, z), x(y, z), rxyz_tint, rxyz_tint), xao_def_law(fxadd_comm, true, x(y), al_wrap((x + y)), al_wrap((y + x)), x(y), x(y), rxy_tfix, rxy_tfix), xao_def_law(fxadd_assoc, true, x(y, z), al_wrap((al_wrap((x + y)) + z)), al_wrap((x + al_wrap((y + z)))), x(y, z), x(y, z), rxyz_tfix, rxyz_tfix), xao_def_law(fxmul_comm, true, x(y), al_wrap((x * y)), al_wrap((y * x)), x(y), x(y), rxy_tfix, rxy_tfix), xao_def_law(fxmul_distrib, true, x(y, z), al_wrap((x * al_wrap((y + z)))), al_wrap((al_wrap((x * y)) + al_wrap((x * z)))), x(y, z), x(y, z), rxyz_tfix, rxyz_tfix), xao_def_law(if_true, None, a(b), (if true { a } else { b }), a), xao_def_law(if_false, None, a(b), (if al_truthy(None) { a } else { b }), b), xao_def_law(if_same, None, c(a), (if al_truthy(c) { a } else { a }), a, c(a), None, rc_total), xao_def_law(and_true, None, x(), (if true { x } else { None }), x), xao_def_law(and_false, None, x(), (if al_truthy(None) { x } else { None }), None), xao_def_law(or_false, None, x(), (if al_truthy(None) { None } else { x }), x), xao_def_law(or_true, None, x(), (if true { true } else { x }), true), xao_def_law(append_nil_l, None, xs(), append(None, xs), xs, None, None, rxs_total), xao_def_law(car_cons, None, a(b), head(cons(a, b)), a, b(), None, rab_total), xao_def_law(cdr_cons, None, a(b), tail(cons(a, b)), b, a(), None, rab_total));
+    xao_define_cost_relax(xao_cost_relax_all, _bangi64_vec, true);
+    xao_define_cost_relax(xao_cost_relax_sparse, xao_uniq_sparse_costs, None);
 }
 
