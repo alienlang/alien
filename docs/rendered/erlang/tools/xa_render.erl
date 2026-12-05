@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 1522 fns, 0 structs | 106 effectful]
-% effects: sys-exec=54, spawn=1
+% [Alien pure view (erlang) | 1677 fns, 0 structs | 108 effectful]
+% effects: sys-exec=55, spawn=1
 -module(alien_mod).
--export([xar_write_stdout/1, xar_write_stderr/1, xar_err/1, xar_rev_append/2, xar_append_fast/2, xar_map_list_loop/3, xar_map_list/2, xar_all_p/2, xar_proper_list_len_loop/2, xar_proper_list_len/1, xar_proper_list_p/1, xar_ms_since/1, xar_format_ms/1, xar_regular_file_p/1, xar_safe_unlink/1, xar_path_join/2, xar_count_lines_loop/4, xar_count_lines/1, xar_str_contains_p/2, xar_spaces_loop/2, xar_indent/1, xar_indent2/1, xar_lang_indent/2, xar_lang_unit/1, xar_indent_cont_loop/6, xar_indent_cont/2, xar_list_needs_wrap_p/3, xar_fmt_delim_items_loop/4, xar_fmt_delim/6, xar_fmt_bin_chain_loop/5, xar_fmt_bin_chain/4, xar_has_depth0_nl_loop/6, xar_wrap_py_cond/1, xar_hex_nibble/1, xar_escape_ctrl/1, xar_escape_str_loop/5, xar_escape_str/1, xar_cont_p/5, xar_utf8_seq_len/3, xar_bad_byte_esc/2, xar_ascii_scan4/3, xar_find_non_ascii/3, xar_find_non_ascii_tail/3, xar_fix_bytes/2, xar_list_to_set_loop/2, xar_list_to_set/1, xar_vec_to_list_loop/3, xar_vec_to_list/1, xar_compact_str_loop/6, xar_sanitize_comment_loop/6, xar_sanitize_comment/2, xar_annotate_line/2, xar_skip_shebang/2, xar_skip_ws/3, xar_find_bs_before/3, xar_bar_end/3, xar_atom_end/4, xar_vl_list/2, xar_vl_vec/3, xar_vl/1, xar_lc_first/1, xar_has_vec_loop/1, xar_parse_lisp/1, xar_kw_py/0, xar_kw_js/0, xar_kw_rust/0, xar_kw_map/1, xar_is_alnum_or_under/1, xar_cap_cc/1, xar_is_camel/1, xar_san_special/3, xar_san_loop/7, xar_fix_ident_head/2, xar_last_slash_loop/4, xar_split_dot_loop/5, xar_fmt_mod_segs/4, xar_fmt_mod_path/3, xar_kw_lang_from_map/1, xar_sanitize_ident/3, xar_qual_prefix_ok/3, xar_top_slash_sym_p/2, xar_sanitize_ident_base/3, xar_pascal_loop/5, xar_pascal_ident/2, xar_mod_flat_segs_loop/4, xar_mod_pascal_segs_loop/3, xar_mod_flat_pfx/3, xar_mod_pascal_pfx/2, xar_inline_mod_p/2, xar_inline_mod_root_p/2, xar_ts_resolve_alias_pfx/3, xar_mod_has_def_p/3, xar_mod_has_type_p/3, xar_top_type_p/2, xar_resolve_mod_sym/4, xar_lookup_pascal_in/5, xar_lookup_pascal/3, xar_env_empty/1, xar_env_empty_s/2, xar_env_rmap/1, xar_env_used/1, xar_env_kw/1, xar_env_curmod/1, xar_env_aliases/1, xar_env_unqual/1, xar_env_with_mod/4, xar_env_with_used/2, xar_merge_used_loop/2, xar_env_fresh_loop/4, xar_env_alloc/4, xar_env_loc_marks_loop/2, xar_env_loc_marks/1, xar_env_alloc_wild/4, xar_env_lookup_in/4, xar_env_lookup/3, xar_env_lookup_str/3, xar_mangle_bases/4, xar_mangle_fresh/4, xar_mangle_assign/6, xar_mangle_reserved/1, xar_internal_names/0, xar_mangle_marks/2, xar_user_defs_loop/2, xar_qual_mods_loop/2, xar_mangle_marks_pfx/3, xar_mangle_bases_and_map/5, xar_mangle_assign2/10, xar_mark_internal/2, xar_top_slash_mark_one/3, xar_top_slash_field_marks/4, xar_top_slash_marks_loop/3, xar_top_slash_marks/2, xar_synth_ctor_names/3, xar_name_set/2, xar_build_mangle/3, xar_merge_map/2, xar_merge_keys/3, xar_stbl_kw/2, xar_pascal_key_p/1, xar_pascal_ulow/2, xar_pascal_collect/4, xar_pascal_fresh/4, xar_pascal_assign/4, xar_pascal_apply/3, xar_fix_pascal_collisions/1, xar_strip_bang/1, xar_ty_is_unique_p/1, xar_ty_unique_base/1, xar_tparam_strs/2, xar_split_type_hdr/1, xar_all_syms_p/1, xar_fn_hdr_p/1, xar_split_fn_hdr/1, xar_stbl_with_tpset/2, xar_stbl_with_evset/2, xar_cur_evset/1, xar_eff_tpset/2, xar_stbl_rust_dyn/2, xar_tparam_fresh/3, xar_disambig_tparams_loop/6, xar_eff_var_str_p/1, xar_partition_tparams_loop/3, xar_partition_tparams/1, xar_value_tparams/1, xar_bang_sym_p/1, xar_bang_sym_name/1, xar_cap_type_arg_p/1, xar_evset_eff_arg_p/3, xar_eff_type_arg_p/3, xar_strip_eff_args_loop/4, xar_any_eff_shaped_arg_p/1, xar_strip_eff_type_args/4, xar_vec_len_lit/1, xar_vec_tail_len/1, xar_prim_vec_len/1, xar_prim_vec_head_p/1, xar_len_cmt/1, xar_prim_vec_elem/2, xar_go_prim_vec_elem/1, xar_cpp_prim_vec_elem/1, xar_erl_prim_vec_elem/1, xar_disambig_tparams/3, xar_known_prim_type_p/1, xar_all_tparams_has_p/2, xar_resolve_type_tparams/3, xar_has_zero_type_in_ctx_p/3, xar_is_type_expr_list_ctx_p/4, xar_is_type_expr_ctx_p/4, xar_is_type_expr_in_p/3, xar_is_type_expr_p/2, xar_split_typed_param/1, xar_split_typed_item/1, xar_split_let_lhs/1, xar_paren_close_idx/4, xar_paren_wrapped_p/1, xar_flatten_or_args_loop/2, xar_flatten_or_args/1, xar_ty_nil_member_p/1, xar_or_split_nil_loop/3, xar_ty_opt_p/1, xar_canon_or_nil_ty/1, xar_type_alias_target/3, xar_expand_ty_alias/4, xar_dedup_strs_loop/3, xar_dedup_strs/1, xar_strip_blk_cmts/1, xar_strip_blk_cmts_list/2, xar_render_type_list_in/6, xar_render_type_list/5, xar_ts_fn_args_loop/3, xar_render_type_in/5, xar_render_type/4, xar_tparam_strs_to_set/2, xar_struct_fields_ctx/4, xar_struct_fields_with/3, xar_struct_fields/2, xar_field_names_loop/2, xar_split_contracts_loop/4, xar_cap_name_valid_p/1, xar_cap_sym_valid_p/1, xar_cap_sym_valid_ev_p/2, xar_cap_list_valid_p/1, xar_cap_list_valid_ev_p/2, xar_cap_spec_valid_p/1, xar_cap_spec_valid_ev_p/2, xar_eff_sym_valid_p/1, xar_eff_spec_valid_p/1, xar_cap_spec_pure_p/1, xar_split_defun_cap_ev/2, xar_split_defun_cap/1, xar_fmt_cap_spec_list/2, xar_fmt_cap_spec/1, xar_split_ret_refinement_tp/4, xar_split_ret_refinement_ctx/3, xar_split_ret_refinement/2, xar_split_defun_body/1, xar_split_defun_parts_ev/2, xar_split_defun_parts_ex/1, xar_split_defun_parts/1, xar_push_list_rev/2, xar_is_io_builtin_p/1, xar_prescan_expr_loop/6, xar_data_fields_have_name_p/3, xar_data_variants_have_field_p/3, xar_data_pick_dtag_loop/3, xar_data_pick_dtag/1, xar_data_self_flags/3, xar_scan_decl_cases/1, xar_doc_strip_semi/3, xar_doc_strip_cr/3, xar_doc_divider_loop/4, xar_doc_add_comment_line/4, xar_doc_blank_loop/3, xar_doc_blank_line_p/1, xar_doc_trim_head/1, xar_doc_finalize/1, xar_doc_put/3, xar_doc_skip_ws/5, xar_scan_docblocks_loop/11, xar_scan_docblocks/1, xar_pascal_base_for/2, xar_add_tparams_map/2, xar_mod_add_defs_list/2, xar_mod_add_struct_def_names/3, xar_mod_add_data_var_defs/2, xar_mod_add_variant_field_defs/3, xar_prescan_mod_exps/3, xar_mod_put_def/3, xar_prescan_data_variants/5, xar_prescan_type_hdrs_loop/4, xar_mod_ctx_empty/1, xar_mod_ctx_add_only/3, xar_mod_ctx_add_all_mod/3, xar_mod_ctx_add_only_keys/3, xar_mod_ctx_apply_import/3, xar_prescan_type_fields_loop/4, xar_prescan_param_preds/2, xar_prescan_top_loop_mod/13, xar_prescan_varfns_loop/3, xar_lambda_rest_k/1, xar_prescan_lamvars_put/3, xar_prescan_lamvars_binds/2, xar_prescan_lamvars_params/2, xar_prescan_lamvars_push/2, xar_prescan_lamvars_loop/2, xar_lamvar_call_k/2, xar_sized_vec_push/2, xar_sized_vec_form_p/2, xar_prescan_sized_vec_loop/2, xar_prescan_top_loop/11, xar_prescan_with_cases/2, xar_prescan/1, xar_format_effects/1, xar_render_py_tvar_names/2, xar_render_py_tvar_lines/3, xar_render_banner/2, xar_lit_nil/1, xar_lit_true/1, xar_lit_false/1, xar_render_int_lit/2, xar_bool_head_p/1, xar_static_bool_p/2, xar_truthy_call/2, xar_not_str/2, xar_cond_op/2, xar_render_cond_list/5, xar_cmp_head_p/1, xar_wrap_al_bool/2, xar_raw_bool_call_p/2, xar_py_num_eq_chain/2, xar_render_raw_bool_call/6, xar_render_cond/4, xar_atom_expr_p/1, xar_all_static_bool_p/2, xar_fmt_cond_expr/4, xar_andor_value_str/9, xar_render_andor_tail/5, xar_render_andor/5, xar_fx_wrap/1, xar_fx_wrap_op_p/1, xar_helper_names/0, xar_helpers_used_loop/3, xar_prelude_py/1, xar_prelude_js/2, xar_prelude_rust/1, xar_drop_name/2, xar_render_prelude/2, xar_wrap_recv/1, xar_f64_lit/2, xar_num_lit/2, xar_finite_f64_p/1, xar_render_quote_list/3, xar_fold_cons_pair/2, xar_render_quote/2, xar_render_qq_list/7, xar_render_qq/5, xar_render_expr_list/5, xar_infix_op/2, xar_render_infix/5, xar_render_helper_fold/3, xar_render_infix_raw/5, xar_render_cond_expr_loop/4, xar_render_progn_expr/4, xar_py_bind_unique/4, xar_py_let_expr_prep/6, xar_py_fmt_iife_lambda/3, xar_py_let_expr/4, xar_py_letstar_expr/4, xar_py_mvlet_expr/5, xar_case_default_p/1, xar_case_keys/1, xar_py_case_key_cond/3, xar_py_case_key_checks/4, xar_py_case_expr_loop/4, xar_fmt_untyped_params/4, xar_any_nonnull_p/1, xar_fmt_ts_lambda_params/4, xar_fmt_rust_lambda_params/4, xar_render_lambda_expr/5, xar_render_compound_expr/4, xar_render_map_pairs/3, xar_render_map_expr/4, xar_wrap_rust_box_args/3, xar_special_head_p/1, xar_thread_bad_head_p/1, xar_thread_step_ok_p/1, xar_thread_used_loop/2, xar_thread_fresh/3, xar_thread_apply_step/2, xar_desugar_thread_steps/6, xar_desugar_thread/2, xar_py_float_vals/3, xar_render_builtin_expr/4, xar_varfn_fixed_k/3, xar_rust_pack_args_loop/3, xar_rust_pack_args/2, xar_varfn_call_k/4, xar_resolve_adt_var_bare/3, xar_adt_var_qual_p/4, xar_resolve_adt_var/3, xar_adt_ctor_head_p/3, xar_adt_zero_field_in_p/3, xar_adt_zero_field_p/2, xar_stbl_resolve_key/3, xar_stbl_has_in_p/3, xar_stbl_get_fields_in/3, xar_stbl_has_p/2, xar_stbl_get_fields/2, xar_render_expr/4, xar_pat_expr_cond_in/4, xar_pat_expr_cond/3, xar_pat_or_cond_in/5, xar_pat_list_cond_in/4, xar_pat_vec_cond_in/7, xar_pat_struct_fields_cond_in/6, xar_pat_struct_cond_in/6, xar_pat_collect_binds_in/6, xar_pat_collect_list_binds_in/6, xar_pat_collect_vec_binds_in/7, xar_pat_collect_struct_binds_in/7, xar_pat_bind_vars_in/4, xar_pats_bind_vars_in/4, xar_map_same_keys_loop/2, xar_map_same_keys_p/2, xar_or_same_vars_loop/4, xar_or_same_vars_in_p/3, xar_shared_add_vars/3, xar_pat_has_or_binds_in_p/3, xar_pats_has_or_binds_in_p/3, xar_pat_cart_prepend_one/3, xar_pat_cart_prepend/3, xar_pat_expand_args/3, xar_pat_wrap_head/3, xar_pat_expand_or_list/4, xar_pat_expand_ors_in/3, xar_or_plain_clauses/3, xar_negate_cond_list/3, xar_prepend_prev_negs/3, xar_split_match_clause/1, xar_split_recv_clauses/2, xar_pat_is_adt_in_p/3, xar_pats_any_adt_in_p/3, xar_match_adt_in_p/3, xar_match_adt_p/2, xar_py_wrap_pat_guard/4, xar_py_match_expr_or_alts/9, xar_py_match_expr_loop/5, xar_py_recv_match_expr/3, xar_py_wrap_pat_binds/4, xar_py_pat_binds_prep/4, xar_py_pat_is_var_in_p/3, xar_py_pat_has_binds_in_p/3, xar_py_pats_any_bind_in_p/3, xar_py_cons_flatten/4, xar_py_pat_can_match_in_p/4, xar_py_pats_can_match_in_p/4, xar_py_pats_can_match_or_in_p/4, xar_py_pats_no_quote_p/1, xar_py_match_all_ok_loop/4, xar_py_match_all_ok_in_p/3, xar_py_fresh_temp/2, xar_str_list_has_p/2, xar_py_star_norm_lines/3, xar_py_star_guard_args/2, xar_py_compile_pat_in/7, xar_py_compile_pat_list_in/8, xar_py_compile_pat/5, xar_render_py_match_clauses/7, xar_js_pat_cond_in/5, xar_js_pat_cond/4, xar_js_pat_or_in/6, xar_js_pat_list_in/5, xar_js_pat_vec_in/8, xar_js_pat_struct_fields_in/7, xar_js_pat_struct_in/7, xar_rust_and_parts/1, xar_rust_keep_nontrivial/2, xar_rust_pat_cond_in/4, xar_rust_pat_or_in/5, xar_rust_pat_list_in/4, xar_rust_pat_vec_in/7, xar_rust_pat_struct_fields_in/6, xar_rust_pat_struct_in/6, xar_emit_pat_binds/5, xar_collect_guard_bind_parts/5, xar_render_guard_with_binds/5, xar_if_pat_cond/6, xar_render_if_match_or_guarded/14, xar_fmt_if_hdr/4, xar_render_js_ret_match_clauses/8, xar_render_if_match_clauses/10, xar_rust_pat_ok_in_p/4, xar_rust_pats_ok_in_p/4, xar_rust_match_all_ok_in_p/3, xar_rust_compile_pat_in/4, xar_rust_struct_pat_items/7, xar_rust_compile_struct_pat/7, xar_rust_compile_pat_list_in/5, xar_rust_compile_pat/3, xar_render_rust_match_clauses/8, xar_emit_ret_str/4, xar_emit_pass/3, xar_unwrap_fn_type/1, xar_fmt_rust_closure_params/3, xar_render_rust_typed_lambda/6, xar_render_let_rhs/6, xar_render_let_type/5, xar_let_prep_loop/7, xar_emit_let_line/6, xar_emit_let_bnds/4, xar_letstar_emit_loop/6, xar_fill_default_tys/3, xar_mvlet_bind_loop/6, xar_emit_mvlet/6, xar_render_if_chain/10, xar_render_cond_chain/8, xar_py_lit_key_p/1, xar_py_lit_keys_p/1, xar_py_case_match_ok_p/1, xar_py_lit_pat_str/1, xar_py_lit_pat_list/2, xar_render_py_case_match/7, xar_render_case_if/9, xar_case_if_cond/6, xar_js_switch_labels/4, xar_render_js_switch/8, xar_py_case_no_num_key_p/1, xar_py_case_no_num_keys_p/1, xar_py_case_match_safe_p/1, xar_render_case_stmt/7, xar_rust_lit_pat_str/1, xar_rust_lit_pat_list/2, xar_render_rust_case_match/7, xar_render_match_clauses_on_var/8, xar_render_match_stmt/7, xar_render_recv_match_stmt/6, xar_stmts_any_need_block_p/2, xar_stmt_needs_block_p/2, xar_render_stmts/7, xar_rest_elem_ty/3, xar_bind_typed_params_rest/9, xar_bind_typed_params_ex/8, xar_bind_typed_params_loop/6, xar_bind_params/4, xar_fmt_py_params_ex/4, xar_fmt_py_params/3, xar_fmt_js_params/3, xar_fmt_ts_params_ex/4, xar_fmt_ts_params/3, xar_fmt_rust_params_ex/4, xar_fmt_rust_params/3, xar_make_ens_env/2, xar_ctx_add_kv_loop/4, xar_env_to_mod_ctx/1, xar_env_add_only/3, xar_env_add_keys/3, xar_add_used_idents/4, xar_ts_bind_only_rmap/5, xar_env_apply_import/4, xar_render_contract_asserts/6, xar_jsdoc_contract_tags/6, xar_js_jsdoc_tags/7, xar_render_decreases_comments/5, xar_render_cap_comment/2, xar_render_uniq_comment/2, xar_bind_defun_params_keep_used/5, xar_render_defun_env_ex/6, xar_render_defun_env/5, xar_render_defun/4, xar_prep_struct_fields_in/7, xar_prep_struct_fields/6, xar_pascal_tparams/3, xar_render_defstruct_env/4, xar_rust_ctor_params/3, xar_rust_struct_ctor/7, xar_render_defstruct/3, xar_py_struct_fields/3, xar_js_struct_assigns/2, xar_ts_struct_fields/3, xar_rust_struct_fields/3, xar_render_export/2, xar_export_names/2, xar_prep_data_fields_in/9, xar_prep_data_fields/8, xar_ts_data_fields/3, xar_js_data_fields/3, xar_js_data_jsdoc/5, xar_py_data_has_self_p/3, xar_render_data_py_in/9, xar_render_data_py/8, xar_render_data_rust_in/8, xar_render_data_rust/7, xar_render_data_ts_in/10, xar_render_data_ts/9, xar_render_data_js_in/10, xar_render_data_js/9, xar_render_data_env/4, xar_render_data/3, xar_render_type_alias_env/4, xar_indent_lines_loop/6, xar_indent_block/2, xar_parse_import_opts/5, xar_san_sym_list/4, xar_ts_fmt_only_specs_seen/5, xar_ts_fmt_only_specs/4, xar_ts_render_ext_import_seen/3, xar_render_import_in/3, xar_render_import/2, xar_wrap_rust_mods/3, xar_collect_mod_flat_defs/5, xar_collect_top_defs_loop/5, xar_seed_def_names_loop/5, xar_env_seed_top_defs/3, xar_docblock_form_p/1, xar_render_doc_prefix_loop/4, xar_render_doc_jsdoc_body/2, xar_render_docblock_lines/2, xar_render_docblock_for/5, xar_ts_ext_import_p/2, xar_ts_hoist_mod_imports/5, xar_render_module_env/7, xar_ts_fresh_imp_id/3, xar_ts_seed_id_list/2, xar_ts_seed_data_variants/4, xar_ts_seed_top_taken/4, xar_ts_prescan_only_ids/4, xar_ts_prescan_imports_loop/4, xar_ts_prescan_imports/2, xar_render_module/4, xar_ffi_rust_ty/1, xar_ffi_fmt_params_loop/4, xar_ffi_cfn_ty_p/1, xar_ffi_cfn_member_tys/3, xar_ffi_cfn_text/2, xar_ffi_cb_sig_text/2, xar_ffi_cb_norm_expr/1, xar_ffi_cb_norm_list/2, xar_ffi_cb_rev_onto/2, xar_ffi_cb_any_p/1, xar_ffi_cb_norm_forms/1, xar_ffi_arg_names_loop/4, xar_ffi_ret_name/1, xar_render_extern_c/3, xar_render_export_c/3, xar_top_decl_form_p/1, xar_render_top_form_env/8, xar_render_top_form/3, xar_render_top_loop_env_full/11, xar_render_top_loop_env_seen/10, xar_render_top_loop_env/9, xar_render_top_loop/5, xar_compact_rename_builtin/1, xar_compact_bind_sym/2, xar_compact_bind_lhs/2, xar_compact_bind_params/2, xar_compact_params_list_ctx/5, xar_compact_params_list/3, xar_compact_bind_var_list/2, xar_compact_pat_bind_list/2, xar_compact_pat_bind/2, xar_compact_expr_list_ctx/5, xar_compact_expr_list/3, xar_compact_let_bnds_ctx/6, xar_compact_letstar_bnds_ctx/5, xar_compact_cond_clauses_ctx/5, xar_compact_case_clauses_ctx/5, xar_compact_match_clauses_ctx/5, xar_compact_recv_clauses_ctx/5, xar_compact_ret_rest_tp_ev/6, xar_compact_ret_rest_tp/5, xar_compact_ret_rest_ctx/4, xar_compact_ret_rest/2, xar_compact_qq_ctx/5, xar_compact_expr_ctx/4, xar_compact_expr/2, xar_compact_top_form_ctx_b/4, xar_compact_top_form_ctx/3, xar_compact_top_form/1, xar_compact_forms_ctx_loop/5, xar_compact_forms_ctx/4, xar_compact_forms/2, xar_fmt_collect_list/2, xar_fmt_push_rev_elems/2, xar_fmt_compact_flat_loop/2, xar_fmt_compact_flat/1, xar_fmt_compact_has_empty_bindlist_p/1, xar_fmt_compact_params/1, xar_fmt_compact_items/4, xar_fmt_compact_binding/2, xar_fmt_compact_bindings/4, xar_fmt_compact_clause/2, xar_fmt_compact_clauses/4, xar_fmt_compact_defun/3, xar_fmt_compact_let/3, xar_fmt_compact_bind/3, xar_fmt_compact_if/2, xar_fmt_compact_node/2, xar_fmt_compact_top_loop/4, xar_render_compact/3, xar_cs_rename_builtin/1, xar_cs_add_struct_fields/3, xar_cs_add_data_fields/3, xar_cs_add_data_variants/2, xar_cs_add_sym_list/2, xar_cs_collect_topfns_loop/2, xar_cs_collect_topfns/1, xar_cs_skip_str_esc/3, xar_cs_skip_str/3, xar_cs_bar_name_loop/4, xar_cs_bar_tok_p/3, xar_cs_decode_sym/3, xar_cs_bindable_sym/3, xar_cs_apply_pending_loop/3, xar_cs_apply_pending/3, xar_cs_bump/1, xar_cs_close_frame/1, xar_cs_push_open/2, xar_cs_emit/5, xar_cs_handle_atom/9, xar_cs_loop_ann/10, xar_cs_loop/8, xar_compact_src_rewrite_opts/3, xar_compact_src_rewrite/2, xar_render_compact_src/3, xar_mnorm_variants/2, xar_mnorm_variant_names/2, xar_mnorm_alt_vars/3, xar_mnorm_alt_vars_list/3, xar_mnorm_check_pat/2, xar_mnorm_check_pats/2, xar_mnorm_check_alts/3, xar_mnorm_ctor/2, xar_mnorm_disjoint_p/3, xar_mnorm_seq_kind_p/2, xar_mnorm_disjoint_list_p/3, xar_mnorm_alts_disjoint_p/2, xar_mnorm_disjoint_all_p/3, xar_mnorm_bad_or_p/4, xar_mnorm_bad_or_list_p/4, xar_mnorm_clauses/4, xar_mnorm_match_form/3, xar_mnorm_forms/2, xar_py_ident_span_p/3, xar_py_has_param_ann_loop/3, xar_py_needs_future_ann_p/2, xar_render_program_with_cases/5, xar_render_program_dispatch/5, xar_render_program_src/4, xar_render_program/3, xar_go_tabs_loop/2, xar_go_indent/1, xar_go_hex_byte/1, xar_go_esc_ascii/1, xar_go_escape_str_loop/5, xar_go_escape_str/1, xar_go_fix_utf8_loop/5, xar_go_fix_utf8/1, xar_go_kw_map/0, xar_go_helper_names/0, xar_go_internal_names/0, xar_go_san_special/1, xar_go_san_loop/5, xar_go_all_under_p/3, xar_go_fix_head/2, xar_go_fmt_mod_segs/3, xar_go_fmt_mod_path/2, xar_go_sanitize_ident_base/2, xar_go_sanitize_ident/2, xar_go_pascal_ident/2, xar_go_ucfirst/1, xar_go_field_name/2, xar_go_user_defs_loop/2, xar_go_mangle_bases_and_map/4, xar_go_mangle_assign2/8, xar_go_build_mangle/2, xar_go_stbl_kw/1, xar_go_detect_sole_mod/1, xar_go_last_dot_seg/1, xar_go_pkg_clean_loop/4, xar_go_pkg_name/2, xar_go_sole_mod_p/2, xar_go_mod_flat_segs/3, xar_go_mod_flat_pfx/2, xar_go_mod_pascal_segs/3, xar_go_mod_pascal_pfx/2, xar_go_env_empty/1, xar_go_env_alloc/2, xar_go_env_alloc_wild/2, xar_go_lookup_pascal/4, xar_go_env_lookup/3, xar_go_add_used_idents/3, xar_go_env_apply_import/3, xar_go_collect_mod_flat_defs/5, xar_go_collect_top_defs/5, xar_go_seed_def_names/5, xar_go_env_seed_top_defs/3, xar_go_render_type_list/6, xar_go_render_type_tp/5, xar_go_render_type/4, xar_go_render_ret_type_tp/5, xar_go_render_ret_type/4, xar_go_multi_ret_ty_p/1, xar_go_any_tuple/2, xar_go_expr_values_arity/1, xar_go_body_values_arity/1, xar_go_int_lit/1, xar_go_f64_lit/1, xar_go_num_lit/1, xar_go_fold_cons/2, xar_go_render_quote_list/2, xar_go_render_quote/1, xar_go_render_qq_list/5, xar_go_render_qq/4, xar_go_wrap_recv/1, xar_go_render_cond_list/4, xar_go_render_cond/3, xar_go_render_andor/4, xar_go_infix_op/1, xar_go_cmp_op_p/1, xar_go_render_cmp_chain/3, xar_go_render_infix_raw/4, xar_go_render_infix/4, xar_go_render_expr_list/4, xar_go_render_map_pairs/2, xar_go_render_map_expr/3, xar_go_struct_lit_fields/4, xar_go_adt_vname/4, xar_go_extract_targs/2, xar_go_render_adt_lit_ty/5, xar_go_render_adt_lit/4, xar_go_render_call_args/5, xar_go_special_head_p/1, xar_go_compound_form_p/1, xar_go_render_iife/3, xar_go_render_lambda_expr/4, xar_go_render_ret_expr/3, xar_go_render_user_call/4, xar_go_render_builtin_expr/3, xar_go_render_expr/3, xar_go_pat_or/5, xar_go_pat_list/4, xar_go_pat_vec/7, xar_go_scrut_is_struct_p/3, xar_go_single_adt_p/3, xar_go_pat_struct_fields/9, xar_go_pat_struct_name/5, xar_go_pat_struct/6, xar_go_pat_quote_eq/2, xar_go_pat_cond/4, xar_go_pat_collect_list_binds/5, xar_go_pat_collect_vec_binds/6, xar_go_pat_collect_struct_binds/9, xar_go_pat_collect_binds/5, xar_go_pat_struct_fields_direct/6, xar_go_pat_collect_struct_binds_direct/6, xar_go_match_struct_pat_info/4, xar_go_emit_pat_binds/4, xar_go_guard_bind_stmts/3, xar_go_render_guard_with_binds/4, xar_go_emit_nil_fallback/3, xar_go_render_ret_match_or_guarded/14, xar_go_render_ret_match_clauses/9, xar_go_render_match_or_guarded/14, xar_go_render_match_clauses/10, xar_go_call_stmt_p/1, xar_go_emit_ret_str/4, xar_go_emit_pass/3, xar_go_emit_let_line/5, xar_go_let_prep_loop/5, xar_go_emit_let_bnds/3, xar_go_letstar_emit_loop/5, xar_go_mvlet_bind_loop/4, xar_go_emit_mvlet/5, xar_go_render_if_chain/10, xar_go_render_cond_chain/8, xar_go_switch_keys_list/2, xar_go_render_switch_clauses/8, xar_go_render_case_stmt/7, xar_go_render_match_stmt/7, xar_go_render_recv_match_stmt/6, xar_go_render_stmts/7, xar_go_bind_params_loop/8, xar_go_bind_params/4, xar_go_record_param_types/3, xar_go_fmt_params/4, xar_go_render_contract_asserts/5, xar_go_render_contract_comments/5, xar_go_render_defun_env/4, xar_go_pascal_tparams/3, xar_go_fmt_tparams_decl/2, xar_go_fmt_tparams_use/1, xar_go_prep_struct_fields/10, xar_go_struct_field_lines/3, xar_go_ctor_params/3, xar_go_ctor_inits/3, xar_go_render_defstruct_env/3, xar_go_render_data_variants/9, xar_go_render_data_env/3, xar_go_render_type_alias_env/3, xar_go_render_import/2, xar_go_render_module_env/6, xar_go_render_top_form/7, xar_go_render_top_loop/8, xar_go_prelude_code/1, xar_go_render_prelude/1, xar_go_render_banner/2, xar_go_extract_param_tys/3, xar_go_prescan_data_variants/9, xar_go_prescan_extras/4, xar_render_go_program_full/4, xar_render_go_program/3, xar_render_go_program_src/3, xar_erl_kw/0, xar_erl_bifs/0, xar_erl_helper_names/0, xar_erl_is_lower/1, xar_erl_is_upper/1, xar_erl_is_digit/1, xar_erl_low_cc/1, xar_erl_hex_esc/1, xar_erl_escape_quoted_loop/6, xar_erl_escape_str/1, xar_erl_escape_atom_q/1, xar_erl_bare_atom_chars_p/3, xar_erl_bare_atom_p/2, xar_fnv1a_loop/4, xar_hash_hex8/1, xar_utf8_safe_cut/2, xar_erl_atom_utf8_len/4, xar_erl_atom_utf8_cut/5, xar_erl_cap_atom/2, xar_erl_atom_lit/2, xar_erl_san_atom_loop/4, xar_erl_fix_atom_head/2, xar_erl_san_atom_base/2, xar_erl_mod_segs_loop/3, xar_erl_mod_atom/2, xar_erl_mangle_bases_and_map/4, xar_erl_mangle_assign2/8, xar_erl_mark_bifs/2, xar_erl_collect_all_udefs/2, xar_erl_build_mangle/2, xar_erl_atom_ident/2, xar_erl_var_loop/5, xar_erl_var_base/1, xar_erl_env_make/8, xar_erl_env_rmap/1, xar_erl_env_used/1, xar_erl_env_kw/1, xar_erl_env_curmod/1, xar_erl_env_aliases/1, xar_erl_env_unqual/1, xar_erl_env_funs/1, xar_erl_env_vars/1, xar_erl_env_with_used/2, xar_erl_env_with_mod/4, xar_erl_fresh_var_loop/3, xar_erl_alloc_var/2, xar_erl_fresh_tmp/2, xar_erl_find_char_loop/4, xar_erl_fix_float_str/1, xar_erl_f64_lit/1, xar_erl_num_lit/1, xar_erl_annotate_line/1, xar_erl_detect_single_mod_loop/2, xar_erl_single_mod/1, xar_erl_is_single_mod_p/2, xar_erl_flat_fn_name/4, xar_erl_count_params_loop/3, xar_fn_fixed_arity/3, xar_erl_bind_params_ex/8, xar_erl_render_type_list/5, xar_erl_resolve_type_atom/3, xar_erl_tvar_name/1, xar_erl_render_type/4, xar_erl_collect_funs_loop/8, xar_erl_add_seen_list/2, xar_erl_resolve_call_target/3, xar_erl_lookup_fun_entry/3, xar_erl_lookup_var_macro/3, xar_erl_pack_var_args/3, xar_erl_pack_rest_args/2, xar_erl_lookup_var_def/2, xar_erl_adt_tag/2, xar_erl_struct_rec_name/3, xar_erl_quote_list/3, xar_erl_render_quote/2, xar_erl_qq_list_has_splice_p/1, xar_erl_qq_plain_list/5, xar_erl_qq_splice_parts/5, xar_erl_render_qq_depth/4, xar_erl_render_qq/3, xar_erl_static_bool_p/2, xar_erl_all_static_bool_p/2, xar_erl_guard_args_safe_in_p/3, xar_erl_guard_safe_in_p/3, xar_erl_guard_safe_p/2, xar_erl_cond_list/4, xar_erl_cond/3, xar_erl_guard_expr_list/4, xar_erl_guard_expr/3, xar_erl_pat_expand_list/2, xar_erl_pat_expand_list_alts/4, xar_erl_expand_or_list/2, xar_erl_expand_or_pat/1, xar_erl_prepend_head/3, xar_erl_pat_list/6, xar_erl_pat_struct_fields/8, xar_erl_render_pat/5, xar_erl_expr_list/4, xar_erl_fold_bin/3, xar_erl_fold_cmp/3, xar_erl_infix_op/1, xar_erl_cmp_op/1, xar_erl_render_seq_items/5, xar_erl_render_body/5, xar_erl_let_prep/6, xar_erl_render_let/7, xar_erl_letstar_loop/5, xar_erl_render_letstar/6, xar_erl_bind_vars_loop/3, xar_erl_render_mvlet/7, xar_erl_fmt_branch/4, xar_erl_render_if/6, xar_erl_render_cond_loop/4, xar_erl_fmt_delim/5, xar_erl_render_andor/5, xar_erl_case_guard_list/4, xar_erl_render_case_clauses/6, xar_erl_render_case/5, xar_erl_pat_is_wild_p/4, xar_erl_render_match_alts/10, xar_erl_render_match_clauses/7, xar_erl_render_match_on_var/6, xar_erl_render_match/5, xar_erl_find_wild_clause/4, xar_erl_render_recv_alts/10, xar_erl_render_recv_clauses/7, xar_erl_render_recv_match/4, xar_erl_map_pairs/2, xar_erl_render_spawn/3, xar_erl_expr/5, xar_erl_call_expr/5, xar_erl_render_asserts/5, xar_erl_render_decreases/4, xar_erl_fmt_spec_params/2, xar_erl_has_any_type_p/1, xar_erl_render_defun/7, xar_erl_struct_field_pairs/3, xar_erl_pair_cdrs/2, xar_erl_struct_ctor_args/4, xar_erl_struct_field_helpers/8, xar_erl_render_struct/5, xar_erl_data_var_type/4, xar_erl_data_field_types/5, xar_erl_data_variants_types/5, xar_erl_tparams_vars/2, xar_erl_render_data/5, xar_erl_prim_type_p/1, xar_erl_builtin_type_set/0, xar_erl_tparams_dup_p/2, xar_erl_tvar_used_list_p/2, xar_erl_tvar_used_p/2, xar_erl_alias_tparams_vars/3, xar_erl_type_safe_list_p/5, xar_erl_type_safe_p/5, xar_erl_collect_type_aliases_loop/8, xar_erl_filter_safe_once/5, xar_erl_compute_safe_types/3, xar_erl_finalize_safe_types/4, xar_erl_render_type_alias/6, xar_erl_env_apply_import/3, xar_erl_render_forms_loop/12, xar_erl_helpers_used/1, xar_erl_render_helpers/1, xar_render_erl_program_docs/4, xar_render_erl_program/3, xar_cpp_spaces_loop/2, xar_cpp_indent/1, xar_cpp_oct_byte/1, xar_cpp_esc_ascii/1, xar_cpp_bidi_len/3, xar_cpp_oct_span/4, xar_cpp_escape_str_loop/6, xar_cpp_escape_str/1, xar_cpp_ends_with_bs_p/2, xar_cpp_sanitize_comment_loop/6, xar_cpp_sanitize_comment/2, xar_cpp_render_doc_prefix_loop/2, xar_cpp_render_docblock_for/4, xar_cpp_annotate_line/1, xar_cpp_fix_utf8/1, xar_cpp_kw_map/0, xar_cpp_helper_names/0, xar_cpp_internal_names/0, xar_cpp_all_under_p/3, xar_cpp_no_dunder_loop/5, xar_cpp_fix_head/2, xar_cpp_fmt_mod_segs/3, xar_cpp_fmt_mod_path/2, xar_cpp_sanitize_ident_base/2, xar_cpp_sanitize_ident/2, xar_cpp_pascal_ident/2, xar_cpp_decl_pascal/4, xar_cpp_user_defs_loop/2, xar_cpp_top_slash_defs_loop/3, xar_cpp_mangle_bases_and_map/4, xar_cpp_mangle_assign2/8, xar_cpp_build_mangle/2, xar_cpp_stbl_kw/1, xar_cpp_fn_name_for/3, xar_cpp_env_empty/1, xar_cpp_env_alloc/2, xar_cpp_env_alloc_wild/2, xar_cpp_lookup_pascal/4, xar_cpp_env_lookup/3, xar_cpp_add_used_idents/3, xar_cpp_env_apply_import/3, xar_cpp_collect_top_defs/4, xar_cpp_seed_def_names/4, xar_cpp_env_seed_top_defs/2, xar_cpp_tparam_fresh/2, xar_cpp_add_str_set/2, xar_cpp_disambig_tparams_loop/5, xar_cpp_disambig_tparams/5, xar_cpp_render_type_list/6, xar_cpp_render_type_tp/5, xar_cpp_render_type/4, xar_cpp_render_ret_type_tp/5, xar_cpp_render_ret_type/4, xar_cpp_multi_ret_ty_p/1, xar_cpp_tuple_alval_loop/2, xar_cpp_fmt_tparams_decl_opts/3, xar_cpp_fmt_tparams_decl/2, xar_cpp_fmt_tparams_use/1, xar_cpp_resolve_alias_loop/4, xar_cpp_resolve_alias/3, xar_cpp_split_targs_loop/6, xar_cpp_trim_spaces_l/3, xar_cpp_trim_spaces_r/3, xar_cpp_trim_spaces/1, xar_cpp_split_targs/1, xar_cpp_tuple_elem_tys/1, xar_cpp_in_fn_p/1, xar_cpp_cap_ref/1, xar_cpp_cap_val/1, xar_cpp_stbl_in_fn/1, xar_cpp_keyword_sym_p/1, xar_cpp_int_lit/1, xar_cpp_f64_lit/1, xar_cpp_fold_cons/2, xar_cpp_render_quote_list/2, xar_cpp_render_quote/1, xar_cpp_render_qq_list/5, xar_cpp_render_qq/4, xar_cpp_wrap_recv/1, xar_cpp_static_bool_p/3, xar_cpp_all_static_bool_p/3, xar_cpp_alien_ty_is_list_p/3, xar_cpp_expr_is_list_p/3, xar_cpp_render_cond_list/4, xar_cpp_render_cond/3, xar_cpp_render_andor/4, xar_cpp_infix_op/1, xar_cpp_cmp_op_p/1, xar_cpp_all_atoms_p/1, xar_cpp_render_cmp_chain/3, xar_cpp_cmp_bind_loop/5, xar_cpp_render_cmp_chain_safe/5, xar_cpp_render_infix/4, xar_cpp_render_expr_list/4, xar_cpp_render_map_pairs/2, xar_cpp_render_map_expr/3, xar_cpp_adt_vname/4, xar_cpp_extract_targs/2, xar_cpp_short_type_name/1, xar_cpp_last_colons/4, xar_cpp_type_matches_p/2, xar_cpp_extract_targs_any/2, xar_cpp_default_targs_loop/2, xar_cpp_zip_tmap/3, xar_cpp_render_adt_fields/8, xar_cpp_render_adt_lit_ty/5, xar_cpp_render_adt_lit/4, xar_cpp_env_for_callee_mod/3, xar_cpp_ty_mentions_tpset_p/2, xar_cpp_render_call_args/7, xar_cpp_expr_is_boxed_p/3, xar_cpp_try_struct_acc/4, xar_cpp_try_type_pred/4, xar_cpp_special_head_p/1, xar_cpp_compound_form_p/1, xar_cpp_render_iife_ret/5, xar_cpp_render_iife/3, xar_cpp_mutates_outer_p/3, xar_cpp_param_raw_set/3, xar_cpp_render_lambda_expr/4, xar_cpp_static_int_expr_p/2, xar_cpp_static_ty/3, xar_cpp_ternary_same_kind_p/4, xar_cpp_render_tuple_args/5, xar_cpp_render_typed_expr/4, xar_cpp_render_ret_expr/3, xar_cpp_binding_ty/2, xar_cpp_dyn_alias_p/2, xar_cpp_ret_needs_narrow_p/5, xar_cpp_pack_args_loop/3, xar_cpp_pack_args/2, xar_cpp_render_user_call/4, xar_cpp_render_index_call/5, xar_cpp_render_builtin_expr/3, xar_cpp_render_expr/3, xar_cpp_pat_or/5, xar_cpp_pat_list/4, xar_cpp_pat_vec/7, xar_cpp_scrut_is_struct_p/3, xar_cpp_scrut_is_variant_p/4, xar_cpp_single_adt_p/3, xar_cpp_pat_struct_name/5, xar_cpp_field_access/4, xar_cpp_pat_field_boxed_p/4, xar_cpp_pat_struct_fields_direct/7, xar_cpp_pat_struct/6, xar_cpp_pat_quote_eq/2, xar_cpp_pat_cond/4, xar_cpp_pat_collect_list_binds/5, xar_cpp_pat_collect_vec_binds/6, xar_cpp_pat_collect_struct_binds_direct/8, xar_cpp_pat_collect_binds/5, xar_cpp_under_prefixed_p/1, xar_cpp_emit_pat_binds/6, xar_cpp_match_struct_pat_info/4, xar_cpp_flatten_ws_loop/8, xar_cpp_flatten_ws/1, xar_cpp_render_guard_with_binds/4, xar_cpp_emit_nil_fallback/5, xar_cpp_render_match_or_guarded/15, xar_cpp_match_has_guard_p/1, xar_cpp_render_match_clauses_loop/10, xar_cpp_render_match_clauses/8, xar_cpp_collect_muts/2, xar_cpp_sym_mut_in_p/2, xar_cpp_emit_ret_str/4, xar_cpp_emit_let_line/7, xar_cpp_expr_is_opt_call_p/3, xar_cpp_let_prep_loop/6, xar_cpp_emit_let_bnds/3, xar_cpp_letstar_emit_loop/6, xar_cpp_mvlet_bind_loop/7, xar_cpp_any_true_p/1, xar_cpp_emit_void_lines/3, xar_cpp_emit_mvlet_direct/7, xar_cpp_scalar_lit_p/1, xar_cpp_emit_mvlet/5, xar_cpp_wrapped_parens_loop/6, xar_cpp_strip_outer_parens/1, xar_cpp_render_if_chain/10, xar_cpp_render_cond_chain/8, xar_cpp_case_keys_int_p/2, xar_cpp_case_all_int_p/3, xar_cpp_switch_case_labels/3, xar_cpp_split_case_default/2, xar_cpp_render_switch_clauses_opt/10, xar_cpp_case_if_cond/3, xar_cpp_render_case_if_clauses/9, xar_cpp_static_int_key_p/4, xar_cpp_render_case_stmt/7, xar_cpp_render_match_stmt/7, xar_cpp_render_recv_match_stmt/6, xar_cpp_render_stmts/7, xar_cpp_raw_param_names_loop/3, xar_cpp_bind_params_loop/8, xar_cpp_bind_params/4, xar_cpp_record_param_types/3, xar_cpp_record_param_lists/5, xar_cpp_fmt_params/4, xar_cpp_fmt_params_def_loop/6, xar_cpp_fmt_params_def/6, xar_cpp_render_contract_asserts/5, xar_cpp_render_contract_comments/5, xar_cpp_clauses_values_arity/2, xar_cpp_expr_values_arity/1, xar_cpp_body_values_arity/1, xar_cpp_render_defun_proto/4, xar_cpp_collect_qq_refs_in/4, xar_cpp_collect_form_refs_in/3, xar_cpp_collect_form_refs/2, xar_cpp_collect_muts_and_used/4, xar_cpp_is_fn_or_macro_p/1, xar_cpp_fn_form_info/1, xar_cpp_collect_struct_fwds_loop/6, xar_cpp_collect_fwd_decls_loop/9, xar_cpp_render_defun_env/4, xar_cpp_prep_struct_fields/10, xar_cpp_struct_field_lines/3, xar_cpp_ctor_params/3, xar_cpp_ctor_inits/2, xar_cpp_render_defstruct_env/5, xar_cpp_data_decl_names/7, xar_cpp_ty_refs_set_p/2, xar_cpp_ty_list_refs_set_p/2, xar_cpp_collect_ty_refs/3, xar_cpp_collect_ty_list_refs/3, xar_cpp_collect_fields_ty_refs/3, xar_cpp_collect_variants_ty_refs/3, xar_cpp_fields_ref_self_p/2, xar_cpp_data_is_self_rec_p/2, xar_cpp_data_variant_types/8, xar_cpp_render_data_fwd_decls/8, xar_cpp_render_data_variants/11, xar_cpp_render_data_env/5, xar_cpp_render_type_alias_env/3, xar_cpp_render_import/2, xar_cpp_scope_last_defs/8, xar_cpp_mod_local_vals/2, xar_cpp_expr_refs_outer_p/3, xar_cpp_mod_refs_outer_p/2, xar_cpp_type_decl_form_p/1, xar_cpp_find_fwd_types/8, xar_cpp_mark_undef_refs/4, xar_cpp_emit_fwd_types_loop/7, xar_cpp_partition_scope/6, xar_cpp_diff_sets/3, xar_cpp_render_module_p1/6, xar_cpp_render_pass1/13, xar_cpp_add_member_refs/2, xar_cpp_collect_mod_needed_protos/7, xar_cpp_emit_split_mod_fwds/7, xar_cpp_render_module_p2/4, xar_cpp_render_pass2/9, xar_cpp_render_scope/6, xar_cpp_render_module_env/6, xar_cpp_prelude_code/1, xar_cpp_ident_byte_p/1, xar_cpp_scan_ident_end/3, xar_cpp_scan_al_loop/5, xar_cpp_scan_altypes_loop/5, xar_cpp_render_prelude/1, xar_cpp_has_in_either/3, xar_cpp_render_includes/2, xar_cpp_render_banner/1, xar_cpp_record_decl_type/3, xar_cpp_extract_field_tys/2, xar_cpp_prescan_struct_accs/6, xar_cpp_put_pred/4, xar_cpp_prescan_scope_types/2, xar_cpp_prescan_data_variants/10, xar_cpp_prescan_extras_loop/7, xar_cpp_prescan_extras/5, xar_render_cpp_program_full/4, xar_render_cpp_program/3, xar_render_cpp_program_src/3, xar_st_report/3, xar_exec_file_p/1, xar_trusted_sys_path_p/1, xar_which_loop/2, xar_which_local/1, xar_py310_ok_p/1, xar_which_py_loop/3, xar_which_py/0, xar_which/1, xar_trusted_cached_tool_p/2, xar_cache_dir_safe_p/1, xar_write_tool_cache/3, xar_which_cached/2, xar_td_of/1, xar_skip_td_of/1, xar_skip/3, xar_count_nl/3, xar_skip_count/1, xar_okstr/2, xar_preflight_td/1, xar_preflight/0, xar_validate_py/1, xar_validate_js/1, xar_validate_ts/1, xar_validate_rust/2, xar_validate_go/1, xar_validate_erl/2, xar_validate_cpp/1, xar_compile_run_cpp/4, xar_st_synthetic_src/0, xar_trim_ws_end/2, xar_trim/1, xar_make_temp_dir/0, xar_rm_temp_dir/1, xar_st_synthetic/1, xar_st_effects_pure_by_default/1, xar_st_mini_alien/1, xar_st_typed_hints/1, xar_st_compact/0, xar_st_contracts/1, xar_st_adt_and_decreases/1, xar_st_security_fixes/1, xar_st_sprint234/1, xar_st_fid_src/0, xar_st_fidelity/1, xar_st_cf_kept/1, xar_st_cf_safe/1, xar_st_compact_fidelity/0, xar_st_mod_scope_and_refinements/1, xar_st_float_src/0, xar_st_float_literals/1, xar_st_float_check/5, xar_st_js_ints/1, xar_st_bytes_case/1, xar_st_shadowing/1, xar_st_thread_last/1, xar_rc_snippets/0, xar_rc_same/2, xar_rc_check/1, xar_rc_check_all/2, xar_rc_corpus_path/0, xar_rc_py_def_names/4, xar_rc_distinct_p/2, xar_st_reader_parity/1, xar_st_render_py/1, xar_st_run_py/5, xar_st_fix3/1, xar_st_sym_case/1, xar_st_docblocks/1, xar_st_go_check_one/3, xar_st_go/1, xar_st_erl/1, xar_st_compact_shadow_kept_p/1, xar_st_containers_and_helpers/1, xar_st_r4_10_match/1, xar_st_render_raises_p/2, xar_st_render_raises_all_p/2, xar_st_else_or_patterns/1, xar_st_r4_11_sem/1, xar_st_rev_parity/1, xar_st_sol_5_compact/0, xar_st_wave2_edge_checks/1, xar_st_wave2_typing/1, xar_st_sol_1_shebang_eof/1, xar_st_neon_n23_n24_n25/1, xar_st_t7_types_all_langs/1, xar_st_max_line_len_loop/4, xar_st_readable_multiline/1, xar_st_r17_improper_case_ok/2, xar_st_check_erl_str/2, xar_st_neon_r1_r9/1, xar_st_run_erl/5, xar_st_repeat_a/2, xar_st_neon_r10_r17/1, xar_st_neon_r1_r17/1, xar_st_repeat_byte/3, xar_st_neon_adv_h1_h6/1, xar_st_neon_adv_m1_l2/1, xar_st_neon_adv_extra/1, xar_st_neon_adv_12/1, xar_st_render_all7/2, xar_st_validate_all7/4, xar_st_w8_slash_adt_ok/1, xar_st_w8_slash_mod_ok/2, xar_st_w8_ctor_mangle/1, xar_st_w8_bug_render/1, xar_st_t9a_src/0, xar_st_t9a_rs_src/0, xar_st_t9a_rs_shim/0, xar_st_t9a_py_tail/0, xar_st_t9a_js_tail/0, xar_st_t9a_py_ok/1, xar_st_t9a_js_ok/1, xar_st_t9a_ts_ok/1, xar_st_t9a_rs_ok/1, xar_st_t9a_go_ok/1, xar_st_t9a_erl_ok/1, xar_st_t9a_cpp_extra_src/0, xar_st_t9a_cpp_ok/2, xar_st_t9a_cmp_ok/2, xar_st_t9a_types_all_langs/1, xar_st_cpp_check_one/3, xar_st_cpp/1, xar_st_t9a_fix_src/0, xar_st_t9a_fix_rs_src/0, xar_st_t9a_fix_or_src/0, xar_st_t9a_fix_py_tail/0, xar_st_t9a_fix_js_tail/0, xar_st_t9a_fix_py_ok/1, xar_st_t9a_fix_js_ok/1, xar_st_t9a_fix_ts_ok/1, xar_st_t9a_fix_rs_ok/2, xar_st_t9a_fix_go_ok/1, xar_st_t9a_fix_erl_ok/1, xar_st_t9a_fix_cpp_ok/1, xar_st_t9a_fixes/1, xar_st_cpp_nest_acc/2, xar_st_cpp_regress/1, xar_st_t9b_src/0, xar_st_t9b_rs_src/0, xar_st_t9b_py_tail/0, xar_st_t9b_js_tail/0, xar_st_t9b_py_ok/1, xar_st_t9b_js_ok/1, xar_st_t9b_ts_ok/1, xar_st_t9b_rs_ok/2, xar_st_t9b_go_ok/1, xar_st_t9b_erl_ok/1, xar_st_t9b_cpp_ok/1, xar_st_t9b_cmp_ok/2, xar_st_t9b_ext_src/0, xar_st_t9b_ext_view/3, xar_st_t9b_ext_ok/0, xar_st_t9b_types_all_langs/1, xar_st_run_one/2, xar_st_worker/3, xar_st_spawn_workers/5, xar_st_dispatch_init/4, xar_st_pool_loop/5, xar_strip_nl1/1, xar_st_collect/6, xar_run_self_test/0, xar_print_help/0, xar_norm_lang/1, xar_default_opts/0, xar_take_str/4, xar_parse_args_loop/2, xar_format_stats/6, xar_run_render_file/1, xar_digits_only_p/3, xa_cli_main/0]).
+-export([xar_write_stdout/1, xar_write_stderr/1, xar_err/1, xar_rev_append/2, xar_append_fast/2, xar_map_list_loop/3, xar_map_list/2, xar_all_p/2, xar_filter_loop/3, xar_filter/2, xar_proper_list_len_loop/2, xar_proper_list_len/1, xar_proper_list_p/1, xar_ms_since/1, xar_format_ms/1, xar_regular_file_p/1, xar_safe_unlink/1, xar_path_join/2, xar_count_lines_loop/4, xar_count_lines/1, xar_str_contains_p/2, xar_spaces_loop/2, xar_indent/1, xar_indent2/1, xar_lang_indent/2, xar_lang_unit/1, xar_indent_cont_loop/6, xar_indent_cont/2, xar_list_needs_wrap_p/3, xar_fmt_delim_items_loop/4, xar_fmt_delim/6, xar_fmt_bin_chain_loop/5, xar_fmt_bin_chain/4, xar_has_depth0_nl_loop/6, xar_wrap_py_cond/1, xar_hex_nibble/1, xar_escape_ctrl/1, xar_escape_str_loop/5, xar_escape_str/1, xar_cont_p/5, xar_utf8_seq_len/3, xar_bad_byte_esc/2, xar_ascii_scan4/3, xar_find_non_ascii/3, xar_find_non_ascii_tail/3, xar_fix_bytes/2, xar_list_to_set_loop/2, xar_list_to_set/1, xar_vec_to_list_loop/3, xar_vec_to_list/1, xar_compact_str_loop/6, xar_sanitize_comment_loop/6, xar_sanitize_comment/2, xar_annotate_line/2, xar_skip_shebang/2, xar_skip_ws/3, xar_find_bs_before/3, xar_bar_end/3, xar_atom_end/4, xar_vl_list/2, xar_vl_vec/3, xar_vl/1, xar_lc_first/1, xar_has_vec_loop/1, xar_parse_lisp/1, xar_kw_py/0, xar_kw_js/0, xar_kw_rust/0, xar_kw_map/1, xar_is_alnum_or_under/1, xar_cap_cc/1, xar_is_camel/1, xar_san_special/3, xar_san_loop/7, xar_fix_ident_head/2, xar_last_slash_loop/4, xar_split_dot_loop/5, xar_fmt_mod_segs/4, xar_fmt_mod_path/3, xar_kw_lang_from_map/1, xar_sanitize_ident/3, xar_qual_prefix_ok/3, xar_top_slash_sym_p/2, xar_sanitize_ident_base/3, xar_pascal_loop/5, xar_pascal_ident/2, xar_mod_flat_segs_loop/4, xar_mod_pascal_segs_loop/3, xar_mod_flat_pfx/3, xar_mod_pascal_pfx/2, xar_inline_mod_p/2, xar_inline_mod_root_p/2, xar_ts_resolve_alias_pfx/3, xar_mod_has_def_p/3, xar_mod_has_type_p/3, xar_top_type_p/2, xar_resolve_mod_sym/4, xar_lookup_pascal_in/5, xar_lookup_pascal/3, xar_env_empty/1, xar_env_empty_s/2, xar_env_rmap/1, xar_env_used/1, xar_env_kw/1, xar_env_curmod/1, xar_env_aliases/1, xar_env_unqual/1, xar_env_with_mod/4, xar_env_with_used/2, xar_merge_used_loop/2, xar_env_fresh_loop/4, xar_env_alloc/4, xar_env_loc_marks_loop/2, xar_env_loc_marks/1, xar_env_alloc_wild/4, xar_env_lookup_in/4, xar_env_lookup/3, xar_env_lookup_str/3, xar_mangle_bases/4, xar_mangle_fresh/4, xar_mangle_assign/6, xar_mangle_reserved/1, xar_internal_names/0, xar_mangle_marks/2, xar_user_defs_loop/2, xar_qual_mods_loop/2, xar_mangle_marks_pfx/3, xar_mangle_bases_and_map/5, xar_mangle_assign2/10, xar_mark_internal/2, xar_top_slash_mark_one/3, xar_top_slash_field_marks/4, xar_top_slash_marks_loop/3, xar_top_slash_marks/2, xar_synth_ctor_names/3, xar_name_set/2, xar_build_mangle/3, xar_merge_map/2, xar_merge_keys/3, xar_stbl_kw/2, xar_pascal_key_p/1, xar_pascal_ulow/2, xar_pascal_collect/4, xar_pascal_fresh/4, xar_pascal_assign/4, xar_pascal_apply/3, xar_fix_pascal_collisions/1, xar_strip_bang/1, xar_ty_is_unique_p/1, xar_ty_unique_base/1, xar_tparam_elt_name/1, xar_sym_raw_strs/2, xar_tparam_elt_constraints/1, xar_tparam_strs/2, xar_split_type_hdr/1, xar_all_syms_p/1, xar_tparam_constrained_p/1, xar_fn_hdr_p/1, xar_hdr_constraints_loop/2, xar_hdr_constraints/1, xar_tparam_bounds/3, xar_any_bounds_p/1, xar_split_fn_hdr/1, xar_stbl_with_tpset/2, xar_bounds_add_traits/3, xar_stbl_bounds_map/4, xar_stbl_with_bounds/4, xar_cur_bound_tv/2, xar_stbl_with_evset/2, xar_cur_evset/1, xar_eff_tpset/2, xar_stbl_rust_dyn/2, xar_tparam_fresh/3, xar_disambig_tparams_loop/6, xar_eff_var_str_p/1, xar_partition_tparams_loop/3, xar_partition_tparams/1, xar_value_tparams/1, xar_trait_form_p/1, xar_trait_hdr/1, xar_trait_methods/1, xar_strip_rest_marker/2, xar_trait_method_parts/1, xar_impl_form_p/1, xar_impl_hdr/1, xar_impl_members/1, xar_ty_expr_label/1, xar_label_ident_loop/4, xar_label_ident/1, xar_impl_base_raw/2, xar_impl_member_rename/2, xar_impl_member_name/1, xar_impl_renamed_members/1, xar_param_syms/2, xar_make_forwarder_def/2, xar_trait_fwd_defs_loop/5, xar_trait_forwarder_defs/2, xar_trait_disp_defs_loop/5, xar_trait_dispatch_defs/2, xar_impl_expansion_defs/2, xar_expand_impl_forms/2, xar_def_sig_parts/1, xar_bang_sym_p/1, xar_bang_sym_name/1, xar_cap_type_arg_p/1, xar_evset_eff_arg_p/3, xar_eff_type_arg_p/3, xar_strip_eff_args_loop/4, xar_any_eff_shaped_arg_p/1, xar_strip_eff_type_args/4, xar_vec_len_lit/1, xar_vec_tail_len/1, xar_prim_vec_len/1, xar_prim_vec_head_p/1, xar_len_cmt/1, xar_prim_vec_elem/2, xar_go_prim_vec_elem/1, xar_cpp_prim_vec_elem/1, xar_erl_prim_vec_elem/1, xar_disambig_tparams/3, xar_known_prim_type_p/1, xar_all_tparams_has_p/2, xar_resolve_type_tparams/3, xar_has_zero_type_in_ctx_p/3, xar_is_type_expr_list_ctx_p/4, xar_is_type_expr_ctx_p/4, xar_is_type_expr_in_p/3, xar_is_type_expr_p/2, xar_split_typed_param/1, xar_split_typed_item/1, xar_split_let_lhs/1, xar_paren_close_idx/4, xar_paren_wrapped_p/1, xar_flatten_or_args_loop/2, xar_flatten_or_args/1, xar_ty_nil_member_p/1, xar_or_split_nil_loop/3, xar_ty_opt_p/1, xar_canon_or_nil_ty/1, xar_type_alias_target/3, xar_expand_ty_alias/4, xar_dedup_strs_loop/3, xar_dedup_strs/1, xar_strip_blk_cmts/1, xar_strip_blk_cmts_list/2, xar_render_type_list_in/6, xar_render_type_list/5, xar_ts_fn_args_loop/3, xar_render_type_in/5, xar_render_type/4, xar_tparam_strs_to_set/2, xar_struct_fields_ctx/4, xar_struct_fields_with/3, xar_struct_fields/2, xar_field_names_loop/2, xar_split_contracts_loop/4, xar_cap_name_valid_p/1, xar_cap_sym_valid_p/1, xar_cap_sym_valid_ev_p/2, xar_cap_list_valid_p/1, xar_cap_list_valid_ev_p/2, xar_cap_spec_valid_p/1, xar_cap_spec_valid_ev_p/2, xar_eff_sym_valid_p/1, xar_eff_spec_valid_p/1, xar_cap_spec_pure_p/1, xar_split_defun_cap_ev/2, xar_split_defun_cap/1, xar_fmt_cap_spec_list/2, xar_fmt_cap_spec/1, xar_split_ret_refinement_tp/4, xar_split_ret_refinement_ctx/3, xar_split_ret_refinement/2, xar_split_defun_body/1, xar_split_defun_parts_ev/2, xar_split_defun_parts_ex/1, xar_split_defun_parts/1, xar_push_list_rev/2, xar_is_io_builtin_p/1, xar_prescan_expr_loop/6, xar_data_fields_have_name_p/3, xar_data_variants_have_field_p/3, xar_data_pick_dtag_loop/3, xar_data_pick_dtag/1, xar_data_self_flags/3, xar_scan_decl_cases/1, xar_doc_strip_semi/3, xar_doc_strip_cr/3, xar_doc_divider_loop/4, xar_doc_add_comment_line/4, xar_doc_blank_loop/3, xar_doc_blank_line_p/1, xar_doc_trim_head/1, xar_doc_finalize/1, xar_doc_put/3, xar_doc_skip_ws/5, xar_scan_docblocks_loop/11, xar_scan_docblocks/1, xar_pascal_base_for/2, xar_add_tparams_map/2, xar_mod_add_defs_list/2, xar_mod_add_struct_def_names/3, xar_mod_add_data_var_defs/2, xar_mod_add_variant_field_defs/3, xar_prescan_mod_exps/3, xar_mod_put_def/3, xar_prescan_data_variants/5, xar_prescan_trait_methods/3, xar_prescan_trait/3, xar_prescan_impl_names/3, xar_prescan_impl/3, xar_trait_form_of/2, xar_trait_impls/2, xar_method_trait/2, xar_trait_owns_method_p/3, xar_trait_pascal/3, xar_prescan_type_hdrs_loop/4, xar_mod_ctx_empty/1, xar_mod_ctx_add_only/3, xar_mod_ctx_add_all_mod/3, xar_mod_ctx_add_only_keys/3, xar_mod_ctx_apply_import/3, xar_prescan_type_fields_loop/4, xar_prescan_param_preds/2, xar_prescan_top_loop_mod/13, xar_prescan_varfns_loop/3, xar_lambda_rest_k/1, xar_prescan_lamvars_put/3, xar_prescan_lamvars_binds/2, xar_prescan_lamvars_params/2, xar_prescan_lamvars_push/2, xar_prescan_lamvars_loop/2, xar_lamvar_call_k/2, xar_sized_vec_push/2, xar_sized_vec_form_p/2, xar_prescan_sized_vec_loop/2, xar_prescan_top_loop/11, xar_prescan_with_cases/2, xar_prescan/1, xar_format_effects/1, xar_render_py_tvar_names/2, xar_render_py_tvar_lines/3, xar_render_banner/2, xar_lit_nil/1, xar_lit_true/1, xar_lit_false/1, xar_render_int_lit/2, xar_bool_head_p/1, xar_static_bool_p/2, xar_truthy_call/2, xar_not_str/2, xar_cond_op/2, xar_render_cond_list/5, xar_cmp_head_p/1, xar_wrap_al_bool/2, xar_raw_bool_call_p/2, xar_py_num_eq_chain/2, xar_render_raw_bool_call/6, xar_render_cond/4, xar_atom_expr_p/1, xar_all_static_bool_p/2, xar_fmt_cond_expr/4, xar_andor_value_str/9, xar_render_andor_tail/5, xar_render_andor/5, xar_fx_wrap/1, xar_fx_wrap_op_p/1, xar_helper_names/0, xar_helpers_used_loop/3, xar_prelude_py/1, xar_prelude_js/2, xar_prelude_rust/1, xar_drop_name/2, xar_render_prelude/2, xar_wrap_recv/1, xar_f64_lit/2, xar_num_lit/2, xar_finite_f64_p/1, xar_render_quote_list/3, xar_fold_cons_pair/2, xar_render_quote/2, xar_render_qq_list/7, xar_render_qq/5, xar_render_expr_list/5, xar_infix_op/2, xar_render_infix/5, xar_render_helper_fold/3, xar_render_infix_raw/5, xar_render_cond_expr_loop/4, xar_render_progn_expr/4, xar_py_bind_unique/4, xar_py_let_expr_prep/6, xar_py_fmt_iife_lambda/3, xar_py_let_expr/4, xar_py_letstar_expr/4, xar_py_mvlet_expr/5, xar_case_default_p/1, xar_case_keys/1, xar_py_case_key_cond/3, xar_py_case_key_checks/4, xar_py_case_expr_loop/4, xar_fmt_untyped_params/4, xar_any_nonnull_p/1, xar_fmt_ts_lambda_params/4, xar_fmt_rust_lambda_params/4, xar_render_lambda_expr/5, xar_render_compound_expr/4, xar_render_map_pairs/3, xar_render_map_expr/4, xar_wrap_rust_box_args/3, xar_special_head_p/1, xar_thread_bad_head_p/1, xar_thread_step_ok_p/1, xar_thread_used_loop/2, xar_thread_fresh/3, xar_thread_apply_step/2, xar_desugar_thread_steps/6, xar_desugar_thread/2, xar_py_float_vals/3, xar_render_builtin_expr/4, xar_varfn_fixed_k/3, xar_rust_pack_args_loop/3, xar_rust_pack_args/2, xar_varfn_call_k/4, xar_resolve_adt_var_bare/3, xar_adt_var_qual_p/4, xar_resolve_adt_var/3, xar_adt_ctor_head_p/3, xar_adt_zero_field_in_p/3, xar_adt_zero_field_p/2, xar_stbl_resolve_key/3, xar_stbl_has_in_p/3, xar_stbl_get_fields_in/3, xar_stbl_has_p/2, xar_stbl_get_fields/2, xar_render_expr/4, xar_pat_expr_cond_in/4, xar_pat_expr_cond/3, xar_pat_or_cond_in/5, xar_pat_list_cond_in/4, xar_pat_vec_cond_in/7, xar_pat_struct_fields_cond_in/6, xar_pat_struct_cond_in/6, xar_pat_collect_binds_in/6, xar_pat_collect_list_binds_in/6, xar_pat_collect_vec_binds_in/7, xar_pat_collect_struct_binds_in/7, xar_pat_bind_vars_in/4, xar_pats_bind_vars_in/4, xar_map_same_keys_loop/2, xar_map_same_keys_p/2, xar_or_same_vars_loop/4, xar_or_same_vars_in_p/3, xar_shared_add_vars/3, xar_pat_has_or_binds_in_p/3, xar_pats_has_or_binds_in_p/3, xar_pat_cart_prepend_one/3, xar_pat_cart_prepend/3, xar_pat_expand_args/3, xar_pat_wrap_head/3, xar_pat_expand_or_list/4, xar_pat_expand_ors_in/3, xar_or_plain_clauses/3, xar_negate_cond_list/3, xar_prepend_prev_negs/3, xar_split_match_clause/1, xar_split_recv_clauses/2, xar_pat_is_adt_in_p/3, xar_pats_any_adt_in_p/3, xar_match_adt_in_p/3, xar_match_adt_p/2, xar_py_wrap_pat_guard/4, xar_py_match_expr_or_alts/9, xar_py_match_expr_loop/5, xar_py_recv_match_expr/3, xar_py_wrap_pat_binds/4, xar_py_pat_binds_prep/4, xar_py_pat_is_var_in_p/3, xar_py_pat_has_binds_in_p/3, xar_py_pats_any_bind_in_p/3, xar_py_cons_flatten/4, xar_py_pat_can_match_in_p/4, xar_py_pats_can_match_in_p/4, xar_py_pats_can_match_or_in_p/4, xar_py_pats_no_quote_p/1, xar_py_match_all_ok_loop/4, xar_py_match_all_ok_in_p/3, xar_py_fresh_temp/2, xar_str_list_has_p/2, xar_py_star_norm_lines/3, xar_py_star_guard_args/2, xar_py_compile_pat_in/7, xar_py_compile_pat_list_in/8, xar_py_compile_pat/5, xar_render_py_match_clauses/7, xar_js_pat_cond_in/5, xar_js_pat_cond/4, xar_js_pat_or_in/6, xar_js_pat_list_in/5, xar_js_pat_vec_in/8, xar_js_pat_struct_fields_in/7, xar_js_pat_struct_in/7, xar_rust_and_parts/1, xar_rust_keep_nontrivial/2, xar_rust_pat_cond_in/4, xar_rust_pat_or_in/5, xar_rust_pat_list_in/4, xar_rust_pat_vec_in/7, xar_rust_pat_struct_fields_in/6, xar_rust_pat_struct_in/6, xar_emit_pat_binds/5, xar_collect_guard_bind_parts/5, xar_render_guard_with_binds/5, xar_if_pat_cond/6, xar_render_if_match_or_guarded/14, xar_fmt_if_hdr/4, xar_render_js_ret_match_clauses/8, xar_render_if_match_clauses/10, xar_rust_pat_ok_in_p/4, xar_rust_pats_ok_in_p/4, xar_rust_match_all_ok_in_p/3, xar_rust_compile_pat_in/4, xar_rust_struct_pat_items/7, xar_rust_compile_struct_pat/7, xar_rust_compile_pat_list_in/5, xar_rust_compile_pat/3, xar_render_rust_match_clauses/8, xar_emit_ret_str/4, xar_emit_pass/3, xar_unwrap_fn_type/1, xar_fmt_rust_closure_params/3, xar_render_rust_typed_lambda/6, xar_render_let_rhs/6, xar_render_let_type/5, xar_let_prep_loop/7, xar_emit_let_line/6, xar_emit_let_bnds/4, xar_letstar_emit_loop/6, xar_fill_default_tys/3, xar_mvlet_bind_loop/6, xar_emit_mvlet/6, xar_render_if_chain/10, xar_render_cond_chain/8, xar_py_lit_key_p/1, xar_py_lit_keys_p/1, xar_py_case_match_ok_p/1, xar_py_lit_pat_str/1, xar_py_lit_pat_list/2, xar_render_py_case_match/7, xar_render_case_if/9, xar_case_if_cond/6, xar_js_switch_labels/4, xar_render_js_switch/8, xar_py_case_no_num_key_p/1, xar_py_case_no_num_keys_p/1, xar_py_case_match_safe_p/1, xar_render_case_stmt/7, xar_rust_lit_pat_str/1, xar_rust_lit_pat_list/2, xar_render_rust_case_match/7, xar_render_match_clauses_on_var/8, xar_render_match_stmt/7, xar_render_recv_match_stmt/6, xar_stmts_any_need_block_p/2, xar_stmt_needs_block_p/2, xar_render_stmts/7, xar_rest_elem_ty/3, xar_bind_typed_params_rest/9, xar_bind_typed_params_ex/8, xar_bind_typed_params_loop/6, xar_bind_params/4, xar_fmt_py_params_ex/4, xar_fmt_py_params/3, xar_fmt_js_params/3, xar_fmt_ts_params_ex/4, xar_fmt_ts_params/3, xar_fmt_rust_params_ex/4, xar_fmt_rust_params/3, xar_make_ens_env/2, xar_ctx_add_kv_loop/4, xar_env_to_mod_ctx/1, xar_env_add_only/3, xar_env_add_keys/3, xar_add_used_idents/4, xar_ts_bind_only_rmap/5, xar_env_apply_import/4, xar_render_contract_asserts/6, xar_jsdoc_contract_tags/6, xar_js_jsdoc_tags/7, xar_render_decreases_comments/5, xar_render_cap_comment/2, xar_render_uniq_comment/2, xar_bind_defun_params_keep_used/5, xar_render_defun_env_ex/6, xar_render_defun_env/5, xar_render_defun/4, xar_prep_struct_fields_in/7, xar_prep_struct_fields/6, xar_pascal_tparams/3, xar_render_defstruct_env/4, xar_rust_ctor_params/3, xar_rust_struct_ctor/7, xar_render_defstruct/3, xar_trait_tp_stbl/4, xar_trait_dflt_ty/1, xar_trait_params_str/4, xar_trait_method_sig/5, xar_trait_py_methods/5, xar_trait_js_methods/5, xar_trait_ts_methods/5, xar_trait_rust_methods/5, xar_trait_note/1, xar_bounds_join/5, xar_py_tgen/5, xar_br_tgen/6, xar_bounds_note/5, xar_multi_bound_p/1, xar_render_trait_env/4, xar_impl_ty_label/1, xar_impl_label/2, xar_render_impl_bodies/5, xar_render_impl_rust_items/4, xar_impl_fn_name/5, xar_impl_member_names/5, xar_impl_member_table/5, xar_impl_py_binds/2, xar_impl_obj_entries/2, xar_impl_is_last_p/2, xar_ident_like_p/1, xar_rust_clone_bound_args/2, xar_ty_head_label/1, xar_impl_type_test/4, xar_split_testable/5, xar_order_entries/3, xar_impl_has_member_p/2, xar_impl_entries_for/7, xar_trait_dispatch_idx_loop/3, xar_trait_dispatch_idx/2, xar_forwarder_params/7, xar_forwarder_clauses/5, xar_render_forwarder/5, xar_ts_any_params/2, xar_trait_method_lows/2, xar_render_trait_forwarders_loop/9, xar_render_trait_forwarders/4, xar_rust_trait_fwd_loop/8, xar_rust_generic_forwarder/7, xar_rust_concrete_forwarder/5, xar_rust_trait_forwarders/3, xar_trim_trailing_blank/1, xar_render_impl_env/4, xar_py_struct_fields/3, xar_js_struct_assigns/2, xar_ts_struct_fields/3, xar_rust_struct_fields/3, xar_render_export/2, xar_export_names/2, xar_prep_data_fields_in/9, xar_prep_data_fields/8, xar_ts_data_fields/3, xar_js_data_fields/3, xar_js_data_jsdoc/5, xar_py_data_has_self_p/3, xar_render_data_py_in/9, xar_render_data_py/8, xar_render_data_rust_in/8, xar_render_data_rust/7, xar_render_data_ts_in/10, xar_render_data_ts/9, xar_render_data_js_in/10, xar_render_data_js/9, xar_render_data_env/4, xar_render_data/3, xar_render_type_alias_env/4, xar_indent_lines_loop/6, xar_indent_block/2, xar_parse_import_opts/5, xar_san_sym_list/4, xar_ts_fmt_only_specs_seen/5, xar_ts_fmt_only_specs/4, xar_ts_render_ext_import_seen/3, xar_render_import_in/3, xar_render_import/2, xar_wrap_rust_mods/3, xar_collect_mod_flat_defs/5, xar_collect_top_defs_loop/5, xar_seed_def_names_loop/5, xar_env_seed_top_defs/3, xar_docblock_form_p/1, xar_render_doc_prefix_loop/4, xar_render_doc_jsdoc_body/2, xar_render_docblock_lines/2, xar_render_docblock_for/5, xar_ts_ext_import_p/2, xar_ts_hoist_mod_imports/5, xar_render_module_env/7, xar_ts_fresh_imp_id/3, xar_ts_seed_id_list/2, xar_ts_seed_data_variants/4, xar_ts_seed_top_taken/4, xar_ts_prescan_only_ids/4, xar_ts_prescan_imports_loop/4, xar_ts_prescan_imports/2, xar_render_module/4, xar_ffi_rust_ty/1, xar_ffi_fmt_params_loop/4, xar_ffi_cfn_ty_p/1, xar_ffi_cfn_member_tys/3, xar_ffi_cfn_text/2, xar_ffi_cb_sig_text/2, xar_ffi_cb_norm_expr/1, xar_ffi_cb_norm_list/2, xar_ffi_cb_rev_onto/2, xar_ffi_cb_any_p/1, xar_ffi_cb_norm_forms/1, xar_ffi_arg_names_loop/4, xar_ffi_ret_name/1, xar_render_extern_c/3, xar_render_export_c/3, xar_top_decl_form_p/1, xar_render_top_form_env/8, xar_render_top_form/3, xar_render_top_loop_env_full/11, xar_render_top_loop_env_seen/10, xar_render_top_loop_env/9, xar_render_top_loop/5, xar_compact_rename_builtin/1, xar_compact_bind_sym/2, xar_compact_bind_lhs/2, xar_compact_bind_params/2, xar_compact_params_list_ctx/5, xar_compact_params_list/3, xar_compact_bind_var_list/2, xar_compact_pat_bind_list/2, xar_compact_pat_bind/2, xar_compact_expr_list_ctx/5, xar_compact_expr_list/3, xar_compact_let_bnds_ctx/6, xar_compact_letstar_bnds_ctx/5, xar_compact_cond_clauses_ctx/5, xar_compact_case_clauses_ctx/5, xar_compact_match_clauses_ctx/5, xar_compact_recv_clauses_ctx/5, xar_compact_ret_rest_tp_ev/6, xar_compact_ret_rest_tp/5, xar_compact_ret_rest_ctx/4, xar_compact_ret_rest/2, xar_compact_qq_ctx/5, xar_compact_expr_ctx/4, xar_compact_expr/2, xar_compact_top_form_ctx_b/4, xar_compact_top_form_ctx/3, xar_compact_top_form/1, xar_compact_forms_ctx_loop/5, xar_compact_forms_ctx/4, xar_compact_forms/2, xar_fmt_collect_list/2, xar_fmt_push_rev_elems/2, xar_fmt_compact_flat_loop/2, xar_fmt_compact_flat/1, xar_fmt_compact_has_empty_bindlist_p/1, xar_fmt_compact_params/1, xar_fmt_compact_items/4, xar_fmt_compact_binding/2, xar_fmt_compact_bindings/4, xar_fmt_compact_clause/2, xar_fmt_compact_clauses/4, xar_fmt_compact_defun/3, xar_fmt_compact_let/3, xar_fmt_compact_bind/3, xar_fmt_compact_if/2, xar_fmt_compact_node/2, xar_fmt_compact_top_loop/4, xar_render_compact/3, xar_cs_rename_builtin/1, xar_cs_add_struct_fields/3, xar_cs_add_data_fields/3, xar_cs_add_data_variants/2, xar_cs_add_sym_list/2, xar_cs_add_trait_methods/2, xar_cs_add_impl_members/2, xar_cs_collect_topfns_loop/2, xar_cs_collect_topfns/1, xar_cs_skip_str_esc/3, xar_cs_skip_str/3, xar_cs_bar_name_loop/4, xar_cs_bar_tok_p/3, xar_cs_decode_sym/3, xar_cs_bindable_sym/3, xar_cs_apply_pending_loop/3, xar_cs_apply_pending/3, xar_cs_bump/1, xar_cs_close_frame/1, xar_cs_push_open/2, xar_cs_emit/5, xar_cs_handle_atom/9, xar_cs_loop_ann/10, xar_cs_loop/8, xar_compact_src_rewrite_opts/3, xar_compact_src_rewrite/2, xar_render_compact_src/3, xar_mnorm_variants/2, xar_mnorm_variant_names/2, xar_mnorm_alt_vars/3, xar_mnorm_alt_vars_list/3, xar_mnorm_check_pat/2, xar_mnorm_check_pats/2, xar_mnorm_check_alts/3, xar_mnorm_ctor/2, xar_mnorm_disjoint_p/3, xar_mnorm_seq_kind_p/2, xar_mnorm_disjoint_list_p/3, xar_mnorm_alts_disjoint_p/2, xar_mnorm_disjoint_all_p/3, xar_mnorm_bad_or_p/4, xar_mnorm_bad_or_list_p/4, xar_mnorm_clauses/4, xar_mnorm_match_form/3, xar_mnorm_forms/2, xar_py_ident_span_p/3, xar_py_has_param_ann_loop/3, xar_py_needs_future_ann_p/2, xar_render_program_with_cases/5, xar_render_program_dispatch/5, xar_render_program_src/4, xar_render_program/3, xar_go_tabs_loop/2, xar_go_indent/1, xar_go_hex_byte/1, xar_go_esc_ascii/1, xar_go_escape_str_loop/5, xar_go_escape_str/1, xar_go_fix_utf8_loop/5, xar_go_fix_utf8/1, xar_go_kw_map/0, xar_go_helper_names/0, xar_go_internal_names/0, xar_go_san_special/1, xar_go_san_loop/5, xar_go_all_under_p/3, xar_go_fix_head/2, xar_go_fmt_mod_segs/3, xar_go_fmt_mod_path/2, xar_go_sanitize_ident_base/2, xar_go_sanitize_ident/2, xar_go_pascal_ident/2, xar_go_ucfirst/1, xar_go_field_name/2, xar_go_user_defs_loop/2, xar_go_mangle_bases_and_map/4, xar_go_mangle_assign2/8, xar_go_build_mangle/2, xar_go_stbl_kw/1, xar_go_detect_sole_mod/1, xar_go_last_dot_seg/1, xar_go_pkg_clean_loop/4, xar_go_pkg_name/2, xar_go_sole_mod_p/2, xar_go_mod_flat_segs/3, xar_go_mod_flat_pfx/2, xar_go_mod_pascal_segs/3, xar_go_mod_pascal_pfx/2, xar_go_env_empty/1, xar_go_env_alloc/2, xar_go_env_alloc_wild/2, xar_go_lookup_pascal/4, xar_go_env_lookup/3, xar_go_add_used_idents/3, xar_go_env_apply_import/3, xar_go_collect_mod_flat_defs/5, xar_go_collect_top_defs/5, xar_go_seed_def_names/5, xar_go_env_seed_top_defs/3, xar_go_render_type_list/6, xar_go_render_type_tp/5, xar_go_render_type/4, xar_go_render_ret_type_tp/5, xar_go_render_ret_type/4, xar_go_multi_ret_ty_p/1, xar_go_any_tuple/2, xar_go_expr_values_arity/1, xar_go_body_values_arity/1, xar_go_int_lit/1, xar_go_f64_lit/1, xar_go_num_lit/1, xar_go_fold_cons/2, xar_go_render_quote_list/2, xar_go_render_quote/1, xar_go_render_qq_list/5, xar_go_render_qq/4, xar_go_wrap_recv/1, xar_go_render_cond_list/4, xar_go_render_cond/3, xar_go_render_andor/4, xar_go_infix_op/1, xar_go_cmp_op_p/1, xar_go_render_cmp_chain/3, xar_go_render_infix_raw/4, xar_go_render_infix/4, xar_go_render_expr_list/4, xar_go_render_map_pairs/2, xar_go_render_map_expr/3, xar_go_struct_lit_fields/4, xar_go_adt_vname/4, xar_go_extract_targs/2, xar_go_render_adt_lit_ty/5, xar_go_render_adt_lit/4, xar_go_render_call_args/5, xar_go_special_head_p/1, xar_go_compound_form_p/1, xar_go_render_iife/3, xar_go_render_lambda_expr/4, xar_go_render_ret_expr/3, xar_go_render_user_call/4, xar_go_render_builtin_expr/3, xar_go_render_expr/3, xar_go_pat_or/5, xar_go_pat_list/4, xar_go_pat_vec/7, xar_go_scrut_is_struct_p/3, xar_go_single_adt_p/3, xar_go_pat_struct_fields/9, xar_go_pat_struct_name/5, xar_go_pat_struct/6, xar_go_pat_quote_eq/2, xar_go_pat_cond/4, xar_go_pat_collect_list_binds/5, xar_go_pat_collect_vec_binds/6, xar_go_pat_collect_struct_binds/9, xar_go_pat_collect_binds/5, xar_go_pat_struct_fields_direct/6, xar_go_pat_collect_struct_binds_direct/6, xar_go_match_struct_pat_info/4, xar_go_emit_pat_binds/4, xar_go_guard_bind_stmts/3, xar_go_render_guard_with_binds/4, xar_go_emit_nil_fallback/3, xar_go_render_ret_match_or_guarded/14, xar_go_render_ret_match_clauses/9, xar_go_render_match_or_guarded/14, xar_go_render_match_clauses/10, xar_go_call_stmt_p/1, xar_go_emit_ret_str/4, xar_go_emit_pass/3, xar_go_emit_let_line/5, xar_go_let_prep_loop/5, xar_go_emit_let_bnds/3, xar_go_letstar_emit_loop/5, xar_go_mvlet_bind_loop/4, xar_go_emit_mvlet/5, xar_go_render_if_chain/10, xar_go_render_cond_chain/8, xar_go_switch_keys_list/2, xar_go_render_switch_clauses/8, xar_go_render_case_stmt/7, xar_go_render_match_stmt/7, xar_go_render_recv_match_stmt/6, xar_go_render_stmts/7, xar_go_bind_params_loop/8, xar_go_bind_params/4, xar_go_record_param_types/3, xar_go_fmt_params/4, xar_go_render_contract_asserts/5, xar_go_render_contract_comments/5, xar_go_render_defun_env/4, xar_go_pascal_tparams/3, xar_go_fmt_tparams_decl/2, xar_go_trait_name/3, xar_go_bound_str/5, xar_go_tparams_decl_b/5, xar_go_sig_params/6, xar_go_sig_args/3, xar_go_trait_methods/6, xar_go_render_trait_env/3, xar_go_impl_methods/7, xar_go_any_params/3, xar_go_assert_args/5, xar_go_forwarder_clauses/7, xar_go_trait_forwarders/8, xar_go_render_impl_env/3, xar_go_render_impl_bodies/4, xar_go_fmt_tparams_use/1, xar_go_prep_struct_fields/10, xar_go_struct_field_lines/3, xar_go_ctor_params/3, xar_go_ctor_inits/3, xar_go_render_defstruct_env/3, xar_go_render_data_variants/9, xar_go_render_data_env/3, xar_go_render_type_alias_env/3, xar_go_render_import/2, xar_go_render_module_env/6, xar_go_render_top_form/7, xar_go_render_top_loop/8, xar_go_prelude_code/1, xar_go_render_prelude/1, xar_go_render_banner/2, xar_go_extract_param_tys/3, xar_go_prescan_data_variants/9, xar_go_prescan_extras/4, xar_render_go_program_full/4, xar_render_go_program/3, xar_render_go_program_src/3, xar_erl_kw/0, xar_erl_bifs/0, xar_erl_helper_names/0, xar_erl_is_lower/1, xar_erl_is_upper/1, xar_erl_is_digit/1, xar_erl_low_cc/1, xar_erl_hex_esc/1, xar_erl_escape_quoted_loop/6, xar_erl_escape_str/1, xar_erl_escape_atom_q/1, xar_erl_bare_atom_chars_p/3, xar_erl_bare_atom_p/2, xar_fnv1a_loop/4, xar_hash_hex8/1, xar_utf8_safe_cut/2, xar_erl_atom_utf8_len/4, xar_erl_atom_utf8_cut/5, xar_erl_cap_atom/2, xar_erl_atom_lit/2, xar_erl_san_atom_loop/4, xar_erl_fix_atom_head/2, xar_erl_san_atom_base/2, xar_erl_mod_segs_loop/3, xar_erl_mod_atom/2, xar_erl_mangle_bases_and_map/4, xar_erl_mangle_assign2/8, xar_erl_mark_bifs/2, xar_erl_collect_all_udefs/2, xar_erl_build_mangle/2, xar_erl_atom_ident/2, xar_erl_var_loop/5, xar_erl_var_base/1, xar_erl_env_make/8, xar_erl_env_rmap/1, xar_erl_env_used/1, xar_erl_env_kw/1, xar_erl_env_curmod/1, xar_erl_env_aliases/1, xar_erl_env_unqual/1, xar_erl_env_funs/1, xar_erl_env_vars/1, xar_erl_env_with_used/2, xar_erl_env_with_mod/4, xar_erl_fresh_var_loop/3, xar_erl_alloc_var/2, xar_erl_fresh_tmp/2, xar_erl_find_char_loop/4, xar_erl_fix_float_str/1, xar_erl_f64_lit/1, xar_erl_num_lit/1, xar_erl_annotate_line/1, xar_erl_detect_single_mod_loop/2, xar_erl_single_mod/1, xar_erl_is_single_mod_p/2, xar_erl_flat_fn_name/4, xar_erl_count_params_loop/3, xar_fn_fixed_arity/3, xar_erl_bind_params_ex/8, xar_erl_render_type_list/5, xar_erl_resolve_type_atom/3, xar_erl_tvar_name/1, xar_erl_render_type/4, xar_erl_collect_funs_loop/8, xar_erl_add_seen_list/2, xar_erl_resolve_call_target/3, xar_erl_lookup_fun_entry/3, xar_erl_lookup_var_macro/3, xar_erl_pack_var_args/3, xar_erl_pack_rest_args/2, xar_erl_lookup_var_def/2, xar_erl_adt_tag/2, xar_erl_struct_rec_name/3, xar_erl_quote_list/3, xar_erl_render_quote/2, xar_erl_qq_list_has_splice_p/1, xar_erl_qq_plain_list/5, xar_erl_qq_splice_parts/5, xar_erl_render_qq_depth/4, xar_erl_render_qq/3, xar_erl_static_bool_p/2, xar_erl_all_static_bool_p/2, xar_erl_guard_args_safe_in_p/3, xar_erl_guard_safe_in_p/3, xar_erl_guard_safe_p/2, xar_erl_cond_list/4, xar_erl_cond/3, xar_erl_guard_expr_list/4, xar_erl_guard_expr/3, xar_erl_pat_expand_list/2, xar_erl_pat_expand_list_alts/4, xar_erl_expand_or_list/2, xar_erl_expand_or_pat/1, xar_erl_prepend_head/3, xar_erl_pat_list/6, xar_erl_pat_struct_fields/8, xar_erl_render_pat/5, xar_erl_expr_list/4, xar_erl_fold_bin/3, xar_erl_fold_cmp/3, xar_erl_infix_op/1, xar_erl_cmp_op/1, xar_erl_render_seq_items/5, xar_erl_render_body/5, xar_erl_let_prep/6, xar_erl_render_let/7, xar_erl_letstar_loop/5, xar_erl_render_letstar/6, xar_erl_bind_vars_loop/3, xar_erl_render_mvlet/7, xar_erl_fmt_branch/4, xar_erl_render_if/6, xar_erl_render_cond_loop/4, xar_erl_fmt_delim/5, xar_erl_render_andor/5, xar_erl_case_guard_list/4, xar_erl_render_case_clauses/6, xar_erl_render_case/5, xar_erl_pat_is_wild_p/4, xar_erl_render_match_alts/10, xar_erl_render_match_clauses/7, xar_erl_render_match_on_var/6, xar_erl_render_match/5, xar_erl_find_wild_clause/4, xar_erl_render_recv_alts/10, xar_erl_render_recv_clauses/7, xar_erl_render_recv_match/4, xar_erl_map_pairs/2, xar_erl_render_spawn/3, xar_erl_expr/5, xar_erl_call_expr/5, xar_erl_render_asserts/5, xar_erl_render_decreases/4, xar_erl_fmt_spec_params/2, xar_erl_has_any_type_p/1, xar_erl_render_defun/7, xar_erl_struct_field_pairs/3, xar_erl_pair_cdrs/2, xar_erl_struct_ctor_args/4, xar_erl_struct_field_helpers/8, xar_erl_render_struct/5, xar_erl_data_var_type/4, xar_erl_data_field_types/5, xar_erl_data_variants_types/5, xar_erl_tparams_vars/2, xar_erl_render_data/5, xar_erl_prim_type_p/1, xar_erl_builtin_type_set/0, xar_erl_tparams_dup_p/2, xar_erl_tvar_used_list_p/2, xar_erl_tvar_used_p/2, xar_erl_alias_tparams_vars/3, xar_erl_type_safe_list_p/5, xar_erl_type_safe_p/5, xar_erl_collect_type_aliases_loop/8, xar_erl_filter_safe_once/5, xar_erl_compute_safe_types/3, xar_erl_finalize_safe_types/4, xar_erl_render_type_alias/6, xar_erl_env_apply_import/3, xar_erl_render_forms_loop/12, xar_erl_helpers_used/1, xar_erl_render_helpers/1, xar_erl_trait_ptys/5, xar_erl_trait_callbacks/6, xar_erl_render_trait/5, xar_erl_type_guard/2, xar_erl_split_guarded/4, xar_erl_order_impls/2, xar_erl_param_vars/2, xar_erl_dispatch_clauses/8, xar_erl_trait_dispatchers/6, xar_erl_render_impl_defs/5, xar_erl_render_impl/5, xar_render_erl_program_docs/4, xar_render_erl_program/3, xar_cpp_spaces_loop/2, xar_cpp_indent/1, xar_cpp_oct_byte/1, xar_cpp_esc_ascii/1, xar_cpp_bidi_len/3, xar_cpp_oct_span/4, xar_cpp_escape_str_loop/6, xar_cpp_escape_str/1, xar_cpp_ends_with_bs_p/2, xar_cpp_sanitize_comment_loop/6, xar_cpp_sanitize_comment/2, xar_cpp_render_doc_prefix_loop/2, xar_cpp_render_docblock_for/4, xar_cpp_annotate_line/1, xar_cpp_fix_utf8/1, xar_cpp_kw_map/0, xar_cpp_helper_names/0, xar_cpp_internal_names/0, xar_cpp_all_under_p/3, xar_cpp_no_dunder_loop/5, xar_cpp_fix_head/2, xar_cpp_fmt_mod_segs/3, xar_cpp_fmt_mod_path/2, xar_cpp_sanitize_ident_base/2, xar_cpp_sanitize_ident/2, xar_cpp_pascal_ident/2, xar_cpp_decl_pascal/4, xar_cpp_user_defs_loop/2, xar_cpp_top_slash_defs_loop/3, xar_cpp_mangle_bases_and_map/4, xar_cpp_mangle_assign2/8, xar_cpp_build_mangle/2, xar_cpp_stbl_kw/1, xar_cpp_fn_name_for/3, xar_cpp_env_empty/1, xar_cpp_env_alloc/2, xar_cpp_env_alloc_wild/2, xar_cpp_lookup_pascal/4, xar_cpp_env_lookup/3, xar_cpp_add_used_idents/3, xar_cpp_env_apply_import/3, xar_cpp_collect_top_defs/4, xar_cpp_seed_def_names/4, xar_cpp_env_seed_top_defs/2, xar_cpp_tparam_fresh/2, xar_cpp_add_str_set/2, xar_cpp_disambig_tparams_loop/5, xar_cpp_disambig_tparams/5, xar_cpp_render_type_list/6, xar_cpp_render_type_tp/5, xar_cpp_render_type/4, xar_cpp_render_ret_type_tp/5, xar_cpp_render_ret_type/4, xar_cpp_multi_ret_ty_p/1, xar_cpp_tuple_alval_loop/2, xar_cpp_trait_name/3, xar_cpp_concept_pname/3, xar_cpp_concept_params_one/7, xar_cpp_concept_params/7, xar_cpp_method_raw/3, xar_cpp_impl_member/3, xar_cpp_impl_members_named/3, xar_cpp_concept_reqs/7, xar_cpp_concept_args/4, xar_cpp_trait_impl_protos/5, xar_cpp_impl_protos/4, xar_cpp_render_trait_env/3, xar_cpp_render_impl_env/3, xar_cpp_render_impl_defs/4, xar_cpp_fmt_tparams_decl_opts/3, xar_cpp_fmt_tparams_decl/2, xar_cpp_tparam_entry/6, xar_cpp_requires_terms/5, xar_cpp_tparams_decl_b/6, xar_cpp_tparam_entries/7, xar_cpp_fmt_tparams_use/1, xar_cpp_resolve_alias_loop/4, xar_cpp_resolve_alias/3, xar_cpp_split_targs_loop/6, xar_cpp_trim_spaces_l/3, xar_cpp_trim_spaces_r/3, xar_cpp_trim_spaces/1, xar_cpp_split_targs/1, xar_cpp_tuple_elem_tys/1, xar_cpp_in_fn_p/1, xar_cpp_cap_ref/1, xar_cpp_cap_val/1, xar_cpp_stbl_in_fn/1, xar_cpp_keyword_sym_p/1, xar_cpp_int_lit/1, xar_cpp_f64_lit/1, xar_cpp_fold_cons/2, xar_cpp_render_quote_list/2, xar_cpp_render_quote/1, xar_cpp_render_qq_list/5, xar_cpp_render_qq/4, xar_cpp_wrap_recv/1, xar_cpp_static_bool_p/3, xar_cpp_all_static_bool_p/3, xar_cpp_alien_ty_is_list_p/3, xar_cpp_expr_is_list_p/3, xar_cpp_render_cond_list/4, xar_cpp_render_cond/3, xar_cpp_render_andor/4, xar_cpp_infix_op/1, xar_cpp_cmp_op_p/1, xar_cpp_all_atoms_p/1, xar_cpp_render_cmp_chain/3, xar_cpp_cmp_bind_loop/5, xar_cpp_render_cmp_chain_safe/5, xar_cpp_render_infix/4, xar_cpp_render_expr_list/4, xar_cpp_render_map_pairs/2, xar_cpp_render_map_expr/3, xar_cpp_adt_vname/4, xar_cpp_extract_targs/2, xar_cpp_short_type_name/1, xar_cpp_last_colons/4, xar_cpp_type_matches_p/2, xar_cpp_extract_targs_any/2, xar_cpp_default_targs_loop/2, xar_cpp_zip_tmap/3, xar_cpp_render_adt_fields/8, xar_cpp_render_adt_lit_ty/5, xar_cpp_render_adt_lit/4, xar_cpp_env_for_callee_mod/3, xar_cpp_ty_mentions_tpset_p/2, xar_cpp_render_call_args/7, xar_cpp_expr_is_boxed_p/3, xar_cpp_try_struct_acc/4, xar_cpp_try_type_pred/4, xar_cpp_special_head_p/1, xar_cpp_compound_form_p/1, xar_cpp_render_iife_ret/5, xar_cpp_render_iife/3, xar_cpp_mutates_outer_p/3, xar_cpp_param_raw_set/3, xar_cpp_render_lambda_expr/4, xar_cpp_static_int_expr_p/2, xar_cpp_static_ty/3, xar_cpp_ternary_same_kind_p/4, xar_cpp_render_tuple_args/5, xar_cpp_render_typed_expr/4, xar_cpp_render_ret_expr/3, xar_cpp_binding_ty/2, xar_cpp_dyn_alias_p/2, xar_cpp_ret_needs_narrow_p/5, xar_cpp_pack_args_loop/3, xar_cpp_pack_args/2, xar_cpp_render_user_call/4, xar_cpp_render_index_call/5, xar_cpp_render_builtin_expr/3, xar_cpp_render_expr/3, xar_cpp_pat_or/5, xar_cpp_pat_list/4, xar_cpp_pat_vec/7, xar_cpp_scrut_is_struct_p/3, xar_cpp_scrut_is_variant_p/4, xar_cpp_single_adt_p/3, xar_cpp_pat_struct_name/5, xar_cpp_field_access/4, xar_cpp_pat_field_boxed_p/4, xar_cpp_pat_struct_fields_direct/7, xar_cpp_pat_struct/6, xar_cpp_pat_quote_eq/2, xar_cpp_pat_cond/4, xar_cpp_pat_collect_list_binds/5, xar_cpp_pat_collect_vec_binds/6, xar_cpp_pat_collect_struct_binds_direct/8, xar_cpp_pat_collect_binds/5, xar_cpp_under_prefixed_p/1, xar_cpp_emit_pat_binds/6, xar_cpp_match_struct_pat_info/4, xar_cpp_flatten_ws_loop/8, xar_cpp_flatten_ws/1, xar_cpp_render_guard_with_binds/4, xar_cpp_emit_nil_fallback/5, xar_cpp_render_match_or_guarded/15, xar_cpp_match_has_guard_p/1, xar_cpp_render_match_clauses_loop/10, xar_cpp_render_match_clauses/8, xar_cpp_collect_muts/2, xar_cpp_sym_mut_in_p/2, xar_cpp_emit_ret_str/4, xar_cpp_emit_let_line/7, xar_cpp_expr_is_opt_call_p/3, xar_cpp_let_prep_loop/6, xar_cpp_emit_let_bnds/3, xar_cpp_letstar_emit_loop/6, xar_cpp_mvlet_bind_loop/7, xar_cpp_any_true_p/1, xar_cpp_emit_void_lines/3, xar_cpp_emit_mvlet_direct/7, xar_cpp_scalar_lit_p/1, xar_cpp_emit_mvlet/5, xar_cpp_wrapped_parens_loop/6, xar_cpp_strip_outer_parens/1, xar_cpp_render_if_chain/10, xar_cpp_render_cond_chain/8, xar_cpp_case_keys_int_p/2, xar_cpp_case_all_int_p/3, xar_cpp_switch_case_labels/3, xar_cpp_split_case_default/2, xar_cpp_render_switch_clauses_opt/10, xar_cpp_case_if_cond/3, xar_cpp_render_case_if_clauses/9, xar_cpp_static_int_key_p/4, xar_cpp_render_case_stmt/7, xar_cpp_render_match_stmt/7, xar_cpp_render_recv_match_stmt/6, xar_cpp_render_stmts/7, xar_cpp_raw_param_names_loop/3, xar_cpp_bind_params_loop/8, xar_cpp_bind_params/4, xar_cpp_record_param_types/3, xar_cpp_record_param_lists/5, xar_cpp_fmt_params/4, xar_cpp_fmt_params_def_loop/6, xar_cpp_fmt_params_def/6, xar_cpp_render_contract_asserts/5, xar_cpp_render_contract_comments/5, xar_cpp_clauses_values_arity/2, xar_cpp_expr_values_arity/1, xar_cpp_body_values_arity/1, xar_cpp_render_defun_proto/4, xar_cpp_collect_qq_refs_in/4, xar_cpp_collect_form_refs_in/3, xar_cpp_collect_form_refs/2, xar_cpp_collect_muts_and_used/4, xar_cpp_is_fn_or_macro_p/1, xar_cpp_fn_form_info/1, xar_cpp_collect_struct_fwds_loop/6, xar_cpp_collect_fwd_decls_loop/9, xar_cpp_render_defun_env/4, xar_cpp_prep_struct_fields/10, xar_cpp_struct_field_lines/3, xar_cpp_ctor_params/3, xar_cpp_ctor_inits/2, xar_cpp_render_defstruct_env/5, xar_cpp_data_decl_names/7, xar_cpp_ty_refs_set_p/2, xar_cpp_ty_list_refs_set_p/2, xar_cpp_collect_ty_refs/3, xar_cpp_collect_ty_list_refs/3, xar_cpp_collect_fields_ty_refs/3, xar_cpp_collect_variants_ty_refs/3, xar_cpp_fields_ref_self_p/2, xar_cpp_data_is_self_rec_p/2, xar_cpp_data_variant_types/8, xar_cpp_render_data_fwd_decls/8, xar_cpp_render_data_variants/11, xar_cpp_render_data_env/5, xar_cpp_render_type_alias_env/3, xar_cpp_render_import/2, xar_cpp_scope_last_defs/8, xar_cpp_mod_local_vals/2, xar_cpp_expr_refs_outer_p/3, xar_cpp_mod_refs_outer_p/2, xar_cpp_type_decl_form_p/1, xar_cpp_find_fwd_types/8, xar_cpp_mark_undef_refs/4, xar_cpp_emit_fwd_types_loop/7, xar_cpp_partition_scope/6, xar_cpp_diff_sets/3, xar_cpp_render_module_p1/6, xar_cpp_render_pass1/13, xar_cpp_add_member_refs/2, xar_cpp_collect_mod_needed_protos/7, xar_cpp_emit_split_mod_fwds/7, xar_cpp_render_module_p2/4, xar_cpp_render_pass2/9, xar_cpp_render_scope/6, xar_cpp_render_module_env/6, xar_cpp_prelude_code/1, xar_cpp_ident_byte_p/1, xar_cpp_scan_ident_end/3, xar_cpp_scan_al_loop/5, xar_cpp_scan_altypes_loop/5, xar_cpp_render_prelude/1, xar_cpp_has_in_either/3, xar_cpp_render_includes/2, xar_cpp_render_banner/1, xar_cpp_record_decl_type/3, xar_cpp_extract_field_tys/2, xar_cpp_prescan_struct_accs/6, xar_cpp_put_pred/4, xar_cpp_prescan_scope_types/2, xar_cpp_prescan_data_variants/10, xar_cpp_prescan_extras_loop/7, xar_cpp_prescan_extras/5, xar_render_cpp_program_full/4, xar_render_cpp_program/3, xar_render_cpp_program_src/3, xar_st_report/3, xar_exec_file_p/1, xar_trusted_sys_path_p/1, xar_which_loop/2, xar_which_local/1, xar_py310_ok_p/1, xar_which_py_loop/3, xar_which_py/0, xar_which/1, xar_trusted_cached_tool_p/2, xar_cache_dir_safe_p/1, xar_write_tool_cache/3, xar_which_cached/2, xar_td_of/1, xar_skip_td_of/1, xar_skip/3, xar_count_nl/3, xar_skip_count/1, xar_okstr/2, xar_preflight_td/1, xar_preflight/0, xar_validate_py/1, xar_validate_js/1, xar_validate_ts/1, xar_validate_rust/2, xar_validate_go/1, xar_validate_erl/2, xar_validate_cpp/1, xar_compile_run_cpp/4, xar_st_synthetic_src/0, xar_trim_ws_end/2, xar_trim/1, xar_make_temp_dir/0, xar_rm_temp_dir/1, xar_st_synthetic/1, xar_st_effects_pure_by_default/1, xar_st_mini_alien/1, xar_st_typed_hints/1, xar_st_compact/0, xar_st_contracts/1, xar_st_adt_and_decreases/1, xar_st_security_fixes/1, xar_st_sprint234/1, xar_st_fid_src/0, xar_st_fidelity/1, xar_st_cf_kept/1, xar_st_cf_safe/1, xar_st_compact_fidelity/0, xar_st_mod_scope_and_refinements/1, xar_st_float_src/0, xar_st_float_literals/1, xar_st_float_check/5, xar_st_js_ints/1, xar_st_bytes_case/1, xar_st_shadowing/1, xar_st_thread_last/1, xar_rc_snippets/0, xar_rc_same/2, xar_rc_check/1, xar_rc_check_all/2, xar_rc_corpus_path/0, xar_rc_py_def_names/4, xar_rc_distinct_p/2, xar_st_reader_parity/1, xar_st_render_py/1, xar_st_run_py/5, xar_st_fix3/1, xar_st_sym_case/1, xar_st_docblocks/1, xar_st_go_check_one/3, xar_st_go/1, xar_st_erl/1, xar_st_compact_shadow_kept_p/1, xar_st_containers_and_helpers/1, xar_st_r4_10_match/1, xar_st_render_raises_p/2, xar_st_render_raises_all_p/2, xar_st_else_or_patterns/1, xar_st_r4_11_sem/1, xar_st_rev_parity/1, xar_st_sol_5_compact/0, xar_st_wave2_edge_checks/1, xar_st_wave2_typing/1, xar_st_sol_1_shebang_eof/1, xar_st_neon_n23_n24_n25/1, xar_st_t7_types_all_langs/1, xar_st_max_line_len_loop/4, xar_st_readable_multiline/1, xar_st_r17_improper_case_ok/2, xar_st_check_erl_str/2, xar_st_neon_r1_r9/1, xar_st_run_erl/5, xar_st_repeat_a/2, xar_st_neon_r10_r17/1, xar_st_neon_r1_r17/1, xar_st_repeat_byte/3, xar_st_neon_adv_h1_h6/1, xar_st_neon_adv_m1_l2/1, xar_st_neon_adv_extra/1, xar_st_neon_adv_12/1, xar_st_render_all7/2, xar_st_validate_all7/4, xar_st_w8_slash_adt_ok/1, xar_st_w8_slash_mod_ok/2, xar_st_w8_ctor_mangle/1, xar_st_w8_bug_render/1, xar_st_t9a_src/0, xar_st_t9a_rs_src/0, xar_st_t9a_rs_shim/0, xar_st_t9a_py_tail/0, xar_st_t9a_js_tail/0, xar_st_t9a_py_ok/1, xar_st_t9a_js_ok/1, xar_st_t9a_ts_ok/1, xar_st_t9a_rs_ok/1, xar_st_t9a_go_ok/1, xar_st_t9a_erl_ok/1, xar_st_t9a_cpp_extra_src/0, xar_st_t9a_cpp_ok/2, xar_st_t9a_cmp_ok/2, xar_st_t9a_types_all_langs/1, xar_st_cpp_check_one/3, xar_st_cpp/1, xar_st_t9a_fix_src/0, xar_st_t9a_fix_rs_src/0, xar_st_t9a_fix_or_src/0, xar_st_t9a_fix_py_tail/0, xar_st_t9a_fix_js_tail/0, xar_st_t9a_fix_py_ok/1, xar_st_t9a_fix_js_ok/1, xar_st_t9a_fix_ts_ok/1, xar_st_t9a_fix_rs_ok/2, xar_st_t9a_fix_go_ok/1, xar_st_t9a_fix_erl_ok/1, xar_st_t9a_fix_cpp_ok/1, xar_st_t9a_fixes/1, xar_st_cpp_nest_acc/2, xar_st_cpp_regress/1, xar_st_t9b_src/0, xar_st_t9b_rs_src/0, xar_st_t9b_py_tail/0, xar_st_t9b_js_tail/0, xar_st_t9b_py_ok/1, xar_st_t9b_js_ok/1, xar_st_t9b_ts_ok/1, xar_st_t9b_rs_ok/2, xar_st_t9b_go_ok/1, xar_st_t9b_erl_ok/1, xar_st_t9b_cpp_ok/1, xar_st_t9b_cmp_ok/2, xar_st_t9b_ext_src/0, xar_st_t9b_ext_view/3, xar_st_t9b_ext_ok/0, xar_st_t9b_types_all_langs/1, xar_st_t9c_src/0, xar_st_t9c_py_tail/0, xar_st_t9c_js_tail/0, xar_st_t9c_py_ok/1, xar_st_t9c_js_ok/1, xar_st_t9c_ts_ok/1, xar_st_t9c_rs_ok/1, xar_st_t9c_go_ok/1, xar_st_t9c_erl_ok/1, xar_st_t9c_cpp_ok/1, xar_st_t9c_cmp_ok/2, xar_st_t9c_edge_src/0, xar_st_t9c_edge_ok/4, xar_st_t9c_edge_check/1, xar_st_t9c_traits_all_langs/1, xar_st_run_one/2, xar_st_worker/3, xar_st_spawn_workers/5, xar_st_dispatch_init/4, xar_st_pool_loop/5, xar_strip_nl1/1, xar_st_collect/6, xar_run_self_test/0, xar_print_help/0, xar_norm_lang/1, xar_default_opts/0, xar_take_str/4, xar_parse_args_loop/2, xar_format_stats/6, xar_run_render_file/1, xar_digits_only_p/3, xa_cli_main/0]).
 -export_type([xar_strlist/0, xar_strset/0, xar_strmap/0, xar_parseres/0, xar_mapfn/2, xar_pred/1]).
 
 %% Shared type aliases for common renderer containers and pure higher-order callbacks.
@@ -132,6 +132,29 @@ xar_all_p(Xs, Pred) ->
             false -> nil
         end
     end.
+
+%% Tail-recursive accumulator keeping only the list elements a pure predicate accepts.
+% -spec xar_filter_loop(list(A), xar_pred(A), list(A)) -> list(A).
+xar_filter_loop(Xs, Pred, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case (is_list(Xs) andalso Xs =/= []) of
+            true -> xar_filter_loop(
+                al_cdr(Xs),
+                Pred,
+                case al_truthy(Pred(al_car(Xs))) of
+                    true -> al_cons(al_car(Xs), Acc);
+                    false -> Acc
+                end
+            );
+            false -> lists:reverse(Acc)
+        end
+    end.
+
+%% Keep the elements of a list a pure predicate accepts, preserving order and tolerating a dotted tail.
+% -spec xar_filter(list(A), xar_pred(A)) -> list(A).
+xar_filter(Xs, Pred) ->
+    xar_filter_loop(Xs, Pred, nil).
 
 %% Tail-recursive accumulator measuring a proper list's length, returning -1 if a dotted tail is
 %% encountered.
@@ -1983,9 +2006,13 @@ xar_env_lookup_in(Raw, Env, Stbl, Lang) ->
                 end;
                 false -> case (Lang =:= "rust") of
                     true -> Id = xar_sanitize_ident(Raw, Lang, xar_env_kw(Env)),
-                    case (Id =:= "_") of
-                        true -> "_wild";
-                        false -> Id
+                    Tv = xar_cur_bound_tv(string:lowercase(Raw), Stbl),
+                    case (not (Tv =:= nil orelse Tv =:= [])) of
+                        true -> (Tv ++ "::" ++ Id);
+                        false -> case (Id =:= "_") of
+                            true -> "_wild";
+                            false -> Id
+                        end
                     end;
                     false -> xar_sanitize_ident(Raw, Lang, xar_env_kw(Env))
                 end
@@ -2601,12 +2628,45 @@ xar_ty_unique_base(Ty) ->
         end
     end.
 
-%% Extract lowercased generic type parameter names from a parameterized type header.
+%% Lowercased parameter name of one generic header element: a bare type parameter, or the head of a
+%% Wave-T9C constrained group `(a Ord Show)`.
+% -spec xar_tparam_elt_name(any()) -> string().
+xar_tparam_elt_name(X) ->
+    case ((is_list(X) andalso X =/= []) andalso is_atom(al_car(X))) of
+        true -> string:lowercase(al_str(al_car(X)));
+        false -> string:lowercase(al_str(X))
+    end.
+
+%% Collect the raw (case-preserving) names of a proper symbol list, used for Wave-T9C constraint
+%% names so targets can render `A: Ord` with the declaration's own spelling.
+% -spec xar_sym_raw_strs(any(), xar_strlist()) -> xar_strlist().
+xar_sym_raw_strs(Xs, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case (is_list(Xs) andalso Xs =/= []) of
+            true -> xar_sym_raw_strs(al_cdr(Xs), al_cons(al_str(al_car(Xs)), Acc));
+            false -> lists:reverse(Acc)
+        end
+    end.
+
+%% Constraint names declared on one generic header element, in source order, empty for an
+%% unconstrained parameter.
+% -spec xar_tparam_elt_constraints(any()) -> xar_strlist().
+xar_tparam_elt_constraints(X) ->
+    case ((is_list(X) andalso X =/= []) andalso
+        al_truthy(xar_proper_list_p(X)) andalso
+        is_atom(al_car(X))) of
+        true -> xar_sym_raw_strs(al_cdr(X), nil);
+        false -> nil
+    end.
+
+%% Extract lowercased generic type parameter names from a parameterized type header, accepting the
+%% Wave-T9C constrained form `(a Ord)` beside a bare `a`.
 xar_tparam_strs(Xs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> lists:reverse(Acc);
         false -> case (is_list(Xs) andalso Xs =/= []) of
-            true -> xar_tparam_strs(al_cdr(Xs), al_cons(string:lowercase(al_str(al_car(Xs))), Acc));
+            true -> xar_tparam_strs(al_cdr(Xs), al_cons(xar_tparam_elt_name(al_car(Xs)), Acc));
             false -> lists:reverse(Acc)
         end
     end.
@@ -2632,7 +2692,34 @@ xar_all_syms_p(Xs) ->
         false -> nil
     end.
 
-%% Check whether a `def`/`def-`/`defun`/`defun-local` header is a symbol or a proper `(name tp1 ...)` symbol list.
+%% Recognize a Wave-T9C constrained generic header element `(a Ord Show)`: a type-parameter symbol
+%% followed by at least one trait-constraint name.
+% -spec xar_tparam_constrained_p(any()) -> boolean().
+xar_tparam_constrained_p(X) ->
+    case (is_list(X) andalso X =/= []) of
+        true ->
+            case al_truthy(xar_proper_list_p(X)) of
+                true ->
+                    case is_atom(al_car(X)) of
+                        true ->
+                            case (not al_null(al_car(X))) of
+                                true ->
+                                    case (not (al_car(X) =:= true)) of
+                                        true ->
+                                            case al_pairp(al_cdr(X)) of true -> xar_all_syms_p(al_cdr(X)); false -> nil end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Check whether a `def`/`def-`/`defun`/`defun-local` header is a symbol or a proper `(name tp1 ...)`
+%% list whose parameters are bare symbols or Wave-T9C constrained groups.
 xar_fn_hdr_p(Hdr) ->
     case is_atom(Hdr) of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
@@ -2645,7 +2732,18 @@ xar_fn_hdr_p(Hdr) ->
                                 true ->
                                     case (not al_null(al_car(Hdr))) of
                                         true ->
-                                            case (not (al_car(Hdr) =:= true)) of true -> xar_all_syms_p(al_cdr(Hdr)); false -> nil end;
+                                            case (not (al_car(Hdr) =:= true)) of
+                                                true ->
+                                                    xar_all_p(
+                                                        al_cdr(Hdr),
+                                                        fun(X) -> case is_atom(X) of
+                                                                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                                                _ ->
+                                                                    xar_tparam_constrained_p(X)
+                                                            end end
+                                                    );
+                                                false -> nil
+                                            end;
                                         false -> nil
                                     end;
                                 false -> nil
@@ -2654,6 +2752,50 @@ xar_fn_hdr_p(Hdr) ->
                     end;
                 false -> nil
             end
+    end.
+
+%% Build the `lowercased parameter -> constraint names` map of a generic header tail, the single
+%% source every target renderer reads Wave-T9C bounds from.
+xar_hdr_constraints_loop(Xs, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> Acc;
+        false -> case (is_list(Xs) andalso Xs =/= []) of
+            true -> Cs = xar_tparam_elt_constraints(al_car(Xs)),
+            xar_hdr_constraints_loop(
+                al_cdr(Xs),
+                case (Cs =:= nil orelse Cs =:= []) of
+                    true -> Acc;
+                    false -> al_put(Acc, xar_tparam_elt_name(al_car(Xs)), Cs)
+                end
+            );
+            false -> Acc
+        end
+    end.
+
+%% Constraint map of a `def` header (empty when the declaration constrains nothing).
+xar_hdr_constraints(Hdr) ->
+    case ((is_list(Hdr) andalso Hdr =/= []) andalso is_atom(al_car(Hdr))) of
+        true -> xar_hdr_constraints_loop(al_cdr(Hdr), #{});
+        false -> #{}
+    end.
+
+%% Constraint-name lists aligned with a declaration's value type parameters, so bound rendering
+%% walks parameters and bounds in lockstep.
+xar_tparam_bounds(Tps, Cmap, Acc) ->
+    case (Tps =:= nil orelse Tps =:= []) of
+        true -> lists:reverse(Acc);
+        false -> xar_tparam_bounds(al_cdr(Tps), Cmap, al_cons(al_map_get_or(Cmap, al_car(Tps), nil), Acc))
+    end.
+
+%% True when at least one of a declaration's type parameters carries a Wave-T9C constraint.
+% -spec xar_any_bounds_p(any()) -> boolean().
+xar_any_bounds_p(Bounds) ->
+    case (Bounds =:= nil orelse Bounds =:= []) of
+        true -> nil;
+        false -> case (not al_null(al_car(Bounds))) of
+            true -> true;
+            false -> xar_any_bounds_p(al_cdr(Bounds))
+        end
     end.
 
 %% Split a function header (symbol or `(name tp1 ...)`) into `(values fn-sym raw-name tparams)`.
@@ -2676,6 +2818,82 @@ xar_stbl_with_tpset(Stbl, Tpset) ->
     true -> #{};
     false -> Stbl
 end, "__cur_tpset", Tpset)
+    end.
+
+%% Index one parameter's constraints by trait so each trait resolves to the parameter carrying it.
+% -spec xar_bounds_add_traits(any(), string(), any()) -> any().
+xar_bounds_add_traits(Cs, Tvname, Acc) ->
+    case (Cs =:= nil orelse Cs =:= []) of
+        true -> Acc;
+        false ->
+            xar_bounds_add_traits(
+                al_cdr(Cs),
+                Tvname,
+                begin
+                    K = string:lowercase(al_car(Cs)),
+                    case maps:is_key(K, Acc) of
+                        true -> Acc;
+                        false -> al_put(Acc, K, Tvname)
+                    end
+                end
+            )
+    end.
+
+%% Walk a declaration's parameters and constraint lists in lockstep, building `trait -> rendered
+%% parameter`.
+xar_stbl_bounds_map(Tps, Bounds, Tpset, Acc) ->
+    case (Tps =:= nil orelse Tps =:= []) of
+        true -> Acc;
+        false ->
+            Tv = al_map_get_or(Tpset, al_car(Tps), al_car(Tps)),
+            Cs = case (Bounds =:= nil orelse Bounds =:= []) of
+                true -> nil;
+                false -> al_car(Bounds)
+            end,
+            xar_stbl_bounds_map(
+                al_cdr(Tps),
+                case (Bounds =:= nil orelse Bounds =:= []) of
+                    true -> nil;
+                    false -> al_cdr(Bounds)
+                end,
+                Tpset,
+                case (Cs =:= nil orelse Cs =:= []) of
+                    true -> Acc;
+                    false -> xar_bounds_add_traits(Cs, Tv, Acc)
+                end
+            )
+    end.
+
+%% Attach the enclosing declaration's Wave-T9C bounds to a symbol-table copy, the lookup a Rust call
+%% site uses to qualify a trait method as `A::m(..)` instead of a free function.
+xar_stbl_with_bounds(Stbl, Tps, Bounds, Tpset) ->
+    M = xar_stbl_bounds_map(Tps, Bounds, Tpset, #{}),
+    case (al_len(maps:keys(M)) =:= 0) of
+        true -> Stbl;
+        false ->
+            al_put(case (Stbl =:= nil orelse Stbl =:= []) of
+    true -> #{};
+    false -> Stbl
+end, "__cur_bounds", M)
+    end.
+
+%% Rendered type parameter whose bound declares a trait method, or `nil` when the call names an
+%% ordinary function or no bound is in scope.
+% -spec xar_cur_bound_tv(string(), any()) -> any().
+xar_cur_bound_tv(Mlow, Stbl) ->
+    case (Stbl =:= nil orelse Stbl =:= []) of
+        true -> nil;
+        false ->
+            Bm = maps:get("__cur_bounds", Stbl, nil),
+            case (Bm =:= nil orelse Bm =:= []) of
+                true -> nil;
+                false ->
+                    Tl = xar_method_trait(Mlow, Stbl),
+                    case (Tl =:= nil orelse Tl =:= []) of
+                        true -> nil;
+                        false -> maps:get(Tl, Bm, nil)
+                    end
+            end
     end.
 
 %% Attach the enclosing function's declared `!e` effect-variable set to an immutable symbol table copy, so a type
@@ -2775,6 +2993,357 @@ xar_partition_tparams(Tps) ->
 xar_value_tparams(Tps) ->
     {values, Vtps, _Evs} = xar_partition_tparams(Tps),
     Vtps.
+
+%% Recognize a `(trait (Ord a) (m (params) -> R) ...)` declaration, the Wave-T9C trait form whose
+%% header names the trait and its single implementing type variable.
+% -spec xar_trait_form_p(any()) -> boolean().
+xar_trait_form_p(F) ->
+    case (is_list(F) andalso F =/= []) of
+        true ->
+            case is_atom(al_car(F)) of
+                true ->
+                    case (al_str(al_car(F)) =:= "trait") of
+                        true ->
+                            case (xar_proper_list_len(F) >= 2) of
+                                true ->
+                                    case is_atom(al_car(al_cdr(F))) of
+                                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                        _ ->
+                                            case al_pairp(al_car(al_cdr(F))) of
+                                                true ->
+                                                    case al_truthy(xar_proper_list_p(al_car(al_cdr(F)))) of
+                                                        true ->
+                                                            is_atom(al_car(al_car(al_cdr(F))));
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Split a trait header into `(values raw-name tyvar-low)`, where the type variable is `""` for the
+%% bare `(trait Name ...)` spelling.
+xar_trait_hdr(F) ->
+    H = al_car(al_cdr(F)),
+    case is_atom(H) of
+        true -> {values, al_str(H), ""};
+        false ->
+            {values, al_str(al_car(H)), case al_pairp(al_cdr(H)) of
+    true -> string:lowercase(al_str(al_car(al_cdr(H))));
+    false -> ""
+end}
+    end.
+
+%% Method declaration headers of a trait, keeping only well-formed `(name (params) ...)` entries so a
+%% malformed member can never derail a rendering.
+xar_trait_methods(F) ->
+    xar_filter(
+        al_cdr(al_cdr(F)),
+        fun(D) -> case (is_list(D) andalso D =/= []) of
+                true ->
+                    case is_atom(al_car(D)) of
+                        true ->
+                            case al_truthy(xar_proper_list_p(D)) of true -> (xar_proper_list_len(D) >= 2); false -> nil end;
+                        false -> nil
+                    end;
+                false -> nil
+            end end
+    ).
+
+%% Drop the `&rest` marker from a parameter list, keeping the typed tail parameter itself, so trait
+%% signatures and generated forwarders never declare a phantom parameter for the marker.
+xar_strip_rest_marker(Params, Acc) ->
+    case (not (is_list(Params) andalso Params =/= [])) of
+        true -> lists:reverse(Acc);
+        false -> case (is_atom(al_car(Params)) andalso (string:lowercase(al_str(al_car(Params))) =:= "&rest")) of
+            true -> xar_strip_rest_marker(al_cdr(Params), Acc);
+            false -> xar_strip_rest_marker(al_cdr(Params), al_cons(al_car(Params), Acc))
+        end
+    end.
+
+%% Split a trait method header into `(values raw-name params has-ret ret-expr)`, reading the `-> R`
+%% marker the declaration shares with `def`.
+xar_trait_method_parts(D) ->
+    Raw = al_str(al_car(D)),
+    Params = xar_strip_rest_marker(al_car(al_cdr(D)), nil),
+    Rest = al_cdr(al_cdr(D)),
+    HasRet = case (is_list(Rest) andalso Rest =/= []) of
+        true ->
+            case is_atom(al_car(Rest)) of
+                true ->
+                    case al_truthy(xar_str_eq2(al_str(al_car(Rest)), "->", "|->|")) of
+                        true ->
+                            al_pairp(al_cdr(Rest));
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end,
+    {values, Raw, Params, HasRet, case al_truthy(HasRet) of
+    true -> al_car(al_cdr(Rest));
+    false -> nil
+end}.
+
+%% Recognize an `(impl (Ord i64) (def m ...) ...)` declaration, the Wave-T9C form binding one trait
+%% to one concrete type.
+% -spec xar_impl_form_p(any()) -> boolean().
+xar_impl_form_p(F) ->
+    case (is_list(F) andalso F =/= []) of
+        true ->
+            case is_atom(al_car(F)) of
+                true ->
+                    case (al_str(al_car(F)) =:= "impl") of
+                        true ->
+                            case (xar_proper_list_len(F) >= 2) of
+                                true ->
+                                    case al_pairp(al_car(al_cdr(F))) of
+                                        true ->
+                                            case al_truthy(xar_proper_list_p(al_car(al_cdr(F)))) of
+                                                true ->
+                                                    (is_atom(al_car(al_car(al_cdr(F)))) andalso al_pairp(al_cdr(al_car(al_cdr(F)))));
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Split an impl header into `(values trait-raw type-expr)`.
+xar_impl_hdr(F) ->
+    {values, al_str(al_car(al_car(al_cdr(F)))), al_car(al_cdr(al_car(al_cdr(F))))}.
+
+%% Member `def` forms of an impl, ignoring anything that is not a well-formed definition.
+xar_impl_members(F) ->
+    xar_filter(
+        al_cdr(al_cdr(F)),
+        fun(D) -> case (is_list(D) andalso D =/= []) of
+                true ->
+                    case is_atom(al_car(D)) of
+                        true ->
+                            case (al_truthy(xar_str_eq2(al_str(al_car(D)), "def", "def-")) orelse
+                                al_truthy(xar_str_eq2(al_str(al_car(D)), "defun", "defun-local"))) of
+                                true ->
+                                    case (xar_proper_list_len(D) >= 3) of true -> xar_fn_hdr_p(al_car(al_cdr(D))); false -> nil end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end end
+    ).
+
+%% Flatten a type expression into a lowercase dashed label (`i64`, `point`, `list-i64`) used to build
+%% per-impl function and type names that stay injective across impls of one trait.
+% -spec xar_ty_expr_label(any()) -> string().
+xar_ty_expr_label(Ty) ->
+    case is_atom(Ty) of
+        true -> string:lowercase(al_str(Ty));
+        false -> case (Ty =:= nil orelse Ty =:= []) of
+            true -> "nil";
+            false -> case (is_list(Ty) andalso Ty =/= []) of
+                true -> string_join(xar_map_list(Ty, fun(X) -> xar_ty_expr_label(X) end), "-");
+                false -> string:lowercase(al_str(Ty))
+            end
+        end
+    end.
+
+%% Map a label's bytes to identifier-safe characters, turning separators into `_` so impl labels are
+%% legal names in every target.
+% -spec xar_label_ident_loop(string(), integer(), integer(), xar_strlist()) -> string().
+xar_label_ident_loop(S, I, N, Acc) ->
+    case (I >= N) of
+        true -> bytes_concat(lists:reverse(Acc));
+        false ->
+            C = al_at(S, I),
+            xar_label_ident_loop(
+                S,
+                al_wrap((I + 1)),
+                N,
+                al_cons(case (((C >= 48) andalso (C =< 57)) orelse
+                    ((C >= 65) andalso (C =< 90)) orelse
+                    ((C >= 97) andalso (C =< 122))) of
+                    true -> al_sub(S, I, al_wrap((I + 1)));
+                    false -> "_"
+                end, Acc)
+            )
+    end.
+
+%% Identifier-safe spelling of a label built from a type expression.
+% -spec xar_label_ident(string()) -> string().
+xar_label_ident(S) ->
+    xar_label_ident_loop(S, 0, al_len(S), nil).
+
+%% Dashed base name of one impl (`ord-i64`), the stem every target derives its impl function,
+%% object, class or dictionary names from.
+% -spec xar_impl_base_raw(any(), any()) -> string().
+xar_impl_base_raw(TraitRaw, Ty) ->
+    (string:lowercase(TraitRaw) ++ "-" ++ xar_ty_expr_label(Ty)).
+
+%% Rewrite one impl member into a uniquely named top-level `def` (`cmp` -> `ord-i64-cmp`) so the
+%% ordinary function renderers emit its body and targets without overloading keep distinct names.
+xar_impl_member_rename(Base, D) ->
+    Hdr = al_car(al_cdr(D)),
+    Mraw = case is_atom(Hdr) of
+        true -> al_str(Hdr);
+        false -> al_str(al_car(Hdr))
+    end,
+    Nsym = al_sym((Base ++ "-" ++ string:lowercase(Mraw))),
+    Nhdr = case is_atom(Hdr) of
+        true -> Nsym;
+        false -> al_cons(Nsym, al_cdr(Hdr))
+    end,
+    [al_car(D) | al_cons(Nhdr, al_cdr(al_cdr(D)))].
+
+%% Method name of an impl member as written in the source.
+% -spec xar_impl_member_name(any()) -> string().
+xar_impl_member_name(D) ->
+    Hdr = al_car(al_cdr(D)),
+    case is_atom(Hdr) of
+        true -> al_str(Hdr);
+        false -> al_str(al_car(Hdr))
+    end.
+
+%% All renamed member definitions of an impl, the form list every target renders in place of the
+%% `impl` block itself.
+xar_impl_renamed_members(F) ->
+    {values, Traw, Ty} = xar_impl_hdr(F),
+    Base = xar_impl_base_raw(Traw, Ty),
+    xar_map_list(xar_impl_members(F), fun(D) -> xar_impl_member_rename(Base, D) end).
+
+%% Parameter symbols of a definition's parameter list, the argument names a synthesized forwarder
+%% passes straight through.
+xar_param_syms(Params, Acc) ->
+    case (not (is_list(Params) andalso Params =/= [])) of
+        true -> lists:reverse(Acc);
+        false ->
+            {values, Psym, _Ht, _Ty} = xar_split_typed_item(al_car(Params)),
+            xar_param_syms(al_cdr(Params), al_cons(Psym, Acc))
+    end.
+
+%% Build the synthesized `(def cmp (params) -> R (ord-i64-cmp x y))` forwarder for one trait method
+%% with a single impl, so ordinary function renderers emit it with the right types and spec.
+% -spec xar_make_forwarder_def(string(), any()) -> any().
+xar_make_forwarder_def(Mlow, Impl) ->
+    {values, Traw, Ty} = xar_impl_hdr(Impl),
+    D = al_car(xar_filter(
+    xar_impl_members(Impl),
+    fun(M) -> (string:lowercase(xar_impl_member_name(M)) =:= Mlow) end
+)),
+    Fn = al_sym((xar_impl_base_raw(Traw, Ty) ++ "-" ++ Mlow)),
+    {values, Params, HasRet, Ret} = xar_def_sig_parts(D),
+    Call = al_cons(Fn, xar_param_syms(Params, nil)),
+    case al_truthy(HasRet) of
+        true -> [def, al_sym(Mlow), Params, al_sym("->"), Ret, Call];
+        false -> [def, al_sym(Mlow), Params, Call]
+    end.
+
+%% Collect one synthesized forwarder per trait method that exactly one impl provides and that the
+%% program does not already define as an ordinary function.
+xar_trait_fwd_defs_loop(Mlows, Tlow, Impls, Stbl, Acc) ->
+    case (Mlows =:= nil orelse Mlows =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            Mlow = al_car(Mlows),
+            Defs = xar_filter(Impls, fun(I) -> xar_impl_has_member_p(I, Mlow) end),
+            xar_trait_fwd_defs_loop(
+                al_cdr(Mlows),
+                Tlow,
+                Impls,
+                Stbl,
+                case ((Defs =:= nil orelse Defs =:= []) orelse
+                    (not al_null(al_cdr(Defs))) orelse
+                    (not al_truthy(xar_trait_owns_method_p(Tlow, Mlow, Stbl)))) of
+                    true -> Acc;
+                    false -> al_cons(xar_make_forwarder_def(Mlow, al_car(Defs)), Acc)
+                end
+            )
+    end.
+
+%% Synthesized monomorphic forwarder definitions of a trait.
+% -spec xar_trait_forwarder_defs(string(), any()) -> any().
+xar_trait_forwarder_defs(Tlow, Stbl) ->
+    Tf = xar_trait_form_of(Tlow, Stbl),
+    Impls = xar_trait_impls(Tlow, Stbl),
+    xar_trait_fwd_defs_loop(xar_trait_method_lows(Tf, Impls), Tlow, Impls, Stbl, nil).
+
+%% Collect one synthesized definition per trait method that several impls provide, so the name and
+%% arity of a dispatching forwarder are registered even where its clauses are emitted by hand.
+xar_trait_disp_defs_loop(Mlows, Tlow, Impls, Stbl, Acc) ->
+    case (Mlows =:= nil orelse Mlows =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            Mlow = al_car(Mlows),
+            Defs = xar_filter(Impls, fun(I) -> xar_impl_has_member_p(I, Mlow) end),
+            xar_trait_disp_defs_loop(
+                al_cdr(Mlows),
+                Tlow,
+                Impls,
+                Stbl,
+                case ((Defs =:= nil orelse Defs =:= []) orelse
+                    al_null(al_cdr(Defs)) orelse
+                    (not al_truthy(xar_trait_owns_method_p(Tlow, Mlow, Stbl)))) of
+                    true -> Acc;
+                    false -> al_cons(xar_make_forwarder_def(Mlow, al_car(Defs)), Acc)
+                end
+            )
+    end.
+
+%% Synthesized definitions standing in for a trait's multi-impl dispatchers.
+% -spec xar_trait_dispatch_defs(string(), any()) -> any().
+xar_trait_dispatch_defs(Tlow, Stbl) ->
+    Tf = xar_trait_form_of(Tlow, Stbl),
+    Impls = xar_trait_impls(Tlow, Stbl),
+    xar_trait_disp_defs_loop(xar_trait_method_lows(Tf, Impls), Tlow, Impls, Stbl, nil).
+
+%% Definitions one impl contributes to a target: its per-impl members plus, at the last impl of the
+%% trait, the monomorphic forwarders covering every impl.
+xar_impl_expansion_defs(F, Stbl) ->
+    {values, Traw, _Ty} = xar_impl_hdr(F),
+    Tlow = string:lowercase(Traw),
+    xar_append_fast(
+        xar_impl_renamed_members(F),
+        case al_truthy(xar_impl_is_last_p(F, xar_trait_impls(Tlow, Stbl))) of
+            true -> xar_append_fast(xar_trait_forwarder_defs(Tlow, Stbl), xar_trait_dispatch_defs(Tlow, Stbl));
+            false -> nil
+        end
+    ).
+
+%% Replace every `impl` block by the per-impl definitions it expands to, for the name-collection
+%% passes that only need to know which top-level functions a program defines.
+xar_expand_impl_forms(Forms, Acc) ->
+    case (Forms =:= nil orelse Forms =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            xar_expand_impl_forms(
+                al_cdr(Forms),
+                case al_truthy(xar_impl_form_p(al_car(Forms))) of
+                    true -> xar_rev_append(xar_impl_renamed_members(al_car(Forms)), Acc);
+                    false -> al_cons(al_car(Forms), Acc)
+                end
+            )
+    end.
+
+%% Parameter list, return marker and return type of a definition, the pieces a generated forwarder or
+%% interface method reuses verbatim.
+xar_def_sig_parts(D) ->
+    Params = xar_strip_rest_marker(al_car(al_cdr(al_cdr(D))), nil),
+    Rest = al_cdr(al_cdr(al_cdr(D))),
+    {values, HasRet, RawRet, _Hc, _Cs, _Rq, _En, _Dc, _Body} = xar_split_defun_parts_ev(Rest, nil),
+    {values, Params, HasRet, RawRet}.
 
 %% Recognize a `!`-prefixed symbol in a type-argument position (a static capability `!io`, a declared
 %% `!e` effect variable, or a `!Type` uniqueness sigil), which is the only shape an effect argument takes.
@@ -4506,7 +5075,10 @@ xar_scan_decl_cases_loop(Src, Idx, N, Depth, Kind, Inmod, Quoted, Cases) ->
                                     true -> Low = string:lowercase(al_sub(Src, P, End_1)),
                                     Nk = case (Low =:= "data") of
                                         true -> 2;
-                                        false -> case ((Low =:= "struct") orelse (Low =:= "defstruct") orelse (Low =:= "type")) of
+                                        false -> case ((Low =:= "struct") orelse
+                                            (Low =:= "defstruct") orelse
+                                            (Low =:= "type") orelse
+                                            (Low =:= "trait")) of
                                             true -> 3;
                                             false -> case ((Depth =:= 1) andalso (Low =:= "module")) of
                                                 true -> 10;
@@ -5194,6 +5766,101 @@ end ++ Key_1), true),
             end
     end.
 
+%% Index every method header of a trait to its owning trait so a bare call or a constrained generic
+%% can be resolved back to the declaration that names it.
+xar_prescan_trait_methods(Tlow, Ms, Stbl) ->
+    case (Ms =:= nil orelse Ms =:= []) of
+        true -> Stbl;
+        false ->
+            K = ("__trait_of_" ++ string:lowercase(al_str(al_car(al_car(Ms))))),
+            xar_prescan_trait_methods(
+                Tlow,
+                al_cdr(Ms),
+                case maps:is_key(K, Stbl) of
+                    true -> Stbl;
+                    false -> al_put(Stbl, K, Tlow)
+                end
+            )
+    end.
+
+%% Register a Wave-T9C `trait` declaration: the form itself (so renderers read its method headers),
+%% its PascalCase base and its method index.
+xar_prescan_trait(F, Stbl, Cases) ->
+    {values, Traw, _Tv} = xar_trait_hdr(F),
+    Tlow = string:lowercase(Traw),
+    S0 = al_put(al_put(al_put(Stbl, ("__trait_" ++ Tlow), F), ("__trait_pascal_" ++ Tlow), xar_pascal_base_for(Traw, Cases)), "__has_traits", true),
+    xar_prescan_trait_methods(Tlow, xar_trait_methods(F), S0).
+
+%% Register the per-impl function names an impl expands into, so module-scope resolution and name
+%% mangling treat them exactly like hand-written top-level definitions.
+xar_prescan_impl_names(Ds, Stbl, ModPfx) ->
+    case (Ds =:= nil orelse Ds =:= []) of
+        true -> Stbl;
+        false ->
+            {values, _Fs, Fraw, _Tps} = xar_split_fn_hdr(al_car(al_cdr(al_car(Ds)))),
+            xar_prescan_impl_names(al_cdr(Ds), xar_mod_put_def(Stbl, ModPfx, string:lowercase(Fraw)), ModPfx)
+    end.
+
+%% Append one `impl` form to its trait's implementation list and register its expanded member names.
+xar_prescan_impl(F, Stbl, ModPfx) ->
+    {values, Traw, _Ty} = xar_impl_hdr(F),
+    Tlow = string:lowercase(Traw),
+    K = ("__impls_" ++ Tlow),
+    Prev = al_map_get_or(Stbl, K, nil),
+    S0 = al_put(al_put(Stbl, K, xar_append_fast(Prev, [F])), "__has_traits", true),
+    xar_prescan_impl_names(xar_impl_renamed_members(F), S0, ModPfx).
+
+%% Trait declaration form registered under a lowercased trait name, or `nil`.
+xar_trait_form_of(Tlow, Stbl) ->
+    case (Stbl =:= nil orelse Stbl =:= []) of
+        true -> nil;
+        false -> maps:get(("__trait_" ++ Tlow), Stbl, nil)
+    end.
+
+%% Impl forms registered for a trait, in source order.
+xar_trait_impls(Tlow, Stbl) ->
+    case (Stbl =:= nil orelse Stbl =:= []) of
+        true -> nil;
+        false -> al_map_get_or(Stbl, ("__impls_" ++ Tlow), nil)
+    end.
+
+%% Lowercased name of the trait declaring a method, or `nil` when the call names an ordinary function.
+xar_method_trait(Mlow, Stbl) ->
+    case (Stbl =:= nil orelse Stbl =:= []) of
+        true -> nil;
+        false -> maps:get(("__trait_of_" ++ Mlow), Stbl, nil)
+    end.
+
+%% True when a trait may own the monomorphic forwarder of a method name: the program must not define
+%% that name as an ordinary function, and no earlier trait may declare the same method.
+% -spec xar_trait_owns_method_p(string(), string(), any()) -> boolean().
+xar_trait_owns_method_p(Tlow, Mlow, Stbl) ->
+    case (not maps:is_key(("__def_name_" ++ Mlow), Stbl)) of
+        true ->
+            begin
+                Owner = xar_method_trait(Mlow, Stbl),
+                ((Owner =:= nil orelse Owner =:= []) orelse (Owner =:= Tlow))
+            end;
+        false -> nil
+    end.
+
+%% Rendered trait name for a target identifier namespace, falling back to the raw spelling when the
+%% trait is declared in another compilation unit.
+% -spec xar_trait_pascal(any(), any(), any()) -> string().
+xar_trait_pascal(Traw, Stbl, Kw) ->
+    Tlow = string:lowercase(Traw),
+    Hit = case (Stbl =:= nil orelse Stbl =:= []) of
+        true -> nil;
+        false -> maps:get(("__trait_pascal_" ++ Tlow), Stbl, nil)
+    end,
+    xar_fix_ident_head(
+        case (Hit =:= nil orelse Hit =:= []) of
+            true -> xar_pascal_loop(Traw, 0, al_len(Traw), true, nil);
+            false -> Hit
+        end,
+        Kw
+    ).
+
 %% First pre-scan pass registering inline modules, exports, defs, `struct`/`data` headers, type
 %% parameters, and ADT variants.
 xar_prescan_type_hdrs_loop(Forms, Stbl, Cases, ModPfx) ->
@@ -5214,103 +5881,109 @@ xar_prescan_type_hdrs_loop(Forms, Stbl, Cases, ModPfx) ->
                         xar_prescan_type_hdrs_loop(Rem, S1, Cases, ModPfx);
                         false -> case ((Hn =:= "export") andalso (not (ModPfx =:= nil orelse ModPfx =:= []))) of
                             true -> xar_prescan_type_hdrs_loop(Rem, xar_prescan_mod_exps(al_cdr(F), Stbl, ModPfx), Cases, ModPfx);
-                            false -> case (((Hn =:= "defun") orelse (Hn =:= "defun-local") orelse (Hn =:= "def") orelse (Hn =:= "def-")) andalso
-                                al_pairp(al_cdr(F)) andalso
-                                al_truthy(xar_fn_hdr_p(al_car(al_cdr(F))))) of
-                                true -> {values, _Fsym, Fraw, _Tps} = xar_split_fn_hdr(al_car(al_cdr(F))),
-                                xar_prescan_type_hdrs_loop(
-                                    Rem,
-                                    xar_mod_put_def(Stbl, ModPfx, string:lowercase(Fraw)),
-                                    Cases,
-                                    ModPfx
-                                );
-                                false -> case ((Hn =:= "type") andalso
-                                    al_pairp(al_cdr(F)) andalso
-                                    al_pairp(al_cdr(al_cdr(F))) andalso
-                                    (is_atom(al_car(al_cdr(F))) orelse
-                                        (al_pairp(al_car(al_cdr(F))) andalso is_atom(al_car(al_car(al_cdr(F))))))) of
-                                    true -> {values, _Tsym, Traw, Tps} = xar_split_type_hdr(al_car(al_cdr(F))),
-                                    Tlow = string:lowercase(Traw),
-                                    Tpbase = xar_pascal_base_for(Traw, Cases),
-                                    Key = case (ModPfx =:= nil orelse ModPfx =:= []) of
-                                        true -> Tlow;
-                                        false -> (ModPfx ++ "/" ++ Tlow)
-                                    end,
-                                    St00 = al_put(al_put(al_put(Stbl, ("__type_" ++ Key), true), ("__pascal_" ++ Key), Tpbase), "__has_type_alias", true),
-                                    St0a = al_put(St00, (case (ModPfx =:= nil orelse ModPfx =:= []) of
+                            false -> case al_truthy(xar_trait_form_p(F)) of
+                                true -> xar_prescan_type_hdrs_loop(Rem, xar_prescan_trait(F, Stbl, Cases), Cases, ModPfx);
+                                false -> case al_truthy(xar_impl_form_p(F)) of
+                                    true -> xar_prescan_type_hdrs_loop(Rem, xar_prescan_impl(F, Stbl, ModPfx), Cases, ModPfx);
+                                    false -> case (((Hn =:= "defun") orelse (Hn =:= "defun-local") orelse (Hn =:= "def") orelse (Hn =:= "def-")) andalso
+                                        al_pairp(al_cdr(F)) andalso
+                                        al_truthy(xar_fn_hdr_p(al_car(al_cdr(F))))) of
+                                        true -> {values, _Fsym, Fraw, _Tps} = xar_split_fn_hdr(al_car(al_cdr(F))),
+                                        xar_prescan_type_hdrs_loop(
+                                            Rem,
+                                            al_put(xar_mod_put_def(Stbl, ModPfx, string:lowercase(Fraw)), ("__def_name_" ++ string:lowercase(Fraw)), true),
+                                            Cases,
+                                            ModPfx
+                                        );
+                                        false -> case ((Hn =:= "type") andalso
+                                            al_pairp(al_cdr(F)) andalso
+                                            al_pairp(al_cdr(al_cdr(F))) andalso
+                                            (is_atom(al_car(al_cdr(F))) orelse
+                                                (al_pairp(al_car(al_cdr(F))) andalso is_atom(al_car(al_car(al_cdr(F))))))) of
+                                            true -> {values, _Tsym, Traw, Tps} = xar_split_type_hdr(al_car(al_cdr(F))),
+                                            Tlow = string:lowercase(Traw),
+                                            Tpbase = xar_pascal_base_for(Traw, Cases),
+                                            Key = case (ModPfx =:= nil orelse ModPfx =:= []) of
+                                                true -> Tlow;
+                                                false -> (ModPfx ++ "/" ++ Tlow)
+                                            end,
+                                            St00 = al_put(al_put(al_put(Stbl, ("__type_" ++ Key), true), ("__pascal_" ++ Key), Tpbase), "__has_type_alias", true),
+                                            St0a = al_put(St00, (case (ModPfx =:= nil orelse ModPfx =:= []) of
     true -> "__top_type_";
     false -> "__mod_type_"
 end ++ Key), true),
-                                    St0 = case (Tps =:= nil orelse Tps =:= []) of
-                                        true -> al_put(St0a, ("__type_target_" ++ Key), al_car(al_cdr(al_cdr(F))));
-                                        false -> St0a
-                                    end,
-                                    St1 = case (Tps =:= nil orelse Tps =:= []) of
-                                        true -> St0;
-                                        false -> al_put(St0, ("__type_tparams_" ++ Key), Tps)
-                                    end,
-                                    St2 = xar_mod_put_def(St1, ModPfx, Tlow),
-                                    xar_prescan_type_hdrs_loop(Rem, St2, Cases, ModPfx);
-                                    false -> case (al_truthy(xar_str_eq2(Hn, "defstruct", "struct")) andalso
-                                        al_pairp(al_cdr(F)) andalso
-                                        (is_atom(al_car(al_cdr(F))) orelse
-                                            (al_pairp(al_car(al_cdr(F))) andalso is_atom(al_car(al_car(al_cdr(F))))))) of
-                                        true -> {values, _Ssym, Sname, Tps_1} = xar_split_type_hdr(al_car(al_cdr(F))),
-                                        Slow = string:lowercase(Sname),
-                                        Pbase = xar_pascal_base_for(Sname, Cases),
-                                        Key_1 = case (ModPfx =:= nil orelse ModPfx =:= []) of
-                                            true -> Slow;
-                                            false -> (ModPfx ++ "/" ++ Slow)
-                                        end,
-                                        St00_1 = al_put(al_put(Stbl, ("__type_" ++ Key_1), true), ("__pascal_" ++ Key_1), Pbase),
-                                        St0_1 = al_put(St00_1, (case (ModPfx =:= nil orelse ModPfx =:= []) of
+                                            St0 = case (Tps =:= nil orelse Tps =:= []) of
+                                                true -> al_put(St0a, ("__type_target_" ++ Key), al_car(al_cdr(al_cdr(F))));
+                                                false -> St0a
+                                            end,
+                                            St1 = case (Tps =:= nil orelse Tps =:= []) of
+                                                true -> St0;
+                                                false -> al_put(St0, ("__type_tparams_" ++ Key), Tps)
+                                            end,
+                                            St2 = xar_mod_put_def(St1, ModPfx, Tlow),
+                                            xar_prescan_type_hdrs_loop(Rem, St2, Cases, ModPfx);
+                                            false -> case (al_truthy(xar_str_eq2(Hn, "defstruct", "struct")) andalso
+                                                al_pairp(al_cdr(F)) andalso
+                                                (is_atom(al_car(al_cdr(F))) orelse
+                                                    (al_pairp(al_car(al_cdr(F))) andalso is_atom(al_car(al_car(al_cdr(F))))))) of
+                                                true -> {values, _Ssym, Sname, Tps_1} = xar_split_type_hdr(al_car(al_cdr(F))),
+                                                Slow = string:lowercase(Sname),
+                                                Pbase = xar_pascal_base_for(Sname, Cases),
+                                                Key_1 = case (ModPfx =:= nil orelse ModPfx =:= []) of
+                                                    true -> Slow;
+                                                    false -> (ModPfx ++ "/" ++ Slow)
+                                                end,
+                                                St00_1 = al_put(al_put(Stbl, ("__type_" ++ Key_1), true), ("__pascal_" ++ Key_1), Pbase),
+                                                St0_1 = al_put(St00_1, (case (ModPfx =:= nil orelse ModPfx =:= []) of
     true -> "__top_type_";
     false -> "__mod_type_"
 end ++ Key_1), true),
-                                        St1_1 = case (Tps_1 =:= nil orelse Tps_1 =:= []) of
-                                            true -> St0_1;
-                                            false -> xar_add_tparams_map(Tps_1, al_put(St0_1, ("__type_tparams_" ++ Key_1), Tps_1))
-                                        end,
-                                        St2_1 = xar_mod_put_def(
-                                            xar_mod_put_def(xar_mod_put_def(St1_1, ModPfx, Slow), ModPfx, ("make-" ++ Slow)),
-                                            ModPfx,
-                                            (Slow ++ "-p")
-                                        ),
-                                        xar_prescan_type_hdrs_loop(Rem, St2_1, Cases, ModPfx);
-                                        false -> case ((Hn =:= "data") andalso
-                                            al_pairp(al_cdr(F)) andalso
-                                            (is_atom(al_car(al_cdr(F))) orelse
-                                                (al_pairp(al_car(al_cdr(F))) andalso is_atom(al_car(al_car(al_cdr(F))))))) of
-                                            true -> {values, _Tsym_1, Traw_1, Tps_2} = xar_split_type_hdr(al_car(al_cdr(F))),
-                                            Tlow_1 = string:lowercase(Traw_1),
-                                            Tpbase_1 = xar_pascal_base_for(Traw_1, Cases),
-                                            Dtag = xar_data_pick_dtag(al_cdr(al_cdr(F))),
-                                            Key_2 = case (ModPfx =:= nil orelse ModPfx =:= []) of
-                                                true -> Tlow_1;
-                                                false -> (ModPfx ++ "/" ++ Tlow_1)
-                                            end,
-                                            St00_2 = al_put(al_put(al_put(Stbl, ("__type_" ++ Key_2), true), ("__adt_dtag_" ++ Key_2), Dtag), ("__pascal_" ++ Key_2), Tpbase_1),
-                                            St0_2 = al_put(St00_2, (case (ModPfx =:= nil orelse ModPfx =:= []) of
+                                                St1_1 = case (Tps_1 =:= nil orelse Tps_1 =:= []) of
+                                                    true -> St0_1;
+                                                    false -> xar_add_tparams_map(Tps_1, al_put(St0_1, ("__type_tparams_" ++ Key_1), Tps_1))
+                                                end,
+                                                St2_1 = xar_mod_put_def(
+                                                    xar_mod_put_def(xar_mod_put_def(St1_1, ModPfx, Slow), ModPfx, ("make-" ++ Slow)),
+                                                    ModPfx,
+                                                    (Slow ++ "-p")
+                                                ),
+                                                xar_prescan_type_hdrs_loop(Rem, St2_1, Cases, ModPfx);
+                                                false -> case ((Hn =:= "data") andalso
+                                                    al_pairp(al_cdr(F)) andalso
+                                                    (is_atom(al_car(al_cdr(F))) orelse
+                                                        (al_pairp(al_car(al_cdr(F))) andalso is_atom(al_car(al_car(al_cdr(F))))))) of
+                                                    true -> {values, _Tsym_1, Traw_1, Tps_2} = xar_split_type_hdr(al_car(al_cdr(F))),
+                                                    Tlow_1 = string:lowercase(Traw_1),
+                                                    Tpbase_1 = xar_pascal_base_for(Traw_1, Cases),
+                                                    Dtag = xar_data_pick_dtag(al_cdr(al_cdr(F))),
+                                                    Key_2 = case (ModPfx =:= nil orelse ModPfx =:= []) of
+                                                        true -> Tlow_1;
+                                                        false -> (ModPfx ++ "/" ++ Tlow_1)
+                                                    end,
+                                                    St00_2 = al_put(al_put(al_put(Stbl, ("__type_" ++ Key_2), true), ("__adt_dtag_" ++ Key_2), Dtag), ("__pascal_" ++ Key_2), Tpbase_1),
+                                                    St0_2 = al_put(St00_2, (case (ModPfx =:= nil orelse ModPfx =:= []) of
     true -> "__top_type_";
     false -> "__mod_type_"
 end ++ Key_2), true),
-                                            St1_2 = case (Tps_2 =:= nil orelse Tps_2 =:= []) of
-                                                true -> St0_2;
-                                                false -> xar_add_tparams_map(Tps_2, al_put(St0_2, ("__type_tparams_" ++ Key_2), Tps_2))
-                                            end,
-                                            St2_2 = xar_mod_put_def(xar_mod_put_def(St1_2, ModPfx, Tlow_1), ModPfx, (Tlow_1 ++ "-p")),
-                                            Md0 = case (ModPfx =:= nil orelse ModPfx =:= []) of
-                                                true -> #{};
-                                                false -> al_map_get_or(St2_2, ("__mod_defs_" ++ ModPfx), #{})
-                                            end,
-                                            Md1 = xar_mod_add_data_var_defs(Md0, al_cdr(al_cdr(F))),
-                                            St3 = case (ModPfx =:= nil orelse ModPfx =:= []) of
-                                                true -> St2_2;
-                                                false -> al_put(St2_2, ("__mod_defs_" ++ ModPfx), Md1)
-                                            end,
-                                            St4 = xar_prescan_data_variants(Tlow_1, al_cdr(al_cdr(F)), St3, Cases, ModPfx),
-                                            xar_prescan_type_hdrs_loop(Rem, al_put(St4, "__has_adt", true), Cases, ModPfx);
-                                            false -> xar_prescan_type_hdrs_loop(Rem, Stbl, Cases, ModPfx)
+                                                    St1_2 = case (Tps_2 =:= nil orelse Tps_2 =:= []) of
+                                                        true -> St0_2;
+                                                        false -> xar_add_tparams_map(Tps_2, al_put(St0_2, ("__type_tparams_" ++ Key_2), Tps_2))
+                                                    end,
+                                                    St2_2 = xar_mod_put_def(xar_mod_put_def(St1_2, ModPfx, Tlow_1), ModPfx, (Tlow_1 ++ "-p")),
+                                                    Md0 = case (ModPfx =:= nil orelse ModPfx =:= []) of
+                                                        true -> #{};
+                                                        false -> al_map_get_or(St2_2, ("__mod_defs_" ++ ModPfx), #{})
+                                                    end,
+                                                    Md1 = xar_mod_add_data_var_defs(Md0, al_cdr(al_cdr(F))),
+                                                    St3 = case (ModPfx =:= nil orelse ModPfx =:= []) of
+                                                        true -> St2_2;
+                                                        false -> al_put(St2_2, ("__mod_defs_" ++ ModPfx), Md1)
+                                                    end,
+                                                    St4 = xar_prescan_data_variants(Tlow_1, al_cdr(al_cdr(F)), St3, Cases, ModPfx),
+                                                    xar_prescan_type_hdrs_loop(Rem, al_put(St4, "__has_adt", true), Cases, ModPfx);
+                                                    false -> xar_prescan_type_hdrs_loop(Rem, Stbl, Cases, ModPfx)
+                                                end
+                                            end
                                         end
                                     end
                                 end
@@ -5522,106 +6195,141 @@ xar_prescan_top_loop_mod(Forms, Df, St, Ef, Sx, Jt, Sp, Pm, Io, Stbl, Cases, Mod
                                     );
                                     false -> case (Hn =:= "export") of
                                         true -> xar_prescan_top_loop_mod(Rem, Df, St, Ef, Sx, Jt, Sp, Pm, Io, Stbl, Cases, ModCtx, ModPfx);
-                                        false -> case ((Hn =:= "defun") orelse (Hn =:= "defun-local") orelse (Hn =:= "def") orelse (Hn =:= "def-")) of
-                                            true -> Tps0 = case (al_pairp(al_cdr(F)) andalso al_truthy(xar_fn_hdr_p(al_car(al_cdr(F))))) of
-                                                true ->
-                                                    {values, _Fs, _Fr, Ts} = xar_split_fn_hdr(al_car(al_cdr(F))),
-                                                    Ts;
-                                                false -> nil
-                                            end,
-                                            {values, Tps, Evars} = xar_partition_tparams(Tps0),
-                                            Tpset = case (Tps =:= nil orelse Tps =:= []) of
-                                                true -> nil;
-                                                false -> xar_tparam_strs_to_set(Tps, #{})
-                                            end,
-                                            Evset = case (Evars =:= nil orelse Evars =:= []) of
-                                                true -> nil;
-                                                false -> xar_tparam_strs_to_set(Evars, #{})
-                                            end,
-                                            Rest = case (al_pairp(al_cdr(F)) andalso al_pairp(al_cdr(al_cdr(F)))) of
-                                                true -> al_cdr(al_cdr(al_cdr(F)));
-                                                false -> nil
-                                            end,
-                                            Ppreds = case (al_pairp(al_cdr(F)) andalso al_pairp(al_cdr(al_cdr(F)))) of
-                                                true -> xar_prescan_param_preds(al_car(al_cdr(al_cdr(F))), nil);
-                                                false -> nil
-                                            end,
-                                            {values, Hr, Rty, Hc, Cs, Reqs, Ens, Decs, Body} = xar_split_defun_parts_ev(Rest, Evset),
-                                            {values, _Rbase, Hrp, Rpred} = case al_truthy(Hr) of
-                                                true -> xar_split_ret_refinement_tp(Rty, Stbl, Tpset, ModCtx);
-                                                false -> {values, nil, nil, nil}
-                                            end,
-                                            E0 = xar_push_list_rev(
-                                                Ppreds,
-                                                xar_push_list_rev(
-                                                    Reqs,
-                                                    xar_push_list_rev(Ens, xar_push_list_rev(Decs, xar_push_list_rev(Body, nil)))
-                                                )
-                                            ),
-                                            AllE = case al_truthy(Hrp) of
-                                                true -> al_cons(Rpred, E0);
-                                                false -> E0
-                                            end,
-                                            IsEff = case al_truthy(Hc) of true -> (not al_truthy(xar_cap_spec_pure_p(Cs))); false -> nil end,
-                                            {values, Nsx_1, Njt_1, Nsp_1, Npm_1, Nio_1} = xar_prescan_expr_loop(AllE, Sx, Jt, Sp, Pm, Io),
-                                            xar_prescan_top_loop_mod(
-                                                Rem,
-                                                al_wrap((Df + 1)),
-                                                St,
-                                                case al_truthy(IsEff) of
-                                                    true -> al_wrap((Ef + 1));
-                                                    false -> Ef
-                                                end,
-                                                Nsx_1,
-                                                Njt_1,
-                                                Nsp_1,
-                                                Npm_1,
-                                                Nio_1,
-                                                Stbl,
-                                                Cases,
-                                                ModCtx,
-                                                ModPfx
-                                            );
-                                            false -> case ((Hn =:= "type") andalso al_pairp(al_cdr(F)) andalso al_pairp(al_cdr(al_cdr(F)))) of
-                                                true -> xar_prescan_top_loop_mod(Rem, Df, St, Ef, Sx, Jt, Sp, Pm, Io, Stbl, Cases, ModCtx, ModPfx);
-                                                false -> case ((Hn =:= "defstruct") orelse (Hn =:= "struct") orelse (Hn =:= "data")) of
-                                                    true -> case (al_pairp(al_cdr(F)) andalso
-                                                        (is_atom(al_car(al_cdr(F))) orelse
-                                                            (al_pairp(al_car(al_cdr(F))) andalso is_atom(al_car(al_car(al_cdr(F))))))) of
+                                        false -> case al_truthy(xar_trait_form_p(F)) of
+                                            true -> xar_prescan_top_loop_mod(Rem, Df, St, Ef, Sx, Jt, Sp, Pm, Io, Stbl, Cases, ModCtx, ModPfx);
+                                            false -> case al_truthy(xar_impl_form_p(F)) of
+                                                true -> Mres_1 = xar_prescan_top_loop_mod(
+                                                    xar_impl_renamed_members(F),
+                                                    Df,
+                                                    St,
+                                                    Ef,
+                                                    Sx,
+                                                    Jt,
+                                                    Sp,
+                                                    Pm,
+                                                    Io,
+                                                    Stbl,
+                                                    Cases,
+                                                    ModCtx,
+                                                    ModPfx
+                                                ),
+                                                xar_prescan_top_loop_mod(
+                                                    Rem,
+                                                    al_at(Mres_1, 0),
+                                                    al_at(Mres_1, 1),
+                                                    al_at(Mres_1, 2),
+                                                    al_at(Mres_1, 3),
+                                                    al_at(Mres_1, 4),
+                                                    al_at(Mres_1, 5),
+                                                    al_at(Mres_1, 6),
+                                                    al_at(Mres_1, 8),
+                                                    al_at(Mres_1, 7),
+                                                    Cases,
+                                                    ModCtx,
+                                                    ModPfx
+                                                );
+                                                false -> case ((Hn =:= "defun") orelse (Hn =:= "defun-local") orelse (Hn =:= "def") orelse (Hn =:= "def-")) of
+                                                    true -> Tps0 = case (al_pairp(al_cdr(F)) andalso al_truthy(xar_fn_hdr_p(al_car(al_cdr(F))))) of
                                                         true ->
-                                                            xar_prescan_top_loop_mod(
-                                                                Rem,
-                                                                Df,
-                                                                al_wrap((St + 1)),
-                                                                Ef,
-                                                                Sx,
-                                                                Jt,
-                                                                Sp,
-                                                                Pm,
-                                                                Io,
-                                                                Stbl,
-                                                                Cases,
-                                                                ModCtx,
-                                                                ModPfx
-                                                            );
-                                                        false -> xar_prescan_top_loop_mod(Rem, Df, St, Ef, Sx, Jt, Sp, Pm, Io, Stbl, Cases, ModCtx, ModPfx)
-                                                    end;
-                                                    false -> {values, Nsx_2, Njt_2, Nsp_2, Npm_2, Nio_2} = xar_prescan_expr_loop([F], Sx, Jt, Sp, Pm, Io),
+                                                            {values, _Fs, _Fr, Ts} = xar_split_fn_hdr(al_car(al_cdr(F))),
+                                                            Ts;
+                                                        false -> nil
+                                                    end,
+                                                    {values, Tps, Evars} = xar_partition_tparams(Tps0),
+                                                    Tpset = case (Tps =:= nil orelse Tps =:= []) of
+                                                        true -> nil;
+                                                        false -> xar_tparam_strs_to_set(Tps, #{})
+                                                    end,
+                                                    Evset = case (Evars =:= nil orelse Evars =:= []) of
+                                                        true -> nil;
+                                                        false -> xar_tparam_strs_to_set(Evars, #{})
+                                                    end,
+                                                    Rest = case (al_pairp(al_cdr(F)) andalso al_pairp(al_cdr(al_cdr(F)))) of
+                                                        true -> al_cdr(al_cdr(al_cdr(F)));
+                                                        false -> nil
+                                                    end,
+                                                    Ppreds = case (al_pairp(al_cdr(F)) andalso al_pairp(al_cdr(al_cdr(F)))) of
+                                                        true -> xar_prescan_param_preds(al_car(al_cdr(al_cdr(F))), nil);
+                                                        false -> nil
+                                                    end,
+                                                    {values, Hr, Rty, Hc, Cs, Reqs, Ens, Decs, Body} = xar_split_defun_parts_ev(Rest, Evset),
+                                                    {values, _Rbase, Hrp, Rpred} = case al_truthy(Hr) of
+                                                        true -> xar_split_ret_refinement_tp(Rty, Stbl, Tpset, ModCtx);
+                                                        false -> {values, nil, nil, nil}
+                                                    end,
+                                                    E0 = xar_push_list_rev(
+                                                        Ppreds,
+                                                        xar_push_list_rev(
+                                                            Reqs,
+                                                            xar_push_list_rev(Ens, xar_push_list_rev(Decs, xar_push_list_rev(Body, nil)))
+                                                        )
+                                                    ),
+                                                    AllE = case al_truthy(Hrp) of
+                                                        true -> al_cons(Rpred, E0);
+                                                        false -> E0
+                                                    end,
+                                                    IsEff = case al_truthy(Hc) of true -> (not al_truthy(xar_cap_spec_pure_p(Cs))); false -> nil end,
+                                                    {values, Nsx_1, Njt_1, Nsp_1, Npm_1, Nio_1} = xar_prescan_expr_loop(AllE, Sx, Jt, Sp, Pm, Io),
                                                     xar_prescan_top_loop_mod(
                                                         Rem,
-                                                        Df,
+                                                        al_wrap((Df + 1)),
                                                         St,
-                                                        Ef,
-                                                        Nsx_2,
-                                                        Njt_2,
-                                                        Nsp_2,
-                                                        Npm_2,
-                                                        Nio_2,
+                                                        case al_truthy(IsEff) of
+                                                            true -> al_wrap((Ef + 1));
+                                                            false -> Ef
+                                                        end,
+                                                        Nsx_1,
+                                                        Njt_1,
+                                                        Nsp_1,
+                                                        Npm_1,
+                                                        Nio_1,
                                                         Stbl,
                                                         Cases,
                                                         ModCtx,
                                                         ModPfx
-                                                    )
+                                                    );
+                                                    false -> case ((Hn =:= "type") andalso al_pairp(al_cdr(F)) andalso al_pairp(al_cdr(al_cdr(F)))) of
+                                                        true -> xar_prescan_top_loop_mod(Rem, Df, St, Ef, Sx, Jt, Sp, Pm, Io, Stbl, Cases, ModCtx, ModPfx);
+                                                        false -> case ((Hn =:= "defstruct") orelse (Hn =:= "struct") orelse (Hn =:= "data")) of
+                                                            true -> case (al_pairp(al_cdr(F)) andalso
+                                                                (is_atom(al_car(al_cdr(F))) orelse
+                                                                    (al_pairp(al_car(al_cdr(F))) andalso is_atom(al_car(al_car(al_cdr(F))))))) of
+                                                                true ->
+                                                                    xar_prescan_top_loop_mod(
+                                                                        Rem,
+                                                                        Df,
+                                                                        al_wrap((St + 1)),
+                                                                        Ef,
+                                                                        Sx,
+                                                                        Jt,
+                                                                        Sp,
+                                                                        Pm,
+                                                                        Io,
+                                                                        Stbl,
+                                                                        Cases,
+                                                                        ModCtx,
+                                                                        ModPfx
+                                                                    );
+                                                                false -> xar_prescan_top_loop_mod(Rem, Df, St, Ef, Sx, Jt, Sp, Pm, Io, Stbl, Cases, ModCtx, ModPfx)
+                                                            end;
+                                                            false -> {values, Nsx_2, Njt_2, Nsp_2, Npm_2, Nio_2} = xar_prescan_expr_loop([F], Sx, Jt, Sp, Pm, Io),
+                                                            xar_prescan_top_loop_mod(
+                                                                Rem,
+                                                                Df,
+                                                                St,
+                                                                Ef,
+                                                                Nsx_2,
+                                                                Njt_2,
+                                                                Nsp_2,
+                                                                Npm_2,
+                                                                Nio_2,
+                                                                Stbl,
+                                                                Cases,
+                                                                ModCtx,
+                                                                ModPfx
+                                                            )
+                                                        end
+                                                    end
                                                 end
                                             end
                                         end
@@ -6013,7 +6721,17 @@ end ++ "from typing import Generic, TypeVar\n" ++ xar_render_py_tvar_names(Vs, n
 end ++ "from typing import Annotated\n");
         false -> ""
     end,
-    (Head ++ EffLine ++ IntLine ++ PyDc ++ PyGen ++ PyAnn).
+    PyTr = case ((Lang =:= "py") andalso
+        (not (Stbl =:= nil orelse Stbl =:= [])) andalso
+        maps:is_key("__has_traits", Stbl)) of
+        true ->
+            (case ((St > 0) orelse al_truthy(HasGen) orelse (al_len(PyAnn) > 0)) of
+    true -> "";
+    false -> "from __future__ import annotations\n"
+end ++ "from typing import Protocol\n");
+        false -> ""
+    end,
+    (Head ++ EffLine ++ IntLine ++ PyDc ++ PyGen ++ PyAnn ++ PyTr).
 
 %% Render Alien `nil` as `null` in JS/TS and `None` in Python/Rust.
 xar_lit_nil(Lang) ->
@@ -7806,7 +8524,16 @@ xar_render_builtin_expr(Expr, Env, Stbl, Lang) ->
             true -> xar_rust_pack_args(Vals0, xar_varfn_call_k(Hn, Env, Stbl, Lang));
             false -> Vals0
         end,
-        (xar_env_lookup_in(Hn, Env, Stbl, Lang) ++ "(" ++ string_join(Vals, ", ") ++ ")");
+        Fn = xar_env_lookup_in(Hn, Env, Stbl, Lang),
+        (Fn ++ "(" ++ string_join(
+    case ((Lang =:= "rust") andalso
+        al_truthy(xar_str_contains_p(Fn, "::")) andalso
+        (not al_null(xar_cur_bound_tv(string:lowercase(Hn), Stbl)))) of
+        true -> xar_rust_clone_bound_args(Vals, nil);
+        false -> Vals
+    end,
+    ", "
+) ++ ")");
         false -> case (Hn =:= "quote") of
             true -> case (is_list(Args) andalso Args =/= []) of
                 true -> xar_render_quote(al_car(Args), Lang);
@@ -7987,13 +8714,13 @@ end ++ ")")
                                                                                                         true -> Vals_8 = xar_render_expr_list(Args, Env, Stbl, Lang, nil),
                                                                                                         ("al_list_head_or(" ++ string_join(Vals_8, ", ") ++ ")");
                                                                                                         false -> case (al_truthy(xar_str_eq2(Hn, "map-put", "put")) andalso (N =:= 3)) of
-                                                                                                            true -> Fn = xar_env_lookup_str("map-put", Env, Lang),
+                                                                                                            true -> Fn_1 = xar_env_lookup_str("map-put", Env, Lang),
                                                                                                             Vals_9 = xar_render_expr_list(Args, Env, Stbl, Lang, nil),
-                                                                                                            (Fn ++ "(" ++ string_join(Vals_9, ", ") ++ ")");
+                                                                                                            (Fn_1 ++ "(" ++ string_join(Vals_9, ", ") ++ ")");
                                                                                                             false -> case (al_truthy(xar_str_eq2(Hn, "map-del", "del")) andalso (N =:= 2)) of
-                                                                                                                true -> Fn_1 = xar_env_lookup_str("map-del", Env, Lang),
+                                                                                                                true -> Fn_2 = xar_env_lookup_str("map-del", Env, Lang),
                                                                                                                 Vals_10 = xar_render_expr_list(Args, Env, Stbl, Lang, nil),
-                                                                                                                (Fn_1 ++ "(" ++ string_join(Vals_10, ", ") ++ ")");
+                                                                                                                (Fn_2 ++ "(" ++ string_join(Vals_10, ", ") ++ ")");
                                                                                                                 false -> case (((Hn =:= "slice") orelse (Hn =:= "substring") orelse (Hn =:= "sub")) andalso (N =:= 3)) of
                                                                                                                     true -> S = xar_wrap_recv(xar_render_expr(al_car(Args), Env, Stbl, Lang)),
                                                                                                                     I_1 = xar_render_expr(al_car(al_cdr(Args)), Env, Stbl, Lang),
@@ -8045,9 +8772,9 @@ end ++ ")")
                                                                                                                                         end
                                                                                                                                     end;
                                                                                                                                     false -> case (al_truthy(xar_str_eq2(Hn, "string-to-symbol", "sym")) andalso (N =:= 1)) of
-                                                                                                                                        true -> Fn_2 = xar_env_lookup_str("string-to-symbol", Env, Lang),
+                                                                                                                                        true -> Fn_3 = xar_env_lookup_str("string-to-symbol", Env, Lang),
                                                                                                                                         X_2 = xar_render_expr(al_car(Args), Env, Stbl, Lang),
-                                                                                                                                        (Fn_2 ++ "(" ++ X_2 ++ ")");
+                                                                                                                                        (Fn_3 ++ "(" ++ X_2 ++ ")");
                                                                                                                                         false -> case ((Hn =:= "int") andalso (N =:= 1)) of
                                                                                                                                             true -> X_3 = xar_render_expr(al_car(Args), Env, Stbl, Lang),
                                                                                                                                             case ((Lang =:= "py") orelse al_truthy(xar_str_eq2(Lang, "js", "ts"))) of
@@ -8150,9 +8877,9 @@ end ++ ")")
                                                                                                                                                                                                 (Hn =:= "unix-read-line") orelse
                                                                                                                                                                                                 (Hn =:= "unix-write") orelse
                                                                                                                                                                                                 (Hn =:= "unix-close")) of
-                                                                                                                                                                                                true -> Fn_3 = xar_env_lookup_str(Hn, Env, Lang),
+                                                                                                                                                                                                true -> Fn_4 = xar_env_lookup_str(Hn, Env, Lang),
                                                                                                                                                                                                 Vals_14 = xar_render_expr_list(Args, Env, Stbl, Lang, nil),
-                                                                                                                                                                                                (Fn_3 ++ "(" ++ string_join(Vals_14, ", ") ++ ")");
+                                                                                                                                                                                                (Fn_4 ++ "(" ++ string_join(Vals_14, ", ") ++ ")");
                                                                                                                                                                                                 false -> case al_truthy(xar_adt_ctor_head_p(Hn, Env, Stbl)) of
                                                                                                                                                                                                     true -> {values, AdtKey, BaseKey, Vmem, Tmod} = xar_resolve_adt_var(Hn, Env, Stbl),
                                                                                                                                                                                                     Kw = xar_env_kw(Env),
@@ -8175,13 +8902,19 @@ end ++ ")")
                                                                                                                                                                                                         true -> Ctor;
                                                                                                                                                                                                         false -> xar_fmt_delim((Ctor ++ "("), ")", Vals_15, xar_lang_unit(Lang), nil, 100)
                                                                                                                                                                                                     end;
-                                                                                                                                                                                                    false -> Fn_4 = xar_env_lookup_in(al_str(Hd), Env, Stbl, Lang),
+                                                                                                                                                                                                    false -> Fn_5 = xar_env_lookup_in(al_str(Hd), Env, Stbl, Lang),
                                                                                                                                                                                                     Vals0_4 = xar_render_expr_list(Args, Env, Stbl, Lang, nil),
-                                                                                                                                                                                                    Vals_16 = case (Lang =:= "rust") of
+                                                                                                                                                                                                    Vals1 = case (Lang =:= "rust") of
                                                                                                                                                                                                         true -> xar_rust_pack_args(Vals0_4, xar_varfn_call_k(al_str(Hd), Env, Stbl, Lang));
                                                                                                                                                                                                         false -> Vals0_4
                                                                                                                                                                                                     end,
-                                                                                                                                                                                                    xar_fmt_delim((Fn_4 ++ "("), ")", Vals_16, xar_lang_unit(Lang), nil, 100)
+                                                                                                                                                                                                    Vals_16 = case ((Lang =:= "rust") andalso
+                                                                                                                                                                                                        al_truthy(xar_str_contains_p(Fn_5, "::")) andalso
+                                                                                                                                                                                                        (not al_null(xar_cur_bound_tv(string:lowercase(al_str(Hd)), Stbl)))) of
+                                                                                                                                                                                                        true -> xar_rust_clone_bound_args(Vals1, nil);
+                                                                                                                                                                                                        false -> Vals1
+                                                                                                                                                                                                    end,
+                                                                                                                                                                                                    xar_fmt_delim((Fn_5 ++ "("), ")", Vals_16, xar_lang_unit(Lang), nil, 100)
                                                                                                                                                                                                 end
                                                                                                                                                                                             end
                                                                                                                                                                                         end
@@ -12561,6 +13294,8 @@ xar_render_defun_env_ex(Form, IsLocal, IsMacro, Env0, Stbl, Lang) ->
     Rest = al_cdr(al_cdr(al_cdr(Form))),
     Kw = xar_env_kw(Env0),
     Cm = xar_env_curmod(Env0),
+    Cmap = xar_hdr_constraints(al_car(al_cdr(Form))),
+    InTraitImpl = ((not (Stbl =:= nil orelse Stbl =:= [])) andalso maps:is_key("__in_trait_impl", Stbl)),
     BaseFn0 = xar_sanitize_ident(FnRaw, Lang, Kw),
     BaseFn = case ((Lang =:= "rust") andalso (BaseFn0 =:= "_")) of
         true -> "_wild";
@@ -12576,18 +13311,36 @@ xar_render_defun_env_ex(Form, IsLocal, IsMacro, Env0, Stbl, Lang) ->
         true -> nil;
         false -> xar_tparam_strs_to_set(Evars, #{})
     end,
-    StblTp = xar_stbl_with_evset(xar_stbl_with_tpset(Stbl, Tpset), Evset),
-    TgenPy = case (Tvars =:= nil orelse Tvars =:= []) of
-        true -> "";
-        false -> ("[" ++ string_join(Tvars, ", ") ++ "]")
+    Bounds = xar_tparam_bounds(Tparams, Cmap, nil),
+    HasBounds = xar_any_bounds_p(Bounds),
+    Bnote = case al_truthy(HasBounds) of
+        true -> xar_bounds_note(Tvars, Bounds, Stbl, Kw, nil);
+        false -> ""
     end,
-    TgenBr = case (Tvars =:= nil orelse Tvars =:= []) of
-        true -> "";
-        false -> ("<" ++ string_join(Tvars, ", ") ++ ">")
+    StblTp0 = xar_stbl_with_evset(xar_stbl_with_tpset(Stbl, Tpset), Evset),
+    StblTp = case al_truthy(HasBounds) of
+        true -> xar_stbl_with_bounds(StblTp0, Tparams, Bounds, Tpset);
+        false -> StblTp0
+    end,
+    TgenPy = xar_py_tgen(Tvars, Bounds, Stbl, Kw, nil),
+    TgenTs = xar_br_tgen(Tvars, Bounds, Stbl, Kw, "ts", nil),
+    TgenRs = xar_br_tgen(Tvars, Bounds, Stbl, Kw, "rust", nil),
+    TgenBr = case (Lang =:= "rust") of
+        true -> TgenRs;
+        false -> TgenTs
+    end,
+    ReqCmt = case (al_truthy(HasBounds) andalso (Lang =:= "py") andalso al_truthy(xar_multi_bound_p(Bounds))) of
+        true -> ("# requires: " ++ xar_sanitize_comment(Bnote, true) ++ "\n");
+        false -> ""
     end,
     TmplAcc = case (Tvars =:= nil orelse Tvars =:= []) of
         true -> nil;
-        false -> [("@template " ++ string_join(Tvars, ", "))]
+        false ->
+            Base = [("@template " ++ string_join(Tvars, ", "))],
+            case (al_len(Bnote) > 0) of
+                true -> xar_append_fast(Base, [("@requires " ++ xar_sanitize_comment(Bnote, true))]);
+                false -> Base
+            end
     end,
     {values, HasRet, RawRet, HasCap, CapSpec, Reqs0, Ens0, Decs, Body} = xar_split_defun_parts_ev(Rest, Evset),
     {values, RetTyExpr, HasRpred, Rpred} = case al_truthy(HasRet) of
@@ -12635,17 +13388,20 @@ xar_render_defun_env_ex(Form, IsLocal, IsMacro, Env0, Stbl, Lang) ->
             end
         end
     end,
-    LocCmt = case al_truthy(IsMacro) of
-        true -> case (Lang =:= "py") of
-            true -> "# macro\n";
-            false -> "// macro\n"
-        end;
-        false -> case al_truthy(IsLocal) of
+    LocCmt = case al_truthy(InTraitImpl) of
+        true -> "";
+        false -> case al_truthy(IsMacro) of
             true -> case (Lang =:= "py") of
-                true -> "# local\n";
-                false -> "// local\n"
+                true -> "# macro\n";
+                false -> "// macro\n"
             end;
-            false -> ""
+            false -> case al_truthy(IsLocal) of
+                true -> case (Lang =:= "py") of
+                    true -> "# local\n";
+                    false -> "// local\n"
+                end;
+                false -> ""
+            end
         end
     end,
     case (Lang =:= "py") of
@@ -12660,7 +13416,7 @@ xar_render_defun_env_ex(Form, IsLocal, IsMacro, Env0, Stbl, Lang) ->
             true -> xar_render_stmts(Body, "ret", 1, Env1, StblTp, "py", nil);
             false -> (xar_render_stmts(Body, "result", 1, Env1, StblTp, "py", nil) ++ xar_render_contract_asserts(Ens, "ensures", EnsEnv, StblTp, "py", nil) ++ "    return result\n")
         end,
-        (LocCmt ++ CapCmt ++ UniqCmt ++ "def " ++ FnName ++ TgenPy ++ "(" ++ Pstr ++ ")" ++ RetAnn ++ ":\n" ++ DecS ++ ReqS ++ Bstr ++ "\n");
+        (LocCmt ++ ReqCmt ++ CapCmt ++ UniqCmt ++ "def " ++ FnName ++ TgenPy ++ "(" ++ Pstr ++ ")" ++ RetAnn ++ ":\n" ++ DecS ++ ReqS ++ Bstr ++ "\n");
         false -> case (Lang =:= "js") of
             true -> Ctags = xar_append_fast(
                 CapTag,
@@ -12676,7 +13432,7 @@ xar_render_defun_env_ex(Form, IsLocal, IsMacro, Env0, Stbl, Lang) ->
             Bstr_1 = xar_render_stmts(Body, "ret", 1, Env1, StblTp, Lang, nil),
             (LocCmt ++ Jsdoc ++ "function " ++ FnName ++ "(" ++ Pstr ++ ") {\n" ++ DecS ++ Bstr_1 ++ "}\n\n");
             false -> case (Lang =:= "ts") of
-                true -> Exp = case al_truthy(IsLocal) of
+                true -> Exp2 = case (al_truthy(IsLocal) orelse al_truthy(InTraitImpl)) of
                     true -> "";
                     false -> "export "
                 end,
@@ -12699,10 +13455,10 @@ xar_render_defun_env_ex(Form, IsLocal, IsMacro, Env0, Stbl, Lang) ->
                     false -> ("/** " ++ xar_sanitize_comment(string_join(Ctags_1, " "), true) ++ " */\n")
                 end,
                 Bstr_2 = xar_render_stmts(Body, "ret", 1, Env1, StblTp, Lang, nil),
-                (LocCmt ++ Jsdoc_1 ++ Exp ++ "function " ++ FnName ++ TgenBr ++ "(" ++ Pstr ++ "): " ++ RetAnn_1 ++ " {\n" ++ DecS ++ Bstr_2 ++ "}\n\n");
+                (LocCmt ++ Jsdoc_1 ++ Exp2 ++ "function " ++ FnName ++ TgenBr ++ "(" ++ Pstr ++ "): " ++ RetAnn_1 ++ " {\n" ++ DecS ++ Bstr_2 ++ "}\n\n");
                 false -> CapCmt_1 = xar_render_cap_comment(CapS, "rust"),
                 UniqCmt_1 = xar_render_uniq_comment(UniqAll, "rust"),
-                Pub = case al_truthy(IsLocal) of
+                Pub = case (al_truthy(IsLocal) orelse al_truthy(InTraitImpl)) of
                     true -> "";
                     false -> "pub "
                 end,
@@ -12720,7 +13476,7 @@ xar_render_defun_env_ex(Form, IsLocal, IsMacro, Env0, Stbl, Lang) ->
                         end,
                         (ResBind ++ xar_render_contract_asserts(Ens, "ensures", EnsEnv, StblTp, "rust", nil) ++ "    result\n")
                 end,
-                (LocCmt ++ CapCmt_1 ++ UniqCmt_1 ++ Pub ++ "fn " ++ FnName ++ TgenBr ++ "(" ++ Pstr ++ ") -> " ++ RetAnn_2 ++ " {\n" ++ DecS ++ ReqS_1 ++ Bstr_3 ++ "}\n\n")
+                (LocCmt ++ ReqCmt ++ CapCmt_1 ++ UniqCmt_1 ++ Pub ++ "fn " ++ FnName ++ TgenBr ++ "(" ++ Pstr ++ ") -> " ++ RetAnn_2 ++ " {\n" ++ DecS ++ ReqS_1 ++ Bstr_3 ++ "}\n\n")
             end
         end
     end.
@@ -12847,6 +13603,907 @@ end ++ "}\n}\n\n")
 %% Render a top-level struct declaration using an empty scope environment backed by the symbol table.
 xar_render_defstruct(Form, Stbl, Lang) ->
     xar_render_defstruct_env(Form, xar_env_empty_s(Lang, Stbl), Stbl, Lang).
+
+%% Scoped symbol table and rendered spelling of a trait's type variable: inside a Rust trait it is
+%% `Self`, every other target binds it to a PascalCase type parameter.
+xar_trait_tp_stbl(Tyvar, Lang, Kw, Stbl) ->
+    case (Tyvar =:= "") of
+        true -> {values, xar_stbl_rust_dyn(Stbl, Lang), ""};
+        false ->
+            Tv = case (Lang =:= "rust") of
+                true -> "Self";
+                false -> xar_pascal_ident(Tyvar, Kw)
+            end,
+            {values, xar_stbl_rust_dyn(xar_stbl_with_tpset(Stbl, al_put(#{}, Tyvar, Tv)), Lang), Tv}
+    end.
+
+%% Parameter type each target falls back to when a trait method header leaves a parameter untyped.
+% -spec xar_trait_dflt_ty(string()) -> string().
+xar_trait_dflt_ty(Lang) ->
+    case (Lang =:= "py") of
+        true -> "object";
+        false -> case (Lang =:= "rust") of
+            true -> "Val";
+            false -> case (Lang =:= "ts") of
+                true -> "unknown";
+                false -> "any"
+            end
+        end
+    end.
+
+%% Format the `name: Type` parameter list shared by Python, TypeScript, Rust and the JSDoc arrow form.
+% -spec xar_trait_params_str(any(), any(), string(), xar_strlist()) -> string().
+xar_trait_params_str(Pn, Pt, Dflt, Acc) ->
+    case (Pn =:= nil orelse Pn =:= []) of
+        true -> string_join(lists:reverse(Acc), ", ");
+        false ->
+            xar_trait_params_str(
+                al_cdr(Pn),
+                al_cdr(Pt),
+                Dflt,
+                al_cons((al_car(Pn) ++ ": " ++ case al_null(al_car(Pt)) of
+                    true -> Dflt;
+                    false -> al_car(Pt)
+                end), Acc)
+            )
+    end.
+
+%% Render one trait method header into `(values name params-str ret-str)` under the trait's scoped
+%% type variable, so every target formats the same resolved signature.
+xar_trait_method_sig(D, Env, StblTp, Lang, Kw) ->
+    {values, Mraw, Params, HasRet, Ret} = xar_trait_method_parts(D),
+    {values, Pn, Pt} = xar_prep_struct_fields_in(Params, Env, StblTp, Lang, Kw, nil, nil),
+    {values, xar_sanitize_ident(Mraw, Lang, Kw), xar_trait_params_str(Pn, Pt, xar_trait_dflt_ty(Lang), nil), case al_truthy(HasRet) of
+    true -> xar_render_type_in(Ret, Lang, Kw, Env, StblTp);
+    false -> nil
+end}.
+
+%% Emit the trait method stubs of a `Protocol` class, which keep the declared types visible to type
+%% checkers while the real work stays in each impl.
+% -spec xar_trait_py_methods(any(), any(), any(), any(), xar_strlist()) -> string().
+xar_trait_py_methods(Ms, Env, StblTp, Kw, Acc) ->
+    case (Ms =:= nil orelse Ms =:= []) of
+        true -> bytes_concat(lists:reverse(Acc));
+        false ->
+            {values, Nm, Ps, Rt} = xar_trait_method_sig(al_car(Ms), Env, StblTp, "py", Kw),
+            xar_trait_py_methods(
+                al_cdr(Ms),
+                Env,
+                StblTp,
+                Kw,
+                al_cons(("    def " ++ Nm ++ "(self" ++ case (al_len(Ps) =:= 0) of
+                    true -> "";
+                    false -> (", " ++ Ps)
+                end ++ ")" ++ case (Rt =:= nil orelse Rt =:= []) of
+                    true -> "";
+                    false -> (" -> " ++ Rt)
+                end ++ ": ...\n"), Acc)
+            )
+    end.
+
+%% Emit one `@property` JSDoc line per trait method, the JavaScript view of a trait's method set.
+% -spec xar_trait_js_methods(any(), any(), any(), any(), xar_strlist()) -> string().
+xar_trait_js_methods(Ms, Env, StblTp, Kw, Acc) ->
+    case (Ms =:= nil orelse Ms =:= []) of
+        true -> bytes_concat(lists:reverse(Acc));
+        false ->
+            {values, Nm, Ps, Rt} = xar_trait_method_sig(al_car(Ms), Env, StblTp, "js", Kw),
+            xar_trait_js_methods(
+                al_cdr(Ms),
+                Env,
+                StblTp,
+                Kw,
+                al_cons((" * @property {(" ++ Ps ++ ") => " ++ case (Rt =:= nil orelse Rt =:= []) of
+                    true -> "any";
+                    false -> Rt
+                end ++ "} " ++ Nm ++ "\n"), Acc)
+            )
+    end.
+
+%% Emit the TypeScript interface members of a trait.
+% -spec xar_trait_ts_methods(any(), any(), any(), any(), xar_strlist()) -> string().
+xar_trait_ts_methods(Ms, Env, StblTp, Kw, Acc) ->
+    case (Ms =:= nil orelse Ms =:= []) of
+        true -> bytes_concat(lists:reverse(Acc));
+        false ->
+            {values, Nm, Ps, Rt} = xar_trait_method_sig(al_car(Ms), Env, StblTp, "ts", Kw),
+            xar_trait_ts_methods(
+                al_cdr(Ms),
+                Env,
+                StblTp,
+                Kw,
+                al_cons(("  " ++ Nm ++ "(" ++ Ps ++ "): " ++ case (Rt =:= nil orelse Rt =:= []) of
+                    true -> "unknown";
+                    false -> Rt
+                end ++ ";\n"), Acc)
+            )
+    end.
+
+%% Emit the Rust trait items as associated functions over `Self`, the shape that keeps each impl
+%% body's own parameter names intact and makes `A::m(..)` calls type-check under a bound.
+% -spec xar_trait_rust_methods(any(), any(), any(), any(), xar_strlist()) -> string().
+xar_trait_rust_methods(Ms, Env, StblTp, Kw, Acc) ->
+    case (Ms =:= nil orelse Ms =:= []) of
+        true -> bytes_concat(lists:reverse(Acc));
+        false ->
+            {values, Nm, Ps, Rt} = xar_trait_method_sig(al_car(Ms), Env, StblTp, "rust", Kw),
+            xar_trait_rust_methods(
+                al_cdr(Ms),
+                Env,
+                StblTp,
+                Kw,
+                al_cons(("    fn " ++ Nm ++ "(" ++ Ps ++ ") -> " ++ case (Rt =:= nil orelse Rt =:= []) of
+                    true -> "Val";
+                    false -> Rt
+                end ++ ";\n"), Acc)
+            )
+    end.
+
+%% One-line note repeated on every rendered trait so a reviewer sees that dispatch is resolved at
+%% compile time and costs nothing at run time.
+% -spec xar_trait_note(string()) -> string().
+xar_trait_note(Tname) ->
+    ("Alien trait " ++ Tname ++ ": statically monomorphized, zero runtime dispatch.").
+
+%% Join one parameter's Wave-T9C constraints with a target separator, rendering each trait name the
+%% way that target spells the trait itself.
+% -spec xar_bounds_join(any(), any(), any(), string(), xar_strlist()) -> string().
+xar_bounds_join(Cs, Stbl, Kw, Sep, Acc) ->
+    case (Cs =:= nil orelse Cs =:= []) of
+        true -> string_join(lists:reverse(Acc), Sep);
+        false -> xar_bounds_join(al_cdr(Cs), Stbl, Kw, Sep, al_cons(xar_trait_pascal(al_car(Cs), Stbl, Kw), Acc))
+    end.
+
+%% Render a Python PEP 695 type-parameter list, carrying a single constraint as the parameter's bound
+%% (Python has no intersection bound, so several constraints stay in the `requires` comment).
+% -spec xar_py_tgen(any(), any(), any(), any(), xar_strlist()) -> string().
+xar_py_tgen(Tvars, Bounds, Stbl, Kw, Acc) ->
+    case (Tvars =:= nil orelse Tvars =:= []) of
+        true ->
+            case (Acc =:= nil orelse Acc =:= []) of
+                true -> "";
+                false -> ("[" ++ string_join(lists:reverse(Acc), ", ") ++ "]")
+            end;
+        false ->
+            Cs = case (Bounds =:= nil orelse Bounds =:= []) of
+                true -> nil;
+                false -> al_car(Bounds)
+            end,
+            xar_py_tgen(
+                al_cdr(Tvars),
+                case (Bounds =:= nil orelse Bounds =:= []) of
+                    true -> nil;
+                    false -> al_cdr(Bounds)
+                end,
+                Stbl,
+                Kw,
+                al_cons(case ((not (Cs =:= nil orelse Cs =:= [])) andalso al_null(al_cdr(Cs))) of
+                    true -> (al_car(Tvars) ++ ": " ++ xar_trait_pascal(al_car(Cs), Stbl, Kw));
+                    false -> al_car(Tvars)
+                end, Acc)
+            )
+    end.
+
+%% Render a TypeScript (`A extends Ord & Eq`) or Rust (`A: Ord + Eq`) angle-bracket type-parameter
+%% list from the declaration's constraints.
+% -spec xar_br_tgen(any(), any(), any(), any(), string(), xar_strlist()) -> string().
+xar_br_tgen(Tvars, Bounds, Stbl, Kw, Lang, Acc) ->
+    case (Tvars =:= nil orelse Tvars =:= []) of
+        true ->
+            case (Acc =:= nil orelse Acc =:= []) of
+                true -> "";
+                false -> ("<" ++ string_join(lists:reverse(Acc), ", ") ++ ">")
+            end;
+        false ->
+            Cs = case (Bounds =:= nil orelse Bounds =:= []) of
+                true -> nil;
+                false -> al_car(Bounds)
+            end,
+            IsTs = (Lang =:= "ts"),
+            Txt = case (Cs =:= nil orelse Cs =:= []) of
+                true -> al_car(Tvars);
+                false ->
+                    (al_car(Tvars) ++ case al_truthy(IsTs) of
+    true -> " extends ";
+    false -> ": "
+end ++ xar_bounds_join(
+    Cs,
+    Stbl,
+    Kw,
+    case al_truthy(IsTs) of
+        true -> " & ";
+        false -> " + "
+    end,
+    nil
+) ++ case al_truthy(IsTs) of
+    true -> "";
+    false -> " + Clone"
+end)
+            end,
+            xar_br_tgen(
+                al_cdr(Tvars),
+                case (Bounds =:= nil orelse Bounds =:= []) of
+                    true -> nil;
+                    false -> al_cdr(Bounds)
+                end,
+                Stbl,
+                Kw,
+                Lang,
+                al_cons(Txt, Acc)
+            )
+    end.
+
+%% Spell a declaration's constraints as `A: Ord, B: Show` for the comment and JSDoc tags targets
+%% without a bound syntax rely on.
+% -spec xar_bounds_note(any(), any(), any(), any(), xar_strlist()) -> string().
+xar_bounds_note(Tvars, Bounds, Stbl, Kw, Acc) ->
+    case (Tvars =:= nil orelse Tvars =:= []) of
+        true -> string_join(lists:reverse(Acc), ", ");
+        false ->
+            Cs = case (Bounds =:= nil orelse Bounds =:= []) of
+                true -> nil;
+                false -> al_car(Bounds)
+            end,
+            xar_bounds_note(
+                al_cdr(Tvars),
+                case (Bounds =:= nil orelse Bounds =:= []) of
+                    true -> nil;
+                    false -> al_cdr(Bounds)
+                end,
+                Stbl,
+                Kw,
+                case (Cs =:= nil orelse Cs =:= []) of
+                    true -> Acc;
+                    false -> al_cons((al_car(Tvars) ++ ": " ++ xar_bounds_join(Cs, Stbl, Kw, " + ", nil)), Acc)
+                end
+            )
+    end.
+
+%% True when some parameter carries more than one constraint, the case Python and TypeScript explain
+%% in a comment instead of a single bound.
+% -spec xar_multi_bound_p(any()) -> boolean().
+xar_multi_bound_p(Bounds) ->
+    case (Bounds =:= nil orelse Bounds =:= []) of
+        true -> nil;
+        false -> case ((not al_null(al_car(Bounds))) andalso (not al_null(al_cdr(al_car(Bounds))))) of
+            true -> true;
+            false -> xar_multi_bound_p(al_cdr(Bounds))
+        end
+    end.
+
+%% Render a Wave-T9C `(trait (Ord a) ...)` declaration as a Python `Protocol`, a JSDoc typedef, a
+%% TypeScript interface or a Rust trait.
+xar_render_trait_env(F, Env, Stbl, Lang) ->
+    {values, Traw, Tyvar} = xar_trait_hdr(F),
+    Kw = xar_env_kw(Env),
+    Tname = xar_trait_pascal(Traw, Stbl, Kw),
+    Ms = xar_trait_methods(F),
+    Note = xar_sanitize_comment(xar_trait_note(Tname), true),
+    {values, StblTp, Tv} = xar_trait_tp_stbl(Tyvar, Lang, Kw, Stbl),
+    case (Lang =:= "py") of
+        true -> Body = xar_trait_py_methods(Ms, Env, StblTp, Kw, nil),
+        ("# " ++ Note ++ "\n" ++ "class " ++ Tname ++ case (Tv =:= "") of
+    true -> "";
+    false -> ("[" ++ Tv ++ "]")
+end ++ "(Protocol):\n" ++ case (al_len(Body) =:= 0) of
+    true -> "    pass\n";
+    false -> Body
+end ++ "\n");
+        false -> case (Lang =:= "js") of
+            true -> ("/**\n * " ++ Note ++ "\n" ++ case (Tv =:= "") of
+    true -> "";
+    false -> (" * @template " ++ Tv ++ "\n")
+end ++ " * @typedef {Object} " ++ Tname ++ "\n" ++ xar_trait_js_methods(Ms, Env, StblTp, Kw, nil) ++ " */\n\n");
+            false -> case (Lang =:= "ts") of
+                true -> ("/** " ++ Note ++ " */\n" ++ "export interface " ++ Tname ++ case (Tv =:= "") of
+    true -> "";
+    false -> ("<" ++ Tv ++ " = unknown>")
+end ++ " {\n" ++ xar_trait_ts_methods(Ms, Env, StblTp, Kw, nil) ++ "}\n\n");
+                false -> Body_1 = xar_trait_rust_methods(Ms, Env, StblTp, Kw, nil),
+                ("// " ++ Note ++ "\n" ++ "pub trait " ++ Tname ++ " {\n" ++ Body_1 ++ "}\n\n")
+            end
+        end
+    end.
+
+%% Identifier-safe label of an impl's concrete type (`i64`, `point`, `list_i64`), the stem that keeps
+%% several impls of one trait distinct in every target namespace.
+% -spec xar_impl_ty_label(any()) -> string().
+xar_impl_ty_label(Ty) ->
+    xar_label_ident(xar_ty_expr_label(Ty)).
+
+%% Name of the object, class or dictionary one impl renders to (`Ord_i64`).
+% -spec xar_impl_label(string(), any()) -> string().
+xar_impl_label(Tname, Ty) ->
+    (Tname ++ "_" ++ xar_impl_ty_label(Ty)).
+
+%% Render the member definitions of an impl as ordinary top-level functions under their per-impl
+%% names, which every target without overloading calls through.
+% -spec xar_render_impl_bodies(any(), any(), any(), any(), xar_strlist()) -> string().
+xar_render_impl_bodies(Ds, Env, Stbl, Lang, Acc) ->
+    case (Ds =:= nil orelse Ds =:= []) of
+        true -> bytes_concat(lists:reverse(Acc));
+        false ->
+            xar_render_impl_bodies(
+                al_cdr(Ds),
+                Env,
+                Stbl,
+                Lang,
+                al_cons(xar_render_defun_env(al_car(Ds), nil, Env, Stbl, Lang), Acc)
+            )
+    end.
+
+%% Render the Rust `impl Trait for Type` items by emitting each member inside the block with its
+%% source name, so calls through the trait bound resolve to these associated functions.
+% -spec xar_render_impl_rust_items(any(), any(), any(), xar_strlist()) -> string().
+xar_render_impl_rust_items(Ds, Env, Stbl, Acc) ->
+    case (Ds =:= nil orelse Ds =:= []) of
+        true -> bytes_concat(lists:reverse(Acc));
+        false ->
+            Code = xar_render_defun_env(al_car(Ds), nil, Env, al_put(Stbl, "__in_trait_impl", true), "rust"),
+            xar_render_impl_rust_items(al_cdr(Ds), Env, Stbl, al_cons(xar_indent_block(Code, "    "), Acc))
+    end.
+
+%% Rendered name of one per-impl function in a target, resolved through the active scope so a trait
+%% inside an inline module gets the same flattened module prefix its definitions carry.
+% -spec xar_impl_fn_name(string(), any(), any(), any(), any()) -> string().
+xar_impl_fn_name(Raw, Env, Stbl, Lang, Kw) ->
+    case (Env =:= nil orelse Env =:= []) of
+        true -> xar_sanitize_ident(Raw, Lang, Kw);
+        false -> xar_env_lookup_in(Raw, Env, Stbl, Lang)
+    end.
+
+%% Pair every impl member with its per-impl function name for the forwarder and dispatch emitters.
+% -spec xar_impl_member_names(any(), any(), any(), any(), xar_strlist()) -> xar_strlist().
+xar_impl_member_names(F, Env, Lang, Kw, Acc) ->
+    {values, Traw, Ty} = xar_impl_hdr(F),
+    Base = xar_impl_base_raw(Traw, Ty),
+    xar_map_list(
+        xar_impl_members(F),
+        fun(D) -> xar_impl_fn_name((Base ++ "-" ++ string:lowercase(xar_impl_member_name(D))), Env, nil, Lang, Kw) end
+    ).
+
+%% Format the `cmp: ord_i64_cmp` style member table one impl exposes, the shared body of the Python
+%% class, the frozen JavaScript object and the TypeScript dictionary.
+xar_impl_member_table(Ds, Nms, Lang, Kw, Acc) ->
+    case (Ds =:= nil orelse Ds =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            Mn = xar_sanitize_ident(string:lowercase(xar_impl_member_name(al_car(Ds))), Lang, Kw),
+            xar_impl_member_table(al_cdr(Ds), al_cdr(Nms), Lang, Kw, al_cons(al_cons(Mn, al_car(Nms)), Acc))
+    end.
+
+%% Emit Python `name = staticmethod(fn)` bindings for one impl.
+% -spec xar_impl_py_binds(any(), xar_strlist()) -> string().
+xar_impl_py_binds(Tbl, Acc) ->
+    case (Tbl =:= nil orelse Tbl =:= []) of
+        true -> bytes_concat(lists:reverse(Acc));
+        false ->
+            xar_impl_py_binds(
+                al_cdr(Tbl),
+                al_cons(("    " ++ al_car(al_car(Tbl)) ++ " = staticmethod(" ++ al_cdr(al_car(Tbl)) ++ ")\n"), Acc)
+            )
+    end.
+
+%% Emit `name: fn` object entries for one impl (JavaScript and TypeScript).
+% -spec xar_impl_obj_entries(any(), xar_strlist()) -> string().
+xar_impl_obj_entries(Tbl, Acc) ->
+    case (Tbl =:= nil orelse Tbl =:= []) of
+        true -> string_join(lists:reverse(Acc), ", ");
+        false ->
+            xar_impl_obj_entries(
+                al_cdr(Tbl),
+                al_cons((al_car(al_car(Tbl)) ++ ": " ++ al_cdr(al_car(Tbl))), Acc)
+            )
+    end.
+
+%% True when `f` is the last registered impl of its trait, the point at which the monomorphic
+%% forwarders covering every impl can be emitted.
+% -spec xar_impl_is_last_p(any(), any()) -> boolean().
+xar_impl_is_last_p(F, Impls) ->
+    case (Impls =:= nil orelse Impls =:= []) of
+        true -> true;
+        false -> case al_null(al_cdr(Impls)) of
+            true -> (F =:= al_car(Impls));
+            false -> xar_impl_is_last_p(F, al_cdr(Impls))
+        end
+    end.
+
+%% True when every byte of a rendered type name is identifier-safe, the condition for using it in a
+%% generated `isinstance` or `instanceof` test.
+% -spec xar_ident_like_p(string()) -> boolean().
+xar_ident_like_p(S) ->
+    ((al_len(S) > 0) andalso
+        (S =:= xar_label_ident(S)) andalso
+        (not ((al_at(S, 0) >= 48) andalso (al_at(S, 0) =< 57)))).
+
+%% Clone the identifier arguments of a Rust call that goes through a trait bound: an Alien value
+%% stays usable after it is passed, while Rust would move it out of the caller.
+% -spec xar_rust_clone_bound_args(any(), xar_strlist()) -> xar_strlist().
+xar_rust_clone_bound_args(Vals, Acc) ->
+    case (Vals =:= nil orelse Vals =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            xar_rust_clone_bound_args(
+                al_cdr(Vals),
+                al_cons(case al_truthy(xar_ident_like_p(al_car(Vals))) of
+                    true -> (al_car(Vals) ++ ".clone()");
+                    false -> al_car(Vals)
+                end, Acc)
+            )
+    end.
+
+%% Head label of a concrete impl type (`i64`, `list`, `point`), the part a runtime test keys on.
+% -spec xar_ty_head_label(any()) -> string().
+xar_ty_head_label(Ty) ->
+    case is_atom(Ty) of
+        true -> string:lowercase(al_str(Ty));
+        false -> case ((is_list(Ty) andalso Ty =/= []) andalso is_atom(al_car(Ty))) of
+            true -> string:lowercase(al_str(al_car(Ty)));
+            false -> ""
+        end
+    end.
+
+%% Runtime test a dispatching forwarder uses for one impl's concrete type, or `""` when the type has
+%% no cheap test and the impl becomes the fallback clause. TypeScript erases struct interfaces, so
+%% only JavaScript tests a user type with `instanceof`.
+% -spec xar_impl_type_test(string(), string(), string(), string()) -> string().
+xar_impl_type_test(Tlab, Vn, Lang, Tystr) ->
+    case (Lang =:= "py") of
+        true -> case (Tlab =:= "bool") of
+            true -> ("isinstance(" ++ Vn ++ ", bool)");
+            false -> case (Tlab =:= "i64") of
+                true -> ("isinstance(" ++ Vn ++ ", int) and not isinstance(" ++ Vn ++ ", bool)");
+                false -> case (Tlab =:= "f64") of
+                    true -> ("isinstance(" ++ Vn ++ ", float)");
+                    false -> case (Tlab =:= "str") of
+                        true -> ("isinstance(" ++ Vn ++ ", str)");
+                        false -> case ((Tlab =:= "list") orelse (Tlab =:= "vec") orelse (Tlab =:= "pvec")) of
+                            true -> ("isinstance(" ++ Vn ++ ", list)");
+                            false -> case (Tlab =:= "map") of
+                                true -> ("isinstance(" ++ Vn ++ ", dict)");
+                                false -> case al_truthy(xar_ident_like_p(Tystr)) of
+                                    true -> ("isinstance(" ++ Vn ++ ", " ++ Tystr ++ ")");
+                                    false -> ""
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end;
+        false -> case (Tlab =:= "bool") of
+            true -> ("typeof " ++ Vn ++ " === \"boolean\"");
+            false -> case (Tlab =:= "i64") of
+                true -> ("typeof " ++ Vn ++ " === \"bigint\"");
+                false -> case (Tlab =:= "f64") of
+                    true -> ("typeof " ++ Vn ++ " === \"number\"");
+                    false -> case (Tlab =:= "str") of
+                        true -> ("typeof " ++ Vn ++ " === \"string\"");
+                        false -> case ((Tlab =:= "list") orelse (Tlab =:= "vec") orelse (Tlab =:= "pvec")) of
+                            true -> ("Array.isArray(" ++ Vn ++ ")");
+                            false -> case ((Lang =:= "js") andalso al_truthy(xar_ident_like_p(Tystr))) of
+                                true -> (Vn ++ " instanceof " ++ Tystr);
+                                false -> ""
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Split dispatcher entries into those carrying a cheap runtime test and those without one.
+% -spec xar_split_testable(any(), string(), string(), any(), any()) -> any().
+xar_split_testable(Entries, Lang, Vn, AccT, AccU) ->
+    case (Entries =:= nil orelse Entries =:= []) of
+        true -> {values, lists:reverse(AccT), lists:reverse(AccU)};
+        false ->
+            E = al_car(Entries),
+            Tst = xar_impl_type_test(al_at(E, 1), Vn, Lang, al_at(E, 2)),
+            case (al_len(Tst) =:= 0) of
+                true -> xar_split_testable(al_cdr(Entries), Lang, Vn, AccT, al_cons(E, AccU));
+                false -> xar_split_testable(al_cdr(Entries), Lang, Vn, al_cons(E, AccT), AccU)
+            end
+    end.
+
+%% Order dispatcher entries so every testable impl is checked before the single untestable impl that
+%% becomes the catch-all clause: a catch-all must never shadow a guarded one.
+% -spec xar_order_entries(any(), string(), string()) -> any().
+xar_order_entries(Entries, Lang, Vn) ->
+    {values, Tst, Unt} = xar_split_testable(Entries, Lang, Vn, nil, nil),
+    case (Unt =:= nil orelse Unt =:= []) of
+        true -> Tst;
+        false -> xar_append_fast(Tst, [al_car(Unt)])
+    end.
+
+%% Check whether an impl defines a given trait method.
+% -spec xar_impl_has_member_p(any(), string()) -> boolean().
+xar_impl_has_member_p(F, Mlow) ->
+    (not al_null(xar_filter(xar_impl_members(F), fun(D) -> (string:lowercase(xar_impl_member_name(D)) =:= Mlow) end))).
+
+%% Collect `(function-name type-label rendered-type)` for every impl that defines one trait method.
+% -spec xar_impl_entries_for(string(), any(), any(), any(), any(), any(), any()) -> any().
+xar_impl_entries_for(Mlow, Impls, Lang, Kw, Env, Stbl, Acc) ->
+    case (Impls =:= nil orelse Impls =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            {values, Traw, Ty} = xar_impl_hdr(al_car(Impls)),
+            xar_impl_entries_for(
+                Mlow,
+                al_cdr(Impls),
+                Lang,
+                Kw,
+                Env,
+                Stbl,
+                case al_truthy(xar_impl_has_member_p(al_car(Impls), Mlow)) of
+                    true ->
+                        al_cons(al_vec([
+                    xar_impl_fn_name((xar_impl_base_raw(Traw, Ty) ++ "-" ++ Mlow), Env, nil, Lang, Kw),
+                    xar_ty_expr_label(Ty),
+                    xar_render_type_in(Ty, Lang, Kw, Env, xar_stbl_rust_dyn(Stbl, Lang))
+                ]), Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Index of the parameter a trait method dispatches on: the first one declared with the trait's own
+%% type variable, or -1 when the header names none (such a method cannot be dispatched on).
+% -spec xar_trait_dispatch_idx_loop(any(), string(), integer()) -> integer().
+xar_trait_dispatch_idx_loop(Params, Tyvar, I) ->
+    case (not (is_list(Params) andalso Params =/= [])) of
+        true -> -1;
+        false ->
+            {values, _Ps, HasTy, Ty} = xar_split_typed_item(al_car(Params)),
+            case (al_truthy(HasTy) andalso is_atom(Ty) andalso (string:lowercase(al_str(Ty)) =:= Tyvar)) of
+                true -> I;
+                false -> xar_trait_dispatch_idx_loop(al_cdr(Params), Tyvar, al_wrap((I + 1)))
+            end
+    end.
+
+%% Dispatch parameter index of one trait method, read from the trait declaration when it is in scope.
+% -spec xar_trait_dispatch_idx(string(), any()) -> integer().
+xar_trait_dispatch_idx(Mlow, Tf) ->
+    case (Tf =:= nil orelse Tf =:= []) of
+        true -> 0;
+        false ->
+            {values, _Tr, Tyvar} = xar_trait_hdr(Tf),
+            Decls = xar_filter(xar_trait_methods(Tf), fun(D) -> (string:lowercase(al_str(al_car(D))) =:= Mlow) end),
+            case ((Decls =:= nil orelse Decls =:= []) orelse (Tyvar =:= "")) of
+                true -> -1;
+                false -> xar_trait_dispatch_idx_loop(al_car(al_cdr(al_car(Decls))), Tyvar, 0)
+            end
+    end.
+
+%% Parameter names a forwarder declares, read from the trait method header when it is in scope and
+%% from the defining impl member otherwise.
+% -spec xar_forwarder_params(string(), any(), any(), any(), any(), any(), any()) -> any().
+xar_forwarder_params(Mlow, Tf, Impls, Env, Stbl, Lang, Kw) ->
+    Decls = case (Tf =:= nil orelse Tf =:= []) of
+        true -> nil;
+        false -> xar_filter(xar_trait_methods(Tf), fun(D) -> (string:lowercase(al_str(al_car(D))) =:= Mlow) end)
+    end,
+    Params = case (not (Decls =:= nil orelse Decls =:= [])) of
+        true -> al_car(al_cdr(al_car(Decls)));
+        false ->
+            Ds = case (Impls =:= nil orelse Impls =:= []) of
+                true -> nil;
+                false ->
+                    xar_filter(
+                        xar_impl_members(al_car(Impls)),
+                        fun(D_1) -> (string:lowercase(xar_impl_member_name(D_1)) =:= Mlow) end
+                    )
+            end,
+            case (Ds =:= nil orelse Ds =:= []) of
+                true -> nil;
+                false -> al_car(al_cdr(al_cdr(al_car(Ds))))
+            end
+    end,
+    {values, Pn, _Pt} = xar_prep_struct_fields_in(Params, Env, Stbl, Lang, Kw, nil, nil),
+    Pn.
+
+%% Emit the dispatch clauses of a multi-impl forwarder, the last entry staying unguarded so the
+%% forwarder always resolves to some impl.
+% -spec xar_forwarder_clauses(any(), string(), string(), string(), xar_strlist()) -> string().
+xar_forwarder_clauses(Entries, Pstr, Vn, Lang, Acc) ->
+    case (Entries =:= nil orelse Entries =:= []) of
+        true -> bytes_concat(lists:reverse(Acc));
+        false ->
+            E = al_car(Entries),
+            Last = al_null(al_cdr(Entries)),
+            Test = case al_truthy(Last) of
+                true -> "";
+                false -> xar_impl_type_test(al_at(E, 1), Vn, Lang, al_at(E, 2))
+            end,
+            Call = (al_at(E, 0) ++ "(" ++ Pstr ++ ")"),
+            xar_forwarder_clauses(
+                al_cdr(Entries),
+                Pstr,
+                Vn,
+                Lang,
+                al_cons(case (Lang =:= "py") of
+                    true -> case (al_len(Test) =:= 0) of
+                        true -> ("    return " ++ Call ++ "\n");
+                        false -> ("    if " ++ Test ++ ":\n        return " ++ Call ++ "\n")
+                    end;
+                    false -> case (al_len(Test) =:= 0) of
+                        true -> ("  return " ++ Call ++ ";\n");
+                        false -> ("  if (" ++ Test ++ ") {\n    return " ++ Call ++ ";\n  }\n")
+                    end
+                end, Acc)
+            )
+    end.
+
+%% Render the monomorphic forwarder for one trait method: a direct alias when a single impl provides
+%% it, a first-argument type dispatch when several do.
+% -spec xar_render_forwarder(string(), any(), xar_strlist(), string(), integer()) -> string().
+xar_render_forwarder(Nm, Entries0, Pns, Lang, Didx) ->
+    Note = "Alien resolves this trait method statically; this view forwards to the impls.",
+    Vn = case ((Didx < 0) orelse (Didx >= xar_proper_list_len(Pns))) of
+        true -> "";
+        false -> al_nth(Didx, Pns)
+    end,
+    Entries = case (Vn =:= "") of
+        true -> [al_car(Entries0)];
+        false -> xar_order_entries(Entries0, Lang, Vn)
+    end,
+    case al_null(al_cdr(Entries)) of
+        true ->
+            case (Lang =:= "py") of
+                true -> ("# " ++ Note ++ "\n" ++ Nm ++ " = " ++ al_at(al_car(Entries), 0) ++ "\n\n");
+                false -> case (Lang =:= "ts") of
+                    true -> ("// " ++ Note ++ "\nexport const " ++ Nm ++ " = " ++ al_at(al_car(Entries), 0) ++ ";\n\n");
+                    false -> ("// " ++ Note ++ "\nconst " ++ Nm ++ " = " ++ al_at(al_car(Entries), 0) ++ ";\n\n")
+                end
+            end;
+        false ->
+            Pstr = string_join(Pns, ", "),
+            Body = xar_forwarder_clauses(Entries, Pstr, Vn, Lang, nil),
+            case (Lang =:= "py") of
+                true -> ("# " ++ Note ++ "\ndef " ++ Nm ++ "(" ++ Pstr ++ "):\n" ++ Body ++ "\n");
+                false -> case (Lang =:= "ts") of
+                    true -> ("// " ++ Note ++ "\nexport function " ++ Nm ++ "(" ++ xar_ts_any_params(Pns, nil) ++ "): any {\n" ++ Body ++ "}\n\n");
+                    false -> ("// " ++ Note ++ "\nfunction " ++ Nm ++ "(" ++ Pstr ++ ") {\n" ++ Body ++ "}\n\n")
+                end
+            end
+    end.
+
+%% Type every forwarder parameter `any` in TypeScript, since one forwarder spans several impls.
+% -spec xar_ts_any_params(xar_strlist(), xar_strlist()) -> string().
+xar_ts_any_params(Pns, Acc) ->
+    case (Pns =:= nil orelse Pns =:= []) of
+        true -> string_join(lists:reverse(Acc), ", ");
+        false -> xar_ts_any_params(al_cdr(Pns), al_cons((al_car(Pns) ++ ": any"), Acc))
+    end.
+
+%% Method names a trait exposes, read from the declaration when it is in scope and from the first
+%% impl otherwise.
+xar_trait_method_lows(Tf, Impls) ->
+    case (Tf =:= nil orelse Tf =:= []) of
+        true ->
+            case (Impls =:= nil orelse Impls =:= []) of
+                true -> nil;
+                false ->
+                    xar_map_list(
+                        xar_impl_members(al_car(Impls)),
+                        fun(D) -> string:lowercase(xar_impl_member_name(D)) end
+                    )
+            end;
+        false -> xar_map_list(xar_trait_methods(Tf), fun(D_1) -> string:lowercase(al_str(al_car(D_1))) end)
+    end.
+
+%% Emit every monomorphic forwarder of a trait once all its impls are known, skipping any method
+%% name the program already defines as an ordinary top-level function.
+% -spec xar_render_trait_forwarders_loop(any(), any(), any(), any(), any(), any(), any(), any(), xar_strlist()) -> string().
+xar_render_trait_forwarders_loop(Mlows, Tlow, Tf, Impls, Env, Stbl, Lang, Kw, Acc) ->
+    case (Mlows =:= nil orelse Mlows =:= []) of
+        true -> bytes_concat(lists:reverse(Acc));
+        false ->
+            Mlow = al_car(Mlows),
+            Entries = xar_impl_entries_for(Mlow, Impls, Lang, Kw, Env, Stbl, nil),
+            Skip = ((Entries =:= nil orelse Entries =:= []) orelse
+                (not al_truthy(xar_trait_owns_method_p(Tlow, Mlow, Stbl)))),
+            Code = case al_truthy(Skip) of
+                true -> "";
+                false ->
+                    xar_render_forwarder(
+                        xar_sanitize_ident(Mlow, Lang, Kw),
+                        Entries,
+                        xar_forwarder_params(Mlow, Tf, Impls, Env, Stbl, Lang, Kw),
+                        Lang,
+                        xar_trait_dispatch_idx(Mlow, Tf)
+                    )
+            end,
+            xar_render_trait_forwarders_loop(
+                al_cdr(Mlows),
+                Tlow,
+                Tf,
+                Impls,
+                Env,
+                Stbl,
+                Lang,
+                Kw,
+                case (al_len(Code) =:= 0) of
+                    true -> Acc;
+                    false -> al_cons(Code, Acc)
+                end
+            )
+    end.
+
+%% Monomorphic forwarders for one trait, emitted beside its last impl so bare trait-method calls
+%% resolve in the targets that have no overloading and no trait bounds.
+% -spec xar_render_trait_forwarders(string(), any(), any(), any()) -> string().
+xar_render_trait_forwarders(Tlow, Env, Stbl, Lang) ->
+    Tf = xar_trait_form_of(Tlow, Stbl),
+    Impls = xar_trait_impls(Tlow, Stbl),
+    xar_render_trait_forwarders_loop(
+        xar_trait_method_lows(Tf, Impls),
+        Tlow,
+        Tf,
+        Impls,
+        Env,
+        Stbl,
+        Lang,
+        xar_env_kw(Env),
+        nil
+    ).
+
+%% Render the Rust forwarders of a trait: a generic free function per declared method, bounded by the
+%% trait so a bare trait-method call resolves for every impl, and a concrete forwarder when only an
+%% impl is in scope.
+% -spec xar_rust_trait_fwd_loop(any(), string(), any(), any(), any(), any(), any(), xar_strlist()) -> string().
+xar_rust_trait_fwd_loop(Mlows, Tlow, Tf, Impls, Env, Stbl, Kw, Acc) ->
+    case (Mlows =:= nil orelse Mlows =:= []) of
+        true -> bytes_concat(lists:reverse(Acc));
+        false ->
+            Mlow = al_car(Mlows),
+            Defs = xar_filter(Impls, fun(I) -> xar_impl_has_member_p(I, Mlow) end),
+            Decls = case (Tf =:= nil orelse Tf =:= []) of
+                true -> nil;
+                false -> xar_filter(xar_trait_methods(Tf), fun(D) -> (string:lowercase(al_str(al_car(D))) =:= Mlow) end)
+            end,
+            xar_rust_trait_fwd_loop(
+                al_cdr(Mlows),
+                Tlow,
+                Tf,
+                Impls,
+                Env,
+                Stbl,
+                Kw,
+                case ((Defs =:= nil orelse Defs =:= []) orelse
+                    (not al_truthy(xar_trait_owns_method_p(Tlow, Mlow, Stbl)))) of
+                    true -> Acc;
+                    false -> case (not (Decls =:= nil orelse Decls =:= [])) of
+                        true -> al_cons(xar_rust_generic_forwarder(Mlow, al_car(Decls), Tf, Tlow, Env, Stbl, Kw), Acc);
+                        false -> case (not al_null(al_cdr(Defs))) of
+                            true -> Acc;
+                            false -> al_cons(xar_rust_concrete_forwarder(Mlow, al_car(Defs), Env, Stbl, Kw), Acc)
+                        end
+                    end
+                end
+            )
+    end.
+
+%% Emit the generic Rust forwarder of one declared trait method, taking its implementing arguments as
+%% a bounded type parameter and calling the method through that bound.
+% -spec xar_rust_generic_forwarder(string(), any(), any(), string(), any(), any(), any()) -> string().
+xar_rust_generic_forwarder(Mlow, Decl, Tf, Tlow, Env, Stbl, Kw) ->
+    {values, _Tr, Tyvar} = xar_trait_hdr(Tf),
+    Tv = case (Tyvar =:= "") of
+        true -> "A";
+        false -> xar_pascal_ident(Tyvar, Kw)
+    end,
+    Tvlow = case (Tyvar =:= "") of
+        true -> "a";
+        false -> Tyvar
+    end,
+    StblTp = xar_stbl_rust_dyn(xar_stbl_with_tpset(Stbl, al_put(#{}, Tvlow, Tv)), "rust"),
+    Tname = xar_trait_pascal(Tlow, Stbl, Kw),
+    Nm = xar_sanitize_ident(Mlow, "rust", Kw),
+    {values, _M, Params, HasRet, Ret} = xar_trait_method_parts(Decl),
+    {values, Pn, Pt} = xar_prep_struct_fields_in(Params, Env, StblTp, "rust", Kw, nil, nil),
+    ("// " ++ xar_sanitize_comment(
+    ("Alien resolves trait method " ++ Mlow ++ " statically; this view forwards through the trait bound."),
+    true
+) ++ "\n" ++ "pub fn " ++ Nm ++ "<" ++ Tv ++ ": " ++ Tname ++ ">(" ++ xar_trait_params_str(Pn, Pt, "Val", nil) ++ ") -> " ++ case al_truthy(HasRet) of
+    true -> xar_render_type_in(Ret, "rust", Kw, Env, StblTp);
+    false -> "Val"
+end ++ " {\n    " ++ Tv ++ "::" ++ Nm ++ "(" ++ string_join(Pn, ", ") ++ ")\n}\n\n").
+
+%% Emit a concrete Rust forwarder for a method whose trait declaration is not in scope, calling the
+%% single impl through a fully qualified path.
+% -spec xar_rust_concrete_forwarder(string(), any(), any(), any(), any()) -> string().
+xar_rust_concrete_forwarder(Mlow, Impl, Env, Stbl, Kw) ->
+    {values, Traw, Ty} = xar_impl_hdr(Impl),
+    D = al_car(xar_filter(
+    xar_impl_members(Impl),
+    fun(M) -> (string:lowercase(xar_impl_member_name(M)) =:= Mlow) end
+)),
+    Tystr = xar_render_type_in(Ty, "rust", Kw, Env, xar_stbl_rust_dyn(Stbl, "rust")),
+    Tname = xar_trait_pascal(Traw, Stbl, Kw),
+    Nm = xar_sanitize_ident(Mlow, "rust", Kw),
+    {values, Params, HasRet, Ret} = xar_def_sig_parts(D),
+    {values, Pn, Pt} = xar_prep_struct_fields_in(Params, Env, xar_stbl_rust_dyn(Stbl, "rust"), "rust", Kw, nil, nil),
+    ("// " ++ xar_sanitize_comment(
+    ("Alien resolves trait method " ++ Mlow ++ " statically; this view forwards to the single impl."),
+    true
+) ++ "\n" ++ "pub fn " ++ Nm ++ "(" ++ xar_trait_params_str(Pn, Pt, "Val", nil) ++ ") -> " ++ case al_truthy(HasRet) of
+    true -> xar_render_type_in(Ret, "rust", Kw, Env, xar_stbl_rust_dyn(Stbl, "rust"));
+    false -> "Val"
+end ++ " {\n    <" ++ Tystr ++ " as " ++ Tname ++ ">::" ++ Nm ++ "(" ++ string_join(Pn, ", ") ++ ")\n}\n\n").
+
+%% Monomorphic Rust forwarders for one trait, emitted beside its last impl.
+% -spec xar_rust_trait_forwarders(string(), any(), any()) -> string().
+xar_rust_trait_forwarders(Tlow, Env, Stbl) ->
+    Tf = xar_trait_form_of(Tlow, Stbl),
+    Impls = xar_trait_impls(Tlow, Stbl),
+    xar_rust_trait_fwd_loop(
+        xar_trait_method_lows(Tf, Impls),
+        Tlow,
+        Tf,
+        Impls,
+        Env,
+        Stbl,
+        xar_env_kw(Env),
+        nil
+    ).
+
+%% Drop the trailing blank lines a nested rendered block carries, so an enclosing `impl` or class
+%% closes right after its last item.
+% -spec xar_trim_trailing_blank(string()) -> string().
+xar_trim_trailing_blank(S) ->
+    N = al_len(S),
+    case ((N >= 2) andalso
+        (al_at(S, al_wrap((N - 1))) =:= 10) andalso
+        (al_at(S, al_wrap((N - 2))) =:= 10)) of
+        true -> xar_trim_trailing_blank(al_sub(S, 0, al_wrap((N - 1))));
+        false -> S
+    end.
+
+%% Render a Wave-T9C `(impl (Ord i64) ...)` declaration: the member bodies plus the idiomatic impl
+%% bundle each target uses (Python class, frozen JS object, typed TS dictionary, Rust impl block).
+xar_render_impl_env(F, Env, Stbl, Lang) ->
+    {values, Traw, Ty} = xar_impl_hdr(F),
+    Kw = xar_env_kw(Env),
+    Tlow = string:lowercase(Traw),
+    Tname = xar_trait_pascal(Traw, Stbl, Kw),
+    Label = xar_impl_label(Tname, Ty),
+    Ds = xar_impl_members(F),
+    Renamed = xar_impl_renamed_members(F),
+    Nms = xar_impl_member_names(F, Env, Lang, Kw, nil),
+    Tbl = xar_impl_member_table(Ds, Nms, Lang, Kw, nil),
+    Tystr = xar_render_type_in(Ty, Lang, Kw, Env, xar_stbl_rust_dyn(Stbl, Lang)),
+    Note = xar_sanitize_comment(("Alien impl (" ++ Tname ++ " " ++ xar_ty_expr_label(Ty) ++ ")"), true),
+    IsLast = xar_impl_is_last_p(F, xar_trait_impls(Tlow, Stbl)),
+    Fwd = case (not al_truthy(IsLast)) of
+        true -> "";
+        false -> case (Lang =:= "rust") of
+            true -> xar_rust_trait_forwarders(Tlow, Env, Stbl);
+            false -> xar_render_trait_forwarders(Tlow, Env, Stbl, Lang)
+        end
+    end,
+    case (Lang =:= "py") of
+        true -> Bodies = xar_render_impl_bodies(Renamed, Env, Stbl, Lang, nil),
+        (Bodies ++ "# " ++ Note ++ "\nclass " ++ Label ++ ":\n" ++ case (Tbl =:= nil orelse Tbl =:= []) of
+    true -> "    pass\n";
+    false -> xar_impl_py_binds(Tbl, nil)
+end ++ "\n" ++ Fwd);
+        false -> case (Lang =:= "js") of
+            true -> Bodies_1 = xar_render_impl_bodies(Renamed, Env, Stbl, Lang, nil),
+            (Bodies_1 ++ "/** " ++ Note ++ " @type {" ++ Tname ++ "<" ++ Tystr ++ ">} */\n" ++ "const " ++ Label ++ " = Object.freeze({" ++ case (Tbl =:= nil orelse Tbl =:= []) of
+    true -> "";
+    false -> (" " ++ xar_impl_obj_entries(Tbl, nil) ++ " ")
+end ++ "});\n\n" ++ Fwd);
+            false -> case (Lang =:= "ts") of
+                true -> Bodies_2 = xar_render_impl_bodies(Renamed, Env, Stbl, Lang, nil),
+                (Bodies_2 ++ "/** " ++ Note ++ " */\n" ++ "const " ++ Label ++ ": " ++ Tname ++ "<" ++ Tystr ++ "> = {" ++ case (Tbl =:= nil orelse Tbl =:= []) of
+    true -> "";
+    false -> (" " ++ xar_impl_obj_entries(Tbl, nil) ++ " ")
+end ++ "};\n\n" ++ Fwd);
+                false -> ("// " ++ Note ++ "\nimpl " ++ Tname ++ " for " ++ Tystr ++ " {\n" ++ xar_trim_trailing_blank(xar_render_impl_rust_items(Ds, Env, Stbl, nil)) ++ "}\n\n" ++ Fwd)
+            end
+        end
+    end.
 
 %% Format typed Python dataclass field lines, defaulting untyped fields to `object`.
 xar_py_struct_fields(Fs, Ts, Acc) ->
@@ -13667,7 +15324,8 @@ xar_seed_def_names_loop(Forms, Rmap, Lang, Kw, Curmod) ->
 
 %% Populate a scope environment's `used` set and builtin-shadowing `rmap` from all definitions in a
 %% form list.
-xar_env_seed_top_defs(Forms, Env, Lang) ->
+xar_env_seed_top_defs(Forms0, Env, Lang) ->
+    Forms = xar_expand_impl_forms(Forms0, nil),
     Kw = xar_env_kw(Env),
     U1 = xar_collect_top_defs_loop(Forms, Lang, Kw, xar_env_curmod(Env), xar_env_used(Env)),
     Rm = xar_seed_def_names_loop(Forms, xar_env_rmap(Env), Lang, Kw, xar_env_curmod(Env)),
@@ -13689,7 +15347,9 @@ xar_docblock_form_p(F) ->
                 (Hn =:= "module") orelse
                 (Hn =:= "defmacro") orelse
                 (Hn =:= "extern-c") orelse
-                (Hn =:= "export-c"));
+                (Hn =:= "export-c") orelse
+                (Hn =:= "trait") orelse
+                (Hn =:= "impl"));
         false -> nil
     end.
 
@@ -14429,19 +16089,45 @@ xar_top_decl_form_p(F) ->
                             end of
                                 AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
                                 _ ->
-                                    (((Hn =:= "data") andalso
-                                            (Flen >= 2) andalso
-                                            (is_atom(al_car(al_cdr(F))) orelse
-                                                (al_pairp(al_car(al_cdr(F))) andalso is_atom(al_car(al_car(al_cdr(F))))))) orelse
-                                        ((Hn =:= "type") andalso
-                                            (Flen >= 3) andalso
-                                            (is_atom(al_car(al_cdr(F))) orelse
-                                                (al_pairp(al_car(al_cdr(F))) andalso is_atom(al_car(al_car(al_cdr(F))))))) orelse
-                                        (Hn =:= "export") orelse
-                                        (Hn =:= "import") orelse
-                                        (Hn =:= "extern-c") orelse
-                                        (Hn =:= "export-c") orelse
-                                        ((Hn =:= "module") andalso (Flen >= 2) andalso is_atom(al_car(al_cdr(F)))))
+                                    case ((Hn =:= "data") andalso
+                                        (Flen >= 2) andalso
+                                        (is_atom(al_car(al_cdr(F))) orelse
+                                            (al_pairp(al_car(al_cdr(F))) andalso is_atom(al_car(al_car(al_cdr(F))))))) of
+                                        AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                        _ ->
+                                            case ((Hn =:= "type") andalso
+                                                (Flen >= 3) andalso
+                                                (is_atom(al_car(al_cdr(F))) orelse
+                                                    (al_pairp(al_car(al_cdr(F))) andalso is_atom(al_car(al_car(al_cdr(F))))))) of
+                                                AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                                                _ ->
+                                                    case (Hn =:= "export") of
+                                                        AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
+                                                        _ ->
+                                                            case (Hn =:= "import") of
+                                                                AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7;
+                                                                _ ->
+                                                                    case (Hn =:= "extern-c") of
+                                                                        AlOr_8 when AlOr_8 =/= nil, AlOr_8 =/= false -> AlOr_8;
+                                                                        _ ->
+                                                                            case (Hn =:= "export-c") of
+                                                                                AlOr_9 when AlOr_9 =/= nil, AlOr_9 =/= false -> AlOr_9;
+                                                                                _ ->
+                                                                                    case ((Hn =:= "module") andalso (Flen >= 2) andalso is_atom(al_car(al_cdr(F)))) of
+                                                                                        AlOr_10 when AlOr_10 =/= nil, AlOr_10 =/= false -> AlOr_10;
+                                                                                        _ ->
+                                                                                            case xar_trait_form_p(F) of
+                                                                                                AlOr_11 when AlOr_11 =/= nil, AlOr_11 =/= false -> AlOr_11;
+                                                                                                _ ->
+                                                                                                    xar_impl_form_p(F)
+                                                                                            end
+                                                                                    end
+                                                                            end
+                                                                    end
+                                                            end
+                                                    end
+                                            end
+                                    end
                             end
                     end
             end;
@@ -14494,11 +16180,17 @@ xar_render_top_form_env(F, Env, Stbl, Lang, Annotate, Docmap, DocPfx, Idx) ->
                                                     false -> ""
                                                 end,
                                                 xar_render_module_env(F, Env, Stbl, Lang, Annotate, Docmap, Cpfx);
-                                                false -> case (Lang =:= "rust") of
-                                                    true -> ("pub fn al_toplevel() {\n" ++ xar_render_stmts([F], "void", 1, Env, Stbl, "rust", nil) ++ "}\n\n");
-                                                    false -> case (al_truthy(xar_str_eq2(Lang, "js", "ts")) andalso al_truthy(xar_stmt_needs_block_p(F, nil))) of
-                                                        true -> ("{\n" ++ xar_render_stmts([F], "void", 1, Env, Stbl, Lang, nil) ++ "}\n\n");
-                                                        false -> (xar_render_stmts([F], "void", 0, Env, Stbl, Lang, nil) ++ "\n")
+                                                false -> case al_truthy(xar_trait_form_p(F)) of
+                                                    true -> xar_render_trait_env(F, Env, Stbl, Lang);
+                                                    false -> case al_truthy(xar_impl_form_p(F)) of
+                                                        true -> xar_render_impl_env(F, Env, Stbl, Lang);
+                                                        false -> case (Lang =:= "rust") of
+                                                            true -> ("pub fn al_toplevel() {\n" ++ xar_render_stmts([F], "void", 1, Env, Stbl, "rust", nil) ++ "}\n\n");
+                                                            false -> case (al_truthy(xar_str_eq2(Lang, "js", "ts")) andalso al_truthy(xar_stmt_needs_block_p(F, nil))) of
+                                                                true -> ("{\n" ++ xar_render_stmts([F], "void", 1, Env, Stbl, Lang, nil) ++ "}\n\n");
+                                                                false -> (xar_render_stmts([F], "void", 0, Env, Stbl, Lang, nil) ++ "\n")
+                                                            end
+                                                        end
                                                     end
                                                 end
                                             end
@@ -15188,32 +16880,38 @@ xar_compact_top_form_ctx_b(F, TopBound, Stbl, ModCtx) ->
                 Params2 = xar_compact_params_list_ctx(Params, Bound, Stbl, ModCtx, nil),
                 Rest2 = xar_compact_ret_rest_tp_ev(Rest, Bound, Stbl, Tpset, Evset, ModCtx),
                 [Nhd | [Fname | al_cons(Params2, Rest2)]];
-                false -> case ((Hn =:= "defmacro") andalso (Flen >= 4) andalso is_atom(al_car(al_cdr(F)))) of
-                    true -> Params_1 = al_car(al_cdr(al_cdr(F))),
-                    Body = al_cdr(al_cdr(al_cdr(F))),
-                    Bound_1 = xar_compact_bind_params(Params_1, TopBound),
-                    [al_car(F) | [al_car(al_cdr(F)) | al_cons(Params_1, xar_compact_expr_list_ctx(Body, Bound_1, Stbl, ModCtx, nil))]];
-                    false -> case (al_truthy(xar_str_eq2(Hn, "defstruct", "struct")) andalso
-                        (Flen >= 2) andalso
-                        (is_atom(al_car(al_cdr(F))) orelse
-                            (al_pairp(al_car(al_cdr(F))) andalso is_atom(al_car(al_car(al_cdr(F))))))) of
-                        true -> al_cons(struct, al_cdr(F));
-                        false -> case ((Hn =:= "data") andalso
-                            (Flen >= 2) andalso
-                            (is_atom(al_car(al_cdr(F))) orelse
-                                (al_pairp(al_car(al_cdr(F))) andalso is_atom(al_car(al_car(al_cdr(F))))))) of
-                            true -> F;
-                            false -> case ((Hn =:= "type") andalso
-                                (Flen >= 3) andalso
+                false -> case al_truthy(xar_trait_form_p(F)) of
+                    true -> F;
+                    false -> case al_truthy(xar_impl_form_p(F)) of
+                        true -> [al_car(F) | al_cons(al_car(al_cdr(F)), xar_map_list(al_cdr(al_cdr(F)), fun(D) -> xar_compact_top_form_ctx_b(D, TopBound, Stbl, ModCtx) end))];
+                        false -> case ((Hn =:= "defmacro") andalso (Flen >= 4) andalso is_atom(al_car(al_cdr(F)))) of
+                            true -> Params_1 = al_car(al_cdr(al_cdr(F))),
+                            Body = al_cdr(al_cdr(al_cdr(F))),
+                            Bound_1 = xar_compact_bind_params(Params_1, TopBound),
+                            [al_car(F) | [al_car(al_cdr(F)) | al_cons(Params_1, xar_compact_expr_list_ctx(Body, Bound_1, Stbl, ModCtx, nil))]];
+                            false -> case (al_truthy(xar_str_eq2(Hn, "defstruct", "struct")) andalso
+                                (Flen >= 2) andalso
                                 (is_atom(al_car(al_cdr(F))) orelse
                                     (al_pairp(al_car(al_cdr(F))) andalso is_atom(al_car(al_car(al_cdr(F))))))) of
-                                true -> F;
-                                false -> case al_truthy(xar_str_eq2(Hn, "export", "import")) of
+                                true -> al_cons(struct, al_cdr(F));
+                                false -> case ((Hn =:= "data") andalso
+                                    (Flen >= 2) andalso
+                                    (is_atom(al_car(al_cdr(F))) orelse
+                                        (al_pairp(al_car(al_cdr(F))) andalso is_atom(al_car(al_car(al_cdr(F))))))) of
                                     true -> F;
-                                    false -> case ((Hn =:= "module") andalso (Flen >= 2) andalso is_atom(al_car(al_cdr(F)))) of
-                                        true -> Mpfx = string:lowercase(al_str(al_car(al_cdr(F)))),
-                                        [module | al_cons(al_car(al_cdr(F)), xar_compact_forms_ctx_loop(al_cdr(al_cdr(F)), TopBound, Stbl, xar_mod_ctx_empty(Mpfx), nil))];
-                                        false -> xar_compact_expr_ctx(F, TopBound, Stbl, ModCtx)
+                                    false -> case ((Hn =:= "type") andalso
+                                        (Flen >= 3) andalso
+                                        (is_atom(al_car(al_cdr(F))) orelse
+                                            (al_pairp(al_car(al_cdr(F))) andalso is_atom(al_car(al_car(al_cdr(F))))))) of
+                                        true -> F;
+                                        false -> case al_truthy(xar_str_eq2(Hn, "export", "import")) of
+                                            true -> F;
+                                            false -> case ((Hn =:= "module") andalso (Flen >= 2) andalso is_atom(al_car(al_cdr(F)))) of
+                                                true -> Mpfx = string:lowercase(al_str(al_car(al_cdr(F)))),
+                                                [module | al_cons(al_car(al_cdr(F)), xar_compact_forms_ctx_loop(al_cdr(al_cdr(F)), TopBound, Stbl, xar_mod_ctx_empty(Mpfx), nil))];
+                                                false -> xar_compact_expr_ctx(F, TopBound, Stbl, ModCtx)
+                                            end
+                                        end
                                     end
                                 end
                             end
@@ -15848,6 +17546,29 @@ xar_cs_add_sym_list(Syms, Acc) ->
             )
     end.
 
+%% Record a trait's method names as user definitions, so the compact rewriter never canonicalizes a
+%% trait method that happens to share a name with a builtin alias.
+xar_cs_add_trait_methods(Ms, Acc) ->
+    case (Ms =:= nil orelse Ms =:= []) of
+        true -> Acc;
+        false ->
+            xar_cs_add_trait_methods(
+                al_cdr(Ms),
+                al_put(Acc, string:lowercase(al_str(al_car(al_car(Ms)))), true)
+            )
+    end.
+
+%% Record an impl's member names as user definitions for the same reason.
+xar_cs_add_impl_members(Ds, Acc) ->
+    case (Ds =:= nil orelse Ds =:= []) of
+        true -> Acc;
+        false ->
+            xar_cs_add_impl_members(
+                al_cdr(Ds),
+                al_put(Acc, string:lowercase(xar_impl_member_name(al_car(Ds))), true)
+            )
+    end.
+
 %% Collect all top-level and module-nested definition, macro, struct, data, and `:only`-imported names that shadow builtin aliases.
 xar_cs_collect_topfns_loop(Forms, Acc) ->
     case (Forms =:= nil orelse Forms =:= []) of
@@ -15898,7 +17619,16 @@ xar_cs_collect_topfns_loop(Forms, Acc) ->
                                         xar_cs_collect_topfns_loop(Rem, A1_1);
                                         false -> case ((al_car(F) =:= module) andalso al_pairp(al_cdr(F)) andalso al_pairp(al_cdr(al_cdr(F)))) of
                                             true -> xar_cs_collect_topfns_loop(Rem, xar_cs_collect_topfns_loop(al_cdr(al_cdr(F)), Acc));
-                                            false -> xar_cs_collect_topfns_loop(Rem, Acc)
+                                            false -> case al_truthy(xar_trait_form_p(F)) of
+                                                true -> xar_cs_collect_topfns_loop(Rem, xar_cs_add_trait_methods(xar_trait_methods(F), Acc));
+                                                false -> case al_truthy(xar_impl_form_p(F)) of
+                                                    true -> xar_cs_collect_topfns_loop(
+                                                        Rem,
+                                                        xar_cs_collect_topfns_loop(xar_impl_members(F), xar_cs_add_impl_members(xar_impl_members(F), Acc))
+                                                    );
+                                                    false -> xar_cs_collect_topfns_loop(Rem, Acc)
+                                                end
+                                            end
                                         end
                                     end
                                 end
@@ -18178,7 +19908,8 @@ xar_go_seed_def_names(Forms, Rmap, Kw, Curmod, Stbl) ->
     end.
 
 %% Seed a Go scope environment with top-level definition names and used-identifier reservations before rendering.
-xar_go_env_seed_top_defs(Forms, Env, Stbl) ->
+xar_go_env_seed_top_defs(Forms0, Env, Stbl) ->
+    Forms = xar_expand_impl_forms(Forms0, nil),
     Kw = xar_env_kw(Env),
     Cm = xar_env_curmod(Env),
     U1 = xar_go_collect_top_defs(Forms, Kw, Cm, Stbl, xar_env_used(Env)),
@@ -21189,7 +22920,11 @@ xar_go_render_defun_env(Form, KindTag, Env0, Stbl) ->
     end,
     ModCtx = xar_env_to_mod_ctx(Env0),
     {values, Tvars, Tpset} = xar_disambig_tparams(Tparams, Kw, true),
-    Tdecl = xar_go_fmt_tparams_decl(Tvars, nil),
+    Bounds = xar_tparam_bounds(Tparams, xar_hdr_constraints(al_car(al_cdr(Form))), nil),
+    Tdecl = case al_truthy(xar_any_bounds_p(Bounds)) of
+        true -> xar_go_tparams_decl_b(Tvars, Bounds, Stbl, Kw, nil);
+        false -> xar_go_fmt_tparams_decl(Tvars, nil)
+    end,
     Evset = case (Evars =:= nil orelse Evars =:= []) of
         true -> nil;
         false -> xar_tparam_strs_to_set(Evars, #{})
@@ -21300,6 +23035,349 @@ xar_go_fmt_tparams_decl(Tvars, Acc) ->
                 false -> ("[" ++ string_join(lists:reverse(Acc), ", ") ++ "]")
             end;
         false -> xar_go_fmt_tparams_decl(al_cdr(Tvars), al_cons((al_car(Tvars) ++ " any"), Acc))
+    end.
+
+%% Exported Go name of a trait, honoring the declaration's own casing.
+% -spec xar_go_trait_name(string(), any(), any()) -> string().
+xar_go_trait_name(Traw, Stbl, Kw) ->
+    xar_go_pascal_ident(al_map_get_or(Stbl, ("__trait_pascal_" ++ string:lowercase(Traw)), Traw), Kw).
+
+%% Go constraint one type parameter carries: the trait interface applied to the parameter itself, or
+%% an inline interface when a parameter is constrained by several traits.
+% -spec xar_go_bound_str(any(), string(), any(), any(), xar_strlist()) -> string().
+xar_go_bound_str(Cs, Tv, Stbl, Kw, Acc) ->
+    case (Cs =:= nil orelse Cs =:= []) of
+        true ->
+            case al_null(al_cdr(Acc)) of
+                true -> al_car(Acc);
+                false -> ("interface { " ++ string_join(lists:reverse(Acc), "; ") ++ " }")
+            end;
+        false ->
+            Tlow = string:lowercase(al_car(Cs)),
+            Tf = xar_trait_form_of(Tlow, Stbl),
+            Gen = case (Tf =:= nil orelse Tf =:= []) of
+                true -> nil;
+                false ->
+                    {values, _Tr, Tyv} = xar_trait_hdr(Tf),
+                    (not (Tyv =:= ""))
+            end,
+            Nm = xar_go_trait_name(al_car(Cs), Stbl, Kw),
+            xar_go_bound_str(
+                al_cdr(Cs),
+                Tv,
+                Stbl,
+                Kw,
+                al_cons(case al_truthy(Gen) of
+                    true -> (Nm ++ "[" ++ Tv ++ "]");
+                    false -> Nm
+                end, Acc)
+            )
+    end.
+
+%% Format a Go type parameter list carrying Wave-T9C bounds, falling back to `any` where a parameter
+%% is unconstrained.
+% -spec xar_go_tparams_decl_b(any(), any(), any(), any(), xar_strlist()) -> string().
+xar_go_tparams_decl_b(Tvars, Bounds, Stbl, Kw, Acc) ->
+    case (Tvars =:= nil orelse Tvars =:= []) of
+        true ->
+            case (Acc =:= nil orelse Acc =:= []) of
+                true -> "";
+                false -> ("[" ++ string_join(lists:reverse(Acc), ", ") ++ "]")
+            end;
+        false ->
+            Cs = case (Bounds =:= nil orelse Bounds =:= []) of
+                true -> nil;
+                false -> al_car(Bounds)
+            end,
+            xar_go_tparams_decl_b(
+                al_cdr(Tvars),
+                case (Bounds =:= nil orelse Bounds =:= []) of
+                    true -> nil;
+                    false -> al_cdr(Bounds)
+                end,
+                Stbl,
+                Kw,
+                al_cons((al_car(Tvars) ++ " " ++ case (Cs =:= nil orelse Cs =:= []) of
+                    true -> "any";
+                    false -> xar_go_bound_str(Cs, al_car(Tvars), Stbl, Kw, nil)
+                end), Acc)
+            )
+    end.
+
+%% Format the `name Type` parameters of a Go trait method or generated forwarder.
+% -spec xar_go_sig_params(any(), any(), any(), any(), any(), xar_strlist()) -> string().
+xar_go_sig_params(Params, Env, Stbl, Kw, Tpset, Acc) ->
+    case (not (is_list(Params) andalso Params =/= [])) of
+        true -> string_join(lists:reverse(Acc), ", ");
+        false ->
+            {values, Psym, HasTy, Ty} = xar_split_typed_item(al_car(Params)),
+            xar_go_sig_params(
+                al_cdr(Params),
+                Env,
+                Stbl,
+                Kw,
+                Tpset,
+                al_cons((xar_go_sanitize_ident(al_str(Psym), Kw) ++ " " ++ case al_truthy(HasTy) of
+                    true -> xar_go_render_type_tp(Ty, Kw, Env, Stbl, Tpset);
+                    false -> "any"
+                end), Acc)
+            )
+    end.
+
+%% Argument list of a generated Go forwarder, the parameter names in declaration order.
+% -spec xar_go_sig_args(any(), any(), xar_strlist()) -> string().
+xar_go_sig_args(Params, Kw, Acc) ->
+    case (not (is_list(Params) andalso Params =/= [])) of
+        true -> string_join(lists:reverse(Acc), ", ");
+        false ->
+            {values, Psym, _Ht, _Ty} = xar_split_typed_item(al_car(Params)),
+            xar_go_sig_args(al_cdr(Params), Kw, al_cons(xar_go_sanitize_ident(al_str(Psym), Kw), Acc))
+    end.
+
+%% Emit the method set of a Go trait interface.
+% -spec xar_go_trait_methods(any(), any(), any(), any(), any(), xar_strlist()) -> string().
+xar_go_trait_methods(Ms, Env, Stbl, Kw, Tpset, Acc) ->
+    case (Ms =:= nil orelse Ms =:= []) of
+        true -> bytes_concat(lists:reverse(Acc));
+        false ->
+            {values, Mraw, Params, HasRet, Ret} = xar_trait_method_parts(al_car(Ms)),
+            xar_go_trait_methods(
+                al_cdr(Ms),
+                Env,
+                Stbl,
+                Kw,
+                Tpset,
+                al_cons(("\t" ++ xar_go_sanitize_ident(Mraw, Kw) ++ "(" ++ xar_go_sig_params(Params, Env, Stbl, Kw, Tpset, nil) ++ ") " ++ case al_truthy(HasRet) of
+                    true -> xar_go_render_ret_type_tp(Ret, Kw, Env, Stbl, Tpset);
+                    false -> "any"
+                end ++ "\n"), Acc)
+            )
+    end.
+
+%% Render a Wave-T9C trait as a Go constraint interface over its type parameter.
+xar_go_render_trait_env(F, Env, Stbl) ->
+    {values, Traw, Tyvar} = xar_trait_hdr(F),
+    Kw = xar_env_kw(Env),
+    Tname = xar_go_trait_name(Traw, Stbl, Kw),
+    Tv = case (Tyvar =:= "") of
+        true -> "";
+        false -> xar_go_pascal_ident(Tyvar, Kw)
+    end,
+    Tpset = case (Tyvar =:= "") of
+        true -> nil;
+        false -> al_put(#{}, Tyvar, Tv)
+    end,
+    StblTp = xar_stbl_with_tpset(Stbl, Tpset),
+    Body = xar_go_trait_methods(xar_trait_methods(F), Env, StblTp, Kw, Tpset, nil),
+    ("// " ++ xar_sanitize_comment(xar_trait_note(Tname), nil) ++ "\n" ++ "type " ++ Tname ++ case (Tv =:= "") of
+    true -> "";
+    false -> ("[" ++ Tv ++ " any]")
+end ++ " interface {\n" ++ Body ++ "}\n\n").
+
+%% Emit the Go dictionary methods of one impl, each forwarding to the per-impl function that carries
+%% the rendered body.
+% -spec xar_go_impl_methods(any(), string(), string(), any(), any(), any(), xar_strlist()) -> string().
+xar_go_impl_methods(Ds, Recv, Base, Env, Stbl, Kw, Acc) ->
+    case (Ds =:= nil orelse Ds =:= []) of
+        true -> bytes_concat(lists:reverse(Acc));
+        false ->
+            D = al_car(Ds),
+            Mlow = string:lowercase(xar_impl_member_name(D)),
+            Fn = xar_go_sanitize_ident((Base ++ "-" ++ Mlow), Kw),
+            {values, Params, HasRet, Ret} = xar_def_sig_parts(D),
+            xar_go_impl_methods(
+                al_cdr(Ds),
+                Recv,
+                Base,
+                Env,
+                Stbl,
+                Kw,
+                al_cons(("func (" ++ Recv ++ ") " ++ xar_go_sanitize_ident(Mlow, Kw) ++ "(" ++ xar_go_sig_params(Params, Env, Stbl, Kw, nil, nil) ++ ") " ++ case al_truthy(HasRet) of
+                    true -> xar_go_render_ret_type(Ret, Kw, Env, Stbl);
+                    false -> "any"
+                end ++ " {\n" ++ "\treturn " ++ Fn ++ "(" ++ xar_go_sig_args(Params, Kw, nil) ++ ")\n}\n\n"), Acc)
+            )
+    end.
+
+%% Format the `x any, y any` parameter list a Go forwarder declares: one forwarder spans every impl
+%% of the method, so its parameters stay dynamically typed and each clause asserts its own types.
+% -spec xar_go_any_params(any(), any(), xar_strlist()) -> string().
+xar_go_any_params(Params, Kw, Acc) ->
+    case (not (is_list(Params) andalso Params =/= [])) of
+        true -> string_join(lists:reverse(Acc), ", ");
+        false ->
+            {values, Psym, _Ht, _Ty} = xar_split_typed_item(al_car(Params)),
+            xar_go_any_params(
+                al_cdr(Params),
+                Kw,
+                al_cons((xar_go_sanitize_ident(al_str(Psym), Kw) ++ " any"), Acc)
+            )
+    end.
+
+%% Format one impl clause's arguments, asserting every parameter back to the type that impl declares.
+% -spec xar_go_assert_args(any(), any(), any(), any(), xar_strlist()) -> string().
+xar_go_assert_args(Params, Env, Stbl, Kw, Acc) ->
+    case (not (is_list(Params) andalso Params =/= [])) of
+        true -> string_join(lists:reverse(Acc), ", ");
+        false ->
+            {values, Psym, HasTy, Ty} = xar_split_typed_item(al_car(Params)),
+            Nm = xar_go_sanitize_ident(al_str(Psym), Kw),
+            xar_go_assert_args(
+                al_cdr(Params),
+                Env,
+                Stbl,
+                Kw,
+                al_cons(case al_truthy(HasTy) of
+                    true -> (Nm ++ ".(" ++ xar_go_render_type(Ty, Kw, Env, Stbl) ++ ")");
+                    false -> Nm
+                end, Acc)
+            )
+    end.
+
+%% Emit one `case int64:` clause per impl that a Go forwarder can test, the last impl staying
+%% unguarded so the forwarder always returns.
+% -spec xar_go_forwarder_clauses(any(), string(), string(), any(), any(), any(), xar_strlist()) -> string().
+xar_go_forwarder_clauses(Defs, Mlow, Vn, Env, Stbl, Kw, Acc) ->
+    case (Defs =:= nil orelse Defs =:= []) of
+        true -> bytes_concat(lists:reverse(Acc));
+        false ->
+            {values, Traw, Ty} = xar_impl_hdr(al_car(Defs)),
+            Last = al_null(al_cdr(Defs)),
+            D = al_car(xar_filter(
+    xar_impl_members(al_car(Defs)),
+    fun(M) -> (string:lowercase(xar_impl_member_name(M)) =:= Mlow) end
+)),
+            Fn = xar_go_sanitize_ident((xar_impl_base_raw(Traw, Ty) ++ "-" ++ Mlow), Kw),
+            {values, Params, _Hr, _Rt} = xar_def_sig_parts(D),
+            Call = (Fn ++ "(" ++ xar_go_assert_args(Params, Env, Stbl, Kw, nil) ++ ")"),
+            xar_go_forwarder_clauses(
+                al_cdr(Defs),
+                Mlow,
+                Vn,
+                Env,
+                Stbl,
+                Kw,
+                al_cons(case al_truthy(Last) of
+                    true -> ("\treturn " ++ Call ++ "\n");
+                    false -> ("\tif _, ok := " ++ Vn ++ ".(" ++ xar_go_render_type(Ty, Kw, Env, Stbl) ++ "); ok {\n" ++ "\t\treturn " ++ Call ++ "\n\t}\n")
+                end, Acc)
+            )
+    end.
+
+%% Emit the Go monomorphic forwarders of a trait: one package-level function per method, forwarding
+%% to the single impl or asserting the implementing argument's type across several impls.
+% -spec xar_go_trait_forwarders(any(), any(), any(), any(), any(), any(), any(), xar_strlist()) -> string().
+xar_go_trait_forwarders(Mlows, Tlow, Tf, Impls, Env, Stbl, Kw, Acc) ->
+    case (Mlows =:= nil orelse Mlows =:= []) of
+        true -> bytes_concat(lists:reverse(Acc));
+        false ->
+            Mlow = al_car(Mlows),
+            Defs = xar_filter(Impls, fun(I) -> xar_impl_has_member_p(I, Mlow) end),
+            Skip = ((Defs =:= nil orelse Defs =:= []) orelse
+                (not al_truthy(xar_trait_owns_method_p(Tlow, Mlow, Stbl)))),
+            xar_go_trait_forwarders(
+                al_cdr(Mlows),
+                Tlow,
+                Tf,
+                Impls,
+                Env,
+                Stbl,
+                Kw,
+                case al_truthy(Skip) of
+                    true -> Acc;
+                    false ->
+                        D = al_car(xar_filter(
+                    xar_impl_members(al_car(Defs)),
+                    fun(M) -> (string:lowercase(xar_impl_member_name(M)) =:= Mlow) end
+                )),
+                        {values, Params, HasRet, Ret} = xar_def_sig_parts(D),
+                        Vars = xar_go_sig_args(Params, Kw, nil),
+                        Didx = xar_trait_dispatch_idx(Mlow, Tf),
+                        Names = xar_map_list(xar_param_syms(Params, nil), fun(Ps) -> xar_go_sanitize_ident(al_str(Ps), Kw) end),
+                        Vn = case ((Didx < 0) orelse (Didx >= xar_proper_list_len(Names))) of
+                            true -> "";
+                            false -> al_nth(Didx, Names)
+                        end,
+                        Ordered = case al_null(al_cdr(Defs)) of
+                            true -> Defs;
+                            false -> case (Vn =:= "") of
+                                true -> [al_car(Defs)];
+                                false -> Defs
+                            end
+                        end,
+                        Single = al_null(al_cdr(Ordered)),
+                        al_cons(("// " ++ xar_sanitize_comment(
+                    ("Alien resolves trait method " ++ Mlow ++ " statically; this view forwards to the impls."),
+                    nil
+                ) ++ "\n" ++ "func " ++ xar_go_sanitize_ident(Mlow, Kw) ++ "(" ++ case al_truthy(Single) of
+                    true -> xar_go_sig_params(Params, Env, Stbl, Kw, nil, nil);
+                    false -> xar_go_any_params(Params, Kw, nil)
+                end ++ ") " ++ case al_truthy(HasRet) of
+                    true -> xar_go_render_ret_type(Ret, Kw, Env, Stbl);
+                    false -> "any"
+                end ++ " {\n" ++ case al_truthy(Single) of
+                    true ->
+                        ("\treturn " ++ begin
+                    {values, Traw, Ty} = xar_impl_hdr(al_car(Ordered)),
+                    xar_go_sanitize_ident((xar_impl_base_raw(Traw, Ty) ++ "-" ++ Mlow), Kw)
+                end ++ "(" ++ Vars ++ ")\n");
+                    false -> xar_go_forwarder_clauses(Ordered, Mlow, Vn, Env, Stbl, Kw, nil)
+                end ++ "}\n\n"), Acc)
+                end
+            )
+    end.
+
+%% Render a Wave-T9C impl in Go: the per-impl functions, an empty dictionary type carrying the trait
+%% methods, a compile-time conformance check and the monomorphic forwarders.
+xar_go_render_impl_env(F, Env, Stbl) ->
+    {values, Traw, Ty} = xar_impl_hdr(F),
+    Kw = xar_env_kw(Env),
+    Tlow = string:lowercase(Traw),
+    Tname = xar_go_trait_name(Traw, Stbl, Kw),
+    Base = xar_impl_base_raw(Traw, Ty),
+    Recv = xar_go_pascal_ident(Base, Kw),
+    Ds = xar_impl_members(F),
+    Bodies = xar_go_render_impl_bodies(xar_impl_renamed_members(F), Env, Stbl, nil),
+    Tf = xar_trait_form_of(Tlow, Stbl),
+    Gen = case (Tf =:= nil orelse Tf =:= []) of
+        true -> nil;
+        false ->
+            {values, _Tr, Tyv} = xar_trait_hdr(Tf),
+            (not (Tyv =:= ""))
+    end,
+    Tystr = xar_go_render_type(Ty, Kw, Env, Stbl),
+    Conf = ("var _ " ++ Tname ++ case al_truthy(Gen) of
+    true -> ("[" ++ Tystr ++ "]");
+    false -> ""
+end ++ " = " ++ Recv ++ "{}\n\n"),
+    Fwd = case al_truthy(xar_impl_is_last_p(F, xar_trait_impls(Tlow, Stbl))) of
+        true ->
+            xar_go_trait_forwarders(
+                xar_trait_method_lows(Tf, xar_trait_impls(Tlow, Stbl)),
+                Tlow,
+                Tf,
+                xar_trait_impls(Tlow, Stbl),
+                Env,
+                Stbl,
+                Kw,
+                nil
+            );
+        false -> ""
+    end,
+    (Bodies ++ "// " ++ xar_sanitize_comment(("Alien impl (" ++ Tname ++ " " ++ xar_ty_expr_label(Ty) ++ ")"), nil) ++ "\n" ++ "type " ++ Recv ++ " struct{}\n\n" ++ xar_go_impl_methods(Ds, Recv, Base, Env, Stbl, Kw, nil) ++ Conf ++ Fwd).
+
+%% Render the per-impl member functions of an impl with the ordinary Go function renderer.
+% -spec xar_go_render_impl_bodies(any(), any(), any(), xar_strlist()) -> string().
+xar_go_render_impl_bodies(Ds, Env, Stbl, Acc) ->
+    case (Ds =:= nil orelse Ds =:= []) of
+        true -> bytes_concat(lists:reverse(Acc));
+        false ->
+            xar_go_render_impl_bodies(
+                al_cdr(Ds),
+                Env,
+                Stbl,
+                al_cons(xar_go_render_defun_env(al_car(Ds), "pub", Env, Stbl), Acc)
+            )
     end.
 
 %% Format Go generic type argument applications as `[T, U]` when non-empty.
@@ -21602,7 +23680,13 @@ xar_go_render_top_form(F, Env, Stbl, Annotate, Docmap, DocPfx, Idx) ->
                                                         false -> ""
                                                     end,
                                                     xar_go_render_module_env(F, Env, Stbl, Annotate, Docmap, Cpfx);
-                                                    false -> ("func init() {\n" ++ xar_go_render_stmts([F], "void", 1, Env, Stbl, nil, nil) ++ "}\n\n")
+                                                    false -> case al_truthy(xar_trait_form_p(F)) of
+                                                        true -> xar_go_render_trait_env(F, Env, Stbl);
+                                                        false -> case al_truthy(xar_impl_form_p(F)) of
+                                                            true -> xar_go_render_impl_env(F, Env, Stbl);
+                                                            false -> ("func init() {\n" ++ xar_go_render_stmts([F], "void", 1, Env, Stbl, nil, nil) ++ "}\n\n")
+                                                        end
+                                                    end
                                                 end
                                             end
                                         end
@@ -23185,58 +25269,70 @@ xar_erl_collect_funs_loop(Forms, Curmod, Kw, Stbl, Funs, Vars, Exps, ExpSeen) ->
                         Exps2 = xar_rev_append(E1, Exps),
                         Seen2 = xar_erl_add_seen_list(E1, ExpSeen),
                         xar_erl_collect_funs_loop(Rem, Curmod, Kw, Stbl, F1, V1, Exps2, Seen2);
-                        false -> case ((Flen >= 3) andalso
-                            ((((Hn =:= "def") orelse (Hn =:= "defun") orelse (Hn =:= "def-") orelse (Hn =:= "defun-local")) andalso
-                                    al_truthy(xar_fn_hdr_p(al_car(al_cdr(F))))) orelse
-                                ((Hn =:= "defmacro") andalso is_atom(al_car(al_cdr(F)))))) of
-                            true -> {values, _Fsym, Raw, _Tps} = xar_split_fn_hdr(al_car(al_cdr(F))),
-                            Low = string:lowercase(Raw),
-                            IsMac = (Hn =:= "defmacro"),
-                            Plist = al_car(al_cdr(al_cdr(F))),
-                            Arity = xar_erl_count_params_loop(Plist, IsMac, 0),
-                            FixK = xar_fn_fixed_arity(Plist, IsMac, 0),
-                            Ename = xar_erl_flat_fn_name(Raw, Curmod, Kw, Stbl),
-                            Key = case (Curmod =:= nil orelse Curmod =:= []) of
-                                true -> Low;
-                                false -> (Curmod ++ "/" ++ Low)
-                            end,
-                            EaKey = (Ename ++ "/" ++ al_str(Arity)),
-                            Funs0 = al_put(al_put(Funs, Key, al_cons(Ename, Arity)), ("__def_" ++ EaKey), true),
-                            Funs1 = case (FixK >= 0) of
-                                true -> al_put(Funs0, ("__var_macro_" ++ Key), FixK);
-                                false -> Funs0
-                            end,
-                            IsPub = xar_str_eq2(Hn, "def", "defun"),
-                            AddExp = case al_truthy(IsPub) of true -> (not maps:is_key(EaKey, ExpSeen)); false -> nil end,
-                            xar_erl_collect_funs_loop(
-                                Rem,
+                        false -> case al_truthy(xar_impl_form_p(F)) of
+                            true -> xar_erl_collect_funs_loop(
+                                xar_append_fast(xar_impl_expansion_defs(F, Stbl), Rem),
                                 Curmod,
                                 Kw,
                                 Stbl,
-                                Funs1,
+                                Funs,
                                 Vars,
-                                case al_truthy(AddExp) of
-                                    true -> al_cons(EaKey, Exps);
-                                    false -> Exps
-                                end,
-                                case al_truthy(AddExp) of
-                                    true -> al_put(ExpSeen, EaKey, true);
-                                    false -> ExpSeen
-                                end
+                                Exps,
+                                ExpSeen
                             );
-                            false -> case ((Hn =:= "defvar") andalso (Flen >= 2) andalso is_atom(al_car(al_cdr(F)))) of
-                                true -> Raw_1 = al_str(al_car(al_cdr(F))),
-                                Low_1 = string:lowercase(Raw_1),
-                                Ename_1 = xar_erl_flat_fn_name(Raw_1, Curmod, Kw, Stbl),
-                                Key_1 = case (Curmod =:= nil orelse Curmod =:= []) of
-                                    true -> Low_1;
-                                    false -> (Curmod ++ "/" ++ Low_1)
+                            false -> case ((Flen >= 3) andalso
+                                ((((Hn =:= "def") orelse (Hn =:= "defun") orelse (Hn =:= "def-") orelse (Hn =:= "defun-local")) andalso
+                                        al_truthy(xar_fn_hdr_p(al_car(al_cdr(F))))) orelse
+                                    ((Hn =:= "defmacro") andalso is_atom(al_car(al_cdr(F)))))) of
+                                true -> {values, _Fsym, Raw, _Tps} = xar_split_fn_hdr(al_car(al_cdr(F))),
+                                Low = string:lowercase(Raw),
+                                IsMac = (Hn =:= "defmacro"),
+                                Plist = al_car(al_cdr(al_cdr(F))),
+                                Arity = xar_erl_count_params_loop(Plist, IsMac, 0),
+                                FixK = xar_fn_fixed_arity(Plist, IsMac, 0),
+                                Ename = xar_erl_flat_fn_name(Raw, Curmod, Kw, Stbl),
+                                Key = case (Curmod =:= nil orelse Curmod =:= []) of
+                                    true -> Low;
+                                    false -> (Curmod ++ "/" ++ Low)
                                 end,
-                                EaKey_1 = (Ename_1 ++ "/0"),
-                                Funs1_1 = al_put(Funs, ("__def_" ++ EaKey_1), true),
-                                Vars1 = al_put(Vars, Key_1, Ename_1),
-                                xar_erl_collect_funs_loop(Rem, Curmod, Kw, Stbl, Funs1_1, Vars1, Exps, ExpSeen);
-                                false -> xar_erl_collect_funs_loop(Rem, Curmod, Kw, Stbl, Funs, Vars, Exps, ExpSeen)
+                                EaKey = (Ename ++ "/" ++ al_str(Arity)),
+                                Funs0 = al_put(al_put(Funs, Key, al_cons(Ename, Arity)), ("__def_" ++ EaKey), true),
+                                Funs1 = case (FixK >= 0) of
+                                    true -> al_put(Funs0, ("__var_macro_" ++ Key), FixK);
+                                    false -> Funs0
+                                end,
+                                IsPub = xar_str_eq2(Hn, "def", "defun"),
+                                AddExp = case al_truthy(IsPub) of true -> (not maps:is_key(EaKey, ExpSeen)); false -> nil end,
+                                xar_erl_collect_funs_loop(
+                                    Rem,
+                                    Curmod,
+                                    Kw,
+                                    Stbl,
+                                    Funs1,
+                                    Vars,
+                                    case al_truthy(AddExp) of
+                                        true -> al_cons(EaKey, Exps);
+                                        false -> Exps
+                                    end,
+                                    case al_truthy(AddExp) of
+                                        true -> al_put(ExpSeen, EaKey, true);
+                                        false -> ExpSeen
+                                    end
+                                );
+                                false -> case ((Hn =:= "defvar") andalso (Flen >= 2) andalso is_atom(al_car(al_cdr(F)))) of
+                                    true -> Raw_1 = al_str(al_car(al_cdr(F))),
+                                    Low_1 = string:lowercase(Raw_1),
+                                    Ename_1 = xar_erl_flat_fn_name(Raw_1, Curmod, Kw, Stbl),
+                                    Key_1 = case (Curmod =:= nil orelse Curmod =:= []) of
+                                        true -> Low_1;
+                                        false -> (Curmod ++ "/" ++ Low_1)
+                                    end,
+                                    EaKey_1 = (Ename_1 ++ "/0"),
+                                    Funs1_1 = al_put(Funs, ("__def_" ++ EaKey_1), true),
+                                    Vars1 = al_put(Vars, Key_1, Ename_1),
+                                    xar_erl_collect_funs_loop(Rem, Curmod, Kw, Stbl, Funs1_1, Vars1, Exps, ExpSeen);
+                                    false -> xar_erl_collect_funs_loop(Rem, Curmod, Kw, Stbl, Funs, Vars, Exps, ExpSeen)
+                                end
                             end
                         end
                     end
@@ -25674,6 +27770,15 @@ xar_erl_render_defun(Form, IsLocal, IsMacro, Env0, Stbl, Doc, Annotate) ->
 end ++ ".\n");
         false -> ""
     end,
+    Bounds = xar_tparam_bounds(Tparams, xar_hdr_constraints(al_car(al_cdr(Form))), nil),
+    ReqCmt = case al_truthy(xar_any_bounds_p(Bounds)) of
+        true ->
+            ("% requires: " ++ xar_sanitize_comment(
+    xar_bounds_note(xar_pascal_tparams(Tparams, Kw, nil), Bounds, Stbl, Kw, nil),
+    nil
+) ++ "\n");
+        false -> ""
+    end,
     LocCmt = case al_truthy(IsMacro) of
         true -> "% @macro\n";
         false -> case al_truthy(IsLocal) of
@@ -25706,7 +27811,7 @@ end ++ ".\n");
     case (Ens =:= nil orelse Ens =:= []) of
         true ->
             {values, Bstr, _U2} = xar_erl_render_body(Body, Env2, StblTp, true, 1),
-            (Ann ++ Doc ++ LocCmt ++ CapCmt ++ UniqCmt ++ SpecCmt ++ FnName ++ "(" ++ string_join(Pnames, ", ") ++ ") ->\n" ++ DecS ++ ReqPfx ++ "    " ++ Bstr ++ ".\n\n");
+            (Ann ++ Doc ++ LocCmt ++ CapCmt ++ UniqCmt ++ ReqCmt ++ SpecCmt ++ FnName ++ "(" ++ string_join(Pnames, ", ") ++ ") ->\n" ++ DecS ++ ReqPfx ++ "    " ++ Bstr ++ ".\n\n");
         false ->
             {values, Rvar, Env3} = xar_erl_fresh_tmp("Result", Env2),
             {values, Bstr_1, U2} = xar_erl_render_body(Body, Env3, StblTp, nil, 1),
@@ -25721,7 +27826,7 @@ end ++ ".\n");
                 xar_erl_env_vars(Env3)
             ),
             {values, EnsLines, _U3} = xar_erl_render_asserts(Ens, "ensures", EnsEnv, StblTp, nil),
-            (Ann ++ Doc ++ LocCmt ++ CapCmt ++ UniqCmt ++ SpecCmt ++ FnName ++ "(" ++ string_join(Pnames, ", ") ++ ") ->\n" ++ DecS ++ ReqPfx ++ "    " ++ Rvar ++ " = " ++ Bstr_1 ++ ",\n" ++ string_join(EnsLines, ",\n") ++ ",\n" ++ "    " ++ Rvar ++ ".\n\n")
+            (Ann ++ Doc ++ LocCmt ++ CapCmt ++ UniqCmt ++ ReqCmt ++ SpecCmt ++ FnName ++ "(" ++ string_join(Pnames, ", ") ++ ") ->\n" ++ DecS ++ ReqPfx ++ "    " ++ Rvar ++ " = " ++ Bstr_1 ++ ",\n" ++ string_join(EnsLines, ",\n") ++ ",\n" ++ "    " ++ Rvar ++ ".\n\n")
     end.
 
 %% Struct -> -record(name, {f1, f2}). + non-colliding make_/p/getter/with_ helpers
@@ -26619,8 +28724,9 @@ xar_erl_render_forms_loop(Forms, Env, Stbl, Docs, DocPfx, PosPfx, Idx, Annotate,
                                             al_cons(Code_1, FnAcc),
                                             TopAcc
                                         );
-                                        false -> case (Hn =:= "export") of
-                                            true -> xar_erl_render_forms_loop(
+                                        false -> case al_truthy(xar_trait_form_p(F)) of
+                                            true -> Tdecl_2 = xar_erl_render_trait(F, Env, Stbl, Doc, Annotate),
+                                            xar_erl_render_forms_loop(
                                                 Rem,
                                                 Env,
                                                 Stbl,
@@ -26630,12 +28736,12 @@ xar_erl_render_forms_loop(Forms, Env, Stbl, Docs, DocPfx, PosPfx, Idx, Annotate,
                                                 Nidx,
                                                 Annotate,
                                                 RecAcc,
-                                                TypeAcc,
+                                                al_cons(Tdecl_2, TypeAcc),
                                                 FnAcc,
                                                 TopAcc
                                             );
-                                            false -> case (Hn =:= "extern-c") of
-                                                true -> Code_2 = (Doc ++ xar_render_extern_c(F, xar_env_empty_s("erl", Stbl), "erl")),
+                                            false -> case al_truthy(xar_impl_form_p(F)) of
+                                                true -> Code_2 = xar_erl_render_impl(F, Env, Stbl, Doc, Annotate),
                                                 xar_erl_render_forms_loop(
                                                     Rem,
                                                     Env,
@@ -26650,9 +28756,8 @@ xar_erl_render_forms_loop(Forms, Env, Stbl, Docs, DocPfx, PosPfx, Idx, Annotate,
                                                     al_cons(Code_2, FnAcc),
                                                     TopAcc
                                                 );
-                                                false -> case (Hn =:= "export-c") of
-                                                    true -> Code_3 = (Doc ++ xar_render_export_c(F, xar_env_empty_s("erl", Stbl), "erl")),
-                                                    xar_erl_render_forms_loop(
+                                                false -> case (Hn =:= "export") of
+                                                    true -> xar_erl_render_forms_loop(
                                                         Rem,
                                                         Env,
                                                         Stbl,
@@ -26663,14 +28768,14 @@ xar_erl_render_forms_loop(Forms, Env, Stbl, Docs, DocPfx, PosPfx, Idx, Annotate,
                                                         Annotate,
                                                         RecAcc,
                                                         TypeAcc,
-                                                        al_cons(Code_3, FnAcc),
+                                                        FnAcc,
                                                         TopAcc
                                                     );
-                                                    false -> case (Hn =:= "import") of
-                                                        true -> Env2_1 = xar_erl_env_apply_import(Env, F, Stbl),
+                                                    false -> case (Hn =:= "extern-c") of
+                                                        true -> Code_3 = (Doc ++ xar_render_extern_c(F, xar_env_empty_s("erl", Stbl), "erl")),
                                                         xar_erl_render_forms_loop(
                                                             Rem,
-                                                            Env2_1,
+                                                            Env,
                                                             Stbl,
                                                             Docs,
                                                             DocPfx,
@@ -26679,38 +28784,12 @@ xar_erl_render_forms_loop(Forms, Env, Stbl, Docs, DocPfx, PosPfx, Idx, Annotate,
                                                             Annotate,
                                                             RecAcc,
                                                             TypeAcc,
-                                                            FnAcc,
+                                                            al_cons(Code_3, FnAcc),
                                                             TopAcc
                                                         );
-                                                        false -> case ((Hn =:= "module") andalso (Flen >= 2) andalso is_atom(al_car(al_cdr(F)))) of
-                                                            true -> Mraw = al_str(al_car(al_cdr(F))),
-                                                            Mlow = string:lowercase(Mraw),
-                                                            Cpfx = case (DocPfx =:= "t:") of
-                                                                true -> ("m:" ++ al_str(Idx) ++ ":");
-                                                                false -> ""
-                                                            end,
-                                                            Pcpfx = case (PosPfx =:= "t:") of
-                                                                true -> ("m:" ++ al_str(Idx) ++ ":");
-                                                                false -> (PosPfx ++ al_str(Idx) ++ ":")
-                                                            end,
-                                                            Mhdr = (Doc ++ "% module " ++ xar_sanitize_comment(Mraw, nil) ++ "\n\n"),
-                                                            Menv = xar_erl_env_with_mod(Env, Mlow, #{}, #{}),
-                                                            {values, R1, T1, F1, Top1} = xar_erl_render_forms_loop(
-                                                                al_cdr(al_cdr(F)),
-                                                                Menv,
-                                                                Stbl,
-                                                                Docs,
-                                                                Cpfx,
-                                                                Pcpfx,
-                                                                0,
-                                                                Annotate,
-                                                                RecAcc,
-                                                                TypeAcc,
-                                                                al_cons(Mhdr, FnAcc),
-                                                                TopAcc
-                                                            ),
-                                                            xar_erl_render_forms_loop(Rem, Env, Stbl, Docs, DocPfx, PosPfx, Nidx, Annotate, R1, T1, F1, Top1);
-                                                            false -> xar_erl_render_forms_loop(
+                                                        false -> case (Hn =:= "export-c") of
+                                                            true -> Code_4 = (Doc ++ xar_render_export_c(F, xar_env_empty_s("erl", Stbl), "erl")),
+                                                            xar_erl_render_forms_loop(
                                                                 Rem,
                                                                 Env,
                                                                 Stbl,
@@ -26721,9 +28800,69 @@ xar_erl_render_forms_loop(Forms, Env, Stbl, Docs, DocPfx, PosPfx, Idx, Annotate,
                                                                 Annotate,
                                                                 RecAcc,
                                                                 TypeAcc,
-                                                                FnAcc,
-                                                                al_cons(F, TopAcc)
-                                                            )
+                                                                al_cons(Code_4, FnAcc),
+                                                                TopAcc
+                                                            );
+                                                            false -> case (Hn =:= "import") of
+                                                                true -> Env2_1 = xar_erl_env_apply_import(Env, F, Stbl),
+                                                                xar_erl_render_forms_loop(
+                                                                    Rem,
+                                                                    Env2_1,
+                                                                    Stbl,
+                                                                    Docs,
+                                                                    DocPfx,
+                                                                    PosPfx,
+                                                                    Nidx,
+                                                                    Annotate,
+                                                                    RecAcc,
+                                                                    TypeAcc,
+                                                                    FnAcc,
+                                                                    TopAcc
+                                                                );
+                                                                false -> case ((Hn =:= "module") andalso (Flen >= 2) andalso is_atom(al_car(al_cdr(F)))) of
+                                                                    true -> Mraw = al_str(al_car(al_cdr(F))),
+                                                                    Mlow = string:lowercase(Mraw),
+                                                                    Cpfx = case (DocPfx =:= "t:") of
+                                                                        true -> ("m:" ++ al_str(Idx) ++ ":");
+                                                                        false -> ""
+                                                                    end,
+                                                                    Pcpfx = case (PosPfx =:= "t:") of
+                                                                        true -> ("m:" ++ al_str(Idx) ++ ":");
+                                                                        false -> (PosPfx ++ al_str(Idx) ++ ":")
+                                                                    end,
+                                                                    Mhdr = (Doc ++ "% module " ++ xar_sanitize_comment(Mraw, nil) ++ "\n\n"),
+                                                                    Menv = xar_erl_env_with_mod(Env, Mlow, #{}, #{}),
+                                                                    {values, R1, T1, F1, Top1} = xar_erl_render_forms_loop(
+                                                                        al_cdr(al_cdr(F)),
+                                                                        Menv,
+                                                                        Stbl,
+                                                                        Docs,
+                                                                        Cpfx,
+                                                                        Pcpfx,
+                                                                        0,
+                                                                        Annotate,
+                                                                        RecAcc,
+                                                                        TypeAcc,
+                                                                        al_cons(Mhdr, FnAcc),
+                                                                        TopAcc
+                                                                    ),
+                                                                    xar_erl_render_forms_loop(Rem, Env, Stbl, Docs, DocPfx, PosPfx, Nidx, Annotate, R1, T1, F1, Top1);
+                                                                    false -> xar_erl_render_forms_loop(
+                                                                        Rem,
+                                                                        Env,
+                                                                        Stbl,
+                                                                        Docs,
+                                                                        DocPfx,
+                                                                        PosPfx,
+                                                                        Nidx,
+                                                                        Annotate,
+                                                                        RecAcc,
+                                                                        TypeAcc,
+                                                                        FnAcc,
+                                                                        al_cons(F, TopAcc)
+                                                                    )
+                                                                end
+                                                            end
                                                         end
                                                     end
                                                 end
@@ -26861,7 +29000,257 @@ end ++ case maps:is_key("al_futurep", Used) of
 end)
     end.
 
-%% Full Erlang rendering pipeline combining prescan, injective mangling, single-module naming, records, functions, `al_toplevel/0`, and selective helpers.
+%% Render the parameter types of a trait method header for an Erlang callback comment.
+% -spec xar_erl_trait_ptys(any(), any(), any(), any(), xar_strlist()) -> string().
+xar_erl_trait_ptys(Params, Env, Stbl, Tpset, Acc) ->
+    case (not (is_list(Params) andalso Params =/= [])) of
+        true -> string_join(lists:reverse(Acc), ", ");
+        false ->
+            {values, _Ps, HasTy, Ty} = xar_split_typed_item(al_car(Params)),
+            xar_erl_trait_ptys(
+                al_cdr(Params),
+                Env,
+                Stbl,
+                Tpset,
+                al_cons(case al_truthy(HasTy) of
+                    true -> xar_erl_render_type(Ty, Env, Stbl, Tpset);
+                    false -> "any()"
+                end, Acc)
+            )
+    end.
+
+%% Emit one `-callback` comment per trait method, the Erlang reading of the contract each impl meets.
+% -spec xar_erl_trait_callbacks(any(), any(), any(), any(), any(), xar_strlist()) -> string().
+xar_erl_trait_callbacks(Ms, Env, Stbl, Kw, Tpset, Acc) ->
+    case (Ms =:= nil orelse Ms =:= []) of
+        true -> bytes_concat(lists:reverse(Acc));
+        false ->
+            {values, Mraw, Params, HasRet, Ret} = xar_trait_method_parts(al_car(Ms)),
+            xar_erl_trait_callbacks(
+                al_cdr(Ms),
+                Env,
+                Stbl,
+                Kw,
+                Tpset,
+                al_cons(("% -callback " ++ xar_erl_flat_fn_name(Mraw, nil, Kw, Stbl) ++ "(" ++ xar_erl_trait_ptys(Params, Env, Stbl, Tpset, nil) ++ ") -> " ++ case al_truthy(HasRet) of
+                    true -> xar_erl_render_type(Ret, Env, Stbl, Tpset);
+                    false -> "any()"
+                end ++ ".\n"), Acc)
+            )
+    end.
+
+%% Render a Wave-T9C trait in Erlang: a commented callback block, since the dispatch itself is
+%% resolved before any Erlang code exists.
+xar_erl_render_trait(F, Env, Stbl, Doc, Annotate) ->
+    {values, Traw, Tyvar} = xar_trait_hdr(F),
+    Kw = xar_erl_env_kw(Env),
+    Tname = al_map_get_or(Stbl, ("__trait_pascal_" ++ string:lowercase(Traw)), Traw),
+    Tpset = case (Tyvar =:= "") of
+        true -> nil;
+        false -> xar_tparam_strs_to_set([Tyvar], #{})
+    end,
+    StblTp = xar_stbl_with_tpset(Stbl, Tpset),
+    Ann = case al_truthy(Annotate) of
+        true -> xar_erl_annotate_line(F);
+        false -> ""
+    end,
+    (Doc ++ Ann ++ "% " ++ xar_sanitize_comment(xar_trait_note(Tname), nil) ++ "\n" ++ xar_erl_trait_callbacks(xar_trait_methods(F), Env, StblTp, Kw, Tpset, nil) ++ "\n").
+
+%% Erlang guard testing one impl's concrete type, or `""` when the type has no cheap guard and the
+%% impl becomes the final catch-all clause.
+% -spec xar_erl_type_guard(string(), string()) -> string().
+xar_erl_type_guard(Tlab, Vn) ->
+    case (Tlab =:= "i64") of
+        true -> ("is_integer(" ++ Vn ++ ")");
+        false -> case (Tlab =:= "f64") of
+            true -> ("is_float(" ++ Vn ++ ")");
+            false -> case (Tlab =:= "bool") of
+                true -> ("is_boolean(" ++ Vn ++ ")");
+                false -> case ((Tlab =:= "str") orelse (Tlab =:= "list") orelse (Tlab =:= "vec") orelse (Tlab =:= "pvec")) of
+                    true -> ("is_list(" ++ Vn ++ ")");
+                    false -> case (Tlab =:= "sym") of
+                        true -> ("is_atom(" ++ Vn ++ ")");
+                        false -> case (Tlab =:= "map") of
+                            true -> ("is_map(" ++ Vn ++ ")");
+                            false -> ""
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Split Erlang impls into those with a guard and those without, so the unguarded one lands last.
+% -spec xar_erl_split_guarded(any(), string(), any(), any()) -> any().
+xar_erl_split_guarded(Impls, Vn, AccG, AccU) ->
+    case (Impls =:= nil orelse Impls =:= []) of
+        true -> {values, lists:reverse(AccG), lists:reverse(AccU)};
+        false ->
+            {values, _Tr, Ty} = xar_impl_hdr(al_car(Impls)),
+            case (al_len(xar_erl_type_guard(xar_ty_head_label(Ty), Vn)) =:= 0) of
+                true -> xar_erl_split_guarded(al_cdr(Impls), Vn, AccG, al_cons(al_car(Impls), AccU));
+                false -> xar_erl_split_guarded(al_cdr(Impls), Vn, al_cons(al_car(Impls), AccG), AccU)
+            end
+    end.
+
+%% Order Erlang dispatch impls: every guarded clause first, then the single catch-all clause.
+% -spec xar_erl_order_impls(any(), string()) -> any().
+xar_erl_order_impls(Impls, Vn) ->
+    {values, G, U} = xar_erl_split_guarded(Impls, Vn, nil, nil),
+    case (U =:= nil orelse U =:= []) of
+        true -> G;
+        false -> xar_append_fast(G, [al_car(U)])
+    end.
+
+%% Erlang variable names of a parameter list, the arguments a dispatch clause threads through.
+% -spec xar_erl_param_vars(any(), xar_strlist()) -> xar_strlist().
+xar_erl_param_vars(Params, Acc) ->
+    case (not (is_list(Params) andalso Params =/= [])) of
+        true -> lists:reverse(Acc);
+        false ->
+            {values, Psym, _Ht, _Ty} = xar_split_typed_item(al_car(Params)),
+            xar_erl_param_vars(al_cdr(Params), al_cons(xar_erl_var_base(al_str(Psym)), Acc))
+    end.
+
+%% Emit the guarded clauses of an Erlang trait-method dispatcher, the last impl staying unguarded so
+%% the function is total.
+% -spec xar_erl_dispatch_clauses(string(), string(), any(), xar_strlist(), string(), any(), any(), xar_strlist()) -> string().
+xar_erl_dispatch_clauses(Nm, Mlow, Impls, Vars, Vn, Kw, Stbl, Acc) ->
+    case (Impls =:= nil orelse Impls =:= []) of
+        true -> bytes_concat(lists:reverse(Acc));
+        false ->
+            {values, Traw, Ty} = xar_impl_hdr(al_car(Impls)),
+            Last = al_null(al_cdr(Impls)),
+            G = case al_truthy(Last) of
+                true -> "";
+                false -> xar_erl_type_guard(xar_ty_head_label(Ty), Vn)
+            end,
+            Call = (xar_erl_flat_fn_name(
+    (xar_impl_base_raw(Traw, Ty) ++ "-" ++ Mlow),
+    maps:get("__erl_disp_mod", Stbl, nil),
+    Kw,
+    Stbl
+) ++ "(" ++ string_join(Vars, ", ") ++ ")"),
+            Head = (Nm ++ "(" ++ string_join(Vars, ", ") ++ ")" ++ case (al_len(G) =:= 0) of
+    true -> "";
+    false -> (" when " ++ G)
+end ++ " ->\n    " ++ Call ++ case al_truthy(Last) of
+    true -> ".\n\n";
+    false -> ";\n"
+end),
+            xar_erl_dispatch_clauses(Nm, Mlow, al_cdr(Impls), Vars, Vn, Kw, Stbl, al_cons(Head, Acc))
+    end.
+
+%% Render the Erlang dispatchers of a trait's multi-impl methods as one guarded multi-clause
+%% function each, the idiomatic Erlang stand-in for a dispatch Alien already resolved.
+% -spec xar_erl_trait_dispatchers(any(), any(), any(), any(), any(), xar_strlist()) -> string().
+xar_erl_trait_dispatchers(Mlows, Tlow, Impls, Env, Stbl, Acc) ->
+    case (Mlows =:= nil orelse Mlows =:= []) of
+        true -> bytes_concat(lists:reverse(Acc));
+        false ->
+            Mlow = al_car(Mlows),
+            Kw = xar_erl_env_kw(Env),
+            Defs = xar_filter(Impls, fun(I) -> xar_impl_has_member_p(I, Mlow) end),
+            xar_erl_trait_dispatchers(
+                al_cdr(Mlows),
+                Tlow,
+                Impls,
+                Env,
+                Stbl,
+                case ((Defs =:= nil orelse Defs =:= []) orelse
+                    al_null(al_cdr(Defs)) orelse
+                    (not al_truthy(xar_trait_owns_method_p(Tlow, Mlow, Stbl)))) of
+                    true -> Acc;
+                    false ->
+                        D = al_car(xar_filter(
+                    xar_impl_members(al_car(Defs)),
+                    fun(M) -> (string:lowercase(xar_impl_member_name(M)) =:= Mlow) end
+                )),
+                        {values, Params, _Hr, _Rt} = xar_def_sig_parts(D),
+                        Vars = xar_erl_param_vars(Params, nil),
+                        Didx = xar_trait_dispatch_idx(Mlow, xar_trait_form_of(Tlow, Stbl)),
+                        Vn = case ((Didx < 0) orelse (Didx >= xar_proper_list_len(Vars))) of
+                            true -> "";
+                            false -> al_nth(Didx, Vars)
+                        end,
+                        Ordered = case (Vn =:= "") of
+                            true -> [al_car(Defs)];
+                            false -> xar_erl_order_impls(Defs, Vn)
+                        end,
+                        al_cons(("% " ++ xar_sanitize_comment(
+                    ("Alien resolves trait method " ++ Mlow ++ " statically; this view dispatches on the implementing argument."),
+                    nil
+                ) ++ "\n" ++ xar_erl_dispatch_clauses(
+                    xar_erl_flat_fn_name(Mlow, xar_erl_env_curmod(Env), Kw, Stbl),
+                    Mlow,
+                    Ordered,
+                    Vars,
+                    case (Vn =:= "") of
+                        true ->
+                            case (Vars =:= nil orelse Vars =:= []) of
+                                true -> "X";
+                                false -> al_car(Vars)
+                            end;
+                        false -> Vn
+                    end,
+                    Kw,
+                    Stbl,
+                    nil
+                )), Acc)
+                end
+            )
+    end.
+
+%% Render every definition one impl expands to with the ordinary Erlang function renderer.
+% -spec xar_erl_render_impl_defs(any(), any(), any(), any(), xar_strlist()) -> string().
+xar_erl_render_impl_defs(Ds, Env, Stbl, Annotate, Acc) ->
+    case (Ds =:= nil orelse Ds =:= []) of
+        true -> bytes_concat(lists:reverse(Acc));
+        false ->
+            xar_erl_render_impl_defs(
+                al_cdr(Ds),
+                Env,
+                Stbl,
+                Annotate,
+                al_cons(xar_erl_render_defun(al_car(Ds), nil, nil, Env, Stbl, "", Annotate), Acc)
+            )
+    end.
+
+%% Render a Wave-T9C impl in Erlang: the per-impl functions plus, at the trait's last impl, the
+%% monomorphic forwarders a bare trait-method call resolves through.
+xar_erl_render_impl(F, Env, Stbl, Doc, Annotate) ->
+    {values, Traw, Ty} = xar_impl_hdr(F),
+    Tlow = string:lowercase(Traw),
+    Tname = al_map_get_or(Stbl, ("__trait_pascal_" ++ Tlow), Traw),
+    Impls = xar_trait_impls(Tlow, Stbl),
+    IsLast = xar_impl_is_last_p(F, Impls),
+    Ann = case al_truthy(Annotate) of
+        true -> xar_erl_annotate_line(F);
+        false -> ""
+    end,
+    Defs = xar_append_fast(
+        xar_impl_renamed_members(F),
+        case al_truthy(IsLast) of
+            true -> xar_trait_forwarder_defs(Tlow, Stbl);
+            false -> nil
+        end
+    ),
+    Disp = case al_truthy(IsLast) of
+        true ->
+            xar_erl_trait_dispatchers(
+                xar_trait_method_lows(xar_trait_form_of(Tlow, Stbl), Impls),
+                Tlow,
+                Impls,
+                Env,
+                al_put(Stbl, "__erl_disp_mod", xar_erl_env_curmod(Env)),
+                nil
+            );
+        false -> ""
+    end,
+    (Doc ++ Ann ++ "% " ++ xar_sanitize_comment(("Alien impl (" ++ Tname ++ " " ++ xar_ty_expr_label(Ty) ++ ")"), nil) ++ "\n" ++ xar_erl_render_impl_defs(Defs, Env, Stbl, Annotate, nil) ++ Disp).
+
+%% Full Erlang rendering pipeline combining prescan, injective mangling, single-module naming,
+%% records, functions, `al_toplevel/0`, and selective helpers.
 xar_render_erl_program_docs(Forms, Annotate, Cases, Docs) ->
     R = begin
         % with-arena
@@ -28481,6 +30870,200 @@ xar_cpp_tuple_alval_loop(N, Acc) ->
         false -> xar_cpp_tuple_alval_loop(al_wrap((N - 1)), al_cons("AlVal", Acc))
     end.
 
+%% C++ name of a trait concept, honoring the declaration's own casing.
+% -spec xar_cpp_trait_name(string(), any(), any()) -> string().
+xar_cpp_trait_name(Traw, Stbl, Kw) ->
+    xar_pascal_ident(al_map_get_or(Stbl, ("__trait_pascal_" ++ string:lowercase(Traw)), Traw), Kw).
+
+%% Per-method parameter name of a concept requirement (`m2_y`), so two methods declaring the same
+%% parameter name with different types never collapse into one unsatisfiable requirement.
+% -spec xar_cpp_concept_pname(string(), string(), any()) -> string().
+xar_cpp_concept_pname(Mraw, Pname, Kw) ->
+    xar_cpp_sanitize_ident((string:lowercase(Mraw) ++ "-" ++ Pname), Kw).
+
+%% Collect the `Type name` parameters one trait method contributes to a concept's `requires` clause.
+% -spec xar_cpp_concept_params_one(any(), string(), any(), any(), any(), any(), any()) -> any().
+xar_cpp_concept_params_one(Params, Mraw, Env, Stbl, Kw, Tpset, Acc) ->
+    case (not (is_list(Params) andalso Params =/= [])) of
+        true -> Acc;
+        false ->
+            {values, Psym, HasTy, Ty} = xar_split_typed_item(al_car(Params)),
+            xar_cpp_concept_params_one(
+                al_cdr(Params),
+                Mraw,
+                Env,
+                Stbl,
+                Kw,
+                Tpset,
+                al_cons((case al_truthy(HasTy) of
+                    true -> xar_cpp_render_type_tp(Ty, Kw, Env, Stbl, Tpset);
+                    false -> "AlVal"
+                end ++ " " ++ xar_cpp_concept_pname(Mraw, al_str(Psym), Kw)), Acc)
+            )
+    end.
+
+%% Walk every trait method, gathering the `requires` parameter list of the generated concept.
+xar_cpp_concept_params(Ms, Env, Stbl, Kw, Tpset, Seen, Acc) ->
+    case (Ms =:= nil orelse Ms =:= []) of
+        true -> string_join(lists:reverse(Acc), ", ");
+        false ->
+            {values, Mraw, Params, _Hr, _Rt} = xar_trait_method_parts(al_car(Ms)),
+            xar_cpp_concept_params(
+                al_cdr(Ms),
+                Env,
+                Stbl,
+                Kw,
+                Tpset,
+                Seen,
+                xar_cpp_concept_params_one(Params, Mraw, Env, Stbl, Kw, Tpset, Acc)
+            )
+    end.
+
+%% Alien name a C++ impl method is rendered under: its own name, which the overload set keys on, or
+%% a trait-qualified name when an ordinary top-level function already owns that name.
+% -spec xar_cpp_method_raw(string(), string(), any()) -> string().
+xar_cpp_method_raw(Tlow, Mraw, Stbl) ->
+    Mlow = string:lowercase(Mraw),
+    case al_truthy(xar_trait_owns_method_p(Tlow, Mlow, Stbl)) of
+        true -> Mraw;
+        false -> (Tlow ++ "-" ++ Mlow)
+    end.
+
+%% Rename one impl member when its trait does not own the bare method name, so the C++ overload set
+%% never collides with a same-named ordinary function.
+% -spec xar_cpp_impl_member(any(), string(), any()) -> any().
+xar_cpp_impl_member(D, Tlow, Stbl) ->
+    Mraw = xar_impl_member_name(D),
+    case al_truthy(xar_trait_owns_method_p(Tlow, string:lowercase(Mraw), Stbl)) of
+        true -> D;
+        false -> [al_car(D) | al_cons(al_sym(xar_cpp_method_raw(Tlow, Mraw, Stbl)), al_cdr(al_cdr(D)))]
+    end.
+
+%% Rename every member of an impl that needs a trait-qualified C++ name.
+% -spec xar_cpp_impl_members_named(any(), string(), any()) -> any().
+xar_cpp_impl_members_named(F, Tlow, Stbl) ->
+    xar_map_list(xar_impl_members(F), fun(D) -> xar_cpp_impl_member(D, Tlow, Stbl) end).
+
+%% Emit one `{ m(x, y) } -> std::convertible_to<R>;` requirement per trait method.
+% -spec xar_cpp_concept_reqs(any(), string(), any(), any(), any(), any(), xar_strlist()) -> string().
+xar_cpp_concept_reqs(Ms, Tlow, Env, Stbl, Kw, Tpset, Acc) ->
+    case (Ms =:= nil orelse Ms =:= []) of
+        true -> bytes_concat(lists:reverse(Acc));
+        false ->
+            {values, Mraw, Params, HasRet, Ret} = xar_trait_method_parts(al_car(Ms)),
+            Call = (xar_cpp_fn_name_for(xar_cpp_method_raw(Tlow, Mraw, Stbl), xar_env_curmod(Env), Kw) ++ "(" ++ xar_cpp_concept_args(Params, Mraw, Kw, nil) ++ ")"),
+            xar_cpp_concept_reqs(
+                al_cdr(Ms),
+                Tlow,
+                Env,
+                Stbl,
+                Kw,
+                Tpset,
+                al_cons(case al_truthy(HasRet) of
+                    true -> ("  { " ++ Call ++ " } -> std::convertible_to<" ++ xar_cpp_render_ret_type_tp(Ret, Kw, Env, Stbl, Tpset) ++ ">;\n");
+                    false -> ("  { " ++ Call ++ " };\n")
+                end, Acc)
+            )
+    end.
+
+%% Argument names of one trait method, as the concept's requirement spells them.
+% -spec xar_cpp_concept_args(any(), string(), any(), xar_strlist()) -> string().
+xar_cpp_concept_args(Params, Mraw, Kw, Acc) ->
+    case (not (is_list(Params) andalso Params =/= [])) of
+        true -> string_join(lists:reverse(Acc), ", ");
+        false ->
+            {values, Psym, _Ht, _Ty} = xar_split_typed_item(al_car(Params)),
+            xar_cpp_concept_args(
+                al_cdr(Params),
+                Mraw,
+                Kw,
+                al_cons(xar_cpp_concept_pname(Mraw, al_str(Psym), Kw), Acc)
+            )
+    end.
+
+%% Hoist the prototypes of every impl method of a trait above its concept, so unqualified lookup in
+%% the concept and in later constrained templates finds the whole overload set.
+% -spec xar_cpp_trait_impl_protos(any(), string(), any(), any(), xar_strlist()) -> string().
+xar_cpp_trait_impl_protos(Impls, Tlow, Env, Stbl, Acc) ->
+    case (Impls =:= nil orelse Impls =:= []) of
+        true -> bytes_concat(lists:reverse(Acc));
+        false ->
+            xar_cpp_trait_impl_protos(
+                al_cdr(Impls),
+                Tlow,
+                Env,
+                Stbl,
+                al_cons(xar_cpp_impl_protos(xar_cpp_impl_members_named(al_car(Impls), Tlow, Stbl), Env, Stbl, nil), Acc)
+            )
+    end.
+
+%% Prototypes of one impl's members.
+% -spec xar_cpp_impl_protos(any(), any(), any(), xar_strlist()) -> string().
+xar_cpp_impl_protos(Ds, Env, Stbl, Acc) ->
+    case (Ds =:= nil orelse Ds =:= []) of
+        true -> bytes_concat(lists:reverse(Acc));
+        false ->
+            xar_cpp_impl_protos(
+                al_cdr(Ds),
+                Env,
+                Stbl,
+                al_cons(xar_cpp_render_defun_proto(al_car(Ds), "pub", Env, Stbl), Acc)
+            )
+    end.
+
+%% Render a Wave-T9C trait as a C++20 concept: the impls provide plain overloads, so the concept
+%% states exactly the call expressions a conforming type must support.
+xar_cpp_render_trait_env(F, Env, Stbl) ->
+    {values, Traw, Tyvar} = xar_trait_hdr(F),
+    Kw = xar_env_kw(Env),
+    Tlow = string:lowercase(Traw),
+    Cname = xar_cpp_trait_name(Traw, Stbl, Kw),
+    Tvlow = case (Tyvar =:= "") of
+        true -> "a";
+        false -> Tyvar
+    end,
+    Tv = xar_pascal_ident(Tvlow, Kw),
+    Tpset = al_put(#{}, Tvlow, Tv),
+    StblTp = xar_stbl_with_tpset(Stbl, Tpset),
+    Ms = xar_trait_methods(F),
+    Protos = xar_cpp_trait_impl_protos(xar_trait_impls(Tlow, Stbl), Tlow, Env, Stbl, nil),
+    Ps = xar_cpp_concept_params(Ms, Env, StblTp, Kw, Tpset, #{}, nil),
+    Reqs = xar_cpp_concept_reqs(Ms, Tlow, Env, StblTp, Kw, Tpset, nil),
+    (case (al_len(Protos) =:= 0) of
+    true -> "";
+    false -> (Protos ++ "\n")
+end ++ "// " ++ xar_cpp_sanitize_comment(xar_trait_note(Cname), nil) ++ "\n" ++ "template <typename " ++ Tv ++ ">\n" ++ case (al_len(Reqs) =:= 0) of
+    true -> ("concept " ++ Cname ++ " = true;\n\n");
+    false ->
+        ("concept " ++ Cname ++ " = requires" ++ case (al_len(Ps) =:= 0) of
+    true -> "";
+    false -> ("(" ++ Ps ++ ")")
+end ++ " {\n" ++ Reqs ++ "};\n\n")
+end).
+
+%% Render a Wave-T9C impl in C++20: each member becomes a plain overload of the trait method, which
+%% is exactly the zero-overhead static dispatch the concept checks for.
+xar_cpp_render_impl_env(F, Env, Stbl) ->
+    {values, Traw, Ty} = xar_impl_hdr(F),
+    Kw = xar_env_kw(Env),
+    Tlow = string:lowercase(Traw),
+    Cname = xar_cpp_trait_name(Traw, Stbl, Kw),
+    ("// " ++ xar_cpp_sanitize_comment(("Alien impl (" ++ Cname ++ " " ++ xar_ty_expr_label(Ty) ++ ")"), nil) ++ "\n" ++ xar_cpp_render_impl_defs(xar_cpp_impl_members_named(F, Tlow, Stbl), Env, Stbl, nil)).
+
+%% Render the member definitions of a C++20 impl as overloads of the trait method name.
+% -spec xar_cpp_render_impl_defs(any(), any(), any(), xar_strlist()) -> string().
+xar_cpp_render_impl_defs(Ds, Env, Stbl, Acc) ->
+    case (Ds =:= nil orelse Ds =:= []) of
+        true -> bytes_concat(lists:reverse(Acc));
+        false ->
+            xar_cpp_render_impl_defs(
+                al_cdr(Ds),
+                Env,
+                Stbl,
+                al_cons(xar_cpp_render_defun_env(al_car(Ds), "pub", Env, Stbl), Acc)
+            )
+    end.
+
 %% Format C++20 template header `template <typename A, typename B>\n` (or with `= AlVal` defaults on class/alias templates).
 xar_cpp_fmt_tparams_decl_opts(Tvars, WithDefaults, Acc) ->
     case (Tvars =:= nil orelse Tvars =:= []) of
@@ -28500,6 +31083,88 @@ xar_cpp_fmt_tparams_decl_opts(Tvars, WithDefaults, Acc) ->
 %% Format C++20 template header `template <typename A, typename B>\n` without default template arguments.
 xar_cpp_fmt_tparams_decl(Tvars, Acc) ->
     xar_cpp_fmt_tparams_decl_opts(Tvars, nil, Acc).
+
+%% Format one constrained C++20 template parameter: the terse `Ord A` form for a single constraint,
+%% plain `typename A` when several constraints move to the trailing `requires` clause.
+% -spec xar_cpp_tparam_entry(any(), any(), any(), any(), any(), any()) -> string().
+xar_cpp_tparam_entry(Tv, Cs, Stbl, Kw, WithDefaults, Multi) ->
+    Head = case (al_truthy(Multi) orelse (Cs =:= nil orelse Cs =:= [])) of
+        true -> ("typename " ++ Tv);
+        false -> (xar_cpp_trait_name(al_car(Cs), Stbl, Kw) ++ " " ++ Tv)
+    end,
+    case al_truthy(WithDefaults) of
+        true -> (Head ++ " = AlVal");
+        false -> Head
+    end.
+
+%% Build the trailing `requires (Ord<A> && Eq<A>)` clause for parameters carrying several constraints.
+% -spec xar_cpp_requires_terms(any(), any(), any(), any(), xar_strlist()) -> xar_strlist().
+xar_cpp_requires_terms(Tvars, Bounds, Stbl, Kw, Acc) ->
+    case (Tvars =:= nil orelse Tvars =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            Cs = case (Bounds =:= nil orelse Bounds =:= []) of
+                true -> nil;
+                false -> al_car(Bounds)
+            end,
+            xar_cpp_requires_terms(
+                al_cdr(Tvars),
+                case (Bounds =:= nil orelse Bounds =:= []) of
+                    true -> nil;
+                    false -> al_cdr(Bounds)
+                end,
+                Stbl,
+                Kw,
+                xar_rev_append(
+                    xar_map_list(Cs, fun(C) -> (xar_cpp_trait_name(C, Stbl, Kw) ++ "<" ++ al_car(Tvars) ++ ">") end),
+                    Acc
+                )
+            )
+    end.
+
+%% Format the C++20 template header of a Wave-T9C constrained declaration, keeping declaration and
+%% definition textually identical so the two agree on their constraints.
+% -spec xar_cpp_tparams_decl_b(any(), any(), any(), any(), any(), xar_strlist()) -> string().
+xar_cpp_tparams_decl_b(Tvars, Bounds, Stbl, Kw, WithDefaults, Acc) ->
+    Multi = xar_multi_bound_p(Bounds),
+    case (Tvars =:= nil orelse Tvars =:= []) of
+        true -> "";
+        false ->
+            ("template <" ++ string_join(xar_cpp_tparam_entries(Tvars, Bounds, Stbl, Kw, WithDefaults, Multi, nil), ", ") ++ ">\n" ++ case al_truthy(Multi) of
+    true -> ("requires (" ++ string_join(xar_cpp_requires_terms(Tvars, Bounds, Stbl, Kw, nil), " && ") ++ ")\n");
+    false -> ""
+end)
+    end.
+
+%% Format every constrained template parameter of a declaration in order.
+% -spec xar_cpp_tparam_entries(any(), any(), any(), any(), any(), any(), xar_strlist()) -> xar_strlist().
+xar_cpp_tparam_entries(Tvars, Bounds, Stbl, Kw, WithDefaults, Multi, Acc) ->
+    case (Tvars =:= nil orelse Tvars =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            xar_cpp_tparam_entries(
+                al_cdr(Tvars),
+                case (Bounds =:= nil orelse Bounds =:= []) of
+                    true -> nil;
+                    false -> al_cdr(Bounds)
+                end,
+                Stbl,
+                Kw,
+                WithDefaults,
+                Multi,
+                al_cons(xar_cpp_tparam_entry(
+                    al_car(Tvars),
+                    case (Bounds =:= nil orelse Bounds =:= []) of
+                        true -> nil;
+                        false -> al_car(Bounds)
+                    end,
+                    Stbl,
+                    Kw,
+                    WithDefaults,
+                    Multi
+                ), Acc)
+            )
+    end.
 
 %% Format C++20 template argument list `<A, B>` when type params are non-empty.
 xar_cpp_fmt_tparams_use(Tvars) ->
@@ -33517,7 +36182,11 @@ xar_cpp_render_defun_proto(Form, KindTag, Env0, Stbl) ->
         true -> "";
         false ->
             {values, Tvars, Tpset} = xar_cpp_disambig_tparams(Tparams, Kw, Env0, Stbl, nil),
-            Tdecl = xar_cpp_fmt_tparams_decl_opts(Tvars, true, nil),
+            Bounds = xar_tparam_bounds(Tparams, xar_hdr_constraints(al_car(al_cdr(Form))), nil),
+            Tdecl = case al_truthy(xar_any_bounds_p(Bounds)) of
+                true -> xar_cpp_tparams_decl_b(Tvars, Bounds, Stbl, Kw, nil, nil);
+                false -> xar_cpp_fmt_tparams_decl_opts(Tvars, true, nil)
+            end,
             Evset = case (Evars =:= nil orelse Evars =:= []) of
                 true -> nil;
                 false -> xar_tparam_strs_to_set(Evars, #{})
@@ -33826,7 +36495,11 @@ xar_cpp_render_defun_env(Form, KindTag, Env0, Stbl) ->
     FwdFns = maps:get("__cpp_fwd_fns", Stbl, nil),
     WasFwd = ((not (FwdFns =:= nil orelse FwdFns =:= [])) andalso maps:is_key(FnName, FwdFns)),
     {values, Tvars, Tpset} = xar_cpp_disambig_tparams(Tparams, Kw, Env0, Stbl, nil),
-    Tdecl = xar_cpp_fmt_tparams_decl_opts(Tvars, (not al_truthy(WasFwd)), nil),
+    Bounds = xar_tparam_bounds(Tparams, xar_hdr_constraints(al_car(al_cdr(Form))), nil),
+    Tdecl = case al_truthy(xar_any_bounds_p(Bounds)) of
+        true -> xar_cpp_tparams_decl_b(Tvars, Bounds, Stbl, Kw, nil, nil);
+        false -> xar_cpp_fmt_tparams_decl_opts(Tvars, (not al_truthy(WasFwd)), nil)
+    end,
     Evset = case (Evars =:= nil orelse Evars =:= []) of
         true -> nil;
         false -> xar_tparam_strs_to_set(Evars, #{})
@@ -34716,6 +37389,7 @@ xar_cpp_partition_scope(Forms, Idx, RawVals, P1, P2, SplitMods) ->
                         )
                 end;
                 false -> case (al_truthy(xar_cpp_type_decl_form_p(F)) orelse
+                    al_truthy(xar_trait_form_p(F)) orelse
                     (al_truthy(IsPair) andalso
                         ((Hn =:= "import") orelse
                             (Hn =:= "export") orelse
@@ -34901,113 +37575,136 @@ xar_cpp_render_pass1(Items, LastTy, AllTys, FwdTypes, Defined, SplitMods, SplitS
                                 DocPfx,
                                 [Code_3 | al_cons(Ann_3, Acc)]
                             );
-                            false -> case (Hn =:= "module") of
-                                true -> Cpfx = case (DocPfx =:= "t:") of
-                                    true -> ("m:" ++ al_str(Idx) ++ ":");
+                            false -> case al_truthy(xar_trait_form_p(F)) of
+                                true -> Code_4 = xar_cpp_render_trait_env(F, Env, Stbl),
+                                Ann_4 = case al_truthy(Annotate) of
+                                    true -> xar_cpp_annotate_line(F);
                                     false -> ""
                                 end,
-                                case maps:is_key(Idx, SplitMods) of
-                                    true ->
-                                        {values, P1Code, Mstate} = xar_cpp_render_module_p1(F, Env, Stbl, Annotate, Docmap, Cpfx),
-                                        Ann_4 = case (al_truthy(Annotate) andalso (al_len(P1Code) > 0)) of
-                                            true -> xar_cpp_annotate_line(F);
-                                            false -> ""
-                                        end,
-                                        Doc = case (al_len(P1Code) > 0) of
-                                            true -> xar_cpp_render_docblock_for(F, Docmap, DocPfx, Idx);
-                                            false -> ""
-                                        end,
-                                        Acc2 = case (al_len(P1Code) > 0) of
-                                            true -> [P1Code | [Doc | al_cons(Ann_4, Acc)]];
-                                            false -> Acc
-                                        end,
-                                        xar_cpp_render_pass1(
-                                            Rem,
-                                            LastTy,
-                                            AllTys,
-                                            FwdTypes,
-                                            Defined,
-                                            SplitMods,
-                                            al_put(SplitStates, Idx, Mstate),
-                                            Stbl,
-                                            Annotate,
-                                            Env,
-                                            Docmap,
-                                            DocPfx,
-                                            Acc2
-                                        );
-                                    false ->
-                                        Code_4 = xar_cpp_render_module_env(F, Env, Stbl, Annotate, Docmap, Cpfx),
-                                        Ann_5 = case al_truthy(Annotate) of
-                                            true -> xar_cpp_annotate_line(F);
-                                            false -> ""
-                                        end,
-                                        Doc_1 = xar_cpp_render_docblock_for(F, Docmap, DocPfx, Idx),
-                                        xar_cpp_render_pass1(
-                                            Rem,
-                                            LastTy,
-                                            AllTys,
-                                            FwdTypes,
-                                            Defined,
-                                            SplitMods,
-                                            SplitStates,
-                                            Stbl,
-                                            Annotate,
-                                            Env,
-                                            Docmap,
-                                            DocPfx,
-                                            [Code_4 | [Doc_1 | al_cons(Ann_5, Acc)]]
-                                        )
-                                end;
-                                false -> {values, _Ts, Traw, _Tps} = xar_split_type_hdr(al_car(al_cdr(F))),
-                                Cn = xar_cpp_decl_pascal(Traw, Cm, Stbl, Kw),
-                                Tlow = string:lowercase(Traw),
-                                case (not (maps:get(Cn, LastTy, nil) =:= Idx)) of
-                                    true ->
-                                        xar_cpp_render_pass1(
-                                            Rem,
-                                            LastTy,
-                                            AllTys,
-                                            FwdTypes,
-                                            Defined,
-                                            SplitMods,
-                                            SplitStates,
-                                            Stbl,
-                                            Annotate,
-                                            Env,
-                                            Docmap,
-                                            DocPfx,
-                                            Acc
-                                        );
-                                    false ->
-                                        UndefSet = xar_cpp_diff_sets(maps:keys(AllTys), Defined, #{}),
-                                        Code_5 = case al_truthy(xar_str_eq2(Hn, "struct", "defstruct")) of
-                                            true -> xar_cpp_render_defstruct_env(F, Env, Stbl, FwdTypes, UndefSet);
-                                            false -> case al_truthy(xar_str_eq2(Hn, "data", "deftype")) of
-                                                true -> xar_cpp_render_data_env(F, Env, Stbl, FwdTypes, UndefSet);
-                                                false -> xar_cpp_render_type_alias_env(F, Env, Stbl)
-                                            end
-                                        end,
-                                        Ann_6 = case al_truthy(Annotate) of
-                                            true -> xar_cpp_annotate_line(F);
-                                            false -> ""
-                                        end,
-                                        Doc_2 = xar_cpp_render_docblock_for(F, Docmap, DocPfx, Idx),
-                                        xar_cpp_render_pass1(
-                                            Rem,
-                                            LastTy,
-                                            AllTys,
-                                            FwdTypes,
-                                            al_put(Defined, Tlow, true),
-                                            SplitMods,
-                                            SplitStates,
-                                            Stbl,
-                                            Annotate,
-                                            Env,
-                                            Docmap,
-                                            DocPfx,
-                                            [Code_5 | [Doc_2 | al_cons(Ann_6, Acc)]]
-                                        )
+                                Doc = xar_cpp_render_docblock_for(F, Docmap, DocPfx, Idx),
+                                xar_cpp_render_pass1(
+                                    Rem,
+                                    LastTy,
+                                    AllTys,
+                                    FwdTypes,
+                                    Defined,
+                                    SplitMods,
+                                    SplitStates,
+                                    Stbl,
+                                    Annotate,
+                                    Env,
+                                    Docmap,
+                                    DocPfx,
+                                    [Code_4 | [Doc | al_cons(Ann_4, Acc)]]
+                                );
+                                false -> case (Hn =:= "module") of
+                                    true -> Cpfx = case (DocPfx =:= "t:") of
+                                        true -> ("m:" ++ al_str(Idx) ++ ":");
+                                        false -> ""
+                                    end,
+                                    case maps:is_key(Idx, SplitMods) of
+                                        true ->
+                                            {values, P1Code, Mstate} = xar_cpp_render_module_p1(F, Env, Stbl, Annotate, Docmap, Cpfx),
+                                            Ann_5 = case (al_truthy(Annotate) andalso (al_len(P1Code) > 0)) of
+                                                true -> xar_cpp_annotate_line(F);
+                                                false -> ""
+                                            end,
+                                            Doc_1 = case (al_len(P1Code) > 0) of
+                                                true -> xar_cpp_render_docblock_for(F, Docmap, DocPfx, Idx);
+                                                false -> ""
+                                            end,
+                                            Acc2 = case (al_len(P1Code) > 0) of
+                                                true -> [P1Code | [Doc_1 | al_cons(Ann_5, Acc)]];
+                                                false -> Acc
+                                            end,
+                                            xar_cpp_render_pass1(
+                                                Rem,
+                                                LastTy,
+                                                AllTys,
+                                                FwdTypes,
+                                                Defined,
+                                                SplitMods,
+                                                al_put(SplitStates, Idx, Mstate),
+                                                Stbl,
+                                                Annotate,
+                                                Env,
+                                                Docmap,
+                                                DocPfx,
+                                                Acc2
+                                            );
+                                        false ->
+                                            Code_5 = xar_cpp_render_module_env(F, Env, Stbl, Annotate, Docmap, Cpfx),
+                                            Ann_6 = case al_truthy(Annotate) of
+                                                true -> xar_cpp_annotate_line(F);
+                                                false -> ""
+                                            end,
+                                            Doc_2 = xar_cpp_render_docblock_for(F, Docmap, DocPfx, Idx),
+                                            xar_cpp_render_pass1(
+                                                Rem,
+                                                LastTy,
+                                                AllTys,
+                                                FwdTypes,
+                                                Defined,
+                                                SplitMods,
+                                                SplitStates,
+                                                Stbl,
+                                                Annotate,
+                                                Env,
+                                                Docmap,
+                                                DocPfx,
+                                                [Code_5 | [Doc_2 | al_cons(Ann_6, Acc)]]
+                                            )
+                                    end;
+                                    false -> {values, _Ts, Traw, _Tps} = xar_split_type_hdr(al_car(al_cdr(F))),
+                                    Cn = xar_cpp_decl_pascal(Traw, Cm, Stbl, Kw),
+                                    Tlow = string:lowercase(Traw),
+                                    case (not (maps:get(Cn, LastTy, nil) =:= Idx)) of
+                                        true ->
+                                            xar_cpp_render_pass1(
+                                                Rem,
+                                                LastTy,
+                                                AllTys,
+                                                FwdTypes,
+                                                Defined,
+                                                SplitMods,
+                                                SplitStates,
+                                                Stbl,
+                                                Annotate,
+                                                Env,
+                                                Docmap,
+                                                DocPfx,
+                                                Acc
+                                            );
+                                        false ->
+                                            UndefSet = xar_cpp_diff_sets(maps:keys(AllTys), Defined, #{}),
+                                            Code_6 = case al_truthy(xar_str_eq2(Hn, "struct", "defstruct")) of
+                                                true -> xar_cpp_render_defstruct_env(F, Env, Stbl, FwdTypes, UndefSet);
+                                                false -> case al_truthy(xar_str_eq2(Hn, "data", "deftype")) of
+                                                    true -> xar_cpp_render_data_env(F, Env, Stbl, FwdTypes, UndefSet);
+                                                    false -> xar_cpp_render_type_alias_env(F, Env, Stbl)
+                                                end
+                                            end,
+                                            Ann_7 = case al_truthy(Annotate) of
+                                                true -> xar_cpp_annotate_line(F);
+                                                false -> ""
+                                            end,
+                                            Doc_3 = xar_cpp_render_docblock_for(F, Docmap, DocPfx, Idx),
+                                            xar_cpp_render_pass1(
+                                                Rem,
+                                                LastTy,
+                                                AllTys,
+                                                FwdTypes,
+                                                al_put(Defined, Tlow, true),
+                                                SplitMods,
+                                                SplitStates,
+                                                Stbl,
+                                                Annotate,
+                                                Env,
+                                                Docmap,
+                                                DocPfx,
+                                                [Code_6 | [Doc_3 | al_cons(Ann_7, Acc)]]
+                                            )
+                                    end
                                 end
                             end
                         end
@@ -35149,43 +37846,31 @@ xar_cpp_render_pass2(Items, LastVal, SplitStates, Stbl, Annotate, Env, Docmap, D
             Rem = al_cdr(Items),
             Kw = xar_env_kw(Env),
             Cm = xar_env_curmod(Env),
-            case al_truthy(xar_cpp_is_fn_or_macro_p(F)) of
-                true -> {values, Fraw, Ktag} = xar_cpp_fn_form_info(F),
-                Cn = xar_cpp_fn_name_for(Fraw, Cm, Kw),
-                case (not (maps:get(Cn, LastVal, nil) =:= Idx)) of
-                    true -> xar_cpp_render_pass2(Rem, LastVal, SplitStates, Stbl, Annotate, Env, Docmap, DocPfx, Acc);
-                    false ->
-                        Code = xar_cpp_render_defun_env(F, Ktag, Env, Stbl),
-                        Ann = case al_truthy(Annotate) of
-                            true -> xar_cpp_annotate_line(F);
-                            false -> ""
-                        end,
-                        Doc = xar_cpp_render_docblock_for(F, Docmap, DocPfx, Idx),
-                        xar_cpp_render_pass2(
-                            Rem,
-                            LastVal,
-                            SplitStates,
-                            Stbl,
-                            Annotate,
-                            Env,
-                            Docmap,
-                            DocPfx,
-                            [Code | [Doc | al_cons(Ann, Acc)]]
-                        )
-                end;
-                false -> case ((is_list(F) andalso F =/= []) andalso
-                    is_atom(al_car(F)) andalso
-                    (al_str(al_car(F)) =:= "defvar") andalso
-                    (xar_proper_list_len(F) >= 2) andalso
-                    is_atom(al_car(al_cdr(F)))) of
-                    true -> Vn = xar_cpp_sanitize_ident(al_str(al_car(al_cdr(F))), Kw),
-                    case (not (maps:get(Vn, LastVal, nil) =:= Idx)) of
+            case al_truthy(xar_impl_form_p(F)) of
+                true -> Code = xar_cpp_render_impl_env(F, Env, Stbl),
+                Ann = case al_truthy(Annotate) of
+                    true -> xar_cpp_annotate_line(F);
+                    false -> ""
+                end,
+                Doc = xar_cpp_render_docblock_for(F, Docmap, DocPfx, Idx),
+                xar_cpp_render_pass2(
+                    Rem,
+                    LastVal,
+                    SplitStates,
+                    Stbl,
+                    Annotate,
+                    Env,
+                    Docmap,
+                    DocPfx,
+                    [Code | [Doc | al_cons(Ann, Acc)]]
+                );
+                false -> case al_truthy(xar_cpp_is_fn_or_macro_p(F)) of
+                    true -> {values, Fraw, Ktag} = xar_cpp_fn_form_info(F),
+                    Cn = xar_cpp_fn_name_for(Fraw, Cm, Kw),
+                    case (not (maps:get(Cn, LastVal, nil) =:= Idx)) of
                         true -> xar_cpp_render_pass2(Rem, LastVal, SplitStates, Stbl, Annotate, Env, Docmap, DocPfx, Acc);
                         false ->
-                            Vval = case (xar_proper_list_len(F) >= 3) of
-                                true -> xar_cpp_render_expr(al_car(al_cdr(al_cdr(F))), Env, Stbl);
-                                false -> "nullptr"
-                            end,
+                            Code_1 = xar_cpp_render_defun_env(F, Ktag, Env, Stbl),
                             Ann_1 = case al_truthy(Annotate) of
                                 true -> xar_cpp_annotate_line(F);
                                 false -> ""
@@ -35200,46 +37885,27 @@ xar_cpp_render_pass2(Items, LastVal, SplitStates, Stbl, Annotate, Env, Docmap, D
                                 Env,
                                 Docmap,
                                 DocPfx,
-                                [("inline auto " ++ Vn ++ " = " ++ Vval ++ ";\n\n") | [Doc_1 | al_cons(Ann_1, Acc)]]
+                                [Code_1 | [Doc_1 | al_cons(Ann_1, Acc)]]
                             )
                     end;
                     false -> case ((is_list(F) andalso F =/= []) andalso
                         is_atom(al_car(F)) andalso
-                        (al_str(al_car(F)) =:= "module") andalso
+                        (al_str(al_car(F)) =:= "defvar") andalso
                         (xar_proper_list_len(F) >= 2) andalso
                         is_atom(al_car(al_cdr(F)))) of
-                        true -> Mstate = case (SplitStates =:= nil orelse SplitStates =:= []) of
-                            true -> nil;
-                            false -> maps:get(Idx, SplitStates, nil)
-                        end,
-                        case (not (Mstate =:= nil orelse Mstate =:= [])) of
-                            true ->
-                                Code_1 = xar_cpp_render_module_p2(Mstate, Stbl, Annotate, Docmap),
-                                HadP1 = al_at(Mstate, 8),
-                                Ann_2 = case (al_truthy(Annotate) andalso (not al_truthy(HadP1)) andalso (al_len(Code_1) > 0)) of
-                                    true -> xar_cpp_annotate_line(F);
-                                    false -> ""
-                                end,
-                                Doc_2 = case ((not al_truthy(HadP1)) andalso (al_len(Code_1) > 0)) of
-                                    true -> xar_cpp_render_docblock_for(F, Docmap, DocPfx, Idx);
-                                    false -> ""
-                                end,
-                                Acc2 = case (al_len(Code_1) > 0) of
-                                    true -> [Code_1 | [Doc_2 | al_cons(Ann_2, Acc)]];
-                                    false -> Acc
-                                end,
-                                xar_cpp_render_pass2(Rem, LastVal, SplitStates, Stbl, Annotate, Env, Docmap, DocPfx, Acc2);
+                        true -> Vn = xar_cpp_sanitize_ident(al_str(al_car(al_cdr(F))), Kw),
+                        case (not (maps:get(Vn, LastVal, nil) =:= Idx)) of
+                            true -> xar_cpp_render_pass2(Rem, LastVal, SplitStates, Stbl, Annotate, Env, Docmap, DocPfx, Acc);
                             false ->
-                                Cpfx = case (DocPfx =:= "t:") of
-                                    true -> ("m:" ++ al_str(Idx) ++ ":");
-                                    false -> ""
+                                Vval = case (xar_proper_list_len(F) >= 3) of
+                                    true -> xar_cpp_render_expr(al_car(al_cdr(al_cdr(F))), Env, Stbl);
+                                    false -> "nullptr"
                                 end,
-                                Code_2 = xar_cpp_render_module_env(F, Env, Stbl, Annotate, Docmap, Cpfx),
-                                Ann_3 = case al_truthy(Annotate) of
+                                Ann_2 = case al_truthy(Annotate) of
                                     true -> xar_cpp_annotate_line(F);
                                     false -> ""
                                 end,
-                                Doc_3 = xar_cpp_render_docblock_for(F, Docmap, DocPfx, Idx),
+                                Doc_2 = xar_cpp_render_docblock_for(F, Docmap, DocPfx, Idx),
                                 xar_cpp_render_pass2(
                                     Rem,
                                     LastVal,
@@ -35249,31 +37915,81 @@ xar_cpp_render_pass2(Items, LastVal, SplitStates, Stbl, Annotate, Env, Docmap, D
                                     Env,
                                     Docmap,
                                     DocPfx,
-                                    [Code_2 | [Doc_3 | al_cons(Ann_3, Acc)]]
+                                    [("inline auto " ++ Vn ++ " = " ++ Vval ++ ";\n\n") | [Doc_2 | al_cons(Ann_2, Acc)]]
                                 )
                         end;
-                        false -> Muts0 = xar_cpp_collect_muts(F, #{}),
-                        Muts = case (al_len(maps:keys(Muts0)) =:= 0) of
-                            true -> nil;
-                            false -> Muts0
-                        end,
-                        StblIn = al_put(xar_cpp_stbl_in_fn(Stbl), "__cpp_muts", Muts),
-                        Code_3 = ("[[maybe_unused]] static const int xar_init_" ++ al_str(Idx) ++ " = []() -> int {\n" ++ xar_cpp_render_stmts([F], "void", 1, Env, StblIn, nil, nil) ++ "  return 0;\n}();\n\n"),
-                        Ann_4 = case al_truthy(Annotate) of
-                            true -> xar_cpp_annotate_line(F);
-                            false -> ""
-                        end,
-                        xar_cpp_render_pass2(
-                            Rem,
-                            LastVal,
-                            SplitStates,
-                            Stbl,
-                            Annotate,
-                            Env,
-                            Docmap,
-                            DocPfx,
-                            [Code_3 | al_cons(Ann_4, Acc)]
-                        )
+                        false -> case ((is_list(F) andalso F =/= []) andalso
+                            is_atom(al_car(F)) andalso
+                            (al_str(al_car(F)) =:= "module") andalso
+                            (xar_proper_list_len(F) >= 2) andalso
+                            is_atom(al_car(al_cdr(F)))) of
+                            true -> Mstate = case (SplitStates =:= nil orelse SplitStates =:= []) of
+                                true -> nil;
+                                false -> maps:get(Idx, SplitStates, nil)
+                            end,
+                            case (not (Mstate =:= nil orelse Mstate =:= [])) of
+                                true ->
+                                    Code_2 = xar_cpp_render_module_p2(Mstate, Stbl, Annotate, Docmap),
+                                    HadP1 = al_at(Mstate, 8),
+                                    Ann_3 = case (al_truthy(Annotate) andalso (not al_truthy(HadP1)) andalso (al_len(Code_2) > 0)) of
+                                        true -> xar_cpp_annotate_line(F);
+                                        false -> ""
+                                    end,
+                                    Doc_3 = case ((not al_truthy(HadP1)) andalso (al_len(Code_2) > 0)) of
+                                        true -> xar_cpp_render_docblock_for(F, Docmap, DocPfx, Idx);
+                                        false -> ""
+                                    end,
+                                    Acc2 = case (al_len(Code_2) > 0) of
+                                        true -> [Code_2 | [Doc_3 | al_cons(Ann_3, Acc)]];
+                                        false -> Acc
+                                    end,
+                                    xar_cpp_render_pass2(Rem, LastVal, SplitStates, Stbl, Annotate, Env, Docmap, DocPfx, Acc2);
+                                false ->
+                                    Cpfx = case (DocPfx =:= "t:") of
+                                        true -> ("m:" ++ al_str(Idx) ++ ":");
+                                        false -> ""
+                                    end,
+                                    Code_3 = xar_cpp_render_module_env(F, Env, Stbl, Annotate, Docmap, Cpfx),
+                                    Ann_4 = case al_truthy(Annotate) of
+                                        true -> xar_cpp_annotate_line(F);
+                                        false -> ""
+                                    end,
+                                    Doc_4 = xar_cpp_render_docblock_for(F, Docmap, DocPfx, Idx),
+                                    xar_cpp_render_pass2(
+                                        Rem,
+                                        LastVal,
+                                        SplitStates,
+                                        Stbl,
+                                        Annotate,
+                                        Env,
+                                        Docmap,
+                                        DocPfx,
+                                        [Code_3 | [Doc_4 | al_cons(Ann_4, Acc)]]
+                                    )
+                            end;
+                            false -> Muts0 = xar_cpp_collect_muts(F, #{}),
+                            Muts = case (al_len(maps:keys(Muts0)) =:= 0) of
+                                true -> nil;
+                                false -> Muts0
+                            end,
+                            StblIn = al_put(xar_cpp_stbl_in_fn(Stbl), "__cpp_muts", Muts),
+                            Code_4 = ("[[maybe_unused]] static const int xar_init_" ++ al_str(Idx) ++ " = []() -> int {\n" ++ xar_cpp_render_stmts([F], "void", 1, Env, StblIn, nil, nil) ++ "  return 0;\n}();\n\n"),
+                            Ann_5 = case al_truthy(Annotate) of
+                                true -> xar_cpp_annotate_line(F);
+                                false -> ""
+                            end,
+                            xar_cpp_render_pass2(
+                                Rem,
+                                LastVal,
+                                SplitStates,
+                                Stbl,
+                                Annotate,
+                                Env,
+                                Docmap,
+                                DocPfx,
+                                [Code_4 | al_cons(Ann_5, Acc)]
+                            )
+                        end
                     end
                 end
             end
@@ -36111,8 +38827,12 @@ xar_cpp_render_includes(Prelude, Body) ->
                     end
             end
     end,
+    NeedConcepts = xar_cpp_has_in_either(Prelude, Body, "std::convertible_to"),
     (case al_truthy(NeedCmath) of
     true -> "#include <cmath>\n";
+    false -> ""
+end ++ case al_truthy(NeedConcepts) of
+    true -> "#include <concepts>\n";
     false -> ""
 end ++ case al_truthy(NeedCstddef) of
     true -> "#include <cstddef>\n";
@@ -43799,7 +46519,386 @@ xar_st_t9b_types_all_langs(Td) ->
             )
     end.
 
-%% Dispatch one numbered self-test case (1..42) in an isolated temp directory for `--st-case` worker subprocesses.
+%% Alien source exercising every Wave-T9C trait form: trait declarations with method headers, impls
+%% for several concrete types, and constrained generic headers (single, multiple and effect-variable).
+xar_st_t9c_src() ->
+    ("(trait (Ord a)\n" ++ "  (cmp ((x a) (y a)) -> i64)\n" ++ "  (eqv ((x a) (y a)) -> bool))\n" ++ "\n" ++ "(trait (Eq a)\n" ++ "  (same ((x a) (y a)) -> bool))\n" ++ "\n" ++ "(trait (Show a)\n" ++ "  (show ((x a)) -> str))\n" ++ "\n" ++ "(impl (Ord i64)\n" ++ "  (def cmp ((x i64) (y i64)) -> i64 (if (fx< x y) -1 (if (fx> x y) 1 0)))\n" ++ "  (def eqv ((x i64) (y i64)) -> bool (fx= x y)))\n" ++ "\n" ++ "(impl (Ord str)\n" ++ "  (def cmp ((x str) (y str)) -> i64 (if (equal x y) 0 1))\n" ++ "  (def eqv ((x str) (y str)) -> bool (equal x y)))\n" ++ "\n" ++ "(impl (Eq i64)\n" ++ "  (def same ((x i64) (y i64)) -> bool (fx= x y)))\n" ++ "\n" ++ "(impl (Show i64)\n" ++ "  (def show ((x i64)) -> str (str x)))\n" ++ "\n" ++ "(def (max-of (a Ord)) ((x a) (y a)) -> a\n" ++ "  (if (fx> (cmp x y) 0) x y))\n" ++ "\n" ++ "(def (rank (a Eq Ord)) ((x a) (y a)) -> i64\n" ++ "  (cmp x y))\n" ++ "\n" ++ "(def (tagged (a Ord) (b Show) !e) ((x a) (y a) (tag b)) -> i64 !e\n" ++ "  (cmp x y))\n" ++ "\n" ++ "(def main () -> i64 (fx+ (max-of 3 9) (rank 1 2)))\n").
+
+%% Python tail running the monomorphic forwarders of both `Ord` impls end to end.
+xar_st_t9c_py_tail() ->
+    "print(str(main()) + \":\" + str(cmp(\"a\", \"b\")))\n".
+
+%% Node tail running the monomorphic forwarders of both `Ord` impls end to end.
+xar_st_t9c_js_tail() ->
+    "console.log(String(main()) + \":\" + String(cmp(\"a\", \"b\")));\n".
+
+%% Assert the Python view renders traits as `Protocol` classes, impls as static-method bundles and a
+%% constrained header as a PEP 695 bound, with a type dispatch across the two `Ord` impls.
+xar_st_t9c_py_ok(Py) ->
+    case al_truthy(xar_has_all(
+        Py,
+        ["from typing import Protocol", "class Ord[A](Protocol):", "    def cmp(self, x: A, y: A) -> int: ...", "    def eqv(self, x: A, y: A) -> bool: ...", "class Show[A](Protocol):", "def ord_i64_cmp(x: int, y: int) -> int:", "class Ord_i64:", "    cmp = staticmethod(ord_i64_cmp)", "class Ord_str:", "    cmp = staticmethod(ord_str_cmp)", "def cmp(x, y):", "    if isinstance(x, int) and not isinstance(x, bool):", "        return ord_i64_cmp(x, y)", "    return ord_str_cmp(x, y)", "def max_of[A: Ord](x: A, y: A) -> A:", "# requires: A: Eq + Ord", "def rank[A](x: A, y: A) -> int:", "def tagged[A: Ord, B: Show](x: A, y: A, tag: B) -> int:"]
+    )) of
+        true ->
+            ((not al_truthy(xar_str_contains_p(Py, "trait("))) andalso
+                (not al_truthy(xar_str_contains_p(Py, "impl("))));
+        false -> nil
+    end.
+
+%% Assert the JavaScript view renders a trait as a JSDoc typedef, an impl as a frozen dictionary and
+%% a bare trait-method call as a `typeof` dispatch.
+xar_st_t9c_js_ok(Js) ->
+    case al_truthy(xar_has_all(
+        Js,
+        [" * @typedef {Object} Ord", " * @property {(x: A, y: A) => bigint} cmp", " * @property {(x: A) => string} show", "const Ord_i64 = Object.freeze({ cmp: ordI64Cmp, eqv: ordI64Eqv });", "const Ord_str = Object.freeze({ cmp: ordStrCmp, eqv: ordStrEqv });", "function cmp(x, y) {", "  if (typeof x === \"bigint\") {", "    return ordI64Cmp(x, y);", "@requires A: Ord", "const show = showI64Show;"]
+    )) of
+        true ->
+            (not al_truthy(xar_str_contains_p(Js, "trait(")));
+        false -> nil
+    end.
+
+%% Assert the TypeScript view renders a trait as an exported interface, an impl as a typed dictionary
+%% and constrained headers as `extends` bounds (intersection for several constraints).
+xar_st_t9c_ts_ok(Ts) ->
+    case al_truthy(xar_has_all(
+        Ts,
+        ["export interface Ord<A = unknown> {", "  cmp(x: A, y: A): bigint;", "  eqv(x: A, y: A): boolean;", "export interface Show<A = unknown> {", "  show(x: A): string;", "const Ord_i64: Ord<bigint> = { cmp: ordI64Cmp, eqv: ordI64Eqv };", "const Ord_str: Ord<string> = { cmp: ordStrCmp, eqv: ordStrEqv };", "export function maxOf<A extends Ord>(x: A, y: A): A {", "export function rank<A extends Eq & Ord>(x: A, y: A): bigint {", "export function tagged<A extends Ord, B extends Show>(x: A, y: A, tag: B): bigint {"]
+    )) of
+        true ->
+            (not al_truthy(xar_str_contains_p(Ts, "impl(")));
+        false -> nil
+    end.
+
+%% Assert the Rust view renders a real `trait`, real `impl` blocks and trait-bounded generics whose
+%% method calls resolve through the bound.
+xar_st_t9c_rs_ok(Rs) ->
+    case al_truthy(xar_has_all(
+        Rs,
+        ["pub trait Ord {", "    fn cmp(x: Self, y: Self) -> i64;", "    fn eqv(x: Self, y: Self) -> bool;", "pub trait Show {", "    fn show(x: Self) -> String;", "impl Ord for i64 {", "    fn cmp(x: i64, y: i64) -> i64 {", "impl Ord for String {", "impl Eq for i64 {", "pub fn max_of<A: Ord + Clone>(x: A, y: A) -> A {", "    if (A::cmp(x.clone(), y.clone()) > 0) {", "pub fn rank<A: Eq + Ord + Clone>(x: A, y: A) -> i64 {", "pub fn tagged<A: Ord + Clone, B: Show + Clone>(x: A, y: A, tag: B) -> i64 {"]
+    )) of
+        true ->
+            ((not al_truthy(xar_str_contains_p(Rs, "pub fn al_toplevel"))) andalso
+                (not al_truthy(xar_str_contains_p(Rs, "pub fn cmp(x: i64"))));
+        false -> nil
+    end.
+
+%% Assert the Go view renders a trait as a constraint interface, an impl as a dictionary type with a
+%% conformance check, and constrained generics as bounded type parameters.
+xar_st_t9c_go_ok(Go) ->
+    case al_truthy(xar_has_all(
+        Go,
+        ["type Ord[A any] interface {", "\tcmp(x A, y A) int64", "\teqv(x A, y A) bool", "type Show[A any] interface {", "type OrdI64 struct{}", "func (OrdI64) cmp(x int64, y int64) int64 {", "\treturn ordI64Cmp(x, y)", "var _ Ord[int64] = OrdI64{}", "var _ Ord[string] = OrdStr{}", "func maxOf[A Ord[A]](x A, y A) A {", "func rank[A interface { Eq[A]; Ord[A] }](x A, y A) int64 {", "func tagged[A Ord[A], B Show[B]](x A, y A, tag B) int64 {", "func show(x int64) string {"]
+    )) of
+        true ->
+            (not al_truthy(xar_str_contains_p(Go, "func init() {\n\ttrait")));
+        false -> nil
+    end.
+
+%% Assert the Erlang view documents the trait as callbacks, emits per-impl functions, dispatches a
+%% multi-impl method with guards and forwards a single-impl one directly.
+xar_st_t9c_erl_ok(Erl) ->
+    case al_truthy(xar_has_all(
+        Erl,
+        ["% -callback cmp(A, A) -> integer().", "% -callback show(A) -> string().", "ord_i64_cmp(X, Y) ->", "ord_str_cmp(X, Y) ->", "cmp(X, Y) when is_integer(X) ->", "    ord_i64_cmp(X, Y);", "    ord_str_cmp(X, Y).", "show(X) ->", "% requires: A: Ord", "% requires: A: Eq + Ord"]
+    )) of
+        true ->
+            (not al_truthy(xar_str_contains_p(Erl, "al_toplevel")));
+        false -> nil
+    end.
+
+%% Assert the C++20 view renders a trait as a concept over the impls' overload set, hoists the impl
+%% prototypes above it and spells constrained generics as terse or `requires` template headers.
+xar_st_t9c_cpp_ok(Cpp) ->
+    case al_truthy(xar_has_all(
+        Cpp,
+        ["#include <concepts>", "concept Ord = requires(A cmp_x, A cmp_y, A eqv_x, A eqv_y) {", "  { cmp(cmp_x, cmp_y) } -> std::convertible_to<int64_t>;", "  { eqv(eqv_x, eqv_y) } -> std::convertible_to<bool>;", "concept Show = requires(A show_x) {", "[[nodiscard]] int64_t cmp(int64_t x, int64_t y);", "[[nodiscard]] int64_t cmp(int64_t x, int64_t y) {", "template <Ord A>", "requires (Eq<A> && Ord<A>)", "[[nodiscard]] int64_t rank(A x, A y) {"]
+    )) of
+        true ->
+            (not al_truthy(xar_str_contains_p(Cpp, "xar_init_")));
+        false -> nil
+    end.
+
+%% Assert both compact paths round-trip the trait, impl and constrained generic headers unchanged,
+%% the source-backed path keeping the declaration casing and the AST path the parsed lowercase names.
+xar_st_t9c_cmp_ok(CmpSrc, CmpAst) ->
+    case al_truthy(xar_has_all(
+        CmpSrc,
+        ["(trait (Ord a)", "  (cmp ((x a) (y a)) -> i64)", "(impl (Ord i64)", "(impl (Ord str)", "(def (max-of (a Ord)) ((x a) (y a)) -> a", "(def (rank (a Eq Ord)) ((x a) (y a)) -> i64", "(def (tagged (a Ord) (b Show) !e) ((x a) (y a) (tag b)) -> i64 !e"]
+    )) of
+        true ->
+            xar_has_all(
+                CmpAst,
+                ["(trait (ord a) (cmp ((x a) (y a)) -> i64)", "(impl (ord i64)", "(def cmp ((x i64) (y i64)) -> i64", "(def (max-of (a ord)) ((x a) (y a)) -> a", "(def (rank (a eq ord)) ((x a) (y a)) -> i64", "(def (tagged (a ord) (b show) !e)"]
+            );
+        false -> nil
+    end.
+
+%% Alien source for the Wave-T9C edge battery: a method-free trait, an empty impl, a trait method
+%% whose bare name an ordinary function already owns, an impl declared before its trait, and a
+%% single-impl method reached by a bare call.
+xar_st_t9c_edge_src() ->
+    ("(trait (Empty a))\n" ++ "(impl (Empty i64))\n" ++ "(impl (Late i64)\n" ++ "  (def tick ((x i64)) -> i64 (fx+ x 1)))\n" ++ "(trait (Late a)\n" ++ "  (tick ((x a)) -> i64))\n" ++ "(def cmp ((a i64) (b i64)) -> i64 (fx- a b))\n" ++ "(trait (Ord a)\n" ++ "  (cmp ((x a) (y a)) -> i64))\n" ++ "(impl (Ord i64)\n" ++ "  (def cmp ((x i64) (y i64)) -> i64 (fx- x y)))\n" ++ "(trait (Show a)\n" ++ "  (show ((x a)) -> str))\n" ++ "(impl (Show i64)\n" ++ "  (def show ((x i64)) -> str (str x)))\n" ++ "(def main () -> i64 (fx+ (cmp 5 2) (tick 1)))\n").
+
+%% Assert the edge battery renders a method-free trait as a satisfiable concept, keeps an ordinary
+%% function that owns a trait method's name as the only holder of that name, and still reaches a
+%% single-impl method from a bare call.
+xar_st_t9c_edge_ok(Py, Rs, GoOut, Cpp) ->
+    case al_truthy(xar_has_all(
+        Cpp,
+        ["concept Empty = true;", "[[nodiscard]] int64_t ord_cmp(int64_t x, int64_t y);", "{ ord_cmp(cmp_x, cmp_y) } -> std::convertible_to<int64_t>;", "[[nodiscard]] int64_t cmp(int64_t a, int64_t b) {", "[[nodiscard]] int64_t tick(int64_t x) {"]
+    )) of
+        true ->
+            case al_truthy(xar_has_all(
+                Rs,
+                ["pub trait Empty {", "pub fn cmp(a: i64, b: i64) -> i64 {", "impl Ord for i64 {", "pub fn tick<A: Late>(x: A) -> i64 {", "    A::tick(x)"]
+            )) of
+                true ->
+                    case (not al_truthy(xar_str_contains_p(Rs, "pub fn cmp(x: i64, y: i64)"))) of
+                        true ->
+                            case al_truthy(xar_has_all(
+                                Py,
+                                ["class Empty[A](Protocol):", "    pass", "class Empty_i64:", "def cmp(a: int, b: int) -> int:", "tick = late_i64_tick"]
+                            )) of
+                                true ->
+                                    case (not al_truthy(xar_str_contains_p(Py, "cmp = ord_i64_cmp"))) of
+                                        true ->
+                                            case al_truthy(xar_has_all(
+                                                GoOut,
+                                                ["type Empty[A any] interface {", "var _ Empty[int64] = EmptyI64{}", "func tick(x int64) int64 {"]
+                                            )) of
+                                                true ->
+                                                    (not al_truthy(xar_str_contains_p(GoOut, "func cmp(x int64, y int64) int64 {")));
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Render and live-validate the Wave-T9C edge battery, the shapes a trait with no methods, a name
+%% already owned by an ordinary function, and an impl preceding its trait would otherwise break.
+% !caps: (!io !fs !exec)
+xar_st_t9c_edge_check(Td) ->
+    Src = xar_st_t9c_edge_src(),
+    Pres = xar_parse_lisp(Src),
+    case al_null(al_car(Pres)) of
+        true -> al_vec([nil, "parse error in t9c edge battery"]);
+        false ->
+            Forms = al_cdr(Pres),
+            {values, Py, _A1, _B1, _C1, _D1} = xar_render_program_src(Src, Forms, "py", nil),
+            {values, Rs, _A2, _B2, _C2, _D2} = xar_render_program_src(Src, Forms, "rust", nil),
+            {values, GoOut, _A3, _B3, _C3, _D3} = xar_render_go_program_src(Src, Forms, nil),
+            {values, Cpp, _A4, _B4, _C4, _D4} = xar_render_program_src(Src, Forms, "cpp", nil),
+            Rsp = xar_path_join(Td, "t9c_edge.rs"),
+            Gp = xar_path_join(Td, "t9c_edge.go"),
+            write_file(Rsp, Rs),
+            write_file(Gp, GoOut),
+            {values, RsOk, RsErr} = xar_validate_rust(Rsp, Td),
+            {values, GoOk, GoErr} = xar_validate_go(Gp),
+            {values, CppOk, CppErr} = xar_st_cpp_check_one(Td, "t9c_edge_cpp", Cpp),
+            xar_safe_unlink(Rsp),
+            xar_safe_unlink(Gp),
+            TxtOk = xar_st_t9c_edge_ok(Py, Rs, GoOut, Cpp),
+            Ok = case al_truthy(RsOk) of
+                true ->
+                    case al_truthy(GoOk) of
+                        true ->
+                            case al_truthy(CppOk) of true -> TxtOk; false -> nil end;
+                        false -> nil
+                    end;
+                false -> nil
+            end,
+            al_vec([
+                Ok,
+                ("edge-rs=" ++ xar_okstr(RsOk, RsErr) ++ " edge-go=" ++ xar_okstr(GoOk, GoErr) ++ " edge-cpp=" ++ xar_okstr(CppOk, CppErr) ++ " edge-txt=" ++ case al_truthy(TxtOk) of
+                    true -> "t";
+                    false -> "nil"
+                end)
+            ])
+    end.
+
+%% Wave-T9C trait parity: lightweight traits, impls for several concrete types and constrained
+%% generic headers rendered idiomatically across all 8 targets, with live python3 and node runs
+%% (`8:1`), Node TS stripping, `rustc`, `gofmt`, `erlc` and `g++ -std=c++20` checks.
+% !caps: (!io !fs !exec)
+xar_st_t9c_traits_all_langs(Td) ->
+    Src = xar_st_t9c_src(),
+    Pres = xar_parse_lisp(Src),
+    case al_null(al_car(Pres)) of
+        true -> xar_st_report("t9c-traits-all-langs", nil, "parse error in t9c-traits-all-langs fixture");
+        false ->
+            Forms = al_cdr(Pres),
+            {values, Py, _A1, _B1, _C1, _D1} = xar_render_program_src(Src, Forms, "py", nil),
+            {values, Js, _A2, _B2, _C2, _D2} = xar_render_program_src(Src, Forms, "js", nil),
+            {values, Ts, _A3, _B3, _C3, _D3} = xar_render_program_src(Src, Forms, "ts", nil),
+            {values, Rs, _A4, _B4, _C4, _D4} = xar_render_program_src(Src, Forms, "rust", nil),
+            {values, GoOut, _A5, _B5, _C5, _D5} = xar_render_go_program_src(Src, Forms, nil),
+            {values, ErlOut, _A6, _B6, _C6, _D6} = xar_render_program_src(Src, Forms, "erl", nil),
+            {values, CmpSrc, _A7, _B7, _C7, _D7} = xar_render_compact_src(Src, Forms, #{}),
+            {values, CmpAst, _A8, _B8, _C8, _D8} = xar_render_compact(Forms, "", #{}),
+            {values, CppOut, _A9, _B9, _C9, _D9} = xar_render_program_src(Src, Forms, "cpp", nil),
+            xar_with_py_js_check(
+                Td,
+                "t9ctr",
+                Py,
+                Js,
+                'py-syn-ok',
+                'py-syn-err',
+                'js-syn-ok',
+                'js-syn-err',
+                [begin
+                    Tsp = xar_path_join(Td, "t9c_traits.ts"),
+                    Gp = xar_path_join(Td, "t9c_traits.go"),
+                    Rsp = xar_path_join(Td, "t9c_traits.rs"),
+                    Ep = xar_path_join(Td, "alien_mod.erl"),
+                    write_file(Tsp, Ts),
+                    write_file(Gp, GoOut),
+                    write_file(Rsp, Rs),
+                    write_file(Ep, ErlOut),
+                    {values, TsOk, TsErr} = xar_validate_ts(Tsp),
+                    {values, GoOk, GoErr} = xar_validate_go(Gp),
+                    {values, RsOk, RsErr} = xar_validate_rust(Rsp, Td),
+                    {values, ErlOk, ErlErr} = xar_validate_erl(Ep, Td),
+                    {values, CppOk, CppErr} = xar_st_cpp_check_one(Td, "t9c_cpp", CppOut),
+                    xar_safe_unlink(Tsp),
+                    xar_safe_unlink(Gp),
+                    xar_safe_unlink(Rsp),
+                    xar_safe_unlink(Ep),
+                    xar_safe_unlink(xar_path_join(Td, "alien_mod.beam")),
+                    Nodeb = xar_which_cached("node", Td),
+                    Jr = case (Nodeb =:= "") of
+                        true ->
+                            xar_skip("node", "t9c-traits node", (Td ++ "/x")),
+                            [0, "8:1", ""];
+                        false -> sys_exec([Nodeb, "-"], (Js ++ "\n" ++ xar_st_t9c_js_tail()))
+                    end,
+                    PyRun = xar_st_run_py(Td, "t9c-traits python", Py, xar_st_t9c_py_tail(), "8:1"),
+                    JsRun = ((al_car(Jr) =:= 0) andalso (xar_trim(al_car(al_cdr(Jr))) =:= "8:1")),
+                    PyChk = xar_st_t9c_py_ok(Py),
+                    JsChk = xar_st_t9c_js_ok(Js),
+                    TsChk = xar_st_t9c_ts_ok(Ts),
+                    RsChk = xar_st_t9c_rs_ok(Rs),
+                    GoChk = xar_st_t9c_go_ok(GoOut),
+                    ErlChk = xar_st_t9c_erl_ok(ErlOut),
+                    CppChk = xar_st_t9c_cpp_ok(CppOut),
+                    CmpOk = xar_st_t9c_cmp_ok(CmpSrc, CmpAst),
+                    Edge = xar_st_t9c_edge_check(Td),
+                    EdgeOk = al_at(Edge, 0),
+                    Ok = case al_truthy('py-syn-ok') of
+                        true ->
+                            case al_truthy('js-syn-ok') of
+                                true ->
+                                    case al_truthy(TsOk) of
+                                        true ->
+                                            case al_truthy(GoOk) of
+                                                true ->
+                                                    case al_truthy(RsOk) of
+                                                        true ->
+                                                            case al_truthy(ErlOk) of
+                                                                true ->
+                                                                    case al_truthy(CppOk) of
+                                                                        true ->
+                                                                            case al_truthy(PyRun) of
+                                                                                true ->
+                                                                                    case al_truthy(JsRun) of
+                                                                                        true ->
+                                                                                            case al_truthy(PyChk) of
+                                                                                                true ->
+                                                                                                    case al_truthy(JsChk) of
+                                                                                                        true ->
+                                                                                                            case al_truthy(TsChk) of
+                                                                                                                true ->
+                                                                                                                    case al_truthy(RsChk) of
+                                                                                                                        true ->
+                                                                                                                            case al_truthy(GoChk) of
+                                                                                                                                true ->
+                                                                                                                                    case al_truthy(ErlChk) of
+                                                                                                                                        true ->
+                                                                                                                                            case al_truthy(CppChk) of
+                                                                                                                                                true ->
+                                                                                                                                                    case al_truthy(CmpOk) of true -> EdgeOk; false -> nil end;
+                                                                                                                                                false -> nil
+                                                                                                                                            end;
+                                                                                                                                        false -> nil
+                                                                                                                                    end;
+                                                                                                                                false -> nil
+                                                                                                                            end;
+                                                                                                                        false -> nil
+                                                                                                                    end;
+                                                                                                                false -> nil
+                                                                                                            end;
+                                                                                                        false -> nil
+                                                                                                    end;
+                                                                                                false -> nil
+                                                                                            end;
+                                                                                        false -> nil
+                                                                                    end;
+                                                                                false -> nil
+                                                                            end;
+                                                                        false -> nil
+                                                                    end;
+                                                                false -> nil
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end,
+                    xar_st_report(
+                        "t9c-traits-all-langs",
+                        Ok,
+                        case al_truthy(Ok) of
+                            true -> "lightweight traits, impls and constrained generics across all 8 targets + py/js run=8:1 + TS/rustc/gofmt/erlc/g++ -std=c++20 + compact + edge battery ok";
+                            false ->
+                                ("py-syn=" ++ xar_okstr('py-syn-ok', 'py-syn-err') ++ " js-syn=" ++ xar_okstr('js-syn-ok', 'js-syn-err') ++ " ts=" ++ xar_okstr(TsOk, TsErr) ++ " go=" ++ xar_okstr(GoOk, GoErr) ++ " rs=" ++ xar_okstr(RsOk, RsErr) ++ " erl=" ++ xar_okstr(ErlOk, ErlErr) ++ " cpp=" ++ xar_okstr(CppOk, CppErr) ++ " py-run=" ++ case al_truthy(PyRun) of
+                            true -> "t";
+                            false -> "nil"
+                        end ++ " js-run=" ++ case al_truthy(JsRun) of
+                            true -> "t";
+                            false -> "nil"
+                        end ++ " py=" ++ case al_truthy(PyChk) of
+                            true -> "t";
+                            false -> "nil"
+                        end ++ " js=" ++ case al_truthy(JsChk) of
+                            true -> "t";
+                            false -> "nil"
+                        end ++ " ts-c=" ++ case al_truthy(TsChk) of
+                            true -> "t";
+                            false -> "nil"
+                        end ++ " rs-c=" ++ case al_truthy(RsChk) of
+                            true -> "t";
+                            false -> "nil"
+                        end ++ " go-c=" ++ case al_truthy(GoChk) of
+                            true -> "t";
+                            false -> "nil"
+                        end ++ " erl-c=" ++ case al_truthy(ErlChk) of
+                            true -> "t";
+                            false -> "nil"
+                        end ++ " cpp-c=" ++ case al_truthy(CppChk) of
+                            true -> "t";
+                            false -> "nil"
+                        end ++ " cmp=" ++ case al_truthy(CmpOk) of
+                            true -> "t";
+                            false -> "nil"
+                        end ++ " " ++ al_at(Edge, 1))
+                        end
+                    )
+                end]
+            )
+    end.
+
+%% Dispatch one numbered self-test case (1..43) in an isolated temp directory for `--st-case` worker subprocesses.
 % !caps: (!io !fs !exec !try)
 xar_st_run_one(Idx, Td) ->
     case Idx of
@@ -43845,6 +46944,7 @@ xar_st_run_one(Idx, Td) ->
         40 -> xar_st_t9a_fixes(Td);
         41 -> xar_st_cpp_regress(Td);
         42 -> xar_st_t9b_types_all_langs(Td);
+        43 -> xar_st_t9c_traits_all_langs(Td);
         _ -> nil
     end.
 
@@ -43989,7 +47089,7 @@ xar_st_collect(I, N, Td, Rmap, AllOk, Nskip) ->
             end
     end.
 
-%% Orchestrate all 42 built-in `--self-test` checks, report optional-tool skip counts and elapsed
+%% Orchestrate all 43 built-in `--self-test` checks, report optional-tool skip counts and elapsed
 %% time, clean up the temp dir, and return exit code 0 or 1.
 % !caps: (!io !fs !exec !actors !try)
 xar_run_self_test() ->
@@ -44012,6 +47112,7 @@ xar_run_self_test() ->
                 41,
                 40,
                 42,
+                43,
                 38,
                 39,
                 37,
@@ -44054,7 +47155,7 @@ xar_run_self_test() ->
             Pids = xar_st_spawn_workers(self(), SelfExe, Td, 6, nil),
             {values, Rem, Pend, Active} = xar_st_dispatch_init(Pids, Order, 0, #{}),
             Rmap = xar_st_pool_loop(Rem, Pend, 6, #{}, Active),
-            {values, AllOk, Nskip} = xar_st_collect(1, 42, Td, Rmap, true, 0),
+            {values, AllOk, Nskip} = xar_st_collect(1, 43, Td, Rmap, true, 0),
             Ms = xar_format_ms((sys_time_ns() - T0)),
             print(
                 ("SUMMARY: " ++ case al_truthy(AllOk) of
@@ -44289,8 +47390,8 @@ xa_cli_main() ->
                 true -> xar_err(("invalid --st-case index: " ++ Sidx));
                 false ->
                     Idx = al_int(Sidx),
-                    case ((Idx < 1) orelse (Idx > 42)) of
-                        true -> xar_err(("invalid --st-case index (expected 1..42): " ++ Sidx));
+                    case ((Idx < 1) orelse (Idx > 43)) of
+                        true -> xar_err(("invalid --st-case index (expected 1..43): " ++ Sidx));
                         false -> case al_truthy(xar_st_run_one(Idx, al_nth(2, Args))) of
                             true -> 0;
                             false -> 1

@@ -1,0 +1,70 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Regression test for AArch64 Round-12 non-faulting diamond-to-`csel` folding (boolean `t`/`nil`, constants,
+;; registers, RAW-hazard ALU, `cbz`/`cbnz`/`tbz`/`tbnz`, non-hoisted heap loads) and known-condition jump threading.
+
+;; Exercise boolean `t`/`nil`, constant, register, and RAW-hazard ALU diamonds under `bcond`/`cbz`/`tbz`.
+(def diamond-alu (x y z)
+  (let* ((b1 (if (< x y) t nil))
+         (b2 (if (= x y) nil t))
+         (c1 (if (> x 0) 1 0))
+         (c2 (if (<= x 0) 0 -1))
+         (c3 (if (= z 0) 42 99))
+         (r1 (if (< x z) y z))
+         (raw1 (let ((v x)) (if (> y 0) (+ v 7) (- v 5))))
+         (raw2 (let ((v y)) (if (= (fxand x 1) 0) (+ v 10) 0)))
+         (raw3 (let ((v z)) (if (= x 0) 1 (+ v 3)))))
+    (list b1 b2 c1 c2 c3 r1 raw1 raw2 raw3)))
+
+;; Exercise non-hoisted heap-load diamond (must NOT speculatively dereference `p` when `p` is nil or fixnum).
+(def diamond-no-hoist (p fallback)
+  (let ((a (if (pairp p) (car p) fallback))
+        (b
+          (cond
+            ((pairp p) fallback)
+            ((numberp p) (+ p 1))
+            (t 0))))
+    (cons a b)))
+
+;; Exercise chained zero/non-zero tests for known-condition jump threading (`cbz`/`cbnz` chains).
+(def thread-chain (a b c)
+  (let ((r0
+          (cond
+            ((and (= a 0) (= b 0)) 100)
+            ((= a 0) 200)
+            (t 300)))
+        (r1 (if (or (= a 0) (= b 0))
+              (if (= a 0) (+ c 1) (+ c 2))
+              (+ c 3))))
+    (+ r0 r1)))
+
+;; Loop over signed, zero, negative, odd/even, and heap/nil inputs to exercise all flag & GC paths.
+(def run-all (i acc)
+  (if (<= i 0)
+    acc
+    (let* ((x (- (mod i 11) 5))
+           (y (- (mod (* i 3) 9) 4))
+           (z (mod i 4))
+           (p
+             (cond
+               ((= (mod i 3) 0) (cons i (+ i 1)))
+               ((= (mod i 3) 1) nil)
+               (t i)))
+           (d (diamond-alu x y z))
+           (nh (diamond-no-hoist p 777))
+           (tc (thread-chain (mod i 3) (mod i 2) i)))
+      (run-all (- i 1) (cons (list d nh tc) (if (= (mod i 25) 0) acc nil))))))
+
+;; Entrypoint returning deterministic structured summary for 6-way parity verification.
+(def main ()
+  (list
+    (diamond-alu -3 4 0)
+    (diamond-alu 5 5 1)
+    (diamond-alu 0 -2 7)
+    (diamond-no-hoist nil 99)
+    (diamond-no-hoist 41 99)
+    (diamond-no-hoist (cons 123 456) 99)
+    (thread-chain 0 0 10)
+    (thread-chain 0 1 10)
+    (thread-chain 1 0 10)
+    (thread-chain 1 1 10)
+    (run-all 150 nil)))

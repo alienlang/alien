@@ -154,10 +154,12 @@ def result__option_to_result[A, Err](o: Result__Option[A], e: Err) -> Result__Re
         case Result__Some(v):
             return Result__Ok(v)
 
-# Safe map lookup returning Some even when the stored value is nil, or None if absent.
+# Safe map lookup returning Some even when the stored value is nil, or None if absent;
+# uses one HAMT lookup on the common non-nil hit path and re-probes only on nil.
 def result__map_get_opt[K, V](m: dict[K, V], key: K) -> Result__Option[V]:
-    if (key in m):
-        return Result__Some(m.get(key))
+    val = m.get(key)
+    if ((not (val is None)) or (key in m)):
+        return Result__Some(val)
     else:
         return Result__None()
 

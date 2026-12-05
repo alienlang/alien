@@ -1,0 +1,54 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Regression test for AArch64 Round-12 entry loop-header shrink-wrapping (`nfr == 0` with large prologue),
+;; dead caller-saved rename-restore pruning, self-TCO back-edge re-entry, and GC64K live-root preservation.
+
+;; Large-prologue tail-recursive evaluator with fast literal early-exit, symbol split-exit, and self-TCO loop.
+(def eval-mini (expr a b c d)
+  (cond
+    ((pairp expr)
+     (let ((op (car expr))
+           (rest (cdr expr)))
+       (case op
+         (step (eval-mini (car rest) (+ a 1) (+ b 2) (+ c 3) (+ d 4)))
+         (add (+ (eval-mini (car rest) a b c d) (eval-mini (cadr rest) a b c d)))
+         (pair (cons (eval-mini (car rest) a b c d) (eval-mini (cadr rest) a b c d)))
+         (choose (if (> a b)
+                   (eval-mini (car rest) (- a 1) b c d)
+                   (eval-mini (cadr rest) a (- b 1) c d)))
+         (else (+ a b c d)))))
+    ((symbolp expr)
+     (case expr
+       (a a)
+       (b b)
+       (c c)
+       (d d)
+       (else (+ a b c d))))
+    (t expr)))
+
+;; Build nested step/add/pair/choose trees to trigger both frameless fast exits, self-TCO back-edges, and GC64K.
+(def make-chain (n leaf)
+  (if (<= n 0)
+    leaf
+    (list 'step (make-chain (- n 1) leaf))))
+
+;; Run repeated evaluations stressing literals, symbols, deep self-TCO chains, and heap allocation.
+(def stress-sw (i acc)
+  (if (<= i 0)
+    acc
+    (let* ((v-lit (eval-mini i 1 2 3 4))
+           (v-sym (eval-mini 'c i (+ i 1) (+ i 2) (+ i 3)))
+           (v-tco (eval-mini (make-chain 8 'd) i 1 2 3))
+           (v-tree (eval-mini (list 'add (make-chain 4 'a) (list 'choose (make-chain 3 'b) (list 'add 10 'c)))
+                     (mod i 5) 2 7 9))
+           (v-pair (eval-mini (list 'pair (make-chain 3 'a) (make-chain 3 99)) i 1 2 3)))
+      (stress-sw (- i 1) (+ acc v-lit v-sym v-tco v-tree (car v-pair) (cdr v-pair))))))
+
+;; Entrypoint returning deterministic results for 6-way parity (`x64 == a64` across `-O1`/`-O2`/`GC64K`).
+(def main ()
+  (list
+    (eval-mini 42 1 2 3 4)
+    (eval-mini nil 1 2 3 4)
+    (eval-mini 'a 10 20 30 40)
+    (eval-mini 'z 10 20 30 40)
+    (eval-mini (make-chain 12 'd) 1 2 3 4)
+    (stress-sw 250 0)))

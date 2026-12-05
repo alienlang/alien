@@ -430,7 +430,7 @@ function xaAcrA64ClearIr(): unknown {
   const __th_13 = xaAcrA64ClearPairs(0n, 32n, __th_12);
   const __th_14 = cons([sym("lbl"), "rt_acr_clear_tc"], __th_13);
   const __th_15 = cons([sym("ret")], __th_14);
-  const __th_16 = xaAcrA64ClearPairs(0n, 14n, __th_15);
+  const __th_16 = xaAcrA64ClearPairs(0n, 16n, __th_15);
   return cons([sym("lbl"), "rt_acr_clear_desc"], __th_16);
 }
 

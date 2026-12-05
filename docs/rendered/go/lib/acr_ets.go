@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 27 fns, 3 structs | 17 effectful]
+// [Alien pure view (go) | 38 fns, 3 structs | 24 effectful]
 // effects: spawn=1
 package acr_ets
 
@@ -112,7 +112,16 @@ func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alMapGetOr(m any, k any, d any) any {
+	mp, ok := m.(map[any]any)
+	if !ok {
+		panic("map-get-or: expected map")
+	}
+	if v, found := mp[k]; found {
+		return v
+	}
+	return d
+}
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -133,7 +142,7 @@ func alRecvTimeout(ms int64) any { _ = ms; return nil }
 
 // module acr_ets
 
-// export: etstable, etsshardcmd, etsshardreply, ets-new, ets-put, ets-get, ets-has, ets-del, ets-update-counter, ets-size, ets-keys, ets-delete-table
+// export: etstable, etsshardcmd, etsshardreply, ets-new, ets-put, ets-get, ets-has, ets-del, ets-get-many, ets-put-many, ets-update-counter, ets-size, ets-keys, ets-delete-table
 
 // Reply messages sent from a shard actor back to the calling actor.
 type EtsShardReply interface {
@@ -173,6 +182,13 @@ type EtsReplyKeys struct {
 }
 
 func (EtsReplyKeys) isEtsShardReply() {}
+
+type EtsReplyMany struct {
+	Ref int64
+	Entries []struct{ Head string; Tail string }
+}
+
+func (EtsReplyMany) isEtsShardReply() {}
 
 type EtsReplyErr struct {
 	Ref int64
@@ -248,6 +264,24 @@ type EtsCmdKeys struct {
 }
 
 func (EtsCmdKeys) isEtsShardCmd() {}
+
+type EtsCmdGetMany struct {
+	Keys []string
+	ReplyTo AlPid[EtsShardReply]
+	Ref int64
+	Deadline int64
+}
+
+func (EtsCmdGetMany) isEtsShardCmd() {}
+
+type EtsCmdPutMany struct {
+	Entries []struct{ Head string; Tail string }
+	ReplyTo AlPid[EtsShardReply]
+	Ref int64
+	Deadline int64
+}
+
+func (EtsCmdPutMany) isEtsShardCmd() {}
 
 type EtsCmdStop struct{}
 
@@ -363,6 +397,33 @@ func etsExpiredP(deadline int64) bool {
 	return ((deadline > 0) && (sysTimeNs() > deadline))
 }
 
+// Collect only present keys without a separate membership probe.
+// local
+func etsReadEntries(data map[string]string, keys []string, acc []struct{ Head string; Tail string }) []struct{ Head string; Tail string } {
+	if (keys == nil) {
+		return acc
+	} else {
+		key := alHead(keys)
+		value := alMapGetOr(data, key, nil)
+		return etsReadEntries(
+			data,
+			alTail(keys),
+			func() any { if (value == nil) { return acc }; return alCons(alCons(key, value), acc) }(),
+		)
+	}
+}
+
+// Apply writes in list order so later duplicate keys win.
+// local
+func etsWriteEntries(data map[string]string, entries []struct{ Head string; Tail string }) map[string]string {
+	if (entries == nil) {
+		return data
+	} else {
+		entry := alHead(entries)
+		return etsWriteEntries(alPut(data, alHead(entry), alTail(entry)), alTail(entries))
+	}
+}
+
 // Shard actor recv-match TCO loop managing one partition of the key-value table.
 // local
 // !caps: (!io !actors)
@@ -398,10 +459,7 @@ func etsShardLoop(data map[string]string) AlSym {
 		if alTruthy(etsExpiredP(dl)) {
 			_ = nil
 		} else {
-			send(
-				from,
-				EtsReplyVal{Ref: ref, Val: func() any { if alHas(data, key) { return alGet(data, key) }; return nil }()},
-			)
+			send(from, EtsReplyVal{Ref: ref, Val: alMapGetOr(data, key, nil)})
 		}
 		return etsShardLoop(data)
 	}
@@ -452,10 +510,7 @@ func etsShardLoop(data map[string]string) AlSym {
 		if alTruthy(etsExpiredP(dl)) {
 			return etsShardLoop(data)
 		} else {
-			res := etsCounterAdd(
-				func() any { if alHas(data, key) { return alGet(data, key) }; return nil }(),
-				delta,
-			)
+			res := etsCounterAdd(alMapGetOr(data, key, nil), delta)
 			if symbolp(res) {
 				send(from, EtsReplyErr{Ref: ref, Reason: res})
 				return etsShardLoop(data)
@@ -493,6 +548,39 @@ func etsShardLoop(data map[string]string) AlSym {
 			send(from, EtsReplyKeys{Ref: ref, Ks: mapKeys(data)})
 		}
 		return etsShardLoop(data)
+	}
+	if __xar_v, ok := __xar_msg.(EtsCmdGetMany); ok {
+		keys := __xar_v.Keys
+		_ = keys
+		from := __xar_v.ReplyTo
+		_ = from
+		ref := __xar_v.Ref
+		_ = ref
+		dl := __xar_v.Deadline
+		_ = dl
+		if alTruthy(etsExpiredP(dl)) {
+			_ = nil
+		} else {
+			send(from, EtsReplyMany{Ref: ref, Entries: etsReadEntries(data, keys, nil)})
+		}
+		return etsShardLoop(data)
+	}
+	if __xar_v, ok := __xar_msg.(EtsCmdPutMany); ok {
+		entries := __xar_v.Entries
+		_ = entries
+		from := __xar_v.ReplyTo
+		_ = from
+		ref := __xar_v.Ref
+		_ = ref
+		dl := __xar_v.Deadline
+		_ = dl
+		if alTruthy(etsExpiredP(dl)) {
+			return etsShardLoop(data)
+		} else {
+			data1 := etsWriteEntries(data, entries)
+			send(from, EtsReplyOk{Ref: ref})
+			return etsShardLoop(data1)
+		}
 	}
 	if _, ok := __xar_msg.(EtsCmdStop); ok {
 		return alSym("stopped")
@@ -572,6 +660,9 @@ func etsFlushStale() bool {
 			return etsFlushStale()
 		}
 		if _, ok := __xar_m.(EtsReplyKeys); ok {
+			return etsFlushStale()
+		}
+		if _, ok := __xar_m.(EtsReplyMany); ok {
 			return etsFlushStale()
 		}
 		if _, ok := __xar_m.(EtsReplyErr); ok {
@@ -713,6 +804,163 @@ func etsUpdateCounter(tbl EtsTable, key string, delta int64) *int64 {
 			}
 		}
 		panic("non-exhaustive")
+	}
+}
+
+// Group keys by shard; a read does not need to preserve input order.
+// local
+func etsGroupKeys(keys []string, n int64, groups map[int64][]string) map[int64][]string {
+	if (keys == nil) {
+		return groups
+	} else {
+		key := alHead(keys)
+		idx := etsHashKey(key, n)
+		return etsGroupKeys(alTail(keys), n, alPut(groups, idx, alCons(key, alMapGetOr(groups, idx, nil))))
+	}
+}
+
+// Accumulate writes in reverse input order. Reverse each group before sending.
+// local
+func etsGroupEntries(entries []struct{ Head string; Tail string }, n int64, groups map[int64][]struct{ Head string; Tail string }) map[int64][]struct{ Head string; Tail string } {
+	if (entries == nil) {
+		return groups
+	} else {
+		entry := alHead(entries)
+		idx := etsHashKey(alHead(entry), n)
+		return etsGroupEntries(
+			alTail(entries),
+			n,
+			alPut(groups, idx, alCons(entry, alMapGetOr(groups, idx, nil))),
+		)
+	}
+}
+
+// Bound each wait against the same batch deadline with the scalar reply grace period.
+// local
+// !caps: !io
+func etsBatchWait(deadline int64) int64 {
+	left := alWrap((alWrap((deadline + 2000000000)) - sysTimeNs()))
+	if (left <= 0) {
+		return 0
+	} else {
+		return alWrap((alWrap(alDiv(left, 1000000)) + 1))
+	}
+}
+
+// Send one read batch per populated shard before awaiting any responses.
+// local
+// !caps: !actors
+func etsSendReads(shards []AlPid[EtsShardCmd], idx int64, groups map[int64][]string, me AlPid[EtsShardReply], ref int64, deadline int64) bool {
+	if (shards == nil) {
+		return true
+	} else {
+		keys := alMapGetOr(groups, idx, nil)
+		if (keys == nil) {
+			_ = nil
+		} else {
+			send(alHead(shards), EtsCmdGetMany{Keys: keys, ReplyTo: me, Ref: ref, Deadline: deadline})
+		}
+		return etsSendReads(alTail(shards), alWrap((idx + 1)), groups, me, ref, deadline)
+	}
+}
+
+// Send each populated shard one ordered write batch.
+// local
+// !caps: !actors
+func etsSendWrites(shards []AlPid[EtsShardCmd], idx int64, groups map[int64][]struct{ Head string; Tail string }, me AlPid[EtsShardReply], ref int64, deadline int64) bool {
+	if (shards == nil) {
+		return true
+	} else {
+		entries := alMapGetOr(groups, idx, nil)
+		if (entries == nil) {
+			_ = nil
+		} else {
+			send(
+				alHead(shards),
+				EtsCmdPutMany{Entries: reverse(entries), ReplyTo: me, Ref: ref, Deadline: deadline},
+			)
+		}
+		return etsSendWrites(alTail(shards), alWrap((idx + 1)), groups, me, ref, deadline)
+	}
+}
+
+// Merge shard replies as they arrive, discarding partial read results on timeout.
+// local
+// !caps: (!io !actors)
+func etsAwaitReads(n int64, ref int64, deadline int64, acc map[string]string) *map[string]string {
+	if (n == 0) {
+		return acc
+	} else {
+		__xar_msg := alRecvTimeout(etsBatchWait(deadline)) // recv-match
+		if __xar_msg == nil {
+			return nil
+		} else {
+			__xar_m := alAt(__xar_msg, 1)
+			if __xar_v, ok := __xar_m.(EtsReplyMany); ok {
+				r2 := __xar_v.Ref
+				_ = r2
+				entries := __xar_v.Entries
+				_ = entries
+				if (r2 == ref) {
+					return etsAwaitReads(alWrap((n - 1)), ref, deadline, etsWriteEntries(acc, entries))
+				}
+			}
+			panic("non-exhaustive")
+		}
+	}
+}
+
+// Acknowledge success only after every destination shard completes its batch.
+// local
+// !caps: (!io !actors)
+func etsAwaitWrites(n int64, ref int64, deadline int64) bool {
+	if (n == 0) {
+		return true
+	} else {
+		__xar_msg := alRecvTimeout(etsBatchWait(deadline)) // recv-match
+		if __xar_msg == nil {
+			return nil
+		} else {
+			__xar_m := alAt(__xar_msg, 1)
+			if __xar_v, ok := __xar_m.(EtsReplyOk); ok {
+				r2 := __xar_v.Ref
+				_ = r2
+				if (r2 == ref) {
+					return etsAwaitWrites(alWrap((n - 1)), ref, deadline)
+				}
+			}
+			panic("non-exhaustive")
+		}
+	}
+}
+
+// Read one snapshot per occupied shard, omitting missing keys. Return nil on reply timeout.
+// !caps: (!io !actors)
+func etsGetMany(tbl EtsTable, keys []string) *map[string]string {
+	if (keys == nil) {
+		return map[any]any{}
+	} else {
+		groups := etsGroupKeys(keys, etstableNShards(tbl), map[any]any{})
+		_flushed := etsFlushStale()
+		ref := sysTimeNs()
+		deadline := alWrap((ref + alWrap((etsTimeoutMs() * 1000000))))
+		etsSendReads(etstableShards(tbl), 0, groups, self(), ref, deadline)
+		return etsAwaitReads(alLen(groups), ref, deadline, map[any]any{})
+	}
+}
+
+// Write independently across shards; last duplicate wins. Failure may leave partial writes.
+// !caps: (!io !actors)
+func etsPutMany(tbl EtsTable, entries []struct{ Head string; Tail string }) bool {
+	if (entries == nil) {
+		return true
+	} else {
+		groups := etsGroupEntries(entries, etstableNShards(tbl), map[any]any{})
+		_flushed := etsFlushStale()
+		ref := sysTimeNs()
+		deadline := alWrap((ref + alWrap((etsTimeoutMs() * 1000000))))
+		etsSendWrites(etstableShards(tbl), 0, groups, self(), ref, deadline)
+		return etsAwaitWrites(alLen(groups), ref, deadline)
 	}
 }
 

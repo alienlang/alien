@@ -656,107 +656,104 @@ func xaAcrCFullManifest() any {
 }
 
 // Compile user forms with the bundled ACR green-actor runtime into a packed static ELF64 binary.
-// Rejects JIT-host programs fail-closed, runs audit/rewrite + preemption poll pass, live-lowers the
-// validated ACR runtime manifest, tree-shakes stock runtime via merged refs, verifies every user
-// function post-RA CFG when preempt-p is truthy, and emits extended static .data.
+// Runs the shared ACR front half (stage 1, fail-closed JIT-host rejection, audit/rewrite + preemption poll pass),
+// live-lowers only the reachable routines of the validated ACR runtime manifest, tree-shakes stock runtime via
+// merged refs, verifies every user function post-RA CFG when preempt-p is truthy, and emits extended static .data.
 // local
 // !caps: (!jit !io !try)
 func xaAcrCompileUserForms(forms any, o2P any, preemptP any) any {
-	s1 := xaAirM4bStage1User(forms, "all", true, true, o2P)
-	topFn := nth(0, s1)
-	fnLblMap0 := nth(1, s1)
-	cmod0b := nth(2, s1)
-	dataMap := nth(3, s1)
-	lmod0 := nth(4, s1)
-	usesJitP := nth(5, s1)
-	bcloRefs0 := nth(6, s1)
-	if alTruthy(usesJitP) {
-		panic("acr-compile: JIT-host compilation is not supported by the ACR runtime")
+	fr := xaAcrFront(
+		forms,
+		o2P,
+		preemptP,
+		"acr-compile: JIT-host compilation is not supported by the ACR runtime",
+	)
+	topFn := nth(0, fr)
+	fnLblMap0 := nth(1, fr)
+	cmod0b := nth(2, fr)
+	dataMap := nth(3, fr)
+	lmod1 := nth(4, fr)
+	bcloRefs1 := nth(5, fr)
+	fnLblMap := xaAcrParBcloFnLbls(xaAcrReactorBcloFnLbls(xaAcrDioBcloFnLbls(xaAcrRtBcloFnLbls(fnLblMap0))))
+	man := xaAcrCFullManifest()
+	manifest := xaAcrPrepareManifest(man)
+	stockRaw := alTail(manifest)
+	vr := alHead(manifest)
+	if (!alTruthy(xaAcrOkP(vr))) {
+		panic(alTail(vr))
+	} else if (!(xaAcrManBridgeMap(man) == nil)) {
+		panic("acr-compile: unexpected bridge-map in bundled ACR runtime manifest")
 	} else {
-		passRes := xaAcrAuditAndRewriteMod(lmod0, cmod0b, bcloRefs0, preemptP)
-		lmod1 := nth(0, passRes)
-		bcloRefs1 := nth(1, passRes)
-		fnLblMap := xaAcrParBcloFnLbls(xaAcrReactorBcloFnLbls(xaAcrDioBcloFnLbls(xaAcrRtBcloFnLbls(fnLblMap0))))
-		man := xaAcrCFullManifest()
-		manifest := xaAcrPrepareManifest(man)
-		stockRaw := alTail(manifest)
-		vr := alHead(manifest)
-		if (!alTruthy(xaAcrOkP(vr))) {
-			panic(alTail(vr))
-		} else if (!(xaAcrManBridgeMap(man) == nil)) {
-			panic("acr-compile: unexpected bridge-map in bundled ACR runtime manifest")
+		vv := alTail(vr)
+		optData := nth(0, vv)
+		optRforms0 := nth(1, vv)
+		optSigs := nth(2, vv)
+		optLbls := nth(3, vv)
+		asmNorm := nth(4, vv)
+		dataNorm0 := nth(5, vv)
+		userLfuncs := xaAirModFuncs(lmod1)
+		uRefs0 := xaAirRtShakeScanModFns(userLfuncs, nil)
+		optUserRefs := func() any { if (bcloRefs1 == nil) { return uRefs0 }; return xaRevPrepend(bcloRefs1, uRefs0) }()
+		asmOptRefs := xaAcrScanX64AsmRefs(asmNorm, nil)
+		shaken := xaAcrShakeOptBundle(optRforms0, dataNorm0, asmOptRefs, optUserRefs, fnLblMap, "x86-64")
+		optRforms := nth(0, shaken)
+		dataNorm := nth(1, shaken)
+		mergedSigs := xaAcrMergeMap(optSigs, nth(2, stockRaw))
+		mergedLbls := xaAcrMergeMap(optLbls, nth(3, stockRaw))
+		optFns0 := xaAirRtLowerRoutines(optRforms, "x86-64", mergedSigs)
+		optFns := xaAirLFixEffectsOpts(optFns0, true)
+		_asmOk := xaAcrCCheckAsmCalls(optFns, xaAcrManAsmRoots(man))
+		optLmod := xaAirMkMod(xaAcrManName(man), optData, optFns, []any{"privileged"})
+		ver := xaAcrVerifyModPar(optLmod, true)
+		if (nth(0, ver) == nil) {
+			panic(alCat("acr-compile: optional AIR verification failed: ", xaBeX64JoinErrs(nth(1, ver))))
 		} else {
-			vv := alTail(vr)
-			optData := nth(0, vv)
-			optRforms0 := nth(1, vv)
-			optSigs := nth(2, vv)
-			optLbls := nth(3, vv)
-			asmNorm := nth(4, vv)
-			dataNorm0 := nth(5, vv)
-			userLfuncs := xaAirModFuncs(lmod1)
-			uRefs0 := xaAirRtShakeScanModFns(userLfuncs, nil)
-			optUserRefs := func() any { if (bcloRefs1 == nil) { return uRefs0 }; return xaRevPrepend(bcloRefs1, uRefs0) }()
-			asmOptRefs := xaAcrScanX64AsmRefs(asmNorm, nil)
-			shaken := xaAcrShakeOptBundle(optRforms0, dataNorm0, asmOptRefs, optUserRefs, fnLblMap, "x86-64")
-			optRforms := nth(0, shaken)
-			dataNorm := nth(1, shaken)
-			mergedSigs := xaAcrMergeMap(optSigs, nth(2, stockRaw))
-			mergedLbls := xaAcrMergeMap(optLbls, nth(3, stockRaw))
-			optFns0 := xaAirRtLowerRoutines(optRforms, "x86-64", mergedSigs)
-			optFns := xaAirLFixEffectsOpts(optFns0, true)
-			_asmOk := xaAcrCCheckAsmCalls(optFns, xaAcrManAsmRoots(man))
-			optLmod := xaAirMkMod(xaAcrManName(man), optData, optFns, []any{"privileged"})
-			ver := xaAirVerifyModOpts(optLmod, true)
-			if (nth(0, ver) == nil) {
-				panic(alCat("acr-compile: optional AIR verification failed: ", xaBeX64JoinErrs(nth(1, ver))))
-			} else {
-				uRefs1 := xaAirRtShakeScanModFns(optFns, uRefs0)
-				asmRefs := xaAcrRtStockAsmRefs()
-				uRefs := func() any { if (asmRefs == nil) { return uRefs1 }; return xaAppendFast(asmRefs, uRefs1) }()
-				s2 := xaAirM4bStage2RtFromRefs(uRefs, cmod0b, nil, bcloRefs1, nil, nil)
-				cmod0d := nth(0, s2)
-				sst2 := nth(1, s2)
-				bcloRefs := nth(2, s2)
-				optDm := xaBeX64BuildDataMapLoop(optData, map[any]any{})
-				opr := xaAcrCCompileOptFns(optFns, optData, mergedLbls, optDm, cmod0d, sst2)
-				cmodOpt := xaCmodUpd(alHead(opr), _code, nil)
-				sstOpt0 := alTail(opr)
-				sstOpt := func() any { if (asmNorm == nil) { return sstOpt0 }; return xaStreamAddIr(asmNorm, 4194304, sstOpt0) }()
-				fSp := xaAirSplitTopFn(userLfuncs, topFn, xaCmodXcmfuns(cmodOpt), nil, nil)
-				fpr := xaAcrCCompileUserFns(
-					alHead(fSp),
-					xaAirModData(lmod1),
-					fnLblMap,
-					dataMap,
-					cmodOpt,
-					o2P,
-					preemptP,
-					sstOpt,
-					0,
-				)
-				cmod1 := xaCmodUpd(nth(0, fpr), _code, nil)
-				sst3 := nth(1, fpr)
-				tpr := xaAcrCCompileTopFns(
-					alTail(fSp),
-					fnLblMap,
-					dataMap,
-					cmod1,
-					o2P,
-					preemptP,
-					xaAirRaTargetX64(),
-					nil,
-					nth(2, fpr),
-				)
-				ipr := xaAirM4bCompileInitProgram(nth(0, tpr), topFn, sst3)
-				modf := alHead(ipr)
-				sstf := xaAirStreamIrs(nth(1, tpr), alTail(ipr))
-				bcloRefsF := xaAirM4bMergeBclos(bcloRefs, xaAirRtCollectBcloRefs(nil, modf))
-				rtdata0 := xaAirM4bRtDataOpts(bcloRefsF, nil)
-				mf := nth(2, tpr)
-				rtdata := func() any { if (dataNorm == nil) { return rtdata0 }; return xaAppendFast(rtdata0, alCons([]any{xaOpId("align8")}, xaAcrCPatchMaxFrame(dataNorm, mf, nil))) }()
-				udata := xaBuildUserData(modf)
-				return xaStreamFinishElfOpts(sstf, rtdata, udata, 0, nil)
-			}
+			uRefs1 := xaAirRtShakeScanModFns(optFns, uRefs0)
+			asmRefs := xaAcrRtStockAsmRefs()
+			uRefs := func() any { if (asmRefs == nil) { return uRefs1 }; return xaAppendFast(asmRefs, uRefs1) }()
+			s2 := xaAirM4bStage2RtFromRefs(uRefs, cmod0b, nil, bcloRefs1, nil, nil)
+			cmod0d := nth(0, s2)
+			sst2 := nth(1, s2)
+			bcloRefs := nth(2, s2)
+			optDm := xaBeX64BuildDataMapLoop(optData, map[any]any{})
+			opr := xaAcrCCompileOptFns(optFns, optData, mergedLbls, optDm, cmod0d, sst2)
+			cmodOpt := xaCmodUpd(alHead(opr), _code, nil)
+			sstOpt0 := alTail(opr)
+			sstOpt := func() any { if (asmNorm == nil) { return sstOpt0 }; return xaStreamAddIr(asmNorm, 4194304, sstOpt0) }()
+			fSp := xaAirSplitTopFn(userLfuncs, topFn, xaCmodXcmfuns(cmodOpt), nil, nil)
+			fpr := xaAcrCCompileUserFns(
+				alHead(fSp),
+				xaAirModData(lmod1),
+				fnLblMap,
+				dataMap,
+				cmodOpt,
+				o2P,
+				preemptP,
+				sstOpt,
+				0,
+			)
+			cmod1 := xaCmodUpd(nth(0, fpr), _code, nil)
+			sst3 := nth(1, fpr)
+			tpr := xaAcrCCompileTopFns(
+				alTail(fSp),
+				fnLblMap,
+				dataMap,
+				cmod1,
+				o2P,
+				preemptP,
+				xaAirRaTargetX64(),
+				nil,
+				nth(2, fpr),
+			)
+			ipr := xaAirM4bCompileInitProgram(nth(0, tpr), topFn, sst3)
+			modf := alHead(ipr)
+			sstf := xaAirStreamIrs(nth(1, tpr), alTail(ipr))
+			bcloRefsF := xaAirM4bMergeBclos(bcloRefs, xaAirRtCollectBcloRefs(nil, modf))
+			rtdata0 := xaAirM4bRtDataOpts(bcloRefsF, nil)
+			mf := nth(2, tpr)
+			rtdata := func() any { if (dataNorm == nil) { return rtdata0 }; return xaAppendFast(rtdata0, alCons([]any{xaOpId("align8")}, xaAcrCPatchMaxFrame(dataNorm, mf, nil))) }()
+			udata := xaBuildUserData(modf)
+			return xaStreamFinishElfOpts(sstf, rtdata, udata, 0, nil)
 		}
 	}
 }

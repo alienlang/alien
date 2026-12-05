@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 415 fns, 12 structs | 61 effectful]
+# [Alien pure view (python) | 430 fns, 12 structs | 63 effectful]
 # effects: spawn=3
 from __future__ import annotations
 from dataclasses import dataclass
@@ -69,7 +69,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_tls
 
-# export: tlsconnection, acr-tls-self-check, x25519-scalarmult, x25519-base, chacha20-block, chacha20-encrypt, poly1305-mac, aead-encrypt, aead-decrypt, aes128-gcm-encrypt, aes128-gcm-decrypt, hkdf-extract, hkdf-expand, hkdf-expand-label, derive-secret, ed25519-sign, ed25519-verify, sha512, ecdsa-p256-verify, ecdsa-p256-sign, ecdsa-p256-public-key, rsa-pss-sha256-verify, rsa-pkcs1-sha256-verify, acr-tls-hostname-match, acr-tls-parse-pem, acr-tls-load-system-ca, acr-tls-parse-ec-key, acr-tls-self-signed-cert, acr-tls-cert-pubkey, acr-tls-connect, acr-tls-connect-pinned, acr-tls-connect-ca, acr-tls-connect-opts, acr-tls-accept, acr-tls-accept-opts, acr-tls-accept-fd, acr-tls-read, acr-tls-write, acr-tls-close, acr-tls-key-update, acr-tls-update-owed, acr-tls-cipher, acr-tls-alpn, acr-tls-peer-cert, acr-https-start, acr-https-port, acr-https-stop, acr-https-get, acr-https-get-pinned, acr-https-get-ca, acr-https-request, acr-https-request-pinned, acr-https-request-ca
+# export: tlsconnection, acr-tls-self-check, x25519-scalarmult, x25519-base, chacha20-block, chacha20-encrypt, poly1305-mac, aead-encrypt, aead-decrypt, aes128-gcm-encrypt, aes128-gcm-decrypt, hkdf-extract, hkdf-expand, hkdf-expand-label, derive-secret, ed25519-sign, ed25519-verify, sha512, ecdsa-p256-verify, ecdsa-p256-sign, ecdsa-p256-public-key, rsa-pss-sha256-verify, rsa-pkcs1-sha256-verify, acr-tls-hostname-match, acr-tls-parse-pem, acr-tls-load-system-ca, acr-tls-parse-ec-key, acr-tls-self-signed-cert, acr-tls-cert-pubkey, acr-tls-connect, acr-tls-connect-pinned, acr-tls-connect-ca, acr-tls-connect-opts, acr-tls-accept, acr-tls-accept-opts, acr-tls-accept-fd, acr-tls-read, acr-tls-write, acr-tls-close, tlsservercfg, acr-tls-server-cfg-opts, acr-tls-accept-fd-opts, acr-tls-key-update, acr-tls-update-owed, acr-tls-cipher, acr-tls-alpn, acr-tls-peer-cert, acr-https-start, acr-https-port, acr-https-stop, acr-https-get, acr-https-get-pinned, acr-https-get-ca, acr-https-request, acr-https-request-pinned, acr-https-request-ca
 
 import acr_net
 
@@ -264,15 +264,46 @@ def acr_tls__encode_ipv6_groups(gs: list[int], acc: list[str]) -> str:
     else:
         return acr_tls__encode_ipv6_groups(tail(gs), cons(acr_tls__bytes_u16_be(head(gs)), acc))
 
-# Parse an RFC 4291 IPv6 literal (supporting :: compression and optional brackets) to 16 bytes, or nil.
+# Format a 16-bit value as four lowercase hex digits (one IPv6 group).
+# local
+def acr_tls__ipv6_hex16(v: int) -> str:
+    return (acr_tls__ipv6_nibble_char(((v >> 12) & 15)) + acr_tls__ipv6_nibble_char(((v >> 8) & 15)) + acr_tls__ipv6_nibble_char(((v >> 4) & 15)) + acr_tls__ipv6_nibble_char((v & 15)))
+
+# Index of the last ":" in s at or before byte i, or -1.
+# local
+def acr_tls__ipv6_last_colon(s: str, i: int) -> int:
+    if (i < 0):
+        return -1
+    elif al_num_eq(al_at(s, i), 58):
+        return i
+    else:
+        return acr_tls__ipv6_last_colon(s, al_wrap((i - 1)))
+
+# Rewrite the RFC 4291 section 2.2 trailing dotted quad (x:x:x:x:x:x:d.d.d.d, e.g. ::ffff:127.0.0.1) as its two
+# 16-bit groups. Returns s unchanged when it has no dot, and "" (never a valid literal) when the text after the
+# last colon is not a canonical IPv4 literal.
+# local
+def acr_tls__ipv6_expand_dotted_tail(s: str) -> str:
+    if (bytes_find_byte(s, 0, 46) < 0):
+        return s
+    else:
+        c = acr_tls__ipv6_last_colon(s, al_wrap((al_len(s) - 1)))
+        v4 = (None if (c < 0) else acr_tls__parse_ipv4_bytes(al_sub(s, al_wrap((c + 1)), al_len(s))))
+        if (v4 is None):
+            return ""
+        else:
+            return (al_sub(s, 0, al_wrap((c + 1))) + acr_tls__ipv6_hex16((al_wrap((al_at(v4, 0) << 8)) | al_at(v4, 1))) + ":" + acr_tls__ipv6_hex16((al_wrap((al_at(v4, 2) << 8)) | al_at(v4, 3))))
+
+# Parse an RFC 4291 IPv6 literal (supporting :: compression, a trailing dotted-quad IPv4 part and optional
+# brackets) to 16 bytes, or nil.
 # local
 def acr_tls__parse_ipv6_bytes(s0: str) -> str | None:
     n0 = al_len(s0)
-    s = (
+    s = acr_tls__ipv6_expand_dotted_tail((
         al_sub(s0, 1, al_wrap((n0 - 1)))
         if ((n0 >= 2) and al_num_eq(al_at(s0, 0), 91) and al_num_eq(al_at(s0, al_wrap((n0 - 1))), 93))
         else s0
-    )
+    ))
     n = al_len(s)
     dpos = string_find(s, "::", 0)
     if (dpos < 0):
@@ -310,20 +341,47 @@ def acr_tls__hostname_ip_literal(s: str) -> bool:
         )
     )
 
-# Match one RFC 6125 DNS identity (exact or single left-most wildcard), rejecting IP literals and NULs.
+# Drop one trailing root dot from an absolute DNS name; RFC 6125 compares names without it.
 # local
-def acr_tls__hostname_dns_pattern_match(host: str, pattern: str) -> bool:
-    if (al_num_eq(al_len(host), 0) or
-        al_num_eq(al_len(pattern), 0) or
+def acr_tls__dns_strip_root_dot(s: str) -> str:
+    if ((al_len(s) > 0) and al_num_eq(al_at(s, al_wrap((al_len(s) - 1))), 46)):
+        return al_sub(s, 0, al_wrap((al_len(s) - 1)))
+    else:
+        return s
+
+# Return t if DNS name s is empty or has an empty label (a leading or trailing dot, or two adjacent dots).
+# local
+def acr_tls__dns_empty_label_p(s: str) -> bool:
+    return (
+        al_bool(al_num_eq(al_len(s), 0)) or
+        (
+            al_bool(al_num_eq(al_at(s, 0), 46)) or
+            (
+                al_bool(al_num_eq(al_at(s, al_wrap((al_len(s) - 1))), 46)) or
+                al_bool((string_find(s, "..", 0) >= 0))
+            )
+        )
+    )
+
+# Match one RFC 6125 DNS identity after dropping one trailing root dot from each side: an exact name, or a
+# single left-most "*" label standing for one non-empty host label over a suffix of at least two labels.
+# Empty labels, NULs, IP literals (as host or pattern), a "*" in the host and any other "*" never match.
+# local
+def acr_tls__hostname_dns_pattern_match(host0: str, pattern0: str) -> bool:
+    host = acr_tls__dns_strip_root_dot(host0)
+    pattern = acr_tls__dns_strip_root_dot(pattern0)
+    if (al_truthy(acr_tls__dns_empty_label_p(host)) or
+        al_truthy(acr_tls__dns_empty_label_p(pattern)) or
         (bytes_find_byte(host, 0, 0) >= 0) or
         (bytes_find_byte(pattern, 0, 0) >= 0) or
+        (bytes_find_byte(host, 0, 42) >= 0) or
         al_truthy(acr_tls__hostname_ip_literal(host)) or
         al_truthy(acr_tls__hostname_ip_literal(pattern))):
         return None
     elif (not ((al_len(pattern) > 2) and
         al_num_eq(al_at(pattern, 0), 42) and
         al_num_eq(al_at(pattern, 1), 46))):
-        return acr_tls__dns_equal(host, pattern)
+        return (acr_tls__dns_equal(host, pattern) if (bytes_find_byte(pattern, 0, 42) < 0) else None)
     else:
         suffix = al_sub(pattern, 1, al_len(pattern))
         dot2 = bytes_find_byte(suffix, 1, 46)
@@ -331,14 +389,18 @@ def acr_tls__hostname_dns_pattern_match(host: str, pattern: str) -> bool:
         return (
             (
                 (
-                    acr_tls__dns_equal(al_sub(host, split, al_len(host)), suffix)
-                    if al_num_eq(al_wrap((al_len(host) - split)), al_len(suffix))
+                    (
+                        acr_tls__dns_equal(al_sub(host, split, al_len(host)), suffix)
+                        if al_num_eq(al_wrap((al_len(host) - split)), al_len(suffix))
+                        else None
+                    )
+                    if (split > 0)
                     else None
                 )
-                if (split > 0)
+                if (dot2 >= 0)
                 else None
             )
-            if (dot2 >= 0)
+            if (bytes_find_byte(suffix, 0, 42) < 0)
             else None
         )
 
@@ -573,16 +635,21 @@ def acr_tls__u16_be_at(s: str, i: int) -> int:
 def acr_tls__u24_be_at(s: str, i: int) -> int:
     return (al_wrap((al_at(s, i) << 16)) | (al_wrap((al_at(s, al_wrap((i + 1))) << 8)) | al_at(s, al_wrap((i + 2)))))
 
-# Ed25519 scalar reduction uses exact local arithmetic and crosses function boundaries as bytes.
-# Each macro evaluates its input once; field arithmetic itself uses bounded fixnums.
-# macro
-def acr_tls__exact_to_bytes32(value):
-    return [sym("let*"), [[sym("number#"), value], [sym("radix#"), 18446744073709551616], [sym("hi#"), [sym("/"), sym("number#"), sym("radix#")]], [sym("hi2#"), [sym("/"), sym("hi#"), sym("radix#")]]], [sym("cat"), [sym("bytes-u64"), [sym("mod"), sym("number#"), sym("radix#")]], [sym("bytes-u64"), [sym("mod"), sym("hi#"), sym("radix#")]], [sym("bytes-u64"), [sym("mod"), sym("hi2#"), sym("radix#")]], [sym("bytes-u64"), [sym("/"), sym("hi2#"), sym("radix#")]]]]
+# Encode the exact integer written in decimal text as 32 little-endian bytes. Ed25519 scalar reduction uses exact
+# local arithmetic and crosses function boundaries as decimal text or bytes (strict typing has no BigInt type).
+# local
+def acr_tls__decimal_to_le32(dec: str) -> str:
+    number = al_int(dec)
+    radix = 18446744073709551616
+    hi = al_div(number, radix)
+    hi2 = al_div(hi, radix)
+    return (bytes_u64((number % radix)) + bytes_u64((hi % radix)) + bytes_u64((hi2 % radix)) + bytes_u64(al_div(hi2, radix)))
 
-# Load four exact little-endian words, without introducing a fixnum guard on the result.
-# macro
-def acr_tls__bytes32_to_exact(value):
-    return [sym("let"), [[sym("input#"), value], [sym("radix#"), 18446744073709551616]], [sym("+"), [sym("bytes-u64-at"), sym("input#"), 0], [sym("*"), sym("radix#"), [sym("+"), [sym("bytes-u64-at"), sym("input#"), 8], [sym("*"), sym("radix#"), [sym("+"), [sym("bytes-u64-at"), sym("input#"), 16], [sym("*"), sym("radix#"), [sym("bytes-u64-at"), sym("input#"), 24]]]]]]]]
+# Decode four exact little-endian words as decimal text, without introducing a fixnum guard on the value.
+# local
+def acr_tls__le32_decimal(input: str) -> str:
+    radix = 18446744073709551616
+    return str((bytes_u64_at(input, 0) + (radix * (bytes_u64_at(input, 8) + (radix * (bytes_u64_at(input, 16) + (radix * bytes_u64_at(input, 24))))))))
 
 # Mask a fixnum to the low 32 bits.
 # local
@@ -897,31 +964,116 @@ def acr_tls__x25519_base(k: str) -> str:
     base9 = (bytes_byte(9) + acr_tls__zero_bytes(31))
     return acr_tls__x25519_scalarmult(k, base9)
 
-# Update one ChaCha20 quarter-round in a uniquely owned, packed state.
+# Run the remaining ChaCha20 double rounds (r of 10 done) on the sixteen state words held in locals, then return
+# the mixed words as one vector. Every quarter-round step is inline word arithmetic (a + b mod 2^32, then the
+# xor and the 32-bit rotation of u32-rotl), with no calls or state-vector updates.
 # local
-def acr_tls__qr_state(s: Annotated[list[int], 16], a: int, b: int, c: int, d: int) -> Annotated[list[int], 16]:
-    x = al_vec_ref(s, a)
-    y = al_vec_ref(s, b)
-    z = al_vec_ref(s, c)
-    w = al_vec_ref(s, d)
-    x_2 = acr_tls__u32_plus_(x, y)
-    w_2 = acr_tls__u32_rotl((w ^ x_2), 16)
-    z_2 = acr_tls__u32_plus_(z, w_2)
-    y_2 = acr_tls__u32_rotl((y ^ z_2), 12)
-    x_3 = acr_tls__u32_plus_(x_2, y_2)
-    w_3 = acr_tls__u32_rotl((w_2 ^ x_3), 8)
-    z_3 = acr_tls__u32_plus_(z_2, w_3)
-    y_3 = acr_tls__u32_rotl((y_2 ^ z_3), 7)
-    return i64_vec_set(i64_vec_set(i64_vec_set(i64_vec_set(s, a, x_3), b, y_3), c, z_3), d, w_3)
+def acr_tls__cc20_rounds(r: int, x0: int, x1: int, x2: int, x3: int, x4: int, x5: int, x6: int, x7: int, x8: int, x9: int, x10: int, x11: int, x12: int, x13: int, x14: int, x15: int) -> Annotated[list[int], 16]:
+    if al_num_eq(r, 10):
+        return [x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15]
+    else:
+        x0_2 = (al_wrap((x0 + x4)) & 4294967295)
+        x12_2 = (x12 ^ x0_2)
+        x12_3 = ((al_wrap((x12_2 << 16)) | (x12_2 >> 16)) & 4294967295)
+        x8_2 = (al_wrap((x8 + x12_3)) & 4294967295)
+        x4_2 = (x4 ^ x8_2)
+        x4_3 = ((al_wrap((x4_2 << 12)) | (x4_2 >> 20)) & 4294967295)
+        x0_3 = (al_wrap((x0_2 + x4_3)) & 4294967295)
+        x12_4 = (x12_3 ^ x0_3)
+        x12_5 = ((al_wrap((x12_4 << 8)) | (x12_4 >> 24)) & 4294967295)
+        x8_3 = (al_wrap((x8_2 + x12_5)) & 4294967295)
+        x4_4 = (x4_3 ^ x8_3)
+        x4_5 = ((al_wrap((x4_4 << 7)) | (x4_4 >> 25)) & 4294967295)
+        x1_2 = (al_wrap((x1 + x5)) & 4294967295)
+        x13_2 = (x13 ^ x1_2)
+        x13_3 = ((al_wrap((x13_2 << 16)) | (x13_2 >> 16)) & 4294967295)
+        x9_2 = (al_wrap((x9 + x13_3)) & 4294967295)
+        x5_2 = (x5 ^ x9_2)
+        x5_3 = ((al_wrap((x5_2 << 12)) | (x5_2 >> 20)) & 4294967295)
+        x1_3 = (al_wrap((x1_2 + x5_3)) & 4294967295)
+        x13_4 = (x13_3 ^ x1_3)
+        x13_5 = ((al_wrap((x13_4 << 8)) | (x13_4 >> 24)) & 4294967295)
+        x9_3 = (al_wrap((x9_2 + x13_5)) & 4294967295)
+        x5_4 = (x5_3 ^ x9_3)
+        x5_5 = ((al_wrap((x5_4 << 7)) | (x5_4 >> 25)) & 4294967295)
+        x2_2 = (al_wrap((x2 + x6)) & 4294967295)
+        x14_2 = (x14 ^ x2_2)
+        x14_3 = ((al_wrap((x14_2 << 16)) | (x14_2 >> 16)) & 4294967295)
+        x10_2 = (al_wrap((x10 + x14_3)) & 4294967295)
+        x6_2 = (x6 ^ x10_2)
+        x6_3 = ((al_wrap((x6_2 << 12)) | (x6_2 >> 20)) & 4294967295)
+        x2_3 = (al_wrap((x2_2 + x6_3)) & 4294967295)
+        x14_4 = (x14_3 ^ x2_3)
+        x14_5 = ((al_wrap((x14_4 << 8)) | (x14_4 >> 24)) & 4294967295)
+        x10_3 = (al_wrap((x10_2 + x14_5)) & 4294967295)
+        x6_4 = (x6_3 ^ x10_3)
+        x6_5 = ((al_wrap((x6_4 << 7)) | (x6_4 >> 25)) & 4294967295)
+        x3_2 = (al_wrap((x3 + x7)) & 4294967295)
+        x15_2 = (x15 ^ x3_2)
+        x15_3 = ((al_wrap((x15_2 << 16)) | (x15_2 >> 16)) & 4294967295)
+        x11_2 = (al_wrap((x11 + x15_3)) & 4294967295)
+        x7_2 = (x7 ^ x11_2)
+        x7_3 = ((al_wrap((x7_2 << 12)) | (x7_2 >> 20)) & 4294967295)
+        x3_3 = (al_wrap((x3_2 + x7_3)) & 4294967295)
+        x15_4 = (x15_3 ^ x3_3)
+        x15_5 = ((al_wrap((x15_4 << 8)) | (x15_4 >> 24)) & 4294967295)
+        x11_3 = (al_wrap((x11_2 + x15_5)) & 4294967295)
+        x7_4 = (x7_3 ^ x11_3)
+        x7_5 = ((al_wrap((x7_4 << 7)) | (x7_4 >> 25)) & 4294967295)
+        x0_4 = (al_wrap((x0_3 + x5_5)) & 4294967295)
+        x15_6 = (x15_5 ^ x0_4)
+        x15_7 = ((al_wrap((x15_6 << 16)) | (x15_6 >> 16)) & 4294967295)
+        x10_4 = (al_wrap((x10_3 + x15_7)) & 4294967295)
+        x5_6 = (x5_5 ^ x10_4)
+        x5_7 = ((al_wrap((x5_6 << 12)) | (x5_6 >> 20)) & 4294967295)
+        x0_5 = (al_wrap((x0_4 + x5_7)) & 4294967295)
+        x15_8 = (x15_7 ^ x0_5)
+        x15_9 = ((al_wrap((x15_8 << 8)) | (x15_8 >> 24)) & 4294967295)
+        x10_5 = (al_wrap((x10_4 + x15_9)) & 4294967295)
+        x5_8 = (x5_7 ^ x10_5)
+        x5_9 = ((al_wrap((x5_8 << 7)) | (x5_8 >> 25)) & 4294967295)
+        x1_4 = (al_wrap((x1_3 + x6_5)) & 4294967295)
+        x12_6 = (x12_5 ^ x1_4)
+        x12_7 = ((al_wrap((x12_6 << 16)) | (x12_6 >> 16)) & 4294967295)
+        x11_4 = (al_wrap((x11_3 + x12_7)) & 4294967295)
+        x6_6 = (x6_5 ^ x11_4)
+        x6_7 = ((al_wrap((x6_6 << 12)) | (x6_6 >> 20)) & 4294967295)
+        x1_5 = (al_wrap((x1_4 + x6_7)) & 4294967295)
+        x12_8 = (x12_7 ^ x1_5)
+        x12_9 = ((al_wrap((x12_8 << 8)) | (x12_8 >> 24)) & 4294967295)
+        x11_5 = (al_wrap((x11_4 + x12_9)) & 4294967295)
+        x6_8 = (x6_7 ^ x11_5)
+        x6_9 = ((al_wrap((x6_8 << 7)) | (x6_8 >> 25)) & 4294967295)
+        x2_4 = (al_wrap((x2_3 + x7_5)) & 4294967295)
+        x13_6 = (x13_5 ^ x2_4)
+        x13_7 = ((al_wrap((x13_6 << 16)) | (x13_6 >> 16)) & 4294967295)
+        x8_4 = (al_wrap((x8_3 + x13_7)) & 4294967295)
+        x7_6 = (x7_5 ^ x8_4)
+        x7_7 = ((al_wrap((x7_6 << 12)) | (x7_6 >> 20)) & 4294967295)
+        x2_5 = (al_wrap((x2_4 + x7_7)) & 4294967295)
+        x13_8 = (x13_7 ^ x2_5)
+        x13_9 = ((al_wrap((x13_8 << 8)) | (x13_8 >> 24)) & 4294967295)
+        x8_5 = (al_wrap((x8_4 + x13_9)) & 4294967295)
+        x7_8 = (x7_7 ^ x8_5)
+        x7_9 = ((al_wrap((x7_8 << 7)) | (x7_8 >> 25)) & 4294967295)
+        x3_4 = (al_wrap((x3_3 + x4_5)) & 4294967295)
+        x14_6 = (x14_5 ^ x3_4)
+        x14_7 = ((al_wrap((x14_6 << 16)) | (x14_6 >> 16)) & 4294967295)
+        x9_4 = (al_wrap((x9_3 + x14_7)) & 4294967295)
+        x4_6 = (x4_5 ^ x9_4)
+        x4_7 = ((al_wrap((x4_6 << 12)) | (x4_6 >> 20)) & 4294967295)
+        x3_5 = (al_wrap((x3_4 + x4_7)) & 4294967295)
+        x14_8 = (x14_7 ^ x3_5)
+        x14_9 = ((al_wrap((x14_8 << 8)) | (x14_8 >> 24)) & 4294967295)
+        x9_5 = (al_wrap((x9_4 + x14_9)) & 4294967295)
+        x4_8 = (x4_7 ^ x9_5)
+        x4_9 = ((al_wrap((x4_8 << 7)) | (x4_8 >> 25)) & 4294967295)
+        return acr_tls__cc20_rounds(al_wrap((r + 1)), x0_5, x1_5, x2_5, x3_5, x4_9, x5_9, x6_9, x7_9, x8_5, x9_5, x10_5, x11_5, x12_9, x13_9, x14_9, x15_9)
 
-# Pack constants, key, counter and nonce into the RFC 8439 layout.
+# Pack the eight key words and three nonce words of an RFC 8439 block input once per message.
 # local
-def acr_tls__chacha20_init_state(key: str, counter: int, nonce: str) -> Annotated[list[int], 16]:
-    return list([
-        1634760805,
-        857760878,
-        2036477234,
-        1797285236,
+def acr_tls__cc20_key_words(key: str, nonce: str) -> Annotated[list[int], 11]:
+    return [
         bytes_u32_at(key, 0),
         bytes_u32_at(key, 4),
         bytes_u32_at(key, 8),
@@ -930,40 +1082,115 @@ def acr_tls__chacha20_init_state(key: str, counter: int, nonce: str) -> Annotate
         bytes_u32_at(key, 20),
         bytes_u32_at(key, 24),
         bytes_u32_at(key, 28),
-        counter,
         bytes_u32_at(nonce, 0),
         bytes_u32_at(nonce, 4),
         bytes_u32_at(nonce, 8)
-    ])
+    ]
 
-# Apply ten column/diagonal double rounds without allocating intermediate states.
+# Mix block ctr of the packed key/nonce words kn through the 20 rounds (constants, key, counter, nonce layout).
 # local
-def acr_tls__chacha20_rounds(r: int, s: Annotated[list[int], 16]) -> Annotated[list[int], 16]:
-    if al_num_eq(r, 10):
-        return s
-    else:
-        s_2: Annotated[list[int], 16] = acr_tls__qr_state(s, 0, 4, 8, 12)
-        s_3: Annotated[list[int], 16] = acr_tls__qr_state(s_2, 1, 5, 9, 13)
-        s_4: Annotated[list[int], 16] = acr_tls__qr_state(s_3, 2, 6, 10, 14)
-        s_5: Annotated[list[int], 16] = acr_tls__qr_state(s_4, 3, 7, 11, 15)
-        s_6: Annotated[list[int], 16] = acr_tls__qr_state(s_5, 0, 5, 10, 15)
-        s_7: Annotated[list[int], 16] = acr_tls__qr_state(s_6, 1, 6, 11, 12)
-        s_8: Annotated[list[int], 16] = acr_tls__qr_state(s_7, 2, 7, 8, 13)
-        s_9: Annotated[list[int], 16] = acr_tls__qr_state(s_8, 3, 4, 9, 14)
-        return acr_tls__chacha20_rounds(al_wrap((r + 1)), s_9)
+def acr_tls__cc20_mix(kn: Annotated[list[int], 11], ctr: int) -> Annotated[list[int], 16]:
+    return acr_tls__cc20_rounds(0, 1634760805, 857760878, 2036477234, 1797285236, al_at(kn, 0), al_at(kn, 1), al_at(kn, 2), al_at(kn, 3), al_at(kn, 4), al_at(kn, 5), al_at(kn, 6), al_at(kn, 7), ctr, al_at(kn, 8), al_at(kn, 9), al_at(kn, 10))
 
-# Add the initial state back into the mixed state and serialize little-endian.
+# Serialize one keystream block little-endian: every mixed word m[i] plus its input word (the feed-forward).
 # local
-def acr_tls__chacha20_serialize(init: Annotated[list[int], 16], mixed: Annotated[list[int], 16], i: int, acc: list[str]) -> str:
-    if al_num_eq(i, 16):
-        return bytes_concat(reverse(acc))
-    else:
-        return acr_tls__chacha20_serialize(init, mixed, al_wrap((i + 1)), cons(bytes_u32(acr_tls__u32_plus_(al_vec_ref(init, i), al_vec_ref(mixed, i))), acc))
+def acr_tls__cc20_block_bytes(m: Annotated[list[int], 16], kn: Annotated[list[int], 11], ctr: int) -> str:
+    return bytes_concat(
+        [
+            bytes_u32((al_wrap((al_at(m, 0) + 1634760805)) & 4294967295)),
+            bytes_u32((al_wrap((al_at(m, 1) + 857760878)) & 4294967295)),
+            bytes_u32((al_wrap((al_at(m, 2) + 2036477234)) & 4294967295)),
+            bytes_u32((al_wrap((al_at(m, 3) + 1797285236)) & 4294967295)),
+            bytes_u32((al_wrap((al_at(m, 4) + al_at(kn, 0))) & 4294967295)),
+            bytes_u32((al_wrap((al_at(m, 5) + al_at(kn, 1))) & 4294967295)),
+            bytes_u32((al_wrap((al_at(m, 6) + al_at(kn, 2))) & 4294967295)),
+            bytes_u32((al_wrap((al_at(m, 7) + al_at(kn, 3))) & 4294967295)),
+            bytes_u32((al_wrap((al_at(m, 8) + al_at(kn, 4))) & 4294967295)),
+            bytes_u32((al_wrap((al_at(m, 9) + al_at(kn, 5))) & 4294967295)),
+            bytes_u32((al_wrap((al_at(m, 10) + al_at(kn, 6))) & 4294967295)),
+            bytes_u32((al_wrap((al_at(m, 11) + al_at(kn, 7))) & 4294967295)),
+            bytes_u32((al_wrap((al_at(m, 12) + ctr)) & 4294967295)),
+            bytes_u32((al_wrap((al_at(m, 13) + al_at(kn, 8))) & 4294967295)),
+            bytes_u32((al_wrap((al_at(m, 14) + al_at(kn, 9))) & 4294967295)),
+            bytes_u32((al_wrap((al_at(m, 15) + al_at(kn, 10))) & 4294967295))
+        ]
+    )
+
+# XOR the full 64-byte block of data at off with the keystream of mixed words m, pushing the 16 output words onto
+# the reversed chunk list acc in wire order (the same words chacha20-xor-block emits for a full block).
+# local
+def acr_tls__cc20_xor_full(data: str, off: int, m: Annotated[list[int], 16], kn: Annotated[list[int], 11], ctr: int, acc: list[str]) -> list[str]:
+    __th_1 = acc
+    __th_2 = cons(
+        bytes_u32((bytes_u32_at(data, off) ^ (al_wrap((al_at(m, 0) + 1634760805)) & 4294967295))),
+        __th_1
+    )
+    __th_3 = cons(
+        bytes_u32((bytes_u32_at(data, al_wrap((off + 4))) ^ (al_wrap((al_at(m, 1) + 857760878)) & 4294967295))),
+        __th_2
+    )
+    __th_4 = cons(
+        bytes_u32((bytes_u32_at(data, al_wrap((off + 8))) ^ (al_wrap((al_at(m, 2) + 2036477234)) & 4294967295))),
+        __th_3
+    )
+    __th_5 = cons(
+        bytes_u32((bytes_u32_at(data, al_wrap((off + 12))) ^ (al_wrap((al_at(m, 3) + 1797285236)) & 4294967295))),
+        __th_4
+    )
+    __th_6 = cons(
+        bytes_u32((bytes_u32_at(data, al_wrap((off + 16))) ^ (al_wrap((al_at(m, 4) + al_at(kn, 0))) & 4294967295))),
+        __th_5
+    )
+    __th_7 = cons(
+        bytes_u32((bytes_u32_at(data, al_wrap((off + 20))) ^ (al_wrap((al_at(m, 5) + al_at(kn, 1))) & 4294967295))),
+        __th_6
+    )
+    __th_8 = cons(
+        bytes_u32((bytes_u32_at(data, al_wrap((off + 24))) ^ (al_wrap((al_at(m, 6) + al_at(kn, 2))) & 4294967295))),
+        __th_7
+    )
+    __th_9 = cons(
+        bytes_u32((bytes_u32_at(data, al_wrap((off + 28))) ^ (al_wrap((al_at(m, 7) + al_at(kn, 3))) & 4294967295))),
+        __th_8
+    )
+    __th_10 = cons(
+        bytes_u32((bytes_u32_at(data, al_wrap((off + 32))) ^ (al_wrap((al_at(m, 8) + al_at(kn, 4))) & 4294967295))),
+        __th_9
+    )
+    __th_11 = cons(
+        bytes_u32((bytes_u32_at(data, al_wrap((off + 36))) ^ (al_wrap((al_at(m, 9) + al_at(kn, 5))) & 4294967295))),
+        __th_10
+    )
+    __th_12 = cons(
+        bytes_u32((bytes_u32_at(data, al_wrap((off + 40))) ^ (al_wrap((al_at(m, 10) + al_at(kn, 6))) & 4294967295))),
+        __th_11
+    )
+    __th_13 = cons(
+        bytes_u32((bytes_u32_at(data, al_wrap((off + 44))) ^ (al_wrap((al_at(m, 11) + al_at(kn, 7))) & 4294967295))),
+        __th_12
+    )
+    __th_14 = cons(
+        bytes_u32((bytes_u32_at(data, al_wrap((off + 48))) ^ (al_wrap((al_at(m, 12) + ctr)) & 4294967295))),
+        __th_13
+    )
+    __th_15 = cons(
+        bytes_u32((bytes_u32_at(data, al_wrap((off + 52))) ^ (al_wrap((al_at(m, 13) + al_at(kn, 8))) & 4294967295))),
+        __th_14
+    )
+    __th_16 = cons(
+        bytes_u32((bytes_u32_at(data, al_wrap((off + 56))) ^ (al_wrap((al_at(m, 14) + al_at(kn, 9))) & 4294967295))),
+        __th_15
+    )
+    return cons(
+        bytes_u32((bytes_u32_at(data, al_wrap((off + 60))) ^ (al_wrap((al_at(m, 15) + al_at(kn, 10))) & 4294967295))),
+        __th_16
+    )
 
 # Produce a block after the caller has checked key, nonce and counter bounds.
 # local
 def acr_tls__chacha20_block_core(key: str, counter: int, nonce: str) -> str:
-    return acr_tls__chacha20_serialize(acr_tls__chacha20_init_state(key, counter, nonce), acr_tls__chacha20_rounds(0, acr_tls__chacha20_init_state(key, counter, nonce)), 0, None)
+    kn = acr_tls__cc20_key_words(key, nonce)
+    return acr_tls__cc20_block_bytes(acr_tls__cc20_mix(kn, counter), kn, counter)
 
 # Check the IETF key and nonce sizes and that the last block cannot wrap the 32-bit counter.
 # local
@@ -996,19 +1223,22 @@ def acr_tls__chacha20_xor_block(data: str, block: str, off: int, i: int, n: int,
     else:
         return acr_tls__chacha20_xor_block(data, block, al_wrap((off + 1)), al_wrap((i + 1)), n, cons(bytes_byte((al_at(data, off) ^ al_at(block, i))), acc))
 
-# Encrypt/decrypt without slicing or copying each input block.
+# Encrypt/decrypt without slicing or copying each input block: full blocks XOR straight from the mixed words,
+# and only a short final block is serialized first.
 # local
-def acr_tls__chacha20_stream(key: str, ctr: int, nonce: str, data: str, off: int, acc: list[str]) -> str:
+def acr_tls__chacha20_stream(kn: Annotated[list[int], 11], ctr: int, data: str, off: int, acc: list[str]) -> str:
     rem = al_wrap((al_len(data) - off))
     if (rem <= 0):
         return bytes_concat(reverse(acc))
+    elif (rem >= 64):
+        return acr_tls__chacha20_stream(kn, al_wrap((ctr + 1)), data, al_wrap((off + 64)), acr_tls__cc20_xor_full(data, off, acr_tls__cc20_mix(kn, ctr), kn, ctr, acc))
     else:
-        return acr_tls__chacha20_stream(key, al_wrap((ctr + 1)), nonce, data, al_wrap((off + 64)), acr_tls__chacha20_xor_block(data, acr_tls__chacha20_block_core(key, ctr, nonce), off, 0, (rem if (rem < 64) else 64), acc))
+        return bytes_concat(reverse(acr_tls__chacha20_xor_block(data, acr_tls__cc20_block_bytes(acr_tls__cc20_mix(kn, ctr), kn, ctr), off, 0, rem, acc)))
 
 # Encrypt/decrypt a stream without ever reusing block counter zero on overflow.
 def acr_tls__chacha20_encrypt(key: str, counter: int, nonce: str, plaintext: str) -> str:
     if al_truthy(acr_tls__chacha20_inputs_ok(key, counter, nonce, al_len(plaintext))):
-        return acr_tls__chacha20_stream(key, counter, nonce, plaintext, 0, None)
+        return acr_tls__chacha20_stream(acr_tls__cc20_key_words(key, nonce), counter, plaintext, 0, None)
     else:
         raise RuntimeError("Invalid ChaCha20 key, nonce or counter range")
 
@@ -1816,11 +2046,6 @@ def acr_tls__ed_d() -> AcrTls__Field:
         83981
     ])
 
-# Ed25519 group order L.
-# macro
-def acr_tls__ed_l():
-    return 7237005577332262213973186563042994240857116359379907606001950938285454250989
-
 # Ed25519 base point y coordinate (4/5 mod p).
 # local
 def acr_tls__ed_by() -> AcrTls__Field:
@@ -2036,7 +2261,7 @@ def acr_tls__ed_scalarmult(scalar: str, tbl: Annotated[list[int], 960], secret: 
 def acr_tls__ed_window_self_check() -> bool:
     tbl = acr_tls__ed_table(acr_tls__ed_b())
     k = (bytes_u64(-1) + bytes_u64(81985529216486895) + acr_tls__zero_bytes(15) + bytes_byte(15))
-    lb = acr_tls__exact_to_bytes32(acr_tls__ed_l())
+    lb = acr_tls__decimal_to_le32("7237005577332262213973186563042994240857116359379907606001950938285454250989")
     return (
         al_equal(acr_tls__ed_encode_point(acr_tls__ed_scalarmult(k, tbl, True)), acr_tls__ed_encode_point(acr_tls__ed_scalarmult(k, tbl, None))) and
         al_equal(acr_tls__ed_encode_point(acr_tls__ed_scalarmult(lb, tbl, True)), acr_tls__ed_encode_point(acr_tls__ed_identity()))
@@ -2103,7 +2328,7 @@ def acr_tls__ed25519_pubkey(seed: str) -> str:
 # Reduce the 64-byte little-endian hash modulo the group order.
 # local
 def acr_tls__ed_hash_to_scalar(h: str) -> str:
-    return acr_tls__exact_to_bytes32(((acr_tls__bytes32_to_exact(al_sub(h, 0, 32)) + (115792089237316195423570985008687907853269984665640564039457584007913129639936 * acr_tls__bytes32_to_exact(al_sub(h, 32, 64)))) % acr_tls__ed_l()))
+    return acr_tls__decimal_to_le32(str(((al_int(acr_tls__le32_decimal(al_sub(h, 0, 32))) + (115792089237316195423570985008687907853269984665640564039457584007913129639936 * al_int(acr_tls__le32_decimal(al_sub(h, 32, 64))))) % 7237005577332262213973186563042994240857116359379907606001950938285454250989)))
 
 # Sign a message with Ed25519 (returns 64-byte signature). Both secret scalar multiplications
 # share one base-point table and use the masked fixed-window lookup, so no table read depends on a key bit.
@@ -2121,7 +2346,7 @@ def acr_tls__ed25519_sign(seed: str, msg: str) -> str:
         r_enc = acr_tls__ed_encode_point(acr_tls__ed_scalarmult(r_sc, btbl, True))
         k_hash = acr_tls__sha512((r_enc + pub + msg))
         k = acr_tls__ed_hash_to_scalar(k_hash)
-        sv = acr_tls__exact_to_bytes32(((acr_tls__bytes32_to_exact(r_sc) + (acr_tls__bytes32_to_exact(k) * acr_tls__bytes32_to_exact(a))) % acr_tls__ed_l()))
+        sv = acr_tls__decimal_to_le32(str(((al_int(acr_tls__le32_decimal(r_sc)) + (al_int(acr_tls__le32_decimal(k)) * al_int(acr_tls__le32_decimal(a)))) % 7237005577332262213973186563042994240857116359379907606001950938285454250989)))
         return (r_enc + sv)
 
 # Three dedicated doublings detect pure torsion without a 256-step multiplication or affine encoding.
@@ -2153,7 +2378,7 @@ def acr_tls__ed25519_verify(pub: str, msg: str, sig: str) -> bool:
         return None
     else:
         sv = al_sub(sig, 32, 64)
-        if (acr_tls__bytes32_to_exact(sv) >= acr_tls__ed_l()):
+        if (al_int(acr_tls__le32_decimal(sv)) >= 7237005577332262213973186563042994240857116359379907606001950938285454250989):
             return None
         else:
             r_bytes = al_sub(sig, 0, 32)
@@ -2191,11 +2416,6 @@ def acr_tls__be_to_decimal_loop(s: str, i: int, v: str) -> str:
     else:
         return acr_tls__be_to_decimal_loop(s, al_wrap((i + 1)), acr_tls__decimal_mul_byte_loop(v, al_wrap((al_len(v) - 1)), al_at(s, i), ""))
 
-# Decode an unsigned big-endian value inside its caller, preserving BigInt promotion.
-# macro
-def acr_tls__be_to_int(value):
-    return [sym("int"), [sym("be-to-decimal-loop"), value, 0, "0"]]
-
 # Emit fixed-width bytes while carrying the exact value as a decimal string.
 # local
 def acr_tls__int_string_to_be_loop(v: str, n: int, acc: list[str]) -> str:
@@ -2205,11 +2425,6 @@ def acr_tls__int_string_to_be_loop(v: str, n: int, acc: list[str]) -> str:
         number = al_int(v)
         return acr_tls__int_string_to_be_loop(str(al_div(number, 256)), al_wrap((n - 1)), cons(bytes_byte(al_int((number % 256))), acc))
 
-# Encode an unsigned local exact integer without imposing an i64 function guard.
-# macro
-def acr_tls__int_to_be(value, count):
-    return [sym("int-string-to-be-loop"), [sym("str"), value], count, None]
-
 # Count significant bits while carrying the exact value as decimal text.
 # local
 def acr_tls__int_bit_length(v: str, n: int) -> int:
@@ -2218,21 +2433,6 @@ def acr_tls__int_bit_length(v: str, n: int) -> int:
         return n
     else:
         return acr_tls__int_bit_length(str(al_div(number, 2)), al_wrap((n + 1)))
-
-# NIST P-256 field prime.
-# macro
-def acr_tls__p256_p():
-    return 115792089210356248762697446949407573530086143415290314195533631308867097853951
-
-# NIST P-256 subgroup order.
-# macro
-def acr_tls__p256_n():
-    return 115792089210356248762697446949407573529996955224135760342422259061068512044369
-
-# Reduce a local exact integer to its canonical P-256 field representative.
-# macro
-def acr_tls__p256_mod(value):
-    return [sym("mod"), value, [sym("p256-p")]]
 
 # Binary modular exponentiation with exact state serialized across recursive calls.
 # local
@@ -2246,32 +2446,13 @@ def acr_tls__mod_pow_loop(base_str: str, exp_str: str, m_str: str, acc_str: str)
     else:
         return acr_tls__mod_pow_loop(str(((base * base) % m)), str(al_div(exp, 2)), m_str, str((((acc * base) % m) if al_num_eq((exp % 2), 1) else acc)))
 
-# Raise a value modulo m without applying an i64 guard to exact operands.
-# macro
-def acr_tls__mod_pow(base, exp, modulus):
-    return [sym("int"), [sym("mod-pow-loop"), [sym("str"), [sym("mod"), base, modulus]], [sym("str"), exp], [sym("str"), modulus], "1"]]
-
-# Jacobian P-256 point. Decimal coordinates keep BigInts out of typed fields.
+# Jacobian P-256 point. Decimal coordinates keep BigInts out of typed fields: each function parses the coordinates
+# it needs into local exact integers and binds the field prime p (115792...) or the group order n locally.
 @dataclass(frozen=True)
 class AcrTls__P256Point:
     x: str
     y: str
     z: str
-
-# Read a serialized Jacobian x coordinate as a local exact integer.
-# macro
-def acr_tls__p256_x(point):
-    return [sym("int"), [sym("p256point-x"), point]]
-
-# Read a serialized Jacobian y coordinate as a local exact integer.
-# macro
-def acr_tls__p256_y(point):
-    return [sym("int"), [sym("p256point-y"), point]]
-
-# Read a serialized Jacobian z coordinate as a local exact integer.
-# macro
-def acr_tls__p256_z(point):
-    return [sym("int"), [sym("p256point-z"), point]]
 
 # Return the P-256 identity point.
 # local
@@ -2281,50 +2462,54 @@ def acr_tls__p256_infinity() -> AcrTls__P256Point:
 # Double a Jacobian point using the a=-3 formulas from SEC 1.
 # local
 def acr_tls__p256_double(p: AcrTls__P256Point) -> AcrTls__P256Point:
-    if (al_num_eq(acr_tls__p256_z(p), 0) or al_num_eq(acr_tls__p256_y(p), 0)):
+    y = al_int(acr_tls__p256point_y(p))
+    z = al_int(acr_tls__p256point_z(p))
+    if (al_num_eq(z, 0) or al_num_eq(y, 0)):
         return acr_tls__p256_infinity()
     else:
-        x = acr_tls__p256_x(p)
-        y = acr_tls__p256_y(p)
-        z = acr_tls__p256_z(p)
-        yy = acr_tls__p256_mod((y * y))
-        yyyy = acr_tls__p256_mod((yy * yy))
-        zz = acr_tls__p256_mod((z * z))
-        s = acr_tls__p256_mod((4 * (x * yy)))
-        m = acr_tls__p256_mod((3 * (acr_tls__p256_mod((x - zz)) * acr_tls__p256_mod((x + zz)))))
-        nx = acr_tls__p256_mod(((m * m) - (2 * s)))
-        ny = acr_tls__p256_mod(((m * acr_tls__p256_mod((s - nx))) - (8 * yyyy)))
-        nz = acr_tls__p256_mod((2 * (y * z)))
+        pp = 115792089210356248762697446949407573530086143415290314195533631308867097853951
+        x = al_int(acr_tls__p256point_x(p))
+        yy = ((y * y) % pp)
+        yyyy = ((yy * yy) % pp)
+        zz = ((z * z) % pp)
+        s = ((4 * (x * yy)) % pp)
+        m = ((3 * (((x - zz) % pp) * ((x + zz) % pp))) % pp)
+        nx = (((m * m) - (2 * s)) % pp)
+        ny = (((m * ((s - nx) % pp)) - (8 * yyyy)) % pp)
+        nz = ((2 * (y * z)) % pp)
         return acr_tls__make_p256point(str(nx), str(ny), str(nz))
 
 # Add two Jacobian points, handling identity, equality and opposite points explicitly.
 # local
 def acr_tls__p256_add(p: AcrTls__P256Point, q: AcrTls__P256Point) -> AcrTls__P256Point:
-    if al_num_eq(acr_tls__p256_z(p), 0):
+    pz = al_int(acr_tls__p256point_z(p))
+    qz = al_int(acr_tls__p256point_z(q))
+    if al_num_eq(pz, 0):
         return q
-    elif al_num_eq(acr_tls__p256_z(q), 0):
+    elif al_num_eq(qz, 0):
         return p
     else:
-        z1z1 = acr_tls__p256_mod((acr_tls__p256_z(p) * acr_tls__p256_z(p)))
-        z2z2 = acr_tls__p256_mod((acr_tls__p256_z(q) * acr_tls__p256_z(q)))
-        u1 = acr_tls__p256_mod((acr_tls__p256_x(p) * z2z2))
-        u2 = acr_tls__p256_mod((acr_tls__p256_x(q) * z1z1))
-        s1 = acr_tls__p256_mod((acr_tls__p256_y(p) * (acr_tls__p256_z(q) * z2z2)))
-        s2 = acr_tls__p256_mod((acr_tls__p256_y(q) * (acr_tls__p256_z(p) * z1z1)))
+        pp = 115792089210356248762697446949407573530086143415290314195533631308867097853951
+        z1z1 = ((pz * pz) % pp)
+        z2z2 = ((qz * qz) % pp)
+        u1 = ((al_int(acr_tls__p256point_x(p)) * z2z2) % pp)
+        u2 = ((al_int(acr_tls__p256point_x(q)) * z1z1) % pp)
+        s1 = ((al_int(acr_tls__p256point_y(p)) * (qz * z2z2)) % pp)
+        s2 = ((al_int(acr_tls__p256point_y(q)) * (pz * z1z1)) % pp)
         if al_num_eq(u1, u2):
             if al_num_eq(s1, s2):
                 return acr_tls__p256_double(p)
             else:
                 return acr_tls__p256_infinity()
         else:
-            h = acr_tls__p256_mod((u2 - u1))
-            r = acr_tls__p256_mod((s2 - s1))
-            hh = acr_tls__p256_mod((h * h))
-            hhh = acr_tls__p256_mod((h * hh))
-            v = acr_tls__p256_mod((u1 * hh))
-            nx = acr_tls__p256_mod((((r * r) - hhh) - (2 * v)))
-            ny = acr_tls__p256_mod(((r * acr_tls__p256_mod((v - nx))) - (s1 * hhh)))
-            nz = acr_tls__p256_mod((h * (acr_tls__p256_z(p) * acr_tls__p256_z(q))))
+            h = ((u2 - u1) % pp)
+            r = ((s2 - s1) % pp)
+            hh = ((h * h) % pp)
+            hhh = ((h * hh) % pp)
+            v = ((u1 * hh) % pp)
+            nx = ((((r * r) - hhh) - (2 * v)) % pp)
+            ny = (((r * ((v - nx) % pp)) - (s1 * hhh)) % pp)
+            nz = ((h * (pz * qz)) % pp)
             return acr_tls__make_p256point(str(nx), str(ny), str(nz))
 
 # Multiply a public P-256 point with double-and-add using a serialized scalar.
@@ -2336,17 +2521,13 @@ def acr_tls__p256_mul_loop(k_str: str, p: AcrTls__P256Point, acc: AcrTls__P256Po
     else:
         return acr_tls__p256_mul_loop(str(al_div(k, 2)), acr_tls__p256_double(p), (acr_tls__p256_add(acc, p) if al_num_eq((k % 2), 1) else acc))
 
-# Multiply a P-256 point by a local exact scalar.
-# macro
-def acr_tls__p256_mul(scalar, point):
-    return [sym("p256-mul-loop"), [sym("str"), scalar], point, [sym("p256-infinity")]]
-
 # Convert a non-infinity Jacobian x coordinate to serialized affine form.
 # local
 def acr_tls__p256_affine_x(p: AcrTls__P256Point) -> str:
-    zi = acr_tls__mod_pow(acr_tls__p256_z(p), (acr_tls__p256_p() - 2), acr_tls__p256_p())
-    zi2 = acr_tls__p256_mod((zi * zi))
-    return str(acr_tls__p256_mod((acr_tls__p256_x(p) * zi2)))
+    pp = 115792089210356248762697446949407573530086143415290314195533631308867097853951
+    zi = al_int(acr_tls__mod_pow_loop(str((al_int(acr_tls__p256point_z(p)) % pp)), str((pp - 2)), str(pp), "1"))
+    zi2 = ((zi * zi) % pp)
+    return str(((al_int(acr_tls__p256point_x(p)) * zi2) % pp))
 
 # Validate and decode an uncompressed SEC1 P-256 public point.
 # local
@@ -2354,11 +2535,12 @@ def acr_tls__p256_decode_public(wire: str) -> AcrTls__P256Point | None:
     if ((not al_num_eq(al_len(wire), 65)) or (not al_num_eq(al_at(wire, 0), 4))):
         return None
     else:
-        x = acr_tls__be_to_int(al_sub(wire, 1, 33))
-        y = acr_tls__be_to_int(al_sub(wire, 33, 65))
-        if ((x >= acr_tls__p256_p()) or
-            (y >= acr_tls__p256_p()) or
-            (not al_num_eq(acr_tls__p256_mod((y * y)), acr_tls__p256_mod(((((x * x) * x) - (3 * x)) + 41058363725152142129326129780047268409114441015993725554835256314039467401291))))):
+        pp = 115792089210356248762697446949407573530086143415290314195533631308867097853951
+        x = al_int(acr_tls__be_to_decimal_loop(al_sub(wire, 1, 33), 0, "0"))
+        y = al_int(acr_tls__be_to_decimal_loop(al_sub(wire, 33, 65), 0, "0"))
+        if ((x >= pp) or
+            (y >= pp) or
+            (not al_num_eq(((y * y) % pp), (((((x * x) * x) - (3 * x)) + 41058363725152142129326129780047268409114441015993725554835256314039467401291) % pp)))):
             return None
         else:
             return acr_tls__make_p256point(str(x), str(y), "1")
@@ -2381,7 +2563,7 @@ def acr_tls__der_positive_integer(s: str, off: int, end: int) -> tuple[str, int]
                 al_num_eq((al_at(s, al_wrap((start + 1))) & 128), 0))):
             return None
         else:
-            return cons(str(acr_tls__be_to_int(al_sub(s, start, next))), next)
+            return cons(str(al_int(acr_tls__be_to_decimal_loop(al_sub(s, start, next), 0, "0"))), next)
 
 # Parse a strict ECDSA-Sig-Value SEQUENCE containing exactly canonical r and s.
 # local
@@ -2402,37 +2584,33 @@ def acr_tls__ecdsa_der_rs(sig: str) -> tuple[str, str] | None:
             else:
                 return cons(head(r), head(s))
 
-# Verify ASN.1 DER ECDSA-P256-SHA256 with strict point, scalar and integer validation.
+# Verify ASN.1 DER ECDSA-P256-SHA256 with strict point, scalar and integer validation (n is the group order).
 def acr_tls__ecdsa_p256_verify(public_key: str, msg: str, signature: str) -> bool:
     q = acr_tls__p256_decode_public(public_key)
     rs = acr_tls__ecdsa_der_rs(signature)
     if ((q is None) or (rs is None)):
         return None
     else:
+        pn = 115792089210356248762697446949407573529996955224135760342422259061068512044369
         r = al_int(head(rs))
         s = al_int(tail(rs))
-        if ((r <= 0) or (r >= acr_tls__p256_n()) or (s <= 0) or (s >= acr_tls__p256_n())):
+        if ((r <= 0) or (r >= pn) or (s <= 0) or (s >= pn)):
             return None
         else:
-            w = acr_tls__mod_pow(s, (acr_tls__p256_n() - 2), acr_tls__p256_n())
-            z = acr_tls__be_to_int(sha256(msg))
-            u1 = ((z * w) % acr_tls__p256_n())
-            u2 = ((r * w) % acr_tls__p256_n())
+            w = al_int(acr_tls__mod_pow_loop(str((s % pn)), str((pn - 2)), str(pn), "1"))
+            z = al_int(acr_tls__be_to_decimal_loop(sha256(msg), 0, "0"))
+            u1 = ((z * w) % pn)
+            u2 = ((r * w) % pn)
             g = acr_tls__make_p256point(
                 "48439561293906451759052585252797914202762949526041747995844080717082404635286",
                 "36134250956749795798585127919587881956611106672985015071877198253568414405109",
                 "1"
             )
-            rpoint = acr_tls__p256_add(acr_tls__p256_mul(u1, g), acr_tls__p256_mul(u2, q))
+            rpoint = acr_tls__p256_add(acr_tls__p256_mul_loop(str(u1), g, acr_tls__p256_infinity()), acr_tls__p256_mul_loop(str(u2), q, acr_tls__p256_infinity()))
             return (
-                al_bool((not al_num_eq(acr_tls__p256_z(rpoint), 0))) and
-                al_bool(al_num_eq((al_int(acr_tls__p256_affine_x(rpoint)) % acr_tls__p256_n()), r))
+                al_bool((not al_num_eq(al_int(acr_tls__p256point_z(rpoint)), 0))) and
+                al_bool(al_num_eq((al_int(acr_tls__p256_affine_x(rpoint)) % pn), r))
             )
-
-# 2^256: ladder scalars are shifted into [2^256, 2^257) so every signature runs 257 ladder steps.
-# macro
-def acr_tls__p256_two_256():
-    return 115792089237316195423570985008687907853269984665640564039457584007913129639936
 
 # The NIST P-256 base point G in Jacobian form.
 # local
@@ -2458,27 +2636,39 @@ def acr_tls__p256_ladder(kb: str, i: int, r0: AcrTls__P256Point, r1: AcrTls__P25
         else:
             return acr_tls__p256_ladder(kb, al_wrap((i - 1)), dbl, sum_2)
 
-# Multiply G by a secret scalar 1 <= k < n given as 32 bytes. k + n (or k + 2n) has bit 256 set and
-# is congruent to k, so the ladder length never depends on the leading zero bits of k.
+# Multiply G by a secret scalar 1 <= k < n given as 32 bytes. k + n (or k + 2n) lies in [2^256, 2^257) and is
+# congruent to k, so every signature runs 257 ladder steps whatever the leading zero bits of k (n is the order).
 # local
 def acr_tls__p256_mul_base_secret(kb: str) -> AcrTls__P256Point:
-    k1 = (acr_tls__be_to_int(kb) + acr_tls__p256_n())
-    k2 = ((k1 + acr_tls__p256_n()) if (k1 < acr_tls__p256_two_256()) else k1)
-    return acr_tls__p256_ladder(acr_tls__int_to_be(k2, 33), 255, acr_tls__p256_generator(), acr_tls__p256_double(acr_tls__p256_generator()))
+    pn = 115792089210356248762697446949407573529996955224135760342422259061068512044369
+    k1 = (al_int(acr_tls__be_to_decimal_loop(kb, 0, "0")) + pn)
+    k2 = (
+        (k1 + pn)
+        if (k1 < 115792089237316195423570985008687907853269984665640564039457584007913129639936)
+        else k1
+    )
+    return acr_tls__p256_ladder(acr_tls__int_string_to_be_loop(str(k2), 33, None), 255, acr_tls__p256_generator(), acr_tls__p256_double(acr_tls__p256_generator()))
 
-# Encode a non-infinity Jacobian point as an uncompressed 65-byte SEC1 point.
+# Encode a non-infinity Jacobian point as an uncompressed 65-byte SEC1 point (p is the field prime).
 # local
 def acr_tls__p256_encode_affine(p: AcrTls__P256Point) -> str:
-    zi = acr_tls__mod_pow(acr_tls__p256_z(p), (acr_tls__p256_p() - 2), acr_tls__p256_p())
-    zi2 = acr_tls__p256_mod((zi * zi))
-    zi3 = acr_tls__p256_mod((zi2 * zi))
-    return (bytes_byte(4) + acr_tls__int_to_be(acr_tls__p256_mod((acr_tls__p256_x(p) * zi2)), 32) + acr_tls__int_to_be(acr_tls__p256_mod((acr_tls__p256_y(p) * zi3)), 32))
+    pp = 115792089210356248762697446949407573530086143415290314195533631308867097853951
+    zi = al_int(acr_tls__mod_pow_loop(str((al_int(acr_tls__p256point_z(p)) % pp)), str((pp - 2)), str(pp), "1"))
+    zi2 = ((zi * zi) % pp)
+    zi3 = ((zi2 * zi) % pp)
+    return (bytes_byte(4) + acr_tls__int_string_to_be_loop(str(((al_int(acr_tls__p256point_x(p)) * zi2) % pp)), 32, None) + acr_tls__int_string_to_be_loop(str(((al_int(acr_tls__p256point_y(p)) * zi3) % pp)), 32, None))
 
 # A usable P-256 private scalar is exactly 32 big-endian bytes encoding 1 <= d < n.
 # local
 def acr_tls__p256_scalar_ok(d: str) -> bool:
     return (
-        (lambda v: (al_bool((v > 0)) and al_bool((v < acr_tls__p256_n()))))(acr_tls__be_to_int(d))
+        (
+            lambda v:
+                (
+                    al_bool((v > 0)) and
+                    al_bool((v < 115792089210356248762697446949407573529996955224135760342422259061068512044369))
+                )
+        )(al_int(acr_tls__be_to_decimal_loop(d, 0, "0")))
         if al_num_eq(al_len(d), 32)
         else None
     )
@@ -2503,15 +2693,16 @@ def acr_tls__der_uint32_bytes(v: str, i: int) -> str:
 # One ECDSA attempt with nonce bytes kb (1 <= k < n): DER ECDSA-Sig-Value, or nil if r or s is zero.
 # local
 def acr_tls__ecdsa_p256_sign_with(d_bytes: str, z_bytes: str, kb: str) -> str | None:
-    d = acr_tls__be_to_int(d_bytes)
-    z = acr_tls__be_to_int(z_bytes)
-    k = acr_tls__be_to_int(kb)
-    r = (al_int(acr_tls__p256_affine_x(acr_tls__p256_mul_base_secret(kb))) % acr_tls__p256_n())
-    s = ((acr_tls__mod_pow(k, (acr_tls__p256_n() - 2), acr_tls__p256_n()) * (z + (r * d))) % acr_tls__p256_n())
+    pn = 115792089210356248762697446949407573529996955224135760342422259061068512044369
+    d = al_int(acr_tls__be_to_decimal_loop(d_bytes, 0, "0"))
+    z = al_int(acr_tls__be_to_decimal_loop(z_bytes, 0, "0"))
+    k = al_int(acr_tls__be_to_decimal_loop(kb, 0, "0"))
+    r = (al_int(acr_tls__p256_affine_x(acr_tls__p256_mul_base_secret(kb))) % pn)
+    s = ((al_int(acr_tls__mod_pow_loop(str((k % pn)), str((pn - 2)), str(pn), "1")) * (z + (r * d))) % pn)
     if (al_num_eq(r, 0) or al_num_eq(s, 0)):
         return None
     else:
-        return acr_tls__der_seq((acr_tls__der_uint32_bytes(acr_tls__int_to_be(r, 32), 0) + acr_tls__der_uint32_bytes(acr_tls__int_to_be(s, 32), 0)))
+        return acr_tls__der_seq((acr_tls__der_uint32_bytes(acr_tls__int_string_to_be_loop(str(r), 32, None), 0) + acr_tls__der_uint32_bytes(acr_tls__int_string_to_be_loop(str(s), 32, None), 0)))
 
 # RFC 6979 3.2 step h for qlen = hlen = 256: T = V = HMAC_K(V); sign when 1 <= T < n and r, s are
 # nonzero, else K = HMAC_K(V || 0x00), V = HMAC_K(V) and retry (bounded; failure is astronomically rare).
@@ -2534,7 +2725,7 @@ def acr_tls__ecdsa_p256_sign(private_key: str, msg: str) -> str | None:
     if (not al_truthy(acr_tls__p256_scalar_ok(private_key))):
         return None
     else:
-        h1 = acr_tls__int_to_be((acr_tls__be_to_int(sha256(msg)) % acr_tls__p256_n()), 32)
+        h1 = acr_tls__int_string_to_be_loop(str((al_int(acr_tls__be_to_decimal_loop(sha256(msg), 0, "0")) % 115792089210356248762697446949407573529996955224135760342422259061068512044369)), 32, None)
         one = bytes_u64(72340172838076673)
         v0 = (one + one + one + one)
         k1 = hmac_sha256(acr_tls__zero_bytes(32), (v0 + bytes_byte(0) + private_key + h1))
@@ -2752,8 +2943,8 @@ def acr_tls__pss_db_prefix_ok(db: str, i: int, one: int) -> bool:
 # Recover a fixed-width RSA encoded message after checking signature range.
 # local
 def acr_tls__rsa_recover(modulus: str, exponent: int, signature: str) -> str | None:
-    n = acr_tls__be_to_int(modulus)
-    s = acr_tls__be_to_int(signature)
+    n = al_int(acr_tls__be_to_decimal_loop(modulus, 0, "0"))
+    s = al_int(acr_tls__be_to_decimal_loop(signature, 0, "0"))
     k = al_len(modulus)
     if ((k < 256) or
         (k > 512) or
@@ -2766,7 +2957,7 @@ def acr_tls__rsa_recover(modulus: str, exponent: int, signature: str) -> str | N
         (not al_num_eq((al_at(modulus, 0) & 128), 128))):
         return None
     else:
-        return acr_tls__int_to_be(acr_tls__mod_pow(s, exponent, n), k)
+        return acr_tls__int_string_to_be_loop(acr_tls__mod_pow_loop(str((s % n)), str(exponent), str(n), "1"), k, None)
 
 # Verify RSA-PSS-SHA256 with MGF1-SHA256 and the TLS-required 32-byte salt.
 def acr_tls__rsa_pss_sha256_verify(modulus: str, exponent: int, msg: str, signature: str) -> bool:
@@ -3615,7 +3806,8 @@ def acr_tls__tls_shared_secret(priv: str, peer: str) -> str | None:
 
 # Check profile invariants without sockets, random inputs, or unreproducible sequence counts.
 # Also covers the HelloRetryRequest random, maximal padded records, the masked Ed25519 window,
-# post-handshake reassembly, the HTTP reader and validators, and CertificateEntry extensions.
+# post-handshake reassembly, the HTTP reader and validators, CertificateEntry extensions, strict
+# X.509 extension DER, identity matching and the certificate validity window.
 def acr_tls__acr_tls_self_check() -> bool:
     last = acr_tls__make_word64(4294967295, 4294967294)
     spent = acr_tls__tls_seq_next(last)
@@ -3647,7 +3839,11 @@ def acr_tls__acr_tls_self_check() -> bool:
                                                                                     (
                                                                                         (
                                                                                             (
-                                                                                                (acr_tls__tls_aes_alpn_self_check() if al_truthy(acr_tls__tls_cert_msg_self_check()) else None)
+                                                                                                (
+                                                                                                    (acr_tls__x509_self_check() if al_truthy(acr_tls__tls_aes_alpn_self_check()) else None)
+                                                                                                    if al_truthy(acr_tls__tls_cert_msg_self_check())
+                                                                                                    else None
+                                                                                                )
                                                                                                 if al_truthy(acr_tls__https_self_check())
                                                                                                 else None
                                                                                             )
@@ -3883,6 +4079,187 @@ def acr_tls__tls_cert_msg_self_check() -> bool:
             al_bool((acr_tls__tls_extract_leaf_cert(acr_tls__tls_cert_msg_fixture(der, (acr_tls__bytes_u16_be(18) + acr_tls__bytes_u16_be(0)))) is None)) and
             al_bool((acr_tls__tls_extract_cert_chain(acr_tls__tls_cert_msg_fixture(der, (acr_tls__bytes_u16_be(5) + acr_tls__bytes_u16_be(0)))) is None))
         )
+    )
+
+# Decode a BasicConstraints extnValue given as a byte list, or nil when x509-parse-basic-constraints rejects it.
+# local
+def acr_tls__x509_bc_probe(bytes: list[int], acc: list[str]) -> AcrTls__X509Extensions | None:
+    if (bytes is None):
+        der = bytes_concat(reverse(acc))
+        return acr_tls__x509_parse_basic_constraints(der, 0, al_len(der), acr_tls__x509_extension_defaults())
+    else:
+        return acr_tls__x509_bc_probe(tail(bytes), cons(bytes_byte(head(bytes)), acc))
+
+# A CA certificate stub valid from nb through na, for validity-window checks.
+# local
+def acr_tls__x509_window_cert(nb: int, na: int) -> AcrTls__X509Certificate:
+    return acr_tls__make_x509certificate(
+        "",
+        "",
+        sym("none"),
+        "",
+        "",
+        "",
+        nb,
+        na,
+        "",
+        None,
+        None,
+        None,
+        True,
+        -1,
+        None,
+        None,
+        None,
+        True,
+        acr_tls__make_x509publickey(sym("none"), "", 0),
+        True
+    )
+
+# Regression checks for strict BasicConstraints DER, RFC 6125 DNS identities, dotted-quad IPv6 literals and the
+# certificate validity window under the trailing epoch clock.
+# local
+def acr_tls__x509_self_check() -> bool:
+    empty = acr_tls__x509_bc_probe([48, 0], None)
+    ca = acr_tls__x509_bc_probe([48, 3, 1, 1, 255], None)
+    ca0 = acr_tls__x509_bc_probe([48, 6, 1, 1, 255, 2, 1, 0], None)
+    v6 = acr_tls__parse_ipv6_bytes("::ffff:127.0.0.1")
+    return (
+        (
+            (
+                (
+                    (
+                        (
+                            (
+                                (
+                                    (
+                                        (
+                                            (
+                                                (
+                                                    (
+                                                        (
+                                                            (
+                                                                (
+                                                                    (
+                                                                        (
+                                                                            (
+                                                                                (
+                                                                                    (
+                                                                                        (
+                                                                                            (
+                                                                                                (
+                                                                                                    (
+                                                                                                        (
+                                                                                                            (
+                                                                                                                (
+                                                                                                                    (
+                                                                                                                        (
+                                                                                                                            (
+                                                                                                                                (
+                                                                                                                                    (
+                                                                                                                                        (
+                                                                                                                                            al_bool((not al_truthy(acr_tls__x509_issuer_valid(acr_tls__x509_window_cert(0, 999), 1000))))
+                                                                                                                                            if al_truthy(acr_tls__x509_issuer_valid(acr_tls__x509_window_cert(0, 1000), 1000))
+                                                                                                                                            else None
+                                                                                                                                        )
+                                                                                                                                        if (not al_truthy(acr_tls__x509_issuer_valid(acr_tls__x509_window_cert(1002, 2000), 1000)))
+                                                                                                                                        else None
+                                                                                                                                    )
+                                                                                                                                    if al_truthy(acr_tls__x509_issuer_valid(acr_tls__x509_window_cert(1001, 2000), 1000))
+                                                                                                                                    else None
+                                                                                                                                )
+                                                                                                                                if (acr_tls__parse_ipv6_bytes("1.2.3.4") is None)
+                                                                                                                                else None
+                                                                                                                            )
+                                                                                                                            if (acr_tls__parse_ipv6_bytes("::ffff:1.2.3.4:5") is None)
+                                                                                                                            else None
+                                                                                                                        )
+                                                                                                                        if (acr_tls__parse_ipv6_bytes("1:2:3:4:5:6:7:1.2.3.4") is None)
+                                                                                                                        else None
+                                                                                                                    )
+                                                                                                                    if (acr_tls__parse_ipv6_bytes("::ffff:127.0.0.256") is None)
+                                                                                                                    else None
+                                                                                                                )
+                                                                                                                if al_equal(acr_tls__parse_ipv6_bytes("[::1.2.3.4]"), acr_tls__parse_ipv6_bytes("::102:304"))
+                                                                                                                else None
+                                                                                                            )
+                                                                                                            if (not (acr_tls__parse_ipv6_bytes("[::1.2.3.4]") is None))
+                                                                                                            else None
+                                                                                                        )
+                                                                                                        if al_equal(v6, acr_tls__parse_ipv6_bytes("0:0:0:0:0:ffff:7f00:1"))
+                                                                                                        else None
+                                                                                                    )
+                                                                                                    if (not (v6 is None))
+                                                                                                    else None
+                                                                                                )
+                                                                                                if al_truthy(acr_tls__hostname_dns_pattern_match("a.example.com", "*.example.com."))
+                                                                                                else None
+                                                                                            )
+                                                                                            if al_truthy(acr_tls__hostname_dns_pattern_match("www.example.com.", "www.example.com"))
+                                                                                            else None
+                                                                                        )
+                                                                                        if (not al_truthy(acr_tls__hostname_dns_pattern_match("www.example.com..", "www.example.com")))
+                                                                                        else None
+                                                                                    )
+                                                                                    if (not al_truthy(acr_tls__hostname_dns_pattern_match("127.0.0.1.", "127.0.0.1.")))
+                                                                                    else None
+                                                                                )
+                                                                                if (not al_truthy(acr_tls__hostname_dns_pattern_match("a.b.com", "*.*.com")))
+                                                                                else None
+                                                                            )
+                                                                            if (not al_truthy(acr_tls__hostname_dns_pattern_match("a..com", "*..com")))
+                                                                            else None
+                                                                        )
+                                                                        if (not al_truthy(acr_tls__hostname_dns_pattern_match("bank.com", "*.com")))
+                                                                        else None
+                                                                    )
+                                                                    if (not al_truthy(acr_tls__hostname_dns_pattern_match("bank.com.", "*.com.")))
+                                                                    else None
+                                                                )
+                                                                if (acr_tls__x509_bc_probe([48, 3, 4, 1, 0], None) is None)
+                                                                else None
+                                                            )
+                                                            if (acr_tls__x509_bc_probe([48, 8, 1, 1, 255, 2, 1, 0, 5, 0], None) is None)
+                                                            else None
+                                                        )
+                                                        if (acr_tls__x509_bc_probe([48, 5, 1, 1, 255, 255, 255], None) is None)
+                                                        else None
+                                                    )
+                                                    if (acr_tls__x509_bc_probe([48, 4, 1, 2, 255, 255], None) is None)
+                                                    else None
+                                                )
+                                                if (acr_tls__x509_bc_probe([48, 3, 1, 1, 1], None) is None)
+                                                else None
+                                            )
+                                            if (acr_tls__x509_bc_probe([48, 2, 255, 255], None) is None)
+                                            else None
+                                        )
+                                        if al_num_eq(acr_tls__x509extensions_path_len(ca0), 0)
+                                        else None
+                                    )
+                                    if al_truthy(acr_tls__x509extensions_is_ca(ca0))
+                                    else None
+                                )
+                                if (not (ca0 is None))
+                                else None
+                            )
+                            if al_num_eq(acr_tls__x509extensions_path_len(ca), -1)
+                            else None
+                        )
+                        if al_truthy(acr_tls__x509extensions_is_ca(ca))
+                        else None
+                    )
+                    if (not (ca is None))
+                    else None
+                )
+                if al_num_eq(acr_tls__x509extensions_path_len(empty), -1)
+                else None
+            )
+            if (not al_truthy(acr_tls__x509extensions_is_ca(empty)))
+            else None
+        )
+        if (not (empty is None))
+        else None
     )
 
 # Build EncryptedExtensions carrying only the selected ALPN protocol, if any.
@@ -4623,40 +5000,36 @@ def acr_tls__x509_apply_extension(buf: str, ext: list[int], state: AcrTls__X509E
         else:
             return state
 
-# Decode BasicConstraints cA and optional pathLenConstraint.
+# Decode BasicConstraints strictly: the SEQUENCE holds an optional cA BOOLEAN (exactly one 0x00 or 0xFF octet)
+# and then an optional canonical pathLenConstraint INTEGER, nothing else; any other or trailing content is nil.
 # local
 def acr_tls__x509_parse_basic_constraints(buf: str, start: int, end: int, state: AcrTls__X509Extensions) -> AcrTls__X509Extensions | None:
     seq = acr_tls__der_read_tlv(buf, start, end)
     if ((seq is None) or (not al_num_eq(nth(0, seq), 48)) or (not al_num_eq(nth(3, seq), end))):
         return None
     else:
-        first = (
-            None
-            if al_num_eq(nth(1, seq), nth(2, seq))
-            else acr_tls__der_read_tlv(buf, nth(1, seq), nth(2, seq))
+        cend = nth(2, seq)
+        first = (None if al_num_eq(nth(1, seq), cend) else acr_tls__der_read_tlv(buf, nth(1, seq), cend))
+        bool_p = (al_bool((not (first is None))) and al_bool(al_num_eq(nth(0, first), 1)))
+        bval = (
+            al_at(buf, nth(1, first))
+            if (al_truthy(bool_p) and al_num_eq(al_wrap((nth(2, first) - nth(1, first))), 1))
+            else -1
         )
-        ca = (
-            al_bool((not (first is None))) and
-            (
-                al_bool(al_num_eq(nth(0, first), 1)) and
-                (
-                    al_bool(al_num_eq(al_wrap((nth(2, first) - nth(1, first))), 1)) and
-                    al_bool((not al_num_eq(al_at(buf, nth(1, first)), 0)))
-                )
-            )
-        )
-        poff = (nth(3, first) if ((not (first is None)) and al_num_eq(nth(0, first), 1)) else nth(1, seq))
-        pt = (None if al_num_eq(poff, nth(2, seq)) else acr_tls__der_read_tlv(buf, poff, nth(2, seq)))
+        poff = (nth(3, first) if al_truthy(bool_p) else nth(1, seq))
+        pt = (None if al_num_eq(poff, cend) else acr_tls__der_read_tlv(buf, poff, cend))
         pv = (-1 if (pt is None) else acr_tls__der_unsigned_value(buf, pt))
-        if (((not (pt is None)) and (pv is None)) or
-            ((not (pt is None)) and (not al_num_eq(nth(3, pt), nth(2, seq))))):
+        if (((first is None) and (not al_num_eq(nth(1, seq), cend))) or
+            (al_truthy(bool_p) and (not al_num_eq(bval, 0)) and (not al_num_eq(bval, 255))) or
+            ((pt is None) and (not al_num_eq(poff, cend))) or
+            ((not (pt is None)) and ((pv is None) or (not al_num_eq(nth(3, pt), cend))))):
             return None
         else:
             return acr_tls__make_x509extensions(
                 acr_tls__x509extensions_san_dns_names(state),
                 acr_tls__x509extensions_san_ip_names(state),
                 acr_tls__x509extensions_san_present(state),
-                ca,
+                al_bool(al_num_eq(bval, 255)),
                 (-1 if (pt is None) else al_int(pv)),
                 acr_tls__x509extensions_key_usage_present(state),
                 acr_tls__x509extensions_key_cert_sign(state),
@@ -4902,24 +5275,35 @@ def acr_tls__x509_verify_signature(cert: AcrTls__X509Certificate, issuer: AcrTls
     else:
         return None
 
+# Whole seconds the true time may exceed x509-now-seconds: that clock is floor(btime) + floor(uptime), trailing
+# true time by under 2 s, so a certificate whose notBefore is the next second may already be valid.
+# local
+def acr_tls__x509_clock_slack() -> int:
+    return 1
+
+# Return t if cert's validity period can contain the true time, which lies in [now, now + 2) seconds: a
+# certificate issued within the last 2 s is never read as not yet valid (notAfter keeps the lower bound).
+# local
+def acr_tls__x509_time_valid(cert: AcrTls__X509Certificate, now: int) -> bool:
+    return (
+        al_bool((al_wrap((now + acr_tls__x509_clock_slack())) >= acr_tls__x509certificate_not_before(cert))) and
+        al_bool((now <= acr_tls__x509certificate_not_after(cert)))
+    )
+
 # Require current validity and CA/keyCertSign constraints for an issuing certificate.
 # local
 def acr_tls__x509_issuer_valid(cert: AcrTls__X509Certificate, now: int) -> bool:
     return (
         (
             (
-                (
-                    True
-                    if (not al_truthy(acr_tls__x509certificate_key_usage_present(cert)))
-                    else acr_tls__x509certificate_key_cert_sign(cert)
-                )
-                if al_truthy(acr_tls__x509certificate_is_ca(cert))
-                else None
+                True
+                if (not al_truthy(acr_tls__x509certificate_key_usage_present(cert)))
+                else acr_tls__x509certificate_key_cert_sign(cert)
             )
-            if (now <= acr_tls__x509certificate_not_after(cert))
+            if al_truthy(acr_tls__x509certificate_is_ca(cert))
             else None
         )
-        if (now >= acr_tls__x509certificate_not_before(cert))
+        if al_truthy(acr_tls__x509_time_valid(cert, now))
         else None
     )
 
@@ -4952,21 +5336,6 @@ def acr_tls__x509_issuer_eligible(cert: AcrTls__X509Certificate, issuer: AcrTls_
         else None
     )
 
-# Try every matching trust anchor in roots so key-rotated bundles with duplicate Subject DNs succeed,
-# charging each signature check against budget.
-# local
-def acr_tls__x509_try_roots(cert: AcrTls__X509Certificate, roots: list[AcrTls__X509Certificate], now: int, ca_below: int, budget: int) -> AcrTls__X509PathRes:
-    if (roots is None):
-        return acr_tls__make_x509pathres(None, budget)
-    elif (budget <= 0):
-        return acr_tls__make_x509pathres(None, 0)
-    elif (not al_truthy(acr_tls__x509_issuer_eligible(cert, head(roots), now, ca_below))):
-        return acr_tls__x509_try_roots(cert, tail(roots), now, ca_below, budget)
-    elif al_truthy(acr_tls__x509_verify_signature(cert, head(roots))):
-        return acr_tls__make_x509pathres(True, al_wrap((budget - 1)))
-    else:
-        return acr_tls__x509_try_roots(cert, tail(roots), now, ca_below, al_wrap((budget - 1)))
-
 # EKU permits purpose: clientAuth when client-auth, else serverAuth (both hold when EKU is absent).
 # local
 def acr_tls__x509_eku_permits(cert: AcrTls__X509Certificate, client_auth: bool) -> bool:
@@ -4974,6 +5343,22 @@ def acr_tls__x509_eku_permits(cert: AcrTls__X509Certificate, client_auth: bool) 
         return acr_tls__x509certificate_eku_client_auth(cert)
     else:
         return acr_tls__x509certificate_eku_server_auth(cert)
+
+# Try every matching trust anchor in roots so key-rotated bundles with duplicate Subject DNs succeed,
+# enforcing purpose EKU (serverAuth or clientAuth) and charging each signature check against budget.
+# local
+def acr_tls__x509_try_roots(cert: AcrTls__X509Certificate, roots: list[AcrTls__X509Certificate], now: int, ca_below: int, client_auth: bool, budget: int) -> AcrTls__X509PathRes:
+    if (roots is None):
+        return acr_tls__make_x509pathres(None, budget)
+    elif (budget <= 0):
+        return acr_tls__make_x509pathres(None, 0)
+    elif ((not al_truthy(acr_tls__x509_eku_permits(head(roots), client_auth))) or
+        (not al_truthy(acr_tls__x509_issuer_eligible(cert, head(roots), now, ca_below)))):
+        return acr_tls__x509_try_roots(cert, tail(roots), now, ca_below, client_auth, budget)
+    elif al_truthy(acr_tls__x509_verify_signature(cert, head(roots))):
+        return acr_tls__make_x509pathres(True, al_wrap((budget - 1)))
+    else:
+        return acr_tls__x509_try_roots(cert, tail(roots), now, ca_below, client_auth, al_wrap((budget - 1)))
 
 # Drop every intermediate whose DER equals used, so a path never revisits a certificate.
 # local
@@ -5018,7 +5403,7 @@ def acr_tls__x509_validate_path_loop(cert: AcrTls__X509Certificate, intermediate
     if ((depth > 16) or (budget <= 0)):
         return acr_tls__make_x509pathres(None, (0 if (budget <= 0) else budget))
     else:
-        r = acr_tls__x509_try_roots(cert, roots, now, ca_below, budget)
+        r = acr_tls__x509_try_roots(cert, roots, now, ca_below, client_auth, budget)
         if al_truthy(acr_tls__x509pathres_ok(r)):
             return r
         else:
@@ -5050,18 +5435,14 @@ def acr_tls__x509_validate_chain(chain: list[AcrTls__X509Certificate], roots: li
                             (
                                 (
                                     (
-                                        (
-                                            acr_tls__x509pathres_ok(acr_tls__x509_validate_path_loop(leaf, tail(chain), roots, now, 0, 0, None, acr_tls__x509_max_sig_checks()))
-                                            if al_truthy(acr_tls__x509_endpoint_match(hostname, acr_tls__x509certificate_san_dns_names(leaf), acr_tls__x509certificate_san_ip_names(leaf), acr_tls__x509certificate_common_name(leaf), acr_tls__x509certificate_san_present(leaf)))
-                                            else None
-                                        )
-                                        if al_truthy(acr_tls__x509_leaf_usage_ok(leaf, None))
+                                        acr_tls__x509pathres_ok(acr_tls__x509_validate_path_loop(leaf, tail(chain), roots, now, 0, 0, None, acr_tls__x509_max_sig_checks()))
+                                        if al_truthy(acr_tls__x509_endpoint_match(hostname, acr_tls__x509certificate_san_dns_names(leaf), acr_tls__x509certificate_san_ip_names(leaf), acr_tls__x509certificate_common_name(leaf), acr_tls__x509certificate_san_present(leaf)))
                                         else None
                                     )
-                                    if (now <= acr_tls__x509certificate_not_after(leaf))
+                                    if al_truthy(acr_tls__x509_leaf_usage_ok(leaf, None))
                                     else None
                                 )
-                                if (now >= acr_tls__x509certificate_not_before(leaf))
+                                if al_truthy(acr_tls__x509_time_valid(leaf, now))
                                 else None
                             )
                     )(head(chain))
@@ -5090,15 +5471,11 @@ def acr_tls__x509_validate_client_chain(chain: list[AcrTls__X509Certificate], ro
                         lambda leaf:
                             (
                                 (
-                                    (
-                                        acr_tls__x509pathres_ok(acr_tls__x509_validate_path_loop(leaf, tail(chain), roots, now, 0, 0, True, acr_tls__x509_max_sig_checks()))
-                                        if al_truthy(acr_tls__x509_leaf_usage_ok(leaf, True))
-                                        else None
-                                    )
-                                    if (now <= acr_tls__x509certificate_not_after(leaf))
+                                    acr_tls__x509pathres_ok(acr_tls__x509_validate_path_loop(leaf, tail(chain), roots, now, 0, 0, True, acr_tls__x509_max_sig_checks()))
+                                    if al_truthy(acr_tls__x509_leaf_usage_ok(leaf, True))
                                     else None
                                 )
-                                if (now >= acr_tls__x509certificate_not_before(leaf))
+                                if al_truthy(acr_tls__x509_time_valid(leaf, now))
                                 else None
                             )
                     )(head(chain))
@@ -5493,6 +5870,22 @@ def acr_tls__tls_opt_flag(opts: dict[str, str], key: str) -> bool:
 # clients without a certificate; needs 'client-ca-pem). Invalid options return nil without accepting.
 # !caps: (!io !fs-ro)
 def acr_tls__acr_tls_accept_opts(lfd: int, cert_der: str, key: str, opts: dict[str, str]) -> AcrTls__TLSConnection | None:
+    cfg = acr_tls__acr_tls_server_cfg_opts(cert_der, key, opts)
+    timeout = acr_tls__tls_opt_ms(opts, sym("timeout-ms"), 10000)
+    if ((cfg is None) or (timeout < 0)):
+        return None
+    else:
+        fd = acr_tcp_accept(lfd, timeout)
+        if (fd is None):
+            return None
+        else:
+            return acr_tls__tls_server_hs(fd, cfg, acr_tls__tls_deadline(timeout))
+
+# Validate and parse acr-tls-accept-opts server options once (key kind, ALPN, suite preference,
+# client CA roots, required client certificate, and a well-formed 'timeout-ms) for reuse across many
+# acr-tls-accept-fd-opts handshakes; nil when any option is invalid.
+# !caps: (!io !fs-ro)
+def acr_tls__acr_tls_server_cfg_opts(cert_der: str, key: str, opts: dict[str, str]) -> AcrTls__TLSServerCfg | None:
     kind_s = al_map_get_or(opts, sym("key-kind"), "ed25519")
     kind = (sym("p256") if al_equal(kind_s, "p256") else (sym("ed25519") if al_equal(kind_s, "ed25519") else sym("none")))
     alpn_s = al_map_get_or(opts, sym("alpn"), "")
@@ -5516,19 +5909,22 @@ def acr_tls__acr_tls_accept_opts(lfd: int, cert_der: str, key: str, opts: dict[s
         (al_truthy(required) and (roots is None))):
         return None
     else:
-        fd = acr_tcp_accept(lfd, timeout)
-        if (fd is None):
-            return None
-        else:
-            return acr_tls__tls_server_hs(fd, acr_tls__make_tlsservercfg(
-                [cert_der],
-                key,
-                kind,
-                acr_tls__tls_alpn_csv(alpn_s, 0, None),
-                roots,
-                required,
-                pref
-            ), acr_tls__tls_deadline(timeout))
+        return acr_tls__make_tlsservercfg(
+            [cert_der],
+            key,
+            kind,
+            acr_tls__tls_alpn_csv(alpn_s, 0, None),
+            roots,
+            required,
+            pref
+        )
+
+# Run the TLS 1.3 server handshake with a parsed acr-tls-server-cfg-opts profile on an already
+# accepted socket the caller owns, so the accept loop never waits on a slow or silent client.
+# timeout-ms bounds the whole handshake; on failure the socket is closed and nil returned.
+# !caps: (!io !fs-ro)
+def acr_tls__acr_tls_accept_fd_opts(fd: int, cfg: AcrTls__TLSServerCfg, timeout_ms: int) -> AcrTls__TLSConnection | None:
+    return acr_tls__tls_server_hs(fd, cfg, acr_tls__tls_deadline(timeout_ms))
 
 # Choose the suite for a parsed ClientHello, or 0 to reject: the client's first supported suite (or the
 # configured one if offered), provided it offers this key's signature scheme and, when both sides list

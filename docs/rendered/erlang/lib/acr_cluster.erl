@@ -349,10 +349,10 @@ reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending) ->
     case receive AlMsg_1 -> AlMsg_1 end of
         ['cmd-register', ReplyTo, Nm, Tp] when (is_pid(ReplyTo) andalso is_list(Nm) andalso is_pid(Tp)) -> Upd = reg_bind_name(Nm, Tp, MyNid, State),
         broadcast_peers(Peers, ['peer-reg', Nm, Tp]),
-        reg_send(ReplyTo, ['reg-ok', true]),
+        reg_send(ReplyTo, ['reg-ok', Nm, true]),
         reg_loop(MyNid, MyPort, Upd, Peers, PeerRmons, NodeRmons, Pending);
         ['cmd-whereis', ReplyTo_1, Nm_1] when (is_pid(ReplyTo_1) andalso is_list(Nm_1)) -> Res = al_map_get_or(Names, Nm_1, nil),
-        reg_send(ReplyTo_1, ['whereis-reply', Res]),
+        reg_send(ReplyTo_1, ['whereis-reply', Nm_1, Res]),
         reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending);
         ['cmd-unregister', ReplyTo_2, Nm_2] when (is_pid(ReplyTo_2) andalso is_list(Nm_2)) -> OldPid = al_map_get_or(Names, Nm_2, nil),
         Upd_1 = reg_unbind_name(Nm_2, State),
@@ -360,7 +360,7 @@ reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending) ->
             true -> broadcast_peers(Peers, ['peer-unreg', Nm_2, OldPid]);
             false -> nil
         end,
-        reg_send(ReplyTo_2, ['unreg-ok', is_pid(OldPid)]),
+        reg_send(ReplyTo_2, ['unreg-ok', Nm_2, is_pid(OldPid)]),
         reg_loop(MyNid, MyPort, Upd_1, Peers, PeerRmons, NodeRmons, Pending);
         ['cmd-nodes', ReplyTo_3] when is_pid(ReplyTo_3) -> reg_send(ReplyTo_3, ['nodes-reply', al_cons(MyNid, maps:keys(Peers))]),
         reg_loop(MyNid, MyPort, State, Peers, PeerRmons, NodeRmons, Pending);
@@ -3603,7 +3603,7 @@ cluster_connect(Cluster, PeerNodeId, Host, PeerPort, PeerRegPid) ->
 cluster_register(Cluster, Name, TargetPid) ->
     send_wire(clusternode_reg_pid(Cluster), ['cmd-register', self(), Name, TargetPid]),
     receive
-        ['reg-ok', Ok] -> (not (Ok =:= nil orelse Ok =:= []))
+        ['reg-ok', Nm, Ok] when (Nm =:= Name) -> (not (Ok =:= nil orelse Ok =:= []))
     after 5000 ->
         nil
     end.
@@ -3614,7 +3614,7 @@ cluster_register(Cluster, Name, TargetPid) ->
 cluster_whereis(Cluster, Name) ->
     send_wire(clusternode_reg_pid(Cluster), ['cmd-whereis', self(), Name]),
     receive
-        ['whereis-reply', Res] -> case is_pid(Res) of
+        ['whereis-reply', Nm, Res] when (Nm =:= Name) -> case is_pid(Res) of
             true -> Res;
             false -> nil
         end
@@ -3628,7 +3628,7 @@ cluster_whereis(Cluster, Name) ->
 cluster_unregister(Cluster, Name) ->
     send_wire(clusternode_reg_pid(Cluster), ['cmd-unregister', self(), Name]),
     receive
-        ['unreg-ok', Ok] -> (not (Ok =:= nil orelse Ok =:= []))
+        ['unreg-ok', Nm, Ok] when (Nm =:= Name) -> (not (Ok =:= nil orelse Ok =:= []))
     after 5000 ->
         nil
     end.
@@ -3819,13 +3819,14 @@ tls_read_frame(Conn, TimeoutMs, Cursor) ->
     tls_frame_in_buffer(Conn, tls_frame_deadline(TimeoutMs), al_car(Cursor), al_cdr(Cursor), 16).
 
 %% Write one length-prefixed frame ([u32-be len][payload], max 4 MiB) over TLS 1.3.
+%% Packs header and payload into minimum TLS records so each frame avoids extra record crypto/syscalls.
 %% Returning nil is always terminal and closes the underlying socket (including >4 MiB errors).
 % local
 % !caps: !io
 % -spec tls_write_frame(acr_tls:tlsconnection(), string()) -> acr_tls:tlsconnection() | nil.
 tls_write_frame(Conn, Payload) ->
     Plen = al_len(Payload),
-    case (Plen > 4194304) of
+    case ((Plen < 0) orelse (Plen > 4194304)) of
         true ->
             acr_tls:acr_tls_close(Conn),
             nil;
@@ -4122,24 +4123,32 @@ tls_accept_loop(Lfd, CertDer, PrivSeed, Handler, FastErrs, St0) ->
     end.
 
 %% Start a TLS 1.3 encrypted inter-node RPC listener (port=0 picks an ephemeral port).
-%% handler maps each decrypted request payload string to its response payload string.
+%% Validates certificate, 32-byte Ed25519 private seed, and listener bind synchronously before spawning.
 % !caps: (!io !fs-ro !actors !try !dyn)
 % -spec cluster_tls_listen(integer(), string(), string(), fun((string()) -> string())) -> clustertlslistener().
 cluster_tls_listen(Port, CertDer, PrivSeed, Handler) ->
     Pub = acr_tls:acr_tls_cert_pubkey(CertDer),
-    case ((Pub =:= nil orelse Pub =:= []) orelse (not (al_len(Pub) =:= 32))) of
+    case ((al_len(CertDer) > 262131) orelse
+        (Pub =:= nil orelse Pub =:= []) orelse
+        (not (al_len(Pub) =:= 32))) of
         true -> error("cluster-tls-listen: invalid Ed25519 certificate");
-        false ->
-            Lr = acr_net:acr_tcp_listen(Port),
-            Lfd = al_car(Lr),
-            ActualPort = al_cdr(Lr),
-            Sr = al_try(fun() -> spawn(fun() -> al_apply(fun() -> tls_accept_loop(Lfd, CertDer, PrivSeed, Handler, 0, make_tlsaccstate(nil, #{}, #{}, #{}, 0)) end, nil) end) end),
-            case (al_at(Sr, 0) =:= ok) of
-                true -> make_clustertlslistener(Lfd, ActualPort, CertDer, Pub, al_at(Sr, 1));
+        false -> case (not (al_len(PrivSeed) =:= 32)) of
+            true -> error("cluster-tls-listen: invalid Ed25519 private seed");
+            false -> Lr = acr_net:acr_tcp_listen_opt(Port),
+            case (Lr =:= nil orelse Lr =:= []) of
+                true -> error(("cluster-tls-listen: failed to listen on port " ++ al_str(Port)));
                 false ->
-                    acr_net:acr_tcp_close(Lfd),
-                    error("cluster-tls-listen: could not spawn acceptor")
+                    Lfd = al_car(Lr),
+                    ActualPort = al_cdr(Lr),
+                    Sr = al_try(fun() -> spawn(fun() -> al_apply(fun() -> tls_accept_loop(Lfd, CertDer, PrivSeed, Handler, 0, make_tlsaccstate(nil, #{}, #{}, #{}, 0)) end, nil) end) end),
+                    case (al_at(Sr, 0) =:= ok) of
+                        true -> make_clustertlslistener(Lfd, ActualPort, CertDer, Pub, al_at(Sr, 1));
+                        false ->
+                            acr_net:acr_tcp_close(Lfd),
+                            error("cluster-tls-listen: could not spawn acceptor")
+                    end
             end
+        end
     end.
 
 %% Return the bound TCP port of a running ClusterTlsListener.
@@ -4172,7 +4181,7 @@ cluster_tls_connect_pinned(Host, Port, ExpectedPub, TimeoutMs) ->
     end.
 
 %% Send an encrypted length-prefixed payload over a TLS 1.3 tunnel and await its encrypted reply.
-%% Returns (cons updated-conn reply-str); nil is terminal and closes the socket cleanly on all errors/timeouts.
+%% Rejects unexpected trailing bytes after the reply frame; nil is terminal and closes the socket cleanly.
 % !caps: !io
 % -spec cluster_tls_send(acr_tls:tlsconnection(), string(), integer()) -> a__p().
 cluster_tls_send(Conn, Payload, TimeoutMs) ->

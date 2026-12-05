@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 27 fns, 3 structs | 17 effectful]
+// [Alien pure view (js) | 38 fns, 3 structs | 24 effectful]
 // effects: spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -40,6 +40,10 @@ function al_at(v, i) { // at: string -> byte code; negative i counts from the en
 function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
+function al_map_get_or(m, k, d) { // preserves nil values when key is present
+  if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
+  return m.has(k) ? m.get(k) : d;
+}
 function al_div(a, b) { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
   if (typeof a === "bigint" && typeof b === "bigint") {
     if (b === 0n) throw new Error("division by zero");
@@ -58,10 +62,10 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 // module acr_ets
 
-// export: etstable, etsshardcmd, etsshardreply, ets-new, ets-put, ets-get, ets-has, ets-del, ets-update-counter, ets-size, ets-keys, ets-delete-table
+// export: etstable, etsshardcmd, etsshardreply, ets-new, ets-put, ets-get, ets-has, ets-del, ets-get-many, ets-put-many, ets-update-counter, ets-size, ets-keys, ets-delete-table
 
 /** Reply messages sent from a shard actor back to the calling actor. */
-/** @typedef {{ tag: "AcrEts__EtsReplyOk", ref: bigint } | { tag: "AcrEts__EtsReplyVal", ref: bigint, val: (string | null) } | { tag: "AcrEts__EtsReplyBool", ref: bigint, flag: boolean } | { tag: "AcrEts__EtsReplyInt", ref: bigint, num: bigint } | { tag: "AcrEts__EtsReplyKeys", ref: bigint, ks: readonly string[] } | { tag: "AcrEts__EtsReplyErr", ref: bigint, reason: string }} AcrEts__EtsShardReply */
+/** @typedef {{ tag: "AcrEts__EtsReplyOk", ref: bigint } | { tag: "AcrEts__EtsReplyVal", ref: bigint, val: (string | null) } | { tag: "AcrEts__EtsReplyBool", ref: bigint, flag: boolean } | { tag: "AcrEts__EtsReplyInt", ref: bigint, num: bigint } | { tag: "AcrEts__EtsReplyKeys", ref: bigint, ks: readonly string[] } | { tag: "AcrEts__EtsReplyMany", ref: bigint, entries: readonly [string, string][] } | { tag: "AcrEts__EtsReplyErr", ref: bigint, reason: string }} AcrEts__EtsShardReply */
 /** @param {bigint} ref @returns {AcrEts__EtsShardReply} */
 function AcrEts__EtsReplyOk(ref) { return { tag: "AcrEts__EtsReplyOk", ref }; }
 /** @param {bigint} ref @param {(string | null)} val @returns {AcrEts__EtsShardReply} */
@@ -72,11 +76,13 @@ function AcrEts__EtsReplyBool(ref, flag) { return { tag: "AcrEts__EtsReplyBool",
 function AcrEts__EtsReplyInt(ref, num) { return { tag: "AcrEts__EtsReplyInt", ref, num }; }
 /** @param {bigint} ref @param {readonly string[]} ks @returns {AcrEts__EtsShardReply} */
 function AcrEts__EtsReplyKeys(ref, ks) { return { tag: "AcrEts__EtsReplyKeys", ref, ks }; }
+/** @param {bigint} ref @param {readonly [string, string][]} entries @returns {AcrEts__EtsShardReply} */
+function AcrEts__EtsReplyMany(ref, entries) { return { tag: "AcrEts__EtsReplyMany", ref, entries }; }
 /** @param {bigint} ref @param {string} reason @returns {AcrEts__EtsShardReply} */
 function AcrEts__EtsReplyErr(ref, reason) { return { tag: "AcrEts__EtsReplyErr", ref, reason }; }
 
 /** Command messages accepted by each ETS shard actor; deadline is an absolute sys-time-ns (0 = none). */
-/** @typedef {{ tag: "AcrEts__EtsCmdPut", key: string, val: string, replyTo: Pid<AcrEts__EtsShardReply>, ref: bigint, deadline: bigint } | { tag: "AcrEts__EtsCmdGet", key: string, replyTo: Pid<AcrEts__EtsShardReply>, ref: bigint, deadline: bigint } | { tag: "AcrEts__EtsCmdHas", key: string, replyTo: Pid<AcrEts__EtsShardReply>, ref: bigint, deadline: bigint } | { tag: "AcrEts__EtsCmdDel", key: string, replyTo: Pid<AcrEts__EtsShardReply>, ref: bigint, deadline: bigint } | { tag: "AcrEts__EtsCmdUpdateCounter", key: string, delta: bigint, replyTo: Pid<AcrEts__EtsShardReply>, ref: bigint, deadline: bigint } | { tag: "AcrEts__EtsCmdSize", replyTo: Pid<AcrEts__EtsShardReply>, ref: bigint, deadline: bigint } | { tag: "AcrEts__EtsCmdKeys", replyTo: Pid<AcrEts__EtsShardReply>, ref: bigint, deadline: bigint } | { tag: "AcrEts__EtsCmdStop" }} AcrEts__EtsShardCmd */
+/** @typedef {{ tag: "AcrEts__EtsCmdPut", key: string, val: string, replyTo: Pid<AcrEts__EtsShardReply>, ref: bigint, deadline: bigint } | { tag: "AcrEts__EtsCmdGet", key: string, replyTo: Pid<AcrEts__EtsShardReply>, ref: bigint, deadline: bigint } | { tag: "AcrEts__EtsCmdHas", key: string, replyTo: Pid<AcrEts__EtsShardReply>, ref: bigint, deadline: bigint } | { tag: "AcrEts__EtsCmdDel", key: string, replyTo: Pid<AcrEts__EtsShardReply>, ref: bigint, deadline: bigint } | { tag: "AcrEts__EtsCmdUpdateCounter", key: string, delta: bigint, replyTo: Pid<AcrEts__EtsShardReply>, ref: bigint, deadline: bigint } | { tag: "AcrEts__EtsCmdSize", replyTo: Pid<AcrEts__EtsShardReply>, ref: bigint, deadline: bigint } | { tag: "AcrEts__EtsCmdKeys", replyTo: Pid<AcrEts__EtsShardReply>, ref: bigint, deadline: bigint } | { tag: "AcrEts__EtsCmdGetMany", keys: readonly string[], replyTo: Pid<AcrEts__EtsShardReply>, ref: bigint, deadline: bigint } | { tag: "AcrEts__EtsCmdPutMany", entries: readonly [string, string][], replyTo: Pid<AcrEts__EtsShardReply>, ref: bigint, deadline: bigint } | { tag: "AcrEts__EtsCmdStop" }} AcrEts__EtsShardCmd */
 /** @param {string} key @param {string} val @param {Pid<AcrEts__EtsShardReply>} replyTo @param {bigint} ref @param {bigint} deadline @returns {AcrEts__EtsShardCmd} */
 function AcrEts__EtsCmdPut(key, val, replyTo, ref, deadline) { return { tag: "AcrEts__EtsCmdPut", key, val, replyTo, ref, deadline }; }
 /** @param {string} key @param {Pid<AcrEts__EtsShardReply>} replyTo @param {bigint} ref @param {bigint} deadline @returns {AcrEts__EtsShardCmd} */
@@ -91,6 +97,10 @@ function AcrEts__EtsCmdUpdateCounter(key, delta, replyTo, ref, deadline) { retur
 function AcrEts__EtsCmdSize(replyTo, ref, deadline) { return { tag: "AcrEts__EtsCmdSize", replyTo, ref, deadline }; }
 /** @param {Pid<AcrEts__EtsShardReply>} replyTo @param {bigint} ref @param {bigint} deadline @returns {AcrEts__EtsShardCmd} */
 function AcrEts__EtsCmdKeys(replyTo, ref, deadline) { return { tag: "AcrEts__EtsCmdKeys", replyTo, ref, deadline }; }
+/** @param {readonly string[]} keys @param {Pid<AcrEts__EtsShardReply>} replyTo @param {bigint} ref @param {bigint} deadline @returns {AcrEts__EtsShardCmd} */
+function AcrEts__EtsCmdGetMany(keys, replyTo, ref, deadline) { return { tag: "AcrEts__EtsCmdGetMany", keys, replyTo, ref, deadline }; }
+/** @param {readonly [string, string][]} entries @param {Pid<AcrEts__EtsShardReply>} replyTo @param {bigint} ref @param {bigint} deadline @returns {AcrEts__EtsShardCmd} */
+function AcrEts__EtsCmdPutMany(entries, replyTo, ref, deadline) { return { tag: "AcrEts__EtsCmdPutMany", entries, replyTo, ref, deadline }; }
 /** @returns {AcrEts__EtsShardCmd} */
 function AcrEts__EtsCmdStop() { return { tag: "AcrEts__EtsCmdStop" }; }
 
@@ -211,6 +221,31 @@ function acr_ets__etsExpiredP(deadline) {
   return (al_bool((deadline > 0n)) && al_bool((sysTimeNs() > deadline)));
 }
 
+/** Collect only present keys without a separate membership probe. */
+// local
+/** @param {ReadonlyMap<string, string>} data @param {readonly string[]} keys @param {readonly [string, string][]} acc @returns {readonly [string, string][]} */
+function acr_ets__etsReadEntries(data, keys, acc) {
+  if ((keys === null)) {
+    return acc;
+  } else {
+    const key = head(keys);
+    const value = al_map_get_or(data, key, null);
+    return acr_ets__etsReadEntries(data, tail(keys), ((value === null) ? acc : cons(cons(key, value), acc)));
+  }
+}
+
+/** Apply writes in list order so later duplicate keys win. */
+// local
+/** @param {ReadonlyMap<string, string>} data @param {readonly [string, string][]} entries @returns {ReadonlyMap<string, string>} */
+function acr_ets__etsWriteEntries(data, entries) {
+  if ((entries === null)) {
+    return data;
+  } else {
+    const entry = head(entries);
+    return acr_ets__etsWriteEntries(mapPut(data, head(entry), tail(entry)), tail(entries));
+  }
+}
+
 /** Shard actor recv-match TCO loop managing one partition of the key-value table. */
 // local
 /** @param {ReadonlyMap<string, string>} data @caps (!io !actors) @returns {string} */
@@ -237,7 +272,7 @@ function acr_ets__etsShardLoop(data) {
     if (al_truthy(acr_ets__etsExpiredP(dl))) {
       null;
     } else {
-      send(from, AcrEts__EtsReplyVal(ref, (data.has(key) ? data.get(key) : null)));
+      send(from, AcrEts__EtsReplyVal(ref, al_map_get_or(data, key, null)));
     }
     return acr_ets__etsShardLoop(data);
   }
@@ -275,7 +310,7 @@ function acr_ets__etsShardLoop(data) {
     if (al_truthy(acr_ets__etsExpiredP(dl))) {
       return acr_ets__etsShardLoop(data);
     } else {
-      const res = acr_ets__etsCounterAdd((data.has(key) ? data.get(key) : null), delta);
+      const res = acr_ets__etsCounterAdd(al_map_get_or(data, key, null), delta);
       if (symbolp(res)) {
         send(from, AcrEts__EtsReplyErr(ref, res));
         return acr_ets__etsShardLoop(data);
@@ -307,6 +342,31 @@ function acr_ets__etsShardLoop(data) {
       send(from, AcrEts__EtsReplyKeys(ref, mapKeys(data)));
     }
     return acr_ets__etsShardLoop(data);
+  }
+  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrEts__EtsCmdGetMany")) {
+    const keys = __xar_msg.keys;
+    const from = __xar_msg.replyTo;
+    const ref = __xar_msg.ref;
+    const dl = __xar_msg.deadline;
+    if (al_truthy(acr_ets__etsExpiredP(dl))) {
+      null;
+    } else {
+      send(from, AcrEts__EtsReplyMany(ref, acr_ets__etsReadEntries(data, keys, null)));
+    }
+    return acr_ets__etsShardLoop(data);
+  }
+  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrEts__EtsCmdPutMany")) {
+    const entries = __xar_msg.entries;
+    const from = __xar_msg.replyTo;
+    const ref = __xar_msg.ref;
+    const dl = __xar_msg.deadline;
+    if (al_truthy(acr_ets__etsExpiredP(dl))) {
+      return acr_ets__etsShardLoop(data);
+    } else {
+      const data1 = acr_ets__etsWriteEntries(data, entries);
+      send(from, AcrEts__EtsReplyOk(ref));
+      return acr_ets__etsShardLoop(data1);
+    }
   }
   if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrEts__EtsCmdStop")) {
     return sym("stopped");
@@ -389,6 +449,9 @@ function acr_ets__etsFlushStale() {
       return acr_ets__etsFlushStale();
     }
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrEts__EtsReplyKeys")) {
+      return acr_ets__etsFlushStale();
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrEts__EtsReplyMany")) {
       return acr_ets__etsFlushStale();
     }
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrEts__EtsReplyErr")) {
@@ -520,6 +583,155 @@ function acr_ets__etsUpdateCounter(tbl, key, delta) {
       }
     }
     return null;
+  }
+}
+
+/** Group keys by shard; a read does not need to preserve input order. */
+// local
+/** @param {readonly string[]} keys @param {bigint} n @param {ReadonlyMap<bigint, readonly string[]>} groups @returns {ReadonlyMap<bigint, readonly string[]>} */
+function acr_ets__etsGroupKeys(keys, n, groups) {
+  if ((keys === null)) {
+    return groups;
+  } else {
+    const key = head(keys);
+    const idx = acr_ets__etsHashKey(key, n);
+    return acr_ets__etsGroupKeys(tail(keys), n, mapPut(groups, idx, cons(key, al_map_get_or(groups, idx, null))));
+  }
+}
+
+/** Accumulate writes in reverse input order. Reverse each group before sending. */
+// local
+/** @param {readonly [string, string][]} entries @param {bigint} n @param {ReadonlyMap<bigint, readonly [string, string][]>} groups @returns {ReadonlyMap<bigint, readonly [string, string][]>} */
+function acr_ets__etsGroupEntries(entries, n, groups) {
+  if ((entries === null)) {
+    return groups;
+  } else {
+    const entry = head(entries);
+    const idx = acr_ets__etsHashKey(head(entry), n);
+    return acr_ets__etsGroupEntries(tail(entries), n, mapPut(groups, idx, cons(entry, al_map_get_or(groups, idx, null))));
+  }
+}
+
+/** Bound each wait against the same batch deadline with the scalar reply grace period. */
+// local
+/** @param {bigint} deadline @caps !io @returns {bigint} */
+function acr_ets__etsBatchWait(deadline) {
+  const left = al_wrap((al_wrap((deadline + 2000000000n)) - sysTimeNs()));
+  if ((left <= 0n)) {
+    return 0n;
+  } else {
+    return al_wrap((al_wrap(al_div(left, 1000000n)) + 1n));
+  }
+}
+
+/** Send one read batch per populated shard before awaiting any responses. */
+// local
+/** @param {readonly Pid<AcrEts__EtsShardCmd>[]} shards @param {bigint} idx @param {ReadonlyMap<bigint, readonly string[]>} groups @param {Pid<AcrEts__EtsShardReply>} me @param {bigint} ref @param {bigint} deadline @caps !actors @returns {boolean} */
+function acr_ets__etsSendReads(shards, idx, groups, me, ref, deadline) {
+  if ((shards === null)) {
+    return true;
+  } else {
+    const keys = al_map_get_or(groups, idx, null);
+    if ((keys === null)) {
+      null;
+    } else {
+      send(head(shards), AcrEts__EtsCmdGetMany(keys, me, ref, deadline));
+    }
+    return acr_ets__etsSendReads(tail(shards), al_wrap((idx + 1n)), groups, me, ref, deadline);
+  }
+}
+
+/** Send each populated shard one ordered write batch. */
+// local
+/** @param {readonly Pid<AcrEts__EtsShardCmd>[]} shards @param {bigint} idx @param {ReadonlyMap<bigint, readonly [string, string][]>} groups @param {Pid<AcrEts__EtsShardReply>} me @param {bigint} ref @param {bigint} deadline @caps !actors @returns {boolean} */
+function acr_ets__etsSendWrites(shards, idx, groups, me, ref, deadline) {
+  if ((shards === null)) {
+    return true;
+  } else {
+    const entries = al_map_get_or(groups, idx, null);
+    if ((entries === null)) {
+      null;
+    } else {
+      send(head(shards), AcrEts__EtsCmdPutMany(reverse(entries), me, ref, deadline));
+    }
+    return acr_ets__etsSendWrites(tail(shards), al_wrap((idx + 1n)), groups, me, ref, deadline);
+  }
+}
+
+/** Merge shard replies as they arrive, discarding partial read results on timeout. */
+// local
+/** @param {bigint} n @param {bigint} ref @param {bigint} deadline @param {ReadonlyMap<string, string>} acc @caps (!io !actors) @returns {(ReadonlyMap<string, string> | null)} */
+function acr_ets__etsAwaitReads(n, ref, deadline, acc) {
+  if ((n === 0n)) {
+    return acc;
+  } else {
+    const __xar_msg = recvTimeout(acr_ets__etsBatchWait(deadline)); // recv-match
+    if (__xar_msg === null) {
+      return null;
+    } else {
+      const __xar_m = __xar_msg[1];
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrEts__EtsReplyMany")) {
+        const r2 = __xar_m.ref;
+        const entries = __xar_m.entries;
+        if ((r2 === ref)) {
+          return acr_ets__etsAwaitReads(al_wrap((n - 1n)), ref, deadline, acr_ets__etsWriteEntries(acc, entries));
+        }
+      }
+      return null;
+    }
+  }
+}
+
+/** Acknowledge success only after every destination shard completes its batch. */
+// local
+/** @param {bigint} n @param {bigint} ref @param {bigint} deadline @caps (!io !actors) @returns {boolean} */
+function acr_ets__etsAwaitWrites(n, ref, deadline) {
+  if ((n === 0n)) {
+    return true;
+  } else {
+    const __xar_msg = recvTimeout(acr_ets__etsBatchWait(deadline)); // recv-match
+    if (__xar_msg === null) {
+      return null;
+    } else {
+      const __xar_m = __xar_msg[1];
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrEts__EtsReplyOk")) {
+        const r2 = __xar_m.ref;
+        if ((r2 === ref)) {
+          return acr_ets__etsAwaitWrites(al_wrap((n - 1n)), ref, deadline);
+        }
+      }
+      return null;
+    }
+  }
+}
+
+/** Read one snapshot per occupied shard, omitting missing keys. Return nil on reply timeout. */
+/** @param {AcrEts__EtsTable} tbl @param {readonly string[]} keys @caps (!io !actors) @returns {(ReadonlyMap<string, string> | null)} */
+function acr_ets__etsGetMany(tbl, keys) {
+  if ((keys === null)) {
+    return new Map();
+  } else {
+    const groups = acr_ets__etsGroupKeys(keys, acr_ets__etstableNShards(tbl), new Map());
+    const _flushed = acr_ets__etsFlushStale();
+    const ref = sysTimeNs();
+    const deadline = al_wrap((ref + al_wrap((acr_ets__etsTimeoutMs() * 1000000n))));
+    acr_ets__etsSendReads(acr_ets__etstableShards(tbl), 0n, groups, self(), ref, deadline);
+    return acr_ets__etsAwaitReads(al_len(groups), ref, deadline, new Map());
+  }
+}
+
+/** Write independently across shards; last duplicate wins. Failure may leave partial writes. */
+/** @param {AcrEts__EtsTable} tbl @param {readonly [string, string][]} entries @caps (!io !actors) @returns {boolean} */
+function acr_ets__etsPutMany(tbl, entries) {
+  if ((entries === null)) {
+    return true;
+  } else {
+    const groups = acr_ets__etsGroupEntries(entries, acr_ets__etstableNShards(tbl), new Map());
+    const _flushed = acr_ets__etsFlushStale();
+    const ref = sysTimeNs();
+    const deadline = al_wrap((ref + al_wrap((acr_ets__etsTimeoutMs() * 1000000n))));
+    acr_ets__etsSendWrites(acr_ets__etstableShards(tbl), 0n, groups, self(), ref, deadline);
+    return acr_ets__etsAwaitWrites(al_len(groups), ref, deadline);
   }
 }
 

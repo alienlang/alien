@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 654 fns, 0 structs | 317 effectful]
+// [Alien pure view (go) | 660 fns, 0 structs | 317 effectful]
 // effects: sys-exec=118, spawn=14, io=2
 package alien
 
@@ -1404,29 +1404,55 @@ func xatEffParamValidP(nm any) any {
 }
 
 // Validate that a generic header tail is a proper list of distinct non-reserved type (and optionally effect) parameters.
-func xatTparamsValidP(tps any, seen any, allowEff any) any {
+// Validate a generic header's type-parameter list: plain names, `!eff` variables when enabled, and Wave-T9C
+// `(a Trait ...)` trait-constraint entries when `allow-con` is set (never on struct/data/type headers).
+func xatTparamsValidP(tps any, seen any, allowEff any, allowCon any) any {
 	if (tps == nil) {
 		return true
+	} else if (pairp(tps) && pairp(alHead(tps)) && alTruthy(allowCon)) {
+		ent := alHead(tps)
+		if ((xatProperListP(ent) == nil) || (pairp(alTail(ent)) == nil) || (xatSymsNonemptyP(ent) == nil)) {
+			return nil
+		} else {
+			nm := stringDowncase(alStr(alHead(ent)))
+			if (alEqual(nm, "t") || alHas(seen, nm) || (alAt(nm, 0) == 33)) {
+				return nil
+			} else {
+				return xatTparamsValidP(alTail(tps), alPut(seen, nm, true), allowEff, allowCon)
+			}
+		}
 	} else if (pairp(tps) && (!(alHead(tps) == nil)) && symbolp(alHead(tps))) {
 		nm := stringDowncase(alStr(alHead(tps)))
 		if (alEqual(nm, "t") || alHas(seen, nm)) {
 			return nil
 		} else if ((alLen(nm) > 0) && (alAt(nm, 0) == 33)) {
 			if (alTruthy(allowEff) && alTruthy(xatEffParamValidP(nm))) {
-				return xatTparamsValidP(alTail(tps), alPut(seen, nm, true), allowEff)
+				return xatTparamsValidP(alTail(tps), alPut(seen, nm, true), allowEff, allowCon)
 			} else {
 				return nil
 			}
 		} else {
-			return xatTparamsValidP(alTail(tps), alPut(seen, nm, true), allowEff)
+			return xatTparamsValidP(alTail(tps), alPut(seen, nm, true), allowEff, allowCon)
 		}
 	} else {
 		return nil
 	}
 }
 
-// Extract the defined symbol from a plain `name` or generic `(name tp1 ...)` header, allowing `!eff` vars when enabled.
-func xatHdrSym(hdr any, allowEff any) any {
+// Check that every element of a list is a non-nil symbol (a trait-constraint entry carries only names).
+func xatSymsNonemptyP(xs any) any {
+	if (xs == nil) {
+		return true
+	} else if (pairp(xs) && (!(alHead(xs) == nil)) && symbolp(alHead(xs))) {
+		return xatSymsNonemptyP(alTail(xs))
+	} else {
+		return nil
+	}
+}
+
+// Extract the defined symbol from a plain `name` or generic `(name tp1 ...)` header, allowing `!eff` vars and
+// trait constraints when enabled.
+func xatHdrSym(hdr any, allowEff any, allowCon any) any {
 	if ((!(hdr == nil)) && symbolp(hdr) && (!(alEqual(stringDowncase(alStr(hdr)), "t")))) {
 		return hdr
 	} else if (pairp(hdr) &&
@@ -1434,22 +1460,23 @@ func xatHdrSym(hdr any, allowEff any) any {
 		symbolp(alHead(hdr)) &&
 		(!(alEqual(stringDowncase(alStr(alHead(hdr))), "t"))) &&
 		pairp(alTail(hdr)) &&
-		alTruthy(xatTparamsValidP(alTail(hdr), map[any]any{}, allowEff))) {
+		alTruthy(xatTparamsValidP(alTail(hdr), map[any]any{}, allowEff, allowCon))) {
 		return alHead(hdr)
 	} else {
 		return nil
 	}
 }
 
-// Extract the defined symbol from a `def`/`defun` header, allowing valid `!`-prefixed effect parameters.
+// Extract the defined symbol from a `def`/`defun` header, allowing valid `!`-prefixed effect parameters and
+// Wave-T9C `(a Trait ...)` constrained type parameters.
 func xatDefHdrSym(hdr any) any {
-	return xatHdrSym(hdr, true)
+	return xatHdrSym(hdr, true, true)
 }
 
-// Extract the defined symbol from a `type`/`struct`/`data` header, allowing Wave-T9B `!e` effect parameters
-// (concrete capability and uniqueness sigils stay rejected by xat-eff-param-valid-p).
+// Extract the defined symbol from a `type`/`struct`/`data`/`trait` header, allowing Wave-T9B `!e` effect parameters
+// (concrete capability and uniqueness sigils stay rejected by xat-eff-param-valid-p; constraints are def-only).
 func xatTypeHdrSym(hdr any) any {
-	return xatHdrSym(hdr, true)
+	return xatHdrSym(hdr, true, nil)
 }
 
 // Collect type-parameter names from a generic `(name tp1 ...)` header into a lookup map for struct-field disambiguation.
@@ -1459,7 +1486,15 @@ func xatHdrTparamsMapLoop(tps any, acc any) any {
 	} else {
 		return xatHdrTparamsMapLoop(
 			alTail(tps),
-			func() any { if ((!(alHead(tps) == nil)) && symbolp(alHead(tps))) { return alPut(acc, stringDowncase(alStr(alHead(tps))), true) }; return acc }(),
+			func() any {
+				if ((!(alHead(tps) == nil)) && symbolp(alHead(tps))) {
+					return alPut(acc, stringDowncase(alStr(alHead(tps))), true)
+				} else if (pairp(alHead(tps)) && (!(alHead(alHead(tps)) == nil)) && symbolp(alHead(alHead(tps)))) {
+					return alPut(acc, stringDowncase(alStr(alHead(alHead(tps)))), true)
+				} else {
+					return acc
+				}
+			}(),
 		)
 	}
 }
@@ -1764,6 +1799,26 @@ func xatDefunBody(f any) any {
 	return xatStripContracts(xatStripCap(body0))
 }
 
+// Register each Wave-T9C trait method signature `(m ((x a) ...) -> T)` as a callable name with its arity, so
+// calls that dispatch through the trait are neither unbound nor mis-arity in the static audit.
+func xatAddTraitMethods(sigs any, arities any, names any) (any, any) {
+	if (pairp(sigs) == nil) {
+		return arities, names
+	} else {
+		sg := alHead(sigs)
+		if (pairp(sg) && (!(alHead(sg) == nil)) && symbolp(alHead(sg)) && pairp(alTail(sg))) {
+			ar, _var := xatParamsFixedArity(alHead(alTail(sg)), 0)
+			return xatAddTraitMethods(
+				alTail(sigs),
+				alPut(arities, alStr(alHead(sg)), ar),
+				alCons(alStr(alHead(sg)), names),
+			)
+		} else {
+			return xatAddTraitMethods(alTail(sigs), arities, names)
+		}
+	}
+}
+
 // Collect declared arities and symbol names for all top-level functions and structs in the compiler source.
 func xatCollectAritiesLoop(forms any, arities any, names any, tdecls any) (any, any) {
 	if (pairp(forms) == nil) {
@@ -1782,6 +1837,12 @@ func xatCollectAritiesLoop(forms any, arities any, names any, tdecls any) (any, 
 				} else {
 					return xatCollectAritiesLoop(alTail(forms), arities, names, tdecls)
 				}
+			} else if (alEq(alHead(f), alSym("trait")) &&
+				pairp(alTail(f)) &&
+				pairp(alTail(alTail(f))) &&
+				(!(xatTypeHdrSym(alHead(alTail(f))) == nil))) {
+				a1, n1 := xatAddTraitMethods(alTail(alTail(f)), arities, names)
+				return xatCollectAritiesLoop(alTail(forms), a1, n1, tdecls)
 			} else if (alTruthy(xatIsStructHead(alHead(f))) && pairp(alTail(f))) {
 				hsym := xatTypeHdrSym(alHead(alTail(f)))
 				if (!(hsym == nil)) {
@@ -1824,6 +1885,13 @@ func xatCollectTypeNamesLoop(forms any, acc any) any {
 					return xatCollectTypeNamesLoop(alTail(forms), acc)
 				}
 			} else if (alTruthy(xatIsStructHead(alHead(f))) && pairp(alTail(f))) {
+				hsym := xatTypeHdrSym(alHead(alTail(f)))
+				if (!(hsym == nil)) {
+					return xatCollectTypeNamesLoop(alTail(forms), alCons(stringDowncase(alStr(hsym)), acc))
+				} else {
+					return xatCollectTypeNamesLoop(alTail(forms), acc)
+				}
+			} else if (alEq(alHead(f), alSym("trait")) && pairp(alTail(f))) {
 				hsym := xatTypeHdrSym(alHead(alTail(f)))
 				if (!(hsym == nil)) {
 					return xatCollectTypeNamesLoop(alTail(forms), alCons(stringDowncase(alStr(hsym)), acc))
@@ -2365,12 +2433,120 @@ func xatStaticAuditLoop(forms any, arities any, builtins any, specials any, issu
 				} else {
 					return xatStaticAuditLoop(alTail(forms), arities, builtins, specials, alCons("data:bad_hdr", issues))
 				}
+			} else if alEq(alHead(f), alSym("trait")) {
+				if (pairp(alTail(f)) &&
+					pairp(alHead(alTail(f))) &&
+					(!(xatTypeHdrSym(alHead(alTail(f))) == nil)) &&
+					pairp(alTail(alTail(f))) &&
+					alTruthy(xatTraitSigsOkP(alTail(alTail(f))))) {
+					return xatStaticAuditLoop(alTail(forms), arities, builtins, specials, issues)
+				} else {
+					return xatStaticAuditLoop(alTail(forms), arities, builtins, specials, alCons("trait:bad_hdr", issues))
+				}
+			} else if alEq(alHead(f), alSym("impl")) {
+				if (pairp(alTail(f)) &&
+					pairp(alHead(alTail(f))) &&
+					(xatListLen(alHead(alTail(f))) == 2) &&
+					(!(alHead(alHead(alTail(f))) == nil)) &&
+					symbolp(alHead(alHead(alTail(f)))) &&
+					(!(alHead(alTail(alHead(alTail(f)))) == nil)) &&
+					symbolp(alHead(alTail(alHead(alTail(f))))) &&
+					pairp(alTail(alTail(f)))) {
+					return xatStaticAuditLoop(
+						alTail(forms),
+						arities,
+						builtins,
+						specials,
+						xatAuditImplClauses(alTail(alTail(f)), arities, builtins, specials, issues),
+					)
+				} else {
+					return xatStaticAuditLoop(alTail(forms), arities, builtins, specials, alCons("impl:bad_hdr", issues))
+				}
 			} else {
 				return xatStaticAuditLoop(alTail(forms), arities, builtins, specials, issues)
 			}
 		} else {
 			return xatStaticAuditLoop(alTail(forms), arities, builtins, specials, issues)
 		}
+	}
+}
+
+// Audit the method clauses of a Wave-T9C impl declaration exactly like top-level defs: typed parameters bind the
+// body scope, bodies must be proper lists, and every callee must be a known definition or builtin.
+func xatAuditImplClauses(cls any, arities any, builtins any, specials any, issues any) any {
+	if (pairp(cls) == nil) {
+		return issues
+	} else {
+		f := alHead(cls)
+		if (pairp(f) &&
+			symbolp(alHead(f)) &&
+			alTruthy(xatIsDefunHead(alHead(f))) &&
+			pairp(alTail(f)) &&
+			pairp(alTail(alTail(f))) &&
+			pairp(alTail(alTail(alTail(f)))) &&
+			(!(xatDefHdrSym(alHead(alTail(f))) == nil))) {
+			fn := alStr(xatDefHdrSym(alHead(alTail(f))))
+			b0, iss0 := xatAuditParams(nth(2, f), map[any]any{}, fn, issues)
+			body := xatDefunBody(f)
+			iss0b := func() any { if alTruthy(xatProperListP(body)) { return iss0 }; return alCons(alCat(fn, ":bad_body"), iss0) }()
+			stk := xatPushSameBound(body, b0, nil)
+			return xatAuditImplClauses(
+				alTail(cls),
+				arities,
+				builtins,
+				specials,
+				xatAuditWalk(fn, stk, arities, builtins, specials, iss0b),
+			)
+		} else {
+			return xatAuditImplClauses(alTail(cls), arities, builtins, specials, alCons("impl:bad_method", issues))
+		}
+	}
+}
+
+// Validate the `(m ((x a) ...) -> T [!eff])` shape of every trait method signature.
+func xatTraitSigsOkP(sigs any) any {
+	if (sigs == nil) {
+		return true
+	} else if (!pairp(sigs)) {
+		return nil
+	} else {
+		sg := alHead(sigs)
+		return alAnd(
+			pairp(sg),
+			func() any {
+				return alAnd(
+					xatProperListP(sg),
+					func() any {
+						return alAnd(
+							(!(alHead(sg) == nil)),
+							func() any {
+								return alAnd(
+									symbolp(alHead(sg)),
+									func() any {
+										return alAnd(
+											pairp(alTail(sg)),
+											func() any {
+												return alAnd(
+													xatProperListP(alHead(alTail(sg))),
+													func() any {
+														return alAnd(
+															pairp(alHead(alTail(sg))),
+															func() any {
+																return alAnd((xatListLen(sg) >= 4), func() any { return xatTraitSigsOkP(alTail(sigs)) })
+															},
+														)
+													},
+												)
+											},
+										)
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
 	}
 }
 
@@ -2531,12 +2707,42 @@ func xatTrWalk(fn any, stk any) any {
 }
 
 // Collect all compiler functions that violate the 100% self-tail-recursion Stage-0 invariant.
+// Audit the method clauses of an impl declaration for direct non-tail self-recursion, like any top-level def.
+func xatTrImplClauses(cls any, bad any) any {
+	if (pairp(cls) == nil) {
+		return bad
+	} else {
+		f := alHead(cls)
+		if (pairp(f) &&
+			symbolp(alHead(f)) &&
+			alTruthy(xatIsDefunHead(alHead(f))) &&
+			pairp(alTail(f)) &&
+			(!(xatDefHdrSym(alHead(alTail(f))) == nil))) {
+			fn := alStr(xatDefHdrSym(alHead(alTail(f))))
+			body := xatDefunBody(f)
+			return xatTrImplClauses(
+				alTail(cls),
+				func() any { if alTruthy(xatTrWalk(fn, xatTrPushSeq(body, true, nil))) { return alCons(fn, bad) }; return bad }(),
+			)
+		} else {
+			return xatTrImplClauses(alTail(cls), bad)
+		}
+	}
+}
+
+// Collect all compiler functions that violate the 100% self-tail-recursion Stage-0 invariant, impl methods included.
 func xatAuditTailRecLoop(forms any, bad any) any {
 	if (forms == nil) {
 		return reverse(bad)
 	} else {
 		f := alHead(forms)
-		if (pairp(f) && symbolp(alHead(f)) && alTruthy(xatIsDefunHead(alHead(f))) && pairp(alTail(f))) {
+		if (pairp(f) &&
+			symbolp(alHead(f)) &&
+			alEq(alHead(f), alSym("impl")) &&
+			pairp(alTail(f)) &&
+			pairp(alTail(alTail(f)))) {
+			return xatAuditTailRecLoop(alTail(forms), xatTrImplClauses(alTail(alTail(f)), bad))
+		} else if (pairp(f) && symbolp(alHead(f)) && alTruthy(xatIsDefunHead(alHead(f))) && pairp(alTail(f))) {
 			hsym := xatDefHdrSym(alHead(alTail(f)))
 			if (hsym == nil) {
 				return xatAuditTailRecLoop(alTail(forms), bad)
@@ -3093,6 +3299,55 @@ func xatPhase0T9bSelfcheck() any {
 	}
 }
 
+// Verify the Phase 0 auditor handles Wave-T9C forms (trait declarations, impl method clauses, and
+// trait-constrained generic def headers) while still catching body bugs, non-tail impl recursion, and
+// malformed trait/impl declarations.
+func xatPhase0T9cSelfcheck() any {
+	okSrc := alCat("(trait (xa-t9c-ord a) (xa-t9c-cmp ((x a) (y a)) -> i64))\n", "(trait (xa-t9c-show b) (xa-t9c-shw ((x b)) -> str))\n", "(impl (xa-t9c-ord i64)\n", "  (def xa-t9c-cmp ((x i64) (y i64)) -> i64 (if (fx< x y) -1 1)))\n", "(impl (xa-t9c-show sym)\n", "  (def xa-t9c-shw ((x sym)) -> str (str x)))\n", "(def (xa-t9c-max (a xa-t9c-ord) (b xa-t9c-show) !e) ((x a) (y a) (tg b)) -> str !e\n", "  (cat (xa-t9c-shw tg) (str (if (fx> (xa-t9c-cmp x y) 0) x y))))\n")
+	okForms := xaStdParseLisp(okSrc)
+	okTnames := xatCollectTypeNamesLoop(okForms, nil)
+	okTdecls := xatMapPutList(map[any]any{}, okTnames)
+	badBodyForms := xaStdParseLisp(alCat("(trait (xa-t9c-ord a) (xa-t9c-cmp ((x a) (y a)) -> i64))\n", "(impl (xa-t9c-ord i64)\n", "  (def xa-t9c-cmp ((x i64) (y i64)) -> i64 (fx+ x qq)))\n", "(def xa-t9c-call ((x i64)) -> i64 (xa-t9c-cmp x))\n"))
+	badTrForms := xaStdParseLisp(alCat("(trait (xa-t9c-num a) (xa-t9c-dbl ((x a)) -> a))\n", "(impl (xa-t9c-num i64)\n", "  (def xa-t9c-dbl ((x i64)) -> i64 (if (fx= x 0) 0 (fx+ 1 (xa-t9c-dbl (fx- x 1))))))\n"))
+	badDeclForms := xaStdParseLisp(alCat("(trait xa-t9c-flat (xa-t9c-m ((x a)) -> i64))\n", "(impl xa-t9c-ord (def xa-t9c-m ((x i64)) -> i64 1))\n"))
+	okAr, okNames := xatCollectAritiesLoop(okForms, map[any]any{}, nil, okTdecls)
+	badAr, _bn := xatCollectAritiesLoop(badBodyForms, map[any]any{}, nil, map[any]any{})
+	badDeclAr, _dn := xatCollectAritiesLoop(badDeclForms, map[any]any{}, nil, map[any]any{})
+	okIss := xatStaticAudit(okForms, okAr)
+	okTr := xatAuditTailRec(okForms)
+	okNs := xatAppendList(xatCheckNsLoop(okNames, nil), xatCheckTypeNsLoop(okTnames, nil))
+	badIss := xatStaticAudit(badBodyForms, badAr)
+	badTr := xatAuditTailRec(badTrForms)
+	badDeclIss := xatStaticAudit(badDeclForms, badDeclAr)
+	if (!(okIss == nil)) {
+		return alCat("t9c positive static issues: ", stringJoin(okIss, ", "))
+	} else if (!(okTr == nil)) {
+		return alCat("t9c positive false non-tail: ", alHead(okTr))
+	} else if (!(okNs == nil)) {
+		return alCat("t9c positive false ns: ", alHead(okNs))
+	} else if (member("xa-t9c-ord", okTnames) == nil) {
+		return "t9c dropped a trait declaration type name"
+	} else if (!(alMapGetOr(okAr, "xa-t9c-cmp", -1) == 2)) {
+		return "t9c miscounted the declared arity of a trait method"
+	} else if (!(alMapGetOr(okAr, "xa-t9c-max", -1) == 3)) {
+		return "t9c miscounted the arity of a trait-constrained generic def"
+	} else if (member("xa-t9c-cmp", okNames) == nil) {
+		return "t9c dropped a trait method from the namespace audit"
+	} else if (member("xa-t9c-cmp:unbound:qq", badIss) == nil) {
+		return "t9c missed an unbound variable in an impl method body"
+	} else if (member("xa-t9c-call:arity:xa-t9c-cmp", badIss) == nil) {
+		return "t9c missed an under-applied call to a trait method"
+	} else if (member("xa-t9c-dbl", badTr) == nil) {
+		return "t9c missed non-tail direct self-recursion in an impl method body"
+	} else if (member("trait:bad_hdr", badDeclIss) == nil) {
+		return "t9c accepted a trait declaration without a (Name a) header"
+	} else if (member("impl:bad_hdr", badDeclIss) == nil) {
+		return "t9c accepted an impl declaration without a (Trait Type) header"
+	} else {
+		return nil
+	}
+}
+
 // Phase 0: verify 29-module assembly, embedded-stdlib parity, static/tail-rec/namespace audits, objdump self-check, and 0 src/tools collisions.
 // !caps: (!io !fs-ro !exec)
 func xatRunPhase0(cfg any) any {
@@ -3164,13 +3419,26 @@ func xatRunPhase0(cfg any) any {
 					t7Sc := xatPhase0T7Selfcheck()
 					t9aSc := xatPhase0T9aSelfcheck()
 					t9bSc := xatPhase0T9bSelfcheck()
-					objErr := func() any { if (alTruthy(dups) || alTruthy(w12Sc) || alTruthy(t7Sc) || alTruthy(t9aSc) || alTruthy(t9bSc)) { return nil }; return xatObjdumpSelfcheck() }()
+					t9cSc := xatPhase0T9cSelfcheck()
+					objErr := func() any {
+						if (alTruthy(dups) ||
+							alTruthy(w12Sc) ||
+							alTruthy(t7Sc) ||
+							alTruthy(t9aSc) ||
+							alTruthy(t9bSc) ||
+							alTruthy(t9cSc)) {
+							return nil
+						} else {
+							return xatObjdumpSelfcheck()
+						}
+					}()
 					embedErr := func() any {
 						if (alTruthy(dups) ||
 							alTruthy(w12Sc) ||
 							alTruthy(t7Sc) ||
 							alTruthy(t9aSc) ||
 							alTruthy(t9bSc) ||
+							alTruthy(t9cSc) ||
 							alTruthy(objErr)) {
 							return nil
 						} else {
@@ -3188,6 +3456,8 @@ func xatRunPhase0(cfg any) any {
 						return alCat("Phase 0 Wave T9A auditor self-check: ", t9aSc)
 					} else if (!(t9bSc == nil)) {
 						return alCat("Phase 0 Wave T9B auditor self-check: ", t9bSc)
+					} else if (!(t9cSc == nil)) {
+						return alCat("Phase 0 Wave T9C auditor self-check: ", t9cSc)
 					} else if alTruthy(objErr) {
 						return alCat("Phase 0 objdump sanity self-check: ", objErr)
 					} else if alTruthy(embedErr) {

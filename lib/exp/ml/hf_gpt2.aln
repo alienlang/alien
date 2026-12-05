@@ -96,17 +96,6 @@
         (if (null b) y (ops/t-add y b)))
       (ops/t-linear x w b)))
 
-  ;; Uses HuggingFace GPT-2's tanh-based gelu_new rather than exact erf-based GELU.
-  (def- gpt2-gelu-new ((x ten/Tensor)) -> ten/Tensor
-    (let* ((dt (ten/tensor-dtype x))
-           (half (ten/tensor-full nil dt 0.5))
-           (one (ten/tensor-full nil dt 1.0))
-           (cubic (ten/tensor-full nil dt 0.044715))
-           (sqrt-two-over-pi (ten/tensor-full nil dt 0.7978845608028654))
-           (x3 (ops/t-mul (ops/t-mul x x) x))
-           (u (ops/t-mul sqrt-two-over-pi (ops/t-add x (ops/t-mul cubic x3)))))
-      (ops/t-mul (ops/t-mul half x) (ops/t-add one (ops/t-tanh u)))))
-
   ;; Normalizes token-ids (rank-2 Tensor, rank-1 Tensor, or list of i64) into a rank-2 (B, T) Tensor.
   (def- normalize-token-ids ((token-ids any)) -> ten/Tensor
     (cond
@@ -426,7 +415,7 @@
            (merged (ten/t-reshape (ten/t-contiguous (ten/t-transpose attn 1 2)) (list b tlen d)))
            (x1 (ops/t-add x (proj-fwd merged c-proj-w c-proj-b conv1d)))
            (h2 (ops/t-layernorm x1 ln2-w ln2-b eps))
-           (fc (gpt2-gelu-new (proj-fwd h2 mlp-fc-w mlp-fc-b conv1d)))
+           (fc (ops/t-gelu-tanh (proj-fwd h2 mlp-fc-w mlp-fc-b conv1d)))
            (x2 (ops/t-add x1 (proj-fwd fc mlp-proj-w mlp-proj-b conv1d))))
       (cons x2 (cons kh vh))))
 
@@ -506,7 +495,6 @@
            (conv1d (gpt2config-use-conv1d-layout cfg))
            (xsh (ten/tensor-shape x))
            (b (nth-i64 xsh 0))
-           (dt (ten/tensor-dtype x))
            (p (cat "transformer.h." (str li)))
            (ln1-w (param-get params (cat p ".ln_1.weight")))
            (ln1-b (param-get params (cat p ".ln_1.bias")))
@@ -525,20 +513,18 @@
            (q (ten/t-slice qkv -1 0 d))
            (k (ten/t-slice qkv -1 d (fx* 2 d)))
            (v (ten/t-slice qkv -1 (fx* 2 d) (fx* 3 d)))
-           (q-new (ten/t-transpose (ten/t-reshape q (list b 1 nh dh)) 1 2))
-           (k-new (ten/t-contiguous (ten/t-transpose (ten/t-reshape k (list b 1 nh dh)) 1 2)))
-           (v-new (ten/t-contiguous (ten/t-transpose (ten/t-reshape v (list b 1 nh dh)) 1 2)))
+           ;; Moving the single-token dimension does not change linear element order.
+           (head-shape (list b nh 1 dh))
+           (q-new (ten/t-reshape q head-shape))
+           (k-new (ten/t-reshape k head-shape))
+           (v-new (ten/t-reshape v head-shape))
            (k-full (ops/t-concat (list (car layer-kv) k-new) 2))
            (v-full (ops/t-concat (list (cdr layer-kv) v-new) 2))
-           (kt (ten/t-transpose k-full -2 -1))
-           (scale (ten/tensor-full '() dt (f64/ 1.0 (f64sqrt (f64 dh)))))
-           (scores (ops/t-mul (ops/t-matmul q-new kt) scale))
-           (weights (ops/t-softmax scores -1))
-           (attn (ops/t-matmul weights v-full))
-           (merged (ten/t-reshape (ten/t-contiguous (ten/t-transpose attn 1 2)) (list b 1 d)))
+           (attn (ops/t-decode-attention q-new k-full v-full (f64/ 1.0 (f64sqrt (f64 dh)))))
+           (merged (ten/t-reshape attn (list b 1 d)))
            (x1 (ops/t-add x (proj-fwd merged c-proj-w c-proj-b conv1d)))
            (h2 (ops/t-layernorm x1 ln2-w ln2-b eps))
-           (fc (gpt2-gelu-new (proj-fwd h2 mlp-fc-w mlp-fc-b conv1d)))
+           (fc (ops/t-gelu-tanh (proj-fwd h2 mlp-fc-w mlp-fc-b conv1d)))
            (x2 (ops/t-add x1 (proj-fwd fc mlp-proj-w mlp-proj-b conv1d))))
       (cons x2 (cons k-full v-full))))
 

@@ -1,0 +1,20 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Wave-T9C: dispatch resolves through typed `let` binders, typed parameters and declared return types.
+(struct Point (px i64) (py i64))
+
+(trait (Ord a)
+  (cmp ((x a) (y a)) -> i64))
+
+(impl (Ord i64)
+  (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+
+(impl (Ord Point)
+  (def cmp ((x Point) (y Point)) -> i64 (- (Point-px x) (Point-px y))))
+
+(def origin () -> Point (make-Point 0 0))
+
+(def main () -> (list i64)
+  (let* ((p (make-Point 4 1))
+         (q (origin))
+         ((n i64) 9))
+    (list (cmp p q) (cmp q p) (cmp n 2) (cmp (origin) p))))

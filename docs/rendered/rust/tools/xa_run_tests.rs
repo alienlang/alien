@@ -2398,7 +2398,11 @@ pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
         "lib/exp/jsonrpc.aln",
         "lib/exp/fs_safe.aln",
         "lib/exp/path.aln",
-        "lib/exp/lsp.aln"
+        "lib/exp/lsp.aln",
+        "lib/exp/prop.aln",
+        "lib/exp/prop_json.aln",
+        "lib/exp/prop_try.aln",
+        "lib/exp/regex.aln"
     ];
     let ex_fs = xrt_list_matching_files(repo_root, "examples", "", ".aln", None);
     let bench_fs = vec![
@@ -2417,7 +2421,8 @@ pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
         "tools/scripts/update-bench-docs.aln",
         "tools/scripts/sync-doc-links.aln",
         "tools/scripts/alien-flamegraph.aln",
-        "tools/scripts/alien-lsp.aln"
+        "tools/scripts/alien-lsp.aln",
+        "tools/scripts/alien-prop.aln"
     ];
     let test_fs = vec![
         "tests/tooling_harness_check.aln",
@@ -2451,7 +2456,11 @@ pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
         "tests/exp_jsonrpc_regress_test.aln",
         "tests/exp_lib_fastpaths_test.aln",
         "tests/exp_lsp_test.aln",
-        "tests/exp_lsp_e2e_test.aln"
+        "tests/exp_lsp_e2e_test.aln",
+        "tests/exp_prop_test.aln",
+        "tests/exp_prop_cli_test.aln",
+        "tests/exp_regex_test.aln",
+        "tests/exp_regex_redos_test.aln"
     ];
     append(
         src_fs,
@@ -2528,6 +2537,8 @@ pub fn xrt_wave1_jobs(cfg: Val, irv_log: Val) -> Val {
         xrt_cmd_job("exp-script-os-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["os"]), env_s, wd, None),
         xrt_cmd_job("exp-lib-fastpaths-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["fastpaths"]), env_s, wd, None),
         xrt_cmd_job("exp-lsp-e2e-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["lsp"]), env_s, wd, None),
+        xrt_cmd_job("exp-prop-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["prop"]), env_s, wd, None),
+        xrt_cmd_job("exp-regex-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["regex"]), env_s, wd, None),
         xrt_cmd_job("alien-run --self-test", "", vec!["build/alien-run", "--self-test"], env_s, wd, None),
         xrt_cmd_job("alien-air-eval --self-test", "", vec!["build/alien-air-eval", "--self-test"], env_s, wd, None),
         xrt_cmd_job("tooling-harness-check", "", xrt_aln_script(repo, "tests/tooling_harness_check.aln", None), env_s, wd, None),
@@ -2621,7 +2632,7 @@ pub fn xrt_do_test_body(st: Val, cfg: Val, jobs: Val, lean_log: Val, irv_log: Va
     }
 }
 
-/// Build and execute the five showcase jobs inside a caller-owned private run directory, parallelizing when jobs > 1.
+/// Build and execute the six showcase jobs inside a caller-owned private run directory, parallelizing when jobs > 1.
 // !caps: (!io !fs !exec !actors !try)
 pub fn xrt_run_examples_work(st: Val, cfg: Val, work: Val, jobs: Val) -> Val {
     let repo = cfg.get("repo");
@@ -2632,6 +2643,16 @@ pub fn xrt_run_examples_work(st: Val, cfg: Val, work: Val, jobs: Val) -> Val {
     let ex_jobs = vec![
         xrt_cmd_job("example: hello_pure.aln", "", vec!["build/alien", "--strict-types", "--file", "examples/hello_pure.aln", "--run", "demo"], env_s, wd, None),
         xrt_cmd_job("example: macros_demo.aln", "", vec!["build/alien", "--lib-dir", "lib", "--file", "examples/macros_demo.aln", "--run", "demo"], env_s, wd, None),
+        xrt_cmd_job("example: traits_demo.aln", "", vec![
+            "build/alien",
+            "--strict-types",
+            "--caps",
+            "none",
+            "--file",
+            "examples/traits_demo.aln",
+            "--run",
+            "main"
+        ], env_s, wd, None),
         xrt_cmd_job("example: multicore_actors.aln", "", vec!["build/alien", "--strict-types", "--file", "examples/multicore_actors.aln", "--run", "demo"], env_s, wd, None),
         xrt_mk_job(sym("ex-remote-jit"), "example: remote_jit_tcp.aln", "", vec![repo, need_cd, script_path, work]),
         xrt_mk_job(sym("ex-tcp-actors"), "example: tcp_actors.aln", "", vec![repo, need_cd, script_path, work])

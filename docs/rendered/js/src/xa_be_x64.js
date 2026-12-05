@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 864 fns, 0 structs | 3 effectful]
+// [Alien pure view (js) | 868 fns, 0 structs | 3 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2481,7 +2481,7 @@ function xaBeX64BuildFrameOpts(airFn, mfn, raRes, vrepM, framelessMode) {
   const fscanFl = tail(fscan);
   const hasCall = al_bool((!((fscanFl & 1n) === 0n)));
   const hasSimd = xaBeX64VregsHasSimdP(vregs, 0n, nv);
-  const liveM = xaBeX64LiveVidsMap(xaAirRaIvinfoIvs(xaAirRaResIvinfo(raRes)), new Map());
+  const liveM = xaBeX64LiveVids(xaAirRaIvinfoIvs(xaAirRaResIvinfo(raRes)), nv);
   const pcTmp = xaBeX64ParcopiesNeedTmpP(xaAirRaResParcopies(raRes));
   const savedRoots = xaBeX64ExtractRootRegs(xaAirRaResSavedRoots(raRes), null);
   const kRoots = xaListLen(savedRoots);
@@ -4436,6 +4436,73 @@ function xaBeX64LiveVidsMap(ivs, m) {
   }
 }
 
+/**
+ * Largest vreg id a dense live-set bit table covers: 4000 slots (32000 bytes) stay below the 32 KiB young-generation
+ * object limit and bound the whole-vector copy each `i64-vec-set` makes in the Stage-0 VM.
+ */
+/** @returns {bigint} */
+function xaBeX64LiveVidsCap() {
+  return 4000n;
+}
+
+/**
+ * Sets slot `vid` of an `nv`-slot dense live-set bit table for every interval with a valid start position, or nil
+ * for an interval whose vreg id falls outside the table (RA leaves ids equal to their vreg index except on its
+ * restart path), which sends the caller back to the hash set.
+ */
+// local
+/** @param {bigint[]} v @param {bigint} nv @unique v: !i64-vec */
+function xaBeX64LiveVidsFill(ivs, v, nv) {
+  if ((ivs === null)) {
+    return v;
+  } else {
+    const iv = head(ivs);
+    const s = xaAirRaIvStart(iv);
+    const vid = xaAirRaIvVid(iv);
+    if ((s < 0n)) {
+      return xaBeX64LiveVidsFill(tail(ivs), v, nv);
+    } else if ((numberp(vid) && (vid >= 0n) && (vid < nv))) {
+      return xaBeX64LiveVidsFill(tail(ivs), i64VecSet(v, vid, 1n), nv);
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * Live-vreg set of an RA interval list over `nv` vregs as a dense bit table, falling back to the hash set past the
+ * dense cap or for an out-of-range id. Read it only through xa-be-x64-live-vid-p: a function's hundreds of live
+ * vreg ids cost one vector slot each here instead of a hashed map insertion.
+ */
+/** @param {bigint} nv */
+function xaBeX64LiveVids(ivs, nv) {
+  if (((nv <= 0n) || (nv > xaBeX64LiveVidsCap()))) {
+    return xaBeX64LiveVidsMap(ivs, new Map());
+  } else {
+    const v = xaBeX64LiveVidsFill(ivs, new Array(al_idx(nv)).fill(0n), nv);
+    if ((v === null)) {
+      return xaBeX64LiveVidsMap(ivs, new Map());
+    } else {
+      return v;
+    }
+  }
+}
+
+/** True when vreg id `vid` has a live RA interval in either live-set representation (a nil id is never live). */
+function xaBeX64LiveVidP(liveM, vid) {
+  if (Array.isArray(liveM)) {
+    return (
+      numberp(vid) &&
+      (
+        al_bool((vid >= 0n)) &&
+        (al_bool((vid < al_len(liveM))) && al_bool((al_vec_ref(liveM, vid) === 1n)))
+      )
+    );
+  } else {
+    return al_bool(liveM.has(vid));
+  }
+}
+
 /** Bounds-check an overflow argument slot against the 1024-qword gs:[512..] thread-context buffer. */
 function xaBeX64ExtraArgSlotOkP(eidx, rk) {
   const nq = (al_eq(rk, sym("simd")) ? 2n : 1n);
@@ -4462,7 +4529,7 @@ function xaBeX64EntryParamSplit(params, gidx, fidx, eidx, locMap, vmap, liveM, t
     const simdP = al_eq(rk, sym("simd"));
     const vid0 = vmap.get(pname);
     const vid = ((vid0 === null) ? -1n : vid0);
-    const liveP = (al_bool((vid >= 0n)) && al_bool(liveM.has(vid)));
+    const liveP = ((vid >= 0n) ? xaBeX64LiveVidP(liveM, vid) : null);
     const locRaw = ((!al_truthy(liveP)) ? null : locMap.get(vid));
     const loc = (
       ((!(locRaw === null)) && al_truthy(simdP) && al_truthy(xaAirRaRawSlotP(locRaw)))
@@ -4567,7 +4634,7 @@ function xaBeX64CloSelfPairs(vids, locMap, liveM, acc) {
     return reverse(acc);
   } else {
     const vid = head(vids);
-    const liveP = al_bool(liveM.has(vid));
+    const liveP = xaBeX64LiveVidP(liveM, vid);
     const loc = (al_truthy(liveP) ? locMap.get(vid) : null);
     return xaBeX64CloSelfPairs(tail(vids), locMap, liveM, ((loc === null) ? acc : cons(cons(loc, "r10"), acc)));
   }
@@ -6801,7 +6868,7 @@ function xaBeX64EmitMvGprRecvCore(raLocs, xlocs, liveFlags, fr, skipClearMarkerP
 /** Check whether a named AIR vreg has a live RA interval (used to skip storing dead results). */
 function xaBeX64VnameLiveP(vname, vmap, liveM) {
   const vid = vmap.get(vname);
-  return (al_bool((!(vid === null))) && al_bool(liveM.has(vid)));
+  return ((!(vid === null)) ? xaBeX64LiveVidP(liveM, vid) : null);
 }
 
 /** Partition call return destinations into GPR return lanes and xmm0..xmm7 FP/SIMD parcopy pairs. */
@@ -6815,7 +6882,7 @@ function xaBeX64SplitRecvDsts(dsts, locMap, vmap, fr, fidx, gprRa, gprXl, gprLiv
     const rk = xaAirRaRepKind(xaAirRaNormRep(dty));
     const fpOrSimd = (al_eq(rk, sym("fp")) || al_eq(rk, sym("simd")));
     const vid = vmap.get(dname);
-    const liveP = al_bool(xaBeX64FrLiveM(fr).has(vid));
+    const liveP = xaBeX64LiveVidP(xaBeX64FrLiveM(fr), vid);
     const loc0 = locMap.get(vid);
     const loc = (
       (al_eq(rk, sym("simd")) && al_truthy(xaAirRaRawSlotP(loc0)))
@@ -11079,6 +11146,8 @@ function xaBeX64SysNum(sname) {
     return 10n;
   } else if (al_equal(sname, "munmap")) {
     return 11n;
+  } else if (al_equal(sname, "madvise")) {
+    return 28n;
   } else if (al_equal(sname, "brk")) {
     return 12n;
   } else if (al_equal(sname, "rt_sigaction")) {
@@ -13229,7 +13298,7 @@ function xaBeX64CollectHandlerParams(params, locMap, vmap, fr, raAcc, xlAcc, liv
   } else {
     const pname = xaAirVParamName(head(params));
     const vid = vmap.get(pname);
-    const liveP = al_bool(xaBeX64FrLiveM(fr).has(vid));
+    const liveP = xaBeX64LiveVidP(xaBeX64FrLiveM(fr), vid);
     const raloc = locMap.get(vid);
     const xloc = xaBeX64ResolveLoc(raloc, fr);
     return xaBeX64CollectHandlerParams(tail(params), locMap, vmap, fr, cons(raloc, raAcc), cons(xloc, xlAcc), cons(liveP, liveAcc));
@@ -20787,29 +20856,6 @@ function xaBeX64ListLongerP(xs, n) {
 }
 
 /**
- * Collect `label -> (list rev-code cc E B1)` for unaligned loop-header candidates of the hot IR (a local label some
- * `jmp` targets, per `jm`, whose block is a 1..6 instruction straight-line test, one invertible `jcc E`, then the body
- * label B1).
- */
-function xaBeX64DupHdrs(xs, coldFirst, prevOp, jm, hdrs) {
-  if (((xs === null) || ((!(coldFirst === null)) && al_equal(head(xs), coldFirst)))) {
-    return hdrs;
-  } else if (((head(head(xs)) === 0n) &&
-    (!(prevOp === 51n)) &&
-    jm.has(nth(1n, head(xs))) &&
-    al_truthy(xaBeX64PeepLocalLblP(nth(1n, head(xs)))))) {
-    const hdr = xaBeX64RotHdr(tail(xs), 0n, null);
-    return xaBeX64DupHdrs(tail(xs), coldFirst, 0n, jm, (
-      ((!(hdr === null)) && (!(al_truthy(xaBeX64ListLongerP(nth(0n, hdr), 6n)))))
-        ? mapPut(hdrs, nth(1n, head(xs)), [nth(0n, hdr), nth(1n, hdr), nth(2n, hdr), nth(3n, hdr)])
-        : hdrs
-    ));
-  } else {
-    return xaBeX64DupHdrs(tail(xs), coldFirst, head(head(xs)), jm, hdrs);
-  }
-}
-
-/**
  * Replace each hot back-edge `jmp H` to a collected unaligned loop header by a copy of H's test that branches back
  * into the body: `H-test; j!cc B1; jmp E` (loop inversion by duplication). Every iteration then skips the jump to
  * the header while the loop entry still falls into the original test. `seen` holds the headers already passed.
@@ -20835,21 +20881,55 @@ function xaBeX64DupBackEdges(xs, hdrs, seen, coldFirst, inCold, acc, ref) {
 }
 
 /**
- * Collect `label -> code` for small return blocks some `jmp` targets (per `jm`): a local label followed by at most 4
- * straight-line instructions and `ret` (the code includes the `ret`). Only blocks that end the function path are
- * copied, so no edge is lost.
+ * One walk collecting both halves of the layout pass's label survey: `label -> (list rev-code cc E B1)` for unaligned
+ * loop-header candidates (a local label some `jmp` targets, per `jm`, whose block is a 1..6 instruction straight-line
+ * test, one invertible `jcc E`, then the body label B1) and `label -> code` for every local label whose block is a
+ * small return block (a local label followed by at most 4 straight-line instructions and `ret`, the `ret`
+ * included). Headers stop at `cold-first` (rotation never moves cold code); return
+ * blocks span the whole list and are collected for all local labels, not only the jmp-targeted ones, because header
+ * duplication grows the jump-target set with the header exits and must not pay a second traversal to see them.
+ * Back-edge duplication only rewrites `jmp H` edges, which `xa-be-x64-ret-body` already refuses, so no return block
+ * it collected here changes and none appears. Returns `(hdrs . rets)`.
  */
-function xaBeX64RetBlocks(xs, jm, m) {
+// local
+/** @param {bigint} prevOp */
+function xaBeX64HdrRetScan(xs, coldFirst, prevOp, inCold, jm, hdrs, rets) {
   if ((xs === null)) {
-    return m;
+    return cons(hdrs, rets);
   } else {
     const ins = head(xs);
-    if (((head(ins) === 0n) && jm.has(nth(1n, ins)) && al_truthy(xaBeX64PeepLocalLblP(nth(1n, ins))))) {
+    const cold1 = (al_truthy(inCold) ? inCold : (al_bool((!(coldFirst === null))) && al_equal(ins, coldFirst)));
+    if (((head(ins) === 0n) && al_truthy(xaBeX64PeepLocalLblP(nth(1n, ins))))) {
+      const lbl = nth(1n, ins);
+      const tgtP = al_bool(jm.has(lbl));
+      const hdr = (
+        (al_truthy(cold1) || (prevOp === 51n) || (!al_truthy(tgtP)))
+          ? null
+          : xaBeX64RotHdr(tail(xs), 0n, null)
+      );
       const body = xaBeX64RetBody(tail(xs), 0n, null);
-      return xaBeX64RetBlocks(tail(xs), jm, ((body === null) ? m : mapPut(m, nth(1n, ins), body)));
+      return xaBeX64HdrRetScan(tail(xs), coldFirst, 0n, cold1, jm, (
+        ((!(hdr === null)) && (!(al_truthy(xaBeX64ListLongerP(nth(0n, hdr), 6n)))))
+          ? mapPut(hdrs, lbl, [nth(0n, hdr), nth(1n, hdr), nth(2n, hdr), nth(3n, hdr)])
+          : hdrs
+      ), ((body === null) ? rets : mapPut(rets, lbl, body)));
     } else {
-      return xaBeX64RetBlocks(tail(xs), jm, m);
+      return xaBeX64HdrRetScan(tail(xs), coldFirst, head(ins), cold1, jm, hdrs, rets);
     }
+  }
+}
+
+/**
+ * Keep only the surveyed return blocks whose label some `jmp` targets (per `jm`): the set xa-be-x64-dup-ret-jumps
+ * may copy, so no edge is lost by duplicating a block that only ends a function path.
+ */
+// local
+function xaBeX64RetsForTgts(ks, rets, jm, m) {
+  if ((ks === null)) {
+    return m;
+  } else {
+    const k = head(ks);
+    return xaBeX64RetsForTgts(tail(ks), rets, jm, (jm.has(k) ? mapPut(m, k, rets.get(k)) : m));
   }
 }
 
@@ -20943,14 +21023,21 @@ function xaBeX64HdrExits(ks, hdrs, m) {
 function xaBeX64LoopLayout(xs, ref, coldFirst, has51P, jm0) {
   const rot = (al_truthy(has51P) ? xaBeX64RotateLoops(xs, ref, coldFirst, null) : cons(xs, ref));
   const jm = (al_truthy(has51P) ? xaBeX64JmpTgts(head(rot), new Map()) : jm0);
-  const hdrs = ((al_len(jm) === 0n) ? jm : xaBeX64DupHdrs(head(rot), coldFirst, 0n, jm, new Map()));
+  const hr = (
+    (al_len(jm) === 0n)
+      ? cons(jm, jm)
+      : xaBeX64HdrRetScan(head(rot), coldFirst, 0n, null, jm, new Map(), new Map())
+  );
+  const hdrs = head(hr);
+  const rets0 = tail(hr);
+  const noHdr = al_bool((al_len(hdrs) === 0n));
   const dup = (
-    (al_len(hdrs) === 0n)
+    al_truthy(noHdr)
       ? rot
       : xaBeX64DupBackEdges(head(rot), hdrs, new Map(), coldFirst, null, null, tail(rot))
   );
-  const jm2 = xaBeX64HdrExits(mapKeys(hdrs), hdrs, jm);
-  const rets = ((al_len(jm2) === 0n) ? jm2 : xaBeX64RetBlocks(head(dup), jm2, new Map()));
+  const jm2 = (al_truthy(noHdr) ? jm : xaBeX64HdrExits(mapKeys(hdrs), hdrs, jm));
+  const rets = ((al_len(jm2) === 0n) ? jm2 : xaBeX64RetsForTgts(mapKeys(rets0), rets0, jm2, new Map()));
   if ((al_len(rets) === 0n)) {
     return dup;
   } else {

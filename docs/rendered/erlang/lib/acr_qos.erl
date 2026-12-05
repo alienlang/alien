@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 169 fns, 21 structs | 86 effectful]
-% effects: sys-exec=1, spawn=7
+% [Alien pure view (erlang) | 178 fns, 22 structs | 96 effectful]
+% effects: sys-exec=1, spawn=8
 -module(acr_qos).
--export([qos_config_from_environ/2, qos_config/0, qos_enabled_p/0, qos_parse_cpu_list/1, qos_format_cpu_list/1, qos_affinity_syscall_nr/2, qos_get_affinity/0, qos_thread_affinity/1, qos_cpu_count/0, qos_threads/0, qos_thread_cpu/1, qos_pin_tool/0, qos_set_thread_affinity/2, qos_pin_worker/2, qos_pin_workers/0, qos_lane_norm/1, qos_sched_start_capped/6, qos_sched_start_opts/5, qos_sched_start/2, qos_submit/3, qos_await/2, qos_call/4, qos_spawn_lane/3, qos_set_priority/3, qos_stats/1, qos_sched_stop/1, qos_charge/2, qos_release/2, qos_check_quota/2, qos_quota_stats/1, qos_spawn_quota/4, qos_chan_new/2, qos_chan_bind/1, qos_try_send/2, qos_send_backpressure/3, qos_recv/2, qos_chan_stats/1, qos_chan_close/1]).
+-export([qos_config_from_environ/2, qos_config_from_file/2, qos_config/0, qos_enabled_p/0, qos_parse_cpu_list/1, qos_format_cpu_list/1, qos_affinity_syscall_nr/2, qos_get_affinity/0, qos_thread_affinity/1, qos_cpu_count/0, qos_threads/0, qos_thread_cpu/1, qos_pin_tool/0, qos_set_thread_affinity/2, qos_pin_worker/2, qos_pin_workers/0, qos_lane_norm/1, qos_sched_start_capped/6, qos_sched_start_opts/5, qos_sched_start/2, qos_submit/3, qos_await/3, qos_call/4, qos_spawn_lane/3, qos_set_priority/3, qos_stats/1, qos_sched_stop/1, qos_charge/2, qos_release/2, qos_check_quota/2, qos_quota_stats/1, qos_spawn_quota/4, qos_chan_new/2, qos_chan_bind/1, qos_try_send/2, qos_send_backpressure/3, qos_recv/2, qos_chan_stats/1, qos_chan_close/1]).
 -export_type([qosstats/0, qoschanstats/0]).
 
 %% Effective rt-qos configuration: whether QoS enforcement defaults are on, why, and the knob values.
@@ -20,8 +20,8 @@
 -record(qosst, {hi, nm, lo, idle, busy, classes, ctr, streak, aging_ns, burst, cap, seq, abandoned}).
 
 %% Allocation meter threaded through a quota-guarded actor: charges are checked against the quota
-%% (invariant 0 <= used <= quota) and progress is reported to the guard every report-step bytes.
--record(qosmeter, {guard, quota, used, peak, charges, report_step, reported}).
+%% (invariant 0 <= used <= quota) and every change is reported to the guard.
+-record(qosmeter, {guard, quota, used, peak, charges}).
 
 %% Handle of a quota-guarded actor: id, the actor (typed by its own protocol), and its guard.
 -record(qoshandle, {id, worker, guard}).
@@ -45,8 +45,9 @@
 -type qosstats() :: #{string() => integer()}.
 
 %% Replies sent by the dispatcher. Every admitted task gets exactly one terminal QosDone or
-%% QosFailed, unless its caller canceled it first (qos-call timeout).
-%% -type qosreply(R) :: {qosdone, integer(), atom(), R, integer(), integer()} | {qosfailed, integer(), atom()} | {qossubmitted, integer(), integer(), boolean()} | {qosprioack, integer(), boolean()} | {qoscancelack, integer(), atom()} | {qosstatsack, integer(), qosstats()} | {qoslaneack, integer(), integer()} | {qosstopack, integer(), boolean()}.
+%% QosFailed, unless its caller canceled it first (qos-call timeout). Task ids are only unique per
+%% scheduler, so terminal replies carry the dispatcher's pid (sched) to keep schedulers apart.
+%% -type qosreply(R) :: {qosdone, pid(), integer(), atom(), R, integer(), integer()} | {qosfailed, pid(), integer(), atom()} | {qossubmitted, integer(), integer(), boolean()} | {qosprioack, integer(), boolean()} | {qoscancelack, integer(), atom()} | {qosstatsack, integer(), qosstats()} | {qoslaneack, integer(), integer()} | {qosstopack, integer(), boolean()}.
 
 %% Commands accepted by a lane worker actor.
 %% -type qosworkercmd(A, R) :: {qosrun, qostask(A, R)}.
@@ -55,13 +56,17 @@
 %% dispatcher alone decides each task's terminal outcome).
 %% -type qoscmd(A, R) :: {qossubmit, integer(), atom(), A, pid(), integer()} | {qosresult, pid(), integer(), R, integer(), integer()} | {qossetprio, integer(), integer(), atom(), pid()} | {qoscancel, integer(), integer(), pid()} | {qosaddlane, integer(), atom(), integer(), pid()} | {qosstatsreq, integer(), pid()} | {qosschedstop, integer(), pid()}.
 
-%% Usage reports sent by a metered actor to its guard.
-%% -type qosguardmsg() :: {qosusage, integer(), boolean()}.
+%% Usage reports sent by a metered actor to its guard: absolute used and peak bytes after every change
+%% (releases included), so the guard's final view is exact; over marks a refused overrun.
+%% -type qosguardmsg() :: {qosusage, integer(), integer(), boolean()}.
 
-%% Supervisor notice delivered when a quota-guarded actor terminates (reason :normal, :error,
-%% :heap_quota_exceeded, or :unknown when only a liveness probe saw it die), with its last reported
-%% and peak usage and its quota in bytes.
+%% Supervisor notice delivered exactly once when a quota-guarded actor terminates (reason :normal,
+%% :error, :heap_quota_exceeded, :guard_down when its guard died first and the actor was killed, or
+%% :unknown when only a liveness probe saw it die), with its final used and peak bytes and its quota.
 %% -type qosnotice() :: {qosdown, atom(), atom(), integer(), integer(), integer()}.
+
+%% Guard-to-notifier messages: the usage shadow after each report, then the final notice fields.
+%% -type qosnotifymsg() :: {qosshadow, integer(), integer()} | {qosfinal, atom(), integer(), integer()}.
 
 %% Start-up handoff from a freshly spawned quota-guarded actor to its creator.
 %% -type qoshandoff(M) :: {qoshandoffmsg, integer(), pid(), pid()}.
@@ -78,7 +83,9 @@
 -type qoschanstats() :: #{string() => integer()}.
 
 %% Replies sent by a channel broker (QosRCancelAck canceled=nil means the decision was sent first).
-%% -type qoschanreply(V) :: {qosrsent, integer(), qossendresult()} | {qosrcancelack, integer(), boolean()} | {qosritem, integer(), qosrecvresult(V)} | {qosrstats, integer(), qoschanstats()} | {qosrbind, integer(), boolean()} | {qosrack, integer()}.
+%% QosRGot hands over an item at the same nesting depth its QosPut carried it, so any value a producer
+%% could send can be delivered; QosRItem carries the other receive outcomes.
+%% -type qoschanreply(V) :: {qosrsent, integer(), qossendresult()} | {qosrgot, integer(), V} | {qosrcancelack, integer(), boolean()} | {qosritem, integer(), qosrecvresult(V)} | {qosrstats, integer(), qoschanstats()} | {qosrbind, integer(), boolean()} | {qosrack, integer()}.
 
 %% Commands accepted by a channel broker. Requests and cancels are matched on (ref, reply-to).
 %% -type qoschancmd(V) :: {qosput, integer(), V, boolean(), pid()} | {qosputcancel, integer(), pid()} | {qostake, integer(), boolean(), pid()} | {qostakecancel, integer(), pid()} | {qosbind, integer(), pid()} | {qoscstats, integer(), pid()} | {qoscclose, integer(), pid()} | {qoswatchdown, pid()}.
@@ -203,24 +210,28 @@ qos_config_from_environ(Env, BuildFlag) ->
         end
     ).
 
-%% Read the process's initial environment, or "" when procfs is unavailable.
-% local
-% !caps: !fs-ro
-% -spec qos_read_environ() -> string().
-qos_read_environ() ->
-    case al_null(sys_stat("/proc/self/environ")) of
-        true -> "";
-        false -> read_file("/proc/self/environ")
-    end.
+%% Configuration from a raw environ image file (as /proc/self/environ); a missing, unreadable or
+%% non-regular path is trapped and reads as an empty environment instead of raising.
+% !caps: (!fs-ro !try)
+% -spec qos_config_from_file(string(), boolean()) -> qosconfig().
+qos_config_from_file(Path, BuildFlag) ->
+    Env = qos_read_proc(Path),
+    qos_config_from_environ(
+        case (Env =:= nil orelse Env =:= []) of
+            true -> "";
+            false -> Env
+        end,
+        BuildFlag
+    ).
 
 %% Effective rt-qos configuration of the running process.
-% !caps: !fs-ro
+% !caps: (!fs-ro !try)
 % -spec qos_config() -> qosconfig().
 qos_config() ->
-    qos_config_from_environ(qos_read_environ(), qos_build_flag_p()).
+    qos_config_from_file("/proc/self/environ", qos_build_flag_p()).
 
 %% True when rt-qos was requested by `--acr-rt-qos` or ALIEN_ACR_RT_QOS=1.
-% !caps: !fs-ro
+% !caps: (!fs-ro !try)
 % -spec qos_enabled_p() -> boolean().
 qos_enabled_p() ->
     qosconfig_enabled(qos_config()).
@@ -475,6 +486,43 @@ qos_next_slice(S) ->
         true -> 2000;
         false -> al_wrap((S * 2))
     end.
+
+%% Whole milliseconds left before deadline (sys-time-ns), rounded UP so a positive sub-millisecond
+%% remainder still waits 1 ms instead of spinning on `:after 0`; 0 once the deadline has passed.
+% local
+% !caps: !io
+% -spec qos_ms_left(integer()) -> integer().
+qos_ms_left(Deadline) ->
+    Rem = al_wrap((Deadline - sys_time_ns())),
+    case (Rem =< 0) of
+        true -> 0;
+        false -> al_wrap((1 + al_wrap(al_div(al_wrap((Rem - 1)), 1000000))))
+    end.
+
+%% Quiet-slice wait before the next liveness probe: the slice, capped by the deadline (< 0: none).
+% local
+% !caps: !io
+% -spec qos_slice_wait(integer(), integer()) -> integer().
+qos_slice_wait(Slice, Deadline) ->
+    case (Deadline < 0) of
+        true -> Slice;
+        false ->
+            Left = qos_ms_left(Deadline),
+            case (Left < Slice) of
+                true -> Left;
+                false -> Slice
+            end
+    end.
+
+%% Send from a server actor, trapping a raised send failure (a message nested past the wire encoder's
+%% depth limit, a full mailbox): t when the runtime took the message, nil when the send raised. A send to
+%% a dead pid is taken and silently dropped, so dead peers are detected through links or probes instead.
+% local
+% !caps: (!actors !try)
+% -spec qos_send(pid(), M) -> boolean().
+qos_send(P, Msg) ->
+    R = al_try(fun() -> (P ! Msg) end),
+    ((is_tuple(R) andalso element(1, R) =:= al_vec) andalso (al_at(R, 0) =:= ok)).
 
 %% Skip spaces and tabs from i.
 % local
@@ -980,12 +1028,6 @@ qos_q_remove_for(Q, Id, Owner) ->
         false -> al_cons(al_car(Hit), make_qosqueue(al_cdr(Hit), nil, al_wrap((qosqueue_n(Q) - 1))))
     end.
 
-%% Remove the task with id from a queue, returning (pair found-task new-queue).
-% local
-% -spec qos_q_remove(qosqueue(A, R), integer()) -> {qostask(A, R) | nil, qosqueue(A, R)}.
-qos_q_remove(Q, Id) ->
-    qos_q_remove_for(Q, Id, nil).
-
 %% Add delta to one named counter.
 % local
 % -spec qos_bump(#{string() => integer()}, string(), integer()) -> #{string() => integer()}.
@@ -1143,15 +1185,35 @@ qos_st_bump(St, K) ->
 qos_idle_of(St, Cls) ->
     al_map_get_or(qosst_idle(St), Cls, nil).
 
-%% Wait of a normalized queue head at now, or -1 when the queue is empty.
+%% Wait of a normalized queue head at now (clamped at 0, so a stamp ahead of the dispatcher's clock
+%% never reads as empty), or -1 strictly for an empty queue.
 % local
 % -spec qos_head_wait(qosqueue(A, R), integer()) -> integer().
 qos_head_wait(Q, Now) ->
     H = qos_q_head(Q),
     case (H =:= nil orelse H =:= []) of
         true -> -1;
-        false -> al_wrap((Now - qostask_submit_ns(H)))
+        false ->
+            W = al_wrap((Now - qostask_submit_ns(H))),
+            case (W < 0) of
+                true -> 0;
+                false -> W
+            end
     end.
+
+%% The dispatcher's own pid, stamped on terminal replies (only ever called inside the dispatcher).
+% local
+% !caps: !actors
+% -spec qos_me() -> pid().
+qos_me() ->
+    self().
+
+%% Terminal failure reply for task tk.
+% local
+% !caps: (!actors !try)
+% -spec qos_send_failed(qostask(A, R)) -> boolean().
+qos_send_failed(Tk) ->
+    qos_send(qostask_reply_to(Tk), {qosfailed, qos_me(), qostask_id(Tk), qostask_lane(Tk)}).
 
 %% Choose the lane a general worker serves next (weighted round-robin with aging) from a state
 %% whose queues are normalized. While :high work waits it wins, except that after `burst`
@@ -1197,25 +1259,32 @@ qos_pick_lane(St, Now) ->
         end
     end.
 
-%% Hand task to worker w, recording it busy and updating wait counters.
+%% Hand task to worker w, recording it busy and updating wait counters. A task the runtime cannot
+%% forward (its argument nested past the wire depth limit) fails alone with QosFailed (counter
+%% "undeliverable") and w is offered the next task, so the dispatcher itself never dies of it.
 % local
-% !caps: !actors
+% !caps: (!io !actors !try)
 % -spec qos_dispatch(qosst(A, R), pid(), qostask(A, R), integer()) -> qosst(A, R).
 qos_dispatch(St, W, Task, Now) ->
-    Lane = qostask_lane(Task),
-    K = qos_lane_key(Lane),
-    Ctr = qos_raise(
-        qos_bump(qosst_ctr(St), ("dispatched." ++ K), 1),
-        ("maxwait_us." ++ K),
-        al_wrap(al_div(al_wrap((Now - qostask_submit_ns(Task))), 1000))
-    ),
-    (W ! {qosrun, Task}),
-    qos_st_set_workers(
-        qos_st_set_ctr(St, Ctr, qosst_streak(St)),
-        qosst_idle(St),
-        al_put(qosst_busy(St), W, Task),
-        qosst_classes(St)
-    ).
+    case (not al_truthy(qos_send(W, {qosrun, Task}))) of
+        true ->
+            qos_send_failed(Task),
+            qos_assign(qos_st_bump(St, "undeliverable"), W, al_map_get_or(qosst_classes(St), W, ':any'));
+        false ->
+            Lane = qostask_lane(Task),
+            K = qos_lane_key(Lane),
+            Ctr = qos_raise(
+                qos_bump(qosst_ctr(St), ("dispatched." ++ K), 1),
+                ("maxwait_us." ++ K),
+                al_wrap(al_div(al_wrap((Now - qostask_submit_ns(Task))), 1000))
+            ),
+            qos_st_set_workers(
+                qos_st_set_ctr(St, Ctr, qosst_streak(St)),
+                qosst_idle(St),
+                al_put(qosst_busy(St), W, Task),
+                qosst_classes(St)
+            )
+    end.
 
 %% Park an idle worker of class cls on its idle list.
 % local
@@ -1231,7 +1300,7 @@ qos_park_idle(St, W, Cls) ->
 
 %% Give an idle worker of class cls its next task, or park it on the idle list for its class.
 % local
-% !caps: (!io !actors)
+% !caps: (!io !actors !try)
 % -spec qos_assign(qosst(A, R), pid(), atom()) -> qosst(A, R).
 qos_assign(St0, W, Cls) ->
     St = qos_st_norm(St0),
@@ -1280,7 +1349,7 @@ qos_assign(St0, W, Cls) ->
 
 %% Re-offer queued work to each worker in ws (each is parked again when nothing suits it).
 % local
-% !caps: (!io !actors)
+% !caps: (!io !actors !try)
 % -spec qos_assign_all(qosst(A, R), list(pid()), atom()) -> qosst(A, R).
 qos_assign_all(St, Ws, Cls) ->
     case (Ws =:= nil orelse Ws =:= []) of
@@ -1290,7 +1359,7 @@ qos_assign_all(St, Ws, Cls) ->
 
 %% Re-offer queued work to every idle worker of the given classes, in order.
 % local
-% !caps: (!io !actors)
+% !caps: (!io !actors !try)
 % -spec qos_pump_classes(qosst(A, R), list(atom())) -> qosst(A, R).
 qos_pump_classes(St, Cs) ->
     case (Cs =:= nil orelse Cs =:= []) of
@@ -1305,7 +1374,7 @@ qos_pump_classes(St, Cs) ->
 %% Dispatch queued work onto idle eligible workers (dedicated lanes first, then general workers);
 %% run after a task changes lane so an idle reserved worker picks it up at once.
 % local
-% !caps: (!io !actors)
+% !caps: (!io !actors !try)
 % -spec qos_pump(qosst(A, R)) -> qosst(A, R).
 qos_pump(St) ->
     qos_pump_classes(St, [':high', ':normal', ':low', ':any']).
@@ -1337,7 +1406,7 @@ qos_spawn_worker(Sched, WorkerFn) ->
 
 %% Spawn n workers of class cls, registering each and offering it queued work.
 % local
-% !caps: (!io !actors !e)
+% !caps: (!io !actors !try !e)
 % -spec qos_add_workers(qosst(A, R), pid(), fun((A) -> R), atom(), integer()) -> qosst(A, R).
 qos_add_workers(St, Sched, WorkerFn, Cls, N) ->
     case (N =< 0) of
@@ -1366,11 +1435,24 @@ qos_find_idle(St, Lane) ->
 
 %% Admit one submitted task under the next id: acknowledge the submitter (QosSubmitted), then
 %% dispatch it to a suitable idle worker, append it to its lane queue, or reject it with QosFailed
-%% (counter "rejected") when that queue already holds `cap` tasks.
+%% (counter "rejected") when that queue already holds `cap` tasks. A submit stamp ahead of the
+%% dispatcher's clock is clamped to now, so reported waits are never negative.
 % local
-% !caps: (!io !actors)
+% !caps: (!io !actors !try)
 % -spec qos_admit(qosst(A, R), integer(), qostask(A, R)) -> qosst(A, R).
-qos_admit(St0, Ref, Task) ->
+qos_admit(St0, Ref, Task0) ->
+    Now = sys_time_ns(),
+    Task = case (qostask_submit_ns(Task0) > Now) of
+        true ->
+            make_qostask(
+                qostask_id(Task0),
+                qostask_lane(Task0),
+                qostask_arg(Task0),
+                qostask_reply_to(Task0),
+                Now
+            );
+        false -> Task0
+    end,
     Lane = qostask_lane(Task),
     Id = qostask_id(Task),
     From = qostask_reply_to(Task),
@@ -1378,13 +1460,13 @@ qos_admit(St0, Ref, Task) ->
     Hit = qos_find_idle(St, Lane),
     Cls = al_car(Hit),
     case ((Cls =:= nil orelse Cls =:= []) andalso (qosqueue_n(qos_st_queue(St, Lane)) >= qosst_cap(St))) of
-        true -> (From ! {qossubmitted, Ref, Id, nil}),
-        (From ! {qosfailed, Id, Lane}),
+        true -> qos_send(From, {qossubmitted, Ref, Id, nil}),
+        qos_send_failed(Task),
         qos_st_bump(St, "rejected");
         false -> case (Cls =:= nil orelse Cls =:= []) of
-            true -> (From ! {qossubmitted, Ref, Id, true}),
+            true -> qos_send(From, {qossubmitted, Ref, Id, true}),
             qos_st_set_queue(St, Lane, qos_q_push(qos_st_queue(St, Lane), Task));
-            false -> (From ! {qossubmitted, Ref, Id, true}),
+            false -> qos_send(From, {qossubmitted, Ref, Id, true}),
             Ws = al_cdr(Hit),
             St2 = qos_st_set_workers(St, al_put(qosst_idle(St), Cls, al_cdr(Ws)), qosst_busy(St), qosst_classes(St)),
             qos_dispatch(St2, al_car(Ws), Task, sys_time_ns())
@@ -1411,18 +1493,13 @@ qos_remove_any_for(St, Id, Owner) ->
             end
     end.
 
-%% Remove a queued task by id from whichever lane holds it; (pair found-or-nil new-state).
+%% Move a queued task owned by from (its submitter, like a cancel) to another lane, keeping its submit
+%% stamp and honoring the target lane cap; (pair outcome new-state) with outcome :moved, :same,
+%% :capped, or :missing (also for another actor's task, so ids cannot be hijacked).
 % local
-% -spec qos_remove_any(qosst(A, R), integer()) -> {qostask(A, R) | nil, qosst(A, R)}.
-qos_remove_any(St, Id) ->
-    qos_remove_any_for(St, Id, nil).
-
-%% Move a queued task to another lane, keeping its submit stamp and honoring the target lane cap;
-%% (pair outcome new-state) with outcome :moved, :same, :capped, or :missing.
-% local
-% -spec qos_reprio(qosst(A, R), integer(), atom()) -> {atom(), qosst(A, R)}.
-qos_reprio(St, Id, Lane) ->
-    Rm = qos_remove_any(St, Id),
+% -spec qos_reprio(qosst(A, R), integer(), atom(), pid()) -> {atom(), qosst(A, R)}.
+qos_reprio(St, Id, Lane, From) ->
+    Rm = qos_remove_any_for(St, Id, From),
     Found = al_car(Rm),
     case (Found =:= nil orelse Found =:= []) of
         true -> al_cons(':missing', St);
@@ -1472,19 +1549,19 @@ qos_snapshot(St) ->
 
 %% Reply QosFailed to every task in a list.
 % local
-% !caps: !actors
+% !caps: (!actors !try)
 % -spec qos_fail_list(list(qostask(A, R))) -> boolean().
 qos_fail_list(Xs) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> true;
         false ->
-            (qostask_reply_to(al_car(Xs)) ! {qosfailed, qostask_id(al_car(Xs)), qostask_lane(al_car(Xs))}),
+            qos_send_failed(al_car(Xs)),
             qos_fail_list(al_cdr(Xs))
     end.
 
 %% Fail every queued task of a queue.
 % local
-% !caps: !actors
+% !caps: (!actors !try)
 % -spec qos_fail_queue(qosqueue(A, R)) -> boolean().
 qos_fail_queue(Q) ->
     qos_fail_list(qosqueue_front(Q)),
@@ -1505,7 +1582,7 @@ qos_remove_pid(Ws, W, Acc) ->
 %% Complete the task worker w reported: relay QosDone to its submitter unless the caller abandoned
 %% it, count it done, and mark w no longer busy. A stale or duplicate report changes nothing.
 % local
-% !caps: !actors
+% !caps: (!actors !try)
 % -spec qos_complete(qosst(A, R), pid(), integer(), R, integer(), integer()) -> {boolean(), qosst(A, R)}.
 qos_complete(St, W, Id, V, Wait, Run) ->
     Busy = qosst_busy(St),
@@ -1516,7 +1593,7 @@ qos_complete(St, W, Id, V, Wait, Run) ->
             Lane = qostask_lane(Tk),
             case maps:is_key(Id, Abd) of
                 true -> nil;
-                false -> (qostask_reply_to(Tk) ! {qosdone, Id, Lane, V, Wait, Run})
+                false -> qos_send(qostask_reply_to(Tk), {qosdone, qos_me(), Id, Lane, V, Wait, Run})
             end,
             al_cons(true, qos_st_set_ids(
     qos_st_set_workers(
@@ -1534,7 +1611,7 @@ qos_complete(St, W, Id, V, Wait, Run) ->
 %% Fail the task held by a dead (or abandoned-at-stop) worker w: QosFailed unless its caller already
 %% gave up, counted "failed"; w is no longer busy.
 % local
-% !caps: !actors
+% !caps: (!actors !try)
 % -spec qos_fail_busy(qosst(A, R), pid()) -> qosst(A, R).
 qos_fail_busy(St, W) ->
     Busy = qosst_busy(St),
@@ -1545,7 +1622,7 @@ qos_fail_busy(St, W) ->
             Abd = qosst_abandoned(St),
             case maps:is_key(Id, Abd) of
                 true -> nil;
-                false -> (qostask_reply_to(Tk) ! {qosfailed, Id, qostask_lane(Tk)})
+                false -> qos_send_failed(Tk)
             end,
             qos_st_set_ids(
                 qos_st_set_workers(
@@ -1575,7 +1652,7 @@ qos_forget_worker(St, W) ->
 
 %% Fail the tasks of every worker in ws.
 % local
-% !caps: !actors
+% !caps: (!actors !try)
 % -spec qos_fail_all_busy(qosst(A, R), list(pid())) -> qosst(A, R).
 qos_fail_all_busy(St, Ws) ->
     case (Ws =:= nil orelse Ws =:= []) of
@@ -1599,17 +1676,17 @@ qos_kill_all(Ws) ->
 %% may cancel it; a queued task is dropped silently (:removed), an in-flight task is marked so its
 %% result is discarded (:abandoned), anything else is :gone.
 % local
-% !caps: !actors
+% !caps: (!actors !try)
 % -spec qos_on_cancel(qosst(A, R), integer(), integer(), pid()) -> qosst(A, R).
 qos_on_cancel(St, Ref, Id, From) ->
     Rm = qos_remove_any_for(St, Id, From),
     case (not al_null(al_car(Rm))) of
-        true -> (From ! {qoscancelack, Ref, ':removed'}),
+        true -> qos_send(From, {qoscancelack, Ref, ':removed'}),
         qos_st_bump(al_cdr(Rm), "canceled");
         false -> case al_truthy(qos_busy_id_for_p(maps:keys(qosst_busy(St)), qosst_busy(St), Id, From)) of
-            true -> (From ! {qoscancelack, Ref, ':abandoned'}),
+            true -> qos_send(From, {qoscancelack, Ref, ':abandoned'}),
             qos_st_set_ids(St, qosst_seq(St), al_put(qosst_abandoned(St), Id, true));
-            false -> (From ! {qoscancelack, Ref, ':gone'}),
+            false -> qos_send(From, {qoscancelack, Ref, ':gone'}),
             St
         end
     end.
@@ -1617,21 +1694,21 @@ qos_on_cancel(St, Ref, Id, From) ->
 %% After stop: reject every message already queued (submits get QosSubmitted nil plus QosFailed,
 %% controls get negative acks), collecting extra stop requesters; ends when the mailbox is empty.
 % local
-% !caps: (!io !actors)
+% !caps: (!io !actors !try)
 % -spec qos_stop_drain(qosst(A, R), list({integer(), pid()})) -> list({integer(), pid()}).
 qos_stop_drain(St, Stoppers) ->
     receive
         {qossubmit, Ref, Lane, _, From, _} -> Id = al_wrap((qosst_seq(St) + 1)),
-        (From ! {qossubmitted, Ref, Id, nil}),
-        (From ! {qosfailed, Id, qos_lane_norm(Lane)}),
+        qos_send(From, {qossubmitted, Ref, Id, nil}),
+        qos_send(From, {qosfailed, qos_me(), Id, qos_lane_norm(Lane)}),
         qos_stop_drain(qos_st_set_ids(St, Id, qosst_abandoned(St)), Stoppers);
-        {qossetprio, Ref_1, _, _, From_1} -> (From_1 ! {qosprioack, Ref_1, nil}),
+        {qossetprio, Ref_1, _, _, From_1} -> qos_send(From_1, {qosprioack, Ref_1, nil}),
         qos_stop_drain(St, Stoppers);
-        {qoscancel, Ref_2, _, From_2} -> (From_2 ! {qoscancelack, Ref_2, ':gone'}),
+        {qoscancel, Ref_2, _, From_2} -> qos_send(From_2, {qoscancelack, Ref_2, ':gone'}),
         qos_stop_drain(St, Stoppers);
-        {qosaddlane, Ref_3, _, _, From_3} -> (From_3 ! {qoslaneack, Ref_3, -1}),
+        {qosaddlane, Ref_3, _, _, From_3} -> qos_send(From_3, {qoslaneack, Ref_3, -1}),
         qos_stop_drain(St, Stoppers);
-        {qosstatsreq, Ref_4, From_4} -> (From_4 ! {qosstatsack, Ref_4, qos_snapshot(St)}),
+        {qosstatsreq, Ref_4, From_4} -> qos_send(From_4, {qosstatsack, Ref_4, qos_snapshot(St)}),
         qos_stop_drain(St, Stoppers);
         {qosschedstop, Ref_5, From_5} -> qos_stop_drain(St, al_cons(al_cons(Ref_5, From_5), Stoppers));
         _ -> qos_stop_drain(St, Stoppers)
@@ -1641,20 +1718,20 @@ qos_stop_drain(St, Stoppers) ->
 
 %% Acknowledge every stop requester with whether all workers were confirmed dead.
 % local
-% !caps: !actors
+% !caps: (!actors !try)
 % -spec qos_ack_stoppers(list({integer(), pid()}), boolean()) -> boolean().
 qos_ack_stoppers(Xs, Clean) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> true;
         false ->
-            (al_cdr(al_car(Xs)) ! {qosstopack, al_car(al_car(Xs)), Clean}),
+            qos_send(al_cdr(al_car(Xs)), {qosstopack, al_car(al_car(Xs)), Clean}),
             qos_ack_stoppers(al_cdr(Xs), Clean)
     end.
 
 %% Wait (until deadline-ns) for every killed worker's exit report, relaying results that raced the
 %% kill, so each task gets exactly one terminal outcome; then drain the mailbox and acknowledge.
 % local
-% !caps: (!io !actors)
+% !caps: (!io !actors !try)
 % -spec qos_stop_wait(qosst(A, R), integer(), list({integer(), pid()})) -> atom().
 qos_stop_wait(St, Deadline, Stoppers) ->
     case (al_len(qosst_classes(St)) =:= 0) of
@@ -1683,7 +1760,7 @@ end ->
 
 %% Begin stop: fail every queued task, kill every worker, and wait up to 5 s for their exits.
 % local
-% !caps: (!io !actors)
+% !caps: (!io !actors !try)
 % -spec qos_stop_begin(qosst(A, R), integer(), pid()) -> atom().
 qos_stop_begin(St, Ref, From) ->
     qos_fail_queue(qosst_hi(St)),
@@ -1700,7 +1777,7 @@ qos_stop_begin(St, Ref, From) ->
 %% cancellation, lane growth, telemetry, crash replacement (an in-flight task of a crashed worker
 %% gets QosFailed), and stop.
 % local
-% !caps: (!io !actors !e)
+% !caps: (!io !actors !try !e)
 % -spec qos_sched_loop(pid(), fun((A) -> R), qosst(A, R)) -> atom().
 qos_sched_loop(Me, WorkerFn, St) ->
     receive
@@ -1722,9 +1799,9 @@ qos_sched_loop(Me, WorkerFn, St) ->
                 false -> al_cdr(C)
             end
         );
-        {qossetprio, Ref_1, Id_1, Lane_1, From_1} -> Rp = qos_reprio(St, Id_1, qos_lane_norm(Lane_1)),
+        {qossetprio, Ref_1, Id_1, Lane_1, From_1} -> Rp = qos_reprio(St, Id_1, qos_lane_norm(Lane_1), From_1),
         Out = al_car(Rp),
-        (From_1 ! {qosprioack, Ref_1, ((Out =:= ':moved') orelse (Out =:= ':same'))}),
+        qos_send(From_1, {qosprioack, Ref_1, ((Out =:= ':moved') orelse (Out =:= ':same'))}),
         qos_sched_loop(
             Me,
             WorkerFn,
@@ -1739,9 +1816,9 @@ qos_sched_loop(Me, WorkerFn, St) ->
             false -> qos_lane_norm(Lane_2)
         end,
         St1 = qos_add_workers(St, Me, WorkerFn, Cls, N),
-        (From_3 ! {qoslaneack, Ref_3, al_len(qosst_classes(St1))}),
+        qos_send(From_3, {qoslaneack, Ref_3, al_len(qosst_classes(St1))}),
         qos_sched_loop(Me, WorkerFn, St1);
-        {qosstatsreq, Ref_4, From_4} -> (From_4 ! {qosstatsack, Ref_4, qos_snapshot(St)}),
+        {qosstatsreq, Ref_4, From_4} -> qos_send(From_4, {qosstatsack, Ref_4, qos_snapshot(St)}),
         qos_sched_loop(Me, WorkerFn, St);
         {qosschedstop, Ref_5, From_5} -> qos_stop_begin(St, Ref_5, From_5);
         [exit, Dead, _] -> case (is_pid(Dead) andalso maps:is_key(Dead, qosst_classes(St))) of
@@ -1882,32 +1959,53 @@ qos_submit(Sched, Lane, Arg) ->
             end
     end.
 
-%% Wait for the reply to one submitted id (any id when id < 0); nil on timeout (timeout-ms < 0
-%% waits forever, 0 only takes an already-queued reply).
+%% Take an already-queued terminal reply from sched for id (any id when id < 0) without waiting:
+%% (pair :ok reply), or (pair :dead nil) when there is none.
+% local
 % !caps: !actors
-% -spec qos_await(integer(), integer()) -> qosreply(R) | nil.
-qos_await(Id, TimeoutMs) ->
-    case (TimeoutMs < 0) of
-        true ->
-            receive
-                {qosdone, I, L, V, W, X} when ((Id < 0) orelse (I =:= Id)) -> {qosdone, I, L, V, W, X};
-                {qosfailed, I_1, L_1} when ((Id < 0) orelse (I_1 =:= Id)) -> {qosfailed, I_1, L_1}
-            end;
-        false ->
-            receive
-                {qosdone, I_2, L_2, V_1, W_1, X_1} when ((Id < 0) orelse (I_2 =:= Id)) -> {qosdone, I_2, L_2, V_1, W_1, X_1};
-                {qosfailed, I_3, L_3} when ((Id < 0) orelse (I_3 =:= Id)) -> {qosfailed, I_3, L_3}
-            after TimeoutMs ->
-                nil
-            end
+% -spec qos_await_drain(pid(), integer()) -> {atom(), qosreply(R) | nil}.
+qos_await_drain(Sched, Id) ->
+    receive
+        {qosdone, S, I, L, V, W, X} when ((S =:= Sched) andalso ((Id < 0) orelse (I =:= Id))) -> al_cons(':ok', {qosdone, S, I, L, V, W, X});
+        {qosfailed, S_1, I_1, L_1} when ((S_1 =:= Sched) andalso ((Id < 0) orelse (I_1 =:= Id))) -> al_cons(':ok', {qosfailed, S_1, I_1, L_1})
+    after 0 ->
+        [':dead']
     end.
+
+%% Wait until deadline (< 0: none) for sched's terminal reply to id (any id when id < 0), matching
+%% only that scheduler's replies and probing its liveness after each quiet slice: (pair :ok reply),
+%% (pair :timeout nil), or (pair :dead nil) once the dispatcher is gone with nothing queued.
+% local
+% !caps: (!io !actors)
+% -spec qos_await_loop(pid(), integer(), integer(), integer()) -> {atom(), qosreply(R) | nil}.
+qos_await_loop(Sched, Id, Slice, Deadline) ->
+    receive
+        {qosdone, S, I, L, V, W, X} when ((S =:= Sched) andalso ((Id < 0) orelse (I =:= Id))) -> al_cons(':ok', {qosdone, S, I, L, V, W, X});
+        {qosfailed, S_1, I_1, L_1} when ((S_1 =:= Sched) andalso ((Id < 0) orelse (I_1 =:= Id))) -> al_cons(':ok', {qosfailed, S_1, I_1, L_1})
+    after qos_slice_wait(Slice, Deadline) ->
+        case ((Deadline >= 0) andalso (sys_time_ns() >= Deadline)) of
+            true -> [':timeout'];
+            false -> case al_truthy(qos_alive_p(Sched)) of
+                true -> qos_await_loop(Sched, Id, qos_next_slice(Slice), Deadline);
+                false -> qos_await_drain(Sched, Id)
+            end
+        end
+    end.
+
+%% Wait for sched's reply to one submitted id (any id when id < 0); nil on timeout or once the
+%% dispatcher is gone (timeout-ms < 0 waits until one of those, 0 only takes an already-queued reply).
+%% Replies from other schedulers are never taken, even when their ids collide.
+% !caps: (!io !actors)
+% -spec qos_await(pid(), integer(), integer()) -> qosreply(R) | nil.
+qos_await(Sched, Id, TimeoutMs) ->
+    al_cdr(qos_await_loop(Sched, Id, 25, qos_deadline(TimeoutMs))).
 
 %% Value of a QosDone reply, or nil.
 % local
 % -spec qos_reply_val(qosreply(R)) -> R | nil.
 qos_reply_val(Rep) ->
     case Rep of
-        {qosdone, _, _, V, _, _} -> V;
+        {qosdone, _, _, _, V, _, _} -> V;
         _ -> nil
     end.
 
@@ -1922,14 +2020,14 @@ qos_call_abandon(Sched, Id) ->
     Ref = qos_fresh_ref(),
     (Sched ! {qoscancel, Ref, Id, Me}),
     qos_ctl_wait(Sched, Ref, 25),
-    Late = qos_await(Id, 0),
+    Late = al_cdr(qos_await_drain(Sched, Id)),
     case (Late =:= nil orelse Late =:= []) of
         true -> nil;
         false -> qos_reply_val(Late)
     end.
 
-%% Synchronous submit: the task result, or nil on failure or timeout (a timed-out task is canceled
-%% and leaves no stray reply behind).
+%% Synchronous submit: the task result, or nil on failure, timeout (a timed-out task is canceled and
+%% leaves no stray reply behind), or the dispatcher's death (even with timeout-ms < 0).
 % !caps: (!io !actors)
 % -spec qos_call(pid(), atom(), A, integer()) -> R | nil.
 qos_call(Sched, Lane, Arg, TimeoutMs) ->
@@ -1937,10 +2035,14 @@ qos_call(Sched, Lane, Arg, TimeoutMs) ->
     case (Id < 0) of
         true -> nil;
         false ->
-            Rep = qos_await(Id, TimeoutMs),
-            case (Rep =:= nil orelse Rep =:= []) of
-                true -> qos_call_abandon(Sched, Id);
-                false -> qos_reply_val(Rep)
+            W = qos_await_loop(Sched, Id, 25, qos_deadline(TimeoutMs)),
+            Rep = al_cdr(W),
+            case (not (Rep =:= nil orelse Rep =:= [])) of
+                true -> qos_reply_val(Rep);
+                false -> case (al_car(W) =:= ':dead') of
+                    true -> nil;
+                    false -> qos_call_abandon(Sched, Id)
+                end
             end
     end.
 
@@ -2017,7 +2119,7 @@ qos_sched_stop(Sched) ->
             end
     end.
 
-make_qosmeter(Guard, Quota, Used, Peak, Charges, ReportStep, Reported) -> #qosmeter{guard = Guard, quota = Quota, used = Used, peak = Peak, charges = Charges, report_step = ReportStep, reported = Reported}.
+make_qosmeter(Guard, Quota, Used, Peak, Charges) -> #qosmeter{guard = Guard, quota = Quota, used = Used, peak = Peak, charges = Charges}.
 qosmeter_p(X) -> is_record(X, qosmeter).
 qosmeter_guard(#qosmeter{guard = Val}) -> Val.
 qosmeter_with_guard(Rec, Val) -> Rec#qosmeter{guard = Val}.
@@ -2029,10 +2131,6 @@ qosmeter_peak(#qosmeter{peak = Val}) -> Val.
 qosmeter_with_peak(Rec, Val) -> Rec#qosmeter{peak = Val}.
 qosmeter_charges(#qosmeter{charges = Val}) -> Val.
 qosmeter_with_charges(Rec, Val) -> Rec#qosmeter{charges = Val}.
-qosmeter_report_step(#qosmeter{report_step = Val}) -> Val.
-qosmeter_with_report_step(Rec, Val) -> Rec#qosmeter{report_step = Val}.
-qosmeter_reported(#qosmeter{reported = Val}) -> Val.
-qosmeter_with_reported(Rec, Val) -> Rec#qosmeter{reported = Val}.
 
 make_qoshandle(Id, Worker, Guard) -> #qoshandle{id = Id, worker = Worker, guard = Guard}.
 qoshandle_p(X) -> is_record(X, qoshandle).
@@ -2049,15 +2147,26 @@ qoshandle_with_guard(Rec, Val) -> Rec#qoshandle{guard = Val}.
 qos_fix_max() ->
     1152921504606846975.
 
-%% Send a usage report, retrying up to tries more times (1 ms apart) while the guard's mailbox is
-%% full; a raised mailbox-full never escapes, so the quota error is always what the caller sees.
+%% Largest of three byte counts.
+% local
+% -spec qos_max3(integer(), integer(), integer()) -> integer().
+qos_max3(A, B, C) ->
+    Ab = case (A > B) of
+        true -> A;
+        false -> B
+    end,
+    case (Ab > C) of
+        true -> Ab;
+        false -> C
+    end.
+
+%% Send a usage report, retrying up to tries more times (1 ms apart) while the send raises (a full guard
+%% mailbox); a raised send failure never escapes. t once the runtime took the report.
 % local
 % !caps: (!actors !try)
-% -spec qos_report(pid(), integer(), boolean(), integer()) -> boolean().
-qos_report(G, Used, Over, Tries) ->
-    R = al_try(fun() -> (G ! {qosusage, Used, Over}),
-    true end),
-    case ((is_tuple(R) andalso element(1, R) =:= al_vec) andalso (al_at(R, 0) =:= ok)) of
+% -spec qos_report(pid(), integer(), integer(), boolean(), integer()) -> boolean().
+qos_report(G, Used, Peak, Over, Tries) ->
+    case al_truthy(qos_send(G, {qosusage, Used, Peak, Over})) of
         true -> true;
         false -> case (Tries =< 0) of
             true -> nil;
@@ -2065,14 +2174,16 @@ qos_report(G, Used, Over, Tries) ->
             after 1 ->
                 true
             end,
-            qos_report(G, Used, Over, al_wrap((Tries - 1)))
+            qos_report(G, Used, Peak, Over, al_wrap((Tries - 1)))
         end
     end.
 
 %% Charge bytes (>= 0) against the meter. The fit test compares against the remaining capacity
 %% before adding, so no charge (even 2^60-1) can wrap the meter. Crossing the quota delivers the
 %% overrun to the guard (retrying while its mailbox is full), which kills the actor even if it
-%% catches the raised "heap_quota_exceeded". A negative charge raises "qos: negative byte count".
+%% catches the raised "heap_quota_exceeded". Every accepted charge is reported. The guard's death is
+%% enforced by its link to the actor (and, for an actor that traps exits, the hidden notifier's
+%% untrappable kill), not by charges. A negative charge raises "qos: negative byte count".
 % !caps: (!actors !try)
 % -spec qos_charge(qosmeter(), integer()) -> qosmeter().
 qos_charge(M, Bytes) ->
@@ -2085,35 +2196,24 @@ qos_charge(M, Bytes) ->
                 true -> qos_fix_max();
                 false -> al_wrap((Used0 + Bytes))
             end,
-            qos_report(qosmeter_guard(M), Sat, true, 5000),
+            qos_report(qosmeter_guard(M), Sat, Sat, true, 5000),
             error("heap_quota_exceeded");
             false -> Used = al_wrap((Used0 + Bytes)),
             Peak = case (Used > qosmeter_peak(M)) of
                 true -> Used;
                 false -> qosmeter_peak(M)
             end,
-            Due = (al_wrap((Used - qosmeter_reported(M))) >= qosmeter_report_step(M)),
-            case al_truthy(Due) of
-                true -> qos_report(qosmeter_guard(M), Used, nil, 0);
+            case (Bytes > 0) of
+                true -> qos_report(qosmeter_guard(M), Used, Peak, nil, 0);
                 false -> nil
             end,
-            make_qosmeter(
-                qosmeter_guard(M),
-                qosmeter_quota(M),
-                Used,
-                Peak,
-                al_wrap((qosmeter_charges(M) + 1)),
-                qosmeter_report_step(M),
-                case al_truthy(Due) of
-                    true -> Used;
-                    false -> qosmeter_reported(M)
-                end
-            )
+            make_qosmeter(qosmeter_guard(M), qosmeter_quota(M), Used, Peak, al_wrap((qosmeter_charges(M) + 1)))
         end
     end.
 
-%% Return bytes (>= 0) the actor no longer retains to the meter (usage never drops below 0); a
-%% negative count raises "qos: negative byte count", matching qos-charge.
+%% Return bytes (>= 0) the actor no longer retains to the meter (usage never drops below 0) and report
+%% the new usage; a negative count raises "qos: negative byte count", matching qos-charge.
+% !caps: (!actors !try)
 % -spec qos_release(qosmeter(), integer()) -> qosmeter().
 qos_release(M, Bytes) ->
     case (Bytes < 0) of
@@ -2123,18 +2223,11 @@ qos_release(M, Bytes) ->
                 true -> 0;
                 false -> al_wrap((qosmeter_used(M) - Bytes))
             end,
-            make_qosmeter(
-                qosmeter_guard(M),
-                qosmeter_quota(M),
-                Used,
-                qosmeter_peak(M),
-                qosmeter_charges(M),
-                qosmeter_report_step(M),
-                case (Used < qosmeter_reported(M)) of
-                    true -> Used;
-                    false -> qosmeter_reported(M)
-                end
-            )
+            case (Used < qosmeter_used(M)) of
+                true -> qos_report(qosmeter_guard(M), Used, qosmeter_peak(M), nil, 0);
+                false -> nil
+            end,
+            make_qosmeter(qosmeter_guard(M), qosmeter_quota(M), Used, qosmeter_peak(M), qosmeter_charges(M))
     end.
 
 %% True when charging bytes more would still fit the quota (nil for a negative count, matching
@@ -2148,7 +2241,7 @@ qos_check_quota(M, Bytes) ->
 qos_quota_stats(M) ->
     al_put(al_put(al_put(al_put(al_put(#{}, "used", qosmeter_used(M)), "peak", qosmeter_peak(M)), "quota", qosmeter_quota(M)), "remaining", al_wrap((qosmeter_quota(M) - qosmeter_used(M)))), "charges", qosmeter_charges(M)).
 
-%% Map a local monitor reason onto the notice reason vocabulary.
+%% Map a local exit reason onto the notice reason vocabulary.
 % local
 % -spec qos_down_reason(atom(), boolean()) -> atom().
 qos_down_reason(Why, Over) ->
@@ -2160,22 +2253,19 @@ qos_down_reason(Why, Over) ->
         end
     end.
 
-%% Fold reports already queued behind a death into (pair over peak), then send the notice.
+%% Fold reports already queued behind the actor's exit, then hand the final notice to the notifier,
+%% which delivers it, so the notice still goes out exactly once if this guard dies right after.
 % local
-% !caps: !actors
-% -spec qos_guard_final(atom(), pid(), integer(), pid(), integer(), integer(), boolean(), atom()) -> atom().
-qos_guard_final(Id, W, Quota, SupPid, Used, Peak, Over, Why) ->
+% !caps: (!actors !try)
+% -spec qos_guard_final(pid(), integer(), pid(), integer(), integer(), boolean(), atom()) -> atom().
+qos_guard_final(W, Quota, Nt, Used, Peak, Over, Why) ->
     receive
-        {qosusage, U, O} -> qos_guard_final(
-            Id,
+        {qosusage, U, P, O} -> qos_guard_final(
             W,
             Quota,
-            SupPid,
+            Nt,
             U,
-            case (U > Peak) of
-                true -> U;
-                false -> Peak
-            end,
+            qos_max3(Peak, P, U),
             case Over of
                 AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                 _ ->
@@ -2184,47 +2274,40 @@ qos_guard_final(Id, W, Quota, SupPid, Used, Peak, Over, Why) ->
             Why
         )
     after 0 ->
-        (SupPid ! {qosdown, Id, case al_truthy(Over) of
-    true -> ':heap_quota_exceeded';
-    false -> Why
-end, Used, Peak, Quota}),
+        qos_send(
+            Nt,
+            {qosfinal, case al_truthy(Over) of
+                true -> ':heap_quota_exceeded';
+                false -> Why
+            end, Used, Peak}
+        ),
         done
     end.
 
-%% Guard watchdog loop: tracks reported usage, kills the actor on overrun, and on its exit sends
-%% exactly one QosDown notice to the supervisor. A liveness probe after 5 s of silence covers a
-%% `down` the runtime dropped on a full mailbox, so the guard never waits forever.
+%% Guard watchdog loop: trapping the exit of the actor it is linked to, it tracks reported usage
+%% (mirroring it to the notifier), kills the actor on overrun, and finalizes once it exits. A
+%% liveness probe after 5 s of silence covers an exit notice the runtime dropped on a full mailbox.
 % local
-% !caps: (!io !actors)
-% -spec qos_guard_loop(atom(), pid(), integer(), pid(), integer(), integer(), boolean()) -> atom().
-qos_guard_loop(Id, W, Quota, SupPid, Used, Peak, Over) ->
+% !caps: (!io !actors !try)
+% -spec qos_guard_loop(pid(), integer(), pid(), integer(), integer(), boolean()) -> atom().
+qos_guard_loop(W, Quota, Nt, Used, Peak, Over) ->
     receive
-        {qosusage, U, O} -> NowOver = case Over of
+        {qosusage, U, P, O} -> NowOver = case Over of
             AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
             _ ->
                 case O of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> (U > Quota) end
         end,
+        Pk = qos_max3(Peak, P, U),
         case (al_truthy(NowOver) andalso (not al_truthy(Over))) of
             true -> acr_supervisor:exit_actor(W, kill);
             false -> nil
         end,
-        qos_guard_loop(
-            Id,
+        qos_send(Nt, {qosshadow, U, Pk}),
+        qos_guard_loop(W, Quota, Nt, U, Pk, NowOver);
+        [exit, P_1, Why] when (is_pid(P_1) andalso (P_1 =:= W)) -> qos_guard_final(
             W,
             Quota,
-            SupPid,
-            U,
-            case (U > Peak) of
-                true -> U;
-                false -> Peak
-            end,
-            NowOver
-        );
-        [down, P, Why] when (is_pid(P) andalso (P =:= W)) -> qos_guard_final(
-            Id,
-            W,
-            Quota,
-            SupPid,
+            Nt,
             Used,
             Peak,
             Over,
@@ -2236,19 +2319,62 @@ qos_guard_loop(Id, W, Quota, SupPid, Used, Peak, Over) ->
                 nil
             )
         );
-        _ -> qos_guard_loop(Id, W, Quota, SupPid, Used, Peak, Over)
+        _ -> qos_guard_loop(W, Quota, Nt, Used, Peak, Over)
     after 5000 ->
         case al_truthy(qos_alive_p(W)) of
-            true -> qos_guard_loop(Id, W, Quota, SupPid, Used, Peak, Over);
-            false -> qos_guard_final(Id, W, Quota, SupPid, Used, Peak, Over, ':unknown')
+            true -> qos_guard_loop(W, Quota, Nt, Used, Peak, Over);
+            false -> qos_guard_final(W, Quota, Nt, Used, Peak, Over, ':unknown')
         end
     end.
 
+%% Hidden notifier loop (its pid is never handed out): it sends the single QosDown, either the guard's
+%% final notice or, when the guard dies first, :guard_down with the last usage shadow after killing
+%% the guarded actor, which could otherwise keep running without a quota.
+% local
+% !caps: (!actors !try)
+% -spec qos_notify_loop(atom(), pid(), pid(), integer(), pid(), integer(), integer(), boolean()) -> atom().
+qos_notify_loop(Id, W, G, Quota, SupPid, Used, Peak, WDead) ->
+    receive
+        {qosshadow, U, P} -> qos_notify_loop(Id, W, G, Quota, SupPid, U, P, WDead);
+        {qosfinal, Why, U_1, P_1} -> qos_send(SupPid, {qosdown, Id, Why, U_1, P_1, Quota}),
+        done;
+        [down, Q, _] when (is_pid(Q) andalso (Q =:= W)) -> qos_notify_loop(Id, W, G, Quota, SupPid, Used, Peak, true);
+        [exit, Q_1, _] when (is_pid(Q_1) andalso (Q_1 =:= G)) -> acr_supervisor:exit_actor(W, kill),
+        case al_truthy(WDead) of
+            true -> true;
+            false ->
+                receive
+                    [down, Q2, _] when (is_pid(Q2) andalso (Q2 =:= W)) -> true
+                after 5000 ->
+                    true
+                end
+        end,
+        qos_send(SupPid, {qosdown, Id, ':guard_down', Used, Peak, Quota}),
+        'guard-down';
+        _ -> qos_notify_loop(Id, W, G, Quota, SupPid, Used, Peak, WDead)
+    end.
+
+%% Guard entry: trap exits and link the actor (so killing the guard also kills the actor), start the
+%% hidden notifier, then release the actor's start gate.
+% local
+% !caps: (!io !actors !try)
+% -spec qos_guard_start(atom(), pid(), pid(), integer(), pid()) -> atom().
+qos_guard_start(Id, W, Gate, Quota, SupPid) ->
+    acr_supervisor:trap_exit(true),
+    acr_supervisor:link(W),
+    G = self(),
+    Nt = spawn(fun() -> al_apply(fun() -> acr_supervisor:trap_exit(true),
+    acr_supervisor:link(G),
+    erlang:monitor(process, W),
+    qos_notify_loop(Id, W, G, Quota, SupPid, 0, 0, nil) end, nil) end),
+    qos_send(Gate, {qosusage, 0, 0, nil}),
+    qos_guard_loop(W, Quota, Nt, 0, 0, nil).
+
 %% Spawn body under a heap quota (bytes; <= 0 uses ALIEN_ACR_HEAP_QUOTA_KB when rt-qos is enabled,
-%% else 64 MiB). A guard actor monitors the body; when the body charges past its quota it is
-%% killed and sup-pid receives (QosDown id :heap_quota_exceeded used peak quota) while siblings
-%% keep running. Normal and crashed exits are reported as :normal and :error.
-% !caps: (!io !fs-ro !actors !e)
+%% else 64 MiB). A guard actor linked to the body kills it when it charges past its quota, and sup-pid
+%% receives (QosDown id :heap_quota_exceeded used peak quota) while siblings keep running. Normal and
+%% crashed exits are reported as :normal and :error; killing the guard kills the body (:guard_down).
+% !caps: (!io !fs-ro !actors !try !e)
 % -spec qos_spawn_quota(pid(), atom(), integer(), fun((qosmeter()) -> R)) -> qoshandle(M).
 qos_spawn_quota(SupPid, Id, Quota, Body) ->
     Qkb = case (Quota > 0) of
@@ -2262,25 +2388,18 @@ qos_spawn_quota(SupPid, Id, Quota, Body) ->
             false -> 67108864
         end
     end,
-    Step = begin
-        S = al_wrap(al_div(Q, 16)),
-        case (S < 4096) of
-            true -> 4096;
-            false -> S
-        end
-    end,
     Ref = qos_fresh_ref(),
     Me = self(),
     W0 = spawn(fun() -> al_apply(fun() -> Wg = self(),
     Wm = self(),
-    G = spawn(fun() -> al_apply(fun() -> erlang:monitor(process, Wm),
-    (Wg ! {qosusage, 0, nil}),
-    qos_guard_loop(Id, Wm, Q, SupPid, 0, 0, nil) end, nil) end),
+    G = spawn(fun() -> al_apply(fun() -> qos_guard_start(Id, Wm, Wg, Q, SupPid) end, nil) end),
     receive
-        {qosusage, _, _} -> true
+        {qosusage, _, _, _} -> true
+    after 10000 ->
+        error("qos-spawn-quota: guard failed to start")
     end,
     (Me ! {qoshandoffmsg, Ref, Wm, G}),
-    Body(make_qosmeter(G, Q, 0, 0, 0, Step, 0)) end, nil) end),
+    Body(make_qosmeter(G, Q, 0, 0, 0)) end, nil) end),
     receive
         {qoshandoffmsg, R2, W, G_1} when ((R2 =:= Ref) andalso (W =:= W0)) -> make_qoshandle(Id, W, G_1)
     after 10000 ->
@@ -2482,22 +2601,24 @@ qos_cs_enqueue(St, X) ->
         )
     ).
 
-%% Deliver x straight to the consumer's blocked take, or enqueue it.
+%% Deliver x straight to the consumer's blocked take, or enqueue it (also when that delivery fails,
+%% so an accepted item is never lost).
 % local
-% !caps: !actors
+% !caps: (!actors !try)
 % -spec qos_cs_offer(qoschanst(V), V) -> qoschanst(V).
 qos_cs_offer(St, X) ->
     W = qoschanst_waiter(St),
     case (W =:= nil orelse W =:= []) of
         true -> qos_cs_enqueue(St, X);
-        false ->
-            (qoswaiter_reply_to(W) ! {qosritem, qoswaiter_ref(W), {qosgot, X}}),
-            qos_cs_bump(qos_cs_bump(qos_cs_wait(St, nil), "sent", 1), "received", 1)
+        false -> case al_truthy(qos_send(qoswaiter_reply_to(W), {qosrgot, qoswaiter_ref(W), X})) of
+            true -> qos_cs_bump(qos_cs_bump(qos_cs_wait(St, nil), "sent", 1), "received", 1);
+            false -> qos_cs_enqueue(qos_cs_wait(St, nil), X)
+        end
     end.
 
 %% Admit parked producers in FIFO order while back-pressure is released, releasing their watch.
 % local
-% !caps: !actors
+% !caps: (!actors !try)
 % -spec qos_cs_admit(qoschanst(V)) -> qoschanst(V).
 qos_cs_admit(St) ->
     Pf0 = qoschanst_pfront(St),
@@ -2514,15 +2635,24 @@ qos_cs_admit(St) ->
         false ->
             P = al_car(Pf),
             St1 = qos_cs_offer(qos_cs_park(St, al_cdr(Pf), Pb, al_wrap((qoschanst_npark(St) - 1))), qosparked_val(P)),
-            (qosparked_reply_to(P) ! {qosrsent, qosparked_ref(P), {qosaccepted, qoschanst_depth(St1)}}),
-            (qoschanst_watcher(St) ! {qosunwatch, qosparked_reply_to(P)}),
+            qos_send(qosparked_reply_to(P), {qosrsent, qosparked_ref(P), {qosaccepted, qoschanst_depth(St1)}}),
+            qos_send(qoschanst_watcher(St), {qosunwatch, qosparked_reply_to(P)}),
             qos_cs_admit(St1)
+    end.
+
+%% Persist a normalized item FIFO, so a non-empty FIFO always has a non-empty front to peek.
+% local
+% -spec qos_cs_norm(qoschanst(V)) -> qoschanst(V).
+qos_cs_norm(St) ->
+    case (al_null(qoschanst_front(St)) andalso (not al_null(qoschanst_back(St)))) of
+        true -> qos_cs_items(St, lists:reverse(qoschanst_back(St)), nil, qoschanst_depth(St));
+        false -> St
     end.
 
 %% Pop the oldest item as (pair (list item) state), with an empty list when the FIFO is empty (so a
 %% nil payload is never mistaken for emptiness), releasing back-pressure at the low watermark.
 % local
-% !caps: !actors
+% !caps: (!actors !try)
 % -spec qos_cs_pop(qoschanst(V)) -> {list(V), qoschanst(V)}.
 qos_cs_pop(St) ->
     Front0 = qoschanst_front(St),
@@ -2553,26 +2683,26 @@ end)
 
 %% Wake every parked producer with res and release its watch, returning how many were woken.
 % local
-% !caps: !actors
+% !caps: (!actors !try)
 % -spec qos_wake_parked(list(qosparked(V)), qossendresult(), pid(), integer()) -> integer().
 qos_wake_parked(Ps, Res, Watcher, N) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> N;
         false ->
-            (qosparked_reply_to(al_car(Ps)) ! {qosrsent, qosparked_ref(al_car(Ps)), Res}),
-            (Watcher ! {qosunwatch, qosparked_reply_to(al_car(Ps))}),
+            qos_send(qosparked_reply_to(al_car(Ps)), {qosrsent, qosparked_ref(al_car(Ps)), Res}),
+            qos_send(Watcher, {qosunwatch, qosparked_reply_to(al_car(Ps))}),
             qos_wake_parked(al_cdr(Ps), Res, Watcher, al_wrap((N + 1)))
     end.
 
 %% Wake the consumer's blocked take, if any, with res.
 % local
-% !caps: !actors
+% !caps: (!actors !try)
 % -spec qos_wake_waiter(qoswaiter(V) | nil, qosrecvresult(V)) -> boolean().
 qos_wake_waiter(W, Res) ->
     case (W =:= nil orelse W =:= []) of
         true -> nil;
         false ->
-            (qoswaiter_reply_to(W) ! {qosritem, qoswaiter_ref(W), Res}),
+            qos_send(qoswaiter_reply_to(W), {qosritem, qoswaiter_ref(W), Res}),
             true
     end.
 
@@ -2602,10 +2732,10 @@ qos_prune(Ps, Who, N, Acc) ->
 
 %% Bind c as the consumer and watch it so its death wakes blocked producers.
 % local
-% !caps: !actors
+% !caps: (!actors !try)
 % -spec qos_cs_bind(qoschanst(V), pid()) -> qoschanst(V).
 qos_cs_bind(St, C) ->
-    (qoschanst_watcher(St) ! {qoswatch, C}),
+    qos_send(qoschanst_watcher(St), {qoswatch, C}),
     qos_cs_term(St, C, qoschanst_dead(St), qoschanst_closed(St)).
 
 %% Telemetry snapshot of a broker.
@@ -2629,28 +2759,28 @@ end).
 %% Answer one put request according to the channel state; a blocking put that must wait is parked
 %% and its producer watched, so a producer that dies while parked is pruned.
 % local
-% !caps: !actors
+% !caps: (!actors !try)
 % -spec qos_cs_put(qoschanst(V), integer(), V, boolean(), pid()) -> qoschanst(V).
 qos_cs_put(St, Ref, X, Block, From) ->
     case al_truthy(qoschanst_closed(St)) of
-        true -> (From ! {qosrsent, Ref, {qosclosed}}),
+        true -> qos_send(From, {qosrsent, Ref, {qosclosed}}),
         St;
         false -> case al_truthy(qoschanst_dead(St)) of
-            true -> (From ! {qosrsent, Ref, {qosdeadconsumer}}),
+            true -> qos_send(From, {qosrsent, Ref, {qosdeadconsumer}}),
             St;
             false -> case (not al_truthy(qoschanst_bp(St))) of
                 true -> St1 = qos_cs_offer(St, X),
-                (From ! {qosrsent, Ref, {qosaccepted, qoschanst_depth(St1)}}),
+                qos_send(From, {qosrsent, Ref, {qosaccepted, qoschanst_depth(St1)}}),
                 St1;
                 false -> case al_truthy(Block) of
-                    true -> (qoschanst_watcher(St) ! {qoswatch, From}),
+                    true -> qos_send(qoschanst_watcher(St), {qoswatch, From}),
                     qos_cs_park(
                         St,
                         qoschanst_pfront(St),
                         al_cons(make_qosparked(Ref, X, From), qoschanst_pback(St)),
                         al_wrap((qoschanst_npark(St) + 1))
                     );
-                    false -> (From ! {qosrsent, Ref, {qosfull, qoschanst_depth(St)}}),
+                    false -> qos_send(From, {qosrsent, Ref, {qosfull, qoschanst_depth(St)}}),
                     qos_cs_bump(St, "full", 1)
                 end
             end
@@ -2659,34 +2789,37 @@ qos_cs_put(St, Ref, X, Block, From) ->
 
 %% Answer one take request. Only the bound consumer may take (the first taker binds when nobody
 %% is bound); others get QosRecvDenied. A dead or closed-and-empty channel answers QosRecvClosed.
+%% The oldest item is removed only once its delivery succeeded, so a failed send never loses it.
 % local
-% !caps: !actors
+% !caps: (!actors !try)
 % -spec qos_cs_take(qoschanst(V), integer(), boolean(), pid()) -> qoschanst(V).
 qos_cs_take(St0, Ref, Block, From) ->
     C = qoschanst_consumer(St0),
     case al_truthy(qoschanst_dead(St0)) of
-        true -> (From ! {qosritem, Ref, {qosrecvclosed}}),
+        true -> qos_send(From, {qosritem, Ref, {qosrecvclosed}}),
         St0;
         false -> case ((not (C =:= nil orelse C =:= [])) andalso (not (C =:= From))) of
-            true -> (From ! {qosritem, Ref, {qosrecvdenied}}),
+            true -> qos_send(From, {qosritem, Ref, {qosrecvdenied}}),
             qos_cs_bump(St0, "denied", 1);
-            false -> St = case ((C =:= nil orelse C =:= []) andalso (not al_truthy(qoschanst_closed(St0)))) of
-                true -> qos_cs_bind(St0, From);
-                false -> St0
-            end,
-            Popped = qos_cs_pop(St),
-            Items = al_car(Popped),
-            St1 = al_cdr(Popped),
-            case (not (Items =:= nil orelse Items =:= [])) of
-                true -> (From ! {qosritem, Ref, {qosgot, al_car(Items)}}),
-                St1;
-                false -> case al_truthy(qoschanst_closed(St1)) of
-                    true -> (From ! {qosritem, Ref, {qosrecvclosed}}),
-                    St1;
+            false -> St = qos_cs_norm(
+                case ((C =:= nil orelse C =:= []) andalso (not al_truthy(qoschanst_closed(St0)))) of
+                    true -> qos_cs_bind(St0, From);
+                    false -> St0
+                end
+            ),
+            Front = qoschanst_front(St),
+            case (not (Front =:= nil orelse Front =:= [])) of
+                true -> case al_truthy(qos_send(From, {qosrgot, Ref, al_car(Front)})) of
+                    true -> al_cdr(qos_cs_pop(St));
+                    false -> St
+                end;
+                false -> case al_truthy(qoschanst_closed(St)) of
+                    true -> qos_send(From, {qosritem, Ref, {qosrecvclosed}}),
+                    St;
                     false -> case al_truthy(Block) of
-                        true -> qos_cs_wait(St1, make_qoswaiter(Ref, From));
-                        false -> (From ! {qosritem, Ref, {qosempty}}),
-                        St1
+                        true -> qos_cs_wait(St, make_qoswaiter(Ref, From));
+                        false -> qos_send(From, {qosritem, Ref, {qosempty}}),
+                        St
                     end
                 end
             end
@@ -2696,7 +2829,7 @@ qos_cs_take(St0, Ref, Block, From) ->
 %% React to a watched actor's death: the consumer's death drops queued items and wakes parked
 %% producers with QosDeadConsumer; a dead producer's parked puts are pruned.
 % local
-% !caps: !actors
+% !caps: (!actors !try)
 % -spec qos_cs_down(qoschanst(V), pid()) -> qoschanst(V).
 qos_cs_down(St, Who) ->
     C = qoschanst_consumer(St),
@@ -2724,7 +2857,7 @@ qos_cs_down(St, Who) ->
 %% Close: wake parked producers with QosClosed and a blocked take with QosRecvClosed; queued items
 %% stay receivable and the broker exits once the FIFO is empty.
 % local
-% !caps: !actors
+% !caps: (!actors !try)
 % -spec qos_cs_close(qoschanst(V)) -> qoschanst(V).
 qos_cs_close(St) ->
     qos_wake_parked(qos_cs_parked(St), {qosclosed}, qoschanst_watcher(St), 0),
@@ -2739,7 +2872,7 @@ qos_cs_close(St) ->
 %% Continue the broker loop, or exit (terminating the actor and, through its link, the watcher)
 %% once the channel is closed and drained.
 % local
-% !caps: !actors
+% !caps: (!actors !try)
 % -spec qos_chan_next(qoschanst(V)) -> atom().
 qos_chan_next(St) ->
     case (al_truthy(qoschanst_closed(St)) andalso (qoschanst_depth(St) =:= 0)) of
@@ -2749,16 +2882,16 @@ qos_chan_next(St) ->
 
 %% Broker recv-match TCO loop.
 % local
-% !caps: !actors
+% !caps: (!actors !try)
 % -spec qos_chan_loop(qoschanst(V)) -> atom().
 qos_chan_loop(St) ->
     receive
         {qosput, Ref, X, Block, From} -> qos_chan_next(qos_cs_put(St, Ref, X, Block, From));
         {qosputcancel, Ref_1, From_1} -> Hit = qos_unpark(qos_cs_parked(St), Ref_1, From_1, nil),
-        (From_1 ! {qosrcancelack, Ref_1, al_car(Hit)}),
+        qos_send(From_1, {qosrcancelack, Ref_1, al_car(Hit)}),
         case al_truthy(al_car(Hit)) of
             true ->
-                (qoschanst_watcher(St) ! {qosunwatch, From_1}),
+                qos_send(qoschanst_watcher(St), {qosunwatch, From_1}),
                 qos_chan_next(qos_cs_bump(qos_cs_park(St, al_cdr(Hit), nil, al_wrap((qoschanst_npark(St) - 1))), "timeouts", 1));
             false -> qos_chan_next(St)
         end;
@@ -2767,7 +2900,7 @@ qos_chan_loop(St) ->
         Hit_1 = ((not (W =:= nil orelse W =:= [])) andalso
             (qoswaiter_ref(W) =:= Ref_3) andalso
             (qoswaiter_reply_to(W) =:= From_3)),
-        (From_3 ! {qosrcancelack, Ref_3, Hit_1}),
+        qos_send(From_3, {qosrcancelack, Ref_3, Hit_1}),
         qos_chan_next(
             case al_truthy(Hit_1) of
                 true -> qos_cs_bump(qos_cs_wait(St, nil), "timeouts", 1);
@@ -2776,23 +2909,23 @@ qos_chan_loop(St) ->
         );
         {qosbind, Ref_4, C} -> Cur = qoschanst_consumer(St),
         case (al_truthy(qoschanst_dead(St)) orelse al_truthy(qoschanst_closed(St))) of
-            true -> (C ! {qosrbind, Ref_4, nil}),
+            true -> qos_send(C, {qosrbind, Ref_4, nil}),
             qos_chan_next(St);
             false -> case (Cur =:= nil orelse Cur =:= []) of
-                true -> (C ! {qosrbind, Ref_4, true}),
+                true -> qos_send(C, {qosrbind, Ref_4, true}),
                 qos_chan_next(qos_cs_bind(St, C));
                 false -> case (Cur =:= C) of
-                    true -> (C ! {qosrbind, Ref_4, true}),
+                    true -> qos_send(C, {qosrbind, Ref_4, true}),
                     qos_chan_next(St);
-                    false -> (C ! {qosrbind, Ref_4, nil}),
+                    false -> qos_send(C, {qosrbind, Ref_4, nil}),
                     qos_chan_next(qos_cs_bump(St, "bind_rejected", 1))
                 end
             end
         end;
-        {qoscstats, Ref_5, From_4} -> (From_4 ! {qosrstats, Ref_5, qos_cs_snapshot(St)}),
+        {qoscstats, Ref_5, From_4} -> qos_send(From_4, {qosrstats, Ref_5, qos_cs_snapshot(St)}),
         qos_chan_next(St);
         {qoscclose, Ref_6, From_5} -> St1 = qos_cs_close(St),
-        (From_5 ! {qosrack, Ref_6}),
+        qos_send(From_5, {qosrack, Ref_6}),
         qos_chan_next(St1);
         {qoswatchdown, Who} -> qos_chan_next(qos_cs_down(St, Who));
         _ -> qos_chan_next(St)
@@ -2814,7 +2947,7 @@ qos_unlink_all(Ps) ->
 %% each death to the broker; when the broker exits the watcher unlinks everyone and exits, so a
 %% closed channel leaves no actor, link, or monitor behind.
 % local
-% !caps: !actors
+% !caps: (!actors !try)
 % -spec qos_watch_loop(pid(), #{pid() => integer()}) -> atom().
 qos_watch_loop(Broker, Cnt) ->
     receive
@@ -2837,7 +2970,7 @@ qos_watch_loop(Broker, Cnt) ->
             true -> qos_unlink_all(maps:keys(Cnt)),
             done;
             false -> case maps:is_key(Q, Cnt) of
-                true -> (Broker ! {qoswatchdown, Q}),
+                true -> qos_send(Broker, {qoswatchdown, Q}),
                 qos_watch_loop(Broker, maps:remove(Q, Cnt));
                 false -> qos_watch_loop(Broker, Cnt)
             end
@@ -2847,7 +2980,7 @@ qos_watch_loop(Broker, Cnt) ->
 
 %% Watcher entry: trap exits and link the broker (a broker that already exited reports noproc).
 % local
-% !caps: !actors
+% !caps: (!actors !try)
 % -spec qos_watch_start(pid()) -> atom().
 qos_watch_start(Broker) ->
     acr_supervisor:trap_exit(true),
@@ -2856,7 +2989,7 @@ qos_watch_start(Broker) ->
 
 %% Create a bounded channel: back-pressure engages when depth reaches high (<= 0 uses
 %% ALIEN_ACR_MBOX_WATERMARK under rt-qos, else 1024) and releases at low (clamped below high).
-% !caps: (!fs-ro !actors)
+% !caps: (!fs-ro !actors !try)
 % -spec qos_chan_new(integer(), integer()) -> pid().
 qos_chan_new(High, Low) ->
     Wm = case (High > 0) of
@@ -2888,43 +3021,38 @@ qos_chan_new(High, Low) ->
 qos_cw_drain(Ref) ->
     receive
         {qosrsent, R2, X} when (R2 =:= Ref) -> al_cons(':ok', {qosrsent, R2, X});
-        {qosrcancelack, R2_1, X_1} when (R2_1 =:= Ref) -> al_cons(':ok', {qosrcancelack, R2_1, X_1});
-        {qosritem, R2_2, X_2} when (R2_2 =:= Ref) -> al_cons(':ok', {qosritem, R2_2, X_2});
-        {qosrstats, R2_3, X_3} when (R2_3 =:= Ref) -> al_cons(':ok', {qosrstats, R2_3, X_3});
-        {qosrbind, R2_4, X_4} when (R2_4 =:= Ref) -> al_cons(':ok', {qosrbind, R2_4, X_4});
-        {qosrack, R2_5} when (R2_5 =:= Ref) -> al_cons(':ok', {qosrack, R2_5})
+        {qosrgot, R2_1, X_1} when (R2_1 =:= Ref) -> al_cons(':ok', {qosrgot, R2_1, X_1});
+        {qosrcancelack, R2_2, X_2} when (R2_2 =:= Ref) -> al_cons(':ok', {qosrcancelack, R2_2, X_2});
+        {qosritem, R2_3, X_3} when (R2_3 =:= Ref) -> al_cons(':ok', {qosritem, R2_3, X_3});
+        {qosrstats, R2_4, X_4} when (R2_4 =:= Ref) -> al_cons(':ok', {qosrstats, R2_4, X_4});
+        {qosrbind, R2_5, X_5} when (R2_5 =:= Ref) -> al_cons(':ok', {qosrbind, R2_5, X_5});
+        {qosrack, R2_6} when (R2_6 =:= Ref) -> al_cons(':ok', {qosrack, R2_6})
     after 0 ->
         [':dead']
     end.
 
 %% Wait for the broker's next reply to ref until deadline-ns (< 0: no deadline), probing broker
-%% liveness after each quiet slice. Returns (pair :ok reply), (pair :timeout nil), or (pair :dead
-%% nil) once the broker is gone with nothing queued (a dead broker can admit nothing further).
+%% liveness after each quiet slice; the wait rounds the remaining time up, so a sub-millisecond rest
+%% never spins. Returns (pair :ok reply), (pair :timeout nil) only while the broker is alive, or (pair
+%% :dead nil) once it is gone with nothing queued (a dead broker can admit nothing further).
 % local
 % !caps: (!io !actors)
 % -spec qos_cw_wait(pid(), integer(), integer(), integer()) -> {atom(), qoschanreply(V) | nil}.
 qos_cw_wait(Ch, Ref, Slice, Deadline) ->
-    Left = case (Deadline < 0) of
-        true -> Slice;
-        false -> al_wrap(al_div(al_wrap((Deadline - sys_time_ns())), 1000000))
-    end,
-    Wait = case (Left < 0) of
-        true -> 0;
-        false -> case (Left < Slice) of
-            true -> Left;
-            false -> Slice
-        end
-    end,
     receive
         {qosrsent, R2, X} when (R2 =:= Ref) -> al_cons(':ok', {qosrsent, R2, X});
-        {qosrcancelack, R2_1, X_1} when (R2_1 =:= Ref) -> al_cons(':ok', {qosrcancelack, R2_1, X_1});
-        {qosritem, R2_2, X_2} when (R2_2 =:= Ref) -> al_cons(':ok', {qosritem, R2_2, X_2});
-        {qosrstats, R2_3, X_3} when (R2_3 =:= Ref) -> al_cons(':ok', {qosrstats, R2_3, X_3});
-        {qosrbind, R2_4, X_4} when (R2_4 =:= Ref) -> al_cons(':ok', {qosrbind, R2_4, X_4});
-        {qosrack, R2_5} when (R2_5 =:= Ref) -> al_cons(':ok', {qosrack, R2_5})
-    after Wait ->
+        {qosrgot, R2_1, X_1} when (R2_1 =:= Ref) -> al_cons(':ok', {qosrgot, R2_1, X_1});
+        {qosrcancelack, R2_2, X_2} when (R2_2 =:= Ref) -> al_cons(':ok', {qosrcancelack, R2_2, X_2});
+        {qosritem, R2_3, X_3} when (R2_3 =:= Ref) -> al_cons(':ok', {qosritem, R2_3, X_3});
+        {qosrstats, R2_4, X_4} when (R2_4 =:= Ref) -> al_cons(':ok', {qosrstats, R2_4, X_4});
+        {qosrbind, R2_5, X_5} when (R2_5 =:= Ref) -> al_cons(':ok', {qosrbind, R2_5, X_5});
+        {qosrack, R2_6} when (R2_6 =:= Ref) -> al_cons(':ok', {qosrack, R2_6})
+    after qos_slice_wait(Slice, Deadline) ->
         case ((Deadline >= 0) andalso (sys_time_ns() >= Deadline)) of
-            true -> [':timeout'];
+            true -> case al_truthy(qos_alive_p(Ch)) of
+                true -> [':timeout'];
+                false -> qos_cw_drain(Ref)
+            end;
             false -> case al_truthy(qos_alive_p(Ch)) of
                 true -> qos_cw_wait(Ch, Ref, qos_next_slice(Slice), Deadline);
                 false -> qos_cw_drain(Ref)
@@ -2963,15 +3091,16 @@ qos_item_of(Rep) ->
         true -> {qosrecvclosed};
         false ->
             case Rep of
-                {qosritem, _, X} -> X;
+                {qosrgot, _, X} -> {qosgot, X};
+                {qosritem, _, X_1} -> X_1;
                 _ -> {qosrecvclosed}
             end
     end.
 
 %% Settle a canceled put: wait for the broker's cancel ack (and the decision, which the broker sends
-%% first when it already admitted or failed the put). Returns that decision, or QosTimedOut only
-%% when the broker confirmed the put was withdrawn (or died before deciding), so a timed-out value
-%% is never admitted behind the caller's back.
+%% first when it already admitted or failed the put). Returns that decision, QosTimedOut only when
+%% the broker confirmed the put was withdrawn, or QosClosed when it died before deciding, so a
+%% timed-out value is never admitted behind the caller's back.
 % local
 % !caps: (!io !actors)
 % -spec qos_send_settle(pid(), integer(), qossendresult() | nil, boolean()) -> qossendresult().
@@ -2980,7 +3109,7 @@ qos_send_settle(Ch, Ref, Got, Acked) ->
     Rep = al_cdr(W),
     case ((not (al_car(W) =:= ':ok')) orelse (Rep =:= nil orelse Rep =:= [])) of
         true -> case (Got =:= nil orelse Got =:= []) of
-            true -> {qostimedout};
+            true -> {qosclosed};
             false -> Got
         end;
         false -> case Rep of
@@ -3009,13 +3138,17 @@ qos_recv_settle(Ch, Ref, Got, Acked) ->
     Rep = al_cdr(W),
     case ((not (al_car(W) =:= ':ok')) orelse (Rep =:= nil orelse Rep =:= [])) of
         true -> case (Got =:= nil orelse Got =:= []) of
-            true -> {qosrecvtimedout};
+            true -> {qosrecvclosed};
             false -> Got
         end;
         false -> case Rep of
-            {qosritem, _, X} -> case al_truthy(Acked) of
-                true -> X;
-                false -> qos_recv_settle(Ch, Ref, X, nil)
+            {qosrgot, _, X} -> case al_truthy(Acked) of
+                true -> {qosgot, X};
+                false -> qos_recv_settle(Ch, Ref, {qosgot, X}, nil)
+            end;
+            {qosritem, _, X_1} -> case al_truthy(Acked) of
+                true -> X_1;
+                false -> qos_recv_settle(Ch, Ref, X_1, nil)
             end;
             {qosrcancelack, _, Canceled} -> case al_truthy(Canceled) of
                 true -> {qosrecvtimedout};
