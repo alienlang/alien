@@ -2951,20 +2951,51 @@
 (def xae-typed-vec-len-form-p (args (n i64) (disp str)) -> bool
   (and (fx= n 1) (xae-vec-len-index-p (car args) disp)))
 
-;; Recognizes a !-prefixed symbol that names an effect rather than a uniqueness annotation, so it can be told apart
-;; from `!vec`/`!map` container sigils wherever an effect argument is legal.
-(def xae-eff-arg-shape-p (x) -> bool
+;; Recognizes a single !-prefixed symbol that names an effect rather than a uniqueness annotation, so it can be told
+;; apart from `!vec`/`!map` container sigils wherever an effect argument is legal.
+(def xae-eff-sym-shape-p (x) -> bool
   (and (xae-sym-bang-p x)
        (let ((base (xae-unbang-type-str x)))
          (and (fx> (len base) 0) (not (xae-type-fbip-base-p base))))))
 
-;; Accepts an effect type argument (`(Router !io)`, `(Router !pure)`, `(Router !e)`): a concrete capability,
-;; `!pure`, or an effect parameter declared by the enclosing header.
+;; True when every element of a proper list `xs` is a non-`!pure` effect symbol (shape of `(!io !actors)`).
+(def xae-eff-list-elems-shape-p (xs) -> bool
+  (cond
+    ((null xs) t)
+    ((pairp xs)
+     (let ((h (car xs)))
+       (and (xae-eff-sym-shape-p h)
+            (not (equal (xae-unbang-type-str h) "pure"))
+            (xae-eff-list-elems-shape-p (cdr xs)))))
+    (t nil)))
+
+;; Recognizes an effect type argument shape: a single `!`-effect symbol or a non-empty list `(!io !actors)`.
+(def xae-eff-arg-shape-p (x) -> bool
+  (or (xae-eff-sym-shape-p x)
+      (and (pairp x) (xae-eff-list-elems-shape-p x))))
+
+;; Validates every element of an effect-list type argument against concrete capabilities and enclosing effect params.
+(def xae-eff-list-type-arg-p (xs effset) -> bool
+  (cond
+    ((null xs) t)
+    ((pairp xs)
+     (let* ((low (string-downcase (str (car xs))))
+            (base (sub low 1 (len low))))
+       (and (or (xae-cap-name-valid-p base) (has effset low))
+            (xae-eff-list-type-arg-p (cdr xs) effset))))
+    (t nil)))
+
+;; Accepts an effect type argument (`(Router !io)`, `(Router !pure)`, `(Router !e)`, or `(Router (!io !fs))`):
+;; a concrete capability, `!pure`, a declared effect parameter, or a non-empty list of capabilities/effect vars.
 (def xae-eff-type-arg-p (x effset) -> bool
-  (and (xae-eff-arg-shape-p x)
-       (let* ((low (string-downcase (str x)))
-              (base (sub low 1 (len low))))
-         (or (equal base "pure") (xae-cap-name-valid-p base) (has effset low)))))
+  (cond
+    ((xae-eff-sym-shape-p x)
+     (let* ((low (string-downcase (str x)))
+            (base (sub low 1 (len low))))
+       (or (equal base "pure") (xae-cap-name-valid-p base) (has effset low))))
+    ((and (pairp x) (xae-eff-list-elems-shape-p x))
+     (xae-eff-list-type-arg-p x effset))
+    (t nil)))
 
 ;; Validates one argument of a user-declared parameterized type, allowing an effect argument where an
 ;; effect-parameterized header binds one and rejecting an undeclared effect variable.
