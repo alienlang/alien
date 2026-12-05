@@ -1,8 +1,9 @@
 #!/usr/bin/env alien-run
 ;;; M10 GPU plan-op unification and CUDA Graph auto-capture diagnostics.
 ;;;
-;;; Three gates, all end-to-end:
-;;;   (1) ptxas 0-spill certification for all 9 PTX kernels (sm_80 AND sm_90).
+;;; Four gates, all end-to-end against a daemon built from this tree's ext/ml
+;;; (rt-build-daemon, or `--rt <bin>` to test a sanitizer build):
+;;;   (1) ptxas 0-spill certification for all 9 PTX kernels (sm_80, sm_86, sm_90; sm_100 when supported).
 ;;;   (2) CPU daemon PLAN_INFO payload: cgraph=0 even on repeated PLAN_RUN.
 ;;;   (3) Mock-CUDA PLAN_RUN (via LD_PRELOAD mock_libcuda.so):
 ;;;        - All 9 CUDA plan ops execute eager and match CPU reference < 1e-5.
@@ -12,7 +13,16 @@
 ;;;        - ALIEN_ML_PLAN_CGRAPH=0 forces cgraph=0.
 ;;;        - UNIQUE_CONSECUTIVE forces cgraph=0 regardless of env.
 ;;;        - PLAN_FREE cleanly releases every CUDA Graph / VRAM buffer (ASan).
+;;;   (4) The real embedded PTX run by exp.ml.ptx_interp (after an exact syntactic
+;;;       normalization) and the mock-CUDA daemon both match the CPU daemon bit for bit
+;;;       on NaN/Inf/-0.0/zero-row edge cases (bucketize, argsort, RowWiseAdagrad, EmbeddingBag),
+;;;       a scalar-built CPU daemon matches the native one (4b), and a captured CUDA Graph
+;;;       plan replays bit-identically to the CPU plan (4c).
 (import exp.ml.runtime :as rt)
+(import exp.ml.ptx_interp :as pi)
+(import exp.ml.simt_sim :as sim)
+(import exp.ml.bin_codec :as bc)
+(import exp.ml.num :as num)
 (import exp.sh :as sh)
 (import exp.str :as s)
 
@@ -44,8 +54,8 @@
 ;; daemon-side helpers like rt_alloc_slot) so the extractor links against libc only.
 (def- ptx-extractor-src () -> str
   (cat "#define RT_CUDA_PLAN_OPS_PTX_ONLY 1\n"
-       "#include <stdio.h>\n"
        "#include \"rt_common.h\"\n"
+       "#include <stdio.h>\n"
        "#include \"rt_cuda_plan_ops.h\"\n"
        "int main(void) { fputs(RT_CUDA_PLAN_OPS_PTX, stdout); return 0; }\n"))
 
@@ -87,7 +97,16 @@
     (check (cat label ": expected " (str expected) " 0-spill lines, got " (str n))
            (fx= n expected))))
 
-;; Certifies ptxas 0-spill compile of all 9 kernels for sm_80 AND sm_90.
+;; Certifies an optional newer target: a ptxas that predates it [SKIP]s, otherwise 0 spills are required.
+(def- ptxas-cert-optional! ((ptxas str) (ptx str) (tmpdir str) (gpu-name str)) -> bool (!io !exec)
+  (let ((r (run-ptxas ptxas ptx tmpdir gpu-name)))
+    (if (eq 'ok (car r))
+      (let ((_z (assert-zero-spills gpu-name (cdr r) 9)))
+        (print (cat "[M10] ptxas 0-spill PASS: 9 kernels compile clean on " gpu-name))
+        t)
+      (let ((_m (print (cat "[SKIP] ptxas " gpu-name ": this ptxas does not support it")))) t))))
+
+;; Certifies ptxas 0-spill compile of all 9 kernels for sm_80, sm_86 and sm_90 (sm_100 when supported).
 (def- ptxas-cert! ((tmpdir str)) -> bool (!io !fs !fs-ro !exec !try)
   (let ((ptxas-opt (ptxas-path)))
     (if (null ptxas-opt)
@@ -101,10 +120,14 @@
              (r80 (run-ptxas ptxas ptx tmpdir "sm_80"))
              (_80 (check (cat "ptxas sm_80: " (cdr r80)) (eq 'ok (car r80))))
              (_s80 (assert-zero-spills "sm_80" (cdr r80) 9))
+             (r86 (run-ptxas ptxas ptx tmpdir "sm_86"))
+             (_86 (check (cat "ptxas sm_86: " (cdr r86)) (eq 'ok (car r86))))
+             (_s86 (assert-zero-spills "sm_86" (cdr r86) 9))
              (r90 (run-ptxas ptxas ptx tmpdir "sm_90"))
              (_90 (check (cat "ptxas sm_90: " (cdr r90)) (eq 'ok (car r90))))
-             (_s90 (assert-zero-spills "sm_90" (cdr r90) 9)))
-        (print "[M10] ptxas 0-spill PASS: 9 kernels compile clean on sm_80 AND sm_90")
+             (_s90 (assert-zero-spills "sm_90" (cdr r90) 9))
+             (_100 (ptxas-cert-optional! ptxas ptx tmpdir "sm_100")))
+        (print "[M10] ptxas 0-spill PASS: 9 kernels compile clean on sm_80, sm_86 AND sm_90")
         t))))
 
 ;; Builds a 2-op plan (FILL f32[4] 1.5, ARANGE f32 4) with 2 declared outputs.
@@ -258,6 +281,7 @@
 (def- f32vec->f64list ((fv f32-vec)) -> (list f64)
   (f32vec->f64list-at fv 0 (f32-vec-len fv) nil))
 
+;; Tail helper for f32vec->f64list accumulating widened elements in reverse.
 (def- f32vec->f64list-at ((fv f32-vec) (i i64) (n i64) (acc (list f64))) -> (list f64)
   (if (fx>= i n) (reverse acc)
     (f32vec->f64list-at fv (fx+ i 1) n (cons (f64 (f32-vec-ref fv i)) acc))))
@@ -267,6 +291,7 @@
   (let (((fv !f32-vec) (f32-vec-make (length xs) 0.0)))
     (expect-ok "upload-f32-list" (rt/rt-upload-f32 sess (fill-f32! fv 0 xs)))))
 
+;; Writes xs into the unique f32-vec in place starting at index i.
 (def- fill-f32! ((fv !f32-vec) (i i64) (xs (list f64))) -> !f32-vec
   (if (null xs) fv
     (let (((fv1 !f32-vec) (put fv i (car xs))))
@@ -277,6 +302,7 @@
   (let (((iv !i64-vec) (i64-vec-make (length xs) 0)))
     (expect-ok "upload-i64-list" (rt/rt-upload-i64 sess (fill-i64! iv 0 xs)))))
 
+;; Writes xs into the unique i64-vec in place starting at index i.
 (def- fill-i64! ((iv !i64-vec) (i i64) (xs (list i64))) -> !i64-vec
   (if (null xs) iv
     (let (((iv1 !i64-vec) (put iv i (car xs))))
@@ -599,7 +625,7 @@
 
 ;; Exercises ROWWISE_ADAGRAD_STATE on CUDA with wd=0 (CUDA kernel 3 formula
 ;; new_sum_sq[v] = sum_sq[v] + mean_d(g[v,d]^2)). Verifies CPU parity < 1e-5.
-;; (CUDA path requires wd=0; CPU reference below matches that case exactly.)
+;; (Gate 4 covers wd != 0 bit-exactly; this smoke case keeps the wd=0 hand-computed values.)
 (def- cuda-rwad-state! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
   (let* ((hw (upload-f32-list sess (list 1.0 2.0 3.0 4.0)))          ;; V=2, D=2
          (hg (upload-f32-list sess (list 0.1 0.2 0.3 0.4)))
@@ -801,20 +827,696 @@
         (print "[M10] ASan+UBSan mock-CUDA PLAN_FREE zero-leak PASS")
         t))))
 
-;; Drives all 3 gates end to end.
+;; ---------------------------------------------------------------------------
+;; Gate 4: the real embedded PTX executed by exp.ml.ptx_interp, bit-for-bit
+;; against the CPU rt_op_* reference, plus mock-CUDA vs CPU daemon parity.
+;; ---------------------------------------------------------------------------
+
+;; Removes every /* ... */ comment, which the embedded kernels place inline.
+(def- strip-block-comments ((s str)) -> str
+  (let ((i (string-find s "/*" 0)))
+    (if (fx< i 0)
+      s
+      (let ((j (string-find s "*/" (fx+ i 2))))
+        (if (fx< j 0)
+          (sub s 0 i)
+          (strip-block-comments (cat (sub s 0 i) " " (sub s (fx+ j 2) (len s)))))))))
+
+;; Joins strings with sep between consecutive elements.
+(def- join-with ((xs (list str)) (sep str)) -> str
+  (join-with-at xs sep ""))
+
+;; Tail helper for join-with accumulating into acc.
+(def- join-with-at ((xs (list str)) (sep str) (acc str)) -> str
+  (cond
+    ((null xs) acc)
+    ((fx= (len acc) 0) (join-with-at (cdr xs) sep (car xs)))
+    (t (join-with-at (cdr xs) sep (cat acc sep (car xs))))))
+
+;; Expands each ".param .ty name" into ptx_parse form; every .u64 (pointer) param gains an
+;; unused "__len" s64 param so exp.ml.ptx_interp can bind it as a (pointer, length) slice.
+(def- norm-params ((raw (list str)) (acc (list str))) -> (list str)
+  (if (null raw)
+    (reverse acc)
+    (let ((p (s/trim (car raw))))
+      (cond
+        ((fx= (len p) 0) (norm-params (cdr raw) acc))
+        ((s/starts-with p ".param .u64 ")
+         (norm-params (cdr raw) (cons (cat p "__len") (cons p acc))))
+        (t (norm-params (cdr raw) (cons p acc)))))))
+
+;; Returns t when s is a non-empty PTX label identifier ([A-Za-z0-9_$]+).
+(def- label-ident-p ((s str)) -> bool
+  (and (fx> (len s) 0) (label-ident-at s 0 (len s))))
+
+;; Tail helper for label-ident-p.
+(def- label-ident-at ((s str) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((c (byte s i)))
+      (if (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90))
+              (and (fx>= c 97) (fx<= c 122)) (fx= c 95) (fx= c 36))
+        (label-ident-at s (fx+ i 1) n)
+        nil))))
+
+;; Rewrites one unpredicated instruction into exact ptx_interp-subset equivalents:
+;; [%r + K] -> add.s64 + [tmp], rcp.rn.f32 -> div.rn.f32 1.0, mul.wide.u32 -> cvt + mul.lo.u64,
+;; and red.global.add.f32 -> atom.global.add.f32 (the interpreter's add does not flush
+;; subnormals, unlike hardware f32 atomics, so callers keep atomic inputs normal).
+(def- norm-inst ((ins str)) -> (list str)
+  (let* ((sp (string-find ins " " 0))
+         (op (if (fx< sp 0) ins (sub ins 0 sp)))
+         (rest (if (fx< sp 0) "" (s/trim (sub ins sp (len ins)))))
+         (lb (string-find rest "[" 0))
+         (rb (if (fx< lb 0) -1 (string-find rest "]" lb)))
+         (inner (if (fx< rb 0) "" (sub rest (fx+ lb 1) rb)))
+         (plus (string-find inner "+" 0)))
+    (cond
+      ((and (fx>= plus 0) (fx>= lb 0))
+       (let ((base (s/trim (sub inner 0 plus)))
+             (off (s/trim (sub inner (fx+ plus 1) (len inner)))))
+         (cons (cat "add.s64 %nzu0, " base ", " off)
+               (norm-inst (cat op " " (sub rest 0 lb) "[%nzu0]" (sub rest (fx+ rb 1) (len rest)))))))
+      ((equal op "rcp.rn.f32")
+       (let ((as (s/split-str rest ",")))
+         (list (cat "div.rn.f32 " (s/trim (car as)) ", 0f3F800000, " (s/trim (cadr as))))))
+      ((equal op "mul.wide.u32")
+       (let ((as (s/split-str rest ",")))
+         (list (cat "cvt.u64.u32 %nzu1, " (s/trim (cadr as)))
+               (cat "cvt.u64.u32 %nzu2, " (s/trim (nth 2 as)))
+               (cat "mul.lo.u64 " (s/trim (car as)) ", %nzu1, %nzu2"))))
+      ((equal op "red.global.add.f32") (list (cat "atom.global.add.f32 %nzf0, " rest)))
+      (t (list (cat op " " rest))))))
+
+;; Prefixes every expanded instruction with the original predicate guard (if any).
+(def- guard-all ((pred str) (xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs)
+    (reverse acc)
+    (guard-all pred (cdr xs) (cons (if (fx= (len pred) 0) (car xs) (cat pred " " (car xs))) acc))))
+
+;; Normalizes ';'-split body statements into one-per-line labels, .reg decls and instructions.
+(def- norm-body ((stmts (list str)) (acc (list str))) -> (list str)
+  (if (null stmts)
+    (reverse acc)
+    (let* ((st (s/trim (car stmts)))
+           (colon (string-find st ":" 0)))
+      (cond
+        ((fx= (len st) 0) (norm-body (cdr stmts) acc))
+        ((and (fx> colon 0) (label-ident-p (sub st 0 colon)))
+         (norm-body (cons (sub st (fx+ colon 1) (len st)) (cdr stmts))
+                    (cons (cat (sub st 0 colon) ":") acc)))
+        ((s/starts-with st ".reg ") (norm-body (cdr stmts) (cons (cat st ";") acc)))
+        (t
+         (let* ((pred-p (fx= (byte st 0) 64))
+                (sp (if pred-p (string-find st " " 0) -1))
+                (pred (if pred-p (sub st 0 sp) ""))
+                (ins (if pred-p (s/trim (sub st sp (len st))) st))
+                (lines (guard-all pred (norm-inst ins) nil)))
+           (norm-body (cdr stmts) (append-semis lines acc))))))))
+
+;; Pushes each instruction line (with its ';') onto the reversed accumulator.
+(def- append-semis ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) acc (append-semis (cdr xs) (cons (cat (car xs) ";") acc))))
+
+;; Converts one ".visible .entry" chunk into a standalone strict-format PTX program.
+(def- normalize-kernel ((chunk str)) -> (pair str str)
+  (let* ((lp (string-find chunk "(" 0))
+         (rp (string-find chunk ")" lp))
+         (lb (string-find chunk "{" rp))
+         (rb (s/last-index-of chunk "}"))
+         (name (s/trim (sub chunk 0 lp)))
+         (params (norm-params (s/split-str (sub chunk (fx+ lp 1) rp) ",") nil))
+         (body (norm-body (s/split-str (sub chunk (fx+ lb 1) rb) ";") nil)))
+    (cons name
+          (cat ".version 7.0\n.target sm_80\n.address_size 64\n"
+               ".visible .entry " name "(\n" (join-with params ",\n") "\n)\n"
+               ".maxntid 1024, 1, 1\n{\n"
+               ".reg .u64 %nzu<3>;\n.reg .f32 %nzf<1>;\n"
+               (join-with body "\n") "\n}\n"))))
+
+;; Splits the embedded multi-kernel module into a map of kernel name -> normalized PTX.
+(def- split-ptx-module ((ptx str)) -> any
+  (split-ptx-at (strip-block-comments ptx) (make-map)))
+
+;; Tail helper for split-ptx-module consuming one ".visible .entry" chunk at a time.
+(def- split-ptx-at ((s str) (acc any)) -> any
+  (let ((i (string-find s ".visible .entry " 0)))
+    (if (fx< i 0)
+      acc
+      (let* ((start (fx+ i 16))
+             (nxt (string-find s ".visible .entry " start))
+             (stop (if (fx< nxt 0) (len s) nxt))
+             (kv (normalize-kernel (sub s start stop))))
+        (split-ptx-at (sub s stop (len s)) (put acc (car kv) (cdr kv)))))))
+
+;; f32 bit patterns used by the edge-case gates.
+(def- b-nan () -> i64 2143289344)
+;; +Inf bit pattern.
+(def- b-inf () -> i64 2139095040)
+;; -Inf bit pattern.
+(def- b-ninf () -> i64 4286578688)
+;; -0.0 bit pattern.
+(def- b-nzero () -> i64 2147483648)
+
+;; Returns the f32 bit pattern of an f64 value rounded to binary32.
+(def- f32b ((x f64)) -> i64
+  (bc/f32-to-bits x))
+
+;; Maps a list of f64 values to f32 bit patterns.
+(def- f32bs ((xs (list f64))) -> (list i64)
+  (if (null xs) nil (cons (f32b (car xs)) (f32bs (cdr xs)))))
+
+;; Encodes u32 bit patterns as a little-endian byte string.
+(def- u32s->bytes ((xs (list i64)) (acc str)) -> str
+  (if (null xs)
+    acc
+    (let ((v (car xs)))
+      (u32s->bytes (cdr xs)
+                   (cat acc (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))
+                        (bytes-byte (fxand (fxshr v 16) 255)) (bytes-byte (fxand (fxshr v 24) 255)))))))
+
+;; Encodes signed 61-bit ints as little-endian i64 bytes.
+(def- i64s->bytes ((xs (list i64)) (acc str)) -> str
+  (if (null xs)
+    acc
+    (let ((v (car xs)))
+      (i64s->bytes (cdr xs) (cat (u32s->bytes (list (fxand v 4294967295)) acc)
+                                 (u32s->bytes (list (fxand (fxshr v 32) 4294967295)) ""))))))
+
+;; Decodes a little-endian u32 at byte offset off.
+(def- rd-u32 ((raw str) (off i64)) -> i64
+  (fxor (fxor (byte raw off) (fxshl (byte raw (fx+ off 1)) 8))
+        (fxor (fxshl (byte raw (fx+ off 2)) 16) (fxshl (byte raw (fx+ off 3)) 24))))
+
+;; Decodes n u32 words from raw bytes.
+(def- bytes->u32s ((raw str) (i i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) (reverse acc) (bytes->u32s raw (fx+ i 1) n (cons (rd-u32 raw (fx* i 4)) acc))))
+
+;; Decodes n little-endian i64 values (61-bit range) from raw bytes.
+(def- bytes->i64s ((raw str) (i i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((lo (rd-u32 raw (fx* i 8)))
+           (hi (rd-u32 raw (fx+ (fx* i 8) 4)))
+           (shi (if (fx>= hi 2147483648) (fx- hi 4294967296) hi)))
+      (bytes->i64s raw (fx+ i 1) n (cons (fxor lo (fxshl shi 32)) acc)))))
+
+;; A typed test buffer: dtype sym ('f32 bits, 'i32 or 'i64 ints) and its element list.
+(struct TBuf (dt sym) (vals (list i64)))
+
+;; Uploads a TBuf with exact bits and returns its daemon handle.
+(def- tbuf-upload ((sess rt/RtSession) (b TBuf)) -> i64 (!io !fs !net !try)
+  (let* ((dt (tbuf-dt b))
+         (vs (tbuf-vals b))
+         (raw (if (eq dt 'i64) (i64s->bytes vs "") (u32s->bytes (mask32s vs nil) ""))))
+    (expect-ok "tbuf upload" (rt/rt-upload-bytes sess (str dt) (length vs) raw))))
+
+;; Masks i32 values to their u32 two's complement bit patterns.
+(def- mask32s ((xs (list i64)) (acc (list i64))) -> (list i64)
+  (if (null xs) (reverse acc) (mask32s (cdr xs) (cons (fxand (car xs) 4294967295) acc))))
+
+;; Uploads every TBuf, returning handles in order.
+(def- tbufs-upload ((sess rt/RtSession) (bs (list TBuf)) (acc (list i64))) -> (list i64) (!io !fs !net !try)
+  (if (null bs) (reverse acc) (tbufs-upload sess (cdr bs) (cons (tbuf-upload sess (car bs)) acc))))
+
+;; Frees every handle in hs.
+(def- free-all! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs) t (let ((_f (expect-ok "free" (rt/rt-free sess (car hs))))) (free-all! sess (cdr hs)))))
+
+;; Substitutes "$0".."$9" in tmpl with the given handles.
+(def- fill-handles ((tmpl str) (hs (list i64)) (i i64)) -> str
+  (if (null hs)
+    tmpl
+    (fill-handles (s/replace-all tmpl (cat "$" (str i)) (str (car hs))) (cdr hs) (fx+ i 1))))
+
+;; Runs OP tmpl on sess with fresh uploads of bufs; returns (ok . words) or (err . msg).
+;; Words are u32 bit patterns for f32 outputs and ints for i64 outputs.
+(def- daemon-op ((sess rt/RtSession) (tmpl str) (bufs (list TBuf)) (out-dt sym)) -> (pair sym any) (!io !fs !fs-ro !net !try)
+  (let* ((hs (tbufs-upload sess bufs nil))
+         (r (rt/rt-raw-rpc sess (cat "V1 77 " (fill-handles tmpl hs 0))))
+         (_fh (free-all! sess hs)))
+    (if (eq (car r) 'err)
+      r
+      (let ((parts (s/split-ws (s/trim (cdr r)))))
+        (if (not (equal (car parts) "OK"))
+          (cons 'err (cdr r))
+          (let* ((oh (s/parse-int-strict (nth 2 parts)))
+                 (rb (expect-ok "op download" (rt/rt-download-bytes sess oh)))
+                 (_fo (expect-ok "op free" (rt/rt-free sess oh)))
+                 (n (if (eq out-dt 'i64) (fx/ (len rb) 8) (fx/ (len rb) 4))))
+            (cons 'ok (if (eq out-dt 'i64) (bytes->i64s rb 0 n nil) (bytes->u32s rb 0 n nil)))))))))
+
+;; True for an f32 NaN bit pattern.
+(def- nan-bits-p ((b i64)) -> bool
+  (and (fx= (fxand b 2139095040) 2139095040) (not (fx= (fxand b 8388607) 0))))
+
+;; Bitwise equality of word lists; for f32 any two NaNs match (GPUs canonicalize payloads).
+(def- words-equal ((a (list i64)) (b (list i64)) (f32-p bool)) -> bool
+  (cond
+    ((and (null a) (null b)) t)
+    ((or (null a) (null b)) nil)
+    ((or (fx= (car a) (car b)) (and f32-p (nan-bits-p (car a)) (nan-bits-p (car b))))
+     (words-equal (cdr a) (cdr b) f32-p))
+    (t nil)))
+
+;; Builds a SimBuf with explicit id holding a TBuf's exact values (f32 from bits).
+(def- tbuf->simbuf ((b TBuf) (id i64)) -> any
+  (sim/make-simbuf id (tbuf-dt b) (tbuf-pvec (tbuf-dt b) (tbuf-vals b) (pvec-empty))))
+
+;; Converts TBuf elements to the interpreter's per-element representation.
+(def- tbuf-pvec ((dt sym) (xs (list i64)) (pv any)) -> any
+  (if (null xs)
+    pv
+    (tbuf-pvec dt (cdr xs) (pvec-push pv (if (eq dt 'f32) (bc/bits-to-f32 (car xs)) (car xs))))))
+
+;; Reads an interpreter output SimBuf back as words (f32 bits or 61-bit ints).
+(def- simbuf-words ((sb any) (dt sym)) -> (list i64)
+  (simbuf-words-at (sim/simbuf-data sb) 0 (pvec-len (sim/simbuf-data sb)) dt nil))
+
+;; Tail helper for simbuf-words.
+(def- simbuf-words-at ((pv any) (i i64) (n i64) (dt sym) (acc (list i64))) -> (list i64)
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((v (pvec-ref pv i))
+           (w (cond
+                ((eq dt 'f32) (bc/f32-to-bits v))
+                ((pairp v) (let ((o (num/u64-to-fixnum-opt v))) (if (null o) -1 (cdr o))))
+                (t v))))
+      (simbuf-words-at pv (fx+ i 1) n dt (cons w acc)))))
+
+;; Launches one normalized kernel with ptx_interp and returns its output buffer words.
+(def- interp-run ((kmap any) (kname str) (grid i64) (block i64) (args (list any))
+                  (out-name str) (out-dt sym)) -> (pair sym any)
+  (interp-run-2d kmap kname grid 1 block args out-name out-dt))
+
+;; interp-run with a (grid-x, grid-y) launch, as the EmbeddingBag column tiling needs.
+(def- interp-run-2d ((kmap any) (kname str) (gx i64) (gy i64) (block i64) (args (list any))
+                     (out-name str) (out-dt sym)) -> (pair sym any)
+  (if (not (has kmap kname))
+    (cons 'err (cat "kernel not found: " kname))
+    (let ((r (pi/ptx-launch (get kmap kname) (list gx gy 1) (list block 1 1) args 50000000)))
+      (if (eq (car r) 'err)
+        r
+        (let ((bufs (nth 1 (cdr r))))
+          (if (not (has bufs out-name))
+            (cons 'err (cat "no output buffer " out-name))
+            (cons 'ok (simbuf-words (get bufs out-name) out-dt))))))))
+
+;; Slice argument for a TBuf with an explicit buffer id.
+(def- sl ((b TBuf) (id i64)) -> any
+  (sim/sim-arg-slice (tbuf-dt b) (tbuf->simbuf b id)))
+
+;; Scalar argument helper.
+(def- sc ((ty sym) (v any)) -> any
+  (sim/sim-arg-scalar ty v))
+
+;; A fresh output TBuf of n poison words (a distinctive finite f32 / int).
+(def- poison ((dt sym) (n i64)) -> TBuf
+  (make-tbuf dt (poison-at n (if (eq dt 'f32) 1178658816 -777) nil)))
+
+;; Builds a list of n copies of v.
+(def- poison-at ((n i64) (v i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) acc (poison-at (fx- n 1) v (cons v acc))))
+
+;; Ceil-divides the launcher's flat element count by its 256-wide blocks.
+(def- blocks256 ((n i64)) -> i64
+  (fx/ (fx+ n 255) 256))
+
+;; Interprets PTX kernel 7 exactly as rt_cuda_op_bucketize launches it.
+(def- interp-bucketize ((km any) (x TBuf) (bnd TBuf) (right i64)) -> (pair sym any)
+  (let ((n (length (tbuf-vals x))))
+    (interp-run km "alien_plan_bucketize_f32_i64" (blocks256 n) 256
+                (list (sl x 1) (sl bnd 2) (sl (poison 'i64 n) 3)
+                      (sc 's64 n) (sc 's64 (length (tbuf-vals bnd))) (sc 's32 right))
+                "out" 'i64)))
+
+;; Interprets PTX kernel 8 exactly as rt_cuda_op_argsort launches it (inner == 1).
+(def- interp-argsort ((km any) (x TBuf) (outer i64) (alen i64) (desc i64)) -> (pair sym any)
+  (let ((total (fx* outer alen)))
+    (interp-run km "alien_plan_argsort_i64_rank" (blocks256 total) 256
+                (list (sl x 1) (sl (poison 'i64 total) 2) (sc 's64 alen) (sc 's32 desc) (sc 's64 outer))
+                "out" 'i64)))
+
+;; Interprets PTX kernel 3 exactly as rt_cuda_op_rowwise_adagrad_state launches it.
+(def- interp-rwad-state ((km any) (w TBuf) (g TBuf) (s TBuf) (v i64) (d i64) (wd f64)) -> (pair sym any)
+  (interp-run km "alien_plan_rowwise_adagrad_state_f32" (blocks256 v) 256
+              (list (sl s 1) (sl g 2) (sl (poison 'f32 v) 3) (sc 's64 v) (sc 's64 d)
+                    (sl w 4) (sc 'f32 (num/f32-round wd)))
+              "new_acc" 'f32))
+
+;; Interprets PTX kernel 4 exactly as rt_cuda_op_rowwise_adagrad_param launches it.
+(def- interp-rwad-param ((km any) (w TBuf) (g TBuf) (s TBuf) (v i64) (d i64)
+                         (lr f64) (wd f64) (eps f64)) -> (pair sym any)
+  (let ((vd (fx* v d)))
+    (interp-run km "alien_plan_rowwise_adagrad_param_f32" (blocks256 vd) 256
+                (list (sl w 1) (sl g 2) (sl s 3) (sl (poison 'f32 vd) 4) (sc 's64 v) (sc 's64 d)
+                      (sc 'f32 (num/f32-round lr)) (sc 'f32 (num/f32-round eps)) (sc 'f32 (num/f32-round wd)))
+                "out" 'f32)))
+
+;; EmbeddingBag block width used by the launchers: D threads up to 1024, else 256-wide tiles.
+(def- emb-bx ((d i64)) -> i64
+  (if (fx<= d 1024) d 256))
+
+;; Interprets PTX kernel 1 (EmbeddingBag forward, bwd-p nil) or kernel 2 (backward scatter,
+;; bwd-p t) exactly as rt_cuda_op_embedding_bag{,_bwd} launch them; src is the table or dout.
+(def- interp-emb-bag ((km any) (src TBuf) (ids TBuf) (offs TBuf) (wts (? TBuf))
+                      (v i64) (b i64) (d i64) (mode i64) (bwd-p bool)) -> (pair sym any)
+  (let* ((zero (make-tbuf 'f32 (poison-at (fx* (if bwd-p v b) d) 0 nil)))
+         (w-args (if (null wts) (list (sc 'u64 0) (sc 'u64 0)) (list (sl wts 4))))
+         (bx (emb-bx d)))
+    (interp-run-2d km (if bwd-p "alien_plan_embedding_bag_bwd_f32" "alien_plan_embedding_bag_f32")
+                   b (fx/ (fx+ d (fx- bx 1)) bx) bx
+                   (append (list (sl src 1) (sl ids 2) (sl offs 3))
+                           (append w-args
+                                   (list (sl zero 5) (sc 's64 v) (sc 's64 d)
+                                         (sc 's64 (length (tbuf-vals ids))) (sc 's32 b) (sc 's32 mode)
+                                         (sc 's32 (if (null wts) 0 1))
+                                         (sc 's32 (if (eq (tbuf-dt ids) 'i64) 1 0))
+                                         (sc 's32 (if (eq (tbuf-dt offs) 'i64) 1 0)))))
+                   (if bwd-p "dtable" "out") 'f32)))
+
+;; Asserts interp == CPU (and mock == CPU when a CUDA session is given) for one case.
+(def- check-case ((label str) (cpu-r (pair sym any)) (other-r (pair sym any)) (f32-p bool)) -> bool !io
+  (check (cat label ": cpu=" (str cpu-r) " other=" (str other-r))
+         (and (eq (car cpu-r) 'ok) (eq (car other-r) 'ok)
+              (words-equal (cdr cpu-r) (cdr other-r) f32-p))))
+
+;; Deterministic LCG step (61-bit safe) used to synthesize reproducible f32 payloads.
+(def- lcg-next ((x i64)) -> i64
+  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+;; Returns n f32 bit patterns uniformly spread over (-scale, scale) from seed.
+(def- lcg-f32s ((seed i64) (n i64) (scale f64)) -> (list i64)
+  (lcg-f32s-at (lcg-next seed) n scale nil))
+
+;; Tail helper for lcg-f32s.
+(def- lcg-f32s-at ((x i64) (n i64) (scale f64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0)
+    (reverse acc)
+    (let ((u (f64- (f64* 2.0 (f64/ (f64 x) 2147483647.0)) 1.0)))
+      (lcg-f32s-at (lcg-next x) (fx- n 1) scale (cons (f32b (f64* u scale)) acc)))))
+
+;; Returns n positive f32 bit patterns in (0, scale) from seed.
+(def- lcg-pos-f32s ((seed i64) (n i64) (scale f64)) -> (list i64)
+  (lcg-pos-at (lcg-next seed) n scale nil))
+
+;; Tail helper for lcg-pos-f32s.
+(def- lcg-pos-at ((x i64) (n i64) (scale f64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0)
+    (reverse acc)
+    (lcg-pos-at (lcg-next x) (fx- n 1) scale
+                (cons (f32b (f64* scale (f64/ (f64 (fx+ x 1)) 2147483648.0))) acc))))
+
+;; f32 TBuf from bit patterns.
+(def- tf ((bits (list i64))) -> TBuf
+  (make-tbuf 'f32 bits))
+
+;; i64 TBuf from ints.
+(def- ti ((xs (list i64))) -> TBuf
+  (make-tbuf 'i64 xs))
+
+;; i32 TBuf from ints.
+(def- ti32 ((xs (list i64))) -> TBuf
+  (make-tbuf 'i32 xs))
+
+;; Runs one BUCKETIZE case three ways (CPU daemon, ptx_interp, mock-CUDA daemon) and checks parity.
+(def- g4-bucketize! ((cpu rt/RtSession) (cuda rt/RtSession) (km any) (label str)
+                     (x TBuf) (bnd TBuf) (right i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((tmpl (cat "BUCKETIZE $0 $1 " (str right)))
+         (c (daemon-op cpu tmpl (list x bnd) 'i64))
+         (_i (check-case (cat label " ptx_interp") c (interp-bucketize km x bnd right) nil))
+         (_m (check-case (cat label " mock-cuda") c (daemon-op cuda tmpl (list x bnd) 'i64) nil)))
+    t))
+
+;; Runs one ARGSORT case three ways and checks parity.
+(def- g4-argsort! ((cpu rt/RtSession) (cuda rt/RtSession) (km any) (label str)
+                   (x TBuf) (outer i64) (alen i64) (desc i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((tmpl (cat "ARGSORT $0 " (str outer) " " (str alen) " 1 " (str desc)))
+         (c (daemon-op cpu tmpl (list x) 'i64))
+         (_i (check-case (cat label " ptx_interp") c (interp-argsort km x outer alen desc) nil))
+         (_m (check-case (cat label " mock-cuda") c (daemon-op cuda tmpl (list x) 'i64) nil)))
+    t))
+
+;; Runs one ROWWISE_ADAGRAD_STATE case three ways and checks bitwise parity.
+(def- g4-rwad-state! ((cpu rt/RtSession) (cuda rt/RtSession) (km any) (label str)
+                      (w TBuf) (g TBuf) (s TBuf) (v i64) (d i64) (wd-s str) (wd f64)) -> bool
+  (!io !fs !fs-ro !net !try)
+  (let* ((tmpl (cat "ROWWISE_ADAGRAD_STATE $0 $1 $2 " (str v) " " (str d) " " wd-s))
+         (c (daemon-op cpu tmpl (list w g s) 'f32))
+         (_i (check-case (cat label " ptx_interp") c (interp-rwad-state km w g s v d wd) t))
+         (_m (check-case (cat label " mock-cuda") c (daemon-op cuda tmpl (list w g s) 'f32) t)))
+    t))
+
+;; Runs one ROWWISE_ADAGRAD_PARAM case three ways and checks bitwise parity.
+(def- g4-rwad-param! ((cpu rt/RtSession) (cuda rt/RtSession) (km any) (label str)
+                      (w TBuf) (g TBuf) (s TBuf) (v i64) (d i64)
+                      (lr-s str) (lr f64) (wd-s str) (wd f64) (eps-s str) (eps f64)) -> bool
+  (!io !fs !fs-ro !net !try)
+  (let* ((tmpl (cat "ROWWISE_ADAGRAD_PARAM $0 $1 $2 " (str v) " " (str d) " " lr-s " " wd-s " " eps-s))
+         (c (daemon-op cpu tmpl (list w g s) 'f32))
+         (_i (check-case (cat label " ptx_interp") c (interp-rwad-param km w g s v d lr wd eps) t))
+         (_m (check-case (cat label " mock-cuda") c (daemon-op cuda tmpl (list w g s) 'f32) t)))
+    t))
+
+;; Runs one EMBEDDING_BAG (or EMBEDDING_BAG_BWD when bwd-p) case three ways and checks bitwise
+;; parity. Backward cases keep every row in one bag and gradients normal: hardware f32 atomics
+;; flush subnormals and reorder cross-bag sums, which neither reference models.
+(def- g4-emb-bag! ((cpu rt/RtSession) (cuda rt/RtSession) (km any) (label str)
+                   (src TBuf) (ids TBuf) (offs TBuf) (wts (? TBuf)) (v i64) (b i64) (d i64) (mode i64)
+                   (bwd-p bool)) -> bool
+  (!io !fs !fs-ro !net !try)
+  (let* ((tmpl (cat (if bwd-p "EMBEDDING_BAG_BWD" "EMBEDDING_BAG") " $0 $1 $2 " (if (null wts) "none" "$3") " "
+                    (str v) " " (str b) " " (str d) " " (str mode)))
+         (bufs (if (null wts) (list src ids offs) (list src ids offs wts)))
+         (c (daemon-op cpu tmpl bufs 'f32))
+         (_i (check-case (cat label " ptx_interp") c (interp-emb-bag km src ids offs wts v b d mode bwd-p) t))
+         (_m (check-case (cat label " mock-cuda") c (daemon-op cuda tmpl bufs 'f32) t)))
+    t))
+
+;; Checks that the CPU daemon and the mock-CUDA daemon both reject an OP (no silent CUDA result).
+(def- g4-both-reject! ((cpu rt/RtSession) (cuda rt/RtSession) (label str) (tmpl str) (bufs (list TBuf))) -> bool
+  (!io !fs !fs-ro !net !try)
+  (let ((c (daemon-op cpu tmpl bufs 'f32))
+        (g (daemon-op cuda tmpl bufs 'f32)))
+    (check (cat label " must fail on CPU and CUDA: cpu=" (str c) " cuda=" (str g))
+           (and (eq (car c) 'err) (eq (car g) 'err)))))
+
+;; Checks only mock-CUDA == CPU daemon for an OP template (shape paths the interpreter would be slow on).
+(def- g4-mock-only! ((cpu rt/RtSession) (cuda rt/RtSession) (label str) (tmpl str) (bufs (list TBuf))) -> bool
+  (!io !fs !fs-ro !net !try)
+  (check-case (cat label " mock-cuda") (daemon-op cpu tmpl bufs 'f32) (daemon-op cuda tmpl bufs 'f32) t))
+
+;; Gate 4b: a daemon built without -march=native (no AVX-512 path) must give the native
+;; build's RowWiseAdagrad state bits, so CPU results never depend on the build host's ISA.
+(def- cpu-isa-invariance! ((rt-bin str) (tmpdir str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((cc-opt (sh/which "cc"))
+         (cc (if (stringp cc-opt) cc-opt "cc"))
+         (bin (sh/path-join tmpdir "alien_ml_rt_scalar"))
+         (b (sh/exec-cmd (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
+                               "-Wall" "-Wextra" "-Werror" "ext/ml/alien_ml_rt.c" "-o" bin
+                               "-pthread" "-ldl" "-lm") ""))
+         (_b (check (cat "build scalar CPU daemon: " (at b 2)) (fx= 0 (at b 0))))
+         (nat (expect-ok "native cpu session" (rt/rt-start rt-bin "cpu")))
+         (sca (expect-ok "scalar cpu session" (rt/rt-start bin "cpu")))
+         (_d (isa-case! nat sca 16 1))
+         (_e (isa-case! nat sca 17 2))
+         (_f (isa-case! nat sca 33 3))
+         (_g (isa-case! nat sca 100 4))
+         (_s1 (expect-ok "stop native" (rt/rt-stop nat)))
+         (_s2 (expect-ok "stop scalar" (rt/rt-stop sca))))
+    (print "[M10] Gate 4b scalar-build == native-build CPU RowWiseAdagrad state PASS (D=16,17,33,100)")
+    t))
+
+;; One Gate 4b case: 6 rows of width d with seed-derived grads, compared bit for bit.
+(def- isa-case! ((nat rt/RtSession) (sca rt/RtSession) (d i64) (seed i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((n (fx* 6 d))
+         (bufs (list (tf (lcg-f32s (fx+ seed 100) n 1.0)) (tf (lcg-f32s (fx+ seed 200) n 1.0))
+                     (tf (lcg-pos-f32s (fx+ seed 300) 6 1.0))))
+         (tmpl (cat "ROWWISE_ADAGRAD_STATE $0 $1 $2 6 " (str d) " 0.0")))
+    (check-case (cat "rwad_state scalar-vs-native D=" (str d))
+                (daemon-op nat tmpl bufs 'f32) (daemon-op sca tmpl bufs 'f32) t)))
+
+;; Downloads each plan output handle as words (f32 bits for the first n-f32, i64 after) and frees it.
+(def- plan-out-words ((sess rt/RtSession) (hs (list i64)) (n-f32 i64) (acc (list any))) -> (list any)
+  (!io !fs-ro !net !try)
+  (if (null hs)
+    (reverse acc)
+    (let* ((rb (expect-ok "plan out download" (rt/rt-download-bytes sess (car hs))))
+           (_f (expect-ok "plan out free" (rt/rt-free sess (car hs))))
+           (w (if (fx> n-f32 0) (bytes->u32s rb 0 (fx/ (len rb) 4) nil) (bytes->i64s rb 0 (fx/ (len rb) 8) nil))))
+      (plan-out-words sess (cdr hs) (fx- n-f32 1) (cons w acc)))))
+
+;; Runs a plan once with fresh uploads of bufs and returns its output words.
+(def- plan-run-words ((sess rt/RtSession) (pid i64) (bufs (list TBuf)) (n-f32 i64)) -> (list any)
+  (!io !fs !fs-ro !net !try)
+  (let* ((hs (tbufs-upload sess bufs nil))
+         (outs (expect-ok "plan run" (rt/rt-plan-run sess pid hs nil)))
+         (_fh (free-all! sess hs)))
+    (plan-out-words sess outs n-f32 nil)))
+
+;; Compares per-output word lists (f32 outputs first) between two plan runs.
+(def- plan-words-equal ((a (list any)) (b (list any)) (n-f32 i64)) -> bool
+  (cond
+    ((and (null a) (null b)) t)
+    ((or (null a) (null b)) nil)
+    ((words-equal (car a) (car b) (fx> n-f32 0)) (plan-words-equal (cdr a) (cdr b) (fx- n-f32 1)))
+    (t nil)))
+
+;; Gate 4c: a captured CUDA Graph plan chaining RowWiseAdagrad state (wd != 0) -> param and a
+;; multi-row argsort replays bit-identically to the CPU daemon for three different input sets.
+(def- plan-capture-parity! ((rt-bin str) (mock-so str) (tmpdir str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((lines (list "ROWWISE_ADAGRAD_STATE p:0 p:1 p:2 6 17 0.25"
+                      "ROWWISE_ADAGRAD_PARAM p:0 p:1 r:0 6 17 0.1 0.25 0.000001"
+                      "ARGSORT p:3 4 5 1 1"))
+         (lcg (build-mock-launcher! tmpdir rt-bin mock-so "1" "m10_mock_cuda_g4c"))
+         (cpu (expect-ok "g4c cpu session" (rt/rt-start rt-bin "cpu")))
+         (cuda (expect-ok "g4c cuda session" (rt/rt-start lcg "cuda")))
+         (pc (expect-ok "g4c cpu plan" (rt/rt-plan-create cpu 4 (list 0 1 2) lines)))
+         (pg (expect-ok "g4c cuda plan" (rt/rt-plan-create cuda 4 (list 0 1 2) lines)))
+         (_i (check "g4c plan is cgraph-enabled" (s/contains (expect-ok "g4c info" (rt/rt-plan-info cuda pg)) "cgraph=1")))
+         (_r1 (plan-capture-case! cpu cuda pc pg 31))
+         (_r2 (plan-capture-case! cpu cuda pc pg 32))
+         (_r3 (plan-capture-case! cpu cuda pc pg 33))
+         (info (expect-ok "g4c info after" (rt/rt-plan-info cuda pg)))
+         (_c (check (cat "g4c captures=1 replays=2: " info)
+                    (and (fx= 1 (info-field info "captures")) (fx= 2 (info-field info "replays")))))
+         (_fc (expect-ok "g4c cpu plan free" (rt/rt-plan-free cpu pc)))
+         (_fg (expect-ok "g4c cuda plan free" (rt/rt-plan-free cuda pg)))
+         (_sc (expect-ok "g4c stop cpu" (rt/rt-stop cpu)))
+         (_sg (expect-ok "g4c stop cuda" (rt/rt-stop cuda))))
+    (print "[M10] Gate 4c captured plan (adagrad state wd!=0 -> param, argsort 4x5) == CPU bit-exact PASS")
+    t))
+
+;; One Gate 4c input set: seed-derived w/g/s plus i64 keys with ties.
+(def- plan-capture-case! ((cpu rt/RtSession) (cuda rt/RtSession) (pc i64) (pg i64) (seed i64)) -> bool
+  (!io !fs !fs-ro !net !try)
+  (let* ((bufs (list (tf (lcg-f32s seed 102 1.0)) (tf (lcg-f32s (fx+ seed 50) 102 1.0))
+                     (tf (lcg-pos-f32s (fx+ seed 90) 6 1.0))
+                     (ti (list 3 1 3 0 1 2 2 2 9 -1 5 4 5 4 5 0 0 0 0 0))))
+         (wc (plan-run-words cpu pc bufs 2))
+         (wg (plan-run-words cuda pg bufs 2)))
+    (check (cat "g4c plan run seed " (str seed) ": cpu=" (str wc) " cuda=" (str wg))
+           (plan-words-equal wc wg 2))))
+
+;; Gate 4 driver: NaN-boundary bucketize, Inf/-0.0/zero-row adagrad, canonical-order adagrad
+;; state (D = 3, 17, 33, wd != 0), stable multi-row argsort, EmbeddingBag fwd/bwd and D > 1024.
+(def- ptx-oracle-gate! ((rt-bin str) (mock-so str) (tmpdir str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((cc-opt (sh/which "cc"))
+         (cc (if (stringp cc-opt) cc-opt "cc"))
+         (ptx-path (sh/path-join tmpdir "plan_ops_g4.ptx"))
+         (_ex (extract-ptx! cc tmpdir ptx-path))
+         (km (split-ptx-module (read-file ptx-path)))
+         (_k (check "split 9 plan kernels" (fx= 9 (length (map-keys km)))))
+         (lcg (build-mock-launcher! tmpdir rt-bin mock-so "0" "m10_mock_cuda_g4"))
+         (cpu (expect-ok "g4 cpu session" (rt/rt-start rt-bin "cpu")))
+         (cuda (expect-ok "g4 cuda session" (rt/rt-start lcg "cuda")))
+         (nan (b-nan)) (inf (b-inf)) (ninf (b-ninf)) (nz (b-nzero))
+         ;; Kernel 7: NaN boundaries move lo right under torch's negated compares.
+         (_b1 (g4-bucketize! cpu cuda km "bucketize NaN bnd left"
+                             (tf (list (f32b 5.0) (f32b 1.0) nan nz (f32b 2.0) inf ninf (f32b 1.5)))
+                             (tf (list (f32b 1.0) (f32b 2.0) nan)) 0))
+         (_b2 (g4-bucketize! cpu cuda km "bucketize NaN bnd right"
+                             (tf (list (f32b 5.0) (f32b 1.0) nan nz (f32b 2.0) inf ninf (f32b 1.5)))
+                             (tf (list (f32b 1.0) (f32b 2.0) nan)) 1))
+         (_b3 (g4-bucketize! cpu cuda km "bucketize lone NaN bnd"
+                             (tf (list (f32b 1.0) (f32b -5.0) inf)) (tf (list nan)) 0))
+         (_b4 (g4-bucketize! cpu cuda km "bucketize +-Inf/+-0 bnd right"
+                             (tf (list nz 0 inf ninf (f32b 3.0))) (tf (list ninf nz inf)) 1))
+         ;; Kernel 8: stable ranks with ties, ascending and descending, several rows.
+         (ax (ti (list 3 1 3 -2 1 3 0 5 5 5 -1 2 2 9 0 0 0 0 0 0 0)))
+         (_a1 (g4-argsort! cpu cuda km "argsort 3x7 asc" ax 3 7 0))
+         (_a2 (g4-argsort! cpu cuda km "argsort 3x7 desc" ax 3 7 1))
+         (_a3 (g4-argsort! cpu cuda km "argsort 2x1" (ti (list 4 -4)) 2 1 0))
+         ;; Kernel 3: true division by D, 16-lane canonical order + tail, acc == 0 copies -0.0.
+         (_s1 (g4-rwad-state! cpu cuda km "rwad_state D=3"
+                              (tf (lcg-f32s 1 30 1.0))
+                              (tf (append (lcg-f32s 2 3 1.0) (append (list 0 nz 0) (lcg-f32s 3 24 0.5))))
+                              (tf (append (list (f32b 0.5) nz) (lcg-pos-f32s 20 8 1.0))) 10 3 "0.0" 0.0))
+         (_s2 (g4-rwad-state! cpu cuda km "rwad_state D=17"
+                              (tf (lcg-f32s 4 136 1.0)) (tf (lcg-f32s 5 136 1.0)) (tf (lcg-pos-f32s 6 8 1.0))
+                              8 17 "0.0" 0.0))
+         (_s3 (g4-rwad-state! cpu cuda km "rwad_state D=33"
+                              (tf (lcg-f32s 7 264 1.0)) (tf (lcg-f32s 8 264 3.0)) (tf (lcg-pos-f32s 9 8 1.0))
+                              8 33 "0.0" 0.0))
+         (_s4 (g4-rwad-state! cpu cuda km "rwad_state D=5 wd=0.25"
+                              (tf (lcg-f32s 10 40 2.0)) (tf (lcg-f32s 11 40 1.0)) (tf (lcg-pos-f32s 12 8 1.0))
+                              8 5 "0.25" 0.25))
+         ;; Kernel 4: wd == 0 keeps +-Inf weights, all-zero rows copy -0.0/NaN verbatim,
+         ;; and w - g * (lr / denom) rounding order matches the CPU.
+         (pw (tf (append (list inf ninf nz (f32b 1.5)) (append (list nz nan (f32b 2.0) nz) (lcg-f32s 13 4 1.0)))))
+         (pg (tf (append (list (f32b 0.25) (f32b -0.5) nz 0) (append (list 0 nz 0 0) (lcg-f32s 14 4 1.0)))))
+         (ps (tf (list (f32b 4.0) (f32b 1.0) (f32b 0.36))))
+         (_p1 (g4-rwad-param! cpu cuda km "rwad_param wd=0 Inf/-0/zero-row" pw pg ps 3 4
+                              "0.1" 0.1 "0.0" 0.0 "0.000001" 0.000001))
+         (_p2 (g4-rwad-param! cpu cuda km "rwad_param wd=0.01" pw pg ps 3 4
+                              "0.1" 0.1 "0.01" 0.01 "0.000001" 0.000001))
+         (_p3 (g4-rwad-param! cpu cuda km "rwad_param lr=0" pw pg ps 3 4
+                              "0.0" 0.0 "0.0" 0.0 "0.000001" 0.000001))
+         (_p4 (g4-rwad-param! cpu cuda km "rwad_param eps=0 sv=0"
+                              pw pg (tf (list 0 (f32b 1.0) 0)) 3 4 "0.5" 0.5 "0.0" 0.0 "0.0" 0.0))
+         (_p5 (g4-rwad-param! cpu cuda km "rwad_param random rounding"
+                              (tf (lcg-f32s 15 20 1.0)) (tf (lcg-f32s 16 20 1.0)) (tf (lcg-pos-f32s 17 4 2.0))
+                              4 5 "0.05" 0.05 "0.0" 0.0 "0.00000001" 0.00000001))
+         ;; Kernels 1 and 2: weighted sum and mean bags over i32 and i64 indices, plus D > 1024
+         ;; (grid.y column tiles; previously rejected on CUDA although the CPU accepts any D).
+         (tbl (tf (lcg-f32s 18 15 4.0)))
+         (_e1 (g4-emb-bag! cpu cuda km "emb_bag mean i32" tbl (ti32 (list 0 4 2 2 1 3)) (ti32 (list 0 3 3 6))
+                           nil 5 3 3 1 nil))
+         (_e2 (g4-emb-bag! cpu cuda km "emb_bag weighted i64" tbl (ti (list 4 0 1 1 2)) (ti (list 0 2 5))
+                           (tf (lcg-f32s 19 5 2.0)) 5 2 3 0 nil))
+         (_e3 (g4-emb-bag! cpu cuda km "emb_bag_bwd mean" (tf (lcg-f32s 21 6 1.0)) (ti (list 3 0 1 2))
+                           (ti (list 0 3 4)) nil 4 2 3 1 t))
+         (_e4 (g4-emb-bag! cpu cuda km "emb_bag D=1030 mean" (tf (lcg-f32s 22 3090 1.0)) (ti (list 0 2 1))
+                           (ti (list 0 2 3)) nil 3 2 1030 1 nil))
+         (_e5 (g4-mock-only! cpu cuda "emb_bag_bwd D=1030"
+                             (cat "EMBEDDING_BAG_BWD $0 $1 $2 none 3 2 1030 0")
+                             (list (tf (lcg-f32s 23 2060 1.0)) (ti (list 0 2 1)) (ti (list 0 2 3)))))
+         (_j1 (g4-mock-only! cpu cuda "jagged_to_padded D=1025"
+                             "JAGGED_TO_PADDED f32 $0 $1 2 2 1025 -1.5"
+                             (list (tf (lcg-f32s 24 3075 1.0)) (ti (list 0 1 3)))))
+         ;; A pad parsed as f64 must not be reinterpreted through the f32 union member on CUDA.
+         (_j3 (g4-both-reject! cpu cuda "jagged_to_padded f64 pad on f32 values"
+                               "JAGGED_TO_PADDED f64 $0 $1 2 2 3 1.5"
+                               (list (tf (lcg-f32s 26 9 1.0)) (ti (list 0 1 3)))))
+         (_j2 (g4-mock-only! cpu cuda "padded_to_jagged D=1027"
+                             "PADDED_TO_JAGGED $0 $1 2 2 1027 3"
+                             (list (tf (lcg-f32s 25 4108 1.0)) (ti (list 0 1 3)))))
+         (_sc (expect-ok "g4 stop cpu" (rt/rt-stop cpu)))
+         (_su (expect-ok "g4 stop cuda" (rt/rt-stop cuda))))
+    (print "[M10] Gate 4 ptx_interp + mock-CUDA == CPU bit-exact PASS (bucketize, argsort, adagrad, embedding_bag)")
+    t))
+
+;; Returns the value following flag in argv, or "" when absent.
+(def- arg-after ((argv (list str)) (flag str)) -> str
+  (cond
+    ((or (null argv) (null (cdr argv))) "")
+    ((equal (car argv) flag) (car (cdr argv)))
+    (t (arg-after (cdr argv) flag))))
+
+;; Resolves the daemon under test: `--rt <bin>` when given, else one built from this tree's
+;; ext/ml sources (never a stale prebuilt binary that may predate PLAN_INFO or the plan kernels).
+(def- daemon-under-test ((dir str)) -> str (!io !fs !fs-ro !exec !try)
+  (let ((rt-override (arg-after (sys-argv) "--rt")))
+    (if (fx> (len rt-override) 0)
+      rt-override
+      (expect-ok "rt-build-daemon" (rt/rt-build-daemon (sh/path-join dir "alien_ml_rt") nil)))))
+
+;; Drives all 4 gates end to end.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((dir (sh/mktemp-dir "m10-gpu-plan-unify"))
          (_dir (check "mktemp-dir" (stringp dir)))
          (r (xa-try
               (lambda ()
                 (ptxas-cert! dir)
-                (let* ((rt-bin (expect-ok "build alien_ml_rt"
-                                          (rt/rt-build-daemon (sh/path-join dir "alien_ml_rt") nil)))
+                (let* ((rt-bin (daemon-under-test dir))
                        (sess (expect-ok "cpu daemon" (rt/rt-start rt-bin "cpu"))))
                   (plan-info-cpu! sess)
                   (plan-info-unknown! sess)
                   (expect-ok "stop daemon" (rt/rt-stop sess))
                   (let ((mock-so (build-mock-cuda! dir)))
+                    (ptx-oracle-gate! rt-bin mock-so dir)
+                    (cpu-isa-invariance! rt-bin dir)
+                    (plan-capture-parity! rt-bin mock-so dir)
                     (cuda-session-tests! rt-bin mock-so dir)
                     ;; H-1 regression on a FRESH session (own launcher/daemon):
                     (cuda-same-size-chain! rt-bin mock-so dir)

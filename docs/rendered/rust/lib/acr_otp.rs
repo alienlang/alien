@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 56 fns, 14 structs | 45 effectful]
+// [Alien pure view (rust) | 57 fns, 14 structs | 46 effectful]
 // effects: spawn=7
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -9,7 +9,7 @@ fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_otp {
-    // export: genmsg, genreply, gen-start, gen-call, gen-cast, gen-stop, dynsupcmd, dynsupreply, dyn-sup-start, dyn-sup-start-child, dyn-sup-terminate-child, dyn-sup-which-children, dyn-sup-stop, taskpoolcmd, taskpoolreply, tpworkercmd, tpdone, task-pool-start, task-pool-start-opts, task-pool-submit, task-pool-stop, pubsubcmd, pubsubreply, pubsubsubmsg, psevent, psctrl, pubsub-start, pubsub-subscribe, pubsub-unsubscribe, pubsub-publish, pubsub-stop
+    // export: genmsg, genreply, gen-start, gen-call, gen-cast, gen-stop, dynsupcmd, dynsupreply, dyn-sup-start, dyn-sup-start-child, dyn-sup-terminate-child, dyn-sup-which-children, dyn-sup-stop, taskpoolcmd, taskpoolreply, tpworkercmd, tpdone, task-pool-start, task-pool-start-opts, task-pool-submit, task-pool-stop, pubsubcmd, pubsubreply, pubsubsubmsg, psevent, psctrl, pubsub-start, pubsub-subscribe, pubsub-unsubscribe, pubsub-publish, pubsub-stop, acr-otp-self-check
 
     use acr_supervisor as sup;
 
@@ -1216,15 +1216,16 @@ pub mod acr_otp {
         }
     }
 
-    /// Drop a subscriber that left its last topic from the monitored set, cancelling a remote monitor.
+    /// Cancel and forget the remote monitor of a subscriber that left its last topic. A local monitor (ref 0)
+    /// cannot be cancelled, so its entry stays until the subscriber's 'down and a re-subscribe reuses it
+    /// instead of stacking one more uncancellable monitor per subscribe/unsubscribe cycle.
     // local
     // !caps: !actors
     fn ps_prune<Q>(topics: HashMap<Symbol, HashMap<Pid<PubSubSubMsg<Q>>, bool>>, monitored: HashMap<Pid<PubSubSubMsg<Q>>, i64>, who: Pid<PubSubSubMsg<Q>>) -> HashMap<Pid<PubSubSubMsg<Q>>, i64> {
-        if (monitored.contains_key(who) && (!(al_truthy(ps_subscribed_p(topics, map_keys(topics), who))))) {
-            let mref = monitored.get(who);
-            if (mref > 0) {
-                otp_demonitor(mref);
-            }
+        if (monitored.contains_key(who) &&
+            (monitored.get(who) > 0) &&
+            (!(al_truthy(ps_subscribed_p(topics, map_keys(topics), who))))) {
+            otp_demonitor(monitored.get(who));
             map_del(monitored, who)
         } else {
             monitored
@@ -1257,9 +1258,29 @@ pub mod acr_otp {
         }
     }
 
-    /// Manage subscriptions and evict on down notices. Runtime monitor delivery is best effort when
-    /// the broker mailbox fills; an explicit unsubscribe does not depend on a monitor notice.
-    /// monitored stores remote refs, or 0 for local subscribers.
+    /// Pub-sub monitor bookkeeping without spawning an actor: a local subscriber (monitor ref 0) stays in the
+    /// monitored set after leaving its last topic, since its runtime monitor cannot be cancelled and a new one
+    /// per re-subscribe would leak, and a subscriber still in another topic keeps its local or remote entry.
+    // !caps: !actors
+    pub fn acr_otp_self_check() -> bool {
+        let who: Pid<PubSubSubMsg<String>> = self_();
+        let topics = map_put(HashMap::new(), sym("other"), map_put(HashMap::new(), who, true));
+        let local = map_put(HashMap::new(), who, 0);
+        let remote = map_put(HashMap::new(), who, 7);
+        (
+            (ps_prune(HashMap::new(), local, who)).contains_key(who) &&
+            (
+                (ps_prune(topics, local, who)).contains_key(who) &&
+                (ps_prune(topics, remote, who)).contains_key(who)
+            )
+        )
+    }
+
+    /// Pub-sub actor main recv-match TCO loop managing topics, subscribers, and monitors; monitored maps each
+    /// watched subscriber to its remote monitor ref (pruned on its last unsubscribe) or 0 for a local monitor
+    /// (kept until its 'down, since the runtime cannot cancel it).
+    ///   Runtime monitor delivery is best effort when the broker mailbox fills;
+    ///   an explicit unsubscribe does not depend on a monitor notice.
     // local
     // !caps: (!actors !try)
     fn ps_loop<Q>(topics: HashMap<Symbol, HashMap<Pid<PubSubSubMsg<Q>>, bool>>, monitored: HashMap<Pid<PubSubSubMsg<Q>>, i64>) -> Symbol {

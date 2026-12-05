@@ -177,13 +177,38 @@ static void mock_exec_rwad_state_f32(const MockGraphNode *n) {
     float *na = (float *)(uintptr_t)n->params[2];
     int64_t V = mock_read_s64(n->params[3]);
     int64_t D = mock_read_s64(n->params[4]);
-    if (!acc || !grad || !na || D <= 0 || V < 0) return;
-    float inv_d = 1.0f / (float)D;
+    const float *w = (const float *)(uintptr_t)n->params[5];
+    float wd = mock_read_f32(n->params[6]);
+    if (!acc || !grad || !na || D <= 0 || V < 0 || (wd != 0.0f && !w)) return;
+    /* Mirrors PTX kernel 3 (and the f32 CPU path): wd == 0 sums g*g as 16 lane partials over the
+     * first floor(D/16)*16 columns, the fixed _mm512_reduce_add_ps tree, then a sequential tail;
+     * wd != 0 sums (g + wd*w)^2 sequentially; acc == 0 copies acc[v]; else acc[v] + s / (float)D. */
+    float df = (float)D;
     for (int64_t v = 0; v < V; ++v) {
         const float *gr = grad + v * D;
         float s = 0.0f;
-        for (int64_t d = 0; d < D; ++d) s += gr[d] * gr[d];
-        na[v] = (s == 0.0f) ? acc[v] : (acc[v] + s * inv_d);
+        int64_t d = 0;
+        if (wd == 0.0f) {
+            float lane[16] = {0};
+            for (; d + 16 <= D; d += 16)
+                for (int j = 0; j < 16; ++j) { float sq = gr[d + j] * gr[d + j]; lane[j] = lane[j] + sq; }
+            for (int j = 0; j < 8; ++j) lane[j] = lane[j + 8] + lane[j];
+            for (int j = 0; j < 4; ++j) lane[j] = lane[j + 4] + lane[j];
+            float t0 = lane[0] + lane[2], t1 = lane[1] + lane[3];
+            s = t0 + t1;
+            for (; d < D; ++d) { float sq = gr[d] * gr[d]; s = s + sq; }
+        } else {
+            const float *wr = w + v * D;
+            for (; d < D; ++d) {
+                float wv = wd * wr[d];
+                float ge = gr[d] + wv;
+                float sq = ge * ge;
+                s = s + sq;
+            }
+        }
+        if (s == 0.0f) { na[v] = acc[v]; continue; }
+        float q = s / df;
+        na[v] = acc[v] + q;
     }
 }
 
@@ -198,14 +223,27 @@ static void mock_exec_rwad_param_f32(const MockGraphNode *n) {
     float eps = mock_read_f32(n->params[7]);
     float wd = mock_read_f32(n->params[8]);
     if (!w || !g || !na || !out || D <= 0 || V < 0) return;
-    /* Matches CPU rt_op_rowwise_adagrad_param: g_eff = g + wd*w; w' = w - lr*g_eff/denom. */
+    /* Mirrors PTX kernel 4 and CPU rt_op_rowwise_adagrad_param bit for bit: g_eff = g when
+     * wd == 0 (never 0 * w), w - g_eff * (lr / denom) when that scale is usable, otherwise
+     * w - lr * (g_eff / denom), and a verbatim copy of all-zero-grad rows in the wd == 0 case. */
+    bool scalars_ok = isfinite(lr) && isfinite(eps) && eps > 0.0f;
     for (int64_t v = 0; v < V; ++v) {
-        float denom = sqrtf(na[v]) + eps;
+        float sv = na[v];
+        float denom = sqrtf(sv) + eps;
         float scale = lr / denom;
+        bool fast_scale = isfinite(scale) && (lr == 0.0f || scale != 0.0f);
+        bool copy_ok = wd == 0.0f && scalars_ok && sv >= 0.0f && isfinite(sv);
+        bool nonzero = false;
+        for (int64_t d = 0; d < D && copy_ok; ++d) if (g[v * D + d] != 0.0f) { nonzero = true; break; }
         for (int64_t d = 0; d < D; ++d) {
             int64_t k = v * D + d;
-            float g_eff = g[k] + wd * w[k];
-            out[k] = w[k] - g_eff * scale;
+            if (copy_ok && !nonzero) { out[k] = w[k]; continue; }
+            float ge = g[k];
+            if (wd != 0.0f) { float t = wd * w[k]; ge = g[k] + t; }
+            float term;
+            if (fast_scale) term = ge * scale;
+            else { float q = ge / denom; term = lr * q; }
+            out[k] = w[k] - term;
         }
     }
 }
@@ -275,7 +313,8 @@ static void mock_exec_bucketize_f32_i64(const MockGraphNode *n) {
         int64_t lo = 0, hi = M;
         while (lo < hi) {
             int64_t mid = lo + (hi - lo) / 2;
-            int cmp = right ? (bnd[mid] <= v) : (bnd[mid] < v);
+            /* torch/CPU negated compares: a NaN boundary moves lo right (matches PTX kernel 7). */
+            int cmp = right ? !(bnd[mid] > v) : !(bnd[mid] >= v);
             if (cmp) lo = mid + 1; else hi = mid;
         }
         out[i] = lo;
@@ -287,9 +326,9 @@ static void mock_exec_argsort_i64(const MockGraphNode *n) {
     int64_t *out = (int64_t *)(uintptr_t)n->params[1];
     int64_t N = mock_read_s64(n->params[2]);
     int32_t desc = mock_read_s32(n->params[3]);
-    unsigned int outer = n->gx;
-    if (!x || !out || N < 0) return;
-    for (unsigned int o = 0; o < outer; ++o) {
+    int64_t outer = mock_read_s64(n->params[4]);
+    if (!x || !out || N < 0 || outer < 0) return;
+    for (int64_t o = 0; o < outer; ++o) {
         const int64_t *row_x = x + (size_t)o * N;
         int64_t *row_o = out + (size_t)o * N;
         for (int64_t i = 0; i < N; ++i) row_o[i] = i;
@@ -341,7 +380,7 @@ static void mock_dispatch_kernel(struct CUfunc_st *func, const MockGraphNode *n)
     else if (strcmp(name, "alien_plan_jagged_to_padded_f32") == 0) mock_exec_j2p_f32(n);
     else if (strcmp(name, "alien_plan_padded_to_jagged_f32") == 0) mock_exec_p2j_f32(n);
     else if (strcmp(name, "alien_plan_bucketize_f32_i64") == 0) mock_exec_bucketize_f32_i64(n);
-    else if (strcmp(name, "alien_plan_argsort_i64_insertion") == 0) mock_exec_argsort_i64(n);
+    else if (strcmp(name, "alien_plan_argsort_i64_rank") == 0) mock_exec_argsort_i64(n);
     else if (strcmp(name, "alien_plan_unique_consecutive_i64") == 0) mock_exec_unique_consecutive_i64(n);
     /* Unknown kernels are silently ignored by the mock (other kernels under test
      * use their own mock paths; the plan auto-capture path only launches the 9 above). */
@@ -350,22 +389,22 @@ static void mock_dispatch_kernel(struct CUfunc_st *func, const MockGraphNode *n)
 /* Per-kernel parameter sizes (4 or 8 bytes) used when recording/replaying launches. */
 static int mock_kernel_schema(const char *name, int *out_sizes, int max_sizes) {
     static const int K1[13] = {8,8,8,8,8, 8,8,8, 4,4,4,4,4};
-    static const int K3[5]  = {8,8,8, 8,8};
+    static const int K3[7]  = {8,8,8, 8,8, 8,4};
     static const int K4[9]  = {8,8,8,8, 8,8, 4,4,4};
     static const int K5[9]  = {8,8,8, 8,8, 4,4,4, 4};
     static const int K6[9]  = {8,8,8,8, 8,8, 4,4,4};
     static const int K7[6]  = {8,8,8, 8,8, 4};
-    static const int K8[4]  = {8,8, 8, 4};
+    static const int K8[5]  = {8,8, 8, 4, 8};
     static const int K9[6]  = {8,8,8,8,8, 8};
     const int *src = NULL; int n = 0;
     if (strcmp(name, "alien_plan_embedding_bag_f32") == 0 ||
         strcmp(name, "alien_plan_embedding_bag_bwd_f32") == 0) { src = K1; n = 13; }
-    else if (strcmp(name, "alien_plan_rowwise_adagrad_state_f32") == 0) { src = K3; n = 5; }
+    else if (strcmp(name, "alien_plan_rowwise_adagrad_state_f32") == 0) { src = K3; n = 7; }
     else if (strcmp(name, "alien_plan_rowwise_adagrad_param_f32") == 0) { src = K4; n = 9; }
     else if (strcmp(name, "alien_plan_jagged_to_padded_f32") == 0) { src = K5; n = 9; }
     else if (strcmp(name, "alien_plan_padded_to_jagged_f32") == 0) { src = K6; n = 9; }
     else if (strcmp(name, "alien_plan_bucketize_f32_i64") == 0) { src = K7; n = 6; }
-    else if (strcmp(name, "alien_plan_argsort_i64_insertion") == 0) { src = K8; n = 4; }
+    else if (strcmp(name, "alien_plan_argsort_i64_rank") == 0) { src = K8; n = 5; }
     else if (strcmp(name, "alien_plan_unique_consecutive_i64") == 0) { src = K9; n = 6; }
     else return 0;
     if (n > max_sizes) n = max_sizes;

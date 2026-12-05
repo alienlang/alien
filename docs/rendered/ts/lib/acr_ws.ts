@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 143 fns, 21 structs | 70 effectful]
+// [Alien pure view (ts) | 146 fns, 21 structs | 72 effectful]
 // effects: spawn=9
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -2327,7 +2327,8 @@ export namespace acr_ws {
 
   /**
    * WSS reader buffering state: plaintext buf from off, unjoined chunks (newest first) with their byte
-   * count, bytes needed for progress, fragmented-message reassembly, and pump EOF / terminal flags.
+   * count, bytes needed for progress, fragmented-message reassembly, pump EOF / terminal flags, and the
+   * auto-Pong window: whether a Pong awaits the writer's acknowledgement, and the latest unanswered Ping.
    */
   export interface WssRd {
     readonly buf: string;
@@ -2341,6 +2342,8 @@ export namespace acr_ws {
     readonly fragCount: bigint;
     readonly eof: boolean;
     readonly closed: boolean;
+    readonly pongOut: boolean;
+    readonly pongPend: string | null;
   }
 
   /** One reader step: the updated buffering state and the message to deliver (nil on timeout or EOF). */
@@ -2557,7 +2560,7 @@ export namespace acr_ws {
   /** Fresh reader state holding the plaintext left over from the HTTP upgrade. */
   // local
   function wssRdInit(leftover: string): WssRd {
-    return makeWssrd(leftover, 0n, null, 0n, 2n, 0n, 0n, null, 0n, null, null);
+    return makeWssrd(leftover, 0n, null, 0n, 2n, 0n, 0n, null, 0n, null, null, null, null);
   }
 
   /** Copy a reader state with new buffer position, need, and fragment state. */
@@ -2574,14 +2577,16 @@ export namespace acr_ws {
       fragParts,
       fragCount,
       wssrdEof(st),
-      wssrdClosed(st)
+      wssrdClosed(st),
+      wssrdPongOut(st),
+      wssrdPongPend(st)
     );
   }
 
   /** Terminal reader state: every buffer released and further reads answered with nil. */
   // local
   function wssRdClosed(st: WssRd): WssRd {
-    return makeWssrd("", 0n, null, 0n, 2n, 0n, 0n, null, 0n, true, true);
+    return makeWssrd("", 0n, null, 0n, 2n, 0n, 0n, null, 0n, true, true, null, null);
   }
 
   /** Join pending chunks onto the unread tail of buf in one copy. */
@@ -2600,7 +2605,9 @@ export namespace acr_ws {
       wssrdFragParts(st),
       wssrdFragCount(st),
       wssrdEof(st),
-      wssrdClosed(st)
+      wssrdClosed(st),
+      wssrdPongOut(st),
+      wssrdPongPend(st)
     );
   }
 
@@ -2618,7 +2625,9 @@ export namespace acr_ws {
       wssrdFragParts(st),
       wssrdFragCount(st),
       wssrdEof(st),
-      wssrdClosed(st)
+      wssrdClosed(st),
+      wssrdPongOut(st),
+      wssrdPongPend(st)
     );
   }
 
@@ -2636,19 +2645,75 @@ export namespace acr_ws {
       wssrdFragParts(st),
       wssrdFragCount(st),
       true,
-      wssrdClosed(st)
+      wssrdClosed(st),
+      wssrdPongOut(st),
+      wssrdPongPend(st)
+    );
+  }
+
+  /** Copy a reader state with a new auto-Pong window (in-flight flag and pending Ping payload). */
+  // local
+  function wssRdPong(st: WssRd, out: boolean, pending: string | null): WssRd {
+    return makeWssrd(
+      wssrdBuf(st),
+      wssrdOff(st),
+      wssrdPend(st),
+      wssrdPendLen(st),
+      wssrdNeed(st),
+      wssrdFragOp(st),
+      wssrdFragLen(st),
+      wssrdFragParts(st),
+      wssrdFragCount(st),
+      wssrdEof(st),
+      wssrdClosed(st),
+      out,
+      pending
     );
   }
 
   /**
-   * Queue a frame on the writer without waiting for its acknowledgement (the reader drops the acks), so
-   * a backpressured writer cannot stretch a receive past its deadline.
+   * Queue a frame on the writer without waiting for its acknowledgement, so a backpressured writer cannot
+   * stretch a receive past its deadline; the acknowledgement comes back to this reader.
    */
   // local
   /** @caps !actors */
   function wssPostFrame(writer: Pid<WsWriterCmd>, opcode: bigint, payload: string): boolean {
     const me: Pid<WsWriterReply> = self();
     return send(writer, WsWriteFrame(me, opcode, true, payload));
+  }
+
+  /**
+   * Answer a Ping. At most one Pong is in flight: while the writer has not acknowledged it, only the
+   * latest Ping payload is remembered (RFC 6455 5.5.3), so a Ping flood cannot queue unbounded Pong
+   * records on the writer or acknowledgements on this reader.
+   */
+  // local
+  /** @caps !actors */
+  function wssRdQueuePong(st: WssRd, writer: Pid<WsWriterCmd>, payload: string): WssRd {
+    if (al_truthy(wssrdPongOut(st))) {
+      return wssRdPong(st, true, payload);
+    } else {
+      wssPostFrame(writer, 10n, payload);
+      return wssRdPong(st, true, null);
+    }
+  }
+
+  /**
+   * A writer acknowledgement retires the in-flight Pong: send the latest pending Ping's Pong, if any,
+   * or leave the window empty. Terminal states ignore it (only the Close acknowledgement remains).
+   */
+  // local
+  /** @caps !actors */
+  function wssRdPongAcked(st: WssRd, writer: Pid<WsWriterCmd>): WssRd {
+    const pending = wssrdPongPend(st);
+    if (al_truthy(wssrdClosed(st))) {
+      return st;
+    } else if ((pending === null)) {
+      return wssRdPong(st, null, null);
+    } else {
+      wssPostFrame(writer, 10n, pending);
+      return wssRdPong(st, true, null);
+    }
   }
 
   /** Queue a Close frame (at most once per connection) on the writer, optionally closing the transport. */
@@ -2694,7 +2759,8 @@ export namespace acr_ws {
 
   /**
    * Wait (until the deadline, -1 = forever) for the pump's next chunk or EOF, returning credit for each
-   * chunk consumed; on timeout the state is returned unchanged with a nil message.
+   * chunk consumed and retiring the in-flight Pong on each writer acknowledgement; on timeout the state is
+   * returned with a nil message.
    */
   // local
   /** @caps (!io !actors) */
@@ -2716,6 +2782,9 @@ export namespace acr_ws {
       if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "WsReaderPumpEof")) {
         return wssRdNext(wssRdSetEof(st), isClient, maxFrameBytes, writer, pump, deadlineNs);
       }
+      if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "WsWriteAck")) {
+        return wssRdWait(wssRdPongAcked(st, writer), isClient, maxFrameBytes, writer, pump, deadlineNs);
+      }
       return null;
     } else {
       const __xar_msg = recvTimeout(ms); // recv-match
@@ -2735,14 +2804,17 @@ export namespace acr_ws {
         if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "WsReaderPumpEof")) {
           return wssRdNext(wssRdSetEof(st), isClient, maxFrameBytes, writer, pump, deadlineNs);
         }
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "WsWriteAck")) {
+          return wssRdWait(wssRdPongAcked(st, writer), isClient, maxFrameBytes, writer, pump, deadlineNs);
+        }
         return null;
       }
     }
   }
 
   /**
-   * Apply one parsed frame: auto-Pong Pings, deliver Pongs outside fragmentation, finish on Close, and
-   * reassemble data/continuation frames with size, fragment-count, and UTF-8 checks.
+   * Apply one parsed frame: answer Pings through the one-Pong window, deliver Pongs outside fragmentation,
+   * finish on Close, and reassemble data/continuation frames with size, fragment-count, and UTF-8 checks.
    */
   // local
   /** @caps (!io !actors) */
@@ -2755,8 +2827,7 @@ export namespace acr_ws {
     const off1 = al_wrap((wssrdOff(st) + used));
     const plen = al_len(payload);
     if ((opcode === 9n)) {
-      wssPostFrame(writer, 10n, payload);
-      return wssRdNext(wssRdWith(st, buf, off1, 2n, fragOp, fragLen, parts, fcount), isClient, maxFrameBytes, writer, pump, deadlineNs);
+      return wssRdNext(wssRdQueuePong(wssRdWith(st, buf, off1, 2n, fragOp, fragLen, parts, fcount), writer, payload), isClient, maxFrameBytes, writer, pump, deadlineNs);
     } else if ((opcode === 10n)) {
       const st1 = wssRdWith(st, buf, off1, 2n, fragOp, fragLen, parts, fcount);
       if ((fragOp > 0n)) {
@@ -3104,7 +3175,7 @@ export namespace acr_ws {
       return sym("stopped");
     }
     if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "WsWriteAck")) {
-      return wssReaderLoop(st, isClient, maxFrameBytes, writer, pump, owner);
+      return wssReaderLoop(wssRdPongAcked(st, writer), isClient, maxFrameBytes, writer, pump, owner);
     }
     if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
       return wssReaderLoop(st, isClient, maxFrameBytes, writer, pump, owner);

@@ -578,7 +578,7 @@ Head-to-head across **7 languages** (**Alien `-O1`/`-O2`**, **C11 `gcc -O0`/`-O2
 | **Runtime:** `eval-symbolic` (`50k` TCO + HAMT) | **17.6 / 15.3 ms** | 33.7 / 20.3 ms | 107.9 / 28.9 ms | 38.0 ms | 117.7 ms | 218.1 ms | 476.6 ms |
 | **Runtime:** `parallel-batch` (`56` files, `5.24M` nodes) | **108.8 / 74.8 ms** | 220.6 / 80.1 ms | 625.5 / 206.2 ms | 101.2 ms | 334.5 ms | 631.0 ms | 1,631.4 ms |
 | **Runtime:** `live-codegen` (`20` fns x `50k`)<sup>1</sup> | **39.7 ms** *(1-shot 282.9)* | 957.1 / 1,011.7 ms | 4,280.0 / 4,119.9 ms | 7,359.9 ms | 59.3 ms | 334.7 ms | 180.3 ms |
-| **Lean 4 Verify** (7 thms / hyps / hazards) | **101 LOC / 1 / 0** | 514 LOC / 53 / 968 | manual / 146 | no verifier / 342 | no verifier / 526 | no verifier / 2 | no verifier / 106 |
+| **Lean 4 Verify** (7 thms / hyps / hazards) | **103 LOC / 1 / 0** | 514 LOC / 53 / 968 | manual / 146 | no verifier / 342 | no verifier / 526 | no verifier / 2 | no verifier / 106 |
 | **Code Tokens / LOC / Binary** | **12.0k tok / 1,173 LOC / 689–694 KB** | 22.5k tok / 2,554 LOC / 66 KB | 22.0k tok / 2,323 LOC / 10.78 MB | 18.2k tok / 2,965 LOC / 5.65 MB | 17.5k tok / 1,752 LOC | 15.3k tok / 1,484 LOC / 38 KB | 12.3k tok / 1,352 LOC |
 <!-- BENCH:HEADLINE_TABLE:END -->
 

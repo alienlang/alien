@@ -3919,8 +3919,7 @@
      (let ((op (car expr))
            (args (cdr expr)))
        (cond
-         ((eq op 'quote) t)
-         ((eq op 'lambda) (xao-valid-lambda-form-with-p expr tctx))
+         ((eq op 'quote) (xao-list-len-eq args 1))
          ((eq op 'if)
           (let ((alen (xao-proper-list-len args)))
             (and (or (fx= alen 2) (fx= alen 3))
@@ -4119,14 +4118,14 @@
                (ca (or has-ca (and (symbolp tst) (not (has sh tst)) (xao-cond-marker-p tst)))))
           (xao-push-ni-cond (cdr clauses) sh iv (cons (vec (xao-last-elem cl) sh iv) stk) ca))))))
 
-;; Push result-position case clause tails onto the non-int worklist and report whether an else/otherwise clause was seen.
+;; Push result-position case clause tails onto the non-int worklist and report whether an else/t catch-all clause was seen.
 (def xao-push-ni-case (clauses sh iv stk has-ca)
   (if (null clauses)
     (cons has-ca stk)
     (let ((cl (car clauses)))
       (if (not (and (pairp cl) (xao-proper-list-p cl) (pairp (cdr cl))))
         (cons nil nil)
-        (let ((ca (or has-ca (eq (car cl) 'else) (eq (car cl) 'otherwise))))
+        (let ((ca (or has-ca (eq (car cl) 'else) (eq (car cl) t))))
           (xao-push-ni-case (cdr clauses) sh iv (cons (vec (xao-last-elem (cdr cl)) sh iv) stk) ca))))))
 
 ;; Push result-position match clause tails onto the non-int worklist, marking pattern vars `'non-int` when scrutinee may be non-int.
@@ -6967,14 +6966,42 @@
                (xao-collect-top-shadow (cdr forms) acc1)))
             (t (xao-collect-top-shadow (cdr forms) acc))))))))
 
-;; Add module-qualified (mod/sym) entries for every symbol exported or defined inside a module.
-;; Each entry keeps its source kind, so a module's type names stay type-only rather than becoming value bindings.
+;; Add module-qualified (mod/sym) shadow-only entries for every symbol defined inside a module.
+;; Marked `'type` (non-`t`) so unexported/unimported qualified names block builtin rewrites without becoming droppable total values.
 (def xao-shadow-prefix-all ((ks (list any)) sub (mpfx str) (acc xao-uniq-shadow-set)) -> xao-uniq-shadow-set
   (if (null ks)
     acc
     (let* ((s (car ks))
            (q (sym (cat mpfx "/" (string-downcase (str s))))))
-      (xao-shadow-prefix-all (cdr ks) sub mpfx (put acc q (if (eq (get-or sub s nil) 'type) 'type t))))))
+      (xao-shadow-prefix-all (cdr ks) sub mpfx (put acc q 'type)))))
+
+;; Insert shadow-only (`'type`) entries from `ks` into `dst` without downgrading existing proven value bindings (`t`).
+(def xao-shadow-merge-op-only-loop ((ks (list any)) (dst xao-shadow-set)) -> xao-shadow-set
+  (if (null ks)
+    dst
+    (let ((k (car ks)))
+      (xao-shadow-merge-op-only-loop (cdr ks)
+        (if (eq (get-or dst k nil) t) dst (put dst k 'type))))))
+
+;; Merge operator-shadowing entries from `extra` into `base` without claiming imported/external symbols are droppable values.
+(def xao-shadow-merge-op-only ((base xao-shadow-set) (extra xao-shadow-set)) -> xao-shadow-set
+  (xao-shadow-merge-op-only-loop (map-keys extra) base))
+
+;; Insert entries from `src` into `dst`, setting `t` for value bindings and `'type` for shadow-only entries without downgrading existing `t` bindings.
+(def xao-shadow-merge-preserve-loop ((ks (list any)) (src xao-shadow-set) (dst xao-shadow-set)) -> xao-shadow-set
+  (if (null ks)
+    dst
+    (let* ((k (car ks))
+           (v (get src k))
+           (ndst (cond
+                   ((eq v t) (put dst k t))
+                   ((eq (get-or dst k nil) t) dst)
+                   (t (put dst k 'type)))))
+      (xao-shadow-merge-preserve-loop (cdr ks) src ndst))))
+
+;; Merge shadow entries from `extra` into `base`, preserving existing `t` value bindings while keeping shadow-only `'type` entries non-`t`.
+(def xao-shadow-merge-preserve-val ((base xao-shadow-set) (extra xao-shadow-set)) -> xao-shadow-set
+  (xao-shadow-merge-preserve-loop (map-keys extra) extra base))
 
 ;; Copy all entries from one map into another over an explicit key list.
 (def (xao-shadow-merge-loop k v) ((ks (list k)) (src (map k v)) (dst (map k v))) -> (map k v)
@@ -7033,13 +7060,13 @@
      (xao-append-syms-to-map (cdr xs) (xao-put-sym-both-shared acc (car xs))))
     (t (xao-append-syms-to-map (cdr xs) acc))))
 
-;; Re-kind one explicit export/import name against the defining module's own shadow map, so a struct/ADT type name
-;; stays type-only ('type) and everything else keeps its value binding (t).
+;; Re-kind one explicit export/import name against the defining module's own shadow map, returning `t` only for
+;; genuine defined value bindings and `'type` (shadow-only) for types or missing names.
 (def xao-export-kind (s own)
-  (if (or (eq (get-or own s nil) 'type)
-          (eq (get-or own (sym (string-downcase (str s))) nil) 'type))
-    'type
-    t))
+  (if (or (eq (get-or own s nil) t)
+          (eq (get-or own (sym (string-downcase (str s))) nil) t))
+    t
+    'type))
 
 ;; Carry each key of an explicit (export ...) map over at the kind the module body actually defines it with.
 (def xao-rekind-exports-loop ((ks (list any)) own (acc xao-uniq-shadow-set)) -> xao-uniq-shadow-set
@@ -7053,19 +7080,21 @@
 (def xao-rekind-exports (exps own) -> xao-shadow-set
   (xao-rekind-exports-loop (map-keys exps) own (map)))
 
-;; Insert an (import ... :only (...)) name list into a shadow map, taking each name's kind from the module's export
-;; table so a type-only export never becomes a bound value at the import site.
+;; Insert an (import ... :only (...)) name list into a shadow map, marking a symbol as a bound value (`t`) only
+;; when the module explicitly exports it as a value; otherwise adding a shadow-only `'type` entry.
 (def xao-append-only-syms ((xs (list any)) emap (acc xao-shadow-set)) -> xao-shadow-set
   (cond
     ((null xs) acc)
     ((symbolp (car xs))
      (let* ((s (car xs))
-            (kind (if (null emap) t (xao-export-kind s emap))))
-       (xao-append-only-syms (cdr xs) emap
-         (put (put acc s kind) (sym (string-downcase (str s))) kind))))
+            (low (sym (string-downcase (str s))))
+            (is-val (and (not (null emap)) (eq (xao-export-kind s emap) t)))
+            (a1 (cond (is-val (put acc s t)) ((eq (get-or acc s nil) t) acc) (t (put acc s 'type))))
+            (a2 (cond (is-val (put a1 low t)) ((eq (get-or a1 low nil) t) a1) (t (put a1 low 'type)))))
+       (xao-append-only-syms (cdr xs) emap a2)))
     (t (xao-append-only-syms (cdr xs) emap acc))))
 
-;; Collect per-module exported symbol sets while applying imports in modules without an explicit export list.
+;; Collect per-module exported symbol sets while keeping exportless modules shadow-only (`'type`).
 (def xao-collect-mod-exports-with-imps ((forms (list any)) (acc xao-mod-exports)) -> xao-mod-exports
   (if (null forms)
     acc
@@ -7075,7 +7104,8 @@
                (er (xao-collect-mod-body-exps (cddr f) (map) nil))
                (emap (if (car er)
                        (xao-rekind-exports (cdr er) (xao-collect-top-shadow (cddr f) (map)))
-                       (xao-apply-imports-in-body (cddr f) acc (xao-collect-top-shadow (cddr f) (map))))))
+                       (xao-shadow-merge-op-only (map)
+                         (xao-apply-imports-in-body (cddr f) acc (xao-collect-top-shadow (cddr f) (map)))))))
           (xao-collect-mod-exports-with-imps (cdr forms) (put acc mname emap)))
         (xao-collect-mod-exports-with-imps (cdr forms) acc)))))
 
@@ -7098,10 +7128,11 @@
       (let* ((er (xao-collect-mod-body-exps ext-forms (map) nil))
              (emap (if (car er)
                      (xao-rekind-exports (cdr er) (xao-collect-top-shadow ext-forms (map)))
-                     (xao-apply-imports-in-body ext-forms me1 (xao-collect-top-shadow ext-forms (map))))))
+                     (xao-shadow-merge-op-only (map)
+                       (xao-apply-imports-in-body ext-forms me1 (xao-collect-top-shadow ext-forms (map)))))))
         (put me1 mname emap)))))
 
-;; Map each in-file module name to its exported symbol table (defaulting to all module definitions if no export form).
+;; Map each in-file module name to its exported symbol table (keeping exportless modules shadow-only `'type`).
 (def xao-collect-mod-exports ((forms (list any)) (acc xao-mod-exports)) -> xao-mod-exports
   (if (null forms)
     acc
@@ -7110,7 +7141,7 @@
         (let* ((mname (string-downcase (str (cadr f))))
                (er (xao-collect-mod-body-exps (cddr f) (map) nil))
                (own (xao-collect-top-shadow (cddr f) (map)))
-               (emap (if (car er) (xao-rekind-exports (cdr er) own) own)))
+               (emap (if (car er) (xao-rekind-exports (cdr er) own) (xao-shadow-merge-op-only (map) own))))
           (xao-collect-mod-exports (cdr forms) (put acc mname emap)))
         (xao-collect-mod-exports (cdr forms) acc)))))
 
@@ -7229,7 +7260,7 @@
         (has-only (xao-append-only-syms only-list (get mod-exps mname) shadow))
         (t
          (let ((emap (get mod-exps mname)))
-           (if (null emap) shadow (xao-shadow-merge shadow emap))))))))
+           (if (null emap) shadow (xao-shadow-merge-preserve-val shadow emap))))))))
 
 ;; Apply all (import ...) forms inside a module body to build its effective shadow map.
 (def xao-apply-imports-in-body ((body (list any)) (mod-exps xao-mod-exports) (shadow xao-shadow-set)) -> xao-shadow-set
@@ -7359,8 +7390,7 @@
      (let ((mar (xao-collect-and-validate-aliases-with (cddr f) (xao-env-al aliases) (xao-env-mt aliases))))
        (if (null (at mar 0))
          (values f (xao-count-defuns (cddr f) 0) 0 0 nil)
-         (let* ((mod-shadow0 (xao-shadow-merge top-shadow (xao-collect-top-shadow (cddr f) (map))))
-                (mod-shadow (xao-apply-imports-in-body (cddr f) mod-exps mod-shadow0)))
+         (let ((mod-shadow (xao-shadow-merge top-shadow (xao-collect-top-shadow (cddr f) (map)))))
            (bind (mobody mcnts mcrecs)
              (xao-opt-program-loop-ex-a (cddr f) laws max-iters node-cap impure-fns mod-shadow mod-exps
                                         require-lean-cert bmap allow-par (xao-pack-tdecls (at mar 1) (at mar 2)))
@@ -8090,10 +8120,12 @@
             nil))
          ((or (eq op '+) (eq op '-) (eq op '*))
           (if (xao-list-len-eq args 2)
-            (if (and (xao-pred-is-tint-p (xao-cert-infer-pred (nth 0 args) pmap shadow))
-                     (xao-pred-is-tint-p (xao-cert-infer-pred (nth 1 args) pmap shadow)))
-              'tint
-              'int)
+            (let ((p0 (xao-cert-infer-pred (nth 0 args) pmap shadow))
+                  (p1 (xao-cert-infer-pred (nth 1 args) pmap shadow)))
+              (cond
+                ((and (xao-pred-is-tint-p p0) (xao-pred-is-tint-p p1)) 'tint)
+                ((and (xao-pred-is-int-p p0) (xao-pred-is-int-p p1)) 'int)
+                (t nil)))
             nil))
          ((eq op 'list)
           (if (xao-cert-all-total-p args pmap shadow) 'tlist 'list))
@@ -11696,6 +11728,37 @@
                       " f5=" (str f5-ok) " f6=" (str f6-ok) " f7=" (str f7-ok) " f8=" (str f8-ok))))))
     (and r1 r2 r3 r4 r5 r6)))
 
+;; R29 adversarial soundness regressions: quote arity, lambda totality, module/import visibility, case catch-all, and cert float arith.
+(def xao-st-test-r29-soundness (laws tmp-dir) (!io !fs !try)
+  (let* ((_wext (write-file (xao-path-join tmp-dir "r29ext.aln")
+                  "(module r29ext (export pub) (def pub () 1) (def priv () 2))\n"))
+         (ok-q2 (xao-st-kept-guarded "r29-quote-2arg-kept" "(def f () (if (quote 1 2) 1 1))" tmp-dir laws))
+         (ok-q0 (xao-st-kept-guarded "r29-quote-0arg-kept" "(def f () (if (quote) 1 1))" tmp-dir laws))
+         (ok-lam-tot (null (xao-total-expr-p '(lambda (x) unbound-r29) (map) (map))))
+         (ok-lam-ver (null (xao-verify-rewrite '(if (lambda (x) unbound-r29) 1 1) 1
+                             (list (list '(if (lambda (x) unbound-r29) 1 1) 1 'if-same 'fwd)) laws)))
+         (ok-mod-priv (xao-st-kept-guarded "r29-mod-private-kept"
+                        "(module m (export a) (def a () 1) (def secret () 2)) (def f () (if m/secret 1 1))"
+                        tmp-dir laws))
+         (ok-ext-as (xao-st-kept-guarded "r29-ext-alias-kept"
+                      "(import r29ext :as em) (def f () (if r29ext/priv 1 1)) (def g () (if r29ext/pub 1 1))"
+                      tmp-dir laws))
+         (ok-imp-ord (xao-st-kept-guarded "r29-forward-import-kept"
+                       "(module m (export a) (def a () 1)) (def f () (if a 1 1)) (import m)"
+                       tmp-dir laws))
+         (ok-no-exp (xao-st-kept-guarded "r29-no-export-mod-kept"
+                      "(module m (def secret () 2)) (import m) (def f () (if secret 1 1))"
+                      tmp-dir laws))
+         (ok-case-ni (and (xao-expr-may-be-non-int-p '(case x (1 5) (otherwise 6)) (map) (put (map) 'x 'fix))
+                          (not (xao-expr-may-be-non-int-p '(case x (1 5) (t 6)) (map) (put (map) 'x 'fix)))))
+         (ok-cert-fl (and (null (xao-cert-infer-pred '(+ a b) (put (put (map) 'a 'total) 'b 'total) (map)))
+                          (eq (xao-cert-infer-pred '(+ a b) (put (put (map) 'a 'int) 'b 'int) (map)) 'int)
+                          (eq (xao-cert-infer-pred '(+ a b) (put (put (map) 'a 'tint) 'b 'tint) (map)) 'tint)))
+         (ok-extra (xao-st-report "r29-totality-case-cert-guards"
+                     (and ok-lam-tot ok-lam-ver ok-case-ni ok-cert-fl)
+                     "lambda totality/verifier, case otherwise vs t non-int, and cert float + guard verified")))
+    (and ok-q2 ok-q0 ok-mod-priv ok-ext-as ok-imp-ord ok-no-exp ok-extra)))
+
 ;; Execute the full internal optimizer self-test suite inside a pre-validated private scratch directory.
 (def xao-run-self-test-in (tmp-dir) (!io !fs !exec !try)
   (let* ((t0 (sys-time-ns))
@@ -11773,6 +11836,7 @@
              (xao-st-test-w8-fixes laws tmp-dir)
              (xao-st-test-t9a laws tmp-dir)
              (xao-st-test-t9b laws tmp-dir rules-result)
+             (xao-st-test-r29-soundness laws tmp-dir)
              (let ((bad-ver (xao-verify-one-step-ctx
                               '(->> 5 (- x 0)) '(->> 5 x)
                               "sub_zero_r" 0 (xao-build-law-map laws) (map) (map) (put (map) 'x t))))
@@ -12099,7 +12163,7 @@
                                      (es3 (or (car sc-ext) (null (car mtr))))
                                      (m3 (cdr sc-ext))
                                      (et-local (xao-apply-imports-in-body ext-forms me3 (xao-collect-top-shadow ext-forms (map))))
-                                     (et3 (xao-shadow-merge et2 et-local)))
+                                     (et3 (xao-shadow-merge-op-only et2 et-local)))
                                 (xao-mg-import-loop-t (cdr imps) forms search-roots m3 unres2 me3 et3 es3 vis2 (cdr mtr)))))))))))))))))))
 
 ;; Resolve (import ...) declarations recursively across entry-dir and --lib-dir roots, returning macros, unresolved flag, exports, leaked top shadows, external strict flag, and visited paths.
@@ -12258,8 +12322,7 @@
         (xao-guard-keep-all forms)
         (let* ((mod-exps1 (xao-collect-mod-exports-with-imps forms (at res 2)))
                (mod-tdecls (if (fx> (len res) 5) (at res 5) (map)))
-               (top0 (xao-shadow-merge (at res 3) (xao-collect-top-shadow forms (map))))
-               (shadow (xao-apply-imports-in-body forms mod-exps1 top0)))
+               (shadow (xao-shadow-merge (at res 3) (xao-collect-top-shadow forms (map)))))
           (if (fx= (len macros) 0)
             (xao-optimize-program-cert-with-shadow-ex-t forms laws max-iters node-cap require-lean-cert shadow mod-exps1 mod-tdecls)
             (bind (pforms n) (xao-mg-protect-loop forms macros nil 0)

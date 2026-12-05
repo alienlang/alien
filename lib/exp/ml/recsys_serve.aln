@@ -82,18 +82,24 @@
   (def- int-in-range-p ((v any) (lo i64) (hi i64)) -> bool
     (and (exact-int-p v) (>= v lo) (<= v hi)))
 
-  ;; Converts an exact integer or finite f64 JSON number into (ok . f64) or (err . msg).
+  ;; Converts an exact integer or finite f64 JSON number into (ok . f64) or (err . msg), enforcing finite f32 range.
   (def- parse-finite-f64 ((v any) (ctx str)) -> (pair sym any)
     (cond
       ((f64p v)
-       (if (num/f64-finite-p v)
-         (cons 'ok v)
-         (cons 'err (cat ctx ": non-finite float value"))))
+       (cond
+         ((not (num/f64-finite-p v))
+          (cons 'err (cat ctx ": non-finite float value")))
+         ((not (num/f64-finite-p (num/f32-round v)))
+          (cons 'err (cat ctx ": float value overflows finite f32 range")))
+         (t (cons 'ok v))))
       ((exact-int-p v)
        (let ((fv (f64 v)))
-         (if (num/f64-finite-p fv)
-           (cons 'ok fv)
-           (cons 'err (cat ctx ": integer overflows finite f64 range")))))
+         (cond
+           ((not (num/f64-finite-p fv))
+            (cons 'err (cat ctx ": integer overflows finite f64 range")))
+           ((not (num/f64-finite-p (num/f32-round fv)))
+            (cons 'err (cat ctx ": integer overflows finite f32 range")))
+           (t (cons 'ok fv)))))
       (t (cons 'err (cat ctx ": expected finite number")))))
 
   ;; Returns the last element of a non-empty list of i64.
@@ -189,39 +195,65 @@
                rb
                (parse-sparse-tables-loop v (fx+ i 1) n next-ts (cons (cdr rb) acc)))))))))
 
+  ;; Checks whether string k appears in the small allowed key list ks.
+  (def- key-in-list-p ((k str) (ks (list str))) -> bool
+    (cond
+      ((null ks) nil)
+      ((equal k (car ks)) t)
+      (t (key-in-list-p k (cdr ks)))))
+
+  ;; Validates that every key in obj-keys is listed in allowed, returning the first unknown key or nil.
+  (def- find-unknown-key ((obj-keys (list str)) (allowed (list str))) -> (? str)
+    (cond
+      ((null obj-keys) nil)
+      ((not (key-in-list-p (car obj-keys) allowed)) (car obj-keys))
+      (t (find-unknown-key (cdr obj-keys) allowed))))
+
+  ;; Validates that table-sizes has exact length expected-len with strictly positive entries.
+  (def- valid-table-sizes-loop ((ts (list i64)) (rem i64)) -> bool
+    (cond
+      ((null ts) (fx= rem 0))
+      ((fx<= rem 0) nil)
+      ((fx<= (car ts) 0) nil)
+      (t (valid-table-sizes-loop (cdr ts) (fx- rem 1)))))
+
   ;; Parses and validates a single PredictItem JSON object against model feature counts and optional table sizes.
   (def- parse-predict-item ((obj any) (num-dense i64) (num-sparse i64)
-                            (table-sizes (? (list i64)))) -> (pair sym any)
+                            (table-sizes (? (list i64))) (allow-rid bool)) -> (pair sym any)
     (if (not (mapp obj))
       (cons 'err "predict item must be a JSON object")
-      (let ((dv (map-get-or obj "dense" nil))
-            (sv (map-get-or obj "sparse" nil)))
-        (cond
-          ((not (vecp dv))
-           (cons 'err "predict item missing 'dense' JSON array"))
-          ((not (fx= (len dv) num-dense))
-           (cons 'err (cat "predict item 'dense' length mismatch: expected "
-                           (str num-dense) ", got " (str (len dv)))))
-          ((not (vecp sv))
-           (cons 'err "predict item missing 'sparse' JSON array"))
-          ((not (fx= (len sv) num-sparse))
-           (cons 'err (cat "predict item 'sparse' table count mismatch: expected "
-                           (str num-sparse) ", got " (str (len sv)))))
-          (t
-           (let ((rd (parse-dense-loop dv 0 num-dense nil)))
-             (if (eq (car rd) 'err)
-               rd
-               (let ((rs (parse-sparse-tables-loop sv 0 num-sparse table-sizes nil)))
-                 (if (eq (car rs) 'err)
-                   rs
-                   (cons 'ok (make-predictitem (cdr rd) (cdr rs))))))))))))
+      (let* ((allowed (if allow-rid (list "dense" "sparse" "request_id") (list "dense" "sparse")))
+             (unk (find-unknown-key (map-keys obj) allowed)))
+        (if (not (null unk))
+          (cons 'err (cat "predict item contains unknown field: '" unk "'"))
+          (let ((dv (map-get-or obj "dense" nil))
+                (sv (map-get-or obj "sparse" nil)))
+            (cond
+              ((not (vecp dv))
+               (cons 'err "predict item missing 'dense' JSON array"))
+              ((not (fx= (len dv) num-dense))
+               (cons 'err (cat "predict item 'dense' length mismatch: expected "
+                               (str num-dense) ", got " (str (len dv)))))
+              ((not (vecp sv))
+               (cons 'err "predict item missing 'sparse' JSON array"))
+              ((not (fx= (len sv) num-sparse))
+               (cons 'err (cat "predict item 'sparse' table count mismatch: expected "
+                               (str num-sparse) ", got " (str (len sv)))))
+              (t
+               (let ((rd (parse-dense-loop dv 0 num-dense nil)))
+                 (if (eq (car rd) 'err)
+                   rd
+                   (let ((rs (parse-sparse-tables-loop sv 0 num-sparse table-sizes nil)))
+                     (if (eq (car rs) 'err)
+                       rs
+                       (cons 'ok (make-predictitem (cdr rd) (cdr rs))))))))))))))
 
   ;; Parses and validates all PredictItem entries in a JSON array of items.
   (def- parse-items-loop ((arr (vec any)) (i i64) (n i64) (num-dense i64) (num-sparse i64)
                           (table-sizes (? (list i64))) (acc (list PredictItem))) -> (pair sym any)
     (if (fx>= i n)
       (cons 'ok (reverse acc))
-      (let ((ri (parse-predict-item (at arr i) num-dense num-sparse table-sizes)))
+      (let ((ri (parse-predict-item (at arr i) num-dense num-sparse table-sizes nil)))
         (if (eq (car ri) 'err)
           (cons 'err (cat "items[" (str i) "]: " (str (cdr ri))))
           (parse-items-loop arr (fx+ i 1) n num-dense num-sparse table-sizes (cons (cdr ri) acc))))))
@@ -232,6 +264,8 @@
     (cond
       ((or (fx<= num-dense 0) (fx<= num-sparse 0) (fx<= max-items 0))
        (cons 'err "invalid server feature or batch configuration"))
+      ((and (not (null table-sizes)) (not (valid-table-sizes-loop table-sizes num-sparse)))
+       (cons 'err "invalid server table-sizes configuration"))
       ((fx> (len json-str) 4194304)
        (cons 'err "request body exceeds maximum 4 MiB limit"))
       (t
@@ -246,23 +280,30 @@
                  (cond
                    ((and has-rid (not (stringp rid-val)))
                     (cons 'err "'request_id' must be a string"))
+                   ((and has-rid (fx> (len rid-val) 1024))
+                    (cons 'err "'request_id' exceeds maximum length 1024"))
+                   ((and has-rid (not (no-ctl-bytes-loop rid-val 0 (len rid-val))))
+                    (cons 'err "'request_id' contains invalid control characters"))
                    ((has root "items")
-                    (let ((items-v (get root "items")))
-                      (cond
-                        ((not (vecp items-v))
-                         (cons 'err "'items' must be a JSON array"))
-                        ((fx= (len items-v) 0)
-                         (cons 'err "'items' must be non-empty"))
-                        ((fx> (len items-v) max-items)
-                         (cons 'err (cat "'items' count " (str (len items-v))
-                                         " exceeds maximum " (str max-items))))
-                        (t
-                         (let ((rp (parse-items-loop items-v 0 (len items-v) num-dense num-sparse table-sizes nil)))
-                           (if (eq (car rp) 'err)
-                             rp
-                             (cons 'ok (make-predictrequest (cdr rp) rid-val))))))))
+                    (let ((unk (find-unknown-key (map-keys root) (list "items" "request_id"))))
+                      (if (not (null unk))
+                        (cons 'err (cat "predict request contains unexpected field alongside 'items': '" unk "'"))
+                        (let ((items-v (get root "items")))
+                          (cond
+                            ((not (vecp items-v))
+                             (cons 'err "'items' must be a JSON array"))
+                            ((fx= (len items-v) 0)
+                             (cons 'err "'items' must be non-empty"))
+                            ((fx> (len items-v) max-items)
+                             (cons 'err (cat "'items' count " (str (len items-v))
+                                             " exceeds maximum " (str max-items))))
+                            (t
+                             (let ((rp (parse-items-loop items-v 0 (len items-v) num-dense num-sparse table-sizes nil)))
+                               (if (eq (car rp) 'err)
+                                 rp
+                                 (cons 'ok (make-predictrequest (cdr rp) rid-val))))))))))
                    (t
-                    (let ((ri (parse-predict-item root num-dense num-sparse table-sizes)))
+                    (let ((ri (parse-predict-item root num-dense num-sparse table-sizes t)))
                       (if (eq (car ri) 'err)
                         ri
                         (cons 'ok (make-predictrequest (list (cdr ri)) rid-val))))))))))))))
@@ -297,27 +338,36 @@
 
   ;; Parses and validates a /v1/reload JSON payload returning (ok . bundle-dir) or (err . msg).
   (def parse-reload-request ((json-str str)) -> (pair sym any)
-    (let ((jr (sjson/decode json-str)))
-      (if (eq (car jr) 'err)
-        (cons 'err (cat "invalid JSON: " (str (cdr jr))))
-        (let ((root (cdr jr)))
-          (if (not (mapp root))
-            (cons 'err "reload request must be a JSON object")
-            (let ((raw-dir (if (has root "bundle_dir")
-                             (get root "bundle_dir")
-                             (map-get-or root "bundle" nil))))
-              (cond
-                ((not (stringp raw-dir))
-                 (cons 'err "reload request requires string field 'bundle_dir'"))
-                ((fx= (len raw-dir) 0)
-                 (cons 'err "'bundle_dir' must be non-empty"))
-                ((fx> (len raw-dir) 4096)
-                 (cons 'err "'bundle_dir' exceeds maximum path length"))
-                ((not (no-ctl-bytes-loop raw-dir 0 (len raw-dir)))
-                 (cons 'err "'bundle_dir' contains invalid control characters"))
-                ((has-dotdot-seg-loop (strx/split-char raw-dir 47))
-                 (cons 'err "'bundle_dir' must not contain '..' path segments"))
-                (t (cons 'ok raw-dir)))))))))
+    (if (fx> (len json-str) 65536)
+      (cons 'err "reload request body exceeds maximum 64 KiB limit")
+      (let ((jr (sjson/decode json-str)))
+        (if (eq (car jr) 'err)
+          (cons 'err (cat "invalid JSON: " (str (cdr jr))))
+          (let ((root (cdr jr)))
+            (if (not (mapp root))
+              (cons 'err "reload request must be a JSON object")
+              (let ((unk (find-unknown-key (map-keys root) (list "bundle_dir" "bundle")))
+                    (has-bd (has root "bundle_dir"))
+                    (has-b (has root "bundle")))
+                (cond
+                  ((not (null unk))
+                   (cons 'err (cat "reload request contains unknown field: '" unk "'")))
+                  ((and has-bd has-b)
+                   (cons 'err "reload request must specify only one of 'bundle_dir' or 'bundle'"))
+                  (t
+                   (let ((raw-dir (if has-bd (get root "bundle_dir") (map-get-or root "bundle" nil))))
+                     (cond
+                       ((not (stringp raw-dir))
+                        (cons 'err "reload request requires string field 'bundle_dir'"))
+                       ((fx= (len raw-dir) 0)
+                        (cons 'err "'bundle_dir' must be non-empty"))
+                       ((fx> (len raw-dir) 4096)
+                        (cons 'err "'bundle_dir' exceeds maximum path length"))
+                       ((not (no-ctl-bytes-loop raw-dir 0 (len raw-dir)))
+                        (cons 'err "'bundle_dir' contains invalid control characters"))
+                       ((has-dotdot-seg-loop (strx/split-char raw-dir 47))
+                        (cons 'err "'bundle_dir' must not contain '..' path segments"))
+                       (t (cons 'ok raw-dir)))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; DLRM Bundle Config & Weight Schema Validation
@@ -343,14 +393,24 @@
           (parse-str-vec-loop v (fx+ i 1) n field (cons el acc))
           (cons 'err (cat field "[" (str i) "]: expected non-empty string"))))))
 
-  ;; Converts a JSON array of positive fixnum integers into (ok . (list i64)) or (err . msg).
-  (def- parse-pos-i64-vec-loop ((v (vec any)) (i i64) (n i64) (field str) (acc (list i64))) -> (pair sym any)
+  ;; Converts a JSON array of bounded positive integers [1, hi] into (ok . (list i64)) or (err . msg).
+  (def- parse-pos-i64-vec-loop ((v (vec any)) (i i64) (n i64) (hi i64) (field str)
+                                (acc (list i64))) -> (pair sym any)
     (if (fx>= i n)
       (cons 'ok (reverse acc))
       (let ((el (at v i)))
-        (if (int-in-range-p el 1 1152921504606846975)
-          (parse-pos-i64-vec-loop v (fx+ i 1) n field (cons el acc))
-          (cons 'err (cat field "[" (str i) "]: expected positive integer"))))))
+        (if (int-in-range-p el 1 hi)
+          (parse-pos-i64-vec-loop v (fx+ i 1) n hi field (cons el acc))
+          (cons 'err (cat field "[" (str i) "]: expected integer in [1, " (str hi) "]"))))))
+
+  ;; Validates that every embedding table's element count V * D fits within 268435456 elements.
+  (def- check-table-sizes-cap-loop ((ts (list i64)) (d i64) (idx i64)) -> (pair sym any)
+    (if (null ts)
+      (cons 'ok t)
+      (let ((v (car ts)))
+        (if (fx> v (fx/ 268435456 d))
+          (cons 'err (cat "table_sizes[" (str idx) "]: table element count exceeds limit"))
+          (check-table-sizes-cap-loop (cdr ts) d (fx+ idx 1))))))
 
   ;; Validates uniqueness of table names in a list.
   (def- unique-names-p ((xs (list str)) (seen (map str bool))) -> bool
@@ -369,40 +429,42 @@
             (ts-v (map-get-or m "table_sizes" nil))
             (dl-v (map-get-or m "dense_arch_layers" nil))
             (ol-v (map-get-or m "over_arch_layers" nil))
-            (pm-s (map-get-or m "pooling_mode" "sum")))
+            (pm-s (if (has m "pooling_mode") (get m "pooling_mode") "sum")))
         (cond
           ((not (int-in-range-p nd 1 65536))
            (cons 'err "config 'num_dense_features' must be a positive integer"))
           ((not (int-in-range-p d 1 65536))
            (cons 'err "config 'embedding_dim' must be a positive integer"))
-          ((or (not (vecp tn-v)) (fx= (len tn-v) 0))
-           (cons 'err "config 'table_names' must be a non-empty JSON array"))
+          ((or (not (vecp tn-v)) (fx= (len tn-v) 0) (fx> (len tn-v) 256))
+           (cons 'err "config 'table_names' must be a JSON array of 1..256 names"))
           ((or (not (vecp ts-v)) (not (fx= (len ts-v) (len tn-v))))
            (cons 'err "config 'table_sizes' must match 'table_names' length"))
-          ((or (not (vecp dl-v)) (fx= (len dl-v) 0))
-           (cons 'err "config 'dense_arch_layers' must be a non-empty JSON array"))
-          ((or (not (vecp ol-v)) (fx= (len ol-v) 0))
-           (cons 'err "config 'over_arch_layers' must be a non-empty JSON array"))
+          ((or (not (vecp dl-v)) (fx= (len dl-v) 0) (fx> (len dl-v) 64))
+           (cons 'err "config 'dense_arch_layers' must be a JSON array of 1..64 widths"))
+          ((or (not (vecp ol-v)) (fx= (len ol-v) 0) (fx> (len ol-v) 64))
+           (cons 'err "config 'over_arch_layers' must be a JSON array of 1..64 widths"))
           ((not (or (equal pm-s "sum") (equal pm-s "mean")))
            (cons 'err "config 'pooling_mode' must be 'sum' or 'mean'"))
           (t
            (let ((rtn (parse-str-vec-loop tn-v 0 (len tn-v) "table_names" nil)))
              (if (eq (car rtn) 'err)
                rtn
-               (let ((rts (parse-pos-i64-vec-loop ts-v 0 (len ts-v) "table_sizes" nil)))
+               (let ((rts (parse-pos-i64-vec-loop ts-v 0 (len ts-v) 100000000 "table_sizes" nil)))
                  (if (eq (car rts) 'err)
                    rts
-                   (let ((rdl (parse-pos-i64-vec-loop dl-v 0 (len dl-v) "dense_arch_layers" nil)))
+                   (let ((rdl (parse-pos-i64-vec-loop dl-v 0 (len dl-v) 65536 "dense_arch_layers" nil)))
                      (if (eq (car rdl) 'err)
                        rdl
-                       (let ((rol (parse-pos-i64-vec-loop ol-v 0 (len ol-v) "over_arch_layers" nil)))
+                       (let ((rol (parse-pos-i64-vec-loop ol-v 0 (len ol-v) 65536 "over_arch_layers" nil)))
                          (if (eq (car rol) 'err)
                            rol
-                           (let ((tn (cdr rtn))
-                                 (ts (cdr rts))
-                                 (dl (cdr rdl))
-                                 (ol (cdr rol)))
+                           (let* ((tn (cdr rtn))
+                                  (ts (cdr rts))
+                                  (dl (cdr rdl))
+                                  (ol (cdr rol))
+                                  (rtcap (check-table-sizes-cap-loop ts d 0)))
                              (cond
+                               ((eq (car rtcap) 'err) rtcap)
                                ((not (unique-names-p tn (map)))
                                 (cons 'err "config 'table_names' contains duplicate names"))
                                ((not (fx= (last-i64 dl) d))
@@ -414,11 +476,12 @@
                                       (rec/make-dlrmcfg nd d tn ts dl ol
                                                         (if (equal pm-s "mean") 'mean 'sum)))))))))))))))))))
 
-  ;; Validates that every expected sparse embedding table tensor exists with f32 dtype and shape (V, D).
+  ;; Validates that every expected sparse embedding table tensor exists with f32 dtype and shape (V, D),
+  ;; accumulating all expected keys into seen.
   (def- check-sparse-weights-loop ((flat (map str ten/Tensor)) (names (list str)) (sizes (list i64))
-                                   (d i64)) -> (pair sym any)
+                                   (d i64) (seen (map str bool))) -> (pair sym any)
     (if (null names)
-      (cons 'ok t)
+      (cons 'ok seen)
       (let* ((k (cat "sparse." (car names)))
              (t-val (map-get-or flat k nil))
              (exp-sh (list (car sizes) d)))
@@ -428,13 +491,14 @@
            (cons 'err (cat "bundle sparse weight must be f32: " k)))
           ((not (equal (ten/tensor-shape t-val) exp-sh))
            (cons 'err (cat "bundle sparse weight shape mismatch for " k)))
-          (t (check-sparse-weights-loop flat (cdr names) (cdr sizes) d))))))
+          (t (check-sparse-weights-loop flat (cdr names) (cdr sizes) d (put seen k t)))))))
 
-  ;; Validates that every expected MLP weight/bias tensor exists with f32 dtype and exact layer shapes.
+  ;; Validates that every expected MLP weight/bias tensor exists with f32 dtype and exact layer shapes,
+  ;; accumulating all expected keys into seen.
   (def- check-mlp-weights-loop ((flat (map str ten/Tensor)) (prefix str) (idx i64)
-                                (in-dim i64) (layers (list i64))) -> (pair sym any)
+                                (in-dim i64) (layers (list i64)) (seen (map str bool))) -> (pair sym any)
     (if (null layers)
-      (cons 'ok t)
+      (cons 'ok seen)
       (let* ((out-dim (car layers))
              (wk (cat "dense." prefix "." (str idx) ".w"))
              (bk (cat "dense." prefix "." (str idx) ".b"))
@@ -450,7 +514,18 @@
            (cons 'err (cat "bundle dense bias must be f32: " bk)))
           ((and (not (null bt)) (not (equal (ten/tensor-shape bt) (list out-dim))))
            (cons 'err (cat "bundle dense bias shape mismatch for " bk)))
-          (t (check-mlp-weights-loop flat prefix (fx+ idx 1) out-dim (cdr layers)))))))
+          (t
+           (let ((seen1 (if (null bt) (put seen wk t) (put (put seen wk t) bk t))))
+             (check-mlp-weights-loop flat prefix (fx+ idx 1) out-dim (cdr layers) seen1)))))))
+
+  ;; Validates that every key in ks belongs to the exact expected parameter set.
+  (def- check-no-extra-keys-loop ((ks (list str)) (expected (map str bool))) -> (pair sym any)
+    (if (null ks)
+      (cons 'ok t)
+      (let ((k (car ks)))
+        (if (has expected k)
+          (check-no-extra-keys-loop (cdr ks) expected)
+          (cons 'err (cat "bundle contains unexpected weight key: " k))))))
 
   ;; Validates that all flat safetensors keys use valid sparse./dense. prefixes.
   (def- check-key-prefixes-loop ((ks (list str))) -> (pair sym any)
@@ -465,7 +540,8 @@
 
   ;; Validates all flat bundle weights against DlrmCfg and returns (ok . unflattened-tree) or (err . msg).
   (def validate-dlrm-bundle-weights ((cfg rec/DlrmCfg) (flat-weights (map str ten/Tensor))) -> (pair sym any)
-    (let ((rk (check-key-prefixes-loop (map-keys flat-weights))))
+    (let* ((ks (map-keys flat-weights))
+           (rk (check-key-prefixes-loop ks)))
       (if (eq (car rk) 'err)
         rk
         (let* ((nd (rec/dlrmcfg-num-dense-features cfg))
@@ -474,16 +550,21 @@
                (ts (rec/dlrmcfg-table-sizes cfg))
                (f-cnt (len tn))
                (over-in (fx+ d (fx/ (fx* f-cnt (fx+ f-cnt 1)) 2)))
-               (rs (check-sparse-weights-loop flat-weights tn ts d)))
+               (rs (check-sparse-weights-loop flat-weights tn ts d (map))))
           (if (eq (car rs) 'err)
             rs
-            (let ((rd (check-mlp-weights-loop flat-weights "dense_arch" 0 nd (rec/dlrmcfg-dense-arch-layers cfg))))
+            (let ((rd (check-mlp-weights-loop flat-weights "dense_arch" 0 nd
+                                              (rec/dlrmcfg-dense-arch-layers cfg) (cdr rs))))
               (if (eq (car rd) 'err)
                 rd
-                (let ((ro (check-mlp-weights-loop flat-weights "over_arch" 0 over-in (rec/dlrmcfg-over-arch-layers cfg))))
+                (let ((ro (check-mlp-weights-loop flat-weights "over_arch" 0 over-in
+                                                  (rec/dlrmcfg-over-arch-layers cfg) (cdr rd))))
                   (if (eq (car ro) 'err)
                     ro
-                    (cons 'ok (rec/unflatten-param-tree flat-weights)))))))))))
+                    (let ((re (check-no-extra-keys-loop ks (cdr ro))))
+                      (if (eq (car re) 'err)
+                        re
+                        (cons 'ok (rec/unflatten-param-tree flat-weights)))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Dynamic Micro-Batch Coalescer, Bucketing, Padding & Output Splitter
@@ -537,23 +618,43 @@
       (build-all-csr-bags items (fx+ tidx 1) num-sparse
                           (cons (collect-table-csr items tidx nil nil) acc))))
 
+  ;; Validates that every item has exact dense and sparse feature counts before coalescing.
+  (def- validate-coalesce-items ((items (list PredictItem)) (num-dense i64) (num-sparse i64)) -> bool
+    (if (null items)
+      t
+      (let ((it (car items)))
+        (cond
+          ((not (fx= (len (predictitem-dense it)) num-dense))
+           (error "coalesce-predict-requests: item dense feature count mismatch"))
+          ((not (fx= (len (predictitem-sparse it)) num-sparse))
+           (error "coalesce-predict-requests: item sparse table count mismatch"))
+          (t (validate-coalesce-items (cdr items) num-dense num-sparse))))))
+
   ;; Coalesces K PredictRequests into one batched dense f32-vec [B, num-dense], per-table CsrBags, and split lengths.
   (def coalesce-predict-requests ((reqs (list PredictRequest)) (num-dense i64)
                                   (num-sparse i64)) -> CoalescedBatch
-    (let* ((pair (collect-items-and-splits reqs nil nil))
-           (all-items (car pair))
-           (splits (cdr pair))
-           (b (len all-items)))
-      (if (fx<= b 0)
-        (error "coalesce-predict-requests: cannot coalesce empty request list")
-        (let* (((dense0 !f32-vec) (f32-vec-make (fx* b num-dense) 0.0))
-               ((dense1 !f32-vec) (pack-dense-items all-items dense0 0 num-dense))
-               (bags (build-all-csr-bags all-items 0 num-sparse nil)))
-          (make-coalescedbatch b dense1 bags splits)))))
+    (cond
+      ((or (fx<= num-dense 0) (fx<= num-sparse 0))
+       (error "coalesce-predict-requests: num-dense and num-sparse must be positive"))
+      (t
+       (let* ((pair (collect-items-and-splits reqs nil nil))
+              (all-items (car pair))
+              (splits (cdr pair))
+              (b (len all-items)))
+         (if (fx<= b 0)
+           (error "coalesce-predict-requests: cannot coalesce empty request list")
+           (let* ((_ok (validate-coalesce-items all-items num-dense num-sparse))
+                  ((dense0 !f32-vec) (f32-vec-make (fx* b num-dense) 0.0))
+                  ((dense1 !f32-vec) (pack-dense-items all-items dense0 0 num-dense))
+                  (bags (build-all-csr-bags all-items 0 num-sparse nil)))
+             (make-coalescedbatch b dense1 bags splits)))))))
 
-  ;; Finds the smallest power-of-2 bucket >= b starting from cur.
+  ;; Finds the smallest power-of-2 bucket >= b starting from cur without overflowing 61-bit fixnums.
   (def- next-pow2-loop ((b i64) (cur i64)) -> i64
-    (if (fx>= cur b) cur (next-pow2-loop b (fx* cur 2))))
+    (cond
+      ((fx>= cur b) cur)
+      ((fx>= cur 576460752303423488) b)
+      (t (next-pow2-loop b (fx* cur 2)))))
 
   ;; Returns the power-of-2 batch-size bucket in [1, 2, 4, 8, 16, 32, ...] for PLAN_RUN cache reuse.
   (def bucket-batch-size ((b i64) (max-batch i64)) -> i64
@@ -572,11 +673,20 @@
 
   ;; Zero-pads dense f32-vec from [b, num-dense] to [bucket-b, num-dense] (zero-copy when b == bucket-b).
   (def pad-dense-f32 ((fv f32-vec) (b i64) (bucket-b i64) (num-dense i64)) -> f32-vec
-    (if (fx<= bucket-b b)
-      fv
-      (let* (((out0 !f32-vec) (f32-vec-make (fx* bucket-b num-dense) 0.0))
-             ((out1 !f32-vec) (copy-f32-loop fv out0 0 (fx* b num-dense))))
-        out1)))
+    (cond
+      ((or (fx< b 0) (fx<= num-dense 0))
+       (error "pad-dense-f32: invalid batch or feature dimensions"))
+      ((fx> b (fx/ 1152921504606846975 num-dense))
+       (error "pad-dense-f32: dense element count overflow"))
+      ((fx< (f32-vec-len fv) (fx* b num-dense))
+       (error "pad-dense-f32: input f32-vec shorter than b * num-dense"))
+      ((fx<= bucket-b b) fv)
+      ((fx> bucket-b (fx/ 1152921504606846975 num-dense))
+       (error "pad-dense-f32: padded element count overflow"))
+      (t
+       (let* (((out0 !f32-vec) (f32-vec-make (fx* bucket-b num-dense) 0.0))
+              ((out1 !f32-vec) (copy-f32-loop fv out0 0 (fx* b num-dense))))
+         out1))))
 
   ;; Repeats value v count times onto reversed accumulator acc.
   (def- repeat-i64 ((v i64) (count i64) (acc (list i64))) -> (list i64)
@@ -584,17 +694,21 @@
 
   ;; Pads CSR offsets from length b+1 to bucket-b+1 by repeating the final offset (empty trailing bags).
   (def pad-csr-offsets ((offs (list i64)) (b i64) (bucket-b i64)) -> (list i64)
-    (if (fx<= bucket-b b)
-      offs
-      (let* ((last-off (last-i64 offs))
-             (pad-cnt (fx- bucket-b b))
-             (rev-offs (reverse offs)))
-        (reverse (repeat-i64 last-off pad-cnt rev-offs)))))
+    (cond
+      ((or (fx< b 0) (null offs) (not (fx= (len offs) (fx+ b 1))))
+       (error "pad-csr-offsets: offsets must have length b + 1"))
+      ((fx<= bucket-b b) offs)
+      (t
+       (let* ((last-off (last-i64 offs))
+              (pad-cnt (fx- bucket-b b))
+              (rev-offs (reverse offs)))
+         (reverse (repeat-i64 last-off pad-cnt rev-offs))))))
 
   ;; Takes exactly n elements from xs returning (taken . rest).
   (def- take-split-f64 ((xs (list f64)) (n i64) (acc (list f64))) -> (pair (list f64) (list f64))
     (cond
-      ((fx<= n 0) (cons (reverse acc) xs))
+      ((fx< n 0) (error "split-predict-outputs: negative split length"))
+      ((fx= n 0) (cons (reverse acc) xs))
       ((null xs) (error "split-predict-outputs: flat logits shorter than sum of split lengths"))
       (t (take-split-f64 (cdr xs) (fx- n 1) (cons (car xs) acc)))))
 
@@ -851,7 +965,7 @@
   ;; Pure Standalone Inference Bundle Decoder (SHA-256 + .safetensors)
   ;; ---------------------------------------------------------------------------
 
-  ;; Reads an unsigned 64-bit little-endian integer from bytes[0..8), rejecting values > 1 GiB.
+  ;; Reads an unsigned 64-bit little-endian integer from bytes[0..8), rejecting values > 64 MiB.
   (def- read-u64-le-bounded ((bs str)) -> (pair sym any)
     (if (fx< (len bs) 8)
       (cons 'err "safetensors: truncated 8-byte header length")
@@ -864,44 +978,114 @@
              (b6 (byte bs 6))
              (b7 (byte bs 7)))
         (if (or (not (fx= b4 0)) (not (fx= b5 0)) (not (fx= b6 0)) (not (fx= b7 0)))
-          (cons 'err "safetensors: header length exceeds 4 GiB limit")
-          (cons 'ok (fxor b0 (fxor (fxshl b1 8) (fxor (fxshl b2 16) (fxshl b3 24)))))))))
+          (cons 'err "safetensors: header length exceeds 64 MiB limit")
+          (let ((hlen (fxor b0 (fxor (fxshl b1 8) (fxor (fxshl b2 16) (fxshl b3 24))))))
+            (if (fx> hlen 67108864)
+              (cons 'err "safetensors: header length exceeds 64 MiB limit")
+              (cons 'ok hlen)))))))
 
-  ;; Parses a JSON array of non-negative integers into (ok . (list i64)) or (err . msg).
-  (def- parse-shape-vec-loop ((v (vec any)) (i i64) (n i64) (acc (list i64))) -> (pair sym any)
-    (if (fx>= i n)
-      (cons 'ok (reverse acc))
-      (let ((el (at v i)))
-        (if (int-in-range-p el 0 1152921504606846975)
-          (parse-shape-vec-loop v (fx+ i 1) n (cons el acc))
-          (cons 'err "safetensors: invalid shape dimension")))))
+  ;; Validates that every value inside a safetensors __metadata__ object is a string.
+  (def- validate-st-metadata-loop ((ks (list str)) (m (map str any))) -> (pair sym any)
+    (if (null ks)
+      (cons 'ok t)
+      (let ((k (car ks)))
+        (if (stringp (get m k))
+          (validate-st-metadata-loop (cdr ks) m)
+          (cons 'err (cat "safetensors: __metadata__ value must be string for key " k))))))
 
-  ;; Computes element count of a tensor shape list.
-  (def- shape-numel-loop ((dims (list i64)) (acc i64)) -> i64
-    (if (null dims) acc (shape-numel-loop (cdr dims) (fx* acc (car dims)))))
+  ;; Parses and overflow-checks a safetensors shape array (rank <= 8), returning (ok . (shape . numel)).
+  (def- parse-st-shape-loop ((v (vec any)) (i i64) (n i64) (pos-prod i64) (has-zero bool)
+                             (acc (list i64))) -> (pair sym any)
+    (cond
+      ((fx> n 8) (cons 'err "safetensors: tensor rank exceeds 8"))
+      ((fx>= i n) (cons 'ok (cons (reverse acc) (if has-zero 0 pos-prod))))
+      (t
+       (let ((el (at v i)))
+         (cond
+           ((not (int-in-range-p el 0 1125899906842623))
+            (cons 'err "safetensors: invalid shape dimension"))
+           ((fx= el 0)
+            (parse-st-shape-loop v (fx+ i 1) n pos-prod t (cons 0 acc)))
+           ((fx> pos-prod (fx/ 1125899906842623 el))
+            (cons 'err "safetensors: shape product overflow"))
+           (t
+            (parse-st-shape-loop v (fx+ i 1) n (fx* pos-prod el) has-zero (cons el acc))))))))
 
-  ;; Unpacks n little-endian IEEE-754 f32 values from byte string bs into a list of f64.
-  (def- unpack-f32-list-loop ((bs str) (i i64) (acc (list f64))) -> (list f64)
+  ;; Unpacks n little-endian IEEE-754 f32 values from byte string bs, rejecting NaN or Inf weights.
+  (def- unpack-f32-list-checked ((bs str) (i i64) (k str) (acc (list f64))) -> (pair sym any)
     (if (fx< i 0)
-      acc
+      (cons 'ok acc)
       (let* ((off (fx* i 4))
              (b0 (byte bs off))
              (b1 (byte bs (fx+ off 1)))
              (b2 (byte bs (fx+ off 2)))
              (b3 (byte bs (fx+ off 3)))
              (u32 (fxor b0 (fxor (fxshl b1 8) (fxor (fxshl b2 16) (fxshl b3 24))))))
-        (unpack-f32-list-loop bs (fx- i 1) (cons (bc/bits-to-f32 u32) acc)))))
+        (if (fx= (fxand (fxshr u32 23) 255) 255)
+          (cons 'err (cat "safetensors: non-finite float weight in " k))
+          (unpack-f32-list-checked bs (fx- i 1) k (cons (bc/bits-to-f32 u32) acc))))))
 
-  ;; Decodes all F32 tensor entries from a safetensors header map into (tensors . raw-bytes).
+  ;; Compares two (s0 . s1) byte intervals in ascending start/end order.
+  (def- interval-le-p ((a (pair i64 i64)) (b (pair i64 i64))) -> bool
+    (if (fx= (car a) (car b))
+      (fx<= (cdr a) (cdr b))
+      (fx< (car a) (car b))))
+
+  ;; Prepends elements of acc onto tail in reversed order.
+  (def- rev-prepend-intervals ((acc (list (pair i64 i64))) (tail (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (null acc) tail (rev-prepend-intervals (cdr acc) (cons (car acc) tail))))
+
+  ;; Merges two sorted lists of byte intervals.
+  (def- merge-intervals ((a (list (pair i64 i64))) (b (list (pair i64 i64)))
+                         (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (cond
+      ((null a) (rev-prepend-intervals acc b))
+      ((null b) (rev-prepend-intervals acc a))
+      ((interval-le-p (car a) (car b)) (merge-intervals (cdr a) b (cons (car a) acc)))
+      (t (merge-intervals a (cdr b) (cons (car b) acc)))))
+
+  ;; Splits a list of byte intervals into alternating halves for merge sort.
+  (def- split-intervals ((xs (list (pair i64 i64))) (a (list (pair i64 i64)))
+                         (b (list (pair i64 i64)))) -> (pair (list (pair i64 i64)) (list (pair i64 i64)))
+    (if (null xs) (cons a b) (split-intervals (cdr xs) b (cons (car xs) a))))
+
+  ;; Sorts tensor byte intervals ascending by (start, end).
+  (def- sort-intervals ((xs (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (or (null xs) (null (cdr xs)))
+      xs
+      (let ((h (split-intervals xs nil nil)))
+        (merge-intervals (sort-intervals (car h)) (sort-intervals (cdr h)) nil))))
+
+  ;; Verifies sorted tensor byte intervals are disjoint and cover exact [0, data-len).
+  (def- check-intervals-cover ((xs (list (pair i64 i64))) (cursor i64) (data-len i64)) -> (pair sym any)
+    (if (null xs)
+      (if (fx= cursor data-len)
+        (cons 'ok t)
+        (cons 'err "safetensors: trailing unreferenced bytes in data section"))
+      (let ((s0 (car (car xs)))
+            (s1 (cdr (car xs))))
+        (cond
+          ((fx< s0 cursor) (cons 'err "safetensors: overlapping tensor data_offsets"))
+          ((fx> s0 cursor) (cons 'err "safetensors: gap between tensor data_offsets"))
+          (t (check-intervals-cover (cdr xs) s1 data-len))))))
+
+  ;; Decodes all F32 tensor entries from a safetensors header map into (tensors raw-bytes intervals).
   (def- decode-st-entries-loop ((hdr (map str any)) (ks (list str)) (w-bytes str)
-                                (data-base i64) (total-len i64)
+                                (data-base i64) (data-len i64)
                                 (t-acc (map str ten/Tensor))
-                                (r-acc (map str str))) -> (pair sym any)
+                                (r-acc (map str str))
+                                (iv-acc (list (pair i64 i64)))) -> (pair sym any)
     (if (null ks)
-      (cons 'ok (cons t-acc r-acc))
+      (cons 'ok (list t-acc r-acc iv-acc))
       (let ((k (car ks)))
         (if (equal k "__metadata__")
-          (decode-st-entries-loop hdr (cdr ks) w-bytes data-base total-len t-acc r-acc)
+          (let ((mv (get hdr k)))
+            (if (not (mapp mv))
+              (cons 'err "safetensors: __metadata__ must be a JSON object")
+              (let ((rm (validate-st-metadata-loop (map-keys mv) mv)))
+                (if (eq (car rm) 'err)
+                  rm
+                  (decode-st-entries-loop hdr (cdr ks) w-bytes data-base data-len t-acc r-acc iv-acc)))))
           (let ((entry (get hdr k)))
             (if (not (mapp entry))
               (cons 'err (cat "safetensors: entry must be an object: " k))
@@ -909,6 +1093,8 @@
                     (sh-v (map-get-or entry "shape" nil))
                     (offs (map-get-or entry "data_offsets" nil)))
                 (cond
+                  ((fx= (len k) 0)
+                   (cons 'err "safetensors: tensor name cannot be empty"))
                   ((not (equal dt "F32"))
                    (cons 'err (cat "safetensors: unsupported dtype (expected F32) for " k ": " (str dt))))
                   ((not (vecp sh-v))
@@ -916,27 +1102,34 @@
                   ((or (not (vecp offs)) (not (fx= (len offs) 2)))
                    (cons 'err (cat "safetensors: invalid data_offsets for " k)))
                   (t
-                   (let ((rsh (parse-shape-vec-loop sh-v 0 (len sh-v) nil))
+                   (let ((rsh (parse-st-shape-loop sh-v 0 (len sh-v) 1 nil nil))
                          (s0 (at offs 0))
                          (s1 (at offs 1)))
                      (cond
                        ((eq (car rsh) 'err) rsh)
                        ((or (not (exact-int-p s0)) (not (exact-int-p s1)) (< s0 0) (< s1 s0))
                         (cons 'err (cat "safetensors: invalid byte offsets for " k)))
-                       ((> (+ data-base s1) total-len)
+                       ((> s1 data-len)
                         (cons 'err (cat "safetensors: byte offsets exceed file size for " k)))
                        (t
-                        (let* ((sh (cdr rsh))
-                               (numel (shape-numel-loop sh 1))
-                               (nbytes (- s1 s0)))
-                          (if (not (fx= nbytes (fx* numel 4)))
-                            (cons 'err (cat "safetensors: byte size mismatch for " k))
-                            (let* ((slice (sub w-bytes (fx+ data-base s0) (fx+ data-base s1)))
-                                   (vals (unpack-f32-list-loop slice (fx- numel 1) nil))
-                                   (t-val (ten/tensor-from-f32-list sh vals)))
-                              (decode-st-entries-loop hdr (cdr ks) w-bytes data-base total-len
-                                                      (put t-acc k t-val)
-                                                      (put r-acc k slice)))))))))))))))))
+                        (let* ((sh (car (cdr rsh)))
+                               (numel (cdr (cdr rsh)))
+                               (nbytes (fx- s1 s0)))
+                          (cond
+                            ((fx> numel (fx/ 1125899906842623 4))
+                             (cons 'err (cat "safetensors: byte size overflow for " k)))
+                            ((not (fx= nbytes (fx* numel 4)))
+                             (cons 'err (cat "safetensors: byte size mismatch for " k)))
+                            (t
+                             (let* ((slice (sub w-bytes (fx+ data-base s0) (fx+ data-base s1)))
+                                    (rvals (unpack-f32-list-checked slice (fx- numel 1) k nil)))
+                               (if (eq (car rvals) 'err)
+                                 rvals
+                                 (let ((t-val (ten/tensor-from-f32-list sh (cdr rvals))))
+                                   (decode-st-entries-loop hdr (cdr ks) w-bytes data-base data-len
+                                                           (put t-acc k t-val)
+                                                           (put r-acc k slice)
+                                                           (cons (cons s0 s1) iv-acc))))))))))))))))))))
 
   ;; Purely verifies SHA-256 manifest.json + decodes weights.safetensors bytes into (ok . (ver cfg tree raw-bytes)).
   (def decode-infer-bundle-bytes ((manifest-str str) (weights-bytes str)) -> (pair sym any)
@@ -956,8 +1149,8 @@
                  (cons 'err (cat "load-infer-bundle: unsupported bundle format: " (str fmt))))
                 ((not (equal arch "DLRM"))
                  (cons 'err (cat "load-infer-bundle: unsupported arch (expected DLRM): " (str arch))))
-                ((or (not (exact-int-p ver)) (< ver 0))
-                 (cons 'err "load-infer-bundle: manifest missing non-negative integer 'version'"))
+                ((not (int-in-range-p ver 0 1152921504606846975))
+                 (cons 'err "load-infer-bundle: manifest missing non-negative fixnum integer 'version'"))
                 ((not (stringp exp-sha))
                  (cons 'err "load-infer-bundle: manifest missing string 'weights_sha256'"))
                 ((not (equal (strx/bytes-to-hex (sha256 weights-bytes)) exp-sha))
@@ -968,7 +1161,8 @@
                      rhl
                      (let* ((hlen (cdr rhl))
                             (total-len (len weights-bytes))
-                            (data-base (fx+ 8 hlen)))
+                            (data-base (fx+ 8 hlen))
+                            (data-len (fx- total-len data-base)))
                        (if (or (fx<= hlen 0) (fx> data-base total-len))
                          (cons 'err "safetensors: header length out of bounds")
                          (let ((hjr (sjson/decode (sub weights-bytes 8 data-base))))
@@ -978,19 +1172,24 @@
                                (if (not (mapp hdr))
                                  (cons 'err "safetensors: header must be a JSON object")
                                  (let ((rd (decode-st-entries-loop hdr (map-keys hdr) weights-bytes
-                                                                   data-base total-len (map) (map))))
+                                                                   data-base data-len (map) (map) nil)))
                                    (if (eq (car rd) 'err)
                                      rd
-                                     (let* ((flat-w (car (cdr rd)))
-                                            (raw-m (cdr (cdr rd)))
-                                            (rcfg (parse-dlrm-config-map cfg-raw)))
-                                       (if (eq (car rcfg) 'err)
-                                         rcfg
-                                         (let* ((cfg (cdr rcfg))
-                                                (rw (validate-dlrm-bundle-weights cfg flat-w)))
-                                           (if (eq (car rw) 'err)
-                                             rw
-                                             (cons 'ok (list ver cfg (cdr rw) raw-m))))))))))))))))))))))))
+                                     (let* ((res-l (cdr rd))
+                                            (flat-w (nth 0 res-l))
+                                            (raw-m (nth 1 res-l))
+                                            (ivs (nth 2 res-l))
+                                            (rcov (check-intervals-cover (sort-intervals ivs) 0 data-len)))
+                                       (if (eq (car rcov) 'err)
+                                         rcov
+                                         (let ((rcfg (parse-dlrm-config-map cfg-raw)))
+                                           (if (eq (car rcfg) 'err)
+                                             rcfg
+                                             (let* ((cfg (cdr rcfg))
+                                                    (rw (validate-dlrm-bundle-weights cfg flat-w)))
+                                               (if (eq (car rw) 'err)
+                                                 rw
+                                                 (cons 'ok (list ver cfg (cdr rw) raw-m))))))))))))))))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Pure DLRM PLAN_CREATE_INLINE Op-Sequence Compiler
