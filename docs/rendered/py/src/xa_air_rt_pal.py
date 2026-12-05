@@ -78,6 +78,7 @@ def xa_air_rt_pal_data():
         [sym("data"), "rt_perm_chunk_head", "raw", 0],
         [sym("data"), "rt_lib_lifecycle_lock", "raw", 0],
         [sym("data"), "rt_lib_init_state", "raw", 0],
+        [sym("data"), "rt_lib_err_active", "raw", 0],
         [sym("data"), "rt_lib_init_owner", "raw", 0],
         [sym("data"), "rt_lib_tc_count", "raw", 0],
         [sym("data"), "rt_lib_tc_key", "raw", 0],
@@ -3648,6 +3649,29 @@ def xa_air_rt_pal_ffi_routines():
         ],
         [
             sym("routine"),
+            "rt_lib_err_active_add",
+            [[sym("delta"), sym("i64")]],
+            sym("->"),
+            None,
+            [sym("attrs"), sym("noguard"), sym("no-tc")],
+            [
+                sym("impl"),
+                [sym("static"), [sym("ret")]],
+                [
+                    sym("portable"),
+                    [
+                        sym("xadd"),
+                        sym("i64"),
+                        [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_err_active"]],
+                        0,
+                        sym("delta")
+                    ],
+                    [sym("ret")]
+                ]
+            ]
+        ],
+        [
+            sym("routine"),
             "rt_ffi_set_last_err",
             [[sym("msg_ptr"), sym("i64")], [sym("msg_len"), sym("i64")]],
             sym("->"),
@@ -3681,7 +3705,32 @@ def xa_air_rt_pal_ffi_routines():
                     0,
                     [sym("trunc"), sym("i8"), 0]
                 ],
-                [sym("tc-store"), sym("ffi-last-err"), 1]
+                [
+                    sym("if"),
+                    [sym("=="), [sym("tc-load"), sym("ffi-last-err")], 0],
+                    [
+                        sym("progn"),
+                        [sym("tc-store"), sym("ffi-last-err"), 1],
+                        [sym("call-void"), "rt_lib_err_active_add", 1]
+                    ]
+                ]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_ffi_clear_last_err",
+            None,
+            sym("->"),
+            None,
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("if"),
+                [sym("!="), [sym("tc-load"), sym("ffi-last-err")], 0],
+                [
+                    sym("progn"),
+                    [sym("tc-store"), sym("ffi-last-err"), 0],
+                    [sym("call-void"), "rt_lib_err_active_add", -1]
+                ]
             ]
         ],
         [
@@ -4514,6 +4563,15 @@ def xa_air_rt_pal_lib_routines():
             None,
             [sym("attrs"), sym("noguard"), sym("no-tc")],
             [sym("if"), [sym("=="), sym("tc"), 0], [sym("ret")]],
+            [
+                sym("if"),
+                [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 70048]], 0], 0],
+                [
+                    sym("progn"),
+                    [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 70048]], 0, 0],
+                    [sym("call-void"), "rt_lib_err_active_add", -1]
+                ]
+            ],
             [
                 sym("let"),
                 [

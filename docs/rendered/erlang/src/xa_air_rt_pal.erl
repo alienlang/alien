@@ -61,6 +61,7 @@ xa_air_rt_pal_data() ->
         [data, "rt_perm_chunk_head", "raw", 0],
         [data, "rt_lib_lifecycle_lock", "raw", 0],
         [data, "rt_lib_init_state", "raw", 0],
+        [data, "rt_lib_err_active", "raw", 0],
         [data, "rt_lib_init_owner", "raw", 0],
         [data, "rt_lib_tc_count", "raw", 0],
         [data, "rt_lib_tc_key", "raw", 0],
@@ -2632,6 +2633,19 @@ xa_air_rt_pal_ffi_routines() ->
         ],
         [
             routine,
+            "rt_lib_err_active_add",
+            [[delta, i64]],
+            '->',
+            nil,
+            [attrs, noguard, 'no-tc'],
+            [
+                impl,
+                [static, [ret]],
+                [portable, [xadd, i64, ['i64->ptr', ['sym-addr', "rt_lib_err_active"]], 0, delta], [ret]]
+            ]
+        ],
+        [
+            routine,
             "rt_ffi_set_last_err",
             [[msg_ptr, i64], [msg_len, i64]],
             '->',
@@ -2650,7 +2664,24 @@ xa_air_rt_pal_ffi_routines() ->
                     [memcpy, ['i64->ptr', dst], ['i64->ptr', msg_ptr], n]
                 ],
                 [store, i8, ['i64->ptr', ['+', dst, n]], 0, [trunc, i8, 0]],
-                ['tc-store', 'ffi-last-err', 1]
+                [
+                    'if',
+                    ['==', ['tc-load', 'ffi-last-err'], 0],
+                    [progn, ['tc-store', 'ffi-last-err', 1], ['call-void', "rt_lib_err_active_add", 1]]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_ffi_clear_last_err",
+            nil,
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                'if',
+                ['!=', ['tc-load', 'ffi-last-err'], 0],
+                [progn, ['tc-store', 'ffi-last-err', 0], ['call-void', "rt_lib_err_active_add", -1]]
             ]
         ],
         [
@@ -3297,6 +3328,15 @@ xa_air_rt_pal_lib_routines() ->
             nil,
             [attrs, noguard, 'no-tc'],
             ['if', ['==', tc, 0], [ret]],
+            [
+                'if',
+                ['!=', [load, i64, ['i64->ptr', ['+', tc, 70048]], 0], 0],
+                [
+                    progn,
+                    [store, i64, ['i64->ptr', ['+', tc, 70048]], 0, 0],
+                    ['call-void', "rt_lib_err_active_add", -1]
+                ]
+            ],
             [
                 'let',
                 [[act, i64, [load, i64, ['i64->ptr', ['+', tc, 264]], 0]]],

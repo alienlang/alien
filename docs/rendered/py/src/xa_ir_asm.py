@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 378 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 379 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -6316,6 +6316,15 @@ def xa_obj_x64_opt_get(opts, key, defval):
     else:
         return xa_obj_x64_opt_get(tail(opts), key, defval)
 
+# Attach optional human-readable display names (6th tuple element) to local symbol definitions for .symtab profiling.
+def xa_obj_x64_apply_sym_names(syms, name_m, acc):
+    if (syms is None):
+        return reverse(acc)
+    else:
+        s = head(syms)
+        hit = (None if (name_m is None) else name_m.get(nth(0, s)))
+        return xa_obj_x64_apply_sym_names(tail(syms), name_m, cons(([nth(0, s), nth(1, s), nth(2, s), nth(3, s), nth(4, s), hit] if stringp(hit) else s), acc))
+
 # Assemble x86-64 code/data IR into a relocatable ObjBundle ready for xa-obj-elf-emit.
 def xa_emit_x64_obj_bundle(code_insts, data_insts, bss_size, global_defs, ext_syms, opts):
     ncode = xa_norm_insts(code_insts)
@@ -6339,7 +6348,9 @@ def xa_emit_x64_obj_bundle(code_insts, data_insts, bss_size, global_defs, ext_sy
     bss_m = xa_rt_bss_bind_labels(rt_bss_labels, 0, head(bss_r))
     bss_syms = xa_append_fast(tail(bss_r), xa_obj_x64_mk_sec_syms(rt_bss_labels, sym("bss"), bss_size, sym("obj"), None))
     ext_m = xa_obj_x64_str_set(ext_syms, {})
-    text_syms = xa_obj_x64_mk_sec_syms(text_ord, sym("text"), text_sz, sym("func"), None)
+    sym_names = xa_obj_x64_opt_get(opts, sym("sym-names"), None)
+    text_syms0 = xa_obj_x64_mk_sec_syms(text_ord, sym("text"), text_sz, sym("func"), None)
+    text_syms = (text_syms0 if (sym_names is None) else xa_obj_x64_apply_sym_names(text_syms0, sym_names, None))
     data_syms = xa_obj_x64_mk_sec_syms(data_ord, sym("data"), data_sz, sym("obj"), None)
     local_defs = append(text_syms, append(data_syms, bss_syms))
     sym_m = xa_obj_x64_sym_map(local_defs, {})

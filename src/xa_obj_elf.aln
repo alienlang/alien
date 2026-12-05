@@ -82,6 +82,8 @@
 (def xa-obj-sym-size (s) (nth 3 s))
 ;; Return the symbol kind (func or obj) of a symbol definition record.
 (def xa-obj-sym-kind (s) (nth 4 s))
+;; Return the optional human-readable display name of a symbol definition record, falling back to its internal name.
+(def xa-obj-sym-display-name (s) (if (fx>= (xa-list-len s) 6) (nth 5 s) (nth 0 s)))
 
 ;; Map a relocation target label to its object-file symbol name: numeric AIR block labels (catch-return handlers,
 ;; jump-table arms) become local `.Lxa_blk_<n>` symbols, string labels keep their name.
@@ -306,7 +308,7 @@
   (if (null defs)
     (cons sym-acc str-st)
     (let* ((d (car defs))
-           (nm (xa-obj-sym-name d))
+           (nm (if (fx= bind 0) (xa-obj-sym-display-name d) (xa-obj-sym-name d)))
            (shndx (xa-obj-elf-sec-shndx (xa-obj-sym-sec d)))
            (off (xa-obj-sym-off d))
            (sz (xa-obj-sym-size d))
@@ -506,7 +508,7 @@
     (reverse acc)
     (let ((d (car defs)))
       (xa-obj-elf-filter-locals (cdr defs) gseen
-        (if (has gseen (xa-obj-sym-name d)) acc (cons d acc))))))
+        (if (or (has gseen (xa-obj-sym-name d)) (has gseen (xa-obj-sym-display-name d))) acc (cons d acc))))))
 
 ;; Emit a standard ELF64 relocatable object (ET_REL) byte list from an ObjBundle (x86-64 or AArch64).
 (def xa-obj-elf-emit (bundle)
