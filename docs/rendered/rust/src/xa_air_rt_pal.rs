@@ -7570,6 +7570,7 @@ pub fn xa_air_rt_pal_ffi_routines() -> Val {
             sym("->"),
             vec![sym("val")],
             vec![sym("attrs"), sym("noguard")],
+            vec![sym("call-void"), "rt_w1s_chk_cap", 512],
             vec![
                 sym("let*"),
                 vec![
@@ -7593,11 +7594,6 @@ pub fn xa_air_rt_pal_ffi_routines() -> Val {
                         vec![sym("call-void"), "rt_ffi_trap_msg", vec![sym("data"), "rt_d_ffi_oob"]],
                         vec![sym("ret"), vec![None]]
                     ]
-                ],
-                vec![
-                    sym("if"),
-                    vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
-                    vec![sym("call-void"), "rt_w1d_sb_charge", vec![sym("+"), vec![sym("shr"), sym("n"), 6], 1]]
                 ],
                 vec![
                     sym("let*"),
@@ -7629,6 +7625,54 @@ pub fn xa_air_rt_pal_ffi_routines() -> Val {
             sym("->"),
             vec![sym("val")],
             vec![sym("attrs"), sym("noguard")],
+            vec![sym("call-void"), "rt_w1s_chk_cap", 512],
+            vec![
+                sym("let"),
+                vec![vec![sym("wd"), sym("i64"), vec![sym("val->i64"), sym("dstv")]]],
+                vec![
+                    sym("if"),
+                    vec![sym("!="), vec![sym("and"), sym("wd"), 7], 5],
+                    vec![sym("tailcall"), "rt_w1d_err_not_f64v_val", sym("wd")]
+                ],
+                vec![
+                    sym("let*"),
+                    vec![
+                        vec![sym("ov"), sym("i64"), vec![sym("-"), sym("wd"), 5]],
+                        vec![sym("hdr"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("ov")], 0]]
+                    ],
+                    vec![
+                        sym("if"),
+                        vec![sym("!="), vec![sym("and"), sym("hdr"), 248], 56],
+                        vec![sym("tailcall"), "rt_w1d_err_not_f64v_val", sym("wd")]
+                    ],
+                    vec![
+                        sym("let*"),
+                        vec![
+                            vec![sym("nchk"), sym("i64"), vec![sym("call"), "rt_ffi_val_to_i64", sym("nv")]],
+                            vec![sym("dlen0"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("ov")], 8]]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![sym("or"), vec![sym("<"), sym("nchk"), 0], vec![sym("!="), sym("nchk"), sym("dlen0")]],
+                            vec![
+                                sym("progn"),
+                                vec![sym("call-void"), "rt_ffi_trap_msg", vec![sym("data"), "rt_d_ffi_oob"]],
+                                vec![sym("ret"), vec![None]]
+                            ]
+                        ]
+                    ],
+                    vec![sym("tailcall"), "rt_ffi_read_f64_vec", sym("pv"), sym("nv")]
+                ]
+            ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_fbip_ffi_read_f64_vec_into",
+            vec![vec![sym("dstv"), sym("val")], vec![sym("pv"), sym("val")], vec![sym("nv"), sym("val")]],
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![sym("call-void"), "rt_w1s_chk_cap", 512],
             vec![
                 sym("let"),
                 vec![vec![sym("wd"), sym("i64"), vec![sym("val->i64"), sym("dstv")]]],
@@ -7667,11 +7711,6 @@ pub fn xa_air_rt_pal_ffi_routines() -> Val {
                                 vec![sym("ret"), vec![None]]
                             ]
                         ]
-                    ],
-                    vec![
-                        sym("if"),
-                        vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
-                        vec![sym("tailcall"), "rt_ffi_read_f64_vec", sym("pv"), sym("nv")]
                     ],
                     vec![
                         sym("let*"),
@@ -8023,6 +8062,7 @@ pub fn xa_air_rt_pal_ffi_routines() -> Val {
             sym("->"),
             vec![sym("val")],
             vec![sym("attrs"), sym("noguard")],
+            vec![sym("call-void"), "rt_w1s_chk_cap", 513],
             vec![
                 sym("let*"),
                 vec![
@@ -8070,6 +8110,7 @@ pub fn xa_air_rt_pal_ffi_routines() -> Val {
             sym("->"),
             vec![sym("val")],
             vec![sym("attrs"), sym("noguard")],
+            vec![sym("call-void"), "rt_w1s_chk_cap", 513],
             vec![
                 sym("let*"),
                 vec![
@@ -8145,6 +8186,7 @@ pub fn xa_air_rt_pal_ffi_routines() -> Val {
             sym("->"),
             vec![sym("val")],
             vec![sym("attrs"), sym("noguard")],
+            vec![sym("call-void"), "rt_w1s_chk_cap", 513],
             vec![
                 sym("let*"),
                 vec![

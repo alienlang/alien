@@ -2541,15 +2541,16 @@
         (tailcall "rt_ffi_i64_to_val" n)))
 
     ;; Builtin (ffi-read-f64-vec p n): bulk memcpy of n doubles from foreign p into a fresh immutable f64-vec.
+    ;; Tier-1 never grants `ffi`, so a call inside a sandbox (a host closure run there) is a capability violation.
     (routine "rt_ffi_read_f64_vec" ((pv val) (nv val)) -> (val)
       (attrs noguard)
+      (call-void "rt_w1s_chk_cap" 512)
       (let* ((p i64 (call "rt_ffi_val_to_u64" pv))
              (n i64 (call "rt_ffi_val_to_i64" nv)))
         (if (== p 0)
           (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_null_ptr")) (ret (nil))))
         (if (or (< n 0) (u> n 33554432))
           (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_oob")) (ret (nil))))
-        (if (== (tc-load sandbox) 2) (call-void "rt_w1d_sb_charge" (+ (shr n 6) 1)))
         (let* ((totb i64 (+ 16 (shl n 3)))
                (raw i64 (call "rt_alloc" totb))
                (pp ptr (i64->ptr raw)))
@@ -2559,25 +2560,42 @@
             (memcpy (i64->ptr (+ raw 16)) (i64->ptr p) (shl n 3)))
           (ret (i64->val (or raw 5))))))
 
-    ;; Builtin (ffi-read-f64-vec-into! dst p n): zero-alloc in-place memcpy of n doubles into unique !f64-vec dst
-    ;; (must equal len(dst)). Enables zero-alloc AVX2 f64-vec-dot/axpy pipelines on pre-allocated scratch vectors.
-    ;; Runtime ownership guard (mirrors rt_fbip_f64_vec_set): if sandbox denies writes (sandbox==2) or dst lives
-    ;; outside the owned nursery/arena/old-gen region (e.g. frozen global, cross-actor), falls back to allocating
-    ;; a fresh f64-vec via rt_ffi_read_f64_vec so frozen/sandboxed/foreign memory is never mutated in place.
+    ;; Builtin (ffi-read-f64-vec-into! dst p n), shared path: dst may be aliased (a plain f64-vec, a first-class
+    ;; funcall/apply call), so it is never written. After the same type and n == len(dst) traps as the in-place path,
+    ;; the n doubles land in a fresh f64-vec (rt_ffi_read_f64_vec). A Tier-1 call is a capability violation.
     (routine "rt_ffi_read_f64_vec_into" ((dstv val) (pv val) (nv val)) -> (val)
       (attrs noguard)
+      (call-void "rt_w1s_chk_cap" 512)
       (let ((wd i64 (val->i64 dstv)))
         (if (!= (and wd 7) 5) (tailcall "rt_w1d_err_not_f64v_val" wd))
         (let* ((ov i64 (- wd 5))
                (hdr i64 (load i64 (i64->ptr ov) 0)))
           (if (!= (and hdr 248) 56) (tailcall "rt_w1d_err_not_f64v_val" wd))
-          ;; Validate n == dlen BEFORE any fallback so owned/frozen/sandboxed paths trap identically on OOB.
+          (let* ((nchk i64 (call "rt_ffi_val_to_i64" nv))
+                 (dlen0 i64 (load i64 (i64->ptr ov) 8)))
+            (if (or (< nchk 0) (!= nchk dlen0))
+              (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_oob")) (ret (nil)))))
+          (tailcall "rt_ffi_read_f64_vec" pv nv))))
+
+    ;; Builtin (ffi-read-f64-vec-into! dst p n), unique path: zero-alloc in-place memcpy of n doubles into dst, which
+    ;; lowering selects only for a statically unique !f64-vec (xa-air-l-fbip-upd-lbl), like rt_fbip_f64_vec_set.
+    ;; n must equal len(dst). Enables zero-alloc AVX2 f64-vec-dot/axpy pipelines on pre-allocated scratch vectors.
+    ;; A Tier-1 call (sandbox == 2) is a capability violation, never a foreign read. Ownership guard (mirrors
+    ;; rt_fbip_f64_vec_set): a dst outside the owned nursery/arena/old-gen region (frozen global, cross-actor) gets
+    ;; a fresh f64-vec via rt_ffi_read_f64_vec, so frozen/foreign memory is never mutated in place.
+    (routine "rt_fbip_ffi_read_f64_vec_into" ((dstv val) (pv val) (nv val)) -> (val)
+      (attrs noguard)
+      (call-void "rt_w1s_chk_cap" 512)
+      (let ((wd i64 (val->i64 dstv)))
+        (if (!= (and wd 7) 5) (tailcall "rt_w1d_err_not_f64v_val" wd))
+        (let* ((ov i64 (- wd 5))
+               (hdr i64 (load i64 (i64->ptr ov) 0)))
+          (if (!= (and hdr 248) 56) (tailcall "rt_w1d_err_not_f64v_val" wd))
+          ;; Validate n == dlen BEFORE any fallback so owned/frozen paths trap identically on OOB.
           (let* ((nchk i64 (call "rt_ffi_val_to_i64" nv))
                  (dlen0 i64 (load i64 (i64->ptr (- wd 5)) 8)))
             (if (or (< nchk 0) (!= nchk dlen0))
               (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_oob")) (ret (nil)))))
-          (if (== (tc-load sandbox) 2)
-            (tailcall "rt_ffi_read_f64_vec" pv nv))
           (let* ((ns i64 (tc-load nursery-start))
                  (ab i64 (tc-load arena-base))
                  (ne i64 (tc-load nursery-end))
@@ -2681,8 +2699,10 @@
           (ret (nil)))))
 
     ;; Builtin (sys-fd-read-ptr fd ptr n): single PAL read retrying EINTR; returns bytes read, 0 on EOF, or -errno.
+    ;; Needs `io` + `ffi`, which Tier-1 never grants: a call inside a sandbox is a capability violation.
     (routine "rt_b_sys_fd_read_ptr" ((fdv val) (pv val) (nv val)) -> (val)
       (attrs noguard)
+      (call-void "rt_w1s_chk_cap" 513)
       (let* ((fd i64 (call "rt_ffi_val_to_i64" fdv))
              (p i64 (call "rt_ffi_val_to_u64" pv))
              (n i64 (call "rt_ffi_val_to_i64" nv)))
@@ -2701,8 +2721,10 @@
           (tailcall "rt_ffi_i64_to_val" r))))
 
     ;; Builtin (sys-fd-read-exact-ptr fd ptr n): loop PAL read retrying EINTR until n bytes read; returns n, 0 on clean EOF, -1 on truncated EOF, or -errno.
+    ;; Needs `io` + `ffi`, which Tier-1 never grants: a call inside a sandbox is a capability violation.
     (routine "rt_b_sys_fd_read_exact_ptr" ((fdv val) (pv val) (nv val)) -> (val)
       (attrs noguard)
+      (call-void "rt_w1s_chk_cap" 513)
       (let* ((fd i64 (call "rt_ffi_val_to_i64" fdv))
              (p i64 (call "rt_ffi_val_to_u64" pv))
              (n i64 (call "rt_ffi_val_to_i64" nv)))
@@ -2728,8 +2750,10 @@
           (tailcall "rt_ffi_i64_to_val" got))))
 
     ;; Builtin (sys-fd-write-ptr fd ptr n): loop PAL write retrying EINTR until all n bytes written; returns n or -errno.
+    ;; Needs `io` + `ffi`, which Tier-1 never grants: a call inside a sandbox is a capability violation.
     (routine "rt_b_sys_fd_write_ptr" ((fdv val) (pv val) (nv val)) -> (val)
       (attrs noguard)
+      (call-void "rt_w1s_chk_cap" 513)
       (let* ((fd i64 (call "rt_ffi_val_to_i64" fdv))
              (p i64 (call "rt_ffi_val_to_u64" pv))
              (n i64 (call "rt_ffi_val_to_i64" nv)))

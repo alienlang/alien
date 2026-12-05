@@ -8658,10 +8658,10 @@ xa_air_rt_w1s_os_io_routines() ->
             [[fdv, val], [nv, val]],
             '->',
             [val],
-            ['call-void', "rt_w1s_chk_cap", 1],
             [
                 'let*',
                 [[fd, i64, [call, "rt_val_to_raw_i64", fdv]], [max_n, i64, [call, "rt_val_to_raw_i64", nv]]],
+                ['call-void', "rt_w1s_chk_cap", ['if', ['u<=', fd, 2], 1, 3]],
                 ['if', ['<', fd, 0], [progn, ['call-void', "rt_w1s_io_err"], [ret, [nil]]]],
                 [
                     'if',
@@ -8711,41 +8711,95 @@ xa_air_rt_w1s_os_io_routines() ->
                 ],
                 [
                     'let*',
-                    [[sz, i64, ['and', ['+', max_n, 4095], -4096]], [buf, i64, [call, "rt_pal_mmap_anon", sz]]],
+                    [[sz, i64, ['and', ['+', max_n, 4095], -4096]], [tc, i64, ['tc-load', base]]],
                     [
                         'if',
-                        ['or', ['<=', buf, 0], ['u>', buf, -4096]],
-                        [progn, ['call-void', "rt_gc_oom"], [ret, [nil]]]
-                    ],
-                    [
-                        'let',
-                        [[r, i64, -4]],
-                        [while, ['==', r, -4], ['set!', r, [call, "rt_pal_read", fd, buf, max_n]]],
-                        [
-                            'if',
-                            ['<', r, 0],
-                            [progn, [call, "rt_pal_munmap", buf, sz], ['call-void', "rt_w1s_io_err"], [ret, [nil]]]
-                        ],
+                        ['==', ['tc-load', sandbox], 2],
                         [
                             'let*',
                             [
-                                [totb, i64, ['and', ['+', ['+', 16, r], 7], -8]],
-                                [raw, i64, [call, "rt_alloc", totb]],
-                                [pp, ptr, ['i64->ptr', raw]]
+                                [used_sb, i64, ['-', ['hp-get'], [load, i64, ['i64->ptr', ['+', tc, 408]], 0]]],
+                                [mlft, i64, [load, i64, ['i64->ptr', ['+', tc, 336]], 0]]
                             ],
-                            [store, i64, pp, 0, ['or', [shl, totb, 8], 248]],
-                            [store, i64, pp, 8, r],
                             [
                                 'if',
-                                ['>', r, 0],
+                                ['or', ['u>', used_sb, mlft], ['u>', sz, ['-', mlft, used_sb]]],
+                                [progn, ['call-void', "rt_sandbox_mem_err"], [ret, [nil]]]
+                            ]
+                        ]
+                    ],
+                    [
+                        'let',
+                        [[buf, i64, [call, "rt_pal_mmap_anon", sz]]],
+                        [
+                            'if',
+                            ['or', ['<=', buf, 0], ['u>', buf, -4096]],
+                            [progn, ['call-void', "rt_gc_oom"], [ret, [nil]]]
+                        ],
+                        [store, i64, ['i64->ptr', ['+', tc, 88]], 0, buf],
+                        [store, i64, ['i64->ptr', ['+', tc, 312]], 0, sz],
+                        [
+                            'let',
+                            [[r, i64, -4]],
+                            [while, ['==', r, -4], ['set!', r, [call, "rt_pal_read", fd, buf, max_n]]],
+                            [
+                                'if',
+                                ['<', r, 0],
                                 [
                                     progn,
-                                    [store, i64, pp, ['-', totb, 8], 0],
-                                    [memcpy, ['i64->ptr', ['+', raw, 16]], ['i64->ptr', buf], r]
+                                    [store, i64, ['i64->ptr', ['+', tc, 88]], 0, 0],
+                                    [store, i64, ['i64->ptr', ['+', tc, 312]], 0, 0],
+                                    [call, "rt_pal_munmap", buf, sz],
+                                    ['call-void', "rt_w1s_io_err"],
+                                    [ret, [nil]]
                                 ]
                             ],
-                            [call, "rt_pal_munmap", buf, sz],
-                            [ret, ['i64->val', ['or', raw, 5]]]
+                            [
+                                'let',
+                                [[totb, i64, ['and', ['+', ['+', 16, r], 7], -8]]],
+                                [
+                                    'if',
+                                    ['==', ['tc-load', sandbox], 2],
+                                    [
+                                        'let*',
+                                        [
+                                            [used_sb, i64, ['-', ['hp-get'], [load, i64, ['i64->ptr', ['+', tc, 408]], 0]]],
+                                            [mlft, i64, [load, i64, ['i64->ptr', ['+', tc, 336]], 0]]
+                                        ],
+                                        [
+                                            'if',
+                                            ['or', ['u>', used_sb, mlft], ['u>', ['+', sz, totb], ['-', mlft, used_sb]]],
+                                            [
+                                                progn,
+                                                [store, i64, ['i64->ptr', ['+', tc, 88]], 0, 0],
+                                                [store, i64, ['i64->ptr', ['+', tc, 312]], 0, 0],
+                                                [call, "rt_pal_munmap", buf, sz],
+                                                ['call-void', "rt_sandbox_mem_err"],
+                                                [ret, [nil]]
+                                            ]
+                                        ]
+                                    ]
+                                ],
+                                [
+                                    'let*',
+                                    [[raw, i64, [call, "rt_alloc", totb]], [pp, ptr, ['i64->ptr', raw]]],
+                                    [store, i64, pp, 0, ['or', [shl, totb, 8], 248]],
+                                    [store, i64, pp, 8, r],
+                                    [
+                                        'if',
+                                        ['>', r, 0],
+                                        [
+                                            progn,
+                                            [store, i64, pp, ['-', totb, 8], 0],
+                                            [memcpy, ['i64->ptr', ['+', raw, 16]], ['i64->ptr', buf], r]
+                                        ]
+                                    ],
+                                    [store, i64, ['i64->ptr', ['+', tc, 88]], 0, 0],
+                                    [store, i64, ['i64->ptr', ['+', tc, 312]], 0, 0],
+                                    [call, "rt_pal_munmap", buf, sz],
+                                    [ret, ['i64->val', ['or', raw, 5]]]
+                                ]
+                            ]
                         ]
                     ]
                 ]
@@ -8757,7 +8811,6 @@ xa_air_rt_w1s_os_io_routines() ->
             [[fdv, val], [buf, val], [offv, val], [lenv, val]],
             '->',
             [val],
-            ['call-void', "rt_w1s_chk_cap", 1],
             [
                 'let*',
                 [
@@ -8765,6 +8818,7 @@ xa_air_rt_w1s_os_io_routines() ->
                     [off, i64, [call, "rt_val_to_raw_i64", offv]],
                     [n, i64, [call, "rt_val_to_raw_i64", lenv]]
                 ],
+                ['call-void', "rt_w1s_chk_cap", ['if', ['u<=', fd, 2], 1, 5]],
                 ['if', ['<', fd, 0], [progn, ['call-void', "rt_w1s_io_err"], [ret, [nil]]]],
                 [
                     'let*',

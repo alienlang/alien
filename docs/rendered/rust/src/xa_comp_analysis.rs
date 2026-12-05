@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 2586 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 2590 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -24163,11 +24163,12 @@ pub fn xa_op_required_cap(hname0: Val) -> Val {
                 }
             }
             115 => {
-                if ((nm == "sys-argv") ||
-                    (nm == "sys-time-ns") ||
-                    (nm == "sys-fd-read-bytes") ||
-                    (nm == "sys-fd-write-bytes")) {
+                if ((nm == "sys-argv") || (nm == "sys-time-ns")) {
                     "io"
+                } else if (nm == "sys-fd-read-bytes") {
+                    "io+fs-ro"
+                } else if (nm == "sys-fd-write-bytes") {
+                    "io+fs-rw"
                 } else if ((nm == "sys-fd-read-ptr") || (nm == "sys-fd-read-exact-ptr") || (nm == "sys-fd-write-ptr")) {
                     "io+ffi"
                 } else if ((nm == "sys-stat") ||
@@ -24232,11 +24233,43 @@ pub fn xa_op_required_cap(hname0: Val) -> Val {
     }
 }
 
-/// A sandbox can never be granted "jit" or "ffi": both escape sandbox containment.
+/// Literal stdio fd test for a raw-fd byte builtin call: the first argument is the fixnum 0, 1 or 2.
+pub fn xa_op_stdio_fd_lit_p(args: Val) -> Val {
+    if pairp(args) {
+        {
+            let a = head(args);
+            (numberp(a) && ((!f64p(a)) && ((a == 0) || ((a == 1) || (a == 2)))))
+        }
+    } else {
+        None
+    }
+}
+
+/// Whether `(nm . args)` is a `sys-fd-read-bytes` / `sys-fd-write-bytes` call on a literal stdin, stdout or stderr fd.
+pub fn xa_op_stdio_fd_call_p(nm: Val, args: Val) -> Val {
+    if ((nm == "sys-fd-read-bytes") || (nm == "sys-fd-write-bytes")) {
+        xa_op_stdio_fd_lit_p(args)
+    } else {
+        None
+    }
+}
+
+/// Call-site capability of builtin `hname0` on `args`: a raw-fd byte call on a literal stdio fd needs only `io`; any other
+/// call or first-class reference keeps `xa-op-required-cap` (`io+fs-ro` / `io+fs-rw` contain `io`, so -O2 only weakens it).
+pub fn xa_op_call_required_cap(hname0: Val, args: Val) -> Val {
+    if al_truthy(xa_op_stdio_fd_call_p(xa_bi_name(hname0), args)) {
+        "io"
+    } else {
+        xa_op_required_cap(hname0)
+    }
+}
+
+/// A sandbox can never be granted "jit" or "ffi" (both escape sandbox containment), nor an unknown or internal composite
+/// token (`io+ffi`): only the single capability names the Tier-1 runtime parser (rt_sb_parse_cap_tok) grants survive.
 pub fn xa_caps_drop_jit(xs: XaCompAnaStrList, acc: XaCompAnaStrList) -> XaCompAnaStrList {
     if xs.is_none() {
         reverse(acc)
-    } else if ((head(xs) == "jit") || (head(xs) == "ffi")) {
+    } else if ((head(xs) == "jit") || (head(xs) == "ffi") || (!al_truthy(xa_cap_name_valid_p(head(xs))))) {
         xa_caps_drop_jit(tail(xs), acc)
     } else {
         xa_caps_drop_jit(tail(xs), cons(head(xs), acc))
@@ -24244,20 +24277,36 @@ pub fn xa_caps_drop_jit(xs: XaCompAnaStrList, acc: XaCompAnaStrList) -> XaCompAn
 }
 
 /// Checks whether a required capability is granted by an allowlist, including hierarchy rules (`fs` implies
-/// `fs-ro`/`fs-rw`).
+/// `fs-ro`/`fs-rw`). A composite requirement (`io+ffi`, `io+fs-ro`, `io+fs-rw`) is always split into its parts first, so a
+/// literal composite token in a caller-supplied allowlist (an `xa-jit-sandbox` caps string) never grants it.
 pub fn xa_cap_allowed_p(reqcap: String, allowed_list: XaCompAnaStrList) -> bool {
-    if al_truthy(xa_str_in_list_p(reqcap, allowed_list)) {
-        true
-    } else if (reqcap == "fs-ro") {
-        al_or(xa_str_in_list_p("fs", allowed_list), || xa_str_in_list_p("fs-rw", allowed_list))
-    } else if (reqcap == "fs-rw") {
-        xa_str_in_list_p("fs", allowed_list)
-    } else if (reqcap == "io+ffi") {
+    if (reqcap == "io+ffi") {
         if al_truthy(xa_str_in_list_p("io", allowed_list)) {
             xa_str_in_list_p("ffi", allowed_list)
         } else {
             None
         }
+    } else if (reqcap == "io+fs-ro") {
+        if al_truthy(xa_str_in_list_p("io", allowed_list)) {
+            al_or(
+                xa_str_in_list_p("fs-ro", allowed_list),
+                || al_or(xa_str_in_list_p("fs", allowed_list), || xa_str_in_list_p("fs-rw", allowed_list))
+            )
+        } else {
+            None
+        }
+    } else if (reqcap == "io+fs-rw") {
+        if al_truthy(xa_str_in_list_p("io", allowed_list)) {
+            al_or(xa_str_in_list_p("fs-rw", allowed_list), || xa_str_in_list_p("fs", allowed_list))
+        } else {
+            None
+        }
+    } else if al_truthy(xa_str_in_list_p(reqcap, allowed_list)) {
+        true
+    } else if (reqcap == "fs-ro") {
+        al_or(xa_str_in_list_p("fs", allowed_list), || xa_str_in_list_p("fs-rw", allowed_list))
+    } else if (reqcap == "fs-rw") {
+        xa_str_in_list_p("fs", allowed_list)
     } else {
         if (reqcap == "fs") {
             if al_truthy(xa_str_in_list_p("fs-ro", allowed_list)) {
@@ -24489,6 +24538,14 @@ pub fn xa_cap_check_form(hd: Val, hname: Val, args: Val, bnd: Val, rem: Val, all
         (hname == "values") ||
         (hname == "with-arena")) {
         xa_cap_check_loop(xa_push_exprs_with(bnd, rem, args), allowed, exts, fnname)
+    } else if (al_truthy(xa_op_stdio_fd_call_p(xa_bi_name(hname), args)) &&
+        (al_truthy(xa_bi_alias_p(hname)) ||
+            ((xa_sb_has_p(hname, bnd)).is_none() && (xa_extern_c_p(hname, exts)).is_none()))) {
+        if al_truthy(xa_cap_allowed_p("io", allowed)) {
+            xa_cap_check_loop(xa_push_exprs_with(bnd, rem, args), allowed, exts, fnname)
+        } else {
+            panic!("{}", concat("Capability error in ", concat(fnname, concat(": ", concat(hname, " requires capability io")))));
+        }
     } else {
         let s1 = xa_push_exprs_with(bnd, rem, args);
         xa_cap_check_loop(cons(cons(hd, bnd), s1), allowed, exts, fnname)
@@ -35892,7 +35949,7 @@ pub fn xa_gtyp_lam_eff_loop(stk: Val, env: Val, state: Val, subst: Val, mask: Va
                     xa_gtyp_lam_eff_loop(xa_push_exprs_with(shad, rem, args), env, state, subst, (mask | xa_cap_one_mask("ffi")), evs)
                 } else {
                     let bn = xa_bi_name(hn);
-                    let rc = xa_op_required_cap(bn);
+                    let rc = xa_op_call_required_cap(bn, args);
                     let hk = xa_fncap_ho_kind(bn);
                     if (hk == 3) {
                         if pairp(args).is_none() {
@@ -50906,6 +50963,20 @@ pub fn xa_o2_pre_cap_guard(hname: Val, cspec: Val) -> Val {
     }
 }
 
+/// `xa-o2-pre-cap-guard` for a direct builtin call, using its call-site capability (`xa-op-call-required-cap`).
+pub fn xa_o2_pre_call_cap_guard(hname: Val, args: Val, cspec: Val) -> Val {
+    if cspec.is_none() {
+        true
+    } else {
+        let rc = xa_op_call_required_cap(hname, args);
+        if ((!rc.is_none()) && (xa_cap_allowed_p(rc, tail(cspec))).is_none()) {
+            panic!("{}", concat("Capability error in codegen: ", concat(hname, concat(" requires capability ", rc))));
+        } else {
+            true
+        }
+    }
+}
+
 /// Validates `let`/`let*` binding lists are proper lists of 2-element `(sym expr)` pairs during `-O2` precheck.
 pub fn xa_o2_pre_let_bnds_ok_p(bnds: Val) -> Val {
     if bnds.is_none() {
@@ -51047,7 +51118,7 @@ pub fn xa_o2_pre_check_call(hn: Val, args: Val, argc: Val, lex: Val, rem: Val, f
             let bn = xa_bi_name(hn);
             let binfo = xa_builtin_info(bn);
             if binfo.is_none().is_none() {
-                let _cg = xa_o2_pre_cap_guard(bn, cspec);
+                let _cg = xa_o2_pre_call_cap_guard(bn, args, cspec);
                 let _ac = xa_arity_check(bn, xa_builtin_arity_range(bn, head(binfo)), argc);
                 xa_o2_pre_loop(xa_push_exprs_with(lex, rem, args), funs, globs, cspec, intop)
             } else if ((hn == "t") || (hn == "nil")) {
@@ -52380,9 +52451,9 @@ pub fn xa_o2_function_single_ret_p(callee: Val, funs: Val, globs: Val, retcnts: 
 }
 
 /// Maps one capability name to its bitmask (`io`=1, `fs-ro`=2, `fs-rw`=4, `fs`=6, `net`=8, `exec`=16,
-/// `actors`=32, `jit`=64, `try`=128, `dyn`=256, `ffi`=512).
+/// `actors`=32, `jit`=64, `try`=128, `dyn`=256, `ffi`=512; composites `io+ffi`, `io+fs-ro`, `io+fs-rw` OR theirs).
 pub fn xa_cap_one_mask(c: Val) -> Val {
-    xa_str_case(c, "io"(1), "fs-ro"(2), "fs-rw"(4), "fs"(6), "net"(8), "exec"(16), "actors"(32), "jit"(64), "try"(128), "dyn"(256), "ffi"(512), "io+ffi"(513), t(0))
+    xa_str_case(c, "io"(1), "fs-ro"(2), "fs-rw"(4), "fs"(6), "net"(8), "exec"(16), "actors"(32), "jit"(64), "try"(128), "dyn"(256), "ffi"(512), "io+ffi"(513), "io+fs-ro"(3), "io+fs-rw"(5), t(0))
 }
 
 /// Folds a list of capability names into a combined capability bitmask.
@@ -53918,7 +53989,7 @@ pub fn xa_fncap_scan_call(hn: Val, args: Val, bnd: Val, rem: Val, funs: Val, st:
                 } else {
                     s1
                 };
-                xa_fncap_scan_loop(s2, funs, xa_fncap_st_cap(st, xa_op_required_cap(hn)), effctx)
+                xa_fncap_scan_loop(s2, funs, xa_fncap_st_cap(st, xa_op_call_required_cap(hn, args)), effctx)
             }
         }
     }

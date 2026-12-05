@@ -759,6 +759,10 @@ pub fn xa_air_cap_bit(name: String) -> i64 {
         512
     } else if (name == "io+ffi") {
         513
+    } else if (name == "io+fs-ro") {
+        3
+    } else if (name == "io+fs-rw") {
+        5
     } else {
         0
     }

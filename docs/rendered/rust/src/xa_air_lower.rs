@@ -3033,9 +3033,9 @@ pub fn xa_air_l_rt_builtin_hi(hn: Val) -> Val {
     } else if (hn == "sys-fd-write-ptr") {
         vec![3, 3, "rt_b_sys_fd_write_ptr", "io+ffi"]
     } else if (hn == "sys-fd-read-bytes") {
-        vec![2, 2, "rt_b_sys_fd_read_bytes", "io"]
+        vec![2, 2, "rt_b_sys_fd_read_bytes", "io+fs-ro"]
     } else if (hn == "sys-fd-write-bytes") {
-        vec![4, 4, "rt_b_sys_fd_write_bytes", "io"]
+        vec![4, 4, "rt_b_sys_fd_write_bytes", "io+fs-rw"]
     } else if (hn == "write-file") {
         vec![2, 2, "rt_b_write_file", "fs-rw"]
     } else if (hn == "write-stdout") {
@@ -4965,7 +4965,7 @@ pub fn xa_air_l_plan_builtin_opts(fn_name: Val, argc: Val, args: Val, env: Val, 
         let mn = nth(0, bi);
         let mx = nth(1, bi);
         let rtn = nth(2, bi);
-        let cap0 = nth(3, bi);
+        let cap0 = (if al_truthy(xa_op_stdio_fd_call_p(fn_name, args)) { "io" } else { nth(3, bi) });
         let cap = if ((cap0 == "dyn") &&
                 (al_truthy(pure_clo_ok) ||
                     (pairp(args) && al_truthy(xa_air_l_direct_callee_p(head(args), env, fn_sigs))))) {
@@ -7537,7 +7537,12 @@ pub fn xa_air_l_eval_call_planned(hd: Val, hn: Val, argc: Val, args: Val, env: V
             } else if ((al_eq(tag, sym("prim-h")) || al_eq(tag, sym("prim-call-rt"))) &&
                 ((argc == 3) || al_truthy(string_eq_at(xa_bi_name(hn), 0, "strbuf-"))) &&
                 (!(xa_air_l_fbip_upd_lbl(hn, args, env, st)).is_none())) {
-                xa_air_l_eval_args(args, env, sym("prim-call-rt"), vec![xa_air_l_fbip_upd_lbl(hn, args, env, st), None, in_tail, want_mv], kstk, st)
+                xa_air_l_eval_args(args, env, sym("prim-call-rt"), vec![
+                    xa_air_l_fbip_upd_lbl(hn, args, env, st),
+                    (if al_eq(tag, sym("prim-call-rt")) { nth(1, data) } else { None }),
+                    in_tail,
+                    want_mv
+                ], kstk, st)
             } else if (al_eq(tag, sym("prim-call-rt")) &&
                 (nth(0, data) == "rt_b_send") &&
                 (argc == 2) &&
@@ -7699,7 +7704,8 @@ pub fn xa_air_l_uniq_upd_idx(bn: Val, argc: Val) -> Val {
             (bn == "i32-vec-set") ||
             (bn == "u8-vec-set") ||
             (bn == "u8-vec-copy-str") ||
-            (bn == "map-put"))) {
+            (bn == "map-put") ||
+            (bn == "ffi-read-f64-vec-into!"))) {
         0
     } else {
         -1
@@ -7780,6 +7786,12 @@ pub fn xa_air_l_fbip_upd_lbl(hn: Val, args: Val, env: Val, st: Val) -> Val {
     } else if (bn == "u8-vec-copy-str") {
         if (xa_air_l_uniq_expr_base(head(args), env, st) == "u8-vec") {
             "rt_fbip_u8_vec_copy_str"
+        } else {
+            None
+        }
+    } else if (bn == "ffi-read-f64-vec-into!") {
+        if (xa_air_l_uniq_expr_base(head(args), env, st) == "f64-vec") {
+            "rt_fbip_ffi_read_f64_vec_into"
         } else {
             None
         }

@@ -1850,8 +1850,8 @@
     ((equal hn "sys-fd-read-ptr")  (list 3 3  "rt_b_sys_fd_read_ptr" "io+ffi"))
     ((equal hn "sys-fd-read-exact-ptr") (list 3 3 "rt_b_sys_fd_read_exact_ptr" "io+ffi"))
     ((equal hn "sys-fd-write-ptr") (list 3 3  "rt_b_sys_fd_write_ptr" "io+ffi"))
-    ((equal hn "sys-fd-read-bytes") (list 2 2 "rt_b_sys_fd_read_bytes" "io"))
-    ((equal hn "sys-fd-write-bytes") (list 4 4 "rt_b_sys_fd_write_bytes" "io"))
+    ((equal hn "sys-fd-read-bytes") (list 2 2 "rt_b_sys_fd_read_bytes" "io+fs-ro"))
+    ((equal hn "sys-fd-write-bytes") (list 4 4 "rt_b_sys_fd_write_bytes" "io+fs-rw"))
     ((equal hn "write-file")       (list 2 2  "rt_b_write_file" "fs-rw"))
     ((equal hn "write-stdout")     (list 1 1  "rt_b_write_stdout" "io"))
     ((equal hn "xa-try")           (list 1 1  "rt_b_xa_try" "try"))
@@ -3394,7 +3394,8 @@
             (mn (nth 0 bi))
             (mx (nth 1 bi))
             (rtn (nth 2 bi))
-            (cap0 (nth 3 bi))
+            ;; A raw-fd byte call on a literal stdio fd carries `io`, exactly like its call-site effect check.
+            (cap0 (if (xa-op-stdio-fd-call-p fn-name args) "io" (nth 3 bi)))
             (cap (if (and (equal cap0 "dyn")
                           (or pure-clo-ok
                               (and (pairp args) (xa-air-l-direct-callee-p (car args) env fn-sigs))))
@@ -5334,12 +5335,13 @@
                   (r (xa-air-l-emit1 "tv" "val" "l.load"
                        (list (list 'imm-type "val") (list 'var vn) (list 'imm-i (fx+ 11 (fx* 8 slot)))) st)))
              (xa-air-l-return (list 'ok (car r)) in-tail want-mv kstk (cdr r))))
-          ;; `!T` uniqueness: an update of a uniquely owned container writes in place
+          ;; `!T` uniqueness: an update of a uniquely owned container writes in place (an `ffi-*` updater keeps its cap)
           ((and (or (eq tag 'prim-h) (eq tag 'prim-call-rt))
                 (or (fx= argc 3) (string-eq-at (xa-bi-name hn) 0 "strbuf-"))
                 (not (null (xa-air-l-fbip-upd-lbl hn args env st))))
            (xa-air-l-eval-args args env 'prim-call-rt
-             (list (xa-air-l-fbip-upd-lbl hn args env st) nil in-tail want-mv) kstk st))
+             (list (xa-air-l-fbip-upd-lbl hn args env st) (if (eq tag 'prim-call-rt) (nth 1 data) nil) in-tail want-mv)
+             kstk st))
           ;; `!T` linear send: a uniquely owned packed i64/f64 vector message marks the call as an ownership move
           ((and (eq tag 'prim-call-rt)
                 (equal (nth 0 data) "rt_b_send")
@@ -5448,7 +5450,7 @@
     ((and (fx= argc 3)
           (or (equal bn "put") (equal bn "vec-set") (equal bn "i64-vec-set") (equal bn "f64-vec-set")
               (equal bn "f32-vec-set") (equal bn "i32-vec-set") (equal bn "u8-vec-set") (equal bn "u8-vec-copy-str")
-              (equal bn "map-put")))
+              (equal bn "map-put") (equal bn "ffi-read-f64-vec-into!")))
      0)
     (t -1)))
 
@@ -5499,6 +5501,9 @@
        (if (null (xa-air-l-uniq-expr-base (nth 2 args) env st)) nil "rt_fbip_f64_vec_axpy"))
       ((equal bn "u8-vec-copy-str")
        (if (equal (xa-air-l-uniq-expr-base (car args) env st) "u8-vec") "rt_fbip_u8_vec_copy_str" nil))
+      ;; Only a uniquely owned !f64-vec destination is overwritten in place; a shared one gets a fresh copy.
+      ((equal bn "ffi-read-f64-vec-into!")
+       (if (equal (xa-air-l-uniq-expr-base (car args) env st) "f64-vec") "rt_fbip_ffi_read_f64_vec_into" nil))
       ((not (or (equal bn "vec-set") (equal bn "i64-vec-set") (equal bn "f64-vec-set") (equal bn "f32-vec-set")
                 (equal bn "i32-vec-set") (equal bn "u8-vec-set") (equal bn "map-put")))
        nil)

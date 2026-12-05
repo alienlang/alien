@@ -833,6 +833,10 @@ function xaAirCapBit(name) {
     return 512n;
   } else if (al_equal(name, "io+ffi")) {
     return 513n;
+  } else if (al_equal(name, "io+fs-ro")) {
+    return 3n;
+  } else if (al_equal(name, "io+fs-rw")) {
+    return 5n;
   } else {
     return 0n;
   }

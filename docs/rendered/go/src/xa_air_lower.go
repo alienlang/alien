@@ -3304,9 +3304,9 @@ func xaAirLRtBuiltinHi(hn any) any {
 	} else if alEqual(hn, "sys-fd-write-ptr") {
 		return []any{3, 3, "rt_b_sys_fd_write_ptr", "io+ffi"}
 	} else if alEqual(hn, "sys-fd-read-bytes") {
-		return []any{2, 2, "rt_b_sys_fd_read_bytes", "io"}
+		return []any{2, 2, "rt_b_sys_fd_read_bytes", "io+fs-ro"}
 	} else if alEqual(hn, "sys-fd-write-bytes") {
-		return []any{4, 4, "rt_b_sys_fd_write_bytes", "io"}
+		return []any{4, 4, "rt_b_sys_fd_write_bytes", "io+fs-rw"}
 	} else if alEqual(hn, "write-file") {
 		return []any{2, 2, "rt_b_write_file", "fs-rw"}
 	} else if alEqual(hn, "write-stdout") {
@@ -6002,7 +6002,7 @@ func xaAirLPlanBuiltinOpts(fnName any, argc any, args any, env any, fnSigs any, 
 		mn := nth(0, bi)
 		mx := nth(1, bi)
 		rtn := nth(2, bi)
-		cap0 := nth(3, bi)
+		cap0 := func() any { if alTruthy(xaOpStdioFdCallP(fnName, args)) { return "io" }; return nth(3, bi) }()
 		cap_2 := func() any {
 			if (alEqual(cap0, "dyn") &&
 				(alTruthy(pureCloOk) ||
@@ -9560,7 +9560,12 @@ func xaAirLEvalCallPlanned(hd any, hn any, argc any, args any, env any, fnSigs a
 					args,
 					env,
 					alSym("prim-call-rt"),
-					[]any{xaAirLFbipUpdLbl(hn, args, env, st), nil, inTail, wantMv},
+					[]any{
+						xaAirLFbipUpdLbl(hn, args, env, st),
+						func() any { if alEq(tag, alSym("prim-call-rt")) { return nth(1, data) }; return nil }(),
+						inTail,
+						wantMv,
+					},
 					kstk,
 					st,
 				)
@@ -9751,7 +9756,8 @@ func xaAirLUniqUpdIdx(bn any, argc any) any {
 			alEqual(bn, "i32-vec-set") ||
 			alEqual(bn, "u8-vec-set") ||
 			alEqual(bn, "u8-vec-copy-str") ||
-			alEqual(bn, "map-put"))) {
+			alEqual(bn, "map-put") ||
+			alEqual(bn, "ffi-read-f64-vec-into!"))) {
 		return 0
 	} else {
 		return -1
@@ -9832,6 +9838,12 @@ func xaAirLFbipUpdLbl(hn any, args any, env any, st any) any {
 	} else if alEqual(bn, "u8-vec-copy-str") {
 		if alEqual(xaAirLUniqExprBase(alHead(args), env, st), "u8-vec") {
 			return "rt_fbip_u8_vec_copy_str"
+		} else {
+			return nil
+		}
+	} else if alEqual(bn, "ffi-read-f64-vec-into!") {
+		if alEqual(xaAirLUniqExprBase(alHead(args), env, st), "f64-vec") {
+			return "rt_fbip_ffi_read_f64_vec_into"
 		} else {
 			return nil
 		}

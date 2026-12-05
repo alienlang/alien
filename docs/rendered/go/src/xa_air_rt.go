@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 325 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 326 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -19591,13 +19591,52 @@ func xaAirRtEmitTailGuardX64Onto(acc any) any {
 	)
 }
 
-// Predicate excluding --lib/PAL/FFI routines from the static zero-libc ELF64 JIT symbol table.
+// Raw-pointer FD builtins (`sys-fd-read-ptr`, `sys-fd-read-exact-ptr`, `sys-fd-write-ptr`, which need `io` + `ffi`):
+// their entry routines and builtin closures.
+func xaAirRtRawFdPtrSymP(s any) any {
+	return (alEqual(s, "rt_b_sys_fd_read_ptr") ||
+		alEqual(s, "rt_b_sys_fd_read_exact_ptr") ||
+		alEqual(s, "rt_b_sys_fd_write_ptr") ||
+		alEqual(s, "rt_clo_sys_fd_read_ptr") ||
+		alEqual(s, "rt_clo_sys_fd_read_exact_ptr") ||
+		alEqual(s, "rt_clo_sys_fd_write_ptr"))
+}
+
+// Predicate excluding --lib/PAL/FFI routines from the static zero-libc ELF64 JIT symbol table. JIT units, Tier-1
+// sandboxes included, are never granted `ffi`, so nothing that touches raw memory is linkable from one: `rt_ffi_*`,
+// the in-place `rt_fbip_ffi_*`, the `rt_clo_ffi_*` builtin closures and the raw-pointer `sys-fd-*-ptr` symbols.
 func xaAirRtJitSkipKeyP(s any) any {
-	return (stringp(s) &&
-		(((alLen(s) >= 7) && alEqual(alSub(s, 0, 7), "rt_lib_")) ||
-			((alLen(s) >= 7) && alEqual(alSub(s, 0, 7), "rt_pal_")) ||
-			((alLen(s) >= 7) && alEqual(alSub(s, 0, 7), "rt_ffi_")) ||
-			alEqual(s, "rt_init_main_tc")))
+	return alAnd(
+		stringp(s),
+		func() any {
+			return alOr(
+				((alLen(s) >= 7) && alEqual(alSub(s, 0, 7), "rt_lib_")),
+				func() any {
+					return alOr(
+						((alLen(s) >= 7) && alEqual(alSub(s, 0, 7), "rt_pal_")),
+						func() any {
+							return alOr(
+								((alLen(s) >= 7) && alEqual(alSub(s, 0, 7), "rt_ffi_")),
+								func() any {
+									return alOr(
+										((alLen(s) >= 12) && alEqual(alSub(s, 0, 12), "rt_fbip_ffi_")),
+										func() any {
+											return alOr(
+												((alLen(s) >= 11) && alEqual(alSub(s, 0, 11), "rt_clo_ffi_")),
+												func() any {
+													return alOr(xaAirRtRawFdPtrSymP(s), func() any { return alEqual(s, "rt_init_main_tc") })
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
 }
 
 // Tail-recursively filters out --lib/PAL/FFI symbols from the static JIT symbol list.
@@ -19738,7 +19777,7 @@ func xaAirRtJitSymsFrom(lmap any) any {
 	}
 	all := xaAppendFast(
 		xaAirRtJitFilterKeys(mapKeys(lmap), nil),
-		xaAppendFast(tramps, xaAppendFast(globals, mapKeys(bclo))),
+		xaAppendFast(tramps, xaAppendFast(globals, xaAirRtJitFilterKeys(mapKeys(bclo), nil))),
 	)
 	return xaAirRtJitSymsDedup(all, map[any]any{}, nil)
 }

@@ -7123,6 +7123,7 @@ def xa_air_rt_pal_ffi_routines():
             sym("->"),
             [sym("val")],
             [sym("attrs"), sym("noguard")],
+            [sym("call-void"), "rt_w1s_chk_cap", 512],
             [
                 sym("let*"),
                 [
@@ -7146,11 +7147,6 @@ def xa_air_rt_pal_ffi_routines():
                         [sym("call-void"), "rt_ffi_trap_msg", [sym("data"), "rt_d_ffi_oob"]],
                         [sym("ret"), [None]]
                     ]
-                ],
-                [
-                    sym("if"),
-                    [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
-                    [sym("call-void"), "rt_w1d_sb_charge", [sym("+"), [sym("shr"), sym("n"), 6], 1]]
                 ],
                 [
                     sym("let*"),
@@ -7182,6 +7178,54 @@ def xa_air_rt_pal_ffi_routines():
             sym("->"),
             [sym("val")],
             [sym("attrs"), sym("noguard")],
+            [sym("call-void"), "rt_w1s_chk_cap", 512],
+            [
+                sym("let"),
+                [[sym("wd"), sym("i64"), [sym("val->i64"), sym("dstv")]]],
+                [
+                    sym("if"),
+                    [sym("!="), [sym("and"), sym("wd"), 7], 5],
+                    [sym("tailcall"), "rt_w1d_err_not_f64v_val", sym("wd")]
+                ],
+                [
+                    sym("let*"),
+                    [
+                        [sym("ov"), sym("i64"), [sym("-"), sym("wd"), 5]],
+                        [sym("hdr"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ov")], 0]]
+                    ],
+                    [
+                        sym("if"),
+                        [sym("!="), [sym("and"), sym("hdr"), 248], 56],
+                        [sym("tailcall"), "rt_w1d_err_not_f64v_val", sym("wd")]
+                    ],
+                    [
+                        sym("let*"),
+                        [
+                            [sym("nchk"), sym("i64"), [sym("call"), "rt_ffi_val_to_i64", sym("nv")]],
+                            [sym("dlen0"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ov")], 8]]
+                        ],
+                        [
+                            sym("if"),
+                            [sym("or"), [sym("<"), sym("nchk"), 0], [sym("!="), sym("nchk"), sym("dlen0")]],
+                            [
+                                sym("progn"),
+                                [sym("call-void"), "rt_ffi_trap_msg", [sym("data"), "rt_d_ffi_oob"]],
+                                [sym("ret"), [None]]
+                            ]
+                        ]
+                    ],
+                    [sym("tailcall"), "rt_ffi_read_f64_vec", sym("pv"), sym("nv")]
+                ]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_fbip_ffi_read_f64_vec_into",
+            [[sym("dstv"), sym("val")], [sym("pv"), sym("val")], [sym("nv"), sym("val")]],
+            sym("->"),
+            [sym("val")],
+            [sym("attrs"), sym("noguard")],
+            [sym("call-void"), "rt_w1s_chk_cap", 512],
             [
                 sym("let"),
                 [[sym("wd"), sym("i64"), [sym("val->i64"), sym("dstv")]]],
@@ -7220,11 +7264,6 @@ def xa_air_rt_pal_ffi_routines():
                                 [sym("ret"), [None]]
                             ]
                         ]
-                    ],
-                    [
-                        sym("if"),
-                        [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
-                        [sym("tailcall"), "rt_ffi_read_f64_vec", sym("pv"), sym("nv")]
                     ],
                     [
                         sym("let*"),
@@ -7572,6 +7611,7 @@ def xa_air_rt_pal_ffi_routines():
             sym("->"),
             [sym("val")],
             [sym("attrs"), sym("noguard")],
+            [sym("call-void"), "rt_w1s_chk_cap", 513],
             [
                 sym("let*"),
                 [
@@ -7619,6 +7659,7 @@ def xa_air_rt_pal_ffi_routines():
             sym("->"),
             [sym("val")],
             [sym("attrs"), sym("noguard")],
+            [sym("call-void"), "rt_w1s_chk_cap", 513],
             [
                 sym("let*"),
                 [
@@ -7694,6 +7735,7 @@ def xa_air_rt_pal_ffi_routines():
             sym("->"),
             [sym("val")],
             [sym("attrs"), sym("noguard")],
+            [sym("call-void"), "rt_w1s_chk_cap", 513],
             [
                 sym("let*"),
                 [

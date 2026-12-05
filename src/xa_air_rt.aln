@@ -7317,12 +7317,23 @@
     (label ".Lrt_tg_ok")
     (ret)))
 
-;; Predicate excluding --lib/PAL/FFI routines from the static zero-libc ELF64 JIT symbol table.
+;; Raw-pointer FD builtins (`sys-fd-read-ptr`, `sys-fd-read-exact-ptr`, `sys-fd-write-ptr`, which need `io` + `ffi`):
+;; their entry routines and builtin closures.
+(def xa-air-rt-raw-fd-ptr-sym-p (s)
+  (or (equal s "rt_b_sys_fd_read_ptr") (equal s "rt_b_sys_fd_read_exact_ptr") (equal s "rt_b_sys_fd_write_ptr")
+      (equal s "rt_clo_sys_fd_read_ptr") (equal s "rt_clo_sys_fd_read_exact_ptr") (equal s "rt_clo_sys_fd_write_ptr")))
+
+;; Predicate excluding --lib/PAL/FFI routines from the static zero-libc ELF64 JIT symbol table. JIT units, Tier-1
+;; sandboxes included, are never granted `ffi`, so nothing that touches raw memory is linkable from one: `rt_ffi_*`,
+;; the in-place `rt_fbip_ffi_*`, the `rt_clo_ffi_*` builtin closures and the raw-pointer `sys-fd-*-ptr` symbols.
 (def xa-air-rt-jit-skip-key-p (s)
   (and (stringp s)
        (or (and (fx>= (len s) 7) (equal (sub s 0 7) "rt_lib_"))
            (and (fx>= (len s) 7) (equal (sub s 0 7) "rt_pal_"))
            (and (fx>= (len s) 7) (equal (sub s 0 7) "rt_ffi_"))
+           (and (fx>= (len s) 12) (equal (sub s 0 12) "rt_fbip_ffi_"))
+           (and (fx>= (len s) 11) (equal (sub s 0 11) "rt_clo_ffi_"))
+           (xa-air-rt-raw-fd-ptr-sym-p s)
            (equal s "rt_init_main_tc"))))
 
 ;; Tail-recursively filters out --lib/PAL/FFI symbols from the static JIT symbol list.
@@ -7373,7 +7384,7 @@
                         "rt_has_avx2_fma" "rt_has_sha_ni"))
          (all (xa-append-fast (xa-air-rt-jit-filter-keys (map-keys lmap) nil)
                 (xa-append-fast tramps
-                  (xa-append-fast globals (map-keys bclo))))))
+                  (xa-append-fast globals (xa-air-rt-jit-filter-keys (map-keys bclo) nil))))))
     (xa-air-rt-jit-syms-dedup all (map) nil)))
 
 ;; Returns the full deduplicated JIT runtime symbol table derived from the full merged label map.

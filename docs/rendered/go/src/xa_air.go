@@ -916,6 +916,10 @@ func xaAirCapBit(name string) int64 {
 		return 512
 	} else if alEqual(name, "io+ffi") {
 		return 513
+	} else if alEqual(name, "io+fs-ro") {
+		return 3
+	} else if alEqual(name, "io+fs-rw") {
+		return 5
 	} else {
 		return 0
 	}
