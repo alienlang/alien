@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 926 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 930 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1016,11 +1016,10 @@ def xa_air_l_pad_vals_loop(vns, target_n, st, acc):
 # Map a canonical lowercase type annotation name (e.g. `i64`, `str`, `fn`) to its AIR runtime guard kind.
 def xa_air_l_guard_kind_sym(s):
     low = string_downcase(s)
-    if (al_equal(low, "i64") or
-        al_equal(low, "int") or
-        al_equal(low, "fixnum") or
-        al_equal(low, "fix")):
+    if (al_equal(low, "i64") or al_equal(low, "fixnum") or al_equal(low, "fix")):
         return "fix"
+    elif (al_equal(low, "int") or al_equal(low, "integer")):
+        return "int"
     elif (al_equal(low, "num") or al_equal(low, "number")):
         return "number"
     elif (al_equal(low, "str") or al_equal(low, "string")):
@@ -2368,8 +2367,15 @@ def xa_air_l_quote_eval(qval, st):
     else:
         return xa_air_l_emit_nil(st)
 
-# Map a single-argument type predicate builtin (e.g. `pairp`, `f64p`) to its AIR `h.is` kind name. `__xa_fixp` is
-# the fixnum test that only compiler-synthesized guards use (user code cannot name `__xa_` operators).
+# Builtins the lowerer only ever expands inline, so they carry no `rt_clo_*` closure to reference as a value.
+# `fixnump` is the whole list: it compiles to one `h.is fix` tag test on x86-64 and on AArch64 alike and
+# deliberately owns no runtime routine, so naming it as a value is rejected with a message that says so.
+def xa_air_l_inline_only_builtin_p(bnm):
+    return al_equal(bnm, "fixnump")
+
+# Map a single-argument type predicate builtin (e.g. `pairp`, `f64p`) to its AIR `h.is` kind name. `fixnump`
+# and the compiler-synthesized `__xa_fixp` (user code cannot name `__xa_` operators) share the one-op `fix`
+# tag test, so `fixnump` needs no runtime routine and no x86-64 template entry of its own.
 def xa_air_l_pred_kind(hn):
     if al_equal(hn, "pairp"):
         return "pair"
@@ -2403,7 +2409,7 @@ def xa_air_l_pred_kind(hn):
         return "u8-vec"
     elif al_equal(hn, "futurep"):
         return "future"
-    elif al_equal(hn, "__xa_fixp"):
+    elif (al_equal(hn, "fixnump") or al_equal(hn, "__xa_fixp")):
         return "fix"
     else:
         return None
@@ -2939,14 +2945,18 @@ def xa_air_l_apply_refine(bname, ref_info, env, st):
         return cons(env, st)
 
 # Emit `h.check` runtime guards for each non-nil parameter guard slot on a self-tail-call edge so
-# recursive iterations enforce declared scalar parameter types identically to function entry.
+# recursive iterations enforce declared scalar parameter types identically to function entry. A descriptor
+# with no single AIR kind (the `int` union) re-enforces through the same member chain function entry uses.
 def xa_air_l_apply_pguards_loop(vnames, pguards, st, acc):
     if ((vnames is None) or (pguards is None)):
         return cons(xa_rev_prepend(acc, vnames), st)
     elif (head(pguards) is None):
         return xa_air_l_apply_pguards_loop(tail(vnames), tail(pguards), st, cons(head(vnames), acc))
+    elif stringp(xa_air_l_gk_expand(head(pguards))):
+        r = xa_air_l_emit1("pg", "val", "h.check", [[sym("imm-kind"), xa_air_l_gk_expand(head(pguards))], [sym("var"), head(vnames)]], st)
+        return xa_air_l_apply_pguards_loop(tail(vnames), tail(pguards), tail(r), cons(head(r), acc))
     else:
-        r = xa_air_l_emit1("pg", "val", "h.check", [[sym("imm-kind"), head(pguards)], [sym("var"), head(vnames)]], st)
+        r = xa_air_l_emit_one_retguard_nonopt(head(vnames), xa_air_l_gk_expand(head(pguards)), st)
         return xa_air_l_apply_pguards_loop(tail(vnames), tail(pguards), tail(r), cons(head(r), acc))
 
 # Build a plain conditional `br` terminator without mutable-variable block arguments for local guard checks.
@@ -3121,7 +3131,8 @@ def xa_air_l_emit_struct_retguard(v, gk, bok0, bfail, st):
 
 # Emit one non-optional return-type guard (scalar `h.check`, boxed/raw struct, ADT, `pvec`, `tup`, or `(or ...)`
 # union) on `v`; a nested `(opt ...)` descriptor goes back through the nullable wrapper.
-def xa_air_l_emit_one_retguard_nonopt(v, gk, st):
+def xa_air_l_emit_one_retguard_nonopt(v, gk0, st):
+    gk = xa_air_l_gk_expand(gk0)
     if stringp(gk):
         return xa_air_l_emit1("rg", "val", "h.check", [[sym("imm-kind"), gk], [sym("var"), v]], st)
     elif al_truthy(xa_air_l_gk_or_p(gk)):
@@ -3147,6 +3158,29 @@ def xa_air_l_emit_one_retguard_nonopt(v, gk, st):
 # True for a union guard descriptor `(cons 'or members)`: the value must satisfy at least one member.
 def xa_air_l_gk_or_p(gk):
     return (pairp(gk) and al_eq(head(gk), sym("or")))
+
+# True for the `int` guard descriptor (spelled `int` or `integer` in source): the Alien integer type, whose
+# values are the 61-bit tagged fixnums and the heap BigInts alike, never an `f64`. It is kept as a descriptor
+# string rather than an AIR kind because no single header kind covers both representations, so the closed-world
+# analysis can still reason about it while `xa-air-l-gk-expand` turns it into a test at every emission site.
+def xa_air_l_gk_int_p(gk):
+    return (stringp(gk) and (al_equal(gk, "int") or al_equal(gk, "integer")))
+
+# Expand a scalar guard descriptor into one an emitter can lower directly: `int` becomes the `(or fix bigint)`
+# union matching `integerp` (a BigInt argument must never trap), `num` the `number` kind matching `numberp`
+# (fixnum, BigInt or `f64`), and every other descriptor passes through untouched. Both expansions use only
+# kinds `h.is` already lowers, so x86-64 and AArch64, `-O1` and `-O2` enforce the identical test.
+def xa_air_l_gk_expand(gk):
+    if al_truthy(xa_air_l_gk_int_p(gk)):
+        return [sym("or"), "fix", "bigint"]
+    elif (stringp(gk) and al_equal(gk, "num")):
+        return "number"
+    else:
+        return gk
+
+# True for the kinds the `int` guard accepts: a tagged fixnum or a heap BigInt (never `f64`).
+def xa_air_l_int_kind_p(k):
+    return (al_equal(k, "fix") or al_equal(k, "bigint"))
 
 # True for the head symbol of a composite guard descriptor, so a descriptor carried as the cdr of a dotted
 # `(cons 'opt inner)` is recognized as the whole inner descriptor and never read as a one-element list.
@@ -3213,7 +3247,8 @@ def xa_air_l_emit_opt_test_br(v, inner, bok, bfail, st):
 
 # Emit one guard descriptor as a test on `v` branching to `bok` (passes) or `bfail` (fails), never trapping:
 # the building block union members chain through. An unrecognized descriptor jumps to `bok` (no check).
-def xa_air_l_emit_guard_test_br(v, gk, bok, bfail, st):
+def xa_air_l_emit_guard_test_br(v, gk0, bok, bfail, st):
+    gk = xa_air_l_gk_expand(gk0)
     if al_equal(gk, 1):
         return xa_air_l_emit_kind_test_br(v, "fix", bok, bfail, st)
     elif stringp(gk):
@@ -3398,6 +3433,8 @@ def xa_air_l_tail_retguard_kind(st):
             if (g0 is None):
                 return "any"
             elif al_equal(g0, "strbuf"):
+                return sym("unsupported")
+            elif al_truthy(xa_air_l_gk_int_p(g0)):
                 return sym("unsupported")
             elif stringp(g0):
                 return g0
@@ -4404,7 +4441,7 @@ def xa_air_l_finish_args(tag, data, vnames, env, kstk, st):
             return xa_air_l_return([sym("ok"), head(b)], in_tail, want_mv, kstk, tail(b))
         elif al_num_eq(retcnt, 1):
             rg0 = (head(callee_rg) if (pairp(callee_rg) and (tail(callee_rg) is None)) else None)
-            rfact = (("fix" if al_equal(rg0, "fix") else (["kind", rg0] if (not (xa_air_kind_info(rg0) is None)) else None)) if stringp(rg0) else ((["kind", "vec"] if (al_eq(head(rg0), sym("tup")) or
+            rfact = (("fix" if al_equal(rg0, "fix") else (None if al_truthy(xa_air_l_gk_int_p(rg0)) else (["kind", rg0] if (not (xa_air_kind_info(rg0) is None)) else None))) if stringp(rg0) else ((["kind", "vec"] if (al_eq(head(rg0), sym("tup")) or
                 al_eq(head(rg0), sym("struct")) or
                 al_eq(head(rg0), sym("adt")) or
                 al_eq(head(rg0), sym("pvec"))) else (["kind", nth(1, rg0)] if al_eq(head(rg0), sym("tvec")) else (["kind", "raw-f64-struct"] if al_eq(head(rg0), sym("raw-f64-struct")) else (["kind", "raw-i64-struct"] if al_eq(head(rg0), sym("raw-i64-struct")) else None)))) if pairp(rg0) else None))
@@ -7335,6 +7372,11 @@ def xa_air_l_eval(expr, env, in_tail, want_mv, kstk, st):
             st0 = xa_air_l_st_add_cap(st, fcaps)
             r = xa_air_l_emit1_attrs("clo", "val", "h.clo.new", [[sym("imm-sym"), nm]], attrs, st0)
             return xa_air_l_return([sym("ok"), head(r)], in_tail, want_mv, kstk, tail(r))
+        elif (al_truthy(xa_air_l_builtin_sym_p(bnm)) and al_truthy(xa_air_l_inline_only_builtin_p(bnm))):
+            return xa_air_l_cont([
+                sym("err"),
+                ("Builtin " + (bnm + (" has no first-class value; call it directly, as (" + (bnm + " x)"))))
+            ], kstk, st)
         elif al_truthy(xa_air_l_builtin_sym_p(bnm)):
             bi = xa_air_l_rt_builtin(bnm)
             cap0 = (xa_op_required_cap(bnm) if (bi is None) else nth(3, bi))
@@ -8424,17 +8466,21 @@ def xa_air_l_has_nonnil_p(xs):
         return xa_air_l_has_nonnil_p(tail(xs))
 
 # Emit `h.check` instructions in the entry block for each typed parameter guard, passing checked SSA
-# values into `body_0`.
+# values into `body_0`. A descriptor with no single AIR kind (the `int` union) lowers to the same
+# short-circuiting member chain a return guard uses, trapping `type` when no member accepts the value.
 def xa_air_l_emit_param_guards_loop(params, pguards, st, arg_acc):
     if (params is None):
         return cons(reverse(arg_acc), st)
     else:
         pnm = nth(0, head(params))
-        gk = head(pguards)
+        gk = xa_air_l_gk_expand(head(pguards))
         if (gk is None):
             return xa_air_l_emit_param_guards_loop(tail(params), tail(pguards), st, cons(pnm, arg_acc))
-        else:
+        elif stringp(gk):
             r = xa_air_l_emit1((pnm + "_g"), "val", "h.check", [[sym("imm-kind"), gk], [sym("var"), pnm]], st)
+            return xa_air_l_emit_param_guards_loop(tail(params), tail(pguards), tail(r), cons(head(r), arg_acc))
+        else:
+            r = xa_air_l_emit_one_retguard_nonopt(pnm, gk, st)
             return xa_air_l_emit_param_guards_loop(tail(params), tail(pguards), tail(r), cons(head(r), arg_acc))
 
 # Map original parameter names to post-guard `body_0` SSA parameter names and construct `body_0`'s
@@ -9278,6 +9324,10 @@ def xa_air_l_gk_tvec_p(gk):
 def xa_air_l_cmod_prim_guard_expr(var_sym, pt):
     if al_equal(pt, "i64"):
         return [sym("__xa_fixp"), var_sym]
+    elif (al_equal(pt, "int") or al_equal(pt, "integer")):
+        return [sym("and"), [sym("__xa_b_numberp"), var_sym], [sym("__xa_b_not"), [sym("__xa_b_f64p"), var_sym]]]
+    elif (al_equal(pt, "num") or al_equal(pt, "number")):
+        return [sym("or"), [sym("__xa_b_numberp"), var_sym], [sym("__xa_b_f64p"), var_sym]]
     elif al_equal(pt, "f64"):
         return [sym("__xa_b_f64p"), var_sym]
     elif al_equal(pt, "str"):
@@ -9627,6 +9677,7 @@ def xa_air_l_cmod_guard_reserved_names() -> XaAirLStrList:
         "__xa_b_stringp",
         "__xa_b_symbolp",
         "__xa_b_pairp",
+        "__xa_b_not",
         "__xa_b_functionp",
         "__xa_b_mapp",
         "__xa_b_slicep",
@@ -10343,6 +10394,8 @@ def xa_air_l_cw_sat_p(k, g):
         return True
     elif al_equal(g, "list"):
         return xa_air_l_cw_list_k_p(k)
+    elif al_equal(g, "int"):
+        return xa_air_l_int_kind_p(k)
     elif al_equal(g, "number"):
         return xa_air_l_cw_num_k_p(k)
     elif al_equal(g, "vec"):
@@ -11715,10 +11768,13 @@ def xa_air_l_cw_trues(xs, acc):
     else:
         return xa_air_l_cw_trues(tail(xs), cons(True, acc))
 
-# Imported fact for guard kind `g`: `fix`, `(kind K)` for a concrete AIR kind, or nil for the `list`/`number` unions.
+# Imported fact for guard kind `g`: `fix`, `(kind K)` for a concrete AIR kind, or nil for the `int`/`list`/`number`
+# unions, whose values span several kinds (a fixnum-only `fix` fact on an `int` would let a BigInt be read as one).
 def xa_air_l_cw_kind_fact(g):
     if al_equal(g, "fix"):
         return "fix"
+    elif al_truthy(xa_air_l_gk_int_p(g)):
+        return None
     elif (not (xa_air_kind_info(g) is None)):
         return ["kind", g]
     else:
@@ -11751,10 +11807,13 @@ def xa_air_l_cw_st_drops(cg, proofs, acc):
             acc
         ))
 
-# AIR refinement kind string for the inner type of a dropped `(O . inner)` parameter, or nil for unions.
+# AIR refinement kind string for the inner type of a dropped `(O . inner)` parameter, or nil for unions
+# (the `int` union included: no single kind covers both a fixnum and a BigInt).
 def xa_air_l_cw_opt_refine_kind(inner):
     if al_equal(inner, "fix"):
         return "fix"
+    elif al_truthy(xa_air_l_gk_int_p(inner)):
+        return None
     elif stringp(inner):
         if (not (xa_air_kind_info(inner) is None)):
             return inner

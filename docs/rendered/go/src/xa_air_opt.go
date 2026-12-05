@@ -140,7 +140,7 @@ func alDel(m map[any]any, k any) map[any]any {
 	for mk, mv := range m { if mk != k { out[mk] = mv } }
 	return out
 }
-func alBigInt(s string) any { return s } // arbitrary-precision Alien integer
+func alBigInt(s string) any { panic("Alien integer literal " + s + " exceeds the Go view's 64-bit range") }
 
 // List of integer basic-block IDs (e.g., RPO orderings and CFG successor lists).
 type XaAirOptIntList = []int64
@@ -1810,19 +1810,9 @@ func xaAirOptDceDroppableP(inst []any, usesM XaAirOptUseMap) bool {
 	if (dsts == nil) {
 		return nil
 	} else if (alTail(dsts) == nil) {
-		return alAnd(
-			(!(alHas(usesM, alHead(alHead(dsts))))),
-			func() any {
-				return xaAirOptDceDeadEffectsP(inst, true)
-			},
-		)
+		return ((!(alHas(usesM, alHead(alHead(dsts))))) && alTruthy(xaAirOptDceDeadEffectsP(inst, true)))
 	} else {
-		return alAnd(
-			xaAirOptAllDstsUnusedP(dsts, usesM),
-			func() any {
-				return xaAirOptDceDeadEffectsP(inst, nil)
-			},
-		)
+		return (alTruthy(xaAirOptAllDstsUnusedP(dsts, usesM)) && alTruthy(xaAirOptDceDeadEffectsP(inst, nil)))
 	}
 }
 

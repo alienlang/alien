@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 423 fns, 0 structs | 6 effectful]
+# [Alien pure view (python) | 531 fns, 0 structs | 6 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -733,10 +733,91 @@ def xar_sanitize_comment(s, is_block):
 # Format a single-line source annotation comment showing the original Alien S-expression for
 # `--annotate`.
 def xar_annotate_line(form, lang):
-    pfx = ("# Alien: " if al_equal(lang, "py") else ("% Alien: " if al_equal(lang, "erl") else ("; Alien: " if al_equal(lang, "compact") else "// Alien: ")))
-    raw = format_sexp(form)
-    cmp = xar_compact_str_loop(raw, 0, al_len(raw), 0, None, None)
-    return (pfx + cmp + "\n")
+    if al_truthy(xar_t11_synth_def_p(form)):
+        return ""
+    else:
+        pfx = ("# Alien: " if al_equal(lang, "py") else ("% Alien: " if al_equal(lang, "erl") else ("; Alien: " if al_equal(lang, "compact") else "// Alien: ")))
+        raw = format_sexp(xar_t11_src_view(form))
+        cmp = xar_compact_str_loop(raw, 0, al_len(raw), 0, None, None)
+        return (pfx + cmp + "\n")
+
+# True for a shared default function the Wave-T11 desugaring synthesized (a `def-` whose name has the
+# `-default-` stem), which `--annotate` must never present as user source.
+def xar_t11_synth_def_p(form) -> bool:
+    return (
+        (
+            (
+                (
+                    (
+                        lambda h:
+                            al_bool((string_find(string_downcase(str((head(h) if pairp(h) else h))), "-default-", 0) >= 0))
+                    )(head(tail(form)))
+                    if pairp(tail(form))
+                    else None
+                )
+                if al_equal(str(head(form)), "def-")
+                else None
+            )
+            if symbolp(head(form))
+            else None
+        )
+        if pairp(form)
+        else None
+    )
+
+# Source view of a prepared form for `--annotate`: drop internal markers and synthesized default
+# stubs, and spell checked numeric helper calls back as the arithmetic they stand for.
+def xar_t11_src_view(form):
+    if (not pairp(form)):
+        return form
+    elif (al_truthy(xar_impl_form_p(form)) and (not (xar_impl_default_stub_lows(form) is None))):
+        return xar_t11_src_view_list(xar_filter(form, (lambda d: al_bool((not (al_truthy(xar_t11_marker_p(d)) or
+            (pairp(d) and al_truthy(xar_np_def_p(d)) and al_truthy(xar_impl_member_stub_p(form, d)))))))), None)
+    elif (symbolp(head(form)) and al_truthy(xar_t11_helper_op(str(head(form))))):
+        op = xar_t11_helper_op(str(head(form)))
+        args = xar_t11_src_view_list(tail(form), None)
+        if al_equal(op, "from"):
+            return head(args)
+        elif (pairp(args) and
+            pairp(head(args)) and
+            symbolp(head(head(args))) and
+            al_equal(str(head(head(args))), op) and
+            al_truthy(xar_str_in_list_p(op, ["+", "-", "*"]))):
+            return cons(head(head(args)), xar_append_fast(tail(head(args)), tail(args)))
+        else:
+            return cons(string_to_symbol(op), args)
+    else:
+        return xar_t11_src_view_list(xar_filter(form, (lambda d: al_bool((not al_truthy(xar_t11_marker_p(d)))))), None)
+
+# Map `xar-t11-src-view` over a proper list.
+# local
+def xar_t11_src_view_list(xs, acc):
+    if (not pairp(xs)):
+        return xar_rev_append(acc, xs)
+    else:
+        return xar_t11_src_view_list(tail(xs), cons(xar_t11_src_view(head(xs)), acc))
+
+# Source operator of a checked numeric helper name (`al-int-add` -> `+`), or `nil`.
+# local
+def xar_t11_helper_op(nm: str):
+    if al_truthy(xar_str_eq2(nm, "al-int-add", "al-num-add")):
+        return "+"
+    elif al_truthy(xar_str_eq2(nm, "al-int-sub", "al-num-sub")):
+        return "-"
+    elif al_truthy(xar_str_eq2(nm, "al-int-mul", "al-num-mul")):
+        return "*"
+    elif al_equal(nm, "al-num-from"):
+        return "from"
+    elif al_equal(nm, "al-num-lt"):
+        return "<"
+    elif al_equal(nm, "al-num-gt"):
+        return ">"
+    elif al_equal(nm, "al-num-le"):
+        return "<="
+    elif al_equal(nm, "al-num-ge"):
+        return ">="
+    else:
+        return None
 
 # Return the byte offset immediately after an optional Unix `#!` shebang line at offset 0 (0 if absent).
 def xar_skip_shebang(s, n):
@@ -1830,7 +1911,10 @@ def xar_internal_names() -> XarStrSet:
         "Result",
         "String",
         "f64",
-        "i64"
+        "i64",
+        "AlienTruthy",
+        "is_alien_truthy",
+        "alien_truthy_always"
     ])
 
 # Record every final program-wide mangled identifier under `out: <name>` so local fresh-name
@@ -2945,18 +3029,198 @@ def xar_trait_hdr(f):
     else:
         return (str(head(h)), (string_downcase(str(head(tail(h)))) if pairp(tail(h)) else ""))
 
-# Method declaration headers of a trait, keeping only well-formed `(name (params) ...)` entries so a
-# malformed member can never derail a rendering.
-def xar_trait_methods(f):
-    return xar_filter(tail(tail(f)), (lambda d: (
+# Recognize a Wave-T11 default method `(def m (params) [-> R] body...)` inside a trait body (also
+# spelled `def-`, `defun` or `defun-local`), the shape whose body every impl omitting `m` reaches;
+# a header with no body after its `-> R` marker is a declaration, not a default.
+def xar_trait_default_def_p(d) -> bool:
+    return (
         (
-            (al_bool((xar_proper_list_len(d) >= 2)) if al_truthy(xar_proper_list_p(d)) else None)
+            (
+                (
+                    (
+                        (
+                            (
+                                (
+                                    lambda rest:
+                                        (
+                                            al_bool((xar_proper_list_len(rest) >= 3))
+                                            if (symbolp(head(rest)) and al_truthy(xar_str_eq2(str(head(rest)), "->", "|->|")))
+                                            else True
+                                        )
+                                )(tail(tail(tail(d))))
+                                if al_truthy(xar_proper_list_p(head(tail(tail(d)))))
+                                else None
+                            )
+                            if symbolp(head(tail(d)))
+                            else None
+                        )
+                        if (xar_proper_list_len(d) >= 4)
+                        else None
+                    )
+                    if al_truthy(xar_proper_list_p(d))
+                    else None
+                )
+                if al_truthy(al_or(
+                    xar_str_eq2(str(head(d)), "def", "def-"),
+                    lambda: xar_str_eq2(str(head(d)), "defun", "defun-local")
+                ))
+                else None
+            )
             if symbolp(head(d))
             else None
         )
         if pairp(d)
         else None
-    )))
+    )
+
+# Recognize a bodyless `(def m (params) -> R)` inside a trait: a required method declaration spelled
+# with a definition head, never a default.
+def xar_trait_bodyless_def_p(d) -> bool:
+    return (
+        (
+            (
+                (
+                    (
+                        (
+                            (
+                                al_bool((not al_truthy(xar_trait_default_def_p(d))))
+                                if al_truthy(xar_proper_list_p(head(tail(tail(d)))))
+                                else None
+                            )
+                            if symbolp(head(tail(d)))
+                            else None
+                        )
+                        if (xar_proper_list_len(d) >= 3)
+                        else None
+                    )
+                    if al_truthy(xar_proper_list_p(d))
+                    else None
+                )
+                if al_truthy(al_or(
+                    xar_str_eq2(str(head(d)), "def", "def-"),
+                    lambda: xar_str_eq2(str(head(d)), "defun", "defun-local")
+                ))
+                else None
+            )
+            if symbolp(head(d))
+            else None
+        )
+        if pairp(d)
+        else None
+    )
+
+# Recognize the `:super` keyword that introduces a trait's supertrait header or header list.
+# local
+def xar_super_kw_p(x) -> bool:
+    return (symbolp(x) and al_equal(string_downcase(str(x)), ":super"))
+
+# Recognize a renderer-internal `(:alien-... ...)` marker entry, which is never a trait method.
+def xar_t11_marker_p(d) -> bool:
+    return (
+        (
+            (lambda s: (al_bool((al_len(s) > 7)) and al_equal(al_sub(s, 0, 7), ":alien-")))(str(head(d)))
+            if symbolp(head(d))
+            else None
+        )
+        if pairp(d)
+        else None
+    )
+
+# Declaration-shaped view `(m (params) -> R)` of a default method, so signature consumers treat
+# defaulted and required methods alike.
+def xar_default_as_decl(d):
+    rest = tail(tail(tail(d)))
+    if (pairp(rest) and
+        symbolp(head(rest)) and
+        al_truthy(xar_str_eq2(str(head(rest)), "->", "|->|")) and
+        pairp(tail(rest))):
+        return [head(tail(d)), head(tail(tail(d))), head(rest), head(tail(rest))]
+    else:
+        return [head(tail(d)), head(tail(tail(d)))]
+
+# Walk a trait body collecting method headers: skip `:super` and its operand and internal markers,
+# turn default definitions into declaration headers, and drop malformed entries.
+# local
+def xar_trait_items_loop(xs, acc):
+    if (not pairp(xs)):
+        return reverse(acc)
+    elif al_truthy(xar_super_kw_p(head(xs))):
+        return xar_trait_items_loop((tail(tail(xs)) if pairp(tail(xs)) else None), acc)
+    elif al_truthy(xar_trait_default_def_p(head(xs))):
+        return xar_trait_items_loop(tail(xs), cons(xar_default_as_decl(head(xs)), acc))
+    elif al_truthy(xar_t11_marker_p(head(xs))):
+        return xar_trait_items_loop(tail(xs), acc)
+    elif al_truthy(xar_trait_bodyless_def_p(head(xs))):
+        return xar_trait_items_loop(tail(xs), cons(xar_default_as_decl(head(xs)), acc))
+    else:
+        d = head(xs)
+        return xar_trait_items_loop(tail(xs), (
+            cons(d, acc)
+            if (pairp(d) and
+                symbolp(head(d)) and
+                al_truthy(xar_proper_list_p(d)) and
+                (xar_proper_list_len(d) >= 2) and
+                (not al_truthy(xar_str_eq2(str(head(d)), "def", "def-"))) and
+                (not al_truthy(xar_str_eq2(str(head(d)), "defun", "defun-local"))))
+            else acc
+        ))
+
+# Method declaration headers of a trait (required and defaulted alike), in source order.
+def xar_trait_methods(f):
+    return xar_trait_items_loop(tail(tail(f)), None)
+
+# Default method definitions of a trait (`(def m ...)` entries with real bodies), in source order.
+def xar_trait_defaults(f):
+    return xar_filter(tail(tail(f)), (lambda d: xar_trait_default_def_p(d)))
+
+# Lowercased names of a trait's default methods.
+def xar_trait_default_lows(f):
+    return xar_map_list(xar_trait_defaults(f), (lambda d: string_downcase(str(head(tail(d))))))
+
+# Find the operand following `:super` in a trait body, or `nil` when the trait has no supertraits.
+# local
+def xar_trait_super_arg(xs):
+    if (not pairp(xs)):
+        return None
+    elif (al_truthy(xar_super_kw_p(head(xs))) and pairp(tail(xs))):
+        return head(tail(xs))
+    else:
+        return xar_trait_super_arg(tail(xs))
+
+# Supertrait headers of a trait: `:super (Eq a)` yields one header and `:super ((Eq a) (Show a))`
+# a list of them; anything else yields none.
+def xar_trait_supers(f):
+    x = xar_trait_super_arg(tail(tail(f)))
+    if (pairp(x) and symbolp(head(x))):
+        return [x]
+    elif (pairp(x) and
+        al_truthy(xar_proper_list_p(x)) and
+        al_truthy(xar_all_p(x, (lambda h: (pairp(h) and symbolp(head(h))))))):
+        return x
+    else:
+        return None
+
+# Raw supertrait names of a trait (`Eq`, `Show`), the spellings bounds and extends clauses use.
+def xar_trait_super_raws(f):
+    return xar_map_list(xar_trait_supers(f), (lambda h: str(head(h))))
+
+# Transitive supertrait closure of a trait, breadth first and deduplicated, resolving each
+# supertrait through `lookup` (a `tlow -> trait-form` function); a cycle cannot loop.
+def xar_trait_super_closure(f, lookup):
+    return xar_super_closure_loop(xar_trait_super_raws(f), lookup, {}, None)
+
+# Worklist step of `xar-trait-super-closure`.
+# local
+def xar_super_closure_loop(todo, lookup, seen, acc):
+    if (todo is None):
+        return reverse(acc)
+    elif (string_downcase(head(todo)) in seen):
+        return xar_super_closure_loop(tail(todo), lookup, seen, acc)
+    else:
+        r = head(todo)
+        tf = lookup(string_downcase(r))
+        more = (None if (tf is None) else xar_trait_super_raws(tf))
+        return xar_super_closure_loop(xar_append_fast(tail(todo), more), lookup, map_put(seen, string_downcase(r), True), cons(r, acc))
 
 # Drop the `&rest` marker from a parameter list, keeping the typed tail parameter itself, so trait
 # signatures and generated forwarders never declare a phantom parameter for the marker.
@@ -2985,8 +3249,8 @@ def xar_trait_method_parts(d):
     )
     return (raw, params, has_ret, (head(tail(rest)) if al_truthy(has_ret) else None))
 
-# Recognize an `(impl (Ord i64) (def m ...) ...)` declaration, the Wave-T9C form binding one trait
-# to one concrete type.
+# Recognize an `(impl (Ord i64) (def m ...) ...)` declaration (Wave-T9C) or its parameterized
+# Wave-T11 form `(impl ((a Ord)) (Ord (list a)) ...)` binding one trait to a generic type.
 def xar_impl_form_p(f) -> bool:
     return (
         (
@@ -2994,7 +3258,27 @@ def xar_impl_form_p(f) -> bool:
                 (
                     (
                         (
-                            (symbolp(head(head(tail(f)))) and pairp(tail(head(tail(f)))))
+                            (
+                                pairp(tail(head(tail(f))))
+                                if symbolp(head(head(tail(f))))
+                                else (
+                                    (
+                                        (
+                                            (
+                                                (symbolp(head(head(tail(tail(f))))) and pairp(tail(head(tail(tail(f))))))
+                                                if al_truthy(xar_proper_list_p(head(tail(tail(f)))))
+                                                else None
+                                            )
+                                            if pairp(head(tail(tail(f))))
+                                            else None
+                                        )
+                                        if pairp(tail(tail(f)))
+                                        else None
+                                    )
+                                    if al_truthy(xar_impl_cons_shape_p(head(tail(f))))
+                                    else None
+                                )
+                            )
                             if al_truthy(xar_proper_list_p(head(tail(f))))
                             else None
                         )
@@ -3014,13 +3298,53 @@ def xar_impl_form_p(f) -> bool:
         else None
     )
 
+# Recognize the Wave-T11 constraint list `((a Ord) (b))` that opens a parameterized impl.
+def xar_impl_cons_shape_p(x) -> bool:
+    return (
+        (
+            xar_all_p(x, (lambda c: (
+                (
+                    (xar_all_p(tail(c), (lambda s: symbolp(s))) if al_truthy(xar_proper_list_p(c)) else None)
+                    if symbolp(head(c))
+                    else None
+                )
+                if pairp(c)
+                else None
+            )))
+            if al_truthy(xar_proper_list_p(x))
+            else None
+        )
+        if pairp(x)
+        else None
+    )
+
+# True for a parameterized impl `(impl ((a Ord)) (Ord (list a)) ...)`.
+def xar_impl_param_p(f) -> bool:
+    return pairp(head(head(tail(f))))
+
+# Header `(Trait Type)` of an impl, skipping the constraint list of a parameterized impl.
+# local
+def xar_impl_hdr_form(f):
+    if al_truthy(xar_impl_param_p(f)):
+        return head(tail(tail(f)))
+    else:
+        return head(tail(f))
+
+# Constraint list `((a Ord) ...)` of a parameterized impl, or `nil` for a concrete one.
+def xar_impl_cons(f):
+    if al_truthy(xar_impl_param_p(f)):
+        return head(tail(f))
+    else:
+        return None
+
 # Split an impl header into `(values trait-raw type-expr)`.
 def xar_impl_hdr(f):
-    return (str(head(head(tail(f)))), head(tail(head(tail(f)))))
+    h = xar_impl_hdr_form(f)
+    return (str(head(h)), head(tail(h)))
 
 # Member `def` forms of an impl, ignoring anything that is not a well-formed definition.
 def xar_impl_members(f):
-    return xar_filter(tail(tail(f)), (lambda d: (
+    return xar_filter((tail(tail(tail(f))) if al_truthy(xar_impl_param_p(f)) else tail(tail(f))), (lambda d: (
         (
             (
                 (xar_fn_hdr_p(head(tail(d))) if (xar_proper_list_len(d) >= 3) else None)
@@ -3133,12 +3457,26 @@ def xar_impl_base_raw(trait_raw, ty) -> str:
 
 # Rewrite one impl member into a uniquely named top-level `def` (`cmp` -> `ord-i64-cmp`) so the
 # ordinary function renderers emit its body and targets without overloading keep distinct names.
-def xar_impl_member_rename(base, d):
+# A parameterized impl's constraints become the member's constrained generic header.
+def xar_impl_member_rename(base, d, cs):
     hdr = head(tail(d))
     mraw = (str(hdr) if symbolp(hdr) else str(head(hdr)))
     nsym = string_to_symbol((base + "-" + string_downcase(mraw)))
-    nhdr = (nsym if symbolp(hdr) else cons(nsym, tail(hdr)))
+    own = (None if symbolp(hdr) else tail(hdr))
+    tps = xar_append_fast(cs, own)
+    nhdr = (nsym if (tps is None) else cons(nsym, tps))
     return cons(head(d), cons(nhdr, tail(tail(d))))
+
+# Give an impl member the impl's constrained generic header while keeping its source name, the shape
+# overloading targets (C++20) and Rust impl items render a parameterized impl member from.
+def xar_impl_member_generic(d, cs):
+    if (cs is None):
+        return d
+    else:
+        hdr = head(tail(d))
+        own = (None if symbolp(hdr) else tail(hdr))
+        nm = (hdr if symbolp(hdr) else head(hdr))
+        return cons(head(d), cons(cons(nm, xar_append_fast(cs, own)), tail(tail(d))))
 
 # Method name of an impl member as written in the source.
 def xar_impl_member_name(d) -> str:
@@ -3152,13 +3490,14 @@ def xar_impl_member_name(d) -> str:
 def xar_impl_renamed_members_in(f, tkey: str, impl_mod):
     _traw, ty = xar_impl_hdr(f)
     base = xar_impl_base_raw_in(tkey, impl_mod, ty)
-    return xar_map_list(xar_impl_members(f), (lambda d: xar_impl_member_rename(base, d)))
+    cs = xar_impl_cons(f)
+    return xar_map_list(xar_impl_members(f), (lambda d: xar_impl_member_rename(base, d, cs)))
 
 # All renamed member definitions of an impl without module context.
 def xar_impl_renamed_members(f):
     traw, ty = xar_impl_hdr(f)
     base = xar_impl_base_raw(traw, ty)
-    return xar_map_list(xar_impl_members(f), (lambda d: xar_impl_member_rename(base, d)))
+    return xar_map_list(xar_impl_members(f), (lambda d: xar_impl_member_rename(base, d, xar_impl_cons(f))))
 
 # Parameter symbols of a definition's parameter list, the argument names a synthesized forwarder
 # passes straight through.
@@ -3277,6 +3616,1124 @@ def xar_expand_impl_forms_in(forms, env, stbl, acc):
 # Replace every `impl` block by the per-impl definitions it expands to without module context.
 def xar_expand_impl_forms(forms, acc):
     return xar_expand_impl_forms_in(forms, None, None, acc)
+
+# Replace the trait's type variable by `ty` throughout a type expression, so a default method's
+# signature can be restated for one impl's concrete (or parameterized) type.
+def xar_subst_tyvar(x, tv: str, ty):
+    if (symbolp(x) and al_equal(string_downcase(str(x)), tv)):
+        return ty
+    elif pairp(x):
+        return cons(xar_subst_tyvar(head(x), tv, ty), xar_subst_tyvar(tail(x), tv, ty))
+    else:
+        return x
+
+# Restate a parameter list with the trait's type variable replaced by `ty` in every annotation.
+# local
+def xar_subst_params(params, tv: str, ty, acc):
+    if (not pairp(params)):
+        return reverse(acc)
+    else:
+        p = head(params)
+        return xar_subst_params(tail(params), tv, ty, cons(
+            (
+                cons(head(p), xar_subst_tyvar(tail(p), tv, ty))
+                if (pairp(p) and symbolp(head(p)) and pairp(tail(p)))
+                else p
+            ),
+            acc
+        ))
+
+# Normalized spelling of a name for cross-target collision checks: lowercase with `-` and `_`
+# removed, so `Ord_list_a`, `ord-list-a` and `OrdListA` all compare equal.
+def xar_name_norm(s: str) -> str:
+    return xar_name_norm_loop(string_downcase(s), 0, None)
+
+# Byte loop of `xar-name-norm`.
+# local
+def xar_name_norm_loop(s: str, i: int, acc: XarStrList) -> str:
+    if (i >= al_len(s)):
+        return bytes_concat(reverse(acc))
+    else:
+        c = al_at(s, i)
+        return xar_name_norm_loop(s, al_wrap((i + 1)), (acc if (al_num_eq(c, 45) or al_num_eq(c, 95)) else cons(al_sub(s, i, al_wrap((i + 1))), acc)))
+
+# Add the normalized names a declaration introduces (definition, struct, type, ADT and variant,
+# trait, module members) to `acc`, the set synthesized names must never collide with.
+# local
+def xar_user_norms_loop(forms, acc):
+    if (not pairp(forms)):
+        return acc
+    else:
+        f = head(forms)
+        return xar_user_norms_loop(tail(forms), (
+            acc
+            if (not (pairp(f) and symbolp(head(f)) and pairp(tail(f))))
+            else (
+                lambda hn, h:
+                    (xar_user_norms_loop(tail(tail(f)), acc) if al_equal(hn, "module") else (xar_user_norms_variants(tail(tail(f)), map_put(acc, xar_name_norm(str((head(h) if pairp(h) else h))), True)) if al_equal(hn, "data") else (map_put(acc, xar_name_norm(str((head(h) if pairp(h) else h))), True) if (symbolp(h) or (pairp(h) and symbolp(head(h)))) else (acc if (symbolp(head(f)) and (tail(f) is None)) else acc))))
+            )(str(head(f)), head(tail(f)))
+        ))
+
+# Add the normalized name of every ADT variant (bare symbol or `(Variant fields...)`).
+# local
+def xar_user_norms_variants(vs, acc):
+    if (not pairp(vs)):
+        return acc
+    elif symbolp(head(vs)):
+        return xar_user_norms_variants(tail(vs), map_put(acc, xar_name_norm(str(head(vs))), True))
+    elif (pairp(head(vs)) and symbolp(head(head(vs)))):
+        return xar_user_norms_variants(tail(vs), map_put(acc, xar_name_norm(str(head(head(vs)))), True))
+    else:
+        return xar_user_norms_variants(tail(vs), acc)
+
+# Normalized names a program declares, including bare ADT variant symbols.
+def xar_user_norms(forms):
+    return xar_user_norms_loop(forms, {})
+
+# First of `base`, `base2`, `base3`, ... whose normalized spelling is not in `taken`.
+def xar_fresh_name(base: str, taken) -> str:
+    if ((taken is None) or (not (xar_name_norm(base) in taken))):
+        return base
+    else:
+        return xar_fresh_name_loop(base, 2, taken)
+
+# Suffix search of `xar-fresh-name`.
+# local
+def xar_fresh_name_loop(base: str, k: int, taken) -> str:
+    cand = (base + str(k))
+    if (xar_name_norm(cand) in taken):
+        return xar_fresh_name_loop(base, al_wrap((k + 1)), taken)
+    else:
+        return cand
+
+# Name of the shared function holding a trait default's real body: the `(:alien-default-fn m name)`
+# marker the desugaring left in the trait, else the canonical `ord-default-le` spelling.
+def xar_trait_default_fn_sym(tf, mlow: str):
+    hit = head(xar_filter(tail(tail(tf)), (lambda x: (
+        (
+            al_equal(str(head(x)), ":alien-default-fn") and
+            (pairp(tail(x)) and al_equal(string_downcase(str(head(tail(x)))), mlow))
+        )
+        if al_truthy(xar_t11_marker_p(x))
+        else None
+    ))))
+    if (pairp(hit) and pairp(tail(tail(hit)))):
+        return head(tail(tail(hit)))
+    else:
+        traw, _tv = xar_trait_hdr(tf)
+        return string_to_symbol((string_downcase(traw) + "-default-" + mlow))
+
+# Symbol the trait's own scope names a default's shared function by: the `(:alien-default-ref m sym)`
+# marker (module-qualified when the function lives beside impls in another module), else its name.
+def xar_trait_default_ref(tf, mlow: str):
+    hit = head(xar_filter(tail(tail(tf)), (lambda x: (
+        (
+            al_equal(str(head(x)), ":alien-default-ref") and
+            (pairp(tail(x)) and al_equal(string_downcase(str(head(tail(x)))), mlow))
+        )
+        if al_truthy(xar_t11_marker_p(x))
+        else None
+    ))))
+    if (pairp(hit) and pairp(tail(tail(hit)))):
+        return head(tail(tail(hit)))
+    else:
+        return xar_trait_default_fn_sym(tf, mlow)
+
+# Reference to a shared default function homed in scope `home` from code in scope `from`: the bare
+# name within the same scope or towards the top level, else `module/name`.
+# local
+def xar_t11_scoped_ref(nm, home: str, from_: str):
+    if (al_equal(home, from_) or al_equal(home, "")):
+        return nm
+    else:
+        return string_to_symbol((al_sub(home, 1, al_len(home)) + "/" + str(nm)))
+
+# Pieces of a default method `(def m params [-> R] body...)` as `(values params has-ret ret body)`.
+def xar_default_parts(d):
+    params = head(tail(tail(d)))
+    rest = tail(tail(tail(d)))
+    has_ret = (
+        (
+            (pairp(tail(rest)) if al_truthy(xar_str_eq2(str(head(rest)), "->", "|->|")) else None)
+            if symbolp(head(rest))
+            else None
+        )
+        if pairp(rest)
+        else None
+    )
+    return (params, has_ret, (head(tail(rest)) if al_truthy(has_ret) else None), (tail(tail(rest)) if al_truthy(has_ret) else rest))
+
+# Constraint entry `(a Ord Eq Base ...)` naming the trait and its transitive supertraits, the bound a
+# Rust default body needs so every inherited method resolves through `Self::`.
+def xar_trait_self_bound(f, tvsym, lookup):
+    return cons(
+        tvsym,
+        cons(
+            head(head(tail(f))),
+            xar_map_list(xar_trait_super_closure(f, lookup), (lambda r: string_to_symbol(r)))
+        )
+    )
+
+# True when a default method's signature mentions the trait's type variable (a parameter or the
+# return type), the case its shared function must be generic over.
+# local
+def xar_default_mentions_tyvar_p(params, has_ret, ret, tyvar: str) -> bool:
+    return (
+        (
+            True
+            if (not al_equal(xar_subst_params(params, tyvar, sym("xar-no-tyvar"), None), xar_strip_nonlist(params)))
+            else (
+                al_bool((not al_equal(xar_subst_tyvar(ret, tyvar, sym("xar-no-tyvar")), ret)))
+                if al_truthy(has_ret)
+                else None
+            )
+        )
+        if (not al_equal(tyvar, ""))
+        else None
+    )
+
+# Normalize a parameter list to a proper list for comparisons (a dotted or atom tail is dropped).
+# local
+def xar_strip_nonlist(xs):
+    if pairp(xs):
+        return cons(head(xs), xar_strip_nonlist(tail(xs)))
+    else:
+        return None
+
+# Shared module-private function carrying one default's real body: `(def- (ord-default-le (a Ord)) ...)`
+# (the trait bound implies its supertraits). Go leaves the parameter unconstrained because its trait
+# dictionaries live on impl structs, never on the type itself; a default whose signature never
+# mentions the type variable stays a plain function, since no call could infer it.
+def xar_trait_default_fn_def(f, d, lang: str):
+    _traw, tyvar = xar_trait_hdr(f)
+    params, has_ret, ret, body = xar_default_parts(d)
+    nm = xar_trait_default_fn_sym(f, string_downcase(str(head(tail(d)))))
+    generic = xar_default_mentions_tyvar_p(params, has_ret, ret, tyvar)
+    tp = (
+        head(tail(head(tail(f))))
+        if al_equal(lang, "go")
+        else [head(tail(head(tail(f)))), head(head(tail(f)))]
+    )
+    hdr = ([nm, tp] if al_truthy(generic) else nm)
+    if al_truthy(has_ret):
+        return cons(sym("def-"), cons(hdr, cons(params, cons(string_to_symbol("->"), cons(ret, body)))))
+    else:
+        return cons(sym("def-"), cons(hdr, cons(params, body)))
+
+# True for a default whose type variable appears in its return type but in no parameter: no call can
+# infer a shared generic function's type parameter, so each impl gets the body monomorphized instead.
+def xar_default_mono_p(f, d) -> bool:
+    _traw, tyvar = xar_trait_hdr(f)
+    params, has_ret, ret, _body = xar_default_parts(d)
+    return (
+        (
+            (
+                al_bool((not al_equal(xar_subst_tyvar(ret, tyvar, sym("xar-no-tyvar")), ret)))
+                if al_truthy(has_ret)
+                else None
+            )
+            if al_equal(xar_subst_params(params, tyvar, sym("xar-no-tyvar"), None), xar_strip_nonlist(params))
+            else None
+        )
+        if (not al_equal(tyvar, ""))
+        else None
+    )
+
+# Per-impl stub for an omitted default method: the default's signature restated for the impl type,
+# forwarding to the shared default function (or, for a return-only type variable, carrying the
+# monomorphized body itself), so every target's impl machinery sees a full method set.
+def xar_trait_default_stub(f, d, ty, scope: str):
+    _traw, tyvar = xar_trait_hdr(f)
+    params, has_ret, ret, body = xar_default_parts(d)
+    fn = xar_t11_scoped_ref(xar_trait_default_fn_sym(f, string_downcase(str(head(tail(d))))), xar_trait_default_home(f), scope)
+    ps = (params if al_equal(tyvar, "") else xar_subst_params(params, tyvar, ty, None))
+    tail_2 = (
+        body
+        if al_truthy(xar_default_mono_p(f, d))
+        else [cons(fn, xar_param_syms(xar_strip_rest_marker(params, None), None))]
+    )
+    if al_truthy(has_ret):
+        return cons(
+            sym("def"),
+            cons(
+                head(tail(d)),
+                cons(
+                    ps,
+                    cons(
+                        string_to_symbol("->"),
+                        cons((ret if al_equal(tyvar, "") else xar_subst_tyvar(ret, tyvar, ty)), tail_2)
+                    )
+                )
+            )
+        )
+    else:
+        return cons(sym("def"), cons(head(tail(d)), cons(ps, tail_2)))
+
+# Lowercased names of the monomorphized (return-only type variable) defaults an impl inherits.
+def xar_impl_mono_stub_lows(f):
+    hit = head(xar_filter(tail(tail(f)), (lambda x: (pairp(x) and (symbolp(head(x)) and al_equal(str(head(x)), ":alien-default-mono"))))))
+    if (hit is None):
+        return None
+    else:
+        return tail(hit)
+
+# Marker an impl carries naming the default methods it inherits, so targets with native defaults
+# (Rust trait defaults, Go embedding) skip the stub and reach the trait's own default instead.
+def xar_impl_default_stub_lows(f):
+    hit = head(xar_filter(tail(tail(f)), (lambda x: (pairp(x) and (symbolp(head(x)) and al_equal(str(head(x)), ":alien-default-stubs"))))))
+    if (hit is None):
+        return None
+    else:
+        return tail(hit)
+
+# True when an impl member is a synthesized default stub rather than a user override.
+def xar_impl_member_stub_p(f, d) -> bool:
+    return xar_str_in_list_p(string_downcase(xar_impl_member_name(d)), xar_impl_default_stub_lows(f))
+
+# True when a top-level form is a shared default function the desugaring synthesized (its name is
+# registered under `__synth_defs`), which annotations must never present as user source.
+def xar_synth_def_p(f, stbl) -> bool:
+    return (
+        (
+            (
+                (
+                    (
+                        (
+                            lambda h:
+                                al_bool((string_downcase(str((head(h) if pairp(h) else h))) in stbl.get("__synth_defs")))
+                        )(head(tail(f)))
+                        if ("__synth_defs" in stbl)
+                        else None
+                    )
+                    if (not (stbl is None))
+                    else None
+                )
+                if pairp(tail(f))
+                else None
+            )
+            if symbolp(head(f))
+            else None
+        )
+        if pairp(f)
+        else None
+    )
+
+# Lowercased shared default-function names a marked trait records.
+def xar_trait_synth_names(tf):
+    return xar_map_list(xar_filter(tail(tail(tf)), (lambda x: (
+        (al_equal(str(head(x)), ":alien-default-fn") and pairp(tail(tail(x))))
+        if al_truthy(xar_t11_marker_p(x))
+        else None
+    ))), (lambda x: string_downcase(str(head(tail(tail(x)))))))
+
+# Canonical Wave-T11 key of a trait declared in `scope`: the scope path and the lowercased trait
+# name (`Ord` at the top level is `"/ord"`, `Ord` inside `ma` is `"/ma/ord"`), so two modules
+# declaring same-name traits never share one table entry, home scope or default-function name.
+# local
+def xar_t11_decl_key(raw: str, scope: str) -> str:
+    return (scope + "/" + string_downcase(raw))
+
+# Enclosing scope of a Wave-T11 scope path (`"/ma/mb"` -> `"/ma"`, `"/ma"` and `""` -> `""`).
+# local
+def xar_t11_scope_up(scope: str) -> str:
+    sl = xar_last_slash_loop(scope, 0, al_len(scope), -1)
+    if (sl > 0):
+        return al_sub(scope, 0, sl)
+    else:
+        return ""
+
+# Nearest key of `keys` naming `low` as seen from `scope`: that scope first, then each enclosing
+# scope out to the top level, `nil` when no enclosing scope declares it.
+# local
+def xar_t11_key_up(low: str, scope: str, keys):
+    k = (scope + "/" + low)
+    if (k in keys):
+        return k
+    elif al_equal(scope, ""):
+        return None
+    else:
+        return xar_t11_key_up(low, xar_t11_scope_up(scope), keys)
+
+# The one key of `ks` whose base segment is `base`, or `nil` when none or several match: the
+# last-resort fallback that keeps an aliased or re-exported trait spelling resolving while a
+# genuinely ambiguous same-name pair stays scope-resolved.
+# local
+def xar_t11_key_by_base(ks, base: str, hit):
+    if (ks is None):
+        return hit
+    elif (not al_equal(xar_key_base(head(ks)), base)):
+        return xar_t11_key_by_base(tail(ks), base, hit)
+    elif (hit is None):
+        return xar_t11_key_by_base(tail(ks), base, head(ks))
+    else:
+        return None
+
+# Canonical key the trait reference `traw` names from `scope`: a module-qualified spelling as an
+# absolute path first, then the nearest enclosing scope, then the sole trait of that base name.
+# local
+def xar_t11_resolve_key(traw: str, scope: str, keys):
+    low = string_downcase(traw)
+    abs_2 = (("/" + low) if (bytes_find_byte(low, 0, 47) >= 0) else "")
+    hit = (abs_2 if ((al_len(abs_2) > 0) and (abs_2 in keys)) else xar_t11_key_up(low, scope, keys))
+    if (hit is None):
+        return xar_t11_key_by_base(map_keys(keys), xar_key_base(low), None)
+    else:
+        return hit
+
+# True when a shared default-function name is already claimed: by user source anywhere, or by
+# another defaulting trait whose shared functions are homed in the same scope.
+# local
+def xar_t11_name_claimed_p(nm: str, home: str, taken, claims) -> bool:
+    norm = xar_name_norm(nm)
+    return (al_bool((norm in taken)) or al_bool(((home + "|" + norm) in claims)))
+
+# Suffix search of `xar-t11-fresh-in-home`.
+# local
+def xar_t11_fresh_in_home_loop(base: str, k: int, home: str, taken, claims) -> str:
+    cand = (base + str(k))
+    if al_truthy(xar_t11_name_claimed_p(cand, home, taken, claims)):
+        return xar_t11_fresh_in_home_loop(base, al_wrap((k + 1)), home, taken, claims)
+    else:
+        return cand
+
+# `base`, or the first numbered variant of it that no user definition and no trait homed in `home`
+# has claimed.
+# local
+def xar_t11_fresh_in_home(base: str, home: str, taken, claims) -> str:
+    if al_truthy(xar_t11_name_claimed_p(base, home, taken, claims)):
+        return xar_t11_fresh_in_home_loop(base, 2, home, taken, claims)
+    else:
+        return base
+
+# Fresh shared-function names for a trait's defaults, threading the per-home claim set so two
+# same-name traits whose functions land in one scope never claim the same name.
+# local
+def xar_t11_fresh_names(base: str, home: str, ms, taken, claims, acc):
+    if (ms is None):
+        return (reverse(acc), claims)
+    else:
+        nm = xar_t11_fresh_in_home((base + "-default-" + head(ms)), home, taken, claims)
+        return xar_t11_fresh_names(base, home, tail(ms), taken, map_put(claims, (home + "|" + xar_name_norm(nm)), True), cons(string_to_symbol(nm), acc))
+
+# Give each default of a trait a collision-free shared function name, recorded as
+# `(:alien-default-fn m name)` markers appended to the trait form; returns the marked trait and the
+# per-home claim set extended with the names it minted.
+# local
+def xar_t11_name_defaults(f, taken, claims, scope: str, tkey: str, homes):
+    traw, _tv = xar_trait_hdr(f)
+    ms = xar_trait_default_lows(f)
+    home = al_map_get_or(homes, tkey, scope)
+    names, claims2 = xar_t11_fresh_names(string_downcase(traw), home, ms, taken, claims, None)
+    return (xar_append_fast(f, xar_append_fast(xar_map_list(xar_zip_pairs(ms, names, None), (lambda p: [string_to_symbol(":alien-default-fn"), string_to_symbol(head(p)), tail(p)])), cons(
+        [string_to_symbol(":alien-default-home"), home],
+        xar_map_list(xar_zip_pairs(ms, names, None), (lambda p: [
+            string_to_symbol(":alien-default-ref"),
+            string_to_symbol(head(p)),
+            xar_t11_scoped_ref(tail(p), home, scope)
+        ]))
+    ))), claims2)
+
+# Pair two lists element-wise into `(a . b)` conses.
+# local
+def xar_zip_pairs(xs, ys, acc):
+    if ((not pairp(xs)) or (not pairp(ys))):
+        return reverse(acc)
+    else:
+        return xar_zip_pairs(tail(xs), tail(ys), cons(cons(head(xs), head(ys)), acc))
+
+# Home scope a marked trait recorded for its shared default functions.
+# local
+def xar_trait_default_home(tf) -> str:
+    hit = head(xar_filter(tail(tail(tf)), (lambda x: (al_equal(str(head(x)), ":alien-default-home") if al_truthy(xar_t11_marker_p(x)) else None))))
+    if (pairp(hit) and pairp(tail(hit))):
+        return head(tail(hit))
+    else:
+        return ""
+
+# Rewrite every defaulting trait (top level and inside inline modules) with its default-name
+# markers, and collect the rewritten traits into a `canonical-key -> trait-form` table; the claimed
+# name set is threaded so names minted in one scope stay distinct from those minted in another.
+# local
+def xar_t11_mark_traits(forms, taken, scope: str, homes, tbl, claims, acc):
+    if (not pairp(forms)):
+        return (reverse(acc), tbl, claims)
+    else:
+        f = head(forms)
+        if (al_truthy(xar_trait_form_p(f)) and (not (xar_trait_defaults(f) is None))):
+            traw, _tv = xar_trait_hdr(f)
+            tkey = xar_t11_decl_key(traw, scope)
+            nf, claims2 = xar_t11_name_defaults(f, taken, claims, scope, tkey, homes)
+            return xar_t11_mark_traits(tail(forms), taken, scope, homes, map_put(tbl, tkey, nf), claims2, cons(nf, acc))
+        elif (pairp(f) and symbolp(head(f)) and al_equal(str(head(f)), "module") and pairp(tail(f))):
+            body, tbl2, claims2 = xar_t11_mark_traits(tail(tail(f)), taken, (scope + "/" + string_downcase(str(head(tail(f))))), homes, tbl, claims, None)
+            return xar_t11_mark_traits(tail(forms), taken, scope, homes, tbl2, claims2, cons(cons(head(f), cons(head(tail(f)), body)), acc))
+        else:
+            return xar_t11_mark_traits(tail(forms), taken, scope, homes, tbl, claims, cons(f, acc))
+
+# Set of the canonical keys of every defaulting trait (top level and in modules).
+# local
+def xar_t11_dflt_keys(forms, scope: str, acc):
+    if (not pairp(forms)):
+        return acc
+    elif (al_truthy(xar_trait_form_p(head(forms))) and (not (xar_trait_defaults(head(forms)) is None))):
+        return xar_t11_dflt_keys(tail(forms), scope, (
+            lambda traw, _tv:
+                map_put(acc, xar_t11_decl_key(traw, scope), True)
+        )(*(xar_trait_hdr(head(forms)))))
+    elif (pairp(head(forms)) and
+        symbolp(head(head(forms))) and
+        al_equal(str(head(head(forms))), "module") and
+        pairp(tail(head(forms)))):
+        return xar_t11_dflt_keys(tail(forms), scope, xar_t11_dflt_keys(tail(tail(head(forms))), (scope + "/" + string_downcase(str(head(tail(head(forms)))))), acc))
+    else:
+        return xar_t11_dflt_keys(tail(forms), scope, acc)
+
+# Complete one impl with stubs for the defaults it omits plus the marker naming them.
+# local
+def xar_t11_fill_impl(f, tbl, scope: str):
+    traw, ty = xar_impl_hdr(f)
+    tkey = xar_t11_resolve_key(traw, scope, tbl)
+    tf = (None if (tkey is None) else tbl.get(tkey))
+    if (tf is None):
+        return f
+    else:
+        have = xar_map_list(xar_impl_members(f), (lambda d: string_downcase(xar_impl_member_name(d))))
+        miss = xar_filter(xar_trait_defaults(tf), (lambda d: al_bool((not al_truthy(xar_str_in_list_p(string_downcase(str(head(tail(d)))), have))))))
+        if (miss is None):
+            return f
+        else:
+            return xar_append_fast(f, cons(
+                cons(
+                    string_to_symbol(":alien-default-stubs"),
+                    xar_map_list(miss, (lambda d: string_downcase(str(head(tail(d))))))
+                ),
+                cons(
+                    cons(
+                        string_to_symbol(":alien-default-mono"),
+                        xar_map_list(xar_filter(miss, (lambda d: xar_default_mono_p(tf, d))), (lambda d: string_downcase(str(head(tail(d))))))
+                    ),
+                    xar_map_list(miss, (lambda d: xar_trait_default_stub(tf, d, ty, scope)))
+                )
+            ))
+
+# Shared default functions of the defaulting traits homed in one scope (a return-only type variable
+# default has no callable shared generic in C++20 or Go, whose impls carry its body instead).
+# local
+def xar_t11_scope_default_fns(tlows, tbl, lang: str, acc):
+    if (tlows is None):
+        return reverse(acc)
+    else:
+        tf = tbl.get(head(tlows))
+        return xar_t11_scope_default_fns(tail(tlows), tbl, lang, xar_rev_append(xar_map_list(xar_filter(xar_trait_defaults(tf), (lambda d: al_bool((not (al_truthy(xar_str_eq2(lang, "cpp", "go")) and al_truthy(xar_default_mono_p(tf, d))))))), (lambda d: xar_trait_default_fn_def(tf, d, lang))), acc))
+
+# Scope (`""` for the top level, else the module path) where each defaulting trait's shared functions
+# live: beside its last impl, where its forwarders are emitted, else beside the trait itself.
+# local
+def xar_t11_home_scopes(forms, scope: str, tbl, acc):
+    if (not pairp(forms)):
+        return acc
+    else:
+        f = head(forms)
+        return xar_t11_home_scopes(tail(forms), scope, tbl, ((
+            lambda traw, _tv:
+                (
+                    lambda k:
+                        (acc if (("i:" + k) in acc) else map_put(acc, k, scope))
+                )(xar_t11_decl_key(traw, scope))
+        )(*(xar_trait_hdr(f))) if (al_truthy(xar_trait_form_p(f)) and (not (xar_trait_defaults(f) is None))) else ((
+            lambda traw, _ty:
+                (
+                    lambda k:
+                        (acc if (k is None) else map_put(map_put(acc, k, scope), ("i:" + k), True))
+                )(xar_t11_resolve_key(traw, scope, tbl))
+        )(*(xar_impl_hdr(f))) if al_truthy(xar_impl_form_p(f)) else (xar_t11_home_scopes(tail(tail(f)), (scope + "/" + string_downcase(str(head(tail(f))))), tbl, acc) if (pairp(f) and symbolp(head(f)) and al_equal(str(head(f)), "module") and pairp(tail(f))) else acc))))
+
+# Traits whose shared default functions are homed in `scope`.
+# local
+def xar_t11_scope_traits(homes, scope: str, tbl):
+    return xar_filter(map_keys(tbl), (lambda k: al_equal(al_map_get_or(homes, k, ""), scope)))
+
+# Fill impls and append each scope's shared default functions at the end of that scope (the top
+# level or an inline module body), keeping positional docblock indices aligned. Rust renders
+# defaults inside the trait and gets stubs only.
+# local
+def xar_t11_fill_scope(forms, tbl, lang: str, scope: str, homes):
+    filled = xar_map_list(forms, (lambda f: (xar_t11_fill_impl(f, tbl, scope) if al_truthy(xar_impl_form_p(f)) else (cons(
+        head(f),
+        cons(
+            head(tail(f)),
+            xar_t11_fill_scope(tail(tail(f)), tbl, lang, (scope + "/" + string_downcase(str(head(tail(f))))), homes)
+        )
+    ) if (pairp(f) and symbolp(head(f)) and al_equal(str(head(f)), "module") and pairp(tail(f))) else f))))
+    if al_equal(lang, "rust"):
+        return filled
+    else:
+        return xar_append_fast(filled, xar_t11_scope_default_fns(xar_t11_scope_traits(homes, scope, tbl), tbl, lang, None))
+
+# Wave-T11 pre-pass: name each default's shared function collision-free, stub omitted default
+# methods into every impl (descending into inline modules) and home the shared functions.
+def xar_t11_desugar(forms, lang: str):
+    taken = xar_user_norms(forms)
+    homes = xar_t11_home_scopes(forms, "", xar_t11_dflt_keys(forms, "", {}), {})
+    marked, tbl, _claims = xar_t11_mark_traits(forms, taken, "", homes, {}, {}, None)
+    if al_num_eq(al_len(map_keys(tbl)), 0):
+        return forms
+    else:
+        return xar_t11_fill_scope(marked, tbl, lang, "", homes)
+
+# Numeric kind of a type annotation: `int` for the exact integer, `num` for any number (`number` is
+# its alias), else `nil`.
+def xar_num_kind_of_type(ty):
+    if symbolp(ty):
+        s = string_downcase(str(ty))
+        if al_equal(s, "int"):
+            return sym("int")
+        elif al_truthy(xar_str_eq2(s, "num", "number")):
+            return sym("num")
+        else:
+            return None
+    else:
+        return None
+
+# Walk every form for an `int`, `num` or `number` symbol outside call-head and quoted positions,
+# returning `(values uses-int uses-num)` straight from the AST (comments and strings never count).
+def xar_num_type_uses(forms):
+    return xar_num_uses_loop(forms, None, None)
+
+# Worklist walk of `xar-num-type-uses`.
+# local
+def xar_num_uses_loop(todo, ui, un):
+    if (todo is None):
+        return (ui, un)
+    elif (not pairp(todo)):
+        return (ui, un)
+    else:
+        x = head(todo)
+        if symbolp(x):
+            k = xar_num_kind_of_type(x)
+            return xar_num_uses_loop(tail(todo), (ui if al_truthy(ui) else al_eq(k, sym("int"))), (un if al_truthy(un) else al_eq(k, sym("num"))))
+        elif (pairp(x) and symbolp(head(x)) and al_truthy(xar_str_eq2(str(head(x)), "quote", "quasiquote"))):
+            return xar_num_uses_loop(tail(todo), ui, un)
+        elif (pairp(x) and symbolp(head(x))):
+            return xar_num_uses_loop(xar_append_fast(xar_strip_nonlist0(tail(x)), tail(todo)), ui, un)
+        elif pairp(x):
+            return xar_num_uses_loop(xar_append_fast(xar_strip_nonlist0(x), tail(todo)), ui, un)
+        else:
+            return xar_num_uses_loop(tail(todo), ui, un)
+
+# Proper-list prefix of a possibly dotted list.
+# local
+def xar_strip_nonlist0(xs):
+    if pairp(xs):
+        return cons(head(xs), xar_strip_nonlist0(tail(xs)))
+    else:
+        return None
+
+# Header name of a definition form, lowercased, or `""`.
+# local
+def xar_np_def_name(f) -> str:
+    h = head(tail(f))
+    if symbolp(h):
+        return string_downcase(str(h))
+    elif (pairp(h) and symbolp(head(h))):
+        return string_downcase(str(head(h)))
+    else:
+        return ""
+
+# True for a `def`/`def-`/`defun`/`defun-local` form with a parameter list.
+# local
+def xar_np_def_p(f) -> bool:
+    return (
+        (
+            (
+                (pairp(tail(f)) and pairp(tail(tail(f))))
+                if al_truthy(al_or(
+                    xar_str_eq2(str(head(f)), "def", "def-"),
+                    lambda: xar_str_eq2(str(head(f)), "defun", "defun-local")
+                ))
+                else None
+            )
+            if symbolp(head(f))
+            else None
+        )
+        if pairp(f)
+        else None
+    )
+
+# Return kind and per-parameter kinds of a definition, the call-site facts the pass needs.
+# local
+def xar_np_sig(f):
+    params = head(tail(tail(f)))
+    rest = tail(tail(tail(f)))
+    rk = (
+        xar_num_kind_of_type(head(tail(rest)))
+        if (pairp(rest) and
+            symbolp(head(rest)) and
+            al_truthy(xar_str_eq2(str(head(rest)), "->", "|->|")) and
+            pairp(tail(rest)))
+        else None
+    )
+    return [rk, xar_np_param_kinds(params, None)]
+
+# Kinds of a parameter list (stopping at `&rest`, whose collected list is never numeric).
+# local
+def xar_np_param_kinds(params, acc):
+    if (not pairp(params)):
+        return reverse(acc)
+    elif (symbolp(head(params)) and al_equal(string_downcase(str(head(params))), "&rest")):
+        return reverse(acc)
+    elif (pairp(head(params)) and pairp(tail(head(params)))):
+        return xar_np_param_kinds(tail(params), cons(xar_num_kind_of_type(head(tail(head(params)))), acc))
+    else:
+        return xar_np_param_kinds(tail(params), cons(None, acc))
+
+# Collect `fn-low -> #(ret-kind param-kinds)` for every definition (top level and in modules).
+# local
+def xar_np_ftbl(forms, tbl):
+    if (not pairp(forms)):
+        return tbl
+    elif al_truthy(xar_np_def_p(head(forms))):
+        return xar_np_ftbl(tail(forms), map_put(tbl, xar_np_def_name(head(forms)), xar_np_sig(head(forms))))
+    elif (pairp(head(forms)) and
+        symbolp(head(head(forms))) and
+        al_equal(str(head(head(forms))), "module")):
+        return xar_np_ftbl(tail(forms), xar_np_ftbl(tail(tail(head(forms))), tbl))
+    else:
+        return xar_np_ftbl(tail(forms), tbl)
+
+# Bind typed parameters to their numeric kinds and shadow untyped ones.
+# local
+def xar_np_bind_params(params, env):
+    if (not pairp(params)):
+        return env
+    elif symbolp(head(params)):
+        return xar_np_bind_params(tail(params), map_del(env, string_downcase(str(head(params)))))
+    elif (pairp(head(params)) and symbolp(head(head(params))) and pairp(tail(head(params)))):
+        k = xar_num_kind_of_type(head(tail(head(params))))
+        nm = string_downcase(str(head(head(params))))
+        return xar_np_bind_params(tail(params), (map_del(env, nm) if (k is None) else map_put(env, nm, k)))
+    else:
+        return xar_np_bind_params(tail(params), env)
+
+# Helper symbol for one checked operation (`al-int-add`, `al-num-mul`, ...).
+# local
+def xar_np_op_sym(kind: str, op: str):
+    return string_to_symbol(("al-" + kind + "-" + xar_np_op_name(op)))
+
+# Name of an arithmetic operator inside a helper symbol.
+# local
+def xar_np_op_name(op: str) -> str:
+    if al_equal(op, "+"):
+        return "add"
+    elif al_equal(op, "-"):
+        return "sub"
+    else:
+        return "mul"
+
+# Fold operands left-associatively into nested binary helper calls.
+# local
+def xar_np_fold(hs, args):
+    if (tail(args) is None):
+        return head(args)
+    else:
+        return xar_np_fold(hs, cons([hs, head(args), head(tail(args))], tail(tail(args))))
+
+# Wrap a Rust value bound for a `num` slot in `al-num-from` unless it is already a `num`.
+# local
+def xar_np_num_arg(e, k, lang: str):
+    if (al_equal(lang, "rust") and (not al_eq(k, sym("num")))):
+        return [string_to_symbol("al-num-from"), e]
+    else:
+        return e
+
+# Rewrite a list of expressions, returning `(values exprs kinds)`.
+# local
+def xar_np_list(xs, env, ftbl, lang: str, acc_e, acc_k):
+    if (not pairp(xs)):
+        return (reverse(acc_e), reverse(acc_k))
+    else:
+        e, k = xar_np_expr(head(xs), env, ftbl, lang)
+        return xar_np_list(tail(xs), env, ftbl, lang, cons(e, acc_e), cons(k, acc_k))
+
+# Rewrite call arguments for a callee whose parameters have numeric kinds (Rust `num` slots).
+# local
+def xar_np_call_args(es, ks, pks, lang: str, acc):
+    if (es is None):
+        return reverse(acc)
+    else:
+        return xar_np_call_args(tail(es), tail(ks), (tail(pks) if pairp(pks) else None), lang, cons(
+            (
+                xar_np_num_arg(head(es), head(ks), lang)
+                if (pairp(pks) and al_eq(head(pks), sym("num")))
+                else head(es)
+            ),
+            acc
+        ))
+
+# Rewrite `let`/`let*`/`par-let` bindings, threading numeric kinds into the body environment.
+# local
+def xar_np_bindings(bs, env0, env, ftbl, lang: str, seq: bool, acc):
+    if (not pairp(bs)):
+        return (reverse(acc), env)
+    else:
+        b = head(bs)
+        if (not (pairp(b) and pairp(tail(b)))):
+            return xar_np_bindings(tail(bs), env0, env, ftbl, lang, seq, cons(b, acc))
+        else:
+            lhs = head(b)
+            typed = (pairp(lhs) and (symbolp(head(lhs)) and pairp(tail(lhs))))
+            nm = (string_downcase(str(head(lhs))) if al_truthy(typed) else (string_downcase(str(lhs)) if symbolp(lhs) else ""))
+            dk = (xar_num_kind_of_type(head(tail(lhs))) if al_truthy(typed) else None)
+            ie, ik = xar_np_expr(head(tail(b)), (env if al_truthy(seq) else env0), ftbl, lang)
+            k = (dk if al_truthy(typed) else ik)
+            ie2 = (xar_np_num_arg(ie, ik, lang) if al_eq(dk, sym("num")) else ie)
+            env2 = (env if al_equal(nm, "") else (map_del(env, nm) if (k is None) else map_put(env, nm, k)))
+            return xar_np_bindings(tail(bs), env0, env2, ftbl, lang, seq, cons(cons(lhs, cons(ie2, tail(tail(b)))), acc))
+
+# Rewrite one expression, returning `(values expr kind)`: arithmetic touching a `num` operand calls
+# the checked `al-num-*` helpers in every non-JS target, arithmetic touching an `int` operand calls the
+# checked `al-int-*` helpers in the fixed-width targets (Rust, Go, C++20), and Rust `num` slots get
+# explicit conversions. JavaScript and TypeScript need none: BigInt and Number already behave so.
+def xar_np_expr(e, env, ftbl, lang: str):
+    if (symbolp(e) and (not (e is None)) and (not al_eq(e, True))):
+        return (e, al_map_get_or(env, string_downcase(str(e)), None))
+    elif (not pairp(e)):
+        return (e, None)
+    elif (not symbolp(head(e))):
+        es, _ks = xar_np_list(e, env, ftbl, lang, None, None)
+        return (es, None)
+    else:
+        hn = string_downcase(str(head(e)))
+        if al_truthy(xar_str_eq2(hn, "quote", "quasiquote")):
+            return (e, None)
+        elif ((al_equal(hn, "+") or al_equal(hn, "-") or al_equal(hn, "*")) and
+            pairp(tail(e)) and
+            al_truthy(xar_proper_list_p(e))):
+            es, ks = xar_np_list(tail(e), env, ftbl, lang, None, None)
+            has_num = xar_str_in_list_p("num", xar_map_list(ks, (lambda k: ("" if (k is None) else str(k)))))
+            has_int = xar_str_in_list_p("int", xar_map_list(ks, (lambda k: ("" if (k is None) else str(k)))))
+            fixed = xar_str_eq2(lang, "rust", "go")
+            int_ok = (fixed if al_truthy(fixed) else al_equal(lang, "cpp"))
+            args = (cons(0, es) if (al_equal(hn, "-") and (tail(es) is None)) else es)
+            if al_truthy(has_num):
+                return (xar_np_fold(xar_np_op_sym("num", hn), args), sym("num"))
+            elif (al_truthy(has_int) and al_truthy(int_ok)):
+                return (xar_np_fold(xar_np_op_sym("int", hn), args), sym("int"))
+            elif al_truthy(has_int):
+                return (cons(head(e), es), sym("int"))
+            else:
+                return (cons(head(e), es), None)
+        elif (al_equal(lang, "go") and
+            (al_truthy(xar_str_eq2(hn, "<", ">")) or al_truthy(xar_str_eq2(hn, "<=", ">="))) and
+            pairp(tail(e)) and
+            pairp(tail(tail(e))) and
+            (tail(tail(tail(e))) is None)):
+            es, ks = xar_np_list(tail(e), env, ftbl, lang, None, None)
+            if (al_eq(head(ks), sym("num")) or al_eq(head(tail(ks)), sym("num"))):
+                return (cons(
+                    string_to_symbol(("al-num-" + ("lt" if al_equal(hn, "<") else ("gt" if al_equal(hn, ">") else ("le" if al_equal(hn, "<=") else "ge"))))),
+                    es
+                ), None)
+            else:
+                return (cons(head(e), es), None)
+        elif ((al_equal(hn, "let") or al_equal(hn, "let*") or al_equal(hn, "par-let")) and
+            pairp(tail(e)) and
+            al_truthy(xar_proper_list_p(head(tail(e))))):
+            bs, env2 = xar_np_bindings(head(tail(e)), env, env, ftbl, lang, al_equal(hn, "let*"), None)
+            body, ks = xar_np_list(tail(tail(e)), env2, ftbl, lang, None, None)
+            return (cons(head(e), cons(bs, body)), (None if (ks is None) else xar_list_last(ks)))
+        elif (al_equal(hn, "lambda") and pairp(tail(e))):
+            body, _ks = xar_np_list(tail(tail(e)), xar_np_bind_params(head(tail(e)), env), ftbl, lang, None, None)
+            return (cons(head(e), cons(head(tail(e)), body)), None)
+        elif al_truthy(xar_np_def_p(e)):
+            return (xar_np_def(e, env, ftbl, lang), None)
+        elif (al_equal(hn, "if") and pairp(tail(e))):
+            es, ks = xar_np_list(tail(e), env, ftbl, lang, None, None)
+            return (cons(head(e), es), (
+                al_or(head(tail(ks)), lambda: (head(tail(tail(ks))) if pairp(tail(tail(ks))) else None))
+                if pairp(tail(ks))
+                else None
+            ))
+        elif al_equal(hn, "progn"):
+            es, ks = xar_np_list(tail(e), env, ftbl, lang, None, None)
+            return (cons(head(e), es), (None if (ks is None) else xar_list_last(ks)))
+        elif (hn in ftbl):
+            es, ks = xar_np_list(tail(e), env, ftbl, lang, None, None)
+            sig = ftbl.get(hn)
+            return (cons(head(e), xar_np_call_args(es, ks, al_at(sig, 1), lang, None)), al_at(sig, 0))
+        elif al_truthy(xar_proper_list_p(e)):
+            es, _ks = xar_np_list(tail(e), env, ftbl, lang, None, None)
+            return (cons(head(e), es), None)
+        else:
+            return (e, None)
+
+# Rewrite one definition's body under its typed parameters, converting a Rust `num` function's
+# non-`num` tail value with `al-num-from`.
+def xar_np_def(f, env, ftbl, lang: str):
+    params = head(tail(tail(f)))
+    rest = tail(tail(tail(f)))
+    has_ret = (
+        (
+            (pairp(tail(rest)) if al_truthy(xar_str_eq2(str(head(rest)), "->", "|->|")) else None)
+            if symbolp(head(rest))
+            else None
+        )
+        if pairp(rest)
+        else None
+    )
+    rk = (xar_num_kind_of_type(head(tail(rest))) if al_truthy(has_ret) else None)
+    pre = ([head(rest), head(tail(rest))] if al_truthy(has_ret) else None)
+    tail_2 = (tail(tail(rest)) if al_truthy(has_ret) else rest)
+    env2 = xar_np_bind_params(params, env)
+    es, ks = xar_np_list(tail_2, env2, ftbl, lang, None, None)
+    es2 = (
+        xar_append_fast(xar_np_butlast(es, None), [[string_to_symbol("al-num-from"), xar_list_last(es)]])
+        if (al_eq(rk, sym("num")) and
+            al_equal(lang, "rust") and
+            pairp(es) and
+            (not al_eq(xar_list_last(ks), sym("num"))))
+        else es
+    )
+    return cons(head(f), cons(head(tail(f)), cons(params, xar_append_fast(pre, es2))))
+
+# All elements of a proper list except its last.
+# local
+def xar_np_butlast(xs, acc):
+    if ((xs is None) or (tail(xs) is None)):
+        return reverse(acc)
+    else:
+        return xar_np_butlast(tail(xs), cons(head(xs), acc))
+
+# Rewrite the definitions of one scope: top-level and module definitions, impl members and trait
+# default bodies.
+# local
+def xar_np_forms(forms, ftbl, lang: str):
+    return xar_map_list(forms, (lambda f: (xar_np_def(f, {}, ftbl, lang) if al_truthy(xar_np_def_p(f)) else (cons(
+        head(f),
+        cons(
+            head(tail(f)),
+            xar_map_list(tail(tail(f)), (lambda d: (xar_np_def(d, {}, ftbl, lang) if al_truthy(xar_np_def_p(d)) else d)))
+        )
+    ) if (pairp(f) and
+        symbolp(head(f)) and
+        al_truthy(xar_str_eq2(str(head(f)), "impl", "trait")) and
+        pairp(tail(f))) else (cons(head(f), cons(head(tail(f)), xar_np_forms(tail(tail(f)), ftbl, lang))) if (pairp(f) and symbolp(head(f)) and al_equal(str(head(f)), "module") and pairp(tail(f))) else f)))))
+
+# Wave-T11 numeric pass: route arithmetic on `int` / `num` values through checked helpers so no
+# target silently wraps or mixes an exact integer with an f64 (only when the program uses them).
+def xar_t11_num_pass(forms, lang: str):
+    if al_truthy(xar_str_eq2(lang, "js", "ts")):
+        return forms
+    else:
+        ui, un = xar_num_type_uses(forms)
+        if (not (al_truthy(ui) or al_truthy(un))):
+            return forms
+        else:
+            return xar_np_forms(forms, xar_np_ftbl(forms, {}), lang)
+
+# Stable reorder moving dispatch entries whose head label (read by `label-of`) is `num`/`number`
+# after all others, so the any-number impl never shadows an `int`, `i64` or `f64` impl.
+def xar_num_impls_last(xs, label_of):
+    return xar_append_fast(xar_filter(xs, (lambda x: al_bool((not al_truthy(xar_str_eq2(label_of(x), "num", "number")))))), xar_filter(xs, (lambda x: xar_str_eq2(label_of(x), "num", "number"))))
+
+# Prepare a program for one target: desugar default methods, route `int`/`num` arithmetic through
+# checked helpers, and return `(values forms info)`, where `info` maps `norms` (user names), `ui` /
+# `un` (whether `int` / `num` types appear) and `helpers` (checked helpers called) read off the AST.
+def xar_t11_prepare(forms, lang: str):
+    norms = xar_user_norms(forms)
+    ui, un = xar_num_type_uses(forms)
+    out = xar_t11_num_pass(xar_t11_desugar(forms, lang), lang)
+    return (out, map_put(map_put(map_put(map_put({}, "norms", norms), "ui", ui), "un", un), "helpers", xar_t11_helper_uses(out, {})))
+
+# Set of checked-helper stems (`int_add`, `num_from`, ...) called anywhere in the prepared forms,
+# read from call heads only, so a string or comment naming a helper never emits it.
+# local
+def xar_t11_helper_uses(todo, acc):
+    if (not pairp(todo)):
+        return acc
+    elif (not pairp(head(todo))):
+        return xar_t11_helper_uses(tail(todo), acc)
+    else:
+        x = head(todo)
+        hd = head(x)
+        acc2 = (
+            map_put(acc, xar_t11_helper_stem(str(hd)), True)
+            if (symbolp(hd) and (not (xar_t11_helper_op(str(hd)) is None)))
+            else acc
+        )
+        if (symbolp(hd) and al_truthy(xar_str_eq2(str(hd), "quote", "quasiquote"))):
+            return xar_t11_helper_uses(tail(todo), acc2)
+        else:
+            return xar_t11_helper_uses(xar_append_fast(xar_strip_nonlist0(x), tail(todo)), acc2)
+
+# Helper stem of a checked helper symbol (`al-int-add` -> `int_add`).
+# local
+def xar_t11_helper_stem(nm: str) -> str:
+    rest = al_sub(nm, 3, al_len(nm))
+    d = string_find(rest, "-", 0)
+    return (al_sub(rest, 0, d) + "_" + al_sub(rest, al_wrap((d + 1)), al_len(rest)))
+
+# Record the user-name set, the AST facts and the collision-free numeric type names of one target.
+def xar_t11_stbl(stbl, info, lang: str):
+    norms = info.get("norms")
+    s0 = map_put(map_put(map_put(map_put(({} if (stbl is None) else stbl), "__user_norms", norms), "__t11_uses_int", info.get("ui")), "__t11_uses_num", info.get("un")), "__t11_helpers", info.get("helpers"))
+    int_base = ("AlienInt" if al_equal(lang, "rust") else "AlInt")
+    return map_put(map_put(s0, "__t11_int_name", xar_fresh_name(int_base, norms)), "__t11_num_name", xar_fresh_name("AlienNum", norms))
+
+# Collision-free spelling of a synthesized top-level name in the target (`OrdDefaults`, `Ord_i64`).
+def xar_t11_fresh(base: str, stbl) -> str:
+    return xar_fresh_name(base, (None if (stbl is None) else stbl.get("__user_norms")))
+
+# Rendered name of the exact-integer type alias in Rust, Go and C++20.
+def xar_t11_int_name(stbl, lang: str) -> str:
+    return al_map_get_or(({} if (stbl is None) else stbl), "__t11_int_name", ("AlienInt" if al_equal(lang, "rust") else "AlInt"))
+
+# Rendered name of the Rust any-number type.
+def xar_t11_num_name(stbl) -> str:
+    return al_map_get_or(({} if (stbl is None) else stbl), "__t11_num_name", "AlienNum")
+
+# Exact-numeric preamble of one target: the `int`/`num` type aliases the program's types use and the
+# checked helpers the prepared AST calls, each stating the target's limit so no answer is silently wrong.
+def xar_t11_num_prelude(lang: str, stbl) -> str:
+    used = al_map_get_or(({} if (stbl is None) else stbl), "__t11_helpers", {})
+    any_num = (
+        al_bool(("num_add" in used)) or
+        (
+            al_bool(("num_sub" in used)) or
+            (
+                al_bool(("num_mul" in used)) or
+                (
+                    al_bool(("num_from" in used)) or
+                    (
+                        al_bool(("num_lt" in used)) or
+                        (al_bool(("num_gt" in used)) or (al_bool(("num_le" in used)) or al_bool(("num_ge" in used))))
+                    )
+                )
+            )
+        )
+    )
+    any_int = (al_bool(("int_add" in used)) or (al_bool(("int_sub" in used)) or al_bool(("int_mul" in used))))
+    ui = (
+        any_int
+        if al_truthy(any_int)
+        else (
+            any_num
+            if al_truthy(any_num)
+            else (stbl.get("__t11_uses_int") if (not (stbl is None)) else None)
+        )
+    )
+    un = (
+        any_num
+        if al_truthy(any_num)
+        else (stbl.get("__t11_uses_num") if (not (stbl is None)) else None)
+    )
+    if al_equal(lang, "rust"):
+        return xar_t11_rust_prelude(stbl, ui, un, any_int, any_num)
+    elif al_equal(lang, "cpp"):
+        return xar_t11_cpp_prelude(stbl, ui, any_int, any_num)
+    elif al_equal(lang, "go"):
+        return xar_t11_go_prelude(stbl, ui, any_int, any_num, used)
+    elif al_equal(lang, "py"):
+        if al_truthy(any_num):
+            return xar_t11_py_num_helpers()
+        else:
+            return ""
+    else:
+        return ""
+
+# Rust `int`/`num` aliases and checked helpers: `int` is `i128`, `num` an enum of exact integer or f64.
+# local
+def xar_t11_rust_prelude(stbl, ui, un, any_int, any_num) -> str:
+    iname = xar_t11_int_name(stbl, "rust")
+    nname = xar_t11_num_name(stbl)
+    return ((
+        ("// Alien `int` is an exact integer; this Rust view spells it i128 (" + iname + "): int arithmetic is checked and\n" + "// panics past the i128 range, and an integer literal outside it is a compile error.\n" + "pub type " + iname + " = i128;\n")
+        if (al_truthy(ui) or al_truthy(un))
+        else ""
+    ) + (
+        (xar_t11_rust_int_fn("add", "checked_add", iname) + xar_t11_rust_int_fn("sub", "checked_sub", iname) + xar_t11_rust_int_fn("mul", "checked_mul", iname))
+        if (al_truthy(any_int) or al_truthy(any_num) or al_truthy(un))
+        else ""
+    ) + (
+        ("// Alien `num` is any number: an exact integer or an f64; mixing the two in arithmetic or a comparison panics,\n" + "// as Alien raises a type error.\n" + "#[derive(Debug, Clone, Copy, PartialEq)]\n" + "pub enum " + nname + " {\n    Int(" + iname + "),\n    F64(f64),\n}\n" + xar_t11_rust_from(nname, "i32", ("Int(x as " + iname + ")")) + xar_t11_rust_from(nname, "i64", ("Int(x as " + iname + ")")) + xar_t11_rust_from(nname, "i128", "Int(x)") + xar_t11_rust_from(nname, "f64", "F64(x)") + "impl PartialOrd for " + nname + " {\n" + "    fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {\n" + "        match (self, o) {\n" + "            (" + nname + "::Int(a), " + nname + "::Int(b)) => a.partial_cmp(b),\n" + "            (" + nname + "::F64(a), " + nname + "::F64(b)) => a.partial_cmp(b),\n" + "            _ => panic!(\"Alien num comparison: cannot mix int and f64\"),\n" + "        }\n    }\n}\n" + "impl std::fmt::Display for " + nname + " {\n" + "    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {\n" + "        match self {\n            " + nname + "::Int(v) => write!(f, \"{}\", v),\n            " + nname + "::F64(v) => write!(f, \"{:?}\", v),\n        }\n    }\n}\n" + "pub fn al_num_from<T: Into<" + nname + ">>(x: T) -> " + nname + " {\n    x.into()\n}\n" + "pub fn al_num_arith(a: " + nname + ", b: " + nname + ", op: char) -> " + nname + " {\n" + "    match (a, b) {\n" + "        (" + nname + "::Int(x), " + nname + "::Int(y)) => " + nname + "::Int(match op { '+' => al_int_add(x, y), '-' => al_int_sub(x, y), _ => al_int_mul(x, y) }),\n" + "        (" + nname + "::F64(x), " + nname + "::F64(y)) => " + nname + "::F64(match op { '+' => x + y, '-' => x - y, _ => x * y }),\n" + "        _ => panic!(\"Alien num arithmetic: cannot mix int and f64 (Alien raises a type error)\"),\n" + "    }\n}\n" + xar_t11_rust_num_fn("add", "+", "Add", nname) + xar_t11_rust_num_fn("sub", "-", "Sub", nname) + xar_t11_rust_num_fn("mul", "*", "Mul", nname))
+        if al_truthy(un)
+        else ""
+    ) + ("\n" if (al_truthy(ui) or al_truthy(un)) else ""))
+
+# One checked Rust `int` helper.
+# local
+def xar_t11_rust_int_fn(op: str, chk: str, iname: str) -> str:
+    return ("pub fn al_int_" + op + "(a: impl Into<" + iname + ">, b: impl Into<" + iname + ">) -> " + iname + " {\n" + "    a.into()." + chk + "(b.into()).expect(\"Alien int overflow: exceeds the Rust view's i128 range\")\n}\n")
+
+# One `From` conversion into the Rust `num` enum.
+# local
+def xar_t11_rust_from(nname: str, src: str, a: str) -> str:
+    return ("impl From<" + src + "> for " + nname + " {\n    fn from(x: " + src + ") -> Self {\n        " + nname + "::" + a + "\n    }\n}\n")
+
+# One Rust `num` helper plus its operator impl.
+# local
+def xar_t11_rust_num_fn(op: str, sym_op: str, tr: str, nname: str) -> str:
+    return ("pub fn al_num_" + op + "(a: impl Into<" + nname + ">, b: impl Into<" + nname + ">) -> " + nname + " {\n" + "    al_num_arith(a.into(), b.into(), '" + sym_op + "')\n}\n" + "impl std::ops::" + tr + " for " + nname + " {\n    type Output = " + nname + ";\n" + "    fn " + op + "(self, o: " + nname + ") -> " + nname + " {\n        al_num_arith(self, o, '" + sym_op + "')\n    }\n}\n")
+
+# C++20 `int` alias and checked helpers: `int` is a 64-bit `AlInt`, `num` an `AlVal`.
+# local
+def xar_t11_cpp_prelude(stbl, ui, any_int, any_num) -> str:
+    iname = xar_t11_int_name(stbl, "cpp")
+    return ((
+        ("// Alien `int` is an exact integer; this C++20 view spells it as 64-bit " + iname + ": int arithmetic is checked and\n" + "// throws std::overflow_error past the int64_t range, as does evaluating an integer literal beyond it.\n" + "using " + iname + " = int64_t;\n")
+        if al_truthy(ui)
+        else ""
+    ) + (
+        (xar_t11_cpp_int_fn("add", iname) + xar_t11_cpp_int_fn("sub", iname) + xar_t11_cpp_int_fn("mul", iname))
+        if (al_truthy(any_int) or al_truthy(any_num))
+        else ""
+    ) + (
+        ("// Alien `num` (any number) is an AlVal holding an int64_t or a double; mixing the two in arithmetic\n" + "// throws std::domain_error, as Alien raises a type error.\n" + "[[nodiscard]] inline AlVal al_num_arith(const AlVal& a, const AlVal& b, char op) {\n" + "  if (a.is_int() && b.is_int()) return AlVal(op == '+' ? al_int_add(a.iv, b.iv) : op == '-' ? al_int_sub(a.iv, b.iv) : al_int_mul(a.iv, b.iv));\n" + "  if (a.is_f64() && b.is_f64()) return AlVal(op == '+' ? a.fv + b.fv : op == '-' ? a.fv - b.fv : a.fv * b.fv);\n" + "  throw std::domain_error(\"Alien num arithmetic: cannot mix int and f64 (Alien raises a type error)\");\n" + "}\n" + "[[nodiscard]] inline AlVal al_num_add(const AlVal& a, const AlVal& b) { return al_num_arith(a, b, '+'); }\n" + "[[nodiscard]] inline AlVal al_num_sub(const AlVal& a, const AlVal& b) { return al_num_arith(a, b, '-'); }\n" + "[[nodiscard]] inline AlVal al_num_mul(const AlVal& a, const AlVal& b) { return al_num_arith(a, b, '*'); }\n")
+        if al_truthy(any_num)
+        else ""
+    ) + ("\n" if al_truthy(ui) else ""))
+
+# One checked C++20 `int` helper.
+# local
+def xar_t11_cpp_int_fn(op: str, iname: str) -> str:
+    return ("[[nodiscard]] inline " + iname + " al_int_" + op + "(" + iname + " a, " + iname + " b) {\n" + "  " + iname + " r;\n" + "  if (__builtin_" + op + "_overflow(a, b, &r)) throw std::overflow_error(\"Alien int overflow: exceeds the C++20 view's 64-bit range\");\n" + "  return r;\n}\n")
+
+# Go `int` alias and checked helpers: `int` is a 64-bit `AlInt`, `num` an `any`.
+# local
+def xar_t11_go_prelude(stbl, ui, any_int, any_num, used) -> str:
+    iname = xar_t11_int_name(stbl, "go")
+    return ((
+        ("// Alien `int` is an exact integer; this Go view spells it as 64-bit " + iname + ": int arithmetic is checked and\n" + "// panics past the int64 range, and an integer literal beyond it is a compile error.\n" + "type " + iname + " = int64\n\n")
+        if al_truthy(ui)
+        else ""
+    ) + (
+        ("func alIntAdd(a, b " + iname + ") " + iname + " {\n\tr := a + b\n\tif (b > 0 && r < a) || (b < 0 && r > a) {\n\t\tpanic(\"Alien int overflow: exceeds the Go view's 64-bit range\")\n\t}\n\treturn r\n}\n\n" + "func alIntSub(a, b " + iname + ") " + iname + " {\n\tr := a - b\n\tif (b < 0 && r < a) || (b > 0 && r > a) {\n\t\tpanic(\"Alien int overflow: exceeds the Go view's 64-bit range\")\n\t}\n\treturn r\n}\n\n" + "func alIntMul(a, b " + iname + ") " + iname + " {\n\tif a == 0 || b == 0 {\n\t\treturn 0\n\t}\n\tr := a * b\n" + "\tif r/b != a || (a == -1 && b == -1<<63) || (b == -1 && a == -1<<63) {\n\t\tpanic(\"Alien int overflow: exceeds the Go view's 64-bit range\")\n\t}\n\treturn r\n}\n\n")
+        if (al_truthy(any_int) or al_truthy(any_num))
+        else ""
+    ) + (
+        ("// Alien `num` (any number) is an any holding an int64 or a float64; mixing the two panics, as Alien raises a type error.\n" + "func alNumInt(x any) (" + iname + ", bool) {\n\tswitch v := x.(type) {\n\tcase int64:\n\t\treturn v, true\n\tcase int:\n\t\treturn " + iname + "(v), true\n\t}\n\treturn 0, false\n}\n\n" + "func alNumArith(a, b any, op byte) any {\n\tai, aok := alNumInt(a)\n\tbi, bok := alNumInt(b)\n\tif aok && bok {\n\t\tswitch op {\n\t\tcase '+':\n\t\t\treturn alIntAdd(ai, bi)\n\t\tcase '-':\n\t\t\treturn alIntSub(ai, bi)\n\t\t}\n\t\treturn alIntMul(ai, bi)\n\t}\n" + "\taf, afok := a.(float64)\n\tbf, bfok := b.(float64)\n\tif afok && bfok {\n\t\tswitch op {\n\t\tcase '+':\n\t\t\treturn af + bf\n\t\tcase '-':\n\t\t\treturn af - bf\n\t\t}\n\t\treturn af * bf\n\t}\n" + "\tpanic(\"Alien num arithmetic: cannot mix int and f64 (Alien raises a type error)\")\n}\n\n" + "func alNumAdd(a, b any) any { return alNumArith(a, b, '+') }\n\n" + "func alNumSub(a, b any) any { return alNumArith(a, b, '-') }\n\n" + "func alNumMul(a, b any) any { return alNumArith(a, b, '*') }\n\n")
+        if al_truthy(any_num)
+        else ""
+    ) + (
+        ("func alNumCmp(a, b any) int {\n\tai, aok := alNumInt(a)\n\tbi, bok := alNumInt(b)\n\tif aok && bok {\n\t\tif ai < bi {\n\t\t\treturn -1\n\t\t} else if ai > bi {\n\t\t\treturn 1\n\t\t}\n\t\treturn 0\n\t}\n" + "\taf, afok := a.(float64)\n\tbf, bfok := b.(float64)\n\tif afok && bfok {\n\t\tif af < bf {\n\t\t\treturn -1\n\t\t} else if af > bf {\n\t\t\treturn 1\n\t\t}\n\t\treturn 0\n\t}\n" + "\tpanic(\"Alien num comparison: cannot mix int and f64\")\n}\n\n" + "func alNumLt(a, b any) bool { return alNumCmp(a, b) < 0 }\n\n" + "func alNumGt(a, b any) bool { return alNumCmp(a, b) > 0 }\n\n" + "func alNumLe(a, b any) bool { return alNumCmp(a, b) <= 0 }\n\n" + "func alNumGe(a, b any) bool { return alNumCmp(a, b) >= 0 }\n\n")
+        if (("num_lt" in used) or ("num_gt" in used) or ("num_le" in used) or ("num_ge" in used))
+        else ""
+    ))
+
+# Python checked `num` helpers: mixing an int with a float raises TypeError, as Alien does.
+# local
+def xar_t11_py_num_helpers() -> str:
+    return ("def _al_num_chk(a, b):  # Alien `num`: an exact int or a float; mixing the two is a type error as in Alien\n" + "    if isinstance(a, bool) or isinstance(b, bool) or (type(a) is float) != (type(b) is float):\n" + "        raise TypeError(\"Alien num arithmetic: cannot mix int and f64\")\n" + "def al_num_add(a, b): _al_num_chk(a, b); return a + b\n" + "def al_num_sub(a, b): _al_num_chk(a, b); return a - b\n" + "def al_num_mul(a, b): _al_num_chk(a, b); return a * b\n")
+
+# Erlang checked `num` helpers appended after the module's functions when the prepared AST calls them.
+def xar_t11_erl_num_helpers(info) -> str:
+    if (not al_truthy((
+        lambda h:
+            (al_bool(("num_add" in h)) or (al_bool(("num_sub" in h)) or al_bool(("num_mul" in h))))
+    )(info.get("helpers")))):
+        return ""
+    else:
+        return ("%% Alien `num`: an exact integer or a float; mixing the two is a type error as in Alien\n" + "al_num_add(A, B) when is_integer(A), is_integer(B); is_float(A), is_float(B) -> A + B;\n" + "al_num_add(A, B) -> erlang:error({badarith, {cannot_mix_int_and_f64, A, B}}).\n\n" + "al_num_sub(A, B) when is_integer(A), is_integer(B); is_float(A), is_float(B) -> A - B;\n" + "al_num_sub(A, B) -> erlang:error({badarith, {cannot_mix_int_and_f64, A, B}}).\n\n" + "al_num_mul(A, B) when is_integer(A), is_integer(B); is_float(A), is_float(B) -> A * B;\n" + "al_num_mul(A, B) -> erlang:error({badarith, {cannot_mix_int_and_f64, A, B}}).\n\n")
 
 # Parameter list, return marker and return type of a definition, the pieces a generated forwarder or
 # interface method reuses verbatim.
@@ -3531,58 +4988,64 @@ def xar_known_prim_type_p(nm0):
             (
                 al_equal(nm, "fixnum") or
                 (
-                    al_equal(nm, "f64") or
+                    al_equal(nm, "num") or
                     (
-                        al_equal(nm, "float") or
+                        al_equal(nm, "number") or
                         (
-                            al_equal(nm, "bool") or
+                            al_equal(nm, "f64") or
                             (
-                                al_equal(nm, "boolean") or
+                                al_equal(nm, "float") or
                                 (
-                                    al_equal(nm, "str") or
+                                    al_equal(nm, "bool") or
                                     (
-                                        al_equal(nm, "string") or
+                                        al_equal(nm, "boolean") or
                                         (
-                                            al_equal(nm, "sym") or
+                                            al_equal(nm, "str") or
                                             (
-                                                al_equal(nm, "symbol") or
+                                                al_equal(nm, "string") or
                                                 (
-                                                    al_equal(nm, "slice") or
+                                                    al_equal(nm, "sym") or
                                                     (
-                                                        al_equal(nm, "f64-vec") or
+                                                        al_equal(nm, "symbol") or
                                                         (
-                                                            al_equal(nm, "i64-vec") or
+                                                            al_equal(nm, "slice") or
                                                             (
-                                                                al_equal(nm, "f32-vec") or
+                                                                al_equal(nm, "f64-vec") or
                                                                 (
-                                                                    al_equal(nm, "i32-vec") or
+                                                                    al_equal(nm, "i64-vec") or
                                                                     (
-                                                                        al_equal(nm, "u8-vec") or
+                                                                        al_equal(nm, "f32-vec") or
                                                                         (
-                                                                            al_equal(nm, "vec") or
+                                                                            al_equal(nm, "i32-vec") or
                                                                             (
-                                                                                al_equal(nm, "vector") or
+                                                                                al_equal(nm, "u8-vec") or
                                                                                 (
-                                                                                    al_equal(nm, "pvec") or
+                                                                                    al_equal(nm, "vec") or
                                                                                     (
-                                                                                        al_equal(nm, "map") or
+                                                                                        al_equal(nm, "vector") or
                                                                                         (
-                                                                                            al_equal(nm, "pid") or
+                                                                                            al_equal(nm, "pvec") or
                                                                                             (
-                                                                                                al_equal(nm, "any") or
+                                                                                                al_equal(nm, "map") or
                                                                                                 (
-                                                                                                    al_equal(nm, "val") or
+                                                                                                    al_equal(nm, "pid") or
                                                                                                     (
-                                                                                                        al_equal(nm, "list") or
+                                                                                                        al_equal(nm, "any") or
                                                                                                         (
-                                                                                                            al_equal(nm, "pair") or
+                                                                                                            al_equal(nm, "val") or
                                                                                                             (
-                                                                                                                al_equal(nm, "tuple") or
+                                                                                                                al_equal(nm, "list") or
                                                                                                                 (
-                                                                                                                    al_equal(nm, "future") or
+                                                                                                                    al_equal(nm, "pair") or
                                                                                                                     (
-                                                                                                                        al_equal(nm, "fn") or
-                                                                                                                        (al_equal(nm, "function") or (al_equal(nm, "values") or al_equal(nm, "struct")))
+                                                                                                                        al_equal(nm, "tuple") or
+                                                                                                                        (
+                                                                                                                            al_equal(nm, "future") or
+                                                                                                                            (
+                                                                                                                                al_equal(nm, "fn") or
+                                                                                                                                (al_equal(nm, "function") or (al_equal(nm, "values") or al_equal(nm, "struct")))
+                                                                                                                            )
+                                                                                                                        )
                                                                                                                     )
                                                                                                                 )
                                                                                                             )
@@ -4049,8 +5512,12 @@ def xar_render_type_in(ty0, lang, kw, env, stbl):
                 return hit
             else:
                 return xar_pascal_ident(nm, kw)
-        elif (al_equal(nm, "i64") or al_equal(nm, "int") or al_equal(nm, "fixnum")):
+        elif al_truthy(xar_str_eq2(nm, "i64", "fixnum")):
             return xar_lang_case(lang, "int", "bigint", "i64")
+        elif al_equal(nm, "int"):
+            return xar_lang_case(lang, "int", "bigint", xar_t11_int_name(stbl, "rust"))
+        elif al_truthy(xar_str_eq2(nm, "num", "number")):
+            return xar_lang_case(lang, "int | float", "(bigint | number)", xar_t11_num_name(stbl))
         elif al_truthy(xar_str_eq2(nm, "f64", "float")):
             return xar_lang_case(lang, "float", "number", "f64")
         elif al_truthy(xar_str_eq2(nm, "bool", "boolean")):
@@ -5328,7 +6795,21 @@ def xar_prescan_trait(f, stbl, cases, mod_pfx):
     tlow = string_downcase(traw)
     tkey = (tlow if (mod_pfx is None) else (mod_pfx + "/" + tlow))
     s0 = map_put(map_put(map_put(map_put(xar_mod_put_def(stbl, mod_pfx, tlow), ("__trait_" + tkey), f), ("__trait_pascal_" + tkey), xar_pascal_base_for(traw, cases)), "__has_traits", True), "__has_trait_decl", True)
-    return xar_prescan_trait_methods(tkey, mod_pfx, xar_trait_methods(f), s0, None)
+    syn = xar_trait_synth_names(f)
+    s1 = (
+        s0
+        if (syn is None)
+        else map_put(s0, "__synth_defs", xar_rev_set_add(syn, al_map_get_or(s0, "__synth_defs", {})))
+    )
+    return xar_prescan_trait_methods(tkey, mod_pfx, xar_trait_methods(f), s1, None)
+
+# Add every string of a list to a set map, the shape `__synth_defs` keeps its names in.
+# local
+def xar_rev_set_add(xs, m):
+    if (xs is None):
+        return m
+    else:
+        return xar_rev_set_add(tail(xs), map_put(m, head(xs), True))
 
 # Add a list of lowercased method names into an inline module's export map `exps`.
 def xar_put_exp_list(ms, exps):
@@ -5364,15 +6845,26 @@ def xar_prescan_impl_names(ds, stbl, mod_pfx):
         return xar_prescan_impl_names(tail(ds), xar_mod_put_def(stbl, mod_pfx, string_downcase(fraw)), mod_pfx)
 
 # Append one `impl` record (carrying its source module and import context) to its canonical trait's
-# implementation list and register its expanded member names in `mod-pfx`.
+# implementation list, mark the synthesized default stubs it inherits, and register its expanded
+# member names in `mod-pfx`.
 def xar_prescan_impl_ctx(f, stbl, mod_ctx, mod_pfx):
-    traw, _ty = xar_impl_hdr(f)
+    traw, ty = xar_impl_hdr(f)
     tkey = xar_resolve_trait_key_ctx(traw, mod_ctx, stbl)
     k = ("__impls_" + tkey)
     prev = al_map_get_or(stbl, k, None)
     rec = [f, mod_pfx, xar_ctx_aliases(mod_ctx), xar_ctx_unqual(mod_ctx)]
     s0 = map_put(map_put(stbl, k, xar_append_fast(prev, [rec])), "__has_traits", True)
-    return xar_prescan_impl_names(xar_impl_renamed_members_in(f, tkey, mod_pfx), s0, mod_pfx)
+    s1 = xar_mark_stub_defs(xar_impl_default_stub_lows(f), xar_impl_base_raw_in(tkey, mod_pfx, ty), s0)
+    return xar_prescan_impl_names(xar_impl_renamed_members_in(f, tkey, mod_pfx), s1, mod_pfx)
+
+# Record the expanded names of an impl's synthesized default stubs (`ord-i64-le`) under
+# `__stub_def_<name>`, so annotations can leave them out.
+# local
+def xar_mark_stub_defs(lows, base: str, stbl):
+    if (lows is None):
+        return stbl
+    else:
+        return xar_mark_stub_defs(tail(lows), base, map_put(stbl, ("__stub_def_" + base + "-" + head(lows)), True))
 
 # Trait declaration form registered under a canonical trait key (`"ord"` or `"m/ord"`), or `nil`.
 def xar_trait_form_of(tkey, stbl):

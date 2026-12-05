@@ -186,7 +186,7 @@ pub fn xa_macho_u64_str(v: Val) -> Val {
     if ((v >= -1152921504606846976) && (v <= 1152921504606846975)) {
         bytes_u64(v)
     } else {
-        let u = (if (v < 0) { (v + bigint("18446744073709551616")) } else { v });
+        let u = (if (v < 0) { (v + 18446744073709551616i128) } else { v });
         let lo = al_mod(u, 4294967296);
         let hi = al_mod(al_div((u - lo), 4294967296), 4294967296);
         bytes_concat(vec![bytes_u32(lo), bytes_u32(hi)])

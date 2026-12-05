@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 143 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 150 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xar_go_tabs_loop/2, xar_go_indent/1, xar_go_hex_byte/1, xar_go_escape_str_loop/5, xar_go_escape_str/1, xar_go_fix_utf8_loop/5, xar_go_fix_utf8/1, xar_go_kw_map/0, xar_go_helper_names/0, xar_go_internal_names/0, xar_go_san_special/1, xar_go_san_loop/5, xar_go_fix_head/2, xar_go_sanitize_ident_base/2, xar_go_ucfirst/1, xar_go_field_name/2, xar_go_user_defs_loop/2, xar_go_build_mangle/2, xar_go_detect_sole_mod/1, xar_go_last_dot_seg/1, xar_go_pkg_clean_loop/4, xar_go_pkg_name/2, xar_go_sole_mod_p/2, xar_go_mod_flat_segs/3, xar_go_mod_flat_pfx/2, xar_go_mod_pascal_segs/3, xar_go_mod_pascal_pfx/2, xar_go_lookup_pascal/4, xar_go_env_lookup/3, xar_go_collect_mod_flat_defs/5, xar_go_collect_top_defs/5, xar_go_seed_def_names/5, xar_go_env_seed_top_defs/3, xar_go_render_type_tp/5, xar_go_render_ret_type_tp/5, xar_go_any_tuple/2, xar_go_expr_values_arity/1, xar_go_int_lit/1, xar_go_num_lit/1, xar_go_render_quote_list/2, xar_go_render_qq_list/5, xar_go_wrap_recv/1, xar_go_render_cond/3, xar_go_render_andor/4, xar_go_infix_op/1, xar_go_cmp_op_p/1, xar_go_render_infix_raw/4, xar_go_render_infix/4, xar_go_render_map_pairs/2, xar_go_render_map_expr/3, xar_go_struct_lit_fields/4, xar_go_render_adt_lit_ty/5, xar_go_render_call_args/5, xar_go_render_iife/3, xar_go_render_lambda_expr/4, xar_go_render_ret_expr/3, xar_go_render_user_call/4, xar_go_render_builtin_expr/3, xar_go_render_expr/3, xar_go_pat_list/4, xar_go_pat_vec/7, xar_go_pat_struct_fields/9, xar_go_pat_struct/6, xar_go_pat_quote_eq/2, xar_go_pat_cond/4, xar_go_pat_collect_vec_binds/6, xar_go_pat_collect_struct_binds/9, xar_go_pat_collect_binds/5, xar_go_pat_struct_fields_direct/6, xar_go_pat_collect_struct_binds_direct/6, xar_go_match_struct_pat_info/4, xar_go_emit_pat_binds/4, xar_go_guard_bind_stmts/3, xar_go_render_guard_with_binds/4, xar_go_emit_nil_fallback/3, xar_go_render_ret_match_or_guarded/14, xar_go_render_ret_match_clauses/9, xar_go_render_match_or_guarded/14, xar_go_render_match_clauses/10, xar_go_call_stmt_p/1, xar_go_emit_ret_str/4, xar_go_emit_pass/3, xar_go_emit_let_line/5, xar_go_let_prep_loop/5, xar_go_emit_let_bnds/3, xar_go_letstar_emit_loop/5, xar_go_mvlet_bind_loop/4, xar_go_emit_mvlet/5, xar_go_render_if_chain/10, xar_go_render_cond_chain/8, xar_go_switch_keys_list/2, xar_go_render_switch_clauses/8, xar_go_render_case_stmt/7, xar_go_render_match_stmt/7, xar_go_render_recv_match_stmt/6, xar_go_render_stmts/7, xar_go_record_param_types/3, xar_go_fmt_params/4, xar_go_render_defun_env/4, xar_go_pascal_tparams/3, xar_go_fmt_tparams_decl/2, xar_go_trait_name_in/4, xar_go_trait_name/3, xar_go_bound_str/6, xar_go_tparams_decl_b/6, xar_go_sig_params/6, xar_go_sig_args/3, xar_go_trait_methods/6, xar_go_render_trait_env/3, xar_go_mod_fn_name_for/4, xar_go_mod_fn_name/4, xar_go_impl_methods/7, xar_go_any_params/3, xar_go_assert_args/6, xar_go_forwarder_clauses/9, xar_go_common_ret_type/6, xar_go_trait_forwarders/8, xar_go_impl_ty_label/3, xar_go_render_impl_env/3, xar_go_render_impl_bodies/4, xar_go_fmt_tparams_use/1, xar_go_prep_struct_fields/10, xar_go_struct_field_lines/3, xar_go_ctor_inits/3, xar_go_render_defstruct_env/3, xar_go_render_data_variants/9, xar_go_render_data_env/3, xar_go_render_type_alias_env/3, xar_go_render_import/2, xar_go_render_module_env/6, xar_go_render_top_form/7, xar_go_render_top_loop/8, xar_go_prelude_code/1, xar_go_render_prelude/1, xar_go_render_banner/2, xar_go_extract_param_tys/3, xar_go_prescan_data_variants/9, xar_go_prescan_extras/4, xar_render_go_program_full/4, xar_render_go_program/3, xar_render_go_program_src/3, al_toplevel/0]).
+-export([xar_go_tabs_loop/2, xar_go_indent/1, xar_go_hex_byte/1, xar_go_escape_str_loop/5, xar_go_escape_str/1, xar_go_fix_utf8_loop/5, xar_go_fix_utf8/1, xar_go_kw_map/0, xar_go_helper_names/0, xar_go_internal_names/0, xar_go_san_special/1, xar_go_san_loop/5, xar_go_fix_head/2, xar_go_sanitize_ident_base/2, xar_go_ucfirst/1, xar_go_field_name/2, xar_go_user_defs_loop/2, xar_go_build_mangle/2, xar_go_detect_sole_mod/1, xar_go_last_dot_seg/1, xar_go_pkg_clean_loop/4, xar_go_pkg_name/2, xar_go_sole_mod_p/2, xar_go_mod_flat_segs/3, xar_go_mod_flat_pfx/2, xar_go_mod_pascal_segs/3, xar_go_mod_pascal_pfx/2, xar_go_lookup_pascal/4, xar_go_env_lookup/3, xar_go_collect_mod_flat_defs/5, xar_go_collect_top_defs/5, xar_go_seed_def_names/5, xar_go_env_seed_top_defs/3, xar_go_render_type_tp/5, xar_go_render_ret_type_tp/5, xar_go_any_tuple/2, xar_go_expr_values_arity/1, xar_go_int_lit/1, xar_go_num_lit/1, xar_go_render_quote_list/2, xar_go_render_qq_list/5, xar_go_wrap_recv/1, xar_go_render_cond/3, xar_go_render_andor/4, xar_go_infix_op/1, xar_go_cmp_op_p/1, xar_go_render_infix_raw/4, xar_go_render_infix/4, xar_go_render_map_pairs/2, xar_go_render_map_expr/3, xar_go_struct_lit_fields/4, xar_go_render_adt_lit_ty/5, xar_go_render_call_args/5, xar_go_render_iife/3, xar_go_render_lambda_expr/4, xar_go_render_ret_expr/3, xar_go_render_user_call/4, xar_go_render_builtin_expr/3, xar_go_render_expr/3, xar_go_pat_list/4, xar_go_pat_vec/7, xar_go_pat_struct_fields/9, xar_go_pat_struct/6, xar_go_pat_quote_eq/2, xar_go_pat_cond/4, xar_go_pat_collect_vec_binds/6, xar_go_pat_collect_struct_binds/9, xar_go_pat_collect_binds/5, xar_go_pat_struct_fields_direct/6, xar_go_pat_collect_struct_binds_direct/6, xar_go_match_struct_pat_info/4, xar_go_emit_pat_binds/4, xar_go_guard_bind_stmts/3, xar_go_render_guard_with_binds/4, xar_go_emit_nil_fallback/3, xar_go_render_ret_match_or_guarded/14, xar_go_render_ret_match_clauses/9, xar_go_render_match_or_guarded/14, xar_go_render_match_clauses/10, xar_go_call_stmt_p/1, xar_go_emit_ret_str/4, xar_go_emit_pass/3, xar_go_emit_let_line/5, xar_go_let_prep_loop/5, xar_go_emit_let_bnds/3, xar_go_letstar_emit_loop/5, xar_go_mvlet_bind_loop/4, xar_go_emit_mvlet/5, xar_go_render_if_chain/10, xar_go_render_cond_chain/8, xar_go_switch_keys_list/2, xar_go_render_switch_clauses/8, xar_go_render_case_stmt/7, xar_go_render_match_stmt/7, xar_go_render_recv_match_stmt/6, xar_go_render_stmts/7, xar_go_record_param_types/3, xar_go_fmt_params/4, xar_go_render_defun_env/4, xar_go_pascal_tparams/3, xar_go_fmt_tparams_decl/2, xar_go_trait_name_in/4, xar_go_trait_name/3, xar_go_sig_params/6, xar_go_sig_args/3, xar_go_trait_methods/6, xar_go_render_trait_env/3, xar_go_default_ref/5, xar_go_defaults_name/2, xar_go_trait_defaults/7, xar_go_mod_fn_name_for/4, xar_go_mod_fn_name/4, xar_go_impl_methods/7, xar_go_any_params/3, xar_go_assert_args/6, xar_go_forwarder_clauses/9, xar_go_any_tparams_stbl/2, xar_go_common_ret_type/6, xar_go_trait_forwarders/8, xar_go_impl_ty_label/3, xar_go_render_impl_env/3, xar_go_impl_embeds/9, xar_go_impl_recv_in/4, xar_go_impl_recv/3, xar_go_render_impl_bodies/4, xar_go_fmt_tparams_use/1, xar_go_prep_struct_fields/10, xar_go_struct_field_lines/3, xar_go_ctor_inits/3, xar_go_render_defstruct_env/3, xar_go_render_data_variants/9, xar_go_render_data_env/3, xar_go_render_type_alias_env/3, xar_go_render_import/2, xar_go_render_module_env/6, xar_go_render_top_form/7, xar_go_render_top_loop/8, xar_go_prelude_code/1, xar_go_render_prelude/1, xar_go_render_banner/2, xar_go_extract_param_tys/3, xar_go_prescan_data_variants/9, xar_go_prescan_extras/4, xar_render_go_program_full/4, xar_render_go_program/3, xar_render_go_program_src/3, al_toplevel/0]).
 
 %% Builtin dispatch `cond` shared by the Go, Erlang and C++20 shards: a row `(helper arity name...)` becomes
 %% `((and <hn names> <n arity>) (call-fn pre suf call-args...))`, any other clause passes through unchanged.
@@ -790,41 +790,47 @@ xar_go_render_type_tp(Ty0, Kw, Env, Stbl, Tpset) ->
                 true -> Hit;
                 false -> xar_go_pascal_ident(Nm, Kw)
             end;
-            false -> case ((Nm =:= "i64") orelse (Nm =:= "int") orelse (Nm =:= "fixnum")) of
+            false -> case al_truthy(xar_str_eq2(Nm, "i64", "fixnum")) of
                 true -> "int64";
-                false -> case al_truthy(xar_str_eq2(Nm, "f64", "float")) of
-                    true -> "float64";
-                    false -> case al_truthy(xar_str_eq2(Nm, "bool", "boolean")) of
-                        true -> "bool";
-                        false -> case ((Nm =:= "str") orelse (Nm =:= "string") orelse (Nm =:= "slice")) of
-                            true -> "string";
-                            false -> case al_truthy(xar_str_eq2(Nm, "sym", "symbol")) of
-                                true -> "AlSym";
-                                false -> case (Nm =:= "f64-vec") of
-                                    true -> "[]float64";
-                                    false -> case (Nm =:= "i64-vec") of
-                                        true -> "[]int64";
-                                        false -> case (Nm =:= "f32-vec") of
-                                            true -> "[]float32";
-                                            false -> case (Nm =:= "i32-vec") of
-                                                true -> "[]int32";
-                                                false -> case (Nm =:= "u8-vec") of
-                                                    true -> "[]uint8";
-                                                    false -> case (Nm =:= "pid") of
-                                                        true -> "AlPid[any]";
-                                                        false -> case ((Nm =:= "any") orelse (Nm =:= "val") orelse (Nm =:= "t")) of
-                                                            true -> "any";
-                                                            false -> case ((Nm =:= "list") orelse (Nm =:= "vec") orelse (Nm =:= "vector") orelse (Nm =:= "pvec")) of
-                                                                true -> "[]any";
-                                                                false -> case (Nm =:= "map") of
-                                                                    true -> "map[any]any";
-                                                                    false -> case (Nm =:= "pair") of
-                                                                        true -> "AlPair";
-                                                                        false -> case (Nm =:= "tuple") of
-                                                                            true -> "[]any";
-                                                                            false -> case (Nm =:= "future") of
-                                                                                true -> "any";
-                                                                                false -> xar_go_lookup_pascal(RawSym, Env, Stbl, Kw)
+                false -> case (Nm =:= "int") of
+                    true -> xar_t11_int_name(Stbl, "go");
+                    false -> case al_truthy(xar_str_eq2(Nm, "num", "number")) of
+                        true -> "any";
+                        false -> case al_truthy(xar_str_eq2(Nm, "f64", "float")) of
+                            true -> "float64";
+                            false -> case al_truthy(xar_str_eq2(Nm, "bool", "boolean")) of
+                                true -> "bool";
+                                false -> case ((Nm =:= "str") orelse (Nm =:= "string") orelse (Nm =:= "slice")) of
+                                    true -> "string";
+                                    false -> case al_truthy(xar_str_eq2(Nm, "sym", "symbol")) of
+                                        true -> "AlSym";
+                                        false -> case (Nm =:= "f64-vec") of
+                                            true -> "[]float64";
+                                            false -> case (Nm =:= "i64-vec") of
+                                                true -> "[]int64";
+                                                false -> case (Nm =:= "f32-vec") of
+                                                    true -> "[]float32";
+                                                    false -> case (Nm =:= "i32-vec") of
+                                                        true -> "[]int32";
+                                                        false -> case (Nm =:= "u8-vec") of
+                                                            true -> "[]uint8";
+                                                            false -> case (Nm =:= "pid") of
+                                                                true -> "AlPid[any]";
+                                                                false -> case ((Nm =:= "any") orelse (Nm =:= "val") orelse (Nm =:= "t")) of
+                                                                    true -> "any";
+                                                                    false -> case ((Nm =:= "list") orelse (Nm =:= "vec") orelse (Nm =:= "vector") orelse (Nm =:= "pvec")) of
+                                                                        true -> "[]any";
+                                                                        false -> case (Nm =:= "map") of
+                                                                            true -> "map[any]any";
+                                                                            false -> case (Nm =:= "pair") of
+                                                                                true -> "AlPair";
+                                                                                false -> case (Nm =:= "tuple") of
+                                                                                    true -> "[]any";
+                                                                                    false -> case (Nm =:= "future") of
+                                                                                        true -> "any";
+                                                                                        false -> xar_go_lookup_pascal(RawSym, Env, Stbl, Kw)
+                                                                                    end
+                                                                                end
                                                                             end
                                                                         end
                                                                     end
@@ -1429,7 +1435,9 @@ xar_go_render_lambda_expr(Params, Rest, Env, Stbl) ->
     ("func(" ++ Pstr ++ ")" ++ RetSp ++ " {\n" ++ Bstr ++ "}").
 
 %% Render a Go expression in tail return position, propagating the enclosing function's concrete
-%% return type into direct and zero-field generic ADT constructors when present.
+%% return type into direct and zero-field generic ADT constructors when present, and rendering a
+%% value-position `and`/`or` in boolean context when the function returns `bool` (the lazy
+%% `alAnd`/`alOr` thunks yield `any`, which Go will not return as a `bool`).
 xar_go_render_ret_expr(Expr, Env, Stbl) ->
     Rty = case (Stbl =:= nil orelse Stbl =:= []) of
         true -> nil;
@@ -1447,7 +1455,17 @@ xar_go_render_ret_expr(Expr, Env, Stbl) ->
             al_null(maps:get(al_str(Expr), xar_env_rmap(Env), nil)) andalso
             al_truthy(xar_adt_zero_field_in_p(Expr, Env, Stbl))) of
             true -> xar_go_render_adt_lit_ty(al_str(Expr), nil, Env, Stbl, Rty);
-            false -> xar_go_render_expr(Expr, Env, Stbl)
+            false -> case ((Rty =:= "bool") andalso
+                (is_list(Expr) andalso Expr =/= []) andalso
+                is_atom(al_car(Expr)) andalso
+                al_truthy(xar_str_eq2(al_str(al_car(Expr)), "and", "or")) andalso
+                al_null(maps:get(al_str(al_car(Expr)), xar_env_rmap(Env), nil)) andalso
+                al_truthy(xar_proper_list_p(al_cdr(Expr))) andalso
+                (xar_proper_list_len(al_cdr(Expr)) >= 2) andalso
+                (not al_truthy(xar_all_static_bool_p(al_cdr(Expr), Env)))) of
+                true -> xar_go_render_cond(Expr, Env, Stbl);
+                false -> xar_go_render_expr(Expr, Env, Stbl)
+            end
         end
     end.
 
@@ -3178,9 +3196,10 @@ xar_go_render_defun_env(Form, KindTag, Env0, Stbl) ->
     ModCtx = xar_env_to_mod_ctx(Env0),
     {values, Tvars, Tpset} = xar_disambig_tparams(Tparams, Kw, true),
     Bounds = xar_tparam_bounds(Tparams, xar_hdr_constraints(al_car(al_cdr(Form))), nil),
-    Tdecl = case al_truthy(xar_any_bounds_p(Bounds)) of
-        true -> xar_go_tparams_decl_b(Tvars, Bounds, Env0, Stbl, Kw, nil);
-        false -> xar_go_fmt_tparams_decl(Tvars, nil)
+    Tdecl = xar_go_fmt_tparams_decl(Tvars, nil),
+    ReqNote = case al_truthy(xar_any_bounds_p(Bounds)) of
+        true -> ("// requires: " ++ xar_sanitize_comment(xar_bounds_note(Tvars, Bounds, Stbl, Kw, nil), nil) ++ " (checked by Alien; Go reaches impls through the trait forwarders)\n");
+        false -> ""
     end,
     Evset = case (Evars =:= nil orelse Evars =:= []) of
         true -> nil;
@@ -3273,7 +3292,7 @@ xar_go_render_defun_env(Form, KindTag, Env0, Stbl) ->
                     (ResBind ++ xar_go_render_contract_asserts(Ens, "ensures", EnvEns, StblFn, nil) ++ "\treturn " ++ ResNm ++ "\n")
                 end
             end,
-            (KindCmt ++ CapCmt ++ UniqCmt ++ "func " ++ FnName ++ Tdecl ++ "(" ++ Pstr ++ ")" ++ RetSp ++ " {\n" ++ DecS ++ ReqS ++ Bstr ++ "}\n\n")
+            (KindCmt ++ ReqNote ++ CapCmt ++ UniqCmt ++ "func " ++ FnName ++ Tdecl ++ "(" ++ Pstr ++ ")" ++ RetSp ++ " {\n" ++ DecS ++ ReqS ++ Bstr ++ "}\n\n")
     end.
 
 %% Convert generic type parameter names to PascalCase Go type parameter identifiers.
@@ -3311,70 +3330,6 @@ xar_go_trait_name_in(Traw, Env, Stbl, Kw) ->
 % -spec xar_go_trait_name(string(), any(), any()) -> string().
 xar_go_trait_name(Traw, Stbl, Kw) ->
     xar_go_trait_name_in(Traw, nil, Stbl, Kw).
-
-%% Go constraint one type parameter carries: the trait interface applied to the parameter itself, or
-%% an inline interface when a parameter is constrained by several traits.
-% -spec xar_go_bound_str(any(), string(), any(), any(), any(), xar_strlist()) -> string().
-xar_go_bound_str(Cs, Tv, Env, Stbl, Kw, Acc) ->
-    case (Cs =:= nil orelse Cs =:= []) of
-        true ->
-            case al_null(al_cdr(Acc)) of
-                true -> al_car(Acc);
-                false -> ("interface { " ++ string_join(lists:reverse(Acc), "; ") ++ " }")
-            end;
-        false ->
-            Tkey = xar_resolve_trait_key_env(al_car(Cs), Env, Stbl),
-            Tf = xar_trait_form_of(Tkey, Stbl),
-            Gen = case (Tf =:= nil orelse Tf =:= []) of
-                true -> nil;
-                false ->
-                    {values, _Tr, Tyv} = xar_trait_hdr(Tf),
-                    (not (Tyv =:= ""))
-            end,
-            Nm = xar_go_trait_name_in(al_car(Cs), Env, Stbl, Kw),
-            xar_go_bound_str(
-                al_cdr(Cs),
-                Tv,
-                Env,
-                Stbl,
-                Kw,
-                al_cons(case al_truthy(Gen) of
-                    true -> (Nm ++ "[" ++ Tv ++ "]");
-                    false -> Nm
-                end, Acc)
-            )
-    end.
-
-%% Format a Go type parameter list carrying Wave-T9C bounds resolved in `env`, falling back to `any`
-%% where a parameter is unconstrained.
-% -spec xar_go_tparams_decl_b(any(), any(), any(), any(), any(), xar_strlist()) -> string().
-xar_go_tparams_decl_b(Tvars, Bounds, Env, Stbl, Kw, Acc) ->
-    case (Tvars =:= nil orelse Tvars =:= []) of
-        true ->
-            case (Acc =:= nil orelse Acc =:= []) of
-                true -> "";
-                false -> ("[" ++ string_join(lists:reverse(Acc), ", ") ++ "]")
-            end;
-        false ->
-            Cs = case (Bounds =:= nil orelse Bounds =:= []) of
-                true -> nil;
-                false -> al_car(Bounds)
-            end,
-            xar_go_tparams_decl_b(
-                al_cdr(Tvars),
-                case (Bounds =:= nil orelse Bounds =:= []) of
-                    true -> nil;
-                    false -> al_cdr(Bounds)
-                end,
-                Env,
-                Stbl,
-                Kw,
-                al_cons((al_car(Tvars) ++ " " ++ case (Cs =:= nil orelse Cs =:= []) of
-                    true -> "any";
-                    false -> xar_go_bound_str(Cs, al_car(Tvars), Env, Stbl, Kw, nil)
-                end), Acc)
-            )
-    end.
 
 %% Format the `name Type` parameters of a Go trait method or generated forwarder.
 % -spec xar_go_sig_params(any(), any(), any(), any(), any(), xar_strlist()) -> string().
@@ -3426,7 +3381,8 @@ xar_go_trait_methods(Ms, Env, Stbl, Kw, Tpset, Acc) ->
             )
     end.
 
-%% Render a Wave-T9C trait as a Go constraint interface over its type parameter.
+%% Render a Wave-T9C trait as a Go constraint interface embedding its supertraits, plus the defaults
+%% struct its impls embed.
 xar_go_render_trait_env(F, Env, Stbl) ->
     {values, Traw, Tyvar} = xar_trait_hdr(F),
     Kw = xar_env_kw(Env),
@@ -3441,10 +3397,58 @@ xar_go_render_trait_env(F, Env, Stbl) ->
     end,
     StblTp = xar_stbl_with_tpset(Stbl, Tpset),
     Body = xar_go_trait_methods(xar_trait_methods(F), Env, StblTp, Kw, Tpset, nil),
+    Sups = xar_map_list(
+        xar_trait_super_raws(F),
+        fun(R) -> ("\t" ++ xar_go_trait_name_in(R, Env, Stbl, Kw) ++ case (Tv =:= "") of
+            true -> "";
+            false -> ("[" ++ Tv ++ "]")
+        end ++ "\n") end
+    ),
     ("// " ++ xar_sanitize_comment(xar_trait_note(Tname), nil) ++ "\n" ++ "type " ++ Tname ++ case (Tv =:= "") of
     true -> "";
     false -> ("[" ++ Tv ++ " any]")
-end ++ " interface {\n" ++ Body ++ "}\n\n").
+end ++ " interface {\n" ++ bytes_concat(Sups) ++ Body ++ "}\n\n" ++ xar_go_trait_defaults(F, Tname, Tv, Env, StblTp, Kw, Tpset)).
+
+%% Go spelling of the reference a trait's defaults struct makes to one default's shared function,
+%% resolved through the scope like any call so a module-homed function gets its flattened name.
+% -spec xar_go_default_ref(any(), string(), any(), any(), any()) -> string().
+xar_go_default_ref(Tf, Mlow, Env, Stbl, Kw) ->
+    xar_go_render_expr(xar_trait_default_ref(Tf, Mlow), Env, Stbl).
+
+%% Collision-free Go name of the struct carrying a trait's default methods (`OrdDefaults`).
+% -spec xar_go_defaults_name(string(), any()) -> string().
+xar_go_defaults_name(Tname, Stbl) ->
+    xar_t11_fresh((Tname ++ "Defaults"), Stbl).
+
+%% Emit a trait's Go default-method helper: an empty generic struct whose methods forward to the
+%% shared default functions, which every impl struct embeds so an omitted method is promoted from it.
+% -spec xar_go_trait_defaults(any(), string(), string(), any(), any(), any(), any()) -> string().
+xar_go_trait_defaults(F, Tname, Tv, Env, Stbl, Kw, Tpset) ->
+    Ds = xar_filter(xar_trait_defaults(F), fun(D) -> (not al_truthy(xar_default_mono_p(F, D))) end),
+    case (Ds =:= nil orelse Ds =:= []) of
+        true -> "";
+        false ->
+            {values, Traw, _Tyv} = xar_trait_hdr(F),
+            Dn = xar_go_defaults_name(Tname, Stbl),
+            Recv = case (Tv =:= "") of
+                true -> Dn;
+                false -> (Dn ++ "[" ++ Tv ++ "]")
+            end,
+            Tlow = string:lowercase(Traw),
+            ("// " ++ Dn ++ " supplies " ++ Tname ++ "'s default methods: an impl struct embeds it and inherits each method it omits.\n" ++ "type " ++ Dn ++ case (Tv =:= "") of
+    true -> "";
+    false -> ("[" ++ Tv ++ " any]")
+end ++ " struct{}\n\n" ++ bytes_concat(
+    xar_map_list(
+        Ds,
+        fun(D_1) -> {values, Params, HasRet, Ret, _Body} = xar_default_parts(D_1),
+            ("func (" ++ Recv ++ ") " ++ xar_go_sanitize_ident(al_str(al_car(al_cdr(D_1))), Kw) ++ "(" ++ xar_go_sig_params(Params, Env, Stbl, Kw, Tpset, nil) ++ ") " ++ case al_truthy(HasRet) of
+            true -> xar_go_render_ret_type_tp(Ret, Kw, Env, Stbl, Tpset);
+            false -> "any"
+        end ++ " {\n" ++ "\treturn " ++ xar_go_default_ref(F, string:lowercase(al_str(al_car(al_cdr(D_1)))), Env, Stbl, Kw) ++ "(" ++ xar_go_sig_args(Params, Kw, nil) ++ ")\n}\n\n") end
+    )
+))
+    end.
 
 %% Resolve a per-impl or forwarder function name in Go for module `mod`, applying the flattened
 %% inline-module prefix when `mod` is non-nil and not the sole package module.
@@ -3462,7 +3466,7 @@ xar_go_mod_fn_name(Raw, Env, Stbl, Kw) ->
     xar_go_mod_fn_name_for(Raw, xar_env_curmod(Env), Stbl, Kw).
 
 %% Emit the Go dictionary methods of one impl, each forwarding to the per-impl function that carries
-%% the rendered body.
+%% the rendered body (instantiated explicitly with a parameterized impl's type parameters).
 % -spec xar_go_impl_methods(any(), string(), string(), any(), any(), any(), xar_strlist()) -> string().
 xar_go_impl_methods(Ds, Recv, Base, Env, Stbl, Kw, Acc) ->
     case (Ds =:= nil orelse Ds =:= []) of
@@ -3470,7 +3474,11 @@ xar_go_impl_methods(Ds, Recv, Base, Env, Stbl, Kw, Acc) ->
         false ->
             D = al_car(Ds),
             Mlow = string:lowercase(xar_impl_member_name(D)),
-            Fn = xar_go_mod_fn_name((Base ++ "-" ++ Mlow), Env, Stbl, Kw),
+            Lb = string_find(Recv, "[", 0),
+            Fn = (xar_go_mod_fn_name((Base ++ "-" ++ Mlow), Env, Stbl, Kw) ++ case (Lb < 0) of
+    true -> "";
+    false -> al_sub(Recv, Lb, al_len(Recv))
+end),
             {values, Params, HasRet, Ret} = xar_def_sig_parts(D),
             xar_go_impl_methods(
                 al_cdr(Ds),
@@ -3524,7 +3532,9 @@ xar_go_assert_args(Fnames, Params, Env, Stbl, Kw, Acc) ->
     end.
 
 %% Emit one type-asserted `if` clause per impl record in a Go multi-impl forwarder, resolving each
-%% impl's helper function and target type in that impl's own module scope.
+%% impl's helper function and target type in that impl's own module scope, adding a `len(...)` check
+%% for a length-indexed vector impl, instantiating a parameterized impl's function at `any` explicitly
+%% (Go cannot infer it through a generic interface ADT), and leaving the last impl unguarded.
 % -spec xar_go_forwarder_clauses(any(), string(), string(), xar_strlist(), string(), any(), any(), any(), xar_strlist()) -> string().
 xar_go_forwarder_clauses(Recs, Tkey, Mlow, Fnames, Vn, Env, Stbl, Kw, Acc) ->
     case (Recs =:= nil orelse Recs =:= []) of
@@ -3537,15 +3547,20 @@ xar_go_forwarder_clauses(Recs, Tkey, Mlow, Fnames, Vn, Env, Stbl, Kw, Acc) ->
             {values, _Traw, Ty} = xar_impl_hdr(F),
             Last = al_null(al_cdr(Recs)),
             D = al_car(xar_filter(xar_impl_members(F), fun(M) -> (string:lowercase(xar_impl_member_name(M)) =:= Mlow) end)),
-            Fn = xar_go_mod_fn_name_for((xar_impl_base_raw_in(Tkey, Imod, Ty) ++ "-" ++ Mlow), Imod, Stbl, Kw),
-            Gty = xar_go_render_type(Ty, Kw, Ienv, Stbl),
+            Cs = xar_impl_cons(F),
+            Fn = (xar_go_mod_fn_name_for((xar_impl_base_raw_in(Tkey, Imod, Ty) ++ "-" ++ Mlow), Imod, Stbl, Kw) ++ case (Cs =:= nil orelse Cs =:= []) of
+    true -> "";
+    false -> ("[" ++ string_join(xar_map_list(Cs, fun(_C) -> "any" end), ", ") ++ "]")
+end),
+            StblA = xar_go_any_tparams_stbl(F, Stbl),
+            Gty = xar_go_render_type(Ty, Kw, Ienv, StblA),
             Vlen = xar_ty_sized_len(Ty),
             Lchk = case (Vlen >= 0) of
                 true -> (" && len(" ++ Vn ++ ".(" ++ Gty ++ ")) == " ++ al_str(Vlen));
                 false -> ""
             end,
             {values, Params, _Hr, _Rt} = xar_def_sig_parts(D),
-            Call = (Fn ++ "(" ++ xar_go_assert_args(Fnames, Params, Ienv, Stbl, Kw, nil) ++ ")"),
+            Call = (Fn ++ "(" ++ xar_go_assert_args(Fnames, Params, Ienv, StblA, Kw, nil) ++ ")"),
             xar_go_forwarder_clauses(
                 al_cdr(Recs),
                 Tkey,
@@ -3562,6 +3577,15 @@ xar_go_forwarder_clauses(Recs, Tkey, Mlow, Fnames, Vn, Env, Stbl, Kw, Acc) ->
             )
     end.
 
+%% Symbol table spelling a parameterized impl's type parameters as `any`, the element type a Go
+%% forwarder asserts (`x.([]any)`) since a type switch cannot name a generic instantiation.
+xar_go_any_tparams_stbl(Impl, Stbl) ->
+    Cs = xar_impl_cons(Impl),
+    case (Cs =:= nil orelse Cs =:= []) of
+        true -> Stbl;
+        false -> xar_stbl_with_tpset(Stbl, xar_go_impl_tpset(Cs, xar_map_list(Cs, fun(_C) -> "any" end), #{}))
+    end.
+
 %% Check whether every impl record in `recs` renders the same Go return type for `mlow`; return that
 %% common type, or `"any"` when impls disagree (such as a method returning the trait's type parameter `a`).
 % -spec xar_go_common_ret_type(any(), string(), string(), any(), any(), any()) -> string().
@@ -3575,7 +3599,7 @@ xar_go_common_ret_type(Recs, Mlow, Cur, Env, Stbl, Kw) ->
             D = al_car(xar_filter(xar_impl_members(F), fun(M) -> (string:lowercase(xar_impl_member_name(M)) =:= Mlow) end)),
             {values, _P, HasRet, Ret} = xar_def_sig_parts(D),
             Rty = case al_truthy(HasRet) of
-                true -> xar_go_render_ret_type(Ret, Kw, Ienv, Stbl);
+                true -> xar_go_render_ret_type(Ret, Kw, Ienv, xar_go_any_tparams_stbl(F, Stbl));
                 false -> "any"
             end,
             case (Cur =:= "") of
@@ -3612,11 +3636,8 @@ xar_go_trait_forwarders(Mlows, Tkey, Tf, Recs, Env, Stbl, Kw, Acc) ->
                     false ->
                         R0 = al_car(Defs),
                         F0 = xar_impl_rec_form(R0),
-                        M0 = xar_impl_rec_mod(R0),
-                        E0 = xar_impl_rec_env(R0, Env),
                         D = al_car(xar_filter(xar_impl_members(F0), fun(M) -> (string:lowercase(xar_impl_member_name(M)) =:= Mlow) end)),
-                        {values, Params, HasRet, Ret} = xar_def_sig_parts(D),
-                        Vars = xar_go_sig_args(Params, Kw, nil),
+                        {values, Params, _HasRet, _Ret} = xar_def_sig_parts(D),
                         Didx = xar_trait_dispatch_idx(Mlow, Tf),
                         Names = xar_map_list(xar_param_syms(Params, nil), fun(Ps) -> xar_go_sanitize_ident(al_str(Ps), Kw) end),
                         Vn = case ((Didx < 0) orelse (Didx >= xar_proper_list_len(Names))) of
@@ -3630,30 +3651,12 @@ xar_go_trait_forwarders(Mlows, Tkey, Tf, Recs, Env, Stbl, Kw, Acc) ->
                                 false -> Defs
                             end
                         end,
-                        Single = al_null(al_cdr(Ordered)),
-                        RetS = case al_truthy(Single) of
-                            true ->
-                                case al_truthy(HasRet) of
-                                    true -> xar_go_render_ret_type(Ret, Kw, E0, Stbl);
-                                    false -> "any"
-                                end;
-                            false -> xar_go_common_ret_type(Ordered, Mlow, "", Env, Stbl, Kw)
-                        end,
+                        RetS = xar_go_common_ret_type(Ordered, Mlow, "", Env, Stbl, Kw),
                         FwdNm = xar_go_mod_fn_name_for(Mlow, Tmod, Stbl, Kw),
                         al_cons(("// " ++ xar_sanitize_comment(
                     ("Alien resolves trait method " ++ Mlow ++ " statically; this view forwards to the impls."),
                     nil
-                ) ++ "\n" ++ "func " ++ FwdNm ++ "(" ++ case al_truthy(Single) of
-                    true -> xar_go_sig_params(Params, E0, Stbl, Kw, nil, nil);
-                    false -> xar_go_any_params(Params, Kw, nil)
-                end ++ ") " ++ RetS ++ " {\n" ++ case al_truthy(Single) of
-                    true ->
-                        ("\treturn " ++ begin
-                    {values, _Traw, Ty} = xar_impl_hdr(F0),
-                    xar_go_mod_fn_name_for((xar_impl_base_raw_in(Tkey, M0, Ty) ++ "-" ++ Mlow), M0, Stbl, Kw)
-                end ++ "(" ++ Vars ++ ")\n");
-                    false -> xar_go_forwarder_clauses(Ordered, Tkey, Mlow, Names, Vn, Env, Stbl, Kw, nil)
-                end ++ "}\n\n"), Acc)
+                ) ++ "\n" ++ "func " ++ FwdNm ++ "(" ++ xar_go_any_params(Params, Kw, nil) ++ ") " ++ RetS ++ " {\n" ++ xar_go_forwarder_clauses(Ordered, Tkey, Mlow, Names, Vn, Env, Stbl, Kw, nil) ++ "}\n\n"), Acc)
                 end
             )
     end.
@@ -3685,9 +3688,10 @@ xar_go_impl_ty_label(Ty, Env, Stbl) ->
         end
     end.
 
-%% Render a Wave-T9C impl in Go: the per-impl functions, an empty dictionary type carrying the trait
-%% methods (prefixed by the trait's and target type's modules when non-sole), a compile-time conformance
-%% check, and the monomorphic forwarders.
+%% Render a Wave-T9C impl in Go: the per-impl functions, a dictionary type (generic for a parameterized
+%% impl, embedding supertrait impls and inherited defaults) carrying the trait methods and prefixed by
+%% the trait's and target type's modules when non-sole, a compile-time conformance check (concrete
+%% impls of declared traits), and the monomorphic forwarders.
 xar_go_render_impl_env(F, Env, Stbl) ->
     {values, Traw, Ty} = xar_impl_hdr(F),
     Kw = xar_env_kw(Env),
@@ -3695,9 +3699,26 @@ xar_go_render_impl_env(F, Env, Stbl) ->
     Tkey = xar_resolve_trait_key_env(Traw, Env, Stbl),
     Tname = xar_go_trait_name_in(Traw, Env, Stbl, Kw),
     Base = xar_impl_base_raw_in(Tkey, Cm, Ty),
-    TyPart = xar_go_pascal_ident(xar_go_impl_ty_label(Ty, Env, Stbl), Kw),
-    Recv = xar_go_fix_head((Tname ++ TyPart), Kw),
-    Ds = xar_impl_members(F),
+    Cs = xar_impl_cons(F),
+    Tvars = xar_map_list(Cs, fun(C) -> xar_go_pascal_ident(string:lowercase(al_str(al_car(C))), Kw) end),
+    Tpset = xar_go_impl_tpset(Cs, Tvars, #{}),
+    StblIp = case (Cs =:= nil orelse Cs =:= []) of
+        true -> Stbl;
+        false -> xar_stbl_with_tpset(Stbl, Tpset)
+    end,
+    Recv0 = xar_go_impl_recv_in(F, Env, Stbl, Kw),
+    Recv = case (Tvars =:= nil orelse Tvars =:= []) of
+        true -> Recv0;
+        false -> (Recv0 ++ "[" ++ string_join(Tvars, ", ") ++ "]")
+    end,
+    Ds = xar_filter(
+        xar_impl_members(F),
+        fun(D) -> case (not al_truthy(xar_impl_member_stub_p(F, D))) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    xar_str_in_list_p(string:lowercase(xar_impl_member_name(D)), xar_impl_mono_stub_lows(F))
+            end end
+    ),
     Bodies = xar_go_render_impl_bodies(xar_impl_renamed_members_in(F, Tkey, Cm), Env, Stbl, nil),
     Tf = xar_trait_form_of(Tkey, Stbl),
     Recs = xar_trait_impl_recs(Tkey, Stbl),
@@ -3707,14 +3728,18 @@ xar_go_render_impl_env(F, Env, Stbl) ->
             {values, _Tr, Tyv} = xar_trait_hdr(Tf),
             (not (Tyv =:= ""))
     end,
-    Tystr = xar_go_render_type(Ty, Kw, Env, Stbl),
-    Conf = case (Tf =:= nil orelse Tf =:= []) of
+    Tystr = xar_go_render_type(Ty, Kw, Env, StblIp),
+    Embeds = case (Tf =:= nil orelse Tf =:= []) of
+        true -> nil;
+        false -> xar_go_impl_embeds(F, Tf, Ty, Tystr, Gen, Tpset, Env, Stbl, Kw)
+    end,
+    Conf = case ((Tf =:= nil orelse Tf =:= []) orelse (not (Cs =:= nil orelse Cs =:= []))) of
         true -> "";
         false ->
             ("var _ " ++ Tname ++ case al_truthy(Gen) of
     true -> ("[" ++ Tystr ++ "]");
     false -> ""
-end ++ " = " ++ Recv ++ "{}\n\n")
+end ++ " = " ++ Recv0 ++ "{}\n\n")
     end,
     Fwd = case al_truthy(xar_impl_is_last_rec_p(F, Cm, Recs)) of
         true ->
@@ -3730,7 +3755,106 @@ end ++ " = " ++ Recv ++ "{}\n\n")
             );
         false -> ""
     end,
-    (Bodies ++ "// " ++ xar_sanitize_comment(("Alien impl (" ++ Tname ++ " " ++ xar_ty_expr_label(Ty) ++ ")"), nil) ++ "\n" ++ "type " ++ Recv ++ " struct{}\n\n" ++ xar_go_impl_methods(Ds, Recv, Base, Env, Stbl, Kw, nil) ++ Conf ++ Fwd).
+    (Bodies ++ "// " ++ xar_sanitize_comment(("Alien impl (" ++ Tname ++ " " ++ xar_ty_expr_label(Ty) ++ ")"), nil) ++ "\n" ++ "type " ++ Recv0 ++ case (Tvars =:= nil orelse Tvars =:= []) of
+    true -> "";
+    false -> ("[" ++ string_join(xar_map_list(Tvars, fun(V) -> (V ++ " any") end), ", ") ++ "]")
+end ++ case (Embeds =:= nil orelse Embeds =:= []) of
+    true -> " struct{}\n\n";
+    false -> (" struct {\n" ++ bytes_concat(xar_map_list(Embeds, fun(E) -> ("\t" ++ E ++ "\n") end)) ++ "}\n\n")
+end ++ xar_go_impl_methods(Ds, Recv, Base, Env, StblIp, Kw, nil) ++ Conf ++ Fwd).
+
+%% Map each lowercased parameterized-impl type parameter to its Go name.
+% local
+xar_go_impl_tpset(Cs, Tvars, M) ->
+    case ((Cs =:= nil orelse Cs =:= []) orelse (Tvars =:= nil orelse Tvars =:= [])) of
+        true -> M;
+        false ->
+            xar_go_impl_tpset(
+                al_cdr(Cs),
+                al_cdr(Tvars),
+                al_put(M, string:lowercase(al_str(al_car(al_car(Cs)))), al_car(Tvars))
+            )
+    end.
+
+%% Fields a Go impl struct embeds: the same type's impl structs of every supertrait (so the struct
+%% satisfies the embedded interfaces) and the trait's defaults struct when the impl inherits a default.
+% -spec xar_go_impl_embeds(any(), any(), any(), string(), any(), any(), any(), any(), any()) -> any().
+xar_go_impl_embeds(F, Tf, Ty, Tystr, Gen, Tpset, Env, Stbl, Kw) ->
+    Lab = xar_ty_expr_label(Ty),
+    SupRecs = xar_go_super_impl_recs(xar_trait_super_raws(Tf), Lab, Env, Stbl, nil),
+    SupFields = xar_map_list(
+        SupRecs,
+        fun(R) -> I = xar_impl_rec_form(R),
+            Ienv = xar_impl_rec_env(R, Env),
+            Cs = xar_impl_cons(I),
+            (xar_go_impl_recv_in(I, Ienv, Stbl, Kw) ++ case (Cs =:= nil orelse Cs =:= []) of
+            true -> "";
+            false ->
+                ("[" ++ string_join(
+            xar_map_list(
+                Cs,
+                fun(C) -> V = string:lowercase(al_str(al_car(C))),
+                    al_map_get_or(Tpset, V, xar_go_pascal_ident(V, Kw)) end
+            ),
+            ", "
+        ) ++ "]")
+        end) end
+    ),
+    Dflt = case (xar_proper_list_len(xar_impl_default_stub_lows(F)) =:= xar_proper_list_len(xar_impl_mono_stub_lows(F))) of
+        true -> nil;
+        false ->
+            {values, Traw, _Tv} = xar_trait_hdr(Tf),
+            [
+                (xar_go_defaults_name(xar_go_trait_name_in(Traw, Env, Stbl, Kw), Stbl) ++ case al_truthy(Gen) of
+                    true -> ("[" ++ Tystr ++ "]");
+                    false -> ""
+                end)
+            ]
+    end,
+    xar_append_fast(SupFields, Dflt).
+
+%% For each supertrait, the impl record of it for the same type (matched by type label) resolved in
+%% `env`, when one exists, so a module-scoped supertrait's impl is found under its canonical key.
+% local
+% -spec xar_go_super_impl_recs(any(), string(), any(), any(), any()) -> any().
+xar_go_super_impl_recs(Raws, Lab, Env, Stbl, Acc) ->
+    case (Raws =:= nil orelse Raws =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            Hit = al_car(xar_filter(
+    xar_trait_impl_recs(xar_resolve_trait_key_env(al_car(Raws), Env, Stbl), Stbl),
+    fun(R) -> {values, _T, Ity} = xar_impl_hdr(xar_impl_rec_form(R)),
+        (xar_ty_expr_label(Ity) =:= Lab) end
+)),
+            xar_go_super_impl_recs(
+                al_cdr(Raws),
+                Lab,
+                Env,
+                Stbl,
+                case (Hit =:= nil orelse Hit =:= []) of
+                    true -> Acc;
+                    false -> al_cons(Hit, Acc)
+                end
+            )
+    end.
+
+%% Collision-free Go name of an impl's dictionary struct resolved in `env` (`OrdI64`, `M__OrdPt`),
+%% qualifying a non-sole module's trait and target type so dict types never collide across modules.
+% -spec xar_go_impl_recv_in(any(), any(), any(), any()) -> string().
+xar_go_impl_recv_in(Impl, Env, Stbl, Kw) ->
+    {values, Traw, Ty} = xar_impl_hdr(Impl),
+    xar_t11_fresh(
+        xar_go_fix_head(
+            (xar_go_trait_name_in(Traw, Env, Stbl, Kw) ++ xar_go_pascal_ident(xar_go_impl_ty_label(Ty, Env, Stbl), Kw)),
+            Kw
+        ),
+        Stbl
+    ).
+
+%% Collision-free Go name of an impl's dictionary struct without module scope.
+% -spec xar_go_impl_recv(any(), any(), any()) -> string().
+xar_go_impl_recv(Impl, Stbl, Kw) ->
+    xar_go_impl_recv_in(Impl, nil, Stbl, Kw).
 
 %% Render the per-impl member functions of an impl with the ordinary Go function renderer.
 % -spec xar_go_render_impl_bodies(any(), any(), any(), xar_strlist()) -> string().
@@ -4093,7 +4217,7 @@ xar_go_render_top_loop(Forms, Stbl, Annotate, Env, Docmap, DocPfx, Idx, Acc) ->
 xar_go_prelude_code(Used) ->
     xar_cge_m_prelude(
         Used,
-        [(("AlSym")("alSym"))("type AlSym string\n\n"), ("AlPid")("type AlPid[M any] any\n\n"), (("AlPair")("alCons", "alHead", "alTail", "alIsPair"))("type AlPair struct {\n\tHead any\n\tTail any\n}\n\n"), ("alSym")("func alSym(s string) AlSym { return AlSym(s) }\n"), ("alTruthy")("func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, \"\", [] are true)\n"), ("alAnd")("func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }\n"), ("alOr")("func alOr(a any, b func() any) any { if alTruthy(a) { return a }; return b() }\n"), ("alEq")("func alEq(a, b any) (eq bool) {\n", "\tswitch a.(type) {\n", "\tcase []any, map[any]any:\n", "\t\treturn false\n", "\t}\n", "\tdefer func() {\n", "\t\tif recover() != nil {\n", "\t\t\teq = false\n", "\t\t}\n", "\t}()\n", "\treturn a == b\n", "}\n"), ("alEqual")("func alEqual(a, b any) bool { // structural equality\n", "\tswitch x := a.(type) {\n", "\tcase []any:\n", "\t\ty, ok := b.([]any)\n", "\t\tif !ok || len(x) != len(y) {\n", "\t\t\treturn false\n", "\t\t}\n", "\t\tfor i := range x {\n", "\t\t\tif !alEqual(x[i], y[i]) {\n", "\t\t\t\treturn false\n", "\t\t\t}\n", "\t\t}\n", "\t\treturn true\n", "\tcase map[any]any:\n", "\t\ty, ok := b.(map[any]any)\n", "\t\tif !ok || len(x) != len(y) {\n", "\t\t\treturn false\n", "\t\t}\n", "\t\tfor k, v := range x {\n", "\t\t\tyv, exists := y[k]\n", "\t\t\tif !exists || !alEqual(v, yv) {\n", "\t\t\t\treturn false\n", "\t\t\t}\n", "\t\t}\n", "\t\treturn true\n", "\tdefault:\n", "\t\treturn alEq(a, b)\n", "\t}\n", "}\n"), ("alDiv")("func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored\n"), ("alMod")("func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored\n"), ("alWrap")("func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap\n"), ("alShl")("func alShl(a, b int64) int64 { return int64(uint64(a) << (uint(b) & 63)) }\n"), ("alShr")("func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }\n"), ("alAt")("func alAt(v any, i int64) any {\n", "\tswitch x := v.(type) {\n", "\tcase string:\n", "\t\tif i < 0 { i += int64(len(x)) }\n", "\t\treturn int64(x[i])\n", "\tcase []any:\n", "\t\tif i < 0 { i += int64(len(x)) }\n", "\t\treturn x[i]\n", "\tcase []float64:\n", "\t\tif i < 0 { i += int64(len(x)) }\n", "\t\treturn x[i]\n", "\tcase []int64:\n", "\t\tif i < 0 { i += int64(len(x)) }\n", "\t\treturn x[i]\n", "\tcase []float32:\n", "\t\tif i < 0 { i += int64(len(x)) }\n", "\t\treturn float64(x[i])\n", "\tcase []int32:\n", "\t\tif i < 0 { i += int64(len(x)) }\n", "\t\treturn int64(x[i])\n", "\tcase []uint8:\n", "\t\tif i < 0 { i += int64(len(x)) }\n", "\t\treturn int64(x[i])\n", "\tdefault:\n", "\t\treturn nil\n", "\t}\n", "}\n"), ("alVecRef")("func alVecRef(v any, i int64) any { return alAt(v, i) }\n"), ("alVecFromList")("func alVecFromList(xs any) []any {\n", "\tif s, ok := xs.([]any); ok {\n", "\t\tout := make([]any, len(s))\n", "\t\tcopy(out, s)\n", "\t\treturn out\n", "\t}\n", "\tvar out []any\n", "\tfor p, ok := xs.(AlPair); ok; p, ok = xs.(AlPair) {\n", "\t\tout = append(out, p.Head)\n", "\t\txs = p.Tail\n", "\t}\n", "\treturn out\n", "}\n"), ("alVecSum")("func alVecSum(v any) any {\n", "\tswitch xs := v.(type) {\n", "\tcase []float64:\n", "\t\tvar s float64\n", "\t\tfor _, x := range xs {\n", "\t\t\ts += x\n", "\t\t}\n", "\t\treturn s\n", "\tcase []float32:\n", "\t\tvar s float64\n", "\t\tfor _, x := range xs {\n", "\t\t\ts += float64(x)\n", "\t\t}\n", "\t\treturn s\n", "\tcase []int64:\n", "\t\tvar s int64\n", "\t\tfor _, x := range xs {\n", "\t\t\ts += x\n", "\t\t}\n", "\t\treturn s\n", "\tcase []int32:\n", "\t\tvar s int64\n", "\t\tfor _, x := range xs {\n", "\t\t\ts += int64(x)\n", "\t\t}\n", "\t\treturn s\n", "\tcase []uint8:\n", "\t\tvar s int64\n", "\t\tfor _, x := range xs {\n", "\t\t\ts += int64(x)\n", "\t\t}\n", "\t\treturn s\n", "\tcase []any:\n", "\t\tvar sf float64\n", "\t\tvar si int64\n", "\t\tisF := false\n", "\t\tfor _, e := range xs {\n", "\t\t\tswitch n := e.(type) {\n", "\t\t\tcase float64:\n", "\t\t\t\tif !isF {\n", "\t\t\t\t\tsf = float64(si)\n", "\t\t\t\t\tisF = true\n", "\t\t\t\t}\n", "\t\t\t\tsf += n\n", "\t\t\tcase int64:\n", "\t\t\t\tif isF {\n", "\t\t\t\t\tsf += float64(n)\n", "\t\t\t\t} else {\n", "\t\t\t\t\tsi += n\n", "\t\t\t\t}\n", "\t\t\tcase int:\n", "\t\t\t\tif isF {\n", "\t\t\t\t\tsf += float64(n)\n", "\t\t\t\t} else {\n", "\t\t\t\t\tsi += int64(n)\n", "\t\t\t\t}\n", "\t\t\t}\n", "\t\t}\n", "\t\tif isF {\n", "\t\t\treturn sf\n", "\t\t}\n", "\t\treturn si\n", "\tdefault:\n", "\t\treturn int64(0)\n", "\t}\n", "}\n"), ("alVecGetOr")("func alVecGetOr(v any, i any, d any) any {\n", "\txs, ok := v.([]any)\n", "\tif !ok {\n", "\t\tpanic(\"vec-get-or: expected vec\")\n", "\t}\n", "\tvar idx int64\n", "\tswitch iv := i.(type) {\n", "\tcase int64:\n", "\t\tidx = iv\n", "\tcase int:\n", "\t\tidx = int64(iv)\n", "\tdefault:\n", "\t\tpanic(\"vec-get-or: expected integer index\")\n", "\t}\n", "\tif idx < 0 {\n", "\t\tidx += int64(len(xs))\n", "\t}\n", "\tif idx < 0 || idx >= int64(len(xs)) {\n", "\t\treturn d\n", "\t}\n", "\treturn xs[idx]\n", "}\n"), ("alLen")("func alLen(v any) int64 {\n", "\tswitch x := v.(type) {\n", "\tcase string:\n", "\t\treturn int64(len(x))\n", "\tcase []any:\n", "\t\treturn int64(len(x))\n", "\tcase []float64:\n", "\t\treturn int64(len(x))\n", "\tcase []int64:\n", "\t\treturn int64(len(x))\n", "\tcase []float32:\n", "\t\treturn int64(len(x))\n", "\tcase []int32:\n", "\t\treturn int64(len(x))\n", "\tcase []uint8:\n", "\t\treturn int64(len(x))\n", "\tcase map[any]any:\n", "\t\treturn int64(len(x))\n", "\tdefault:\n", "\t\treturn 0\n", "\t}\n", "}\n"), ("alSub")("func alSub(s any, i, j int64) any {\n", "\tswitch x := s.(type) {\n", "\tcase string:\n", "\t\treturn x[i:j]\n", "\tcase []any:\n", "\t\treturn x[i:j]\n", "\tdefault:\n", "\t\treturn nil\n", "\t}\n", "}\n"), ("alInt")("func alInt(x any) int64 {\n", "\tswitch v := x.(type) {\n", "\tcase int64:\n", "\t\treturn v\n", "\tcase float64:\n", "\t\treturn int64(v)\n", "\tdefault:\n", "\t\treturn 0\n", "\t}\n", "}\n"), ("alStr")("func alStr(x any) string { if s, ok := x.(string); ok { return s }; return \"\" }\n"), ("alCat")("func alCat(parts ...any) string { out := \"\"; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }\n"), ("alCons")("func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }\n"), ("alHead")("func alHead(x any) any { return x.(AlPair).Head }\n"), ("alListHeadOr")("func alListHeadOr(xs any, d any) any {\n", "\tif xs == nil {\n", "\t\treturn d\n", "\t}\n", "\tswitch v := xs.(type) {\n", "\tcase AlPair:\n", "\t\treturn v.Head\n", "\tcase []any:\n", "\t\tif len(v) == 0 {\n", "\t\t\treturn d\n", "\t\t}\n", "\t\treturn v[0]\n", "\tdefault:\n", "\t\tpanic(\"list-head-or: expected list\")\n", "\t}\n", "}\n"), ("alTail")("func alTail(x any) any { return x.(AlPair).Tail }\n"), ("alIsPair")("func alIsPair(x any) bool { _, ok := x.(AlPair); return ok }\n"), ("alIsVec")("func alIsVec(x any) bool { _, ok := x.([]any); return ok }\n"), ("alList")("func alList(xs ...any) []any { return xs }\n"), ("alGet")("func alGet(m map[any]any, k any) any { return m[k] }\n"), ("alMapGetOr")("func alMapGetOr(m any, k any, d any) any {\n", "\tmp, ok := m.(map[any]any)\n", "\tif !ok {\n", "\t\tpanic(\"map-get-or: expected map\")\n", "\t}\n", "\tif v, found := mp[k]; found {\n", "\t\treturn v\n", "\t}\n", "\treturn d\n", "}\n"), ("alPut")("func alPut(m any, k, v any) any {\n", "\tif mp, ok := m.(map[any]any); ok {\n", "\t\tout := make(map[any]any, len(mp)+1)\n", "\t\tfor mk, mv := range mp { out[mk] = mv }\n", "\t\tout[k] = v\n", "\t\treturn out\n", "\t}\n", "\treturn m\n", "}\n"), ("alHas")("func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }\n"), ("alDel")("func alDel(m map[any]any, k any) map[any]any {\n", "\tout := make(map[any]any, len(m))\n", "\tfor mk, mv := range m { if mk != k { out[mk] = mv } }\n", "\treturn out\n", "}\n"), ("alApply")("func alApply(fn any, args any) any { _ = args; return fn }\n"), ("alAssert")("func alAssert(ok bool, kind string) { if !ok { panic(kind + \" contract failed\") } }\n"), ("alBigInt")("func alBigInt(s string) any { return s } // arbitrary-precision Alien integer\n"), ("alNaN")("func alNaN() float64 { var z float64; return z / z }\n"), ("alInf")("func alInf(sign float64) float64 { var z float64; return sign / z }\n"), ("alCatchReturn")("func alCatchReturn(fn func() any) (res any) {\n", "\tdefer func() {\n", "\t\tif r := recover(); r != nil {\n", "\t\t\tres = r\n", "\t\t}\n", "\t}()\n", "\treturn fn()\n", "}\n"), ("alReturnVal")("func alReturnVal(v any) any { panic(v) }\n"), ("alFuture")("func alFuture(fn func() any) chan any { ch := make(chan any, 1); go func() { ch <- fn() }(); return ch }\n"), ("alForce")("func alForce(ch chan any) any { return <-ch }\n"), ("alRecv")("func alRecv() any { return nil }\n"), ("alRecvTimeout")("func alRecvTimeout(ms int64) any { _ = ms; return nil }\n"), ("alQuasiquote")("func alQuasiquote(x any) any { return x }\n"), ("alUnquote")("func alUnquote(x any) any { return x }\n"), ("alUnquoteSplice")("func alUnquoteSplice(x any) any { return x }\n"), ("alValues")("func alValues(xs ...any) []any { return xs }\n")]
+        [(("AlSym")("alSym"))("type AlSym string\n\n"), ("AlPid")("type AlPid[M any] any\n\n"), (("AlPair")("alCons", "alHead", "alTail", "alIsPair"))("type AlPair struct {\n\tHead any\n\tTail any\n}\n\n"), ("alSym")("func alSym(s string) AlSym { return AlSym(s) }\n"), ("alTruthy")("func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, \"\", [] are true)\n"), ("alAnd")("func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }\n"), ("alOr")("func alOr(a any, b func() any) any { if alTruthy(a) { return a }; return b() }\n"), ("alEq")("func alEq(a, b any) (eq bool) {\n", "\tswitch a.(type) {\n", "\tcase []any, map[any]any:\n", "\t\treturn false\n", "\t}\n", "\tdefer func() {\n", "\t\tif recover() != nil {\n", "\t\t\teq = false\n", "\t\t}\n", "\t}()\n", "\treturn a == b\n", "}\n"), ("alEqual")("func alEqual(a, b any) bool { // structural equality\n", "\tswitch x := a.(type) {\n", "\tcase []any:\n", "\t\ty, ok := b.([]any)\n", "\t\tif !ok || len(x) != len(y) {\n", "\t\t\treturn false\n", "\t\t}\n", "\t\tfor i := range x {\n", "\t\t\tif !alEqual(x[i], y[i]) {\n", "\t\t\t\treturn false\n", "\t\t\t}\n", "\t\t}\n", "\t\treturn true\n", "\tcase map[any]any:\n", "\t\ty, ok := b.(map[any]any)\n", "\t\tif !ok || len(x) != len(y) {\n", "\t\t\treturn false\n", "\t\t}\n", "\t\tfor k, v := range x {\n", "\t\t\tyv, exists := y[k]\n", "\t\t\tif !exists || !alEqual(v, yv) {\n", "\t\t\t\treturn false\n", "\t\t\t}\n", "\t\t}\n", "\t\treturn true\n", "\tdefault:\n", "\t\treturn alEq(a, b)\n", "\t}\n", "}\n"), ("alDiv")("func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored\n"), ("alMod")("func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored\n"), ("alWrap")("func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap\n"), ("alShl")("func alShl(a, b int64) int64 { return int64(uint64(a) << (uint(b) & 63)) }\n"), ("alShr")("func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }\n"), ("alAt")("func alAt(v any, i int64) any {\n", "\tswitch x := v.(type) {\n", "\tcase string:\n", "\t\tif i < 0 { i += int64(len(x)) }\n", "\t\treturn int64(x[i])\n", "\tcase []any:\n", "\t\tif i < 0 { i += int64(len(x)) }\n", "\t\treturn x[i]\n", "\tcase []float64:\n", "\t\tif i < 0 { i += int64(len(x)) }\n", "\t\treturn x[i]\n", "\tcase []int64:\n", "\t\tif i < 0 { i += int64(len(x)) }\n", "\t\treturn x[i]\n", "\tcase []float32:\n", "\t\tif i < 0 { i += int64(len(x)) }\n", "\t\treturn float64(x[i])\n", "\tcase []int32:\n", "\t\tif i < 0 { i += int64(len(x)) }\n", "\t\treturn int64(x[i])\n", "\tcase []uint8:\n", "\t\tif i < 0 { i += int64(len(x)) }\n", "\t\treturn int64(x[i])\n", "\tdefault:\n", "\t\treturn nil\n", "\t}\n", "}\n"), ("alVecRef")("func alVecRef(v any, i int64) any { return alAt(v, i) }\n"), ("alVecFromList")("func alVecFromList(xs any) []any {\n", "\tif s, ok := xs.([]any); ok {\n", "\t\tout := make([]any, len(s))\n", "\t\tcopy(out, s)\n", "\t\treturn out\n", "\t}\n", "\tvar out []any\n", "\tfor p, ok := xs.(AlPair); ok; p, ok = xs.(AlPair) {\n", "\t\tout = append(out, p.Head)\n", "\t\txs = p.Tail\n", "\t}\n", "\treturn out\n", "}\n"), ("alVecSum")("func alVecSum(v any) any {\n", "\tswitch xs := v.(type) {\n", "\tcase []float64:\n", "\t\tvar s float64\n", "\t\tfor _, x := range xs {\n", "\t\t\ts += x\n", "\t\t}\n", "\t\treturn s\n", "\tcase []float32:\n", "\t\tvar s float64\n", "\t\tfor _, x := range xs {\n", "\t\t\ts += float64(x)\n", "\t\t}\n", "\t\treturn s\n", "\tcase []int64:\n", "\t\tvar s int64\n", "\t\tfor _, x := range xs {\n", "\t\t\ts += x\n", "\t\t}\n", "\t\treturn s\n", "\tcase []int32:\n", "\t\tvar s int64\n", "\t\tfor _, x := range xs {\n", "\t\t\ts += int64(x)\n", "\t\t}\n", "\t\treturn s\n", "\tcase []uint8:\n", "\t\tvar s int64\n", "\t\tfor _, x := range xs {\n", "\t\t\ts += int64(x)\n", "\t\t}\n", "\t\treturn s\n", "\tcase []any:\n", "\t\tvar sf float64\n", "\t\tvar si int64\n", "\t\tisF := false\n", "\t\tfor _, e := range xs {\n", "\t\t\tswitch n := e.(type) {\n", "\t\t\tcase float64:\n", "\t\t\t\tif !isF {\n", "\t\t\t\t\tsf = float64(si)\n", "\t\t\t\t\tisF = true\n", "\t\t\t\t}\n", "\t\t\t\tsf += n\n", "\t\t\tcase int64:\n", "\t\t\t\tif isF {\n", "\t\t\t\t\tsf += float64(n)\n", "\t\t\t\t} else {\n", "\t\t\t\t\tsi += n\n", "\t\t\t\t}\n", "\t\t\tcase int:\n", "\t\t\t\tif isF {\n", "\t\t\t\t\tsf += float64(n)\n", "\t\t\t\t} else {\n", "\t\t\t\t\tsi += int64(n)\n", "\t\t\t\t}\n", "\t\t\t}\n", "\t\t}\n", "\t\tif isF {\n", "\t\t\treturn sf\n", "\t\t}\n", "\t\treturn si\n", "\tdefault:\n", "\t\treturn int64(0)\n", "\t}\n", "}\n"), ("alVecGetOr")("func alVecGetOr(v any, i any, d any) any {\n", "\txs, ok := v.([]any)\n", "\tif !ok {\n", "\t\tpanic(\"vec-get-or: expected vec\")\n", "\t}\n", "\tvar idx int64\n", "\tswitch iv := i.(type) {\n", "\tcase int64:\n", "\t\tidx = iv\n", "\tcase int:\n", "\t\tidx = int64(iv)\n", "\tdefault:\n", "\t\tpanic(\"vec-get-or: expected integer index\")\n", "\t}\n", "\tif idx < 0 {\n", "\t\tidx += int64(len(xs))\n", "\t}\n", "\tif idx < 0 || idx >= int64(len(xs)) {\n", "\t\treturn d\n", "\t}\n", "\treturn xs[idx]\n", "}\n"), ("alLen")("func alLen(v any) int64 {\n", "\tswitch x := v.(type) {\n", "\tcase string:\n", "\t\treturn int64(len(x))\n", "\tcase []any:\n", "\t\treturn int64(len(x))\n", "\tcase []float64:\n", "\t\treturn int64(len(x))\n", "\tcase []int64:\n", "\t\treturn int64(len(x))\n", "\tcase []float32:\n", "\t\treturn int64(len(x))\n", "\tcase []int32:\n", "\t\treturn int64(len(x))\n", "\tcase []uint8:\n", "\t\treturn int64(len(x))\n", "\tcase map[any]any:\n", "\t\treturn int64(len(x))\n", "\tdefault:\n", "\t\treturn 0\n", "\t}\n", "}\n"), ("alSub")("func alSub(s any, i, j int64) any {\n", "\tswitch x := s.(type) {\n", "\tcase string:\n", "\t\treturn x[i:j]\n", "\tcase []any:\n", "\t\treturn x[i:j]\n", "\tdefault:\n", "\t\treturn nil\n", "\t}\n", "}\n"), ("alInt")("func alInt(x any) int64 {\n", "\tswitch v := x.(type) {\n", "\tcase int64:\n", "\t\treturn v\n", "\tcase float64:\n", "\t\treturn int64(v)\n", "\tdefault:\n", "\t\treturn 0\n", "\t}\n", "}\n"), ("alStr")("func alStr(x any) string { if s, ok := x.(string); ok { return s }; return \"\" }\n"), ("alCat")("func alCat(parts ...any) string { out := \"\"; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }\n"), ("alCons")("func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }\n"), ("alHead")("func alHead(x any) any { return x.(AlPair).Head }\n"), ("alListHeadOr")("func alListHeadOr(xs any, d any) any {\n", "\tif xs == nil {\n", "\t\treturn d\n", "\t}\n", "\tswitch v := xs.(type) {\n", "\tcase AlPair:\n", "\t\treturn v.Head\n", "\tcase []any:\n", "\t\tif len(v) == 0 {\n", "\t\t\treturn d\n", "\t\t}\n", "\t\treturn v[0]\n", "\tdefault:\n", "\t\tpanic(\"list-head-or: expected list\")\n", "\t}\n", "}\n"), ("alTail")("func alTail(x any) any { return x.(AlPair).Tail }\n"), ("alIsPair")("func alIsPair(x any) bool { _, ok := x.(AlPair); return ok }\n"), ("alIsVec")("func alIsVec(x any) bool { _, ok := x.([]any); return ok }\n"), ("alList")("func alList(xs ...any) []any { return xs }\n"), ("alGet")("func alGet(m map[any]any, k any) any { return m[k] }\n"), ("alMapGetOr")("func alMapGetOr(m any, k any, d any) any {\n", "\tmp, ok := m.(map[any]any)\n", "\tif !ok {\n", "\t\tpanic(\"map-get-or: expected map\")\n", "\t}\n", "\tif v, found := mp[k]; found {\n", "\t\treturn v\n", "\t}\n", "\treturn d\n", "}\n"), ("alPut")("func alPut(m any, k, v any) any {\n", "\tif mp, ok := m.(map[any]any); ok {\n", "\t\tout := make(map[any]any, len(mp)+1)\n", "\t\tfor mk, mv := range mp { out[mk] = mv }\n", "\t\tout[k] = v\n", "\t\treturn out\n", "\t}\n", "\treturn m\n", "}\n"), ("alHas")("func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }\n"), ("alDel")("func alDel(m map[any]any, k any) map[any]any {\n", "\tout := make(map[any]any, len(m))\n", "\tfor mk, mv := range m { if mk != k { out[mk] = mv } }\n", "\treturn out\n", "}\n"), ("alApply")("func alApply(fn any, args any) any { _ = args; return fn }\n"), ("alAssert")("func alAssert(ok bool, kind string) { if !ok { panic(kind + \" contract failed\") } }\n"), ("alBigInt")("func alBigInt(s string) any { panic(\"Alien integer literal \" + s + \" exceeds the Go view's 64-bit range\") }\n"), ("alNaN")("func alNaN() float64 { var z float64; return z / z }\n"), ("alInf")("func alInf(sign float64) float64 { var z float64; return sign / z }\n"), ("alCatchReturn")("func alCatchReturn(fn func() any) (res any) {\n", "\tdefer func() {\n", "\t\tif r := recover(); r != nil {\n", "\t\t\tres = r\n", "\t\t}\n", "\t}()\n", "\treturn fn()\n", "}\n"), ("alReturnVal")("func alReturnVal(v any) any { panic(v) }\n"), ("alFuture")("func alFuture(fn func() any) chan any { ch := make(chan any, 1); go func() { ch <- fn() }(); return ch }\n"), ("alForce")("func alForce(ch chan any) any { return <-ch }\n"), ("alRecv")("func alRecv() any { return nil }\n"), ("alRecvTimeout")("func alRecvTimeout(ms int64) any { _ = ms; return nil }\n"), ("alQuasiquote")("func alQuasiquote(x any) any { return x }\n"), ("alUnquote")("func alUnquote(x any) any { return x }\n"), ("alUnquoteSplice")("func alUnquoteSplice(x any) any { return x }\n"), ("alValues")("func alValues(xs ...any) []any { return xs }\n")]
     ).
 
 %% Scan rendered Go body text for referenced helpers and types, closing transitive dependencies before emitting the zero-import prelude.
@@ -4258,15 +4382,17 @@ xar_go_prescan_extras(Forms, ModPfx, Kw, Stbl) ->
             end
     end.
 
-%% Full Go rendering pipeline combining prescan, injective mangling, sole-module package detection, selective prelude, and UTF-8 sanitization.
-xar_render_go_program_full(Forms, Annotate, Cases, Docs) ->
+%% Full Go rendering pipeline combining the Wave-T11 preparation, prescan, injective mangling, sole-module package
+%% detection, selective prelude, the checked exact-numeric preamble, and UTF-8 sanitization.
+xar_render_go_program_full(Forms0, Annotate, Cases, Docs) ->
     R = begin
         % with-arena
+        {values, Forms, Info} = xar_t11_prepare(Forms0, "go"),
         Stats = xar_prescan_with_cases(Forms, Cases),
         Kw = xar_go_build_mangle(Forms, al_at(Stats, 7)),
         SoleMod = xar_go_detect_sole_mod(Forms),
         PkgName = xar_go_pkg_name(SoleMod, Kw),
-        Stbl0 = xar_fix_pascal_collisions(al_put(al_at(Stats, 7), "__kw_go", Kw)),
+        Stbl0 = xar_t11_stbl(xar_fix_pascal_collisions(al_put(al_at(Stats, 7), "__kw_go", Kw)), Info, "go"),
         Stbl1 = case (SoleMod =:= nil orelse SoleMod =:= []) of
             true -> Stbl0;
             false -> al_put(Stbl0, "__go_sole_mod", SoleMod)
@@ -4276,10 +4402,11 @@ xar_render_go_program_full(Forms, Annotate, Cases, Docs) ->
         Env0 = xar_go_env_seed_top_defs(Forms, xar_go_env_empty(Stbl), Stbl),
         Body = xar_go_render_top_loop(Forms, Stbl, Annotate, Env0, Docs, "t:", 0, nil),
         Prelude = xar_go_render_prelude(Body),
+        Numpre = xar_t11_num_prelude("go", Stbl),
         Out = xar_go_fix_utf8(
             case (al_len(Body) =:= 0) of
                 true -> Banner;
-                false -> (Banner ++ Prelude ++ Body)
+                false -> (Banner ++ Prelude ++ Numpre ++ Body)
             end
         ),
         al_vec([Out, al_at(Stats, 0), al_at(Stats, 1), al_at(Stats, 2), xar_count_lines(Out)])

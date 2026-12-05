@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 926 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 930 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1200,11 +1200,10 @@ function xaAirLPadValsLoop(vns, targetN, st, acc) {
 /** Map a canonical lowercase type annotation name (e.g. `i64`, `str`, `fn`) to its AIR runtime guard kind. */
 function xaAirLGuardKindSym(s) {
   const low = stringDowncase(s);
-  if ((al_equal(low, "i64") ||
-    al_equal(low, "int") ||
-    al_equal(low, "fixnum") ||
-    al_equal(low, "fix"))) {
+  if ((al_equal(low, "i64") || al_equal(low, "fixnum") || al_equal(low, "fix"))) {
     return "fix";
+  } else if ((al_equal(low, "int") || al_equal(low, "integer"))) {
+    return "int";
   } else if ((al_equal(low, "num") || al_equal(low, "number"))) {
     return "number";
   } else if ((al_equal(low, "str") || al_equal(low, "string"))) {
@@ -2734,8 +2733,18 @@ function xaAirLQuoteEval(qval, st) {
 }
 
 /**
- * Map a single-argument type predicate builtin (e.g. `pairp`, `f64p`) to its AIR `h.is` kind name. `__xa_fixp` is
- * the fixnum test that only compiler-synthesized guards use (user code cannot name `__xa_` operators).
+ * Builtins the lowerer only ever expands inline, so they carry no `rt_clo_*` closure to reference as a value.
+ * `fixnump` is the whole list: it compiles to one `h.is fix` tag test on x86-64 and on AArch64 alike and
+ * deliberately owns no runtime routine, so naming it as a value is rejected with a message that says so.
+ */
+function xaAirLInlineOnlyBuiltinP(bnm) {
+  return al_equal(bnm, "fixnump");
+}
+
+/**
+ * Map a single-argument type predicate builtin (e.g. `pairp`, `f64p`) to its AIR `h.is` kind name. `fixnump`
+ * and the compiler-synthesized `__xa_fixp` (user code cannot name `__xa_` operators) share the one-op `fix`
+ * tag test, so `fixnump` needs no runtime routine and no x86-64 template entry of its own.
  */
 function xaAirLPredKind(hn) {
   if (al_equal(hn, "pairp")) {
@@ -2770,7 +2779,7 @@ function xaAirLPredKind(hn) {
     return "u8-vec";
   } else if (al_equal(hn, "futurep")) {
     return "future";
-  } else if (al_equal(hn, "__xa_fixp")) {
+  } else if ((al_equal(hn, "fixnump") || al_equal(hn, "__xa_fixp"))) {
     return "fix";
   } else {
     return null;
@@ -3385,15 +3394,19 @@ function xaAirLApplyRefine(bname, refInfo, env, st) {
 
 /**
  * Emit `h.check` runtime guards for each non-nil parameter guard slot on a self-tail-call edge so
- * recursive iterations enforce declared scalar parameter types identically to function entry.
+ * recursive iterations enforce declared scalar parameter types identically to function entry. A descriptor
+ * with no single AIR kind (the `int` union) re-enforces through the same member chain function entry uses.
  */
 function xaAirLApplyPguardsLoop(vnames, pguards, st, acc) {
   if (((vnames === null) || (pguards === null))) {
     return cons(xaRevPrepend(acc, vnames), st);
   } else if ((head(pguards) === null)) {
     return xaAirLApplyPguardsLoop(tail(vnames), tail(pguards), st, cons(head(vnames), acc));
+  } else if (stringp(xaAirLGkExpand(head(pguards)))) {
+    const r = xaAirLEmit1("pg", "val", "h.check", [[sym("imm-kind"), xaAirLGkExpand(head(pguards))], [sym("var"), head(vnames)]], st);
+    return xaAirLApplyPguardsLoop(tail(vnames), tail(pguards), tail(r), cons(head(r), acc));
   } else {
-    const r = xaAirLEmit1("pg", "val", "h.check", [[sym("imm-kind"), head(pguards)], [sym("var"), head(vnames)]], st);
+    const r = xaAirLEmitOneRetguardNonopt(head(vnames), xaAirLGkExpand(head(pguards)), st);
     return xaAirLApplyPguardsLoop(tail(vnames), tail(pguards), tail(r), cons(head(r), acc));
   }
 }
@@ -3594,7 +3607,8 @@ function xaAirLEmitStructRetguard(v, gk, bok0, bfail, st) {
  * Emit one non-optional return-type guard (scalar `h.check`, boxed/raw struct, ADT, `pvec`, `tup`, or `(or ...)`
  * union) on `v`; a nested `(opt ...)` descriptor goes back through the nullable wrapper.
  */
-function xaAirLEmitOneRetguardNonopt(v, gk, st) {
+function xaAirLEmitOneRetguardNonopt(v, gk0, st) {
+  const gk = xaAirLGkExpand(gk0);
   if (stringp(gk)) {
     return xaAirLEmit1("rg", "val", "h.check", [[sym("imm-kind"), gk], [sym("var"), v]], st);
   } else if (al_truthy(xaAirLGkOrP(gk))) {
@@ -3622,6 +3636,37 @@ function xaAirLEmitOneRetguardNonopt(v, gk, st) {
 /** True for a union guard descriptor `(cons 'or members)`: the value must satisfy at least one member. */
 function xaAirLGkOrP(gk) {
   return (pairp(gk) && al_eq(head(gk), sym("or")));
+}
+
+/**
+ * True for the `int` guard descriptor (spelled `int` or `integer` in source): the Alien integer type, whose
+ * values are the 61-bit tagged fixnums and the heap BigInts alike, never an `f64`. It is kept as a descriptor
+ * string rather than an AIR kind because no single header kind covers both representations, so the closed-world
+ * analysis can still reason about it while `xa-air-l-gk-expand` turns it into a test at every emission site.
+ */
+function xaAirLGkIntP(gk) {
+  return (stringp(gk) && (al_equal(gk, "int") || al_equal(gk, "integer")));
+}
+
+/**
+ * Expand a scalar guard descriptor into one an emitter can lower directly: `int` becomes the `(or fix bigint)`
+ * union matching `integerp` (a BigInt argument must never trap), `num` the `number` kind matching `numberp`
+ * (fixnum, BigInt or `f64`), and every other descriptor passes through untouched. Both expansions use only
+ * kinds `h.is` already lowers, so x86-64 and AArch64, `-O1` and `-O2` enforce the identical test.
+ */
+function xaAirLGkExpand(gk) {
+  if (al_truthy(xaAirLGkIntP(gk))) {
+    return [sym("or"), "fix", "bigint"];
+  } else if ((stringp(gk) && al_equal(gk, "num"))) {
+    return "number";
+  } else {
+    return gk;
+  }
+}
+
+/** True for the kinds the `int` guard accepts: a tagged fixnum or a heap BigInt (never `f64`). */
+function xaAirLIntKindP(k) {
+  return (al_equal(k, "fix") || al_equal(k, "bigint"));
 }
 
 /**
@@ -3705,7 +3750,8 @@ function xaAirLEmitOptTestBr(v, inner, bok, bfail, st) {
  * Emit one guard descriptor as a test on `v` branching to `bok` (passes) or `bfail` (fails), never trapping:
  * the building block union members chain through. An unrecognized descriptor jumps to `bok` (no check).
  */
-function xaAirLEmitGuardTestBr(v, gk, bok, bfail, st) {
+function xaAirLEmitGuardTestBr(v, gk0, bok, bfail, st) {
+  const gk = xaAirLGkExpand(gk0);
   if (al_equal(gk, 1n)) {
     return xaAirLEmitKindTestBr(v, "fix", bok, bfail, st);
   } else if (stringp(gk)) {
@@ -3908,6 +3954,8 @@ function xaAirLTailRetguardKind(st) {
       if ((g0 === null)) {
         return "any";
       } else if (al_equal(g0, "strbuf")) {
+        return sym("unsupported");
+      } else if (al_truthy(xaAirLGkIntP(g0))) {
         return sym("unsupported");
       } else if (stringp(g0)) {
         return g0;
@@ -4993,7 +5041,7 @@ function xaAirLFinishArgs(tag, data, vnames, env, kstk, st) {
       return xaAirLReturn([sym("ok"), head(b)], inTail, wantMv, kstk, tail(b));
     } else if ((retcnt === 1n)) {
       const rg0 = ((pairp(calleeRg) && (tail(calleeRg) === null)) ? head(calleeRg) : null);
-      const rfact = (stringp(rg0) ? (al_equal(rg0, "fix") ? "fix" : ((!(xaAirKindInfo(rg0) === null)) ? ["kind", rg0] : null)) : (pairp(rg0) ? ((al_eq(head(rg0), sym("tup")) ||
+      const rfact = (stringp(rg0) ? (al_equal(rg0, "fix") ? "fix" : (al_truthy(xaAirLGkIntP(rg0)) ? null : ((!(xaAirKindInfo(rg0) === null)) ? ["kind", rg0] : null))) : (pairp(rg0) ? ((al_eq(head(rg0), sym("tup")) ||
         al_eq(head(rg0), sym("struct")) ||
         al_eq(head(rg0), sym("adt")) ||
         al_eq(head(rg0), sym("pvec"))) ? ["kind", "vec"] : (al_eq(head(rg0), sym("tvec")) ? ["kind", nth(1n, rg0)] : (al_eq(head(rg0), sym("raw-f64-struct")) ? ["kind", "raw-f64-struct"] : (al_eq(head(rg0), sym("raw-i64-struct")) ? ["kind", "raw-i64-struct"] : null)))) : null));
@@ -8258,6 +8306,11 @@ function xaAirLEval(expr, env, inTail, wantMv, kstk, st) {
       const st0 = xaAirLStAddCap(st, fcaps);
       const r = xaAirLEmit1Attrs("clo", "val", "h.clo.new", [[sym("imm-sym"), nm]], attrs, st0);
       return xaAirLReturn([sym("ok"), head(r)], inTail, wantMv, kstk, tail(r));
+    } else if ((al_truthy(xaAirLBuiltinSymP(bnm)) && al_truthy(xaAirLInlineOnlyBuiltinP(bnm)))) {
+      return xaAirLCont([
+        sym("err"),
+        ("Builtin " + (bnm + (" has no first-class value; call it directly, as (" + (bnm + " x)"))))
+      ], kstk, st);
     } else if (al_truthy(xaAirLBuiltinSymP(bnm))) {
       const bi = xaAirLRtBuiltin(bnm);
       const cap0 = ((bi === null) ? xaOpRequiredCap(bnm) : nth(3n, bi));
@@ -9412,18 +9465,22 @@ function xaAirLHasNonnilP(xs) {
 
 /**
  * Emit `h.check` instructions in the entry block for each typed parameter guard, passing checked SSA
- * values into `body_0`.
+ * values into `body_0`. A descriptor with no single AIR kind (the `int` union) lowers to the same
+ * short-circuiting member chain a return guard uses, trapping `type` when no member accepts the value.
  */
 function xaAirLEmitParamGuardsLoop(params, pguards, st, argAcc) {
   if ((params === null)) {
     return cons(reverse(argAcc), st);
   } else {
     const pnm = nth(0n, head(params));
-    const gk = head(pguards);
+    const gk = xaAirLGkExpand(head(pguards));
     if ((gk === null)) {
       return xaAirLEmitParamGuardsLoop(tail(params), tail(pguards), st, cons(pnm, argAcc));
-    } else {
+    } else if (stringp(gk)) {
       const r = xaAirLEmit1((pnm + "_g"), "val", "h.check", [[sym("imm-kind"), gk], [sym("var"), pnm]], st);
+      return xaAirLEmitParamGuardsLoop(tail(params), tail(pguards), tail(r), cons(head(r), argAcc));
+    } else {
+      const r = xaAirLEmitOneRetguardNonopt(pnm, gk, st);
       return xaAirLEmitParamGuardsLoop(tail(params), tail(pguards), tail(r), cons(head(r), argAcc));
     }
   }
@@ -10408,6 +10465,10 @@ function xaAirLGkTvecP(gk) {
 function xaAirLCmodPrimGuardExpr(varSym, pt) {
   if (al_equal(pt, "i64")) {
     return [sym("__xa_fixp"), varSym];
+  } else if ((al_equal(pt, "int") || al_equal(pt, "integer"))) {
+    return [sym("and"), [sym("__xa_b_numberp"), varSym], [sym("__xa_b_not"), [sym("__xa_b_f64p"), varSym]]];
+  } else if ((al_equal(pt, "num") || al_equal(pt, "number"))) {
+    return [sym("or"), [sym("__xa_b_numberp"), varSym], [sym("__xa_b_f64p"), varSym]];
   } else if (al_equal(pt, "f64")) {
     return [sym("__xa_b_f64p"), varSym];
   } else if (al_equal(pt, "str")) {
@@ -10813,6 +10874,7 @@ function xaAirLCmodGuardReservedNames() {
     "__xa_b_stringp",
     "__xa_b_symbolp",
     "__xa_b_pairp",
+    "__xa_b_not",
     "__xa_b_functionp",
     "__xa_b_mapp",
     "__xa_b_slicep",
@@ -11660,6 +11722,8 @@ function xaAirLCwSatP(k, g) {
     return true;
   } else if (al_equal(g, "list")) {
     return xaAirLCwListKP(k);
+  } else if (al_equal(g, "int")) {
+    return xaAirLIntKindP(k);
   } else if (al_equal(g, "number")) {
     return xaAirLCwNumKP(k);
   } else if (al_equal(g, "vec")) {
@@ -13309,10 +13373,15 @@ function xaAirLCwTrues(xs, acc) {
   }
 }
 
-/** Imported fact for guard kind `g`: `fix`, `(kind K)` for a concrete AIR kind, or nil for the `list`/`number` unions. */
+/**
+ * Imported fact for guard kind `g`: `fix`, `(kind K)` for a concrete AIR kind, or nil for the `int`/`list`/`number`
+ * unions, whose values span several kinds (a fixnum-only `fix` fact on an `int` would let a BigInt be read as one).
+ */
 function xaAirLCwKindFact(g) {
   if (al_equal(g, "fix")) {
     return "fix";
+  } else if (al_truthy(xaAirLGkIntP(g))) {
+    return null;
   } else if ((!(xaAirKindInfo(g) === null))) {
     return ["kind", g];
   } else {
@@ -13353,10 +13422,15 @@ function xaAirLCwStDrops(cg, proofs, acc) {
   }
 }
 
-/** AIR refinement kind string for the inner type of a dropped `(O . inner)` parameter, or nil for unions. */
+/**
+ * AIR refinement kind string for the inner type of a dropped `(O . inner)` parameter, or nil for unions
+ * (the `int` union included: no single kind covers both a fixnum and a BigInt).
+ */
 function xaAirLCwOptRefineKind(inner) {
   if (al_equal(inner, "fix")) {
     return "fix";
+  } else if (al_truthy(xaAirLGkIntP(inner))) {
+    return null;
   } else if (stringp(inner)) {
     if ((!(xaAirKindInfo(inner) === null))) {
       return inner;

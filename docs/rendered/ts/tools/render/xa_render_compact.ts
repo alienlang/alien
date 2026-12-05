@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 99 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 102 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -519,6 +519,22 @@ export function xarCompactTopFormCtxB(f: unknown, topBound: unknown, stbl: unkno
       return cons(nhd, cons(fname, cons(params2, rest2)));
     } else if (al_truthy(xarTraitFormP(f))) {
       return f;
+    } else if ((al_truthy(xarImplFormP(f)) && al_truthy(xarImplParamP(f)))) {
+      return cons(
+        head(f),
+        cons(
+          head(tail(f)),
+          cons(
+            head(tail(tail(f))),
+            xarMapList(
+              tail(tail(tail(f))),
+              ((d) => {
+                return xarCompactTopFormCtxB(d, topBound, stbl, modCtx);
+              })
+            )
+          )
+        )
+      );
     } else if (al_truthy(xarImplFormP(f))) {
       return cons(
         head(f),
@@ -921,6 +937,50 @@ export function xarFmtCompactIf(node: unknown, col: unknown): unknown {
 }
 
 /**
+ * Break a `trait` or `impl` across lines while keeping its header flat on the first line: the trait
+ * header with any `:super` operand, or the impl header with a parameterized impl's constraint list.
+ */
+export function xarFmtCompactTraitImpl(node: unknown, col: unknown): string {
+  const isTrait = al_equal(al_str(head(node)), "trait");
+  const nhead = ((al_truthy(isTrait) &&
+    pairp(tail(tail(node))) &&
+    symbolp(head(tail(tail(node)))) &&
+    al_equal(stringDowncase(al_str(head(tail(tail(node))))), ":super") &&
+    pairp(tail(tail(tail(node))))) ? 4n : (((!al_truthy(isTrait)) && al_truthy(xarImplParamP(node))) ? 3n : 2n));
+  const bcol = al_wrap((col + 2n));
+  const sep = ("\n" + xarSpacesLoop(bcol, null));
+  return ("(" + stringJoin(
+    xarMapList(
+      xarTakeN(node, nhead, null),
+      ((x) => {
+        return xarFmtCompactFlat(x);
+      })
+    ),
+    " "
+  ) + xarFmtCompactItems(xarDropN(node, nhead), bcol, sep, null) + ")");
+}
+
+/** List remaining after dropping the first `n` elements. */
+// local
+function xarDropN(xs: unknown, n: bigint): unknown {
+  if (((n <= 0n) || (!pairp(xs)))) {
+    return xs;
+  } else {
+    return xarDropN(tail(xs), al_wrap((n - 1n)));
+  }
+}
+
+/** First `n` elements of a list, in order. */
+// local
+function xarTakeN(xs: unknown, n: bigint, acc: unknown): unknown {
+  if (((n <= 0n) || (!pairp(xs)))) {
+    return reverse(acc);
+  } else {
+    return xarTakeN(tail(xs), al_wrap((n - 1n)), cons(head(xs), acc));
+  }
+}
+
+/**
  * Pretty-print any compact S-expression node, keeping forms under 72 chars (and column 96) flat and
  * breaking special forms idiomatically.
  */
@@ -964,6 +1024,9 @@ export function xarFmtCompactNode(node: unknown, col: unknown): unknown {
           const bcol = al_wrap((col + 2n));
           const sep = ("\n" + xarSpacesLoop(bcol, null));
           return ("(" + hn + " " + xarFmtCompactFlat(head(tail(node))) + xarFmtCompactItems(tail(tail(node)), bcol, sep, null) + ")");
+        } else if (((al_equal(hn, "trait") && al_truthy(xarTraitFormP(node))) ||
+          (al_equal(hn, "impl") && al_truthy(xarImplFormP(node))))) {
+          return xarFmtCompactTraitImpl(node, col);
         } else if ((al_truthy(xarStrEq2(hn, "fn", "function")) &&
           (((len_2 === 3n) && (head(tail(node)) === null)) ||
             ((len_2 === 4n) &&
@@ -2278,8 +2341,9 @@ export function xarPyNeedsFutureAnnP(body: unknown, stbl: unknown): unknown {
 }
 
 /**
- * Full rendering pipeline: match normalization, pre-scan, injective mangling, PascalCase collision
- * fix, TS import disambiguation, banner, body, minimal `al_*` prelude, and UTF-8 byte escaping.
+ * Full rendering pipeline: match normalization, then per target the Wave-T11 preparation, pre-scan,
+ * injective mangling, PascalCase collision fix, TS import disambiguation, banner, body, minimal
+ * `al_*` prelude, and UTF-8 byte escaping.
  */
 export function xarRenderProgramWithCases(forms0: unknown, lang: unknown, annotate: unknown, cases: unknown, docmap: unknown): unknown {
   const forms = (al_equal(lang, "compact") ? forms0 : xarMnormForms(xarFfiCbNormForms(forms0), lang));
@@ -2298,16 +2362,18 @@ export function xarRenderProgramDispatch(forms: unknown, lang: unknown, annotate
     return xarRenderCppProgramFull(forms, annotate, cases, docmap);
   } else {
     const r = (() => {
-      const stats = xarPrescanWithCases(forms, cases);
-      const stbl0 = xarFixPascalCollisions(mapPut(al_at(stats, 7n), ("__kw_" + lang), xarBuildMangle(forms, lang, al_at(stats, 7n))));
-      const stbl = (al_equal(lang, "ts") ? xarTsPrescanImports(forms, stbl0) : stbl0);
+      const [forms_2, info] = xarT11Prepare(forms, lang);
+      const stats = xarPrescanWithCases(forms_2, cases);
+      const stbl00 = xarFixPascalCollisions(mapPut(al_at(stats, 7n), ("__kw_" + lang), xarBuildMangle(forms_2, lang, al_at(stats, 7n))));
+      const stbl0 = xarT11Stbl(stbl00, info, lang);
+      const stbl = (al_equal(lang, "ts") ? xarTsPrescanImports(forms_2, stbl0) : stbl0);
       const banner0 = xarRenderBanner(stats, lang);
       const body = xarRenderTopLoopEnv(
-        forms,
+        forms_2,
         stbl,
         lang,
         annotate,
-        xarEnvSeedTopDefsIn(forms, xarEnvEmptyS(lang, stbl), stbl, lang),
+        xarEnvSeedTopDefsIn(forms_2, xarEnvEmptyS(lang, stbl), stbl, lang),
         docmap,
         "t:",
         0n,
@@ -2320,7 +2386,7 @@ export function xarRenderProgramDispatch(forms: unknown, lang: unknown, annotate
           ? (banner0 + "from __future__ import annotations\n")
           : banner0
       );
-      const prelude = xarRenderPrelude(body, lang);
+      const prelude = (xarT11NumPrelude(lang, stbl) + xarRenderPrelude(body, lang));
       const out = xarFixBytes(((al_len(body) === 0n) ? banner : (banner + prelude + "\n" + body)), lang);
       return [out, al_at(stats, 0n), al_at(stats, 1n), al_at(stats, 2n), xarCountLines(out)];
     })();

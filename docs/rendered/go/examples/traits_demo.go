@@ -290,7 +290,8 @@ func revRuns[A any](runs [][]A, acc [][]A) [][]A {
 
 // Merges two Ord-sorted lists into one, accumulating in reverse to stay tail recursive and stable.
 // local
-func mergeOnto[A Ord[A]](xs []A, ys []A, acc []A) []A {
+// requires: A: Ord (checked by Alien; Go reaches impls through the trait forwarders)
+func mergeOnto[A any](xs []A, ys []A, acc []A) []A {
 	if (xs == nil) {
 		return revOnto(acc, ys)
 	} else if (ys == nil) {
@@ -320,7 +321,8 @@ func singletons[A any](xs []A, acc [][]A) [][]A {
 
 // Merges adjacent run pairs once, halving the run count while preserving stability.
 // local
-func mergePass[A Ord[A]](runs [][]A, acc [][]A) [][]A {
+// requires: A: Ord (checked by Alien; Go reaches impls through the trait forwarders)
+func mergePass[A any](runs [][]A, acc [][]A) [][]A {
 	if (runs == nil) {
 		return revRuns(acc, nil)
 	} else if (alTail(runs) == nil) {
@@ -332,7 +334,8 @@ func mergePass[A Ord[A]](runs [][]A, acc [][]A) [][]A {
 
 // Repeats merge passes until a single run remains, giving O(n log n) merges in O(1) stack.
 // local
-func mergeRounds[A Ord[A]](runs [][]A) []A {
+// requires: A: Ord (checked by Alien; Go reaches impls through the trait forwarders)
+func mergeRounds[A any](runs [][]A) []A {
 	if (runs == nil) {
 		return nil
 	} else if (alTail(runs) == nil) {
@@ -343,12 +346,14 @@ func mergeRounds[A Ord[A]](runs [][]A) []A {
 }
 
 // Stable bottom-up merge sort for any Ord type, specialized per element type with no dispatch.
-func mergeSort[A Ord[A]](xs []A) []A {
+// requires: A: Ord (checked by Alien; Go reaches impls through the trait forwarders)
+func mergeSort[A any](xs []A) []A {
 	return mergeRounds(singletons(xs, nil))
 }
 
 // Clamps x into the inclusive lo..hi window of any Ord type, returning one of its three arguments.
-func clamp[A Ord[A]](x A, lo A, hi A) A {
+// requires: A: Ord (checked by Alien; Go reaches impls through the trait forwarders)
+func clamp[A any](x A, lo A, hi A) A {
 	result := func() A {
 		if (cmp(x, lo) < 0) {
 			return lo
@@ -374,14 +379,16 @@ func mapOnto[A any](f func(A) A, xs []A, acc []A) []A {
 }
 
 // Sorts first, then maps: one constrained generic that is generic in its element type and its effect.
+// requires: A: Ord (checked by Alien; Go reaches impls through the trait forwarders)
 // !caps: !e
-func mapSorted[A Ord[A]](f func(A) A, xs []A) []A {
+func mapSorted[A any](f func(A) A, xs []A) []A {
 	return mapOnto(f, mergeSort(xs), nil)
 }
 
 // Joins shown elements with commas, the tail-recursive worker behind render.
 // local
-func showOnto[A Show[A]](xs []A, acc string) string {
+// requires: A: Show (checked by Alien; Go reaches impls through the trait forwarders)
+func showOnto[A any](xs []A, acc string) string {
 	if (xs == nil) {
 		return acc
 	} else {
@@ -393,7 +400,8 @@ func showOnto[A Show[A]](xs []A, acc string) string {
 }
 
 // Renders any Show list as a single comma-separated line, so every demo row prints identically.
-func render[A Show[A]](xs []A) string {
+// requires: A: Show (checked by Alien; Go reaches impls through the trait forwarders)
+func render[A any](xs []A) string {
 	return showOnto(xs, "")
 }
 
