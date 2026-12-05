@@ -1299,15 +1299,15 @@ Memory columns below report two different metrics: Alien-ML `peak_bytes` is the 
 
 | Workload | **Alien-ML** | PyTorch (`2.5.1+cpu`) | Comparison | Alien-ML tensor-pool peak | PyTorch process RSS |
 |---|---:|---:|---:|---:|---:|
-| `gemm_f32_256` (single) | **0.097 ms (346 GF/s)** | 0.098 ms (342 GF/s) | 1.01x (parity single) | 6.00 MiB | 205.9 MiB |
-| `gemm_f32_256` (batch-8) | 0.641 ms (419 GF/s) | **0.495 ms (543 GF/s)** | 0.77x batch-8 | 6.00 MiB | 205.9 MiB |
-| `fused_rmsnorm_gelu_block` (eager, unfused) | **0.133 ms** | 0.232 ms | **1.75x faster eager** | 0.44 MiB | 309.3 MiB |
-| `fused_rmsnorm_gelu_block` (fused) | 0.123 ms (26 -> 3 launches) | **0.102 ms** | 0.83x fused | 0.44 MiB | 309.3 MiB |
-| `fused_rmsnorm_gelu_block` (graph compile) | **2.38 ms** | 5,295 ms | **2,228x faster** | 0.44 MiB | 309.3 MiB |
-| `cold_compile_plan` (1st) | **1.53 ms** | 118.0 ms | **77x faster** | 0 B | 311.9 MiB |
-| `cold_compile_plan` (median) | **0.838 ms** | 117.1 ms | **140x faster** | 0 B | 311.9 MiB |
-| `gpt2_kv_decode` (16 tok) | 0.640 ms/tok (1,562 tok/s) | **0.525 ms/tok (1,903 tok/s)** | 0.82x (1.25x vs recompute) | 0.67 MiB | 309.3 MiB |
-| `minigpt_step_small` (64 tok/step) | 7.85 ms (8,156 tok/s) | **7.05 ms (9,075 tok/s)** | 0.90x | 3.39 MiB | 267.8 MiB |
+| `gemm_f32_256` (single) | **0.069 ms (488 GF/s)** | 0.094 ms (358 GF/s) | **1.36x faster single** | 6.00 MiB | 213.8 MiB |
+| `gemm_f32_256` (batch-8) | **0.477 ms (563 GF/s)** | 0.558 ms (481 GF/s) | **1.17x faster batch-8** | 6.00 MiB | 213.8 MiB |
+| `fused_rmsnorm_gelu_block` (eager, unfused) | **0.093 ms** | 0.248 ms | **2.67x faster eager** | 0.44 MiB | 310.7 MiB |
+| `fused_rmsnorm_gelu_block` (fused) | **0.024 ms** (29 -> 1 launches) | 0.083 ms | **3.50x faster fused** | 0.44 MiB | 310.7 MiB |
+| `fused_rmsnorm_gelu_block` (graph compile) | **0.124 ms** | 5,329 ms | **42,900x faster** | 0.44 MiB | 310.7 MiB |
+| `cold_compile_plan` (1st) | **0.119 ms** | 84.4 ms | **708x faster** | 0 B | 312.0 MiB |
+| `cold_compile_plan` (median) | **0.044 ms** | 80.3 ms | **1,835x faster** | 0 B | 312.0 MiB |
+| `gpt2_kv_decode` (16 tok) | **0.312 ms/tok (3,203 tok/s)** | 0.468 ms/tok (2,139 tok/s) | **1.50x faster** (1.36x vs recompute) | 0.54 MiB | 310.7 MiB |
+| `minigpt_step_small` (64 tok/step) | **4.40 ms (14,551 tok/s)** | 7.92 ms (8,076 tok/s) | **1.80x faster** | 2.82 MiB | 269.1 MiB |
 
 *Memory note: `Alien-ML tensor-pool peak` measures the daemon tensor-pool allocator peak, while `PyTorch process RSS` measures full-process `ru_maxrss`; they measure different quantities and are not a like-for-like comparison.*
 
@@ -1315,19 +1315,19 @@ Memory columns below report two different metrics: Alien-ML `peak_bytes` is the 
 
 | Inference Mode / Feature | Metric | Storage / Speedup | Notes |
 |---|---|---:|---|
-| FP32 | 2.27 ms TTFT / 0.61 ms TPOT (**1,635 tok/s**) | 1,152 KiB (1.00x) | Baseline weights |
-| Q8_0 | 2.15 ms TTFT / 0.64 ms TPOT (1,554 tok/s) | 296 KiB (3.89x) | 74% smaller linear weights |
-| Q8_VNNI | 2.10 ms TTFT / 0.66 ms TPOT (1,509 tok/s) | 296 KiB (3.89x) | AVX-512 VNNI int8 path |
-| **Q4_G32** | 2.24 ms TTFT / 0.66 ms TPOT (1,510 tok/s) | **180 KiB (6.40x)** | 84% smaller linear weights |
-| **Radix Prefix Cache** (32-tok prefix) | 23.24 ms cold -> **0.97 ms** warm TTFT | **24x faster** | 96% lower warm TTFT |
-| **CoW Fork Rollouts** (4x8 tok, 23 shared) | 29.63 ms indep -> **19.92 ms** fork | **1.49x faster** | Copy-on-write KV sharing |
-| Speculative Decode (Q4 draft `k=4` -> FP32) | 21.65 ms vs **10.38 ms** FP32 ref (12 tok) | 0.48x | Exact speculative-decode parity verified |
+| FP32 | 0.33 ms TTFT / 0.09 ms TPOT (10,742 tok/s) | 1,152 KiB (1.00x) | Baseline weights |
+| Q8_0 | 0.28 ms TTFT / 0.09 ms TPOT (10,780 tok/s) | 296 KiB (3.89x) | 74% smaller linear weights |
+| Q8_VNNI | 0.27 ms TTFT / 0.08 ms TPOT (**12,960 tok/s**) | 296 KiB (3.89x) | AVX-512 VNNI int8 path |
+| **Q4_G32** | 0.31 ms TTFT / 0.09 ms TPOT (11,011 tok/s) | **180 KiB (6.40x)** | 84% smaller linear weights |
+| **Radix Prefix Cache** (32-tok prefix) | 1.59 ms cold -> **0.12 ms** warm TTFT | **14x faster** | 93% lower warm TTFT |
+| **CoW Fork Rollouts** (4x8 tok, 23 shared) | 3.59 ms indep -> **2.34 ms** fork | **1.53x faster** | Copy-on-write KV sharing |
+| Speculative Decode (Q4 draft `k=4` -> FP32) | 2.80 ms vs **2.04 ms** FP32 ref (12 tok) | 0.73x | Exact speculative-decode parity verified |
 
-*Host: `AMD EPYC-Genoa Processor` (`8` threads, median of `20` runs, commit `c799572`); peak inference tensor pool: `5.83 MiB`; active handles after all benchmarks: `0` (0 leaks).*
+*Host: `AMD EPYC-Genoa Processor` (`8` threads, median of `20` runs, commit `3fc64913`); peak inference tensor pool: `6.94 MiB`; active handles after all benchmarks: `0` (0 leaks).*
 <!-- BENCH:ML_BENCH_TABLE:END -->
 
 <!-- BENCH:ML_BENCH_SUMMARY:START -->
-On `AMD EPYC-Genoa Processor` (`8` threads, median of `20` runs, `0` leaked handles), Alien-ML compiles graph plans **77x–2,228x faster** than PyTorch `2.5.1+cpu` (`0.838`–`2.38 ms` vs `117.1`–`5,295 ms`) and runs unfused eager RMSNorm+GELU **1.75x faster** (`0.133` vs `0.232 ms`) with `256x256` single GEMM parity (`346` vs `342 GF/s`); in quantized inference, it shrinks linear weights by **6.4x** with `Q4_G32` (`180 KiB` vs `1,152 KiB`), accelerates warm TTFT by **24x** with radix prefix caching (`0.97` vs `23.24 ms`), and speeds up CoW fork rollouts by **1.49x** (`19.92` vs `29.63 ms`).
+On `AMD EPYC-Genoa Processor` (`8` threads, median of `20` runs, `0` leaked handles), Alien-ML compiles graph plans **708x–42,900x faster** than PyTorch `2.5.1+cpu` (`0.044`–`0.124 ms` vs `80.3`–`5,329 ms`) and runs unfused eager RMSNorm+GELU **2.67x faster** (`0.093` vs `0.248 ms`) and runs `256x256` single GEMM **1.36x faster** (`488` vs `358 GF/s`); in quantized inference, it shrinks linear weights by **6.4x** with `Q4_G32` (`180 KiB` vs `1,152 KiB`), accelerates warm TTFT by **14x** with radix prefix caching (`0.12` vs `1.59 ms`), and speeds up CoW fork rollouts by **1.53x** (`2.34` vs `3.59 ms`).
 <!-- BENCH:ML_BENCH_SUMMARY:END -->
 
 Additional verified speedups and workloads landed in M7R2 and M9 RecSys:

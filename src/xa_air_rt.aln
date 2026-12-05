@@ -1317,9 +1317,9 @@
     ((and (pairp target) (fx>= (xa-list-len target) 8))
      (xa-tgt-impl-chain target))
     ((equal target "x86-64")
-     (list "static" "x86-64-linux" "linux" "x86-64" "portable"))
+     (list "static" "x86-64-linux" "linux-glibc" "linux" "linux-kernel" "x86-64" "portable"))
     ((equal target "aarch64")
-     (list "static" "aarch64-linux" "linux" "aarch64" "portable"))
+     (list "static" "aarch64-linux" "linux-glibc" "linux" "linux-kernel" "aarch64" "portable"))
     ((stringp target)
      (let ((td (xa-tgt-lookup target)))
        (if (not (null td))
@@ -1331,8 +1331,16 @@
 (def xa-air-rt-target-apple-p (target)
   (not (null (xa-air-rt-in-list-p "apple" (xa-air-rt-target-chain target)))))
 
-;; Maps a Linux syscall name to its Apple PAL compatibility bridge routine when lowering for Darwin/iOS.
-(def xa-air-rt-apple-sys-pal-name (sname)
+;; Reports whether a target string or descriptor belongs to the Windows target family.
+(def xa-air-rt-target-windows-p (target)
+  (not (null (xa-air-rt-in-list-p "windows" (xa-air-rt-target-chain target)))))
+
+;; Reports whether a target lowers Linux (sys ...) forms through PAL bridge routines (Apple or Windows).
+(def xa-air-rt-target-pal-sys-p (target)
+  (or (xa-air-rt-target-apple-p target) (xa-air-rt-target-windows-p target)))
+
+;; Maps a Linux syscall name to its PAL compatibility bridge routine when lowering for Apple or Windows.
+(def xa-air-rt-sys-pal-name (sname)
   (cond
     ((equal sname "mmap") "rt_pal_sys_mmap")
     ((equal sname "munmap") "rt_pal_munmap")
@@ -1372,18 +1380,22 @@
     ((equal sname "kill") "rt_pal_sys_kill")
     ((equal sname "dup3") "rt_pal_sys_dup3")
     ((equal sname "ioctl") "rt_pal_sys_ioctl")
-    ((equal sname "rt_sigaction") "rt_pal_sys_enosys4")
-    ((equal sname "prlimit64") "rt_pal_sys_enosys4")
-    ((equal sname "getrlimit") "rt_pal_sys_enosys2")
+    ((equal sname "rt_sigaction") "rt_pal_sys_sigaction")
+    ((equal sname "prlimit64") "rt_pal_sys_prlimit64")
+    ((equal sname "getrlimit") "rt_pal_sys_getrlimit")
     ((equal sname "prctl") "rt_pal_sys_enosys5")
     ((equal sname "seccomp") "rt_pal_sys_enosys3")
     ((equal sname "close_range") "rt_pal_sys_enosys3")
     ((equal sname "clone") "rt_pal_sys_enosys5")
     ((equal sname "execve") "rt_pal_sys_enosys3")
-    ((equal sname "statx") "rt_pal_sys_enosys5")
-    ((equal sname "newfstatat") "rt_pal_sys_enosys4")
+    ((equal sname "statx") "rt_pal_sys_statx")
+    ((equal sname "newfstatat") "rt_pal_sys_fstatat")
     ((equal sname "getdents64") "rt_pal_sys_enosys3")
     (t "rt_pal_sys_enosys0")))
+
+;; Compatibility alias mapping a Linux syscall name to its PAL bridge routine on Apple or Windows targets.
+(def xa-air-rt-apple-sys-pal-name (sname)
+  (xa-air-rt-sys-pal-name sname))
 
 ;; Searches (impl ...) arms for the exact key string and returns its body list or nil.
 (def xa-air-rt-find-impl-arm (arms key)
@@ -1936,9 +1948,9 @@
          (cons (list 'imm-sym csym) (cons (list 'imm-i nfixed) ops)) st)))
     ((equal kind 'sys-expr)
      (let ((ops (xa-air-rt-collect-ops vals nil)))
-       (if (xa-air-rt-target-apple-p (xa-air-rt-st-target st))
+       (if (xa-air-rt-target-pal-sys-p (xa-air-rt-st-target st))
          (xa-air-rt-emit1 "sy_" "i64" "call"
-           (cons (list 'imm-sym (xa-air-rt-apple-sys-pal-name extra)) ops) st)
+           (cons (list 'imm-sym (xa-air-rt-sys-pal-name extra)) ops) st)
          (xa-air-rt-emit1 "sy_" "i64" "l.sys" (cons (list 'imm-sym extra) ops) st))))
     ((equal kind 'vload)
      (xa-air-rt-emit1 "vl_" extra "v.load"
@@ -2052,8 +2064,8 @@
        (xa-air-rt-bind-list-slots vars st1)))
     ((equal kind 'sys-void)
      (let ((ops (xa-air-rt-collect-ops vals nil)))
-       (if (xa-air-rt-target-apple-p (xa-air-rt-st-target st))
-         (let* ((pnm (xa-air-rt-apple-sys-pal-name extra))
+       (if (xa-air-rt-target-pal-sys-p (xa-air-rt-st-target st))
+         (let* ((pnm (xa-air-rt-sys-pal-name extra))
                 (h (xa-sb-get pnm (xa-air-rt-st-sigs st)))
                 (rets (if (null h) nil (cdr h))))
            (if (pairp rets)
@@ -6369,13 +6381,37 @@
     (xa-sb-put "xa_init_program" (list "xa_init_program" nil 0))
     (xa-sb-put "rt_sha256_blocks_shani" (list "rt_sha256_blocks_shani" nil 3))))
 
+;; Assembles merged runtime forms for a specific target, layering Win32 PAL overrides only on Windows targets.
+(def xa-air-rt-full-merged-forms-for (target)
+  (if (xa-air-rt-target-windows-p target)
+    (let* ((data-list (list (xa-air-rt-core-data)
+                            (xa-air-rt-w1n-data)
+                            (xa-air-rt-w1d-data)
+                            (xa-air-rt-w1s-data)
+                            (xa-air-rt-w2s-data)
+                            (xa-air-rt-w2p-data)
+                            (xa-air-rt-pal-data)
+                            (xa-air-rt-pal-win-data)))
+           (routine-lists (list (xa-air-rt-core-routines)
+                                (xa-air-rt-w1n-routines)
+                                (xa-air-rt-w1d-routines)
+                                (xa-air-rt-w1s-routines)
+                                (xa-air-rt-w2s-routines)
+                                (xa-air-rt-w2p-routines)
+                                (xa-air-rt-pal-routines)
+                                (xa-air-rt-pal-win-routines)))
+           (dlist (xa-air-rt-flatten-data data-list nil))
+           (routines (xa-air-rt-merge-routine-groups routine-lists nil)))
+      (xa-append-fast dlist routines))
+    (xa-air-rt-full-merged-forms)))
+
 ;; Lowers the complete merged portable runtime (xa_rt_full) with effect inference for the requested target.
 (def xa-air-rt-full-mod (target)
-  (xa-air-rt-lower-mod "xa_rt_full" (xa-air-rt-full-merged-forms) target))
+  (xa-air-rt-lower-mod "xa_rt_full" (xa-air-rt-full-merged-forms-for target) target))
 
 ;; Lowers the full runtime without effect fixup and pairs it with its complete function-label map.
 (def xa-air-rt-full-mod-and-lbl-map (target)
-  (let* ((rt-mod (xa-air-rt-lower-mod-opts "xa_rt_full" (xa-air-rt-full-merged-forms) target nil))
+  (let* ((rt-mod (xa-air-rt-lower-mod-opts "xa_rt_full" (xa-air-rt-full-merged-forms-for target) target nil))
          (lbl-map (xa-air-rt-add-tramp-lbls
                     (xa-air-rt-build-fn-lbl-loop (xa-air-mod-funcs rt-mod) (map)))))
     (cons rt-mod lbl-map)))
@@ -6843,9 +6879,9 @@
                 target bclo-tbl acc))
              ((or (equal hd "sys") (equal hd "sys-void"))
               (let ((stk1 (xa-air-rt-raw-push-list (cdr (cdr form)) rem)))
-                (if (xa-air-rt-target-apple-p target)
+                (if (xa-air-rt-target-pal-sys-p target)
                   (xa-air-rt-raw-scan-body stk1 target bclo-tbl
-                    (cons (xa-air-rt-apple-sys-pal-name (xa-air-rt-lbl-str (nth 1 form))) acc))
+                    (cons (xa-air-rt-sys-pal-name (xa-air-rt-lbl-str (nth 1 form))) acc))
                   (xa-air-rt-raw-scan-body stk1 target bclo-tbl acc))))
              ((or (equal hd "sym-addr") (equal hd "data") (equal hd "sym"))
               (let ((nm (xa-air-rt-lbl-str (nth 1 form))))
@@ -6952,7 +6988,7 @@
 ;; Select reachable raw routines and, for static x86 ELFs only, their portable data pre-interns (also dropping PAL-only
 ;; data on static targets), keeping complete signatures and function label map for lowering and lookup.
 (def xa-air-rt-shaken-raw-from-refs-opts (target u-refs extra-roots trim-data index)
-  (let* ((forms (xa-air-rt-full-merged-forms))
+  (let* ((forms (xa-air-rt-full-merged-forms-for target))
          (maps (xa-air-rt-raw-build-maps-and-lbls forms (map) (map) (xa-air-rt-default-sigs) nil (map)))
          (body-m (nth 0 maps))
          (alias-m (nth 1 maps))
