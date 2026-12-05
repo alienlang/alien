@@ -81,11 +81,32 @@ static inline float rt_neon_bits_f32(uint32_t u) {
 }
 
 static inline int32_t rt_neon_rne_i32(float x) {
-    /* Round-to-nearest-even matching rt_rne_i32 in rt_ops.h. */
-    float r = rintf(x);
-    if (r >= 2147483648.0f) return INT32_MAX;
-    if (r <= -2147483648.0f) return INT32_MIN;
-    return (int32_t)r;
+    /* Round half to even from the IEEE-754 bits, exactly like rt_rne_i32 in rt_ops.h: NaN and +-Inf
+     * give 0, finite values saturate, and fesetround never changes the result (rintf would honor the
+     * current mode, and converting a NaN or out-of-range float to int32 is undefined behavior). */
+    uint32_t u = rt_neon_f32_bits(x);
+    uint32_t sign = u >> 31;
+    uint32_t exp = (u >> 23) & 0xFFu;
+    uint32_t frac = u & 0x7FFFFFu;
+    if (exp == 0xFFu) return 0;
+    int32_t e = (int32_t)exp - 127;
+    if (e < -1) return 0;
+    if (e == -1) {
+        if (frac == 0u) return 0;
+        return sign ? -1 : 1;
+    }
+    if (e >= 31) return sign ? INT32_MIN : INT32_MAX;
+    if (e >= 23) {
+        uint32_t mag = (0x800000u | frac) << (uint32_t)(e - 23);
+        return sign ? -(int32_t)mag : (int32_t)mag;
+    }
+    uint32_t sig = 0x800000u | frac;
+    uint32_t shift = (uint32_t)(23 - e);
+    uint32_t ipart = sig >> shift;
+    uint32_t rem = sig & ((1u << shift) - 1u);
+    uint32_t half = 1u << (shift - 1u);
+    if (rem > half || (rem == half && (ipart & 1u) != 0u)) ipart++;
+    return sign ? -(int32_t)ipart : (int32_t)ipart;
 }
 
 static inline float rt_neon_sigmoid_scalar_f32(float x) {
@@ -692,7 +713,7 @@ static inline void rt_neon_q8_0_gemm_f32(const float *a, const int8_t *w, const 
 }
 
 /* Dynamically quantize an f32 row to symmetric int8 [-127, 127].
- * Returns false if any element is NaN or Inf. */
+ * Returns false if any element is NaN or Inf. An all-zero row gets scale 0 and zero codes. */
 static inline bool rt_neon_quantize_row_q8_s8(const float *src, int8_t *dst,
                                               int64_t n, float *out_scale) {
     float max_abs = 0.0f;
@@ -708,6 +729,9 @@ static inline bool rt_neon_quantize_row_q8_s8(const float *src, int8_t *dst,
         return true;
     }
     float scale = max_abs / 127.0f;
+    /* A nonzero row whose max |x| is below 64 * FLT_TRUE_MIN underflows to scale 0, which would turn
+     * every code into +-127 or a NaN quotient; keep FLT_TRUE_MIN as rt_quant_compute_scale_f32 does. */
+    if (!(scale > 0.0f)) scale = FLT_TRUE_MIN;
     *out_scale = scale;
     for (int64_t i = 0; i < n; ++i) {
         int32_t q = rt_neon_rne_i32(src[i] / scale);
