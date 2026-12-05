@@ -220,7 +220,7 @@ typedef struct {
 } PqColumn;
 typedef struct { uint64_t row, rows; PqSpan meta; size_t at; } PqGroup;
 typedef struct { uint8_t *p; size_t n, cap; } PqBuf;
-typedef struct { PqBuf data, str, list; } PqCache;
+typedef struct { PqBuf data, str, list; size_t prefetch; } PqCache;
 typedef struct { int64_t codec, type, cells, size, data, dict; bool external; } PqChunk;
 typedef struct {
     uint64_t pos, rows, cells;
@@ -239,6 +239,7 @@ typedef struct {
     bool arrow;
     uint64_t id, rows;
     size_t cols, ngroups, capgroups, cached, used, dict_used, data_end, file_size, input_at;
+    size_t prefetch_cap;
     PqColumn col[PQ_COLS];
     PqGroup *groups;
     PqDecode decode[PQ_COLS];
@@ -288,6 +289,7 @@ static void pq_clear(PqReader *r) {
         *d = (PqDecode){0};
     }
     r->dict_used = 0;
+    r->prefetch_cap = PQ_PREFETCH;
 }
 static void pq_destroy(PqReader *r) {
     pq_clear(r);
@@ -296,12 +298,14 @@ static void pq_destroy(PqReader *r) {
     if (r->file_size) close(r->fd);
     *r = (PqReader){0};
 }
-static bool pq_grow(PqReader *r, PqBuf *b, size_t extra) {
+static bool pq_grow(PqReader *r, PqBuf *b, size_t extra, size_t ceiling) {
     if (extra > PQ_MEMORY - b->n) return false;
     size_t need = b->n + extra;
     if (need <= b->cap) return true;
     size_t cap = b->cap ? b->cap * 2 : 64;
     if (cap < need) cap = need;
+    /* Don't double past the window budget. A complete row may require more. */
+    if (b->cap <= ceiling && cap > ceiling) cap = need > ceiling ? need : ceiling;
     if (cap - b->cap > PQ_MEMORY - r->used) cap = need;
     if (cap - b->cap > PQ_MEMORY - r->used) return false;
     uint8_t *p = realloc(b->p, cap);
@@ -325,22 +329,26 @@ static PqStatus pq_read(const PqReader *r, size_t at, void *dst, size_t n) {
 }
 static PqStatus pq_load(PqReader *r, PqBuf *b, size_t at, size_t n) {
     b->n = 0;
-    if (!pq_grow(r, b, n)) return PQ_ALLOC;
+    if (!pq_grow(r, b, n, PQ_MEMORY)) return PQ_ALLOC;
     PqStatus s = pq_read(r, at, b->p, n);
     if (s == PQ_OK) b->n = n;
     return s;
 }
-static bool pq_append(PqReader *r, PqBuf *b, const void *p, size_t n) {
+static bool pq_append(PqReader *r, PqCache *a, PqBuf *b, const void *p, size_t n) {
     if (!n) return true;
-    if (!pq_grow(r, b, n)) return false;
+    if (n > b->cap - b->n) {
+        size_t other = a->data.cap + a->str.cap + a->list.cap - b->cap;
+        size_t ceiling = a->prefetch && other <= a->prefetch ? a->prefetch - other : PQ_MEMORY;
+        if (!pq_grow(r, b, n, ceiling)) return false;
+    }
     memcpy(b->p + b->n, p, n);
     b->n += n;
     return true;
 }
-static bool pq_offset(PqReader *r, PqBuf *b, uint64_t x) {
+static bool pq_offset(PqReader *r, PqCache *a, PqBuf *b, uint64_t x) {
     uint8_t raw[8];
     for (unsigned i = 0; i < 8; ++i) raw[i] = (uint8_t)(x >> (i * 8));
-    return pq_append(r, b, raw, 8);
+    return pq_append(r, a, b, raw, 8);
 }
 
 /* Parquet schema and footer. Accept canonical LIST, the older two-level
@@ -602,8 +610,8 @@ static PqSpan pq_value(PqType t, PqView v, size_t i) {
     return (PqSpan){v.data.p ? v.data.p + begin : (const uint8_t *)"", end - begin};
 }
 static bool pq_put_value(PqReader *r, PqType t, PqCache *a, PqSpan val) {
-    return pq_append(r, &a->data, val.p, val.n) &&
-           (t != PQ_BYTES || pq_offset(r, &a->str, a->data.n));
+    return pq_append(r, a, &a->data, val.p, val.n) &&
+           (t != PQ_BYTES || pq_offset(r, a, &a->str, a->data.n));
 }
 static PqSpan pq_plain(PqCursor *c, PqType t) {
     uint64_t n = t == PQ_BYTES ? pq_get(c, 4) : pq_width(t);
@@ -612,10 +620,10 @@ static PqSpan pq_plain(PqCursor *c, PqType t) {
 static PqStatus pq_dictionary(PqReader *r, PqType t, PqSpan payload, uint64_t n, PqCache *dict) {
     if (t != PQ_BYTES) {
         if (payload.n != n * pq_width(t)) return PQ_INVALID;
-        return pq_append(r, &dict->data, payload.p, payload.n) ? PQ_OK : PQ_ALLOC;
+        return pq_append(r, dict, &dict->data, payload.p, payload.n) ? PQ_OK : PQ_ALLOC;
     }
     if (n > payload.n / 4) return PQ_INVALID;
-    if (!pq_offset(r, &dict->str, 0)) return PQ_ALLOC;
+    if (!pq_offset(r, dict, &dict->str, 0)) return PQ_ALLOC;
     PqCursor c = {payload, false};
     for (uint64_t i = 0; i < n; ++i) {
         PqSpan v = pq_plain(&c, t);
@@ -665,7 +673,7 @@ static PqStatus pq_data_page(PqReader *r, const PqColumn *col, const PqPage *p,
         uint64_t last = pos->rows < *end ? pos->rows : *end;
         if (first >= last) return PQ_OK;
         *count += last - first;
-        return pq_append(r, &dst->data, c.s.p + (first - rows) * w, (last - first) * w) ? PQ_OK : PQ_ALLOC;
+        return pq_append(r, dst, &dst->data, c.s.p + (first - rows) * w, (last - first) * w) ? PQ_OK : PQ_ALLOC;
     }
     uint64_t present = n;
     if (col->def && indexed) {
@@ -702,11 +710,11 @@ static PqStatus pq_data_page(PqReader *r, const PqColumn *col, const PqPage *p,
              * V1 records that continue onto this page. Requested rows are not
              * subject to this target. PLAIN's pending bulk copy counts too. */
             if (wide && keep && rows >= need &&
-                dst->data.n + dst->str.n + dst->list.n + (fixed_plain ? kept * w : 0) >= PQ_PREFETCH) {
+                dst->data.n + dst->str.n + dst->list.n + (fixed_plain ? kept * w : 0) >= dst->prefetch) {
                 *end = rows;
                 keep = false;
             }
-            if (col->list && keep && !pq_offset(r, &dst->list, total)) return PQ_ALLOC;
+            if (col->list && keep && !pq_offset(r, dst, &dst->list, total)) return PQ_ALLOC;
             ++rows;
             in_list = dl >= col->empty;
         } else if (!rows || !in_list || dl < col->empty || (p->v2 && i == 0)) return PQ_INVALID;
@@ -739,7 +747,7 @@ static PqStatus pq_data_page(PqReader *r, const PqColumn *col, const PqPage *p,
     *count = total;
     if (fixed_plain) {
         if (c.s.n != written * w) return PQ_INVALID;
-        return !kept || pq_append(r, &dst->data, c.s.p + first * w, kept * w) ? PQ_OK : PQ_ALLOC;
+        return !kept || pq_append(r, dst, &dst->data, c.s.p + first * w, kept * w) ? PQ_OK : PQ_ALLOC;
     }
     return (indexed ? pq_run_end(&ids) : !c.s.n) ? PQ_OK : PQ_INVALID;
 }
@@ -777,7 +785,7 @@ static PqStatus pq_page_bytes(PqReader *r, size_t at, size_t n, PqSpan *out) {
         b->n = keep;
     } else b->n = 0;
     r->input_at = at;
-    if (!pq_grow(r, b, n - b->n)) return PQ_ALLOC;
+    if (!pq_grow(r, b, n - b->n, PQ_MEMORY)) return PQ_ALLOC;
     PqStatus s = pq_read(r, at + b->n, b->p + b->n, n - b->n);
     if (s != PQ_OK) return s;
     b->n = n;
@@ -812,7 +820,7 @@ static PqStatus pq_load_page(PqReader *r, size_t at, size_t limit, PqPage *p, Pq
  * end. The middle checkpoint handles the common case where the next request
  * starts in the prefetch but needs more rows than it holds. */
 static PqStatus pq_decode_window(PqReader *r, PqGroup g, size_t index,
-                                 uint64_t begin, uint64_t need, uint64_t end) {
+                                 uint64_t begin, uint64_t need, uint64_t end, size_t prefetch) {
     PqDecode *d = &r->decode[index];
     const PqColumn *col = &r->col[index];
     if (!d->initialized) {
@@ -832,7 +840,8 @@ static PqStatus pq_decode_window(PqReader *r, PqGroup g, size_t index,
     if (reload) pos = (PqPosition){.pos = start};
     PqCache *dst = &d->window;
     dst->data.n = dst->str.n = dst->list.n = 0;
-    if (col->type == PQ_BYTES && !pq_offset(r, &dst->str, 0)) return PQ_ALLOC;
+    dst->prefetch = col->list || col->type == PQ_BYTES ? prefetch : 0;
+    if (col->type == PQ_BYTES && !pq_offset(r, dst, &dst->str, 0)) return PQ_ALLOC;
     uint64_t count = 0;
     while (pos.pos < limit) {
         PqPage p;
@@ -870,7 +879,7 @@ static PqStatus pq_decode_window(PqReader *r, PqGroup g, size_t index,
             /* Empty V2 value sections may have no Snappy block at all. */
             if (input.n || raw) {
                 r->raw.n = 0;
-                if (!pq_grow(r, &r->raw, raw ? raw : 1)) return PQ_ALLOC;
+                if (!pq_grow(r, &r->raw, raw ? raw : 1, PQ_MEMORY)) return PQ_ALLOC;
                 if (!pq_snappy(input, r->raw.p, raw)) return PQ_INVALID;
                 input = (PqSpan){r->raw.p, raw};
             }
@@ -896,7 +905,7 @@ static PqStatus pq_decode_window(PqReader *r, PqGroup g, size_t index,
         return PQ_INVALID;
     if (col->list) {
         if (dst->list.n / 8 != end - begin) return PQ_INVALID;
-        if (!pq_offset(r, &dst->list, count)) return PQ_ALLOC;
+        if (!pq_offset(r, dst, &dst->list, count)) return PQ_ALLOC;
     } else if (count != end - begin) return PQ_INVALID;
     d->anchor = anchor;
     d->resume = resume;
@@ -910,17 +919,21 @@ static void pq_drop_window(PqReader *r, PqDecode *d) {
     pq_cache_free(r, &d->window);
     d->ready = false;
 }
-static PqStatus pq_decode(PqReader *r, PqGroup g, size_t index, uint64_t begin, uint64_t need, uint64_t end) {
+static PqStatus pq_decode(PqReader *r, PqGroup g, size_t index, uint64_t begin, uint64_t need, uint64_t end,
+                          size_t prefetch) {
     PqDecode *d = &r->decode[index];
     if (d->ready && d->begin <= begin && need <= d->end) return PQ_OK;
     d->ready = false;
-    PqStatus s = pq_decode_window(r, g, index, begin, need, end);
+    if (prefetch > r->prefetch_cap) prefetch = r->prefetch_cap;
+    if (!prefetch) end = need;
+    PqStatus s = pq_decode_window(r, g, index, begin, need, end, prefetch);
     if (s == PQ_ALLOC) {
+        r->prefetch_cap = prefetch / 2;
         /* Retry only the requested rows. Reclaim buffers, not dictionaries or
          * checkpoints, so a later read never has to restart an evicted chunk. */
         size_t used = r->used;
         for (size_t i = 0; i < r->cols; ++i) pq_drop_window(r, &r->decode[i]);
-        if (need < end || r->used < used) s = pq_decode_window(r, g, index, begin, need, need);
+        if (need < end || r->used < used) s = pq_decode_window(r, g, index, begin, need, need, 0);
     }
     if (s != PQ_OK) pq_drop_window(r, d);
     if (d->has_dict && !d->dict_cached) {
@@ -1570,8 +1583,18 @@ static void pq_batch_reply(RtState *st, int fd, uint64_t req, PqReader *r, uint6
         else pq_clear(r);
         r->cached = lo;
     }
-    size_t d = 0;
-    for (size_t i = 0; i < nproj; ++i) d += pq_dense_mode(proj[i].mode);
+    size_t d = 0, wide = 0;
+    bool seen[PQ_COLS] = {0};
+    for (size_t i = 0; i < nproj; ++i) {
+        size_t index = proj[i].col;
+        d += pq_dense_mode(proj[i].mode);
+        if (!seen[index] && (r->col[index].list || r->col[index].type == PQ_BYTES)) ++wide;
+        seen[index] = true;
+    }
+    /* Reserve space for required rows, dictionaries and shared page buffers. */
+    size_t prefetch = wide ? PQ_MEMORY / (4 * wide) : PQ_PREFETCH;
+    if (prefetch < (256u << 10)) prefetch = 256u << 10;
+    if (prefetch > PQ_PREFETCH) prefetch = PQ_PREFETCH;
     uint64_t dense = 0;
     float *matrix = NULL;
     if (d) {
@@ -1588,7 +1611,7 @@ static void pq_batch_reply(RtState *st, int fd, uint64_t req, PqReader *r, uint6
         if (r->arrow) {
             if (r->views[index].nulls) { s = PQ_NULL; goto error; }
         } else {
-            s = pq_decode(r, g, index, offset, offset + n, offset + left);
+            s = pq_decode(r, g, index, offset, offset + n, offset + left, prefetch);
             if (s != PQ_OK) goto error;
             begin = (size_t)(offset - r->decode[index].begin);
         }
