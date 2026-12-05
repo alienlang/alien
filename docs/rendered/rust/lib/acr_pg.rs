@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 89 fns, 7 structs | 14 effectful]
+// [Alien pure view (rust) | 92 fns, 7 structs | 14 effectful]
 // effects: spawn=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -10,7 +10,7 @@ fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_pg {
-    // export: pg-protocol-v3, pg-max-msg-len, pg-max-cols, pg-max-rows, pg-max-result-bytes, pg-max-startup-msgs, pg-max-query-msgs, pg-max-startup-len, pg-max-timeout-ms, pgcoldesc, make-pgcoldesc, pgcoldesc-p, pgcoldesc-name, pgcoldesc-table-oid, pgcoldesc-attr-num, pgcoldesc-type-oid, pgcoldesc-type-size, pgcoldesc-type-mod, pgcoldesc-fmt-code, pgmsg, pgauthok, pgauthcleartext, pgauthmd5, pgauthunsupported, pgparamstatus, pgbackendkey, pgreadyforquery, pgrowdesc, pgdatarow, pgcmdcomplete, pgemptyquery, pgerrorresp, pgnoticeresp, pgunknown, pgqueryresult, make-pgqueryresult, pgqueryresult-p, pgqueryresult-cols, pgqueryresult-rows, pgqueryresult-command-tag, pgconn, make-pgconn, pgconn-p, pgconn-actor, pgconn-backend-pid, pgconn-backend-secret, pgconn-params, pgconn-timeout-ms, pgconnmsg, pgreqquery, pgreqclose, pgconnreply, pgqueryreply, pgclosereply, pg-md5-hex, pg-md5-password, pg-error-message, pg-encode-startup, pg-encode-password, pg-encode-query, pg-encode-terminate, pg-encode-copy-fail, pg-encode-auth-ok, pg-encode-auth-cleartext, pg-encode-auth-md5, pg-encode-param-status, pg-encode-backend-key, pg-encode-ready, pg-encode-row-desc, pg-encode-data-row, pg-encode-cmd-complete, pg-encode-error, pg-decode-msg-at, pg-decode-msg, pg-connect, pg-query, pg-close
+    // export: pg-protocol-v3, pg-max-msg-len, pg-max-cols, pg-max-rows, pg-max-result-bytes, pg-max-startup-msgs, pg-max-query-msgs, pg-max-startup-len, pg-max-err-fields, pg-max-timeout-ms, pgcoldesc, make-pgcoldesc, pgcoldesc-p, pgcoldesc-name, pgcoldesc-table-oid, pgcoldesc-attr-num, pgcoldesc-type-oid, pgcoldesc-type-size, pgcoldesc-type-mod, pgcoldesc-fmt-code, pgmsg, pgauthok, pgauthcleartext, pgauthmd5, pgauthunsupported, pgparamstatus, pgbackendkey, pgreadyforquery, pgrowdesc, pgdatarow, pgcmdcomplete, pgemptyquery, pgerrorresp, pgnoticeresp, pgunknown, pgqueryresult, make-pgqueryresult, pgqueryresult-p, pgqueryresult-cols, pgqueryresult-rows, pgqueryresult-command-tag, pgconn, make-pgconn, pgconn-p, pgconn-actor, pgconn-backend-pid, pgconn-backend-secret, pgconn-params, pgconn-timeout-ms, pgconnmsg, pgreqquery, pgreqclose, pgconnreply, pgqueryreply, pgclosereply, pg-md5-hex, pg-md5-password, pg-error-message, pg-encode-startup, pg-encode-password, pg-encode-query, pg-encode-terminate, pg-encode-copy-fail, pg-encode-auth-ok, pg-encode-auth-cleartext, pg-encode-auth-md5, pg-encode-param-status, pg-encode-backend-key, pg-encode-ready, pg-encode-row-desc, pg-encode-data-row, pg-encode-cmd-complete, pg-encode-error, pg-decode-msg-at, pg-decode-msg, pg-connect, pg-query, pg-close
 
     use acr_net as net;
 
@@ -54,6 +54,11 @@ pub mod acr_pg {
     /// Maximum StartupMessage length (the PostgreSQL server's own MAX_STARTUP_PACKET_LENGTH).
     pub fn pg_max_startup_len() -> i64 {
         10000
+    }
+
+    /// Maximum field pairs accepted in a single ErrorResponse or NoticeResponse message.
+    pub fn pg_max_err_fields() -> i64 {
+        256
     }
 
     /// Largest accepted per-request timeout-ms for PostgreSQL connections (1 hour); timeouts must be >= 1.
@@ -479,18 +484,42 @@ pub mod acr_pg {
         ((v >= 0) && (v <= 4294967295))
     }
 
-    /// Validate (key . val) startup parameters: non-empty NUL-free keys (an empty key would end the
-    /// parameter list early) and NUL-free values.
+    /// Validate extra startup parameters: reject empty keys, NUL bytes, and keys overriding user/database.
     // local
-    fn startup_params_ok_p(ps: Vec<(String, String)>) -> bool {
+    fn extra_startup_params_ok_p(ps: Vec<(String, String)>, has_db: bool) -> bool {
         if ps.is_none() {
             true
-        } else if ((head(head(ps)).len() == 0) ||
-            al_truthy(has_nul(head(head(ps)))) ||
-            al_truthy(has_nul(tail(head(ps))))) {
-            None
         } else {
-            startup_params_ok_p(tail(ps))
+            let k = head(head(ps));
+            let v = tail(head(ps));
+            if ((k.len() == 0) || al_truthy(has_nul(k)) || al_truthy(has_nul(v))) {
+                None
+            } else if (k == "user") {
+                None
+            } else if (al_truthy(has_db) && (k == "database")) {
+                None
+            } else {
+                extra_startup_params_ok_p(tail(ps), has_db)
+            }
+        }
+    }
+
+    /// Compute exact wire size of startup parameters, stopping early once acc exceeds limit.
+    // local
+    fn startup_params_size(ps: Vec<(String, String)>, acc: i64, limit: i64) -> i64 {
+        if (acc > limit) {
+            acc
+        } else if ps.is_none() {
+            acc
+        } else {
+            let kv = head(ps);
+            let klen = head(kv).len();
+            let vlen = tail(kv).len();
+            if ((klen > limit) || (vlen > limit)) {
+                al_wrap((limit + 1))
+            } else {
+                startup_params_size(tail(ps), al_wrap((al_wrap((al_wrap((acc + klen)) + vlen)) + 2)), limit)
+            }
         }
     }
 
@@ -506,22 +535,25 @@ pub mod acr_pg {
     }
 
     /// Encode a PostgreSQL v3.0 StartupMessage frame (int32 len + int32 version + params + NUL), failing
-    /// closed on an empty user, any NUL byte, an empty parameter key, or a frame above PG-MAX-STARTUP-LEN.
+    /// closed on an empty user, NUL bytes, empty/override parameter keys, or frames above PG-MAX-STARTUP-LEN.
     pub fn pg_encode_startup(user: String, database: String, params: Vec<(String, String)>) -> Result<String, String> {
-        let base = cons(
-            cons("user", user),
-            (if (database.len() > 0) { cons(cons("database", database), params) } else { params })
-        );
+        let has_db = (database.len() > 0);
         if (user.len() == 0) {
             err("protocol: empty Postgres user")
-        } else if (!al_truthy(startup_params_ok_p(base))) {
-            err("protocol: NUL byte or empty key in Postgres startup parameters")
+        } else if (al_truthy(has_nul(user)) || al_truthy(has_nul(database))) {
+            err("protocol: NUL byte in Postgres user or database")
+        } else if (!(al_truthy(extra_startup_params_ok_p(params, has_db)))) {
+            err("protocol: invalid, NUL, or reserved key in Postgres startup parameters")
         } else {
-            let pbytes = concat(encode_startup_params(base, None), bytes_byte(0));
-            let total = al_wrap((8 + pbytes.len()));
+            let base = cons(
+                cons("user", user),
+                (if al_truthy(has_db) { cons(cons("database", database), params) } else { params })
+            );
+            let total = startup_params_size(base, 9, 10000);
             if (total > 10000) {
                 err("limit: Postgres StartupMessage exceeds 10000 bytes")
             } else {
+                let pbytes = concat(encode_startup_params(base, None), bytes_byte(0));
                 ok(bytes_concat(vec![encode_i32_be(total), encode_i32_be(196608), pbytes]))
             }
         }
@@ -637,7 +669,12 @@ pub mod acr_pg {
                 al_truthy(i16_p(pgcoldesc_type_size(c))) &&
                 al_truthy(i32_p(pgcoldesc_type_mod(c))) &&
                 al_truthy(i16_p(pgcoldesc_fmt_code(c)))) {
-                col_descs_measure(tail(cols), al_wrap((cnt + 1)), al_wrap((blen + al_wrap((pgcoldesc_name(c).len() + 19)))))
+                let nlen = pgcoldesc_name(c).len();
+                col_descs_measure(tail(cols), al_wrap((cnt + 1)), if ((blen > 16777212) || (nlen > 16777212)) {
+                    16777213
+                } else {
+                    al_wrap((blen + al_wrap((nlen + 19))))
+                })
             } else {
                 cons(-1, 0)
             }
@@ -699,7 +736,12 @@ pub mod acr_pg {
             cons(cnt, blen)
         } else {
             let f = head(fields);
-            data_row_measure(tail(fields), al_wrap((cnt + 1)), al_wrap((blen + al_wrap((4 + (if f.is_none() { 0 } else { f.len() }))))))
+            let flen = (if f.is_none() { 0 } else { f.len() });
+            data_row_measure(tail(fields), al_wrap((cnt + 1)), if ((blen > 16777212) || (flen > 16777212)) {
+                16777213
+            } else {
+                al_wrap((blen + al_wrap((4 + flen))))
+            })
         }
     }
 
@@ -751,6 +793,23 @@ pub mod acr_pg {
         }
     }
 
+    /// Compute exact ErrorResponse body byte length, stopping early once acc exceeds limit.
+    // local
+    fn err_fields_body_size(fields: Vec<(i64, String)>, acc: i64, limit: i64) -> i64 {
+        if (acc > limit) {
+            acc
+        } else if fields.is_none() {
+            acc
+        } else {
+            let vlen = tail(head(fields)).len();
+            if (vlen > limit) {
+                al_wrap((limit + 1))
+            } else {
+                err_fields_body_size(tail(fields), al_wrap((al_wrap((acc + 2)) + vlen)), limit)
+            }
+        }
+    }
+
     /// Encode error/notice field pairs followed by a terminating NUL byte.
     // local
     fn encode_err_fields(fields: Vec<(i64, String)>, acc: Vec<String>) -> String {
@@ -762,12 +821,16 @@ pub mod acr_pg {
         }
     }
 
-    /// Encode a backend ErrorResponse ('E') message from (field-code . text) pairs.
+    /// Encode a backend ErrorResponse ('E') message from at most PG-MAX-ERR-FIELDS (code . text) pairs.
     pub fn pg_encode_error(fields: Vec<(i64, String)>) -> Result<String, String> {
-        if al_truthy(err_fields_ok_p(fields)) {
-            encode_tagged_msg(69, encode_err_fields(fields, None))
-        } else {
+        if (fields.len() > 256) {
+            err("limit: ErrorResponse exceeds 256 fields")
+        } else if (!al_truthy(err_fields_ok_p(fields))) {
             err("protocol: invalid ErrorResponse field code or NUL in text")
+        } else if (err_fields_body_size(fields, 1, 16777212) > 16777212) {
+            err("limit: Postgres message body exceeds 16 MiB")
+        } else {
+            encode_tagged_msg(69, encode_err_fields(fields, None))
         }
     }
 
@@ -855,10 +918,9 @@ pub mod acr_pg {
         }
     }
 
-    /// Decode (code . text) pairs from an ErrorResponse or NoticeResponse body whose terminating NUL
-    /// must be its last byte.
+    /// Decode at most PG-MAX-ERR-FIELDS (code . text) pairs from an ErrorResponse or NoticeResponse body.
     // local
-    fn decode_err_fields(buf: String, pos: i64, end: i64, acc: Vec<(i64, String)>) -> Result<Vec<(i64, String)>, String> {
+    fn decode_err_fields(buf: String, pos: i64, end: i64, count: i64, acc: Vec<(i64, String)>) -> Result<Vec<(i64, String)>, String> {
         if (pos >= end) {
             err("protocol: ErrorResponse missing terminating NUL byte")
         } else {
@@ -869,12 +931,14 @@ pub mod acr_pg {
                 } else {
                     err("protocol: trailing bytes in ErrorResponse")
                 }
+            } else if (count >= 256) {
+                err("limit: ErrorResponse exceeds 256 fields")
             } else {
                 let __xar_m = read_cstr(buf, al_wrap((pos + 1)), end);
                 if false {
                     err(e)
                 } else if false {
-                    decode_err_fields(buf, tail(sp), end, cons(cons(code, head(sp)), acc))
+                    decode_err_fields(buf, tail(sp), end, al_wrap((count + 1)), cons(cons(code, head(sp)), acc))
                 } else {
                     None
                 }
@@ -1007,7 +1071,7 @@ pub mod acr_pg {
                 err("protocol: EmptyQueryResponse must be empty")
             }
         } else if (tag == 69) {
-            let __xar_m = decode_err_fields(buf, bstart, bend, None);
+            let __xar_m = decode_err_fields(buf, bstart, bend, 0, None);
             if false {
                 err(e)
             } else if false {
@@ -1016,7 +1080,7 @@ pub mod acr_pg {
                 None
             }
         } else if (tag == 78) {
-            let __xar_m = decode_err_fields(buf, bstart, bend, None);
+            let __xar_m = decode_err_fields(buf, bstart, bend, 0, None);
             if false {
                 err(e)
             } else if false {
@@ -1093,9 +1157,11 @@ pub mod acr_pg {
         }
     }
 
-    /// Format a PostgreSQL ErrorResponse field list into a human-readable diagnostic string.
+    /// Format a PostgreSQL ErrorResponse field list into a human-readable diagnostic string, falling back
+    /// to the non-localized 'V' severity field when localized 'S' is absent.
     pub fn pg_error_message(fields: Vec<(i64, String)>) -> String {
-        let sev = find_err_field(fields, 83);
+        let sev_s = find_err_field(fields, 83);
+        let sev = (if sev_s.is_none() { find_err_field(fields, 86) } else { sev_s });
         let sqlstate = find_err_field(fields, 67);
         let msg = find_err_field(fields, 77);
         concat((if sev.is_none() { "ERROR" } else { sev }), (if sqlstate.is_none() { "" } else { concat(" [", sqlstate, "]") }), ": ", (if msg.is_none() { "unknown Postgres error" } else { msg }))
@@ -1315,6 +1381,9 @@ pub mod acr_pg {
                 acr_pg::PgMsg::PgErrorResp(fs) => {
                     err(pg_error_message(fs))
                 }
+                acr_pg::PgMsg::PgNoticeResp(_) => {
+                    pg_startup_loop(fd, nbuf, user, password, deadline, bpid, bsec, params, next, auth_st)
+                }
                 acr_pg::PgMsg::PgReadyForQuery(_) => {
                     if (auth_st == 2) {
                         ok(make_pgstartupstate(bpid, bsec, reverse(params), cur_rest(nbuf)))
@@ -1322,8 +1391,15 @@ pub mod acr_pg {
                         err("auth: ReadyForQuery before AuthenticationOk")
                     }
                 }
+                acr_pg::PgMsg::PgUnknown(utag, _) => {
+                    if (utag == 118) {
+                        pg_startup_loop(fd, nbuf, user, password, deadline, bpid, bsec, params, next, auth_st)
+                    } else {
+                        err("protocol: unexpected backend message during Postgres startup")
+                    }
+                }
                 _ => {
-                    pg_startup_loop(fd, nbuf, user, password, deadline, bpid, bsec, params, next, auth_st)
+                    err("protocol: unexpected backend message during Postgres startup")
                 }
             }
         } else {
@@ -1344,13 +1420,12 @@ pub mod acr_pg {
 
     /// Collect RowDescription, DataRow*, CommandComplete, and ErrorResponse until ReadyForQuery.
     /// Rows of a multi-statement query are concatenated (cols and tag come from the last statement).
-    /// Results are bounded by PG-MAX-ROWS rows, PG-MAX-RESULT-BYTES payload bytes, and PG-MAX-QUERY-MSGS
-    /// other messages. One CopyIn/CopyBoth request is refused with CopyFail; CopyOut (COPY TO STDOUT),
-    /// stray CopyData/CopyDone, or a repeated CopyIn fail closed. If the server closes the socket after an
-    /// ErrorResponse (e.g. FATAL), that diagnostic is kept in the returned error.
+    /// Each DataRow must match the active RowDescription column count. Results are bounded by PG-MAX-ROWS,
+    /// PG-MAX-RESULT-BYTES, and PG-MAX-QUERY-MSGS. One CopyIn/CopyBoth request is refused with CopyFail;
+    /// CopyOut, stray CopyData/CopyDone, or repeated CopyIn fail closed.
     // local
     // !caps: !io
-    fn pg_query_loop(fd: i64, cur: (String, i64), deadline: i64, cols: Vec<PgColDesc>, rows: Vec<Vec<Option<String>>>, nrows: i64, nbytes: i64, tag: String, err_msg: Option<String>, steps: i64, copy_failed: bool) -> Result<(Result<PgQueryResult, String>, (String, i64)), String> {
+    fn pg_query_loop(fd: i64, cur: (String, i64), deadline: i64, cols: Vec<PgColDesc>, has_rd: bool, ncols: i64, rows: Vec<Vec<Option<String>>>, nrows: i64, nbytes: i64, tag: String, err_msg: Option<String>, steps: i64, copy_failed: bool) -> Result<(Result<PgQueryResult, String>, (String, i64)), String> {
         let __xar_m = if (steps >= 65536) {
         err("limit: Postgres query exceeded 65536 non-DataRow messages")
     } else {
@@ -1368,26 +1443,29 @@ pub mod acr_pg {
             let next = al_wrap((steps + 1));
             match msg {
                 acr_pg::PgMsg::PgRowDesc(cs) => {
-                    pg_query_loop(fd, nbuf, deadline, cs, rows, nrows, nbytes, tag, err_msg, next, copy_failed)
+                    pg_query_loop(fd, nbuf, deadline, cs, true, cs.len(), rows, nrows, nbytes, tag, err_msg, next, copy_failed)
                 }
                 acr_pg::PgMsg::PgDataRow(fs) => {
                     let nb = row_bytes(fs, nbytes);
-                    if (nrows >= 100000) {
+                    if ((!al_truthy(has_rd)) || (!(fs.len() == ncols))) {
+                        err("protocol: DataRow column count does not match RowDescription")
+                    } else if (nrows >= 100000) {
                         err("limit: Postgres query result exceeded 100000 rows")
                     } else if (nb > 67108864) {
                         err("limit: Postgres query result exceeded 64 MiB")
                     } else {
-                        pg_query_loop(fd, nbuf, deadline, cols, cons(fs, rows), al_wrap((nrows + 1)), nb, tag, err_msg, steps, copy_failed)
+                        pg_query_loop(fd, nbuf, deadline, cols, has_rd, ncols, cons(fs, rows), al_wrap((nrows + 1)), nb, tag, err_msg, steps, copy_failed)
                     }
                 }
                 acr_pg::PgMsg::PgCmdComplete(ctag) => {
-                    pg_query_loop(fd, nbuf, deadline, cols, rows, nrows, nbytes, ctag, err_msg, next, copy_failed)
+                    pg_query_loop(fd, nbuf, deadline, cols, None, 0, rows, nrows, nbytes, ctag, err_msg, next, copy_failed)
                 }
                 acr_pg::PgMsg::PgEmptyQuery => {
-                    pg_query_loop(fd, nbuf, deadline, cols, rows, nrows, nbytes, "", err_msg, next, copy_failed)
+                    pg_query_loop(fd, nbuf, deadline, cols, None, 0, rows, nrows, nbytes, "", err_msg, next, copy_failed)
                 }
                 acr_pg::PgMsg::PgErrorResp(fs) => {
-                    pg_query_loop(fd, nbuf, deadline, cols, rows, nrows, nbytes, tag, pg_error_message(fs), next, copy_failed)
+                    let first_err = (if err_msg.is_none() { pg_error_message(fs) } else { err_msg });
+                    pg_query_loop(fd, nbuf, deadline, cols, None, 0, rows, nrows, nbytes, tag, first_err, next, copy_failed)
                 }
                 acr_pg::PgMsg::PgReadyForQuery(_) => {
                     if (!err_msg.is_none()) {
@@ -1401,7 +1479,7 @@ pub mod acr_pg {
                         if al_truthy(copy_failed) {
                             err("protocol: repeated CopyInResponse after CopyFail")
                         } else if al_truthy(write_msg(fd, pg_encode_copy_fail("COPY is not supported by acr_pg"), deadline)) {
-                            pg_query_loop(fd, nbuf, deadline, cols, rows, nrows, nbytes, tag, err_msg, next, true)
+                            pg_query_loop(fd, nbuf, deadline, cols, has_rd, ncols, rows, nrows, nbytes, tag, err_msg, next, true)
                         } else {
                             err("io: failed sending CopyFail")
                         }
@@ -1410,11 +1488,11 @@ pub mod acr_pg {
                     } else if ((utag == 100) || (utag == 99)) {
                         err("protocol: unexpected CopyData/CopyDone outside COPY")
                     } else {
-                        pg_query_loop(fd, nbuf, deadline, cols, rows, nrows, nbytes, tag, err_msg, next, copy_failed)
+                        pg_query_loop(fd, nbuf, deadline, cols, has_rd, ncols, rows, nrows, nbytes, tag, err_msg, next, copy_failed)
                     }
                 }
                 _ => {
-                    pg_query_loop(fd, nbuf, deadline, cols, rows, nrows, nbytes, tag, err_msg, next, copy_failed)
+                    pg_query_loop(fd, nbuf, deadline, cols, has_rd, ncols, rows, nrows, nbytes, tag, err_msg, next, copy_failed)
                 }
             }
         } else {
@@ -1430,30 +1508,33 @@ pub mod acr_pg {
         let __xar_msg = recv(); // recv-match
         match __xar_msg {
             acr_pg::PgConnMsg::PgReqQuery(reply, ref_, sql) => {
-                let deadline = deadline_after(timeout_ms);
-                let wire = pg_encode_query(sql);
                 if al_truthy(closed) {
                     send(reply, acr_pg::PgConnReply::PgQueryReply(ref_, err("io: Postgres connection closed")));
                     pg_conn_loop(fd, buf, timeout_ms, true)
-                } else if al_truthy(is_err_p(wire)) {
-                    send(
-                        reply,
-                        acr_pg::PgConnReply::PgQueryReply(ref_, err("protocol: NUL byte in Postgres simple-query SQL"))
-                    );
-                    pg_conn_loop(fd, buf, timeout_ms, None)
-                } else if (!(al_truthy(write_msg(fd, wire, deadline)))) {
-                    net::acr_tcp_close(fd);
-                    send(reply, acr_pg::PgConnReply::PgQueryReply(ref_, err("io: failed writing Query message")));
-                    pg_conn_loop(fd, "", timeout_ms, true)
                 } else {
-                    let __xar_m = pg_query_loop(fd, cons(buf, 0), deadline, None, None, 0, 0, "", None, 0, None);
+                    let __xar_m = pg_encode_query(sql);
                     if false {
-                        send(reply, acr_pg::PgConnReply::PgQueryReply(ref_, head(p)));
-                        pg_conn_loop(fd, cur_rest(tail(p)), timeout_ms, None)
-                    } else if false {
-                        net::acr_tcp_close(fd);
                         send(reply, acr_pg::PgConnReply::PgQueryReply(ref_, err(e)));
-                        pg_conn_loop(fd, "", timeout_ms, true)
+                        pg_conn_loop(fd, buf, timeout_ms, None)
+                    } else if false {
+                        let deadline = deadline_after(timeout_ms);
+                        if (!(al_truthy(tcp_write_all(fd, wbytes, deadline)))) {
+                            net::acr_tcp_close(fd);
+                            send(reply, acr_pg::PgConnReply::PgQueryReply(ref_, err("io: failed writing Query message")));
+                            pg_conn_loop(fd, "", timeout_ms, true)
+                        } else {
+                            let __xar_m_2 = pg_query_loop(fd, cons(buf, 0), deadline, None, None, 0, None, 0, 0, "", None, 0, None);
+                            if false {
+                                send(reply, acr_pg::PgConnReply::PgQueryReply(ref_, head(p)));
+                                pg_conn_loop(fd, cur_rest(tail(p)), timeout_ms, None)
+                            } else if false {
+                                net::acr_tcp_close(fd);
+                                send(reply, acr_pg::PgConnReply::PgQueryReply(ref_, err(e)));
+                                pg_conn_loop(fd, "", timeout_ms, true)
+                            } else {
+                                None
+                            }
+                        }
                     } else {
                         None
                     }
@@ -1577,6 +1658,8 @@ pub mod acr_pg {
     pub fn pg_query(conn: PgConn, sql: String) -> Result<PgQueryResult, String> {
         if al_truthy(has_nul(sql)) {
             err("protocol: NUL byte in Postgres simple-query SQL")
+        } else if (sql.len() > 16777211) {
+            err("limit: Postgres message body exceeds 16 MiB")
         } else {
             drain_pg_replies();
             let actor = pgconn_actor(conn);

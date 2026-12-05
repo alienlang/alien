@@ -288,6 +288,33 @@
     (check "skip fixed32 huge pos rejected" (is-err (pb/proto-skip-field "abcdefgh" big 5)))
     (check "skip fixed64 huge pos rejected" (is-err (pb/proto-skip-field "abcdefgh" big 1)))
     (check "grpc frame huge pos rejected" (is-err (pb/grpc-decode-frame-at "abcdefgh" big))))
+  ;; Regression (R30): packed encoders validate field num on empty list, encode-fields checks wire-type,
+  ;; and proto-field-string enforces RFC 3629 UTF-8.
+  (check "packed-varint empty num=0 rejected" (is-err (pb/proto-encode-packed-varint 0 nil)))
+  (check "packed-sint64 empty num=-1 rejected" (is-err (pb/proto-encode-packed-sint64 -1 nil)))
+  (check "packed-fixed32 empty num=2^29 rejected" (is-err (pb/proto-encode-packed-fixed32 536870912 nil)))
+  (check "packed-fixed64 empty num=0 rejected" (is-err (pb/proto-encode-packed-fixed64 0 nil)))
+  (check "packed-varint empty valid num ok" (equal (pb/proto-encode-packed-varint 1 nil) (Ok "")))
+  (check "encode-fields invalid wire-type 99 rejected"
+    (is-err (pb/proto-encode-fields (list (pb/make-protofield 1 99 (pb/PbVarint (pb/proto-i64-to-u64 1)))))))
+  (check "encode-fields mismatched wire-type 2 on PbVarint rejected"
+    (is-err (pb/proto-encode-fields (list (pb/make-protofield 1 2 (pb/PbVarint (pb/proto-i64-to-u64 1)))))))
+  (check "encode-fields mismatched wire-type 0 on PbBytes rejected"
+    (is-err (pb/proto-encode-fields (list (pb/make-protofield 1 0 (pb/PbBytes "hi"))))))
+  (check "proto-field-string valid multi-byte UTF-8 ok"
+    (is-ok (pb/proto-field-string 1 (bytes-concat (list "caf" (bytes-byte 195) (bytes-byte 169)
+                                                        (bytes-byte 226) (bytes-byte 130) (bytes-byte 172)
+                                                        (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128))))))
+  (check "proto-field-string 0xFF rejected" (is-err (pb/proto-field-string 1 (bytes-byte 255))))
+  (check "proto-field-string overlong C0 AF rejected"
+    (is-err (pb/proto-field-string 1 (cat (bytes-byte 192) (bytes-byte 175)))))
+  (check "proto-field-string surrogate ED A0 80 rejected"
+    (is-err (pb/proto-field-string 1 (cat (bytes-byte 237) (bytes-byte 160) (bytes-byte 128)))))
+  (check "proto-field-string >U+10FFFF F4 90 80 80 rejected"
+    (is-err (pb/proto-field-string 1 (bytes-concat (list (bytes-byte 244) (bytes-byte 144) (bytes-byte 128) (bytes-byte 128))))))
+  (check "proto-field-string truncated E2 82 rejected"
+    (is-err (pb/proto-field-string 1 (cat (bytes-byte 226) (bytes-byte 130)))))
+  (check "proto-field-bytes remains binary-safe" (is-ok (pb/proto-field-bytes 1 (cat (bytes-byte 255) (bytes-byte 0)))))
   t)
 
 ;; ============================================================================
@@ -504,6 +531,28 @@
     (equal (redis/resp-decode "|1\r\n+ttl\r\n:3600\r\n:42\r\n") (Ok (redis/RespInt 42))))
   (check "fuzz resp attribute nesting > 64"
     (is-err (redis/resp-decode (cat (repeat-str "|0\r\n" 70 nil) ":1\r\n"))))
+  ;; Regression (R30): exact 61-bit INT61_MIN/MAX round-trip, reject -0/+ lengths and bare CR/LF,
+  ;; accept optional RESP3 '+' signs on integer/double/bignum.
+  (let ((min61 -1152921504606846976)
+        (max61 1152921504606846975))
+    (check "resp int min61 round-trip"
+      (equal (redis/resp-decode (ok-str (redis/resp-encode (redis/RespInt min61)))) (Ok (redis/RespInt min61))))
+    (check "resp int max61 round-trip"
+      (equal (redis/resp-decode (ok-str (redis/resp-encode (redis/RespInt max61)))) (Ok (redis/RespInt max61))))
+    (check "resp int 2^60 rejected" (is-err (redis/resp-decode ":1152921504606846976\r\n")))
+    (check "resp int -2^60-1 rejected" (is-err (redis/resp-decode ":-1152921504606846977\r\n"))))
+  (check "resp int +42 accepted" (equal (redis/resp-decode ":+42\r\n") (Ok (redis/RespInt 42))))
+  (check "resp double +1.5 accepted" (equal (redis/resp-decode ",+1.5\r\n") (Ok (redis/RespDouble 1.5))))
+  (check "resp double +inf accepted" (equal (redis/resp-decode ",+inf\r\n") (Ok (redis/RespDouble (f64 "inf")))))
+  (check "resp bignum +99 accepted" (equal (redis/resp-decode "(+99\r\n") (Ok (redis/RespBigNum "+99"))))
+  (check "resp $-0 rejected" (is-err (redis/resp-decode "$-0\r\n\r\n")))
+  (check "resp *-0 rejected" (is-err (redis/resp-decode "*-0\r\n")))
+  (check "resp %-0 rejected" (is-err (redis/resp-decode "%-0\r\n")))
+  (check "resp !-0 rejected" (is-err (redis/resp-decode "!-0\r\n\r\n")))
+  (check "resp $+3 rejected" (is-err (redis/resp-decode "$+3\r\nabc\r\n")))
+  (check "resp +bareLF rejected" (is-err (redis/resp-decode "+hello\nworld\r\n")))
+  (check "resp +bareCR rejected" (is-err (redis/resp-decode "+hello\rworld\r\n")))
+  (check "resp -bareLF rejected" (is-err (redis/resp-decode "-ERR a\nb\r\n")))
   (test-resp-encoder-hardening)
   ;; 2c. Live in-process ACR TCP mock Redis server + client + pipeline + pool
   (let ((lp (net/acr-tcp-listen-opt 0)))
@@ -566,6 +615,12 @@
                 (check "redis pipeline 2x1 MiB"
                   (equal res (list (redis/RespBulk big) (redis/RespBulk big) (redis/RespSimple "PONG")))))
                ((Err e) (check (cat "redis pipeline big: " e) nil))))
+           ;; Regression (R30 + LOW-1): empty commands fail closed locally without poisoning the live connection
+           (check "redis empty cmd rejected" (is-err (redis/redis-cmd conn nil)))
+           (check "redis empty pipeline cmd rejected"
+             (is-err (redis/redis-pipeline conn (list (list "PING") nil))))
+           (check "redis healthy after empty cmd"
+             (equal (redis/redis-cmd conn (list "PING")) (Ok (redis/RespSimple "PONG"))))
            (check "redis-close" (redis/redis-close conn))))
         ;; Regression (#10): the connection timeout-ms bounds each request end to end
         (check "redis-connect timeout 0 rejected" (is-err (redis/redis-connect "127.0.0.1" port 0)))
@@ -601,6 +656,8 @@
              (check "redis-pool-stop" (redis/redis-pool-stop pool)))))
         (test-redis-pool-lifecycle port)
         (test-redis-pool-reconnect kv)
+        (test-redis-16m-pipeline)
+        (test-redis-large-outbound-cmd)
         (send srv (MockSrvStop))
         (send kv (KvStop))
         t))))
@@ -696,6 +753,7 @@
     ((Err e) (check (cat "pool1 start: " e) nil))
     ((Ok pool)
      (let ((me (self)))
+       (check "pool1 negative checkout timeout rejected" (is-err (redis/redis-pool-checkout pool -1)))
        (check "pool1 stats initial" (pool-stats-are pool 1 0 1 0))
        (spawn (lambda () (pool-holder pool me 700)) nil)
        (check "pool1 holder checked out" (await-bool))
@@ -770,6 +828,99 @@
                  (check "pool2 capacity back to 1" (pool-stats-are pool 1 0 1 0))
                  (send srv2 (MockSrvStop)))))
            (check "pool2 stop" (redis/redis-pool-stop pool))))
+        t))))
+
+;; Regression (R30): a valid 16 MiB (RESP-MAX-BULK-LEN) bulk reply split one byte before its trailing
+;; LF and immediately followed by a 70 KiB pipelined bulk reply decodes cleanly without hitting the cap.
+(def- test-redis-16m-pipeline () -> bool (!io !actors)
+  (let ((lp (net/acr-tcp-listen-opt 0)))
+    (check "redis 16m mock listen" (not (null lp)))
+    (if (null lp)
+      nil
+      (let* ((lfd (car lp))
+             (port (cdr lp))
+             (m1 (repeat-str "0123456789abcdef" 65536 nil))
+             (m16 (repeat-str m1 16 nil))
+             (b16 (cat "$16777216\r\n" m16 "\r\n"))
+             (b70k (cat "$70000\r\n" (repeat-str "abcdefghij" 7000 nil) "\r\n"))
+             (cut (fx- (len b16) 1)))
+        (spawn (lambda ()
+                 (let ((cfd (net/acr-tcp-accept-opt lfd 5000)))
+                   (if (null cfd)
+                     nil
+                     (progn
+                       (net/acr-tcp-read-opt cfd 4096 5000)
+                       (srv-write-all cfd (sub b16 0 cut) 15000)
+                       (sleep-ms 40)
+                       (srv-write-all cfd (cat (sub b16 cut (len b16)) b70k) 15000)
+                       (net/acr-tcp-read-opt cfd 4096 500)
+                       (net/acr-tcp-close cfd)))
+                   (net/acr-tcp-close lfd)
+                   'done))
+               nil)
+        (match (redis/redis-connect "127.0.0.1" port 15000)
+          ((Err e) (check (cat "redis 16m connect: " e) nil))
+          ((Ok conn)
+           (match (redis/redis-pipeline conn (list (list "GET" "a") (list "GET" "b")))
+             ((Err e) (check (cat "redis 16m+70k pipeline: " e) nil))
+             ((Ok rs)
+              (check "redis 16m+70k pipeline count=2" (fx= (len rs) 2))
+              (match (car rs)
+                ((redis/RespBulk s1) (check "redis 16m reply len=16777216" (fx= (len s1) 16777216)))
+                (_ (check "redis 16m reply type" nil)))
+              (match (car (cdr rs))
+                ((redis/RespBulk s2) (check "redis 70k reply len=70000" (fx= (len s2) 70000)))
+                (_ (check "redis 70k reply type" nil)))))
+           (redis/redis-close conn)))
+        t))))
+
+;; Build a list repeating string s n times.
+(def- repeat-list ((s str) (n i64) (acc (list str))) -> (list str)
+  (if (fx<= n 0) acc (repeat-list s (fx- n 1) (cons s acc))))
+
+;; Drain exactly rem bytes from TCP socket cfd without retaining the payload.
+(def- srv-drain-bytes ((cfd i64) (rem i64)) -> bool !io
+  (if (fx<= rem 0)
+    t
+    (let ((chunk (net/acr-tcp-read-opt cfd (if (fx> rem 65536) 65536 rem) 15000)))
+      (if (or (null chunk) (fx= (len chunk) 0))
+        nil
+        (srv-drain-bytes cfd (fx- rem (len chunk)))))))
+
+;; Regression (LOW-1, rev-2 R53): valid Redis commands with >65536 arguments (e.g. 70k-key DEL)
+;; and >16 MiB bulk arguments (e.g. 17 MiB SET) are sent without artificial client-side caps.
+(def- test-redis-large-outbound-cmd () -> bool (!io !actors)
+  (let ((lp (net/acr-tcp-listen-opt 0)))
+    (check "redis large-cmd mock listen" (not (null lp)))
+    (if (null lp)
+      nil
+      (let* ((lfd (car lp))
+             (port (cdr lp))
+             (del-args (cons "DEL" (repeat-list "k" 70000 nil)))
+             (del-len (len (redis/resp-encode-cmd del-args)))
+             (m1 (repeat-str "0123456789abcdef" 65536 nil))
+             (m17 (repeat-str m1 17 nil))
+             (set-len (len (redis/resp-encode-cmd (list "SET" "big" m17)))))
+        (spawn (lambda ()
+                 (let ((cfd (net/acr-tcp-accept-opt lfd 5000)))
+                   (if (null cfd)
+                     nil
+                     (progn
+                       (if (srv-drain-bytes cfd del-len) (srv-write-all cfd ":70000\r\n" 5000) nil)
+                       (if (srv-drain-bytes cfd set-len) (srv-write-all cfd "+OK\r\n" 5000) nil)
+                       (net/acr-tcp-read-opt cfd 4096 500)
+                       (net/acr-tcp-close cfd)))
+                   (net/acr-tcp-close lfd)
+                   'done))
+               nil)
+        (match (redis/redis-connect "127.0.0.1" port 15000)
+          ((Err e) (check (cat "redis large-cmd connect: " e) nil))
+          ((Ok conn)
+           (check "redis 70001-arg DEL sent without local cap"
+             (equal (redis/redis-cmd conn del-args) (Ok (redis/RespInt 70000))))
+           (check "redis 17 MiB SET sent without local cap"
+             (equal (redis/redis-cmd conn (list "SET" "big" m17)) (Ok (redis/RespSimple "OK"))))
+           (redis/redis-close conn)))
         t))))
 
 ;; ============================================================================
@@ -893,6 +1044,13 @@
              (pgx-data-row (list (repeat-str "x" 307200 nil)))
              (pgx-cmd-complete "SELECT 1")
              (pgx-ready 73))))
+    ;; Hostile: DataRow whose column count (3) mismatches RowDescription (1)
+    ((equal sql "BADCOLS")
+     (bytes-concat
+       (list (pgx-row-desc (list (pg/make-pgcoldesc "id" 0 1 23 4 -1 0)))
+             (pgx-data-row (list "1" "extra" "extra2"))
+             (pgx-cmd-complete "SELECT 1")
+             (pgx-ready 73))))
     (t nil)))
 
 ;; Serve SQL simple queries on an authenticated mock Postgres connection until Terminate ('X').
@@ -1011,6 +1169,11 @@
            (srv-write-all cfd (pg-raw-frame 82 (cat (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) "junk")) 5000)
            (net/acr-tcp-close cfd)
            'badauthok)
+          ;; Hostile: DataRow smuggled before AuthenticationOk
+          ((eq auth-mode 'preauth-row)
+           (srv-write-all cfd (cat (pgx-data-row (list "bogus")) ready-bundle) 5000)
+           (net/acr-tcp-close cfd)
+           'preauth-row)
           ((eq auth-mode 'flood)
            (srv-write-all cfd
              (cat (pg/pg-encode-auth-ok) (repeat-str (pgx-param-status "k" "v") 5000 nil))
@@ -1204,6 +1367,7 @@
   (test-pg-hostile-auth 'noauth "ReadyForQuery before AuthenticationOk")
   (test-pg-hostile-auth 'downgrade "repeated or post-authentication challenge")
   (test-pg-hostile-auth 'badauthok "AuthenticationOk must be 4 bytes")
+  (test-pg-hostile-auth 'preauth-row "unexpected backend message during Postgres startup")
   t)
 
 ;; Build a raw backend frame from tag and a list of body byte strings.
@@ -1275,7 +1439,17 @@
         (is-ok (pg/pg-decode-msg (pg-frame-of 84 (list nul (bytes-byte 1) "c" nul (repeat-str nul 18 nil)))))))
     ;; #12: extreme offsets never wrap past header bounds
     (check "pg decode huge pos rejected"
-      (is-err (pg/pg-decode-msg-at (cat (pgx-ready 73) (pgx-ready 73)) 1152921504606846974))))
+      (is-err (pg/pg-decode-msg-at (cat (pgx-ready 73) (pgx-ready 73)) 1152921504606846974)))
+    ;; Regression (R30): startup param override injection, ErrorResponse field cap, 'V' severity fallback
+    (check "startup params user override rejected"
+      (is-err (pg/pg-encode-startup "alice" "appdb" (list (cons "user" "postgres")))))
+    (check "startup params db override rejected"
+      (is-err (pg/pg-encode-startup "alice" "appdb" (list (cons "database" "template1")))))
+    (check "ErrorResponse > 256 fields rejected on decode"
+      (is-err (pg/pg-decode-msg (pg-frame-of 69 (list (repeat-str (cat "M" nul) 300 nil) nul)))))
+    (check "pg-error-message V severity fallback"
+      (equal (pg/pg-error-message (list (cons 86 "FATAL") (cons 67 "57P01") (cons 77 "shutdown")))
+        "FATAL [57P01]: shutdown")))
   t)
 
 ;; Build n identical column descriptors.
@@ -1358,6 +1532,19 @@
      (let ((t0 (sys-time-ns)))
        (check "pg SLEEPQ past timeout -> Err" (is-err (pg/pg-query conn "SLEEPQ")))
        (check "pg timeout-ms honored (< 1400 ms)" (fx< (elapsed-ms t0) 1400)))
+     (pg/pg-close conn)))
+  ;; Regression (R30): >16 MiB SQL query reports size limit (not NUL) without poisoning conn,
+  ;; and DataRow with mismatched column count fails closed.
+  (match (pg/pg-connect "127.0.0.1" port "postgres" "" "testdb" 5000)
+    ((Err e) (check (cat "pg hostile connect 6: " e) nil))
+    ((Ok conn)
+     (match (pg/pg-query conn (repeat-str "aaaaaaaaaaaaaaaa" 1048577 nil))
+       ((Ok _) (check "pg >16 MiB SQL must fail" nil))
+       ((Err emsg) (check "pg >16 MiB SQL reports limit:" (fx>= (string-find emsg "limit:" 0) 0))))
+     (check "pg healthy after oversized SQL" (is-ok (pg/pg-query conn "SELECT 1")))
+     (match (pg/pg-query conn "BADCOLS")
+       ((Ok _) (check "pg BADCOLS must fail" nil))
+       ((Err emsg) (check "pg BADCOLS reports mismatch" (fx>= (string-find emsg "RowDescription" 0) 0))))
      (pg/pg-close conn)))
   t)
 

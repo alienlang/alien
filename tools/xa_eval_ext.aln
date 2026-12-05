@@ -4748,11 +4748,13 @@
   (if (null tps) acc (xae-tparam-set (cdr tps) (put acc (car tps) t))))
 
 ;; Rejects top-level definitions and struct/data-generated bindings that would hijack private stdlib twins or the
-;; `__xat_` namespace the monomorphizer reserves for impl helpers and specializations.
+;; `__xat_` namespace the monomorphizer reserves for impl helpers and specializations: like the compiler, any name
+;; containing `__xat_` is refused (specialization names `<fn>__xat_<type>` included) with its diagnostic.
 (def xae-chk-reserved-name ((nm sym)) -> bool
   (let ((low (string-downcase (str nm))))
-    (if (and (fx>= (len low) 6) (equal (sub low 0 6) "__xat_"))
-      (xae-raise (cat "Reserved internal name: " (str nm)))
+    (if (fx>= (string-find low "__xat_" 0) 0)
+      (xae-raise (cat "Trait error: forbidden internal compiler name " low
+                      ": the __xat_ prefix is reserved for trait lowering"))
       (case (sym low)
         ((xa-pvec-ok-p xa-pvec-len xa-pvec-ref xa-std-parse-lisp-try)
          (xae-raise (cat "Reserved internal name: " (str nm))))
@@ -5216,18 +5218,37 @@
            (xae-validate-and-expand-ret-type (cadr p) smap tpset (map))
            (xae-trait-chk-params (cdr ps) mlow tname smap tpset)))))))
 
-;; Parses one `(m ((x a) ...) -> T [!eff])` trait method signature into #(name params ret eff self-idx arity),
-;; rejecting duplicates, names another trait already owns, and signatures with no dispatchable parameter.
+;; Tests whether a datum is a capability clause: a `!cap` symbol or a list headed by one.
+(def xae-trait-cap-form-p (x) -> bool
+  (or (xae-sym-bang-p x) (and (pairp x) (xae-sym-bang-p (car x)))))
+
+;; Validates the `(requires e)` / `(ensures e)` / `(decreases e ...)` clauses that may follow a trait method's return
+;; type and effect clause, with the compiler's diagnostic for anything else.
+(def xae-trait-chk-contracts (cs (mlow str) (tname str)) -> bool
+  (cond
+    ((not (pairp cs)) t)
+    ((and (pairp (car cs)) (xae-proper-list-p (car cs)) (symbolp (car (car cs))) (pairp (cdr (car cs)))
+          (let ((h (string-downcase (str (car (car cs))))))
+            (or (equal h "requires") (equal h "ensures") (equal h "decreases"))))
+     (xae-trait-chk-contracts (cdr cs) mlow tname))
+    (t (xae-raise (cat "Trait error: method " mlow " of trait " tname " has a malformed effect clause")))))
+
+;; Parses one `(m ((x a) ...) -> T [!eff] [contracts ...])` trait method signature into
+;; #(name params ret eff self-idx arity contracts), rejecting duplicates, names another trait already owns, and
+;; signatures with no dispatchable parameter.
 (def xae-parse-trait-method (msig (tname str) (tp str) seen smap)
   (let ((n (xae-proper-list-len-loop msig 0)))
-    (if (or (fx> n 5) (not (pairp msig)) (not (symbolp (car msig))) (null (car msig)))
+    (if (or (not (pairp msig)) (not (symbolp (car msig))) (null (car msig)))
       (xae-raise (cat "Trait error: malformed method signature in trait " tname))
       (let* ((mraw (str (car msig)))
              (mlow (string-downcase mraw))
              (params (if (fx>= n 2) (cadr msig) nil))
              (arrow (if (fx>= n 3) (nth 2 msig) nil))
              (ret (if (fx>= n 4) (nth 3 msig) nil))
-             (eff (if (fx= n 5) (nth 4 msig) nil))
+             (tail (if (fx>= n 4) (cddr (cddr msig)) nil))
+             (has-eff (and (pairp tail) (xae-trait-cap-form-p (car tail))))
+             (eff (if has-eff (car tail) nil))
+             (ctrs (if has-eff (cdr tail) tail))
              (tpset (xae-tparam-set (list tp) (map)))
              (owner (xae-trait-of-method mlow smap)))
         (cond
@@ -5242,8 +5263,12 @@
            (xae-raise (cat "Trait error: method " mlow " of trait " tname " must declare a return type")))
           ((fx< (xae-proper-list-len-loop params 0) 1)
            (xae-raise (cat "Trait error: method " mlow " of trait " tname " requires at least 1 parameter")))
+          ((xae-params-bind-result-p params)
+           (xae-raise (cat "Trait error: method " mlow " of trait " tname
+                           " may not name a parameter result (result names the return value in contracts)")))
           (t
            (let* ((_rn (xae-chk-reserved-name (sym mlow)))
+                  (_ct (xae-trait-chk-contracts ctrs mlow tname))
                   (_ef (if (null eff) t (xae-check-cap-spec eff (map))))
                   (_uq (xae-trait-chk-unique params ret mlow tname))
                   (_pc (xae-trait-chk-params params mlow tname smap tpset))
@@ -5252,7 +5277,7 @@
              (if (fx< self 0)
                (xae-raise (cat "Trait error: method " mlow " of trait " tname
                                " must take a parameter of type " tp))
-               (vec mlow params ret eff self (xae-proper-list-len-loop params 0))))))))))
+               (vec mlow params ret eff self (xae-proper-list-len-loop params 0) ctrs)))))))))
 
 ;; Parses every method signature of a trait declaration in order, threading the duplicate-name set.
 (def xae-parse-trait-methods (sigs (tname str) (tp str) seen smap acc)
@@ -5276,6 +5301,24 @@
           (xae-make-trait-disp tname mlow (at rec 4) (at rec 5)))
         (xae-trait-register-methods (cdr ms) tname)))))
 
+;; Rejects a trait method that would take over a special form or an existing global binding (a builtin, a
+;; definition, an FFI import, a struct or ADT helper): its dispatcher would silently replace the binding, the
+;; capture the compiler refuses with the same diagnostics.
+(def xae-trait-chk-free (ms (tname str) genv)
+  (if (not (pairp ms))
+    t
+    (let* ((mlow (at (car ms) 0))
+           (v (get-or (xae-genv-bindings genv) (sym mlow) xae-unbound-sentinel)))
+      (cond
+        ((or (xae-mac-reserved-p mlow)
+             (and (functionp v) (not (eq v xae-unbound-sentinel)) (eq (at (funcall v) 0) 'xae-builtin)))
+         (xae-raise (cat "Trait error: method " mlow " of trait " tname
+                         " may not take the name of a builtin, special form or keyword")))
+        ((not (eq v xae-unbound-sentinel))
+         (xae-raise (cat "Trait error: method " mlow " of trait " tname " collides with the definition of " mlow
+                         " in this unit")))
+        (t (xae-trait-chk-free (cdr ms) tname genv))))))
+
 ;; Evaluates a `(trait (Name a) (m ((x a) ...) -> T) ...)` declaration, registering the trait, its method
 ;; signatures, and one dispatcher per method.
 (def xae-eval-trait (args genv)
@@ -5286,6 +5329,7 @@
         (if (not (pairp (cdr args)))
           (xae-raise (cat "Trait error: trait " tname " declares no methods"))
           (let* ((ms (xae-parse-trait-methods (cdr args) tname tp (map) smap nil))
+                 (_fr (xae-trait-chk-free ms tname genv))
                  (g1 (xae-genv-with-structs genv
                        (put (put smap '__xat_any_trait t) (xae-trait-key tname) (vec tname tp ms)))))
             (values (sym tname) (xae-trait-register-methods ms tname g1))))))))
@@ -5388,8 +5432,52 @@
          "must have type" tname ty tp tysym smap)
        (xae-impl-chk-param-types (cdr ps) (cdr sigs) mlow tname ty tp tysym smap)))))
 
+;; Tests whether a parameter list binds the name `result`, the name contracts give the return value: a trait or impl
+;; method parameter so named would be read by every `ensures` clause instead of the return value.
+(def xae-params-bind-result-p (ps) -> bool
+  (cond
+    ((not (pairp ps)) nil)
+    ((and (symbolp (car ps)) (not (null (car ps))) (equal (string-downcase (str (car ps))) "result")) t)
+    ((and (pairp (car ps)) (symbolp (car (car ps))) (not (null (car (car ps))))
+          (equal (string-downcase (str (car (car ps)))) "result"))
+     t)
+    (t (xae-params-bind-result-p (cdr ps)))))
+
+;; Positional `let` bindings carrying a trait method's parameters onto one impl's: `(x n)` binds the trait's name
+;; `x` to the impl parameter `n` in the same slot. Slots whose names agree, and `result`, need no binding.
+(def xae-trait-ctr-binds (tps ips acc)
+  (if (or (not (pairp tps)) (not (pairp ips)))
+    (reverse acc)
+    (let* ((tq (car tps))
+           (iq (car ips))
+           (tn (if (and (pairp tq) (symbolp (car tq)) (not (null (car tq)))) (car tq) nil))
+           (in (if (and (pairp iq) (symbolp (car iq)) (not (null (car iq)))) (car iq) nil)))
+      (xae-trait-ctr-binds (cdr tps) (cdr ips)
+        (if (or (null tn) (null in) (equal (string-downcase (str tn)) (string-downcase (str in)))
+                (equal (string-downcase (str tn)) "result"))
+          acc
+          (cons (list tn in) acc))))))
+
+;; Wraps each contract predicate in the `let` of `binds` (when there is any).
+(def xae-trait-wrap-preds (ps binds acc)
+  (if (not (pairp ps))
+    (reverse acc)
+    (xae-trait-wrap-preds (cdr ps) binds (cons (if (null binds) (car ps) (list 'let binds (car ps))) acc))))
+
+;; The predicates of every `requires` (kind "requires") or `ensures` clause of a trait method, in order, each in
+;; scope of the trait's parameter names bound to the impl's: capture-free by construction, the meaning the
+;; compiler and alien-lean's capture-avoiding substitution give the same contract.
+(def xae-trait-ctr-preds (cs (kind str) binds acc)
+  (cond
+    ((not (pairp cs)) (reverse acc))
+    ((and (pairp (car cs)) (symbolp (car (car cs))) (equal (string-downcase (str (car (car cs)))) kind))
+     (xae-trait-ctr-preds (cdr cs) kind binds (xae-rev-append (xae-trait-wrap-preds (cdr (car cs)) binds nil) acc)))
+    (t (xae-trait-ctr-preds (cdr cs) kind binds acc))))
+
 ;; Builds the closure of one `(def m ((x T) ...) -> R body ...)` impl clause after checking it against the trait
-;; signature, giving it the same runtime parameter and return guards an ordinary typed def gets.
+;; signature, giving it the same runtime parameter and return guards an ordinary typed def gets. Its own
+;; `requires`/`ensures`/`decreases` clauses are split off like a def's, and the trait's contracts (renamed onto the
+;; impl's parameters) precede them, so `--check-contracts` checks an impl exactly as the compiler does.
 (def xae-impl-build-method (dform rec (tname str) (ty str) tysym (tp str) genv)
   (let ((n (xae-proper-list-len-loop dform 0)))
     (if (or (fx< n 4) (not (xae-impl-def-head-p (car dform))))
@@ -5404,6 +5492,9 @@
            (xae-raise (cat "Impl error: impl method of trait " tname " for " ty " must have a plain name")))
           ((not (equal (string-downcase (str hdr)) mlow))
            (xae-raise (cat "Impl error: expected method " mlow " of trait " tname)))
+          ((xae-params-bind-result-p params)
+           (xae-raise (cat "Impl error: method " mlow " of trait " tname " for " ty
+                           " may not name a parameter result (result names the return value in contracts)")))
           ((not (and (pairp after) (symbolp (car after))
                      (equal (string-downcase (str (car after))) "->")
                      (pairp (cdr after)) (pairp (cddr after))))
@@ -5415,6 +5506,10 @@
                   (rem (xae-split-defun-cap (cddr after) (map)))
                   (cinfo (xae-split-contracts-loop rem nil nil nil))
                   (body (at cinfo 3))
+                  (binds (xae-trait-ctr-binds (at rec 1) params nil))
+                  (tctrs (if (fx>= (len rec) 7) (at rec 6) nil))
+                  (treqs (xae-trait-ctr-preds tctrs "requires" binds nil))
+                  (tens (xae-trait-ctr-preds tctrs "ensures" binds nil))
                   (_ar (xae-impl-chk-arity params rec mlow tname ty))
                   (_pt (xae-impl-chk-param-types params (at rec 1) mlow tname ty tp tysym smap))
                   (_rt (xae-impl-chk-type ret (at rec 2) (cat "method " mlow) "must return"
@@ -5428,8 +5523,8 @@
                          (xae-raise (cat "Impl error: method " mlow " of trait " tname
                                          " cannot take &rest parameters"))
                          t))
-                  (reqs (append (at pinfo 1) (at cinfo 0)))
-                  (ens (at cinfo 1))
+                  (reqs (append (at pinfo 1) (append treqs (at cinfo 0))))
+                  (ens (append tens (at cinfo 1)))
                   (decs (at cinfo 2))
                   (_bv (xae-validate-exprs-types body smap (map) (map)))
                   (_qv (xae-validate-exprs-types reqs smap (map) (map)))
@@ -5716,32 +5811,41 @@
   (let ((pmap (xae-tcall-pmap params tpset cs (map))))
     (if (fx= (len pmap) 0) t (xae-tcall-walk body pmap smap))))
 
-;; Rejects a top-level def that would replace a trait method's dispatcher with an ordinary function.
+;; Rejects a top-level definition that would replace a trait method's dispatcher with an ordinary function, with
+;; the compiler's diagnostic for the same collision.
 (def xae-chk-not-trait-method ((nm sym) smap) -> bool
-  (let ((tr (xae-trait-of-method (string-downcase (str nm)) smap)))
+  (let* ((low (string-downcase (str nm)))
+         (tr (xae-trait-of-method low smap)))
     (if (null tr)
       t
-      (xae-raise (cat "Type error: " (string-downcase (str nm)) " is a method of trait " tr
-                      " and cannot be redefined")))))
+      (xae-raise (cat "Trait error: method " low " of trait " tr " collides with the definition of " low
+                      " in this unit")))))
 
 ;;; ---- shared __xat_ naming contract and the monomorphizer's static audits ----
 ;;; The compiler lowers traits by monomorphization (src/xa_comp_analysis.aln): an impl method becomes the global
 ;;; `__xat_impl_<trait>_<type>_<method>` and each instance of a constrained generic becomes `<fn>__xat_<type>...`,
-;;; every component lowercased with each byte outside [a-z0-9] rewritten to `_`. The evaluator dispatches at run
-;;; time instead, so it publishes the same names and reproduces the two rejections monomorphization performs
-;;; (an uninferable type argument and the specialization depth cap) as static audits of each top-level def.
+;;; every trait, type and method component lowercased and z-encoded (`[a-y0-9]` kept, `z` doubled, any other byte
+;;; `z<hh>`), so the mangling is injective. The evaluator dispatches at run time instead, so it publishes the same
+;;; names and reproduces the two rejections monomorphization performs (an uninferable type argument and the
+;;; specialization depth cap) as static audits of each top-level def.
 
-;; Keeps only [a-z0-9] of one already lowercased name component, the compiler's shared mangling contract.
+;; Lowercase hex digit of one nibble, the alphabet of the `z<hh>` byte escape.
+(def xae-xat-hex ((v i64)) -> str
+  (sub "0123456789abcdef" v (fx+ v 1)))
+
+;; Z-encodes one already lowercased name component, the compiler's shared mangling contract (`xa-tr-zenc`).
 (def xae-xat-sanitize-loop ((s str) (i i64) (n i64) (acc str)) -> str
   (if (fx>= i n)
     acc
     (let ((c (at s i)))
       (xae-xat-sanitize-loop s (fx+ i 1) n
-        (cat acc (if (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 48) (fx<= c 57)))
-                   (sub s i (fx+ i 1))
-                   "_"))))))
+        (cat acc
+          (cond
+            ((fx= c 122) "zz")
+            ((or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 48) (fx<= c 57))) (sub s i (fx+ i 1)))
+            (t (cat "z" (xae-xat-hex (/ c 16)) (xae-xat-hex (mod c 16))))))))))
 
-;; Lowercases and sanitizes a trait, type or method component of a generated name.
+;; Lowercases and z-encodes a trait, type or method component of a generated name.
 (def xae-xat-sanitize ((s str)) -> str
   (let ((low (string-downcase s)))
     (xae-xat-sanitize-loop low 0 (len low) "")))
@@ -5780,9 +5884,42 @@
     ((not (xae-xat-impls-all-p (cdr (car cns)) (car tys) smap)) nil)
     (t (xae-xat-spec-tys-ok-p (cdr cns) (cdr tys) smap))))
 
+;; Concrete type one z-encoded component of a specialization name denotes: a primitive or a declared struct or data
+;; type whose encoded name equals it (the encoding is injective, so at most one does), or nil.
+(def xae-xat-comp-type ((comp str) smap)
+  (let ((prim (xae-xat-comp-prim comp (list "i64" "f64" "str" "sym" "bool"))))
+    (if (null prim) (xae-xat-comp-decl comp (map-keys smap)) prim)))
+
+;; Primitive type whose encoded name equals a component, or nil.
+(def xae-xat-comp-prim ((comp str) cands)
+  (cond
+    ((not (pairp cands)) nil)
+    ((equal (xae-xat-sanitize (car cands)) comp) (car cands))
+    (t (xae-xat-comp-prim comp (cdr cands)))))
+
+;; Declared struct or data type (an `__stype:` / `__dtype:` registry key) whose encoded name equals a component.
+(def xae-xat-comp-decl ((comp str) ks)
+  (if (not (pairp ks))
+    nil
+    (let* ((k (str (car ks)))
+           (ty (if (and (fx> (len k) 8) (or (equal (sub k 0 8) "__stype:") (equal (sub k 0 8) "__dtype:")))
+                 (sub k 8 (len k))
+                 nil)))
+      (if (and (not (null ty)) (equal (xae-xat-sanitize ty) comp))
+        ty
+        (xae-xat-comp-decl comp (cdr ks))))))
+
+;; Concrete types of every component of a specialization suffix, or nil when one denotes no type.
+(def xae-xat-comp-types (comps smap acc)
+  (if (not (pairp comps))
+    (reverse acc)
+    (let ((ty (xae-xat-comp-type (car comps) smap)))
+      (if (null ty) nil (xae-xat-comp-types (cdr comps) smap (cons ty acc))))))
+
 ;; Resolves a `<fn>__xat_<type>...` specialization name to the constrained generic it instantiates, so source
-;; written against the compiler's naming contract runs unchanged. Only a name whose type components all satisfy
-;; the generic's constraints resolves; anything else stays an unbound symbol.
+;; written against the compiler's naming contract runs unchanged. The last `__xat_` splits the name (z-encoded
+;; components never contain `_`, so a suffix never holds another marker), and only a name whose components all
+;; denote types satisfying the generic's constraints resolves; anything else stays an unbound symbol.
 (def xae-xat-spec-lookup ((s sym) (genv vec))
   (let* ((nm (string-downcase (str s)))
          (i (xae-xat-rfind nm "__xat_")))
@@ -5793,7 +5930,7 @@
              (smap (xae-genv-structs genv))
              (cns (get smap (sym (cat "__xat_gcons:" fnm))))
              (clo (get-or (xae-genv-bindings genv) (sym fnm) xae-unbound-sentinel))
-             (tys (if (fx= (xae-proper-list-len-loop cns 0) 1) (list sfx) (xae-xat-split-us sfx 0 0 nil))))
+             (tys (if (null cns) nil (xae-xat-comp-types (xae-xat-split-us sfx 0 0 nil) smap nil))))
         (if (or (null cns) (eq clo xae-unbound-sentinel) (not (xae-xat-spec-tys-ok-p cns tys smap)))
           nil
           clo)))))
@@ -6419,7 +6556,7 @@
                (has-ret (and (pairp after) (symbolp (car after))
                              (equal (string-downcase (str (car after))) "->")
                              (pairp (cdr after)) (pairp (cddr after))))
-               (rty (if has-ret
+               (rty (if (and has-ret (or (symbolp (cadr after)) (xae-proper-list-p (cadr after))))
                       (let ((rpair (xae-split-ret-refinement (cadr after) smap tpset)))
                         (xae-xat-decl-tyname (car rpair) tpset smap))
                       ""))
@@ -7246,6 +7383,8 @@
        (xae-raise "FFI error: malformed extern-c form; expected (extern-c alien-name \"c_sym\" ((p ty) ...) -> ret)")
        (let* ((aname (car args))
               (csym (cadr args))
+              (_rsv (xae-chk-reserved-name aname))
+              (_trm (xae-chk-not-trait-method aname (xae-genv-structs genv)))
               (msg (cat "FFI error: cannot execute extern-c function '" (str aname)
                         "' (\"" csym "\") in alien-eval interpreter (compile with --out-obj)"))
               (clo (xae-make-clo-tr (list '_ffi_args) (list (list 'error msg))
@@ -11304,6 +11443,8 @@
   (cond
     ((null cls) t)
     ((< (xae-pv-plen (car cls) 0) 1) (xae-raise "Malformed match clauses"))
+    ((and (symbolp (car (car cls))) (not (null (car (car cls)))) (equal (string-downcase (str (car (car cls)))) "quote"))
+     (xae-pv-forbid "quote"))
     (t (xae-pv-shape-match-cls (cdr cls)))))
 
 ;; Validates arity and sub-clause structure for case, cond, defvar, match, recv-match, def*, return-val, future, and ->>.
@@ -12736,6 +12877,18 @@
         t))
     nil))
 
+;; Expands user macros inside every `def` member of an impl block (its parameters, return refinement and body),
+;; leaving any other member for the impl validation to reject, as the compiler expands an impl method once Pass A
+;; has lowered it to an ordinary definition.
+(def xae-mac-exp-impl-members (ms mmap mid tot menv acc) (!io !fs !net !exec !actors !jit !try)
+  (if (not (pairp ms))
+    (values (reverse acc) mid tot)
+    (let ((m (car ms)))
+      (if (and (pairp m) (xae-impl-def-head-p (car m)))
+        (bind (out m1 t1) (xae-mac-exp-top-loop (list m) mmap mid tot menv nil)
+          (xae-mac-exp-impl-members (cdr ms) mmap m1 t1 menv (xae-rev-append out acc)))
+        (xae-mac-exp-impl-members (cdr ms) mmap mid tot menv (cons m acc))))))
+
 ;; Expands top-level forms (splicing progn outputs, rejecting emitted modules and imports, and expanding defs/laws).
 (def xae-mac-exp-top-loop (todo mmap mid tot menv acc) (!io !fs !net !exec !actors !jit !try)
   (if (null todo)
@@ -12766,6 +12919,9 @@
                  (xae-mac-exp-top-loop (cons ef rem) mmap m1 t1 menv acc))))
             ((and (equal hn "progn") (xae-proper-list-p f))
              (xae-mac-exp-top-loop (append (cdr f) rem) mmap mid tot menv acc))
+            ((and (equal hn "impl") (xae-proper-list-p f) (pairp (cdr f)) (xae-mac-uses-any (list f) mmap))
+             (bind (ms m1 t1) (xae-mac-exp-impl-members (cddr f) mmap mid tot menv nil)
+               (xae-mac-exp-top-loop rem mmap m1 t1 menv (cons (cons (car f) (cons (cadr f) ms)) acc))))
             ((or (equal hn "struct") (equal hn "defstruct") (equal hn "data") (equal hn "type") (equal hn "export") (equal hn "extern-c") (equal hn "export-c")
                  (equal hn "trait") (equal hn "impl"))
              (xae-mac-exp-top-loop rem mmap mid tot menv (cons f acc)))
@@ -14356,6 +14512,180 @@
                    (xae-plain-map-program-p rest))))))
         (t (xae-plain-map-program-p rest))))))
 
+;; Tests whether a program declares any trait or impl at its top level.
+(def xae-has-trait-p (forms) -> bool
+  (cond
+    ((not (pairp forms)) nil)
+    ((let ((h (xae-top-head (car forms)))) (or (equal h "trait") (equal h "impl"))) t)
+    (t (xae-has-trait-p (cdr forms)))))
+
+;; Lowercase head name of a top-level form, or "" when it is not a symbol-headed list.
+(def xae-top-head (f) -> str
+  (if (and (pairp f) (symbolp (car f)) (not (null (car f)))) (string-downcase (str (car f))) ""))
+
+;; Partitions top-level forms into type declarations, traits, and everything else, each kept in source order.
+(def xae-trait-order-loop (forms decls traits rest)
+  (if (not (pairp forms))
+    (append (reverse decls) (append (reverse traits) (reverse rest)))
+    (let* ((f (car forms))
+           (h (xae-top-head f)))
+      (cond
+        ((or (equal h "struct") (equal h "defstruct") (equal h "data") (equal h "type"))
+         (xae-trait-order-loop (cdr forms) (cons f decls) traits rest))
+        ((equal h "trait") (xae-trait-order-loop (cdr forms) decls (cons f traits) rest))
+        (t (xae-trait-order-loop (cdr forms) decls traits (cons f rest)))))))
+
+;; Gives a trait program the compiler's whole-program view: every struct, ADT, alias and trait is declared before
+;; any impl, definition or expression runs, so an impl may precede the trait or type it names, and a trait's
+;; methods are checked against every struct and ADT helper. Local binders taking the reserved `__xat_` namespace
+;; are refused first, as the compiler refuses them in a trait program. Programs without traits keep their order.
+(def xae-trait-order (forms)
+  (if (xae-has-trait-p forms)
+    (let ((_lb (xae-xat-chk-locals forms)))
+      (xae-trait-order-loop forms nil nil nil))
+    forms))
+
+;; Rejects one local binder taking the reserved `__xat_` namespace with the compiler's diagnostic: in the compiled
+;; program such a binder would shadow the impl helper or specialization calls Pass B writes inside its scope.
+(def xae-xat-bind-chk (x) -> bool
+  (if (and (symbolp x) (not (null x)) (fx>= (string-find (string-downcase (str x)) "__xat_" 0) 0))
+    (xae-raise (cat "Trait error: forbidden internal compiler name " (string-downcase (str x))
+                    ": the __xat_ prefix is reserved for trait lowering"))
+    t))
+
+;; Checks a parameter or binder list: plain symbols, `(name type ...)` entries, and a dotted or bare rest symbol.
+(def xae-xat-chk-params (ps) -> bool
+  (cond
+    ((symbolp ps) (xae-xat-bind-chk ps))
+    ((not (pairp ps)) t)
+    (t
+     (let* ((p (car ps))
+            (_c (cond
+                  ((symbolp p) (xae-xat-bind-chk p))
+                  ((and (pairp p) (symbolp (car p))) (xae-xat-bind-chk (car p)))
+                  (t t))))
+       (xae-xat-chk-params (cdr ps))))))
+
+;; Checks `let`-style bindings: `name`, `(name init)` and `((name type) init)`.
+(def xae-xat-chk-bnds (bs) -> bool
+  (if (not (pairp bs))
+    t
+    (let* ((b (car bs))
+           (_c (cond
+                 ((symbolp b) (xae-xat-bind-chk b))
+                 ((and (pairp b) (symbolp (car b))) (xae-xat-bind-chk (car b)))
+                 ((and (pairp b) (pairp (car b)) (symbolp (car (car b)))) (xae-xat-bind-chk (car (car b))))
+                 (t t))))
+      (xae-xat-chk-bnds (cdr bs)))))
+
+;; Checks every symbol a `match` pattern binds (quoted literals excepted).
+(def xae-xat-chk-pat (stk) -> bool
+  (if (not (pairp stk))
+    t
+    (let ((p (car stk)))
+      (cond
+        ((symbolp p) (progn (xae-xat-bind-chk p) (xae-xat-chk-pat (cdr stk))))
+        ((and (pairp p) (let ((ph (xae-top-head p))) (or (equal ph "quote") (equal ph "quasiquote"))))
+         (xae-xat-chk-pat (cdr stk)))
+        ((pairp p) (xae-xat-chk-pat (cons (car p) (cons (cdr p) (cdr stk)))))
+        (t (xae-xat-chk-pat (cdr stk)))))))
+
+;; Checks the pattern of every clause of a `match` / `recv-match`.
+(def xae-xat-chk-clauses (cls) -> bool
+  (if (not (pairp cls))
+    t
+    (let ((_p (if (pairp (car cls)) (xae-xat-chk-pat (list (car (car cls)))) t)))
+      (xae-xat-chk-clauses (cdr cls)))))
+
+;; Pushes the initializer expressions of `let`-style bindings onto a worklist.
+(def xae-xat-bnd-inits (bs stk)
+  (cond
+    ((not (pairp bs)) stk)
+    ((and (pairp (car bs)) (pairp (cdr (car bs)))) (xae-xat-bnd-inits (cdr bs) (append (cdr (car bs)) stk)))
+    (t (xae-xat-bnd-inits (cdr bs) stk))))
+
+;; Pushes the refinement predicates of `(x T pred)` parameters onto a worklist.
+(def xae-xat-push-param-preds (ps stk)
+  (cond
+    ((not (pairp ps)) stk)
+    ((and (pairp (car ps)) (pairp (cdr (car ps))) (pairp (cddr (car ps))))
+     (xae-xat-push-param-preds (cdr ps) (append (cddr (car ps)) stk)))
+    (t (xae-xat-push-param-preds (cdr ps) stk))))
+
+;; Checks the binders of every `match` / `recv-match` clause pattern and pushes each clause's guard and body
+;; expressions onto a worklist.
+(def xae-xat-cls-exprs (cls stk)
+  (cond
+    ((not (pairp cls)) stk)
+    ((pairp (car cls))
+     (let ((_p (xae-xat-chk-pat (list (car (car cls))))))
+       (xae-xat-cls-exprs (cdr cls) (append (cdr (car cls)) stk))))
+    (t (xae-xat-cls-exprs (cdr cls) stk))))
+
+;; Walks a trait program (a worklist of forms) structurally, checking the binders of every `let`, `let*`,
+;; `par-let`, `lambda`, `bind`, `mv-let`, definition parameter and `match` / `recv-match` pattern, and walking
+;; initializers, refinements, guards and bodies as expressions; quoted data is skipped. Mirrors the binders the
+;; compiler's Pass B checks.
+(def xae-xat-chk-locals (stk) -> bool
+  (if (not (pairp stk))
+    t
+    (let ((f (car stk))
+          (rem (cdr stk)))
+      (if (not (pairp f))
+        (xae-xat-chk-locals rem)
+        (let* ((h (xae-top-head f))
+               (args (if (xae-proper-list-p f) (cdr f) nil)))
+          (cond
+            ((or (equal h "quote") (equal h "quasiquote")) (xae-xat-chk-locals rem))
+            ((or (equal h "let") (equal h "let*") (equal h "par-let"))
+             (let ((_b (if (pairp args) (xae-xat-chk-bnds (car args)) t)))
+               (xae-xat-chk-locals (if (pairp args) (xae-xat-bnd-inits (car args) (append (cdr args) rem)) rem))))
+            ((or (equal h "lambda") (equal h "bind") (equal h "mv-let"))
+             (let ((_b (if (pairp args) (xae-xat-chk-params (car args)) t)))
+               (xae-xat-chk-locals
+                 (if (pairp args) (xae-xat-push-param-preds (car args) (append (cdr args) rem)) rem))))
+            ((or (equal h "def") (equal h "def-") (equal h "defun") (equal h "defun-local"))
+             (if (and (pairp args) (pairp (cdr args)))
+               (let ((_b (xae-xat-chk-params (cadr args))))
+                 (xae-xat-chk-locals (xae-xat-push-param-preds (cadr args) (append (cddr args) rem))))
+               (xae-xat-chk-locals rem)))
+            ((equal h "match")
+             (xae-xat-chk-locals (if (pairp args) (cons (car args) (xae-xat-cls-exprs (cdr args) rem)) rem)))
+            ((equal h "recv-match") (xae-xat-chk-locals (xae-xat-cls-exprs args rem)))
+            (t (xae-xat-chk-locals (append (if (xae-proper-list-p f) f nil) rem)))))))))
+
+;; Lowercase names of the top-level `defmacro` forms of a program.
+(def xae-trait-macro-names (forms acc)
+  (cond
+    ((not (pairp forms)) acc)
+    ((and (equal (xae-top-head (car forms)) "defmacro") (pairp (cdr (car forms))) (symbolp (cadr (car forms)))
+          (not (null (cadr (car forms)))))
+     (xae-trait-macro-names (cdr forms) (put acc (string-downcase (str (cadr (car forms)))) t)))
+    (t (xae-trait-macro-names (cdr forms) acc))))
+
+;; First method of one trait signature list named like a macro, as `(method . trait)`, or nil.
+(def xae-trait-macro-hit-ms (ms (tlow str) mset)
+  (cond
+    ((not (pairp ms)) nil)
+    ((and (pairp (car ms)) (symbolp (car (car ms))) (not (null (car (car ms))))
+          (has mset (string-downcase (str (car (car ms))))))
+     (cons (string-downcase (str (car (car ms)))) tlow))
+    (t (xae-trait-macro-hit-ms (cdr ms) tlow mset))))
+
+;; Rejects a trait method named like a user macro before the macros expand, with the compiler's diagnostic: the
+;; macro would silently rewrite every call of the method into its expansion.
+(def xae-trait-chk-macros (forms mset) -> bool
+  (cond
+    ((not (pairp forms)) t)
+    ((and (equal (xae-top-head (car forms)) "trait") (pairp (cdr (car forms))) (pairp (cadr (car forms)))
+          (symbolp (car (cadr (car forms)))))
+     (let ((hit (xae-trait-macro-hit-ms (cddr (car forms)) (string-downcase (str (car (cadr (car forms))))) mset)))
+       (if (null hit)
+         (xae-trait-chk-macros (cdr forms) mset)
+         (xae-raise (cat "Trait error: method " (car hit) " of trait " (cdr hit) " collides with the definition of "
+                         (car hit) " in this unit")))))
+    (t (xae-trait-chk-macros (cdr forms) mset))))
+
 ;; Full program pipeline: normalize f64 lits, prevalidate, expand modules & macros, enforce privacy, prescan types, run the
 ;; compiler's static macro-pass checks (match/recv-match/typed binders, dead code included), and eval.
 (def xae-eval-program (forms0 genv) (!io !fs !net !exec !actors !jit !try)
@@ -14369,6 +14699,9 @@
          (expanded0 (car mpr))
          (privmap (cdr mpr))
          (_pchk0 (if hasm (xae-mod-chk-all-privs-pre expanded0 privmap) t))
+         (_tmac (if (and hasmac (xae-has-trait-p expanded0))
+                  (xae-trait-chk-macros expanded0 (xae-trait-macro-names expanded0 (map)))
+                  t))
          (expanded1 (if (xae-has-defmacro-p expanded0)
                       (xae-norm-f64-lits (xae-mac-run-waves expanded0 (+ (xae-mac-max-mg (list expanded0) 0) 1) 0))
                       expanded0))
@@ -14382,7 +14715,7 @@
          (g2 (if (eq (at genv 17) 'check-maps)
                (put g1 17 (if (and (not hasmac) (not hasm) (xae-plain-map-program-p expanded)) 'plain-maps nil))
                g1)))
-    (bind (v ng) (xae-eval-forms-loop expanded g2 nil)
+    (bind (v ng) (xae-eval-forms-loop (xae-trait-order expanded) g2 nil)
       (let ((smap2 (xae-genv-structs ng)))
         (progn
           (if (or (not (null (get smap2 '__xat_any_gen)))

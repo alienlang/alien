@@ -4,6 +4,7 @@
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m11_hstu_fast_test.aln --run main
 ;;; Optional env vars:
 ;;;   ALIEN_M11_RT_BIN : override the alien-ml-rt daemon binary (e.g. an ASan+UBSan build)
+;;;   ALIEN_M11_BASE_RT_BIN : compare skewed backward against a before-build and report timing
 
 (import exp.str :as strx)
 (import exp.sh :as sh)
@@ -564,6 +565,105 @@
     (print "  [OK] threads=8 with ALIEN_ML_HSTU_SCRATCH_FLOATS=5000 (many reduction waves) bit-identical")
     t))
 
+;; Builds offsets for 63 eight-token sequences and one 193-token sequence in the middle.
+(def- skew-offsets ((b i64) (v !i64-vec)) -> !i64-vec
+  (if (fx< b 0)
+    v
+    (skew-offsets (fx- b 1) (put v b (fx+ (fx* 8 b) (if (fx> b 31) 185 0))))))
+
+;; Runs one fused backward against a batch- and head-broadcast dense bias.
+(def- skew-bwd! ((sess rt/RtSession) (hs (list i64)) (causal bool)) -> i64 (!io !net !try)
+  (assert-ok "skewed dense bwd"
+             (rt/rt-hstu-attn-bwd sess (at hs 0) (at hs 1) (at hs 2) (at hs 3) (at hs 4) (at hs 5)
+                                  64 697 4 64 256 -1 0.125 0 causal)))
+
+;; Identifies IEEE positive zero in a little-endian f32 buffer.
+(def- skew-zero? ((raw str) (k i64)) -> bool
+  (and (fx= (byte raw k) 0) (fx= (byte raw (fx+ k 1)) 0)
+       (fx= (byte raw (fx+ k 2)) 0) (fx= (byte raw (fx+ k 3)) 0)))
+
+;; Checks the packed gradient's padding and causal mask as raw +0.0f bytes.
+(def- check-skew-mask ((raw str) (causal bool) (p i64)) -> bool
+  (if (fx= p 65536)
+    t
+    (let* ((i (fx/ p 256)) (j (fxmod p 256)) (k (fx* 4 (fx+ (fx* 3 (fx* 697 256)) p))))
+      (if (and (or (fx>= i 193) (fx>= j 193) (and causal (fx> j i)))
+               (not (skew-zero? raw k)))
+        (error (cat "skewed d_bias mask not +0.0 at " (str i) "," (str j)))
+        (check-skew-mask raw causal (fx+ p 1))))))
+
+;; Warms or times repeated backward RPCs with resident inputs and no gradient download.
+(def- skew-bwd-iters! ((sess rt/RtSession) (hs (list i64)) (n i64)) -> bool (!io !net !try)
+  (if (fx= n 0)
+    t
+    (progn
+      (assert-ok "free skewed grad" (rt/rt-free sess (skew-bwd! sess hs t)))
+      (skew-bwd-iters! sess hs (fx- n 1)))))
+
+;; Runs the skewed workload on a fresh daemon; optionally times a warmed causal backward.
+(def- skew-trial! ((dir str) (bin str) (nt i64) (env str) (timed bool)) -> (list any) (!io !fs !fs-ro !net !exec !try)
+  (let* ((wr (write-thread-wrapper! dir bin nt env))
+         (sess (assert-ok "start skewed daemon" (rt/rt-start wr "cpu")))
+         (tr (xa-try
+               (lambda ()
+                 (let* ((n (fx* 697 256))
+                        (dr (assert-ok "skewed dO" (rt/rt-fill sess 'f32 n 0.25)))
+                        (qr (assert-ok "skewed Q" (rt/rt-fill sess 'f32 n 0.125)))
+                        (kr (assert-ok "skewed K" (rt/rt-fill sess 'f32 n -0.125)))
+                        (vr (assert-ok "skewed V" (rt/rt-fill sess 'f32 n -0.25)))
+                        ((offvec !i64-vec) (i64-vec-make 65 0))
+                        (offs (assert-ok "skewed offsets" (rt/rt-upload-i64 sess (skew-offsets 64 offvec))))
+                        (bias (assert-ok "skewed bias" (rt/rt-fill sess 'f32 65536 0.125)))
+                        (hs (list dr qr kr vr offs bias))
+                        (gc (skew-bwd! sess hs t))
+                        (gn (skew-bwd! sess hs nil))
+                        (bc (assert-ok "download causal grad bytes" (rt/rt-download-bytes sess gc)))
+                        (bn (assert-ok "download noncausal grad bytes" (rt/rt-download-bytes sess gn))))
+                   (assert-ok "free causal grad" (rt/rt-free sess gc))
+                   (assert-ok "free noncausal grad" (rt/rt-free sess gn))
+                   (let ((ms (if timed
+                               (progn
+                                 (skew-bwd-iters! sess hs 5)
+                                 (let ((start (sys-time-ns)))
+                                   (skew-bwd-iters! sess hs 30)
+                                   (f64/ (f64 (fx- (sys-time-ns) start)) 30000000.0)))
+                               0.0)))
+                     (list bc bn ms)))))))
+    (rt/rt-stop sess)
+    (if (eq (at tr 0) 'ok) (at tr 1) (error (cat "skewed backward failed: " (format-sexp (at tr 1)))))))
+
+;; Compares the raw packed output rather than decoded floats (which can hide signed-zero changes).
+(def- assert-skew-parity! ((ref (list any)) (got (list any))) -> bool
+  (assert-bits "skewed causal packed gradient bytes" (at got 0) (at ref 0))
+  (assert-bits "skewed noncausal packed gradient bytes" (at got 1) (at ref 1)))
+
+;; Covers row ownership over thread counts and waves; timing is diagnostic, not a wall-clock gate.
+(def- test-skewed-bwd! ((bin str) (dir str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((base (sh/getenv-or "ALIEN_M11_BASE_RT_BIN" ""))
+         (timed (fx> (len base) 0))
+         (ref (skew-trial! dir bin 1 "" nil))
+         (got8 (skew-trial! dir bin 8 "" timed))
+         (causal (at ref 0))
+         (noncausal (at ref 1))
+         (off (fx* 4 (fx* 3 (fx* 697 256)))))
+    (assert-true "skewed packed size" (and (fx= (len causal) (fx+ off 262144))
+                                          (fx= (len noncausal) (len causal))))
+    (assert-true "skewed active d_bias is nonzero" (not (skew-zero? causal off)))
+    (check-skew-mask causal t 0)
+    (check-skew-mask noncausal nil 0)
+    (assert-skew-parity! ref (skew-trial! dir bin 2 "" nil))
+    (assert-skew-parity! ref (skew-trial! dir bin 4 "" nil))
+    (assert-skew-parity! ref got8)
+    (assert-skew-parity! ref (skew-trial! dir bin 8 "ALIEN_ML_HSTU_SCRATCH_FLOATS=20000" nil))
+    (if timed
+      (let ((old (skew-trial! dir base 8 "" t)))
+        (assert-skew-parity! ref old)
+        (print (cat "  skewed causal bwd (ms/RPC): before=" (str (at old 2)) " after=" (str (at got8 2))
+                    " speedup=" (str (f64/ (at old 2) (at got8 2))))))
+      nil)
+    (print "  [OK] skewed dense bwd: exact packed bytes at 1/2/4/8 threads, multi-wave, +0.0 masks")
+    t))
+
 ;; ---------------------------------------------------------------------------
 ;; T4: hstu-layer-fwd fused fast path vs composed path (outputs + every grad incl. d_bias)
 ;; ---------------------------------------------------------------------------
@@ -953,6 +1053,7 @@
                          (_s (rt/rt-stop sess)))
                     (if (eq (at inner 0) 'ok) t (error (format-sexp (at inner 1)))))
                   (test-thread-determinism! rt-bin tmpdir)
+                  (test-skewed-bwd! rt-bin tmpdir)
                   t))))
     (sh/rm-rf tmpdir)
     (if (eq (at res 0) 'ok)

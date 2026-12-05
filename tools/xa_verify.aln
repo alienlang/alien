@@ -12253,13 +12253,33 @@
        (let ((s (xan-t9c-lc ty)))
          (or (equal s "i64") (equal s "bool") (equal s "str")))))
 
-;; Mangled name of a lowered impl method, the only entry point through which a trait call is ever verified.
+;; Lowercase hex digit of one nibble, the alphabet of the `z<hh>` escape of the shared naming contract.
+(def xan-t9c-hex (v) (sub "0123456789abcdef" v (fx+ v 1)))
+
+;; Z-encodes one lowercased name component exactly as the compiler's `xa-tr-zenc` does: `[a-y0-9]` is kept, `z`
+;; doubles and every other byte becomes `z<hh>`, so components never contain `_` and the names are injective.
+(def xan-t9c-zenc-loop (s i n acc)
+  (if (fx>= i n)
+    acc
+    (let ((c (at s i)))
+      (xan-t9c-zenc-loop s (fx+ i 1) n
+        (cat acc
+          (cond
+            ((fx= c 122) "zz")
+            ((or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 48) (fx<= c 57))) (sub s i (fx+ i 1)))
+            (t (cat "z" (xan-t9c-hex (/ c 16)) (xan-t9c-hex (mod c 16))))))))))
+
+;; Z-encoded component of a generated name.
+(def xan-t9c-zenc (s) (xan-t9c-zenc-loop s 0 (len s) ""))
+
+;; Mangled name of a lowered impl method, the only entry point through which a trait call is ever verified. It is
+;; the compiler's own `__xat_impl_<trait>_<type>_<method>` name, so a verified model names the binary's function.
 (def xan-t9c-impl-name (trlc tylc mlc)
-  (sym (cat "__xat_impl_" trlc "_" tylc "_" mlc)))
+  (sym (cat "__xat_impl_" (xan-t9c-zenc trlc) "_" (xan-t9c-zenc tylc) "_" (xan-t9c-zenc mlc))))
 
 ;; Suffix accumulator naming one monomorphic instance, one `_<type>` per constrained type parameter.
 (def xan-t9c-inst-sfx (tys acc)
-  (if (null tys) acc (xan-t9c-inst-sfx (cdr tys) (cat acc "_" (xan-t9c-lc (car tys))))))
+  (if (null tys) acc (xan-t9c-inst-sfx (cdr tys) (cat acc "_" (xan-t9c-zenc (xan-t9c-lc (car tys)))))))
 
 ;; Mangled name of one monomorphic instance of a constrained generic, for example max-of__xat_i64.
 (def xan-t9c-inst-name (f tys)
@@ -12397,6 +12417,9 @@
           (xan-err-cat "Every parameter must be a typed (name type) pair in " ctx))
          ((has seen (xan-t9c-lc (car p)))
           (xan-err-cat "Duplicate parameter in " ctx))
+         ((equal (xan-t9c-lc (car p)) "result")
+          (xan-err-cat "A trait method may not name a parameter result (result names the return value in contracts) in "
+                       ctx))
          ((not (xan-t9c-mtype-ok-p (nth 1 p) tvlc))
           (xan-err-cat "Unmodelled trait method parameter type in " ctx))
          (t
@@ -12518,6 +12541,16 @@
      (xan-t9c-split-impl-tail (cdr tail) (cons (car tail) acc) ctx))
     (t (cons t (cons (reverse acc) tail)))))
 
+;; Tests whether a parameter list binds the name `result`, which a contract reads as the return value.
+(def xan-t9c-binds-result-p (ps)
+  (cond
+    ((not (pairp ps)) nil)
+    ((and (pairp (car ps)) (symbolp (car (car ps))) (not (null (car (car ps))))
+          (equal (xan-t9c-lc (car (car ps))) "result"))
+     t)
+    ((and (symbolp (car ps)) (not (null (car ps))) (equal (xan-t9c-lc (car ps)) "result")) t)
+    (t (xan-t9c-binds-result-p (cdr ps)))))
+
 ;; Validate one impl member against its trait method spec and return its lowered record.
 (def xan-t9c-parse-impl-def (d trec trlc tylc tname)
   (let ((ctx (cat "impl (" (cat (str tname) (cat " " (cat tylc ")"))))))
@@ -12537,6 +12570,9 @@
          (cond
            ((not (xan-proper-list-p ps))
             (xan-err-cat "Malformed parameter list in " mctx))
+           ((xan-t9c-binds-result-p ps)
+            (xan-err-cat "An impl method may not name a parameter result (result names the return value in contracts) in "
+                         mctx))
            ((not (xan-t9c-params-match-p ps (at mrec 1) tvlc tylc))
             (xan-err-cat "Impl method signature does not match its trait method in " mctx))
            ((not (xan-arrow-sym-p (nth 3 d)))

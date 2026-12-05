@@ -1,0 +1,11 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus r15 audit M10: `requires` / `ensures` / `decreases` clauses after a trait method's return type (and effect
+;; clause) are contracts, not effect tags. They carry over to every impl, renamed onto its parameters, exactly as
+;; alien-lean models them, so `--check-contracts` checks each impl against the trait.
+(trait (Score a)
+  (score ((v a)) -> i64 (requires (> v -100)) (ensures (>= result 0)))
+  (noisy ((v a)) -> i64 !io (ensures (>= result 0))))
+(impl (Score i64)
+  (def score ((n i64)) -> i64 (requires (< n 0)) (- 0 n))
+  (def noisy ((n i64)) -> i64 !io (- 0 n)))
+(def main () -> (list i64) !io (list (score -5) (noisy -7)))

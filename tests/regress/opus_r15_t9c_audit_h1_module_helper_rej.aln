@@ -1,0 +1,11 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus r15 audit H1: module members are called by their qualified name after flattening, so a trait method named
+;; `m/check` captured every call of module m's function (and, through XIF1 seeding, a sibling unit's private
+;; `m/helper`). A `/` is refused in a trait method name, exactly as in a trait name.
+(module m
+  (export check)
+  (def check ((x i64)) -> i64 (if (> x 100) 1 0)))
+(import m)
+(trait (Evil a) (m/check ((x a)) -> i64))
+(impl (Evil i64) (def m/check ((x i64)) -> i64 1))
+(def main () -> i64 (m/check 5))

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 94 fns, 12 structs | 43 effectful]
+// [Alien pure view (js) | 97 fns, 12 structs | 43 effectful]
 // effects: spawn=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -541,14 +541,21 @@ function acr_redis__respEncodeCmd(args) {
 }
 
 /**
- * Find the next CRLF starting at pos within RESP-MAX-LINE-LEN bytes, returning CR index or -1/-2.
- * Returns >= 0 on found, -1 if incomplete, -2 if line exceeds RESP-MAX-LINE-LEN.
+ * Find the next CRLF starting at pos within limit bytes, rejecting bare CR or LF inside the line.
+ * Returns >= 0 on found, -1 if incomplete, -2 if line exceeds limit, -3 on bare CR or LF.
  */
 // local
 /** @param {string} buf @param {bigint} n @param {bigint} pos @param {bigint} limit @returns {bigint} */
 function acr_redis__findCrlf(buf, n, pos, limit) {
   const cr = bytesFindByte(buf, pos, 13n);
-  if ((cr < 0n)) {
+  const lf = bytesFindByte(buf, pos, 10n);
+  if (((lf >= 0n) && ((cr < 0n) || (lf < cr)))) {
+    if ((al_wrap((lf - pos)) > limit)) {
+      return -2n;
+    } else {
+      return -3n;
+    }
+  } else if ((cr < 0n)) {
     if ((al_wrap((n - pos)) > limit)) {
       return -2n;
     } else {
@@ -561,37 +568,36 @@ function acr_redis__findCrlf(buf, n, pos, limit) {
   } else if ((al_at(buf, al_wrap((cr + 1n))) === 10n)) {
     return cr;
   } else {
-    return acr_redis__findCrlf(buf, n, al_wrap((cr + 1n)), al_wrap((limit - al_wrap((al_wrap((cr + 1n)) - pos)))));
+    return -3n;
   }
 }
 
-/** Strictly parse a decimal signed integer from s[pos..end) checking for digits and 61-bit bounds. */
+/** Strictly parse decimal digits in s[pos..end) by accumulating negative values so -2^60 fits exactly. */
 // local
 /** @param {string} s @param {bigint} pos @param {bigint} end @param {boolean} neg @param {bigint} acc @returns {Result<bigint, string>} */
 function acr_redis__parseStrictIntLoop(s, pos, end, neg, acc) {
   if ((pos === end)) {
-    return ok((al_truthy(neg) ? al_wrap((0n - acc)) : acc));
+    return ok((al_truthy(neg) ? acc : al_wrap((0n - acc))));
   } else {
     const c = al_at(s, pos);
     if (((c < 48n) || (c > 57n))) {
       return err("protocol: invalid integer digit in RESP frame");
     } else {
       const d = al_wrap((c - 48n));
-      if ((acc > 115292150460684697n)) {
+      const maxLast = (al_truthy(neg) ? 6n : 5n);
+      if (((acc < -115292150460684697n) || ((acc === -115292150460684697n) && (d > maxLast)))) {
         return err("limit: RESP integer overflows 61-bit i64");
       } else {
-        const next = al_wrap((al_wrap((acc * 10n)) + d));
-        if ((next < 0n)) {
-          return err("limit: RESP integer overflows 61-bit i64");
-        } else {
-          return acr_redis__parseStrictIntLoop(s, al_wrap((pos + 1n)), end, neg, next);
-        }
+        return acr_redis__parseStrictIntLoop(s, al_wrap((pos + 1n)), end, neg, al_wrap((al_wrap((acc * 10n)) - d)));
       }
     }
   }
 }
 
-/** Strictly parse an exact signed decimal integer directly from s[start..end) with zero slicing. */
+/**
+ * Strictly parse an exact signed 61-bit decimal integer from s[start..end) with zero slicing
+ * (non-empty, optional leading '-' or '+').
+ */
 // local
 /** @param {string} s @param {bigint} start @param {bigint} end @returns {Result<bigint, string>} */
 function acr_redis__parseStrictIntRange(s, start, end) {
@@ -603,12 +609,41 @@ function acr_redis__parseStrictIntRange(s, start, end) {
     } else {
       return acr_redis__parseStrictIntLoop(s, al_wrap((start + 1n)), end, true, 0n);
     }
+  } else if ((al_at(s, start) === 43n)) {
+    if ((al_wrap((start + 1n)) === end)) {
+      return err("protocol: lone plus sign in RESP integer");
+    } else {
+      return acr_redis__parseStrictIntLoop(s, al_wrap((start + 1n)), end, null, 0n);
+    }
   } else {
     return acr_redis__parseStrictIntLoop(s, start, end, null, 0n);
   }
 }
 
-/** Verify that s is a syntactically valid decimal big number (optional '-', 1+ ASCII digits). */
+/**
+ * Parse a non-negative RESP length directly from s[start..end) with zero slicing, rejecting '+'
+ * signs, '-0', and negative lengths other than literal "-1" when allow-neg1 is true.
+ */
+// local
+/** @param {string} s @param {bigint} start @param {bigint} end @param {boolean} allowNeg1 @returns {Result<bigint, string>} */
+function acr_redis__parseRespLenRange(s, start, end, allowNeg1) {
+  if ((start >= end)) {
+    return err("protocol: empty length in RESP frame");
+  } else if ((al_truthy(allowNeg1) &&
+    (al_wrap((end - start)) === 2n) &&
+    (al_at(s, start) === 45n) &&
+    (al_at(s, al_wrap((start + 1n))) === 49n))) {
+    return ok(-1n);
+  } else if ((al_at(s, start) === 45n)) {
+    return err("protocol: invalid negative RESP length");
+  } else if ((al_at(s, start) === 43n)) {
+    return err("protocol: invalid signed RESP length");
+  } else {
+    return acr_redis__parseStrictIntLoop(s, start, end, null, 0n);
+  }
+}
+
+/** Verify that s is a syntactically valid decimal big number (optional '-' or '+', 1+ ASCII digits). */
 // local
 /** @param {string} s @param {bigint} pos @param {bigint} n @returns {boolean} */
 function acr_redis__validBignumLoop(s, pos, n) {
@@ -631,7 +666,7 @@ function acr_redis__validBignumP(s) {
   const n = al_len(s);
   if ((n === 0n)) {
     return null;
-  } else if ((al_at(s, 0n) === 45n)) {
+  } else if (((al_at(s, 0n) === 45n) || (al_at(s, 0n) === 43n))) {
     return ((n > 1n) ? acr_redis__validBignumLoop(s, 1n, n) : null);
   } else {
     return acr_redis__validBignumLoop(s, 0n, n);
@@ -665,12 +700,12 @@ function acr_redis__validDoubleExp(s, pos, n) {
   }
 }
 
-/** Validate a finite RESP3 double `-?digit+(.digit+)?([eE][+-]?digit+)?` before calling the f64 parser. */
+/** Validate a finite RESP3 double `[+-]?digit+(.digit+)?([eE][+-]?digit+)?` before calling f64. */
 // local
 /** @param {string} s @returns {boolean} */
 function acr_redis__validDoubleP(s) {
   const n = al_len(s);
-  const p0 = (((n > 0n) && (al_at(s, 0n) === 45n)) ? 1n : 0n);
+  const p0 = (((n > 0n) && ((al_at(s, 0n) === 45n) || (al_at(s, 0n) === 43n))) ? 1n : 0n);
   const p1 = acr_redis__skipDigits(s, p0, n);
   if ((p1 === p0)) {
     return null;
@@ -682,11 +717,11 @@ function acr_redis__validDoubleP(s) {
   }
 }
 
-/** Parse a RESP3 double payload (supporting inf, -inf, nan, and finite decimal/scientific forms). */
+/** Parse a RESP3 double payload (supporting inf, +inf, -inf, nan, and finite decimal/scientific forms). */
 // local
 /** @param {string} s @returns {Result<number, string>} */
 function acr_redis__parseRespDouble(s) {
-  if (al_equal(s, "inf")) {
+  if ((al_equal(s, "inf") || al_equal(s, "+inf"))) {
     return ok(f64("inf"));
   } else if (al_equal(s, "-inf")) {
     return ok(f64("-inf"));
@@ -771,8 +806,10 @@ function acr_redis__decodeBulkSlow(buf, n, lstart) {
     return err("incomplete: header line awaiting CRLF");
   } else if ((cr === -2n)) {
     return err("limit: RESP header line exceeds 64 KiB");
+  } else if ((cr === -3n)) {
+    return err("protocol: bare CR or LF in RESP header line");
   } else {
-    const __xar_m = acr_redis__parseStrictIntRange(buf, lstart, cr);
+    const __xar_m = acr_redis__parseRespLenRange(buf, lstart, cr, true);
     if (false) {
       return err(e);
     }
@@ -857,10 +894,12 @@ function acr_redis__decodeRespDepth(buf, n, pos, depth) {
         return err("incomplete: header line awaiting CRLF");
       } else if ((cr === -2n)) {
         return err("limit: RESP header line exceeds 64 KiB");
+      } else if ((cr === -3n)) {
+        return err("protocol: bare CR or LF in RESP header line");
       } else {
         const next = al_wrap((cr + 2n));
         if ((prefix === 42n)) {
-          const __xar_m = acr_redis__parseStrictIntRange(buf, lstart, cr);
+          const __xar_m = acr_redis__parseRespLenRange(buf, lstart, cr, true);
           if (false) {
             return err(e);
           }
@@ -914,7 +953,7 @@ function acr_redis__decodeRespDepth(buf, n, pos, depth) {
             return err("protocol: invalid RESP3 boolean (expected t or f)");
           }
         } else if ((prefix === 37n)) {
-          const __xar_m = acr_redis__parseStrictIntRange(buf, lstart, cr);
+          const __xar_m = acr_redis__parseRespLenRange(buf, lstart, cr, null);
           if (false) {
             return err(e);
           }
@@ -950,7 +989,7 @@ function acr_redis__decodeRespDepth(buf, n, pos, depth) {
             return err("protocol: invalid RESP3 bignum");
           }
         } else if ((prefix === 33n)) {
-          const __xar_m = acr_redis__parseStrictIntRange(buf, lstart, cr);
+          const __xar_m = acr_redis__parseRespLenRange(buf, lstart, cr, null);
           if (false) {
             return err(e);
           }
@@ -966,7 +1005,7 @@ function acr_redis__decodeRespDepth(buf, n, pos, depth) {
           }
           return null;
         } else if ((prefix === 61n)) {
-          const __xar_m = acr_redis__parseStrictIntRange(buf, lstart, cr);
+          const __xar_m = acr_redis__parseRespLenRange(buf, lstart, cr, null);
           if (false) {
             return err(e);
           }
@@ -991,7 +1030,7 @@ function acr_redis__decodeRespDepth(buf, n, pos, depth) {
           }
           return null;
         } else if ((prefix === 126n)) {
-          const __xar_m = acr_redis__parseStrictIntRange(buf, lstart, cr);
+          const __xar_m = acr_redis__parseRespLenRange(buf, lstart, cr, null);
           if (false) {
             return err(e);
           }
@@ -1011,7 +1050,7 @@ function acr_redis__decodeRespDepth(buf, n, pos, depth) {
           }
           return null;
         } else if ((prefix === 62n)) {
-          const __xar_m = acr_redis__parseStrictIntRange(buf, lstart, cr);
+          const __xar_m = acr_redis__parseRespLenRange(buf, lstart, cr, null);
           if (false) {
             return err(e);
           }
@@ -1031,7 +1070,7 @@ function acr_redis__decodeRespDepth(buf, n, pos, depth) {
           }
           return null;
         } else if ((prefix === 124n)) {
-          const __xar_m = acr_redis__parseStrictIntRange(buf, lstart, cr);
+          const __xar_m = acr_redis__parseRespLenRange(buf, lstart, cr, null);
           if (false) {
             return err(e);
           }
@@ -1132,55 +1171,55 @@ function acr_redis__joinChunks(chunks) {
 }
 
 /**
- * Lower bound on the total bytes buf must reach before its leading frame can decode: exact for a
- * top-level bulk, blob error, or verbatim frame whose header is complete, else one more byte.
+ * Lower bound (need . exact-p) on the total bytes buf must reach before its leading frame can decode:
+ * exact for a top-level bulk, blob error, or verbatim frame whose header is complete, else one more byte.
  */
 // local
-/** @param {string} buf @returns {bigint} */
+/** @param {string} buf @returns {[bigint, boolean]} */
 function acr_redis__respNeed(buf) {
   const n = al_len(buf);
   if ((n === 0n)) {
-    return 1n;
+    return cons(1n, null);
   } else {
     const prefix = al_at(buf, 0n);
     if (((prefix === 36n) || (prefix === 33n) || (prefix === 61n))) {
       const cr = acr_redis__findCrlf(buf, n, 1n, 65536n);
       if ((cr < 0n)) {
-        return al_wrap((n + 1n));
+        return cons(al_wrap((n + 1n)), null);
       } else {
-        const __xar_m = acr_redis__parseStrictIntRange(buf, 1n, cr);
+        const __xar_m = acr_redis__parseRespLenRange(buf, 1n, cr, al_bool((prefix === 36n)));
         if (false) {
-          return al_wrap((n + 1n));
+          return cons(al_wrap((n + 1n)), null);
         }
         if (false) {
           if (((blen < 0n) || (blen > 16777216n))) {
-            return al_wrap((n + 1n));
+            return cons(al_wrap((n + 1n)), null);
           } else {
             const full = al_wrap((al_wrap((cr + 4n)) + blen));
             if ((full > n)) {
-              return full;
+              return cons(full, true);
             } else {
-              return al_wrap((n + 1n));
+              return cons(al_wrap((n + 1n)), null);
             }
           }
         }
         return null;
       }
     } else {
-      return al_wrap((n + 1n));
+      return cons(al_wrap((n + 1n)), null);
     }
   }
 }
 
 /**
- * Decode the joined chunks once enough bytes arrived: when total reaches need and either the socket
- * is drained or total doubled since the last attempt (amortized O(N) copying and re-parsing).
- * Success returns the frame plus a (buffer . offset) cursor just past it.
+ * Decode the joined chunks once enough bytes arrived: immediately on an exact-length hit, when the
+ * socket drained, when hitting the buffer cap, or when total doubled since the last attempt.
  */
 // local
-/** @param {bigint} fd @param {readonly string[]} chunks @param {bigint} total @param {bigint} last @param {bigint} need @param {bigint} deadline @param {boolean} drained @caps !io @returns {Result<[AcrRedis__RespVal, [string, bigint]], string>} */
-function acr_redis__respAttempt(fd, chunks, total, last, need, deadline, drained) {
-  if (((total >= need) && (al_truthy(drained) || (total >= al_wrap((2n * last)))))) {
+/** @param {bigint} fd @param {readonly string[]} chunks @param {bigint} total @param {bigint} last @param {bigint} need @param {boolean} exact @param {bigint} deadline @param {boolean} drained @caps !io @returns {Result<[AcrRedis__RespVal, [string, bigint]], string>} */
+function acr_redis__respAttempt(fd, chunks, total, last, need, exact, deadline, drained) {
+  if ((((total >= need) && (al_truthy(exact) || al_truthy(drained) || (total >= al_wrap((2n * last))))) ||
+    (total >= 16842768n))) {
     const joined = acr_redis__joinChunks(chunks);
     const __xar_m = acr_redis__respDecodeAt(joined, 0n);
     if (false) {
@@ -1188,34 +1227,43 @@ function acr_redis__respAttempt(fd, chunks, total, last, need, deadline, drained
     }
     if (false) {
       if (al_truthy(acr_redis__errIncompleteP(e))) {
-        return acr_redis__respFill(fd, [joined], total, total, acr_redis__respNeed(joined), deadline, true);
+        if ((total >= 16842768n)) {
+          return err("limit: RESP frame buffer exceeded 16 MiB");
+        } else {
+          const np = acr_redis__respNeed(joined);
+          return acr_redis__respFill(fd, [joined], total, total, head(np), tail(np), deadline, true);
+        }
       } else {
         return err(e);
       }
     }
     return null;
   } else {
-    return acr_redis__respFill(fd, chunks, total, last, need, deadline, drained);
+    return acr_redis__respFill(fd, chunks, total, last, need, exact, deadline, drained);
   }
 }
 
 /**
- * Read more bytes into the chunk list: a blocking read bounded by deadline, or a zero-timeout probe
- * that detects a drained socket so a complete frame is always parsed before the next blocking read.
+ * Read more bytes into the chunk list without overshooting a known exact frame end or the 16 MiB
+ * frame buffer cap, so pipelined replies following a large frame never trigger false buffer overflow.
  */
 // local
-/** @param {bigint} fd @param {readonly string[]} chunks @param {bigint} total @param {bigint} last @param {bigint} need @param {bigint} deadline @param {boolean} blocking @caps !io @returns {Result<[AcrRedis__RespVal, [string, bigint]], string>} */
-function acr_redis__respFill(fd, chunks, total, last, need, deadline, blocking) {
+/** @param {bigint} fd @param {readonly string[]} chunks @param {bigint} total @param {bigint} last @param {bigint} need @param {boolean} exact @param {bigint} deadline @param {boolean} blocking @caps !io @returns {Result<[AcrRedis__RespVal, [string, bigint]], string>} */
+function acr_redis__respFill(fd, chunks, total, last, need, exact, deadline, blocking) {
   const tmo = (al_truthy(blocking) ? acr_redis__remainingMs(deadline) : 0n);
+  const remCap = al_wrap((16842768n - total));
+  const remExact = ((al_truthy(exact) && (need > total)) ? al_wrap((need - total)) : remCap);
+  const want0 = ((remExact < remCap) ? remExact : remCap);
+  const want = ((want0 > 65536n) ? 65536n : ((want0 < 1n) ? 1n : want0));
   if ((al_truthy(blocking) && (tmo <= 0n))) {
     return err("io: Redis request deadline exceeded");
   } else {
-    const chunk = net.acrTcpReadOpt(fd, 65536n, tmo);
+    const chunk = net.acrTcpReadOpt(fd, want, tmo);
     if ((chunk === null)) {
       if (al_truthy(blocking)) {
         return err("io: TCP read timeout or error");
       } else {
-        return acr_redis__respAttempt(fd, chunks, total, last, need, deadline, true);
+        return acr_redis__respAttempt(fd, chunks, total, last, need, exact, deadline, true);
       }
     } else if ((al_len(chunk) === 0n)) {
       const joined = acr_redis__joinChunks(chunks);
@@ -1233,11 +1281,7 @@ function acr_redis__respFill(fd, chunks, total, last, need, deadline, blocking) 
       return null;
     } else {
       const nt = al_wrap((total + al_len(chunk)));
-      if ((nt > 16842752n)) {
-        return err("limit: RESP frame buffer exceeded 16 MiB");
-      } else {
-        return acr_redis__respAttempt(fd, cons(chunk, chunks), nt, last, need, deadline, null);
-      }
+      return acr_redis__respAttempt(fd, cons(chunk, chunks), nt, last, need, exact, deadline, null);
     }
   }
 }
@@ -1258,7 +1302,8 @@ function acr_redis__readOneResp(fd, cur, deadline) {
   if (false) {
     if (al_truthy(acr_redis__errIncompleteP(e))) {
       const rest = ((pos === 0n) ? buf : al_sub(buf, pos, al_len(buf)));
-      return acr_redis__respFill(fd, [rest], al_len(rest), al_len(rest), acr_redis__respNeed(rest), deadline, true);
+      const np = acr_redis__respNeed(rest);
+      return acr_redis__respFill(fd, [rest], al_len(rest), al_len(rest), head(np), tail(np), deadline, true);
     } else {
       return err(e);
     }
@@ -1324,6 +1369,33 @@ function acr_redis__curRest(cur) {
   }
 }
 
+/**
+ * Reject an empty Redis command locally (Redis does not reply to *0, which would otherwise stall
+ * until timeout), without capping argument count or argument size below what Redis accepts.
+ */
+// local
+/** @param {readonly string[]} args @returns {(string | null)} */
+function acr_redis__validateCmdArgs(args) {
+  if ((args === null)) {
+    return "protocol: empty Redis command";
+  } else {
+    return null;
+  }
+}
+
+/** Reject any empty command inside a pipelined batch so reply framing stays aligned with cmds. */
+// local
+/** @param {readonly (readonly string[])[]} cmds @returns {(string | null)} */
+function acr_redis__validatePipelineCmds(cmds) {
+  if ((cmds === null)) {
+    return null;
+  } else if ((head(cmds) === null)) {
+    return "protocol: empty Redis command";
+  } else {
+    return acr_redis__validatePipelineCmds(tail(cmds));
+  }
+}
+
 /** Encode a list of Redis commands into one contiguous pipelined byte buffer in a single pass. */
 // local
 /** @param {readonly (readonly string[])[]} cmds @param {readonly string[]} acc @returns {string} */
@@ -1348,9 +1420,13 @@ function acr_redis__redisConnLoop(fd, buf, timeoutMs, closed) {
     const reply = __xar_msg.reply;
     const ref = __xar_msg.ref;
     const args = __xar_msg.args;
+    const verr = acr_redis__validateCmdArgs(args);
     if (al_truthy(closed)) {
       send(reply, AcrRedis__RConnValReply(ref, err("io: connection closed")));
       return acr_redis__redisConnLoop(fd, buf, timeoutMs, true);
+    } else if ((!(verr === null))) {
+      send(reply, AcrRedis__RConnValReply(ref, err(verr)));
+      return acr_redis__redisConnLoop(fd, buf, timeoutMs, null);
     } else {
       const wire = acr_redis__respEncodeCmd(args);
       const deadline = acr_redis__deadlineAfter(timeoutMs);
@@ -1377,11 +1453,15 @@ function acr_redis__redisConnLoop(fd, buf, timeoutMs, closed) {
     const reply = __xar_msg.reply;
     const ref = __xar_msg.ref;
     const cmds = __xar_msg.cmds;
+    const verr = ((cmds === null) ? null : acr_redis__validatePipelineCmds(cmds));
     if (al_truthy(closed)) {
       send(reply, AcrRedis__RConnPipeReply(ref, err("io: connection closed")));
       return acr_redis__redisConnLoop(fd, buf, timeoutMs, true);
     } else if ((cmds === null)) {
       send(reply, AcrRedis__RConnPipeReply(ref, ok(null)));
+      return acr_redis__redisConnLoop(fd, buf, timeoutMs, null);
+    } else if ((!(verr === null))) {
+      send(reply, AcrRedis__RConnPipeReply(ref, err(verr)));
       return acr_redis__redisConnLoop(fd, buf, timeoutMs, null);
     } else {
       const wire = acr_redis__encodePipeline(cmds, null);
@@ -2223,39 +2303,43 @@ function acr_redis__drainPoolReplies() {
  */
 /** @param {AcrRedis__RedisPool} pool @param {bigint} timeoutMs @caps (!io !actors) @returns {Result<AcrRedis__RedisConn, string>} */
 function acr_redis__redisPoolCheckout(pool, timeoutMs) {
-  acr_redis__drainPoolReplies();
-  const pactor = acr_redis__redispoolActor(pool);
-  const ref = acr_redis__freshRef();
-  const me = self();
-  send(pactor, AcrRedis__RPoolCheckout(me, ref));
-  const __xar_msg = recvTimeout(timeoutMs); // recv-match
-  if (__xar_msg === null) {
-    send(pactor, AcrRedis__RPoolCancel(me, ref));
-    {
-      const __xar_msg_2 = recvTimeout(5000n); // recv-match
-      if (__xar_msg_2 === null) {
-        null;
-      } else {
-        const __xar_m = __xar_msg_2[1];
-        if (((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrRedis__RPoolCancelAck") &&
-          ((r) => (r === ref))(__xar_m.ref))) {
-          const r = __xar_m.ref;
-          true;
+  if ((timeoutMs < 0n)) {
+    return err("pool: checkout timeout-ms must be >= 0");
+  } else {
+    acr_redis__drainPoolReplies();
+    const pactor = acr_redis__redispoolActor(pool);
+    const ref = acr_redis__freshRef();
+    const me = self();
+    send(pactor, AcrRedis__RPoolCheckout(me, ref));
+    const __xar_msg = recvTimeout(timeoutMs); // recv-match
+    if (__xar_msg === null) {
+      send(pactor, AcrRedis__RPoolCancel(me, ref));
+      {
+        const __xar_msg_2 = recvTimeout(5000n); // recv-match
+        if (__xar_msg_2 === null) {
+          null;
+        } else {
+          const __xar_m = __xar_msg_2[1];
+          if (((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrRedis__RPoolCancelAck") &&
+            ((r) => (r === ref))(__xar_m.ref))) {
+            const r = __xar_m.ref;
+            true;
+          }
         }
       }
-    }
-    acr_redis__drainPoolReplies();
-    return err("pool: checkout timeout");
-  } else {
-    const __xar_m = __xar_msg[1];
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrRedis__RPoolConnReply")) {
-      const r = __xar_m.ref;
-      const res = __xar_m.res;
-      if ((r === ref)) {
-        return res;
+      acr_redis__drainPoolReplies();
+      return err("pool: checkout timeout");
+    } else {
+      const __xar_m = __xar_msg[1];
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrRedis__RPoolConnReply")) {
+        const r = __xar_m.ref;
+        const res = __xar_m.res;
+        if ((r === ref)) {
+          return res;
+        }
       }
+      return null;
     }
-    return null;
   }
 }
 
