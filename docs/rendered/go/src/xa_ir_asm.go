@@ -8367,10 +8367,13 @@ func xaEmitX64ObjBundle(codeInsts any, dataInsts any, bssSize any, globalDefs an
 	gdefsResolved := xaObjX64ResolveGlobals(globalDefs, symM, nil)
 	cp2 := xaObjX64Pass2Code(ncode, 0, textM, dataM, bssM, extM, nil, nil)
 	textBytes := xaObjUnpackChunksLoop(alHead(cp2), nil)
-	trelocs := alTail(cp2)
 	dp2 := xaObjX64Pass2Data(ndata, 0, textM, dataM, bssM, extM, nil, nil)
 	dataBytes := xaObjUnpackChunksLoop(alHead(dp2), nil)
-	drelocs := alTail(dp2)
+	tmap := xaObjMapNumTrelocs(alTail(cp2), textM, dataM, map[any]any{}, nil, nil)
+	dmap := xaObjMapNumDrelocs(alTail(dp2), textM, dataM, nth(2, tmap), nth(1, tmap), nil)
+	trelocs := nth(0, tmap)
+	drelocs := nth(0, dmap)
+	localDefsAll := xaAppendFast(localDefs, reverse(nth(1, dmap)))
 	libP := xaObjX64OptGet(opts, alSym("lib-p"), nil)
 	libPfx := xaObjX64OptGet(opts, alSym("lib-pfx"), "")
 	return []any{
@@ -8386,7 +8389,7 @@ func xaEmitX64ObjBundle(codeInsts any, dataInsts any, bssSize any, globalDefs an
 		bssSize,
 		trelocs,
 		drelocs,
-		localDefs,
+		localDefsAll,
 		gdefsResolved,
 		extSyms,
 	}

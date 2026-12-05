@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 831 fns, 0 structs | 3 effectful]
+// [Alien pure view (go) | 832 fns, 0 structs | 3 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -32985,6 +32985,9 @@ func xaBeX64EmitExportCTrampLbl(exportDecl any, libPfx any, alienFnLbl any) any 
 	lDnOk := alCat(".Ltramp_dnok_", cSym)
 	lPrEr := alCat(".Ltramp_prer_", cSym)
 	lDnEr := alCat(".Ltramp_dner_", cSym)
+	lCbZero := alCat(".Ltramp_cbz_", cSym)
+	lCbChk := alCat(".Ltramp_cbc_", cSym)
+	lCbPush := alCat(".Ltramp_cbp_", cSym)
 	a0 := []any{
 		[]any{9, "rt_lib_enter"},
 		[]any{96, 4, 104, 7},
@@ -33038,16 +33041,42 @@ func xaBeX64EmitExportCTrampLbl(exportDecl any, libPfx any, alienFnLbl any) any 
 	a3 := xaBeX64TrampSaveTc(tcOffs, 0, baseOff, a2)
 	a4 := func() any {
 		__th_1 := a3
-		__th_2 := alCons([]any{150, 208, 0}, __th_1)
-		__th_3 := alCons([]any{150, 63392, 0}, __th_2)
-		__th_4 := alCons([]any{150, 320, 3}, __th_3)
-		__th_5 := alCons([]any{150, 200, 0}, __th_4)
-		__th_6 := alCons([]any{150, 224, 0}, __th_5)
-		__th_7 := alCons([]any{150, 70048, 0}, __th_6)
-		__th_8 := alCons([]any{71, 344, 5}, __th_7)
-		__th_9 := alCons([]any{71, 352, 4}, __th_8)
-		__th_10 := alCons([]any{15, 11, lCatch}, __th_9)
-		return alCons([]any{71, 360, 11}, __th_10)
+		__th_2 := alCons([]any{150, 63392, 0}, __th_1)
+		__th_3 := alCons([]any{150, 320, 3}, __th_2)
+		__th_4 := alCons([]any{150, 200, 0}, __th_3)
+		__th_5 := alCons([]any{150, 224, 0}, __th_4)
+		__th_6 := alCons([]any{150, 70048, 0}, __th_5)
+		__th_7 := alCons([]any{71, 344, 5}, __th_6)
+		__th_8 := alCons([]any{71, 352, 4}, __th_7)
+		__th_9 := alCons([]any{15, 11, lCatch}, __th_8)
+		__th_10 := alCons([]any{71, 360, 11}, __th_9)
+		__th_11 := alCons([]any{70, 1, 208}, __th_10)
+		__th_12 := alCons([]any{10, 1, 0}, __th_11)
+		__th_13 := alCons([]any{5, "e", lCbZero}, __th_12)
+		__th_14 := alCons([]any{14, 2, 1, 32}, __th_13)
+		__th_15 := alCons([]any{70, 0, 0}, __th_14)
+		__th_16 := alCons([]any{11, 0, 63392}, __th_15)
+		__th_17 := alCons([]any{22, 2, 0}, __th_16)
+		__th_18 := alCons([]any{5, "ne", lCbChk}, __th_17)
+		__th_19 := alCons([]any{70, 2, 0}, __th_18)
+		__th_20 := alCons([]any{11, 2, 66624}, __th_19)
+		__th_21 := alCons([]any{7, lCbPush}, __th_20)
+		__th_22 := alCons([]any{0, lCbChk}, __th_21)
+		__th_23 := alCons([]any{70, 0, 0}, __th_22)
+		__th_24 := alCons([]any{11, 0, 69632}, __th_23)
+		__th_25 := alCons([]any{22, 2, 0}, __th_24)
+		__th_26 := alCons([]any{5, "ae", "rt_err_catch_depth"}, __th_25)
+		__th_27 := alCons([]any{7, lCbPush}, __th_26)
+		__th_28 := alCons([]any{0, lCbZero}, __th_27)
+		__th_29 := alCons([]any{70, 2, 0}, __th_28)
+		__th_30 := alCons([]any{11, 2, 8704}, __th_29)
+		__th_31 := alCons([]any{0, lCbPush}, __th_30)
+		__th_32 := alCons([]any{3, 2, 0, 1}, __th_31)
+		__th_33 := alCons([]any{3, 2, 8, 5}, __th_32)
+		__th_34 := alCons([]any{3, 2, 16, 4}, __th_33)
+		__th_35 := alCons([]any{15, 0, "rt_bad_ret"}, __th_34)
+		__th_36 := alCons([]any{3, 2, 24, 0}, __th_35)
+		return alCons([]any{71, 208, 2}, __th_36)
 	}()
 	a5 := xaBeX64TrampMarshalArgs(params, 0, 0, 0, outerOff, a4)
 	a6 := xaBeX64TrampLoadAlienArgs(0, nparams, a5)
@@ -33201,7 +33230,7 @@ func xaBeX64EmitLibLifecycleWrappers(libPfx any) any {
 		[]any{21},
 		[]any{0, ".Lrt_lib_enter_prctl"},
 		[]any{4, 0, 158},
-		[]any{4, 7, 4099},
+		[]any{4, 7, 4100},
 		[]any{1, 6, 4},
 		[]any{11, 6, 8},
 		[]any{53},
@@ -33238,7 +33267,7 @@ func xaBeX64EmitLibLifecycleWrappers(libPfx any) any {
 		[]any{7, ".Lrt_init_gs_done"},
 		[]any{0, ".Lrt_init_gs_prctl"},
 		[]any{4, 0, 158},
-		[]any{4, 7, 4099},
+		[]any{4, 7, 4100},
 		[]any{1, 6, 4},
 		[]any{53},
 		[]any{4, 0, 158},
@@ -33246,6 +33275,8 @@ func xaBeX64EmitLibLifecycleWrappers(libPfx any) any {
 		[]any{2, 6, 4, 8},
 		[]any{53},
 		[]any{0, ".Lrt_init_gs_done"},
+		[]any{2, 2, 4, 0},
+		[]any{71, 70032, 2},
 		[]any{70, 12, 70016},
 		[]any{70, 13, 70024},
 		[]any{4, 3, 7},
@@ -33306,6 +33337,80 @@ func xaBeX64EmitLibLifecycleWrappers(libPfx any) any {
 	}
 }
 
+// Emit the C-ABI `rt_thr_pthread_start(desc)` start routine that Linux --lib/.o runtime threads (pool workers,
+// actors, node readers) enter from pthread_create. desc is the {entry, arg, tc, host_gs} block rt_pal_spawn_thread
+// wrote at the top of the thread's stack mapping. Saves the C callee-saved registers, records the creator's real
+// host gs: base (desc+24; the gs: inherited through clone is the creator's Alien TC) in TC[70032], which call.ext
+// restores around C calls, installs gs: = tc (wrgsbase or arch_prctl), loads hp/hl, defaults the stack guard,
+// scrubs the root registers, runs entry(arg), restores the host gs:, and returns NULL to glibc so the thread exits
+// through glibc (TLS destructors, stack accounting) and stays joinable.
+func xaBeX64EmitPthreadStartTramp() any {
+	return []any{
+		[]any{0, "rt_thr_pthread_start"},
+		[]any{18, 3},
+		[]any{18, 5},
+		[]any{18, 12},
+		[]any{18, 13},
+		[]any{18, 14},
+		[]any{18, 15},
+		[]any{12, 4, 24},
+		[]any{3, 4, 8, 7},
+		[]any{2, 3, 7, 16},
+		[]any{3, 3, 0, 3},
+		[]any{2, 0, 7, 24},
+		[]any{3, 3, 70032, 0},
+		[]any{16, 11, "rt_has_fsgsbase"},
+		[]any{10, 11, 0},
+		[]any{5, "e", ".Lrt_thr_start_prctl"},
+		[]any{178, 3},
+		[]any{7, ".Lrt_thr_start_gs"},
+		[]any{0, ".Lrt_thr_start_prctl"},
+		[]any{4, 0, 158},
+		[]any{4, 7, 4097},
+		[]any{1, 6, 3},
+		[]any{53},
+		[]any{0, ".Lrt_thr_start_gs"},
+		[]any{70, 12, 16},
+		[]any{70, 13, 24},
+		[]any{70, 0, 504},
+		[]any{10, 0, 0},
+		[]any{5, "ne", ".Lrt_thr_start_slok"},
+		[]any{1, 0, 4},
+		[]any{12, 0, 262144},
+		[]any{71, 504, 0},
+		[]any{0, ".Lrt_thr_start_slok"},
+		[]any{2, 10, 4, 8},
+		[]any{2, 0, 10, 0},
+		[]any{2, 7, 10, 8},
+		[]any{4, 5, 0},
+		[]any{4, 3, 7},
+		[]any{4, 14, 7},
+		[]any{4, 15, 7},
+		[]any{59, 0},
+		[]any{70, 3, 0},
+		[]any{2, 6, 3, 70032},
+		[]any{16, 11, "rt_has_fsgsbase"},
+		[]any{10, 11, 0},
+		[]any{5, "e", ".Lrt_thr_end_prctl"},
+		[]any{178, 6},
+		[]any{7, ".Lrt_thr_end_gs"},
+		[]any{0, ".Lrt_thr_end_prctl"},
+		[]any{4, 0, 158},
+		[]any{4, 7, 4097},
+		[]any{53},
+		[]any{0, ".Lrt_thr_end_gs"},
+		[]any{11, 4, 24},
+		[]any{19, 15},
+		[]any{19, 14},
+		[]any{19, 13},
+		[]any{19, 12},
+		[]any{19, 5},
+		[]any{19, 3},
+		[]any{163, 0, 0},
+		[]any{21},
+	}
+}
+
 // Emit C-ABI main(argc, argv) wrapper for x86-64-linux --out-obj standalone (non---lib) executables.
 func xaBeX64EmitX64CMain(entryFnLbl any) any {
 	a0 := []any{
@@ -33335,7 +33440,7 @@ func xaBeX64EmitX64CMain(entryFnLbl any) any {
 		[]any{7, ".Lx64_cmain_gs_ok"},
 		[]any{0, ".Lx64_cmain_prctl"},
 		[]any{4, 0, 158},
-		[]any{4, 7, 4099},
+		[]any{4, 7, 4100},
 		[]any{1, 6, 4},
 		[]any{11, 6, 16},
 		[]any{53},

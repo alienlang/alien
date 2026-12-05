@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 2282 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 2283 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -20954,15 +20954,27 @@ pub fn xa_caps_from_deny_mask(deny_mask: Val) -> Val {
     xa_mask_to_caps((1023 & (1023 ^ deny_mask)))
 }
 
-/// Module-level static `--caps`, target-denied capability, and FFI validation gate.
+/// Return the capability deny mask enforced on mod: the target's mask, plus ffi (bit 9, 512) for every build that is
+/// not a relocatable --out-obj (static ELF binaries contain no C ABI). `fxor` is Alien's bitwise inclusive OR
+/// (`fxxor` is exclusive OR), so bit 9 is set whether or not the target already denies it.
+pub fn xa_caps_eff_deny_mask(mod_: Val) -> Val {
+    let deny_mask = xa_tgt_caps_deny(xa_cmod_target_desc(mod_));
+    if al_truthy(xa_cmod_out_obj_p(mod_)) {
+        deny_mask
+    } else {
+        (deny_mask | 512)
+    }
+}
+
+/// Module-level static `--caps`, target-denied capability, and FFI validation gate. Target denial walks every function
+/// body and the top-level forms for builtin references the target denies: declared capabilities alone are not enough,
+/// since a denied builtin passed as a value to a callee that never invokes it (an effect-polymorphic `!e` or typed
+/// `!ffi` callback parameter) adds no capability to the caller yet still links its runtime closure.
 pub fn xa_check_caps_mod(mod_: Val) -> Val {
     let _fok = xa_ffi_validate_mod(mod_);
-    let td = xa_cmod_target_desc(mod_);
-    let deny_mask = xa_tgt_caps_deny(td);
-    let out_obj_p = xa_cmod_out_obj_p(mod_);
+    let eff_deny = xa_caps_eff_deny_mask(mod_);
     let tt0 = xa_cmod_typtbl(mod_);
     let exts = (if tt0.is_none() { None } else { head(tail(tt0)) });
-    let eff_deny = (if al_truthy(out_obj_p) { deny_mask } else { (deny_mask | 512) });
     let _tok = if (eff_deny == 0) {
         true
     } else {
