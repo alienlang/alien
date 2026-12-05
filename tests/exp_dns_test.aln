@@ -453,7 +453,7 @@
                 (equal (car all-exact) (list w1 w2)) (fx= (cdr all-exact) (len stream))
                 (equal (car all-partial) (list w1 w2)) (fx= (cdr all-partial) (len stream))
                 (match (dns/dns-unframe-tcp-all "") ((res/Ok p) (and (null (car p)) (fx= (cdr p) 0))) (_ nil))
-                (match (dns/dns-unframe-tcp-all (u16-be 0)) ((res/Ok p) (and (equal (car p) (list "")) (fx= (cdr p) 2))) (_ nil))
+                (err-has? (dns/dns-unframe-tcp-all (u16-be 0)) "12-byte")
                 (err-has? (dns/dns-unframe-tcp-at stream -1) "offset")
                 (err-has? (dns/dns-unframe-tcp-at stream b100) "offset")
                 (err-has? (dns/dns-unframe-tcp-at stream (len stream)) "truncated")

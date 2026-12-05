@@ -1,0 +1,19 @@
+{
+  "platform": "Apple Silicon M1 iOS Simulator (iPhone 17 Pro / iOS 26.2)",
+  "alien": {
+    "rc": 0,
+    "compile_ambc_ms": 6.0,
+    "device_apply_ms": 2.67,
+    "poll_roundtrip_ms": 47.48,
+    "edit_to_patch_ms": 8.67,
+    "ambc_bytes": 1991,
+    "state_preserved": true
+  },
+  "swiftui": {
+    "swiftc_warm_ms": 487.3,
+    "simctl_install_ms": 468.7,
+    "cold_launch_ms": 1296.2,
+    "total_ms": 2252.2,
+    "state_preserved": false
+  }
+}

@@ -6,7 +6,7 @@
 ;;;   (pb/pb-decode-msg schema "P" bytes) / (pb/pb-encode-deterministic schema msg) / (pb/pb-to-text schema msg)
 ;;;   Compile with: build/alien --lib-dir lib --caps none --strict-types -O2 --file app.aln ...
 ;;;
-;;; 100% pure (`--caps none --strict-types`), importing only `result`. 64-bit integers are exact (hi32, lo32)
+;;; 100% pure (`--caps none --strict-types`). 64-bit integers are exact (hi32, lo32)
 ;;; pairs, floats keep their IEEE-754 bits, and every truncated, malformed or oversized input returns
 ;;; (res/Err "protobuf: ...") under max-bytes (64 MiB), max-depth (100) and max-fields (500,000) caps.
 
@@ -37,6 +37,9 @@
           pb-encode-deterministic pb-encode-deterministic-opts pb-msg-equal? pb-to-text pb-to-text-opts)
 
   (import result :as res)
+  (import exp.protobuf_wire)
+  (import exp.protobuf_num)
+  (import exp.protobuf_grammar)
 
   ;; ---------------------------------------------------------------------------
   ;; Data model
@@ -119,16 +122,6 @@
   (def pb-default-opts () -> PbOpts
     (make-pbopts 67108864 100 500000 nil nil))
 
-  ;; Clamps any value into [0, ceiling]: exact integers (BigInts included) compare exactly, anything else is 0.
-  (def- (clamp-lim a) ((v a) (ceiling i64)) -> i64
-    (if (numberp v)
-      (let ((n (int v)))
-        (cond
-          ((< n 0) 0)
-          ((> n ceiling) ceiling)
-          (t n)))
-      0))
-
   ;; Input byte limit (at most 64 MiB).
   (def pbopts-max-bytes ((o PbOpts)) -> i64
     (pbopts-lim-bytes o))
@@ -173,14 +166,6 @@
   ;; 64-bit values and ZigZag
   ;; ---------------------------------------------------------------------------
 
-  ;; Low 32 bits of an exact integer of any size (BigInts included) in two's complement, or 0 for anything else.
-  (def- (lo32-of a) ((v a)) -> i64
-    (if (numberp v) (mod (int v) 4294967296) 0))
-
-  ;; Bits 63..32 of an exact integer of any size in two's complement, or 0 for anything else.
-  (def- (hi32-of a) ((v a)) -> i64
-    (if (numberp v) (mod (/ (int v) 4294967296) 4294967296) 0))
-
   ;; Builds a PbU64 from the low 32 bits of two exact integers of any size (anything else counts as 0).
   (def (pb-u64 a b) ((hi a) (lo b)) -> PbU64
     (make-pbu64 (lo32-of hi) (lo32-of lo)))
@@ -220,24 +205,9 @@
         ((fx>= hi 4026531840) (res/Some (fxor (fxshl (fx- hi 4294967296) 32) (pbu64-lo u))))
         (t (res/None)))))
 
-  ;; Low 32 bits of n read as a signed int32.
-  (def- s32 ((n i64)) -> i64
-    (let ((u (fxand n 4294967295)))
-      (if (fx>= u 2147483648) (fx- u 4294967296) u)))
-
-  ;; ZigZag32 of n read as an int32 (0 -> 0, -1 -> 1, 1 -> 2, INT32_MIN -> 2^32 - 1).
-  (def- zz32 ((n i64)) -> i64
-    (let ((v (s32 n)))
-      (fxand (fxxor (fxshl v 1) (fxshr v 31)) 4294967295)))
-
   ;; ZigZag32 of the low 32 bits of any exact integer read as an int32 (non-integers give 0).
   (def (pb-zigzag32-encode a) ((n a)) -> i64
     (zz32 (lo32-of n)))
-
-  ;; Inverse ZigZag32 of the low 32 bits of u, as a signed int32.
-  (def- unzz32 ((u i64)) -> i64
-    (let ((w (fxand u 4294967295)))
-      (fxxor (fxshr w 1) (fx- 0 (fxand w 1)))))
 
   ;; Inverse ZigZag32 of the low 32 bits of any exact integer, as a signed int32 (non-integers give 0).
   (def (pb-zigzag32-decode a) ((u a)) -> i64
@@ -259,75 +229,16 @@
       (make-pbu64 (fxxor (fxshr hi 1) m) (fxxor (fxor (fxshr lo 1) (fxshl (fxand hi 1) 31)) m))))
 
   ;; ---------------------------------------------------------------------------
-  ;; Varints, tags and fixed-width readers
+  ;; Wire and IEEE-754 adapters; raw wire records
   ;; ---------------------------------------------------------------------------
-
-  ;; Varint length of a 32-bit unsigned value (1..5).
-  (def- vsize32 ((v i64)) -> i64
-    (cond ((fx< v 128) 1) ((fx< v 16384) 2) ((fx< v 2097152) 3) ((fx< v 268435456) 4) (t 5)))
-
-  ;; Varint length of a (hi, lo) 64-bit value (1..10).
-  (def- vsize64 ((hi i64) (lo i64)) -> i64
-    (cond
-      ((fx= hi 0) (vsize32 lo))
-      ((fx< hi 8) 5)
-      ((fx< hi 1024) 6)
-      ((fx< hi 131072) 7)
-      ((fx< hi 16777216) 8)
-      ((fx< hi 2147483648) 9)
-      (t 10)))
 
   ;; Varint length of a 64-bit value (1..10).
   (def pb-varint-size ((v PbU64)) -> i64
     (vsize64 (pbu64-hi v) (pbu64-lo v)))
 
-  ;; Appends the varint of a (hi, lo) 64-bit value.
-  (def- put-varint ((sb !strbuf) (hi i64) (lo i64)) -> !strbuf
-    (if (and (fx= hi 0) (fx< lo 128))
-      (strbuf-push-byte! sb lo)
-      (put-varint (strbuf-push-byte! sb (fxor (fxand lo 127) 128))
-                  (fxshr hi 7) (fxor (fxshr lo 7) (fxshl (fxand hi 127) 25)))))
-
-  ;; Appends the 4 little-endian bytes of a 32-bit value.
-  (def- put-u32 ((sb !strbuf) (v i64)) -> !strbuf
-    (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb (fxand v 255))
-                                                                (fxand (fxshr v 8) 255))
-                                          (fxand (fxshr v 16) 255))
-                       (fxand (fxshr v 24) 255)))
-
   ;; Canonical varint bytes of a 64-bit value.
   (def pb-encode-varint ((v PbU64)) -> str
     (strbuf-to-str (put-varint (strbuf-new 10) (pbu64-hi v) (pbu64-lo v))))
-
-  ;; Reads a varint at p: (values hi lo next), next -1 when truncated and -2 when longer than 10 bytes or past 2^64.
-  (def- rd-varint ((s str) (p i64) (end i64)) -> (values i64 i64 i64)
-    (cond
-      ((fx>= p end) (values 0 0 -1))
-      ((fx< (byte s p) 128) (values 0 (byte s p) (fx+ p 1)))
-      (t (rd-varint-loop s p end 0 0))))
-
-  ;; Accumulates up to 8 varint bytes (56 bits) in one fixnum, then hands over to the 9th and 10th byte reader.
-  (def- rd-varint-loop ((s str) (p i64) (end i64) (i i64) (acc i64)) -> (values i64 i64 i64)
-    (if (fx>= p end)
-      (values 0 0 -1)
-      (let* ((b (byte s p))
-             (acc2 (fxor acc (fxshl (fxand b 127) (fx* 7 i)))))
-        (cond
-          ((fx< b 128) (values (fxshr acc2 32) (fxand acc2 4294967295) (fx+ p 1)))
-          ((fx< i 7) (rd-varint-loop s (fx+ p 1) end (fx+ i 1) acc2))
-          (t (rd-varint-tail s (fx+ p 1) end acc2))))))
-
-  ;; Reads varint bytes 9 (bits 56..62) and 10 (bit 63, which must be 0 or 1 with no continuation).
-  (def- rd-varint-tail ((s str) (p i64) (end i64) (acc i64)) -> (values i64 i64 i64)
-    (if (fx>= p end)
-      (values 0 0 -1)
-      (let* ((b8 (byte s p))
-             (hi (fxor (fxshr acc 32) (fxshl (fxand b8 127) 24))))
-        (cond
-          ((fx< b8 128) (values hi (fxand acc 4294967295) (fx+ p 1)))
-          ((fx>= (fx+ p 1) end) (values 0 0 -1))
-          ((fx> (byte s (fx+ p 1)) 1) (values 0 0 -2))
-          (t (values (fxor hi (fxshl (byte s (fx+ p 1)) 31)) (fxand acc 4294967295) (fx+ p 2)))))))
 
   ;; Decodes the varint at pos (any value; a non-integer or out-of-range offset is an Err) into (value . next-pos).
   (def (pb-decode-varint a) ((s str) (pos a)) -> (res/Result (pair PbU64 i64) str)
@@ -335,38 +246,6 @@
       (res/Err "protobuf: offset out of range")
       (bind ((hi i64) (lo i64) (q i64)) (rd-varint s (int pos) (len s))
         (if (fx< q 0) (res/Err (code-msg q)) (res/Ok (cons (make-pbu64 hi lo) q))))))
-
-  ;; Reads a length prefix at p: (values start end) of the payload, or (values 0 code) when malformed or truncated.
-  (def- rd-len ((s str) (p i64) (end i64)) -> (values i64 i64)
-    (bind ((hi i64) (lo i64) (q i64)) (rd-varint s p end)
-      (cond
-        ((fx< q 0) (values 0 q))
-        ((or (fx> hi 0) (fx> lo (fx- end q))) (values 0 -1))
-        (t (values q (fx+ q lo))))))
-
-  ;; Reads a tag (a 32-bit varint of at most 5 bytes, as the C++ and upb parsers require) at p:
-  ;; (values field-number wire-type next), next -5 for a longer tag or a field number of 0 or above 2^29 - 1.
-  (def- rd-tag ((s str) (p i64) (end i64)) -> (values i64 i64 i64)
-    (bind ((hi i64) (lo i64) (q i64)) (rd-varint s p end)
-      (cond
-        ((fx< q 0) (values 0 0 q))
-        ((or (fx> hi 0) (fx< lo 8) (fx> (fx- q p) 5)) (values 0 0 -5))
-        (t (values (fxshr lo 3) (fxand lo 7) q)))))
-
-  ;; Error text of a negative reader code.
-  (def- code-msg ((c i64)) -> str
-    (case c
-      (-1 "protobuf: truncated input")
-      (-2 "protobuf: malformed varint (over 10 bytes or past 2^64)")
-      (-3 "protobuf: invalid UTF-8 in string field")
-      (-5 "protobuf: invalid tag (over 5 bytes, or field number 0 or above 536870911)")
-      (-6 "protobuf: max depth exceeded")
-      (-7 "protobuf: max fields exceeded")
-      (-8 "protobuf: mismatched end-group tag")
-      (-9 "protobuf: invalid wire type")
-      (-10 "protobuf: unexpected end-group tag")
-      (-11 "protobuf: group wire types are not supported")
-      (else "protobuf: malformed input")))
 
   ;; Encodes a tag for a field number in 1..536870911 and a wire type in {0, 1, 2, 5} (any other value is an Err).
   (def (pb-encode-tag a b) ((num a) (wt b)) -> (res/Result str str)
@@ -405,129 +284,9 @@
       (else (bind ((a i64) (q i64)) (rd-len s p end)
               (if (fx< q 0) (values (WFixed32 0) q) (values (WLen (sub s a q)) q))))))
 
-  ;; Skips a value of wire type wt (0, 1, 2 or 5) at p, returning the next offset or a negative code.
-  (def- skip-wire ((s str) (p i64) (end i64) (wt i64)) -> i64
-    (case wt
-      (0 (bind ((hi i64) (lo i64) (q i64)) (rd-varint s p end) q))
-      (1 (if (fx> (fx+ p 8) end) -1 (fx+ p 8)))
-      (5 (if (fx> (fx+ p 4) end) -1 (fx+ p 4)))
-      (else (bind ((a i64) (q i64)) (rd-len s p end) q))))
-
-  ;; Skips the rest of a group of field num (depth is its nesting level): (values next budget), next < 0 on error.
-  (def- skip-group ((s str) (p i64) (end i64) (num i64) (depth i64) (maxd i64) (budget i64)) -> (values i64 i64)
-    (if (fx> depth maxd)
-      (values -6 budget)
-      (skip-group-loop s p end num depth maxd budget)))
-
-  ;; Record loop of skip-group: nested groups recurse (bounded by maxd), the matching end-group tag returns.
-  (def- skip-group-loop ((s str) (p i64) (end i64) (num i64) (depth i64) (maxd i64) (budget i64))
-      -> (values i64 i64)
-    (if (fx>= p end)
-      (values -1 budget)
-      (bind ((n i64) (wt i64) (q i64)) (rd-tag s p end)
-        (cond
-          ((fx< q 0) (values q budget))
-          ((fx= wt 4) (if (fx= n num) (values q budget) (values -8 budget)))
-          ((fx< budget 1) (values -7 budget))
-          ((fx= wt 3)
-           (bind ((q2 i64) (b2 i64)) (skip-group s q end n (fx+ depth 1) maxd (fx- budget 1))
-             (if (fx< q2 0) (values q2 b2) (skip-group-loop s q2 end num depth maxd b2))))
-          ((fx> wt 5) (values -9 budget))
-          (t (let ((q2 (skip-wire s q end wt)))
-               (if (fx< q2 0) (values q2 budget) (skip-group-loop s q2 end num depth maxd (fx- budget 1)))))))))
-
-  ;; ---------------------------------------------------------------------------
-  ;; UTF-8 and IEEE-754
-  ;; ---------------------------------------------------------------------------
-
-  ;; True for a UTF-8 continuation byte (0x80..0xBF).
-  (def- cont? ((b i64)) -> bool
-    (fx= (fxand b 192) 128))
-
-  ;; Length of the valid UTF-8 sequence starting with lead byte b at p, or 0 when invalid (RFC 3629 table).
-  (def- utf8-seq ((s str) (p i64) (end i64) (b i64)) -> i64
-    (cond
-      ((fx< b 194) 0)
-      ((fx< b 224) (if (and (fx< (fx+ p 1) end) (cont? (byte s (fx+ p 1)))) 2 0))
-      ((fx< b 240)
-       (if (fx>= (fx+ p 2) end)
-         0
-         (let ((b1 (byte s (fx+ p 1))))
-           (if (and (cond
-                      ((fx= b 224) (and (fx>= b1 160) (fx<= b1 191)))
-                      ((fx= b 237) (and (fx>= b1 128) (fx<= b1 159)))
-                      (t (cont? b1)))
-                    (cont? (byte s (fx+ p 2))))
-             3
-             0))))
-      ((fx< b 245)
-       (if (fx>= (fx+ p 3) end)
-         0
-         (let ((b1 (byte s (fx+ p 1))))
-           (if (and (cond
-                      ((fx= b 240) (and (fx>= b1 144) (fx<= b1 191)))
-                      ((fx= b 244) (and (fx>= b1 128) (fx<= b1 143)))
-                      (t (cont? b1)))
-                    (cont? (byte s (fx+ p 2)))
-                    (cont? (byte s (fx+ p 3))))
-             4
-             0))))
-      (t 0)))
-
-  ;; True when s[p, end) is RFC 3629 UTF-8 (no overlongs, surrogates, code points past U+10FFFF or truncation).
-  (def- utf8-ok? ((s str) (p i64) (end i64)) -> bool
-    (cond
-      ((fx>= p end) t)
-      ((and (fx<= (fx+ p 4) end) (fx= (fxand (bytes-u32-at s p) 2155905152) 0)) (utf8-ok? s (fx+ p 4) end))
-      ((fx< (byte s p) 128) (utf8-ok? s (fx+ p 1) end))
-      (t (let ((k (utf8-seq s p end (byte s p))))
-           (if (fx= k 0) nil (utf8-ok? s (fx+ p k) end))))))
-
   ;; True when s is valid RFC 3629 UTF-8.
   (def pb-valid-utf8? ((s str)) -> bool
     (utf8-ok? s 0 (len s)))
-
-  ;; Positive infinity.
-  (def- f-inf () -> f64
-    (f64/ 1.0 0.0))
-
-  ;; Multiplies x by 2^k (k >= 0) in exact power-of-two steps.
-  (def- scale-up ((x f64) (k i64)) -> f64
-    (cond
-      ((fx>= k 512) (scale-up (f64* x 1.3407807929942597e+154) (fx- k 512)))
-      ((fx>= k 64) (scale-up (f64* x 18446744073709551616.0) (fx- k 64)))
-      ((fx>= k 8) (scale-up (f64* x 256.0) (fx- k 8)))
-      ((fx>= k 1) (scale-up (f64* x 2.0) (fx- k 1)))
-      (t x)))
-
-  ;; Multiplies x by 2^-k (k >= 0) in exact power-of-two steps.
-  (def- scale-down ((x f64) (k i64)) -> f64
-    (cond
-      ((fx>= k 512) (scale-down (f64* x 7.458340731200207e-155) (fx- k 512)))
-      ((fx>= k 64) (scale-down (f64* x 5.421010862427522e-20) (fx- k 64)))
-      ((fx>= k 8) (scale-down (f64* x 0.00390625) (fx- k 8)))
-      ((fx>= k 1) (scale-down (f64* x 0.5) (fx- k 1)))
-      (t x)))
-
-  ;; Normalizes a normal positive a into (values m k) with a = m * 2^k and 1 <= m < 2.
-  (def- norm-pow2 ((a f64) (k i64)) -> (values f64 i64)
-    (cond
-      ((not (f64< a 1.3407807929942597e+154)) (norm-pow2 (f64* a 7.458340731200207e-155) (fx+ k 512)))
-      ((not (f64< a 18446744073709551616.0)) (norm-pow2 (f64* a 5.421010862427522e-20) (fx+ k 64)))
-      ((not (f64< a 256.0)) (norm-pow2 (f64* a 0.00390625) (fx+ k 8)))
-      ((not (f64< a 2.0)) (norm-pow2 (f64* a 0.5) (fx+ k 1)))
-      ((f64< a 7.458340731200207e-155) (norm-pow2 (f64* a 1.3407807929942597e+154) (fx- k 512)))
-      ((f64< a 5.421010862427522e-20) (norm-pow2 (f64* a 18446744073709551616.0) (fx- k 64)))
-      ((f64< a 0.00390625) (norm-pow2 (f64* a 256.0) (fx- k 8)))
-      ((f64< a 1.0) (norm-pow2 (f64* a 2.0) (fx- k 1)))
-      (t (values a k))))
-
-  ;; Biased exponent and 52-bit mantissa of a finite positive f64.
-  (def- f64-decompose ((a f64)) -> (values i64 i64)
-    (if (f64< a 2.2250738585072014e-308)
-      (values 0 (f64->int (scale-up a 1074)))
-      (bind ((m f64) (k i64)) (norm-pow2 a 0)
-        (values (fx+ k 1023) (f64->int (f64* (f64- m 1.0) 4503599627370496.0))))))
 
   ;; IEEE-754 binary64 bits of x; every NaN becomes the canonical quiet NaN 0x7ff8000000000000.
   (def pb-f64-bits ((x f64)) -> PbU64
@@ -558,43 +317,6 @@
   (def (pb-f32-from-bits a) ((b a)) -> f64
     (f32-of-bits (lo32-of b)))
 
-  ;; Exact f64 of IEEE-754 binary32 bits (NaN payloads collapse to the native quiet NaN).
-  (def- f32-of-bits ((b i64)) -> f64
-    (let* ((w (fxand b 4294967295))
-           (e (fxand (fxshr w 23) 255))
-           (m (fxand w 8388607))
-           (mag (cond
-                  ((fx= e 255) (if (fx= m 0) (f-inf) (f64- (f-inf) (f-inf))))
-                  ((fx= e 0) (scale-down (f64 m) 149))
-                  ((fx>= e 150) (scale-up (f64 (fxor m 8388608)) (fx- e 150)))
-                  (t (scale-down (f64 (fxor m 8388608)) (fx- 150 e))))))
-      (if (fx>= w 2147483648) (f64* mag -1.0) mag)))
-
-  ;; Shifts sig right by sh (1..60) rounding to nearest, ties to even.
-  (def- rne-shr ((sig i64) (sh i64)) -> i64
-    (let* ((q (fxshr sig sh))
-           (rem (fxand sig (fx- (fxshl 1 sh) 1)))
-           (half (fxshl 1 (fx- sh 1))))
-      (if (or (fx> rem half) (and (fx= rem half) (fx= (fxand q 1) 1))) (fx+ q 1) q)))
-
-  ;; Rounds non-NaN binary64 bits to binary32 bits (nearest-even, overflow to infinity, underflow to zero).
-  (def- f64bits->f32bits ((hi i64) (lo i64)) -> i64
-    (let* ((sign (fxand hi 2147483648))
-           (e (fxand (fxshr hi 20) 2047))
-           (ue (fx- e 1023))
-           (sig (fxor (fxor (fxshl (fxand hi 1048575) 32) lo) 4503599627370496)))
-      (cond
-        ((fx= e 2047) (fxor sign 2139095040))
-        ((or (fx= e 0) (fx< ue -151)) sign)
-        ((fx> ue 127) (fxor sign 2139095040))
-        ((fx>= ue -126)
-         (let ((r (rne-shr sig 29)))
-           (cond
-             ((fx< r 16777216) (fxor sign (fxor (fxshl (fx+ ue 127) 23) (fxand r 8388607))))
-             ((fx>= ue 127) (fxor sign 2139095040))
-             (t (fxor sign (fxshl (fx+ ue 128) 23))))))
-        (t (fxor sign (rne-shr sig (fx- -97 ue)))))))
-
   ;; IEEE-754 binary32 bits of x rounded to nearest-even; NaN becomes the canonical quiet NaN 0x7fc00000.
   (def pb-f32-bits ((x f64)) -> i64
     (if (not (f64= x x))
@@ -602,57 +324,39 @@
       (let ((u (pb-f64-bits x)))
         (f64bits->f32bits (pbu64-hi u) (pbu64-lo u)))))
 
-  ;; True for NaN binary32 bits.
-  (def- nan32? ((b i64)) -> bool
-    (and (fx= (fxand b 2139095040) 2139095040) (not (fx= (fxand b 8388607) 0))))
-
   ;; True for NaN binary64 bits.
   (def- nan64? ((u PbU64)) -> bool
     (and (fx= (fxand (pbu64-hi u) 2146435072) 2146435072)
          (not (and (fx= (fxand (pbu64-hi u) 1048575) 0) (fx= (pbu64-lo u) 0)))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Raw wire records
-  ;; ---------------------------------------------------------------------------
-
-  ;; Raw record loop outcome: records in reverse order, or an error message.
-  (data RawR (RawOk (fields (list PbField))) (RawErr (e str)))
-
-  ;; A caller- or schema-supplied name shortened to 128 bytes for error messages (so errors stay small).
-  (def- clip ((s str)) -> str
-    (if (fx> (len s) 128) (cat (sub s 0 128) "...") s))
-
-  ;; Error result with the "protobuf: " prefix.
-  (def- (perr a) ((msg str)) -> (res/Result a str)
-    (res/Err (cat "protobuf: " msg)))
-
-  ;; Parses records until end; group wire types are skipped only when groups is set.
-  (def- raw-loop ((s str) (p i64) (end i64) (budget i64) (groups bool) (maxd i64) (acc (list PbField))) -> RawR
+  ;; Parses raw records into a reversed accumulator and returns 0 or the first negative reader code.
+  (def- raw-loop ((s str) (p i64) (end i64) (budget i64) (groups bool) (maxd i64) (acc (list PbField)))
+      -> (values (list PbField) i64)
     (if (fx>= p end)
-      (RawOk acc)
+      (values acc 0)
       (bind ((n i64) (wt i64) (q i64)) (rd-tag s p end)
         (cond
-          ((fx< q 0) (RawErr (code-msg q)))
-          ((fx= wt 4) (RawErr (code-msg -10)))
-          ((fx> wt 5) (RawErr (code-msg -9)))
-          ((fx< budget 1) (RawErr (code-msg -7)))
+          ((fx< q 0) (values acc q))
+          ((fx= wt 4) (values acc -10))
+          ((fx> wt 5) (values acc -9))
+          ((fx< budget 1) (values acc -7))
           ((fx= wt 3)
            (if groups
              (bind ((q2 i64) (b2 i64)) (skip-group s q end n 1 maxd (fx- budget 1))
-               (if (fx< q2 0) (RawErr (code-msg q2)) (raw-loop s q2 end b2 groups maxd acc)))
-             (RawErr (code-msg -11))))
+               (if (fx< q2 0) (values acc q2) (raw-loop s q2 end b2 groups maxd acc)))
+             (values acc -11)))
           (t (bind ((w PbWire) (q2 i64)) (rd-wire s q end wt)
                (if (fx< q2 0)
-                 (RawErr (code-msg q2))
+                 (values acc q2)
                  (raw-loop s q2 end (fx- budget 1) groups maxd (cons (make-pbfield n w) acc)))))))))
 
   ;; Parses a message into its raw records under opts (max-bytes, max-fields, group policy).
   (def pb-parse-fields-opts ((s str) (o PbOpts)) -> (res/Result (list PbField) str)
     (if (fx> (len s) (pbopts-lim-bytes o))
       (perr "input exceeds max-bytes")
-      (match (raw-loop s 0 (len s) (pbopts-lim-fields o) (pbopts-groups o) (pbopts-lim-depth o) nil)
-        ((RawOk fs) (res/Ok (reverse fs)))
-        ((RawErr e) (res/Err e)))))
+      (bind ((fs (list PbField)) (code i64))
+          (raw-loop s 0 (len s) (pbopts-lim-fields o) (pbopts-groups o) (pbopts-lim-depth o) nil)
+        (if (fx< code 0) (res/Err (code-msg code)) (res/Ok (reverse fs))))))
 
   ;; Parses a message into its raw records with default options.
   (def pb-parse-fields ((s str)) -> (res/Result (list PbField) str)
@@ -741,10 +445,6 @@
   ;; Packs a proper list of 64-bit values (PbU64) as varints (int64, uint64, and the bits of int32/enum/bool).
   (def (pb-pack-varints a) ((xs a)) -> (res/Result str str)
     (pack-vals 4 (as-items xs 0 0 0 nil nil 0) "expected a proper list of PbU64 values"))
-
-  ;; True when n is within the int32 range.
-  (def- int32? ((n i64)) -> bool
-    (and (fx>= n -2147483648) (fx<= n 2147483647)))
 
   ;; Packed items of a proper list of at most 2^28 values (mode 0 PbU64, 1 integers in [lo, hi] compared exactly,
   ;; 2 binary32 and 3 binary64 numbers), or nil for any other item or an improper tail.
@@ -865,44 +565,9 @@
   ;; Field kinds (descriptor.proto TYPE_* numbers)
   ;; ---------------------------------------------------------------------------
 
-  ;; Wire type carrying a kind: 0 varint, 1 fixed64, 2 length-delimited, 5 fixed32.
-  (def- kind-wire ((k i64)) -> i64
-    (case k
-      ((1 6 16) 1)
-      ((2 7 15) 5)
-      ((9 11 12) 2)
-      (else 0)))
-
-  ;; Fixed element width of a packable kind (4 or 8), 0 for varint kinds.
-  (def- kind-width ((k i64)) -> i64
-    (case k
-      ((1 6 16) 8)
-      ((2 7 15) 4)
-      (else 0)))
-
-  ;; True for kinds that may use packed encoding (every scalar except string and bytes).
-  (def- packable? ((k i64)) -> bool
-    (not (fx= (kind-wire k) 2)))
-
-  ;; Kind number of a proto3 scalar type name, or 0.
-  (def- scalar-kind ((nm str)) -> i64
-    (cond
-      ((equal nm "double") 1) ((equal nm "float") 2) ((equal nm "int64") 3) ((equal nm "uint64") 4)
-      ((equal nm "int32") 5) ((equal nm "fixed64") 6) ((equal nm "fixed32") 7) ((equal nm "bool") 8)
-      ((equal nm "string") 9) ((equal nm "bytes") 12) ((equal nm "uint32") 13) ((equal nm "sfixed32") 15)
-      ((equal nm "sfixed64") 16) ((equal nm "sint32") 17) ((equal nm "sint64") 18)
-      (t 0)))
-
   ;; Proto type name of a kind number ("message" and "enum" for 11 and 14, "unknown" for anything else).
   (def (pb-kind-name a) ((k a)) -> str
     (if (and (numberp k) (> (int k) 0) (< (int k) 19)) (kind-name (int k)) "unknown"))
-
-  ;; Proto type name of a kind number in 1..18.
-  (def- kind-name ((k i64)) -> str
-    (case k
-      (1 "double") (2 "float") (3 "int64") (4 "uint64") (5 "int32") (6 "fixed64") (7 "fixed32") (8 "bool")
-      (9 "string") (11 "message") (12 "bytes") (13 "uint32") (14 "enum") (15 "sfixed32") (16 "sfixed64")
-      (17 "sint32") (18 "sint64") (else "unknown")))
 
   ;; Decodes one non-message value of kind at p (wire type already checked): (values value next), next < 0 on error.
   (def- dec-scalar ((kind i64) (s str) (p i64) (end i64)) -> (values PbVal i64)
@@ -945,19 +610,6 @@
   ;; Message of the given type with no fields.
   (def- empty-msg ((tn str)) -> PbMsg
     (make-pbmsg tn (map) (pvec-empty) (pvec-empty) (pvec-empty) (pvec-empty) 0 (map)))
-
-  ;; Saturating sum of two cached sizes.
-  (def- sat+ ((a i64) (b i64)) -> i64
-    (let ((s (fx+ a b)))
-      (if (fx>= s 72057594037927936) 72057594037927936 s)))
-
-  ;; Varint length of a non-negative size below 2^60.
-  (def- vsize-n ((n i64)) -> i64
-    (vsize64 (fxshr n 32) (fxand n 4294967295)))
-
-  ;; Size of a length-delimited record: its tag bytes, the varint of n and the n payload bytes (saturating).
-  (def- len-c ((tag i64) (n i64)) -> i64
-    (if (fx>= n 72057594037927936) 72057594037927936 (sat+ tag (sat+ (vsize-n n) n))))
 
   ;; Exact encoded size of message m (O(1): maintained by every update; 2^56 means at least 2^56 bytes).
   (def- msg-size ((m PbMsg)) -> i64
@@ -1050,10 +702,6 @@
                         (pvec-push (pbmapdata-keys d) k) (pvec-push (pbmapdata-vals d) v))
         (pbmapdata-with-vals d (pvec-set (pbmapdata-vals d) slot v)))))
 
-  ;; Big-endian bytes of the low 32 bits of v.
-  (def- be32 ((v i64)) -> str
-    (cat (bytes-byte (fxshr v 24)) (bytes-byte (fxshr v 16)) (bytes-byte (fxshr v 8)) (bytes-byte v)))
-
   ;; Order-preserving bytes of a map key: bytewise order equals numeric order (signed or unsigned per kind),
   ;; false before true, and bytewise order for strings.
   (def- sort-key ((kind i64) (k PbVal)) -> str
@@ -1124,10 +772,6 @@
       ((fx>= c 72057594037927936) 72057594037927936)
       ((packed-field? fd) (unlen (fx- c (tag-size (pbfielddef-num fd) 2)) 1))
       (t (fx- c (fx* n (elem-tag fd))))))
-
-  ;; The b with b + varint-length(b) = x (k is the candidate varint length).
-  (def- unlen ((x i64) (k i64)) -> i64
-    (if (or (fx> k 10) (fx= (vsize-n (fx- x k)) k)) (fx- x k) (unlen x (fx+ k 1))))
 
   ;; Saturating element size sum of items i..n-1.
   (def- items-c ((fd PbFieldDef) (xs (pvec PbVal)) (i i64) (n i64) (acc i64)) -> i64
@@ -1419,10 +1063,6 @@
              ((DecOk m _) (res/Ok m))
              ((DecErr e) (res/Err e)))))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Value checks, sizes and emitters
-  ;; ---------------------------------------------------------------------------
-
   ;; True for 64-bit integer kinds.
   (def- kind64? ((k i64)) -> bool
     (case k
@@ -1485,14 +1125,6 @@
       ((1 6 16) (let ((u (val-u64 v))) (put-u32 (put-u32 sb (pbu64-lo u)) (pbu64-hi u))))
       ((9 12) (let ((x (val-str v))) (strbuf-push-str! (put-varint sb 0 (len x)) x)))
       (else sb)))
-
-  ;; Size of the tag of field num with wire type wt.
-  (def- tag-size ((num i64) (wt i64)) -> i64
-    (vsize32 (fxor (fxshl num 3) wt)))
-
-  ;; Appends the tag of field num with wire type wt.
-  (def- put-tag ((sb !strbuf) (num i64) (wt i64)) -> !strbuf
-    (put-varint sb 0 (fxor (fxshl num 3) wt)))
 
   ;; ---------------------------------------------------------------------------
   ;; Encoding: an exact size pass (building a size tree) followed by one allocation and an emit pass
@@ -2038,13 +1670,6 @@
   (def (pb-float a) ((x a)) -> PbVal
     (PbFloat (pb-f32-bits (any-f64 x))))
 
-  ;; f64 of an f64 or exact integer, 0.0 for anything else.
-  (def- (any-f64 a) ((x a)) -> f64
-    (cond
-      ((f64p x) (f64 x))
-      ((numberp x) (f64 (int x)))
-      (t 0.0)))
-
   ;; Double value (exact integers are converted first, anything else is 0.0).
   (def (pb-double a) ((x a)) -> PbVal
     (PbDouble (pb-f64-bits (any-f64 x))))
@@ -2060,103 +1685,6 @@
   ;; Text format
   ;; ---------------------------------------------------------------------------
 
-  ;; Decimal value of the digit characters of s[i, end).
-  (def- digits-val ((s str) (i i64) (end i64) (acc i64)) -> i64
-    (if (fx>= i end) acc (digits-val s (fx+ i 1) end (fx+ (fx* acc 10) (fx- (byte s i) 48)))))
-
-  ;; Index of the first non-'0' byte of s at or after i.
-  (def- skip-zeros ((s str) (i i64)) -> i64
-    (if (and (fx< i (len s)) (fx= (byte s i) 48)) (skip-zeros s (fx+ i 1)) i))
-
-  ;; End index after dropping trailing '0' bytes of s[0, end).
-  (def- trim-zeros ((s str) (end i64)) -> i64
-    (if (and (fx> end 0) (fx= (byte s (fx- end 1)) 48)) (trim-zeros s (fx- end 1)) end))
-
-  ;; Shortest digits and decimal-point position (value = 0.digits * 10^pos) of a finite non-zero f64 magnitude.
-  (def- f64-digits ((x f64)) -> (values str i64)
-    (let* ((s (f64->str (if (f64< x 0.0) (f64* x -1.0) x)))
-           (ep (string-find s "e" 0))
-           (mant (if (fx< ep 0) s (sub s 0 ep)))
-           (ex (cond
-                 ((fx< ep 0) 0)
-                 ((fx= (byte s (fx+ ep 1)) 45) (fx- 0 (digits-val s (fx+ ep 2) (len s) 0)))
-                 ((fx= (byte s (fx+ ep 1)) 43) (digits-val s (fx+ ep 2) (len s) 0))
-                 (t (digits-val s (fx+ ep 1) (len s) 0))))
-           (dot (string-find mant "." 0))
-           (ip (if (fx< dot 0) mant (sub mant 0 dot)))
-           (all (cat ip (if (fx< dot 0) "" (sub mant (fx+ dot 1) (len mant)))))
-           (lz (skip-zeros all 0)))
-      (values (sub all lz (trim-zeros all (len all))) (fx+ (fx- (len ip) lz) ex))))
-
-  ;; Doubles numerators (p > 0) or the denominator (p < 0) of the rounding interval, then builds 10^|k|.
-  (def- (f32-pow2 a b c d) ((vn a) (hn b) (ln c) (den d) (p i64) (k i64) (incl bool)) -> (values str i64)
-    (cond
-      ((fx>= p 30) (f32-pow2 (* (int vn) 1073741824) (* (int hn) 1073741824) (* (int ln) 1073741824) den (fx- p 30) k incl))
-      ((fx> p 0) (f32-pow2 (* (int vn) 2) (* (int hn) 2) (* (int ln) 2) den (fx- p 1) k incl))
-      ((fx<= p -30) (f32-pow2 vn hn ln (* (int den) 1073741824) (fx+ p 30) k incl))
-      ((fx< p 0) (f32-pow2 vn hn ln (* (int den) 2) (fx+ p 1) k incl))
-      (t (f32-build vn hn ln den 1 (if (fx< k 0) (fx- 0 k) k) k incl))))
-
-  ;; Builds t = 10^i, then scans decimal exponents downward from k.
-  (def- (f32-build a b c d e) ((vn a) (hn b) (ln c) (den d) (t e) (i i64) (k i64) (incl bool)) -> (values str i64)
-    (if (fx= i 0) (f32-scan vn hn ln den t k incl) (f32-build vn hn ln den (* (int t) 10) (fx- i 1) k incl)))
-
-  ;; Finds the largest k whose multiples of 10^k meet the interval [ln, hn]/den (t = 10^|k|), then picks the one
-  ;; nearest vn/den (ties to even): (values digits k) with value = digits * 10^k.
-  (def- (f32-scan a b c d e) ((vn a) (hn b) (ln c) (den d) (t e) (k i64) (incl bool)) -> (values str i64)
-    (let* ((tt (int t))
-           (pos (fx>= k 0))
-           (dd (if pos (* (int den) tt) (int den)))
-           (nh (if pos (int hn) (* (int hn) tt)))
-           (nl (if pos (int ln) (* (int ln) tt)))
-           (qmax (if (and (not incl) (= (mod nh dd) 0)) (- (/ nh dd) 1) (/ nh dd)))
-           (qmin (if (and (not incl) (= (mod nl dd) 0)) (+ (/ nl dd) 1) (/ (+ nl (- dd 1)) dd))))
-      (if (<= qmin qmax)
-        (let* ((nv (if pos (int vn) (* (int vn) tt)))
-               (q0 (/ nv dd))
-               (r2 (* 2 (mod nv dd)))
-               (qn (if (or (> r2 dd) (and (= r2 dd) (= (mod q0 2) 1))) (+ q0 1) q0)))
-          (values (str (cond ((< qn qmin) qmin) ((> qn qmax) qmax) (t qn))) k))
-        (f32-scan vn hn ln den (if (fx> k 0) (/ tt 10) (* tt 10)) (fx- k 1) incl))))
-
-  ;; Shortest digits and decimal-point position of a finite non-zero binary32 magnitude (exact interval search).
-  (def- f32-digits ((b i64)) -> (values str i64)
-    (let* ((e8 (fxand (fxshr b 23) 255))
-           (m23 (fxand b 8388607))
-           (m (if (fx= e8 0) m23 (fxor m23 8388608)))
-           (e (if (fx= e8 0) -149 (fx- e8 150)))
-           (lower (if (and (fx= m23 0) (fx> e8 1)) (fx- (fx* 4 m) 1) (fx- (fx* 4 m) 2))))
-      (bind ((ds0 str) (dp0 i64)) (f64-digits (f32-of-bits (fxand b 2147483647)))
-        (bind ((ds str) (k i64)) (f32-pow2 (fx* 4 m) (fx+ (fx* 4 m) 2) lower 1 (fx- e 2) dp0 (fx= (fxand m 1) 0))
-          (values ds (fx+ k (len ds)))))))
-
-  ;; n ASCII zeros.
-  (def- zeros ((n i64)) -> str
-    (if (fx<= n 0) "" (cat "0" (zeros (fx- n 1)))))
-
-  ;; Python repr layout of 0.ds * 10^dp (fixed notation for -4 < dp <= 16, else d.ddde+XX).
-  (def- repr-layout ((neg bool) (ds str) (dp i64)) -> str
-    (let ((body (if (and (fx> dp -4) (fx<= dp 16))
-                  (cond
-                    ((fx<= dp 0) (cat "0." (zeros (fx- 0 dp)) ds))
-                    ((fx>= dp (len ds)) (cat ds (zeros (fx- dp (len ds))) ".0"))
-                    (t (cat (sub ds 0 dp) "." (sub ds dp (len ds)))))
-                  (let* ((x (fx- dp 1))
-                         (ax (if (fx< x 0) (fx- 0 x) x)))
-                    (cat (sub ds 0 1) (if (fx> (len ds) 1) (cat "." (sub ds 1 (len ds))) "")
-                         (if (fx< x 0) "e-" "e+") (if (fx< ax 10) "0" "") (str ax))))))
-      (if neg (cat "-" body) body)))
-
-  ;; Text of binary32 bits: shortest round-trip decimal, "inf", "-inf" or "nan".
-  (def- float-text ((b i64)) -> str
-    (let ((neg (fx>= b 2147483648))
-          (mag (fxand b 2147483647)))
-      (cond
-        ((nan32? b) "nan")
-        ((fx= mag 2139095040) (if neg "-inf" "inf"))
-        ((fx= mag 0) (if neg "-0.0" "0.0"))
-        (t (bind ((ds str) (dp i64)) (f32-digits mag) (repr-layout neg ds dp))))))
-
   ;; Text of binary64 bits: shortest round-trip decimal, "inf", "-inf" or "nan".
   (def- double-text ((u PbU64)) -> str
     (let ((neg (fx>= (pbu64-hi u) 2147483648))
@@ -2167,36 +1695,6 @@
         ((f64= x (f64* (f-inf) -1.0)) "-inf")
         ((f64= x 0.0) (if neg "-0.0" "0.0"))
         (t (bind ((ds str) (dp i64)) (f64-digits x) (repr-layout neg ds dp))))))
-
-  ;; Appends the C-style escape of s[i, n): \n \r \t \" \' \\ and three-digit octal for other bytes < 32 or >= 127.
-  (def- cesc-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> !strbuf
-    (if (fx>= i n)
-      sb
-      (let ((b (byte s i)))
-        (cesc-loop s (fx+ i 1) n
-                   (cond
-                     ((fx= b 10) (strbuf-push-str! sb "\\n"))
-                     ((fx= b 13) (strbuf-push-str! sb "\\r"))
-                     ((fx= b 9) (strbuf-push-str! sb "\\t"))
-                     ((fx= b 34) (strbuf-push-str! sb "\\\""))
-                     ((fx= b 39) (strbuf-push-str! sb "\\'"))
-                     ((fx= b 92) (strbuf-push-str! sb "\\\\"))
-                     ((or (fx< b 32) (fx>= b 127))
-                      (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb 92)
-                                                                                (fx+ 48 (fxshr b 6)))
-                                                            (fx+ 48 (fxand (fxshr b 3) 7)))
-                                         (fx+ 48 (fxand b 7))))
-                     (t (strbuf-push-byte! sb b)))))))
-
-  ;; Double-quoted C-escaped text of bytes.
-  (def- quoted ((s str)) -> str
-    (strbuf-to-str (strbuf-push-byte! (cesc-loop s 0 (len s) (strbuf-push-byte! (strbuf-new (fx+ (len s) 2)) 34)) 34)))
-
-  ;; Lowercase hex of the low 4*n bits of v, zero-padded to n digits.
-  (def- hex-pad ((v i64) (n i64) (acc str)) -> str
-    (if (fx<= n 0)
-      acc
-      (hex-pad (fxshr v 4) (fx- n 1) (cat (sub "0123456789abcdef" (fxand v 15) (fx+ (fxand v 15) 1)) acc))))
 
   ;; Text of a non-message value of kind (enum names from the schema when known).
   (def- scalar-text ((schema PbSchema) (kind i64) (tn str) (v PbVal)) -> str
@@ -2272,17 +1770,6 @@
       ((TxOk _ n) n)
       ((TxErr _) 0)))
 
-  ;; Length of the C-style escape of s[i, n) (computed before building, so oversized text fails cleanly).
-  (def- esc-len ((s str) (i i64) (n i64) (acc i64)) -> i64
-    (if (fx>= i n)
-      acc
-      (let ((b (byte s i)))
-        (esc-len s (fx+ i 1) n
-                 (fx+ acc (cond
-                            ((or (fx= b 10) (fx= b 13) (fx= b 9) (fx= b 34) (fx= b 39) (fx= b 92)) 2)
-                            ((or (fx< b 32) (fx>= b 127)) 4)
-                            (t 1)))))))
-
   ;; Appends `ind label: text` for string or bytes payload x, checking the escaped size against the cap first.
   (def- tx-quoted ((cx TxCx) (acc TxR) (ind str) (label str) (x str)) -> TxR
     (if (fx> (fx+ (tx-size acc) (fx+ (fx+ (len ind) (len label)) (fx+ (esc-len x 0 (len x) 0) 5))) (txcx-cap cx))
@@ -2351,591 +1838,52 @@
   ;; Schema: a proto3 subset of the .proto language
   ;; ---------------------------------------------------------------------------
 
-  ;; Lexical token: kind 0 identifier, 1 number, 2 string, 3 punctuation, 4 end of input.
-  (struct Tok (kind i64) (text str) (line i64))
-
-  ;; Tokenizer outcome.
-  (data LexR (LexOk (toks (vec Tok))) (LexErr (e str)))
-
-  ;; True for an identifier start byte.
-  (def- ident-start? ((b i64)) -> bool
-    (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90)) (fx= b 95)))
-
-  ;; True for an identifier byte.
-  (def- ident-byte? ((b i64)) -> bool
-    (or (ident-start? b) (and (fx>= b 48) (fx<= b 57))))
-
-  ;; End of the run of bytes accepted by a number token starting at i (digits, letters, '_', '.', exponent signs).
-  (def- num-end ((s str) (i i64) (n i64)) -> i64
-    (cond
-      ((fx>= i n) i)
-      ((or (ident-byte? (byte s i)) (fx= (byte s i) 46)) (num-end s (fx+ i 1) n))
-      ((and (or (fx= (byte s i) 43) (fx= (byte s i) 45)) (fx> i 0)
-            (or (fx= (byte s (fx- i 1)) 101) (fx= (byte s (fx- i 1)) 69)))
-       (num-end s (fx+ i 1) n))
-      (t i)))
-
-  ;; End of an identifier starting at i.
-  (def- ident-end ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (ident-byte? (byte s i))) (ident-end s (fx+ i 1) n) i))
-
-  ;; Index of the closing quote q of a string literal starting after the opening quote, or -1.
-  (def- str-end ((s str) (i i64) (n i64) (q i64)) -> i64
-    (cond
-      ((fx>= i n) -1)
-      ((fx= (byte s i) 10) -1)
-      ((fx= (byte s i) 92) (str-end s (fx+ i 2) n q))
-      ((fx= (byte s i) q) i)
-      (t (str-end s (fx+ i 1) n q))))
-
-  ;; Index just past the end of a block comment starting at i (after "/*"), counting newlines, or -1.
-  (def- block-end ((s str) (i i64) (n i64)) -> i64
-    (cond
-      ((fx>= (fx+ i 1) n) -1)
-      ((and (fx= (byte s i) 42) (fx= (byte s (fx+ i 1)) 47)) (fx+ i 2))
-      (t (block-end s (fx+ i 1) n))))
-
-  ;; Number of newline bytes in s[i, j).
-  (def- count-nl ((s str) (i i64) (j i64) (acc i64)) -> i64
-    (if (fx>= i j) acc (count-nl s (fx+ i 1) j (if (fx= (byte s i) 10) (fx+ acc 1) acc))))
-
-  ;; Tokenizes .proto text into a vector ending with an end-of-input token.
-  (def- lex ((s str) (i i64) (n i64) (line i64) (acc (list Tok))) -> LexR
-    (if (fx>= i n)
-      (LexOk (apply vec (reverse (cons (make-tok 4 "" line) acc))))
-      (let ((b (byte s i)))
-        (cond
-          ((fx= b 10) (lex s (fx+ i 1) n (fx+ line 1) acc))
-          ((or (fx= b 32) (fx= b 9) (fx= b 13) (fx= b 12) (fx= b 11)) (lex s (fx+ i 1) n line acc))
-          ((and (fx= b 47) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 47))
-           (let ((j (bytes-find-byte s i 10)))
-             (if (fx< j 0) (lex s n n line acc) (lex s j n line acc))))
-          ((and (fx= b 47) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 42))
-           (let ((j (block-end s (fx+ i 2) n)))
-             (if (fx< j 0)
-               (LexErr (cat "protobuf: schema line " (str line) ": unterminated comment"))
-               (lex s j n (count-nl s i j line) acc))))
-          ((ident-start? b) (let ((j (ident-end s i n))) (lex s j n line (cons (make-tok 0 (sub s i j) line) acc))))
-          ((and (fx>= b 48) (fx<= b 57)) (let ((j (num-end s i n))) (lex s j n line (cons (make-tok 1 (sub s i j) line) acc))))
-          ((or (fx= b 34) (fx= b 39))
-           (let ((j (str-end s (fx+ i 1) n b)))
-             (if (fx< j 0)
-               (LexErr (cat "protobuf: schema line " (str line) ": unterminated string"))
-               (lex s (fx+ j 1) n line (cons (make-tok 2 (sub s (fx+ i 1) j) line) acc)))))
-          ((fx>= (string-find "{}[]()<>=;,.-+:" (sub s i (fx+ i 1)) 0) 0)
-           (lex s (fx+ i 1) n line (cons (make-tok 3 (sub s i (fx+ i 1)) line) acc)))
-          (t (LexErr (cat "protobuf: schema line " (str line) ": unexpected character")))))))
-
-  ;; One parsed field before type resolution; label 0 plain, 1 optional, 2 repeated, 3 map; packed -1 unset.
-  (struct RField (name str) (num i64) (label i64) (tname str) (key str) (packed i64) (oneof i64) (line i64))
-
-  ;; One parsed message: full name, fields (reversed), reserved ranges and names, oneof names (reversed).
-  (struct RMsg (full str) (fields (list RField)) (rnums (list (pair i64 i64))) (rnames (list str)) (noneofs i64)
-    (line i64))
-
-  ;; One parsed enum: full name, (name . number) values (reversed) and the allow_alias option.
-  (struct REnum (full str) (values (list (pair str i64))) (alias bool) (line i64))
-
-  ;; Parser state shared across nesting: parsed messages and enums (reversed) and the package name.
-  (struct PState (msgs (list RMsg)) (enums (list REnum)) (pkg str) (name-bytes i64))
-
-  ;; Parse outcome carrying the next token index and the updated state.
-  (data PR (PsOk (i i64) (st PState)) (PsErr (e str)))
-
-  ;; Message body outcome: next token index, the message accumulator and the state.
-  (data BR (BOk (i i64) (m RMsg) (st PState)) (BErr (e str)))
-
-  ;; Field outcome: next token index and the field (with packed option), or an error.
-  (data FR (FOk (i i64) (f RField)) (FErr (e str)))
-
-  ;; Generic token-index outcome with a string payload.
-  (data TR (TrOk (i i64) (s str)) (TrErr (e str)))
-
-  ;; Token i (the final end token for indices past the end).
-  (def- tok-at ((ts (vec Tok)) (i i64)) -> Tok
-    (if (fx< i (len ts)) (at ts i) (at ts (fx- (len ts) 1))))
-
-  ;; True when token i is punctuation or an identifier with exactly this text.
-  (def- tok-is? ((ts (vec Tok)) (i i64) (text str)) -> bool
-    (let ((t0 (tok-at ts i)))
-      (and (or (fx= (tok-kind t0) 0) (fx= (tok-kind t0) 3)) (equal (tok-text t0) text))))
-
-  ;; Schema error text at the line of token i.
-  (def- serr ((ts (vec Tok)) (i i64) (msg str)) -> str
-    (cat "protobuf: schema line " (str (tok-line (tok-at ts i))) ": " msg))
-
-  ;; Value of a decimal, hex (0x) or octal (leading 0) integer literal, or -1 when malformed or above 2^40.
-  (def- int-lit ((s str)) -> i64
-    (cond
-      ((fx= (len s) 0) -1)
-      ((and (fx> (len s) 2) (fx= (byte s 0) 48) (or (fx= (byte s 1) 120) (fx= (byte s 1) 88))) (radix-val s 2 16 0))
-      ((and (fx> (len s) 1) (fx= (byte s 0) 48)) (radix-val s 1 8 0))
-      (t (radix-val s 0 10 0))))
-
-  ;; Accumulates digits of s from i in radix r, returning -1 for a bad digit or a value above 2^40.
-  (def- radix-val ((s str) (i i64) (r i64) (acc i64)) -> i64
-    (if (fx>= i (len s))
-      acc
-      (let* ((b (byte s i))
-             (d (cond
-                  ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
-                  ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
-                  ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
-                  (t 99)))
-             (v (fx+ (fx* acc r) d)))
-        (if (or (fx>= d r) (fx> v 1099511627776)) -1 (radix-val s (fx+ i 1) r v)))))
-
-  ;; Parses a possibly dotted type name (leading dot allowed) at i: at most 256 segments and 4096 bytes, joined once.
-  (def- p-type-name ((ts (vec Tok)) (i i64) (acc str)) -> TR
-    (if (tok-is? ts i ".") (p-tn-loop ts (fx+ i 1) (list ".") 0 1) (p-tn-loop ts i nil 0 0)))
-
-  ;; Segment loop of p-type-name: segs holds the pieces in reverse, nbytes their total length.
-  (def- p-tn-loop ((ts (vec Tok)) (j i64) (segs (list str)) (nseg i64) (nbytes i64)) -> TR
-    (let ((t0 (tok-at ts j)))
-      (cond
-        ((not (fx= (tok-kind t0) 0)) (TrErr (serr ts j "expected a type name")))
-        ((or (fx>= nseg 256) (fx> (fx+ nbytes (len (tok-text t0))) 4096))
-         (TrErr (serr ts j "type names are limited to 256 segments and 4096 bytes")))
-        ((tok-is? ts (fx+ j 1) ".")
-         (p-tn-loop ts (fx+ j 2) (cons "." (cons (tok-text t0) segs)) (fx+ nseg 1) (fx+ nbytes (fx+ (len (tok-text t0)) 1))))
-        (t (TrOk (fx+ j 1) (string-join (reverse (cons (tok-text t0) segs)) ""))))))
-
-  ;; Skips one option value (identifier, number, string, or a signed number).
-  (def- p-const ((ts (vec Tok)) (i i64)) -> TR
-    (let ((t0 (tok-at ts i)))
-      (cond
-        ((and (tok-is? ts i "-") (fx= (tok-kind (tok-at ts (fx+ i 1))) 1)) (TrOk (fx+ i 2) (cat "-" (tok-text (tok-at ts (fx+ i 1))))))
-        ((and (tok-is? ts i "-") (fx= (tok-kind (tok-at ts (fx+ i 1))) 0)) (TrOk (fx+ i 2) (cat "-" (tok-text (tok-at ts (fx+ i 1))))))
-        ((or (fx= (tok-kind t0) 0) (fx= (tok-kind t0) 1) (fx= (tok-kind t0) 2)) (TrOk (fx+ i 1) (tok-text t0)))
-        (t (TrErr (serr ts i "expected an option value"))))))
-
-  ;; Parses an option name: an identifier path or a parenthesized extension name followed by identifiers.
-  (def- p-opt-name ((ts (vec Tok)) (i i64)) -> TR
-    (if (tok-is? ts i "(")
-      (match (p-type-name ts (fx+ i 1) "")
-        ((TrOk j nm) (if (tok-is? ts j ")")
-                      (if (tok-is? ts (fx+ j 1) ".")
-                        (match (p-type-name ts (fx+ j 2) "")
-                          ((TrOk k _) (TrOk k (cat "(" nm ")")))
-                          ((TrErr e) (TrErr e)))
-                        (TrOk (fx+ j 1) (cat "(" nm ")")))
-                      (TrErr (serr ts j "expected )"))))
-        ((TrErr e) (TrErr e)))
-      (p-type-name ts i "")))
-
-  ;; Parses field options "[name = value, ...]" into f (packed recognized, default rejected, others ignored).
-  (def- p-field-opts ((ts (vec Tok)) (i i64) (f RField)) -> FR
-    (match (p-opt-name ts i)
-      ((TrErr e) (FErr e))
-      ((TrOk j nm)
-        (if (not (tok-is? ts j "="))
-          (FErr (serr ts j "expected = in field option"))
-          (match (p-const ts (fx+ j 1))
-            ((TrErr e) (FErr e))
-            ((TrOk k v)
-              (let ((f2
-                      (cond
-                        ((equal nm "packed")
-                         (cond
-                           ((equal v "true") (rfield-with-packed f 1))
-                           ((equal v "false") (rfield-with-packed f 0))
-                           (t (rfield-with-packed f -2))))
-                        ((equal nm "default") (rfield-with-packed f -3))
-                        (t f))))
-                (cond
-                  ((fx= (rfield-packed f2) -2) (FErr (serr ts k "packed must be true or false")))
-                  ((fx= (rfield-packed f2) -3) (FErr (serr ts k "proto3 fields cannot have default values")))
-                  ((tok-is? ts k ",") (p-field-opts ts (fx+ k 1) f2))
-                  ((tok-is? ts k "]") (FOk (fx+ k 1) f2))
-                  (t (FErr (serr ts k "expected , or ] in field options")))))))))))
-
-  ;; Parses "name = number [options] ;" after the label and type of a field.
-  (def- p-field-rest ((ts (vec Tok)) (i i64) (label i64) (tname str) (key str) (oneof i64)) -> FR
-    (let ((t0 (tok-at ts i)))
-      (cond
-        ((not (fx= (tok-kind t0) 0)) (FErr (serr ts i "expected a field name")))
-        ((not (tok-is? ts (fx+ i 1) "=")) (FErr (serr ts (fx+ i 1) "expected = after field name")))
-        ((not (fx= (tok-kind (tok-at ts (fx+ i 2))) 1)) (FErr (serr ts (fx+ i 2) "expected a field number")))
-        (t (let* ((num (int-lit (tok-text (tok-at ts (fx+ i 2)))))
-                  (f (make-rfield (tok-text t0) num label tname key -1 oneof (tok-line t0))))
-             (cond
-               ((fx< num 0) (FErr (serr ts (fx+ i 2) "invalid field number")))
-               ((tok-is? ts (fx+ i 3) "[")
-                (match (p-field-opts ts (fx+ i 4) f)
-                  ((FOk j f2) (if (tok-is? ts j ";") (FOk (fx+ j 1) f2) (FErr (serr ts j "expected ;"))))
-                  ((FErr e) (FErr e))))
-               ((tok-is? ts (fx+ i 3) ";") (FOk (fx+ i 4) f))
-               (t (FErr (serr ts (fx+ i 3) "expected ; or [")))))))))
-
-  ;; Parses a field starting at i (optional label, map<K,V> or type name, then the rest).
-  (def- p-field ((ts (vec Tok)) (i i64) (oneof i64)) -> FR
-    (let* ((lab (cond
-                  ((fx>= oneof 0) 1)
-                  ((tok-is? ts i "optional") 1)
-                  ((tok-is? ts i "repeated") 2)
-                  (t 0)))
-           (j (if (and (fx< oneof 0) (fx> lab 0)) (fx+ i 1) i)))
-      (cond
-        ((tok-is? ts i "required") (FErr (serr ts i "required fields are not allowed in proto3")))
-        ((tok-is? ts j "group") (FErr (serr ts j "groups are not supported")))
-        ((and (tok-is? ts j "map") (tok-is? ts (fx+ j 1) "<"))
-         (cond
-           ((fx> lab 0) (FErr (serr ts j "map fields cannot be optional, repeated or in a oneof")))
-           ((not (fx= (tok-kind (tok-at ts (fx+ j 2))) 0)) (FErr (serr ts (fx+ j 2) "expected a map key type")))
-           ((not (tok-is? ts (fx+ j 3) ",")) (FErr (serr ts (fx+ j 3) "expected , in map type")))
-           (t (match (p-type-name ts (fx+ j 4) "")
-                ((TrOk k vt) (if (tok-is? ts k ">")
-                              (p-field-rest ts (fx+ k 1) 3 vt (tok-text (tok-at ts (fx+ j 2))) oneof)
-                              (FErr (serr ts k "expected > in map type"))))
-                ((TrErr e) (FErr e))))))
-        (t (match (p-type-name ts j "")
-             ((TrOk k tn) (p-field-rest ts k lab tn "" oneof))
-             ((TrErr e) (FErr e)))))))
-
-  ;; Skips "option name = value ;".
-  (def- p-option ((ts (vec Tok)) (i i64)) -> TR
-    (match (p-opt-name ts (fx+ i 1))
-      ((TrErr e) (TrErr e))
-      ((TrOk j nm) (if (not (tok-is? ts j "="))
-                    (TrErr (serr ts j "expected = in option"))
-                    (match (p-const ts (fx+ j 1))
-                      ((TrOk k v) (if (tok-is? ts k ";") (TrOk (fx+ k 1) (cat nm "=" v)) (TrErr (serr ts k "expected ;"))))
-                      ((TrErr e) (TrErr e)))))))
-
-  ;; Parses a reserved statement into m: number ranges ("a", "a to b", "a to max") or quoted names.
-  (def- p-reserved ((ts (vec Tok)) (i i64) (m RMsg)) -> BR
-    (let ((t0 (tok-at ts i)))
-      (cond
-        ((fx= (tok-kind t0) 2)
-         (let ((m2 (rmsg-with-rnames m (cons (tok-text t0) (rmsg-rnames m)))))
-           (cond
-             ((tok-is? ts (fx+ i 1) ",") (p-reserved ts (fx+ i 2) m2))
-             ((tok-is? ts (fx+ i 1) ";") (BOk (fx+ i 2) m2 (make-pstate nil nil "" 0)))
-             (t (BErr (serr ts (fx+ i 1) "expected , or ; in reserved"))))))
-        ((fx= (tok-kind t0) 1)
-         (let* ((lo (int-lit (tok-text t0)))
-                (has-to (tok-is? ts (fx+ i 1) "to"))
-                (hi (cond
-                      ((not has-to) lo)
-                      ((tok-is? ts (fx+ i 2) "max") 536870911)
-                      ((fx= (tok-kind (tok-at ts (fx+ i 2))) 1) (int-lit (tok-text (tok-at ts (fx+ i 2)))))
-                      (t -1)))
-                (nx (if has-to (fx+ i 3) (fx+ i 1)))
-                (m2 (rmsg-with-rnums m (cons (cons lo hi) (rmsg-rnums m)))))
-           (cond
-             ((or (fx< lo 1) (fx< hi lo)) (BErr (serr ts i "invalid reserved range")))
-             ((tok-is? ts nx ",") (p-reserved ts (fx+ nx 1) m2))
-             ((tok-is? ts nx ";") (BOk (fx+ nx 1) m2 (make-pstate nil nil "" 0)))
-             (t (BErr (serr ts nx "expected , or ; in reserved"))))))
-        (t (BErr (serr ts i "expected a reserved number or name"))))))
-
-  ;; Parses oneof members until "}" (group index g), adding them to m.
-  (def- p-oneof ((ts (vec Tok)) (i i64) (g i64) (m RMsg)) -> BR
-    (cond
-      ((tok-is? ts i "}") (BOk (fx+ i 1) m (make-pstate nil nil "" 0)))
-      ((tok-is? ts i ";") (p-oneof ts (fx+ i 1) g m))
-      ((tok-is? ts i "option") (match (p-option ts i)
-                                 ((TrOk j _) (p-oneof ts j g m))
-                                 ((TrErr e) (BErr e))))
-      ((fx= (tok-kind (tok-at ts i)) 4) (BErr (serr ts i "unterminated oneof")))
-      ((or (tok-is? ts i "repeated") (tok-is? ts i "optional") (tok-is? ts i "map"))
-       (BErr (serr ts i "oneof members cannot be repeated, optional or maps")))
-      (t (match (p-field ts i g)
-           ((FOk j f) (p-oneof ts j g (rmsg-with-fields m (cons f (rmsg-fields m)))))
-           ((FErr e) (BErr e))))))
-
-  ;; Index just past the next ";" (or the end token).
-  (def- skip-to-semi ((ts (vec Tok)) (i i64)) -> i64
-    (cond
-      ((fx= (tok-kind (tok-at ts i)) 4) i)
-      ((tok-is? ts i ";") (fx+ i 1))
-      (t (skip-to-semi ts (fx+ i 1)))))
-
-  ;; Index just past the next "]" (or the end token).
-  (def- skip-to-close ((ts (vec Tok)) (i i64)) -> i64
-    (cond
-      ((fx= (tok-kind (tok-at ts i)) 4) i)
-      ((tok-is? ts i "]") (fx+ i 1))
-      (t (skip-to-close ts (fx+ i 1)))))
-
-  ;; Enum outcome: next index and the enum, or an error.
-  (data ER (EOk (i i64) (e REnum)) (EErr (e str)))
-
-  ;; Parses enum values until "}", returning the completed enum.
-  (def- p-enum-values ((ts (vec Tok)) (i i64) (e REnum)) -> ER
-    (let ((t0 (tok-at ts i)))
-      (cond
-        ((tok-is? ts i "}") (EOk (fx+ i 1) e))
-        ((tok-is? ts i ";") (p-enum-values ts (fx+ i 1) e))
-        ((fx= (tok-kind t0) 4) (EErr (serr ts i "unterminated enum")))
-        ((tok-is? ts i "option")
-         (match (p-option ts i)
-           ((TrOk j o) (p-enum-values ts j (if (equal o "allow_alias=true") (renum-with-alias e t) e)))
-           ((TrErr er) (EErr er))))
-        ((tok-is? ts i "reserved") (p-enum-values ts (skip-to-semi ts i) e))
-        ((not (fx= (tok-kind t0) 0)) (EErr (serr ts i "expected an enum value name")))
-        ((not (tok-is? ts (fx+ i 1) "=")) (EErr (serr ts (fx+ i 1) "expected = after enum value name")))
-        (t (let* ((neg (tok-is? ts (fx+ i 2) "-"))
-                  (ni (if neg (fx+ i 3) (fx+ i 2)))
-                  (v (int-lit (tok-text (tok-at ts ni))))
-                  (after (if (tok-is? ts (fx+ ni 1) "[") (skip-to-close ts (fx+ ni 2)) (fx+ ni 1))))
-             (cond
-               ((or (not (fx= (tok-kind (tok-at ts ni)) 1)) (fx< v 0) (fx> v 2147483648)
-                    (and (not neg) (fx= v 2147483648)))
-                (EErr (serr ts ni "enum value out of the int32 range")))
-               ((not (tok-is? ts after ";")) (EErr (serr ts after "expected ; after enum value")))
-               (t (p-enum-values ts (fx+ after 1)
-                                 (renum-with-values e (cons (cons (tok-text t0) (if neg (fx- 0 v) v)) (renum-values e)))))))))))
-
-  ;; Parses "enum Name { ... }" at i (scope is the enclosing full name) and records it in st (same name limits).
-  (def- p-enum ((ts (vec Tok)) (i i64) (scope str) (st PState)) -> PR
-    (let* ((t0 (tok-at ts (fx+ i 1)))
-           (full (join-name scope (tok-text t0)))
-           (nb (fx+ (pstate-name-bytes st) (len full))))
-      (cond
-        ((not (fx= (tok-kind t0) 0)) (PsErr (serr ts (fx+ i 1) "expected an enum name")))
-        ((not (tok-is? ts (fx+ i 2) "{")) (PsErr (serr ts (fx+ i 2) "expected {")))
-        ((fx> (len full) 4096) (PsErr (serr ts i "full names are limited to 4096 bytes")))
-        ((fx> nb 67108864) (PsErr (serr ts i "declaration names exceed 64 MiB in total")))
-        (t (match (p-enum-values ts (fx+ i 3) (make-renum full nil nil (tok-line t0)))
-             ((EOk j e) (PsOk j (pstate-with-name-bytes (pstate-with-enums st (cons e (pstate-enums st))) nb)))
-             ((EErr e) (PsErr e)))))))
-
-  ;; Joins a scope and a simple name with a dot (no dot for the empty scope).
-  (def- join-name ((scope str) (name str)) -> str
-    (if (equal scope "") name (cat scope "." name)))
-
-  ;; Parses message body items until "}" into m, adding nested types to st.
-  (def- p-body ((ts (vec Tok)) (i i64) (m RMsg) (st PState) (nd i64)) -> BR
-    (let ((t0 (tok-at ts i)))
-      (cond
-        ((tok-is? ts i "}") (BOk (fx+ i 1) m st))
-        ((tok-is? ts i ";") (p-body ts (fx+ i 1) m st nd))
-        ((fx= (tok-kind t0) 4) (BErr (serr ts i "unterminated message")))
-        ((and (tok-is? ts i "message") (fx= (tok-kind (tok-at ts (fx+ i 1))) 0) (tok-is? ts (fx+ i 2) "{"))
-         (match (p-message ts i (rmsg-full m) st (fx+ nd 1))
-           ((PsOk j st2) (p-body ts j m st2 nd))
-           ((PsErr e) (BErr e))))
-        ((and (tok-is? ts i "enum") (fx= (tok-kind (tok-at ts (fx+ i 1))) 0) (tok-is? ts (fx+ i 2) "{"))
-         (match (p-enum ts i (rmsg-full m) st)
-           ((PsOk j st2) (p-body ts j m st2 nd))
-           ((PsErr e) (BErr e))))
-        ((and (tok-is? ts i "oneof") (fx= (tok-kind (tok-at ts (fx+ i 1))) 0) (tok-is? ts (fx+ i 2) "{"))
-         (let ((g (rmsg-noneofs m)))
-           (match (p-oneof ts (fx+ i 3) g (rmsg-with-noneofs m (fx+ g 1)))
-             ((BOk j m2 _) (p-body ts j m2 st nd))
-             ((BErr e) (BErr e)))))
-        ((and (tok-is? ts i "option") (not (tok-is? ts (fx+ i 1) "=")))
-         (match (p-option ts i)
-           ((TrOk j _) (p-body ts j m st nd))
-           ((TrErr e) (BErr e))))
-        ((and (tok-is? ts i "reserved") (not (tok-is? ts (fx+ i 1) "=")))
-         (match (p-reserved ts (fx+ i 1) m)
-           ((BOk j m2 _) (p-body ts j m2 st nd))
-           ((BErr e) (BErr e))))
-        ((or (tok-is? ts i "extensions") (tok-is? ts i "extend"))
-         (BErr (serr ts i "extensions are not supported in proto3")))
-        (t (match (p-field ts i -1)
-             ((FOk j f) (p-body ts j (rmsg-with-fields m (cons f (rmsg-fields m))) st nd))
-             ((FErr e) (BErr e)))))))
-
-  ;; Parses "message Name { ... }" at i within scope (nd levels deep, at most 100), recording it and nested types.
-  ;; Full names are limited to 4096 bytes and 64 MiB in total.
-  (def- p-message ((ts (vec Tok)) (i i64) (scope str) (st PState) (nd i64)) -> PR
-    (let* ((t0 (tok-at ts (fx+ i 1)))
-           (full (join-name scope (tok-text t0)))
-           (nb (fx+ (pstate-name-bytes st) (len full))))
-      (cond
-        ((fx> nd 100) (PsErr (serr ts i "message declarations nested more than 100 levels")))
-        ((fx> (len full) 4096) (PsErr (serr ts i "full names are limited to 4096 bytes")))
-        ((fx> nb 67108864) (PsErr (serr ts i "declaration names exceed 64 MiB in total")))
-        (t (match (p-body ts (fx+ i 3) (make-rmsg full nil nil nil 0 (tok-line t0)) (pstate-with-name-bytes st nb) nd)
-             ((BOk j m st2) (PsOk j (pstate-with-msgs st2 (cons m (pstate-msgs st2)))))
-             ((BErr e) (PsErr e)))))))
-
-  ;; Parses top-level statements (syntax, package, option, message, enum) until the end token.
-  (def- p-file ((ts (vec Tok)) (i i64) (st PState) (first bool)) -> PR
-    (let ((t0 (tok-at ts i)))
-      (cond
-        ((fx= (tok-kind t0) 4) (PsOk i st))
-        ((tok-is? ts i ";") (p-file ts (fx+ i 1) st first))
-        ((tok-is? ts i "syntax")
-         (cond
-           ((not first) (PsErr (serr ts i "syntax must be the first statement")))
-           ((not (and (tok-is? ts (fx+ i 1) "=") (fx= (tok-kind (tok-at ts (fx+ i 2))) 2) (tok-is? ts (fx+ i 3) ";")))
-            (PsErr (serr ts i "malformed syntax statement")))
-           ((not (equal (tok-text (tok-at ts (fx+ i 2))) "proto3")) (PsErr (serr ts i "only proto3 is supported")))
-           (t (p-file ts (fx+ i 4) st nil))))
-        ((tok-is? ts i "package")
-         (match (p-type-name ts (fx+ i 1) "")
-           ((TrOk j nm) (cond
-                         ((not (equal (pstate-pkg st) "")) (PsErr (serr ts i "multiple package statements")))
-                         ((fx= (byte nm 0) 46) (PsErr (serr ts i "package names cannot start with a dot")))
-                         ((not (tok-is? ts j ";")) (PsErr (serr ts j "expected ;")))
-                         (t (p-file ts (fx+ j 1) (pstate-with-pkg st nm) nil))))
-           ((TrErr e) (PsErr e))))
-        ((tok-is? ts i "option")
-         (match (p-option ts i)
-           ((TrOk j _) (p-file ts j st nil))
-           ((TrErr e) (PsErr e))))
-        ((tok-is? ts i "import") (PsErr (serr ts i "imports are not supported")))
-        ((or (tok-is? ts i "service") (tok-is? ts i "extend")) (PsErr (serr ts i "services and extensions are not supported")))
-        ((and (tok-is? ts i "message") (fx= (tok-kind (tok-at ts (fx+ i 1))) 0) (tok-is? ts (fx+ i 2) "{"))
-         (match (p-message ts i (pstate-pkg st) st 1)
-           ((PsOk j st2) (p-file ts j st2 nil))
-           ((PsErr e) (PsErr e))))
-        ((and (tok-is? ts i "enum") (fx= (tok-kind (tok-at ts (fx+ i 1))) 0) (tok-is? ts (fx+ i 2) "{"))
-         (match (p-enum ts i (pstate-pkg st) st)
-           ((PsOk j st2) (p-file ts j st2 nil))
-           ((PsErr e) (PsErr e))))
-        (t (PsErr (serr ts i (cat "unexpected " (if (equal (tok-text t0) "") "token" (clip (tok-text t0))))))))))
-
-  ;; Name registration outcome.
-  (data NR (NOk (names (map str i64))) (NErr (e str)))
-
-  ;; Registers each dotted prefix of the package as a namespace (kind 3).
-  (def- add-pkg-prefixes ((names (map str i64)) (pkg str) (i i64)) -> (map str i64)
-    (let ((j (string-find pkg "." i)))
-      (cond
-        ((equal pkg "") names)
-        ((fx< j 0) (map-put names pkg 3))
-        (t (add-pkg-prefixes (map-put names (sub pkg 0 j) 3) pkg (fx+ j 1))))))
-
-  ;; Registers message full names (kind 1), rejecting duplicates.
-  (def- reg-msgs ((ms (list RMsg)) (names (map str i64))) -> NR
-    (cond
-      ((null ms) (NOk names))
-      ((map-has names (rmsg-full (car ms)))
-       (NErr (cat "protobuf: schema line " (str (rmsg-line (car ms))) ": duplicate name " (clip (rmsg-full (car ms))))))
-      (t (reg-msgs (cdr ms) (map-put names (rmsg-full (car ms)) 1)))))
-
-  ;; Registers enum full names (kind 2), rejecting duplicates.
-  (def- reg-enums ((es (list REnum)) (names (map str i64))) -> NR
-    (cond
-      ((null es) (NOk names))
-      ((map-has names (renum-full (car es)))
-       (NErr (cat "protobuf: schema line " (str (renum-line (car es))) ": duplicate name " (clip (renum-full (car es))))))
-      (t (reg-enums (cdr es) (map-put names (renum-full (car es)) 2)))))
-
-  ;; Index of the last '.' in s[0, i], or -1.
-  (def- last-dot ((s str) (i i64)) -> i64
-    (cond
-      ((fx< i 0) -1)
-      ((fx= (byte s i) 46) i)
-      (t (last-dot s (fx- i 1)))))
-
-  ;; Enclosing scope of a dotted name ("" at the top level).
-  (def- parent-scope ((s str)) -> str
-    (let ((j (last-dot s (fx- (len s) 1))))
-      (if (fx< j 0) "" (sub s 0 j))))
-
-  ;; True when full names a message or enum.
-  (def- type-name? ((names (map str i64)) (full str)) -> bool
-    (let ((k (map-get-or names full 0)))
-      (or (fx= k 1) (fx= k 2))))
-
-  ;; Resolves ref from the innermost scope outward (protobuf scoping): the first scope defining ref's first component
-  ;; decides. Returns the full type name or "" and the name-resolution work so far (bytes built and hashed).
-  (def- resolve-in ((names (map str i64)) (ref str) (first str) (scope str) (work i64)) -> (values str i64)
-    (let ((w (fx+ work (fx+ (fx* 2 (len scope)) (fx+ (len ref) (len first))))))
-      (cond
-        ((map-has names (join-name scope first))
-         (let ((full (join-name scope ref))) (values (if (type-name? names full) full "") w)))
-        ((or (equal scope "") (fx> w 268435456)) (values "" w))
-        (t (resolve-in names ref first (parent-scope scope) w)))))
-
-  ;; Resolves a type reference (".a.B" fully qualified, else relative to scope) to a message or enum full name or "",
-  ;; with the updated resolution work.
-  (def- resolve-type ((names (map str i64)) (ref str) (scope str) (work i64)) -> (values str i64)
-    (if (fx= (byte ref 0) 46)
-      (let ((full (sub ref 1 (len ref)))) (values (if (type-name? names full) full "") (fx+ work (len ref))))
-      (let ((dot (string-find ref "." 0)))
-        (resolve-in names ref (if (fx< dot 0) ref (sub ref 0 dot)) scope work))))
-
-  ;; Field resolution outcome.
-  (data DR (DOk (fd PbFieldDef) (work i64)) (DErr (e str)))
-
-  ;; True for valid map key kinds (integral types and string).
-  (def- map-key-kind? ((k i64)) -> bool
-    (case k
-      ((3 4 5 6 7 8 9 13 15 16 17 18) t)
-      (else nil)))
-
-  ;; Resolves a scalar keyword or type reference into (kind . full type name), kind 0 when unresolved, with the work.
-  (def- resolve-kind ((names (map str i64)) (tn str) (scope str) (work i64)) -> (values (pair i64 str) i64)
-    (let ((sk (if (fx< (string-find tn "." 0) 0) (scalar-kind tn) 0)))
-      (if (fx> sk 0)
-        (values (cons sk "") work)
-        (bind ((full str) (w i64)) (resolve-type names tn scope work)
-          (cond
-            ((equal full "") (values (cons 0 tn) w))
-            ((fx= (map-get-or names full 0) 1) (values (cons 11 full) w))
-            (t (values (cons 14 full) w)))))))
+  ;; Resolution returns a definition and its accumulated name lookup work, or a schema error.
+  (data (Resolved a) (ResolvedOk (val a) (work i64)) (ResolvedErr (e str)))
 
   ;; Resolves one parsed field of message scope into a field definition.
-  (def- resolve-field ((names (map str i64)) (scope str) (f RField) (work i64)) -> DR
+  (def- resolve-field ((names (map str i64)) (scope str) (f RField) (work i64)) -> (Resolved PbFieldDef)
     (bind ((rk (pair i64 str)) (w i64)) (resolve-kind names (rfield-tname f) scope work)
       (resolve-field-kind f rk w)))
 
   ;; Builds the field definition of parsed field f once its type resolved to rk (w is the resolution work so far).
-  (def- resolve-field-kind ((f RField) (rk (pair i64 str)) (w i64)) -> DR
+  (def- resolve-field-kind ((f RField) (rk (pair i64 str)) (w i64)) -> (Resolved PbFieldDef)
     (let* ((kind (car rk))
            (lab0 (rfield-label f))
            (kk (if (fx= lab0 3) (scalar-kind (rfield-key f)) 0))
            (label (cond ((fx= lab0 3) 3) ((fx= lab0 2) 2) ((or (fx= lab0 1) (fx= kind 11)) 1) (t 0)))
            (packable (and (fx= label 2) (fx> kind 0) (packable? kind)))
-           (where (cat "protobuf: schema line " (str (rfield-line f)) ": field " (clip (rfield-name f)) " ")))
+           (name (rfield-name f))
+           (num (rfield-num f))
+           (packed (rfield-packed f))
+           (where (cat "protobuf: schema line " (str (rfield-line f)) ": field " (clip name) " ")))
       (cond
-        ((fx= kind 0) (DErr (cat where "has unknown type " (clip (rfield-tname f)))))
-        ((and (fx= label 3) (not (map-key-kind? kk))) (DErr (cat where "has an invalid map key type " (clip (rfield-key f)))))
-        ((and (fx>= (rfield-packed f) 0) (not packable))
-         (DErr (cat where "cannot be packed (only repeated scalar numeric fields can)")))
-        ((or (fx< (rfield-num f) 1) (fx> (rfield-num f) 536870911))
-         (DErr (cat where "has a field number outside 1..536870911")))
-        ((and (fx>= (rfield-num f) 19000) (fx<= (rfield-num f) 19999))
-         (DErr (cat where "uses a field number reserved for the protobuf implementation (19000..19999)")))
-        (t (DOk (make-pbfielddef (rfield-name f) (rfield-num f) kind label (and packable (not (fx= (rfield-packed f) 0)))
-                                 (cdr rk) kk (rfield-oneof f)) w)))))
-
-  ;; Reserved ranges keyed by lower bound (keeping the largest upper bound) so map-keys yields them sorted.
-  (def- range-map ((rs (list (pair i64 i64))) (acc (map i64 i64))) -> (map i64 i64)
-    (if (null rs)
-      acc
-      (range-map (cdr rs) (map-put acc (car (car rs)) (let ((hi (map-get-or acc (car (car rs)) 0))) (if (fx> hi (cdr (car rs))) hi (cdr (car rs))))))))
-
-  ;; First ascending field number covered by a reserved range (a sweep with the running maximum upper bound of the
-  ;; ranges starting at or below it, linear after sorting), or -1.
-  (def- first-reserved ((nums (list i64)) (los (list i64)) (rm (map i64 i64)) (runmax i64)) -> i64
-    (cond
-      ((null nums) -1)
-      ((and (pairp los) (fx<= (car los) (car nums)))
-       (let ((hi (map-get-or rm (car los) 0)))
-         (first-reserved nums (cdr los) rm (if (fx> hi runmax) hi runmax))))
-      ((fx>= runmax (car nums)) (car nums))
-      (t (first-reserved (cdr nums) los rm runmax))))
-
-  ;; Set of reserved field names.
-  (def- name-set ((xs (list str)) (acc (map str bool))) -> (map str bool)
-    (if (null xs) acc (name-set (cdr xs) (map-put acc (car xs) t))))
-
-  ;; Message definition outcome.
-  (data MR (MOk (md PbMsgDef) (work i64)) (MErr (e str)))
+        ((fx= kind 0) (ResolvedErr (cat where "has unknown type " (clip (rfield-tname f)))))
+        ((and (fx= label 3) (not (map-key-kind? kk)))
+         (ResolvedErr (cat where "has an invalid map key type " (clip (rfield-key f)))))
+        ((and (fx>= packed 0) (not packable))
+         (ResolvedErr (cat where "cannot be packed (only repeated scalar numeric fields can)")))
+        ((or (fx< num 1) (fx> num 536870911))
+         (ResolvedErr (cat where "has a field number outside 1..536870911")))
+        ((and (fx>= num 19000) (fx<= num 19999))
+         (ResolvedErr (cat where "uses a field number reserved for the protobuf implementation (19000..19999)")))
+        (t (ResolvedOk (make-pbfielddef name num kind label (and packable (not (fx= packed 0))) (cdr rk) kk (rfield-oneof f)) w)))))
 
   ;; Resolves and checks fields (unique numbers and names, reserved names) into a message definition.
   (def- build-fields ((names (map str i64)) (m RMsg) (rnames (map str bool)) (fs (list RField)) (byn (map i64 PbFieldDef))
-                      (byname (map str i64)) (oneofs (map i64 (list i64))) (work i64)) -> MR
+                      (byname (map str i64)) (oneofs (map i64 (list i64))) (work i64)) -> (Resolved PbMsgDef)
     (if (null fs)
-      (MOk (make-pbmsgdef (rmsg-full m) byn byname (map-keys byn) oneofs) work)
+      (ResolvedOk (make-pbmsgdef (rmsg-full m) byn byname (map-keys byn) oneofs) work)
       (match (resolve-field names (rmsg-full m) (car fs) work)
-        ((DErr e) (MErr e))
-        ((DOk fd w) (let ((num (pbfielddef-num fd))
+        ((ResolvedErr e) (ResolvedErr e))
+        ((ResolvedOk fd w) (let ((num (pbfielddef-num fd))
                         (where (cat "protobuf: schema line " (str (rfield-line (car fs))) ": field "
                                     (clip (pbfielddef-name fd)) " ")))
                     (cond
-                      ((fx> w 268435456) (MErr "protobuf: schema too complex (name resolution budget exceeded)"))
-                      ((map-has byn num) (MErr (cat where "reuses field number " (str num))))
-                      ((map-has byname (pbfielddef-name fd)) (MErr (cat where "is defined twice")))
-                      ((map-has rnames (pbfielddef-name fd)) (MErr (cat where "uses a reserved name")))
+                      ((fx> w 268435456) (ResolvedErr "protobuf: schema too complex (name resolution budget exceeded)"))
+                      ((map-has byn num) (ResolvedErr (cat where "reuses field number " (str num))))
+                      ((map-has byname (pbfielddef-name fd)) (ResolvedErr (cat where "is defined twice")))
+                      ((map-has rnames (pbfielddef-name fd)) (ResolvedErr (cat where "uses a reserved name")))
                       (t (build-fields names m rnames (cdr fs) (map-put byn num fd) (map-put byname (pbfielddef-name fd) num)
                                        (if (fx< (pbfielddef-oneof fd) 0)
                                          oneofs
@@ -2944,14 +1892,14 @@
                                        w))))))))
 
   ;; Builds and checks one message definition, then rejects fields that use reserved numbers.
-  (def- build-msg ((names (map str i64)) (m RMsg) (work i64)) -> MR
+  (def- build-msg ((names (map str i64)) (m RMsg) (work i64)) -> (Resolved PbMsgDef)
     (match (build-fields names m (name-set (rmsg-rnames m) (map)) (reverse (rmsg-fields m)) (map) (map) (map) work)
-      ((MErr e) (MErr e))
-      ((MOk md w) (let* ((rm (range-map (rmsg-rnums m) (map)))
+      ((ResolvedErr e) (ResolvedErr e))
+      ((ResolvedOk md w) (let* ((rm (range-map (rmsg-rnums m) (map)))
                        (bad (first-reserved (pbmsgdef-order md) (map-keys rm) rm 0)))
                   (if (fx< bad 0)
-                    (MOk md w)
-                    (MErr (cat "protobuf: schema line " (str (rmsg-line m)) ": message " (clip (rmsg-full m))
+                    (ResolvedOk md w)
+                    (ResolvedErr (cat "protobuf: schema line " (str (rmsg-line m)) ": message " (clip (rmsg-full m))
                                " uses reserved field number " (str bad))))))))
 
   ;; Builds every message definition into acc.
@@ -2960,8 +1908,8 @@
     (if (null ms)
       (res/Ok acc)
       (match (build-msg names (car ms) work)
-        ((MOk md w) (build-msgs names (cdr ms) (map-put acc (pbmsgdef-name md) md) w))
-        ((MErr e) (res/Err e)))))
+        ((ResolvedOk md w) (build-msgs names (cdr ms) (map-put acc (pbmsgdef-name md) md) w))
+        ((ResolvedErr e) (res/Err e)))))
 
   ;; Builds enum value maps (first name per number), checking proto3 rules: first value 0, unique names, aliases.
   (def- build-enum-values ((e REnum) (vs (list (pair str i64))) (first bool) (byn (map i64 str)) (names (map str i64)))
@@ -2988,10 +1936,10 @@
   ;; Resolves parsed declarations into a schema.
   (def- build-schema ((st PState)) -> (res/Result PbSchema str)
     (match (reg-msgs (pstate-msgs st) (add-pkg-prefixes (map) (pstate-pkg st) 0))
-      ((NErr e) (res/Err e))
-      ((NOk n1) (match (reg-enums (pstate-enums st) n1)
-                  ((NErr e) (res/Err e))
-                  ((NOk names) (match (build-msgs names (pstate-msgs st) (map) 0)
+      ((res/Err e) (res/Err e))
+      ((res/Ok n1) (match (reg-enums (pstate-enums st) n1)
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok names) (match (build-msgs names (pstate-msgs st) (map) 0)
                                  ((res/Err e) (res/Err e))
                                  ((res/Ok msgs) (match (build-enums (pstate-enums st) (map))
                                                   ((res/Err e) (res/Err e))
@@ -2999,13 +1947,9 @@
 
   ;; Parses proto3 schema text: package, messages (nested), enums, oneofs, maps, optional, packed and reserved.
   (def pb-schema-parse ((text str)) -> (res/Result PbSchema str)
-    (if (fx> (len text) 16777216)
-      (perr "schema text exceeds 16 MiB")
-      (match (lex text 0 (len text) 1 nil)
-        ((LexErr e) (res/Err e))
-        ((LexOk ts) (match (p-file ts 0 (make-pstate nil nil "" 0) t)
-                      ((PsErr e) (res/Err e))
-                      ((PsOk _ st) (build-schema st)))))))
+    (match (parse-raw text)
+      ((res/Err e) (res/Err e))
+      ((res/Ok st) (build-schema st))))
 
   ;; Full names of the schema's message types, sorted.
   (def pb-schema-message-names ((schema PbSchema)) -> (list str)
