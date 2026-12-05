@@ -1973,6 +1973,12 @@
     stbl
     (put (if (null stbl) (map) stbl) "__cur_evset" evset)))
 
+;; Attach the enclosing declaration's value type-parameter set and `!e` effect-variable set to `stbl`.
+(def xar-stbl-with-hdr-params (stbl tpset tparams)
+  (bind (_vtps evars) (xar-partition-tparams tparams)
+    (let ((evset (if (null evars) nil (xar-tparam-strs-to-set evars (map)))))
+      (xar-stbl-with-evset (xar-stbl-with-tpset stbl tpset) evset))))
+
 ;; Resolve the enclosing function's effect-variable set from the symbol table's scoped slot.
 (def xar-cur-evset (stbl)
   (if (null stbl) nil (get stbl "__cur_evset")))
@@ -2257,15 +2263,22 @@
   (and (equal tp "") (not (null evset)) (xar-bang-sym-p a)
        (has evset (string-downcase (str a)))))
 
+;; Recognize built-in Alien type constructors whose arguments must never be stripped as user effect arguments.
+(def xar-builtin-type-ctor-p ((hn str)) -> bool
+  (or (equal hn "?") (equal hn "or") (equal hn "tuple") (equal hn "values")
+      (equal hn "future") (equal hn "pid") (equal hn "list") (equal hn "vec")
+      (equal hn "pvec") (equal hn "map") (equal hn "pair") (equal hn "fn")
+      (equal hn "function") (equal hn "struct") (xar-prim-vec-head-p hn)))
+
 ;; Recognize one erased effect argument of a type application: a capability (`!io`), a capability set
-;; (`(!io !fs)`), the pure spec `()`, any `!`-symbol filling a declared `!e` slot of the applied header,
-;; or a declared effect variable applied to an unresolved (imported or external) constructor.
+;; (`(!io !fs)`), the pure spec `()` (on declared effect slots or unresolved constructors), any `!`-symbol
+;; filling a declared `!e` slot of the applied header, or a declared effect variable applied to an unresolved constructor.
 (def xar-eff-type-arg-p (a tp evset) -> bool
   (let ((tp-eff (and (stringp tp) (xar-eff-var-str-p tp))))
     (cond
       ((xar-bang-sym-p a)
        (or (xar-cap-type-arg-p a) tp-eff (xar-evset-eff-arg-p a tp evset)))
-      ((null a) tp-eff)
+      ((null a) (or tp-eff (equal tp "")))
       ((and (pairp a) (xar-proper-list-p a) (xar-all-p a xar-eff-sym-valid-p)) t)
       (t nil))))
 
@@ -2294,10 +2307,10 @@
     (t (xar-any-eff-shaped-arg-p (cdr args)))))
 
 ;; Erase effect arguments from `(Router !io)` / `(Route str i64 !io)` / `(Router ())` so every target's
-;; type parameter list carries value types only; uniqueness sigils (`!vec`, `!Node`) and the `compact`
-;; view are untouched.
+;; type parameter list carries value types only; built-in constructors, uniqueness sigils (`!vec`, `!Node`),
+;; and the `compact` view are untouched.
 (def xar-strip-eff-type-args (args hn stbl mod-ctx)
-  (if (not (xar-any-eff-shaped-arg-p args))
+  (if (or (xar-builtin-type-ctor-p hn) (not (xar-any-eff-shaped-arg-p args)))
     args
     (xar-strip-eff-args-loop args (xar-resolve-type-tparams hn stbl mod-ctx)
       (xar-cur-evset stbl) nil)))
@@ -2897,9 +2910,31 @@
     m
     (xar-tparam-strs-to-set (cdr tps) (put m (car tps) t))))
 
+;; Check whether a compound type application carries a module-qualified constructor or an effect-shaped argument
+;; (e.g. `(ExtRouter !e)`, `(ExtRouter !io)`, `(ExtRouter ())`, `(m/ExtBox i64)`) so single-field structs using
+;; imported/external parameterized types are never split into two untyped fields.
+(def xar-ext-type-app-p (ty evset) -> bool
+  (and (pairp ty) (symbolp (car ty)) (not (null (car ty))) (not (eq (car ty) t))
+       (xar-proper-list-p ty) (pairp (cdr ty))
+       (let ((hs (str (car ty))))
+         (or (fx>= (string-find hs "/" 0) 0)
+             (xar-any-eff-arg-for-evset-p (cdr ty) evset)))))
+
+;; True when any argument of a type application is a concrete capability, `()`, capability list, or active `!e`.
+(def xar-any-eff-arg-for-evset-p (args evset) -> bool
+  (cond
+    ((not (pairp args)) nil)
+    ((let ((a (car args)))
+       (or (null a)
+           (xar-cap-type-arg-p a)
+           (xar-evset-eff-arg-p a "" evset)
+           (and (pairp a) (xar-proper-list-p a) (xar-all-p a xar-eff-sym-valid-p))))
+     t)
+    (t (xar-any-eff-arg-for-evset-p (cdr args) evset))))
+
 ;; Stats vec: (vec defuns structs eff-fns sys-exec jit spawn pmap stbl io)
 ;; Normalize both `(struct S f1 f2)` and `(struct S (f1 f2))` field syntax, distinguishing a single
-;; typed field `(x i64)` from a field list.
+;; typed field `(x i64)` (including imported effect-parameterized types) from a field list.
 (def xar-struct-fields-ctx (form stbl tpset mod-ctx)
   (let ((r2 (cddr form)))
     (cond
@@ -2912,7 +2947,8 @@
            ((symbolp f0) r2)
            ((pairp f0)
             (if (and (symbolp (car f0)) (pairp (cdr f0)) (null (cddr f0))
-                     (xar-is-type-expr-ctx-p (cadr f0) stbl tpset mod-ctx))
+                     (or (xar-is-type-expr-ctx-p (cadr f0) stbl tpset mod-ctx)
+                         (xar-ext-type-app-p (cadr f0) (xar-cur-evset stbl))))
               r2
               f0))
            (t r2)))))))
@@ -2921,11 +2957,12 @@
 (def xar-struct-fields-with (form stbl tpset)
   (xar-struct-fields-ctx form stbl tpset nil))
 
-;; Extract normalized struct field specs by deriving the type-parameter set directly from the struct
-;; header.
+;; Extract normalized struct field specs by deriving the type- and effect-parameter sets from the struct header.
 (def xar-struct-fields (form stbl)
   (bind (_sym _raw tps) (xar-split-type-hdr (cadr form))
-    (xar-struct-fields-with form stbl (xar-tparam-strs-to-set tps (map)))))
+    (let* ((tpset (xar-tparam-strs-to-set (xar-value-tparams tps) (map)))
+           (stbl-tp (xar-stbl-with-hdr-params stbl tpset tps)))
+      (xar-struct-fields-with form stbl-tp tpset))))
 
 ;; Strip optional type annotations from struct/variant field specs, returning bare field name symbols.
 (def xar-field-names-loop (fields acc)
@@ -3777,8 +3814,9 @@
                (or (symbolp (cadr f)) (and (pairp (cadr f)) (symbolp (car (cadr f))))))
              (bind (_ssym sname tps) (xar-split-type-hdr (cadr f))
                (let* ((slow (string-downcase sname))
-                      (tpset (xar-tparam-strs-to-set tps (map)))
-                      (fields (xar-struct-fields-ctx f stbl tpset mod-ctx))
+                      (tpset (xar-tparam-strs-to-set (xar-value-tparams tps) (map)))
+                      (stbl-tp (xar-stbl-with-hdr-params stbl tpset tps))
+                      (fields (xar-struct-fields-ctx f stbl-tp tpset mod-ctx))
                       (fnames (xar-field-names-loop fields nil))
                       (st0
                         (if (null mod-pfx)
@@ -3986,15 +4024,37 @@
       (t (let ((hit (get stbl (cat "__lamvar_" (string-downcase (str callee))))))
            (if (null hit) -1 hit))))))
 
-;; Push every element of a form onto the length-indexed-vector scan worklist (improper tails included).
-(def xar-sized-vec-push (f stk)
+;; Push every element of a form onto the length-indexed-vector scan worklist paired with its active type-param set.
+(def xar-sized-vec-push (f tpset stk)
   (if (not (pairp f))
     stk
-    (xar-sized-vec-push (cdr f) (cons (car f) stk))))
+    (xar-sized-vec-push (cdr f) tpset (cons (cons (car f) tpset) stk))))
+
+;; Extract the enclosing declaration's value type-parameter set when a form introduces a generic header,
+;; so `(vec a 4)` inside `(def (f a) ...)` / `(struct (S a) ...)` / `(data (D a) ...)` / `(type (T a) ...)`
+;; is recognized as a length-indexed vector and emits Python's `from typing import Annotated`.
+(def xar-sized-vec-child-tpset (f cur-tpset)
+  (if (and (pairp f) (symbolp (car f)) (pairp (cdr f)))
+    (let ((hn (string-downcase (str (car f)))))
+      (cond
+        ((or (equal hn "def") (equal hn "def-") (equal hn "defun") (equal hn "defun-local"))
+         (if (xar-fn-hdr-p (cadr f))
+           (bind (_fs _fr tps) (xar-split-fn-hdr (cadr f))
+             (let ((vtps (xar-value-tparams tps)))
+               (if (null vtps) cur-tpset (xar-tparam-strs-to-set vtps (if (null cur-tpset) (map) cur-tpset)))))
+           cur-tpset))
+        ((or (equal hn "struct") (equal hn "defstruct") (equal hn "data") (equal hn "type"))
+         (if (pairp (cadr f))
+           (bind (_ts _tr tps) (xar-split-type-hdr (cadr f))
+             (let ((vtps (xar-value-tparams tps)))
+               (if (null vtps) cur-tpset (xar-tparam-strs-to-set vtps (if (null cur-tpset) (map) cur-tpset)))))
+           cur-tpset))
+        (t cur-tpset)))
+    cur-tpset))
 
 ;; Recognize a length-indexed vector annotation (`(vec T N)`, `(pvec T N)`, `(f64-vec N)`, ...), using
-;; the element type to reject value forms such as the `(vec 1 2)` vector literal.
-(def xar-sized-vec-form-p (f stbl)
+;; the element type (under the active generic `tpset`) to reject value forms such as `(vec 1 2)`.
+(def xar-sized-vec-form-p (f stbl tpset)
   (and (pairp f) (symbolp (car f)) (not (null (car f))) (not (eq (car f) t))
        (xar-proper-list-p f)
        (bind (_isb hn) (xar-strip-bang (string-downcase (str (car f))))
@@ -4003,17 +4063,22 @@
              ((xar-prim-vec-head-p hn) (fx>= (xar-prim-vec-len args) 0))
              ((or (equal hn "vec") (equal hn "pvec"))
               (and (fx>= (xar-vec-tail-len args) 0)
-                   (xar-is-type-expr-p (car args) stbl)))
+                   (xar-is-type-expr-ctx-p (car args) stbl (if (null tpset) (map) tpset) nil)))
              (t nil))))))
 
 ;; Flag programs that annotate a length-indexed vector anywhere, so the Python view imports
 ;; `Annotated` exactly when its `Annotated[list[T], N]` annotations need the name.
 (def xar-prescan-sized-vec-loop (stk stbl)
-  (cond
-    ((not (pairp stk)) stbl)
-    ((not (pairp (car stk))) (xar-prescan-sized-vec-loop (cdr stk) stbl))
-    ((xar-sized-vec-form-p (car stk) stbl) (put stbl "__has_sized_vec" t))
-    (t (xar-prescan-sized-vec-loop (xar-sized-vec-push (car stk) (cdr stk)) stbl))))
+  (if (not (pairp stk))
+    stbl
+    (let* ((it (car stk))
+           (f (car it))
+           (tpset (cdr it))
+           (rem (cdr stk)))
+      (cond
+        ((not (pairp f)) (xar-prescan-sized-vec-loop rem stbl))
+        ((xar-sized-vec-form-p f stbl tpset) (put stbl "__has_sized_vec" t))
+        (t (xar-prescan-sized-vec-loop (xar-sized-vec-push f (xar-sized-vec-child-tpset f tpset) rem) stbl))))))
 
 ;; Run the four-phase pre-scan (type headers, struct fields, variadic functions, effect/def counts)
 ;; and return the summary stats vector.
@@ -4023,7 +4088,7 @@
          (s2 (xar-prescan-type-fields-loop forms s1b (map) nil))
          (s3 (xar-prescan-varfns-loop forms s2 nil))
          (s4 (xar-prescan-lamvars-loop forms s3))
-         (s5 (xar-prescan-sized-vec-loop (list forms) s4)))
+         (s5 (xar-prescan-sized-vec-loop (list (cons forms nil)) s4)))
     (xar-prescan-top-loop-mod forms df st ef sx jt sp pm io s5 cases (map) nil)))
 
 ;; Pre-scan parsed forms using a pre-extracted raw-source declaration casing table.
@@ -8542,7 +8607,7 @@
     (let* ((kw (xar-env-kw env))
            (cname (xar-lookup-pascal-in sname-raw env stbl kw lang)))
       (bind (tvars tpset) (xar-disambig-tparams tparams kw nil)
-        (let* ((stbl-tp (xar-stbl-rust-dyn (xar-stbl-with-tpset stbl tpset) lang))
+        (let* ((stbl-tp (xar-stbl-rust-dyn (xar-stbl-with-hdr-params stbl tpset tparams) lang))
                (tgen-py (if (null tvars) "" (cat "(Generic[" (string-join tvars ", ") "])")))
                (tgen-br (if (null tvars) "" (cat "<" (string-join tvars ", ") ">")))
                (fields (xar-struct-fields-ctx form stbl-tp (if (null tpset) (map) tpset) (xar-env-to-mod-ctx env))))
@@ -9446,7 +9511,7 @@
            (kw (xar-env-kw env))
            (tname (xar-lookup-pascal-in tname-raw env stbl kw lang)))
       (bind (tvars tpset) (xar-disambig-tparams tparams kw nil)
-        (let* ((stbl-tp (xar-stbl-rust-dyn (xar-stbl-with-tpset stbl tpset) lang))
+        (let* ((stbl-tp (xar-stbl-rust-dyn (xar-stbl-with-hdr-params stbl tpset tparams) lang))
                (variants (cddr form))
                (cm (xar-env-curmod env))
                (dkey (if (null cm) tlow (cat cm "/" tlow)))
@@ -9474,7 +9539,7 @@
            (kw (xar-env-kw env))
            (cname (xar-lookup-pascal-in tname-raw env stbl kw lang)))
       (bind (tvars tpset) (xar-disambig-tparams tparams kw nil)
-        (let* ((stbl-tp (xar-stbl-rust-dyn (xar-stbl-with-tpset stbl tpset) lang))
+        (let* ((stbl-tp (xar-stbl-rust-dyn (xar-stbl-with-hdr-params stbl tpset tparams) lang))
                (rhs (xar-render-type-in target-ty lang kw env stbl-tp)))
           (cond
             ((equal lang "py")
@@ -14687,7 +14752,7 @@
       (bind (tvars tpset) (xar-disambig-tparams tparams kw t)
         (let* ((tdecl (xar-go-fmt-tparams-decl tvars nil))
                (tuse (xar-go-fmt-tparams-use tvars))
-               (stbl-tp (xar-stbl-with-tpset stbl tpset))
+               (stbl-tp (xar-stbl-with-hdr-params stbl tpset tparams))
                (fields (xar-struct-fields-ctx form stbl-tp (if (null tpset) (map) tpset) (xar-env-to-mod-ctx env))))
           (bind (fnames pnames ftypes)
             (xar-go-prep-struct-fields fields env stbl-tp kw slow tpset nil nil nil (map))
@@ -14739,7 +14804,7 @@
     (let* ((kw (xar-env-kw env))
            (tname (xar-go-lookup-pascal tname-raw env stbl kw)))
       (bind (tvars tpset) (xar-disambig-tparams tparams kw t)
-        (let* ((stbl-tp (xar-stbl-with-tpset stbl tpset))
+        (let* ((stbl-tp (xar-stbl-with-hdr-params stbl tpset tparams))
                (tdecl (xar-go-fmt-tparams-decl tvars nil))
                (vs (cddr form))
                (single-same (and (pairp vs) (null (cdr vs))
@@ -14757,7 +14822,7 @@
            (cname (xar-go-lookup-pascal tname-raw env stbl kw)))
       (bind (tvars tpset) (xar-disambig-tparams tparams kw t)
         (let* ((tdecl (xar-go-fmt-tparams-decl tvars nil))
-               (stbl-tp (xar-stbl-with-tpset stbl tpset))
+               (stbl-tp (xar-stbl-with-hdr-params stbl tpset tparams))
                (rhs (xar-go-render-type-tp (car (cddr form)) kw env stbl-tp tpset)))
           (cat "type " cname tdecl " = " rhs "\n\n"))))))
 
@@ -17709,7 +17774,9 @@
            (cm (xar-erl-env-curmod env))
            (rname (xar-erl-flat-fn-name sname-raw cm kw stbl))
            (mod-ctx (xar-env-to-mod-ctx (xar-env-with-mod (xar-env-empty "py") cm (xar-erl-env-aliases env) (xar-erl-env-unqual env))))
-           (fields (xar-struct-fields-ctx form stbl (xar-tparam-strs-to-set tparams (map)) mod-ctx))
+           (tpset (xar-tparam-strs-to-set tparams (map)))
+           (stbl-tp (xar-stbl-with-hdr-params stbl tpset tparams0))
+           (fields (xar-struct-fields-ctx form stbl-tp tpset mod-ctx))
            (fentries (xar-erl-struct-field-pairs fields kw nil))
            (fatoms (xar-erl-pair-cdrs fentries nil))
            (ann (if annotate (xar-erl-annotate-line form) ""))
@@ -17776,8 +17843,9 @@
              (cm (xar-erl-env-curmod env))
              (tatom (xar-erl-flat-fn-name tname-raw cm kw stbl))
              (tpset (xar-tparam-strs-to-set tparams (map)))
+             (stbl-tp (xar-stbl-with-hdr-params stbl tpset tparams0))
              (tvars (xar-erl-tparams-vars tparams nil))
-             (vstrs (xar-erl-data-variants-types (cddr form) env stbl tpset nil))
+             (vstrs (xar-erl-data-variants-types (cddr form) env stbl-tp tpset nil))
              (ann (if annotate (xar-erl-annotate-line form) ""))
              (rhs (if (null vstrs) "none()" (string-join vstrs " | "))))
         (cat ann doc "%% -type " tatom "(" (string-join tvars ", ") ") :: " rhs ".\n\n")))))
@@ -17971,7 +18039,7 @@
                      (xar-erl-collect-type-aliases-loop rem env stbl pos-pfx nidx builtins seen acc)
                      (xar-erl-collect-type-aliases-loop rem env stbl pos-pfx nidx builtins
                        (put seen ta-key t)
-                       (cons (vec ta-key pos-key tparams (car (cddr f)) env) acc)))))))
+                       (cons (vec ta-key pos-key tparams (car (cddr f)) env tparams0) acc)))))))
             (t
              (xar-erl-collect-type-aliases-loop rem env stbl pos-pfx nidx builtins seen acc))))))))
 
@@ -17983,11 +18051,13 @@
            (ta-key (at e 0))
            (tparams (at e 2))
            (target (at e 3))
-           (eenv (at e 4)))
+           (eenv (at e 4))
+           (tparams0 (if (fx> (len e) 5) (at e 5) tparams)))
       (if (not (has safe-set ta-key))
         (xar-erl-filter-safe-once (cdr entries) stbl safe-set next-set dropped)
-        (let ((tpset (if (null tparams) nil (xar-tparam-strs-to-set tparams (map)))))
-          (if (xar-erl-type-safe-p target eenv stbl tpset safe-set)
+        (let* ((tpset (if (null tparams) nil (xar-tparam-strs-to-set tparams (map))))
+               (stbl-tp (xar-stbl-with-hdr-params stbl tpset tparams0)))
+          (if (xar-erl-type-safe-p target eenv stbl-tp tpset safe-set)
             (xar-erl-filter-safe-once (cdr entries) stbl safe-set (put next-set ta-key t) dropped)
             (xar-erl-filter-safe-once (cdr entries) stbl safe-set next-set t)))))))
 
@@ -18018,7 +18088,7 @@
              (cm (xar-erl-env-curmod env))
              (tatom (xar-erl-flat-fn-name tname-raw cm kw stbl))
              (tpset (if (null tparams) nil (xar-tparam-strs-to-set tparams (map))))
-             (stbl-tp (xar-stbl-with-tpset stbl tpset))
+             (stbl-tp (xar-stbl-with-hdr-params stbl tpset tparams0))
              (tvars (xar-erl-alias-tparams-vars tparams target-ty nil))
              (rhs (xar-erl-render-type target-ty env stbl-tp tpset))
              (ann (if annotate (xar-erl-annotate-line form) ""))
@@ -22691,7 +22761,7 @@
         (let* ((tdecl (xar-cpp-fmt-tparams-decl-opts tvars (not was-fwd) nil))
                (tdecl-ctor (xar-cpp-fmt-tparams-decl tvars nil))
                (tuse (xar-cpp-fmt-tparams-use tvars))
-               (stbl-tp (xar-stbl-with-tpset stbl tpset))
+               (stbl-tp (xar-stbl-with-hdr-params stbl tpset tparams))
                (fields (xar-struct-fields-ctx form stbl-tp (if (null tpset) (map) tpset) (xar-env-to-mod-ctx env)))
                (bset (put (if (null box-set) (map) box-set) slow t)))
           (bind (fnames pnames ftypes)
@@ -22856,7 +22926,7 @@
            (decl-names (xar-cpp-data-decl-names vs tname cm stbl kw single-same nil))
            (was-fwd (and (not (null fwd-types)) (has fwd-types tlow))))
       (bind (tvars tpset) (xar-cpp-disambig-tparams tparams kw env stbl decl-names)
-        (let* ((stbl-tp (xar-stbl-with-tpset stbl tpset))
+        (let* ((stbl-tp (xar-stbl-with-hdr-params stbl tpset tparams))
                (tdecl-def (xar-cpp-fmt-tparams-decl-opts tvars t nil))
                (is-rec (and (not single-same) (not (null vs)) (xar-cpp-data-is-self-rec-p vs tlow)))
                (vtypes (xar-cpp-data-variant-types vs tname tvars cm stbl kw single-same nil))
@@ -22883,7 +22953,7 @@
            (cname (xar-cpp-decl-pascal tname-raw (xar-env-curmod env) stbl kw)))
       (bind (tvars tpset) (xar-cpp-disambig-tparams tparams kw env stbl (list cname))
         (let* ((tdecl (xar-cpp-fmt-tparams-decl-opts tvars t nil))
-               (stbl-tp (xar-stbl-with-tpset stbl tpset))
+               (stbl-tp (xar-stbl-with-hdr-params stbl tpset tparams))
                (rhs (xar-cpp-render-type-tp (car (cddr form)) kw env stbl-tp tpset)))
           (cat tdecl "using " cname " = " rhs ";\n\n"))))))
 
@@ -29825,13 +29895,18 @@
          "(def t9b-tag-count ((ts (vec str 3))) -> i64")))
 
 ;; Wave-T9B external-constructor fixture: `ExtRouter` and `ExtBox` are imported, so the renderer cannot resolve
-;; their headers and must still erase a declared `!e`, a concrete capability `!io`, and `!pure`, while keeping a
-;; `!Node` uniqueness argument and a real value type parameter.
+;; their headers and must still erase a declared `!e`, a concrete capability `!io`, `!pure`, and `()` across
+;; functions AND `struct`/`data`/`type` declarations (including single-field structs), while keeping `!Node`
+;; uniqueness arguments, real value type parameters, and Python's `Annotated` import for generic `(vec a 4)`.
 (def xar-st-t9b-ext-src ()
   (cat
+    "(struct (ExtBox1 !e) (r (ExtRouter !e)))\n"
+    "(data (ExtWrap !e) (MkW (r (ExtRouter !e))))\n"
+    "(type (ExtAlias !e) (ExtRouter !e))\n"
     "(def (t9b-ext-var !e) ((r (ExtRouter !e))) -> i64 !e (ExtRouter-tag r))\n"
     "(def t9b-ext-io ((r (ExtRouter !io))) -> i64 !io (ExtRouter-tag r))\n"
     "(def t9b-ext-pure ((r (ExtRouter !pure))) -> i64 (ExtRouter-tag r))\n"
+    "(def t9b-ext-empty ((r (ExtRouter ()))) -> i64 (ExtRouter-tag r))\n"
     "(def (t9b-ext-ret !e) ((r (ExtRouter !e))) -> (ExtRouter !e) !e r)\n"
     "(def (t9b-ext-val a !e) ((r (ExtBox a !e))) -> (ExtBox a !e) r)\n"
     "(def (t9b-ext-uniq !e) ((r (ExtRouter !Node))) -> i64 7)\n"))
@@ -29844,15 +29919,18 @@
     ((equal lang "compact") (bind (o _a _b _c _d) (xar-render-compact-src src forms (map)) o))
     (t (bind (o _a _b _c _d) (xar-render-program-src src forms lang nil) o))))
 
-;; Assert that an imported or external type constructor erases its effect argument on every target, so no view
-;; can name an undeclared generic parameter, while uniqueness arguments and value type parameters survive.
+;; Assert that an imported or external type constructor erases its effect argument on every target (across functions,
+;; single-field structs, data variants, and type aliases), and that generic `(vec a 4)` imports `Annotated` in Python.
 (def xar-st-t9b-ext-ok ()
   (let* ((src (xar-st-t9b-ext-src))
-         (pres (xar-parse-lisp src)))
-    (if (null (car pres))
+         (pres (xar-parse-lisp src))
+         (poly-src "(def (t9b-poly-vec a) ((v (vec a 4))) -> i64 (len v))\n")
+         (poly-pres (xar-parse-lisp poly-src)))
+    (if (or (null (car pres)) (null (car poly-pres)))
       nil
       (let* ((forms (cdr pres))
              (py (xar-st-t9b-ext-view src forms "py"))
+             (py-poly (xar-st-t9b-ext-view poly-src (cdr poly-pres) "py"))
              (js (xar-st-t9b-ext-view src forms "js"))
              (ts (xar-st-t9b-ext-view src forms "ts"))
              (rs (xar-st-t9b-ext-view src forms "rust"))
@@ -29861,26 +29939,41 @@
              (cpp-out (xar-st-t9b-ext-view src forms "cpp"))
              (cmp (xar-st-t9b-ext-view src forms "compact")))
         (and (not (xar-str-contains-p py "Extrouter[E]"))
+             (not (xar-str-contains-p py "Extrouter[Any]"))
              (not (xar-str-contains-p py "Extbox[A, E]"))
              (not (xar-str-contains-p js "Extrouter<E>"))
+             (not (xar-str-contains-p js "Extrouter<unknown>"))
              (not (xar-str-contains-p js "Extbox<A, E>"))
              (not (xar-str-contains-p ts "Extrouter<E>"))
+             (not (xar-str-contains-p ts "Extrouter<unknown>"))
              (not (xar-str-contains-p ts "<A, E>"))
              (not (xar-str-contains-p rs "Extrouter<E>"))
+             (not (xar-str-contains-p rs "Extrouter<Val>"))
              (not (xar-str-contains-p rs "<A, E>"))
              (not (xar-str-contains-p go-out "Extrouter[E]"))
+             (not (xar-str-contains-p go-out "Extrouter[any]"))
              (not (xar-str-contains-p go-out "[A any, E any]"))
              (not (xar-str-contains-p erl-out "extrouter(e())"))
+             (not (xar-str-contains-p erl-out "extrouter(any())"))
              (not (xar-str-contains-p cpp-out "Extrouter<E>"))
+             (not (xar-str-contains-p cpp-out "Extrouter<AlVal>"))
              (not (xar-str-contains-p cpp-out "typename A, typename E"))
+             (xar-has-all py-poly
+               "from typing import Annotated"
+               "def t9b_poly_vec[A](v: Annotated[list[A], 4]) -> int:")
              (xar-has-all py
+               "class ExtBox1:\n    r: Extrouter"
+               "type ExtAlias = Extrouter"
                "def t9b_ext_var(r: Extrouter) -> int:"
                "def t9b_ext_io(r: Extrouter) -> int:"
                "def t9b_ext_pure(r: Extrouter) -> int:"
+               "def t9b_ext_empty(r: Extrouter) -> int:"
                "def t9b_ext_ret(r: Extrouter) -> Extrouter:"
                "def t9b_ext_val[A](r: Extbox[A]) -> Extbox[A]:"
                "def t9b_ext_uniq(r: Extrouter[Node]) -> int:")
              (xar-has-all js
+               "/** @typedef {{ tag: \"MkW\", r: Extrouter }} ExtWrap */"
+               "/** @typedef {Extrouter} ExtAlias */"
                "/** @param {Extrouter} r @caps !e @returns {bigint} */"
                "/** @param {Extrouter} r @caps !io @returns {bigint} */"
                "/** @param {Extrouter} r @returns {bigint} */"
@@ -29888,44 +29981,69 @@
                "/** @template A @param {Extbox<A>} r @caps !e @returns {Extbox<A>} */"
                "/** @param {Extrouter<Node>} r @caps !e @returns {bigint} */")
              (xar-has-all ts
+               "export interface ExtBox1 {\n  readonly r: Extrouter;\n}"
+               "export type ExtWrap = { tag: \"MkW\"; r: Extrouter };"
+               "export type ExtAlias = Extrouter;"
                "export function t9bExtVar(r: Extrouter): bigint {"
                "export function t9bExtIo(r: Extrouter): bigint {"
                "export function t9bExtPure(r: Extrouter): bigint {"
+               "export function t9bExtEmpty(r: Extrouter): bigint {"
                "export function t9bExtRet(r: Extrouter): Extrouter {"
                "export function t9bExtVal<A>(r: Extbox<A>): Extbox<A> {"
                "export function t9bExtUniq(r: Extrouter<Node>): bigint {")
              (xar-has-all rs
+               "pub struct ExtBox1 {\n    pub r: Extrouter,\n}"
+               "pub fn make_extbox1(r: Extrouter) -> ExtBox1 {"
+               "pub enum ExtWrap {\n    MkW(Extrouter),\n}"
+               "pub type ExtAlias = Extrouter;"
                "pub fn t9b_ext_var(r: Extrouter) -> i64 {"
                "pub fn t9b_ext_io(r: Extrouter) -> i64 {"
                "pub fn t9b_ext_pure(r: Extrouter) -> i64 {"
+               "pub fn t9b_ext_empty(r: Extrouter) -> i64 {"
                "pub fn t9b_ext_ret(r: Extrouter) -> Extrouter {"
                "pub fn t9b_ext_val<A>(r: Extbox<A>) -> Extbox<A> {"
                "pub fn t9b_ext_uniq(r: Extrouter<Node>) -> i64 {")
              (xar-has-all go-out
+               "type ExtBox1 struct {\n\tR Extrouter\n}"
+               "func makeExtbox1(r Extrouter) ExtBox1 {"
+               "type ExtAlias = Extrouter"
                "func t9bExtVar(r Extrouter) int64 {"
                "func t9bExtIo(r Extrouter) int64 {"
                "func t9bExtPure(r Extrouter) int64 {"
+               "func t9bExtEmpty(r Extrouter) int64 {"
                "func t9bExtRet(r Extrouter) Extrouter {"
                "func t9bExtVal[A any](r Extbox[A]) Extbox[A] {"
                "func t9bExtUniq(r Extrouter[Node]) int64 {")
              (xar-has-all erl-out
+               "make_extbox1(R) -> #extbox1{r = R}."
+               "%% -type extwrap() :: {mkw, extrouter()}."
+               "%% -type extalias() :: extrouter()."
                "% -spec t9b_ext_var(extrouter()) -> integer()."
                "% -spec t9b_ext_io(extrouter()) -> integer()."
                "% -spec t9b_ext_pure(extrouter()) -> integer()."
+               "% -spec t9b_ext_empty(extrouter()) -> integer()."
                "% -spec t9b_ext_ret(extrouter()) -> extrouter()."
                "% -spec t9b_ext_val(extbox(A)) -> extbox(A)."
                "% -spec t9b_ext_uniq(extrouter(node())) -> integer().")
              (xar-has-all cpp-out
+               "struct ExtBox1 {\n  Extrouter r;\n};"
+               "[[nodiscard]] inline ExtBox1 make_extbox1(Extrouter r) {"
+               "using ExtAlias = Extrouter;"
                "[[nodiscard]] int64_t t9b_ext_var(Extrouter r) {"
                "[[nodiscard]] int64_t t9b_ext_io(Extrouter r) {"
                "[[nodiscard]] int64_t t9b_ext_pure(Extrouter r) {"
+               "[[nodiscard]] int64_t t9b_ext_empty(Extrouter r) {"
                "[[nodiscard]] Extrouter t9b_ext_ret(Extrouter r) {"
                "[[nodiscard]] Extbox<A> t9b_ext_val(Extbox<A> r) {"
                "[[nodiscard]] int64_t t9b_ext_uniq([[maybe_unused]] Extrouter<Node> r) {")
              (xar-has-all cmp
+               "(struct (ExtBox1 !e) (r (ExtRouter !e)))"
+               "(data (ExtWrap !e) (MkW (r (ExtRouter !e))))"
+               "(type (ExtAlias !e) (ExtRouter !e))"
                "(def (t9b-ext-var !e) ((r (ExtRouter !e))) -> i64 !e (ExtRouter-tag r))"
                "(def t9b-ext-io ((r (ExtRouter !io))) -> i64 !io (ExtRouter-tag r))"
                "(def t9b-ext-pure ((r (ExtRouter !pure))) -> i64 (ExtRouter-tag r))"
+               "(def t9b-ext-empty ((r (ExtRouter ()))) -> i64 (ExtRouter-tag r))"
                "(def (t9b-ext-ret !e) ((r (ExtRouter !e))) -> (ExtRouter !e) !e r)"
                "(def (t9b-ext-val a !e) ((r (ExtBox a !e))) -> (ExtBox a !e) r)"
                "(def (t9b-ext-uniq !e) ((r (ExtRouter !Node))) -> i64 7)"))))))

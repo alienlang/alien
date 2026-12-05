@@ -342,12 +342,171 @@
 ;; Main
 ;; ============================================================================
 
+;; Flip bit b (0..7) of byte i.
+(def- flip-bit-at ((s str) (i i64) (b i64)) -> str
+  (cat (sub s 0 i) (bytes-byte (fxxor (byte s i) (fxshl 1 b))) (sub s (fx+ i 1) (len s))))
+
+;; Assert that thunk traps under xa-try (used for counter-wraparound and malformed-size rejection).
+(def- assert-err ((label str) (th (fn () str))) -> bool !try
+  (let ((r (xa-try th)))
+    (assert-ok (cat label " must error") (not (eq (at r 0) 'ok)))))
+
+;; Verify all 128 single-bit tag flips on both AEADs reject authentication.
+(def- test-all-tag-bits ((k16 str) (k32 str) (iv str) (aad str) (gc str) (cc str) (base i64) (bit i64)) -> bool
+  (if (fx>= bit 128) t
+    (let ((bi (fx+ base (fxshr bit 3))) (sh (fxand bit 7)))
+      (assert-ok (cat "gcm tag bit " (str bit)) (null (tls/aes128-gcm-decrypt k16 iv aad (flip-bit-at gc bi sh))))
+      (assert-ok (cat "cc tag bit " (str bit)) (null (tls/aead-decrypt k32 iv aad (flip-bit-at cc bi sh))))
+      (test-all-tag-bits k16 k32 iv aad gc cc base (fx+ bit 1)))))
+
+;; Test one non-aligned (aad-len, pt-len) pair across both AEADs (round-trip + AAD/CT tamper).
+(def- test-aead-pair ((k16 str) (k32 str) (iv str) (al i64) (pl i64)) -> bool
+  (let* ((aad (prand (cat "w-aad-" (str al)) al))
+         (pt (prand (cat "w-pt-" (str pl)) pl))
+         (gc (tls/aes128-gcm-encrypt k16 iv aad pt))
+         (cc (tls/aead-encrypt k32 iv aad pt))
+         (lbl (cat "pair " (str al) "x" (str pl))))
+    (assert-eq (cat lbl " gcm") (need "gcm pair" (tls/aes128-gcm-decrypt k16 iv aad gc)) pt)
+    (assert-eq (cat lbl " cc") (need "cc pair" (tls/aead-decrypt k32 iv aad cc)) pt)
+    (if (fx> al 0)
+      (and (assert-ok (cat lbl " gcm aad") (null (tls/aes128-gcm-decrypt k16 iv (flip-at aad (fx- al 1)) gc)))
+           (assert-ok (cat lbl " cc aad") (null (tls/aead-decrypt k32 iv (flip-at aad (fx- al 1)) cc))))
+      t)))
+
+;; Walk the inner PT lengths for one AAD length.
+(def- test-aead-pt-loop ((k16 str) (k32 str) (iv str) (al i64) (pls (list i64))) -> bool
+  (if (null pls) t
+    (and (test-aead-pair k16 k32 iv al (car pls)) (test-aead-pt-loop k16 k32 iv al (cdr pls)))))
+
+;; Walk every (aad-len, pt-len) pair in the non-aligned block-boundary matrix.
+(def- test-aead-matrix ((k16 str) (k32 str) (iv str) (als (list i64)) (pls (list i64))) -> bool
+  (if (null als) t
+    (and (test-aead-pt-loop k16 k32 iv (car als) pls) (test-aead-matrix k16 k32 iv (cdr als) pls))))
+
+;; Verify every Wycheproof low-order X25519 u-coordinate maps to 32 zero bytes under scalar k.
+(def- test-x25519-low-order ((k str) (pts (list str)) (z32 str)) -> bool
+  (if (null pts) t
+    (and (assert-eq "x25519 low-order" (tls/x25519-scalarmult k (hex (car pts))) z32)
+         (test-x25519-low-order k (cdr pts) z32))))
+
+;; Wycheproof / RFC 7748 / RFC 8032 / RFC 8439 / NIST CAVP adversarial crypto edge suite:
+;; Karatsuba GHASH mod-3 masks, non-aligned AAD x PT matrix (0..65 incl. 31/32/33), all 128 tag-bit flips,
+;; padding/boundary confusion, ChaCha20 max-counter wraparound rejection, Poly1305 2^130-5 carry cascade,
+;; X25519 low-order/non-canonical/2^255-19 carry & twist vectors, and Ed25519 S>=L/torsion rejection.
+(def- test-wycheproof-edges () -> bool (!io !try)
+  (print "[Wycheproof / RFC 7748 / RFC 8032 / Counter & Carry Edges]")
+  (let* ((k16 (sub (sha256 "t53-w-k16") 0 16))
+         (k32 (sha256 "t53-w-k32"))
+         (iv (sub (sha256 "t53-w-iv") 0 12))
+         (lens (list 0 1 15 16 17 31 32 33 63 64 65))
+         ;; Karatsuba GHASH mod-3 mask and all-FF vectors (cross-checked against OpenSSL 3.5.9)
+         (km3 (hex "492492499249249224924924ffffffff"))
+         (ivm3 (hex "55555555aaaaaaaa80000001"))
+         (aadm3 (hex "492492499249249224924924ffffffffff"))
+         (ptm3 (hex "9249249249249249ffffffff249249249249249249249249ffffffff2492492480"))
+         (ff16 (repeat-str (bytes-byte 255) 16 nil))
+         (ff12 (repeat-str (bytes-byte 255) 12 nil))
+         (ff31 (repeat-str (bytes-byte 255) 31 nil))
+         (g-pad (tls/aes128-gcm-encrypt k16 iv "a" "b"))
+         (c-pad (tls/aead-encrypt k32 iv "a" "b"))
+         (g-sw (tls/aes128-gcm-encrypt k16 iv "ab" "cd"))
+         (c-sw (tls/aead-encrypt k32 iv "ab" "cd"))
+         (aad19 (prand "t53-tag-aad" 19))
+         (pt37 (prand "t53-tag-pt" 37))
+         (g37 (tls/aes128-gcm-encrypt k16 iv aad19 pt37))
+         (c37 (tls/aead-encrypt k32 iv aad19 pt37))
+         ;; ChaCha20 max-counter 0xFFFFFFFF / 0xFFFFFFFE & wraparound
+         (kcc (hex "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"))
+         (ncc (hex "000000000000004a00000000"))
+         (z64 (repeat-str (bytes-byte 0) 64 nil))
+         (z128 (repeat-str (bytes-byte 0) 128 nil))
+         ;; Poly1305 2^130-5 carry cascade (r = 1, s = 0xff..ff)
+         (pk1 (cat (bytes-byte 1) (repeat-str (bytes-byte 0) 15 nil) ff16))
+         (z48 (repeat-str (bytes-byte 0) 48 nil))
+         ;; X25519 RFC 7748 + 12 Wycheproof low-order points + 2^255-19 carry + twist
+         (alice (hex "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a"))
+         (apub (hex "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"))
+         (z32 (repeat-str (bytes-byte 0) 32 nil))
+         (u18 (hex "359668d79a67267a57ffef8f0f4a9882a7c0e3122cb1999c5626346383f9f811"))
+         ;; Ed25519 RFC 8032 + malleability & torsion rejection
+         (ed-pub (hex "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"))
+         (ed-sig (hex (cat "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155"
+                           "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"))))
+    (assert-eq "gcm mod-3 mask" (tls/aes128-gcm-encrypt km3 ivm3 aadm3 ptm3)
+      (hex "77fbcf8ff050086489ed7b19a28d533024fbb2a30ee5ca9c608b43f33c737fc5c3bf711380d3aaca26f761b6be67025765"))
+    (assert-eq "gcm all-FF" (tls/aes128-gcm-encrypt ff16 ff12 ff31 ff31)
+      (hex "24dbabc805b581d56aa17e2902c046c9c36cfb7b8b7c6b4c2a9717f6aed2b5cb55c34c69bce6d9b5c19b9f41995edc"))
+    (test-aead-matrix k16 k32 iv lens lens)
+    (test-all-tag-bits k16 k32 iv aad19 g37 c37 37 0)
+    (assert-ok "gcm pad confuse" (null (tls/aes128-gcm-decrypt k16 iv (cat "a" (bytes-byte 0)) g-pad)))
+    (assert-ok "cc pad confuse" (null (tls/aead-decrypt k32 iv (cat "a" (bytes-byte 0)) c-pad)))
+    (assert-ok "gcm boundary swap" (null (tls/aes128-gcm-decrypt k16 iv "abc" (sub g-sw 1 (len g-sw)))))
+    (assert-ok "cc boundary swap" (null (tls/aead-decrypt k32 iv "abc" (sub c-sw 1 (len c-sw)))))
+    (assert-eq "cc max ctr block" (tls/chacha20-block kcc 4294967295 ncc)
+      (hex (cat "6d29da5bd16a472910e8c0bdb47edfc8499c3222cc168d3721747fc2b21266d9"
+                "f15c8339f10f354d16cc9b8e118eb182bf858ce5718fa4e76389ea4eb50a9475")))
+    (assert-eq "cc max ctr stream 64" (tls/chacha20-encrypt kcc 4294967295 ncc z64)
+      (tls/chacha20-block kcc 4294967295 ncc))
+    (assert-eq "cc max-1 ctr stream 128" (tls/chacha20-encrypt kcc 4294967294 ncc z128)
+      (cat (hex (cat "143d2a137837a2a369b90769dd68f5ae394a28786b03f80c2a1e8d3d1ebdf4f0"
+                     "181e597e89f42939e94c717d60b681d34cf82dda79827ab2455b13428e525fd9"))
+           (tls/chacha20-block kcc 4294967295 ncc)))
+    (assert-err "cc ctr wrap 65" (lambda () (tls/chacha20-encrypt kcc 4294967295 ncc (cat z64 "x"))))
+    (assert-err "cc ctr wrap 129" (lambda () (tls/chacha20-encrypt kcc 4294967294 ncc (cat z128 "x"))))
+    (assert-err "cc ctr neg" (lambda () (tls/chacha20-block kcc -1 ncc)))
+    (assert-err "cc ctr 2^32" (lambda () (tls/chacha20-block kcc 4294967296 ncc)))
+    (assert-eq "poly 2^130-6" (tls/poly1305-mac pk1 (cat z48 (hex "faffffffffffffffffffffffffffffff")))
+      (hex "feffffffffffffffffffffffffffffff"))
+    (assert-eq "poly 2^130-5" (tls/poly1305-mac pk1 (cat z48 (hex "fbffffffffffffffffffffffffffffff")))
+      (hex "ffffffffffffffffffffffffffffffff"))
+    (assert-eq "poly 2^130-4" (tls/poly1305-mac pk1 (cat z48 (hex "fcffffffffffffffffffffffffffffff")))
+      (hex "00000000000000000000000000000000"))
+    (assert-eq "poly 2^130" (tls/poly1305-mac pk1 (cat (repeat-str (bytes-byte 0) 16 nil) z48))
+      (hex "04000000000000000000000000000000"))
+    (assert-eq "poly 2^130+1" (tls/poly1305-mac pk1 (cat (bytes-byte 1) (repeat-str (bytes-byte 0) 15 nil) z48))
+      (hex "05000000000000000000000000000000"))
+    (assert-eq "x25519 rfc7748 6.1" (tls/x25519-base alice) apub)
+    (assert-eq "x25519 u=2^255-1==18"
+      (tls/x25519-scalarmult alice (hex "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f")) u18)
+    (assert-eq "x25519 u=2^256-1==18"
+      (tls/x25519-scalarmult alice (hex "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff")) u18)
+    (assert-eq "x25519 twist u=2"
+      (tls/x25519-scalarmult alice (cat (bytes-byte 2) (repeat-str (bytes-byte 0) 31 nil)))
+      (hex "e80c0be9d3a1c5d71edd6316e8c9115ca35397cd47109bd38e32864f1adecf4d"))
+    (test-x25519-low-order alice
+      (list "0000000000000000000000000000000000000000000000000000000000000000"
+            "0100000000000000000000000000000000000000000000000000000000000000"
+            "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800"
+            "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157"
+            "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+            "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+            "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+            "0000000000000000000000000000000000000000000000000000000000000080"
+            "0100000000000000000000000000000000000000000000000000000000000080"
+            "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+            "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+            "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff")
+      z32)
+    (assert-eq "ed25519 rfc8032-1 sign"
+      (tls/ed25519-sign (hex "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60") "") ed-sig)
+    (assert-ok "ed25519 rfc8032-1 verify" (tls/ed25519-verify ed-pub "" ed-sig))
+    (assert-ok "ed25519 S=L reject"
+      (not (tls/ed25519-verify ed-pub ""
+             (cat (sub ed-sig 0 32) (hex "edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010")))))
+    (assert-ok "ed25519 torsion pub reject"
+      (not (tls/ed25519-verify (hex "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a") "" ed-sig)))
+    (assert-ok "ed25519 noncanon y=p reject"
+      (not (tls/ed25519-verify (hex "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f") "" ed-sig)))
+    (print "  Karatsuba masks, 121-pair AADxPT matrix, 128 tag bits, ctr wrap, Poly1305 2^130-5, X25519 12 low-order/carry, Ed25519: PASS")
+    t))
+
 ;; Run all vectors, edge cases and throughput reports.
 (def xa-cli-main () -> i64 (!io !fs-ro !actors !dyn !try)
   (test-rfc8439)
   (test-gcm-nist)
   (test-sha256)
   (test-edges)
+  (test-wycheproof-edges)
   (bench-crypto)
   (bench-live)
   (print "PASS t53_acr_tls_crypto_perf")
