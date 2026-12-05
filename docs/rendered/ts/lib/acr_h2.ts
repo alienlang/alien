@@ -1771,9 +1771,10 @@ export namespace acr_h2 {
   /**
    * Actor loop backing a closure-based pluggable H2Transport; only the owns-close actor invokes cfn
    * so the underlying descriptor is closed exactly once.
+   * The !e parameter publishes the closures' capabilities, so each call is statically effect-checked.
    */
   // local
-  /** @caps (!io !actors !dyn) */
+  /** @caps (!io !actors !e) */
   function h2ClosureTrLoop(rfn: ((a0: bigint, a1: bigint) => string | null), wfn: ((a0: string, a1: bigint) => bigint | null), cfn: (() => boolean), ownsClose: boolean): string {
     const tself = self();
     const __xar_msg = recv(); // recv-match
@@ -1800,7 +1801,7 @@ export namespace acr_h2 {
   }
 
   /** Construct a full-duplex pluggable H2Transport from read, write, and close closures (e.g. TLS 1.3 ALPN h2). */
-  /** @caps (!io !actors !dyn) */
+  /** @caps (!io !actors !e) */
   export function acrH2MakeTransport(rfn: ((a0: bigint, a1: bigint) => string | null), wfn: ((a0: string, a1: bigint) => bigint | null), cfn: (() => boolean)): H2Transport {
     const rActor = spawn(
       (() => {

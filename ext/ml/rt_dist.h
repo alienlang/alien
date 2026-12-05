@@ -768,7 +768,7 @@ static bool dist_nccl_preflight(RtState *st, RtDistGroup *pg, const DistPrefligh
     uint64_t h = 0;
     int slot = rt_alloc_slot(st, DT_U8, (int64_t)(rec * (size_t)W), &h, errbuf, errsz);
     if (slot < 0) {
-        rt_dist_abort_group(pg);
+        rt_nccl_abort_comm(pg);
         strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM");
         return false;
     }
@@ -779,7 +779,7 @@ static bool dist_nccl_preflight(RtState *st, RtDistGroup *pg, const DistPrefligh
     if (s->is_cuda) {
         if (st->cu.cuMemcpyHtoD_v2((CUdeviceptr)(uintptr_t)mine, local, rec) != CUDA_SUCCESS) {
             rt_free_slot_idx(st, slot);
-            rt_dist_abort_group(pg);
+            rt_nccl_abort_comm(pg);
             strcpy(errcode, "ERR_CUDA");
             snprintf(errbuf, errsz, "cuMemcpyHtoD_v2 failed for NCCL preflight");
             return false;
@@ -790,7 +790,7 @@ static bool dist_nccl_preflight(RtState *st, RtDistGroup *pg, const DistPrefligh
     CUstream stream = st->is_cuda ? st->cu.stream : NULL;
     if (g_nccl.ncclAllGather(mine, base, rec, ncclUint8, pg->nccl_comm, stream) != ncclSuccess) {
         rt_free_slot_idx(st, slot);
-        rt_dist_abort_group(pg);
+        rt_nccl_abort_comm(pg);
         strcpy(errcode, "ERR_DIST_NCCL");
         snprintf(errbuf, errsz, "NCCL preflight all-gather failed");
         return false;
@@ -802,7 +802,7 @@ static bool dist_nccl_preflight(RtState *st, RtDistGroup *pg, const DistPrefligh
     if (s->is_cuda) {
         if (st->cu.cuMemcpyDtoH_v2(all, s->dev_ptr, rec * (size_t)W) != CUDA_SUCCESS) {
             rt_free_slot_idx(st, slot);
-            rt_dist_abort_group(pg);
+            rt_nccl_abort_comm(pg);
             strcpy(errcode, "ERR_CUDA");
             snprintf(errbuf, errsz, "cuMemcpyDtoH_v2 failed for NCCL preflight");
             return false;
@@ -817,7 +817,7 @@ static bool dist_nccl_preflight(RtState *st, RtDistGroup *pg, const DistPrefligh
             p->op_code != local->op_code || p->meta2 != local->meta2 ||
             p->meta3 != local->meta3 || p->meta1 < 0 ||
             (check_meta1 && p->meta1 != local->meta1)) {
-            rt_dist_abort_group(pg);
+            rt_nccl_abort_comm(pg);
             strcpy(errcode, "ERR_DIST_SCHEDULE_MISMATCH");
             snprintf(errbuf, errsz, "collective schedule mismatch with rank %d (seq=%" PRId64 " vs %" PRId64
                      ", op=%d vs %d, numel=%" PRId64 " vs %" PRId64 ")", i, local->seq_num, p->seq_num,
@@ -1332,7 +1332,7 @@ static bool rt_dist_allreduce(RtState *st, int pg_id, int64_t seq_num, const cha
             return false;
         }
         if (g_nccl.ncclAllReduce(sb, rb, (size_t)in->numel, ndt, nop, pg->nccl_comm, stream) != ncclSuccess) {
-            rt_dist_abort_group(pg);
+            rt_nccl_abort_comm(pg);
             rt_free_slot_idx(st, out_slot);
             strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_DIST_NCCL");
             snprintf(errbuf, errsz, "ncclAllReduce failed");
@@ -1696,7 +1696,7 @@ static bool rt_dist_reducescatter(RtState *st, int pg_id, int64_t seq_num, const
             return true;
         }
         if (g_nccl.ncclReduceScatter(sb, rb, (size_t)my_numel, ndt, nop, pg->nccl_comm, stream) != ncclSuccess) {
-            rt_dist_abort_group(pg);
+            rt_nccl_abort_comm(pg);
             rt_free_slot_idx(st, out_slot);
             strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_DIST_NCCL");
             snprintf(errbuf, errsz, "ncclReduceScatter failed");
@@ -1891,7 +1891,7 @@ static bool rt_dist_broadcast(RtState *st, int pg_id, int64_t seq_num, int src_r
             return false;
         }
         if (g_nccl.ncclBroadcast(sb, rb, (size_t)in->numel, ndt, src_rank, pg->nccl_comm, stream) != ncclSuccess) {
-            rt_dist_abort_group(pg);
+            rt_nccl_abort_comm(pg);
             rt_free_slot_idx(st, out_slot);
             strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_DIST_NCCL");
             snprintf(errbuf, errsz, "ncclBroadcast failed");
@@ -1995,7 +1995,7 @@ static bool rt_dist_barrier(RtState *st, int pg_id, int64_t seq_num,
         uint64_t bh = 0;
         int bslot = rt_alloc_slot(st, DT_I32, 1, &bh, errbuf, errsz);
         if (bslot < 0) {
-            rt_dist_abort_group(pg);
+            rt_nccl_abort_comm(pg);
             strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM");
             return false;
         }
@@ -2004,14 +2004,14 @@ static bool rt_dist_barrier(RtState *st, int pg_id, int64_t seq_num,
         CUstream bstream = (st && st->is_cuda) ? st->cu.stream : NULL;
         if (bs->is_cuda && st->cu.cuMemsetD32Async(bs->dev_ptr, 0u, 1, bstream) != CUDA_SUCCESS) {
             rt_free_slot_idx(st, bslot);
-            rt_dist_abort_group(pg);
+            rt_nccl_abort_comm(pg);
             strcpy(errcode, "ERR_CUDA");
             snprintf(errbuf, errsz, "failed to zero CUDA barrier buffer");
             return false;
         }
         if (g_nccl.ncclAllReduce(bbuf, bbuf, 1, ncclInt32, ncclSum, pg->nccl_comm, bstream) != ncclSuccess) {
             rt_free_slot_idx(st, bslot);
-            rt_dist_abort_group(pg);
+            rt_nccl_abort_comm(pg);
             strcpy(errcode, "ERR_DIST_NCCL");
             snprintf(errbuf, errsz, "ncclAllReduce barrier failed");
             return false;
@@ -2051,6 +2051,7 @@ static bool rt_dist_all_to_all_v(RtState *st, int pg_id, int64_t seq_num,
                                  const int64_t *send_splits,
                                  const int64_t *recv_splits,
                                  uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
+    if (dist_reject_capture(st, errcode, errbuf, errsz)) return false;
     RtDistGroup *pg = rt_dist_get_group(pg_id, errcode, errbuf, errsz);
     if (!pg) return false;
     RtSlot *in = rt_lookup_handle(st, in_h);
@@ -2127,6 +2128,12 @@ static bool rt_dist_all_to_all_v(RtState *st, int pg_id, int64_t seq_num,
     RtSlot *out = &st->slots[out_slot];
 
     if (pg->is_nccl) {
+        DistPreflight npf = { pg_id, 6, seq_num, 0, (int32_t)in->dtype, 0 };
+        if (!dist_nccl_preflight(st, pg, &npf, false, NULL, errcode, errbuf, errsz)) {
+            rt_free_slot_idx(st, out_slot); *out_h = 0;
+            if (st->poisoned) strcpy(errcode, "ERR_SESSION_POISONED");
+            return false;
+        }
         const uint8_t *sb = in->is_cuda ? (const uint8_t *)(uintptr_t)in->dev_ptr : (const uint8_t *)in->host_ptr;
         uint8_t *rb = out->is_cuda ? (uint8_t *)(uintptr_t)out->dev_ptr : (uint8_t *)out->host_ptr;
         CUstream stream = (st && st->is_cuda) ? st->cu.stream : NULL;
@@ -2143,17 +2150,14 @@ static bool rt_dist_all_to_all_v(RtState *st, int pg_id, int64_t seq_num,
             nr = (first_err != ncclSuccess) ? first_err : end_err;
         }
         if (nr != ncclSuccess) {
-            rt_dist_abort_group(pg);
+            rt_nccl_abort_comm(pg);
             rt_free_slot_idx(st, out_slot); *out_h = 0;
             strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_DIST_NCCL");
             snprintf(errbuf, errsz, "NCCL all_to_all_v failed");
             return false;
         }
-        if (st->is_cuda && rt_cuda_sync(st) != CUDA_SUCCESS) {
-            rt_dist_abort_group(pg);
+        if (!dist_nccl_wait(st, pg, "NCCL all_to_all_v", errcode, errbuf, errsz)) {
             rt_free_slot_idx(st, out_slot); *out_h = 0;
-            strcpy(errcode, "ERR_SESSION_POISONED");
-            snprintf(errbuf, errsz, "cuStreamSynchronize failed after NCCL all_to_all_v");
             return false;
         }
         return true;
@@ -2302,6 +2306,7 @@ static bool rt_dist_all_to_all_v(RtState *st, int pg_id, int64_t seq_num,
 /* Equal-split AllToAll (divides numel evenly across W ranks). */
 static bool rt_dist_all_to_all(RtState *st, int pg_id, int64_t seq_num, uint64_t in_h,
                                uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
+    if (dist_reject_capture(st, errcode, errbuf, errsz)) return false;
     RtDistGroup *pg = rt_dist_get_group(pg_id, errcode, errbuf, errsz);
     if (!pg) return false;
     RtSlot *in = rt_lookup_handle(st, in_h);

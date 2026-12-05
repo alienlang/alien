@@ -1031,7 +1031,9 @@ func xaBeX64RtFixedArity2(rtName any) any {
 			return 1
 		} else if alEqual(rtName, "rt_ffi_free_buf") {
 			return 2
-		} else if (alEqual(rtName, "rt_fbip_vec_set") || alEqual(rtName, "rt_fbip_map_put")) {
+		} else if (alEqual(rtName, "rt_fbip_vec_set") ||
+			alEqual(rtName, "rt_fbip_map_put") ||
+			alEqual(rtName, "rt_fbip_ffi_read_f64_vec_into")) {
 			return 3
 		} else {
 			return -1
@@ -36399,6 +36401,8 @@ func xaBeX64EmitExportCTrampWin64(cSym any, alienFn any, params any, retTy any) 
 	tcOffs := []any{208, 63392, 320, 504, 344, 352, 360, 376, 384, 392, 65496, 200, 216, 224, 70064}
 	lFail := alCat(".Ltramp_fail_", cSym)
 	lCatch := alCat(".Ltramp_catch_", cSym)
+	lClrIn := alCat(".Ltramp_clrin_", cSym)
+	lClrEx := alCat(".Ltramp_clrex_", cSym)
 	a0 := xaBeX64Win64SaveXmms(
 		6,
 		[]any{
@@ -36455,12 +36459,16 @@ func xaBeX64EmitExportCTrampWin64(cSym any, alienFn any, params any, retTy any) 
 		__th_3 := alCons([]any{150, 320, 3}, __th_2)
 		__th_4 := alCons([]any{150, 200, 0}, __th_3)
 		__th_5 := alCons([]any{150, 224, 0}, __th_4)
-		__th_6 := alCons([]any{150, 70048, 0}, __th_5)
-		__th_7 := alCons([]any{71, 344, 5}, __th_6)
-		__th_8 := alCons([]any{71, 352, 4}, __th_7)
-		__th_9 := alCons([]any{15, 11, lCatch}, __th_8)
-		__th_10 := alCons([]any{71, 360, 11}, __th_9)
-		return xaBeX64TrampCatchBarrierOnto(cSym, __th_10)
+		__th_6 := alCons([]any{70, 11, 70048}, __th_5)
+		__th_7 := alCons([]any{28, 11, 11}, __th_6)
+		__th_8 := alCons([]any{5, "e", lClrIn}, __th_7)
+		__th_9 := alCons([]any{9, "rt_ffi_clear_last_err"}, __th_8)
+		__th_10 := alCons([]any{0, lClrIn}, __th_9)
+		__th_11 := alCons([]any{71, 344, 5}, __th_10)
+		__th_12 := alCons([]any{71, 352, 4}, __th_11)
+		__th_13 := alCons([]any{15, 11, lCatch}, __th_12)
+		__th_14 := alCons([]any{71, 360, 11}, __th_13)
+		return xaBeX64TrampCatchBarrierOnto(cSym, __th_14)
 	}()
 	a5 := xaBeX64TrampMarshalArgsWin64(params, 0, outerOff, a4)
 	a6 := xaBeX64TrampLoadAlienArgs(0, nparams, a5)
@@ -36478,13 +36486,17 @@ func xaBeX64EmitExportCTrampWin64(cSym any, alienFn any, params any, retTy any) 
 	a10 := xaBeX64TrampRestoreTc(tcOffs, 0, baseOff, a9)
 	a11 := func() any {
 		__th_1 := a10
-		__th_2 := alCons([]any{150, 70048, 0}, __th_1)
-		__th_3 := alCons([]any{71, 70016, 12}, __th_2)
-		__th_4 := alCons([]any{71, 70024, 13}, __th_3)
-		__th_5 := alCons([]any{70, 11, 70040}, __th_4)
-		__th_6 := alCons([]any{12, 11, 1}, __th_5)
-		__th_7 := alCons([]any{71, 70040, 11}, __th_6)
-		return alCons([]any{2, 10, 5, outerOff}, __th_7)
+		__th_2 := alCons([]any{70, 11, 70048}, __th_1)
+		__th_3 := alCons([]any{28, 11, 11}, __th_2)
+		__th_4 := alCons([]any{5, "e", lClrEx}, __th_3)
+		__th_5 := alCons([]any{9, "rt_ffi_clear_last_err"}, __th_4)
+		__th_6 := alCons([]any{0, lClrEx}, __th_5)
+		__th_7 := alCons([]any{71, 70016, 12}, __th_6)
+		__th_8 := alCons([]any{71, 70024, 13}, __th_7)
+		__th_9 := alCons([]any{70, 11, 70040}, __th_8)
+		__th_10 := alCons([]any{12, 11, 1}, __th_9)
+		__th_11 := alCons([]any{71, 70040, 11}, __th_10)
+		return alCons([]any{2, 10, 5, outerOff}, __th_11)
 	}()
 	a12 := func() any {
 		if alEqual(retTy, "void") {

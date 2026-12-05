@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 54 fns, 0 structs | 8 effectful]
+% [Alien pure view (erlang) | 55 fns, 0 structs | 8 effectful]
 -module(alien_mod).
--export([xa_acr_a64_manifest_for/2, xa_acr_a64_manifest/1, xa_acr_verify_post_ra_cfg_a64_opts/3, xa_acr_verify_post_ra_cfg_a64/2, xa_acr_a64_par_compile_user_chunk/1, xa_acr_compile_user_forms_a64/3, xa_acr_compile_a64_elf_packed/1, xa_acr_compile_a64_elf_o2_packed/1, xa_acr_compile_a64_elf_coop_packed/1, xa_acr_compile_a64_obj_td/7, xa_acr_compile_a64_obj_cli/0, xa_acr_selftest_a64/0]).
+-export([xa_acr_a64_manifest_for/2, xa_acr_a64_manifest/1, xa_acr_verify_post_ra_cfg_a64_opts/3, xa_acr_verify_post_ra_cfg_a64/2, xa_acr_a64_par_compile_user_chunk/1, xa_acr_compile_user_forms_a64/3, xa_acr_compile_a64_elf_packed/1, xa_acr_compile_a64_elf_o2_packed/1, xa_acr_compile_a64_elf_coop_packed/1, xa_acr_a64_check_obj_target/1, xa_acr_compile_a64_obj_td/7, xa_acr_compile_a64_obj_cli/0, xa_acr_selftest_a64/0]).
 
 %% Compare AArch64 labels in place, as on x86-64.
 % local
@@ -1250,24 +1250,30 @@ xa_acr_a64_obj_compile_user(Funcs, FnLblMap, DataMap, Cmod, PreemptP, RaTgt, SvM
             end
     end.
 
+%% Validate and resolve a target descriptor for AArch64 ACR .o emission, rejecting Android and non-AArch64 targets.
+xa_acr_a64_check_obj_target(Td) ->
+    Td1 = case is_list(Td) of
+        true -> xa_tgt_lookup(Td);
+        false -> Td
+    end,
+    case (Td1 =:= nil orelse Td1 =:= []) of
+        true -> error(("acr-compile-a64-obj: unknown target: " ++ al_str(Td)));
+        false -> case (not (xa_tgt_isa(Td1) =:= "aarch64")) of
+            true -> error(("acr-compile-a64-obj: not an AArch64 target: " ++ al_str(Td)));
+            false -> case (not (al_truthy(xa_tgt_apple_p(Td1)) orelse al_truthy(xa_tgt_linux_p(Td1)))) of
+                true -> error(("acr-compile-a64-obj: ACR is not supported on target " ++ xa_tgt_name(Td1) ++ " (supported AArch64 ACR targets: aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim)"));
+                false -> Td1
+            end
+        end
+    end.
+
 %% Compile user Alien forms with the AArch64 ACR runtime into a relocatable .o (Mach-O on Apple with the kqueue
 %% reactor, pthread trampoline and zero svc; ELF64 on Linux). Mirrors xa-acr-compile-user-forms-a64 (optional
 %% routine shaking, post-RA CFG checks, acr_max_frame patch) and xa-obj-finish-a64 (object layout, .bss split);
 %% nursery-bytes (--gc-size, xa-obj-main-nursery-bytes-td) sizes the main TC nursery of a non-library entry point.
 % !caps: (!jit !io !try)
 xa_acr_compile_a64_obj_td(Forms, Td, O2P, PreemptP, LibP, LibPfx, NurseryBytes) ->
-    Td1 = case is_list(Td) of
-        true -> xa_tgt_lookup(Td);
-        false -> Td
-    end,
-    _Tchk = case (Td1 =:= nil orelse Td1 =:= []) of
-        true -> error(("acr-compile-a64-obj: unknown target: " ++ al_str(Td)));
-        false -> true
-    end,
-    _Achk = case (xa_tgt_isa(Td1) =:= "aarch64") of
-        true -> true;
-        false -> error(("acr-compile-a64-obj: not an AArch64 target: " ++ al_str(Td)))
-    end,
+    Td1 = xa_acr_a64_check_obj_target(Td),
     AppleP = xa_tgt_apple_p(Td1),
     LibP1 = case LibP of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> xa_tgt_ios_p(Td1) end,
     Pfx = case is_list(LibPfx) of
@@ -1492,9 +1498,10 @@ xa_acr_compile_a64_obj_cli() ->
         true -> true;
         false -> error("xa-acr-compile-a64-obj-cli: missing --file <path.aln>")
     end,
+    _Chk3 = xa_acr_a64_check_obj_target(Tgt),
     Forms = xa_obj_read_forms_loop([FilePath], nil),
-    NurseryBytes = xa_obj_main_nursery_bytes_td(maps:get("gc-size", Opts, nil), xa_tgt_lookup(Tgt)),
-    Bytes = xa_acr_compile_a64_obj_td(Forms, Tgt, O2, true, LibP, LibPfx, NurseryBytes),
+    NurseryBytes = xa_obj_main_nursery_bytes_td(maps:get("gc-size", Opts, nil), _Chk3),
+    Bytes = xa_acr_compile_a64_obj_td(Forms, _Chk3, O2, true, LibP, LibPfx, NurseryBytes),
     xa_obj_write_file(OutObj, Bytes),
     OutObj.
 
@@ -1667,37 +1674,45 @@ xa_acr_selftest_a64() ->
                             BadFlt = al_try(fun() -> xa_acr_a64_user_frame_bytes([['sub-i', 31, 31, 0.5]], 16) end),
                             BadNeg = al_try(fun() -> xa_acr_a64_user_frame_bytes([['sub-i', 31, 31, -16]], 16) end),
                             BadOvf = al_try(fun() -> xa_acr_a64_user_frame_bytes([['sub-i12', 31, 31, 1]], 1073741824) end),
-                            case (not (Fb =:= ExpectedFb)) of
-                                true -> error(("acr-a64-selftest: frame bytes " ++ (al_str(Fb) ++ (" != " ++ al_str(ExpectedFb)))));
-                                false -> case (not (Mf =:= ExpectedFb)) of
-                                    true -> error(("acr-a64-selftest: max frame " ++ (al_str(Mf) ++ (" != " ++ al_str(ExpectedFb)))));
-                                    false -> case (not al_truthy(xa_acr_c_quad_after_p(Pd, "acr_max_frame", 54321))) of
-                                        true -> error("acr-a64-selftest: acr_max_frame was not patched");
-                                        false -> case ((is_tuple(Miss) andalso element(1, Miss) =:= al_vec) andalso (al_at(Miss, 0) =:= ok)) of
-                                            true -> error("acr-a64-selftest: missing acr_max_frame label accepted");
-                                            false -> case ((is_tuple(MissNil) andalso element(1, MissNil) =:= al_vec) andalso (al_at(MissNil, 0) =:= ok)) of
-                                                true -> error("acr-a64-selftest: nil .data accepted");
-                                                false -> case ((is_tuple(BadQ) andalso element(1, BadQ) =:= al_vec) andalso (al_at(BadQ, 0) =:= ok)) of
-                                                    true -> error("acr-a64-selftest: non-quad successor accepted");
-                                                    false -> case ((is_tuple(BadExt) andalso element(1, BadExt) =:= al_vec) andalso (al_at(BadExt, 0) =:= ok)) of
-                                                        true -> error("acr-a64-selftest: dynamic sub-ext sp update accepted");
-                                                        false -> case ((is_tuple(BadAext) andalso element(1, BadAext) =:= al_vec) andalso (al_at(BadAext, 0) =:= ok)) of
-                                                            true -> error("acr-a64-selftest: dynamic add-ext sp update accepted");
-                                                            false -> case ((is_tuple(BadSubr) andalso element(1, BadSubr) =:= al_vec) andalso (al_at(BadSubr, 0) =:= ok)) of
-                                                                true -> error("acr-a64-selftest: dynamic sub-r sp update accepted");
-                                                                false -> case ((is_tuple(BadSubsi) andalso element(1, BadSubsi) =:= al_vec) andalso
-                                                                    (al_at(BadSubsi, 0) =:= ok)) of
-                                                                    true -> error("acr-a64-selftest: dynamic subs-i sp update accepted");
-                                                                    false -> case ((is_tuple(BadSubsi12) andalso element(1, BadSubsi12) =:= al_vec) andalso
-                                                                        (al_at(BadSubsi12, 0) =:= ok)) of
-                                                                        true -> error("acr-a64-selftest: dynamic subs-i12 sp update accepted");
-                                                                        false -> case ((is_tuple(BadFlt) andalso element(1, BadFlt) =:= al_vec) andalso (al_at(BadFlt, 0) =:= ok)) of
-                                                                            true -> error("acr-a64-selftest: fractional f64 immediate accepted");
-                                                                            false -> case ((is_tuple(BadNeg) andalso element(1, BadNeg) =:= al_vec) andalso (al_at(BadNeg, 0) =:= ok)) of
-                                                                                true -> error("acr-a64-selftest: negative sub-i immediate accepted");
-                                                                                false -> case ((is_tuple(BadOvf) andalso element(1, BadOvf) =:= al_vec) andalso (al_at(BadOvf, 0) =:= ok)) of
-                                                                                    true -> error("acr-a64-selftest: >1GiB frame overflow accepted");
-                                                                                    false -> ("acr-a64-selftest ok (" ++ al_str(xa_list_len(OptFns)) ++ " aarch64 routines, " ++ al_str(xa_list_len(xa_acr_man_asm_roots(Man))) ++ " asm roots, CFG + frame-guard verified)")
+                            BadAnd = al_try(fun() -> xa_acr_a64_check_obj_target("aarch64-linux-android") end),
+                            BadAnd2 = al_try(fun() -> xa_acr_a64_check_obj_target("arm64-android") end),
+                            case ((is_tuple(BadAnd) andalso element(1, BadAnd) =:= al_vec) andalso (al_at(BadAnd, 0) =:= ok)) of
+                                true -> error("acr-a64-selftest: Android target accepted by xa-acr-a64-check-obj-target");
+                                false -> case ((is_tuple(BadAnd2) andalso element(1, BadAnd2) =:= al_vec) andalso (al_at(BadAnd2, 0) =:= ok)) of
+                                    true -> error("acr-a64-selftest: arm64-android alias accepted by xa-acr-a64-check-obj-target");
+                                    false -> case (not (Fb =:= ExpectedFb)) of
+                                        true -> error(("acr-a64-selftest: frame bytes " ++ (al_str(Fb) ++ (" != " ++ al_str(ExpectedFb)))));
+                                        false -> case (not (Mf =:= ExpectedFb)) of
+                                            true -> error(("acr-a64-selftest: max frame " ++ (al_str(Mf) ++ (" != " ++ al_str(ExpectedFb)))));
+                                            false -> case (not al_truthy(xa_acr_c_quad_after_p(Pd, "acr_max_frame", 54321))) of
+                                                true -> error("acr-a64-selftest: acr_max_frame was not patched");
+                                                false -> case ((is_tuple(Miss) andalso element(1, Miss) =:= al_vec) andalso (al_at(Miss, 0) =:= ok)) of
+                                                    true -> error("acr-a64-selftest: missing acr_max_frame label accepted");
+                                                    false -> case ((is_tuple(MissNil) andalso element(1, MissNil) =:= al_vec) andalso (al_at(MissNil, 0) =:= ok)) of
+                                                        true -> error("acr-a64-selftest: nil .data accepted");
+                                                        false -> case ((is_tuple(BadQ) andalso element(1, BadQ) =:= al_vec) andalso (al_at(BadQ, 0) =:= ok)) of
+                                                            true -> error("acr-a64-selftest: non-quad successor accepted");
+                                                            false -> case ((is_tuple(BadExt) andalso element(1, BadExt) =:= al_vec) andalso (al_at(BadExt, 0) =:= ok)) of
+                                                                true -> error("acr-a64-selftest: dynamic sub-ext sp update accepted");
+                                                                false -> case ((is_tuple(BadAext) andalso element(1, BadAext) =:= al_vec) andalso (al_at(BadAext, 0) =:= ok)) of
+                                                                    true -> error("acr-a64-selftest: dynamic add-ext sp update accepted");
+                                                                    false -> case ((is_tuple(BadSubr) andalso element(1, BadSubr) =:= al_vec) andalso (al_at(BadSubr, 0) =:= ok)) of
+                                                                        true -> error("acr-a64-selftest: dynamic sub-r sp update accepted");
+                                                                        false -> case ((is_tuple(BadSubsi) andalso element(1, BadSubsi) =:= al_vec) andalso
+                                                                            (al_at(BadSubsi, 0) =:= ok)) of
+                                                                            true -> error("acr-a64-selftest: dynamic subs-i sp update accepted");
+                                                                            false -> case ((is_tuple(BadSubsi12) andalso element(1, BadSubsi12) =:= al_vec) andalso
+                                                                                (al_at(BadSubsi12, 0) =:= ok)) of
+                                                                                true -> error("acr-a64-selftest: dynamic subs-i12 sp update accepted");
+                                                                                false -> case ((is_tuple(BadFlt) andalso element(1, BadFlt) =:= al_vec) andalso (al_at(BadFlt, 0) =:= ok)) of
+                                                                                    true -> error("acr-a64-selftest: fractional f64 immediate accepted");
+                                                                                    false -> case ((is_tuple(BadNeg) andalso element(1, BadNeg) =:= al_vec) andalso (al_at(BadNeg, 0) =:= ok)) of
+                                                                                        true -> error("acr-a64-selftest: negative sub-i immediate accepted");
+                                                                                        false -> case ((is_tuple(BadOvf) andalso element(1, BadOvf) =:= al_vec) andalso (al_at(BadOvf, 0) =:= ok)) of
+                                                                                            true -> error("acr-a64-selftest: >1GiB frame overflow accepted");
+                                                                                            false -> ("acr-a64-selftest ok (" ++ al_str(xa_list_len(OptFns)) ++ " aarch64 routines, " ++ al_str(xa_list_len(xa_acr_man_asm_roots(Man))) ++ " asm roots, CFG + frame-guard verified)")
+                                                                                        end
+                                                                                    end
                                                                                 end
                                                                             end
                                                                         end
