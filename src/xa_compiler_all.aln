@@ -228307,9 +228307,8 @@ XE U2 ^ !XE0 xA8w
     (data "acr_d_msg_noproc" "string" "link: target process does not exist\n")
     (data "acr_d_msg_killed" "string" "actor exited by signal\n")))
 
-;; Return Alien-S v2 runtime routines implementing actor links, trap-exit, exit signals,
-;; and reap-time link propagation.
-(def xa-acr-links-routines ()
+;; Collect the locked link-list operations that manage peer pins and in-flight nodes.
+(def- xa-acr-links-link-nodes ()
   '(
     ;; Each node owns a descriptor pin on its peer until removed or propagated.
     ;; Return 1 iff peer is already present in act.link_head (caller MUST hold act.mbox_lock).
@@ -228399,7 +228398,11 @@ XE U2 ^ !XE0 xA8w
             (set! prev cur)
             (set! cur nxt)))
         (ret 0)))
+   ))
 
+;; Collect helpers to force a local exit or deliver a detached exit message.
+(def- xa-acr-links-exit-delivery ()
+  '(
     ;; Mark a live non-main green actor with pending forced exit (act+192 = 2) and wake it if parked in recv (4).
     ;; A dirty-I/O park (ST_WAITING_IO, 5) still finishes its job first, but an epoll reactor wait is cancelled
     ;; (-EINTR, once mlk is dropped since that wake takes it) so the actor reaches its exit poll promptly.
@@ -228516,7 +228519,11 @@ XE U2 ^ !XE0 xA8w
           (store i64 (i64->ptr enc) 16 plen)
           (if (<= (call "rt_acr_deliver_msg" dst_act enc 0) 0)
             (call-void "rt_w2p_msg_free" enc)))))
+   ))
 
+;; Collect local link, unlink, liveness and trap-exit entry points.
+(def- xa-acr-links-link-api ()
+  '(
     ;; Establish a bidirectional supervision link between current actor and target_pid_val under address-ordered locks.
     ;; If target is already reaped: deliver (exit pid noproc) when trap_exit == 1, else raise error.
     (routine "rt_acr_link" ((target_pid_val val)) -> (val)
@@ -228651,7 +228658,11 @@ XE U2 ^ !XE0 xA8w
         (store-rel i64 (i64->ptr self_act) 184 new_f)
         (call-void "rt_spin_unlock" mlk)
         (ret (if (!= prev 0) (true) (nil)))))
+   ))
 
+;; Collect the explicit exit-signal entry point and the reaper propagation hook.
+(def- xa-acr-links-exit-propagation ()
+  '(
     ;; Send an supervision exit signal to target_pid_val with reason_val.
     ;; Forces exit on non-main targets for kill or non-trapping abnormal signals; delivers detached
     ;; (exit sender_pid reason) to trapping targets for non-kill reasons.
@@ -228772,7 +228783,11 @@ XE U2 ^ !XE0 xA8w
                         (call-void "rt_spin_unlock" plk))))))
               (call-void "rt_acr_desc_release" peer)
               (set! cur nxt))))))
+   ))
 
+;; Collect connection lifecycle and outgoing remote-monitor bookkeeping routines.
+(def- xa-acr-links-remote-monitor-nodes ()
+  '(
     ;; Allocate a 48B refcounted AcrConn [lock@0, fd@8, refcnt@16, peer_node@24, rwatch_cnt@32, pad@40].
     (routine "rt_acr_conn_alloc" () -> (i64)
       (attrs noguard)
@@ -228893,7 +228908,11 @@ XE U2 ^ !XE0 xA8w
               (set! cur nxt))))
         (call-void "rt_spin_unlock" lk)
         (ret node)))
+   ))
 
+;; Collect the encoding and authenticated delivery routines for remote DOWN messages.
+(def- xa-acr-links-remote-monitor-delivery ()
+  '(
     ;; Zero-GC wire-encode and deliver (:DOWN ref remote_pid reason) to local actor dst_act.
     ;; reason_code: 0=normal, 1=error, 2=noproc, 3=:noconnection. Safe from any OS thread stack.
     (routine "rt_acr_deliver_rmon_down" ((dst_act i64) (ref i64) (remote_pid i64) (reason_code i64)) -> ()
@@ -229010,7 +229029,11 @@ XE U2 ^ !XE0 xA8w
                 (progn
                   (call-void "rt_acr_deliver_rmon_down" wact ref remote_pid reason_code)
                   (call-void "rt_acr_desc_release" wact))))))))
+   ))
 
+;; Collect generation-scoped remote-monitor cleanup and incoming watcher allocation.
+(def- xa-acr-links-remote-monitor-cleanup ()
+  '(
     ;; Flush ONLY local remote-monitors matching (peer_node, conn_gen) with (:DOWN ref remote_pid :noconnection).
     ;; Generation tagging guarantees a fast reconnect publishing conn_gen + 1 never loses fresh monitors.
     (routine "rt_acr_rmon_flush_node_gen" ((peer_node i64) (conn_gen i64)) -> ()
@@ -229110,7 +229133,11 @@ XE U2 ^ !XE0 xA8w
         (store i64 (i64->ptr n) 0 (load i64 (i64->ptr fl) 0))
         (store i64 (i64->ptr fl) 0 n)
         (call-void "rt_spin_unlock" lk)))
+   ))
 
+;; Collect the operations that attach, remove and purge incoming watchers.
+(def- xa-acr-links-remote-watcher-registry ()
+  '(
     ;; Linearizably attach a remote watcher to live local actor target_lid under target.mbox_lock -> acr_rwatch_lock.
     ;; Enforces deduplication on (watcher_node, watcher_lid, ref) and hard caps (4096/peer conn, 16384 global).
     ;; Returns: 1 = attached (+1 ref on conn), 2 = duplicate (already tracked), 0 = target dead/missing, -1 = quota/OOM.
@@ -229232,7 +229259,11 @@ XE U2 ^ !XE0 xA8w
               (call-void "rt_acr_rwatch_free" c)
               (call-void "rt_acr_conn_release" conn)
               (set! c nxt))))))
+   ))
 
+;; Collect the reaper notification and outgoing demonitor routines.
+(def- xa-acr-links-remote-watch-exit ()
+  '(
     ;; Off-stack reap hook: detach all remote watchers of target_lid and enqueue async MON_DOWN jobs
     ;; onto the dedicated control sender thread so the ACR worker thread never blocks on TCP I/O.
     (routine "rt_acr_rwatch_on_exit" ((target_lid i64) (is_err i64)) -> ()
@@ -229295,6 +229326,18 @@ XE U2 ^ !XE0 xA8w
                 (call-void "rt_acr_node_send_demon_async" rpid tn wn my_lid ref cgen)))
             (ret (true))))))
    ))
+
+;; Return the ACR supervision and remote-monitor runtime routines in manifest order.
+(def xa-acr-links-routines ()
+  (xa-append-fast (xa-acr-links-link-nodes)
+    (xa-append-fast (xa-acr-links-exit-delivery)
+      (xa-append-fast (xa-acr-links-link-api)
+        (xa-append-fast (xa-acr-links-exit-propagation)
+          (xa-append-fast (xa-acr-links-remote-monitor-nodes)
+            (xa-append-fast (xa-acr-links-remote-monitor-delivery)
+              (xa-append-fast (xa-acr-links-remote-monitor-cleanup)
+                (xa-append-fast (xa-acr-links-remote-watcher-registry)
+                  (xa-acr-links-remote-watch-exit))))))))))
 
 ;; Return the exact signature allowlist matching every (routine ...) in xa-acr-links-routines.
 (def xa-acr-links-expected-sigs ()
@@ -245403,9 +245446,8 @@ XE U2 ^ !XE0 xA8w
     (data "acr_d_par_msg_xfer_cell" "string" "Task value holds a mutable cell and cannot be transferred between threads\n")
    ))
 
-;; Return Alien-S v2 internal helpers: capability-free green spawn, future worker,
-;; caching/cleanup helpers, and chunked par-run worker closure entry.
-(def- xa-acr-par-helper-routines ()
+;; Provide green-worker startup without requiring the public actor capability.
+(def- xa-acr-par-spawn-routines ()
   '(
     ;; Spawn a 0-arg green actor on the ACR scheduler without requiring !actors capability.
     ;; Returns 1 on success, 0 on soft capacity/OOM failure (caller falls back to lazy),
@@ -245528,7 +245570,11 @@ XE U2 ^ !XE0 xA8w
                       (if (or (!= wake_peer 0) (== need_wake 0))
                         (call-void "rt_acr_wake_sleeping_peer" w)))
                     (ret 1)))))))))
+   ))
 
+;; Collect future completion, ownership and result-caching helpers.
+(def- xa-acr-par-worker-routines ()
+  '(
     ;; Green-actor worker entry for a future: env[0]=thunk, env[1]=lo32(cell), env[2]=hi32(cell).
     ;; Runs thunk under rt_b_xa_try, encodes result/error, publishes to cell, wakes all parked
     ;; waiters via rt_acr_wake_from_io, and releases the worker's refcount on cell.
@@ -245615,7 +245661,11 @@ XE U2 ^ !XE0 xA8w
               (call-void "rt_w1s_fut_weak_unreg" cell)
               (call-void "rt_w2p_fut_release_blk" cell)))
           (ret res))))
+   ))
 
+;; Collect the chunk entry and vector slicing helpers for parallel thunk execution.
+(def- xa-acr-par-chunk-routines ()
+  '(
     ;; Chunk worker entry for large par-run: env[0]=sub_thunks vector, executes each 0-arg thunk.
     (routine "rt_acr_par_run_chunk_entry" () -> (val)
       (let* ((self val (clo-self))
@@ -245642,8 +245692,14 @@ XE U2 ^ !XE0 xA8w
         (ret out)))
    ))
 
-;; Return Alien-S v2 public ACR ABI routines: future, force, pmap, pmap-vec, pfold, par-run.
-(def- xa-acr-par-abi-routines ()
+;; Return the internal parallel worker and future support routines in manifest order.
+(def- xa-acr-par-helper-routines ()
+  (xa-append-fast (xa-acr-par-spawn-routines)
+    (xa-append-fast (xa-acr-par-worker-routines)
+      (xa-acr-par-chunk-routines))))
+
+;; Collect the public future creation and force routines.
+(def- xa-acr-par-future-abi ()
   '(
     ;; (future expr) -> (__xa_future thunk): spawn an ACR green actor computing thunk into AcrFutCell.
     (routine "rt_acr_future" ((thunk val)) -> (val)
@@ -245776,7 +245832,11 @@ XE U2 ^ !XE0 xA8w
                 (call "rt_acr_par_cache_and_free" fut emsg cell 1)
                 (call-void "rt_fatal_str" emsg)
                 (ret (nil))))))))
+   ))
 
+;; Collect the vector and list parallel mapping entry points.
+(def- xa-acr-par-map-abi ()
+  '(
     ;; (pmap-vec fn v) -> map fn over vector v across chunked ACR green actors.
     (routine "rt_acr_pmap_vec" ((fn val) (v val)) -> (val)
       (if (!= (and (val->i64 fn) 7) 4)
@@ -245886,7 +245946,11 @@ XE U2 ^ !XE0 xA8w
                 (set! acc (call "rt_b_cons" el acc)))
               (set! k (- k 1)))
             (ret acc)))))
+   ))
 
+;; Provide the parallel map-reduce entry point.
+(def- xa-acr-par-fold-abi ()
+  '(
     ;; (pfold map-fn combine init xs) -> parallel map-reduce across chunked ACR green actors.
     (routine "rt_acr_pfold" ((map_fn val) (combine val) (init val) (xs val)) -> (val)
       (if (or (!= (and (val->i64 map_fn) 7) 4) (!= (and (val->i64 combine) 7) 4))
@@ -246013,7 +246077,11 @@ XE U2 ^ !XE0 xA8w
                     (set! acc (call "rt_call_clo_task_vec" combine av2)))
                   (set! ci (+ ci 1))))
               (ret acc))))))
+   ))
 
+;; Provide the parallel thunk-vector entry point.
+(def- xa-acr-par-run-abi ()
+  '(
     ;; (par-run thunks-vec) / par-let -> execute 0-arg thunk vector in parallel on ACR green actors.
     (routine "rt_acr_par_run" ((thunks val)) -> (val)
       (let ((wt i64 (val->i64 thunks)))
@@ -246096,6 +246164,13 @@ XE U2 ^ !XE0 xA8w
                     (set! ci (+ ci 1))))
                 (ret out)))))))
    ))
+
+;; Return the public structured-parallelism ABI routines in manifest order.
+(def- xa-acr-par-abi-routines ()
+  (xa-append-fast (xa-acr-par-future-abi)
+    (xa-append-fast (xa-acr-par-map-abi)
+      (xa-append-fast (xa-acr-par-fold-abi)
+        (xa-acr-par-run-abi)))))
 
 ;; Return the complete list of trusted Alien-S v2 forms for the ACR structured parallelism module.
 (def xa-acr-par-forms ()
@@ -248004,9 +248079,8 @@ XE U2 ^ !XE0 xA8w
     ((xa-acr-p-actor-stock-clo-p (car refs)) nil)
     (t (xa-acr-st-no-stock-actor-bclos (cdr refs)))))
 
-;; Comprehensive self-test covering unsupported-feature rejections, actor call + h.clo.new rewrites,
-;; poll insertion + AIR verify + x64 compile + post-RA CFG verification, and mutant rejections.
-(def xa-acr-selftest-pass () (!jit !io !try)
+;; Check feature gating, hook rewrites and forbidden runtime references in audit order.
+(def- xa-acr-st-audit-cases () (!jit !io !try)
   ;; 1. Unsupported feature rejections through real Stage 1 lowering
   (xa-acr-st-expect-audit-err "mmap-file" '((def f () (!fs-ro) (mmap-file "/tmp/x"))))
   (xa-acr-st-expect-audit-err "xa-jit-call" '((def f () (!jit !io !try) (xa-jit-call '((def g () 1)) 'g nil))))
@@ -248116,7 +248190,10 @@ XE U2 ^ !XE0 xA8w
          (r-data (xa-try (lambda ()
                            (xa-acr-audit-and-rewrite-mod bad-lmod (nth 2 s-ok) nil t)))))
     (xa-acr-st-assert (eq (at r-bclo 0) 'err) "bclo-refs0 rt_clo_mmap_file not rejected")
-    (xa-acr-st-assert (eq (at r-data 0) 'err) "lmod-data rt_b_mmap_file not rejected"))
+    (xa-acr-st-assert (eq (at r-data 0) 'err) "lmod-data rt_b_mmap_file not rejected")))
+
+;; Exercise rewriting, poll insertion and compilation at both optimization levels; retain O1 stats.
+(def- xa-acr-st-rewrite-program () (!jit !io !try)
   ;; 3. Real Alien program exercising actor calls, h.clo.new, loops, dense switch jtbl, closures, mutual tailcall
   (let* ((forms
            '((def spin-sum (n acc)
@@ -248229,110 +248306,122 @@ XE U2 ^ !XE0 xA8w
                     (xa-acr-st-add-acr-bclos (nth 1 dt-s1)) (nth 3 dt-s1) (nth 2 dt-s1) t 0 0)))
       (xa-acr-st-assert (fx> (car cv-o2) 0) "-O2 compile-and-verify returned 0 funcs")
       (xa-acr-st-assert (fx> (car dt-cv) 0) "-O2 dead-trampoline program returned 0 funcs")
-      ;; 4. Synthetic raw-ptr cycle-header parameter must fail closed!
-      (let* ((ptr-fn
-               (xa-air-opt-rebuild-fn
-                 (xa-air-mk-fn "ptr_hdr_bad" (list (list "p" "ptr" nil)) (list "val") 0 0 nil nil nil nil nil)
-                 (xa-air-list-to-vec
-                   (list
-                     (xa-air-mk-blk 0 "entry" (list (list "p" "ptr" nil)) (vec)
-                       (xa-air-mk-term "jump" (list (list 'blk-ref "hdr" (list (list 'var "p")))) nil nil) nil)
-                     (xa-air-mk-blk 1 "hdr" (list (list "q" "ptr" nil)) (vec)
-                       (xa-air-mk-term "jump" (list (list 'blk-ref "hdr" (list (list 'var "q")))) nil nil) nil)))))
-             (ptr-mod (xa-air-mk-mod "ptr_bad" nil (list ptr-fn) nil))
-             (ptr-r (xa-try (lambda () (xa-acr-audit-and-rewrite-mod ptr-mod nil nil t)))))
-        (xa-acr-st-assert (eq (at ptr-r 0) 'err) "cycle header with raw ptr param was not rejected"))
-      ;; 5. Check exact path accounting on a shared join and an independent post-poll segment.
-      (xa-acr-st-assert
-        (fx= (xa-acr-cfg-all-paths 0 5 nil 0 (vec 1 2 4 3 7)
-               (vec '(1 2) '(3) '(3) nil nil) "decimal_diamond" "acr-cfg: poll-free cycle detected in ") 8)
-        "longest post-RA path did not include the longer arm and shared join")
-      ;; 6. Post-RA CFG verifier mutant rejections!
-      (xa-acr-st-expect-cfg-err "poll-free-loop-after-entry" "mut_loop"
-        (list (list 0 "xfn_mut_loop") (list 18 5) (list 9 "rt_acr_poll")
-              (list 0 ".Lhdr") (list 12 7 8) (list 10 7 0) (list 5 "ne" ".Lhdr")
-              (list 19 5) (list 21)))
-      (xa-acr-st-expect-cfg-err "poll-free-entry-loop" "mut_entry_loop"
-        (list (list 0 "xfn_mut_el") (list 12 7 8) (list 5 "ne" "xfn_mut_el") (list 21)))
-      (xa-acr-st-expect-cfg-err "unpolled-ext-tail-jmp" "mut_tail"
-        (list (list 0 "xfn_mut_tail") (list 7 "xfn_other")))
-      (xa-acr-st-expect-cfg-err "unpolled-indirect-jmp-r" "mut_ind"
-        (list (list 0 "xfn_mut_ind") (list 2 11 10 4) (list 60 11)))
-      (xa-acr-st-expect-cfg-err "spoofed-jtbl-clobbered-reg" "mut_spoof"
-        (list (list 0 "xfn_mut_spoof") (list 15 11 "xjtbl_0") (list 2 11 10 4) (list 60 11)
-              (list 0 "xjta_0") (list 21)))
-      (xa-acr-st-expect-cfg-err "backedge-lands-after-poll" "mut_after_poll"
-        (list (list 0 "xfn_mut_ap") (list 9 "rt_acr_poll")
-              (list 0 ".Lafter") (list 11 7 8) (list 7 ".Lafter")))
-      ;; An address-taken landing pad (catch-frame handler lea) is an entry root with 0 indegree...
-      (xa-acr-st-expect-cfg-err "address-taken-pad-ext-tail-jmp" "mut_pad"
-        (list (list 0 "xfn_mut_pad") (list 15 0 90000002) (list 9 "rt_acr_poll") (list 21)
-              (list 0 90000002) (list 7 "xfn_other")))
-      ;; ...when a dead unreferenced block jumps into it (rev-1 R26 MED-1 `shield_bypass`)...
-      (xa-acr-st-expect-cfg-err "shield-bypass-dead-edge-into-pad" "shield_bypass"
-        (list (list 0 "xfn_shield") (list 15 0 90000002) (list 9 "rt_acr_poll") (list 21)
-              (list 0 90000001) (list 7 90000002) (list 0 90000002) (list 7 "xfn_other")))
-      ;; ...and when a polled path reaches it, since runtime unwind enters it without crossing that poll.
-      (xa-acr-st-expect-cfg-err "polled-edge-into-pad" "mut_polled_pad"
-        (list (list 0 "xfn_mut_pp") (list 15 0 90000002) (list 9 "rt_acr_poll") (list 7 90000002)
-              (list 0 90000002) (list 7 "xfn_other")))
-      ;; A RIP-relative load or a direct call naming a local code label also takes it as an entry, and a global
-      ;; label is enterable from outside the function even after a poll.
-      (xa-acr-st-expect-cfg-err "rip-load-addr-taken-pad" "mut_rip_pad"
-        (list (list 0 "xfn_mut_rp") (list 16 1 90000002) (list 9 "rt_acr_poll")
-              (list 0 90000002) (list 7 "xfn_other")))
-      (xa-acr-st-expect-cfg-err "local-call-target-entry" "mut_lcall"
-        (list (list 0 "xfn_mut_lc") (list 9 "rt_acr_poll") (list 9 90000002) (list 21)
-              (list 0 90000002) (list 7 "xfn_other")))
-      (xa-acr-st-expect-cfg-err "global-entry-after-poll" "mut_global"
-        (list (list 0 "xfn_mut_ge") (list 9 "rt_acr_poll") (list 0 "xfn_mut_ge_alt") (list 7 "xfn_other")))
-      ;; -O2 jump threading leaves an unreferenced local trampoline label behind (`dead_tramp`). That dead block is
-      ;; not a root, so the polled tail call it would reach still verifies, also when a numeric immediate or
-      ;; register coincides with a label (the encoder resolves labels only in label-taking operand positions).
-      (let ((dead-r (xa-acr-verify-post-ra-cfg "dead_tramp"
-                      (list (list 0 "xfn_dead_tramp") (list 9 "rt_acr_poll") (list 10 1 7) (list 5 "ne" 90000040)
-                            (list 7 90000042)
-                            (list 0 90000039) (list 7 90000040)
-                            (list 0 90000042) (list 7 "xfn_other")
-                            (list 0 90000040) (list 9 "rt_b_map_get_raw") (list 7 90000042))))
-            (imm-r (xa-acr-verify-post-ra-cfg "dead_tramp_imm"
-                     (list (list 0 "xfn_dead_imm") (list 9 "rt_acr_poll") (list 4 1 90000042) (list 10 1 90000039)
-                           (list 5 "ne" 90000040) (list 7 90000042)
-                           (list 0 90000039) (list 7 90000040)
-                           (list 0 90000042) (list 7 "xfn_other")
-                           (list 0 90000040) (list 9 "rt_b_map_get_raw") (list 7 90000042)))))
-        (xa-acr-st-assert (eq (car dead-r) t) "dead -O2 trampoline label wrongly treated as an entry root")
-        (xa-acr-st-assert (eq (car imm-r) t) "numeric immediate wrongly treated as a label reference"))
-      ;; A jump-table dispatch is wired to exactly the targets its emitted table lists: a copy-free target laid out
-      ;; away from the dispatch that loops back to it poll-free is rejected even when another edge also reaches it,
-      ;; and a non-local table target or a dispatch without emitted table entries fails closed.
-      (let* ((jt-ir (list (list 0 "xfn_jt") (list 9 "rt_acr_poll")
-                          (list 10 0 0) (list 5 "e" "xjta_b_1")
-                          (list 0 ".Ldisp") (list 15 11 "xjtbl_7") (list 44 11 11 0) (list 60 11)
-                          (list 0 "xjta_b_2") (list 21)
-                          (list 4 0 1) (list 21)
-                          (list 0 "xjta_b_1") (list 7 ".Ldisp")))
-             (jt-ok-ir (list (list 0 "xfn_jt_ok") (list 9 "rt_acr_poll")
-                             (list 15 11 "xjtbl_8") (list 44 11 11 0) (list 60 11)
-                             (list 0 "xjta_b_3") (list 21)
-                             (list 4 0 1) (list 21)
-                             (list 0 "xjta_b_4") (list 4 0 2) (list 21)))
-             (jt-ok (xa-acr-verify-post-ra-cfg-opts "jt_ok" jt-ok-ir
-                      (xa-sb-put "xjtbl_8" (list "xjta_b_3" "xjta_b_4") (map)))))
-        (xa-acr-st-expect-cfg-err-jt "jtbl-exact-target-poll-free-cycle" "jt_cycle" jt-ir
-          (xa-sb-put "xjtbl_7" (list "xjta_b_2" "xjta_b_1") (map)))
-        (xa-acr-st-expect-cfg-err-jt "jtbl-nonlocal-target" "jt_ext" jt-ok-ir
-          (xa-sb-put "xjtbl_8" (list "xjta_b_3" "xfn_other") (map)))
-        (xa-acr-st-expect-cfg-err-jt "jtbl-missing-table" "jt_missing" jt-ok-ir
-          (xa-sb-put "xjtbl_9" (list "xjta_b_3") (map)))
-        (xa-acr-st-assert (eq (car jt-ok) t) "exact jump-table wiring rejected a valid dispatch"))
-      ;; The fused front half returns exactly the canonical front half on a parallel-size module and rejects a
-      ;; malformed hook stub there with the canonical message.
-      (xa-acr-st-front-fast-path)
-      (cat "acr-pass-selftest ok: funcs=" (str (car cv))
-        " rewrites=" (str (nth 1 stats))
-        " polls=" (str (nth 2 stats))
-        " max_nonpoll=" (str (cdr cv))))))
+      (cons cv stats))))
+
+;; Check cycle-header safety, exact path lengths and post-RA CFG acceptance and rejection.
+(def- xa-acr-st-cfg-cases () !try
+  ;; 4. Synthetic raw-ptr cycle-header parameter must fail closed!
+  (let* ((ptr-fn
+           (xa-air-opt-rebuild-fn
+             (xa-air-mk-fn "ptr_hdr_bad" (list (list "p" "ptr" nil)) (list "val") 0 0 nil nil nil nil nil)
+             (xa-air-list-to-vec
+               (list
+                 (xa-air-mk-blk 0 "entry" (list (list "p" "ptr" nil)) (vec)
+                   (xa-air-mk-term "jump" (list (list 'blk-ref "hdr" (list (list 'var "p")))) nil nil) nil)
+                 (xa-air-mk-blk 1 "hdr" (list (list "q" "ptr" nil)) (vec)
+                   (xa-air-mk-term "jump" (list (list 'blk-ref "hdr" (list (list 'var "q")))) nil nil) nil)))))
+         (ptr-mod (xa-air-mk-mod "ptr_bad" nil (list ptr-fn) nil))
+         (ptr-r (xa-try (lambda () (xa-acr-audit-and-rewrite-mod ptr-mod nil nil t)))))
+    (xa-acr-st-assert (eq (at ptr-r 0) 'err) "cycle header with raw ptr param was not rejected"))
+  ;; 5. Check exact path accounting on a shared join and an independent post-poll segment.
+  (xa-acr-st-assert
+    (fx= (xa-acr-cfg-all-paths 0 5 nil 0 (vec 1 2 4 3 7)
+           (vec '(1 2) '(3) '(3) nil nil) "decimal_diamond" "acr-cfg: poll-free cycle detected in ") 8)
+    "longest post-RA path did not include the longer arm and shared join")
+  ;; 6. Post-RA CFG verifier mutant rejections!
+  (xa-acr-st-expect-cfg-err "poll-free-loop-after-entry" "mut_loop"
+    (list (list 0 "xfn_mut_loop") (list 18 5) (list 9 "rt_acr_poll")
+          (list 0 ".Lhdr") (list 12 7 8) (list 10 7 0) (list 5 "ne" ".Lhdr")
+          (list 19 5) (list 21)))
+  (xa-acr-st-expect-cfg-err "poll-free-entry-loop" "mut_entry_loop"
+    (list (list 0 "xfn_mut_el") (list 12 7 8) (list 5 "ne" "xfn_mut_el") (list 21)))
+  (xa-acr-st-expect-cfg-err "unpolled-ext-tail-jmp" "mut_tail"
+    (list (list 0 "xfn_mut_tail") (list 7 "xfn_other")))
+  (xa-acr-st-expect-cfg-err "unpolled-indirect-jmp-r" "mut_ind"
+    (list (list 0 "xfn_mut_ind") (list 2 11 10 4) (list 60 11)))
+  (xa-acr-st-expect-cfg-err "spoofed-jtbl-clobbered-reg" "mut_spoof"
+    (list (list 0 "xfn_mut_spoof") (list 15 11 "xjtbl_0") (list 2 11 10 4) (list 60 11)
+          (list 0 "xjta_0") (list 21)))
+  (xa-acr-st-expect-cfg-err "backedge-lands-after-poll" "mut_after_poll"
+    (list (list 0 "xfn_mut_ap") (list 9 "rt_acr_poll")
+          (list 0 ".Lafter") (list 11 7 8) (list 7 ".Lafter")))
+  ;; An address-taken landing pad (catch-frame handler lea) is an entry root with 0 indegree...
+  (xa-acr-st-expect-cfg-err "address-taken-pad-ext-tail-jmp" "mut_pad"
+    (list (list 0 "xfn_mut_pad") (list 15 0 90000002) (list 9 "rt_acr_poll") (list 21)
+          (list 0 90000002) (list 7 "xfn_other")))
+  ;; ...when a dead unreferenced block jumps into it (rev-1 R26 MED-1 `shield_bypass`)...
+  (xa-acr-st-expect-cfg-err "shield-bypass-dead-edge-into-pad" "shield_bypass"
+    (list (list 0 "xfn_shield") (list 15 0 90000002) (list 9 "rt_acr_poll") (list 21)
+          (list 0 90000001) (list 7 90000002) (list 0 90000002) (list 7 "xfn_other")))
+  ;; ...and when a polled path reaches it, since runtime unwind enters it without crossing that poll.
+  (xa-acr-st-expect-cfg-err "polled-edge-into-pad" "mut_polled_pad"
+    (list (list 0 "xfn_mut_pp") (list 15 0 90000002) (list 9 "rt_acr_poll") (list 7 90000002)
+          (list 0 90000002) (list 7 "xfn_other")))
+  ;; A RIP-relative load or a direct call naming a local code label also takes it as an entry, and a global
+  ;; label is enterable from outside the function even after a poll.
+  (xa-acr-st-expect-cfg-err "rip-load-addr-taken-pad" "mut_rip_pad"
+    (list (list 0 "xfn_mut_rp") (list 16 1 90000002) (list 9 "rt_acr_poll")
+          (list 0 90000002) (list 7 "xfn_other")))
+  (xa-acr-st-expect-cfg-err "local-call-target-entry" "mut_lcall"
+    (list (list 0 "xfn_mut_lc") (list 9 "rt_acr_poll") (list 9 90000002) (list 21)
+          (list 0 90000002) (list 7 "xfn_other")))
+  (xa-acr-st-expect-cfg-err "global-entry-after-poll" "mut_global"
+    (list (list 0 "xfn_mut_ge") (list 9 "rt_acr_poll") (list 0 "xfn_mut_ge_alt") (list 7 "xfn_other")))
+  ;; -O2 jump threading leaves an unreferenced local trampoline label behind (`dead_tramp`). That dead block is
+  ;; not a root, so the polled tail call it would reach still verifies, also when a numeric immediate or
+  ;; register coincides with a label (the encoder resolves labels only in label-taking operand positions).
+  (let ((dead-r (xa-acr-verify-post-ra-cfg "dead_tramp"
+                  (list (list 0 "xfn_dead_tramp") (list 9 "rt_acr_poll") (list 10 1 7) (list 5 "ne" 90000040)
+                        (list 7 90000042)
+                        (list 0 90000039) (list 7 90000040)
+                        (list 0 90000042) (list 7 "xfn_other")
+                        (list 0 90000040) (list 9 "rt_b_map_get_raw") (list 7 90000042))))
+        (imm-r (xa-acr-verify-post-ra-cfg "dead_tramp_imm"
+                 (list (list 0 "xfn_dead_imm") (list 9 "rt_acr_poll") (list 4 1 90000042) (list 10 1 90000039)
+                       (list 5 "ne" 90000040) (list 7 90000042)
+                       (list 0 90000039) (list 7 90000040)
+                       (list 0 90000042) (list 7 "xfn_other")
+                       (list 0 90000040) (list 9 "rt_b_map_get_raw") (list 7 90000042)))))
+    (xa-acr-st-assert (eq (car dead-r) t) "dead -O2 trampoline label wrongly treated as an entry root")
+    (xa-acr-st-assert (eq (car imm-r) t) "numeric immediate wrongly treated as a label reference"))
+  ;; A jump-table dispatch is wired to exactly the targets its emitted table lists: a copy-free target laid out
+  ;; away from the dispatch that loops back to it poll-free is rejected even when another edge also reaches it,
+  ;; and a non-local table target or a dispatch without emitted table entries fails closed.
+  (let* ((jt-ir (list (list 0 "xfn_jt") (list 9 "rt_acr_poll")
+                      (list 10 0 0) (list 5 "e" "xjta_b_1")
+                      (list 0 ".Ldisp") (list 15 11 "xjtbl_7") (list 44 11 11 0) (list 60 11)
+                      (list 0 "xjta_b_2") (list 21)
+                      (list 4 0 1) (list 21)
+                      (list 0 "xjta_b_1") (list 7 ".Ldisp")))
+         (jt-ok-ir (list (list 0 "xfn_jt_ok") (list 9 "rt_acr_poll")
+                         (list 15 11 "xjtbl_8") (list 44 11 11 0) (list 60 11)
+                         (list 0 "xjta_b_3") (list 21)
+                         (list 4 0 1) (list 21)
+                         (list 0 "xjta_b_4") (list 4 0 2) (list 21)))
+         (jt-ok (xa-acr-verify-post-ra-cfg-opts "jt_ok" jt-ok-ir
+                  (xa-sb-put "xjtbl_8" (list "xjta_b_3" "xjta_b_4") (map)))))
+    (xa-acr-st-expect-cfg-err-jt "jtbl-exact-target-poll-free-cycle" "jt_cycle" jt-ir
+      (xa-sb-put "xjtbl_7" (list "xjta_b_2" "xjta_b_1") (map)))
+    (xa-acr-st-expect-cfg-err-jt "jtbl-nonlocal-target" "jt_ext" jt-ok-ir
+      (xa-sb-put "xjtbl_8" (list "xjta_b_3" "xfn_other") (map)))
+    (xa-acr-st-expect-cfg-err-jt "jtbl-missing-table" "jt_missing" jt-ok-ir
+      (xa-sb-put "xjtbl_9" (list "xjta_b_3") (map)))
+    (xa-acr-st-assert (eq (car jt-ok) t) "exact jump-table wiring rejected a valid dispatch")))
+
+;; Check audit, actor rewrites, polls and post-RA CFG safety in pipeline order.
+(def xa-acr-selftest-pass () (!jit !io !try)
+  (xa-acr-st-audit-cases)
+  (let* ((r (xa-acr-st-rewrite-program))
+         (cv (car r))
+         (stats (cdr r)))
+    (xa-acr-st-cfg-cases)
+    ;; The fused front half returns exactly the canonical front half on a parallel-size module and rejects a
+    ;; malformed hook stub there with the canonical message.
+    (xa-acr-st-front-fast-path)
+    (cat "acr-pass-selftest ok: funcs=" (str (car cv))
+      " rewrites=" (str (nth 1 stats))
+      " polls=" (str (nth 2 stats))
+      " max_nonpoll=" (str (cdr cv)))))
 
 ;;; src/xa_acr_compile.aln -- Full ACR M:N green-actor compiler pipeline
 ;;; Assumes src/xa_compiler_all.aln + driver.aln + x64-switch.aln + acr-runtime.aln + acr-pass.aln are loaded before it.
@@ -250674,10 +250763,8 @@ XE U2 ^ !XE0 xA8w
      t)
     (t (xa-acr-a64-ir-bad-android-p (cdr ir) nums (car ir)))))
 
-;; Verify AArch64 ACR manifest, ASM IR legality, "aarch64", "aarch64-apple-darwin" and "aarch64-linux-android" Alien-S
-;; live-lowering + AIR verification (Android: zero TPIDR_EL0 writes, zero clone / io_uring / epoll_pwait2 svc), and
-;; positive/negative post-RA AArch64 preemption CFG checks.
-(def xa-acr-selftest-a64 () (!jit !io !try)
+;; Check that Android uses permitted instructions and passes manifest and AIR verification.
+(def- xa-acr-a64-st-android ()
   (let* ((and-td (xa-tgt-lookup "aarch64-linux-android"))
          (and-asm-ir (xa-acr-a64-full-asm-ir-for and-td))
          (_and-ir (if (xa-acr-a64-ir-bad-android-p and-asm-ir (list 220 435 425 426 427 441) nil)
@@ -250691,8 +250778,12 @@ XE U2 ^ !XE0 xA8w
                            (araw (xa-air-rt-full-raw-and-lbl-map))
                            (asigs (xa-acr-merge-map (nth 2 avv) (nth 2 araw)))
                            (_alv (xa-acr-a64-lower-and-verify-opt and-man (nth 0 avv) (nth 1 avv) asigs and-td)))
-                      t)))
-         (darwin-td (xa-tgt-lookup "aarch64-apple-darwin"))
+                      t))))
+    _and-ok))
+
+;; Check that Darwin uses no svc instructions and passes manifest and AIR verification.
+(def- xa-acr-a64-st-darwin ()
+  (let* ((darwin-td (xa-tgt-lookup "aarch64-apple-darwin"))
          (darwin-asm-ir (xa-acr-a64-full-asm-ir-for darwin-td))
          (_no-svc (if (xa-acr-a64-ir-has-svc-p darwin-asm-ir)
                     (error "acr-a64-selftest: Apple ACR ASM IR must contain zero svc instructions")
@@ -250705,8 +250796,142 @@ XE U2 ^ !XE0 xA8w
                          (stock-raw (xa-air-rt-full-raw-and-lbl-map))
                          (dsigs (xa-acr-merge-map (nth 2 dvv) (nth 2 stock-raw)))
                          (_dlv (xa-acr-a64-lower-and-verify-opt darwin-man (nth 0 dvv) (nth 1 dvv) dsigs darwin-td)))
-                    t)))
-         (a64-asm-ir (xa-acr-a64-full-asm-ir))
+                    t))))
+    _d-ok))
+
+;; Check that polled CFGs verify and that poll bypasses fail closed.
+(def- xa-acr-a64-st-cfg-cases () !try
+  (let* ((pos-ir (list
+                   (list 'lbl "f_pos")
+                   (list 'bl "rt_acr_poll")
+                   (list 'lbl ".Lloop")
+                   (list 'bl "rt_acr_poll")
+                   (list 'subs-i 0 0 1)
+                   (list 'bcond "gt" ".Lloop")
+                   (list 'ret)))
+         (p-ok (xa-acr-verify-post-ra-cfg-a64 "f_pos" pos-ir))
+         ;; Mutant 1: poll-free loop cycle must fail closed.
+         (_m1 (xa-acr-a64-st-expect-cfg-err "poll-free-loop" "f_bad_loop"
+                (list (list 'lbl "f_bad_loop")
+                      (list 'bl "rt_acr_poll")
+                      (list 'lbl ".Lloop")
+                      (list 'subs-i 0 0 1)
+                      (list 'bcond "gt" ".Lloop")
+                      (list 'ret))))
+         ;; Mutant 2: unpolled external tail-jump must fail closed.
+         (_m2 (xa-acr-a64-st-expect-cfg-err "unpolled-tail" "f_bad_tail"
+                (list (list 'lbl "f_bad_tail")
+                      (list 'b "other_fn"))))
+         ;; Mutant 3: an address-taken (handler adr) landing pad stays a root when a dead block jumps in.
+         (_m3 (xa-acr-a64-st-expect-cfg-err "shield-bypass-dead-edge-into-pad" "f_shield"
+                (list (list 'lbl "f_shield") (list 'adr-lbl 0 90000002) (list 'bl "rt_acr_poll") (list 'ret)
+                      (list 'lbl 90000001) (list 'b 90000002)
+                      (list 'lbl 90000002) (list 'b "other_fn"))))
+         ;; Mutant 4: ... and when a polled path reaches it, since runtime unwind skips that poll.
+         (_m4 (xa-acr-a64-st-expect-cfg-err "polled-edge-into-pad" "f_polled_pad"
+                (list (list 'lbl "f_polled_pad") (list 'adr-lbl 0 90000002) (list 'bl "rt_acr_poll")
+                      (list 'b 90000002) (list 'lbl 90000002) (list 'b "other_fn"))))
+         ;; Positive: an unreferenced local trampoline label is dead code, not an entry root.
+         (dt-ok (xa-acr-verify-post-ra-cfg-a64 "f_dead_tramp"
+                  (list (list 'lbl "f_dead_tramp") (list 'bl "rt_acr_poll") (list 'subs-i 0 0 7)
+                        (list 'bcond "ne" 90000040) (list 'b 90000042)
+                        (list 'lbl 90000039) (list 'b 90000040)
+                        (list 'lbl 90000042) (list 'b "other_fn")
+                        (list 'lbl 90000040) (list 'bl "rt_b_map_get_raw") (list 'b 90000042))))
+         ;; Positive: a direct xjtb_ jump-table target tail-calling after the poll is reached only through
+         ;; the exact table edge, so it is not an entry root.
+         (jt-ok (xa-acr-verify-post-ra-cfg-a64-opts "f_jt"
+                  (list (list 'lbl "f_jt") (list 'bl "rt_acr_poll")
+                        (list 'adr-lbl 16 "xjtbl_1") (list 'ldr-rx 16 16 0 1) (list 'br 16)
+                        (list 'lbl "xjtb_2") (list 'b "other_fn")
+                        (list 'lbl "xjtb_3") (list 'ret))
+                  (xa-sb-put "xjtbl_1" (list "xjtb_2" "xjtb_3") (map)))))
+    (if (not (and (pairp p-ok) (car p-ok) (pairp dt-ok) (car dt-ok) (pairp jt-ok) (car jt-ok)))
+      (error "acr-a64-selftest: positive CFG check failed")
+      t)))
+
+;; Check frame-byte accounting, max-frame patching, and object target acceptance.
+(def- xa-acr-a64-st-frame-guard () !try
+  ;; Verify AArch64 green-stack frame guard accounting (positive + fail-closed negative cases).
+  (let* ((fg-ir (list (list 'lbl "xfn_fg") (list 'ldr-x 16 28 504)
+                      (list 'cmp-sp 31 16) (list 'bcond "ls" "rt_sb_stack_err")
+                      (list 'stp-pre 29 30 31 -2) (list 'mov-rr 29 31)
+                      (list 'sub-i 31 31 4095) (list 'sub-i12 31 31 2)
+                      (list 'bl "rt_acr_poll") (list 'ret)))
+         (fb (xa-acr-a64-user-frame-bytes fg-ir 16))
+         (expected-fb (+ 16 (+ 16 (+ 4095 8192))))
+         (mf (xa-acr-a64-max-frame (xa-acr-a64-max-frame 0 fg-ir) (list (list 'ret))))
+         (dn (xa-norm-insts (xa-acr-rt-data-ir)))
+         (pd (xa-acr-a64-patch-max-frame dn 54321 nil))
+         (miss (xa-try (lambda ()
+                 (xa-acr-a64-patch-max-frame (list (list 0 "acr_other") (list 46 0)) 1 nil))))
+         (miss-nil (xa-try (lambda () (xa-acr-a64-patch-max-frame nil 1 nil))))
+         (bad-q (xa-try (lambda ()
+                  (xa-acr-a64-patch-max-frame (list (list 0 "acr_max_frame") (list 0 "other")) 1 nil))))
+         (bad-ext (xa-try (lambda ()
+                    (xa-acr-a64-user-frame-bytes (list (list 'sub-ext 31 31 16)) 16))))
+         (bad-aext (xa-try (lambda ()
+                     (xa-acr-a64-user-frame-bytes (list (list 'add-ext 31 31 16)) 16))))
+         (bad-subr (xa-try (lambda ()
+                     (xa-acr-a64-user-frame-bytes (list (list 'sub-r 31 31 16)) 16))))
+         (bad-subsi (xa-try (lambda ()
+                      (xa-acr-a64-user-frame-bytes (list (list 'subs-i 31 31 16)) 16))))
+         (bad-subsi12 (xa-try (lambda ()
+                        (xa-acr-a64-user-frame-bytes (list (list 'subs-i12 31 31 1)) 16))))
+         (bad-flt (xa-try (lambda ()
+                    (xa-acr-a64-user-frame-bytes (list (list 'sub-i 31 31 0.5)) 16))))
+         (bad-neg (xa-try (lambda ()
+                    (xa-acr-a64-user-frame-bytes (list (list 'sub-i 31 31 -16)) 16))))
+         (bad-ovf (xa-try (lambda ()
+                    (xa-acr-a64-user-frame-bytes (list (list 'sub-i12 31 31 1)) 1073741824))))
+         (ok-and (xa-try (lambda () (xa-acr-a64-check-obj-target "aarch64-linux-android"))))
+         (ok-and2 (xa-try (lambda () (xa-acr-a64-check-obj-target "arm64-android"))))
+         (bad-x64 (xa-try (lambda () (xa-acr-a64-check-obj-target "x86-64-linux"))))
+         (bad-wasm (xa-try (lambda () (xa-acr-a64-check-obj-target "wasm32-wasi")))))
+    (cond
+      ((not (and (vecp ok-and) (eq (at ok-and 0) 'ok) (xa-tgt-android-p (at ok-and 1))))
+       (error "acr-a64-selftest: aarch64-linux-android rejected by xa-acr-a64-check-obj-target"))
+      ((not (and (vecp ok-and2) (eq (at ok-and2 0) 'ok) (xa-tgt-android-p (at ok-and2 1))))
+       (error "acr-a64-selftest: arm64-android alias rejected by xa-acr-a64-check-obj-target"))
+      ((and (vecp bad-x64) (eq (at bad-x64 0) 'ok))
+       (error "acr-a64-selftest: x86-64-linux accepted by xa-acr-a64-check-obj-target"))
+      ((and (vecp bad-wasm) (eq (at bad-wasm 0) 'ok))
+       (error "acr-a64-selftest: wasm32-wasi accepted by xa-acr-a64-check-obj-target"))
+      ((not (equal fb expected-fb))
+       (error (cat "acr-a64-selftest: frame bytes " (cat (str fb) (cat " != " (str expected-fb))))))
+      ((not (equal mf expected-fb))
+       (error (cat "acr-a64-selftest: max frame " (cat (str mf) (cat " != " (str expected-fb))))))
+      ((not (xa-acr-c-quad-after-p pd "acr_max_frame" 54321))
+       (error "acr-a64-selftest: acr_max_frame was not patched"))
+      ((and (vecp miss) (eq (at miss 0) 'ok))
+       (error "acr-a64-selftest: missing acr_max_frame label accepted"))
+      ((and (vecp miss-nil) (eq (at miss-nil 0) 'ok))
+       (error "acr-a64-selftest: nil .data accepted"))
+      ((and (vecp bad-q) (eq (at bad-q 0) 'ok))
+       (error "acr-a64-selftest: non-quad successor accepted"))
+      ((and (vecp bad-ext) (eq (at bad-ext 0) 'ok))
+       (error "acr-a64-selftest: dynamic sub-ext sp update accepted"))
+      ((and (vecp bad-aext) (eq (at bad-aext 0) 'ok))
+       (error "acr-a64-selftest: dynamic add-ext sp update accepted"))
+      ((and (vecp bad-subr) (eq (at bad-subr 0) 'ok))
+       (error "acr-a64-selftest: dynamic sub-r sp update accepted"))
+      ((and (vecp bad-subsi) (eq (at bad-subsi 0) 'ok))
+       (error "acr-a64-selftest: dynamic subs-i sp update accepted"))
+      ((and (vecp bad-subsi12) (eq (at bad-subsi12 0) 'ok))
+       (error "acr-a64-selftest: dynamic subs-i12 sp update accepted"))
+      ((and (vecp bad-flt) (eq (at bad-flt 0) 'ok))
+       (error "acr-a64-selftest: fractional f64 immediate accepted"))
+      ((and (vecp bad-neg) (eq (at bad-neg 0) 'ok))
+       (error "acr-a64-selftest: negative sub-i immediate accepted"))
+      ((and (vecp bad-ovf) (eq (at bad-ovf 0) 'ok))
+       (error "acr-a64-selftest: >1GiB frame overflow accepted"))
+      (t t))))
+
+;; Verify AArch64 ACR manifests and runtime lowering, then check CFG and frame guards.
+(def xa-acr-selftest-a64 () (!jit !io !try)
+  (xa-acr-a64-st-android)
+  (xa-acr-a64-st-darwin)
+  (let* ((a64-asm-ir (xa-acr-a64-full-asm-ir))
          (man (xa-acr-a64-manifest a64-asm-ir))
          (vr (xa-acr-validate-manifest man)))
     (if (not (xa-acr-ok-p vr))
@@ -250724,127 +250949,8 @@ XE U2 ^ !XE0 xA8w
              (ver (xa-air-verify-mod-opts opt-lmod t)))
         (if (null (nth 0 ver))
           (error (cat "acr-a64-selftest: AIR verify failed: " (xa-be-a64-join-errs (nth 1 ver))))
-          (let* ((pos-ir (list
-                           (list 'lbl "f_pos")
-                           (list 'bl "rt_acr_poll")
-                           (list 'lbl ".Lloop")
-                           (list 'bl "rt_acr_poll")
-                           (list 'subs-i 0 0 1)
-                           (list 'bcond "gt" ".Lloop")
-                           (list 'ret)))
-                 (p-ok (xa-acr-verify-post-ra-cfg-a64 "f_pos" pos-ir))
-                 ;; Mutant 1: poll-free loop cycle must fail closed.
-                 (_m1 (xa-acr-a64-st-expect-cfg-err "poll-free-loop" "f_bad_loop"
-                        (list (list 'lbl "f_bad_loop")
-                              (list 'bl "rt_acr_poll")
-                              (list 'lbl ".Lloop")
-                              (list 'subs-i 0 0 1)
-                              (list 'bcond "gt" ".Lloop")
-                              (list 'ret))))
-                 ;; Mutant 2: unpolled external tail-jump must fail closed.
-                 (_m2 (xa-acr-a64-st-expect-cfg-err "unpolled-tail" "f_bad_tail"
-                        (list (list 'lbl "f_bad_tail")
-                              (list 'b "other_fn"))))
-                 ;; Mutant 3: an address-taken (handler adr) landing pad stays a root when a dead block jumps in.
-                 (_m3 (xa-acr-a64-st-expect-cfg-err "shield-bypass-dead-edge-into-pad" "f_shield"
-                        (list (list 'lbl "f_shield") (list 'adr-lbl 0 90000002) (list 'bl "rt_acr_poll") (list 'ret)
-                              (list 'lbl 90000001) (list 'b 90000002)
-                              (list 'lbl 90000002) (list 'b "other_fn"))))
-                 ;; Mutant 4: ... and when a polled path reaches it, since runtime unwind skips that poll.
-                 (_m4 (xa-acr-a64-st-expect-cfg-err "polled-edge-into-pad" "f_polled_pad"
-                        (list (list 'lbl "f_polled_pad") (list 'adr-lbl 0 90000002) (list 'bl "rt_acr_poll")
-                              (list 'b 90000002) (list 'lbl 90000002) (list 'b "other_fn"))))
-                 ;; Positive: an unreferenced local trampoline label is dead code, not an entry root.
-                 (dt-ok (xa-acr-verify-post-ra-cfg-a64 "f_dead_tramp"
-                          (list (list 'lbl "f_dead_tramp") (list 'bl "rt_acr_poll") (list 'subs-i 0 0 7)
-                                (list 'bcond "ne" 90000040) (list 'b 90000042)
-                                (list 'lbl 90000039) (list 'b 90000040)
-                                (list 'lbl 90000042) (list 'b "other_fn")
-                                (list 'lbl 90000040) (list 'bl "rt_b_map_get_raw") (list 'b 90000042))))
-                 ;; Positive: a direct xjtb_ jump-table target tail-calling after the poll is reached only through
-                 ;; the exact table edge, so it is not an entry root.
-                 (jt-ok (xa-acr-verify-post-ra-cfg-a64-opts "f_jt"
-                          (list (list 'lbl "f_jt") (list 'bl "rt_acr_poll")
-                                (list 'adr-lbl 16 "xjtbl_1") (list 'ldr-rx 16 16 0 1) (list 'br 16)
-                                (list 'lbl "xjtb_2") (list 'b "other_fn")
-                                (list 'lbl "xjtb_3") (list 'ret))
-                          (xa-sb-put "xjtbl_1" (list "xjtb_2" "xjtb_3") (map)))))
-            (if (not (and (pairp p-ok) (car p-ok) (pairp dt-ok) (car dt-ok) (pairp jt-ok) (car jt-ok)))
-              (error "acr-a64-selftest: positive CFG check failed")
-              ;; Verify AArch64 green-stack frame guard accounting (positive + fail-closed negative cases).
-              (let* ((fg-ir (list (list 'lbl "xfn_fg") (list 'ldr-x 16 28 504)
-                                  (list 'cmp-sp 31 16) (list 'bcond "ls" "rt_sb_stack_err")
-                                  (list 'stp-pre 29 30 31 -2) (list 'mov-rr 29 31)
-                                  (list 'sub-i 31 31 4095) (list 'sub-i12 31 31 2)
-                                  (list 'bl "rt_acr_poll") (list 'ret)))
-                     (fb (xa-acr-a64-user-frame-bytes fg-ir 16))
-                     (expected-fb (+ 16 (+ 16 (+ 4095 8192))))
-                     (mf (xa-acr-a64-max-frame (xa-acr-a64-max-frame 0 fg-ir) (list (list 'ret))))
-                     (dn (xa-norm-insts (xa-acr-rt-data-ir)))
-                     (pd (xa-acr-a64-patch-max-frame dn 54321 nil))
-                     (miss (xa-try (lambda ()
-                             (xa-acr-a64-patch-max-frame (list (list 0 "acr_other") (list 46 0)) 1 nil))))
-                     (miss-nil (xa-try (lambda () (xa-acr-a64-patch-max-frame nil 1 nil))))
-                     (bad-q (xa-try (lambda ()
-                              (xa-acr-a64-patch-max-frame (list (list 0 "acr_max_frame") (list 0 "other")) 1 nil))))
-                     (bad-ext (xa-try (lambda ()
-                                (xa-acr-a64-user-frame-bytes (list (list 'sub-ext 31 31 16)) 16))))
-                     (bad-aext (xa-try (lambda ()
-                                 (xa-acr-a64-user-frame-bytes (list (list 'add-ext 31 31 16)) 16))))
-                     (bad-subr (xa-try (lambda ()
-                                 (xa-acr-a64-user-frame-bytes (list (list 'sub-r 31 31 16)) 16))))
-                     (bad-subsi (xa-try (lambda ()
-                                  (xa-acr-a64-user-frame-bytes (list (list 'subs-i 31 31 16)) 16))))
-                     (bad-subsi12 (xa-try (lambda ()
-                                    (xa-acr-a64-user-frame-bytes (list (list 'subs-i12 31 31 1)) 16))))
-                     (bad-flt (xa-try (lambda ()
-                                (xa-acr-a64-user-frame-bytes (list (list 'sub-i 31 31 0.5)) 16))))
-                     (bad-neg (xa-try (lambda ()
-                                (xa-acr-a64-user-frame-bytes (list (list 'sub-i 31 31 -16)) 16))))
-                     (bad-ovf (xa-try (lambda ()
-                                (xa-acr-a64-user-frame-bytes (list (list 'sub-i12 31 31 1)) 1073741824))))
-                     (ok-and (xa-try (lambda () (xa-acr-a64-check-obj-target "aarch64-linux-android"))))
-                     (ok-and2 (xa-try (lambda () (xa-acr-a64-check-obj-target "arm64-android"))))
-                     (bad-x64 (xa-try (lambda () (xa-acr-a64-check-obj-target "x86-64-linux"))))
-                     (bad-wasm (xa-try (lambda () (xa-acr-a64-check-obj-target "wasm32-wasi")))))
-                (cond
-                  ((not (and (vecp ok-and) (eq (at ok-and 0) 'ok) (xa-tgt-android-p (at ok-and 1))))
-                   (error "acr-a64-selftest: aarch64-linux-android rejected by xa-acr-a64-check-obj-target"))
-                  ((not (and (vecp ok-and2) (eq (at ok-and2 0) 'ok) (xa-tgt-android-p (at ok-and2 1))))
-                   (error "acr-a64-selftest: arm64-android alias rejected by xa-acr-a64-check-obj-target"))
-                  ((and (vecp bad-x64) (eq (at bad-x64 0) 'ok))
-                   (error "acr-a64-selftest: x86-64-linux accepted by xa-acr-a64-check-obj-target"))
-                  ((and (vecp bad-wasm) (eq (at bad-wasm 0) 'ok))
-                   (error "acr-a64-selftest: wasm32-wasi accepted by xa-acr-a64-check-obj-target"))
-                  ((not (equal fb expected-fb))
-                   (error (cat "acr-a64-selftest: frame bytes " (cat (str fb) (cat " != " (str expected-fb))))))
-                  ((not (equal mf expected-fb))
-                   (error (cat "acr-a64-selftest: max frame " (cat (str mf) (cat " != " (str expected-fb))))))
-                  ((not (xa-acr-c-quad-after-p pd "acr_max_frame" 54321))
-                   (error "acr-a64-selftest: acr_max_frame was not patched"))
-                  ((and (vecp miss) (eq (at miss 0) 'ok))
-                   (error "acr-a64-selftest: missing acr_max_frame label accepted"))
-                  ((and (vecp miss-nil) (eq (at miss-nil 0) 'ok))
-                   (error "acr-a64-selftest: nil .data accepted"))
-                  ((and (vecp bad-q) (eq (at bad-q 0) 'ok))
-                   (error "acr-a64-selftest: non-quad successor accepted"))
-                  ((and (vecp bad-ext) (eq (at bad-ext 0) 'ok))
-                   (error "acr-a64-selftest: dynamic sub-ext sp update accepted"))
-                  ((and (vecp bad-aext) (eq (at bad-aext 0) 'ok))
-                   (error "acr-a64-selftest: dynamic add-ext sp update accepted"))
-                  ((and (vecp bad-subr) (eq (at bad-subr 0) 'ok))
-                   (error "acr-a64-selftest: dynamic sub-r sp update accepted"))
-                  ((and (vecp bad-subsi) (eq (at bad-subsi 0) 'ok))
-                   (error "acr-a64-selftest: dynamic subs-i sp update accepted"))
-                  ((and (vecp bad-subsi12) (eq (at bad-subsi12 0) 'ok))
-                   (error "acr-a64-selftest: dynamic subs-i12 sp update accepted"))
-                  ((and (vecp bad-flt) (eq (at bad-flt 0) 'ok))
-                   (error "acr-a64-selftest: fractional f64 immediate accepted"))
-                  ((and (vecp bad-neg) (eq (at bad-neg 0) 'ok))
-                   (error "acr-a64-selftest: negative sub-i immediate accepted"))
-                  ((and (vecp bad-ovf) (eq (at bad-ovf 0) 'ok))
-                   (error "acr-a64-selftest: >1GiB frame overflow accepted"))
-                  (t
-                   (cat "acr-a64-selftest ok ("
-                        (str (xa-list-len opt-fns)) " aarch64 routines, "
-                        (str (xa-list-len (xa-acr-man-asm-roots man))) " asm roots, CFG + frame-guard verified)")))))))))))
+          (let* ((_cfg (xa-acr-a64-st-cfg-cases))
+                 (_frame (xa-acr-a64-st-frame-guard)))
+            (cat "acr-a64-selftest ok ("
+                 (str (xa-list-len opt-fns)) " aarch64 routines, "
+                 (str (xa-list-len (xa-acr-man-asm-roots man))) " asm roots, CFG + frame-guard verified)")))))))
