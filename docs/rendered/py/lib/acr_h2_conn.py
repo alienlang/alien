@@ -1,0 +1,894 @@
+# [Alien pure view (python) | 47 fns, 14 structs | 17 effectful]
+from __future__ import annotations
+from dataclasses import dataclass
+# Alien semantics helpers used below
+class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
+    __slots__ = ("name",)
+    def __init__(self, name): self.name = name
+    def __repr__(self): return self.name
+_al_syms = {}
+def sym(s): return _al_syms.setdefault(s, _AlSym(s))
+def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
+def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
+def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
+def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
+    if a is b: return True
+    if (a is None or a is False) and (b is None or b is False): return True
+    if type(a) is not type(b): return None
+    if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
+    if isinstance(a, dict):
+        if len(a) != len(b): return None
+        bm = {(type(bk), bk): (bk, bv) for bk, bv in b.items()}
+        for k, v in a.items():
+            hit = bm.get((type(k), k))
+            if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
+        return True
+    if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
+    return True if a == b else None
+def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+    if v is None: return None
+    return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
+def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
+    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
+    if not isinstance(s, str): return s[i:j]
+    return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
+def al_map_get_or(m, k, d):  # preserves nil values when key is present
+    if not isinstance(m, dict): raise TypeError("map-get-or: expected map")
+    return m[k] if k in m else d
+def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
+
+# module acr_h2_conn
+
+# export: h2pendingdata, make-h2pendingdata, h2pendingdata-sid, h2pendingdata-data, h2pendingdata-off, h2pendingdata-end-stream, h2writercmd, h2wsendraw, h2wsendctl, h2wopenstream, h2wsendreq, h2wsendresp, h2wwindowupdate, h2wpeersettings, h2wcancelstream, h2wcancelandreset, h2wresetifopen, h2wgoaway, h2wgoawayandclose, h2wstop, h2srvstream, make-h2srvstream, h2srvstream-method, h2srvstream-path, h2srvstream-scheme, h2srvstream-authority, h2srvstream-headers, h2srvstream-body-chunks, h2srvstream-recv-bytes, h2srvstream-clen, h2srvstream-recv-win, h2srvstream-recv-consumed, h2srvcoordmsg, h2srvinframe, h2srvinerr, h2srvineof, h2srvwriterev, h2srvctlack, h2srvhandlerdone, h2srvstopconn, h2readermsg, h2rdcredit, h2rdstop, h2srvstate, make-h2srvstate, h2srvstate-writer, h2srvstate-hpack, h2srvstate-streams, h2srvstate-active, h2srvstate-cont-sid, h2srvstate-cont-chunks, h2srvstate-cont-es, h2srvstate-conn-win, h2srvstate-conn-consumed, h2srvstate-last-sid, h2srvstate-got-settings, h2srvstate-max-body, h2srvstate-max-streams, h2srvstate-buffered, h2srvstate-buf-max, h2srvstate-ctl-pending, h2srvstate-with-hpack, h2srvstate-with-streams, h2srvstate-with-active, h2srvstate-with-cont-sid, h2srvstate-with-cont-chunks, h2srvstate-with-cont-es, h2srvstate-with-conn-win, h2srvstate-with-conn-consumed, h2srvstate-with-last-sid, h2srvstate-with-buffered, h2srvstate-with-ctl-pending, h2handlerfin, h2srvmgrmsg, h2mgraccept, h2mgraccepterdone, h2mgrconndone, h2mgrstop, h2mgrstopped, h2acceptmsg, h2acceptstop, h2exactres, h2exactok, h2exacteof, h2parsedheaders, h2parsedheaders-err, h2parsedheaders-method, h2parsedheaders-path, h2parsedheaders-scheme, h2parsedheaders-authority, h2parsedheaders-status, h2parsedheaders-headers, h2parsedheaders-clen, readframeres, make-readframeres, readframeres-tag, readframeres-frame, readframeres-err-code, readframeres-err-detail, readframeres-rest, reader-refill, parse-header-block, map-to-header-pairs, drop-pending-stream, adjust-stream-wins, stream-wins-overflow-p, writer-ack, reader-await-credit, header-block-too-big, active-set, active-clear, srv-idle-p, srv-wake-reader, srv-goaway, srv-drop-stream, srv-send-ctl, srv-grant-credit, srv-reset-stream, srv-apply-writer-ev, srv-await-slot, srv-clear-cont, srv-on-settings, stop-all-srv-conns, h2-srv-mgr-drain, h2-accept-loop, h2writerack, h2handlerwatchmsg, h2srvmgrreply
+
+import acr_net as net
+
+import acr_h2_hpack
+
+# Pending outbound DATA buffer for one stream awaiting connection or stream flow-control window.
+@dataclass(frozen=True)
+class AcrH2Conn__H2PendingData:
+    sid: int
+    data: str
+    off: int
+    end_stream: bool
+
+# Commands accepted by a connection's dedicated writer actor.
+@dataclass(frozen=True)
+class AcrH2Conn__H2WSendRaw:
+    wire: str
+
+@dataclass(frozen=True)
+class AcrH2Conn__H2WSendCtl:
+    wire: str
+
+@dataclass(frozen=True)
+class AcrH2Conn__H2WOpenStream:
+    sid: int
+
+@dataclass(frozen=True)
+class AcrH2Conn__H2WSendReq:
+    sid: int
+    method: str
+    path: str
+    scheme: str
+    authority: str
+    headers: dict[str, str]
+    body: str
+
+@dataclass(frozen=True)
+class AcrH2Conn__H2WSendResp:
+    sid: int
+    status: int
+    headers: dict[str, str]
+    body: str
+
+@dataclass(frozen=True)
+class AcrH2Conn__H2WWindowUpdate:
+    sid: int
+    inc: int
+
+@dataclass(frozen=True)
+class AcrH2Conn__H2WPeerSettings:
+    max_frame: int
+    init_win: int
+    hdr_tbl: int
+
+@dataclass(frozen=True)
+class AcrH2Conn__H2WCancelStream:
+    sid: int
+
+@dataclass(frozen=True)
+class AcrH2Conn__H2WCancelAndReset:
+    sid: int
+    err_code: int
+
+@dataclass(frozen=True)
+class AcrH2Conn__H2WResetIfOpen:
+    sid: int
+    err_code: int
+
+@dataclass(frozen=True)
+class AcrH2Conn__H2WGoAway:
+    last_sid: int
+    err_code: int
+    debug: str
+
+@dataclass(frozen=True)
+class AcrH2Conn__H2WGoAwayAndClose:
+    last_sid: int
+    err_code: int
+    debug: str
+    reply_to: Pid[AcrH2Conn__H2WriterAck] | None
+
+@dataclass(frozen=True)
+class AcrH2Conn__H2WStop:
+    reply_to: Pid[AcrH2Conn__H2WriterAck] | None
+
+AcrH2Conn__H2WriterCmd = AcrH2Conn__H2WSendRaw | AcrH2Conn__H2WSendCtl | AcrH2Conn__H2WOpenStream | AcrH2Conn__H2WSendReq | AcrH2Conn__H2WSendResp | AcrH2Conn__H2WWindowUpdate | AcrH2Conn__H2WPeerSettings | AcrH2Conn__H2WCancelStream | AcrH2Conn__H2WCancelAndReset | AcrH2Conn__H2WResetIfOpen | AcrH2Conn__H2WGoAway | AcrH2Conn__H2WGoAwayAndClose | AcrH2Conn__H2WStop
+
+# Synchronous completion acknowledgement from the writer actor on shutdown.
+@dataclass(frozen=True)
+class AcrH2Conn__H2WDone:
+    from_: Pid[AcrH2Conn__H2WriterCmd]
+
+AcrH2Conn__H2WriterAck = AcrH2Conn__H2WDone
+
+# Per-stream server receive assembly state (clen is -1 when no content-length was received).
+@dataclass(frozen=True)
+class AcrH2Conn__H2SrvStream:
+    method: str
+    path: str
+    scheme: str
+    authority: str
+    headers: dict[str, str]
+    body_chunks: list[str]
+    recv_bytes: int
+    clen: int
+    recv_win: int
+    recv_consumed: int
+
+# Incoming frame events, writer/handler lifecycle events, and control signals for a server connection.
+@dataclass(frozen=True)
+class AcrH2Conn__H2SrvInFrame:
+    frame: H2frame
+
+@dataclass(frozen=True)
+class AcrH2Conn__H2SrvInErr:
+    code: int
+    detail: str
+
+@dataclass(frozen=True)
+class AcrH2Conn__H2SrvInEof:
+    pass
+
+@dataclass(frozen=True)
+class AcrH2Conn__H2SrvWriterEv:
+    sid: int
+    kind: int
+
+@dataclass(frozen=True)
+class AcrH2Conn__H2SrvCtlAck:
+    pass
+
+@dataclass(frozen=True)
+class AcrH2Conn__H2SrvHandlerDone:
+    sid: int
+
+@dataclass(frozen=True)
+class AcrH2Conn__H2SrvStopConn:
+    pass
+
+AcrH2Conn__H2SrvCoordMsg = AcrH2Conn__H2SrvInFrame | AcrH2Conn__H2SrvInErr | AcrH2Conn__H2SrvInEof | AcrH2Conn__H2SrvWriterEv | AcrH2Conn__H2SrvCtlAck | AcrH2Conn__H2SrvHandlerDone | AcrH2Conn__H2SrvStopConn
+
+# Receive credit a coordinator grants its frame reader actor, bounding frames in flight between them
+# so a flood cannot grow the coordinator mailbox without limit.
+@dataclass(frozen=True)
+class AcrH2Conn__H2RdCredit:
+    n: int
+
+@dataclass(frozen=True)
+class AcrH2Conn__H2RdStop:
+    pass
+
+AcrH2Conn__H2ReaderMsg = AcrH2Conn__H2RdCredit | AcrH2Conn__H2RdStop
+
+# Complete server connection coordinator state; active maps a stream ID to a bit set
+# (1 = stream open until its response ends or it is reset, 2 = handler still running). buffered is
+# the total request-body bytes held across live streams (bounded by buf-max), ctl-pending counts
+# control replies handed to the writer but not yet flushed, ctl-recv counts PING/SETTINGS frames
+# received on this connection, and rd-consumed counts frames awaiting a reader credit refill.
+@dataclass(frozen=True)
+class AcrH2Conn__H2SrvState:
+    writer: Pid[AcrH2Conn__H2WriterCmd]
+    reader: Pid[AcrH2Conn__H2ReaderMsg]
+    hpack: Hpackctx
+    streams: dict[int, AcrH2Conn__H2SrvStream]
+    active: dict[int, int]
+    cont_sid: int
+    cont_chunks: list[str]
+    cont_es: bool
+    conn_win: int
+    conn_consumed: int
+    last_sid: int
+    peer_init_win: int
+    peer_max_frame: int
+    peer_hdr_tbl: int
+    got_settings: bool
+    max_body: int
+    max_streams: int
+    buffered: int
+    buf_max: int
+    ctl_pending: int
+    ctl_recv: int
+    rd_consumed: int
+
+# Signal from a handler actor to its watcher that the response was handed to the writer.
+@dataclass(frozen=True)
+class AcrH2Conn__H2HandlerFin:
+    pass
+
+AcrH2Conn__H2HandlerWatchMsg = AcrH2Conn__H2HandlerFin
+
+# Messages handled by the server manager / connection tracker actor.
+@dataclass(frozen=True)
+class AcrH2Conn__H2MgrAccept:
+    cfd: int
+
+@dataclass(frozen=True)
+class AcrH2Conn__H2MgrAccepterDone:
+    pass
+
+@dataclass(frozen=True)
+class AcrH2Conn__H2MgrConnDone:
+    cpid: Pid[AcrH2Conn__H2SrvCoordMsg]
+
+@dataclass(frozen=True)
+class AcrH2Conn__H2MgrStop:
+    reply_to: Pid[AcrH2Conn__H2SrvMgrReply]
+
+AcrH2Conn__H2SrvMgrMsg = AcrH2Conn__H2MgrAccept | AcrH2Conn__H2MgrAccepterDone | AcrH2Conn__H2MgrConnDone | AcrH2Conn__H2MgrStop
+
+# Reply from the server manager confirming shutdown.
+@dataclass(frozen=True)
+class AcrH2Conn__H2MgrStopped:
+    from_: Pid[AcrH2Conn__H2SrvMgrMsg]
+
+AcrH2Conn__H2SrvMgrReply = AcrH2Conn__H2MgrStopped
+
+# Stop request for the server accept loop actor.
+@dataclass(frozen=True)
+class AcrH2Conn__H2AcceptStop:
+    pass
+
+AcrH2Conn__H2AcceptMsg = AcrH2Conn__H2AcceptStop
+
+# Result of reading exact byte count from a transport with leftover buffer.
+@dataclass(frozen=True)
+class AcrH2Conn__H2ExactOk:
+    data: str
+    rest: str
+
+@dataclass(frozen=True)
+class AcrH2Conn__H2ExactEof:
+    pass
+
+AcrH2Conn__H2ExactRes = AcrH2Conn__H2ExactOk | AcrH2Conn__H2ExactEof
+
+# Validated RFC 9113 header block: err is "" when well-formed, status is -1 when absent,
+# and clen is the declared content-length or -1.
+@dataclass(frozen=True)
+class AcrH2Conn__H2ParsedHeaders:
+    err: str
+    method: str
+    path: str
+    scheme: str
+    authority: str
+    status: int
+    headers: dict[str, str]
+    clen: int
+
+# Result of reading one full validated frame from a transport.
+@dataclass(frozen=True)
+class AcrH2Conn__ReadFrameRes:
+    tag: str
+    frame: H2frame | None
+    err_code: int
+    err_detail: str
+    rest: str
+
+# Frames a coordinator consumes before granting the reader another batch of credit.
+def acr_h2_conn__reader_refill() -> int:
+    return 32
+
+# Check field-name bytes from i: no control/space/DEL/non-ASCII, uppercase, or colon.
+# local
+def acr_h2_conn__hdr_name_ok_loop(s: str, i: int, n: int) -> bool:
+    if (i >= n):
+        return True
+    else:
+        c = al_at(s, i)
+        if ((c <= 32) or (c >= 127) or ((c >= 65) and (c <= 90)) or al_num_eq(c, 58)):
+            return None
+        else:
+            return acr_h2_conn__hdr_name_ok_loop(s, al_wrap((i + 1)), n)
+
+# Return t when name is a valid lowercase field name, or a pseudo-header with a valid suffix.
+# local
+def acr_h2_conn__hdr_name_ok(name: str) -> bool:
+    n = al_len(name)
+    if al_num_eq(n, 0):
+        return None
+    elif al_num_eq(al_at(name, 0), 58):
+        return (acr_h2_conn__hdr_name_ok_loop(name, 1, n) if (n > 1) else None)
+    else:
+        return acr_h2_conn__hdr_name_ok_loop(name, 0, n)
+
+# Check field-value bytes from i for NUL, CR, or LF.
+# local
+def acr_h2_conn__hdr_value_ok_loop(s: str, i: int, n: int) -> bool:
+    if (i >= n):
+        return True
+    else:
+        c = al_at(s, i)
+        if (al_num_eq(c, 0) or al_num_eq(c, 10) or al_num_eq(c, 13)):
+            return None
+        else:
+            return acr_h2_conn__hdr_value_ok_loop(s, al_wrap((i + 1)), n)
+
+# Return t for space or horizontal tab.
+# local
+def acr_h2_conn__hdr_ws_p(c: int) -> bool:
+    return (al_bool(al_num_eq(c, 32)) or al_bool(al_num_eq(c, 9)))
+
+# Return t when a field value has no NUL/CR/LF and no leading or trailing whitespace.
+# local
+def acr_h2_conn__hdr_value_ok(v: str) -> bool:
+    n = al_len(v)
+    if al_num_eq(n, 0):
+        return True
+    else:
+        return (
+            (
+                acr_h2_conn__hdr_value_ok_loop(v, 0, n)
+                if (not al_truthy(acr_h2_conn__hdr_ws_p(al_at(v, al_wrap((n - 1))))))
+                else None
+            )
+            if (not al_truthy(acr_h2_conn__hdr_ws_p(al_at(v, 0))))
+            else None
+        )
+
+# Return t for connection-specific fields that RFC 9113 Section 8.2.2 forbids in HTTP/2.
+# local
+def acr_h2_conn__conn_specific_hdr_p(k: str) -> bool:
+    return (
+        al_equal(k, "connection") or
+        (
+            al_equal(k, "transfer-encoding") or
+            (al_equal(k, "keep-alive") or (al_equal(k, "proxy-connection") or al_equal(k, "upgrade")))
+        )
+    )
+
+# Parse a 3-digit :status value into 100..599, or -1 when malformed.
+# local
+def acr_h2_conn__parse_status(v: str) -> int:
+    if (not al_num_eq(al_len(v), 3)):
+        return -1
+    else:
+        n = parse_dec(v)
+        if ((n >= 100) and (n <= 599)):
+            return n
+        else:
+            return -1
+
+# Separator for a repeated regular field: cookie joins with "; " (RFC 9113 Section 8.2.3), set-cookie
+# joins with LF (never valid inside a value, so the split is lossless), and others join with ", ".
+# local
+def acr_h2_conn__hdr_join_sep(k: str) -> str:
+    if al_equal(k, "cookie"):
+        return "; "
+    elif al_equal(k, "set-cookie"):
+        return "\n"
+    else:
+        return ", "
+
+# Record one regular field value, newest first, so repeated fields are joined once (linear time).
+# local
+def acr_h2_conn__hdr_frag_add(frags: dict[str, list[str]], k: str, v: str) -> dict[str, list[str]]:
+    return map_put(frags, k, cons(v, (frags.get(k) if (k in frags) else None)))
+
+# Join each field's collected values once with its separator into the regular header map.
+# local
+def acr_h2_conn__hdr_join_frags(frags: dict[str, list[str]], keys: list[str], hdrs: dict[str, str]) -> dict[str, str]:
+    if (keys is None):
+        return hdrs
+    else:
+        k = head(keys)
+        return acr_h2_conn__hdr_join_frags(frags, tail(keys), map_put(hdrs, k, string_join(reverse(frags.get(k)), acr_h2_conn__hdr_join_sep(k))))
+
+# Return ph marked malformed with detail.
+# local
+def acr_h2_conn__ph_fail(ph: AcrH2Conn__H2ParsedHeaders, detail: str) -> AcrH2Conn__H2ParsedHeaders:
+    return acr_h2_conn__h2parsedheaders_with_err(ph, detail)
+
+# Record one request pseudo-header, rejecting unknown names (mode 0 only).
+# local
+def acr_h2_conn__ph_set_req_pseudo(ph: AcrH2Conn__H2ParsedHeaders, k: str, v: str) -> AcrH2Conn__H2ParsedHeaders:
+    if al_equal(k, ":method"):
+        return acr_h2_conn__h2parsedheaders_with_method(ph, v)
+    elif al_equal(k, ":path"):
+        return acr_h2_conn__h2parsedheaders_with_path(ph, v)
+    elif al_equal(k, ":scheme"):
+        return acr_h2_conn__h2parsedheaders_with_scheme(ph, v)
+    elif al_equal(k, ":authority"):
+        return acr_h2_conn__h2parsedheaders_with_authority(ph, v)
+    else:
+        return acr_h2_conn__ph_fail(ph, ("unknown request pseudo-header " + k))
+
+# Record one content-length field, rejecting malformed or conflicting duplicates.
+# local
+def acr_h2_conn__ph_add_clen(ph: AcrH2Conn__H2ParsedHeaders, v: str) -> AcrH2Conn__H2ParsedHeaders:
+    n = parse_dec(v)
+    old = acr_h2_conn__h2parsedheaders_clen(ph)
+    if (n < 0):
+        return acr_h2_conn__ph_fail(ph, "invalid content-length")
+    elif ((old >= 0) and (not al_num_eq(old, n))):
+        return acr_h2_conn__ph_fail(ph, "conflicting content-length")
+    elif (old >= 0):
+        return ph
+    else:
+        return acr_h2_conn__h2parsedheaders_with_headers(
+            acr_h2_conn__h2parsedheaders_with_clen(ph, n),
+            map_put(acr_h2_conn__h2parsedheaders_headers(ph), "content-length", v)
+        )
+
+# Validate header pairs in order for mode 0 (request), 1 (response), or 2 (trailers).
+# local
+def acr_h2_conn__parse_hdr_loop(pairs: list[tuple[str, str]], mode: int, seen_reg: bool, seen: dict[str, bool], ph: AcrH2Conn__H2ParsedHeaders, frags: dict[str, list[str]]) -> AcrH2Conn__H2ParsedHeaders:
+    if (not al_equal(acr_h2_conn__h2parsedheaders_err(ph), "")):
+        return ph
+    elif (pairs is None):
+        return acr_h2_conn__finish_parsed_headers(acr_h2_conn__h2parsedheaders_with_headers(
+            ph,
+            acr_h2_conn__hdr_join_frags(frags, map_keys(frags), acr_h2_conn__h2parsedheaders_headers(ph))
+        ), mode, seen)
+    else:
+        k = head(head(pairs))
+        v = tail(head(pairs))
+        rest = tail(pairs)
+        if (not al_truthy(acr_h2_conn__hdr_name_ok(k))):
+            return acr_h2_conn__ph_fail(ph, "invalid header field name")
+        elif (not al_truthy(acr_h2_conn__hdr_value_ok(v))):
+            return acr_h2_conn__ph_fail(ph, ("invalid header field value for " + k))
+        elif al_num_eq(al_at(k, 0), 58):
+            if al_truthy(seen_reg):
+                return acr_h2_conn__ph_fail(ph, "pseudo-header after regular header")
+            elif al_num_eq(mode, 2):
+                return acr_h2_conn__ph_fail(ph, "pseudo-header in trailers")
+            elif (k in seen):
+                return acr_h2_conn__ph_fail(ph, ("duplicate pseudo-header " + k))
+            elif al_num_eq(mode, 1):
+                if al_equal(k, ":status"):
+                    return acr_h2_conn__parse_hdr_loop(rest, mode, None, map_put(seen, k, True), acr_h2_conn__h2parsedheaders_with_status(ph, acr_h2_conn__parse_status(v)), frags)
+                else:
+                    return acr_h2_conn__ph_fail(ph, ("unknown response pseudo-header " + k))
+            else:
+                return acr_h2_conn__parse_hdr_loop(rest, mode, None, map_put(seen, k, True), acr_h2_conn__ph_set_req_pseudo(ph, k, v), frags)
+        elif al_truthy(acr_h2_conn__conn_specific_hdr_p(k)):
+            return acr_h2_conn__ph_fail(ph, ("connection-specific header " + k))
+        elif (al_equal(k, "te") and (not al_equal(v, "trailers"))):
+            return acr_h2_conn__ph_fail(ph, "TE other than trailers")
+        elif al_equal(k, "content-length"):
+            return acr_h2_conn__parse_hdr_loop(rest, mode, True, seen, acr_h2_conn__ph_add_clen(ph, v), frags)
+        else:
+            return acr_h2_conn__parse_hdr_loop(rest, mode, True, seen, ph, acr_h2_conn__hdr_frag_add(frags, k, v))
+
+# Apply the required pseudo-header rules once all fields of a block were validated, joining any
+# repeated field exactly once.
+# local
+def acr_h2_conn__finish_parsed_headers(ph: AcrH2Conn__H2ParsedHeaders, mode: int, seen: dict[str, bool]) -> AcrH2Conn__H2ParsedHeaders:
+    method = acr_h2_conn__h2parsedheaders_method(ph)
+    if al_num_eq(mode, 1):
+        if (acr_h2_conn__h2parsedheaders_status(ph) < 100):
+            return acr_h2_conn__ph_fail(ph, "missing or invalid :status")
+        else:
+            return ph
+    elif al_num_eq(mode, 2):
+        return ph
+    elif ((not (":method" in seen)) or al_num_eq(al_len(method), 0)):
+        return acr_h2_conn__ph_fail(ph, "missing :method")
+    elif al_equal(method, "CONNECT"):
+        if ((":scheme" in seen) or
+            (":path" in seen) or
+            al_num_eq(al_len(acr_h2_conn__h2parsedheaders_authority(ph)), 0)):
+            return acr_h2_conn__ph_fail(ph, "malformed CONNECT request")
+        else:
+            return ph
+    elif ((not (":scheme" in seen)) or (not (":path" in seen))):
+        return acr_h2_conn__ph_fail(ph, "missing :scheme or :path")
+    elif (al_num_eq(al_len(acr_h2_conn__h2parsedheaders_path(ph)), 0) or
+        al_num_eq(al_len(acr_h2_conn__h2parsedheaders_scheme(ph)), 0)):
+        return acr_h2_conn__ph_fail(ph, "empty :path or :scheme")
+    else:
+        return ph
+
+# Validate a decoded header block for mode 0 (request), 1 (response), or 2 (trailers).
+def acr_h2_conn__parse_header_block(pairs: list[tuple[str, str]], mode: int) -> AcrH2Conn__H2ParsedHeaders:
+    return acr_h2_conn__parse_hdr_loop(pairs, mode, None, {}, acr_h2_conn__make_h2parsedheaders("", "", "", "", "", -1, {}, -1), {})
+
+# Split s on LF bytes from i into a reversed list of pieces.
+# local
+def acr_h2_conn__split_lf_loop(s: str, i: int, start: int, n: int, acc: list[str]) -> list[str]:
+    if (i >= n):
+        return cons(al_sub(s, start, n), acc)
+    elif al_num_eq(al_at(s, i), 10):
+        return acr_h2_conn__split_lf_loop(s, al_wrap((i + 1)), al_wrap((i + 1)), n, cons(al_sub(s, start, i), acc))
+    else:
+        return acr_h2_conn__split_lf_loop(s, al_wrap((i + 1)), start, n, acc)
+
+# Append (name . value) pairs for each valid value piece onto acc (reversed order).
+# local
+def acr_h2_conn__push_hdr_values(name: str, vals: list[str], acc: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    if (vals is None):
+        return acc
+    else:
+        return acr_h2_conn__push_hdr_values(name, tail(vals), (cons(cons(name, head(vals)), acc) if al_truthy(acr_h2_conn__hdr_value_ok(head(vals))) else acc))
+
+# Convert a regular header map into lowercased HPACK (name . value) pairs: connection-specific,
+# pseudo, and malformed names are dropped, set-cookie is split on LF into separate fields, and
+# values containing NUL/CR/LF are dropped so handlers can never inject header lines.
+def acr_h2_conn__map_to_header_pairs(m: dict[str, str], keys: list[str], acc: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    if (keys is None):
+        return reverse(acc)
+    else:
+        k = head(keys)
+        kl = string_downcase(k)
+        v = m.get(k)
+        if ((not al_truthy(acr_h2_conn__hdr_name_ok(kl))) or
+            al_num_eq(al_at(kl, 0), 58) or
+            al_truthy(acr_h2_conn__conn_specific_hdr_p(kl)) or
+            (al_equal(kl, "te") and (not al_equal(v, "trailers")))):
+            return acr_h2_conn__map_to_header_pairs(m, tail(keys), acc)
+        elif al_equal(kl, "set-cookie"):
+            return acr_h2_conn__map_to_header_pairs(m, tail(keys), acr_h2_conn__push_hdr_values(kl, reverse(acr_h2_conn__split_lf_loop(v, 0, 0, al_len(v), None)), acc))
+        else:
+            return acr_h2_conn__map_to_header_pairs(m, tail(keys), acr_h2_conn__push_hdr_values(kl, [v], acc))
+
+# Remove all pending outbound DATA entries belonging to stream sid.
+def acr_h2_conn__drop_pending_stream(xs: list[AcrH2Conn__H2PendingData], sid: int, acc: list[AcrH2Conn__H2PendingData]) -> list[AcrH2Conn__H2PendingData]:
+    if (xs is None):
+        return reverse(acc)
+    else:
+        p = head(xs)
+        if al_num_eq(acr_h2_conn__h2pendingdata_sid(p), sid):
+            return acr_h2_conn__drop_pending_stream(tail(xs), sid, acc)
+        else:
+            return acr_h2_conn__drop_pending_stream(tail(xs), sid, cons(p, acc))
+
+# Adjust every open per-stream send window by delta when peer SETTINGS_INITIAL_WINDOW_SIZE changes.
+def acr_h2_conn__adjust_stream_wins(swins: dict[int, int], ks: list[int], delta: int) -> dict[int, int]:
+    if (ks is None):
+        return swins
+    else:
+        sid = head(ks)
+        return acr_h2_conn__adjust_stream_wins(map_put(swins, sid, al_wrap((swins.get(sid) + delta))), tail(ks), delta)
+
+# Return t when any stream send window exceeds the 2^31 - 1 maximum (RFC 9113 Section 6.9.2).
+def acr_h2_conn__stream_wins_overflow_p(swins: dict[int, int], ks: list[int]) -> bool:
+    if (ks is None):
+        return None
+    elif (swins.get(head(ks)) > 2147483647):
+        return True
+    else:
+        return acr_h2_conn__stream_wins_overflow_p(swins, tail(ks))
+
+# Reply to an optional shutdown waiter.
+# !caps: !actors
+def acr_h2_conn__writer_ack(reply_to: Pid[AcrH2Conn__H2WriterAck] | None) -> bool:
+    if (not (reply_to is None)):
+        send(reply_to, AcrH2Conn__H2WDone(self()))
+    return True
+
+# Block until the coordinator grants more read credit, returning -1 once it tells this reader to
+# stop. Every coordinator exit path sends that stop, so a parked reader never outlives its
+# connection; the timeout is only a last resort for a coordinator that died without one.
+# !caps: !actors
+def acr_h2_conn__reader_await_credit(credits: int) -> int:
+    if (credits > 0):
+        return credits
+    else:
+        __xar_msg = recv_timeout(30000)  # recv-match
+        if __xar_msg is None:
+            return 1
+        else:
+            __xar_m = __xar_msg[1]
+            match __xar_m:
+                case AcrH2Conn__H2RdCredit(n):
+                    return al_wrap((credits + n))
+                case AcrH2Conn__H2RdStop():
+                    return -1
+
+# Sum the byte lengths of a list of header block fragments.
+# local
+def acr_h2_conn__chunks_total_len(xs: list[str], acc: int) -> int:
+    if (xs is None):
+        return acc
+    else:
+        return acr_h2_conn__chunks_total_len(tail(xs), al_wrap((acc + al_len(head(xs)))))
+
+# Return t when an accumulating HEADERS+CONTINUATION block exceeds 64 frames or 256 KiB, the
+# bound that stops CONTINUATION floods from growing memory without limit.
+def acr_h2_conn__header_block_too_big(chunks: list[str]) -> bool:
+    return (al_bool((al_len(chunks) > 64)) or al_bool((acr_h2_conn__chunks_total_len(chunks, 0) > 262144)))
+
+# Set bit in the active-stream bit set for sid.
+def acr_h2_conn__active_set(act: dict[int, int], sid: int, bit: int) -> dict[int, int]:
+    return map_put(act, sid, (al_map_get_or(act, sid, 0) | bit))
+
+# Clear bit for sid, dropping the entry once neither the stream nor its handler is live.
+def acr_h2_conn__active_clear(act: dict[int, int], sid: int, bit: int) -> dict[int, int]:
+    if (not (sid in act)):
+        return act
+    else:
+        nv = (act.get(sid) & al_wrap((3 - bit)))
+        if al_num_eq(nv, 0):
+            return map_del(act, sid)
+        else:
+            return map_put(act, sid, nv)
+
+# Return t when sid names a stream the client has not opened yet (or an even server-push ID).
+def acr_h2_conn__srv_idle_p(ss: AcrH2Conn__H2SrvState, sid: int) -> bool:
+    return (al_bool(al_num_eq((sid & 1), 0)) or al_bool((sid > acr_h2_conn__h2srvstate_last_sid(ss))))
+
+# Tell this connection's reader to exit, so a reader parked on credit never outlives its
+# coordinator. Harmless when the reader already exited: a send to a dead actor is dropped.
+# !caps: !actors
+def acr_h2_conn__srv_wake_reader(ss: AcrH2Conn__H2SrvState) -> bool:
+    send(acr_h2_conn__h2srvstate_reader(ss), AcrH2Conn__H2RdStop())
+    return True
+
+# Send a connection error GOAWAY and end the coordinator (nil result).
+# !caps: !actors
+def acr_h2_conn__srv_goaway(ss: AcrH2Conn__H2SrvState, code: int, detail: str) -> AcrH2Conn__H2SrvState | None:
+    send(
+        acr_h2_conn__h2srvstate_writer(ss),
+        AcrH2Conn__H2WGoAwayAndClose(acr_h2_conn__h2srvstate_last_sid(ss), code, detail, None)
+    )
+    acr_h2_conn__srv_wake_reader(ss)
+    return None
+
+# Drop stream sid's receive state, returning its buffered request-body bytes to the connection budget.
+def acr_h2_conn__srv_drop_stream(ss: AcrH2Conn__H2SrvState, sid: int) -> AcrH2Conn__H2SrvState:
+    streams = acr_h2_conn__h2srvstate_streams(ss)
+    if (not (sid in streams)):
+        return ss
+    else:
+        return acr_h2_conn__h2srvstate_with_streams(
+            acr_h2_conn__h2srvstate_with_buffered(
+                ss,
+                fx_max(
+                    0,
+                    al_wrap((acr_h2_conn__h2srvstate_buffered(ss) - acr_h2_conn__h2srvstream_recv_bytes(streams.get(sid))))
+                )
+            ),
+            map_del(streams, sid)
+        )
+
+# Discard incoming frames, keeping the reader credited, until deadline-ns. A socket closed while the
+# peer still has frames in flight is reset, which would discard the GOAWAY the peer must read, so a
+# flooding peer is drained briefly (and its frames thrown away) before the connection goes down.
+# local
+# !caps: (!io !actors)
+def acr_h2_conn__srv_linger_drain(ss: AcrH2Conn__H2SrvState, deadline_ns: int) -> bool:
+    rem = al_wrap((al_wrap((deadline_ns - sys_time_ns())) // 1000000))
+    if (rem <= 0):
+        return True
+    else:
+        __xar_msg = recv_timeout(rem)  # recv-match
+        if __xar_msg is None:
+            return True
+        else:
+            __xar_m = __xar_msg[1]
+            match __xar_m:
+                case AcrH2Conn__H2SrvInFrame(_f):
+                    send(acr_h2_conn__h2srvstate_reader(ss), AcrH2Conn__H2RdCredit(1))
+                    return acr_h2_conn__srv_linger_drain(ss, deadline_ns)
+                case AcrH2Conn__H2SrvInEof():
+                    return True
+                case AcrH2Conn__H2SrvInErr(_code, _detail):
+                    return True
+
+# Answer an excessive-load peer with GOAWAY ENHANCE_YOUR_CALM, let it drain for a grace period so it
+# actually receives that frame, then close. Ends the coordinator (nil result).
+# local
+# !caps: (!io !actors)
+def acr_h2_conn__srv_goaway_calm(ss: AcrH2Conn__H2SrvState, detail: str) -> AcrH2Conn__H2SrvState | None:
+    send(
+        acr_h2_conn__h2srvstate_writer(ss),
+        AcrH2Conn__H2WGoAway(acr_h2_conn__h2srvstate_last_sid(ss), 11, detail)
+    )
+    acr_h2_conn__srv_linger_drain(ss, al_wrap((sys_time_ns() + 300000000)))
+    send(acr_h2_conn__h2srvstate_writer(ss), AcrH2Conn__H2WStop(None))
+    acr_h2_conn__srv_wake_reader(ss)
+    return None
+
+# Reserve credit for one control reply (PING ACK / SETTINGS ACK): past acr-h2-max-pending-ctl
+# replies the writer has not flushed, or acr-h2-max-ctl-frames control frames on this connection,
+# the peer is generating excessive load, so answer GOAWAY ENHANCE_YOUR_CALM (0x0b) and end the
+# connection instead of queueing replies without bound.
+# local
+# !caps: (!io !actors)
+def acr_h2_conn__srv_ctl_reserve(ss: AcrH2Conn__H2SrvState) -> AcrH2Conn__H2SrvState | None:
+    nrecv = al_wrap((acr_h2_conn__h2srvstate_ctl_recv(ss) + 1))
+    if ((acr_h2_conn__h2srvstate_ctl_pending(ss) >= acr_h2_max_pending_ctl()) or
+        (nrecv > acr_h2_max_ctl_frames())):
+        return acr_h2_conn__srv_goaway_calm(ss, "control frame flood")
+    else:
+        return acr_h2_conn__h2srvstate_with_ctl_recv(
+            acr_h2_conn__h2srvstate_with_ctl_pending(ss, al_wrap((acr_h2_conn__h2srvstate_ctl_pending(ss) + 1))),
+            nrecv
+        )
+
+# Queue one reserved control reply for the writer.
+# local
+# !caps: !actors
+def acr_h2_conn__srv_ctl_emit(ss: AcrH2Conn__H2SrvState, wire: str) -> AcrH2Conn__H2SrvState:
+    send(acr_h2_conn__h2srvstate_writer(ss), AcrH2Conn__H2WSendCtl(wire))
+    return ss
+
+# Reserve credit for one control reply and queue it.
+# !caps: (!io !actors)
+def acr_h2_conn__srv_send_ctl(ss: AcrH2Conn__H2SrvState, wire: str) -> AcrH2Conn__H2SrvState | None:
+    res = acr_h2_conn__srv_ctl_reserve(ss)
+    if (res is None):
+        return None
+    else:
+        return acr_h2_conn__srv_ctl_emit(res, wire)
+
+# Count one consumed frame and refill the reader's credit window in batches, bounding how far the
+# reader may run ahead of this coordinator.
+# !caps: !actors
+def acr_h2_conn__srv_grant_credit(ss: AcrH2Conn__H2SrvState) -> AcrH2Conn__H2SrvState:
+    n = al_wrap((acr_h2_conn__h2srvstate_rd_consumed(ss) + 1))
+    if (n < acr_h2_conn__reader_refill()):
+        return acr_h2_conn__h2srvstate_with_rd_consumed(ss, n)
+    else:
+        send(acr_h2_conn__h2srvstate_reader(ss), AcrH2Conn__H2RdCredit(n))
+        return acr_h2_conn__h2srvstate_with_rd_consumed(ss, 0)
+
+# Reset stream sid with err-code and drop its receive state and open bit.
+# !caps: !actors
+def acr_h2_conn__srv_reset_stream(ss: AcrH2Conn__H2SrvState, sid: int, err_code: int) -> AcrH2Conn__H2SrvState:
+    send(acr_h2_conn__h2srvstate_writer(ss), AcrH2Conn__H2WCancelAndReset(sid, err_code))
+    return acr_h2_conn__h2srvstate_with_active(
+        acr_h2_conn__srv_drop_stream(ss, sid),
+        acr_h2_conn__active_clear(acr_h2_conn__h2srvstate_active(ss), sid, 1)
+    )
+
+# Apply a writer lifecycle event: the stream is no longer open (kind 1 also drops receive state).
+# !caps: !actors
+def acr_h2_conn__srv_apply_writer_ev(ss: AcrH2Conn__H2SrvState, sid: int, kind: int) -> AcrH2Conn__H2SrvState:
+    ss1 = acr_h2_conn__h2srvstate_with_active(
+        ss,
+        acr_h2_conn__active_clear(acr_h2_conn__h2srvstate_active(ss), sid, 1)
+    )
+    if al_num_eq(kind, 1):
+        return acr_h2_conn__srv_drop_stream(ss1, sid)
+    else:
+        return ss1
+
+# At the concurrency limit, absorb already-sent writer/handler completion events for up to ms so
+# a stream whose END_STREAM was just written is not miscounted (the peer may legally reuse its slot).
+# !caps: !actors
+def acr_h2_conn__srv_await_slot(ss: AcrH2Conn__H2SrvState, ms: int) -> AcrH2Conn__H2SrvState:
+    if ((al_len(acr_h2_conn__h2srvstate_active(ss)) < acr_h2_conn__h2srvstate_max_streams(ss)) or
+        (ms <= 0)):
+        return ss
+    else:
+        __xar_msg = recv_timeout(ms)  # recv-match
+        if __xar_msg is None:
+            return ss
+        else:
+            __xar_m = __xar_msg[1]
+            match __xar_m:
+                case AcrH2Conn__H2SrvWriterEv(sid, kind):
+                    return acr_h2_conn__srv_await_slot(acr_h2_conn__srv_apply_writer_ev(ss, sid, kind), ms)
+                case AcrH2Conn__H2SrvHandlerDone(sid):
+                    return acr_h2_conn__srv_await_slot(acr_h2_conn__h2srvstate_with_active(
+                        ss,
+                        acr_h2_conn__active_clear(acr_h2_conn__h2srvstate_active(ss), sid, 2)
+                    ), ms)
+
+# Clear any pending CONTINUATION accumulation.
+def acr_h2_conn__srv_clear_cont(ss: AcrH2Conn__H2SrvState) -> AcrH2Conn__H2SrvState:
+    return acr_h2_conn__h2srvstate_with_cont_es(
+        acr_h2_conn__h2srvstate_with_cont_chunks(acr_h2_conn__h2srvstate_with_cont_sid(ss, 0), None),
+        None
+    )
+
+# Handle a non-ACK SETTINGS frame from the client.
+# !caps: (!io !actors)
+def acr_h2_conn__srv_on_settings(ss: AcrH2Conn__H2SrvState, payload: str) -> AcrH2Conn__H2SrvState | None:
+    sv = parse_settings_loop(
+        payload,
+        0,
+        al_len(payload),
+        make_h2settingsvals(
+            True,
+            0,
+            acr_h2_conn__h2srvstate_peer_hdr_tbl(ss),
+            acr_h2_conn__h2srvstate_peer_init_win(ss),
+            acr_h2_conn__h2srvstate_peer_max_frame(ss),
+            0
+        )
+    )
+    if (not al_truthy(h2settingsvals_ok(sv))):
+        return acr_h2_conn__srv_goaway(ss, h2settingsvals_err_code(sv), "invalid SETTINGS")
+    else:
+        acked = acr_h2_conn__srv_ctl_reserve(ss)
+        if (acked is None):
+            return None
+        else:
+            writer = acr_h2_conn__h2srvstate_writer(acked)
+            send(
+                writer,
+                AcrH2Conn__H2WPeerSettings(
+                    h2settingsvals_max_frame(sv),
+                    h2settingsvals_init_win(sv),
+                    h2settingsvals_hdr_tbl(sv)
+                )
+            )
+            acr_h2_conn__srv_ctl_emit(acked, acr_h2_frame_settings_ack())
+            return acr_h2_conn__h2srvstate_with_got_settings(
+                acr_h2_conn__h2srvstate_with_peer_hdr_tbl(
+                    acr_h2_conn__h2srvstate_with_peer_init_win(
+                        acr_h2_conn__h2srvstate_with_peer_max_frame(acked, h2settingsvals_max_frame(sv)),
+                        h2settingsvals_init_win(sv)
+                    ),
+                    h2settingsvals_hdr_tbl(sv)
+                ),
+                True
+            )
+
+# Notify all active server connection coordinators to stop gracefully.
+# !caps: !actors
+def acr_h2_conn__stop_all_srv_conns(conns: list[Pid[AcrH2Conn__H2SrvCoordMsg]]) -> bool:
+    if (conns is None):
+        return True
+    else:
+        send(head(conns), AcrH2Conn__H2SrvStopConn())
+        return acr_h2_conn__stop_all_srv_conns(tail(conns))
+
+# After asking the accepter to stop, close every descriptor it still hands over until it confirms exit.
+# !caps: (!io !actors)
+def acr_h2_conn__h2_srv_mgr_drain() -> bool:
+    __xar_msg = recv_timeout(5000)  # recv-match
+    if __xar_msg is None:
+        return None
+    else:
+        __xar_m = __xar_msg[1]
+        match __xar_m:
+            case AcrH2Conn__H2MgrAccept(cfd):
+                net.acr_tcp_close(cfd)
+                return acr_h2_conn__h2_srv_mgr_drain()
+            case AcrH2Conn__H2MgrAccepterDone():
+                return True
+
+# TCP accept loop forwarding accepted fds to the manager; the stop request is checked before every
+# accept, and the manager is told when the loop has exited.
+# !caps: (!io !actors)
+def acr_h2_conn__h2_accept_loop(lfd: int, mgr: Pid[AcrH2Conn__H2SrvMgrMsg]) -> str:
+    __xar_msg = recv_timeout(0)  # recv-match
+    if __xar_msg is None:
+        cfd = net.acr_tcp_accept_opt(lfd, 200)
+        if (not (cfd is None)):
+            send(mgr, AcrH2Conn__H2MgrAccept(cfd))
+        return acr_h2_conn__h2_accept_loop(lfd, mgr)
+    else:
+        __xar_m = __xar_msg[1]
+        match __xar_m:
+            case AcrH2Conn__H2AcceptStop():
+                send(mgr, AcrH2Conn__H2MgrAccepterDone())
+                return sym("stopped")
+

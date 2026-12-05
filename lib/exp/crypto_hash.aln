@@ -1,0 +1,11 @@
+;; Native boundary: use the runtime's own hardware dispatch and portable SHA-256 fallback.
+(module exp.crypto_hash
+  (export digest hmac)
+
+  ;; Hash one message without the streaming context used by HKDF and PBKDF2.
+  (def digest ((message str)) -> str
+    (sha256 message))
+
+  ;; Hash a complete keyed message via the same hardware-dispatched implementation.
+  (def hmac ((key str) (message str)) -> str
+    (hmac-sha256 key message)))

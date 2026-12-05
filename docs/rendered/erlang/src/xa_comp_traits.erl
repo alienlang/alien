@@ -9386,7 +9386,11 @@ xa_op_required_cap(Hname0) ->
                     (Nm =:= "ffi-read-u8") orelse
                     (Nm =:= "ffi-write-u8") orelse
                     (Nm =:= "ffi-memcpy") orelse
+                    (Nm =:= "ffi-copy-at") orelse
                     (Nm =:= "ffi-memset") orelse
+                    (Nm =:= "ffi-find-json-special") orelse
+                    (Nm =:= "ffi-skip-json-ws") orelse
+                    (Nm =:= "ffi-span-eq") orelse
                     (Nm =:= "ffi-read-f64-vec") orelse
                     (Nm =:= "ffi-read-f64-vec-into!") orelse
                     (Nm =:= "ffi-write-f64-vec") orelse
@@ -9395,7 +9399,21 @@ xa_op_required_cap(Hname0) ->
                     (Nm =:= "ffi-f64-dot-ptr") orelse
                     (Nm =:= "ffi-f64-dot-norm-ptr")) of
                     true -> "ffi";
-                    false -> nil
+                    false -> case ((Nm =:= "fd-pread") orelse (Nm =:= "fd-pread-u8") orelse (Nm =:= "fd-size")) of
+                        true -> "fs-ro";
+                        false -> case ((Nm =:= "fd-open") orelse
+                            (Nm =:= "fd-close") orelse
+                            (Nm =:= "fd-pwrite") orelse
+                            (Nm =:= "fd-write-append") orelse
+                            (Nm =:= "fd-pwrite-u8") orelse
+                            (Nm =:= "fd-fdatasync") orelse
+                            (Nm =:= "fd-ftruncate") orelse
+                            (Nm =:= "fd-fsync-dir") orelse
+                            (Nm =:= "fd-flock")) of
+                            true -> "fs-rw";
+                            false -> nil
+                        end
+                    end
                 end;
                 109 -> case (Nm =:= "mmap-file") of
                     true -> "fs-ro";

@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 158 fns, 0 structs | 47 effectful]
+% [Alien pure view (erlang) | 161 fns, 0 structs | 47 effectful]
 % effects: sys-exec=13, spawn=1
 -module(alien_mod).
 -export([xaf_is_ws/1, xaf_is_nl/1, xaf_scan_left_while/4, xaf_scan_right_while/4, xaf_trim_left/3, xaf_trim_right/3, xaf_trim/1, xaf_contains/2, xaf_trunc/2, xaf_path_join/2, xaf_file_exists_p/1, xaf_executable_p/1, xaf_ms_since/1, xaf_parse_uint_loop/4, xaf_parse_uint/1, xaf_nth_list_or/3, xaf_nth_list/2, xaf_list_len_loop/2, xaf_list_len/1, xaf_filter_fix_vars/3, xaf_rng_next/1, xaf_rng_range/2, xaf_rng_pick_or/3, xaf_rng_pick/2, xaf_int_boundary_pool/0, xaf_small_int_pool/0, xaf_int_cmp_op/1, xaf_fx_cmp_op/1, xaf_int_bin_op/1, xaf_fx_bin_op/1, xaf_fx_bit_op/1, xaf_shift_amt_pool/0, xaf_gen_int_leaf/3, xaf_gen_int_expr/5, xaf_gen_int_prog/1, xaf_gen_ftree/2, xaf_gen_adt_prog/1, xaf_gen_o2_stress_prog_ex/2, xaf_gen_o2_stress_prog/1, xaf_adv_oob_pool/0, xaf_adv_bad_pool/0, xaf_adv_pick_one/2, xaf_adv_gen_list/3, xaf_gen_adv_prog/1, xaf_big_f64_mul_pool/0, xaf_small_coef_pool/0, xaf_str_key_pool_a/0, xaf_str_key_pool_b/0, xaf_str_key_pool_c/0, xaf_int_key_pool_a/0, xaf_int_key_pool_b/0, xaf_gen_jit_stress_prog/1, xaf_gen_wave2_prog/1, xaf_curated_cases/0, xaf_resolve_lean/1, xaf_run_cmd/2, xaf_format_lean_int/1, xaf_find_nl/3, xaf_allowed_axiom_p/1, xaf_check_axioms_csv/3, xaf_verify_oracle_axioms_loop/4, xaf_verify_lean_oracle/5, xaf_verify_ir_case/3, xaf_verify_air_eval_case/5, xaf_make_t_tokens/2, xaf_make_t_list_str/1, xaf_last_elem/1, xaf_find_fuzz_main/1, xaf_adv_expected_output/1, xaf_verify_adv_case/5, xaf_verify_pure_case/5, xaf_run_case/5, xaf_run_curated_loop/6, xaf_gen_by_mode/2, xaf_run_fuzz_loop/8, xaf_jit_t2_sample_p/1, xaf_gen_jit_batch_by_mode/2, xaf_gen_jit_batch_loop/6, xaf_jit_batch_driver_src/0, xaf_parse_batch_out_loop/8, xaf_diff_res_maps/5, xaf_wire_u32/1, xaf_wire_i64/1, xaf_wire_str/1, xaf_wire_fix/1, xaf_wire_dec_u32/2, xaf_wire_sbw_req/1, xaf_wire_dec_sbw_reply/1, xaf_verify_jit_t2_gc64k_loop/4, xaf_take_chunk/3, xaf_build_eval_chunk_src/4, xaf_parse_eval_chunk_out/8, xaf_verify_jit_eval_batched/7, xaf_run_jit_batch/4, xaf_min2/2, xaf_worker_cfg/14, xaf_exec_pool_job/3, xaf_job_meta/1, xaf_pool_worker_loop/3, xaf_pool_worker/16, xaf_spawn_pool_workers/5, xaf_dispatch_init/4, xaf_fail_queued/3, xaf_pool_loop/5, xaf_build_curated_jobs/8, xaf_build_fuzz_jobs/10, xaf_check_pool_cases/3, xaf_run_serial/5, xaf_run_parallel/6, xaf_print_help/0, xaf_last_slash/2, xaf_self_dir/0, xaf_default_path/2, xaf_fill_default/4, xaf_fill_defaults/1, xaf_default_cfg/0, xaf_parse_args_loop/2, xaf_rstrip_nl_loop/2, xaf_rstrip_nl/1, xaf_mktemp_dir/0, xaf_cleanup_and_exit/4, xa_cli_main/0]).
@@ -981,9 +981,10 @@ xaf_gen_wave2_prog(Seed) ->
     ),
     {values, S11, Src}.
 
-%% Return the 6 deterministic curated regression programs run under --self-test across all generator families.
-% -spec xaf_curated_cases() -> xafz_curated_list().
-xaf_curated_cases() ->
+%% Return curated regression cases 0-3 covering fixnum/BigInt boundaries, ADTs/structs, -O2 stress, and safety traps.
+% local
+% -spec xaf_curated_cases_core() -> xafz_curated_list().
+xaf_curated_cases_core() ->
     [
         al_vec([
             0,
@@ -1074,7 +1075,14 @@ xaf_curated_cases() ->
                 ],
                 "\n"
             )
-        ]),
+        ])
+    ].
+
+%% Return curated regression case 4 covering closures, builtin shadowing, HAMT maps, multi-value returns, and GC64K TCO.
+% local
+% -spec xaf_curated_cases_jit() -> xafz_curated_list().
+xaf_curated_cases_jit() ->
+    [
         al_vec([
             4,
             "curated-jit-shadow-hamt-mv",
@@ -1133,7 +1141,14 @@ xaf_curated_cases() ->
                 ],
                 "\n"
             )
-        ]),
+        ])
+    ].
+
+%% Return curated regression case 5 covering Wave-2 modules, generics, !unique, contracts, macros, packed vecs, and actors.
+% local
+% -spec xaf_curated_cases_wave2() -> xafz_curated_list().
+xaf_curated_cases_wave2() ->
+    [
         al_vec([
             5,
             "curated-wave2",
@@ -1200,6 +1215,11 @@ xaf_curated_cases() ->
             )
         ])
     ].
+
+%% Return the 6 deterministic curated regression programs run under --self-test across all generator families.
+% -spec xaf_curated_cases() -> xafz_curated_list().
+xaf_curated_cases() ->
+    (xaf_curated_cases_core() ++ (xaf_curated_cases_jit() ++ xaf_curated_cases_wave2())).
 
 %% Locate an executable Lean 4 binary from an explicit path (failing closed without fallback) or owner-verified host installs/PATH.
 % !caps: (!fs-ro !exec)

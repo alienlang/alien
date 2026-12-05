@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 114 fns, 8 structs | 24 effectful]
+// [Alien pure view (go) | 123 fns, 10 structs | 28 effectful]
 // effects: spawn=6
 package acr_h3
 
@@ -129,6 +129,16 @@ func alTail(x any) any { return x.(AlPair).Tail }
 func alIsPair(x any) bool { _, ok := x.(AlPair); return ok }
 func alList(xs ...any) []any { return xs }
 func alGet(m map[any]any, k any) any { return m[k] }
+func alMapGetOr(m any, k any, d any) any {
+	mp, ok := m.(map[any]any)
+	if !ok {
+		panic("map-get-or: expected map")
+	}
+	if v, found := mp[k]; found {
+		return v
+	}
+	return d
+}
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -151,7 +161,7 @@ func alUnquoteSplice(x any) any { return x }
 
 // module acr_h3
 
-// export: h3frame, h3data, h3headers, h3settings, h3goaway, h3cancelpush, h3maxpushid, h3unknown, h3request, h3response, h3server, h3client, make-h3request, h3request-method, h3request-path, h3request-authority, h3request-headers, h3request-body, make-h3response, h3response-status, h3response-headers, h3response-body, h3client-conn, qpack-static-count, qpack-static-entry, qpack-encode-int, qpack-decode-int, qpack-encode-field-section, qpack-decode-field-section, h3-encode-frame, h3-encode-frames, h3-decode-frames, h3-header-get, h3-parse-request, h3-parse-response, h3-control-check, h3-control-check-client, h3-request-frame-check, h3-uni-check, acr-h3-start, acr-h3-port, acr-h3-stop, acr-h3-connect, acr-h3-request, acr-h3-goaway, acr-h3-client-polling, acr-h3-close
+// export: h3frame, h3data, h3headers, h3settings, h3goaway, h3cancelpush, h3maxpushid, h3unknown, h3request, h3response, h3server, h3client, make-h3request, h3request-method, h3request-path, h3request-authority, h3request-headers, h3request-body, make-h3response, h3response-status, h3response-headers, h3response-body, h3client-conn, qpack-static-count, qpack-static-entry, qpack-encode-int, qpack-decode-int, qpack-encode-field-section, qpack-decode-field-section, h3-encode-frame, h3-encode-frames, h3-decode-frames, h3-header-get, h3-parse-request, h3-parse-response, h3-control-check, h3-control-check-client, h3-request-frame-check, h3-uni-check, acr-h3-start, acr-h3-start-opts, acr-h3-port, acr-h3-stop, acr-h3-connect, acr-h3-request, acr-h3-goaway, acr-h3-client-polling, acr-h3-close
 
 // import acr_quic as q
 
@@ -939,7 +949,8 @@ func makeH3response(status int64, headers []struct{ Head string; Tail string }, 
 	return H3Response{Status: status, Headers: headers, Body: body}
 }
 
-// Control protocol of HTTP/3 server and client helper actors.
+// Control protocol of HTTP/3 server and client helper actors. H3Charge asks a server connection
+// actor to reserve n buffered request-body bytes for the sending stream (n <= 0 releases, unanswered).
 type H3Ctl interface {
 	isH3Ctl()
 }
@@ -979,7 +990,15 @@ type H3Claim struct {
 
 func (H3Claim) isH3Ctl() {}
 
-// Replies to H3Stop, H3Query, H3Polling and H3Claim.
+type H3Charge struct {
+	Reply AlPid[H3Ack]
+	Tag int64
+	N int64
+}
+
+func (H3Charge) isH3Ctl() {}
+
+// Replies to H3Stop, H3Query, H3Polling, H3Claim and a positive H3Charge (1 granted, 0 refused).
 type H3Ack interface {
 	isH3Ack()
 }
@@ -1955,25 +1974,202 @@ func uniStream(c q.Quicconn, sid int64, owner AlPid[H3Ctl], buf string, client b
 	}
 }
 
-// Request stream actor: parse, run the handler, write the response with FIN; a frame that may not
-// appear on a request stream closes the connection with its H3 error code.
+// Largest request (frames as received) one stream may buffer before it is refused (16 MiB).
+// local
+func maxRequestBytes() int64 {
+	return 16777216
+}
+
+// Default request-body bytes one server connection may buffer across all of its unfinished request
+// streams (16 MiB, the acr_h2 per-connection cap; acr-h3-start-opts sets another); without it a single peer
+// could pin up to 100 streams x 16 MiB, since QUIC keeps granting credit while each stream's reader consumes.
+// local
+func connBodyBudget() int64 {
+	return 16777216
+}
+
+// Bytes each request stream buffers before charging the connection budget, and the reservation step
+// after that, so requests up to 64 KiB never message the connection actor.
+// local
+func bodyQuantum() int64 {
+	return 65536
+}
+
+// Ask the connection actor to reserve n more buffered request bytes for this stream; nil when the
+// connection budget is exhausted or the actor does not answer.
+// local
+// !caps: (!io !actors)
+func reserve(owner AlPid[H3Ctl], n int64) bool {
+	tag := sysTimeNs()
+	send(owner, H3Charge{Reply: self(), Tag: tag, N: n})
+	__xar_msg := alRecvTimeout(5000) // recv-match
+	if __xar_msg == nil {
+		return nil
+	} else {
+		__xar_m := alAt(__xar_msg, 1)
+		if __xar_v, ok := __xar_m.(H3Ok); ok {
+			tg := __xar_v.Tag
+			_ = tg
+			v := __xar_v.V
+			_ = v
+			if (tg == tag) {
+				return (v == 1)
+			}
+		}
+		panic("non-exhaustive")
+	}
+}
+
+// Outcome of reading one request stream: the frames (nil on error, timeout, size limit or refusal),
+// the bytes reserved from the connection budget (to release) and whether the budget refused it.
+type H3Body struct {
+	Wire *string
+	Held int64
+	Refused bool
+}
+
+func makeH3body(wire *string, held int64, refused bool) H3Body {
+	return H3Body{Wire: wire, Held: held, Refused: refused}
+}
+
+// Server read-to-fin: past the free first quantum, buffered bytes are reserved from the connection
+// budget one quantum at a time, and a refusal stops buffering at once.
+// local
+// !caps: (!io !actors)
+func readRequest(c q.Quicconn, sid int64, owner AlPid[H3Ctl], acc []string, total int64, held int64, deadline int64) H3Body {
+	left := alWrap(alDiv(alWrap((deadline - sysTimeNs())), 1000000))
+	if (left <= 0) {
+		return makeH3body(nil, held, nil)
+	} else {
+		r := q.quicStreamRecv(c, sid, func() any { if (left < 5000) { return left }; return 5000 }())
+		if (r == nil) {
+			return makeH3body(nil, held, nil)
+		} else {
+			n := alWrap((total + alLen(alHead(r))))
+			need := alWrap((n - alWrap((bodyQuantum() + held))))
+			grant := func() any { if (need <= 0) { return 0 }; return alWrap((bodyQuantum() * alWrap(alDiv(alWrap((need + alWrap((bodyQuantum() - 1)))), bodyQuantum())))) }()
+			if (n > maxRequestBytes()) {
+				return makeH3body(nil, held, nil)
+			} else if ((grant > 0) && (!(alTruthy(reserve(owner, grant))))) {
+				return makeH3body(nil, held, true)
+			} else if alTruthy(alTail(r)) {
+				return makeH3body(bytesConcat(reverse(alCons(alHead(r), acc))), alWrap((held + grant)), nil)
+			} else {
+				return readRequest(c, sid, owner, alCons(alHead(r), acc), n, alWrap((held + grant)), deadline)
+			}
+		}
+	}
+}
+
+// Discard the rest of a refused request stream until FIN, reset or the deadline: without
+// STOP_SENDING the peer keeps sending, and only reading returns that flow-control credit.
+// local
+// !caps: (!io !actors)
+func drainUntil(c q.Quicconn, sid int64, deadline int64) AlSym {
+	left := alWrap(alDiv(alWrap((deadline - sysTimeNs())), 1000000))
+	if (left <= 0) {
+		return alSym("drained")
+	} else {
+		r := q.quicStreamRecv(c, sid, func() any { if (left < 5000) { return left }; return 5000 }())
+		if ((r == nil) || alTruthy(alTail(r))) {
+			return alSym("drained")
+		} else {
+			return drainUntil(c, sid, deadline)
+		}
+	}
+}
+
+// Request stream actor: read within the connection budget, release the reservation, run the
+// handler and write the response with FIN. A frame that may not appear on a request stream closes the
+// connection with its H3 error code; a malformed or oversized request resets the stream with
+// H3_MESSAGE_ERROR and a budget refusal with H3_EXCESSIVE_LOAD, then the rest is drained.
 // The !e parameter publishes the handler's capabilities, so calling it needs no dynamic dispatch.
 // local
 // !caps: (!io !actors !e)
-func requestActor(c q.Quicconn, sid int64, handler func(H3Request) H3Response) AlSym {
-	wire := readToFin(c, sid, nil, 0, 16777216, alWrap((sysTimeNs() + 30000000000)))
+func requestActor(c q.Quicconn, sid int64, owner AlPid[H3Ctl], handler func(H3Request) H3Response) AlSym {
+	deadline := alWrap((sysTimeNs() + 30000000000))
+	rd := readRequest(c, sid, owner, nil, 0, 0, deadline)
+	_rel := func() any { if (h3bodyHeld(rd) > 0) { return send(owner, H3Charge{Reply: self(), Tag: 0, N: alWrap((0 - h3bodyHeld(rd)))}) }; return nil }()
+	wire := h3bodyWire(rd)
 	code := func() any { if (wire == nil) { return 0 }; return requestFrameCode(wire, 0, nil) }()
 	req := func() any { if ((wire == nil) || (code > 0)) { return nil }; return h3ParseRequest(wire) }()
 	if (code > 0) {
 		q.quicClose(c, code, "frame not allowed on request stream")
 		return alSym("error")
 	} else if (req == nil) {
-		q.quicStreamReset(c, sid, 270)
-		return alSym("malformed")
+		q.quicStreamReset(
+			c,
+			sid,
+			func() any { if alTruthy(h3bodyRefused(rd)) { return 263 }; return 270 }(),
+		)
+		if (wire == nil) {
+			return drainUntil(c, sid, deadline)
+		} else {
+			return alSym("malformed")
+		}
 	} else {
 		resp := handler(req)
 		q.quicStreamSend(c, sid, responseWire(resp, alEqual(h3requestMethod(req), "HEAD")), true)
 		return alSym("served")
+	}
+}
+
+// Per-connection request-body accounting: the byte cap, the bytes currently reserved and each request
+// actor's share (released when its body is complete or the actor exits).
+type H3Budget struct {
+	Cap int64
+	Held int64
+	Charged map[AlPid[H3Ack]]int64
+}
+
+func makeH3budget(cap int64, held int64, charged map[AlPid[H3Ack]]int64) H3Budget {
+	return H3Budget{Cap: cap, Held: held, Charged: charged}
+}
+
+// Apply one H3Charge of n bytes from requester r (n <= 0 releases at most what r holds): returns
+// (reply . budget), reply 1 when granted and 0 when the cap would be exceeded.
+// local
+func budgetStep(b H3Budget, r AlPid[H3Ack], n int64) struct{ Head int64; Tail H3Budget } {
+	charged := h3budgetCharged(b)
+	held := h3budgetHeld(b)
+	have := alMapGetOr(charged, r, 0)
+	d := func() any {
+		if (n > 0) {
+			if (alWrap((held + n)) <= h3budgetCap(b)) {
+				return n
+			} else {
+				return 0
+			}
+		} else if (have < alWrap((0 - n))) {
+			return alWrap((0 - have))
+		} else {
+			return n
+		}
+	}()
+	left := alWrap((have + d))
+	return alCons(func() any { if ((n <= 0) || (d > 0)) { return 1 }; return 0 }(), makeH3budget(
+		h3budgetCap(b),
+		alWrap((held + d)),
+		func() any {
+			if (left > 0) {
+				return alPut(charged, r, left)
+			} else if alHas(charged, r) {
+				return alDel(charged, r)
+			} else {
+				return charged
+			}
+		}(),
+	))
+}
+
+// Release whatever an exited request actor p still held.
+// local
+func budgetDrop(b H3Budget, p AlPid[H3Ack]) H3Budget {
+	charged := h3budgetCharged(b)
+	if alHas(charged, p) {
+		return makeH3budget(h3budgetCap(b), alWrap((h3budgetHeld(b) - alGet(charged, p))), alDel(charged, p))
+	} else {
+		return b
 	}
 }
 
@@ -1987,16 +2183,17 @@ func untrack(active map[AlPid[H3Ctl]]int64, p AlPid[H3Ctl]) map[AlPid[H3Ctl]]int
 	}
 }
 
-// Wait for in-flight requests to finish (bounded), then close with H3_NO_ERROR.
+// Wait for in-flight requests to finish (bounded), then close with H3_NO_ERROR. Budget requests keep
+// being answered so uploads already in flight can complete during the drain.
 // local
 // !caps: (!io !actors)
-func connDrain(c q.Quicconn, active map[AlPid[H3Ctl]]int64, deadline int64) bool {
+func connDrain(c q.Quicconn, active map[AlPid[H3Ctl]]int64, deadline int64, bud H3Budget) bool {
 	if ((alLen(mapKeys(active)) == 0) || (sysTimeNs() >= deadline)) {
 		return q.quicClose(c, 256, "server shutdown")
 	} else {
 		__xar_msg := alRecvTimeout(50) // recv-match
 		if __xar_msg == nil {
-			return connDrain(c, active, deadline)
+			return connDrain(c, active, deadline, bud)
 		} else {
 			__xar_m := alAt(__xar_msg, 1)
 			if (alIsPair(__xar_m) &&
@@ -2005,7 +2202,20 @@ func connDrain(c q.Quicconn, active map[AlPid[H3Ctl]]int64, deadline int64) bool
 					(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
 				p := alHead(alTail(__xar_m))
 				_ = p
-				return connDrain(c, untrack(active, p), deadline)
+				return connDrain(c, untrack(active, p), deadline, budgetDrop(bud, p))
+			}
+			if __xar_v, ok := __xar_m.(H3Charge); ok {
+				reply := __xar_v.Reply
+				_ = reply
+				rtag := __xar_v.Tag
+				_ = rtag
+				n := __xar_v.N
+				_ = n
+				r := budgetStep(bud, reply, n)
+				if (n > 0) {
+					send(reply, H3Ok{Tag: rtag, V: alHead(r)})
+				}
+				return connDrain(c, active, deadline, alTail(r))
 			}
 			panic("non-exhaustive")
 		}
@@ -2013,13 +2223,13 @@ func connDrain(c q.Quicconn, active map[AlPid[H3Ctl]]int64, deadline int64) bool
 }
 
 // Per-connection server actor: control stream, request dispatch, critical unidirectional stream
-// registration (claimed types) and graceful GOAWAY shutdown.
+// registration (claimed types), the request-body budget and graceful GOAWAY shutdown.
 // local
 // !caps: (!io !actors !e)
-func serverConn(c q.Quicconn, handler func(H3Request) H3Response, ctlSid int64, tag int64, active map[AlPid[H3Ctl]]int64, maxBidi int64, claimed []int64) AlSym {
+func serverConn(c q.Quicconn, handler func(H3Request) H3Response, ctlSid int64, tag int64, active map[AlPid[H3Ctl]]int64, maxBidi int64, claimed []int64, bud H3Budget) AlSym {
 	__xar_msg := alRecvTimeout(60000) // recv-match
 	if __xar_msg == nil {
-		return serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed)
+		return serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed, bud)
 	} else {
 		__xar_m := alAt(__xar_msg, 1)
 		if false {
@@ -2037,7 +2247,7 @@ func serverConn(c q.Quicconn, handler func(H3Request) H3Response, ctlSid int64, 
 						} else {
 							return spawn(
 								func() any {
-									return requestActor(c, sid, handler)
+									return requestActor(c, sid, me, handler)
 								},
 								nil,
 							)
@@ -2054,6 +2264,7 @@ func serverConn(c q.Quicconn, handler func(H3Request) H3Response, ctlSid int64, 
 						func() any { if ((sid & 2) == 2) { return active }; return alPut(active, p, sid) }(),
 						func() any { if ((sid & 2) == 2) { return maxBidi }; return func() any { if (sid > maxBidi) { return sid }; return maxBidi }() }(),
 						claimed,
+						bud,
 					)
 				} else {
 					if (!alTruthy(connOpen(c))) {
@@ -2061,7 +2272,7 @@ func serverConn(c q.Quicconn, handler func(H3Request) H3Response, ctlSid int64, 
 					} else {
 						ntag := sysTimeNs()
 						q.quicAcceptStreamAsync(c, ntag, 1000)
-						return serverConn(c, handler, ctlSid, ntag, active, maxBidi, claimed)
+						return serverConn(c, handler, ctlSid, ntag, active, maxBidi, claimed, bud)
 					}
 				}
 			}
@@ -2083,7 +2294,21 @@ func serverConn(c q.Quicconn, handler func(H3Request) H3Response, ctlSid int64, 
 				active,
 				maxBidi,
 				func() any { if (code == 0) { return alCons(ty, claimed) }; return claimed }(),
+				bud,
 			)
+		}
+		if __xar_v, ok := __xar_m.(H3Charge); ok {
+			reply := __xar_v.Reply
+			_ = reply
+			rtag := __xar_v.Tag
+			_ = rtag
+			n := __xar_v.N
+			_ = n
+			r := budgetStep(bud, reply, n)
+			if (n > 0) {
+				send(reply, H3Ok{Tag: rtag, V: alHead(r)})
+			}
+			return serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed, alTail(r))
 		}
 		if (alIsPair(__xar_m) &&
 			(alHead(__xar_m) == alSym("down")) &&
@@ -2096,7 +2321,7 @@ func serverConn(c q.Quicconn, handler func(H3Request) H3Response, ctlSid int64, 
 			if (alHas(active, p) && (!(alEq(reason, alSym("normal"))))) {
 				q.quicStreamReset(c, alGet(active, p), 258)
 			}
-			return serverConn(c, handler, ctlSid, tag, untrack(active, p), maxBidi, claimed)
+			return serverConn(c, handler, ctlSid, tag, untrack(active, p), maxBidi, claimed, budgetDrop(bud, p))
 		}
 		if __xar_v, ok := __xar_m.(H3Stop); ok {
 			reply := __xar_v.Reply
@@ -2105,21 +2330,21 @@ func serverConn(c q.Quicconn, handler func(H3Request) H3Response, ctlSid int64, 
 			_ = rtag
 			goaway := func() any { if (maxBidi < 0) { return 0 }; return alWrap((maxBidi + 4)) }()
 			q.quicStreamSend(c, ctlSid, h3EncodeFrame(H3Goaway{Id: goaway}), nil)
-			connDrain(c, active, alWrap((sysTimeNs() + 5000000000)))
+			connDrain(c, active, alWrap((sysTimeNs() + 5000000000)), bud)
 			send(reply, H3Ok{Tag: rtag, V: goaway})
 			return alSym("stopped")
 		}
 		if _, ok := __xar_m.(H3GoawaySeen); ok {
-			return serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed)
+			return serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed, bud)
 		}
 		panic("non-exhaustive")
 	}
 }
 
-// Per-connection actor entry: open the control stream, then serve.
+// Per-connection actor entry: open the control stream, then serve with a request-body budget of cap bytes.
 // local
 // !caps: (!io !actors !e)
-func serverConnStart(c q.Quicconn, handler func(H3Request) H3Response) AlSym {
+func serverConnStart(c q.Quicconn, handler func(H3Request) H3Response, cap_2 int64) AlSym {
 	ctl := q.quicOpenStream(c, nil)
 	tag := sysTimeNs()
 	if (ctl < 0) {
@@ -2128,7 +2353,7 @@ func serverConnStart(c q.Quicconn, handler func(H3Request) H3Response) AlSym {
 	} else {
 		q.quicStreamSend(c, ctl, controlPreface(), nil)
 		q.quicAcceptStreamAsync(c, tag, 1000)
-		return serverConn(c, handler, ctl, tag, map[any]any{}, -1, nil)
+		return serverConn(c, handler, ctl, tag, map[any]any{}, -1, nil, makeH3budget(cap_2, 0, map[any]any{}))
 	}
 }
 
@@ -2189,13 +2414,14 @@ func removePid(ps []AlPid[H3Ctl], p AlPid[H3Ctl], acc []AlPid[H3Ctl]) []AlPid[H3
 	}
 }
 
-// Acceptor actor: accept QUIC connections and spawn a server actor for each until stopped.
+// Acceptor actor: accept QUIC connections and spawn a server actor (request-body budget cap) for each
+// until stopped.
 // local
 // !caps: (!io !actors !e)
-func acceptor(l q.Quiclistener, handler func(H3Request) H3Response, tag int64, conns []AlPid[H3Ctl]) AlSym {
+func acceptor(l q.Quiclistener, handler func(H3Request) H3Response, tag int64, conns []AlPid[H3Ctl], cap_2 int64) AlSym {
 	__xar_msg := alRecvTimeout(60000) // recv-match
 	if __xar_msg == nil {
-		return acceptor(l, handler, tag, conns)
+		return acceptor(l, handler, tag, conns, cap_2)
 	} else {
 		__xar_m := alAt(__xar_msg, 1)
 		if false {
@@ -2206,14 +2432,14 @@ func acceptor(l q.Quiclistener, handler func(H3Request) H3Response, tag int64, c
 					qc := q.makeQuicconn(p, nil)
 					cp := spawn(
 						func() any {
-							return serverConnStart(qc, handler)
+							return serverConnStart(qc, handler, cap_2)
 						},
 						nil,
 					)
 					monitor(cp)
-					return acceptor(l, handler, ntag, alCons(cp, conns))
+					return acceptor(l, handler, ntag, alCons(cp, conns), cap_2)
 				} else {
-					return acceptor(l, handler, ntag, conns)
+					return acceptor(l, handler, ntag, conns, cap_2)
 				}
 			}
 		}
@@ -2223,7 +2449,7 @@ func acceptor(l q.Quiclistener, handler func(H3Request) H3Response, tag int64, c
 				(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
 			p := alHead(alTail(__xar_m))
 			_ = p
-			return acceptor(l, handler, tag, removePid(conns, p, nil))
+			return acceptor(l, handler, tag, removePid(conns, p, nil), cap_2)
 		}
 		if __xar_v, ok := __xar_m.(H3Stop); ok {
 			reply := __xar_v.Reply
@@ -2243,10 +2469,13 @@ func acceptor(l q.Quiclistener, handler func(H3Request) H3Response, tag int64, c
 	}
 }
 
-// Start an HTTP/3 server on 127.0.0.1-or-any host:port with an Ed25519 identity config.
+// Start an HTTP/3 server on 127.0.0.1-or-any host:port with an Ed25519 identity config, holding at most
+// max-buffered bytes of unfinished request bodies per connection (a request past it is refused with
+// H3_EXCESSIVE_LOAD, so it also bounds the largest request body).
 // !caps: (!io !actors !fs-ro !e)
-func acrH3Start(host string, port int64, cfg q.Quicconfig, handler func(H3Request) H3Response) *H3Server {
+func acrH3StartOpts(host string, port int64, cfg q.Quicconfig, handler func(H3Request) H3Response, maxBuffered int64) *H3Server {
 	l := q.quicListen(host, port, cfg)
+	cap_2 := func() any { if (maxBuffered < 0) { return 0 }; return maxBuffered }()
 	if (l == nil) {
 		return nil
 	} else {
@@ -2254,12 +2483,18 @@ func acrH3Start(host string, port int64, cfg q.Quicconfig, handler func(H3Reques
 			func() any {
 				tag := sysTimeNs()
 				q.quicAcceptAsync(l, tag, 1000)
-				return acceptor(l, handler, tag, nil)
+				return acceptor(l, handler, tag, nil, cap_2)
 			},
 			nil,
 		)
 		return makeH3server(l, p, q.quicListenerPort(l))
 	}
+}
+
+// Start an HTTP/3 server with the default 16 MiB per-connection request-body budget.
+// !caps: (!io !actors !fs-ro !e)
+func acrH3Start(host string, port int64, cfg q.Quicconfig, handler func(H3Request) H3Response) *H3Server {
+	return acrH3StartOpts(host, port, cfg, handler, connBodyBudget())
 }
 
 // Bound UDP port of a server.
