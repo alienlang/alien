@@ -1,0 +1,9 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T11 Feature 1: `int` in value position is still the 1-token builtin converter while `int` in type
+;; position is the exact-integer type, and the two live side by side in one signature.
+(def conv ((x f64)) -> int (int x))
+(def keep ((x int)) -> int (int x))
+
+(def main () -> i64 !io
+  (print (conv 3.75))
+  0)

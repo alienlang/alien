@@ -68,15 +68,25 @@ endif
 TMPL_SHARDS := $(addprefix src/xa_air_rt_x64_tmpl_,core.aln num.aln data.aln sys.aln sb.aln par.aln pal.aln)
 TMPL_GEN_SRCS := tests/run_air_m4b_gen_templates.aln tests/air_m4b_gen_templates.aln \
 	lib/exp/str.aln lib/exp/cli.aln lib/exp/sh.aln lib/exp/testkit.aln
-COMPILER_MODULES := $(addprefix src/xa_,ir_asm.aln obj_elf.aln obj_macho.aln obj_coff.aln obj_wasm.aln stdlib.aln stdlib_embed.aln air.aln air_lower.aln ffi_abi.aln air_rt.aln air_rt_pal.aln air_rt_pal_win.aln air_rt_w1_num.aln air_rt_w1_data.aln air_rt_w1_sys.aln air_rt_w2_sb.aln air_rt_w2_par.aln air_rt_x64_tmpl.aln air_rt_x64_tmpl_core.aln air_rt_x64_tmpl_num.aln air_rt_x64_tmpl_data.aln air_rt_x64_tmpl_sys.aln air_rt_x64_tmpl_sb.aln air_rt_x64_tmpl_par.aln air_rt_x64_tmpl_pal.aln air_opt.aln air_ra.aln be_x64.aln be_a64.aln be_wasm.aln comp_mac.aln comp_traits.aln comp_types.aln comp_o2.aln comp_caps.aln comp_mod.aln acr_driver.aln acr_x64_switch.aln acr_a64_switch.aln acr_links.aln acr_runtime.aln acr_dirty_io.aln acr_reactor.aln acr_par.aln acr_pass.aln acr_compile.aln acr_compile_a64.aln)
+COMPILER_MODULES := $(addprefix src/xa_,ir_asm.aln ir_asm_enc.aln obj_elf.aln obj_macho.aln obj_coff.aln obj_wasm.aln stdlib.aln stdlib_embed.aln air.aln air_fmt.aln air_verify.aln air_selftest.aln air_lower.aln ffi_abi.aln air_rt.aln air_rt_expand.aln air_rt_core.aln air_rt_core_str.aln air_rt_link.aln air_rt_pal.aln air_rt_pal_win.aln air_rt_w1_num.aln air_rt_w1_num_big.aln air_rt_w1_data.aln air_rt_w1_data_hamt_a.aln air_rt_w1_data_hamt_b.aln air_rt_w1_data_str.aln air_rt_w1_data_pvec.aln air_rt_w1_data_bytes.aln air_rt_w1_data_poly.aln air_rt_w1_sys.aln air_rt_w2_sb.aln air_rt_w2_par.aln air_rt_x64_tmpl.aln air_rt_x64_tmpl_core.aln air_rt_x64_tmpl_num.aln air_rt_x64_tmpl_data.aln air_rt_x64_tmpl_sys.aln air_rt_x64_tmpl_sb.aln air_rt_x64_tmpl_par.aln air_rt_x64_tmpl_pal.aln air_opt.aln air_opt_airh.aln air_opt_airl_a.aln air_opt_airl_b.aln air_opt_selftest.aln air_ra.aln air_ra_live.aln air_ra_alloc.aln air_ra_emit.aln be_x64.aln be_a64.aln be_wasm.aln be_wasm_isel.aln comp_mac.aln comp_traits.aln comp_types.aln comp_o2.aln comp_caps.aln comp_mod.aln acr_driver.aln acr_x64_switch.aln acr_a64_switch.aln acr_links.aln acr_runtime.aln acr_dirty_io.aln acr_dirty_io_pool.aln acr_reactor.aln acr_par.aln acr_pass.aln acr_compile.aln acr_compile_a64.aln)
 TMPL_NON_SHARD_MODULES := $(filter-out $(TMPL_SHARDS),$(COMPILER_MODULES))
-# alien-render source shards, in concatenation order: shared core, the four curly/indent targets, then one module per
-# standalone backend, the self-test suite and finally the tools/xa_render.aln CLI driver.
-RENDER_MODULES := $(addprefix tools/render/xa_render_,core.aln py_js_ts_rust_expr.aln py_js_ts_rust_forms.aln compact.aln go.aln erl.aln cpp.aln selftest.aln) tools/xa_render.aln
+# alien-render source shards, in concatenation order: shared core, shared Python/JS/TS/Rust renderer,
+# then Compact, Go, Erlang, C++, the self-tests and finally the tools/xa_render.aln CLI driver.
+RENDER_MODULES := $(addprefix tools/render/xa_render_,core.aln core_traits.aln core_types.aln py_js_ts_rust_expr.aln py_js_ts_rust_forms.aln py_js_ts_rust_decls.aln compact.aln go.aln go_forms.aln erl.aln erl_forms.aln cpp.aln cpp_forms.aln cpp_prelude.aln selftest.aln selftest_regress.aln selftest_types.aln) tools/xa_render.aln
 # alien-air-eval source shards, in concatenation order: values/arithmetic core, memory + parser + runtime helpers,
 # runtime-call/SIMD evaluation, instruction dispatch and step loop, the self-test suite, then the tools/xa_air_eval.aln
 # CLI driver.
 AIR_EVAL_MODULES := $(addprefix tools/air_eval/xa_air_eval_,core.aln mem.aln exec.aln builtins.aln selftest.aln) tools/xa_air_eval.aln
+# alien-run source shards, in concatenation order: utilities/portability/discovery/cache-keys core, binary cache +
+# compile/exec + CLI parsing + self-test suite, then the tools/xa_run.aln CLI driver.
+RUN_MODULES := $(addprefix tools/run/xa_run_,core.aln exec.aln) tools/xa_run.aln
+OPT_MODULES := $(addprefix tools/opt/xa_opt_,core.aln pure.aln laws_verify.aln egraph.aln rewrite.aln lean.aln selftest_a.aln selftest_b.aln guard.aln) tools/xa_opt.aln
+VERIFY_MODULES := $(addprefix tools/verify/xa_verify_,parse.aln audit.aln kernel.aln vc.aln vc_eval.aln traits.aln equiv.aln selftest.aln) tools/xa_verify.aln
+LEAN_MODULES := $(addprefix tools/lean/xa_lean_,frontend.aln prelude.aln values.aln typed.aln contracts.aln modules.aln pipeline.aln traits.aln selftest_core.aln selftest_types.aln) tools/xa_lean.aln
+# alien-fmt source shards, in concatenation order: core/parser/analysis/flattening, macro folding, span-reindenting
+# emitter, macro discovery, self-test suite, then the tools/xa_fmt.aln CLI driver.
+FMT_MODULES := $(addprefix tools/fmt/xa_fmt_,core.aln fold.aln emit.aln discover.aln selftest.aln) tools/xa_fmt.aln
+IR_VERIFY_MODULES := $(addprefix tools/ir_verify/xa_irv_,core.aln dataflow.aln encoder.aln air.aln mir.aln mir_step.aln tests_neg_a.aln tests_neg_b.aln selftest.aln) tools/xa_ir_verify.aln
 
 # Cache primitives. Test the host once in Make, rather than probing GNU/BSD options on every cache access.
 ifeq ($(HOST_OS),Darwin)
@@ -274,7 +284,7 @@ ifneq ($(filter compiler,$(MAKECMDGOALS)),)
 COMPILER_FORCE := force-compiler
 endif
 
-# Incremental per-module .xao dev build of the 48-module compiler (cross-file macros + .xao cache)
+# Incremental per-module .xao dev build of the compiler (cross-file macros + .xao cache)
 compiler-fast: build/alien-compiler-fast
 
 build/alien-compiler-fast: $(COMPILER_MODULES) | build build/alien-link
@@ -426,26 +436,65 @@ build/xa_air_eval_all.aln: $(AIR_EVAL_MODULES) Makefile | build
 build/alien-air-eval: build/xa_air_eval_all.aln $(compiler-prereq) | build
 	@$(call compile-native-tool,xa-compile-air-m4b-elf-packed)
 
-build/alien-opt: tools/xa_opt.aln $(compiler-prereq) | build
+build/xa_opt_all.aln: $(OPT_MODULES) Makefile | build
+	@set -eu; tmp=$$(mktemp build/.xa_opt_all.XXXXXX); \
+	trap 'rm -f -- "$$tmp"' EXIT; \
+	trap 'exit 1' HUP INT TERM; \
+	first=1; for module in $(OPT_MODULES); do \
+		if [ "$$first" = 0 ]; then printf '\n'; fi; \
+		cat -- "$$module"; first=0; \
+	done > "$$tmp"; \
+	if [ "$$(tail -c 1 "$$tmp" | wc -l)" -eq 0 ]; then printf '\n' >> "$$tmp"; fi; \
+	chmod 644 "$$tmp"; \
+	if ! cmp -s "$$tmp" "$@"; then mv -f -- "$$tmp" "$@"; fi
+
+build/alien-opt: build/xa_opt_all.aln $(compiler-prereq) | build
 	@$(call compile-native-tool,xa-compile-air-m4b-elf-packed)
 
 build/alien-test: tools/xa_self_test.aln $(compiler-prereq) | build
 	@$(call compile-native-tool,xa-compile-air-m4b-elf-packed)
 
-build/alien-lean: tools/xa_lean.aln $(compiler-prereq) | build
+build/xa_lean_all.aln: $(LEAN_MODULES) Makefile | build
+	@set -eu; tmp=$$(mktemp build/.xa_lean_all.XXXXXX); \
+	trap 'rm -f -- "$$tmp"' EXIT; \
+	trap 'exit 1' HUP INT TERM; \
+	first=1; for module in $(LEAN_MODULES); do \
+		if [ "$$first" = 0 ]; then printf '\n'; fi; \
+		cat -- "$$module"; first=0; \
+	done > "$$tmp"; \
+	if [ "$$(tail -c 1 "$$tmp" | wc -l)" -eq 0 ]; then printf '\n' >> "$$tmp"; fi; \
+	chmod 644 "$$tmp"; \
+	if ! cmp -s "$$tmp" "$@"; then mv -f -- "$$tmp" "$@"; fi
+
+build/alien-lean: build/xa_lean_all.aln $(compiler-prereq) | build
 	@$(call compile-native-tool,xa-compile-air-m4b-elf-packed)
 
-build/alien-verify: tools/xa_verify.aln $(compiler-prereq) | build
+build/xa_verify_all.aln: $(VERIFY_MODULES) Makefile | build
+	@set -eu; tmp=$$(mktemp build/.xa_verify_all.XXXXXX); \
+	trap 'rm -f -- "$$tmp"' EXIT; \
+	trap 'exit 1' HUP INT TERM; \
+	first=1; for module in $(VERIFY_MODULES); do \
+		if [ "$$first" = 0 ]; then printf '\n'; fi; \
+		cat -- "$$module"; first=0; \
+	done > "$$tmp"; \
+	if [ "$$(tail -c 1 "$$tmp" | wc -l)" -eq 0 ]; then printf '\n' >> "$$tmp"; fi; \
+	chmod 644 "$$tmp"; \
+	if ! cmp -s "$$tmp" "$@"; then mv -f -- "$$tmp" "$@"; fi
+
+build/alien-verify: build/xa_verify_all.aln $(compiler-prereq) | build
 	@$(call compile-native-tool,xa-compile-air-m4b-elf-packed)
 
 # alien-render is split across tools/render/*.aln shards plus the tools/xa_render.aln driver (last: every macro a
-# shard uses is already defined above it). They are concatenated, in this order, into the gitignored
+# shard uses is already defined above it). They are concatenated with newline separators into the gitignored
 # build/xa_render_all.aln, which is the single compilation unit the renderer has always been.
 build/xa_render_all.aln: $(RENDER_MODULES) Makefile | build
 	@set -eu; tmp=$$(mktemp build/.xa_render_all.XXXXXX); \
 	trap 'rm -f -- "$$tmp"' EXIT; \
 	trap 'exit 1' HUP INT TERM; \
-	cat -- $(RENDER_MODULES) > "$$tmp"; \
+	first=1; for module in $(RENDER_MODULES); do \
+		if [ "$$first" = 0 ]; then printf '\n'; fi; \
+		cat -- "$$module"; first=0; \
+	done > "$$tmp"; \
 	if [ "$$(tail -c 1 "$$tmp" | wc -l)" -eq 0 ]; then printf '\n' >> "$$tmp"; fi; \
 	chmod 644 "$$tmp"; \
 	if ! cmp -s "$$tmp" "$@"; then mv -f -- "$$tmp" "$@"; fi
@@ -456,13 +505,55 @@ build/alien-render: build/xa_render_all.aln $(compiler-prereq) | build
 build/alien-fuzz: tools/xa_fuzz.aln $(compiler-prereq) | build
 	@$(call compile-native-tool,xa-compile-air-m4b-elf-packed)
 
-build/alien-ir-verify: tools/xa_ir_verify.aln $(compiler-prereq) | build
+build/xa_ir_verify_all.aln: $(IR_VERIFY_MODULES) Makefile | build
+	@set -eu; tmp=$$(mktemp build/.xa_ir_verify_all.XXXXXX); \
+	trap 'rm -f -- "$$tmp"' EXIT; \
+	trap 'exit 1' HUP INT TERM; \
+	first=1; for module in $(IR_VERIFY_MODULES); do \
+		if [ "$$first" = 0 ]; then printf '\n'; fi; \
+		cat -- "$$module"; first=0; \
+	done > "$$tmp"; \
+	if [ "$$(tail -c 1 "$$tmp" | wc -l)" -eq 0 ]; then printf '\n' >> "$$tmp"; fi; \
+	chmod 644 "$$tmp"; \
+	if ! cmp -s "$$tmp" "$@"; then mv -f -- "$$tmp" "$@"; fi
+
+build/alien-ir-verify: build/xa_ir_verify_all.aln $(compiler-prereq) | build
 	@$(call compile-native-tool,xa-compile-air-m4b-elf-packed)
 
-build/alien-fmt: tools/xa_fmt.aln $(compiler-prereq) | build
+# alien-fmt is split across tools/fmt/*.aln shards plus the tools/xa_fmt.aln driver (last: every macro a shard uses is
+# defined above it). They are concatenated in FMT_MODULES order, with one newline between shards, into the gitignored
+# build/xa_fmt_all.aln, which is the first prerequisite so the tool cache key covers all shards.
+build/xa_fmt_all.aln: $(FMT_MODULES) Makefile | build
+	@set -eu; tmp=$$(mktemp build/.xa_fmt_all.XXXXXX); \
+	trap 'rm -f -- "$$tmp"' EXIT; \
+	trap 'exit 1' HUP INT TERM; \
+	first=1; for module in $(FMT_MODULES); do \
+		if [ "$$first" = 0 ]; then printf '\n'; fi; \
+		cat -- "$$module"; first=0; \
+	done > "$$tmp"; \
+	if [ "$$(tail -c 1 "$$tmp" | wc -l)" -eq 0 ]; then printf '\n' >> "$$tmp"; fi; \
+	chmod 644 "$$tmp"; \
+	if ! cmp -s "$$tmp" "$@"; then mv -f -- "$$tmp" "$@"; fi
+
+build/alien-fmt: build/xa_fmt_all.aln $(compiler-prereq) | build
 	@$(call compile-native-tool,xa-compile-air-m4b-elf-packed)
 
-build/alien-run: tools/xa_run.aln $(compiler-prereq) | build
+# alien-run is split across tools/run/*.aln shards plus the tools/xa_run.aln driver (last: every macro a shard uses is
+# defined above it). They are concatenated in RUN_MODULES order, with one newline between shards, into the gitignored
+# build/xa_run_all.aln, which is the first prerequisite so the tool cache key covers all shards.
+build/xa_run_all.aln: $(RUN_MODULES) Makefile | build
+	@set -eu; tmp=$$(mktemp build/.xa_run_all.XXXXXX); \
+	trap 'rm -f -- "$$tmp"' EXIT; \
+	trap 'exit 1' HUP INT TERM; \
+	first=1; for module in $(RUN_MODULES); do \
+		if [ "$$first" = 0 ]; then printf '\n'; fi; \
+		cat -- "$$module"; first=0; \
+	done > "$$tmp"; \
+	if [ "$$(tail -c 1 "$$tmp" | wc -l)" -eq 0 ]; then printf '\n' >> "$$tmp"; fi; \
+	chmod 644 "$$tmp"; \
+	if ! cmp -s "$$tmp" "$@"; then mv -f -- "$$tmp" "$@"; fi
+
+build/alien-run: build/xa_run_all.aln $(compiler-prereq) | build
 	@$(call compile-native-tool,xa-compile-air-m4b-elf-packed)
 
 RUNNER_SRCS := tools/xa_run_tests.aln lib/exp/str.aln lib/exp/cli.aln lib/exp/sh.aln lib/exp/testkit.aln
@@ -577,11 +668,13 @@ test-mt: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib tests/multi_target/macos_host_test.aln --no-skip
 	@set -eu; $(SCRIPT_CACHE_SH); if [ -z "$${SDKROOT:-}" ]; then SDKROOT=$$(xcrun --show-sdk-path 2>/dev/null || true); export SDKROOT; fi; \
 	PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/multi_target/phase2b_apple_test.aln --no-skip
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib tests/multi_target/acr_lib_mobile_test.aln
 else
 test-mt: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 120 build/alien-run --lib-dir lib tools/scripts/mt-swarm.aln selftest
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 120 build/alien-run --lib-dir lib tests/multi_target/mt_fuzz_oracle.aln --seed 42 --iters 2
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 120 build/alien-run --lib-dir lib tests/multi_target/ffi_polish_test.aln
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 300 build/alien-run --lib-dir lib tests/multi_target/acr_lib_mobile_test.aln
 endif
 
 # Run only the lib/exp suites (also part of `make test` via alien-runner): json/path/jsonl/sse/jsonrpc, fs_safe,

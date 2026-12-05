@@ -12,7 +12,7 @@ Current numbers, charts, and summaries live in **[Benchmarks & Charts](../docs/b
 |---|---|---|---|
 | 1 | `parse-audit` | the assembled compiler `src/xa_compiler_all.aln` | `AUDIT defuns=<D> forms=<F> nodes=<N> issues=<I>` |
 | 2 | `eval-symbolic` | [`workload_eval.aln`](workload_eval.aln) (50k-deep TCO, closures, persistent maps) | `EVAL <sexp>` |
-| 3 | `parallel-batch` | a fixed list of repository sources repeated 4 times (72 jobs) on 4 OS-level workers | `PAR files=72 defuns=<D> forms=<F> nodes=<N>` |
+| 3 | `parallel-batch` | frozen 18-file corpus ([`corpus.tar.gz`](corpus.tar.gz), [`corpus.sha256`](corpus.sha256)) extracted to `build/bench_corpus/`, repeated 4 times (72 jobs) on 4 OS-level workers | `PAR files=72 defuns=<D> forms=<F> nodes=<N>` |
 | 4 | `live-codegen` | 20 generated functions x 50,000 iterations | `CODEGEN n=20 checksum=<C>` |
 | 5 | Lean 4 verifiability | `mini_alien.*` sources plus the [`verify/`](verify/) proof suites | theorem counts, hypotheses, static hazards |
 

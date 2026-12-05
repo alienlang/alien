@@ -276,10 +276,9 @@ def xa_ffi_raw_type_atom(raw_ty):
     else:
         return None
 
-# Check exact §3.2 Alien type compatibility between an FFI boundary type and an Alien param/return annotation. `any` or
-# unannotated targets carry the full 64-bit range of `i64`/`u64`/`c-ptr` (BigInt outside the fixnum range); `int`,
-# `i64` and `fixnum` targets are the 61-bit checked form, so a value outside [-2^60, 2^60-1] fails cleanly with the
-# i64 overflow error.
+# Check exact §3.2 Alien type compatibility between an FFI boundary type and an Alien param/return annotation. `any`,
+# unannotated, and exact `int` (`norm-ty = "int"`) targets carry the full 64-bit range of `i64`/`u64`/`c-ptr` (BigInt
+# outside the fixnum range); `i64` and `fixnum` (`norm-ty = 1`) are the 61-bit checked form, rejected for `u64`/`c-ptr`.
 def xa_ffi_alien_type_compat_p(ffi_ty, norm_ty, raw_ty, is_ret_p):
     ratom = xa_ffi_raw_type_atom(raw_ty)
     if (al_truthy(is_ret_p) and al_equal(ffi_ty, "void")):
@@ -288,17 +287,17 @@ def xa_ffi_alien_type_compat_p(ffi_ty, norm_ty, raw_ty, is_ret_p):
         return True
     elif al_equal(ffi_ty, "i64"):
         return (
-            al_equal(norm_ty, 1) and
+            (al_equal(norm_ty, 1) or al_equal(norm_ty, "int")) and
             (
                 al_bool((ratom is None)) or
                 (al_equal(ratom, "int") or (al_equal(ratom, "i64") or al_equal(ratom, "fixnum")))
             )
         )
     elif (al_equal(ffi_ty, "u64") or al_equal(ffi_ty, "c-ptr")):
-        return (al_equal(norm_ty, 1) and (al_bool((ratom is None)) or al_equal(ratom, "int")))
+        return (al_equal(norm_ty, "int") and (al_bool((ratom is None)) or al_equal(ratom, "int")))
     elif (al_equal(ffi_ty, "i32") or al_equal(ffi_ty, "u32")):
         return (
-            al_equal(norm_ty, 1) and
+            (al_equal(norm_ty, 1) or al_equal(norm_ty, "int")) and
             (
                 al_bool((ratom is None)) or
                 (al_equal(ratom, "i64") or (al_equal(ratom, "int") or al_equal(ratom, "fixnum")))

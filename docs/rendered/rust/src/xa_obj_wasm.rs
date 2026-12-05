@@ -4,6 +4,14 @@
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
 // al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
+impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
+impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
+impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
+macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
+alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
+fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
@@ -81,12 +89,12 @@ pub fn xa_obj_wasm_sleb(v: Val, acc: Val) -> Val {
 
 /// Normalize a raw 64-bit bit pattern for the signed LEB128 representation.
 pub fn xa_obj_wasm_norm_i64(v: Val) -> Val {
-    if ((v >= -9223372036854775808) && (v < bigint("9223372036854775808"))) {
+    if ((v >= -9223372036854775808) && (v < 9223372036854775808i128)) {
         v
     } else {
-        let m = al_mod(v, bigint("18446744073709551616"));
-        if (m >= bigint("9223372036854775808")) {
-            (m - bigint("18446744073709551616"))
+        let m = al_mod(v, 18446744073709551616i128);
+        if (m >= 9223372036854775808i128) {
+            (m - 18446744073709551616i128)
         } else {
             m
         }
@@ -178,7 +186,7 @@ pub fn xa_obj_wasm_i64_const(v: Val, acc: Val) -> Val {
 
 /// Emit `f64.const` from a raw 64-bit IEEE bit pattern (any integer; normalized to u64 little-endian).
 pub fn xa_obj_wasm_f64_const_bits(bits: Val, acc: Val) -> Val {
-    xa_obj_wasm_le(al_mod(bits, bigint("18446744073709551616")), 8, cons(68, acc))
+    xa_obj_wasm_le(al_mod(bits, 18446744073709551616i128), 8, cons(68, acc))
 }
 
 /// Emit `f32.const` from a raw 32-bit IEEE bit pattern.
@@ -417,7 +425,7 @@ pub fn xa_obj_wasm_enc_globals(gs: Val, acc: Val) -> Val {
         let g = head(gs);
         xa_obj_wasm_enc_globals(tail(gs), cons(
             11,
-            xa_obj_wasm_bs(nth(2, g), cons((if al_truthy(nth(1, g)) { 1 } else { 0 }), cons(nth(0, g), acc)))
+            xa_obj_wasm_bs(nth(2, g), cons((if al_truthy(&(nth(1, g))) { 1 } else { 0 }), cons(nth(0, g), acc)))
         ))
     }
 }
@@ -534,7 +542,7 @@ pub fn xa_obj_wasm_enc_fnames(ns: Val, i: Val, acc: Val) -> Val {
 
 /// Append a section `(id size content)` given its REVERSED content accumulator; skipped when `emit-p` is nil.
 pub fn xa_obj_wasm_section(id: Val, content_rev: Val, emit_p: Val, acc: Val) -> Val {
-    if (!al_truthy(emit_p)) {
+    if (!al_truthy(&(emit_p))) {
         acc
     } else {
         xa_obj_wasm_bs(reverse(content_rev), xa_obj_wasm_uleb(xa_obj_wasm_len(content_rev), cons(id, acc)))
@@ -667,7 +675,7 @@ pub fn xa_obj_wasm_selftest_spec() -> Val {
     let b3 = {
         let __th_1 = None;
         let __th_2 = xa_obj_wasm_call(0, __th_1);
-        let __th_3 = xa_obj_wasm_i64_const(bigint("9223372036854775808"), __th_2);
+        let __th_3 = xa_obj_wasm_i64_const(9223372036854775808i128, __th_2);
         let __th_4 = xa_obj_wasm_op(133, __th_3);
         let __th_5 = xa_obj_wasm_global_set(0, __th_4);
         let __th_6 = xa_obj_wasm_i32_const(1, __th_5);

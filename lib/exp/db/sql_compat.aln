@@ -1,0 +1,364 @@
+;;; lib/exp/db/sql_compat.aln -- Pure backward-compatible SQL bridge over lib/exp/sql.aln
+;;; 100% pure (--caps none). Projects authoritative AlienDB DbSnap tables into exp.sql for legacy
+;;; SQL SELECT queries and routes SQL DML writes strictly through single-writer DbEngine commits.
+
+(module exp.db.sql_compat
+  (export
+    SqlCompatResult make-sqlcompatresult sqlcompatresult-cols sqlcompatresult-rows sqlcompatresult-changes
+    dbval->sqlval sqlval->dbval
+    db-sql-query db-sql-exec)
+
+  (import result :as res)
+  (import exp.sql :as sql)
+  (import exp.db.types :as dbt)
+  (import exp.db.store :as st)
+  (import exp.db.sql_render :as sr)
+
+  ;; Result returned by backward-compatible SQL execution over an AlienDB snapshot or engine.
+  (struct SqlCompatResult
+    (cols (list str))
+    (rows (list (list dbt/DbVal)))
+    (changes i64))
+
+  ;; Convert an AlienDB DbVal into an exp.sql SqlValue.
+  (def dbval->sqlval ((v dbt/DbVal)) -> sql/SqlValue
+    (match v
+      (dbt/DbNull (sql/sql-null))
+      ((dbt/DbInt n) (sql/sql-int n))
+      ((dbt/DbReal r) (sql/sql-real r))
+      ((dbt/DbText s) (sql/sql-text s))
+      ((dbt/DbBool b) (sql/sql-bool b))
+      ((dbt/DbBytes bs) (sql/sql-text bs))))
+
+  ;; Convert an exp.sql SqlValue back into a range-checked AlienDB DbVal.
+  (def sqlval->dbval ((sv sql/SqlValue)) -> (res/Result dbt/DbVal dbt/DbErr)
+    (match sv
+      (sql/SqlNull (res/Ok (dbt/DbNull)))
+      ((sql/SqlInt i64box)
+       (let ((n (sql/int64-v i64box)))
+         (if (dbt/db-i61-valid-p n)
+           (res/Ok (dbt/DbInt n))
+           (res/Err (dbt/DbErrRange "SQL integer outside signed 61-bit AlienDB domain")))))
+      ((sql/SqlReal r)
+       (if (not (f64= r r))
+         (res/Err (dbt/DbErrConstraint "NaN rejected in strict AlienDB DbReal"))
+         (res/Ok (dbt/DbReal r))))
+      ((sql/SqlText s)
+       (if (dbt/has-nul-byte-p s)
+         (res/Err (dbt/DbErrConstraint "embedded NUL byte rejected in SQL text"))
+         (res/Ok (dbt/DbText s))))
+      ((sql/SqlBool b) (res/Ok (dbt/DbBool b)))))
+
+  ;; Convert one AlienDB row vector into an exp.sql typed row vector.
+  (def- row-to-sqlvec-loop ((vs (vec dbt/DbVal)) (i i64) (n i64) (acc (list sql/SqlValue)))
+      -> (vec sql/SqlValue)
+    (if (fx>= i n)
+      (apply vec (reverse acc))
+      (row-to-sqlvec-loop vs (fx+ i 1) n (cons (dbval->sqlval (at vs i)) acc))))
+
+  ;; Convert projected AlienDB rows for one atomic exp.sql bulk import.
+  (def- rows-to-sqlvecs ((rows (list dbt/DbRow)) (acc (list (vec sql/SqlValue))))
+      -> (list (vec sql/SqlValue))
+    (if (null rows)
+      (reverse acc)
+      (let ((vs (dbt/dbrow-vals (car rows))))
+        (rows-to-sqlvecs (cdr rows) (cons (row-to-sqlvec-loop vs 0 (len vs) nil) acc)))))
+
+  ;; Clear CHECK strings when projecting into exp.sql (AlienDB enforces row checks natively).
+  (def- strip-checks-loop ((cs (list dbt/ColDef)) (acc (list dbt/ColDef))) -> (list dbt/ColDef)
+    (if (null cs)
+      (reverse acc)
+      (let ((c (car cs)))
+        (strip-checks-loop (cdr cs)
+                           (cons (dbt/make-coldef (dbt/coldef-name c) (dbt/coldef-type c) (dbt/coldef-nullable c) "")
+                                 acc)))))
+
+  ;; Fail closed when any table column has type 'bytes (M0 exp.sql has no BLOB type; prevents DbBytes->DbText corruption).
+  (def- has-bytes-col-p ((cs (list dbt/ColDef))) -> bool
+    (cond
+      ((null cs) nil)
+      ((eq (dbt/coldef-type (car cs)) 'bytes) t)
+      (t (has-bytes-col-p (cdr cs)))))
+
+  ;; Project one AlienDB table schema and all of its rows into an exp.sql SqlDb instance.
+  (def- project-table ((sdb sql/SqlDb) (snap st/DbSnap) (tid i64)) -> (res/Result sql/SqlDb dbt/DbErr)
+    (match (st/db-table-by-id snap tid)
+      ((res/Err e) (res/Err e))
+      ((res/Ok td)
+       (let ((sc (st/tabledata-schema td)))
+         (if (has-bytes-col-p (dbt/tableschema-cols sc))
+           (res/Err (dbt/DbErrUnsupported "M0 sql_compat does not support raw bytes columns"))
+           (let ((sc-compat (dbt/make-tableschema (dbt/tableschema-id sc) (dbt/tableschema-name sc)
+                                                  (dbt/tableschema-version sc) (dbt/tableschema-pk-col sc)
+                                                  (strip-checks-loop (dbt/tableschema-cols sc) nil)
+                                                  (dbt/tableschema-indexes sc) (dbt/tableschema-sync-mode sc))))
+             (match (sr/db-render-ddl (sr/DialectSqlite) sc-compat)
+               ((res/Err e) (res/Err e))
+               ((res/Ok ddl)
+                (match (sql/sql-exec sdb ddl)
+                  ((res/Err msg) (res/Err (dbt/DbErrSql msg)))
+                  ((res/Ok run)
+                   (let ((rows (rows-to-sqlvecs (st/db-snap-all-rows snap tid) nil)))
+                     (match (sql/sql-bulk-insert (sql/sqlrun-db run) (dbt/tableschema-name sc) rows)
+                       ((res/Err msg) (res/Err (dbt/DbErrSql msg)))
+                       ((res/Ok sdb2) (res/Ok sdb2))))))))))))))
+
+  ;; Project all tables in DbSnap into a bounded pure exp.sql database.
+  (def- project-snap-loop ((sdb sql/SqlDb) (snap st/DbSnap) (tids (list i64)))
+      -> (res/Result sql/SqlDb dbt/DbErr)
+    (if (null tids)
+      (res/Ok sdb)
+      (match (project-table sdb snap (car tids))
+        ((res/Err e) (res/Err e))
+        ((res/Ok sdb2) (project-snap-loop sdb2 snap (cdr tids))))))
+
+  ;; Convert one SQL result row (vec SqlValue) to (list DbVal).
+  (def- convert-row-loop ((svs (vec sql/SqlValue)) (i i64) (n i64) (acc (list dbt/DbVal)))
+      -> (res/Result (list dbt/DbVal) dbt/DbErr)
+    (if (fx>= i n)
+      (res/Ok (reverse acc))
+      (match (sqlval->dbval (at svs i))
+        ((res/Err e) (res/Err e))
+        ((res/Ok dv) (convert-row-loop svs (fx+ i 1) n (cons dv acc))))))
+
+  ;; Convert all SQL result rows into (list (list DbVal)).
+  (def- convert-rows-loop ((srows (list (vec sql/SqlValue))) (acc (list (list dbt/DbVal))))
+      -> (res/Result (list (list dbt/DbVal)) dbt/DbErr)
+    (if (null srows)
+      (res/Ok (reverse acc))
+      (let ((rowv (car srows)))
+        (match (convert-row-loop rowv 0 (len rowv) nil)
+          ((res/Err e) (res/Err e))
+          ((res/Ok r) (convert-rows-loop (cdr srows) (cons r acc)))))))
+
+  ;; Convert DbVal bind parameter list into SqlValue bind parameter list.
+  (def- params-to-sql ((ps (list dbt/DbVal)) (acc (list sql/SqlValue))) -> (list sql/SqlValue)
+    (if (null ps)
+      (reverse acc)
+      (params-to-sql (cdr ps) (cons (dbval->sqlval (car ps)) acc))))
+
+  ;; Split the small aggregate fast-path grammar on ASCII whitespace.
+  (def- split-query-ws ((s str) (i i64) (start i64) (acc (list str))) -> (list str)
+    (if (fx>= i (len s))
+      (reverse (if (fx>= start 0) (cons (sub s start (len s)) acc) acc))
+      (let* ((b (at s i))
+             (ws (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13))))
+        (cond
+          ((and ws (fx>= start 0)) (split-query-ws s (fx+ i 1) -1 (cons (sub s start i) acc)))
+          (ws (split-query-ws s (fx+ i 1) -1 acc))
+          ((fx< start 0) (split-query-ws s (fx+ i 1) i acc))
+          (t (split-query-ws s (fx+ i 1) start acc))))))
+
+  ;; Find a column's zero-based position, or -1 when it is absent.
+  (def- compat-col-pos ((cols (list dbt/ColDef)) (name str) (i i64)) -> i64
+    (cond
+      ((null cols) -1)
+      ((equal (string-downcase (dbt/coldef-name (car cols))) name) i)
+      (t (compat-col-pos (cdr cols) name (fx+ i 1)))))
+
+  ;; Compare integer operands for the aggregate fast-path WHERE operators.
+  (def- fast-int-cmp ((op str) (a i64) (b i64)) -> bool
+    (cond
+      ((equal op "=") (fx= a b))
+      ((equal op ">") (fx> a b))
+      ((equal op ">=") (fx>= a b))
+      ((equal op "<") (fx< a b))
+      ((equal op "<=") (fx<= a b))
+      (t nil)))
+
+  ;; Sum qualifying integer rows directly from DbSnap without constructing an exp.sql catalog.
+  (def- fast-sum-rows ((rows (list dbt/DbRow)) (sum-pos i64) (where-pos i64) (op str) (bound i64)
+                       (total i64) (seen bool)) -> (res/Result dbt/DbVal dbt/DbErr)
+    (if (null rows)
+      (res/Ok (if seen (dbt/DbInt total) (dbt/DbNull)))
+      (let ((vals (dbt/dbrow-vals (car rows))))
+        (match (at vals where-pos)
+          ((dbt/DbInt w)
+           (if (fast-int-cmp op w bound)
+             (match (at vals sum-pos)
+               ((dbt/DbInt v)
+                (match (dbt/db-i64-add total v)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok next) (fast-sum-rows (cdr rows) sum-pos where-pos op bound next t))))
+               ((dbt/DbNull) (fast-sum-rows (cdr rows) sum-pos where-pos op bound total seen))
+               (_ (res/Err (dbt/DbErrSql "SUM fast path requires an integer column"))))
+             (fast-sum-rows (cdr rows) sum-pos where-pos op bound total seen)))
+          (_ (fast-sum-rows (cdr rows) sum-pos where-pos op bound total seen))))))
+
+  ;; Evaluate a recognized integer SUM query against its named table.
+  (def- fast-sum-table ((snap st/DbSnap) (ts (list str)) (bound i64))
+      -> (? (res/Result SqlCompatResult dbt/DbErr))
+    (match (st/db-table-by-name snap (string-downcase (nth 3 ts)))
+      ((res/Err _e) nil)
+      ((res/Ok td)
+       (let* ((sc (st/tabledata-schema td))
+              (cols (dbt/tableschema-cols sc))
+              (target (string-downcase (nth 1 ts)))
+              (sum-name (sub target 4 (fx- (len target) 1)))
+              (sum-pos (compat-col-pos cols sum-name 0))
+              (where-pos (compat-col-pos cols (string-downcase (nth 5 ts)) 0)))
+         (if (or (fx< sum-pos 0) (fx< where-pos 0)
+                 (not (eq (dbt/coldef-type (nth sum-pos cols)) 'i64))
+                 (not (eq (dbt/coldef-type (nth where-pos cols)) 'i64)))
+           nil
+           (match (fast-sum-rows (st/db-snap-all-rows snap (dbt/tableschema-id sc))
+                                 sum-pos where-pos (nth 6 ts) bound 0 nil)
+             ((res/Err e) (res/Err e))
+             ((res/Ok total)
+              (res/Ok (make-sqlcompatresult (list (nth 1 ts)) (list (list total)) 0)))))))))
+
+  ;; Recognize SELECT SUM(col) FROM table WHERE col OP ? and evaluate it directly when types are safe.
+  (def- try-fast-sum ((snap st/DbSnap) (query-sql str) (params (list dbt/DbVal)))
+      -> (? (res/Result SqlCompatResult dbt/DbErr))
+    (let ((ts (split-query-ws query-sql 0 -1 nil)))
+      (if (and (fx= (len ts) 8)
+               (equal (string-downcase (nth 0 ts)) "select")
+               (equal (string-downcase (nth 2 ts)) "from")
+               (equal (string-downcase (nth 4 ts)) "where")
+               (equal (nth 7 ts) "?")
+               (fx> (len (nth 1 ts)) 5)
+               (string-eq-at (string-downcase (nth 1 ts)) 0 "sum(")
+               (fx= (at (nth 1 ts) (fx- (len (nth 1 ts)) 1)) 41)
+               (or (equal (nth 6 ts) "=") (equal (nth 6 ts) ">") (equal (nth 6 ts) ">=")
+                   (equal (nth 6 ts) "<") (equal (nth 6 ts) "<="))
+               (fx= (len params) 1))
+        (match (car params)
+          ((dbt/DbInt bound) (fast-sum-table snap ts bound))
+          (_ nil))
+        nil)))
+
+  ;; Execute a read-only SQL query, using a direct aggregate path before the complete exp.sql fallback.
+  (def db-sql-query ((snap st/DbSnap) (query-sql str) (params (list dbt/DbVal)))
+      -> (res/Result SqlCompatResult dbt/DbErr)
+    (let ((fast (try-fast-sum snap query-sql params)))
+      (if (not (null fast))
+        fast
+        (let ((sdb0 (sql/sql-open-limits 10000 32))
+              (tids (map-keys (st/dbsnap-tables snap))))
+          (match (project-snap-loop sdb0 snap tids)
+            ((res/Err e) (res/Err e))
+            ((res/Ok sdb1)
+             (match (sql/sql-exec-params sdb1 query-sql (apply vec (params-to-sql params nil)))
+               ((res/Err msg) (res/Err (dbt/DbErrSql msg)))
+               ((res/Ok run)
+                (let ((results (sql/sqlrun-results run)))
+                  (if (null results)
+                    (res/Ok (make-sqlcompatresult nil nil 0))
+                    (let ((last-r (car (reverse results))))
+                      (match (convert-rows-loop (sql/sqlresult-rows last-r) nil)
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok drows)
+                         (res/Ok (make-sqlcompatresult (sql/sqlresult-columns last-r)
+                                                       drows
+                                                       (sql/sqlresult-changes last-r))))))))))))))))
+
+  ;; Find the 0-based position of pk-col inside a schema's column list, returning -1 if missing.
+  (def- find-pk-pos ((cols (list dbt/ColDef)) (pk-col str) (i i64)) -> i64
+    (cond
+      ((null cols) -1)
+      ((equal (dbt/coldef-name (car cols)) pk-col) i)
+      (t (find-pk-pos (cdr cols) pk-col (fx+ i 1)))))
+
+  ;; True when two DbVal vectors contain element-wise identical values.
+  (def- row-vals-eq-loop ((a (vec dbt/DbVal)) (b (vec dbt/DbVal)) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((dbt/dbval-eq (at a i) (at b i)) (row-vals-eq-loop a b (fx+ i 1) n))
+      (t nil)))
+
+  ;; Stage puts ONLY for inserted or modified rows (avoids rewriting unchanged rows to the WAL).
+  (def- sync-table-puts ((tx st/DbTxn) (tid i64) (pk-pos i64) (old-rows (map i64 dbt/DbRow))
+                         (rows (list (list dbt/DbVal))) (seen (map i64 bool)))
+      -> (res/Result (pair st/DbTxn (map i64 bool)) dbt/DbErr)
+    (if (null rows)
+      (res/Ok (cons tx seen))
+      (let* ((vals (car rows))
+             (vvec (apply vec vals)))
+        (match (at vvec pk-pos)
+          ((dbt/DbInt pk)
+           (let ((unchanged (if (has old-rows pk)
+                              (let ((ov (dbt/dbrow-vals (get old-rows pk))))
+                                (and (fx= (len ov) (len vvec)) (row-vals-eq-loop ov vvec 0 (len vvec))))
+                              nil)))
+             (if unchanged
+               (sync-table-puts tx tid pk-pos old-rows (cdr rows) (put seen pk t))
+               (match (st/db-txn-put tx tid (dbt/make-dbrow pk vvec))
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok tx2) (sync-table-puts tx2 tid pk-pos old-rows (cdr rows) (put seen pk t)))))))
+          (_ (res/Err (dbt/DbErrConstraint "SQL write produced non-integer primary key")))))))
+
+  ;; Stage deletes for any PK that existed in base-snap but is absent after SQL DML execution.
+  (def- sync-table-dels ((tx st/DbTxn) (tid i64) (old-pks (list i64)) (seen (map i64 bool)))
+      -> (res/Result st/DbTxn dbt/DbErr)
+    (if (null old-pks)
+      (res/Ok tx)
+      (let ((pk (car old-pks)))
+        (if (has seen pk)
+          (sync-table-dels tx tid (cdr old-pks) seen)
+          (match (st/db-txn-del tx tid pk)
+            ((res/Err e) (res/Err e))
+            ((res/Ok tx2) (sync-table-dels tx2 tid (cdr old-pks) seen)))))))
+
+  ;; Reconcile one table's post-DML rows from sdb back into pure DbTxn staging ops.
+  (def- sync-one-table ((tx st/DbTxn) (sdb sql/SqlDb) (tid i64)) -> (res/Result st/DbTxn dbt/DbErr)
+    (match (st/db-table-by-id (st/dbtxn-base-snap tx) tid)
+      ((res/Err e) (res/Err e))
+      ((res/Ok td)
+       (let* ((sc (st/tabledata-schema td))
+              (pk-pos (find-pk-pos (dbt/tableschema-cols sc) (dbt/tableschema-pk-col sc) 0)))
+         (if (fx< pk-pos 0)
+           (res/Err (dbt/DbErrConstraint "table schema missing pk column"))
+           (match (sr/sql-quote-ident (dbt/tableschema-name sc))
+             ((res/Err e) (res/Err e))
+             ((res/Ok tq)
+              (match (sql/sql-exec sdb (cat "SELECT * FROM " tq))
+                ((res/Err msg) (res/Err (dbt/DbErrSql msg)))
+                ((res/Ok run)
+                 (let ((res-list (sql/sqlrun-results run)))
+                   (if (null res-list)
+                     (res/Ok tx)
+                     (match (convert-rows-loop (sql/sqlresult-rows (car res-list)) nil)
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok drows)
+                        (match (sync-table-puts tx tid pk-pos (st/tabledata-rows td) drows (map))
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok pr)
+                           (sync-table-dels (car pr) tid (map-keys (st/tabledata-rows td)) (cdr pr)))))))))))))))))
+
+  ;; Reconcile all tables from post-DML SqlDb back into pure DbTxn ops.
+  (def- sync-all-tables ((tx st/DbTxn) (sdb sql/SqlDb) (tids (list i64))) -> (res/Result st/DbTxn dbt/DbErr)
+    (if (null tids)
+      (res/Ok tx)
+      (match (sync-one-table tx sdb (car tids))
+        ((res/Err e) (res/Err e))
+        ((res/Ok tx2) (sync-all-tables tx2 sdb (cdr tids))))))
+
+  ;; Execute SQL DML/query strictly inside the single-writer serializable DbEngine lane.
+  (def db-sql-exec ((eng st/DbEngine) (stmt-sql str) (params (list dbt/DbVal)))
+      -> (res/Result (tuple st/DbEngine SqlCompatResult (list st/TxnOp)) dbt/DbErr)
+    (st/db-exec-txn
+      eng
+      (lambda ((tx st/DbTxn))
+        (let* ((snap (st/dbtxn-base-snap tx))
+               (tids (map-keys (st/dbsnap-tables snap)))
+               (sdb0 (sql/sql-open-limits 10000 32)))
+          (match (project-snap-loop sdb0 snap tids)
+            ((res/Err e) (res/Err e))
+            ((res/Ok sdb1)
+             (match (sql/sql-exec-params sdb1 stmt-sql (apply vec (params-to-sql params nil)))
+               ((res/Err msg) (res/Err (dbt/DbErrSql msg)))
+               ((res/Ok run)
+                (let* ((sdb2 (sql/sqlrun-db run))
+                       (results (sql/sqlrun-results run))
+                       (last-r (if (null results) nil (car (reverse results)))))
+                  (match (sync-all-tables tx sdb2 tids)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok tx2)
+                     (if (null last-r)
+                       (res/Ok (cons tx2 (make-sqlcompatresult nil nil 0)))
+                       (match (convert-rows-loop (sql/sqlresult-rows last-r) nil)
+                         ((res/Err e) (res/Err e))
+                         ((res/Ok drows)
+                          (res/Ok (cons tx2 (make-sqlcompatresult (sql/sqlresult-columns last-r)
+                                                                  drows
+                                                                  (sql/sqlresult-changes last-r)))))))))))))))))))
