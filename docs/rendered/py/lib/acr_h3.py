@@ -1618,8 +1618,9 @@ def acr_h3__uni_stream(c: q.Quicconn, sid: int, owner: Pid[AcrH3__H3Ctl], buf: s
 
 # Request stream actor: parse, run the handler, write the response with FIN; a frame that may not
 # appear on a request stream closes the connection with its H3 error code.
+# The !e parameter publishes the handler's capabilities, so calling it needs no dynamic dispatch.
 # local
-# !caps: (!io !actors !dyn)
+# !caps: (!io !actors !e)
 def acr_h3__request_actor(c: q.Quicconn, sid: int, handler: Callable[[AcrH3__H3Request], AcrH3__H3Response]) -> str:
     wire = acr_h3__read_to_fin(c, sid, None, 0, 16777216, al_wrap((sys_time_ns() + 30000000000)))
     code = (0 if (wire is None) else acr_h3__request_frame_code(wire, 0, None))
@@ -1667,7 +1668,7 @@ def acr_h3__conn_drain(c: q.Quicconn, active: dict[Pid[AcrH3__H3Ctl], int], dead
 # Per-connection server actor: control stream, request dispatch, critical unidirectional stream
 # registration (claimed types) and graceful GOAWAY shutdown.
 # local
-# !caps: (!io !actors !dyn)
+# !caps: (!io !actors !e)
 def acr_h3__server_conn(c: q.Quicconn, handler: Callable[[AcrH3__H3Request], AcrH3__H3Response], ctl_sid: int, tag: int, active: dict[Pid[AcrH3__H3Ctl], int], max_bidi: int, claimed: list[int]) -> str:
     __xar_msg = recv_timeout(60000)  # recv-match
     if __xar_msg is None:
@@ -1721,7 +1722,7 @@ def acr_h3__server_conn(c: q.Quicconn, handler: Callable[[AcrH3__H3Request], Acr
 
 # Per-connection actor entry: open the control stream, then serve.
 # local
-# !caps: (!io !actors !dyn)
+# !caps: (!io !actors !e)
 def acr_h3__server_conn_start(c: q.Quicconn, handler: Callable[[AcrH3__H3Request], AcrH3__H3Response]) -> str:
     ctl = q.quic_open_stream(c, None)
     tag = sys_time_ns()
@@ -1774,7 +1775,7 @@ def acr_h3__remove_pid(ps: list[Pid[AcrH3__H3Ctl]], p: Pid[AcrH3__H3Ctl], acc: l
 
 # Acceptor actor: accept QUIC connections and spawn a server actor for each until stopped.
 # local
-# !caps: (!io !actors !dyn)
+# !caps: (!io !actors !e)
 def acr_h3__acceptor(l: q.Quiclistener, handler: Callable[[AcrH3__H3Request], AcrH3__H3Response], tag: int, conns: list[Pid[AcrH3__H3Ctl]]) -> str:
     __xar_msg = recv_timeout(60000)  # recv-match
     if __xar_msg is None:
@@ -1807,7 +1808,7 @@ def acr_h3__acceptor(l: q.Quiclistener, handler: Callable[[AcrH3__H3Request], Ac
             return None
 
 # Start an HTTP/3 server on 127.0.0.1-or-any host:port with an Ed25519 identity config.
-# !caps: (!io !actors !fs-ro !dyn)
+# !caps: (!io !actors !fs-ro !e)
 def acr_h3__acr_h3_start(host: str, port: int, cfg: q.Quicconfig, handler: Callable[[AcrH3__H3Request], AcrH3__H3Response]) -> AcrH3__H3Server | None:
     l = q.quic_listen(host, port, cfg)
     if (l is None):

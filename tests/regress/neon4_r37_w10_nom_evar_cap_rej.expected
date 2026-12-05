@@ -1,0 +1,1 @@
+COMPILE-ERROR: dynamic closure call requires !dyn

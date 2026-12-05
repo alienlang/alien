@@ -378,7 +378,7 @@
                        "-cp" classes "com.alien.mobile.AndroidCounterSmoke" counter))
                1))
          (f6 (if (and (= f1 0) (= f4 0))
-               (run "AndroidPulseFeedSmoke DEV all 11 suites"
+               (run "AndroidPulseFeedSmoke DEV all 14 suites"
                  (list java "-Xcheck:jni" (cat "-Djava.library.path=" dev-dir)
                        "-cp" classes "com.alien.mobile.AndroidPulseFeedSmoke"
                        counter pulse))
@@ -389,7 +389,7 @@
                        "-cp" classes "com.alien.mobile.AndroidCounterSmoke" counter))
                1))
          (f8 (if (and (= f2 0) (= f4 0))
-               (run "AndroidPulseFeedSmoke RELEASE all 11 suites"
+               (run "AndroidPulseFeedSmoke RELEASE all 14 suites"
                  (list java "-Xcheck:jni" (cat "-Djava.library.path=" rel-dir)
                        "-cp" classes "com.alien.mobile.AndroidPulseFeedSmoke"
                        counter pulse))
@@ -580,8 +580,23 @@
                                  "-DALIEN_MOBILE_RELEASE" "-Iext/mobile/core" "-Iext/mobile/ios"
                                  "tests/mobile/test_r15_regress.c")
                            (append (core-srcs) (append adapter (list "-o" rel))))))
-             (f5 (if (= f4 0) (run "R15 iOS regressions release run" (list rel tf)) 1)))
-        (+ f1 (+ f2 (+ f3 (+ f4 f5))))))))
+             (f5 (if (= f4 0) (run "R15 iOS regressions release run" (list rel tf)) 1))
+             (f6 (ubsan-valgrind clang-opt "Adversarial wire-packet fuzz"
+                   (cat dir "/adv-fuzz-ubsan")
+                   (cons "tests/mobile/test_adversarial_fuzz.c" (append (core-srcs) adapter))
+                   (list "-pthread")
+                   (list (cat assets "/counter.ambc") (cat assets "/pulse_feed.ambc"))))
+             (adv-rel (cat dir "/adv-fuzz-release"))
+             (f7 (run "Adversarial wire-packet fuzz release compile"
+                   (append (list clang-opt "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
+                                 "-DALIEN_MOBILE_RELEASE" "-Iext/mobile/core" "-Iext/mobile/ios"
+                                 "tests/mobile/test_adversarial_fuzz.c")
+                           (append (core-srcs) (append adapter (list "-pthread" "-o" adv-rel))))))
+             (f8 (if (= f7 0)
+                   (run "Adversarial wire-packet fuzz release run"
+                     (list adv-rel (cat assets "/counter.ambc") (cat assets "/pulse_feed.ambc")))
+                   1)))
+        (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 f8)))))))))))
 
 ;; Run every Wave 1 and Wave 2 gate while retaining all diagnostics.
 (def- run-all ((root str)) -> i64 (!io !fs !fs-ro !exec)

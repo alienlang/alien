@@ -5314,11 +5314,11 @@
        (progn
          (bytes-write-file source src-tmp 420)
          (bytes-write-file pre-src pre-tmp 420)
-         (let* ((res (sys-exec (list comp "--call" "xa-xao-expand-unit"
+         (let* ((res (sys-exec (list comp "--call" "xa-xao-expand-unit-xme"
                                      "--aln-file-arg" src-tmp
                                      "--aln-file-arg" pre-tmp
                                      "--arg" (str idx)
-                                     "--format-program" "--out" out-tmp) ""))
+                                     "--raw" "--out" out-tmp) ""))
                 (rc (car res)))
            (sys-unlink src-tmp)
            (sys-unlink pre-tmp)
@@ -5333,9 +5333,9 @@
                  (progn (sys-unlink out-tmp) (cat "Compiler produced no macro expansion output for " src-path))
                  (let ((txt (if (fx= (car st) 0) "" (read-file out-tmp))))
                    (sys-unlink out-tmp)
-                   ;; Never sign an unparsable (e.g. truncated) expansion into the cache, where it would be a permanent hit.
+                   ;; Never sign an unparsable or headerless expansion into the cache, where it would be a permanent hit.
                    (cond
-                     ((not (eq (at (try-parse-lisp txt) 0) 'ok))
+                     ((or (null (xal-parse-xme-meta txt)) (not (eq (at (try-parse-lisp txt) 0) 'ok)))
                       (cat "Compiler produced malformed macro expansion for " src-path))
                      ((xal-atomic-write-auth-ts secret txt out 420 (cat "xme" (str idx)) ts) nil)
                      (t (cat "Failed writing macro expansion for " src-path)))))))))))))
@@ -7000,41 +7000,50 @@
     ((not (fx= (car ixs) self)) (car ixs))
     (t (xal-xif-other-owner (cdr ixs) self))))
 
-;; Checks the trait methods of unit `i` against every definition of the other units and every user macro (macros
-;; expand across all units through the shared macro prelude, so a macro of any unit, this one included, would rewrite
-;; the method's calls everywhere).
+;; Checks the trait methods of unit `i` against every definition of the other units, every user macro (macros
+;; expand across all units through the shared macro prelude and per-unit wave expansion), and every unqualified
+;; top-level import (`iowners`, which binds a module member in unqualified call position and captures the method).
 (def xal-xif-trait-collide-unit ((ms (list any)) (i i64) (owners (map str xal-IntList)) (mowners (map str i64))
-                                 (paths xal-StrList))
+                                 (iowners (map str i64)) (paths xal-StrList))
   (if (null ms)
     nil
     (let* ((m (car (car ms)))
            (k (map-get-or mowners m -1))
+           (q (map-get-or iowners m -1))
            (j (xal-xif-other-owner (map-get-or owners m nil) i)))
       (cond
         ((fx>= k 0)
          (cat "Link error: trait method " m " of trait " (cdr (car ms)) " (in " (nth i paths)
               ") collides with the definition of macro " m " in " (nth k paths)))
+        ((fx>= q 0)
+         (cat "Link error: trait method " m " of trait " (cdr (car ms)) " (in " (nth i paths)
+              ") collides with imported name " m " in " (nth q paths)))
         ((fx>= j 0)
          (cat "Link error: trait method " m " of trait " (cdr (car ms)) " (in " (nth i paths)
               ") collides with the definition of " m " in " (nth j paths)))
-        (t (xal-xif-trait-collide-unit (cdr ms) i owners mowners paths))))))
+        (t (xal-xif-trait-collide-unit (cdr ms) i owners mowners iowners paths))))))
 
 ;; Trait methods resolve by head name in every unit that sees the trait, so a method named like a function another
-;; unit defines (a struct or ADT helper, a typed or untyped public function) or like a user macro of any unit would
-;; capture that unit's calls. Rejects every such pair across the whole manifest, independent of which interfaces
-;; each unit pulls; `mowners` maps each top-level `defmacro` name to its unit.
+;; unit defines (a struct or ADT helper, a typed or untyped public function), like a user macro of any wave in any
+;; unit (`mowners`), or like an unqualified top-level import (`iowners`) would capture calls. Rejects every such pair
+;; across the whole manifest, independent of which interfaces each unit pulls.
+(def xal-xif-trait-collide-check-with ((imap xal-IdxVecMap) (sums xal-VecList) (n i64) (paths xal-StrList)
+                                       (mowners (map str i64)) (iowners (map str i64)))
+  (let ((owners (xal-xif-owner-map 0 n imap sums (map))))
+    (xal-xif-trait-collide-loop 0 n imap owners mowners iowners paths)))
+
+;; Wrapper for `xal-xif-trait-collide-check-with` with no unqualified import owners.
 (def xal-xif-trait-collide-check ((imap xal-IdxVecMap) (sums xal-VecList) (n i64) (paths xal-StrList)
                                   (mowners (map str i64)))
-  (let ((owners (xal-xif-owner-map 0 n imap sums (map))))
-    (xal-xif-trait-collide-loop 0 n imap owners mowners paths)))
+  (xal-xif-trait-collide-check-with imap sums n paths mowners (map)))
 
-;; Walks every unit's trait records for `xal-xif-trait-collide-check`.
+;; Walks every unit's trait records for `xal-xif-trait-collide-check-with`.
 (def xal-xif-trait-collide-loop ((i i64) (n i64) (imap xal-IdxVecMap) (owners (map str xal-IntList))
-                                 (mowners (map str i64)) (paths xal-StrList))
+                                 (mowners (map str i64)) (iowners (map str i64)) (paths xal-StrList))
   (if (fx>= i n)
     nil
-    (let ((e (xal-xif-trait-collide-unit (xal-xif-trait-methods-of (at (get imap i) 1) nil) i owners mowners paths)))
-      (if e e (xal-xif-trait-collide-loop (fx+ i 1) n imap owners mowners paths)))))
+    (let ((e (xal-xif-trait-collide-unit (xal-xif-trait-methods-of (at (get imap i) 1) nil) i owners mowners iowners paths)))
+      (if e e (xal-xif-trait-collide-loop (fx+ i 1) n imap owners mowners iowners paths)))))
 
 ;; Tests whether any unit's interface declares a trait.
 (def xal-xif-any-trait-p ((i i64) (n i64) (imap xal-IdxVecMap)) -> bool
@@ -7054,9 +7063,9 @@
     (t (xal-macro-names-loop (cdr forms) acc))))
 
 ;; Top-level `defmacro` names of one unit source (nil when it mentions none or does not parse: its compile reports
-;; that), after any `#!` line.
+;; that), after any `#!` line; uses `xal-may-have-defmacro-p` so uppercase and `|...|`-escaped spellings are caught.
 (def xal-src-macro-names ((src str)) -> xal-StrList
-  (if (fx< (string-find src "defmacro" 0) 0)
+  (if (not (xal-may-have-defmacro-p src))
     nil
     (let* ((n (len src))
            (r (try-parse-lisp (sub src (xal-skip-shebang src n) n))))
@@ -7066,6 +7075,55 @@
 (def xal-put-owner ((names xal-StrList) (i i64) (acc (map str i64))) -> (map str i64)
   (if (null names) acc (xal-put-owner (cdr names) i (put acc (car names) i))))
 
+;; Copies `(name -> unit-idx)` entries for `ks` from `src` into `dst`.
+(def xal-merge-owner-keys ((ks xal-StrList) (src (map str i64)) (dst (map str i64))) -> (map str i64)
+  (if (null ks) dst (xal-merge-owner-keys (cdr ks) src (put dst (car ks) (get src (car ks))))))
+
+;; Merges all `(name -> unit-idx)` entries from `src` into `dst`.
+(def xal-merge-owner-map ((src (map str i64)) (dst (map str i64))) -> (map str i64)
+  (if (fx= (len src) 0) dst (xal-merge-owner-keys (map-keys src) src dst)))
+
+;; Parses the authenticated leading `;; xao-xme-meta: ((macs...) (imps...))` line of an `.xme` file, returning
+;; `(macs . imps)` or `nil` when missing or malformed.
+(def xal-parse-xme-meta ((txt str))
+  (if (not (string-eq-at txt 0 ";; xao-xme-meta: "))
+    nil
+    (let ((nl (bytes-find-byte txt 17 10)))
+      (if (fx< nl 0)
+        nil
+        (let ((r (try-parse-lisp (sub txt 17 nl))))
+          (if (and (eq (at r 0) 'ok) (pairp (at r 1)) (null (cdr (at r 1))))
+            (let ((hdr (car (at r 1))))
+              (if (and (pairp hdr) (pairp (cdr hdr)) (null (cddr hdr))
+                       (xal-xif-str-list-p (car hdr)) (xal-xif-str-list-p (cadr hdr)))
+                (cons (car hdr) (cadr hdr))
+                nil))
+            nil))))))
+
+;; Records each `(xao-pre-item <uid> (defmacro <name> ...))` of a parsed macro prelude into `acc`.
+(def xal-prelude-macro-owners-loop ((items (list any)) (n-units i64) (acc (map str i64))) -> (map str i64)
+  (if (not (pairp items))
+    acc
+    (let ((it (car items)))
+      (if (and (pairp it) (symbolp (car it)) (not (null (car it)))
+               (equal (string-downcase (str (car it))) "xao-pre-item")
+               (pairp (cdr it)) (numberp (cadr it)) (fx>= (cadr it) 0) (fx< (cadr it) n-units)
+               (pairp (cddr it)) (null (cdr (cddr it))))
+        (let ((form (nth 2 it)))
+          (if (and (pairp form) (symbolp (car form)) (not (null (car form)))
+                   (equal (string-downcase (str (car form))) "defmacro")
+                   (pairp (cdr form)) (symbolp (nth 1 form)) (not (null (nth 1 form))))
+            (xal-prelude-macro-owners-loop (cdr items) n-units (put acc (string-downcase (str (nth 1 form))) (cadr it)))
+            (xal-prelude-macro-owners-loop (cdr items) n-units acc)))
+        (xal-prelude-macro-owners-loop (cdr items) n-units acc)))))
+
+;; Adds every macro from the extracted manifest prelude `pre-txt` (wave-generated macros included) to `acc`.
+(def xal-prelude-macro-owners ((pre-txt str) (n-units i64) (acc (map str i64))) -> (map str i64)
+  (if (fx= (len pre-txt) 0)
+    acc
+    (let ((r (try-parse-lisp pre-txt)))
+      (if (eq (at r 0) 'ok) (xal-prelude-macro-owners-loop (at r 1) n-units acc) acc))))
+
 ;; Macro owner map of the unit sources: each top-level `defmacro` name to the index of a unit defining it. Read only
 ;; when some unit declares a trait.
 (def xal-macro-owner-map ((paths xal-StrList) (i i64) (acc (map str i64))) !fs-ro
@@ -7074,6 +7132,113 @@
     (let ((src (read-file (car paths))))
       (xal-macro-owner-map (cdr paths) (fx+ i 1)
         (if (stringp src) (xal-put-owner (xal-src-macro-names src) i acc) acc)))))
+
+;; Records every `(__xa_mod_meta mname exps ...)` export list from one unit's XIF1 metas into `acc`.
+(def xal-xif-mod-exps-of ((ms xal-StrList) (acc (map str xal-StrList))) -> (map str xal-StrList)
+  (if (null ms)
+    acc
+    (let* ((m (car ms))
+           (r (if (string-eq-at m 0 "(__xa_mod_meta") (try-parse-lisp m) nil))
+           (f (if (and (not (null r)) (eq (at r 0) 'ok) (pairp (at r 1))) (car (at r 1)) nil)))
+      (xal-xif-mod-exps-of (cdr ms)
+        (if (and (pairp f) (fx= (xal-list-len f) 6) (stringp (nth 1 f)) (xal-xif-str-list-p (nth 2 f)))
+          (put acc (string-downcase (nth 1 f)) (nth 2 f))
+          acc)))))
+
+;; Collects `module-name -> exported-names` from all units' XIF1 metas in `imap`.
+(def xal-imap-mod-exports ((i i64) (n i64) (imap xal-IdxVecMap) (acc (map str xal-StrList))) -> (map str xal-StrList)
+  (if (fx>= i n)
+    acc
+    (xal-imap-mod-exports (fx+ i 1) n imap (xal-xif-mod-exps-of (at (get imap i) 1) acc))))
+
+;; Records every `(mname exps ...)` entry of `(xao-pre-mods (...))` into `acc`.
+(def xal-pre-mod-entries ((ents (list any)) (acc (map str xal-StrList))) -> (map str xal-StrList)
+  (if (not (pairp ents))
+    acc
+    (let ((e (car ents)))
+      (xal-pre-mod-entries (cdr ents)
+        (if (and (pairp e) (fx= (xal-list-len e) 5) (stringp (nth 0 e)) (xal-xif-str-list-p (nth 1 e)))
+          (put acc (string-downcase (nth 0 e)) (nth 1 e))
+          acc)))))
+
+;; Adds module export lists carried in `(xao-pre-mods ...)` of a parsed macro prelude into `acc`.
+(def xal-prelude-mod-exports-loop ((items (list any)) (acc (map str xal-StrList))) -> (map str xal-StrList)
+  (if (not (pairp items))
+    acc
+    (let ((it (car items)))
+      (if (and (pairp it) (symbolp (car it)) (not (null (car it)))
+               (equal (string-downcase (str (car it))) "xao-pre-mods")
+               (pairp (cdr it)) (null (cddr it)) (pairp (cadr it)))
+        (xal-prelude-mod-exports-loop (cdr items) (xal-pre-mod-entries (cadr it) acc))
+        (xal-prelude-mod-exports-loop (cdr items) acc)))))
+
+;; Collects module export lists from `pre-txt` (covering macro-only modules omitted from `.xme` XIFs).
+(def xal-prelude-mod-exports ((pre-txt str) (acc (map str xal-StrList))) -> (map str xal-StrList)
+  (if (fx= (len pre-txt) 0)
+    acc
+    (let ((r (try-parse-lisp pre-txt)))
+      (if (eq (at r 0) 'ok) (xal-prelude-mod-exports-loop (at r 1) acc) acc))))
+
+;; Lowercases symbol elements of an `(import m :only (...))` list onto `acc`.
+(def xal-sym-names-lower ((xs (list any)) (acc xal-StrList)) -> xal-StrList
+  (cond
+    ((not (pairp xs)) acc)
+    ((and (symbolp (car xs)) (not (null (car xs))))
+     (xal-sym-names-lower (cdr xs) (cons (string-downcase (str (car xs))) acc)))
+    (t (xal-sym-names-lower (cdr xs) acc))))
+
+;; Prepends all elements of `xs` onto `acc`.
+(def xal-str-prepend ((xs xal-StrList) (acc xal-StrList)) -> xal-StrList
+  (if (null xs) acc (xal-str-prepend (cdr xs) (cons (car xs) acc))))
+
+;; Scans `(import <mod> ...)` options, returning `(has-as has-only . only-syms)`.
+(def xal-import-opts ((opts (list any)) (has-as bool) (has-only bool) (only-syms (list any)))
+  (cond
+    ((not (pairp opts)) (cons has-as (cons has-only only-syms)))
+    ((and (symbolp (car opts)) (not (null (car opts))) (pairp (cdr opts)))
+     (let ((k (string-downcase (str (car opts)))))
+       (cond
+         ((equal k ":as") (xal-import-opts (cddr opts) t has-only only-syms))
+         ((equal k ":only") (xal-import-opts (cddr opts) has-as t (cadr opts)))
+         (t (xal-import-opts (cdr opts) has-as has-only only-syms)))))
+    (t (xal-import-opts (cdr opts) has-as has-only only-syms))))
+
+;; Collects unqualified names bound by top-level `(import ...)` forms using `mod-exps`.
+(def xal-import-names-loop ((forms (list any)) (mod-exps (map str xal-StrList)) (acc xal-StrList)) -> xal-StrList
+  (if (not (pairp forms))
+    acc
+    (let ((f (car forms)))
+      (if (and (pairp f) (symbolp (car f)) (not (null (car f)))
+               (equal (string-downcase (str (car f))) "import")
+               (pairp (cdr f)) (symbolp (cadr f)) (not (null (cadr f))))
+        (let* ((tname (string-downcase (str (cadr f))))
+               (op (xal-import-opts (cddr f) nil nil nil))
+               (has-as (car op))
+               (has-only (cadr op))
+               (only-syms (cddr op)))
+          (cond
+            (has-as (xal-import-names-loop (cdr forms) mod-exps acc))
+            (has-only (xal-import-names-loop (cdr forms) mod-exps (xal-sym-names-lower only-syms acc)))
+            (t (xal-import-names-loop (cdr forms) mod-exps
+                 (xal-str-prepend (map-get-or mod-exps tname nil) acc)))))
+        (xal-import-names-loop (cdr forms) mod-exps acc)))))
+
+;; Unqualified imported names of one unit source (handles uppercase `IMPORT` and `|...|`-escaped spellings).
+(def xal-src-unqual-import-names ((src str) (mod-exps (map str xal-StrList))) -> xal-StrList
+  (if (not (or (fx>= (bytes-find-byte src 0 124) 0)
+               (fx>= (string-find (string-downcase src) "import" 0) 0)))
+    nil
+    (let* ((n (len src))
+           (r (try-parse-lisp (sub src (xal-skip-shebang src n) n))))
+      (if (eq (at r 0) 'ok) (xal-import-names-loop (at r 1) mod-exps nil) nil))))
+
+;; Owner map of unqualified top-level imported names across all unit sources. Read only when some unit declares a trait.
+(def xal-import-owner-map ((paths xal-StrList) (mod-exps (map str xal-StrList)) (i i64) (acc (map str i64))) !fs-ro
+  (if (null paths)
+    acc
+    (let ((src (read-file (car paths))))
+      (xal-import-owner-map (cdr paths) mod-exps (fx+ i 1)
+        (if (stringp src) (xal-put-owner (xal-src-unqual-import-names src mod-exps) i acc) acc)))))
 
 ;; Enforce that every module and struct/data/type name across the manifest is defined by at most one unit.
 (def xal-xif-dup-check ((i i64) (n i64) (imap xal-IdxVecMap) (paths xal-StrList) (seen xal-IntMap))
@@ -7617,7 +7782,7 @@
 
 ;; Compute the content-addressed cache path ('xme_<sha256>.xme') for one macro-expanded unit.
 (def xal-xme-path ((cache-dir str) (comp-key str) (idx i64) (src-sha str) (pre-sha str)) -> str
-  (xal-path-join cache-dir (cat "xme_" (xal-sha256-multi-hex (list comp-key "xme2" (str idx) src-sha pre-sha)) ".xme")))
+  (xal-path-join cache-dir (cat "xme_" (xal-sha256-multi-hex (list comp-key "xme3" (str idx) src-sha pre-sha)) ".xme")))
 
 ;; Probe HMAC-authenticated .xme expanded units (skipping provably no-op units) and enqueue parallel 'mexp' jobs for misses.
 (def xal-xme-collect-loop ((fstats xal-VecList) (src-shas xal-StrList) (srcs xal-StrList) pmset (pre-path str) (pre-sha str) (comp-key str) (cache-dir str) (compiler-bin str) (secret str) (queued xal-StrSet) (jobs-rev xal-VecList) (entries-rev list)) (!fs-ro !try)
@@ -7640,32 +7805,39 @@
                         jobs-rev)))
           (xal-xme-collect-loop (cdr fstats) (cdr src-shas) (cdr srcs) pmset pre-path pre-sha comp-key cache-dir compiler-bin secret queued2 jobs2 (cons (cons t xp) entries-rev)))))))
 
-;; Authenticate and hash cached .xme expanded units while passing skipped no-op unit fstats through directly.
-(def xal-xme-load-fstats ((entries list) (secret str) (idx i64) (paths-rev xal-StrList) (fstats-rev xal-VecList)) (!fs-ro !try)
+;; Authenticate and hash cached .xme expanded units while collecting per-unit wave-defined macro and unqualified
+;; import owners from each authenticated `.xme` header and passing skipped no-op unit fstats through directly.
+(def xal-xme-load-fstats ((entries list) (secret str) (idx i64) (paths-rev xal-StrList) (fstats-rev xal-VecList)
+                          (mowners (map str i64)) (iowners (map str i64))) (!fs-ro !try)
   (if (null entries)
-    (values (reverse paths-rev) (reverse fstats-rev) nil)
+    (values (reverse paths-rev) (reverse fstats-rev) mowners iowners nil)
     (let ((ent (car entries)))
       (if (null (car ent))
         (let ((fs (cdr ent)))
-          (xal-xme-load-fstats (cdr entries) secret (fx+ idx 1) (cons (at fs 1) paths-rev) (cons fs fstats-rev)))
+          (xal-xme-load-fstats (cdr entries) secret (fx+ idx 1) (cons (at fs 1) paths-rev) (cons fs fstats-rev) mowners iowners))
         (let* ((xp (cdr ent))
                (txt (xal-read-authentic secret xp)))
           (if (null txt)
-            (values nil nil (cat "Cannot read cached macro expansion: " xp))
-            (xal-xme-load-fstats
-              (cdr entries) secret (fx+ idx 1)
-              (cons xp paths-rev)
-              (cons (vec idx xp (len txt) 0 (xal-hash16 txt)) fstats-rev))))))))
+            (values nil nil (map) (map) (cat "Cannot read cached macro expansion: " xp))
+            (let ((meta (xal-parse-xme-meta txt)))
+              (if (null meta)
+                (values nil nil (map) (map) (cat "Malformed cached macro expansion metadata: " xp))
+                (xal-xme-load-fstats
+                  (cdr entries) secret (fx+ idx 1)
+                  (cons xp paths-rev)
+                  (cons (vec idx xp (len txt) 0 (xal-hash16 txt)) fstats-rev)
+                  (xal-put-owner (car meta) idx mowners)
+                  (xal-put-owner (cdr meta) idx iowners))))))))))
 
-;; When any manifest file has a defmacro, extract and cache the shared macro prelude (.xmp) and expand only affected units in parallel (.xme), reusing src-map when no macros exist.
+;; When any manifest file has a defmacro, extract and cache the shared macro prelude (.xmp) and expand only affected units in parallel (.xme), reusing src-map when no macros exist; returns (values eff-paths eff-fstats eff-src-map pre-txt xme-mowners xme-iowners err).
 (def xal-prepare-macro-fstats-with (user-paths fstats src-map comp-key cache-dir compiler-bin secret nw) (!io !fs !exec !actors !try)
   (bind (has-mac herr) (xal-any-has-defmacro-loop-with fstats src-map)
     (cond
-      (herr (values nil nil nil herr))
-      ((null has-mac) (values user-paths fstats src-map nil))
+      (herr (values nil nil nil "" (map) (map) herr))
+      ((null has-mac) (values user-paths fstats src-map "" (map) (map) nil))
       (t
-       (bind (eff-p eff-f err) (xal-prepare-macro-fstats user-paths fstats comp-key cache-dir compiler-bin secret nw)
-         (values eff-p eff-f nil err))))))
+       (bind (eff-p eff-f pre-txt xme-m xme-i err) (xal-prepare-macro-fstats user-paths fstats comp-key cache-dir compiler-bin secret nw)
+         (values eff-p eff-f nil pre-txt xme-m xme-i err))))))
 
 ;; Path of the authenticated memo of the macro prelude extracted from one exact ordered list of unit sources: the
 ;; extraction is a pure function of the compiler and those sources, so a plan miss over unchanged sources (warm objects)
@@ -7719,7 +7891,7 @@
 ;; Cache the extracted prelude (.xmp) and expand only the units that use its macros (.xme), in parallel.
 (def xal-macro-fstats-from-prelude ((pre-txt str) (user-paths xal-StrList) (fstats xal-VecList) (src-shas xal-StrList) (srcs xal-StrList) (comp-key str) (cache-dir str) (compiler-bin str) (secret str) (nw i64) (ts str)) (!io !fs !exec !actors !try)
   (if (fx= (len pre-txt) 0)
-    (values user-paths fstats nil)
+    (values user-paths fstats "" (map) (map) nil)
     (let* ((pre-sha (xal-sha256-multi-hex (list comp-key "xmac2" pre-txt)))
            (pre-path (xal-path-join cache-dir (cat "xmp_" pre-sha ".xmp")))
            (existing-pre (xal-read-authentic secret pre-path))
@@ -7729,31 +7901,31 @@
       (cond
         ((not (eq (at pre-res 0) 'ok))
          (xal-cleanup-atomic-tmps pre-path "xmp" ts)
-         (values nil nil (cat "Failed writing macro prelude cache: " pre-path " (" (at pre-res 1) ")")))
+         (values nil nil "" (map) (map) (cat "Failed writing macro prelude cache: " pre-path " (" (at pre-res 1) ")")))
         ((not (at pre-res 1))
-         (values nil nil (cat "Failed writing macro prelude cache: " pre-path)))
+         (values nil nil "" (map) (map) (cat "Failed writing macro prelude cache: " pre-path)))
         (t
          (let ((pmset (xal-prelude-macro-names pre-txt)))
            (bind (jobs entries) (xal-xme-collect-loop fstats src-shas srcs pmset pre-path pre-sha comp-key cache-dir compiler-bin secret (map) nil nil)
              (let ((jerr (xal-run-compile-jobs jobs nw)))
                (if jerr
-                 (values nil nil jerr)
-                 (bind (eff-paths eff-fstats lerr) (xal-xme-load-fstats entries secret 0 nil nil)
+                 (values nil nil "" (map) (map) jerr)
+                 (bind (eff-paths eff-fstats xme-m xme-i lerr) (xal-xme-load-fstats entries secret 0 nil nil (map) (map))
                    (if lerr
-                     (values nil nil lerr)
-                     (values eff-paths eff-fstats nil))))))))))))
+                     (values nil nil "" (map) (map) lerr)
+                     (values eff-paths eff-fstats pre-txt xme-m xme-i nil))))))))))))
 
 ;; When any manifest file has a defmacro, extract (or reuse the memoized) shared macro prelude (.xmp) and expand only
 ;; affected units in parallel (.xme).
 (def xal-prepare-macro-fstats ((user-paths xal-StrList) (fstats xal-VecList) (comp-key str) (cache-dir str) (compiler-bin str) (secret str) (nw i64)) (!io !fs !exec !actors !try)
   (bind (has-mac herr) (xal-any-has-defmacro-loop fstats)
     (cond
-      (herr (values nil nil herr))
-      ((null has-mac) (values user-paths fstats nil))
+      (herr (values nil nil "" (map) (map) herr))
+      ((null has-mac) (values user-paths fstats "" (map) (map) nil))
       (t
        (bind (src-shas srcs cerr) (xal-package-unit-srcs-loop fstats nil nil)
          (if cerr
-           (values nil nil cerr)
+           (values nil nil "" (map) (map) cerr)
            (let* ((ts (str (sys-time-ns)))
                   (memo-path (xal-prelude-memo-path cache-dir comp-key src-shas))
                   (memo (xal-read-authentic secret memo-path)))
@@ -7761,7 +7933,7 @@
                (xal-macro-fstats-from-prelude memo user-paths fstats src-shas srcs comp-key cache-dir compiler-bin secret nw ts)
                (bind (pre-txt perr) (xal-extract-macro-prelude srcs compiler-bin cache-dir ts)
                  (if perr
-                   (values nil nil perr)
+                   (values nil nil "" (map) (map) perr)
                    ;; Best effort: a memo that cannot be written only costs the next plan miss an extraction.
                    (let ((mw (xa-try (lambda () (xal-atomic-write-auth-ts secret pre-txt memo-path 420 "xmq" ts)))))
                      (if (and (eq (at mw 0) 'ok) (at mw 1)) nil (xal-cleanup-atomic-tmps memo-path "xmq" ts))
@@ -8781,7 +8953,7 @@
                         secret target is-a64 cache-dir nw bss-size t-scan0 tc-mode) (!io !fs !exec !actors !try)
   (let ((n-user (xal-list-len user-paths)))
     ;; Full incremental path: cross-file macro expansion + _sigs_v8.bin + parallel scan + parallel compile
-    (bind (eff-paths eff-fstats eff-src-map mac-err)
+    (bind (eff-paths eff-fstats eff-src-map pre-txt xme-mowners xme-iowners mac-err)
           (xal-prepare-macro-fstats-with user-paths fstats src-map comp-key cache-dir compiler-bin secret nw)
       (if mac-err
         (vec nil nil 0 0 mac-err nil)
@@ -8840,8 +9012,14 @@
                                         (vec nil nil 0 0 lerr nil)
                                         (let ((derr (or (xal-xif-dup-check 0 (length xif-xps) imap0 user-paths (map))
                                                         (if (xal-xif-any-trait-p 0 (length xif-xps) imap0)
-                                                          (xal-xif-trait-collide-check imap0 sums (length xif-xps) user-paths
-                                                            (xal-macro-owner-map user-paths 0 (map)))
+                                                          (let* ((n-u (length xif-xps))
+                                                                 (mod-exps (xal-prelude-mod-exports pre-txt (xal-imap-mod-exports 0 n-u imap0 (map))))
+                                                                 (mowners (xal-merge-owner-map xme-mowners
+                                                                            (xal-prelude-macro-owners pre-txt n-user
+                                                                              (xal-macro-owner-map user-paths 0 (map)))))
+                                                                 (iowners (xal-merge-owner-map xme-iowners
+                                                                            (xal-import-owner-map user-paths mod-exps 0 (map)))))
+                                                            (xal-xif-trait-collide-check-with imap0 sums n-u user-paths mowners iowners))
                                                           nil))))
                                           (if derr
                                             (vec nil nil 0 0 derr nil)
@@ -9740,6 +9918,26 @@
          "Self-test failed: linker accepted a trait method named like a user macro")
         ((not (equal (xal-src-macro-names "#!/usr/bin/env alien-run\n(defmacro twice (e) e)\n(def f () 1)\n") (list "twice")))
          "Self-test failed: linker missed a top-level defmacro name")
+        ((not (equal (xal-src-macro-names "(DEFMACRO twice (e) e)\n") (list "twice")))
+         "Self-test failed: linker missed an uppercase top-level DEFMACRO name")
+        ((not (equal (xal-src-macro-names "(|de\\fmacro| twice (e) e)\n") (list "twice")))
+         "Self-test failed: linker missed a pipe-escaped top-level defmacro name")
+        ((null (xal-xif-trait-collide-check imap-nohij nil 2 paths
+                 (xal-prelude-macro-owners "(xao-pre-item 1 (defmacro pt-x (x) x))\n" 2 (map))))
+         "Self-test failed: linker accepted a trait method named like a prelude wave-generated macro")
+        ((not (equal (xal-parse-xme-meta ";; xao-xme-meta: ((\"bar\" \"m1\") (\"baz\"))\n(def main () 1)\n")
+                     (cons (list "bar" "m1") (list "baz"))))
+         "Self-test failed: linker misparsed a valid xao-xme-meta header")
+        ((not (null (xal-parse-xme-meta "(def main () 1)\n")))
+         "Self-test failed: linker accepted an .xme payload missing xao-xme-meta")
+        ((not (null (xal-parse-xme-meta ";; xao-xme-meta: ((123) ())\n(def main () 1)\n")))
+         "Self-test failed: linker accepted a malformed xao-xme-meta header")
+        ((null (xal-xif-trait-collide-check-with imap-nohij nil 2 paths (map) (put (map) "pt-x" 1)))
+         "Self-test failed: linker accepted a trait method named like an unqualified import")
+        ((not (equal (xal-src-unqual-import-names "(IMPORT mb)\n(import mc :as c)\n(import md :only (qux))\n"
+                       (put (put (map) "mb" (list "bar")) "mc" (list "baz")))
+                     (list "qux" "bar")))
+         "Self-test failed: linker miscollected unqualified import names from source")
         ((not (and (fx= (xal-list-len (at rec 2)) 1)
                    (equal (at (car (at rec 2)) 0) "max-of")
                    (equal (at (car (at rec 2)) 2) stub-con)))
@@ -10881,7 +11079,7 @@
   (cat "#!/bin/sh\nout=; prev=\nfor a in \"$@\"; do [ \"$prev\" = --out ] && out=$a; prev=$a; done\n"
        "case \" $* \" in\n"
        "  *\" xa-xao-iface \"*) printf 'XIF1\\nZ bogus\\n' > \"$out\";;\n"
-       "  *\" xa-xao-expand-unit \"*) printf '(def main () (* 2' > \"$out\";;\n"
+       "  *\" xa-xao-expand-unit\"*) printf '(def main () (* 2' > \"$out\";;\n"
        "  *\" xa-xao-macro-prelude-srcs \"*) printf '(defmacro m (x)' > \"$out\";;\n"
        "  *) printf XAO7 > \"$out\" && head -c 88 /dev/zero >> \"$out\";;\n"
        "esac\nexit 0\n"))

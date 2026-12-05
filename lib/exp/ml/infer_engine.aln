@@ -1439,6 +1439,49 @@
   (def infer-engine-vocab-size ((eng InferEngine)) -> i64
     (mdl/infermodelconfig-vocab-size (inferengine-cfg eng)))
 
+  ;; Inserts every nonzero daemon handle ID in hs into seen.
+  (def- add-owned-handles ((hs (list i64)) (seen (map i64 bool))) -> (map i64 bool)
+    (cond
+      ((null hs) seen)
+      ((fx= (car hs) 0) (add-owned-handles (cdr hs) seen))
+      (t (add-owned-handles (cdr hs) (put seen (car hs) t)))))
+
+  ;; Collects every daemon handle ID owned by weight snapshots into seen.
+  (def- collect-weight-snap-handles ((snaps (list WeightSnapshot)) (seen (map i64 bool))) -> (map i64 bool)
+    (if (null snaps) seen
+      (let* ((ws (car snaps))
+             (s1 (add-owned-handles (mdl/infer-weight-owned-handles (weightsnapshot-weights ws)) seen))
+             (s2 (add-owned-handles (mdl/infer-fwd-plan-owned-handles (weightsnapshot-plan ws)) s1)))
+        (collect-weight-snap-handles (cdr snaps) s2))))
+
+  ;; Collects every daemon handle ID owned by adapter snapshots into seen.
+  (def- collect-adapter-snap-handles ((snaps (list AdapterSnapshot)) (seen (map i64 bool))) -> (map i64 bool)
+    (if (null snaps) seen
+      (collect-adapter-snap-handles (cdr snaps)
+        (add-owned-handles (mdl/infer-lora-owned-handles (adaptersnapshot-weights (car snaps))) seen))))
+
+  ;; Collects the set of all daemon handle IDs owned by eng (KV pools, weight/plan/adapter snapshots).
+  (def- engine-owned-handle-set ((eng InferEngine)) -> (map i64 bool)
+    (let* ((s0 (add-owned-handles (inferengine-k-pools eng) (map)))
+           (s1 (add-owned-handles (inferengine-v-pools eng) s0))
+           (s2 (collect-weight-snap-handles (inferengine-weight-snaps eng) s1)))
+      (collect-adapter-snap-handles (inferengine-adapter-snaps eng) s2)))
+
+  ;; Returns t iff any handle ID in hs is present in seen.
+  (def- any-handle-in-set-p ((hs (list i64)) (seen (map i64 bool))) -> bool
+    (and (not (null hs)) (or (has seen (car hs)) (any-handle-in-set-p (cdr hs) seen))))
+
+  ;; Returns t iff a and b alias one engine, share a pager, or share any owned daemon handle of one
+  ;; session (covering KV pools, weights, forward plans, and adapters even on 0-layer engines).
+  ;; Read-only caller-owned resident weights (owns-handles nil) are excluded so two distinct engines
+  ;; may safely share them, and separate sessions are never conflated by handle number.
+  (def- aliased-engines-p ((a InferEngine) (b InferEngine)) -> bool
+    (or (eq a b)
+        (eq (inferengine-pager a) (inferengine-pager b))
+        (and (equal (rt/rtsession-dir (inferengine-sess a)) (rt/rtsession-dir (inferengine-sess b)))
+             (let ((sa (engine-owned-handle-set a)))
+               (any-handle-in-set-p (map-keys (engine-owned-handle-set b)) sa)))))
+
   ;; Repeats xs n times (the per-query block tables of a multi-query verify).
   (def- repeat-list ((xs (list i64)) (n i64) (acc (list i64))) -> (list i64)
     (if (fx<= n 0) acc (repeat-list xs (fx- n 1) (list-append xs acc))))
@@ -1523,8 +1566,10 @@
           (vc (samp/sampling-validate-config cfg)))
       (cond
         ((or (fx<= dv 0) (not (fx= dv tv))) (err "infer-spec: draft and target vocab_size mismatch"))
-        ;; Two pagers over one pool would hand the same physical blocks to both runs.
-        ((shares-kv-pools-p draft-eng target-eng) (err "infer-spec-generate!: draft and target engines cannot share KV pools"))
+        ;; Two engines sharing state (same object, pager, or any owned daemon handle in one session) would
+        ;; corrupt physical KV blocks or double-free handles on teardown (even on 0-layer engines).
+        ((aliased-engines-p draft-eng target-eng)
+         (err "infer-spec-generate!: draft and target engines cannot share KV pools"))
         ((or (null prompt-ids) (not (ids-in-vocab-p prompt-ids tv))) (err "infer-spec: invalid prompt"))
         ((fx< k-draft 1) (err "infer-spec: k_draft must be positive"))
         ((fx< max-new 0) (err "infer-spec: max_new must be nonnegative"))
@@ -1532,57 +1577,54 @@
         ((not (f64= (samp/samplingconfig-temperature cfg) 0.0)) (err "infer-spec: live verification is greedy only"))
         ((not (null (samp/samplingconfig-stop-strings cfg))) (err "infer-spec: stop_strings need a tokenizer"))
         ((fx= max-new 0) (ok (list nil 0 0 0 'length draft-eng target-eng "")))
-        ((or (fx> (length prompt-ids) (ctx-limit draft-eng)) (fx> (length prompt-ids) (ctx-limit target-eng)))
+        ((fx> (length prompt-ids) (ctx-limit target-eng))
          (err "infer-spec: prompt exceeds engine context limit"))
         (t (spec-allocate! draft-eng target-eng prompt-ids cfg k-draft max-new)))))
 
-  ;; Returns t iff a and b live on one daemon session and share any K or V pool handle (for example the
-  ;; same engine, or an engine and one derived from it, passed as both draft and target).
-  (def- shares-kv-pools-p ((a InferEngine) (b InferEngine)) -> bool
-    (and (equal (rt/rtsession-dir (inferengine-sess a)) (rt/rtsession-dir (inferengine-sess b)))
-         (any-shared-p (list-append (inferengine-k-pools a) (inferengine-v-pools a))
-                       (list-append (inferengine-k-pools b) (inferengine-v-pools b)))))
-
-  ;; Returns t iff some element of xs is in ys.
-  (def- any-shared-p ((xs (list i64)) (ys (list i64))) -> bool
-    (and (not (null xs)) (or (member-i64 (car xs) ys) (any-shared-p (cdr xs) ys))))
-
-  ;; Allocates run-local sequences and prefills only the uncached prompt suffix on each engine (each in
-  ;; its engine's base-model Radix namespace, quant mode included, chunked exactly as a scheduler
-  ;; request). The target's prefill yields the first token; like the scheduler's context cap, generation
-  ;; ends 'length once a further KV write would cross either engine's context limit.
+  ;; Allocates run-local sequences and prefills only the uncached prompt suffix in scheduler chunks (each
+  ;; in its engine's base-model Radix namespace, quant mode included, exactly as a scheduler request).
+  ;; When the draft's context limit cannot fit any post-prompt step (plen >= ctx-limit draft-eng), draft
+  ;; allocation and prefill are skipped altogether (d-sid -1) and generation proceeds with plain target
+  ;; steps. Like the scheduler's context cap, generation ends 'length once a further target KV write
+  ;; would cross the target's context limit.
   (def- spec-allocate! ((draft-eng InferEngine) (target-eng InferEngine) (prompt-ids (list i64))
                        (cfg samp/SamplingConfig) (k-draft i64) (max-new i64)) -> (pair sym any) (!io !fs !net !try)
-    (let* ((d-sid (inferengine-next-seq-id draft-eng))
+    (let* ((plen (length prompt-ids))
+           (use-draft (fx< plen (ctx-limit draft-eng)))
+           (d-sid (if use-draft (inferengine-next-seq-id draft-eng) -1))
            (t-sid (inferengine-next-seq-id target-eng))
            (d-ver (latest-weight-ver (inferengine-weight-snaps draft-eng)))
            (t-ver (latest-weight-ver (inferengine-weight-snaps target-eng)))
-           (rd-alloc (kp/pager-alloc-seq (inferengine-pager draft-eng) d-sid (pin-ns draft-eng d-ver "" 0) prompt-ids))
+           (rd-alloc (if use-draft
+                       (kp/pager-alloc-seq (inferengine-pager draft-eng) d-sid (pin-ns draft-eng d-ver "" 0) prompt-ids)
+                       (ok (inferengine-pager draft-eng))))
            (rt-alloc (kp/pager-alloc-seq (inferengine-pager target-eng) t-sid (pin-ns target-eng t-ver "" 0) prompt-ids)))
       (cond
         ((not (ok-p rd-alloc)) rd-alloc)
         ((not (ok-p rt-alloc)) rt-alloc)
         (t
-         (let* ((d-eng (eng-with-pager draft-eng (cdr rd-alloc)))
+         (let* ((d-eng (if use-draft (eng-with-pager draft-eng (cdr rd-alloc)) draft-eng))
                 (t-eng (eng-with-pager target-eng (cdr rt-alloc)))
                 (greedy (greedy-neutral-cfg-p cfg))
-                (plen (length prompt-ids))
-                (d-done (kp/pager-seq-len (inferengine-pager d-eng) d-sid))
                 (t-done (kp/pager-seq-len (inferengine-pager t-eng) t-sid))
-                (rd (spec-prefill! d-eng d-sid (drop-i64 prompt-ids d-done) greedy)))
+                (rd (if use-draft
+                      (let ((d-done (kp/pager-seq-len (inferengine-pager d-eng) d-sid)))
+                        (spec-prefill! d-eng d-sid (drop-i64 prompt-ids d-done) greedy))
+                      (ok (cons d-eng nil)))))
            ;; The target has written nothing yet, so its input engine (with its whole cache) stays valid.
-           (if (not (ok-p rd)) (spec-fail-run (specfail-eng (cdr rd)) d-sid target-eng t-sid (specfail-msg (cdr rd)) nil 0 0 0)
+           (if (not (ok-p rd))
+             (spec-fail-run (specfail-eng (cdr rd)) d-sid target-eng t-sid (specfail-msg (cdr rd)) nil 0 0 0)
              (let ((rt (spec-prefill! t-eng t-sid (drop-i64 prompt-ids t-done) greedy)))
                (if (not (ok-p rt))
                  (spec-fail-run (car (cdr rd)) d-sid (specfail-eng (cdr rt)) t-sid (specfail-msg (cdr rt)) nil 0 0 0)
                  (let* ((pt (spec-pick (car (cdr (cdr rt))) cfg (map))))
-                   (if (not (ok-p pt)) (spec-fail-run (car (cdr rd)) d-sid (car (cdr rt)) t-sid (str (cdr pt)) nil 0 0 0)
-                     (let* ((lim (if (fx< (ctx-limit d-eng) (ctx-limit t-eng)) (ctx-limit d-eng) (ctx-limit t-eng)))
-                            (cap (fx+ (fx- lim plen) 1))
+                   (if (not (ok-p pt))
+                     (spec-fail-run (car (cdr rd)) d-sid (car (cdr rt)) t-sid (str (cdr pt)) nil 0 0 0)
+                     (let* ((cap (fx+ (fx- (ctx-limit t-eng) plen) 1))
                             (n-max (if (fx< max-new cap) max-new cap)))
                        (spec-emit (car (cdr rd)) d-sid (car (cdr rt)) t-sid cfg
                                   (effective-eos-ids cfg (inferengine-cfg target-eng)) k-draft 1 n-max greedy
-                                  (cdr pt) (list (cdr pt)) nil 0 (map) 0 0 0))))))))))))
+                                  (cdr pt) (if use-draft (list (cdr pt)) nil) nil 0 (map) 0 0 0))))))))))))
 
   ;; Emits token tok (the target's verified choice); stops on a target EOS or the token budget, else
   ;; starts the next round with tok pending and d-feed queued for the draft. Only the target's token
@@ -1710,25 +1752,36 @@
              (if (not (ok-p rf)) rf (ok (car (cdr rf))))))))))
 
   ;; One speculative round with pending (emitted, not yet in either KV cache). The draft first consumes
-  ;; d-feed (verified tokens only, so that forward commits normally) and picks its first proposal; any
-  ;; further proposals run inside a safe tentative reservation, as does the target's verification of
-  ;; pending plus every proposal in one multi-query forward. k-eff = min(kcur, budget - 1); when no
-  ;; room or no safe reservation remains it is one plain target step. kcur (1 <= kcur <= k) adapts per
-  ;; round: it starts at 1, grows by one after a fully accepted round, and otherwise drops to one past
-  ;; the accepted prefix, so drafting stops paying for proposals a weak draft keeps losing.
+  ;; d-feed (verified tokens only, so that forward commits normally; when d-feed has 2 tokens after a
+  ;; fully accepted round, rows mode keeps each token's KV bit-identical to standalone M = 1 decode)
+  ;; and picks its first proposal; any further proposals run inside a safe tentative reservation, as
+  ;; does the target's verification of pending plus every proposal in one multi-query forward.
+  ;; k-eff = min(kcur, budget - 1, draft room) where the draft room keeps d-feed plus k-eff - 1
+  ;; tentative writes within the draft's context limit (0 when d-sid < 0); when no room or no safe
+  ;; reservation remains it is one plain target step, so a draft with less context than the target
+  ;; never shortens the output. kcur (1 <= kcur <= k) adapts per round: it starts at 1, grows by one
+  ;; after a fully accepted round, and otherwise drops to one past the accepted prefix, so drafting
+  ;; stops paying for proposals a weak draft keeps losing.
   (def- spec-round! ((d-eng InferEngine) (d-sid i64) (t-eng InferEngine) (t-sid i64)
                      (cfg samp/SamplingConfig) (eos-ids (list i64)) (k i64) (kcur i64) (n-max i64) (greedy bool)
                      (pending i64) (d-feed (list i64)) (acc (list i64)) (n i64) (seen (map i64 i64))
                      (accepted i64) (drafted i64) (rounds i64)) -> (pair sym any) (!io !fs !net !try)
-    (let ((k-eff (if (fx< kcur (fx- n-max (fx+ n 1))) kcur (fx- n-max (fx+ n 1)))))
+    (let* ((budget (fx- n-max (fx+ n 1)))
+           (d-room (if (fx< d-sid 0)
+                     0
+                     (fx+ (fx- (fx- (ctx-limit d-eng) (kp/pager-seq-len (inferengine-pager d-eng) d-sid))
+                               (length d-feed))
+                          1)))
+           (k-cap (if (fx< budget d-room) budget d-room))
+           (k-eff (if (fx< kcur k-cap) kcur k-cap)))
       (if (fx<= k-eff 0)
         (spec-plain-step! d-eng d-sid t-eng t-sid cfg eos-ids k kcur n-max greedy pending d-feed acc n seen
                           accepted drafted rounds)
-        (let ((rd (spec-forward! d-eng d-sid d-feed nil greedy)))
+        (let ((rd (spec-forward! d-eng d-sid d-feed (fx> (length d-feed) 1) greedy)))
           (if (not (ok-p rd))
             (spec-fail-run (specfail-eng (cdr rd)) d-sid t-eng t-sid (specfail-msg (cdr rd)) acc accepted drafted rounds)
             (let* ((d-eng2 (car (cdr rd)))
-                   (p1 (spec-pick (car (cdr (cdr rd))) cfg seen)))
+                   (p1 (spec-pick (last-any (cdr (cdr rd))) cfg seen)))
               (if (not (ok-p p1)) (spec-fail-run d-eng2 d-sid t-eng t-sid (str (cdr p1)) acc accepted drafted rounds)
                 ;; spec-reserve-safe never fails: a reservation it cannot make safe is nil.
                 (let* ((d-res (cdr (spec-reserve-safe d-eng2 d-sid (fx- k-eff 1))))
@@ -1754,8 +1807,10 @@
                                           cfg eos-ids k k2 n-max greedy props props (cdr rv)
                                           acc n seen 0 accepted (fx+ drafted k2) (fx+ rounds 1)))))))))))))))
 
-  ;; One plain (committed) target step for pending; d-feed (the draft's unconsumed verified tokens,
-  ;; ending in pending or empty) gains the new token for the draft's next round.
+  ;; One plain (committed) target step for pending; when the draft still has context room to consume
+  ;; d-feed plus the new token, d-feed gains the new token for the draft's next round. Once the draft's
+  ;; context is exhausted, its sequence is freed immediately (d-sid -1, d-feed nil) so remaining plain
+  ;; target steps stay O(1) without growing a dead d-feed list.
   (def- spec-plain-step! ((d-eng InferEngine) (d-sid i64) (t-eng InferEngine) (t-sid i64)
                           (cfg samp/SamplingConfig) (eos-ids (list i64)) (k i64) (kcur i64) (n-max i64)
                           (greedy bool) (pending i64) (d-feed (list i64)) (acc (list i64)) (n i64)
@@ -1765,9 +1820,18 @@
       (if (not (ok-p rt))
         (spec-fail-run d-eng d-sid (specfail-eng (cdr rt)) t-sid (specfail-msg (cdr rt)) acc accepted drafted rounds)
         (let ((pt (spec-pick (car (cdr (cdr rt))) cfg seen)))
-          (if (not (ok-p pt)) (spec-fail-run d-eng d-sid (car (cdr rt)) t-sid (str (cdr pt)) acc accepted drafted rounds)
-            (spec-emit d-eng d-sid (car (cdr rt)) t-sid cfg eos-ids k kcur n-max greedy (cdr pt)
-                       (list-append d-feed (list (cdr pt))) acc n seen accepted drafted (fx+ rounds 1)))))))
+          (if (not (ok-p pt))
+            (spec-fail-run d-eng d-sid (car (cdr rt)) t-sid (str (cdr pt)) acc accepted drafted rounds)
+            (let* ((d-can-feed (and (fx>= d-sid 0)
+                                    (fx< (fx+ (kp/pager-seq-len (inferengine-pager d-eng) d-sid) (length d-feed))
+                                         (ctx-limit d-eng))))
+                   (d-eng2 (if (or (fx< d-sid 0) d-can-feed)
+                             d-eng
+                             (eng-with-pager d-eng (kp/pager-free-seq (inferengine-pager d-eng) d-sid))))
+                   (d-sid2 (if d-can-feed d-sid -1))
+                   (d-feed2 (if d-can-feed (list-append d-feed (list (cdr pt))) nil)))
+              (spec-emit d-eng2 d-sid2 (car (cdr rt)) t-sid cfg eos-ids k kcur n-max greedy (cdr pt)
+                         d-feed2 acc n seen accepted drafted (fx+ rounds 1))))))))
 
   ;; Runs draft proposal steps j (feeding prev, the previous proposal, at reserved offset j) until left
   ;; proposals exist, picking each greedily with the repetition counts it would see if accepted;
@@ -1825,16 +1889,17 @@
                                   (if (null props) (list (last-i64 all-props) tok) (list tok))
                                   acc2 n2 (seen-inc seen tok) (fx+ accepted a) drafted rounds)))))))))))
 
-  ;; Reclaims both run-local sequences and returns the emitted tokens with real proposal, acceptance,
+  ;; Reclaims any live run-local sequences and returns the emitted tokens with real proposal, acceptance,
   ;; and round counters; detail is "" unless reason is 'error.
   (def- spec-finalize ((d-eng InferEngine) (d-sid i64)
                        (t-eng InferEngine) (t-sid i64)
                        (tokens (list i64)) (accepted i64) (drafted i64) (rounds i64) (reason sym) (detail str))
     -> (pair sym any)
-    (let ((d-pager (kp/pager-free-seq (inferengine-pager d-eng) d-sid))
+    (let ((d-eng2 (if (fx< d-sid 0)
+                    d-eng
+                    (eng-with-pager d-eng (kp/pager-free-seq (inferengine-pager d-eng) d-sid))))
           (t-pager (kp/pager-free-seq (inferengine-pager t-eng) t-sid)))
-      (ok (list tokens accepted drafted rounds reason
-                (eng-with-pager d-eng d-pager) (eng-with-pager t-eng t-pager) detail))))
+      (ok (list tokens accepted drafted rounds reason d-eng2 (eng-with-pager t-eng t-pager) detail))))
 
   ;; Ends a run whose step failed after KV was written: reason 'error with the tokens emitted so far
   ;; (acc, newest first) and msg as detail. d-eng and t-eng are consistent with KV memory, so the

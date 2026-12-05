@@ -578,8 +578,11 @@
               (ne i64 (tc-load nursery-end))
               (os i64 (tc-load old-start))
               (oe i64 (tc-load old-end))
+              (sb_mc i64 (tc-load sandbox))
               (need_gc i64 0)
               (bkt i64 0))
+          (if (== sb_mc 3)
+            (tc-store sandbox 0))
           (while (< bkt 16384)
             (let* ((pa i64 (+ bkts (shl bkt 3)))
                    (cur i64 (load i64 (i64->ptr pa) 0)))
@@ -657,7 +660,9 @@
           (if (!= (or (call "rt_w2s_freeze_chain_roots") need_gc) 0)
             (progn
               (tc-store is-major 1)
-              (call-void "rt_gc_entry"))))))
+              (call-void "rt_gc_entry")))
+          (if (== sb_mc 3)
+            (tc-store sandbox 3)))))
 
     ;; Allocate & initialize a 131072-byte TC block for a spawned thread
     (routine "rt_w2p_alloc_thread_tc" ((local_id i64) (kind i64) (nursery_sz i64)

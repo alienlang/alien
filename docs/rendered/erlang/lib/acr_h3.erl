@@ -1760,8 +1760,9 @@ uni_stream(C, Sid, Owner, Buf, Client) ->
 
 %% Request stream actor: parse, run the handler, write the response with FIN; a frame that may not
 %% appear on a request stream closes the connection with its H3 error code.
+%% The !e parameter publishes the handler's capabilities, so calling it needs no dynamic dispatch.
 % local
-% !caps: (!io !actors !dyn)
+% !caps: (!io !actors !e)
 % -spec request_actor(acr_quic:quicconn(), integer(), fun((h3request()) -> h3response())) -> atom().
 request_actor(C, Sid, Handler) ->
     Wire = read_to_fin(C, Sid, nil, 0, 16777216, al_wrap((sys_time_ns() + 30000000000))),
@@ -1812,7 +1813,7 @@ conn_drain(C, Active, Deadline) ->
 %% Per-connection server actor: control stream, request dispatch, critical unidirectional stream
 %% registration (claimed types) and graceful GOAWAY shutdown.
 % local
-% !caps: (!io !actors !dyn)
+% !caps: (!io !actors !e)
 % -spec server_conn(acr_quic:quicconn(), fun((h3request()) -> h3response()), integer(), integer(), #{pid() => integer()}, integer(), list(integer())) -> atom().
 server_conn(C, Handler, CtlSid, Tag, Active, MaxBidi, Claimed) ->
     receive
@@ -1890,7 +1891,7 @@ server_conn(C, Handler, CtlSid, Tag, Active, MaxBidi, Claimed) ->
 
 %% Per-connection actor entry: open the control stream, then serve.
 % local
-% !caps: (!io !actors !dyn)
+% !caps: (!io !actors !e)
 % -spec server_conn_start(acr_quic:quicconn(), fun((h3request()) -> h3response())) -> atom().
 server_conn_start(C, Handler) ->
     Ctl = acr_quic:quic_open_stream(C, nil),
@@ -1948,7 +1949,7 @@ remove_pid(Ps, P, Acc) ->
 
 %% Acceptor actor: accept QUIC connections and spawn a server actor for each until stopped.
 % local
-% !caps: (!io !actors !dyn)
+% !caps: (!io !actors !e)
 % -spec acceptor(acr_quic:quiclistener(), fun((h3request()) -> h3response()), integer(), list(pid())) -> atom().
 acceptor(L, Handler, Tag, Conns) ->
     receive
@@ -1980,7 +1981,7 @@ acceptor(L, Handler, Tag, Conns) ->
     end.
 
 %% Start an HTTP/3 server on 127.0.0.1-or-any host:port with an Ed25519 identity config.
-% !caps: (!io !actors !fs-ro !dyn)
+% !caps: (!io !actors !fs-ro !e)
 % -spec acr_h3_start(string(), integer(), acr_quic:quicconfig(), fun((h3request()) -> h3response())) -> h3server() | nil.
 acr_h3_start(Host, Port, Cfg, Handler) ->
     L = acr_quic:quic_listen(Host, Port, Cfg),
