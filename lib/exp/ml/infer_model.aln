@@ -181,6 +181,14 @@
             ((equal mt "gpt2") (parse-gpt2-config m))
             (t (err (cat "infer-parse-hf-config: unsupported model_type: " mt)))))))))
 
+  ;; Accepts only unscaled RoPE; the forward kernels implement theta, not a scaling scheme.
+  (def- unscaled-rope-p ((cfg (map str any))) -> bool
+    (let ((scaling (jget cfg "rope_scaling" nil)))
+      (or (null scaling) (sjson/json-null-p scaling)
+          (and (mapp scaling) (fx= (len scaling) 1)
+               (or (equal (jget scaling "rope_type" nil) "default")
+                   (equal (jget scaling "type" nil) "default"))))))
+
   ;; Parses Llama/Qwen fields from a decoded JSON config map.
   (def- parse-llama-config ((m (map str any)) (mt str)) -> (pair sym any)
     (let* ((nh-raw (json-int (jget m "num_attention_heads" nil)))
@@ -202,6 +210,7 @@
         ((null nl-raw) (err "infer-parse-hf-config: missing num_hidden_layers"))
         ((null inter-raw) (err "infer-parse-hf-config: missing intermediate_size"))
         ((null vocab-raw) (err "infer-parse-hf-config: missing vocab_size"))
+        ((not (unscaled-rope-p m)) (err "infer-parse-hf-config: unsupported rope_scaling; only unscaled RoPE is implemented"))
         ((fx<= nh-raw 0) (err "infer-parse-hf-config: num_attention_heads must be positive"))
         ((fx<= d-raw 0) (err "infer-parse-hf-config: hidden_size must be positive"))
         ((not (fx= (fxmod d-raw nh-raw) 0))
@@ -512,8 +521,8 @@
               (err perr)
               (bind-weights-loop sess cfg (map-keys norm-params) norm-params quant-mode owns-handles (map) (map) (map))))))))
 
-  ;; Lists (key shape required) for every tensor the ragged forward reads under cfg; optional
-  ;; entries (projection biases, an untied lm_head) are shape-checked only when present.
+  ;; Lists (key shape required) for every forward tensor. The Llama output head is required only
+  ;; for untied models; an explicit head in a tied checkpoint is shape-checked but not used.
   (def- param-specs ((cfg InferModelConfig)) -> (list (list any))
     (let* ((gpt2 (eq (infermodelconfig-arch cfg) 'gpt2))
            (d (infermodelconfig-d-model cfg))
@@ -525,7 +534,7 @@
                 (list "transformer.ln_f.weight" (list d) t)
                 (list "transformer.ln_f.bias" (list d) t))
           (list (list "model.embed_tokens.weight" (list v d) t)
-                (list "lm_head.weight" (list v d) nil)
+                (list "lm_head.weight" (list v d) (not (infermodelconfig-tie-embeddings cfg)))
                 (list "model.norm.weight" (list d) t)))
         (layer-param-specs cfg gpt2 0 nil))))
 
@@ -1122,13 +1131,14 @@
   (def infer-fwd-plan ((mw ModelWeights)) -> FwdPlan
     (let* ((cfg (modelweights-cfg mw))
            (gpt2 (eq (infermodelconfig-arch cfg) 'gpt2))
-           (lm-h (mw-h mw (if gpt2 "transformer.wte.weight" "lm_head.weight"))))
+           (emb-h (mw-h mw (if gpt2 "transformer.wte.weight" "model.embed_tokens.weight")))
+           (lm-h (if (or gpt2 (infermodelconfig-tie-embeddings cfg)) emb-h (mw-h mw "lm_head.weight"))))
       (make-fwdplan (layer-plans mw gpt2 0 (infermodelconfig-n-layers cfg) nil)
-                    (href (mw-h mw (if gpt2 "transformer.wte.weight" "model.embed_tokens.weight")))
+                    (href emb-h)
                     (if gpt2 (href (mw-h mw "transformer.wpe.weight")) "")
                     (href (mw-h mw (if gpt2 "transformer.ln_f.weight" "model.norm.weight")))
                     (if gpt2 (href (mw-h mw "transformer.ln_f.bias")) "")
-                    (href (if (fx= lm-h 0) (mw-h mw "model.embed_tokens.weight") lm-h))
+                    (href lm-h)
                     (f32-hex (f64/ 1.0 (f64 (infermodelconfig-d-model cfg))))
                     (f32-hex (infermodelconfig-norm-eps cfg))
                     (f32-hex (f64/ 1.0 (f64sqrt (f64 (infermodelconfig-head-dim cfg)))))

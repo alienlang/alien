@@ -191,7 +191,7 @@
   ;; Step 1: Draft proposal loop (advancing tentative state with Philox tag = 1)
   ;; ---------------------------------------------------------------------------
 
-  ;; Propose up to d-max draft tokens, returning ('ok . (tuple draft-st draft-toks draft-probs)).
+  ;; Proposes up to d-max tokens and reports whether full acceptance would end generation.
   (def- draft-propose-loop ((draft ModelStepper) (d-st any) (cfg samp/SamplingConfig)
                             (rng (pair i64 i64)) (kv-n i64) (j i64) (d-max i64)
                             (emitted-count i64) (max-new i64)
@@ -200,7 +200,7 @@
                             (toks-rev (list i64)) (probs-rev (list (list f64))))
     -> (pair sym any)
     (if (fx>= j d-max)
-      (cons 'ok (vec d-st (reverse toks-rev) (reverse probs-rev)))
+      (cons 'ok (vec d-st (reverse toks-rev) (reverse probs-rev) nil))
       (let ((sr (call-stepper-step draft d-st (list x-prev) (list (fx+ kv-n j)))))
         (if (not (eq (car sr) 'ok))
           sr
@@ -231,13 +231,12 @@
                              (t-text2 (append-token-text t-text x-next t-gram2 stops))
                              (toks-rev2 (cons x-next toks-rev))
                              (probs-rev2 (cons q probs-rev))
-                             (stop-draft (or (int-member-p x-next (samp/samplingconfig-eos-ids cfg))
-                                             (and (not (null t-gram2))
-                                                  (samp/grammar-accept-p t-gram2))
-                                             (stop-strings-hit-p t-text2 stops)
-                                             (fx>= (fx+ j 1) d-max))))
-                        (if stop-draft
-                          (cons 'ok (vec d-st1 (reverse toks-rev2) (reverse probs-rev2)))
+                             (hit-stop (or (int-member-p x-next (samp/samplingconfig-eos-ids cfg))
+                                           (and (not (null t-gram2))
+                                                (samp/grammar-accept-p t-gram2))
+                                           (stop-strings-hit-p t-text2 stops))))
+                        (if (or hit-stop (fx>= (fx+ j 1) d-max))
+                          (cons 'ok (vec d-st1 (reverse toks-rev2) (reverse probs-rev2) hit-stop))
                           (draft-propose-loop draft d-st1 cfg rng kv-n (fx+ j 1) d-max
                                               emitted-count max-new x-next t-seen2
                                               t-gram2 t-text2 toks-rev2 probs-rev2)))))))))))))
@@ -442,10 +441,14 @@
                  (d-toks (at dp 1))
                  (d-probs (at dp 2))
                  (d-cnt (len d-toks))
+                 ;; The last proposal is pending if accepted at a stop or output limit. Scoring
+                 ;; it requires the previous token's row, not a KV write at the next position.
+                 (bonus (not (or (at dp 3) (fx= d-cnt rem))))
                  (tr (if (fx> d-cnt (fx- 1152921504606846975 drafted-count))
                        (cons 'err "spec-decode: drafted token count exceeds fixnum range")
-                       (call-stepper-step target t-st (cons cur-tok d-toks)
-                                          (iota-range-loop kv-n (fx+ d-cnt 1) nil)))))
+                       (call-stepper-step target t-st
+                         (cons cur-tok (if bonus d-toks (car (split-prompt-last d-toks nil))))
+                         (iota-range-loop kv-n (if bonus (fx+ d-cnt 1) d-cnt) nil)))))
             (if (not (eq (car tr) 'ok))
               tr
               (let* ((drafted-count2 (fx+ drafted-count d-cnt))
