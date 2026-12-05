@@ -350,11 +350,12 @@
       -> (res/Result (tuple i64 str (map i64 i64)) dbt/DbErr)
     (match op
       ((st/TxnPut tid pk row)
-       (let ((sver (if (has smap tid)
-                     (get smap tid)
-                     (match (st/db-table-by-id snap tid)
-                       ((res/Ok td) (dbt/tableschema-version (st/tabledata-schema td)))
-                       ((res/Err _) 1)))))
+       (let* ((sv0 (get smap tid))
+              (sver (if (not (null sv0))
+                      sv0
+                      (match (st/db-table-by-id snap tid)
+                        ((res/Ok td) (dbt/tableschema-version (st/tabledata-schema td)))
+                        ((res/Err _) 1)))))
          (match (dbt/enc-i61 pk)
            ((res/Err e) (res/Err e))
            ((res/Ok pk-bs)
