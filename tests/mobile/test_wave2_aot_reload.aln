@@ -171,6 +171,23 @@
     "    ((AmstStruct _ _) (make-State 0 \"migrated\"))\n"
     "    (_ (make-State 0 \"fresh\"))))\n"))
 
+;; Opus R28 regression: a bar-symbol function name holding `*/` used to close the
+;; `/* name/arity */` comment aot_c11 writes at the top of every function body,
+;; so `ctx->fuel = 1000000000;` here ran as C and switched off fuel metering.
+(def- src-comment-inject () -> str
+  (cat
+    "(def- |h */ ctx->fuel = 1000000000; /* | ((x i64)) -> i64 (+ x 1))\n"
+    "(def init () -> i64 (|h */ ctx->fuel = 1000000000; /* | 41))\n"
+    "(def update ((s i64) (ev Event)) (cons s nil))\n"
+    "(def view ((s i64)) (v-text 1 (default-style) (int->str s)))\n"))
+
+;; The generated C keeps the injected text inside an escaped comment.
+(def- check-comment-inject ((dir str)) -> i64 (!io !fs-ro)
+  (let ((c (read-file (cat dir "/app_comment_inject.c"))))
+    (diag "aot function-name comment cannot inject C"
+          (and (contains-substr? c "/* h \\x2a\\x2f ctx->fuel = 1000000000; \\x2f\\x2a /1 */")
+               (not (contains-substr? c "*/ ctx->fuel"))))))
+
 ;; --- Fixture emission driver ---
 
 ;; Emit all AMBC and AOT C11 artifacts for every fixture into scratch dir.
@@ -188,8 +205,10 @@
          (r8 (emit-fixture (src-stack) (cat dir "/app_stack.ambc") (cat dir "/app_stack.c") "stack"))
          (r9 (emit-fixture (src-trap-abs) (cat dir "/app_trap_abs.ambc") (cat dir "/app_trap_abs.c") "trap_abs"))
          (r10 (emit-fixture (src-trap-clamp) (cat dir "/app_trap_clamp.ambc") (cat dir "/app_trap_clamp.c") "trap_clamp"))
-         (r11 (emit-fixture (src-shadow) (cat dir "/app_shadow.ambc") (cat dir "/app_shadow.c") "shadow")))
-    (+ r1 (+ r2 (+ r3 (+ r4 (+ r5 (+ r6 (+ r7 (+ r8 (+ r9 (+ r10 r11))))))))))))
+         (r11 (emit-fixture (src-shadow) (cat dir "/app_shadow.ambc") (cat dir "/app_shadow.c") "shadow"))
+         (r12 (emit-fixture (src-comment-inject) (cat dir "/app_comment_inject.ambc") (cat dir "/app_comment_inject.c")
+                "comment_inject")))
+    (+ r1 (+ r2 (+ r3 (+ r4 (+ r5 (+ r6 (+ r7 (+ r8 (+ r9 (+ r10 (+ r11 r12)))))))))))))
 
 ;; Build the authenticated hot-reload request packet using dev_server.aln.
 ;; Writes reload_key.bin (32 random bytes), reload_nonce.bin (16 random
@@ -350,8 +369,9 @@
          ;; Compile each AOT C module standalone with host clang to catch
          ;; any warning-escalation issues before the aggregated harness link.
          (indiv-labels (list "counter" "pulse" "spacer" "edge" "reload_v2"
-                             "inftail" "fib" "stack" "trap_abs" "trap_clamp" "shadow"))
+                             "inftail" "fib" "stack" "trap_abs" "trap_clamp" "shadow" "comment_inject"))
          (fails (+ fails (check-each-aot-compiles dir indiv-labels 0)))
+         (fails (+ fails (if (= rc-emit 0) (check-comment-inject dir) 1)))
          ;; Cross-compile check for iOS arm64 and Android aarch64 PIC.
          (fails (+ fails (cross-compile-check dir)))
          ;; Build hot-reload artifacts (deterministic key/nonce/request packet).

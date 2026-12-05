@@ -133,6 +133,18 @@
                    (t (cat "_x" (byte-hex-raw b) "_")))))
         (mangle-loop s (+ i 1) n (cons ch acc)))))
 
+  ;; Render an Alien name for a C block comment: printable ASCII passes through except '*', '/' and '\\', which
+  ;; (with every control or non-ASCII byte) become `\xHH`, so a name such as `|x */ code /* |` can never close the
+  ;; comment and inject C into the generated module.
+  (def- comment-text-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
+    (if (>= i n)
+      (join (reverse acc) "" nil)
+      (let* ((b (byte s i))
+             (ch (if (and (>= b 32) (<= b 126) (not (= b 42)) (not (= b 47)) (not (= b 92)))
+                   (bytes-byte b)
+                   (cat "\\x" (byte-hex-raw b)))))
+        (comment-text-loop s (+ i 1) n (cons ch acc)))))
+
   ;; Stable C identifier for a function parameter: `v_<mangled>_p<idx>`. Params
   ;; are declared ONCE outside the for(;;) loop so self-tail-calls can rebind
   ;; them in place; the `_p<idx>` suffix keeps the name constant across the
@@ -1106,7 +1118,7 @@
            (arity (len (fe/mirfn-params f)))
            (env (init-env (fe/mirfn-params f) 0 nil))
            (st0 (make-emitst sym-prefix fns nil 0 1 nil (fe/mirfn-name f)))
-           (st1 (emit-line st0 (cat "/* " (fe/mirfn-name f) "/" (d arity) " */")))
+           (st1 (emit-line st0 (cat "/* " (comment-text-loop (fe/mirfn-name f) 0 (len (fe/mirfn-name f)) nil) "/" (d arity) " */")))
            (st2 (emit-line st1 "int __rc = am_rt_enter_fn(ctx); if (__rc != AM_OK) return __rc;"))
            (st3 (emit-line st2 "int err = 0; (void)err; (void)argc; (void)args;"))
            ;; Declare mutable local param vars ONCE outside the loop; self-tail
