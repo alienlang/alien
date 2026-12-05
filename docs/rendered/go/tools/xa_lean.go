@@ -796,6 +796,8 @@ func xalImpureOpP(sym any) any {
 			alEqual(s, "ffi-write-f64-vec") ||
 			alEqual(s, "ffi-read-i64-vec") ||
 			alEqual(s, "ffi-write-i64-vec") ||
+			alEqual(s, "ffi-f64-dot-ptr") ||
+			alEqual(s, "ffi-f64-dot-norm-ptr") ||
 			alEqual(s, "ffi-alloc-buf") ||
 			alEqual(s, "ffi-free-buf") ||
 			alEqual(s, "sys-fd-read-ptr") ||
