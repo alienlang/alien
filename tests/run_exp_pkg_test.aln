@@ -63,7 +63,9 @@
 ;;;   msgpack  exp.msgpack pure MessagePack v5 and exp.json bridge, including AArch64 and native scale/bomb gates.
 ;;;   protobuf exp.protobuf pure Protocol Buffers v3 wire codec, schema-guided dynamic messages, deterministic encoder and
 ;;;            text format (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, and depth/length/size bomb timings.
-;;;   dns      exp.dns pure RFC 1035/3596/3597/6891/8484 DNS wire codec, suffix compression, and bomb-shield suite (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, and the 100k packet scale + <1 ms bomb guard.
+;;;   dns      exp.dns pure RFC 1035/3596/3597/6891/8484 DNS wire codec, suffix compression, and bomb-shield suite (--strict-types --caps none), the round-73
+;;;            regressions (tests/exp_dns_r73_regress_test.aln: hop-bounded compression, wrong-arity forged RDATA, runt TCP frames), AArch64 -O2 under
+;;;            qemu-aarch64, and the 100k packet scale + <1 ms bomb guard.
 ;;;   graphql  exp.graphql pure October 2021 parser, graphql-js-exact printer, validator and analyzer (--strict-types --caps none),
 ;;;         AArch64 -O2 under qemu-aarch64, and the bomb (< 5 ms; 1,000-fragment cycle ring < 15 ms) and parse/print
 ;;;         throughput timing guard.
@@ -1184,7 +1186,7 @@
     (run-modes repo-dir alien "exp_protobuf_bomb depth/length/size bombs --strict-types --caps io" "tests/exp_protobuf_bomb_time.aln"
       (list "--strict-types" "--caps" "io") "PB_BOMB_OK" (list 'o1 'o2))))
 
-;; Section dns: zero-caps compile check of exp.dns, its pure suite across all modes and AArch64, and the 100k decode +
+;; Section dns: zero-caps compile check of exp.dns, its pure suite and the round-73 regressions across all modes and AArch64, and the 100k decode +
 ;; compressed encode (< 100 ms) and compression-bomb (< 1 ms) timing gate.
 (def run-dns (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
   (->> tally
@@ -1195,6 +1197,9 @@
     (run-modes repo-dir alien "exp_dns --strict-types --caps none" "tests/exp_dns_test.aln"
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "exp_dns" "tests/exp_dns_test.aln")
+    (run-modes repo-dir alien "exp_dns_r73_regress --strict-types --caps none" "tests/exp_dns_r73_regress_test.aln"
+      (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64 repo-dir alien tmp-dir "exp_dns_r73_regress" "tests/exp_dns_r73_regress_test.aln")
     (run-modes repo-dir alien "exp_dns_scale 100k decode+compressed-encode <100 ms & bombs <1 ms" "tests/exp_dns_scale_test.aln"
       (list "--strict-types" "--caps" "io") "DNS_SCALE_OK" (list 'o2))))
 
