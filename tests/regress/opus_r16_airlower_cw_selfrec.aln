@@ -1,0 +1,33 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Closed-world def- guard elision over self- and mutually recursive definitions: tail self calls through if, cond,
+;; let*, and, or and progn tails, self calls bound by let or passed as builtin arguments, mutual recursion, multiple
+;; values, ->> steps, long argument lists and argument-kind dependent builtins all compute correctly.
+(def- need-fix ((x i64)) -> i64 (fx+ x 1))
+(def- need-str ((s str)) -> i64 (len s))
+(def- need-vec ((v vec)) -> i64 (len v))
+(def- count-up (i n acc) (if (fx>= i n) acc (count-up (fx+ i 1) n (fx+ acc 2))))
+(def- pick (n)
+  (cond
+    ((fx= n 0) "zero")
+    ((fx< n 0) (pick (fx- 0 n)))
+    (t (let* ((m (fx- n 1)) (k (fx+ m 0))) (pick k)))))
+(def- both (n) (and (fx> n -1) (if (fx= n 0) "ok" (both (fx- n 1)))))
+(def- either (n) (or (if (fx= n 3) "three" nil) (progn (either (fx+ n 1)))))
+(def- deep (n) (if (fx= n 0) 0 (let ((r (deep (fx- n 1)))) (fx+ r 3))))
+(def- arg-rec (n) (if (fx= n 0) 1 (fx* 2 (arg-rec (fx- n 1)))))
+(def- ev? (n) (if (fx= n 0) t (od? (fx- n 1))))
+(def- od? (n) (if (fx= n 0) nil (ev? (fx- n 1))))
+(def- par (n) (if (ev? n) "even" "odd"))
+(def- two (n) (if (fx= n 0) (values 7 "seven") (two (fx- n 1))))
+(def- thread-rec (n) (if (fx= n 0) 10 (->> (fx- n 1) (thread-rec) (fx+ 1))))
+(def- grow (n) (if (fx= n 0) (vec 1 2) (put (grow (fx- n 1)) 0 n)))
+(def- tag-map (n m) (if (fx= n 0) m (tag-map (fx- n 1) (put m n (fx* n n)))))
+(def- bytes-sum (s i acc) (if (fx>= i (len s)) acc (bytes-sum s (fx+ i 1) (fx+ acc (at s i)))))
+(def- wide () (list 1 2 3 4 5 6 7 8 9 10 11 12))
+(def main ()
+  (bind (a b) (two 4)
+    (list (need-fix (count-up 0 10 0)) (need-str (pick 5)) (need-str (pick -2)) (need-str (both 4))
+          (need-str (either 0)) (need-fix (deep 4)) (need-fix (arg-rec 5)) (par 6) (par 7) (need-fix a) (need-str b)
+          (need-fix (thread-rec 3)) (need-vec (grow 3)) (vec-ref (grow 2) 0) (get (tag-map 4 (map)) 3)
+          (need-fix (bytes-sum "abc" 0 0)) (need-fix (len (wide))) (vec-ref (vec-set (vec 1 2 3) 1 9) 1)
+          (len (list)) (len (vec)))))

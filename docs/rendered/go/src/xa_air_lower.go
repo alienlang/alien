@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 903 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 917 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -14415,8 +14415,22 @@ func xaAirLCwVecLitKind(args any, argc any) any {
 // Result kind of a direct call to `nm`: the kind of a single-value scalar return guard (which the callee checks on
 // every value it returns), else the kind inferred for an unguarded body (`ret-kinds`), else unknown.
 func xaAirLCwRetKind(nm any, ctx any) any {
-	sig := xaSbGetVal(nm, alVecRef(ctx, 1))
-	rg := func() any { if (pairp(sig) && (xaListLen(sig) >= 4)) { return nth(3, sig) }; return nil }()
+	return xaAirLCwRetKindRk(xaSbGetVal(nm, alVecRef(ctx, 1)), xaSbGetVal(nm, alVecRef(ctx, 4)))
+}
+
+// xa-air-l-cw-ret-kind for a callee whose signature `sig` and `ret-kinds` entry `rk` (nil when absent) the call site
+// already read. Signatures are lists and inferred kinds are never nil, so each read decides membership too.
+func xaAirLCwRetKindRk(sig any, rk any) any {
+	rg := func() any {
+		if (pairp(sig) &&
+			pairp(alTail(sig)) &&
+			pairp(alTail(alTail(sig))) &&
+			pairp(alTail(alTail(alTail(sig))))) {
+			return alHead(alTail(alTail(alTail(sig))))
+		} else {
+			return nil
+		}
+	}()
 	if pairp(rg) {
 		if (!((alTail(rg) == nil) && alEqual(nth(1, sig), 1))) {
 			return alSym("none")
@@ -14425,15 +14439,16 @@ func xaAirLCwRetKind(nm any, ctx any) any {
 		} else {
 			return xaAirLCwDescKind(alHead(rg))
 		}
-	} else if alTruthy(xaSbHasP(nm, alVecRef(ctx, 4))) {
-		return xaSbGetVal(nm, alVecRef(ctx, 4))
-	} else {
+	} else if (rk == nil) {
 		return alSym("none")
+	} else {
+		return rk
 	}
 }
 
-// Replace slot `i` of the closed-world context `#(cands fn-sigs proofs escaped ret-kinds callers cur-fn log)`, where
-// `log` is nil or, while a fixpoint walk records its escape and call events, `('log . events-newest-first)`.
+// Replace slot `i` of the closed-world context `#(cands fn-sigs proofs escaped ret-kinds callers cur-fn log bi-kinds)`,
+// where `log` is nil or, while a fixpoint walk records its escape and call events, `('log . events-newest-first)`, and
+// `bi-kinds` memoizes the builtin result kinds that depend on the builtin's name alone (xa-air-l-cw-bi-memo).
 func xaAirLCwCtxSet(ctx any, i any, v any) any {
 	return []any{
 		func() any { if (i == 0) { return v }; return alVecRef(ctx, 0) }(),
@@ -14444,6 +14459,7 @@ func xaAirLCwCtxSet(ctx any, i any, v any) any {
 		func() any { if (i == 5) { return v }; return alVecRef(ctx, 5) }(),
 		func() any { if (i == 6) { return v }; return alVecRef(ctx, 6) }(),
 		func() any { if (i == 7) { return v }; return alVecRef(ctx, 7) }(),
+		func() any { if (i == 8) { return v }; return alVecRef(ctx, 8) }(),
 	}
 }
 
@@ -14460,6 +14476,7 @@ func xaAirLCwCtxSetLogged(ctx any, i any, v any, ev any) any {
 		alVecRef(ctx, 5),
 		alVecRef(ctx, 6),
 		func() any { if (lg == nil) { return nil }; return alCons(alSym("log"), alCons(ev, alTail(lg))) }(),
+		alVecRef(ctx, 8),
 	}
 }
 
@@ -14475,8 +14492,13 @@ func xaAirLCwEscape(nm any, ctx any) any {
 // While inferring return kinds (`cur-fn` set), remember that the current function calls `nm` so a change of `nm`'s
 // inferred kind re-queues it.
 func xaAirLCwNoteCall(nm any, ctx any) any {
+	return xaAirLCwNoteCallRk(nm, xaSbHasP(nm, alVecRef(ctx, 4)), ctx)
+}
+
+// xa-air-l-cw-note-call given whether `nm` has an inferred kind (`in-rk`).
+func xaAirLCwNoteCallRk(nm any, inRk any, ctx any) any {
 	cur := alVecRef(ctx, 6)
-	if ((!stringp(cur)) || (!(alTruthy(xaSbHasP(nm, alVecRef(ctx, 4)))))) {
+	if ((!stringp(cur)) || (!alTruthy(inRk))) {
 		return ctx
 	} else {
 		cs := xaSbGetVal(nm, alVecRef(ctx, 5))
@@ -14603,13 +14625,15 @@ func xaAirLCwForget(names any, vm any) any {
 }
 
 // Kind of a symbol reference resolved like `xa-air-l-eval`; a candidate used as a value escapes. Returns `(k . ctx)`.
+// Scope kinds are never nil, so one lookup both finds a bound name and reads its kind.
 func xaAirLCwSymKind(e any, env any, ctx any) any {
 	nm := symbolToString(e)
-	vm := alHead(env)
-	if alTruthy(xaBiAliasP(nm)) {
+	alias := xaBiAliasP(nm)
+	vk := func() any { if alTruthy(alias) { return nil }; return xaSbGetVal(nm, alHead(env)) }()
+	if alTruthy(alias) {
 		return alCons("closure", ctx)
-	} else if alTruthy(xaSbHasP(nm, vm)) {
-		return alCons(xaSbGetVal(nm, vm), ctx)
+	} else if (!(vk == nil)) {
+		return alCons(vk, ctx)
 	} else if alEq(e, true) {
 		return alCons("symbol", ctx)
 	} else if alTruthy(xaSbHasP(nm, alVecRef(ctx, 0))) {
@@ -14625,17 +14649,13 @@ func xaAirLCwSymKind(e any, env any, ctx any) any {
 	}
 }
 
-// Prepend frames evaluating `exprs` left to right, leaving one kind per expression on the kind stack.
+// Prepend a lazy `(evs exprs . env)` frame evaluating `exprs` left to right (xa-air-l-cw-run evaluates the first and
+// re-queues the rest), leaving one kind per expression on the kind stack.
 func xaAirLCwPushArgs(exprs any, env any, ks any) any {
-	return xaAirLCwPushArgsRev(reverse(exprs), env, ks)
-}
-
-// Prepend `ev` frames for reversed expressions `rexprs`, so the first expression ends up on top.
-func xaAirLCwPushArgsRev(rexprs any, env any, ks any) any {
-	if (rexprs == nil) {
-		return ks
+	if pairp(exprs) {
+		return alCons(alCons(alSym("evs"), alCons(exprs, env)), ks)
 	} else {
-		return xaAirLCwPushArgsRev(alTail(rexprs), env, alCons([]any{alSym("ev"), alHead(rexprs), env}, ks))
+		return ks
 	}
 }
 
@@ -15067,9 +15087,16 @@ func xaAirLCwEvCall(hn any, args any, argc any, env any, ks any, vs any, ctx any
 			vs,
 			ctx,
 		)
-	} else if alTruthy(xaSbHasP(hn, alVecRef(ctx, 1))) {
-		if (argc == nth(0, xaSbGetVal(hn, alVecRef(ctx, 1)))) {
-			return xaAirLCwRun(xaAirLCwPushArgs(args, env, alCons([]any{alSym("call"), hn, argc}, ks)), vs, ctx)
+	} else {
+		sig := xaSbGetVal(hn, alVecRef(ctx, 1))
+		if (sig == nil) {
+			return xaAirLCwRun(xaAirLCwPushArgs(args, env, alCons([]any{alSym("bi"), hn, argc}, ks)), vs, ctx)
+		} else if (argc == nth(0, sig)) {
+			return xaAirLCwRun(
+				xaAirLCwPushArgs(args, env, alCons([]any{alSym("call"), hn, argc, sig}, ks)),
+				vs,
+				ctx,
+			)
 		} else {
 			return xaAirLCwRun(
 				xaAirLCwPushArgs(args, env, alCons([]any{alSym("popn"), argc, alSym("none")}, ks)),
@@ -15077,8 +15104,6 @@ func xaAirLCwEvCall(hn any, args any, argc any, env any, ks any, vs any, ctx any
 				xaAirLCwEscape(hn, ctx),
 			)
 		}
-	} else {
-		return xaAirLCwRun(xaAirLCwPushArgs(args, env, alCons([]any{alSym("bi"), hn, argc}, ks)), vs, ctx)
 	}
 }
 
@@ -15087,15 +15112,30 @@ func xaAirLCwSpecialC0P(c0 any) any {
 	return ((c0 == 45) || ((c0 >= 95) && (c0 <= 119) && ((alShr(26174589, alWrap((c0 - 95))) & 1) == 1)))
 }
 
+// Element count of a proper list, or -1 for an improper one (xa-air-proper-list-p and xa-list-len in one pass).
+func xaAirLCwPlen(xs any, n int64) int64 {
+	if (xs == nil) {
+		return n
+	} else if pairp(xs) {
+		return xaAirLCwPlen(alTail(xs), alWrap((n + 1)))
+	} else {
+		return -1
+	}
+}
+
 // Dispatch a list form, mirroring the special forms of `xa-air-l-eval-call` (anything malformed yields `'none`, since
-// lowering rejects it anyway).
+// lowering rejects it anyway). `e` is a pair, so it is a proper list exactly when its argument list is.
 func xaAirLCwEvList(e any, env any, ks any, vs any, ctx any) any {
-	if (!alTruthy(xaAirProperListP(e))) {
+	return xaAirLCwEvForm(e, xaAirLCwPlen(alTail(e), 0), env, ks, vs, ctx)
+}
+
+// xa-air-l-cw-ev-list for a form with argument count `argc` (-1 for an improper list).
+func xaAirLCwEvForm(e any, argc any, env any, ks any, vs any, ctx any) any {
+	if (argc < 0) {
 		return xaAirLCwRun(ks, alCons(alSym("none"), vs), ctx)
 	} else {
 		hd := alHead(e)
 		args := alTail(e)
-		argc := xaListLen(args)
 		hn := func() any { if symbolp(hd) { return symbolToString(hd) }; return "" }()
 		c0 := func() any { if (alLen(hn) > 0) { return alAt(hn, 0) }; return 0 }()
 		if (!symbolp(hd)) {
@@ -15314,8 +15354,14 @@ func xaAirLCwEv(e any, env any, ks any, vs any, ctx any) any {
 	if (e == nil) {
 		return xaAirLCwRun(ks, alCons("nil", vs), ctx)
 	} else if symbolp(e) {
-		r := xaAirLCwSymKind(e, env, ctx)
-		return xaAirLCwRun(ks, alCons(alHead(r), vs), alTail(r))
+		nm := symbolToString(e)
+		vk := func() any { if alTruthy(xaBiAliasP(nm)) { return nil }; return xaSbGetVal(nm, alHead(env)) }()
+		if (!(vk == nil)) {
+			return xaAirLCwRun(ks, alCons(vk, vs), ctx)
+		} else {
+			r := xaAirLCwSymKind(e, env, ctx)
+			return xaAirLCwRun(ks, alCons(alHead(r), vs), alTail(r))
+		}
 	} else if pairp(e) {
 		return xaAirLCwEvList(e, env, ks, vs, ctx)
 	} else {
@@ -15390,8 +15436,30 @@ func xaAirLCwK1All(ks any, acc any) any {
 	}
 }
 
+// True for the builtins whose xa-air-l-cw-bi-kind result reads their argument kinds (`vec-set`, `put`, `at`) or count
+// (`list`, `vec`); every other builtin's result kind depends on its name alone.
+func xaAirLCwBiDepP(bn any) any {
+	return (alEqual(bn, "put") ||
+		alEqual(bn, "at") ||
+		alEqual(bn, "list") ||
+		alEqual(bn, "vec") ||
+		alEqual(bn, "vec-set"))
+}
+
+// Result kind of a builtin outside xa-air-l-cw-bi-dep-p through the context's per-module memo (result kinds are never
+// nil, so a nil read is a miss). Returns `(kind . ctx)`.
+func xaAirLCwBiMemo(bn any, ctx any) any {
+	hit := xaSbGetVal(bn, alVecRef(ctx, 8))
+	if (!(hit == nil)) {
+		return alCons(hit, ctx)
+	} else {
+		k := xaAirLCwBiKind(bn, 0, nil)
+		return alCons(k, xaAirLCwCtxSet(ctx, 8, xaSbPut(bn, k, alVecRef(ctx, 8))))
+	}
+}
+
 // Frame interpreter of the closed-world walk over the continuation stack `ks` and kind stack `vs`, returning the final
-// `(vs . ctx)`; `ctx` is `(cands fn-sigs proofs escaped ret-kinds callers cur-fn)`.
+// `(vs . ctx)`; `ctx` is the closed-world context of xa-air-l-cw-ctx-set.
 func xaAirLCwRun(ks any, vs any, ctx any) any {
 	if (ks == nil) {
 		return alCons(vs, ctx)
@@ -15400,45 +15468,70 @@ func xaAirLCwRun(ks any, vs any, ctx any) any {
 		rem := alTail(ks)
 		tag := alHead(fr)
 		if alEq(tag, alSym("ev")) {
-			return xaAirLCwEv(nth(1, fr), nth(2, fr), rem, vs, ctx)
+			d := alTail(fr)
+			return xaAirLCwEv(alHead(d), alHead(alTail(d)), rem, vs, ctx)
+		} else if alEq(tag, alSym("evs")) {
+			d := alTail(fr)
+			xs := alHead(d)
+			env := alTail(d)
+			return xaAirLCwEv(
+				alHead(xs),
+				env,
+				func() any { if pairp(alTail(xs)) { return alCons(alCons(alSym("evs"), alCons(alTail(xs), env)), rem) }; return rem }(),
+				vs,
+				ctx,
+			)
 		} else if alEq(tag, alSym("pop")) {
 			return xaAirLCwRun(rem, alTail(vs), ctx)
 		} else if alEq(tag, alSym("push")) {
-			return xaAirLCwRun(rem, alCons(nth(1, fr), vs), ctx)
+			return xaAirLCwRun(rem, alCons(alHead(alTail(fr)), vs), ctx)
 		} else if alEq(tag, alSym("one")) {
 			return xaAirLCwRun(rem, alCons(xaAirLCwK1(alHead(vs)), alTail(vs)), ctx)
 		} else if alEq(tag, alSym("one-nonnil")) {
 			return xaAirLCwRun(rem, alCons(xaAirLCwNonnil(alHead(vs)), alTail(vs)), ctx)
 		} else if alEq(tag, alSym("popn")) {
-			return xaAirLCwRun(rem, alCons(nth(2, fr), xaAirLCwDrop(vs, nth(1, fr))), ctx)
+			d := alTail(fr)
+			return xaAirLCwRun(rem, alCons(alHead(alTail(d)), xaAirLCwDrop(vs, alHead(d))), ctx)
 		} else if alEq(tag, alSym("join")) {
-			pr := xaAirLCwPopJoin(vs, nth(1, fr), alSym("bot"))
+			pr := xaAirLCwPopJoin(vs, alHead(alTail(fr)), alSym("bot"))
 			return xaAirLCwRun(rem, alCons(alHead(pr), alTail(pr)), ctx)
 		} else if alEq(tag, alSym("bi")) {
-			pr := xaAirLCwTake(vs, nth(2, fr), nil)
-			return xaAirLCwRun(
-				rem,
-				alCons(xaAirLCwBiKind(nth(1, fr), nth(2, fr), xaAirLCwK1All(alHead(pr), nil)), alTail(pr)),
-				ctx,
-			)
+			d := alTail(fr)
+			bn := alHead(d)
+			n := alHead(alTail(d))
+			if alTruthy(xaAirLCwBiDepP(bn)) {
+				pr := xaAirLCwTake(vs, n, nil)
+				return xaAirLCwRun(rem, alCons(xaAirLCwBiKind(bn, n, xaAirLCwK1All(alHead(pr), nil)), alTail(pr)), ctx)
+			} else {
+				mk := xaAirLCwBiMemo(bn, ctx)
+				return xaAirLCwRun(rem, alCons(alHead(mk), xaAirLCwDrop(vs, n)), alTail(mk))
+			}
 		} else if alEq(tag, alSym("bit")) {
-			pr := xaAirLCwTake(vs, alWrap((nth(2, fr) - 1)), nil)
-			prev := func() any { if pairp(alTail(pr)) { return alHead(alTail(pr)) }; return alSym("none") }()
-			return xaAirLCwRun(
-				rem,
-				alCons(xaAirLCwBiKind(
-					nth(1, fr),
-					nth(2, fr),
-					xaAirLCwK1All(xaAppendFast(alHead(pr), []any{prev}), nil),
-				), xaAirLCwDrop(alTail(pr), 1)),
-				ctx,
-			)
+			if alTruthy(xaAirLCwBiDepP(nth(1, fr))) {
+				pr := xaAirLCwTake(vs, alWrap((nth(2, fr) - 1)), nil)
+				prev := func() any { if pairp(alTail(pr)) { return alHead(alTail(pr)) }; return alSym("none") }()
+				return xaAirLCwRun(
+					rem,
+					alCons(xaAirLCwBiKind(
+						nth(1, fr),
+						nth(2, fr),
+						xaAirLCwK1All(xaAppendFast(alHead(pr), []any{prev}), nil),
+					), xaAirLCwDrop(alTail(pr), 1)),
+					ctx,
+				)
+			} else {
+				mk := xaAirLCwBiMemo(nth(1, fr), ctx)
+				return xaAirLCwRun(rem, alCons(alHead(mk), xaAirLCwDrop(vs, nth(2, fr))), alTail(mk))
+			}
 		} else if alEq(tag, alSym("call")) {
-			pr := xaAirLCwTake(vs, nth(2, fr), nil)
+			d := alTail(fr)
+			nm := alHead(d)
+			pr := xaAirLCwTake(vs, alHead(alTail(d)), nil)
+			rk := xaSbGetVal(nm, alVecRef(ctx, 4))
 			return xaAirLCwRun(
 				rem,
-				alCons(xaAirLCwRetKind(nth(1, fr), ctx), alTail(pr)),
-				xaAirLCwNoteCall(nth(1, fr), xaAirLCwRecord(nth(1, fr), alHead(pr), ctx)),
+				alCons(xaAirLCwRetKindRk(alHead(alTail(alTail(d))), rk), alTail(pr)),
+				xaAirLCwNoteCallRk(nm, (!(rk == nil)), xaAirLCwRecord(nm, alHead(pr), ctx)),
 			)
 		} else if alEq(tag, alSym("callt")) {
 			pr := xaAirLCwTake(vs, alWrap((nth(2, fr) - 1)), nil)
@@ -15606,6 +15699,169 @@ func xaAirLCwBotKinds(names any, acc any) any {
 	}
 }
 
+// Push the forms of a body sequence onto the tail-self worklist as `(form . tail-p)` items: the last proper element
+// with flag `tl`, every other element (an improper tail atom included) non-tail.
+func xaAirLCwTselfSeq(forms any, tl any, stk any) any {
+	if (forms == nil) {
+		return stk
+	} else if (!pairp(forms)) {
+		return alCons(alCons(forms, nil), stk)
+	} else if (alTail(forms) == nil) {
+		return alCons(alCons(alHead(forms), tl), stk)
+	} else {
+		return xaAirLCwTselfSeq(alTail(forms), tl, alCons(alCons(alHead(forms), nil), stk))
+	}
+}
+
+// Push every element of a (possibly improper) list onto the tail-self worklist as non-tail.
+func xaAirLCwTselfAll(xs any, stk any) any {
+	if (xs == nil) {
+		return stk
+	} else if (!pairp(xs)) {
+		return alCons(alCons(xs, nil), stk)
+	} else {
+		return xaAirLCwTselfAll(alTail(xs), alCons(alCons(alHead(xs), nil), stk))
+	}
+}
+
+// Push the clauses of a `cond` (test non-tail, body tail `tl`; a test-only or malformed clause wholly non-tail).
+func xaAirLCwTselfCond(cls any, tl any, stk any) any {
+	if (!pairp(cls)) {
+		return xaAirLCwTselfAll(cls, stk)
+	} else {
+		cl := alHead(cls)
+		return xaAirLCwTselfCond(
+			alTail(cls),
+			tl,
+			func() any { if (pairp(cl) && alTruthy(xaAirProperListP(cl)) && pairp(alTail(cl))) { return alCons(alCons(alHead(cl), nil), xaAirLCwTselfSeq(alTail(cl), tl, stk)) }; return alCons(alCons(cl, nil), stk) }(),
+		)
+	}
+}
+
+// Push the clauses of a `case` (literal keys skipped, body tail `tl`; a malformed clause wholly non-tail).
+func xaAirLCwTselfCase(cls any, tl any, stk any) any {
+	if (!pairp(cls)) {
+		return xaAirLCwTselfAll(cls, stk)
+	} else {
+		cl := alHead(cls)
+		return xaAirLCwTselfCase(
+			alTail(cls),
+			tl,
+			func() any { if (pairp(cl) && alTruthy(xaAirProperListP(cl))) { return xaAirLCwTselfSeq(alTail(cl), tl, stk) }; return alCons(alCons(cl, nil), stk) }(),
+		)
+	}
+}
+
+// Worklist of xa-air-l-cw-tail-self-p over `(form . tail-p)` items; nil at the first use of `self` that is not the head
+// of a tail-position call.
+func xaAirLCwTselfLoop(stk any, self any) any {
+	if (stk == nil) {
+		return true
+	} else {
+		it := alHead(stk)
+		e := alHead(it)
+		tl := alTail(it)
+		rem := alTail(stk)
+		if alEq(e, self) {
+			return nil
+		} else if (!pairp(e)) {
+			return xaAirLCwTselfLoop(rem, self)
+		} else if (!alTruthy(xaAirProperListP(e))) {
+			return xaAirLCwTselfLoop(xaAirLCwTselfAll(e, rem), self)
+		} else {
+			hd := alHead(e)
+			args := alTail(e)
+			argc := xaListLen(alTail(e))
+			if alEq(hd, self) {
+				if alTruthy(tl) {
+					return xaAirLCwTselfLoop(xaAirLCwTselfAll(args, rem), self)
+				} else {
+					return nil
+				}
+			} else if alEq(hd, alSym("quote")) {
+				return xaAirLCwTselfLoop(rem, self)
+			} else if (alEq(hd, alSym("if")) && ((argc == 2) || (argc == 3))) {
+				return xaAirLCwTselfLoop(
+					alCons(alCons(alHead(args), nil), xaAirLCwTselfSeqAll(alTail(args), tl, rem)),
+					self,
+				)
+			} else if alEq(hd, alSym("cond")) {
+				return xaAirLCwTselfLoop(xaAirLCwTselfCond(args, tl, rem), self)
+			} else if (alEq(hd, alSym("case")) && (argc >= 1)) {
+				return xaAirLCwTselfLoop(
+					alCons(alCons(alHead(args), nil), xaAirLCwTselfCase(alTail(args), tl, rem)),
+					self,
+				)
+			} else if ((alEq(hd, alSym("let")) || alEq(hd, alSym("let*"))) && (argc >= 1)) {
+				return xaAirLCwTselfLoop(
+					xaAirLCwTselfBinds(alHead(args), xaAirLCwTselfSeq(alTail(args), tl, rem)),
+					self,
+				)
+			} else if ((alEq(hd, alSym("mv-let")) || alEq(hd, alSym("bind"))) && (argc >= 2)) {
+				return xaAirLCwTselfLoop(
+					xaAirLCwTselfAll(
+						alHead(args),
+						alCons(alCons(nth(1, args), nil), xaAirLCwTselfSeq(alTail(alTail(args)), tl, rem)),
+					),
+					self,
+				)
+			} else if (alEq(hd, alSym("progn")) ||
+				alEq(hd, alSym("with-arena")) ||
+				alEq(hd, alSym("and")) ||
+				alEq(hd, alSym("or"))) {
+				return xaAirLCwTselfLoop(xaAirLCwTselfSeq(args, tl, rem), self)
+			} else {
+				return xaAirLCwTselfLoop(xaAirLCwTselfAll(e, rem), self)
+			}
+		}
+	}
+}
+
+// Push every element of each `let` binding (name, type and right-hand side alike) onto the tail-self worklist as
+// non-tail, so a binding is never mistaken for a form headed by its name.
+func xaAirLCwTselfBinds(bs any, stk any) any {
+	if (!pairp(bs)) {
+		if (bs == nil) {
+			return stk
+		} else {
+			return alCons(alCons(bs, nil), stk)
+		}
+	} else if pairp(alHead(bs)) {
+		return xaAirLCwTselfBinds(alTail(bs), xaAirLCwTselfAll(alHead(bs), stk))
+	} else {
+		return xaAirLCwTselfBinds(alTail(bs), alCons(alCons(alHead(bs), nil), stk))
+	}
+}
+
+// Push every element of a list onto the tail-self worklist with flag `tl` (both `if` branches).
+func xaAirLCwTselfSeqAll(xs any, tl any, stk any) any {
+	if pairp(xs) {
+		return xaAirLCwTselfSeqAll(alTail(xs), tl, alCons(alCons(alHead(xs), tl), stk))
+	} else {
+		return stk
+	}
+}
+
+// True when every occurrence of definition `nm`'s name in its body heads a call in tail position. The walk then joins
+// the definition's own kind into the body kind and nowhere else (no argument, binding or test sees it), so when the
+// new kind `nk` is single-valued (every joined kind then is: an `mv` operand keeps a join `mv` unless `'none` absorbs
+// it) the semilattice laws give `F(nk) = F(old) = nk`: a re-walk caused only by that change logs the same body kind
+// and events and changes nothing, so xa-air-l-cw-fix skips it.
+func xaAirLCwTailSelfP(nm any, body any) any {
+	return xaAirLCwTselfLoop(xaAirLCwTselfSeq(body, true, nil), alSym(nm))
+}
+
+// Copy of a name list without `nm`.
+func xaAirLCwDropName(names any, nm any, acc any) any {
+	if (names == nil) {
+		return reverse(acc)
+	} else if alEqual(alHead(names), nm) {
+		return xaAirLCwDropName(alTail(names), nm, acc)
+	} else {
+		return xaAirLCwDropName(alTail(names), nm, alCons(alHead(names), acc))
+	}
+}
+
 // Queue each caller in a caller set that is not already queued; returns `(queue . queued-set)`.
 func xaAirLCwEnqueue(names any, q any, qs any) any {
 	if (names == nil) {
@@ -15644,8 +15900,17 @@ func xaAirLCwFix(q any, qs any, dm any, ctx any, fuel any, logs any) any {
 		} else {
 			ctx2 := xaAirLCwCtxSet(ctx1, 4, xaSbPut(nm, nk, alVecRef(ctx1, 4)))
 			cs := xaSbGetVal(nm, alVecRef(ctx2, 5))
+			ks := func() any { if (cs == nil) { return nil }; return mapKeys(cs) }()
 			eq1 := xaAirLCwEnqueue(
-				func() any { if (cs == nil) { return nil }; return mapKeys(cs) }(),
+				func() any {
+					if (alTruthy(xaSbHasP(nm, cs)) &&
+						(!alTruthy(xaAirLCwMvP(nk))) &&
+						alTruthy(xaAirLCwTailSelfP(nm, nth(4, alHead(de))))) {
+						return xaAirLCwDropName(ks, nm, nil)
+					} else {
+						return ks
+					}
+				}(),
 				alTail(q),
 				qs1,
 			)
@@ -16913,7 +17178,17 @@ func xaAirLCwApply(sd any, cmod any, tfn any) any {
 			ir := xaAirLCwInferDefs(defs, sqs, map[any]any{}, nil)
 			names := alTail(ir)
 			bottoms := xaAirLCwBotKinds(names, map[any]any{})
-			ctx0 := []any{cands, fnSigs, map[any]any{}, map[any]any{}, bottoms, map[any]any{}, nil, nil}
+			ctx0 := []any{
+				cands,
+				fnSigs,
+				map[any]any{},
+				map[any]any{},
+				bottoms,
+				map[any]any{},
+				nil,
+				nil,
+				map[any]any{},
+			}
 			fx_2 := xaAirLCwFix(
 				names,
 				bottoms,
@@ -16932,6 +17207,7 @@ func xaAirLCwApply(sd any, cmod any, tfn any) any {
 				map[any]any{},
 				nil,
 				nil,
+				alVecRef(ctx1, 8),
 			}
 			sr := func() any { if (alTail(fx_2) == nil) { return xaAirLCwScanDefs(defs, sqs, sctx, map[any]any{}) }; return xaAirLCwScanLogged(defs, sqs, alHead(ir), alTail(fx_2), sctx, map[any]any{}) }()
 			return []any{
