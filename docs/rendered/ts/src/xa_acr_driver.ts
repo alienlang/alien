@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 65 fns, 0 structs | 3 effectful]
+// [Alien pure view (ts) | 82 fns, 0 structs | 9 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1362,6 +1362,243 @@ export function xaAcrSelftestAsmSignature(): unknown {
     return "acr-asm-signature-selftest ok (wrong arity rejected)";
   } else {
     throw new Error(("acr-asm-signature-selftest: unexpected result " + formatSexp(res)));
+  }
+}
+
+/** True iff an argv-style token list requests the opt-in soft-real-time QoS build (`--acr-rt-qos`). */
+export function xaAcrRtQosFlagP(args: unknown): unknown {
+  if ((args === null)) {
+    return null;
+  } else if (al_equal(head(args), "--acr-rt-qos")) {
+    return true;
+  } else {
+    return xaAcrRtQosFlagP(tail(args));
+  }
+}
+
+/** Remove every `--acr-rt-qos` token so the remaining argv reaches the stock ACR entry unchanged. */
+export function xaAcrRtQosStripFlag(args: unknown, acc: unknown): unknown {
+  if ((args === null)) {
+    return reverse(acc);
+  } else if (al_equal(head(args), "--acr-rt-qos")) {
+    return xaAcrRtQosStripFlag(tail(args), acc);
+  } else {
+    return xaAcrRtQosStripFlag(tail(args), cons(head(args), acc));
+  }
+}
+
+/**
+ * Map a stock ACR compile entry onto its `--acr-rt-qos` variant, or nil for any other entry,
+ * so a driver that sees the flag swaps exactly one `--call` target and nothing else.
+ */
+export function xaAcrRtQosEntry(base: unknown): unknown {
+  if (al_equal(base, "xa-acr-compile-elf-packed")) {
+    return "xa-acr-compile-elf-rt-qos-packed";
+  } else if (al_equal(base, "xa-acr-compile-elf-o2-packed")) {
+    return "xa-acr-compile-elf-o2-rt-qos-packed";
+  } else if (al_equal(base, "xa-acr-compile-elf-coop-packed")) {
+    return "xa-acr-compile-elf-coop-rt-qos-packed";
+  } else if (al_equal(base, "xa-acr-compile-a64-elf-packed")) {
+    return "xa-acr-compile-a64-elf-rt-qos-packed";
+  } else if (al_equal(base, "xa-acr-compile-a64-elf-o2-packed")) {
+    return "xa-acr-compile-a64-elf-o2-rt-qos-packed";
+  } else if (al_equal(base, "xa-acr-compile-a64-elf-coop-packed")) {
+    return "xa-acr-compile-a64-elf-coop-rt-qos-packed";
+  } else {
+    return null;
+  }
+}
+
+/** Runtime environment knobs read by lib/acr_qos.aln (ignored unless rt-qos is enabled). */
+export function xaAcrRtQosEnvKnobs(): unknown {
+  return ["ALIEN_ACR_RT_QOS", "ALIEN_ACR_PIN_WORKERS", "ALIEN_ACR_HEAP_QUOTA_KB", "ALIEN_ACR_MBOX_WATERMARK"];
+}
+
+/**
+ * Linux affinity syscall numbers per target (x86-64 arch/x86/entry/syscalls/syscall_64.tbl,
+ * AArch64 include/uapi/asm-generic/unistd.h); -1 for unknown names or targets.
+ */
+export function xaAcrRtQosSyscallNr(target: unknown, name: unknown): unknown {
+  if (al_equal(target, "x86-64")) {
+    if (al_equal(name, "sched_setaffinity")) {
+      return 203n;
+    } else if (al_equal(name, "sched_getaffinity")) {
+      return 204n;
+    } else if (al_equal(name, "getcpu")) {
+      return 309n;
+    } else {
+      return -1n;
+    }
+  } else if (al_equal(target, "aarch64")) {
+    if (al_equal(name, "sched_setaffinity")) {
+      return 122n;
+    } else if (al_equal(name, "sched_getaffinity")) {
+      return 123n;
+    } else if (al_equal(name, "getcpu")) {
+      return 168n;
+    } else {
+      return -1n;
+    }
+  } else {
+    return -1n;
+  }
+}
+
+/**
+ * True iff f is exactly lib/acr_qos.aln's compile-time stamp `(def- qos-build-flag-p () -> bool nil)`;
+ * a same-named definition with any other shape (another body, params, or return type) is left alone.
+ */
+// local
+function xaAcrRtQosFlagDefP(f: unknown): unknown {
+  return al_equal(f, [sym("def-"), sym("qos-build-flag-p"), null, sym("->"), sym("bool"), null]);
+}
+
+/** Replace the stamp definition inside one module body; returns (cons hit-count new-body). */
+// local
+function xaAcrRtQosStampBody(body: unknown, acc: unknown, hits: unknown): unknown {
+  if ((body === null)) {
+    return cons(hits, reverse(acc));
+  } else if (al_truthy(xaAcrRtQosFlagDefP(head(body)))) {
+    return xaAcrRtQosStampBody(tail(body), cons([sym("def-"), sym("qos-build-flag-p"), null, sym("->"), sym("bool"), true], acc), (hits + 1n));
+  } else {
+    return xaAcrRtQosStampBody(tail(body), cons(head(body), acc), hits);
+  }
+}
+
+/** True iff f is the `(module acr_qos ...)` form. */
+// local
+function xaAcrRtQosModuleP(f: unknown): unknown {
+  return (
+    pairp(f) &&
+    (al_eq(head(f), sym("module")) && (pairp(tail(f)) && al_eq(nth(1n, f), sym("acr_qos"))))
+  );
+}
+
+/** Walk top-level forms, stamping the flag inside every acr_qos module; returns (cons hit-count forms). */
+// local
+function xaAcrRtQosStampLoop(forms: unknown, acc: unknown, hits: unknown): unknown {
+  if ((forms === null)) {
+    return cons(hits, reverse(acc));
+  } else {
+    const f = head(forms);
+    if (al_truthy(xaAcrRtQosModuleP(f))) {
+      const r = xaAcrRtQosStampBody(tail(tail(f)), null, 0n);
+      return xaAcrRtQosStampLoop(tail(forms), cons(cons(sym("module"), cons(sym("acr_qos"), tail(r))), acc), (hits + head(r)));
+    } else {
+      return xaAcrRtQosStampLoop(tail(forms), cons(f, acc), hits);
+    }
+  }
+}
+
+/**
+ * Stamp `--acr-rt-qos` into user forms: lib/acr_qos.aln's `qos-build-flag-p` becomes t. Programs
+ * that do not import acr_qos compile byte-identically to the stock ACR entry.
+ */
+export function xaAcrRtQosStampForms(forms: unknown): unknown {
+  return tail(xaAcrRtQosStampLoop(forms, null, 0n));
+}
+
+/** `--acr-rt-qos` variant of xa-acr-compile-elf-packed (x86-64, -O1, preemptive). */
+/** @caps (!jit !io !try) */
+export function xaAcrCompileElfRtQosPacked(forms: unknown): unknown {
+  return xaAcrCompileElfPacked(xaAcrRtQosStampForms(forms));
+}
+
+/** `--acr-rt-qos` variant of xa-acr-compile-elf-o2-packed (x86-64, -O2, preemptive). */
+/** @caps (!jit !io !try) */
+export function xaAcrCompileElfO2RtQosPacked(forms: unknown): unknown {
+  return xaAcrCompileElfO2Packed(xaAcrRtQosStampForms(forms));
+}
+
+/** `--acr-rt-qos` variant of xa-acr-compile-elf-coop-packed (x86-64, -O1, cooperative). */
+/** @caps (!jit !io !try) */
+export function xaAcrCompileElfCoopRtQosPacked(forms: unknown): unknown {
+  return xaAcrCompileElfCoopPacked(xaAcrRtQosStampForms(forms));
+}
+
+/** `--acr-rt-qos` variant of xa-acr-compile-a64-elf-packed (AArch64, -O1, preemptive). */
+/** @caps (!jit !io !try) */
+export function xaAcrCompileA64ElfRtQosPacked(forms: unknown): unknown {
+  return xaAcrCompileA64ElfPacked(xaAcrRtQosStampForms(forms));
+}
+
+/** `--acr-rt-qos` variant of xa-acr-compile-a64-elf-o2-packed (AArch64, -O2, preemptive). */
+/** @caps (!jit !io !try) */
+export function xaAcrCompileA64ElfO2RtQosPacked(forms: unknown): unknown {
+  return xaAcrCompileA64ElfO2Packed(xaAcrRtQosStampForms(forms));
+}
+
+/** `--acr-rt-qos` variant of xa-acr-compile-a64-elf-coop-packed (AArch64, -O1, cooperative). */
+/** @caps (!jit !io !try) */
+export function xaAcrCompileA64ElfCoopRtQosPacked(forms: unknown): unknown {
+  return xaAcrCompileA64ElfCoopPacked(xaAcrRtQosStampForms(forms));
+}
+
+/** Self-test the rt-qos flag parser, entry mapping, verified syscall table, and source stamping. */
+export function xaAcrSelftestRtQos(): unknown {
+  const argv = ["--call", "x", "--acr-rt-qos", "--strict-types"];
+  const stripped = xaAcrRtQosStripFlag(argv, null);
+  const forms = [
+    [sym("def"), sym("keep"), null, 1n],
+    [
+      sym("module"),
+      sym("acr_qos"),
+      [sym("export"), sym("qos-build-flag-p")],
+      [sym("def-"), sym("qos-build-flag-p"), null, sym("->"), sym("bool"), null],
+      [sym("def"), sym("other"), null, 2n]
+    ],
+    [
+      sym("module"),
+      sym("other_mod"),
+      [sym("def-"), sym("qos-build-flag-p"), null, sym("->"), sym("bool"), null]
+    ],
+    [
+      sym("module"),
+      sym("acr_qos"),
+      [sym("def-"), sym("qos-build-flag-p"), null, sym("->"), sym("bool"), [sym("user-hook")]]
+    ]
+  ];
+  const res = xaAcrRtQosStampLoop(forms, null, 0n);
+  const out = tail(res);
+  const qmod = nth(1n, out);
+  if ((!al_truthy(xaAcrRtQosFlagP(argv)))) {
+    throw new Error("acr-rt-qos-selftest: flag not detected");
+  } else if (al_truthy(xaAcrRtQosFlagP(stripped))) {
+    throw new Error("acr-rt-qos-selftest: flag not stripped");
+  } else if ((!(al_equal(stripped, ["--call", "x", "--strict-types"])))) {
+    throw new Error("acr-rt-qos-selftest: strip reordered argv");
+  } else if ((!(al_equal(xaAcrRtQosEntry("xa-acr-compile-a64-elf-o2-packed"), "xa-acr-compile-a64-elf-o2-rt-qos-packed")))) {
+    throw new Error("acr-rt-qos-selftest: entry mapping");
+  } else if ((!(xaAcrRtQosEntry("xa-compile-air-m4b-elf-packed") === null))) {
+    throw new Error("acr-rt-qos-selftest: stock entry mapped");
+  } else if ((!((xaAcrRtQosSyscallNr("x86-64", "sched_setaffinity") === 203n) &&
+    (xaAcrRtQosSyscallNr("x86-64", "sched_getaffinity") === 204n) &&
+    (xaAcrRtQosSyscallNr("x86-64", "getcpu") === 309n) &&
+    (xaAcrRtQosSyscallNr("aarch64", "sched_setaffinity") === 122n) &&
+    (xaAcrRtQosSyscallNr("aarch64", "sched_getaffinity") === 123n) &&
+    (xaAcrRtQosSyscallNr("aarch64", "getcpu") === 168n) &&
+    (xaAcrRtQosSyscallNr("riscv64", "getcpu") === -1n)))) {
+    throw new Error("acr-rt-qos-selftest: syscall table");
+  } else if ((!(head(res) === 1n))) {
+    throw new Error("acr-rt-qos-selftest: stamp count");
+  } else if ((!(al_equal(nth(0n, out), [sym("def"), sym("keep"), null, 1n])))) {
+    throw new Error("acr-rt-qos-selftest: unrelated form changed");
+  } else if ((!(al_equal(nth(3n, qmod), [sym("def-"), sym("qos-build-flag-p"), null, sym("->"), sym("bool"), true])))) {
+    throw new Error("acr-rt-qos-selftest: flag not stamped");
+  } else if ((!(al_equal(nth(2n, out), [
+    sym("module"),
+    sym("other_mod"),
+    [sym("def-"), sym("qos-build-flag-p"), null, sym("->"), sym("bool"), null]
+  ])))) {
+    throw new Error("acr-rt-qos-selftest: foreign module stamped");
+  } else if ((!(al_equal(nth(3n, out), [
+    sym("module"),
+    sym("acr_qos"),
+    [sym("def-"), sym("qos-build-flag-p"), null, sym("->"), sym("bool"), [sym("user-hook")]]
+  ])))) {
+    throw new Error("acr-rt-qos-selftest: non-canonical stamp definition rewritten");
+  } else {
+    return "acr-rt-qos-selftest ok (flag, entries, syscalls 203/204/309 + 122/123/168, stamp)";
   }
 }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 526 fns, 0 structs | 204 effectful]
+// [Alien pure view (go) | 527 fns, 0 structs | 204 effectful]
 // effects: sys-exec=64, io=3
 package alien
 
@@ -1841,6 +1841,7 @@ func xacPrintHelp() int64 {
 	print("  --acr                     Opt-in ACR M:N preemptive green-actor runtime (zero stock overhead)")
 	print("  --runtime <stock|acr>     Actor runtime: stock (default) or acr (alias for --acr)")
 	print("  --acr-coop                Cooperative ACR mode without preemption checkpoints (with --acr)")
+	print("  --acr-rt-qos              Opt-in soft-real-time QoS build: stamps lib/acr_qos.aln enabled (with --acr)")
 	print("  --acr-workers <N>         ACR worker thread count 1..64 (sets ALIEN_ACR_WORKERS=<N>)")
 	print("  --no-actor-fastpath       Disable automatic stock delegation for actor-free programs under --acr")
 	print("  --target <triple>         Target OS/arch (default: x86-64-linux)")
@@ -2448,6 +2449,8 @@ func xacParseArgsLoop(args XacStrList, opts XacOpts) XacResult[any] {
 			return xacSetRuntime(alSub(a, 10, alLen(a)), rest, opts)
 		} else if alEqual(a, "--acr-coop") {
 			return xacParseArgsLoop(rest, alPut(opts, "acr-coop", true))
+		} else if alEqual(a, "--acr-rt-qos") {
+			return xacParseArgsLoop(rest, alPut(opts, "acr-rt-qos", true))
 		} else if alEqual(a, "--acr-workers") {
 			return xacTakeAcrWorkers(rest, opts)
 		} else if alTruthy(xacStartsWithP(a, "--acr-workers=")) {
@@ -4550,7 +4553,7 @@ func xacRunElfCompile(opts XacOpts, compiler string, binPath string) []any {
 			if (alTruthy(alGet(opts, "acr")) && (alGet(opts, "acr-fastpath") == nil)) {
 				coop := alGet(opts, "acr-coop")
 				o2 := alGet(opts, "o2")
-				entry := func() any {
+				base := func() any {
 					if (alTruthy(isA64) && alTruthy(coop)) {
 						return "xa-acr-compile-a64-elf-coop-packed"
 					} else if (alTruthy(isA64) && alTruthy(o2)) {
@@ -4565,6 +4568,7 @@ func xacRunElfCompile(opts XacOpts, compiler string, binPath string) []any {
 						return "xa-acr-compile-elf-packed"
 					}
 				}()
+				entry := func() any { if alTruthy(alGet(opts, "acr-rt-qos")) { return xacAcrRtQosEntry(base) }; return base }()
 				return append([]any{compiler, "--call", entry}, inFlags, tail)
 			} else if alTruthy(useFull) {
 				return append(
@@ -5647,12 +5651,17 @@ func xacDoCompileFileEx(opts XacOpts, fileP string, compiler string, selfDir str
 				(alGet(opts, "acr-coop") == nil),
 				func() any {
 					return alAnd(
-						(alGet(opts, "acr-workers") == nil),
+						(alGet(opts, "acr-rt-qos") == nil),
 						func() any {
 							return alAnd(
-								(alGet(opts, "no-actor-fastpath") == nil),
+								(alGet(opts, "acr-workers") == nil),
 								func() any {
-									return alAnd((!alTruthy(xacA64TargetP(opts))), func() any { return xacAcrSourceActorFreeP(fileP) })
+									return alAnd(
+										(alGet(opts, "no-actor-fastpath") == nil),
+										func() any {
+											return alAnd((!alTruthy(xacA64TargetP(opts))), func() any { return xacAcrSourceActorFreeP(fileP) })
+										},
+									)
 								},
 							)
 						},
@@ -11735,11 +11744,33 @@ func xacStrictTypesConflictErr(opts XacOpts) any {
 	}
 }
 
+// Map a stock ACR compile entry onto its `--acr-rt-qos` variant (mirrors xa-acr-rt-qos-entry in
+// src/xa_acr_driver.aln), so the flag swaps exactly the compiler `--call` target and nothing else.
+func xacAcrRtQosEntry(base string) string {
+	if alEqual(base, "xa-acr-compile-elf-packed") {
+		return "xa-acr-compile-elf-rt-qos-packed"
+	} else if alEqual(base, "xa-acr-compile-elf-o2-packed") {
+		return "xa-acr-compile-elf-o2-rt-qos-packed"
+	} else if alEqual(base, "xa-acr-compile-elf-coop-packed") {
+		return "xa-acr-compile-elf-coop-rt-qos-packed"
+	} else if alEqual(base, "xa-acr-compile-a64-elf-packed") {
+		return "xa-acr-compile-a64-elf-rt-qos-packed"
+	} else if alEqual(base, "xa-acr-compile-a64-elf-o2-packed") {
+		return "xa-acr-compile-a64-elf-o2-rt-qos-packed"
+	} else if alEqual(base, "xa-acr-compile-a64-elf-coop-packed") {
+		return "xa-acr-compile-a64-elf-coop-rt-qos-packed"
+	} else {
+		panic(alCat("--acr-rt-qos: no rt-qos variant of ", base))
+	}
+}
+
 // Reject invalid --acr option combinations and ACR-only flags used without --acr.
 func xacAcrConflictErr(opts XacOpts) any {
 	if (alGet(opts, "acr") == nil) {
 		if alTruthy(alGet(opts, "acr-coop")) {
 			return alCons("cli", "--acr-coop requires --acr (or --runtime acr)")
+		} else if alTruthy(alGet(opts, "acr-rt-qos")) {
+			return alCons("cli", "--acr-rt-qos requires --acr (or --runtime acr)")
 		} else if (!(alGet(opts, "acr-workers") == nil)) {
 			return alCons("cli", "--acr-workers requires --acr (or --runtime acr)")
 		} else if alTruthy(alGet(opts, "no-actor-fastpath")) {
