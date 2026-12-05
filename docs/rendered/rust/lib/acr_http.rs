@@ -2297,6 +2297,8 @@ pub mod acr_http {
     /// For HTTPS requests, only the connection actor may call acr-http-stream-start, passing the unmodified
     /// map of the current request (missing or mismatched :tls-owner is refused fail-closed without writing);
     /// the returned stream handle may then be written and ended from another actor.
+    /// RFC 9112 Section 6.1: an HTTP/1.0 request never gets Transfer-Encoding, so its body streams raw and the
+    /// connection closes to delimit it (:raw), while HTTP/1.1 (and any bare fd) keeps chunked framing.
     // !caps: (!io !actors)
     pub fn acr_http_stream_start<A, K, U, V>(req_or_fd: A, status: i64, headers: Option<HashMap<K, U>>) -> HashMap<Symbol, V> {
         let rq = (if (0 == 1) { sym("req") } else { req_or_fd });
@@ -2306,6 +2308,11 @@ pub mod acr_http {
             status_no_body_p(status),
             || (if al_truthy(is_req) { (rq.get(sym(":method")) == "HEAD") } else { None })
         );
+        let raw = if al_truthy(is_req) {
+            ((!al_truthy(no_body)) && (rq.get(sym(":version")) == "HTTP/1.0"))
+        } else {
+            None
+        };
         let ka = if (al_truthy(is_req) &&
                 rq.contains_key(sym(":keep-alive")) &&
                 (!al_truthy(status_interim_p(status)))) {
@@ -2319,12 +2326,21 @@ pub mod acr_http {
             15000
         };
         let hdrs = (if mapp(headers) { headers } else { HashMap::new() });
-        let ka_eff = (if al_truthy(ka) { (!al_truthy(headers_closes_conn_p(hdrs))) } else { None });
+        let ka_eff = if al_truthy(ka) {
+            ((!al_truthy(raw)) && (!al_truthy(headers_closes_conn_p(hdrs))))
+        } else {
+            None
+        };
         let status_line = format_status_line(status);
-        let ft = format_headers_tracked(hdrs, map_keys(hdrs), vec![status_line], None, None, None, None, true, true);
+        let hdrs_out = (if al_truthy(raw) { strip_framing_loop(hdrs, map_keys(hdrs)) } else { hdrs });
+        let ft = format_headers_tracked(hdrs_out, map_keys(hdrs_out), vec![status_line], None, None, None, None, true, true);
         let h1 = al_at(ft, 0);
         let has_conn = al_at(ft, 2);
-        let h2 = (if al_truthy(no_body) { h1 } else { cons("transfer-encoding: chunked\r\n", h1) });
+        let h2 = if (al_truthy(no_body) || al_truthy(raw)) {
+            h1
+        } else {
+            cons("transfer-encoding: chunked\r\n", h1)
+        };
         let h3 = if al_truthy(has_conn) {
             h2
         } else {
@@ -2420,6 +2436,7 @@ pub mod acr_http {
                         (sym(":timeout-ms"), tmo),
                         (sym(":ok"), ok),
                         (sym(":no-body"), no_body),
+                        (sym(":raw"), raw),
                         (sym(":tls-writer"), wpid),
                         (sym(":tls-starter"), me)
                     ]))
@@ -2433,12 +2450,14 @@ pub mod acr_http {
                 (sym(":keep-alive"), ka_eff),
                 (sym(":timeout-ms"), tmo),
                 (sym(":ok"), ok),
-                (sym(":no-body"), no_body)
+                (sym(":no-body"), no_body),
+                (sym(":raw"), raw)
             ]))
         }
     }
 
-    /// Writes one HTTP/1.1 chunked transfer-encoding frame to stream handle st (HTTP or HTTPS), returning t on success.
+    /// Writes one HTTP/1.1 chunked transfer-encoding frame (raw bytes for an HTTP/1.0 :raw stream) to stream
+    /// handle st (HTTP or HTTPS), returning t on success.
     // !caps: (!io !actors)
     pub fn acr_http_stream_chunk<V>(st0: HashMap<Symbol, V>, data: String) -> bool {
         let st = (if (0 == 1) { sym("stream") } else { st0 });
@@ -2450,7 +2469,11 @@ pub mod acr_http {
                 true
             } else {
                 let tmo = st.get(sym(":timeout-ms"));
-                let frame = concat(int_to_hex(n), "\r\n", data, "\r\n");
+                let frame = if al_truthy(st.get(sym(":raw"))) {
+                    data
+                } else {
+                    concat(int_to_hex(n), "\r\n", data, "\r\n")
+                };
                 if st.contains_key(sym(":tls-writer")) {
                     let me: Pid<TlsStreamAns> = self_();
                     let wpid = st.get(sym(":tls-writer"));
@@ -2521,8 +2544,8 @@ pub mod acr_http {
         }
     }
 
-    /// Finish a chunked stream (no terminator on header-only responses) and hand back any TLS state.
-    /// Returns a streamed completion marker map so handlers can return it directly.
+    /// Finish a chunked stream (no terminator on header-only or HTTP/1.0 :raw responses, whose close ends the
+    /// body) and hand back any TLS state. Returns a streamed completion marker map so handlers can return it directly.
     // !caps: (!io !actors)
     pub fn acr_http_stream_end<U, V>(st0: HashMap<Symbol, U>) -> HashMap<Symbol, V> {
         let st = (if (0 == 1) { sym("stream") } else { st0 });
@@ -2546,7 +2569,11 @@ pub mod acr_http {
                     wpid,
                     acr_http::TlsStreamCmd::TlsStreamFinish(
                         me,
-                        (if al_truthy(st.get(sym(":no-body"))) { "" } else { "0\r\n\r\n" })
+                        if (al_truthy(st.get(sym(":no-body"))) || al_truthy(st.get(sym(":raw")))) {
+                            ""
+                        } else {
+                            "0\r\n\r\n"
+                        }
                     )
                 );
                 let __xar_msg = recv_timeout(wait_ms); // recv-match
@@ -2647,7 +2674,11 @@ pub mod acr_http {
                     wpid,
                     acr_http::TlsStreamCmd::TlsStreamFinish(
                         proxy,
-                        (if al_truthy(st.get(sym(":no-body"))) { "" } else { "0\r\n\r\n" })
+                        if (al_truthy(st.get(sym(":no-body"))) || al_truthy(st.get(sym(":raw")))) {
+                            ""
+                        } else {
+                            "0\r\n\r\n"
+                        }
                     )
                 );
                 let __xar_msg = recv(); // recv-match
@@ -2679,7 +2710,7 @@ pub mod acr_http {
             }
         } else if (!al_truthy(st.get(sym(":ok")))) {
             hrec(HashMap::from([(sym(":streamed"), true), (sym(":keep-alive"), None), (sym(":ok"), None)]))
-        } else if al_truthy(st.get(sym(":no-body"))) {
+        } else if (al_truthy(st.get(sym(":no-body"))) || al_truthy(st.get(sym(":raw")))) {
             hrec(HashMap::from([
                 (sym(":streamed"), true),
                 (sym(":keep-alive"), st.get(sym(":keep-alive"))),
@@ -4191,7 +4222,15 @@ pub mod acr_http {
                                 (sym(":body"), al_at(br, 1))
                             ])),
                             if al_truthy((if al_truthy(has_te) { has_te } else { has_cl })) {
-                                (if ((al_at(br, 2)).len() == 0) { should_keep_alive_p(version, headers) } else { None })
+                                if ((al_at(br, 2)).len() == 0) {
+                                    if (!(al_truthy(has_te) && (version == "HTTP/1.0"))) {
+                                        should_keep_alive_p(version, headers)
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
                             } else {
                                 None
                             }

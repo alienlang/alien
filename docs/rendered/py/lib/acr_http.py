@@ -2036,6 +2036,8 @@ def acr_http__tls_stream_proxy_finish(wpid: Pid[AcrHttp__TlsStreamCmd], caller: 
 # For HTTPS requests, only the connection actor may call acr-http-stream-start, passing the unmodified
 # map of the current request (missing or mismatched :tls-owner is refused fail-closed without writing);
 # the returned stream handle may then be written and ended from another actor.
+# RFC 9112 Section 6.1: an HTTP/1.0 request never gets Transfer-Encoding, so its body streams raw and the
+# connection closes to delimit it (:raw), while HTTP/1.1 (and any bare fd) keeps chunked framing.
 # !caps: (!io !actors)
 def acr_http__acr_http_stream_start[A, K, U, V](req_or_fd: A, status: int, headers: dict[K, U] | None) -> dict[str, V]:
     rq = (sym("req") if al_num_eq(0, 1) else req_or_fd)
@@ -2044,6 +2046,11 @@ def acr_http__acr_http_stream_start[A, K, U, V](req_or_fd: A, status: int, heade
     no_body = al_or(
         acr_http__status_no_body_p(status),
         lambda: (al_equal(rq.get(sym(":method")), "HEAD") if al_truthy(is_req) else None)
+    )
+    raw = (
+        (al_bool((not al_truthy(no_body))) and al_equal(rq.get(sym(":version")), "HTTP/1.0"))
+        if al_truthy(is_req)
+        else None
     )
     ka = (
         rq.get(sym(":keep-alive"))
@@ -2058,12 +2065,20 @@ def acr_http__acr_http_stream_start[A, K, U, V](req_or_fd: A, status: int, heade
         else 15000
     )
     hdrs = (headers if mapp(headers) else {})
-    ka_eff = (al_bool((not al_truthy(acr_http__headers_closes_conn_p(hdrs)))) if al_truthy(ka) else None)
+    ka_eff = (
+        (
+            al_bool((not al_truthy(raw))) and
+            al_bool((not al_truthy(acr_http__headers_closes_conn_p(hdrs))))
+        )
+        if al_truthy(ka)
+        else None
+    )
     status_line = acr_http__format_status_line(status)
-    ft = acr_http__format_headers_tracked(hdrs, map_keys(hdrs), [status_line], None, None, None, None, True, True)
+    hdrs_out = (acr_http__strip_framing_loop(hdrs, map_keys(hdrs)) if al_truthy(raw) else hdrs)
+    ft = acr_http__format_headers_tracked(hdrs_out, map_keys(hdrs_out), [status_line], None, None, None, None, True, True)
     h1 = al_at(ft, 0)
     has_conn = al_at(ft, 2)
-    h2 = (h1 if al_truthy(no_body) else cons("transfer-encoding: chunked\r\n", h1))
+    h2 = (h1 if (al_truthy(no_body) or al_truthy(raw)) else cons("transfer-encoding: chunked\r\n", h1))
     h3 = (
         h2
         if al_truthy(has_conn)
@@ -2143,6 +2158,7 @@ def acr_http__acr_http_stream_start[A, K, U, V](req_or_fd: A, status: int, heade
                     sym(":timeout-ms"): tmo,
                     sym(":ok"): ok,
                     sym(":no-body"): no_body,
+                    sym(":raw"): raw,
                     sym(":tls-writer"): wpid,
                     sym(":tls-starter"): me
                 })
@@ -2154,10 +2170,12 @@ def acr_http__acr_http_stream_start[A, K, U, V](req_or_fd: A, status: int, heade
             sym(":keep-alive"): ka_eff,
             sym(":timeout-ms"): tmo,
             sym(":ok"): ok,
-            sym(":no-body"): no_body
+            sym(":no-body"): no_body,
+            sym(":raw"): raw
         })
 
-# Writes one HTTP/1.1 chunked transfer-encoding frame to stream handle st (HTTP or HTTPS), returning t on success.
+# Writes one HTTP/1.1 chunked transfer-encoding frame (raw bytes for an HTTP/1.0 :raw stream) to stream
+# handle st (HTTP or HTTPS), returning t on success.
 # !caps: (!io !actors)
 def acr_http__acr_http_stream_chunk[V](st0: dict[str, V], data: str) -> bool:
     st = (sym("stream") if al_num_eq(0, 1) else st0)
@@ -2169,7 +2187,7 @@ def acr_http__acr_http_stream_chunk[V](st0: dict[str, V], data: str) -> bool:
             return True
         else:
             tmo = st.get(sym(":timeout-ms"))
-            frame = (acr_http__int_to_hex(n) + "\r\n" + data + "\r\n")
+            frame = (data if al_truthy(st.get(sym(":raw"))) else (acr_http__int_to_hex(n) + "\r\n" + data + "\r\n"))
             if (sym(":tls-writer") in st):
                 me: Pid[AcrHttp__TlsStreamAns] = self()
                 wpid = st.get(sym(":tls-writer"))
@@ -2210,8 +2228,8 @@ def acr_http__acr_http_stream_chunk[V](st0: dict[str, V], data: str) -> bool:
                 nw = net.acr_tcp_write_opt(fd, frame, tmo)
                 return (al_bool((not (nw is None))) and al_bool(al_num_eq(nw, al_len(frame))))
 
-# Finish a chunked stream (no terminator on header-only responses) and hand back any TLS state.
-# Returns a streamed completion marker map so handlers can return it directly.
+# Finish a chunked stream (no terminator on header-only or HTTP/1.0 :raw responses, whose close ends the
+# body) and hand back any TLS state. Returns a streamed completion marker map so handlers can return it directly.
 # !caps: (!io !actors)
 def acr_http__acr_http_stream_end[U, V](st0: dict[str, U]) -> dict[str, V]:
     st = (sym("stream") if al_num_eq(0, 1) else st0)
@@ -2228,7 +2246,10 @@ def acr_http__acr_http_stream_end[U, V](st0: dict[str, U]) -> dict[str, V]:
             wait_ms = (tmo if (tmo > 0) else 15000)
             send(
                 wpid,
-                AcrHttp__TlsStreamFinish(me, ("" if al_truthy(st.get(sym(":no-body"))) else "0\r\n\r\n"))
+                AcrHttp__TlsStreamFinish(
+                    me,
+                    ("" if (al_truthy(st.get(sym(":no-body"))) or al_truthy(st.get(sym(":raw")))) else "0\r\n\r\n")
+                )
             )
             __xar_msg = recv_timeout(wait_ms)  # recv-match
             if __xar_msg is None:
@@ -2269,7 +2290,10 @@ def acr_http__acr_http_stream_end[U, V](st0: dict[str, U]) -> dict[str, V]:
             _m = monitor(proxy)
             send(
                 wpid,
-                AcrHttp__TlsStreamFinish(proxy, ("" if al_truthy(st.get(sym(":no-body"))) else "0\r\n\r\n"))
+                AcrHttp__TlsStreamFinish(
+                    proxy,
+                    ("" if (al_truthy(st.get(sym(":no-body"))) or al_truthy(st.get(sym(":raw")))) else "0\r\n\r\n")
+                )
             )
             __xar_msg = recv()  # recv-match
             match __xar_msg:
@@ -2286,7 +2310,7 @@ def acr_http__acr_http_stream_end[U, V](st0: dict[str, U]) -> dict[str, V]:
                     return acr_http__hrec({sym(":streamed"): True, sym(":keep-alive"): None, sym(":ok"): None, sym(":tls-conn"): None})
     elif (not al_truthy(st.get(sym(":ok")))):
         return acr_http__hrec({sym(":streamed"): True, sym(":keep-alive"): None, sym(":ok"): None})
-    elif al_truthy(st.get(sym(":no-body"))):
+    elif (al_truthy(st.get(sym(":no-body"))) or al_truthy(st.get(sym(":raw")))):
         return acr_http__hrec({sym(":streamed"): True, sym(":keep-alive"): st.get(sym(":keep-alive")), sym(":ok"): True})
     else:
         fd = st.get(sym(":fd"))
@@ -3595,7 +3619,11 @@ def acr_http__read_http_response_loop[V](fd: int, buf: str, method: str, timeout
                         }),
                         (
                             (
-                                acr_http__should_keep_alive_p(version, headers)
+                                (
+                                    acr_http__should_keep_alive_p(version, headers)
+                                    if (not (al_truthy(has_te) and al_equal(version, "HTTP/1.0")))
+                                    else None
+                                )
                                 if al_num_eq(al_len(al_at(br, 2)), 0)
                                 else None
                             )

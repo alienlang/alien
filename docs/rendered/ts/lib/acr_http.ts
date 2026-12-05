@@ -2402,6 +2402,8 @@ export namespace acr_http {
    * For HTTPS requests, only the connection actor may call acr-http-stream-start, passing the unmodified
    * map of the current request (missing or mismatched :tls-owner is refused fail-closed without writing);
    * the returned stream handle may then be written and ended from another actor.
+   * RFC 9112 Section 6.1: an HTTP/1.0 request never gets Transfer-Encoding, so its body streams raw and the
+   * connection closes to delimit it (:raw), while HTTP/1.1 (and any bare fd) keeps chunked framing.
    */
   /** @caps (!io !actors) */
   export function acrHttpStreamStart<A, K, U, V>(reqOrFd: A, status: bigint, headers: ReadonlyMap<K, U> | null): ReadonlyMap<string, V> {
@@ -2411,6 +2413,11 @@ export namespace acr_http {
     const noBody = al_or(
       statusNoBodyP(status),
       () => (al_truthy(isReq) ? al_equal(rq.get(sym(":method")), "HEAD") : null)
+    );
+    const raw = (
+      al_truthy(isReq)
+        ? (al_bool((!al_truthy(noBody))) && al_equal(rq.get(sym(":version")), "HTTP/1.0"))
+        : null
     );
     const ka = (
       (al_truthy(isReq) && rq.has(sym(":keep-alive")) && (!al_truthy(statusInterimP(status))))
@@ -2423,12 +2430,17 @@ export namespace acr_http {
         : 15000n
     );
     const hdrs = (mapp(headers) ? headers : new Map());
-    const kaEff = (al_truthy(ka) ? al_bool((!al_truthy(headersClosesConnP(hdrs)))) : null);
+    const kaEff = (
+      al_truthy(ka)
+        ? (al_bool((!al_truthy(raw))) && al_bool((!al_truthy(headersClosesConnP(hdrs)))))
+        : null
+    );
     const statusLine = formatStatusLine(status);
-    const ft = formatHeadersTracked(hdrs, mapKeys(hdrs), [statusLine], null, null, null, null, true, true);
+    const hdrsOut = (al_truthy(raw) ? stripFramingLoop(hdrs, mapKeys(hdrs)) : hdrs);
+    const ft = formatHeadersTracked(hdrsOut, mapKeys(hdrsOut), [statusLine], null, null, null, null, true, true);
     const h1 = al_at(ft, 0n);
     const hasConn = al_at(ft, 2n);
-    const h2 = (al_truthy(noBody) ? h1 : cons("transfer-encoding: chunked\r\n", h1));
+    const h2 = ((al_truthy(noBody) || al_truthy(raw)) ? h1 : cons("transfer-encoding: chunked\r\n", h1));
     const h3 = (
       al_truthy(hasConn)
         ? h2
@@ -2522,6 +2534,7 @@ export namespace acr_http {
             [sym(":timeout-ms"), tmo],
             [sym(":ok"), ok],
             [sym(":no-body"), noBody],
+            [sym(":raw"), raw],
             [sym(":tls-writer"), wpid],
             [sym(":tls-starter"), me]
           ]));
@@ -2535,12 +2548,16 @@ export namespace acr_http {
         [sym(":keep-alive"), kaEff],
         [sym(":timeout-ms"), tmo],
         [sym(":ok"), ok],
-        [sym(":no-body"), noBody]
+        [sym(":no-body"), noBody],
+        [sym(":raw"), raw]
       ]));
     }
   }
 
-  /** Writes one HTTP/1.1 chunked transfer-encoding frame to stream handle st (HTTP or HTTPS), returning t on success. */
+  /**
+   * Writes one HTTP/1.1 chunked transfer-encoding frame (raw bytes for an HTTP/1.0 :raw stream) to stream
+   * handle st (HTTP or HTTPS), returning t on success.
+   */
   /** @caps (!io !actors) */
   export function acrHttpStreamChunk<V>(st0: ReadonlyMap<string, V>, data: string): boolean {
     const st = ((0n === 1n) ? sym("stream") : st0);
@@ -2552,7 +2569,7 @@ export namespace acr_http {
         return true;
       } else {
         const tmo = st.get(sym(":timeout-ms"));
-        const frame = (intToHex(n) + "\r\n" + data + "\r\n");
+        const frame = (al_truthy(st.get(sym(":raw"))) ? data : (intToHex(n) + "\r\n" + data + "\r\n"));
         if (st.has(sym(":tls-writer"))) {
           const me: Pid<TlsStreamAns> = self();
           const wpid = st.get(sym(":tls-writer"));
@@ -2628,8 +2645,8 @@ export namespace acr_http {
   }
 
   /**
-   * Finish a chunked stream (no terminator on header-only responses) and hand back any TLS state.
-   * Returns a streamed completion marker map so handlers can return it directly.
+   * Finish a chunked stream (no terminator on header-only or HTTP/1.0 :raw responses, whose close ends the
+   * body) and hand back any TLS state. Returns a streamed completion marker map so handlers can return it directly.
    */
   /** @caps (!io !actors) */
   export function acrHttpStreamEnd<U, V>(st0: ReadonlyMap<string, U>): ReadonlyMap<string, V> {
@@ -2650,7 +2667,13 @@ export namespace acr_http {
         ]));
       } else if (al_truthy(own)) {
         const waitMs = ((tmo > 0n) ? tmo : 15000n);
-        send(wpid, TlsStreamFinish(me, (al_truthy(st.get(sym(":no-body"))) ? "" : "0\r\n\r\n")));
+        send(
+          wpid,
+          TlsStreamFinish(
+            me,
+            ((al_truthy(st.get(sym(":no-body"))) || al_truthy(st.get(sym(":raw")))) ? "" : "0\r\n\r\n")
+          )
+        );
         const __xar_msg = recvTimeout(waitMs); // recv-match
         if (__xar_msg === null) {
           send(wpid, TlsStreamCancel());
@@ -2749,7 +2772,13 @@ export namespace acr_http {
           null
         );
         const _m = monitor(proxy);
-        send(wpid, TlsStreamFinish(proxy, (al_truthy(st.get(sym(":no-body"))) ? "" : "0\r\n\r\n")));
+        send(
+          wpid,
+          TlsStreamFinish(
+            proxy,
+            ((al_truthy(st.get(sym(":no-body"))) || al_truthy(st.get(sym(":raw")))) ? "" : "0\r\n\r\n")
+          )
+        );
         const __xar_msg = recv(); // recv-match
         if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "TlsStreamProxyFinish")) {
           const from = __xar_msg.from;
@@ -2781,7 +2810,7 @@ export namespace acr_http {
       }
     } else if ((!al_truthy(st.get(sym(":ok"))))) {
       return hrec(new Map([[sym(":streamed"), true], [sym(":keep-alive"), null], [sym(":ok"), null]]));
-    } else if (al_truthy(st.get(sym(":no-body")))) {
+    } else if ((al_truthy(st.get(sym(":no-body"))) || al_truthy(st.get(sym(":raw"))))) {
       return hrec(new Map([
         [sym(":streamed"), true],
         [sym(":keep-alive"), st.get(sym(":keep-alive"))],
@@ -4302,7 +4331,15 @@ export namespace acr_http {
               ])),
               (
                 al_truthy((al_truthy(hasTe) ? hasTe : hasCl))
-                  ? ((al_len(al_at(br, 2n)) === 0n) ? shouldKeepAliveP(version, headers) : null)
+                  ? (
+                    (al_len(al_at(br, 2n)) === 0n)
+                      ? (
+                        (!(al_truthy(hasTe) && al_equal(version, "HTTP/1.0")))
+                          ? shouldKeepAliveP(version, headers)
+                          : null
+                      )
+                      : null
+                  )
                   : null
               )
             );

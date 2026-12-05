@@ -1,5 +1,7 @@
 ;;; tests/acr/t_perf_acr_compile.aln -- ACR compile-speed, tree-shaking, CFG soundness, and delegation test
-;;; Run: ./build/alien --file tests/acr/t_perf_acr_compile.aln
+;;; Run: build/alien-run --lib-dir lib tests/acr/t_perf_acr_compile.aln (make test-acr runs it after run-acr-tests.aln)
+
+(import exp.sh :as sh)
 
 ;; Abort with a descriptive error if ok is falsy.
 (def- assert-ok ((label str) ok)
@@ -89,27 +91,27 @@
       (cat acc "(def- f" (str i) " ((x i64)) -> i64 (fx+ x " (str i) "))\n"))))
 
 ;; Verify post-RA CFG verifier soundness (x86-64 and AArch64 selftests + negative reject fixtures).
-(def- check-cfg-and-rejects () -> bool (!exec)
+(def- check-cfg-and-rejects ((wd str)) -> bool (!exec)
   (let* ((s1 (run-ok "selftest-all" (list "build/alien-compiler" "--call" "xa-acr-selftest-all" "--args" "()")))
          (s2 (run-ok "selftest-a64" (list "build/alien-compiler" "--call" "xa-acr-selftest-a64" "--args" "()"))))
     (assert-ok "selftest-all ok" (str-has-p s1 "acr-selftest-all ok"))
     (assert-ok "selftest-a64 ok" (str-has-p s2 "acr-a64-selftest ok"))
     (run-expect-fail "reject-jit-x64"
-      (list "build/alien" "--acr" "--file" "tests/acr/t08_reject_jit.aln" "--bin" "/tmp/acr-w1-comp-rej-jit-x64"))
+      (list "build/alien" "--acr" "--file" "tests/acr/t08_reject_jit.aln" "--bin" (sh/path-join wd "rej-jit-x64")))
     (run-expect-fail "reject-jit-a64"
       (list "build/alien" "--acr" "--target" "aarch64-linux" "--file" "tests/acr/t08_reject_jit.aln"
-        "--bin" "/tmp/acr-w1-comp-rej-jit-a64"))
+        "--bin" (sh/path-join wd "rej-jit-a64")))
     (run-expect-fail "reject-mmap-x64"
-      (list "build/alien" "--acr" "--file" "tests/acr/t08_reject_mmap_file.aln" "--bin" "/tmp/acr-w1-comp-rej-mmap-x64"))
+      (list "build/alien" "--acr" "--file" "tests/acr/t08_reject_mmap_file.aln" "--bin" (sh/path-join wd "rej-mmap-x64")))
     (run-expect-fail "reject-mmap-a64"
       (list "build/alien" "--acr" "--target" "aarch64-linux" "--file" "tests/acr/t08_reject_mmap_file.aln"
-        "--bin" "/tmp/acr-w1-comp-rej-mmap-a64"))))
+        "--bin" (sh/path-join wd "rej-mmap-a64")))))
 
 ;; Verify parallel user codegen (>= 24 functions) compiles and runs on both x86-64 and AArch64.
-(def- check-par-user-codegen ((qemu str)) -> bool (!fs !exec)
-  (let ((src-path "/tmp/acr-w1-comp-par24.aln")
-        (bin-x64 "/tmp/acr-w1-comp-par24-x64")
-        (bin-a64 "/tmp/acr-w1-comp-par24-a64"))
+(def- check-par-user-codegen ((wd str) (qemu str)) -> bool (!fs !exec)
+  (let ((src-path (sh/path-join wd "par24.aln"))
+        (bin-x64 (sh/path-join wd "par24-x64"))
+        (bin-a64 (sh/path-join wd "par24-a64")))
     (write-file src-path (gen-par-user-src 0 24 ""))
     (run-ok "build-par24-x64" (list "build/alien" "--acr" "--file" src-path "--bin" bin-x64))
     (assert-ok "run-par24-x64" (str-has-p (run-ok "exec-par24-x64" (list bin-x64)) "PAR-USER-OK"))
@@ -120,13 +122,13 @@
       t)))
 
 ;; Verify pre-lowering tree-shaking shrinks actor-only binaries while keeping first-class bclos and par routines intact.
-(def- check-tree-shaking ((qemu str)) -> bool (!fs-ro !exec)
-  (let ((t01-x64 "/tmp/acr-w1-comp-shake-t01-x64")
-        (t01-a64 "/tmp/acr-w1-comp-shake-t01-a64")
-        (t06-x64 "/tmp/acr-w1-comp-shake-t06-x64")
-        (t06-a64 "/tmp/acr-w1-comp-shake-t06-a64")
-        (t15-x64 "/tmp/acr-w1-comp-shake-t15-x64")
-        (t15-a64 "/tmp/acr-w1-comp-shake-t15-a64"))
+(def- check-tree-shaking ((wd str) (qemu str)) -> bool (!fs-ro !exec)
+  (let ((t01-x64 (sh/path-join wd "shake-t01-x64"))
+        (t01-a64 (sh/path-join wd "shake-t01-a64"))
+        (t06-x64 (sh/path-join wd "shake-t06-x64"))
+        (t06-a64 (sh/path-join wd "shake-t06-a64"))
+        (t15-x64 (sh/path-join wd "shake-t15-x64"))
+        (t15-a64 (sh/path-join wd "shake-t15-a64")))
     (run-ok "build-t01-x64" (list "build/alien" "--acr" "--file" "tests/acr/t01_basic_ping_pong.aln" "--bin" t01-x64))
     (run-ok "build-t01-a64"
       (list "build/alien" "--acr" "--target" "aarch64-linux" "--file" "tests/acr/t01_basic_ping_pong.aln" "--bin" t01-a64))
@@ -138,8 +140,10 @@
       (list "build/alien" "--acr" "--target" "aarch64-linux" "--file" "tests/acr/t15_acr_par_future.aln" "--bin" t15-a64))
     ;; Shaken actor-only t01 must stay well below the unshaken 511 KB / 523 KB sizes; the AArch64 images carry no zero
     ;; padding between the code and data segments (a 64 KiB file alignment once cost up to 64 KiB per binary).
-    (assert-ok "t01-x64-shaken-size" (fx< (file-size t01-x64) 450000))
-    (assert-ok "t01-a64-shaken-size" (fx< (file-size t01-a64) 440000))
+    (let ((sx (file-size t01-x64))
+          (sa (file-size t01-a64)))
+      (assert-ok (cat "t01-x64-shaken-size " (str sx) " < 450000") (fx< sx 450000))
+      (assert-ok (cat "t01-a64-shaken-size " (str sa) " < 440000") (fx< sa 440000)))
     (check-a64-elf-layout "t01-a64" t01-a64)
     (check-a64-elf-layout "t06-a64" t06-a64)
     (check-a64-elf-layout "t15-a64" t15-a64)
@@ -155,12 +159,12 @@
       t)))
 
 ;; Verify actor-free stock delegation under --acr and case-folded rejection of SPAWN from delegation.
-(def- check-actor-free-delegation () -> bool (!fs !exec)
-  (let ((af-src "/tmp/acr-w1-comp-actorfree.aln")
-        (af-fp "/tmp/acr-w1-comp-actorfree-fp")
-        (af-no "/tmp/acr-w1-comp-actorfree-no")
-        (up-src "/tmp/acr-w1-comp-upperspawn.aln")
-        (up-bin "/tmp/acr-w1-comp-upperspawn-bin"))
+(def- check-actor-free-delegation ((wd str)) -> bool (!fs !exec)
+  (let ((af-src (sh/path-join wd "actorfree.aln"))
+        (af-fp (sh/path-join wd "actorfree-fp"))
+        (af-no (sh/path-join wd "actorfree-no"))
+        (up-src (sh/path-join wd "upperspawn.aln"))
+        (up-bin (sh/path-join wd "upperspawn-bin")))
     (write-file af-src "(def xa-cli-main () (!io) (print (str (fx+ 20 22))) 0)\n")
     (let* ((o1 (run-ok "build-af-fp" (list "build/alien" "--acr" "--file" af-src "--bin" af-fp)))
            (o2 (run-ok "build-af-no" (list "build/alien" "--acr" "--no-actor-fastpath" "--file" af-src "--bin" af-no)))
@@ -176,13 +180,17 @@
       (assert-ok "upper-spawn-not-delegated" (str-has-p o3 "backend=acr"))
       (assert-ok "upper-spawn-runs" (str-has-p r3 "99")))))
 
-;; Run all ACR compile-speed, codegen, tree-shaking, CFG verifier, and delegation checks.
-(def xa-cli-main () (!io !fs !exec)
+;; Run all ACR compile-speed, codegen, tree-shaking, CFG verifier, and delegation checks inside a private scratch
+;; directory, so concurrent runs from other worktrees never overwrite or measure each other's binaries.
+(def xa-cli-main () (!io !fs !exec !try)
   (let ((qemu (find-qemu-a64)))
-    (check-cfg-and-rejects)
-    (check-par-user-codegen qemu)
-    (check-tree-shaking qemu)
-    (check-actor-free-delegation)
+    (assert-ok "every check returned t"
+      (sh/with-temp-dir "acr-perf-compile"
+        (lambda ((wd str)) -> bool
+          (and (check-cfg-and-rejects wd)
+               (check-par-user-codegen wd qemu)
+               (check-tree-shaking wd qemu)
+               (check-actor-free-delegation wd)))))
     (print (cat "PASS t_perf_acr_compile: cfg=ok par24=ok shake=ok delegation=ok qemu_a64="
                 (if (fx> (len qemu) 0) "yes" "skip")))
     0))
