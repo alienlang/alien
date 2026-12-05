@@ -76,21 +76,30 @@ static uint8_t *slurp(const char *path, size_t *out_len) {
     return b;
 }
 
-static int build_viewport_amev(uint8_t *buf, size_t cap, uint32_t view_epoch,
-                               uint32_t frame_seq, uint32_t measure_env_gen) {
+static int build_viewport_amev_ex(uint8_t *buf, size_t cap, uint16_t flags,
+                                  uint32_t view_epoch, uint32_t frame_seq,
+                                  int64_t scale_q4, int32_t w_q4, int32_t h_q4,
+                                  uint32_t measure_env_gen) {
     AmEvRec r;
     memset(&r, 0, sizeof(r));
     r.kind = AM_EV_VIEWPORT;
-    r.arg0 = AM_SCALE_Q4_MIN;
-    r.arg1 = 1024 * AM_Q4_UNIT;
-    r.arg2 = 768 * AM_Q4_UNIT;
+    r.arg0 = scale_q4;
+    r.arg1 = w_q4;
+    r.arg2 = h_q4;
     r.arg3 = 0;
     r.arg4 = 0;
     r.aux_seq = measure_env_gen;
-    int h = am_amev_write_header(buf, cap, 0, view_epoch, frame_seq, 1);
+    int h = am_amev_write_header(buf, cap, flags, view_epoch, frame_seq, 1);
     if (h < 0) return h;
     int rc = am_amev_write_record(buf + h, cap - (size_t)h, &r);
     return rc < 0 ? rc : h + rc;
+}
+
+static int build_viewport_amev(uint8_t *buf, size_t cap, uint32_t view_epoch,
+                               uint32_t frame_seq, uint32_t measure_env_gen) {
+    return build_viewport_amev_ex(buf, cap, 0, view_epoch, frame_seq,
+                                  AM_SCALE_Q4_MIN, 1024 * AM_Q4_UNIT, 768 * AM_Q4_UNIT,
+                                  measure_env_gen);
 }
 
 static int build_tap_amev(uint8_t *buf, size_t cap, uint32_t view_epoch,
@@ -251,6 +260,35 @@ static int step_commit_and_dump(AmApp *app, const uint8_t *amev, size_t n,
     return AM_OK;
 }
 
+static int parity_frame_bufs(AmApp *vm, AmApp *aot, const uint8_t *amev, size_t n,
+                             uint8_t *vm_patch, uint8_t *aot_patch, const char *label) {
+    uint32_t vm_len = 0, aot_len = 0;
+    int rc1 = step_commit_and_dump(vm, amev, n, vm_patch, &vm_len);
+    int rc2 = step_commit_and_dump(aot, amev, n, aot_patch, &aot_len);
+    if (rc1 != AM_OK || rc2 != AM_OK) {
+        char buf[128];
+        snprintf(buf, sizeof(buf), "step/commit rc1=%d rc2=%d", rc1, rc2);
+        fail(label, buf);
+        return 1;
+    }
+    if (vm_len != aot_len) {
+        char buf[128];
+        snprintf(buf, sizeof(buf), "patch_len differs vm=%u aot=%u", vm_len, aot_len);
+        fail(label, buf);
+        return 1;
+    }
+    if (memcmp(vm_patch, aot_patch, vm_len) != 0) {
+        uint32_t i = 0;
+        while (i < vm_len && vm_patch[i] == aot_patch[i]) ++i;
+        char buf[128];
+        snprintf(buf, sizeof(buf), "byte diff at offset %u (len=%u vm=0x%02x aot=0x%02x)",
+                 i, vm_len, (unsigned)vm_patch[i], (unsigned)aot_patch[i]);
+        fail(label, buf);
+        return 1;
+    }
+    return 0;
+}
+
 static int parity_frame(AmApp *vm, AmApp *aot, const uint8_t *amev, size_t n,
                         const char *label) {
     /* Heap-allocate 1 MiB buffers so a 2-level nested parity test does not
@@ -262,35 +300,158 @@ static int parity_frame(AmApp *vm, AmApp *aot, const uint8_t *amev, size_t n,
         fail(label, "alloc 1 MiB patch buffer failed");
         return 1;
     }
-    uint32_t vm_len = 0, aot_len = 0;
-    int rc1 = step_commit_and_dump(vm, amev, n, vm_patch, &vm_len);
-    int rc2 = step_commit_and_dump(aot, amev, n, aot_patch, &aot_len);
-    if (rc1 != AM_OK || rc2 != AM_OK) {
-        char buf[128];
-        snprintf(buf, sizeof(buf), "step/commit rc1=%d rc2=%d", rc1, rc2);
-        fail(label, buf);
-        free(vm_patch); free(aot_patch);
-        return 1;
-    }
-    if (vm_len != aot_len) {
-        char buf[128];
-        snprintf(buf, sizeof(buf), "patch_len differs vm=%u aot=%u", vm_len, aot_len);
-        fail(label, buf);
-        free(vm_patch); free(aot_patch);
-        return 1;
-    }
-    if (memcmp(vm_patch, aot_patch, vm_len) != 0) {
-        uint32_t i = 0;
-        while (i < vm_len && vm_patch[i] == aot_patch[i]) ++i;
-        char buf[128];
-        snprintf(buf, sizeof(buf), "byte diff at offset %u (len=%u vm=0x%02x aot=0x%02x)",
-                 i, vm_len, (unsigned)vm_patch[i], (unsigned)aot_patch[i]);
-        fail(label, buf);
-        free(vm_patch); free(aot_patch);
-        return 1;
-    }
+    int rc = parity_frame_bufs(vm, aot, amev, n, vm_patch, aot_patch, label);
     free(vm_patch); free(aot_patch);
-    return 0;
+    return rc;
+}
+
+static uint32_t fuzz_xorshift32(uint64_t *rng, uint32_t bound) {
+    uint64_t x = *rng;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *rng = x;
+    return (uint32_t)(x % bound);
+}
+
+/* 520 randomized differential turns across AMBC VM vs Release AOT:
+ *   - 160 randomized counter turns (taps + viewport resizes + scale 1x..8x resets)
+ *   - 260 randomized pulse_feed turns (deep scrolls, jumps, velocities, scale/viewport changes)
+ *   - 100 randomized edge-fixture turns (taps + viewport resizes + scale resets)
+ */
+static void check_randomized_vm_aot_fuzz(const char *dir) {
+    uint8_t *vm_patch = (uint8_t *)malloc(1024U * 1024U);
+    uint8_t *aot_patch = (uint8_t *)malloc(1024U * 1024U);
+    if (!vm_patch || !aot_patch) {
+        free(vm_patch); free(aot_patch);
+        fail("vm_aot_fuzz_520", "alloc patch buffers failed");
+        return;
+    }
+    uint64_t rng = UINT64_C(0x517cc1b727220a95);
+    uint8_t buf[256];
+
+    /* 1. 160 randomized counter turns */
+    {
+        AmApp *vm = make_app_vm(dir, "app_counter.ambc", 0U);
+        AmApp *aot = make_app_aot(&counter_vtable, 0U);
+        if (!vm || !aot) {
+            fail("vm_aot_fuzz_counter", "create failed");
+            if (vm) am_app_destroy(vm);
+            if (aot) am_app_destroy(aot);
+            free(vm_patch); free(aot_patch);
+            return;
+        }
+        uint32_t env_gen = 1U;
+        int n = build_viewport_amev_ex(buf, sizeof(buf), 0, 0, 0, 16, 320 * 16, 640 * 16, env_gen);
+        parity_frame_bufs(vm, aot, buf, (size_t)n, vm_patch, aot_patch, "fuzz_counter_boot");
+        for (int i = 0; i < 160; ++i) {
+            uint32_t ep = am_app_committed_view_epoch(vm);
+            uint32_t fs = am_app_committed_frame_seq(vm);
+            if (fuzz_xorshift32(&rng, 5U) == 0U) {
+                env_gen++;
+                int64_t scale = 16 + (int64_t)fuzz_xorshift32(&rng, 113U);
+                int32_t w = (240 + (int32_t)fuzz_xorshift32(&rng, 600U)) * 16;
+                int32_t h = (320 + (int32_t)fuzz_xorshift32(&rng, 900U)) * 16;
+                n = build_viewport_amev_ex(buf, sizeof(buf), AM_EV_FLAG_REQUEST_RESET,
+                                           ep, fs, scale, w, h, env_gen);
+            } else {
+                n = build_tap_amev(buf, sizeof(buf), ep, fs, 3U, 1U);
+            }
+            if (parity_frame_bufs(vm, aot, buf, (size_t)n, vm_patch, aot_patch, "fuzz_counter") != 0) break;
+        }
+        am_app_destroy(vm);
+        am_app_destroy(aot);
+    }
+
+    /* 2. 260 randomized pulse_feed turns (10,000 items, deep offsets & variable scales 1x..8x) */
+    {
+        AmApp *vm = make_app_vm(dir, "app_pulse.ambc", 0U);
+        AmApp *aot = make_app_aot(&pulse_vtable, 0U);
+        if (!vm || !aot) {
+            fail("vm_aot_fuzz_pulse", "create failed");
+            if (vm) am_app_destroy(vm);
+            if (aot) am_app_destroy(aot);
+            free(vm_patch); free(aot_patch);
+            return;
+        }
+        uint32_t env_gen = 1U;
+        uint32_t sample_seq = 0U;
+        int32_t vp_h = 640 * 16;
+        int n = build_viewport_amev_ex(buf, sizeof(buf), 0, 0, 0, 16, 360 * 16, vp_h, env_gen);
+        parity_frame_bufs(vm, aot, buf, (size_t)n, vm_patch, aot_patch, "fuzz_pulse_boot");
+        for (int i = 0; i < 260; ++i) {
+            uint32_t ep = am_app_committed_view_epoch(vm);
+            uint32_t fs = am_app_committed_frame_seq(vm);
+            if (fuzz_xorshift32(&rng, 12U) == 0U) {
+                env_gen++;
+                int64_t scale = 16 + (int64_t)fuzz_xorshift32(&rng, 113U);
+                int32_t w = (280 + (int32_t)fuzz_xorshift32(&rng, 520U)) * 16;
+                vp_h = (320 + (int32_t)fuzz_xorshift32(&rng, 640U)) * 16;
+                n = build_viewport_amev_ex(buf, sizeof(buf), AM_EV_FLAG_REQUEST_RESET,
+                                           ep, fs, scale, w, vp_h, env_gen);
+            } else {
+                sample_seq++;
+                int64_t max_y = 10000LL * 640LL - (int64_t)vp_h;
+                int64_t y = (int64_t)fuzz_xorshift32(&rng, (uint32_t)(max_y > 0 ? max_y : 1));
+                int32_t vel = (int32_t)fuzz_xorshift32(&rng, 8192U) - 4096;
+                AmEvRec r;
+                memset(&r, 0, sizeof(r));
+                r.kind = AM_EV_SCROLL;
+                r.target_node_id = 1U;
+                r.handler_id = 10U;
+                r.arg0 = y;
+                r.arg1 = vp_h;
+                r.arg2 = vel;
+                r.arg3 = (int32_t)ep;
+                r.arg3_u = ep;
+                r.arg4 = 0;
+                r.arg4_u = 0;
+                r.aux_seq = sample_seq;
+                int h = am_amev_write_header(buf, sizeof(buf), 0, ep, fs, 1);
+                int rr = am_amev_write_record(buf + h, sizeof(buf) - (size_t)h, &r);
+                n = (h < 0 || rr < 0) ? -1 : h + rr;
+            }
+            if (n < 0 || parity_frame_bufs(vm, aot, buf, (size_t)n, vm_patch, aot_patch, "fuzz_pulse") != 0) break;
+        }
+        am_app_destroy(vm);
+        am_app_destroy(aot);
+    }
+
+    /* 3. 100 randomized edge-fixture turns */
+    {
+        AmApp *vm = make_app_vm(dir, "app_edge.ambc", 0U);
+        AmApp *aot = make_app_aot(&edge_vtable, 0U);
+        if (!vm || !aot) {
+            fail("vm_aot_fuzz_edge", "create failed");
+            if (vm) am_app_destroy(vm);
+            if (aot) am_app_destroy(aot);
+            free(vm_patch); free(aot_patch);
+            return;
+        }
+        uint32_t env_gen = 1U;
+        int n = build_viewport_amev_ex(buf, sizeof(buf), 0, 0, 0, 16, 400 * 16, 600 * 16, env_gen);
+        parity_frame_bufs(vm, aot, buf, (size_t)n, vm_patch, aot_patch, "fuzz_edge_boot");
+        for (int i = 0; i < 100; ++i) {
+            uint32_t ep = am_app_committed_view_epoch(vm);
+            uint32_t fs = am_app_committed_frame_seq(vm);
+            if (fuzz_xorshift32(&rng, 4U) == 0U) {
+                env_gen++;
+                int64_t scale = 16 + (int64_t)fuzz_xorshift32(&rng, 113U);
+                int32_t w = (240 + (int32_t)fuzz_xorshift32(&rng, 600U)) * 16;
+                int32_t h = (320 + (int32_t)fuzz_xorshift32(&rng, 600U)) * 16;
+                n = build_viewport_amev_ex(buf, sizeof(buf), AM_EV_FLAG_REQUEST_RESET,
+                                           ep, fs, scale, w, h, env_gen);
+            } else {
+                n = build_tap_amev(buf, sizeof(buf), ep, fs, 3U, 1U);
+            }
+            if (parity_frame_bufs(vm, aot, buf, (size_t)n, vm_patch, aot_patch, "fuzz_edge") != 0) break;
+        }
+        am_app_destroy(vm);
+        am_app_destroy(aot);
+    }
+
+    free(vm_patch);
+    free(aot_patch);
 }
 
 static int check_parity_app(const char *label, const char *ambc,
@@ -657,6 +818,8 @@ int main(int argc, char **argv) {
     check_parity_app("parity_pulse", "app_pulse.ambc", &pulse_vtable, dir, 0, 60, 1, 0);
     /* Edge case fixture: embedded-NUL strings, match, vec/list, str ops. */
     check_parity_app("parity_edge", "app_edge.ambc", &edge_vtable, dir, 3, 0, 0, 0);
+    /* 520 randomized VM vs AOT differential turns across counter, pulse_feed, edge. */
+    check_randomized_vm_aot_fuzz(dir);
 
     /* Metered safety traps on the AMBC VM side (baseline). */
     check_trap_ambc("trap_inftail_vm", "app_inftail.ambc", dir, AM_ERR_FUEL);
