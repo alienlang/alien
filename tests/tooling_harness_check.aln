@@ -20,8 +20,8 @@
 
 ;; Exercise malformed flags and ensure a caller-owned scratch directory is never removed.
 (def- tr-clauses (root work runner) (!io !fs !exec)
-  (let* ((render (sh/path-join root "scripts/render-src.aln"))
-         (docs (sh/path-join root "scripts/update-bench-docs.aln"))
+  (let* ((render (sh/path-join root "tools/scripts/render-src.aln"))
+         (docs (sh/path-join root "tools/scripts/update-bench-docs.aln"))
          (selftest (sh/path-join root "build/alien-test"))
          (empty (sh/path-join work "empty cwd"))
          (parent (sh/path-join work "existing work"))
@@ -71,9 +71,9 @@
                       "mkdir -p lib/exp; for f in str cli sh testkit; do : > lib/exp/$f.aln; done"
                       "for f in xa_cli xa_self_test xa_xao_linker xa_eval_ext xa_air_eval xa_opt xa_lean xa_verify xa_render xa_fuzz xa_ir_verify xa_fmt xa_run_tests; do : > tools/$f.aln; done"
                       "env -u MAKEFLAGS -u MFLAGS make -n NO_RENDER=0 all render-src > plan"
-                      "test \"$(grep -c '/scripts/render-src.aln' plan)\" = 1"
+                      "test \"$(grep -c '/tools/scripts/render-src.aln' plan)\" = 1"
                       "env -u MAKEFLAGS -u MFLAGS make -n NO_RENDER=1 all > plan"
-                      "if grep -q '/scripts/render-src.aln' plan; then exit 1; fi"
+                      "if grep -q '/tools/scripts/render-src.aln' plan; then exit 1; fi"
                       "echo 'tooling build fixtures OK'")
                 "\n"))
          (r (sh/exec-cmd (list "/bin/sh" "-c" cmd "sh" root work) "")))

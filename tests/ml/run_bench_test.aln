@@ -147,7 +147,7 @@
 (def- test-docs-updater-hook ((repo str) (dir str) (json str) (stage str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((fake-repo (sh/path-join dir "fake-repo"))
          (fake-ml (sh/path-join fake-repo "bench/ml"))
-         (fake-scripts (sh/path-join fake-repo "scripts"))
+         (fake-scripts (sh/path-join fake-repo "tools/scripts"))
          (fake-runner (sh/path-join fake-ml "run_bench.aln"))
          (fake-updater (sh/path-join fake-scripts "update-bench-docs.aln"))
          (fake-results (sh/path-join fake-ml "results.json"))

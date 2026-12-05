@@ -42,7 +42,7 @@ Compiled Alien binaries and the compiler itself require **only the Linux kernel*
 
 ### 40-Module Source Layout (`src/`)
 
-The compiler source is organized into **40 modular `.aln` files** (29 core modules plus 11 opt-in ACR modules) listed in `COMPILER_MODULES` in [`../Makefile`](../Makefile) and concatenated in dependency order (the order below) into [`src/xa_compiler_all.aln`](../src/xa_compiler_all.aln) via `make assemble` (or `build/alien --assemble src`). All compiler modules must remain **Stage-0 compliant** (`def`, `let`/`let*`, `->>`, `cond`, zero non-tail direct self-recursion, `xa-` namespace prefix, no sibling collisions) so they remain cold-bootstrappable through [`bootstrap/stage0_vm.c`](../bootstrap/stage0_vm.c).
+The compiler source is organized into **40 modular `.aln` files** (29 core modules plus 11 opt-in ACR modules) listed in `COMPILER_MODULES` in [`../Makefile`](../Makefile) and concatenated in dependency order (the order below) into [`src/xa_compiler_all.aln`](../src/xa_compiler_all.aln) via `make assemble` (or `build/alien --assemble src`). All compiler modules must remain **Stage-0 compliant** (`def`, `let`/`let*`, `->>`, `cond`, zero non-tail direct self-recursion, `xa-` namespace prefix, no sibling collisions) so they remain cold-bootstrappable through [`tools/bootstrap/stage0_vm.c`](../tools/bootstrap/stage0_vm.c).
 
 | Role | Module | Responsibility |
 |---|---|---|
@@ -88,7 +88,7 @@ The compiler source is organized into **40 modular `.aln` files** (29 core modul
 On a fresh Linux x86-64 host with no prebuilt `build/alien-compiler`, a single cold bootstrap builds the full self-hosted chain:
 
 ```text
-bootstrap/stage0_vm.c  (C11 + libm, one-time)
+tools/bootstrap/stage0_vm.c  (C11 + libm, one-time)
         │  make bootstrap
         ▼
   Stage-1 native ELF64   (built by Stage-0 VM from src/xa_compiler_all.aln)
@@ -105,7 +105,7 @@ bootstrap/stage0_vm.c  (C11 + libm, one-time)
 - After Stage-1 exists, `gcc`, `as`, `ld`, `libc`, and Python are never used to compile the compiler or tools.
 - **Stage-0 compliance gate (`alien-test` Phase 0)**: scans every compiler defun and checks that the 40 modules concatenate to exactly `src/xa_compiler_all.aln` (`40-mod==all`) and that the embedded stdlib matches its source (`stdlib==embed`), with zero non-tail direct self-recursion, every definition in the `xa-` namespace, and no name collisions with the tool sources in `tools/`.
 - **Macro expansion under Stage-0**: the compiler's own `defmacro`s expand through the same sandboxed walker during the cold bootstrap. [`xa-umac-scratch-caps`](../src/xa_comp_mod.aln#L5808) passes the non-forgeable `xa-macro-scratch-caps` vector (its only effect: the scratch compile drops `--strict-types`) on native hosts and `"none"` on the Stage-0 VM, whose interpreted `xa-jit-sandbox` accepts only caps strings and never type-checks; [`xa-umac-stage0-host-p`](../src/xa_comp_mod.aln#L5803) tells them apart by the VM's 2-slot `xa-jit-sandbox-stats` results.
-- **Stage-0 C VM & Phase 0 full typing/effect syntax**: Both [`bootstrap/stage0_vm.c`](../bootstrap/stage0_vm.c) and Phase 0 of `alien-test` support `(type ...)` aliases, explicit function-level type and effect parameters `(def (name a b !e) ...)`, 3-arg `(fn (A ...) R eff)`, nullable `(? T)`, fixed-arity `(tuple ...)`, parameterized `(future T)`, `(values ...)`, typed `lambda` (params + `-> RetType`) and typed `bind`/`mv-let` binders (rejecting `!` unique annotations on `lambda`/`bind`), parameterized containers (`(vec T)`, `(list T)`, `(pvec T)`, `(map K V)`, `(!vec T)`, `(!map K V)`), and typed `let`/`let*` annotations so compiler modules ([`src/`](../src/)) can adopt them while remaining cold-bootstrappable.
+- **Stage-0 C VM & Phase 0 full typing/effect syntax**: Both [`tools/bootstrap/stage0_vm.c`](../tools/bootstrap/stage0_vm.c) and Phase 0 of `alien-test` support `(type ...)` aliases, explicit function-level type and effect parameters `(def (name a b !e) ...)`, 3-arg `(fn (A ...) R eff)`, nullable `(? T)`, fixed-arity `(tuple ...)`, parameterized `(future T)`, `(values ...)`, typed `lambda` (params + `-> RetType`) and typed `bind`/`mv-let` binders (rejecting `!` unique annotations on `lambda`/`bind`), parameterized containers (`(vec T)`, `(list T)`, `(pvec T)`, `(map K V)`, `(!vec T)`, `(!map K V)`), and typed `let`/`let*` annotations so compiler modules ([`src/`](../src/)) can adopt them while remaining cold-bootstrappable.
 
 ### Typechecker & Frontend Pipeline
 
