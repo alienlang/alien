@@ -541,6 +541,277 @@
          (err "invalid bool literal payload: expected 0 or 1")))
       (t (err (cat "invalid literal type: " (str ty))))))
 
+  ;; Verifies an e-unop node and threads uniformity and state.
+  (def- verify-expr-unop ((ctx VerifyCtx) (st VerifyState) (n i64) (e any)) -> (pair sym any)
+    (verify-arity n 4 "e-unop"
+      (let ((ty (nth 1 e))
+            (op (nth 2 e))
+            (a (nth 3 e)))
+        (if (or (not (symbolp op)) (not (ir/unop-valid-p op)))
+          (err (cat "invalid unop: " (str op)))
+          (let ((ra (verify-expr ctx st a)))
+            (if (not (ok-p ra))
+              ra
+              (let* ((ta (nth 0 (cdr ra)))
+                     (ua (nth 1 (cdr ra)))
+                     (st1 (nth 2 (cdr ra)))
+                     (tc (check-unop-ty op ty ta)))
+                (if (not (ok-p tc))
+                  tc
+                  (ok (list ty ua st1))))))))))
+
+  ;; Verifies an e-binop node and threads uniformity and state.
+  (def- verify-expr-binop ((ctx VerifyCtx) (st VerifyState) (n i64) (e any)) -> (pair sym any)
+    (verify-arity n 5 "e-binop"
+      (let ((ty (nth 1 e))
+            (op (nth 2 e))
+            (a (nth 3 e))
+            (b (nth 4 e)))
+        (if (or (not (symbolp op)) (not (ir/binop-valid-p op)))
+          (err (cat "invalid binop: " (str op)))
+          (let ((ra (verify-expr ctx st a)))
+            (if (not (ok-p ra))
+              ra
+              (let* ((ta (nth 0 (cdr ra)))
+                     (ua (nth 1 (cdr ra)))
+                     (st1 (nth 2 (cdr ra)))
+                     (rb (verify-expr ctx st1 b)))
+                (if (not (ok-p rb))
+                  rb
+                  (let* ((tb (nth 0 (cdr rb)))
+                         (ub (nth 1 (cdr rb)))
+                         (st2 (nth 2 (cdr rb)))
+                         (tc (check-binop-ty op ty ta tb)))
+                    (if (not (ok-p tc))
+                      tc
+                      (ok (list ty (and ua ub) st2))))))))))))
+
+  ;; Verifies an e-fma node and checks all operand types match its float result type.
+  (def- verify-expr-fma ((ctx VerifyCtx) (st VerifyState) (n i64) (e any)) -> (pair sym any)
+    (verify-arity n 5 "e-fma"
+      (let ((ty (nth 1 e))
+            (a (nth 2 e))
+            (b (nth 3 e))
+            (c (nth 4 e)))
+        (if (not (ir/float-ty-p ty))
+          (err (cat "e-fma requires float type, got " (str ty)))
+          (let ((ra (verify-expr ctx st a)))
+            (if (not (ok-p ra))
+              ra
+              (let* ((ta (nth 0 (cdr ra)))
+                     (ua (nth 1 (cdr ra)))
+                     (st1 (nth 2 (cdr ra)))
+                     (rb (verify-expr ctx st1 b)))
+                (if (not (ok-p rb))
+                  rb
+                  (let* ((tb (nth 0 (cdr rb)))
+                         (ub (nth 1 (cdr rb)))
+                         (st2 (nth 2 (cdr rb)))
+                         (rc (verify-expr ctx st2 c)))
+                    (if (not (ok-p rc))
+                      rc
+                      (let ((tc (nth 0 (cdr rc)))
+                            (uc (nth 1 (cdr rc)))
+                            (st3 (nth 2 (cdr rc))))
+                        (if (and (eq ta ty) (eq tb ty) (eq tc ty))
+                          (ok (list ty (and ua ub uc) st3))
+                          (err (cat "e-fma operand type mismatch for " (str ty)))))))))))))))
+
+  ;; Verifies an e-cast node and rejects invalid bool/float conversions.
+  (def- verify-expr-cast ((ctx VerifyCtx) (st VerifyState) (n i64) (e any)) -> (pair sym any)
+    (verify-arity n 4 "e-cast"
+      (let ((ty (nth 1 e))
+            (src-ty (nth 2 e))
+            (a (nth 3 e)))
+        (cond
+          ((or (not (ir/scalar-ty-p ty)) (not (ir/scalar-ty-p src-ty)))
+           (err (cat "invalid e-cast types: " (str src-ty) " -> " (str ty))))
+          ((or (and (eq src-ty 'bool) (ir/float-ty-p ty))
+               (and (ir/float-ty-p src-ty) (eq ty 'bool)))
+           (err (cat "invalid cast between bool and float: "
+                     (str src-ty) " -> " (str ty))))
+          (t
+           (let ((ra (verify-expr ctx st a)))
+             (if (not (ok-p ra))
+               ra
+               (let ((ta (nth 0 (cdr ra)))
+                     (ua (nth 1 (cdr ra)))
+                     (st1 (nth 2 (cdr ra))))
+                 (if (not (eq ta src-ty))
+                   (err (cat "e-cast source type mismatch: declared "
+                             (str src-ty) ", got " (str ta)))
+                   (ok (list ty ua st1)))))))))))
+
+  ;; Verifies an e-select node, requiring a bool condition and matching branch types.
+  (def- verify-expr-select ((ctx VerifyCtx) (st VerifyState) (n i64) (e any)) -> (pair sym any)
+    (verify-arity n 5 "e-select"
+      (let ((ty (nth 1 e))
+            (ce (nth 2 e))
+            (te (nth 3 e))
+            (fe (nth 4 e)))
+        (if (not (ir/scalar-ty-p ty))
+          (err (cat "invalid e-select type: " (str ty)))
+          (let ((rc (verify-expr ctx st ce)))
+            (if (not (ok-p rc))
+              rc
+              (let* ((tc (nth 0 (cdr rc)))
+                     (uc (nth 1 (cdr rc)))
+                     (st1 (nth 2 (cdr rc))))
+                (if (not (eq tc 'bool))
+                  (err (cat "e-select condition must be bool, got " (str tc)))
+                  (let ((rt (verify-expr ctx st1 te)))
+                    (if (not (ok-p rt))
+                      rt
+                      (let* ((tt (nth 0 (cdr rt)))
+                             (ut (nth 1 (cdr rt)))
+                             (st2 (nth 2 (cdr rt)))
+                             (rf (verify-expr ctx st2 fe)))
+                        (if (not (ok-p rf))
+                          rf
+                          (let ((tf (nth 0 (cdr rf)))
+                                (uf (nth 1 (cdr rf)))
+                                (st3 (nth 2 (cdr rf))))
+                            (if (and (eq tt ty) (eq tf ty))
+                              (ok (list ty (and uc ut uf) st3))
+                              (err (cat "e-select branch type mismatch for "
+                                        (str ty)))))))))))))))))
+
+  ;; Verifies an e-load-global node, checking address space, i64 index, and alias rules.
+  (def- verify-expr-load-global ((ctx VerifyCtx) (st VerifyState) (n i64) (e any)) -> (pair sym any)
+    (verify-arity n 4 "e-load-global"
+      (let ((ty (nth 1 e))
+            (sname (nth 2 e))
+            (idx-e (nth 3 e))
+            (pmap (verifyctx-pmap ctx))
+            (smap (verifyctx-smap ctx)))
+        (cond
+          ((not (stringp sname))
+           (err "e-load-global slice name must be a string"))
+          ((has smap sname)
+           (err (cat "address-space mismatch: cannot load shared memory "
+                     sname " with global load")))
+          ((not (has pmap sname))
+           (err (cat "e-load-global unknown global slice: " sname)))
+          (t
+           (let ((p (get pmap sname)))
+             (cond
+               ((not (slice-param-p p))
+                (err (cat "e-load-global target is not a slice: " sname)))
+               ((not (eq ty (ir/girparam-elem-ty p)))
+                (err (cat "e-load-global type mismatch on " sname ": expected "
+                          (str (ir/girparam-elem-ty p)) ", got " (str ty))))
+               (t
+                (let ((ri (verify-expr ctx st idx-e)))
+                  (if (not (ok-p ri))
+                    ri
+                    (let* ((ti (nth 0 (cdr ri)))
+                           (ui (nth 1 (cdr ri)))
+                           (st1 (nth 2 (cdr ri))))
+                      (if (not (eq ti 'i64))
+                        (err (cat "global load index on " sname
+                                  " must be i64, got " (str ti)))
+                        (let* ((is-aliased-ro (has (verifyctx-aliased-ro ctx) sname))
+                               (is-aliased (or is-aliased-ro (has (verifyctx-aliased-mut ctx) sname)))
+                               (unif (and (eq (ir/girparam-kind p) 'slice-ro)
+                                          (not is-aliased-ro)
+                                          ui)))
+                          (if is-aliased
+                            (let ((ra (check-and-record-alias-idx st1 sname idx-e)))
+                              (if (not (ok-p ra))
+                                ra
+                                (ok (list ty unif (cdr ra)))))
+                            (ok (list ty unif st1))))))))))))))))
+
+  ;; Verifies an e-load-shared node, checking cp.async completion, address space, and i32 index.
+  (def- verify-expr-load-shared ((ctx VerifyCtx) (st VerifyState) (n i64) (e any)) -> (pair sym any)
+    (verify-arity n 4 "e-load-shared"
+      (let ((ty (nth 1 e))
+            (aname (nth 2 e))
+            (idx-e (nth 3 e))
+            (pmap (verifyctx-pmap ctx))
+            (smap (verifyctx-smap ctx)))
+        (cond
+          ((verifystate-cp-async-pending st)
+           (err "cp-async requires cp-async-commit and cp-async-wait 0 before sync or shared memory access"))
+          ((not (stringp aname))
+           (err "e-load-shared array name must be a string"))
+          ((has pmap aname)
+           (err (cat "address-space mismatch: cannot load global/scalar param "
+                     aname " with shared load")))
+          ((not (has smap aname))
+           (err (cat "e-load-shared unknown shared array: " aname)))
+          (t
+           (let ((s (get smap aname)))
+             (if (not (eq ty (ir/girsmem-elem-ty s)))
+               (err (cat "e-load-shared type mismatch on " aname ": expected "
+                         (str (ir/girsmem-elem-ty s)) ", got " (str ty)))
+               (let ((ri (verify-expr ctx st idx-e)))
+                 (if (not (ok-p ri))
+                   ri
+                   (let* ((ti (nth 0 (cdr ri)))
+                          (ui (nth 1 (cdr ri)))
+                          (st1 (nth 2 (cdr ri))))
+                     (if (not (eq ti 'i32))
+                       (err (cat "shared load index on " aname
+                                 " must be i32, got " (str ti)))
+                       (let ((unif (and ui (not (has (verifystate-dirty-smem st1) aname)))))
+                         (ok (list ty unif st1))))))))))))))
+
+  ;; Verifies an e-atomic-add expression on a mutable global slice.
+  (def- verify-expr-atomic-add ((ctx VerifyCtx) (st VerifyState) (n i64) (e any)) -> (pair sym any)
+    (verify-arity n 5 "e-atomic-add"
+      (let ((ty (nth 1 e))
+            (sname (nth 2 e))
+            (idx-e (nth 3 e))
+            (val-e (nth 4 e))
+            (pmap (verifyctx-pmap ctx))
+            (smap (verifyctx-smap ctx)))
+        (cond
+          ((not (stringp sname))
+           (err "e-atomic-add slice name must be a string"))
+          ((has smap sname)
+           (err (cat "address-space mismatch: atomic-add targets global memory, not shared "
+                     sname)))
+          ((not (has pmap sname))
+           (err (cat "e-atomic-add unknown global slice: " sname)))
+          (t
+           (let ((p (get pmap sname)))
+             (cond
+               ((not (eq (ir/girparam-kind p) 'slice-mut))
+                (err (cat "atomic-add requires mutable global slice, got "
+                          sname " (" (str (ir/girparam-kind p)) ")")))
+               ((not (atomic-shfl-ty-p ty))
+                (err (cat "atomic-add requires f32, i32, or u32, got " (str ty))))
+               ((not (eq ty (ir/girparam-elem-ty p)))
+                (err (cat "atomic-add type mismatch on " sname ": expected "
+                          (str (ir/girparam-elem-ty p)) ", got " (str ty))))
+               (t
+                (let ((ri (verify-expr ctx st idx-e)))
+                  (if (not (ok-p ri))
+                    ri
+                    (let* ((ti (nth 0 (cdr ri)))
+                           (st1 (nth 2 (cdr ri))))
+                      (if (not (eq ti 'i64))
+                        (err (cat "atomic-add index on " sname
+                                  " must be i64, got " (str ti)))
+                        (let ((rv (verify-expr ctx st1 val-e)))
+                          (if (not (ok-p rv))
+                            rv
+                            (let* ((tv (nth 0 (cdr rv)))
+                                   (st2 (nth 2 (cdr rv)))
+                                   (rw (check-cp-async-src-write st2 sname "atomic-add")))
+                              (cond
+                                ((not (eq tv ty))
+                                 (err (cat "atomic-add value type mismatch on " sname
+                                           ": expected " (str ty) ", got " (str tv))))
+                                ((not (ok-p rw)) rw)
+                                ((has (verifyctx-aliased-mut ctx) sname)
+                                 (let ((ra (check-and-record-alias-idx st2 sname idx-e)))
+                                   (if (not (ok-p ra))
+                                     ra
+                                     (ok (list ty nil (cdr ra))))))
+                                (t (ok (list ty nil st2)))))))))))))))))))
+
   ;; Typechecks an IR expression and returns (ok (list ty uniform-p next-state)) or (err msg).
   (def- verify-expr ((ctx VerifyCtx) (st VerifyState) (e any)) -> (pair sym any)
     (if (or (not (proper-list-p e)) (null e) (not (symbolp (car e))))
@@ -558,318 +829,58 @@
                    (if (not (ok-p rv))
                      rv
                      (ok (list ty t st))))))))
-
-        ((eq tag 'e-var)
-         (verify-arity n 3 "e-var"
-           (let ((ty (nth 1 e))
-                 (name (nth 2 e))
-                 (vtypes (verifystate-var-types st)))
-             (cond
-               ((not (stringp name))
-                (err "e-var name must be a string"))
-               ((not (has vtypes name))
-                (err (cat "undeclared variable referenced: " name)))
-               ((not (eq (get vtypes name) ty))
-                (err (cat "variable type mismatch for " name ": declared "
-                          (str (get vtypes name)) ", used as " (str ty))))
-               (t
-                 (ok (list ty (not (has (verifystate-div-vars st) name)) st)))))))
-
-        ((eq tag 'e-coord)
-         (verify-arity n 3 "e-coord"
-           (let ((ty (nth 1 e))
-                 (which (nth 2 e)))
-             (cond
-               ((not (eq ty 'i32))
-                (err (cat "e-coord must have type i32, got " (str ty))))
-               ((or (not (symbolp which)) (not (ir/coord-valid-p which)))
-                (err (cat "invalid coordinate: " (str which))))
-               (t
-                 (ok (list 'i32 (coord-uniform-p which) st)))))))
-
-        ((eq tag 'e-slice-len)
-         (verify-arity n 3 "e-slice-len"
-           (let ((ty (nth 1 e))
-                 (sname (nth 2 e))
-                 (pmap (verifyctx-pmap ctx)))
-             (cond
-               ((not (eq ty 'i64))
-                (err (cat "e-slice-len must have type i64, got " (str ty))))
-               ((not (stringp sname))
-                (err "e-slice-len slice name must be a string"))
-               ((not (has pmap sname))
-                (err (cat "e-slice-len unknown slice parameter: " sname)))
-               ((not (slice-param-p (get pmap sname)))
-                (err (cat "e-slice-len target is not a slice parameter: " sname)))
-               (t
-                 (ok (list 'i64 t st)))))))
-
-        ((eq tag 'e-unop)
-         (verify-arity n 4 "e-unop"
-           (let ((ty (nth 1 e))
-                 (op (nth 2 e))
-                 (a (nth 3 e)))
-             (if (or (not (symbolp op)) (not (ir/unop-valid-p op)))
-               (err (cat "invalid unop: " (str op)))
-               (let ((ra (verify-expr ctx st a)))
-                 (if (not (ok-p ra))
-                   ra
-                   (let* ((ta (nth 0 (cdr ra)))
-                          (ua (nth 1 (cdr ra)))
-                          (st1 (nth 2 (cdr ra)))
-                          (tc (check-unop-ty op ty ta)))
-                     (if (not (ok-p tc))
-                       tc
-                       (ok (list ty ua st1))))))))))
-
-        ((eq tag 'e-binop)
-         (verify-arity n 5 "e-binop"
-           (let ((ty (nth 1 e))
-                 (op (nth 2 e))
-                 (a (nth 3 e))
-                 (b (nth 4 e)))
-             (if (or (not (symbolp op)) (not (ir/binop-valid-p op)))
-               (err (cat "invalid binop: " (str op)))
-               (let ((ra (verify-expr ctx st a)))
-                 (if (not (ok-p ra))
-                   ra
-                   (let* ((ta (nth 0 (cdr ra)))
-                          (ua (nth 1 (cdr ra)))
-                          (st1 (nth 2 (cdr ra)))
-                          (rb (verify-expr ctx st1 b)))
-                     (if (not (ok-p rb))
-                       rb
-                       (let* ((tb (nth 0 (cdr rb)))
-                              (ub (nth 1 (cdr rb)))
-                              (st2 (nth 2 (cdr rb)))
-                              (tc (check-binop-ty op ty ta tb)))
-                         (if (not (ok-p tc))
-                           tc
-                           (ok (list ty (and ua ub) st2))))))))))))
-
-        ((eq tag 'e-fma)
-         (verify-arity n 5 "e-fma"
-           (let ((ty (nth 1 e))
-                 (a (nth 2 e))
-                 (b (nth 3 e))
-                 (c (nth 4 e)))
-             (if (not (ir/float-ty-p ty))
-               (err (cat "e-fma requires float type, got " (str ty)))
-               (let ((ra (verify-expr ctx st a)))
-                 (if (not (ok-p ra))
-                   ra
-                   (let* ((ta (nth 0 (cdr ra)))
-                          (ua (nth 1 (cdr ra)))
-                          (st1 (nth 2 (cdr ra)))
-                          (rb (verify-expr ctx st1 b)))
-                     (if (not (ok-p rb))
-                       rb
-                       (let* ((tb (nth 0 (cdr rb)))
-                              (ub (nth 1 (cdr rb)))
-                              (st2 (nth 2 (cdr rb)))
-                              (rc (verify-expr ctx st2 c)))
-                         (if (not (ok-p rc))
-                           rc
-                           (let ((tc (nth 0 (cdr rc)))
-                                 (uc (nth 1 (cdr rc)))
-                                 (st3 (nth 2 (cdr rc))))
-                             (if (and (eq ta ty) (eq tb ty) (eq tc ty))
-                               (ok (list ty (and ua ub uc) st3))
-                               (err (cat "e-fma operand type mismatch for " (str ty)))))))))))))))
-
-        ((eq tag 'e-cast)
-         (verify-arity n 4 "e-cast"
-           (let ((ty (nth 1 e))
-                 (src-ty (nth 2 e))
-                 (a (nth 3 e)))
-             (cond
-               ((or (not (ir/scalar-ty-p ty)) (not (ir/scalar-ty-p src-ty)))
-                (err (cat "invalid e-cast types: " (str src-ty) " -> " (str ty))))
-               ((or (and (eq src-ty 'bool) (ir/float-ty-p ty))
-                    (and (ir/float-ty-p src-ty) (eq ty 'bool)))
-                (err (cat "invalid cast between bool and float: "
-                          (str src-ty) " -> " (str ty))))
-               (t
-                 (let ((ra (verify-expr ctx st a)))
-                   (if (not (ok-p ra))
-                     ra
-                     (let ((ta (nth 0 (cdr ra)))
-                           (ua (nth 1 (cdr ra)))
-                           (st1 (nth 2 (cdr ra))))
-                       (if (not (eq ta src-ty))
-                         (err (cat "e-cast source type mismatch: declared "
-                                   (str src-ty) ", got " (str ta)))
-                         (ok (list ty ua st1)))))))))))
-
-        ((eq tag 'e-select)
-         (verify-arity n 5 "e-select"
-           (let ((ty (nth 1 e))
-                 (ce (nth 2 e))
-                 (te (nth 3 e))
-                 (fe (nth 4 e)))
-             (if (not (ir/scalar-ty-p ty))
-               (err (cat "invalid e-select type: " (str ty)))
-               (let ((rc (verify-expr ctx st ce)))
-                 (if (not (ok-p rc))
-                   rc
-                   (let* ((tc (nth 0 (cdr rc)))
-                          (uc (nth 1 (cdr rc)))
-                          (st1 (nth 2 (cdr rc))))
-                     (if (not (eq tc 'bool))
-                       (err (cat "e-select condition must be bool, got " (str tc)))
-                       (let ((rt (verify-expr ctx st1 te)))
-                         (if (not (ok-p rt))
-                           rt
-                           (let* ((tt (nth 0 (cdr rt)))
-                                  (ut (nth 1 (cdr rt)))
-                                  (st2 (nth 2 (cdr rt)))
-                                  (rf (verify-expr ctx st2 fe)))
-                             (if (not (ok-p rf))
-                               rf
-                               (let ((tf (nth 0 (cdr rf)))
-                                     (uf (nth 1 (cdr rf)))
-                                     (st3 (nth 2 (cdr rf))))
-                                 (if (and (eq tt ty) (eq tf ty))
-                                   (ok (list ty (and uc ut uf) st3))
-                                   (err (cat "e-select branch type mismatch for "
-                                             (str ty)))))))))))))))))
-
-        ((eq tag 'e-load-global)
-          (verify-arity n 4 "e-load-global"
-            (let ((ty (nth 1 e))
-                  (sname (nth 2 e))
-                  (idx-e (nth 3 e))
-                  (pmap (verifyctx-pmap ctx))
-                  (smap (verifyctx-smap ctx)))
-              (cond
-                ((not (stringp sname))
-                 (err "e-load-global slice name must be a string"))
-                ((has smap sname)
-                 (err (cat "address-space mismatch: cannot load shared memory "
-                           sname " with global load")))
-                ((not (has pmap sname))
-                 (err (cat "e-load-global unknown global slice: " sname)))
-                (t
-                  (let ((p (get pmap sname)))
-                    (cond
-                      ((not (slice-param-p p))
-                       (err (cat "e-load-global target is not a slice: " sname)))
-                      ((not (eq ty (ir/girparam-elem-ty p)))
-                       (err (cat "e-load-global type mismatch on " sname ": expected "
-                                 (str (ir/girparam-elem-ty p)) ", got " (str ty))))
-                      (t
-                        (let ((ri (verify-expr ctx st idx-e)))
-                          (if (not (ok-p ri))
-                            ri
-                            (let* ((ti (nth 0 (cdr ri)))
-                                   (ui (nth 1 (cdr ri)))
-                                   (st1 (nth 2 (cdr ri))))
-                              (if (not (eq ti 'i64))
-                                (err (cat "global load index on " sname
-                                          " must be i64, got " (str ti)))
-                                (let* ((is-aliased-ro (has (verifyctx-aliased-ro ctx) sname))
-                                       (is-aliased (or is-aliased-ro (has (verifyctx-aliased-mut ctx) sname)))
-                                       (unif (and (eq (ir/girparam-kind p) 'slice-ro)
-                                                  (not is-aliased-ro)
-                                                  ui)))
-                                  (if is-aliased
-                                    (let ((ra (check-and-record-alias-idx st1 sname idx-e)))
-                                      (if (not (ok-p ra))
-                                        ra
-                                        (ok (list ty unif (cdr ra)))))
-                                    (ok (list ty unif st1))))))))))))))))
-
-          ((eq tag 'e-load-shared)
-           (verify-arity n 4 "e-load-shared"
+          ((eq tag 'e-var)
+           (verify-arity n 3 "e-var"
              (let ((ty (nth 1 e))
-                   (aname (nth 2 e))
-                   (idx-e (nth 3 e))
-                   (pmap (verifyctx-pmap ctx))
-                   (smap (verifyctx-smap ctx)))
+                   (name (nth 2 e))
+                   (vtypes (verifystate-var-types st)))
                (cond
-                 ((verifystate-cp-async-pending st)
-                  (err "cp-async requires cp-async-commit and cp-async-wait 0 before sync or shared memory access"))
-                 ((not (stringp aname))
-                  (err "e-load-shared array name must be a string"))
-                 ((has pmap aname)
-                  (err (cat "address-space mismatch: cannot load global/scalar param "
-                            aname " with shared load")))
-                 ((not (has smap aname))
-                  (err (cat "e-load-shared unknown shared array: " aname)))
+                 ((not (stringp name))
+                  (err "e-var name must be a string"))
+                 ((not (has vtypes name))
+                  (err (cat "undeclared variable referenced: " name)))
+                 ((not (eq (get vtypes name) ty))
+                  (err (cat "variable type mismatch for " name ": declared "
+                            (str (get vtypes name)) ", used as " (str ty))))
                  (t
-                   (let ((s (get smap aname)))
-                     (if (not (eq ty (ir/girsmem-elem-ty s)))
-                       (err (cat "e-load-shared type mismatch on " aname ": expected "
-                                 (str (ir/girsmem-elem-ty s)) ", got " (str ty)))
-                       (let ((ri (verify-expr ctx st idx-e)))
-                         (if (not (ok-p ri))
-                           ri
-                           (let* ((ti (nth 0 (cdr ri)))
-                                  (ui (nth 1 (cdr ri)))
-                                  (st1 (nth 2 (cdr ri))))
-                             (if (not (eq ti 'i32))
-                               (err (cat "shared load index on " aname
-                                         " must be i32, got " (str ti)))
-                               (let ((unif (and ui (not (has (verifystate-dirty-smem st1) aname)))))
-                                 (ok (list ty unif st1))))))))))))))
-
+                  (ok (list ty (not (has (verifystate-div-vars st) name)) st)))))))
+          ((eq tag 'e-coord)
+           (verify-arity n 3 "e-coord"
+             (let ((ty (nth 1 e))
+                   (which (nth 2 e)))
+               (cond
+                 ((not (eq ty 'i32))
+                  (err (cat "e-coord must have type i32, got " (str ty))))
+                 ((or (not (symbolp which)) (not (ir/coord-valid-p which)))
+                  (err (cat "invalid coordinate: " (str which))))
+                 (t
+                  (ok (list 'i32 (coord-uniform-p which) st)))))))
+          ((eq tag 'e-slice-len)
+           (verify-arity n 3 "e-slice-len"
+             (let ((ty (nth 1 e))
+                   (sname (nth 2 e))
+                   (pmap (verifyctx-pmap ctx)))
+               (cond
+                 ((not (eq ty 'i64))
+                  (err (cat "e-slice-len must have type i64, got " (str ty))))
+                 ((not (stringp sname))
+                  (err "e-slice-len slice name must be a string"))
+                 ((not (has pmap sname))
+                  (err (cat "e-slice-len unknown slice parameter: " sname)))
+                 ((not (slice-param-p (get pmap sname)))
+                  (err (cat "e-slice-len target is not a slice parameter: " sname)))
+                 (t
+                  (ok (list 'i64 t st)))))))
+          ((eq tag 'e-unop) (verify-expr-unop ctx st n e))
+          ((eq tag 'e-binop) (verify-expr-binop ctx st n e))
+          ((eq tag 'e-fma) (verify-expr-fma ctx st n e))
+          ((eq tag 'e-cast) (verify-expr-cast ctx st n e))
+          ((eq tag 'e-select) (verify-expr-select ctx st n e))
+          ((eq tag 'e-load-global) (verify-expr-load-global ctx st n e))
+          ((eq tag 'e-load-shared) (verify-expr-load-shared ctx st n e))
           ((or (eq tag 'e-shfl-down) (eq tag 'e-shfl-xor))
            (verify-shfl ctx st tag e))
-
-          ((eq tag 'e-atomic-add)
-            (verify-arity n 5 "e-atomic-add"
-              (let ((ty (nth 1 e))
-                    (sname (nth 2 e))
-                    (idx-e (nth 3 e))
-                    (val-e (nth 4 e))
-                    (pmap (verifyctx-pmap ctx))
-                    (smap (verifyctx-smap ctx)))
-                (cond
-                  ((not (stringp sname))
-                   (err "e-atomic-add slice name must be a string"))
-                  ((has smap sname)
-                   (err (cat "address-space mismatch: atomic-add targets global memory, not shared "
-                             sname)))
-                  ((not (has pmap sname))
-                   (err (cat "e-atomic-add unknown global slice: " sname)))
-                  (t
-                   (let ((p (get pmap sname)))
-                     (cond
-                       ((not (eq (ir/girparam-kind p) 'slice-mut))
-                        (err (cat "atomic-add requires mutable global slice, got "
-                                  sname " (" (str (ir/girparam-kind p)) ")")))
-                       ((not (atomic-shfl-ty-p ty))
-                        (err (cat "atomic-add requires f32, i32, or u32, got " (str ty))))
-                       ((not (eq ty (ir/girparam-elem-ty p)))
-                        (err (cat "atomic-add type mismatch on " sname ": expected "
-                                  (str (ir/girparam-elem-ty p)) ", got " (str ty))))
-                       (t
-                        (let ((ri (verify-expr ctx st idx-e)))
-                          (if (not (ok-p ri))
-                            ri
-                            (let* ((ti (nth 0 (cdr ri)))
-                                   (st1 (nth 2 (cdr ri))))
-                              (if (not (eq ti 'i64))
-                                (err (cat "atomic-add index on " sname
-                                          " must be i64, got " (str ti)))
-                                (let ((rv (verify-expr ctx st1 val-e)))
-                                  (if (not (ok-p rv))
-                                    rv
-                                    (let* ((tv (nth 0 (cdr rv)))
-                                           (st2 (nth 2 (cdr rv)))
-                                           (rw (check-cp-async-src-write st2 sname "atomic-add")))
-                                      (cond
-                                        ((not (eq tv ty))
-                                         (err (cat "atomic-add value type mismatch on " sname
-                                                   ": expected " (str ty) ", got " (str tv))))
-                                        ((not (ok-p rw)) rw)
-                                        ((has (verifyctx-aliased-mut ctx) sname)
-                                         (let ((ra (check-and-record-alias-idx st2 sname idx-e)))
-                                           (if (not (ok-p ra))
-                                             ra
-                                             (ok (list ty nil (cdr ra))))))
-                                        (t (ok (list ty nil st2)))))))))))))))))))
-
+          ((eq tag 'e-atomic-add) (verify-expr-atomic-add ctx st n e))
           (t (err (cat "unknown expression tag: " (str tag))))))))
 
   ;; ---------------------------------------------------------------------------
@@ -1162,6 +1173,418 @@
            (err (cat "s-mma-m16n8k16 output variables must be distinct: " name)))
           (t (check-mma-dvars st (cdr dvars) (put seen name t)))))))
 
+  ;; Verifies an s-let binding statement and updates var types, uniformity, and loop-mut tracking.
+  (def- verify-stmt-let ((ctx VerifyCtx) (st VerifyState) (n i64) (s any)) -> (pair sym any)
+    (verify-arity n 4 "s-let"
+      (let ((name (nth 1 s))
+            (ty (nth 2 s))
+            (init-e (nth 3 s)))
+        (cond
+          ((or (not (stringp name)) (fx= (len name) 0))
+           (err "s-let variable name must be a non-empty string"))
+          ((or (has (verifystate-var-types st) name)
+               (has (verifyctx-pmap ctx) name)
+               (has (verifyctx-smap ctx) name))
+           (err (cat "duplicate local/param binding in GPU-IR: " name)))
+          ((not (ir/scalar-ty-p ty))
+           (err (cat "s-let invalid type for " name ": " (str ty))))
+          (t
+           (let ((ri (verify-expr ctx st init-e)))
+             (if (not (ok-p ri))
+               ri
+               (let* ((ti (nth 0 (cdr ri)))
+                      (ui (nth 1 (cdr ri)))
+                      (st1 (nth 2 (cdr ri))))
+                 (if (not (eq ti ty))
+                   (err (cat "s-let initializer type mismatch for " name ": expected "
+                             (str ty) ", got " (str ti)))
+                   (let* ((vtypes1 (put (verifystate-var-types st1) name ty))
+                          (locals1 (put (verifystate-local-vars st1) name t))
+                          (dvars1 (update-div-var st1 name ui))
+                          (next-vc (fx+ (verifystate-ver-cnt st1) 1))
+                          (vver1 (put (verifystate-var-ver st1) name next-vc))
+                          (lmut0 (verifystate-loop-mut-vars st1))
+                          (in-lp (verifystate-in-loop st1))
+                          (in-lc (verifystate-in-lmut-ctrl st1))
+                          (lmut1 (if (or in-lc
+                                         (expr-uses-any-var-p init-e lmut0)
+                                         (and in-lp (not (ir/expr-pure-non-trapping-p init-e))))
+                                   (put lmut0 name t)
+                                   lmut0))
+                          (st2 (make-verifystate vtypes1
+                                                 locals1
+                                                 dvars1
+                                                 (verifystate-dirty-smem st1)
+                                                 (verifystate-in-div-ctrl st1)
+                                                 (verifystate-saw-div-return st1)
+                                                 vver1
+                                                 (verifystate-alias-idxs st1)
+                                                 next-vc
+                                                 lmut1
+                                                 (verifystate-cp-async-pending st1)
+                                                 (verifystate-cp-async-uncommitted st1)
+                                                 (verifystate-cp-async-smem st1)
+                                                 in-lp
+                                                 in-lc
+                                                 (verifystate-cp-async-gsrc st1))))
+                     (ok (cons s st2))))))))))))
+
+  ;; Verifies an s-set assignment statement on a mutable local variable.
+  (def- verify-stmt-set ((ctx VerifyCtx) (st VerifyState) (n i64) (s any)) -> (pair sym any)
+    (verify-arity n 4 "s-set"
+      (let ((name (nth 1 s))
+            (ty (nth 2 s))
+            (val-e (nth 3 s))
+            (vtypes (verifystate-var-types st))
+            (locals (verifystate-local-vars st)))
+        (cond
+          ((not (stringp name))
+           (err "s-set variable name must be a string"))
+          ((not (has vtypes name))
+           (err (cat "s-set target variable is undeclared: " name)))
+          ((not (has locals name))
+           (err (cat "cannot assign to immutable parameter: " name)))
+          ((not (eq (get vtypes name) ty))
+           (err (cat "s-set type mismatch for " name ": declared "
+                     (str (get vtypes name)) ", got " (str ty))))
+          (t
+           (let ((rv (verify-expr ctx st val-e)))
+             (if (not (ok-p rv))
+               rv
+               (let* ((tv (nth 0 (cdr rv)))
+                      (uv (nth 1 (cdr rv)))
+                      (st1 (nth 2 (cdr rv))))
+                 (if (not (eq tv ty))
+                   (err (cat "s-set value type mismatch for " name ": expected "
+                             (str ty) ", got " (str tv)))
+                   (let* ((dvars1 (update-div-var st1 name uv))
+                          (next-vc (fx+ (verifystate-ver-cnt st1) 1))
+                          (vver1 (put (verifystate-var-ver st1) name next-vc))
+                          (lmut0 (verifystate-loop-mut-vars st1))
+                          (in-lp (verifystate-in-loop st1))
+                          (in-lc (verifystate-in-lmut-ctrl st1))
+                          (lmut1 (if (or in-lc
+                                         (expr-uses-any-var-p val-e lmut0)
+                                         (and in-lp (not (ir/expr-pure-non-trapping-p val-e))))
+                                   (put lmut0 name t)
+                                   lmut0))
+                          (st2 (make-verifystate (verifystate-var-types st1)
+                                                 (verifystate-local-vars st1)
+                                                 dvars1
+                                                 (verifystate-dirty-smem st1)
+                                                 (verifystate-in-div-ctrl st1)
+                                                 (verifystate-saw-div-return st1)
+                                                 vver1
+                                                 (verifystate-alias-idxs st1)
+                                                 next-vc
+                                                 lmut1
+                                                 (verifystate-cp-async-pending st1)
+                                                 (verifystate-cp-async-uncommitted st1)
+                                                 (verifystate-cp-async-smem st1)
+                                                 in-lp
+                                                 in-lc
+                                                 (verifystate-cp-async-gsrc st1))))
+                     (ok (cons s st2))))))))))))
+
+  ;; Verifies an s-store-global statement on a mutable global slice.
+  (def- verify-stmt-store-global ((ctx VerifyCtx) (st VerifyState) (n i64) (s any)) -> (pair sym any)
+    (verify-arity n 5 "s-store-global"
+      (let ((sname (nth 1 s))
+            (ty (nth 2 s))
+            (idx-e (nth 3 s))
+            (val-e (nth 4 s))
+            (pmap (verifyctx-pmap ctx))
+            (smap (verifyctx-smap ctx)))
+        (cond
+          ((not (stringp sname))
+           (err "s-store-global slice name must be a string"))
+          ((has smap sname)
+           (err (cat "address-space mismatch: cannot store to shared memory "
+                     sname " with global store")))
+          ((not (has pmap sname))
+           (err (cat "s-store-global unknown global slice: " sname)))
+          (t
+           (let ((p (get pmap sname)))
+             (cond
+               ((not (eq (ir/girparam-kind p) 'slice-mut))
+                (err (cat "cannot store to immutable/non-mut slice: " sname)))
+               ((not (eq ty (ir/girparam-elem-ty p)))
+                (err (cat "s-store-global type mismatch on " sname ": expected "
+                          (str (ir/girparam-elem-ty p)) ", got " (str ty))))
+               ((has (verifystate-cp-async-gsrc st) sname)
+                (check-cp-async-src-write st sname "put!"))
+               (t
+                (let ((ri (verify-expr ctx st idx-e)))
+                  (if (not (ok-p ri))
+                    ri
+                    (let* ((ti (nth 0 (cdr ri)))
+                           (st1 (nth 2 (cdr ri))))
+                      (if (not (eq ti 'i64))
+                        (err (cat "global store index on " sname
+                                  " must be i64, got " (str ti)))
+                        (let ((rv (verify-expr ctx st1 val-e)))
+                          (if (not (ok-p rv))
+                            rv
+                            (let* ((tv (nth 0 (cdr rv)))
+                                   (st2 (nth 2 (cdr rv))))
+                              (cond
+                                ((not (eq tv ty))
+                                 (err (cat "s-store-global value type mismatch on " sname
+                                           ": expected " (str ty) ", got " (str tv))))
+                                ((has (verifyctx-aliased-mut ctx) sname)
+                                 (let ((ra (check-and-record-alias-idx st2 sname idx-e)))
+                                   (if (not (ok-p ra))
+                                     ra
+                                     (ok (cons s (cdr ra))))))
+                                (t (ok (cons s st2)))))))))))))))))))
+
+  ;; Verifies an s-store-shared statement and marks the target shared array dirty.
+  (def- verify-stmt-store-shared ((ctx VerifyCtx) (st VerifyState) (n i64) (s any)) -> (pair sym any)
+    (verify-arity n 5 "s-store-shared"
+      (let ((aname (nth 1 s))
+            (ty (nth 2 s))
+            (idx-e (nth 3 s))
+            (val-e (nth 4 s))
+            (pmap (verifyctx-pmap ctx))
+            (smap (verifyctx-smap ctx)))
+        (cond
+          ((verifystate-cp-async-pending st)
+           (err "cp-async requires cp-async-commit and cp-async-wait 0 before sync or shared memory access"))
+          ((not (stringp aname))
+           (err "s-store-shared array name must be a string"))
+          ((has pmap aname)
+           (err (cat "address-space mismatch: cannot store to global/scalar param "
+                     aname " with shared store")))
+          ((not (has smap aname))
+           (err (cat "s-store-shared unknown shared array: " aname)))
+          (t
+           (let ((sm (get smap aname)))
+             (if (not (eq ty (ir/girsmem-elem-ty sm)))
+               (err (cat "s-store-shared type mismatch on " aname ": expected "
+                         (str (ir/girsmem-elem-ty sm)) ", got " (str ty)))
+               (let ((ri (verify-expr ctx st idx-e)))
+                 (if (not (ok-p ri))
+                   ri
+                   (let* ((ti (nth 0 (cdr ri)))
+                          (st1 (nth 2 (cdr ri))))
+                     (if (not (eq ti 'i32))
+                       (err (cat "shared store index on " aname
+                                 " must be i32, got " (str ti)))
+                       (let ((rv (verify-expr ctx st1 val-e)))
+                         (if (not (ok-p rv))
+                           rv
+                           (let* ((tv (nth 0 (cdr rv)))
+                                  (st2 (nth 2 (cdr rv))))
+                             (if (not (eq tv ty))
+                               (err (cat "s-store-shared value type mismatch on " aname
+                                         ": expected " (str ty) ", got " (str tv)))
+                               (let ((st3 (verifystate-with-dirty-smem
+                                            st2
+                                            (put (verifystate-dirty-smem st2) aname t))))
+                                 (ok (cons s st3))))))))))))))))))
+
+  ;; Verifies an s-atomic-add-void statement on a mutable global slice.
+  (def- verify-stmt-atomic-add-void ((ctx VerifyCtx) (st VerifyState) (n i64) (s any)) -> (pair sym any)
+    (verify-arity n 5 "s-atomic-add-void"
+      (let ((sname (nth 1 s))
+            (ty (nth 2 s))
+            (idx-e (nth 3 s))
+            (val-e (nth 4 s))
+            (pmap (verifyctx-pmap ctx))
+            (smap (verifyctx-smap ctx)))
+        (cond
+          ((not (stringp sname))
+           (err "s-atomic-add-void slice name must be a string"))
+          ((has smap sname)
+           (err (cat "address-space mismatch: atomic-add targets global memory, not shared "
+                     sname)))
+          ((not (has pmap sname))
+           (err (cat "s-atomic-add-void unknown global slice: " sname)))
+          (t
+           (let ((p (get pmap sname)))
+             (cond
+               ((not (eq (ir/girparam-kind p) 'slice-mut))
+                (err (cat "atomic-add requires mutable global slice, got "
+                          sname " (" (str (ir/girparam-kind p)) ")")))
+               ((not (atomic-shfl-ty-p ty))
+                (err (cat "atomic-add requires f32, i32, or u32, got " (str ty))))
+               ((not (eq ty (ir/girparam-elem-ty p)))
+                (err (cat "atomic-add type mismatch on " sname ": expected "
+                          (str (ir/girparam-elem-ty p)) ", got " (str ty))))
+               ((has (verifystate-cp-async-gsrc st) sname)
+                (check-cp-async-src-write st sname "atomic-add"))
+               (t
+                (let ((ri (verify-expr ctx st idx-e)))
+                  (if (not (ok-p ri))
+                    ri
+                    (let* ((ti (nth 0 (cdr ri)))
+                           (st1 (nth 2 (cdr ri))))
+                      (if (not (eq ti 'i64))
+                        (err (cat "atomic-add index on " sname
+                                  " must be i64, got " (str ti)))
+                        (let ((rv (verify-expr ctx st1 val-e)))
+                          (if (not (ok-p rv))
+                            rv
+                            (let* ((tv (nth 0 (cdr rv)))
+                                   (st2 (nth 2 (cdr rv))))
+                              (cond
+                                ((not (eq tv ty))
+                                 (err (cat "atomic-add value type mismatch on " sname
+                                           ": expected " (str ty) ", got " (str tv))))
+                                ((has (verifyctx-aliased-mut ctx) sname)
+                                 (let ((ra (check-and-record-alias-idx st2 sname idx-e)))
+                                   (if (not (ok-p ra))
+                                     ra
+                                     (ok (cons s (cdr ra))))))
+                                (t (ok (cons s st2)))))))))))))))))))
+
+  ;; Verifies an s-cp-async statement and records pending shared/global async state.
+  (def- verify-stmt-cp-async ((ctx VerifyCtx) (st VerifyState) (n i64) (s any)) -> (pair sym any)
+    (verify-arity n 6 "s-cp-async"
+      (let ((aname (nth 1 s))
+            (ty (nth 2 s))
+            (sidx-e (nth 3 s))
+            (sname (nth 4 s))
+            (gidx-e (nth 5 s))
+            (pmap (verifyctx-pmap ctx))
+            (smap (verifyctx-smap ctx)))
+        (cond
+          ((not (stringp aname))
+           (err "s-cp-async shared array name must be a string"))
+          ((has pmap aname)
+           (err (cat "address-space mismatch in cp-async: expected shared array, got param " aname)))
+          ((not (has smap aname))
+           (err (cat "s-cp-async unknown shared array: " aname)))
+          ((not (stringp sname))
+           (err "s-cp-async global slice name must be a string"))
+          ((has smap sname)
+           (err (cat "address-space mismatch in cp-async: expected global slice, got shared " sname)))
+          ((not (has pmap sname))
+           (err (cat "s-cp-async unknown global slice: " sname)))
+          (t
+           (let ((sm (get smap aname))
+                 (gp (get pmap sname)))
+             (cond
+               ((not (slice-param-p gp))
+                (err (cat "s-cp-async target is not a global slice: " sname)))
+               ((not (fx= (ir/ty-bytes ty) 4))
+                (err (cat "s-cp-async requires 4-byte element type (f32, i32, u32), got " (str ty))))
+               ((not (eq ty (ir/girsmem-elem-ty sm)))
+                (err (cat "s-cp-async shared type mismatch on " aname ": expected "
+                          (str (ir/girsmem-elem-ty sm)) ", got " (str ty))))
+               ((not (eq ty (ir/girparam-elem-ty gp)))
+                (err (cat "s-cp-async global type mismatch on " sname ": expected "
+                          (str (ir/girparam-elem-ty gp)) ", got " (str ty))))
+               (t
+                (let ((rsi (verify-expr ctx st sidx-e)))
+                  (if (not (ok-p rsi))
+                    rsi
+                    (let ((tsi (nth 0 (cdr rsi)))
+                          (st1 (nth 2 (cdr rsi))))
+                      (if (not (eq tsi 'i32))
+                        (err (cat "s-cp-async shared index on " aname " must be i32, got " (str tsi)))
+                        (let ((rgi (verify-expr ctx st1 gidx-e)))
+                          (if (not (ok-p rgi))
+                            rgi
+                            (let* ((tgi (nth 0 (cdr rgi)))
+                                   (st2 (nth 2 (cdr rgi))))
+                              (if (not (eq tgi 'i64))
+                                (err (cat "s-cp-async global index on " sname " must be i64, got " (str tgi)))
+                                (let* ((st3 (verifystate-with-cp-async-gsrc
+                                              (verifystate-with-cp-async-smem
+                                                (verifystate-with-cp-async-uncommitted
+                                                  (verifystate-with-cp-async-pending
+                                                    (verifystate-with-dirty-smem
+                                                      st2
+                                                      (put (verifystate-dirty-smem st2) aname t))
+                                                    t)
+                                                  t)
+                                                (put (verifystate-cp-async-smem st2) aname t))
+                                              (add-cp-async-src (verifystate-cp-async-gsrc st2)
+                                                                sname
+                                                                (verifyctx-aliases ctx))))
+                                       (is-aliased (or (has (verifyctx-aliased-ro ctx) sname)
+                                                       (has (verifyctx-aliased-mut ctx) sname))))
+                                  (if is-aliased
+                                    (let ((ra (check-and-record-alias-idx st3 sname gidx-e)))
+                                      (if (not (ok-p ra))
+                                        ra
+                                        (ok (cons s (cdr ra)))))
+                                    (ok (cons s st3))))))))))))))))))))
+
+  ;; Verifies an s-mma-m16n8k16 warp-collective tensor core statement.
+  (def- verify-stmt-mma ((ctx VerifyCtx) (st VerifyState) (n i64) (s any)) -> (pair sym any)
+    (cond
+      ((not (fx= n 5)) (err "s-mma-m16n8k16 expects 5 elements"))
+      ((verifystate-in-div-ctrl st)
+       (err "mma-bf16-m16n8k16! is not permitted inside divergent control flow"))
+      ((verifystate-saw-div-return st)
+       (err "mma-bf16-m16n8k16! is not permitted after a divergent return"))
+      ((not (fx= (fxmod (verifyctx-block-size ctx) 32) 0))
+       (err (cat "mma-bf16-m16n8k16! requires block size to be a multiple of 32, got "
+                 (str (verifyctx-block-size ctx)))))
+      (t
+       (let ((a-es (nth 1 s))
+             (b-es (nth 2 s))
+             (c-es (nth 3 s))
+             (d-vars (nth 4 s)))
+         (cond
+           ((or (not (proper-list-p a-es)) (not (fx= (length a-es) 4)))
+            (err "s-mma-m16n8k16 expects 4 A operands"))
+           ((or (not (proper-list-p b-es)) (not (fx= (length b-es) 2)))
+            (err "s-mma-m16n8k16 expects 2 B operands"))
+           ((or (not (proper-list-p c-es)) (not (fx= (length c-es) 4)))
+            (err "s-mma-m16n8k16 expects 4 C operands"))
+           ((or (not (proper-list-p d-vars)) (not (fx= (length d-vars) 4)))
+            (err "s-mma-m16n8k16 expects 4 D output variables"))
+           (t
+            (let ((rd (check-mma-dvars st d-vars (map))))
+              (if (not (ok-p rd))
+                rd
+                (let ((ra (verify-expr-list-ty ctx st a-es 'u32 "s-mma-m16n8k16 A operand")))
+                  (if (not (ok-p ra))
+                    ra
+                    (let ((rb (verify-expr-list-ty ctx (cdr ra) b-es 'u32 "s-mma-m16n8k16 B operand")))
+                      (if (not (ok-p rb))
+                        rb
+                        (let ((rc (verify-expr-list-ty ctx (cdr rb) c-es 'f32 "s-mma-m16n8k16 C operand")))
+                          (if (not (ok-p rc))
+                            rc
+                            (let* ((st1 (cdr rc))
+                                   (dvars1 (set-add-keys (verifystate-div-vars st1) d-vars))
+                                   (bv (bump-vars-ver-loop d-vars
+                                                           (verifystate-var-ver st1)
+                                                           (verifystate-ver-cnt st1)))
+                                   (lmut0 (verifystate-loop-mut-vars st1))
+                                   (in-lp (verifystate-in-loop st1))
+                                   (in-lc (verifystate-in-lmut-ctrl st1))
+                                   (uses-lm (or in-lc
+                                                (any-expr-uses-var-p a-es lmut0)
+                                                (any-expr-uses-var-p b-es lmut0)
+                                                (any-expr-uses-var-p c-es lmut0)
+                                                (and in-lp
+                                                     (or (any-expr-impure-p a-es)
+                                                         (any-expr-impure-p b-es)
+                                                         (any-expr-impure-p c-es)))))
+                                   (lmut1 (if uses-lm (set-add-keys lmut0 d-vars) lmut0))
+                                   (st2 (make-verifystate (verifystate-var-types st1)
+                                                          (verifystate-local-vars st1)
+                                                          dvars1
+                                                          (verifystate-dirty-smem st1)
+                                                          (verifystate-in-div-ctrl st1)
+                                                          (verifystate-saw-div-return st1)
+                                                          (car bv)
+                                                          (verifystate-alias-idxs st1)
+                                                          (cdr bv)
+                                                          lmut1
+                                                          (verifystate-cp-async-pending st1)
+                                                          (verifystate-cp-async-uncommitted st1)
+                                                          (verifystate-cp-async-smem st1)
+                                                          in-lp
+                                                          in-lc
+                                                          (verifystate-cp-async-gsrc st1))))
+                              (ok (cons s st2)))))))))))))))))
+
   ;; Verifies a single IR statement and returns (ok (cons verified-stmt next-state)) or (err msg).
   (def- verify-stmt ((ctx VerifyCtx) (st VerifyState) (s any)) -> (pair sym any)
     (if (or (not (proper-list-p s)) (null s) (not (symbolp (car s))))
@@ -1169,339 +1592,12 @@
       (let ((tag (car s))
             (n (length s)))
         (cond
-          ((eq tag 's-let)
-           (verify-arity n 4 "s-let"
-             (let ((name (nth 1 s))
-                   (ty (nth 2 s))
-                   (init-e (nth 3 s)))
-               (cond
-                 ((or (not (stringp name)) (fx= (len name) 0))
-                  (err "s-let variable name must be a non-empty string"))
-                 ((or (has (verifystate-var-types st) name)
-                      (has (verifyctx-pmap ctx) name)
-                      (has (verifyctx-smap ctx) name))
-                  (err (cat "duplicate local/param binding in GPU-IR: " name)))
-                 ((not (ir/scalar-ty-p ty))
-                  (err (cat "s-let invalid type for " name ": " (str ty))))
-                 (t
-                   (let ((ri (verify-expr ctx st init-e)))
-                     (if (not (ok-p ri))
-                       ri
-                       (let* ((ti (nth 0 (cdr ri)))
-                              (ui (nth 1 (cdr ri)))
-                              (st1 (nth 2 (cdr ri))))
-                         (if (not (eq ti ty))
-                           (err (cat "s-let initializer type mismatch for " name ": expected "
-                                     (str ty) ", got " (str ti)))
-                           (let* ((vtypes1 (put (verifystate-var-types st1) name ty))
-                                  (locals1 (put (verifystate-local-vars st1) name t))
-                                  (dvars1 (update-div-var st1 name ui))
-                                  (next-vc (fx+ (verifystate-ver-cnt st1) 1))
-                                  (vver1 (put (verifystate-var-ver st1) name next-vc))
-                                  (lmut0 (verifystate-loop-mut-vars st1))
-                                  (in-lp (verifystate-in-loop st1))
-                                  (in-lc (verifystate-in-lmut-ctrl st1))
-                                  (lmut1 (if (or in-lc
-                                                 (expr-uses-any-var-p init-e lmut0)
-                                                 (and in-lp (not (ir/expr-pure-non-trapping-p init-e))))
-                                           (put lmut0 name t)
-                                           lmut0))
-                                  (st2 (make-verifystate vtypes1
-                                                         locals1
-                                                         dvars1
-                                                         (verifystate-dirty-smem st1)
-                                                         (verifystate-in-div-ctrl st1)
-                                                         (verifystate-saw-div-return st1)
-                                                         vver1
-                                                         (verifystate-alias-idxs st1)
-                                                         next-vc
-                                                         lmut1
-                                                         (verifystate-cp-async-pending st1)
-                                                         (verifystate-cp-async-uncommitted st1)
-                                                         (verifystate-cp-async-smem st1)
-                                                         in-lp
-                                                         in-lc
-                                                         (verifystate-cp-async-gsrc st1))))
-                             (ok (cons s st2))))))))))))
-
-          ((eq tag 's-set)
-           (verify-arity n 4 "s-set"
-             (let ((name (nth 1 s))
-                   (ty (nth 2 s))
-                   (val-e (nth 3 s))
-                   (vtypes (verifystate-var-types st))
-                   (locals (verifystate-local-vars st)))
-               (cond
-                 ((not (stringp name))
-                  (err "s-set variable name must be a string"))
-                 ((not (has vtypes name))
-                  (err (cat "s-set target variable is undeclared: " name)))
-                 ((not (has locals name))
-                  (err (cat "cannot assign to immutable parameter: " name)))
-                 ((not (eq (get vtypes name) ty))
-                  (err (cat "s-set type mismatch for " name ": declared "
-                            (str (get vtypes name)) ", got " (str ty))))
-                 (t
-                   (let ((rv (verify-expr ctx st val-e)))
-                     (if (not (ok-p rv))
-                       rv
-                       (let* ((tv (nth 0 (cdr rv)))
-                              (uv (nth 1 (cdr rv)))
-                              (st1 (nth 2 (cdr rv))))
-                         (if (not (eq tv ty))
-                           (err (cat "s-set value type mismatch for " name ": expected "
-                                     (str ty) ", got " (str tv)))
-                           (let* ((dvars1 (update-div-var st1 name uv))
-                                  (next-vc (fx+ (verifystate-ver-cnt st1) 1))
-                                  (vver1 (put (verifystate-var-ver st1) name next-vc))
-                                  (lmut0 (verifystate-loop-mut-vars st1))
-                                  (in-lp (verifystate-in-loop st1))
-                                  (in-lc (verifystate-in-lmut-ctrl st1))
-                                  (lmut1 (if (or in-lc
-                                                 (expr-uses-any-var-p val-e lmut0)
-                                                 (and in-lp (not (ir/expr-pure-non-trapping-p val-e))))
-                                           (put lmut0 name t)
-                                           lmut0))
-                                  (st2 (make-verifystate (verifystate-var-types st1)
-                                                         (verifystate-local-vars st1)
-                                                         dvars1
-                                                         (verifystate-dirty-smem st1)
-                                                         (verifystate-in-div-ctrl st1)
-                                                         (verifystate-saw-div-return st1)
-                                                         vver1
-                                                         (verifystate-alias-idxs st1)
-                                                         next-vc
-                                                         lmut1
-                                                         (verifystate-cp-async-pending st1)
-                                                         (verifystate-cp-async-uncommitted st1)
-                                                         (verifystate-cp-async-smem st1)
-                                                         in-lp
-                                                         in-lc
-                                                         (verifystate-cp-async-gsrc st1))))
-                             (ok (cons s st2))))))))))))
-
-          ((eq tag 's-store-global)
-           (verify-arity n 5 "s-store-global"
-             (let ((sname (nth 1 s))
-                   (ty (nth 2 s))
-                   (idx-e (nth 3 s))
-                   (val-e (nth 4 s))
-                   (pmap (verifyctx-pmap ctx))
-                   (smap (verifyctx-smap ctx)))
-               (cond
-                 ((not (stringp sname))
-                  (err "s-store-global slice name must be a string"))
-                 ((has smap sname)
-                  (err (cat "address-space mismatch: cannot store to shared memory "
-                            sname " with global store")))
-                 ((not (has pmap sname))
-                  (err (cat "s-store-global unknown global slice: " sname)))
-                 (t
-                  (let ((p (get pmap sname)))
-                    (cond
-                      ((not (eq (ir/girparam-kind p) 'slice-mut))
-                       (err (cat "cannot store to immutable/non-mut slice: " sname)))
-                      ((not (eq ty (ir/girparam-elem-ty p)))
-                       (err (cat "s-store-global type mismatch on " sname ": expected "
-                                 (str (ir/girparam-elem-ty p)) ", got " (str ty))))
-                      ((has (verifystate-cp-async-gsrc st) sname)
-                       (check-cp-async-src-write st sname "put!"))
-                      (t
-                       (let ((ri (verify-expr ctx st idx-e)))
-                         (if (not (ok-p ri))
-                           ri
-                           (let* ((ti (nth 0 (cdr ri)))
-                                  (st1 (nth 2 (cdr ri))))
-                             (if (not (eq ti 'i64))
-                               (err (cat "global store index on " sname
-                                         " must be i64, got " (str ti)))
-                               (let ((rv (verify-expr ctx st1 val-e)))
-                                 (if (not (ok-p rv))
-                                   rv
-                                   (let* ((tv (nth 0 (cdr rv)))
-                                          (st2 (nth 2 (cdr rv))))
-                                     (cond
-                                       ((not (eq tv ty))
-                                        (err (cat "s-store-global value type mismatch on " sname
-                                                  ": expected " (str ty) ", got " (str tv))))
-                                       ((has (verifyctx-aliased-mut ctx) sname)
-                                        (let ((ra (check-and-record-alias-idx st2 sname idx-e)))
-                                          (if (not (ok-p ra))
-                                            ra
-                                            (ok (cons s (cdr ra))))))
-                                       (t (ok (cons s st2)))))))))))))))))))
-
-          ((eq tag 's-store-shared)
-           (verify-arity n 5 "s-store-shared"
-             (let ((aname (nth 1 s))
-                   (ty (nth 2 s))
-                   (idx-e (nth 3 s))
-                   (val-e (nth 4 s))
-                   (pmap (verifyctx-pmap ctx))
-                   (smap (verifyctx-smap ctx)))
-               (cond
-                 ((verifystate-cp-async-pending st)
-                  (err "cp-async requires cp-async-commit and cp-async-wait 0 before sync or shared memory access"))
-                 ((not (stringp aname))
-                  (err "s-store-shared array name must be a string"))
-                 ((has pmap aname)
-                  (err (cat "address-space mismatch: cannot store to global/scalar param "
-                            aname " with shared store")))
-                 ((not (has smap aname))
-                  (err (cat "s-store-shared unknown shared array: " aname)))
-                 (t
-                   (let ((sm (get smap aname)))
-                     (if (not (eq ty (ir/girsmem-elem-ty sm)))
-                       (err (cat "s-store-shared type mismatch on " aname ": expected "
-                                 (str (ir/girsmem-elem-ty sm)) ", got " (str ty)))
-                       (let ((ri (verify-expr ctx st idx-e)))
-                         (if (not (ok-p ri))
-                           ri
-                           (let* ((ti (nth 0 (cdr ri)))
-                                  (st1 (nth 2 (cdr ri))))
-                             (if (not (eq ti 'i32))
-                               (err (cat "shared store index on " aname
-                                         " must be i32, got " (str ti)))
-                               (let ((rv (verify-expr ctx st1 val-e)))
-                                 (if (not (ok-p rv))
-                                   rv
-                                   (let* ((tv (nth 0 (cdr rv)))
-                                          (st2 (nth 2 (cdr rv))))
-                                     (if (not (eq tv ty))
-                                       (err (cat "s-store-shared value type mismatch on " aname
-                                                 ": expected " (str ty) ", got " (str tv)))
-                                       (let ((st3 (verifystate-with-dirty-smem
-                                                    st2
-                                                    (put (verifystate-dirty-smem st2) aname t))))
-                                         (ok (cons s st3))))))))))))))))))
-
-          ((eq tag 's-atomic-add-void)
-           (verify-arity n 5 "s-atomic-add-void"
-             (let ((sname (nth 1 s))
-                   (ty (nth 2 s))
-                   (idx-e (nth 3 s))
-                   (val-e (nth 4 s))
-                   (pmap (verifyctx-pmap ctx))
-                   (smap (verifyctx-smap ctx)))
-               (cond
-                 ((not (stringp sname))
-                  (err "s-atomic-add-void slice name must be a string"))
-                 ((has smap sname)
-                  (err (cat "address-space mismatch: atomic-add targets global memory, not shared "
-                            sname)))
-                 ((not (has pmap sname))
-                  (err (cat "s-atomic-add-void unknown global slice: " sname)))
-                 (t
-                  (let ((p (get pmap sname)))
-                    (cond
-                      ((not (eq (ir/girparam-kind p) 'slice-mut))
-                       (err (cat "atomic-add requires mutable global slice, got "
-                                 sname " (" (str (ir/girparam-kind p)) ")")))
-                      ((not (atomic-shfl-ty-p ty))
-                       (err (cat "atomic-add requires f32, i32, or u32, got " (str ty))))
-                      ((not (eq ty (ir/girparam-elem-ty p)))
-                       (err (cat "atomic-add type mismatch on " sname ": expected "
-                                 (str (ir/girparam-elem-ty p)) ", got " (str ty))))
-                      ((has (verifystate-cp-async-gsrc st) sname)
-                       (check-cp-async-src-write st sname "atomic-add"))
-                      (t
-                       (let ((ri (verify-expr ctx st idx-e)))
-                         (if (not (ok-p ri))
-                           ri
-                           (let* ((ti (nth 0 (cdr ri)))
-                                  (st1 (nth 2 (cdr ri))))
-                             (if (not (eq ti 'i64))
-                               (err (cat "atomic-add index on " sname
-                                         " must be i64, got " (str ti)))
-                               (let ((rv (verify-expr ctx st1 val-e)))
-                                 (if (not (ok-p rv))
-                                   rv
-                                   (let* ((tv (nth 0 (cdr rv)))
-                                          (st2 (nth 2 (cdr rv))))
-                                     (cond
-                                       ((not (eq tv ty))
-                                        (err (cat "atomic-add value type mismatch on " sname
-                                                  ": expected " (str ty) ", got " (str tv))))
-                                       ((has (verifyctx-aliased-mut ctx) sname)
-                                        (let ((ra (check-and-record-alias-idx st2 sname idx-e)))
-                                          (if (not (ok-p ra))
-                                            ra
-                                            (ok (cons s (cdr ra))))))
-                                       (t (ok (cons s st2)))))))))))))))))))
-
-          ((eq tag 's-cp-async)
-           (verify-arity n 6 "s-cp-async"
-             (let ((aname (nth 1 s))
-                   (ty (nth 2 s))
-                   (sidx-e (nth 3 s))
-                   (sname (nth 4 s))
-                   (gidx-e (nth 5 s))
-                   (pmap (verifyctx-pmap ctx))
-                   (smap (verifyctx-smap ctx)))
-               (cond
-                 ((not (stringp aname))
-                  (err "s-cp-async shared array name must be a string"))
-                 ((has pmap aname)
-                  (err (cat "address-space mismatch in cp-async: expected shared array, got param " aname)))
-                 ((not (has smap aname))
-                  (err (cat "s-cp-async unknown shared array: " aname)))
-                 ((not (stringp sname))
-                  (err "s-cp-async global slice name must be a string"))
-                 ((has smap sname)
-                  (err (cat "address-space mismatch in cp-async: expected global slice, got shared " sname)))
-                 ((not (has pmap sname))
-                  (err (cat "s-cp-async unknown global slice: " sname)))
-                 (t
-                  (let ((sm (get smap aname))
-                        (gp (get pmap sname)))
-                    (cond
-                      ((not (slice-param-p gp))
-                       (err (cat "s-cp-async target is not a global slice: " sname)))
-                      ((not (fx= (ir/ty-bytes ty) 4))
-                       (err (cat "s-cp-async requires 4-byte element type (f32, i32, u32), got " (str ty))))
-                      ((not (eq ty (ir/girsmem-elem-ty sm)))
-                       (err (cat "s-cp-async shared type mismatch on " aname ": expected "
-                                 (str (ir/girsmem-elem-ty sm)) ", got " (str ty))))
-                      ((not (eq ty (ir/girparam-elem-ty gp)))
-                       (err (cat "s-cp-async global type mismatch on " sname ": expected "
-                                 (str (ir/girparam-elem-ty gp)) ", got " (str ty))))
-                      (t
-                       (let ((rsi (verify-expr ctx st sidx-e)))
-                         (if (not (ok-p rsi))
-                           rsi
-                           (let ((tsi (nth 0 (cdr rsi)))
-                                 (st1 (nth 2 (cdr rsi))))
-                             (if (not (eq tsi 'i32))
-                               (err (cat "s-cp-async shared index on " aname " must be i32, got " (str tsi)))
-                               (let ((rgi (verify-expr ctx st1 gidx-e)))
-                                 (if (not (ok-p rgi))
-                                   rgi
-                                   (let* ((tgi (nth 0 (cdr rgi)))
-                                          (st2 (nth 2 (cdr rgi))))
-                                     (if (not (eq tgi 'i64))
-                                       (err (cat "s-cp-async global index on " sname " must be i64, got " (str tgi)))
-                                       (let* ((st3 (verifystate-with-cp-async-gsrc
-                                                     (verifystate-with-cp-async-smem
-                                                       (verifystate-with-cp-async-uncommitted
-                                                         (verifystate-with-cp-async-pending
-                                                           (verifystate-with-dirty-smem
-                                                             st2
-                                                             (put (verifystate-dirty-smem st2) aname t))
-                                                           t)
-                                                         t)
-                                                       (put (verifystate-cp-async-smem st2) aname t))
-                                                     (add-cp-async-src (verifystate-cp-async-gsrc st2)
-                                                                       sname
-                                                                       (verifyctx-aliases ctx))))
-                                              (is-aliased (or (has (verifyctx-aliased-ro ctx) sname)
-                                                              (has (verifyctx-aliased-mut ctx) sname))))
-                                         (if is-aliased
-                                           (let ((ra (check-and-record-alias-idx st3 sname gidx-e)))
-                                             (if (not (ok-p ra))
-                                               ra
-                                               (ok (cons s (cdr ra)))))
-                                           (ok (cons s st3))))))))))))))))))))
-
+          ((eq tag 's-let) (verify-stmt-let ctx st n s))
+          ((eq tag 's-set) (verify-stmt-set ctx st n s))
+          ((eq tag 's-store-global) (verify-stmt-store-global ctx st n s))
+          ((eq tag 's-store-shared) (verify-stmt-store-shared ctx st n s))
+          ((eq tag 's-atomic-add-void) (verify-stmt-atomic-add-void ctx st n s))
+          ((eq tag 's-cp-async) (verify-stmt-cp-async ctx st n s))
           ((eq tag 's-cp-async-commit)
            (cond
              ((not (fx= n 1)) (err "s-cp-async-commit expects 1 element"))
@@ -1510,7 +1606,6 @@
              ((verifystate-saw-div-return st)
               (err "cp-async-commit is not permitted after a divergent return"))
              (t (ok (cons s (verifystate-with-cp-async-uncommitted st nil))))))
-
           ((eq tag 's-cp-async-wait)
            (cond
              ((not (fx= n 2)) (err "s-cp-async-wait expects 2 elements"))
@@ -1527,79 +1622,7 @@
                               (map))
                             (map)))))
              (t (ok (cons s st)))))
-
-          ((eq tag 's-mma-m16n8k16)
-           (cond
-             ((not (fx= n 5)) (err "s-mma-m16n8k16 expects 5 elements"))
-             ((verifystate-in-div-ctrl st)
-              (err "mma-bf16-m16n8k16! is not permitted inside divergent control flow"))
-             ((verifystate-saw-div-return st)
-              (err "mma-bf16-m16n8k16! is not permitted after a divergent return"))
-             ((not (fx= (fxmod (verifyctx-block-size ctx) 32) 0))
-              (err (cat "mma-bf16-m16n8k16! requires block size to be a multiple of 32, got "
-                        (str (verifyctx-block-size ctx)))))
-             (t
-              (let ((a-es (nth 1 s))
-                    (b-es (nth 2 s))
-                    (c-es (nth 3 s))
-                    (d-vars (nth 4 s)))
-                (cond
-                  ((or (not (proper-list-p a-es)) (not (fx= (length a-es) 4)))
-                   (err "s-mma-m16n8k16 expects 4 A operands"))
-                  ((or (not (proper-list-p b-es)) (not (fx= (length b-es) 2)))
-                   (err "s-mma-m16n8k16 expects 2 B operands"))
-                  ((or (not (proper-list-p c-es)) (not (fx= (length c-es) 4)))
-                   (err "s-mma-m16n8k16 expects 4 C operands"))
-                  ((or (not (proper-list-p d-vars)) (not (fx= (length d-vars) 4)))
-                   (err "s-mma-m16n8k16 expects 4 D output variables"))
-                  (t
-                   (let ((rd (check-mma-dvars st d-vars (map))))
-                     (if (not (ok-p rd))
-                       rd
-                       (let ((ra (verify-expr-list-ty ctx st a-es 'u32 "s-mma-m16n8k16 A operand")))
-                         (if (not (ok-p ra))
-                           ra
-                           (let ((rb (verify-expr-list-ty ctx (cdr ra) b-es 'u32 "s-mma-m16n8k16 B operand")))
-                             (if (not (ok-p rb))
-                               rb
-                               (let ((rc (verify-expr-list-ty ctx (cdr rb) c-es 'f32 "s-mma-m16n8k16 C operand")))
-                                 (if (not (ok-p rc))
-                                   rc
-                                   (let* ((st1 (cdr rc))
-                                          (dvars1 (set-add-keys (verifystate-div-vars st1) d-vars))
-                                          (bv (bump-vars-ver-loop d-vars
-                                                                  (verifystate-var-ver st1)
-                                                                  (verifystate-ver-cnt st1)))
-                                          (lmut0 (verifystate-loop-mut-vars st1))
-                                          (in-lp (verifystate-in-loop st1))
-                                          (in-lc (verifystate-in-lmut-ctrl st1))
-                                          (uses-lm (or in-lc
-                                                       (any-expr-uses-var-p a-es lmut0)
-                                                       (any-expr-uses-var-p b-es lmut0)
-                                                       (any-expr-uses-var-p c-es lmut0)
-                                                       (and in-lp
-                                                            (or (any-expr-impure-p a-es)
-                                                                (any-expr-impure-p b-es)
-                                                                (any-expr-impure-p c-es)))))
-                                          (lmut1 (if uses-lm (set-add-keys lmut0 d-vars) lmut0))
-                                          (st2 (make-verifystate (verifystate-var-types st1)
-                                                                 (verifystate-local-vars st1)
-                                                                 dvars1
-                                                                 (verifystate-dirty-smem st1)
-                                                                 (verifystate-in-div-ctrl st1)
-                                                                 (verifystate-saw-div-return st1)
-                                                                 (car bv)
-                                                                 (verifystate-alias-idxs st1)
-                                                                 (cdr bv)
-                                                                 lmut1
-                                                                 (verifystate-cp-async-pending st1)
-                                                                 (verifystate-cp-async-uncommitted st1)
-                                                                 (verifystate-cp-async-smem st1)
-                                                                 in-lp
-                                                                 in-lc
-                                                                 (verifystate-cp-async-gsrc st1))))
-                                     (ok (cons s st2)))))))))))))))))
-
+          ((eq tag 's-mma-m16n8k16) (verify-stmt-mma ctx st n s))
           ((eq tag 's-sync)
            (cond
              ((not (fx= n 1)) (err "s-sync expects 1 element"))
@@ -1610,8 +1633,7 @@
              ((verifystate-cp-async-pending st)
               (err "cp-async requires cp-async-commit and cp-async-wait 0 before sync or shared memory access"))
              (t
-               (ok (cons s (verifystate-with-dirty-smem st (map)))))))
-
+              (ok (cons s (verifystate-with-dirty-smem st (map)))))))
           ((eq tag 's-return)
            (cond
              ((not (fx= n 1)) (err "s-return expects 1 element"))
@@ -1620,13 +1642,8 @@
              ((verifystate-in-div-ctrl st)
               (ok (cons s (verifystate-with-saw-div-return st t))))
              (t (ok (cons s st)))))
-
-          ((eq tag 's-if)
-           (verify-if ctx st s))
-
-          ((eq tag 's-while)
-           (verify-while ctx st s))
-
+          ((eq tag 's-if) (verify-if ctx st s))
+          ((eq tag 's-while) (verify-while ctx st s))
           (t (err (cat "unknown statement tag: " (str tag))))))))
 
   ;; Verifies a sequence of IR statements left-to-right, threading analysis state.
