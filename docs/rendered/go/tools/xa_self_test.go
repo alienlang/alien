@@ -1178,6 +1178,8 @@ func xatCompilerModules() any {
 		"xa_air_rt_core_str",
 		"xa_air_rt_link",
 		"xa_air_rt_pal",
+		"xa_air_rt_pal_ffi",
+		"xa_air_rt_pal_lib",
 		"xa_air_rt_pal_win",
 		"xa_air_rt_w1_num",
 		"xa_air_rt_w1_num_big",

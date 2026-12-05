@@ -45135,7 +45135,7 @@
 
 ;;; src/xa_air_rt_pal.aln -- OS Platform Abstraction Layer (Linux Static, Linux Lib, Darwin, iOS)
 ;;; Stage-0 compliant, pure Alien-S v2 routines lowering to direct Linux syscalls or libSystem call.ext.
-;;; Covers OS PAL (§4), FFI marshaling & foreign-memory helpers (§3.2), and linearizable --lib lifecycle (§5.4).
+;;; Holds OS primitives and assembles the PAL, FFI, and --lib lifecycle routine list.
 
 ;; Return the canonical PAL open-flag bit for the named flag (for cross-target translation).
 (def xa-pal-open-flag-bit (name)
@@ -45236,8 +45236,8 @@
 (def xa-air-rt-pal-import-names ()
   (xa-air-rt-pal-ext-names-loop (xa-air-rt-pal-routines) nil))
 
-;; Return PAL flag translation, 4-class error normalization, and memory management routines.
-(def xa-air-rt-pal-core-routines ()
+;; Probe FSGSBASE and translate PAL open flags to native flag bits.
+(def- xa-air-rt-pal-core-open-flags ()
   '(
     ;; Apple arms sign-extend libSystem int results, (sext i64 (trunc i32 ...)): AAPCS64 leaves the upper half
     ;; of x0 unspecified for a 32-bit return, so a -1 would otherwise read as 4294967295.
@@ -45286,7 +45286,11 @@
             (if (!= (and pal_flags 256) 0) (set! out (or out 65536)))    ;; O_DIRECTORY = 0x10000
             (if (!= (and pal_flags 512) 0) (set! out (or out 128)))))    ;; O_EXCL = 0x80
         (ret out)))
+   ))
 
+;; Normalize host errno values for guarded and raw callers.
+(def- xa-air-rt-pal-core-errno ()
+  '(
     ;; Map a positive OS-native errno code to its canonical positive PAL_E* code (Linux identity, Darwin remapped).
     (routine "rt_pal_map_os_errno" ((e i64)) -> (i64)
       (attrs noguard no-tc)
@@ -45378,7 +45382,11 @@
               (ret (- 0 (if (<= e 0) 22 e))))))
         (portable
           (ret -22))))
+   ))
 
+;; Provide PAL mappings, page advice, protection, and JIT memory primitives.
+(def- xa-air-rt-pal-core-memory ()
+  '(
     ;; Map sz bytes of anonymous RW private memory; returns pointer >= 0 or negative -PAL_E*.
     (routine "rt_pal_mmap_anon" ((sz i64)) -> (i64)
       (attrs noguard)
@@ -45504,8 +45512,14 @@
         (portable (ret))))
    ))
 
-;; Return PAL file, filesystem, time, RNG, and process routines.
-(def xa-air-rt-pal-fs-routines ()
+;; Return PAL flag translation, 4-class error normalization, and memory management routines.
+(def xa-air-rt-pal-core-routines ()
+  (->> (xa-air-rt-pal-core-memory)
+    (xa-append-fast (xa-air-rt-pal-core-errno))
+    (xa-append-fast (xa-air-rt-pal-core-open-flags))))
+
+;; Provide fd I/O and normalize path and fd stat results.
+(def- xa-air-rt-pal-fs-file-io ()
   '(
     ;; Open NUL-terminated path with canonical PAL_O_* flags and mode; uses variadic open(2) on Apple.
     (routine "rt_pal_open" ((path i64) (pal_flags i64) (mode i64)) -> (i64)
@@ -45621,7 +45635,11 @@
               (store i64 out 32 (load i64 tmp 24))
               (store i64 out 40 (load i64 tmp 32))
               (ret 0))))))
+   ))
 
+;; Wrap path operations and descriptor flag changes in the PAL ABI.
+(def- xa-air-rt-pal-fs-paths-and-flags ()
+  '(
     ;; Create a directory with mode; returns 0 or -PAL_E*.
     (routine "rt_pal_mkdir" ((path i64) (mode i64)) -> (i64)
       (attrs noguard)
@@ -45718,7 +45736,11 @@
             (ret 0)))
         (portable
           (ret (sys fcntl fd 2 1)))))
+   ))
 
+;; Provide clocks, RNG, exit, pipes, and executable path lookup.
+(def- xa-air-rt-pal-fs-process-basics ()
+  '(
     ;; Read monotonic clock in nanoseconds (CLOCK_MONOTONIC=6 on Apple, 1 on Linux).
     (routine "rt_pal_clock_ns" () -> (i64)
       (attrs noguard)
@@ -45803,7 +45825,11 @@
           (ret -38))
         (portable
           (ret -38))))
+   ))
 
+;; Enumerate directory entries through the native filesystem ABI.
+(def- xa-air-rt-pal-fs-directory-list ()
+  '(
     ;; Enumerate a directory once via a single DIR* (opendir/readdir/closedir) on Apple, returning an Alien cons list of
     ;; names (skipping . and ..). Names are staged as [u16 len][bytes] records in an mmap buffer and the DIR* is closed
     ;; before any GC allocation; while the strings are built the buffer sits in the TC scratch slots (+88 base, +312
@@ -45876,7 +45902,11 @@
                 (ret acc)))))
         (portable
           (ret (nil)))))
+   ))
 
+;; Provide process spawning and PATH-based executable lookup.
+(def- xa-air-rt-pal-fs-spawn ()
+  '(
     ;; Spawn a child process via posix_spawn on macOS (Class 2 direct error code); never emitted on iOS.
     (routine "rt_pal_posix_spawn" ((pid_out i64) (path i64) (file_actions i64) (attrp i64) (argv i64) (envp i64)) -> (i64)
       (attrs noguard)
@@ -45980,8 +46010,16 @@
           (ret -38))))
    ))
 
-;; Return PAL threading, stack bounds, Darwin 64-bucket futex parking table, and socket routines.
-(def xa-air-rt-pal-sync-net-routines ()
+;; Return PAL file, filesystem, time, RNG, and process routines.
+(def xa-air-rt-pal-fs-routines ()
+  (->> (xa-air-rt-pal-fs-spawn)
+    (xa-append-fast (xa-air-rt-pal-fs-directory-list))
+    (xa-append-fast (xa-air-rt-pal-fs-process-basics))
+    (xa-append-fast (xa-air-rt-pal-fs-paths-and-flags))
+    (xa-append-fast (xa-air-rt-pal-fs-file-io))))
+
+;; Provide basic thread creation, handle lookup, and joins.
+(def- xa-air-rt-pal-sync-net-threads ()
   '(
     ;; Spawn a new OS thread running fn_ptr(arg); writes thread handle to out_tid and returns 0 or -PAL_E*.
     (routine "rt_pal_thread_spawn" ((fn_ptr i64) (arg i64) (out_tid i64)) -> (i64)
@@ -46110,7 +46148,11 @@
           (if (< h 0) (call-ext-raw-void "pthread_join" 0 (and h 9223372036854775807) 0))
           (ret))
         (portable (ret))))
+   ))
 
+;; Provide pthread trampoline setup, teardown, and the fail-closed fallback.
+(def- xa-air-rt-pal-sync-net-trampoline ()
+  '(
     ;; Unpack 32-byte pthread start packet {entry_fn, arg, tc, flags} into out_buf[0..24], free packet, set [tc+504]
     ;; stack limit, mark the TC runtime-owned (TC+70072 = 1, so alien_lib_thread_detach() never frees a live runtime
     ;; thread's TC) and bind the --lib TLS key when library mode is active.
@@ -46188,7 +46230,11 @@
           (call-ext-raw-void "abort" 0)
           (ret 0))
         (portable (ret 0))))
+   ))
 
+;; Start runtime threads with a thread context and optional join handle.
+(def- xa-air-rt-pal-sync-net-spawn-tc ()
+  '(
     ;; GC-safe runtime thread start on Apple and Android with an 8 MiB pthread stack and a malloc'd 32-byte start packet
     ;; {entry_fn, arg, tc, flags}, launching the machine-level rt_pal_pthread_trampoline (xa-air-rt-pal-a64-pthread-tramp-ir,
     ;; xa-air-rt-pal-x64-pthread-tramp-ir) so pthread owns and reclaims the stack on exit. Apple: joinable == 0 detaches
@@ -46309,7 +46355,11 @@
           (tailcall "rt_pal_thread_spawn_tc_opts" entry_fn arg tc out_tid 0 0))
         (portable
           (ret -38))))
+   ))
 
+;; Expose thread identity, stack bounds, and scheduler yield.
+(def- xa-air-rt-pal-sync-net-stack-and-yield ()
+  '(
     ;; Return the current OS thread ID (pthread_threadid_np on Apple, gettid on Linux).
     (routine "rt_pal_tid" () -> (i64)
       (attrs noguard)
@@ -46376,7 +46426,11 @@
           (call-ext-raw-void "sched_yield" 0))
         (portable
           (sys-void sched_yield))))
+   ))
 
+;; Provide futex setup, teardown, wait, and wake across native ABIs.
+(def- xa-air-rt-pal-sync-net-futex ()
+  '(
     ;; Initialize the 64-bucket public libSystem futex parking table on Apple with rollback on failure (no-op on Linux).
     (routine "rt_pal_futex_table_init" () -> (i64)
       (attrs noguard no-tc)
@@ -46489,7 +46543,11 @@
               (ret (- 0 (call "rt_pal_map_os_errno" rc_w))))))
         (portable
           (ret (sys futex addr 129 count 0 0 0)))))
+   ))
 
+;; Translate socket address buffers between the PAL and Darwin layouts.
+(def- xa-air-rt-pal-sync-net-sockaddr ()
+  '(
     ;; Helper translating Linux sockaddr_in/sockaddr_in6/sockaddr_un (2B family) into Darwin sockaddr (1B len + 1B family) into dst.
     (routine "rt_pal_sockaddr_to_darwin" ((src i64) (slen i64) (dst i64)) -> (i64)
       (attrs noguard)
@@ -46542,7 +46600,11 @@
         (if (== fam 30) (set! fam 10))
         (store i16 (i64->ptr addr) 0 (trunc i16 fam)))
       (ret))
+   ))
 
+;; Provide socket creation and connection setup on each native ABI.
+(def- xa-air-rt-pal-sync-net-connections ()
+  '(
     ;; Create a socket; on Apple maps AF_INET6 (10->30), strips Linux SOCK_NONBLOCK/SOCK_CLOEXEC, applies fcntl, and sets SO_NOSIGPIPE=0x1022.
     (routine "rt_pal_socket" ((domain i64) (stype i64) (proto i64)) -> (i64)
       (attrs noguard)
@@ -46619,7 +46681,11 @@
             (ret 0)))
         (portable
           (ret (sys connect fd addr addrlen)))))
+   ))
 
+;; Provide socket message I/O and map Darwin socket option numbers.
+(def- xa-air-rt-pal-sync-net-messages ()
+  '(
     ;; Send bytes on socket fd; masks off Linux MSG_NOSIGNAL (0x4000), maps MSG_DONTWAIT (0x40->0x80) and passes the
     ;; translated destination with its Darwin length (rt_pal_sockaddr_len_darwin, like bind/connect) on Apple.
     (routine "rt_pal_sendto" ((fd i64) (buf i64) (n i64) (flags i64) (addr i64) (addrlen i64)) -> (i64)
@@ -46688,7 +46754,11 @@
       (if (== optname 20) (ret 4102))    ;; SO_RCVTIMEO (0x1006)
       (if (== optname 21) (ret 4101))    ;; SO_SNDTIMEO (0x1005)
       (ret -1))
+   ))
 
+;; Provide socket option access, name queries, shutdown, and polling.
+(def- xa-air-rt-pal-sync-net-options-and-poll ()
+  '(
     ;; Set socket option; translates Linux SOL_SOCKET=1 (rt_pal_darwin_so_opt; unknown options -> -ENOPROTOOPT) and
     ;; IPPROTO_IPV6=41 IPV6_V6ONLY to Darwin values.
     (routine "rt_pal_setsockopt" ((fd i64) (level i64) (optname i64) (optval i64) (optlen i64)) -> (i64)
@@ -46768,8 +46838,20 @@
               (ret (sys ppoll fds nfds (ptr->i64 ts) 0 8)))))))
    ))
 
-;; Return Apple syscall compatibility bridges used when legacy Linux (sys ...) forms lower on Darwin/iOS.
-(def xa-air-rt-pal-compat-routines ()
+;; Return PAL threading, stack bounds, Darwin 64-bucket futex parking table, and socket routines.
+(def xa-air-rt-pal-sync-net-routines ()
+  (->> (xa-air-rt-pal-sync-net-options-and-poll)
+    (xa-append-fast (xa-air-rt-pal-sync-net-messages))
+    (xa-append-fast (xa-air-rt-pal-sync-net-connections))
+    (xa-append-fast (xa-air-rt-pal-sync-net-sockaddr))
+    (xa-append-fast (xa-air-rt-pal-sync-net-futex))
+    (xa-append-fast (xa-air-rt-pal-sync-net-stack-and-yield))
+    (xa-append-fast (xa-air-rt-pal-sync-net-spawn-tc))
+    (xa-append-fast (xa-air-rt-pal-sync-net-trampoline))
+    (xa-append-fast (xa-air-rt-pal-sync-net-threads))))
+
+;; Bridge Linux memory, open, RNG, clock, and futex calls to native APIs.
+(def- xa-air-rt-pal-compat-memory-and-time ()
   '(
     ;; Translate Linux mmap(addr, len, prot, flags, fd, off) to Apple libSystem mmap: MAP_SHARED (1) and MAP_FIXED
     ;; (0x10) keep their values, MAP_PRIVATE (2) is the default otherwise, MAP_ANONYMOUS 0x20 -> 0x1000.
@@ -46867,7 +46949,11 @@
         (if (or (== cmd 1) (== cmd 10))
           (tailcall "rt_pal_futex_wake" addr val))
         (ret -38)))
+   ))
 
+;; Bridge legacy fd, polling, and path operations to native APIs.
+(def- xa-air-rt-pal-compat-fd-and-paths ()
+  '(
     ;; Bridge Linux fcntl(fd, cmd, arg) to Apple variadic fcntl(2), translating every command the runtime issues.
     ;; F_DUPFD/F_GETFD pass through, F_DUPFD_CLOEXEC 1030 -> 67, O_NONBLOCK/O_APPEND flags map both ways, others -EINVAL.
     (routine "rt_pal_sys_fcntl" ((fd i64) (cmd i64) (arg i64)) -> (i64)
@@ -46982,7 +47068,11 @@
     (routine "rt_pal_sys_fchmodat" ((dirfd i64) (path i64) (mode i64) (flags i64)) -> (i64)
       (attrs noguard)
       (tailcall "rt_pal_chmod" path mode))
+   ))
 
+;; Bridge wait, signal delivery, and descriptor calls; supply ENOSYS stubs.
+(def- xa-air-rt-pal-compat-process ()
+  '(
     ;; Bridge Linux wait4(pid, status, opts, rusage) to Apple waitpid. The wait status layout matches Linux, but a
     ;; terminating (low 7 bits) or stopping (bits 8..15 when the low byte is 0x7f) signal is a Darwin number and is
     ;; mapped back with rt_pal_unmap_sig (Darwin-only signals are left as they are).
@@ -47074,7 +47164,11 @@
     (routine "rt_pal_sys_enosys3" ((a0 i64) (a1 i64) (a2 i64)) -> (i64) (attrs noguard) (ret -38))
     (routine "rt_pal_sys_enosys4" ((a0 i64) (a1 i64) (a2 i64) (a3 i64)) -> (i64) (attrs noguard) (ret -38))
     (routine "rt_pal_sys_enosys5" ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> (i64) (attrs noguard) (ret -38))
+   ))
 
+;; Translate resource IDs, signals, masks, and sigaction layouts.
+(def- xa-air-rt-pal-compat-signal-layout ()
+  '(
     ;; Map Linux RLIMIT_* resource ID (0..9) to Darwin RLIMIT_* resource ID, or -1 if unsupported.
     (routine "rt_pal_map_rlimit_res" ((res i64)) -> (i64)
       (attrs noguard)
@@ -47191,7 +47285,11 @@
                 (ret 0)))))
         (portable
           (ret (sys rt_sigaction sig act oldact sigsetsize)))))
+   ))
 
+;; Bridge resource limit queries and Linux stat layouts to native APIs.
+(def- xa-air-rt-pal-compat-limits-and-stat ()
+  '(
     ;; Bridge Linux getrlimit(res, rlim) to Darwin _getrlimit with resource ID and RLIM_INFINITY translation.
     (routine "rt_pal_sys_getrlimit" ((res i64) (rlim i64)) -> (i64)
       (attrs noguard)
@@ -47312,13 +47410,125 @@
           (ret (sys statx dirfd path flags mask out_buf)))))
    ))
 
-;; Return FFI value marshaling, cleanup unwind, error buffer, and foreign-memory builtins (§3.2). Every builtin that
-;; reads, writes, copies, allocates or frees foreign memory (and the raw-pointer sys-fd-*-ptr ones) starts with the
-;; Tier-1 gate (sandbox == 2 tail-calls rt_ffi_sb_cap_val): a host closure handed to a sandbox reaches these entries
-;; past every static check. So do the c-str marshalers (rt_ffi_val_to_cstr_buf, rt_ffi_cstr_to_val), behind the gate
-;; air-lower emits ahead of every extern-c call and ffi-callback address. ffi-ptr-add, ffi-null-ptr, ffi-ptr-null?
-;; and the scalar marshalers only compute, compare or convert integers and floats.
-(def xa-air-rt-pal-ffi-routines ()
+;; Return Apple syscall compatibility bridges used when legacy Linux (sys ...) forms lower on Darwin/iOS.
+(def xa-air-rt-pal-compat-routines ()
+  (->> (xa-air-rt-pal-compat-limits-and-stat)
+    (xa-append-fast (xa-air-rt-pal-compat-signal-layout))
+    (xa-append-fast (xa-air-rt-pal-compat-process))
+    (xa-append-fast (xa-air-rt-pal-compat-fd-and-paths))
+    (xa-append-fast (xa-air-rt-pal-compat-memory-and-time))))
+
+;; Return the Apple AArch64 machine-level pthread start routine rt_pal_pthread_trampoline (C ABI, x0 = start
+;; packet) as AArch64 ASM IR: saves x19..x30, unpacks the packet through rt_pal_pthread_trampoline_prep, sets
+;; x28 = tc, x27 = [tc+16] (hp), x26 = [tc+24] (hl), x19..x22 = nil and a hard-terminated counted frame
+;; ([x29] = 0, [x29-8] = 0 slots), calls entry(arg), clears the --lib TLS binding, then publishes [tc+192] = 1
+;; (store-release, last: a reaper or shutdown that sees it may free the TC and delete rt_lib_tc_key) and returns NULL.
+;; Appended to Apple and Android objects only (never writes TPIDR_EL0, so Bionic's thread pointer stays intact).
+(def xa-air-rt-pal-a64-pthread-tramp-ir ()
+  (list
+    (list 'lbl "rt_pal_pthread_trampoline")
+    (list 'stp-pre 29 30 31 -2)
+    (list 'mov-rr 29 31)
+    (list 'stp-pre 19 20 31 -2)
+    (list 'stp-pre 21 22 31 -2)
+    (list 'stp-pre 23 24 31 -2)
+    (list 'stp-pre 25 26 31 -2)
+    (list 'stp-pre 27 28 31 -2)
+    ;; sp+0..31: unpacked {entry, arg, tc, tls_bound}; sp+32: slot count 0; sp+40: frame link 0.
+    (list 'sub-i 31 31 48)
+    (list 'add-i 1 31 0)
+    (list 'bl "rt_pal_pthread_trampoline_prep")
+    (list 'ldr-x 9 31 0)
+    (list 'ldr-x 0 31 8)
+    (list 'ldr-x 28 31 16)
+    (list 'str-x 28 28 0)
+    (list 'ldr-x 27 28 16)
+    (list 'ldr-x 26 28 24)
+    (list 'movz 19 7 0)
+    (list 'movz 20 7 0)
+    (list 'movz 21 7 0)
+    (list 'movz 22 7 0)
+    (list 'add-i 29 31 40)
+    (list 'str-x 31 29 0)
+    (list 'stur-x 31 29 -8)
+    (list 'blr 9)
+    (list 'ldr-x 0 31 24)
+    (list 'bl "rt_pal_pthread_trampoline_fini")
+    (list 'ldr-x 16 31 16)
+    (list 'add-i 16 16 192)
+    (list 'movz 17 1 0)
+    (list 'stlr-x 17 16)
+    (list 'add-i 31 31 48)
+    (list 'ldp-post 27 28 31 2)
+    (list 'ldp-post 25 26 31 2)
+    (list 'ldp-post 23 24 31 2)
+    (list 'ldp-post 21 22 31 2)
+    (list 'ldp-post 19 20 31 2)
+    (list 'ldp-post 29 30 31 2)
+    (list 'movz 0 0 0)
+    (list 'ret)))
+
+;; Return the x86-64 Android (tc-r15) machine-level pthread start routine rt_pal_pthread_trampoline (SysV C ABI, rdi =
+;; start packet) as x86-64 IR: saves rbx/rbp/r12..r15, unpacks the packet through rt_pal_pthread_trampoline_prep,
+;; sets r15 = tc ([tc] = tc), r12 = [tc+16] (hp), r13 = [tc+24] (hl), rbx/r14 = nil and a terminated counted frame
+;; ([rbp] = 0, [rbp-8] = 0 slots), calls entry(arg), clears the --lib TLS binding, then publishes [tc+192] = 1
+;; (a plain x86-64 store is a release store; last, since a reaper or shutdown that sees it may free the TC and delete
+;; rt_lib_tc_key), restores the callee-saved registers and returns NULL. Never touches %gs, FSGSBASE or arch_prctl (Bionic owns the thread's TLS).
+(def xa-air-rt-pal-x64-pthread-tramp-ir ()
+  (list
+    (list 0 "rt_pal_pthread_trampoline")
+    (list 18 3) (list 18 5) (list 18 12) (list 18 13) (list 18 14) (list 18 15)
+    ;; rsp+0..31: unpacked {entry, arg, tc, tls_bound} (rsp 16-byte aligned after the 6 pushes and this sub).
+    (list 12 4 40)
+    (list 1 6 4)
+    (list 9 "rt_pal_pthread_trampoline_prep")
+    (list 2 15 4 16)
+    (list 3 15 0 15)
+    (list 2 12 15 16)
+    (list 2 13 15 24)
+    (list 4 3 7) (list 4 14 7)
+    (list 2 0 4 0)
+    (list 2 7 4 8)
+    (list 20 0)
+    (list 1 5 4)
+    (list 20 0)
+    (list 59 0)
+    (list 11 4 16)
+    (list 2 7 4 24)
+    (list 9 "rt_pal_pthread_trampoline_fini")
+    (list 2 10 4 16)
+    (list 4 11 1)
+    (list 3 10 192 11)
+    (list 11 4 40)
+    (list 19 15) (list 19 14) (list 19 13) (list 19 12) (list 19 5) (list 19 3)
+    (list 163 0 0)
+    (list 21)))
+
+;; Drop the fail-closed AIR rt_pal_pthread_trampoline from a lowered runtime function list, for object writers
+;; that append the machine-level trampoline (xa-air-rt-pal-a64-pthread-tramp-ir, xa-air-rt-pal-x64-pthread-tramp-ir)
+;; under the same label.
+(def xa-air-rt-pal-drop-fallback-tramp (fns acc)
+  (cond
+    ((null fns) (reverse acc))
+    ((equal (xa-air-fn-name (car fns)) "rt_pal_pthread_trampoline")
+     (xa-air-rt-pal-drop-fallback-tramp (cdr fns) acc))
+    (t (xa-air-rt-pal-drop-fallback-tramp (cdr fns) (cons (car fns) acc)))))
+
+;; Return the complete list of Alien-S v2 PAL, FFI, and --lib lifecycle runtime routines.
+(def xa-air-rt-pal-routines ()
+  (xa-air-rt-pal-concat
+    (list (xa-air-rt-pal-core-routines)
+          (xa-air-rt-pal-fs-routines)
+          (xa-air-rt-pal-sync-net-routines)
+          (xa-air-rt-pal-compat-routines)
+          (xa-air-rt-pal-ffi-routines)
+          (xa-air-rt-pal-ffi-scan-routines)
+          (xa-air-rt-pal-lib-routines))))
+
+;;; Foreign ABI marshaling and checked foreign-memory routines for the runtime PAL.
+
+;; Enforce the foreign-memory capability gate and marshal scalar values.
+(def- xa-air-rt-pal-ffi-scalars ()
   '(
     ;; Tier-1 gate of the foreign-memory builtins, tail-called from their entry when sandbox == 2: no sandbox holds
     ;; `ffi` (rt_sb_parse_cap_tok refuses it), so such a call, which only a host closure run inside a sandbox can make,
@@ -47424,7 +47634,11 @@
       (if (== b 0)
         (ret (nil))
         (ret (load val (i64->ptr (sym-addr "rt_val_t")) 0))))
+   ))
 
+;; Marshal C strings and unwind temporary allocations.
+(def- xa-air-rt-pal-ffi-strings-and-cleanup ()
+  '(
     ;; Marshal C const char * into an immutable Alien str; traps on NULL or missing NUL within 16 MiB.
     ;; Tier-1 gate: it reads foreign memory, so inside a sandbox (a host closure run there) the call is a capability
     ;; violation.
@@ -47535,7 +47749,11 @@
             (call-void "rt_ffi_cleanup_free_node" cur sz)
             (set! cur prev)))
         (tc-store ffi-cleanup-top target_top)))
+   ))
 
+;; Track FFI errors and implement checked pointer arithmetic.
+(def- xa-air-rt-pal-ffi-errors-and-pointers ()
+  '(
     ;; Atomically adjust rt_lib_err_active in --lib/.o builds (no-op in static zero-libc ELF builds).
     ;; All "raw" PAL globals are 8-byte words emitted 8-byte aligned in .data, satisfying x86-64 lock xadd
     ;; and AArch64 ldxr/stxr/ldadd alignment requirements. rt_lib_err_active is an aggregate count across TCs.
@@ -47611,7 +47829,11 @@
              (off i64 (call "rt_ffi_val_to_i64" offv))
              (res i64 (call "rt_ffi_ptr_add_raw" p off)))
         (tailcall "rt_ffi_u64_to_val" res)))
+   ))
 
+;; Read and write foreign byte buffers and decode foreign strings.
+(def- xa-air-rt-pal-ffi-bytes-and-strings ()
+  '(
     ;; Builtin (ffi-read-bytes p n): read n bytes from foreign pointer p into a fresh immutable Alien u8-vec (0 <= n <= 256 MiB).
     ;; Tier-1 gate: inside a sandbox (a host closure run there) the call is a capability violation.
     (routine "rt_ffi_read_bytes" ((pv val) (nv val)) -> (val)
@@ -47719,7 +47941,11 @@
             (if (> n 0)
               (memcpy (i64->ptr dst) (i64->ptr p) n))
             (ret s)))))
+   ))
 
+;; Read and write foreign i64 and f64 values.
+(def- xa-air-rt-pal-ffi-wide-scalars ()
+  '(
     ;; Builtin (ffi-read-i64 p off): signed 64-bit load. Fast path for fixnum p>0 + fixnum off with no wrap
     ;; AND resulting addr > 0 (sum == 0 maps to NULL and traps); i64 outside [-2^60, 2^60-1] boxes via rt_i64_to_val.
     ;; Tier-1 gate: inside a sandbox (a host closure run there) the call is a capability violation.
@@ -47813,7 +48039,11 @@
         (let ((x f64 (call "rt_f64_unbox" v)))
           (store f64 (i64->ptr addr) 0 x)
           (ret (nil)))))
+   ))
 
+;; Read and write foreign u8 values and provide byte copy and fill.
+(def- xa-air-rt-pal-ffi-byte-memory ()
+  '(
     ;; Builtin (ffi-read-u8 p off): unsigned 8-bit load from foreign address p + off (addr > 0 enforced), returned as Alien int.
     ;; Tier-1 gate: inside a sandbox (a host closure run there) the call is a capability violation.
     (routine "rt_ffi_read_u8" ((pv val) (offv val)) -> (val)
@@ -47909,7 +48139,11 @@
                 (store i8 dp i bb)
                 (set! i (+ i 1))))))
         (tailcall "rt_ffi_i64_to_val" n)))
+   ))
 
+;; Copy foreign f64 arrays to and from runtime vectors.
+(def- xa-air-rt-pal-ffi-f64-vectors ()
+  '(
     ;; Builtin (ffi-read-f64-vec p n): bulk memcpy of n doubles from foreign p into a fresh immutable f64-vec.
     ;; Tier-1 never grants `ffi`, so a call inside a sandbox (a host closure run there) is a capability violation.
     (routine "rt_ffi_read_f64_vec" ((pv val) (nv val)) -> (val)
@@ -48012,7 +48246,11 @@
                   (call "rt_ffi_ptr_add_raw" p (shl n 3))
                   (memcpy (i64->ptr p) (i64->ptr (+ ov 16)) (shl n 3))))
               (tailcall "rt_ffi_i64_to_val" n))))))
+   ))
 
+;; Copy foreign i64 arrays to and from runtime vectors.
+(def- xa-air-rt-pal-ffi-i64-vectors ()
+  '(
     ;; Builtin (ffi-read-i64-vec p n): bulk memcpy of n i64s from foreign p into a fresh immutable i64-vec.
     ;; Tier-1 gate: inside a sandbox (a host closure run there) the call is a capability violation.
     (routine "rt_ffi_read_i64_vec" ((pv val) (nv val)) -> (val)
@@ -48057,7 +48295,11 @@
                   (call "rt_ffi_ptr_add_raw" p (shl n 3))
                   (memcpy (i64->ptr p) (i64->ptr (+ ov 16)) (shl n 3))))
               (tailcall "rt_ffi_i64_to_val" n))))))
+   ))
 
+;; Supply the AVX2 and NEON variants of the foreign f64 dot kernel.
+(def- xa-air-rt-pal-ffi-dot-avx ()
+  '(
     ;; AVX2+FMA3 (x86-64) / NEON (AArch64) 4-accumulator f64 dot product over raw C pointers (m >= 4).
     (routine "rt_pal_f64_dot_avx" ((pa ptr) (pb ptr) (m i64)) -> (f64)
       (attrs noguard)
@@ -48174,7 +48416,11 @@
               (set! cb (ptr+ cb 8))
               (set! k (+ k 1)))
             (ret res)))))
+   ))
 
+;; Supply the SSE and portable variants of the foreign f64 dot kernel.
+(def- xa-air-rt-pal-ffi-dot-sse ()
+  '(
     ;; SSE2 (x86-64) / NEON (AArch64) / scalar fallback f64 dot product over raw C pointers.
     (routine "rt_pal_f64_dot_sse" ((pa ptr) (pb ptr) (m i64)) -> (f64)
       (attrs noguard)
@@ -48267,11 +48513,14 @@
               (set! cb (ptr+ cb 8))
               (set! k (+ k 1)))
             (ret res)))))
+   ))
 
-    ;; Single-pass AVX2+FMA3 (x86-64) / NEON (AArch64) fused dot(a,b) and norm2(b) kernel (m >= 4).
-    ;; Loads b[i] once into vector registers and drives 4 independent FMA chains for dot and 4 for norm2.
-    ;; Win64 allocates only xmm0..xmm5, too few for those eight live 256-bit accumulators, so it runs the 4-chain
-    ;; rt_pal_f64_dot_avx twice (dot(a,b), then dot(b,b)): same lane split and summation order, bit-identical results.
+;; Single-pass AVX2+FMA3 (x86-64) / NEON (AArch64) fused dot(a,b) and norm2(b) kernel (m >= 4).
+;; Loads b[i] once into vector registers and drives 4 independent FMA chains for dot and 4 for norm2.
+;; Win64 allocates only xmm0..xmm5, too few for those eight live 256-bit accumulators, so it runs the 4-chain
+;; rt_pal_f64_dot_avx twice (dot(a,b), then dot(b,b)): same lane split and summation order, bit-identical results.
+(def- xa-air-rt-pal-ffi-dot-norm-avx ()
+  '(
     (routine "rt_pal_f64_dot_norm_avx" ((pa ptr) (pb ptr) (m i64)) -> (f64 f64)
       (attrs noguard)
       (impl
@@ -48409,7 +48658,11 @@
               (set! cb (ptr+ cb 8))
               (set! k (+ k 1)))
             (ret dres nres)))))
+   ))
 
+;; Supply the SSE and portable fused dot and norm kernel and its result boxing.
+(def- xa-air-rt-pal-ffi-dot-norm-sse ()
+  '(
     ;; Single-pass SSE2 (x86-64) / NEON (AArch64) / scalar fallback fused dot(a,b) and norm2(b) kernel.
     (routine "rt_pal_f64_dot_norm_sse" ((pa ptr) (pb ptr) (m i64)) -> (f64 f64)
       (attrs noguard)
@@ -48540,7 +48793,11 @@
             (store i64 pp 16 4312)
             (store i64 pp 24 yb)
             (ret (i64->val (or p 5)) (i64->val (or (+ p 16) 5)))))))
+   ))
 
+;; Expose pointer-based dot operations and foreign buffer allocation.
+(def- xa-air-rt-pal-ffi-dot-and-allocation ()
+  '(
     ;; Builtin (ffi-f64-dot-ptr a-ptr b-ptr n): zero-copy SIMD dot product of two raw double* buffers.
     ;; Validates n in [0, 2^28] and non-null pointers when n > 0; n == 0 returns 0.0 without dereferencing.
     (routine "rt_ffi_f64_dot_ptr" ((ap val) (bp val) (nv val)) -> (val)
@@ -48638,7 +48895,11 @@
           (call "rt_ffi_ptr_add_raw" p sz)
           (call "rt_pal_munmap" p sz)
           (ret (nil)))))
+   ))
 
+;; Read and write file descriptors directly into foreign memory.
+(def- xa-air-rt-pal-ffi-fd-buffers ()
+  '(
     ;; Builtin (sys-fd-read-ptr fd ptr n): single PAL read retrying EINTR; returns bytes read, 0 on EOF, or -errno.
     ;; Needs `io` + `ffi`, which Tier-1 never grants: a call inside a sandbox is a capability violation.
     (routine "rt_b_sys_fd_read_ptr" ((fdv val) (pv val) (nv val)) -> (val)
@@ -48717,8 +48978,113 @@
           (tailcall "rt_ffi_i64_to_val" sent))))
    ))
 
-;; Return linearizable --lib lifecycle routines (rt_lib_lifecycle_lock, init, attach, detach, shutdown, last_error).
-(def xa-air-rt-pal-lib-routines ()
+;; Return FFI value marshaling, cleanup unwind, error buffer, and foreign-memory builtins (§3.2). Every builtin that
+;; reads, writes, copies, allocates or frees foreign memory (and the raw-pointer sys-fd-*-ptr ones) starts with the
+;; Tier-1 gate (sandbox == 2 tail-calls rt_ffi_sb_cap_val): a host closure handed to a sandbox reaches these entries
+;; past every static check. So do the c-str marshalers (rt_ffi_val_to_cstr_buf, rt_ffi_cstr_to_val), behind the gate
+;; air-lower emits ahead of every extern-c call and ffi-callback address. ffi-ptr-add, ffi-null-ptr, ffi-ptr-null?
+;; and the scalar marshalers only compute, compare or convert integers and floats.
+(def xa-air-rt-pal-ffi-routines ()
+  (->> (xa-air-rt-pal-ffi-fd-buffers)
+    (xa-append-fast (xa-air-rt-pal-ffi-dot-and-allocation))
+    (xa-append-fast (xa-air-rt-pal-ffi-dot-norm-sse))
+    (xa-append-fast (xa-air-rt-pal-ffi-dot-norm-avx))
+    (xa-append-fast (xa-air-rt-pal-ffi-dot-sse))
+    (xa-append-fast (xa-air-rt-pal-ffi-dot-avx))
+    (xa-append-fast (xa-air-rt-pal-ffi-i64-vectors))
+    (xa-append-fast (xa-air-rt-pal-ffi-f64-vectors))
+    (xa-append-fast (xa-air-rt-pal-ffi-byte-memory))
+    (xa-append-fast (xa-air-rt-pal-ffi-wide-scalars))
+    (xa-append-fast (xa-air-rt-pal-ffi-bytes-and-strings))
+    (xa-append-fast (xa-air-rt-pal-ffi-errors-and-pointers))
+    (xa-append-fast (xa-air-rt-pal-ffi-strings-and-cleanup))
+    (xa-append-fast (xa-air-rt-pal-ffi-scalars))))
+
+;; Zero-copy FFI scan, span-eq & short-span memcpy routines (tier-1 sandbox=2 gated, bounds/wrap checked).
+(def xa-air-rt-pal-ffi-scan-routines ()
+  '(
+    ;; Internal non-overlapping raw memcpy (n in [0, 256 MiB] fits 61-bit fixnum directly); overlap-safe 1..32B.
+    (routine "rt_ffi_memcpy_raw" ((d i64) (s i64) (n i64)) -> (val)
+      (attrs noguard)
+      (if (u> n 32) (progn (memcpy (i64->ptr d) (i64->ptr s) n) (ret (fix-word (shl n 3)))))
+      (if (<= n 0) (ret (fix-word 0)))
+      (let ((dp ptr (i64->ptr d)) (sp ptr (i64->ptr s)))
+        (if (u<= n 8)
+          (progn
+            (if (== n 1) (progn (store i8 dp 0 (load i8 sp 0)) (ret (fix-word 8))))
+            (if (== n 2) (progn (store i16 dp 0 (load i16 sp 0)) (ret (fix-word 16))))
+            (if (== n 3) (let ((h i16 (load i16 sp 0)) (b i8 (load i8 sp 2))) (store i16 dp 0 h) (store i8 dp 2 b) (ret (fix-word 24))))
+            (if (== n 4) (progn (store i32 dp 0 (load i32 sp 0)) (ret (fix-word 32))))
+            (let ((a0 i32 (load i32 sp 0)) (a1 i32 (load i32 sp (- n 4)))) (store i32 dp 0 a0) (store i32 dp (- n 4) a1) (ret (fix-word (shl n 3))))))
+        (if (u<= n 16)
+          (let ((b0 i64 (load i64 sp 0)) (b1 i64 (load i64 sp (- n 8)))) (store i64 dp 0 b0) (store i64 dp (- n 8) b1) (ret (fix-word (shl n 3)))))
+        (impl
+          (x86-64 (let ((v0 (vec i8 16) (vload (vec i8 16) sp 0)) (v1 (vec i8 16) (vload (vec i8 16) sp (- n 16)))) (vstore (vec i8 16) dp 0 v0) (vstore (vec i8 16) dp (- n 16) v1) (ret (fix-word (shl n 3)))))
+          (aarch64 (let ((v0 (vec i8 16) (vload (vec i8 16) sp 0)) (v1 (vec i8 16) (vload (vec i8 16) sp (- n 16)))) (vstore (vec i8 16) dp 0 v0) (vstore (vec i8 16) dp (- n 16) v1) (ret (fix-word (shl n 3)))))
+          (portable (let ((q0 i64 (load i64 sp 0)) (q1 i64 (load i64 sp 8)) (q2 i64 (load i64 sp (- n 16))) (q3 i64 (load i64 sp (- n 8)))) (store i64 dp 0 q0) (store i64 dp 8 q1) (store i64 dp (- n 16) q2) (store i64 dp (- n 8) q3) (ret (fix-word (shl n 3))))))))
+    ;; (ffi-find-json-special p start end): zero-copy JSON-special scan over foreign memory.
+    (routine "rt_ffi_find_json_special" ((pv val) (sv val) (ev val)) -> (val)
+      (attrs noguard)
+      (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
+      (let ((wp i64 (val->i64 pv)) (ws i64 (val->i64 sv)) (we i64 (val->i64 ev)))
+        (if (and (== (and (or (or wp ws) we) 7) 0) (> wp 0) (>= ws 0) (>= we ws))
+          (let ((p i64 (shr wp 3)) (lo i64 (shr ws 3)) (hi i64 (shr we 3)))
+            (if (and (u<= hi 268435456) (u>= (+ p hi) p)) (tailcall "rt_w1d_json_special" p lo hi)))))
+      (let* ((p i64 (call "rt_ffi_val_to_u64" pv)) (lo i64 (call "rt_ffi_val_to_i64" sv)) (hi i64 (call "rt_ffi_val_to_i64" ev)))
+        (if (== p 0) (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_null_ptr")) (ret (nil))))
+        (if (or (or (< lo 0) (< hi lo)) (u> hi 268435456)) (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_oob")) (ret (nil))))
+        (if (> hi 0) (call "rt_ffi_ptr_add_raw" p hi))
+        (tailcall "rt_w1d_json_special" p lo hi)))
+    ;; (ffi-skip-json-ws p start end): zero-copy skip of ASCII JSON whitespace over foreign memory.
+    (routine "rt_ffi_skip_json_ws" ((pv val) (sv val) (ev val)) -> (val)
+      (attrs noguard)
+      (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
+      (let ((wp i64 (val->i64 pv)) (ws i64 (val->i64 sv)) (we i64 (val->i64 ev)))
+        (if (and (== (and (or (or wp ws) we) 7) 0) (> wp 0) (>= ws 0) (>= we ws))
+          (let ((p i64 (shr wp 3)) (lo i64 (shr ws 3)) (hi i64 (shr we 3)))
+            (if (and (u<= hi 268435456) (u>= (+ p hi) p)) (tailcall "rt_w1d_skip_ws_rest" p lo hi)))))
+      (let* ((p i64 (call "rt_ffi_val_to_u64" pv)) (lo i64 (call "rt_ffi_val_to_i64" sv)) (hi i64 (call "rt_ffi_val_to_i64" ev)))
+        (if (== p 0) (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_null_ptr")) (ret (nil))))
+        (if (or (or (< lo 0) (< hi lo)) (u> hi 268435456)) (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_oob")) (ret (nil))))
+        (if (> hi 0) (call "rt_ffi_ptr_add_raw" p hi))
+        (tailcall "rt_w1d_skip_ws_rest" p lo hi)))
+    ;; (ffi-span-eq p off lit-str): zero-copy byte compare of foreign p[off..off+len(lit)) vs Alien str.
+    (routine "rt_ffi_span_eq" ((pv val) (offv val) (litv val)) -> (val)
+      (attrs noguard)
+      (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
+      (let ((wl i64 (val->i64 litv)))
+        (if (!= (and wl 7) 2) (progn (call-void "rt_err_not_str") (ret (nil))))
+        (let* ((wp i64 (val->i64 pv)) (wo i64 (val->i64 offv)) (lobj i64 (- wl 2)) (n i64 (load i64 (i64->ptr lobj) 8)))
+          (if (and (== (and (or wp wo) 7) 0) (> wp 0) (>= wo 0) (u<= n 268435456))
+            (let* ((p i64 (shr wp 3)) (off i64 (shr wo 3)) (addr i64 (+ p off)))
+              (if (and (u>= addr p) (u>= (+ addr n) addr)) (tailcall "rt_w1d_eq_bytes_val" addr n (+ lobj 16) n))))
+          (let* ((p i64 (call "rt_ffi_val_to_u64" pv)) (off i64 (call "rt_ffi_val_to_i64" offv)))
+            (if (== p 0) (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_null_ptr")) (ret (nil))))
+            (if (or (< off 0) (u> n 268435456)) (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_oob")) (ret (nil))))
+            (let ((addr i64 (call "rt_ffi_ptr_add_raw" p off)))
+              (if (> n 0) (call "rt_ffi_ptr_add_raw" addr n))
+              (tailcall "rt_w1d_eq_bytes_val" addr n (+ lobj 16) n))))))
+    ;; (ffi-copy-at dst-p dst-off src-p src-off n): non-overlapping copy between offset foreign buffers.
+    (routine "rt_ffi_copy_at" ((dpv val) (dov val) (spv val) (sov val) (nv val)) -> (val)
+      (attrs noguard)
+      (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
+      (let ((wdp i64 (val->i64 dpv)) (wdo i64 (val->i64 dov)) (wsp i64 (val->i64 spv)) (wso i64 (val->i64 sov)) (wn i64 (val->i64 nv)))
+        (if (and (== (and (or (or (or wdp wdo) (or wsp wso)) wn) 7) 0) (> wdp 0) (> wsp 0) (>= wn 0))
+          (let* ((dp i64 (shr wdp 3)) (doff i64 (sar wdo 3)) (sp i64 (shr wsp 3)) (soff i64 (sar wso 3)) (n i64 (shr wn 3)) (d i64 (+ dp doff)) (s i64 (+ sp soff)))
+            (if (and (u<= n 268435456) (> d 0) (> s 0) (if (>= doff 0) (u>= d dp) (u< d dp)) (if (>= soff 0) (u>= s sp) (u< s sp)) (u>= (+ d n) d) (u>= (+ s n) s))
+              (tailcall "rt_ffi_memcpy_raw" d s n)))))
+      (let* ((dp i64 (call "rt_ffi_val_to_u64" dpv)) (doff i64 (call "rt_ffi_val_to_i64" dov)) (sp i64 (call "rt_ffi_val_to_u64" spv)) (soff i64 (call "rt_ffi_val_to_i64" sov)) (n i64 (call "rt_ffi_val_to_i64" nv)))
+        (if (or (== dp 0) (== sp 0)) (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_null_ptr")) (ret (nil))))
+        (if (or (< n 0) (u> n 268435456)) (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_oob")) (ret (nil))))
+        (let ((d i64 (call "rt_ffi_ptr_add_raw" dp doff)) (s i64 (call "rt_ffi_ptr_add_raw" sp soff)))
+          (if (or (== d 0) (== s 0)) (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_null_ptr")) (ret (nil))))
+          (if (> n 0) (progn (call "rt_ffi_ptr_add_raw" d n) (call "rt_ffi_ptr_add_raw" s n)))
+          (tailcall "rt_ffi_memcpy_raw" d s n))))))
+
+;;; Library lifecycle and per-thread runtime management for the runtime PAL.
+
+;; Provide the C ABI version, lifecycle lock, error buffer, and slab cleanup.
+(def- xa-air-rt-pal-lib-lifecycle-state ()
   '(
     ;; Return the Alien C-ABI version number (1).
     (routine "rt_lib_abi_version" () -> (i64)
@@ -48812,7 +49178,11 @@
         (store i64 (i64->ptr (+ sc 2136)) 0 0)
         (store i64 (i64->ptr (+ sc 2144)) 0 0)
         (store i64 (i64->ptr (+ sc 2152)) 0 0)))
+   ))
 
+;; Release orphan messages and detach actors during lifecycle transitions.
+(def- xa-air-rt-pal-lib-messages-and-actors ()
+  '(
     ;; Release a chain (node+0 links, 0 or the closed sentinel 1 ends it) of actor message nodes without a TC:
     ;; plain message pages are unmapped; nodes whose flags still own shared payloads (xfer refs, shared bins,
     ;; futures, remote pending bytes) move to rt_lib_orphan_msgs for rt_lib_drain_orphans (TC context).
@@ -48911,7 +49281,11 @@
               (call-void "rt_lib_release_msgs" stash))
             (call-void "rt_lib_release_msgs" (xchg i64 ap 16 1)))
           (ret))))
+   ))
 
+;; Allocate, initialize, and destroy library thread contexts.
+(def- xa-air-rt-pal-lib-thread-contexts ()
+  '(
     ;; Release all heap regions, weak tables, nested steal scratch (TC+69640), and the TC mapping itself for an explicit
     ;; tc pointer (no-TC; does NOT touch rt_lib_tc_count). A host thread's still-live implicit actor (TC+264) is
     ;; retired and c-str buffers still linked on TC[70064] are unmapped first (arena nodes live inside the TC).
@@ -49025,7 +49399,11 @@
         ;; Standalone main TC is runtime-owned (matches rt_pal_pthread_trampoline_prep / rt_lib_thr_key_set):
         ;; export-c / callback trampolines must use the reentrant path that preserves outer frames and sets TC[320]=3.
         (tc-store ffi-tramp-prev 1)))
+   ))
 
+;; Initialize shared globals and roll back partial library initialization.
+(def- xa-air-rt-pal-lib-init-and-rollback ()
+  '(
     ;; Run library one-time global initialization on an active Alien TC (called via rt_lib_run_init_on_tc under a catch frame).
     (routine "rt_lib_init_globals_on_tc" () -> ()
       (attrs noguard)
@@ -49116,7 +49494,11 @@
                 (call-void "rt_lib_set_init_err" (+ (- (val->i64 (data "rt_d_lib_init_fail")) 2) 16))
                 (ret (call "rt_lib_init_rollback" 0)))))
           (ret 0))))
+   ))
 
+;; Serialize initialization and attach caller threads to the library runtime.
+(def- xa-air-rt-pal-lib-init-and-attach ()
+  '(
     ;; Drive library initialization to a terminal state, never holding rt_lib_lifecycle_lock across user init: the first
     ;; caller moves 0 -> 2 (initializing, owner = pthread_self) under the lock, runs rt_lib_do_init unlocked, then
     ;; publishes 1 (ready), -1 (failed, rolled back) or -3 (failed, a runtime thread outlived the rollback). Other
@@ -49217,7 +49599,11 @@
                 (store i64 cp 0 (+ (load i64 cp 0) 1)))
               (call-void "rt_lib_lock_release")
               (ret tc))))))
+   ))
 
+;; Detach thread contexts and maintain thread stop bookkeeping.
+(def- xa-air-rt-pal-lib-detach-and-stop-check ()
+  '(
     ;; Public C-ABI <pfx>alien_lib_thread_detach(): detaches calling thread's TC while keeping tc_count>=1 during rt_lib_tc_free.
     ;; Refuses (-1) inside an active export-c frame and on library-owned actor threads (TC+70072 marker), whose TC the
     ;; runtime itself owns and reclaims when the actor exits.
@@ -49305,7 +49691,11 @@
             (call-void "rt_fatal_str" (data "rt_d_lib_stopping_msg")))
           (ret))
         (portable (ret))))
+   ))
 
+;; Wake actors and evict pending handshakes during shutdown.
+(def- xa-air-rt-pal-lib-wake-and-evict ()
+  '(
     ;; Wake every registered actor mailbox (bump the act+32 futex word like a producer, then FUTEX_WAKE, or a broadcast
     ;; on its Apple futex bucket) so receivers parked in recv observe rt_lib_stopping. No-TC: spins on rt_actor_lock
     ;; directly.
@@ -49414,7 +49804,11 @@
               (set! i (+ i 1))))
           (ret))
         (portable (ret))))
+   ))
 
+;; Reap actors and release message slab and transfer block storage.
+(def- xa-air-rt-pal-lib-reap-and-free ()
+  '(
     ;; Join and unmap every runtime thread on the dead-thread list (stack mapping + TC with any heaps left). Called by
     ;; alien_lib_shutdown only after rt_lib_thr_live reached 0, i.e. every counted thread already pushed its node. An
     ;; Apple or Android node without a joinable handle (a detached ACR thread) is freed only once its pthread
@@ -49527,7 +49921,11 @@
                 (set! cur nxt))))
           (set! cls (+ cls 1)))
         (ret)))
+   ))
 
+;; Stop and drain library pool workers before teardown.
+(def- xa-air-rt-pal-lib-stop-pool ()
+  '(
     ;; Stop, join and unmap the persistent work-steal pool: raise rt_pool_stop, wake parked workers, join each
     ;; recorded {pthread_t, tc} in rt_lib_pool_thr, free its heaps/TC/stack, the caller steal scratch, the message slab
     ;; cache and the transfer block cache, and reset the pool so nothing of it survives alien_lib_shutdown (Linux and
@@ -49628,7 +50026,11 @@
           (call-void "rt_lib_free_xf_blks")
           (ret))
         (portable (ret))))
+   ))
 
+;; Stop and join library actor threads before teardown.
+(def- xa-air-rt-pal-lib-stop-threads ()
+  '(
     ;; Stop every library-created thread for alien_lib_shutdown and the failed-init rollback (Linux and Apple --lib/.o
     ;; and Android; host thread, no TC): raise rt_lib_stopping, wake parked actors and shut the node listener so they
     ;; unwind through their normal exit paths, wait up to ~5 s for rt_lib_thr_live to drain, join and unmap them, close
@@ -49730,7 +50132,11 @@
           (store-rel i64 (i64->ptr (sym-addr "rt_lib_stopping")) 0 0)
           (ret 0))
         (portable (ret 0))))
+   ))
 
+;; Finish library shutdown and retrieve the current error string.
+(def- xa-air-rt-pal-lib-shutdown-and-error ()
+  '(
     ;; Public C-ABI <pfx>alien_lib_shutdown(): -1 (EBUSY) while host threads remain attached, initialization is in
     ;; progress, or a runtime thread does not stop in time; otherwise stops and joins every library-created thread
     ;; (actors, node threads, pool workers), then frees the TLS key, symbol table, perm slabs and Darwin buckets.
@@ -49822,193 +50228,19 @@
             (ret res)))))
    ))
 
-;; Return the Apple AArch64 machine-level pthread start routine rt_pal_pthread_trampoline (C ABI, x0 = start
-;; packet) as AArch64 ASM IR: saves x19..x30, unpacks the packet through rt_pal_pthread_trampoline_prep, sets
-;; x28 = tc, x27 = [tc+16] (hp), x26 = [tc+24] (hl), x19..x22 = nil and a hard-terminated counted frame
-;; ([x29] = 0, [x29-8] = 0 slots), calls entry(arg), clears the --lib TLS binding, then publishes [tc+192] = 1
-;; (store-release, last: a reaper or shutdown that sees it may free the TC and delete rt_lib_tc_key) and returns NULL.
-;; Appended to Apple and Android objects only (never writes TPIDR_EL0, so Bionic's thread pointer stays intact).
-(def xa-air-rt-pal-a64-pthread-tramp-ir ()
-  (list
-    (list 'lbl "rt_pal_pthread_trampoline")
-    (list 'stp-pre 29 30 31 -2)
-    (list 'mov-rr 29 31)
-    (list 'stp-pre 19 20 31 -2)
-    (list 'stp-pre 21 22 31 -2)
-    (list 'stp-pre 23 24 31 -2)
-    (list 'stp-pre 25 26 31 -2)
-    (list 'stp-pre 27 28 31 -2)
-    ;; sp+0..31: unpacked {entry, arg, tc, tls_bound}; sp+32: slot count 0; sp+40: frame link 0.
-    (list 'sub-i 31 31 48)
-    (list 'add-i 1 31 0)
-    (list 'bl "rt_pal_pthread_trampoline_prep")
-    (list 'ldr-x 9 31 0)
-    (list 'ldr-x 0 31 8)
-    (list 'ldr-x 28 31 16)
-    (list 'str-x 28 28 0)
-    (list 'ldr-x 27 28 16)
-    (list 'ldr-x 26 28 24)
-    (list 'movz 19 7 0)
-    (list 'movz 20 7 0)
-    (list 'movz 21 7 0)
-    (list 'movz 22 7 0)
-    (list 'add-i 29 31 40)
-    (list 'str-x 31 29 0)
-    (list 'stur-x 31 29 -8)
-    (list 'blr 9)
-    (list 'ldr-x 0 31 24)
-    (list 'bl "rt_pal_pthread_trampoline_fini")
-    (list 'ldr-x 16 31 16)
-    (list 'add-i 16 16 192)
-    (list 'movz 17 1 0)
-    (list 'stlr-x 17 16)
-    (list 'add-i 31 31 48)
-    (list 'ldp-post 27 28 31 2)
-    (list 'ldp-post 25 26 31 2)
-    (list 'ldp-post 23 24 31 2)
-    (list 'ldp-post 21 22 31 2)
-    (list 'ldp-post 19 20 31 2)
-    (list 'ldp-post 29 30 31 2)
-    (list 'movz 0 0 0)
-    (list 'ret)))
-
-;; Return the x86-64 Android (tc-r15) machine-level pthread start routine rt_pal_pthread_trampoline (SysV C ABI, rdi =
-;; start packet) as x86-64 IR: saves rbx/rbp/r12..r15, unpacks the packet through rt_pal_pthread_trampoline_prep,
-;; sets r15 = tc ([tc] = tc), r12 = [tc+16] (hp), r13 = [tc+24] (hl), rbx/r14 = nil and a terminated counted frame
-;; ([rbp] = 0, [rbp-8] = 0 slots), calls entry(arg), clears the --lib TLS binding, then publishes [tc+192] = 1
-;; (a plain x86-64 store is a release store; last, since a reaper or shutdown that sees it may free the TC and delete
-;; rt_lib_tc_key), restores the callee-saved registers and returns NULL. Never touches %gs, FSGSBASE or arch_prctl (Bionic owns the thread's TLS).
-(def xa-air-rt-pal-x64-pthread-tramp-ir ()
-  (list
-    (list 0 "rt_pal_pthread_trampoline")
-    (list 18 3) (list 18 5) (list 18 12) (list 18 13) (list 18 14) (list 18 15)
-    ;; rsp+0..31: unpacked {entry, arg, tc, tls_bound} (rsp 16-byte aligned after the 6 pushes and this sub).
-    (list 12 4 40)
-    (list 1 6 4)
-    (list 9 "rt_pal_pthread_trampoline_prep")
-    (list 2 15 4 16)
-    (list 3 15 0 15)
-    (list 2 12 15 16)
-    (list 2 13 15 24)
-    (list 4 3 7) (list 4 14 7)
-    (list 2 0 4 0)
-    (list 2 7 4 8)
-    (list 20 0)
-    (list 1 5 4)
-    (list 20 0)
-    (list 59 0)
-    (list 11 4 16)
-    (list 2 7 4 24)
-    (list 9 "rt_pal_pthread_trampoline_fini")
-    (list 2 10 4 16)
-    (list 4 11 1)
-    (list 3 10 192 11)
-    (list 11 4 40)
-    (list 19 15) (list 19 14) (list 19 13) (list 19 12) (list 19 5) (list 19 3)
-    (list 163 0 0)
-    (list 21)))
-
-;; Drop the fail-closed AIR rt_pal_pthread_trampoline from a lowered runtime function list, for object writers
-;; that append the machine-level trampoline (xa-air-rt-pal-a64-pthread-tramp-ir, xa-air-rt-pal-x64-pthread-tramp-ir)
-;; under the same label.
-(def xa-air-rt-pal-drop-fallback-tramp (fns acc)
-  (cond
-    ((null fns) (reverse acc))
-    ((equal (xa-air-fn-name (car fns)) "rt_pal_pthread_trampoline")
-     (xa-air-rt-pal-drop-fallback-tramp (cdr fns) acc))
-    (t (xa-air-rt-pal-drop-fallback-tramp (cdr fns) (cons (car fns) acc)))))
-
-;; Zero-copy FFI scan, span-eq & short-span memcpy routines (tier-1 sandbox=2 gated, bounds/wrap checked).
-(def xa-air-rt-pal-ffi-scan-routines ()
-  '(
-    ;; Internal non-overlapping raw memcpy (n in [0, 256 MiB] fits 61-bit fixnum directly); overlap-safe 1..32B.
-    (routine "rt_ffi_memcpy_raw" ((d i64) (s i64) (n i64)) -> (val)
-      (attrs noguard)
-      (if (u> n 32) (progn (memcpy (i64->ptr d) (i64->ptr s) n) (ret (fix-word (shl n 3)))))
-      (if (<= n 0) (ret (fix-word 0)))
-      (let ((dp ptr (i64->ptr d)) (sp ptr (i64->ptr s)))
-        (if (u<= n 8)
-          (progn
-            (if (== n 1) (progn (store i8 dp 0 (load i8 sp 0)) (ret (fix-word 8))))
-            (if (== n 2) (progn (store i16 dp 0 (load i16 sp 0)) (ret (fix-word 16))))
-            (if (== n 3) (let ((h i16 (load i16 sp 0)) (b i8 (load i8 sp 2))) (store i16 dp 0 h) (store i8 dp 2 b) (ret (fix-word 24))))
-            (if (== n 4) (progn (store i32 dp 0 (load i32 sp 0)) (ret (fix-word 32))))
-            (let ((a0 i32 (load i32 sp 0)) (a1 i32 (load i32 sp (- n 4)))) (store i32 dp 0 a0) (store i32 dp (- n 4) a1) (ret (fix-word (shl n 3))))))
-        (if (u<= n 16)
-          (let ((b0 i64 (load i64 sp 0)) (b1 i64 (load i64 sp (- n 8)))) (store i64 dp 0 b0) (store i64 dp (- n 8) b1) (ret (fix-word (shl n 3)))))
-        (impl
-          (x86-64 (let ((v0 (vec i8 16) (vload (vec i8 16) sp 0)) (v1 (vec i8 16) (vload (vec i8 16) sp (- n 16)))) (vstore (vec i8 16) dp 0 v0) (vstore (vec i8 16) dp (- n 16) v1) (ret (fix-word (shl n 3)))))
-          (aarch64 (let ((v0 (vec i8 16) (vload (vec i8 16) sp 0)) (v1 (vec i8 16) (vload (vec i8 16) sp (- n 16)))) (vstore (vec i8 16) dp 0 v0) (vstore (vec i8 16) dp (- n 16) v1) (ret (fix-word (shl n 3)))))
-          (portable (let ((q0 i64 (load i64 sp 0)) (q1 i64 (load i64 sp 8)) (q2 i64 (load i64 sp (- n 16))) (q3 i64 (load i64 sp (- n 8)))) (store i64 dp 0 q0) (store i64 dp 8 q1) (store i64 dp (- n 16) q2) (store i64 dp (- n 8) q3) (ret (fix-word (shl n 3))))))))
-    ;; (ffi-find-json-special p start end): zero-copy JSON-special scan over foreign memory.
-    (routine "rt_ffi_find_json_special" ((pv val) (sv val) (ev val)) -> (val)
-      (attrs noguard)
-      (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
-      (let ((wp i64 (val->i64 pv)) (ws i64 (val->i64 sv)) (we i64 (val->i64 ev)))
-        (if (and (== (and (or (or wp ws) we) 7) 0) (> wp 0) (>= ws 0) (>= we ws))
-          (let ((p i64 (shr wp 3)) (lo i64 (shr ws 3)) (hi i64 (shr we 3)))
-            (if (and (u<= hi 268435456) (u>= (+ p hi) p)) (tailcall "rt_w1d_json_special" p lo hi)))))
-      (let* ((p i64 (call "rt_ffi_val_to_u64" pv)) (lo i64 (call "rt_ffi_val_to_i64" sv)) (hi i64 (call "rt_ffi_val_to_i64" ev)))
-        (if (== p 0) (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_null_ptr")) (ret (nil))))
-        (if (or (or (< lo 0) (< hi lo)) (u> hi 268435456)) (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_oob")) (ret (nil))))
-        (if (> hi 0) (call "rt_ffi_ptr_add_raw" p hi))
-        (tailcall "rt_w1d_json_special" p lo hi)))
-    ;; (ffi-skip-json-ws p start end): zero-copy skip of ASCII JSON whitespace over foreign memory.
-    (routine "rt_ffi_skip_json_ws" ((pv val) (sv val) (ev val)) -> (val)
-      (attrs noguard)
-      (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
-      (let ((wp i64 (val->i64 pv)) (ws i64 (val->i64 sv)) (we i64 (val->i64 ev)))
-        (if (and (== (and (or (or wp ws) we) 7) 0) (> wp 0) (>= ws 0) (>= we ws))
-          (let ((p i64 (shr wp 3)) (lo i64 (shr ws 3)) (hi i64 (shr we 3)))
-            (if (and (u<= hi 268435456) (u>= (+ p hi) p)) (tailcall "rt_w1d_skip_ws_rest" p lo hi)))))
-      (let* ((p i64 (call "rt_ffi_val_to_u64" pv)) (lo i64 (call "rt_ffi_val_to_i64" sv)) (hi i64 (call "rt_ffi_val_to_i64" ev)))
-        (if (== p 0) (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_null_ptr")) (ret (nil))))
-        (if (or (or (< lo 0) (< hi lo)) (u> hi 268435456)) (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_oob")) (ret (nil))))
-        (if (> hi 0) (call "rt_ffi_ptr_add_raw" p hi))
-        (tailcall "rt_w1d_skip_ws_rest" p lo hi)))
-    ;; (ffi-span-eq p off lit-str): zero-copy byte compare of foreign p[off..off+len(lit)) vs Alien str.
-    (routine "rt_ffi_span_eq" ((pv val) (offv val) (litv val)) -> (val)
-      (attrs noguard)
-      (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
-      (let ((wl i64 (val->i64 litv)))
-        (if (!= (and wl 7) 2) (progn (call-void "rt_err_not_str") (ret (nil))))
-        (let* ((wp i64 (val->i64 pv)) (wo i64 (val->i64 offv)) (lobj i64 (- wl 2)) (n i64 (load i64 (i64->ptr lobj) 8)))
-          (if (and (== (and (or wp wo) 7) 0) (> wp 0) (>= wo 0) (u<= n 268435456))
-            (let* ((p i64 (shr wp 3)) (off i64 (shr wo 3)) (addr i64 (+ p off)))
-              (if (and (u>= addr p) (u>= (+ addr n) addr)) (tailcall "rt_w1d_eq_bytes_val" addr n (+ lobj 16) n))))
-          (let* ((p i64 (call "rt_ffi_val_to_u64" pv)) (off i64 (call "rt_ffi_val_to_i64" offv)))
-            (if (== p 0) (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_null_ptr")) (ret (nil))))
-            (if (or (< off 0) (u> n 268435456)) (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_oob")) (ret (nil))))
-            (let ((addr i64 (call "rt_ffi_ptr_add_raw" p off)))
-              (if (> n 0) (call "rt_ffi_ptr_add_raw" addr n))
-              (tailcall "rt_w1d_eq_bytes_val" addr n (+ lobj 16) n))))))
-    ;; (ffi-copy-at dst-p dst-off src-p src-off n): non-overlapping copy between offset foreign buffers.
-    (routine "rt_ffi_copy_at" ((dpv val) (dov val) (spv val) (sov val) (nv val)) -> (val)
-      (attrs noguard)
-      (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
-      (let ((wdp i64 (val->i64 dpv)) (wdo i64 (val->i64 dov)) (wsp i64 (val->i64 spv)) (wso i64 (val->i64 sov)) (wn i64 (val->i64 nv)))
-        (if (and (== (and (or (or (or wdp wdo) (or wsp wso)) wn) 7) 0) (> wdp 0) (> wsp 0) (>= wn 0))
-          (let* ((dp i64 (shr wdp 3)) (doff i64 (sar wdo 3)) (sp i64 (shr wsp 3)) (soff i64 (sar wso 3)) (n i64 (shr wn 3)) (d i64 (+ dp doff)) (s i64 (+ sp soff)))
-            (if (and (u<= n 268435456) (> d 0) (> s 0) (if (>= doff 0) (u>= d dp) (u< d dp)) (if (>= soff 0) (u>= s sp) (u< s sp)) (u>= (+ d n) d) (u>= (+ s n) s))
-              (tailcall "rt_ffi_memcpy_raw" d s n)))))
-      (let* ((dp i64 (call "rt_ffi_val_to_u64" dpv)) (doff i64 (call "rt_ffi_val_to_i64" dov)) (sp i64 (call "rt_ffi_val_to_u64" spv)) (soff i64 (call "rt_ffi_val_to_i64" sov)) (n i64 (call "rt_ffi_val_to_i64" nv)))
-        (if (or (== dp 0) (== sp 0)) (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_null_ptr")) (ret (nil))))
-        (if (or (< n 0) (u> n 268435456)) (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_oob")) (ret (nil))))
-        (let ((d i64 (call "rt_ffi_ptr_add_raw" dp doff)) (s i64 (call "rt_ffi_ptr_add_raw" sp soff)))
-          (if (or (== d 0) (== s 0)) (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_null_ptr")) (ret (nil))))
-          (if (> n 0) (progn (call "rt_ffi_ptr_add_raw" d n) (call "rt_ffi_ptr_add_raw" s n)))
-          (tailcall "rt_ffi_memcpy_raw" d s n))))))
-
-;; Return the complete list of Alien-S v2 PAL, FFI, and --lib lifecycle runtime routines.
-(def xa-air-rt-pal-routines ()
-  (xa-air-rt-pal-concat
-    (list (xa-air-rt-pal-core-routines)
-          (xa-air-rt-pal-fs-routines)
-          (xa-air-rt-pal-sync-net-routines)
-          (xa-air-rt-pal-compat-routines)
-          (xa-air-rt-pal-ffi-routines)
-          (xa-air-rt-pal-ffi-scan-routines)
-          (xa-air-rt-pal-lib-routines))))
+;; Return linearizable --lib lifecycle routines (rt_lib_lifecycle_lock, init, attach, detach, shutdown, last_error).
+(def xa-air-rt-pal-lib-routines ()
+  (->> (xa-air-rt-pal-lib-shutdown-and-error)
+    (xa-append-fast (xa-air-rt-pal-lib-stop-threads))
+    (xa-append-fast (xa-air-rt-pal-lib-stop-pool))
+    (xa-append-fast (xa-air-rt-pal-lib-reap-and-free))
+    (xa-append-fast (xa-air-rt-pal-lib-wake-and-evict))
+    (xa-append-fast (xa-air-rt-pal-lib-detach-and-stop-check))
+    (xa-append-fast (xa-air-rt-pal-lib-init-and-attach))
+    (xa-append-fast (xa-air-rt-pal-lib-init-and-rollback))
+    (xa-append-fast (xa-air-rt-pal-lib-thread-contexts))
+    (xa-append-fast (xa-air-rt-pal-lib-messages-and-actors))
+    (xa-append-fast (xa-air-rt-pal-lib-lifecycle-state))))
 
 ;;; src/xa_air_rt_pal_win.aln -- Win32 OS Platform Abstraction Layer (kernel32 / ws2_32 / bcrypt)
 ;;;
@@ -50029,8 +50261,8 @@
 (def xa-air-rt-pal-win-data ()
   nil)
 
-;; Return Win32 PAL (routine ...) overrides for x86-64-pc-windows-msvc.
-(def xa-air-rt-pal-win-routines ()
+;; Normalize Win32 errors and provide virtual memory wrappers.
+(def- xa-air-rt-pal-win-core ()
   '(
     ;; ========================================================================
     ;; 1. Error Normalization & FSGSBASE No-Op
@@ -50153,7 +50385,11 @@
     (routine "rt_pal_jit_wx" ((write_p i64)) -> ()
       (attrs noguard)
       (ret))
+   ))
 
+;; Store native handles and sockets behind PAL descriptors.
+(def- xa-air-rt-pal-win-fd-table ()
+  '(
     ;; ========================================================================
     ;; 3. PAL fd Table, File & Console I/O (kernel32)
     ;; ========================================================================
@@ -50220,7 +50456,11 @@
         (store i64 (i64->ptr (+ ft (shl fd 4))) 0 0)
         (store-rel i64 (i64->ptr (+ ft (+ (shl fd 4) 8))) 0 0)
         (ret)))
+   ))
 
+;; Open, close, read, write, and stat Win32 files and console handles.
+(def- xa-air-rt-pal-win-fd-io ()
+  '(
     ;; Open or create a file via CreateFileA, translating canonical PAL open flags (rdonly=0,wronly=1,rdwr=2,creat=4,
     ;; trunc=8,append=16). Append without trunc opens with FILE_APPEND_DATA|SYNCHRONIZE (no FILE_WRITE_DATA), so
     ;; every WriteFile lands at end-of-file; append+trunc needs GENERIC_WRITE and seeks to the end before each write.
@@ -50350,7 +50590,11 @@
             (store i64 op 8 33188)
             (store i64 op 16 0)
             (ret 0)))))
+   ))
 
+;; Wrap Windows path operations and descriptor flags; stub unsupported calls.
+(def- xa-air-rt-pal-win-paths-and-flags ()
+  '(
     ;; Create a directory via CreateDirectoryA.
     (routine "rt_pal_mkdir" ((path i64) (mode i64)) -> (i64)
       (attrs noguard)
@@ -50403,7 +50647,11 @@
         (let ((rc i64 (sext i64 (trunc i32 (call-ext-raw "ioctlsocket" 0 (call "rt_win_fd_to_handle" fd) 2147772030
                                                  (ptr->i64 argp))))))
           (if (!= rc 0) (ret (call "rt_win_wsa_neg_errno")) (ret 0)))))
+   ))
 
+;; Provide clocks, RNG, process operations, and thread stack bounds.
+(def- xa-air-rt-pal-win-process-and-threads ()
+  '(
     ;; ========================================================================
     ;; 4. Clocks, Sleep, Random, Process, Threads & Stack Limits (kernel32 + bcrypt)
     ;; ========================================================================
@@ -50502,7 +50750,11 @@
     (routine "rt_pal_thread_handle" () -> (i64)
       (attrs noguard)
       (ret (zext i64 (trunc i32 (call-ext-raw "GetCurrentThreadId" 0)))))
+   ))
 
+;; Provide Win32 futex waits and wakes using SRW locks and condition variables.
+(def- xa-air-rt-pal-win-futex ()
+  '(
     ;; ========================================================================
     ;; 5. 64-Bucket SRWLOCK + CONDITION_VARIABLE Futex Table (kernel32 only!)
     ;; ========================================================================
@@ -50572,7 +50824,11 @@
           (if (> w 0) (call-ext-raw-void "WakeAllConditionVariable" 0 cv))
           (call-ext-raw-void "ReleaseSRWLockExclusive" 0 srw)
           (if (< w count) (ret w) (ret count)))))
+   ))
 
+;; Initialize Winsock and translate PAL socket handles, addresses, and flags.
+(def- xa-air-rt-pal-win-socket-helpers ()
+  '(
     ;; ========================================================================
     ;; 6. Winsock2 Sockets (ws2_32.lib)
     ;; ========================================================================
@@ -50646,7 +50902,11 @@
           (store i64 argp 0 1)
           (call-ext-raw-void "ioctlsocket" 0 s 2147772030 (ptr->i64 argp))))
       (ret))
+   ))
 
+;; Provide Winsock connection setup and datagram I/O.
+(def- xa-air-rt-pal-win-socket-io ()
+  '(
     ;; Create a Winsock2 socket (AF_INET6 10 -> 23) and publish it as a PAL fd.
     (routine "rt_pal_socket" ((domain i64) (stype i64) (proto i64)) -> (i64)
       (attrs noguard)
@@ -50730,7 +50990,11 @@
           (if (< rc 0) (ret (call "rt_win_wsa_neg_errno")))
           (call-void "rt_win_sa_out" addr)
           (ret rc))))
+   ))
 
+;; Translate socket options and provide option access and shutdown.
+(def- xa-air-rt-pal-win-socket-options ()
+  '(
     ;; Map a Linux SOL_SOCKET option name to Winsock (-1 when Winsock has no equivalent, e.g. SO_REUSEPORT).
     (routine "rt_win_sol_opt" ((opt i64)) -> (i64)
       (attrs noguard no-tc)
@@ -50816,7 +51080,11 @@
         (if (== s -1) (ret -88))
         (let ((rc i64 (sext i64 (trunc i32 (call-ext-raw "shutdown" 0 s how)))))
           (if (< rc 0) (ret (call "rt_win_wsa_neg_errno")) (ret 0)))))
+   ))
 
+;; Translate poll event masks and poll Win32 sockets.
+(def- xa-air-rt-pal-win-poll ()
+  '(
     ;; Translate WSAPoll revents to Linux poll bits (IN 1, PRI 2, OUT 4, ERR 8, HUP 16, NVAL 32).
     (routine "rt_win_poll_rev" ((w i64)) -> (i64)
       (attrs noguard no-tc)
@@ -50887,7 +51155,11 @@
                       (set! nready (+ nready 1)))))))
             (set! i (+ i 1)))
           (ret nready))))
+   ))
 
+;; Bridge the legacy Linux syscall surface or report unsupported calls.
+(def- xa-air-rt-pal-win-compat ()
+  '(
     ;; ========================================================================
     ;; 7. Win32 Bridges for Linux (sys ...) Compatibility Layer
     ;; ========================================================================
@@ -51002,7 +51274,11 @@
     (routine "rt_pal_sys_getrlimit" ((res i64) (rlim i64)) -> (i64) (attrs noguard) (ret -38))
     (routine "rt_pal_sys_statx" ((dirfd i64) (path i64) (flags i64) (mask i64) (out_buf i64)) -> (i64) (attrs noguard) (ret -38))
     (routine "rt_pal_sys_fstatat" ((dirfd i64) (path i64) (out_buf i64) (flags i64)) -> (i64) (attrs noguard) (ret -38))
+   ))
 
+;; Initialize library TLS and attach caller threads under the lifecycle lock.
+(def- xa-air-rt-pal-win-init-and-attach ()
+  '(
     ;; ========================================================================
     ;; 8. Win32 TLS (--lib) Lifecycle Overrides (TlsAlloc / TlsGetValue / TlsSetValue / TlsFree)
     ;; ========================================================================
@@ -51112,7 +51388,11 @@
             (store i64 cp 0 (+ (load i64 cp 0) 1)))
           (call-void "rt_lib_lock_release")
           (ret tc))))
+   ))
 
+;; Detach threads, tear down library TLS, and report the last error.
+(def- xa-air-rt-pal-win-shutdown-and-error ()
+  '(
     ;; Detach calling thread's TC on Windows via TlsGetValue / TlsSetValue(key, NULL). Refuses (-1) inside an active
     ;; export-c frame (TC+70040 ffi-depth) and on library-owned runtime threads (TC+70072 marker), whose TC the runtime
     ;; owns, matching the portable rt_lib_thread_detach.
@@ -51190,6 +51470,22 @@
         (call-void "rt_lib_lock_release")
         (ret res)))
    ))
+
+;; Return Win32 PAL (routine ...) overrides for x86-64-pc-windows-msvc.
+(def xa-air-rt-pal-win-routines ()
+  (->> (xa-air-rt-pal-win-shutdown-and-error)
+    (xa-append-fast (xa-air-rt-pal-win-init-and-attach))
+    (xa-append-fast (xa-air-rt-pal-win-compat))
+    (xa-append-fast (xa-air-rt-pal-win-poll))
+    (xa-append-fast (xa-air-rt-pal-win-socket-options))
+    (xa-append-fast (xa-air-rt-pal-win-socket-io))
+    (xa-append-fast (xa-air-rt-pal-win-socket-helpers))
+    (xa-append-fast (xa-air-rt-pal-win-futex))
+    (xa-append-fast (xa-air-rt-pal-win-process-and-threads))
+    (xa-append-fast (xa-air-rt-pal-win-paths-and-flags))
+    (xa-append-fast (xa-air-rt-pal-win-fd-io))
+    (xa-append-fast (xa-air-rt-pal-win-fd-table))
+    (xa-append-fast (xa-air-rt-pal-win-core))))
 
 ;; Return the deduplicated Win32 symbols the Windows PAL overrides import (every call-ext target): the extra legitimate
 ;; external references of a Windows relocatable object.
