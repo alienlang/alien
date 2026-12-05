@@ -557,6 +557,166 @@ function xaAcrDioPoolRoutines(): unknown {
     ],
     [
       sym("routine"),
+      "rt_acr_dio_read_stream_slow",
+      [[sym("fd"), sym("i64")], [sym("scratch"), sym("i64")], [sym("job"), sym("i64")]],
+      sym("->"),
+      [sym("i64"), sym("i64"), sym("i64"), sym("i64")],
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("if"),
+        [sym("=="), [sym("call"), "rt_acr_dio_wait_fd", sym("fd"), 1n, sym("job")], 0n],
+        [sym("ret"), 0n, 0n, 0n, 1n]
+      ],
+      [
+        sym("let"),
+        [
+          [sym("cap"), sym("i64"), 4096n],
+          [sym("buf"), sym("i64"), sym("scratch")],
+          [sym("is_mmap"), sym("i64"), 0n],
+          [sym("off"), sym("i64"), 0n]
+        ],
+        [
+          sym("if"),
+          [sym("=="), sym("buf"), 0n],
+          [
+            sym("progn"),
+            [sym("set!"), sym("buf"), [sym("sys"), sym("mmap"), 0n, sym("cap"), 3n, 34n, -1n, 0n]],
+            [
+              sym("if"),
+              [sym("or"), [sym("<="), sym("buf"), 0n], [sym("u>"), sym("buf"), -4096n]],
+              [sym("ret"), 0n, 0n, 0n, 1n]
+            ],
+            [sym("set!"), sym("is_mmap"), 1n]
+          ]
+        ],
+        [
+          sym("while"),
+          [sym("=="), 1n, 1n],
+          [
+            sym("if"),
+            [sym("!="), [sym("call"), "rt_acr_dio_cancelled", sym("job")], 0n],
+            [
+              sym("progn"),
+              [
+                sym("if"),
+                [sym("!="), sym("is_mmap"), 0n],
+                [sym("sys-void"), sym("munmap"), sym("buf"), sym("cap")]
+              ],
+              [sym("ret"), 0n, 0n, 0n, 1n]
+            ]
+          ],
+          [
+            sym("if"),
+            [sym("=="), sym("off"), sym("cap")],
+            [
+              sym("let*"),
+              [[sym("ncap"), sym("i64"), [sym("*"), sym("cap"), 2n]]],
+              [
+                sym("if"),
+                [sym("u>"), sym("ncap"), 268435456n],
+                [
+                  sym("progn"),
+                  [
+                    sym("if"),
+                    [sym("!="), sym("is_mmap"), 0n],
+                    [sym("sys-void"), sym("munmap"), sym("buf"), sym("cap")]
+                  ],
+                  [sym("ret"), 0n, 0n, 0n, 1n]
+                ]
+              ],
+              [
+                sym("let"),
+                [[sym("nbuf"), sym("i64"), [sym("sys"), sym("mmap"), 0n, sym("ncap"), 3n, 34n, -1n, 0n]]],
+                [
+                  sym("if"),
+                  [sym("or"), [sym("<="), sym("nbuf"), 0n], [sym("u>"), sym("nbuf"), -4096n]],
+                  [
+                    sym("progn"),
+                    [
+                      sym("if"),
+                      [sym("!="), sym("is_mmap"), 0n],
+                      [sym("sys-void"), sym("munmap"), sym("buf"), sym("cap")]
+                    ],
+                    [sym("ret"), 0n, 0n, 0n, 1n]
+                  ]
+                ],
+                [sym("call-void"), "rt_acr_dio_memcpy", sym("nbuf"), sym("buf"), sym("off")],
+                [
+                  sym("if"),
+                  [sym("!="), sym("is_mmap"), 0n],
+                  [sym("sys-void"), sym("munmap"), sym("buf"), sym("cap")]
+                ],
+                [sym("set!"), sym("buf"), sym("nbuf")],
+                [sym("set!"), sym("cap"), sym("ncap")],
+                [sym("set!"), sym("is_mmap"), 1n]
+              ]
+            ]
+          ],
+          [
+            sym("let"),
+            [
+              [
+                sym("rc"),
+                sym("i64"),
+                [
+                  sym("sys"),
+                  sym("read"),
+                  sym("fd"),
+                  [sym("+"), sym("buf"), sym("off")],
+                  [sym("-"), sym("cap"), sym("off")]
+                ]
+              ]
+            ],
+            [sym("if"), [sym("=="), sym("rc"), -4n], [sym("continue")]],
+            [
+              sym("if"),
+              [sym("=="), sym("rc"), -11n],
+              [
+                sym("progn"),
+                [
+                  sym("if"),
+                  [sym("=="), [sym("call"), "rt_acr_dio_wait_fd", sym("fd"), 1n, sym("job")], 0n],
+                  [
+                    sym("progn"),
+                    [
+                      sym("if"),
+                      [sym("!="), sym("is_mmap"), 0n],
+                      [sym("sys-void"), sym("munmap"), sym("buf"), sym("cap")]
+                    ],
+                    [sym("ret"), 0n, 0n, 0n, 1n]
+                  ]
+                ],
+                [sym("continue")]
+              ]
+            ],
+            [
+              sym("if"),
+              [sym("<"), sym("rc"), 0n],
+              [
+                sym("progn"),
+                [
+                  sym("if"),
+                  [sym("!="), sym("is_mmap"), 0n],
+                  [sym("sys-void"), sym("munmap"), sym("buf"), sym("cap")]
+                ],
+                [sym("ret"), 0n, 0n, 0n, 1n]
+              ]
+            ],
+            [sym("if"), [sym("=="), sym("rc"), 0n], [sym("break")]],
+            [sym("set!"), sym("off"), [sym("+"), sym("off"), sym("rc")]]
+          ]
+        ],
+        [
+          sym("ret"),
+          sym("buf"),
+          sym("off"),
+          [sym("if"), [sym("!="), sym("is_mmap"), 0n], sym("cap"), 0n],
+          0n
+        ]
+      ]
+    ],
+    [
+      sym("routine"),
       "rt_acr_dio_stat_at",
       [
         [sym("dirfd"), sym("i64")],
@@ -3444,7 +3604,11 @@ function xaAcrDioPoolRoutines(): unknown {
                   sym("progn"),
                   [
                     sym("if"),
-                    [sym("=="), sym("sb"), 2n],
+                    [
+                      sym("or"),
+                      [sym("=="), sym("sb"), 2n],
+                      [sym("!="), [sym("call"), "rt_acr_dio_cancelled", sym("job")], 0n]
+                    ],
                     [
                       sym("progn"),
                       [sym("sys-void"), sym("close"), sym("fd")],
@@ -3452,17 +3616,11 @@ function xaAcrDioPoolRoutines(): unknown {
                       [sym("ret")]
                     ]
                   ],
-                  [
-                    sym("let-mv"),
-                    [[sym("b"), sym("i64")], [sym("n"), sym("i64")], [sym("c"), sym("i64")], [sym("e"), sym("i64")]],
-                    [sym("call"), "rt_acr_dio_read_stream", sym("fd"), sym("arg1")],
-                    [sym("sys-void"), sym("close"), sym("fd")],
-                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 56n, sym("b")],
-                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 64n, sym("n")],
-                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 72n, sym("c")],
-                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 88n, sym("e")],
-                    [sym("ret")]
-                  ]
+                  [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 56n, sym("fd")],
+                  [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 64n, 0n],
+                  [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 72n, 0n],
+                  [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 88n, 7n],
+                  [sym("ret")]
                 ]
               ],
               [
@@ -4216,6 +4374,21 @@ function xaAcrDioPoolRoutines(): unknown {
             [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 88n, 0n],
             [sym("ret")]
           ]
+        ],
+        [
+          sym("if"),
+          [sym("=="), sym("op"), 21n],
+          [
+            sym("let-mv"),
+            [[sym("b"), sym("i64")], [sym("n"), sym("i64")], [sym("c"), sym("i64")], [sym("e"), sym("i64")]],
+            [sym("call"), "rt_acr_dio_read_stream_slow", sym("arg0"), sym("arg1"), sym("job")],
+            [sym("sys-void"), sym("close"), sym("arg0")],
+            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 56n, sym("b")],
+            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 64n, sym("n")],
+            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 72n, sym("c")],
+            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 88n, sym("e")],
+            [sym("ret")]
+          ]
         ]
       ]
     ],
@@ -4568,7 +4741,11 @@ function xaAcrDioPoolRoutines(): unknown {
               [
                 sym("or"),
                 [sym("=="), sym("op"), 18n],
-                [sym("or"), [sym("=="), sym("op"), 19n], [sym("=="), sym("op"), 20n]]
+                [
+                  sym("or"),
+                  [sym("=="), sym("op"), 19n],
+                  [sym("or"), [sym("=="), sym("op"), 20n], [sym("=="), sym("op"), 21n]]
+                ]
               ]
             ],
             1n,
@@ -5161,6 +5338,34 @@ function xaAcrDioAbiRoutines(): unknown {
           [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 48n, sym("sb")],
           [sym("call-void"), "rt_acr_dio_submit_and_wait", sym("act"), sym("job")],
           [sym("call-void"), "rt_acr_dio_free_buf", sym("pbuf"), sym("pcap")],
+          [
+            sym("if"),
+            [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("job")], 88n], 7n],
+            [
+              sym("let"),
+              [[sym("sfd"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("job")], 56n]]],
+              [
+                sym("if"),
+                [sym("!="), [sym("call"), "rt_acr_dio_cancelled", sym("job")], 0n],
+                [
+                  sym("progn"),
+                  [sym("sys-void"), sym("close"), sym("sfd")],
+                  [sym("call-void"), "rt_w1s_io_err"],
+                  [sym("ret"), [null]]
+                ]
+              ],
+              [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 16n, 21n],
+              [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 24n, sym("sfd")],
+              [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 32n, sym("rstack")],
+              [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 40n, 0n],
+              [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 48n, sym("sb")],
+              [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 56n, 0n],
+              [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 64n, 0n],
+              [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 72n, 0n],
+              [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 88n, 0n],
+              [sym("call-void"), "rt_acr_dio_submit_and_wait", sym("act"), sym("job")]
+            ]
+          ],
           [
             sym("if"),
             [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("job")], 88n], 0n],
@@ -6656,6 +6861,7 @@ export function xaAcrDioExpectedSigs(): unknown {
     ["rt_acr_dio_detach_bytes", ["i64", "i64", "i64"], ["i64", "i64"]],
     ["rt_acr_dio_free_buf", ["i64", "i64"], null],
     ["rt_acr_dio_read_stream", ["i64", "i64"], ["i64", "i64", "i64", "i64"]],
+    ["rt_acr_dio_read_stream_slow", ["i64", "i64", "i64"], ["i64", "i64", "i64", "i64"]],
     ["rt_acr_dio_stat_at", ["i64", "i64", "i64", "i64", "i64"], ["i64"]],
     ["rt_acr_dio_stat_fd", ["i64", "i64"], ["i64"]],
     ["rt_acr_dio_stat_path", ["i64", "i64"], ["i64"]],

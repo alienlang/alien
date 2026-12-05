@@ -401,8 +401,8 @@
 ;; Clear a retired descriptor or only the live control/root regions of a TC before reuse.
 (def- xa-acr-a64-clear-ir ()
   (->> '((ret))
-    ;; [122880..122992): ACR scheduler and pool fields (7 pairs).
-    (xa-acr-a64-clear-pairs 1 7)
+    ;; [122880..123008): ACR scheduler and pool fields (8 pairs, matches x86-64 rt_acr_clear_tc).
+    (xa-acr-a64-clear-pairs 1 8)
     (cons '(add-i12 1 0 30))
     ;; [69632..69800): jev/sbin/pool/weak-fut/reader-sym cache slots (10 pairs + 1 qword).
     (cons '(str-x 31 1 160))

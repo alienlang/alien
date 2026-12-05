@@ -83433,16 +83433,35 @@ dD U2 ^ !dD0 xA8w
         (t
          (xa-air-opt-blk-succs-args (cdr args) blkidx (cons bid acc) (put seen bid t) (fx+ cnt 1)))))))
 
-;; Scans block instructions for h.catch.enter handler targets without allocating per-block maps.
+;; Scans block instructions for h.catch.enter and h.case targets without allocating per-block maps.
 (def xa-air-opt-blk-succs-insts (insts i n blkidx acc seen cnt)
   (if (fx>= i n)
     acc
     (let* ((ins (vec-ref insts i))
            (op (xa-air-inst-op ins)))
-      (if (or (equal op "h.catch.enter") (eq op 'h.catch.enter))
+      (if (or (equal op "h.catch.enter") (eq op 'h.catch.enter)
+              (equal op "h.case") (eq op 'h.case))
         (let ((res (xa-air-opt-blk-succs-args (xa-air-inst-args ins) blkidx acc seen cnt)))
           (xa-air-opt-blk-succs-insts insts (fx+ i 1) n blkidx (nth 0 res) (nth 1 res) (nth 2 res)))
         (xa-air-opt-blk-succs-insts insts (fx+ i 1) n blkidx acc seen cnt)))))
+
+;; Checks whether any instruction in insts[i..n) is an h.case body-level dispatch.
+(def- xa-air-opt-insts-has-hcase-p ((insts vec) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    nil
+    (let ((op (xa-air-inst-op (vec-ref insts i))))
+      (if (or (equal op "h.case") (eq op 'h.case))
+        t
+        (xa-air-opt-insts-has-hcase-p insts (fx+ i 1) n)))))
+
+;; Checks whether any block in `rpo` contains an h.case instruction whose arm targets must remain live.
+(def- xa-air-opt-rpo-has-hcase-p (rpo (blocks vec)) -> bool
+  (if (null rpo)
+    nil
+    (let ((insts (xa-air-blk-insts (vec-ref blocks (car rpo)))))
+      (if (xa-air-opt-insts-has-hcase-p insts 0 (vec-len insts))
+        t
+        (xa-air-opt-rpo-has-hcase-p (cdr rpo) blocks)))))
 
 ;; Checks in O(B) whether any block carries the "handler" attribute (required for h.catch.enter targets).
 (def xa-air-opt-has-handler-p (blocks b nb)
@@ -83731,7 +83750,12 @@ dD U2 ^ !dD0 xA8w
   (let ((nb (vec-len blocks)))
     (if (fx<= nb 1)
       (list blocks blkidx nil (if (fx= nb 1) (list 0) nil))
-      (let* ((rr (if (null rr-opt) (xa-air-opt-blks-rpo blocks blkidx) rr-opt))
+      (let* ((rr0 (if (null rr-opt) (xa-air-opt-blks-rpo blocks blkidx) rr-opt))
+             ;; If any block appears unreachable and a reachable block has h.case, rescan body targets before pruning.
+             (rr (if (and (fx< (xa-air-opt-rn-count (cdr rr0)) nb)
+                          (xa-air-opt-rpo-has-hcase-p (car rr0) blocks))
+                   (xa-air-opt-blks-rpo-opt blocks blkidx t)
+                   rr0))
              (rpo (car rr))
              (rpo-num (cdr rr)))
         (if (fx= (xa-air-opt-rn-count rpo-num) nb)
@@ -86596,7 +86620,10 @@ dD U2 ^ !dD0 xA8w
          (gv-rr (if pre-chg nil (nth 3 gv)))
          (cr (xa-air-opt-h-cfold-with-rpo pre-blks blkidx1 (if (null gv-rr) nil (car gv-rr))))
          (pr (xa-air-opt-prune-unreachable-with-rpo (car cr) blkidx1 (if (or pre-chg (cdr cr)) nil gv-rr)))
-         (dr (xa-air-opt-dce-after-prune pr has-hnd))
+         (has-hcase (and (not has-hnd) (fx> (vec-len (nth 0 pr)) 1)
+                         (not (eq (nth 3 pr) (if (null gv-rr) nil (car gv-rr))))
+                         (xa-air-opt-rpo-has-hcase-p (nth 3 pr) (nth 0 pr))))
+         (dr (xa-air-opt-dce-after-prune pr (or has-hnd has-hcase)))
          (rf (if (or (cdr pt) (nth 2 gv) pre-chg (cdr cr) (nth 2 pr))
                (xa-air-opt-h-refold-loop (car dr) (nth 1 pr) (fx+ (vec-len (car dr)) 2) nil)
                nil)))
@@ -91208,10 +91235,10 @@ dD U2 ^ !dD0 xA8w
          (sr-rr (nth 2 sr))
          (has-hcase (nth 3 sr))
          (tr (if (fx<= nb 1) (cons sr-blks nil) (xa-air-opt-l-jump-thread-core-opt sr-blks has-hcase)))
-         (rr0 (if (cdr tr) nil sr-rr))
+         (rr0 (if (or (cdr tr) has-hcase) nil sr-rr))
          (sc (if (fx<= nb 1)
                (list (car tr) blkidx0 nil (if (fx= nb 1) (cons (list 0) (put (map) 0 0)) nil))
-               (xa-air-opt-l-simp-cfg-core (car tr) blocks0 blkidx0 valtbl0 rr0 has-hnd has-hcase)))
+               (xa-air-opt-l-simp-cfg-core (car tr) blocks0 blkidx0 valtbl0 rr0 (or has-hnd has-hcase) has-hcase)))
          (sc-blks (nth 0 sc))
          (sc-blkidx (nth 1 sc))
          (sc-chg (nth 2 sc))
@@ -92668,11 +92695,25 @@ dD U2 ^ !dD0 xA8w
                                        (not (null fn-eff-unpriv))
                                        (fx= (xa-air-fn-effects fn-eff-unpriv) 127)) "l-unpriv-callrt-no-eff-forge")
              (xa-air-opt-st-check (let ((er (xa-air-opt-blks-rpo-opt (vec) nil nil)))
-                                    (and (null (car er)) (fx= (xa-air-opt-rn-count (cdr er)) 0))) "rpo-empty-blocks")))
+                                    (and (null (car er)) (fx= (xa-air-opt-rn-count (cdr er)) 0))) "rpo-empty-blocks")
+             (xa-air-opt-st-check (xa-air-opt-st-hcase-kept-p) "h-l-hcase-targets-kept")))
          (fails (xa-air-opt-st-collect-fails checks nil)))
     (if (null fails)
       (list t "xa-air-opt-selftest" (xa-list-len checks))
       (list nil "xa-air-opt-selftest" fails))))
+
+;; Self-test: both AIR-H and AIR-L optimizers preserve h.case arm target blocks and stay verifier-clean.
+(def- xa-air-opt-st-hcase-kept-p ()
+  (let* ((src "(air-module st_hcase (func f ((x val)) -> (val) (attrs (effects trap) (caps)) (block entry ((x val)) (= (r val) (h.case x (foo (b1)) (default (b2)))) (ret r)) (block b1 () (ret x)) (block b2 () (ret x))))")
+         (pr (xa-air-parse-str src))
+         (ho (if (xa-air-err-p pr) pr (xa-air-opt-h-mod (cdr pr))))
+         (hv (if (xa-air-err-p ho) (list nil nil) (xa-air-verify-mod (cdr ho))))
+         (hfn (if (xa-air-err-p ho) nil (xa-air-opt-st-find-fn (cdr ho) "f")))
+         (lo (if (xa-air-err-p pr) pr (xa-air-opt-l-mod (cdr pr))))
+         (lv (if (xa-air-err-p lo) (list nil nil) (xa-air-verify-mod (cdr lo))))
+         (lfn (if (xa-air-err-p lo) nil (xa-air-opt-st-find-fn (cdr lo) "f"))))
+    (and (not (null (car hv))) (not (null hfn)) (fx= (vec-len (xa-air-fn-blocks hfn)) 3)
+         (not (null (car lv))) (not (null lfn)) (fx= (vec-len (xa-air-fn-blocks lfn)) 3))))
 
 ;; Tests AIR-H fixnum-cmp complement + passthrough threading + first-inst read-only PRE, NaN safety for non-fixnum
 ;; comparisons, and AIR-L consecutive same-condition diamond fusion (all verified by xa-air-verify-mod).
@@ -113307,6 +113348,20 @@ dD U2 ^ !dD0 xA8w
           nil))
       nil)))
 
+;; Return true when register `d` feeds a nearby fixnum tag guard (`or`/`test`/`and` with 7) before being
+;; overwritten or crossing control flow, so `(1 d s)` keeps its copy link for R1 verification.
+(def- xa-be-x64-peep-feeds-fx-guard-p ((d i64) xs (fuel i64))
+  (if (or (null xs) (fx<= fuel 0))
+    nil
+    (let* ((ins (car xs))
+           (op (car ins)))
+      (cond
+        ((and (fx= op 25) (or (fx= (nth 1 ins) d) (fx= (nth 2 ins) d))) t)
+        ((and (or (fx= op 13) (fx= op 31)) (fx= (nth 1 ins) d) (equal (nth 2 ins) 7)) t)
+        ((or (fx= op 0) (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 9) (fx= op 21) (fx= op 75)) nil)
+        ((xa-be-x64-peep-overwrites-gpr-p ins d) nil)
+        (t (xa-be-x64-peep-feeds-fx-guard-p d (cdr xs) (fx- fuel 1)))))))
+
 ;; Forward streaming x86-64 peephole with constant-reg propagation (`const-m`), copy propagation (including
 ;; exact intersection across forward-only local CFG edges via `back-m`/`edge-cm`), redundant cmp/test/mov/reload/store
 ;; elimination, 3-op mov+add/lea+add -> lea/lea-sib, lea-sib+load -> SIB load, lea-rip+mov-rm -> mov-rrip, and branch cleanup.
@@ -113403,7 +113458,8 @@ dD U2 ^ !dD0 xA8w
                      (or (and (not (null c1)) (fx= c1 s))
                          (and (not (null c2)) (fx= c2 d)))))
               (xa-be-x64-peep-run-ex r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc))
-             ((and (not (fx= d 4)) (not (fx= d 5)) (numberp sc) (xa-be-x64-i32-fits sc))
+             ((and (not (fx= d 4)) (not (fx= d 5)) (numberp sc) (xa-be-x64-i32-fits sc)
+                   (not (xa-be-x64-peep-feeds-fx-guard-p d r1 4)))
               (xa-be-x64-peep-run-ex (cons (list 4 d sc) r1) ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc))
              ((and (not (fx= d 4)) (not (fx= s 4)) (not (fx= d 5)) (not (fx= s 5))
                    (pairp r1)
@@ -121533,9 +121589,27 @@ dD U2 ^ !dD0 xA8w
            (xa-be-x64-ext-tail-lbls
              (list (list 0 10) (list 7 "rt_tail_guard") (list 0 20) (list 7 "xfn_other"))
              (map)))
+         ;; const-m must NOT replace `(1 d s)` with `(4 d sc)` when `d` feeds a fixnum tag guard `(25 d r2); (13 d 7)`.
+         (p2-fxguard-const
+           (xa-be-x64-peep-run-ex
+             (list (list 0 "xfn_fxg_c")
+                   (list 10 2 7)
+                   (list 5 "ne" 10)
+                   (list 1 1 2)
+                   (list 25 1 0)
+                   (list 13 1 7)
+                   (list 5 "ne" 20)
+                   (list 148 6 2 0 0 0)
+                   (list 0 10)
+                   (list 21)
+                   (list 0 20)
+                   (list 75))
+             (cons (put (put (map) 10 t) 20 t) (map)) -1000000000 nil nil nil nil nil nil nil (map) nil))
          (peep2-ok
            (and (not (null p2-mod))
              (not (xa-air-err-p p2-res))
+             (xa-be-x64-ir-has-exact-op-p p2-fxguard-const (list 1 1 2))
+             (not (xa-be-x64-ir-has-exact-op-p p2-fxguard-const (list 4 1 7)))
              (xa-be-x64-ir-has-exact-op-p p2-mv-tcst (list 150 224 0))
              (null p2-sw-drop-et)
              (xa-be-x64-ir-has-exact-op-p p2-ripr-peep11 (list 1 0 11))
@@ -155844,6 +155918,12 @@ dD U2 ^ !dD0 xA8w
 (def xa-ret-mentions-result-p (expr)
   (xa-ret-mentions-result-loop (list expr)))
 
+;; Recognizes the list spelling of an effect type argument, `(!io !actors)`, so an effect-parameterized struct,
+;; ADT or alias takes several effects where a bare `!io` token supplies one; `(!vec i64)` stays a uniqueness
+;; annotation because its head is an FBIP base, not a capability or effect variable.
+(def xa-eff-list-targ-p (expr)
+  (and (pairp expr) (xa-proper-list-p expr) (symbolp (car expr)) (xa-fn-eff-list-syntax-p expr)))
+
 ;; Explicit-stack predicate verifying syntactic well-formedness and arity of a gradual/generic type expression.
 (def xa-is-type-expr-loop (stk stbl isstypes tpset allow_alltp strict)
   (if (null stk)
@@ -155895,6 +155975,8 @@ dD U2 ^ !dD0 xA8w
                 (argc (xa-list-len args))
                 (td (xa-lookup-tdecl-info s stbl isstypes)))
            (cond
+             ((and (not (null intarg)) (xa-eff-list-targ-p expr))
+              (xa-is-type-expr-loop rem stbl isstypes tpset allow_alltp strict))
              ((and (not (null td)) (> (nth 1 td) 0))
               (if (equal (nth 1 td) argc)
                 (xa-is-type-expr-loop (xa-push-targs-tag (reverse args) t rem) stbl isstypes tpset allow_alltp strict)
@@ -156029,10 +156111,14 @@ dD U2 ^ !dD0 xA8w
                    (xa-norm-type-validate-core (cons (cons (nth 1 pr) t) rem) stbl isstypes tpset allow_alltp partial pending))
                   (t (xa-norm-type-validate-core rem stbl isstypes tpset allow_alltp partial pending)))))
              ((and (> (len hs) 0) (equal (at hs 0) 33))
-              (if intarg
-                (error "Type error: uniqueness annotation ! is only allowed at top level")
-                (let ((_ub (xa-type-unique-base expr)))
-                  (xa-norm-type-validate-core (xa-push-targs-tag (reverse args) t rem) stbl isstypes tpset allow_alltp partial pending))))
+              (cond
+                ((and (not (null intarg)) (xa-eff-list-targ-p expr))
+                 (xa-norm-type-validate-core rem stbl isstypes tpset allow_alltp partial pending))
+                (intarg
+                 (error "Type error: uniqueness annotation ! is only allowed at top level"))
+                (t
+                 (let ((_ub (xa-type-unique-base expr)))
+                   (xa-norm-type-validate-core (xa-push-targs-tag (reverse args) t rem) stbl isstypes tpset allow_alltp partial pending)))))
              ((and (not (null td)) (> (nth 1 td) 0))
               (let ((want (nth 1 td)))
                 (if (not (equal want got))
@@ -166655,13 +166741,29 @@ dD U2 ^ !dD0 xA8w
      (error (cat "Impl error: impl of trait " (cat tdisp
        (cat " for " (cat tydisp (cat " is missing method " (nth 1 (car recs)))))))))))
 
-;; Registers each lowered impl method under its `(trait, type, method)` dispatch key.
+;; Rejects two distinct `(trait, type, method)` triples that sanitize to one `__xat_impl_` name. Sanitizing
+;; every character outside `[a-z0-9]` to `_` is not injective, so `(impl (Ord A-B) ...)` and `(impl (Ord A_B) ...)`
+;; both lower to `__xat_impl_ord_a_b_cmp`; without this guard the later generated `def` silently answers both
+;; dispatch sites while the evaluator, which binds impl methods per type, still answers correctly.
+(def xa-tr-chk-impl-name-uniq (mangled owner ctx)
+  (let ((prev (xa-avl-get (cat "mn:" mangled) ctx)))
+    (if (or (null prev) (equal (cdr prev) owner))
+      (xa-avl-put (cat "mn:" mangled) owner ctx)
+      (error (cat "Impl error: trait impl methods "
+        (cat (cdr prev) (cat " and " (cat owner (cat " both generate "
+          (cat mangled "; rename one so the generated names stay distinct"))))))))))
+
+;; Binds each of a trait's methods for one impl target to its generated helper name, checking first that no
+;; other impl method already claims that name.
 (def xa-tr-reg-impl-methods (recs tlow tylow ctx)
   (if (null recs)
     ctx
-    (xa-tr-reg-impl-methods (cdr recs) tlow tylow
-      (xa-avl-put (cat "im:" (cat tlow (cat "|" (cat tylow (cat "|" (nth 0 (car recs)))))))
-        (xa-tr-impl-name tlow tylow (nth 0 (car recs))) ctx))))
+    (let* ((m (nth 0 (car recs)))
+           (owner (cat tlow (cat "|" (cat tylow (cat "|" m)))))
+           (mangled (xa-tr-impl-name tlow tylow m))
+           (ctx1 (xa-tr-chk-impl-name-uniq mangled owner ctx)))
+      (xa-tr-reg-impl-methods (cdr recs) tlow tylow
+        (xa-avl-put (cat "im:" owner) mangled ctx1)))))
 
 ;; Validates one `(impl (Trait Type) (def method ...) ...)` and returns `(lowered-defs . ctx)`.
 (def xa-tr-lower-impl (f ctx)
@@ -172588,13 +172690,15 @@ dD U2 ^ !dD0 xA8w
 ;; closed `("eff" mask ())`, and an effect variable resolves through `tmap` so an instantiated
 ;; effect-parameterized type substitutes the effect its use site supplied, else it stays rigid.
 (def xa-gtyp-eff-term (x tmap)
-  (let ((nm (xa-eff-token-name x)))
-    (if (eq nm 'cap)
-      (xa-parse-fn-type-eff x nil nil)
-      (let ((hit (xa-avl-get (cat "!" nm) tmap)))
-        (if (and (not (null hit)) (pairp (cdr hit)) (equal (car (cdr hit)) "eff"))
-          (cdr hit)
-          (list "eff" 0 (list nm)))))))
+  (if (xa-eff-list-targ-p x)
+    (xa-gtyp-subst-eff (xa-parse-fn-type-eff x nil nil) tmap)
+    (let ((nm (xa-eff-token-name x)))
+      (if (eq nm 'cap)
+        (xa-parse-fn-type-eff x nil nil)
+        (let ((hit (xa-avl-get (cat "!" nm) tmap)))
+          (if (and (not (null hit)) (pairp (cdr hit)) (equal (car (cdr hit)) "eff"))
+            (cdr hit)
+            (list "eff" 0 (list nm))))))))
 
 ;; Substitutes effect parameters bound in `tmap` into a parsed `("eff" mask evars)` term, so a field such as
 ;; `(fn (A) R !e)` of `(Router !io)` is read back with `!io` instead of the formal `!e`.
@@ -172642,7 +172746,7 @@ dD U2 ^ !dD0 xA8w
     (let* ((p (if (pairp params) (car params) nil))
            (pstr (if (stringp p) p ""))
            (want-eff (and (> (len pstr) 0) (equal (at pstr 0) 33)))
-           (got (xa-eff-token-name (car args))))
+           (got (if (xa-eff-list-targ-p (car args)) 'cap (xa-eff-token-name (car args)))))
       (cond
         ((and want-eff (null got)) (xa-gtyp-kind-err hs pstr (car args) t))
         ((and (null want-eff) (not (null got)))
@@ -172658,6 +172762,8 @@ dD U2 ^ !dD0 xA8w
     ((not (null (xa-eff-token-name rawt)))
      (let ((_evn (xa-gtyp-chk-eff-var-name (xa-eff-token-name rawt))))
        (xa-gtyp-raw-cont (xa-gtyp-eff-term rawt tmap) tmap st0 kstk)))
+    ((xa-eff-list-targ-p rawt)
+     (xa-gtyp-raw-cont (xa-gtyp-eff-term rawt tmap) tmap st0 kstk))
     ((not (null (xa-vecn-parse rawt)))
      (let* ((pr (xa-vecn-parse rawt))
             (vn (xa-vecn-check-len pr rawt))
@@ -173603,7 +173709,7 @@ dD U2 ^ !dD0 xA8w
            (t2 (xa-gtyp-deref (cdr pr) subst)))
       (cond
         ((eq t1 'xa-gtyp-inv-recheck)
-         (if (xa-gtyp-inv-args-ok-p (nth 0 t2) (nth 1 t2) (nth 2 t2) subst)
+         (if (xa-gtyp-inv-args-ok-p (nth 0 t2) (nth 1 t2) (nth 2 t2) (nth 3 t2) subst 0)
            (xa-gtyp-unify-loop-n rem subst n)
            (cons nil subst)))
         ;; Effects are erased at runtime: an unknown value never satisfies a definite effect claim, and a definite
@@ -173752,9 +173858,9 @@ dD U2 ^ !dD0 xA8w
            ((and (equal (nth 1 t1) (nth 1 t2))
                  (equal (xa-list-len (nth 2 t1)) (xa-list-len (nth 2 t2))))
             (let ((mode (xa-gtyp-inv-mode (nth 1 t1))))
-              (if (xa-gtyp-inv-args-ok-p mode (nth 2 t1) (nth 2 t2) subst)
+              (if (xa-gtyp-inv-args-ok-p (nth 1 t1) mode (nth 2 t1) (nth 2 t2) subst 0)
                 (xa-gtyp-unify-loop-n
-                  (xa-gtyp-push-pairs (nth 2 t1) (nth 2 t2) (xa-gtyp-inv-recheck-push mode (nth 2 t1) (nth 2 t2) subst rem))
+                  (xa-gtyp-push-pairs (nth 2 t1) (nth 2 t2) (xa-gtyp-inv-recheck-push (nth 1 t1) mode (nth 2 t1) (nth 2 t2) subst rem))
                   subst n)
                 (cons nil subst))))
            ((and (equal (nth 1 t1) "vec") (equal (nth 1 t2) "tuple"))
@@ -173906,12 +174012,18 @@ dD U2 ^ !dD0 xA8w
         (t nil)))))
 
 ;; Variance of a container's type arguments: `strict` structural equality for `(pid M)` message protocols,
-;; `cov` for immutable `list`/`vec` elements, and the closed-union guard for every other container.
+;; `cov` for immutable `list`/`vec`/`pvec` elements, and the closed-union guard for every other container.
 (def xa-gtyp-inv-mode (name)
   (cond
     ((equal name "pid") 'strict)
-    ((or (equal name "list") (equal name "vec")) 'cov)
+    ((or (equal name "list") (equal name "vec") (equal name "pvec")) 'cov)
     (t 'inv)))
+
+;; Variance of one type-argument position of an `inv` container: a persistent `(map K V)` value widens like an
+;; immutable list element, so `(map str i64)` flows into `(map str (or i64 str))`, while the key stays invariant
+;; and keeps the re-check that rejects `(map a a)` against a map whose key and value types differ.
+(def xa-gtyp-inv-mode-at (name mode idx)
+  (if (and (eq mode 'inv) (equal name "map") (equal idx 1)) 'cov mode))
 
 ;; Applies the variance `mode` to one container type-argument position.
 (def xa-gtyp-inv-arg-mode-ok-p (mode a b subst)
@@ -173920,12 +174032,12 @@ dD U2 ^ !dD0 xA8w
     ((eq mode 'cov) (xa-gtyp-cov-arg-ok-p a b subst))
     (t (xa-gtyp-inv-arg-ok-p a b subst))))
 
-;; Applies the container's variance across two parallel type-argument lists.
-(def xa-gtyp-inv-args-ok-p (mode as bs subst)
+;; Applies the container's variance across two parallel type-argument lists, position by position.
+(def xa-gtyp-inv-args-ok-p (name mode as bs subst idx)
   (cond
     ((or (null as) (null bs)) t)
-    ((xa-gtyp-inv-arg-mode-ok-p mode (car as) (car bs) subst)
-     (xa-gtyp-inv-args-ok-p mode (cdr as) (cdr bs) subst))
+    ((xa-gtyp-inv-arg-mode-ok-p (xa-gtyp-inv-mode-at name mode idx) (car as) (car bs) subst)
+     (xa-gtyp-inv-args-ok-p name mode (cdr as) (cdr bs) subst (+ idx 1)))
     (t nil)))
 
 ;; Queues a re-check of an invariant container's arguments under the live substitution, below the argument
@@ -173934,10 +174046,10 @@ dD U2 ^ !dD0 xA8w
 ;; the other; the re-check rejects that. `strict` (`(pid M)`) always re-checks, since its structural equality
 ;; treats variables at any depth as wildcards, and `inv` re-checks only when a top-level argument was still open
 ;; (otherwise the guard's verdict is final). `cov` element positions need none.
-(def xa-gtyp-inv-recheck-push (mode as bs subst rem)
+(def xa-gtyp-inv-recheck-push (name mode as bs subst rem)
   (if (or (eq mode 'strict)
         (and (eq mode 'inv) (or (xa-gtyp-any-open-uv-p as subst) (xa-gtyp-any-open-uv-p bs subst))))
-    (cons (cons 'xa-gtyp-inv-recheck (list mode as bs)) rem)
+    (cons (cons 'xa-gtyp-inv-recheck (list name mode as bs)) rem)
     rem))
 
 ;; Tests whether any type in `ts` dereferences to an unbound unification variable.
@@ -210341,8 +210453,8 @@ dD U2 ^ !dD0 xA8w
 ;; Clear a retired descriptor or only the live control/root regions of a TC before reuse.
 (def- xa-acr-a64-clear-ir ()
   (->> '((ret))
-    ;; [122880..122992): ACR scheduler and pool fields (7 pairs).
-    (xa-acr-a64-clear-pairs 1 7)
+    ;; [122880..123008): ACR scheduler and pool fields (8 pairs, matches x86-64 rt_acr_clear_tc).
+    (xa-acr-a64-clear-pairs 1 8)
     (cons '(add-i12 1 0 30))
     ;; [69632..69800): jev/sbin/pool/weak-fut/reader-sym cache slots (10 pairs + 1 qword).
     (cons '(str-x 31 1 160))
@@ -210522,13 +210634,14 @@ dD U2 ^ !dD0 xA8w
                       (if (== widx2 widx)
                         (progn
                           (if (== (load i64 (i64->ptr target) 16) 4)
-                            (progn
-                              (call-void "rt_acr_timer_remove_locked" w target)
-                              (store i64 (i64->ptr target) 16 0)
-                              (store i64 (i64->ptr target) 128 0)
-                              (call-void "rt_acr_runq_push_locked" w target)
-                              (set! pushed 1)
-                              (set! need_wake (call "rt_acr_claim_worker_wake" w))))
+                            (let-mv ((_old_fe i64) (fe_ok b1)) (cas i64 (i64->ptr target) 16 4 0)
+                              (if fe_ok
+                                (progn
+                                  (call-void "rt_acr_timer_remove_locked" w target)
+                                  (store i64 (i64->ptr target) 128 0)
+                                  (call-void "rt_acr_runq_push_locked" w target)
+                                  (set! pushed 1)
+                                  (set! need_wake (call "rt_acr_claim_worker_wake_ex" w))))))
                           (call-void "rt_spin_unlock" w)
                           (break))
                         (progn
@@ -210537,7 +210650,7 @@ dD U2 ^ !dD0 xA8w
                           (if (< widx 0) (break)))))))))
             (call-void "rt_spin_unlock" mlk)
             (if (!= need_wake 0)
-              (sys-void futex (+ w 32) 129 1 0 0 0)
+              (call-void "rt_acr_signal_worker" w need_wake)
               (if (!= pushed 0)
                 (call-void "rt_acr_wake_sleeping_peer" w)))
             (if (!= marked 0)
@@ -211588,6 +211701,11 @@ dD U2 ^ !dD0 xA8w
         (label "acr_live_actors")
         (quad-data 0)
         (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
+        ;; Idle-reclaimed slab slot base addresses (4 KiB pages of 510 MADV_DONTNEED'd slot bases under acr_slab_lock).
+        (label "acr_slab_cold_pages") (quad-data 0)
+        ;; Worker-integrated sharded epoll table (initialized by rt_acr_reactor_ensure when sim_seed == 0).
+        (label "acr_reactor_wshards") (quad-data 0)
+        (label "acr_reactor_nwshards") (quad-data 0)
         ;; Workers in an unbounded idle sleep (not napping on a peer backlog); a producer leaving a shallow stealable
         ;; runq wakes one of them only when this is nonzero.
         (label "acr_idle_sleepers")
@@ -211611,7 +211729,8 @@ dD U2 ^ !dD0 xA8w
     "acr_live_actors" "acr_rr_seed" "acr_main_lock" "acr_main_act"
     "acr_use_fsgsbase" "acr_pool_cap" "acr_steal_enabled"
     "acr_slab_enabled" "acr_nursery_bytes" "acr_slab_free"
-    "acr_slab_lock" "acr_slab_cur" "acr_slab_end"
+    "acr_slab_lock" "acr_slab_cur" "acr_slab_end" "acr_slab_cold_pages"
+    "acr_reactor_wshards" "acr_reactor_nwshards"
     "acr_sarg_lock" "acr_sarg_free" "acr_sarg_ptr" "acr_sarg_end"
     "acr_desc_batches" "acr_sarg_batches" "acr_slab_batches"
     "acr_tcp_lock" "acr_tcp_free" "acr_tcp_cur" "acr_tcp_end" "acr_tcp_batches"
@@ -211709,10 +211828,10 @@ dD U2 ^ !dD0 xA8w
       (add-ri 7 69632)
       (mov-ri 1 21)
       (ascii (bytes-concat (list (bytes-byte 243) (bytes-byte 72) (bytes-byte 171))))
-      ;; [122880..122992): ACR scheduler & pool fields (14 qwords)
+      ;; [122880..123008): ACR scheduler & pool fields (16 qwords, matches AArch64 xa-acr-a64-clear-ir)
       (mov-rr 7 6)
       (add-ri 7 122880)
-      (mov-ri 1 14)
+      (mov-ri 1 16)
       (ascii (bytes-concat (list (bytes-byte 243) (bytes-byte 72) (bytes-byte 171))))
       (ret))))
 
@@ -211848,14 +211967,53 @@ dD U2 ^ !dD0 xA8w
           (set! i (+ i 1)))))
 
     ;; Reset the control/root regions of an off-stack TC before pooling or recycling it (same ranges as
-    ;; rt_acr_clear_tc: [0,512), [63392,63424), [65472,65536), [69632,69800), [122880,122992)).
+    ;; rt_acr_clear_tc: [0,512), [63392,63424), [65472,65536), [69632,69800), [122880,123008)).
     (routine "rt_acr_scrub_tc" ((tc i64)) -> ()
       (attrs noguard)
       (call-void "rt_acr_scrub_qwords" tc 64)
       (call-void "rt_acr_scrub_qwords" (+ tc 63392) 4)
       (call-void "rt_acr_scrub_qwords" (+ tc 65472) 8)
       (call-void "rt_acr_scrub_qwords" (+ tc 69632) 21)
-      (call-void "rt_acr_scrub_qwords" (+ tc 122880) 14))
+      (call-void "rt_acr_scrub_qwords" (+ tc 122880) 16))
+
+    ;; Push one MADV_DONTNEED'd slab slot base onto acr_slab_cold_pages (caller holds acr_slab_lock).
+    ;; Each 4 KiB metadata page holds [+0 next_page, +8 count, +16..+4095 up to 510 slot bases], so storing
+    ;; retired slots never touches any page inside the cold slot itself (0 idle RSS per retired slot).
+    (routine "rt_acr_slab_cold_push_locked" ((stk i64)) -> ()
+      (attrs noguard)
+      (let* ((cp i64 (sym-addr "acr_slab_cold_pages"))
+             (pg i64 (load i64 (i64->ptr cp) 0)))
+        (if (or (== pg 0) (>= (load i64 (i64->ptr pg) 8) 510))
+          (let ((np i64 (sys mmap 0 4096 3 34 -1 0)))
+            (if (or (<= np 0) (u> np -4096)) (ret))
+            (store i64 (i64->ptr np) 0 pg)
+            (store i64 (i64->ptr np) 8 0)
+            (store i64 (i64->ptr cp) 0 np)
+            (set! pg np)))
+        (let ((cnt i64 (load i64 (i64->ptr pg) 8)))
+          (storex i64 (i64->ptr pg) cnt 8 16 stk)
+          (store i64 (i64->ptr pg) 8 (+ cnt 1)))))
+
+    ;; Pop one MADV_DONTNEED'd slab slot base from acr_slab_cold_pages (caller holds acr_slab_lock).
+    (routine "rt_acr_slab_cold_pop_locked" () -> (i64)
+      (attrs noguard)
+      (let* ((cp i64 (sym-addr "acr_slab_cold_pages"))
+             (pg i64 (load i64 (i64->ptr cp) 0)))
+        (if (== pg 0) (ret 0))
+        (let ((cnt i64 (load i64 (i64->ptr pg) 8)))
+          (if (<= cnt 0)
+            (progn
+              (store i64 (i64->ptr cp) 0 (load i64 (i64->ptr pg) 0))
+              (sys-void munmap pg 4096)
+              (ret 0)))
+          (let* ((ni i64 (- cnt 1))
+                 (stk i64 (loadx i64 (i64->ptr pg) ni 8 16)))
+            (if (== ni 0)
+              (progn
+                (store i64 (i64->ptr cp) 0 (load i64 (i64->ptr pg) 0))
+                (sys-void munmap pg 4096))
+              (store i64 (i64->ptr pg) 8 ni))
+            (ret stk)))))
 
     ;; Allocate one actor region, returning (stack, tc, nursery, remset) or zeros on failure.
     ;; A slab slot has no in-place TC: the stack ends 2560 bytes into the top page, an 896-byte TC snapshot
@@ -211898,6 +212056,12 @@ dD U2 ^ !dD0 xA8w
                 (call-void "rt_spin_unlock" lk)
                 (let ((ns i64 (+ b 896)))
                   (ret (- (- b ssz) 2560) 0 ns (+ ns nsz))))))
+          (let ((cstk i64 (call "rt_acr_slab_cold_pop_locked")))
+            (if (!= cstk 0)
+              (progn
+                (call-void "rt_spin_unlock" lk)
+                (let ((ns i64 (+ (+ cstk ssz) 3456)))
+                  (ret cstk 0 ns (+ ns nsz))))))
           (let ((cur i64 (load i64 (i64->ptr (sym-addr "acr_slab_cur")) 0))
                 (end i64 (load i64 (i64->ptr (sym-addr "acr_slab_end")) 0)))
             (if (or (== cur 0) (u> (+ cur slot_sz) end))
@@ -211946,6 +212110,74 @@ dD U2 ^ !dD0 xA8w
           (progn
             (sys-void munmap tc 131072)
             (sys-void munmap stk ssz)))))
+
+    ;; Idle-time slab RSS reclamation called right before a worker enters unbounded sleep (futex or epoll):
+    ;; drains spilled global slab batches (and trims this worker's hot slab magazine down to ALIEN_ACR_POOL_CAP
+    ;; when <= 16, including POOL_CAP=0 while keeping slab_en = 1 for O(1) VMAs), releasing physical pages via
+    ;; MADV_DONTNEED outside acr_slab_lock and storing 8-byte base pointers in acr_slab_cold_pages.
+    ;; Yields immediately if w's wake sequence (w+32) changes.
+    (routine "rt_acr_slab_reclaim_idle" ((w i64) (wseq_s i64)) -> ()
+      (attrs noguard)
+      (if (== (load-acq i64 (i64->ptr (sym-addr "acr_slab_enabled")) 0) 0) (ret))
+      (let* ((ssz i64 (load-acq i64 (i64->ptr (sym-addr "acr_stack_bytes")) 0))
+             (nsz i64 (load-acq i64 (i64->ptr (sym-addr "acr_nursery_bytes")) 0))
+             (slot_sz i64 (+ (+ ssz nsz) 8192))
+             (pcap i64 (load-acq i64 (i64->ptr (sym-addr "acr_pool_cap")) 0))
+             (lk i64 (sym-addr "acr_slab_lock"))
+             (gb i64 (sym-addr "acr_slab_batches"))
+             (fp i64 (sym-addr "acr_slab_free"))
+             (sp_buf i64 (ptr->i64 (alloca 256))))
+        ;; 1. Under small ALIEN_ACR_POOL_CAP (<= 16, including 0), trim this worker's hot slab magazine to pcap.
+        (if (<= pcap 16)
+          (let ((mslot i64 (+ (load i64 (i64->ptr w) 48) 124064)))
+            (while (and (> (load i64 (i64->ptr mslot) 8) pcap)
+                        (== (load-acq i64 (i64->ptr w) 32) wseq_s))
+              (let* ((b i64 (load i64 (i64->ptr mslot) 0))
+                     (nxt i64 (load i64 (i64->ptr b) 112))
+                     (s0 i64 (- (- b ssz) 2560)))
+                (store i64 (i64->ptr mslot) 0 nxt)
+                (store i64 (i64->ptr mslot) 8 (- (load i64 (i64->ptr mslot) 8) 1))
+                (call "rt_acr_madvise" s0 slot_sz 4)
+                (call-void "rt_spin_lock" lk)
+                (call-void "rt_acr_slab_cold_push_locked" s0)
+                (call-void "rt_spin_unlock" lk)))))
+        ;; 2. Drain global spilled 32-node batches (acr_slab_batches) & global singles (acr_slab_free) to cold pages.
+        (while (and (or (!= (load-acq i64 (i64->ptr gb) 0) 0)
+                        (!= (load-acq i64 (i64->ptr fp) 0) 0))
+                    (== (load-acq i64 (i64->ptr w) 32) wseq_s))
+          (let ((batch i64 0)
+                (cnt i64 0))
+            (call-void "rt_spin_lock" lk)
+            (set! batch (load i64 (i64->ptr gb) 0))
+            (if (!= batch 0)
+              (store i64 (i64->ptr gb) 0 (load i64 (i64->ptr batch) 120))
+              (progn
+                (set! batch (load i64 (i64->ptr fp) 0))
+                (if (!= batch 0) (store i64 (i64->ptr fp) 0 0))))
+            (call-void "rt_spin_unlock" lk)
+            (if (== batch 0) (break))
+            (let ((cur i64 batch))
+              (while (!= cur 0)
+                (let ((nxt i64 (load i64 (i64->ptr cur) 112))
+                      (s0 i64 (- (- cur ssz) 2560)))
+                  (call "rt_acr_madvise" s0 slot_sz 4)
+                  (if (< cnt 32)
+                    (progn
+                      (storex i64 (i64->ptr sp_buf) cnt 8 0 s0)
+                      (set! cnt (+ cnt 1)))
+                    (progn
+                      (call-void "rt_spin_lock" lk)
+                      (call-void "rt_acr_slab_cold_push_locked" s0)
+                      (call-void "rt_spin_unlock" lk)))
+                  (set! cur nxt))))
+            (if (> cnt 0)
+              (progn
+                (call-void "rt_spin_lock" lk)
+                (let ((j i64 0))
+                  (while (< j cnt)
+                    (call-void "rt_acr_slab_cold_push_locked" (loadx i64 (i64->ptr sp_buf) j 8 0))
+                    (set! j (+ j 1))))
+                (call-void "rt_spin_unlock" lk)))))))
 
     ;; Pop one free node from a global single-node freelist fp, else split one 32-node magazine batch off gbatch (its
     ;; other 31 nodes become the single freelist), so non-worker allocators such as native main reuse storage that
@@ -212006,6 +212238,9 @@ dD U2 ^ !dD0 xA8w
                 (xadd i64 (i64->ptr (sym-addr "acr_tc_attached")) 0 d))
               (store i64 dp 0 d)))
           (xadd i64 (i64->ptr (sym-addr "acr_tc_attached")) 0 -1))
+        (if (<= (load-acq i64 (i64->ptr (sym-addr "acr_pool_cap")) 0) 16)
+          ;; Under low ALIEN_ACR_POOL_CAP (<= 16), drop cold physical pages of retired pooled TCs [0..122880).
+          (call "rt_acr_madvise" tc 122880 4))
         (if (!= mslot 0)
           (progn
             (call-void "rt_acr_mag_push" mslot tc 122944 122952 lk (sym-addr "acr_tcp_batches"))
@@ -212598,10 +212833,11 @@ dD U2 ^ !dD0 xA8w
                 (k i64 0))
             (while (< k (- nw 1))
               (let* ((pid i64 (urem (+ (+ base_id 1) k) nw))
-                     (peer i64 (+ warr (* pid 192))))
-                (if (!= (call "rt_acr_claim_worker_wake" peer) 0)
+                     (peer i64 (+ warr (* pid 192)))
+                     (wk i64 (call "rt_acr_claim_worker_wake_ex" peer)))
+                (if (!= wk 0)
                   (progn
-                    (sys-void futex (+ peer 32) 129 1 0 0 0)
+                    (call-void "rt_acr_signal_worker" peer wk)
                     (ret))))
               (set! k (+ k 1)))))))
 
@@ -212692,17 +212928,139 @@ dD U2 ^ !dD0 xA8w
           (store i64 (i64->ptr w) 168 seen)
           (ret 0))))
 
-    ;; Claim a sleep intent once, even when a peer and local enqueue wake the same worker.
+    ;; Claim a sleep intent once (futex=1 or epoll=2), returning the claimed mode (0 if not asleep).
+    ;; Bumps w+32 on both transitions so w+32 is a monotonic epoch counter across both sleep modes.
+    (routine "rt_acr_claim_worker_wake_ex" ((w i64)) -> (i64)
+      (attrs noguard)
+      (let* ((wp ptr (i64->ptr w))
+             (sf i64 (load-acq i64 wp 176)))
+        (if (== sf 0) (ret 0))
+        (if (== sf 1)
+          (let-mv ((_old i64) (claimed b1)) (cas i64 wp 176 1 0)
+            (if claimed
+              (progn
+                (xadd i64 wp 32 1)
+                (ret 1)))))
+        (if (== sf 2)
+          (let-mv ((_old2 i64) (claimed2 b1)) (cas i64 wp 176 2 0)
+            (if claimed2
+              (progn
+                (xadd i64 wp 32 1)
+                (ret 2))))))
+      (ret 0))
+
+    ;; Compatibility wrapper: claims any sleep mode (1 or 2) and returns 1 if claimed else 0.
     (routine "rt_acr_claim_worker_wake" ((w i64)) -> (i64)
       (attrs noguard)
-      (let ((wp ptr (i64->ptr w)))
-        (if (== (load-acq i64 wp 176) 0) (ret 0))
-        (let-mv ((_old i64) (claimed b1)) (cas i64 wp 176 1 0)
-          (if claimed
-            (progn
-              (xadd i64 wp 32 1)
-              (ret 1)))))
-      (ret 0))
+      (let ((k i64 (call "rt_acr_claim_worker_wake_ex" w)))
+        (ret (if (!= k 0) 1 0))))
+
+    ;; Return 1 when worker w has an initialized worker-integrated epoll shard with active waiters.
+    (routine "rt_acr_reactor_shard_has_waiters" ((w i64)) -> (i64)
+      (attrs noguard)
+      (let ((shs i64 (load-acq i64 (i64->ptr (sym-addr "acr_reactor_wshards")) 0)))
+        (if (== shs 0) (ret 0))
+        (let ((wid i64 (load i64 (i64->ptr w) 72))
+              (nsh i64 (load-acq i64 (i64->ptr (sym-addr "acr_reactor_nwshards")) 0)))
+          (if (or (< wid 0) (>= wid nsh)) (ret 0))
+          (let ((sh i64 (+ shs (shl wid 7))))
+            (ret (if (> (load-acq i64 (i64->ptr sh) 32) 0) 1 0))))))
+
+    ;; Wake worker w from epoll_pwait by writing 1 to its integrated shard's eventfd.
+    (routine "rt_acr_reactor_kick_worker" ((w i64)) -> ()
+      (attrs noguard)
+      (let ((shs i64 (load-acq i64 (i64->ptr (sym-addr "acr_reactor_wshards")) 0)))
+        (if (== shs 0) (ret))
+        (let ((wid i64 (load i64 (i64->ptr w) 72))
+              (nsh i64 (load-acq i64 (i64->ptr (sym-addr "acr_reactor_nwshards")) 0)))
+          (if (or (< wid 0) (>= wid nsh)) (ret))
+          (let ((evfd i64 (load i64 (i64->ptr (+ shs (shl wid 7))) 16))
+                (one ptr (alloca 8)))
+            (if (>= evfd 0)
+              (progn
+                (store i64 one 0 1)
+                (sys-void write evfd (ptr->i64 one) 8)))))))
+
+    ;; Deliver OS wake matching the sleep mode returned by rt_acr_claim_worker_wake_ex (1=futex, 2=epoll eventfd).
+    (routine "rt_acr_signal_worker" ((w i64) (kind i64)) -> ()
+      (attrs noguard)
+      (if (== kind 1)
+        (sys-void futex (+ w 32) 129 1 0 0 0)
+        (if (== kind 2)
+          (call-void "rt_acr_reactor_kick_worker" w))))
+
+    ;; Wake a batch of ready/expired reactor waiters directly on worker w (returning first actor when take_first != 0).
+    ;; Migrates untimed actors onto w so an idle thief polling a busy peer's shard runs them immediately on w.
+    (routine "rt_acr_wake_batch_on_worker" ((w i64) (wlist i64) (take_first i64)) -> (i64)
+      (attrs noguard)
+      (let ((warr i64 (load-acq i64 (i64->ptr (sym-addr "acr_workers_ptr")) 0))
+            (wid i64 (load i64 (i64->ptr w) 72))
+            (first_act i64 0)
+            (pushed_w i64 0)
+            (cur i64 wlist))
+        (while (!= cur 0)
+          (let* ((nxt i64 (load i64 (i64->ptr cur) 0))
+                 (act i64 (load i64 (i64->ptr cur) 40)))
+            (store i64 (i64->ptr cur) 0 0)
+            (store-rel i64 (i64->ptr cur) 56 1)
+            (if (!= act 0)
+              (let ((mlk i64 (+ act 64)))
+                (call-void "rt_spin_lock" mlk)
+                (store-rel i64 (i64->ptr act) 216 1)
+                (let ((widx i64 (load-acq i64 (i64->ptr act) 8)))
+                  (if (< widx 0)
+                    (progn
+                      (call-void "rt_spin_unlock" mlk)
+                      (sys-void futex (+ act 216) 129 1 0 0 0))
+                    (let ((ow i64 0)
+                          (taken i64 0)
+                          (need_wake i64 0)
+                          (wake_peer i64 0))
+                      (while (== 1 1)
+                        (set! ow (+ warr (* widx 192)))
+                        (call-void "rt_spin_lock" ow)
+                        (let ((widx2 i64 (load-acq i64 (i64->ptr act) 8)))
+                          (if (== widx2 widx)
+                            (progn
+                              (if (== (load i64 (i64->ptr act) 16) 5)
+                                (progn
+                                  (store i64 (i64->ptr act) 128 0)
+                                  (if (and (!= ow w) (== (load i64 (i64->ptr act) 144) 0))
+                                    (progn
+                                      (store-rel i64 (i64->ptr act) 8 wid)
+                                      (xadd i64 (i64->ptr ow) 56 -1)
+                                      (xadd i64 (i64->ptr w) 56 1)
+                                      (call-void "rt_spin_unlock" ow)
+                                      (set! ow w)
+                                      (call-void "rt_spin_lock" ow)))
+                                  (if (and (== ow w) (!= take_first 0) (== first_act 0))
+                                    (progn
+                                      (store i64 (i64->ptr act) 16 1)
+                                      (set! first_act act)
+                                      (set! taken 1))
+                                    (progn
+                                      (store i64 (i64->ptr act) 16 0)
+                                      (call-void "rt_acr_runq_push_locked" ow act)
+                                      (if (== ow w)
+                                        (set! pushed_w 1)
+                                        (progn
+                                          (set! wake_peer 1)
+                                          (set! need_wake (call "rt_acr_claim_worker_wake_ex" ow))
+                                          (if (and (!= need_wake 0)
+                                                   (== (load i64 (i64->ptr ow) 8) (load i64 (i64->ptr ow) 16)))
+                                            (set! wake_peer 0))))))))
+                              (call-void "rt_spin_unlock" ow)
+                              (break))
+                            (progn
+                              (call-void "rt_spin_unlock" ow)
+                              (set! widx widx2)
+                              (if (< widx 0) (break))))))
+                      (call-void "rt_spin_unlock" mlk)
+                      (if (!= need_wake 0) (call-void "rt_acr_signal_worker" ow need_wake))
+                      (if (!= wake_peer 0) (call-void "rt_acr_wake_sleeping_peer" ow)))))))
+            (set! cur nxt)))
+        (if (!= pushed_w 0) (call-void "rt_acr_wake_sleeping_peer" w))
+        (ret first_act)))
 
     ;; Lazily create the permanent ST_NATIVE_MAIN actor descriptor (id=1, worker_idx=-1).
     ;; Leaves TC+122888 == 0 on main so main is NEVER preempted by rt_acr_poll.
@@ -212783,7 +213141,8 @@ dD U2 ^ !dD0 xA8w
       (let* ((tc i64 (load i64 (i64->ptr act) 32))
              (stk i64 (load i64 (i64->ptr act) 40))
              (ssz i64 (load i64 (i64->ptr act) 48))
-             (top i64 (if (== tc (+ stk ssz)) tc (+ (+ stk ssz) 2560)))
+             (slab_on i64 (load-acq i64 (i64->ptr (sym-addr "acr_slab_enabled")) 0))
+             (top i64 (if (== slab_on 0) tc (+ (+ stk ssz) 2560)))
              (tp ptr (i64->ptr tc))
              (nsz i64 (load-acq i64 (i64->ptr (sym-addr "acr_nursery_bytes")) 0))
              (guard_off i64 (load-acq i64 (i64->ptr (sym-addr "acr_guard_bytes")) 0))
@@ -212920,64 +213279,64 @@ dD U2 ^ !dD0 xA8w
                   (if (== (load i64 (i64->ptr act) 16) 4)
                     (call-void "rt_acr_timer_remove_locked" w act))
                   (if (== (load i64 (i64->ptr act) 16) 4)
-                    ;; The seeded simulator picks only from the FIFO, so every delivery there (send, exit signal,
-                    ;; down notice) takes the queued path below instead of the runnext handoff.
-                    (if (and (!= cur_act 0) (!= cur_w 0)
-                             (== (load i64 (i64->ptr act) 144) 0)
-                             (== (load i64 (i64->ptr cur_w) 80) 0)
-                             (== (load-acq i64 (i64->ptr (sym-addr "acr_sim_seed")) 0) 0))
-                      (progn
-                        ;; A running green sender owns cur_w until it yields. Move an untimed parked
-                        ;; recipient there and reserve it as the next actor without waking any OS thread.
-                        ;; Only an empty runnext slot (only cur_w's own thread writes it) is claimed, so a
-                        ;; broadcast wakes later recipients on their own workers instead of piling onto cur_w.
-                        (store i64 (i64->ptr act) 16 0)
-                        (store i64 (i64->ptr act) 128 0)
-                        (if (!= w cur_w)
+                    (let-mv ((_old_st i64) (st_ok b1)) (cas i64 (i64->ptr act) 16 4 0)
+                      (if st_ok
+                        ;; The seeded simulator picks only from the FIFO, so every delivery there (send, exit signal,
+                        ;; down notice) takes the queued path below instead of the runnext handoff.
+                        (if (and (!= cur_act 0) (!= cur_w 0)
+                                 (== (load i64 (i64->ptr act) 144) 0)
+                                 (== (load i64 (i64->ptr cur_w) 80) 0)
+                                 (== (load-acq i64 (i64->ptr (sym-addr "acr_sim_seed")) 0) 0))
                           (progn
-                            (store-rel i64 (i64->ptr act) 8 (load i64 (i64->ptr cur_w) 72))
-                            (xadd i64 (i64->ptr w) 56 -1)
-                            (xadd i64 (i64->ptr cur_w) 56 1)
+                            ;; A running green sender owns cur_w until it yields. Move an untimed parked
+                            ;; recipient there and reserve it as the next actor without waking any OS thread.
+                            ;; Only an empty runnext slot (only cur_w's own thread writes it) is claimed, so a
+                            ;; broadcast wakes later recipients on their own workers instead of piling onto cur_w.
+                            (store i64 (i64->ptr act) 128 0)
+                            (if (!= w cur_w)
+                              (progn
+                                (store-rel i64 (i64->ptr act) 8 (load i64 (i64->ptr cur_w) 72))
+                                (xadd i64 (i64->ptr w) 56 -1)
+                                (xadd i64 (i64->ptr cur_w) 56 1)
+                                (call-void "rt_spin_unlock" w)
+                                (set! w cur_w)
+                                (call-void "rt_spin_lock" w)))
+                            (let ((old_next i64 (load i64 (i64->ptr w) 80)))
+                              (if (!= old_next 0)
+                                (call-void "rt_acr_runq_push_locked" w old_next)))
+                            (store i64 (i64->ptr act) 56 0)
+                            (store i64 (i64->ptr w) 80 act)
+                            (if (!= (load i64 (i64->ptr w) 8) 0)
+                              (set! wake_peer 1))
                             (call-void "rt_spin_unlock" w)
-                            (set! w cur_w)
-                            (call-void "rt_spin_lock" w)))
-                        (let ((old_next i64 (load i64 (i64->ptr w) 80)))
-                          (if (!= old_next 0)
-                            (call-void "rt_acr_runq_push_locked" w old_next)))
-                        (store i64 (i64->ptr act) 56 0)
-                        (store i64 (i64->ptr w) 80 act)
-                        (if (!= (load i64 (i64->ptr w) 8) 0)
-                          (set! wake_peer 1))
-                        (call-void "rt_spin_unlock" w)
-                        (set! handoff 1))
-                      (progn
-                        (store i64 (i64->ptr act) 16 0)
-                        (store i64 (i64->ptr act) 128 0)
-                        ;; A busy green producer waking an untimed actor parked on its own worker would queue it
-                        ;; ahead of the producer's next slice; hand it to a peer chosen by the recipient id.
-                        (let ((nwk i64 (load-acq i64 (i64->ptr (sym-addr "acr_nworkers")) 0)))
-                          (if (and (== w cur_w) (!= cur_act 0) (> nwk 1)
-                                   (== (load i64 (i64->ptr act) 144) 0))
-                            (let* ((cidx i64 (load i64 (i64->ptr cur_w) 72))
-                                   (oidx i64 (urem (+ (+ cidx 1) (urem (load i64 (i64->ptr act) 0) (- nwk 1))) nwk))
-                                   (ow i64 (+ warr (* oidx 192))))
-                              (store-rel i64 (i64->ptr act) 8 oidx)
-                              (xadd i64 (i64->ptr w) 56 -1)
-                              (xadd i64 (i64->ptr ow) 56 1)
-                              (call-void "rt_spin_unlock" w)
-                              (set! w ow)
-                              (call-void "rt_spin_lock" w))))
-                        (call-void "rt_acr_runq_push_locked" w act)
-                        (if (!= (load i64 (i64->ptr w) 8) (load i64 (i64->ptr w) 16))
-                          (set! wake_peer 1))
-                        (set! need_wake (call "rt_acr_claim_worker_wake" w)))))
+                            (set! handoff 1))
+                          (progn
+                            (store i64 (i64->ptr act) 128 0)
+                            ;; A busy green producer waking an untimed actor parked on its own worker would queue it
+                            ;; ahead of the producer's next slice; hand it to a peer chosen by the recipient id.
+                            (let ((nwk i64 (load-acq i64 (i64->ptr (sym-addr "acr_nworkers")) 0)))
+                              (if (and (== w cur_w) (!= cur_act 0) (> nwk 1)
+                                       (== (load i64 (i64->ptr act) 144) 0))
+                                (let* ((cidx i64 (load i64 (i64->ptr cur_w) 72))
+                                       (oidx i64 (urem (+ (+ cidx 1) (urem (load i64 (i64->ptr act) 0) (- nwk 1))) nwk))
+                                       (ow i64 (+ warr (* oidx 192))))
+                                  (store-rel i64 (i64->ptr act) 8 oidx)
+                                  (xadd i64 (i64->ptr w) 56 -1)
+                                  (xadd i64 (i64->ptr ow) 56 1)
+                                  (call-void "rt_spin_unlock" w)
+                                  (set! w ow)
+                                  (call-void "rt_spin_lock" w))))
+                            (call-void "rt_acr_runq_push_locked" w act)
+                            (if (!= (load i64 (i64->ptr w) 8) (load i64 (i64->ptr w) 16))
+                              (set! wake_peer 1))
+                            (set! need_wake (call "rt_acr_claim_worker_wake_ex" w)))))))
                   (if (== handoff 0) (call-void "rt_spin_unlock" w))
                   (break))
                 (progn
                   (call-void "rt_spin_unlock" w)
                   (set! widx widx2)))))
           (call-void "rt_spin_unlock" mlk)
-          (if (!= need_wake 0) (sys-void futex (+ w 32) 129 1 0 0 0))
+          (if (!= need_wake 0) (call-void "rt_acr_signal_worker" w need_wake))
           ;; A queued recipient behind an owner that is not asleep (busy, or blocked in a syscall) must stay visible
           ;; to sleeping thieves even as a singleton.
           (if (or (!= wake_peer 0) (and (== handoff 0) (== need_wake 0)))
@@ -213145,7 +213504,8 @@ dD U2 ^ !dD0 xA8w
         ;; mapping is unmapped whole by rt_acr_actor_finish. Defensively release any other one here so neither the
         ;; pool nor the slab freelist can carry an external mapping it would later ignore.
         (if (!= atc 0)
-          (let* ((cns i64 (if (== atc (+ sb ssz)) (+ atc 123008) (+ (+ sb ssz) 3456)))
+          (let* ((slab_r i64 (load-acq i64 (i64->ptr (sym-addr "acr_slab_enabled")) 0))
+                 (cns i64 (if (== slab_r 0) (+ atc 123008) (+ (+ sb ssz) 3456)))
                  (bnsz i64 (load-acq i64 (i64->ptr (sym-addr "acr_nursery_bytes")) 0)))
             (if (and (!= saved_ns 0) (!= saved_ns cns))
               (progn (sys-void munmap saved_ns bnsz) (set! saved_ns 0)))
@@ -213171,8 +213531,8 @@ dD U2 ^ !dD0 xA8w
                   (store i64 (i64->ptr w) 136 (+ pcnt 1))
                   (set! pooled 1))))
             (call-void "rt_spin_unlock" w)))
-        ;; A slab actor's attached pooled TC goes back to the TC pool (it is fully cleared or restored on reuse).
-        (if (and (!= sb 0) (!= atc 0) (!= atc (+ sb ssz)))
+        ;; A slab actor's attached pooled TC goes back to the TC pool (keyed on immutable acr_slab_enabled, never VA adjacency).
+        (if (and (!= (load-acq i64 (i64->ptr (sym-addr "acr_slab_enabled")) 0) 0) (!= sb 0) (!= atc 0))
           (if (!= atc (load i64 (i64->ptr (load i64 (i64->ptr w) 48)) 124104))
             (call-void "rt_acr_tc_put" atc)))
         (if (== pooled 0)
@@ -213212,11 +213572,13 @@ dD U2 ^ !dD0 xA8w
                   (set! mc nxt))))))
         (call-void "rt_acr_desc_release" act)))
 
-    ;; OS worker scheduler loop: signals ready, scans timers every iteration, runs FIFO green actors.
+    ;; OS worker scheduler loop: signals ready, scans timers & integrated epoll shards, runs FIFO green actors.
     (routine "rt_acr_worker_entry" ((w i64)) -> ()
       (attrs noguard)
       (let ((tc i64 (tc-load base))
-            (ts_i i64 (ptr->i64 (alloca 16))))
+            (ts_i i64 (ptr->i64 (alloca 16)))
+            (oa_i i64 (ptr->i64 (alloca 8)))
+            (pdl_i i64 (ptr->i64 (alloca 8))))
         (store i64 (i64->ptr w) 48 tc)
         (store i64 (i64->ptr (+ tc 122888)) 0 0)
         (store i64 (i64->ptr (+ tc 122896)) 0 w)
@@ -213226,7 +213588,8 @@ dD U2 ^ !dD0 xA8w
           (let ((act i64 0)
                 (min_dl i64 0)
                 (pushed_timer i64 0)
-                (wake_peer_t i64 0))
+                (wake_peer_t i64 0)
+                (sim i64 (load i64 (i64->ptr w) 184)))
             (call-void "rt_spin_lock" w)
             ;; Fire expired timers whenever this worker may go idle (empty runnext and runq, so min_dl is always fresh
             ;; before any sleep) and on every 16th iteration (w+144 tick), so timers still fire under CPU saturation
@@ -213234,84 +213597,108 @@ dD U2 ^ !dD0 xA8w
             ;; not-yet-due earliest deadline (heap[0]) an O(1) check however many actors sleep, and pops each expired
             ;; entry in O(log N) (at most 1024 per scan, so a mass expiry never holds w.lock for long). An entry holds
             ;; one descriptor reference (taken at insert, act+144 0 -> 1) dropped at pop or exact removal.
-            (store i64 (i64->ptr w) 144 (+ (load i64 (i64->ptr w) 144) 1))
-            (let ((th i64 (load i64 (i64->ptr w) 24)))
-              (if (and (!= th 0) (!= (load i64 (i64->ptr th) 0) 0)
-                       (or (== (and (load i64 (i64->ptr w) 144) 15) 0)
-                           (and (== (load i64 (i64->ptr w) 80) 0) (== (load i64 (i64->ptr w) 8) 0))))
-                (let ((now i64 (call "rt_w1s_now_ns"))
-                      (fired i64 0))
-                  (while (and (!= (load i64 (i64->ptr th) 0) 0) (< fired 1024)
-                              (or (< now 0) (>= now (load i64 (i64->ptr th) 16))))
-                    (let ((cur i64 (load i64 (i64->ptr th) 24))
-                          (dl i64 (load i64 (i64->ptr th) 16)))
-                      (call-void "rt_acr_theap_delete" th 0)
-                      (store i64 (i64->ptr cur) 136 0)
-                      (store i64 (i64->ptr cur) 144 0)
-                      ;; Every wake path unlinks its actor exactly, so a member is parked on this deadline; the
-                      ;; state recheck only keeps a stale entry from ever re-queuing a running actor.
-                      (if (and (== (load i64 (i64->ptr cur) 16) 4) (== (load i64 (i64->ptr cur) 128) dl))
+            (let ((tk i64 (+ (load i64 (i64->ptr w) 144) 1)))
+              (store i64 (i64->ptr w) 144 tk)
+              (let ((th i64 (load i64 (i64->ptr w) 24)))
+                (if (and (!= th 0) (!= (load i64 (i64->ptr th) 0) 0)
+                         (or (== (and tk 15) 0)
+                             (and (== (load i64 (i64->ptr w) 80) 0) (== (load i64 (i64->ptr w) 8) 0))))
+                  (let ((now i64 (call "rt_w1s_now_ns"))
+                        (fired i64 0))
+                    (while (and (!= (load i64 (i64->ptr th) 0) 0) (< fired 1024)
+                                (or (< now 0) (>= now (load i64 (i64->ptr th) 16))))
+                      (let ((cur i64 (load i64 (i64->ptr th) 24))
+                            (dl i64 (load i64 (i64->ptr th) 16)))
+                        (call-void "rt_acr_theap_delete" th 0)
+                        (store i64 (i64->ptr cur) 136 0)
+                        (store i64 (i64->ptr cur) 144 0)
+                        ;; Every wake path unlinks its actor exactly, so a member is parked on this deadline;
+                        ;; atomic CAS 4 -> 0 ensures at most one wake ever pushes cur.
+                        (if (and (== (load i64 (i64->ptr cur) 16) 4) (== (load i64 (i64->ptr cur) 128) dl))
+                          (let-mv ((_old_tm i64) (tm_ok b1)) (cas i64 (i64->ptr cur) 16 4 0)
+                            (if tm_ok
+                              (progn
+                                (store i64 (i64->ptr cur) 128 0)
+                                (call-void "rt_acr_runq_push_locked" w cur)
+                                (set! pushed_timer 1)))))
+                        ;; Lock order w.lock -> acr_desc_lock when this is the last reference.
+                        (call-void "rt_acr_desc_release" cur)
+                        (set! fired (+ fired 1))))
+                    (if (!= (load i64 (i64->ptr th) 0) 0)
+                      (set! min_dl (load i64 (i64->ptr th) 16))))))
+              (if (!= sim 0)
+                ;; Seeded simulator: start only after native main's deterministic batch, then pick a seeded FIFO slot.
+                (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_sim_started")) 0) 0)
+                  (set! act (call "rt_acr_pop_ready" w)))
+                ;; Also service FIFO every 16th turn: detached receivers can keep filling runnext without
+                ;; direct handoffs, which would otherwise leave the handoff streak at zero indefinitely.
+                (let ((streak i64 (load i64 (i64->ptr w) 120)))
+                  (store i64 (i64->ptr w) 120 0)
+                  (if (and (!= (load i64 (i64->ptr w) 8) 0)
+                           (or (!= pushed_timer 0) (>= streak 64) (== (and tk 15) 0)))
+                    (let ((rn i64 (load i64 (i64->ptr w) 80)))
+                      (if (!= rn 0)
                         (progn
-                          (store i64 (i64->ptr cur) 128 0)
-                          (store i64 (i64->ptr cur) 16 0)
-                          (call-void "rt_acr_runq_push_locked" w cur)
-                          (set! pushed_timer 1)))
-                      ;; Lock order w.lock -> acr_desc_lock when this is the last reference.
-                      (call-void "rt_acr_desc_release" cur)
-                      (set! fired (+ fired 1))))
-                  (if (!= (load i64 (i64->ptr th) 0) 0)
-                    (set! min_dl (load i64 (i64->ptr th) 16))))))
-            (if (!= (load i64 (i64->ptr w) 184) 0)
-              ;; Seeded simulator: start only after native main's deterministic batch, then pick a seeded FIFO slot.
-              (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_sim_started")) 0) 0)
-                (set! act (call "rt_acr_pop_ready" w)))
-              ;; Also service FIFO every 16th turn: detached receivers can keep filling runnext without
-              ;; direct handoffs, which would otherwise leave the handoff streak at zero indefinitely.
-              (let ((streak i64 (load i64 (i64->ptr w) 120)))
-                (store i64 (i64->ptr w) 120 0)
-                (if (and (!= (load i64 (i64->ptr w) 8) 0)
-                         (or (!= pushed_timer 0) (>= streak 64) (== (and (load i64 (i64->ptr w) 144) 15) 0)))
-                  (let ((rn i64 (load i64 (i64->ptr w) 80)))
-                    (if (!= rn 0)
-                      (progn
-                        (store i64 (i64->ptr w) 80 0)
-                        (call-void "rt_acr_runq_push_locked" w rn)))
-                    (set! act (load i64 (i64->ptr w) 8))
-                    (let ((nxt i64 (load i64 (i64->ptr act) 56)))
-                      (store i64 (i64->ptr act) 56 0)
-                      (store i64 (i64->ptr w) 8 nxt)
-                      (call-void "rt_acr_runq_dec_locked" w 1)
-                      (if (== nxt 0) (store i64 (i64->ptr w) 16 0))
-                      (store i64 (i64->ptr act) 16 1))
-                    (if (!= (load i64 (i64->ptr w) 8) 0)
-                      (set! wake_peer_t 1)))
-                  (progn
-                    ;; Normal path: prefer the local LIFO handoff, then pop the FIFO runqueue head.
-                    (set! act (load i64 (i64->ptr w) 80))
-                    (if (!= act 0)
-                      (progn
-                        (store i64 (i64->ptr w) 80 0)
+                          (store i64 (i64->ptr w) 80 0)
+                          (call-void "rt_acr_runq_push_locked" w rn)))
+                      (set! act (load i64 (i64->ptr w) 8))
+                      (let ((nxt i64 (load i64 (i64->ptr act) 56)))
+                        (store i64 (i64->ptr act) 56 0)
+                        (store i64 (i64->ptr w) 8 nxt)
+                        (call-void "rt_acr_runq_dec_locked" w 1)
+                        (if (== nxt 0) (store i64 (i64->ptr w) 16 0))
                         (store i64 (i64->ptr act) 16 1))
-                      (progn
-                        (set! act (load i64 (i64->ptr w) 8))
-                        (if (!= act 0)
-                          (let ((nxt i64 (load i64 (i64->ptr act) 56)))
-                            (store i64 (i64->ptr act) 56 0)
-                            (store i64 (i64->ptr w) 8 nxt)
-                            (call-void "rt_acr_runq_dec_locked" w 1)
-                            (if (== nxt 0) (store i64 (i64->ptr w) 16 0))
-                            (store i64 (i64->ptr act) 16 1)))))))))
-            (if (and (!= pushed_timer 0) (!= (load i64 (i64->ptr w) 8) 0))
-              (set! wake_peer_t 1))
-            (call-void "rt_spin_unlock" w)
-            (if (!= wake_peer_t 0)
-              (call-void "rt_acr_wake_sleeping_peer" w))
+                      (if (!= (load i64 (i64->ptr w) 8) 0)
+                        (set! wake_peer_t 1)))
+                    (progn
+                      ;; Normal path: prefer the local LIFO handoff, then pop the FIFO runqueue head.
+                      (set! act (load i64 (i64->ptr w) 80))
+                      (if (!= act 0)
+                        (progn
+                          (store i64 (i64->ptr w) 80 0)
+                          (store i64 (i64->ptr act) 16 1))
+                        (progn
+                          (set! act (load i64 (i64->ptr w) 8))
+                          (if (!= act 0)
+                            (let ((nxt i64 (load i64 (i64->ptr act) 56)))
+                              (store i64 (i64->ptr act) 56 0)
+                              (store i64 (i64->ptr w) 8 nxt)
+                              (call-void "rt_acr_runq_dec_locked" w 1)
+                              (if (== nxt 0) (store i64 (i64->ptr w) 16 0))
+                              (store i64 (i64->ptr act) 16 1)))))))))
+              (if (and (!= pushed_timer 0) (!= (load i64 (i64->ptr w) 8) 0))
+                (set! wake_peer_t 1))
+              (call-void "rt_spin_unlock" w)
+              (if (!= wake_peer_t 0)
+                (call-void "rt_acr_wake_sleeping_peer" w))
+              ;; Periodic non-blocking integrated epoll shard poll under CPU saturation (plus peer steal-poll every 64 ticks).
+              (if (and (!= act 0) (== sim 0))
+                (progn
+                  (if (and (== (and tk 15) 0) (!= (call "rt_acr_reactor_shard_has_waiters" w) 0))
+                    (call-void "rt_acr_reactor_poll_shard" w 0 0 0 0))
+                  (if (== (and tk 63) 0)
+                    (call-void "rt_acr_reactor_steal_poll_peers" w 0 0 0)))))
+            ;; When local runq is empty, poll our integrated epoll shard and busy peers' shards before stealing/sleeping.
+            (store i64 (i64->ptr pdl_i) 0 0)
+            (if (and (== act 0) (== sim 0))
+              (progn
+                (if (!= (call "rt_acr_reactor_shard_has_waiters" w) 0)
+                  (progn
+                    (store i64 (i64->ptr oa_i) 0 0)
+                    (call-void "rt_acr_reactor_poll_shard" w 0 0 1 oa_i)
+                    (set! act (load i64 (i64->ptr oa_i) 0))))
+                (if (== act 0)
+                  (progn
+                    (store i64 (i64->ptr oa_i) 0 0)
+                    (call-void "rt_acr_reactor_steal_poll_peers" w 1 oa_i pdl_i)
+                    (set! act (load i64 (i64->ptr oa_i) 0))))))
             ;; Work-stealing: when local runq is empty, probe victims (rt_acr_try_steal gates on depth and progress).
             (if (== act 0)
               (set! act (call "rt_acr_try_steal" w)))
-            ;; Adaptive spin (W=1 too: native main is its own thread) of roughly 50 us before committing to futex_wait,
-            ;; so bursts of spawns or sends land on a polling worker instead of paying a futex wake plus its latency.
-            (if (and (== act 0) (== (load i64 (i64->ptr w) 184) 0))
+            ;; Adaptive spin (W=1 too: native main is its own thread) when no epoll shard is active on this worker.
+            (if (and (== act 0) (== sim 0)
+                     (== (call "rt_acr_reactor_shard_has_waiters" w) 0)
+                     (== (load i64 (i64->ptr pdl_i) 0) 0))
               (let ((sp i64 0))
                 (while (< sp 4096)
                   (if (or (!= (load-acq i64 (i64->ptr w) 80) 0)
@@ -213326,33 +213713,37 @@ dD U2 ^ !dD0 xA8w
                          (or (!= (load-acq i64 (i64->ptr w) 80) 0)
                              (!= (load-acq i64 (i64->ptr w) 8) 0)))
                   (continue))))
-            ;; Publish sleeping_flag (w+176 = 1), flush any batched TC-attached delta before idling,
-            ;; recheck local runq & peers to prevent missed wakeups, then park in futex_wait.
+            ;; Unified Dekker sleep (smode=2 integrated epoll_pwait, smode=1 futex_wait):
+            ;; flushes batched TC-attached delta, publishes w+176 = smode, rechecks local runq, shard waiters,
+            ;; stealable peers, busy peer shards, bounds timeout for backlog/linger/busy-peers, and reclaims idle slabs.
             (if (== act 0)
-              (let ((wseq_s i64 (load-acq i64 (i64->ptr w) 32)))
+              (let* ((wseq_s i64 (load-acq i64 (i64->ptr w) 32))
+                     (has_wsh i64 (if (== sim 0) (call "rt_acr_reactor_shard_has_waiters" w) 0))
+                     (smode i64 (if (!= has_wsh 0) 2 1)))
                 (let* ((tdp ptr (i64->ptr (+ (load i64 (i64->ptr w) 48) 124112)))
                        (td i64 (load i64 tdp 0)))
                   (if (!= td 0)
                     (progn
                       (store i64 tdp 0 0)
                       (xadd i64 (i64->ptr (sym-addr "acr_tc_attached")) 0 td))))
-                (let-mv ((_sf_old i64) (_sf_ok b1)) (cas i64 (i64->ptr w) 176 0 1)
+                (let-mv ((_sf_old i64) (_sf_ok b1)) (cas i64 (i64->ptr w) 176 0 smode)
                   (call-void "rt_spin_lock" w)
                   (let ((local_head i64 (load i64 (i64->ptr w) 8))
                         (local_next i64 (load i64 (i64->ptr w) 80)))
                     (call-void "rt_spin_unlock" w)
                     ;; A seeded worker holds native main's initial batch until rt_acr_sim_release, which wakes it.
                     (if (and (or (!= local_head 0) (!= local_next 0))
-                             (or (== (load i64 (i64->ptr w) 184) 0)
+                             (or (== sim 0)
                                  (!= (load-acq i64 (i64->ptr (sym-addr "acr_sim_started")) 0) 0)))
                       (progn
-                        ;; Rescan timers before dequeueing. A sender may have queued a
-                        ;; timed recipient since the first scan, leaving it on the timer list.
                         (store-rel i64 (i64->ptr w) 176 0)
                         (continue))))
-                  ;; A worker that is not lingering (sched TC+124080 counts down the 250 us naps left after an idle
-                  ;; wake) registers as an idle sleeper and fences (StoreLoad) BEFORE probing peers, so a producer that
-                  ;; leaves even a singleton stealable runq afterwards sees the count and wakes it.
+                  ;; Dekker recheck for futex mode: if an epoll waiter arrived on our shard before cas(w+176, 0, 1),
+                  ;; abort futex sleep and loop to enter smode=2 (epoll_pwait).
+                  (if (and (== smode 1) (== sim 0) (!= (call "rt_acr_reactor_shard_has_waiters" w) 0))
+                    (progn
+                      (store-rel i64 (i64->ptr w) 176 0)
+                      (continue)))
                   (let* ((lg_p i64 (+ (load i64 (i64->ptr w) 48) 124080))
                          (lg i64 (load i64 (i64->ptr lg_p) 0))
                          (mw i64 (if (and (!= (load-acq i64 (i64->ptr (sym-addr "acr_steal_enabled")) 0) 0)
@@ -213363,35 +213754,55 @@ dD U2 ^ !dD0 xA8w
                         (xadd i64 (i64->ptr (sym-addr "acr_idle_sleepers")) 0 1)
                         (fence)))
                     (set! act (call "rt_acr_try_steal" w))
+                    (if (and (== act 0) (== sim 0))
+                      (progn
+                        (store i64 (i64->ptr oa_i) 0 0)
+                        (call-void "rt_acr_reactor_steal_poll_peers" w 1 oa_i pdl_i)
+                        (set! act (load i64 (i64->ptr oa_i) 0))))
                     (if (!= act 0)
                       (progn
                         (if (!= cand 0) (xadd i64 (i64->ptr (sym-addr "acr_idle_sleepers")) 0 -1))
                         (store-rel i64 (i64->ptr w) 176 0))
-                      (let ((seen i64 (load i64 (i64->ptr w) 168)))
-                        ;; A thief tracking a peer backlog (w+168, set by rt_acr_try_steal) or still lingering after an
-                        ;; idle wake naps at most 250 us, so it can rob a backlog once it has persisted even if no
-                        ;; enqueue wakes it; only an unbounded sleep stays counted in acr_idle_sleepers.
+                      (let ((seen i64 (load i64 (i64->ptr w) 168))
+                            (pdl i64 (load i64 (i64->ptr pdl_i) 0)))
+                        (if (and (> pdl 0) (or (== min_dl 0) (< pdl min_dl)))
+                          (set! min_dl pdl))
+                        ;; Bound both futex and epoll sleep to 250 us when tracking a peer backlog (w+168) or lingering.
                         (if (or (!= seen 0) (and (!= mw 0) (== cand 0)))
                           (let ((bd i64 (+ (call "rt_w1s_now_ns") 250000)))
                             (if (!= cand 0) (xadd i64 (i64->ptr (sym-addr "acr_idle_sleepers")) 0 -1))
                             (store i64 (i64->ptr lg_p) 0 (if (!= seen 0) 4 (if (> lg 0) (- lg 1) 0)))
                             (set! cand 0)
                             (if (or (== min_dl 0) (< bd min_dl)) (set! min_dl bd))))
-                        (if (> min_dl 0)
-                          (let* ((sec i64 (udiv min_dl 1000000000))
-                                 (nsec i64 (- min_dl (* sec 1000000000)))
-                                 (tsp ptr (i64->ptr ts_i)))
-                            ;; WAIT_BITSET_PRIVATE takes an absolute monotonic deadline.
-                            (store i64 tsp 0 sec)
-                            (store i64 tsp 8 nsec)
-                            (sys-void futex (+ w 32) 137 wseq_s ts_i 0 -1))
-                          (sys-void futex (+ w 32) 128 wseq_s 0 0 0))
-                        (if (!= cand 0)
+                        (if (and (== sim 0) (== seen 0) (== lg 0))
+                          (call-void "rt_acr_slab_reclaim_idle" w wseq_s))
+                        (if (== smode 2)
                           (progn
-                            (xadd i64 (i64->ptr (sym-addr "acr_idle_sleepers")) 0 -1)
-                            (store i64 (i64->ptr lg_p) 0 4)))
-                        (store-rel i64 (i64->ptr w) 176 0)
-                        (continue)))))))
+                            (store i64 (i64->ptr oa_i) 0 0)
+                            (call-void "rt_acr_reactor_poll_shard" w 1 min_dl 1 oa_i)
+                            (if (!= cand 0)
+                              (progn
+                                (xadd i64 (i64->ptr (sym-addr "acr_idle_sleepers")) 0 -1)
+                                (store i64 (i64->ptr lg_p) 0 4)))
+                            (store-rel i64 (i64->ptr w) 176 0)
+                            (set! act (load i64 (i64->ptr oa_i) 0))
+                            (if (== act 0) (continue)))
+                          (progn
+                            (if (> min_dl 0)
+                              (let* ((sec i64 (udiv min_dl 1000000000))
+                                     (nsec i64 (- min_dl (* sec 1000000000)))
+                                     (tsp ptr (i64->ptr ts_i)))
+                                ;; WAIT_BITSET_PRIVATE takes an absolute monotonic deadline.
+                                (store i64 tsp 0 sec)
+                                (store i64 tsp 8 nsec)
+                                (sys-void futex (+ w 32) 137 wseq_s ts_i 0 -1))
+                              (sys-void futex (+ w 32) 128 wseq_s 0 0 0))
+                            (if (!= cand 0)
+                              (progn
+                                (xadd i64 (i64->ptr (sym-addr "acr_idle_sleepers")) 0 -1)
+                                (store i64 (i64->ptr lg_p) 0 4)))
+                            (store-rel i64 (i64->ptr w) 176 0)
+                            (continue)))))))))
             ;; A detached receiver (or a static-closure actor before its first run) has no published TC.
             ;; Restore before release-publishing. force_exit reads with acquire under mbox_lock, which also
             ;; serializes unlinking/recycling. Attaching replaces only a null link, not a live TC.
@@ -213460,8 +213871,7 @@ dD U2 ^ !dD0 xA8w
                            ;; the compact block before the park commit makes the actor wakeable.
                            (detach i64 (if (and (== yk 6)
                                                 (!= (load-acq i64 (i64->ptr (sym-addr "acr_slab_enabled")) 0) 0)
-                                                (!= stk_c 0)
-                                                (!= atc (+ stk_c (load i64 (i64->ptr act) 48))))
+                                                (!= stk_c 0))
                                          (if (and (> (load i64 (i64->ptr (sym-addr "acr_tc_attached")) 0)
                                                      (load i64 (i64->ptr (sym-addr "acr_tc_cache")) 0))
                                                   (== (load-acq i64 (i64->ptr act) 168) 0)
@@ -213555,8 +213965,9 @@ dD U2 ^ !dD0 xA8w
             (store-rel i64 (i64->ptr (sym-addr "acr_sim_started")) 0 1)
             ;; Full StoreLoad barrier ordering acr_sim_started=1 before reading the worker's sleeping flag.
             (fence)))
-        (if (!= (call "rt_acr_claim_worker_wake" sw) 0)
-          (sys-void futex (+ sw 32) 129 1 0 0 0))))
+        (let ((wk i64 (call "rt_acr_claim_worker_wake_ex" sw)))
+          (if (!= wk 0)
+            (call-void "rt_acr_signal_worker" sw wk)))))
 
     ;; Park until one act.io_done (+216) wake token can be CONSUMED (xchg, a full barrier on both arches).
     ;; The token is one-shot, never a sticky flag: every completer publishes its own completion word with
@@ -213612,7 +214023,7 @@ dD U2 ^ !dD0 xA8w
                           (call-void "rt_acr_runq_push_locked" w act)
                           ;; Behind an owner that is not asleep, even a singleton must reach sleeping thieves.
                           (set! wake_peer 1)
-                          (set! need_wake (call "rt_acr_claim_worker_wake" w))
+                          (set! need_wake (call "rt_acr_claim_worker_wake_ex" w))
                           (if (and (!= need_wake 0) (== (load i64 (i64->ptr w) 8) (load i64 (i64->ptr w) 16)))
                             (set! wake_peer 0))))
                       (call-void "rt_spin_unlock" w)
@@ -213623,7 +214034,7 @@ dD U2 ^ !dD0 xA8w
                       (if (< widx 0) (break))))))
               (call-void "rt_spin_unlock" mlk)
               (if (!= need_wake 0)
-                (sys-void futex (+ w 32) 129 1 0 0 0))
+                (call-void "rt_acr_signal_worker" w need_wake))
               (if (!= wake_peer 0)
                 (call-void "rt_acr_wake_sleeping_peer" w)))))))
 
@@ -214047,7 +214458,7 @@ dD U2 ^ !dD0 xA8w
             (let* ((base_nsz i64 (load-acq i64 (i64->ptr (sym-addr "acr_nursery_bytes")) 0))
                    (stk1 i64 (load i64 (i64->ptr act) 40))
                    (ssz1 i64 (load i64 (i64->ptr act) 48))
-                   (slab1 i64 (if (and (!= stk1 0) (!= tc1 (+ stk1 ssz1))) 1 0))
+                   (slab1 i64 (if (and (!= stk1 0) (!= (load-acq i64 (i64->ptr (sym-addr "acr_slab_enabled")) 0) 0)) 1 0))
                    (cns i64 (if (!= slab1 0) (+ (+ stk1 ssz1) 3456) (+ tc1 123008)))
                    (keep_ns i64 (if (== ns cns) 1 0))
                    (keep_rb i64 (if (== rb (+ cns base_nsz)) 1 0)))
@@ -214418,9 +214829,9 @@ dD U2 ^ !dD0 xA8w
                               (queued b1 (!= (load i64 (i64->ptr w) 8) (load i64 (i64->ptr w) 16))))
                           ;; Batch native-main simulator spawns until its first blocking wait (rt_acr_sim_release);
                           ;; this removes host timing from the initial ready set.
-                          (let ((wake i64 (if (or sim_main (== w cur_w)) 0 (call "rt_acr_claim_worker_wake" w))))
+                          (let ((wake i64 (if (or sim_main (== w cur_w)) 0 (call "rt_acr_claim_worker_wake_ex" w))))
                             (call-void "rt_spin_unlock" w)
-                            (if (!= wake 0) (sys-void futex (+ w 32) 129 1 0 0 0))
+                            (if (!= wake 0) (call-void "rt_acr_signal_worker" w wake))
                             ;; A child queued behind a busy owner (e.g. a green spawner about to block in a syscall) must be
                             ;; visible to sleeping thieves even as a singleton.
                             (if (or queued (== wake 0)) (call-void "rt_acr_wake_sleeping_peer" w))))
@@ -214936,8 +215347,11 @@ dD U2 ^ !dD0 xA8w
       (list "rt_acr_sim_rand" nil (list "i64"))
       (list "rt_acr_scrub_qwords" (list "i64" "i64") nil)
       (list "rt_acr_scrub_tc" (list "i64") nil)
+      (list "rt_acr_slab_cold_push_locked" (list "i64") nil)
+      (list "rt_acr_slab_cold_pop_locked" nil (list "i64"))
       (list "rt_acr_alloc_actor_region" nil (list "i64" "i64" "i64" "i64"))
       (list "rt_acr_free_actor_region" (list "i64" "i64" "i64" "i64" "i64") nil)
+      (list "rt_acr_slab_reclaim_idle" (list "i64" "i64") nil)
       (list "rt_acr_tc_get" nil (list "i64"))
       (list "rt_acr_tc_alloc" nil (list "i64"))
       (list "rt_acr_tc_put" (list "i64") nil)
@@ -214971,7 +215385,12 @@ dD U2 ^ !dD0 xA8w
       (list "rt_acr_try_steal" (list "i64") (list "i64"))
       (list "rt_acr_ensure_main" nil (list "i64"))
       (list "rt_acr_current_actor" nil (list "i64"))
+      (list "rt_acr_claim_worker_wake_ex" (list "i64") (list "i64"))
       (list "rt_acr_claim_worker_wake" (list "i64") (list "i64"))
+      (list "rt_acr_reactor_shard_has_waiters" (list "i64") (list "i64"))
+      (list "rt_acr_reactor_kick_worker" (list "i64") nil)
+      (list "rt_acr_signal_worker" (list "i64" "i64") nil)
+      (list "rt_acr_wake_batch_on_worker" (list "i64" "i64" "i64") (list "i64"))
       (list "rt_acr_pool_pop" (list "i64" "i64") (list "i64" "i64" "i64" "i64"))
       (list "rt_acr_init_tc" (list "i64" "i64" "i64" "i64") (list "i64"))
       (list "rt_acr_deliver_msg" (list "i64" "i64" "i64") (list "i64"))
@@ -215062,6 +215481,8 @@ dD U2 ^ !dD0 xA8w
           (let* ((stock-raw (xa-air-rt-full-raw-and-lbl-map))
                  (merged-sigs (->> (xa-acr-merge-map opt-sigs (nth 2 stock-raw))
                                 (xa-sb-put "rt_acr_reactor_ensure" nil)
+                                (xa-sb-put "rt_acr_reactor_poll_shard" nil)
+                                (xa-sb-put "rt_acr_reactor_steal_poll_peers" nil)
                                 (xa-sb-put "rt_acr_node_send_remote" (list "val"))
                                 (xa-sb-put "rt_acr_node_send_mon_req" (list "i64"))
                                 (xa-sb-put "rt_acr_node_send_down_async" nil)
@@ -215084,12 +215505,12 @@ dD U2 ^ !dD0 xA8w
 ;;; Pure Stage-0 compliant compiler module (xa-acr-dio-* prefix, zero non-tail
 ;;; direct self-recursion, no stock edits). Provides:
 ;;;   - Two isolated bounded dirty I/O worker pools (ALIEN_ACR_DIRTY_WORKERS base, default 2, 1..16 each):
-;;;     * Fast lane (cap 32, max 24 blocking SHM waits): read-file, write-file, append-file,
+;;;     * Fast lane (cap 32, max 24 blocking SHM waits): regular-file read-file, write-file, append-file,
 ;;;       bytes-write-file, sys-stat, sys-lstat, sys-mkdir, sys-rename, sys-unlink, sys-readlink,
-;;;       sys-getcwd, sys-readdir, and shm-ring-call (OP 20), never HOL-blocked by slow subprocesses
+;;;       sys-getcwd, sys-readdir, and shm-ring-call (OP 20), never HOL-blocked by slow subprocesses or FIFOs
 ;;;     * Slow lane (cap 64, max 56 blocking waits): epoll_wait_fd, read-line, sys-exec,
-;;;       proc-spawn, proc-write, proc-read-line, proc-wait
-;;;   - Zero-mmap small-read fast path: read-file (<= 4 KiB regular or zero-stat streams) and
+;;;       proc-spawn, proc-write, proc-read-line, proc-wait, and non-regular read-file streams (OP 21)
+;;;   - Zero-mmap small-read fast path: read-file (<= 4 KiB regular, zero-stat, or slow-lane stream) and
 ;;;     sys-readdir (<= 4 KiB packed names) write directly into caller-pinned stack scratch buffers,
 ;;;     escalating to mmap only when payloads exceed 4 KiB
 ;;;   - Linux epoll_create1 / epoll_ctl / epoll_wait / eventfd2 ASM syscall stubs
@@ -215309,6 +215730,7 @@ dD U2 ^ !dD0 xA8w
 ;;;   +16: op       (i64) 1=read 2=write 3=append 4=bytes_write 5=stat
 ;;;                       6=mkdir 7=rename 8=unlink 9=epoll_wait_fd ... 19=proc_wait
 ;;;                       20=shm-ring-call wait (arg0 = rt_shm_tab entry, arg1 = deadline ns)
+;;;                       21=read-file slow-lane stream (arg0 = open nonblocking fd, arg1 = scratch)
 ;;;   +24: arg0     (i64) cpath1 or fd
 ;;;   +32: arg1     (i64) cpath2 / data_buf / events_mask
 ;;;   +40: arg2     (i64) data_len / timeout_ms
@@ -215427,6 +215849,63 @@ dD U2 ^ !dD0 xA8w
                 (set! is_mmap 1))))
           (let ((rc i64 (sys read fd (+ buf off) (- cap off))))
             (if (== rc -4) (continue))
+            (if (< rc 0)
+              (progn
+                (if (!= is_mmap 0) (sys-void munmap buf cap))
+                (ret 0 0 0 1)))
+            (if (== rc 0) (break))
+            (set! off (+ off rc))))
+        (ret buf off (if (!= is_mmap 0) cap 0) 0)))
+
+    ;; Read a nonblocking non-regular stream fd (pipe, FIFO, char device) on a slow-lane worker.
+    ;; Waits via rt_acr_dio_wait_fd before the first read (so a writerless FIFO waits for a writer instead of
+    ;; returning silent "") and on every EAGAIN (-11), cancelling promptly on forced actor exit.
+    ;; Uses caller-pinned scratch up to 4096 bytes and escalates to a growing mmap buffer when larger.
+    ;; Returns (buf, len, cap, err_code) where cap == 0 when buf is the caller's scratch buffer.
+    (routine "rt_acr_dio_read_stream_slow" ((fd i64) (scratch i64) (job i64)) -> (i64 i64 i64 i64)
+      (attrs noguard)
+      (if (== (call "rt_acr_dio_wait_fd" fd 1 job) 0)
+        (ret 0 0 0 1))
+      (let ((cap i64 4096)
+            (buf i64 scratch)
+            (is_mmap i64 0)
+            (off i64 0))
+        (if (== buf 0)
+          (progn
+            (set! buf (sys mmap 0 cap 3 34 -1 0))
+            (if (or (<= buf 0) (u> buf -4096))
+              (ret 0 0 0 1))
+            (set! is_mmap 1)))
+        (while (== 1 1)
+          (if (!= (call "rt_acr_dio_cancelled" job) 0)
+            (progn
+              (if (!= is_mmap 0) (sys-void munmap buf cap))
+              (ret 0 0 0 1)))
+          (if (== off cap)
+            (let* ((ncap i64 (* cap 2)))
+              (if (u> ncap 268435456)
+                (progn
+                  (if (!= is_mmap 0) (sys-void munmap buf cap))
+                  (ret 0 0 0 1)))
+              (let ((nbuf i64 (sys mmap 0 ncap 3 34 -1 0)))
+                (if (or (<= nbuf 0) (u> nbuf -4096))
+                  (progn
+                    (if (!= is_mmap 0) (sys-void munmap buf cap))
+                    (ret 0 0 0 1)))
+                (call-void "rt_acr_dio_memcpy" nbuf buf off)
+                (if (!= is_mmap 0) (sys-void munmap buf cap))
+                (set! buf nbuf)
+                (set! cap ncap)
+                (set! is_mmap 1))))
+          (let ((rc i64 (sys read fd (+ buf off) (- cap off))))
+            (if (== rc -4) (continue))
+            (if (== rc -11)
+              (progn
+                (if (== (call "rt_acr_dio_wait_fd" fd 1 job) 0)
+                  (progn
+                    (if (!= is_mmap 0) (sys-void munmap buf cap))
+                    (ret 0 0 0 1)))
+                (continue)))
             (if (< rc 0)
               (progn
                 (if (!= is_mmap 0) (sys-void munmap buf cap))
@@ -216493,18 +216972,18 @@ dD U2 ^ !dD0 xA8w
                   (ret)))
               (if (!= (and mode 61440) 32768)
                 (progn
-                  (if (== sb 2)
+                  (if (or (== sb 2) (!= (call "rt_acr_dio_cancelled" job) 0))
                     (progn
                       (sys-void close fd)
                       (store i64 (i64->ptr job) 88 1)
                       (ret)))
-                  (let-mv ((b i64) (n i64) (c i64) (e i64)) (call "rt_acr_dio_read_stream" fd arg1)
-                    (sys-void close fd)
-                    (store i64 (i64->ptr job) 56 b)
-                    (store i64 (i64->ptr job) 64 n)
-                    (store i64 (i64->ptr job) 72 c)
-                    (store i64 (i64->ptr job) 88 e)
-                    (ret))))
+                  ;; Hand the already-open nonblocking fd off to slow-lane OP 21 so pipes/FIFOs
+                  ;; never block the fast lane, wait cleanly for late writers, and cancel on kill.
+                  (store i64 (i64->ptr job) 56 fd)
+                  (store i64 (i64->ptr job) 64 0)
+                  (store i64 (i64->ptr job) 72 0)
+                  (store i64 (i64->ptr job) 88 7)
+                  (ret)))
               (if (== fsize 0)
                 (progn
                   (if (== sb 2)
@@ -216799,10 +217278,22 @@ dD U2 ^ !dD0 xA8w
             (if (!= blocked 0) (xadd i64 (i64->ptr scnt) 0 -1))
             (store i64 (i64->ptr job) 56 wst)
             (store i64 (i64->ptr job) 88 0)
+            (ret)))
+        ;; OP 21: read-file slow-lane stream handoff (non-regular fds opened O_NONBLOCK by OP 1).
+        ;; Waits via rt_acr_dio_wait_fd on the slow lane so pipes/FIFOs never block the fast lane,
+        ;; grow the slow pool when parked, and cancel cleanly on forced actor exit.
+        (if (== op 21)
+          (let-mv ((b i64) (n i64) (c i64) (e i64)) (call "rt_acr_dio_read_stream_slow" arg0 arg1 job)
+            (sys-void close arg0)
+            (store i64 (i64->ptr job) 56 b)
+            (store i64 (i64->ptr job) 64 n)
+            (store i64 (i64->ptr job) 72 c)
+            (store i64 (i64->ptr job) 88 e)
             (ret)))))
 
     ;; Return 1 if dirty-I/O op belongs to the fast lane (FS ops 1..8, 10..13, and SHM OP 20),
-    ;; or 0 for the slow lane (epoll_wait_fd OP 9, read-line OP 14, sys-exec/proc-* OPs 15..19).
+    ;; or 0 for the slow lane (epoll_wait_fd OP 9, read-line OP 14, sys-exec/proc-* OPs 15..19,
+    ;; and slow-lane stream read-file OP 21).
     (routine "rt_acr_dio_op_is_fast" ((op i64)) -> (i64)
       (attrs noguard)
       (ret (if (or (and (>= op 1) (<= op 8))
@@ -216887,12 +217378,11 @@ dD U2 ^ !dD0 xA8w
           (call-void "rt_spin_unlock" lk))))
 
     ;; Return 1 for job ops that may wait indefinitely on external readiness: OP 14 read-line, OP 18
-    ;; proc-read-line and OP 19 proc-wait (the jobs that proc-write / close typically unblock), and OP 20
-    ;; shm-ring-call waits on another process's ring server (up to the call's timeout).
+    ;; proc-read-line, OP 19 proc-wait, OP 20 shm-ring-call, and OP 21 slow-lane stream read-file.
     (routine "rt_acr_dio_job_blocking" ((job i64)) -> (i64)
       (attrs noguard)
       (let ((op i64 (load i64 (i64->ptr job) 16)))
-        (ret (if (or (== op 14) (or (== op 18) (or (== op 19) (== op 20)))) 1 0))))
+        (ret (if (or (== op 14) (or (== op 18) (or (== op 19) (or (== op 20) (== op 21))))) 1 0))))
 
     ;; Shared dirty I/O worker loop for lane 0 (slow lane, bcap=56/64) and lane 1 (fast lane, bcap=24/32).
     ;; Takes the oldest runnable job from the lane's FIFO futex queue, executes it and wakes the actor.
@@ -217097,6 +217587,24 @@ dD U2 ^ !dD0 xA8w
           (store i64 (i64->ptr job) 48 sb)
           (call-void "rt_acr_dio_submit_and_wait" act job)
           (call-void "rt_acr_dio_free_buf" pbuf pcap)
+          ;; Non-regular files (pipes, FIFOs, devices) hand their open fd off to slow-lane OP 21.
+          (if (== (load i64 (i64->ptr job) 88) 7)
+            (let ((sfd i64 (load i64 (i64->ptr job) 56)))
+              (if (!= (call "rt_acr_dio_cancelled" job) 0)
+                (progn
+                  (sys-void close sfd)
+                  (call-void "rt_w1s_io_err")
+                  (ret (nil))))
+              (store i64 (i64->ptr job) 16 21)
+              (store i64 (i64->ptr job) 24 sfd)
+              (store i64 (i64->ptr job) 32 rstack)
+              (store i64 (i64->ptr job) 40 0)
+              (store i64 (i64->ptr job) 48 sb)
+              (store i64 (i64->ptr job) 56 0)
+              (store i64 (i64->ptr job) 64 0)
+              (store i64 (i64->ptr job) 72 0)
+              (store i64 (i64->ptr job) 88 0)
+              (call-void "rt_acr_dio_submit_and_wait" act job)))
           ;; A failed job has already released its buffers and need not initialize result slots.
           (if (!= (load i64 (i64->ptr job) 88) 0)
             (progn (call-void "rt_w1s_io_err") (ret (nil))))
@@ -217759,6 +218267,7 @@ dD U2 ^ !dD0 xA8w
     (list "rt_acr_dio_detach_bytes" (list "i64" "i64" "i64") (list "i64" "i64"))
     (list "rt_acr_dio_free_buf" (list "i64" "i64") nil)
     (list "rt_acr_dio_read_stream" (list "i64" "i64") (list "i64" "i64" "i64" "i64"))
+    (list "rt_acr_dio_read_stream_slow" (list "i64" "i64" "i64") (list "i64" "i64" "i64" "i64"))
     (list "rt_acr_dio_stat_at" (list "i64" "i64" "i64" "i64" "i64") (list "i64"))
     (list "rt_acr_dio_stat_fd" (list "i64" "i64") (list "i64"))
     (list "rt_acr_dio_stat_path" (list "i64" "i64") (list "i64"))
@@ -218199,7 +218708,8 @@ dD U2 ^ !dD0 xA8w
     (data "acr_d_env_rspin" "raw" "ALIEN_ACR_REACTOR_SPIN=")
     (data "acr_d_env_uring" "raw" "ALIEN_ACR_IO_URING=")
     (data "acr_d_env_uring_test_gen" "raw" "ALIEN_ACR_TEST_URING_GEN=")
-    (data "acr_d_env_uring_test_fail" "raw" "ALIEN_ACR_TEST_URING_FAIL_AFTER=")))
+    (data "acr_d_env_uring_test_fail" "raw" "ALIEN_ACR_TEST_URING_FAIL_AFTER=")
+    (data "acr_d_r_env_workers" "raw" "ALIEN_ACR_WORKERS=")))
 
 ;; Return the optional ring backend; the reactor thread is the sole SQ producer and CQ consumer.
 (def- xa-acr-reactor-uring-routines ()
@@ -218643,9 +219153,11 @@ dD U2 ^ !dD0 xA8w
   '(
     ;; Expose CLOCK_MONOTONIC to ACR libraries for deadlines and idle expiry.
     (routine "rt_acr_monotonic_ns" ((unused val)) -> (val)
-      (call-void "rt_w1s_chk_cap" 8)
+      (call-void "rt_w1s_chk_cap" 1)
       (let ((now i64 (call "rt_w1s_now_ns")))
-        (ret (fix-word (shl now 3)))))
+        (if (and (>= now 0) (== (sar (shl now 3) 3) now))
+          (ret (fix-word (shl now 3))))
+        (ret (call-rt "rt_u64_to_val" (if (< now 0) 0 now)))))
 
     ;; Return the shard base address for fd (shard = fd % nshards), or 0 if sharding not initialized.
     (routine "rt_acr_reactor_shard_ptr" ((fd i64)) -> (i64)
@@ -218677,6 +219189,15 @@ dD U2 ^ !dD0 xA8w
       (let ((tbl i64 (load-acq i64 (i64->ptr (sym-addr "acr_reactor_fdst")) 0)))
         (if (== tbl 0) (ret 0))
         (ret (+ (+ tbl 262144) (shl fd 3)))))
+
+    ;; Return fd's shard ownership tag cell in the third segment of acr_reactor_fdst (+786432, 8 B per fd):
+    ;; 0 = unassigned, 1..nwshards = worker-integrated shard (sid + 1), 255 = fallback reactor thread.
+    (routine "rt_acr_reactor_fdsh_ptr" ((fd i64)) -> (i64)
+      (attrs noguard)
+      (if (or (< fd 0) (>= fd 65536)) (ret 0))
+      (let ((tbl i64 (load-acq i64 (i64->ptr (sym-addr "acr_reactor_fdst")) 0)))
+        (if (== tbl 0) (ret 0))
+        (ret (+ (+ tbl 786432) (shl fd 3)))))
 
     ;; Link waiter w at the shard head and update fd's O(1) unique-waiter index. Caller holds shard lock.
     (routine "rt_acr_reactor_link_locked" ((whd i64) (w i64)) -> ()
@@ -218773,78 +219294,324 @@ dD U2 ^ !dD0 xA8w
             (call-void "rt_acr_desc_release" act)
             (set! cur nxt)))))
 
-    ;; Detach every waiter parked on fd (-EBADF), cancelling outstanding kernel polls as needed.
+    ;; Poll worker-integrated epoll shard sid on worker w (sid == wid for own shard; sid != wid for non-blocking
+    ;; steal-polling when sid's owner is busy in a long CPU call). Layout per 128-byte shard: +0 spinlock, +8 epfd,
+    ;; +16 evfd, +24 waiters head, +32 active_count, +40 next_dl_ns, +72 wait_until_ns, +88 poll_lk.
+    ;; Always reads fresh rt_w1s_now_ns when any deadline is pending; drains evfd immediately ONLY by the owning
+    ;; worker AFTER epoll_pwait returns dat == 0; rechecks w+176 == 2 before blocking epoll_pwait (no lost wakes).
+    (routine "rt_acr_reactor_poll_shard_ex" ((w i64) (sid i64) (blocking i64) (timer_dl i64)
+                                             (take_first i64) (out_act i64)) -> ()
+      (attrs noguard)
+      (let ((shs i64 (load-acq i64 (i64->ptr (sym-addr "acr_reactor_wshards")) 0)))
+        (if (== shs 0) (ret))
+        (let ((nsh i64 (load-acq i64 (i64->ptr (sym-addr "acr_reactor_nwshards")) 0)))
+          (if (or (< sid 0) (>= sid nsh)) (ret))
+          (let ((sh i64 (+ shs (shl sid 7))))
+            (if (<= (load-acq i64 (i64->ptr sh) 32) 0) (ret))
+            ;; Serialize per-shard epoll_pwait/evfd access via sh+88 (try-lock for non-blocking, spin for blocking).
+            (let ((got_plk i64 0))
+              (if (== blocking 0)
+                (let-mv ((_op i64) (ok_p b1)) (cas i64 (i64->ptr sh) 88 0 1)
+                  (if ok_p (set! got_plk 1)))
+                (while (== got_plk 0)
+                  (let-mv ((_op2 i64) (ok_p2 b1)) (cas i64 (i64->ptr sh) 88 0 1)
+                    (if ok_p2
+                      (set! got_plk 1)
+                      (spin-hint)))))
+              (if (== got_plk 0) (ret)))
+            (let* ((wid i64 (load i64 (i64->ptr w) 72))
+                   (is_owner i64 (if (== sid wid) 1 0))
+                   (epfd i64 (load i64 (i64->ptr sh) 8))
+                   (evfd i64 (load i64 (i64->ptr sh) 16))
+                   (whd i64 (+ sh 24))
+                   (ev_buf i64 (ptr->i64 (alloca 1024)))
+                   (drain_buf i64 (ptr->i64 (alloca 8)))
+                   (stride i64 (if (== (arch-id) 0) 12 16))
+                   (data_off i64 (if (== (arch-id) 0) 4 8))
+                   (first_act i64 0)
+                   (ndl i64 (load-acq i64 (i64->ptr sh) 40))
+                   (need_clk i64 (if (or (!= ndl 0) (and (!= blocking 0) (> timer_dl 0))) 1 0))
+                   (now i64 (if (!= need_clk 0) (call "rt_w1s_now_ns") 0))
+                   (tmo_ms i64 0))
+              (if (and (!= ndl 0) (or (< now 0) (>= now ndl)))
+                (let ((w_exp i64 0)
+                      (new_mdl i64 0))
+                  (call-void "rt_spin_lock" sh)
+                  (let ((cur i64 (load i64 (i64->ptr whd) 0)))
+                    (while (!= cur 0)
+                      (let ((nxt i64 (load i64 (i64->ptr cur) 0))
+                            (dl i64 (load i64 (i64->ptr cur) 32)))
+                        (if (!= dl 0)
+                          (if (or (< now 0) (<= dl now))
+                            (progn
+                              (call-void "rt_acr_reactor_unlink_locked" whd cur)
+                              (xadd i64 (i64->ptr sh) 32 -1)
+                              (store i64 (i64->ptr cur) 48 0)
+                              (store i64 (i64->ptr cur) 0 w_exp)
+                              (set! w_exp cur))
+                            (if (or (== new_mdl 0) (< dl new_mdl))
+                              (set! new_mdl dl))))
+                        (set! cur nxt))))
+                  (store-rel i64 (i64->ptr sh) 40 new_mdl)
+                  (call-void "rt_spin_unlock" sh)
+                  (set! ndl new_mdl)
+                  (if (!= w_exp 0)
+                    (set! first_act (call "rt_acr_wake_batch_on_worker" w w_exp take_first)))))
+              (if (== first_act 0)
+                (let ((do_wait i64 1))
+                  (if (!= blocking 0)
+                    (let ((early i64 ndl))
+                      (if (and (> timer_dl 0) (or (== early 0) (< timer_dl early)))
+                        (set! early timer_dl))
+                      (let ((wuntil i64 0))
+                        (if (== early 0)
+                          (set! tmo_ms -1)
+                          (let* ((diff i64 (- early now))
+                                 (dms0 i64 (if (<= diff 0) 0 (sdiv (+ diff 999999) 1000000)))
+                                 (dms i64 (if (> dms0 1000) 1000 dms0)))
+                            (set! tmo_ms dms)
+                            (set! wuntil (if (<= dms 0) now (+ now (* dms 1000000))))))
+                        ;; Dekker SeqCst: publish wait_until (sh+72) via xchg BEFORE re-checking sh+40 (next_dl),
+                        ;; then re-verify w+176 == 2 so a producer claim (2 -> 0) before epoll_pwait never sleeps.
+                        (xchg i64 (i64->ptr sh) 72 wuntil)
+                        (let ((ndl2 i64 (load-acq i64 (i64->ptr sh) 40)))
+                          (if (and (!= ndl2 0) (or (== early 0) (< ndl2 early)))
+                            (let* ((now2 i64 (if (> now 0) now (call "rt_w1s_now_ns")))
+                                   (diff2 i64 (- ndl2 now2))
+                                   (dms2a i64 (if (<= diff2 0) 0 (sdiv (+ diff2 999999) 1000000)))
+                                   (dms2 i64 (if (> dms2a 1000) 1000 dms2a)))
+                              (set! tmo_ms dms2)
+                              (xchg i64 (i64->ptr sh) 72 (if (<= dms2 0) now2 (+ now2 (* dms2 1000000)))))))
+                        (if (!= (load-acq i64 (i64->ptr w) 176) 2)
+                          (progn
+                            (store-rel i64 (i64->ptr sh) 72 0)
+                            (set! do_wait 0))))))
+                  (if (!= do_wait 0)
+                    (let ((n i64 (call "rt_acr_sys_epoll_pwait" epfd ev_buf 64 tmo_ms 0 8)))
+                      (if (!= blocking 0)
+                        (store-rel i64 (i64->ptr sh) 72 0))
+                      (if (> n 0)
+                        (let ((w_ready i64 0)
+                              (saw_evfd i64 0)
+                              (i i64 0))
+                          (call-void "rt_spin_lock" sh)
+                          (while (< i n)
+                            (let* ((ep i64 (+ ev_buf (* i stride)))
+                                   (rev i64 (and (zext i64 (load i32 (i64->ptr ep) 0)) 4294967295))
+                                   (dat i64 (load i64 (i64->ptr ep) data_off)))
+                              (if (== dat 0)
+                                (set! saw_evfd 1)
+                                (if (> dat 0)
+                                  (let* ((wfd i64 (- (and dat 4294967295) 1))
+                                         (egen i64 (shr dat 32))
+                                         (wp i64 (call "rt_acr_reactor_fdwt_ptr" wfd))
+                                         (one i64 (if (== wp 0) -1 (load i64 (i64->ptr wp) 0)))
+                                         (direct i64 (if (>= one 0) 1 0))
+                                         (c2 i64 (if (>= one 0) one (load i64 (i64->ptr whd) 0)))
+                                         (sp i64 (call "rt_acr_reactor_fdst_ptr" wfd))
+                                         (st i64 (if (== sp 0) 0 (zext i64 (load i32 (i64->ptr sp) 0))))
+                                         (et i64 (and st 128))
+                                         (taken i64 0))
+                                    (if (and (!= et 0) (== egen (shr st 8)))
+                                      (progn
+                                        (while (!= c2 0)
+                                          (let ((n2 i64 (load i64 (i64->ptr c2) 0)))
+                                            (if (and (== (load i64 (i64->ptr c2) 16) wfd)
+                                                     (== (load i64 (i64->ptr c2) 56) 0))
+                                              (let ((em i64 (load i64 (i64->ptr c2) 24)))
+                                                (if (or (!= (and em rev) 0) (!= (and rev 8216) 0))
+                                                  (progn
+                                                    (set! taken (or taken em))
+                                                    (call-void "rt_acr_reactor_unlink_locked" whd c2)
+                                                    (xadd i64 (i64->ptr sh) 32 -1)
+                                                    (store i64 (i64->ptr c2) 48 rev)
+                                                    (store i64 (i64->ptr c2) 0 w_ready)
+                                                    (set! w_ready c2)))))
+                                            (set! c2 (if (!= direct 0) 0 n2))))
+                                        (store i32 (i64->ptr sp) 0
+                                          (trunc i32 (or (or st (if (== taken 0) (and rev 24) 0))
+                                                         (and (and rev 5) (xor taken -1)))))))))))
+                            (set! i (+ i 1)))
+                          (call-void "rt_spin_unlock" sh)
+                          ;; Drain evfd immediately ONLY on the owning worker AFTER epoll_pwait observed dat == 0.
+                          (if (and (!= saw_evfd 0) (!= is_owner 0))
+                            (sys-void read evfd drain_buf 8))
+                          (if (!= w_ready 0)
+                            (set! first_act (call "rt_acr_wake_batch_on_worker" w w_ready take_first)))))))))
+              (store-rel i64 (i64->ptr sh) 88 0)
+              (if (!= out_act 0) (store i64 (i64->ptr out_act) 0 first_act)))))))
+
+    ;; Poll worker w's own integrated epoll shard.
+    (routine "rt_acr_reactor_poll_shard" ((w i64) (blocking i64) (timer_dl i64) (take_first i64) (out_act i64)) -> ()
+      (attrs noguard)
+      (tailcall "rt_acr_reactor_poll_shard_ex" w (load i64 (i64->ptr w) 72) blocking timer_dl take_first out_act))
+
+    ;; Non-blocking steal-poll of peer workers' shards that have active waiters while their owning worker
+    ;; is NOT sleeping in epoll_pwait (e.g. stuck in a long CPU call like sha256). Writes any ready actor
+    ;; to *out_act and tightens *out_dl to the earliest busy-peer deadline (capped at now + 2 ms) so an idle
+    ;; worker wakes on time without spinning when all workers are idle.
+    (routine "rt_acr_reactor_steal_poll_peers" ((w i64) (take_first i64) (out_act i64) (out_dl i64)) -> ()
+      (attrs noguard)
+      (let ((shs i64 (load-acq i64 (i64->ptr (sym-addr "acr_reactor_wshards")) 0))
+            (nsh i64 (load-acq i64 (i64->ptr (sym-addr "acr_reactor_nwshards")) 0))
+            (warr i64 (load-acq i64 (i64->ptr (sym-addr "acr_workers_ptr")) 0))
+            (nw i64 (load-acq i64 (i64->ptr (sym-addr "acr_nworkers")) 0)))
+        (if (or (== shs 0) (<= nsh 1) (== warr 0) (<= nw 1)) (ret))
+        (let ((wid i64 (load i64 (i64->ptr w) 72))
+              (lim i64 (if (< nsh nw) nsh nw))
+              (now_p i64 0)
+              (sid i64 0))
+          (while (< sid lim)
+            (if (!= sid wid)
+              (let ((sh i64 (+ shs (shl sid 7))))
+                (if (> (load-acq i64 (i64->ptr sh) 32) 0)
+                  (let ((own i64 (+ warr (* sid 192))))
+                    (if (!= (load-acq i64 (i64->ptr own) 176) 2)
+                      (progn
+                        (call-void "rt_acr_reactor_poll_shard_ex" w sid 0 0 take_first out_act)
+                        (if (and (!= out_act 0) (!= (load i64 (i64->ptr out_act) 0) 0)) (ret))
+                        (if (and (!= out_dl 0)
+                                 (> (load-acq i64 (i64->ptr sh) 32) 0)
+                                 (!= (load-acq i64 (i64->ptr own) 176) 2))
+                          (progn
+                            (if (== now_p 0) (set! now_p (call "rt_w1s_now_ns")))
+                            (if (> now_p 0)
+                              (let* ((sdl i64 (load-acq i64 (i64->ptr sh) 40))
+                                     (cap_dl i64 (+ now_p 2000000))
+                                     (want i64 (if (and (> sdl 0) (< sdl cap_dl)) sdl cap_dl))
+                                     (cur_d i64 (load i64 (i64->ptr out_dl) 0)))
+                                (if (or (== cur_d 0) (< want cur_d))
+                                  (store i64 (i64->ptr out_dl) 0 want))))))))))))
+            (set! sid (+ sid 1))))))
+
+    ;; Remove fd from epoll reactor (worker-integrated shard or fallback shard) and wake any parked waiters (-EBADF).
     (routine "rt_acr_reactor_del_fd" ((fd i64)) -> ()
       (attrs noguard)
       (if (== (load-acq i64 (i64->ptr (sym-addr "acr_reactor_inited")) 0) 0) (ret))
-      (let* ((sp i64 (call "rt_acr_reactor_shard_ptr" fd))
-             (epfd i64 (load-acq i64 (i64->ptr sp) 8)))
-        (if (< epfd 0) (ret))
-        (let ((rlk i64 sp)
-              (whd i64 (+ sp 24))
-              (wake_head i64 0))
-          (call-void "rt_spin_lock" rlk)
-          (call "rt_acr_sys_epoll_ctl" epfd 2 fd 0)
-          ;; Forget the edge-triggered registration and pending edges before the fd number is reused, but
-          ;; keep its generation so the next registration's events differ from any still in flight.
-          (let ((sp i64 (call "rt_acr_reactor_fdst_ptr" fd)))
-            (if (!= sp 0)
-              (store i32 (i64->ptr sp) 0 (trunc i32 (and (zext i64 (load i32 (i64->ptr sp) 0)) -256)))))
-          (let ((cur i64 (load i64 (i64->ptr whd) 0)))
-            (while (!= cur 0)
-              (let ((nxt i64 (load i64 (i64->ptr cur) 0)))
-                (if (== (load i64 (i64->ptr cur) 16) fd)
-                  (progn
-                    (call-void "rt_acr_reactor_unlink_locked" whd cur)
-                    (if (!= (load i64 (i64->ptr cur) 112) 0)
-                      (call-void "rt_acr_uring_cancel_locked" sp cur -9)
-                      (progn
-                        (store i64 (i64->ptr cur) 48 -9)
-                        (store i64 (i64->ptr cur) 0 wake_head)
-                        (set! wake_head cur)))))
-                (set! cur nxt))))
-          (call-void "rt_spin_unlock" rlk)
-          (if (!= wake_head 0)
-            (call-void "rt_acr_reactor_wake_list" wake_head)))))
+      (let* ((fsp i64 (call "rt_acr_reactor_fdsh_ptr" fd))
+             (stag i64 (if (!= fsp 0) (load-acq i64 (i64->ptr fsp) 0) 0))
+             (wshs i64 (load-acq i64 (i64->ptr (sym-addr "acr_reactor_wshards")) 0))
+             (nwsh i64 (load-acq i64 (i64->ptr (sym-addr "acr_reactor_nwshards")) 0)))
+        (if (and (!= wshs 0) (>= stag 1) (<= stag nwsh))
+          (let* ((sh i64 (+ wshs (shl (- stag 1) 7)))
+                 (sep i64 (load i64 (i64->ptr sh) 8))
+                 (swhd i64 (+ sh 24))
+                 (wake_head i64 0))
+            (call-void "rt_spin_lock" sh)
+            (if (>= sep 0) (call "rt_acr_sys_epoll_ctl" sep 2 fd 0))
+            (let ((sp i64 (call "rt_acr_reactor_fdst_ptr" fd)))
+              (if (!= sp 0)
+                (store i32 (i64->ptr sp) 0 (trunc i32 (and (zext i64 (load i32 (i64->ptr sp) 0)) -256)))))
+            (if (!= fsp 0) (store-rel i64 (i64->ptr fsp) 0 0))
+            (let ((cur i64 (load i64 (i64->ptr swhd) 0)))
+              (while (!= cur 0)
+                (let ((nxt i64 (load i64 (i64->ptr cur) 0)))
+                  (if (== (load i64 (i64->ptr cur) 16) fd)
+                    (progn
+                      (call-void "rt_acr_reactor_unlink_locked" swhd cur)
+                      (xadd i64 (i64->ptr sh) 32 -1)
+                      (store i64 (i64->ptr cur) 48 -9)
+                      (store i64 (i64->ptr cur) 0 wake_head)
+                      (set! wake_head cur)))
+                  (set! cur nxt))))
+            (call-void "rt_spin_unlock" sh)
+            (if (!= wake_head 0)
+              (call-void "rt_acr_reactor_wake_list" wake_head))
+            (ret)))
+        (let* ((sp i64 (call "rt_acr_reactor_shard_ptr" fd))
+               (epfd i64 (load-acq i64 (i64->ptr sp) 8)))
+          (if (< epfd 0) (ret))
+          (let ((rlk i64 sp)
+                (whd i64 (+ sp 24))
+                (wake_head i64 0))
+            (call-void "rt_spin_lock" rlk)
+            (call "rt_acr_sys_epoll_ctl" epfd 2 fd 0)
+            ;; Forget the edge-triggered registration and pending edges before the fd number is reused, but
+            ;; keep its generation so the next registration's events differ from any still in flight.
+            (let ((sp i64 (call "rt_acr_reactor_fdst_ptr" fd)))
+              (if (!= sp 0)
+                (store i32 (i64->ptr sp) 0 (trunc i32 (and (zext i64 (load i32 (i64->ptr sp) 0)) -256)))))
+            (if (!= fsp 0) (store-rel i64 (i64->ptr fsp) 0 0))
+            (let ((cur i64 (load i64 (i64->ptr whd) 0)))
+              (while (!= cur 0)
+                (let ((nxt i64 (load i64 (i64->ptr cur) 0)))
+                  (if (== (load i64 (i64->ptr cur) 16) fd)
+                    (progn
+                      (call-void "rt_acr_reactor_unlink_locked" whd cur)
+                      (if (!= (load i64 (i64->ptr cur) 112) 0)
+                        (call-void "rt_acr_uring_cancel_locked" sp cur -9)
+                        (progn
+                          (store i64 (i64->ptr cur) 48 -9)
+                          (store i64 (i64->ptr cur) 0 wake_head)
+                          (set! wake_head cur)))))
+                  (set! cur nxt))))
+            (call-void "rt_spin_unlock" rlk)
+            (if (!= wake_head 0)
+              (call-void "rt_acr_reactor_wake_list" wake_head))))))
 
     ;; Complete and wake, with ready value res, every waiter whose i64 field at byte offset off equals key
     ;; (+64 close_key, which also matches the +80 second close key, or +40 actor_ptr). Rearm or delete
     ;; epoll's one-shot registration, or hand detached ring waiters to the SQ work FIFO.
-    ;; Scans ALL N reactor shards so a force-killed actor's waiters are found regardless of fd assignment.
+    ;; Scans ALL fallback AND worker-integrated shards unconditionally under lock (never skipping on sh+32 == 0).
     (routine "rt_acr_reactor_cancel_where" ((off i64) (key i64) (res i64)) -> ()
       (attrs noguard)
       (if (== (load-acq i64 (i64->ptr (sym-addr "acr_reactor_inited")) 0) 0) (ret))
       (let ((ns i64 (load-acq i64 (i64->ptr (sym-addr "acr_reactor_nshards")) 0))
             (base i64 (load-acq i64 (i64->ptr (sym-addr "acr_reactor_shard_base")) 0))
             (si i64 0))
-        (if (or (<= ns 0) (== base 0)) (ret))
-        (while (< si ns)
-          (let* ((sb i64 (+ base (* si 64)))
-                 (rlk i64 sb)
-                 (epfd i64 (load-acq i64 (i64->ptr sb) 8))
-                 (whd i64 (+ sb 24))
-                 (wake_head i64 0))
-            (call-void "rt_spin_lock" rlk)
-            (let ((cur i64 (load i64 (i64->ptr whd) 0)))
-              (while (!= cur 0)
-                (let ((nxt i64 (load i64 (i64->ptr cur) 0)))
-                  (if (or (== (load i64 (i64->ptr (+ cur off)) 0) key)
-                          (and (== off 64) (== (load i64 (i64->ptr cur) 80) key)))
-                    (let ((wfd i64 (load i64 (i64->ptr cur) 16)))
-                      (call-void "rt_acr_reactor_unlink_locked" whd cur)
-                      (if (!= (load i64 (i64->ptr cur) 112) 0)
-                        (call-void "rt_acr_uring_cancel_locked" sb cur res)
+        (if (and (> ns 0) (!= base 0))
+          (while (< si ns)
+            (let* ((sb i64 (+ base (* si 64)))
+                   (rlk i64 sb)
+                   (epfd i64 (load-acq i64 (i64->ptr sb) 8))
+                   (whd i64 (+ sb 24))
+                   (wake_head i64 0))
+              (call-void "rt_spin_lock" rlk)
+              (let ((cur i64 (load i64 (i64->ptr whd) 0)))
+                (while (!= cur 0)
+                  (let ((nxt i64 (load i64 (i64->ptr cur) 0)))
+                    (if (or (== (load i64 (i64->ptr (+ cur off)) 0) key)
+                            (and (== off 64) (== (load i64 (i64->ptr cur) 80) key)))
+                      (let ((wfd i64 (load i64 (i64->ptr cur) 16)))
+                        (call-void "rt_acr_reactor_unlink_locked" whd cur)
+                        (if (!= (load i64 (i64->ptr cur) 112) 0)
+                          (call-void "rt_acr_uring_cancel_locked" sb cur res)
+                          (progn
+                            (if (== (call "rt_acr_reactor_fd_et_locked" wfd) 0)
+                              (call-void "rt_acr_reactor_rearm_or_del_locked" whd epfd wfd))
+                            (store i64 (i64->ptr cur) 48 res)
+                            (store i64 (i64->ptr cur) 0 wake_head)
+                            (set! wake_head cur)))))
+                    (set! cur nxt))))
+              (call-void "rt_spin_unlock" rlk)
+              (if (!= wake_head 0)
+                (call-void "rt_acr_reactor_wake_list" wake_head)))
+            (set! si (+ si 1)))))
+      (let ((wshs i64 (load-acq i64 (i64->ptr (sym-addr "acr_reactor_wshards")) 0))
+            (nwsh i64 (load-acq i64 (i64->ptr (sym-addr "acr_reactor_nwshards")) 0)))
+        (if (and (!= wshs 0) (> nwsh 0))
+          (let ((ws i64 0))
+            (while (< ws nwsh)
+              (let ((sh i64 (+ wshs (shl ws 7)))
+                    (wh2 i64 0))
+                (call-void "rt_spin_lock" sh)
+                (let* ((swhd i64 (+ sh 24))
+                       (cur i64 (load i64 (i64->ptr swhd) 0)))
+                  (while (!= cur 0)
+                    (let ((nxt i64 (load i64 (i64->ptr cur) 0)))
+                      (if (or (== (load i64 (i64->ptr (+ cur off)) 0) key)
+                              (and (== off 64) (== (load i64 (i64->ptr cur) 80) key)))
                         (progn
-                          (if (== (call "rt_acr_reactor_fd_et_locked" wfd) 0)
-                            (call-void "rt_acr_reactor_rearm_or_del_locked" whd epfd wfd))
+                          (call-void "rt_acr_reactor_unlink_locked" swhd cur)
+                          (xadd i64 (i64->ptr sh) 32 -1)
                           (store i64 (i64->ptr cur) 48 res)
-                          (store i64 (i64->ptr cur) 0 wake_head)
-                          (set! wake_head cur)))))
-                  (set! cur nxt))))
-            (call-void "rt_spin_unlock" rlk)
-            (if (!= wake_head 0)
-              (call-void "rt_acr_reactor_wake_list" wake_head)))
-          (set! si (+ si 1)))))
+                          (store i64 (i64->ptr cur) 0 wh2)
+                          (set! wh2 cur)))
+                      (set! cur nxt))))
+                (call-void "rt_spin_unlock" sh)
+                (if (!= wh2 0)
+                  (call-void "rt_acr_reactor_wake_list" wh2)))
+              (set! ws (+ ws 1)))))))
 
     ;; Cancel and wake (-EBADF) every waiter registered under close_key (e.g. a closed TCP/Unix handle
     ;; whose dup'd fds differ from the original OS fd stored in the handle table).
@@ -218984,8 +219751,8 @@ dD U2 ^ !dD0 xA8w
           (set! i (+ i 1)))
         (ret w_ready)))
 
-    ;; Lazily initialize N reactor OS threads. Epoll is ready even if optional ring setup fails.
-    ;; N = ALIEN_ACR_REACTORS env var (default 4, range 1..16).
+    ;; Lazily initialize N fallback epoll/io_uring reactor OS threads plus nw worker-integrated epoll shards.
+    ;; N = ALIEN_ACR_REACTORS env var (default 1 fallback reactor thread, or 4 when ALIEN_ACR_IO_URING=1; range 1..16).
     (routine "rt_acr_reactor_ensure" () -> ()
       (attrs noguard)
       (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_reactor_inited")) 0) 0) (ret))
@@ -218994,15 +219761,18 @@ dD U2 ^ !dD0 xA8w
         (call-void "rt_spin_lock" lk)
         (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_reactor_inited")) 0) 0)
           (progn (call-void "rt_spin_unlock" lk) (ret)))
-        (let ((nshards i64 (call "rt_acr_parse_env_u64"
-                            (val->i64 (data "acr_d_env_reactors")) 19 4 1 16)))
-          ;; Allocate shard array: N * 64 bytes cache-line-padded.
+        (let* ((uring_req i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_uring")) 19 0 0 1))
+               (nshards i64 (call "rt_acr_parse_env_u64"
+                              (val->i64 (data "acr_d_env_reactors")) 19 (if (!= uring_req 0) 4 1) 1 16))
+               (sim_on i64 (if (or (!= (load-acq i64 (i64->ptr (sym-addr "acr_sim_seed")) 0) 0)
+                                   (!= (call "rt_acr_parse_sim_seed") 0)) 1 0)))
+          ;; Allocate fallback shard array: N * 64 bytes cache-line-padded.
           (let ((shards i64 (sys mmap 0 4096 3 34 -1 0)))
             (if (or (<= shards 0) (u> shards -4096))
               (progn (call-void "rt_spin_unlock" lk)
                      (call-void "rt_fatal_str" (data "acr_d_msg_reactor_init_err")) (ret)))
-            ;; Per-fd storage: 256 KiB edge state followed by a 512 KiB direct waiter index.
-            (let ((fst i64 (sys mmap 0 786432 3 34 -1 0)))
+            ;; Per-fd storage: 256 KiB edge state + 512 KiB direct waiter index + 512 KiB shard tag table.
+            (let ((fst i64 (sys mmap 0 1310720 3 34 -1 0)))
               (if (or (<= fst 0) (u> fst -4096))
                 (progn (sys-void munmap shards 4096)
                        (call-void "rt_spin_unlock" lk)
@@ -219045,9 +219815,9 @@ dD U2 ^ !dD0 xA8w
                   (set! si (+ si 1)))
                 ;; io_uring is Linux-only; Apple shards always run the kqueue reactor.
                 (impl
-                  (apple)
+                  (apple (progn))
                   (portable
-                    (if (!= (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_uring")) 19 0 0 1) 0)
+                    (if (!= uring_req 0)
                       (call-void "rt_acr_uring_init_shards" shards nshards))))
                 (set! si 0)
                 (while (< si nshards)
@@ -219087,6 +219857,53 @@ dD U2 ^ !dD0 xA8w
                                      (call-void "rt_spin_unlock" lk)
                                      (call-void "rt_fatal_str" (data "acr_d_msg_reactor_init_err")) (ret))))))))
                   (set! si (+ si 1)))
+                ;; Eagerly allocate worker-integrated epoll shards when NOT in seeded simulator mode and NOT in io_uring mode.
+                ;; Apple keeps the dedicated kqueue reactor threads (no worker-integrated shards, so no eventfd kicks).
+                (impl
+                  (apple (progn))
+                  (portable
+                    (if (and (== sim_on 0) (== (load i64 (i64->ptr shards) 40) 0))
+                      (let* ((nw0 i64 (load-acq i64 (i64->ptr (sym-addr "acr_nworkers")) 0))
+                             (ncpu_r i64 (if (> nw0 0) nw0 (call "rt_w2p_count_online_cpus")))
+                             (def_wr i64 (if (<= ncpu_r 0) 1 (if (> ncpu_r 4) 4 ncpu_r)))
+                             (nw_sh i64 (if (> nw0 0) nw0
+                                          (call "rt_acr_parse_env_u64"
+                                            (val->i64 (data "acr_d_r_env_workers")) 18 def_wr 1 64)))
+                             (wbytes i64 (and (+ (shl nw_sh 7) 4095) -4096))
+                             (wshs i64 (sys mmap 0 wbytes 3 34 -1 0)))
+                        (if (and (> wshs 0) (u<= wshs -4096))
+                          (let ((wi i64 0)
+                                (ok_w i64 1))
+                            (while (< wi nw_sh)
+                              (let* ((wsh i64 (+ wshs (shl wi 7)))
+                                     (wep i64 (call "rt_acr_sys_epoll_create1" 524288))
+                                     (wev i64 (if (>= wep 0) (call "rt_acr_sys_eventfd2" 0 526336) -1)))
+                                (if (or (< wep 0) (< wev 0))
+                                  (progn
+                                    (if (>= wep 0) (sys-void close wep))
+                                    (set! ok_w 0)
+                                    (break)))
+                                (call-void "rt_acr_reactor_pack_ev" ev_i 1 0)
+                                (if (< (call "rt_acr_sys_epoll_ctl" wep 1 wev ev_i) 0)
+                                  (progn
+                                    (sys-void close wev)
+                                    (sys-void close wep)
+                                    (set! ok_w 0)
+                                    (break)))
+                                (store i64 (i64->ptr wsh) 8 wep)
+                                (store i64 (i64->ptr wsh) 16 wev))
+                              (set! wi (+ wi 1)))
+                            (if (!= ok_w 0)
+                              (progn
+                                (store-rel i64 (i64->ptr (sym-addr "acr_reactor_nwshards")) 0 nw_sh)
+                                (store-rel i64 (i64->ptr (sym-addr "acr_reactor_wshards")) 0 wshs))
+                              (let ((ci i64 0))
+                                (while (< ci wi)
+                                  (let ((wsh i64 (+ wshs (shl ci 7))))
+                                    (sys-void close (load i64 (i64->ptr wsh) 16))
+                                    (sys-void close (load i64 (i64->ptr wsh) 8)))
+                                  (set! ci (+ ci 1)))
+                                (sys-void munmap wshs wbytes)))))))))
                 ;; Publish shard metadata and mark reactor initialized.
                 (store-rel i64 (i64->ptr (sym-addr "acr_reactor_nshards")) 0 nshards)
                 (store-rel i64 (i64->ptr (sym-addr "acr_reactor_shard_base")) 0 shards)
@@ -219226,63 +220043,160 @@ dD U2 ^ !dD0 xA8w
           (store i64 (i64->ptr w) 80 key2)
           ;; Reset act.io_done BEFORE inserting waiter or adding fd to epoll so wakeup can never be lost.
           (store-rel i64 (i64->ptr act) 216 0)
-          (let ((need_evfd i64 0))
-            (call-void "rt_spin_lock" rlk)
-            ;; A forced exit already pending for this actor cancels the wait up front (-EINTR): the
-            ;; rt_acr_reactor_cancel_actor sweep of rt_acr_otp_force_exit may have run before this waiter
-            ;; could be linked, and the actor must not park again on its way to the exit poll.
-            (if (== (load-acq i64 (i64->ptr act) 192) 2)
-              (progn (call-void "rt_spin_unlock" rlk) (ret -4)))
-            ;; Verify close_key's handle is still live under the shard lock, so a close that already ran
-            ;; its cancel_key (under this lock) cannot leave a later waiter parked forever: TCP/UDP keys
-            ;; (handle + 1 <= 2^60) must name an open, not CLOSING, handle; Unix keys (bit 62 | handle + 1)
-            ;; must still own their rt_unix_fd_tab slot. Otherwise return -EBADF without linking.
-            (if (!= close_key 0)
-              (let ((ux_bit i64 (shl 1 62)))
-                (if (== (and close_key ux_bit) 0)
-                  (if (or (< close_key 4097) (u> close_key 1152921504606846976)
-                          (== (call "rt_acr_tcp_fd_live_p" (- close_key 1)) 0))
-                    (progn (call-void "rt_spin_unlock" rlk) (ret -9)))
-                  (let ((uh i64 (- (and close_key (- ux_bit 1)) 1)))
-                    (if (or (< uh 4096)
-                            (!= (load-acq i64 (i64->ptr (+ (sym-addr "rt_unix_fd_tab") (shl (and uh 4095) 3))) 0) uh))
-                      (progn (call-void "rt_spin_unlock" rlk) (ret -9)))))))
-            ;; The second key is always an owned TCP handle key, checked the same way.
-            (if (and (!= key2 0)
-                     (or (< key2 4097) (u> key2 1152921504606846976)
-                         (== (call "rt_acr_tcp_fd_live_p" (- key2 1)) 0)))
-              (progn (call-void "rt_spin_unlock" rlk) (ret -9)))
-            ;; Owned operations keep the borrowed fd open until their stack waiter completes.
-            ;; Register raw/Unix fds synchronously in epoll, even on a ring-backed shard, so a
-            ;; deferred SQE cannot resolve a raw fd number after it has been closed and reused.
-            (let ((on_ring i64 (if (and (!= persist 0) (!= (load i64 (i64->ptr sp) 40) 0)) 1 0)))
-              (store i64 (i64->ptr w) 104 0)
-              (store i64 (i64->ptr w) 112 on_ring)
-              (if (!= on_ring 0)
-                (progn
-                  (call-void "rt_acr_reactor_link_locked" whd w)
-                  (call-void "rt_acr_uring_queue_locked" sp w))
-                (let ((rc i64 (call "rt_acr_reactor_epoll_link_locked" sp w persist)))
-                  (if (!= rc 0) (progn (call-void "rt_spin_unlock" rlk) (ret rc)))))
-              ;; Epoll waits need a separate timer nudge; ring waits always queue SQ work.
-              (if (!= dl 0)
-                (let* ((nwp i64 (+ sp 32))
-                       (cur_wake i64 (load i64 (i64->ptr nwp) 0)))
-                  (if (or (== cur_wake 0) (< dl cur_wake))
+          ;; Worker-integrated sharded epoll fast path for owned persist fds when scheduler workers are active,
+          ;; NOT in seeded simulator mode, and NOT on an io_uring shard (zero cross-thread wakeup).
+          (let ((sh_done i64 0))
+            (if (and (!= persist 0) (>= fd 0) (< fd 65536)
+                     (== (load-acq i64 (i64->ptr sp) 40) 0)
+                     (== (load-acq i64 (i64->ptr (sym-addr "acr_sim_seed")) 0) 0))
+              (let ((fsp i64 (call "rt_acr_reactor_fdsh_ptr" fd))
+                    (wshs i64 (load-acq i64 (i64->ptr (sym-addr "acr_reactor_wshards")) 0))
+                    (nwsh i64 (load-acq i64 (i64->ptr (sym-addr "acr_reactor_nwshards")) 0)))
+                (if (and (!= fsp 0) (!= wshs 0) (> nwsh 0))
+                  (let ((stag i64 (load-acq i64 (i64->ptr fsp) 0)))
+                    (if (== stag 0)
+                      (let ((want i64 (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_inited")) 0) 0)
+                                        (+ (urem fd nwsh) 1) 255)))
+                        (let-mv ((old_s i64) (ok_s b1)) (cas i64 (i64->ptr fsp) 0 0 want)
+                          (set! stag (if ok_s want old_s)))))
+                    (if (and (>= stag 1) (<= stag nwsh))
+                      (let* ((sid i64 (- stag 1))
+                             (sh i64 (+ wshs (shl sid 7)))
+                             (sep i64 (load i64 (i64->ptr sh) 8))
+                             (sev i64 (load i64 (i64->ptr sh) 16))
+                             (swhd i64 (+ sh 24))
+                             (ev_i i64 (ptr->i64 (alloca 16)))
+                             (warr i64 (load-acq i64 (i64->ptr (sym-addr "acr_workers_ptr")) 0))
+                             (tgt_w i64 (if (!= warr 0) (+ warr (* sid 192)) 0))
+                             (cur_w i64 (load i64 (i64->ptr (+ (tc-load base) 122896)) 0))
+                             (wk_kind i64 0)
+                             (kick_ev i64 0))
+                        (call-void "rt_spin_lock" sh)
+                        (if (== (load-acq i64 (i64->ptr act) 192) 2)
+                          (progn (call-void "rt_spin_unlock" sh) (ret -4)))
+                        (if (!= close_key 0)
+                          (let ((ux_bit i64 (shl 1 62)))
+                            (if (== (and close_key ux_bit) 0)
+                              (if (or (< close_key 4097) (u> close_key 1152921504606846976)
+                                      (== (call "rt_acr_tcp_fd_live_p" (- close_key 1)) 0))
+                                (progn (call-void "rt_spin_unlock" sh) (ret -9)))
+                              (let ((uh i64 (- (and close_key (- ux_bit 1)) 1)))
+                                (if (or (< uh 4096)
+                                        (!= (load-acq i64 (i64->ptr (+ (sym-addr "rt_unix_fd_tab") (shl (and uh 4095) 3))) 0) uh))
+                                  (progn (call-void "rt_spin_unlock" sh) (ret -9)))))))
+                        (if (and (!= key2 0)
+                                 (or (< key2 4097) (u> key2 1152921504606846976)
+                                     (== (call "rt_acr_tcp_fd_live_p" (- key2 1)) 0)))
+                          (progn (call-void "rt_spin_unlock" sh) (ret -9)))
+                        (if (!= (load-acq i64 (i64->ptr fsp) 0) stag)
+                          (progn (call-void "rt_spin_unlock" sh) (ret -9)))
+                        (store i64 (i64->ptr w) 72 1)
+                        (store i64 (i64->ptr w) 104 0)
+                        (store i64 (i64->ptr w) 112 0)
+                        (let* ((stp i64 (call "rt_acr_reactor_fdst_ptr" fd))
+                               (st i64 (if (== stp 0) 0 (zext i64 (load i32 (i64->ptr stp) 0)))))
+                          (if (== stp 0)
+                            (progn (call-void "rt_spin_unlock" sh) (ret -9)))
+                          (if (== (and st 128) 0)
+                            (let* ((g1 i64 (and (+ (shr st 8) 1) 16777215))
+                                   (gen i64 (if (== g1 0) 1 g1)))
+                              (call-void "rt_acr_reactor_pack_ev" ev_i 2147483653 (or (shl gen 32) (+ fd 1)))
+                              (let ((rc i64 (call "rt_acr_sys_epoll_ctl" sep 1 fd ev_i)))
+                                (if (== rc -17)
+                                  (set! rc (call "rt_acr_sys_epoll_ctl" sep 3 fd ev_i)))
+                                (if (< rc 0)
+                                  (progn (call-void "rt_spin_unlock" sh) (ret rc))))
+                              (set! st (or (shl gen 8) 128))
+                              (store i32 (i64->ptr stp) 0 (trunc i32 st))))
+                          (let ((ready i64 (and st (or (and events_mask 5) 24))))
+                            (if (!= ready 0)
+                              (progn
+                                (store i32 (i64->ptr stp) 0
+                                  (trunc i32 (and st (xor (or (and events_mask 5) 24) -1))))
+                                (call-void "rt_spin_unlock" sh)
+                                (ret ready))))
+                          (call-void "rt_acr_reactor_link_locked" swhd w)
+                          (xadd i64 (i64->ptr sh) 32 1)
+                          (if (!= dl 0)
+                            (let ((cur_dl i64 (load i64 (i64->ptr sh) 40)))
+                              (if (or (== cur_dl 0) (< dl cur_dl))
+                                (xchg i64 (i64->ptr sh) 40 dl))))
+                          (if (and (!= tgt_w 0) (!= cur_w tgt_w))
+                            (let ((tsf i64 (load-acq i64 (i64->ptr tgt_w) 176)))
+                              (if (== tsf 1)
+                                (set! wk_kind (call "rt_acr_claim_worker_wake_ex" tgt_w))
+                                (if (and (== tsf 2) (!= dl 0))
+                                  (let ((cw i64 (load-acq i64 (i64->ptr sh) 72)))
+                                    (if (or (== cw 0) (< dl cw))
+                                      (progn
+                                        (store-rel i64 (i64->ptr sh) 72 dl)
+                                        (set! kick_ev 1))))))))
+                          (call-void "rt_spin_unlock" sh)
+                          (if (!= wk_kind 0)
+                            (call-void "rt_acr_signal_worker" tgt_w wk_kind))
+                          (if (!= kick_ev 0)
+                            (let ((one_b ptr (alloca 8)))
+                              (store i64 one_b 0 1)
+                              (sys-void write sev (ptr->i64 one_b) 8)))
+                          (set! sh_done 1))))))))
+            (if (== sh_done 0)
+              (let ((need_evfd i64 0))
+                (call-void "rt_spin_lock" rlk)
+                ;; A forced exit already pending for this actor cancels the wait up front (-EINTR): the
+                ;; rt_acr_reactor_cancel_actor sweep of rt_acr_otp_force_exit may have run before this waiter
+                ;; could be linked, and the actor must not park again on its way to the exit poll.
+                (if (== (load-acq i64 (i64->ptr act) 192) 2)
+                  (progn (call-void "rt_spin_unlock" rlk) (ret -4)))
+                ;; Verify close_key's handle is still live under the shard lock, so a close that already ran
+                ;; its cancel_key (under this lock) cannot leave a later waiter parked forever: TCP/UDP keys
+                ;; (handle + 1 <= 2^60) must name an open, not CLOSING, handle; Unix keys (bit 62 | handle + 1)
+                ;; must still own their rt_unix_fd_tab slot. Otherwise return -EBADF without linking.
+                (if (!= close_key 0)
+                  (let ((ux_bit i64 (shl 1 62)))
+                    (if (== (and close_key ux_bit) 0)
+                      (if (or (< close_key 4097) (u> close_key 1152921504606846976)
+                              (== (call "rt_acr_tcp_fd_live_p" (- close_key 1)) 0))
+                        (progn (call-void "rt_spin_unlock" rlk) (ret -9)))
+                      (let ((uh i64 (- (and close_key (- ux_bit 1)) 1)))
+                        (if (or (< uh 4096)
+                                (!= (load-acq i64 (i64->ptr (+ (sym-addr "rt_unix_fd_tab") (shl (and uh 4095) 3))) 0) uh))
+                          (progn (call-void "rt_spin_unlock" rlk) (ret -9)))))))
+                ;; The second key is always an owned TCP handle key, checked the same way.
+                (if (and (!= key2 0)
+                         (or (< key2 4097) (u> key2 1152921504606846976)
+                             (== (call "rt_acr_tcp_fd_live_p" (- key2 1)) 0)))
+                  (progn (call-void "rt_spin_unlock" rlk) (ret -9)))
+                ;; Owned operations keep the borrowed fd open until their stack waiter completes.
+                ;; Register raw/Unix fds synchronously in epoll, even on a ring-backed shard, so a
+                ;; deferred SQE cannot resolve a raw fd number after it has been closed and reused.
+                (let ((on_ring i64 (if (and (!= persist 0) (!= (load i64 (i64->ptr sp) 40) 0)) 1 0)))
+                  (store i64 (i64->ptr w) 104 0)
+                  (store i64 (i64->ptr w) 112 on_ring)
+                  (if (!= on_ring 0)
                     (progn
-                      (store-rel i64 (i64->ptr nwp) 0 dl)
-                      (if (== on_ring 0) (set! need_evfd 1)))))))
-            (call-void "rt_spin_unlock" rlk)
-            (impl
-              (apple
-                ;; Trigger the shard's EVFILT_USER wake event (ident 1, NOTE_TRIGGER) instead of an eventfd.
-                (if (!= need_evfd 0)
-                  (call-void "rt_acr_kqueue_wake" (load-acq i64 (i64->ptr sp) 8))))
-              (portable
-                (if (!= need_evfd 0)
-                  (let ((one_buf ptr (alloca 8)))
-                    (store i64 one_buf 0 1)
-                    (sys-void write evfd (ptr->i64 one_buf) 8))))))
+                      (call-void "rt_acr_reactor_link_locked" whd w)
+                      (call-void "rt_acr_uring_queue_locked" sp w))
+                    (let ((rc i64 (call "rt_acr_reactor_epoll_link_locked" sp w persist)))
+                      (if (!= rc 0) (progn (call-void "rt_spin_unlock" rlk) (ret rc)))))
+                  ;; Epoll waits need a separate timer nudge; ring waits always queue SQ work.
+                  (if (!= dl 0)
+                    (let* ((nwp i64 (+ sp 32))
+                           (cur_wake i64 (load i64 (i64->ptr nwp) 0)))
+                      (if (or (== cur_wake 0) (< dl cur_wake))
+                        (progn
+                          (store-rel i64 (i64->ptr nwp) 0 dl)
+                          (if (== on_ring 0) (set! need_evfd 1)))))))
+                (call-void "rt_spin_unlock" rlk)
+                (impl
+                  (apple
+                    ;; Trigger the shard's EVFILT_USER wake event (ident 1, NOTE_TRIGGER) instead of an eventfd.
+                    (if (!= need_evfd 0)
+                      (call-void "rt_acr_kqueue_wake" (load-acq i64 (i64->ptr sp) 8))))
+                  (portable
+                    (if (!= need_evfd 0)
+                      (let ((one_buf ptr (alloca 8)))
+                        (store i64 one_buf 0 1)
+                        (sys-void write evfd (ptr->i64 one_buf) 8))))))))
           ;; The reactor publishes +56 = 1 and only then calls rt_acr_wake_from_io, so always consume
           ;; that wake with at least one park. Returning on +56 alone could leave the wake in flight;
           ;; it would then end this actor's next io park early (e.g. a dirty-I/O job whose descriptor
@@ -219944,7 +220858,7 @@ dD U2 ^ !dD0 xA8w
         (ret 0)))
 
     ;; Listen on IPv4 TCP: binds 127.0.0.1:port (or 0.0.0.0:abs(port) if port < 0) with
-    ;; SO_REUSEADDR=1, SOCK_NONBLOCK|SOCK_CLOEXEC, listen(backlog=128), getsockname for actual port.
+    ;; SO_REUSEADDR=1, SOCK_NONBLOCK|SOCK_CLOEXEC, listen(backlog=1024), getsockname for actual port.
     ;; Returns (cons handle_fixnum port_fixnum) or nil on error.
     (routine "rt_acr_tcp_listen" ((port_val val)) -> (val)
       (call-void "rt_w1s_chk_cap" 8)
@@ -219972,7 +220886,7 @@ dD U2 ^ !dD0 xA8w
               (store i32 (i64->ptr sa_i) 4 (trunc i32 bind_ip))
               (if (< (sys bind lfd sa_i 16) 0)
                 (progn (sys-void close lfd) (ret (nil))))
-              (if (< (sys listen lfd 128) 0)
+              (if (< (sys listen lfd 1024) 0)
                 (progn (sys-void close lfd) (ret (nil))))
               (memset (i64->ptr sa_out_i) 0 16)
               (store i32 (i64->ptr alen_i) 0 (trunc i32 16))
@@ -220015,7 +220929,7 @@ dD U2 ^ !dD0 xA8w
               (store i32 (i64->ptr sa_i) 4 (trunc i32 bind_ip))
               (if (< (sys bind lfd sa_i 16) 0)
                 (progn (sys-void close lfd) (ret (nil))))
-              (if (< (sys listen lfd 128) 0)
+              (if (< (sys listen lfd 1024) 0)
                 (progn (sys-void close lfd) (ret (nil))))
               (memset (i64->ptr sa_out_i) 0 16)
               (store i32 (i64->ptr alen_i) 0 (trunc i32 16))
@@ -220058,7 +220972,7 @@ dD U2 ^ !dD0 xA8w
                 (store i8 (i64->ptr sa_i) 23 (trunc i8 1)))
               (if (< (sys bind lfd sa_i 28) 0)
                 (progn (sys-void close lfd) (ret (nil))))
-              (if (< (sys listen lfd 128) 0)
+              (if (< (sys listen lfd 1024) 0)
                 (progn (sys-void close lfd) (ret (nil))))
               (memset (i64->ptr sa_out_i) 0 28)
               (store i32 (i64->ptr alen_i) 0 (trunc i32 28))
@@ -220753,7 +221667,7 @@ dD U2 ^ !dD0 xA8w
                 (store i8 (i64->ptr sa_i) 23 (trunc i8 1)))
               (if (< (sys bind lfd sa_i 28) 0)
                 (progn (sys-void close lfd) (ret (nil))))
-              (if (< (sys listen lfd 128) 0)
+              (if (< (sys listen lfd 1024) 0)
                 (progn (sys-void close lfd) (ret (nil))))
               (memset (i64->ptr sa_out_i) 0 28)
               (store i32 (i64->ptr alen_i) 0 (trunc i32 28))
@@ -222534,6 +223448,10 @@ dD U2 ^ !dD0 xA8w
     (list "rt_acr_reactor_shard_ptr" (list "i64") (list "i64"))
     (list "rt_acr_reactor_pack_ev" (list "i64" "i64" "i64") nil)
     (list "rt_acr_reactor_fdwt_ptr" (list "i64") (list "i64"))
+    (list "rt_acr_reactor_fdsh_ptr" (list "i64") (list "i64"))
+    (list "rt_acr_reactor_poll_shard_ex" (list "i64" "i64" "i64" "i64" "i64" "i64") nil)
+    (list "rt_acr_reactor_poll_shard" (list "i64" "i64" "i64" "i64" "i64") nil)
+    (list "rt_acr_reactor_steal_poll_peers" (list "i64" "i64" "i64" "i64") nil)
     (list "rt_acr_reactor_link_locked" (list "i64" "i64") nil)
     (list "rt_acr_reactor_unlink_locked" (list "i64" "i64") nil)
     (list "rt_acr_reactor_rearm_or_del_locked" (list "i64" "i64" "i64") nil)
@@ -222711,6 +223629,10 @@ dD U2 ^ !dD0 xA8w
     (xa-sb-put "rt_w2p_tcl_reserve" (list "i64"))
     (xa-sb-put "rt_w2p_cpend_claim" (list "i64"))
     (xa-sb-put "rt_acr_parse_env_u64" (list "i64"))
+    (xa-sb-put "rt_acr_parse_sim_seed" (list "i64"))
+    (xa-sb-put "rt_acr_claim_worker_wake_ex" (list "i64"))
+    (xa-sb-put "rt_acr_signal_worker" nil)
+    (xa-sb-put "rt_acr_wake_batch_on_worker" (list "i64"))
     (xa-sb-put "rt_acr_dio_stat_fd" (list "i64"))
     (xa-sb-put "rt_acr_dio_detach_cstr" (list "i64" "i64"))))
 
@@ -222970,10 +223892,10 @@ dD U2 ^ !dD0 xA8w
                       (call-void "rt_acr_runq_push_locked" w act)
                       (if (!= (load i64 (i64->ptr w) 8) (load i64 (i64->ptr w) 16))
                         (set! wake_peer 1))
-                      (set! need_wake (call "rt_acr_claim_worker_wake" w))
+                      (set! need_wake (call "rt_acr_claim_worker_wake_ex" w))
                       (call-void "rt_spin_unlock" w)
                       (if (!= need_wake 0)
-                        (sys-void futex (+ w 32) 129 1 0 0 0))
+                        (call-void "rt_acr_signal_worker" w need_wake))
                       ;; Behind an owner that is not asleep, even a singleton must reach sleeping thieves.
                       (if (or (!= wake_peer 0) (== need_wake 0))
                         (call-void "rt_acr_wake_sleeping_peer" w)))

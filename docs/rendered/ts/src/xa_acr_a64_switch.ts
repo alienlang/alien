@@ -425,7 +425,7 @@ function xaAcrA64ClearPairs(reg: unknown, n: unknown, tail_2: unknown): unknown 
 // local
 function xaAcrA64ClearIr(): unknown {
   const __th_1 = [[sym("ret")]];
-  const __th_2 = xaAcrA64ClearPairs(1n, 7n, __th_1);
+  const __th_2 = xaAcrA64ClearPairs(1n, 8n, __th_1);
   const __th_3 = cons([sym("add-i12"), 1n, 0n, 30n], __th_2);
   const __th_4 = cons([sym("str-x"), 31n, 1n, 160n], __th_3);
   const __th_5 = xaAcrA64ClearPairs(1n, 10n, __th_4);

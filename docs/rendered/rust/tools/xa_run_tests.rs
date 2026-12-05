@@ -2402,7 +2402,8 @@ pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
         "lib/exp/prop.aln",
         "lib/exp/prop_json.aln",
         "lib/exp/prop_try.aln",
-        "lib/exp/regex.aln"
+        "lib/exp/regex.aln",
+        "lib/exp/deflate.aln"
     ];
     let ex_fs = xrt_list_matching_files(repo_root, "examples", "", ".aln", None);
     let bench_fs = vec![
@@ -2460,7 +2461,9 @@ pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
         "tests/exp_prop_test.aln",
         "tests/exp_prop_cli_test.aln",
         "tests/exp_regex_test.aln",
-        "tests/exp_regex_redos_test.aln"
+        "tests/exp_regex_redos_test.aln",
+        "tests/exp_deflate_test.aln",
+        "tests/exp_deflate_bomb_time.aln"
     ];
     append(
         src_fs,
@@ -2539,6 +2542,7 @@ pub fn xrt_wave1_jobs(cfg: Val, irv_log: Val) -> Val {
         xrt_cmd_job("exp-lsp-e2e-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["lsp"]), env_s, wd, None),
         xrt_cmd_job("exp-prop-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["prop"]), env_s, wd, None),
         xrt_cmd_job("exp-regex-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["regex"]), env_s, wd, None),
+        xrt_cmd_job("exp-deflate-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["deflate"]), env_s, wd, None),
         xrt_cmd_job("alien-run --self-test", "", vec!["build/alien-run", "--self-test"], env_s, wd, None),
         xrt_cmd_job("alien-air-eval --self-test", "", vec!["build/alien-air-eval", "--self-test"], env_s, wd, None),
         xrt_cmd_job("tooling-harness-check", "", xrt_aln_script(repo, "tests/tooling_harness_check.aln", None), env_s, wd, None),

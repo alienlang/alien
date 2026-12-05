@@ -212,9 +212,22 @@
        (list (qemu-path)))
       (t (error (cat "t31 FAIL: self re-exec probe rc=" (str (nth 0 r)) " " (nth 2 r)))))))
 
+;; Unset caller ACR tuning variables so child modes run under their explicit environment only.
+(def- clean-acr-env () -> (list str)
+  (list "-u" "ALIEN_ACR_BUDGET"
+        "-u" "ALIEN_ACR_GUARD_PAGES"
+        "-u" "ALIEN_ACR_SIM_SEED"
+        "-u" "ALIEN_ACR_SIM_TC_OOM"
+        "-u" "ALIEN_ACR_SLAB"
+        "-u" "ALIEN_ACR_WORKERS"
+        "-u" "ALIEN_ACR_POOL_CAP"
+        "-u" "ALIEN_ACR_NURSERY_KB"
+        "-u" "ALIEN_ACR_TC_CACHE"
+        "-u" "ALIEN_ACR_WORK_STEAL"))
+
 ;; Run this executable in mode under env settings (bounded by a 120 s timeout), returning (rc stdout stderr).
 (def- run-mode ((pre (list str)) (exe str) (env (list str)) (mode str)) !exec
-  (sys-exec (append (list "/usr/bin/timeout" "120" "/usr/bin/env") env pre (list exe "--" mode)) ""))
+  (sys-exec (append (list "/usr/bin/timeout" "120" "/usr/bin/env") (clean-acr-env) env pre (list exe "--" mode)) ""))
 
 ;; Assert a child mode exited 0 and printed marker.
 (def- assert-mode ((label str) r (marker str))
@@ -658,7 +671,8 @@
 ;; Run the singleton mode behind a pipe whose reader sleeps 4 s before draining.
 (def- test-singleton ((pre (list str)) (exe str)) !exec
   (let ((r (sys-exec (append (list "/usr/bin/timeout" "120" "/bin/sh" "-c"
-                                   "\"$@\" | { sleep 4; cat; }" "sh" "/usr/bin/env" "ALIEN_ACR_WORKERS=2")
+                                   "\"$@\" | { sleep 4; cat; }" "sh" "/usr/bin/env")
+                             (clean-acr-env) (list "ALIEN_ACR_WORKERS=2")
                              pre (list exe "--" "--singleton"))
                      "")))
     (assert-mode "singleton stolen behind blocked owner" r "SINGLETON-OK")))
@@ -729,7 +743,8 @@
   (assert-mode "timer reuse W=1" (run-mode pre exe (list "ALIEN_ACR_WORKERS=1") "--timer-reuse") "TIMER-REUSE-OK")
   (assert-mode "guard-page growth teardown"
     (run-mode pre exe (list "ALIEN_ACR_GUARD_PAGES=1" "ALIEN_ACR_POOL_CAP=0") "--grow-legacy") "GROW-LEGACY-OK")
-  (assert-mode "native-main churn bounded" (run-mode pre exe nil "--main-churn") "MAIN-CHURN-OK")
+  (assert-mode "native-main churn bounded" (run-mode pre exe (list "ALIEN_ACR_WORKERS=4") "--main-churn")
+    "MAIN-CHURN-OK")
   (test-singleton pre exe)
   (assert-mode "kill before first slice W=1" (run-mode pre exe (list "ALIEN_ACR_WORKERS=1") "--kill-fresh")
     "KILL-FRESH-OK")
