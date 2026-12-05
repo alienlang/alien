@@ -24668,7 +24668,8 @@ def xa_be_x64_compile_jit(forms, symalist, jitvbase):
 # Hardened sandbox front end (AST shape/cost budget, purity, no defmacro, no std redefinition, static caps) that
 # compiles untrusted forms into a fuel-ticked x86-64 AIR W^X JIT package. Macros expand once, under the node
 # budget, and the scan takes that output as is: a second expansion would rerun trait Pass A over its own
-# `__xat_` helpers and reject them.
+# `__xat_` helpers and reject them. The defmacro expander's scratch unit compiles only the functions its walker and
+# user macros reach (`xa-umac-scratch-shake`).
 # !caps: !io
 def xa_be_x64_compile_jit_sandbox(forms0, symalist, jitvbase, caps):
     forms = xa_norm_vec_lits(forms0)
@@ -24687,7 +24688,8 @@ def xa_be_x64_compile_jit_sandbox(forms0, symalist, jitvbase, caps):
     expanded = xa_expand_macros_lim(mforms, (0 if al_truthy(mscratch) else 20000))
     _dchk2 = (True if al_truthy(mscratch) else xa_sbx_check_depth(expanded))
     _nstd = xa_sb_check_no_std_redef(expanded)
-    pforms = xa_append_fast(xa_prep_std_forms(expanded), expanded)
+    stdforms = xa_prep_std_forms(expanded)
+    pforms = xa_append_fast(stdforms, expanded)
     cspec = xa_sandbox_caps_spec(caps)
     cf = xa_cflags_with_tc(
         [None, cspec, True],
@@ -24698,7 +24700,11 @@ def xa_be_x64_compile_jit_sandbox(forms0, symalist, jitvbase, caps):
     mod0 = xa_be_x64_cmod_set_pure_o2(mod0a, [None, None, None, cf])
     mod1 = xa_rstl_lower_cmod(xa_scan_top_loop_pre(pforms, mod0))
     mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(xa_check_jit_export_uniq(mod1), True))
-    mod1s = xa_shake_mod(mod1u, None)
+    mod1s = (
+        xa_umac_scratch_shake(mod1u, expanded, stdforms)
+        if al_truthy(mscratch)
+        else xa_shake_mod(mod1u, None)
+    )
     mod1c = xa_check_caps_mod(xa_check_fn_caps_mod(mod1s, True))
     mod1f = xa_infer_fixparams(mod1c)
     mod1ty = xa_infer_types_mod(mod1f)
