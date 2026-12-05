@@ -330,6 +330,7 @@ func xaAcrLinksRoutines() any {
 							[]any{alSym("mlk"), alSym("i64"), []any{alSym("+"), alSym("target"), 64}},
 							[]any{alSym("w"), alSym("i64"), 0},
 							[]any{alSym("need_wake"), alSym("i64"), 0},
+							[]any{alSym("pushed"), alSym("i64"), 0},
 							[]any{alSym("marked"), alSym("i64"), 0},
 						},
 						[]any{alSym("call-void"), "rt_spin_lock", alSym("mlk")},
@@ -435,6 +436,7 @@ func xaAcrLinksRoutines() any {
 															[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("target")}, 16, 0},
 															[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("target")}, 128, 0},
 															[]any{alSym("call-void"), "rt_acr_runq_push_locked", alSym("w"), alSym("target")},
+															[]any{alSym("set!"), alSym("pushed"), 1},
 															[]any{
 																alSym("set!"),
 																alSym("need_wake"),
@@ -462,6 +464,11 @@ func xaAcrLinksRoutines() any {
 							alSym("if"),
 							[]any{alSym("!="), alSym("need_wake"), 0},
 							[]any{alSym("sys-void"), alSym("futex"), []any{alSym("+"), alSym("w"), 32}, 129, 1, 0, 0, 0},
+							[]any{
+								alSym("if"),
+								[]any{alSym("!="), alSym("pushed"), 0},
+								[]any{alSym("call-void"), "rt_acr_wake_sleeping_peer", alSym("w")},
+							},
 						},
 						[]any{
 							alSym("if"),
