@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 82 fns, 0 structs | 9 effectful]
+# [Alien pure view (python) | 83 fns, 0 structs | 9 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1262,7 +1262,19 @@ def xa_acr_rt_qos_syscall_nr(target, name):
 # a same-named definition with any other shape (another body, params, or return type) is left alone.
 # local
 def xa_acr_rt_qos_flag_def_p(f):
-    return al_equal(f, [sym("def-"), sym("qos-build-flag-p"), None, sym("->"), sym("bool"), None])
+    return (
+        al_equal(f, [sym("def-"), sym("qos-build-flag-p"), None, sym("->"), sym("bool"), None]) or
+        al_equal(f, [sym("defun-local"), sym("qos-build-flag-p"), None, sym("->"), sym("bool"), None])
+    )
+
+# True iff f is the module-flattened top-level form of lib/acr_qos.aln's compile-time stamp
+# (produced when Tier-1 macro caching or `--expand-macros` lowers `(module acr_qos ...)` ahead of codegen).
+# local
+def xa_acr_rt_qos_flat_flag_def_p(f):
+    return (
+        al_equal(f, [sym("defun-local"), sym("acr_qos/qos-build-flag-p"), None, sym("->"), sym("bool"), None]) or
+        al_equal(f, [sym("def-"), sym("acr_qos/qos-build-flag-p"), None, sym("->"), sym("bool"), None])
+    )
 
 # Replace the stamp definition inside one module body; returns (cons hit-count new-body).
 # local
@@ -1270,7 +1282,7 @@ def xa_acr_rt_qos_stamp_body(body, acc, hits):
     if (body is None):
         return cons(hits, reverse(acc))
     elif al_truthy(xa_acr_rt_qos_flag_def_p(head(body))):
-        return xa_acr_rt_qos_stamp_body(tail(body), cons([sym("def-"), sym("qos-build-flag-p"), None, sym("->"), sym("bool"), True], acc), (hits + 1))
+        return xa_acr_rt_qos_stamp_body(tail(body), cons([head(head(body)), sym("qos-build-flag-p"), None, sym("->"), sym("bool"), True], acc), (hits + 1))
     else:
         return xa_acr_rt_qos_stamp_body(tail(body), cons(head(body), acc), hits)
 
@@ -1282,7 +1294,8 @@ def xa_acr_rt_qos_module_p(f):
         (al_eq(head(f), sym("module")) and (pairp(tail(f)) and al_eq(nth(1, f), sym("acr_qos"))))
     )
 
-# Walk top-level forms, stamping the flag inside every acr_qos module; returns (cons hit-count forms).
+# Walk top-level forms, stamping the flag inside `(module acr_qos ...)` or its flattened top-level lowering;
+# returns (cons hit-count forms).
 # local
 def xa_acr_rt_qos_stamp_loop(forms, acc, hits):
     if (forms is None):
@@ -1292,6 +1305,8 @@ def xa_acr_rt_qos_stamp_loop(forms, acc, hits):
         if al_truthy(xa_acr_rt_qos_module_p(f)):
             r = xa_acr_rt_qos_stamp_body(tail(tail(f)), None, 0)
             return xa_acr_rt_qos_stamp_loop(tail(forms), cons(cons(sym("module"), cons(sym("acr_qos"), tail(r))), acc), (hits + head(r)))
+        elif al_truthy(xa_acr_rt_qos_flat_flag_def_p(f)):
+            return xa_acr_rt_qos_stamp_loop(tail(forms), cons([head(f), sym("acr_qos/qos-build-flag-p"), None, sym("->"), sym("bool"), True], acc), (hits + 1))
         else:
             return xa_acr_rt_qos_stamp_loop(tail(forms), cons(f, acc), hits)
 
@@ -1352,6 +1367,16 @@ def xa_acr_selftest_rt_qos():
             sym("module"),
             sym("acr_qos"),
             [sym("def-"), sym("qos-build-flag-p"), None, sym("->"), sym("bool"), [sym("user-hook")]]
+        ],
+        [sym("defun-local"), sym("acr_qos/qos-build-flag-p"), None, sym("->"), sym("bool"), None],
+        [sym("defun-local"), sym("other_mod/qos-build-flag-p"), None, sym("->"), sym("bool"), None],
+        [
+            sym("defun-local"),
+            sym("acr_qos/qos-build-flag-p"),
+            None,
+            sym("->"),
+            sym("bool"),
+            [sym("user-hook")]
         ]
     ]
     res = xa_acr_rt_qos_stamp_loop(forms, None, 0)
@@ -1375,7 +1400,7 @@ def xa_acr_selftest_rt_qos():
         al_num_eq(xa_acr_rt_qos_syscall_nr("aarch64", "getcpu"), 168) and
         al_num_eq(xa_acr_rt_qos_syscall_nr("riscv64", "getcpu"), -1))):
         raise RuntimeError("acr-rt-qos-selftest: syscall table")
-    elif (not al_num_eq(head(res), 1)):
+    elif (not al_num_eq(head(res), 2)):
         raise RuntimeError("acr-rt-qos-selftest: stamp count")
     elif (not al_equal(nth(0, out), [sym("def"), sym("keep"), None, 1])):
         raise RuntimeError("acr-rt-qos-selftest: unrelated form changed")
@@ -1393,6 +1418,19 @@ def xa_acr_selftest_rt_qos():
         [sym("def-"), sym("qos-build-flag-p"), None, sym("->"), sym("bool"), [sym("user-hook")]]
     ])):
         raise RuntimeError("acr-rt-qos-selftest: non-canonical stamp definition rewritten")
+    elif (not al_equal(nth(4, out), [sym("defun-local"), sym("acr_qos/qos-build-flag-p"), None, sym("->"), sym("bool"), True])):
+        raise RuntimeError("acr-rt-qos-selftest: flattened macro-cached flag not stamped")
+    elif (not al_equal(nth(5, out), [sym("defun-local"), sym("other_mod/qos-build-flag-p"), None, sym("->"), sym("bool"), None])):
+        raise RuntimeError("acr-rt-qos-selftest: foreign flattened flag stamped")
+    elif (not al_equal(nth(6, out), [
+        sym("defun-local"),
+        sym("acr_qos/qos-build-flag-p"),
+        None,
+        sym("->"),
+        sym("bool"),
+        [sym("user-hook")]
+    ])):
+        raise RuntimeError("acr-rt-qos-selftest: non-canonical flattened stamp rewritten")
     else:
         return "acr-rt-qos-selftest ok (flag, entries, syscalls 203/204/309 + 122/123/168, stamp)"
 

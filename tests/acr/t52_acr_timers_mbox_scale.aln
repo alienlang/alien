@@ -161,7 +161,11 @@
              " ms (50000 hops, 10000 sleepers), worst timer lateness " (str worst) " ms, woke " (str woke)))
     (assert-ok "ping-pong completed" (and (fx>= bp 0) (fx>= lp 0)))
     (assert-ok "staggered 50/100 ms timers fired on time" (fx>= worst 0))
-    (assert-ok (cat "pair latency kept (" (str lp) " vs " (str bp) " ms)") (fx<= lp (fx+ (fx* bp 3) 500)))
+    ;; Under 10,000 sleepers (above acr_tc_cache=1024), pair parks detach TCs instead of taking direct handoff;
+    ;; anchor against max(bp, bm) so the non-handoff baseline stays fair under QEMU while catching O(N) timer scans.
+    (let ((ref (if (fx> bm bp) bm bp)))
+      (assert-ok (cat "pair latency kept (" (str lp) " vs " (str bp) " ms, ref " (str ref) " ms)")
+        (fx<= lp (fx+ (fx* ref 3) 500))))
     (assert-ok (cat "main-echo latency kept (" (str lm) " vs " (str bm) " ms)") (fx<= lm (fx+ (fx* bm 3) 500)))
     (assert-ok "all 10000 sleepers woken by message" (fx= woke 10000))))
 
