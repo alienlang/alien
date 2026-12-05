@@ -1,6 +1,6 @@
 # Alien Experimental Library Tier (`lib/exp/`)
 
-Per Yariv's guidance (*"be wary of adding too many apis to stdlib. maybe add new apis that aren't super fundamental to some experimental package"*), `lib/exp/` provides an **opt-in experimental package tier** (40 documented top-level modules: 34 data, protocol, confinement, testing, text, codec, archive, cryptography, WebAssembly, SAT, database, webauth, TOML, CSV, template, glob, CBOR, XML, CIDR, JSONPath, YAML, and URI modules below plus 6 scripting modules documented in [`SCRIPTING.md`](SCRIPTING.md), in addition to the `exp.ml.*` extension described below).
+Per Yariv's guidance (*"be wary of adding too many apis to stdlib. maybe add new apis that aren't super fundamental to some experimental package"*), `lib/exp/` provides an **opt-in experimental package tier** (41 documented top-level modules: 35 data, protocol, confinement, testing, text, codec, archive, cryptography, WebAssembly, SAT, database, webauth, TOML, CSV, template, glob, CBOR, MessagePack, XML, CIDR, JSONPath, YAML, and URI modules below plus 6 scripting modules documented in [`SCRIPTING.md`](SCRIPTING.md), in addition to the `exp.ml.*` extension described below).
 
 ## Core Invariants
 
@@ -333,6 +333,17 @@ Zero-dependency RFC 8949 CBOR codec with Core Deterministic Encoding and diagnos
   - `tests/exp_cbor_test.aln` has 515 checks and runs at `-O1`, `-O2`, GC64K and AArch64 `-O2` under `qemu-aarch64`. It covers all 81 Appendix A vectors, every head-width boundary, binary16/32/64 subnormals and NaN payloads, UTF-8 and chunk rules, Section 4.2.1 key order, duplicates (including map keys inside keys), limits and clamping, BigInt, float and string arguments to every constructor, setter and offset, the 512-level equality limit, and exhaustive 1-, 2- and 3-byte input sweeps.
   - `tests/exp_cbor_bomb_time.aln` rejects 10 length, nesting, item and size bombs in under 1 ms each and checks the real 64 MiB caps, including an exactly 64 MiB indefinite-length array map key. It also requires 63 nested map keys around a 50,000-item array or 2 MiB of UTF-8 to decode, and 511 nested map keys around 1 MiB of UTF-8 to encode, in under 50 ms each (previously 1.5 s, 15 s and 1.9 s), and a 100,000-entry map to decode, encode and print in well under 1 s.
   - A differential run against an independent Python decoder and encoder (two seeds: 18,630 valid, deterministic, indefinite-length, float and mutated payloads, plus 141,081 float encodings covering every binary16 pattern) found no mismatches in acceptance, canonical bytes or diagnostic text at `-O1`, `-O2`, GC64K and AArch64.
+
+### `exp.msgpack` ([`msgpack.aln`](msgpack.aln))
+
+Pure MessagePack v5 with no external dependencies. `mp-decode` reads exactly one value; `mp-decode-stream` reads concatenated values under one budget. Both return `Ok` or `Err`. Use the checked constructors (such as `mp-int`, `mp-array`, and `mp-timestamp`) to build opaque values for `mp-encode`.
+
+- Integers cover `INT64_MIN..UINT64_MAX`; timestamps use the shortest 32-, 64-, or 96-bit layout. Decoded floats and explicit bit constructors preserve width and NaN payloads. `mp-float` chooses the smallest width that represents a native finite float exactly.
+- The default caps are 128 container levels, 200,000 nodes and 64 MiB. `mp-opts depth items bytes` and `mpopts-with-*` clamp exact integers. Text is RFC 3629 UTF-8 by default. Duplicate checks distinguish types and float bit patterns, and treat the order of map-valued keys as significant.
+- Encoding preserves insertion order by default. Set `mpopts-with-canonical?` to sort recursively by a type-first structural order (text and binary keys compare bytewise), rejecting duplicates after sorting. Cached expanded sizes reject oversized shared subtrees before traversing them.
+- `mp-to-json` and `mp-from-json` bridge native `exp.json` values without going through text. The bridge rejects binary, extensions, timestamps, non-finite floats, and duplicate or non-text object keys instead of coercing them.
+
+Run `./tests/run_exp_pkg_test.aln msgpack` for strict zero-capability conformance, AArch64, and the native throughput and rejection gates.
 
 ### `exp.xml` ([`xml.aln`](xml.aln))
 

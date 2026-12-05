@@ -2627,6 +2627,7 @@ pub fn xrt_wave1_jobs(cfg: Val, irv_log: Val) -> Val {
         xrt_cmd_job("exp-template-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["template"]), env_s, wd, None),
         xrt_cmd_job("exp-glob-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["glob"]), env_s, wd, None),
         xrt_cmd_job("exp-cbor-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["cbor"]), env_s, wd, None),
+        xrt_cmd_job("exp-msgpack-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["msgpack"]), env_s, wd, None),
         xrt_cmd_job("exp-xml-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["xml"]), env_s, wd, None),
         xrt_cmd_job("exp-cidr-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["cidr"]), env_s, wd, None),
         xrt_cmd_job("exp-jsonpath-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["jsonpath"]), env_s, wd, None),
