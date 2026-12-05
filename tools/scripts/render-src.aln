@@ -68,27 +68,11 @@
 
 ;; Maps a canonical language name to the --lang flag accepted by alien-render.
 (def rs-lang-flag (lang)
-  (cond
-    ((equal lang "py") "py")
-    ((equal lang "js") "js")
-    ((equal lang "ts") "ts")
-    ((equal lang "rust") "rust")
-    ((equal lang "go") "go")
-    ((equal lang "erlang") "erl")
-    ((equal lang "cpp") "cpp")
-    (t nil)))
+  (map-get-or (map "py" "py" "js" "js" "ts" "ts" "rust" "rust" "go" "go" "erlang" "erl" "cpp" "cpp") lang nil))
 
 ;; Maps a canonical language name to its rendered output file extension without leading dot.
 (def rs-lang-ext (lang)
-  (cond
-    ((equal lang "py") "py")
-    ((equal lang "js") "js")
-    ((equal lang "ts") "ts")
-    ((equal lang "rust") "rs")
-    ((equal lang "go") "go")
-    ((equal lang "erlang") "erl")
-    ((equal lang "cpp") "cpp")
-    (t nil)))
+  (map-get-or (map "py" "py" "js" "js" "ts" "ts" "rust" "rs" "go" "go" "erlang" "erl" "cpp" "cpp") lang nil))
 
 ;; Tests whether an ASCII byte code is a valid --langs delimiter (space, comma, or tab).
 (def rs-lang-sep-p (b)
@@ -152,73 +136,51 @@
 (def rs-missing-value-p (args)
   (or (null args) (equal (car args) "") (s/starts-with (car args) "-")))
 
+;; Matches a key-value CLI option (--<name> VAL or --<name>=VAL) against names, returning nil, (err . msg), or (ok key val rest).
+(def- rs-match-kv-opt (tok rest names)
+  (if (null names)
+    nil
+    (let* ((name (car names))
+           (flag (cat "--" name))
+           (eq-pfx (cat flag "=")))
+      (cond
+        ((equal tok flag)
+         (if (rs-missing-value-p rest)
+           (cli/err (cat "missing value for " tok))
+           (cli/ok (vec name (car rest) (cdr rest)))))
+        ((s/starts-with tok eq-pfx)
+         (let ((v (sub tok (len eq-pfx) (len tok))))
+           (if (fx= (len v) 0)
+             (cli/err (cat "missing value for " flag))
+             (cli/ok (vec name v rest)))))
+        (t (rs-match-kv-opt tok rest (cdr names)))))))
+
 ;; Tail-recursively parses render-src CLI flags, enforcing non-empty option values and last-flag-wins pruning.
 (def rs-parse-args-loop (args opts)
   (if (null args)
     (cli/ok opts)
     (let* ((tok (car args))
            (rest (cdr args))
-           (nt (len tok)))
+           (nt (len tok))
+           (kv (rs-match-kv-opt tok rest (list "jobs" "langs" "out-dir" "stamp-dir" "render-bin"))))
       (cond
-        ((or (equal tok "-h") (equal tok "--help"))
-         (cli/ok (put opts "help" t)))
-        ((or (equal tok "-f") (equal tok "--force"))
-         (rs-parse-args-loop rest (put opts "force" t)))
-        ((equal tok "--prune")
-         (rs-parse-args-loop rest (put opts "prune" t)))
-        ((equal tok "--no-prune")
-         (rs-parse-args-loop rest (put opts "prune" nil)))
-        ((or (equal tok "-q") (equal tok "--quiet"))
-         (rs-parse-args-loop rest (put opts "quiet" t)))
-        ((equal tok "--no-derived-cache")
-         (rs-parse-args-loop rest (put opts "no-derived-cache" t)))
-        ((or (equal tok "-j") (equal tok "--jobs"))
+        ((not (null kv))
+         (if (not (cli/ok-p kv))
+           kv
+           (let ((d (cdr kv)))
+             (rs-parse-args-loop (at d 2) (put opts (at d 0) (at d 1))))))
+        ((or (equal tok "-h") (equal tok "--help")) (cli/ok (put opts "help" t)))
+        ((or (equal tok "-f") (equal tok "--force")) (rs-parse-args-loop rest (put opts "force" t)))
+        ((equal tok "--prune") (rs-parse-args-loop rest (put opts "prune" t)))
+        ((equal tok "--no-prune") (rs-parse-args-loop rest (put opts "prune" nil)))
+        ((or (equal tok "-q") (equal tok "--quiet")) (rs-parse-args-loop rest (put opts "quiet" t)))
+        ((equal tok "--no-derived-cache") (rs-parse-args-loop rest (put opts "no-derived-cache" t)))
+        ((equal tok "-j")
          (if (rs-missing-value-p rest)
-           (cli/err (cat "missing value for " tok))
+           (cli/err "missing value for -j")
            (rs-parse-args-loop (cdr rest) (put opts "jobs" (car rest)))))
-        ((s/starts-with tok "--jobs=")
-         (let ((v (sub tok 7 nt)))
-           (if (fx= (len v) 0)
-             (cli/err "missing value for --jobs")
-             (rs-parse-args-loop rest (put opts "jobs" v)))))
         ((and (s/starts-with tok "-j") (fx> nt 2))
          (rs-parse-args-loop rest (put opts "jobs" (sub tok 2 nt))))
-        ((equal tok "--langs")
-         (if (rs-missing-value-p rest)
-           (cli/err "missing value for --langs")
-           (rs-parse-args-loop (cdr rest) (put opts "langs" (car rest)))))
-        ((s/starts-with tok "--langs=")
-         (let ((v (sub tok 8 nt)))
-           (if (fx= (len v) 0)
-             (cli/err "missing value for --langs")
-             (rs-parse-args-loop rest (put opts "langs" v)))))
-        ((equal tok "--out-dir")
-         (if (rs-missing-value-p rest)
-           (cli/err "missing value for --out-dir")
-           (rs-parse-args-loop (cdr rest) (put opts "out-dir" (car rest)))))
-        ((s/starts-with tok "--out-dir=")
-         (let ((v (sub tok 10 nt)))
-           (if (fx= (len v) 0)
-             (cli/err "missing value for --out-dir")
-             (rs-parse-args-loop rest (put opts "out-dir" v)))))
-        ((equal tok "--stamp-dir")
-         (if (rs-missing-value-p rest)
-           (cli/err "missing value for --stamp-dir")
-           (rs-parse-args-loop (cdr rest) (put opts "stamp-dir" (car rest)))))
-        ((s/starts-with tok "--stamp-dir=")
-         (let ((v (sub tok 12 nt)))
-           (if (fx= (len v) 0)
-             (cli/err "missing value for --stamp-dir")
-             (rs-parse-args-loop rest (put opts "stamp-dir" v)))))
-        ((equal tok "--render-bin")
-         (if (rs-missing-value-p rest)
-           (cli/err "missing value for --render-bin")
-           (rs-parse-args-loop (cdr rest) (put opts "render-bin" (car rest)))))
-        ((s/starts-with tok "--render-bin=")
-         (let ((v (sub tok 13 nt)))
-           (if (fx= (len v) 0)
-             (cli/err "missing value for --render-bin")
-             (rs-parse-args-loop rest (put opts "render-bin" v)))))
         ((s/starts-with tok "-")
          (cli/err (cat "unknown option: " tok " (use --help for usage)")))
         (t
@@ -226,18 +188,17 @@
 
 ;; Initializes default options from environment variables and parses command-line tokens.
 (def rs-parse-args (args env-map)
-  (let* ((m0 (make-map))
-         (m1 (put m0 "jobs" (rs-env-or env-map "RENDER_JOBS" "4")))
-         (m2 (put m1 "langs" "py js ts rust go erlang"))
-         (m3 (put m2 "out-dir" (rs-env-or env-map "OUT_DIR" "docs/rendered")))
-         (m4 (put m3 "stamp-dir" (rs-env-or env-map "STAMP_DIR" ".build_cache/render-stamps")))
-         (m5 (put m4 "render-bin" (rs-env-or env-map "RENDER_BIN" "build/alien-render")))
-         (m6 (put m5 "force" nil))
-         (m7 (put m6 "prune" t))
-         (m8 (put m7 "quiet" nil))
-         (m9 (put m8 "no-derived-cache" nil))
-         (defaults (put m9 "help" nil)))
-    (rs-parse-args-loop args defaults)))
+  (rs-parse-args-loop args
+    (map "jobs" (rs-env-or env-map "RENDER_JOBS" "4")
+         "langs" "py js ts rust go erlang"
+         "out-dir" (rs-env-or env-map "OUT_DIR" "docs/rendered")
+         "stamp-dir" (rs-env-or env-map "STAMP_DIR" ".build_cache/render-stamps")
+         "render-bin" (rs-env-or env-map "RENDER_BIN" "build/alien-render")
+         "force" nil
+         "prune" t
+         "quiet" nil
+         "no-derived-cache" nil
+         "help" nil)))
 
 ;; Rejects empty, NUL-containing, root "/", or lexically root-equivalent directory targets.
 (def rs-unsafe-dir-path-p (p)
@@ -1036,43 +997,43 @@
                        (= (at cent 0) (nth 0 st))
                        (= (at cent 1) (nth 1 st))
                        (fx= (at cent 2) (nth 2 st))
-                       (< (nth 1 st) cache-cutoff))))
-      (if hit-p
-        (let* ((sz (nth 0 st))
-               (src-sha (at cent 3))
-               (skey (s/replace-all src "/" "__"))
-               (stamp-path (sh/path-join stamp-dir (cat skey ".sha256")))
+                       (< (nth 1 st) cache-cutoff)))
+           (resolved
+             (if hit-p
+               (let ((sz (nth 0 st))
+                     (src-sha (at cent 3)))
+                 (cli/ok (vec sz src-sha st (cons (vec src sz (nth 1 st) (nth 2 st) src-sha) cache-acc) dirty snap-sec)))
+               (let* ((snap2 (if (null snap-sec) (rs-sample-fs-sec stamp-dir) snap-sec))
+                      (st-now (sys-lstat src))
+                      (reg-now (and (not (null st-now)) (fx= (fxand (nth 2 st-now) 61440) 32768)))
+                      (rd (rs-try-read-file src)))
+                 (if (not (cli/ok-p rd))
+                   rd
+                   (let* ((bytes (cdr rd))
+                          (sz (len bytes))
+                          (src-sha (s/bytes-to-hex (sha256 bytes)))
+                          (c2 (if (and reg-now (= (nth 0 st-now) sz))
+                                (cons (vec src (nth 0 st-now) (nth 1 st-now) (nth 2 st-now) src-sha) cache-acc)
+                                cache-acc)))
+                     (cli/ok (vec sz src-sha st-now c2 t snap2))))))))
+      (if (not (cli/ok-p resolved))
+        resolved
+        (let* ((info (cdr resolved))
+               (sz (at info 0))
+               (src-sha (at info 1))
+               (st-use (at info 2))
+               (c2 (at info 3))
+               (dirty2 (at info 4))
+               (snap2 (at info 5))
+               (stamp-path (sh/path-join stamp-dir (cat (s/replace-all src "/" "__") ".sha256")))
                (expected (cat "render-src-v1 " render-sha " " src-sha " " langs-canon))
-               (rel (sub src 0 (fx- (len src) 4)))
-               (c2 (cons (vec src sz (nth 1 st) (nth 2 st) src-sha) cache-acc)))
+               (rel (sub src 0 (fx- (len src) 4))))
           (if (rs-up-to-date-p force stamp-path expected out-dir rel langs)
             (rs-partition-sources-loop (cdr sources) render-sha langs langs-canon out-dir stamp-dir force
-              cache-cutoff src-cache snap-sec (fx+ skipped 1) need-acc c2 dirty)
-            (let ((job (vec sz src stamp-path expected rel st src-sha)))
-              (rs-partition-sources-loop (cdr sources) render-sha langs langs-canon out-dir stamp-dir force
-                cache-cutoff src-cache snap-sec skipped (cons job need-acc) c2 dirty))))
-        (let* ((snap2 (if (null snap-sec) (rs-sample-fs-sec stamp-dir) snap-sec))
-               (st-now (sys-lstat src))
-               (reg-now (and (not (null st-now)) (fx= (fxand (nth 2 st-now) 61440) 32768)))
-               (rd (rs-try-read-file src)))
-          (if (not (cli/ok-p rd))
-            rd
-            (let* ((bytes (cdr rd))
-                   (sz (len bytes))
-                   (src-sha (s/bytes-to-hex (sha256 bytes)))
-                   (skey (s/replace-all src "/" "__"))
-                   (stamp-path (sh/path-join stamp-dir (cat skey ".sha256")))
-                   (expected (cat "render-src-v1 " render-sha " " src-sha " " langs-canon))
-                   (rel (sub src 0 (fx- (len src) 4)))
-                   (c2 (if (and reg-now (= (nth 0 st-now) sz))
-                         (cons (vec src (nth 0 st-now) (nth 1 st-now) (nth 2 st-now) src-sha) cache-acc)
-                         cache-acc)))
-              (if (rs-up-to-date-p force stamp-path expected out-dir rel langs)
-                (rs-partition-sources-loop (cdr sources) render-sha langs langs-canon out-dir stamp-dir force
-                  cache-cutoff src-cache snap2 (fx+ skipped 1) need-acc c2 t)
-                (let ((job (vec sz src stamp-path expected rel st-now src-sha)))
-                  (rs-partition-sources-loop (cdr sources) render-sha langs langs-canon out-dir stamp-dir force
-                    cache-cutoff src-cache snap2 skipped (cons job need-acc) c2 t))))))))))
+              cache-cutoff src-cache snap2 (fx+ skipped 1) need-acc c2 dirty2)
+            (rs-partition-sources-loop (cdr sources) render-sha langs langs-canon out-dir stamp-dir force
+              cache-cutoff src-cache snap2 skipped
+              (cons (vec sz src stamp-path expected rel st-use src-sha) need-acc) c2 dirty2)))))))
 
 ;; Compares two strings bytewise at offset i for deterministic ascending tie-breaking.
 (def rs-str-le-loop (a b i na nb)
@@ -1112,35 +1073,39 @@
     (reverse acc)
     (rs-msort-init (cdr xs) (cons (list (car xs)) acc))))
 
-;; Tail-recursively merges two LPT-sorted job lists.
-(def rs-merge-jobs-two (a b acc)
+;; Tail-recursively merges two sorted lists according to comparator le-fn.
+(def- rs-merge-two-by (a b le-fn acc)
   (cond
     ((null a) (rs-rev-append acc b))
     ((null b) (rs-rev-append acc a))
-    ((rs-job-lpt-le-p (car a) (car b))
-     (rs-merge-jobs-two (cdr a) b (cons (car a) acc)))
+    ((funcall le-fn (car a) (car b))
+     (rs-merge-two-by (cdr a) b le-fn (cons (car a) acc)))
     (t
-     (rs-merge-jobs-two a (cdr b) (cons (car b) acc)))))
+     (rs-merge-two-by a (cdr b) le-fn (cons (car b) acc)))))
 
-;; Merges adjacent pairs of sorted job runs in a single bottom-up pass.
-(def rs-merge-jobs-pass (runs acc)
+;; Merges adjacent pairs of sorted runs in a single bottom-up pass using comparator le-fn.
+(def- rs-merge-pass-by (runs le-fn acc)
   (cond
     ((null runs) (reverse acc))
     ((null (cdr runs)) (reverse (cons (car runs) acc)))
     (t
-     (rs-merge-jobs-pass (cddr runs)
-       (cons (rs-merge-jobs-two (car runs) (cadr runs) nil) acc)))))
+     (rs-merge-pass-by (cddr runs) le-fn
+       (cons (rs-merge-two-by (car runs) (cadr runs) le-fn nil) acc)))))
 
-;; Repeats bottom-up merge passes until one LPT-sorted list of jobs remains.
-(def rs-merge-jobs-all (runs)
+;; Repeats bottom-up merge passes until one sorted list remains.
+(def- rs-merge-all-by (runs le-fn)
   (cond
     ((null runs) nil)
     ((null (cdr runs)) (car runs))
-    (t (rs-merge-jobs-all (rs-merge-jobs-pass runs nil)))))
+    (t (rs-merge-all-by (rs-merge-pass-by runs le-fn nil) le-fn))))
+
+;; Stably sorts xs according to comparator le-fn in O(n log n) time and O(1) stack.
+(def- rs-sort-by (xs le-fn)
+  (rs-merge-all-by (rs-msort-init xs nil) le-fn))
 
 ;; Stably sorts jobs largest-first (LPT) in O(n log n) time and O(1) stack.
 (def rs-sort-jobs-lpt (jobs)
-  (rs-merge-jobs-all (rs-msort-init jobs nil)))
+  (rs-sort-by jobs rs-job-lpt-le-p))
 
 ;; ---------------------------------------------------------------------------
 ;; Preflight Symlink Checks, Bounded LPT Waves & Atomic Writes
@@ -1188,35 +1153,9 @@
       ((fx> (at a 1) (at b 1)) nil)
       (t (rs-str-le-p (at a 3) (at b 3))))))
 
-;; Tail-recursively merges two LPT-sorted task lists.
-(def- rs-merge-tasks-two (a b acc)
-  (cond
-    ((null a) (rs-rev-append acc b))
-    ((null b) (rs-rev-append acc a))
-    ((rs-task-lpt-le-p (car a) (car b))
-     (rs-merge-tasks-two (cdr a) b (cons (car a) acc)))
-    (t
-     (rs-merge-tasks-two a (cdr b) (cons (car b) acc)))))
-
-;; Merges adjacent pairs of sorted task runs in a single bottom-up pass.
-(def- rs-merge-tasks-pass (runs acc)
-  (cond
-    ((null runs) (reverse acc))
-    ((null (cdr runs)) (reverse (cons (car runs) acc)))
-    (t
-     (rs-merge-tasks-pass (cddr runs)
-       (cons (rs-merge-tasks-two (car runs) (cadr runs) nil) acc)))))
-
-;; Repeats bottom-up merge passes until one LPT-sorted task list remains.
-(def- rs-merge-tasks-all (runs)
-  (cond
-    ((null runs) nil)
-    ((null (cdr runs)) (car runs))
-    (t (rs-merge-tasks-all (rs-merge-tasks-pass runs nil)))))
-
 ;; Stably sorts flattened render tasks largest estimated work first in O(n log n) time.
 (def- rs-sort-tasks-lpt (tasks)
-  (rs-merge-tasks-all (rs-msort-init tasks nil)))
+  (rs-sort-by tasks rs-task-lpt-le-p))
 
 ;; Preflights jobs for symlinked stamps/outputs and flattens valid jobs into cost-weighted LPT per-lang tasks.
 (def rs-preflight-jobs-loop (jobs fidx out-dir langs gen-dir cache-read job-info failed tasks-rev) (!io !fs-ro !try)
