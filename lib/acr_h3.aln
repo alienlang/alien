@@ -55,7 +55,7 @@
 
   ;; Decode an n-bit prefix integer at off as (value . next-offset), or nil when truncated/oversized.
   (def qpack-decode-int ((s str) (off i64) (n i64)) -> (? (pair i64 i64))
-    (if (fx>= off (len s)) nil
+    (if (or (fx< off 0) (fx>= off (len s)) (fx< n 1) (fx> n 8)) nil
       (let* ((maxp (fx- (fxshl 1 n) 1))
              (v (fxand (byte s off) maxp)))
         (if (fx< v maxp) (cons v (fx+ off 1)) (qint-loop s (fx+ off 1) maxp 0)))))
@@ -258,7 +258,7 @@
           (let ((v (q/quic-vlq-decode s (cdr k))))
             (cond
               ((null v) nil)
-              ((and (fx>= (car k) 2) (fx<= (car k) 5)) nil)
+              ((or (fx= (car k) 0) (and (fx>= (car k) 2) (fx<= (car k) 5))) nil)
               ((has seen (car k)) nil)
               (t (settings-valid s (cdr v) (put seen (car k) t)))))))))
 
@@ -373,6 +373,40 @@
       ((tchar-lower (byte s i)) (token-lower s (fx+ i 1)))
       (t nil)))
 
+  ;; True for any RFC 9110 tchar byte (including uppercase letters, used to validate :method).
+  (def- tchar ((c i64)) -> bool (or (and (fx>= c 65) (fx<= c 90)) (tchar-lower c)))
+
+  ;; True when s[i..] is non-empty and made only of RFC 9110 tchar bytes.
+  (def- token-ok ((s str) (i i64)) -> bool
+    (cond
+      ((fx>= i (len s)) (fx> i 0))
+      ((tchar (byte s i)) (token-ok s (fx+ i 1)))
+      (t nil)))
+
+  ;; True for an ASCII letter (A-Z or a-z).
+  (def- alpha-p ((c i64)) -> bool (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))))
+
+  ;; True when s[i..] matches RFC 3986 Section 3.1 scheme tail characters (ALPHA / DIGIT / "+" / "-" / ".").
+  (def- scheme-tail ((s str) (i i64)) -> bool
+    (if (fx>= i (len s)) t
+      (let ((c (byte s i)))
+        (if (or (alpha-p c) (and (fx>= c 48) (fx<= c 57)) (fx= c 43) (fx= c 45) (fx= c 46))
+          (scheme-tail s (fx+ i 1))
+          nil))))
+
+  ;; True when s is a valid RFC 3986 URI scheme.
+  (def- scheme-ok ((s str)) -> bool (and (fx> (len s) 0) (alpha-p (byte s 0)) (scheme-tail s 1)))
+
+  ;; True when s contains ASCII space or horizontal tab.
+  (def- has-ws ((s str)) -> bool
+    (or (fx>= (bytes-find-byte s 0 32) 0) (fx>= (bytes-find-byte s 0 9) 0)))
+
+  ;; True when s is a well-formed :authority or host value (non-empty, no whitespace, userinfo or path/query/fragment).
+  (def- authority-ok ((s str)) -> bool
+    (and (fx> (len s) 0) (not (has-ws s))
+         (fx< (bytes-find-byte s 0 64) 0) (fx< (bytes-find-byte s 0 47) 0)
+         (fx< (bytes-find-byte s 0 63) 0) (fx< (bytes-find-byte s 0 35) 0)))
+
   ;; True when n is a valid field name: a lowercase token, or ':' followed by one for pseudo-headers.
   (def- name-ok ((n str)) -> bool
     (if (pseudo-p n) (and (fx> (len n) 1) (token-lower (sub n 1 (len n)) 0)) (token-lower n 0)))
@@ -429,16 +463,37 @@
   (def- count-field ((fs (list (pair str str))) (name str) (acc i64)) -> i64
     (if (null fs) acc (count-field (cdr fs) name (if (equal (car (car fs)) name) (fx+ acc 1) acc))))
 
-  ;; True for a well-formed request header section: valid names, only request pseudo-headers, each at
-  ;; most once, :method present, and :scheme plus :path for every method but CONNECT (RFC 9114 Section 4.3.1).
+  ;; True when :authority and host headers (when present) are valid and consistent (RFC 9114 Section 4.3.1).
+  (def- host-authority-ok ((fs (list (pair str str)))) -> bool
+    (let ((ac (count-field fs ":authority" 0))
+          (hc (count-field fs "host" 0))
+          (au (h3-header-get fs ":authority"))
+          (ho (h3-header-get fs "host")))
+      (and (fx<= hc 1)
+           (or (fx= ac 0) (authority-ok au))
+           (or (fx= hc 0) (and (authority-ok ho)
+                               (or (fx= ac 0) (equal (lower-loop au 0 nil) (lower-loop ho 0 nil))))))))
+
+  ;; True when :path is valid for the request scheme and method (RFC 9114 Section 4.3.1).
+  (def- path-ok ((m str) (sc str) (p str)) -> bool
+    (let ((sl (lower-loop sc 0 nil)))
+      (and (fx> (len p) 0) (not (has-ws p))
+           (or (not (or (equal sl "http") (equal sl "https")))
+               (fx= (byte p 0) 47)
+               (and (equal m "OPTIONS") (equal p "*"))))))
+
+  ;; True for a well-formed request header section: valid names/values, only request pseudo-headers, each at
+  ;; most once, valid :method token, consistent :authority/host, and :scheme plus :path for every method but CONNECT.
   (def- request-fields-ok ((fs (list (pair str str)))) -> bool
-    (let ((m (h3-header-get fs ":method")))
+    (let ((m (h3-header-get fs ":method"))
+          (sc (h3-header-get fs ":scheme"))
+          (p (h3-header-get fs ":path")))
       (and (fields-valid fs nil) (fields-allowed fs (list ":method" ":scheme" ":authority" ":path") nil)
-           (not (equal m ""))
+           (token-ok m 0) (host-authority-ok fs)
            (if (equal m "CONNECT")
              (and (fx= (count-field fs ":scheme" 0) 0) (fx= (count-field fs ":path" 0) 0)
-                  (not (equal (h3-header-get fs ":authority") "")))
-             (and (not (equal (h3-header-get fs ":scheme") "")) (not (equal (h3-header-get fs ":path") "")))))))
+                  (fx= (count-field fs ":authority" 0) 1))
+             (and (scheme-ok sc) (path-ok m sc p))))))
 
   ;; True for a well-formed response header section: valid names and exactly one :status pseudo-header.
   (def- response-fields-ok ((fs (list (pair str str)))) -> bool
@@ -644,8 +699,9 @@
     (let ((st (frame-status buf 0)))
       (cond
         ((fx< st 0) (make-h3ctlstep 262 0 -1 nil))
-        ((or (fx> (len buf) (ctl-buf-max)) (fx> (declared-len buf) (ctl-buf-max))) (make-h3ctlstep 263 0 -1 nil))
-        ((fx= st 0) (make-h3ctlstep 0 0 -1 nil))
+        ((fx> (declared-len buf) (ctl-buf-max)) (make-h3ctlstep 263 0 -1 nil))
+        ((fx= st 0)
+         (if (fx> (len buf) (fx+ (ctl-buf-max) 16)) (make-h3ctlstep 263 0 -1 nil) (make-h3ctlstep 0 0 -1 nil)))
         (t
          (let ((r (frame-at buf 0)))
            (if (null r) (make-h3ctlstep (bad-ctl-code buf got) 0 -1 nil)

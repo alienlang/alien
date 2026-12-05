@@ -1614,7 +1614,8 @@
               (tailcall "rt_w2s_jev_pair" v lo hi)))
           (if (== tg 5)
             (let ((sub i64 (and (load i64 (i64->ptr obj) 0) 248)))
-              (if (or (== sub 56) (== sub 72) (== sub 88) (== sub 136) (== sub 184) (== sub 216) (== sub 248))
+              (if (or (== sub 56) (== sub 72) (== sub 88) (== sub 136) (== sub 184)
+                      (== sub 208) (== sub 216) (== sub 248))
                 (progn
                   (if (== in_jit 0) (ret v))
                   (let-mv ((cached val) (hit i64)) (call "rt_w2s_jev_memo_get" v)

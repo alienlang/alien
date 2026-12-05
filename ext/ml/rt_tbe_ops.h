@@ -941,7 +941,21 @@ static inline void rt_tbe_adagrad_update_row_ex(void *w_base, RtDtype w_dtype, i
     float new_acc = (sum_sq == 0.0f) ? *acc_slot : (*acc_slot + sum_sq * inv_d);
     *acc_slot = new_acc;
 
-    if (sum_sq != 0.0f || wdf != 0.0f) {
+    /* A row whose non-zero gradients are all so tiny that their squares
+     * underflow to zero still updates, as in rt_op_rowwise_adagrad_param; only
+     * all-zero rows with wd == 0 are skipped. The scan runs only on that cold
+     * sum_sq == 0 path. */
+    bool do_update = (sum_sq != 0.0f || wdf != 0.0f);
+    if (!do_update) {
+        for (int64_t k = 0; k < D; ++k) {
+            if (gr[k] != 0.0f) {
+                do_update = true;
+                break;
+            }
+        }
+    }
+
+    if (do_update) {
         if (w_dtype != DT_F32 && !loaded_w16) {
             int64_t dl = 0;
             if (w_dtype == DT_BF16) {
@@ -961,9 +975,20 @@ static inline void rt_tbe_adagrad_update_row_ex(void *w_base, RtDtype w_dtype, i
             }
         }
 
-        float step = lrf / (sqrtf(new_acc) + epsf);
+        float denom = sqrtf(new_acc) + epsf;
+        float step = lrf / denom;
         d = 0;
-        if (wdf == 0.0f) {
+        if (!isfinite(step) || (step == 0.0f && lrf != 0.0f)) {
+            /* lr / denom overflowed (tiny or subnormal eps with a zero or tiny
+             * accumulator, or a huge lr) or underflowed: g * step would turn a
+             * finite row into -inf/NaN or freeze it. Use the same scalar
+             * lr * (g_eff / denom) fallback as rt_op_rowwise_adagrad_param, so
+             * every ISA build stays bit-identical to that reference. */
+            for (; d < D; ++d) {
+                float ge = (wdf == 0.0f) ? gr[d] : (gr[d] + wdf * wr[d]);
+                wr[d] -= lrf * (ge / denom);
+            }
+        } else if (wdf == 0.0f) {
 #if defined(__AVX512F__)
             __m512 vstep = _mm512_set1_ps(step);
             for (; d + 16 <= D; d += 16) {

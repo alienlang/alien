@@ -6223,7 +6223,7 @@ export function xaAirRtW1nRoutines(): unknown {
                     [
                       sym("if"),
                       [sym("!="), [sym("and"), sym("w"), 7n], 6n],
-                      [sym("progn"), [sym("call-void"), "rt_err_not_num"], [sym("ret"), [sym("f"), 0.0]]]
+                      [sym("progn"), [sym("call-void"), "rt_err_not_num"], [sym("ret"), [sym("bits->f64"), 0n]]]
                     ],
                     [
                       sym("let*"),
@@ -7812,7 +7812,7 @@ export function xaAirRtW1nRoutines(): unknown {
                       [sym("x"), sym("f64"), sym("x_in")],
                       [sym("k"), sym("i64"), sym("k_in")],
                       [sym("two64"), sym("f64"), [sym("bits->f64"), 4895412794951729152n]],
-                      [sym("two"), sym("f64"), [sym("f"), 2.0]]
+                      [sym("two"), sym("f64"), [sym("bits->f64"), 4611686018427387904n]]
                     ],
                     [
                       sym("while"),

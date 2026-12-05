@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1141 fns, 0 structs | 77 effectful]
+// [Alien pure view (rust) | 1144 fns, 0 structs | 79 effectful]
 // effects: sys-exec=5, spawn=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -700,7 +700,55 @@ pub fn xal_impure_op_p(sym_2: Val) -> Val {
                                                                                                                                                                                                                                                                                                                                             (s == "ffi-read-cstr") ||
                                                                                                                                                                                                                                                                                                                                             (
                                                                                                                                                                                                                                                                                                                                                 (s == "ffi-read-i64") ||
-                                                                                                                                                                                                                                                                                                                                                ((s == "ffi-write-i64") || ((s == "ffi-read-f64") || (s == "ffi-write-f64")))
+                                                                                                                                                                                                                                                                                                                                                (
+                                                                                                                                                                                                                                                                                                                                                    (s == "ffi-write-i64") ||
+                                                                                                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                                                                                                        (s == "ffi-read-f64") ||
+                                                                                                                                                                                                                                                                                                                                                        (
+                                                                                                                                                                                                                                                                                                                                                            (s == "ffi-write-f64") ||
+                                                                                                                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                                                                                                                (s == "ffi-read-u8") ||
+                                                                                                                                                                                                                                                                                                                                                                (
+                                                                                                                                                                                                                                                                                                                                                                    (s == "ffi-write-u8") ||
+                                                                                                                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                                                                                                                        (s == "ffi-memcpy") ||
+                                                                                                                                                                                                                                                                                                                                                                        (
+                                                                                                                                                                                                                                                                                                                                                                            (s == "ffi-memset") ||
+                                                                                                                                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                                                                                                                                (s == "ffi-read-f64-vec") ||
+                                                                                                                                                                                                                                                                                                                                                                                (
+                                                                                                                                                                                                                                                                                                                                                                                    (s == "ffi-read-f64-vec-into!") ||
+                                                                                                                                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                                                                                                                                        (s == "ffi-write-f64-vec") ||
+                                                                                                                                                                                                                                                                                                                                                                                        (
+                                                                                                                                                                                                                                                                                                                                                                                            (s == "ffi-read-i64-vec") ||
+                                                                                                                                                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                                                                                                                                                (s == "ffi-write-i64-vec") ||
+                                                                                                                                                                                                                                                                                                                                                                                                (
+                                                                                                                                                                                                                                                                                                                                                                                                    (s == "ffi-alloc-buf") ||
+                                                                                                                                                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                                                                                                                                                        (s == "ffi-free-buf") ||
+                                                                                                                                                                                                                                                                                                                                                                                                        (
+                                                                                                                                                                                                                                                                                                                                                                                                            (s == "sys-fd-read-ptr") ||
+                                                                                                                                                                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                                                                                                                                                                (s == "sys-fd-read-exact-ptr") ||
+                                                                                                                                                                                                                                                                                                                                                                                                                ((s == "sys-fd-write-ptr") || ((s == "sys-fd-read-bytes") || (s == "sys-fd-write-bytes")))
+                                                                                                                                                                                                                                                                                                                                                                                                            )
+                                                                                                                                                                                                                                                                                                                                                                                                        )
+                                                                                                                                                                                                                                                                                                                                                                                                    )
+                                                                                                                                                                                                                                                                                                                                                                                                )
+                                                                                                                                                                                                                                                                                                                                                                                            )
+                                                                                                                                                                                                                                                                                                                                                                                        )
+                                                                                                                                                                                                                                                                                                                                                                                    )
+                                                                                                                                                                                                                                                                                                                                                                                )
+                                                                                                                                                                                                                                                                                                                                                                            )
+                                                                                                                                                                                                                                                                                                                                                                        )
+                                                                                                                                                                                                                                                                                                                                                                    )
+                                                                                                                                                                                                                                                                                                                                                                )
+                                                                                                                                                                                                                                                                                                                                                            )
+                                                                                                                                                                                                                                                                                                                                                        )
+                                                                                                                                                                                                                                                                                                                                                    )
+                                                                                                                                                                                                                                                                                                                                                )
                                                                                                                                                                                                                                                                                                                                             )
                                                                                                                                                                                                                                                                                                                                         )
                                                                                                                                                                                                                                                                                                                                     )
@@ -15779,6 +15827,19 @@ pub fn xal_collect_typed_callees_loop(work: Val, cg: Val, nf: Val, tsigs: Val, v
     }
 }
 
+/// Builds a chain of guarded per-callee `(try unfold <c> at *);` tactic fragments.
+/// `unfold` in Lean 4 is strict and aborts when any listed identifier is absent from
+/// the goal, so we must guard each callee individually (a helper called only inside
+/// `(requires ...)` lives in `_h_req*` hypotheses, not the goal; `at *` reaches them).
+// local
+fn xal_fmt_try_unfolds(callees: XalStrList, acc: String) -> String {
+    if callees.is_none() {
+        acc
+    } else {
+        xal_fmt_try_unfolds(tail(callees), concat(acc, "(try unfold ", head(callees), " at *); "))
+    }
+}
+
 /// Emits a Lean `<name>_spec` theorem (plus `#print axioms`) proving a function's `ensures` contract under its length and `requires` hypotheses.
 pub fn xal_try_emit_spec_theorem(lname: Val, nm: Val, params: Val, pkinds: Val, vfacts: Val, reqs: Val, ens: Val, ret_k: Val, vt0: Val, tsigs: Val, tenv: Val, cg: Val, nf: Val, is_rec: Val, has_reqs: Val) -> Val {
     if ens.is_none() {
@@ -15826,9 +15887,9 @@ pub fn xal_try_emit_spec_theorem(lname: Val, nm: Val, params: Val, pkinds: Val, 
                     }
                 };
                 let proof_tac = if al_truthy(is_rec) {
-                    concat("  fun_induction ", call_rhs, " <;> (try simp_all +zetaDelta) <;>\n", "    repeat (first | rfl | (split <;> try dsimp only) | apply And.intro | omega | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | simp_all +zetaDelta | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega))\n")
+                    concat("  fun_induction ", call_rhs, " <;> (try simp_all +zetaDelta) <;>\n", "    (repeat (first | rfl | omega | apply And.intro | (split <;> try dsimp only) | simp_all +zetaDelta | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega) | decide));\n", "    all_goals (try omega); all_goals (try (simp_all +zetaDelta; omega)); all_goals (try decide)\n")
                 } else {
-                    concat("  dsimp only [", xal_join(unfold_callees, ", "), "]; repeat (first | rfl | (split <;> try dsimp only) | apply And.intro | omega | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | simp_all | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega))\n")
+                    concat("  ", xal_fmt_try_unfolds(unfold_callees, ""), "\n", "    first\n", "    | rfl\n", "    | omega\n", "    | grind (splits := 32)\n", "    | ((repeat (first | rfl | omega | apply And.intro | (split <;> try dsimp only) | simp_all | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega) | decide));\n", "       all_goals (try omega); all_goals (try (simp_all; omega)); all_goals (try decide))\n")
                 };
                 concat("set_option linter.unusedSimpArgs false in\n", "theorem ", lname, "_spec", sig_binders, " :\n", "    let ", let_binder, " := ", call_rhs, "\n", "    ", ens_prop, " := by\n", proof_tac, "#print axioms ", lname, "_spec\n\n")
             }
@@ -16099,10 +16160,11 @@ pub fn xal_try_emit_typed_defun(d: Val, tsigs: Val, tenv: Val, cg: Val, nf: Val,
                             let all_pstr = (if rrstrs.is_none() { tpstr } else { (if (tpstr.len() == 0) { xal_join(rrstrs, " ") } else { concat(tpstr, " ", xal_join(rrstrs, " ")) }) });
                             let rstr = xal_kind_lean_type(ret_k);
                             let emit_body = tail(bres);
+                            let tsimp_attr = (if ((!al_truthy(is_rec)) && (emit_body.len() < 512)) { "@[simp] " } else { "" });
                             let tdef = if (all_pstr.len() == 0) {
-                                concat("def ", lname, "_typed : ", rstr, " :=\n  ", emit_body, term_str, "\n\n")
+                                concat(tsimp_attr, "def ", lname, "_typed : ", rstr, " :=\n  ", emit_body, term_str, "\n\n")
                             } else {
-                                concat("def ", lname, "_typed ", all_pstr, " : ", rstr, " :=\n  ", emit_body, term_str, "\n\n")
+                                concat(tsimp_attr, "def ", lname, "_typed ", all_pstr, " : ", rstr, " :=\n  ", emit_body, term_str, "\n\n")
                             };
                             let vlen_thm = if ((!al_truthy(is_rec)) && (!al_truthy(has_reqs)) && (!ret_vlen.is_none())) {
                                 xal_try_emit_vlen_theorem(lname, nm, params, pkinds, vfacts, reqs, ret_vlen, vt0, tsigs_body, tenv1, cg, nf, has_reqs)
@@ -25910,6 +25972,96 @@ pub fn xal_st_finish_thread(lean_bin: Val, tmp_dir: Val, prep: Val, res_map: Val
     }
 }
 
+/// Prepares the W5 regression self-test covering (1) nested dependent-`if` auto-discharge
+/// (`agent-check`, mirroring `tests/regress/w5_lean_dependent_if_spec.aln`) and (2) a
+/// `requires`-only helper (`caller`/`helper`) that lives solely in `_h_req*` hypotheses.
+/// Guards the W5 `unfold` -> per-callee guarded `(try unfold <c> at *);` fix so a helper
+/// absent from the main goal never aborts the Lean 4 `_spec` tactic again.
+// !caps: !fs
+pub fn xal_st_prep_dep_if_req(lean_bin: Val, tmp_dir: Val, use_pre: Val) -> Val {
+    if lean_bin.is_none() {
+        vec![sym("skip")]
+    } else {
+        let src = concat(";; (1) Nested dependent-if (agent-check) auto-discharge.\n", "(def strict-eq ((x i64)) -> i64\n", "  (requires (and (>= x -2) (<= x 1)))\n", "  (ensures (and (>= result 0) (<= result 1)))\n", "  (if (= x 1) 1 0))\n", "(def strict-neq ((x i64)) -> i64\n", "  (requires (and (>= x -2) (<= x 1)))\n", "  (ensures (and (>= result 0) (<= result 1)))\n", "  (if (= x 0) 1 0))\n", "(def agent-check ((fw i64) (mode i64)) -> i64\n", "  (requires (and (and (>= fw -2) (<= fw 1)) (and (>= mode -2) (<= mode 1))))\n", "  (ensures (and (>= result 0) (<= result 1)))\n", "  (if (= (strict-eq fw) 1) (strict-neq mode) 0))\n", ";; (2) Helper called ONLY inside (requires ...), never in the body/ensures.\n", ";; With bare `unfold caller_typed helper_typed`, Lean 4 aborts because\n", ";; `helper_typed` does not occur in the main goal; guarded per-callee\n", ";; `(try unfold <c> at *);` emission must keep this `_spec` sorry-free.\n", "(def helper ((x i64)) -> i64 (+ x 1))\n", "(def caller ((x i64)) -> i64\n", "  (requires (> (helper x) 0))\n", "  (ensures (>= result 0))\n", "  (if (>= x 0) x 0))\n");
+        let pres = xal_parse_lisp(src);
+        if head(pres).is_none() {
+            vec![sym("done"), None, tail(pres)]
+        } else {
+            let (ok, lean_code, dcnt, lcnt) = xal_translate_program_opts(tail(pres), "W5DepIfReq", use_pre);
+            if ok.is_none() {
+                vec![sym("done"), None, lean_code]
+            } else {
+                let lpath = concat(tmp_dir, "/w5_dep_if_req.lean");
+                let has_agent = xal_str_contains_p(lean_code, "theorem agent_check_spec");
+                let has_caller = xal_str_contains_p(lean_code, "theorem caller_spec");
+                let has_try_unfold = xal_str_contains_p(lean_code, "try unfold");
+                let extra_checks = concat("\n-- W5 dependent-if + requires-only helper axiom verification\n", "#print axioms W5DepIfReq.strict_eq_spec\n", "#print axioms W5DepIfReq.strict_neq_spec\n", "#print axioms W5DepIfReq.agent_check_spec\n", "#print axioms W5DepIfReq.caller_spec\n");
+                let full_lean = concat(lean_code, xal_st_lean_model_scope("W5DepIfReq"), extra_checks);
+                let no_sorry_src = (!(al_truthy(xal_str_contains_p(full_lean, "sorry"))));
+                write_file(lpath, full_lean);
+                vec![
+                    sym("run"),
+                    vec![vec!["w5_dep_if_req", lpath]],
+                    vec![lpath, dcnt, lcnt, has_agent, has_caller, has_try_unfold, no_sorry_src]
+                ]
+            }
+        }
+    }
+}
+
+/// Verifies the W5 nested-dependent-if and requires-only-helper `_spec` theorems pass Lean
+/// with zero `sorryAx` and that the extractor emitted guarded `(try unfold ...);` tactics.
+// !caps: (!io !exec)
+pub fn xal_st_finish_dep_if_req(lean_bin: Val, tmp_dir: Val, prep: Val, res_map: Val, use_pre: Val) -> Val {
+    let tag = al_at(prep, 0);
+    if al_eq(tag, sym("skip")) {
+        xal_st_skip("w5-dep-if-req-lean4")
+    } else if al_eq(tag, sym("done")) {
+        xal_st_report("w5-dep-if-req-lean4", al_at(prep, 1), al_at(prep, 2))
+    } else {
+        let st = al_at(prep, 2);
+        let lpath = al_at(st, 0);
+        let dcnt = al_at(st, 1);
+        let lcnt = al_at(st, 2);
+        let has_agent = al_at(st, 3);
+        let has_caller = al_at(st, 4);
+        let has_try_unfold = al_at(st, 5);
+        let no_sorry_src = al_at(st, 6);
+        let ex = xal_st_get_lean_res(lean_bin, tmp_dir, res_map, "w5_dep_if_req", lpath, use_pre);
+        let rc = nth(0, ex);
+        let out = nth(1, ex);
+        let err = nth(2, ex);
+        let no_sorry_ax = xal_st_no_sorry_ax_p(out, err);
+        let no_warn = xal_st_no_warn_p(out, err);
+        let pass = if (rc == 0) {
+            if al_truthy(has_agent) {
+                if al_truthy(has_caller) {
+                    if al_truthy(has_try_unfold) {
+                        if al_truthy(no_sorry_src) {
+                            (if al_truthy(no_sorry_ax) { no_warn } else { None })
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        xal_st_report("w5-dep-if-req-lean4", pass, if al_truthy(pass) {
+            concat("exit=0 sorry=0 theorems=4 defuns=", dcnt.to_string(), " lean_lines=", lcnt.to_string())
+        } else {
+            concat("rc=", rc.to_string(), " agent=", (if al_truthy(has_agent) { "t" } else { "nil" }), " caller=", (if al_truthy(has_caller) { "t" } else { "nil" }), " try_unfold=", (if al_truthy(has_try_unfold) { "t" } else { "nil" }), " no_sorry=", (if al_truthy(no_sorry_src) { "t" } else { "nil" }), " no_warn=", (if al_truthy(no_warn) { "t" } else { "nil" }), " err=", err, " out=", out)
+        })
+    }
+}
+
 /// Unit self-test for SCC and fuel membership across branching dependencies, cycles, and declaration orders.
 // !caps: !io
 pub fn xal_st_callgraph_cycles() -> Val {
@@ -28141,6 +28293,7 @@ pub fn xal_run_self_test_serial(lean_bin: Val, tmp_dir: Val) -> Val {
         let k21 = xal_st_finish_t9b_types(lean_bin, tmp_dir, xal_st_prep_t9b_types(lean_bin, tmp_dir, use_pre), None, use_pre);
         let k22 = xal_st_finish_t9c_traits(lean_bin, tmp_dir, xal_st_prep_t9c_traits(lean_bin, tmp_dir, use_pre), None, use_pre);
         let k23 = xal_st_kernel_trust_reject();
+        let k24 = xal_st_finish_dep_if_req(lean_bin, tmp_dir, xal_st_prep_dep_if_req(lean_bin, tmp_dir, use_pre), None, use_pre);
         if al_truthy(xal_st_callgraph_cycles()) {
             if al_truthy(k1) {
                 if al_truthy(k2) {
@@ -28162,7 +28315,11 @@ pub fn xal_run_self_test_serial(lean_bin: Val, tmp_dir: Val) -> Val {
                                                                                 if al_truthy(k18) {
                                                                                     if al_truthy(k19) {
                                                                                         if al_truthy(k20) {
-                                                                                            (if al_truthy(k21) { (if al_truthy(k22) { k23 } else { None }) } else { None })
+                                                                                            if al_truthy(k21) {
+                                                                                                (if al_truthy(k22) { (if al_truthy(k23) { k24 } else { None }) } else { None })
+                                                                                            } else {
+                                                                                                None
+                                                                                            }
                                                                                         } else {
                                                                                             None
                                                                                         }
@@ -28271,7 +28428,8 @@ pub fn xal_run_self_test_parallel(lean_bin: Val, tmp_dir: Val, njobs: Val, threa
         let p20 = xal_st_prep_t9a_types(lean_bin, tmp_dir, true);
         let p21 = xal_st_prep_t9b_types(lean_bin, tmp_dir, true);
         let p22 = xal_st_prep_t9c_traits(lean_bin, tmp_dir, true);
-        let jobs = xal_st_collect_jobs(vec![p9, p8, p3, p12, p16, p19, p20, p21, p22, p15, p4, p7, p17, p6, p2, p5, p13, p18], None);
+        let p24 = xal_st_prep_dep_if_req(lean_bin, tmp_dir, true);
+        let jobs = xal_st_collect_jobs(vec![p9, p8, p3, p12, p16, p19, p20, p21, p22, p15, p4, p7, p17, p6, p2, p5, p13, p18, p24], None);
         let all_jobs = xal_st_prioritize_jobs(jobs, None, None);
         let res_map = xal_st_run_lean_pool(lean_bin, tmp_dir, all_jobs, njobs, threads, true);
         let k2 = xal_st_finish_live(lean_bin, tmp_dir, p2, res_map, true);
@@ -28296,6 +28454,7 @@ pub fn xal_run_self_test_parallel(lean_bin: Val, tmp_dir: Val, njobs: Val, threa
         let k21 = xal_st_finish_t9b_types(lean_bin, tmp_dir, p21, res_map, true);
         let k22 = xal_st_finish_t9c_traits(lean_bin, tmp_dir, p22, res_map, true);
         let k23 = xal_st_kernel_trust_reject();
+        let k24 = xal_st_finish_dep_if_req(lean_bin, tmp_dir, p24, res_map, true);
         if al_truthy(xal_st_callgraph_cycles()) {
             if al_truthy(k1) {
                 if al_truthy(k2) {
@@ -28317,7 +28476,11 @@ pub fn xal_run_self_test_parallel(lean_bin: Val, tmp_dir: Val, njobs: Val, threa
                                                                                 if al_truthy(k18) {
                                                                                     if al_truthy(k19) {
                                                                                         if al_truthy(k20) {
-                                                                                            (if al_truthy(k21) { (if al_truthy(k22) { k23 } else { None }) } else { None })
+                                                                                            if al_truthy(k21) {
+                                                                                                (if al_truthy(k22) { (if al_truthy(k23) { k24 } else { None }) } else { None })
+                                                                                            } else {
+                                                                                                None
+                                                                                            }
                                                                                         } else {
                                                                                             None
                                                                                         }
@@ -28429,14 +28592,14 @@ pub fn xal_run_self_test_in(opts: HashMap<String, Val>, tmp_dir: String) -> i64 
     print(
         concat("SELF-TEST ", if al_truthy(all_ok) {
             if lean_bin.is_none() {
-                "PASSED WITH 18 SKIPPED CHECKS (lean not found)"
+                "PASSED WITH 19 SKIPPED CHECKS (lean not found)"
             } else {
                 "ALL PASSED"
             }
         } else {
             "FAILED"
         }, " in ", ms, " ms", if lean_bin.is_none() {
-            " (18 lean-dependent checks SKIPPED: lean not found; they are NOT counted as PASS)"
+            " (19 lean-dependent checks SKIPPED: lean not found; they are NOT counted as PASS)"
         } else {
             ""
         })

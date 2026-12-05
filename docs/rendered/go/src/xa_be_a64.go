@@ -35081,6 +35081,8 @@ func xaBeA64RtDataPal(appleP any) any {
 			[]any{alSym("u64"), 0},
 			[]any{alSym("lbl"), "rt_lib_init_state"},
 			[]any{alSym("u64"), 0},
+			[]any{alSym("lbl"), "rt_lib_err_active"},
+			[]any{alSym("u64"), 0},
 			[]any{alSym("lbl"), "rt_lib_init_owner"},
 			[]any{alSym("u64"), 0},
 			[]any{alSym("lbl"), "rt_lib_tc_count"},
