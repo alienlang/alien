@@ -5,7 +5,7 @@
 ;;; Android NDK, and packages a standards-compliant .aar archive (plus an optional Gradle library module).
 ;;; Usage: tools/scripts/build-android-aar.aln --file <src.aln> --name <LibName> --package <pkg> --out <path>
 ;;;        [--abis arm64-v8a,x86_64] [--android-api 26] [--lib-prefix <pfx>] [--opt-level O0|O1|O2]
-;;;        [--gc-size <bytes>] [--acr] [--lib-dir <dir>] [--alien <path>] [--ndk <dir>]
+;;;        [--gc-size <bytes>] [--acr] [--no-classes-jar] [--lib-dir <dir>] [--alien <path>] [--ndk <dir>]
 ;;;        [--emit-gradle <dir>] [--emit-sources <dir>] [--dry-run | --plan-only] [--help]
 
 (import exp.str :as s)
@@ -17,7 +17,7 @@
   (progn
     (print-err "usage: build-android-aar.aln --file <src.aln> --name <LibName> --package <pkg> --out <path>")
     (print-err "       [--abis arm64-v8a,x86_64] [--android-api 26] [--lib-prefix <pfx>] [--opt-level O0|O1|O2]")
-    (print-err "       [--gc-size <bytes>] [--acr] [--lib-dir <dir>] [--alien <path>] [--ndk <dir>]")
+    (print-err "       [--gc-size <bytes>] [--acr] [--no-classes-jar] [--lib-dir <dir>] [--alien <path>] [--ndk <dir>]")
     (print-err "       [--emit-gradle <dir>] [--emit-sources <dir>] [--dry-run | --plan-only] [--help]")
     2))
 
@@ -39,14 +39,15 @@
 (def- ident-cont-p ((b i64)) -> bool
   (or (ascii-alpha-p b) (ascii-digit-p b) (fx= b 95)))
 
-;; Return t when s is a reserved Java or Kotlin keyword.
+;; Return t when s is a reserved Java or Kotlin keyword or restricted identifier.
 (def- jvm-keyword-p ((s str)) -> bool
-  (not (null (member s (list "abstract" "assert" "boolean" "break" "byte" "case" "catch" "char" "class" "const"
-                             "continue" "default" "do" "double" "else" "enum" "extends" "false" "final" "finally"
-                             "float" "for" "fun" "goto" "if" "implements" "import" "in" "instanceof" "int" "interface"
-                             "is" "long" "native" "new" "null" "object" "package" "private" "protected" "public"
-                             "return" "short" "static" "strictfp" "super" "switch" "synchronized" "this" "throw"
-                             "throws" "transient" "true" "try" "val" "var" "void" "volatile" "when" "while")))))
+  (not (null (member s (list "_" "abstract" "as" "assert" "boolean" "break" "byte" "case" "catch" "char" "class"
+                             "const" "continue" "default" "do" "double" "else" "enum" "extends" "false" "final"
+                             "finally" "float" "for" "fun" "goto" "if" "implements" "import" "in" "instanceof" "int"
+                             "interface" "is" "long" "native" "new" "null" "object" "package" "private" "protected"
+                             "public" "record" "return" "short" "static" "strictfp" "super" "switch" "synchronized"
+                             "this" "throw" "throws" "transient" "true" "try" "typealias" "typeof" "val" "var" "void"
+                             "volatile" "when" "while" "yield")))))
 
 ;; Scan bytes s[i..n) for strict ASCII identifier continuation characters.
 (def- ident-cont-loop ((s str) (i i64) (n i64)) -> bool
@@ -132,16 +133,30 @@
     ((null args) opts)
     ((or (equal (car args) "-h") (equal (car args) "--help")) (put opts "help" t))
     ((equal (car args) "--acr") (parse-args (cdr args) (put opts "acr" t)))
+    ((equal (car args) "--no-classes-jar") (parse-args (cdr args) (put opts "no-classes-jar" t)))
     ((equal (car args) "--dry-run") (parse-args (cdr args) (put opts "dry-run" t)))
     ((equal (car args) "--plan-only") (parse-args (cdr args) (put opts "plan-only" t)))
     ((s/starts-with (car args) "--")
      (let ((k (sub (car args) 2 (len (car args)))))
        (cond
          ((not (value-opt-p k)) (cons 'err (cat "unknown option: " (car args))))
-         ((or (null (cdr args)) (s/starts-with (cadr args) "--"))
-          (cons 'err (cat "missing value for " (car args))))
+         ((or (null (cdr args)) (s/starts-with (cadr args) "-"))
+          (cons 'err (cat "missing or invalid value for " (car args))))
          (t (parse-args (cdr (cdr args)) (put opts k (cadr args)))))))
     (t (cons 'err (cat "unexpected argument: " (car args))))))
+
+;; Validate the --out path so packaging never clobbers an existing directory or symlink.
+(def- validate-out-path ((out str) (name str)) -> (? str) !fs-ro
+  (let ((aar (if (s/ends-with out ".aar") out (sh/path-join out (cat name ".aar")))))
+    (cond
+      ((sh/symlink-p out) "--out must not be a symlink")
+      ((and (s/ends-with out ".aar") (sh/dir-p out))
+       "--out ends with .aar but already exists as a directory")
+      ((and (not (s/ends-with out ".aar")) (sh/exists-p out) (not (sh/dir-p out)))
+       "--out exists as a non-directory file (use a .aar suffix or a directory path)")
+      ((sh/symlink-p aar) "resolved .aar output path must not be a symlink")
+      ((sh/dir-p aar) "resolved .aar output path already exists as a directory")
+      (t nil))))
 
 ;; Validate all parsed options before invoking any compiler or tool; returns nil or an error string.
 (def- validate-opts ((opts (map str any))) -> (? str) !fs-ro
@@ -164,14 +179,15 @@
       ((not (pkg-valid-p pkg))
        "--package must match ^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)*$ with no JVM keyword segments")
       ((not (path-safe-p out)) "--out must be a non-empty path without '..' traversal")
+      ((not (null (validate-out-path out name))) (validate-out-path out name))
       ((eq (car (parse-abis abis)) 'err) (cdr (parse-abis abis)))
       ((fx< (parse-api api) 0) "--android-api must be an integer in 26..36")
       ((and (fx> (len pfx) 0) (not (c-prefix-valid-p pfx)))
        "--lib-prefix must be a valid ASCII C identifier")
       ((not (or (equal opt "O0") (equal opt "O1") (equal opt "O2")))
        "--opt-level must be O0, O1, or O2")
-      ((and (not (null gc)) (or (not (s/digits-p gc)) (fx<= (s/parse-uint gc) 0)))
-       "--gc-size must be a positive integer byte count")
+      ((and (not (null gc)) (or (not (s/digits-p gc)) (fx> (len gc) 15) (fx<= (s/parse-uint gc) 0)))
+       "--gc-size must be a positive integer byte count (<= 15 digits)")
       ((and (not (null gr)) (not (path-safe-p gr)))
        "--emit-gradle must be a safe path without '..' traversal")
       ((and (not (null src)) (not (path-safe-p src)))
@@ -371,7 +387,7 @@
 ;; Sanitize a C parameter name so it never collides with Java/Kotlin keywords or JNI locals.
 (def- safe-param-name ((nm str) (idx i64)) -> str
   (if (or (jvm-keyword-p nm) (equal nm "env") (equal nm "cls") (equal nm "thiz") (equal nm "_ret")
-          (s/starts-with nm "c_"))
+          (equal nm "_ok") (equal nm "ret") (s/starts-with nm "c_"))
     (cat "p_" nm "_" (str idx))
     nm))
 
@@ -384,15 +400,21 @@
            (nm (if (has seen nm0) (cat nm0 "_" (str idx)) nm0)))
       (sanitize-params-loop (cdr ps) (fx+ idx 1) (put seen nm t) (cons (cons pty nm) acc)))))
 
-;; Build the initial reserved Java/Kotlin method name set for the class lifecycle methods.
-(def- reserved-methods () -> (map str bool)
-  (put (put (put (put (put (put (put (map) "abiVersion" t) "init" t) "threadDetach" t)
-                 "shutdown" t) "lastError" t) "checkError" t) "close" t))
+;; Insert every string in xs into map m with value t.
+(def- str-set-of ((xs (list str)) (m (map str bool))) -> (map str bool)
+  (if (null xs) m (str-set-of (cdr xs) (put m (car xs) t))))
 
-;; Build the initial reserved JNI native method name set for the 5 lifecycle JNI bindings.
+;; Build the initial reserved Java/Kotlin method name set (lifecycle + java.lang.Object methods).
+(def- reserved-methods () -> (map str bool)
+  (str-set-of (list "abiVersion" "init" "threadDetach" "shutdown" "lastError" "checkError" "close" "toUtf8Bytes"
+                    "hashCode" "toString" "getClass" "notify" "notifyAll" "wait" "equals" "clone" "finalize")
+              (map)))
+
+;; Build the initial reserved JNI native method name set for the lifecycle JNI bindings.
 (def- reserved-natives () -> (map str bool)
-  (put (put (put (put (put (map) "nativeAbiVersion" t) "nativeInit" t) "nativeThreadDetach" t)
-            "nativeShutdown" t) "nativeLastError" t))
+  (str-set-of (list "nativeAbiVersion" "nativeInit" "nativeThreadDetach" "nativeShutdown"
+                    "nativeLastError" "nativeLastErrorBytes")
+              (map)))
 
 ;; Attach method/JNI names and fail closed on any Java/Kotlin or JNI symbol collision.
 (def- bind-methods-loop ((decls (list any)) (pkg str) (cls str) (mseen (map str bool))
@@ -419,7 +441,7 @@
 
 ;; ---- Type Mapping Helpers ----
 
-;; Map a C99 type to its JNI C type spelling.
+;; Map a C99 type to its JNI C type spelling (const char * crosses as true UTF-8 jbyteArray).
 (def- c99-to-jni ((ty str)) -> str
   (cond
     ((or (equal ty "int64_t") (equal ty "uint64_t") (equal ty "void *")) "jlong")
@@ -427,11 +449,11 @@
     ((equal ty "double") "jdouble")
     ((equal ty "float") "jfloat")
     ((equal ty "bool") "jboolean")
-    ((equal ty "const char *") "jstring")
+    ((equal ty "const char *") "jbyteArray")
     ((equal ty "void") "void")
     (t "jlong")))
 
-;; Map a C99 type to its Java type spelling.
+;; Map a C99 type to its public Java type spelling.
 (def- c99-to-java ((ty str)) -> str
   (cond
     ((or (equal ty "int64_t") (equal ty "uint64_t") (equal ty "void *")) "long")
@@ -443,7 +465,11 @@
     ((equal ty "void") "void")
     (t "long")))
 
-;; Map a C99 type to its Kotlin type spelling (const char * accepts nullable String?).
+;; Map a C99 type to its private Java native JNI parameter type spelling.
+(def- c99-to-java-native ((ty str)) -> str
+  (if (equal ty "const char *") "byte[]" (c99-to-java ty)))
+
+;; Map a C99 type to its public Kotlin type spelling (const char * accepts nullable String?).
 (def- c99-to-kotlin ((ty str)) -> str
   (cond
     ((or (equal ty "int64_t") (equal ty "uint64_t") (equal ty "void *")) "Long")
@@ -455,6 +481,10 @@
     ((equal ty "void") "Unit")
     (t "Long")))
 
+;; Map a C99 type to its private Kotlin external JNI parameter type spelling.
+(def- c99-to-kotlin-native ((ty str)) -> str
+  (if (equal ty "const char *") "ByteArray?" (c99-to-kotlin ty)))
+
 ;; ---- JNI C99 Bridge Codegen ----
 
 ;; Return t when any parameter in ps has C99 type "const char *".
@@ -464,38 +494,81 @@
     ((equal (car (car ps)) "const char *") t)
     (t (has-cstr-param-p (cdr ps)))))
 
+;; Return t when any bound export in bs takes a "const char *" parameter.
+(def- has-any-cstr-p ((bs (list any))) -> bool
+  (cond
+    ((null bs) nil)
+    ((has-cstr-param-p (nth 2 (car bs))) t)
+    (t (has-any-cstr-p (cdr bs)))))
+
 ;; Format JNI C parameter declarations appended after "(JNIEnv *env, jclass cls".
 (def- jni-c-params ((ps (list (pair str str))) (acc str)) -> str
   (if (null ps)
     acc
     (jni-c-params (cdr ps) (cat acc ", " (c99-to-jni (car (car ps))) " " (cdr (car ps))))))
 
-;; Emit GetStringUTFChars acquisition statements for every const char * parameter.
-(def- jni-str-acquire ((ps (list (pair str str))) (acc str)) -> str
+;; Emit NULL-initialized C string buffer declarations for every const char * parameter.
+(def- jni-str-decls ((ps (list (pair str str))) (acc str)) -> str
   (if (null ps)
     acc
     (let ((pty (car (car ps)))
           (pnm (cdr (car ps))))
       (if (equal pty "const char *")
-        (jni-str-acquire (cdr ps)
-          (cat acc "  const char *c_" pnm " = NULL;\n"
-               "  if (" pnm " != NULL) {\n"
-               "    c_" pnm " = (*env)->GetStringUTFChars(env, " pnm ", NULL);\n"
-               "  }\n"))
-        (jni-str-acquire (cdr ps) acc)))))
+        (jni-str-decls (cdr ps) (cat acc "  char *c_" pnm " = NULL;\n"))
+        (jni-str-decls (cdr ps) acc)))))
 
-;; Emit ReleaseStringUTFChars cleanup statements in reverse order for every const char * parameter.
-(def- jni-str-release ((ps (list (pair str str))) (acc str)) -> str
+;; Emit checked UTF-8 byte-array copy statements, short-circuiting on any pending JNI exception.
+(def- jni-str-acquire ((ps (list (pair str str))) (first bool) (acc str)) -> str
   (if (null ps)
     acc
     (let ((pty (car (car ps)))
           (pnm (cdr (car ps))))
       (if (equal pty "const char *")
-        (jni-str-release (cdr ps)
-          (cat "  if (c_" pnm " != NULL) {\n"
-               "    (*env)->ReleaseStringUTFChars(env, " pnm ", c_" pnm ");\n"
-               "  }\n" acc))
-        (jni-str-release (cdr ps) acc)))))
+        (let ((stmt (if first
+                      (cat "  c_" pnm " = alien_jni_dup_utf8(env, " pnm ", &_ok);\n")
+                      (cat "  if (_ok) {\n    c_" pnm " = alien_jni_dup_utf8(env, " pnm ", &_ok);\n  }\n"))))
+          (jni-str-acquire (cdr ps) nil (cat acc stmt)))
+        (jni-str-acquire (cdr ps) first acc)))))
+
+;; Emit free() cleanup statements in reverse order for every const char * parameter.
+(def- jni-str-release ((ps (list (pair str str))) (indent str) (acc str)) -> str
+  (if (null ps)
+    acc
+    (let ((pty (car (car ps)))
+          (pnm (cdr (car ps))))
+      (if (equal pty "const char *")
+        (jni-str-release (cdr ps) indent (cat indent "free(c_" pnm ");\n" acc))
+        (jni-str-release (cdr ps) indent acc)))))
+
+;; Return the default C return statement used when bailing out on a pending JNI exception.
+(def- jni-c-default-ret ((rty str)) -> str
+  (cond
+    ((equal rty "void") "    return;\n")
+    ((equal rty "bool") "    return JNI_FALSE;\n")
+    ((equal rty "double") "    return 0.0;\n")
+    ((equal rty "float") "    return 0.0f;\n")
+    (t "    return 0;\n")))
+
+;; Emit the static helper copying a true UTF-8 jbyteArray into a NUL-terminated heap buffer.
+(def- gen-jni-utf8-helper () -> str
+  (cat "static char *alien_jni_dup_utf8(JNIEnv *env, jbyteArray arr, int *ok) {\n"
+       "  if (arr == NULL) {\n    return NULL;\n  }\n"
+       "  jsize n = (*env)->GetArrayLength(env, arr);\n"
+       "  if ((*env)->ExceptionCheck(env)) {\n    *ok = 0;\n    return NULL;\n  }\n"
+       "  char *buf = (char *)malloc((size_t)n + 1u);\n"
+       "  if (buf == NULL) {\n"
+       "    jclass oom = (*env)->FindClass(env, \"java/lang/OutOfMemoryError\");\n"
+       "    if (oom != NULL) {\n"
+       "      (*env)->ThrowNew(env, oom, \"native UTF-8 buffer allocation failed\");\n"
+       "    }\n"
+       "    *ok = 0;\n    return NULL;\n  }\n"
+       "  if (n > 0) {\n"
+       "    (*env)->GetByteArrayRegion(env, arr, 0, n, (jbyte *)buf);\n"
+       "    if ((*env)->ExceptionCheck(env)) {\n"
+       "      free(buf);\n      *ok = 0;\n      return NULL;\n    }\n"
+       "  }\n"
+       "  buf[n] = '\\0';\n"
+       "  return buf;\n}\n\n"))
 
 ;; Format one C99 argument expression passed from JNI into the Alien export-c function.
 (def- jni-c-arg ((pty str) (pnm str)) -> str
@@ -528,14 +601,24 @@
          (jret (c99-to-jni rty))
          (uses-env (has-cstr-param-p ps))
          (unused (if uses-env "  (void)cls;\n" "  (void)env;\n  (void)cls;\n"))
+         (acq (if uses-env
+                (cat "  int _ok = 1;\n"
+                     (jni-str-decls ps "")
+                     (jni-str-acquire ps t "")
+                     "  if (!_ok) {\n"
+                     (jni-str-release ps "    " "")
+                     (jni-c-default-ret rty)
+                     "  }\n")
+                ""))
+         (rel (if uses-env (jni-str-release ps "  " "") ""))
          (call-expr (cat csym "(" (jni-c-args ps nil) ")"))
          (call-stmt (if (equal rty "void")
                       (cat "  " call-expr ";\n")
                       (cat "  " rty (if (s/ends-with rty "*") "" " ") "_ret = " call-expr ";\n"))))
     (cat "JNIEXPORT " jret " JNICALL " jsym "(JNIEnv *env, jclass cls" (jni-c-params ps "") ") {\n"
-         unused (jni-str-acquire ps "") call-stmt (jni-str-release ps "") (jni-c-ret-stmt rty) "}\n\n")))
+         unused acq call-stmt rel (jni-c-ret-stmt rty) "}\n\n")))
 
-;; Emit the 5 dedicated JNI C99 lifecycle bridge functions.
+;; Emit the 5 dedicated JNI C99 lifecycle bridge functions (lastError returns raw UTF-8 bytes).
 (def- gen-jni-lifecycle ((pkg str) (cls str) (pfx str)) -> str
   (cat "JNIEXPORT jlong JNICALL " (jni-sym pkg cls "nativeAbiVersion") "(JNIEnv *env, jclass cls) {\n"
        "  (void)env;\n  (void)cls;\n  return (jlong)" pfx "alien_abi_version();\n}\n\n"
@@ -545,9 +628,15 @@
        "  (void)env;\n  (void)cls;\n  return (jint)" pfx "alien_lib_thread_detach();\n}\n\n"
        "JNIEXPORT jint JNICALL " (jni-sym pkg cls "nativeShutdown") "(JNIEnv *env, jclass cls) {\n"
        "  (void)env;\n  (void)cls;\n  return (jint)" pfx "alien_lib_shutdown();\n}\n\n"
-       "JNIEXPORT jstring JNICALL " (jni-sym pkg cls "nativeLastError") "(JNIEnv *env, jclass cls) {\n"
+       "JNIEXPORT jbyteArray JNICALL " (jni-sym pkg cls "nativeLastErrorBytes") "(JNIEnv *env, jclass cls) {\n"
        "  (void)cls;\n  const char *msg = " pfx "alien_last_error();\n"
-       "  if (msg == NULL) {\n    return NULL;\n  }\n  return (*env)->NewStringUTF(env, msg);\n}\n\n"))
+       "  if (msg == NULL) {\n    return NULL;\n  }\n"
+       "  size_t n = strlen(msg);\n"
+       "  if (n > (size_t)INT32_MAX) {\n    n = (size_t)INT32_MAX;\n  }\n"
+       "  jbyteArray arr = (*env)->NewByteArray(env, (jsize)n);\n"
+       "  if (arr == NULL) {\n    return NULL;\n  }\n"
+       "  if (n > 0) {\n    (*env)->SetByteArrayRegion(env, arr, 0, (jsize)n, (const jbyte *)msg);\n  }\n"
+       "  return arr;\n}\n\n"))
 
 ;; Concatenate generated JNI C99 functions for all bound exports.
 (def- gen-jni-fns ((bs (list any)) (acc (list str))) -> str
@@ -557,23 +646,34 @@
 (def- gen-jni-c ((pkg str) (cls str) (lower str) (pfx str) (bs (list any))) -> str
   (cat "/* Auto-generated by build-android-aar.aln. Do not edit by hand. */\n"
        "#include <jni.h>\n#include <stdint.h>\n#include <stddef.h>\n#include <stdbool.h>\n"
+       "#include <stdlib.h>\n#include <string.h>\n"
        "#include \"" lower ".h\"\n\n"
+       (if (has-any-cstr-p bs) (gen-jni-utf8-helper) "")
        (gen-jni-lifecycle pkg cls pfx)
        (gen-jni-fns bs nil)))
 
 ;; ---- Java & Kotlin Wrapper Codegen ----
 
-;; Format a Java parameter declaration list.
+;; Format a public Java parameter declaration list.
 (def- java-params ((ps (list (pair str str))) (acc (list str))) -> str
   (if (null ps)
     (string-join (reverse acc) ", ")
     (java-params (cdr ps) (cons (cat (c99-to-java (car (car ps))) " " (cdr (car ps))) acc))))
 
-;; Format a comma-separated list of parameter names for forwarding calls.
-(def- param-names ((ps (list (pair str str))) (acc (list str))) -> str
+;; Format a private Java native JNI parameter declaration list.
+(def- java-native-params ((ps (list (pair str str))) (acc (list str))) -> str
   (if (null ps)
     (string-join (reverse acc) ", ")
-    (param-names (cdr ps) (cons (cdr (car ps)) acc))))
+    (java-native-params (cdr ps) (cons (cat (c99-to-java-native (car (car ps))) " " (cdr (car ps))) acc))))
+
+;; Format forwarding arguments from public Java/Kotlin wrapper methods into native JNI methods.
+(def- forward-args ((ps (list (pair str str))) (acc (list str))) -> str
+  (if (null ps)
+    (string-join (reverse acc) ", ")
+    (let ((pty (car (car ps)))
+          (pnm (cdr (car ps))))
+      (forward-args (cdr ps)
+        (cons (if (equal pty "const char *") (cat "toUtf8Bytes(" pnm ")") pnm) acc)))))
 
 ;; Emit private static native declarations for Java.
 (def- gen-java-natives ((bs (list any)) (acc (list str))) -> str
@@ -582,9 +682,9 @@
     (let ((b (car bs)))
       (gen-java-natives (cdr bs)
         (cons (cat "  private static native " (c99-to-java (nth 1 b)) " " (nth 4 b)
-                   "(" (java-params (nth 2 b) nil) ");\n") acc)))))
+                   "(" (java-native-params (nth 2 b) nil) ");\n") acc)))))
 
-;; Emit public static Java wrapper methods for all bound exports.
+;; Emit public static Java wrapper methods that call checkError() after every native export call.
 (def- gen-java-methods ((bs (list any)) (acc (list str))) -> str
   (if (null bs)
     (string-join (reverse acc) "")
@@ -592,41 +692,71 @@
            (rty (nth 1 b))
            (jret (c99-to-java rty))
            (ps (nth 2 b))
-           (call (cat (nth 4 b) "(" (param-names ps nil) ")"))
-           (body (if (equal rty "void") (cat "    " call ";\n") (cat "    return " call ";\n"))))
+           (call (cat (nth 4 b) "(" (forward-args ps nil) ")"))
+           (body (if (equal rty "void")
+                   (cat "    " call ";\n    checkError();\n")
+                   (cat "    " jret " ret = " call ";\n    checkError();\n    return ret;\n"))))
       (gen-java-methods (cdr bs)
         (cons (cat "\n  public static " jret " " (nth 3 b) "(" (java-params ps nil) ") {\n" body "  }\n") acc)))))
 
-;; Generate the complete Java wrapper class with AutoCloseable lifecycle and typed methods.
+;; Generate the complete Java wrapper class with AutoCloseable lifecycle, UTF-8 bridging, and error checks.
 (def- gen-java ((pkg str) (cls str) (lower str) (bs (list any))) -> str
-  (cat "/* Auto-generated by build-android-aar.aln. Do not edit by hand. */\n"
+  (cat "/* Auto-generated by build-android-aar.aln. Do not edit by hand.\n"
+       " * Lifecycle (init/shutdown/close) is process-global for lib" lower ".so.\n"
+       " * Exported methods invoke checkError() and throw IllegalStateException on Alien faults.\n"
+       " * Full 64-bit c-ptr/i64/u64 values require Alien 'any' (untyped/BigInt); i64/int enforces 61-bit range.\n"
+       " */\n"
        "package " pkg ";\n\n"
+       "import java.nio.charset.StandardCharsets;\n\n"
        "public final class " cls " implements AutoCloseable {\n"
        "  static {\n    System.loadLibrary(\"" lower "\");\n  }\n\n"
        "  private static native long nativeAbiVersion();\n"
        "  private static native int nativeInit();\n"
        "  private static native int nativeThreadDetach();\n"
        "  private static native int nativeShutdown();\n"
-       "  private static native String nativeLastError();\n"
+       "  private static native byte[] nativeLastErrorBytes();\n"
        (gen-java-natives bs nil)
        "\n  public " cls "() {}\n\n"
+       "  private static byte[] toUtf8Bytes(String s) {\n"
+       "    if (s == null) {\n      return null;\n    }\n"
+       "    if (s.indexOf('\\0') >= 0) {\n"
+       "      throw new IllegalArgumentException(\"C string argument must not contain NUL byte\");\n"
+       "    }\n"
+       "    return s.getBytes(StandardCharsets.UTF_8);\n"
+       "  }\n\n"
        "  public static long abiVersion() { return nativeAbiVersion(); }\n"
        "  public static int init() { return nativeInit(); }\n"
        "  public static int threadDetach() { return nativeThreadDetach(); }\n"
-       "  public static int shutdown() { return nativeShutdown(); }\n"
-       "  public static String lastError() { return nativeLastError(); }\n\n"
+       "  public static int shutdown() { return nativeShutdown(); }\n\n"
+       "  public static String lastError() {\n"
+       "    byte[] raw = nativeLastErrorBytes();\n"
+       "    if (raw == null) {\n      return null;\n    }\n"
+       "    int end = raw.length;\n"
+       "    while (end > 0 && (raw[end - 1] == '\\n' || raw[end - 1] == '\\r')) {\n"
+       "      end--;\n    }\n"
+       "    return new String(raw, 0, end, StandardCharsets.UTF_8);\n"
+       "  }\n\n"
        "  public static void checkError() {\n"
-       "    String err = nativeLastError();\n"
+       "    String err = lastError();\n"
        "    if (err != null) {\n      throw new IllegalStateException(err);\n    }\n  }\n\n"
-       "  @Override\n  public void close() {\n    shutdown();\n  }\n"
+       "  @Override\n  public void close() {\n"
+       "    threadDetach();\n"
+       "    int rc = shutdown();\n"
+       "    if (rc != 0) {\n      throw new IllegalStateException(\"shutdown failed: \" + rc);\n    }\n  }\n"
        (gen-java-methods bs nil)
        "}\n"))
 
-;; Format a Kotlin parameter declaration list.
+;; Format a public Kotlin parameter declaration list.
 (def- kotlin-params ((ps (list (pair str str))) (acc (list str))) -> str
   (if (null ps)
     (string-join (reverse acc) ", ")
     (kotlin-params (cdr ps) (cons (cat (cdr (car ps)) ": " (c99-to-kotlin (car (car ps)))) acc))))
+
+;; Format a private Kotlin external JNI parameter declaration list.
+(def- kotlin-native-params ((ps (list (pair str str))) (acc (list str))) -> str
+  (if (null ps)
+    (string-join (reverse acc) ", ")
+    (kotlin-native-params (cdr ps) (cons (cat (cdr (car ps)) ": " (c99-to-kotlin-native (car (car ps)))) acc))))
 
 ;; Emit @JvmStatic private external fun declarations for Kotlin companion object.
 (def- gen-kotlin-natives ((bs (list any)) (acc (list str))) -> str
@@ -635,52 +765,86 @@
     (let ((b (car bs)))
       (gen-kotlin-natives (cdr bs)
         (cons (cat "        @JvmStatic private external fun " (nth 4 b)
-                   "(" (kotlin-params (nth 2 b) nil) "): " (c99-to-kotlin (nth 1 b)) "\n") acc)))))
+                   "(" (kotlin-native-params (nth 2 b) nil) "): " (c99-to-kotlin (nth 1 b)) "\n") acc)))))
 
-;; Emit @JvmStatic public Kotlin wrapper functions for all bound exports.
+;; Emit @JvmStatic public Kotlin wrapper functions that call checkError() after every native call.
 (def- gen-kotlin-methods ((bs (list any)) (acc (list str))) -> str
   (if (null bs)
     (string-join (reverse acc) "")
-    (let ((b (car bs)))
+    (let* ((b (car bs))
+           (rty (nth 1 b))
+           (kret (c99-to-kotlin rty))
+           (ps (nth 2 b))
+           (call (cat (nth 4 b) "(" (forward-args ps nil) ")"))
+           (body (if (equal rty "void")
+                   (cat "            " call "\n            checkError()\n")
+                   (cat "            val ret = " call "\n            checkError()\n            return ret\n"))))
       (gen-kotlin-methods (cdr bs)
-        (cons (cat "\n        @JvmStatic fun " (nth 3 b) "(" (kotlin-params (nth 2 b) nil) "): "
-                   (c99-to-kotlin (nth 1 b)) " = " (nth 4 b) "(" (param-names (nth 2 b) nil) ")\n") acc)))))
+        (cons (cat "\n        @JvmStatic fun " (nth 3 b) "(" (kotlin-params ps nil) "): " kret " {\n"
+                   body "        }\n") acc)))))
 
-;; Generate the complete Kotlin wrapper class with AutoCloseable lifecycle and typed companion methods.
+;; Generate the complete Kotlin wrapper class with AutoCloseable lifecycle, UTF-8 bridging, and error checks.
 (def- gen-kotlin ((pkg str) (cls str) (lower str) (bs (list any))) -> str
   (cat "// Auto-generated by build-android-aar.aln. Do not edit by hand.\n"
+       "// Lifecycle (init/shutdown/close) is process-global for lib" lower ".so.\n"
+       "// Exported methods invoke checkError() and throw IllegalStateException on Alien faults.\n"
+       "// Full 64-bit c-ptr/i64/u64 values require Alien 'any' (untyped/BigInt); i64/int enforces 61-bit range.\n"
        "package " pkg "\n\n"
-       "import java.lang.AutoCloseable\n\n"
+       "import java.lang.AutoCloseable\n"
+       "import java.nio.charset.StandardCharsets\n\n"
        "class " cls " : AutoCloseable {\n"
-       "    override fun close() {\n        shutdown()\n    }\n\n"
+       "    override fun close() {\n"
+       "        threadDetach()\n"
+       "        val rc = shutdown()\n"
+       "        if (rc != 0) {\n            throw IllegalStateException(\"shutdown failed: $rc\")\n        }\n"
+       "    }\n\n"
        "    companion object {\n"
        "        init {\n            System.loadLibrary(\"" lower "\")\n        }\n\n"
        "        @JvmStatic private external fun nativeAbiVersion(): Long\n"
        "        @JvmStatic private external fun nativeInit(): Int\n"
        "        @JvmStatic private external fun nativeThreadDetach(): Int\n"
        "        @JvmStatic private external fun nativeShutdown(): Int\n"
-       "        @JvmStatic private external fun nativeLastError(): String?\n"
+       "        @JvmStatic private external fun nativeLastErrorBytes(): ByteArray?\n"
        (gen-kotlin-natives bs nil)
-       "\n        @JvmStatic fun abiVersion(): Long = nativeAbiVersion()\n"
+       "\n        private fun toUtf8Bytes(s: String?): ByteArray? {\n"
+       "            if (s == null) return null\n"
+       "            if (s.indexOf('\\u0000') >= 0) {\n"
+       "                throw IllegalArgumentException(\"C string argument must not contain NUL byte\")\n"
+       "            }\n"
+       "            return s.toByteArray(StandardCharsets.UTF_8)\n"
+       "        }\n\n"
+       "        @JvmStatic fun abiVersion(): Long = nativeAbiVersion()\n"
        "        @JvmStatic fun init(): Int = nativeInit()\n"
        "        @JvmStatic fun threadDetach(): Int = nativeThreadDetach()\n"
-       "        @JvmStatic fun shutdown(): Int = nativeShutdown()\n"
-       "        @JvmStatic fun lastError(): String? = nativeLastError()\n\n"
+       "        @JvmStatic fun shutdown(): Int = nativeShutdown()\n\n"
+       "        @JvmStatic fun lastError(): String? {\n"
+       "            val raw = nativeLastErrorBytes() ?: return null\n"
+       "            var end = raw.size\n"
+       "            while (end > 0 && (raw[end - 1] == '\\n'.code.toByte() || raw[end - 1] == '\\r'.code.toByte())) {\n"
+       "                end--\n"
+       "            }\n"
+       "            return String(raw, 0, end, StandardCharsets.UTF_8)\n"
+       "        }\n\n"
        "        @JvmStatic\n        fun checkError() {\n"
-       "            val err = nativeLastError()\n"
+       "            val err = lastError()\n"
        "            if (err != null) {\n                throw IllegalStateException(err)\n            }\n        }\n"
        (gen-kotlin-methods bs nil)
        "    }\n}\n"))
 
 ;; ---- Manifest, ProGuard & Gradle File Generators ----
 
-;; Generate a valid AndroidManifest.xml with package and minSdkVersion.
+;; Generate a valid AndroidManifest.xml with package and minSdkVersion for the .aar root.
 (def- gen-manifest ((pkg str) (api i64)) -> str
   (cat "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
        "<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\"\n"
        "    package=\"" pkg "\">\n"
        "    <uses-sdk android:minSdkVersion=\"" (str api) "\" />\n"
        "</manifest>\n"))
+
+;; Generate a minimal AGP 8.x-valid AndroidManifest.xml for --emit-gradle (namespace/minSdk live in build.gradle.kts).
+(def- gen-gradle-manifest () -> str
+  (cat "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+       "<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\" />\n"))
 
 ;; Generate proguard.txt keeping the wrapper class and all native JNI methods.
 (def- gen-proguard ((pkg str) (cls str)) -> str
@@ -690,24 +854,43 @@
 
 ;; Generate build.gradle.kts for an Android library module emitted via --emit-gradle.
 (def- gen-gradle-kts ((pkg str) (api i64)) -> str
-  (cat "plugins {\n"
-       "    id(\"com.android.library\") version \"8.5.2\"\n"
-       "    id(\"org.jetbrains.kotlin.android\") version \"1.9.25\"\n"
-       "}\n\n"
-       "android {\n"
-       "    namespace = \"" pkg "\"\n"
-       "    compileSdk = 35\n\n"
-       "    defaultConfig {\n"
-       "        minSdk = " (str api) "\n"
-       "        consumerProguardFiles(\"consumer-rules.pro\")\n"
-       "    }\n\n"
-       "    compileOptions {\n"
-       "        sourceCompatibility = JavaVersion.VERSION_1_8\n"
-       "        targetCompatibility = JavaVersion.VERSION_1_8\n"
+  (let ((compile-sdk (if (fx> api 35) api 35)))
+    (cat "plugins {\n"
+         "    id(\"com.android.library\") version \"8.5.2\"\n"
+         "    id(\"org.jetbrains.kotlin.android\") version \"1.9.25\"\n"
+         "}\n\n"
+         "android {\n"
+         "    namespace = \"" pkg "\"\n"
+         "    compileSdk = " (str compile-sdk) "\n\n"
+         "    defaultConfig {\n"
+         "        minSdk = " (str api) "\n"
+         "        consumerProguardFiles(\"consumer-rules.pro\")\n"
+         "    }\n\n"
+         "    compileOptions {\n"
+         "        sourceCompatibility = JavaVersion.VERSION_1_8\n"
+         "        targetCompatibility = JavaVersion.VERSION_1_8\n"
+         "    }\n"
+         "    kotlinOptions {\n        jvmTarget = \"1.8\"\n    }\n"
+         "    packaging {\n        jniLibs {\n            useLegacyPackaging = false\n        }\n    }\n"
+         "}\n")))
+
+;; Generate settings.gradle.kts so the emitted Gradle module resolves plugins and dependencies cleanly.
+(def- gen-settings-gradle-kts ((lower str)) -> str
+  (cat "pluginManagement {\n"
+       "    repositories {\n"
+       "        google()\n"
+       "        mavenCentral()\n"
+       "        gradlePluginPortal()\n"
        "    }\n"
-       "    kotlinOptions {\n        jvmTarget = \"1.8\"\n    }\n"
-       "    packaging {\n        jniLibs {\n            useLegacyPackaging = false\n        }\n    }\n"
-       "}\n"))
+       "}\n\n"
+       "dependencyResolutionManagement {\n"
+       "    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)\n"
+       "    repositories {\n"
+       "        google()\n"
+       "        mavenCentral()\n"
+       "    }\n"
+       "}\n\n"
+       "rootProject.name = \"" lower "\"\n"))
 
 ;; Generate a concise README.md for an emitted Gradle Android library module.
 (def- gen-gradle-readme ((pkg str) (cls str) (lower str) (abis (list str)) (api i64)) -> str
@@ -780,16 +963,16 @@
     (cat "aarch64-linux-android" (str api) "-clang")
     (cat "x86_64-linux-android" (str api) "-clang")))
 
-;; Build the alien CLI argv to compile an Android --lib object (and optional header).
-(def- alien-compile-argv ((alien str) (opts (map str any)) (tgt str) (obj str) (hdr (? str))) -> (list str)
+;; Build the alien CLI argv to compile an Android --lib object (and optional header when acr is nil).
+(def- alien-compile-argv ((alien str) (opts (map str any)) (tgt str) (obj str) (hdr (? str)) (acr bool)) -> (list str)
   (let* ((opt (cat "-" (get-or opts "opt-level" "O2")))
          (base (list alien "--target" tgt "--lib" opt "--out-obj" obj))
-         (b1 (if (null hdr) base (append base (list "--emit-header" hdr))))
+         (b1 (if (or acr (null hdr)) base (append base (list "--emit-header" hdr))))
          (pfx (get opts "lib-prefix"))
          (b2 (if (and (stringp pfx) (fx> (len pfx) 0)) (append b1 (list "--lib-prefix" pfx)) b1))
          (gc (get opts "gc-size"))
          (b3 (if (stringp gc) (append b2 (list "--gc-size" gc)) b2))
-         (b4 (if (get opts "acr") (append b3 (list "--acr")) b3))
+         (b4 (if acr (append b3 (list "--acr")) b3))
          (ld (get opts "lib-dir"))
          (b5 (if (stringp ld) (append b4 (list "--lib-dir" ld)) b4)))
     (append b5 (list "--file" (get opts "file")))))
@@ -827,14 +1010,16 @@
   (let ((r (sh/exec-cmd (list (cat ndk-bin "/llvm-readelf") "-l" so-path) "")))
     (and (fx= (at r 0) 0) (check-load-align-loop (s/split-lines (at r 1)) 0))))
 
-;; Compile the Alien object (reusing arm64 probe obj when present) and link lib<lower>.so for one ABI.
+;; Compile the Alien object (reusing stock arm64 probe obj when present) and link lib<lower>.so for one ABI.
 (def- build-one-abi ((alien str) (ndk-bin str) (opts (map str any)) (abi str) (api i64)
                      (lower str) (work str) (arm64-obj str) (jni-c str) (aar-stage str)) -> (? str) (!io !fs !exec)
   (let* ((tgt (abi-to-alien-target abi))
-         (obj (if (equal abi "arm64-v8a") arm64-obj (sh/path-join work (cat abi ".o"))))
-         (rc (if (equal abi "arm64-v8a")
+         (acr-p (not (null (get opts "acr"))))
+         (reuse-p (and (equal abi "arm64-v8a") (fx> (len arm64-obj) 0)))
+         (obj (if reuse-p arm64-obj (sh/path-join work (cat abi ".o"))))
+         (rc (if reuse-p
                (vec 0 "" "")
-               (sh/exec-cmd (alien-compile-argv alien opts tgt obj nil) ""))))
+               (sh/exec-cmd (alien-compile-argv alien opts tgt obj nil acr-p) ""))))
     (if (not (fx= (at rc 0) 0))
       (cat "alien compile failed for " abi ": " (s/trim (cat (at rc 1) (at rc 2))))
       (let* ((so-dir (sh/path-join aar-stage (cat "jni/" abi)))
@@ -869,16 +1054,18 @@
 (def- empty-zip-bytes () -> str
   (s/hex-to-bytes "504b0506000000000000000000000000000000000000"))
 
-;; Compile <LibName>.java into classes.jar when javac and jar exist, else emit a valid empty jar.
-(def- build-classes-jar ((work str) (java-file str) (aar-stage str)) -> (? str) (!io !fs !exec)
+;; Compile <LibName>.java into classes.jar; fail closed if javac/jar are absent unless --no-classes-jar is set.
+(def- build-classes-jar ((work str) (java-file str) (aar-stage str) (no-classes-jar bool)) -> (? str) (!io !fs !exec)
   (let ((javac (sh/which "javac"))
         (jar (sh/which "jar"))
         (cjar (sh/path-join aar-stage "classes.jar")))
     (if (or (null javac) (null jar))
-      (progn
-        (write-file cjar (empty-zip-bytes))
-        (print "[SKIP] classes.jar compilation: javac/jar not found (wrote empty classes.jar)")
-        nil)
+      (if no-classes-jar
+        (progn
+          (write-file cjar (empty-zip-bytes))
+          (print "[SKIP] classes.jar compilation: javac/jar not found (--no-classes-jar; wrote empty classes.jar)")
+          nil)
+        "javac and jar are required to compile classes.jar (pass --no-classes-jar to emit an empty classes.jar)")
       (let* ((cdir (sh/path-join work "classes"))
              (_mk (sh/mkdir-p cdir))
              (rc (sh/exec-cmd (list javac "-source" "8" "-target" "8" "-d" cdir java-file) "")))
@@ -889,21 +1076,32 @@
               (cat "jar cf classes.jar failed: " (s/trim (cat (at rj 1) (at rj 2))))
               (progn (print "[OK] classes.jar compiled") nil))))))))
 
-;; Package the staged .aar directory into out-aar using jar or zip.
+;; Package the staged .aar directory into a sibling temp archive and atomically rename into out-aar.
 (def- package-aar ((aar-stage str) (out-aar str)) -> (? str) (!io !fs !exec)
-  (let* ((jar (sh/which "jar"))
-         (zip (sh/which "zip"))
-         (_mk (sh/mkdir-p (sh/dirname out-aar)))
-         (_rm (if (sh/exists-p out-aar) (sh/rm-rf out-aar) nil)))
-    (cond
-      ((not (null jar))
-       (let ((r (sh/exec-cmd (list jar "cfM" out-aar "-C" aar-stage ".") "")))
-         (if (fx= (at r 0) 0) nil (cat "jar cfM failed: " (s/trim (cat (at r 1) (at r 2)))))))
-      ((not (null zip))
-       (let* ((abs-out (sh/abs-path out-aar))
-              (r (sh/exec-in-dir aar-stage nil (list zip "-r" "-q" abs-out ".") "")))
-         (if (fx= (at r 0) 0) nil (cat "zip failed: " (s/trim (cat (at r 1) (at r 2)))))))
-      (t "neither jar nor zip found on PATH to package .aar archive"))))
+  (cond
+    ((sh/symlink-p out-aar) (cat "refusing to overwrite symlink output path: " out-aar))
+    ((sh/dir-p out-aar) (cat "refusing to overwrite directory output path: " out-aar))
+    (t
+     (let* ((jar (sh/which "jar"))
+            (zip (sh/which "zip"))
+            (_mk (sh/mkdir-p (sh/dirname out-aar)))
+            (tmp-aar (cat out-aar ".tmp." (sh/rand-hex 8)))
+            (pkg-err
+              (cond
+                ((not (null jar))
+                 (let ((r (sh/exec-cmd (list jar "cfM" tmp-aar "-C" aar-stage ".") "")))
+                   (if (fx= (at r 0) 0) nil (cat "jar cfM failed: " (s/trim (cat (at r 1) (at r 2)))))))
+                ((not (null zip))
+                 (let* ((abs-tmp (sh/abs-path tmp-aar))
+                        (r (sh/exec-in-dir aar-stage nil (list zip "-r" "-q" abs-tmp ".") "")))
+                   (if (fx= (at r 0) 0) nil (cat "zip failed: " (s/trim (cat (at r 1) (at r 2)))))))
+                (t "neither jar nor zip found on PATH to package .aar archive"))))
+       (cond
+         ((not (null pkg-err)) (progn (sh/rm-rf tmp-aar) pkg-err))
+         ((or (sh/symlink-p out-aar) (sh/dir-p out-aar))
+          (progn (sh/rm-rf tmp-aar) (cat "refusing to replace symlink or directory at: " out-aar)))
+         ((sys-rename tmp-aar out-aar) nil)
+         (t (progn (sh/rm-rf tmp-aar) (cat "failed to atomically move packaged archive into: " out-aar))))))))
 
 ;; Copy generated .h, JNI .c, .java, and .kt files into --emit-sources <dir>.
 (def- emit-sources-dir ((dir str) (lower str) (cls str) (hdr str) (jnic str) (jtxt str) (ktxt str)) -> bool (!io !fs)
@@ -929,7 +1127,7 @@
         (copy-gradle-libs (cdr abis) lower aar-stage gdir)
         nil))))
 
-;; Emit a self-contained Gradle Android library module into --emit-gradle <dir>.
+;; Emit a self-contained AGP 8.x Gradle Android library module into --emit-gradle <dir>.
 (def- emit-gradle-dir ((gdir str) (pkg str) (cls str) (lower str) (abis (list str)) (api i64)
                        (ktxt str) (aar-stage (? str))) -> bool (!io !fs !exec)
   (let* ((pkg-path (s/replace-all pkg "." "/"))
@@ -938,9 +1136,10 @@
     (if (not (and (sh/mkdir-p kt-dir) (sh/mkdir-p main-dir)))
       nil
       (progn
+        (write-file (sh/path-join gdir "settings.gradle.kts") (gen-settings-gradle-kts lower))
         (write-file (sh/path-join gdir "build.gradle.kts") (gen-gradle-kts pkg api))
         (write-file (sh/path-join gdir "consumer-rules.pro") (gen-proguard pkg cls))
-        (write-file (sh/path-join main-dir "AndroidManifest.xml") (gen-manifest pkg api))
+        (write-file (sh/path-join main-dir "AndroidManifest.xml") (gen-gradle-manifest))
         (write-file (sh/path-join kt-dir (cat cls ".kt")) ktxt)
         (write-file (sh/path-join gdir "README.md") (gen-gradle-readme pkg cls lower abis api))
         (let ((ok (if (null aar-stage) t (copy-gradle-libs abis lower aar-stage gdir))))
@@ -1012,7 +1211,7 @@
                   (abi-err (build-all-abis alien ndk-bin opts abis api lower work arm64-obj jni-c-path aar-stage)))
              (if (not (null abi-err))
                (progn (print-err (cat "error: " abi-err)) 1)
-               (let ((jar-err (build-classes-jar work java-path aar-stage)))
+               (let ((jar-err (build-classes-jar work java-path aar-stage (not (null (get opts "no-classes-jar"))))))
                  (if (not (null jar-err))
                    (progn (print-err (cat "error: " jar-err)) 1)
                    (let ((pkg-err (package-aar aar-stage out-aar)))
@@ -1025,7 +1224,7 @@
                              (print (cat "[OK] " out-aar))
                              0)))))))))))))))
 
-;; Compile header probe, parse C99 exports, and delegate to finish-build with temp-dir cleanup.
+;; Compile stock header probe, parse C99 exports, and delegate to finish-build with temp-dir cleanup.
 (def- run-build ((opts (map str any))) -> i64 (!io !fs !exec)
   (let* ((alien (find-alien opts))
          (cls (get opts "name"))
@@ -1033,15 +1232,17 @@
          (pkg (get opts "package"))
          (abis (cdr (parse-abis (get-or opts "abis" "arm64-v8a,x86_64"))))
          (api (parse-api (get-or opts "android-api" "26")))
-         (pfx (get-or opts "lib-prefix" "")))
+         (pfx (get-or opts "lib-prefix" ""))
+         (acr-p (not (null (get opts "acr")))))
     (if (null alien)
       (progn (print-err "error: alien CLI not found (pass --alien <path> or set ALIEN)") 1)
       (let ((work (sh/mktemp-dir "alien-aar-")))
         (if (null work)
           (progn (print-err "error: failed to create temporary working directory") 1)
-          (let* ((arm64-obj (sh/path-join work "arm64-v8a.o"))
+          (let* ((probe-obj (sh/path-join work (if acr-p "hdr_probe.o" "arm64-v8a.o")))
+                 (reuse-arm64 (if acr-p "" probe-obj))
                  (hdr-path (sh/path-join work (cat lower ".h")))
-                 (rc (sh/exec-cmd (alien-compile-argv alien opts "aarch64-linux-android" arm64-obj hdr-path) ""))
+                 (rc (sh/exec-cmd (alien-compile-argv alien opts "aarch64-linux-android" probe-obj hdr-path nil) ""))
                  (exit-code
                    (if (not (and (fx= (at rc 0) 0) (sh/file-p hdr-path)))
                      (progn (print-err (cat "error: alien header compile failed: " (s/trim (cat (at rc 1) (at rc 2))))) 1)
@@ -1052,7 +1253,7 @@
                          (let ((bound (bind-methods (cdr parsed) pkg cls)))
                            (if (eq (car bound) 'err)
                              (progn (print-err (cat "error: JNI binding failed: " (cdr bound))) 1)
-                             (finish-build alien opts abis api pkg cls lower pfx work arm64-obj hdr-text (cdr bound)))))))))
+                             (finish-build alien opts abis api pkg cls lower pfx work reuse-arm64 hdr-text (cdr bound)))))))))
             (sh/rm-rf work)
             exit-code))))))
 
