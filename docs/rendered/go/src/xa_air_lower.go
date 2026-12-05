@@ -3169,6 +3169,24 @@ func xaAirLRtBuiltinLo(hn any) any {
 		return []any{2, 2, "rt_ffi_read_f64", "ffi"}
 	} else if alEqual(hn, "ffi-write-f64") {
 		return []any{3, 3, "rt_ffi_write_f64", "ffi"}
+	} else if alEqual(hn, "ffi-read-u8") {
+		return []any{2, 2, "rt_ffi_read_u8", "ffi"}
+	} else if alEqual(hn, "ffi-write-u8") {
+		return []any{3, 3, "rt_ffi_write_u8", "ffi"}
+	} else if alEqual(hn, "ffi-memcpy") {
+		return []any{3, 3, "rt_ffi_memcpy", "ffi"}
+	} else if alEqual(hn, "ffi-memset") {
+		return []any{3, 3, "rt_ffi_memset", "ffi"}
+	} else if alEqual(hn, "ffi-read-f64-vec") {
+		return []any{2, 2, "rt_ffi_read_f64_vec", "ffi"}
+	} else if alEqual(hn, "ffi-read-f64-vec-into!") {
+		return []any{3, 3, "rt_ffi_read_f64_vec_into", "ffi"}
+	} else if alEqual(hn, "ffi-write-f64-vec") {
+		return []any{3, 3, "rt_ffi_write_f64_vec", "ffi"}
+	} else if alEqual(hn, "ffi-read-i64-vec") {
+		return []any{2, 2, "rt_ffi_read_i64_vec", "ffi"}
+	} else if alEqual(hn, "ffi-write-i64-vec") {
+		return []any{3, 3, "rt_ffi_write_i64_vec", "ffi"}
 	} else if alEqual(hn, "cli-args") {
 		return []any{0, 0, "rt_b_cli_args", "io"}
 	} else if alEqual(hn, "append-file") {

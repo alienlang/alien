@@ -962,6 +962,24 @@ def xa_builtin_info_ffi(name):
         return [2, "rt_ffi_read_f64", "rt_clo_ffi_read_f64"]
     elif al_equal(name, "ffi-write-f64"):
         return [3, "rt_ffi_write_f64", "rt_clo_ffi_write_f64"]
+    elif al_equal(name, "ffi-read-u8"):
+        return [2, "rt_ffi_read_u8", "rt_clo_ffi_read_u8"]
+    elif al_equal(name, "ffi-write-u8"):
+        return [3, "rt_ffi_write_u8", "rt_clo_ffi_write_u8"]
+    elif al_equal(name, "ffi-memcpy"):
+        return [3, "rt_ffi_memcpy", "rt_clo_ffi_memcpy"]
+    elif al_equal(name, "ffi-memset"):
+        return [3, "rt_ffi_memset", "rt_clo_ffi_memset"]
+    elif al_equal(name, "ffi-read-f64-vec"):
+        return [2, "rt_ffi_read_f64_vec", "rt_clo_ffi_read_f64_vec"]
+    elif al_equal(name, "ffi-read-f64-vec-into!"):
+        return [3, "rt_ffi_read_f64_vec_into", "rt_clo_ffi_read_f64_vec_into"]
+    elif al_equal(name, "ffi-write-f64-vec"):
+        return [3, "rt_ffi_write_f64_vec", "rt_clo_ffi_write_f64_vec"]
+    elif al_equal(name, "ffi-read-i64-vec"):
+        return [2, "rt_ffi_read_i64_vec", "rt_clo_ffi_read_i64_vec"]
+    elif al_equal(name, "ffi-write-i64-vec"):
+        return [3, "rt_ffi_write_i64_vec", "rt_clo_ffi_write_i64_vec"]
     else:
         return None
 
@@ -2886,12 +2904,12 @@ def xa_typ_builtin_ret_fix(hname, argc):
         else:
             return 0
     elif al_equal(argc, 2):
-        if al_truthy(xa_str_in(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref", "ffi-ptr-add", "ffi-read-i64")):
+        if al_truthy(xa_str_in(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref", "ffi-ptr-add", "ffi-read-i64", "ffi-read-u8")):
             return 1
         else:
             return 0
     elif al_equal(argc, 3):
-        if al_truthy(xa_str_in(hname, "string-find", "bytes-find-byte", "u8-vec-find", "ffi-write-bytes")):
+        if al_truthy(xa_str_in(hname, "string-find", "bytes-find-byte", "u8-vec-find", "ffi-write-bytes", "ffi-memcpy", "ffi-memset", "ffi-write-f64-vec", "ffi-write-i64-vec")):
             return 1
         else:
             return 0
@@ -2956,7 +2974,9 @@ def xa_typ_builtin_ret(hname, argc):
             elif ((al_equal(argc, 1) and al_equal(hname, "f64-vec-from-list")) or
                 (al_equal(argc, 2) and
                     al_truthy(xa_str_in(hname, "f64-vec-add", "f64-vec-mul", "f64-vec-scale"))) or
-                (al_equal(argc, 3) and al_truthy(xa_str_in(hname, "f64-vec-axpy", "f64-vec-set")))):
+                (al_equal(argc, 2) and al_equal(hname, "ffi-read-f64-vec")) or
+                (al_equal(argc, 3) and
+                    al_truthy(xa_str_in(hname, "f64-vec-axpy", "f64-vec-set", "ffi-read-f64-vec-into!")))):
                 return "f64-vec"
             elif ((al_equal(argc, 1) and al_equal(hname, "f32-vec-from-list")) or
                 (al_equal(argc, 2) and
@@ -2965,6 +2985,7 @@ def xa_typ_builtin_ret(hname, argc):
                 return "f32-vec"
             elif ((al_equal(argc, 2) and al_equal(hname, "i64-vec-make")) or
                 (al_equal(argc, 1) and al_equal(hname, "i64-vec-from-list")) or
+                (al_equal(argc, 2) and al_equal(hname, "ffi-read-i64-vec")) or
                 (al_equal(argc, 3) and al_equal(hname, "i64-vec-set"))):
                 return "i64-vec"
             elif ((al_equal(argc, 1) and al_equal(hname, "i32-vec-from-list")) or
@@ -17687,7 +17708,16 @@ def xa_op_required_cap(hname0):
                 al_equal(nm, "ffi-read-i64") or
                 al_equal(nm, "ffi-write-i64") or
                 al_equal(nm, "ffi-read-f64") or
-                al_equal(nm, "ffi-write-f64")):
+                al_equal(nm, "ffi-write-f64") or
+                al_equal(nm, "ffi-read-u8") or
+                al_equal(nm, "ffi-write-u8") or
+                al_equal(nm, "ffi-memcpy") or
+                al_equal(nm, "ffi-memset") or
+                al_equal(nm, "ffi-read-f64-vec") or
+                al_equal(nm, "ffi-read-f64-vec-into!") or
+                al_equal(nm, "ffi-write-f64-vec") or
+                al_equal(nm, "ffi-read-i64-vec") or
+                al_equal(nm, "ffi-write-i64-vec")):
                 return "ffi"
             else:
                 return None
