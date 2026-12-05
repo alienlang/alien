@@ -262,6 +262,7 @@ static int rt_alloc_slot_ex(RtState *st, RtDtype dt, int64_t numel, bool zero_in
             alloc_bytes = nbytes;
             st->arena_bind_ptr = NULL;
             st->arena_bind_nbytes = 0;
+            RT_ASAN_UNPOISON(host_ptr, nbytes);
             if (zero_init) memset(host_ptr, 0, nbytes);
             from_arena = true;
             st->arena_slot_reuses++;
@@ -317,6 +318,9 @@ static void rt_free_slot_idx(RtState *st, int slot) {
     else st->active_bytes = 0;
     /* CR1-W3 begin */
     if (s->arena_owned) {
+        if (s->host_ptr && s->nbytes > 0) {
+            RT_ASAN_POISON(s->host_ptr, s->nbytes);
+        }
         s->host_ptr = NULL;
         s->arena_owned = false;
         if (st->arena_live_slots > 0) st->arena_live_slots--;
@@ -2604,7 +2608,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
                  "cublas_calls=%" PRIu64 " last_batch_ms=%.6f "
                  "vram_free=%zu vram_total=%zu capturing=%d live_graphs=%d deterministic=%d cublas_workspaces=%d "
                  /* CR1-W3 begin */
-                 "host_allocs=%" PRIu64 " arena_slot_reuses=%" PRIu64 " "
+                 "host_allocs=%" PRIu64 " arena_slot_reuses=%" PRIu64 " arena_bytes=%zu "
                  /* CR1-W3 end */
                  /* CR1-W2 begin */
                  "cpu_threads=%d pool_threads=%d tbe_scratch_bytes=%zu session_dir=%s cache_dir=%s",
@@ -2625,7 +2629,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
                  vram_free, vram_total, st->cu.is_capturing ? 1 : 0, live_graphs,
                  st->deterministic ? 1 : 0, st->cublas.n_ws,
                  /* CR1-W3 begin */
-                 st->host_allocs, st->arena_slot_reuses,
+                 st->host_allocs, st->arena_slot_reuses, st->arena_total_bytes,
                  /* CR1-W3 end */
                  /* CR1-W2 begin */
                  rt_pool_default_threads(&st->pool), st->pool.initialized ? st->pool.nthreads : 0,

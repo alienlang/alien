@@ -98,18 +98,17 @@ def make_workload(model_name, mode, batch_size):
         bag_offs = [torch.arange(0, batch_size * bag_len, bag_len, dtype=torch.long) for _ in range(4)]
         targets = torch.randint(0, 2, (batch_size, 1), dtype=torch.float32)
 
+        opt = torch.optim.SGD(model.parameters(), lr=0.01, foreach=True)
+
         def fwd_fn(m):
             return m(dense_x, bag_vals, bag_offs)
 
         def train_fn(m):
+            opt.zero_grad(set_to_none=True)
             logits = m(dense_x, bag_vals, bag_offs)
             loss = F.binary_cross_entropy_with_logits(logits, targets)
             loss.backward()
-            with torch.no_grad():
-                for p in m.parameters():
-                    if p.grad is not None:
-                        p.sub_(0.01 * p.grad)
-                        p.grad = None
+            opt.step()
             return loss
 
         return model, fwd_fn if mode == "infer" else train_fn
@@ -119,21 +118,19 @@ def make_workload(model_name, mode, batch_size):
         x = torch.randn(batch_size, 128, dtype=torch.float32)
         t0 = torch.randint(0, 2, (batch_size, 1), dtype=torch.float32)
         t1 = torch.randint(0, 2, (batch_size, 1), dtype=torch.float32)
+        opt = torch.optim.SGD(model.parameters(), lr=0.01, foreach=True)
 
         def fwd_fn(m):
             outs = m(x)
             return outs[0] + outs[1]
 
         def train_fn(m):
+            opt.zero_grad(set_to_none=True)
             outs = m(x)
             loss = 0.5 * F.binary_cross_entropy_with_logits(outs[0], t0) + \
                    0.5 * F.binary_cross_entropy_with_logits(outs[1], t1)
             loss.backward()
-            with torch.no_grad():
-                for p in m.parameters():
-                    if p.grad is not None:
-                        p.sub_(0.01 * p.grad)
-                        p.grad = None
+            opt.step()
             return loss
 
         return model, fwd_fn if mode == "infer" else train_fn
@@ -142,19 +139,17 @@ def make_workload(model_name, mode, batch_size):
         model = DcnV2Bench()
         x = torch.randn(batch_size, 128, dtype=torch.float32)
         targets = torch.randint(0, 2, (batch_size, 1), dtype=torch.float32)
+        opt = torch.optim.SGD(model.parameters(), lr=0.01, foreach=True)
 
         def fwd_fn(m):
             return m(x)
 
         def train_fn(m):
+            opt.zero_grad(set_to_none=True)
             logits = m(x)
             loss = F.binary_cross_entropy_with_logits(logits, targets)
             loss.backward()
-            with torch.no_grad():
-                for p in m.parameters():
-                    if p.grad is not None:
-                        p.sub_(0.01 * p.grad)
-                        p.grad = None
+            opt.step()
             return loss
 
         return model, fwd_fn if mode == "infer" else train_fn
