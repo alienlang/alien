@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 1006 fns, 0 structs | 35 effectful]
+// [Alien pure view (js) | 1005 fns, 0 structs | 35 effectful]
 // effects: pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -10813,14 +10813,10 @@ function xanSEnrichNl(tids, allTids, terms, lom, him, st, done) {
 }
 
 /**
- * Polynomial equality shortcut over linear defs + mul terms (structural HAMT keys, zero string allocs!)
- * Collect opposite inequality pairs (l <= 0 and -l <= 0) representing exact linear equalities in the active set.
+ * Match normalized inequalities by coefficient direction. Dedup leaves at most one row per direction,
+ * so the constant need not be part of the key, but must be compared exactly before returning a pair.
  */
-function xanSFindLinDefs(act, seenMap) {
-  return xanSFindEqPairs(act, new Map(), null);
-}
-
-/** Hash-match opposing active inequalities (l and -l) to identify exact equalities in O(n). */
+// local
 /** @param {readonly unknown[]} act @param {XanAnyUMap} tbl @param {readonly unknown[]} eqs @returns {readonly unknown[]} */
 function xanSFindEqPairs(act, tbl, eqs) {
   if ((act === null)) {
@@ -10829,12 +10825,11 @@ function xanSFindEqPairs(act, tbl, eqs) {
     const it = head(act);
     const lin = tail(it);
     const csKey = xanSCsKey(tail(lin));
-    const oppKey = cons((0n - head(lin)), xanSCsOppositeKey(csKey));
-    const hit = tbl.get(oppKey);
-    if ((!(hit === null))) {
+    const hit = tbl.get(xanSCsOppositeKey(csKey));
+    if (((!(hit === null)) && ((head(lin) + head(tail(hit))) === 0n))) {
       return xanSFindEqPairs(tail(act), tbl, cons(cons(it, hit), eqs));
     } else {
-      return xanSFindEqPairs(tail(act), mapPut(tbl, cons(head(lin), csKey), it), eqs);
+      return xanSFindEqPairs(tail(act), mapPut(tbl, csKey, it), eqs);
     }
   }
 }
@@ -22461,33 +22456,45 @@ function xanStSolverKeys() {
   const wide = [cons(134217727n, 1n), cons(134217728n, -1n)];
   const hyps = [xanLinVar(0n), xanLinConst(7n), xanLinConst(8n)];
   const first = xanSLoadHyps(hyps, 0n, new Map(), null);
+  const large = 1152921504606846977n;
+  const pos = cons(0n, cons(large, mixed));
+  const neg = cons(1n, cons((0n - large), xanLinNegCoeffs(mixed, null)));
+  const loose = cons(1n, cons((-1n - large), tail(tail(neg))));
   return (
-    al_equal(xanSCsKey(unit), unit)
+    al_equal(xanSFindEqPairs([pos, neg], new Map(), null), [cons(neg, pos)])
       ? (
-        al_equal(xanSCsOppositeKey(xanSCsKey(unit)), [cons(vmax, -1n)])
+        (xanSFindEqPairs([pos, loose], new Map(), null) === null)
           ? (
-            al_eq(xanSCsKey(tail(xanLinVar(0n))), 0n)
+            al_equal(xanSCsKey(unit), unit)
               ? (
-                al_eq(xanSCsKey(tail(xanLinVarC(0n, -1n))), -1n)
+                al_equal(xanSCsOppositeKey(xanSCsKey(unit)), [cons(vmax, -1n)])
                   ? (
-                    al_equal(xanSCsOppositeKey(xanSCsKey(nonunit)), [cons(0n, -1152921504606846976n)])
+                    al_eq(xanSCsKey(tail(xanLinVar(0n))), 0n)
                       ? (
-                        al_eq(xanSCsOppositeKey(xanSCsKey(mixed)), xanSCsKey([cons(0n, 1n), cons(1n, -1n)]))
+                        al_eq(xanSCsKey(tail(xanLinVarC(0n, -1n))), -1n)
                           ? (
-                            al_eq(xanSCsOppositeKey(xanSCsKey(same)), xanSCsKey([cons(0n, 1n), cons(1n, 1n)]))
+                            al_equal(xanSCsOppositeKey(xanSCsKey(nonunit)), [cons(0n, -1152921504606846976n)])
                               ? (
-                                (!(al_eq(xanSCsKey(same), xanSCsKey(mixed))))
+                                al_eq(xanSCsOppositeKey(xanSCsKey(mixed)), xanSCsKey([cons(0n, 1n), cons(1n, -1n)]))
                                   ? (
-                                    numberp(xanSCsKey(edge))
+                                    al_eq(xanSCsOppositeKey(xanSCsKey(same)), xanSCsKey([cons(0n, 1n), cons(1n, 1n)]))
                                       ? (
-                                        al_equal(xanSCsKey(wide), wide)
+                                        (!(al_eq(xanSCsKey(same), xanSCsKey(mixed))))
                                           ? (
-                                            al_equal(xanSCsKey([cons(36028797018963968n, 1n)]), [cons(36028797018963968n, 1n)])
+                                            numberp(xanSCsKey(edge))
                                               ? (
-                                                al_eq(head(first), 1n)
+                                                al_equal(xanSCsKey(wide), wide)
                                                   ? (
-                                                    al_truthy(xanKCheckRefutation(hyps, null, null, new Map(), [sym("cg"), null, head(first)], 0n))
-                                                      ? xanStDirectCg()
+                                                    al_equal(xanSCsKey([cons(36028797018963968n, 1n)]), [cons(36028797018963968n, 1n)])
+                                                      ? (
+                                                        al_eq(head(first), 1n)
+                                                          ? (
+                                                            al_truthy(xanKCheckRefutation(hyps, null, null, new Map(), [sym("cg"), null, head(first)], 0n))
+                                                              ? xanStDirectCg()
+                                                              : null
+                                                          )
+                                                          : null
+                                                      )
                                                       : null
                                                   )
                                                   : null

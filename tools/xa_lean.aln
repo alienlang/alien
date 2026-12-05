@@ -14341,10 +14341,23 @@
 (def xal-translate-emit (mod-name defuns tdecls-ord laws def-map tenv)
   (xal-translate-emit-opts mod-name defuns tdecls-ord laws def-map tenv nil))
 
+;; Test for a possible normalizer target before rebuilding ordinary programs. Dotted and quoted data can
+;; trigger the slow path, but no match/recv-match head that the rewriter could visit is missed.
+(def- xal-mnorm-needed-p ((e any) (pending (list any))) -> bool
+  (cond
+    ((pairp e)
+     (let ((hd (car e)))
+       (or (eq hd 'match) (eq hd 'recv-match)
+           (if (pairp hd)
+             (xal-mnorm-needed-p hd (cons (cdr e) pending))
+             (xal-mnorm-needed-p (cdr e) pending)))))
+    ((null pending) nil)
+    (t (xal-mnorm-needed-p (car pending) (cdr pending)))))
+
 ;; End-to-end AST-to-Lean 4 pipeline with optional precompiled AlienPrelude import (for --self-test).
 (def xal-translate-program-opts (forms0 mod-name use-pre)
   (xal-let-ok-or xal-fail-mv4
-      ((nforms (xal-mnorm-eval forms0 nil))
+      ((nforms (if (xal-mnorm-needed-p forms0 nil) (xal-mnorm-eval forms0 nil) (cons t forms0)))
        (tforms (xal-t9c-desugar nforms))
        (mforms (xal-expand-modules tforms))
        (forms (xal-expand-thread-forms mforms))
