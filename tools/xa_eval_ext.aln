@@ -5178,6 +5178,10 @@
      (if (and (pairp args) (null (cdr args)))
        (values (car args) genv)
        (xae-raise "quote expects 1 arg")))
+    (ffi-callback
+     (xae-raise (cat "FFI error: cannot execute ffi-callback '"
+                     (if (and (pairp args) (symbolp (car args))) (str (car args)) "?")
+                     "' in alien-eval interpreter (static C callbacks are an opaque !ffi effect; compile with --out-obj)")))
     (let
      (if (or (not (pairp args)) (not (pairp (cdr args))))
        (xae-raise "Malformed let")
