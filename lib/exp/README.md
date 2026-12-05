@@ -1,6 +1,6 @@
 # Alien Experimental Library Tier (`lib/exp/`)
 
-Per Yariv's guidance (*"be wary of adding too many apis to stdlib. maybe add new apis that aren't super fundamental to some experimental package"*), `lib/exp/` provides an **opt-in experimental package tier** (12 top-level modules: 6 data/protocol/confinement modules below plus 6 scripting modules documented in [`SCRIPTING.md`](SCRIPTING.md), in addition to the `exp.ml.*` extension described below).
+Per Yariv's guidance (*"be wary of adding too many apis to stdlib. maybe add new apis that aren't super fundamental to some experimental package"*), `lib/exp/` provides an **opt-in experimental package tier** (13 top-level modules: 7 data/protocol/confinement modules below plus 6 scripting modules documented in [`SCRIPTING.md`](SCRIPTING.md), in addition to the `exp.ml.*` extension described below).
 
 ## Core Invariants
 
@@ -93,6 +93,15 @@ Pure, strict JSON-RPC 2.0 message parser, validator, and single-line encoder. Tr
   - `dispatch-frame`: `(dispatch-frame line handler)` parses and dispatches JSON-RPC frames to a handler callback.
 - **Single-Line Encoders**:
   - `encode-request`, `encode-notification`, `encode-result`, `encode-error`, `encode-error-data`, `encode-batch` (raising on invalid inputs) and non-raising `try-encode-request`, `try-encode-notification`, `try-encode-result`, `try-encode-error`, `try-encode-error-data`, `try-encode-batch`: emit clean single-line JSON-RPC 2.0 frames with zero unescaped newlines.
+
+### `exp.lsp` (`lib/exp/lsp.aln`)
+Pure core of the zero-dependency Alien language server; [`tools/scripts/alien-lsp.aln`](../../tools/scripts/alien-lsp.aln) is its imperative shell:
+- **Capabilities**: Pure, `--caps none --strict-types` compatible (imports only `result`, `exp.json_scan` and `exp.path`, which are strict-clean). The server never performs I/O: `server-handle` returns outgoing JSON bodies plus `Cmd` values (`CCheck`, `CFmt`, `CLoad`, `CExit`) that the shell executes and feeds back through `server-check-done`, `server-format-done` and `server-add-module`.
+- **Protocol**: strict JSON (`json-parse`/`json-encode` over the `Json` ADT: UTF-8 validated, unpaired surrogates and duplicate keys rejected, 64 nesting levels), `Content-Length` framing (`framer-*` for buffered input with resynchronization after malformed headers, `hdr-feed`/`hdr-resync` for line-driven input; bodies over 32 MiB and header blocks over 8 KiB are refused), and JSON-RPC 2.0 validation with `-32700`, `-32600`, `-32601`, `-32602` and LSP `-32002`/`-32803` errors. Batches are answered as one array.
+- **Positions and URIs**: `offset-to-pos`/`pos-to-offset` map byte offsets to UTF-8, UTF-16 or UTF-32 positions (lines end at `\n`, `\r\n` or `\r`; out-of-range positions clamp); `uri-to-path` accepts `file://` URIs with an empty or `localhost` authority and rejects remote hosts, queries, fragments, NUL, encoded `/`, malformed escapes, invalid UTF-8 and `.`/`..` segments.
+- **Indexing**: `read-source` is a position-tracking reader that mirrors `try-parse-lisp` (identical error texts, the same soft-error override rules) and recovers past errors; `index-source` extracts `def`, `def-`, `defun`, `defun-local`, `defmacro`, `struct` (with its generated names), `data` constructors, `type`, `extern-c`, `export-c`, `import` and `module` members with ranges, signatures, effects and `;;` docblocks, and reports any disagreement with `try-parse-lisp`.
+- **Features**: lifecycle, full and incremental `didChange`, `documentSymbol`, `workspace/symbol`, `hover` (docblocks, signatures, effects, locals and builtin docs, extended from `docs/api-reference.md` by `server-with-api-docs`), `definition` (current document, local binders and imported modules), `references`, `completion` (locals, definitions, `alias/name` imports, builtins, keywords), reader diagnostics and compiler diagnostics mapped from `alien --json` output, and formatting through alien-fmt.
+- **Shell**: run the compiled binary (`build/alien-run --build-only tools/scripts/alien-lsp.aln` prints its path) as the editor's server command; `alien-run` itself gives scripts an empty stdin. A pipe stdin is read exactly (headers with `read-line`, each body with `head -c N` on `/proc/<pid>/fd/0`); socket stdin falls back to line reads, so socketpair clients (VS Code, Neovim) launch `sh -c 'cat | exec "$0"' <binary>`. `--oneshot-index FILE`, `--replay FILE` and `--self-test` work through `alien-run`.
 
 ## Scripting Extensions (`SCRIPTING.md`)
 

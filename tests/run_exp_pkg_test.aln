@@ -1,13 +1,16 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths]   (default: all)
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp]   (default: all)
 ;;;   pkg   exp.json/exp.path/exp.jsonl and exp.sse/exp.jsonrpc suites (--caps none) + Lean 4 extraction of exp.path
 ;;;   fs    exp.fs_safe live suite and the round-18 exp.sh/exp.testkit fail-closed and env-order regressions
 ;;;   pure  exp.str/exp.sjson/exp.cli suite (--caps none), their raising-path regressions, the round-24
-;;;         exp.str/exp.bench typed-surface regressions, and the exp.prof profiler/flamegraph suite (--strict-types)
+;;;         exp.str/exp.bench typed-surface regressions, the exp.prof profiler/flamegraph suite (--strict-types), and
+;;;         the exp.lsp language-server suite (--strict-types --caps none; it also indexes bench/mini_alien.aln and
+;;;         lib/result.aln passed with --file-arg)
 ;;;   os    exp.sh/exp.bench/exp.testkit live suite (built ELF run with --call main; GC64K via --gc-size 65536)
 ;;;   fastpaths  cross-library regressions (tests/exp_lib_fastpaths_test.aln), plus atomic writes with a 255-byte
 ;;;         basename and the exp.fs_safe contract when CWD has been removed (-O1 and -O1 GC64K binaries).
+;;;   lsp   live JSON-RPC sessions of tools/scripts/alien-lsp.aln over piped stdio (tests/exp_lsp_e2e_test.aln, -O1/-O2)
 ;;; Every suite runs at -O1, -O2 and GC64K (-O1/-O2; os: the -O1 binary). [SKIP] lines printed by a suite
 ;;; (missing optional tools) are passed through and never counted as passes.
 
@@ -136,6 +139,16 @@
       (run-modes repo-dir alien label file extra marker (cdr modes)
                  (run-marker-check repo-dir (cat label " " (mode-label m)) argv nil marker tally)))))
 
+;; Like run-modes, but calls fn with trailing CLI arguments (such as --file-arg <path>) after --run fn.
+(def run-modes-call (repo-dir alien label file extra fn tail marker modes tally) (!io !exec)
+  (if (null modes)
+    tally
+    (let* ((m (car modes))
+           (argv (append (cons alien (mode-flags m))
+                         (append extra (append (list "--lib-dir" "lib" "--file" file "--run" fn) tail)))))
+      (run-modes-call repo-dir alien label file extra fn tail marker (cdr modes)
+                      (run-marker-check repo-dir (cat label " " (mode-label m)) argv nil marker tally)))))
+
 ;; The four standard test modes.
 (def all-modes ()
   (list 'o1 'o2 'o1gc 'o2gc))
@@ -193,6 +206,12 @@
       (list "--strict-types" "--caps" "none") "(t t t t t t t t t t)" (all-modes))
     (run-modes repo-dir alien "exp_prof --strict-types --caps none" "tests/exp_prof_test.aln"
       (list "--strict-types" "--caps" "none") "\"PROF_TESTS_PASSED " (all-modes))
+    (run-modes repo-dir alien "exp_lsp --strict-types --caps none" "tests/exp_lsp_test.aln"
+      (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-modes-call repo-dir alien "exp_lsp index-mini --strict-types --caps none" "tests/exp_lsp_test.aln"
+      (list "--strict-types" "--caps" "none") "index-mini" (list "--file-arg" "bench/mini_alien.aln") "ALL_TESTS_PASSED" (all-modes))
+    (run-modes-call repo-dir alien "exp_lsp index-result --strict-types --caps none" "tests/exp_lsp_test.aln"
+      (list "--strict-types" "--caps" "none") "index-result" (list "--file-arg" "lib/result.aln") "ALL_TESTS_PASSED" (all-modes))
     (run-reject-check repo-dir alien tmp-dir "rej_str_sortints_f64.aln"
       "exp.str/sort-ints rejects (list f64)"
       "(import exp.str :as s)\n(def main () (s/sort-ints (list 1.5 2.5)))\n"
@@ -209,6 +228,10 @@
       "macros/newtype rejects Wave-T9A builtin type param 'tuple'"
       "(import macros)\n(newtype (Box tuple) (list tuple))\n(def main () -> i64 0)\n"
       "newtype: invalid type parameter")))
+
+;; Section lsp: live end-to-end sessions of tools/scripts/alien-lsp.aln over piped stdio, from -O1 and -O2 drivers.
+(def run-lsp (repo-dir alien tally) (!io !exec)
+  (run-modes repo-dir alien "exp_lsp_e2e" "tests/exp_lsp_e2e_test.aln" nil "ALL_TESTS_PASSED" (list 'o1 'o2) tally))
 
 ;; /bin/sh harness: create dir $1, enter it, remove it, then exec $2 with the remaining arguments, so the program
 ;; starts in a deleted current directory (getcwd fails with ENOENT).
@@ -293,15 +316,16 @@
     (run-modes repo-dir alien "exp_sh --strict-types" "tests/exp_sh_strict_test.aln"
       (list "--strict-types") "ALL_TESTS_PASSED" (all-modes) t6)))
 
-;; Runs the requested section (all, pkg, fs, pure, os or fastpaths), returning the (pass . fail) tally.
+;; Runs the requested section (all, pkg, fs, pure, os, fastpaths or lsp), returning the (pass . fail) tally.
 (def run-suite (repo-dir alien tmp-dir section) (!io !fs !exec)
   (let* ((all-p (equal section "all"))
          (t0 (cons 0 0))
          (t1 (if (or all-p (equal section "pkg")) (run-pkg repo-dir alien tmp-dir t0) t0))
          (t2 (if (or all-p (equal section "fs")) (run-fs repo-dir alien t1) t1))
          (t3 (if (or all-p (equal section "pure")) (run-pure repo-dir alien tmp-dir t2) t2))
-         (t4 (if (or all-p (equal section "os")) (run-os repo-dir alien tmp-dir t3) t3)))
-    (if (or all-p (equal section "fastpaths")) (run-fastpaths repo-dir alien tmp-dir t4) t4)))
+         (t4 (if (or all-p (equal section "os")) (run-os repo-dir alien tmp-dir t3) t3))
+         (t5 (if (or all-p (equal section "fastpaths")) (run-fastpaths repo-dir alien tmp-dir t4) t4)))
+    (if (or all-p (equal section "lsp")) (run-lsp repo-dir alien t5) t5)))
 
 ;; Entry point locating alien, running the requested exp suite section, cleaning up temp files, and printing the summary.
 (def xa-cli-main () (!io !fs !exec)
@@ -309,9 +333,9 @@
          (section (if (pairp args) (car args) "all"))
          (repo-dir (resolve-repo-dir)))
     (cond
-      ((not (member section (list "all" "pkg" "fs" "pure" "os" "fastpaths")))
+      ((not (member section (list "all" "pkg" "fs" "pure" "os" "fastpaths" "lsp")))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths]")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp]")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn
