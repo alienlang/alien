@@ -6486,7 +6486,8 @@ func xaBeWasmGenInitProgram(topFn any, mc0 any) any {
 	return alCons([]any{"xa_init_program", nil, nil, xaBeWasmGenLocals(), a5}, mc3)
 }
 
-// Generate the one-time runtime initializer (TC, shadow stack, heap via rt_init_main_tc, program init).
+// Generate the one-time runtime initializer (TC, shadow stack, heap via rt_init_main_tc with the --gc-size nursery
+// recorded in mc, program init).
 func xaBeWasmGenRtInit(mc any) any {
 	tc := xaBeWasmTcBase()
 	a := func() any {
@@ -6531,7 +6532,7 @@ func xaBeWasmGenRtInit(mc any) any {
 		__th_39 := xaObjWasmGlobalSet(xaBeWasmGFp(), __th_38)
 		__th_40 := xaObjWasmI64Const(0, __th_39)
 		__th_41 := xaObjWasmI64Const(0, __th_40)
-		__th_42 := xaObjWasmI64Const(4194304, __th_41)
+		__th_42 := xaObjWasmI64Const(xaBeWasmMg(mc, "nursery"), __th_41)
 		__th_43 := xaObjWasmCall(xaBeWasmFidx("rt_init_main_tc", mc), __th_42)
 		__th_44 := xaObjWasmCall(xaBeWasmFidx("xa_init_program", mc), __th_43)
 		__th_45 := xaObjWasmI32Const(2, __th_44)
@@ -7408,7 +7409,7 @@ func xaBeWasmRtData(bcloRefs any) any {
 }
 
 // Compile a verified AIR-L module (plus the shaken portable runtime) to a binary .wasm module byte list.
-func xaBeWasmCompileMod(cmod any, lmod any, topFn any, fnLblMap any, dataMap any, libP any, libPfx any, exps any, exts any, tgtDesc any) any {
+func xaBeWasmCompileMod(cmod any, lmod any, topFn any, fnLblMap any, dataMap any, libP any, libPfx any, exps any, exts any, tgtDesc any, nurseryBytes any) any {
 	check := xaAirVerifyModOpts(lmod, true)
 	_ = func() any { if alTruthy(alHead(check)) { return true }; return func() any { panic(xaAirDrvJoinErrs(nth(1, check), "")) }() }()
 	td := tgtDesc
@@ -7507,7 +7508,12 @@ func xaBeWasmCompileMod(cmod any, lmod any, topFn any, fnLblMap any, dataMap any
 			[]any{[]any{nil, nil}, []any{[]any{126, 127, 127}, []any{126}}},
 			__th_11,
 		)
-		return xaBeWasmMput("flm-any", fnLblMap, __th_12)
+		__th_13 := xaBeWasmMput("flm-any", fnLblMap, __th_12)
+		return xaBeWasmMput(
+			"nursery",
+			func() any { if numberp(nurseryBytes) { return nurseryBytes }; return 4194304 }(),
+			__th_13,
+		)
 	}()
 	mc0b := func() any {
 		if alTruthy(wasi) {

@@ -14540,36 +14540,45 @@ def xa_acr_reactor_apple_routines():
             [
                 sym("let"),
                 [
-                    [sym("ts"), sym("ptr"), [sym("alloca"), 16]],
+                    [sym("ts"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 16]]],
                     [sym("rc"), sym("i64"), 0],
                     [sym("i"), sym("i64"), 0]
                 ],
-                [sym("store"), sym("i64"), sym("ts"), 0, 0],
-                [sym("store"), sym("i64"), sym("ts"), 8, 0],
+                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ts")], 0, 0],
+                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ts")], 8, 0],
                 [
-                    sym("set!"),
-                    sym("rc"),
+                    sym("while"),
+                    [sym("=="), 1, 1],
                     [
-                        sym("sext"),
-                        sym("i64"),
+                        sym("set!"),
+                        sym("rc"),
                         [
-                            sym("trunc"),
-                            sym("i32"),
+                            sym("sext"),
+                            sym("i64"),
                             [
-                                sym("call-ext-raw"),
-                                "kevent",
-                                0,
-                                sym("kq"),
-                                sym("kevs"),
-                                sym("nch"),
-                                sym("kevs"),
-                                sym("nch"),
-                                [sym("ptr->i64"), sym("ts")]
+                                sym("trunc"),
+                                sym("i32"),
+                                [
+                                    sym("call-ext-raw"),
+                                    "kevent",
+                                    0,
+                                    sym("kq"),
+                                    sym("kevs"),
+                                    sym("nch"),
+                                    sym("kevs"),
+                                    sym("nch"),
+                                    sym("ts")
+                                ]
                             ]
                         ]
+                    ],
+                    [sym("if"), [sym(">="), sym("rc"), 0], [sym("break")]],
+                    [
+                        sym("let"),
+                        [[sym("e"), sym("i64"), [sym("call"), "rt_pal_neg_errno"]]],
+                        [sym("if"), [sym("!="), sym("e"), -4], [sym("ret"), sym("e")]]
                     ]
                 ],
-                [sym("if"), [sym("<"), sym("rc"), 0], [sym("tailcall"), "rt_pal_neg_errno"]],
                 [
                     sym("while"),
                     [sym("<"), sym("i"), sym("rc")],
@@ -14685,7 +14694,19 @@ def xa_acr_reactor_apple_routines():
                 sym("let"),
                 [[sym("kev"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 32]]]],
                 [sym("call-void"), "rt_acr_kqueue_pack_ev", sym("kev"), 1, -10, 0, 16777216, 0],
-                [sym("call-ext-raw-void"), "kevent", 0, sym("kq"), sym("kev"), 1, 0, 0, 0]
+                [
+                    sym("while"),
+                    [
+                        sym("<"),
+                        [
+                            sym("sext"),
+                            sym("i64"),
+                            [sym("trunc"), sym("i32"), [sym("call-ext-raw"), "kevent", 0, sym("kq"), sym("kev"), 1, 0, 0, 0]]
+                        ],
+                        0
+                    ],
+                    [sym("if"), [sym("!="), [sym("call"), "rt_pal_neg_errno"], -4], [sym("break")]]
+                ]
             ]
         ],
         [
@@ -14697,19 +14718,26 @@ def xa_acr_reactor_apple_routines():
             [sym("attrs"), sym("noguard")],
             [
                 sym("let"),
+                [[sym("kq"), sym("i64"), -1], [sym("kev"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 32]]]],
                 [
+                    sym("while"),
+                    [sym("=="), 1, 1],
                     [
+                        sym("set!"),
                         sym("kq"),
-                        sym("i64"),
                         [sym("sext"), sym("i64"), [sym("trunc"), sym("i32"), [sym("call-ext-raw"), "kqueue", 0]]]
                     ],
-                    [sym("kev"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 32]]]
+                    [sym("if"), [sym(">="), sym("kq"), 0], [sym("break")]],
+                    [
+                        sym("let"),
+                        [[sym("e"), sym("i64"), [sym("call"), "rt_pal_neg_errno"]]],
+                        [sym("if"), [sym("!="), sym("e"), -4], [sym("ret"), sym("e")]]
+                    ]
                 ],
-                [sym("if"), [sym("<"), sym("kq"), 0], [sym("tailcall"), "rt_pal_neg_errno"]],
                 [sym("call-void"), "rt_pal_fcntl_cloexec", sym("kq")],
                 [sym("call-void"), "rt_acr_kqueue_pack_ev", sym("kev"), 1, -10, 33, 0, 0],
                 [
-                    sym("if"),
+                    sym("while"),
                     [
                         sym("<"),
                         [
@@ -14722,8 +14750,11 @@ def xa_acr_reactor_apple_routines():
                     [
                         sym("let"),
                         [[sym("e"), sym("i64"), [sym("call"), "rt_pal_neg_errno"]]],
-                        [sym("sys-void"), sym("close"), sym("kq")],
-                        [sym("ret"), sym("e")]
+                        [
+                            sym("if"),
+                            [sym("!="), sym("e"), -4],
+                            [sym("progn"), [sym("sys-void"), sym("close"), sym("kq")], [sym("ret"), sym("e")]]
+                        ]
                     ]
                 ],
                 [sym("ret"), sym("kq")]
@@ -14793,13 +14824,16 @@ def xa_acr_reactor_apple_routines():
                 sym("let"),
                 [
                     [sym("ts"), sym("ptr"), [sym("alloca"), 16]],
+                    [sym("one"), sym("ptr"), [sym("alloca"), 32]],
                     [sym("ts_i"), sym("i64"), 0],
                     [sym("nk"), sym("i64"), [sym("shr"), sym("maxev"), 1]],
+                    [sym("kbuf"), sym("i64"), sym("buf")],
                     [sym("stride"), sym("i64"), [sym("if"), [sym("=="), [sym("arch-id")], 0], 12, 16]],
                     [sym("n"), sym("i64"), 0],
                     [sym("i"), sym("i64"), 0],
                     [sym("o"), sym("i64"), 0]
                 ],
+                [sym("if"), [sym("<"), sym("maxev"), 1], [sym("ret"), -22]],
                 [
                     sym("if"),
                     [sym(">="), sym("tmo"), 0],
@@ -14810,7 +14844,15 @@ def xa_acr_reactor_apple_routines():
                         [sym("set!"), sym("ts_i"), [sym("ptr->i64"), sym("ts")]]
                     ]
                 ],
-                [sym("if"), [sym("<"), sym("nk"), 1], [sym("set!"), sym("nk"), 1]],
+                [
+                    sym("if"),
+                    [sym("<"), sym("nk"), 1],
+                    [
+                        sym("progn"),
+                        [sym("set!"), sym("nk"), 1],
+                        [sym("set!"), sym("kbuf"), [sym("ptr->i64"), sym("one")]]
+                    ]
+                ],
                 [
                     sym("set!"),
                     sym("n"),
@@ -14820,7 +14862,7 @@ def xa_acr_reactor_apple_routines():
                         [
                             sym("trunc"),
                             sym("i32"),
-                            [sym("call-ext-raw"), "kevent", 0, sym("kq"), 0, 0, sym("buf"), sym("nk"), sym("ts_i")]
+                            [sym("call-ext-raw"), "kevent", 0, sym("kq"), 0, 0, sym("kbuf"), sym("nk"), sym("ts_i")]
                         ]
                     ]
                 ],
@@ -14831,7 +14873,7 @@ def xa_acr_reactor_apple_routines():
                     [
                         sym("let*"),
                         [
-                            [sym("kp"), sym("i64"), [sym("+"), sym("buf"), [sym("shl"), sym("i"), 5]]],
+                            [sym("kp"), sym("i64"), [sym("+"), sym("kbuf"), [sym("shl"), sym("i"), 5]]],
                             [
                                 sym("filt"),
                                 sym("i64"),
@@ -14846,6 +14888,11 @@ def xa_acr_reactor_apple_routines():
                                     65535
                                 ]
                             ],
+                            [
+                                sym("kff"),
+                                sym("i64"),
+                                [sym("zext"), sym("i64"), [sym("load"), sym("i32"), [sym("i64->ptr"), sym("kp")], 12]]
+                            ],
                             [sym("ud"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("kp")], 24]],
                             [sym("rev"), sym("i64"), 0]
                         ],
@@ -14854,17 +14901,36 @@ def xa_acr_reactor_apple_routines():
                             [sym("!="), sym("filt"), -10],
                             [
                                 sym("progn"),
-                                [sym("if"), [sym("=="), sym("filt"), -1], [sym("set!"), sym("rev"), 1]],
-                                [sym("if"), [sym("=="), sym("filt"), -2], [sym("set!"), sym("rev"), 4]],
+                                [
+                                    sym("if"),
+                                    [sym("=="), sym("filt"), -1],
+                                    [
+                                        sym("progn"),
+                                        [sym("set!"), sym("rev"), 1],
+                                        [
+                                            sym("if"),
+                                            [sym("!="), [sym("and"), sym("kfl"), 32768], 0],
+                                            [sym("set!"), sym("rev"), [sym("or"), sym("rev"), 16]]
+                                        ]
+                                    ]
+                                ],
+                                [
+                                    sym("if"),
+                                    [sym("=="), sym("filt"), -2],
+                                    [
+                                        sym("progn"),
+                                        [sym("set!"), sym("rev"), 4],
+                                        [
+                                            sym("if"),
+                                            [sym("and"), [sym("!="), [sym("and"), sym("kfl"), 32768], 0], [sym("!="), sym("kff"), 0]],
+                                            [sym("set!"), sym("rev"), [sym("or"), sym("rev"), 8]]
+                                        ]
+                                    ]
+                                ],
                                 [
                                     sym("if"),
                                     [sym("!="), [sym("and"), sym("kfl"), 16384], 0],
                                     [sym("set!"), sym("rev"), [sym("or"), sym("rev"), 8]]
-                                ],
-                                [
-                                    sym("if"),
-                                    [sym("!="), [sym("and"), sym("kfl"), 32768], 0],
-                                    [sym("set!"), sym("rev"), [sym("or"), sym("rev"), 16]]
                                 ],
                                 [
                                     sym("call-void"),

@@ -168,13 +168,19 @@
          (_19 (ws1-assert-err
                 (lambda () (ws1-analyze fpr17 nil "x86-64-linux" t t ""))
                 "too many parameters (17, max 16)" "17 FPR rejected"))
-         ;; Negative: static --out-elf rejects extern-c and !ffi builtins
+         ;; Negative: static --out-elf rejects the C-ABI forms (extern-c, export-c, ffi-callback); since cc610ee1 the
+         ;; PAL-backed !ffi raw-buffer builtins are allowed there (no C ABI involved), so they must now validate.
          (_20 (ws1-assert-err
                 (lambda () (ws1-analyze "(extern-c c-abs \"labs\" ((x i64)) -> i64)" nil "x86-64-linux" nil nil ""))
                 "--out-obj" "extern-c rejected in static --out-elf"))
          (_21 (ws1-assert-err
-                (lambda () (ws1-analyze "(def f ((p int)) -> int !ffi (ffi-read-i64 p 0))" nil "x86-64-linux" nil nil ""))
-                "requires capability ffi" "ffi-* rejected in static --out-elf"))
+                (lambda () (ws1-analyze "(def f ((x i64)) -> i64 x) (export-c \"ef\" f ((x i64)) -> i64)" nil "x86-64-linux" nil nil ""))
+                "export-c requires --out-obj" "export-c rejected in static --out-elf"))
+         (_21b (ws1-assert-err
+                 (lambda () (ws1-analyze "(def cb ((x i64)) -> i64 x) (def g () !ffi (ffi-callback cb ((x i64)) -> i64))" nil "x86-64-linux" nil nil ""))
+                 "ffi-callback requires --out-obj" "ffi-callback rejected in static --out-elf"))
+         (_21c (ws1-assert (not (null (ws1-analyze "(def f ((p int)) -> int !ffi (ffi-read-i64 p 0))" nil "x86-64-linux" nil nil "")))
+                 "PAL-backed ffi-* builtins accepted in static --out-elf"))
          ;; Negative: --caps none rejects extern-c
          (_22 (ws1-assert-err
                 (lambda () (ws1-analyze "(extern-c c-abs \"labs\" ((x i64)) -> i64)" "none" "x86-64-linux" t nil ""))

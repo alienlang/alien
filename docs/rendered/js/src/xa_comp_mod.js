@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 1033 fns, 0 structs | 115 effectful]
+// [Alien pure view (js) | 1034 fns, 0 structs | 115 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -20750,7 +20750,7 @@ function xaCompileAirObjOpts(forms, tgtDesc, outObjPath, libP, libPfx, hdrPath, 
   const dataMap = xaAirBuildDataMapLoop(modData, new Map());
   const lmod = xaAirOptCompileHmodOpts(null, hmod, null);
   const isa = xaTgtIsa(td);
-  const objBytes = (al_equal(isa, "x86-64") ? xaObjFinishX64(cmod0p, lmod, topFn, fnLblMap, dataMap, libP, pfx, exps, exts, td, nurseryBytes) : (al_equal(isa, "aarch64") ? xaObjFinishA64(cmod0p, lmod, topFn, fnLblMap, dataMap, libP, pfx, minos, sdk, exps, exts, td, nurseryBytes) : (al_equal(isa, "wasm32") ? xaBeWasmCompileMod(cmod0p, lmod, topFn, fnLblMap, dataMap, libP, pfx, exps, exts, td) : (() => { throw new Error(("xa-compile-air-obj: unsupported target ISA: " + al_str(isa))); })())));
+  const objBytes = (al_equal(isa, "x86-64") ? xaObjFinishX64(cmod0p, lmod, topFn, fnLblMap, dataMap, libP, pfx, exps, exts, td, nurseryBytes) : (al_equal(isa, "aarch64") ? xaObjFinishA64(cmod0p, lmod, topFn, fnLblMap, dataMap, libP, pfx, minos, sdk, exps, exts, td, nurseryBytes) : (al_equal(isa, "wasm32") ? xaBeWasmCompileMod(cmod0p, lmod, topFn, fnLblMap, dataMap, libP, pfx, exps, exts, td, nurseryBytes) : (() => { throw new Error(("xa-compile-air-obj: unsupported target ISA: " + al_str(isa))); })())));
   xaObjWriteFile(outObjPath, objBytes);
   return outObjPath;
 }
@@ -20870,6 +20870,20 @@ function xaObjMainNurseryBytes(raw) {
   }
 }
 
+/**
+ * Target-aware --gc-size nursery for an object's process entry point: xa-obj-main-nursery-bytes, rounded up to the
+ * 16 KiB page of Apple Silicon (Darwin / iOS arm64) so the nursery ends on a page boundary there (the 1 GiB cap and
+ * the 4 MiB default are already 16 KiB multiples).
+ */
+function xaObjMainNurseryBytesTd(raw, td) {
+  const nb = xaObjMainNurseryBytes(raw);
+  if ((pairp(td) && al_truthy(xaTgtAppleP(td)))) {
+    return (al_wrap((nb + 16383n)) & -16384n);
+  } else {
+    return nb;
+  }
+}
+
 /** 0-arg CLI entrypoint invoked via `alien-compiler --call xa-compile-air-obj-cli -- ...`. */
 /** @caps (!io !fs !try !jit) */
 function xaCompileAirObjCli() {
@@ -20898,7 +20912,7 @@ function xaCompileAirObjCli() {
   const o2 = al_bool((!(opts.get("o2") === null)));
   const contracts = al_bool((!(opts.get("contracts") === null)));
   const tcMode = opts.get("tc");
-  const nurseryBytes = xaObjMainNurseryBytes(opts.get("gc-size"));
+  const nurseryBytes = xaObjMainNurseryBytesTd(opts.get("gc-size"), td);
   xaCompileAirObjOpts(forms, td, outObj, libP, libPfx, hdr, modmap, minos, sdk, caps, shk, o2, contracts, tcMode, nurseryBytes);
   return 0n;
 }

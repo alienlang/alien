@@ -11799,6 +11799,83 @@ function xaAirRtW1sOsIoRoutines() {
       [sym("i64")],
       [sym("attrs"), sym("noguard")],
       [
+        sym("impl"),
+        [
+          sym("android"),
+          [sym("tailcall"), "rt_w1s_fstatat_out", sym("dirfd"), sym("cpath"), sym("fstat_flags"), sym("out")]
+        ],
+        [
+          sym("portable"),
+          [
+            sym("let*"),
+            [
+              [sym("buf"), sym("ptr"), [sym("alloca"), 256n]],
+              [
+                sym("rc"),
+                sym("i64"),
+                [
+                  sym("sys"),
+                  sym("statx"),
+                  sym("dirfd"),
+                  sym("cpath"),
+                  sym("stx_flags"),
+                  2047n,
+                  [sym("ptr->i64"), sym("buf")]
+                ]
+              ]
+            ],
+            [
+              sym("if"),
+              [sym("=="), sym("rc"), 0n],
+              [
+                sym("progn"),
+                [
+                  sym("store"),
+                  sym("i64"),
+                  sym("out"),
+                  0n,
+                  [sym("and"), [sym("zext"), sym("i64"), [sym("load"), sym("i16"), sym("buf"), 28n]], 65535n]
+                ],
+                [sym("store"), sym("i64"), sym("out"), 8n, [sym("load"), sym("i64"), sym("buf"), 40n]],
+                [sym("store"), sym("i64"), sym("out"), 16n, [sym("load"), sym("i64"), sym("buf"), 112n]],
+                [sym("store"), sym("i64"), sym("out"), 24n, [sym("load"), sym("i64"), sym("buf"), 32n]],
+                [
+                  sym("store"),
+                  sym("i64"),
+                  sym("out"),
+                  32n,
+                  [
+                    sym("or"),
+                    [sym("shl"), [sym("zext"), sym("i64"), [sym("load"), sym("i32"), sym("buf"), 136n]], 32n],
+                    [sym("and"), [sym("zext"), sym("i64"), [sym("load"), sym("i32"), sym("buf"), 140n]], 4294967295n]
+                  ]
+                ],
+                [sym("ret"), 0n]
+              ]
+            ],
+            [
+              sym("if"),
+              [sym("or"), [sym("=="), sym("rc"), -38n], [sym("=="), sym("rc"), -1n]],
+              [sym("tailcall"), "rt_w1s_fstatat_out", sym("dirfd"), sym("cpath"), sym("fstat_flags"), sym("out")]
+            ],
+            [sym("ret"), sym("rc")]
+          ]
+        ]
+      ]
+    ],
+    [
+      sym("routine"),
+      "rt_w1s_fstatat_out",
+      [
+        [sym("dirfd"), sym("i64")],
+        [sym("cpath"), sym("i64")],
+        [sym("fstat_flags"), sym("i64")],
+        [sym("out"), sym("ptr")]
+      ],
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), sym("noguard")],
+      [
         sym("let*"),
         [
           [sym("buf"), sym("ptr"), [sym("alloca"), 256n]],
@@ -11807,108 +11884,55 @@ function xaAirRtW1sOsIoRoutines() {
             sym("i64"),
             [
               sym("sys"),
-              sym("statx"),
+              sym("newfstatat"),
               sym("dirfd"),
               sym("cpath"),
-              sym("stx_flags"),
-              2047n,
-              [sym("ptr->i64"), sym("buf")]
+              [sym("ptr->i64"), sym("buf")],
+              sym("fstat_flags")
             ]
           ]
         ],
+        [sym("if"), [sym("!="), sym("rc"), 0n], [sym("ret"), sym("rc")]],
         [
-          sym("if"),
-          [sym("=="), sym("rc"), 0n],
+          sym("let*"),
           [
-            sym("progn"),
+            [sym("st_dev"), sym("i64"), [sym("load"), sym("i64"), sym("buf"), 0n]],
             [
-              sym("store"),
+              sym("maj"),
               sym("i64"),
-              sym("out"),
-              0n,
-              [sym("and"), [sym("zext"), sym("i64"), [sym("load"), sym("i16"), sym("buf"), 28n]], 65535n]
-            ],
-            [sym("store"), sym("i64"), sym("out"), 8n, [sym("load"), sym("i64"), sym("buf"), 40n]],
-            [sym("store"), sym("i64"), sym("out"), 16n, [sym("load"), sym("i64"), sym("buf"), 112n]],
-            [sym("store"), sym("i64"), sym("out"), 24n, [sym("load"), sym("i64"), sym("buf"), 32n]],
-            [
-              sym("store"),
-              sym("i64"),
-              sym("out"),
-              32n,
               [
                 sym("or"),
-                [sym("shl"), [sym("zext"), sym("i64"), [sym("load"), sym("i32"), sym("buf"), 136n]], 32n],
-                [sym("and"), [sym("zext"), sym("i64"), [sym("load"), sym("i32"), sym("buf"), 140n]], 4294967295n]
-              ]
-            ],
-            [sym("ret"), 0n]
-          ]
-        ],
-        [
-          sym("if"),
-          [sym("or"), [sym("=="), sym("rc"), -38n], [sym("=="), sym("rc"), -1n]],
-          [
-            sym("progn"),
-            [
-              sym("set!"),
-              sym("rc"),
-              [
-                sym("sys"),
-                sym("newfstatat"),
-                sym("dirfd"),
-                sym("cpath"),
-                [sym("ptr->i64"), sym("buf")],
-                sym("fstat_flags")
+                [sym("and"), [sym("shr"), sym("st_dev"), 8n], 4095n],
+                [sym("and"), [sym("shr"), sym("st_dev"), 32n], 4294963200n]
               ]
             ],
             [
-              sym("if"),
-              [sym("=="), sym("rc"), 0n],
+              sym("min"),
+              sym("i64"),
               [
-                sym("let*"),
-                [
-                  [sym("st_dev"), sym("i64"), [sym("load"), sym("i64"), sym("buf"), 0n]],
-                  [
-                    sym("maj"),
-                    sym("i64"),
-                    [
-                      sym("or"),
-                      [sym("and"), [sym("shr"), sym("st_dev"), 8n], 4095n],
-                      [sym("and"), [sym("shr"), sym("st_dev"), 32n], 4294963200n]
-                    ]
-                  ],
-                  [
-                    sym("min"),
-                    sym("i64"),
-                    [
-                      sym("or"),
-                      [sym("and"), sym("st_dev"), 255n],
-                      [sym("and"), [sym("shr"), sym("st_dev"), 12n], 4294967040n]
-                    ]
-                  ],
-                  [
-                    sym("mode"),
-                    sym("i64"),
-                    [
-                      sym("if"),
-                      [sym("=="), [sym("arch-id")], 0n],
-                      [sym("and"), [sym("zext"), sym("i64"), [sym("load"), sym("i32"), sym("buf"), 24n]], 4294967295n],
-                      [sym("and"), [sym("zext"), sym("i64"), [sym("load"), sym("i32"), sym("buf"), 16n]], 4294967295n]
-                    ]
-                  ]
-                ],
-                [sym("store"), sym("i64"), sym("out"), 0n, sym("mode")],
-                [sym("store"), sym("i64"), sym("out"), 8n, [sym("load"), sym("i64"), sym("buf"), 48n]],
-                [sym("store"), sym("i64"), sym("out"), 16n, [sym("load"), sym("i64"), sym("buf"), 88n]],
-                [sym("store"), sym("i64"), sym("out"), 24n, [sym("load"), sym("i64"), sym("buf"), 8n]],
-                [sym("store"), sym("i64"), sym("out"), 32n, [sym("or"), [sym("shl"), sym("maj"), 32n], sym("min")]],
-                [sym("ret"), 0n]
+                sym("or"),
+                [sym("and"), sym("st_dev"), 255n],
+                [sym("and"), [sym("shr"), sym("st_dev"), 12n], 4294967040n]
+              ]
+            ],
+            [
+              sym("mode"),
+              sym("i64"),
+              [
+                sym("if"),
+                [sym("=="), [sym("arch-id")], 0n],
+                [sym("and"), [sym("zext"), sym("i64"), [sym("load"), sym("i32"), sym("buf"), 24n]], 4294967295n],
+                [sym("and"), [sym("zext"), sym("i64"), [sym("load"), sym("i32"), sym("buf"), 16n]], 4294967295n]
               ]
             ]
-          ]
-        ],
-        [sym("ret"), sym("rc")]
+          ],
+          [sym("store"), sym("i64"), sym("out"), 0n, sym("mode")],
+          [sym("store"), sym("i64"), sym("out"), 8n, [sym("load"), sym("i64"), sym("buf"), 48n]],
+          [sym("store"), sym("i64"), sym("out"), 16n, [sym("load"), sym("i64"), sym("buf"), 88n]],
+          [sym("store"), sym("i64"), sym("out"), 24n, [sym("load"), sym("i64"), sym("buf"), 8n]],
+          [sym("store"), sym("i64"), sym("out"), 32n, [sym("or"), [sym("shl"), sym("maj"), 32n], sym("min")]],
+          [sym("ret"), 0n]
+        ]
       ]
     ],
     [
@@ -11925,7 +11949,7 @@ function xaAirRtW1sOsIoRoutines() {
           [
             sym("let*"),
             [
-              [sym("ps"), sym("ptr"), [sym("alloca"), 32n]],
+              [sym("ps"), sym("ptr"), [sym("alloca"), 48n]],
               [sym("rc"), sym("i64"), [sym("call"), "rt_pal_fstat", sym("fd"), [sym("ptr->i64"), sym("ps")]]]
             ],
             [sym("if"), [sym("!="), sym("rc"), 0n], [sym("ret"), sym("rc")]],
@@ -11938,8 +11962,8 @@ function xaAirRtW1sOsIoRoutines() {
             ],
             [sym("store"), sym("i64"), sym("out"), 8n, [sym("load"), sym("i64"), sym("ps"), 8n]],
             [sym("store"), sym("i64"), sym("out"), 16n, [sym("load"), sym("i64"), sym("ps"), 16n]],
-            [sym("store"), sym("i64"), sym("out"), 24n, 0n],
-            [sym("store"), sym("i64"), sym("out"), 32n, 0n],
+            [sym("store"), sym("i64"), sym("out"), 24n, [sym("load"), sym("i64"), sym("ps"), 32n]],
+            [sym("store"), sym("i64"), sym("out"), 32n, [sym("load"), sym("i64"), sym("ps"), 40n]],
             [sym("ret"), 0n]
           ]
         ],
@@ -11973,7 +11997,7 @@ function xaAirRtW1sOsIoRoutines() {
           [
             sym("let*"),
             [
-              [sym("ps"), sym("ptr"), [sym("alloca"), 32n]],
+              [sym("ps"), sym("ptr"), [sym("alloca"), 48n]],
               [
                 sym("rc"),
                 sym("i64"),
@@ -11990,8 +12014,8 @@ function xaAirRtW1sOsIoRoutines() {
             ],
             [sym("store"), sym("i64"), sym("out"), 8n, [sym("load"), sym("i64"), sym("ps"), 8n]],
             [sym("store"), sym("i64"), sym("out"), 16n, [sym("load"), sym("i64"), sym("ps"), 16n]],
-            [sym("store"), sym("i64"), sym("out"), 24n, 0n],
-            [sym("store"), sym("i64"), sym("out"), 32n, 0n],
+            [sym("store"), sym("i64"), sym("out"), 24n, [sym("load"), sym("i64"), sym("ps"), 32n]],
+            [sym("store"), sym("i64"), sym("out"), 32n, [sym("load"), sym("i64"), sym("ps"), 40n]],
             [sym("ret"), 0n]
           ]
         ],
