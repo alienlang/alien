@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 56 fns, 14 structs | 45 effectful]
+# [Alien pure view (python) | 57 fns, 14 structs | 46 effectful]
 # effects: spawn=7
 from __future__ import annotations
 from dataclasses import dataclass
@@ -53,7 +53,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_otp
 
-# export: genmsg, genreply, gen-start, gen-call, gen-cast, gen-stop, dynsupcmd, dynsupreply, dyn-sup-start, dyn-sup-start-child, dyn-sup-terminate-child, dyn-sup-which-children, dyn-sup-stop, taskpoolcmd, taskpoolreply, tpworkercmd, tpdone, task-pool-start, task-pool-start-opts, task-pool-submit, task-pool-stop, pubsubcmd, pubsubreply, pubsubsubmsg, psevent, psctrl, pubsub-start, pubsub-subscribe, pubsub-unsubscribe, pubsub-publish, pubsub-stop
+# export: genmsg, genreply, gen-start, gen-call, gen-cast, gen-stop, dynsupcmd, dynsupreply, dyn-sup-start, dyn-sup-start-child, dyn-sup-terminate-child, dyn-sup-which-children, dyn-sup-stop, taskpoolcmd, taskpoolreply, tpworkercmd, tpdone, task-pool-start, task-pool-start-opts, task-pool-submit, task-pool-stop, pubsubcmd, pubsubreply, pubsubsubmsg, psevent, psctrl, pubsub-start, pubsub-subscribe, pubsub-unsubscribe, pubsub-publish, pubsub-stop, acr-otp-self-check
 
 import acr_supervisor as sup
 
@@ -1082,15 +1082,16 @@ def acr_otp__ps_fanout[Q](ks: list[Pid[AcrOtp__PubSubSubMsg[Q]]], topic: str, pa
         acr_otp__ps_try_send(head(ks), AcrOtp__PsEvent(topic, payload))
         return acr_otp__ps_fanout(tail(ks), topic, payload)
 
-# Drop a subscriber that left its last topic from the monitored set, cancelling a remote monitor.
+# Cancel and forget the remote monitor of a subscriber that left its last topic. A local monitor (ref 0)
+# cannot be cancelled, so its entry stays until the subscriber's 'down and a re-subscribe reuses it
+# instead of stacking one more uncancellable monitor per subscribe/unsubscribe cycle.
 # local
 # !caps: !actors
 def acr_otp__ps_prune[Q](topics: dict[str, dict[Pid[AcrOtp__PubSubSubMsg[Q]], bool]], monitored: dict[Pid[AcrOtp__PubSubSubMsg[Q]], int], who: Pid[AcrOtp__PubSubSubMsg[Q]]) -> dict[Pid[AcrOtp__PubSubSubMsg[Q]], int]:
     if ((who in monitored) and
+        (monitored.get(who) > 0) and
         (not al_truthy(acr_otp__ps_subscribed_p(topics, map_keys(topics), who)))):
-        mref = monitored.get(who)
-        if (mref > 0):
-            acr_otp__otp_demonitor(mref)
+        acr_otp__otp_demonitor(monitored.get(who))
         return map_del(monitored, who)
     else:
         return monitored
@@ -1111,9 +1112,28 @@ def acr_otp__ps_ack_stop(to: Pid[AcrOtp__PubSubReply], reply: AcrOtp__PubSubRepl
         else:
             return None
 
-# Manage subscriptions and evict on down notices. Runtime monitor delivery is best effort when
-# the broker mailbox fills; an explicit unsubscribe does not depend on a monitor notice.
-# monitored stores remote refs, or 0 for local subscribers.
+# Pub-sub monitor bookkeeping without spawning an actor: a local subscriber (monitor ref 0) stays in the
+# monitored set after leaving its last topic, since its runtime monitor cannot be cancelled and a new one
+# per re-subscribe would leak, and a subscriber still in another topic keeps its local or remote entry.
+# !caps: !actors
+def acr_otp__acr_otp_self_check() -> bool:
+    who: Pid[AcrOtp__PubSubSubMsg[str]] = self()
+    topics = map_put({}, sym("other"), map_put({}, who, True))
+    local = map_put({}, who, 0)
+    remote = map_put({}, who, 7)
+    return (
+        al_bool((who in acr_otp__ps_prune({}, local, who))) and
+        (
+            al_bool((who in acr_otp__ps_prune(topics, local, who))) and
+            al_bool((who in acr_otp__ps_prune(topics, remote, who)))
+        )
+    )
+
+# Pub-sub actor main recv-match TCO loop managing topics, subscribers, and monitors; monitored maps each
+# watched subscriber to its remote monitor ref (pruned on its last unsubscribe) or 0 for a local monitor
+# (kept until its 'down, since the runtime cannot cancel it).
+#   Runtime monitor delivery is best effort when the broker mailbox fills;
+#   an explicit unsubscribe does not depend on a monitor notice.
 # local
 # !caps: (!actors !try)
 def acr_otp__ps_loop[Q](topics: dict[str, dict[Pid[AcrOtp__PubSubSubMsg[Q]], bool]], monitored: dict[Pid[AcrOtp__PubSubSubMsg[Q]], int]) -> str:

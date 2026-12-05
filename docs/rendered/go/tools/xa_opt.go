@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 818 fns, 0 structs | 73 effectful]
+// [Alien pure view (go) | 823 fns, 0 structs | 74 effectful]
 // effects: sys-exec=25
 package alien
 
@@ -6682,9 +6682,7 @@ func xaoTotalExprCtxP(expr any, shadow any, intVars any, tctx any) any {
 		op := alHead(expr)
 		args := alTail(expr)
 		if alEq(op, alSym("quote")) {
-			return true
-		} else if alEq(op, alSym("lambda")) {
-			return xaoValidLambdaFormWithP(expr, tctx)
+			return xaoListLenEq(args, 1)
 		} else if alEq(op, alSym("if")) {
 			alen := xaoProperListLen(args)
 			return alAnd(
@@ -7081,7 +7079,7 @@ func xaoPushNiCond(clauses any, sh any, iv any, stk any, hasCa any) any {
 	}
 }
 
-// Push result-position case clause tails onto the non-int worklist and report whether an else/otherwise clause was seen.
+// Push result-position case clause tails onto the non-int worklist and report whether an else/t catch-all clause was seen.
 func xaoPushNiCase(clauses any, sh any, iv any, stk any, hasCa any) any {
 	if (clauses == nil) {
 		return alCons(hasCa, stk)
@@ -7090,12 +7088,7 @@ func xaoPushNiCase(clauses any, sh any, iv any, stk any, hasCa any) any {
 		if (!(pairp(cl) && alTruthy(xaoProperListP(cl)) && pairp(alTail(cl)))) {
 			return alCons(nil, nil)
 		} else {
-			ca := alOr(
-				hasCa,
-				func() any {
-					return (alEq(alHead(cl), alSym("else")) || alEq(alHead(cl), alSym("otherwise")))
-				},
-			)
+			ca := alOr(hasCa, func() any { return (alEq(alHead(cl), alSym("else")) || alEq(alHead(cl), true)) })
 			return xaoPushNiCase(alTail(clauses), sh, iv, alCons([]any{xaoLastElem(alTail(cl)), sh, iv}, stk), ca)
 		}
 	}
@@ -12351,21 +12344,59 @@ func xaoCollectTopShadow(forms []any, acc XaoUniqShadowSet) XaoUniqShadowSet {
 	}
 }
 
-// Add module-qualified (mod/sym) entries for every symbol exported or defined inside a module.
-// Each entry keeps its source kind, so a module's type names stay type-only rather than becoming value bindings.
+// Add module-qualified (mod/sym) shadow-only entries for every symbol defined inside a module.
+// Marked `'type` (non-`t`) so unexported/unimported qualified names block builtin rewrites without becoming droppable total values.
 func xaoShadowPrefixAll(ks []any, sub any, mpfx string, acc XaoUniqShadowSet) XaoUniqShadowSet {
 	if (ks == nil) {
 		return acc
 	} else {
 		s := alHead(ks)
 		q := alSym(alCat(mpfx, "/", stringDowncase(alStr(s))))
-		return xaoShadowPrefixAll(
+		return xaoShadowPrefixAll(alTail(ks), sub, mpfx, alPut(acc, q, alSym("type")))
+	}
+}
+
+// Insert shadow-only (`'type`) entries from `ks` into `dst` without downgrading existing proven value bindings (`t`).
+func xaoShadowMergeOpOnlyLoop(ks []any, dst XaoShadowSet) XaoShadowSet {
+	if (ks == nil) {
+		return dst
+	} else {
+		k := alHead(ks)
+		return xaoShadowMergeOpOnlyLoop(
 			alTail(ks),
-			sub,
-			mpfx,
-			alPut(acc, q, func() any { if alEq(alMapGetOr(sub, s, nil), alSym("type")) { return alSym("type") }; return true }()),
+			func() any { if alEq(alMapGetOr(dst, k, nil), true) { return dst }; return alPut(dst, k, alSym("type")) }(),
 		)
 	}
+}
+
+// Merge operator-shadowing entries from `extra` into `base` without claiming imported/external symbols are droppable values.
+func xaoShadowMergeOpOnly(base XaoShadowSet, extra XaoShadowSet) XaoShadowSet {
+	return xaoShadowMergeOpOnlyLoop(mapKeys(extra), base)
+}
+
+// Insert entries from `src` into `dst`, setting `t` for value bindings and `'type` for shadow-only entries without downgrading existing `t` bindings.
+func xaoShadowMergePreserveLoop(ks []any, src XaoShadowSet, dst XaoShadowSet) XaoShadowSet {
+	if (ks == nil) {
+		return dst
+	} else {
+		k := alHead(ks)
+		v := alGet(src, k)
+		ndst := func() any {
+			if alEq(v, true) {
+				return alPut(dst, k, true)
+			} else if alEq(alMapGetOr(dst, k, nil), true) {
+				return dst
+			} else {
+				return alPut(dst, k, alSym("type"))
+			}
+		}()
+		return xaoShadowMergePreserveLoop(alTail(ks), src, ndst)
+	}
+}
+
+// Merge shadow entries from `extra` into `base`, preserving existing `t` value bindings while keeping shadow-only `'type` entries non-`t`.
+func xaoShadowMergePreserveVal(base XaoShadowSet, extra XaoShadowSet) XaoShadowSet {
+	return xaoShadowMergePreserveLoop(mapKeys(extra), extra, base)
 }
 
 // Copy all entries from one map into another over an explicit key list.
@@ -12463,14 +12494,14 @@ func xaoAppendSymsToMap(xs []any, acc XaoShadowSet) XaoShadowSet {
 	}
 }
 
-// Re-kind one explicit export/import name against the defining module's own shadow map, so a struct/ADT type name
-// stays type-only ('type) and everything else keeps its value binding (t).
+// Re-kind one explicit export/import name against the defining module's own shadow map, returning `t` only for
+// genuine defined value bindings and `'type` (shadow-only) for types or missing names.
 func xaoExportKind(s any, own any) any {
-	if (alEq(alMapGetOr(own, s, nil), alSym("type")) ||
-		alEq(alMapGetOr(own, alSym(stringDowncase(alStr(s))), nil), alSym("type"))) {
-		return alSym("type")
-	} else {
+	if (alEq(alMapGetOr(own, s, nil), true) ||
+		alEq(alMapGetOr(own, alSym(stringDowncase(alStr(s))), nil), true)) {
 		return true
+	} else {
+		return alSym("type")
 	}
 }
 
@@ -12490,25 +12521,40 @@ func xaoRekindExports(exps any, own any) XaoShadowSet {
 	return xaoRekindExportsLoop(mapKeys(exps), own, map[any]any{})
 }
 
-// Insert an (import ... :only (...)) name list into a shadow map, taking each name's kind from the module's export
-// table so a type-only export never becomes a bound value at the import site.
+// Insert an (import ... :only (...)) name list into a shadow map, marking a symbol as a bound value (`t`) only
+// when the module explicitly exports it as a value; otherwise adding a shadow-only `'type` entry.
 func xaoAppendOnlySyms(xs []any, emap any, acc XaoShadowSet) XaoShadowSet {
 	if (xs == nil) {
 		return acc
 	} else if symbolp(alHead(xs)) {
 		s := alHead(xs)
-		kind := func() any { if (emap == nil) { return true }; return xaoExportKind(s, emap) }()
-		return xaoAppendOnlySyms(
-			alTail(xs),
-			emap,
-			alPut(alPut(acc, s, kind), alSym(stringDowncase(alStr(s))), kind),
-		)
+		low := alSym(stringDowncase(alStr(s)))
+		isVal := ((!(emap == nil)) && alEq(xaoExportKind(s, emap), true))
+		a1 := func() any {
+			if alTruthy(isVal) {
+				return alPut(acc, s, true)
+			} else if alEq(alMapGetOr(acc, s, nil), true) {
+				return acc
+			} else {
+				return alPut(acc, s, alSym("type"))
+			}
+		}()
+		a2 := func() any {
+			if alTruthy(isVal) {
+				return alPut(a1, low, true)
+			} else if alEq(alMapGetOr(a1, low, nil), true) {
+				return a1
+			} else {
+				return alPut(a1, low, alSym("type"))
+			}
+		}()
+		return xaoAppendOnlySyms(alTail(xs), emap, a2)
 	} else {
 		return xaoAppendOnlySyms(alTail(xs), emap, acc)
 	}
 }
 
-// Collect per-module exported symbol sets while applying imports in modules without an explicit export list.
+// Collect per-module exported symbol sets while keeping exportless modules shadow-only (`'type`).
 func xaoCollectModExportsWithImps(forms []any, acc XaoModExports) XaoModExports {
 	if (forms == nil) {
 		return acc
@@ -12524,10 +12570,13 @@ func xaoCollectModExportsWithImps(forms []any, acc XaoModExports) XaoModExports 
 				if alTruthy(alHead(er)) {
 					return xaoRekindExports(alTail(er), xaoCollectTopShadow(alTail(alTail(f)), map[any]any{}))
 				} else {
-					return xaoApplyImportsInBody(
-						alTail(alTail(f)),
-						acc,
-						xaoCollectTopShadow(alTail(alTail(f)), map[any]any{}),
+					return xaoShadowMergeOpOnly(
+						map[any]any{},
+						xaoApplyImportsInBody(
+							alTail(alTail(f)),
+							acc,
+							xaoCollectTopShadow(alTail(alTail(f)), map[any]any{}),
+						),
 					)
 				}
 			}()
@@ -12561,12 +12610,21 @@ func xaoCollectExtModExports(extForms []any, mname string, modExps XaoModExports
 		return me1
 	} else {
 		er := xaoCollectModBodyExps(extForms, map[any]any{}, nil)
-		emap := func() any { if alTruthy(alHead(er)) { return xaoRekindExports(alTail(er), xaoCollectTopShadow(extForms, map[any]any{})) }; return xaoApplyImportsInBody(extForms, me1, xaoCollectTopShadow(extForms, map[any]any{})) }()
+		emap := func() any {
+			if alTruthy(alHead(er)) {
+				return xaoRekindExports(alTail(er), xaoCollectTopShadow(extForms, map[any]any{}))
+			} else {
+				return xaoShadowMergeOpOnly(
+					map[any]any{},
+					xaoApplyImportsInBody(extForms, me1, xaoCollectTopShadow(extForms, map[any]any{})),
+				)
+			}
+		}()
 		return alPut(me1, mname, emap)
 	}
 }
 
-// Map each in-file module name to its exported symbol table (defaulting to all module definitions if no export form).
+// Map each in-file module name to its exported symbol table (keeping exportless modules shadow-only `'type`).
 func xaoCollectModExports(forms []any, acc XaoModExports) XaoModExports {
 	if (forms == nil) {
 		return acc
@@ -12579,7 +12637,7 @@ func xaoCollectModExports(forms []any, acc XaoModExports) XaoModExports {
 			mname := stringDowncase(alStr(alHead(alTail(f))))
 			er := xaoCollectModBodyExps(alTail(alTail(f)), map[any]any{}, nil)
 			own := xaoCollectTopShadow(alTail(alTail(f)), map[any]any{})
-			emap := func() any { if alTruthy(alHead(er)) { return xaoRekindExports(alTail(er), own) }; return own }()
+			emap := func() any { if alTruthy(alHead(er)) { return xaoRekindExports(alTail(er), own) }; return xaoShadowMergeOpOnly(map[any]any{}, own) }()
 			return xaoCollectModExports(alTail(forms), alPut(acc, mname, emap))
 		} else {
 			return xaoCollectModExports(alTail(forms), acc)
@@ -12750,7 +12808,7 @@ func xaoApplyImportShadow(impForm any, modExps XaoModExports, shadow XaoShadowSe
 			if (emap == nil) {
 				return shadow
 			} else {
-				return xaoShadowMerge(shadow, emap)
+				return xaoShadowMergePreserveVal(shadow, emap)
 			}
 		}
 	}
@@ -13038,8 +13096,7 @@ func xaoOptOneTopFormA(f any, laws any, maxIters any, nodeCap any, impureFns any
 		if (alAt(mar, 0) == nil) {
 			return alValues(f, xaoCountDefuns(alTail(alTail(f)), 0), 0, 0, nil)
 		} else {
-			modShadow0 := xaoShadowMerge(topShadow, xaoCollectTopShadow(alTail(alTail(f)), map[any]any{}))
-			modShadow := xaoApplyImportsInBody(alTail(alTail(f)), modExps, modShadow0)
+			modShadow := xaoShadowMerge(topShadow, xaoCollectTopShadow(alTail(alTail(f)), map[any]any{}))
 			mobody, mcnts, mcrecs := xaoOptProgramLoopExA(
 	alTail(alTail(f)),
 	laws,
@@ -14503,11 +14560,14 @@ func xaoCertInferPred(expr any, pmap XaoSymAnyMap, shadow XaoShadowSet) any {
 			}
 		} else if (alEq(op, alSym("+")) || alEq(op, alSym("-")) || alEq(op, alSym("*"))) {
 			if alTruthy(xaoListLenEq(args, 2)) {
-				if (alTruthy(xaoPredIsTintP(xaoCertInferPred(nth(0, args), pmap, shadow))) &&
-					alTruthy(xaoPredIsTintP(xaoCertInferPred(nth(1, args), pmap, shadow)))) {
+				p0 := xaoCertInferPred(nth(0, args), pmap, shadow)
+				p1 := xaoCertInferPred(nth(1, args), pmap, shadow)
+				if (alTruthy(xaoPredIsTintP(p0)) && alTruthy(xaoPredIsTintP(p1))) {
 					return alSym("tint")
-				} else {
+				} else if (alTruthy(xaoPredIsIntP(p0)) && alTruthy(xaoPredIsIntP(p1))) {
 					return alSym("int")
+				} else {
+					return nil
 				}
 			} else {
 				return nil
@@ -26165,6 +26225,119 @@ func xaoStTestT9b(laws any, tmpDir any, rulesResult any) any {
 	)
 }
 
+// R29 adversarial soundness regressions: quote arity, lambda totality, module/import visibility, case catch-all, and cert float arith.
+// !caps: (!io !fs !try)
+func xaoStTestR29Soundness(laws any, tmpDir any) any {
+	_wext := writeFile(
+		xaoPathJoin(tmpDir, "r29ext.aln"),
+		"(module r29ext (export pub) (def pub () 1) (def priv () 2))\n",
+	)
+	okQ2 := xaoStKeptGuarded("r29-quote-2arg-kept", "(def f () (if (quote 1 2) 1 1))", tmpDir, laws)
+	okQ0 := xaoStKeptGuarded("r29-quote-0arg-kept", "(def f () (if (quote) 1 1))", tmpDir, laws)
+	okLamTot := (xaoTotalExprP(
+		[]any{alSym("lambda"), []any{alSym("x")}, alSym("unbound-r29")},
+		map[any]any{},
+		map[any]any{},
+	) == nil)
+	okLamVer := (xaoVerifyRewrite(
+		[]any{alSym("if"), []any{alSym("lambda"), []any{alSym("x")}, alSym("unbound-r29")}, 1, 1},
+		1,
+		[]any{
+			[]any{
+				[]any{alSym("if"), []any{alSym("lambda"), []any{alSym("x")}, alSym("unbound-r29")}, 1, 1},
+				1,
+				alSym("if-same"),
+				alSym("fwd"),
+			},
+		},
+		laws,
+	) == nil)
+	okModPriv := xaoStKeptGuarded(
+		"r29-mod-private-kept",
+		"(module m (export a) (def a () 1) (def secret () 2)) (def f () (if m/secret 1 1))",
+		tmpDir,
+		laws,
+	)
+	okExtAs := xaoStKeptGuarded(
+		"r29-ext-alias-kept",
+		"(import r29ext :as em) (def f () (if r29ext/priv 1 1)) (def g () (if r29ext/pub 1 1))",
+		tmpDir,
+		laws,
+	)
+	okImpOrd := xaoStKeptGuarded(
+		"r29-forward-import-kept",
+		"(module m (export a) (def a () 1)) (def f () (if a 1 1)) (import m)",
+		tmpDir,
+		laws,
+	)
+	okNoExp := xaoStKeptGuarded(
+		"r29-no-export-mod-kept",
+		"(module m (def secret () 2)) (import m) (def f () (if secret 1 1))",
+		tmpDir,
+		laws,
+	)
+	okCaseNi := alAnd(
+		xaoExprMayBeNonIntP(
+			[]any{alSym("case"), alSym("x"), []any{1, 5}, []any{alSym("otherwise"), 6}},
+			map[any]any{},
+			alPut(map[any]any{}, alSym("x"), alSym("fix")),
+		),
+		func() any {
+			return (!(alTruthy(xaoExprMayBeNonIntP(
+				[]any{alSym("case"), alSym("x"), []any{1, 5}, []any{true, 6}},
+				map[any]any{},
+				alPut(map[any]any{}, alSym("x"), alSym("fix")),
+			))))
+		},
+	)
+	okCertFl := ((xaoCertInferPred(
+			[]any{alSym("+"), alSym("a"), alSym("b")},
+			alPut(alPut(map[any]any{}, alSym("a"), alSym("total")), alSym("b"), alSym("total")),
+			map[any]any{},
+		) == nil) &&
+		alEq(xaoCertInferPred(
+			[]any{alSym("+"), alSym("a"), alSym("b")},
+			alPut(alPut(map[any]any{}, alSym("a"), alSym("int")), alSym("b"), alSym("int")),
+			map[any]any{},
+		), alSym("int")) &&
+		alEq(xaoCertInferPred(
+			[]any{alSym("+"), alSym("a"), alSym("b")},
+			alPut(alPut(map[any]any{}, alSym("a"), alSym("tint")), alSym("b"), alSym("tint")),
+			map[any]any{},
+		), alSym("tint")))
+	okExtra := xaoStReport(
+		"r29-totality-case-cert-guards",
+		alAnd(
+			okLamTot,
+			func() any {
+				return alAnd(okLamVer, func() any { return alAnd(okCaseNi, func() any { return okCertFl }) })
+			},
+		),
+		"lambda totality/verifier, case otherwise vs t non-int, and cert float + guard verified",
+	)
+	return alAnd(
+		okQ2,
+		func() any {
+			return alAnd(
+				okQ0,
+				func() any {
+					return alAnd(
+						okModPriv,
+						func() any {
+							return alAnd(
+								okExtAs,
+								func() any {
+									return alAnd(okImpOrd, func() any { return alAnd(okNoExp, func() any { return okExtra }) })
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
 // Execute the full internal optimizer self-test suite inside a pre-validated private scratch directory.
 // !caps: (!io !fs !exec !try)
 func xaoRunSelfTestIn(tmpDir any) any {
@@ -26483,6 +26656,7 @@ func xaoRunSelfTestIn(tmpDir any) any {
 		xaoStTestW8Fixes(laws, tmpDir),
 		xaoStTestT9a(laws, tmpDir),
 		xaoStTestT9b(laws, tmpDir, rulesResult),
+		xaoStTestR29Soundness(laws, tmpDir),
 		func() any {
 			badVer := xaoVerifyOneStepCtx(
 				[]any{alSym("->>"), 5, []any{alSym("-"), alSym("x"), 0}},
@@ -27014,7 +27188,7 @@ func xaoMgImportLoopT(imps []any, forms []any, searchRoots XaoStrList, m XaoSymS
 							es3 := alOr(alHead(scExt), func() any { return (alHead(mtr) == nil) })
 							m3 := alTail(scExt)
 							etLocal := xaoApplyImportsInBody(extForms, me3, xaoCollectTopShadow(extForms, map[any]any{}))
-							et3 := xaoShadowMerge(et2, etLocal)
+							et3 := xaoShadowMergeOpOnly(et2, etLocal)
 							return xaoMgImportLoopT(alTail(imps), forms, searchRoots, m3, unres2, me3, et3, es3, vis2, alTail(mtr))
 						}
 					}
@@ -27330,8 +27504,7 @@ func xaoOptimizeProgramGuardedRes(forms []any, laws any, maxIters int64, nodeCap
 		} else {
 			modExps1 := xaoCollectModExportsWithImps(forms, alAt(res, 2))
 			modTdecls := func() any { if (alLen(res) > 5) { return alAt(res, 5) }; return map[any]any{} }()
-			top0 := xaoShadowMerge(alAt(res, 3), xaoCollectTopShadow(forms, map[any]any{}))
-			shadow := xaoApplyImportsInBody(forms, modExps1, top0)
+			shadow := xaoShadowMerge(alAt(res, 3), xaoCollectTopShadow(forms, map[any]any{}))
 			if (alLen(macros) == 0) {
 				return xaoOptimizeProgramCertWithShadowExT(
 					forms,

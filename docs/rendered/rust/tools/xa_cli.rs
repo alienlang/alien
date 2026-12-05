@@ -6000,7 +6000,8 @@ pub fn xac_lean_skip_char(s: String, i: i64, n: i64) -> i64 {
     }
 }
 
-/// Identify Lean 4 soundness-bypassing tokens (sorry, admit, sorryAx, axiom, unsafe, extern, partial, native_decide).
+/// Identify Lean 4 soundness-bypassing tokens (sorry, admit, sorryAx, axiom, opaque, unsafe, extern, partial, native_decide).
+/// Extraction leaves unmodelled results to an explicit AValModel, so no `opaque` constant is ever legitimate output.
 pub fn xac_lean_forbidden_tok_p(tok: String) -> bool {
     (
         (tok == "sorry") ||
@@ -6011,10 +6012,13 @@ pub fn xac_lean_forbidden_tok_p(tok: String) -> bool {
                 (
                     (tok == "axiom") ||
                     (
-                        (tok == "unsafe") ||
+                        (tok == "opaque") ||
                         (
-                            (tok == "implemented_by") ||
-                            ((tok == "extern") || ((tok == "partial") || (tok == "native_decide")))
+                            (tok == "unsafe") ||
+                            (
+                                (tok == "implemented_by") ||
+                                ((tok == "extern") || ((tok == "partial") || (tok == "native_decide")))
+                            )
                         )
                     )
                 )
@@ -9347,20 +9351,29 @@ pub fn xac_prelude_thm_p(tname: String) -> bool {
                     (
                         (tname == "aMapGetOrList_remove_ne") ||
                         (
-                            (tname == "aMapHasList_put_eq") ||
+                            (tname == "aMapAnyDataTagCmp_sym") ||
                             (
-                                (tname == "aMapHasList_put_ne") ||
+                                (tname == "aMapAnyDataTagCmp_str") ||
                                 (
-                                    (tname == "aMapHasList_remove_eq") ||
+                                    (tname == "aMapAnyDataTagCmp_nil") ||
                                     (
-                                        (tname == "aMapHasList_remove_ne") ||
+                                        (tname == "aMapHasList_put_eq") ||
                                         (
-                                            (tname == "aI64VecLenTyped_set") ||
+                                            (tname == "aMapHasList_put_ne") ||
                                             (
-                                                (tname == "aI32VecLenTyped_set") ||
+                                                (tname == "aMapHasList_remove_eq") ||
                                                 (
-                                                    (tname == "aU8VecLenTyped_set") ||
-                                                    ((tname == "aF32VecLenTyped_set") || (tname == "aF32VecLenTyped_scale"))
+                                                    (tname == "aMapHasList_remove_ne") ||
+                                                    (
+                                                        (tname == "aI64VecLenTyped_set") ||
+                                                        (
+                                                            (tname == "aI32VecLenTyped_set") ||
+                                                            (
+                                                                (tname == "aU8VecLenTyped_set") ||
+                                                                ((tname == "aF32VecLenTyped_set") || (tname == "aF32VecLenTyped_scale"))
+                                                            )
+                                                        )
+                                                    )
                                                 )
                                             )
                                         )
@@ -9692,7 +9705,7 @@ pub fn xac_verify_lean_kernel(opts: XacOpts, file_p: String, lean_bin: String, l
             let lean_lines = xac_count_lines(lean_txt);
             if (!forb.is_none()) {
                 xac_rm_temp_dir(lean_dir);
-                xac_err_opts(opts, "verify", concat("Lean proof contains forbidden construct (", head(forb), "): sorry/admit/sorryAx/axiom/unsafe/implemented_by/extern/partial/native_decide are disallowed"), 1, t0)
+                xac_err_opts(opts, "verify", concat("Lean proof contains forbidden construct (", head(forb), "): sorry/admit/sorryAx/axiom/opaque/unsafe/implemented_by/extern/partial/native_decide are disallowed"), 1, t0)
             } else if (spec_theorems < contracts_cnt) {
                 xac_rm_temp_dir(lean_dir);
                 xac_err_opts(opts, "verify", concat("Lean proof count (", spec_theorems.to_string(), ") < declared contracts (", contracts_cnt.to_string(), ")"), 1, t0)

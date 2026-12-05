@@ -5466,7 +5466,8 @@ def xac_lean_skip_char(s: str, i: int, n: int) -> int:
             else:
                 return i
 
-# Identify Lean 4 soundness-bypassing tokens (sorry, admit, sorryAx, axiom, unsafe, extern, partial, native_decide).
+# Identify Lean 4 soundness-bypassing tokens (sorry, admit, sorryAx, axiom, opaque, unsafe, extern, partial, native_decide).
+# Extraction leaves unmodelled results to an explicit AValModel, so no `opaque` constant is ever legitimate output.
 def xac_lean_forbidden_tok_p(tok: str) -> bool:
     return (
         al_equal(tok, "sorry") or
@@ -5477,10 +5478,13 @@ def xac_lean_forbidden_tok_p(tok: str) -> bool:
                 (
                     al_equal(tok, "axiom") or
                     (
-                        al_equal(tok, "unsafe") or
+                        al_equal(tok, "opaque") or
                         (
-                            al_equal(tok, "implemented_by") or
-                            (al_equal(tok, "extern") or (al_equal(tok, "partial") or al_equal(tok, "native_decide")))
+                            al_equal(tok, "unsafe") or
+                            (
+                                al_equal(tok, "implemented_by") or
+                                (al_equal(tok, "extern") or (al_equal(tok, "partial") or al_equal(tok, "native_decide")))
+                            )
                         )
                     )
                 )
@@ -8430,20 +8434,29 @@ def xac_prelude_thm_p(tname: str) -> bool:
                     (
                         al_equal(tname, "aMapGetOrList_remove_ne") or
                         (
-                            al_equal(tname, "aMapHasList_put_eq") or
+                            al_equal(tname, "aMapAnyDataTagCmp_sym") or
                             (
-                                al_equal(tname, "aMapHasList_put_ne") or
+                                al_equal(tname, "aMapAnyDataTagCmp_str") or
                                 (
-                                    al_equal(tname, "aMapHasList_remove_eq") or
+                                    al_equal(tname, "aMapAnyDataTagCmp_nil") or
                                     (
-                                        al_equal(tname, "aMapHasList_remove_ne") or
+                                        al_equal(tname, "aMapHasList_put_eq") or
                                         (
-                                            al_equal(tname, "aI64VecLenTyped_set") or
+                                            al_equal(tname, "aMapHasList_put_ne") or
                                             (
-                                                al_equal(tname, "aI32VecLenTyped_set") or
+                                                al_equal(tname, "aMapHasList_remove_eq") or
                                                 (
-                                                    al_equal(tname, "aU8VecLenTyped_set") or
-                                                    (al_equal(tname, "aF32VecLenTyped_set") or al_equal(tname, "aF32VecLenTyped_scale"))
+                                                    al_equal(tname, "aMapHasList_remove_ne") or
+                                                    (
+                                                        al_equal(tname, "aI64VecLenTyped_set") or
+                                                        (
+                                                            al_equal(tname, "aI32VecLenTyped_set") or
+                                                            (
+                                                                al_equal(tname, "aU8VecLenTyped_set") or
+                                                                (al_equal(tname, "aF32VecLenTyped_set") or al_equal(tname, "aF32VecLenTyped_scale"))
+                                                            )
+                                                        )
+                                                    )
                                                 )
                                             )
                                         )
@@ -8736,7 +8749,7 @@ def xac_verify_lean_kernel(opts: XacOpts, file_p: str, lean_bin: str, lean_exe: 
                                                                                                                             lambda mod_name:
                                                                                                                                 (
                                                                                                                                     lambda lean_lines:
-                                                                                                                                        ((xac_rm_temp_dir(lean_dir), xac_err_opts(opts, "verify", ("Lean proof contains forbidden construct (" + head(forb) + "): sorry/admit/sorryAx/axiom/unsafe/implemented_by/extern/partial/native_decide are disallowed"), 1, t0))[-1] if (not (forb is None)) else ((xac_rm_temp_dir(lean_dir), xac_err_opts(opts, "verify", ("Lean proof count (" + str(spec_theorems) + ") < declared contracts (" + str(contracts_cnt) + ")"), 1, t0))[-1] if (spec_theorems < contracts_cnt) else ((xac_rm_temp_dir(lean_dir), xac_err_opts(opts, "verify", ("Lean law proof count (" + str(law_theorems) + ") < declared laws (" + str(laws_cnt) + ")"), 1, t0))[-1] if (law_theorems < laws_cnt) else ((xac_rm_temp_dir(lean_dir), xac_err_opts(opts, "verify", ("Lean spec+law proof count (" + str(spec_law_theorems) + ") < declared contracts + laws (" + str((contracts_cnt + laws_cnt)) + ")"), 1, t0))[-1] if (spec_law_theorems < (contracts_cnt + laws_cnt)) else ((
+                                                                                                                                        ((xac_rm_temp_dir(lean_dir), xac_err_opts(opts, "verify", ("Lean proof contains forbidden construct (" + head(forb) + "): sorry/admit/sorryAx/axiom/opaque/unsafe/implemented_by/extern/partial/native_decide are disallowed"), 1, t0))[-1] if (not (forb is None)) else ((xac_rm_temp_dir(lean_dir), xac_err_opts(opts, "verify", ("Lean proof count (" + str(spec_theorems) + ") < declared contracts (" + str(contracts_cnt) + ")"), 1, t0))[-1] if (spec_theorems < contracts_cnt) else ((xac_rm_temp_dir(lean_dir), xac_err_opts(opts, "verify", ("Lean law proof count (" + str(law_theorems) + ") < declared laws (" + str(laws_cnt) + ")"), 1, t0))[-1] if (law_theorems < laws_cnt) else ((xac_rm_temp_dir(lean_dir), xac_err_opts(opts, "verify", ("Lean spec+law proof count (" + str(spec_law_theorems) + ") < declared contracts + laws (" + str((contracts_cnt + laws_cnt)) + ")"), 1, t0))[-1] if (spec_law_theorems < (contracts_cnt + laws_cnt)) else ((
                                                                                                                                             (
                                                                                                                                                 lambda ax_cmds:
                                                                                                                                                     write_file(tmp_lean, (lean_txt + "\n" + ax_cmds))

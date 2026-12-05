@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 146 fns, 0 structs | 45 effectful]
+% [Alien pure view (erlang) | 150 fns, 0 structs | 45 effectful]
 % effects: sys-exec=13, spawn=1
 -module(alien_mod).
 -export([xaf_is_ws/1, xaf_is_nl/1, xaf_scan_left_while/4, xaf_scan_right_while/4, xaf_trim_left/3, xaf_trim_right/3, xaf_trim/1, xaf_contains/2, xaf_trunc/2, xaf_path_join/2, xaf_file_exists_p/1, xaf_executable_p/1, xaf_ms_since/1, xaf_parse_uint_loop/4, xaf_parse_uint/1, xaf_nth_list_or/3, xaf_nth_list/2, xaf_list_len_loop/2, xaf_list_len/1, xaf_filter_fix_vars/3, xaf_rng_next/1, xaf_rng_range/2, xaf_rng_pick_or/3, xaf_rng_pick/2, xaf_int_boundary_pool/0, xaf_small_int_pool/0, xaf_int_cmp_op/1, xaf_fx_cmp_op/1, xaf_int_bin_op/1, xaf_fx_bin_op/1, xaf_fx_bit_op/1, xaf_shift_amt_pool/0, xaf_gen_int_leaf/3, xaf_gen_int_expr/5, xaf_gen_int_prog/1, xaf_gen_ftree/2, xaf_gen_adt_prog/1, xaf_gen_o2_stress_prog_ex/2, xaf_gen_o2_stress_prog/1, xaf_adv_oob_pool/0, xaf_adv_bad_pool/0, xaf_adv_pick_one/2, xaf_adv_gen_list/3, xaf_gen_adv_prog/1, xaf_big_f64_mul_pool/0, xaf_small_coef_pool/0, xaf_str_key_pool_a/0, xaf_str_key_pool_b/0, xaf_str_key_pool_c/0, xaf_int_key_pool_a/0, xaf_int_key_pool_b/0, xaf_gen_jit_stress_prog/1, xaf_gen_wave2_prog/1, xaf_curated_cases/0, xaf_resolve_lean/1, xaf_run_cmd/2, xaf_format_lean_int/1, xaf_find_nl/3, xaf_allowed_axiom_p/1, xaf_check_axioms_csv/3, xaf_verify_oracle_axioms_loop/4, xaf_verify_lean_oracle/5, xaf_verify_ir_case/3, xaf_verify_air_eval_case/5, xaf_make_t_tokens/2, xaf_make_t_list_str/1, xaf_last_elem/1, xaf_find_fuzz_main/1, xaf_adv_expected_output/1, xaf_verify_adv_case/5, xaf_verify_pure_case/5, xaf_run_case/5, xaf_run_curated_loop/6, xaf_gen_by_mode/2, xaf_run_fuzz_loop/8, xaf_jit_t2_sample_p/1, xaf_gen_jit_batch_by_mode/2, xaf_gen_jit_batch_loop/6, xaf_jit_batch_driver_src/0, xaf_parse_batch_out_loop/8, xaf_diff_res_maps/5, xaf_wire_u32/1, xaf_wire_i64/1, xaf_wire_str/1, xaf_wire_fix/1, xaf_wire_dec_u32/2, xaf_wire_sbw_req/1, xaf_wire_dec_sbw_reply/1, xaf_verify_jit_t2_gc64k_loop/4, xaf_take_chunk/3, xaf_build_eval_chunk_src/4, xaf_parse_eval_chunk_out/8, xaf_verify_jit_eval_batched/7, xaf_run_jit_batch/4, xaf_min2/2, xaf_worker_cfg/14, xaf_exec_pool_job/3, xaf_job_meta/1, xaf_pool_worker_loop/3, xaf_pool_worker/16, xaf_spawn_pool_workers/5, xaf_dispatch_init/4, xaf_fail_queued/3, xaf_pool_loop/5, xaf_build_curated_jobs/8, xaf_build_fuzz_jobs/10, xaf_check_pool_cases/3, xaf_run_serial/5, xaf_run_parallel/6, xaf_print_help/0, xaf_last_slash/2, xaf_self_dir/0, xaf_default_path/2, xaf_fill_default/4, xaf_fill_defaults/1, xaf_default_cfg/0, xaf_parse_args_loop/2, xaf_rstrip_nl_loop/2, xaf_rstrip_nl/1, xaf_mktemp_dir/0, xaf_cleanup_and_exit/4, xa_cli_main/0]).
@@ -1486,6 +1486,175 @@ xaf_lean_extract_case(LeanTool, Td, CaseId, Lp) ->
             end
     end.
 
+%% Build the oracle_match suffix appended after an extracted `end FuzzCheck`. Extracted model-dependent ops take an
+%% arbitrary AValModel, so the interpretation is always declared; non-recursive helpers are unfolded by `simp` before
+%% falling back to fully-unfolding `rfl` (avoiding exponential call-by-name `whnf` on nested `let __xg1` guards).
+% local
+% -spec xaf_lean_oracle_thm(string(), string()) -> string().
+xaf_lean_oracle_thm(Lsrc, NativeOut) ->
+    Lint = xaf_format_lean_int(NativeOut),
+    HasTyped = xaf_contains(Lsrc, "def fuzz_main_typed"),
+    HasFuel = xaf_contains(Lsrc, "def fuzz_main (fuel : Nat)"),
+    HasCase = xaf_contains(Lsrc, "aCaseHit"),
+    HasFhelp = xaf_contains(Lsrc, "def f_help"),
+    HasNested = xaf_contains(Lsrc, "def nested_chk"),
+    HasMixfp = xaf_contains(Lsrc, "def mix_fp"),
+    CaseLem = case al_truthy(HasCase) of
+        true -> ("-- A NaN or data-tag/int comparison against the key depends on the interpretation.\n" ++ "private theorem aCaseHit_int (sc : FuzzCheck.AVal) (y : Int) :\n" ++ "    FuzzCheck.aCaseHit sc [FuzzCheck.AVal.int y] =\n" ++ "      (if FuzzCheck.aHasNaN sc || FuzzCheck.aHasDataTagIntCmp sc (FuzzCheck.AVal.int y) then\n" ++ "         FuzzCheck.aUnmodelled \"case-opaque\" (FuzzCheck.AVal.pair sc (FuzzCheck.AVal.int y))\n" ++ "       else FuzzCheck.aBool (FuzzCheck.aValEq sc (FuzzCheck.AVal.int y))) := by\n" ++ "  simp [FuzzCheck.aCaseHit, FuzzCheck.aBool]\n");
+        false -> ""
+    end,
+    SimpArgs = ("FuzzCheck.fuzz_main" ++ case al_truthy(HasFhelp) of
+    true -> ", FuzzCheck.f_help";
+    false -> ""
+end ++ case al_truthy(HasNested) of
+    true -> ", FuzzCheck.nested_chk";
+    false -> ""
+end ++ case al_truthy(HasMixfp) of
+    true -> ", FuzzCheck.mix_fp";
+    false -> ""
+end ++ case al_truthy(HasCase) of
+    true -> ", aCaseHit_int";
+    false -> ""
+end),
+    UnfoldDec = "(apply of_decide_eq_true; with_unfolding_all rfl)",
+    Tactic = ("by\n  first\n  | decide\n  | decide +kernel\n" ++ "  | (simp [" ++ SimpArgs ++ "]; first | rfl | decide | " ++ UnfoldDec ++ ")\n" ++ "  | (simp only [" ++ SimpArgs ++ "]; first | decide | " ++ UnfoldDec ++ ")\n" ++ "  | " ++ UnfoldDec),
+    Lhs = case al_truthy(HasTyped) of
+        true -> "FuzzCheck.fuzz_main_typed";
+        false -> case al_truthy(HasFuel) of
+            true -> "FuzzCheck.fuzz_main 100";
+            false -> "FuzzCheck.fuzz_main"
+        end
+    end,
+    Rhs = case al_truthy(HasTyped) of
+        true -> Lint;
+        false -> (".int " ++ Lint)
+    end,
+    ("\n-- Extracted model-dependent ops take the interpretation; the oracle must hold for every one.\n" ++ "set_option linter.unusedSectionVars false\n" ++ "variable [FuzzCheck.AValModel]\n" ++ CaseLem ++ "\n-- Differential fuzz oracle\n" ++ "set_option maxHeartbeats 1000000 in\n" ++ "set_option linter.unusedSimpArgs false in\n" ++ "theorem oracle_match : " ++ Lhs ++ " = " ++ Rhs ++ " := " ++ Tactic ++ "\n" ++ "#print axioms oracle_match\n").
+
+%% Header reopening FuzzCheck over the imported FuzzPrelude.olean. Section variables do not cross module boundaries,
+%% so the extracted definitions re-declare the interpretation that the prelude's model-dependent ops require.
+% local
+% -spec xaf_lean_fast_header() -> string().
+xaf_lean_fast_header() ->
+    ("import FuzzPrelude\nnamespace FuzzCheck\nset_option linter.unusedVariables false\n" ++ "set_option linter.unusedSectionVars false\nvariable [AValModel]\n").
+
+%% True when both markers occur in `s` and `a` comes first (ordering checks on generated Lean text).
+% local
+% -spec xaf_before_p(string(), string(), string()) -> boolean().
+xaf_before_p(S, A, B) ->
+    I = string_find(S, A, 0),
+    J = string_find(S, B, 0),
+    ((I >= 0) andalso (J > I)).
+
+%% Pin the oracle template: every extraction shape (no `case`, `case` + helper + fuel, ADT helpers, typed) declares the
+%% model before any statement that needs it, unfolds non-recursive helpers via `simp` before bare full-unfolding `rfl`
+%% (excluding fuel-recursive helpers), and the fast path re-declares the model.
+% local
+% -spec xaf_lean_oracle_template_self_test() -> boolean().
+xaf_lean_oracle_template_self_test() ->
+    Var = "\nvariable [FuzzCheck.AValModel]\n",
+    UnfoldDec = "(apply of_decide_eq_true; with_unfolding_all rfl)",
+    BareUnfold = ("\n  | " ++ UnfoldDec ++ "\n"),
+    Plain = xaf_lean_oracle_thm(
+        "def fuzz_main : AVal :=\n  (aVecRef (AVal.vec [AVal.int 1]) (AVal.int 0))\nend FuzzCheck\n",
+        "1"
+    ),
+    Cased = xaf_lean_oracle_thm(
+        ("def f_rec (fuel : Nat) (n : AVal) : AVal := n\n" ++ "def f_help (a : AVal) : AVal := a\n" ++ "def fuzz_main (fuel : Nat) : AVal :=\n" ++ "  (if aTruth (aCaseHit (AVal.int 1) [(AVal.int 1)]) then (AVal.int 2) else (AVal.int 3))\n"),
+        "-5"
+    ),
+    Adt = xaf_lean_oracle_thm(
+        ("def eval_ft (fuel : Nat) (tr : AVal) : AVal := tr\n" ++ "def mix_fp (p : AVal) (k : AVal) : AVal := k\n" ++ "def nested_chk (tr : AVal) : AVal := tr\n" ++ "def fuzz_main : AVal := (nested_chk (mix_fp (AVal.int 1) (AVal.int 2)))\n"),
+        "189"
+    ),
+    Typed = xaf_lean_oracle_thm("def fuzz_main_typed : Int := 3\n", "-3"),
+    Fast = xaf_lean_fast_header(),
+    case al_truthy(xaf_before_p(Plain, Var, "theorem oracle_match : FuzzCheck.fuzz_main = .int 1 := ")) of
+        true ->
+            case al_truthy(xaf_contains(Plain, UnfoldDec)) of
+                true ->
+                    case al_truthy(xaf_before_p(Plain, "  | (simp [FuzzCheck.fuzz_main]; first | rfl | decide | ", BareUnfold)) of
+                        true ->
+                            case al_truthy(xaf_contains(Plain, "simp only [FuzzCheck.fuzz_main]; ")) of
+                                true ->
+                                    case (not al_truthy(xaf_contains(Plain, "aCaseHit_int"))) of
+                                        true ->
+                                            case (not al_truthy(xaf_contains(Plain, "of_decide_eq_true; rfl"))) of
+                                                true ->
+                                                    case al_truthy(xaf_before_p(Cased, Var, "private theorem aCaseHit_int")) of
+                                                        true ->
+                                                            case al_truthy(xaf_before_p(
+                                                                Cased,
+                                                                "private theorem aCaseHit_int",
+                                                                "theorem oracle_match : FuzzCheck.fuzz_main 100 = .int (-5) := "
+                                                            )) of
+                                                                true ->
+                                                                    case al_truthy(xaf_before_p(
+                                                                        Cased,
+                                                                        "  | (simp [FuzzCheck.fuzz_main, FuzzCheck.f_help, aCaseHit_int]; first | rfl | decide | ",
+                                                                        BareUnfold
+                                                                    )) of
+                                                                        true ->
+                                                                            case al_truthy(xaf_contains(Cased, "simp only [FuzzCheck.fuzz_main, FuzzCheck.f_help, aCaseHit_int]; ")) of
+                                                                                true ->
+                                                                                    case (not al_truthy(xaf_contains(Cased, "f_rec"))) of
+                                                                                        true ->
+                                                                                            case (not al_truthy(xaf_contains(Cased, "of_decide_eq_true; rfl"))) of
+                                                                                                true ->
+                                                                                                    case al_truthy(xaf_before_p(Adt, Var, "theorem oracle_match : FuzzCheck.fuzz_main = .int 189 := ")) of
+                                                                                                        true ->
+                                                                                                            case al_truthy(xaf_before_p(
+                                                                                                                Adt,
+                                                                                                                "  | (simp [FuzzCheck.fuzz_main, FuzzCheck.nested_chk, FuzzCheck.mix_fp]; first | rfl | decide | ",
+                                                                                                                BareUnfold
+                                                                                                            )) of
+                                                                                                                true ->
+                                                                                                                    case al_truthy(xaf_contains(Adt, "simp only [FuzzCheck.fuzz_main, FuzzCheck.nested_chk, FuzzCheck.mix_fp]; ")) of
+                                                                                                                        true ->
+                                                                                                                            case (not al_truthy(xaf_contains(Adt, "eval_ft"))) of
+                                                                                                                                true ->
+                                                                                                                                    case al_truthy(xaf_before_p(Typed, Var, "theorem oracle_match : FuzzCheck.fuzz_main_typed = (-3) := ")) of
+                                                                                                                                        true ->
+                                                                                                                                            case al_truthy(xaf_before_p(Fast, "\nnamespace FuzzCheck\n", "\nvariable [AValModel]\n")) of
+                                                                                                                                                true ->
+                                                                                                                                                    xaf_before_p(Fast, "import FuzzPrelude\n", "\nnamespace FuzzCheck\n");
+                                                                                                                                                false -> nil
+                                                                                                                                            end;
+                                                                                                                                        false -> nil
+                                                                                                                                    end;
+                                                                                                                                false -> nil
+                                                                                                                            end;
+                                                                                                                        false -> nil
+                                                                                                                    end;
+                                                                                                                false -> nil
+                                                                                                            end;
+                                                                                                        false -> nil
+                                                                                                    end;
+                                                                                                false -> nil
+                                                                                            end;
+                                                                                        false -> nil
+                                                                                    end;
+                                                                                false -> nil
+                                                                            end;
+                                                                        false -> nil
+                                                                    end;
+                                                                false -> nil
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
 %% Append oracle_match proof to extracted td/<case-id>.lean and kernel-check via live Lean 4 (importing fresh td/FuzzPrelude.olean when available).
 % local
 % !caps: (!fs !exec !try)
@@ -1497,35 +1666,7 @@ xaf_lean_check_extracted(LeanBin, Td, CaseId, NativeOut, PreludePrefix, PreludeO
         true -> (CaseId ++ " failed to read extracted Lean file: " ++ LeanFile);
         false ->
             Lsrc = al_at(Rr, 1),
-            Lint = xaf_format_lean_int(NativeOut),
-            HasTyped = xaf_contains(Lsrc, "def fuzz_main_typed"),
-            HasFuel = xaf_contains(Lsrc, "def fuzz_main (fuel : Nat)"),
-            HasCase = xaf_contains(Lsrc, "aCaseHit"),
-            HasFhelp = xaf_contains(Lsrc, "def f_help"),
-            CaseLem = case al_truthy(HasCase) of
-                true -> ("\n-- Mirrors the hardened `aCaseHit` fold: a NaN or data-tag/int comparison against the key is\n" ++ "-- kernel-opaque, and only a decided comparison collapses to a boolean hit.\n" ++ "private theorem aCaseHit_int (sc : FuzzCheck.AVal) (y : Int) :\n" ++ "    FuzzCheck.aCaseHit sc [FuzzCheck.AVal.int y] =\n" ++ "      (if FuzzCheck.aHasNaN sc || FuzzCheck.aHasDataTagIntCmp sc (FuzzCheck.AVal.int y) then\n" ++ "         FuzzCheck.aUnmodelled \"case-opaque\" (FuzzCheck.AVal.pair sc (FuzzCheck.AVal.int y))\n" ++ "       else FuzzCheck.aBool (FuzzCheck.aValEq sc (FuzzCheck.AVal.int y))) := by\n" ++ "  simp [FuzzCheck.aCaseHit, FuzzCheck.aBool]\n");
-                false -> ""
-            end,
-            SimpArgs = case al_truthy(HasFhelp) of
-                true -> "FuzzCheck.fuzz_main, FuzzCheck.f_help, aCaseHit_int";
-                false -> "FuzzCheck.fuzz_main, aCaseHit_int"
-            end,
-            Tactic = case al_truthy(HasCase) of
-                true -> ("by\n  first\n  | decide\n  | (simp only [" ++ SimpArgs ++ "]; decide)");
-                false -> "by decide"
-            end,
-            Lhs = case al_truthy(HasTyped) of
-                true -> "FuzzCheck.fuzz_main_typed";
-                false -> case al_truthy(HasFuel) of
-                    true -> "FuzzCheck.fuzz_main 100";
-                    false -> "FuzzCheck.fuzz_main"
-                end
-            end,
-            Rhs = case al_truthy(HasTyped) of
-                true -> Lint;
-                false -> (".int " ++ Lint)
-            end,
-            Thm = (CaseLem ++ "\n-- Differential fuzz oracle\n" ++ "set_option linter.unusedSimpArgs false in\n" ++ "theorem oracle_match : " ++ Lhs ++ " = " ++ Rhs ++ " := " ++ Tactic ++ "\n" ++ "#print axioms oracle_match\n"),
+            Thm = xaf_lean_oracle_thm(Lsrc, NativeOut),
             case (al_truthy(xaf_contains(Lsrc, "sorry")) orelse al_truthy(xaf_contains(Thm, "sorry"))) of
                 true -> (CaseId ++ " generated Lean file contains sorry");
                 false ->
@@ -1546,7 +1687,7 @@ xaf_lean_check_extracted(LeanBin, Td, CaseId, NativeOut, PreludePrefix, PreludeO
                         true ->
                             FastFile = xaf_path_join(Td, (CaseId ++ "_fast.lean")),
                             Rest = al_sub(Lsrc, al_len(PreludePrefix), al_len(Lsrc)),
-                            FastSrc = ("import FuzzPrelude\nnamespace FuzzCheck\nset_option linter.unusedVariables false\n" ++ Rest ++ Thm),
+                            FastSrc = (xaf_lean_fast_header() ++ Rest ++ Thm),
                             write_file(FastFile, FastSrc),
                             sys_exec(["/usr/bin/env", LeanPathEnv, LeanBin, "-j", "2", FastFile], "");
                         false ->
@@ -3672,91 +3813,95 @@ xa_cli_main() ->
                                                             false -> case (al_truthy(SelfTest) andalso (not al_truthy(xaf_ir_summary_self_test()))) of
                                                                 true -> print("alien-fuzz: IR summary parser self-test failed"),
                                                                 1;
-                                                                false -> LeanSkip = case al_truthy(SelfTest) of
-                                                                    true ->
-                                                                        ((not al_truthy(ExpLeanOracle)) andalso
-                                                                            ((LeanBin =:= nil orelse LeanBin =:= []) orelse (not al_truthy(LeanToolOk))));
-                                                                    false -> nil
-                                                                end,
-                                                                LeanSkipWhy = case (LeanBin =:= nil orelse LeanBin =:= []) of
-                                                                    true -> "lean not found";
-                                                                    false -> "alien-lean not found"
-                                                                end,
-                                                                IrSkip = ((IrMode =:= auto) andalso (not al_truthy(IrAvail))),
-                                                                _Lsk = case al_truthy(LeanSkip) of
-                                                                    true -> print(("[SKIP] Lean 4 differential oracle: " ++ LeanSkipWhy));
-                                                                    false -> nil
-                                                                end,
-                                                                _Isk = case al_truthy(IrSkip) of
-                                                                    true -> print("[SKIP] Live IR CFG verifier: alien-ir-verify not found");
-                                                                    false -> nil
-                                                                end,
-                                                                SkipBanner = case (al_truthy(LeanSkip) andalso al_truthy(IrSkip)) of
-                                                                    true -> (LeanSkipWhy ++ "; alien-ir-verify not found");
-                                                                    false -> case al_truthy(LeanSkip) of
-                                                                        true -> (LeanSkipWhy ++ "; Lean oracle NOT verified");
-                                                                        false -> case al_truthy(IrSkip) of
-                                                                            true -> "alien-ir-verify not found; IR verification NOT run";
-                                                                            false -> true
+                                                                false -> case (al_truthy(SelfTest) andalso (not al_truthy(xaf_lean_oracle_template_self_test()))) of
+                                                                    true -> print("alien-fuzz: Lean oracle template self-test failed"),
+                                                                    1;
+                                                                    false -> LeanSkip = case al_truthy(SelfTest) of
+                                                                        true ->
+                                                                            ((not al_truthy(ExpLeanOracle)) andalso
+                                                                                ((LeanBin =:= nil orelse LeanBin =:= []) orelse (not al_truthy(LeanToolOk))));
+                                                                        false -> nil
+                                                                    end,
+                                                                    LeanSkipWhy = case (LeanBin =:= nil orelse LeanBin =:= []) of
+                                                                        true -> "lean not found";
+                                                                        false -> "alien-lean not found"
+                                                                    end,
+                                                                    IrSkip = ((IrMode =:= auto) andalso (not al_truthy(IrAvail))),
+                                                                    _Lsk = case al_truthy(LeanSkip) of
+                                                                        true -> print(("[SKIP] Lean 4 differential oracle: " ++ LeanSkipWhy));
+                                                                        false -> nil
+                                                                    end,
+                                                                    _Isk = case al_truthy(IrSkip) of
+                                                                        true -> print("[SKIP] Live IR CFG verifier: alien-ir-verify not found");
+                                                                        false -> nil
+                                                                    end,
+                                                                    SkipBanner = case (al_truthy(LeanSkip) andalso al_truthy(IrSkip)) of
+                                                                        true -> (LeanSkipWhy ++ "; alien-ir-verify not found");
+                                                                        false -> case al_truthy(LeanSkip) of
+                                                                            true -> (LeanSkipWhy ++ "; Lean oracle NOT verified");
+                                                                            false -> case al_truthy(IrSkip) of
+                                                                                true -> "alien-ir-verify not found; IR verification NOT run";
+                                                                                false -> true
+                                                                            end
                                                                         end
-                                                                    end
-                                                                end,
-                                                                WantLean = case (not (LeanBin =:= nil orelse LeanBin =:= [])) of
-                                                                    true ->
-                                                                        case al_truthy(LeanToolOk) of
-                                                                            true ->
-                                                                                case ExpLeanOracle of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> SelfTest end;
-                                                                            false -> nil
-                                                                        end;
-                                                                    false -> nil
-                                                                end,
-                                                                Cfg1 = al_put(Cfg0, "lean-bin", LeanBin),
-                                                                Cfg2 = al_put(Cfg1, "lean-oracle", WantLean),
-                                                                Cfg = al_put(Cfg2, "ir-verify", WantIr),
-                                                                TdRes = xaf_mktemp_dir(),
-                                                                case al_null(al_car(TdRes)) of
-                                                                    true ->
-                                                                        print(("alien-fuzz: " ++ al_cdr(TdRes))),
-                                                                        1;
-                                                                    false ->
-                                                                        Td = al_cdr(TdRes),
-                                                                        Tr = al_try(fun() -> {values, RunErr, LeanC1, IrC1, AirC1, T2N, JeN} = case (Jobs =< 1) of
+                                                                    end,
+                                                                    WantLean = case (not (LeanBin =:= nil orelse LeanBin =:= [])) of
+                                                                        true ->
+                                                                            case al_truthy(LeanToolOk) of
+                                                                                true ->
+                                                                                    case ExpLeanOracle of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> SelfTest end;
+                                                                                false -> nil
+                                                                            end;
+                                                                        false -> nil
+                                                                    end,
+                                                                    Cfg1 = al_put(Cfg0, "lean-bin", LeanBin),
+                                                                    Cfg2 = al_put(Cfg1, "lean-oracle", WantLean),
+                                                                    Cfg = al_put(Cfg2, "ir-verify", WantIr),
+                                                                    TdRes = xaf_mktemp_dir(),
+                                                                    case al_null(al_car(TdRes)) of
+                                                                        true ->
+                                                                            print(("alien-fuzz: " ++ al_cdr(TdRes))),
+                                                                            1;
+                                                                        false ->
+                                                                            Td = al_cdr(TdRes),
+                                                                            Tr = al_try(fun() -> {values, RunErr, LeanC1, IrC1, AirC1, T2N, JeN} = case (Jobs =< 1) of
         true -> xaf_run_serial(Cfg, Td, SelfTest, Count, JitN);
         false -> xaf_run_parallel(Cfg, Td, SelfTest, Count, JitN, Jobs)
     end,
     al_vec([RunErr, LeanC1, IrC1, AirC1, T2N, JeN]) end),
-                                                                        case (not ((is_tuple(Tr) andalso element(1, Tr) =:= al_vec) andalso (al_at(Tr, 0) =:= ok))) of
-                                                                            true -> xaf_cleanup_and_exit(Td, T0, nil, ("fuzz runtime error: " ++ al_str(al_vec_get_or(Tr, 1, nil))));
-                                                                            false ->
-                                                                                Rv = al_at(Tr, 1),
-                                                                                RunErr_1 = al_at(Rv, 0),
-                                                                                LeanC1_1 = al_at(Rv, 1),
-                                                                                IrC1_1 = al_at(Rv, 2),
-                                                                                AirC1_1 = al_at(Rv, 3),
-                                                                                T2N_1 = al_at(Rv, 4),
-                                                                                JeN_1 = al_at(Rv, 5),
-                                                                                case (not (RunErr_1 =:= nil orelse RunErr_1 =:= [])) of
-                                                                                    true -> xaf_cleanup_and_exit(Td, T0, nil, RunErr_1);
-                                                                                    false ->
-                                                                                        CurN = case al_truthy(SelfTest) of
-                                                                                            true -> xaf_list_len(xaf_curated_cases());
-                                                                                            false -> 0
-                                                                                        end,
-                                                                                        Tot = al_wrap((al_wrap((CurN + Count)) + JitN)),
-                                                                                        xaf_cleanup_and_exit(
-                                                                                            Td,
-                                                                                            T0,
-                                                                                            SkipBanner,
-                                                                                            ("cases=" ++ al_str(Tot) ++ " curated=" ++ al_str(CurN) ++ " random=" ++ al_str(Count) ++ " seed=" ++ al_str(maps:get("seed", Cfg, nil)) ++ " lean_oracles=" ++ al_str(LeanC1_1) ++ case al_truthy(LeanSkip) of
-                                                                                                true -> ("(SKIPPED: " ++ LeanSkipWhy ++ ")");
-                                                                                                false -> ""
-                                                                                            end ++ " air_eval=" ++ al_str(AirC1_1) ++ " ir_verified=" ++ al_str(IrC1_1) ++ case al_truthy(IrSkip) of
-                                                                                                true -> "(SKIPPED: alien-ir-verify not found)";
-                                                                                                false -> ""
-                                                                                            end ++ " jit_batch=" ++ al_str(JitN) ++ " tier2_seccomp=" ++ al_str(T2N_1) ++ " jit_eval=" ++ al_str(JeN_1) ++ " mismatches=0 crashes=0")
-                                                                                        )
-                                                                                end
-                                                                        end
+                                                                            case (not ((is_tuple(Tr) andalso element(1, Tr) =:= al_vec) andalso (al_at(Tr, 0) =:= ok))) of
+                                                                                true -> xaf_cleanup_and_exit(Td, T0, nil, ("fuzz runtime error: " ++ al_str(al_vec_get_or(Tr, 1, nil))));
+                                                                                false ->
+                                                                                    Rv = al_at(Tr, 1),
+                                                                                    RunErr_1 = al_at(Rv, 0),
+                                                                                    LeanC1_1 = al_at(Rv, 1),
+                                                                                    IrC1_1 = al_at(Rv, 2),
+                                                                                    AirC1_1 = al_at(Rv, 3),
+                                                                                    T2N_1 = al_at(Rv, 4),
+                                                                                    JeN_1 = al_at(Rv, 5),
+                                                                                    case (not (RunErr_1 =:= nil orelse RunErr_1 =:= [])) of
+                                                                                        true -> xaf_cleanup_and_exit(Td, T0, nil, RunErr_1);
+                                                                                        false ->
+                                                                                            CurN = case al_truthy(SelfTest) of
+                                                                                                true -> xaf_list_len(xaf_curated_cases());
+                                                                                                false -> 0
+                                                                                            end,
+                                                                                            Tot = al_wrap((al_wrap((CurN + Count)) + JitN)),
+                                                                                            xaf_cleanup_and_exit(
+                                                                                                Td,
+                                                                                                T0,
+                                                                                                SkipBanner,
+                                                                                                ("cases=" ++ al_str(Tot) ++ " curated=" ++ al_str(CurN) ++ " random=" ++ al_str(Count) ++ " seed=" ++ al_str(maps:get("seed", Cfg, nil)) ++ " lean_oracles=" ++ al_str(LeanC1_1) ++ case al_truthy(LeanSkip) of
+                                                                                                    true -> ("(SKIPPED: " ++ LeanSkipWhy ++ ")");
+                                                                                                    false -> ""
+                                                                                                end ++ " air_eval=" ++ al_str(AirC1_1) ++ " ir_verified=" ++ al_str(IrC1_1) ++ case al_truthy(IrSkip) of
+                                                                                                    true -> "(SKIPPED: alien-ir-verify not found)";
+                                                                                                    false -> ""
+                                                                                                end ++ " jit_batch=" ++ al_str(JitN) ++ " tier2_seccomp=" ++ al_str(T2N_1) ++ " jit_eval=" ++ al_str(JeN_1) ++ " mismatches=0 crashes=0")
+                                                                                            )
+                                                                                    end
+                                                                            end
+                                                                    end
                                                                 end
                                                             end
                                                         end

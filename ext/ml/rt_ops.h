@@ -6901,6 +6901,15 @@ static bool rt_op_rowwise_adagrad_state(RtState *st, const RtSlot *weight, const
                     sumv = _mm512_add_ps(sumv, _mm512_mul_ps(gv, gv));
                 }
                 acc = _mm512_reduce_add_ps(sumv);
+#else
+                /* Same canonical order as the AVX-512 build (16 lane partials, then the fixed
+                 * _mm512_reduce_add_ps tree) so every build and CUDA kernel 3 agree bit for bit. */
+                float lane[16] = {0};
+                for (; d + 16 <= D; d += 16)
+                    for (int j = 0; j < 16; ++j) lane[j] += gr[d + j] * gr[d + j];
+                for (int j = 0; j < 8; ++j) lane[j] = lane[j + 8] + lane[j];
+                for (int j = 0; j < 4; ++j) lane[j] = lane[j + 4] + lane[j];
+                acc = (lane[0] + lane[2]) + (lane[1] + lane[3]);
 #endif
                 for (; d < D; ++d) acc += gr[d] * gr[d];
             } else {

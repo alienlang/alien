@@ -11,7 +11,7 @@
           "propext"
         ],
         "file": "alien_actor_sandbox_proofs.lean",
-        "lean_check_ms": 19849,
+        "lean_check_ms": 13426,
         "loc": 2425,
         "sorry_axiom_count": 0,
         "sorry_count": 0,
@@ -24,7 +24,7 @@
           "propext"
         ],
         "file": "alien_compiler_proofs.lean",
-        "lean_check_ms": 10125,
+        "lean_check_ms": 4954,
         "loc": 2111,
         "sorry_axiom_count": 0,
         "sorry_count": 0,
@@ -37,7 +37,7 @@
           "propext"
         ],
         "file": "alien_gc_hamt_proofs.lean",
-        "lean_check_ms": 16396,
+        "lean_check_ms": 9418,
         "loc": 3925,
         "sorry_axiom_count": 0,
         "sorry_count": 0,
@@ -50,7 +50,7 @@
           "propext"
         ],
         "file": "alien_macro_proofs.lean",
-        "lean_check_ms": 45693,
+        "lean_check_ms": 33387,
         "loc": 8237,
         "sorry_axiom_count": 0,
         "sorry_count": 0,
@@ -63,7 +63,7 @@
           "propext"
         ],
         "file": "alien_opt_rules.lean",
-        "lean_check_ms": 10160,
+        "lean_check_ms": 4575,
         "loc": 2452,
         "sorry_axiom_count": 0,
         "sorry_count": 0,
@@ -76,7 +76,7 @@
           "propext"
         ],
         "file": "alien_security_invariants.lean",
-        "lean_check_ms": 32954,
+        "lean_check_ms": 23549,
         "loc": 5303,
         "sorry_axiom_count": 0,
         "sorry_count": 0,
@@ -95,15 +95,15 @@
       "bonus_corollaries_proved": 1,
       "core_theorems_proved": 7,
       "core_theorems_total": 7,
-      "extracted_lean_code_loc": 1144,
-      "extracted_lean_loc": 1199,
-      "extraction_ms": 42.52,
-      "lean_extract_check_ms": 19709,
-      "lean_proofs_check_ms": 2463,
-      "lean_total_check_ms": 22172,
+      "extracted_lean_code_loc": 1184,
+      "extracted_lean_loc": 1236,
+      "extraction_ms": 4.17,
+      "lean_extract_check_ms": 13786,
+      "lean_proofs_check_ms": 2034,
+      "lean_total_check_ms": 15820,
       "mechanical_extraction": true,
-      "proofs_lean_code_loc": 76,
-      "proofs_lean_loc": 101,
+      "proofs_lean_code_loc": 77,
+      "proofs_lean_loc": 103,
       "sorry_axiom_count": 0,
       "sorry_count": 0,
       "theorem_hypotheses": {
@@ -116,8 +116,8 @@
         "pure_audit_rejects_setq": 0
       },
       "total_hypotheses_7_theorems": 1,
-      "total_lean_code_loc": 1220,
-      "total_lean_loc": 1300
+      "total_lean_code_loc": 1261,
+      "total_lean_loc": 1339
     },
     "c11_model": {
       "axioms_observed": [
@@ -126,7 +126,7 @@
       ],
       "core_theorems_proved": 7,
       "core_theorems_total": 7,
-      "lean_total_check_ms": 2973,
+      "lean_total_check_ms": 1537,
       "mechanical_extraction": false,
       "model_and_proofs_code_loc": 423,
       "model_and_proofs_lean_loc": 514,
@@ -145,29 +145,29 @@
     },
     "lean_version": "Lean (version 4.36.0, x86_64-unknown-linux-gnu, commit 611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9, Release)",
     "ratios": {
-      "c_vs_alien_handwritten_code_loc": 5.57,
-      "c_vs_alien_handwritten_loc": 5.09,
+      "c_vs_alien_handwritten_code_loc": 5.49,
+      "c_vs_alien_handwritten_loc": 4.99,
       "c_vs_alien_hypotheses": 53.0,
-      "c_vs_alien_total_lean_loc": 0.4
+      "c_vs_alien_total_lean_loc": 0.38
     },
     "verif_targets_aln_loc": 149
   },
   "self_test": {
     "passed": true,
     "summary": [
-      "[PASS] prelude-single-opaque -- only aUnmodelled; extra opaque and lexer edge cases checked",
+      "[PASS] prelude-zero-opaque -- no opaque declarations (AValModel interpretation); retired aUnmodelled marker, extra opaque and lexer edge cases rejected",
       "[PASS] purity-refuses-defvar-setq -- rejected 78 impure or unmodeled cases + float literals (fail closed); accepted quoted symbols",
-      "[PASS] live-lean4-kernel -- exit=0 sorry=0 defuns=8 lean_lines=92 bin=/home/yariv/.local/bin/lean",
-      "[PASS] typed-lean4-kernel -- exit=0 sorry=0 typed_defuns=13 lean_lines=172",
-      "[PASS] contracts-lean4-auto-proof -- exit=0 sorry=0 theorems=11 defuns=13 lean_lines=193",
-      "[PASS] adt-inductive-lean4 -- exit=0 sorry=0 inductive=Expr defuns=5 lean_lines=71",
-      "[PASS] recursive-decreases-lean4 -- exit=0 sorry=0 theorems=3 buggy_rejected=t defuns=3 lean_lines=77",
+      "[PASS] live-lean4-kernel -- exit=0 sorry=0 defuns=8 lean_lines=95 bin=/home/yariv/.local/bin/lean",
+      "[PASS] typed-lean4-kernel -- exit=0 sorry=0 typed_defuns=13 lean_lines=175",
+      "[PASS] contracts-lean4-auto-proof -- exit=0 sorry=0 theorems=11 defuns=13 lean_lines=196",
+      "[PASS] adt-inductive-lean4 -- exit=0 sorry=0 inductive=Expr defuns=5 lean_lines=74",
+      "[PASS] recursive-decreases-lean4 -- exit=0 sorry=0 theorems=3 buggy_rejected=t defuns=3 lean_lines=80",
       "[PASS] hardening-f1-f7-lean4 -- exit=0 sorry=0 rejected=96 defuns=24",
-      "[PASS] sprint234-parity-lean4 -- exit=0 sorry=0 warns=0 rejected=31 defuns=24 lean_lines=360",
+      "[PASS] sprint234-parity-lean4 -- exit=0 sorry=0 warns=0 rejected=31 defuns=24 lean_lines=363",
       "[PASS] model-fidelity-lean4 -- exit=0 sorry=0 old_wrong_values_each_refused (true counterparts proved) refused=15",
       "[PASS] reader-parity-parse-lisp -- corpus=10 agrees with builtin parse-lisp; |\"| and |a\\|b| symbols; float literals rejected",
       "[PASS] bare-nullary-ctor-fail-closed -- bare nullary constructor in expression position rejected (function value at runtime); (None) and the pattern None accepted",
-      "[PASS] soundness-data-i64-lean4 -- exit=0 sorry=0 true runtime values proved; old false statements each refused: refused=25",
+      "[PASS] soundness-data-i64-lean4 -- exit=0 sorry=0 true runtime values proved; old false statements each refused: refused=35",
       "[PASS] thread-last-lean4 -- exit=0 sorry=0 bad_rejected=8 defuns=7",
       "[PASS] r5-soundness-regression -- R5-1 match nil fallthrough, R5-2 NaN equal aUnmodelled, R5-3 quoted #(...) vec, R4-13 ->> parity",
       "[PASS] wave2-typing-parity-lean4 -- exit=0 sorry=0 warns=0 neg_rejected=68 defuns=26",
@@ -176,8 +176,9 @@
       "[PASS] r6-soundness-and-regressions-lean4 -- exit=0 sorry=0 defuns=6 extract_rejected=5",
       "[PASS] w8-soundness-and-codegen-lean4 -- exit=0 sorry=0 warnings=0 defuns=13 extract_rejected=14 kernel_refuted=27",
       "[PASS] t9a-types-parity-lean4 -- exit=0 sorry=0 warnings=0 defuns=34 rejected=99 kernel_refuted=34",
+      "[PASS] t9b-types-parity-lean4 -- exit=0 sorry=0 warnings=0 defuns=38 rejected=106 kernel_refuted=28",
       "[PASS] callgraph-cycles -- diamond, mutual and self recursion in both declaration orders; fuel closure stays in its partition",
-      "SELF-TEST ALL PASSED in 23702.6 ms"
+      "SELF-TEST ALL PASSED in 12846.4 ms"
     ]
   },
   "static_verification_surface": {
