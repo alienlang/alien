@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 31 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 32 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -8902,8 +8902,8 @@ export function xaAirRtW2pInternStrShortRoutine(): unknown {
 
 /**
  * rt_str_range_to_sym, the fused (sym (slice s i j)) entry (overrides W1): frameless tag/bounds checks, then
- * epoch-guarded 1..7B cache probe (TC+73728, 256x16B) and direct tailcall to rt_intern_buf_long for 8..512B.
- * That path probes the 8..16B cache (TC+77824, 128x32B); both pages are touched only on cache use.
+ * epoch-guarded 1..7B cache probe (TC+81920, 1024x16B) and direct tailcall to rt_intern_buf_long for 8..512B.
+ * That path probes the 8..16B cache (TC+98304, 512x32B); both 16 KiB tables are touched only on cache use.
  */
 export function xaAirRtW2pSrsymRoutine(): unknown {
   return [
@@ -8989,7 +8989,7 @@ export function xaAirRtW2pSrsymRoutine(): unknown {
                   [
                     sym("off"),
                     sym("i64"),
-                    [sym("and"), [sym("shr"), [sym("*"), sym("key"), -7046029254386353131n], 52n], 4080n]
+                    [sym("and"), [sym("shr"), [sym("*"), sym("key"), -7046029254386353131n], 50n], 16368n]
                   ],
                   [sym("tc"), sym("i64"), [sym("tc-load"), sym("base")]],
                   [
@@ -9011,7 +9011,7 @@ export function xaAirRtW2pSrsymRoutine(): unknown {
                   ],
                   [
                     sym("let"),
-                    [[sym("ent"), sym("ptr"), [sym("i64->ptr"), [sym("+"), [sym("+"), sym("tc"), 73728n], sym("off")]]]],
+                    [[sym("ent"), sym("ptr"), [sym("i64->ptr"), [sym("+"), [sym("+"), sym("tc"), 81920n], sym("off")]]]],
                     [
                       sym("if"),
                       [sym("=="), [sym("load"), sym("i64"), sym("ent"), 0n], sym("key")],
@@ -9677,9 +9677,9 @@ export function xaAirRtW2pSymRoutines(): unknown {
                                     [sym("!="), sym("cur_ep"), 0n],
                                     [
                                       sym("memset"),
-                                      [sym("i64->ptr"), [sym("+"), sym("tc"), 73728n]],
+                                      [sym("i64->ptr"), [sym("+"), sym("tc"), 81920n]],
                                       [sym("trunc"), sym("i8"), 0n],
-                                      4096n
+                                      16384n
                                     ]
                                   ],
                                   [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 73712n]], 0n, sym("ep")]
@@ -9687,7 +9687,7 @@ export function xaAirRtW2pSymRoutines(): unknown {
                               ],
                               [
                                 sym("let"),
-                                [[sym("ent"), sym("ptr"), [sym("i64->ptr"), [sym("+"), [sym("+"), sym("tc"), 73728n], sym("off")]]]],
+                                [[sym("ent"), sym("ptr"), [sym("i64->ptr"), [sym("+"), [sym("+"), sym("tc"), 81920n], sym("off")]]]],
                                 [sym("store"), sym("i64"), sym("ent"), 0n, sym("key")],
                                 [sym("store"), sym("val"), sym("ent"), 8n, sym("res")]
                               ]
@@ -9752,9 +9752,9 @@ export function xaAirRtW2pSymRoutines(): unknown {
                                     [sym("!="), sym("cur_ep"), 0n],
                                     [
                                       sym("memset"),
-                                      [sym("i64->ptr"), [sym("+"), sym("tc"), 73728n]],
+                                      [sym("i64->ptr"), [sym("+"), sym("tc"), 81920n]],
                                       [sym("trunc"), sym("i8"), 0n],
-                                      4096n
+                                      16384n
                                     ]
                                   ],
                                   [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 73712n]], 0n, sym("ep")]
@@ -9762,7 +9762,7 @@ export function xaAirRtW2pSymRoutines(): unknown {
                               ],
                               [
                                 sym("let"),
-                                [[sym("ent"), sym("ptr"), [sym("i64->ptr"), [sym("+"), [sym("+"), sym("tc"), 73728n], sym("off")]]]],
+                                [[sym("ent"), sym("ptr"), [sym("i64->ptr"), [sym("+"), [sym("+"), sym("tc"), 81920n], sym("off")]]]],
                                 [sym("store"), sym("i64"), sym("ent"), 0n, sym("key")],
                                 [sym("store"), sym("val"), sym("ent"), 8n, sym("res")]
                               ]
@@ -9828,9 +9828,9 @@ export function xaAirRtW2pSymRoutines(): unknown {
                                     [sym("!="), sym("cur_ep"), 0n],
                                     [
                                       sym("memset"),
-                                      [sym("i64->ptr"), [sym("+"), sym("tc"), 77824n]],
+                                      [sym("i64->ptr"), [sym("+"), sym("tc"), 98304n]],
                                       [sym("trunc"), sym("i8"), 0n],
-                                      4096n
+                                      16384n
                                     ]
                                   ],
                                   [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 73720n]], 0n, sym("ep")]
@@ -9838,7 +9838,7 @@ export function xaAirRtW2pSymRoutines(): unknown {
                               ],
                               [
                                 sym("let"),
-                                [[sym("ent"), sym("i64"), [sym("+"), [sym("+"), sym("tc"), 77824n], sym("off")]]],
+                                [[sym("ent"), sym("i64"), [sym("+"), [sym("+"), sym("tc"), 98304n], sym("off")]]],
                                 [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ent")], 0n, sym("q0")],
                                 [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ent")], 8n, sym("q1")],
                                 [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ent")], 16n, sym("n")],
@@ -9879,9 +9879,9 @@ export function xaAirRtW2pSymRoutines(): unknown {
                                     [sym("xor"), [sym("xor"), sym("q0"), [sym("shl"), sym("q1"), 5n]], sym("n")],
                                     -7046029254386353131n
                                   ],
-                                  52n
+                                  50n
                                 ],
-                                4064n
+                                16352n
                               ]
                             ],
                             [sym("tc"), sym("i64"), [sym("tc-load"), sym("base")]],
@@ -9904,7 +9904,7 @@ export function xaAirRtW2pSymRoutines(): unknown {
                             ],
                             [
                               sym("let"),
-                              [[sym("ent"), sym("i64"), [sym("+"), [sym("+"), sym("tc"), 77824n], sym("off")]]],
+                              [[sym("ent"), sym("i64"), [sym("+"), [sym("+"), sym("tc"), 98304n], sym("off")]]],
                               [
                                 sym("if"),
                                 [
@@ -9984,7 +9984,7 @@ export function xaAirRtW2pSymRoutines(): unknown {
                               [
                                 sym("off"),
                                 sym("i64"),
-                                [sym("and"), [sym("shr"), [sym("*"), sym("key"), -7046029254386353131n], 52n], 4080n]
+                                [sym("and"), [sym("shr"), [sym("*"), sym("key"), -7046029254386353131n], 50n], 16368n]
                               ],
                               [sym("tc"), sym("i64"), [sym("tc-load"), sym("base")]],
                               [
@@ -10006,7 +10006,7 @@ export function xaAirRtW2pSymRoutines(): unknown {
                               ],
                               [
                                 sym("let"),
-                                [[sym("ent"), sym("ptr"), [sym("i64->ptr"), [sym("+"), [sym("+"), sym("tc"), 73728n], sym("off")]]]],
+                                [[sym("ent"), sym("ptr"), [sym("i64->ptr"), [sym("+"), [sym("+"), sym("tc"), 81920n], sym("off")]]]],
                                 [
                                   sym("if"),
                                   [sym("=="), [sym("load"), sym("i64"), sym("ent"), 0n], sym("key")],
@@ -11812,15 +11812,7 @@ export function xaAirRtW2pPoolRoutines(): unknown {
           [sym("<="), sym("ncpu"), 0n],
           [sym("set!"), sym("ncpu"), [sym("call"), "rt_w2p_count_online_cpus"]]
         ],
-        [
-          sym("ret"),
-          [
-            sym("if"),
-            [sym("<="), sym("ncpu"), 1n],
-            1n,
-            [sym("if"), [sym(">="), sym("ncpu"), 8n], 7n, [sym("-"), sym("ncpu"), 1n]]
-          ]
-        ]
+        [sym("ret"), [sym("call"), "rt_w2p_pool_cap_of", sym("ncpu")]]
       ]
     ],
     [
@@ -13395,7 +13387,14 @@ export function xaAirRtW2pPoolRoutines(): unknown {
       [sym("attrs"), sym("noguard")],
       [
         sym("let"),
-        [[sym("l0_gen_seen"), sym("i64"), 0n]],
+        [
+          [sym("l0_gen_seen"), sym("i64"), 0n],
+          [
+            sym("trim_gen"),
+            sym("i64"),
+            [sym("if"), [sym("!="), [sym("tc-load"), sym("old-start")], 0n], 0n, -1n]
+          ]
+        ],
         [
           sym("while"),
           [sym("=="), 1n, 1n],
@@ -13713,6 +13712,15 @@ export function xaAirRtW2pPoolRoutines(): unknown {
                   sym("if"),
                   [sym("=="), sym("got_w"), 0n],
                   [
+                    sym("set!"),
+                    sym("trim_gen"),
+                    [sym("call"), "rt_w2p_pool_park_trim", sym("trim_gen"), sym("l0_gen_seen")]
+                  ]
+                ],
+                [
+                  sym("if"),
+                  [sym("=="), sym("got_w"), 0n],
+                  [
                     sym("let"),
                     [
                       [
@@ -13807,7 +13815,13 @@ export function xaAirRtW2pPoolRoutines(): unknown {
       [
         sym("if"),
         [sym(">"), sym("spawned"), 0n],
-        [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_pool_inited"]], 0n, 1n]
+        [
+          sym("store-rel"),
+          sym("i64"),
+          [sym("i64->ptr"), [sym("sym-addr"), "rt_pool_inited"]],
+          0n,
+          [sym("or"), 1n, [sym("shl"), sym("spawned"), 8n]]
+        ]
       ],
       [sym("call-void"), "rt_spin_unlock", sym("plk")],
       [sym("tailcall"), "rt_fatal_str", [sym("data"), "rt_d_w2p_msg_clone_err"]]
@@ -13847,7 +13861,8 @@ export function xaAirRtW2pPoolRoutines(): unknown {
           [
             sym("let*"),
             [
-              [sym("nw"), sym("i64"), [sym("call"), "rt_w2p_pool_worker_count"]],
+              [sym("cap"), sym("i64"), [sym("call"), "rt_w2p_pool_worker_count"]],
+              [sym("nw"), sym("i64"), [sym("if"), [sym(">"), sym("cap"), 7n], 7n, sym("cap")]],
               [
                 sym("nid"),
                 sym("i64"),
@@ -14145,7 +14160,17 @@ export function xaAirRtW2pPoolRoutines(): unknown {
               ],
               [sym("set!"), sym("i"), [sym("+"), sym("i"), 1n]]
             ],
-            [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_pool_inited"]], 0n, 1n],
+            [
+              sym("store-rel"),
+              sym("i64"),
+              [sym("i64->ptr"), [sym("sym-addr"), "rt_pool_inited"]],
+              0n,
+              [
+                sym("or"),
+                1n,
+                [sym("shl"), [sym("if"), [sym("=="), sym("mfl0"), 16418n], sym("cap"), sym("nw")], 8n]
+              ]
+            ],
             [sym("call-void"), "rt_spin_unlock", sym("plk")]
           ]
         ]
@@ -14184,6 +14209,7 @@ export function xaAirRtW2pPoolRoutines(): unknown {
           0n,
           0n
         ],
+        [sym("call-void"), "rt_w2p_pool_grow", [sym("-"), sym("jn"), 1n]],
         [
           sym("while"),
           [sym("=="), 1n, 1n],
@@ -14658,11 +14684,7 @@ export function xaAirRtW2pPoolRoutines(): unknown {
                 [
                   sym("let*"),
                   [
-                    [
-                      sym("nw"),
-                      sym("i64"),
-                      [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_pool_nworkers"]], 0n]
-                    ],
+                    [sym("nw"), sym("i64"), [sym("call"), "rt_w2p_pool_chunk_workers"]],
                     [sym("nchunks"), sym("i64"), [sym("shl"), [sym("+"), sym("nw"), 1n], 1n]],
                     [sym("job"), sym("i64"), [sym("call"), "rt_w2p_pool_prep_job", 3n, sym("nchunks"), sym("l0lk")]],
                     [sym("in_a"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("job")], 32n]],
@@ -14701,7 +14723,7 @@ export function xaAirRtW2pPoolRoutines(): unknown {
                     sym("let"),
                     [
                       [sym("out_a"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("job")], 40n]],
-                      [sym("local_out"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 128n]]]
+                      [sym("local_out"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 256n]]]
                     ],
                     [
                       sym("memcpy"),
@@ -18602,6 +18624,11 @@ export function xaAirRtW2pActorRoutines(): unknown {
                 [sym("load"), sym("val"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("st")], 1n]], 16n]
               ]
             ],
+            [
+              sym("if"),
+              [sym("!="), [sym("and"), [sym("val->i64"), sym("hd")], 7n], 1n],
+              [sym("tailcall"), "rt_w2p_err_type_val"]
+            ],
             [sym("tc-store"), sym("root-stash"), sym("tl")],
             [
               sym("ret"),
@@ -18647,27 +18674,12 @@ export function xaAirRtW2pActorRoutines(): unknown {
             sym("if"),
             [sym("=="), [sym("and"), [sym("val->i64"), sym("st")], 7n], 1n],
             [
-              sym("let"),
+              sym("let*"),
               [
                 [
-                  sym("hd"),
+                  sym("env"),
                   sym("val"),
-                  [
-                    sym("load"),
-                    sym("val"),
-                    [
-                      sym("i64->ptr"),
-                      [
-                        sym("-"),
-                        [
-                          sym("val->i64"),
-                          [sym("load"), sym("val"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("st")], 1n]], 8n]
-                        ],
-                        1n
-                      ]
-                    ],
-                    8n
-                  ]
+                  [sym("load"), sym("val"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("st")], 1n]], 8n]
                 ],
                 [
                   sym("tl"),
@@ -18675,10 +18687,22 @@ export function xaAirRtW2pActorRoutines(): unknown {
                   [sym("load"), sym("val"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("st")], 1n]], 16n]
                 ]
               ],
+              [
+                sym("if"),
+                [sym("!="), [sym("and"), [sym("val->i64"), sym("env")], 7n], 1n],
+                [sym("tailcall"), "rt_w2p_err_type_val"]
+              ],
               [sym("tc-store"), sym("root-stash"), sym("tl")],
               [
-                sym("let"),
-                [[sym("ok_s"), sym("val"), [sym("call"), "rt_b_string_to_symbol", [sym("data"), "rt_d_w2p_sym_ok"]]]],
+                sym("let*"),
+                [
+                  [
+                    sym("hd"),
+                    sym("val"),
+                    [sym("load"), sym("val"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("env")], 1n]], 8n]
+                  ],
+                  [sym("ok_s"), sym("val"), [sym("call"), "rt_b_string_to_symbol", [sym("data"), "rt_d_w2p_sym_ok"]]]
+                ],
                 [sym("ret"), [sym("call"), "rt_b_cons", sym("ok_s"), sym("hd")]]
               ]
             ]
@@ -18763,28 +18787,11 @@ export function xaAirRtW2pActorRoutines(): unknown {
         sym("if"),
         [sym("!="), [sym("val->i64"), sym("lst")], 7n],
         [
-          sym("let"),
-          [[sym("cur"), sym("i64"), [sym("val->i64"), sym("lst")]], [sym("cnt"), sym("i64"), 0n]],
+          sym("progn"),
           [
-            sym("while"),
-            [sym("!="), sym("cur"), 7n],
-            [sym("if"), [sym("!="), [sym("and"), sym("cur"), 7n], 1n], [sym("tailcall"), "rt_w2p_err_type_val"]],
-            [
-              sym("if"),
-              [
-                sym("!="),
-                [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("cur"), 1n]], 8n], 7n],
-                1n
-              ],
-              [sym("tailcall"), "rt_w2p_err_type_val"]
-            ],
-            [sym("set!"), sym("cnt"), [sym("+"), sym("cnt"), 1n]],
-            [sym("if"), [sym("u>"), sym("cnt"), 33554432n], [sym("tailcall"), "rt_w2p_err_type_val"]],
-            [
-              sym("set!"),
-              sym("cur"),
-              [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("cur"), 1n]], 16n]
-            ]
+            sym("if"),
+            [sym("!="), [sym("and"), [sym("val->i64"), sym("lst")], 7n], 1n],
+            [sym("tailcall"), "rt_w2p_err_type_val"]
           ],
           [
             sym("let"),
@@ -21762,6 +21769,381 @@ export function xaAirRtW2pTcpRoutines(): unknown {
   ];
 }
 
+/**
+ * Returns the pool sizing helpers: the worker cap, the pmap-vec chunking width, growth of a running pool toward a
+ * job's task count, and the park-time heap trim of idle workers.
+ */
+export function xaAirRtW2pPoolGrowRoutines(): unknown {
+  return [
+    [
+      sym("routine"),
+      "rt_w2p_pool_cap_of",
+      [[sym("ncpu"), sym("i64")]],
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("let"),
+        [[sym("lim"), sym("i64"), 7n]],
+        [sym("impl"), [sym("static"), [sym("set!"), sym("lim"), 15n]], [sym("portable"), [sym("progn")]]],
+        [
+          sym("ret"),
+          [
+            sym("if"),
+            [sym("<="), sym("ncpu"), 1n],
+            1n,
+            [sym("if"), [sym(">"), sym("ncpu"), sym("lim")], sym("lim"), [sym("-"), sym("ncpu"), 1n]]
+          ]
+        ]
+      ]
+    ],
+    [
+      sym("routine"),
+      "rt_w2p_pool_chunk_workers",
+      null,
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("let"),
+        [
+          [
+            sym("cap"),
+            sym("i64"),
+            [
+              sym("shr"),
+              [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_pool_inited"]], 0n],
+              8n
+            ]
+          ]
+        ],
+        [
+          sym("ret"),
+          [
+            sym("if"),
+            [sym(">"), sym("cap"), 15n],
+            15n,
+            [sym("if"), [sym("<"), sym("cap"), 1n], 1n, sym("cap")]
+          ]
+        ]
+      ]
+    ],
+    [
+      sym("routine"),
+      "rt_w2p_pool_grow",
+      [[sym("want"), sym("i64")]],
+      sym("->"),
+      null,
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("let*"),
+        [
+          [
+            sym("iv"),
+            sym("i64"),
+            [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_pool_inited"]], 0n]
+          ],
+          [sym("cap"), sym("i64"), [sym("shr"), sym("iv"), 8n]],
+          [sym("tgt"), sym("i64"), [sym("if"), [sym("<"), sym("want"), sym("cap")], sym("want"), sym("cap")]]
+        ],
+        [
+          sym("if"),
+          [
+            sym("<="),
+            sym("tgt"),
+            [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_pool_nworkers"]], 0n]
+          ],
+          [sym("ret")]
+        ],
+        [
+          sym("let"),
+          [[sym("plk"), sym("i64"), [sym("sym-addr"), "rt_pool_lock"]]],
+          [sym("call-void"), "rt_spin_lock", sym("plk")],
+          [
+            sym("let-mv"),
+            [[sym("wsz0"), sym("i64")], [sym("mfl0"), sym("i64")]],
+            [sym("call"), "rt_w2p_pool_nursery_sz"],
+            [
+              sym("let"),
+              [
+                [
+                  sym("nw"),
+                  sym("i64"),
+                  [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_pool_nworkers"]], 0n]
+                ],
+                [
+                  sym("nid"),
+                  sym("i64"),
+                  [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_node_id"]], 0n]
+                ],
+                [sym("failed"), sym("i64"), 0n]
+              ],
+              [
+                sym("while"),
+                [sym("<"), sym("nw"), sym("tgt")],
+                [
+                  sym("let"),
+                  [
+                    [sym("blk"), sym("i64"), [sym("sys"), sym("mmap"), 0n, 2228224n, 3n, 34n, -1n, 0n]],
+                    [sym("ns"), sym("i64"), 0n],
+                    [sym("wsz"), sym("i64"), sym("wsz0")],
+                    [sym("mfl"), sym("i64"), sym("mfl0")]
+                  ],
+                  [
+                    sym("if"),
+                    [sym("or"), [sym("<="), sym("blk"), 0n], [sym("u>"), sym("blk"), -4096n]],
+                    [sym("progn"), [sym("set!"), sym("failed"), 1n], [sym("break")]]
+                  ],
+                  [
+                    sym("if"),
+                    [sym("<"), [sym("sys"), sym("mprotect"), sym("blk"), 4096n, 0n], 0n],
+                    [
+                      sym("progn"),
+                      [sym("sys-void"), sym("munmap"), sym("blk"), 2228224n],
+                      [sym("set!"), sym("failed"), 1n],
+                      [sym("break")]
+                    ]
+                  ],
+                  [sym("set!"), sym("ns"), [sym("sys"), sym("mmap"), 0n, sym("wsz"), 3n, sym("mfl"), -1n, 0n]],
+                  [
+                    sym("if"),
+                    [
+                      sym("and"),
+                      [sym("or"), [sym("<="), sym("ns"), 0n], [sym("u>"), sym("ns"), -4096n]],
+                      [sym("!="), sym("mfl"), 34n]
+                    ],
+                    [
+                      sym("progn"),
+                      [sym("set!"), sym("wsz"), 16777216n],
+                      [sym("set!"), sym("mfl"), 34n],
+                      [sym("set!"), sym("ns"), [sym("sys"), sym("mmap"), 0n, sym("wsz"), 3n, 34n, -1n, 0n]]
+                    ]
+                  ],
+                  [
+                    sym("if"),
+                    [sym("or"), [sym("<="), sym("ns"), 0n], [sym("u>"), sym("ns"), -4096n]],
+                    [
+                      sym("progn"),
+                      [sym("sys-void"), sym("munmap"), sym("blk"), 2228224n],
+                      [sym("set!"), sym("failed"), 1n],
+                      [sym("break")]
+                    ]
+                  ],
+                  [
+                    sym("if"),
+                    [sym("=="), sym("mfl"), 16418n],
+                    [sym("call-void"), "rt_w1s_thp_hint", sym("ns"), sym("wsz"), 0n]
+                  ],
+                  [
+                    sym("let"),
+                    [[sym("os"), sym("i64"), 0n], [sym("oe"), sym("i64"), 0n]],
+                    [
+                      sym("if"),
+                      [sym("=="), sym("mfl"), 16418n],
+                      [
+                        sym("let*"),
+                        [
+                          [sym("osz"), sym("i64"), [sym("shl"), sym("wsz"), 1n]],
+                          [sym("om"), sym("i64"), [sym("sys"), sym("mmap"), 0n, sym("osz"), 3n, 16418n, -1n, 0n]]
+                        ],
+                        [
+                          sym("if"),
+                          [sym("and"), [sym(">"), sym("om"), 0n], [sym("u<="), sym("om"), -4096n]],
+                          [
+                            sym("progn"),
+                            [sym("set!"), sym("os"), sym("om")],
+                            [sym("set!"), sym("oe"), [sym("+"), sym("om"), sym("osz")]]
+                          ]
+                        ]
+                      ]
+                    ],
+                    [
+                      sym("let*"),
+                      [
+                        [sym("lid"), sym("i64"), [sym("call"), "rt_w2p_alloc_local_id"]],
+                        [sym("tc"), sym("i64"), [sym("+"), sym("blk"), 2097152n]],
+                        [sym("tp"), sym("ptr"), [sym("i64->ptr"), sym("tc")]]
+                      ],
+                      [sym("store"), sym("i64"), sym("tp"), 0n, sym("tc")],
+                      [
+                        sym("store"),
+                        sym("i64"),
+                        sym("tp"),
+                        8n,
+                        [sym("or"), [sym("shl"), sym("nid"), 32n], [sym("and"), sym("lid"), 4294967295n]]
+                      ],
+                      [sym("store"), sym("i64"), sym("tp"), 16n, sym("ns")],
+                      [sym("store"), sym("i64"), sym("tp"), 24n, [sym("+"), sym("ns"), sym("wsz")]],
+                      [sym("store"), sym("i64"), sym("tp"), 32n, sym("wsz")],
+                      [sym("store"), sym("i64"), sym("tp"), 40n, sym("os")],
+                      [sym("store"), sym("i64"), sym("tp"), 48n, sym("oe")],
+                      [sym("store"), sym("i64"), sym("tp"), 56n, sym("os")],
+                      [sym("store"), sym("i64"), sym("tp"), 64n, 0n],
+                      [sym("store"), sym("i64"), sym("tp"), 72n, 0n],
+                      [sym("store"), sym("i64"), sym("tp"), 80n, sym("wsz")],
+                      [sym("store"), sym("i64"), sym("tp"), 120n, 0n],
+                      [sym("store"), sym("i64"), sym("tp"), 136n, 0n],
+                      [sym("store"), sym("val"), sym("tp"), 232n, [null]],
+                      [sym("store"), sym("val"), sym("tp"), 240n, [null]],
+                      [sym("store"), sym("val"), sym("tp"), 248n, [null]],
+                      [sym("store"), sym("val"), sym("tp"), 256n, [null]],
+                      [sym("store"), sym("i64"), sym("tp"), 272n, 2n],
+                      [sym("store"), sym("i64"), sym("tp"), 504n, [sym("+"), sym("blk"), 131072n]],
+                      [sym("store"), sym("val"), sym("tp"), 65480n, [null]],
+                      [sym("store"), sym("i64"), sym("tp"), 69648n, 0n],
+                      [
+                        sym("store-rel"),
+                        sym("i64"),
+                        [sym("i64->ptr"), [sym("sym-addr"), "rt_pool_nworkers"]],
+                        0n,
+                        [sym("+"), sym("nw"), 1n]
+                      ],
+                      [
+                        sym("let"),
+                        [
+                          [
+                            sym("tid"),
+                            sym("i64"),
+                            [
+                              sym("call"),
+                              "rt_pal_spawn_thread",
+                              [sym("sym-addr"), "rt_pool_worker_entry"],
+                              0n,
+                              sym("blk"),
+                              2097152n,
+                              sym("tc"),
+                              0n
+                            ]
+                          ]
+                        ],
+                        [
+                          sym("if"),
+                          [sym("u>"), sym("tid"), -4096n],
+                          [
+                            sym("progn"),
+                            [
+                              sym("store-rel"),
+                              sym("i64"),
+                              [sym("i64->ptr"), [sym("sym-addr"), "rt_pool_nworkers"]],
+                              0n,
+                              sym("nw")
+                            ],
+                            [
+                              sym("if"),
+                              [sym("and"), [sym("!="), sym("os"), 0n], [sym("u>"), sym("oe"), sym("os")]],
+                              [sym("sys-void"), sym("munmap"), sym("os"), [sym("-"), sym("oe"), sym("os")]]
+                            ],
+                            [sym("sys-void"), sym("munmap"), sym("ns"), sym("wsz")],
+                            [sym("sys-void"), sym("munmap"), sym("blk"), 2228224n],
+                            [sym("set!"), sym("failed"), 1n],
+                            [sym("break")]
+                          ]
+                        ],
+                        [
+                          sym("impl"),
+                          [sym("static"), [sym("progn")]],
+                          [
+                            sym("linux"),
+                            [
+                              sym("let"),
+                              [
+                                [
+                                  sym("ep"),
+                                  sym("ptr"),
+                                  [sym("i64->ptr"), [sym("+"), [sym("sym-addr"), "rt_lib_pool_thr"], [sym("shl"), sym("nw"), 4n]]]
+                                ]
+                              ],
+                              [sym("store"), sym("i64"), sym("ep"), 0n, sym("tid")],
+                              [sym("store"), sym("i64"), sym("ep"), 8n, sym("tc")]
+                            ]
+                          ]
+                        ]
+                      ]
+                    ]
+                  ],
+                  [sym("set!"), sym("nw"), [sym("+"), sym("nw"), 1n]]
+                ]
+              ],
+              [
+                sym("if"),
+                [sym("!="), sym("failed"), 0n],
+                [
+                  sym("store-rel"),
+                  sym("i64"),
+                  [sym("i64->ptr"), [sym("sym-addr"), "rt_pool_inited"]],
+                  0n,
+                  [sym("or"), 1n, [sym("shl"), sym("nw"), 8n]]
+                ]
+              ],
+              [sym("call-void"), "rt_spin_unlock", sym("plk")]
+            ]
+          ]
+        ]
+      ]
+    ],
+    [
+      sym("routine"),
+      "rt_w2p_pool_park_trim",
+      [[sym("trim_gen"), sym("i64")], [sym("gen"), sym("i64")]],
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), sym("noguard")],
+      [sym("impl"), [sym("static"), [sym("progn")]], [sym("portable"), [sym("ret"), -1n]]],
+      [
+        sym("if"),
+        [sym("or"), [sym("<"), sym("trim_gen"), 0n], [sym("=="), sym("trim_gen"), sym("gen")]],
+        [sym("ret"), sym("trim_gen")]
+      ],
+      [
+        sym("if"),
+        [
+          sym("!="),
+          [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_opt_sbworker"]], 0n],
+          0n
+        ],
+        [sym("ret"), -1n]
+      ],
+      [
+        sym("let*"),
+        [
+          [sym("ns"), sym("i64"), [sym("tc-load"), sym("nursery-start")]],
+          [sym("ne"), sym("i64"), [sym("tc-load"), sym("nursery-end")]],
+          [sym("os"), sym("i64"), [sym("tc-load"), sym("old-start")]],
+          [sym("oe"), sym("i64"), [sym("tc-load"), sym("old-end")]],
+          [sym("ks"), sym("i64"), [sym("and"), [sym("+"), sym("ns"), 3145727n], -2097152n]],
+          [sym("nlen"), sym("i64"), [sym("and"), [sym("-"), sym("ne"), sym("ks")], -4096n]],
+          [sym("olen"), sym("i64"), [sym("and"), [sym("-"), sym("oe"), sym("os")], -4096n]]
+        ],
+        [sym("if"), [sym("=="), sym("ns"), 0n], [sym("ret"), -1n]],
+        [
+          sym("if"),
+          [sym("and"), [sym("u>"), sym("ne"), sym("ks")], [sym(">"), sym("nlen"), 0n]],
+          [
+            sym("if"),
+            [sym("!="), [sym("sys"), sym("madvise"), sym("ks"), sym("nlen"), 4n], 0n],
+            [sym("ret"), -1n]
+          ]
+        ],
+        [
+          sym("if"),
+          [
+            sym("and"),
+            [sym("!="), sym("os"), 0n],
+            [sym("u>"), sym("oe"), sym("os")],
+            [sym(">"), sym("olen"), 0n]
+          ],
+          [
+            sym("if"),
+            [sym("!="), [sym("sys"), sym("madvise"), sym("os"), sym("olen"), 4n], 0n],
+            [sym("ret"), -1n]
+          ]
+        ],
+        [sym("ret"), sym("gen")]
+      ]
+    ]
+  ];
+}
+
 /** Public export concatenating all Wave 2 Parallel Alien-S v2 routine groups for AIR runtime assembly. */
 export function xaAirRtW2pRoutines(): unknown {
   return xaAirRtW2pConcat([
@@ -21769,7 +22151,8 @@ export function xaAirRtW2pRoutines(): unknown {
     xaAirRtW2pSymRoutines(),
     xaAirRtW2pPoolRoutines(),
     xaAirRtW2pActorRoutines(),
-    xaAirRtW2pTcpRoutines()
+    xaAirRtW2pTcpRoutines(),
+    xaAirRtW2pPoolGrowRoutines()
   ]);
 }
 

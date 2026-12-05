@@ -362,11 +362,20 @@ function xaAcrA64PollIr() {
 }
 
 /**
- * Emit forward AArch64 assembler IR for rt_acr_madvise(x0=addr, x1=len, x2=advice) -> x0.
- * Linux AArch64 SYS_madvise = 233.
+ * Emit forward AArch64 assembler IR for rt_acr_madvise(x0=addr, x1=len, x2=advice) -> x0 and rt_acr_sys_mremap.
+ * Linux AArch64 SYS_madvise = 233, SYS_mremap = 216.
  */
 function xaAcrA64MadviseIr() {
-  return [[sym("lbl"), "rt_acr_madvise"], [sym("movz"), 8n, 233n, 0n], [sym("svc"), 0n], [sym("ret")]];
+  return [
+    [sym("lbl"), "rt_acr_madvise"],
+    [sym("movz"), 8n, 233n, 0n],
+    [sym("svc"), 0n],
+    [sym("ret")],
+    [sym("lbl"), "rt_acr_sys_mremap"],
+    [sym("movz"), 8n, 216n, 0n],
+    [sym("svc"), 0n],
+    [sym("ret")]
+  ];
 }
 
 /**

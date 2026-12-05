@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 46 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 54 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -204,22 +204,32 @@ def xa_air_m4b_tmpl_records(lut, s, i, n, dict_2, shard, acc, acc2):
 def xa_air_m4b_tmpl_max_shards():
     return 16
 
-# Parse one shard table into its #(text labels pieces) sub-index and add its records to the shared name maps.
-# Returns (sub o1 o2); an empty shard (a stubbed or routine-free table) contributes no records.
+# Return the offset of the optional link line at line offset i (its first byte is =), or -1 when records start there.
+def xa_air_m4b_tmpl_link_at(s, i, n):
+    if ((i < n) and al_num_eq(al_at(s, i), 61)):
+        return i
+    else:
+        return -1
+
+# Parse one shard table into its #(text labels pieces link) sub-index, where link is the offset of its link line or -1,
+# and add its records to the shared name maps. Returns (sub o1 o2); an empty shard (a stubbed or routine-free table)
+# contributes no records.
 def xa_air_m4b_tmpl_shard(lut, text, shard, o1, o2):
     n = al_len(text)
     if al_num_eq(n, 0):
-        return [[text, [], []], o1, o2]
+        return [[text, [], [], -1], o1, o2]
     else:
         e1 = string_find(text, "\n", 0)
         e2 = (-1 if (e1 < 0) else string_find(text, "\n", al_wrap((e1 + 1))))
         if ((e2 < 0) or (not al_num_eq(al_at(text, al_wrap((n - 1))), 10))):
             return xa_air_m4b_tmpl_corrupt()
         else:
+            lk = xa_air_m4b_tmpl_link_at(text, al_wrap((e2 + 1)), n)
+            r0 = (al_wrap((e2 + 1)) if (lk < 0) else al_wrap((string_find(text, "\n", lk) + 1)))
             dict_2 = xa_air_list_to_vec(xa_air_m4b_tmpl_words(text, 0, e1, None))
-            recs = xa_air_m4b_tmpl_records(lut, text, al_wrap((e2 + 1)), n, dict_2, shard, o1, o2)
+            recs = xa_air_m4b_tmpl_records(lut, text, r0, n, dict_2, shard, o1, o2)
             return [
-                [text, dict_2, xa_air_m4b_tmpl_pieces(lut, text, al_wrap((e1 + 1)), e2, None)],
+                [text, dict_2, xa_air_m4b_tmpl_pieces(lut, text, al_wrap((e1 + 1)), e2, None), lk],
                 head(recs),
                 tail(recs)
             ]
@@ -381,6 +391,15 @@ def xa_air_m4b_tmpl_skip_deps(s, i, end):
     else:
         return i
 
+# Return the end of the token at i, its next space or newline byte (every table line ends with a newline), without
+# scanning the rest of a long record line.
+def xa_air_m4b_tmpl_tok_end_nl(s, i):
+    c = al_at(s, i)
+    if (al_num_eq(c, 32) or al_num_eq(c, 10)):
+        return i
+    else:
+        return xa_air_m4b_tmpl_tok_end_nl(s, al_wrap((i + 1)))
+
 # Prepend decoded dependencies to the link worklist; all tokens are compiler-generated label indices.
 def xa_air_m4b_tmpl_push_deps(lut, dict_2, s, i, end, wl):
     if al_num_eq(i, end):
@@ -397,18 +416,100 @@ def xa_air_m4b_tmpl_deps(index, name, wl):
     if (start is None):
         return None
     else:
-        sub = al_at(al_at(index, 0), (start & 15))
-        s = al_at(sub, 0)
-        off = (start >> 4)
-        end = string_find(s, "\n", off)
-        i = al_wrap((xa_air_m4b_tmpl_tok_end(s, al_wrap((off + 3)), end) + 1))
-        if ((i < end) and al_num_eq(al_at(s, i), 94)):
-            return cons(
-                True,
-                xa_air_m4b_tmpl_push_deps(al_at(index, 4), al_at(sub, 1), s, al_wrap((i + 1)), xa_air_m4b_tmpl_tok_end(s, i, end), wl)
-            )
+        return xa_air_m4b_tmpl_start_deps(index, start, wl)
+
+# Prepend the dependency prefix of the record packed in `start` to wl, returning (t . wl1), or nil without a prefix.
+def xa_air_m4b_tmpl_start_deps(index, start, wl):
+    sub = al_at(al_at(index, 0), (start & 15))
+    s = al_at(sub, 0)
+    h = xa_air_m4b_tmpl_tok_end_nl(s, al_wrap(((start >> 4) + 3)))
+    if (al_num_eq(al_at(s, h), 32) and al_num_eq(al_at(s, al_wrap((h + 1))), 94)):
+        return cons(
+            True,
+            xa_air_m4b_tmpl_push_deps(al_at(index, 4), al_at(sub, 1), s, al_wrap((h + 2)), xa_air_m4b_tmpl_tok_end_nl(s, al_wrap((h + 1))), wl)
+        )
+    else:
+        return None
+
+# Add the ~CANON ALIAS tokens of a link line, from the delimiter at i (a space, or the line's newline) on, to the
+# alias -> routine map acc.
+def xa_air_m4b_tmpl_link_aliases(lut, dict_2, s, i, acc):
+    if al_num_eq(al_at(s, i), 10):
+        return acc
+    else:
+        j = xa_air_m4b_tmpl_tok_end_nl(s, al_wrap((i + 1)))
+        if (al_num_eq(al_wrap((j - i)), 6) and al_num_eq(al_at(s, al_wrap((i + 1))), 126)):
+            return xa_air_m4b_tmpl_link_aliases(lut, dict_2, s, j, xa_sb_put(
+                al_at(dict_2, xa_air_m4b_tmpl_idx(lut, s, al_wrap((i + 4)))),
+                al_at(dict_2, xa_air_m4b_tmpl_idx(lut, s, al_wrap((i + 2)))),
+                acc
+            ))
         else:
+            return xa_air_m4b_tmpl_corrupt()
+
+# Collect every shard's link line from shard k on: (merged-order routine names, reversed . alias map), or nil when a
+# shard has none (a stubbed live-path or older table), so the caller falls back to the raw routine forms.
+def xa_air_m4b_tmpl_link_info(index, k, names, als):
+    subs = al_at(index, 0)
+    if (k >= al_len(subs)):
+        return cons(names, als)
+    else:
+        sub = al_at(subs, k)
+        lk = (al_at(sub, 3) if (al_len(sub) > 3) else -1)
+        if (lk < 0):
             return None
+        else:
+            s = al_at(sub, 0)
+            e = xa_air_m4b_tmpl_tok_end_nl(s, al_wrap((lk + 1)))
+            return xa_air_m4b_tmpl_link_info(index, al_wrap((k + 1)), xa_air_m4b_tmpl_push_deps(al_at(index, 4), al_at(sub, 1), s, al_wrap((lk + 1)), e, names), xa_air_m4b_tmpl_link_aliases(al_at(index, 4), al_at(sub, 1), s, e, als))
+
+# Prepend the routine names starting with rt_err_ (runtime error entry points every shaken runtime keeps) onto acc.
+def xa_air_m4b_tmpl_err_roots(names, acc):
+    if (names is None):
+        return acc
+    else:
+        return xa_air_m4b_tmpl_err_roots(tail(names), (cons(head(names), acc) if al_truthy(string_eq_at(head(names), 0, "rt_err_")) else acc))
+
+# Raw runtime reachability from template dependency prefixes alone, reaching the same set as
+# xa-air-rt-raw-worklist-indexed: a name is a routine when the -O1 record map recs holds it, an alias in als stands for
+# its routine, and an rt_clo_* label reaches its builtin's target. Returns the visited set (routine names plus the
+# other labels they reference, for static-data liveness), or nil when a reached routine has no dependency prefix.
+def xa_air_m4b_tmpl_reach(wl, visited, recs, als, bclo_tbl, index):
+    if (wl is None):
+        return visited
+    else:
+        sym_2 = head(wl)
+        rest = tail(wl)
+        if ((not stringp(sym_2)) or al_truthy(xa_sb_has_p(sym_2, visited))):
+            return xa_air_m4b_tmpl_reach(rest, visited, recs, als, bclo_tbl, index)
+        else:
+            start0 = xa_sb_get_val(sym_2, recs)
+            canon = (xa_sb_get_val(sym_2, als) if (start0 is None) else None)
+            key = (sym_2 if (canon is None) else canon)
+            start = (start0 if (canon is None) else xa_sb_get_val(canon, recs))
+            if ((not (canon is None)) and al_truthy(xa_sb_has_p(key, visited))):
+                return xa_air_m4b_tmpl_reach(rest, visited, recs, als, bclo_tbl, index)
+            elif (start is None):
+                clo = (xa_sb_get_val(key, bclo_tbl) if al_truthy(string_eq_at(key, 0, "rt_clo_")) else None)
+                return xa_air_m4b_tmpl_reach((rest if (clo is None) else cons(head(clo), rest)), xa_sb_put(key, True, visited), recs, als, bclo_tbl, index)
+            else:
+                deps = xa_air_m4b_tmpl_start_deps(index, start, rest)
+                if (deps is None):
+                    return None
+                else:
+                    return xa_air_m4b_tmpl_reach(tail(deps), xa_sb_put(key, True, visited), recs, als, bclo_tbl, index)
+
+# Keep the reached routines of the reversed merged-order name list in forward merged order. Returns nil when a reached
+# routine has no -O1 record, so it would have to be lowered live from its raw form.
+def xa_air_m4b_tmpl_kept(rnames, visited, recs, acc):
+    if (rnames is None):
+        return acc
+    elif (not al_truthy(xa_sb_has_p(head(rnames), visited))):
+        return xa_air_m4b_tmpl_kept(tail(rnames), visited, recs, acc)
+    elif al_truthy(xa_sb_has_p(head(rnames), recs)):
+        return xa_air_m4b_tmpl_kept(tail(rnames), visited, recs, cons(head(rnames), acc))
+    else:
+        return None
 
 # Append a record's code runs, pool pieces and deferred rel32 references at the chunk position, reading the labels
 # and pool of the record's own shard sub-index. Returns (pos . acc).
