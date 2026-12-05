@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 49 fns, 0 structs | 11 effectful]
+// [Alien pure view (js) | 51 fns, 0 structs | 11 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1552,7 +1552,7 @@ function xaAcrLibFreeRoutines() {
   ];
 }
 
-/** Return the --acr --lib lifecycle routines: allocator reset, shutdown preconditions and the shutdown gate. */
+/** Return the --acr --lib lifecycle routines: allocator reset and the shutdown preconditions. */
 // local
 function xaAcrLibGateRoutines() {
   return [
@@ -1657,6 +1657,160 @@ function xaAcrLibGateRoutines() {
         ],
         [sym("ret"), 0n]
       ]
+    ]
+  ];
+}
+
+/** Return the --acr --lib teardown driver, liveness probe, failed-init rollback and the alien_lib_shutdown gate. */
+// local
+function xaAcrLibShutdownRoutines() {
+  return [
+    [
+      sym("routine"),
+      "rt_acr_lib_teardown",
+      null,
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), sym("noguard"), sym("no-tc")],
+      [sym("if"), [sym("!="), [sym("call"), "rt_acr_lib_precheck"], 0n], [sym("ret"), -1n]],
+      [sym("if"), [sym("!="), [sym("call"), "rt_acr_lib_stop_threads"], 0n], [sym("ret"), -1n]],
+      [sym("if"), [sym("!="), [sym("call"), "rt_lib_stop_threads"], 0n], [sym("ret"), -1n]],
+      [sym("call-void"), "rt_acr_lib_free_reactor"],
+      [sym("call-void"), "rt_acr_lib_free_sched"],
+      [sym("ret"), 0n]
+    ],
+    [
+      sym("routine"),
+      "rt_acr_lib_live_p",
+      null,
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), sym("noguard"), sym("no-tc")],
+      [
+        sym("let"),
+        [[sym("bk"), sym("i64"), [sym("sym-addr"), "rt_peer_buckets"]], [sym("b"), sym("i64"), 0n]],
+        [
+          sym("if"),
+          [
+            sym("!="),
+            [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_lib_thr_n"]], 0n],
+            0n
+          ],
+          [sym("ret"), 1n]
+        ],
+        [
+          sym("if"),
+          [
+            sym("!="),
+            [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_inited"]], 0n],
+            0n
+          ],
+          [sym("ret"), 1n]
+        ],
+        [
+          sym("if"),
+          [
+            sym("!="),
+            [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_reactor_inited"]], 0n],
+            0n
+          ],
+          [sym("ret"), 1n]
+        ],
+        [
+          sym("if"),
+          [
+            sym("!="),
+            [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_ctrl_inited"]], 0n],
+            0n
+          ],
+          [sym("ret"), 1n]
+        ],
+        [
+          sym("if"),
+          [
+            sym("!="),
+            [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_dio_inited"]], 0n],
+            0n
+          ],
+          [sym("ret"), 1n]
+        ],
+        [
+          sym("if"),
+          [
+            sym("!="),
+            [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_dio_fast_inited"]], 0n],
+            0n
+          ],
+          [sym("ret"), 1n]
+        ],
+        [
+          sym("if"),
+          [
+            sym("!="),
+            [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_node_listen_claimed"]], 0n],
+            0n
+          ],
+          [sym("ret"), 1n]
+        ],
+        [
+          sym("while"),
+          [sym("<"), sym("b"), 256n],
+          [
+            sym("if"),
+            [
+              sym("!="),
+              [
+                sym("load-acq"),
+                sym("i64"),
+                [sym("i64->ptr"), [sym("+"), sym("bk"), [sym("shl"), sym("b"), 3n]]],
+                0n
+              ],
+              0n
+            ],
+            [sym("ret"), 1n]
+          ],
+          [sym("set!"), sym("b"), [sym("+"), sym("b"), 1n]]
+        ],
+        [sym("ret"), 0n]
+      ]
+    ],
+    [
+      sym("routine"),
+      "rt_acr_lib_init_rollback",
+      [[sym("itc"), sym("i64")]],
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), sym("noguard"), sym("no-tc")],
+      [
+        sym("impl"),
+        [
+          sym("acr-lib"),
+          [sym("if"), [sym("!="), [sym("call"), "rt_acr_lib_teardown"], 0n], [sym("ret"), -3n]],
+          [sym("if"), [sym("!="), sym("itc"), 0n], [sym("call-void"), "rt_lib_tc_free", sym("itc")]],
+          [sym("call-void"), "rt_lib_release_globals"],
+          [sym("ret"), -1n]
+        ],
+        [sym("portable"), [sym("ret"), -1n]]
+      ]
+    ],
+    [
+      sym("routine"),
+      "rt_acr_lib_shutdown_poisoned",
+      null,
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), sym("noguard"), sym("no-tc")],
+      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_init_state"]], 0n, 4n],
+      [sym("call-void"), "rt_lib_lock_release"],
+      [
+        sym("let"),
+        [[sym("rc"), sym("i64"), [sym("call"), "rt_acr_lib_teardown"]]],
+        [sym("call-void"), "rt_lib_lock_acquire"],
+        [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_init_state"]], 0n, -3n],
+        [sym("call-void"), "rt_lib_lock_release"],
+        [sym("if"), [sym("!="), sym("rc"), 0n], [sym("ret"), -1n]],
+        [sym("tailcall"), "rt_lib_shutdown"]
+      ]
     ],
     [
       sym("routine"),
@@ -1679,10 +1833,17 @@ function xaAcrLibGateRoutines() {
                 [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_init_state"]], 0n]
               ]
             ],
+            [sym("if"), [sym("=="), sym("st"), -3n], [sym("tailcall"), "rt_acr_lib_shutdown_poisoned"]],
             [
               sym("if"),
               [sym("!="), sym("st"), 1n],
-              [sym("progn"), [sym("call-void"), "rt_lib_lock_release"], [sym("tailcall"), "rt_lib_shutdown"]]
+              [
+                sym("let"),
+                [[sym("live"), sym("i64"), [sym("call"), "rt_acr_lib_live_p"]]],
+                [sym("call-void"), "rt_lib_lock_release"],
+                [sym("if"), [sym("!="), sym("live"), 0n], [sym("ret"), -1n]],
+                [sym("tailcall"), "rt_lib_shutdown"]
+              ]
             ],
             [
               sym("if"),
@@ -1707,31 +1868,16 @@ function xaAcrLibGateRoutines() {
               [sym("ret"), -1n]
             ]
           ],
-          [sym("if"), [sym("!="), [sym("call"), "rt_acr_lib_stop_threads"], 0n], [sym("ret"), -1n]],
-          [sym("call-void"), "rt_acr_lib_free_reactor"],
-          [sym("call-void"), "rt_acr_lib_free_sched"],
+          [sym("if"), [sym("!="), [sym("call"), "rt_acr_lib_teardown"], 0n], [sym("ret"), -1n]],
+          [sym("call-void"), "rt_lib_lock_acquire"],
           [
-            sym("let"),
-            [[sym("src"), sym("i64"), [sym("call"), "rt_lib_stop_threads"]]],
-            [sym("call-void"), "rt_lib_lock_acquire"],
+            sym("if"),
             [
-              sym("if"),
-              [
-                sym("or"),
-                [sym("!="), sym("src"), 0n],
-                [
-                  sym("!="),
-                  [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_tc_count"]], 0n],
-                  0n
-                ]
-              ],
-              [
-                sym("progn"),
-                [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_init_state"]], 0n, 1n],
-                [sym("call-void"), "rt_lib_lock_release"],
-                [sym("ret"), -1n]
-              ]
-            ]
+              sym("!="),
+              [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_tc_count"]], 0n],
+              0n
+            ],
+            [sym("progn"), [sym("call-void"), "rt_lib_lock_release"], [sym("ret"), -1n]]
           ],
           [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_init_state"]], 0n, -2n],
           [
@@ -1754,7 +1900,13 @@ function xaAcrLibGateRoutines() {
 function xaAcrLibForms() {
   return xaAppendFast(
     xaAcrLibThreadRoutines(),
-    xaAppendFast(xaAcrLibStopRoutines(), xaAppendFast(xaAcrLibFreeRoutines(), xaAcrLibGateRoutines()))
+    xaAppendFast(
+      xaAcrLibStopRoutines(),
+      xaAppendFast(
+        xaAcrLibFreeRoutines(),
+        xaAppendFast(xaAcrLibGateRoutines(), xaAcrLibShutdownRoutines())
+      )
+    )
   );
 }
 
@@ -1773,6 +1925,10 @@ function xaAcrLibExpectedSigs() {
     ["rt_acr_lib_free_sched", null, null],
     ["rt_acr_lib_reset_sched", null, null],
     ["rt_acr_lib_precheck", null, ["i64"]],
+    ["rt_acr_lib_teardown", null, ["i64"]],
+    ["rt_acr_lib_live_p", null, ["i64"]],
+    ["rt_acr_lib_init_rollback", ["i64"], ["i64"]],
+    ["rt_acr_lib_shutdown_poisoned", null, ["i64"]],
     ["rt_acr_lib_shutdown", null, ["i64"]]
   ];
 }
@@ -1796,12 +1952,25 @@ function xaAcrLibTd(td, libP) {
   }
 }
 
-/** Optional-routine shake roots of a library: the shutdown gate and the joinable spawn wrapper. */
+/** Optional-routine shake roots of a library: the shutdown gate, the failed-init rollback and the joinable spawn wrapper. */
 function xaAcrLibUserRefs(libP, refs) {
   if (al_truthy(libP)) {
-    return cons("rt_acr_lib_shutdown", cons("rt_acr_lib_spawn_tc", refs));
+    return cons("rt_acr_lib_shutdown", cons("rt_acr_lib_init_rollback", cons("rt_acr_lib_spawn_tc", refs)));
   } else {
     return refs;
+  }
+}
+
+/**
+ * Library stock-runtime label map: adds the optional rt_acr_lib_init_rollback label from lbls so the acr-lib arm of the
+ * stock rt_lib_init_rollback reaches it (an added key, so no stock routine is renamed).
+ */
+function xaAcrLibRtLbls(libP, lbls, rtLbls) {
+  const h = (al_truthy(libP) ? lbls.get("rt_acr_lib_init_rollback") : null);
+  if ((h === null)) {
+    return rtLbls;
+  } else {
+    return xaSbPut("rt_acr_lib_init_rollback", h, rtLbls);
   }
 }
 
@@ -1955,7 +2124,7 @@ function xaAcrCompileX64ObjTd(forms, td, o2P, preemptP, libP, libPfx, nurseryByt
       const extraRoots = xaAppendFast(uRefs, xaObjRtRootsFor(cmod0c, libP, hasFfi, bcloFlbls));
       const rtPr = xaAirRtShakenModAndLblMapOpts(td1, null, extraRoots, null);
       const rtMod = head(rtPr);
-      const rtLblMap = tail(rtPr);
+      const rtLblMap = xaAcrLibRtLbls(libP, mergedLbls, tail(rtPr));
       const bcloRefs3 = xaAirM4bMergeBclos(bcloRefs2, xaAirRtCollectBcloRefs(rtMod, cmod0c));
       const rtModData = xaAirModData(rtMod);
       const rtDm = xaAirBuildDataMapLoop(rtModData, new Map());

@@ -7,7 +7,9 @@
 ;;; - x86-64-linux: links a .so and runs m4_host.c for 3 dlopen -> init -> workload -> detach -> shutdown == 0 ->
 ;;;   dlclose cycles (thread and fd counts back to their pre-dlopen values) and once more under strace, which must
 ;;;   show 0 library-mapped anonymous bytes left after each shutdown; busy_lib.aln proves shutdown fails closed (-1)
-;;;   while a green actor is alive, with the library still usable, and returns 0 once it exits;
+;;;   while a green actor is alive, with the library still usable, and returns 0 once it exits; fail_*_lib.aln prove
+;;;   that init code which spawns an actor and then fails rolls every ACR thread back (init -1, shutdown 0 after the
+;;;   actor exits, -1 while it lives) without releasing globals a live thread still uses;
 ;;; - Android: zero TPIDR_EL0 writes / x18 / %gs / raw clone / statx / io_uring / epoll_pwait2 in the objects, an NDK
 ;;;   clang Bionic .so link, and a static Bionic init -> workload -> shutdown == 0 run (native x86-64, qemu-aarch64);
 ;;; - Apple: Mach-O objects with LC_BUILD_VERSION (macOS 1, iOS 2, iOS Simulator 7), the m4_ lifecycle and user exports,
@@ -302,7 +304,7 @@
               (s1 (m4t-check st n1 (and lk (fx= (nth 0 r) 0) (m4t-has-p (nth 1 r) "M4:PASS")
                                         (fx= (m4t-count (nth 1 r) " ok\n" 0 0) 3))))
               (s2a (if (fx= (len cxx) 0) (m4t-skip s1 n3 "c++") (m4t-check s1 n3 (and lk (m4t-cxx-header-ok cxx dir)))))
-              (s2 (m4t-linux-busy s2a dir cc)))
+              (s2 (m4t-linux-init-fail (m4t-linux-busy s2a dir cc) dir cc)))
          (if (fx= (len strace) 0)
            (m4t-skip s2 n2 "strace")
            (let* ((log (cat dir "/m4.strace"))
@@ -327,6 +329,32 @@
     (print (cat "  [INFO] " (s/replace-all (s/trim-right (nth 1 r)) "\n" " | ")))
     (m4t-check st "x86-64-linux: shutdown fails closed (-1, EBUSY) while a green actor is alive, the library stays usable, then returns 0"
       (and b (fx= (nth 0 r) 0) (m4t-has-p (nth 1 r) "BUSY:PASS")))))
+
+;; Build fail_<mode>_lib.aln into dir/libfail_<mode>.so and run fail_host on it; returns its (status stdout stderr).
+(def m4t-fail-run ((dir str) (cc str) (mode str)) -> (list any) (!io !fs !exec)
+  (let* ((obj (cat dir "/fail_" mode ".o"))
+         (so (cat dir "/libfail_" mode ".so"))
+         (b (and (m4t-ok (list "build/alien" "--acr" "--lib" "--target" "x86-64-linux" "--file"
+                               (m4t-fx (cat "fail_" mode "_lib.aln")) "--out-obj" obj))
+                 (m4t-ok (list cc "-shared" "-o" so obj "-pthread"))))
+         (r (if b (m4t-run (list "timeout" "120" (cat dir "/fail_host") so mode)) (list 1 "" ""))))
+    (print (cat "  [INFO] " (s/replace-all (s/trim-right (nth 1 r)) "\n" " | ")))
+    r))
+
+;; x86-64-linux: init code that spawns a green actor and then fails rolls every ACR thread back before the globals
+;; are released; a still-live actor keeps shutdown failing closed (-1) until it exits, and never yields a false 0.
+(def m4t-linux-init-fail ((st (list i64)) (dir str) (cc str)) -> (list i64) (!io !fs !exec)
+  (let* ((hb (m4t-ok (list cc "-std=c99" "-O2" "-Wall" "-Wextra" "-Werror" "-D_DEFAULT_SOURCE" (m4t-fx "fail_host.c")
+                          "-o" (cat dir "/fail_host") "-ldl")))
+         (r1 (if hb (m4t-fail-run dir cc "short") (list 1 "" "")))
+         (s1 (m4t-check st "x86-64-linux: init spawns a short actor then fails -> init == -1, threads back to baseline, shutdown == 0, dlclose"
+               (and hb (fx= (nth 0 r1) 0) (m4t-has-p (nth 1 r1) "FAIL:PASS"))))
+         (r2 (if hb (m4t-fail-run dir cc "busy") (list 1 "" "")))
+         (s2 (m4t-check s1 "x86-64-linux: init spawns a parked actor then fails -> init == -1 (globals kept), shutdown == -1 while it lives, 0 once it exits, dlclose"
+               (and hb (fx= (nth 0 r2) 0) (m4t-has-p (nth 1 r2) "FAIL:PASS"))))
+         (r3 (if hb (m4t-fail-run dir cc "forever") (list 1 "" ""))))
+    (m4t-check s2 "x86-64-linux: init spawns a never-exiting actor then fails -> every shutdown fails closed (-1) with live ACR threads"
+      (and hb (fx= (nth 0 r3) 0) (m4t-has-p (nth 1 r3) "FAIL:PASS")))))
 
 ;;; ------------------------------------------------------------------------------------------------
 ;;; Android (Bionic) and aarch64-linux objects

@@ -1314,7 +1314,7 @@ function xaAcrCompileA64ObjTd(forms, td, o2P, preemptP, libP, libPfx, nurseryByt
       );
       const rtPr = xaAirRtShakenModAndLblMapOpts(td1, null, extraRoots, null);
       const rtMod = head(rtPr);
-      const rtFnLblMap = tail(rtPr);
+      const rtFnLblMap = xaAcrLibRtLbls(libP1, mergedLbls, tail(rtPr));
       const bcloRefs3 = xaBeA64MergeBclos(bcloRefs2, xaAirRtCollectBcloRefs(rtMod, cmod0c));
       const rtModData = xaAirModData(rtMod);
       const rtDm = xaBeA64BuildDataMapLoop(rtModData, new Map());

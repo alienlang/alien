@@ -48322,10 +48322,12 @@
     ;; node threads, the work-steal pool) BEFORE freeing anything they use, free the temporary init TC (itc, or 0),
     ;; then release the shared globals. Returns -1, or -3 when a runtime thread did not stop in time: the globals stay
     ;; mapped (no use-after-free by the live thread) and alien_lib_shutdown retries the stop before releasing them.
+    ;; --acr --lib libraries roll back through rt_acr_lib_init_rollback, which joins every ACR thread first.
     (routine "rt_lib_init_rollback" ((itc i64)) -> (i64)
       (attrs noguard no-tc)
       (impl
         (static (ret -1))
+        (acr-lib (tailcall "rt_acr_lib_init_rollback" itc))
         (portable
           (let ((src i64 (call "rt_lib_stop_threads")))
             (if (!= itc 0) (call-void "rt_lib_tc_free" itc))
@@ -244920,7 +244922,7 @@ WE U2 ^ !WE0 xA8w
         (tailcall "rt_acr_lib_reset_sched")))
    ))
 
-;; Return the --acr --lib lifecycle routines: allocator reset, shutdown preconditions and the shutdown gate.
+;; Return the --acr --lib lifecycle routines: allocator reset and the shutdown preconditions.
 (def- xa-acr-lib-gate-routines ()
   '(
     ;; Reset every scheduler and allocator global rt_acr_lib_free_sched released to its initial value.
@@ -244981,20 +244983,85 @@ WE U2 ^ !WE0 xA8w
           (sys-void nanosleep ts 0)
           (set! b (+ b 1)))
         (ret 0)))
+   ))
+
+;; Return the --acr --lib teardown driver, liveness probe, failed-init rollback and the alien_lib_shutdown gate.
+(def- xa-acr-lib-shutdown-routines ()
+  '(
+    ;; Tear every ACR thread and subsystem down (no TC, the caller owns the library state): shutdown preconditions,
+    ;; stop and join the ACR threads, stop the stock library threads, and only then free the reactor and scheduler.
+    ;; Returns 0 once everything is joined and freed; -1 while an actor, node link or thread is live (nothing freed).
+    (routine "rt_acr_lib_teardown" () -> (i64)
+      (attrs noguard no-tc)
+      (if (!= (call "rt_acr_lib_precheck") 0) (ret -1))
+      (if (!= (call "rt_acr_lib_stop_threads") 0) (ret -1))
+      (if (!= (call "rt_lib_stop_threads") 0) (ret -1))
+      (call-void "rt_acr_lib_free_reactor")
+      (call-void "rt_acr_lib_free_sched")
+      (ret 0))
+
+    ;; 1 while any ACR thread, scheduler, reactor, control or dirty-I/O lane, node listener or peer is still live.
+    (routine "rt_acr_lib_live_p" () -> (i64)
+      (attrs noguard no-tc)
+      (let ((bk i64 (sym-addr "rt_peer_buckets"))
+            (b i64 0))
+        (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_lib_thr_n")) 0) 0) (ret 1))
+        (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_inited")) 0) 0) (ret 1))
+        (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_reactor_inited")) 0) 0) (ret 1))
+        (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_ctrl_inited")) 0) 0) (ret 1))
+        (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_dio_inited")) 0) 0) (ret 1))
+        (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_dio_fast_inited")) 0) 0) (ret 1))
+        (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_node_listen_claimed")) 0) 0) (ret 1))
+        (while (< b 256)
+          (if (!= (load-acq i64 (i64->ptr (+ bk (shl b 3))) 0) 0) (ret 1))
+          (set! b (+ b 1)))
+        (ret 0)))
+
+    ;; Failed --acr --lib init (state 2, no TC; the stock rt_lib_init_rollback tail-calls here): joins every ACR and
+    ;; library thread and frees the ACR state BEFORE the init TC and the shared globals are released, then returns -1.
+    ;; When an actor, node link or thread outlives the teardown it returns -3 with nothing freed (the init TC stays
+    ;; allocated, the globals stay mapped) so no live thread can touch freed memory; alien_lib_shutdown retries.
+    (routine "rt_acr_lib_init_rollback" ((itc i64)) -> (i64)
+      (attrs noguard no-tc)
+      (impl
+        (acr-lib
+          (if (!= (call "rt_acr_lib_teardown") 0) (ret -3))
+          (if (!= itc 0) (call-void "rt_lib_tc_free" itc))
+          (call-void "rt_lib_release_globals")
+          (ret -1))
+        (portable (ret -1))))
+
+    ;; alien_lib_shutdown after a failed init left the library poisoned (-3, lock held): state 4 while the ACR
+    ;; teardown runs unlocked, then the stock -3 path stops the library threads and releases the globals (0). An ACR
+    ;; teardown that cannot finish restores -3 and returns -1, so the host never dlcloses live code.
+    (routine "rt_acr_lib_shutdown_poisoned" () -> (i64)
+      (attrs noguard no-tc)
+      (store-rel i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0 4)
+      (call-void "rt_lib_lock_release")
+      (let ((rc i64 (call "rt_acr_lib_teardown")))
+        (call-void "rt_lib_lock_acquire")
+        (store-rel i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0 -3)
+        (call-void "rt_lib_lock_release")
+        (if (!= rc 0) (ret -1))
+        (tailcall "rt_lib_shutdown")))
 
     ;; --acr --lib alien_lib_shutdown (host thread, no TC): -1 (EBUSY) while host threads stay attached, a node
     ;; listener or peer exists or green actors are still alive; otherwise (library state 3, attaches refused) stops and
-    ;; joins every ACR scheduler, reactor, control and dirty-I/O thread, frees the ACR memory and fds, then runs the
-    ;; stock teardown (library threads, pool, TLS key, globals) and returns 0, so the host may dlclose the library. A
-    ;; thread that does not stop within ~5 s returns -1 and leaves the library in state 3 (every attach fails closed).
+    ;; joins every ACR and library thread, frees the ACR memory and fds, the TLS key and the globals and returns 0, so
+    ;; the host may dlclose the library. A thread that does not stop within ~5 s returns -1 and leaves the library in
+    ;; state 3 (every attach fails closed). Other states run the stock path only once no ACR state is live (else -1).
     (routine "rt_acr_lib_shutdown" () -> (i64)
       (attrs noguard no-tc)
       (impl
         (acr-lib
           (call-void "rt_lib_lock_acquire")
           (let ((st i64 (load-acq i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0)))
+            (if (== st -3) (tailcall "rt_acr_lib_shutdown_poisoned"))
             (if (!= st 1)
-              (progn (call-void "rt_lib_lock_release") (tailcall "rt_lib_shutdown")))
+              (let ((live i64 (call "rt_acr_lib_live_p")))
+                (call-void "rt_lib_lock_release")
+                (if (!= live 0) (ret -1))
+                (tailcall "rt_lib_shutdown")))
             (if (!= (load i64 (i64->ptr (sym-addr "rt_lib_tc_count")) 0) 0)
               (progn (call-void "rt_lib_lock_release") (ret -1)))
             (store-rel i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0 3)
@@ -245005,16 +245072,10 @@ WE U2 ^ !WE0 xA8w
               (store-rel i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0 1)
               (call-void "rt_lib_lock_release")
               (ret -1)))
-          (if (!= (call "rt_acr_lib_stop_threads") 0) (ret -1))
-          (call-void "rt_acr_lib_free_reactor")
-          (call-void "rt_acr_lib_free_sched")
-          (let ((src i64 (call "rt_lib_stop_threads")))
-            (call-void "rt_lib_lock_acquire")
-            (if (or (!= src 0) (!= (load i64 (i64->ptr (sym-addr "rt_lib_tc_count")) 0) 0))
-              (progn
-                (store-rel i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0 1)
-                (call-void "rt_lib_lock_release")
-                (ret -1))))
+          (if (!= (call "rt_acr_lib_teardown") 0) (ret -1))
+          (call-void "rt_lib_lock_acquire")
+          (if (!= (load i64 (i64->ptr (sym-addr "rt_lib_tc_count")) 0) 0)
+            (progn (call-void "rt_lib_lock_release") (ret -1)))
           (store-rel i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0 -2)
           (call-ext-raw-void "pthread_key_delete" 0 (load i64 (i64->ptr (sym-addr "rt_lib_tc_key")) 0))
           (call-void "rt_lib_release_globals")
@@ -245028,7 +245089,8 @@ WE U2 ^ !WE0 xA8w
 (def xa-acr-lib-forms ()
   (xa-append-fast (xa-acr-lib-thread-routines)
     (xa-append-fast (xa-acr-lib-stop-routines)
-      (xa-append-fast (xa-acr-lib-free-routines) (xa-acr-lib-gate-routines)))))
+      (xa-append-fast (xa-acr-lib-free-routines)
+        (xa-append-fast (xa-acr-lib-gate-routines) (xa-acr-lib-shutdown-routines))))))
 
 ;; Return the exact signature allowlist matching xa-acr-lib-forms.
 (def xa-acr-lib-expected-sigs ()
@@ -245045,6 +245107,10 @@ WE U2 ^ !WE0 xA8w
     (list "rt_acr_lib_free_sched" nil nil)
     (list "rt_acr_lib_reset_sched" nil nil)
     (list "rt_acr_lib_precheck" nil (list "i64"))
+    (list "rt_acr_lib_teardown" nil (list "i64"))
+    (list "rt_acr_lib_live_p" nil (list "i64"))
+    (list "rt_acr_lib_init_rollback" (list "i64") (list "i64"))
+    (list "rt_acr_lib_shutdown_poisoned" nil (list "i64"))
     (list "rt_acr_lib_shutdown" nil (list "i64"))))
 
 ;; Library td: "acr-lib" leads its impl chain; x86-64-linux and aarch64-linux libraries use the Android pthread runtime.
@@ -245059,9 +245125,17 @@ WE U2 ^ !WE0 xA8w
       (list (nth 0 td0) (nth 1 td0) (nth 2 td0) (nth 3 td0) (nth 4 td0) (nth 5 td0) (nth 6 td0)
             (cons "acr-lib" (xa-tgt-impl-chain td0))))))
 
-;; Optional-routine shake roots of a library: the shutdown gate and the joinable spawn wrapper.
+;; Optional-routine shake roots of a library: the shutdown gate, the failed-init rollback and the joinable spawn wrapper.
 (def xa-acr-lib-user-refs (lib-p refs)
-  (if lib-p (cons "rt_acr_lib_shutdown" (cons "rt_acr_lib_spawn_tc" refs)) refs))
+  (if lib-p
+    (cons "rt_acr_lib_shutdown" (cons "rt_acr_lib_init_rollback" (cons "rt_acr_lib_spawn_tc" refs)))
+    refs))
+
+;; Library stock-runtime label map: adds the optional rt_acr_lib_init_rollback label from lbls so the acr-lib arm of the
+;; stock rt_lib_init_rollback reaches it (an added key, so no stock routine is renamed).
+(def xa-acr-lib-rt-lbls (lib-p lbls rt-lbls)
+  (let ((h (if lib-p (get lbls "rt_acr_lib_init_rollback") nil)))
+    (if (null h) rt-lbls (xa-sb-put "rt_acr_lib_init_rollback" h rt-lbls))))
 
 ;; Library ACR label map: ACR calls of rt_pal_thread_spawn_tc start recorded joinable threads via rt_acr_lib_spawn_tc.
 (def xa-acr-lib-lbls (lib-p lbls)
@@ -245187,7 +245261,7 @@ WE U2 ^ !WE0 xA8w
                   (extra-roots (xa-append-fast u-refs (xa-obj-rt-roots-for cmod0c lib-p has-ffi bclo-flbls)))
                   (rt-pr (xa-air-rt-shaken-mod-and-lbl-map-opts td1 nil extra-roots nil))
                   (rt-mod (car rt-pr))
-                  (rt-lbl-map (cdr rt-pr))
+                  (rt-lbl-map (xa-acr-lib-rt-lbls lib-p merged-lbls (cdr rt-pr)))
                   (bclo-refs3 (xa-air-m4b-merge-bclos bclo-refs2 (xa-air-rt-collect-bclo-refs rt-mod cmod0c)))
                   (rt-mod-data (xa-air-mod-data rt-mod))
                   (rt-dm (xa-air-build-data-map-loop rt-mod-data (map)))
@@ -246366,7 +246440,7 @@ WE U2 ^ !WE0 xA8w
                                  (xa-append-fast u-refs (xa-obj-rt-roots-for cmod0c lib-p1 has-ffi bclo-flbls))))
                   (rt-pr (xa-air-rt-shaken-mod-and-lbl-map-opts td1 nil extra-roots nil))
                   (rt-mod (car rt-pr))
-                  (rt-fn-lbl-map (cdr rt-pr))
+                  (rt-fn-lbl-map (xa-acr-lib-rt-lbls lib-p1 merged-lbls (cdr rt-pr)))
                   (bclo-refs3 (xa-be-a64-merge-bclos bclo-refs2 (xa-air-rt-collect-bclo-refs rt-mod cmod0c)))
                   (rt-mod-data (xa-air-mod-data rt-mod))
                   (rt-dm (xa-be-a64-build-data-map-loop rt-mod-data (map)))
