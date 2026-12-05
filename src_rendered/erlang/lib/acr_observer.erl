@@ -1,0 +1,3041 @@
+% [Alien pure view (erlang) | 121 fns, 17 structs | 52 effectful]
+% effects: spawn=1
+-module(acr_observer).
+-export([obs_json_escape/1, obs_html_escape/1, observer_default_opts/0, observer_port/1, observer_ws_port/1, observer_kill_token/1, observer_pid/1, observer_start_opts_with_token/3, observer_start_opts/2, observer_start/1, observer_stop/1, observer_register/5, observer_unregister/2, observer_record_metric/4, observer_record_event/6, observer_processes/1, observer_process_info/2, observer_summary/1, observer_internals/1, observer_register_supervisor/8, observer_unregister_supervisor/2, observer_record_restart/3, observer_tree/1, observer_events/1]).
+-export_type([obstargetpid/0, httpsrvhandle/0]).
+
+%% Configuration options for an ACR observer instance.
+%% allow-kill defaults to nil (fail-closed) so POST /api/kill is disabled unless explicitly opted in.
+-record(obsopts, {event_cap, allow_kill, node_name, ws_enabled, read_timeout_ms}).
+
+%% Snapshot record for a tracked actor in the observer registry.
+-record(obsprocess, {id, pid, name, status, role, tags, msg_count, latency_us, registered_ms, exited_ms, exit_reason}).
+
+%% Single trace or lifecycle event stored in the bounded ring buffer.
+-record(obsevent, {seq, ts_ms, kind, pid_id, name, detail, latency_us}).
+
+%% Aggregate runtime telemetry returned by observer-summary and GET /api/summary.
+-record(obssummary, {live, dead, crashes, total_registered, total_messages, total_events, event_count, event_cap, uptime_ms, throughput_per_sec, supervisors, ws_clients}).
+
+%% Tracked supervisor node in the application topology tree.
+-record(obssupnode, {id, pid, name, strategy, parent_id, children, restarts, health}).
+
+%% Internal queue and monitor-table telemetry for verifying bounded memory invariants.
+-record(obsinternals, {dead_queue_len, sup_dead_count, sup_dead_queue_len, monitored_count}).
+
+%% Running observer instance handle returned by observer-start / observer-start-opts.
+-record(observer, {engine, engine_sup, http_port, ws_port, http_srv, ws_srv, opts, kill_token}).
+
+%% Fixed-capacity ring buffer storing at most cap latest events keyed by (seq - 1) mod cap.
+-record(eventring, {cap, next_seq, slots}).
+
+%% Result of evicting or compacting dead process records from the bounded dead-actor FIFO queue.
+-record(deadqueue, {procs, p2id, head, tail, count, q_len}).
+
+%% Result of evicting or compacting dead supervisor records from the bounded supervisor FIFO queue.
+-record(supdeadqueue, {sups, sp2id, head, tail, count, q_len}).
+
+%% Internal mutable-by-recursion state owned exclusively by the observer engine actor.
+-record(obsstate, {start_ns, opts, http_port, my_node, next_id, next_sup_id, procs, pid_to_id, monitored, dead_head, dead_tail, dead_count, dead_q_len, max_dead, sups, sup_pid_to_id, sup_dead_head, sup_dead_tail, sup_dead_count, sup_dead_q_len, max_dead_sups, ring, total_messages, crashes, ws_subs}).
+
+%% Opaque message marker for user-registered actors: the observer only monitors
+%% and optionally sends exit signals to observed handles, never mailbox messages.
+%% -type obstargetmsg() :: {obstargetopaque}.
+
+%% Typed actor handle stored for observed actors and supervisors.
+-type obstargetpid() :: pid().
+
+%% Opaque HTTP server handle map returned by lib/acr_http.aln.
+-type httpsrvhandle() :: #{atom() => integer() | obstargetpid()}.
+
+%% Result of parsing a unique HTTP query parameter (distinguishing missing, found, and duplicate).
+%% -type queryparamres() :: {qpmissing} | {qpfound, string()} | {qpduplicate}.
+
+%% Startup handshake message delivered from the supervised engine actor to observer-start-opts.
+%% -type obsreadymsg() :: {obsengineready, pid()}.
+
+%% Messages sent from the observer engine to a per-client WebSocket pusher actor.
+%% -type wssubcmd() :: {wspushjson, string()} | {wssubstop}.
+
+%% Messages accepted by the observer engine actor (each RPC carries a unique correlation ref).
+%% -type obscmd() :: {obssethttpport, pid(), integer(), integer()} | {obsgethttpport, pid(), integer()} | {obsreg, pid(), integer(), obstargetpid(), string(), string(), list(string())} | {obsunreg, pid(), integer(), obstargetpid()} | {obsmetric, pid(), integer(), obstargetpid(), integer(), integer()} | {obsrecordevent, pid(), integer(), string(), integer(), string(), string(), integer()} | {obsgetprocesses, pid(), integer()} | {obsgetprocessinfo, pid(), integer(), obstargetpid()} | {obsgetsummary, pid(), integer()} | {obsgetinternals, pid(), integer()} | {obsregsup, pid(), integer(), obstargetpid(), string(), string(), integer(), list(integer()), integer(), string()} | {obsunregsup, pid(), integer(), obstargetpid()} | {obsrecordrestart, pid(), integer(), integer(), string()} | {obsgettree, pid(), integer()} | {obsgetevents, pid(), integer()} | {obsgetsnapshotjson, pid(), integer()} | {obsgetsummaryjson, pid(), integer()} | {obsgetprocessesjson, pid(), integer()} | {obsgettreejson, pid(), integer()} | {obsgeteventsjson, pid(), integer()} | {obskillbyid, pid(), integer(), integer(), string()} | {obswsattach, pid(), integer(), pid()} | {obswsack, pid()} | {obswsdetach, pid()} | {obsshutdown, pid(), integer()}.
+
+%% Correlated replies sent back from the observer engine actor to callers.
+%% -type obsreply() :: {obsack, integer(), boolean()} | {obsidreply, integer(), integer()} | {obsprocessesreply, integer(), list(obsprocess())} | {obsprocinforeply, integer(), obsprocess() | nil} | {obssummaryreply, integer(), obssummary()} | {obsinternalsreply, integer(), obsinternals()} | {obstreereply, integer(), list(obssupnode())} | {obseventsreply, integer(), list(obsevent())} | {obsjsonreply, integer(), string()} | {obskillreply, integer(), integer(), string()}.
+
+% module acr_observer
+
+make_obsopts(EventCap, AllowKill, NodeName, WsEnabled, ReadTimeoutMs) -> #obsopts{event_cap = EventCap, allow_kill = AllowKill, node_name = NodeName, ws_enabled = WsEnabled, read_timeout_ms = ReadTimeoutMs}.
+obsopts_p(X) -> is_record(X, obsopts).
+obsopts_event_cap(#obsopts{event_cap = Val}) -> Val.
+obsopts_with_event_cap(Rec, Val) -> Rec#obsopts{event_cap = Val}.
+obsopts_allow_kill(#obsopts{allow_kill = Val}) -> Val.
+obsopts_with_allow_kill(Rec, Val) -> Rec#obsopts{allow_kill = Val}.
+obsopts_node_name(#obsopts{node_name = Val}) -> Val.
+obsopts_with_node_name(Rec, Val) -> Rec#obsopts{node_name = Val}.
+obsopts_ws_enabled(#obsopts{ws_enabled = Val}) -> Val.
+obsopts_with_ws_enabled(Rec, Val) -> Rec#obsopts{ws_enabled = Val}.
+obsopts_read_timeout_ms(#obsopts{read_timeout_ms = Val}) -> Val.
+obsopts_with_read_timeout_ms(Rec, Val) -> Rec#obsopts{read_timeout_ms = Val}.
+
+make_obsprocess(Id, Pid, Name, Status, Role, Tags, MsgCount, LatencyUs, RegisteredMs, ExitedMs, ExitReason) -> #obsprocess{id = Id, pid = Pid, name = Name, status = Status, role = Role, tags = Tags, msg_count = MsgCount, latency_us = LatencyUs, registered_ms = RegisteredMs, exited_ms = ExitedMs, exit_reason = ExitReason}.
+obsprocess_p(X) -> is_record(X, obsprocess).
+obsprocess_id(#obsprocess{id = Val}) -> Val.
+obsprocess_with_id(Rec, Val) -> Rec#obsprocess{id = Val}.
+obsprocess_pid(#obsprocess{pid = Val}) -> Val.
+obsprocess_with_pid(Rec, Val) -> Rec#obsprocess{pid = Val}.
+obsprocess_name(#obsprocess{name = Val}) -> Val.
+obsprocess_with_name(Rec, Val) -> Rec#obsprocess{name = Val}.
+obsprocess_status(#obsprocess{status = Val}) -> Val.
+obsprocess_with_status(Rec, Val) -> Rec#obsprocess{status = Val}.
+obsprocess_role(#obsprocess{role = Val}) -> Val.
+obsprocess_with_role(Rec, Val) -> Rec#obsprocess{role = Val}.
+obsprocess_tags(#obsprocess{tags = Val}) -> Val.
+obsprocess_with_tags(Rec, Val) -> Rec#obsprocess{tags = Val}.
+obsprocess_msg_count(#obsprocess{msg_count = Val}) -> Val.
+obsprocess_with_msg_count(Rec, Val) -> Rec#obsprocess{msg_count = Val}.
+obsprocess_latency_us(#obsprocess{latency_us = Val}) -> Val.
+obsprocess_with_latency_us(Rec, Val) -> Rec#obsprocess{latency_us = Val}.
+obsprocess_registered_ms(#obsprocess{registered_ms = Val}) -> Val.
+obsprocess_with_registered_ms(Rec, Val) -> Rec#obsprocess{registered_ms = Val}.
+obsprocess_exited_ms(#obsprocess{exited_ms = Val}) -> Val.
+obsprocess_with_exited_ms(Rec, Val) -> Rec#obsprocess{exited_ms = Val}.
+obsprocess_exit_reason(#obsprocess{exit_reason = Val}) -> Val.
+obsprocess_with_exit_reason(Rec, Val) -> Rec#obsprocess{exit_reason = Val}.
+
+make_obsevent(Seq, TsMs, Kind, PidId, Name, Detail, LatencyUs) -> #obsevent{seq = Seq, ts_ms = TsMs, kind = Kind, pid_id = PidId, name = Name, detail = Detail, latency_us = LatencyUs}.
+obsevent_p(X) -> is_record(X, obsevent).
+obsevent_seq(#obsevent{seq = Val}) -> Val.
+obsevent_with_seq(Rec, Val) -> Rec#obsevent{seq = Val}.
+obsevent_ts_ms(#obsevent{ts_ms = Val}) -> Val.
+obsevent_with_ts_ms(Rec, Val) -> Rec#obsevent{ts_ms = Val}.
+obsevent_kind(#obsevent{kind = Val}) -> Val.
+obsevent_with_kind(Rec, Val) -> Rec#obsevent{kind = Val}.
+obsevent_pid_id(#obsevent{pid_id = Val}) -> Val.
+obsevent_with_pid_id(Rec, Val) -> Rec#obsevent{pid_id = Val}.
+obsevent_name(#obsevent{name = Val}) -> Val.
+obsevent_with_name(Rec, Val) -> Rec#obsevent{name = Val}.
+obsevent_detail(#obsevent{detail = Val}) -> Val.
+obsevent_with_detail(Rec, Val) -> Rec#obsevent{detail = Val}.
+obsevent_latency_us(#obsevent{latency_us = Val}) -> Val.
+obsevent_with_latency_us(Rec, Val) -> Rec#obsevent{latency_us = Val}.
+
+make_obssummary(Live, Dead, Crashes, TotalRegistered, TotalMessages, TotalEvents, EventCount, EventCap, UptimeMs, ThroughputPerSec, Supervisors, WsClients) -> #obssummary{live = Live, dead = Dead, crashes = Crashes, total_registered = TotalRegistered, total_messages = TotalMessages, total_events = TotalEvents, event_count = EventCount, event_cap = EventCap, uptime_ms = UptimeMs, throughput_per_sec = ThroughputPerSec, supervisors = Supervisors, ws_clients = WsClients}.
+obssummary_p(X) -> is_record(X, obssummary).
+obssummary_live(#obssummary{live = Val}) -> Val.
+obssummary_with_live(Rec, Val) -> Rec#obssummary{live = Val}.
+obssummary_dead(#obssummary{dead = Val}) -> Val.
+obssummary_with_dead(Rec, Val) -> Rec#obssummary{dead = Val}.
+obssummary_crashes(#obssummary{crashes = Val}) -> Val.
+obssummary_with_crashes(Rec, Val) -> Rec#obssummary{crashes = Val}.
+obssummary_total_registered(#obssummary{total_registered = Val}) -> Val.
+obssummary_with_total_registered(Rec, Val) -> Rec#obssummary{total_registered = Val}.
+obssummary_total_messages(#obssummary{total_messages = Val}) -> Val.
+obssummary_with_total_messages(Rec, Val) -> Rec#obssummary{total_messages = Val}.
+obssummary_total_events(#obssummary{total_events = Val}) -> Val.
+obssummary_with_total_events(Rec, Val) -> Rec#obssummary{total_events = Val}.
+obssummary_event_count(#obssummary{event_count = Val}) -> Val.
+obssummary_with_event_count(Rec, Val) -> Rec#obssummary{event_count = Val}.
+obssummary_event_cap(#obssummary{event_cap = Val}) -> Val.
+obssummary_with_event_cap(Rec, Val) -> Rec#obssummary{event_cap = Val}.
+obssummary_uptime_ms(#obssummary{uptime_ms = Val}) -> Val.
+obssummary_with_uptime_ms(Rec, Val) -> Rec#obssummary{uptime_ms = Val}.
+obssummary_throughput_per_sec(#obssummary{throughput_per_sec = Val}) -> Val.
+obssummary_with_throughput_per_sec(Rec, Val) -> Rec#obssummary{throughput_per_sec = Val}.
+obssummary_supervisors(#obssummary{supervisors = Val}) -> Val.
+obssummary_with_supervisors(Rec, Val) -> Rec#obssummary{supervisors = Val}.
+obssummary_ws_clients(#obssummary{ws_clients = Val}) -> Val.
+obssummary_with_ws_clients(Rec, Val) -> Rec#obssummary{ws_clients = Val}.
+
+make_obssupnode(Id, Pid, Name, Strategy, ParentId, Children, Restarts, Health) -> #obssupnode{id = Id, pid = Pid, name = Name, strategy = Strategy, parent_id = ParentId, children = Children, restarts = Restarts, health = Health}.
+obssupnode_p(X) -> is_record(X, obssupnode).
+obssupnode_id(#obssupnode{id = Val}) -> Val.
+obssupnode_with_id(Rec, Val) -> Rec#obssupnode{id = Val}.
+obssupnode_pid(#obssupnode{pid = Val}) -> Val.
+obssupnode_with_pid(Rec, Val) -> Rec#obssupnode{pid = Val}.
+obssupnode_name(#obssupnode{name = Val}) -> Val.
+obssupnode_with_name(Rec, Val) -> Rec#obssupnode{name = Val}.
+obssupnode_strategy(#obssupnode{strategy = Val}) -> Val.
+obssupnode_with_strategy(Rec, Val) -> Rec#obssupnode{strategy = Val}.
+obssupnode_parent_id(#obssupnode{parent_id = Val}) -> Val.
+obssupnode_with_parent_id(Rec, Val) -> Rec#obssupnode{parent_id = Val}.
+obssupnode_children(#obssupnode{children = Val}) -> Val.
+obssupnode_with_children(Rec, Val) -> Rec#obssupnode{children = Val}.
+obssupnode_restarts(#obssupnode{restarts = Val}) -> Val.
+obssupnode_with_restarts(Rec, Val) -> Rec#obssupnode{restarts = Val}.
+obssupnode_health(#obssupnode{health = Val}) -> Val.
+obssupnode_with_health(Rec, Val) -> Rec#obssupnode{health = Val}.
+
+make_obsinternals(DeadQueueLen, SupDeadCount, SupDeadQueueLen, MonitoredCount) -> #obsinternals{dead_queue_len = DeadQueueLen, sup_dead_count = SupDeadCount, sup_dead_queue_len = SupDeadQueueLen, monitored_count = MonitoredCount}.
+obsinternals_p(X) -> is_record(X, obsinternals).
+obsinternals_dead_queue_len(#obsinternals{dead_queue_len = Val}) -> Val.
+obsinternals_with_dead_queue_len(Rec, Val) -> Rec#obsinternals{dead_queue_len = Val}.
+obsinternals_sup_dead_count(#obsinternals{sup_dead_count = Val}) -> Val.
+obsinternals_with_sup_dead_count(Rec, Val) -> Rec#obsinternals{sup_dead_count = Val}.
+obsinternals_sup_dead_queue_len(#obsinternals{sup_dead_queue_len = Val}) -> Val.
+obsinternals_with_sup_dead_queue_len(Rec, Val) -> Rec#obsinternals{sup_dead_queue_len = Val}.
+obsinternals_monitored_count(#obsinternals{monitored_count = Val}) -> Val.
+obsinternals_with_monitored_count(Rec, Val) -> Rec#obsinternals{monitored_count = Val}.
+
+make_observer(Engine, EngineSup, HttpPort, WsPort, HttpSrv, WsSrv, Opts, KillToken) -> #observer{engine = Engine, engine_sup = EngineSup, http_port = HttpPort, ws_port = WsPort, http_srv = HttpSrv, ws_srv = WsSrv, opts = Opts, kill_token = KillToken}.
+observer_p(X) -> is_record(X, observer).
+observer_engine(#observer{engine = Val}) -> Val.
+observer_with_engine(Rec, Val) -> Rec#observer{engine = Val}.
+observer_engine_sup(#observer{engine_sup = Val}) -> Val.
+observer_with_engine_sup(Rec, Val) -> Rec#observer{engine_sup = Val}.
+observer_http_port(#observer{http_port = Val}) -> Val.
+observer_with_http_port(Rec, Val) -> Rec#observer{http_port = Val}.
+observer_with_ws_port(Rec, Val) -> Rec#observer{ws_port = Val}.
+observer_http_srv(#observer{http_srv = Val}) -> Val.
+observer_with_http_srv(Rec, Val) -> Rec#observer{http_srv = Val}.
+observer_ws_srv(#observer{ws_srv = Val}) -> Val.
+observer_with_ws_srv(Rec, Val) -> Rec#observer{ws_srv = Val}.
+observer_opts(#observer{opts = Val}) -> Val.
+observer_with_opts(Rec, Val) -> Rec#observer{opts = Val}.
+observer_with_kill_token(Rec, Val) -> Rec#observer{kill_token = Val}.
+
+make_eventring(Cap, NextSeq, Slots) -> #eventring{cap = Cap, next_seq = NextSeq, slots = Slots}.
+eventring_p(X) -> is_record(X, eventring).
+eventring_cap(#eventring{cap = Val}) -> Val.
+eventring_with_cap(Rec, Val) -> Rec#eventring{cap = Val}.
+eventring_next_seq(#eventring{next_seq = Val}) -> Val.
+eventring_with_next_seq(Rec, Val) -> Rec#eventring{next_seq = Val}.
+eventring_slots(#eventring{slots = Val}) -> Val.
+eventring_with_slots(Rec, Val) -> Rec#eventring{slots = Val}.
+
+make_deadqueue(Procs, P2id, Head, Tail, Count, QLen) -> #deadqueue{procs = Procs, p2id = P2id, head = Head, tail = Tail, count = Count, q_len = QLen}.
+deadqueue_p(X) -> is_record(X, deadqueue).
+deadqueue_procs(#deadqueue{procs = Val}) -> Val.
+deadqueue_with_procs(Rec, Val) -> Rec#deadqueue{procs = Val}.
+deadqueue_p2id(#deadqueue{p2id = Val}) -> Val.
+deadqueue_with_p2id(Rec, Val) -> Rec#deadqueue{p2id = Val}.
+deadqueue_head(#deadqueue{head = Val}) -> Val.
+deadqueue_with_head(Rec, Val) -> Rec#deadqueue{head = Val}.
+deadqueue_tail(#deadqueue{tail = Val}) -> Val.
+deadqueue_with_tail(Rec, Val) -> Rec#deadqueue{tail = Val}.
+deadqueue_count(#deadqueue{count = Val}) -> Val.
+deadqueue_with_count(Rec, Val) -> Rec#deadqueue{count = Val}.
+deadqueue_q_len(#deadqueue{q_len = Val}) -> Val.
+deadqueue_with_q_len(Rec, Val) -> Rec#deadqueue{q_len = Val}.
+
+make_supdeadqueue(Sups, Sp2id, Head, Tail, Count, QLen) -> #supdeadqueue{sups = Sups, sp2id = Sp2id, head = Head, tail = Tail, count = Count, q_len = QLen}.
+supdeadqueue_p(X) -> is_record(X, supdeadqueue).
+supdeadqueue_sups(#supdeadqueue{sups = Val}) -> Val.
+supdeadqueue_with_sups(Rec, Val) -> Rec#supdeadqueue{sups = Val}.
+supdeadqueue_sp2id(#supdeadqueue{sp2id = Val}) -> Val.
+supdeadqueue_with_sp2id(Rec, Val) -> Rec#supdeadqueue{sp2id = Val}.
+supdeadqueue_head(#supdeadqueue{head = Val}) -> Val.
+supdeadqueue_with_head(Rec, Val) -> Rec#supdeadqueue{head = Val}.
+supdeadqueue_tail(#supdeadqueue{tail = Val}) -> Val.
+supdeadqueue_with_tail(Rec, Val) -> Rec#supdeadqueue{tail = Val}.
+supdeadqueue_count(#supdeadqueue{count = Val}) -> Val.
+supdeadqueue_with_count(Rec, Val) -> Rec#supdeadqueue{count = Val}.
+supdeadqueue_q_len(#supdeadqueue{q_len = Val}) -> Val.
+supdeadqueue_with_q_len(Rec, Val) -> Rec#supdeadqueue{q_len = Val}.
+
+make_obsstate(StartNs, Opts, HttpPort, MyNode, NextId, NextSupId, Procs, PidToId, Monitored, DeadHead, DeadTail, DeadCount, DeadQLen, MaxDead, Sups, SupPidToId, SupDeadHead, SupDeadTail, SupDeadCount, SupDeadQLen, MaxDeadSups, Ring, TotalMessages, Crashes, WsSubs) -> #obsstate{start_ns = StartNs, opts = Opts, http_port = HttpPort, my_node = MyNode, next_id = NextId, next_sup_id = NextSupId, procs = Procs, pid_to_id = PidToId, monitored = Monitored, dead_head = DeadHead, dead_tail = DeadTail, dead_count = DeadCount, dead_q_len = DeadQLen, max_dead = MaxDead, sups = Sups, sup_pid_to_id = SupPidToId, sup_dead_head = SupDeadHead, sup_dead_tail = SupDeadTail, sup_dead_count = SupDeadCount, sup_dead_q_len = SupDeadQLen, max_dead_sups = MaxDeadSups, ring = Ring, total_messages = TotalMessages, crashes = Crashes, ws_subs = WsSubs}.
+obsstate_p(X) -> is_record(X, obsstate).
+obsstate_start_ns(#obsstate{start_ns = Val}) -> Val.
+obsstate_with_start_ns(Rec, Val) -> Rec#obsstate{start_ns = Val}.
+obsstate_opts(#obsstate{opts = Val}) -> Val.
+obsstate_with_opts(Rec, Val) -> Rec#obsstate{opts = Val}.
+obsstate_http_port(#obsstate{http_port = Val}) -> Val.
+obsstate_with_http_port(Rec, Val) -> Rec#obsstate{http_port = Val}.
+obsstate_my_node(#obsstate{my_node = Val}) -> Val.
+obsstate_with_my_node(Rec, Val) -> Rec#obsstate{my_node = Val}.
+obsstate_next_id(#obsstate{next_id = Val}) -> Val.
+obsstate_with_next_id(Rec, Val) -> Rec#obsstate{next_id = Val}.
+obsstate_next_sup_id(#obsstate{next_sup_id = Val}) -> Val.
+obsstate_with_next_sup_id(Rec, Val) -> Rec#obsstate{next_sup_id = Val}.
+obsstate_procs(#obsstate{procs = Val}) -> Val.
+obsstate_with_procs(Rec, Val) -> Rec#obsstate{procs = Val}.
+obsstate_pid_to_id(#obsstate{pid_to_id = Val}) -> Val.
+obsstate_with_pid_to_id(Rec, Val) -> Rec#obsstate{pid_to_id = Val}.
+obsstate_monitored(#obsstate{monitored = Val}) -> Val.
+obsstate_with_monitored(Rec, Val) -> Rec#obsstate{monitored = Val}.
+obsstate_dead_head(#obsstate{dead_head = Val}) -> Val.
+obsstate_with_dead_head(Rec, Val) -> Rec#obsstate{dead_head = Val}.
+obsstate_dead_tail(#obsstate{dead_tail = Val}) -> Val.
+obsstate_with_dead_tail(Rec, Val) -> Rec#obsstate{dead_tail = Val}.
+obsstate_dead_count(#obsstate{dead_count = Val}) -> Val.
+obsstate_with_dead_count(Rec, Val) -> Rec#obsstate{dead_count = Val}.
+obsstate_dead_q_len(#obsstate{dead_q_len = Val}) -> Val.
+obsstate_with_dead_q_len(Rec, Val) -> Rec#obsstate{dead_q_len = Val}.
+obsstate_max_dead(#obsstate{max_dead = Val}) -> Val.
+obsstate_with_max_dead(Rec, Val) -> Rec#obsstate{max_dead = Val}.
+obsstate_sups(#obsstate{sups = Val}) -> Val.
+obsstate_with_sups(Rec, Val) -> Rec#obsstate{sups = Val}.
+obsstate_sup_pid_to_id(#obsstate{sup_pid_to_id = Val}) -> Val.
+obsstate_with_sup_pid_to_id(Rec, Val) -> Rec#obsstate{sup_pid_to_id = Val}.
+obsstate_sup_dead_head(#obsstate{sup_dead_head = Val}) -> Val.
+obsstate_with_sup_dead_head(Rec, Val) -> Rec#obsstate{sup_dead_head = Val}.
+obsstate_sup_dead_tail(#obsstate{sup_dead_tail = Val}) -> Val.
+obsstate_with_sup_dead_tail(Rec, Val) -> Rec#obsstate{sup_dead_tail = Val}.
+obsstate_sup_dead_count(#obsstate{sup_dead_count = Val}) -> Val.
+obsstate_with_sup_dead_count(Rec, Val) -> Rec#obsstate{sup_dead_count = Val}.
+obsstate_sup_dead_q_len(#obsstate{sup_dead_q_len = Val}) -> Val.
+obsstate_with_sup_dead_q_len(Rec, Val) -> Rec#obsstate{sup_dead_q_len = Val}.
+obsstate_max_dead_sups(#obsstate{max_dead_sups = Val}) -> Val.
+obsstate_with_max_dead_sups(Rec, Val) -> Rec#obsstate{max_dead_sups = Val}.
+obsstate_ring(#obsstate{ring = Val}) -> Val.
+obsstate_with_ring(Rec, Val) -> Rec#obsstate{ring = Val}.
+obsstate_total_messages(#obsstate{total_messages = Val}) -> Val.
+obsstate_with_total_messages(Rec, Val) -> Rec#obsstate{total_messages = Val}.
+obsstate_crashes(#obsstate{crashes = Val}) -> Val.
+obsstate_with_crashes(Rec, Val) -> Rec#obsstate{crashes = Val}.
+obsstate_ws_subs(#obsstate{ws_subs = Val}) -> Val.
+obsstate_with_ws_subs(Rec, Val) -> Rec#obsstate{ws_subs = Val}.
+
+%% Convert a 4-bit nibble 0..15 into its lowercase hexadecimal ASCII character.
+% local
+% -spec hex_digit(integer()) -> string().
+hex_digit(N) ->
+    bytes_byte(
+        case (N < 10) of
+            true -> al_wrap((48 + N));
+            false -> al_wrap((87 + N))
+        end
+    ).
+
+%% Escape a single byte according to RFC 8259 JSON string rules.
+% local
+% -spec json_escape_byte(integer()) -> string().
+json_escape_byte(B) ->
+    case (B =:= 34) of
+        true -> "\\\"";
+        false -> case (B =:= 92) of
+            true -> "\\\\";
+            false -> case (B =:= 8) of
+                true -> "\\b";
+                false -> case (B =:= 12) of
+                    true -> "\\f";
+                    false -> case (B =:= 10) of
+                        true -> "\\n";
+                        false -> case (B =:= 13) of
+                            true -> "\\r";
+                            false -> case (B =:= 9) of
+                                true -> "\\t";
+                                false -> case (B < 32) of
+                                    true -> ("\\u00" ++ hex_digit((B bsr 4)) ++ hex_digit((B band 15)));
+                                    false -> bytes_byte(B)
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Tail-recursively escape bytes of s for RFC 8259 JSON string output.
+% local
+% -spec json_escape_loop(string(), integer(), integer(), list(string())) -> string().
+json_escape_loop(S, I, N, Acc) ->
+    case (I >= N) of
+        true -> bytes_concat(lists:reverse(Acc));
+        false -> json_escape_loop(S, al_wrap((I + 1)), N, al_cons(json_escape_byte(al_at(S, I)), Acc))
+    end.
+
+%% Escape string s for safe embedding inside double-quoted RFC 8259 JSON strings.
+% -spec obs_json_escape(string()) -> string().
+obs_json_escape(S) ->
+    json_escape_loop(S, 0, al_len(S), nil).
+
+%% Wrap string s in double quotes with full RFC 8259 JSON escaping.
+% local
+% -spec json_str(string()) -> string().
+json_str(S) ->
+    ("\"" ++ obs_json_escape(S) ++ "\"").
+
+%% Escape a single byte for safe HTML text and attribute rendering (XSS prevention).
+% local
+% -spec html_escape_byte(integer()) -> string().
+html_escape_byte(B) ->
+    case (B =:= 38) of
+        true -> "&amp;";
+        false -> case (B =:= 60) of
+            true -> "&lt;";
+            false -> case (B =:= 62) of
+                true -> "&gt;";
+                false -> case (B =:= 34) of
+                    true -> "&quot;";
+                    false -> case (B =:= 39) of
+                        true -> "&#39;";
+                        false -> bytes_byte(B)
+                    end
+                end
+            end
+        end
+    end.
+
+%% Tail-recursively escape bytes of s for HTML XSS safety.
+% local
+% -spec html_escape_loop(string(), integer(), integer(), list(string())) -> string().
+html_escape_loop(S, I, N, Acc) ->
+    case (I >= N) of
+        true -> bytes_concat(lists:reverse(Acc));
+        false -> html_escape_loop(S, al_wrap((I + 1)), N, al_cons(html_escape_byte(al_at(S, I)), Acc))
+    end.
+
+%% Escape HTML metacharacters (&, <, >, ", ') to prevent XSS injection.
+% -spec obs_html_escape(string()) -> string().
+obs_html_escape(S) ->
+    html_escape_loop(S, 0, al_len(S), nil).
+
+%% Join a list of strings with separator sep using O(n) tail recursion.
+% local
+% -spec join_str_loop(list(string()), string(), boolean(), list(string())) -> string().
+join_str_loop(Xs, Sep, First, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> bytes_concat(lists:reverse(Acc));
+        false ->
+            NextAcc = case al_truthy(First) of
+                true -> al_cons(al_car(Xs), Acc);
+                false -> [al_car(Xs) | al_cons(Sep, Acc)]
+            end,
+            join_str_loop(al_cdr(Xs), Sep, nil, NextAcc)
+    end.
+
+%% Join string list xs with separator sep.
+% local
+% -spec join_str(list(string()), string()) -> string().
+join_str(Xs, Sep) ->
+    join_str_loop(Xs, Sep, true, nil).
+
+%% Format a symbol or fallback exit reason as a lowercase string.
+% local
+% -spec reason_to_str(atom()) -> string().
+reason_to_str(R) ->
+    case (R =:= normal) of
+        true -> "normal";
+        false -> case (R =:= error) of
+            true -> "error";
+            false -> case (R =:= noproc) of
+                true -> "noproc";
+                false -> case (R =:= kill) of
+                    true -> "kill";
+                    false -> case (R =:= killed) of
+                        true -> "killed";
+                        false -> case (R =:= shutdown) of
+                            true -> "shutdown";
+                            false -> al_str(R)
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Return non-negative elapsed milliseconds since start-ns using monotonic clock.
+% local
+% !caps: !io
+% -spec elapsed_ms(integer()) -> integer().
+elapsed_ms(StartNs) ->
+    D = al_div((sys_time_ns() - StartNs), 1000000),
+    case (D < 0) of
+        true -> 0;
+        false -> D
+    end.
+
+%% Encode raw binary bytes as a lowercase hexadecimal string.
+% local
+% -spec bytes_to_hex_loop(string(), integer(), integer(), list(string())) -> string().
+bytes_to_hex_loop(B, I, N, Acc) ->
+    case (I >= N) of
+        true -> bytes_concat(lists:reverse(Acc));
+        false ->
+            V = al_at(B, I),
+            bytes_to_hex_loop(
+                B,
+                al_wrap((I + 1)),
+                N,
+                [hex_digit((V band 15)) | al_cons(hex_digit((V bsr 4)), Acc)]
+            )
+    end.
+
+%% Generate a 32-character lowercase hexadecimal CSPRNG token (128 bits of entropy).
+% local
+% !caps: !fs-ro
+% -spec generate_kill_token() -> string().
+generate_kill_token() ->
+    Raw = acr_ws:acr_ws_rand_bytes(16),
+    bytes_to_hex_loop(Raw, 0, al_len(Raw), nil).
+
+%% Constant-time byte comparison loop accumulating XOR differences across all bytes.
+% local
+% -spec const_time_eq_loop(string(), string(), integer(), integer(), integer()) -> boolean().
+const_time_eq_loop(A, B, I, N, Diff) ->
+    case (I >= N) of
+        true -> (Diff =:= 0);
+        false -> const_time_eq_loop(A, B, al_wrap((I + 1)), N, (Diff bor (al_at(A, I) bxor al_at(B, I))))
+    end.
+
+%% Constant-time equality check for non-empty secret tokens; returns nil if empty or length differs.
+% local
+% -spec const_time_eq_p(string(), string()) -> boolean().
+const_time_eq_p(A, B) ->
+    Na = al_len(A),
+    Nb = al_len(B),
+    case ((Na =< 0) orelse (not (Na =:= Nb))) of
+        true -> nil;
+        false -> const_time_eq_loop(A, B, 0, Na, 0)
+    end.
+
+%% Parse a non-negative base-10 ASCII integer strictly within signed 61-bit fixnum (<= 2^60 - 1).
+%% Returns -1 on non-digit bytes or overflow (never wraps 2^61 + 1 to 1).
+% local
+% -spec parse_nonneg_i64_loop(string(), integer(), integer(), integer()) -> integer().
+parse_nonneg_i64_loop(S, I, N, Acc) ->
+    case (I >= N) of
+        true -> Acc;
+        false ->
+            C = al_at(S, I),
+            case ((C < 48) orelse (C > 57)) of
+                true -> -1;
+                false ->
+                    D = al_wrap((C - 48)),
+                    case ((Acc > 115292150460684697) orelse ((Acc =:= 115292150460684697) andalso (D > 5))) of
+                        true -> -1;
+                        false -> parse_nonneg_i64_loop(S, al_wrap((I + 1)), N, al_wrap((al_wrap((Acc * 10)) + D)))
+                    end
+            end
+    end.
+
+%% Parse s as a non-negative 61-bit fixnum, returning -1 on empty, non-decimal, or overflow.
+% local
+% -spec parse_nonneg_i64(string()) -> integer().
+parse_nonneg_i64(S) ->
+    case (al_len(S) =< 0) of
+        true -> -1;
+        false -> parse_nonneg_i64_loop(S, 0, al_len(S), 0)
+    end.
+
+%% Parse s as a strictly positive 61-bit fixnum (1 .. 2^60 - 1), returning -1 on invalid/overflow.
+% local
+% -spec parse_pos_i64(string()) -> integer().
+parse_pos_i64(S) ->
+    V = parse_nonneg_i64(S),
+    case (V =< 0) of
+        true -> -1;
+        false -> V
+    end.
+
+%% Validate that an Origin header (if non-empty) has valid loopback http:// syntax with port 1..65535.
+% local
+% -spec origin_loopback_syntax_p(string()) -> boolean().
+origin_loopback_syntax_p(Origin) ->
+    N = al_len(Origin),
+    case (N =:= 0) of
+        true -> true;
+        false ->
+            PortStr = case ((N > 17) andalso (al_sub(Origin, 0, 17) =:= "http://127.0.0.1:")) of
+                true -> al_sub(Origin, 17, N);
+                false -> case ((N > 17) andalso (al_sub(Origin, 0, 17) =:= "http://localhost:")) of
+                    true -> al_sub(Origin, 17, N);
+                    false -> case ((N > 13) andalso (al_sub(Origin, 0, 13) =:= "http://[::1]:")) of
+                        true -> al_sub(Origin, 13, N);
+                        false -> case ((Origin =:= "http://127.0.0.1") orelse
+                            (Origin =:= "http://localhost") orelse
+                            (Origin =:= "http://[::1]")) of
+                            true -> "80";
+                            false -> ""
+                        end
+                    end
+                end
+            end,
+            P = parse_pos_i64(PortStr),
+            ((P >= 1) andalso (P =< 65535))
+    end.
+
+%% Validate that an Origin header (if non-empty) exactly matches our bound loopback HTTP origin.
+% local
+% -spec allowed_origin_p(string(), integer()) -> boolean().
+allowed_origin_p(Origin, HttpPort) ->
+    case (al_len(Origin) =:= 0) of
+        true -> true;
+        false -> case ((HttpPort =< 0) orelse (HttpPort > 65535)) of
+            true -> nil;
+            false -> Pstr = al_str(HttpPort),
+            ((Origin =:= ("http://127.0.0.1:" ++ Pstr)) orelse
+                (Origin =:= ("http://localhost:" ++ Pstr)) orelse
+                (Origin =:= ("http://[::1]:" ++ Pstr)) orelse
+                ((HttpPort =:= 80) andalso
+                    ((Origin =:= "http://127.0.0.1") orelse
+                        (Origin =:= "http://localhost") orelse
+                        (Origin =:= "http://[::1]"))))
+        end
+    end.
+
+%% Parse "#<pid:<node>.<local>>" into (node . local), or (-1 . -1) on unexpected format.
+% local
+% -spec parse_pid_parts(obstargetpid()) -> {integer(), integer()}.
+parse_pid_parts(P) ->
+    S = al_str(P),
+    N = al_len(S),
+    case ((N < 10) orelse
+        (not (al_sub(S, 0, 6) =:= "#<pid:")) orelse
+        (not (al_at(S, al_wrap((N - 1))) =:= 62))) of
+        true -> al_cons(-1, -1);
+        false ->
+            Dot = string_find(S, ".", 6),
+            case ((Dot =< 6) orelse (Dot >= al_wrap((N - 1)))) of
+                true -> al_cons(-1, -1);
+                false ->
+                    NodeId = parse_nonneg_i64(al_sub(S, 6, Dot)),
+                    LocalId = parse_nonneg_i64(al_sub(S, al_wrap((Dot + 1)), al_wrap((N - 1)))),
+                    case ((NodeId < 0) orelse (LocalId < 0)) of
+                        true -> al_cons(-1, -1);
+                        false -> al_cons(NodeId, LocalId)
+                    end
+            end
+    end.
+
+%% Scan an entire HTTP query string for key, detecting missing, unique, or duplicate occurrences.
+% local
+% -spec find_unique_query_param_loop(string(), integer(), integer(), string(), integer(), string(), integer(), boolean(), string()) -> queryparamres().
+find_unique_query_param_loop(Q, Pos, Qlen, Key, Klen, Prefix, Plen, Found, Val) ->
+    case (Pos >= Qlen) of
+        true ->
+            case al_truthy(Found) of
+                true -> {qpfound, Val};
+                false -> {qpmissing}
+            end;
+        false ->
+            Amp = string_find(Q, "&", Pos),
+            SegEnd = case (Amp >= 0) of
+                true -> Amp;
+                false -> Qlen
+            end,
+            SegLen = al_wrap((SegEnd - Pos)),
+            NextPos = case (Amp >= 0) of
+                true -> al_wrap((Amp + 1));
+                false -> Qlen
+            end,
+            IsKv = ((SegLen >= Plen) andalso (al_sub(Q, Pos, al_wrap((Pos + Plen))) =:= Prefix)),
+            IsBare = ((SegLen =:= Klen) andalso (al_sub(Q, Pos, SegEnd) =:= Key)),
+            case (al_truthy(IsKv) orelse al_truthy(IsBare)) of
+                true -> case al_truthy(Found) of
+                    true -> {qpduplicate};
+                    false ->
+                        find_unique_query_param_loop(
+                            Q,
+                            NextPos,
+                            Qlen,
+                            Key,
+                            Klen,
+                            Prefix,
+                            Plen,
+                            true,
+                            case al_truthy(IsKv) of
+                                true -> al_sub(Q, al_wrap((Pos + Plen)), SegEnd);
+                                false -> ""
+                            end
+                        )
+                end;
+                false -> find_unique_query_param_loop(Q, NextPos, Qlen, Key, Klen, Prefix, Plen, Found, Val)
+            end
+    end.
+
+%% Extract a unique query parameter value for key, returning QpDuplicate if repeated.
+% local
+% -spec parse_unique_query_param(string(), string()) -> queryparamres().
+parse_unique_query_param(Q, Key) ->
+    Prefix = (Key ++ "="),
+    find_unique_query_param_loop(Q, 0, al_len(Q), Key, al_len(Key), Prefix, al_len(Prefix), nil, "").
+
+%% Create an empty bounded EventRing with capacity clamped to at least 1.
+% local
+% -spec make_empty_ring(integer()) -> eventring().
+make_empty_ring(Cap) ->
+    make_eventring(
+        case (Cap < 1) of
+            true -> 1;
+            false -> Cap
+        end,
+        1,
+        #{}
+    ).
+
+%% Push a new event into ring, overwriting the oldest slot once capacity is reached.
+% local
+% -spec ring_push(eventring(), integer(), string(), integer(), string(), string(), integer()) -> {eventring(), obsevent()}.
+ring_push(Ring, TsMs, Kind, PidId, Name, Detail, LatencyUs) ->
+    Cap = eventring_cap(Ring),
+    Seq = eventring_next_seq(Ring),
+    Slot = al_mod(al_wrap((Seq - 1)), Cap),
+    Ev = make_obsevent(Seq, TsMs, Kind, PidId, Name, Detail, LatencyUs),
+    NewSlots = al_put(eventring_slots(Ring), Slot, Ev),
+    al_cons(make_eventring(Cap, al_wrap((Seq + 1)), NewSlots), Ev).
+
+%% Collect retained ring events from seq cur up to end-seq in chronological order.
+% local
+% -spec ring_collect_loop(#{integer() => obsevent()}, integer(), integer(), integer(), list(obsevent())) -> list(obsevent()).
+ring_collect_loop(Slots, Cap, Cur, EndSeq, Acc) ->
+    case (Cur > EndSeq) of
+        true -> lists:reverse(Acc);
+        false ->
+            Slot = al_mod(al_wrap((Cur - 1)), Cap),
+            case maps:is_key(Slot, Slots) of
+                true -> ring_collect_loop(Slots, Cap, al_wrap((Cur + 1)), EndSeq, al_cons(maps:get(Slot, Slots, nil), Acc));
+                false -> ring_collect_loop(Slots, Cap, al_wrap((Cur + 1)), EndSeq, Acc)
+            end
+    end.
+
+%% Return all retained events in chronological order (oldest retained to newest).
+% local
+% -spec ring_to_list(eventring()) -> list(obsevent()).
+ring_to_list(Ring) ->
+    Cap = eventring_cap(Ring),
+    Total = al_wrap((eventring_next_seq(Ring) - 1)),
+    Cnt = case (Total < Cap) of
+        true -> Total;
+        false -> Cap
+    end,
+    StartSeq = al_wrap((al_wrap((Total - Cnt)) + 1)),
+    case (Cnt =< 0) of
+        true -> nil;
+        false -> ring_collect_loop(eventring_slots(Ring), Cap, StartSeq, Total, nil)
+    end.
+
+%% Return the current number of events stored in ring (<= cap).
+% local
+% -spec ring_count(eventring()) -> integer().
+ring_count(Ring) ->
+    Total = al_wrap((eventring_next_seq(Ring) - 1)),
+    Cap = eventring_cap(Ring),
+    case (Total < Cap) of
+        true -> Total;
+        false -> Cap
+    end.
+
+%% Filter dead-queue IDs to only those still retained as non-alive in procs, preserving FIFO order.
+% local
+% -spec filter_live_dead_ids(#{integer() => obsprocess()}, list(integer()), list(integer()), integer()) -> {list(integer()), integer()}.
+filter_live_dead_ids(Procs, Xs, Acc, Cnt) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> al_cons(lists:reverse(Acc), Cnt);
+        false -> Id = al_car(Xs),
+        case (maps:is_key(Id, Procs) andalso (not (obsprocess_status(maps:get(Id, Procs, nil)) =:= alive))) of
+            true -> filter_live_dead_ids(Procs, al_cdr(Xs), al_cons(Id, Acc), al_wrap((Cnt + 1)));
+            false -> filter_live_dead_ids(Procs, al_cdr(Xs), Acc, Cnt)
+        end
+    end.
+
+%% Compact dead-queue FIFO lists when stale unregistered IDs exceed 2 * max-dead or dead-count reaches 0.
+% local
+% -spec compact_dead_queue(#{integer() => obsprocess()}, #{obstargetpid() => integer()}, list(integer()), list(integer()), integer(), integer(), integer()) -> deadqueue().
+compact_dead_queue(Procs, P2id, Head, Tail, Cnt, QLen, MaxDead) ->
+    case (Cnt =< 0) of
+        true -> make_deadqueue(Procs, P2id, nil, nil, 0, 0);
+        false -> case (QLen =< al_wrap((2 * MaxDead))) of
+            true -> make_deadqueue(Procs, P2id, Head, Tail, Cnt, QLen);
+            false -> Ordered = (Head ++ lists:reverse(Tail)),
+            Kept = filter_live_dead_ids(Procs, Ordered, nil, 0),
+            make_deadqueue(Procs, P2id, al_car(Kept), nil, al_cdr(Kept), al_cdr(Kept))
+        end
+    end.
+
+%% Evict oldest dead process records from the FIFO dead queue until dead-count <= max-dead, then compact.
+% local
+% -spec evict_dead_loop(#{integer() => obsprocess()}, #{obstargetpid() => integer()}, list(integer()), list(integer()), integer(), integer(), integer()) -> deadqueue().
+evict_dead_loop(Procs, P2id, Head, Tail, Cnt, QLen, MaxDead) ->
+    case (Cnt =< MaxDead) of
+        true -> compact_dead_queue(Procs, P2id, Head, Tail, Cnt, QLen, MaxDead);
+        false -> case (not (Head =:= nil orelse Head =:= [])) of
+            true -> Id = al_car(Head),
+            Rest = al_cdr(Head),
+            Q1 = case (QLen > 0) of
+                true -> al_wrap((QLen - 1));
+                false -> 0
+            end,
+            case (maps:is_key(Id, Procs) andalso (not (obsprocess_status(maps:get(Id, Procs, nil)) =:= alive))) of
+                true ->
+                    P = maps:get(Id, Procs, nil),
+                    Pid = obsprocess_pid(P),
+                    Procs1 = maps:remove(Id, Procs),
+                    P2id1 = case (maps:is_key(Pid, P2id) andalso (maps:get(Pid, P2id, nil) =:= Id)) of
+                        true -> maps:remove(Pid, P2id);
+                        false -> P2id
+                    end,
+                    evict_dead_loop(Procs1, P2id1, Rest, Tail, al_wrap((Cnt - 1)), Q1, MaxDead);
+                false -> evict_dead_loop(Procs, P2id, Rest, Tail, Cnt, Q1, MaxDead)
+            end;
+            false -> case (not (Tail =:= nil orelse Tail =:= [])) of
+                true -> evict_dead_loop(Procs, P2id, lists:reverse(Tail), nil, Cnt, QLen, MaxDead);
+                false -> make_deadqueue(Procs, P2id, nil, nil, 0, 0)
+            end
+        end
+    end.
+
+%% Filter supervisor dead-queue IDs to only those still retained as "dead" in sups, preserving FIFO order.
+% local
+% -spec filter_live_dead_sup_ids(#{integer() => obssupnode()}, list(integer()), list(integer()), integer()) -> {list(integer()), integer()}.
+filter_live_dead_sup_ids(Sups, Xs, Acc, Cnt) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> al_cons(lists:reverse(Acc), Cnt);
+        false -> Sid = al_car(Xs),
+        case (maps:is_key(Sid, Sups) andalso (obssupnode_health(maps:get(Sid, Sups, nil)) =:= "dead")) of
+            true -> filter_live_dead_sup_ids(Sups, al_cdr(Xs), al_cons(Sid, Acc), al_wrap((Cnt + 1)));
+            false -> filter_live_dead_sup_ids(Sups, al_cdr(Xs), Acc, Cnt)
+        end
+    end.
+
+%% Compact dead-supervisor FIFO lists when stale unregistered IDs exceed 2 * max-dead-sups or count reaches 0.
+% local
+% -spec compact_dead_sup_queue(#{integer() => obssupnode()}, #{obstargetpid() => integer()}, list(integer()), list(integer()), integer(), integer(), integer()) -> supdeadqueue().
+compact_dead_sup_queue(Sups, Sp2id, Head, Tail, Cnt, QLen, MaxDead) ->
+    case (Cnt =< 0) of
+        true -> make_supdeadqueue(Sups, Sp2id, nil, nil, 0, 0);
+        false -> case (QLen =< al_wrap((2 * MaxDead))) of
+            true -> make_supdeadqueue(Sups, Sp2id, Head, Tail, Cnt, QLen);
+            false -> Ordered = (Head ++ lists:reverse(Tail)),
+            Kept = filter_live_dead_sup_ids(Sups, Ordered, nil, 0),
+            make_supdeadqueue(Sups, Sp2id, al_car(Kept), nil, al_cdr(Kept), al_cdr(Kept))
+        end
+    end.
+
+%% Evict oldest dead supervisor records from the FIFO dead queue until sup-dead-count <= max-dead-sups.
+% local
+% -spec evict_dead_sups_loop(#{integer() => obssupnode()}, #{obstargetpid() => integer()}, list(integer()), list(integer()), integer(), integer(), integer()) -> supdeadqueue().
+evict_dead_sups_loop(Sups, Sp2id, Head, Tail, Cnt, QLen, MaxDead) ->
+    case (Cnt =< MaxDead) of
+        true -> compact_dead_sup_queue(Sups, Sp2id, Head, Tail, Cnt, QLen, MaxDead);
+        false -> case (not (Head =:= nil orelse Head =:= [])) of
+            true -> Sid = al_car(Head),
+            Rest = al_cdr(Head),
+            Q1 = case (QLen > 0) of
+                true -> al_wrap((QLen - 1));
+                false -> 0
+            end,
+            case (maps:is_key(Sid, Sups) andalso (obssupnode_health(maps:get(Sid, Sups, nil)) =:= "dead")) of
+                true ->
+                    Sn = maps:get(Sid, Sups, nil),
+                    Spid = obssupnode_pid(Sn),
+                    Sups1 = maps:remove(Sid, Sups),
+                    Sp2id1 = case (maps:is_key(Spid, Sp2id) andalso (maps:get(Spid, Sp2id, nil) =:= Sid)) of
+                        true -> maps:remove(Spid, Sp2id);
+                        false -> Sp2id
+                    end,
+                    evict_dead_sups_loop(Sups1, Sp2id1, Rest, Tail, al_wrap((Cnt - 1)), Q1, MaxDead);
+                false -> evict_dead_sups_loop(Sups, Sp2id, Rest, Tail, Cnt, Q1, MaxDead)
+            end;
+            false -> case (not (Tail =:= nil orelse Tail =:= [])) of
+                true -> evict_dead_sups_loop(Sups, Sp2id, lists:reverse(Tail), nil, Cnt, QLen, MaxDead);
+                false -> make_supdeadqueue(Sups, Sp2id, nil, nil, 0, 0)
+            end
+        end
+    end.
+
+%% Split a list of i64 keys into two halves for tail-recursive merge sort.
+% local
+% -spec split_i64_list(list(integer()), list(integer()), list(integer())) -> {list(integer()), list(integer())}.
+split_i64_list(Xs, A, B) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> al_cons(A, B);
+        false -> split_i64_list(al_cdr(Xs), B, al_cons(al_car(Xs), A))
+    end.
+
+%% Merge two ascending lists of i64 into ascending order using tail recursion.
+% local
+% -spec merge_i64_lists(list(integer()), list(integer()), list(integer())) -> list(integer()).
+merge_i64_lists(A, B, Acc) ->
+    case (A =:= nil orelse A =:= []) of
+        true -> (lists:reverse(Acc) ++ B);
+        false -> case (B =:= nil orelse B =:= []) of
+            true -> (lists:reverse(Acc) ++ A);
+            false -> case (al_car(A) =< al_car(B)) of
+                true -> merge_i64_lists(al_cdr(A), B, al_cons(al_car(A), Acc));
+                false -> merge_i64_lists(A, al_cdr(B), al_cons(al_car(B), Acc))
+            end
+        end
+    end.
+
+%% Sort a list of i64 IDs in ascending order in O(k log k) time independent of historical ID churn.
+% local
+% -spec sort_i64_list(list(integer())) -> list(integer()).
+sort_i64_list(Xs) ->
+    case ((Xs =:= nil orelse Xs =:= []) orelse al_null(al_cdr(Xs))) of
+        true -> Xs;
+        false ->
+            Halves = split_i64_list(Xs, nil, nil),
+            merge_i64_lists(sort_i64_list(al_car(Halves)), sort_i64_list(al_cdr(Halves)), nil)
+    end.
+
+%% Collect processes for sorted ascending IDs from procs map.
+% local
+% -spec collect_procs_by_ids(#{integer() => obsprocess()}, list(integer()), list(obsprocess())) -> list(obsprocess()).
+collect_procs_by_ids(Procs, Ids, Acc) ->
+    case (Ids =:= nil orelse Ids =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case maps:is_key(al_car(Ids), Procs) of
+            true -> collect_procs_by_ids(Procs, al_cdr(Ids), al_cons(maps:get(al_car(Ids), Procs, nil), Acc));
+            false -> collect_procs_by_ids(Procs, al_cdr(Ids), Acc)
+        end
+    end.
+
+%% Return all tracked processes ordered by registration ID.
+% local
+% -spec state_processes(obsstate()) -> list(obsprocess()).
+state_processes(St) ->
+    Procs = obsstate_procs(St),
+    collect_procs_by_ids(Procs, sort_i64_list(maps:keys(Procs)), nil).
+
+%% Collect supervisor nodes for sorted ascending IDs from sups map.
+% local
+% -spec collect_sups_by_ids(#{integer() => obssupnode()}, list(integer()), list(obssupnode())) -> list(obssupnode()).
+collect_sups_by_ids(Sups, Ids, Acc) ->
+    case (Ids =:= nil orelse Ids =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case maps:is_key(al_car(Ids), Sups) of
+            true -> collect_sups_by_ids(Sups, al_cdr(Ids), al_cons(maps:get(al_car(Ids), Sups, nil), Acc));
+            false -> collect_sups_by_ids(Sups, al_cdr(Ids), Acc)
+        end
+    end.
+
+%% Return all tracked supervisor nodes ordered by registration ID.
+% local
+% -spec state_supervisors(obsstate()) -> list(obssupnode()).
+state_supervisors(St) ->
+    Sups = obsstate_sups(St),
+    collect_sups_by_ids(Sups, sort_i64_list(maps:keys(Sups)), nil).
+
+%% Count live and dead processes in procs list as (live . dead).
+% local
+% -spec count_status_loop(list(obsprocess()), integer(), integer()) -> {integer(), integer()}.
+count_status_loop(Ps, Live, Dead) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> al_cons(Live, Dead);
+        false -> case (obsprocess_status(al_car(Ps)) =:= alive) of
+            true -> count_status_loop(al_cdr(Ps), al_wrap((Live + 1)), Dead);
+            false -> count_status_loop(al_cdr(Ps), Live, al_wrap((Dead + 1)))
+        end
+    end.
+
+%% Compute an ObsSummary snapshot from current engine state and monotonic elapsed time.
+% local
+% -spec compute_summary(obsstate(), integer()) -> obssummary().
+compute_summary(St, NowMs) ->
+    Ps = state_processes(St),
+    Ld = count_status_loop(Ps, 0, 0),
+    Live = al_car(Ld),
+    Dead = al_cdr(Ld),
+    Ring = obsstate_ring(St),
+    TotalEv = al_wrap((eventring_next_seq(Ring) - 1)),
+    EvCnt = ring_count(Ring),
+    EvCap = eventring_cap(Ring),
+    TotalMsgs = obsstate_total_messages(St),
+    Tput = case (NowMs > 0) of
+        true -> al_div((TotalMsgs * 1000), NowMs);
+        false -> 0
+    end,
+    SupCnt = al_len(obsstate_sups(St)),
+    WsCnt = al_len(obsstate_ws_subs(St)),
+    make_obssummary(
+        Live,
+        Dead,
+        obsstate_crashes(St),
+        al_wrap((Live + Dead)),
+        TotalMsgs,
+        TotalEv,
+        EvCnt,
+        EvCap,
+        NowMs,
+        Tput,
+        SupCnt,
+        WsCnt
+    ).
+
+%% Serialize a list of strings as a JSON string array.
+% local
+% -spec json_str_list_loop(list(string()), list(string())) -> string().
+json_str_list_loop(Xs, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> ("[" ++ join_str(lists:reverse(Acc), ",") ++ "]");
+        false -> json_str_list_loop(al_cdr(Xs), al_cons(json_str(al_car(Xs)), Acc))
+    end.
+
+%% Serialize an ObsSummary record into a JSON object string.
+% local
+% -spec summary_to_json(obssummary(), string(), boolean()) -> string().
+summary_to_json(S, NodeName, AllowKill) ->
+    bytes_concat(
+        [
+            "{\"node\":",
+            json_str(NodeName),
+            ",\"live\":",
+            al_str(obssummary_live(S)),
+            ",\"dead\":",
+            al_str(obssummary_dead(S)),
+            ",\"crashes\":",
+            al_str(obssummary_crashes(S)),
+            ",\"total_registered\":",
+            al_str(obssummary_total_registered(S)),
+            ",\"total_messages\":",
+            al_str(obssummary_total_messages(S)),
+            ",\"total_events\":",
+            al_str(obssummary_total_events(S)),
+            ",\"event_count\":",
+            al_str(obssummary_event_count(S)),
+            ",\"event_cap\":",
+            al_str(obssummary_event_cap(S)),
+            ",\"uptime_ms\":",
+            al_str(obssummary_uptime_ms(S)),
+            ",\"throughput_per_sec\":",
+            al_str(obssummary_throughput_per_sec(S)),
+            ",\"supervisors\":",
+            al_str(obssummary_supervisors(S)),
+            ",\"ws_clients\":",
+            al_str(obssummary_ws_clients(S)),
+            ",\"allow_kill\":",
+            case al_truthy(AllowKill) of
+                true -> "true";
+                false -> "false"
+            end,
+            "}"
+        ]
+    ).
+
+%% Serialize one ObsProcess record into a JSON object string with live uptime calculation.
+% local
+% -spec process_to_json(obsprocess(), integer()) -> string().
+process_to_json(P, NowMs) ->
+    AliveP = (obsprocess_status(P) =:= alive),
+    EndMs = case al_truthy(AliveP) of
+        true -> NowMs;
+        false -> obsprocess_exited_ms(P)
+    end,
+    Up0 = al_wrap((EndMs - obsprocess_registered_ms(P))),
+    UpMs = case (Up0 < 0) of
+        true -> 0;
+        false -> Up0
+    end,
+    bytes_concat(
+        [
+            "{\"id\":",
+            al_str(obsprocess_id(P)),
+            ",\"pid\":",
+            json_str(("pid#" ++ al_str(obsprocess_id(P)))),
+            ",\"name\":",
+            json_str(obsprocess_name(P)),
+            ",\"status\":",
+            json_str(
+                case al_truthy(AliveP) of
+                    true -> "alive";
+                    false -> "dead"
+                end
+            ),
+            ",\"role\":",
+            json_str(obsprocess_role(P)),
+            ",\"tags\":",
+            json_str_list_loop(obsprocess_tags(P), nil),
+            ",\"msg_count\":",
+            al_str(obsprocess_msg_count(P)),
+            ",\"latency_us\":",
+            al_str(obsprocess_latency_us(P)),
+            ",\"uptime_ms\":",
+            al_str(UpMs),
+            ",\"registered_ms\":",
+            al_str(obsprocess_registered_ms(P)),
+            ",\"exited_ms\":",
+            al_str(obsprocess_exited_ms(P)),
+            ",\"exit_reason\":",
+            json_str(obsprocess_exit_reason(P)),
+            "}"
+        ]
+    ).
+
+%% Serialize a list of ObsProcess records into a JSON array string.
+% local
+% -spec processes_to_json_loop(list(obsprocess()), integer(), list(string())) -> string().
+processes_to_json_loop(Ps, NowMs, Acc) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> ("[" ++ join_str(lists:reverse(Acc), ",") ++ "]");
+        false -> processes_to_json_loop(al_cdr(Ps), NowMs, al_cons(process_to_json(al_car(Ps), NowMs), Acc))
+    end.
+
+%% Serialize one ObsEvent record into a JSON object string.
+% local
+% -spec event_to_json(obsevent()) -> string().
+event_to_json(Ev) ->
+    bytes_concat(
+        [
+            "{\"seq\":",
+            al_str(obsevent_seq(Ev)),
+            ",\"ts_ms\":",
+            al_str(obsevent_ts_ms(Ev)),
+            ",\"kind\":",
+            json_str(obsevent_kind(Ev)),
+            ",\"pid_id\":",
+            al_str(obsevent_pid_id(Ev)),
+            ",\"name\":",
+            json_str(obsevent_name(Ev)),
+            ",\"detail\":",
+            json_str(obsevent_detail(Ev)),
+            ",\"latency_us\":",
+            al_str(obsevent_latency_us(Ev)),
+            "}"
+        ]
+    ).
+
+%% Serialize a list of ObsEvent records into a JSON array string.
+% local
+% -spec events_to_json_loop(list(obsevent()), list(string())) -> string().
+events_to_json_loop(Evs, Acc) ->
+    case (Evs =:= nil orelse Evs =:= []) of
+        true -> ("[" ++ join_str(lists:reverse(Acc), ",") ++ "]");
+        false -> events_to_json_loop(al_cdr(Evs), al_cons(event_to_json(al_car(Evs)), Acc))
+    end.
+
+%% Serialize child process references for a supervisor node as JSON objects.
+% local
+% -spec sup_child_procs_json(list(integer()), #{integer() => obsprocess()}, list(string())) -> string().
+sup_child_procs_json(ChildIds, Procs, Acc) ->
+    case (ChildIds =:= nil orelse ChildIds =:= []) of
+        true -> ("[" ++ join_str(lists:reverse(Acc), ",") ++ "]");
+        false ->
+            Cid = al_car(ChildIds),
+            Item = case maps:is_key(Cid, Procs) of
+                true ->
+                    P = maps:get(Cid, Procs, nil),
+                    bytes_concat(
+                        [
+                            "{\"id\":",
+                            al_str(Cid),
+                            ",\"name\":",
+                            json_str(obsprocess_name(P)),
+                            ",\"status\":",
+                            json_str(
+                                case (obsprocess_status(P) =:= alive) of
+                                    true -> "alive";
+                                    false -> "dead"
+                                end
+                            ),
+                            ",\"role\":",
+                            json_str(obsprocess_role(P)),
+                            "}"
+                        ]
+                    );
+                false ->
+                    bytes_concat(
+                        [
+                            "{\"id\":",
+                            al_str(Cid),
+                            ",\"name\":",
+                            json_str(("actor#" ++ al_str(Cid))),
+                            ",\"status\":\"unknown\",\"role\":\"actor\"}"
+                        ]
+                    )
+            end,
+            sup_child_procs_json(al_cdr(ChildIds), Procs, al_cons(Item, Acc))
+    end.
+
+%% Filter supervisor nodes whose parent-id equals target-parent.
+% local
+% -spec filter_child_sups(list(obssupnode()), integer(), list(obssupnode())) -> list(obssupnode()).
+filter_child_sups(Nodes, TargetParent, Acc) ->
+    case (Nodes =:= nil orelse Nodes =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            N = al_car(Nodes),
+            case (obssupnode_parent_id(N) =:= TargetParent) of
+                true -> filter_child_sups(al_cdr(Nodes), TargetParent, al_cons(N, Acc));
+                false -> filter_child_sups(al_cdr(Nodes), TargetParent, Acc)
+            end
+    end.
+
+%% Serialize one supervisor node and its nested sub-supervisors (bounded depth for cycle safety).
+% local
+% -spec sup_node_to_json(obssupnode(), list(obssupnode()), #{integer() => obsprocess()}, integer()) -> string().
+sup_node_to_json(Node, AllSups, Procs, Depth) ->
+    SubSups = case (Depth =< 0) of
+        true -> nil;
+        false -> filter_child_sups(AllSups, obssupnode_id(Node), nil)
+    end,
+    SubJson = sup_list_to_json(SubSups, AllSups, Procs, al_wrap((Depth - 1)), nil),
+    bytes_concat(
+        [
+            "{\"id\":",
+            al_str(obssupnode_id(Node)),
+            ",\"pid\":",
+            json_str(("sup#" ++ al_str(obssupnode_id(Node)))),
+            ",\"name\":",
+            json_str(obssupnode_name(Node)),
+            ",\"strategy\":",
+            json_str(obssupnode_strategy(Node)),
+            ",\"parent_id\":",
+            al_str(obssupnode_parent_id(Node)),
+            ",\"restarts\":",
+            al_str(obssupnode_restarts(Node)),
+            ",\"health\":",
+            json_str(obssupnode_health(Node)),
+            ",\"children\":",
+            sup_child_procs_json(obssupnode_children(Node), Procs, nil),
+            ",\"sub_supervisors\":",
+            SubJson,
+            "}"
+        ]
+    ).
+
+%% Serialize a list of supervisor nodes into a JSON array string.
+% local
+% -spec sup_list_to_json(list(obssupnode()), list(obssupnode()), #{integer() => obsprocess()}, integer(), list(string())) -> string().
+sup_list_to_json(Nodes, AllSups, Procs, Depth, Acc) ->
+    case (Nodes =:= nil orelse Nodes =:= []) of
+        true -> ("[" ++ join_str(lists:reverse(Acc), ",") ++ "]");
+        false ->
+            sup_list_to_json(
+                al_cdr(Nodes),
+                AllSups,
+                Procs,
+                Depth,
+                al_cons(sup_node_to_json(al_car(Nodes), AllSups, Procs, Depth), Acc)
+            )
+    end.
+
+%% Serialize the full supervisor topology starting from root supervisors (parent-id == 0).
+% local
+% -spec tree_to_json(obsstate()) -> string().
+tree_to_json(St) ->
+    AllSups = state_supervisors(St),
+    Roots = filter_child_sups(AllSups, 0, nil),
+    sup_list_to_json(Roots, AllSups, obsstate_procs(St), 16, nil).
+
+%% Serialize a full live snapshot JSON object for WebSocket initial sync and dashboard refresh.
+% local
+% -spec snapshot_to_json(obsstate(), integer()) -> string().
+snapshot_to_json(St, NowMs) ->
+    Opts = obsstate_opts(St),
+    Sum = compute_summary(St, NowMs),
+    Ps = state_processes(St),
+    Evs = ring_to_list(obsstate_ring(St)),
+    bytes_concat(
+        [
+            "{\"type\":\"snapshot\",\"summary\":",
+            summary_to_json(Sum, obsopts_node_name(Opts), obsopts_allow_kill(Opts)),
+            ",\"processes\":",
+            processes_to_json_loop(Ps, NowMs, nil),
+            ",\"tree\":",
+            tree_to_json(St),
+            ",\"events\":",
+            events_to_json_loop(Evs, nil),
+            "}"
+        ]
+    ).
+
+%% Safely send a command to a WS pusher actor, catching mailbox-full errors without crashing engine.
+% local
+% !caps: (!actors !try)
+% -spec try_send_ws(pid(), wssubcmd()) -> boolean().
+try_send_ws(Sub, Msg) ->
+    R = al_try(fun() -> (Sub ! Msg),
+    true end),
+    ((is_tuple(R) andalso element(1, R) =:= al_vec) andalso (al_at(R, 0) =:= ok)).
+
+%% Safely send a reply to an RPC caller without letting a full caller mailbox crash the engine.
+% local
+% !caps: (!actors !try)
+% -spec try_send_reply(pid(), obsreply()) -> boolean().
+try_send_reply(ReplyTo, Rep) ->
+    R = al_try(fun() -> (ReplyTo ! Rep),
+    true end),
+    ((is_tuple(R) andalso element(1, R) =:= al_vec) andalso (al_at(R, 0) =:= ok)).
+
+%% Safely send a command to the observer engine actor, returning nil if send raises.
+% local
+% !caps: (!actors !try)
+% -spec try_send_engine(pid(), obscmd()) -> boolean().
+try_send_engine(Engine, Cmd) ->
+    R = al_try(fun() -> (Engine ! Cmd),
+    true end),
+    ((is_tuple(R) andalso element(1, R) =:= al_vec) andalso (al_at(R, 0) =:= ok)).
+
+%% Non-blocking bounded broadcast to WS subscribers: drops past 64 in-flight and auto-detaches failed sends.
+% local
+% !caps: (!actors !try)
+% -spec ws_broadcast_loop(list(pid()), #{pid() => integer()}, string()) -> #{pid() => integer()}.
+ws_broadcast_loop(Keys, Subs, Payload) ->
+    case (Keys =:= nil orelse Keys =:= []) of
+        true -> Subs;
+        false ->
+            Sub = al_car(Keys),
+            Inflight = al_map_get_or(Subs, Sub, 0),
+            case (Inflight >= 64) of
+                true -> ws_broadcast_loop(al_cdr(Keys), Subs, Payload);
+                false -> case al_truthy(try_send_ws(Sub, {wspushjson, Payload})) of
+                    true -> ws_broadcast_loop(al_cdr(Keys), al_put(Subs, Sub, al_wrap((Inflight + 1))), Payload);
+                    false -> ws_broadcast_loop(al_cdr(Keys), maps:remove(Sub, Subs), Payload)
+                end
+            end
+    end.
+
+%% Broadcast a newly recorded event to all WS clients, returning the updated subscriber map.
+% local
+% !caps: (!actors !try)
+% -spec broadcast_event(obsstate(), obsevent()) -> obsstate().
+broadcast_event(St, Ev) ->
+    Subs = obsstate_ws_subs(St),
+    case (al_len(Subs) =:= 0) of
+        true -> St;
+        false ->
+            Subs1 = ws_broadcast_loop(
+                maps:keys(Subs),
+                Subs,
+                ("{\"type\":\"event\",\"event\":" ++ event_to_json(Ev) ++ "}")
+            ),
+            obsstate_with_ws_subs(St, Subs1)
+    end.
+
+%% Send WsSubStop to all attached WebSocket subscriber actors during observer shutdown.
+% local
+% !caps: (!actors !try)
+% -spec ws_stop_all_loop(list(pid())) -> boolean().
+ws_stop_all_loop(Subs) ->
+    case (Subs =:= nil orelse Subs =:= []) of
+        true -> true;
+        false ->
+            try_send_ws(al_car(Subs), {wssubstop}),
+            ws_stop_all_loop(al_cdr(Subs))
+    end.
+
+%% Erase a caller's actor protocol parameter into ObsTargetPid for monitor-only storage.
+% local
+% -spec as_target_pid(pid()) -> obstargetpid().
+as_target_pid(P) ->
+    Erased = case (0 =:= 1) of
+        true -> p;
+        false -> P
+    end,
+    Erased.
+
+%% Reinterpret an observed handle as a WsSubCmd key solely for map membership cleanup on DOWN.
+% local
+% -spec as_ws_sub_key(obstargetpid()) -> pid().
+as_ws_sub_key(P) ->
+    Erased = case (0 =:= 1) of
+        true -> p;
+        false -> P
+    end,
+    Erased.
+
+%% Non-inlinable hook stub rewritten by src/xa_acr_pass.aln to (call.rt (sym rt_acr_demonitor) ref).
+%% Calls (self) so stock -O2 leaf inlining never eliminates the direct call site.
+% local
+% !caps: !actors
+% -spec a___acr_rt_demonitor(integer()) -> boolean().
+a___acr_rt_demonitor(Ref) ->
+    _S = self(),
+    case is_pid(_S) of
+        true -> (Ref >= 0);
+        false -> nil
+    end.
+
+%% Return t iff target belongs to a remote cluster node rather than my-node.
+% local
+% -spec is_remote_pid_p(obstargetpid(), integer()) -> boolean().
+is_remote_pid_p(Target, MyNode) ->
+    Parts = parse_pid_parts(Target),
+    DstNode = al_car(Parts),
+    ((DstNode > 0) andalso (not (DstNode =:= MyNode))).
+
+%% Return t iff target is still referenced by processes, supervisors, or active WS subscribers.
+% local
+% -spec target_still_tracked_p(obsstate(), obstargetpid()) -> boolean().
+target_still_tracked_p(St, Target) ->
+    (maps:is_key(Target, obsstate_pid_to_id(St)) orelse
+        maps:is_key(Target, obsstate_sup_pid_to_id(St)) orelse
+        maps:is_key(as_ws_sub_key(Target), obsstate_ws_subs(St))).
+
+%% Install at most one active watch for target: local link (ref 0) or remote monitor (ref > 0).
+% local
+% !caps: !actors
+% -spec ensure_monitored(#{obstargetpid() => integer()}, obstargetpid(), integer()) -> #{obstargetpid() => integer()}.
+ensure_monitored(Mon, Target, MyNode) ->
+    case maps:is_key(Target, Mon) of
+        true -> Mon;
+        false -> case al_truthy(is_remote_pid_p(Target, MyNode)) of
+            true -> Mref = erlang:monitor(process, Target),
+            al_put(Mon, Target, case is_number(Mref) of
+    true -> al_wrap((Mref + 0));
+    false -> 0
+end);
+            false -> acr_supervisor:link(Target),
+            al_put(Mon, Target, 0)
+        end
+    end.
+
+%% Remove runtime watch and monitored map entry for target (unlink for local, demonitor for remote).
+% local
+% !caps: !actors
+% -spec unwatch_target(#{obstargetpid() => integer()}, obstargetpid()) -> #{obstargetpid() => integer()}.
+unwatch_target(Mon, Target) ->
+    case (not maps:is_key(Target, Mon)) of
+        true -> Mon;
+        false ->
+            Mref = maps:get(Target, Mon, nil),
+            case (Mref > 0) of
+                true -> a___acr_rt_demonitor(Mref);
+                false -> acr_supervisor:unlink(Target)
+            end,
+            maps:remove(Target, Mon)
+    end.
+
+%% Tear down all active runtime watches on observer engine shutdown so no linked target gets exit notices.
+% local
+% !caps: !actors
+% -spec unwatch_all_loop(list(obstargetpid()), #{obstargetpid() => integer()}) -> boolean().
+unwatch_all_loop(Ks, Mon) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> true;
+        false ->
+            K = al_car(Ks),
+            case maps:is_key(K, Mon) of
+                true ->
+                    Mref = maps:get(K, Mon, nil),
+                    case (Mref > 0) of
+                        true -> a___acr_rt_demonitor(Mref);
+                        false -> acr_supervisor:unlink(K)
+                    end;
+                false -> nil
+            end,
+            unwatch_all_loop(al_cdr(Ks), Mon)
+    end.
+
+%% Handle a local (exit/down p reason) or remote (:DOWN ref p reason) notice for actors, supervisors, or WS subs.
+% local
+% !caps: (!io !actors !try)
+% -spec handle_down_notice(obsstate(), obstargetpid(), atom()) -> obsstate().
+handle_down_notice(St, DeadPid, Reason) ->
+    NowMs = elapsed_ms(obsstate_start_ns(St)),
+    Rstr = reason_to_str(Reason),
+    IsCrash = ((not (Reason =:= normal)) andalso (not (Reason =:= shutdown))),
+    Mon0 = obsstate_monitored(St),
+    Mon1 = case maps:is_key(DeadPid, Mon0) of
+        true -> unwatch_target(Mon0, DeadPid);
+        false -> Mon0
+    end,
+    Subs0 = obsstate_ws_subs(St),
+    SubKey = as_ws_sub_key(DeadPid),
+    Subs1 = case maps:is_key(SubKey, Subs0) of
+        true -> maps:remove(SubKey, Subs0);
+        false -> Subs0
+    end,
+    St0 = obsstate_with_monitored(obsstate_with_ws_subs(St, Subs1), Mon1),
+    P2id = obsstate_pid_to_id(St0),
+    Procs0 = obsstate_procs(St0),
+    St1 = case maps:is_key(DeadPid, P2id) of
+        true ->
+            Id = maps:get(DeadPid, P2id, nil),
+            case maps:is_key(Id, Procs0) of
+                true ->
+                    P = maps:get(Id, Procs0, nil),
+                    WasAlive = (obsprocess_status(P) =:= alive),
+                    case (not al_truthy(WasAlive)) of
+                        true -> St0;
+                        false ->
+                            P2 = make_obsprocess(
+                                obsprocess_id(P),
+                                obsprocess_pid(P),
+                                obsprocess_name(P),
+                                dead,
+                                obsprocess_role(P),
+                                obsprocess_tags(P),
+                                obsprocess_msg_count(P),
+                                obsprocess_latency_us(P),
+                                obsprocess_registered_ms(P),
+                                NowMs,
+                                Rstr
+                            ),
+                            Dq = evict_dead_loop(
+                                al_put(Procs0, Id, P2),
+                                P2id,
+                                obsstate_dead_head(St0),
+                                al_cons(Id, obsstate_dead_tail(St0)),
+                                al_wrap((obsstate_dead_count(St0) + 1)),
+                                al_wrap((obsstate_dead_q_len(St0) + 1)),
+                                obsstate_max_dead(St0)
+                            ),
+                            EvKind = case al_truthy(IsCrash) of
+                                true -> "crash";
+                                false -> "exit"
+                            end,
+                            Pr = ring_push(obsstate_ring(St0), NowMs, EvKind, Id, obsprocess_name(P), Rstr, 0),
+                            NewCrashes = case al_truthy(IsCrash) of
+                                true -> al_wrap((obsstate_crashes(St0) + 1));
+                                false -> obsstate_crashes(St0)
+                            end,
+                            NextSt = make_obsstate(
+                                obsstate_start_ns(St0),
+                                obsstate_opts(St0),
+                                obsstate_http_port(St0),
+                                obsstate_my_node(St0),
+                                obsstate_next_id(St0),
+                                obsstate_next_sup_id(St0),
+                                deadqueue_procs(Dq),
+                                deadqueue_p2id(Dq),
+                                Mon1,
+                                deadqueue_head(Dq),
+                                deadqueue_tail(Dq),
+                                deadqueue_count(Dq),
+                                deadqueue_q_len(Dq),
+                                obsstate_max_dead(St0),
+                                obsstate_sups(St0),
+                                obsstate_sup_pid_to_id(St0),
+                                obsstate_sup_dead_head(St0),
+                                obsstate_sup_dead_tail(St0),
+                                obsstate_sup_dead_count(St0),
+                                obsstate_sup_dead_q_len(St0),
+                                obsstate_max_dead_sups(St0),
+                                al_car(Pr),
+                                obsstate_total_messages(St0),
+                                NewCrashes,
+                                Subs1
+                            ),
+                            broadcast_event(NextSt, al_cdr(Pr))
+                    end;
+                false -> St0
+            end;
+        false -> St0
+    end,
+    Sp2id = obsstate_sup_pid_to_id(St1),
+    Sups0 = obsstate_sups(St1),
+    case maps:is_key(DeadPid, Sp2id) of
+        true ->
+            Sid = maps:get(DeadPid, Sp2id, nil),
+            case maps:is_key(Sid, Sups0) of
+                true ->
+                    Sn = maps:get(Sid, Sups0, nil),
+                    case (obssupnode_health(Sn) =:= "dead") of
+                        true -> St1;
+                        false ->
+                            Sn2 = obssupnode_with_health(Sn, "dead"),
+                            Sdq = evict_dead_sups_loop(
+                                al_put(Sups0, Sid, Sn2),
+                                Sp2id,
+                                obsstate_sup_dead_head(St1),
+                                al_cons(Sid, obsstate_sup_dead_tail(St1)),
+                                al_wrap((obsstate_sup_dead_count(St1) + 1)),
+                                al_wrap((obsstate_sup_dead_q_len(St1) + 1)),
+                                obsstate_max_dead_sups(St1)
+                            ),
+                            Pr_1 = ring_push(
+                                obsstate_ring(St1),
+                                NowMs,
+                                case al_truthy(IsCrash) of
+                                    true -> "crash";
+                                    false -> "exit"
+                                end,
+                                Sid,
+                                obssupnode_name(Sn),
+                                ("supervisor:" ++ Rstr),
+                                0
+                            ),
+                            NextSt_1 = make_obsstate(
+                                obsstate_start_ns(St1),
+                                obsstate_opts(St1),
+                                obsstate_http_port(St1),
+                                obsstate_my_node(St1),
+                                obsstate_next_id(St1),
+                                obsstate_next_sup_id(St1),
+                                obsstate_procs(St1),
+                                obsstate_pid_to_id(St1),
+                                obsstate_monitored(St1),
+                                obsstate_dead_head(St1),
+                                obsstate_dead_tail(St1),
+                                obsstate_dead_count(St1),
+                                obsstate_dead_q_len(St1),
+                                obsstate_max_dead(St1),
+                                supdeadqueue_sups(Sdq),
+                                supdeadqueue_sp2id(Sdq),
+                                supdeadqueue_head(Sdq),
+                                supdeadqueue_tail(Sdq),
+                                supdeadqueue_count(Sdq),
+                                supdeadqueue_q_len(Sdq),
+                                obsstate_max_dead_sups(St1),
+                                al_car(Pr_1),
+                                obsstate_total_messages(St1),
+                                obsstate_crashes(St1),
+                                obsstate_ws_subs(St1)
+                            ),
+                            broadcast_event(NextSt_1, al_cdr(Pr_1))
+                    end;
+                false -> St1
+            end;
+        false -> St1
+    end.
+
+%% Handle ObsReg: assign/update process entry, deduplicate watches, preserve dead status on re-reg.
+% local
+% !caps: (!io !actors !try)
+% -spec handle_reg(obsstate(), pid(), integer(), obstargetpid(), string(), string(), list(string())) -> obsstate().
+handle_reg(St, ReplyTo, Ref, Target, Name, Role, Tags) ->
+    NowMs = elapsed_ms(obsstate_start_ns(St)),
+    P2id = obsstate_pid_to_id(St),
+    Procs0 = obsstate_procs(St),
+    Existing = maps:is_key(Target, P2id),
+    Id = case al_truthy(Existing) of
+        true -> maps:get(Target, P2id, nil);
+        false -> obsstate_next_id(St)
+    end,
+    NextId = case al_truthy(Existing) of
+        true -> obsstate_next_id(St);
+        false -> al_wrap((Id + 1))
+    end,
+    OldP = case (al_truthy(Existing) andalso maps:is_key(Id, Procs0)) of
+        true -> maps:get(Id, Procs0, nil);
+        false -> nil
+    end,
+    WasDead = ((not (OldP =:= nil orelse OldP =:= [])) andalso (not (obsprocess_status(OldP) =:= alive))),
+    Proc = case al_truthy(WasDead) of
+        true ->
+            make_obsprocess(
+                Id,
+                Target,
+                Name,
+                dead,
+                Role,
+                Tags,
+                obsprocess_msg_count(OldP),
+                obsprocess_latency_us(OldP),
+                obsprocess_registered_ms(OldP),
+                obsprocess_exited_ms(OldP),
+                obsprocess_exit_reason(OldP)
+            );
+        false -> make_obsprocess(Id, Target, Name, alive, Role, Tags, 0, 0, NowMs, 0, "")
+    end,
+    Mon1 = case al_truthy(WasDead) of
+        true -> obsstate_monitored(St);
+        false -> ensure_monitored(obsstate_monitored(St), Target, obsstate_my_node(St))
+    end,
+    Pr = ring_push(obsstate_ring(St), NowMs, "register", Id, Name, Role, 0),
+    St1 = make_obsstate(
+        obsstate_start_ns(St),
+        obsstate_opts(St),
+        obsstate_http_port(St),
+        obsstate_my_node(St),
+        NextId,
+        obsstate_next_sup_id(St),
+        al_put(Procs0, Id, Proc),
+        al_put(P2id, Target, Id),
+        Mon1,
+        obsstate_dead_head(St),
+        obsstate_dead_tail(St),
+        obsstate_dead_count(St),
+        obsstate_dead_q_len(St),
+        obsstate_max_dead(St),
+        obsstate_sups(St),
+        obsstate_sup_pid_to_id(St),
+        obsstate_sup_dead_head(St),
+        obsstate_sup_dead_tail(St),
+        obsstate_sup_dead_count(St),
+        obsstate_sup_dead_q_len(St),
+        obsstate_max_dead_sups(St),
+        al_car(Pr),
+        obsstate_total_messages(St),
+        obsstate_crashes(St),
+        obsstate_ws_subs(St)
+    ),
+    NextSt = broadcast_event(St1, al_cdr(Pr)),
+    try_send_reply(ReplyTo, {obsidreply, Ref, Id}),
+    NextSt.
+
+%% Handle ObsUnreg: remove target from registry, compact dead queue, and release runtime watch if unused.
+% local
+% !caps: (!io !actors !try)
+% -spec handle_unreg(obsstate(), pid(), integer(), obstargetpid()) -> obsstate().
+handle_unreg(St, ReplyTo, Ref, Target) ->
+    P2id = obsstate_pid_to_id(St),
+    case (not maps:is_key(Target, P2id)) of
+        true ->
+            try_send_reply(ReplyTo, {obsack, Ref, nil}),
+            St;
+        false ->
+            NowMs = elapsed_ms(obsstate_start_ns(St)),
+            Id = maps:get(Target, P2id, nil),
+            Procs0 = obsstate_procs(St),
+            HasP = maps:is_key(Id, Procs0),
+            OldP = case al_truthy(HasP) of
+                true -> maps:get(Id, Procs0, nil);
+                false -> nil
+            end,
+            Pname = case (OldP =:= nil orelse OldP =:= []) of
+                true -> "";
+                false -> obsprocess_name(OldP)
+            end,
+            WasDead = ((not (OldP =:= nil orelse OldP =:= [])) andalso (not (obsprocess_status(OldP) =:= alive))),
+            Dc1 = case (al_truthy(WasDead) andalso (obsstate_dead_count(St) > 0)) of
+                true -> al_wrap((obsstate_dead_count(St) - 1));
+                false -> obsstate_dead_count(St)
+            end,
+            Procs1 = case al_truthy(HasP) of
+                true -> maps:remove(Id, Procs0);
+                false -> Procs0
+            end,
+            P2id1 = maps:remove(Target, P2id),
+            Dq = compact_dead_queue(
+                Procs1,
+                P2id1,
+                obsstate_dead_head(St),
+                obsstate_dead_tail(St),
+                Dc1,
+                obsstate_dead_q_len(St),
+                obsstate_max_dead(St)
+            ),
+            StillTracked = (maps:is_key(Target, obsstate_sup_pid_to_id(St)) orelse
+                maps:is_key(as_ws_sub_key(Target), obsstate_ws_subs(St))),
+            Mon1 = case al_truthy(StillTracked) of
+                true -> obsstate_monitored(St);
+                false -> unwatch_target(obsstate_monitored(St), Target)
+            end,
+            Pr = ring_push(obsstate_ring(St), NowMs, "unregister", Id, Pname, "unregistered", 0),
+            St1 = make_obsstate(
+                obsstate_start_ns(St),
+                obsstate_opts(St),
+                obsstate_http_port(St),
+                obsstate_my_node(St),
+                obsstate_next_id(St),
+                obsstate_next_sup_id(St),
+                deadqueue_procs(Dq),
+                deadqueue_p2id(Dq),
+                Mon1,
+                deadqueue_head(Dq),
+                deadqueue_tail(Dq),
+                deadqueue_count(Dq),
+                deadqueue_q_len(Dq),
+                obsstate_max_dead(St),
+                obsstate_sups(St),
+                obsstate_sup_pid_to_id(St),
+                obsstate_sup_dead_head(St),
+                obsstate_sup_dead_tail(St),
+                obsstate_sup_dead_count(St),
+                obsstate_sup_dead_q_len(St),
+                obsstate_max_dead_sups(St),
+                al_car(Pr),
+                obsstate_total_messages(St),
+                obsstate_crashes(St),
+                obsstate_ws_subs(St)
+            ),
+            NextSt = broadcast_event(St1, al_cdr(Pr)),
+            try_send_reply(ReplyTo, {obsack, Ref, true}),
+            NextSt
+    end.
+
+%% Handle ObsMetric: update message count and latency sample for target actor and global counter.
+% local
+% !caps: (!io !actors !try)
+% -spec handle_metric(obsstate(), pid(), integer(), obstargetpid(), integer(), integer()) -> obsstate().
+handle_metric(St, ReplyTo, Ref, Target, MsgDelta, LatencyUs) ->
+    P2id = obsstate_pid_to_id(St),
+    case (not maps:is_key(Target, P2id)) of
+        true ->
+            try_send_reply(ReplyTo, {obsack, Ref, nil}),
+            St;
+        false ->
+            Id = maps:get(Target, P2id, nil),
+            Procs0 = obsstate_procs(St),
+            case (not maps:is_key(Id, Procs0)) of
+                true ->
+                    try_send_reply(ReplyTo, {obsack, Ref, nil}),
+                    St;
+                false ->
+                    P = maps:get(Id, Procs0, nil),
+                    Delta = case (MsgDelta < 0) of
+                        true -> 0;
+                        false -> MsgDelta
+                    end,
+                    Lat = case (LatencyUs < 0) of
+                        true -> 0;
+                        false -> LatencyUs
+                    end,
+                    P2 = make_obsprocess(
+                        obsprocess_id(P),
+                        obsprocess_pid(P),
+                        obsprocess_name(P),
+                        obsprocess_status(P),
+                        obsprocess_role(P),
+                        obsprocess_tags(P),
+                        al_wrap((obsprocess_msg_count(P) + Delta)),
+                        case (Lat > 0) of
+                            true -> Lat;
+                            false -> obsprocess_latency_us(P)
+                        end,
+                        obsprocess_registered_ms(P),
+                        obsprocess_exited_ms(P),
+                        obsprocess_exit_reason(P)
+                    ),
+                    NextSt = obsstate_with_total_messages(
+                        obsstate_with_procs(St, al_put(Procs0, Id, P2)),
+                        al_wrap((obsstate_total_messages(St) + Delta))
+                    ),
+                    try_send_reply(ReplyTo, {obsack, Ref, true}),
+                    NextSt
+            end
+    end.
+
+%% Handle ObsRecordEvent: append a custom trace or latency event to the bounded ring buffer.
+% local
+% !caps: (!io !actors !try)
+% -spec handle_record_event(obsstate(), pid(), integer(), string(), integer(), string(), string(), integer()) -> obsstate().
+handle_record_event(St, ReplyTo, Ref, Kind, PidId, Name, Detail, LatencyUs) ->
+    NowMs = elapsed_ms(obsstate_start_ns(St)),
+    Pr = ring_push(obsstate_ring(St), NowMs, Kind, PidId, Name, Detail, LatencyUs),
+    NextSt = broadcast_event(obsstate_with_ring(St, al_car(Pr)), al_cdr(Pr)),
+    try_send_reply(ReplyTo, {obsidreply, Ref, obsevent_seq(al_cdr(Pr))}),
+    NextSt.
+
+%% Handle ObsRegSup: register or update a supervisor node, deduplicate watches, preserve dead status on re-reg.
+% local
+% !caps: (!io !actors !try)
+% -spec handle_reg_sup(obsstate(), pid(), integer(), obstargetpid(), string(), string(), integer(), list(integer()), integer(), string()) -> obsstate().
+handle_reg_sup(St, ReplyTo, Ref, SupPid, Name, Strategy, ParentId, Children, Restarts, Health) ->
+    NowMs = elapsed_ms(obsstate_start_ns(St)),
+    Sp2id = obsstate_sup_pid_to_id(St),
+    Sups0 = obsstate_sups(St),
+    Existing = maps:is_key(SupPid, Sp2id),
+    Sid = case al_truthy(Existing) of
+        true -> maps:get(SupPid, Sp2id, nil);
+        false -> obsstate_next_sup_id(St)
+    end,
+    NextSid = case al_truthy(Existing) of
+        true -> obsstate_next_sup_id(St);
+        false -> al_wrap((Sid + 1))
+    end,
+    OldSn = case (al_truthy(Existing) andalso maps:is_key(Sid, Sups0)) of
+        true -> maps:get(Sid, Sups0, nil);
+        false -> nil
+    end,
+    WasDead = ((not (OldSn =:= nil orelse OldSn =:= [])) andalso (obssupnode_health(OldSn) =:= "dead")),
+    Node = make_obssupnode(
+        Sid,
+        SupPid,
+        Name,
+        Strategy,
+        ParentId,
+        Children,
+        Restarts,
+        case al_truthy(WasDead) of
+            true -> "dead";
+            false -> Health
+        end
+    ),
+    Mon1 = case al_truthy(WasDead) of
+        true -> obsstate_monitored(St);
+        false -> ensure_monitored(obsstate_monitored(St), SupPid, obsstate_my_node(St))
+    end,
+    Pr = ring_push(obsstate_ring(St), NowMs, "supervisor", Sid, Name, Strategy, 0),
+    St1 = make_obsstate(
+        obsstate_start_ns(St),
+        obsstate_opts(St),
+        obsstate_http_port(St),
+        obsstate_my_node(St),
+        obsstate_next_id(St),
+        NextSid,
+        obsstate_procs(St),
+        obsstate_pid_to_id(St),
+        Mon1,
+        obsstate_dead_head(St),
+        obsstate_dead_tail(St),
+        obsstate_dead_count(St),
+        obsstate_dead_q_len(St),
+        obsstate_max_dead(St),
+        al_put(Sups0, Sid, Node),
+        al_put(Sp2id, SupPid, Sid),
+        obsstate_sup_dead_head(St),
+        obsstate_sup_dead_tail(St),
+        obsstate_sup_dead_count(St),
+        obsstate_sup_dead_q_len(St),
+        obsstate_max_dead_sups(St),
+        al_car(Pr),
+        obsstate_total_messages(St),
+        obsstate_crashes(St),
+        obsstate_ws_subs(St)
+    ),
+    NextSt = broadcast_event(St1, al_cdr(Pr)),
+    try_send_reply(ReplyTo, {obsidreply, Ref, Sid}),
+    NextSt.
+
+%% Handle ObsUnregSup: remove a supervisor node, compact dead-sup queue, and release runtime watch if unused.
+% local
+% !caps: (!io !actors !try)
+% -spec handle_unreg_sup(obsstate(), pid(), integer(), obstargetpid()) -> obsstate().
+handle_unreg_sup(St, ReplyTo, Ref, SupPid) ->
+    Sp2id = obsstate_sup_pid_to_id(St),
+    case (not maps:is_key(SupPid, Sp2id)) of
+        true ->
+            try_send_reply(ReplyTo, {obsack, Ref, nil}),
+            St;
+        false ->
+            NowMs = elapsed_ms(obsstate_start_ns(St)),
+            Sid = maps:get(SupPid, Sp2id, nil),
+            Sups0 = obsstate_sups(St),
+            HasSn = maps:is_key(Sid, Sups0),
+            OldSn = case al_truthy(HasSn) of
+                true -> maps:get(Sid, Sups0, nil);
+                false -> nil
+            end,
+            Sname = case (OldSn =:= nil orelse OldSn =:= []) of
+                true -> "";
+                false -> obssupnode_name(OldSn)
+            end,
+            WasDead = ((not (OldSn =:= nil orelse OldSn =:= [])) andalso (obssupnode_health(OldSn) =:= "dead")),
+            Sdc1 = case (al_truthy(WasDead) andalso (obsstate_sup_dead_count(St) > 0)) of
+                true -> al_wrap((obsstate_sup_dead_count(St) - 1));
+                false -> obsstate_sup_dead_count(St)
+            end,
+            Sups1 = case al_truthy(HasSn) of
+                true -> maps:remove(Sid, Sups0);
+                false -> Sups0
+            end,
+            Sp2id1 = maps:remove(SupPid, Sp2id),
+            Sdq = compact_dead_sup_queue(
+                Sups1,
+                Sp2id1,
+                obsstate_sup_dead_head(St),
+                obsstate_sup_dead_tail(St),
+                Sdc1,
+                obsstate_sup_dead_q_len(St),
+                obsstate_max_dead_sups(St)
+            ),
+            StillTracked = (maps:is_key(SupPid, obsstate_pid_to_id(St)) orelse
+                maps:is_key(as_ws_sub_key(SupPid), obsstate_ws_subs(St))),
+            Mon1 = case al_truthy(StillTracked) of
+                true -> obsstate_monitored(St);
+                false -> unwatch_target(obsstate_monitored(St), SupPid)
+            end,
+            Pr = ring_push(obsstate_ring(St), NowMs, "unregister-supervisor", Sid, Sname, "unregistered", 0),
+            St1 = make_obsstate(
+                obsstate_start_ns(St),
+                obsstate_opts(St),
+                obsstate_http_port(St),
+                obsstate_my_node(St),
+                obsstate_next_id(St),
+                obsstate_next_sup_id(St),
+                obsstate_procs(St),
+                obsstate_pid_to_id(St),
+                Mon1,
+                obsstate_dead_head(St),
+                obsstate_dead_tail(St),
+                obsstate_dead_count(St),
+                obsstate_dead_q_len(St),
+                obsstate_max_dead(St),
+                supdeadqueue_sups(Sdq),
+                supdeadqueue_sp2id(Sdq),
+                supdeadqueue_head(Sdq),
+                supdeadqueue_tail(Sdq),
+                supdeadqueue_count(Sdq),
+                supdeadqueue_q_len(Sdq),
+                obsstate_max_dead_sups(St),
+                al_car(Pr),
+                obsstate_total_messages(St),
+                obsstate_crashes(St),
+                obsstate_ws_subs(St)
+            ),
+            NextSt = broadcast_event(St1, al_cdr(Pr)),
+            try_send_reply(ReplyTo, {obsack, Ref, true}),
+            NextSt
+    end.
+
+%% Handle ObsRecordRestart: increment supervisor restart counter and append a restart event.
+% local
+% !caps: (!io !actors !try)
+% -spec handle_record_restart(obsstate(), pid(), integer(), integer(), string()) -> obsstate().
+handle_record_restart(St, ReplyTo, Ref, SupId, Detail) ->
+    Sups0 = obsstate_sups(St),
+    case (not maps:is_key(SupId, Sups0)) of
+        true ->
+            try_send_reply(ReplyTo, {obsack, Ref, nil}),
+            St;
+        false ->
+            NowMs = elapsed_ms(obsstate_start_ns(St)),
+            Sn = maps:get(SupId, Sups0, nil),
+            Sn2 = obssupnode_with_restarts(Sn, al_wrap((obssupnode_restarts(Sn) + 1))),
+            Pr = ring_push(obsstate_ring(St), NowMs, "restart", SupId, obssupnode_name(Sn), Detail, 0),
+            St1 = obsstate_with_ring(obsstate_with_sups(St, al_put(Sups0, SupId, Sn2)), al_car(Pr)),
+            NextSt = broadcast_event(St1, al_cdr(Pr)),
+            try_send_reply(ReplyTo, {obsack, Ref, true}),
+            NextSt
+    end.
+
+%% Handle ObsKillById: enforce allow-kill, Origin match, and forbid killing main/remote/engine PIDs.
+% local
+% !caps: (!io !actors !try)
+% -spec handle_kill_by_id(obsstate(), pid(), integer(), integer(), string()) -> obsstate().
+handle_kill_by_id(St, ReplyTo, Ref, Id, Origin) ->
+    case (not al_truthy(obsopts_allow_kill(obsstate_opts(St)))) of
+        true -> try_send_reply(ReplyTo, {obskillreply, Ref, 403, "{\"ok\":false,\"error\":\"kill_disabled\"}"}),
+        St;
+        false -> case (not al_truthy(allowed_origin_p(Origin, obsstate_http_port(St)))) of
+            true -> try_send_reply(ReplyTo, {obskillreply, Ref, 403, "{\"ok\":false,\"error\":\"forbidden_origin\"}"}),
+            St;
+            false -> case (not maps:is_key(Id, obsstate_procs(St))) of
+                true -> try_send_reply(ReplyTo, {obskillreply, Ref, 404, "{\"ok\":false,\"error\":\"not_found\"}"}),
+                St;
+                false -> P = maps:get(Id, obsstate_procs(St), nil),
+                Target = obsprocess_pid(P),
+                Parts = parse_pid_parts(Target),
+                DstNode = al_car(Parts),
+                DstLocal = al_cdr(Parts),
+                MyNode = obsstate_my_node(St),
+                case (not (obsprocess_status(P) =:= alive)) of
+                    true -> try_send_reply(ReplyTo, {obskillreply, Ref, 409, "{\"ok\":false,\"error\":\"already_dead\"}"}),
+                    St;
+                    false -> case ((DstNode > 0) andalso (not (DstNode =:= MyNode))) of
+                        true -> try_send_reply(ReplyTo, {obskillreply, Ref, 400, "{\"ok\":false,\"error\":\"cannot_kill_remote\"}"}),
+                        St;
+                        false -> case (DstLocal =:= 1) of
+                            true -> try_send_reply(ReplyTo, {obskillreply, Ref, 403, "{\"ok\":false,\"error\":\"cannot_kill_main\"}"}),
+                            St;
+                            false -> case (Target =:= as_target_pid(self())) of
+                                true -> try_send_reply(
+                                    ReplyTo,
+                                    {obskillreply, Ref, 403, "{\"ok\":false,\"error\":\"cannot_kill_observer\"}"}
+                                ),
+                                St;
+                                false -> NowMs = elapsed_ms(obsstate_start_ns(St)),
+                                _K = acr_supervisor:exit_actor(Target, kill),
+                                Pr = ring_push(obsstate_ring(St), NowMs, "kill", Id, obsprocess_name(P), "api_kill", 0),
+                                NextSt = broadcast_event(obsstate_with_ring(St, al_car(Pr)), al_cdr(Pr)),
+                                try_send_reply(
+                                    ReplyTo,
+                                    {obskillreply, Ref, 200, ("{\"ok\":true,\"killed_id\":" ++ al_str(Id) ++ ",\"name\":" ++ json_str(obsprocess_name(P)) ++ "}")}
+                                ),
+                                NextSt
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Main tail-recursive observer engine actor loop using recv-match TCO for O(1) stack.
+% local
+% !caps: (!io !actors !try)
+% -spec obs_engine_loop(obsstate()) -> atom().
+obs_engine_loop(St) ->
+    receive
+        [down, P, Reason] -> case (is_pid(P) andalso is_atom(Reason)) of
+            true -> obs_engine_loop(handle_down_notice(St, P, Reason));
+            false -> obs_engine_loop(St)
+        end;
+        [exit, P_1, Reason_1] -> case (is_pid(P_1) andalso is_atom(Reason_1)) of
+            true -> obs_engine_loop(handle_down_notice(St, P_1, Reason_1));
+            false -> obs_engine_loop(St)
+        end;
+        [':down', _Ref, P_2, Reason_2] -> case (is_pid(P_2) andalso is_atom(Reason_2)) of
+            true -> obs_engine_loop(handle_down_notice(St, P_2, Reason_2));
+            false -> obs_engine_loop(St)
+        end;
+        {obssethttpport, ReplyTo, Ref, Port} -> try_send_reply(ReplyTo, {obsack, Ref, true}),
+        obs_engine_loop(obsstate_with_http_port(St, Port));
+        {obsgethttpport, ReplyTo_1, Ref_1} -> try_send_reply(ReplyTo_1, {obsidreply, Ref_1, obsstate_http_port(St)}),
+        obs_engine_loop(St);
+        {obsreg, ReplyTo_2, Ref_2, Target, Name, Role, Tags} -> obs_engine_loop(handle_reg(St, ReplyTo_2, Ref_2, Target, Name, Role, Tags));
+        {obsunreg, ReplyTo_3, Ref_3, Target_1} -> obs_engine_loop(handle_unreg(St, ReplyTo_3, Ref_3, Target_1));
+        {obsmetric, ReplyTo_4, Ref_4, Target_2, MsgDelta, LatencyUs} -> obs_engine_loop(handle_metric(St, ReplyTo_4, Ref_4, Target_2, MsgDelta, LatencyUs));
+        {obsrecordevent, ReplyTo_5, Ref_5, Kind, PidId, Name_1, Detail, LatencyUs_1} -> obs_engine_loop(handle_record_event(St, ReplyTo_5, Ref_5, Kind, PidId, Name_1, Detail, LatencyUs_1));
+        {obsgetprocesses, ReplyTo_6, Ref_6} -> try_send_reply(ReplyTo_6, {obsprocessesreply, Ref_6, state_processes(St)}),
+        obs_engine_loop(St);
+        {obsgetprocessinfo, ReplyTo_7, Ref_7, Target_3} -> begin
+            P2id = obsstate_pid_to_id(St),
+            case maps:is_key(Target_3, P2id) of
+                true ->
+                    Id = maps:get(Target_3, P2id, nil),
+                    try_send_reply(
+                        ReplyTo_7,
+                        {obsprocinforeply, Ref_7, case maps:is_key(Id, obsstate_procs(St)) of
+                            true -> maps:get(Id, obsstate_procs(St), nil);
+                            false -> nil
+                        end}
+                    );
+                false -> try_send_reply(ReplyTo_7, {obsprocinforeply, Ref_7, nil})
+            end
+        end,
+        obs_engine_loop(St);
+        {obsgetsummary, ReplyTo_8, Ref_8} -> begin
+            NowMs = elapsed_ms(obsstate_start_ns(St)),
+            try_send_reply(ReplyTo_8, {obssummaryreply, Ref_8, compute_summary(St, NowMs)})
+        end,
+        obs_engine_loop(St);
+        {obsgetinternals, ReplyTo_9, Ref_9} -> try_send_reply(
+            ReplyTo_9,
+            {obsinternalsreply, Ref_9, make_obsinternals(
+                obsstate_dead_q_len(St),
+                obsstate_sup_dead_count(St),
+                obsstate_sup_dead_q_len(St),
+                al_len(obsstate_monitored(St))
+            )}
+        ),
+        obs_engine_loop(St);
+        {obsregsup, ReplyTo_10, Ref_10, SupPid, Name_2, Strategy, ParentId, Children, Restarts, Health} -> obs_engine_loop(
+            handle_reg_sup(
+                St,
+                ReplyTo_10,
+                Ref_10,
+                SupPid,
+                Name_2,
+                Strategy,
+                ParentId,
+                Children,
+                Restarts,
+                Health
+            )
+        );
+        {obsunregsup, ReplyTo_11, Ref_11, SupPid_1} -> obs_engine_loop(handle_unreg_sup(St, ReplyTo_11, Ref_11, SupPid_1));
+        {obsrecordrestart, ReplyTo_12, Ref_12, SupId, Detail_1} -> obs_engine_loop(handle_record_restart(St, ReplyTo_12, Ref_12, SupId, Detail_1));
+        {obsgettree, ReplyTo_13, Ref_13} -> try_send_reply(ReplyTo_13, {obstreereply, Ref_13, state_supervisors(St)}),
+        obs_engine_loop(St);
+        {obsgetevents, ReplyTo_14, Ref_14} -> try_send_reply(ReplyTo_14, {obseventsreply, Ref_14, ring_to_list(obsstate_ring(St))}),
+        obs_engine_loop(St);
+        {obsgetsnapshotjson, ReplyTo_15, Ref_15} -> begin
+            NowMs_1 = elapsed_ms(obsstate_start_ns(St)),
+            try_send_reply(ReplyTo_15, {obsjsonreply, Ref_15, snapshot_to_json(St, NowMs_1)})
+        end,
+        obs_engine_loop(St);
+        {obsgetsummaryjson, ReplyTo_16, Ref_16} -> begin
+            NowMs_2 = elapsed_ms(obsstate_start_ns(St)),
+            Opts = obsstate_opts(St),
+            try_send_reply(
+                ReplyTo_16,
+                {obsjsonreply, Ref_16, summary_to_json(compute_summary(St, NowMs_2), obsopts_node_name(Opts), obsopts_allow_kill(Opts))}
+            )
+        end,
+        obs_engine_loop(St);
+        {obsgetprocessesjson, ReplyTo_17, Ref_17} -> begin
+            NowMs_3 = elapsed_ms(obsstate_start_ns(St)),
+            try_send_reply(
+                ReplyTo_17,
+                {obsjsonreply, Ref_17, processes_to_json_loop(state_processes(St), NowMs_3, nil)}
+            )
+        end,
+        obs_engine_loop(St);
+        {obsgettreejson, ReplyTo_18, Ref_18} -> try_send_reply(ReplyTo_18, {obsjsonreply, Ref_18, tree_to_json(St)}),
+        obs_engine_loop(St);
+        {obsgeteventsjson, ReplyTo_19, Ref_19} -> try_send_reply(
+            ReplyTo_19,
+            {obsjsonreply, Ref_19, events_to_json_loop(ring_to_list(obsstate_ring(St)), nil)}
+        ),
+        obs_engine_loop(St);
+        {obskillbyid, ReplyTo_20, Ref_20, Id_1, Origin} -> obs_engine_loop(handle_kill_by_id(St, ReplyTo_20, Ref_20, Id_1, Origin));
+        {obswsattach, ReplyTo_21, Ref_21, Sub} -> Subs0 = obsstate_ws_subs(St),
+        Already = maps:is_key(Sub, Subs0),
+        Mon1 = case al_truthy(Already) of
+            true -> obsstate_monitored(St);
+            false -> ensure_monitored(obsstate_monitored(St), as_target_pid(Sub), obsstate_my_node(St))
+        end,
+        Subs1 = case al_truthy(Already) of
+            true -> Subs0;
+            false -> al_put(Subs0, Sub, 0)
+        end,
+        NextSt = obsstate_with_monitored(obsstate_with_ws_subs(St, Subs1), Mon1),
+        try_send_reply(ReplyTo_21, {obsack, Ref_21, true}),
+        obs_engine_loop(NextSt);
+        {obswsack, Sub_1} -> Subs0_1 = obsstate_ws_subs(St),
+        case maps:is_key(Sub_1, Subs0_1) of
+            true ->
+                N = maps:get(Sub_1, Subs0_1, nil),
+                obs_engine_loop(
+                    obsstate_with_ws_subs(
+                        St,
+                        al_put(Subs0_1, Sub_1, case (N > 0) of
+                            true -> al_wrap((N - 1));
+                            false -> 0
+                        end)
+                    )
+                );
+            false -> obs_engine_loop(St)
+        end;
+        {obswsdetach, Sub_2} -> Subs0_2 = obsstate_ws_subs(St),
+        Subs1_1 = case maps:is_key(Sub_2, Subs0_2) of
+            true -> maps:remove(Sub_2, Subs0_2);
+            false -> Subs0_2
+        end,
+        St1 = obsstate_with_ws_subs(St, Subs1_1),
+        Tpid = as_target_pid(Sub_2),
+        Mon1_1 = case al_truthy(target_still_tracked_p(St1, Tpid)) of
+            true -> obsstate_monitored(St1);
+            false -> unwatch_target(obsstate_monitored(St1), Tpid)
+        end,
+        obs_engine_loop(obsstate_with_monitored(St1, Mon1_1));
+        {obsshutdown, ReplyTo_22, Ref_22} -> ws_stop_all_loop(maps:keys(obsstate_ws_subs(St))),
+        unwatch_all_loop(maps:keys(obsstate_monitored(St)), obsstate_monitored(St)),
+        try_send_reply(ReplyTo_22, {obsack, Ref_22, true}),
+        shutdown
+    end.
+
+%% Supervised entry point for the observer engine actor; traps exits for link/unlink cleanup and signals ready.
+% local
+% !caps: (!io !actors !try)
+% -spec obs_engine_entry(pid(), integer(), obsopts()) -> atom().
+obs_engine_entry(Starter, StartNs, Opts) ->
+    _Trap = acr_supervisor:trap_exit(true),
+    Parts = parse_pid_parts(as_target_pid(self())),
+    MyNode = case (al_car(Parts) >= 0) of
+        true -> al_car(Parts);
+        false -> 0
+    end,
+    (Starter ! {obsengineready, self()}),
+    obs_engine_loop(
+        make_obsstate(
+            StartNs,
+            Opts,
+            0,
+            MyNode,
+            1,
+            1,
+            #{},
+            #{},
+            #{},
+            nil,
+            nil,
+            0,
+            0,
+            512,
+            #{},
+            #{},
+            nil,
+            nil,
+            0,
+            0,
+            256,
+            make_empty_ring(obsopts_event_cap(Opts)),
+            0,
+            0,
+            #{}
+        )
+    ).
+
+%% Generate a fresh positive 61-bit fixnum correlation reference for an engine RPC.
+% local
+% !caps: !io
+% -spec next_rpc_ref() -> integer().
+next_rpc_ref() ->
+    Ns = al_mod(sys_time_ns(), 1000000000000000),
+    al_wrap((1 + case (Ns < 0) of
+    true -> al_wrap((0 - Ns));
+    false -> Ns
+end)).
+
+%% Await the ObsReply matching correlation ref within timeout-ms, returning nil on timeout.
+% local
+% !caps: !actors
+% -spec await_obs_reply_opt(integer(), integer()) -> obsreply() | nil.
+await_obs_reply_opt(Ref, TimeoutMs) ->
+    receive
+        {obsack, R, Ok} when (R =:= Ref) -> {obsack, R, Ok};
+        {obsidreply, R_1, Id} when (R_1 =:= Ref) -> {obsidreply, R_1, Id};
+        {obsprocessesreply, R_2, Ps} when (R_2 =:= Ref) -> {obsprocessesreply, R_2, Ps};
+        {obsprocinforeply, R_3, P} when (R_3 =:= Ref) -> {obsprocinforeply, R_3, P};
+        {obssummaryreply, R_4, S} when (R_4 =:= Ref) -> {obssummaryreply, R_4, S};
+        {obsinternalsreply, R_5, Iv} when (R_5 =:= Ref) -> {obsinternalsreply, R_5, Iv};
+        {obstreereply, R_6, Ns} when (R_6 =:= Ref) -> {obstreereply, R_6, Ns};
+        {obseventsreply, R_7, Evs} when (R_7 =:= Ref) -> {obseventsreply, R_7, Evs};
+        {obsjsonreply, R_8, J} when (R_8 =:= Ref) -> {obsjsonreply, R_8, J};
+        {obskillreply, R_9, St, J_1} when (R_9 =:= Ref) -> {obskillreply, R_9, St, J_1}
+    after TimeoutMs ->
+        nil
+    end.
+
+%% Await the ObsReply matching correlation ref with a 5s safety timeout, raising on timeout.
+% local
+% !caps: !actors
+% -spec await_obs_reply(integer()) -> obsreply().
+await_obs_reply(Ref) ->
+    Rep = await_obs_reply_opt(Ref, 5000),
+    case (Rep =:= nil orelse Rep =:= []) of
+        true -> error("acr_observer: engine rpc timeout");
+        false -> Rep
+    end.
+
+%% Fetch a JSON string reply from engine with correlated ref, returning nil if engine is unavailable.
+% local
+% !caps: (!actors !try)
+% -spec rpc_json_opt(pid(), integer(), obscmd(), integer()) -> string() | nil.
+rpc_json_opt(Engine, Ref, Cmd, TimeoutMs) ->
+    case (not al_truthy(try_send_engine(Engine, Cmd))) of
+        true -> nil;
+        false ->
+            Rep = await_obs_reply_opt(Ref, TimeoutMs),
+            case (Rep =:= nil orelse Rep =:= []) of
+                true -> nil;
+                false ->
+                    case Rep of
+                        {obsjsonreply, _, J} -> J;
+                        _ -> nil
+                    end
+            end
+    end.
+
+%% Render the self-contained HTML+CSS+JS Erlang :observer-style dashboard with XSS-safe node name.
+% local
+% -spec render_dashboard_html(obsopts(), integer(), string()) -> string().
+render_dashboard_html(Opts, WsPort, KillToken) ->
+    SafeNode = obs_html_escape(obsopts_node_name(Opts)),
+    KillFlag = case al_truthy(obsopts_allow_kill(Opts)) of
+        true -> "true";
+        false -> "false"
+    end,
+    JsToken = json_str(
+        case al_truthy(obsopts_allow_kill(Opts)) of
+            true -> KillToken;
+            false -> ""
+        end
+    ),
+    bytes_concat(
+        [
+            "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">",
+            "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">",
+            "<title>Alien ACR Observer - ",
+            SafeNode,
+            "</title>",
+            "<style>",
+            "body{margin:0;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;",
+            "background:#0f172a;color:#e2e8f0;padding:18px;}",
+            "h1{margin:0 0 6px;font-size:20px;color:#38bdf8;}",
+            "h2{margin:20px 0 8px;font-size:15px;color:#94a3b8;text-transform:uppercase;letter-spacing:.06em;}",
+            ".bar{display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;}",
+            ".badge{padding:3px 9px;border-radius:999px;font-size:12px;background:#1e293b;border:1px solid #334155;}",
+            ".ok{color:#4ade80;border-color:#166534;background:#052e16;}",
+            ".bad{color:#f87171;border-color:#991b1b;background:#450a0a;}",
+            ".cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:10px;}",
+            ".card{background:#1e293b;border:1px solid #334155;border-radius:8px;padding:10px 12px;}",
+            ".card .k{font-size:11px;color:#94a3b8;text-transform:uppercase;}",
+            ".card .v{font-size:22px;font-weight:700;margin-top:4px;color:#f8fafc;}",
+            "table{width:100%;border-collapse:collapse;background:#1e293b;border-radius:8px;overflow:hidden;font-size:13px;}",
+            "th,td{text-align:left;padding:7px 10px;border-bottom:1px solid #334155;}",
+            "th{background:#0b1220;color:#94a3b8;font-weight:600;}",
+            ".tree{background:#1e293b;border:1px solid #334155;border-radius:8px;padding:10px 14px;font-size:13px;}",
+            ".node{margin:4px 0 4px 14px;padding-left:8px;border-left:2px solid #334155;}",
+            "button{background:#0284c7;color:#fff;border:0;border-radius:6px;padding:5px 10px;cursor:pointer;font-family:inherit;}",
+            "button.kill{background:#dc2626;padding:3px 8px;font-size:12px;}",
+            "</style></head><body>",
+            "<div class=\"bar\"><div><h1>Alien ACR Observer: ",
+            SafeNode,
+            "</h1></div>",
+            "<div><span id=\"conn\" class=\"badge\">Polling</span> ",
+            "<button onclick=\"refreshAll()\">Refresh</button></div></div>",
+            "<div class=\"cards\" id=\"cards\"></div>",
+            "<h2>Processes / Actors</h2>",
+            "<table><thead><tr><th>ID</th><th>Name</th><th>Role</th><th>Status</th><th>Tags</th>",
+            "<th>Msgs</th><th>Lat(us)</th><th>Uptime(ms)</th><th>Exit</th><th>Action</th></tr></thead>",
+            "<tbody id=\"procs\"></tbody></table>",
+            "<h2>Supervisor Tree</h2><div class=\"tree\" id=\"tree\"></div>",
+            "<h2>Recent Events</h2>",
+            "<table><thead><tr><th>Seq</th><th>Time(ms)</th><th>Kind</th><th>Actor</th><th>Detail</th><th>Lat(us)</th></tr></thead>",
+            "<tbody id=\"events\"></tbody></table>",
+            "<script>",
+            "const WS_PORT=",
+            al_str(WsPort),
+            ";const ALLOW_KILL=",
+            KillFlag,
+            ";const KILL_TOKEN=",
+            JsToken,
+            ";",
+            "function escHtml(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;')",
+            ".replace(/>/g,'&gt;').replace(/\"/g,'&quot;').replace(/'/g,'&#39;');}",
+            "function renderSummary(s){",
+            "const items=[['Live',s.live],['Dead',s.dead],['Crashes',s.crashes],['Messages',s.total_messages],",
+            "['Throughput/s',s.throughput_per_sec],['Uptime(ms)',s.uptime_ms],['Supervisors',s.supervisors],",
+            "['Events',s.event_count+'/'+s.event_cap]];",
+            "document.getElementById('cards').innerHTML=items.map(([k,v])=>",
+            "'<div class=\"card\"><div class=\"k\">'+escHtml(k)+'</div><div class=\"v\">'+escHtml(v)+'</div></div>').join('');}",
+            "function renderProcs(ps){",
+            "document.getElementById('procs').innerHTML=ps.map(p=>{",
+            "const st=p.status==='alive'?'<span class=\"badge ok\">alive</span>':'<span class=\"badge bad\">dead</span>';",
+            "const act=(ALLOW_KILL&&p.status==='alive')?",
+            "'<button class=\"kill\" onclick=\"killPid('+Number(p.id)+')\">Kill</button>':'-';",
+            "return '<tr><td>'+escHtml(p.pid)+'</td><td>'+escHtml(p.name)+'</td><td>'+escHtml(p.role)+'</td>'",
+            "+'<td>'+st+'</td><td>'+escHtml((p.tags||[]).join(', '))+'</td><td>'+escHtml(p.msg_count)+'</td>'",
+            "+'<td>'+escHtml(p.latency_us)+'</td><td>'+escHtml(p.uptime_ms)+'</td><td>'+escHtml(p.exit_reason)+'</td>'",
+            "+'<td>'+act+'</td></tr>';}).join('');}",
+            "function renderNode(n){",
+            "const kids=(n.children||[]).map(c=>'<div class=\"node\">['+escHtml(c.status)+'] '+escHtml(c.name)",
+            "+' ('+escHtml(c.role)+', #'+escHtml(c.id)+')</div>').join('');",
+            "const subs=(n.sub_supervisors||[]).map(renderNode).join('');",
+            "return '<div class=\"node\"><b>'+escHtml(n.name)+'</b> ('+escHtml(n.strategy)+', restarts='",
+            "+escHtml(n.restarts)+', health='+escHtml(n.health)+')'+kids+subs+'</div>';}",
+            "function renderTree(t){document.getElementById('tree').innerHTML=t.length?t.map(renderNode).join(''):'<i>No supervisors registered</i>';}",
+            "function renderEvents(evs){",
+            "document.getElementById('events').innerHTML=evs.slice().reverse().map(e=>",
+            "'<tr><td>'+escHtml(e.seq)+'</td><td>'+escHtml(e.ts_ms)+'</td><td>'+escHtml(e.kind)+'</td>'",
+            "+'<td>'+escHtml(e.name)+'</td><td>'+escHtml(e.detail)+'</td><td>'+escHtml(e.latency_us)+'</td></tr>').join('');}",
+            "async function killPid(id){await fetch('/api/kill?pid='+encodeURIComponent(id),{method:'POST',headers:{'X-Observer-Token':KILL_TOKEN}});refreshAll();}",
+            "async function refreshAll(){",
+            "const [s,p,t,e]=await Promise.all(['/api/summary','/api/processes','/api/tree','/api/events'].map(u=>fetch(u).then(r=>r.json())));",
+            "renderSummary(s);renderProcs(p);renderTree(t);renderEvents(e);}",
+            "function connectWs(){if(!WS_PORT)return;try{",
+            "const ws=new WebSocket('ws://'+location.hostname+':'+WS_PORT+'/ws');",
+            "ws.onopen=()=>{const b=document.getElementById('conn');b.textContent='Live WS';b.className='badge ok';};",
+            "ws.onmessage=(m)=>{try{const d=JSON.parse(m.data);if(d.type==='snapshot'){",
+            "renderSummary(d.summary);renderProcs(d.processes);renderTree(d.tree);renderEvents(d.events);",
+            "}else{refreshAll();}}catch(_){}};",
+            "ws.onclose=()=>{const b=document.getElementById('conn');b.textContent='Polling';b.className='badge';};",
+            "}catch(_){}}",
+            "refreshAll();connectWs();setInterval(refreshAll,2000);",
+            "</script></body></html>"
+        ]
+    ).
+
+%% Build an HTTP response map with standard security headers and JSON content-type.
+% local
+% -spec http_json_resp(integer(), string()) -> #{atom() => W}.
+http_json_resp(Status, Body) ->
+    acr_http:acr_http_response(
+        Status,
+        #{"content-type" => "application/json; charset=utf-8", "cache-control" => "no-store"},
+        Body
+    ).
+
+%% Build an HTML HTTP response map with XSS-safe headers.
+% local
+% -spec http_html_resp(integer(), string()) -> #{atom() => W}.
+http_html_resp(Status, Body) ->
+    acr_http:acr_http_response(
+        Status,
+        #{"content-type" => "text/html; charset=utf-8", "cache-control" => "no-store"},
+        Body
+    ).
+
+%% Extract string field k from an HTTP request map with "" fallback.
+% local
+% -spec req_str(#{atom() => V}, atom()) -> string().
+req_str(Req0, K) ->
+    Req = case (0 =:= 1) of
+        true -> req;
+        false -> Req0
+    end,
+    case maps:is_key(K, Req) of
+        true ->
+            Val = maps:get(K, Req, nil),
+            case is_list(Val) of
+                true -> Val;
+                false -> ""
+            end;
+        false -> ""
+    end.
+
+%% Extract lowercase HTTP header hname from request map req0, returning "" if absent.
+% local
+% -spec req_header(#{atom() => V}, string()) -> string().
+req_header(Req0, Hname) ->
+    Req = case (0 =:= 1) of
+        true -> req;
+        false -> Req0
+    end,
+    case maps:is_key(':headers', Req) of
+        true ->
+            Hdrs = maps:get(':headers', Req, nil),
+            case (is_map(Hdrs) andalso maps:is_key(Hname, Hdrs)) of
+                true ->
+                    Val = maps:get(Hname, Hdrs, nil),
+                    case is_list(Val) of
+                        true -> Val;
+                        false -> ""
+                    end;
+                false -> ""
+            end;
+        false -> ""
+    end.
+
+%% Dispatch a read-only JSON RPC to engine, returning 503 cleanly if the engine is stopped/unavailable.
+% local
+% !caps: (!actors !try)
+% -spec http_json_rpc_resp(pid(), integer(), obscmd()) -> #{atom() => W}.
+http_json_rpc_resp(Engine, Ref, Cmd) ->
+    Body = rpc_json_opt(Engine, Ref, Cmd, 1500),
+    case (Body =:= nil orelse Body =:= []) of
+        true -> http_json_resp(503, "{\"ok\":false,\"error\":\"engine_unavailable\"}");
+        false -> http_json_resp(200, Body)
+    end.
+
+%% Handle POST /api/kill?pid=<id> enforcing allow-kill, Origin check, constant-time token, and safe PID parsing.
+% local
+% !caps: (!io !actors !try)
+% -spec handle_http_kill(pid(), obsopts(), string(), string(), string(), string()) -> #{atom() => W}.
+handle_http_kill(Engine, Opts, KillToken, Query, Origin, ReqTok) ->
+    case (not al_truthy(obsopts_allow_kill(Opts))) of
+        true -> http_json_resp(403, "{\"ok\":false,\"error\":\"kill_disabled\"}");
+        false -> case (not al_truthy(origin_loopback_syntax_p(Origin))) of
+            true -> http_json_resp(403, "{\"ok\":false,\"error\":\"forbidden_origin\"}");
+            false -> case (not al_truthy(const_time_eq_p(ReqTok, KillToken))) of
+                true -> http_json_resp(403, "{\"ok\":false,\"error\":\"invalid_token\"}");
+                false -> case parse_unique_query_param(Query, "pid") of
+                    {qpmissing} -> http_json_resp(400, "{\"ok\":false,\"error\":\"missing_pid\"}");
+                    {qpduplicate} -> http_json_resp(400, "{\"ok\":false,\"error\":\"duplicate_pid\"}");
+                    {qpfound, RawId} -> Id = parse_pos_i64(RawId),
+                    case (Id =< 0) of
+                        true -> http_json_resp(400, "{\"ok\":false,\"error\":\"invalid_pid\"}");
+                        false ->
+                            Ref = next_rpc_ref(),
+                            case (not al_truthy(try_send_engine(Engine, {obskillbyid, self(), Ref, Id, Origin}))) of
+                                true -> http_json_resp(503, "{\"ok\":false,\"error\":\"engine_unavailable\"}");
+                                false ->
+                                    Rep = await_obs_reply_opt(Ref, 1500),
+                                    case (Rep =:= nil orelse Rep =:= []) of
+                                        true -> http_json_resp(503, "{\"ok\":false,\"error\":\"engine_unavailable\"}");
+                                        false ->
+                                            case Rep of
+                                                {obskillreply, _, St, Body} -> http_json_resp(St, Body);
+                                                _ -> http_json_resp(500, "{\"ok\":false,\"error\":\"internal_error\"}")
+                                            end
+                                    end
+                            end
+                    end;
+                    _ -> nil
+                end
+            end
+        end
+    end.
+
+%% Build the HTTP request handler dispatching dashboard HTML, JSON APIs, and opt-in /api/kill.
+% local
+% !caps: (!io !actors !dyn !try)
+% -spec make_http_handler(pid(), obsopts(), integer(), string()) -> fun((#{atom() => V}) -> #{atom() => W}).
+make_http_handler(Engine, Opts, WsPort, KillToken) ->
+    HtmlBody = render_dashboard_html(Opts, WsPort, KillToken),
+    fun(Req) -> Method = req_str(Req, ':method'),
+        Path = req_str(Req, ':path'),
+        Query = req_str(Req, ':query'),
+        case ((Method =:= "GET") andalso (Path =:= "/")) of
+            true -> http_html_resp(200, HtmlBody);
+            false -> case ((Method =:= "GET") andalso (Path =:= "/api/summary")) of
+                true -> Ref = next_rpc_ref(),
+                http_json_rpc_resp(Engine, Ref, {obsgetsummaryjson, self(), Ref});
+                false -> case ((Method =:= "GET") andalso (Path =:= "/api/processes")) of
+                    true -> Ref_1 = next_rpc_ref(),
+                    http_json_rpc_resp(Engine, Ref_1, {obsgetprocessesjson, self(), Ref_1});
+                    false -> case ((Method =:= "GET") andalso (Path =:= "/api/tree")) of
+                        true -> Ref_2 = next_rpc_ref(),
+                        http_json_rpc_resp(Engine, Ref_2, {obsgettreejson, self(), Ref_2});
+                        false -> case ((Method =:= "GET") andalso (Path =:= "/api/events")) of
+                            true -> Ref_3 = next_rpc_ref(),
+                            http_json_rpc_resp(Engine, Ref_3, {obsgeteventsjson, self(), Ref_3});
+                            false -> case ((Method =:= "POST") andalso (Path =:= "/api/kill")) of
+                                true -> handle_http_kill(
+                                    Engine,
+                                    Opts,
+                                    KillToken,
+                                    Query,
+                                    req_header(Req, "origin"),
+                                    req_header(Req, "x-observer-token")
+                                );
+                                false -> http_json_resp(404, "{\"error\":\"not_found\"}")
+                            end
+                        end
+                    end
+                end
+            end
+        end end.
+
+%% Dedicated per-client WebSocket pusher actor receiving WsPushJson frames and acking backpressure.
+% local
+% !caps: (!io !fs-ro !actors !try)
+% -spec ws_pusher_loop(acr_ws:wsconn(), pid()) -> atom().
+ws_pusher_loop(Conn, Engine) ->
+    receive
+        {wspushjson, Payload} -> case al_truthy(acr_ws:acr_ws_send_text(Conn, Payload)) of
+            true ->
+                try_send_engine(Engine, {obswsack, self()}),
+                ws_pusher_loop(Conn, Engine);
+            false -> closed
+        end;
+        {wssubstop} -> stopped
+    end.
+
+%% Handle one decoded incoming WebSocket message from a client, returning t to continue reading.
+% local
+% !caps: (!io !fs-ro !actors !try)
+% -spec ws_handle_incoming(acr_ws:wsconn(), pid(), acr_ws:wsmessage()) -> boolean().
+ws_handle_incoming(Conn, Engine, Msg) ->
+    K = acr_ws:wsmessage_kind(Msg),
+    case ((K =:= close) orelse (K =:= error)) of
+        true -> nil;
+        false -> case (K =:= text) of
+            true -> case ((acr_ws:wsmessage_data(Msg) =:= "snapshot") orelse (acr_ws:wsmessage_data(Msg) =:= "refresh")) of
+                true ->
+                    Ref = next_rpc_ref(),
+                    Snap = rpc_json_opt(Engine, Ref, {obsgetsnapshotjson, self(), Ref}, 1500),
+                    case (Snap =:= nil orelse Snap =:= []) of
+                        true -> nil;
+                        false -> acr_ws:acr_ws_send_text(Conn, Snap)
+                    end;
+                false -> true
+            end;
+            false -> true
+        end
+    end.
+
+%% Tail-recursive WebSocket client read loop detecting abrupt TCP EOF and pusher exit without spinning.
+% local
+% !caps: (!io !fs-ro !actors !try)
+% -spec ws_recv_loop(acr_ws:wsconn(), pid(), pid()) -> atom().
+ws_recv_loop(Conn, Engine, Pusher) ->
+    PusherDead = receive
+        [down, P, _] when (P =:= Pusher) -> true
+    after 0 ->
+        nil
+    end,
+    case al_truthy(PusherDead) of
+        true -> 'pusher-dead';
+        false ->
+            Msg = acr_ws:acr_ws_recv_timeout(Conn, 2000),
+            case (not (Msg =:= nil orelse Msg =:= [])) of
+                true ->
+                    case al_truthy(ws_handle_incoming(Conn, Engine, Msg)) of
+                        true -> ws_recv_loop(Conn, Engine, Pusher);
+                        false -> done
+                    end;
+                false ->
+                    T0 = sys_time_ns(),
+                    Probe = acr_ws:acr_ws_recv_timeout(Conn, 60),
+                    DtMs = al_div((sys_time_ns() - T0), 1000000),
+                    case (not (Probe =:= nil orelse Probe =:= [])) of
+                        true -> case al_truthy(ws_handle_incoming(Conn, Engine, Probe)) of
+                            true -> ws_recv_loop(Conn, Engine, Pusher);
+                            false -> done
+                        end;
+                        false -> case (DtMs < 25) of
+                            true -> eof;
+                            false -> ws_recv_loop(Conn, Engine, Pusher)
+                        end
+                    end
+            end
+    end.
+
+%% Query the observer engine for its bound HTTP port, returning -1 if the engine is unavailable.
+% local
+% !caps: (!io !actors !try)
+% -spec query_engine_http_port(pid()) -> integer().
+query_engine_http_port(Engine) ->
+    Ref = next_rpc_ref(),
+    case (not al_truthy(try_send_engine(Engine, {obsgethttpport, self(), Ref}))) of
+        true -> -1;
+        false ->
+            Rep = await_obs_reply_opt(Ref, 1500),
+            case (Rep =:= nil orelse Rep =:= []) of
+                true -> -1;
+                false ->
+                    case Rep of
+                        {obsidreply, _, P} -> P;
+                        _ -> -1
+                    end
+            end
+    end.
+
+%% Build the per-connection WebSocket handler validating path & Origin before attaching and streaming.
+% local
+% !caps: (!io !fs-ro !actors !dyn !try)
+% -spec make_ws_handler(pid()) -> fun((acr_ws:wsconn()) -> atom()).
+make_ws_handler(Engine) ->
+    fun(Conn) -> Path = acr_ws:wsconn_path(Conn),
+        Origin = al_map_get_or(acr_ws:wsconn_headers(Conn), "origin", ""),
+        HttpPort = query_engine_http_port(Engine),
+        case (HttpPort < 0) of
+            true -> acr_ws:acr_ws_close(Conn, 1011, "engine unavailable"),
+            unavailable;
+            false -> case ((not (Path =:= "/ws")) orelse (not al_truthy(allowed_origin_p(Origin, HttpPort)))) of
+                true -> acr_ws:acr_ws_close(Conn, 1008, "forbidden origin or path"),
+                forbidden;
+                false -> Pusher = spawn(fun() -> al_apply(fun() -> ws_pusher_loop(Conn, Engine) end, nil) end),
+                _Mon = erlang:monitor(process, Pusher),
+                Aref = next_rpc_ref(),
+                case (al_truthy(try_send_engine(Engine, {obswsattach, self(), Aref, Pusher})) andalso
+                    (not al_null(await_obs_reply_opt(Aref, 1500)))) of
+                    true ->
+                        Sref = next_rpc_ref(),
+                        Snap = rpc_json_opt(Engine, Sref, {obsgetsnapshotjson, self(), Sref}, 1500),
+                        case ((not (Snap =:= nil orelse Snap =:= [])) andalso al_truthy(acr_ws:acr_ws_send_text(Conn, Snap))) of
+                            true -> ws_recv_loop(Conn, Engine, Pusher);
+                            false -> nil
+                        end;
+                    false -> nil
+                end,
+                try_send_engine(Engine, {obswsdetach, Pusher}),
+                try_send_ws(Pusher, {wssubstop}),
+                acr_ws:acr_ws_close(Conn, 1000, "bye"),
+                ok
+            end
+        end end.
+
+%% Return default observer options: 256-event ring buffer, kill disabled (fail-closed), WS enabled.
+% -spec observer_default_opts() -> obsopts().
+observer_default_opts() ->
+    make_obsopts(256, nil, "alien-acr", true, 5000).
+
+%% Return the bound HTTP TCP port of a running observer.
+% -spec observer_port(observer()) -> integer().
+observer_port(O) ->
+    observer_http_port(O).
+
+%% Return the bound WebSocket TCP port of a running observer (0 if WebSocket stream is disabled).
+% -spec observer_ws_port(observer()) -> integer().
+observer_ws_port(O) ->
+    observer_ws_port_raw(O).
+
+%% Internal accessor helper avoiding name clash with exported observer-ws-port.
+% local
+% -spec observer_ws_port_raw(observer()) -> integer().
+observer_ws_port_raw(O) ->
+    case O of
+        #observer{ws_port = Wp} -> Wp;
+        _ -> nil
+    end.
+
+%% Return the active X-Observer-Token secret (empty string when allow-kill is disabled).
+% -spec observer_kill_token(observer()) -> string().
+observer_kill_token(O) ->
+    case O of
+        #observer{kill_token = Tok} -> Tok;
+        _ -> nil
+    end.
+
+%% Return the typed actor handle of the observer engine.
+% -spec observer_pid(observer()) -> pid().
+observer_pid(O) ->
+    observer_engine(O).
+
+%% Start a supervised observer with explicit kill-token; fails closed on invalid port or empty token when allow-kill is t.
+% !caps: (!io !fs-ro !actors !dyn !try)
+% -spec observer_start_opts_with_token(integer(), obsopts(), string()) -> observer() | nil.
+observer_start_opts_with_token(Port, Opts, KillToken) ->
+    case ((Port < 0) orelse (Port > 65535)) of
+        true -> nil;
+        false -> case (al_truthy(obsopts_allow_kill(Opts)) andalso (al_len(KillToken) =< 0)) of
+            true -> nil;
+            false -> ActiveToken = case al_truthy(obsopts_allow_kill(Opts)) of
+                true -> KillToken;
+                false -> ""
+            end,
+            StartNs = sys_time_ns(),
+            Me = self(),
+            Specs = [['obs-engine', fun obs_engine_entry/3, [Me, StartNs, Opts]]],
+            EngSup = acr_supervisor:start_supervisor_opts('one-for-one', Specs, 5, 60),
+            Eng = receive
+                {obsengineready, P} -> P
+            after 5000 ->
+                nil
+            end,
+            case (Eng =:= nil orelse Eng =:= []) of
+                true ->
+                    (EngSup ! [stop | [Me]]),
+                    nil;
+                false ->
+                    _SupReady = receive
+                        ['sup-ready', P_1, _] when (P_1 =:= EngSup) -> ok
+                    after 2000 ->
+                        ok
+                    end,
+                    WsSrv = case al_truthy(obsopts_ws_enabled(Opts)) of
+                        true -> acr_ws:acr_ws_serve_opts(0, make_ws_handler(Eng), acr_ws:acr_ws_default_opts());
+                        false -> nil
+                    end,
+                    Wport = case (WsSrv =:= nil orelse WsSrv =:= []) of
+                        true -> 0;
+                        false -> acr_ws:acr_ws_port(WsSrv)
+                    end,
+                    HttpSrv = acr_http:acr_http_start(
+                        Port,
+                        make_http_handler(Eng, Opts, Wport, ActiveToken),
+                        #{':read-timeout-ms' => obsopts_read_timeout_ms(Opts)}
+                    ),
+                    case (HttpSrv =:= nil orelse HttpSrv =:= []) of
+                        true ->
+                            Sref = next_rpc_ref(),
+                            case (WsSrv =:= nil orelse WsSrv =:= []) of
+                                true -> nil;
+                                false -> acr_ws:acr_ws_stop(WsSrv)
+                            end,
+                            try_send_engine(Eng, {obsshutdown, Me, Sref}),
+                            await_obs_reply_opt(Sref, 1500),
+                            (EngSup ! [stop | [Me]]),
+                            receive
+                                ['sup-stopped', P_2] when (P_2 =:= EngSup) -> ok
+                            after 5000 ->
+                                timeout
+                            end,
+                            nil;
+                        false ->
+                            BoundPort = acr_http:acr_http_port(HttpSrv),
+                            Pref = next_rpc_ref(),
+                            (Eng ! {obssethttpport, Me, Pref, BoundPort}),
+                            await_obs_reply_opt(Pref, 2000),
+                            make_observer(Eng, EngSup, BoundPort, Wport, HttpSrv, WsSrv, Opts, ActiveToken)
+                    end
+            end
+        end
+    end.
+
+%% Start a supervised observer on port (0 = ephemeral), auto-generating a CSPRNG kill-token when allow-kill is t.
+% !caps: (!io !fs-ro !actors !dyn !try)
+% -spec observer_start_opts(integer(), obsopts()) -> observer() | nil.
+observer_start_opts(Port, Opts) ->
+    case ((Port < 0) orelse (Port > 65535)) of
+        true -> nil;
+        false ->
+            Tok = case al_truthy(obsopts_allow_kill(Opts)) of
+                true -> generate_kill_token();
+                false -> ""
+            end,
+            observer_start_opts_with_token(Port, Opts, Tok)
+    end.
+
+%% Start a supervised observer on port (0 for ephemeral) with default fail-closed options.
+% !caps: (!io !fs-ro !actors !dyn !try)
+% -spec observer_start(integer()) -> observer() | nil.
+observer_start(Port) ->
+    observer_start_opts(Port, observer_default_opts()).
+
+%% Cleanly stop the observer HTTP server, WebSocket server, engine actor, and engine supervisor.
+% !caps: (!io !actors !try)
+% -spec observer_stop(observer()) -> boolean().
+observer_stop(O) ->
+    Me = self(),
+    WsSrv = observer_ws_srv(O),
+    EngSup = observer_engine_sup(O),
+    Hs = case (0 =:= 1) of
+        true -> hs;
+        false -> observer_http_srv(O)
+    end,
+    Sref = next_rpc_ref(),
+    acr_http:acr_http_stop(Hs),
+    case (WsSrv =:= nil orelse WsSrv =:= []) of
+        true -> nil;
+        false -> acr_ws:acr_ws_stop(WsSrv)
+    end,
+    try_send_engine(observer_engine(O), {obsshutdown, Me, Sref}),
+    await_obs_reply_opt(Sref, 1500),
+    (EngSup ! [stop | [Me]]),
+    receive
+        ['sup-stopped', P] when (P =:= EngSup) -> true
+    after 5000 ->
+        nil
+    end.
+
+%% Register actor target with name, role, and tags; automatically monitors target for DOWN notices.
+%% Returns the assigned stable integer process ID.
+% !caps: (!io !actors)
+% -spec observer_register(observer(), pid(), string(), string(), list(string())) -> integer().
+observer_register(O, Target, Name, Role, Tags) ->
+    Ref = next_rpc_ref(),
+    (observer_engine(O) ! {obsreg, self(), Ref, as_target_pid(Target), Name, Role, Tags}),
+    case await_obs_reply(Ref) of
+        {obsidreply, _, Id} -> Id;
+        _ -> 0
+    end.
+
+%% Remove actor target from the observer registry and log an unregister event.
+% !caps: (!io !actors)
+% -spec observer_unregister(observer(), pid()) -> boolean().
+observer_unregister(O, Target) ->
+    Ref = next_rpc_ref(),
+    (observer_engine(O) ! {obsunreg, self(), Ref, as_target_pid(Target)}),
+    case await_obs_reply(Ref) of
+        {obsack, _, Ok} -> Ok;
+        _ -> nil
+    end.
+
+%% Record message count delta and optional latency sample (microseconds) for target actor.
+% !caps: (!io !actors)
+% -spec observer_record_metric(observer(), pid(), integer(), integer()) -> boolean().
+observer_record_metric(O, Target, MsgDelta, LatencyUs) ->
+    Ref = next_rpc_ref(),
+    (observer_engine(O) ! {obsmetric, self(), Ref, as_target_pid(Target), MsgDelta, LatencyUs}),
+    case await_obs_reply(Ref) of
+        {obsack, _, Ok} -> Ok;
+        _ -> nil
+    end.
+
+%% Append a custom trace or latency event to the bounded ring buffer, returning its sequence number.
+% !caps: (!io !actors)
+% -spec observer_record_event(observer(), string(), integer(), string(), string(), integer()) -> integer().
+observer_record_event(O, Kind, PidId, Name, Detail, LatencyUs) ->
+    Ref = next_rpc_ref(),
+    (observer_engine(O) ! {obsrecordevent, self(), Ref, Kind, PidId, Name, Detail, LatencyUs}),
+    case await_obs_reply(Ref) of
+        {obsidreply, _, Seq} -> Seq;
+        _ -> 0
+    end.
+
+%% Return all currently tracked process records ordered by registration ID.
+% !caps: (!io !actors)
+% -spec observer_processes(observer()) -> list(obsprocess()).
+observer_processes(O) ->
+    Ref = next_rpc_ref(),
+    (observer_engine(O) ! {obsgetprocesses, self(), Ref}),
+    case await_obs_reply(Ref) of
+        {obsprocessesreply, _, Ps} -> Ps;
+        _ -> nil
+    end.
+
+%% Return the tracked ObsProcess record for target actor, or nil if not registered.
+% !caps: (!io !actors)
+% -spec observer_process_info(observer(), pid()) -> obsprocess() | nil.
+observer_process_info(O, Target) ->
+    Ref = next_rpc_ref(),
+    (observer_engine(O) ! {obsgetprocessinfo, self(), Ref, as_target_pid(Target)}),
+    case await_obs_reply(Ref) of
+        {obsprocinforeply, _, P} -> P;
+        _ -> nil
+    end.
+
+%% Return aggregate live/dead/crash/throughput/ring-buffer summary metrics.
+% !caps: (!io !actors)
+% -spec observer_summary(observer()) -> obssummary().
+observer_summary(O) ->
+    Ref = next_rpc_ref(),
+    (observer_engine(O) ! {obsgetsummary, self(), Ref}),
+    case await_obs_reply(Ref) of
+        {obssummaryreply, _, S} -> S;
+        _ -> make_obssummary(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    end.
+
+%% Return internal dead-queue and monitor-table telemetry for verifying bounded memory invariants.
+% !caps: (!io !actors)
+% -spec observer_internals(observer()) -> obsinternals().
+observer_internals(O) ->
+    Ref = next_rpc_ref(),
+    (observer_engine(O) ! {obsgetinternals, self(), Ref}),
+    case await_obs_reply(Ref) of
+        {obsinternalsreply, _, Iv} -> Iv;
+        _ -> make_obsinternals(0, 0, 0, 0)
+    end.
+
+%% Register or update a supervisor node in the topology tree and monitor its pid.
+%% Returns the assigned supervisor ID.
+% !caps: (!io !actors)
+% -spec observer_register_supervisor(observer(), pid(), string(), string(), integer(), list(integer()), integer(), string()) -> integer().
+observer_register_supervisor(O, SupPid, Name, Strategy, ParentId, Children, Restarts, Health) ->
+    Ref = next_rpc_ref(),
+    (observer_engine(O) ! {obsregsup, self(), Ref, as_target_pid(SupPid), Name, Strategy, ParentId, Children, Restarts, Health}),
+    case await_obs_reply(Ref) of
+        {obsidreply, _, Sid} -> Sid;
+        _ -> 0
+    end.
+
+%% Remove supervisor node sup-pid from the observer topology registry.
+% !caps: (!io !actors)
+% -spec observer_unregister_supervisor(observer(), pid()) -> boolean().
+observer_unregister_supervisor(O, SupPid) ->
+    Ref = next_rpc_ref(),
+    (observer_engine(O) ! {obsunregsup, self(), Ref, as_target_pid(SupPid)}),
+    case await_obs_reply(Ref) of
+        {obsack, _, Ok} -> Ok;
+        _ -> nil
+    end.
+
+%% Increment the restart counter of supervisor sup-id and record a restart event in the ring buffer.
+% !caps: (!io !actors)
+% -spec observer_record_restart(observer(), integer(), string()) -> boolean().
+observer_record_restart(O, SupId, Detail) ->
+    Ref = next_rpc_ref(),
+    (observer_engine(O) ! {obsrecordrestart, self(), Ref, SupId, Detail}),
+    case await_obs_reply(Ref) of
+        {obsack, _, Ok} -> Ok;
+        _ -> nil
+    end.
+
+%% Return all registered supervisor nodes ordered by supervisor ID.
+% !caps: (!io !actors)
+% -spec observer_tree(observer()) -> list(obssupnode()).
+observer_tree(O) ->
+    Ref = next_rpc_ref(),
+    (observer_engine(O) ! {obsgettree, self(), Ref}),
+    case await_obs_reply(Ref) of
+        {obstreereply, _, Ns} -> Ns;
+        _ -> nil
+    end.
+
+%% Return the latest retained events from the bounded ring buffer in chronological order.
+% !caps: (!io !actors)
+% -spec observer_events(observer()) -> list(obsevent()).
+observer_events(O) ->
+    Ref = next_rpc_ref(),
+    (observer_engine(O) ! {obsgetevents, self(), Ref}),
+    case await_obs_reply(Ref) of
+        {obseventsreply, _, Evs} -> Evs;
+        _ -> nil
+    end.
+
+%% Alien semantics helpers
+
+al_truthy(nil) -> false;
+al_truthy(false) -> false;
+al_truthy(_) -> true.
+
+al_div(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
+    Q = A div B,
+    case (A rem B =/= 0) andalso ((A < 0) =/= (B < 0)) of
+        true -> Q - 1;
+        false -> Q
+    end;
+al_div(A, B) when is_float(A), is_float(B) ->
+    A / B.
+
+al_mod(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
+    M = A rem B,
+    case (M =/= 0) andalso ((M < 0) =/= (B < 0)) of
+        true -> M + B;
+        false -> M
+    end.
+
+al_wrap(X) when is_integer(X) ->
+    ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
+
+al_at(nil, _) -> nil;
+al_at({al_vec, L}, I) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    lists:nth(K + 1, L);
+al_at(L, I) when is_list(L) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    lists:nth(K + 1, L).
+
+al_map_get_or(M, K, D) when is_map(M) ->
+    case maps:find(K, M) of
+        {ok, V} -> V;
+        error -> D
+    end;
+al_map_get_or(_, _, _) -> erlang:error(badarg).
+
+al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
+al_put({al_vec, L}, I, V) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    {Prefix, [_ | Suffix]} = lists:split(K, L),
+    {al_vec, Prefix ++ [V | Suffix]}.
+
+al_len(nil) -> 0;
+al_len({al_vec, L}) -> length(L);
+al_len(M) when is_map(M) -> map_size(M);
+al_len(L) when is_list(L) -> length(L);
+al_len(B) when is_binary(B) -> byte_size(B).
+
+al_sub({al_vec, L}, I, J) -> {al_vec, lists:sublist(L, I + 1, J - I)};
+al_sub(L, I, J) when is_list(L) -> lists:sublist(L, I + 1, J - I).
+
+al_cons(H, nil) -> [H];
+al_cons(H, T) -> [H | T].
+
+al_car([H | _]) -> H;
+al_car(_) -> nil.
+
+al_cdr([_ | T]) -> T;
+al_cdr(_) -> nil.
+
+al_str(X) when is_integer(X) -> integer_to_list(X);
+al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
+al_str(X) when is_atom(X) -> atom_to_list(X);
+al_str(X) when is_list(X) -> X;
+al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
+
+al_apply(F, Args) when is_function(F) -> erlang:apply(F, Args).
+
+al_try(Thunk) ->
+    try {al_vec, [ok, Thunk()]}
+    catch _:Reason -> {al_vec, [err, Reason]}
+    end.
+
+al_null(nil) -> true;
+al_null([]) -> true;
+al_null(_) -> false.
+

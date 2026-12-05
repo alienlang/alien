@@ -188413,6 +188413,65 @@ DY U2 !DY0 xA8w
             (set! cur nxt)))
         (ret 0)))
 
+    ;; Remove act's link node to the (possibly already unregistered) actor with local id lid, or report that
+    ;; its reaper is mid-propagation (node peer word tagged | 1). Caller MUST hold act.mbox_lock.
+    ;; Returns 1 if a node was removed, 2 if a propagation to act is in flight, or 0 if no link remains.
+    (routine "rt_acr_otp_link_remove_lid_locked" ((act i64) (lid i64)) -> (i64)
+      (attrs noguard)
+      (let ((cur i64 (load i64 (i64->ptr act) 176))
+            (prev i64 0))
+        (while (!= cur 0)
+          (let* ((nxt i64 (load i64 (i64->ptr cur) 8))
+                 (praw i64 (load i64 (i64->ptr cur) 0))
+                 (peer i64 (and praw -2)))
+            ;; Each node pins its peer descriptor, so the peer id word stays readable here.
+            (if (and (!= peer 0) (== (and (load i64 (i64->ptr peer) 0) 4294967295) lid))
+              (progn
+                (if (!= (and praw 1) 0) (ret 2))
+                (if (== prev 0)
+                  (store i64 (i64->ptr act) 176 nxt)
+                  (store i64 (i64->ptr prev) 8 nxt))
+                (call-void "rt_w2p_mon_free" cur)
+                (call-void "rt_acr_desc_release" peer)
+                (ret 1)))
+            (set! prev cur)
+            (set! cur nxt)))
+        (ret 0)))
+
+    ;; Tag act's link node to peer as in-flight (peer | 1) so a concurrent unlink waits for the exit signal
+    ;; to land instead of returning early. Caller MUST hold act.mbox_lock. Returns 1 iff a live node was tagged.
+    (routine "rt_acr_otp_link_mark_locked" ((act i64) (peer i64)) -> (i64)
+      (attrs noguard)
+      (let ((cur i64 (load i64 (i64->ptr act) 176)))
+        (while (!= cur 0)
+          (if (== (load i64 (i64->ptr cur) 0) peer)
+            (progn
+              (store i64 (i64->ptr cur) 0 (or peer 1))
+              (ret 1)))
+          (set! cur (load i64 (i64->ptr cur) 8)))
+        (ret 0)))
+
+    ;; Drop act's in-flight link node tagged by rt_acr_otp_link_mark_locked, freeing it and its pin on peer.
+    ;; Caller MUST hold act.mbox_lock. Returns 1 if removed, or 0 if act's own reaper already detached it.
+    (routine "rt_acr_otp_link_unmark_locked" ((act i64) (peer i64)) -> (i64)
+      (attrs noguard)
+      (let ((cur i64 (load i64 (i64->ptr act) 176))
+            (prev i64 0)
+            (tag i64 (or peer 1)))
+        (while (!= cur 0)
+          (let ((nxt i64 (load i64 (i64->ptr cur) 8)))
+            (if (== (load i64 (i64->ptr cur) 0) tag)
+              (progn
+                (if (== prev 0)
+                  (store i64 (i64->ptr act) 176 nxt)
+                  (store i64 (i64->ptr prev) 8 nxt))
+                (call-void "rt_w2p_mon_free" cur)
+                (call-void "rt_acr_desc_release" peer)
+                (ret 1)))
+            (set! prev cur)
+            (set! cur nxt)))
+        (ret 0)))
+
     ;; Mark a live non-main green actor with pending forced exit (act+192 = 2) and wake it if parked in recv (4).
     ;; A dirty-I/O park (ST_WAITING_IO, 5) still finishes its job first, but an epoll reactor wait is cancelled
     ;; (-EINTR, once mlk is dropped since that wake takes it) so the actor reaches its exit poll promptly.
@@ -188612,7 +188671,19 @@ DY U2 !DY0 xA8w
                         (_r2 i64 (call "rt_acr_otp_link_remove_locked" target self_act)))
                     (call-void "rt_spin_unlock" hi_lk)
                     (call-void "rt_spin_unlock" lo_lk))))
-              (if (!= target 0) (call-void "rt_acr_desc_release" target))))
+              (if (!= target 0) (call-void "rt_acr_desc_release" target))
+              ;; A dying target (unregistered, or already propagating while still looked up) may still hold our
+              ;; link: drop our node by id and wait out any in-flight propagation (tagged node), so no exit
+              ;; signal from this link lands after unlink returns.
+              (if (!= target self_act)
+                (let ((mlk i64 (+ self_act 64))
+                      (st i64 0))
+                  (while (== 1 1)
+                    (call-void "rt_spin_lock" mlk)
+                    (set! st (call "rt_acr_otp_link_remove_lid_locked" self_act dst_local))
+                    (call-void "rt_spin_unlock" mlk)
+                    (if (!= st 2) (break))
+                    (sys-void sched_yield))))))
           (ret (true)))))
 
     ;; Set current actor's trap_exit flag (act+184) and return the previous boolean value.
@@ -188703,8 +188774,9 @@ DY U2 !DY0 xA8w
               (ret (true))))))))
 
     ;; Propagate exit signals to all actors linked to dying_act during off-stack reaping.
-    ;; Unlinks peers, delivers (exit dying_pid normal|error) to trapping peers, and forces
-    ;; abnormal exit on non-trapping peers when is_err != 0 (skipping peers that already unlinked).
+    ;; Tags each peer's back-link in flight, delivers (exit dying_pid normal|error) to trapping peers or forces
+    ;; abnormal exit on non-trapping peers when is_err != 0, then drops the back-link (skipping peers that
+    ;; already unlinked), so a racing unlink only returns once the signal has landed.
     (routine "rt_acr_propagate_links" ((dying_act i64) (is_err i64)) -> ()
       (attrs noguard)
       (let ((mlk i64 (+ dying_act 64))
@@ -188719,24 +188791,31 @@ DY U2 !DY0 xA8w
                (raw_pid i64 (or (shl nid 32) lid))
                (cur i64 links))
           (while (!= cur 0)
-            (let ((peer i64 (load i64 (i64->ptr cur) 0))
+            ;; A peer that is itself mid-propagation may have tagged this node (peer | 1).
+            (let ((peer i64 (and (load i64 (i64->ptr cur) 0) -2))
                   (nxt i64 (load i64 (i64->ptr cur) 8)))
               (call-void "rt_w2p_mon_free" cur)
               (if (and (!= peer 0) (!= peer dying_act))
                 (let ((plk i64 (+ peer 64))
-                      (removed i64 0)
+                      (marked i64 0)
                       (palive i64 0)
                       (ptrap i64 0))
                   (call-void "rt_spin_lock" plk)
-                  (set! removed (call "rt_acr_otp_link_remove_locked" peer dying_act))
+                  (set! marked (call "rt_acr_otp_link_mark_locked" peer dying_act))
                   (set! palive (load-acq i64 (i64->ptr peer) 88))
                   (set! ptrap (load-acq i64 (i64->ptr peer) 184))
                   (call-void "rt_spin_unlock" plk)
-                  (if (and (!= removed 0) (!= palive 0))
+                  (if (and (!= marked 0) (!= palive 0))
                     (if (!= ptrap 0)
                       (call-void "rt_acr_otp_deliver_exit_sym" peer raw_pid (if (== is_err 0) 0 1))
                       (if (!= is_err 0)
-                        (call-void "rt_acr_otp_force_exit" peer))))))
+                        (call-void "rt_acr_otp_force_exit" peer))))
+                  (if (!= marked 0)
+                    (progn
+                      ;; The peer's own reaper frees the tagged node instead if it detached its list meanwhile.
+                      (call-void "rt_spin_lock" plk)
+                      (let ((_r i64 (call "rt_acr_otp_link_unmark_locked" peer dying_act)))
+                        (call-void "rt_spin_unlock" plk))))))
               (call-void "rt_acr_desc_release" peer)
               (set! cur nxt))))))
 
@@ -189268,6 +189347,9 @@ DY U2 !DY0 xA8w
   (list
     (list "rt_acr_otp_link_has_locked" (list "i64" "i64") (list "i64"))
     (list "rt_acr_otp_link_remove_locked" (list "i64" "i64") (list "i64"))
+    (list "rt_acr_otp_link_remove_lid_locked" (list "i64" "i64") (list "i64"))
+    (list "rt_acr_otp_link_mark_locked" (list "i64" "i64") (list "i64"))
+    (list "rt_acr_otp_link_unmark_locked" (list "i64" "i64") (list "i64"))
     (list "rt_acr_otp_force_exit" (list "i64") nil)
     (list "rt_acr_otp_deliver_exit_sym" (list "i64" "i64" "i64") nil)
     (list "rt_acr_link" (list "val") (list "val"))
@@ -191455,7 +191537,10 @@ DY U2 !DY0 xA8w
 ;;; ============================================================================
 ;;; Pure Stage-0 compliant compiler module (xa-acr-dio-* prefix, zero non-tail
 ;;; direct self-recursion, no stock edits). Provides:
-;;;   - Bounded dirty I/O worker pool (ALIEN_ACR_DIRTY_WORKERS, default 2, 1..16)
+;;;   - Bounded dirty I/O worker pool (ALIEN_ACR_DIRTY_WORKERS base, default 2, 1..16) that grows
+;;;     by one worker (up to 64) while workers sit blocked on idle subprocess pipes or stdin; at most 56
+;;;     workers run blocking-class jobs (read-line, proc-read-line, proc-wait), so unblocking jobs
+;;;     (proc-write) always find capacity even at the cap
 ;;;   - Linux epoll_create1 / epoll_ctl / epoll_wait / eventfd2 ASM syscall stubs
 ;;;   - Nonblocking rt_acr_epoll_wait_fd(fd, events, timeout_ms) -> i64
 ;;;   - GC-safe off-heap dirty-pool wrappers for blocking filesystem builtins:
@@ -191508,6 +191593,23 @@ DY U2 !DY0 xA8w
         (quad-data 0)
         (label "acr_dio_q_futex")
         (quad-data 0)
+        ;; Elastic pool accounting: configured base size, queued jobs (under q_lock), running jobs, and workers
+        ;; currently blocked waiting on an idle subprocess pipe or stdin (rt_acr_dio_wait_fd).
+        (label "acr_dio_base")
+        (quad-data 0)
+        (label "acr_dio_queued")
+        (quad-data 0)
+        (label "acr_dio_running")
+        (quad-data 0)
+        (label "acr_dio_slow")
+        (quad-data 0)
+        ;; Running jobs that may wait indefinitely on external readiness (read-line, proc-read-line,
+        ;; proc-wait), capped at 56 so 8 of the 64 workers always stay free for unblocking jobs (proc-write).
+        (label "acr_dio_readers")
+        (quad-data 0)
+        ;; Cached stdin read strategy (0 = unprobed), see rt_acr_dio_stdin_mode.
+        (label "acr_dio_stdin_mode")
+        (quad-data 0)
         ;; 64 per-slot active dirty-I/O reference counts mirroring rt_proc_tab[0..63].
         ;; Reaping (wait4) waits until slot refcount == 0 after waitid(WNOWAIT) so no concurrent
         ;; proc-read-line/proc-write job can still advertise a reaped/reusable PID in job+120.
@@ -191551,6 +191653,8 @@ DY U2 !DY0 xA8w
 (def xa-acr-dio-data-labels ()
   (list "acr_dio_inited" "acr_dio_init_lock" "acr_dio_nworkers"
     "acr_dio_q_lock" "acr_dio_q_head" "acr_dio_q_tail" "acr_dio_q_futex"
+    "acr_dio_base" "acr_dio_queued" "acr_dio_running" "acr_dio_slow"
+    "acr_dio_readers" "acr_dio_stdin_mode"
     "acr_dio_proc_refs"
     "rt_acr_clo_io_read_file" "rt_acr_clo_io_write_file"
     "rt_acr_clo_io_append_file" "rt_acr_clo_io_bytes_write_file"
@@ -191636,6 +191740,7 @@ DY U2 !DY0 xA8w
 (def- xa-acr-dio-data-forms ()
   '((data "acr_d_env_dirty_workers" "raw" "ALIEN_ACR_DIRTY_WORKERS=")
     (data "acr_d_dio_empty" "string" "")
+    (data "acr_d_dio_stdin_path" "raw" "/proc/self/fd/0")
     (data "acr_d_msg_dio_init_err" "string" "ACR dirty I/O pool initialization error\n")
     (data "acr_d_dio_usrbin" "string" "/usr/bin/")
     (data "acr_d_dio_bin" "string" "/bin/")
@@ -191855,21 +191960,37 @@ DY U2 !DY0 xA8w
     ;; Wait (20 ms ppoll slices) until nonblocking pipe fd reports events (POLLIN 1 / POLLOUT 4).
     ;; Returns 1 once ready or on a poll error the caller's retried I/O reports, 0 once the job's actor has a
     ;; pending forced exit: a grandchild still holding the pipe can then never pin a killed actor's job.
+    ;; After one idle slice the worker counts as blocked (acr_dio_slow) and may grow the pool on each idle slice,
+    ;; so the job that would make this fd ready (e.g. a proc-write feeding a parked proc-read-line) never
+    ;; queues behind it.
     (routine "rt_acr_dio_wait_fd" ((fd i64) (events i64) (job i64)) -> (i64)
       (attrs noguard)
       (let ((pfd i64 (ptr->i64 (alloca 8)))
-            (ts i64 (ptr->i64 (alloca 16))))
+            (ts i64 (ptr->i64 (alloca 16)))
+            (scnt i64 (sym-addr "acr_dio_slow"))
+            (blocked i64 0)
+            (rc i64 1))
         (while (== 1 1)
-          (if (!= (call "rt_acr_dio_cancelled" job) 0) (ret 0))
+          (if (!= (call "rt_acr_dio_cancelled" job) 0)
+            (progn (set! rc 0) (break)))
           (store i32 (i64->ptr pfd) 0 (trunc i32 fd))
           (store i16 (i64->ptr pfd) 4 (trunc i16 events))
           (store i16 (i64->ptr pfd) 6 (trunc i16 0))
           (store i64 (i64->ptr ts) 0 0)
           (store i64 (i64->ptr ts) 8 20000000)
           (let ((prc i64 (sys ppoll pfd 1 ts 0 8)))
-            (if (> prc 0) (ret 1))
-            (if (and (< prc 0) (!= prc -4)) (ret 1))))
-        (ret 1)))
+            (if (> prc 0) (break))
+            (if (and (< prc 0) (!= prc -4)) (break))
+            ;; Recheck every idle slice, so a job queued after this worker blocked is never missed.
+            (if (== prc 0)
+              (progn
+                (if (== blocked 0)
+                  (progn
+                    (set! blocked 1)
+                    (xadd i64 (i64->ptr scnt) 0 1)))
+                (call-void "rt_acr_dio_maybe_grow")))))
+        (if (!= blocked 0) (xadd i64 (i64->ptr scnt) 0 -1))
+        (ret rc)))
 
     ;; One lookahead byte at a full 16 MiB line buffer on a dirty worker:
     ;; 1 = EOF or \n, 2 = \r then EOF or \n, 3 = overflow (> 16 MiB), 4 = read error or forced exit.
@@ -191878,7 +191999,9 @@ DY U2 !DY0 xA8w
       (let ((bp i64 (ptr->i64 (alloca 8)))
             (seen_cr i64 0))
         (while (== 1 1)
-          (let ((rc i64 (sys read fd bp 1)))
+          ;; Stdin goes through the cancellation-safe single-byte reader (-2 forced exit maps to error 4).
+          (let ((rc i64 (if (== fd 0) (call "rt_acr_dio_stdin_read1" bp job) (sys read fd bp 1))))
+            (if (== rc -2) (ret 4))
             (if (== rc -4) (continue))
             (if (== rc -11)
               (progn
@@ -191895,6 +192018,62 @@ DY U2 !DY0 xA8w
                 (ret 3))
               (set! seen_cr 1))))
         (ret 3)))
+
+    ;; Probe (once, cached in acr_dio_stdin_mode) how stdin can be read without ever sleeping inside read, so
+    ;; a forced exit is observed even when a competing reader steals a byte poll reported. Returns
+    ;; (fd << 8) | kind: 1 = plain read (regular file etc., never blocks), 2 = nonblocking fd (fd 0 itself when
+    ;; already O_NONBLOCK, else a private O_NONBLOCK reopen of /proc/self/fd/0 for a pipe, FIFO or tty, which
+    ;; leaves the shared open file description of fd 0 untouched), 3 = socket read via recvfrom MSG_DONTWAIT,
+    ;; 4 = last resort when the reopen is impossible (no /proc, EACCES): poll, then a blocking read that a
+    ;; competing reader can still strand.
+    (routine "rt_acr_dio_stdin_mode" () -> (i64)
+      (attrs noguard)
+      (let ((cell i64 (sym-addr "acr_dio_stdin_mode"))
+            (lk i64 (sym-addr "acr_dio_init_lock"))
+            (m i64 0))
+        (set! m (load-acq i64 (i64->ptr cell) 0))
+        (if (!= m 0) (ret m))
+        (call-void "rt_spin_lock" lk)
+        (set! m (load-acq i64 (i64->ptr cell) 0))
+        (if (== m 0)
+          (let* ((st_i i64 (ptr->i64 (alloca 48)))
+                 (src i64 (call "rt_acr_dio_stat_fd" 0 st_i))
+                 (fmt i64 (if (< src 0) -1 (and (load i64 (i64->ptr st_i) 0) 61440))))
+            (set! m 4)
+            (if (== fmt 49152) (set! m 3))
+            (if (or (== fmt 4096) (== fmt 8192))
+              (let ((fl i64 (sys fcntl 0 3 0)))
+                (if (and (>= fl 0) (!= (and fl 2048) 0))
+                  (set! m 2)
+                  ;; O_RDONLY | O_NONBLOCK (2048) | O_NOCTTY (256) | O_CLOEXEC (524288), same on both targets.
+                  (let ((nfd i64 (sys openat -100 (val->i64 (data "acr_d_dio_stdin_path")) 526592 0)))
+                    (if (> nfd 0) (set! m (or (shl nfd 8) 2)))))))
+            (if (and (>= fmt 0) (!= fmt 49152) (!= fmt 4096) (!= fmt 8192)) (set! m 1))
+            (store-rel i64 (i64->ptr cell) 0 m)))
+        (call-void "rt_spin_unlock" lk)
+        (ret m)))
+
+    ;; Read one stdin byte into bp on a dirty worker without ever sleeping inside a blocking read: waits in
+    ;; 20 ms ppoll slices on EAGAIN. Returns 1 (byte read), 0 (EOF), -1 (read error) or -2 (forced exit).
+    (routine "rt_acr_dio_stdin_read1" ((bp i64) (job i64)) -> (i64)
+      (attrs noguard)
+      (let* ((m i64 (call "rt_acr_dio_stdin_mode"))
+             (kind i64 (and m 255))
+             (fd i64 (shr m 8)))
+        (while (== 1 1)
+          (if (== kind 4)
+            (progn
+              (if (== (call "rt_acr_dio_wait_fd" 0 1 job) 0) (ret -2))))
+          (let ((rc i64 (if (== kind 3) (sys recvfrom fd bp 1 64 0 0) (sys read fd bp 1))))
+            (if (== rc -4) (continue))
+            (if (== rc -11)
+              (progn
+                (if (== (call "rt_acr_dio_wait_fd" fd 1 job) 0) (ret -2))
+                (continue)))
+            (if (> rc 0) (ret 1))
+            (if (== rc 0) (ret 0))
+            (ret -1)))
+        (ret -1)))
 
     ;; Poison an overflowed line stream under rt_proc_lock (ctx 0 = stdin, else proc handle).
     (routine "rt_acr_dio_rl_poison" ((ctx i64)) -> ()
@@ -191948,7 +192127,13 @@ DY U2 !DY0 xA8w
             ;; A forced exit abandons the line (EOF result) even while a surviving grandchild keeps writing.
             (if (and (== (and n 4095) 0) (!= (call "rt_acr_dio_cancelled" job) 0))
               (progn (set! got 0) (break)))
-            (let ((rc i64 (sys read fd (+ buf n) 1)))
+            ;; Stdin (ctx 0) reads through rt_acr_dio_stdin_read1, which never sleeps inside a blocking read
+            ;; even when a competing reader steals the byte poll reported (-2 = forced exit).
+            (let ((rc i64 (if (== ctx 0)
+                            (call "rt_acr_dio_stdin_read1" (+ buf n) job)
+                            (sys read fd (+ buf n) 1))))
+              (if (== rc -2)
+                (progn (set! got 0) (break)))
               (if (== rc -4) (continue))
               (if (== rc -11)
                 (progn
@@ -192898,23 +193083,90 @@ DY U2 !DY0 xA8w
             (call-void "rt_acr_dio_exec_proc_wait" job)
             (ret)))))
 
-    ;; Dirty I/O worker OS thread loop: pops jobs from FIFO futex queue, executes syscalls, wakes actor.
+    ;; Map one 512 KiB guarded stack plus thread TC and clone a dirty worker thread with id wid.
+    ;; Returns 0 on success or -1 (with every partial mapping released) on failure.
+    (routine "rt_acr_dio_spawn_worker" ((wid i64)) -> (i64)
+      (attrs noguard)
+      (let ((stk i64 (sys mmap 0 524288 3 34 -1 0)))
+        (if (or (<= stk 0) (u> stk -4096)) (ret -1))
+        (if (< (sys mprotect stk 4096 0) 0)
+          (progn (sys-void munmap stk 524288) (ret -1)))
+        (let ((tc i64 (call "rt_w2p_alloc_thread_tc" 0 3 0 (+ stk 65536) 0 0 0)))
+          (if (== tc 0)
+            (progn (sys-void munmap stk 524288) (ret -1)))
+          (let ((tid i64 (call "rt_clone_thread"
+                           (sym-addr "rt_acr_dio_worker_entry") wid (+ stk 524272) tc)))
+            (if (< tid 0)
+              (progn
+                (sys-void munmap tc 131072)
+                (sys-void munmap stk 524288)
+                (ret -1)))
+            (ret 0)))))
+
+    ;; Grow the dirty pool by one worker when queued work exceeds idle workers and workers blocked on an idle
+    ;; pipe or stdin (acr_dio_slow) occupy capacity beyond the configured base (hard cap 64), so a job that
+    ;; would unblock a parked proc-read-line can never queue behind it forever. Spawn failure keeps the pool.
+    (routine "rt_acr_dio_maybe_grow" () -> ()
+      (attrs noguard)
+      (let ((nw i64 (load-acq i64 (i64->ptr (sym-addr "acr_dio_nworkers")) 0))
+            (q i64 (load-acq i64 (i64->ptr (sym-addr "acr_dio_queued")) 0))
+            (r i64 (load-acq i64 (i64->ptr (sym-addr "acr_dio_running")) 0))
+            (s i64 (load-acq i64 (i64->ptr (sym-addr "acr_dio_slow")) 0))
+            (base i64 (load-acq i64 (i64->ptr (sym-addr "acr_dio_base")) 0)))
+        (if (or (<= q 0) (<= (+ q r) nw) (>= nw (+ base s)) (>= nw 64)) (ret))
+        (let ((lk i64 (sym-addr "acr_dio_init_lock")))
+          (call-void "rt_spin_lock" lk)
+          (set! nw (load-acq i64 (i64->ptr (sym-addr "acr_dio_nworkers")) 0))
+          (set! q (load-acq i64 (i64->ptr (sym-addr "acr_dio_queued")) 0))
+          (set! r (load-acq i64 (i64->ptr (sym-addr "acr_dio_running")) 0))
+          (set! s (load-acq i64 (i64->ptr (sym-addr "acr_dio_slow")) 0))
+          (if (and (> q 0) (> (+ q r) nw) (< nw (+ base s)) (< nw 64))
+            (if (== (call "rt_acr_dio_spawn_worker" nw) 0)
+              (store-rel i64 (i64->ptr (sym-addr "acr_dio_nworkers")) 0 (+ nw 1))))
+          (call-void "rt_spin_unlock" lk))))
+
+    ;; Return 1 for job ops that may wait indefinitely on external readiness: OP 14 read-line, OP 18
+    ;; proc-read-line and OP 19 proc-wait (the jobs that proc-write / close typically unblock).
+    (routine "rt_acr_dio_job_blocking" ((job i64)) -> (i64)
+      (attrs noguard)
+      (let ((op i64 (load i64 (i64->ptr job) 16)))
+        (ret (if (or (== op 14) (or (== op 18) (== op 19))) 1 0))))
+
+    ;; Dirty I/O worker OS thread loop: takes the oldest runnable job from the FIFO futex queue, executes it
+    ;; and wakes the actor. Blocking-class jobs are skipped (left queued in order) while 56 already run, so at
+    ;; the 64-worker cap at least 8 workers stay available to the proc-write that unblocks them; a worker
+    ;; finishing a blocking job rescans before sleeping, so a skipped job is never stranded.
     (routine "rt_acr_dio_worker_entry" ((wid i64)) -> ()
       (attrs noguard)
       (let ((qlk i64 (sym-addr "acr_dio_q_lock"))
             (qhd i64 (sym-addr "acr_dio_q_head"))
             (qtl i64 (sym-addr "acr_dio_q_tail"))
-            (qft i64 (sym-addr "acr_dio_q_futex")))
+            (qft i64 (sym-addr "acr_dio_q_futex"))
+            (qcnt i64 (sym-addr "acr_dio_queued"))
+            (rcnt i64 (sym-addr "acr_dio_running"))
+            (bcnt i64 (sym-addr "acr_dio_readers")))
         (while (== 1 1)
           (let ((job i64 0)
+                (prev i64 0)
+                (blk i64 0)
                 (seq i64 0))
             (call-void "rt_spin_lock" qlk)
             (set! job (load i64 (i64->ptr qhd) 0))
+            (while (!= job 0)
+              (set! blk (call "rt_acr_dio_job_blocking" job))
+              (if (or (== blk 0) (< (load-acq i64 (i64->ptr bcnt) 0) 56)) (break))
+              (set! prev job)
+              (set! job (load i64 (i64->ptr job) 0)))
             (if (!= job 0)
               (let ((nxt i64 (load i64 (i64->ptr job) 0)))
                 (store i64 (i64->ptr job) 0 0)
-                (store i64 (i64->ptr qhd) 0 nxt)
-                (if (== nxt 0) (store i64 (i64->ptr qtl) 0 0)))
+                (if (== prev 0)
+                  (store i64 (i64->ptr qhd) 0 nxt)
+                  (store i64 (i64->ptr prev) 0 nxt))
+                (if (== nxt 0) (store i64 (i64->ptr qtl) 0 prev))
+                (store-rel i64 (i64->ptr qcnt) 0 (- (load i64 (i64->ptr qcnt) 0) 1))
+                (xadd i64 (i64->ptr rcnt) 0 1)
+                (if (!= blk 0) (xadd i64 (i64->ptr bcnt) 0 1)))
               (set! seq (load i64 (i64->ptr qft) 0)))
             (call-void "rt_spin_unlock" qlk)
             (if (== job 0)
@@ -192924,6 +193176,8 @@ DY U2 !DY0 xA8w
             (let ((act i64 (load i64 (i64->ptr job) 8)))
               (store-rel i64 (i64->ptr job) 120 -1)
               (call-void "rt_acr_dio_exec_job" job)
+              (xadd i64 (i64->ptr rcnt) 0 -1)
+              (if (!= blk 0) (xadd i64 (i64->ptr bcnt) 0 -1))
               ;; Pin the parked submitter, then hand the stack-pinned job back by publishing done (+120):
               ;; past that store the submitter may return and reuse the job bytes, so never touch job again.
               (xadd i64 (i64->ptr act) 208 1)
@@ -192931,7 +193185,7 @@ DY U2 !DY0 xA8w
               (call-void "rt_acr_wake_from_io" act)
               (call-void "rt_acr_desc_release" act))))))
 
-    ;; Lazily initialize bounded dirty I/O worker pool (ALIEN_ACR_DIRTY_WORKERS, default 2, 1..16).
+    ;; Lazily initialize the base dirty I/O worker pool (ALIEN_ACR_DIRTY_WORKERS, default 2, 1..16).
     (routine "rt_acr_dio_ensure" () -> ()
       (attrs noguard)
       (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_dio_inited")) 0) 0) (ret))
@@ -192943,36 +193197,14 @@ DY U2 !DY0 xA8w
         (let ((nw i64 (call "rt_acr_parse_env_u64"
                         (val->i64 (data "acr_d_env_dirty_workers")) 24 2 1 16))
               (i i64 0))
+          (store-rel i64 (i64->ptr (sym-addr "acr_dio_base")) 0 nw)
           (store-rel i64 (i64->ptr (sym-addr "acr_dio_nworkers")) 0 nw)
           (while (< i nw)
-            (let ((stk i64 (sys mmap 0 524288 3 34 -1 0)))
-              (if (or (<= stk 0) (u> stk -4096))
-                (progn
-                  (call-void "rt_spin_unlock" lk)
-                  (call-void "rt_fatal_str" (data "acr_d_msg_dio_init_err"))
-                  (ret)))
-              (if (< (sys mprotect stk 4096 0) 0)
-                (progn
-                  (sys-void munmap stk 524288)
-                  (call-void "rt_spin_unlock" lk)
-                  (call-void "rt_fatal_str" (data "acr_d_msg_dio_init_err"))
-                  (ret)))
-              (let ((tc i64 (call "rt_w2p_alloc_thread_tc" 0 3 0 (+ stk 65536) 0 0 0)))
-                (if (== tc 0)
-                  (progn
-                    (sys-void munmap stk 524288)
-                    (call-void "rt_spin_unlock" lk)
-                    (call-void "rt_fatal_str" (data "acr_d_msg_dio_init_err"))
-                    (ret)))
-                (let ((tid i64 (call "rt_clone_thread"
-                                 (sym-addr "rt_acr_dio_worker_entry") i (+ stk 524272) tc)))
-                  (if (< tid 0)
-                    (progn
-                      (sys-void munmap tc 131072)
-                      (sys-void munmap stk 524288)
-                      (call-void "rt_spin_unlock" lk)
-                      (call-void "rt_fatal_str" (data "acr_d_msg_dio_init_err"))
-                      (ret))))))
+            (if (!= (call "rt_acr_dio_spawn_worker" i) 0)
+              (progn
+                (call-void "rt_spin_unlock" lk)
+                (call-void "rt_fatal_str" (data "acr_d_msg_dio_init_err"))
+                (ret)))
             (set! i (+ i 1)))
           (store-rel i64 (i64->ptr (sym-addr "acr_dio_inited")) 0 1)
           (call-void "rt_spin_unlock" lk))))
@@ -193009,9 +193241,12 @@ DY U2 !DY0 xA8w
             (progn
               (store i64 (i64->ptr tl) 0 job)
               (store i64 (i64->ptr qtl) 0 job))))
+        (let ((qcnt i64 (sym-addr "acr_dio_queued")))
+          (store-rel i64 (i64->ptr qcnt) 0 (+ (load i64 (i64->ptr qcnt) 0) 1)))
         (xadd i64 (i64->ptr qft) 0 1)
         (call-void "rt_spin_unlock" qlk)
         (sys-void futex qft 129 1 0 0 0))
+      (call-void "rt_acr_dio_maybe_grow")
       (while (!= (load-acq i64 (i64->ptr job) 120) 1)
         (call-void "rt_acr_park_wait_io" act))
       (let ((mlk i64 (+ act 64))
@@ -193705,6 +193940,8 @@ DY U2 !DY0 xA8w
     (list "rt_acr_dio_grow_buf" (list "i64" "i64" "i64" "i64" "i64") (list "i64"))
     (list "rt_acr_dio_wait_fd" (list "i64" "i64" "i64") (list "i64"))
     (list "rt_acr_dio_rl_lookahead" (list "i64" "i64") (list "i64"))
+    (list "rt_acr_dio_stdin_mode" nil (list "i64"))
+    (list "rt_acr_dio_stdin_read1" (list "i64" "i64") (list "i64"))
     (list "rt_acr_dio_rl_poison" (list "i64") nil)
     (list "rt_acr_dio_fd_read_line" (list "i64" "i64" "i64" "i64") nil)
     (list "rt_acr_dio_exec_readdir" (list "i64" "i64") nil)
@@ -193720,6 +193957,9 @@ DY U2 !DY0 xA8w
     (list "rt_acr_dio_exec_proc_read_line" (list "i64") nil)
     (list "rt_acr_dio_exec_proc_wait" (list "i64") nil)
     (list "rt_acr_dio_exec_job" (list "i64") nil)
+    (list "rt_acr_dio_spawn_worker" (list "i64") (list "i64"))
+    (list "rt_acr_dio_maybe_grow" nil nil)
+    (list "rt_acr_dio_job_blocking" (list "i64") (list "i64"))
     (list "rt_acr_dio_worker_entry" (list "i64") nil)
     (list "rt_acr_dio_ensure" nil nil)
     (list "rt_acr_dio_submit_and_wait" (list "i64" "i64") nil)
