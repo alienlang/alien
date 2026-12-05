@@ -696,10 +696,151 @@ typedef struct {
     _Atomic int64_t next;
 } RtAnnAssignCtx;
 
+#if defined(__AVX512F__)
+/* SEQ-order raw distances from 8 queries (stride qstride) to 2 consecutive T16 blocks;
+ * out[r * 32 + 0..31] gets block 0 and block 1 for query r. Non-FMA, bit-identical to rt_ann_t16_raw. */
+static inline void rt_ann_t16_raw_q8_b2(const float *q0, int64_t qstride, const float *blk,
+                                        int64_t d, int metric, float *out) {
+    const float *b0 = blk;
+    const float *b1 = blk + d * 16;
+    const float *q1 = q0 + qstride, *q2 = q0 + 2 * qstride, *q3 = q0 + 3 * qstride;
+    const float *q4 = q0 + 4 * qstride, *q5 = q0 + 5 * qstride, *q6 = q0 + 6 * qstride, *q7 = q0 + 7 * qstride;
+    __m512 a00 = _mm512_setzero_ps(), a01 = _mm512_setzero_ps();
+    __m512 a10 = _mm512_setzero_ps(), a11 = _mm512_setzero_ps();
+    __m512 a20 = _mm512_setzero_ps(), a21 = _mm512_setzero_ps();
+    __m512 a30 = _mm512_setzero_ps(), a31 = _mm512_setzero_ps();
+    __m512 a40 = _mm512_setzero_ps(), a41 = _mm512_setzero_ps();
+    __m512 a50 = _mm512_setzero_ps(), a51 = _mm512_setzero_ps();
+    __m512 a60 = _mm512_setzero_ps(), a61 = _mm512_setzero_ps();
+    __m512 a70 = _mm512_setzero_ps(), a71 = _mm512_setzero_ps();
+    if (metric == RT_ANN_L2) {
+        for (int64_t j = 0; j < d; ++j) {
+            __m512 v0 = _mm512_loadu_ps(b0 + j * 16);
+            __m512 v1 = _mm512_loadu_ps(b1 + j * 16);
+            __m512 w, t0, t1;
+            w = _mm512_set1_ps(q0[j]); t0 = _mm512_sub_ps(w, v0); t1 = _mm512_sub_ps(w, v1);
+            a00 = _mm512_add_ps(a00, _mm512_mul_ps(t0, t0)); a01 = _mm512_add_ps(a01, _mm512_mul_ps(t1, t1));
+            w = _mm512_set1_ps(q1[j]); t0 = _mm512_sub_ps(w, v0); t1 = _mm512_sub_ps(w, v1);
+            a10 = _mm512_add_ps(a10, _mm512_mul_ps(t0, t0)); a11 = _mm512_add_ps(a11, _mm512_mul_ps(t1, t1));
+            w = _mm512_set1_ps(q2[j]); t0 = _mm512_sub_ps(w, v0); t1 = _mm512_sub_ps(w, v1);
+            a20 = _mm512_add_ps(a20, _mm512_mul_ps(t0, t0)); a21 = _mm512_add_ps(a21, _mm512_mul_ps(t1, t1));
+            w = _mm512_set1_ps(q3[j]); t0 = _mm512_sub_ps(w, v0); t1 = _mm512_sub_ps(w, v1);
+            a30 = _mm512_add_ps(a30, _mm512_mul_ps(t0, t0)); a31 = _mm512_add_ps(a31, _mm512_mul_ps(t1, t1));
+            w = _mm512_set1_ps(q4[j]); t0 = _mm512_sub_ps(w, v0); t1 = _mm512_sub_ps(w, v1);
+            a40 = _mm512_add_ps(a40, _mm512_mul_ps(t0, t0)); a41 = _mm512_add_ps(a41, _mm512_mul_ps(t1, t1));
+            w = _mm512_set1_ps(q5[j]); t0 = _mm512_sub_ps(w, v0); t1 = _mm512_sub_ps(w, v1);
+            a50 = _mm512_add_ps(a50, _mm512_mul_ps(t0, t0)); a51 = _mm512_add_ps(a51, _mm512_mul_ps(t1, t1));
+            w = _mm512_set1_ps(q6[j]); t0 = _mm512_sub_ps(w, v0); t1 = _mm512_sub_ps(w, v1);
+            a60 = _mm512_add_ps(a60, _mm512_mul_ps(t0, t0)); a61 = _mm512_add_ps(a61, _mm512_mul_ps(t1, t1));
+            w = _mm512_set1_ps(q7[j]); t0 = _mm512_sub_ps(w, v0); t1 = _mm512_sub_ps(w, v1);
+            a70 = _mm512_add_ps(a70, _mm512_mul_ps(t0, t0)); a71 = _mm512_add_ps(a71, _mm512_mul_ps(t1, t1));
+        }
+    } else {
+        for (int64_t j = 0; j < d; ++j) {
+            __m512 v0 = _mm512_loadu_ps(b0 + j * 16);
+            __m512 v1 = _mm512_loadu_ps(b1 + j * 16);
+            __m512 w;
+            w = _mm512_set1_ps(q0[j]); a00 = _mm512_add_ps(a00, _mm512_mul_ps(w, v0)); a01 = _mm512_add_ps(a01, _mm512_mul_ps(w, v1));
+            w = _mm512_set1_ps(q1[j]); a10 = _mm512_add_ps(a10, _mm512_mul_ps(w, v0)); a11 = _mm512_add_ps(a11, _mm512_mul_ps(w, v1));
+            w = _mm512_set1_ps(q2[j]); a20 = _mm512_add_ps(a20, _mm512_mul_ps(w, v0)); a21 = _mm512_add_ps(a21, _mm512_mul_ps(w, v1));
+            w = _mm512_set1_ps(q3[j]); a30 = _mm512_add_ps(a30, _mm512_mul_ps(w, v0)); a31 = _mm512_add_ps(a31, _mm512_mul_ps(w, v1));
+            w = _mm512_set1_ps(q4[j]); a40 = _mm512_add_ps(a40, _mm512_mul_ps(w, v0)); a41 = _mm512_add_ps(a41, _mm512_mul_ps(w, v1));
+            w = _mm512_set1_ps(q5[j]); a50 = _mm512_add_ps(a50, _mm512_mul_ps(w, v0)); a51 = _mm512_add_ps(a51, _mm512_mul_ps(w, v1));
+            w = _mm512_set1_ps(q6[j]); a60 = _mm512_add_ps(a60, _mm512_mul_ps(w, v0)); a61 = _mm512_add_ps(a61, _mm512_mul_ps(w, v1));
+            w = _mm512_set1_ps(q7[j]); a70 = _mm512_add_ps(a70, _mm512_mul_ps(w, v0)); a71 = _mm512_add_ps(a71, _mm512_mul_ps(w, v1));
+        }
+    }
+    _mm512_storeu_ps(out + 0 * 32,      a00); _mm512_storeu_ps(out + 0 * 32 + 16, a01);
+    _mm512_storeu_ps(out + 1 * 32,      a10); _mm512_storeu_ps(out + 1 * 32 + 16, a11);
+    _mm512_storeu_ps(out + 2 * 32,      a20); _mm512_storeu_ps(out + 2 * 32 + 16, a21);
+    _mm512_storeu_ps(out + 3 * 32,      a30); _mm512_storeu_ps(out + 3 * 32 + 16, a31);
+    _mm512_storeu_ps(out + 4 * 32,      a40); _mm512_storeu_ps(out + 4 * 32 + 16, a41);
+    _mm512_storeu_ps(out + 5 * 32,      a50); _mm512_storeu_ps(out + 5 * 32 + 16, a51);
+    _mm512_storeu_ps(out + 6 * 32,      a60); _mm512_storeu_ps(out + 6 * 32 + 16, a61);
+    _mm512_storeu_ps(out + 7 * 32,      a70); _mm512_storeu_ps(out + 7 * 32 + 16, a71);
+}
+
+/* SEQ-order raw distances from 8 queries (stride qstride) to 1 T16 block; out[r * 16 + 0..15]. */
+static inline void rt_ann_t16_raw_q8_b1(const float *q0, int64_t qstride, const float *b0,
+                                        int64_t d, int metric, float *out) {
+    const float *q1 = q0 + qstride, *q2 = q0 + 2 * qstride, *q3 = q0 + 3 * qstride;
+    const float *q4 = q0 + 4 * qstride, *q5 = q0 + 5 * qstride, *q6 = q0 + 6 * qstride, *q7 = q0 + 7 * qstride;
+    __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps(), a2 = _mm512_setzero_ps(), a3 = _mm512_setzero_ps();
+    __m512 a4 = _mm512_setzero_ps(), a5 = _mm512_setzero_ps(), a6 = _mm512_setzero_ps(), a7 = _mm512_setzero_ps();
+    if (metric == RT_ANN_L2) {
+        for (int64_t j = 0; j < d; ++j) {
+            __m512 v0 = _mm512_loadu_ps(b0 + j * 16);
+            __m512 t;
+            t = _mm512_sub_ps(_mm512_set1_ps(q0[j]), v0); a0 = _mm512_add_ps(a0, _mm512_mul_ps(t, t));
+            t = _mm512_sub_ps(_mm512_set1_ps(q1[j]), v0); a1 = _mm512_add_ps(a1, _mm512_mul_ps(t, t));
+            t = _mm512_sub_ps(_mm512_set1_ps(q2[j]), v0); a2 = _mm512_add_ps(a2, _mm512_mul_ps(t, t));
+            t = _mm512_sub_ps(_mm512_set1_ps(q3[j]), v0); a3 = _mm512_add_ps(a3, _mm512_mul_ps(t, t));
+            t = _mm512_sub_ps(_mm512_set1_ps(q4[j]), v0); a4 = _mm512_add_ps(a4, _mm512_mul_ps(t, t));
+            t = _mm512_sub_ps(_mm512_set1_ps(q5[j]), v0); a5 = _mm512_add_ps(a5, _mm512_mul_ps(t, t));
+            t = _mm512_sub_ps(_mm512_set1_ps(q6[j]), v0); a6 = _mm512_add_ps(a6, _mm512_mul_ps(t, t));
+            t = _mm512_sub_ps(_mm512_set1_ps(q7[j]), v0); a7 = _mm512_add_ps(a7, _mm512_mul_ps(t, t));
+        }
+    } else {
+        for (int64_t j = 0; j < d; ++j) {
+            __m512 v0 = _mm512_loadu_ps(b0 + j * 16);
+            a0 = _mm512_add_ps(a0, _mm512_mul_ps(_mm512_set1_ps(q0[j]), v0));
+            a1 = _mm512_add_ps(a1, _mm512_mul_ps(_mm512_set1_ps(q1[j]), v0));
+            a2 = _mm512_add_ps(a2, _mm512_mul_ps(_mm512_set1_ps(q2[j]), v0));
+            a3 = _mm512_add_ps(a3, _mm512_mul_ps(_mm512_set1_ps(q3[j]), v0));
+            a4 = _mm512_add_ps(a4, _mm512_mul_ps(_mm512_set1_ps(q4[j]), v0));
+            a5 = _mm512_add_ps(a5, _mm512_mul_ps(_mm512_set1_ps(q5[j]), v0));
+            a6 = _mm512_add_ps(a6, _mm512_mul_ps(_mm512_set1_ps(q6[j]), v0));
+            a7 = _mm512_add_ps(a7, _mm512_mul_ps(_mm512_set1_ps(q7[j]), v0));
+        }
+    }
+    _mm512_storeu_ps(out + 0 * 16, a0); _mm512_storeu_ps(out + 1 * 16, a1);
+    _mm512_storeu_ps(out + 2 * 16, a2); _mm512_storeu_ps(out + 3 * 16, a3);
+    _mm512_storeu_ps(out + 4 * 16, a4); _mm512_storeu_ps(out + 5 * 16, a5);
+    _mm512_storeu_ps(out + 6 * 16, a6); _mm512_storeu_ps(out + 7 * 16, a7);
+}
+#endif
+
 /* Returns the index of the best centroid for one point (ties: smaller index). */
 static int32_t rt_ann_best_centroid(const float *xi, const float *ct16, int64_t d, int64_t k, int metric,
                                     float *best_score) {
     int64_t nblk = (k + 15) / 16;
+#if defined(__AVX512F__)
+    __m512 vbest = _mm512_set1_ps(INFINITY);
+    __m512i vidx = _mm512_setzero_si512();
+    const __m512 vsign = _mm512_set1_ps(-0.0f);
+    const __m512i vlanes = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    float tmp[64];
+    for (int64_t b = 0; b < nblk; b += 4) {
+        int nb = (int)((nblk - b) < 4 ? (nblk - b) : 4);
+        rt_ann_t16_raw(xi, ct16 + b * d * 16, d, nb, metric, tmp);
+        for (int u = 0; u < nb; ++u) {
+            int64_t base = (b + u) * 16;
+            int64_t lim = k - base;
+            if (lim <= 0) break;
+            __mmask16 vlim = (lim >= 16) ? (__mmask16)0xFFFFu : (__mmask16)((1u << (unsigned)lim) - 1u);
+            __m512 vs = _mm512_loadu_ps(tmp + u * 16);
+            if (metric != RT_ANN_L2) vs = _mm512_xor_ps(vs, vsign);
+            __mmask16 lt = _mm512_mask_cmp_ps_mask(vlim, vs, vbest, _CMP_LT_OQ);
+            if (lt) {
+                vbest = _mm512_mask_mov_ps(vbest, lt, vs);
+                vidx = _mm512_mask_mov_epi32(vidx, lt, _mm512_add_epi32(_mm512_set1_epi32((int)base), vlanes));
+            }
+        }
+    }
+    float ls[16];
+    int32_t li[16];
+    _mm512_storeu_ps(ls, vbest);
+    _mm512_storeu_si512((void *)li, vidx);
+    float bs = INFINITY;
+    int32_t bc = 0;
+    for (int l = 0; l < 16; ++l) {
+        float s = ls[l];
+        int32_t id = li[l];
+        if (s < bs || (s == bs && id < bc)) { bs = s; bc = id; }
+    }
+    if (best_score) *best_score = bs;
+    return bc;
+#else
     float tmp[64];
     float bs = INFINITY;
     int32_t bc = 0;
@@ -716,7 +857,84 @@ static int32_t rt_ann_best_centroid(const float *xi, const float *ct16, int64_t 
     }
     if (best_score) *best_score = bs;
     return bc;
+#endif
 }
+
+#if defined(__AVX512F__)
+/* Assigns 8 consecutive points (stride xstride) to their nearest centroids in ct16; bit-identical to
+ * 8 calls to rt_ann_best_centroid while reusing each centroid block across all 8 points. */
+static void rt_ann_best_centroid_q8(const float *x0, int64_t xstride, const float *ct16,
+                                    int64_t d, int64_t k, int metric, int32_t out_assign[8]) {
+    int64_t nblk = (k + 15) / 16;
+    __m512 vbest[8];
+    __m512i vidx[8];
+    for (int q = 0; q < 8; ++q) {
+        vbest[q] = _mm512_set1_ps(INFINITY);
+        vidx[q] = _mm512_setzero_si512();
+    }
+    const __m512 vsign = _mm512_set1_ps(-0.0f);
+    const __m512i vlanes = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    float tmp[8 * 32];
+    int64_t b = 0;
+    for (; b + 2 <= nblk; b += 2) {
+        rt_ann_t16_raw_q8_b2(x0, xstride, ct16 + b * d * 16, d, metric, tmp);
+        int64_t base0 = b * 16;
+        int64_t base1 = (b + 1) * 16;
+        int64_t lim1 = k - base1;
+        __mmask16 vlim1 = (lim1 >= 16) ? (__mmask16)0xFFFFu : (__mmask16)((1u << (unsigned)lim1) - 1u);
+        __m512i cidx0 = _mm512_add_epi32(_mm512_set1_epi32((int)base0), vlanes);
+        __m512i cidx1 = _mm512_add_epi32(_mm512_set1_epi32((int)base1), vlanes);
+        for (int q = 0; q < 8; ++q) {
+            __m512 s0 = _mm512_loadu_ps(tmp + q * 32);
+            __m512 s1 = _mm512_loadu_ps(tmp + q * 32 + 16);
+            if (metric != RT_ANN_L2) {
+                s0 = _mm512_xor_ps(s0, vsign);
+                s1 = _mm512_xor_ps(s1, vsign);
+            }
+            __mmask16 lt0 = _mm512_cmp_ps_mask(s0, vbest[q], _CMP_LT_OQ);
+            if (lt0) {
+                vbest[q] = _mm512_mask_mov_ps(vbest[q], lt0, s0);
+                vidx[q] = _mm512_mask_mov_epi32(vidx[q], lt0, cidx0);
+            }
+            __mmask16 lt1 = _mm512_mask_cmp_ps_mask(vlim1, s1, vbest[q], _CMP_LT_OQ);
+            if (lt1) {
+                vbest[q] = _mm512_mask_mov_ps(vbest[q], lt1, s1);
+                vidx[q] = _mm512_mask_mov_epi32(vidx[q], lt1, cidx1);
+            }
+        }
+    }
+    if (b < nblk) {
+        rt_ann_t16_raw_q8_b1(x0, xstride, ct16 + b * d * 16, d, metric, tmp);
+        int64_t base0 = b * 16;
+        int64_t lim0 = k - base0;
+        __mmask16 vlim0 = (lim0 >= 16) ? (__mmask16)0xFFFFu : (__mmask16)((1u << (unsigned)lim0) - 1u);
+        __m512i cidx0 = _mm512_add_epi32(_mm512_set1_epi32((int)base0), vlanes);
+        for (int q = 0; q < 8; ++q) {
+            __m512 s0 = _mm512_loadu_ps(tmp + q * 16);
+            if (metric != RT_ANN_L2) s0 = _mm512_xor_ps(s0, vsign);
+            __mmask16 lt0 = _mm512_mask_cmp_ps_mask(vlim0, s0, vbest[q], _CMP_LT_OQ);
+            if (lt0) {
+                vbest[q] = _mm512_mask_mov_ps(vbest[q], lt0, s0);
+                vidx[q] = _mm512_mask_mov_epi32(vidx[q], lt0, cidx0);
+            }
+        }
+    }
+    for (int q = 0; q < 8; ++q) {
+        float ls[16];
+        int32_t li[16];
+        _mm512_storeu_ps(ls, vbest[q]);
+        _mm512_storeu_si512((void *)li, vidx[q]);
+        float bs = INFINITY;
+        int32_t bc = 0;
+        for (int l = 0; l < 16; ++l) {
+            float s = ls[l];
+            int32_t id = li[l];
+            if (s < bs || (s == bs && id < bc)) { bs = s; bc = id; }
+        }
+        out_assign[q] = bc;
+    }
+}
+#endif
 
 static void rt_ann_assign_worker(void *vctx, int tid, int nthreads) {
     (void)tid; (void)nthreads;
@@ -725,7 +943,13 @@ static void rt_ann_assign_worker(void *vctx, int tid, int nthreads) {
         int64_t i0 = atomic_fetch_add_explicit(&c->next, 64, memory_order_relaxed);
         if (i0 >= c->n) break;
         int64_t i1 = i0 + 64 < c->n ? i0 + 64 : c->n;
-        for (int64_t i = i0; i < i1; ++i) {
+        int64_t i = i0;
+#if defined(__AVX512F__)
+        for (; i + 8 <= i1; i += 8) {
+            rt_ann_best_centroid_q8(c->x + i * c->d, c->d, c->ct16, c->d, c->k, c->metric, c->assign + i);
+        }
+#endif
+        for (; i < i1; ++i) {
             c->assign[i] = rt_ann_best_centroid(c->x + i * c->d, c->ct16, c->d, c->k, c->metric, NULL);
         }
     }
@@ -760,10 +984,18 @@ static void rt_ann_update_worker(void *vctx, int tid, int nthreads) {
         if (cl >= c->k) break;
         int64_t a = c->off[cl], b = c->off[cl + 1];
         if (a == b) continue;
-        for (int64_t j = 0; j < c->d; ++j) acc[j] = 0.0;
+        memset(acc, 0, (size_t)c->d * sizeof(double));
         for (int64_t p = a; p < b; ++p) {
             const float *xi = c->x + c->member[p] * c->d;
-            for (int64_t j = 0; j < c->d; ++j) acc[j] = acc[j] + (double)xi[j];
+            int64_t j = 0;
+#if defined(__AVX512F__)
+            for (; j + 8 <= c->d; j += 8) {
+                __m512d va = _mm512_loadu_pd(acc + j);
+                __m512d vx = _mm512_cvtps_pd(_mm256_loadu_ps(xi + j));
+                _mm512_storeu_pd(acc + j, _mm512_add_pd(va, vx));
+            }
+#endif
+            for (; j < c->d; ++j) acc[j] = acc[j] + (double)xi[j];
         }
         double cnt = (double)(b - a);
         float *ce = c->cent + cl * c->d;
@@ -772,9 +1004,10 @@ static void rt_ann_update_worker(void *vctx, int tid, int nthreads) {
     free(acc);
 }
 
-/* Deterministic k-means; writes k x d centroids into cent. Requires n >= k >= 1. */
-static bool rt_ann_kmeans(RtState *st, const float *x, int64_t n, int64_t d, int64_t k, int iters, uint64_t seed,
-                          int metric, float *cent, char *errcode, char *errbuf, size_t errsz) {
+/* Deterministic k-means; writes k x d centroids into cent. Requires n >= k >= 1.
+ * When parallel is false, runs strictly on the caller thread (safe inside a pool worker). */
+static bool rt_ann_kmeans_ex(RtState *st, const float *x, int64_t n, int64_t d, int64_t k, int iters, uint64_t seed,
+                             int metric, float *cent, bool parallel, char *errcode, char *errbuf, size_t errsz) {
     if (k < 1 || n < k) return rt_ann_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "k-means needs n >= k >= 1 training points");
     int64_t *perm = (int64_t *)malloc((size_t)n * sizeof(int64_t));
     int32_t *assign = (int32_t *)malloc((size_t)n * sizeof(int32_t));
@@ -797,7 +1030,14 @@ static bool rt_ann_kmeans(RtState *st, const float *x, int64_t n, int64_t d, int
     for (int it = 0; it < iters && ok; ++it) {
         float *ct16 = rt_ann_pack_t16(cent, k, d);
         if (!ct16) { ok = false; rt_ann_err(errcode, errbuf, errsz, "ERR_OOM", "OOM in k-means"); break; }
-        rt_ann_assign_all(st, x, n, d, ct16, k, metric, assign);
+        if (parallel) {
+            rt_ann_assign_all(st, x, n, d, ct16, k, metric, assign);
+        } else {
+            RtAnnAssignCtx ac;
+            ac.x = x; ac.n = n; ac.d = d; ac.k = k; ac.ct16 = ct16; ac.metric = metric; ac.assign = assign;
+            atomic_store_explicit(&ac.next, 0, memory_order_relaxed);
+            rt_ann_assign_worker(&ac, 0, 1);
+        }
         free(ct16);
         memset(cnt, 0, (size_t)k * sizeof(int64_t));
         for (int64_t i = 0; i < n; ++i) cnt[assign[i]]++;
@@ -813,8 +1053,12 @@ static bool rt_ann_kmeans(RtState *st, const float *x, int64_t n, int64_t d, int
         uc.x = x; uc.d = d; uc.k = k; uc.off = off; uc.member = perm; uc.cent = cent;
         atomic_store_explicit(&uc.next, 0, memory_order_relaxed);
         atomic_store_explicit(&uc.oom, 0, memory_order_relaxed);
-        int nt = (n * d >= (int64_t)1 << 16) ? rt_ann_threads(st) : 1;
-        rt_pool_run(&st->pool, nt, rt_ann_update_worker, &uc);
+        if (parallel) {
+            int nt = (n * d >= (int64_t)1 << 16) ? rt_ann_threads(st) : 1;
+            rt_pool_run(&st->pool, nt, rt_ann_update_worker, &uc);
+        } else {
+            rt_ann_update_worker(&uc, 0, 1);
+        }
         if (atomic_load(&uc.oom)) { ok = false; rt_ann_err(errcode, errbuf, errsz, "ERR_OOM", "OOM in k-means"); break; }
         /* Empty clusters: split the largest cluster (smallest index on ties), FAISS style. */
         const float eps = 1.0f / 1024.0f;
@@ -839,6 +1083,11 @@ static bool rt_ann_kmeans(RtState *st, const float *x, int64_t n, int64_t d, int
     }
     free(perm); free(assign); free(off); free(cnt);
     return ok;
+}
+
+static bool rt_ann_kmeans(RtState *st, const float *x, int64_t n, int64_t d, int64_t k, int iters, uint64_t seed,
+                          int metric, float *cent, char *errcode, char *errbuf, size_t errsz) {
+    return rt_ann_kmeans_ex(st, x, n, d, k, iters, seed, metric, cent, true, errcode, errbuf, errsz);
 }
 
 /* -------------------------------------------------------------------------
@@ -884,6 +1133,40 @@ static bool rt_ann_list_reserve(RtAnnIndex *ix, RtAnnList *L, int64_t need) {
  * Training
  * ------------------------------------------------------------------------- */
 
+typedef struct {
+    const float *res;
+    int64_t n, d, M, ds;
+    int iters;
+    uint64_t seed;
+    float *cb;
+    _Atomic int64_t next;
+    _Atomic int oom;
+} RtAnnPqTrainCtx;
+
+/* Trains independent PQ subquantizers in parallel without nested pool dispatches; each subquantizer
+ * runs deterministic single-threaded k-means, producing bit-identical codebooks for any thread count. */
+static void rt_ann_pq_train_worker(void *vctx, int tid, int nthreads) {
+    (void)tid; (void)nthreads;
+    RtAnnPqTrainCtx *c = (RtAnnPqTrainCtx *)vctx;
+    float *sub = (float *)malloc((size_t)c->n * (size_t)c->ds * sizeof(float));
+    if (!sub) { atomic_store(&c->oom, 1); return; }
+    char ec[32], eb[64];
+    for (;;) {
+        int64_t m = atomic_fetch_add_explicit(&c->next, 1, memory_order_relaxed);
+        if (m >= c->M || atomic_load_explicit(&c->oom, memory_order_relaxed)) break;
+        for (int64_t i = 0; i < c->n; ++i) {
+            memcpy(sub + i * c->ds, c->res + i * c->d + m * c->ds, (size_t)c->ds * sizeof(float));
+        }
+        if (!rt_ann_kmeans_ex(NULL, sub, c->n, c->ds, RT_ANN_PQ_KSUB, c->iters,
+                              c->seed + 1u + (uint64_t)m, RT_ANN_L2,
+                              c->cb + m * RT_ANN_PQ_KSUB * c->ds, false, ec, eb, sizeof(eb))) {
+            atomic_store(&c->oom, 1);
+            break;
+        }
+    }
+    free(sub);
+}
+
 static bool rt_ann_train_pq(RtState *st, const RtAnnIndex *ix, const float *cent, const float *ct16,
                             const float *x, int64_t n, float **out_cb, float **out_cbt,
                             char *errcode, char *errbuf, size_t errsz) {
@@ -891,28 +1174,55 @@ static bool rt_ann_train_pq(RtState *st, const RtAnnIndex *ix, const float *cent
     if (n < RT_ANN_PQ_KSUB) return rt_ann_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "IVF-PQ training needs n >= 256");
     int32_t *assign = (int32_t *)malloc((size_t)n * sizeof(int32_t));
     float *res = (float *)malloc((size_t)n * (size_t)d * sizeof(float));
-    float *sub = (float *)malloc((size_t)n * (size_t)ds * sizeof(float));
     float *cb = (float *)malloc((size_t)M * RT_ANN_PQ_KSUB * (size_t)ds * sizeof(float));
-    if (!assign || !res || !sub || !cb) {
-        free(assign); free(res); free(sub); free(cb);
+    if (!assign || !res || !cb) {
+        free(assign); free(res); free(cb);
         return rt_ann_err(errcode, errbuf, errsz, "ERR_OOM", "OOM in PQ training");
     }
     rt_ann_assign_all(st, x, n, d, ct16, ix->nlist, ix->metric, assign);
     for (int64_t i = 0; i < n; ++i) {
         const float *c = cent + (int64_t)assign[i] * d;
-        for (int64_t j = 0; j < d; ++j) res[i * d + j] = x[i * d + j] - c[j];
+        const float *xi = x + i * d;
+        float *ri = res + i * d;
+        int64_t j = 0;
+#if defined(__AVX512F__)
+        for (; j + 16 <= d; j += 16) {
+            _mm512_storeu_ps(ri + j, _mm512_sub_ps(_mm512_loadu_ps(xi + j), _mm512_loadu_ps(c + j)));
+        }
+#endif
+        for (; j < d; ++j) ri[j] = xi[j] - c[j];
     }
+    free(assign);
     if (!rt_ann_check_finite(res, n * d)) {
-        free(assign); free(res); free(sub); free(cb);
+        free(res); free(cb);
         return rt_ann_err(errcode, errbuf, errsz, "ERR_RANGE", "IVF-PQ residuals overflow f32 (|x - centroid| > FLT_MAX)");
     }
     bool ok = true;
-    for (int64_t m = 0; m < M && ok; ++m) {
-        for (int64_t i = 0; i < n; ++i) memcpy(sub + i * ds, res + i * d + m * ds, (size_t)ds * sizeof(float));
-        ok = rt_ann_kmeans(st, sub, n, ds, RT_ANN_PQ_KSUB, ix->iters, ix->seed + 1u + (uint64_t)m, RT_ANN_L2,
-                           cb + m * RT_ANN_PQ_KSUB * ds, errcode, errbuf, errsz);
+    int nt = rt_ann_threads(st);
+    int nt_pq = (nt < (int)M) ? nt : (int)M;
+    if (nt_pq > 16) nt_pq = 16;
+    if (nt_pq >= 2 && (size_t)n * (size_t)ds * sizeof(float) <= (32u << 20)) {
+        RtAnnPqTrainCtx pc;
+        pc.res = res; pc.n = n; pc.d = d; pc.M = M; pc.ds = ds;
+        pc.iters = ix->iters; pc.seed = ix->seed; pc.cb = cb;
+        atomic_store_explicit(&pc.next, 0, memory_order_relaxed);
+        atomic_store_explicit(&pc.oom, 0, memory_order_relaxed);
+        rt_pool_run(&st->pool, nt_pq, rt_ann_pq_train_worker, &pc);
+        if (atomic_load(&pc.oom)) {
+            ok = false;
+            rt_ann_err(errcode, errbuf, errsz, "ERR_OOM", "OOM in PQ training");
+        }
+    } else {
+        float *sub = (float *)malloc((size_t)n * (size_t)ds * sizeof(float));
+        if (!sub) { free(res); free(cb); return rt_ann_err(errcode, errbuf, errsz, "ERR_OOM", "OOM in PQ training"); }
+        for (int64_t m = 0; m < M && ok; ++m) {
+            for (int64_t i = 0; i < n; ++i) memcpy(sub + i * ds, res + i * d + m * ds, (size_t)ds * sizeof(float));
+            ok = rt_ann_kmeans(st, sub, n, ds, RT_ANN_PQ_KSUB, ix->iters, ix->seed + 1u + (uint64_t)m, RT_ANN_L2,
+                               cb + m * RT_ANN_PQ_KSUB * ds, errcode, errbuf, errsz);
+        }
+        free(sub);
     }
-    free(assign); free(res); free(sub);
+    free(res);
     if (!ok) { free(cb); return false; }
     float *cbt = (float *)malloc((size_t)M * RT_ANN_PQ_KSUB * (size_t)ds * sizeof(float));
     if (!cbt) { free(cb); return rt_ann_err(errcode, errbuf, errsz, "ERR_OOM", "OOM in PQ training"); }
@@ -1534,13 +1844,36 @@ static void rt_ann_encode_worker(void *vctx, int tid, int nthreads) {
     RtAnnEncodeCtx *c = (RtAnnEncodeCtx *)vctx;
     RtAnnIndex *ix = c->ix;
     int64_t d = ix->d, M = ix->pq_m, ds = ix->pq_dsub;
-    float *res = (float *)malloc((size_t)d * sizeof(float));
+    float *res = (float *)malloc((size_t)8u * (size_t)d * sizeof(float));
     if (!res) { atomic_store(&c->oom, 1); return; }
     for (;;) {
         int64_t i0 = atomic_fetch_add_explicit(&c->next, 32, memory_order_relaxed);
         if (i0 >= c->n) break;
         int64_t i1 = i0 + 32 < c->n ? i0 + 32 : c->n;
-        for (int64_t i = i0; i < i1; ++i) {
+        int64_t i = i0;
+#if defined(__AVX512F__)
+        for (; i + 8 <= i1; i += 8) {
+            rt_ann_best_centroid_q8(c->x + i * d, d, ix->cent_t16, d, ix->nlist, ix->metric, c->assign + i);
+            if (ix->type != RT_ANN_IVF_PQ) continue;
+            for (int q = 0; q < 8; ++q) {
+                const float *xi = c->x + (i + q) * d;
+                const float *ce = ix->centroids + (int64_t)c->assign[i + q] * d;
+                float *rq = res + (int64_t)q * d;
+                int64_t j = 0;
+                for (; j + 16 <= d; j += 16) {
+                    _mm512_storeu_ps(rq + j, _mm512_sub_ps(_mm512_loadu_ps(xi + j), _mm512_loadu_ps(ce + j)));
+                }
+                for (; j < d; ++j) rq[j] = xi[j] - ce[j];
+            }
+            for (int64_t m = 0; m < M; ++m) {
+                int32_t c8[8];
+                rt_ann_best_centroid_q8(res + m * ds, d, ix->cb_t16 + m * RT_ANN_PQ_KSUB * ds,
+                                        ds, RT_ANN_PQ_KSUB, RT_ANN_L2, c8);
+                for (int q = 0; q < 8; ++q) c->codes[(i + q) * M + m] = (uint8_t)c8[q];
+            }
+        }
+#endif
+        for (; i < i1; ++i) {
             const float *xi = c->x + i * d;
             int32_t a = rt_ann_best_centroid(xi, ix->cent_t16, d, ix->nlist, ix->metric, NULL);
             c->assign[i] = a;
