@@ -1,0 +1,710 @@
+;;; bench/ml/cpu_recsys/bench_serve_v2.aln -- Reproducible interleaved CPU RecSys Serving v2 benchmarks.
+;;;
+;;; Covers:
+;;;   1. Model-compute interleaved baselines (B in {1, 32, 256}, matched threads):
+;;;      Alien v1 legacy (per-table EMBEDDING_BAG) vs Alien v2 FP32 (TBE PLAN_RUN) vs Alien v2 INT8
+;;;      (TBE_QUANT_FWD + QGEMM) vs PyTorch eager vs TorchScript vs ONNX Runtime 1.32 CPU,
+;;;      on both 26x4096 D=32 and 26x1M D=32 (3.33 GB FP32 / 1.04 GB INT8) DLRM bundles,
+;;;      with max |logit diff| parity verified in the same run.
+;;;   2. Live in-server RPC latency (SHM vs AF_UNIX) interleaved across 9 reps x 500 PINGs.
+;;;   3. End-to-end server throughput & latency on 26x4096 DLRM:
+;;;      3a interleaves BASE, W=1, and W=4; 3b sweeps W in {1, 4, 8, 16} across both dtypes and formats.
+;;;   4. End-to-end server throughput & latency on large 26x1M DLRM:
+;;;      workers in {1, 4} x {fp32, int8} x {json, binary} (interleaved >= 7 reps within each worker count).
+;;;
+;;; Use Part 3a for worker-count comparisons. Parts 3b and 4 interleave dtype and format within
+;;; each worker count; comparing separate counts on a shared host can mistake load changes for scaling.
+;;;
+;;; Set ALIEN_BASE_SERVE_BIN to a server built with the cd781bb8 compiler and libraries.
+;;; Set ALIEN_SERVE_AB_ONLY=1 to run Part 3a alone (plus the in-server RPC check).
+;;; ALIEN_SERVE_BENCH_DIR overrides the output directory; ALIEN_SERVE_BENCH_PYTHON selects the reference interpreter.
+;;; Run:
+;;;   systemd-run --user --scope --quiet -p MemoryMax=32G -- \
+;;;     build/alien -O2 --lib-dir lib --file bench/ml/cpu_recsys/bench_serve_v2.aln --run main
+
+(import exp.str :as strx)
+(import exp.sh :as sh)
+(import exp.sjson :as sjson)
+(import exp.ml.runtime :as rt)
+(import exp.ml.recsys_serve :as rs)
+(import exp.ml.serve_quant :as sq)
+
+;; ---------------------------------------------------------------------------
+;; Statistics, Formatting & Assertion Helpers
+;; ---------------------------------------------------------------------------
+
+;; Asserts cond-val is truthy or raises an error.
+(def- assert-true ((name str) (cond-val bool)) -> bool
+  (if cond-val t (error (cat "BENCH ASSERT FAILED: " name))))
+
+;; Asserts res is (ok . val) and returns val.
+(def- assert-ok ((name str) (res (pair sym any))) -> any
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "BENCH ASSERT FAILED in " name ": " (format-sexp res)))))
+
+;; Returns |x| for f64.
+(def- abs-f64 ((x f64)) -> f64
+  (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Converts JSON integer or f64 to f64.
+(def- jnum ((v any)) -> f64
+  (if (f64p v) v (f64 v)))
+
+;; Inserts v into an ascending-sorted f64 list.
+(def- insert-f64 ((v f64) (xs (list f64))) -> (list f64)
+  (cond
+    ((null xs) (list v))
+    ((not (f64> v (car xs))) (cons v xs))
+    (t (cons (car xs) (insert-f64 v (cdr xs))))))
+
+;; Sorts a list of f64 values ascending.
+(def- sort-f64 ((xs (list f64))) -> (list f64)
+  (if (null xs) nil (insert-f64 (car xs) (sort-f64 (cdr xs)))))
+
+;; Returns 0-based idx element of a non-empty f64 list.
+(def- nth-f64 ((xs (list f64)) (idx i64)) -> f64
+  (if (fx<= idx 0) (car xs) (nth-f64 (cdr xs) (fx- idx 1))))
+
+;; Computes nearest-rank percentile p in [0, 1] from sorted f64 list.
+(def- pct-f64 ((sorted (list f64)) (p f64)) -> f64
+  (let* ((n (len sorted))
+         (raw (f64->int (f64* p (f64 (fx- n 1)))))
+         (idx (cond ((fx< raw 0) 0) ((fx>= raw n) (fx- n 1)) (t raw))))
+    (nth-f64 sorted idx)))
+
+;; Computes #(p10 median p90) from an unsorted list of f64 samples.
+(def- stats-p10-med-p90 ((xs (list f64))) -> (tuple f64 f64 f64)
+  (if (null xs)
+    (vec 0.0 0.0 0.0)
+    (let ((s (sort-f64 xs)))
+      (vec (pct-f64 s 0.1) (pct-f64 s 0.5) (pct-f64 s 0.9)))))
+
+;; Formats f64 with 3 decimal places.
+(def- fmt3 ((x f64)) -> str
+  (let* ((neg (f64< x 0.0))
+         (ax (if neg (f64- 0.0 x) x))
+         (sc (f64->int (f64+ (f64* ax 1000.0) 0.5)))
+         (w (fx/ sc 1000))
+         (f (fxmod sc 1000))
+         (fs (cond
+               ((fx< f 10) (cat "00" (str f)))
+               ((fx< f 100) (cat "0" (str f)))
+               (t (str f)))))
+    (cat (if neg "-" "") (str w) "." fs)))
+
+;; Formats f64 with 1 decimal place.
+(def- fmt1 ((x f64)) -> str
+  (let* ((neg (f64< x 0.0))
+         (ax (if neg (f64- 0.0 x) x))
+         (sc (f64->int (f64+ (f64* ax 10.0) 0.5)))
+         (w (fx/ sc 10))
+         (f (fxmod sc 10)))
+    (cat (if neg "-" "") (str w) "." (str f))))
+
+;; Converts a JSON numeric vector into (list f64).
+(def- vec-to-f64-list ((v (vec any)) (i i64) (n i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n)
+    (reverse acc)
+    (vec-to-f64-list v (fx+ i 1) n (cons (jnum (at v i)) acc))))
+
+;; Parses a whitespace-separated list of float strings into (list f64) via sjson/decode.
+(def- parse-f64-toks ((toks (list str)) (acc (list f64))) -> (list f64)
+  (if (null toks)
+    acc
+    (let* ((arr-str (cat "[" (string-join toks ",") "]"))
+           (v (assert-ok "parse-f64-toks sjson" (sjson/decode arr-str))))
+      (vec-to-f64-list v 0 (len v) nil))))
+
+;; Computes max |a - b| across two equal-length f64 lists.
+(def- max-diff-f64 ((a (list f64)) (b (list f64)) (mx f64)) -> f64
+  (if (or (null a) (null b))
+    mx
+    (let ((d (abs-f64 (f64- (car a) (car b)))))
+      (max-diff-f64 (cdr a) (cdr b) (if (f64> d mx) d mx)))))
+
+;; ---------------------------------------------------------------------------
+;; Deterministic Batch Builder (Identical Formula to bench_serve_ref.py)
+;; ---------------------------------------------------------------------------
+
+;; Generates deterministic dense features [13] for sample b.
+(def- gen-dense-row ((b i64) (j i64) (acc (list f64))) -> (list f64)
+  (if (fx>= j 13)
+    (reverse acc)
+    (let* ((k (fxmod (fx+ (fx* b 31) (fx* j 17)) 41))
+           (v (f64* (f64 (fx- k 20)) 0.05)))
+      (gen-dense-row b (fx+ j 1) (cons v acc)))))
+
+;; Generates deterministic 2-element sparse bag for sample b, table t.
+(def- gen-sparse-bag ((b i64) (tidx i64) (vocab i64)) -> (list i64)
+  (let ((i0 (fxmod (fx+ (fx* b 131) (fx* tidx 37)) vocab))
+        (i1 (fxmod (fx+ (fx* b 131) (fx+ (fx* tidx 37) 19)) vocab)))
+    (list i0 i1)))
+
+;; Generates all 26 sparse bags for sample b.
+(def- gen-sparse-row ((b i64) (tidx i64) (vocab i64) (acc (list (list i64)))) -> (list (list i64))
+  (if (fx>= tidx 26)
+    (reverse acc)
+    (gen-sparse-row b (fx+ tidx 1) vocab (cons (gen-sparse-bag b tidx vocab) acc))))
+
+;; Builds a CoalescedBatch of B deterministic DLRM items matching bench_serve_ref.py.
+(def- make-det-batch-loop ((b i64) (batch-sz i64) (vocab i64)
+                           (acc (list rs/PredictItem))) -> rs/CoalescedBatch
+  (if (fx>= b batch-sz)
+    (rs/coalesce-predict-requests (list (rs/make-predictrequest (reverse acc) "")) 13 26)
+    (let ((it (rs/make-predictitem (gen-dense-row b 0 nil) (gen-sparse-row b 0 vocab nil))))
+      (make-det-batch-loop (fx+ b 1) batch-sz vocab (cons it acc)))))
+
+;; ---------------------------------------------------------------------------
+;; Interactive Reference Python Process Helper (PyTorch / TorchScript / ORT)
+;; ---------------------------------------------------------------------------
+
+;; Sends one command line to the resident bench_serve_ref.py process and reads its reply line.
+(def- py-cmd! ((ph i64) (cmd str)) -> str (!exec)
+  (proc-write ph (cat cmd "\n"))
+  (let ((ln (proc-read-line ph)))
+    (if (null ln)
+      (error (cat "bench_serve_ref.py EOF on command: " cmd))
+      (strx/trim ln))))
+
+;; Executes one timed engine repetition in bench_serve_ref.py, returning ms/batch as f64.
+(def- py-run-ms! ((ph i64) (engine str) (batch-sz i64) (iters i64)) -> f64 (!exec)
+  (let ((resp (py-cmd! ph (cat "RUN " engine " " (str batch-sz) " " (str iters)))))
+    (if (not (strx/starts-with resp "OK "))
+      (error (cat "py-run-ms! failed: " resp))
+      (let ((ns (strx/parse-int-strict (sub resp 3 (len resp)))))
+        (assert-true "valid ns from python" (not (null ns)))
+        (f64/ (f64 ns) (f64* (f64 iters) 1000000.0))))))
+
+;; Fetches reference logits from bench_serve_ref.py for parity verification.
+(def- py-logits! ((ph i64) (engine str) (batch-sz i64)) -> (list f64) (!exec)
+  (let ((resp (py-cmd! ph (cat "LOGITS " engine " " (str batch-sz)))))
+    (if (not (strx/starts-with resp "OK "))
+      (error (cat "py-logits! failed: " resp))
+      (parse-f64-toks (strx/split-ws (sub resp 3 (len resp))) nil))))
+
+;; ---------------------------------------------------------------------------
+;; Part 1: Interleaved Model-Compute Benchmark (Alien vs PT Eager / TS / ORT)
+;; ---------------------------------------------------------------------------
+
+;; Runs iters repetitions of Alien eval-dlrm-batch-rt! and returns (ms-per-batch . updated-handle).
+(def- alien-run-ms-loop! ((sess rt/RtSession) (h sq/QuantDlrmHandle) (cb rs/CoalescedBatch)
+                          (max-b i64) (legacy-p bool) (i i64) (iters i64)) -> sq/QuantDlrmHandle (!io !fs !fs-ro !net !try)
+  (if (fx>= i iters)
+    h
+    (let ((r (if legacy-p
+               (assert-ok "alien legacy eval" (sq/eval-dlrm-legacy-batch-rt! sess h cb max-b))
+               (assert-ok "alien v2 eval" (sq/eval-dlrm-batch-rt! sess h cb max-b)))))
+      (alien-run-ms-loop! sess (cdr r) cb max-b legacy-p (fx+ i 1) iters))))
+
+;; Times iters evaluations on Alien runtime and returns (ms-per-batch . updated-handle).
+(def- alien-timed-ms! ((sess rt/RtSession) (h sq/QuantDlrmHandle) (cb rs/CoalescedBatch)
+                       (max-b i64) (legacy-p bool) (iters i64)) -> (pair f64 sq/QuantDlrmHandle) (!io !fs !fs-ro !net !try)
+  (let* ((t0 (sys-time-ns))
+         (h2 (alien-run-ms-loop! sess h cb max-b legacy-p 0 iters))
+         (dt (- (sys-time-ns) t0)))
+    (cons (f64/ (f64 dt) (f64* (f64 iters) 1000000.0)) h2)))
+
+;; Runs interleaved round-by-round timing across all compute engines for batch-sz.
+(def- interleave-compute-loop! ((sess rt/RtSession) (py-ph i64)
+                                (h-fp sq/QuantDlrmHandle) (h-q8 sq/QuantDlrmHandle)
+                                (h-leg (? sq/QuantDlrmHandle))
+                                (cb rs/CoalescedBatch) (batch-sz i64) (iters i64)
+                                (rep i64) (warmup i64) (total-reps i64)
+                                (s-fp (list f64)) (s-q8 (list f64)) (s-leg (list f64))
+                                (s-pt (list f64)) (s-ts (list f64)) (s-ort (list f64)))
+                               -> (list any) (!io !fs !fs-ro !net !exec !try)
+  (if (fx>= rep total-reps)
+    (list h-fp h-q8 h-leg s-fp s-q8 s-leg s-pt s-ts s-ort)
+    (let* ((r-fp (alien-timed-ms! sess h-fp cb batch-sz nil iters))
+           (r-q8 (alien-timed-ms! sess h-q8 cb batch-sz nil iters))
+           (r-leg (if (null h-leg) nil (alien-timed-ms! sess h-leg cb batch-sz t iters)))
+           (t-pt (py-run-ms! py-ph "eager" batch-sz iters))
+           (t-ts (py-run-ms! py-ph "torchscript" batch-sz iters))
+           (t-ort (py-run-ms! py-ph "ort" batch-sz iters))
+           (keep (fx>= rep warmup))
+           (h-fp2 (cdr r-fp))
+           (h-q82 (cdr r-q8))
+           (h-leg2 (if (null r-leg) nil (cdr r-leg))))
+      (interleave-compute-loop! sess py-ph h-fp2 h-q82 h-leg2 cb batch-sz iters
+                                (fx+ rep 1) warmup total-reps
+                                (if keep (cons (car r-fp) s-fp) s-fp)
+                                (if keep (cons (car r-q8) s-q8) s-q8)
+                                (if (and keep (not (null r-leg))) (cons (car r-leg) s-leg) s-leg)
+                                (if keep (cons t-pt s-pt) s-pt)
+                                (if keep (cons t-ts s-ts) s-ts)
+                                (if keep (cons t-ort s-ort) s-ort)))))
+
+;; Prints one Markdown row for model-compute latency (median [p10..p90] ms).
+(def- print-compute-row ((label str) (b i64) (eng str) (samples (list f64))
+                         (parity-str str)) -> bool !io
+  (let ((st (stats-p10-med-p90 samples)))
+    (print (cat "| " label " | B=" (str b) " | " eng " | "
+                (fmt3 (at st 1)) " ms | " (fmt3 (at st 0)) " .. " (fmt3 (at st 2))
+                " ms | " parity-str " |"))
+    t))
+
+;; Creates a small executable shell wrapper that exports ALIEN_ML_THREADS=<threads> before execing rt-bin.
+(def- make-rt-threads-wrapper! ((scr str) (rt-bin str) (threads i64)) -> str (!fs !exec !try)
+  (let ((wpath (sh/path-join scr (cat "rt_t" (str threads) ".sh"))))
+    (write-file wpath (cat "#!/bin/sh\nexport ALIEN_ML_THREADS=" (str threads) "\nexec \"" rt-bin "\" \"$@\"\n"))
+    (let ((rc (sh/exec-cmd (list "chmod" "+x" wpath) "")))
+      (assert-true (cat "chmod wrapper failed: " (at rc 2)) (fx= (at rc 0) 0))
+      wpath)))
+
+;; Benchmarks one bundle variant across B in {1, 32, 256} with matched threads and parity verification.
+(def- bench-model-compute-variant! ((label str) (scr str) (rt-bin str) (py-bin str) (bdir str)
+                                    (onnx-dir str) (vocab i64) (threads i64)
+                                    (run-legacy bool)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((rt-wrap (make-rt-threads-wrapper! scr rt-bin threads))
+         ;; Start resident Python reference process
+         (py-ph (proc-spawn (list py-bin "bench/ml/cpu_recsys/bench_serve_ref.py" "serve-bench"
+                                  "--bundle-dir" bdir "--threads" (str threads) "--onnx-dir" onnx-dir)))
+         (rdy (proc-read-line py-ph))
+         (_rdy (assert-true (cat "python REF_READY, got " (str rdy))
+                            (and (stringp rdy) (equal (strx/trim rdy) "REF_READY"))))
+         ;; Start Alien daemon with identical ALIEN_ML_THREADS and verify via INFO cpu_threads.
+         (sess (assert-ok "start alien rt" (rt/rt-start rt-wrap "cpu")))
+         (info0 (assert-ok "rt-info thread check" (rt/rt-info sess)))
+         (eff-thr (map-get-or info0 "cpu_threads" ""))
+         (_tchk (assert-true (cat "daemon cpu_threads must equal " (str threads) ", got " eff-thr)
+                             (equal eff-thr (str threads)))))
+    (print (cat "\n### Model-Compute Interleaved Baselines: " label
+                " (matched T=" eff-thr " threads verified via daemon INFO, 3 warmup + 9 interleaved reps)"))
+    (print "| Variant | Batch | Engine | Median (ms/batch) | p10..p90 (ms) | Max |logit diff| vs PT Eager |")
+    (print "|---|---|---|---|---|---|")
+    (let* ((tr (xa-try
+                 (lambda ()
+                   (let* ((h-fp0 (assert-ok "load fp32" (sq/load-dlrm-bundle-rt! sess bdir 'none)))
+                          (h-q80 (assert-ok "load int8" (sq/load-dlrm-bundle-rt! sess bdir 'int8)))
+                          (h-leg0 (if run-legacy (assert-ok "load legacy" (sq/load-dlrm-bundle-rt! sess bdir 'legacy-fp32)) nil))
+                          (fp-mb (f64/ (f64 (sq/quantdlrmhandle-active-bytes h-fp0)) 1048576.0))
+                          (q8-mb (f64/ (f64 (sq/quantdlrmhandle-active-bytes h-q80)) 1048576.0)))
+                     (print (cat "<!-- Measured daemon active_bytes: FP32=" (fmt1 fp-mb) " MiB, INT8=" (fmt1 q8-mb)
+                                 " MiB (" (fmt1 (f64/ fp-mb q8-mb)) "x reduction) -->"))
+                     (bench-batches-loop! label sess py-ph h-fp0 h-q80 h-leg0 vocab
+                                          (list (cons 1 20) (cons 32 10) (cons 256 5)))
+                     t))))
+           (_q (xa-try (lambda () (proc-write py-ph "QUIT\n"))))
+           (_pw (xa-try (lambda () (proc-wait py-ph))))
+           (_st (rt/rt-stop sess)))
+      (if (eq (at tr 0) 'ok) t (error (cat "bench-model-compute failed: " (str (at tr 1))))))))
+
+;; Loops over (batch-sz . iters) pairs running parity checks and interleaved compute benchmarks.
+(def- bench-batches-loop! ((label str) (sess rt/RtSession) (py-ph i64)
+                          (h-fp sq/QuantDlrmHandle) (h-q8 sq/QuantDlrmHandle)
+                          (h-leg (? sq/QuantDlrmHandle)) (vocab i64)
+                          (pairs (list (pair i64 i64)))) -> bool (!io !fs !fs-ro !net !exec !try)
+  (if (null pairs)
+    (progn
+      (sq/free-dlrm-bundle-rt! sess h-fp)
+      (sq/free-dlrm-bundle-rt! sess h-q8)
+      (if (not (null h-leg)) (sq/free-dlrm-bundle-rt! sess h-leg) nil)
+      t)
+    (let* ((bs (car (car pairs)))
+           (iters (cdr (car pairs)))
+           (cb (make-det-batch-loop 0 bs vocab nil))
+           ;; Parity check before/with timing on exact same inputs
+           (pt-lg (py-logits! py-ph "eager" bs))
+           (ts-lg (py-logits! py-ph "torchscript" bs))
+           (ort-lg (py-logits! py-ph "ort" bs))
+           (rfp (assert-ok "parity fp32" (sq/eval-dlrm-batch-rt! sess h-fp cb bs)))
+           (rq8 (assert-ok "parity int8" (sq/eval-dlrm-batch-rt! sess h-q8 cb bs)))
+           (rleg (if (null h-leg) nil (assert-ok "parity legacy" (sq/eval-dlrm-legacy-batch-rt! sess h-leg cb bs))))
+           (d-fp (max-diff-f64 pt-lg (car rfp) 0.0))
+           (d-q8 (max-diff-f64 pt-lg (car rq8) 0.0))
+           (d-ts (max-diff-f64 pt-lg ts-lg 0.0))
+           (d-ort (max-diff-f64 pt-lg ort-lg 0.0))
+           (d-leg (if (null rleg) 0.0 (max-diff-f64 pt-lg (car rleg) 0.0)))
+           (_chk1 (assert-true (cat "FP32 parity < 1e-4, got " (fmt3 d-fp)) (f64< d-fp 0.0001)))
+           (_chk2 (assert-true (cat "INT8 parity < 0.05, got " (fmt3 d-q8)) (f64< d-q8 0.05)))
+           (res (interleave-compute-loop! sess py-ph (cdr rfp) (cdr rq8)
+                                          (if (null rleg) nil (cdr rleg))
+                                          cb bs iters 0 3 12 nil nil nil nil nil nil)))
+      (print-compute-row label bs "Alien v2 FP32 (TBE+SHM)" (nth 3 res) (fmt3 d-fp))
+      (print-compute-row label bs "Alien v2 INT8 (TBE_Q+QGEMM)" (nth 4 res) (fmt3 d-q8))
+      (if (not (null (nth 2 res)))
+        (print-compute-row label bs "Alien v1 Legacy FP32 (EB)" (nth 5 res) (fmt3 d-leg))
+        nil)
+      (print-compute-row label bs "PyTorch 2.5.1 Eager" (nth 6 res) "0.000 (ref)")
+      (print-compute-row label bs "PyTorch TorchScript" (nth 7 res) (fmt3 d-ts))
+      (print-compute-row label bs "ONNX Runtime 1.32 CPU" (nth 8 res) (fmt3 d-ort))
+      (bench-batches-loop! label sess py-ph (nth 0 res) (nth 1 res) (nth 2 res) vocab (cdr pairs)))))
+
+;; ---------------------------------------------------------------------------
+;; Server Launch, HTTP GET Helper, & Parts 2-4 Live Server Benchmarks
+;; ---------------------------------------------------------------------------
+
+;; Minimal ACR HTTP GET/POST helper source for /v1/bench-rpc and /v1/shutdown.
+(def- mini-http-source () -> str
+  (bytes-concat
+    (list
+      "(import acr_http :as http)\n"
+      "(import exp.str :as strx)\n"
+      "(def xa-cli-main () -> i64 (!io !actors)\n"
+      "  (let* ((args (cdr (sys-argv)))\n"
+      "         (port (strx/parse-int-strict (nth 0 args)))\n"
+      "         (method (nth 1 args))\n"
+      "         (path (nth 2 args))\n"
+      "         (body (if (fx> (len args) 3) (nth 3 args) \"\"))\n"
+      "         (r (if (equal method \"GET\")\n"
+      "              (http/acr-http-get \"127.0.0.1\" port path)\n"
+      "              (http/acr-http-post \"127.0.0.1\" port path (map \"content-type\" \"application/json\") body))))\n"
+      "    (if (or (null r) (not (fx= (get r ':status) 200))) 2 (progn (print (get r ':body)) 0))))\n")))
+
+;; Polls port-file until server writes its bound port (timeout ~60s for 26x1M multi-worker load).
+(def- wait-port! ((pfile str) (tries i64)) -> i64 (!fs-ro !exec !try)
+  (cond
+    ((fx<= tries 0)
+     (error (cat "timed out waiting for server port file: " pfile)))
+    ((sh/file-p pfile)
+     (let ((p (strx/parse-int-strict (strx/trim (read-file pfile)))))
+       (if (and (not (null p)) (fx> p 0))
+         p
+         (progn (sh/exec-cmd (list "sleep" "0.1") "") (wait-port! pfile (fx- tries 1))))))
+    (t
+     (progn (sh/exec-cmd (list "sleep" "0.1") "") (wait-port! pfile (fx- tries 1))))))
+
+;; Launches serve_recsys with env overrides and returns (proc-handle . port).
+(def- launch-srv! ((srv-bin str) (pfile str) (acr-workers i64) (cli-args (list str))) -> (pair i64 i64) (!fs !fs-ro !exec !try)
+  (if (sh/file-p pfile) (xa-try (lambda () (sys-unlink pfile))) nil)
+  (let* ((env-bin (sh/sys-which "env"))
+         (argv (cons env-bin
+                 (cons (cat "ALIEN_ACR_WORKERS=" (str acr-workers))
+                   (cons srv-bin (append cli-args (list "--port" "0" "--port-file" pfile))))))
+         (ph (proc-spawn argv))
+         (port (wait-port! pfile 2400)))
+    (cons ph port)))
+
+;; Stops a live serve_recsys process via /v1/shutdown.
+(def- shutdown-srv! ((mini-http str) (ph i64) (port i64)) -> bool (!fs-ro !exec !try)
+  (xa-try (lambda () (sh/exec-timeout 15 nil (list mini-http (str port) "POST" "/v1/shutdown") "")))
+  (xa-try (lambda () (proc-wait ph)))
+  t)
+
+;; Interleaved SHM vs AF_UNIX in-server per-RPC latency measurement (9 reps x 500 PINGs).
+(def- bench-rpc-interleaved-loop! ((mini-http str) (p-shm i64) (p-ux i64)
+                                    (rep i64) (warmup i64) (total i64)
+                                    (s-shm (list f64)) (s-ux (list f64)))
+                                   -> (pair (list f64) (list f64)) (!fs-ro !exec !try)
+  (if (fx>= rep total)
+    (cons s-shm s-ux)
+    (let* ((r1 (sh/exec-timeout 20 nil (list mini-http (str p-shm) "GET" "/v1/bench-rpc?iters=500") ""))
+           (r2 (sh/exec-timeout 20 nil (list mini-http (str p-ux) "GET" "/v1/bench-rpc?iters=500") ""))
+           (m1 (assert-ok "shm bench-rpc" (sjson/decode (strx/trim (at r1 1)))))
+           (m2 (assert-ok "unix bench-rpc" (sjson/decode (strx/trim (at r2 1)))))
+           (keep (fx>= rep warmup)))
+      (bench-rpc-interleaved-loop! mini-http p-shm p-ux (fx+ rep 1) warmup total
+                                   (if keep (cons (jnum (get m1 "us_per_rpc")) s-shm) s-shm)
+                                   (if keep (cons (jnum (get m2 "us_per_rpc")) s-ux) s-ux)))))
+
+;; Part 2: Benchmarks live in-server SHM vs AF_UNIX per-RPC latency.
+(def- bench-part2-rpc! ((srv-bin str) (mini-http str) (rt-bin str) (bdir str)
+                        (scr str)) -> bool (!io !fs !fs-ro !exec !try)
+  (print "\n### Part 2: Live In-Server RPC Latency (SHM vs AF_UNIX, interleaved 9 reps x 500 PINGs)")
+  (let* ((s1 (launch-srv! srv-bin (sh/path-join scr "bp_shm.txt") 4
+                          (list "--bundle" bdir "--rt-bin" rt-bin "--workers" "1"
+                                "--transport" "shm" "--health-interval-ms" "0")))
+         (s2 (launch-srv! srv-bin (sh/path-join scr "bp_ux.txt") 4
+                          (list "--bundle" bdir "--rt-bin" rt-bin "--workers" "1"
+                                "--transport" "unix" "--health-interval-ms" "0")))
+         (res (bench-rpc-interleaved-loop! mini-http (cdr s1) (cdr s2) 0 2 11 nil nil))
+         (_st1 (shutdown-srv! mini-http (car s1) (cdr s1)))
+         (_st2 (shutdown-srv! mini-http (car s2) (cdr s2)))
+         (st-shm (stats-p10-med-p90 (car res)))
+         (st-ux (stats-p10-med-p90 (cdr res)))
+         (spd (f64/ (at st-ux 1) (at st-shm 1))))
+    (print "| Transport | Median (us/rpc) | p10..p90 (us/rpc) | Speedup vs AF_UNIX |")
+    (print "|---|---|---|---|")
+    (print (cat "| POSIX SHM SPSC Ring | " (fmt3 (at st-shm 1)) " | "
+                (fmt3 (at st-shm 0)) " .. " (fmt3 (at st-shm 2)) " | " (fmt1 spd) "x |"))
+    (print (cat "| AF_UNIX (epoll reactor) | " (fmt3 (at st-ux 1)) " | "
+                (fmt3 (at st-ux 0)) " .. " (fmt3 (at st-ux 2)) " | 1.0x |"))
+    t))
+
+;; Runs one loadgen burst and returns #(qps p50_us p99_us errors_total).
+(def- run-loadgen-once! ((lg-bin str) (port i64) (fmt str) (conc i64)
+                         (dur-ms i64) (vocab i64)) -> (tuple f64 f64 f64 i64) (!fs-ro !exec !try)
+  (let ((r (sh/exec-timeout 60 nil
+             (list lg-bin "--port" (str port) "--mode" "closed" "--format" fmt
+                   "--concurrency" (str conc) "--duration-ms" (str dur-ms) "--warmup-ms" "0"
+                   "--num-dense" "13" "--num-sparse" "26" "--vocab-size" (str vocab) "--bag-len" "2") "")))
+    (assert-true (cat "loadgen failed: " (at r 2)) (fx= (at r 0) 0))
+    (let ((m (assert-ok "loadgen json" (sjson/decode (strx/trim (at r 1))))))
+      (vec (jnum (get m "qps")) (jnum (get m "p50_us")) (jnum (get m "p99_us")) (get m "errors_total")))))
+
+;; Interleaves 4 cells (fp32/json, fp32/bin, int8/json, int8/bin) for W workers across >= 7 reps after warmup.
+(def- interleave-e2e-loop! ((lg-bin str) (p-fp i64) (p-q8 i64) (conc i64) (dur-ms i64) (vocab i64)
+                            (rep i64) (warmup i64) (total i64)
+                            (fj-q (list f64)) (fj-50 (list f64)) (fj-99 (list f64))
+                            (fb-q (list f64)) (fb-50 (list f64)) (fb-99 (list f64))
+                            (qj-q (list f64)) (qj-50 (list f64)) (qj-99 (list f64))
+                            (qb-q (list f64)) (qb-50 (list f64)) (qb-99 (list f64)))
+                           -> (list any) (!fs-ro !exec !try)
+  (if (fx>= rep total)
+    (list fj-q fj-50 fj-99 fb-q fb-50 fb-99 qj-q qj-50 qj-99 qb-q qb-50 qb-99)
+    (let* ((r-fj (run-loadgen-once! lg-bin p-fp "json" conc dur-ms vocab))
+           (r-fb (run-loadgen-once! lg-bin p-fp "binary" conc dur-ms vocab))
+           (r-qj (run-loadgen-once! lg-bin p-q8 "json" conc dur-ms vocab))
+           (r-qb (run-loadgen-once! lg-bin p-q8 "binary" conc dur-ms vocab))
+           (_e1 (assert-true "fp32/json 0 errs" (fx= (at r-fj 3) 0)))
+           (_e2 (assert-true "fp32/bin 0 errs" (fx= (at r-fb 3) 0)))
+           (_e3 (assert-true "int8/json 0 errs" (fx= (at r-qj 3) 0)))
+           (_e4 (assert-true "int8/bin 0 errs" (fx= (at r-qb 3) 0)))
+           (keep (fx>= rep warmup)))
+      (interleave-e2e-loop! lg-bin p-fp p-q8 conc dur-ms vocab (fx+ rep 1) warmup total
+                            (if keep (cons (at r-fj 0) fj-q) fj-q)
+                            (if keep (cons (at r-fj 1) fj-50) fj-50)
+                            (if keep (cons (at r-fj 2) fj-99) fj-99)
+                            (if keep (cons (at r-fb 0) fb-q) fb-q)
+                            (if keep (cons (at r-fb 1) fb-50) fb-50)
+                            (if keep (cons (at r-fb 2) fb-99) fb-99)
+                            (if keep (cons (at r-qj 0) qj-q) qj-q)
+                            (if keep (cons (at r-qj 1) qj-50) qj-50)
+                            (if keep (cons (at r-qj 2) qj-99) qj-99)
+                            (if keep (cons (at r-qb 0) qb-q) qb-q)
+                            (if keep (cons (at r-qb 1) qb-50) qb-50)
+                            (if keep (cons (at r-qb 2) qb-99) qb-99)))))
+
+;; Prints one Markdown row for end-to-end server QPS & latency.
+(def- print-e2e-row ((label str) (w i64) (quant str) (fmt str)
+                     (qs (list f64)) (p50s (list f64)) (p99s (list f64))) -> bool !io
+  (let ((sq (stats-p10-med-p90 qs))
+        (s50 (stats-p10-med-p90 p50s))
+        (s99 (stats-p10-med-p90 p99s)))
+    (print (cat "| " label " | W=" (str w) " | " quant " | " fmt " | "
+                (fmt1 (at sq 1)) " | " (fmt1 (at sq 0)) " .. " (fmt1 (at sq 2))
+                " | " (fmt1 (at s50 1)) " us | " (fmt1 (at s99 1)) " us |"))
+    t))
+
+;; Launches BASE serve_recsys with ALIEN_ML_THREADS=1 and returns (proc-handle . port).
+(def- launch-base-srv! ((base-bin str) (pfile str) (cli-args (list str))) -> (pair i64 i64) (!fs !fs-ro !exec !try)
+  (if (sh/file-p pfile) (xa-try (lambda () (sys-unlink pfile))) nil)
+  (let* ((env-bin (sh/sys-which "env"))
+         (argv (cons env-bin
+                 (cons "ALIEN_ML_THREADS=1"
+                   (cons "ALIEN_ACR_WORKERS=8"
+                     (cons base-bin (append cli-args (list "--port" "0" "--port-file" pfile)))))))
+         (ph (proc-spawn argv))
+         (port (wait-port! pfile 1200)))
+    (cons ph port)))
+
+;; Requires a baseline binary compiled on the baseline itself, not old source linked to new libraries.
+(def- resolve-base-srv-bin! () -> str (!fs-ro !exec)
+  (let ((env-b (sh/getenv "ALIEN_BASE_SERVE_BIN")))
+    (if (and (stringp env-b) (fx> (len env-b) 0) (sh/exec-p env-b)) env-b "")))
+
+;; Reads one live prediction from each comparison server so timing never substitutes for parity.
+(def- live-logit! ((probe str) (port i64) (body str)) -> f64 (!fs-ro !exec !try)
+  (let* ((r (sh/exec-timeout 15 nil (list probe (str port) "POST" "/v1/predict" body) ""))
+         (_ok (assert-true "live parity returned HTTP 200" (fx= (at r 0) 0)))
+         (v (assert-ok "live logits" (sjson/decode (strx/trim (at r 1))))))
+    (jnum (at (get v "logits") 0))))
+
+;; Converts sparse feature bags to nested JSON arrays, not Lisp lists.
+(def- sparse-vectors ((bags (list (list i64))) (acc (list (vec i64)))) -> (list (vec i64))
+  (if (null bags) (reverse acc)
+    (sparse-vectors (cdr bags) (cons (apply vec (car bags)) acc))))
+
+;; Checks identical FP32 results and bounded INT8 deviation on the same input at all worker counts.
+(def- check-ab-parity! ((probe str) (base i64) (v1 i64) (v4 i64) (q8 i64)) -> bool (!fs-ro !exec !try)
+  (let* ((dense (apply vec (gen-dense-row 9 0 nil)))
+         (sparse (apply vec (sparse-vectors (gen-sparse-row 9 0 4096 nil) nil)))
+         (body (sjson/encode (map "dense" dense "sparse" sparse)))
+         (ref (live-logit! probe base body))
+         (d1 (abs-f64 (f64- ref (live-logit! probe v1 body))))
+         (d4 (abs-f64 (f64- ref (live-logit! probe v4 body))))
+         (dq (abs-f64 (f64- ref (live-logit! probe q8 body)))))
+    (assert-true "BASE vs v2 FP32 parity < 1e-5" (and (f64< d1 1e-5) (f64< d4 1e-5)))
+    (assert-true "BASE vs v2 INT8 parity < 0.05" (f64< dq 0.05))))
+
+;; Interleaves BASE server vs v2 W=1 (FP32 JSON) vs v2 W=4 SHM (FP32 JSON) vs v2 W=4 SHM (INT8 binary).
+(def- interleave-base-ab-loop! ((lg-bin str) (p-base i64) (p-v1 i64) (p-v4 i64) (p-v4q i64)
+                                (conc i64) (dur-ms i64) (vocab i64)
+                                (rep i64) (warmup i64) (total i64)
+                                (b-q (list f64)) (b-50 (list f64)) (b-99 (list f64))
+                                (v1-q (list f64)) (v1-50 (list f64)) (v1-99 (list f64))
+                                (v4-q (list f64)) (v4-50 (list f64)) (v4-99 (list f64))
+                                (vq-q (list f64)) (vq-50 (list f64)) (vq-99 (list f64)))
+                               -> (list any) (!fs-ro !exec !try)
+  (if (fx>= rep total)
+    (list b-q b-50 b-99 v1-q v1-50 v1-99 v4-q v4-50 v4-99 vq-q vq-50 vq-99)
+    (let* ((rb (run-loadgen-once! lg-bin p-base "json" conc dur-ms vocab))
+           (r1 (run-loadgen-once! lg-bin p-v1 "json" conc dur-ms vocab))
+           (r4 (run-loadgen-once! lg-bin p-v4 "json" conc dur-ms vocab))
+           (rq (run-loadgen-once! lg-bin p-v4q "binary" conc dur-ms vocab))
+           (_e0 (assert-true "base 0 errs" (fx= (at rb 3) 0)))
+           (_e1 (assert-true "v2 W=1 0 errs" (fx= (at r1 3) 0)))
+           (_e2 (assert-true "v2 W=4 0 errs" (fx= (at r4 3) 0)))
+           (_e3 (assert-true "v2 W=4 int8 bin 0 errs" (fx= (at rq 3) 0)))
+           (keep (fx>= rep warmup)))
+      (interleave-base-ab-loop! lg-bin p-base p-v1 p-v4 p-v4q conc dur-ms vocab (fx+ rep 1) warmup total
+                                (if keep (cons (at rb 0) b-q) b-q)
+                                (if keep (cons (at rb 1) b-50) b-50)
+                                (if keep (cons (at rb 2) b-99) b-99)
+                                (if keep (cons (at r1 0) v1-q) v1-q)
+                                (if keep (cons (at r1 1) v1-50) v1-50)
+                                (if keep (cons (at r1 2) v1-99) v1-99)
+                                (if keep (cons (at r4 0) v4-q) v4-q)
+                                (if keep (cons (at r4 1) v4-50) v4-50)
+                                (if keep (cons (at r4 2) v4-99) v4-99)
+                                (if keep (cons (at rq 0) vq-q) vq-q)
+                                (if keep (cons (at rq 1) vq-50) vq-50)
+                                (if keep (cons (at rq 2) vq-99) vq-99)))))
+
+;; Runs interleaved BASE serve_recsys vs v2 A/B comparison on 26x4096 (ALIEN_ML_THREADS=1, 7 measured reps).
+(def- bench-part3a-base-ab! ((srv-bin str) (lg-bin str) (mini-http str) (rt-bin str)
+                             (bdir str) (scr str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let ((base-bin (resolve-base-srv-bin!)))
+    (if (fx= (len base-bin) 0)
+      (progn
+        (print "[SKIP] Part 3a BASE vs v2: ALIEN_BASE_SERVE_BIN not found")
+        t)
+      (progn
+        (print "\n### Part 3a: Interleaved BASE vs v2 E2E A/B (26x4096 D=32, ALIEN_ML_THREADS=1, C=64, max_batch=8, 7 interleaved reps)")
+        (print "| Server | Workers | Quant | Format | Median QPS | p10..p90 QPS | Median p50 | Median p99 |")
+        (print "|---|---|---|---|---|---|---|---|")
+        (let* ((sb (launch-base-srv! base-bin (sh/path-join scr "pab_base.txt")
+                                     (list "--bundle" bdir "--rt-bin" rt-bin
+                                           "--max-batch" "8" "--max-wait-ms" "1" "--max-queue" "512")))
+               (s1 (launch-srv! srv-bin (sh/path-join scr "pab_v1.txt") 8
+                                (list "--bundle" bdir "--rt-bin" rt-bin "--workers" "1"
+                                      "--threads-per-worker" "1" "--quant" "none" "--transport" "auto"
+                                      "--max-batch" "8" "--max-wait-ms" "1" "--max-queue" "512"
+                                      "--health-interval-ms" "0")))
+               (s4 (launch-srv! srv-bin (sh/path-join scr "pab_v4.txt") 8
+                                (list "--bundle" bdir "--rt-bin" rt-bin "--workers" "4"
+                                      "--threads-per-worker" "1" "--quant" "none" "--transport" "auto"
+                                      "--max-batch" "8" "--max-wait-ms" "1" "--max-queue" "512"
+                                      "--health-interval-ms" "0")))
+               (sq (launch-srv! srv-bin (sh/path-join scr "pab_v4q.txt") 8
+                                (list "--bundle" bdir "--rt-bin" rt-bin "--workers" "4"
+                                      "--threads-per-worker" "1" "--quant" "int8" "--transport" "auto"
+                                      "--max-batch" "8" "--max-wait-ms" "1" "--max-queue" "512"
+                                      "--health-interval-ms" "0")))
+               (_parity (check-ab-parity! mini-http (cdr sb) (cdr s1) (cdr s4) (cdr sq)))
+               (res (interleave-base-ab-loop! lg-bin (cdr sb) (cdr s1) (cdr s4) (cdr sq)
+                                              64 500 4096 0 1 8
+                                              nil nil nil nil nil nil nil nil nil nil nil nil))
+               (_s0 (shutdown-srv! mini-http (car sb) (cdr sb)))
+               (_s1 (shutdown-srv! mini-http (car s1) (cdr s1)))
+               (_s2 (shutdown-srv! mini-http (car s4) (cdr s4)))
+               (_s3 (shutdown-srv! mini-http (car sq) (cdr sq))))
+          (print-e2e-row "BASE serve_recsys" 1 "fp32" "json" (nth 0 res) (nth 1 res) (nth 2 res))
+          (print-e2e-row "v2 serve_recsys" 1 "fp32" "json" (nth 3 res) (nth 4 res) (nth 5 res))
+          (print-e2e-row "v2 serve_recsys" 4 "fp32" "json" (nth 6 res) (nth 7 res) (nth 8 res))
+          (print-e2e-row "v2 serve_recsys" 4 "int8" "binary" (nth 9 res) (nth 10 res) (nth 11 res))
+          t)))))
+
+;; Benchmarks one worker count W (launching fp32 and int8 servers concurrently and interleaving 7 measured reps).
+(def- bench-e2e-workers-loop! ((label str) (srv-bin str) (lg-bin str) (mini-http str)
+                               (rt-bin str) (bdir str) (scr str) (vocab i64)
+                               (ws (list i64)) (conc i64) (dur-ms i64)) -> bool (!io !fs !fs-ro !exec !try)
+  (if (null ws)
+    t
+    (let* ((w (car ws))
+           ;; Ensure ALIEN_ACR_WORKERS > W so SHM stays active without starving HTTP/coordinator threads.
+           (acr-w (fx+ w 4))
+           (s-fp (launch-srv! srv-bin (sh/path-join scr (cat "pfp_" (str w) ".txt")) acr-w
+                              (list "--bundle" bdir "--rt-bin" rt-bin "--workers" (str w)
+                                    "--threads-per-worker" "1" "--quant" "none" "--transport" "auto"
+                                    "--max-batch" "8" "--max-wait-ms" "1" "--max-queue" "512"
+                                    "--health-interval-ms" "0")))
+           (s-q8 (launch-srv! srv-bin (sh/path-join scr (cat "pq8_" (str w) ".txt")) acr-w
+                              (list "--bundle" bdir "--rt-bin" rt-bin "--workers" (str w)
+                                    "--threads-per-worker" "1" "--quant" "int8" "--transport" "auto"
+                                    "--max-batch" "8" "--max-wait-ms" "1" "--max-queue" "512"
+                                    "--health-interval-ms" "0")))
+           (res (interleave-e2e-loop! lg-bin (cdr s-fp) (cdr s-q8) conc dur-ms vocab
+                                      0 1 8 nil nil nil nil nil nil nil nil nil nil nil nil))
+           (_st1 (shutdown-srv! mini-http (car s-fp) (cdr s-fp)))
+           (_st2 (shutdown-srv! mini-http (car s-q8) (cdr s-q8))))
+      (print-e2e-row label w "fp32" "json" (nth 0 res) (nth 1 res) (nth 2 res))
+      (print-e2e-row label w "fp32" "binary" (nth 3 res) (nth 4 res) (nth 5 res))
+      (print-e2e-row label w "int8" "json" (nth 6 res) (nth 7 res) (nth 8 res))
+      (print-e2e-row label w "int8" "binary" (nth 9 res) (nth 10 res) (nth 11 res))
+      (bench-e2e-workers-loop! label srv-bin lg-bin mini-http rt-bin bdir scr vocab (cdr ws) conc dur-ms))))
+
+;; ---------------------------------------------------------------------------
+;; Main Benchmark Driver
+;; ---------------------------------------------------------------------------
+
+;; Runs the complete CPU RecSys Serving v2 benchmark suite (Parts 1-4).
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (print "=== Alien-ML CPU RecSys Serving v2 Benchmark Suite ===")
+  (let* ((scr-opt (sh/getenv "ALIEN_SERVE_BENCH_DIR"))
+         (scr (if (stringp scr-opt) scr-opt "build/cpu-recsys-serve-bench"))
+         (_mk (sh/mkdir-p scr))
+         (py-opt (sh/getenv "ALIEN_SERVE_BENCH_PYTHON"))
+         (py-default (sh/sys-which "python3"))
+         (py-bin (cond ((stringp py-opt) py-opt) ((stringp py-default) py-default) (t "")))
+         (ab-only (equal (sh/getenv "ALIEN_SERVE_AB_ONLY") "1"))
+         (gcc (sh/sys-which "gcc"))
+         (_g (assert-true "gcc available" (not (null gcc))))
+         (rt-bin (sh/path-join scr "alien-ml-rt-native"))
+         (srv-bin (sh/path-join scr "serve_recsys"))
+         (lg-bin (sh/path-join scr "loadgen_recsys"))
+         (mini-src (sh/path-join scr "mini_http.aln"))
+         (mini-bin (sh/path-join scr "mini_http"))
+         ;; Build native -O3 -march=native daemon + -O2 ACR server/loadgen
+         (_c0 (assert-true "build alien-ml-rt"
+                           (fx= (at (sh/exec-cmd
+                                      (list gcc "-std=c11" "-O3" "-march=native"
+                                            "-ffp-contract=off" "-fno-fast-math"
+                                            "-Wall" "-Wextra" "-Werror"
+                                            "ext/ml/alien_ml_rt.c" "-o" rt-bin "-pthread" "-ldl" "-lm") "") 0) 0)))
+         (_c1 (assert-true "build serve_recsys -O2"
+                           (fx= (at (sh/exec-timeout 180 nil
+                                      (list "build/alien" "--acr" "-O2" "--lib-dir" "lib"
+                                            "--file" "examples/ml/serve_recsys.aln" "--bin" srv-bin) "") 0) 0)))
+         (_c2 (assert-true "build loadgen_recsys -O2"
+                           (fx= (at (sh/exec-timeout 180 nil
+                                      (list "build/alien" "--acr" "-O2" "--lib-dir" "lib"
+                                            "--file" "examples/ml/loadgen_recsys.aln" "--bin" lg-bin) "") 0) 0)))
+         (_wm (write-file mini-src (mini-http-source)))
+         (_c3 (assert-true "build mini_http"
+                           (fx= (at (sh/exec-timeout 90 nil
+                                      (list "build/alien" "--acr" "-O1" "--lib-dir" "lib"
+                                            "--file" mini-src "--bin" mini-bin) "") 0) 0)))
+         ;; Generate Variant A (26x4096, single-file) and Variant B (26x1M, sharded 3.33 GB)
+         (b-small (sh/path-join scr "bundle_26x4k"))
+         (b-large (sh/path-join scr "bundle_26x1m"))
+         (_gs (if (sh/file-p (sh/path-join b-small "manifest.json"))
+                t
+                (assert-true "gen 26x4k bundle"
+                             (fx= (at (sh/exec-timeout 120 nil
+                                        (list py-bin "bench/ml/cpu_recsys/bench_serve_ref.py" "gen-bundle"
+                                              "--out-dir" b-small "--vocab" "4096" "--seed" "42") "") 0) 0))))
+         (_gl (if (or ab-only (sh/file-p (sh/path-join b-large "manifest.json")))
+                t
+                (assert-true "gen 26x1m bundle"
+                             (fx= (at (sh/exec-timeout 300 nil
+                                        (list py-bin "bench/ml/cpu_recsys/bench_serve_ref.py" "gen-bundle"
+                                              "--out-dir" b-large "--vocab" "1000000" "--seed" "77" "--sharded") "") 0) 0)))))
+    (if ab-only
+      (progn
+        (bench-part2-rpc! srv-bin mini-bin rt-bin b-small scr)
+        (bench-part3a-base-ab! srv-bin lg-bin mini-bin rt-bin b-small scr))
+      (progn
+    ;; Part 1a: Model-compute interleaved on 26x4096 (T=4, includes Alien v1 legacy baseline)
+    (bench-model-compute-variant! "26x4096 D=32" scr rt-bin py-bin b-small
+                                  (sh/path-join scr "onnx_4k") 4096 4 t)
+    ;; Part 1b: Model-compute interleaved on 26x1M (T=4, 3.33 GB FP32 / 1.04 GB INT8)
+    (bench-model-compute-variant! "26x1M D=32" scr rt-bin py-bin b-large
+                                  (sh/path-join scr "onnx_1m") 1000000 4 nil)
+    ;; Part 2: Live in-server RPC latency (SHM vs AF_UNIX)
+    (bench-part2-rpc! srv-bin mini-bin rt-bin b-small scr)
+    ;; Part 3a: Interleaved BASE serve_recsys vs v2 A/B comparison on 26x4096
+    (bench-part3a-base-ab! srv-bin lg-bin mini-bin rt-bin b-small scr)
+    ;; Part 3b: End-to-end server matrix on 26x4096 (W in {1, 4, 8, 16} x {fp32, int8} x {json, binary})
+    (print "\n### Part 3b: End-to-End Server Throughput & Latency (26x4096 D=32, C=64, max_batch=8, 7 interleaved reps)")
+    (print "| Bundle | Workers | Quant | Format | Median QPS | p10..p90 QPS | Median p50 | Median p99 |")
+    (print "|---|---|---|---|---|---|---|---|")
+    (bench-e2e-workers-loop! "26x4096" srv-bin lg-bin mini-bin rt-bin b-small scr 4096 (list 1 4 8 16) 64 500)
+    ;; Part 4: End-to-end server on 26x1M (W in {1, 4} x {fp32, int8} x {json, binary})
+    (print "\n### Part 4: End-to-End Server Throughput & Latency (26x1M D=32, 3.33 GB FP32 / 1.04 GB INT8, C=32, max_batch=8, 7 interleaved reps)")
+    (print "| Bundle | Workers | Quant | Format | Median QPS | p10..p90 QPS | Median p50 | Median p99 |")
+    (print "|---|---|---|---|---|---|---|---|")
+    (bench-e2e-workers-loop! "26x1M" srv-bin lg-bin mini-bin rt-bin b-large scr 1000000 (list 1 4) 32 500)))
+    (print "\nBENCH_SERVE_V2_DONE")
+    0))

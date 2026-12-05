@@ -1,0 +1,671 @@
+;;; lib/exp/ml/serve_quant.aln -- Runtime DLRM bundle loader, INT8/INT4 quantization packer,
+;;; and fused TBE + QGEMM inference runner built on exp.ml.runtime and exp.ml.quant.
+;;;
+;;; Supports both single-file (alien-infer-v1) and sharded (alien-infer-v1-sharded) SHA-256
+;;; verified bundles, including multi-GB 26 x 1M-row embedding tables via chunked blob streaming.
+
+(module exp.ml.serve_quant
+  (import exp.str :as strx)
+  (import exp.sh :as sh)
+  (import exp.sjson :as sjson)
+  (import exp.ml.bin_codec :as bc)
+  (import exp.ml.tensor :as ten)
+  (import exp.ml.recsys :as rec)
+  (import exp.ml.runtime :as rt)
+  (import exp.ml.quant :as qnt)
+  (import exp.ml.recsys_serve :as rs)
+  (export QuantDlrmHandle make-quantdlrmhandle quantdlrmhandle-p
+          quantdlrmhandle-version quantdlrmhandle-cfg quantdlrmhandle-quant-mode
+          quantdlrmhandle-fp32-bytes quantdlrmhandle-active-bytes
+          load-dlrm-bundle-rt! eval-dlrm-batch-rt! eval-dlrm-legacy-batch-rt!
+          free-dlrm-bundle-rt! upload-blob-chunks-rt!)
+
+  ;; Live daemon-resident DLRM model state for FP32 (TBE_FWD + PLAN_RUN) or INT8/INT4 (TBE_QUANT_FWD + QGEMM).
+  (struct QuantDlrmHandle
+    (version i64)
+    (cfg rec/DlrmCfg)
+    (quant-mode sym)
+    (fp32-bytes i64)
+    (active-bytes i64)
+    (tbe-w-h i64)
+    (q-data-h i64)
+    (q-params-h i64)
+    (row-offs-h i64)
+    (triu-h i64)
+    (dense-ks (list str))
+    (dense-hs (list i64))
+    (dense-w-hs (map str (pair i64 i64)))
+    (dense-b-hs (map str i64))
+    (sparse-hs (map str i64))
+    (plan-cache (map i64 i64)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Internal handle cleanup, byte packing, and chunked blob streaming helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Best-effort frees a list of daemon handles.
+  (def- free-handles-loop! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+    (if (null hs)
+      t
+      (progn
+        (if (fx> (car hs) 0) (rt/rt-free sess (car hs)) nil)
+        (free-handles-loop! sess (cdr hs)))))
+
+  ;; Best-effort frees all cached plan IDs in a plan-cache map.
+  (def- free-plans-loop! ((sess rt/RtSession) (pc (map i64 i64)) (ks (list i64))) -> bool (!io !net !try)
+    (if (null ks)
+      t
+      (progn
+        (rt/rt-plan-free sess (get pc (car ks)))
+        (free-plans-loop! sess pc (cdr ks)))))
+
+  ;; Collects all handle IDs stored in a (map str i64).
+  (def- map-i64-vals ((m (map str i64)) (ks (list str)) (acc (list i64))) -> (list i64)
+    (if (null ks) acc (map-i64-vals m (cdr ks) (cons (get m (car ks)) acc))))
+
+  ;; Collects both weight and scale handles from a (map str (pair i64 i64)).
+  (def- map-pair-vals ((m (map str (pair i64 i64))) (ks (list str)) (acc (list i64))) -> (list i64)
+    (if (null ks)
+      acc
+      (let ((p (get m (car ks))))
+        (map-pair-vals m (cdr ks) (cons (car p) (cons (cdr p) acc))))))
+
+  ;; Packs an f32-vec into little-endian IEEE-754 f32 bytes.
+  (def- pack-f32-vec-loop ((fv f32-vec) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n)
+      (bytes-concat (reverse acc))
+      (pack-f32-vec-loop fv (fx+ i 1) n
+                         (cons (bytes-u32 (bc/f32-rounded-to-bits (f32-vec-ref fv i))) acc))))
+
+  ;; Packs a list of i64 values into little-endian 8-byte chunks.
+  (def- pack-i64-list-loop ((xs (list i64)) (acc (list str))) -> str
+    (if (null xs)
+      (bytes-concat (reverse acc))
+      (pack-i64-list-loop (cdr xs) (cons (bytes-u64 (car xs)) acc))))
+
+  ;; Unpacks the first n little-endian f32 values from raw bytes into (list f64).
+  (def- unpack-f32-loop ((raw str) (i i64) (acc (list f64))) -> (list f64)
+    (if (fx< i 0)
+      acc
+      (unpack-f32-loop raw (fx- i 1) (cons (bc/bits-to-f32 (bytes-u32-at raw (fx* i 4))) acc))))
+
+  ;; Sums byte lengths across a list of byte-string chunks.
+  (def- chunks-total-len ((chunks (list str)) (acc i64)) -> i64
+    (if (null chunks) acc (chunks-total-len (cdr chunks) (+ acc (len (car chunks))))))
+
+  ;; Writes chunks sequentially to abs-path using write-file for the first and append-file for the rest.
+  (def- write-chunks-to-file! ((abs-path str) (chunks (list str)) (first-p bool)) -> (pair sym any) (!fs !try)
+    (if (null chunks)
+      (cons 'ok t)
+      (let* ((chunk (car chunks))
+             (wr (xa-try (lambda ()
+                           (if first-p
+                             (write-file abs-path chunk)
+                             (append-file abs-path chunk))))))
+        (if (not (eq (at wr 0) 'ok))
+          (cons 'err (cat "write-chunks-to-file!: failed: " (str (at wr 1))))
+          (write-chunks-to-file! abs-path (cdr chunks) nil)))))
+
+  ;; Generates a positive per-RPC request ID for raw BLOB_ALLOC / UPLOAD commands.
+  (def- sq-req-id () -> i64 !io
+    (fx+ 1 (fxmod (fxand (sys-time-ns) 1073741823) 999999999)))
+
+  ;; Sends one V1 command via rt/rt-raw-rpc and returns (ok . payload) or (err . msg).
+  (def- sq-rpc! ((sess rt/RtSession) (cmd str)) -> (pair sym any) (!io !net !try)
+    (let* ((id-s (str (sq-req-id)))
+           (rr (rt/rt-raw-rpc sess (cat "V1 " id-s " " cmd))))
+      (if (eq (car rr) 'err)
+        rr
+        (let ((resp (cdr rr)))
+          (if (strx/starts-with resp "OK ")
+            (let* ((rest (sub resp 3 (len resp)))
+                   (sp (strx/index-of rest " "))
+                   (rid (if (fx< sp 0) rest (sub rest 0 sp)))
+                   (pay (if (fx< sp 0) "" (sub rest (fx+ sp 1) (len rest)))))
+              (if (equal rid id-s)
+                (cons 'ok pay)
+                (cons 'err (cat "sq-rpc!: req-id mismatch: " rid))))
+            (cons 'err resp))))))
+
+  ;; Uploads an arbitrary-size list of raw byte chunks (even > 64 MiB) via BLOB_ALLOC + append-file + UPLOAD.
+  (def upload-blob-chunks-rt! ((sess rt/RtSession) (dtype str) (numel i64)
+                               (chunks (list str))) -> (pair sym any) (!io !fs !net !try)
+    (let ((tot-bytes (chunks-total-len chunks 0)))
+      (if (and (fx<= tot-bytes 3145728) (pairp chunks) (null (cdr chunks)))
+        (rt/rt-upload-bytes sess dtype numel (car chunks))
+        (let ((ra (sq-rpc! sess (cat "BLOB_ALLOC " (str tot-bytes)))))
+          (if (eq (car ra) 'err)
+            ra
+            (let* ((pay (cdr ra))
+                   (sp (strx/index-of pay " ")))
+              (if (fx<= sp 0)
+                (cons 'err (cat "upload-blob-chunks-rt!: malformed BLOB_ALLOC: " pay))
+                (let* ((blob-id (sub pay 0 sp))
+                       (abs-path (sub pay (fx+ sp 1) (len pay)))
+                       (rw (write-chunks-to-file! abs-path chunks t)))
+                  (if (eq (car rw) 'err)
+                    (progn (sq-rpc! sess (cat "BLOB_ACK " blob-id)) rw)
+                    (let ((ru (sq-rpc! sess (cat "UPLOAD " blob-id " " dtype " " (str numel)))))
+                      (if (eq (car ru) 'err)
+                        (progn (sq-rpc! sess (cat "BLOB_ACK " blob-id)) ru)
+                        (let ((hv (strx/parse-int-strict (strx/trim (cdr ru)))))
+                          (if (null hv)
+                            (cons 'err (cat "upload-blob-chunks-rt!: bad handle: " (cdr ru)))
+                            (cons 'ok hv))))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Bundle Loading (Single-File & Sharded) + Quantization Packing
+  ;; ---------------------------------------------------------------------------
+
+  ;; Merges all keys from src map into dst map.
+  (def- merge-map-loop ((src map) (ks (list str)) (dst map)) -> map
+    (if (null ks)
+      dst
+      (merge-map-loop src (cdr ks) (put dst (car ks) (get src (car ks))))))
+
+  ;; Reads and SHA-256 verifies all shard files, accumulating (shapes . raw-bytes).
+  (def- read-shards-loop! ((bundle-dir str) (shards (list (pair str str)))
+                           (sh-acc (map str (list i64)))
+                           (r-acc (map str str))) -> (pair sym any) (!fs-ro !try)
+    (if (null shards)
+      (cons 'ok (cons sh-acc r-acc))
+      (let* ((entry (car shards))
+             (fpath (sh/path-join bundle-dir (car entry)))
+             (exp-sha (cdr entry))
+             (rf (xa-try (lambda () (read-file fpath)))))
+        (if (not (eq (at rf 0) 'ok))
+          (cons 'err (cat "load-dlrm-bundle-rt!: failed to read " (car entry) ": " (str (at rf 1))))
+          (let ((rd (rs/decode-safetensors-raw-shard (at rf 1) exp-sha)))
+            (if (eq (car rd) 'err)
+              rd
+              (let* ((s-map (car (cdr rd)))
+                     (r-map (cdr (cdr rd)))
+                     (sh1 (merge-map-loop s-map (map-keys s-map) sh-acc))
+                     (r1 (merge-map-loop r-map (map-keys r-map) r-acc)))
+                (read-shards-loop! bundle-dir (cdr shards) sh1 r1))))))))
+
+  ;; Collects raw sparse table byte slices in table-names order.
+  (def- collect-sparse-chunks ((raw-m (map str str)) (names (list str)) (acc (list str))) -> (list str)
+    (if (null names)
+      (reverse acc)
+      (collect-sparse-chunks raw-m (cdr names) (cons (get raw-m (cat "sparse." (car names))) acc))))
+
+  ;; Computes element count of a shape list.
+  (def- shape-numel ((sh (list i64)) (acc i64)) -> i64
+    (if (null sh) acc (shape-numel (cdr sh) (* acc (car sh)))))
+
+  ;; Uploads dense FP32 tensors in key order for FP32 PLAN_RUN mode.
+  (def- upload-dense-fp32-loop! ((sess rt/RtSession) (shapes (map str (list i64)))
+                                 (raw-m (map str str)) (ks (list str))
+                                 (acc-hs (list i64))) -> (pair sym any) (!io !fs !net !try)
+    (if (null ks)
+      (cons 'ok (reverse acc-hs))
+      (let* ((k (car ks))
+             (fk (cat "dense." k))
+             (numel (shape-numel (get shapes fk) 1))
+             (ru (rt/rt-upload-bytes sess "f32" numel (get raw-m fk))))
+        (if (eq (car ru) 'err)
+          (progn (free-handles-loop! sess acc-hs) ru)
+          (upload-dense-fp32-loop! sess shapes raw-m (cdr ks) (cons (cdr ru) acc-hs))))))
+
+  ;; Uploads and quantizes MLP weights (via quant/quantize-weight! q8_vnni) and f32 biases.
+  (def- upload-dense-quant-loop! ((sess rt/RtSession) (shapes (map str (list i64)))
+                                  (raw-m (map str str)) (ks (list str))
+                                  (w-acc (map str (pair i64 i64))) (b-acc (map str i64))
+                                  (all-hs (list i64))) -> (pair sym any) (!io !fs !net !try)
+    (if (null ks)
+      (cons 'ok (cons w-acc b-acc))
+      (let* ((k (car ks))
+             (fk (cat "dense." k))
+             (sh (get shapes fk))
+             (numel (shape-numel sh 1))
+             (ru (rt/rt-upload-bytes sess "f32" numel (get raw-m fk))))
+        (if (eq (car ru) 'err)
+          (progn (free-handles-loop! sess all-hs) ru)
+          (let ((h (cdr ru)))
+            (if (strx/ends-with k ".w")
+              (let* ((out-d (nth 0 sh))
+                     (in-d (nth 1 sh))
+                     (rq (qnt/quantize-weight! sess 'q8_vnni h out-d in-d))
+                     (_fr (rt/rt-free sess h)))
+                (if (eq (car rq) 'err)
+                  (progn (free-handles-loop! sess all-hs) rq)
+                  (let* ((qw (cdr rq))
+                         (wh (qnt/quantweight-w-handle qw))
+                         (sh-h (qnt/quantweight-s-handle qw)))
+                    (upload-dense-quant-loop! sess shapes raw-m (cdr ks)
+                                              (put w-acc k (cons wh sh-h))
+                                              b-acc
+                                              (cons wh (cons sh-h all-hs))))))
+              (upload-dense-quant-loop! sess shapes raw-m (cdr ks)
+                                        w-acc (put b-acc k h) (cons h all-hs))))))))
+
+  ;; Uploads individual sparse tables for legacy v1 baseline benchmarking (per-table EMBEDDING_BAG).
+  (def- upload-legacy-sparse-loop! ((sess rt/RtSession) (raw-m (map str str)) (names (list str))
+                                    (sizes (list i64)) (d i64) (acc (map str i64))
+                                    (all-hs (list i64))) -> (pair sym any) (!io !fs !net !try)
+    (if (null names)
+      (cons 'ok acc)
+      (let* ((nm (car names))
+             (numel (* (car sizes) d))
+             (raw (get raw-m (cat "sparse." nm)))
+             (ru (upload-blob-chunks-rt! sess "f32" numel (list raw))))
+        (if (eq (car ru) 'err)
+          (progn (free-handles-loop! sess all-hs) ru)
+          (upload-legacy-sparse-loop! sess raw-m (cdr names) (cdr sizes) d
+                                      (put acc nm (cdr ru)) (cons (cdr ru) all-hs))))))
+
+  ;; Processes one shard's decoded tensors, streaming sparse.* directly to abs-path and keeping dense.* in memory.
+  (def- stream-shard-keys-loop! ((ks (list str)) (s-map (map str (list i64))) (r-map (map str str))
+                                 (abs-path str) (d i64)
+                                 (rem-tn (list str)) (rem-ts (list i64)) (first-w bool)
+                                 (sh-acc (map str (list i64))) (dn-acc (map str str))) -> (pair sym any) (!fs !try)
+    (if (null ks)
+      (cons 'ok (list rem-tn rem-ts first-w sh-acc dn-acc))
+      (let* ((k (car ks))
+             (sh (get s-map k))
+             (raw (get r-map k)))
+        (cond
+          ((has sh-acc k) (cons 'err (cat "load-dlrm-bundle-rt!: duplicate tensor across shards: " k)))
+          ((and (fx> (len k) 6) (equal (sub k 0 6) "dense."))
+           (stream-shard-keys-loop! (cdr ks) s-map r-map abs-path d rem-tn rem-ts first-w
+                                    (put sh-acc k sh) (put dn-acc k raw)))
+          ((and (fx> (len k) 7) (equal (sub k 0 7) "sparse."))
+           (cond
+             ((or (null rem-tn) (not (equal k (cat "sparse." (car rem-tn)))))
+              (cons 'err (cat "load-dlrm-bundle-rt!: unexpected or out-of-order sparse shard key: " k)))
+             ((not (equal sh (list (car rem-ts) d)))
+              (cons 'err (cat "load-dlrm-bundle-rt!: sparse shape mismatch for " k)))
+             (t
+              (let ((wr (xa-try (lambda ()
+                                  (if first-w (write-file abs-path raw) (append-file abs-path raw))))))
+                (if (not (eq (at wr 0) 'ok))
+                  (cons 'err (cat "load-dlrm-bundle-rt!: shard stream write failed: " (str (at wr 1))))
+                  (stream-shard-keys-loop! (cdr ks) s-map r-map abs-path d
+                                           (cdr rem-tn) (cdr rem-ts) nil
+                                           (put sh-acc k sh) dn-acc))))))
+          (t
+           (cons 'err (cat "load-dlrm-bundle-rt!: unexpected key prefix in shard: " k)))))))
+
+  ;; Streams all shards one by one so peak Alien GC heap is O(1 shard) even for multi-GB 26x1M tables.
+  (def- stream-all-shards-loop! ((bundle-dir str) (shards (list (pair str str)))
+                                 (abs-path str) (d i64)
+                                 (rem-tn (list str)) (rem-ts (list i64)) (first-w bool)
+                                 (sh-acc (map str (list i64))) (dn-acc (map str str)))
+                                -> (pair sym any) (!fs !fs-ro !try)
+    (if (null shards)
+      (if (not (null rem-tn))
+        (cons 'err (cat "load-dlrm-bundle-rt!: missing sparse table shard: " (car rem-tn)))
+        (cons 'ok (cons sh-acc dn-acc)))
+      (let* ((entry (car shards))
+             (fpath (sh/path-join bundle-dir (car entry)))
+             (exp-sha (cdr entry))
+             (rf (xa-try (lambda () (read-file fpath)))))
+        (if (not (eq (at rf 0) 'ok))
+          (cons 'err (cat "load-dlrm-bundle-rt!: failed to read " (car entry) ": " (str (at rf 1))))
+          (let ((rd (rs/decode-safetensors-raw-shard (at rf 1) exp-sha)))
+            (if (eq (car rd) 'err)
+              rd
+              (let* ((s-map (car (cdr rd)))
+                     (r-map (cdr (cdr rd)))
+                     (rk (stream-shard-keys-loop! (map-keys s-map) s-map r-map abs-path d
+                                                  rem-tn rem-ts first-w sh-acc dn-acc)))
+                (if (eq (car rk) 'err)
+                  rk
+                  (let ((st (cdr rk)))
+                    (stream-all-shards-loop! bundle-dir (cdr shards) abs-path d
+                                             (nth 0 st) (nth 1 st) (nth 2 st)
+                                             (nth 3 st) (nth 4 st)))))))))))
+
+  ;; Queries live daemon active_bytes via INFO, returning -1 if unavailable.
+  (def- rt-active-bytes-now! ((sess rt/RtSession)) -> i64 (!io !net !try)
+    (let ((ri (rt/rt-info sess)))
+      (if (eq (car ri) 'err)
+        -1
+        (let ((v (strx/parse-int-strict (map-get-or (cdr ri) "active_bytes" ""))))
+          (if (null v) -1 v)))))
+
+  ;; Finishes uploading/quantizing dense weights + packing TBE once tbe-f32-h is uploaded on sess.
+  (def- finish-dlrm-upload! ((sess rt/RtSession) (ver i64) (cfg rec/DlrmCfg) (quant-mode sym)
+                             (mem-pair (pair i64 i64)) (bytes-before i64)
+                             (total-rows i64) (d i64)
+                             (triu-h i64) (row-offs-h i64) (tbe-f32-h i64)
+                             (dense-ks (list str)) (shapes (map str (list i64)))
+                             (raw-m (map str str))) -> (pair sym any) (!io !fs !net !try)
+    (if (eq quant-mode 'none)
+      (let ((udn (upload-dense-fp32-loop! sess shapes raw-m dense-ks nil)))
+        (if (eq (car udn) 'err)
+          (progn (free-handles-loop! sess (list triu-h row-offs-h tbe-f32-h)) udn)
+          (let* ((bytes-after (rt-active-bytes-now! sess))
+                 (measured (if (and (fx>= bytes-before 0) (fx> bytes-after bytes-before))
+                             (- bytes-after bytes-before)
+                             (cdr mem-pair))))
+            (cons 'ok (make-quantdlrmhandle
+                        ver cfg 'none (car mem-pair) measured
+                        tbe-f32-h 0 0 row-offs-h triu-h
+                        dense-ks (cdr udn) (map) (map) (map) (map))))))
+      (let* ((bits (if (eq quant-mode 'int4) 4 8))
+             (rp (rt/rt-tbe-quant-pack sess tbe-f32-h total-rows d bits))
+             (_fr-f32 (rt/rt-free sess tbe-f32-h)))
+        (if (eq (car rp) 'err)
+          (progn (free-handles-loop! sess (list triu-h row-offs-h)) rp)
+          (let* ((qh (car (cdr rp)))
+                 (ph (cdr (cdr rp)))
+                 (udq (upload-dense-quant-loop! sess shapes raw-m dense-ks
+                                                (map) (map) (list triu-h row-offs-h qh ph))))
+            (if (eq (car udq) 'err)
+              udq
+              (let* ((bytes-after (rt-active-bytes-now! sess))
+                     (measured (if (and (fx>= bytes-before 0) (fx> bytes-after bytes-before))
+                                 (- bytes-after bytes-before)
+                                 (cdr mem-pair))))
+                (cons 'ok (make-quantdlrmhandle
+                            ver cfg quant-mode (car mem-pair) measured
+                            0 qh ph row-offs-h triu-h
+                            dense-ks nil (car (cdr udq)) (cdr (cdr udq)) (map) (map))))))))))
+
+  ;; Loads a SHA-256 verified DLRM bundle onto sess in 'none (FP32 TBE), 'int8, 'int4, or 'legacy-fp32 mode.
+  ;; Sharded bundles stream one shard at a time directly into BLOB_ALLOC so multi-GB tables use O(1 shard) heap.
+  (def load-dlrm-bundle-rt! ((sess rt/RtSession) (bundle-dir str)
+                             (quant-mode sym)) -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (if (not (or (eq quant-mode 'none) (eq quant-mode 'int8)
+                 (eq quant-mode 'int4) (eq quant-mode 'legacy-fp32)))
+      (cons 'err (cat "load-dlrm-bundle-rt!: invalid quant-mode: " (symbol-to-string quant-mode)))
+      (let* ((m-path (sh/path-join bundle-dir "manifest.json"))
+             (mr (xa-try (lambda () (read-file m-path)))))
+        (if (not (eq (at mr 0) 'ok))
+          (cons 'err (cat "load-dlrm-bundle-rt!: failed to read manifest.json: " (str (at mr 1))))
+          (let ((rm (rs/parse-bundle-manifest-meta (at mr 1))))
+            (if (eq (car rm) 'err)
+              rm
+              (let* ((meta (cdr rm))
+                     (ver (nth 0 meta))
+                     (cfg (nth 1 meta))
+                     (shards (nth 2 meta))
+                     (tnames (rec/dlrmcfg-table-names cfg))
+                     (tsizes (rec/dlrmcfg-table-sizes cfg))
+                     (d (rec/dlrmcfg-embedding-dim cfg))
+                     (row-offs (rs/table-row-offsets tsizes))
+                     (total-rows (nth (len tsizes) row-offs))
+                     (mem-pair (rs/dlrm-param-memory-bytes
+                                 cfg (if (eq quant-mode 'legacy-fp32) 'none quant-mode)))
+                     (bytes-before (rt-active-bytes-now! sess)))
+                (if (and (fx> (len shards) 1) (not (eq quant-mode 'legacy-fp32)))
+                  ;; Streaming sharded path: allocate one BLOB_ALLOC for all sparse tables and stream shard by shard.
+                  (let* ((sparse-numel (* total-rows d))
+                         (sparse-bytes (* sparse-numel 4))
+                         (ra (sq-rpc! sess (cat "BLOB_ALLOC " (str sparse-bytes)))))
+                    (if (eq (car ra) 'err)
+                      ra
+                      (let* ((pay (cdr ra))
+                             (sp (strx/index-of pay " ")))
+                        (if (fx<= sp 0)
+                          (cons 'err (cat "load-dlrm-bundle-rt!: malformed BLOB_ALLOC: " pay))
+                          (let* ((blob-id (sub pay 0 sp))
+                                 (abs-path (sub pay (fx+ sp 1) (len pay)))
+                                 (rst (stream-all-shards-loop! bundle-dir shards abs-path d
+                                                               tnames tsizes t (map) (map))))
+                            (if (eq (car rst) 'err)
+                              (progn (sq-rpc! sess (cat "BLOB_ACK " blob-id)) rst)
+                              (let* ((shapes (car (cdr rst)))
+                                     (dn-raw (cdr (cdr rst)))
+                                     (rv (rs/validate-dlrm-raw-shapes cfg shapes)))
+                                (if (eq (car rv) 'err)
+                                  (progn (sq-rpc! sess (cat "BLOB_ACK " blob-id)) rv)
+                                  (let ((ru (sq-rpc! sess (cat "UPLOAD " blob-id " f32 " (str sparse-numel)))))
+                                    (if (eq (car ru) 'err)
+                                      (progn (sq-rpc! sess (cat "BLOB_ACK " blob-id)) ru)
+                                      (let ((tbe-f32-h (strx/parse-int-strict (strx/trim (cdr ru)))))
+                                        (if (null tbe-f32-h)
+                                          (cons 'err (cat "load-dlrm-bundle-rt!: bad UPLOAD handle: " (cdr ru)))
+                                          (let* ((triu-vals (ten/tensor-to-list (rec/dlrm-triu-indices (len tnames))))
+                                                 (rtriu (rt/rt-upload-bytes sess "i64" (len triu-vals)
+                                                                            (pack-i64-list-loop triu-vals nil))))
+                                            (if (eq (car rtriu) 'err)
+                                              (progn (free-handles-loop! sess (list tbe-f32-h)) rtriu)
+                                              (let* ((triu-h (cdr rtriu))
+                                                     (rro (rt/rt-upload-bytes sess "i64" (len row-offs)
+                                                                              (pack-i64-list-loop row-offs nil))))
+                                                (if (eq (car rro) 'err)
+                                                  (progn (free-handles-loop! sess (list tbe-f32-h triu-h)) rro)
+                                                  (finish-dlrm-upload! sess ver cfg quant-mode mem-pair bytes-before
+                                                                       total-rows d triu-h (cdr rro) tbe-f32-h
+                                                                       (cdr rv) shapes dn-raw)))))))))))))))))
+                  ;; Single-file (or legacy-fp32) path.
+                  (let ((rsd (read-shards-loop! bundle-dir shards (map) (map))))
+                    (if (eq (car rsd) 'err)
+                      rsd
+                      (let* ((shapes (car (cdr rsd)))
+                             (raw-m (cdr (cdr rsd)))
+                             (rv (rs/validate-dlrm-raw-shapes cfg shapes)))
+                        (if (eq (car rv) 'err)
+                          rv
+                          (let* ((dense-ks (cdr rv))
+                                 (triu-vals (ten/tensor-to-list (rec/dlrm-triu-indices (len tnames))))
+                                 (rtriu (rt/rt-upload-bytes sess "i64" (len triu-vals) (pack-i64-list-loop triu-vals nil))))
+                            (if (eq (car rtriu) 'err)
+                              rtriu
+                              (let ((triu-h (cdr rtriu)))
+                                (if (eq quant-mode 'legacy-fp32)
+                                  (let ((usp (upload-legacy-sparse-loop! sess raw-m tnames tsizes d (map) (list triu-h))))
+                                    (if (eq (car usp) 'err)
+                                      usp
+                                      (let* ((sp-m (cdr usp))
+                                             (udn (upload-dense-fp32-loop! sess shapes raw-m dense-ks nil)))
+                                        (if (eq (car udn) 'err)
+                                          (progn
+                                            (free-handles-loop! sess (cons triu-h (map-i64-vals sp-m (map-keys sp-m) nil)))
+                                            udn)
+                                          (let* ((bytes-after (rt-active-bytes-now! sess))
+                                                 (measured (if (and (fx>= bytes-before 0) (fx> bytes-after bytes-before))
+                                                             (- bytes-after bytes-before)
+                                                             (cdr mem-pair))))
+                                            (cons 'ok (make-quantdlrmhandle
+                                                        ver cfg 'legacy-fp32 (car mem-pair) measured
+                                                        0 0 0 0 triu-h dense-ks (cdr udn) (map) (map) sp-m (map))))))))
+                                  (let ((rro (rt/rt-upload-bytes sess "i64" (len row-offs) (pack-i64-list-loop row-offs nil))))
+                                    (if (eq (car rro) 'err)
+                                      (progn (free-handles-loop! sess (list triu-h)) rro)
+                                      (let* ((row-offs-h (cdr rro))
+                                             (sp-chunks (collect-sparse-chunks raw-m tnames nil))
+                                             (rw-f32 (upload-blob-chunks-rt! sess "f32" (* total-rows d) sp-chunks)))
+                                        (if (eq (car rw-f32) 'err)
+                                          (progn (free-handles-loop! sess (list triu-h row-offs-h)) rw-f32)
+                                          (finish-dlrm-upload! sess ver cfg quant-mode mem-pair bytes-before
+                                                               total-rows d triu-h row-offs-h (cdr rw-f32)
+                                                               dense-ks shapes raw-m)))))))))))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Execution (FP32 TBE PLAN_RUN, INT8/INT4 TBE_QUANT_FWD + QGEMM, Legacy FP32)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Looks up or lazily compiles the fused TBE_FWD PLAN_RUN plan for bucket-b.
+  (def- get-or-compile-tbe-plan! ((sess rt/RtSession) (h QuantDlrmHandle)
+                                  (bucket-b i64)) -> (pair sym any) (!io !fs !net !try)
+    (let ((pc (quantdlrmhandle-plan-cache h)))
+      (if (has pc bucket-b)
+        (cons 'ok (cons (get pc bucket-b) h))
+        (let* ((spec (rs/compile-dlrm-tbe-plan-spec (quantdlrmhandle-cfg h)
+                                                    (quantdlrmhandle-dense-ks h) bucket-b))
+               (rp (rt/rt-plan-create sess (nth 0 spec) (list (nth 1 spec)) (nth 2 spec))))
+          (if (eq (car rp) 'err)
+            rp
+            (let ((h2 (make-quantdlrmhandle
+                        (quantdlrmhandle-version h) (quantdlrmhandle-cfg h)
+                        (quantdlrmhandle-quant-mode h) (quantdlrmhandle-fp32-bytes h)
+                        (quantdlrmhandle-active-bytes h) (quantdlrmhandle-tbe-w-h h)
+                        (quantdlrmhandle-q-data-h h) (quantdlrmhandle-q-params-h h)
+                        (quantdlrmhandle-row-offs-h h) (quantdlrmhandle-triu-h h)
+                        (quantdlrmhandle-dense-ks h) (quantdlrmhandle-dense-hs h)
+                        (quantdlrmhandle-dense-w-hs h) (quantdlrmhandle-dense-b-hs h)
+                        (quantdlrmhandle-sparse-hs h) (put pc bucket-b (cdr rp)))))
+              (cons 'ok (cons (cdr rp) h2))))))))
+
+  ;; Reclaims a plan created for a bucket which failed before returning its updated owner.
+  (def- rollback-plan! ((sess rt/RtSession) (cached bool) (plan-id i64) (err (pair sym any)))
+    -> (pair sym any) (!io !net !try)
+    (if cached err
+      (let ((r (rt/rt-plan-free sess plan-id)))
+        (if (eq (car r) 'ok) err r))))
+
+  ;; Evaluates a CoalescedBatch on sess using fused TBE_FWD (FP32) or TBE_QUANT_FWD + QGEMM (INT8/INT4).
+  ;; Returns (ok . (logits-list . updated-handle)) or (err . msg).
+  (def eval-dlrm-batch-rt! ((sess rt/RtSession) (h QuantDlrmHandle)
+                            (batch rs/CoalescedBatch) (max-batch i64)) -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (let* ((cfg (quantdlrmhandle-cfg h))
+           (qm (quantdlrmhandle-quant-mode h))
+           (nd (rec/dlrmcfg-num-dense-features cfg))
+           (actual-b (rs/coalescedbatch-batch-size batch))
+           (bucket-b (if (eq qm 'none) (rs/bucket-batch-size actual-b max-batch) actual-b))
+           (dense-pad (rs/pad-dense-f32 (rs/coalescedbatch-dense-f32 batch) actual-b bucket-b nd))
+           (tbe-csr (rs/coalesce-batch-to-tbe-csr batch actual-b bucket-b))
+           (idxs (car tbe-csr))
+           (offs (cdr tbe-csr))
+           (rd (rt/rt-upload-bytes sess "f32" (* bucket-b nd)
+                                   (pack-f32-vec-loop dense-pad 0 (* bucket-b nd) nil))))
+      (if (eq (car rd) 'err)
+        rd
+        (let* ((dense-h (cdr rd))
+               (ri (rt/rt-upload-bytes sess "i64" (len idxs) (pack-i64-list-loop idxs nil))))
+          (if (eq (car ri) 'err)
+            (progn (free-handles-loop! sess (list dense-h)) ri)
+            (let* ((idx-h (cdr ri))
+                   (ro (rt/rt-upload-bytes sess "i64" (len offs) (pack-i64-list-loop offs nil))))
+              (if (eq (car ro) 'err)
+                (progn (free-handles-loop! sess (list dense-h idx-h)) ro)
+                (let ((off-h (cdr ro)))
+                  (if (eq qm 'none)
+                    (let ((rp (get-or-compile-tbe-plan! sess h bucket-b))
+                          (cached (has (quantdlrmhandle-plan-cache h) bucket-b)))
+                      (if (eq (car rp) 'err)
+                        (progn (free-handles-loop! sess (list dense-h idx-h off-h)) rp)
+                        (let* ((plan-id (car (cdr rp)))
+                               (h2 (cdr (cdr rp)))
+                               (ins (cons dense-h
+                                      (cons idx-h
+                                        (cons off-h
+                                          (cons (quantdlrmhandle-tbe-w-h h2)
+                                            (cons (quantdlrmhandle-row-offs-h h2)
+                                              (cons (quantdlrmhandle-triu-h h2)
+                                                    (quantdlrmhandle-dense-hs h2))))))))
+                               (rx (rt/rt-plan-run sess plan-id ins (list dense-h idx-h off-h))))
+                          (if (eq (car rx) 'err)
+                            (progn (free-handles-loop! sess (list dense-h idx-h off-h)) (rollback-plan! sess cached plan-id rx))
+                            (let* ((out-h (car (cdr rx)))
+                                   (rdl (rt/rt-download-bytes sess out-h))
+                                   (_fr (rt/rt-free sess out-h)))
+                              (if (eq (car rdl) 'err)
+                                (rollback-plan! sess cached plan-id rdl)
+                                (cons 'ok (cons (unpack-f32-loop (cdr rdl) (fx- actual-b 1) nil) h2))))))))
+                    (let* ((bits (if (eq qm 'int4) 4 8))
+                           (spec (rs/compile-dlrm-quant-batch-ops
+                                   cfg (quantdlrmhandle-q-data-h h) (quantdlrmhandle-q-params-h h)
+                                   (quantdlrmhandle-row-offs-h h) (quantdlrmhandle-triu-h h)
+                                   (quantdlrmhandle-dense-w-hs h) (quantdlrmhandle-dense-b-hs h)
+                                   dense-h idx-h off-h actual-b bits "q8_vnni"))
+                           (rx (rt/rt-batch-run sess (list dense-h idx-h off-h)
+                                                (list (car spec)) (cdr spec))))
+                      (if (eq (car rx) 'err)
+                        (progn (free-handles-loop! sess (list dense-h idx-h off-h)) rx)
+                        (let* ((out-h (car (cdr rx)))
+                               (rdl (rt/rt-download-bytes sess out-h))
+                               (_fr (rt/rt-free sess out-h)))
+                          (if (eq (car rdl) 'err)
+                            rdl
+                            (cons 'ok (cons (unpack-f32-loop (cdr rdl) (fx- actual-b 1) nil) h)))))))))))))))
+
+  ;; Evaluates all F sparse tables separately via EMBEDDING_BAG for legacy v1 baseline benchmarking.
+  (def- eval-legacy-sparse-loop! ((sess rt/RtSession) (sp-m (map str i64)) (names (list str))
+                                  (sizes (list i64)) (bags (list rec/CsrBag)) (d i64)
+                                  (mode-code i64) (actual-b i64) (bucket-b i64)
+                                  (acc (list i64))) -> (pair sym any) (!io !fs !net !try)
+    (if (null names)
+      (cons 'ok (reverse acc))
+      (let* ((nm (car names))
+             (bag (car bags))
+             (raw-vals (ten/tensor-to-list (rec/csrbag-values bag)))
+             (safe-vals (if (null raw-vals) (list 0) raw-vals))
+             (pad-offs (rs/pad-csr-offsets (ten/tensor-to-list (rec/csrbag-offsets bag)) actual-b bucket-b))
+             (rv (rt/rt-upload-bytes sess "i64" (len safe-vals) (pack-i64-list-loop safe-vals nil))))
+        (if (eq (car rv) 'err)
+          (progn (free-handles-loop! sess acc) rv)
+          (let* ((vh (cdr rv))
+                 (ro (rt/rt-upload-bytes sess "i64" (len pad-offs) (pack-i64-list-loop pad-offs nil))))
+            (if (eq (car ro) 'err)
+              (progn (free-handles-loop! sess (cons vh acc)) ro)
+              (let* ((oh (cdr ro))
+                     (re (rt/rt-embedding-bag sess (get sp-m nm) vh oh nil (car sizes) bucket-b d mode-code))
+                     (_fr (free-handles-loop! sess (list vh oh))))
+                (if (eq (car re) 'err)
+                  (progn (free-handles-loop! sess acc) re)
+                  (eval-legacy-sparse-loop! sess sp-m (cdr names) (cdr sizes) (cdr bags) d
+                                            mode-code actual-b bucket-b (cons (cdr re) acc))))))))))
+
+  ;; Evaluates a CoalescedBatch via the origin/main v1 path (per-table EMBEDDING_BAG + PLAN_RUN).
+  (def eval-dlrm-legacy-batch-rt! ((sess rt/RtSession) (h QuantDlrmHandle)
+                                   (batch rs/CoalescedBatch) (max-batch i64)) -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (let* ((cfg (quantdlrmhandle-cfg h))
+           (nd (rec/dlrmcfg-num-dense-features cfg))
+           (d (rec/dlrmcfg-embedding-dim cfg))
+           (mode-code (if (eq (rec/dlrmcfg-pooling-mode cfg) 'mean) 1 0))
+           (actual-b (rs/coalescedbatch-batch-size batch))
+           (bucket-b (rs/bucket-batch-size actual-b max-batch))
+           (pc (quantdlrmhandle-plan-cache h))
+           (rp (if (has pc bucket-b)
+                 (cons 'ok (cons (get pc bucket-b) h))
+                 (let* ((spec (rs/compile-dlrm-plan-spec cfg (quantdlrmhandle-dense-ks h) bucket-b))
+                        (rc (rt/rt-plan-create sess (nth 0 spec) (list (nth 1 spec)) (nth 2 spec))))
+                   (if (eq (car rc) 'err)
+                     rc
+                     (cons 'ok (cons (cdr rc)
+                                     (make-quantdlrmhandle
+                                       (quantdlrmhandle-version h) cfg 'legacy-fp32
+                                       (quantdlrmhandle-fp32-bytes h) (quantdlrmhandle-active-bytes h)
+                                       0 0 0 0 (quantdlrmhandle-triu-h h)
+                                       (quantdlrmhandle-dense-ks h) (quantdlrmhandle-dense-hs h)
+                                       (map) (map) (quantdlrmhandle-sparse-hs h)
+                                       (put pc bucket-b (cdr rc))))))))))
+      (if (eq (car rp) 'err)
+        rp
+        (let* ((plan-id (car (cdr rp)))
+               (h2 (cdr (cdr rp)))
+               (dense-pad (rs/pad-dense-f32 (rs/coalescedbatch-dense-f32 batch) actual-b bucket-b nd))
+               (rd (rt/rt-upload-bytes sess "f32" (* bucket-b nd)
+                                       (pack-f32-vec-loop dense-pad 0 (* bucket-b nd) nil))))
+          (if (eq (car rd) 'err)
+            rd
+            (let* ((dense-h (cdr rd))
+                   (rsp (eval-legacy-sparse-loop! sess (quantdlrmhandle-sparse-hs h2)
+                                                  (rec/dlrmcfg-table-names cfg)
+                                                  (rec/dlrmcfg-table-sizes cfg)
+                                                  (rs/coalescedbatch-csr-bags batch)
+                                                  d mode-code actual-b bucket-b nil)))
+              (if (eq (car rsp) 'err)
+                (progn (free-handles-loop! sess (list dense-h)) rsp)
+                (let* ((emb-hs (cdr rsp))
+                       (tmp-hs (cons dense-h emb-hs))
+                       (ins (cons dense-h (append emb-hs (cons (quantdlrmhandle-triu-h h2)
+                                                               (quantdlrmhandle-dense-hs h2)))))
+                       (rx (rt/rt-plan-run sess plan-id ins tmp-hs)))
+                  (if (eq (car rx) 'err)
+                    (progn (free-handles-loop! sess tmp-hs) rx)
+                    (let* ((out-h (car (cdr rx)))
+                           (rdl (rt/rt-download-bytes sess out-h))
+                           (_fr (rt/rt-free sess out-h)))
+                      (if (eq (car rdl) 'err)
+                        rdl
+                        (cons 'ok (cons (unpack-f32-loop (cdr rdl) (fx- actual-b 1) nil) h2)))))))))))))
+
+  ;; Releases all daemon plans and parameter handles belonging to h.
+  (def free-dlrm-bundle-rt! ((sess rt/RtSession) (h QuantDlrmHandle)) -> bool (!io !net !try)
+    (let* ((pc (quantdlrmhandle-plan-cache h))
+           (_fp (free-plans-loop! sess pc (map-keys pc)))
+           (qw-hs (map-pair-vals (quantdlrmhandle-dense-w-hs h) (map-keys (quantdlrmhandle-dense-w-hs h)) nil))
+           (qb-hs (map-i64-vals (quantdlrmhandle-dense-b-hs h) (map-keys (quantdlrmhandle-dense-b-hs h)) nil))
+           (sp-hs (map-i64-vals (quantdlrmhandle-sparse-hs h) (map-keys (quantdlrmhandle-sparse-hs h)) nil)))
+      (free-handles-loop! sess
+        (append (list (quantdlrmhandle-tbe-w-h h) (quantdlrmhandle-q-data-h h)
+                      (quantdlrmhandle-q-params-h h) (quantdlrmhandle-row-offs-h h)
+                      (quantdlrmhandle-triu-h h))
+                (append (quantdlrmhandle-dense-hs h)
+                        (append qw-hs (append qb-hs sp-hs))))))))

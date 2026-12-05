@@ -27,10 +27,17 @@
           servetelemetry-lat-buf servetelemetry-lat-cap
           servetelemetry-lat-head servetelemetry-lat-count
           parse-predict-request parse-predict-request-opts
+          content-type-binary-p
+          encode-predict-binary decode-predict-binary
+          encode-predict-response-binary decode-predict-response-binary
           logits-to-probs format-predict-response format-error-response
           parse-reload-request
           dlrm-cfg-to-config-map parse-dlrm-config-map validate-dlrm-bundle-weights
-          decode-infer-bundle-bytes compile-dlrm-plan-spec
+          decode-infer-bundle-bytes decode-infer-bundle-raw
+          parse-bundle-manifest-meta decode-safetensors-raw-shard validate-dlrm-raw-shapes
+          dlrm-param-memory-bytes
+          compile-dlrm-plan-spec compile-dlrm-tbe-plan-spec compile-dlrm-quant-batch-ops
+          table-row-offsets coalesce-batch-to-tbe-csr
           coalesce-predict-requests bucket-batch-size pad-dense-f32 pad-csr-offsets
           split-predict-outputs
           telemetry-init telemetry-record-batch telemetry-record-429
@@ -82,7 +89,7 @@
   (def- int-in-range-p ((v any) (lo i64) (hi i64)) -> bool
     (and (exact-int-p v) (>= v lo) (<= v hi)))
 
-  ;; Converts an exact integer or finite f64 JSON number into (ok . f64) or (err . msg), enforcing finite f32 range.
+  ;; Converts an exact integer or finite f64 JSON number into (ok . f64) or (err . msg), enforcing finite f32 range and the serving magnitude limit.
   (def- parse-finite-f64 ((v any) (ctx str)) -> (pair sym any)
     (cond
       ((f64p v)
@@ -91,6 +98,8 @@
           (cons 'err (cat ctx ": non-finite float value")))
          ((not (num/f64-finite-p (num/f32-round v)))
           (cons 'err (cat ctx ": float value overflows finite f32 range")))
+         ((or (f64> v 1000000000.0) (f64< v -1000000000.0))
+          (cons 'err (cat ctx ": dense feature magnitude exceeds maximum 1e9")))
          (t (cons 'ok v))))
       ((exact-int-p v)
        (let ((fv (f64 v)))
@@ -99,7 +108,9 @@
             (cons 'err (cat ctx ": integer overflows finite f64 range")))
            ((not (num/f64-finite-p (num/f32-round fv)))
             (cons 'err (cat ctx ": integer overflows finite f32 range")))
-           (t (cons 'ok fv)))))
+           ((or (f64> fv 1000000000.0) (f64< fv -1000000000.0))
+          (cons 'err (cat ctx ": dense feature magnitude exceeds maximum 1e9")))
+         (t (cons 'ok fv)))))
       (t (cons 'err (cat ctx ": expected finite number")))))
 
   ;; Returns the last element of a non-empty list of i64.
@@ -1069,10 +1080,17 @@
           ((fx> s0 cursor) (cons 'err "safetensors: gap between tensor data_offsets"))
           (t (check-intervals-cover (cdr xs) s1 data-len))))))
 
-  ;; Decodes all F32 tensor entries from a safetensors header map into (tensors raw-bytes intervals).
+  ;; Checks the exponent bits without allocating boxed floats for streamed weight shards.
+  (def- raw-f32-finite-loop ((raw str) (i i64) (n i64)) -> bool
+    (or (fx>= i n)
+        (and (not (and (fx= (fxand (byte raw (fx+ i 2)) 128) 128)
+                       (fx= (fxand (byte raw (fx+ i 3)) 127) 127)))
+             (raw-f32-finite-loop raw (fx+ i 4) n))))
+
+  ;; Decodes all F32 tensor entries from a safetensors header map into (tensors-or-shapes raw-bytes intervals).
   (def- decode-st-entries-loop ((hdr (map str any)) (ks (list str)) (w-bytes str)
-                                (data-base i64) (data-len i64)
-                                (t-acc (map str ten/Tensor))
+                                (data-base i64) (data-len i64) (raw-only bool)
+                                (t-acc (map str any))
                                 (r-acc (map str str))
                                 (iv-acc (list (pair i64 i64)))) -> (pair sym any)
     (if (null ks)
@@ -1085,7 +1103,7 @@
               (let ((rm (validate-st-metadata-loop (map-keys mv) mv)))
                 (if (eq (car rm) 'err)
                   rm
-                  (decode-st-entries-loop hdr (cdr ks) w-bytes data-base data-len t-acc r-acc iv-acc)))))
+                  (decode-st-entries-loop hdr (cdr ks) w-bytes data-base data-len raw-only t-acc r-acc iv-acc)))))
           (let ((entry (get hdr k)))
             (if (not (mapp entry))
               (cons 'err (cat "safetensors: entry must be an object: " k))
@@ -1122,11 +1140,15 @@
                              (cons 'err (cat "safetensors: byte size mismatch for " k)))
                             (t
                              (let* ((slice (sub w-bytes (fx+ data-base s0) (fx+ data-base s1)))
-                                    (rvals (unpack-f32-list-checked slice (fx- numel 1) k nil)))
+                                    (rvals (if raw-only
+                                             (if (raw-f32-finite-loop slice 0 nbytes)
+                                               (cons 'ok nil)
+                                               (cons 'err (cat "safetensors: non-finite float weight in " k)))
+                                             (unpack-f32-list-checked slice (fx- numel 1) k nil))))
                                (if (eq (car rvals) 'err)
                                  rvals
-                                 (let ((t-val (ten/tensor-from-f32-list sh (cdr rvals))))
-                                   (decode-st-entries-loop hdr (cdr ks) w-bytes data-base data-len
+                                 (let ((t-val (if raw-only sh (ten/tensor-from-f32-list sh (cdr rvals)))))
+                                   (decode-st-entries-loop hdr (cdr ks) w-bytes data-base data-len raw-only
                                                            (put t-acc k t-val)
                                                            (put r-acc k slice)
                                                            (cons (cons s0 s1) iv-acc))))))))))))))))))))
@@ -1172,7 +1194,7 @@
                                (if (not (mapp hdr))
                                  (cons 'err "safetensors: header must be a JSON object")
                                  (let ((rd (decode-st-entries-loop hdr (map-keys hdr) weights-bytes
-                                                                   data-base data-len (map) (map) nil)))
+                                                                   data-base data-len nil (map) (map) nil)))
                                    (if (eq (car rd) 'err)
                                      rd
                                      (let* ((res-l (cdr rd))
@@ -1324,4 +1346,692 @@
                                       (rec/dlrmcfg-over-arch-layers cfg) bucket-b nil int-ref st5))
            (final-reg (fx- (car (cdr r-out)) 1))
            (ops (reverse (cdr (cdr r-out)))))
-      (list n-inputs final-reg ops))))
+      (list n-inputs final-reg ops)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Binary Wire Format Codec (Content-Type: application/x-alien-recsys)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns t iff an HTTP Content-Type or Accept header specifies application/x-alien-recsys.
+  (def content-type-binary-p ((hdr str)) -> bool
+    (if (not (stringp hdr))
+      nil
+      (let* ((low (string-downcase (strx/trim hdr)))
+             (semi (strx/index-of low ";"))
+             (media (if (fx< semi 0) low (strx/trim (sub low 0 semi)))))
+        (equal media "application/x-alien-recsys"))))
+
+  ;; Encodes an f64 list into little-endian IEEE-754 f32 byte chunks (reversed accumulator).
+  (def- encode-f32-list-rev ((xs (list f64)) (acc (list str))) -> (list str)
+    (if (null xs)
+      acc
+      (encode-f32-list-rev (cdr xs) (cons (bytes-u32 (bc/f32-rounded-to-bits (car xs))) acc))))
+
+  ;; Encodes all items' dense f32 rows into reversed byte chunks.
+  (def- encode-items-dense-rev ((items (list PredictItem)) (acc (list str))) -> (list str)
+    (if (null items)
+      acc
+      (encode-items-dense-rev (cdr items) (encode-f32-list-rev (predictitem-dense (car items)) acc))))
+
+  ;; Encodes a list of non-negative i64 values as little-endian 8-byte chunks onto reversed acc.
+  (def- encode-i64-list-rev ((xs (list i64)) (acc (list str))) -> (list str)
+    (if (null xs)
+      acc
+      (encode-i64-list-rev (cdr xs) (cons (bytes-u64 (car xs)) acc))))
+
+  ;; Encodes one sparse feature's CSR (offsets[B+1] + values[nnz]) across all items.
+  (def- encode-bin-feature-csr ((items (list PredictItem)) (tidx i64) (cur-off i64)
+                                (offs-rev (list i64)) (vals-rev (list i64))) -> (pair (list i64) (list i64))
+    (if (null items)
+      (cons (reverse offs-rev) (reverse vals-rev))
+      (let* ((bag (nth-list (predictitem-sparse (car items)) tidx))
+             (next-off (fx+ cur-off (len bag))))
+        (encode-bin-feature-csr (cdr items) tidx next-off
+                                (cons next-off offs-rev)
+                                (rev-prepend-i64 bag vals-rev)))))
+
+  ;; Encodes all sparse features 0..num-sparse-1 in CSR binary blocks onto reversed chunk acc.
+  (def- encode-all-bin-sparse-rev ((items (list PredictItem)) (f i64) (num-sparse i64)
+                                   (acc (list str))) -> (list str)
+    (if (fx>= f num-sparse)
+      acc
+      (let* ((csr (encode-bin-feature-csr items f 0 (list 0) nil))
+             (acc1 (encode-i64-list-rev (car csr) acc))
+             (acc2 (encode-i64-list-rev (cdr csr) acc1)))
+        (encode-all-bin-sparse-rev items (fx+ f 1) num-sparse acc2))))
+
+  ;; Encodes a PredictRequest into the little-endian application/x-alien-recsys binary wire format.
+  ;; Header (20B): "AREC" | version=1 (u32) | B (u32) | num_dense (u32) | num_sparse (u32).
+  (def encode-predict-binary ((req PredictRequest) (num-dense i64) (num-sparse i64)) -> str
+    (let* ((items (predictrequest-items req))
+           (b (len items))
+           (hdr (list (bytes-u32 num-sparse) (bytes-u32 num-dense) (bytes-u32 b) (bytes-u32 1) "AREC"))
+           (d-chunks (encode-items-dense-rev items hdr))
+           (all-chunks (encode-all-bin-sparse-rev items 0 num-sparse d-chunks)))
+      (bytes-concat (reverse all-chunks))))
+
+  ;; Reads one row of num-dense finite LE f32 values from raw starting at byte offset pos.
+  ;; When bounded-p is true, enforces |v| <= 1e9 to prevent downstream f32/INT8 activation overflow.
+  (def- decode-bin-dense-row ((raw str) (pos i64) (rem i64) (bounded-p bool)
+                              (acc (list f64))) -> (pair sym any)
+    (if (fx<= rem 0)
+      (cons 'ok (cons (reverse acc) pos))
+      (let ((u32 (bytes-u32-at raw pos)))
+        (if (fx= (fxand u32 2139095040) 2139095040)
+          (cons 'err "binary predict: non-finite f32 value in dense block")
+          (let ((fv (bc/bits-to-f32 u32)))
+            (if (and bounded-p (or (f64> fv 1000000000.0) (f64< fv -1000000000.0)))
+              (cons 'err "binary predict: dense feature magnitude exceeds maximum 1e9")
+              (decode-bin-dense-row raw (fx+ pos 4) (fx- rem 1) bounded-p (cons fv acc))))))))
+
+  ;; Reads B rows of dense f32 features into a vector of (list f64) rows, returning (ok . (rows-vec . next-pos)).
+  (def- decode-bin-dense-rows ((raw str) (pos i64) (b i64) (num-dense i64)
+                               (acc (list (list f64)))) -> (pair sym any)
+    (if (fx<= b 0)
+      (cons 'ok (cons (list-to-vec (reverse acc)) pos))
+      (let ((rr (decode-bin-dense-row raw pos num-dense t nil)))
+        (if (eq (car rr) 'err)
+          rr
+          (decode-bin-dense-rows raw (cdr (cdr rr)) (fx- b 1) num-dense (cons (car (cdr rr)) acc))))))
+
+  ;; Reads B+1 monotonic LE i64 CSR offsets with per-bag <= 4096 and total nnz bounds check.
+  (def- decode-bin-csr-offs ((raw str) (pos i64) (idx i64) (b i64) (prev i64) (tidx i64)
+                             (acc (list i64))) -> (pair sym any)
+    (if (fx> idx b)
+      (cons 'ok (cons (reverse acc) (cons prev pos)))
+      (let ((v (bytes-i64-at raw pos)))
+        (cond
+          ((or (not (exact-int-p v)) (< v 0) (> v 1152921504606846975))
+           (cons 'err (cat "binary predict: sparse[" (str tidx) "] offset out of non-negative fixnum range")))
+          ((and (fx= idx 0) (not (fx= v 0)))
+           (cons 'err (cat "binary predict: sparse[" (str tidx) "] offsets[0] must be 0")))
+          ((and (fx> idx 0) (fx< v prev))
+           (cons 'err (cat "binary predict: sparse[" (str tidx) "] non-monotonic CSR offsets")))
+          ((and (fx> idx 0) (fx> (fx- v prev) 4096))
+           (cons 'err (cat "binary predict: sparse[" (str tidx) "] bag length exceeds maximum 4096")))
+          (t
+           (decode-bin-csr-offs raw (fx+ pos 8) (fx+ idx 1) b v tidx (cons v acc)))))))
+
+  ;; Reads nnz LE i64 sparse IDs from raw starting at pos, validating non-negative and optional vocab bound.
+  (def- decode-bin-csr-vals ((raw str) (pos i64) (rem i64) (vocab i64) (tidx i64)
+                             (acc (list i64))) -> (pair sym any)
+    (if (fx<= rem 0)
+      (cons 'ok (cons (reverse acc) pos))
+      (let ((v (bytes-i64-at raw pos)))
+        (cond
+          ((or (not (exact-int-p v)) (< v 0) (> v 1152921504606846975))
+           (cons 'err (cat "binary predict: sparse[" (str tidx) "] ID out of range")))
+          ((and (fx> vocab 0) (fx>= v vocab))
+           (cons 'err (cat "binary predict: sparse[" (str tidx) "] ID " (str v)
+                           " out of table range [0, " (str vocab) ")")))
+          (t
+           (decode-bin-csr-vals raw (fx+ pos 8) (fx- rem 1) vocab tidx (cons v acc)))))))
+
+  ;; Takes exactly n i64 elements from xs, returning (taken . rest).
+  (def- take-split-i64 ((xs (list i64)) (n i64) (acc (list i64))) -> (pair (list i64) (list i64))
+    (if (fx<= n 0)
+      (cons (reverse acc) xs)
+      (take-split-i64 (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; Splits flat values list into B per-item bags according to CSR offsets.
+  (def- split-csr-bags ((offs (list i64)) (vals (list i64)) (acc (list (list i64)))) -> (list (list i64))
+    (if (or (null offs) (null (cdr offs)))
+      (reverse acc)
+      (let* ((bag-len (fx- (cadr offs) (car offs)))
+             (sp (take-split-i64 vals bag-len nil)))
+        (split-csr-bags (cdr offs) (cdr sp) (cons (car sp) acc)))))
+
+  ;; Decodes all num-sparse CSR feature blocks into a list of per-feature (vec (list i64)), returning (ok . (feat-vecs . pos)).
+  (def- decode-bin-all-sparse ((raw str) (pos i64) (total-len i64) (b i64) (tidx i64) (num-sparse i64)
+                               (table-sizes (? (list i64))) (acc (list (vec any)))) -> (pair sym any)
+    (if (fx>= tidx num-sparse)
+      (cons 'ok (cons (reverse acc) pos))
+      (let ((offs-bytes (* (+ b 1) 8)))
+        (if (> (+ pos offs-bytes) total-len)
+          (cons 'err (cat "binary predict: truncated CSR offsets for sparse[" (str tidx) "]"))
+          (let ((ro (decode-bin-csr-offs raw pos 0 b 0 tidx nil)))
+            (if (eq (car ro) 'err)
+              ro
+              (let* ((offs (car (cdr ro)))
+                     (nnz (car (cdr (cdr ro))))
+                     (pos1 (cdr (cdr (cdr ro))))
+                     (vals-bytes (* nnz 8)))
+                (if (> (+ pos1 vals-bytes) total-len)
+                  (cons 'err (cat "binary predict: truncated CSR values for sparse[" (str tidx) "]"))
+                  (let* ((vocab (if (pairp table-sizes) (car table-sizes) 0))
+                         (next-ts (if (pairp table-sizes) (cdr table-sizes) nil))
+                         (rv (decode-bin-csr-vals raw pos1 nnz vocab tidx nil)))
+                    (if (eq (car rv) 'err)
+                      rv
+                      (let* ((vals (car (cdr rv)))
+                             (pos2 (cdr (cdr rv)))
+                             (bags-v (list-to-vec (split-csr-bags offs vals nil))))
+                        (decode-bin-all-sparse raw pos2 total-len b (fx+ tidx 1) num-sparse
+                                               next-ts (cons bags-v acc)))))))))))))
+
+  ;; Extracts item row's sparse bags across all feature vectors.
+  (def- collect-item-sparse ((feat-vecs (list (vec any))) (row i64)
+                             (acc (list (list i64)))) -> (list (list i64))
+    (if (null feat-vecs)
+      (reverse acc)
+      (collect-item-sparse (cdr feat-vecs) row (cons (at (car feat-vecs) row) acc))))
+
+  ;; Assembles B PredictItem structs from decoded dense row vector and per-feature bag vectors.
+  (def- assemble-bin-items ((dense-v (vec any)) (feat-vecs (list (vec any))) (i i64) (b i64)
+                            (acc (list PredictItem))) -> (list PredictItem)
+    (if (fx>= i b)
+      (reverse acc)
+      (assemble-bin-items dense-v feat-vecs (fx+ i 1) b
+                          (cons (make-predictitem (at dense-v i) (collect-item-sparse feat-vecs i nil)) acc))))
+
+  ;; Decodes and strictly validates an application/x-alien-recsys binary prediction request.
+  (def decode-predict-binary ((raw str) (num-dense i64) (num-sparse i64)
+                              (max-items i64) (table-sizes (? (list i64)))) -> (pair sym any)
+    (let ((total-len (len raw)))
+      (cond
+        ((or (fx<= num-dense 0) (fx<= num-sparse 0) (fx<= max-items 0))
+         (cons 'err "binary predict: invalid server feature or batch configuration"))
+        ((fx< total-len 20)
+         (cons 'err "binary predict: payload shorter than 20-byte header"))
+        ((fx> total-len 8388608)
+         (cons 'err "binary predict: payload exceeds maximum 8 MiB limit"))
+        ((not (equal (sub raw 0 4) "AREC"))
+         (cons 'err "binary predict: invalid magic (expected AREC)"))
+        (t
+         (let ((ver (bytes-u32-at raw 4))
+               (b (bytes-u32-at raw 8))
+               (nd (bytes-u32-at raw 12))
+               (ns (bytes-u32-at raw 16)))
+           (cond
+             ((not (fx= ver 1))
+              (cons 'err (cat "binary predict: unsupported wire version " (str ver))))
+             ((or (fx<= b 0) (fx> b max-items))
+              (cons 'err (cat "binary predict: batch size " (str b) " out of range [1, " (str max-items) "]")))
+             ((not (fx= nd num-dense))
+              (cons 'err (cat "binary predict: num_dense mismatch: expected " (str num-dense) ", got " (str nd))))
+             ((not (fx= ns num-sparse))
+              (cons 'err (cat "binary predict: num_sparse mismatch: expected " (str num-sparse) ", got " (str ns))))
+             (t
+              (let ((dense-bytes (* (* b nd) 4)))
+                (if (> (+ 20 dense-bytes) total-len)
+                  (cons 'err "binary predict: truncated dense f32 block")
+                  (let ((rd (decode-bin-dense-rows raw 20 b nd nil)))
+                    (if (eq (car rd) 'err)
+                      rd
+                      (let* ((dense-v (car (cdr rd)))
+                             (pos1 (cdr (cdr rd)))
+                             (rs (decode-bin-all-sparse raw pos1 total-len b 0 ns table-sizes nil)))
+                        (if (eq (car rs) 'err)
+                          rs
+                          (let ((feat-vecs (car (cdr rs)))
+                                (end-pos (cdr (cdr rs))))
+                            (if (not (fx= end-pos total-len))
+                              (cons 'err (cat "binary predict: trailing garbage bytes ("
+                                              (str (fx- total-len end-pos)) " extra)"))
+                              (cons 'ok (make-predictrequest
+                                          (assemble-bin-items dense-v feat-vecs 0 b nil) "")))))))))))))))))
+
+  ;; Encodes a prediction response into the application/x-alien-recsys binary response format.
+  ;; Header (32B): "ARES" | ver=1 (u32) | B (u32) | batch_size (u32) | bundle_version (i64) | latency_us (i64).
+  (def encode-predict-response-binary ((logits (list f64)) (probs (list f64))
+                                       (bundle-version i64) (batch-size i64)
+                                       (latency-us i64)) -> str
+    (let* ((b (len logits))
+           (hdr (list (bytes-u64 (if (fx< latency-us 0) 0 latency-us))
+                      (bytes-u64 bundle-version)
+                      (bytes-u32 batch-size)
+                      (bytes-u32 b)
+                      (bytes-u32 1)
+                      "ARES"))
+           (c1 (encode-f32-list-rev logits hdr))
+           (c2 (encode-f32-list-rev probs c1)))
+      (bytes-concat (reverse c2))))
+
+  ;; Decodes an application/x-alien-recsys binary response into (ok . (logits probs ver batch-size lat-us)).
+  (def decode-predict-response-binary ((raw str)) -> (pair sym any)
+    (let ((n (len raw)))
+      (cond
+        ((fx< n 32) (cons 'err "binary response: shorter than 32-byte header"))
+        ((not (equal (sub raw 0 4) "ARES")) (cons 'err "binary response: invalid magic (expected ARES)"))
+        (t
+         (let ((ver (bytes-u32-at raw 4))
+               (b (bytes-u32-at raw 8))
+               (batch-sz (bytes-u32-at raw 12))
+               (bundle-ver (bytes-i64-at raw 16))
+               (lat-us (bytes-i64-at raw 24)))
+           (cond
+             ((not (fx= ver 1)) (cons 'err (cat "binary response: unsupported version " (str ver))))
+             ((fx<= b 0) (cons 'err "binary response: B must be positive"))
+             ((not (fx= n (+ 32 (* b 8))))
+              (cons 'err "binary response: byte length mismatch"))
+             (t
+              (let ((rl (decode-bin-dense-row raw 32 b nil nil)))
+                (if (eq (car rl) 'err)
+                  rl
+                  (let ((rp (decode-bin-dense-row raw (cdr (cdr rl)) b nil nil)))
+                    (if (eq (car rp) 'err)
+                      rp
+                      (cons 'ok (list (car (cdr rl)) (car (cdr rp)) bundle-ver batch-sz lat-us)))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Zero-Unpack Bundle Decoder, Sharded Manifests & Memory Estimator
+  ;; ---------------------------------------------------------------------------
+
+  ;; Validates sparse table shapes in a raw shape map against DlrmCfg.
+  (def- check-sparse-shapes-loop ((shapes (map str (list i64))) (names (list str))
+                                  (sizes (list i64)) (d i64) (seen (map str bool))) -> (pair sym any)
+    (if (null names)
+      (cons 'ok seen)
+      (let* ((k (cat "sparse." (car names)))
+             (sh (map-get-or shapes k nil))
+             (exp-sh (list (car sizes) d)))
+        (cond
+          ((null sh) (cons 'err (cat "bundle missing sparse weight: " k)))
+          ((not (equal sh exp-sh)) (cons 'err (cat "bundle sparse weight shape mismatch for " k)))
+          (t (check-sparse-shapes-loop shapes (cdr names) (cdr sizes) d (put seen k t)))))))
+
+  ;; Validates MLP weight and optional bias shapes in a raw shape map against DlrmCfg.
+  (def- check-mlp-shapes-loop ((shapes (map str (list i64))) (prefix str) (idx i64)
+                               (in-dim i64) (layers (list i64)) (seen (map str bool))) -> (pair sym any)
+    (if (null layers)
+      (cons 'ok seen)
+      (let* ((out-dim (car layers))
+             (wk (cat "dense." prefix "." (str idx) ".w"))
+             (bk (cat "dense." prefix "." (str idx) ".b"))
+             (wsh (map-get-or shapes wk nil))
+             (bsh (map-get-or shapes bk nil)))
+        (cond
+          ((null wsh) (cons 'err (cat "bundle missing dense weight: " wk)))
+          ((not (equal wsh (list out-dim in-dim)))
+           (cons 'err (cat "bundle dense weight shape mismatch for " wk)))
+          ((and (not (null bsh)) (not (equal bsh (list out-dim))))
+           (cons 'err (cat "bundle dense bias shape mismatch for " bk)))
+          (t (check-mlp-shapes-loop shapes prefix (fx+ idx 1) out-dim (cdr layers)
+                                     (if (null bsh) (put seen wk t) (put (put seen wk t) bk t))))))))
+
+  ;; Extracts sorted unprefixed dense parameter keys ("dense_arch.0.w", etc.) from flat shape keys.
+  (def- extract-dense-ks-loop ((ks (list str)) (acc (list str))) -> (list str)
+    (if (null ks)
+      (reverse acc)
+      (let ((k (car ks)))
+        (if (and (fx> (len k) 6) (equal (sub k 0 6) "dense."))
+          (extract-dense-ks-loop (cdr ks) (cons (sub k 6 (len k)) acc))
+          (extract-dense-ks-loop (cdr ks) acc)))))
+
+  ;; Validates all flat tensor shapes against DlrmCfg without unpacking tensor values, returning (ok . dense-ks).
+  (def validate-dlrm-raw-shapes ((cfg rec/DlrmCfg) (shapes (map str (list i64)))) -> (pair sym any)
+    (let ((rk (check-key-prefixes-loop (map-keys shapes))))
+      (if (eq (car rk) 'err)
+        rk
+        (let* ((nd (rec/dlrmcfg-num-dense-features cfg))
+               (d (rec/dlrmcfg-embedding-dim cfg))
+               (tn (rec/dlrmcfg-table-names cfg))
+               (ts (rec/dlrmcfg-table-sizes cfg))
+               (f-cnt (len tn))
+               (over-in (fx+ d (fx/ (fx* f-cnt (fx+ f-cnt 1)) 2)))
+               (rs (check-sparse-shapes-loop shapes tn ts d (map))))
+          (if (eq (car rs) 'err)
+            rs
+            (let ((rd (check-mlp-shapes-loop shapes "dense_arch" 0 nd (rec/dlrmcfg-dense-arch-layers cfg) (cdr rs))))
+              (if (eq (car rd) 'err)
+                rd
+                (let ((ro (check-mlp-shapes-loop shapes "over_arch" 0 over-in (rec/dlrmcfg-over-arch-layers cfg) (cdr rd))))
+                  (if (eq (car ro) 'err)
+                    ro
+                    (let ((re (check-no-extra-keys-loop (map-keys shapes) (cdr ro))))
+                      (if (eq (car re) 'err) re
+                        (cons 'ok (extract-dense-ks-loop (map-keys shapes) nil)))))))))))))
+
+  ;; Validates one safetensors shard's SHA-256 and extracts (shapes-map . raw-bytes-map) without unpacking floats.
+  (def decode-safetensors-raw-shard ((shard-bytes str) (exp-sha str)) -> (pair sym any)
+    (if (not (equal (strx/bytes-to-hex (sha256 shard-bytes)) exp-sha))
+      (cons 'err "load-infer-bundle: weights shard SHA-256 mismatch")
+      (let ((rhl (read-u64-le-bounded shard-bytes)))
+        (if (eq (car rhl) 'err)
+          rhl
+          (let* ((hlen (cdr rhl))
+                 (total-len (len shard-bytes))
+                 (data-base (fx+ 8 hlen)))
+            (if (or (fx<= hlen 0) (fx> data-base total-len))
+              (cons 'err "safetensors: header length out of bounds")
+              (let ((hjr (sjson/decode (sub shard-bytes 8 data-base))))
+                (if (eq (car hjr) 'err)
+                  (cons 'err (cat "safetensors: invalid header JSON: " (str (cdr hjr))))
+                  (let ((hdr (cdr hjr)))
+                    (if (not (mapp hdr))
+                      (cons 'err "safetensors: header must be a JSON object")
+                      (let* ((dn (fx- total-len data-base))
+                             (rd (decode-st-entries-loop hdr (map-keys hdr) shard-bytes
+                                                         data-base dn t (map) (map) nil)))
+                        (if (eq (car rd) 'err)
+                          rd
+                          (let* ((res (cdr rd))
+                                 (cover (check-intervals-cover (sort-intervals (nth 2 res)) 0 dn)))
+                            (if (eq (car cover) 'err) cover
+                              (cons 'ok (cons (nth 0 res) (nth 1 res)))))))))))))))))
+
+  ;; Parses manifest.json shards array into (ok . (list (file . sha256))) rejecting unsafe path characters.
+  (def- parse-shards-vec-loop ((v (vec any)) (i i64) (n i64)
+                               (acc (list (pair str str)))) -> (pair sym any)
+    (if (fx>= i n)
+      (cons 'ok (reverse acc))
+      (let ((el (at v i)))
+        (if (not (mapp el))
+          (cons 'err "load-infer-bundle: weights_shards entry must be an object")
+          (let ((fn (map-get-or el "file" nil))
+                (sh (map-get-or el "sha256" nil)))
+            (cond
+              ((or (not (stringp fn)) (fx= (len fn) 0))
+               (cons 'err "load-infer-bundle: shard missing non-empty 'file'"))
+              ((or (fx>= (strx/index-of fn "/") 0) (fx>= (strx/index-of fn "..") 0)
+                   (not (no-ctl-bytes-loop fn 0 (len fn))))
+               (cons 'err (cat "load-infer-bundle: unsafe shard filename: " fn)))
+              ((or (not (stringp sh)) (fx= (len sh) 0))
+               (cons 'err "load-infer-bundle: shard missing 'sha256'"))
+              (t (parse-shards-vec-loop v (fx+ i 1) n (cons (cons fn sh) acc)))))))))
+
+  ;; Parses manifest.json metadata for single-file or sharded bundles, returning (ok . (ver cfg shards-list)).
+  (def parse-bundle-manifest-meta ((manifest-str str)) -> (pair sym any)
+    (let ((jr (sjson/decode manifest-str)))
+      (if (eq (car jr) 'err)
+        (cons 'err (cat "load-infer-bundle: invalid manifest JSON: " (str (cdr jr))))
+        (let ((manifest (cdr jr)))
+          (if (not (mapp manifest))
+            (cons 'err "load-infer-bundle: manifest.json must be a JSON object")
+            (let* ((fmt (map-get-or manifest "format" ""))
+                   (arch (map-get-or manifest "arch" ""))
+                   (ver (map-get-or manifest "version" nil))
+                   (cfg-raw (map-get-or manifest "config" nil)))
+              (cond
+                ((not (or (equal fmt "alien-infer-v1") (equal fmt "alien-infer-v1-sharded")))
+                 (cons 'err (cat "load-infer-bundle: unsupported bundle format: " (str fmt))))
+                ((not (equal arch "DLRM"))
+                 (cons 'err (cat "load-infer-bundle: unsupported arch (expected DLRM): " (str arch))))
+                ((not (int-in-range-p ver 0 1152921504606846975))
+                 (cons 'err "load-infer-bundle: manifest missing non-negative fixnum integer 'version'"))
+                ((or (and (equal fmt "alien-infer-v1") (has manifest "weights_shards"))
+                     (and (equal fmt "alien-infer-v1-sharded") (has manifest "weights_sha256")))
+                 (cons 'err "load-infer-bundle: weight fields do not match manifest format"))
+                (t
+                 (let ((rcfg (parse-dlrm-config-map cfg-raw)))
+                   (if (eq (car rcfg) 'err)
+                     rcfg
+                     (let ((shards-v (map-get-or manifest "weights_shards" nil)))
+                       (if (equal fmt "alien-infer-v1-sharded")
+                         (if (or (not (vecp shards-v)) (fx= (len shards-v) 0) (fx> (len shards-v) 4096))
+                           (cons 'err "load-infer-bundle: 'weights_shards' must be a non-empty array")
+                           (let ((rs (parse-shards-vec-loop shards-v 0 (len shards-v) nil)))
+                             (if (eq (car rs) 'err)
+                               rs
+                               (cons 'ok (list ver (cdr rcfg) (cdr rs))))))
+                         (let ((exp-sha (map-get-or manifest "weights_sha256" "")))
+                           (if (or (not (stringp exp-sha)) (fx= (len exp-sha) 0))
+                             (cons 'err "load-infer-bundle: manifest missing string 'weights_sha256'")
+                             (cons 'ok (list ver (cdr rcfg) (list (cons "weights.safetensors" exp-sha))))))))))))))))))
+
+  ;; Zero-unpack SHA-256 verification and validation for single-file DLRM bundles.
+  ;; Returns (ok . (list ver cfg dense-ks shapes-map raw-bytes-map)).
+  (def decode-infer-bundle-raw ((manifest-str str) (weights-bytes str)) -> (pair sym any)
+    (let ((rm (parse-bundle-manifest-meta manifest-str)))
+      (if (eq (car rm) 'err)
+        rm
+        (let* ((meta (cdr rm))
+               (ver (nth 0 meta))
+               (cfg (nth 1 meta))
+               (shards (nth 2 meta)))
+          (if (not (fx= (len shards) 1))
+            (cons 'err "decode-infer-bundle-raw: expected single-file bundle")
+            (let ((rd (decode-safetensors-raw-shard weights-bytes (cdr (car shards)))))
+              (if (eq (car rd) 'err)
+                rd
+                (let* ((shapes (car (cdr rd)))
+                       (raw-m (cdr (cdr rd)))
+                       (rv (validate-dlrm-raw-shapes cfg shapes)))
+                  (if (eq (car rv) 'err)
+                    rv
+                    (cons 'ok (list ver cfg (cdr rv) shapes raw-m)))))))))))
+
+  ;; Sums element counts across a list of i64 sizes.
+  (def- sum-i64-list ((xs (list i64)) (acc i64)) -> i64
+    (if (null xs) acc (sum-i64-list (cdr xs) (+ acc (car xs)))))
+
+  ;; Computes MLP parameter bytes (fp32-bytes . quant-bytes) for one MLP layer sequence.
+  (def- mlp-mem-bytes-loop ((in-dim i64) (layers (list i64)) (quant-p bool)
+                            (fp-acc i64) (q-acc i64)) -> (pair i64 i64)
+    (if (null layers)
+      (cons fp-acc q-acc)
+      (let* ((out-dim (car layers))
+             (w-fp (* (* out-dim in-dim) 4))
+             (b-fp (* out-dim 4))
+             (w-q (if quant-p (+ (* out-dim in-dim) (* out-dim 4)) w-fp)))
+        (mlp-mem-bytes-loop out-dim (cdr layers) quant-p
+                            (+ fp-acc (+ w-fp b-fp))
+                            (+ q-acc (+ w-q b-fp))))))
+
+  ;; Computes an analytical estimate of (fp32-param-bytes . active-param-bytes) for a DLRM config under quant-mode.
+  (def dlrm-param-memory-bytes ((cfg rec/DlrmCfg) (quant-mode sym)) -> (pair i64 i64)
+    (let* ((nd (rec/dlrmcfg-num-dense-features cfg))
+           (d (rec/dlrmcfg-embedding-dim cfg))
+           (ts (rec/dlrmcfg-table-sizes cfg))
+           (f-cnt (len ts))
+           (total-rows (sum-i64-list ts 0))
+           (over-in (fx+ d (fx/ (fx* f-cnt (fx+ f-cnt 1)) 2)))
+           (emb-fp (* (* total-rows d) 4))
+           (emb-act (cond
+                      ((eq quant-mode 'int8) (+ (* total-rows d) (* total-rows 8)))
+                      ((eq quant-mode 'int4) (+ (* total-rows (fx/ (fx+ d 1) 2)) (* total-rows 8)))
+                      (t emb-fp)))
+           (quant-p (or (eq quant-mode 'int8) (eq quant-mode 'int4)))
+           (dn-m (mlp-mem-bytes-loop nd (rec/dlrmcfg-dense-arch-layers cfg) quant-p 0 0))
+           (ov-m (mlp-mem-bytes-loop over-in (rec/dlrmcfg-over-arch-layers cfg) quant-p 0 0)))
+      (cons (+ emb-fp (+ (car dn-m) (car ov-m)))
+            (+ emb-act (+ (cdr dn-m) (cdr ov-m))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Fused TBE CSR Packing, TBE FP32 Plan Compiler, and INT8/INT4 Batch Compiler
+  ;; ---------------------------------------------------------------------------
+
+  ;; Builds table_row_offsets [0, V_0, V_0+V_1, ..., total_rows] for TBE_FWD / TBE_QUANT_FWD.
+  (def- table-row-offsets-loop ((sizes (list i64)) (cur i64) (acc (list i64))) -> (list i64)
+    (if (null sizes)
+      (reverse acc)
+      (let ((nxt (+ cur (car sizes))))
+        (table-row-offsets-loop (cdr sizes) nxt (cons nxt acc)))))
+
+  ;; Computes prefix-sum table row offsets [T+1] for packed TBE embedding tables.
+  (def table-row-offsets ((table-sizes (list i64))) -> (list i64)
+    (table-row-offsets-loop table-sizes 0 (list 0)))
+
+  ;; Shifts every offset after the first element in offs by base-off onto reversed accumulator acc.
+  (def- append-shifted-offs ((offs (list i64)) (base-off i64) (acc (list i64))) -> (list i64)
+    (if (null offs)
+      acc
+      (append-shifted-offs (cdr offs) base-off (cons (fx+ base-off (car offs)) acc))))
+
+  ;; Packs all T CsrBags (padded from actual-b to bucket-b) into flat TBE (indices . bag-offsets).
+  (def- tbe-csr-bags-loop ((bags (list rec/CsrBag)) (actual-b i64) (bucket-b i64)
+                           (cur-off i64) (idx-rev (list i64)) (off-rev (list i64))) -> (pair (list i64) (list i64))
+    (if (null bags)
+      (let ((idxs (reverse idx-rev))
+            (offs (reverse off-rev)))
+        (cons (if (null idxs) (list 0) idxs) offs))
+      (let* ((bag (car bags))
+             (vals (ten/tensor-to-list (rec/csrbag-values bag)))
+             (raw-offs (ten/tensor-to-list (rec/csrbag-offsets bag)))
+             (pad-offs (pad-csr-offsets raw-offs actual-b bucket-b))
+             (off-rev1 (append-shifted-offs (cdr pad-offs) cur-off off-rev))
+             (next-off (fx+ cur-off (len vals))))
+        (tbe-csr-bags-loop (cdr bags) actual-b bucket-b next-off
+                           (rev-prepend-i64 vals idx-rev) off-rev1))))
+
+  ;; Flattens a CoalescedBatch's per-table CsrBags into TBE CSR (indices . bag-offsets) of length T*bucket-b+1.
+  (def coalesce-batch-to-tbe-csr ((batch CoalescedBatch) (actual-b i64)
+                                  (bucket-b i64)) -> (pair (list i64) (list i64))
+    (tbe-csr-bags-loop (coalescedbatch-csr-bags batch) actual-b bucket-b 0 nil (list 0)))
+
+  ;; Compiles full DLRM (fused TBE_FWD + dense MLP + dot interaction + over MLP) into ONE PLAN_CREATE_INLINE spec.
+  ;; Inputs: p:0=dense, p:1=tbe_indices, p:2=tbe_bag_offs, p:3=tbe_weights, p:4=tbe_row_offs, p:5=triu, p:6..=dense_ks.
+  (def compile-dlrm-tbe-plan-spec ((cfg rec/DlrmCfg) (dense-ks (list str)) (bucket-b i64)) -> (list any)
+    (let* ((nd (rec/dlrmcfg-num-dense-features cfg))
+           (d (rec/dlrmcfg-embedding-dim cfg))
+           (f-cnt (len (rec/dlrmcfg-table-names cfg)))
+           (mode-code (if (eq (rec/dlrmcfg-pooling-mode cfg) 'mean) 1 0))
+           (m (fx+ 1 f-cnt))
+           (m2 (fx* m m))
+           (t-cnt (fx/ (fx* f-cnt (fx+ f-cnt 1)) 2))
+           (pref-map (index-param-refs dense-ks 6 (map)))
+           (n-inputs (fx+ 6 (len dense-ks)))
+           (st0 (cons 0 nil))
+           ;; 1. Fused multi-table TBE_FWD -> [B, F*D]
+           (em-tbe (plan-emit st0 (cat "TBE_FWD p:3 p:4 p:1 p:2 none "
+                                       (str bucket-b) " " (str f-cnt) " " (str d) " " (str mode-code))))
+           (tbe-ref (car em-tbe))
+           (st1 (cdr em-tbe))
+           ;; 2. Bottom dense MLP -> dense_emb [B, D]
+           (r-dn (plan-emit-mlp-loop pref-map "dense_arch" 0 nd
+                                     (rec/dlrmcfg-dense-arch-layers cfg) bucket-b t "p:0" st1))
+           (dn-ref (car r-dn))
+           (st2 (cdr r-dn))
+           ;; 3. Concat [dense_emb, tbe_out] -> combined [B, (1+F)*D] in one CONCAT2
+           (em-comb (plan-emit st2 (cat "CONCAT2 " dn-ref " " tbe-ref " "
+                                        (str bucket-b) " " (str d) " " (str (fx* f-cnt d)))))
+           (comb-ref (car em-comb))
+           (st3 (cdr em-comb))
+           ;; 4. Pairwise dot interactions: BMM(combined, combined^T) -> dots [B, M, M]
+           (em-bmm (plan-emit st3 (cat "BMM " comb-ref " " comb-ref " "
+                                       (str bucket-b) " " (str m) " " (str m) " " (str d) " 0 1")))
+           (dots-ref (car em-bmm))
+           (st4 (cdr em-bmm))
+           ;; 5. Upper-triangular gather via p:5 (triu_idx [T]) -> picked [B, T]
+           (r-pick (if (fx= bucket-b 1)
+                     (plan-emit st4 (cat "GATHER " dots-ref " p:5 " (str m2) " 1"))
+                     (let* ((em-t1 (plan-emit st4
+                                     (cat "COPY_STRIDED " dots-ref " 2 0 "
+                                          (str m2) "," (str bucket-b) " 1," (str m2) " "
+                                          (str (fx* bucket-b m2)) " 0 " (str bucket-b) ",1")))
+                            (em-g (plan-emit (cdr em-t1)
+                                    (cat "GATHER " (car em-t1) " p:5 " (str m2) " " (str bucket-b))))
+                            (em-t2 (plan-emit (cdr em-g)
+                                     (cat "COPY_STRIDED " (car em-g) " 2 0 "
+                                          (str bucket-b) "," (str t-cnt) " 1," (str bucket-b) " "
+                                          (str (fx* bucket-b t-cnt)) " 0 " (str t-cnt) ",1"))))
+                       em-t2)))
+           (pick-ref (car r-pick))
+           (st5 (cdr r-pick))
+           ;; 6. Concat dense_emb [B, D] and picked [B, T] -> inter [B, D + T]
+           (em-int (plan-emit st5 (cat "CONCAT2 " dn-ref " " pick-ref " "
+                                       (str bucket-b) " " (str d) " " (str t-cnt))))
+           (int-ref (car em-int))
+           (st6 (cdr em-int))
+           ;; 7. Over-arch MLP -> logits [B, 1]
+           (r-out (plan-emit-mlp-loop pref-map "over_arch" 0 (fx+ d t-cnt)
+                                      (rec/dlrmcfg-over-arch-layers cfg) bucket-b nil int-ref st6))
+           (final-reg (fx- (car (cdr r-out)) 1))
+           (ops (reverse (cdr (cdr r-out)))))
+      (list n-inputs final-reg ops)))
+
+  ;; Emits quantized MLP layers (QGEMM + optional broadcast bias + optional ReLU) into BATCH_INLINE op list.
+  (def- quant-emit-mlp-loop ((w-hs (map str (pair i64 i64))) (b-hs (map str i64))
+                             (prefix str) (idx i64) (in-dim i64) (layers (list i64))
+                             (b i64) (final-relu-p bool) (qgemm-mode str) (x-ref str)
+                             (st (pair i64 (list str)))) -> (pair str (pair i64 (list str)))
+    (if (null layers)
+      (cons x-ref st)
+      (let* ((out-dim (car layers))
+             (last-p (null (cdr layers)))
+             (wk (cat prefix "." (str idx) ".w"))
+             (bk (cat prefix "." (str idx) ".b"))
+             (wp (get w-hs wk))
+             (qw-ref (cat "h:" (str (car wp))))
+             (qs-ref (cat "h:" (str (cdr wp))))
+             (em-mm (plan-emit st (cat "QGEMM " qgemm-mode " " x-ref " " qw-ref " " qs-ref " "
+                                       (str b) " " (str out-dim) " " (str in-dim))))
+             (mm-ref (car em-mm))
+             (st1 (cdr em-mm))
+             (b-res (if (has b-hs bk)
+                      (let ((b-ref (cat "h:" (str (get b-hs bk)))))
+                        (if (fx= b 1)
+                          (plan-emit st1 (cat "EW_BINARY add " mm-ref " " b-ref))
+                          (let* ((em-bc (plan-emit st1
+                                          (cat "COPY_STRIDED " b-ref " 2 0 "
+                                               (str b) "," (str out-dim) " 0,1 "
+                                               (str (fx* b out-dim)) " 0 "
+                                               (str out-dim) ",1")))
+                                 (bc-ref (car em-bc)))
+                            (plan-emit (cdr em-bc) (cat "EW_BINARY add " mm-ref " " bc-ref)))))
+                      (cons mm-ref st1)))
+             (y-ref (car b-res))
+             (st2 (cdr b-res))
+             (a-res (if (or (not last-p) final-relu-p)
+                      (plan-emit st2 (cat "EW_UNARY relu " y-ref))
+                      (cons y-ref st2))))
+        (quant-emit-mlp-loop w-hs b-hs prefix (fx+ idx 1) out-dim (cdr layers) b
+                             final-relu-p qgemm-mode (car a-res) (cdr a-res)))))
+
+  ;; Compiles full quantized DLRM (TBE_QUANT_FWD + QGEMM MLPs + dot interaction) into one BATCH_INLINE op list.
+  ;; Returns (cons out-reg op-lines).
+  (def compile-dlrm-quant-batch-ops ((cfg rec/DlrmCfg) (q-data-h i64) (q-params-h i64)
+                                     (row-offs-h i64) (triu-h i64)
+                                     (dense-w-hs (map str (pair i64 i64))) (dense-b-hs (map str i64))
+                                     (dense-h i64) (idx-h i64) (bag-offs-h i64)
+                                     (batch-b i64) (emb-bits i64) (qgemm-mode str)) -> (pair i64 (list str))
+    (let* ((nd (rec/dlrmcfg-num-dense-features cfg))
+           (d (rec/dlrmcfg-embedding-dim cfg))
+           (f-cnt (len (rec/dlrmcfg-table-names cfg)))
+           (mode-code (if (eq (rec/dlrmcfg-pooling-mode cfg) 'mean) 1 0))
+           (m (fx+ 1 f-cnt))
+           (m2 (fx* m m))
+           (t-cnt (fx/ (fx* f-cnt (fx+ f-cnt 1)) 2))
+           (triu-ref (cat "h:" (str triu-h)))
+           (st0 (cons 0 nil))
+           ;; 1. Fused in-register quantized TBE_QUANT_FWD -> [B, F*D] f32
+           (em-tbe (plan-emit st0 (cat "TBE_QUANT_FWD h:" (str q-data-h) " h:" (str q-params-h)
+                                       " h:" (str row-offs-h) " h:" (str idx-h) " h:" (str bag-offs-h)
+                                       " none " (str batch-b) " " (str f-cnt) " " (str d) " "
+                                       (str emb-bits) " " (str mode-code))))
+           (tbe-ref (car em-tbe))
+           (st1 (cdr em-tbe))
+           ;; 2. Bottom quantized dense MLP -> dense_emb [B, D]
+           (r-dn (quant-emit-mlp-loop dense-w-hs dense-b-hs "dense_arch" 0 nd
+                                      (rec/dlrmcfg-dense-arch-layers cfg) batch-b t qgemm-mode
+                                      (cat "h:" (str dense-h)) st1))
+           (dn-ref (car r-dn))
+           (st2 (cdr r-dn))
+           ;; 3. Concat [dense_emb, tbe_out] -> combined [B, (1+F)*D]
+           (em-comb (plan-emit st2 (cat "CONCAT2 " dn-ref " " tbe-ref " "
+                                        (str batch-b) " " (str d) " " (str (fx* f-cnt d)))))
+           (comb-ref (car em-comb))
+           (st3 (cdr em-comb))
+           ;; 4. Pairwise dot interactions: BMM -> dots [B, M, M]
+           (em-bmm (plan-emit st3 (cat "BMM " comb-ref " " comb-ref " "
+                                       (str batch-b) " " (str m) " " (str m) " " (str d) " 0 1")))
+           (dots-ref (car em-bmm))
+           (st4 (cdr em-bmm))
+           ;; 5. Upper-triangular gather -> picked [B, T]
+           (r-pick (if (fx= batch-b 1)
+                     (plan-emit st4 (cat "GATHER " dots-ref " " triu-ref " " (str m2) " 1"))
+                     (let* ((em-t1 (plan-emit st4
+                                     (cat "COPY_STRIDED " dots-ref " 2 0 "
+                                          (str m2) "," (str batch-b) " 1," (str m2) " "
+                                          (str (fx* batch-b m2)) " 0 " (str batch-b) ",1")))
+                            (em-g (plan-emit (cdr em-t1)
+                                    (cat "GATHER " (car em-t1) " " triu-ref " " (str m2) " " (str batch-b))))
+                            (em-t2 (plan-emit (cdr em-g)
+                                     (cat "COPY_STRIDED " (car em-g) " 2 0 "
+                                          (str batch-b) "," (str t-cnt) " 1," (str batch-b) " "
+                                          (str (fx* batch-b t-cnt)) " 0 " (str t-cnt) ",1"))))
+                       em-t2)))
+           (pick-ref (car r-pick))
+           (st5 (cdr r-pick))
+           ;; 6. Concat dense_emb and picked -> inter [B, D + T]
+           (em-int (plan-emit st5 (cat "CONCAT2 " dn-ref " " pick-ref " "
+                                       (str batch-b) " " (str d) " " (str t-cnt))))
+           (int-ref (car em-int))
+           (st6 (cdr em-int))
+           ;; 7. Over-arch quantized MLP -> logits [B, 1]
+           (r-out (quant-emit-mlp-loop dense-w-hs dense-b-hs "over_arch" 0 (fx+ d t-cnt)
+                                       (rec/dlrmcfg-over-arch-layers cfg) batch-b nil qgemm-mode
+                                       int-ref st6))
+           (final-reg (fx- (car (cdr r-out)) 1))
+           (ops (reverse (cdr (cdr r-out)))))
+      (cons final-reg ops))))

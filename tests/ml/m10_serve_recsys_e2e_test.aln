@@ -498,9 +498,11 @@
   t)
 
 ;; Writes an executable wrapper that records its PID in pid-file and execs real-bin with its arguments, so the
-;; test can signal the exact process (exec keeps the PID, and the daemon's parent stays the server).
-(def- write-pid-wrapper! ((path str) (pid-file str) (real-bin str)) -> str (!fs !exec)
-  (write-file path (cat "#!/bin/sh\necho $$ > '" pid-file "'\nexec '" real-bin "' \"$@\"\n"))
+;; test can signal the exact process (exec keeps the PID). The permanent-failure fixture refuses a restart.
+(def- write-pid-wrapper! ((path str) (pid-file str) (real-bin str) (once bool)) -> str (!fs !exec)
+  (write-file path (cat "#!/bin/sh\n"
+                       (if once (cat "if [ -s '" pid-file "' ]; then exit 1; fi\n") "")
+                       "echo $$ > '" pid-file "'\nexec '" real-bin "' \"$@\"\n"))
   (sh/exec-cmd (list "chmod" "755" path) "")
   path)
 
@@ -535,15 +537,15 @@
                             (rpc-ms str) (reload-ms str)) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
   (let* ((port-file (sh/path-join tmpdir (cat tag ".port")))
          (srv-wrap (write-pid-wrapper! (sh/path-join tmpdir (cat tag "_srv.sh"))
-                                       (sh/path-join tmpdir (cat tag "_srv.pid")) srv-bin))
+                                       (sh/path-join tmpdir (cat tag "_srv.pid")) srv-bin nil))
          (ph (proc-spawn (list srv-wrap "--port" "0" "--port-file" port-file "--bundle" v1-dir
                                "--rt-bin" rt-wrap "--max-batch" "8" "--max-wait-ms" "2"
                                "--max-queue" "64" "--rpc-timeout-ms" rpc-ms
-                               "--reload-timeout-ms" reload-ms "--backend" "cpu"))))
+                               "--reload-timeout-ms" reload-ms "--transport" "unix" "--backend" "cpu"))))
     (cons ph (wait-for-port-file! port-file 300))))
 
 ;; Gate 15 (LOW-2): with the daemon paused, an in-flight and a queued reload both time out (504) and are fenced:
-;; neither ever applies after the 504, the staged bundle is freed, and v1 keeps serving with 12 live handles.
+;; neither ever applies after the 504, the staged bundle is freed, and v1 keeps serving with 11 live handles.
 (def- gate-reload-fence! ((probe-bin str) (port i64) (rt-pid str) (v2-dir str) (body0 str)
                           (ref0-v1 (pair f64 f64))) -> bool (!io !fs-ro !exec !try)
   (assert-eq "SIGSTOP daemon (reload fence)" 0 (sh-run! (cat "kill -STOP " rt-pid)))
@@ -558,7 +560,7 @@
     (assert-true "504 body says cancelled" (strx/contains (cdr (at r1 1)) "cancelled"))
     (let ((rz (wait-ready! probe-bin port 100)))
       (assert-eq "fenced reload: version still 1" 1 (get rz "version"))
-      (assert-eq "fenced reload: staged bundle freed (handles == 12)" 12 (get rz "active_handles"))
+      (assert-eq "fenced reload: staged bundle freed (handles == 11)" 11 (get rz "active_handles"))
       (assert-eq "fenced reload: active_blobs == 0" 0 (get rz "active_blobs")))
     (assert-predict-parity! "fenced reload v1 predict" probe-bin port body0 1 ref0-v1)
     (let* ((mr (http-request! probe-bin port "GET" "/metrics" ""))
@@ -566,12 +568,12 @@
       (assert-eq "fence metrics reload_count" 0 (get mj "reload_count"))
       (assert-eq "fence metrics reload_failures" 2 (get mj "reload_failures"))
       (assert-eq "fence metrics active_version" 1 (get mj "active_version")))
-    (print "  [OK] Gate 15: Timed-out in-flight + queued reloads -> 504 and fenced (v1 kept, 12 handles, no late swap)")
+    (print "  [OK] Gate 15: Timed-out in-flight + queued reloads -> 504 and fenced (v1 kept, 11 handles, no late swap)")
     t))
 
-;; Gate 16 (MED-1 + LOW-1): a daemon paused past --rpc-timeout-ms fails closed (readyz/predict/reload -> 503) while
-;; the in-flight request is held, then recovers in sync after SIGCONT: the held request and every later predict
-;; get their own correct reply (no "response id mismatch"), and /readyz reports fresh live counts.
+;; Gate 16: a daemon paused past --rpc-timeout-ms fails the dispatched batch and new work with 503.
+;; Its matching RPC reply remains outstanding; after SIGCONT the same daemon serves correct predictions
+;; and /readyz reports fresh live counts.
 (def- gate-stalled-daemon! ((probe-bin str) (port i64) (rt-pid str) (v2-dir str) (body0 str)
                             (ref0-v1 (pair f64 f64))) -> bool (!io !fs-ro !exec !try)
   (assert-eq "SIGSTOP daemon (stall)" 0 (sh-run! (cat "kill -STOP " rt-pid)))
@@ -582,9 +584,9 @@
          (rl (xa-try (lambda () (http-request! probe-bin port "POST" "/v1/reload"
                                   (cat "{\"bundle_dir\":\"" v2-dir "\"}")))))
          (mz (xa-try (lambda () (http-request! probe-bin port "GET" "/metrics" ""))))
-         (_c (sh-run! (cat "kill -CONT " rt-pid)))
          (h-status (xa-try (lambda () (proc-read-line held))))
          (h-body (xa-try (lambda () (proc-read-line held))))
+         (_c (sh-run! (cat "kill -CONT " rt-pid)))
          (h-rc (proc-wait held)))
     (assert-true "stalled readyz answered" (eq (at rz 0) 'ok))
     (assert-eq "stalled daemon -> readyz 503" 503 (car (at rz 1)))
@@ -597,18 +599,16 @@
     (assert-true "stalled metrics answered" (eq (at mz 0) 'ok))
     (assert-eq "stalled daemon -> /metrics still 200" 200 (car (at mz 1)))
     (assert-eq "held predict probe exit" 0 h-rc)
-    (assert-eq "held in-flight predict completes after SIGCONT" "200" (at h-status 1))
-    (let ((hj (assert-ok "held predict json" (sjson/decode (at h-body 1)))))
-      (assert-close "held predict logit (own reply, no desync)" (car ref0-v1)
-        (json-num-f64 (at (get hj "logits") 0)) 0.00001))
+    (assert-eq "in-flight predict fails before SIGCONT" "503" (at h-status 1))
+    (assert-true "in-flight response identifies soft stall" (strx/contains (at h-body 1) "inference runtime stalled"))
     (let ((rz2 (wait-ready! probe-bin port 100)))
       (assert-eq "recovered readyz version" 1 (get rz2 "version"))
-      (assert-eq "recovered readyz live active_handles == 12" 12 (get rz2 "active_handles"))
+      (assert-eq "recovered readyz live active_handles == 11" 11 (get rz2 "active_handles"))
       (assert-eq "recovered readyz live active_blobs == 0" 0 (get rz2 "active_blobs")))
     (assert-predict-parity! "recovered predict 1" probe-bin port body0 1 ref0-v1)
     (assert-predict-parity! "recovered predict 2" probe-bin port body0 1 ref0-v1)
     (assert-predict-parity! "recovered predict 3" probe-bin port body0 1 ref0-v1)
-    (print "  [OK] Gate 16: Daemon stalled past --rpc-timeout-ms -> readyz/predict/reload 503, held request + recovery in sync")
+    (print "  [OK] Gate 16: In-flight and new work return 503 on stall; retained RPC reply lets the daemon resume in sync")
     t))
 
 ;; Gate 17 (LOW-1): a killed daemon is reported honestly: /readyz 503 "unavailable" (never stale ready:true with old
@@ -642,7 +642,7 @@
                             (body0 str) (ref0-v1 (pair f64 f64))) -> bool (!io !fs !fs-ro !exec !try)
   (assert-true "sh available for fault injection" (sh/file-p "/bin/sh"))
   ;; Fault server A: reload fence (LOW-2), then stall + recovery (MED-1/LOW-1), then a clean 0-leak shutdown.
-  (let* ((rt-wrap-a (write-pid-wrapper! (sh/path-join tmpdir "fa_rt.sh") (sh/path-join tmpdir "fa_rt.pid") rt-bin))
+  (let* ((rt-wrap-a (write-pid-wrapper! (sh/path-join tmpdir "fa_rt.sh") (sh/path-join tmpdir "fa_rt.pid") rt-bin nil))
          (sa (launch-fault-server! srv-bin tmpdir "fa" v1-dir rt-wrap-a "3000" "300"))
          (port-a (cdr sa))
          (res-a (xa-try
@@ -661,7 +661,7 @@
         (assert-eq "fault server exit 0 after stall recovery (active_handles==0 && active_blobs==0)" 0 wrc)
         (print "  [OK] Gate 16b: Post-recovery graceful shutdown exited 0 (active_handles=0, active_blobs=0)"))))
   ;; Fault server B: killed daemon (LOW-1 honest readiness) and a prompt, honest non-zero teardown.
-  (let* ((rt-wrap-b (write-pid-wrapper! (sh/path-join tmpdir "fb_rt.sh") (sh/path-join tmpdir "fb_rt.pid") rt-bin))
+  (let* ((rt-wrap-b (write-pid-wrapper! (sh/path-join tmpdir "fb_rt.sh") (sh/path-join tmpdir "fb_rt.pid") rt-bin t))
          (sb (launch-fault-server! srv-bin tmpdir "fb" v1-dir rt-wrap-b "3000" "300"))
          (port-b (cdr sb))
          (res-b (xa-try
@@ -786,9 +786,10 @@
                                         (assert-eq "POST /healthz -> 405" 405 (car m405-h))
                                         (assert-eq "readyz ready" '__sjson_true (get rz-j "ready"))
                                         (assert-eq "readyz version" 1 (get rz-j "version"))
-                                        (assert-eq "readyz initial active_handles == 12" 12 (get rz-j "active_handles"))
+                                        ;; Fused TBE stores three per-table weights in one table plus one row-offset buffer.
+                                        (assert-eq "readyz initial active_handles == 11" 11 (get rz-j "active_handles"))
                                         (assert-eq "readyz initial active_blobs == 0" 0 (get rz-j "active_blobs"))
-                                        (print "  [OK] Gate 5: GET/HEAD /healthz & /readyz (version=1, handles=12, blobs=0) + HTTP 405"))
+                                        (print "  [OK] Gate 5: GET/HEAD /healthz & /readyz (version=1, handles=11, blobs=0) + HTTP 405"))
 
                                       ;; Single POST /v1/predict -> exact parity vs offline v1 (< 1e-5)
                                       (let* ((pr (http-request! probe-bin port "POST" "/v1/predict" (sample-to-json sample0 "single-v1")))
@@ -859,7 +860,7 @@
                                         (assert-eq "NaN weight reload rejected 422" 422 (car rel-nan))
                                         (assert-eq "extra key reload rejected 422" 422 (car rel-ext))
                                         (assert-eq "readyz still 200 after bad reloads" 200 (car rz-after))
-                                        (assert-eq "active_handles still 12 after 5 failed reloads" 12 (get rz-aj "active_handles"))
+                                        (assert-eq "active_handles still 11 after 5 failed reloads" 11 (get rz-aj "active_handles"))
                                         (assert-eq "active_blobs still 0 after 5 failed reloads" 0 (get rz-aj "active_blobs"))
                                         (assert-eq "v1 intact status" 200 (car pr-still))
                                         (assert-eq "v1 intact version" 1 (get pj-still "bundle_version"))
@@ -882,7 +883,7 @@
                                         (assert-eq "reload 2 status" 200 (car rel-ok2))
                                         (assert-eq "reload 3 status" 200 (car rel-ok3))
                                         (assert-eq "valid reload version" 2 (get rel-j "version"))
-                                        (assert-eq "active_handles == 12 after rapid reloads" 12 (get rz-v2 "active_handles"))
+                                        (assert-eq "active_handles == 11 after rapid reloads" 11 (get rz-v2 "active_handles"))
                                         (assert-eq "active_blobs == 0 after rapid reloads" 0 (get rz-v2 "active_blobs"))
                                         (assert-eq "v2 predict status" 200 (car pr-v2))
                                         (assert-eq "v2 predict version" 2 (get pj-v2 "bundle_version"))
