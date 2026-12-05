@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 1477 fns, 0 structs | 105 effectful]
+// [Alien pure view (js) | 1480 fns, 0 structs | 105 effectful]
 // effects: sys-exec=53, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -12325,7 +12325,7 @@ function xarRenderModule(form, stbl, lang, annotate) {
 /** Map an Alien FFI boundary type name to its Rust C-ABI type string. */
 /** @param {string} tname @returns {string} */
 function xarFfiRustTy(tname) {
-  if (al_equal(tname, "i64")) {
+  if ((al_equal(tname, "i64") || al_equal(tname, "int"))) {
     return "i64";
   } else if (al_equal(tname, "u64")) {
     return "u64";
@@ -12412,24 +12412,97 @@ function xarFfiCbSigText(ps, rty) {
   return (stringJoin(xarFfiCfnMemberTys(ps, "alien", null), ",") + "->" + stringDowncase(String(rty)));
 }
 
-/**
- * Rewrite one expression so every well-formed `(ffi-callback f ((p t) ...) -> r)` becomes `(ffi-callback f "sig")`,
- * letting every target-language renderer print it as an ordinary call taking a function reference.
- */
+/** Rewrite executable callbacks for target-language emitters, keeping syntax and data positions intact. */
 function xarFfiCbNormExpr(e) {
   if ((!pairp(e))) {
     return e;
-  } else if ((symbolp(head(e)) && al_equal(String(head(e)), "quote"))) {
-    return e;
-  } else if ((symbolp(head(e)) &&
-    al_equal(String(head(e)), "ffi-callback") &&
-    (xarProperListLen(e) === 5n) &&
-    symbolp(head(tail(e))) &&
-    symbolp(nth(3n, e)) &&
-    al_equal(String(nth(3n, e)), "->"))) {
-    return [head(e), head(tail(e)), xarFfiCbSigText(nth(2n, e), nth(4n, e))];
   } else {
-    return xarFfiCbNormList(e, null);
+    const hd = head(e);
+    const args = tail(e);
+    const hn = (symbolp(hd) ? stringDowncase(String(hd)) : "");
+    if ((al_equal(hn, "quote") ||
+      al_equal(hn, "__xa_vec_lit") ||
+      al_equal(hn, "extern-c") ||
+      al_equal(hn, "export-c"))) {
+      return e;
+    } else if ((al_equal(hn, "quasiquote") && pairp(args) && (tail(args) === null))) {
+      return [hd, xarFfiCbNormQq(head(args), 1n)];
+    } else if ((al_equal(hn, "ffi-callback") &&
+      (xarProperListLen(e) === 5n) &&
+      symbolp(head(tail(e))) &&
+      symbolp(nth(3n, e)) &&
+      al_equal(String(nth(3n, e)), "->"))) {
+      return [hd, head(tail(e)), xarFfiCbSigText(nth(2n, e), nth(4n, e))];
+    } else if (((al_equal(hn, "case") || al_equal(hn, "match")) && pairp(args))) {
+      return cons(hd, cons(xarFfiCbNormExpr(head(args)), xarFfiCbNormItems(tail(args), null)));
+    } else if (al_equal(hn, "recv-match")) {
+      return cons(hd, xarFfiCbNormItems(args, null));
+    } else if (al_equal(hn, "cond")) {
+      return cons(hd, xarFfiCbNormClauses(args, null));
+    } else if (((al_equal(hn, "let") || al_equal(hn, "let*") || al_equal(hn, "par-let")) && pairp(args))) {
+      return cons(hd, cons(xarFfiCbNormItems(head(args), null), xarFfiCbNormList(tail(args), null)));
+    } else if (((al_equal(hn, "lambda") || al_equal(hn, "bind") || al_equal(hn, "mv-let")) && pairp(args))) {
+      return cons(hd, cons(head(args), xarFfiCbNormList(tail(args), null)));
+    } else if (((al_equal(hn, "def") ||
+        al_equal(hn, "def-") ||
+        al_equal(hn, "defun") ||
+        al_equal(hn, "defun-local") ||
+        al_equal(hn, "defmacro")) &&
+      pairp(args) &&
+      pairp(tail(args)))) {
+      return cons(hd, cons(head(args), cons(head(tail(args)), xarFfiCbNormList(tail(tail(args)), null))));
+    } else {
+      return xarFfiCbNormList(e, null);
+    }
+  }
+}
+
+/** Walk quasiquoted data without rewriting it; only depth-one unquotes return to executable code. */
+// local
+/** @param {bigint} depth */
+function xarFfiCbNormQq(e, depth) {
+  if ((!pairp(e))) {
+    return e;
+  } else {
+    const hd = head(e);
+    const args = tail(e);
+    const hn = ((symbolp(hd) && pairp(args) && (tail(args) === null)) ? stringDowncase(String(hd)) : "");
+    if (al_equal(hn, "quasiquote")) {
+      return [hd, xarFfiCbNormQq(head(args), al_wrap((depth + 1n)))];
+    } else if ((al_equal(hn, "unquote") || al_equal(hn, "unquote-splicing"))) {
+      return [
+        hd,
+        (
+          (depth === 1n)
+            ? xarFfiCbNormExpr(head(args))
+            : xarFfiCbNormQq(head(args), al_wrap((depth - 1n)))
+        )
+      ];
+    } else {
+      return cons(xarFfiCbNormQq(hd, depth), xarFfiCbNormQq(args, depth));
+    }
+  }
+}
+
+/** Keep case keys, match patterns, and let binders opaque while normalizing each executable tail. */
+// local
+function xarFfiCbNormItems(xs, acc) {
+  if ((!pairp(xs))) {
+    return xarFfiCbRevOnto(acc, xs);
+  } else {
+    const it = head(xs);
+    const item = (pairp(it) ? cons(head(it), xarFfiCbNormList(tail(it), null)) : it);
+    return xarFfiCbNormItems(tail(xs), cons(item, acc));
+  }
+}
+
+/** Normalize each executable test and body in a cond clause, not the clause spine itself. */
+// local
+function xarFfiCbNormClauses(xs, acc) {
+  if ((!pairp(xs))) {
+    return xarFfiCbRevOnto(acc, xs);
+  } else {
+    return xarFfiCbNormClauses(tail(xs), cons(xarFfiCbNormList(head(xs), null), acc));
   }
 }
 
@@ -12462,7 +12535,7 @@ function xarFfiCbAnyP(stk) {
     const e = head(stk);
     if ((!pairp(e))) {
       return xarFfiCbAnyP(tail(stk));
-    } else if ((symbolp(head(e)) && al_equal(String(head(e)), "ffi-callback"))) {
+    } else if ((symbolp(head(e)) && al_equal(stringDowncase(String(head(e))), "ffi-callback"))) {
       return true;
     } else {
       return xarFfiCbAnyP(cons(head(e), cons(tail(e), tail(stk))));

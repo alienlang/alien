@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1477 fns, 0 structs | 105 effectful]
+# [Alien pure view (python) | 1480 fns, 0 structs | 105 effectful]
 # effects: sys-exec=53, spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -10286,7 +10286,7 @@ def xar_render_module(form, stbl, lang, annotate):
 
 # Map an Alien FFI boundary type name to its Rust C-ABI type string.
 def xar_ffi_rust_ty(tname: str) -> str:
-    if al_equal(tname, "i64"):
+    if (al_equal(tname, "i64") or al_equal(tname, "int")):
         return "i64"
     elif al_equal(tname, "u64"):
         return "u64"
@@ -10360,22 +10360,88 @@ def xar_ffi_cfn_text(ty, lang: str) -> str:
 def xar_ffi_cb_sig_text(ps, rty) -> str:
     return (string_join(xar_ffi_cfn_member_tys(ps, "alien", None), ",") + "->" + string_downcase(str(rty)))
 
-# Rewrite one expression so every well-formed `(ffi-callback f ((p t) ...) -> r)` becomes `(ffi-callback f "sig")`,
-# letting every target-language renderer print it as an ordinary call taking a function reference.
+# Rewrite executable callbacks for target-language emitters, keeping syntax and data positions intact.
 def xar_ffi_cb_norm_expr(e):
     if (not pairp(e)):
         return e
-    elif (symbolp(head(e)) and al_equal(str(head(e)), "quote")):
-        return e
-    elif (symbolp(head(e)) and
-        al_equal(str(head(e)), "ffi-callback") and
-        al_num_eq(xar_proper_list_len(e), 5) and
-        symbolp(head(tail(e))) and
-        symbolp(nth(3, e)) and
-        al_equal(str(nth(3, e)), "->")):
-        return [head(e), head(tail(e)), xar_ffi_cb_sig_text(nth(2, e), nth(4, e))]
     else:
-        return xar_ffi_cb_norm_list(e, None)
+        hd = head(e)
+        args = tail(e)
+        hn = (string_downcase(str(hd)) if symbolp(hd) else "")
+        if (al_equal(hn, "quote") or
+            al_equal(hn, "__xa_vec_lit") or
+            al_equal(hn, "extern-c") or
+            al_equal(hn, "export-c")):
+            return e
+        elif (al_equal(hn, "quasiquote") and pairp(args) and (tail(args) is None)):
+            return [hd, xar_ffi_cb_norm_qq(head(args), 1)]
+        elif (al_equal(hn, "ffi-callback") and
+            al_num_eq(xar_proper_list_len(e), 5) and
+            symbolp(head(tail(e))) and
+            symbolp(nth(3, e)) and
+            al_equal(str(nth(3, e)), "->")):
+            return [hd, head(tail(e)), xar_ffi_cb_sig_text(nth(2, e), nth(4, e))]
+        elif ((al_equal(hn, "case") or al_equal(hn, "match")) and pairp(args)):
+            return cons(hd, cons(xar_ffi_cb_norm_expr(head(args)), xar_ffi_cb_norm_items(tail(args), None)))
+        elif al_equal(hn, "recv-match"):
+            return cons(hd, xar_ffi_cb_norm_items(args, None))
+        elif al_equal(hn, "cond"):
+            return cons(hd, xar_ffi_cb_norm_clauses(args, None))
+        elif ((al_equal(hn, "let") or al_equal(hn, "let*") or al_equal(hn, "par-let")) and pairp(args)):
+            return cons(hd, cons(xar_ffi_cb_norm_items(head(args), None), xar_ffi_cb_norm_list(tail(args), None)))
+        elif ((al_equal(hn, "lambda") or al_equal(hn, "bind") or al_equal(hn, "mv-let")) and pairp(args)):
+            return cons(hd, cons(head(args), xar_ffi_cb_norm_list(tail(args), None)))
+        elif ((al_equal(hn, "def") or
+                al_equal(hn, "def-") or
+                al_equal(hn, "defun") or
+                al_equal(hn, "defun-local") or
+                al_equal(hn, "defmacro")) and
+            pairp(args) and
+            pairp(tail(args))):
+            return cons(hd, cons(head(args), cons(head(tail(args)), xar_ffi_cb_norm_list(tail(tail(args)), None))))
+        else:
+            return xar_ffi_cb_norm_list(e, None)
+
+# Walk quasiquoted data without rewriting it; only depth-one unquotes return to executable code.
+# local
+def xar_ffi_cb_norm_qq(e, depth: int):
+    if (not pairp(e)):
+        return e
+    else:
+        hd = head(e)
+        args = tail(e)
+        hn = (string_downcase(str(hd)) if (symbolp(hd) and pairp(args) and (tail(args) is None)) else "")
+        if al_equal(hn, "quasiquote"):
+            return [hd, xar_ffi_cb_norm_qq(head(args), al_wrap((depth + 1)))]
+        elif (al_equal(hn, "unquote") or al_equal(hn, "unquote-splicing")):
+            return [
+                hd,
+                (
+                    xar_ffi_cb_norm_expr(head(args))
+                    if al_num_eq(depth, 1)
+                    else xar_ffi_cb_norm_qq(head(args), al_wrap((depth - 1)))
+                )
+            ]
+        else:
+            return cons(xar_ffi_cb_norm_qq(hd, depth), xar_ffi_cb_norm_qq(args, depth))
+
+# Keep case keys, match patterns, and let binders opaque while normalizing each executable tail.
+# local
+def xar_ffi_cb_norm_items(xs, acc):
+    if (not pairp(xs)):
+        return xar_ffi_cb_rev_onto(acc, xs)
+    else:
+        it = head(xs)
+        item = (cons(head(it), xar_ffi_cb_norm_list(tail(it), None)) if pairp(it) else it)
+        return xar_ffi_cb_norm_items(tail(xs), cons(item, acc))
+
+# Normalize each executable test and body in a cond clause, not the clause spine itself.
+# local
+def xar_ffi_cb_norm_clauses(xs, acc):
+    if (not pairp(xs)):
+        return xar_ffi_cb_rev_onto(acc, xs)
+    else:
+        return xar_ffi_cb_norm_clauses(tail(xs), cons(xar_ffi_cb_norm_list(head(xs), None), acc))
 
 # Rewrite each element of (possibly improper) list `xs` with `xar-ffi-cb-norm-expr`, preserving any dotted tail.
 def xar_ffi_cb_norm_list(xs, acc):
@@ -10401,7 +10467,7 @@ def xar_ffi_cb_any_p(stk) -> bool:
         e = head(stk)
         if (not pairp(e)):
             return xar_ffi_cb_any_p(tail(stk))
-        elif (symbolp(head(e)) and al_equal(str(head(e)), "ffi-callback")):
+        elif (symbolp(head(e)) and al_equal(string_downcase(str(head(e))), "ffi-callback")):
             return True
         else:
             return xar_ffi_cb_any_p(cons(head(e), cons(tail(e), tail(stk))))
