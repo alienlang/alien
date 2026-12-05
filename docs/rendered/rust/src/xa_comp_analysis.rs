@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 2699 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 2704 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -15355,15 +15355,15 @@ pub fn xa_mod_rw_impl_form(f: Val, env: Val) -> Val {
     cons(head(f), cons(vec![ntr, nty], nds))
 }
 
-/// Explicit-stack Pass 2 of module expansion: flattens `module` bodies, processes `import`s, emits helper
-/// copies, and qualifies forms.
-pub fn xa_mod_rw_top_list(global_decls: Val, partial: Val, forms: Val, env: Val, stk: Val, acc: Val) -> Val {
+/// Explicit-stack Pass 2 of module expansion returning `(rewritten-forms . top-unqual)`: flattens `module` bodies,
+/// processes `import`s, emits helper copies, and qualifies forms while preserving top-level unqualified imports.
+pub fn xa_mod_rw_top_list_u(global_decls: Val, partial: Val, forms: Val, env: Val, stk: Val, acc: Val) -> Val {
     if forms.is_none() {
         if stk.is_none() {
-            reverse(acc)
+            cons(reverse(acc), nth(4, env))
         } else {
             let top = head(stk);
-            xa_mod_rw_top_list(global_decls, partial, tail(top), head(top), tail(stk), acc)
+            xa_mod_rw_top_list_u(global_decls, partial, tail(top), head(top), tail(stk), acc)
         }
     } else {
         let f = head(forms);
@@ -15390,7 +15390,7 @@ pub fn xa_mod_rw_top_list(global_decls: Val, partial: Val, forms: Val, env: Val,
                     xa_nth_safe(12, env),
                     xa_nth_safe(13, env)
                 ];
-                xa_mod_rw_top_list(global_decls, partial, tail(tail(f)), menv, cons(cons(env, tail(forms)), stk), acc)
+                xa_mod_rw_top_list_u(global_decls, partial, tail(tail(f)), menv, cons(cons(env, tail(forms)), stk), acc)
             } else if (hn == "import") {
                 let res = xa_mod_process_import(f, curmod, nth(1, env), nth(4, env), nth(5, env), nth(6, env), partial);
                 let nenv = vec![
@@ -15409,26 +15409,26 @@ pub fn xa_mod_rw_top_list(global_decls: Val, partial: Val, forms: Val, env: Val,
                     xa_nth_safe(12, env),
                     xa_nth_safe(13, env)
                 ];
-                xa_mod_rw_top_list(global_decls, partial, tail(forms), nenv, stk, acc)
+                xa_mod_rw_top_list_u(global_decls, partial, tail(forms), nenv, stk, acc)
             } else if (hn == "export") {
                 if curmod.is_none() {
-                    xa_mod_rw_top_list(global_decls, partial, tail(forms), env, stk, cons(f, acc))
+                    xa_mod_rw_top_list_u(global_decls, partial, tail(forms), env, stk, cons(f, acc))
                 } else {
-                    xa_mod_rw_top_list(global_decls, partial, tail(forms), env, stk, acc)
+                    xa_mod_rw_top_list_u(global_decls, partial, tail(forms), env, stk, acc)
                 }
             } else if ((hn == "def") || (hn == "def-") || (hn == "defun") || (hn == "defun-local")) {
                 let cp = xa_mod_rw_def_copy(f, env);
-                xa_mod_rw_top_list(global_decls, partial, tail(forms), env, stk, if cp.is_none() {
+                xa_mod_rw_top_list_u(global_decls, partial, tail(forms), env, stk, if cp.is_none() {
                     cons(xa_mod_rw_def_form(f, env), acc)
                 } else {
                     cons(cp, cons(xa_mod_rw_def_form(f, env), acc))
                 })
             } else if (hn == "trait") {
-                xa_mod_rw_top_list(global_decls, partial, tail(forms), env, stk, cons(xa_mod_rw_trait_form(f, env), acc))
+                xa_mod_rw_top_list_u(global_decls, partial, tail(forms), env, stk, cons(xa_mod_rw_trait_form(f, env), acc))
             } else if (hn == "impl") {
-                xa_mod_rw_top_list(global_decls, partial, tail(forms), env, stk, cons(xa_mod_rw_impl_form(f, env), acc))
+                xa_mod_rw_top_list_u(global_decls, partial, tail(forms), env, stk, cons(xa_mod_rw_impl_form(f, env), acc))
             } else if (hn == "defmacro") {
-                xa_mod_rw_top_list(global_decls, partial, tail(forms), env, stk, cons(xa_mod_rw_defmacro_form(f, env), acc))
+                xa_mod_rw_top_list_u(global_decls, partial, tail(forms), env, stk, cons(xa_mod_rw_defmacro_form(f, env), acc))
             } else if ((hn == "struct") || (hn == "defstruct")) {
                 let hinfo = xa_parse_type_hdr(nth(1, f), "Struct error");
                 let _pchk = if al_truthy(xa_proper_list_p(f)) {
@@ -15444,13 +15444,13 @@ pub fn xa_mod_rw_top_list(global_decls: Val, partial: Val, forms: Val, env: Val,
                 let _fchk = xa_mac_validate_fields(fields, "Struct error", qname, None);
                 let nhdr = xa_mod_rw_top_hdr(nth(1, f), curmod);
                 let nfs = xa_mod_rw_struct_fields(fields, tpset, env, None);
-                xa_mod_rw_top_list(global_decls, partial, tail(forms), env, stk, cons(cons(head(f), cons(nhdr, nfs)), acc))
+                xa_mod_rw_top_list_u(global_decls, partial, tail(forms), env, stk, cons(cons(head(f), cons(nhdr, nfs)), acc))
             } else if (hn == "data") {
                 let hinfo = xa_parse_type_hdr(nth(1, f), "Data error");
                 let tpset = xa_str_list_to_avl(nth(2, hinfo), None);
                 let nhdr = xa_mod_rw_top_hdr(nth(1, f), curmod);
                 let nvs = xa_mod_rw_data_vars(tail(tail(f)), curmod, tpset, env, None);
-                xa_mod_rw_top_list(global_decls, partial, tail(forms), env, stk, cons(cons(sym("data"), cons(nhdr, nvs)), acc))
+                xa_mod_rw_top_list_u(global_decls, partial, tail(forms), env, stk, cons(cons(sym("data"), cons(nhdr, nvs)), acc))
             } else if (hn == "type") {
                 if (xa_proper_list_p(f).is_none() || (!(xa_list_len(f) == 3))) {
                     panic!("{}", "Type error: expected (type Name Target)");
@@ -15459,19 +15459,24 @@ pub fn xa_mod_rw_top_list(global_decls: Val, partial: Val, forms: Val, env: Val,
                     let tpset = xa_str_list_to_avl(nth(2, hinfo), None);
                     let nhdr = xa_mod_rw_top_hdr(nth(1, f), curmod);
                     let ntgt = xa_mod_rw_type(nth(2, f), tpset, env);
-                    xa_mod_rw_top_list(global_decls, partial, tail(forms), env, stk, cons(vec![sym("type"), nhdr, ntgt], acc))
+                    xa_mod_rw_top_list_u(global_decls, partial, tail(forms), env, stk, cons(vec![sym("type"), nhdr, ntgt], acc))
                 }
             } else {
                 let nf = xa_mod_rw_expr(f, None, env);
                 let outf = (if curmod.is_none() { nf } else { vec![sym("__xa_mod_top"), curmod, nf] });
-                xa_mod_rw_top_list(global_decls, partial, tail(forms), env, stk, cons(outf, acc))
+                xa_mod_rw_top_list_u(global_decls, partial, tail(forms), env, stk, cons(outf, acc))
             }
         } else {
             let nf = xa_mod_rw_expr(f, None, env);
             let outf = (if curmod.is_none() { nf } else { vec![sym("__xa_mod_top"), curmod, nf] });
-            xa_mod_rw_top_list(global_decls, partial, tail(forms), env, stk, cons(outf, acc))
+            xa_mod_rw_top_list_u(global_decls, partial, tail(forms), env, stk, cons(outf, acc))
         }
     }
+}
+
+/// Explicit-stack Pass 2 of module expansion returning only the rewritten forms.
+pub fn xa_mod_rw_top_list(global_decls: Val, partial: Val, forms: Val, env: Val, stk: Val, acc: Val) -> Val {
+    head(xa_mod_rw_top_list_u(global_decls, partial, forms, env, stk, acc))
 }
 
 /// Records every non-exported `mod/name` symbol of one module into the module-privacy map.
@@ -16155,9 +16160,14 @@ pub fn xa_mod_ifm_types(ifm: Val, acc: Val) -> Val {
     }
 }
 
+/// Module-system expander returning `(expanded-forms . top-unqual)` with optional sibling metadata and trait checks.
+pub fn xa_expand_modules_if_ext(forms: Val, ifm: Val) -> Val {
+    xa_expand_modules_with_mods_ext(forms, xa_mod_ifm_types(ifm, None), xa_mod_ifm_mods(ifm, None), ifm, None)
+}
+
 /// Module-system expander with optional sibling type and module metadata and Phase-1 XIF partial-discovery flag.
 pub fn xa_expand_modules_if_opt(forms: Val, ifm: Val, partial: Val) -> Val {
-    xa_expand_modules_with_mods_opt(forms, xa_mod_ifm_types(ifm, None), xa_mod_ifm_mods(ifm, None), partial)
+    head(xa_expand_modules_with_mods_ext(forms, xa_mod_ifm_types(ifm, None), xa_mod_ifm_mods(ifm, None), ifm, partial))
 }
 
 /// Module-system expander with optional sibling type and module metadata for XAO builds.
@@ -16165,9 +16175,9 @@ pub fn xa_expand_modules_if(forms: Val, ifm: Val) -> Val {
     xa_expand_modules_if_opt(forms, ifm, None)
 }
 
-/// Flatten modules with outer types and pre-seeded sibling module interfaces available; `partial` defers unknown
-/// sibling imports and local/import collisions only during isolated Phase-1 XIF discovery before sibling metas arrive.
-pub fn xa_expand_modules_with_mods_opt(forms: Val, outer_types: Val, seed_mods: Val, partial: Val) -> Val {
+/// Flatten modules with outer types and pre-seeded sibling interfaces, rejecting unqualified imports that collide with
+/// trait methods in `forms` or `tr-ifm`; returns `(expanded-forms . top-unqual)` for macro-wave and XAO checks.
+pub fn xa_expand_modules_with_mods_ext(forms: Val, outer_types: Val, seed_mods: Val, tr_ifm: Val, partial: Val) -> Val {
     let global_types = xa_mod_prescan_types(forms, outer_types);
     let global_decls = xa_mod_put_tdecls(xa_avl_keys_stk(vec![global_types], None), global_types, None);
     let seed_exptyps = if seed_mods.is_none() {
@@ -16198,14 +16208,26 @@ pub fn xa_expand_modules_with_mods_opt(forms: Val, outer_types: Val, seed_mods: 
         toptypes,
         topadt
     ];
-    let rws = xa_mod_rw_top_list(global_decls, partial, forms, env0, None, None);
-    if modmap.is_none() {
+    let rwp = xa_mod_rw_top_list_u(global_decls, partial, forms, env0, None, None);
+    let rws = head(rwp);
+    let top_unqual = tail(rwp);
+    let _tic = xa_tr_chk_unqual_imports(forms, tr_ifm, top_unqual);
+    let out = if modmap.is_none() {
         rws
     } else {
-        let privmap = xa_mod_build_privmap_loop(xa_avl_keys_stk(vec![modmap], None), modmap, None);
-        let authcounts = xa_mod_build_authcounts(global_decls, rws, None);
-        cons(vec![sym("__xa_mod_priv_meta"), privmap, authcounts], rws)
-    }
+        {
+            let privmap = xa_mod_build_privmap_loop(xa_avl_keys_stk(vec![modmap], None), modmap, None);
+            let authcounts = xa_mod_build_authcounts(global_decls, rws, None);
+            cons(vec![sym("__xa_mod_priv_meta"), privmap, authcounts], rws)
+        }
+    };
+    cons(out, top_unqual)
+}
+
+/// Flatten modules with outer types and pre-seeded sibling module interfaces available; `partial` defers unknown
+/// sibling imports and local/import collisions only during isolated Phase-1 XIF discovery before sibling metas arrive.
+pub fn xa_expand_modules_with_mods_opt(forms: Val, outer_types: Val, seed_mods: Val, partial: Val) -> Val {
+    head(xa_expand_modules_with_mods_ext(forms, outer_types, seed_mods, None, partial))
 }
 
 /// Flatten modules with outer and imported types available for field syntax; `partial` defers local/import
@@ -21030,19 +21052,40 @@ pub fn xa_tr_macro_hit_ms(ms: Val, tlow: Val, mset: Val, meta: Val) -> Val {
     }
 }
 
-/// Rejects a trait method named like a user macro before user macros are expanded and stripped: the macro would
-/// silently rewrite every call of the method (and, through a seeded trait, a sibling unit's method) into its
-/// expansion. Runs on the forms `xa-expand-user-macros-if` receives, with the sibling interface's metadata.
-pub fn xa_tr_chk_macro_collide(forms: Val, ifm: Val) -> Val {
-    let mset = xa_tr_macro_names(forms, None);
+/// Rejects any top-level `trait` in `forms` or seeded `__xa_trait_meta` in `ifm` whose method name is in `mset`.
+pub fn xa_tr_chk_macro_set(forms: Val, ifm: Val, mset: Val) -> Val {
     if mset.is_none() {
         true
     } else {
-        let hit = xa_tr_macro_hit(xa_append_fast(forms, ifm), mset);
+        let hit = xa_tr_macro_hit((if ifm.is_none() { forms } else { xa_append_fast(forms, ifm) }), mset);
         if hit.is_none() {
             true
         } else {
             panic!("{}", concat("Trait error: method ", concat(head(hit), concat(" of trait ", concat(tail(hit), concat(" collides with the definition of ", concat(head(hit), " in this unit")))))));
+        }
+    }
+}
+
+/// Rejects a trait method named like a user macro before user macros are expanded and stripped: the macro would
+/// silently rewrite every call of the method (and, through a seeded trait, a sibling unit's method) into its
+/// expansion. Runs on the forms `xa-expand-user-macros-if` receives, with the sibling interface's metadata.
+pub fn xa_tr_chk_macro_collide(forms: Val, ifm: Val) -> Val {
+    xa_tr_chk_macro_set(forms, ifm, xa_tr_macro_names(forms, None))
+}
+
+/// Rejects any top-level `trait` in `forms` or seeded `__xa_trait_meta` in `ifm` whose method name is bound by an
+/// unqualified top-level `(import ...)` in `unqual` (`name -> (mod . "mod/name")`).
+pub fn xa_tr_chk_unqual_imports(forms: Val, ifm: Val, unqual: Val) -> Val {
+    if unqual.is_none() {
+        true
+    } else {
+        let hit = xa_tr_macro_hit((if ifm.is_none() { forms } else { xa_append_fast(forms, ifm) }), unqual);
+        if hit.is_none() {
+            true
+        } else {
+            let uhit = xa_avl_get(head(hit), unqual);
+            let qn = (if uhit.is_none() { head(hit) } else { tail(tail(uhit)) });
+            panic!("{}", concat("Trait error: method ", concat(head(hit), concat(" of trait ", concat(tail(hit), concat(" collides with imported ", concat(qn, " in this unit")))))));
         }
     }
 }
