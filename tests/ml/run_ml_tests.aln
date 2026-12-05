@@ -730,7 +730,7 @@
       (run-modes repo-dir alien "m9_formal_infer_test" "tests/ml/m9_formal_infer_test.aln"
         nil "M9_FORMAL_INFER_ALL_PASSED" (ml-modes))
       (run-modes repo-dir alien "m9_sampling_spec_test" "tests/ml/m9_sampling_spec_test.aln"
-        nil "M9_SAMPLING_SPEC_ALL_PASSED" (ml-modes))
+        (list "--caps" "none") "M9_SAMPLING_SPEC_ALL_PASSED" (ml-modes))
       (run-modes repo-dir alien "m9_serve_e2e_test" "tests/ml/m9_serve_e2e_test.aln"
         nil "M9_SERVE_E2E_ALL_PASSED" (ml-modes))
       (run-modes repo-dir alien "m9_rlvr_e2e_test" "tests/ml/m9_rlvr_e2e_test.aln"
@@ -750,7 +750,7 @@
         "TRAIN_DLRM_OK")
       (run-marker-check repo-dir
         "m9 example (examples/ml/rlvr_loop_demo.aln)"
-        (list alien "-O1" "--lib-dir" "lib" "--file" "examples/ml/rlvr_loop_demo.aln" "--run" "main")
+        (list alien "-O1" "--lib-dir" "lib" "--file" "examples/ml/rlvr_loop_demo.aln" "--run" "xa-cli-main")
         nil
         "RLVR_LOOP_DEMO_PASSED"))))
 

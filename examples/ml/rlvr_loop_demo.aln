@@ -7,8 +7,9 @@
 ;;; the frozen base policy pi_ref (adapter=nil), backprop strictly into LoRA adapters,
 ;;; and publish the updated adapter live with zero serialization (weight_sync_bytes=0).
 ;;;
-;;; Run from repo root:
-;;;   build/alien -O1 --lib-dir lib --file examples/ml/rlvr_loop_demo.aln --run main
+;;; Run from repo root (the alien-run shebang calls xa-cli-main):
+;;;   build/alien-run examples/ml/rlvr_loop_demo.aln
+;;;   build/alien -O1 --lib-dir lib --file examples/ml/rlvr_loop_demo.aln --run xa-cli-main
 
 (import exp.str :as strx)
 (import exp.sh :as sh)
@@ -421,8 +422,42 @@
 ;; Main entrypoint
 ;; ---------------------------------------------------------------------------
 
+;; Returns the usage text for the demo script.
+(def- demo-usage () -> str
+  (cat "Usage: build/alien-run examples/ml/rlvr_loop_demo.aln [--help]\n"
+       "  Runs 12 closed-loop RLVR / GRPO steps on a compact Llama; exits 0 only if the reward gain\n"
+       "  reaches +0.20 and every runtime handle is released."))
+
+;; Drops the runtime's own flags (--call fn, --args sexp, --gc-size n, --bench n, --gc-stats, --profile),
+;; which `build/alien --run xa-cli-main` forwards in argv after applying them; args after `--` are kept verbatim.
+(def- drop-runtime-flags ((args (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null args) (reverse acc))
+    ((equal (car args) "--") (append (reverse acc) (cdr args)))
+    ((and (or (equal (car args) "--call") (equal (car args) "--args")
+              (equal (car args) "--gc-size") (equal (car args) "--bench"))
+          (pairp (cdr args)))
+     (drop-runtime-flags (cdr (cdr args)) acc))
+    ((or (equal (car args) "--gc-stats") (equal (car args) "--profile")) (drop-runtime-flags (cdr args) acc))
+    (t (drop-runtime-flags (cdr args) (cons (car args) acc)))))
+
+;; Script entry: rejects any argument except --help (exit 2), then runs the demo. A bare `main`
+;; would never run under the alien-run shebang.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((argv (sys-argv))
+         (args (drop-runtime-flags (if (pairp argv) (cdr argv) nil) nil)))
+    (cond
+      ((null args) (run-demo!))
+      ((and (null (cdr args)) (or (equal (car args) "--help") (equal (car args) "-h")))
+       (print (demo-usage))
+       0)
+      (t
+       (print-err (cat "rlvr_loop_demo: unknown argument: " (car args)))
+       (print-err (demo-usage))
+       2))))
+
 ;; Runs the complete single-binary closed-loop online RLVR / GRPO demonstration.
-(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+(def- run-demo! () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((tmpdir (sh/mktemp-dir "rlvr-demo"))
          (_td (assert-true "mktemp ok" (and (stringp tmpdir) (fx> (len tmpdir) 0)))))
     (print "=== Closed-Loop Online RLVR / GRPO Demo ===")

@@ -639,15 +639,21 @@
   (def trainer-free-compiled-step! ((sess rt/RtSession) (cg frt/CompiledGraph)) -> (pair sym any) (!io !net !try)
     (frt/ml-free-compiled! sess cg))
 
-  ;; Looks up or compiles and caches a CompiledGraph under cache-key inside TrainerState.
+  ;; Derives the plan-cache slot for cache-key so a changed version, input-spec list, or fast-math flag compiles a
+  ;; fresh CompiledGraph instead of silently reusing a stale one (all slots are freed by trainer-free-state!).
+  (def- plan-cache-slot ((cache-key str) (version i64) (input-specs (list any)) (fast-math-p bool)) -> str
+    (cat cache-key "@v" (str version) (if fast-math-p "+fast-math" "") "#" (format-sexp input-specs)))
+
+  ;; Looks up or compiles and caches a CompiledGraph for (cache-key, version, input-specs, fast-math-p) in TrainerState.
   (def trainer-get-or-compile-plan! ((sess rt/RtSession) (state TrainerState)
                                      (cache-key str) (version i64)
                                      (step-fn (fn (any) any))
                                      (input-specs (list any))
                                      (fast-math-p bool)) -> (pair sym any) (!io !fs !net !try)
-    (let ((plans (trainerstate-compiled-plans state)))
-      (if (has plans cache-key)
-        (cons 'ok (cons (get plans cache-key) state))
+    (let ((plans (trainerstate-compiled-plans state))
+          (slot (plan-cache-slot cache-key version input-specs fast-math-p)))
+      (if (has plans slot)
+        (cons 'ok (cons (get plans slot) state))
         (let ((cr (frt/ml-compile-fast sess cache-key version step-fn input-specs fast-math-p)))
           (if (eq (car cr) 'err)
             cr
@@ -659,7 +665,7 @@
                                            (trainerstate-accum state)
                                            (trainerstate-early-stop state)
                                            (trainerstate-pending-ckpt state)
-                                           (put plans cache-key cg)
+                                           (put plans slot cg)
                                            (trainerstate-epoch state)
                                            (trainerstate-shard-idx state)
                                            (trainerstate-row-cursor state)
@@ -669,6 +675,12 @@
   ;; ---------------------------------------------------------------------------
   ;; 4. Mixed-Precision AMP + Gradient Accumulation + Norm Clipping Step
   ;; ---------------------------------------------------------------------------
+
+  ;; Promotes an f16/bf16 loss to f32 for value-and-grad (which accepts only f32/f64 losses), matching the fp16
+  ;; path where grad-scaler-scale-loss already widens; f32 and f64 losses pass through unchanged.
+  (def- widen-half-loss ((l ten/Tensor)) -> ten/Tensor
+    (let ((dt (ten/tensor-dtype l)))
+      (if (or (eq dt 'f16) (eq dt 'bf16)) (ops/t-cast l 'f32) l)))
 
   ;; Runs forward+backward for one micro-batch inside an isolated ml-epoch, returning (ok . (true-loss . new-accum)).
   (def- run-micro-batch! ((sess rt/RtSession)
@@ -693,7 +705,7 @@
                                 (let ((raw-l (funcall loss-fn p batch policy)))
                                   (if is-fp16
                                     (mprec/grad-scaler-scale-loss scaler raw-l)
-                                    raw-l)))
+                                    (widen-half-loss raw-l))))
                               params))
                         (loss-t (car vg))
                         (g0 (cdr vg))
@@ -952,6 +964,7 @@
   ;; Pure background worker encoding all weight + optimizer shards, SHA-256 digests, and manifest JSON.
   (def- encode-sharded-ckpt-pure ((step i64) (epoch i64) (shard-idx i64) (row-cursor i64)
                                   (lr f64) (scaler mprec/GradScaler) (best-eval-loss f64)
+                                  (bad-epochs i64)
                                   (params (map str ten/Tensor)) (opt-state opt/AdamState)
                                   (num-shards i64)) -> (pair sym any)
     (let* ((k (if (fx<= num-shards 1) 1 num-shards))
@@ -981,7 +994,7 @@
                                                    w-names o-names sha2
                                                    (opt/adamstate-step opt-state)
                                                    (mprec/gradscaler-good-steps scaler)
-                                                   1))
+                                                   1 bad-epochs))
                    (m-json (tc/ckpt-manifest-to-json manifest)))
               (cons 'ok (list (append w-blobs o-blobs) m-json manifest))))))))
 
@@ -1021,9 +1034,10 @@
                    (rc (trainerstate-row-cursor state))
                    (sc (trainerstate-scaler state))
                    (bel (trainerstate-best-eval-loss state))
+                   (bad (tc/earlystopstate-bad-epochs (trainerstate-early-stop state)))
                    (host-p (cdr pr))
                    (host-o (cdr or))
-                   (fut (future (encode-sharded-ckpt-pure step ep si rc lr sc bel
+                   (fut (future (encode-sharded-ckpt-pure step ep si rc lr sc bel bad
                                                           host-p host-o num-shards))))
               (cons 'ok (make-pendingckpt ckpt-dir (tc/ckpt-step-dirname step) step fut))))))))
 
@@ -1108,6 +1122,64 @@
           (cons 'err (cat "trainer-load-checkpoint!: duplicate tensor key across shards: " k))
           (merge-unique-tensors (cdr ks) src (put dst k (get src k)))))))
 
+  ;; Requires restored AdamW moments m and v to cover exactly the restored parameter keys with equal shapes, unless
+  ;; both are empty (a weights-only checkpoint), so partial optimizer state fails closed instead of crashing a resume.
+  (def- check-moments-cover-params ((ks (list str)) (params (map str ten/Tensor))
+                                    (m (map str ten/Tensor)) (v (map str ten/Tensor))) -> (pair sym any)
+    (cond
+      ((and (fx= (map-len m) 0) (fx= (map-len v) 0)) (cons 'ok t))
+      ((null ks)
+       (if (and (fx= (map-len m) (map-len params)) (fx= (map-len v) (map-len params)))
+         (cons 'ok t)
+         (cons 'err "trainer-load-checkpoint!: optimizer state has moments for unknown parameters")))
+      (t
+       (let* ((k (car ks))
+              (sh (ten/tensor-shape (get params k))))
+         (cond
+           ((or (not (has m k)) (not (has v k)))
+            (cons 'err (cat "trainer-load-checkpoint!: optimizer state is missing moments for parameter " k)))
+           ((or (not (equal (ten/tensor-shape (get m k)) sh)) (not (equal (ten/tensor-shape (get v k)) sh)))
+            (cons 'err (cat "trainer-load-checkpoint!: optimizer moment shape mismatch for parameter " k)))
+           (t (check-moments-cover-params (cdr ks) params m v)))))))
+
+  ;; Accepts a checkpoint leaf dtype equal to the model's, or f32 master weights saved for an f16/bf16 model leaf.
+  (def- ckpt-dtype-compatible-p ((want sym) (got sym)) -> bool
+    (or (eq want got)
+        (and (or (eq want 'f16) (eq want 'bf16)) (eq got 'f32))))
+
+  ;; Checks restored tensors against the model's expected tensors: identical key sets, shapes, and compatible dtypes.
+  (def- check-ckpt-schema-loop ((what str) (ks (list str)) (want (map str ten/Tensor))
+                                (got (map str ten/Tensor))) -> (pair sym any)
+    (if (null ks)
+      (if (fx= (map-len got) (map-len want))
+        (cons 'ok t)
+        (cons 'err (cat "trainer-run!: checkpoint " what " mismatch: extra tensors the model does not define")))
+      (let ((k (car ks)))
+        (if (not (has got k))
+          (cons 'err (cat "trainer-run!: checkpoint " what " mismatch: missing tensor " k))
+          (let ((w (get want k))
+                (g (get got k)))
+            (cond
+              ((not (equal (ten/tensor-shape w) (ten/tensor-shape g)))
+               (cons 'err (cat "trainer-run!: checkpoint " what " mismatch: shape of " k)))
+              ((not (ckpt-dtype-compatible-p (ten/tensor-dtype w) (ten/tensor-dtype g)))
+               (cons 'err (cat "trainer-run!: checkpoint " what " mismatch: dtype of " k)))
+              (t (check-ckpt-schema-loop what (cdr ks) want got))))))))
+
+  ;; Rejects resuming init-params' model from a checkpoint of a different architecture (strict state-dict
+  ;; semantics), checking parameters and both AdamW moment trees before anything is uploaded.
+  (def- check-ckpt-matches-model ((lc LoadedCkpt) (init-params (map str ten/Tensor))) -> (pair sym any)
+    (let* ((ks (s/sort-strings (map-keys init-params)))
+           (want-opt (opt/adamw-init init-params))
+           (got-opt (loadedckpt-opt-state lc))
+           (pr (check-ckpt-schema-loop "parameters" ks init-params (loadedckpt-params lc))))
+      (if (eq (car pr) 'err)
+        pr
+        (let ((mr (check-ckpt-schema-loop "optimizer m" ks (opt/adamstate-m want-opt) (opt/adamstate-m got-opt))))
+          (if (eq (car mr) 'err)
+            mr
+            (check-ckpt-schema-loop "optimizer v" ks (opt/adamstate-v want-opt) (opt/adamstate-v got-opt)))))))
+
   ;; Reads, SHA-256 verifies, and decodes a list of .safetensors shard files from step-dir.
   (def- load-verified-shards-loop! ((step-dir str) (files (list str))
                                     (sha-map (map str str))
@@ -1188,25 +1260,28 @@
                                  (let* ((params (cdr wr))
                                         (opt-all (cdr or))
                                         (mv (split-opt-map (map-keys opt-all) opt-all (map) (map)))
-                                        (opt-st (opt/make-adamstate (tc/ckptmanifest-opt-step man)
-                                                                    (car mv) (cdr mv)))
-                                        (sc0 (mprec/grad-scaler-init (tc/ckptmanifest-loss-scale man)))
-                                        (scaler (mprec/make-gradscaler
-                                                  (tc/ckptmanifest-loss-scale man)
-                                                  (mprec/gradscaler-growth-factor sc0)
-                                                  (mprec/gradscaler-backoff-factor sc0)
-                                                  (mprec/gradscaler-growth-interval sc0)
-                                                  (tc/ckptmanifest-scaler-good-steps man)
-                                                  (mprec/gradscaler-min-scale sc0)
-                                                  (mprec/gradscaler-max-scale sc0))))
-                                   (cons 'ok (make-loadedckpt params opt-st scaler
-                                                              (tc/ckptmanifest-step man)
-                                                              (tc/ckptmanifest-epoch man)
-                                                              (tc/ckptmanifest-shard-idx man)
-                                                              (tc/ckptmanifest-row-cursor man)
-                                                              (tc/ckptmanifest-lr man)
-                                                              (tc/ckptmanifest-best-eval-loss man)
-                                                              man)))))))))))))))))))
+                                        (cov (check-moments-cover-params (map-keys params) params (car mv) (cdr mv))))
+                                   (if (eq (car cov) 'err)
+                                     cov
+                                     (let* ((opt-st (opt/make-adamstate (tc/ckptmanifest-opt-step man)
+                                                                        (car mv) (cdr mv)))
+                                            (sc0 (mprec/grad-scaler-init (tc/ckptmanifest-loss-scale man)))
+                                            (scaler (mprec/make-gradscaler
+                                                      (tc/ckptmanifest-loss-scale man)
+                                                      (mprec/gradscaler-growth-factor sc0)
+                                                      (mprec/gradscaler-backoff-factor sc0)
+                                                      (mprec/gradscaler-growth-interval sc0)
+                                                      (tc/ckptmanifest-scaler-good-steps man)
+                                                      (mprec/gradscaler-min-scale sc0)
+                                                      (mprec/gradscaler-max-scale sc0))))
+                                       (cons 'ok (make-loadedckpt params opt-st scaler
+                                                                  (tc/ckptmanifest-step man)
+                                                                  (tc/ckptmanifest-epoch man)
+                                                                  (tc/ckptmanifest-shard-idx man)
+                                                                  (tc/ckptmanifest-row-cursor man)
+                                                                  (tc/ckptmanifest-lr man)
+                                                                  (tc/ckptmanifest-best-eval-loss man)
+                                                                  man)))))))))))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 6. Periodic Evaluation Loop and End-to-End Driver (trainer-run!)
@@ -1231,6 +1306,10 @@
                  (er (rt/with-ml-epoch sess
                        (lambda () -> f64
                          (let* ((l-t (funcall eval-fn params batch policy))
+                                ;; Reading element 0 of a per-example loss would silently skew early stopping.
+                                (_chk (if (fx= (ten/tensor-numel l-t) 1)
+                                        t
+                                        (error "trainer-eval-loop!: eval-fn must return a scalar (1-element) loss")))
                                 (rr (xrt/ml-run! sess (list l-t) nil)))
                            (if (eq (car rr) 'err)
                              (error (cdr rr))
@@ -1288,11 +1367,13 @@
                 (let* ((opt-rt (opt/make-adamstate (opt/adamstate-step opt-h) (cdr um) (cdr uv)))
                        (accum (tc/grad-accum-init (tc/trainercfg-grad-accum-steps cfg)))
                        (bel (loadedckpt-best-eval-loss lc))
+                       (bad (tc/ckptmanifest-early-stop-bad-epochs (loadedckpt-manifest lc)))
                        (es0 (tc/early-stop-init (tc/trainercfg-early-stop-patience cfg) 0.0))
-                       (es (if (num/f64-finite-p bel)
+                       ;; Restore the patience counter too, so a resumed run stops at the same eval as an uninterrupted one.
+                       (es (if (or (num/f64-finite-p bel) (fx> bad 0))
                              (tc/make-earlystopstate (tc/earlystopstate-patience es0)
                                                      (tc/earlystopstate-min-delta es0)
-                                                     bel 0 t)
+                                                     bel bad (num/f64-finite-p bel))
                              es0)))
                   (cons 'ok (make-trainerstate (loadedckpt-step lc)
                                                (cdr up) opt-rt (loadedckpt-scaler lc)
@@ -1324,6 +1405,19 @@
                                           (trainerstate-best-eval-loss state))))
               (cons 'ok (cons (cdr wr) st1))))))))
 
+  ;; Error exit for trainer-loop!: frees state, then publishes the in-flight async checkpoint (a host snapshot of an
+  ;; earlier, successful step) so a later failure never discards it; returns err-res, noting a failed publish.
+  (def- abort-run! ((sess rt/RtSession) (state TrainerState) (err-res (pair sym any))) -> (pair sym any) (!io !fs !net !try)
+    (let* ((pend (trainerstate-pending-ckpt state))
+           (_fr (trainer-free-state! sess state))
+           (fl (if (null pend)
+                 (cons 'ok nil)
+                 (let ((tr (xa-try (lambda () -> any (trainer-wait-checkpoint! pend)))))
+                   (if (eq (at tr 0) 'ok) (at tr 1) (cons 'err (str (at tr 1))))))))
+      (if (eq (car fl) 'err)
+        (cons 'err (cat (str (cdr err-res)) "; pending checkpoint publish also failed: " (str (cdr fl))))
+        err-res)))
+
   ;; Main tail-recursive training loop executing steps, eval, JSONL logging, async ckpts, and early stopping.
   (def- trainer-loop! ((sess rt/RtSession)
                        (cfg tc/TrainerCfg)
@@ -1342,20 +1436,20 @@
       (cons 'ok (list state (reverse metrics-acc) nil last-ckpt-dir))
       (let ((br (dataloader-take-loop train-loader (tc/trainercfg-grad-accum-steps cfg) nil)))
         (if (eq (car br) 'err)
-          (progn (trainer-free-state! sess state) br)
+          (abort-run! sess state br)
           (let* ((bpair (cdr br))
                  (batches (car bpair))
                  (loader1 (cdr bpair))
                  (sr (trainer-train-step! sess cfg opt-cfg state batches loss-fn grad-hook)))
             (if (eq (car sr) 'err)
-              (progn (trainer-free-state! sess state) sr)
+              (abort-run! sess state sr)
               (let* ((spair (cdr sr))
                      (metric (car spair))
                      (st1 (cdr spair))
                      (cur-step (trainerstate-step st1))
                      (jr (append-metric-jsonl! (tc/trainercfg-metrics-log-path cfg) metric)))
                 (if (eq (car jr) 'err)
-                  (progn (trainer-free-state! sess st1) jr)
+                  (abort-run! sess st1 jr)
                   (let* ((log-every (tc/trainercfg-log-every cfg))
                          (_log (if (and (fx> log-every 0) (fx= (fxmod cur-step log-every) 0))
                                  (print (cat "[train] step=" (str cur-step)
@@ -1399,7 +1493,7 @@
                                                                 bel1)))
                                    (cons 'ok (list st2 el1 stop-p))))))))
                     (if (eq (car ev-res) 'err)
-                      (progn (trainer-free-state! sess st1) ev-res)
+                      (abort-run! sess st1 ev-res)
                       (let* ((ev-l (cdr ev-res))
                              (st2 (at ev-l 0))
                              (el-next (at ev-l 1))
@@ -1438,6 +1532,8 @@
                                                                        (trainerstate-best-eval-loss st-fl))))
                                            (cons 'ok (cons ldir st3))))))))))
                         (if (eq (car ck-res) 'err)
+                          ;; No abort-run! here: st2's pending checkpoint either just failed to publish or was
+                          ;; already published by flush-pending-ckpt! before the new async save failed.
                           (progn (trainer-free-state! sess st2) ck-res)
                           (let* ((ckp (cdr ck-res))
                                  (ldir1 (car ckp))
@@ -1475,16 +1571,19 @@
                      (if (eq (car lr) 'err)
                        lr
                        (let* ((lc (cdr lr))
-                              (sr (restore-state-from-ckpt! sess cfg lc)))
-                         (if (eq (car sr) 'err)
-                           sr
-                           (let ((sk (dataloader-seek train-loader
-                                                      (loadedckpt-epoch lc)
-                                                      (loadedckpt-shard-idx lc)
-                                                      (loadedckpt-row-cursor lc))))
-                             (if (eq (car sk) 'err)
-                               (progn (trainer-free-state! sess (cdr sr)) sk)
-                               (cons 'ok (cons (cdr sr) (cdr sk)))))))))
+                              (vr (check-ckpt-matches-model lc init-params)))
+                         (if (eq (car vr) 'err)
+                           vr
+                           (let ((sr (restore-state-from-ckpt! sess cfg lc)))
+                             (if (eq (car sr) 'err)
+                               sr
+                               (let ((sk (dataloader-seek train-loader
+                                                          (loadedckpt-epoch lc)
+                                                          (loadedckpt-shard-idx lc)
+                                                          (loadedckpt-row-cursor lc))))
+                                 (if (eq (car sk) 'err)
+                                   (progn (trainer-free-state! sess (cdr sr)) sk)
+                                   (cons 'ok (cons (cdr sr) (cdr sk)))))))))))
                    (let ((ir (trainer-init-state sess cfg init-params)))
                      (if (eq (car ir) 'err)
                        ir

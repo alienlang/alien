@@ -21,7 +21,7 @@
           lrschedulecfg-pct-start
           lr-cfg-constant lr-cfg-warmup-cosine lr-cfg-warmup-linear
           lr-cfg-step-decay lr-cfg-one-cycle
-          lr-schedule-at
+          lr-schedule-at lr-cfg-validate
           GradAccumState make-gradaccumstate gradaccumstate-p
           gradaccumstate-accum-steps gradaccumstate-count gradaccumstate-grads
           grad-accum-init grad-accum-add grad-accum-ready-p
@@ -49,7 +49,7 @@
           ckptmanifest-best-eval-loss ckptmanifest-shard-files
           ckptmanifest-opt-shard-files ckptmanifest-sha256-map
           ckptmanifest-opt-step ckptmanifest-scaler-good-steps
-          ckptmanifest-format-version
+          ckptmanifest-format-version ckptmanifest-early-stop-bad-epochs
           ckpt-manifest-to-json ckpt-manifest-from-json
           ckpt-shard-filename ckpt-step-dirname
           shard-param-map deterministic-perm)
@@ -110,7 +110,7 @@
     (bad-epochs i64)
     (has-best bool))
 
-  ;; Deterministic checkpoint manifest tracking training progress, shards, and SHA-256 digests.
+  ;; Deterministic checkpoint manifest tracking training progress, early-stop patience, shards, and SHA-256 digests.
   (struct CkptManifest
     (step i64)
     (epoch i64)
@@ -124,7 +124,8 @@
     (sha256-map (map str str))
     (opt-step i64)
     (scaler-good-steps i64)
-    (format-version i64))
+    (format-version i64)
+    (early-stop-bad-epochs i64))
 
   ;; ---------------------------------------------------------------------------
   ;; Small internal helpers
@@ -314,6 +315,42 @@
                          (lrschedulecfg-final-div-factor cfg)))
         (t (error (cat "lr-schedule-at: unknown schedule kind: " (str kind)))))))
 
+  ;; Checks every LrScheduleCfg field lr-schedule-at would reject, returning (ok . t) or (err . reason).
+  ;; Lets trainer-cfg-validate fail closed before any device state exists instead of raising mid-run.
+  (def lr-cfg-validate ((cfg LrScheduleCfg)) -> (pair sym any)
+    (let ((kind (lrschedulecfg-kind cfg))
+          (warm (lrschedulecfg-warmup-steps cfg))
+          (total (lrschedulecfg-total-steps cfg))
+          (pct (lrschedulecfg-pct-start cfg)))
+      (cond
+        ((not (finite-nonneg-p (lrschedulecfg-max-lr cfg)))
+         (cons 'err "lr-cfg: max-lr must be finite and non-negative"))
+        ((not (finite-nonneg-p (lrschedulecfg-min-lr cfg)))
+         (cons 'err "lr-cfg: min-lr must be finite and non-negative"))
+        ((eq kind 'constant) (cons 'ok t))
+        ((or (eq kind 'linear-warmup-cosine) (eq kind 'linear-warmup-linear))
+         (cond
+           ((fx< warm 0) (cons 'err "lr-cfg: warmup-steps must be non-negative"))
+           ((fx<= total 0) (cons 'err "lr-cfg: total-steps must be positive"))
+           (t (cons 'ok t))))
+        ((eq kind 'step-decay)
+         (cond
+           ((fx<= (lrschedulecfg-step-size cfg) 0) (cons 'err "lr-cfg: step-size must be positive"))
+           ((not (finite-nonneg-p (lrschedulecfg-gamma cfg)))
+            (cons 'err "lr-cfg: gamma must be finite and non-negative"))
+           (t (cons 'ok t))))
+        ((eq kind 'one-cycle)
+         (cond
+           ((fx<= total 0) (cons 'err "lr-cfg: total-steps must be positive"))
+           ((or (not (num/f64-finite-p pct)) (num/f64-le pct 0.0) (num/f64-ge pct 1.0))
+            (cons 'err "lr-cfg: one-cycle pct-start must be in (0.0, 1.0)"))
+           ((not (finite-pos-p (lrschedulecfg-div-factor cfg)))
+            (cons 'err "lr-cfg: one-cycle div-factor must be finite and positive"))
+           ((not (finite-pos-p (lrschedulecfg-final-div-factor cfg)))
+            (cons 'err "lr-cfg: one-cycle final-div-factor must be finite and positive"))
+           (t (cons 'ok t))))
+        (t (cons 'err (cat "lr-cfg: unknown schedule kind: " (str kind)))))))
+
   ;; ---------------------------------------------------------------------------
   ;; 2. Gradient Accumulation State Machine
   ;; ---------------------------------------------------------------------------
@@ -383,9 +420,10 @@
   ;; 3. Training Config Validation, Telemetry Metrics, and Early Stopping
   ;; ---------------------------------------------------------------------------
 
-  ;; Validates a TrainerCfg, returning (ok . t) or (err . reason).
+  ;; Validates a TrainerCfg (including its LR schedule and early-stop patience), returning (ok . t) or (err . reason).
   (def trainer-cfg-validate ((cfg TrainerCfg)) -> (pair sym any)
-    (let ((prec (trainercfg-precision cfg)))
+    (let ((prec (trainercfg-precision cfg))
+          (lrv (lr-cfg-validate (trainercfg-lr-cfg cfg))))
       (cond
         ((fx<= (trainercfg-total-steps cfg) 0)
          (cons 'err "trainer-cfg: total-steps must be positive"))
@@ -401,6 +439,10 @@
          (cons 'err "trainer-cfg: init-loss-scale must be finite and positive"))
         ((fx< (trainercfg-prefetch-depth cfg) 0)
          (cons 'err "trainer-cfg: prefetch-depth must be non-negative"))
+        ((fx< (trainercfg-early-stop-patience cfg) 0)
+         (cons 'err "trainer-cfg: early-stop-patience must be non-negative"))
+        ((not (eq (car lrv) 'ok))
+         (cons 'err (cat "trainer-cfg: " (str (cdr lrv)))))
         (t (cons 'ok t)))))
 
   ;; Serializes a TrainStepMetric to a compact deterministic JSON object string.
@@ -489,20 +531,21 @@
 
   ;; Serializes a CkptManifest to a deterministic RFC 8259 JSON string.
   (def ckpt-manifest-to-json ((m CkptManifest)) -> str
-    (let ((obj (put (put (put (put (put (put (put (put (put (put (put (put (put (map)
-                                                                                 "format_version" (ckptmanifest-format-version m))
-                                                                            "step" (ckptmanifest-step m))
-                                                                       "epoch" (ckptmanifest-epoch m))
-                                                                  "shard_idx" (ckptmanifest-shard-idx m))
-                                                             "row_cursor" (ckptmanifest-row-cursor m))
-                                                        "lr" (f64-or-null (ckptmanifest-lr m)))
-                                                   "loss_scale" (f64-or-null (ckptmanifest-loss-scale m)))
-                                              "best_eval_loss" (f64-or-null (ckptmanifest-best-eval-loss m)))
-                                         "shard_files" (str-list-to-vec (ckptmanifest-shard-files m)))
-                                    "opt_shard_files" (str-list-to-vec (ckptmanifest-opt-shard-files m)))
-                               "sha256_map" (ckptmanifest-sha256-map m))
-                          "opt_step" (ckptmanifest-opt-step m))
-                     "scaler_good_steps" (ckptmanifest-scaler-good-steps m))))
+    (let ((obj (put (put (put (put (put (put (put (put (put (put (put (put (put (put (map)
+                                                                                      "format_version" (ckptmanifest-format-version m))
+                                                                                 "step" (ckptmanifest-step m))
+                                                                            "epoch" (ckptmanifest-epoch m))
+                                                                       "shard_idx" (ckptmanifest-shard-idx m))
+                                                                  "row_cursor" (ckptmanifest-row-cursor m))
+                                                             "lr" (f64-or-null (ckptmanifest-lr m)))
+                                                        "loss_scale" (f64-or-null (ckptmanifest-loss-scale m)))
+                                                   "best_eval_loss" (f64-or-null (ckptmanifest-best-eval-loss m)))
+                                              "shard_files" (str-list-to-vec (ckptmanifest-shard-files m)))
+                                         "opt_shard_files" (str-list-to-vec (ckptmanifest-opt-shard-files m)))
+                                    "sha256_map" (ckptmanifest-sha256-map m))
+                               "opt_step" (ckptmanifest-opt-step m))
+                          "scaler_good_steps" (ckptmanifest-scaler-good-steps m))
+                     "early_stop_bad_epochs" (ckptmanifest-early-stop-bad-epochs m))))
       (sjson/encode obj)))
 
   ;; Parses a deterministic JSON string into (ok . CkptManifest) or (err . reason).
@@ -529,7 +572,8 @@
                       ((has obj "opt_step") (get obj "opt_step"))
                       ((exact-int-p (get obj "step")) (get obj "step"))
                       (t -1)))
-                  (sgs (if (has obj "scaler_good_steps") (get obj "scaler_good_steps") 0)))
+                  (sgs (if (has obj "scaler_good_steps") (get obj "scaler_good_steps") 0))
+                  (esb (if (has obj "early_stop_bad_epochs") (get obj "early_stop_bad_epochs") 0)))
               (cond
                 ((or (not (exact-int-p fv)) (not (fx= fv 1)))
                  (cons 'err "ckpt-manifest-from-json: unsupported or missing format_version"))
@@ -538,7 +582,8 @@
                      (not (exact-int-p sidx)) (fx< sidx 0)
                      (not (exact-int-p rc)) (fx< rc 0)
                      (not (exact-int-p ost)) (fx< ost 0)
-                     (not (exact-int-p sgs)) (fx< sgs 0))
+                     (not (exact-int-p sgs)) (fx< sgs 0)
+                     (not (exact-int-p esb)) (fx< esb 0))
                  (cons 'err "ckpt-manifest-from-json: integer progress fields must be non-negative integers"))
                 ((not (mapp sha-raw))
                  (cons 'err "ckpt-manifest-from-json: sha256_map must be a JSON object"))
@@ -546,20 +591,24 @@
                  (let ((lr (as-finite-f64 lr-raw))
                        (ls (as-finite-f64 ls-raw))
                        (bel (if (sjson/json-null-p bel-raw) (num/f64-inf) (as-finite-f64 bel-raw))))
-                   (if (or (null lr) (null ls) (null bel))
-                     (cons 'err "ckpt-manifest-from-json: invalid float fields in manifest")
-                     (let ((sfr (json-vec-to-str-list sf-raw "shard_files")))
-                       (if (not (eq (car sfr) 'ok))
-                         sfr
-                         (let ((osfr (json-vec-to-str-list osf-raw "opt_shard_files")))
-                           (if (not (eq (car osfr) 'ok))
-                             osfr
-                             (let ((shmr (validate-str-map-loop sha-raw (map-keys sha-raw) (map))))
-                               (if (not (eq (car shmr) 'ok))
-                                 shmr
-                                 (cons 'ok (make-ckptmanifest step epoch sidx rc lr ls bel
-                                                              (cdr sfr) (cdr osfr) (cdr shmr)
-                                                              ost sgs fv))))))))))))))))))
+                   (cond
+                     ((or (null lr) (null ls) (null bel))
+                      (cons 'err "ckpt-manifest-from-json: invalid float fields in manifest"))
+                     ((not (f64> ls 0.0))
+                      (cons 'err "ckpt-manifest-from-json: loss_scale must be positive"))
+                     (t
+                      (let ((sfr (json-vec-to-str-list sf-raw "shard_files")))
+                        (if (not (eq (car sfr) 'ok))
+                          sfr
+                          (let ((osfr (json-vec-to-str-list osf-raw "opt_shard_files")))
+                            (if (not (eq (car osfr) 'ok))
+                              osfr
+                              (let ((shmr (validate-str-map-loop sha-raw (map-keys sha-raw) (map))))
+                                (if (not (eq (car shmr) 'ok))
+                                  shmr
+                                  (cons 'ok (make-ckptmanifest step epoch sidx rc lr ls bel
+                                                               (cdr sfr) (cdr osfr) (cdr shmr)
+                                                               ost sgs fv esb)))))))))))))))))))
 
   ;; Assigns sorted parameter keys round-robin into a map of bucket index to shard map.
   (def- shard-assign-loop ((ks (list str)) (params (map str ten/Tensor))

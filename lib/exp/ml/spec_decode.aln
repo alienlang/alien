@@ -76,6 +76,11 @@
           t
           (stop-strings-hit-p gen-text (cdr stops))))))
 
+  ;; Empty stop strings never match. Nonempty stops require actual token bytes.
+  (def- active-stop-strings-p ((stops (list str))) -> bool
+    (and (not (null stops))
+         (or (fx> (len (car stops)) 0) (active-stop-strings-p (cdr stops)))))
+
   ;; Append tok's decoded string to gen-text when stop-strings are active and grammar holds a vocabulary.
   (def- append-token-text ((gen-text str) (tok i64) (gram (? samp/GrammarState))
                            (stops (list str))) -> str
@@ -490,28 +495,31 @@
          (cons 'err "spec-decode: max_new must be >= 0"))
         ((and (not (null gram)) (not (fx= (samp/grammarstate-vocab-size gram) dv)))
          (cons 'err "spec-decode: grammar vocab_size mismatch"))
+        ((and (active-stop-strings-p (samp/samplingconfig-stop-strings cfg))
+              (or (null gram) (not (eq (samp/grammarstate-kind gram) 'json))
+                  (not (fx= (len (samp/grammarstate-vocab gram)) dv))))
+         (cons 'err "spec-decode: stop_strings need a matching JSON grammar vocabulary"))
         (t
          (let ((vc (samp/sampling-validate-config cfg)))
            (if (not (eq (car vc) 'ok))
              vc
-             (let ((d-st0 (modelstepper-state draft))
-                   (t-st0 (modelstepper-state target)))
-               (if (fx= max-new 0)
-                 (cons 'ok (make-specdecoderesult nil 0 0 0 'length d-st0 t-st0))
-                 (let* ((sp (split-prompt-last prompt-ids nil))
-                        (prefix (car sp))
-                        (last-tok (cdr sp))
-                        (plen (len prefix)))
-                   (if (fx= plen 0)
-                     (spec-round-loop draft d-st0 target t-st0 cfg k-draft max-new
-                                      0 0 last-tok nil 0 0 0 (map) gram "")
-                     (let* ((ppos (iota-range-loop 0 plen nil))
-                            (dr (call-stepper-step draft d-st0 prefix ppos)))
-                       (if (not (eq (car dr) 'ok))
-                         dr
-                         (let ((tr (call-stepper-step target t-st0 prefix ppos)))
-                           (if (not (eq (car tr) 'ok))
-                             tr
-                             (spec-round-loop draft (car (cdr dr)) target (car (cdr tr))
-                                              cfg k-draft max-new
-                                              0 plen last-tok nil 0 0 0 (map) gram ""))))))))))))))))
+             ;; Zero budget still maintains the prompt-minus-pending-token cache invariant.
+             (let* ((d-st0 (modelstepper-state draft))
+                    (t-st0 (modelstepper-state target))
+                    (sp (split-prompt-last prompt-ids nil))
+                    (prefix (car sp))
+                    (last-tok (cdr sp))
+                    (plen (len prefix)))
+               (if (fx= plen 0)
+                 (spec-round-loop draft d-st0 target t-st0 cfg k-draft max-new
+                                  0 0 last-tok nil 0 0 0 (map) gram "")
+                 (let* ((ppos (iota-range-loop 0 plen nil))
+                        (dr (call-stepper-step draft d-st0 prefix ppos)))
+                   (if (not (eq (car dr) 'ok))
+                     dr
+                     (let ((tr (call-stepper-step target t-st0 prefix ppos)))
+                       (if (not (eq (car tr) 'ok))
+                         tr
+                         (spec-round-loop draft (car (cdr dr)) target (car (cdr tr))
+                                          cfg k-draft max-new
+                                          0 plen last-tok nil 0 0 0 (map) gram ""))))))))))))))
