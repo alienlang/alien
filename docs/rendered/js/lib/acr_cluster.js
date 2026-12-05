@@ -4,6 +4,7 @@
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
@@ -245,7 +246,7 @@ function acr_cluster__demonitorI64Refs(ks, m) {
 function acr_cluster__localWatchKey(p, nid) {
   const key = formatSexp(p);
   if (al_truthy(stringEqAt(key, 0n, "#<pid:0."))) {
-    return ("#<pid:" + String(nid) + al_sub(key, 7n, al_len(key)));
+    return ("#<pid:" + al_str(nid) + al_sub(key, 7n, al_len(key)));
   } else {
     return key;
   }
@@ -376,7 +377,7 @@ function acr_cluster__wireIdOk(field, minVal, maxVal) {
 // local
 /** @template M @param {Pid<M>} p @param {bigint} nid @returns {boolean} */
 function acr_cluster__pidOnNode(p, nid) {
-  return stringEqAt(formatSexp(p), 0n, ("#<pid:" + String(nid) + "."));
+  return stringEqAt(formatSexp(p), 0n, ("#<pid:" + al_str(nid) + "."));
 }
 
 /** Main registry actor event loop handling local commands, peer gossip, and :DOWN eviction. */
@@ -1265,7 +1266,7 @@ function acr_cluster__clusterTlsListen(port, certDer, privSeed, handler) {
   } else {
     const lr = net.acrTcpListenOpt(port);
     if ((lr === null)) {
-      throw new Error(("cluster-tls-listen: failed to listen on port " + String(port)));
+      throw new Error(("cluster-tls-listen: failed to listen on port " + al_str(port)));
     } else {
       const lfd = head(lr);
       const actualPort = tail(lr);

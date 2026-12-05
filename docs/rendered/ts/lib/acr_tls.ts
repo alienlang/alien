@@ -4,6 +4,7 @@
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
@@ -109,7 +110,7 @@ export namespace acr_tls {
   /** Format a decimal length or HTTP status on the wire. */
   // local
   function numberToString(n: bigint): string {
-    return String(n);
+    return al_str(n);
   }
 
   /** Lowercase one ASCII byte while leaving nonletters unchanged. */
@@ -760,7 +761,7 @@ export namespace acr_tls {
   // local
   function le32Decimal(input: string): string {
     const radix = 18446744073709551616n;
-    return String((bytesU64At(input, 0n) + (radix * (bytesU64At(input, 8n) + (radix * (bytesU64At(input, 16n) + (radix * bytesU64At(input, 24n))))))));
+    return al_str((bytesU64At(input, 0n) + (radix * (bytesU64At(input, 8n) + (radix * (bytesU64At(input, 16n) + (radix * bytesU64At(input, 24n))))))));
   }
 
   /** Mask a fixnum to the low 32 bits. */
@@ -3632,7 +3633,7 @@ export namespace acr_tls {
   /** Reduce the 64-byte little-endian hash modulo the group order. */
   // local
   function edHashToScalar(h: string): string {
-    return decimalToLe32(String(al_mod((al_int(le32Decimal(al_sub(h, 0n, 32n))) + (115792089237316195423570985008687907853269984665640564039457584007913129639936n * al_int(le32Decimal(al_sub(h, 32n, 64n))))), 7237005577332262213973186563042994240857116359379907606001950938285454250989n)));
+    return decimalToLe32(al_str(al_mod((al_int(le32Decimal(al_sub(h, 0n, 32n))) + (115792089237316195423570985008687907853269984665640564039457584007913129639936n * al_int(le32Decimal(al_sub(h, 32n, 64n))))), 7237005577332262213973186563042994240857116359379907606001950938285454250989n)));
   }
 
   /**
@@ -3653,7 +3654,7 @@ export namespace acr_tls {
       const rEnc = edEncodePoint(edScalarmult(rSc, btbl, true));
       const kHash = sha512((rEnc + pub + msg));
       const k = edHashToScalar(kHash);
-      const sv = decimalToLe32(String(al_mod((al_int(le32Decimal(rSc)) + (al_int(le32Decimal(k)) * al_int(le32Decimal(a)))), 7237005577332262213973186563042994240857116359379907606001950938285454250989n)));
+      const sv = decimalToLe32(al_str(al_mod((al_int(le32Decimal(rSc)) + (al_int(le32Decimal(k)) * al_int(le32Decimal(a)))), 7237005577332262213973186563042994240857116359379907606001950938285454250989n)));
       return (rEnc + sv);
     }
   }
@@ -3710,7 +3711,7 @@ export namespace acr_tls {
       if ((carry === 0n)) {
         return acc;
       } else {
-        return (String(carry) + acc);
+        return (al_str(carry) + acc);
       }
     } else {
       const v = al_wrap((al_wrap((al_wrap((al_at(s, i) - 48n)) * 256n)) + carry));
@@ -3736,7 +3737,7 @@ export namespace acr_tls {
       return bytesConcat(acc);
     } else {
       const number = al_int(v);
-      return intStringToBeLoop(String(al_div(number, 256n)), al_wrap((n - 1n)), cons(bytesByte(al_int(al_mod(number, 256n))), acc));
+      return intStringToBeLoop(al_str(al_div(number, 256n)), al_wrap((n - 1n)), cons(bytesByte(al_int(al_mod(number, 256n))), acc));
     }
   }
 
@@ -3747,7 +3748,7 @@ export namespace acr_tls {
     if ((number === 0n)) {
       return n;
     } else {
-      return intBitLength(String(al_div(number, 2n)), al_wrap((n + 1n)));
+      return intBitLength(al_str(al_div(number, 2n)), al_wrap((n + 1n)));
     }
   }
 
@@ -3761,7 +3762,7 @@ export namespace acr_tls {
     if ((exp === 0n)) {
       return accStr;
     } else {
-      return modPowLoop(String(al_mod((base * base), m)), String(al_div(exp, 2n)), mStr, String(((al_mod(exp, 2n) === 1n) ? al_mod((acc * base), m) : acc)));
+      return modPowLoop(al_str(al_mod((base * base), m)), al_str(al_div(exp, 2n)), mStr, al_str(((al_mod(exp, 2n) === 1n) ? al_mod((acc * base), m) : acc)));
     }
   }
 
@@ -3799,7 +3800,7 @@ export namespace acr_tls {
       const nx = al_mod(((m * m) - (2n * s)), pp);
       const ny = al_mod(((m * al_mod((s - nx), pp)) - (8n * yyyy)), pp);
       const nz = al_mod((2n * (y * z)), pp);
-      return makeP256point(String(nx), String(ny), String(nz));
+      return makeP256point(al_str(nx), al_str(ny), al_str(nz));
     }
   }
 
@@ -3835,7 +3836,7 @@ export namespace acr_tls {
         const nx = al_mod((((r * r) - hhh) - (2n * v)), pp);
         const ny = al_mod(((r * al_mod((v - nx), pp)) - (s1 * hhh)), pp);
         const nz = al_mod((h * (pz * qz)), pp);
-        return makeP256point(String(nx), String(ny), String(nz));
+        return makeP256point(al_str(nx), al_str(ny), al_str(nz));
       }
     }
   }
@@ -3847,7 +3848,7 @@ export namespace acr_tls {
     if ((k === 0n)) {
       return acc;
     } else {
-      return p256MulLoop(String(al_div(k, 2n)), p256Double(p), ((al_mod(k, 2n) === 1n) ? p256Add(acc, p) : acc));
+      return p256MulLoop(al_str(al_div(k, 2n)), p256Double(p), ((al_mod(k, 2n) === 1n) ? p256Add(acc, p) : acc));
     }
   }
 
@@ -3855,9 +3856,9 @@ export namespace acr_tls {
   // local
   function p256AffineX(p: P256Point): string {
     const pp = 115792089210356248762697446949407573530086143415290314195533631308867097853951n;
-    const zi = al_int(modPowLoop(String(al_mod(al_int(p256pointZ(p)), pp)), String((pp - 2n)), String(pp), "1"));
+    const zi = al_int(modPowLoop(al_str(al_mod(al_int(p256pointZ(p)), pp)), al_str((pp - 2n)), al_str(pp), "1"));
     const zi2 = al_mod((zi * zi), pp);
-    return String(al_mod((al_int(p256pointX(p)) * zi2), pp));
+    return al_str(al_mod((al_int(p256pointX(p)) * zi2), pp));
   }
 
   /** Validate and decode an uncompressed SEC1 P-256 public point. */
@@ -3874,7 +3875,7 @@ export namespace acr_tls {
         (!(al_mod((y * y), pp) === al_mod(((((x * x) * x) - (3n * x)) + 41058363725152142129326129780047268409114441015993725554835256314039467401291n), pp))))) {
         return null;
       } else {
-        return makeP256point(String(x), String(y), "1");
+        return makeP256point(al_str(x), al_str(y), "1");
       }
     }
   }
@@ -3895,7 +3896,7 @@ export namespace acr_tls {
         ((n > 1n) && (al_at(s, start) === 0n) && ((al_at(s, al_wrap((start + 1n))) & 128n) === 0n)))) {
         return null;
       } else {
-        return cons(String(al_int(beToDecimalLoop(al_sub(s, start, next), 0n, "0"))), next);
+        return cons(al_str(al_int(beToDecimalLoop(al_sub(s, start, next), 0n, "0"))), next);
       }
     }
   }
@@ -3936,7 +3937,7 @@ export namespace acr_tls {
       if (((r <= 0n) || (r >= pn) || (s <= 0n) || (s >= pn))) {
         return null;
       } else {
-        const w = al_int(modPowLoop(String(al_mod(s, pn)), String((pn - 2n)), String(pn), "1"));
+        const w = al_int(modPowLoop(al_str(al_mod(s, pn)), al_str((pn - 2n)), al_str(pn), "1"));
         const z = al_int(beToDecimalLoop(sha256(msg), 0n, "0"));
         const u1 = al_mod((z * w), pn);
         const u2 = al_mod((r * w), pn);
@@ -3945,7 +3946,7 @@ export namespace acr_tls {
           "36134250956749795798585127919587881956611106672985015071877198253568414405109",
           "1"
         );
-        const rpoint = p256Add(p256MulLoop(String(u1), g, p256Infinity()), p256MulLoop(String(u2), q, p256Infinity()));
+        const rpoint = p256Add(p256MulLoop(al_str(u1), g, p256Infinity()), p256MulLoop(al_str(u2), q, p256Infinity()));
         return (
           al_bool((!(al_int(p256pointZ(rpoint)) === 0n))) &&
           al_bool((al_mod(al_int(p256AffineX(rpoint)), pn) === r))
@@ -3997,17 +3998,17 @@ export namespace acr_tls {
         ? (k1 + pn)
         : k1
     );
-    return p256Ladder(intStringToBeLoop(String(k2), 33n, null), 255n, p256Generator(), p256Double(p256Generator()));
+    return p256Ladder(intStringToBeLoop(al_str(k2), 33n, null), 255n, p256Generator(), p256Double(p256Generator()));
   }
 
   /** Encode a non-infinity Jacobian point as an uncompressed 65-byte SEC1 point (p is the field prime). */
   // local
   function p256EncodeAffine(p: P256Point): string {
     const pp = 115792089210356248762697446949407573530086143415290314195533631308867097853951n;
-    const zi = al_int(modPowLoop(String(al_mod(al_int(p256pointZ(p)), pp)), String((pp - 2n)), String(pp), "1"));
+    const zi = al_int(modPowLoop(al_str(al_mod(al_int(p256pointZ(p)), pp)), al_str((pp - 2n)), al_str(pp), "1"));
     const zi2 = al_mod((zi * zi), pp);
     const zi3 = al_mod((zi2 * zi), pp);
-    return (bytesByte(4n) + intStringToBeLoop(String(al_mod((al_int(p256pointX(p)) * zi2), pp)), 32n, null) + intStringToBeLoop(String(al_mod((al_int(p256pointY(p)) * zi3), pp)), 32n, null));
+    return (bytesByte(4n) + intStringToBeLoop(al_str(al_mod((al_int(p256pointX(p)) * zi2), pp)), 32n, null) + intStringToBeLoop(al_str(al_mod((al_int(p256pointY(p)) * zi3), pp)), 32n, null));
   }
 
   /** A usable P-256 private scalar is exactly 32 big-endian bytes encoding 1 <= d < n. */
@@ -4055,11 +4056,11 @@ export namespace acr_tls {
     const z = al_int(beToDecimalLoop(zBytes, 0n, "0"));
     const k = al_int(beToDecimalLoop(kb, 0n, "0"));
     const r = al_mod(al_int(p256AffineX(p256MulBaseSecret(kb))), pn);
-    const s = al_mod((al_int(modPowLoop(String(al_mod(k, pn)), String((pn - 2n)), String(pn), "1")) * (z + (r * d))), pn);
+    const s = al_mod((al_int(modPowLoop(al_str(al_mod(k, pn)), al_str((pn - 2n)), al_str(pn), "1")) * (z + (r * d))), pn);
     if (((r === 0n) || (s === 0n))) {
       return null;
     } else {
-      return derSeq((derUint32Bytes(intStringToBeLoop(String(r), 32n, null), 0n) + derUint32Bytes(intStringToBeLoop(String(s), 32n, null), 0n)));
+      return derSeq((derUint32Bytes(intStringToBeLoop(al_str(r), 32n, null), 0n) + derUint32Bytes(intStringToBeLoop(al_str(s), 32n, null), 0n)));
     }
   }
 
@@ -4091,7 +4092,7 @@ export namespace acr_tls {
     if ((!al_truthy(p256ScalarOk(privateKey)))) {
       return null;
     } else {
-      const h1 = intStringToBeLoop(String(al_mod(al_int(beToDecimalLoop(sha256(msg), 0n, "0")), 115792089210356248762697446949407573529996955224135760342422259061068512044369n)), 32n, null);
+      const h1 = intStringToBeLoop(al_str(al_mod(al_int(beToDecimalLoop(sha256(msg), 0n, "0")), 115792089210356248762697446949407573529996955224135760342422259061068512044369n)), 32n, null);
       const one = bytesU64(72340172838076673n);
       const v0 = (one + one + one + one);
       const k1 = hmacSha256(zeroBytes(32n), (v0 + bytesByte(0n) + privateKey + h1));
@@ -4349,7 +4350,7 @@ export namespace acr_tls {
       (!((al_at(modulus, 0n) & 128n) === 128n)))) {
       return null;
     } else {
-      return intStringToBeLoop(modPowLoop(String(al_mod(s, n)), String(exponent), String(n), "1"), k, null);
+      return intStringToBeLoop(modPowLoop(al_str(al_mod(s, n)), al_str(exponent), al_str(n), "1"), k, null);
     }
   }
 
@@ -6440,7 +6441,7 @@ export namespace acr_tls {
         const n = al_wrap((nth(2n, name) - nth(1n, name)));
         if ((n === 4n)) {
           return x509SanLoop(buf, nth(3n, name), end, dnsAcc, cons(
-            (String(al_at(buf, nth(1n, name))) + "." + String(al_at(buf, al_wrap((nth(1n, name) + 1n)))) + "." + String(al_at(buf, al_wrap((nth(1n, name) + 2n)))) + "." + String(al_at(buf, al_wrap((nth(1n, name) + 3n))))),
+            (al_str(al_at(buf, nth(1n, name))) + "." + al_str(al_at(buf, al_wrap((nth(1n, name) + 1n)))) + "." + al_str(al_at(buf, al_wrap((nth(1n, name) + 2n)))) + "." + al_str(al_at(buf, al_wrap((nth(1n, name) + 3n))))),
             ipAcc
           ));
         } else if ((n === 16n)) {

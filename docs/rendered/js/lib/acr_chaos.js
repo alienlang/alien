@@ -4,6 +4,7 @@
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
@@ -427,7 +428,7 @@ class AcrChaos__CheckResult {
 // local
 /** @param {string} a @param {string} b @returns {string} */
 function acr_chaos__linkKey(a, b) {
-  return (String(al_len(a)) + ":" + a + b);
+  return (al_str(al_len(a)) + ":" + a + b);
 }
 
 /** Clamp percent parameters at their public boundary. */
@@ -563,7 +564,7 @@ function acr_chaos__simWorldSetSkew(w, node, skew) {
     acr_chaos__simworldCrashed(w),
     mapPut(acr_chaos__simworldClockSkew(w), node, skew),
     acr_chaos__simworldTraceRev(w)
-  ), sym("skew"), node, node, String(skew));
+  ), sym("skew"), node, node, al_str(skew));
 }
 
 /** Local perceived time may be negative; only the global clock is monotonic. */
@@ -827,7 +828,7 @@ function acr_chaos__simTraceEqual(a, b) {
 /** Canonical S-expression serialization is unambiguous even for newlines, arrows, and quotes in payloads. */
 /** @param {AcrChaos__SimTrace} tr @returns {string} */
 function acr_chaos__simTraceFormat(tr) {
-  return String(tr);
+  return al_str(tr);
 }
 
 /** Check initial state and every dispatch, bounding dropped arrivals as well as delivered events. */
@@ -959,11 +960,11 @@ function acr_chaos__chaosApplyFault(w, op) {
   } else if (al_eq(k, sym("skew"))) {
     return acr_chaos__simWorldSetSkew(w, a, p);
   } else if (al_eq(k, sym("inject"))) {
-    return acr_chaos__record(acr_chaos__simWorldScheduleTimer(w, p, a, b), sym("inject"), a, a, String([p, b]));
+    return acr_chaos__record(acr_chaos__simWorldScheduleTimer(w, p, a, b), sym("inject"), a, a, al_str([p, b]));
   } else if ((al_eq(k, sym("drop")) || al_eq(k, sym("delay")))) {
-    return acr_chaos__record(acr_chaos__setQueue(w, acr_chaos__faultQueue(acr_chaos__simworldQueue(w), op, null), acr_chaos__simworldRng(w), acr_chaos__simworldNextSeq(w)), k, a, b, String(p));
+    return acr_chaos__record(acr_chaos__setQueue(w, acr_chaos__faultQueue(acr_chaos__simworldQueue(w), op, null), acr_chaos__simworldRng(w), acr_chaos__simworldNextSeq(w)), k, a, b, al_str(p));
   } else {
-    throw new Error(("chaos-apply-fault: unknown kind " + String(k)));
+    throw new Error(("chaos-apply-fault: unknown kind " + al_str(k)));
   }
 }
 
