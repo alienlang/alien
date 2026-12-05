@@ -6327,9 +6327,15 @@ xa_air_rt_w2s_pool_routines() ->
             '->',
             nil,
             [
-                'if',
-                ['!=', [call, "rt_w2s_freeze_chain_roots"], 0],
-                [progn, ['tc-store', 'is-major', 1], ['call-void', "rt_gc_entry"]]
+                'let',
+                [[sb, i64, ['tc-load', sandbox]]],
+                ['if', ['==', sb, 3], ['tc-store', sandbox, 0]],
+                [
+                    'if',
+                    ['!=', [call, "rt_w2s_freeze_chain_roots"], 0],
+                    [progn, ['tc-store', 'is-major', 1], ['call-void', "rt_gc_entry"]]
+                ],
+                ['if', ['==', sb, 3], ['tc-store', sandbox, 3]]
             ]
         ],
         [

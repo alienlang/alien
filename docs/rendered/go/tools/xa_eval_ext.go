@@ -4867,6 +4867,7 @@ func xaeParseTparamsLoop(ps any, nstr any, seen any, acc any) any {
 				base := func() any { if (alLen(low) > 1) { return alSub(low, 1, alLen(low)) }; return "" }()
 				if ((alLen(base) == 0) ||
 					alEqual(base, "pure") ||
+					alEqual(base, "unique") ||
 					alTruthy(xaeCapNameValidP(base)) ||
 					alTruthy(xaeTypeFbipBaseP(base))) {
 					return xaeRaise(alCat("Type error: invalid effect parameter ", raw, " in ", nstr))
@@ -4958,6 +4959,7 @@ func xaeParseFnTparamsLoop(ps any, nstr any, seen any, tpacc any, epacc any, cac
 				base := func() any { if (alLen(low) > 1) { return alSub(low, 1, alLen(low)) }; return "" }()
 				if ((alLen(base) == 0) ||
 					alEqual(base, "pure") ||
+					alEqual(base, "unique") ||
 					alTruthy(xaeCapNameValidP(base)) ||
 					alTruthy(xaeTypeFbipBaseP(base))) {
 					return xaeRaise(alCat("Type error: invalid effect parameter ", raw, " in ", nstr))

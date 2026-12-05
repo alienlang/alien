@@ -3045,6 +3045,7 @@
                (cond
                  ((or (fx= (len base) 0)
                       (equal base "pure")
+                      (equal base "unique")
                       (xae-cap-name-valid-p base)
                       (xae-type-fbip-base-p base))
                   (xae-raise (cat "Type error: invalid effect parameter " raw " in " nstr)))
@@ -3111,6 +3112,7 @@
                 (cond
                   ((or (fx= (len base) 0)
                        (equal base "pure")
+                       (equal base "unique")
                        (xae-cap-name-valid-p base)
                        (xae-type-fbip-base-p base))
                    (xae-raise (cat "Type error: invalid effect parameter " raw " in " nstr)))

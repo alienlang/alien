@@ -8148,7 +8148,7 @@ pub fn xa_enc_mov_r15i64_raw(off: Val, imm: Val, acc: Val) -> Val {
     cons(xa_pk_u32(i32), __th_2)
 }
 
-/// Return exact encoded byte length of an IR instruction, honoring tc-r15 sizing for ops 70/71/150.
+/// Return exact encoded byte length of an IR instruction, honoring tc-r15 sizing for ops 70/71/150 and Win64 probe op 180.
 pub fn xa_inst_size_opts(ins: Val, pos: Val, tc_r15_p: Val) -> Val {
     if al_truthy(tc_r15_p) {
         let op = head(ins);
@@ -8156,7 +8156,7 @@ pub fn xa_inst_size_opts(ins: Val, pos: Val, tc_r15_p: Val) -> Val {
             7
         } else if (op == 150) {
             11
-        } else if (op == 179) {
+        } else if (op == 180) {
             8
         } else {
             xa_inst_size(ins, pos)
@@ -8179,7 +8179,7 @@ pub fn xa_enc_inst_raw_opts(ins: Val, vaddr: Val, lbls: Val, acc: Val, tc_r15_p:
         xa_enc_r15op_raw(137, nth(2, ins), nth(1, ins), acc)
     } else if (al_truthy(tc_r15_p) && (op == 150)) {
         xa_enc_mov_r15i64_raw(nth(1, ins), nth(2, ins), acc)
-    } else if (al_truthy(win64_p) && (op == 179)) {
+    } else if (al_truthy(win64_p) && (op == 180)) {
         cons(xa_pk_u32(xa_chk_i32(nth(1, ins), "win64-probe")), cons(xa_pk4(72, 133, 164, 36), acc))
     } else {
         xa_enc_inst_raw(ins, vaddr, lbls, acc)
@@ -8506,7 +8506,7 @@ pub fn xa_obj_x64_collect_unwind(insts: Val, pos: Val, tc_r15_p: Val, fn_: Val, 
                     xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, fn_, start, sym("nofp"), rel, cons(xa_obj_x64_unw_push_op(nth(1, ins), rel), ops), nk, acc)
                 } else if (op == 20) {
                     xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, fn_, start, sym("nofp"), rel, cons(vec![sym("alloc"), rel, 8], ops), nk, acc)
-                } else if (op == 179) {
+                } else if (op == 180) {
                     xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, fn_, start, sym("nofp"), pro, ops, nk, acc)
                 } else if ((op == 1) && (nth(1, ins) == 5) && (nth(2, ins) == 4)) {
                     xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, fn_, start, sym("done"), rel, cons(vec![sym("set-fpreg"), rel, 5, 0], ops), 0, acc)
@@ -8533,16 +8533,16 @@ pub fn xa_obj_x64_collect_unwind(insts: Val, pos: Val, tc_r15_p: Val, fn_: Val, 
     }
 }
 
-/// Emit Win64 page probes (op 179 = test [rsp+d], rsp) for every 4 KiB page from rsp-4096 down to rsp-n.
+/// Emit Win64 page probes (op 180 = test [rsp+d], rsp) for every 4 KiB page from rsp-4096 down to rsp-n.
 pub fn xa_obj_x64_win64_probes(k: Val, n: Val, acc: Val) -> Val {
     if (k > n) {
         if ((n & 4095) == 0) {
             acc
         } else {
-            cons(vec![179, al_wrap((0 - n))], acc)
+            cons(vec![180, al_wrap((0 - n))], acc)
         }
     } else {
-        xa_obj_x64_win64_probes(al_wrap((k + 4096)), n, cons(vec![179, al_wrap((0 - k))], acc))
+        xa_obj_x64_win64_probes(al_wrap((k + 4096)), n, cons(vec![180, al_wrap((0 - k))], acc))
     }
 }
 

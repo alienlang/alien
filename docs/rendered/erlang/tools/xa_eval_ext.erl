@@ -4680,6 +4680,7 @@ xae_parse_tparams_loop(Ps, Nstr, Seen, Acc) ->
                             end,
                             case ((al_len(Base) =:= 0) orelse
                                 (Base =:= "pure") orelse
+                                (Base =:= "unique") orelse
                                 al_truthy(xae_cap_name_valid_p(Base)) orelse
                                 al_truthy(xae_type_fbip_base_p(Base))) of
                                 true -> xae_raise(("Type error: invalid effect parameter " ++ Raw ++ " in " ++ Nstr));
@@ -4773,6 +4774,7 @@ xae_parse_fn_tparams_loop(Ps, Nstr, Seen, Tpacc, Epacc, Cacc) ->
                             end,
                             case ((al_len(Base) =:= 0) orelse
                                 (Base =:= "pure") orelse
+                                (Base =:= "unique") orelse
                                 al_truthy(xae_cap_name_valid_p(Base)) orelse
                                 al_truthy(xae_type_fbip_base_p(Base))) of
                                 true -> xae_raise(("Type error: invalid effect parameter " ++ Raw ++ " in " ++ Nstr));

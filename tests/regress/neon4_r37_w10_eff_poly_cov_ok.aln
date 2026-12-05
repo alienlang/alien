@@ -1,0 +1,94 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Neon-4 R37/R39 (Wave-T10 audit): pins (1) effect-polymorphic lambda capturing `(ChildSpec (!e !io))` and
+;; pure `(ChildSpec (!e))` returning `(fn (i64) i64 !pure)` without `!dyn`, (2) order-insensitive `(pid ...)`
+;; and invariant evar binding (`o1`/`o5`/`o6`) plus valid pure-to-!io `pid` relay in both arg orders, and
+;; (3) covariant closed-union containers flowing into `any` and `(? ...)`.
+(struct (ChildSpec !e) (start (fn (i64) i64 !e)))
+
+;; Invokes a callback inside an effect-list-parameterized struct.
+(def (run-spec !e) ((c (ChildSpec (!e !io))) (x i64)) -> i64 (!e !io)
+  (funcall (ChildSpec-start c) x))
+
+;; Effect-polymorphic higher-order caller.
+(def (call-ho !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 !e (funcall f x))
+
+;; Lambda capturing `(ChildSpec (!actors !io))` stays effect-tracked without `!dyn`.
+(def go-ho ((c (ChildSpec (!actors !io))) (x i64)) -> i64 (!actors !io)
+  (call-ho (lambda (n) (run-spec c n)) x))
+
+;; Pure handler for valid covariant sub-effect pairing with an `!io`-protocol handle.
+(def pure-handler ((n i64)) -> i64 (+ n 1))
+
+;; Order-insensitive strict `(pid ...)` equality over multi-effect nominal args and fn effects.
+(def (swap-pid-spec !e1 !e2) ((p (pid (ChildSpec (!e1 !e2))))) -> (pid (ChildSpec (!e2 !e1))) p)
+
+;; Order-insensitive strict `(pid ...)` equality over multi-effect function types.
+(def (swap-pid-fn !e1 !e2) ((p (pid (fn (i64) i64 (!e1 !e2))))) -> (pid (fn (i64) i64 (!e2 !e1))) p)
+
+;; Single effect-polymorphic `pid` parameter stays accepted (`p4`).
+(def (one-pid !e) ((p (pid (fn (i64) i64 !e)))) -> i64 0)
+
+;; Exercises `one-pid` with a concrete `!io` actor handle.
+(def call-one-pid ((p (pid (fn (i64) i64 !io)))) -> i64 (one-pid p))
+
+;; Order-insensitive invariant evar binding over nominal structs (`o1`).
+(def (two-spec !e) ((a (ChildSpec !e)) (b (ChildSpec !e))) -> i64 0)
+
+;; Passing `(ChildSpec (!e1 !e2))` and `(ChildSpec (!e2 !e1))` to one invariant `!e` stays accepted.
+(def (call-two-spec !e1 !e2) ((a (ChildSpec (!e1 !e2))) (b (ChildSpec (!e2 !e1)))) -> i64 (two-spec a b))
+
+;; Order-insensitive invariant evar binding inside `(pid (ChildSpec ...))` (`o6`).
+(def (two-pid-spec !e) ((a (pid (ChildSpec !e))) (b (pid (ChildSpec !e)))) -> i64 0)
+
+;; Passing `(pid (ChildSpec (!e1 !e2)))` and `(pid (ChildSpec (!e2 !e1)))` stays accepted.
+(def (call-two-pid-spec !e1 !e2) ((a (pid (ChildSpec (!e1 !e2)))) (b (pid (ChildSpec (!e2 !e1))))) -> i64
+  (two-pid-spec a b))
+
+;; Order-insensitive invariant evar binding inside `(pid (fn ...))` (`o5`).
+(def (two-pid-fn !e) ((a (pid (fn (i64) i64 !e))) (b (pid (fn (i64) i64 !e)))) -> i64 0)
+
+;; Passing `(pid (fn ... (!e1 !e2)))` and `(pid (fn ... (!e2 !e1)))` stays accepted.
+(def (call-two-pid-fn !e1 !e2) ((a (pid (fn (i64) i64 (!e1 !e2)))) (b (pid (fn (i64) i64 (!e2 !e1))))) -> i64
+  (two-pid-fn a b))
+
+;; Valid covariant sub-effect (`!pure` callback alongside `!io`-protocol handle) in both parameter orders.
+(def (relay-a !e) ((p (pid (fn (i64) i64 !e))) (f (fn (i64) i64 !e))) -> (pid (fn (i64) i64 !e)) p)
+
+;; Reversed parameter order for covariant sub-effect alongside an invariant `pid`.
+(def (relay-b !e) ((f (fn (i64) i64 !e)) (p (pid (fn (i64) i64 !e)))) -> (pid (fn (i64) i64 !e)) p)
+
+;; Exercises both `relay-a` and `relay-b` pairing a pure callback with an `!io`-protocol handle.
+(def call-relays ((pio (pid (fn (i64) i64 !io)))) -> (list (pid (fn (i64) i64 !io)))
+  (list (relay-a pio pure-handler) (relay-b pure-handler pio)))
+
+;; Covariant map/pvec/list union elements flow into `any` and nullable `(? (or ...))`.
+(def map-any-len ((m (map str any))) -> i64 (len (map-keys m)))
+
+;; Nullable union value map accepts a non-nullable union value map.
+(def map-opt-len ((m (map str (? (or i64 str))))) -> i64 (len (map-keys m)))
+
+;; Covariant `pvec` union element flows into `(pvec any)` and `(pvec (? (or i64 str)))`.
+(def pv-any-len ((p (pvec any))) -> i64 (pvec-len p))
+
+;; Nullable union `pvec` accepts a non-nullable union `pvec`.
+(def pv-opt-len ((p (pvec (? (or i64 str))))) -> i64 (pvec-len p))
+
+;; Covariant `list` union element flows into `(list any)` and `(list (? (or i64 str)))`.
+(def ls-any-len ((xs (list any))) -> i64 (len xs))
+
+;; Nullable union `list` accepts a non-nullable union `list`.
+(def ls-opt-len ((xs (list (? (or i64 str))))) -> i64 (len xs))
+
+;; Handler exercising both `!actors` and `!io`.
+(def handler ((n i64)) -> i64 (!actors !io)
+  (+ n (if (null (self)) 1 0) (if (> (sys-time-ns) 0) 0 1)))
+
+;; Exercises covariant widening from explicit closed-union containers.
+(def check-cov ((m (map str (or i64 str))) (p (pvec (or i64 str))) (xs (list (or i64 str)))) -> (list i64)
+  (list (map-any-len m) (map-opt-len m) (pv-any-len p) (pv-opt-len p) (ls-any-len xs) (ls-opt-len xs)))
+
+(def main () -> (list i64) (!actors !io)
+  (let ((m (put (make-map) "k" 7))
+        (p (pvec-push (pvec-empty) 5))
+        (xs (list 1 "a")))
+    (cons (go-ho (make-ChildSpec handler) 41) (check-cov m p xs))))

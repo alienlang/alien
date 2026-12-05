@@ -808,6 +808,8 @@
         nil "M10_TRAINER_TEST_OK" (ml-modes))
       (run-modes repo-dir alien "m10_bug_swarm_r23_test" "tests/ml/m10_bug_swarm_r23_test.aln"
         nil "M10_BUG_SWARM_R23_PASSED" (ml-modes))
+      (run-modes repo-dir alien "m10_bug_swarm_sol2_r63_test" "tests/ml/m10_bug_swarm_sol2_r63_test.aln"
+        nil "M10_BUG_SWARM_SOL2_R63_ALL_PASSED" (ml-modes))
       (run-modes repo-dir alien "m10_tbe_quant_dist_test" "tests/ml/m10_tbe_quant_dist_test.aln"
         nil "M10_ALL_TESTS_PASSED" (ml-modes))
       (run-modes-entry repo-dir alien "m10_fused_cpu_perf_test" "tests/ml/m10_fused_cpu_perf_test.aln"

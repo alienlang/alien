@@ -8600,7 +8600,7 @@ func xaEncMovR15i64Raw(off any, imm any, acc any) any {
 	return alCons(xaPkU32(i32), __th_2)
 }
 
-// Return exact encoded byte length of an IR instruction, honoring tc-r15 sizing for ops 70/71/150.
+// Return exact encoded byte length of an IR instruction, honoring tc-r15 sizing for ops 70/71/150 and Win64 probe op 180.
 func xaInstSizeOpts(ins any, pos any, tcR15P any) any {
 	if alTruthy(tcR15P) {
 		op := alHead(ins)
@@ -8608,7 +8608,7 @@ func xaInstSizeOpts(ins any, pos any, tcR15P any) any {
 			return 7
 		} else if (op == 150) {
 			return 11
-		} else if (op == 179) {
+		} else if (op == 180) {
 			return 8
 		} else {
 			return xaInstSize(ins, pos)
@@ -8631,7 +8631,7 @@ func xaEncInstRawOpts(ins any, vaddr any, lbls any, acc any, tcR15P any, win64P 
 		return xaEncR15opRaw(137, nth(2, ins), nth(1, ins), acc)
 	} else if (alTruthy(tcR15P) && (op == 150)) {
 		return xaEncMovR15i64Raw(nth(1, ins), nth(2, ins), acc)
-	} else if (alTruthy(win64P) && (op == 179)) {
+	} else if (alTruthy(win64P) && (op == 180)) {
 		return alCons(xaPkU32(xaChkI32(nth(1, ins), "win64-probe")), alCons(xaPk4(72, 133, 164, 36), acc))
 	} else {
 		return xaEncInstRaw(ins, vaddr, lbls, acc)
@@ -9142,7 +9142,7 @@ func xaObjX64CollectUnwind(insts any, pos any, tcR15P any, fn any, start any, mo
 						nk,
 						acc,
 					)
-				} else if (op == 179) {
+				} else if (op == 180) {
 					return xaObjX64CollectUnwind(alTail(insts), npos, tcR15P, fn, start, alSym("nofp"), pro, ops, nk, acc)
 				} else if ((op == 1) && (nth(1, ins) == 5) && (nth(2, ins) == 4)) {
 					return xaObjX64CollectUnwind(
@@ -9213,16 +9213,16 @@ func xaObjX64CollectUnwind(insts any, pos any, tcR15P any, fn any, start any, mo
 	}
 }
 
-// Emit Win64 page probes (op 179 = test [rsp+d], rsp) for every 4 KiB page from rsp-4096 down to rsp-n.
+// Emit Win64 page probes (op 180 = test [rsp+d], rsp) for every 4 KiB page from rsp-4096 down to rsp-n.
 func xaObjX64Win64Probes(k any, n any, acc any) any {
 	if (k > n) {
 		if ((n & 4095) == 0) {
 			return acc
 		} else {
-			return alCons([]any{179, alWrap((0 - n))}, acc)
+			return alCons([]any{180, alWrap((0 - n))}, acc)
 		}
 	} else {
-		return xaObjX64Win64Probes(alWrap((k + 4096)), n, alCons([]any{179, alWrap((0 - k))}, acc))
+		return xaObjX64Win64Probes(alWrap((k + 4096)), n, alCons([]any{180, alWrap((0 - k))}, acc))
 	}
 }
 

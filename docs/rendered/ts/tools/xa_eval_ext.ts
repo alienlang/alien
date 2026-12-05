@@ -4974,6 +4974,7 @@ export function xaeParseTparamsLoop(ps: unknown, nstr: unknown, seen: unknown, a
         const base = ((al_len(low) > 1n) ? al_sub(low, 1n, al_len(low)) : "");
         if (((al_len(base) === 0n) ||
           al_equal(base, "pure") ||
+          al_equal(base, "unique") ||
           al_truthy(xaeCapNameValidP(base)) ||
           al_truthy(xaeTypeFbipBaseP(base)))) {
           return xaeRaise(("Type error: invalid effect parameter " + raw + " in " + nstr));
@@ -5062,6 +5063,7 @@ export function xaeParseFnTparamsLoop(ps: unknown, nstr: unknown, seen: unknown,
         const base = ((al_len(low) > 1n) ? al_sub(low, 1n, al_len(low)) : "");
         if (((al_len(base) === 0n) ||
           al_equal(base, "pure") ||
+          al_equal(base, "unique") ||
           al_truthy(xaeCapNameValidP(base)) ||
           al_truthy(xaeTypeFbipBaseP(base)))) {
           return xaeRaise(("Type error: invalid effect parameter " + raw + " in " + nstr));

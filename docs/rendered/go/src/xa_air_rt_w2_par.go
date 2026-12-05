@@ -1862,8 +1862,14 @@ func xaAirRtW2pLockCodecRoutines() any {
 						[]any{alSym("ne"), alSym("i64"), []any{alSym("tc-load"), alSym("nursery-end")}},
 						[]any{alSym("os"), alSym("i64"), []any{alSym("tc-load"), alSym("old-start")}},
 						[]any{alSym("oe"), alSym("i64"), []any{alSym("tc-load"), alSym("old-end")}},
+						[]any{alSym("sb_mc"), alSym("i64"), []any{alSym("tc-load"), alSym("sandbox")}},
 						[]any{alSym("need_gc"), alSym("i64"), 0},
 						[]any{alSym("bkt"), alSym("i64"), 0},
+					},
+					[]any{
+						alSym("if"),
+						[]any{alSym("=="), alSym("sb_mc"), 3},
+						[]any{alSym("tc-store"), alSym("sandbox"), 0},
 					},
 					[]any{
 						alSym("while"),
@@ -2180,6 +2186,11 @@ func xaAirRtW2pLockCodecRoutines() any {
 							[]any{alSym("tc-store"), alSym("is-major"), 1},
 							[]any{alSym("call-void"), "rt_gc_entry"},
 						},
+					},
+					[]any{
+						alSym("if"),
+						[]any{alSym("=="), alSym("sb_mc"), 3},
+						[]any{alSym("tc-store"), alSym("sandbox"), 3},
 					},
 				},
 			},
