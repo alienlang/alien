@@ -1093,6 +1093,8 @@
       (dlrm-forward-tbe-embs cfg dense-params dense-x sparse-embs)))
 
   ;; Evaluates full fused TBE DLRM BCEWithLogits training loss (optional sample weights).
+  ;; Differentiates w.r.t. dense-params; for O(nnz) sparse table updates without materializing
+  ;; dense [V, D] grads, pair TBE_FWD + dlrm-loss-tbe-embs + TBE_BWD_ADAGRAD.
   (def dlrm-loss-tbe ((cfg DlrmCfg) (dense-params (map str ten/Tensor))
                       (flat-weights ten/Tensor) (row-offs ten/Tensor)
                       (indices ten/Tensor) (bag-offs ten/Tensor)
