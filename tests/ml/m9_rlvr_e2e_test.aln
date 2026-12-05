@@ -1,6 +1,6 @@
 ;;; tests/ml/m9_rlvr_e2e_test.aln -- M9-E RLVR & Inference Benchmark E2E Acceptance Suite.
 ;;;
-;;; Exercises all 5 M9-E acceptance gates (strict, zero skips):
+;;; Exercises all 6 M9-E acceptance gates (strict, zero skips):
 ;;;   1. Train-serve LoRA parity: live InferEngine with published exp.ml.lora adapter
 ;;;      matches pure llama-forward(lora-apply-params(...)) token-for-token and diverges
 ;;;      from the unadapted base model.
@@ -14,6 +14,9 @@
 ;;;      engines in fp32/q8_0/q8_vnni/q4_g32, reads actual QuantWeight.weight-bytes, asserts
 ;;;      q4_g32 < 0.35 * fp32 and q8_0 < 0.40 * fp32, and verifies live Radix cache hits.
 ;;;   5. Strict zero-leak runtime handle gate: active_handles == 0 via rt-info after teardown.
+;;;   6. Script entry points: build/alien-run on bench/ml/bench_infer.aln and
+;;;      examples/ml/rlvr_loop_demo.aln reaches xa-cli-main (--help prints usage) and bad
+;;;      flags or an --out path in a missing directory exit 2 before any work runs.
 ;;;
 ;;; Run from repo root:
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m9_rlvr_e2e_test.aln --run main
@@ -463,7 +466,7 @@
            (new-opt (car (cdr upd)))
            (mean-kl (car (cdr (cdr upd))))
            (_ckl (assert-true "k3 KL non-negative and finite"
-                   (and (f64= mean-kl mean-kl) (not (f64< mean-kl -1.0e-6)))))
+                   (and (f64= mean-kl mean-kl) (not (f64< mean-kl -1.0e-6)) (f64< mean-kl 1.0e30))))
            (rpub (eng/infer-publish-lora! eng2 adapter-id lora-cfg new-adapter t)))
       (assert-true (cat "step " (str step-idx) " publish ok") (ok-p rpub))
       (list (cdr rpub) new-adapter new-opt (list-mean rewards 0.0 0) shared mean-kl))))
@@ -639,6 +642,39 @@
     t))
 
 ;; ---------------------------------------------------------------------------
+;; Gate 6: Script Entry Points (the alien-run shebang must reach xa-cli-main)
+;; ---------------------------------------------------------------------------
+
+;; Runs one script command line and asserts its exit code and that its stdout+stderr contains marker.
+(def- check-script-cli! ((label str) (argv (list str)) (want-rc i64) (marker str)) -> bool !exec
+  (let* ((res (sh/exec-cmd argv ""))
+         (rc (at res 0))
+         (out (cat (at res 1) (at res 2))))
+    (assert-true (cat label ": exit " (str rc) " (want " (str want-rc) "), output: " out) (fx= rc want-rc))
+    (assert-true (cat label ": missing '" marker "' in output: " out) (strx/contains out marker))))
+
+;; Gate 6: the executable bench and demo scripts dispatch argv through xa-cli-main (a bare main never
+;; runs under the alien-run shebang and exits 0 silently) and reject bad flags or a bad --out (exit 2).
+(def- test-script-entry-points! () -> bool (!io !fs-ro !exec)
+  (let ((ar "build/alien-run")
+        (bench "bench/ml/bench_infer.aln")
+        (demo "examples/ml/rlvr_loop_demo.aln"))
+    (assert-true "build/alien-run is executable" (sh/exec-p ar))
+    (check-script-cli! "bench --help" (list ar "-O2" bench "--help") 0 "Usage: build/alien-run -O2 bench/ml/bench_infer.aln")
+    (check-script-cli! "bench runtime flags ignored" (list ar "-O2" bench "--gc-size" "65536" "--gc-stats" "--" "--help") 0
+      "Usage: build/alien-run -O2 bench/ml/bench_infer.aln")
+    (check-script-cli! "bench unknown flag" (list ar "-O2" bench "--bogus") 2 "unknown argument: --bogus")
+    (check-script-cli! "bench --out without value" (list ar "-O2" bench "--out") 2 "--out requires a path")
+    (check-script-cli! "bench --out in missing dir" (list ar "-O2" bench "--out" "/nonexistent-m9-rlvr-dir/r.md") 2
+      "--out directory does not exist")
+    (check-script-cli! "demo --help" (list ar demo "--help") 0 "Usage: build/alien-run examples/ml/rlvr_loop_demo.aln")
+    (check-script-cli! "demo runtime flags ignored" (list ar demo "--gc-size" "65536" "--help") 0
+      "Usage: build/alien-run examples/ml/rlvr_loop_demo.aln")
+    (check-script-cli! "demo unknown flag" (list ar demo "--bogus") 2 "unknown argument: --bogus")
+    (print "  [OK] Gate 6: bench/demo script entry points (alien-run reaches xa-cli-main, bad flags exit 2)")
+    t))
+
+;; ---------------------------------------------------------------------------
 ;; Main entrypoint
 ;; ---------------------------------------------------------------------------
 
@@ -654,7 +690,7 @@
         (if (fx= (at rc 0) 0) b-path
           (error (cat "gcc build failed: " (at rc 2))))))))
 
-;; Runs all 5 M9-E RLVR and inference acceptance gates.
+;; Runs all 6 M9-E RLVR and inference acceptance gates.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((tmpdir (sh/mktemp-dir "m9-rlvr-e2e"))
          (_td (assert-true "mktemp ok" (and (stringp tmpdir) (fx> (len tmpdir) 0)))))
@@ -663,6 +699,7 @@
             (xa-try
               (lambda ()
                 (test-degenerate-std-zero!)
+                (test-script-entry-points!)
                 (let* ((b-native (build-daemon! tmpdir))
                        (sess (assert-ok "start rt" (rt/rt-start b-native "cpu")))
                        (inner-res

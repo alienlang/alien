@@ -12,7 +12,7 @@
 ;;;   7. hf_llama.aln: invalid cfg checks, max_new_tokens=0, batch=0 rejection, batch>1 parity,
 ;;;      past_len>=max_seq, logits-argmax T=0/V=0, tied vs untied embeddings, 7-proj LoRA
 ;;;   8. bench/ml/run_bench.aln: --threads 0/-1, --iters 0, invalid --backend, --skip-build missing bin
-;;;   9. tools/xa_render.aln: C++20 renderer #include <cstddef>, std::size_t, struct forward decls
+;;;   9. tools/xa_render.aln: C++20 renderer #include <cstddef>, std::size_t, struct declared before use
 ;;;  10. perf(ml) 9e480be audit: copy_strided overlapping transpose + size-1 max-stride overflow,
 ;;;      AVX-512F tanh(-0.0f) sign bit, alien_exp2f [127.5,128.0) & NaN/Inf, inline RPC boundaries
 
@@ -158,6 +158,7 @@
 ;; Test 1: ckpt.aln empty tensor name rejection (encode & decode)
 ;; ---------------------------------------------------------------------------
 
+;; Checks that ckpt encode and decode both reject an empty tensor name.
 (def- test-ckpt-empty-name () -> bool
   (let* ((t0 (ten/tensor-from-f32-list '(2) '(1.0 2.0)))
          (bad-map (put (map) "" t0))
@@ -173,6 +174,7 @@
 ;; Test 2: rt_ops.h copy_strided zero-stride huge-shape DoS rejection
 ;; ---------------------------------------------------------------------------
 
+;; Checks that the daemon rejects zero-stride copy_strided DoS shapes and oversized totals without leaking handles.
 (def- test-rt-copy-strided-dos () -> bool (!io !fs !fs-ro !exec !net !try)
   (let* ((bin (assert-ok "build alien-ml-rt" (rt/rt-build-daemon "." nil)))
          (sess (assert-ok "start alien-ml-rt" (rt/rt-start bin "cpu")))
@@ -191,6 +193,7 @@
 ;; Test 3: triton.aln config validation, grid safety, and odd matrix dims
 ;; ---------------------------------------------------------------------------
 
+;; Checks triton.aln config validation, grid safety, and odd matrix dimensions.
 (def- test-triton-validation-and-dims () -> bool
   (let* ((mm-spec (tr/tile-fused-matmul-epilogue))
          (rms-spec (tr/tile-fused-rmsnorm-silu))
@@ -251,6 +254,7 @@
 ;; Test 4: triton.aln epilogue combinations (empty + repeated relu(bias(relu)))
 ;; ---------------------------------------------------------------------------
 
+;; Checks triton.aln epilogue combinations, including empty and repeated relu(bias(relu)).
 (def- test-triton-epilogues () -> bool
   (let* ((cfg (tr/make-tileoptconfig 4 4 4 1 1 1 nil t 1))
          ;; Empty epilogue (pure matmul)
@@ -290,6 +294,7 @@
 ;; Test 5: triton.aln flash-attn-fwd odd seq_len=5, causal q_pos=0, extreme logits
 ;; ---------------------------------------------------------------------------
 
+;; Checks triton.aln flash-attn-fwd with an odd seq_len, causal q_pos=0, and extreme logits.
 (def- test-triton-flash-attn-edges () -> bool
   (let* ((fa-c (tr/tile-flash-attn-fwd t))
          (cfg (tr/make-tileoptconfig 4 4 4 1 2 1 nil t 1))
@@ -333,6 +338,7 @@
 ;; Test 6: triton_autotune.aln edge cases
 ;; ---------------------------------------------------------------------------
 
+;; Checks triton_autotune.aln edge cases.
 (def- test-triton-autotune-edges () -> bool (!fs !fs-ro !exec)
   (let* (;; sm_80 vs sm_90 shared memory limits (200000 bytes: fits sm_90 228KB, exceeds sm_80 164KB)
          (occ-80 (ta/compute-sm-occupancy 'sm_80 128 32 200000))
@@ -381,6 +387,7 @@
 ;; Test 7: hf_llama.aln edge cases, batch>1, tied/untied, 7-proj LoRA
 ;; ---------------------------------------------------------------------------
 
+;; Checks hf_llama.aln config validation, batch > 1 parity, tied/untied embeddings, and 7-projection LoRA.
 (def- test-hf-llama-edges () -> bool !try
   (let* (;; Invalid configs
          (_e1 (assert-throws "n_heads not divisible by n_kv_heads"
@@ -449,6 +456,7 @@
 ;; Test 8: bench/ml/run_bench.aln CLI error handling & --skip-build missing bin
 ;; ---------------------------------------------------------------------------
 
+;; Checks bench/ml/run_bench.aln CLI argument errors and --skip-build with a missing binary.
 (def- test-run-bench-cli () -> bool (!fs-ro !exec)
   (let* ((r1 (sh/exec-cmd '("./build/alien-run" "bench/ml/run_bench.aln" "--threads" "0") ""))
          (_c1 (assert-eq "--threads 0 exits 2" 2 (at r1 0)))
@@ -466,9 +474,18 @@
     t))
 
 ;; ---------------------------------------------------------------------------
-;; Test 9: tools/xa_render.aln C++20 renderer (<cstddef>, std::size_t, struct fwds)
+;; Test 9: tools/xa_render.aln C++20 renderer (<cstddef>, std::size_t, struct declared before use)
 ;; ---------------------------------------------------------------------------
 
+;; Returns the smallest index at which any of pats occurs in txt, or best (-1 when none does).
+(def- first-index ((txt str) (pats (list str)) (best i64)) -> i64
+  (if (null pats)
+    best
+    (let ((i (string-find txt (car pats) 0)))
+      (first-index txt (cdr pats) (if (and (fx>= i 0) (or (fx< best 0) (fx< i best))) i best)))))
+
+;; Renders tensor.aln as C++20 and checks the 08a5bbe fixes. Struct Tensor may be forward-declared or
+;; fully defined, but it must precede the first prototype that names it (the original compile error).
 (def- test-cpp-renderer-fixes () -> bool (!fs !fs-ro !exec !try)
   (let* ((out-p "/tmp/alien_r2_tensor_render.hpp")
          (r (sh/exec-cmd (list "./build/alien-render" "--lang" "cpp"
@@ -477,8 +494,10 @@
          (txt (sh/read-file-or out-p ""))
          (_i1 (assert-true "emits #include <cstddef>" (s/contains txt "#include <cstddef>")))
          (_i2 (assert-true "uses std::size_t in std::hash" (s/contains txt "std::size_t operator()")))
-         (_i3 (assert-true "emits struct Tensor; forward decl before tensor_full"
-                (s/contains txt "struct Tensor;\n[[nodiscard]] Tensor tensor_full"))))
+         (decl (first-index txt (list "\nstruct Tensor;" "\nstruct Tensor {") -1))
+         (proto (string-find txt "[[nodiscard]] Tensor tensor_full(" 0))
+         (_i3 (assert-true "declares struct Tensor before the tensor_full prototype"
+                (and (fx>= decl 0) (fx>= proto 0) (fx< decl proto)))))
     t))
 
 ;; ---------------------------------------------------------------------------
@@ -592,6 +611,7 @@
 ;; Main entrypoint
 ;; ---------------------------------------------------------------------------
 
+;; Runs all ten Bug Swarm R2 regression groups and prints the suite marker.
 (def main () -> i64 (!io !fs !fs-ro !exec !net !try)
   (print "R2-1: ckpt.aln empty tensor name rejection...")
   (test-ckpt-empty-name)
