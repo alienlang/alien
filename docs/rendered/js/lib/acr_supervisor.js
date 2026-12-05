@@ -4,6 +4,7 @@
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
@@ -230,11 +231,11 @@ function acr_supervisor__supValidateSpecs(specs, seen) {
     if ((!(pairp(sp) && pairp(tail(sp)) && pairp(tail(tail(sp))) && (tail(tail(tail(sp))) === null)))) {
       throw new Error("supervisor: child spec must be (list id fn args)");
     } else if ((!(al_truthy(functionp(nth(1n, sp)))))) {
-      throw new Error(("supervisor: child fn must be callable for id: " + String(nth(0n, sp))));
+      throw new Error(("supervisor: child fn must be callable for id: " + al_str(nth(0n, sp))));
     } else if ((!(al_truthy(acr_supervisor__supProperListP(nth(2n, sp)))))) {
-      throw new Error(("supervisor: child args must be a proper list for id: " + String(nth(0n, sp))));
+      throw new Error(("supervisor: child args must be a proper list for id: " + al_str(nth(0n, sp))));
     } else if (al_truthy(acr_supervisor__supIdMemP(nth(0n, sp), seen))) {
-      throw new Error(("supervisor: duplicate child id: " + String(nth(0n, sp))));
+      throw new Error(("supervisor: duplicate child id: " + al_str(nth(0n, sp))));
     } else {
       return acr_supervisor__supValidateSpecs(tail(specs), cons(nth(0n, sp), seen));
     }
@@ -248,7 +249,7 @@ function acr_supervisor__supCheckTypedIds(specs, seen) {
   if ((specs === null)) {
     return true;
   } else if (al_truthy(acr_supervisor__supIdMemP(acr_supervisor__childspecId(head(specs)), seen))) {
-    throw new Error(("supervisor: duplicate child id: " + String(acr_supervisor__childspecId(head(specs)))));
+    throw new Error(("supervisor: duplicate child id: " + al_str(acr_supervisor__childspecId(head(specs)))));
   } else {
     return acr_supervisor__supCheckTypedIds(tail(specs), cons(acr_supervisor__childspecId(head(specs)), seen));
   }
@@ -259,9 +260,9 @@ function acr_supervisor__supCheckTypedIds(specs, seen) {
 /** @param {bigint} maxRestarts @param {bigint} maxSeconds @returns {boolean} */
 function acr_supervisor__supCheckIntensity(maxRestarts, maxSeconds) {
   if ((maxRestarts < 0n)) {
-    throw new Error(("supervisor: max-restarts must be >= 0, got: " + String(maxRestarts)));
+    throw new Error(("supervisor: max-restarts must be >= 0, got: " + al_str(maxRestarts)));
   } else if ((maxSeconds < 1n)) {
-    throw new Error(("supervisor: max-seconds must be >= 1, got: " + String(maxSeconds)));
+    throw new Error(("supervisor: max-seconds must be >= 1, got: " + al_str(maxSeconds)));
   } else {
     return true;
   }
@@ -421,7 +422,7 @@ function acr_supervisor__supCheckStrategy(strategy) {
     al_eq(strategy, sym("rest-for-one")))) {
     return strategy;
   } else {
-    throw new Error(("supervisor: unsupported strategy: " + String(strategy)));
+    throw new Error(("supervisor: unsupported strategy: " + al_str(strategy)));
   }
 }
 
@@ -452,7 +453,7 @@ function acr_supervisor__supLoop(parent, strategy, children, restartTs, maxResta
         if (al_eq(reason, sym("normal"))) {
           return sym("parent-exit");
         } else {
-          throw new Error(("supervisor: parent exited: " + String(reason)));
+          throw new Error(("supervisor: parent exited: " + al_str(reason)));
         }
       } else {
         const sp = acr_supervisor__supSplitAt(children, deadPid, null);
@@ -706,9 +707,9 @@ function acr_supervisor__startSupervisor(strategyOrParent, childSpecs, maxRestar
     const parent = nth(0n, [strategyOrParent, sym("pid")]);
     return acr_supervisor__supStartLegacy(parent, sym("one-for-one"), childSpecs, maxRestarts, 60n);
   } else if (symbolp(strategyOrParent)) {
-    return acr_supervisor__supStartLegacy(self(), acr_supervisor__supCheckStrategy(stringToSymbol(String(strategyOrParent))), childSpecs, maxRestarts, 60n);
+    return acr_supervisor__supStartLegacy(self(), acr_supervisor__supCheckStrategy(stringToSymbol(al_str(strategyOrParent))), childSpecs, maxRestarts, 60n);
   } else {
-    throw new Error(("supervisor: expected strategy symbol or parent pid, got: " + String(strategyOrParent)));
+    throw new Error(("supervisor: expected strategy symbol or parent pid, got: " + al_str(strategyOrParent)));
   }
 }
 

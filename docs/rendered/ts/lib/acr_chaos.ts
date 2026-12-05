@@ -4,6 +4,7 @@
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
@@ -368,7 +369,7 @@ export namespace acr_chaos {
   /** Length framing avoids link collisions when node names themselves contain arrows or delimiters. */
   // local
   function linkKey(a: string, b: string): string {
-    return (String(al_len(a)) + ":" + a + b);
+    return (al_str(al_len(a)) + ":" + a + b);
   }
 
   /** Clamp percent parameters at their public boundary. */
@@ -466,7 +467,7 @@ export namespace acr_chaos {
       simworldCrashed(w),
       mapPut(simworldClockSkew(w), node, skew),
       simworldTraceRev(w)
-    ), sym("skew"), node, node, String(skew));
+    ), sym("skew"), node, node, al_str(skew));
   }
 
   /** Local perceived time may be negative; only the global clock is monotonic. */
@@ -695,7 +696,7 @@ export namespace acr_chaos {
 
   /** Canonical S-expression serialization is unambiguous even for newlines, arrows, and quotes in payloads. */
   export function simTraceFormat(tr: SimTrace): string {
-    return String(tr);
+    return al_str(tr);
   }
 
   /** Check initial state and every dispatch, bounding dropped arrivals as well as delivered events. */
@@ -813,11 +814,11 @@ export namespace acr_chaos {
     } else if (al_eq(k, sym("skew"))) {
       return simWorldSetSkew(w, a, p);
     } else if (al_eq(k, sym("inject"))) {
-      return record(simWorldScheduleTimer(w, p, a, b), sym("inject"), a, a, String([p, b]));
+      return record(simWorldScheduleTimer(w, p, a, b), sym("inject"), a, a, al_str([p, b]));
     } else if ((al_eq(k, sym("drop")) || al_eq(k, sym("delay")))) {
-      return record(setQueue(w, faultQueue(simworldQueue(w), op, null), simworldRng(w), simworldNextSeq(w)), k, a, b, String(p));
+      return record(setQueue(w, faultQueue(simworldQueue(w), op, null), simworldRng(w), simworldNextSeq(w)), k, a, b, al_str(p));
     } else {
-      throw new Error(("chaos-apply-fault: unknown kind " + String(k)));
+      throw new Error(("chaos-apply-fault: unknown kind " + al_str(k)));
     }
   }
 

@@ -3,6 +3,7 @@
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
@@ -2767,7 +2768,7 @@ function xaAirRtSIdxSpecs(mode, len_2, idx, w) {
   const neg = ["l.lt", idx, [sym("imm-i"), 0n]];
   const hasEnd = (al_equal(mode, "both") || al_equal(mode, "end"));
   if ((!(al_truthy(hasEnd) || al_equal(mode, "neg") || al_equal(mode, "none")))) {
-    throw new Error(("xa-air-rt: unknown typed Alien-S check mode " + String(mode)));
+    throw new Error(("xa-air-rt: unknown typed Alien-S check mode " + al_str(mode)));
   } else if (((w === 8n) && al_truthy(hasEnd))) {
     return [["l.lt", len_2, [sym("imm-i"), 8n]], ["sub8", len_2], ["l.ugt", idx, sym("tmp")]];
   } else if (al_equal(mode, "none")) {
@@ -13653,7 +13654,7 @@ function xaAirRtRegEntryAliases(aliases, arity, acc) {
     return acc;
   } else {
     const it = head(aliases);
-    if ((pairp(it) && al_equal(String(head(it)), "entry"))) {
+    if ((pairp(it) && al_equal(al_str(head(it)), "entry"))) {
       return xaAirRtRegEntryAliases(tail(aliases), arity, xaAirRtRegEntryNames(tail(it), arity, acc));
     } else {
       return xaAirRtRegEntryAliases(tail(aliases), arity, acc);
@@ -13666,7 +13667,7 @@ function xaAirRtRegEntryNames(names, arity, acc) {
   if ((names === null)) {
     return acc;
   } else {
-    const s = String(head(names));
+    const s = al_str(head(names));
     return xaAirRtRegEntryNames(tail(names), arity, xaSbPut(s, [s, null, arity], acc));
   }
 }
@@ -14160,7 +14161,7 @@ function xaAirRtScanSexpBclos(stk, tbl, seen, acc) {
       const res = xaAirRtAddBclo(x, tbl, seen, acc);
       return xaAirRtScanSexpBclos(rest, tbl, head(res), tail(res));
     } else if (symbolp(x)) {
-      const res = xaAirRtAddBclo(String(x), tbl, seen, acc);
+      const res = xaAirRtAddBclo(al_str(x), tbl, seen, acc);
       return xaAirRtScanSexpBclos(rest, tbl, head(res), tail(res));
     } else if (pairp(x)) {
       return xaAirRtScanSexpBclos(cons(head(x), cons(tail(x), rest)), tbl, seen, acc);
@@ -14178,7 +14179,7 @@ function xaAirRtCollectInstsBclos(insts, i, n, tbl, seen, acc) {
     return cons(seen, acc);
   } else {
     const ins = xaAirVInstAt(insts, i);
-    const op = String(xaAirInstOp(ins));
+    const op = al_str(xaAirInstOp(ins));
     const args = xaAirInstArgs(ins);
     const res0 = (
       al_equal(op, "h.clo.new")
@@ -14277,18 +14278,18 @@ function xaAirRtShakeAddCloRef(cname, acc) {
 
 /** Extracts all direct and implicit runtime routine dependencies from one lowered AIR instruction for tree shaking. */
 function xaAirRtShakeFnRefsInst(ins, acc) {
-  const op = String(xaAirInstOp(ins));
+  const op = al_str(xaAirInstOp(ins));
   const args = xaAirInstArgs(ins);
   if ((al_equal(op, "call") || al_equal(op, "call.u") || al_equal(op, "call.rt"))) {
     return cons(xaAirVCalleeName(args), acc);
   } else if (al_equal(op, "l.sym.addr")) {
-    return cons(String(xaAirVOpArg1(nth(0n, args))), acc);
+    return cons(al_str(xaAirVOpArg1(nth(0n, args))), acc);
   } else if (al_equal(op, "h.clo.new")) {
     const acc1 = ((xaListLen(args) > 1n) ? cons("rt_alloc_clo", acc) : acc);
     return xaAirRtShakeAddCloRef(xaAirVCalleeName(args), acc1);
   } else if (al_equal(op, "h.const")) {
     if ((pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-sym")))) {
-      return cons(String(xaAirVOpArg1(head(args))), acc);
+      return cons(al_str(xaAirVOpArg1(head(args))), acc);
     } else {
       return acc;
     }
@@ -14319,7 +14320,7 @@ function xaAirRtShakeFnRefsTerm(tm, acc) {
   if ((tm === null)) {
     return acc;
   } else {
-    const op = String(xaAirTermOp(tm));
+    const op = al_str(xaAirTermOp(tm));
     const args = xaAirTermArgs(tm);
     if ((al_equal(op, "tailcall") || al_equal(op, "tailcall.u") || al_equal(op, "tailcall.rt"))) {
       return cons(xaAirVCalleeName(args), acc);
@@ -14329,7 +14330,7 @@ function xaAirRtShakeFnRefsTerm(tm, acc) {
       return cons("rt_arena_unwind_to", cons("rt_unwind_return", acc));
     } else if (al_equal(op, "trap")) {
       if (pairp(args)) {
-        const kind = String(xaAirVOpArg1(head(args)));
+        const kind = al_str(xaAirVOpArg1(head(args)));
         return cons((al_equal(kind, "user") ? "rt_b_error" : xaAirRtTrapLabel(kind)), acc);
       } else {
         return acc;
@@ -14380,7 +14381,7 @@ function xaAirRtShakeCollectEntryNames(names, canon, aliasM) {
   if ((names === null)) {
     return aliasM;
   } else {
-    return xaAirRtShakeCollectEntryNames(tail(names), canon, xaSbPut(String(head(names)), canon, aliasM));
+    return xaAirRtShakeCollectEntryNames(tail(names), canon, xaSbPut(al_str(head(names)), canon, aliasM));
   }
 }
 
@@ -14390,7 +14391,7 @@ function xaAirRtShakeRegAttrAliases(attrs, canon, aliasM) {
     return aliasM;
   } else {
     const it = head(attrs);
-    if ((pairp(it) && al_equal(String(head(it)), "entry"))) {
+    if ((pairp(it) && al_equal(al_str(head(it)), "entry"))) {
       return xaAirRtShakeRegAttrAliases(tail(attrs), canon, xaAirRtShakeCollectEntryNames(tail(it), canon, aliasM));
     } else {
       return xaAirRtShakeRegAttrAliases(tail(attrs), canon, aliasM);
@@ -15530,9 +15531,9 @@ function xaAirRtM4bSelftest() {
   const e0 = (
     al_truthy(head(vx64))
       ? null
-      : cons(("x64 full verify failed: " + String(nth(1n, vx64))), null)
+      : cons(("x64 full verify failed: " + al_str(nth(1n, vx64))), null)
   );
-  const e1 = (al_truthy(head(va64)) ? e0 : cons(("a64 full verify failed: " + String(nth(1n, va64))), e0));
+  const e1 = (al_truthy(head(va64)) ? e0 : cons(("a64 full verify failed: " + al_str(nth(1n, va64))), e0));
   const lmap = xaAirRtFullFnLblMap();
   const loweredLmap = (() => {
     const __th_1 = xaAirRtBuildFnLblLoop(xaAirModFuncs(mX64), new Map());
@@ -15583,7 +15584,7 @@ function xaAirRtM4bSelftest() {
   const pads = xaAirRtM4bUnwindPads(trampIr, null);
   const stale = xaAirRtM4bStalePads(trampIr, pads, null);
   const e4 = ((!(al_truthy(xaAirRtM4bStrInP("rt_sb_catch", pads)) &&
-    al_truthy(xaAirRtM4bStrInP("rt_try_catch", pads)))) ? cons(("m4b unwind landing pads not found: " + String(pads)), e3) : ((stale === null) ? e3 : cons(("m4b unwind landing pads use stale TC+376..392 rbx/r14/r15: " + String(stale)), e3)));
+    al_truthy(xaAirRtM4bStrInP("rt_try_catch", pads)))) ? cons(("m4b unwind landing pads not found: " + al_str(pads)), e3) : ((stale === null) ? e3 : cons(("m4b unwind landing pads use stale TC+376..392 rbx/r14/r15: " + al_str(stale)), e3)));
   if ((e4 === null)) {
     return [true, "xa-air-rt-m4b-selftest", xaListLen(xaAirModFuncs(mX64))];
   } else {
@@ -15707,10 +15708,10 @@ function xaAirRtSelftest() {
   const mA64 = xaAirRtCoreMod("aarch64");
   const vx64 = xaAirVerifyModOpts(mX64, true);
   const va64 = xaAirVerifyModOpts(mA64, true);
-  const e0 = (al_truthy(head(vx64)) ? null : cons(("x64 verify failed: " + String(nth(1n, vx64))), null));
-  const e1 = (al_truthy(head(va64)) ? e0 : cons(("a64 verify failed: " + String(nth(1n, va64))), e0));
+  const e0 = (al_truthy(head(vx64)) ? null : cons(("x64 verify failed: " + al_str(nth(1n, vx64))), null));
+  const e1 = (al_truthy(head(va64)) ? e0 : cons(("a64 verify failed: " + al_str(nth(1n, va64))), e0));
   const px64 = xaAirParseStr(xaAirPrintMod(mX64));
-  const e2 = (al_truthy(head(px64)) ? e1 : cons(("x64 print/parse failed: " + String(tail(px64))), e1));
+  const e2 = (al_truthy(head(px64)) ? e1 : cons(("x64 print/parse failed: " + al_str(tail(px64))), e1));
   const e3 = xaAirRtCheckGcNogcSlots(xaAirModFuncs(mX64), [
     "rt_alloc",
     "rt_alloc_slow",
@@ -15761,7 +15762,7 @@ function xaAirRtSelftest() {
     ]
   ], "aarch64");
   const vt = xaAirVerifyModOpts(tmod, true);
-  const e5 = (al_truthy(head(vt)) ? e4 : cons(("t_impl verify failed: " + String(nth(1n, vt))), e4));
+  const e5 = (al_truthy(head(vt)) ? e4 : cons(("t_impl verify failed: " + al_str(nth(1n, vt))), e4));
   const growX64 = xaAirRtFindFn(xaAirModFuncs(mX64), "rt_gc_grow_for");
   const growA64 = xaAirRtFindFn(xaAirModFuncs(mA64), "rt_gc_grow_for");
   const e6 = (
@@ -16014,12 +16015,12 @@ function xaAirRtSelftest() {
   const e8 = (
     al_truthy(head(vm4bX64))
       ? e7
-      : cons(("m4b x64 verify failed: " + String(nth(1n, vm4bX64))), e7)
+      : cons(("m4b x64 verify failed: " + al_str(nth(1n, vm4bX64))), e7)
   );
   const e9 = (
     al_truthy(head(vm4bA64))
       ? e8
-      : cons(("m4b a64 verify failed: " + String(nth(1n, vm4bA64))), e8)
+      : cons(("m4b a64 verify failed: " + al_str(nth(1n, vm4bA64))), e8)
   );
   const archX64 = xaAirRtFindFn(xaAirModFuncs(m4bX64), "f_arch");
   const archA64 = xaAirRtFindFn(xaAirModFuncs(m4bA64), "f_arch");

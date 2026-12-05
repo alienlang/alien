@@ -3533,6 +3533,18 @@
     (let ((cur (get stbl (cat "__mod_defs_" mod-pfx))))
       (put stbl (cat "__mod_defs_" mod-pfx) (put (if (null cur) (map) cur) sym-low t)))))
 
+;; Collect raw variant names of a `(data ...)` declaration in source order so renderers can emit
+;; tag/class runtime dispatch checks across multi-impl trait forwarders.
+(def xar-data-var-raws (vs acc)
+  (if (not (pairp vs))
+    (reverse acc)
+    (let ((v (car vs)))
+      (xar-data-var-raws (cdr vs)
+        (cond
+          ((symbolp v) (cons (str v) acc))
+          ((and (pairp v) (symbolp (car v))) (cons (str (car v)) acc))
+          (t acc))))))
+
 ;; Register every variant of a `data` ADT in the symbol table with its fields, owning ADT, recursion
 ;; flags, and PascalCase base.
 (def xar-prescan-data-variants (tlow variants stbl cases mod-pfx)
@@ -3682,7 +3694,9 @@
                (let* ((slow (string-downcase sname))
                       (pbase (xar-pascal-base-for sname cases))
                       (key (if (null mod-pfx) slow (cat mod-pfx "/" slow)))
-                      (st00 (put (put stbl (cat "__type_" key) t) (cat "__pascal_" key) pbase))
+                      (st00 (put (put (put stbl (cat "__type_" key) t)
+                                      (cat "__is_struct_" key) t)
+                                 (cat "__pascal_" key) pbase))
                       (st0 (put st00 (cat (if (null mod-pfx) "__top_type_" "__mod_type_") key) t))
                       (st1 (if (null tps) st0 (xar-add-tparams-map tps (put st0 (cat "__type_tparams_" key) tps))))
                       (st2 (xar-mod-put-def (xar-mod-put-def (xar-mod-put-def st1 mod-pfx slow) mod-pfx (cat "make-" slow)) mod-pfx (cat slow "-p"))))
@@ -3693,9 +3707,11 @@
                (let* ((tlow (string-downcase traw))
                       (tpbase (xar-pascal-base-for traw cases))
                       (dtag (xar-data-pick-dtag (cddr f)))
+                      (vraws (xar-data-var-raws (cddr f) nil))
                       (key (if (null mod-pfx) tlow (cat mod-pfx "/" tlow)))
-                      (st00 (put (put (put stbl (cat "__type_" key) t)
-                                      (cat "__adt_dtag_" key) dtag)
+                      (st00 (put (put (put (put stbl (cat "__type_" key) t)
+                                           (cat "__adt_dtag_" key) dtag)
+                                      (cat "__adt_vraws_" key) vraws)
                                  (cat "__pascal_" key) tpbase))
                       (st0 (put st00 (cat (if (null mod-pfx) "__top_type_" "__mod_type_") key) t))
                       (st1 (if (null tps) st0 (xar-add-tparams-map tps (put st0 (cat "__type_tparams_" key) tps))))
@@ -4395,7 +4411,7 @@
 (def xar-helper-names ()
   (list "al_truthy" "al_bool" "al_num_eq" "al_or" "al_eq" "al_equal" "al_at" "al_vec_ref"
         "al_map_get_or" "al_vec_get_or" "al_list_head_or"
-        "al_div" "al_mod" "al_wrap" "al_len" "al_sub" "al_bytes" "al_int" "al_idx" "sym"))
+        "al_div" "al_mod" "al_wrap" "al_len" "al_sub" "al_bytes" "al_int" "al_idx" "al_str" "sym"))
 
 ;; Scan rendered output for `<helper>(` occurrences to emit only the prelude helpers actually
 ;; referenced.
@@ -4506,6 +4522,8 @@
     (cat
       (if (has used "sym")
         (cat "const sym = (s" (if ts ": string" "") ")" (if ts ": symbol" "") " => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name\n") "")
+      (if (has used "al_str")
+        (cat "const al_str = (x" a ")" (if ts ": string" "") " => (typeof x === \"symbol\" ? (Symbol.keyFor(x) ?? x.description ?? \"\") : (x === null ? \"nil\" : (x === true ? \"t\" : (x === false ? \"nil\" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n\n") "")
       (if (has used "al_truthy")
         (cat "const al_truthy = (x" a ") => x !== null && x !== undefined && x !== false; // only nil is false (0, \"\", [] are true)\n") "")
       (if (has used "al_bool")
@@ -4637,8 +4655,11 @@
 ;; including transitive dependencies.
 (def xar-render-prelude (body lang)
   (let* ((names0 (xar-helpers-used-loop (xar-helper-names) body nil))
+         (names1 (if (and (equal lang "py") (xar-str-contains-p body "_AlSym"))
+                   (cons "sym" names0)
+                   names0))
          ;; Rust output is a view over the host's `Val` type: it supplies `sym` itself
-         (names (if (equal lang "rust") (xar-drop-name names0 "sym") names0)))
+         (names (if (equal lang "rust") (xar-drop-name names1 "sym") names1)))
     (if (null names)
       ""
       (let* ((nset (xar-list-to-set names))
@@ -5516,7 +5537,7 @@
        (let ((x (xar-render-expr (car args) env stbl lang)))
          (cond
            ((equal lang "py") (cat "str(" x ")"))
-           ((xar-str-eq2 lang "js" "ts") (cat "String(" x ")"))
+           ((xar-str-eq2 lang "js" "ts") (cat "al_str(" x ")"))
            (t (cat (xar-wrap-recv x) ".to_string()")))))
       ((and (xar-str-eq2 hn "string-to-symbol" "sym") (fx= n 1))
        (let ((fn (xar-env-lookup-str "string-to-symbol" env lang))
@@ -8908,7 +8929,9 @@
     ((equal elem "i64")
      (cat base " and (len(" vn ") == 0 or (isinstance(" vn "[0], int) and not isinstance(" vn "[0], bool)))"))
     ((equal elem "str") (cat base " and (len(" vn ") == 0 or isinstance(" vn "[0], str))"))
-    ((equal elem "bool") (cat base " and (len(" vn ") == 0 or isinstance(" vn "[0], bool))"))
+    ((equal elem "bool")
+     (cat base " and (len(" vn ") == 0 or " vn "[0] is None or isinstance(" vn "[0], bool))"))
+    ((equal elem "sym") (cat base " and (len(" vn ") == 0 or isinstance(" vn "[0], _AlSym))"))
     (t base)))
 
 ;; Append an optional length guard for sized vector types in Python, JS, and TS dispatchers.
@@ -8918,55 +8941,247 @@
     ((equal lang "py") (cat base " and len(" vn ") == " (str vlen)))
     (t (cat base " && " vn ".length === " (str vlen)))))
 
-;; Runtime test a dispatching forwarder uses for one impl's concrete type (including primitive
-;; vectors, maps, and length-indexed vectors), or `""` when the type has no cheap test and becomes
-;; the fallback clause. TypeScript erases struct interfaces, so only JavaScript tests a user type
-;; with `instanceof`.
-(def xar-impl-type-test-ex ((tlab str) (vlen i64) (elem str) (vn str) (lang str) (tystr str)) -> str
+;; Resolve a concrete impl type head label (`point`, `color`, `m/color`) to its canonical struct or
+;; ADT key in `stbl` (handling current module, import aliases, and unqualified imports), or `nil`.
+(def xar-impl-resolve-tkey ((tlab str) env stbl)
+  (if (or (null stbl) (fx= (len tlab) 0))
+    nil
+    (let* ((n (len tlab))
+           (sl (xar-last-slash-loop tlab 0 n -1)))
+      (if (and (fx> sl 0) (fx< (fx+ sl 1) n))
+        (let* ((pfx (string-downcase (sub tlab 0 sl)))
+               (meml (string-downcase (sub tlab (fx+ sl 1) n)))
+               (al (if (null env) nil (xar-env-aliases env)))
+               (tm (if (null al) pfx (get-or al pfx pfx)))
+               (qk (cat tm "/" meml)))
+          (if (or (has stbl (cat "__is_struct_" qk)) (has stbl (cat "__adt_vraws_" qk))) qk nil))
+        (let* ((cm (if (null env) nil (xar-env-curmod env)))
+               (uq (if (null env) nil (xar-env-unqual env)))
+               (tm (if (null uq) nil (get uq tlab)))
+               (ck (if (null cm) nil (cat cm "/" tlab)))
+               (uk (if (null tm) nil (cat tm "/" tlab))))
+          (cond
+            ((and (not (null ck))
+                  (or (has stbl (cat "__is_struct_" ck)) (has stbl (cat "__adt_vraws_" ck))))
+             ck)
+            ((and (not (null uk))
+                  (or (has stbl (cat "__is_struct_" uk)) (has stbl (cat "__adt_vraws_" uk))))
+             uk)
+            ((or (has stbl (cat "__is_struct_" tlab)) (has stbl (cat "__adt_vraws_" tlab))) tlab)
+            (t nil)))))))
+
+;; Recognize primitive JS/TS type keywords that are never valid right-hand operands of `instanceof`.
+(def xar-js-prim-tyname-p ((s str)) -> bool
+  (or (equal s "string") (equal s "number") (equal s "boolean") (equal s "bigint")
+      (equal s "symbol") (equal s "object") (equal s "unknown") (equal s "any")
+      (equal s "void") (equal s "never") (equal s "null") (equal s "undefined")))
+
+;; Extract the declaring module prefix of a resolved struct/ADT key (`geo/color` -> `"geo"`),
+;; returning `nil` for top-level types (including bar-escaped slash names like `|V/a|`).
+(def xar-tkey-mod ((tkey str) stbl)
+  (let ((sl (xar-last-slash-loop tkey 0 (len tkey) -1)))
+    (if (and (fx> sl 0) (fx< (fx+ sl 1) (len tkey))
+             (xar-mod-has-type-p (sub tkey 0 sl) (sub tkey (fx+ sl 1) (len tkey)) stbl))
+      (sub tkey 0 sl)
+      nil)))
+
+;; Render the Python class names of one ADT's variants for an `isinstance(x, (...))` guard.
+(def xar-py-adt-variant-names (vraws tmod env stbl kw acc)
+  (if (not (pairp vraws))
+    (reverse acc)
+    (let* ((vraw (car vraws))
+           (qname (if (null tmod) vraw (cat tmod "/" vraw)))
+           (nm (xar-lookup-pascal-in qname env stbl kw "py")))
+      (xar-py-adt-variant-names (cdr vraws) tmod env stbl kw (cons nm acc)))))
+
+;; Build a JS/TS tag-discriminant test checking `vn.<dtag> === "<Variant>"` across every variant
+;; of a declared ADT, honoring flattened module tags in JS and namespace-local tags in TS.
+(def xar-js-adt-tag-checks (vraws tmod (vn str) (dtag str) (lang str) env stbl kw acc)
+  (if (not (pairp vraws))
+    (reverse acc)
+    (let* ((vraw (car vraws))
+           (cname (if (equal lang "ts")
+                    (let* ((qlow (if (null tmod)
+                                   (string-downcase vraw)
+                                   (cat tmod "/" (string-downcase vraw))))
+                           (hit (if (null stbl) nil (get stbl (cat "__pascal_" qlow))))
+                           (base (if (null hit) (xar-pascal-loop vraw 0 (len vraw) t nil) hit)))
+                      (xar-fix-ident-head base kw))
+                    (xar-lookup-pascal-in (if (null tmod) vraw (cat tmod "/" vraw)) env stbl kw lang))))
+      (xar-js-adt-tag-checks (cdr vraws) tmod vn dtag lang env stbl kw
+        (cons (cat vn "." dtag " === \"" cname "\"") acc)))))
+
+;; Lexicographical byte-order less-than comparison on strings, used to canonicalize TS struct field sets.
+(def xar-str-lt-loop ((a str) (b str) (i i64)) -> bool
   (cond
-    ((equal lang "py")
-     (cond
-       ((equal tlab "bool") (cat "isinstance(" vn ", bool)"))
-       ((equal tlab "i64") (cat "isinstance(" vn ", int) and not isinstance(" vn ", bool)"))
-       ((equal tlab "f64") (cat "isinstance(" vn ", float)"))
-       ((equal tlab "str") (cat "isinstance(" vn ", str)"))
-       ((or (equal tlab "f64-vec") (equal tlab "f32-vec"))
-        (xar-py-elem-guard (xar-impl-len-guard (cat "isinstance(" vn ", list)") vn vlen "py") vn "f64"))
-       ((or (equal tlab "i64-vec") (equal tlab "i32-vec") (equal tlab "u8-vec"))
-        (xar-py-elem-guard (xar-impl-len-guard (cat "isinstance(" vn ", list)") vn vlen "py") vn "i64"))
-       ((or (equal tlab "list") (equal tlab "vec") (equal tlab "pvec"))
-        (xar-py-elem-guard (xar-impl-len-guard (cat "isinstance(" vn ", list)") vn vlen "py") vn elem))
-       ((equal tlab "map") (cat "isinstance(" vn ", dict)"))
-       ((xar-ident-like-p tystr) (cat "isinstance(" vn ", " tystr ")"))
-       (t "")))
-    ((equal tlab "bool") (cat "typeof " vn " === \"boolean\""))
-    ((equal tlab "i64") (cat "typeof " vn " === \"bigint\""))
-    ((equal tlab "f64") (cat "typeof " vn " === \"number\""))
-    ((equal tlab "str") (cat "typeof " vn " === \"string\""))
-    ((equal tlab "f64-vec") (xar-impl-len-guard (cat vn " instanceof Float64Array") vn vlen lang))
-    ((equal tlab "f32-vec") (xar-impl-len-guard (cat vn " instanceof Float32Array") vn vlen lang))
-    ((equal tlab "i32-vec") (xar-impl-len-guard (cat vn " instanceof Int32Array") vn vlen lang))
-    ((equal tlab "u8-vec") (xar-impl-len-guard (cat vn " instanceof Uint8Array") vn vlen lang))
-    ((or (equal tlab "i64-vec") (equal tlab "list") (equal tlab "vec") (equal tlab "pvec"))
-     (xar-impl-len-guard (cat "Array.isArray(" vn ")") vn vlen lang))
-    ((equal tlab "map") (cat vn " instanceof Map"))
-    ((and (equal lang "js") (xar-ident-like-p tystr)) (cat vn " instanceof " tystr))
-    (t "")))
+    ((fx>= i (len b)) nil)
+    ((fx>= i (len a)) t)
+    ((fx< (at a i) (at b i)) t)
+    ((fx> (at a i) (at b i)) nil)
+    (t (xar-str-lt-loop a b (fx+ i 1)))))
+
+;; Insert a string into an ascending-sorted list without duplicates.
+(def xar-str-insert-sorted ((s str) xs)
+  (cond
+    ((null xs) (list s))
+    ((equal s (car xs)) xs)
+    ((xar-str-lt-loop s (car xs) 0) (cons s xs))
+    (t (cons (car xs) (xar-str-insert-sorted s (cdr xs))))))
+
+;; Sort and deduplicate the sanitized TypeScript field names of a declared struct.
+(def xar-ts-sort-field-names (fnames kw acc)
+  (if (not (pairp fnames))
+    acc
+    (let* ((raw (if (symbolp (car fnames)) (str (car fnames)) (car fnames)))
+           (fnm (xar-sanitize-ident raw "ts" kw)))
+      (xar-ts-sort-field-names (cdr fnames) kw (xar-str-insert-sorted fnm acc)))))
+
+;; Canonical sorted field-name set signature for a TypeScript struct entry (or `nil` for non-structs),
+;; used to detect indistinguishable structural interfaces across multi-impl trait dispatchers.
+(def xar-ts-entry-struct-sig (e env stbl)
+  (let* ((tlab (at e 1))
+         (tkey (xar-impl-resolve-tkey tlab env stbl)))
+    (if (and (not (null tkey)) (has stbl (cat "__is_struct_" tkey)))
+      (let* ((kw (if (null env) nil (xar-env-kw env)))
+             (fnames (get stbl tkey))
+             (sorted (xar-ts-sort-field-names fnames kw nil)))
+        (cat "S:" (string-join sorted ",")))
+      nil)))
+
+;; Map each TypeScript struct field-set signature across `entries` to the list of struct type names
+;; sharing that exact structural shape.
+(def xar-ts-collect-struct-sigs (entries env stbl acc)
+  (if (not (pairp entries))
+    acc
+    (let* ((e (car entries))
+           (sig (xar-ts-entry-struct-sig e env stbl)))
+      (xar-ts-collect-struct-sigs (cdr entries) env stbl
+        (if (null sig)
+          acc
+          (put acc sig (cons (at e 2) (map-get-or acc sig nil))))))))
+
+;; Partition TypeScript forwarder entries into unambiguous entries and deduplicated ambiguous struct
+;; field-set groups `(vec representative-entry type-names)` so colliding structs never dispatch silently.
+(def xar-ts-split-ambig-structs (entries sigmap env stbl seen acc-ok acc-amb)
+  (if (not (pairp entries))
+    (values (reverse acc-ok) (reverse acc-amb))
+    (let* ((e (car entries))
+           (sig (xar-ts-entry-struct-sig e env stbl))
+           (hit (if (null sig) nil (get sigmap sig)))
+           (is-amb (and (pairp hit) (pairp (cdr hit)))))
+      (cond
+        ((not is-amb)
+         (xar-ts-split-ambig-structs (cdr entries) sigmap env stbl seen (cons e acc-ok) acc-amb))
+        ((has seen sig)
+         (xar-ts-split-ambig-structs (cdr entries) sigmap env stbl seen acc-ok acc-amb))
+        (t
+         (xar-ts-split-ambig-structs (cdr entries) sigmap env stbl (put seen sig t) acc-ok
+           (cons (vec e (reverse hit)) acc-amb)))))))
+
+;; Emit fail-closed TypeScript guards for struct impls sharing identical erased field-name sets.
+(def xar-ts-ambig-clauses ((nm str) ambigs (vn str) env stbl (acc xar-StrList)) -> str
+  (if (not (pairp ambigs))
+    (bytes-concat (reverse acc))
+    (let* ((g (car ambigs))
+           (e (at g 0))
+           (names (string-join (at g 1) ", "))
+           (test (xar-impl-type-test-ex (at e 1) (at e 3) (at e 4) vn "ts" (at e 2) env stbl))
+           (msg (xar-escape-str
+                  (cat "ambiguous TypeScript struct dispatch for " nm ": " names
+                    " share identical fields (Alien resolves this statically)"))))
+      (xar-ts-ambig-clauses nm (cdr ambigs) vn env stbl
+        (cons (cat "  if (" test ") {\n    throw new Error(" msg ");\n  }\n") acc)))))
+
+;; Build TypeScript `"field" in x` property checks for every field of a declared struct interface.
+(def xar-ts-struct-in-checks (fnames (vn str) kw acc)
+  (if (not (pairp fnames))
+    (reverse acc)
+    (let* ((raw (if (symbolp (car fnames)) (str (car fnames)) (car fnames)))
+           (fnm (xar-sanitize-ident raw "ts" kw)))
+      (xar-ts-struct-in-checks (cdr fnames) vn kw
+        (cons (cat "\"" fnm "\" in " vn) acc)))))
+
+;; Runtime test a dispatching forwarder uses for one impl's concrete type (including primitives,
+;; symbols, nil-inclusive booleans, structs, ADTs, primitive vectors, maps, and length-indexed
+;; vectors), or `""` when the type has no cheap test and becomes the fallback clause.
+(def xar-impl-type-test-ex ((tlab str) (vlen i64) (elem str) (vn str) (lang str) (tystr str) env stbl) -> str
+  (let* ((kw (if (null env) nil (xar-env-kw env)))
+         (tkey (xar-impl-resolve-tkey tlab env stbl))
+         (vraws (if (null tkey) nil (get stbl (cat "__adt_vraws_" tkey))))
+         (is-struct (and (not (null tkey)) (has stbl (cat "__is_struct_" tkey)))))
+    (cond
+      ((equal lang "py")
+       (cond
+         ((equal tlab "bool") (cat "(" vn " is None or isinstance(" vn ", bool))"))
+         ((equal tlab "i64") (cat "isinstance(" vn ", int) and not isinstance(" vn ", bool)"))
+         ((equal tlab "f64") (cat "isinstance(" vn ", float)"))
+         ((equal tlab "str") (cat "isinstance(" vn ", str)"))
+         ((equal tlab "sym") (cat "isinstance(" vn ", _AlSym)"))
+         ((or (equal tlab "f64-vec") (equal tlab "f32-vec"))
+          (xar-py-elem-guard (xar-impl-len-guard (cat "isinstance(" vn ", list)") vn vlen "py") vn "f64"))
+         ((or (equal tlab "i64-vec") (equal tlab "i32-vec") (equal tlab "u8-vec"))
+          (xar-py-elem-guard (xar-impl-len-guard (cat "isinstance(" vn ", list)") vn vlen "py") vn "i64"))
+         ((or (equal tlab "list") (equal tlab "vec") (equal tlab "pvec"))
+          (xar-py-elem-guard (xar-impl-len-guard (cat "isinstance(" vn ", list)") vn vlen "py") vn elem))
+         ((equal tlab "map") (cat "isinstance(" vn ", dict)"))
+         ((not (null vraws))
+          (let* ((tmod (xar-tkey-mod tkey stbl))
+                 (cls (xar-py-adt-variant-names vraws tmod env stbl kw nil)))
+            (cond
+              ((null cls) "")
+              ((null (cdr cls)) (cat "isinstance(" vn ", " (car cls) ")"))
+              (t (cat "isinstance(" vn ", (" (string-join cls ", ") "))")))))
+         ((xar-ident-like-p tystr) (cat "isinstance(" vn ", " tystr ")"))
+         (t "")))
+      ((equal tlab "bool") (cat "(" vn " === null || typeof " vn " === \"boolean\")"))
+      ((equal tlab "i64") (cat "typeof " vn " === \"bigint\""))
+      ((equal tlab "f64") (cat "typeof " vn " === \"number\""))
+      ((equal tlab "str") (cat "typeof " vn " === \"string\""))
+      ((equal tlab "sym") (cat "typeof " vn " === \"symbol\""))
+      ((equal tlab "f64-vec") (xar-impl-len-guard (cat vn " instanceof Float64Array") vn vlen lang))
+      ((equal tlab "f32-vec") (xar-impl-len-guard (cat vn " instanceof Float32Array") vn vlen lang))
+      ((equal tlab "i32-vec") (xar-impl-len-guard (cat vn " instanceof Int32Array") vn vlen lang))
+      ((equal tlab "u8-vec") (xar-impl-len-guard (cat vn " instanceof Uint8Array") vn vlen lang))
+      ((or (equal tlab "i64-vec") (equal tlab "list") (equal tlab "vec") (equal tlab "pvec"))
+       (xar-impl-len-guard (cat "Array.isArray(" vn ")") vn vlen lang))
+      ((equal tlab "map") (cat vn " instanceof Map"))
+      ((not (null vraws))
+       (let* ((tmod (xar-tkey-mod tkey stbl))
+              (dtag (map-get-or stbl (cat "__adt_dtag_" tkey) "tag"))
+              (chks (xar-js-adt-tag-checks vraws tmod vn dtag lang env stbl kw nil)))
+         (cond
+           ((null chks) "")
+           ((null (cdr chks))
+            (cat "(" vn " !== null && typeof " vn " === \"object\" && " (car chks) ")"))
+           (t
+            (cat "(" vn " !== null && typeof " vn " === \"object\" && ("
+              (string-join chks " || ") "))")))))
+      ((and (equal lang "ts") is-struct)
+       (let* ((fnames (get stbl tkey))
+              (inchks (xar-ts-struct-in-checks fnames vn kw nil))
+              (nf (xar-proper-list-len fnames)))
+         (if (null inchks)
+           (cat "(" vn " !== null && typeof " vn " === \"object\" && !Array.isArray(" vn ") && !(" vn " instanceof Map) && Object.keys(" vn ").length === 0)")
+           (cat "(" vn " !== null && typeof " vn " === \"object\" && !Array.isArray(" vn ") && "
+             (string-join inchks " && ") " && Object.keys(" vn ").length === " (str nf) ")"))))
+      ((and (equal lang "js") (xar-ident-like-p tystr) (not (xar-js-prim-tyname-p tystr)))
+       (cat vn " instanceof " tystr))
+      (t ""))))
 
 ;; Split dispatcher entries into those carrying a cheap runtime test and those without one.
-(def xar-split-testable (entries (lang str) (vn str) acc-t acc-u)
+(def xar-split-testable (entries (lang str) (vn str) env stbl acc-t acc-u)
   (if (null entries)
     (values (reverse acc-t) (reverse acc-u))
     (let* ((e (car entries))
-           (tst (xar-impl-type-test-ex (at e 1) (at e 3) (at e 4) vn lang (at e 2))))
+           (tst (xar-impl-type-test-ex (at e 1) (at e 3) (at e 4) vn lang (at e 2) env stbl)))
       (if (fx= (len tst) 0)
-        (xar-split-testable (cdr entries) lang vn acc-t (cons e acc-u))
-        (xar-split-testable (cdr entries) lang vn (cons e acc-t) acc-u)))))
+        (xar-split-testable (cdr entries) lang vn env stbl acc-t (cons e acc-u))
+        (xar-split-testable (cdr entries) lang vn env stbl (cons e acc-t) acc-u)))))
 
 ;; Order dispatcher entries so every testable impl is checked before the single untestable impl that
 ;; becomes the catch-all clause: a catch-all must never shadow a guarded one.
-(def xar-order-entries (entries (lang str) (vn str))
-  (bind (tst unt) (xar-split-testable entries lang vn nil nil)
+(def xar-order-entries (entries (lang str) (vn str) env stbl)
+  (bind (tst unt) (xar-split-testable entries lang vn env stbl nil nil)
     (if (null unt)
       tst
       (xar-append-fast tst (list (car unt))))))
@@ -9030,16 +9245,16 @@
     (bind (pn _pt) (xar-prep-struct-fields-in params env stbl lang kw nil nil)
       pn)))
 
-;; Emit the dispatch clauses of a multi-impl forwarder, the last entry staying unguarded so the
-;; forwarder always resolves to some impl.
-(def xar-forwarder-clauses (entries (pstr str) (vn str) (lang str) (acc xar-StrList)) -> str
+;; Emit the dispatch clauses of a multi-impl forwarder; unless `force-guard` is set, the last entry
+;; stays unguarded so the forwarder always resolves to some impl.
+(def xar-forwarder-clauses (entries (pstr str) (vn str) (lang str) (force-guard bool) env stbl (acc xar-StrList)) -> str
   (if (null entries)
     (bytes-concat (reverse acc))
     (let* ((e (car entries))
-           (last (null (cdr entries)))
-           (test (if last "" (xar-impl-type-test-ex (at e 1) (at e 3) (at e 4) vn lang (at e 2))))
+           (last (and (not force-guard) (null (cdr entries))))
+           (test (if last "" (xar-impl-type-test-ex (at e 1) (at e 3) (at e 4) vn lang (at e 2) env stbl)))
            (call (cat (at e 0) "(" pstr ")")))
-      (xar-forwarder-clauses (cdr entries) pstr vn lang
+      (xar-forwarder-clauses (cdr entries) pstr vn lang force-guard env stbl
         (cons (cond
                 ((equal lang "py")
                  (if (fx= (len test) 0)
@@ -9052,25 +9267,45 @@
           acc)))))
 
 ;; Render the monomorphic forwarder for one trait method: a direct alias when a single impl provides
-;; it, a first-argument type dispatch when several do.
-(def xar-render-forwarder ((nm str) entries0 (pns xar-StrList) (lang str) (didx i64)) -> str
+;; it, a first-argument type dispatch when several do, and fail-closed errors in TypeScript whenever
+;; multiple struct impls share identical erased field-name sets.
+(def xar-render-forwarder ((nm str) entries0 (pns xar-StrList) (lang str) (didx i64) env stbl) -> str
   (let* ((note "Alien resolves this trait method statically; this view forwards to the impls.")
-         (vn (if (or (fx< didx 0) (fx>= didx (xar-proper-list-len pns))) "" (nth didx pns)))
-         (entries (if (equal vn "") (list (car entries0)) (xar-order-entries entries0 lang vn))))
-    (if (null (cdr entries))
-      (cond
-        ((equal lang "py") (cat "# " note "\n" nm " = " (at (car entries) 0) "\n\n"))
-        ((equal lang "ts") (cat "// " note "\nexport const " nm " = " (at (car entries) 0) ";\n\n"))
-        (t (cat "// " note "\nconst " nm " = " (at (car entries) 0) ";\n\n")))
-      (let* ((pstr (string-join pns ", "))
-             (body (xar-forwarder-clauses entries pstr vn lang nil)))
-        (cond
-          ((equal lang "py")
-           (cat "# " note "\ndef " nm "(" pstr "):\n" body "\n"))
-          ((equal lang "ts")
-           (cat "// " note "\nexport function " nm "(" (xar-ts-any-params pns nil) "): any {\n" body "}\n\n"))
-          (t
-           (cat "// " note "\nfunction " nm "(" pstr ") {\n" body "}\n\n")))))))
+         (vn (if (or (fx< didx 0) (fx>= didx (xar-proper-list-len pns))) "" (nth didx pns))))
+    (if (and (equal lang "ts") (not (equal vn "")) (pairp (cdr entries0)))
+      (let ((sigmap (xar-ts-collect-struct-sigs entries0 env stbl (map))))
+        (bind (ok-entries ambigs) (xar-ts-split-ambig-structs entries0 sigmap env stbl (map) nil nil)
+          (if (not (null ambigs))
+            (bind (tst unt) (xar-split-testable ok-entries "ts" vn env stbl nil nil)
+              (let* ((pstr (string-join pns ", "))
+                     (ok-code (xar-forwarder-clauses tst pstr vn "ts" t env stbl nil))
+                     (amb-code (xar-ts-ambig-clauses nm ambigs vn env stbl nil))
+                     (tail-code (if (null unt)
+                                  (cat "  throw new Error(" (xar-escape-str (cat "no matching impl for " nm)) ");\n")
+                                  (cat "  return " (at (car unt) 0) "(" pstr ");\n"))))
+                (cat "// " note "\nexport function " nm "(" (xar-ts-any-params pns nil) "): any {\n"
+                  ok-code amb-code tail-code "}\n\n")))
+            (let ((entries (xar-order-entries entries0 lang vn env stbl)))
+              (if (null (cdr entries))
+                (cat "// " note "\nexport const " nm " = " (at (car entries) 0) ";\n\n")
+                (let* ((pstr (string-join pns ", "))
+                       (body (xar-forwarder-clauses entries pstr vn lang nil env stbl nil)))
+                  (cat "// " note "\nexport function " nm "(" (xar-ts-any-params pns nil) "): any {\n" body "}\n\n")))))))
+      (let ((entries (if (equal vn "") (list (car entries0)) (xar-order-entries entries0 lang vn env stbl))))
+        (if (null (cdr entries))
+          (cond
+            ((equal lang "py") (cat "# " note "\n" nm " = " (at (car entries) 0) "\n\n"))
+            ((equal lang "ts") (cat "// " note "\nexport const " nm " = " (at (car entries) 0) ";\n\n"))
+            (t (cat "// " note "\nconst " nm " = " (at (car entries) 0) ";\n\n")))
+          (let* ((pstr (string-join pns ", "))
+                 (body (xar-forwarder-clauses entries pstr vn lang nil env stbl nil)))
+            (cond
+              ((equal lang "py")
+               (cat "# " note "\ndef " nm "(" pstr "):\n" body "\n"))
+              ((equal lang "ts")
+               (cat "// " note "\nexport function " nm "(" (xar-ts-any-params pns nil) "): any {\n" body "}\n\n"))
+              (t
+               (cat "// " note "\nfunction " nm "(" pstr ") {\n" body "}\n\n")))))))))
 
 ;; Type every forwarder parameter `any` in TypeScript, since one forwarder spans several impls.
 (def xar-ts-any-params ((pns xar-StrList) (acc xar-StrList)) -> str
@@ -9100,7 +9335,7 @@
                    ""
                    (xar-render-forwarder (xar-sanitize-ident mlow lang kw) entries
                      (xar-forwarder-params mlow tf impls env stbl lang kw) lang
-                     (xar-trait-dispatch-idx mlow tf)))))
+                     (xar-trait-dispatch-idx mlow tf) env stbl))))
       (xar-render-trait-forwarders-loop (cdr mlows) tlow tf impls env stbl lang kw
         (if (fx= (len code) 0) acc (cons code acc))))))
 
@@ -18356,20 +18591,71 @@
   (cond
     ((equal elem "f64") (cat base ", (element(2, " vn ") =:= [] orelse is_float(hd(element(2, " vn "))))"))
     ((equal elem "i64") (cat base ", (element(2, " vn ") =:= [] orelse is_integer(hd(element(2, " vn "))))"))
-    ((equal elem "bool") (cat base ", (element(2, " vn ") =:= [] orelse is_boolean(hd(element(2, " vn "))))"))
+    ((equal elem "bool")
+     (cat base ", (element(2, " vn ") =:= [] orelse is_boolean(hd(element(2, " vn "))) orelse hd(element(2, " vn ")) =:= nil)"))
     ((equal elem "str") (cat base ", (element(2, " vn ") =:= [] orelse is_list(hd(element(2, " vn "))))"))
     (t base)))
 
-;; Erlang guard testing one impl's concrete type (including `{al_vec, L}` vectors and length-indexed
-;; primitive/generic vectors), or `""` when the type has no cheap guard and becomes the catch-all.
-(def xar-erl-type-guard (ty (vn str)) -> str
-  (let ((tlab (xar-ty-head-label ty))
-        (vlen (xar-ty-sized-len ty))
-        (elem (xar-ty-elem-head ty)))
+;; Resolve a concrete impl type head label (`point`, `color`, `m/color`) to its canonical struct or
+;; ADT key in `stbl` using Erlang's module scope, aliases, and unqualified imports.
+(def xar-erl-impl-resolve-tkey ((tlab str) env stbl)
+  (if (or (null stbl) (fx= (len tlab) 0))
+    nil
+    (let* ((n (len tlab))
+           (sl (xar-last-slash-loop tlab 0 n -1)))
+      (if (and (fx> sl 0) (fx< (fx+ sl 1) n))
+        (let* ((pfx (string-downcase (sub tlab 0 sl)))
+               (meml (string-downcase (sub tlab (fx+ sl 1) n)))
+               (al (if (null env) nil (xar-erl-env-aliases env)))
+               (tm (if (null al) pfx (get-or al pfx pfx)))
+               (qk (cat tm "/" meml)))
+          (if (or (has stbl (cat "__is_struct_" qk)) (has stbl (cat "__adt_vraws_" qk))) qk nil))
+        (let* ((cm (if (null env) nil (xar-erl-env-curmod env)))
+               (uq (if (null env) nil (xar-erl-env-unqual env)))
+               (tm (if (null uq) nil (get uq tlab)))
+               (ck (if (null cm) nil (cat cm "/" tlab)))
+               (uk (if (null tm) nil (cat tm "/" tlab))))
+          (cond
+            ((and (not (null ck))
+                  (or (has stbl (cat "__is_struct_" ck)) (has stbl (cat "__adt_vraws_" ck))))
+             ck)
+            ((and (not (null uk))
+                  (or (has stbl (cat "__is_struct_" uk)) (has stbl (cat "__adt_vraws_" uk))))
+             uk)
+            ((or (has stbl (cat "__is_struct_" tlab)) (has stbl (cat "__adt_vraws_" tlab))) tlab)
+            (t nil)))))))
+
+;; Build `element(1, X) =:= <tag>` disjuncts for every variant of an Erlang ADT tuple guard.
+(def xar-erl-adt-tag-checks (vraws (vn str) kw acc)
+  (if (not (pairp vraws))
+    (reverse acc)
+    (let ((tag (xar-erl-adt-tag (car vraws) kw)))
+      (xar-erl-adt-tag-checks (cdr vraws) vn kw
+        (cons (cat "element(1, " vn ") =:= " tag) acc)))))
+
+;; Compute the Erlang record atom for a resolved struct key (`point` or `m/point`).
+(def xar-erl-struct-key-atom ((tkey str) kw stbl) -> str
+  (let ((sl (xar-last-slash-loop tkey 0 (len tkey) -1)))
+    (if (and (fx> sl 0) (fx< (fx+ sl 1) (len tkey))
+             (xar-mod-has-type-p (sub tkey 0 sl) (sub tkey (fx+ sl 1) (len tkey)) stbl))
+      (xar-erl-flat-fn-name (sub tkey (fx+ sl 1) (len tkey)) (sub tkey 0 sl) kw stbl)
+      (xar-erl-flat-fn-name tkey nil kw stbl))))
+
+;; Erlang guard testing one impl's concrete type (including primitives, nil-inclusive booleans,
+;; non-boolean symbols, structs, ADTs, `{al_vec, L}` vectors, and length-indexed vectors), or `""`
+;; when the type has no cheap guard and becomes the catch-all.
+(def xar-erl-type-guard (ty (vn str) env stbl) -> str
+  (let* ((tlab (xar-ty-head-label ty))
+         (vlen (xar-ty-sized-len ty))
+         (elem (xar-ty-elem-head ty))
+         (kw (if (null env) nil (xar-erl-env-kw env)))
+         (tkey (xar-erl-impl-resolve-tkey tlab env stbl))
+         (vraws (if (null tkey) nil (get stbl (cat "__adt_vraws_" tkey))))
+         (is-struct (and (not (null tkey)) (has stbl (cat "__is_struct_" tkey)))))
     (cond
       ((equal tlab "i64") (cat "is_integer(" vn ")"))
       ((equal tlab "f64") (cat "is_float(" vn ")"))
-      ((equal tlab "bool") (cat "is_boolean(" vn ")"))
+      ((equal tlab "bool") (cat "(is_boolean(" vn ") orelse " vn " =:= nil)"))
       ((or (equal tlab "f64-vec") (equal tlab "f32-vec"))
        (let* ((base (cat "is_tuple(" vn "), tuple_size(" vn ") =:= 2, element(1, " vn ") =:= al_vec, is_list(element(2, " vn "))"))
               (lchk (if (fx>= vlen 0) (cat ", length(element(2, " vn ")) =:= " (str vlen)) "")))
@@ -18384,22 +18670,34 @@
          (xar-erl-vec-elem-guard (cat base lchk) vn elem)))
       ((or (equal tlab "str") (equal tlab "list"))
        (cat "is_list(" vn ")"))
-      ((equal tlab "sym") (cat "is_atom(" vn ")"))
+      ((equal tlab "sym") (cat "is_atom(" vn ") andalso not is_boolean(" vn ") andalso " vn " =/= nil"))
       ((equal tlab "map") (cat "is_map(" vn ")"))
+      (is-struct
+       (let ((rname (xar-erl-struct-key-atom tkey kw stbl)))
+         (cat "is_tuple(" vn "), tuple_size(" vn ") >= 1, element(1, " vn ") =:= " rname)))
+      ((not (null vraws))
+       (let ((chks (xar-erl-adt-tag-checks vraws vn kw nil)))
+         (cond
+           ((null chks) "")
+           ((null (cdr chks))
+            (cat "is_tuple(" vn "), tuple_size(" vn ") >= 1, " (car chks)))
+           (t
+            (cat "is_tuple(" vn "), tuple_size(" vn ") >= 1, ("
+              (string-join chks " orelse ") ")")))))
       (t ""))))
 
 ;; Split Erlang impls into those with a guard and those without, so the unguarded one lands last.
-(def xar-erl-split-guarded (impls (vn str) acc-g acc-u)
+(def xar-erl-split-guarded (impls (vn str) env stbl acc-g acc-u)
   (if (null impls)
     (values (reverse acc-g) (reverse acc-u))
     (bind (_tr ty) (xar-impl-hdr (car impls))
-      (if (fx= (len (xar-erl-type-guard ty vn)) 0)
-        (xar-erl-split-guarded (cdr impls) vn acc-g (cons (car impls) acc-u))
-        (xar-erl-split-guarded (cdr impls) vn (cons (car impls) acc-g) acc-u)))))
+      (if (fx= (len (xar-erl-type-guard ty vn env stbl)) 0)
+        (xar-erl-split-guarded (cdr impls) vn env stbl acc-g (cons (car impls) acc-u))
+        (xar-erl-split-guarded (cdr impls) vn env stbl (cons (car impls) acc-g) acc-u)))))
 
 ;; Order Erlang dispatch impls: every guarded clause first, then the single catch-all clause.
-(def xar-erl-order-impls (impls (vn str))
-  (bind (g u) (xar-erl-split-guarded impls vn nil nil)
+(def xar-erl-order-impls (impls (vn str) env stbl)
+  (bind (g u) (xar-erl-split-guarded impls vn env stbl nil nil)
     (if (null u) g (xar-append-fast g (list (car u))))))
 
 ;; Erlang variable names of a parameter list, the arguments a dispatch clause threads through.
@@ -18411,18 +18709,18 @@
 
 ;; Emit the guarded clauses of an Erlang trait-method dispatcher, the last impl staying unguarded so
 ;; the function is total.
-(def xar-erl-dispatch-clauses ((nm str) (mlow str) impls (vars xar-StrList) (vn str) kw stbl (acc xar-StrList)) -> str
+(def xar-erl-dispatch-clauses ((nm str) (mlow str) impls (vars xar-StrList) (vn str) env kw stbl (acc xar-StrList)) -> str
   (if (null impls)
     (bytes-concat (reverse acc))
     (bind (traw ty) (xar-impl-hdr (car impls))
       (let* ((last (null (cdr impls)))
-             (g (if last "" (xar-erl-type-guard ty vn)))
+             (g (if last "" (xar-erl-type-guard ty vn env stbl)))
              (call (cat (xar-erl-flat-fn-name (cat (xar-impl-base-raw traw ty) "-" mlow) (get stbl "__erl_disp_mod") kw stbl)
                      "(" (string-join vars ", ") ")"))
              (head (cat nm "(" (string-join vars ", ") ")"
                      (if (fx= (len g) 0) "" (cat " when " g))
                      " ->\n    " call (if last ".\n\n" ";\n"))))
-        (xar-erl-dispatch-clauses nm mlow (cdr impls) vars vn kw stbl (cons head acc))))))
+        (xar-erl-dispatch-clauses nm mlow (cdr impls) vars vn env kw stbl (cons head acc))))))
 
 ;; Render the Erlang dispatchers of a trait's multi-impl methods as one guarded multi-clause
 ;; function each, the idiomatic Erlang stand-in for a dispatch Alien already resolved.
@@ -18441,12 +18739,12 @@
               (let* ((vars (xar-erl-param-vars params nil))
                      (didx (xar-trait-dispatch-idx mlow (xar-trait-form-of tlow stbl)))
                      (vn (if (or (fx< didx 0) (fx>= didx (xar-proper-list-len vars))) "" (nth didx vars)))
-                     (ordered (if (equal vn "") (list (car defs)) (xar-erl-order-impls defs vn))))
+                     (ordered (if (equal vn "") (list (car defs)) (xar-erl-order-impls defs vn env stbl))))
                 (cons (cat "% " (xar-sanitize-comment
                                   (cat "Alien resolves trait method " mlow
                                     " statically; this view dispatches on the implementing argument.") nil) "\n"
                         (xar-erl-dispatch-clauses (xar-erl-flat-fn-name mlow (xar-erl-env-curmod env) kw stbl)
-                          mlow ordered vars (if (equal vn "") (if (null vars) "X" (car vars)) vn) kw stbl nil))
+                          mlow ordered vars (if (equal vn "") (if (null vars) "X" (car vars)) vn) env kw stbl nil))
                   acc)))))))))
 
 ;; Render every definition one impl expands to with the ordinary Erlang function renderer.
@@ -19365,15 +19663,89 @@
     ((xar-cpp-impl-has-sig-p (xar-impl-members (car impls)) sig tlow env stbl) t)
     (t (xar-cpp-earlier-has-sig-p (cdr impls) target sig tlow env stbl))))
 
-;; Rename one C++20 impl member when its trait does not own the bare method name, or when an earlier
-;; impl already claims the exact same C++ overload signature (such as zero-arg methods or sized
-;; vectors of different lengths sharing `std::vector<T>`).
+;; Test whether a C++20 parameter-type list contains at least one plain `bool` parameter.
+(def xar-cpp-has-bool-pty-p (ptypes) -> bool
+  (cond
+    ((not (pairp ptypes)) nil)
+    ((equal (xar-strip-blk-cmts (car ptypes)) "bool") t)
+    (t (xar-cpp-has-bool-pty-p (cdr ptypes)))))
+
+;; True when a `bool` impl member should render its body under a per-impl helper and expose a
+;; C++20 `std::same_as<bool> || std::same_as<std::nullptr_t>` forwarding template on the trait
+;; method name, so string literals (`const char*`) bind to `std::string` instead of `bool` and
+;; `nullptr` (`nil`) binds to `bool` instead of `std::string(nullptr)`.
+(def xar-cpp-bool-wrap-p (f d (tlow str) env stbl) -> bool
+  (bind (_traw ty) (xar-impl-hdr f)
+    (if (not (equal (xar-ty-head-label ty) "bool"))
+      nil
+      (let* ((sig (xar-cpp-member-sig-key d tlow env stbl))
+             (collides (xar-cpp-earlier-has-sig-p (xar-trait-impls tlow stbl) f sig tlow env stbl)))
+        (if collides
+          nil
+          (let ((params (car (cddr d))))
+            (if (not (or (null params) (pairp params)))
+              nil
+              (bind (_pns ptypes has-rest _pr _up _e1)
+                (xar-cpp-bind-params params nil env stbl)
+                (and (not has-rest) (xar-cpp-has-bool-pty-p ptypes))))))))))
+
+;; Assemble template parameters, `requires` clauses, wrapper parameters, and forwarding arguments
+;; for a C++20 constrained `bool` trait overload.
+(def xar-cpp-bool-wrap-parts (pnames ptypes (idx i64) acc-tp acc-req acc-p acc-arg)
+  (if (or (not (pairp pnames)) (not (pairp ptypes)))
+    (values (reverse acc-tp) (reverse acc-req) (reverse acc-p) (reverse acc-arg))
+    (let* ((pn (car pnames))
+           (pt (car ptypes))
+           (is-bool (equal (xar-strip-blk-cmts pt) "bool")))
+      (if is-bool
+        (let ((tv (cat "XarB" (str idx))))
+          (xar-cpp-bool-wrap-parts (cdr pnames) (cdr ptypes) (fx+ idx 1)
+            (cons (cat "typename " tv) acc-tp)
+            (cons (cat "(std::same_as<std::decay_t<" tv ">, bool> || std::same_as<std::decay_t<" tv ">, std::nullptr_t>)") acc-req)
+            (cons (cat tv " " pn) acc-p)
+            (cons (cat "static_cast<bool>(" pn ")") acc-arg)))
+        (xar-cpp-bool-wrap-parts (cdr pnames) (cdr ptypes) (fx+ idx 1)
+          acc-tp acc-req
+          (cons (cat pt " " pn) acc-p)
+          (cons (cat "std::move(" pn ")") acc-arg))))))
+
+;; Emit the constrained inline forwarding template overload of one `bool` impl member so `const char*`
+;; never beats `std::string` via pointer-to-bool conversion and `nullptr` dispatches to `bool`.
+(def xar-cpp-bool-wrap-decl (f d (tlow str) env stbl) -> str
+  (bind (traw ty) (xar-impl-hdr f)
+    (let* ((kw (xar-env-kw env))
+           (cm (xar-env-curmod env))
+           (mraw (xar-impl-member-name d))
+           (ov-name (xar-cpp-fn-name-for (xar-cpp-method-raw tlow mraw stbl) cm kw))
+           (helper-name (xar-cpp-fn-name-for (cat (xar-impl-base-raw traw ty) "-" (string-downcase mraw)) cm kw))
+           (params (car (cddr d)))
+           (rest (cdr (cddr d)))
+           (mod-ctx (xar-env-to-mod-ctx env)))
+      (bind (has-ret raw-ret _hc _cs _rq _en _dc body) (xar-split-defun-parts-ev rest nil)
+        (bind (ret-ty-expr _hrp _rpred)
+          (if has-ret (xar-split-ret-refinement-tp raw-ret stbl nil mod-ctx) (values nil nil nil))
+          (bind (pnames ptypes _has-rest _pr _up env1) (xar-cpp-bind-params params nil env stbl)
+            (let* ((inferred-mv (if has-ret 0 (xar-cpp-body-values-arity body)))
+                   (ret-ann (cond
+                              (has-ret (xar-cpp-render-ret-type-tp ret-ty-expr kw env1 stbl nil))
+                              ((fx>= inferred-mv 2) (xar-cpp-tuple-alval-loop inferred-mv nil))
+                              (t "AlVal"))))
+              (bind (tps reqs wps wargs) (xar-cpp-bool-wrap-parts pnames ptypes 0 nil nil nil nil)
+                (cat "template <" (string-join tps ", ") ">\n"
+                  "requires (" (string-join reqs " && ") ")\n"
+                  "[[nodiscard]] inline " ret-ann " " ov-name "(" (string-join wps ", ") ") {\n"
+                  "  return " helper-name "(" (string-join wargs ", ") ");\n"
+                  "}\n")))))))))
+
+;; Rename one C++20 impl member when its trait does not own the bare method name, when an earlier
+;; impl already claims the exact same C++ overload signature, or when a `bool` impl member is
+;; fronted by a constrained forwarding template.
 (def xar-cpp-impl-member-for (f d (tlow str) env stbl)
   (let* ((mraw (xar-impl-member-name d))
          (sig (xar-cpp-member-sig-key d tlow env stbl))
          (collides (xar-cpp-earlier-has-sig-p (xar-trait-impls tlow stbl) f sig tlow env stbl)))
     (cond
-      (collides
+      ((or collides (xar-cpp-bool-wrap-p f d tlow env stbl))
        (bind (traw ty) (xar-impl-hdr f)
          (xar-impl-member-rename (xar-impl-base-raw traw ty) d)))
       ((xar-trait-owns-method-p tlow (string-downcase mraw) stbl) d)
@@ -19405,13 +19777,36 @@
       (xar-cpp-concept-args (cdr params) mraw kw
         (cons (xar-cpp-concept-pname mraw (str psym) kw) acc)))))
 
+;; Emit prototypes (and constrained `bool` forwarding templates) for every member of one impl.
+(def xar-cpp-impl-protos-for (f ds (tlow str) env stbl (acc xar-StrList)) -> str
+  (if (null ds)
+    (bytes-concat (reverse acc))
+    (let* ((d (car ds))
+           (named (xar-cpp-impl-member-for f d tlow env stbl))
+           (proto (xar-cpp-render-defun-proto named "pub" env stbl))
+           (wrap (if (xar-cpp-bool-wrap-p f d tlow env stbl)
+                   (xar-cpp-bool-wrap-decl f d tlow env stbl)
+                   "")))
+      (xar-cpp-impl-protos-for f (cdr ds) tlow env stbl (cons (cat proto wrap) acc)))))
+
+;; Emit constrained `bool` forwarding templates for an orphan impl whose trait was not declared here.
+(def xar-cpp-impl-bool-wraps (f ds (tlow str) env stbl (acc xar-StrList)) -> str
+  (if (null ds)
+    (bytes-concat (reverse acc))
+    (let* ((d (car ds))
+           (wrap (if (xar-cpp-bool-wrap-p f d tlow env stbl)
+                   (cat (xar-cpp-bool-wrap-decl f d tlow env stbl) "\n")
+                   "")))
+      (xar-cpp-impl-bool-wraps f (cdr ds) tlow env stbl
+        (if (fx= (len wrap) 0) acc (cons wrap acc))))))
+
 ;; Hoist the prototypes of every impl method of a trait above its concept, so unqualified lookup in
 ;; the concept and in later constrained templates finds the whole overload set.
 (def xar-cpp-trait-impl-protos (impls (tlow str) env stbl (acc xar-StrList)) -> str
   (if (null impls)
     (bytes-concat (reverse acc))
     (xar-cpp-trait-impl-protos (cdr impls) tlow env stbl
-      (cons (xar-cpp-impl-protos (xar-cpp-impl-members-named (car impls) tlow env stbl) env stbl nil) acc))))
+      (cons (xar-cpp-impl-protos-for (car impls) (xar-impl-members (car impls)) tlow env stbl nil) acc))))
 
 ;; Prototypes of one impl's members.
 (def xar-cpp-impl-protos (ds env stbl (acc xar-StrList)) -> str
@@ -19449,9 +19844,13 @@
   (bind (traw ty) (xar-impl-hdr f)
     (let* ((kw (xar-env-kw env))
            (tlow (string-downcase traw))
-           (cname (xar-cpp-trait-name traw stbl kw)))
+           (cname (xar-cpp-trait-name traw stbl kw))
+           (wraps (if (null (xar-trait-form-of tlow stbl))
+                    (xar-cpp-impl-bool-wraps f (xar-impl-members f) tlow env stbl nil)
+                    "")))
       (cat "// " (xar-cpp-sanitize-comment (cat "Alien impl (" cname " " (xar-ty-expr-label ty) ")") nil) "\n"
-        (xar-cpp-render-impl-defs (xar-cpp-impl-members-named f tlow env stbl) env stbl nil)))))
+        (xar-cpp-render-impl-defs (xar-cpp-impl-members-named f tlow env stbl) env stbl nil)
+        wraps))))
 
 ;; Render the member definitions of a C++20 impl as overloads of the trait method name.
 (def xar-cpp-render-impl-defs (ds env stbl (acc xar-StrList)) -> str
@@ -24495,7 +24894,8 @@
   (let* ((need-cmath (or (xar-str-contains-p prelude "std::isnan") (xar-str-contains-p prelude "std::sqrt")
                          (xar-str-contains-p prelude "std::floor") (xar-str-contains-p prelude "std::ceil")
                          (xar-str-contains-p prelude "std::round") (xar-str-contains-p prelude "std::fabs")))
-         (need-cstddef (xar-cpp-has-in-either prelude body "std::size_t"))
+         (need-cstddef (or (xar-cpp-has-in-either prelude body "std::size_t")
+                           (xar-cpp-has-in-either prelude body "std::nullptr_t")))
          (need-limits (xar-cpp-has-in-either prelude body "std::numeric_limits"))
          (need-stdexcept (or (xar-cpp-has-in-either prelude body "std::runtime_error")
                              (xar-str-contains-p prelude "std::out_of_range")))
@@ -24504,8 +24904,10 @@
                          (xar-str-contains-p body "std::make_tuple")))
          (need-tt (or (xar-str-contains-p prelude "std::is_") (xar-str-contains-p prelude "std::decay_t")
                       (xar-str-contains-p prelude "std::enable_if_t") (xar-str-contains-p prelude "std::conditional_t")
-                      (xar-str-contains-p body "std::type_identity_t")))
-         (need-concepts (xar-cpp-has-in-either prelude body "std::convertible_to")))
+                      (xar-str-contains-p body "std::type_identity_t")
+                      (xar-str-contains-p body "std::decay_t")))
+         (need-concepts (or (xar-cpp-has-in-either prelude body "std::convertible_to")
+                            (xar-cpp-has-in-either prelude body "std::same_as"))))
     (cat
       (if need-cmath "#include <cmath>\n" "")
       (if need-concepts "#include <concepts>\n" "")
@@ -30636,7 +31038,195 @@
         "Rust multi-tp same-trait + undeclared-trait + fn-param + C++20/Go/TS/Py/Erl multi-method/eff/sized-vec/module ok (py/js run=1120)"
         (cat (at ab 1) " " (at cc 1))))))
 
-;; Dispatch one numbered self-test case (1..44) in an isolated temp directory for `--st-case` worker subprocesses.
+;; Execute rendered JavaScript plus a driver tail under `node` (skipping cleanly when absent) and
+;; compare trimmed stdout against `want`.
+(def xar-st-run-js (td label js tail want) (!io !fs !exec)
+  (let ((nodeb (xar-which-cached "node" td)))
+    (if (equal nodeb "")
+      (progn (xar-skip "node" label (cat td "/x")) t)
+      (let ((r (sys-exec (list nodeb "-") (cat js "\n" tail "\n"))))
+        (and (fx= (car r) 0) (equal (xar-trim (cadr r)) want))))))
+
+;; Strip TypeScript annotations via Node `stripTypeScriptTypes` and execute under ESM Node,
+;; comparing trimmed stdout against `want` (skipping cleanly when unavailable).
+(def xar-st-run-ts (td label ts tail want) (!io !fs !exec)
+  (let ((nodeb (xar-which-cached "node" td)))
+    (if (equal nodeb "")
+      (progn (xar-skip "node" label (cat td "/x")) t)
+      (let* ((tp (xar-path-join td (cat "run_" label ".ts")))
+             (_w (write-file tp (cat ts "\n" tail "\n")))
+             (js-cmd (cat "const fs=require('fs'), m=require('module'), cp=require('child_process');"
+                          "if(typeof m.stripTypeScriptTypes!=='function'){process.stdout.write('NO_STRIP_TS');process.exit(0);}"
+                          "const out=m.stripTypeScriptTypes(fs.readFileSync(process.argv[1],'utf8'),{mode:'transform'});"
+                          "const r=cp.spawnSync(process.execPath,['--input-type=module'],{input:out,encoding:'utf8'});"
+                          "if(r.status!==0){process.stderr.write(r.stderr||'ts exec failed');process.exit(r.status||1);}"
+                          "process.stdout.write(r.stdout||'');"))
+             (r (sys-exec (list nodeb "-e" js-cmd tp) "")))
+        (xar-safe-unlink tp)
+        (if (and (fx= (car r) 0) (equal (nth 1 r) "NO_STRIP_TS"))
+          (progn (xar-skip "node(stripTypeScriptTypes)" label (cat td "/x")) t)
+          (and (fx= (car r) 0) (equal (xar-trim (cadr r)) want)))))))
+
+;; Compile and execute a rendered C++20 program plus a `main()` driver under `g++ -std=c++20 -Werror`.
+(def xar-st-run-cpp-one (td stem cpp tail want) (!io !fs !exec)
+  (let ((cp (xar-path-join td (cat stem ".cpp"))))
+    (write-file cp (cat cpp "\n" tail "\n"))
+    (bind (ok _err) (xar-compile-run-cpp "g++" cp td (cat want "\n"))
+      (xar-safe-unlink cp)
+      ok)))
+
+;; Render one multi-impl trait fixture to py/js/ts/erl/cpp and execute all 5 targets, asserting exact
+;; Alien parity on every target.
+(def xar-st-t10-run5 (td stem src py-tail js-tail ts-tail cpp-tail py-want js-want erl-want cpp-want) (!io !fs !exec)
+  (let ((pres (xar-parse-lisp src)))
+    (if (null (car pres))
+      (vec nil (cat stem ":parse-err"))
+      (let ((forms (cdr pres)))
+        (bind (py _a1 _b1 _c1 _d1) (xar-render-program-src src forms "py" nil)
+          (bind (js _a2 _b2 _c2 _d2) (xar-render-program-src src forms "js" nil)
+            (bind (ts _a3 _b3 _c3 _d3) (xar-render-program-src src forms "ts" nil)
+              (bind (erl _a4 _b4 _c4 _d4) (xar-render-program-src src forms "erl" nil)
+                (bind (cpp _a5 _b5 _c5 _d5) (xar-render-program-src src forms "cpp" nil)
+                  (let* ((ok-py (xar-st-run-py td (cat stem "-py") py py-tail py-want))
+                         (ok-js (xar-st-run-js td (cat stem "-js") js js-tail js-want))
+                         (ok-ts (xar-st-run-ts td (cat stem "-ts") ts ts-tail js-want))
+                         (ok-erl (xar-st-run-erl td (cat stem "-erl") erl "alien_mod:main()" erl-want))
+                         (ok-cpp (xar-st-run-cpp-one td (cat stem "_cpp") cpp cpp-tail cpp-want))
+                         (ok (and ok-py ok-js ok-ts ok-erl ok-cpp)))
+                    (vec ok (cat stem "="
+                                 (if ok-py "P" "p") (if ok-js "J" "j") (if ok-ts "T" "t")
+                                 (if ok-erl "E" "e") (if ok-cpp "C" "c")))))))))))))
+
+;; Self-test case 45: M4 multi-impl trait dispatch parity across Python, JS, TS, Erlang, and C++20
+;; covering `sym`+`bool`, multi-`struct` (`Point`+`Box`), multi-ADT (`Color`+`Shape`+`i64`), `bool`+`str`,
+;; module-scoped ADT (`geo/Color`+`i64`, M-C), and fail-closed TS dispatch on identical-field structs (M-D).
+(def xar-st-t10-multi-impl-traits (td) (!io !fs !exec)
+  (let* ((s-sb (cat
+                 "(trait (Rank a) (rank ((x a)) -> i64))\n"
+                 "(impl (Rank sym) (def rank ((x sym)) -> i64 (len (str x))))\n"
+                 "(impl (Rank bool) (def rank ((x bool)) -> i64 (if x 1 0)))\n"
+                 "(def main () -> (list i64)\n"
+                 "  (let (((f bool) nil))\n"
+                 "    (list (rank 'abc) (rank 'z) (rank t) (rank f) (rank (equal 1 2)))))\n"))
+         (s-st (cat
+                 "(struct Point (px i64) (py i64))\n"
+                 "(struct Box (w i64) (h i64))\n"
+                 "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n"
+                 "(impl (Ord Point) (def cmp ((x Point) (y Point)) -> i64 (- (+ (Point-px x) (Point-py x)) (+ (Point-px y) (Point-py y)))))\n"
+                 "(impl (Ord Box) (def cmp ((x Box) (y Box)) -> i64 (- (* (Box-w x) (Box-h x)) (* (Box-w y) (Box-h y)))))\n"
+                 "(def main () -> (list i64)\n"
+                 "  (let* ((p1 (make-Point 1 2)) (p2 (make-Point 5 5)) (b1 (make-Box 2 3)) (b2 (make-Box 1 1)))\n"
+                 "    (list (cmp p1 p2) (cmp p2 p1) (cmp b1 b2) (cmp b2 b2))))\n"))
+         (s-adt (cat
+                  "(data Color (Red (shade i64)) (Blue (shade i64)))\n"
+                  "(data Shape Zero (Circle (r i64)) (Square (s i64)))\n"
+                  "(trait (Rank a) (rank ((x a)) -> i64))\n"
+                  "(impl (Rank Color) (def rank ((x Color)) -> i64 (match x ((Red s) s) ((Blue s) (+ 100 s)))))\n"
+                  "(impl (Rank Shape) (def rank ((x Shape)) -> i64 (match x (Zero 0) ((Circle r) (* 3 r)) ((Square s) (* s s)))))\n"
+                  "(impl (Rank i64) (def rank ((x i64)) -> i64 (+ 1000 x)))\n"
+                  "(def (twice (a Rank)) ((x a)) -> i64 (* 2 (rank x)))\n"
+                  "(def main () -> (list i64)\n"
+                  "  (list (rank (Red 3)) (rank (Blue 3)) (rank (Zero)) (rank (Circle 4)) (rank (Square 5)) (rank 7) (twice (Red 4)) (twice (Blue 4))))\n"))
+         (s-bs (cat
+                 "(trait (Show a) (sh ((x a)) -> str))\n"
+                 "(impl (Show bool) (def sh ((x bool)) -> str (if x \"TRUE\" \"FALSE\")))\n"
+                 "(impl (Show str) (def sh ((x str)) -> str (cat \"S:\" x)))\n"
+                 "(def (wrap (a Show)) ((x a)) -> str (sh x))\n"
+                 "(def main () -> (list str)\n"
+                 "  (let (((f bool) nil))\n"
+                 "    (list (sh t) (sh f) (sh (equal 1 2)) (sh \"abc\") (wrap t) (wrap f) (wrap \"hi\"))))\n"))
+         (s-mod (cat
+                  "(module geo\n"
+                  "  (export Color Red Blue)\n"
+                  "  (data Color (Red (shade i64)) (Blue (shade i64))))\n"
+                  "(trait (Rank a) (rank ((x a)) -> i64))\n"
+                  "(impl (Rank geo/Color) (def rank ((x geo/Color)) -> i64 (match x ((geo/Red s) s) ((geo/Blue s) (+ 100 s)))))\n"
+                  "(impl (Rank i64) (def rank ((x i64)) -> i64 (+ 1000 x)))\n"
+                  "(def main () -> (list i64) (list (rank (geo/Red 5)) (rank (geo/Blue -3)) (rank 7)))\n"))
+         (s-dup (cat
+                  "(struct Point (x i64) (y i64))\n"
+                  "(struct Vec2 (x i64) (y i64))\n"
+                  "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n"
+                  "(impl (Ord Point) (def cmp ((x Point) (y Point)) -> i64 (+ (- (Point-x x) (Point-x y)) (- (Point-y x) (Point-y y)))))\n"
+                  "(impl (Ord Vec2) (def cmp ((x Vec2) (y Vec2)) -> i64 (- (* (Vec2-x x) (Vec2-y x)) (* (Vec2-x y) (Vec2-y y)))))\n"
+                  "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n"
+                  "(def main () -> (list i64)\n"
+                  "  (let* ((p1 (make-Point 1 2)) (p2 (make-Point 5 5)) (v1 (make-Vec2 2 3)) (v2 (make-Vec2 1 1)))\n"
+                  "    (list (cmp p1 p2) (cmp v1 v2) (cmp 10 3))))\n"))
+         (cpp-vec-i64 (cat "#include <iostream>\n"
+                           "int main() { auto v = main_(); for (size_t i = 0; i < v.size(); ++i) std::cout << (i ? \",\" : \"\") << v[i]; std::cout << \"\\n\"; return 0; }"))
+         (cpp-vec-str cpp-vec-i64)
+         (r1 (xar-st-t10-run5 td "t10_sb" s-sb
+               "print(main())"
+               "console.log(main().map(String).join(','));"
+               "console.log(main().map(String).join(','));"
+               cpp-vec-i64
+               "[3, 1, 1, 0, 0]" "3,1,1,0,0" "[3,1,1,0,0]" "3,1,1,0,0"))
+         (r2 (xar-st-t10-run5 td "t10_st" s-st
+               "make_point = Point\nmake_box = Box\npoint_px = lambda p: p.px\npoint_py = lambda p: p.py\nbox_w = lambda b: b.w\nbox_h = lambda b: b.h\nprint(main())"
+               "const makePoint=(px,py)=>new Point(px,py), makeBox=(w,h)=>new Box(w,h), pointPx=p=>p.px, pointPy=p=>p.py, boxW=b=>b.w, boxH=b=>b.h; console.log(main().map(String).join(','));"
+               "const makePoint=(px:bigint,py:bigint):Point=>({px,py}), makeBox=(w:bigint,h:bigint):Box=>({w,h}), pointPx=(p:Point)=>p.px, pointPy=(p:Point)=>p.py, boxW=(b:Box)=>b.w, boxH=(b:Box)=>b.h; console.log(main().map(String).join(','));"
+               cpp-vec-i64
+               "[-7, 7, 5, 0]" "-7,7,5,0" "[-7,7,5,0]" "-7,7,5,0"))
+         (r3 (xar-st-t10-run5 td "t10_adt" s-adt
+               "print(main())"
+               "console.log(main().map(String).join(','));"
+               "console.log(main().map(String).join(','));"
+               cpp-vec-i64
+               "[3, 103, 0, 12, 25, 1007, 8, 208]" "3,103,0,12,25,1007,8,208" "[3,103,0,12,25,1007,8,208]" "3,103,0,12,25,1007,8,208"))
+         (r4 (xar-st-t10-run5 td "t10_bs" s-bs
+               "print(main())"
+               "console.log(main().join(','));"
+               "console.log(main().join(','));"
+               cpp-vec-str
+               "['TRUE', 'FALSE', 'FALSE', 'S:abc', 'TRUE', 'FALSE', 'S:hi']"
+               "TRUE,FALSE,FALSE,S:abc,TRUE,FALSE,S:hi"
+               "[\"TRUE\",\"FALSE\",\"FALSE\",\"S:abc\",\"TRUE\",\"FALSE\",\"S:hi\"]"
+               "TRUE,FALSE,FALSE,S:abc,TRUE,FALSE,S:hi"))
+         (r5 (xar-st-t10-run5 td "t10_mod" s-mod
+               "print(main())"
+               "console.log(main().map(String).join(','));"
+               "console.log(main().map(String).join(','));"
+               cpp-vec-i64
+               "[5, 97, 1007]" "5,97,1007" "[5,97,1007]" "5,97,1007"))
+         (p-dup (xar-parse-lisp s-dup))
+         (r6 (if (null (car p-dup))
+               (vec nil "t10_dup:parse-err")
+               (let ((fs (cdr p-dup)))
+                 (bind (py _a1 _b1 _c1 _d1) (xar-render-program-src s-dup fs "py" nil)
+                   (bind (js _a2 _b2 _c2 _d2) (xar-render-program-src s-dup fs "js" nil)
+                     (bind (ts _a3 _b3 _c3 _d3) (xar-render-program-src s-dup fs "ts" nil)
+                       (bind (erl _a4 _b4 _c4 _d4) (xar-render-program-src s-dup fs "erl" nil)
+                         (bind (cpp _a5 _b5 _c5 _d5) (xar-render-program-src s-dup fs "cpp" nil)
+                           (let* ((ok-py (xar-st-run-py td "t10_dup-py" py
+                                           "make_point = Point\nmake_vec2 = Vec2\npoint_x = lambda p: p.x\npoint_y = lambda p: p.y\nvec2_x = lambda v: v.x\nvec2_y = lambda v: v.y\nprint(main())"
+                                           "[-7, 5, 7]"))
+                                  (ok-js (xar-st-run-js td "t10_dup-js" js
+                                           "const makePoint=(x,y)=>new Point(x,y), makeVec2=(x,y)=>new Vec2(x,y), pointX=p=>p.x, pointY=p=>p.y, vec2X=v=>v.x, vec2Y=v=>v.y; console.log(main().map(String).join(','));"
+                                           "-7,5,7"))
+                                  (ok-ts-txt (and (xar-str-contains-p ts "ambiguous TypeScript struct dispatch for cmp: Point, Vec2")
+                                                  (not (xar-str-contains-p ts "export const cmp ="))))
+                                  (ok-ts-run (xar-st-run-ts td "t10_dup-ts" ts
+                                               (cat "const makePoint=(x:bigint,y:bigint):Point=>({x,y}), makeVec2=(x:bigint,y:bigint):Vec2=>({x,y}), pointX=(p:Point)=>p.x, pointY=(p:Point)=>p.y, vec2X=(v:Vec2)=>v.x, vec2Y=(v:Vec2)=>v.y;\n"
+                                                    "let e1='', e2='';\n"
+                                                    "try { cmp(makePoint(1n,2n), makePoint(5n,5n)); } catch (e: any) { e1 = e.message; }\n"
+                                                    "try { cmp(makeVec2(2n,3n), makeVec2(1n,1n)); } catch (e: any) { e2 = e.message; }\n"
+                                                    "console.log(String(cmp(10n,3n)) + '|' + String(e1.includes('ambiguous')) + '|' + String(e2.includes('ambiguous')));\n")
+                                               "7|true|true"))
+                                  (ok-erl (xar-st-run-erl td "t10_dup-erl" erl "alien_mod:main()" "[-7,5,7]"))
+                                  (ok-cpp (xar-st-run-cpp-one td "t10_dup_cpp" cpp cpp-vec-i64 "-7,5,7"))
+                                  (ok6 (and ok-py ok-js ok-ts-txt ok-ts-run ok-erl ok-cpp)))
+                             (vec ok6 (cat "t10_dup="
+                                           (if ok-py "P" "p") (if ok-js "J" "j")
+                                           (if (and ok-ts-txt ok-ts-run) "T" "t")
+                                           (if ok-erl "E" "e") (if ok-cpp "C" "c"))))))))))))
+         (ok (and (at r1 0) (at r2 0) (at r3 0) (at r4 0) (at r5 0) (at r6 0))))
+    (xar-st-report "t10-multi-impl-traits" ok
+      (if ok
+        "sym+bool, struct+struct, multi-ADT+i64, bool+str, module-ADT, and TS identical-field fail-closed dispatch verified across Py/JS/TS/Erl/C++20"
+        (cat (at r1 1) " " (at r2 1) " " (at r3 1) " " (at r4 1) " " (at r5 1) " " (at r6 1))))))
+
+;; Dispatch one numbered self-test case (1..45) in an isolated temp directory for `--st-case` worker subprocesses.
 (def xar-st-run-one (idx td) (!io !fs !exec !try)
   (case idx
     (1 (xar-st-synthetic td))
@@ -30683,6 +31273,7 @@
     (42 (xar-st-t9b-types-all-langs td))
     (43 (xar-st-t9c-traits-all-langs td))
     (44 (xar-st-w10-render-gaps td))
+    (45 (xar-st-t10-multi-impl-traits td))
     (else nil)))
 
 ;; Actor worker loop that executes assigned self-test case indices in isolated `--st-case` subprocesses and reports exit status and output to the coordinator.
@@ -30769,7 +31360,7 @@
             nil)
           (xar-st-collect (fx+ i 1) n td rmap (and all-ok (fx= rc 0)) (fx+ nskip skp)))))))
 
-;; Orchestrate all 44 built-in `--self-test` checks, report optional-tool skip counts and elapsed
+;; Orchestrate all 45 built-in `--self-test` checks, report optional-tool skip counts and elapsed
 ;; time, clean up the temp dir, and return exit code 0 or 1.
 (def xar-run-self-test () (!io !fs !exec !actors !try)
   (let ((td (xar-make-temp-dir)))
@@ -30783,11 +31374,11 @@
              (argv0 (car (sys-argv)))
              (self-exe (if (and (stringp argv0) (fx>= (string-find argv0 "/" 0) 0)) argv0 "/proc/self/exe"))
              ;; LPT order: float-literals (15) and new multi-tool suites first, then node+py tests, then instant tests
-             (order (list 15 41 40 42 43 44 38 39 37 35 36 32 33 34 6 10 12 16 21 22 28 29 30 31 3 2 20 14 8 9 4 19 1 7 13 17 18 23 24 25 26 27 5 11))
+             (order (list 15 45 41 40 42 43 44 38 39 37 35 36 32 33 34 6 10 12 16 21 22 28 29 30 31 3 2 20 14 8 9 4 19 1 7 13 17 18 23 24 25 26 27 5 11))
              (pids (xar-st-spawn-workers (self) self-exe td 6 nil)))
         (bind (rem pend active) (xar-st-dispatch-init pids order 0 (map))
           (let ((rmap (xar-st-pool-loop rem pend 6 (map) active)))
-            (bind (all-ok nskip) (xar-st-collect 1 44 td rmap t 0)
+            (bind (all-ok nskip) (xar-st-collect 1 45 td rmap t 0)
               (let ((ms (xar-format-ms (- (sys-time-ns) t0))))
                 (print (cat "SUMMARY: " (if all-ok "all checks PASS" "FAIL present")
                             "; SKIP=" (str nskip) " optional-tool checks skipped (not counted as PASS)"))
@@ -30959,8 +31550,8 @@
            (xar-err (cat "invalid --st-case index: " sidx))
            (let ((idx (int sidx)))
              (cond
-               ((or (fx< idx 1) (fx> idx 44))
-                (xar-err (cat "invalid --st-case index (expected 1..44): " sidx)))
+               ((or (fx< idx 1) (fx> idx 45))
+                (xar-err (cat "invalid --st-case index (expected 1..45): " sidx)))
                ((xar-st-run-one idx (nth 2 args)) 0)
                (t 1))))))
       (t

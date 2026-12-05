@@ -1,0 +1,16 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Wave-T10 (M-A): a bare ADT variant name is a constructor function, not an ADT value, so
+;; load-time trait auditing must leave its static type unknown like the compiler.
+(data Shape Zero (Circle (r i64)))
+
+(trait (Ord a)
+  (cmp ((x a) (y a)) -> i64))
+
+(impl (Ord i64)
+  (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+
+;; Unused function passing bare variant constructor Zero alongside an i64 literal.
+(def unused () -> i64 (cmp 5 Zero))
+
+;; Entry point returning 42 without calling unused.
+(def main () -> i64 42)

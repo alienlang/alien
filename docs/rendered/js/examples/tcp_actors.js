@@ -4,6 +4,7 @@
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
@@ -188,7 +189,7 @@ function spawnServer(parent, argv, serverPort, clientPort) {
     sysExec(
       append(
         argv,
-        ["--call", "run-server", "--args", ("(" + String(serverPort) + " " + String(clientPort) + ")")]
+        ["--call", "run-server", "--args", ("(" + al_str(serverPort) + " " + al_str(clientPort) + ")")]
       ),
       ""
     )
@@ -204,7 +205,7 @@ function demoWithServer(argv) {
   const _worker = spawn(spawnServer, [parent, argv, serverPort, clientPort]);
   const earlyRc = awaitServerExit(200n);
   if ((!(earlyRc === null))) {
-    throw new Error(("Actor server exited early with code " + String(earlyRc)));
+    throw new Error(("Actor server exited early with code " + al_str(earlyRc)));
   } else {
     const reply = callClient(((p) => {
       return runClient(p);
