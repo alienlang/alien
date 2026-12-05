@@ -1,5 +1,5 @@
-// [Alien pure view (ts) | 833 fns, 0 structs | 75 effectful]
-// effects: sys-exec=25
+// [Alien pure view (ts) | 849 fns, 0 structs | 88 effectful]
+// effects: sys-exec=25, spawn=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -16280,6 +16280,51 @@ export function xaoStTestW2c(laws: unknown, tmpDir: unknown): unknown {
   return (al_truthy(r1) ? (al_truthy(r2) ? (al_truthy(r3) ? r4 : null) : null) : null);
 }
 
+/**
+ * Diamond imports (B and C both import D; the entry imports B, C and D again under alias d2): one resolution parses
+ * each module file once (3 cached paths for 4 imports of 3 files), stays resolved, and sees D's macro under every name.
+ */
+/** @caps (!io !fs !try) */
+export function xaoStTestR16ImportCache(tmpDir: string): boolean {
+  const root = xaoPathJoin(tmpDir, "r16dia");
+  const _m = sysMkdir(root);
+  const _d = writeFile(
+    xaoPathJoin(root, "dmod.aln"),
+    "(module dmod (export dval) (defmacro dmac (x) x) (def dval () 7))\n"
+  );
+  const _b = writeFile(
+    xaoPathJoin(root, "bmod.aln"),
+    "(module bmod (import dmod) (export bval) (def bval () 1))\n"
+  );
+  const _c = writeFile(
+    xaoPathJoin(root, "cmod.aln"),
+    "(module cmod (import dmod :as dd) (export cval) (def cval () 2))\n"
+  );
+  const pp = xaoParseProgram("(import bmod) (import cmod) (import dmod :as d2) (def f ((x i64)) -> i64 (fx+ x 0))");
+  const forms = (al_truthy(head(pp)) ? tail(pp) : null);
+  const [m, unres, _me, _et, _es, vis, _mt, pc] = xaoMgImportLoopT(xaoMgImports(forms, null), forms, [root], new Map(), null, new Map(), new Map(), null, new Map(), new Map(), new Map());
+  return xaoStReport("r16-import-diamond-parse-once", (
+    al_truthy(head(pp))
+      ? (
+        al_bool((!al_truthy(unres))) &&
+        (
+          al_bool((al_len(pc) === 3n)) &&
+          (
+            al_bool((al_len(vis) === 3n)) &&
+            (
+              al_bool(m.has(sym("dmac"))) &&
+              (
+                al_bool(m.has(sym("dmod/dmac"))) &&
+                (al_bool(m.has(sym("dd/dmac"))) && al_bool(m.has(sym("d2/dmac"))))
+              )
+            )
+          )
+        )
+      )
+      : null
+  ), "diamond imports parse each of the 3 module files once; resolution complete; macro seen under every alias");
+}
+
 /** Self-test N-07: unresolved/dotted imports, repeatable --lib-dir resolution, :as/:only/sneaky top-level shadows, and Lean cert honesty. */
 /** @caps (!io !fs !try) */
 export function xaoStTestN07ImportSoundness(laws: unknown, tmpDir: unknown): unknown {
@@ -18260,7 +18305,7 @@ export function xaoStTestR2Fixes(laws: unknown, tmpDir: unknown): unknown {
  * without a plain matching return type or below the root), trivial dropped if branches, and the run_verify live module.
  */
 /** @caps (!io !fs !exec !try) */
-export function xaoStTestR3Root(laws: unknown, tmpDir: unknown, rulesResult: unknown): unknown {
+export function xaoStTestR3Root(laws: unknown, tmpDir: unknown, certs: unknown): unknown {
   const cdSrc = "(def cancel-demo ((x i64) (y i64)) -> i64 (- (+ x y) y))";
   const cdExp = [
     [
@@ -18293,20 +18338,7 @@ export function xaoStTestR3Root(laws: unknown, tmpDir: unknown, rulesResult: unk
       })()
       : null
   );
-  const ocSrc = ("(def factor-demo ((a i64) (b i64) (c i64)) -> i64 (+ (* a b) (* a c)))\n" + "(def cancel-demo ((x i64) (y i64)) -> i64 (- (+ x y) y))\n" + "(def strength-demo ((x i64)) -> i64 (fx* x 8))\n" + "(def dead-branch-demo ((c bool) (x i64) (y i64)) -> i64 (+ (if t x y) (if c y y)))\n" + "(def let-demo ((x i64) (y i64)) -> i64 (let* ((a (+ x 0)) (b (fx* a 4))) (- (+ b y) y)))\n" + "(def strict-let-demo (x) (let ((a (car x))) (if a 1 1)))\n");
-  const ocP = xaoParseProgram(ocSrc);
-  const ocLean = (
-    al_truthy(head(ocP))
-      ? (() => {
-        const [_of, sv, cr] = xaoOptimizeProgramGuarded(tail(ocP), laws, 4n, 250n, true, tmpDir);
-        if (((al_at(sv, 1n) === 6n) && (al_at(sv, 2n) === 6n))) {
-          return xaoEmitLeanProofText(cr, laws);
-        } else {
-          return "";
-        }
-      })()
-      : ""
-  );
+  const ocLean = xaoStR3LiveCert(laws, tmpDir);
   const ocThmOk = (
     al_truthy(xaoStrContainsP(ocLean, "theorem opt_cert_laws_certified"))
       ? (
@@ -18374,7 +18406,7 @@ export function xaoStTestR3Root(laws: unknown, tmpDir: unknown, rulesResult: unk
   ], 5n, tmpDir, laws), xaoStCheckText("r3-root-float", "(def d () -> float (or nil 1.5)) (def k () -> f64 (+ 1.5 0))", "(def d nil -> float 1.5)\n\n(def k nil -> f64 (+ 1.5 0))\n", laws), xaoStKeptGuarded("r3-root-kept-cases", ("(def a () (+ 1 2)) (def b () -> str (+ 1 2)) (def c ((x i64) (y i64)) -> i64 (car (cons x (fx+ y 1))))" + " (def d ((x i64)) -> i64 (if t x \"s\")) (def e ((x i64) (c bool)) -> i64 (if c (+ x 0) x))" + " (def f ((x i64)) -> i64 (list (+ x 0))) (def g () -> i64 (car (cons 1 undefined-var)))"), tmpDir, laws), xaoStReport("r3-root-verifier", vkOk, "root narrowing and generic folds verify only on the whole expression with the declared class; nested narrowing never"), xaoStKeptGuarded("r3-if-drop-trivial", "(def f () (if t 1 (fx+ undefined 1))) (def g ((x i64)) (if nil (fx+ x 1) 5))", tmpDir, laws), xaoStReport("r3-live-module-8-theorems", ocThmOk, "run_verify live module: rewritten=6 verified=6 with all 8 required theorems and a direct fx closure guard"), (
     (al_len(ocLean) === 0n)
       ? xaoStReport("r3-live-module-lean-kernel", null, "no certificate emitted")
-      : xaoStLeanKernelCheckNamed("r3-live-module-lean-kernel", ocLean, tmpDir, rulesResult)
+      : xaoStDeferKernelCheck("r3-live-module-lean-kernel", ocLean, certs)
   ));
 }
 
@@ -18411,7 +18443,10 @@ export function xaoStRulesFile(): unknown {
   }
 }
 
-/** Compile the trusted rule module once in private self-test scratch; never reuse a persistent .olean. */
+/**
+ * Compile the trusted rule module once in private self-test scratch; never reuse a persistent .olean. The module is
+ * the critical path of the self-test, so Lean elaborates its independent declarations on 4 threads.
+ */
 // local
 /** @caps (!fs !exec) */
 function xaoStPrepareLean(tmpDir: string): readonly unknown[] {
@@ -18424,7 +18459,7 @@ function xaoStPrepareLean(tmpDir: string): readonly unknown[] {
   } else {
     const rl = xaoPathJoin(tmpDir, "alien_opt_rules.lean");
     const _w = writeFile(rl, readFile(rules));
-    const r = sysExec([lean, "-R", tmpDir, "-o", xaoPathJoin(tmpDir, "alien_opt_rules.olean"), rl], "");
+    const r = sysExec([lean, "-j", "4", "-R", tmpDir, "-o", xaoPathJoin(tmpDir, "alien_opt_rules.olean"), rl], "");
     const diag = (nth(1n, r) + nth(2n, r));
     if (((head(r) === 0n) && (!(al_truthy(xaoStrContainsP(diag, "sorry")))))) {
       return [sym("ok"), lean];
@@ -18434,42 +18469,279 @@ function xaoStPrepareLean(tmpDir: string): readonly unknown[] {
   }
 }
 
-/** Kernel-check each independently emitted certificate against the same verified rules, without recompiling them. */
+/**
+ * Lean certificate of the run_verify live module (xao-st-test-r3-root) in Lean-certificate mode, or "" unless all six
+ * defs were rewritten and verified.
+ */
 // local
-/** @caps (!io !fs !exec) */
-function xaoStLeanKernelCheckNamed(name: string, leanTxt: string, tmpDir: string, rulesResult: readonly unknown[]): boolean {
-  const status = al_at(rulesResult, 0n);
-  const detail = al_at(rulesResult, 1n);
-  if (al_eq(status, sym("skip"))) {
-    print(("[SKIP] " + name + ": " + detail));
-    return true;
-  } else if ((!(al_eq(status, sym("ok"))))) {
-    return xaoStReport(name, null, detail);
+/** @caps (!fs-ro !try) */
+function xaoStR3LiveCert(laws: unknown, tmpDir: string): string {
+  const ocP = xaoParseProgram(("(def factor-demo ((a i64) (b i64) (c i64)) -> i64 (+ (* a b) (* a c)))\n" + "(def cancel-demo ((x i64) (y i64)) -> i64 (- (+ x y) y))\n" + "(def strength-demo ((x i64)) -> i64 (fx* x 8))\n" + "(def dead-branch-demo ((c bool) (x i64) (y i64)) -> i64 (+ (if t x y) (if c y y)))\n" + "(def let-demo ((x i64) (y i64)) -> i64 (let* ((a (+ x 0)) (b (fx* a 4))) (- (+ b y) y)))\n" + "(def strict-let-demo (x) (let ((a (car x))) (if a 1 1)))\n"));
+  if (al_truthy(head(ocP))) {
+    const [_of, sv, cr] = xaoOptimizeProgramGuarded(tail(ocP), laws, 4n, 250n, true, tmpDir);
+    if (((al_at(sv, 1n) === 6n) && (al_at(sv, 2n) === 6n))) {
+      return xaoEmitLeanProofText(cr, laws);
+    } else {
+      return "";
+    }
   } else {
-    const cp = xaoPathJoin(tmpDir, (name + ".lean"));
-    const _w = writeFile(cp, leanTxt);
-    const r = sysExec(["/bin/sh", "-c", "LEAN_PATH=\"$1\" exec \"$2\" \"$3\"", "sh", tmpDir, detail, cp], "");
-    const diag = (nth(1n, r) + nth(2n, r));
-    const ok = (al_bool((head(r) === 0n)) && al_bool((!(al_truthy(xaoStrContainsP(diag, "sorry"))))));
-    return xaoStReport(name, ok, (
-      al_truthy(ok)
-        ? "Lean-mode certificate kernel-checked (exit 0, no sorry)"
-        : ("lean exit " + al_str(head(r)) + " " + ((al_len(diag) < 300n) ? diag : al_sub(diag, 0n, 300n)))
-    ));
+    return "";
+  }
+}
+
+/** Lean certificate of the T9B F2 router-let program (xao-st-test-t9b), or "" unless it rewrote exactly as expected. */
+// local
+function xaoStT9bF2Cert(laws: unknown): string {
+  const f2P = xaoParseProgram(("(struct (Router !e) (h (fn (i64) i64 !e)))\n" + "(def (f !e) ((r (Router !e)) (n i64)) -> i64 !e (fx* (let (((w (Router !e)) r)) n) 8))\n"));
+  if (al_truthy(head(f2P))) {
+    const [of_, sv, cr] = xaoOptimizeProgramCertEx(tail(f2P), laws, 4n, 250n, true);
+    if ((al_equal(of_, [
+        [
+          sym("struct"),
+          [sym("router"), sym("!e")],
+          [sym("h"), [sym("fn"), [sym("i64")], sym("i64"), sym("!e")]]
+        ],
+        [
+          sym("def"),
+          [sym("f"), sym("!e")],
+          [[sym("r"), [sym("router"), sym("!e")]], [sym("n"), sym("i64")]],
+          sym("->"),
+          sym("i64"),
+          sym("!e"),
+          [sym("fxshl"), [sym("let"), [[[sym("w"), [sym("router"), sym("!e")]], sym("r")]], sym("n")], 3n]
+        ]
+      ]) &&
+      (al_at(sv, 1n) === 1n) &&
+      (al_at(sv, 2n) === 1n))) {
+      return xaoEmitLeanProofText(cr, laws);
+    } else {
+      return "";
+    }
+  } else {
+    return "";
+  }
+}
+
+/** The (name . certificate) list the background Lean chain kernel-checks, in reporting order. */
+// local
+/** @caps (!fs-ro !try) */
+function xaoStKernelCerts(laws: unknown, tmpDir: string): readonly unknown[] {
+  return [
+    cons("r3-live-module-lean-kernel", xaoStR3LiveCert(laws, tmpDir)),
+    cons("opt-e2e-lean-kernel", xaoStOptE2eLeanCert(laws, tmpDir)),
+    cons("t9b-f2-lean-kernel-router-let", xaoStT9bF2Cert(laws))
+  ];
+}
+
+/** Certificate queued under name, or nil. */
+// local
+function xaoStCertText(name: string, certs: readonly unknown[]): unknown {
+  if ((certs === null)) {
+    return null;
+  } else if (al_equal(head(head(certs)), name)) {
+    return tail(head(certs));
+  } else {
+    return xaoStCertText(name, tail(certs));
+  }
+}
+
+/**
+ * A kernel check runs in the background Lean chain and is reported after the last test; at the test's own position
+ * only confirm that the certificate it built is exactly the one queued for checking.
+ */
+// local
+/** @caps !io */
+function xaoStDeferKernelCheck(name: string, leanTxt: string, certs: readonly unknown[]): boolean {
+  if (al_equal(xaoStCertText(name, certs), leanTxt)) {
+    return true;
+  } else {
+    return xaoStReport(name, null, "certificate differs from the one queued for the kernel check");
+  }
+}
+
+/**
+ * Kernel-check worker actor: write one certificate and check it against the compiled rules (LEAN_PATH = scratch),
+ * replying (cert name (rc out err)) to parent; a raised error replies rc -1.
+ */
+/** @caps (!actors !fs !exec !try) */
+export function xaoStCertWorker(parent: unknown, name: string, lean: string, tmpDir: string, txt: string): unknown {
+  const cp = xaoPathJoin(tmpDir, (name + ".lean"));
+  const r = xaTry(
+    (() => {
+      writeFile(cp, txt);
+      return sysExec(["/bin/sh", "-c", "LEAN_PATH=\"$1\" exec \"$2\" \"$3\"", "sh", tmpDir, lean, cp], "");
+    })
+  );
+  return send(
+    parent,
+    [
+      sym("cert"),
+      name,
+      (
+        al_eq(al_at(r, 0n), sym("ok"))
+          ? al_at(r, 1n)
+          : [-1n, "", ("kernel check raised: " + al_str(al_at(r, 1n)))]
+      )
+    ]
+  );
+}
+
+/** Spawn and monitor one kernel-check worker per nonempty certificate; returns the pid -> name map. */
+// local
+/** @caps (!actors !fs !exec !try) */
+function xaoStSpawnCertWorkers(lean: string, tmpDir: string, certs: readonly unknown[], pids: unknown): unknown {
+  if ((certs === null)) {
+    return pids;
+  } else {
+    const c = head(certs);
+    if ((al_len(tail(c)) === 0n)) {
+      return xaoStSpawnCertWorkers(lean, tmpDir, tail(certs), pids);
+    } else {
+      const pid = spawn(xaoStCertWorker, [self(), head(c), lean, tmpDir, tail(c)]);
+      monitor(pid);
+      return xaoStSpawnCertWorkers(lean, tmpDir, tail(certs), mapPut(pids, pid, head(c)));
+    }
+  }
+}
+
+/**
+ * Collect n worker replies into a name -> (rc out err) map; a worker that dies first counts as a failed check, and
+ * the normal-exit notices are ignored.
+ */
+// local
+/** @caps (!actors) */
+function xaoStCollectCerts(pids: unknown, results: unknown, n: bigint): unknown {
+  if ((n <= 0n)) {
+    return results;
+  } else {
+    const msg = recv();
+    if ((pairp(msg) && al_eq(head(msg), sym("cert")))) {
+      return xaoStCollectCerts(pids, mapPut(results, nth(1n, msg), nth(2n, msg)), al_wrap((n - 1n)));
+    } else if ((pairp(msg) &&
+      al_eq(head(msg), sym("down")) &&
+      pids.has(nth(1n, msg)) &&
+      (!(al_eq(nth(2n, msg), sym("normal")))) &&
+      (!(results.has(pids.get(nth(1n, msg))))))) {
+      return xaoStCollectCerts(pids, mapPut(results, pids.get(nth(1n, msg)), [-1n, "", "kernel check worker crashed"]), al_wrap((n - 1n)));
+    } else {
+      return xaoStCollectCerts(pids, results, n);
+    }
+  }
+}
+
+/**
+ * Background half of the self-test, started before the first test: compile the trusted rule module once, then
+ * kernel-check every queued certificate concurrently against it. Replies (lean-chain rules-result results) to parent.
+ */
+/** @caps (!actors !fs !exec !try) */
+export function xaoStLeanChain(parent: unknown, tmpDir: string, certs: readonly unknown[]): unknown {
+  const rr = xaoStPrepareLean(tmpDir);
+  const res = (
+    al_eq(al_at(rr, 0n), sym("ok"))
+      ? (() => {
+        const pids = xaoStSpawnCertWorkers(al_at(rr, 1n), tmpDir, certs, new Map());
+        return xaoStCollectCerts(pids, new Map(), al_len(pids));
+      })()
+      : new Map()
+  );
+  return send(parent, [sym("lean-chain"), rr, res]);
+}
+
+/** Start the background Lean chain under a monitor; returns its pid. */
+// local
+/** @caps (!actors !fs !exec !try) */
+function xaoStStartLeanChain(tmpDir: string, certs: readonly unknown[]): unknown {
+  const pid = spawn(xaoStLeanChain, [self(), tmpDir, certs]);
+  monitor(pid);
+  return pid;
+}
+
+/** Wait for the background Lean chain; a chain that dies first is reported as a failed rule-module build. */
+// local
+/** @caps !actors */
+function xaoStAwaitLeanChain(pid: unknown): readonly unknown[] {
+  const msg = recv();
+  if ((pairp(msg) && al_eq(head(msg), sym("lean-chain")))) {
+    return [nth(1n, msg), nth(2n, msg)];
+  } else if ((pairp(msg) && al_eq(head(msg), sym("down")) && al_equal(nth(1n, msg), pid))) {
+    return [[sym("fail"), ("Lean chain died: " + al_str(nth(2n, msg)))], new Map()];
+  } else {
+    return xaoStAwaitLeanChain(pid);
+  }
+}
+
+/**
+ * Report the kernel checks in queue order like the inline checks did: SKIP without lean or rules, the build failure
+ * for every check when the rule module failed, else exit 0 with no sorry for each nonempty certificate.
+ */
+// local
+/** @caps !io */
+function xaoStReportKernelCerts(certs: readonly unknown[], rr: readonly unknown[], results: unknown, acc: boolean): boolean {
+  if ((certs === null)) {
+    return acc;
+  } else {
+    const name = head(head(certs));
+    const txt = tail(head(certs));
+    const status = al_at(rr, 0n);
+    const detail = al_at(rr, 1n);
+    const ok = (al_eq(status, sym("skip")) ? (() => {
+      print(("[SKIP] " + name + ": " + detail));
+      return true;
+    })() : ((!(al_eq(status, sym("ok")))) ? xaoStReport(name, null, detail) : ((al_len(txt) === 0n) ? xaoStReport(name, null, "no certificate emitted") : (() => {
+      const r = al_map_get_or(results, name, [-1n, "", "missing kernel check result"]);
+      const diag = (nth(1n, r) + nth(2n, r));
+      const pass = (al_bool((head(r) === 0n)) && al_bool((!(al_truthy(xaoStrContainsP(diag, "sorry"))))));
+      return xaoStReport(name, pass, (
+        al_truthy(pass)
+          ? "Lean-mode certificate kernel-checked (exit 0, no sorry)"
+          : ("lean exit " + al_str(head(r)) + " " + ((al_len(diag) < 300n) ? diag : al_sub(diag, 0n, 300n)))
+      ));
+    })())));
+    return xaoStReportKernelCerts(tail(certs), rr, results, (al_truthy(acc) ? ok : null));
+  }
+}
+
+/** Join the background Lean chain after the last test and report its kernel checks. */
+// local
+/** @caps (!io !actors) */
+function xaoStFinishLeanChain(pid: unknown, certs: readonly unknown[]): boolean {
+  const r = xaoStAwaitLeanChain(pid);
+  return xaoStReportKernelCerts(certs, al_at(r, 0n), al_at(r, 1n), true);
+}
+
+/**
+ * Source of the Lean-certificate-mode e2e parity program (xao-st-test-opt-e2e-lean): four certified rewrites and
+ * three type-narrowing cases that must get no theorem.
+ */
+// local
+function xaoStOptE2eLeanSrc(): string {
+  return ("(def fold ((x i64)) -> i64 (fx+ (fx* x 8) (fx+ 2 3)))\n" + "(def dead ((x i64) (y i64)) -> i64 (if t (fx+ x 0) y))\n" + "(def cancel-demo ((x i64) (y i64)) -> i64 (- (+ x y) y))\n" + "(def fold3 () -> i64 (+ 1 2))\n" + "(def n1 ((c bool)) (if c (+ (if t t 0) 1) 7))\n" + "(def n2 (c) (if c (string-length (car (cons 5 0))) 7))\n" + "(def n3 (c (y i64)) (if c (string-length (+ y 0)) 7))\n" + "(def main () (list (fold 5) (dead 1 2) (cancel-demo 3 4) (fold3) (n1 nil) (n2 nil) (n3 nil 2)))\n");
+}
+
+/** Lean certificate of the e2e parity program in Lean-certificate mode ("" when it does not parse). */
+// local
+/** @caps (!fs-ro !try) */
+function xaoStOptE2eLeanCert(laws: unknown, tmpDir: string): string {
+  const pres = xaoParseProgram(xaoStOptE2eLeanSrc());
+  if ((head(pres) === null)) {
+    return "";
+  } else {
+    const [_of, _sv, cr] = xaoOptimizeProgramGuarded(tail(pres), laws, 4n, 250n, true, tmpDir);
+    return xaoEmitLeanProofText(cr, laws);
   }
 }
 
 /**
  * E2E parity in Lean-certificate mode: the cert-mode output compiles and runs like the original, the type-narrowing
- * cases get no theorem, and the certificate kernel-checks with lean when it is installed.
+ * cases get no theorem, and the certificate kernel-checks with lean when it is installed (in the background chain).
  */
 /** @caps (!io !fs !exec !try) */
-export function xaoStTestOptE2eLean(laws: unknown, tmpDir: unknown, rulesResult: unknown): unknown {
+export function xaoStTestOptE2eLean(laws: unknown, tmpDir: unknown, certs: unknown): unknown {
   const comp = xaoResolveCompiler();
   if ((comp === null)) {
     return xaoStReport("opt-e2e-lean-parity", null, "alien-compiler binary not found");
   } else {
-    const src = ("(def fold ((x i64)) -> i64 (fx+ (fx* x 8) (fx+ 2 3)))\n" + "(def dead ((x i64) (y i64)) -> i64 (if t (fx+ x 0) y))\n" + "(def cancel-demo ((x i64) (y i64)) -> i64 (- (+ x y) y))\n" + "(def fold3 () -> i64 (+ 1 2))\n" + "(def n1 ((c bool)) (if c (+ (if t t 0) 1) 7))\n" + "(def n2 (c) (if c (string-length (car (cons 5 0))) 7))\n" + "(def n3 (c (y i64)) (if c (string-length (+ y 0)) 7))\n" + "(def main () (list (fold 5) (dead 1 2) (cancel-demo 3 4) (fold3) (n1 nil) (n2 nil) (n3 nil 2)))\n");
+    const src = xaoStOptE2eLeanSrc();
     const pres = xaoParseProgram(src);
     if ((head(pres) === null)) {
       return xaoStReport("opt-e2e-lean-parity", null, tail(pres));
@@ -18532,7 +18804,7 @@ export function xaoStTestOptE2eLean(laws: unknown, tmpDir: unknown, rulesResult:
       );
       return (
         al_truthy(xaoStReport("opt-e2e-lean-parity", ok, ("cert-mode rewritten=" + al_str(al_at(sv, 1n)) + " verified=" + al_str(al_at(sv, 2n)) + (al_truthy(par) ? " parity=EXACT" : " parity=MISMATCH") + (al_truthy(thm) ? "" : " theorems=WRONG"))))
-          ? xaoStLeanKernelCheckNamed("opt-e2e-lean-kernel", leanTxt, tmpDir, rulesResult)
+          ? xaoStDeferKernelCheck("opt-e2e-lean-kernel", leanTxt, certs)
           : null
       );
     }
@@ -19963,7 +20235,7 @@ export function xaoStTestT9a(laws: unknown, tmpDir: unknown): unknown {
 
 /** Self-test Wave-T9B support: !e effect parameters in struct/data/type headers, length-indexed vectors, return-refinement preservation, end-to-end round-trips, and adversarial review regressions (F1..F8). */
 /** @caps (!io !fs !exec !try) */
-export function xaoStTestT9b(laws: unknown, tmpDir: unknown, rulesResult: unknown): unknown {
+export function xaoStTestT9b(laws: unknown, tmpDir: unknown, certs: unknown): unknown {
   const tpA = mapPut(new Map(), "a", true);
   const epE = mapPut(new Map(), "!e", true);
   const emptySym = stringToSymbol("");
@@ -20843,37 +21115,7 @@ export function xaoStTestT9b(laws: unknown, tmpDir: unknown, rulesResult: unknow
       ], laws)
       : null
   );
-  const f2Src = ("(struct (Router !e) (h (fn (i64) i64 !e)))\n" + "(def (f !e) ((r (Router !e)) (n i64)) -> i64 !e (fx* (let (((w (Router !e)) r)) n) 8))\n");
-  const f2P = xaoParseProgram(f2Src);
-  const f2Lean = (
-    al_truthy(head(f2P))
-      ? (() => {
-        const [of_, sv, cr] = xaoOptimizeProgramCertEx(tail(f2P), laws, 4n, 250n, true);
-        if ((al_equal(of_, [
-            [
-              sym("struct"),
-              [sym("router"), sym("!e")],
-              [sym("h"), [sym("fn"), [sym("i64")], sym("i64"), sym("!e")]]
-            ],
-            [
-              sym("def"),
-              [sym("f"), sym("!e")],
-              [[sym("r"), [sym("router"), sym("!e")]], [sym("n"), sym("i64")]],
-              sym("->"),
-              sym("i64"),
-              sym("!e"),
-              [sym("fxshl"), [sym("let"), [[[sym("w"), [sym("router"), sym("!e")]], sym("r")]], sym("n")], 3n]
-            ]
-          ]) &&
-          (al_at(sv, 1n) === 1n) &&
-          (al_at(sv, 2n) === 1n))) {
-          return xaoEmitLeanProofText(cr, laws);
-        } else {
-          return "";
-        }
-      })()
-      : ""
-  );
+  const f2Lean = xaoStT9bF2Cert(laws);
   const f2Ok = (
     (al_len(f2Lean) > 0n)
       ? (
@@ -20882,7 +21124,7 @@ export function xaoStTestT9b(laws: unknown, tmpDir: unknown, rulesResult: unknow
             al_truthy(xaoStrContainsP(f2Lean, "law_fxmul_8_r_sound"))
               ? (
                 (!(al_truthy(xaoStrContainsP(f2Lean, "congrArg"))))
-                  ? xaoStLeanKernelCheckNamed("t9b-f2-lean-kernel-router-let", f2Lean, tmpDir, rulesResult)
+                  ? xaoStDeferKernelCheck("t9b-f2-lean-kernel-router-let", f2Lean, certs)
                   : null
               )
               : null
@@ -21709,12 +21951,17 @@ export function xaoStTestR29Soundness(laws: unknown, tmpDir: unknown): unknown {
   );
 }
 
-/** Execute the full internal optimizer self-test suite inside a pre-validated private scratch directory. */
-/** @caps (!io !fs !exec !try) */
+/**
+ * Execute the full internal optimizer self-test suite inside a pre-validated private scratch directory. The Lean chain
+ * (rule module build plus the kernel checks of three precomputed certificates) runs in the background while the
+ * in-process tests run, and its checks are reported after them.
+ */
+/** @caps (!io !fs !exec !actors !try) */
 export function xaoRunSelfTestIn(tmpDir: unknown): unknown {
   const t0 = sysTimeNs();
   const laws = xaoBuiltinLaws();
-  const rulesResult = xaoStPrepareLean(tmpDir);
+  const certs = xaoStKernelCerts(laws, tmpDir);
+  const chain = xaoStStartLeanChain(tmpDir, certs);
   const allOk = xaoAllPass(xaoStCheckProg("greedy-trap-factor", "(def f ((a i64) (b i64) (c i64)) -> i64 (+ (* a b) (* a c)))", [
     [
       sym("def"),
@@ -21841,11 +22088,11 @@ export function xaoRunSelfTestIn(tmpDir: unknown): unknown {
       [[sym("x"), sym("i64")], [sym("k"), sym("symbol")]],
       [sym("match"), sym("k"), [sym("quote"), [sym("setq"), sym("x"), "boom"], [sym("+"), sym("x"), 0n]]]
     ]
-  ], laws), xaoStTestMacroGuardAndLaws(laws), xaoStTestR5R4Soundness(laws, tmpDir), xaoStTestW2c(laws, tmpDir), xaoStTestN07ImportSoundness(laws, tmpDir), xaoStTestT7(laws, tmpDir), xaoStTestSyntaxSlots(laws, tmpDir), xaoStTestMacroGuard2(laws, tmpDir), xaoStTestRedteamFixes(laws, tmpDir), xaoStTestR2Fixes(laws, tmpDir), xaoStTestR3Root(laws, tmpDir, rulesResult), xaoStTestOptE2e(laws, tmpDir), xaoStTestOptE2eLean(laws, tmpDir, rulesResult), xaoStTestW8Fixes(laws, tmpDir), xaoStTestT9a(laws, tmpDir), xaoStTestT9b(laws, tmpDir, rulesResult), xaoStTestT9c(laws, tmpDir), xaoStTestR29Soundness(laws, tmpDir), (() => {
+  ], laws), xaoStTestMacroGuardAndLaws(laws), xaoStTestR5R4Soundness(laws, tmpDir), xaoStTestW2c(laws, tmpDir), xaoStTestN07ImportSoundness(laws, tmpDir), xaoStTestR16ImportCache(tmpDir), xaoStTestT7(laws, tmpDir), xaoStTestSyntaxSlots(laws, tmpDir), xaoStTestMacroGuard2(laws, tmpDir), xaoStTestRedteamFixes(laws, tmpDir), xaoStTestR2Fixes(laws, tmpDir), xaoStTestR3Root(laws, tmpDir, certs), xaoStTestOptE2e(laws, tmpDir), xaoStTestOptE2eLean(laws, tmpDir, certs), xaoStTestW8Fixes(laws, tmpDir), xaoStTestT9a(laws, tmpDir), xaoStTestT9b(laws, tmpDir, certs), xaoStTestT9c(laws, tmpDir), xaoStTestR29Soundness(laws, tmpDir), (() => {
     const badVer = xaoVerifyOneStepCtx([sym("->>"), 5n, [sym("-"), sym("x"), 0n]], [sym("->>"), 5n, sym("x")], "sub_zero_r", 0n, xaoBuildLawMap(laws), new Map(), new Map(), mapPut(new Map(), sym("x"), true));
     print(("  [" + ((badVer === null) ? "PASS" : "FAIL") + "] thread-last-verify-reject"));
     return al_bool((badVer === null));
-  })());
+  })(), xaoStFinishLeanChain(chain, certs));
   const ms = xaoFormatMs((sysTimeNs() - t0));
   print(("SELF-TEST " + (al_truthy(allOk) ? "ALL PASSED" : "FAILED") + " in " + ms + " ms"));
   if (al_truthy(allOk)) {
@@ -21881,7 +22128,7 @@ export function xaoSelfTestDirOkP(dir: string): boolean {
 }
 
 /** Validate the scratch directory passed to --self-test-in, run the suite, and delete all scratch contents. */
-/** @caps (!io !fs !exec !try) */
+/** @caps (!io !fs !exec !actors !try) */
 export function xaoRunSelfTestInGuarded(dir: string): bigint {
   if (al_truthy(xaoSelfTestDirOkP(dir))) {
     const rc = xaoRunSelfTestIn(dir);
@@ -22224,12 +22471,41 @@ function xaoCollectExtModTdecls(extForms: readonly unknown[], mname: string, mod
   }
 }
 
-/** Resolve (import ...) declarations recursively across entry-dir and --lib-dir roots, returning macros, unresolved flag, exports, leaked top shadows, external strict flag, visited paths, and exported module type declarations. */
+/**
+ * Read and parse one imported module file, reusing a parse already made in this resolution (the same path is
+ * imported by many modules and the result depends only on the file): returns (vec ok-p forms pcache).
+ */
 // local
 /** @caps (!fs-ro !try) */
-function xaoMgImportLoopT(imps: readonly unknown[], forms: readonly unknown[], searchRoots: XaoStrList, m: XaoSymSet, unres: boolean, modExps: XaoModExports, extTop: XaoShadowSet, extStrict: boolean, visited: XaoStrSet, modTdecls: unknown): [XaoSymSet, boolean, XaoModExports, XaoShadowSet, boolean, XaoStrSet, unknown] {
+function xaoMgReadModule(path: string, pcache: unknown): readonly unknown[] {
+  const hit = al_map_get_or(pcache, path, null);
+  if ((!(hit === null))) {
+    return [true, hit, pcache];
+  } else {
+    const rd = xaTry(
+      (() => {
+        return readFile(path);
+      })
+    );
+    if ((!(al_eq(al_at(rd, 0n), sym("ok"))))) {
+      return [null, null, pcache];
+    } else {
+      const pr = xaoParseProgramRaw(al_at(rd, 1n));
+      if ((head(pr) === null)) {
+        return [null, null, pcache];
+      } else {
+        return [true, tail(pr), mapPut(pcache, path, tail(pr))];
+      }
+    }
+  }
+}
+
+/** Resolve (import ...) declarations recursively across entry-dir and --lib-dir roots, returning macros, unresolved flag, exports, leaked top shadows, external strict flag, visited paths, exported module type declarations, and the module parse cache. */
+// local
+/** @caps (!fs-ro !try) */
+function xaoMgImportLoopT(imps: readonly unknown[], forms: readonly unknown[], searchRoots: XaoStrList, m: XaoSymSet, unres: boolean, modExps: XaoModExports, extTop: XaoShadowSet, extStrict: boolean, visited: XaoStrSet, modTdecls: unknown, pc: unknown): [XaoSymSet, boolean, XaoModExports, XaoShadowSet, boolean, XaoStrSet, unknown, unknown] {
   if ((imps === null)) {
-    return [m, unres, modExps, extTop, extStrict, visited, modTdecls];
+    return [m, unres, modExps, extTop, extStrict, visited, modTdecls, pc];
   } else {
     const imp = head(imps);
     const rawName = ((pairp(tail(imp)) && symbolp(head(tail(imp)))) ? al_str(head(tail(imp))) : null);
@@ -22242,46 +22518,38 @@ function xaoMgImportLoopT(imps: readonly unknown[], forms: readonly unknown[], s
     const optsOk = al_at(opts, 0n);
     const alias = al_at(opts, 1n);
     if (((rawName === null) || (optsOk === null) || (!al_truthy(xaoValidModNameP(rawName))))) {
-      return xaoMgImportLoopT(tail(imps), forms, searchRoots, m, true, modExps, extTop, extStrict, visited, modTdecls);
+      return xaoMgImportLoopT(tail(imps), forms, searchRoots, m, true, modExps, extTop, extStrict, visited, modTdecls, pc);
     } else if (al_truthy(xaoMgInFileModuleP(forms, mname))) {
       const m1 = xaoMgCollectInFileMod(forms, mname, alias, m);
-      return xaoMgImportLoopT(tail(imps), forms, searchRoots, m1, unres, modExps, extTop, extStrict, visited, modTdecls);
+      return xaoMgImportLoopT(tail(imps), forms, searchRoots, m1, unres, modExps, extTop, extStrict, visited, modTdecls, pc);
     } else {
       const path = xaoMgFindModFile(searchRoots, rawName, mname);
       if (((path === null) || al_eq(path, sym("err")))) {
-        return xaoMgImportLoopT(tail(imps), forms, searchRoots, m, true, modExps, extTop, extStrict, visited, modTdecls);
+        return xaoMgImportLoopT(tail(imps), forms, searchRoots, m, true, modExps, extTop, extStrict, visited, modTdecls, pc);
       } else {
-        const rd = xaTry(
-          (() => {
-            return readFile(path);
-          })
-        );
-        if ((!(al_eq(al_at(rd, 0n), sym("ok"))))) {
-          return xaoMgImportLoopT(tail(imps), forms, searchRoots, m, true, modExps, extTop, extStrict, visited, modTdecls);
+        const rm = xaoMgReadModule(path, pc);
+        const pc1 = al_at(rm, 2n);
+        if ((al_at(rm, 0n) === null)) {
+          return xaoMgImportLoopT(tail(imps), forms, searchRoots, m, true, modExps, extTop, extStrict, visited, modTdecls, pc1);
         } else {
-          const pr = xaoParseProgramRaw(al_at(rd, 1n));
-          if ((head(pr) === null)) {
-            return xaoMgImportLoopT(tail(imps), forms, searchRoots, m, true, modExps, extTop, extStrict, visited, modTdecls);
+          const extForms = al_at(rm, 1n);
+          const m1 = xaoMgCollect(extForms, mname, alias, m);
+          if (visited.has(path)) {
+            return xaoMgImportLoopT(tail(imps), forms, searchRoots, m1, unres, modExps, extTop, extStrict, visited, modTdecls, pc1);
+          } else if ((al_len(visited) >= 256n)) {
+            return xaoMgImportLoopT(tail(imps), forms, searchRoots, m1, true, modExps, extTop, extStrict, visited, modTdecls, pc1);
           } else {
-            const extForms = tail(pr);
-            const m1 = xaoMgCollect(extForms, mname, alias, m);
-            if (visited.has(path)) {
-              return xaoMgImportLoopT(tail(imps), forms, searchRoots, m1, unres, modExps, extTop, extStrict, visited, modTdecls);
-            } else if ((al_len(visited) >= 256n)) {
-              return xaoMgImportLoopT(tail(imps), forms, searchRoots, m1, true, modExps, extTop, extStrict, visited, modTdecls);
-            } else {
-              const vis1 = mapPut(visited, path, true);
-              const subImps = xaoMgImports(extForms, null);
-              const [m2, unres2, me2, et2, es2, vis2, mt2] = xaoMgImportLoopT(subImps, extForms, searchRoots, m1, unres, modExps, extTop, extStrict, vis1, modTdecls);
-              const me3 = xaoCollectExtModExports(extForms, mname, me2);
-              const scExt = xaoMgScanToplevel(extForms, es2, m2);
-              const mtr = xaoCollectExtModTdecls(extForms, mname, mt2);
-              const es3 = al_or(head(scExt), () => al_bool((head(mtr) === null)));
-              const m3 = tail(scExt);
-              const etLocal = xaoApplyImportsInBody(extForms, me3, xaoCollectTopShadow(extForms, new Map()));
-              const et3 = xaoShadowMergeOpOnly(et2, etLocal);
-              return xaoMgImportLoopT(tail(imps), forms, searchRoots, m3, unres2, me3, et3, es3, vis2, tail(mtr));
-            }
+            const vis1 = mapPut(visited, path, true);
+            const subImps = xaoMgImports(extForms, null);
+            const [m2, unres2, me2, et2, es2, vis2, mt2, pc2] = xaoMgImportLoopT(subImps, extForms, searchRoots, m1, unres, modExps, extTop, extStrict, vis1, modTdecls, pc1);
+            const me3 = xaoCollectExtModExports(extForms, mname, me2);
+            const scExt = xaoMgScanToplevel(extForms, es2, m2);
+            const mtr = xaoCollectExtModTdecls(extForms, mname, mt2);
+            const es3 = al_or(head(scExt), () => al_bool((head(mtr) === null)));
+            const m3 = tail(scExt);
+            const etLocal = xaoApplyImportsInBody(extForms, me3, xaoCollectTopShadow(extForms, new Map()));
+            const et3 = xaoShadowMergeOpOnly(et2, etLocal);
+            return xaoMgImportLoopT(tail(imps), forms, searchRoots, m3, unres2, me3, et3, es3, vis2, tail(mtr), pc2);
           }
         }
       }
@@ -22292,7 +22560,7 @@ function xaoMgImportLoopT(imps: readonly unknown[], forms: readonly unknown[], s
 /** Resolve (import ...) declarations recursively across entry-dir and --lib-dir roots, returning macros, unresolved flag, exports, leaked top shadows, external strict flag, and visited paths. */
 /** @caps (!fs-ro !try) */
 export function xaoMgImportLoop(imps: readonly unknown[], forms: readonly unknown[], searchRoots: XaoStrList, m: XaoSymSet, unres: boolean, modExps: XaoModExports, extTop: XaoShadowSet, extStrict: boolean, visited: XaoStrSet): [XaoSymSet, boolean, XaoModExports, XaoShadowSet, boolean, XaoStrSet] {
-  const [m1, u1, me1, et1, es1, vis1, _mt1] = xaoMgImportLoopT(imps, forms, searchRoots, m, unres, modExps, extTop, extStrict, visited, new Map());
+  const [m1, u1, me1, et1, es1, vis1, _mt1, _pc1] = xaoMgImportLoopT(imps, forms, searchRoots, m, unres, modExps, extTop, extStrict, visited, new Map(), new Map());
   return [m1, u1, me1, et1, es1, vis1];
 }
 
@@ -22640,7 +22908,7 @@ export function xaoCountDefuns(forms: readonly unknown[], acc: bigint): bigint {
 export function xaoMgResolve(forms: readonly unknown[], dir: string, libDirs: XaoStrList): readonly unknown[] {
   const m0 = xaoMgCollect(forms, null, null, new Map());
   const me0 = xaoCollectModExportsWithImps(forms, xaoCollectModExports(forms, new Map()));
-  const [m1, unres, modExps, extTop, extStrict, _vis, modTdecls] = xaoMgImportLoopT(xaoMgImports(forms, null), forms, cons(dir, libDirs), m0, null, me0, new Map(), null, new Map(), new Map());
+  const [m1, unres, modExps, extTop, extStrict, _vis, modTdecls, _pc] = xaoMgImportLoopT(xaoMgImports(forms, null), forms, cons(dir, libDirs), m0, null, me0, new Map(), null, new Map(), new Map(), new Map());
   return [m1, unres, modExps, extTop, extStrict, modTdecls];
 }
 
@@ -22818,7 +23086,7 @@ export function xaoRunOptimizeFile(opts: XaoOptsMap): bigint {
 }
 
 /** Exported CLI entrypoint dispatching help, built-in law listing, self-test, and file optimization modes. */
-/** @caps (!io !fs !exec !try) */
+/** @caps (!io !fs !exec !actors !try) */
 export function xaCliMain(): unknown {
   const argv = sysArgv();
   const args = ((argv === null) ? null : tail(argv));
