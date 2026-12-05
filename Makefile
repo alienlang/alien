@@ -176,7 +176,7 @@ else \
 fi
 endef
 
-.PHONY: all check deps compiler compiler-fast tools render-src test test-mt test-exp test-acr test-acr-a64 verify-acr bench-acr fuzz verify examples bench update-bench-docs sync-doc-links bootstrap assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps setup-deps setup-git-merge clean clean-cache
+.PHONY: all check deps compiler compiler-fast tools render-src test test-mt test-exp test-acr test-acr-a64 verify-acr verify-ml bench-acr fuzz verify examples bench update-bench-docs sync-doc-links bootstrap assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps setup-deps setup-git-merge clean clean-cache
 
 all: build/alien-compiler tools
 ifeq ($(NO_RENDER),0)
@@ -632,8 +632,26 @@ update-bench-docs: build/alien-compiler build/alien build/alien-run
 sync-doc-links: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tools/scripts/sync-doc-links.aln
 
+# Verify the Alien-ML Lean 4 proofs bench/verify/ml/*.lean (arena/plan memory safety, lossless speculative decoding,
+# Q8_0/Q4 quantization bounds). Each file goes through `run_verify.aln --verify-acr-file`, the proof gate verify-acr
+# uses (its static scan, then `lean -DwarningAsError=true`, which must exit 0 and print nothing); then the m13 driver
+# checks theorem counts, the Neon R32 bypass regression (each fixture must fail that gate) and the gate again on each
+# file plus one `#print axioms` per theorem (every public theorem audited, standard axioms only).
+# FAILS, exit 1, if lean is missing, like verify-acr: the proofs are the point of this target.
+verify-ml: build/alien-compiler build/alien build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
+	for req in ArenaPlanProofs QuantBoundProofs SpecDecodeProofs; do \
+		[ -f "bench/verify/ml/$$req.lean" ] || { echo "ERROR: missing bench/verify/ml/$$req.lean" >&2; exit 1; }; \
+	done; \
+	for f in bench/verify/ml/*.lean; do \
+		echo "[verify-ml] $$f"; \
+		./bench/verify/run_verify.aln --verify-acr-file "$$f" || { echo "ERROR: proof gate rejected $$f" >&2; exit 1; }; \
+	done; \
+	build/alien-run --lib-dir lib tests/ml/m13_lean_ml_proofs_test.aln --require-lean
+
 # Run Lean 4 formal verifiability benchmark (FAILS, exit 1, if lean is missing: the proof stages are the point of this target; pure Alien harness, zero python3)
-verify: all verify-acr
+verify: all verify-acr verify-ml
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-runner deps
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" UPDATE_BENCH_DOCS=0 ./bench/verify/run_verify.aln
 	@if [ "$${UPDATE_BENCH_DOCS:-1}" = "1" ]; then $(MAKE) update-bench-docs; fi

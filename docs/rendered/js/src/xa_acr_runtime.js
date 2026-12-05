@@ -1644,7 +1644,7 @@ function xaAcrRtCoreRoutines() {
                   8n,
                   [sym("-"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("mslot")], 8n], 1n]
                 ],
-                [sym("call"), "rt_acr_madvise", sym("s0"), sym("slot_sz"), 4n],
+                [sym("call-void"), "rt_acr_madvise_inward", sym("s0"), [sym("+"), sym("s0"), sym("slot_sz")]],
                 [sym("call-void"), "rt_spin_lock", sym("lk")],
                 [sym("call-void"), "rt_acr_slab_cold_push_locked", sym("s0")],
                 [sym("call-void"), "rt_spin_unlock", sym("lk")]
@@ -1694,7 +1694,7 @@ function xaAcrRtCoreRoutines() {
                     [sym("nxt"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 112n]],
                     [sym("s0"), sym("i64"), [sym("-"), [sym("-"), sym("cur"), sym("ssz")], 2560n]]
                   ],
-                  [sym("call"), "rt_acr_madvise", sym("s0"), sym("slot_sz"), 4n],
+                  [sym("call-void"), "rt_acr_madvise_inward", sym("s0"), [sym("+"), sym("s0"), sym("slot_sz")]],
                   [
                     sym("if"),
                     [sym("<"), sym("cnt"), 32n],
@@ -2029,6 +2029,48 @@ function xaAcrRtCoreRoutines() {
           [sym("u<"), sym("a"), sym("b")],
           [sym("call"), "rt_acr_madvise", sym("a"), [sym("-"), sym("b"), sym("a")], 4n]
         ],
+        [sym("ret")]
+      ]
+    ],
+    [
+      sym("routine"),
+      "rt_acr_madvise_inward",
+      [[sym("lo"), sym("i64")], [sym("hi"), sym("i64")]],
+      sym("->"),
+      null,
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("let"),
+        [[sym("pg"), sym("i64"), 0n]],
+        [
+          sym("impl"),
+          [sym("apple"), [sym("set!"), sym("pg"), 16384n]],
+          [
+            sym("portable"),
+            [
+              sym("progn"),
+              [
+                sym("set!"),
+                sym("pg"),
+                [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tc_pgsz"]], 0n]
+              ],
+              [
+                sym("if"),
+                [sym("=="), sym("pg"), 0n],
+                [
+                  sym("progn"),
+                  [sym("set!"), sym("pg"), [sym("call"), "rt_acr_probe_pagesz"]],
+                  [
+                    sym("if"),
+                    [sym("!="), sym("pg"), 0n],
+                    [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tc_pgsz"]], 0n, sym("pg")]
+                  ]
+                ]
+              ]
+            ]
+          ]
+        ],
+        [sym("call-void"), "rt_acr_madvise_pages", sym("lo"), sym("hi"), sym("pg")],
         [sym("ret")]
       ]
     ],
@@ -13298,7 +13340,7 @@ function xaAcrRtAbiRoutines() {
                     [sym("progn"), [sym("call-void"), "rt_w2p_msg_free", sym("tok")], [sym("ret"), 0n]]
                   ],
                   [sym("memcpy"), [sym("i64->ptr"), sym("pg")], [sym("i64->ptr"), sym("a")], sym("len")],
-                  [sym("call"), "rt_acr_madvise", sym("a"), sym("len"), 4n]
+                  [sym("call-void"), "rt_acr_madvise_inward", sym("a"), sym("b")]
                 ]
               ],
               [
@@ -14871,6 +14913,7 @@ function xaAcrRtExpectedSigs() {
       ["rt_acr_tc_get", null, ["i64"]],
       ["rt_acr_tc_alloc", null, ["i64"]],
       ["rt_acr_madvise_pages", ["i64", "i64", "i64"], null],
+      ["rt_acr_madvise_inward", ["i64", "i64"], null],
       ["rt_acr_tc_drop_cold_pages", ["i64"], null],
       ["rt_acr_tc_put", ["i64"], null],
       ["rt_acr_tc_fresh", null, ["i64"]],
