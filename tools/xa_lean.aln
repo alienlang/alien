@@ -15901,12 +15901,17 @@
 
 ;; Infers the static result type of a plain call to a total builtin or declared def, returning nil when unknown.
 ;; `string-length` and `char-code` stay unknown: the compiler's resolver does not type them as receivers either. Inside
-;; a generic body (`'check` mode) an `fx` operation over an operand of unknown type is unknown too, since that operand
-;; may hold a caller type variable the compiler would reject there.
+;; a generic body (`'check` mode), operand-typed builtins (`fx*`, `<`/`>`/`<=`/`>=`, `cat`/`string-append`) and plain
+;; defs or struct/data ops with non-`any` parameters stay unknown if any required operand has unknown type, since that
+;; operand may hide a caller type variable (for example `(car (list x))`) that the compiler rejects there.
 (def- xal-t9c-plain-ret-ty ((hn str) (atys (list any)) (ctx (vec any))) -> any
-  (let ((dr (get-or (at ctx 4) hn nil)))
+  (let ((dr (get-or (at ctx 4) hn nil))
+        (chk (eq (at ctx 6) 'check)))
     (cond
-      ((not (null dr)) dr)
+      ((not (null dr))
+       (if (and chk (has (at ctx 8) hn) (not (xal-t9c-psig-all-known-p (get (at ctx 8) hn) atys)))
+         nil
+         dr))
       ;; Element reads see through a container exactly as the compiler's own resolver does, so a trait call
       ;; on `(car xs)` of a `(list T)` dispatches at `T` while the container itself is never a receiver.
       ((and (equal hn "car") (fx= (xal-proper-list-len atys) 1)) (xal-t9c-car-ty (car atys)))
@@ -15915,16 +15920,19 @@
        (xal-t9c-vec-elem-ty (car atys)))
       ((or (equal hn "fx+") (equal hn "fx-") (equal hn "fx*") (equal hn "fxand")
            (equal hn "fxor") (equal hn "fxxor") (equal hn "fxshl") (equal hn "fxshr"))
-       (if (and (eq (at ctx 6) 'check) (not (xal-t9c-all-known-p atys))) nil "i64"))
+       (if (and chk (not (xal-t9c-all-known-p atys))) nil "i64"))
       ((equal hn "len") "i64")
       ((and (or (equal hn "+") (equal hn "-") (equal hn "*"))
             (pairp atys) (xal-t9c-all-i64-tys-p atys))
        "i64")
-      ((or (equal hn "not") (equal hn "null") (equal hn "=") (equal hn "<") (equal hn ">")
-           (equal hn "<=") (equal hn ">=") (equal hn "fx=") (equal hn "fx<") (equal hn "fx>")
-           (equal hn "fx<=") (equal hn "fx>=") (equal hn "equal") (equal hn "eq"))
+      ((or (equal hn "not") (equal hn "null") (equal hn "=") (equal hn "equal") (equal hn "eq"))
        "bool")
-      ((or (equal hn "cat") (equal hn "str") (equal hn "string-append")) "str")
+      ((or (equal hn "<") (equal hn ">") (equal hn "<=") (equal hn ">=")
+           (equal hn "fx=") (equal hn "fx<") (equal hn "fx>") (equal hn "fx<=") (equal hn "fx>="))
+       (if (and chk (not (xal-t9c-all-known-p atys))) nil "bool"))
+      ((equal hn "str") "str")
+      ((or (equal hn "cat") (equal hn "string-append"))
+       (if (and chk (not (xal-t9c-all-known-p atys))) nil "str"))
       ((and (equal hn "if") (fx= (xal-proper-list-len atys) 3)) (xal-t9c-join-ty (nth 1 atys) (nth 2 atys)))
       ((and (equal hn "progn") (pairp atys)) (nth (fx- (xal-proper-list-len atys) 1) atys))
       ;; A `list`/`vec`/`cons` literal over one named element type is typed `("list-lit" T)`/`("vec-lit" T)` (an
@@ -16074,7 +16082,7 @@
 (def- xal-t9c-check-psig ((hn str) (ps (list any)) (atys (list any)) (caller (map str any))) -> xal-ResPair
   (cond
     ((or (not (pairp ps)) (not (pairp atys))) (cons t t))
-    ((and (not (null (cdr (car ps)))) (not (xal-t9c-any-ann-p (cdr (car ps))))
+    ((and (not (null (cdr (car ps)))) (not (xal-t9c-any-compat-ann-p (cdr (car ps))))
           (xal-t9c-ty-mentions-caller-tv-p (car atys) caller)
           (not (and (not (null (car (car ps)))) (xal-t9c-ty-compat-p (car (car ps)) (car atys)))))
      (cons nil (cat "Trait error: an argument to " hn " of a caller type variable does not have its declared type"
@@ -16109,7 +16117,7 @@
   (cond
     ((not (eq (at ctx 6) 'check)) (cons t dty))
     ((and (not (null dty)) (not (null ity)) (xal-t9c-ty-compat-p dty ity)) (cons t dty))
-    ((and (xal-t9c-ty-mentions-caller-tv-p ity (at ctx 5)) (not (xal-t9c-any-ann-p ann)))
+    ((and (xal-t9c-ty-mentions-caller-tv-p ity (at ctx 5)) (not (xal-t9c-any-compat-ann-p ann)))
      (cons nil (cat "Trait error: typed binding " (string-downcase (str nm)) " declares another type than its value"
                     " of a caller type variable inside a constrained generic")))
     (t (cons t nil))))
@@ -16245,8 +16253,9 @@
     (cons t (vec (cons (car e) cls) nil))))
 
 ;; Infers a trait call's receiver type across every parameter whose trait type is `tvlow`, failing closed if
-;; any such argument has an unknown type or disagrees with another receiver position.
-(def- xal-t9c-find-receiver-ty ((tps any) (atys (list any)) (tvlow str) (cur any) (hn str)) -> xal-ResPair
+;; any such argument has an unknown type or disagrees with another receiver position. Accepts a bare `nil`
+;; literal as the false value once a preceding receiver established `bool`, matching the compiler.
+(def- xal-t9c-find-receiver-ty ((tps any) (args any) (atys (list any)) (tvlow str) (cur any) (hn str)) -> xal-ResPair
   (cond
     ((or (not (pairp tps)) (null atys))
      (if (null cur)
@@ -16256,16 +16265,18 @@
     (t
      (let ((pty (nth 1 (car tps))))
        (if (not (and (symbolp pty) (not (null pty)) (equal (string-downcase (str pty)) tvlow)))
-         (xal-t9c-find-receiver-ty (cdr tps) (cdr atys) tvlow cur hn)
+         (xal-t9c-find-receiver-ty (cdr tps) (if (pairp args) (cdr args) nil) (cdr atys) tvlow cur hn)
          (let ((aty (car atys)))
            (cond
+             ((and (equal cur "bool") (pairp args) (null (car args)))
+              (xal-t9c-find-receiver-ty (cdr tps) (cdr args) (cdr atys) tvlow cur hn))
              ;; A container type is never a receiver: only a named type can select an impl.
              ((or (null aty) (not (stringp aty)))
               (cons nil (cat "Trait error: unconstrained trait method call " hn
                              ": the receiver type cannot be inferred")))
              ((and (not (null cur)) (not (equal cur aty)))
               (cons nil (cat "Trait error: inconsistent receiver types in trait method call " hn)))
-             (t (xal-t9c-find-receiver-ty (cdr tps) (cdr atys) tvlow aty hn)))))))))
+             (t (xal-t9c-find-receiver-ty (cdr tps) (if (pairp args) (cdr args) nil) (cdr atys) tvlow aty hn)))))))))
 
 ;; Resolves a trait method call against the static receiver type across all `tv`-typed parameters: inside a
 ;; generic the receiver's type variable must carry this trait, at a concrete type the impl must exist.
@@ -16283,23 +16294,27 @@
        (cons nil (cat "Trait error: trait method " hn " has no receiver argument")))
       (t
        (xal-let-ok ((ar (xal-t9c-rw-args (cdr e) env ctx nil nil))
-                    (rty (xal-t9c-find-receiver-ty (at tm 1) (at ar 1)
+                    (rty (xal-t9c-find-receiver-ty (at tm 1) (cdr e) (at ar 1)
                            (string-downcase (str (at trec 1))) nil hn)))
-         (let* ((rsub (put (map) (string-downcase (str (at trec 1))) (sym rty)))
+         (let* ((tvlow (string-downcase (str (at trec 1))))
+                (rsub (put (map) tvlow (sym rty)))
                 (rt (xal-t9c-ty-of (xal-t9c-subst (at tm 2) rsub) (at ctx 5) (at ctx 7))))
-           (cond
-             ((has (at ctx 5) rty)
-              (if (not (xal-t9c-str-mem-p tlow (get (at ctx 5) rty)))
-                (cons nil (cat "Trait error: unconstrained trait method call " hn
-                               ": type variable " rty " is not constrained by trait " tlow))
-                (cons t (vec (cons (car e) (at ar 0)) rt))))
-             ((not (xal-t9c-concrete-ty-p rty (at ctx 7)))
-              (cons nil (cat "Trait error: unconstrained trait method call " hn)))
-             ((not (has (at ctx 2) (cat tlow "/" rty)))
-              (cons nil (cat "Trait error: missing impl of trait " tlow " for " rty)))
-             (t
-              (cons t (vec (cons (xal-t9c-impl-name tlow rty hn) (at ar 0))
-                           rt))))))))))
+           (xal-let-ok ((_nr (if (eq (at ctx 6) 'check)
+                               (xal-t9c-check-trait-nonrecv (at tm 1) (at ar 1) tvlow rsub ctx hn)
+                               (cons t t))))
+             (cond
+               ((has (at ctx 5) rty)
+                (if (not (xal-t9c-str-mem-p tlow (get (at ctx 5) rty)))
+                  (cons nil (cat "Trait error: unconstrained trait method call " hn
+                                 ": type variable " rty " is not constrained by trait " tlow))
+                  (cons t (vec (cons (car e) (at ar 0)) rt))))
+               ((not (xal-t9c-concrete-ty-p rty (at ctx 7)))
+                (cons nil (cat "Trait error: unconstrained trait method call " hn)))
+               ((not (has (at ctx 2) (cat tlow "/" rty)))
+                (cons nil (cat "Trait error: missing impl of trait " tlow " for " rty)))
+               (t
+                (cons t (vec (cons (xal-t9c-impl-name tlow rty hn) (at ar 0))
+                             rt)))))))))))
 
 ;; Solves a constrained generic's type variables by matching declared parameter types against argument types,
 ;; accepting caller type variables in `caller-tvs` when pre-checking a generic body.
@@ -16441,7 +16456,8 @@
       (xal-let-ok ((ar (xal-t9c-rw-args (cdr e) env ctx nil nil)))
         (let ((tvset (xal-t9c-tvset (at g 2) (map))))
           (xal-let-ok ((sol (xal-t9c-solve (at g 4) (at ar 1) tvset (at ctx 5) (at ctx 7) (map)))
-                       (_ck (xal-t9c-check-sol (at g 2) sol (at ctx 5) (at ctx 2) hn)))
+                       (_ck (xal-t9c-check-sol (at g 2) sol (at ctx 5) (at ctx 2) hn))
+                       (_nv (xal-t9c-check-gen-nonvar (at g 4) (at ar 1) tvset ctx hn)))
             (let* ((sig (at g 5))
                    (raw-rt (if (and (pairp sig) (eq (car sig) '->) (pairp (cdr sig))) (cadr sig) nil))
                    (rt-base (if (and (pairp raw-rt) (xal-proper-list-p raw-rt) (fx= (xal-proper-list-len raw-rt) 2)
@@ -16642,7 +16658,8 @@
                    nil)))
     (xal-let-ok ((_sh (xal-t9c-check-shadow (xal-t9c-binder-names (at g 4) nil) cctx))
                  (_rp (xal-t9c-rw-params (at g 4) env cctx nil))
-                 (_r (xal-t9c-rw-def-body (at g 6) env cctx ret-ty nil)))
+                 (_r (xal-t9c-rw-def-body (at g 6) env cctx ret-ty nil))
+                 (_rw (xal-t9c-check-generic-raw g tvmap cctx)))
       (cons t t))))
 
 ;; Runs the pre-substitution constraint check over every constrained generic in the program.
@@ -22130,9 +22147,9 @@
 ;; Prepares the Wave-T9C trait parity self-test: the monomorphized positive file, the fail-closed rejections,
 ;; and the buggy programs the live kernel must refute.
 (def- xal-st-prep-t9c-traits (lean-bin tmp-dir use-pre) !fs
-  (let* ((negs (xal-st-t9c-extract-negs))
+  (let* ((negs (xal-append-fast (xal-st-t9c-extract-negs) (xal-st-t9c-r55-negs)))
          (all-rej (xal-st-all-rejected-p negs))
-         (all-ext (xal-st-all-extracted-p (xal-st-t9c-extract-poss)))
+         (all-ext (xal-st-all-extracted-p (xal-append-fast (xal-st-t9c-extract-poss) (xal-st-t9c-r55-poss))))
          (rej-cnt (xal-proper-list-len negs))
          (pres (xal-parse-lisp (xal-st-t9c-pos-src))))
     (cond

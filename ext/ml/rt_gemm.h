@@ -58,10 +58,10 @@ static inline __mmask16 rt_gemm2_m16(int64_t rem) {
 #define RT_GEMM2_STEP(R, W)                                                     \
     do {                                                                        \
         __m512 av = _mm512_set1_ps(a##R[j]);                                    \
-        r##R##0 = _mm512_fmadd_ps(av, b0, r##R##0);                             \
-        if ((W) >= 2) r##R##1 = _mm512_fmadd_ps(av, b1, r##R##1);               \
-        if ((W) >= 3) r##R##2 = _mm512_fmadd_ps(av, b2, r##R##2);               \
-        if ((W) >= 4) r##R##3 = _mm512_fmadd_ps(av, b3, r##R##3);               \
+        r##R##0 = (W) == 1 ? _mm512_mask3_fmadd_ps(av, b0, r##R##0, ml) : _mm512_fmadd_ps(av, b0, r##R##0); \
+        if ((W) >= 2) r##R##1 = (W) == 2 ? _mm512_mask3_fmadd_ps(av, b1, r##R##1, ml) : _mm512_fmadd_ps(av, b1, r##R##1); \
+        if ((W) >= 3) r##R##2 = (W) == 3 ? _mm512_mask3_fmadd_ps(av, b2, r##R##2, ml) : _mm512_fmadd_ps(av, b2, r##R##2); \
+        if ((W) >= 4) r##R##3 = _mm512_mask3_fmadd_ps(av, b3, r##R##3, ml);     \
     } while (0)
 #define RT_GEMM2_STORE(R, W)                                                    \
     do {                                                                        \
@@ -152,10 +152,10 @@ static inline __mmask16 rt_gemm2_m16(int64_t rem) {
 #define RT_GEMM2_TA_STEP(R, W)                                                  \
     do {                                                                        \
         __m512 av = _mm512_set1_ps(ap[(R)]);                                    \
-        r##R##0 = _mm512_fmadd_ps(av, b0, r##R##0);                             \
-        if ((W) >= 2) r##R##1 = _mm512_fmadd_ps(av, b1, r##R##1);               \
-        if ((W) >= 3) r##R##2 = _mm512_fmadd_ps(av, b2, r##R##2);               \
-        if ((W) >= 4) r##R##3 = _mm512_fmadd_ps(av, b3, r##R##3);               \
+        r##R##0 = (W) == 1 ? _mm512_mask3_fmadd_ps(av, b0, r##R##0, ml) : _mm512_fmadd_ps(av, b0, r##R##0); \
+        if ((W) >= 2) r##R##1 = (W) == 2 ? _mm512_mask3_fmadd_ps(av, b1, r##R##1, ml) : _mm512_fmadd_ps(av, b1, r##R##1); \
+        if ((W) >= 3) r##R##2 = (W) == 3 ? _mm512_mask3_fmadd_ps(av, b2, r##R##2, ml) : _mm512_fmadd_ps(av, b2, r##R##2); \
+        if ((W) >= 4) r##R##3 = _mm512_mask3_fmadd_ps(av, b3, r##R##3, ml);     \
     } while (0)
 #define RT_GEMM2_TA_PANEL_BODY(W)                                               \
     do {                                                                        \

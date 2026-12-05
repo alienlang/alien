@@ -77,6 +77,10 @@ RENDER_MODULES := $(addprefix tools/render/xa_render_,core.aln py_js_ts_rust_exp
 # runtime-call/SIMD evaluation, instruction dispatch and step loop, the self-test suite, then the tools/xa_air_eval.aln
 # CLI driver.
 AIR_EVAL_MODULES := $(addprefix tools/air_eval/xa_air_eval_,core.aln mem.aln exec.aln builtins.aln selftest.aln) tools/xa_air_eval.aln
+# alien-lean source shards: T9C soundness extensions concatenated before tools/xa_lean.aln.
+LEAN_MODULES := $(addprefix tools/lean/xa_lean_,t9c_ext.aln) tools/xa_lean.aln
+# alien-verify source shards: T9C pre-substitution raw audit helpers concatenated before tools/xa_verify.aln.
+VERIFY_MODULES := $(addprefix tools/verify/xa_verify_,t9c_raw.aln) tools/xa_verify.aln
 
 # Shell helpers for the build/XAO caches (expanded at the top of each cache recipe).
 #  cache_mark DIR FRESH: atomically drop the ownership marker .alien-cache-marker (mode 600 whatever the caller's umask,
@@ -385,10 +389,34 @@ build/alien-opt: tools/xa_opt.aln $(compiler-prereq) | build
 build/alien-test: tools/xa_self_test.aln $(compiler-prereq) | build
 	@$(call compile-native-tool,xa-compile-air-m4b-elf-packed)
 
-build/alien-lean: tools/xa_lean.aln $(compiler-prereq) | build
+build/xa_lean_all.aln: $(LEAN_MODULES) Makefile | build
+	@set -eu; tmp=$$(mktemp build/.xa_lean_all.XXXXXX); \
+	trap 'rm -f -- "$$tmp"' EXIT; \
+	trap 'exit 1' HUP INT TERM; \
+	first=1; for module in $(LEAN_MODULES); do \
+		if [ "$$first" = 0 ]; then printf '\n'; fi; \
+		cat -- "$$module"; first=0; \
+	done > "$$tmp"; \
+	if [ "$$(tail -c 1 "$$tmp" | wc -l)" -eq 0 ]; then printf '\n' >> "$$tmp"; fi; \
+	chmod 644 "$$tmp"; \
+	if ! cmp -s "$$tmp" "$@"; then mv -f -- "$$tmp" "$@"; fi
+
+build/alien-lean: build/xa_lean_all.aln $(compiler-prereq) | build
 	@$(call compile-native-tool,xa-compile-air-m4b-elf-packed)
 
-build/alien-verify: tools/xa_verify.aln $(compiler-prereq) | build
+build/xa_verify_all.aln: $(VERIFY_MODULES) Makefile | build
+	@set -eu; tmp=$$(mktemp build/.xa_verify_all.XXXXXX); \
+	trap 'rm -f -- "$$tmp"' EXIT; \
+	trap 'exit 1' HUP INT TERM; \
+	first=1; for module in $(VERIFY_MODULES); do \
+		if [ "$$first" = 0 ]; then printf '\n'; fi; \
+		cat -- "$$module"; first=0; \
+	done > "$$tmp"; \
+	if [ "$$(tail -c 1 "$$tmp" | wc -l)" -eq 0 ]; then printf '\n' >> "$$tmp"; fi; \
+	chmod 644 "$$tmp"; \
+	if ! cmp -s "$$tmp" "$@"; then mv -f -- "$$tmp" "$@"; fi
+
+build/alien-verify: build/xa_verify_all.aln $(compiler-prereq) | build
 	@$(call compile-native-tool,xa-compile-air-m4b-elf-packed)
 
 # alien-render is split across tools/render/*.aln shards plus the tools/xa_render.aln driver (last: every macro a

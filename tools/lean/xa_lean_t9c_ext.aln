@@ -1,0 +1,635 @@
+;;; tools/lean/xa_lean_t9c_ext.aln -- Wave-T9C soundness checks and caller-TV flow audit for alien-lean
+;;; Concatenated before tools/xa_lean.aln into build/xa_lean_all.aln (Makefile LEAN_MODULES).
+
+;; True when any element of `xs` satisfies `xal-t9c-any-compat-ann-p`.
+(def- xal-t9c-any-compat-list-p ((xs any)) -> bool
+  (cond
+    ((not (pairp xs)) nil)
+    ((xal-t9c-any-compat-ann-p (car xs)) t)
+    (t (xal-t9c-any-compat-list-p (cdr xs)))))
+
+;; True for `any` or a container/optional/union annotation whose element slots accept `any`.
+(def- xal-t9c-any-compat-ann-p ((ann any)) -> bool
+  (cond
+    ((and (symbolp ann) (not (null ann)) (equal (string-downcase (str ann)) "any")) t)
+    ((not (and (pairp ann) (xal-proper-list-p ann) (symbolp (car ann)) (not (null (car ann))))) nil)
+    (t
+     (let ((h (string-downcase (str (car ann))))
+           (n (xal-proper-list-len ann)))
+       (cond
+         ((and (fx= n 2) (or (equal h "list") (equal h "vec") (equal h "pvec") (equal h "?")))
+          (xal-t9c-any-compat-ann-p (nth 1 ann)))
+         ((and (fx= n 3) (equal h "vec") (numberp (nth 2 ann)))
+          (xal-t9c-any-compat-ann-p (nth 1 ann)))
+         ((and (fx= n 3) (or (equal h "pair") (equal h "map")))
+          (and (xal-t9c-any-compat-ann-p (nth 1 ann)) (xal-t9c-any-compat-ann-p (nth 2 ann))))
+         ((equal h "or") (xal-t9c-any-compat-list-p (cdr ann)))
+         (t nil))))))
+
+;; True when every non-`any`-compatible typed parameter in `ps` has a known inferred argument type in `atys`.
+(def- xal-t9c-psig-all-known-p ((ps (list any)) (atys (list any))) -> bool
+  (cond
+    ((or (not (pairp ps)) (not (pairp atys))) t)
+    ((and (not (null (cdr (car ps)))) (not (xal-t9c-any-compat-ann-p (cdr (car ps)))) (null (car atys))) nil)
+    (t (xal-t9c-psig-all-known-p (cdr ps) (cdr atys)))))
+
+;; Inside a generic body, checks non-receiver parameters of a trait method call against caller type variables
+;; after substituting the solved receiver type `rsub`.
+(def- xal-t9c-check-trait-nonrecv ((tps any) (atys (list any)) (tvlow str) (rsub (map str any))
+                                   (ctx (vec any)) (hn str)) -> (pair bool any)
+  (cond
+    ((or (not (pairp tps)) (null atys)) (cons t t))
+    (t
+     (let ((pty (nth 1 (car tps))))
+       (if (and (symbolp pty) (not (null pty)) (equal (string-downcase (str pty)) tvlow))
+         (xal-t9c-check-trait-nonrecv (cdr tps) (cdr atys) tvlow rsub ctx hn)
+         (let* ((spty (xal-t9c-subst pty rsub))
+                (dty (xal-t9c-ty-of spty (at ctx 5) (at ctx 7)))
+                (aty (car atys)))
+           (if (and (not (null pty)) (not (xal-t9c-any-compat-ann-p pty))
+                    (xal-t9c-ty-mentions-caller-tv-p aty (at ctx 5))
+                    (not (and (not (null dty)) (xal-t9c-ty-compat-p dty aty))))
+             (cons nil (cat "Trait error: an argument to trait method " hn
+                            " of a caller type variable does not have its declared type inside a constrained generic"))
+             (xal-t9c-check-trait-nonrecv (cdr tps) (cdr atys) tvlow rsub ctx hn))))))))
+
+;; Inside a generic body, checks every concrete (non-type-variable) parameter of a constrained generic call so a
+;; caller type variable cannot be passed where the callee declares a concrete type like `i64`.
+(def- xal-t9c-check-gen-nonvar ((ps any) (atys (list any)) (tvset (map str any)) (ctx (vec any))
+                                (hn str)) -> (pair bool any)
+  (cond
+    ((or (not (pairp ps)) (null atys)) (cons t t))
+    (t
+     (let* ((p (car ps))
+            (pty (if (and (pairp p) (xal-proper-list-p p)
+                          (let ((n (xal-proper-list-len p))) (or (fx= n 2) (fx= n 3))))
+                   (nth 1 p) nil)))
+       (if (or (null pty) (xal-t9c-any-compat-ann-p pty) (xal-t9c-ty-mentions-tv-p pty tvset))
+         (xal-t9c-check-gen-nonvar (cdr ps) (cdr atys) tvset ctx hn)
+         (let ((dty (xal-t9c-ty-of pty (map) (at ctx 7)))
+               (aty (car atys)))
+           (if (and (xal-t9c-ty-mentions-caller-tv-p aty (at ctx 5))
+                    (not (and (not (null dty)) (xal-t9c-ty-compat-p dty aty))))
+             (cons nil (cat "Trait error: an argument to generic " hn
+                            " of a caller type variable does not have its declared type inside a constrained generic"))
+             (xal-t9c-check-gen-nonvar (cdr ps) (cdr atys) tvset ctx hn))))))))
+
+;; Union of two caller-TV string lists without duplicates.
+(def- xal-t9c-tvs-union ((a (list str)) (b (list str))) -> (list str)
+  (cond
+    ((null a) b)
+    ((xal-t9c-str-mem-p (car a) b) (xal-t9c-tvs-union (cdr a) b))
+    (t (xal-t9c-tvs-union (cdr a) (cons (car a) b)))))
+
+;; True when every caller TV name in `xs` appears in `allowed`.
+(def- xal-t9c-str-subset-p ((xs (list str)) (allowed (list str))) -> bool
+  (cond
+    ((null xs) t)
+    ((not (xal-t9c-str-mem-p (car xs) allowed)) nil)
+    (t (xal-t9c-str-subset-p (cdr xs) allowed))))
+
+;; Collects all caller type variable names from `tvmap` mentioned anywhere in type annotation `ann`.
+(def- xal-t9c-ann-tvs ((ann any) (tvmap (map str any)) (acc (list str))) -> (list str)
+  (cond
+    ((and (symbolp ann) (not (null ann)))
+     (let ((low (string-downcase (str ann))))
+       (if (and (has tvmap low) (not (xal-t9c-str-mem-p low acc))) (cons low acc) acc)))
+    ((pairp ann) (xal-t9c-ann-tvs (cdr ann) tvmap (xal-t9c-ann-tvs (car ann) tvmap acc)))
+    (t acc)))
+
+;; Extracts declared parameter annotation (or nil if untyped) from one parameter form.
+(def- xal-t9c-raw-param-ann ((p any)) -> any
+  (if (and (pairp p) (xal-proper-list-p p)
+           (let ((n (xal-proper-list-len p))) (or (fx= n 2) (fx= n 3)))
+           (symbolp (car p)) (not (null (car p))))
+    (nth 1 p)
+    nil))
+
+;; Seeds caller-TV environment from generic parameter list `ps`.
+(def- xal-t9c-raw-param-tvenv ((ps any) (tvmap (map str any)) (acc (map str any))) -> (map str any)
+  (if (not (pairp ps))
+    acc
+    (let* ((p (car ps))
+           (ann (xal-t9c-raw-param-ann p))
+           (tvs (if (null ann) nil (xal-t9c-ann-tvs ann tvmap nil))))
+      (xal-t9c-raw-param-tvenv (cdr ps) tvmap
+        (if (and (not (null tvs)) (pairp p) (symbolp (car p)))
+          (put acc (string-downcase (str (car p))) tvs)
+          acc)))))
+
+;; Records lowercase local binder names from parameter list `ps` into `locs`.
+(def- xal-t9c-raw-add-locs ((ps any) (locs (map str bool))) -> (map str bool)
+  (if (not (pairp ps))
+    locs
+    (let* ((p (car ps))
+           (nm (cond
+                 ((and (pairp p) (symbolp (car p)) (not (null (car p)))) (car p))
+                 ((and (symbolp p) (not (null p))) p)
+                 (t nil))))
+      (xal-t9c-raw-add-locs (cdr ps) (if (null nm) locs (put locs (string-downcase (str nm)) t))))))
+
+;; Removes parameter names in `ps` from caller-TV environment `tvenv`.
+(def- xal-t9c-raw-drop-ps ((ps any) (tvenv (map str any))) -> (map str any)
+  (if (not (pairp ps))
+    tvenv
+    (let* ((p (car ps))
+           (nm (cond
+                 ((and (pairp p) (symbolp (car p)) (not (null (car p)))) (car p))
+                 ((and (symbolp p) (not (null p))) p)
+                 (t nil))))
+      (xal-t9c-raw-drop-ps (cdr ps) (if (null nm) tvenv (del tvenv (string-downcase (str nm))))))))
+
+;; Tags pattern variables in `pat` with `stags` in `tvenv` (or removes them when `stags` is empty).
+(def- xal-t9c-raw-tag-pat ((pat any) (stags (list str)) (tvenv (map str any))) -> (map str any)
+  (cond
+    ((and (symbolp pat) (not (null pat)) (not (eq pat t)))
+     (let ((low (string-downcase (str pat))))
+       (cond
+         ((or (equal low "_") (equal low "nil")) tvenv)
+         ((null stags) (del tvenv low))
+         (t (put tvenv low stags)))))
+    ((pairp pat)
+     (let ((hd (car pat)))
+       (if (and (symbolp hd) (not (null hd)) (or (eq hd 'quote) (eq hd 'or)))
+         (if (eq hd 'or) (xal-t9c-raw-tag-pat-list (cdr pat) stags tvenv) tvenv)
+         (xal-t9c-raw-tag-pat-list (cdr pat) stags tvenv))))
+    (t tvenv)))
+
+;; Tags every sub-pattern in `ps` with `stags`.
+(def- xal-t9c-raw-tag-pat-list ((ps any) (stags (list str)) (tvenv (map str any))) -> (map str any)
+  (if (not (pairp ps))
+    tvenv
+    (xal-t9c-raw-tag-pat-list (cdr ps) stags (xal-t9c-raw-tag-pat (car ps) stags tvenv))))
+
+;; Records lowercase symbol names from pattern tree `pat` into `locs`.
+(def- xal-t9c-raw-pat-locs ((pat any) (locs (map str bool))) -> (map str bool)
+  (cond
+    ((and (symbolp pat) (not (null pat)) (not (eq pat t))) (put locs (string-downcase (str pat)) t))
+    ((pairp pat) (xal-t9c-raw-pat-locs (cdr pat) (xal-t9c-raw-pat-locs (car pat) locs)))
+    (t locs)))
+
+;; Last element of proper non-empty list `xs`, or nil.
+(def- xal-t9c-raw-last ((xs any)) -> any
+  (cond
+    ((not (pairp xs)) nil)
+    ((null (cdr xs)) (car xs))
+    (t (xal-t9c-raw-last (cdr xs)))))
+
+;; True when `e` is a concrete non-nil literal (number, string, or `t`).
+(def- xal-t9c-concrete-lit-p ((e any)) -> bool
+  (or (numberp e) (stringp e) (eq e t)))
+
+;; Total polymorphic builtins returning a fixed scalar type independent of operand type variables.
+(def- xal-t9c-poly-scalar-p ((hn str)) -> bool
+  (or (equal hn "len") (equal hn "null") (equal hn "not") (equal hn "equal") (equal hn "eq") (equal hn "str")))
+
+;; Union of caller TVs across all expressions in list `es`.
+(def- xal-t9c-tvs-items ((es any) (tvenv (map str any)) (locs (map str bool)) (ctx (vec any))
+                         (acc (list str))) -> (list str)
+  (if (not (pairp es))
+    acc
+    (xal-t9c-tvs-items (cdr es) tvenv locs ctx
+      (xal-t9c-tvs-union (xal-t9c-tvs-of (car es) tvenv locs ctx) acc))))
+
+;; Union of caller TVs across every `cond` clause's result expression.
+(def- xal-t9c-tvs-cond ((cls any) (tvenv (map str any)) (locs (map str bool)) (ctx (vec any))
+                        (acc (list str))) -> (list str)
+  (if (not (pairp cls))
+    acc
+    (let* ((c (car cls))
+           (r (if (and (pairp c) (xal-proper-list-p c)) (xal-t9c-raw-last c) nil)))
+      (xal-t9c-tvs-cond (cdr cls) tvenv locs ctx
+        (if (null r) acc (xal-t9c-tvs-union (xal-t9c-tvs-of r tvenv locs ctx) acc))))))
+
+;; Union of caller TVs across every `case` clause's body result.
+(def- xal-t9c-tvs-case ((cls any) (tvenv (map str any)) (locs (map str bool)) (ctx (vec any))
+                        (acc (list str))) -> (list str)
+  (if (not (pairp cls))
+    acc
+    (let* ((c (car cls))
+           (r (if (and (pairp c) (xal-proper-list-p c) (pairp (cdr c))) (xal-t9c-raw-last (cdr c)) nil)))
+      (xal-t9c-tvs-case (cdr cls) tvenv locs ctx
+        (if (null r) acc (xal-t9c-tvs-union (xal-t9c-tvs-of r tvenv locs ctx) acc))))))
+
+;; Union of caller TVs across every `match` clause's body result under pattern-tagged binders.
+(def- xal-t9c-tvs-match ((cls any) (stags (list str)) (tvenv (map str any)) (locs (map str bool))
+                         (ctx (vec any)) (acc (list str))) -> (list str)
+  (if (not (pairp cls))
+    acc
+    (let ((sp (xal-split-match-clause (car cls))))
+      (if (null (at sp 0))
+        (xal-t9c-tvs-match (cdr cls) stags tvenv locs ctx acc)
+        (let* ((ntv (xal-t9c-raw-tag-pat (at sp 1) stags tvenv))
+               (nloc (xal-t9c-raw-pat-locs (at sp 1) locs))
+               (r (xal-t9c-raw-last (at sp 4))))
+          (xal-t9c-tvs-match (cdr cls) stags tvenv locs ctx
+            (if (null r) acc (xal-t9c-tvs-union (xal-t9c-tvs-of r ntv nloc ctx) acc))))))))
+
+;; Threads caller-TV environment and locals through a `let`/`let*`/`par-let` binding list.
+(def- xal-t9c-tvs-binds ((bs any) (seq bool) (itv (map str any)) (ctv (map str any))
+                         (iloc (map str bool)) (cloc (map str bool)) (ctx (vec any))) -> (pair any any)
+  (if (not (pairp bs))
+    (cons ctv cloc)
+    (let ((b (car bs))
+          (ut (if seq ctv itv))
+          (ul (if seq cloc iloc)))
+      (if (not (and (pairp b) (xal-proper-list-p b) (fx= (xal-proper-list-len b) 2)))
+        (xal-t9c-tvs-binds (cdr bs) seq itv ctv iloc cloc ctx)
+        (let* ((bv (car b))
+               (nm (cond
+                     ((and (pairp bv) (symbolp (car bv)) (not (null (car bv)))) (car bv))
+                     ((and (symbolp bv) (not (null bv))) bv)
+                     (t nil)))
+               (itvs (xal-t9c-tvs-of (nth 1 b) ut ul ctx))
+               (ntv (cond
+                      ((null nm) ctv)
+                      ((null itvs) (del ctv (string-downcase (str nm))))
+                      (t (put ctv (string-downcase (str nm)) itvs))))
+               (nloc (if (null nm) cloc (put cloc (string-downcase (str nm)) t))))
+          (xal-t9c-tvs-binds (cdr bs) seq itv ntv iloc nloc ctx))))))
+
+;; Binds every variable in `bind`/`mv-let` parameter list `ps` to `tvs` when producer is not a literal `(values ...)`.
+(def- xal-t9c-tvs-bind-all ((ps any) (tvs (list str)) (tvenv (map str any))) -> (map str any)
+  (if (not (pairp ps))
+    tvenv
+    (let* ((p (car ps))
+           (nm (cond
+                 ((and (pairp p) (symbolp (car p)) (not (null (car p)))) (car p))
+                 ((and (symbolp p) (not (null p))) p)
+                 (t nil))))
+      (xal-t9c-tvs-bind-all (cdr ps) tvs
+        (cond
+          ((null nm) tvenv)
+          ((null tvs) (del tvenv (string-downcase (str nm))))
+          (t (put tvenv (string-downcase (str nm)) tvs)))))))
+
+;; Binds each variable in `bind`/`mv-let` parameter list `ps` to the caller TVs of its matching `(values ...)` element.
+(def- xal-t9c-tvs-bind-vals ((ps any) (vs any) (itv (map str any)) (ctv (map str any))
+                             (locs (map str bool)) (ctx (vec any))) -> (map str any)
+  (if (or (not (pairp ps)) (not (pairp vs)))
+    ctv
+    (let* ((p (car ps))
+           (nm (cond
+                 ((and (pairp p) (symbolp (car p)) (not (null (car p)))) (car p))
+                 ((and (symbolp p) (not (null p))) p)
+                 (t nil)))
+           (tvs (xal-t9c-tvs-of (car vs) itv locs ctx)))
+      (xal-t9c-tvs-bind-vals (cdr ps) (cdr vs) itv
+        (cond
+          ((null nm) ctv)
+          ((null tvs) (del ctv (string-downcase (str nm))))
+          (t (put ctv (string-downcase (str nm)) tvs)))
+        locs ctx))))
+
+;; Extracts caller TVs flowing into a constrained generic call's return type from matching arguments.
+(def- xal-t9c-tvs-gen-call ((g (vec any)) (args any) (tvenv (map str any)) (locs (map str bool))
+                            (ctx (vec any))) -> (list str)
+  (let* ((sig (at g 5))
+         (raw-rt (if (and (pairp sig) (eq (car sig) '->) (pairp (cdr sig))) (cadr sig) nil))
+         (tvset (xal-t9c-tvset (at g 2) (map))))
+    (cond
+      ((null raw-rt) (xal-t9c-tvs-items args tvenv locs ctx nil))
+      ((not (xal-t9c-ty-mentions-tv-p raw-rt tvset)) nil)
+      (t (xal-t9c-tvs-items args tvenv locs ctx nil)))))
+
+;; Computes all caller type variables an expression can evaluate to inside a constrained generic body,
+;; unioning across `if`/`cond`/`case`/`match`/`and`/`or`/`when`/`let`/`bind` and binder flows.
+(def- xal-t9c-tvs-of ((e any) (tvenv (map str any)) (locs (map str bool)) (ctx (vec any))) -> (list str)
+  (cond
+    ((fx= (len tvenv) 0) nil)
+    ((and (symbolp e) (not (null e))) (get-or tvenv (string-downcase (str e)) nil))
+    ((not (pairp e)) nil)
+    ((not (and (xal-proper-list-p e) (symbolp (car e)))) (xal-t9c-tvs-items e tvenv locs ctx nil))
+    (t
+     (let ((hn (string-downcase (str (car e)))))
+       (cond
+         ((or (equal hn "quote") (equal hn "quasiquote") (equal hn "__xa_vec_lit")) nil)
+         ((and (equal hn "if") (fx= (xal-proper-list-len e) 4))
+          (xal-t9c-tvs-union (xal-t9c-tvs-of (nth 2 e) tvenv locs ctx)
+                             (xal-t9c-tvs-of (nth 3 e) tvenv locs ctx)))
+         ((and (equal hn "if") (fx= (xal-proper-list-len e) 3))
+          (xal-t9c-tvs-of (nth 2 e) tvenv locs ctx))
+         ((equal hn "cond") (xal-t9c-tvs-cond (cdr e) tvenv locs ctx nil))
+         ((and (equal hn "case") (fx>= (xal-proper-list-len e) 2))
+          (xal-t9c-tvs-case (cddr e) tvenv locs ctx nil))
+         ((and (equal hn "match") (fx>= (xal-proper-list-len e) 2))
+          (xal-t9c-tvs-match (cddr e) (xal-t9c-tvs-of (cadr e) tvenv locs ctx) tvenv locs ctx nil))
+         ((and (or (equal hn "progn") (equal hn "with-arena") (equal hn "when") (equal hn "unless") (equal hn "and"))
+               (pairp (cdr e)))
+          (xal-t9c-tvs-of (xal-t9c-raw-last (cdr e)) tvenv locs ctx))
+         ((or (equal hn "or") (equal hn "values")) (xal-t9c-tvs-items (cdr e) tvenv locs ctx nil))
+         ((and (or (equal hn "let") (equal hn "let*") (equal hn "par-let"))
+               (fx>= (xal-proper-list-len e) 3) (xal-proper-list-p (cadr e)))
+          (let ((br (xal-t9c-tvs-binds (cadr e) (equal hn "let*") tvenv tvenv locs locs ctx)))
+            (xal-t9c-tvs-of (xal-t9c-raw-last (cddr e)) (car br) (cdr br) ctx)))
+         ((and (or (equal hn "bind") (equal hn "mv-let"))
+               (fx>= (xal-proper-list-len e) 4) (xal-proper-list-p (cadr e)))
+          (let* ((ps (cadr e))
+                 (prod (nth 2 e))
+                 (vs (if (and (pairp prod) (xal-proper-list-p prod) (eq (car prod) 'values)) (cdr prod) nil))
+                 (base (xal-t9c-raw-drop-ps ps tvenv))
+                 (ntv (if (null vs)
+                        (xal-t9c-tvs-bind-all ps (xal-t9c-tvs-of prod tvenv locs ctx) base)
+                        (xal-t9c-tvs-bind-vals ps vs tvenv base locs ctx))))
+            (xal-t9c-tvs-of (xal-t9c-raw-last (cdr (cddr e))) ntv (xal-t9c-raw-add-locs ps locs) ctx)))
+         ((and (equal hn "lambda") (fx>= (xal-proper-list-len e) 3) (xal-proper-list-p (cadr e)))
+          (let* ((rest (cddr e))
+                 (b (if (and (pairp rest) (eq (car rest) '->) (pairp (cdr rest))) (cddr rest) rest)))
+            (xal-t9c-tvs-of (xal-t9c-raw-last b) (xal-t9c-raw-drop-ps (cadr e) tvenv)
+              (xal-t9c-raw-add-locs (cadr e) locs) ctx)))
+         ((and (has (at ctx 0) hn) (not (has locs hn)))
+          (let* ((trec (get (at ctx 1) (get (at ctx 0) hn)))
+                 (tm (xal-t9c-find-method (at trec 2) hn))
+                 (tvs (put (map) (string-downcase (str (at trec 1))) t)))
+            (if (and (not (null tm)) (not (xal-t9c-ty-mentions-tv-p (at tm 2) tvs)))
+              nil
+              (xal-t9c-tvs-items (cdr e) tvenv locs ctx nil))))
+         ((and (has (at ctx 3) hn) (not (has locs hn)))
+          (xal-t9c-tvs-gen-call (get (at ctx 3) hn) (cdr e) tvenv locs ctx))
+         ((and (has (at ctx 8) hn) (not (has locs hn))) nil)
+         ((and (xal-t9c-poly-scalar-p hn) (not (has locs hn))) nil)
+         (t (xal-t9c-tvs-items (cdr e) tvenv locs ctx nil)))))))
+
+;; True when `arg` is `(if c a b)` mixing a caller-TV arm with a non-nil concrete arm (gradual join -> `any`).
+(def- xal-t9c-mixed-if-p ((arg any) (tvenv (map str any)) (locs (map str bool)) (ctx (vec any))) -> bool
+  (if (not (and (pairp arg) (xal-proper-list-p arg) (fx= (xal-proper-list-len arg) 4) (eq (car arg) 'if)))
+    nil
+    (let* ((a (nth 2 arg))
+           (b (nth 3 arg))
+           (ta (xal-t9c-tvs-of a tvenv locs ctx))
+           (tb (xal-t9c-tvs-of b tvenv locs ctx)))
+      (or (and (not (null ta)) (null tb) (not (null b)))
+          (and (not (null tb)) (null ta) (not (null a)))))))
+
+;; Checks arguments of a plain def / struct / data / direct lambda call against concrete parameter annotations.
+(def- xal-t9c-raw-check-pargs ((hn str) (ps (list any)) (args any) (tvenv (map str any))
+                               (locs (map str bool)) (ctx (vec any))) -> (pair bool any)
+  (cond
+    ((or (not (pairp ps)) (not (pairp args))) (cons t t))
+    (t
+     (let ((ann (cdr (car ps))))
+       (if (and (not (null ann)) (not (xal-t9c-any-compat-ann-p ann))
+                (not (null (xal-t9c-tvs-of (car args) tvenv locs ctx)))
+                (not (xal-t9c-mixed-if-p (car args) tvenv locs ctx)))
+         (cons nil (cat "Trait error: an argument to " hn
+                        " of a caller type variable does not have its declared type inside a constrained generic"))
+         (xal-t9c-raw-check-pargs hn (cdr ps) (cdr args) tvenv locs ctx))))))
+
+;; Checks typed binders of `bind` / `mv-let` against their producer components, refusing concrete relabeling.
+(def- xal-t9c-raw-check-bind-ps ((ps any) (vs any) (ptvs (list str)) (tvmap (map str any))
+                                 (tvenv (map str any)) (locs (map str bool)) (ctx (vec any))) -> (pair bool any)
+  (if (not (pairp ps))
+    (cons t t)
+    (let* ((p (car ps))
+           (ann (xal-t9c-raw-param-ann p))
+           (itvs
+             (cond
+               ((null vs) ptvs)
+               ((pairp vs) (xal-t9c-tvs-of (car vs) tvenv locs ctx))
+               (t nil))))
+      (if (and (not (null ann)) (not (xal-t9c-any-compat-ann-p ann))
+               (not (xal-t9c-str-subset-p itvs (xal-t9c-ann-tvs ann tvmap nil))))
+        (cons nil "Trait error: typed bind declares another type than its value of a caller type variable inside a constrained generic")
+        (xal-t9c-raw-check-bind-ps (cdr ps) (if (pairp vs) (cdr vs) nil) ptvs tvmap tvenv locs ctx)))))
+
+;; Builds `(nil . ann)` parameter list from a lambda's parameter list for direct-call argument checking.
+(def- xal-t9c-lam-psig ((ps any) (acc (list any))) -> (list any)
+  (if (not (pairp ps))
+    (reverse acc)
+    (xal-t9c-lam-psig (cdr ps) (cons (cons nil (xal-t9c-raw-param-ann (car ps))) acc))))
+
+;; Walks raw `let`/`let*`/`par-let` bindings checking initializers and typed relabeling against caller TVs.
+(def- xal-t9c-raw-check-binds ((bs any) (seq bool) (itv (map str any)) (ctv (map str any))
+                               (iloc (map str bool)) (cloc (map str bool)) (tvmap (map str any))
+                               (ctx (vec any))) -> (pair bool any)
+  (if (not (pairp bs))
+    (cons t (cons ctv cloc))
+    (let ((b (car bs))
+          (ut (if seq ctv itv))
+          (ul (if seq cloc iloc)))
+      (if (not (and (pairp b) (xal-proper-list-p b) (fx= (xal-proper-list-len b) 2)))
+        (xal-t9c-raw-check-binds (cdr bs) seq itv ctv iloc cloc tvmap ctx)
+        (let ((ir (xal-t9c-raw-check-expr (nth 1 b) ut ul tvmap ctx)))
+          (if (null (car ir))
+            ir
+            (let* ((bv (car b))
+                   (ann (xal-t9c-raw-param-ann bv))
+                   (nm (cond
+                         ((and (pairp bv) (symbolp (car bv)) (not (null (car bv)))) (car bv))
+                         ((and (symbolp bv) (not (null bv))) bv)
+                         (t nil)))
+                   (itvs (xal-t9c-tvs-of (nth 1 b) ut ul ctx)))
+              (if (and (not (null ann)) (not (xal-t9c-any-compat-ann-p ann))
+                       (not (xal-t9c-str-subset-p itvs (xal-t9c-ann-tvs ann tvmap nil))))
+                (cons nil "Trait error: typed binding declares another type than its value of a caller type variable inside a constrained generic")
+                (let ((ntv (cond
+                             ((null nm) ctv)
+                             ((null itvs) (del ctv (string-downcase (str nm))))
+                             (t (put ctv (string-downcase (str nm)) itvs))))
+                      (nloc (if (null nm) cloc (put cloc (string-downcase (str nm)) t))))
+                  (xal-t9c-raw-check-binds (cdr bs) seq itv ntv iloc nloc tvmap ctx))))))))))
+
+;; Walks a list of raw expressions inside a constrained generic body.
+(def- xal-t9c-raw-check-items ((es any) (tvenv (map str any)) (locs (map str bool))
+                               (tvmap (map str any)) (ctx (vec any))) -> (pair bool any)
+  (if (not (pairp es))
+    (cons t t)
+    (let ((r (xal-t9c-raw-check-expr (car es) tvenv locs tvmap ctx)))
+      (if (null (car r))
+        r
+        (xal-t9c-raw-check-items (cdr es) tvenv locs tvmap ctx)))))
+
+;; Walks raw `match` clauses tagging pattern variables with scrutinee caller TVs.
+(def- xal-t9c-raw-check-match ((cls any) (stags (list str)) (tvenv (map str any)) (locs (map str bool))
+                               (tvmap (map str any)) (ctx (vec any))) -> (pair bool any)
+  (if (not (pairp cls))
+    (cons t t)
+    (let ((sp (xal-split-match-clause (car cls))))
+      (if (null (at sp 0))
+        (xal-t9c-raw-check-match (cdr cls) stags tvenv locs tvmap ctx)
+        (let* ((ntv (xal-t9c-raw-tag-pat (at sp 1) stags tvenv))
+               (nloc (xal-t9c-raw-pat-locs (at sp 1) locs))
+               (gr (if (at sp 2) (xal-t9c-raw-check-expr (at sp 3) ntv nloc tvmap ctx) (cons t t))))
+          (if (null (car gr))
+            gr
+            (let ((br (xal-t9c-raw-check-items (at sp 4) ntv nloc tvmap ctx)))
+              (if (null (car br))
+                br
+                (xal-t9c-raw-check-match (cdr cls) stags tvenv locs tvmap ctx)))))))))
+
+;; Walks raw `case` clauses skipping datum key lists.
+(def- xal-t9c-raw-check-case ((cls any) (tvenv (map str any)) (locs (map str bool))
+                              (tvmap (map str any)) (ctx (vec any))) -> (pair bool any)
+  (if (not (pairp cls))
+    (cons t t)
+    (let ((c (car cls)))
+      (if (not (and (pairp c) (xal-proper-list-p c) (pairp (cdr c))))
+        (xal-t9c-raw-check-case (cdr cls) tvenv locs tvmap ctx)
+        (let ((r (xal-t9c-raw-check-items (cdr c) tvenv locs tvmap ctx)))
+          (if (null (car r))
+            r
+            (xal-t9c-raw-check-case (cdr cls) tvenv locs tvmap ctx)))))))
+
+;; Walks raw `cond` clauses checking all test and body forms.
+(def- xal-t9c-raw-check-cond ((cls any) (tvenv (map str any)) (locs (map str bool))
+                              (tvmap (map str any)) (ctx (vec any))) -> (pair bool any)
+  (if (not (pairp cls))
+    (cons t t)
+    (let ((c (car cls)))
+      (if (not (and (pairp c) (xal-proper-list-p c)))
+        (xal-t9c-raw-check-cond (cdr cls) tvenv locs tvmap ctx)
+        (let ((r (xal-t9c-raw-check-items c tvenv locs tvmap ctx)))
+          (if (null (car r))
+            r
+            (xal-t9c-raw-check-cond (cdr cls) tvenv locs tvmap ctx)))))))
+
+;; Checks a non-symbol-headed call, validating direct `((lambda ps ...) args...)` parameter types.
+(def- xal-t9c-raw-check-non-sym ((e any) (tvenv (map str any)) (locs (map str bool))
+                                 (tvmap (map str any)) (ctx (vec any))) -> (pair bool any)
+  (let* ((hd (car e))
+         (is-lam (and (pairp hd) (xal-proper-list-p hd) (fx>= (xal-proper-list-len hd) 3)
+                      (eq (car hd) 'lambda) (xal-proper-list-p (cadr hd))))
+         (lr (if is-lam
+               (xal-t9c-raw-check-pargs "lambda" (xal-t9c-lam-psig (cadr hd) nil) (cdr e) tvenv locs ctx)
+               (cons t t))))
+    (if (null (car lr))
+      lr
+      (xal-t9c-raw-check-items e tvenv locs tvmap ctx))))
+
+;; Pre-substitution caller-TV flow check over one raw expression inside a constrained generic body.
+(def- xal-t9c-raw-check-expr ((e any) (tvenv (map str any)) (locs (map str bool))
+                              (tvmap (map str any)) (ctx (vec any))) -> (pair bool any)
+  (cond
+    ((not (pairp e)) (cons t t))
+    ((not (xal-proper-list-p e)) (cons t t))
+    ((not (symbolp (car e))) (xal-t9c-raw-check-non-sym e tvenv locs tvmap ctx))
+    (t
+     (let ((hn (string-downcase (str (car e)))))
+       (cond
+         ((or (equal hn "quote") (equal hn "quasiquote") (equal hn "__xa_vec_lit")) (cons t t))
+         ((and (or (equal hn "let") (equal hn "let*") (equal hn "par-let"))
+               (fx>= (xal-proper-list-len e) 3) (xal-proper-list-p (cadr e)))
+          (let ((br (xal-t9c-raw-check-binds (cadr e) (equal hn "let*") tvenv tvenv locs locs tvmap ctx)))
+            (if (null (car br))
+              br
+              (xal-t9c-raw-check-items (cddr e) (car (cdr br)) (cdr (cdr br)) tvmap ctx))))
+         ((and (or (equal hn "bind") (equal hn "mv-let"))
+               (fx>= (xal-proper-list-len e) 4) (xal-proper-list-p (cadr e)))
+          (let* ((ps (cadr e))
+                 (prod (nth 2 e))
+                 (vs (if (and (pairp prod) (xal-proper-list-p prod) (eq (car prod) 'values)) (cdr prod) nil))
+                 (ptvs (xal-t9c-tvs-of prod tvenv locs ctx))
+                 (base (xal-t9c-raw-drop-ps ps tvenv))
+                 (ntv (if (null vs)
+                        (xal-t9c-tvs-bind-all ps ptvs base)
+                        (xal-t9c-tvs-bind-vals ps vs tvenv base locs ctx)))
+                 (nloc (xal-t9c-raw-add-locs ps locs))
+                 (pr (xal-t9c-raw-check-expr prod tvenv locs tvmap ctx)))
+            (if (null (car pr))
+              pr
+              (let ((cr (xal-t9c-raw-check-bind-ps ps vs ptvs tvmap tvenv locs ctx)))
+                (if (null (car cr))
+                  cr
+                  (xal-t9c-raw-check-items (cdr (cddr e)) ntv nloc tvmap ctx))))))
+         ((and (equal hn "lambda") (fx>= (xal-proper-list-len e) 3) (xal-proper-list-p (cadr e)))
+          (let* ((rest (cddr e))
+                 (b (if (and (pairp rest) (eq (car rest) '->) (pairp (cdr rest))) (cddr rest) rest)))
+            (xal-t9c-raw-check-items b (xal-t9c-raw-drop-ps (cadr e) tvenv)
+              (xal-t9c-raw-add-locs (cadr e) locs) tvmap ctx)))
+         ((and (equal hn "match") (fx>= (xal-proper-list-len e) 2))
+          (let ((sr (xal-t9c-raw-check-expr (cadr e) tvenv locs tvmap ctx)))
+            (if (null (car sr))
+              sr
+              (xal-t9c-raw-check-match (cddr e) (xal-t9c-tvs-of (cadr e) tvenv locs ctx) tvenv locs tvmap ctx))))
+         ((and (equal hn "case") (fx>= (xal-proper-list-len e) 2))
+          (let ((sr (xal-t9c-raw-check-expr (cadr e) tvenv locs tvmap ctx)))
+            (if (null (car sr))
+              sr
+              (xal-t9c-raw-check-case (cddr e) tvenv locs tvmap ctx))))
+         ((equal hn "cond") (xal-t9c-raw-check-cond (cdr e) tvenv locs tvmap ctx))
+         (t
+          (let ((pr (cond
+                      ((has locs hn) (cons t t))
+                      ((has (at ctx 8) hn) (xal-t9c-raw-check-pargs hn (get (at ctx 8) hn) (cdr e) tvenv locs ctx))
+                      ((and (xal-t9c-operand-op-p hn)
+                            (not (null (xal-t9c-tvs-items (cdr e) tvenv locs ctx nil))))
+                       (cons nil (cat "Trait error: " hn
+                                      " takes a value of a caller type variable inside a constrained generic")))
+                      (t (cons t t)))))
+            (if (null (car pr))
+              pr
+              (xal-t9c-raw-check-items (cdr e) tvenv locs tvmap ctx)))))))))
+
+;; Skips leading contract clauses (`requires`/`ensures`/`decreases`) to locate body expression forms.
+(def- xal-t9c-raw-body-exprs ((es any)) -> any
+  (cond
+    ((not (pairp es)) nil)
+    ((let ((h (xal-t9c-head (car es))))
+       (or (equal h "requires") (equal h "ensures") (equal h "decreases")))
+     (xal-t9c-raw-body-exprs (cdr es)))
+    (t es)))
+
+;; Pre-substitution caller-TV flow and return-type audit of one constrained generic body: refuses caller-TV flows
+;; through `if`/`cond`/`case`/`match`/`and`/`or`/`when`/`let`/`bind`, typed relabels, direct lambdas, and concrete
+;; literal returns at a bare caller type variable.
+(def- xal-t9c-check-generic-raw ((g (vec any)) (tvmap (map str any)) (cctx (vec any))) -> (pair bool any)
+  (let* ((tvenv (xal-t9c-raw-param-tvenv (at g 4) tvmap (map)))
+         (locs (xal-t9c-raw-add-locs (at g 4) (map)))
+         (sig (at g 5))
+         (has-ret (and (pairp sig) (eq (car sig) '->) (pairp (cdr sig))))
+         (raw-ret (if has-ret (cadr sig) nil))
+         (bexprs (xal-t9c-raw-body-exprs (at g 6)))
+         (blast (xal-t9c-raw-last bexprs))
+         (br (xal-t9c-raw-check-items bexprs tvenv locs tvmap cctx)))
+    (if (null (car br))
+      br
+      (let* ((ret-tvs (if has-ret (xal-t9c-ann-tvs raw-ret tvmap nil) nil))
+             (btvs (if (null blast) nil (xal-t9c-tvs-of blast tvenv locs cctx))))
+        (cond
+          ((and has-ret (not (xal-t9c-any-compat-ann-p raw-ret)) (not (null blast))
+                (not (xal-t9c-str-subset-p btvs ret-tvs)))
+           (cons nil (cat "Trait error: return value of generic " (string-downcase (str (at g 1)))
+                          " of a caller type variable does not match its declared return type")))
+          ((and has-ret (not (null blast)) (symbolp raw-ret)
+                (has tvmap (string-downcase (str raw-ret))) (null btvs) (xal-t9c-concrete-lit-p blast))
+           (cons nil (cat "Trait error: concrete return value of generic " (string-downcase (str (at g 1)))
+                          " does not match its declared type variable return type")))
+          (t (cons t t)))))))
+
+;; Round 53/55 T9C negative extraction parity cases (kept in shard so `xal-st-t9c-extract-negs` stays under cap).
+(def- xal-st-t9c-r55-negs () -> (list str)
+  (let ((s (xal-st-t9c-r16-sink)))
+    (list
+      (cat s "(impl (Ord bool) (def cmp ((x bool) (y bool)) -> i64 (if x 1 0))) (def (bad (b Sh)) ((x b)) -> i64 (cmp (fx= (car (list x)) 0) t)) (def top () -> i64 (bad 5))")
+      (cat s "(impl (Ord bool) (def cmp ((x bool) (y bool)) -> i64 (if x 1 0))) (def (bad (b Sh)) ((x b)) -> i64 (cmp (< (car (list x)) 1) t)) (def top () -> i64 (bad 5))")
+      (cat s "(impl (Ord str) (def cmp ((x str) (y str)) -> i64 0)) (def (bad (b Sh)) ((x b)) -> i64 (cmp (cat (car (list x)) \"a\") \"a\")) (def top () -> i64 (bad 5))")
+      (cat s "(def h ((v i64)) -> i64 v) (def (bad (b Sh)) ((x b)) -> i64 (cmp (h (car (list x))) 0)) (def top () -> i64 (bad 5))")
+      (cat s "(struct Box (v i64)) (def (bad (b Sh)) ((x b)) -> i64 (cmp (Box-v (make-Box (car (list x)))) 0)) (def top () -> i64 (bad 5))")
+      (cat s "(struct Box (v i64)) (def (bad (b Sh)) ((x b) (bx Box)) -> i64 (cmp (Box-v (Box-with-v bx (car (list x)))) 0)) (def top ((bx Box)) -> i64 (bad 5 bx))")
+      (cat s "(trait (Ord2 a) (cmp2 ((x a) (k i64)) -> i64)) (impl (Ord2 i64) (def cmp2 ((x i64) (k i64)) -> i64 k)) (def (bad (b Sh)) ((x b)) -> i64 (cmp2 1 x)) (def top () -> i64 (bad 5))")
+      (cat s "(def (gk (a Ord)) ((x a) (k i64)) -> i64 (cmp x x)) (def (bad (b Sh)) ((x b)) -> i64 (gk 1 x)) (def top () -> i64 (bad 5))")
+      (cat s "(def (bad (b Sh)) ((x b)) -> i64 x) (def top () -> i64 (bad 5))")
+      (cat s "(def (bad (b Sh)) ((x b) (c bool)) -> i64 (if c x 0)) (def top () -> i64 (bad 5 t))")
+      (cat s "(def (bad (b Sh)) ((x b) (c bool)) -> i64 (cond (c x) (t 0))) (def top () -> i64 (bad 5 t))")
+      (cat s "(def (bad (b Sh)) ((x b) (k i64)) -> i64 (case k (1 x) (else 0))) (def top () -> i64 (bad 5 1))")
+      (cat s "(def (bad (b Sh)) ((x b)) -> i64 (and t x)) (def top () -> i64 (bad 5))")
+      (cat s "(def (bad (b Sh)) ((x b)) -> i64 (or nil x)) (def top () -> i64 (bad 5))")
+      (cat s "(def (bad (b Sh)) ((x b) (c bool)) -> i64 (if c (progn x) 0)) (def top () -> i64 (bad 5 t))")
+      (cat s "(def (bad (b Sh)) ((x b)) -> i64 ((lambda ((v i64)) v) x)) (def top () -> i64 (bad 5))")
+      (cat s "(def (bad (b Sh)) ((x b)) -> i64 (bind ((u i64) (w i64)) (values x x) u)) (def top () -> i64 (bad 5))")
+      (cat s "(def (bad (b Sh)) ((x b)) -> i64 (mv-let ((u i64) (w i64)) (values x x) u)) (def top () -> i64 (bad 5))")
+      (cat s "(def h ((v i64)) -> i64 v) (def (bad (b Sh)) ((x b)) -> i64 (h (or nil x))) (def top () -> i64 (bad 5))")
+      (cat s "(def h ((v i64)) -> i64 v) (def (bad (b Sh)) ((x b)) -> i64 (bind (u) (values x) (h u))) (def top () -> i64 (bad 5))")
+      (cat s "(def h ((v i64)) -> i64 v) (data (Opt a) (Som (v a)) (Non)) (def (bad (b Sh)) ((x b)) -> i64 (match (Som x) ((Som y) (h y)) (Non 0))) (def top () -> i64 (bad 5))")
+      (cat s "(def h ((v i64)) -> i64 v) (def (bad (b Sh)) ((x b)) -> i64 (h (at (vec x) 0))) (def top () -> i64 (bad 5))")
+      (cat s "(def h ((v i64)) -> i64 v) (def (bad (b Sh)) ((x b)) -> i64 (h (nth 0 (list x)))) (def top () -> i64 (bad 5))")
+      (cat s "(def h ((v i64)) -> i64 v) (def (bad (b Sh)) ((x b)) -> i64 (h (cdr (cons 1 x)))) (def top () -> i64 (bad 5))")
+      (cat s "(def (bad (b Sh)) ((x b)) -> b 0) (def top () -> i64 (bad 5))"))))
+
+;; Round 53/55 T9C positive extraction parity controls: bool nil receiver and `(list any)` concrete parameters.
+(def- xal-st-t9c-r55-poss () -> (list str)
+  (let ((s (xal-st-t9c-r16-sink)))
+    (list
+      (cat s "(impl (Ord bool) (def cmp ((x bool) (y bool)) -> i64 (if x 1 0))) (def (good (b Sh)) ((xs (list b))) -> i64 (cmp (null xs) nil)) (def top ((w (list i64))) -> i64 (good w))")
+      (cat s "(def (gk (a Ord)) ((x a) (k (list any))) -> i64 (cmp x x)) (def (good (b Sh)) ((x b)) -> i64 (gk 1 (list x))) (def top () -> i64 (good 5))")
+      (cat s "(trait (Ord3 a) (cmp3 ((x a) (k (list any))) -> i64)) (impl (Ord3 i64) (def cmp3 ((x i64) (k (list any))) -> i64 0)) (def (good (b Sh)) ((x b)) -> i64 (cmp3 1 (list x))) (def top () -> i64 (good 5))"))))

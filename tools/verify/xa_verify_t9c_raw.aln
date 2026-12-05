@@ -1,0 +1,399 @@
+;;; tools/verify/xa_verify_t9c_raw.aln -- Pre-substitution Wave-T9C soundness audit for alien-verify
+;;; Concatenated before tools/xa_verify.aln into build/xa_verify_all.aln (Makefile VERIFY_MODULES).
+
+;; Declared parameter-type lists of plain defs and struct/data operations, keyed by lowercase name.
+(def xan-t9c-gt-pmap (gt)
+  (at gt 10))
+
+;; True when any element of `xs` satisfies `xan-t9c-any-ann-p`.
+(def xan-t9c-any-list-p (xs)
+  (cond
+    ((not (pairp xs)) nil)
+    ((xan-t9c-any-ann-p (car xs)) t)
+    (t (xan-t9c-any-list-p (cdr xs)))))
+
+;; True for `any` or a container/optional/union annotation whose element slots accept `any`.
+(def xan-t9c-any-ann-p (ann)
+  (cond
+    ((and (symbolp ann) (not (null ann)) (equal (xan-t9c-lc ann) "any")) t)
+    ((not (and (pairp ann) (xan-proper-list-p ann) (symbolp (car ann)) (not (null (car ann))))) nil)
+    (t
+     (let ((h (xan-t9c-lc (car ann)))
+           (n (xan-proper-list-len ann)))
+       (cond
+         ((and (fx= n 2) (or (equal h "list") (equal h "vec") (equal h "pvec") (equal h "?")))
+          (xan-t9c-any-ann-p (nth 1 ann)))
+         ((and (fx= n 3) (equal h "vec") (numberp (nth 2 ann)))
+          (xan-t9c-any-ann-p (nth 1 ann)))
+         ((and (fx= n 3) (or (equal h "pair") (equal h "map")))
+          (and (xan-t9c-any-ann-p (nth 1 ann)) (xan-t9c-any-ann-p (nth 2 ann))))
+         ((equal h "or") (xan-t9c-any-list-p (cdr ann)))
+         (t nil))))))
+
+;; True when every caller type variable in `tvs` appears in `allowed`.
+(def xan-t9c-tvs-subset-p (tvs allowed)
+  (cond
+    ((null tvs) t)
+    ((not (xan-t9c-str-mem-p (car tvs) allowed)) nil)
+    (t (xan-t9c-tvs-subset-p (cdr tvs) allowed))))
+
+;; True when symbol `s` matches one of the type-variable symbols in `gtvs` (case-insensitively).
+(def xan-t9c-sym-mem-lc-p (s gtvs)
+  (let ((slc (xan-t9c-lc s)))
+    (xan-t9c-str-mem-p slc (xan-t9c-tvs-lc gtvs nil))))
+
+;; Lowercase name list of type-variable symbols `gtvs`.
+(def xan-t9c-tvs-lc (gtvs acc)
+  (if (not (pairp gtvs))
+    acc
+    (xan-t9c-tvs-lc (cdr gtvs) (cons (xan-t9c-lc (car gtvs)) acc))))
+
+;; True when `e` is a concrete non-nil literal (int, float, string, or `t`), which cannot inhabit a bare type variable.
+(def xan-t9c-concrete-lit-p (e)
+  (or (numberp e) (stringp e) (eq e t)))
+
+;; True when `arg` is `(if c a b)` where one arm carries a caller TV and the other is a non-nil concrete value,
+;; so gradual typing joins the branches to `any` at a plain def's parameter.
+(def xan-t9c-mixed-if-p (arg tvenv gt)
+  (if (not (and (pairp arg) (xan-proper-list-p arg) (fx= (xan-proper-list-len arg) 4) (eq (car arg) 'if)))
+    nil
+    (let* ((a (nth 2 arg))
+           (b (nth 3 arg))
+           (ta (xan-t9c-tvs-of a tvenv gt))
+           (tb (xan-t9c-tvs-of b tvenv gt)))
+      (or (and (not (null ta)) (null tb) (not (null b)))
+          (and (not (null tb)) (null ta) (not (null a)))))))
+
+;; Builtins whose operands require a concrete numeric or string type and reject a caller type variable.
+(def xan-t9c-operand-op-p (hlc)
+  (or (equal hlc "fx+") (equal hlc "fx-") (equal hlc "fx*") (equal hlc "fxand") (equal hlc "fxor")
+      (equal hlc "fxxor") (equal hlc "fxshl") (equal hlc "fxshr") (equal hlc "fx=") (equal hlc "fx<")
+      (equal hlc "fx>") (equal hlc "fx<=") (equal hlc "fx>=") (equal hlc "+") (equal hlc "-") (equal hlc "*")
+      (equal hlc "<") (equal hlc ">") (equal hlc "<=") (equal hlc ">=") (equal hlc "cat")
+      (equal hlc "string-append") (equal hlc "string-length")))
+
+;; Parameter-type list of one plain def or struct/data field list, preserving each declared type (or nil if untyped).
+(def xan-t9c-pmap-params (ps acc)
+  (if (not (pairp ps))
+    (reverse acc)
+    (xan-t9c-pmap-params (cdr ps) (cons (xan-t9c-param-type (car ps)) acc))))
+
+;; Record struct constructor/accessor/updater parameter types into `acc`.
+(def xan-t9c-pmap-sfields (nlc self fs acc)
+  (if (not (pairp fs))
+    acc
+    (let* ((fd (car fs))
+           (ok (and (pairp fd) (pairp (cdr fd)) (symbolp (car fd)) (not (null (car fd)))))
+           (fnm (if ok (xan-t9c-lc (car fd)) "")))
+      (xan-t9c-pmap-sfields nlc self (cdr fs)
+        (if (not ok)
+          acc
+          (put (put acc (cat nlc "-" fnm) (list self))
+               (cat nlc "-with-" fnm) (list self (nth 1 fd))))))))
+
+;; Record data variant constructor and field-accessor parameter types into `acc`.
+(def xan-t9c-pmap-vfields (vlc self fs acc)
+  (if (not (pairp fs))
+    acc
+    (let* ((fd (car fs))
+           (ok (and (pairp fd) (pairp (cdr fd)) (symbolp (car fd)) (not (null (car fd))))))
+      (xan-t9c-pmap-vfields vlc self (cdr fs)
+        (if (not ok) acc (put acc (cat vlc "-" (xan-t9c-lc (car fd))) (list self)))))))
+
+;; Walk all variants of a `data` declaration into the plain parameter-type table.
+(def xan-t9c-pmap-vars (self vars acc)
+  (if (not (pairp vars))
+    acc
+    (let ((v (car vars)))
+      (xan-t9c-pmap-vars self (cdr vars)
+        (if (and (pairp v) (symbolp (car v)) (not (null (car v))))
+          (let ((vlc (xan-t9c-lc (car v))))
+            (xan-t9c-pmap-vfields vlc self (cdr v) (put acc vlc (xan-t9c-pmap-params (cdr v) nil))))
+          acc)))))
+
+;; Collect declared parameter-type lists of plain (non-parameterized) defs and struct/data operations so a
+;; constrained generic body cannot pass a caller type variable where a concrete parameter type is declared.
+(def xan-t9c-pmap (forms acc)
+  (if (not (pairp forms))
+    acc
+    (let* ((f (car forms))
+           (ok (and (pairp f) (xan-proper-list-p f) (symbolp (car f)) (pairp (cdr f))))
+           (hd (if ok (car f) nil))
+           (hdr (if ok (cadr f) nil)))
+      (cond
+        ((not ok) (xan-t9c-pmap (cdr forms) acc))
+        ((and (xan-def-head-p hd) (symbolp hdr) (not (null hdr)) (not (eq hdr t))
+              (fx>= (xan-proper-list-len f) 4) (xan-proper-list-p (nth 2 f)))
+         (xan-t9c-pmap (cdr forms) (put acc (xan-t9c-lc hdr) (xan-t9c-pmap-params (nth 2 f) nil))))
+        ((and (or (eq hd 'struct) (eq hd 'defstruct)) (symbolp hdr) (not (null hdr)) (not (eq hdr t)))
+         (let ((nlc (xan-t9c-lc hdr)))
+           (xan-t9c-pmap (cdr forms)
+             (xan-t9c-pmap-sfields nlc hdr (cddr f)
+               (put acc (cat "make-" nlc) (xan-t9c-pmap-params (cddr f) nil))))))
+        ((and (eq hd 'data) (symbolp hdr) (not (null hdr)) (not (eq hdr t)))
+         (xan-t9c-pmap (cdr forms) (xan-t9c-pmap-vars hdr (cddr f) acc)))
+        (t (xan-t9c-pmap (cdr forms) acc))))))
+
+;; Record lowercase local binder names from parameter list `ps` into `locs`.
+(def xan-t9c-add-locals (ps locs)
+  (if (not (pairp ps))
+    locs
+    (let* ((p (car ps))
+           (nm (cond
+                 ((and (pairp p) (symbolp (car p)) (not (null (car p)))) (car p))
+                 ((and (symbolp p) (not (null p))) p)
+                 (t nil))))
+      (xan-t9c-add-locals (cdr ps) (if (null nm) locs (put locs (xan-t9c-lc nm) t))))))
+
+;; Record lowercase symbol names from pattern tree `pat` into `locs`.
+(def xan-t9c-add-pat-locals (pat locs)
+  (cond
+    ((and (symbolp pat) (not (null pat)) (not (eq pat t))) (put locs (xan-t9c-lc pat) t))
+    ((pairp pat) (xan-t9c-add-pat-locals (cdr pat) (xan-t9c-add-pat-locals (car pat) locs)))
+    (t locs)))
+
+;; Check arguments of a call to a plain def/lambda/struct/data op against concrete params.
+(def xan-t9c-raw-check-pargs (hn ps args tvenv gt ctx)
+  (cond
+    ((or (null ps) (null args)) (cons t nil))
+    ((and (not (null (car ps))) (not (xan-t9c-any-ann-p (car ps)))
+          (not (null (xan-t9c-tvs-of (car args) tvenv gt)))
+          (not (xan-t9c-mixed-if-p (car args) tvenv gt)))
+     (cons nil (cat "Unconstrained caller type variable passed to concrete parameter of "
+                    (cat hn (cat " in " ctx)))))
+    (t (xan-t9c-raw-check-pargs hn (cdr ps) (cdr args) tvenv gt ctx))))
+
+;; Reject any operand carrying a caller type variable at an operand-typed numeric or string builtin.
+(def xan-t9c-raw-check-op-args (hn args tvenv gt ctx)
+  (cond
+    ((null args) (cons t nil))
+    ((not (null (xan-t9c-tvs-of (car args) tvenv gt)))
+     (cons nil (cat "Unconstrained caller type variable passed to " (cat hn (cat " in " ctx)))))
+    (t (xan-t9c-raw-check-op-args hn (cdr args) tvenv gt ctx))))
+
+;; Check typed binders of `bind` / `mv-let` against their producer values, refusing concrete relabeling.
+(def xan-t9c-raw-check-bind-ps (ps vs ptvs gtvs tvenv gt ctx)
+  (if (not (pairp ps))
+    (cons t nil)
+    (let* ((p (car ps))
+           (typed (and (pairp p) (xan-proper-list-p p) (fx= (xan-proper-list-len p) 2) (symbolp (car p))))
+           (dty (if typed (nth 1 p) nil))
+           (itvs
+             (cond
+               ((null vs) ptvs)
+               ((pairp vs) (xan-t9c-tvs-of (car vs) tvenv gt))
+               (t nil))))
+      (if (and typed (not (xan-t9c-any-ann-p dty))
+               (not (xan-t9c-tvs-subset-p itvs (xan-t9c-ty-tvs dty gtvs nil))))
+        (cons nil (cat "Unconstrained typed bind relabels caller type variable in " ctx))
+        (xan-t9c-raw-check-bind-ps (cdr ps) (if (pairp vs) (cdr vs) nil) ptvs gtvs tvenv gt ctx)))))
+
+;; Walk raw (pre-substitution) let/let*/par-let bindings inside a constrained generic body, refusing typed binders
+;; that relabel a caller type variable to an incompatible type.
+(def xan-t9c-raw-check-binds (bs seq itv ctv iloc cloc gtvs gt ctx)
+  (if (null bs)
+    (cons t (cons ctv cloc))
+    (let ((b (car bs))
+          (ut (if seq ctv itv))
+          (ul (if seq cloc iloc)))
+      (if (not (and (pairp b) (xan-proper-list-p b) (fx= (xan-proper-list-len b) 2)))
+        (xan-t9c-raw-check-binds (cdr bs) seq itv ctv iloc cloc gtvs gt ctx)
+        (let ((ir (xan-t9c-raw-check-expr (nth 1 b) ut ul gtvs gt ctx)))
+          (if (null (car ir))
+            ir
+            (let* ((bv (car b))
+                   (typed (and (pairp bv) (xan-proper-list-p bv) (fx= (xan-proper-list-len bv) 2)
+                               (symbolp (car bv))))
+                   (nm (if typed (car bv) bv))
+                   (dty (if typed (nth 1 bv) nil))
+                   (itvs (xan-t9c-tvs-of (nth 1 b) ut gt)))
+              (if (and typed (not (xan-t9c-any-ann-p dty))
+                       (not (xan-t9c-tvs-subset-p itvs (xan-t9c-ty-tvs dty gtvs nil))))
+                (cons nil (cat "Unconstrained typed let binding relabels caller type variable in " ctx))
+                (let ((ntv (cond
+                             ((not (symbolp nm)) ctv)
+                             ((null itvs) (del ctv (xan-t9c-lc nm)))
+                             (t (put ctv (xan-t9c-lc nm) itvs))))
+                      (nloc (if (symbolp nm) (put cloc (xan-t9c-lc nm) t) cloc)))
+                  (xan-t9c-raw-check-binds (cdr bs) seq itv ntv iloc nloc gtvs gt ctx))))))))))
+
+;; Walk a list of raw expressions inside a constrained generic body.
+(def xan-t9c-raw-check-items (es tvenv locs gtvs gt ctx)
+  (if (null es)
+    (cons t nil)
+    (let ((r (xan-t9c-raw-check-expr (car es) tvenv locs gtvs gt ctx)))
+      (if (null (car r))
+        r
+        (xan-t9c-raw-check-items (cdr es) tvenv locs gtvs gt ctx)))))
+
+;; Walk raw match clauses inside a constrained generic body, tagging pattern binders with the scrutinee's TVs.
+(def xan-t9c-raw-check-match (cls stags tvenv locs gtvs gt ctx)
+  (if (null cls)
+    (cons t nil)
+    (let ((c (car cls)))
+      (if (not (and (pairp c) (xan-proper-list-p c) (pairp (cdr c))))
+        (xan-t9c-raw-check-match (cdr cls) stags tvenv locs gtvs gt ctx)
+        (let ((r (xan-t9c-raw-check-items (cdr c) (xan-t9c-tag-pat (car c) stags tvenv)
+                   (xan-t9c-add-pat-locals (car c) locs) gtvs gt ctx)))
+          (if (null (car r))
+            r
+            (xan-t9c-raw-check-match (cdr cls) stags tvenv locs gtvs gt ctx)))))))
+
+;; Walk raw case clauses inside a constrained generic body, skipping literal keys.
+(def xan-t9c-raw-check-case (cls tvenv locs gtvs gt ctx)
+  (if (null cls)
+    (cons t nil)
+    (let ((c (car cls)))
+      (if (not (and (pairp c) (xan-proper-list-p c) (pairp (cdr c))))
+        (xan-t9c-raw-check-case (cdr cls) tvenv locs gtvs gt ctx)
+        (let ((r (xan-t9c-raw-check-items (cdr c) tvenv locs gtvs gt ctx)))
+          (if (null (car r))
+            r
+            (xan-t9c-raw-check-case (cdr cls) tvenv locs gtvs gt ctx)))))))
+
+;; Check a direct lambda call `((lambda ps ...) args...)` or ordinary non-symbol-headed form.
+(def xan-t9c-raw-check-non-sym (e tvenv locs gtvs gt ctx)
+  (let* ((hd (car e))
+         (is-lam (and (pairp hd) (xan-proper-list-p hd) (fx>= (xan-proper-list-len hd) 3)
+                      (eq (car hd) 'lambda) (xan-proper-list-p (cadr hd))))
+         (lr (if is-lam
+               (xan-t9c-raw-check-pargs "lambda" (xan-t9c-pmap-params (cadr hd) nil) (cdr e) tvenv gt ctx)
+               (cons t nil))))
+    (if (null (car lr))
+      lr
+      (xan-t9c-raw-check-items e tvenv locs gtvs gt ctx))))
+
+;; Pre-substitution audit of one raw expression inside a constrained generic body: refuses typed let/bind
+;; relabeling, operand-typed builtin misuse, and concrete-parameter calls on caller type variables.
+(def xan-t9c-raw-check-expr (e tvenv locs gtvs gt ctx)
+  (cond
+    ((not (pairp e)) (cons t nil))
+    ((not (xan-proper-list-p e)) (cons t nil))
+    ((not (symbolp (car e))) (xan-t9c-raw-check-non-sym e tvenv locs gtvs gt ctx))
+    ((or (eq (car e) 'quote) (eq (car e) '__xa_vec_lit) (eq (car e) '__xan_float)) (cons t nil))
+    ((and (or (eq (car e) 'let) (eq (car e) 'let*) (eq (car e) 'par-let))
+          (fx>= (xan-proper-list-len e) 3) (xan-proper-list-p (cadr e)))
+     (let ((br (xan-t9c-raw-check-binds (cadr e) (eq (car e) 'let*) tvenv tvenv locs locs gtvs gt ctx)))
+       (if (null (car br))
+         br
+         (xan-t9c-raw-check-items (cddr e) (car (cdr br)) (cdr (cdr br)) gtvs gt ctx))))
+    ((and (or (eq (car e) 'bind) (eq (car e) 'mv-let))
+          (fx>= (xan-proper-list-len e) 4) (xan-proper-list-p (cadr e)))
+     (let* ((ps (cadr e))
+            (prod (nth 2 e))
+            (vs (if (and (pairp prod) (xan-proper-list-p prod) (eq (car prod) 'values)) (cdr prod) nil))
+            (ptvs (xan-t9c-tvs-of prod tvenv gt))
+            (base (xan-t9c-drop-params ps tvenv))
+            (ntv (if (null vs)
+                   (xan-t9c-tvs-bind-all ps ptvs base)
+                   (xan-t9c-tvs-bind-vals ps vs tvenv base gt)))
+            (nloc (xan-t9c-add-locals ps locs))
+            (pr (xan-t9c-raw-check-expr prod tvenv locs gtvs gt ctx)))
+       (if (null (car pr))
+         pr
+         (let ((cr (xan-t9c-raw-check-bind-ps ps vs ptvs gtvs tvenv gt ctx)))
+           (if (null (car cr))
+             cr
+             (xan-t9c-raw-check-items (cdr (cddr e)) ntv nloc gtvs gt ctx))))))
+    ((and (eq (car e) 'lambda) (fx>= (xan-proper-list-len e) 3) (xan-proper-list-p (cadr e)))
+     (xan-t9c-raw-check-items (cddr e) (xan-t9c-drop-params (cadr e) tvenv)
+       (xan-t9c-add-locals (cadr e) locs) gtvs gt ctx))
+    ((and (or (eq (car e) 'match) (eq (car e) 'recv-match)) (fx>= (xan-proper-list-len e) 2))
+     (let ((sr (xan-t9c-raw-check-expr (cadr e) tvenv locs gtvs gt ctx)))
+       (if (null (car sr))
+         sr
+         (xan-t9c-raw-check-match (cddr e) (if (eq (car e) 'match) (xan-t9c-tvs-of (cadr e) tvenv gt) nil)
+           tvenv locs gtvs gt ctx))))
+    ((and (eq (car e) 'case) (fx>= (xan-proper-list-len e) 2))
+     (let ((sr (xan-t9c-raw-check-expr (cadr e) tvenv locs gtvs gt ctx)))
+       (if (null (car sr))
+         sr
+         (xan-t9c-raw-check-case (cddr e) tvenv locs gtvs gt ctx))))
+    (t
+     (let* ((hlc (xan-t9c-lc (car e)))
+            (pr (cond
+                  ((has locs hlc) (cons t nil))
+                  ((has (xan-t9c-gt-pmap gt) hlc)
+                   (xan-t9c-raw-check-pargs hlc (get (xan-t9c-gt-pmap gt) hlc) (cdr e) tvenv gt ctx))
+                  ((xan-t9c-operand-op-p hlc)
+                   (xan-t9c-raw-check-op-args hlc (cdr e) tvenv gt ctx))
+                  (t (cons t nil)))))
+       (if (null (car pr))
+         pr
+         (xan-t9c-raw-check-items (cdr e) tvenv locs gtvs gt ctx))))))
+
+;; Skip leading capability and contract clauses in a def tail to locate the body expression forms.
+(def xan-t9c-body-exprs (es)
+  (cond
+    ((null es) nil)
+    ((let ((e (car es)))
+       (or (and (symbolp e) (xan-sym-bang-p e))
+           (and (pairp e) (xan-proper-list-p e) (symbolp (car e))
+                (or (xan-sym-bang-p (car e))
+                    (let ((h (xan-t9c-lc (car e))))
+                      (or (equal h "requires") (equal h "ensures") (equal h "decreases")))))))
+     (xan-t9c-body-exprs (cdr es)))
+    (t es)))
+
+;; Caller TVs of a generic's return expression `e`: a call to a plain def whose declared return type in `rmap`
+;; is concrete (not `any`) produces that concrete type (its arguments were already audited by `xan-t9c-raw-check-expr`).
+(def xan-t9c-ret-tvs-of (e tvenv locs gt)
+  (if (and (pairp e) (xan-proper-list-p e) (symbolp (car e)) (not (null (car e))))
+    (let* ((hlc (xan-t9c-lc (car e)))
+           (rty (get-or (xan-t9c-gt-rmap gt) hlc nil)))
+      (if (and (not (has locs hlc)) (has (xan-t9c-gt-pmap gt) hlc)
+               (not (null rty)) (not (xan-t9c-any-ann-p rty)))
+        nil
+        (xan-t9c-tvs-of e tvenv gt)))
+    (xan-t9c-tvs-of e tvenv gt)))
+
+;; Pre-substitution type-variable check of one constrained generic before monomorphization: refuses typed let/bind
+;; relabeling, concrete-parameter plain calls, and return values of an incompatible caller type variable.
+(def xan-t9c-check-generic-raw (g gt)
+  (let* ((gtvs (at g 2))
+         (tvenv (xan-t9c-param-tvenv (at g 5) gtvs (map)))
+         (locs (xan-t9c-add-locals (at g 5) (map)))
+         (tail (at g 6))
+         (has-ret (and (pairp tail) (xan-arrow-sym-p (car tail)) (pairp (cdr tail))))
+         (raw-ret (if has-ret (cadr tail) nil))
+         (rest (if has-ret (cddr tail) tail))
+         (bexprs (xan-t9c-body-exprs rest))
+         (blast (xan-t9c-last-expr bexprs))
+         (gret (xan-t9c-gret g (xan-t9c-gt-mts gt)))
+         (ret-tvs (xan-t9c-ty-tvs (if (null gret) raw-ret gret) gtvs nil))
+         (ctx (cat "constrained generic " (str (at g 1))))
+         (br (xan-t9c-raw-check-items bexprs tvenv locs gtvs gt ctx)))
+    (if (null (car br))
+      br
+      (let ((btvs (if (null blast) nil (xan-t9c-ret-tvs-of blast tvenv locs gt))))
+        (cond
+          ((and has-ret (not (xan-t9c-any-ann-p raw-ret)) (not (null blast))
+                (not (xan-t9c-tvs-subset-p btvs ret-tvs)))
+           (cons nil (cat "Unconstrained return value of caller type variable in " ctx)))
+          ((and has-ret (not (null blast)) (symbolp raw-ret) (xan-t9c-sym-mem-lc-p raw-ret gtvs)
+                (null btvs) (xan-t9c-concrete-lit-p blast))
+           (cons nil (cat "Unconstrained concrete return value at caller type variable in " ctx)))
+          (t (cons t nil)))))))
+
+;; Round 53/55 T9C soundness negative cases for alien-verify self-test (kept in shard under file/fn ratchet caps).
+(def xan-st-t9c-r55-launder-srcs (sink)
+  (list
+    (cat sink " (trait (Ord2 a) (cmp2 ((x a) (k i64)) -> i64))"
+         " (impl (Ord2 i64) (def cmp2 ((x i64) (k i64)) -> i64 k))"
+         " (def (bad (b Sh)) ((x b)) -> i64 (cmp2 1 x)) (def top () -> i64 (bad 5))")
+    (cat sink " (def (gk (a Ord)) ((x a) (k i64)) -> i64 (cmp x x))"
+         " (def (bad (b Sh)) ((x b)) -> i64 (gk 1 x)) (def top () -> i64 (bad 5))")
+    (cat sink " (def h ((v i64)) -> i64 v) (def (bad (b Sh)) ((x b)) -> i64 (h x))"
+         " (def top () -> i64 (bad 5))")
+    (cat sink " (def (bad (b Sh)) ((x b)) -> i64 (let (((u i64) x)) u))"
+         " (def top () -> i64 (bad 5))")
+    (cat sink " (def (bad (b Sh)) ((x b)) -> i64 x) (def top () -> i64 (bad 5))")
+    (cat sink " (def (bad (b Sh)) ((x b) (c bool)) -> i64 (if c x 0)) (def top () -> i64 (bad 5 t))")
+    (cat sink " (def (bad (b Sh)) ((x b)) -> b 0) (def top () -> i64 (bad 5))")
+    (cat sink " (def (bad (b Sh)) ((x b)) -> i64 (if (fx< x 1) 1 0)) (def top () -> i64 (bad 5))")))
+
+;; Round 55 T9C positive controls for alien-verify self-test (`N_h_if` gradual join control).
+(def xan-st-t9c-r55-ok-srcs (sink)
+  (list
+    (cat sink " (def h ((v i64)) -> i64 v)"
+         " (def (good (b Sh)) ((x b) (c bool)) -> i64 (h (if c x 0))) (def top () -> i64 (good 5 t))")))
