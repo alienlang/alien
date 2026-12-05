@@ -654,8 +654,37 @@
   (def t-transpose ((t Tensor) (d0 i64) (d1 i64)) -> Tensor
     (let* ((res (unwrap-shape-res "t-transpose" (sh/shape-transpose (tensor-shape t) (tensor-strides t) d0 d1)))
            (ns (car res))
-           (nst (car (cdr res))))
-      (make-view-tensor 'transpose t ns nst (tensor-offset t) (list d0 d1))))
+           (nst (car (cdr res)))
+           (undo (transpose-inverse-source t d0 d1 ns nst)))
+      (if (null undo)
+        (make-view-tensor 'transpose t ns nst (tensor-offset t) (list d0 d1))
+        undo)))
+
+  ;; Normalizes a possibly negative axis against rank.
+  (def- norm-axis ((d i64) (rank i64)) -> i64
+    (if (fx< d 0) (fx+ d rank) d))
+
+  ;; Returns src when t is transpose(src) over the same axis pair, so transposing it back yields
+  ;; src itself (same shape, strides, offset and storage) instead of a double-transpose view
+  ;; that lowering would materialize; nil otherwise.
+  (def- transpose-inverse-source ((t Tensor) (d0 i64) (d1 i64) (ns (list i64)) (nst (list i64))) -> (? Tensor)
+    (let ((node (tensor-node t)))
+      (if (and (pairp node) (eq (car node) 'op) (eq (cadr node) 'transpose))
+        (let* ((src (car (at node 2)))
+               (attrs (at node 3))
+               (rank (length ns))
+               (a0 (norm-axis d0 rank))
+               (a1 (norm-axis d1 rank))
+               (e0 (norm-axis (car attrs) rank))
+               (e1 (norm-axis (cadr attrs) rank)))
+          (if (and (or (and (fx= a0 e0) (fx= a1 e1)) (and (fx= a0 e1) (fx= a1 e0)))
+                   (eq (tensor-storage t) (tensor-storage src))
+                   (fx= (tensor-offset t) (tensor-offset src))
+                   (equal ns (tensor-shape src))
+                   (equal nst (tensor-strides src)))
+            src
+            nil))
+        nil)))
 
   ;; Permutes the dimensions of a Tensor according to order as a zero-copy view.
   (def t-permute ((t Tensor) (order (list i64))) -> Tensor
