@@ -688,6 +688,7 @@
     ((equal name "ffi-depth")      '(70040 nil))
     ((equal name "ffi-host-gs")    '(70032 nil))
     ((equal name "ffi-last-err")   '(70048 nil))
+    ((equal name "ffi-nursery-reserve-end") '(70088 nil))
     ((equal name "ffi-saved-fp")   '(70056 nil))
     ((equal name "ffi-saved-hl")   '(70024 nil))
     ((equal name "ffi-saved-hp")   '(70016 nil))

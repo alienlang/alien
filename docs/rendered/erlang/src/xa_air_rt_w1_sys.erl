@@ -1283,8 +1283,28 @@ xa_air_rt_w1s_gc_arena_routines() ->
                     [ns, i64, ['tc-load', 'nursery-start']],
                     [ne, i64, ['tc-load', 'nursery-end']],
                     [step, i64, ['tc-load', 'nursery-size']],
-                    [rb, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_nur_rsv_base"]], 0]],
-                    [re, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_nur_rsv_end"]], 0]]
+                    [lib_end, i64, ['tc-load', 'ffi-nursery-reserve-end']],
+                    [lib_match, i64, ['if', ['and', ['!=', ns, 0], ['==', lib_end, ['+', ns, 16777216]]], 1, 0]],
+                    [
+                        rb,
+                        i64,
+                        [
+                            'if',
+                            ['!=', lib_match, 0],
+                            ns,
+                            ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_nur_rsv_base"]], 0]
+                        ]
+                    ],
+                    [
+                        re,
+                        i64,
+                        [
+                            'if',
+                            ['!=', lib_match, 0],
+                            lib_end,
+                            ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_nur_rsv_end"]], 0]
+                        ]
+                    ]
                 ],
                 [
                     'if',
@@ -1319,8 +1339,20 @@ xa_air_rt_w1s_gc_arena_routines() ->
             [attrs, noguard],
             [
                 'let',
-                [[rb, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_nur_rsv_base"]], 0]]],
-                ['if', ['or', ['==', rb, 0], ['!=', ns, rb], ['==', ['tc-load', sandbox], 2]], [ret, ne]],
+                [
+                    [rb, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_nur_rsv_base"]], 0]],
+                    [lib_end, i64, ['tc-load', 'ffi-nursery-reserve-end']]
+                ],
+                [
+                    'if',
+                    [
+                        'or',
+                        ['==', ns, 0],
+                        ['and', ['!=', ns, rb], ['!=', lib_end, ['+', ns, 16777216]]],
+                        ['==', ['tc-load', sandbox], 2]
+                    ],
+                    [ret, ne]
+                ],
                 ['let', [[se, i64, ['+', ns, ['tc-load', 'nursery-size']]]], [ret, ['if', ['u<', se, ne], se, ne]]]
             ]
         ],
@@ -1353,6 +1385,11 @@ xa_air_rt_w1s_gc_arena_routines() ->
             '->',
             nil,
             [attrs, noguard],
+            [
+                'if',
+                ['and', ['!=', ns, 0], ['==', ['tc-load', 'ffi-nursery-reserve-end'], ['+', ns, 16777216]]],
+                [progn, ['tc-store', 'ffi-nursery-reserve-end', 0], ['sys-void', munmap, ns, 16777216], [ret]]
+            ],
             [
                 'let*',
                 [

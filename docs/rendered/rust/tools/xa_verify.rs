@@ -1660,9 +1660,18 @@ pub fn xan_pure_builtin_p(op: Val) -> Val {
     }
 }
 
-/// Return true if a symbol is any reserved special form, pure builtin, or impure builtin.
+/// Reserve the native byte primitives without treating them as proved or exempting their range checks.
 pub fn xan_reserved_op_p(sym_2: Val) -> Val {
-    al_or(xan_special_head_p(sym_2), || al_or(xan_pure_builtin_p(sym_2), || xan_impure_op_p(sym_2)))
+    al_or(
+        xan_special_head_p(sym_2),
+        || al_or(
+            xan_pure_builtin_p(sym_2),
+            || al_or(
+                xan_impure_op_p(sym_2),
+                || (al_eq(sym_2, sym("bytes-find-non-ascii")) || al_eq(sym_2, sym("u8-vec-copy-str")))
+            )
+        )
+    )
 }
 
 /// Module name validation & flattening

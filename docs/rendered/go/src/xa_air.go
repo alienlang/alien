@@ -1357,6 +1357,8 @@ func xaAirTcSlotInfoLo(name any) any {
 		return []any{70032, nil}
 	} else if alEqual(name, "ffi-last-err") {
 		return []any{70048, nil}
+	} else if alEqual(name, "ffi-nursery-reserve-end") {
+		return []any{70088, nil}
 	} else if alEqual(name, "ffi-saved-fp") {
 		return []any{70056, nil}
 	} else if alEqual(name, "ffi-saved-hl") {

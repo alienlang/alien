@@ -9574,7 +9574,10 @@ def xa_be_a64_rt_nogc_p(rt_name: str) -> bool:
             al_equal(rt_name, "rt_b_char_code_at") or
             (
                 al_equal(rt_name, "rt_b_string_eq_at") or
-                (al_equal(rt_name, "rt_b_bytes_u32_at") or al_equal(rt_name, "rt_val_to_raw_i64"))
+                (
+                    al_equal(rt_name, "rt_b_bytes_u32_at") or
+                    (al_equal(rt_name, "rt_val_to_raw_i64") or al_equal(rt_name, "rt_w1d_in_nursery"))
+                )
             )
         )
     elif al_equal(__xar_case_k, 18):
@@ -9605,6 +9608,8 @@ def xa_be_a64_rt_nogc_p(rt_name: str) -> bool:
         return al_equal(rt_name, "rt_sha256_blocks_shani")
     elif al_equal(__xar_case_k, 24):
         return al_equal(rt_name, "rt_arena_unwind_to_depth")
+    elif al_equal(__xar_case_k, 25):
+        return al_equal(rt_name, "rt_b_bytes_find_non_ascii")
     else:
         return None
 
@@ -9894,6 +9899,7 @@ def xa_be_a64_rt_fixed_arity_1(rt_name):
         elif (al_equal(rt_name, "rt_b_bytes_i64_at") or
             al_equal(rt_name, "rt_b_bytes_u32_at") or
             al_equal(rt_name, "rt_b_bytes_u64_at") or
+            al_equal(rt_name, "rt_b_bytes_find_non_ascii") or
             al_equal(rt_name, "rt_b_char_code_at") or
             al_equal(rt_name, "rt_b_f32_vec_make") or
             al_equal(rt_name, "rt_b_i32_vec_make") or

@@ -6483,6 +6483,16 @@ func xaAirRtPalLibRoutines() any {
 							0,
 						},
 					},
+					[]any{
+						alSym("re"),
+						alSym("i64"),
+						[]any{
+							alSym("load"),
+							alSym("i64"),
+							[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 70088}},
+							0,
+						},
+					},
 				},
 				[]any{
 					alSym("if"),
@@ -6495,7 +6505,16 @@ func xaAirRtPalLibRoutines() any {
 						alSym("call-void"),
 						"rt_pal_munmap_raw",
 						alSym("ns"),
-						[]any{alSym("-"), alSym("ne"), alSym("ns")},
+						[]any{
+							alSym("-"),
+							[]any{
+								alSym("if"),
+								[]any{alSym("=="), []any{alSym("+"), alSym("ns"), 16777216}, alSym("re")},
+								alSym("re"),
+								alSym("ne"),
+							},
+							alSym("ns"),
+						},
 					},
 				},
 			},
@@ -6553,7 +6572,35 @@ func xaAirRtPalLibRoutines() any {
 				},
 				[]any{
 					alSym("let"),
-					[]any{[]any{alSym("nur"), alSym("i64"), []any{alSym("call"), "rt_pal_mmap_anon_raw", 4194304}}},
+					[]any{[]any{alSym("nur"), alSym("i64"), 0}},
+					[]any{
+						alSym("impl"),
+						[]any{alSym("windows"), []any{alSym("set!"), alSym("nur"), 0}},
+						[]any{
+							alSym("portable"),
+							[]any{alSym("set!"), alSym("nur"), []any{alSym("call"), "rt_pal_mmap_anon_raw", 16777216}},
+							[]any{
+								alSym("if"),
+								[]any{
+									alSym("and"),
+									[]any{alSym(">"), alSym("nur"), 0},
+									[]any{alSym("u<="), alSym("nur"), -4096},
+								},
+								[]any{
+									alSym("store"),
+									alSym("i64"),
+									[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 70088}},
+									0,
+									[]any{alSym("+"), alSym("nur"), 16777216},
+								},
+							},
+						},
+					},
+					[]any{
+						alSym("if"),
+						[]any{alSym("or"), []any{alSym("<="), alSym("nur"), 0}, []any{alSym("u>"), alSym("nur"), -4096}},
+						[]any{alSym("set!"), alSym("nur"), []any{alSym("call"), "rt_pal_mmap_anon_raw", 4194304}},
+					},
 					[]any{
 						alSym("if"),
 						[]any{alSym("or"), []any{alSym("<="), alSym("nur"), 0}, []any{alSym("u>"), alSym("nur"), -4096}},

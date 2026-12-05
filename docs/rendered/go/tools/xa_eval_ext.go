@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1210 fns, 0 structs | 147 effectful]
+// [Alien pure view (go) | 1212 fns, 0 structs | 147 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=2, io=9
 package alien
 
@@ -22590,6 +22590,18 @@ func xaeBBytesFindByte(args any, genv any) any {
 	}
 }
 
+// Mirror the runtime's checked start offset and end-of-string sentinel.
+func xaeBBytesFindNonAscii(args any, genv any) any {
+	xaeArity2(args, "bytes-find-non-ascii")
+	s := xaeExpectStr(alHead(args), "bytes-find-non-ascii")
+	i := xaeExpectCidx(alHead(alTail(args)), "bytes-find-non-ascii")
+	if ((i < 0) || (i > alLen(s))) {
+		return xaeRaise("Index out of bounds")
+	} else {
+		return bytesFindNonAscii(s, i)
+	}
+}
+
 func init() {
 	xaeDefBBytesAt(xaeBBytesI64At, "bytes-i64-at", 8, bytesI64At)
 }
@@ -23118,6 +23130,19 @@ func init() {
 	xaeDefBSet(xaeBU8VecSet, "u8-vec-set", u8vec, u8, u8VecLen, u8VecSet)
 }
 
+// Copy string bytes with the same bounds and persistent semantics as compiled code.
+func xaeBU8VecCopyStr(args any, genv any) any {
+	xaeArity3(args, "u8-vec-copy-str")
+	v := xaeExpectU8vec(alHead(args), "u8-vec-copy-str")
+	s := xaeExpectStr(nth(2, args), "u8-vec-copy-str")
+	i := xaeExpectCidx(alHead(alTail(args)), "u8-vec-copy-str")
+	if ((i < 0) || (i > (alLen(v) - alLen(s)))) {
+		return xaeRaise("Index out of bounds")
+	} else {
+		return u8VecCopyStr(v, i, s)
+	}
+}
+
 // Builtin handler for u8-vec-find checking target byte range and start offset in 0..len before scanning.
 func xaeBU8VecFind(args any, genv any) any {
 	xaeArity3(args, "u8-vec-find")
@@ -23590,6 +23615,8 @@ func xaeDispatchPure2(bname any, argVals any, genv any) any {
 		return xaeBBytesScanAtom(argVals, genv)
 	case alSym("bytes-find-byte"):
 		return xaeBBytesFindByte(argVals, genv)
+	case alSym("bytes-find-non-ascii"):
+		return xaeBBytesFindNonAscii(argVals, genv)
 	case alSym("bytes-i64-at"):
 		return xaeBBytesI64At(argVals, genv)
 	case alSym("slice"):
@@ -23696,6 +23723,8 @@ func xaeDispatchPure2(bname any, argVals any, genv any) any {
 		return xaeBU8VecRef(argVals, genv)
 	case alSym("u8-vec-set"):
 		return xaeBU8VecSet(argVals, genv)
+	case alSym("u8-vec-copy-str"):
+		return xaeBU8VecCopyStr(argVals, genv)
 	case alSym("u8-vec-find"):
 		return xaeBU8VecFind(argVals, genv)
 	case alSym("u8-vec-sum"):
@@ -24283,6 +24312,7 @@ func xaeMakeEnvEx(isChild bool) []any {
 			alSym("bytes-skip-ws"),
 			alSym("bytes-scan-atom"),
 			alSym("bytes-find-byte"),
+			alSym("bytes-find-non-ascii"),
 			alSym("bytes-i64-at"),
 			alSym("slice"),
 			alSym("slicep"),
@@ -24336,6 +24366,7 @@ func xaeMakeEnvEx(isChild bool) []any {
 			alSym("u8-vec-len"),
 			alSym("u8-vec-ref"),
 			alSym("u8-vec-set"),
+			alSym("u8-vec-copy-str"),
 			alSym("u8-vec-find"),
 			alSym("u8-vec-sum"),
 			alSym("f64"),

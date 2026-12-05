@@ -2123,9 +2123,18 @@ export function xanPureBuiltinP(op: unknown): unknown {
   }
 }
 
-/** Return true if a symbol is any reserved special form, pure builtin, or impure builtin. */
+/** Reserve the native byte primitives without treating them as proved or exempting their range checks. */
 export function xanReservedOpP(sym_2: unknown): unknown {
-  return al_or(xanSpecialHeadP(sym_2), () => al_or(xanPureBuiltinP(sym_2), () => xanImpureOpP(sym_2)));
+  return al_or(
+    xanSpecialHeadP(sym_2),
+    () => al_or(
+      xanPureBuiltinP(sym_2),
+      () => al_or(
+        xanImpureOpP(sym_2),
+        () => (al_eq(sym_2, sym("bytes-find-non-ascii")) || al_eq(sym_2, sym("u8-vec-copy-str")))
+      )
+    )
+  );
 }
 
 /**

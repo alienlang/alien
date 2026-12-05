@@ -1046,6 +1046,8 @@ func xaBuiltinInfoB(name any) any {
 		return []any{2, "rt_b_bytes_scan_atom", "rt_clo_bytes_scan_atom"}
 	} else if alEqual(name, "bytes-find-byte") {
 		return []any{3, "rt_b_bytes_find_byte", "rt_clo_bytes_find_byte"}
+	} else if alEqual(name, "bytes-find-non-ascii") {
+		return []any{2, "rt_b_bytes_find_non_ascii", "rt_clo_bytes_find_non_ascii"}
 	} else if alEqual(name, "bytes-i64-at") {
 		return []any{2, "rt_b_bytes_i64_at", "rt_clo_bytes_i64_at"}
 	} else {
@@ -1609,6 +1611,8 @@ func xaBuiltinInfoU8(name any) any {
 		return []any{2, "rt_b_u8_vec_ref", "rt_clo_u8_vec_ref"}
 	} else if alEqual(name, "u8-vec-set") {
 		return []any{3, "rt_b_u8_vec_set", "rt_clo_u8_vec_set"}
+	} else if alEqual(name, "u8-vec-copy-str") {
+		return []any{3, "rt_b_u8_vec_copy_str", "rt_clo_u8_vec_copy_str"}
 	} else if alEqual(name, "u8-vec-find") {
 		return []any{3, "rt_b_u8_vec_find", "rt_clo_u8_vec_find"}
 	} else if alEqual(name, "u8-vec-sum") {
@@ -27467,6 +27471,14 @@ func xaTypBuiltinVec3Arg(hn any, argc any, idx any) any {
 		}
 	} else if (alEqual(argc, 2) && alEqual(hn, "u8-vec-make")) {
 		return 1
+	} else if (alEqual(argc, 3) && alEqual(hn, "u8-vec-copy-str")) {
+		if alEqual(idx, 0) {
+			return "u8-vec"
+		} else if alEqual(idx, 1) {
+			return 1
+		} else {
+			return "str"
+		}
 	} else {
 		return nil
 	}
@@ -61672,7 +61684,7 @@ func xaUqUpdResultBase(hn any, vbase any) any {
 		return "f32-vec"
 	} else if alEqual(hn, "i32-vec-set") {
 		return "i32-vec"
-	} else if alEqual(hn, "u8-vec-set") {
+	} else if alTruthy(xaStrIn(hn, "u8-vec-set", "u8-vec-copy-str")) {
 		return "u8-vec"
 	} else if alEqual(hn, "vec-set") {
 		return "vec"
@@ -61696,6 +61708,7 @@ func xaUqUpdTargetIdx(hn any, argc any) any {
 				alEqual(hn, "f32-vec-set") ||
 				alEqual(hn, "i32-vec-set") ||
 				alEqual(hn, "u8-vec-set") ||
+				alEqual(hn, "u8-vec-copy-str") ||
 				alEqual(hn, "map-put"))) ||
 		(alEqual(argc, 2) && (alEqual(hn, "map-del") || alEqual(hn, "del")))) {
 		return 0

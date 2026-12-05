@@ -1266,6 +1266,8 @@ export function xaAirTcSlotInfoLo(name: unknown): unknown {
     return [70032n, null];
   } else if (al_equal(name, "ffi-last-err")) {
     return [70048n, null];
+  } else if (al_equal(name, "ffi-nursery-reserve-end")) {
+    return [70088n, null];
   } else if (al_equal(name, "ffi-saved-fp")) {
     return [70056n, null];
   } else if (al_equal(name, "ffi-saved-hl")) {

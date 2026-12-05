@@ -7279,7 +7279,8 @@
             (equal rt-name "rt_b_u8_vec_find") (equal rt-name "rt_b_map_get_raw") (equal rt-name "rt_b_map_has_raw")
             (equal rt-name "rt_arena_exit_mv")))
     (17 (or (equal rt-name "rt_b_char_code_at") (equal rt-name "rt_b_string_eq_at")
-            (equal rt-name "rt_b_bytes_u32_at") (equal rt-name "rt_val_to_raw_i64")))
+            (equal rt-name "rt_b_bytes_u32_at") (equal rt-name "rt_val_to_raw_i64")
+            (equal rt-name "rt_w1d_in_nursery")))
     (18 (or (equal rt-name "rt_b_string_length") (equal rt-name "rt_b_bytes_skip_ws")
             (equal rt-name "rt_arena_unwind_to") (equal rt-name "rt_b_recv_deadline")))
     (19 (or (equal rt-name "rt_b_recv_stash_put") (equal rt-name "rt_b_shm_ring_close")))
@@ -7288,6 +7289,7 @@
             (equal rt-name "rt_b_recv_stash_take") (equal rt-name "rt_b_shm_ring_attach")))
     (22 (equal rt-name "rt_sha256_blocks_shani"))
     (24 (equal rt-name "rt_arena_unwind_to_depth"))
+    (25 (equal rt-name "rt_b_bytes_find_non_ascii"))
     (else nil)))
 
 ;; Length-bucketed O(1) lookup table for all fixed-arity AArch64 runtime helpers (0, 1, 2, 3, 4, or 7 args; -1 if unknown).
@@ -7433,6 +7435,7 @@
             (equal rt-name "rt_val_to_raw_i64"))
         1)
        ((or (equal rt-name "rt_b_bytes_i64_at") (equal rt-name "rt_b_bytes_u32_at") (equal rt-name "rt_b_bytes_u64_at")
+            (equal rt-name "rt_b_bytes_find_non_ascii")
             (equal rt-name "rt_b_char_code_at") (equal rt-name "rt_b_f32_vec_make") (equal rt-name "rt_b_i32_vec_make")
             (equal rt-name "rt_b_i64_vec_make"))
         2)

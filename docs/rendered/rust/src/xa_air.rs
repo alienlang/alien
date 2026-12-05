@@ -1206,6 +1206,8 @@ pub fn xa_air_tc_slot_info_lo(name: Val) -> Val {
         vec![70032, None]
     } else if (name == "ffi-last-err") {
         vec![70048, None]
+    } else if (name == "ffi-nursery-reserve-end") {
+        vec![70088, None]
     } else if (name == "ffi-saved-fp") {
         vec![70056, None]
     } else if (name == "ffi-saved-hl") {

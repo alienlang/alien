@@ -1813,9 +1813,10 @@
         (if (and (!= as 0) (u> ae as))
           (call-void "rt_pal_munmap_raw" as (- ae as))))
       (let ((ns i64 (load i64 (i64->ptr (+ tc 16)) 0))
-            (ne i64 (load i64 (i64->ptr (+ tc 24)) 0)))
+            (ne i64 (load i64 (i64->ptr (+ tc 24)) 0))
+            (re i64 (load i64 (i64->ptr (+ tc 70088)) 0)))
         (if (and (!= ns 0) (u> ne ns))
-          (call-void "rt_pal_munmap_raw" ns (- ne ns))))
+          (call-void "rt_pal_munmap_raw" ns (- (if (== (+ ns 16777216) re) re ne) ns))))
       ;; Unmap TC last via call.ext.raw munmap (131072 bytes = 128 KiB TC); zero tc accesses after this point.
       (call-void "rt_pal_munmap_raw" tc 131072))
 
@@ -1833,13 +1834,22 @@
             (if (> c 0) (store i64 cp 0 (- c 1))))
           (call-void "rt_lib_lock_release"))))
 
-    ;; Allocate and initialize a fresh 128 KiB TC + 4 MiB nursery for a --lib thread (no-TC, host gs:/x28). Returns tc or 0.
+    ;; Allocate a --lib thread's nursery with a 4 MiB soft limit. On Unix, retain at most 16 MiB of mapped backing
+    ;; for arena growth; fall back to a regular 4 MiB nursery if the larger mapping fails.
     (routine "rt_lib_alloc_tc_raw" ((non_main i64)) -> (i64)
       (attrs noguard no-tc)
       (let ((tc i64 (call "rt_pal_mmap_anon_raw" 131072)))
         (if (or (<= tc 0) (u> tc -4096))
           (ret 0))
-        (let ((nur i64 (call "rt_pal_mmap_anon_raw" 4194304)))
+        (let ((nur i64 0))
+          (impl
+            (windows (set! nur 0))
+            (portable
+              (set! nur (call "rt_pal_mmap_anon_raw" 16777216))
+              (if (and (> nur 0) (u<= nur -4096))
+                (store i64 (i64->ptr (+ tc 70088)) 0 (+ nur 16777216)))))
+          (if (or (<= nur 0) (u> nur -4096))
+            (set! nur (call "rt_pal_mmap_anon_raw" 4194304)))
           (if (or (<= nur 0) (u> nur -4096))
             (progn
               (call-void "rt_pal_munmap_raw" tc 131072)
