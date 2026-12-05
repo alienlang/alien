@@ -865,6 +865,77 @@ export namespace acr_pg {
     }
   }
 
+  /** Unwrap Result bindings sequentially, short-circuiting immediately on Err. */
+  // macro
+  export function letOk(bnds: unknown, ...body: readonly unknown[]): unknown {
+    const go = ((self, bs) => {
+      if ((bs === null)) {
+        if ((tail(body) === null)) {
+          return head(body);
+        } else {
+          return cons(sym("progn"), body);
+        }
+      } else {
+        const v = head(head(bs));
+        const expr = head(tail(head(bs)));
+        return [
+          sym("match"),
+          expr,
+          [[sym("err"), sym("__e")], [sym("err"), sym("__e")]],
+          [[sym("ok"), v], self(self, tail(bs))]
+        ];
+      }
+    });
+    return go(go, bnds);
+  }
+
+  /** Decode a 2-byte-counted Postgres table payload (RowDescription or DataRow) with 0..4096 bounds. */
+  // macro
+  export function decodePgCounted(blen: unknown, buf: unknown, bstart: unknown, bend: unknown, label: unknown, decFn: unknown, ctor: unknown): unknown {
+    return [
+      sym("if"),
+      [sym("fx<"), blen, 2n],
+      [sym("err"), ("protocol: truncated " + label + " header")],
+      [
+        sym("let"),
+        [[sym("ncols"), [sym("decode-i16-be"), buf, bstart]]],
+        [
+          sym("if"),
+          [sym("or"), [sym("fx<"), sym("ncols"), 0n], [sym("fx>"), sym("ncols"), 4096n]],
+          [sym("err"), ("limit: " + label + " column count out of bounds")],
+          [
+            sym("let-ok"),
+            [[sym("items"), [decFn, buf, [sym("fx+"), bstart, 2n], bend, sym("ncols"), null]]],
+            [sym("ok"), [ctor, sym("items")]]
+          ]
+        ]
+      ]
+    ];
+  }
+
+  /** Emit a synchronous connection-actor RPC: drain stale replies, send req, await reply matching ref. */
+  // macro
+  export function pgConnRpc(conn: unknown, reqCtor: unknown, reqArgs: unknown, replyCtor: unknown, timeoutVal: unknown): unknown {
+    return [
+      sym("progn"),
+      [sym("drain-pg-replies")],
+      [
+        sym("let"),
+        [
+          [sym("actor"), [sym("pgconn-actor"), conn]],
+          [sym("ref"), [sym("fresh-ref")]],
+          [sym("wait"), [sym("reply-wait-ms"), conn]]
+        ],
+        [sym("send"), sym("actor"), cons(reqCtor, cons([sym("self")], cons(sym("ref"), reqArgs)))],
+        [
+          sym("recv-match"),
+          [[replyCtor, sym("r"), sym("val")], sym(":when"), [sym("fx="), sym("r"), sym("ref")], sym("val")],
+          [[sym(":after"), sym("wait")], timeoutVal]
+        ]
+      ]
+    ];
+  }
+
   /** Read a NUL-terminated C-string starting at pos within [pos, end), returning (Ok (cons str next-pos)). */
   // local
   function readCstr(buf: string, pos: bigint, end: bigint): Result<[string, bigint], string> {
@@ -957,14 +1028,7 @@ export namespace acr_pg {
       } else if ((count >= 256n)) {
         return err("limit: ErrorResponse exceeds 256 fields");
       } else {
-        const __xar_m = readCstr(buf, al_wrap((pos + 1n)), end);
-        if (false) {
-          return err(e);
-        }
-        if (false) {
-          return decodeErrFields(buf, tail(sp), end, al_wrap((count + 1n)), cons(cons(code, head(sp)), acc));
-        }
-        return null;
+        return letOk((sp(readCstr(buf, al_wrap((pos + 1n)), end)))(), decodeErrFields(buf, tail(sp), end, al_wrap((count + 1n)), cons(cons(code, head(sp)), acc)));
       }
     }
   }
@@ -1004,25 +1068,11 @@ export namespace acr_pg {
         }
       }
     } else if ((tag === 83n)) {
-      const __xar_m = readCstr(buf, bstart, bend);
-      if (false) {
-        return err(e);
-      }
-      if (false) {
-        const __xar_m_2 = readCstr(buf, tail(np), bend);
-        if (false) {
-          return err(e);
-        }
-        if (false) {
-          if ((tail(vp) === bend)) {
-            return ok(PgParamStatus(head(np), head(vp)));
-          } else {
-            return err("protocol: trailing bytes in ParameterStatus");
-          }
-        }
-        return null;
-      }
-      return null;
+      return letOk((np(readCstr(buf, bstart, bend)))(vp(readCstr(buf, tail(np), bend))), (
+        (tail(vp) === bend)
+          ? ok(PgParamStatus(head(np), head(vp)))
+          : err("protocol: trailing bytes in ParameterStatus")
+      ));
     } else if ((tag === 75n)) {
       if ((!(blen === 8n))) {
         return err("protocol: BackendKeyData must be 8 bytes");
@@ -1041,41 +1091,9 @@ export namespace acr_pg {
         }
       }
     } else if ((tag === 84n)) {
-      if ((blen < 2n)) {
-        return err("protocol: truncated RowDescription header");
-      } else {
-        const ncols = decodeI16Be(buf, bstart);
-        if (((ncols < 0n) || (ncols > 4096n))) {
-          return err("limit: RowDescription column count out of bounds");
-        } else {
-          const __xar_m = decodeRowDescCols(buf, al_wrap((bstart + 2n)), bend, ncols, null);
-          if (false) {
-            return err(e);
-          }
-          if (false) {
-            return ok(PgRowDesc(cols));
-          }
-          return null;
-        }
-      }
+      return decodePgCounted(blen, buf, bstart, bend, "RowDescription", decodeRowDescCols, pgrowdesc);
     } else if ((tag === 68n)) {
-      if ((blen < 2n)) {
-        return err("protocol: truncated DataRow header");
-      } else {
-        const ncols = decodeI16Be(buf, bstart);
-        if (((ncols < 0n) || (ncols > 4096n))) {
-          return err("limit: DataRow column count out of bounds");
-        } else {
-          const __xar_m = decodeDataRowFields(buf, al_wrap((bstart + 2n)), bend, ncols, null);
-          if (false) {
-            return err(e);
-          }
-          if (false) {
-            return ok(PgDataRow(fs));
-          }
-          return null;
-        }
-      }
+      return decodePgCounted(blen, buf, bstart, bend, "DataRow", decodeDataRowFields, pgdatarow);
     } else if ((tag === 67n)) {
       if ((bstart >= bend)) {
         return err("protocol: missing NUL terminator in Postgres string");
@@ -1096,23 +1114,9 @@ export namespace acr_pg {
         return err("protocol: EmptyQueryResponse must be empty");
       }
     } else if ((tag === 69n)) {
-      const __xar_m = decodeErrFields(buf, bstart, bend, 0n, null);
-      if (false) {
-        return err(e);
-      }
-      if (false) {
-        return ok(PgErrorResp(fs));
-      }
-      return null;
+      return letOk((fs(decodeErrFields(buf, bstart, bend, 0n, null)))(), ok(PgErrorResp(fs)));
     } else if ((tag === 78n)) {
-      const __xar_m = decodeErrFields(buf, bstart, bend, 0n, null);
-      if (false) {
-        return err(e);
-      }
-      if (false) {
-        return ok(PgNoticeResp(fs));
-      }
-      return null;
+      return letOk((fs(decodeErrFields(buf, bstart, bend, 0n, null)))(), ok(PgNoticeResp(fs)));
     } else {
       return ok(PgUnknown(tag, al_sub(buf, bstart, bend)));
     }
@@ -1140,28 +1144,14 @@ export namespace acr_pg {
       } else {
         const bstart = al_wrap((pos + 5n));
         const bend = al_wrap((al_wrap((pos + 1n)) + mlen));
-        const __xar_m = decodePgBody(tag, buf, bstart, bend);
-        if (false) {
-          return err(e);
-        }
-        if (false) {
-          return ok(cons(msg, bend));
-        }
-        return null;
+        return letOk((msg(decodePgBody(tag, buf, bstart, bend)))(), ok(cons(msg, bend)));
       }
     }
   }
 
   /** Decode a single PostgreSQL backend wire message starting at offset 0. */
   export function pgDecodeMsg(buf: string): Result<PgMsg, string> {
-    const __xar_m = pgDecodeMsgAt(buf, 0n);
-    if (false) {
-      return err(e);
-    }
-    if (false) {
-      return ok(head(p));
-    }
-    return null;
+    return letOk((p(pgDecodeMsgAt(buf, 0n)))(), ok(head(p)));
   }
 
   /** Find the first field value matching byte code in an ErrorResponse field list. */
@@ -1703,50 +1693,14 @@ export namespace acr_pg {
     } else if ((al_len(sql) > 16777211n)) {
       return err("limit: Postgres message body exceeds 16 MiB");
     } else {
-      drainPgReplies();
-      const actor = pgconnActor(conn);
-      const ref = freshRef();
-      const wait = replyWaitMs(conn);
-      send(actor, PgReqQuery(self(), ref, sql));
-      const __xar_msg = recvTimeout(wait); // recv-match
-      if (__xar_msg === null) {
-        return err("io: pg-query actor reply timeout");
-      } else {
-        const __xar_m = __xar_msg[1];
-        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "PgQueryReply")) {
-          const r = __xar_m.ref;
-          const res = __xar_m.res;
-          if ((r === ref)) {
-            return res;
-          }
-        }
-        return null;
-      }
+      return pgConnRpc(conn, pgreqquery, sql(), pgqueryreply, err("io: pg-query actor reply timeout"));
     }
   }
 
   /** Send PostgreSQL Terminate ('X'), close the TCP socket, and stop the connection actor. */
   /** @caps (!io !actors) */
   export function pgClose(conn: PgConn): boolean {
-    drainPgReplies();
-    const actor = pgconnActor(conn);
-    const ref = freshRef();
-    const wait = replyWaitMs(conn);
-    send(actor, PgReqClose(self(), ref));
-    const __xar_msg = recvTimeout(wait); // recv-match
-    if (__xar_msg === null) {
-      return null;
-    } else {
-      const __xar_m = __xar_msg[1];
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "PgCloseReply")) {
-        const r = __xar_m.ref;
-        const ok = __xar_m.ok;
-        if ((r === ref)) {
-          return ok;
-        }
-      }
-      return null;
-    }
+    return pgConnRpc(conn, pgreqclose, null, pgclosereply, null);
   }
 
 }

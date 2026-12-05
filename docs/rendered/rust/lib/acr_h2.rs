@@ -2042,55 +2042,28 @@ pub mod acr_h2 {
         m2
     }
 
+    /// Preserve the typed H2Val patterns while sharing absent-key and wrong-tag handling.
+    // macro
+    pub fn h2_map_field(m: Val, k: Val, tag: Val, fallback: Val) -> Val {
+        vec![sym("if"), vec![sym("has"), m, k], vec![sym("match"), vec![sym("get"), m, k], vec![vec![tag, sym("v")], sym("v")], vec![sym("_"), fallback]], fallback]
+    }
+
     /// Extract a string field from an H2Val map, returning fallback if missing or wrong tag.
     // local
     fn h2_map_str(m: HashMap<Symbol, H2Val>, k: Symbol, fallback: String) -> String {
-        if m.contains_key(k) {
-            match m.get(k) {
-                acr_h2::H2Val::H2VStr(v) => {
-                    v
-                }
-                _ => {
-                    fallback
-                }
-            }
-        } else {
-            fallback
-        }
+        h2_map_field(m, k, h2vstr, fallback)
     }
 
     /// Extract an integer field from an H2Val map, returning fallback if missing or wrong tag.
     // local
     fn h2_map_i64(m: HashMap<Symbol, H2Val>, k: Symbol, fallback: i64) -> i64 {
-        if m.contains_key(k) {
-            match m.get(k) {
-                acr_h2::H2Val::H2VInt(v) => {
-                    v
-                }
-                _ => {
-                    fallback
-                }
-            }
-        } else {
-            fallback
-        }
+        h2_map_field(m, k, h2vint, fallback)
     }
 
     /// Extract a string-to-string header map from an H2Val map, returning empty map if missing.
     // local
     fn h2_map_hdrs(m: HashMap<Symbol, H2Val>, k: Symbol) -> HashMap<String, String> {
-        if m.contains_key(k) {
-            match m.get(k) {
-                acr_h2::H2Val::H2VHdrs(v) => {
-                    v
-                }
-                _ => {
-                    HashMap::new()
-                }
-            }
-        } else {
-            HashMap::new()
-        }
+        h2_map_field(m, k, h2vhdrs, HashMap::new())
     }
 
     /// Return the :method string from an HTTP/2 request map.

@@ -570,6 +570,40 @@
   ;; 6. Strict Bounded Backend Wire Decoder
   ;; ============================================================================
 
+  ;; Unwrap Result bindings sequentially, short-circuiting immediately on Err.
+  (defmacro let-ok (bnds &rest body)
+    (let ((go (lambda (self bs)
+                (if (null bs)
+                  (if (null (cdr body)) (car body) (cons 'progn body))
+                  (let ((v (car (car bs)))
+                        (expr (car (cdr (car bs)))))
+                    (list 'match expr
+                      (list (list 'Err '__e) (list 'Err '__e))
+                      (list (list 'Ok v) (self self (cdr bs)))))))))
+      (go go bnds)))
+
+  ;; Decode a 2-byte-counted Postgres table payload (RowDescription or DataRow) with 0..4096 bounds.
+  (defmacro decode-pg-counted (blen buf bstart bend label dec-fn ctor)
+    (list 'if (list 'fx< blen 2)
+      (list 'Err (cat "protocol: truncated " label " header"))
+      (list 'let (list (list 'ncols (list 'decode-i16-be buf bstart)))
+        (list 'if (list 'or '(fx< ncols 0) '(fx> ncols 4096))
+          (list 'Err (cat "limit: " label " column count out of bounds"))
+          (list 'let-ok (list (list 'items (list dec-fn buf (list 'fx+ bstart 2) bend 'ncols 'nil)))
+            (list 'Ok (list ctor 'items)))))))
+
+  ;; Emit a synchronous connection-actor RPC: drain stale replies, send req, await reply matching ref.
+  (defmacro pg-conn-rpc (conn req-ctor req-args reply-ctor timeout-val)
+    (list 'progn
+      (list 'drain-pg-replies)
+      (list 'let (list (list 'actor (list 'pgconn-actor conn))
+                       (list 'ref (list 'fresh-ref))
+                       (list 'wait (list 'reply-wait-ms conn)))
+        (list 'send 'actor (cons req-ctor (cons '(self) (cons 'ref req-args))))
+        (list 'recv-match
+          (list (list reply-ctor 'r 'val) ':when '(fx= r ref) 'val)
+          (list '(:after wait) timeout-val)))))
+
   ;; Read a NUL-terminated C-string starting at pos within [pos, end), returning (Ok (cons str next-pos)).
   (def- read-cstr ((buf str) (pos i64) (end i64)) -> (Result (pair str i64) str)
     (if (fx>= pos end)
@@ -638,10 +672,8 @@
           ((fx>= count 256)
            (Err "limit: ErrorResponse exceeds 256 fields"))
           (t
-           (match (read-cstr buf (fx+ pos 1) end)
-             ((Err e) (Err e))
-             ((Ok sp)
-              (decode-err-fields buf (cdr sp) end (fx+ count 1) (cons (cons code (car sp)) acc)))))))))
+           (let-ok ((sp (read-cstr buf (fx+ pos 1) end)))
+             (decode-err-fields buf (cdr sp) end (fx+ count 1) (cons (cons code (car sp)) acc))))))))
 
   ;; Decode a framed backend message body given its tag byte and body bounds [bstart, bend), requiring
   ;; every known message to consume its body exactly.
@@ -667,15 +699,11 @@
                (t (Ok (PgAuthUnsupported code)))))))
         ;; 'S' ParameterStatus
         ((fx= tag 83)
-         (match (read-cstr buf bstart bend)
-           ((Err e) (Err e))
-           ((Ok np)
-            (match (read-cstr buf (cdr np) bend)
-              ((Err e) (Err e))
-              ((Ok vp)
-               (if (fx= (cdr vp) bend)
-                 (Ok (PgParamStatus (car np) (car vp)))
-                 (Err "protocol: trailing bytes in ParameterStatus")))))))
+         (let-ok ((np (read-cstr buf bstart bend))
+                  (vp (read-cstr buf (cdr np) bend)))
+           (if (fx= (cdr vp) bend)
+             (Ok (PgParamStatus (car np) (car vp)))
+             (Err "protocol: trailing bytes in ParameterStatus"))))
         ;; 'K' BackendKeyData
         ((fx= tag 75)
          (if (not (fx= blen 8))
@@ -690,25 +718,9 @@
                (Ok (PgReadyForQuery st))
                (Err "protocol: invalid ReadyForQuery transaction status")))))
         ;; 'T' RowDescription
-        ((fx= tag 84)
-         (if (fx< blen 2)
-           (Err "protocol: truncated RowDescription header")
-           (let ((ncols (decode-i16-be buf bstart)))
-             (if (or (fx< ncols 0) (fx> ncols 4096))
-               (Err "limit: RowDescription column count out of bounds")
-               (match (decode-row-desc-cols buf (fx+ bstart 2) bend ncols nil)
-                 ((Err e) (Err e))
-                 ((Ok cols) (Ok (PgRowDesc cols))))))))
+        ((fx= tag 84) (decode-pg-counted blen buf bstart bend "RowDescription" decode-row-desc-cols PgRowDesc))
         ;; 'D' DataRow
-        ((fx= tag 68)
-         (if (fx< blen 2)
-           (Err "protocol: truncated DataRow header")
-           (let ((ncols (decode-i16-be buf bstart)))
-             (if (or (fx< ncols 0) (fx> ncols 4096))
-               (Err "limit: DataRow column count out of bounds")
-               (match (decode-data-row-fields buf (fx+ bstart 2) bend ncols nil)
-                 ((Err e) (Err e))
-                 ((Ok fs) (Ok (PgDataRow fs))))))))
+        ((fx= tag 68) (decode-pg-counted blen buf bstart bend "DataRow" decode-data-row-fields PgDataRow))
         ;; 'C' CommandComplete
         ((fx= tag 67)
          (if (fx>= bstart bend)
@@ -724,14 +736,10 @@
          (if (fx= blen 0) (Ok (PgEmptyQuery)) (Err "protocol: EmptyQueryResponse must be empty")))
         ;; 'E' ErrorResponse
         ((fx= tag 69)
-         (match (decode-err-fields buf bstart bend 0 nil)
-           ((Err e) (Err e))
-           ((Ok fs) (Ok (PgErrorResp fs)))))
+         (let-ok ((fs (decode-err-fields buf bstart bend 0 nil))) (Ok (PgErrorResp fs))))
         ;; 'N' NoticeResponse
         ((fx= tag 78)
-         (match (decode-err-fields buf bstart bend 0 nil)
-           ((Err e) (Err e))
-           ((Ok fs) (Ok (PgNoticeResp fs)))))
+         (let-ok ((fs (decode-err-fields buf bstart bend 0 nil))) (Ok (PgNoticeResp fs))))
         (t (Ok (PgUnknown tag (sub buf bstart bend)))))))
 
   ;; Decode one PostgreSQL backend wire frame starting at pos, enforcing the 16 MiB message bound.
@@ -752,15 +760,12 @@
              (t
               (let ((bstart (fx+ pos 5))
                     (bend (fx+ (fx+ pos 1) mlen)))
-                (match (decode-pg-body tag buf bstart bend)
-                  ((Err e) (Err e))
-                  ((Ok msg) (Ok (cons msg bend))))))))))))
+                (let-ok ((msg (decode-pg-body tag buf bstart bend)))
+                  (Ok (cons msg bend)))))))))))
 
   ;; Decode a single PostgreSQL backend wire message starting at offset 0.
   (def pg-decode-msg ((buf str)) -> (Result PgMsg str)
-    (match (pg-decode-msg-at buf 0)
-      ((Err e) (Err e))
-      ((Ok p) (Ok (car p)))))
+    (let-ok ((p (pg-decode-msg-at buf 0))) (Ok (car p))))
 
   ;; Find the first field value matching byte code in an ErrorResponse field list.
   (def- find-err-field ((fields (list (pair i64 str))) (code i64)) -> (? str)
@@ -1086,23 +1091,8 @@
     (cond
       ((has-nul sql) (Err "protocol: NUL byte in Postgres simple-query SQL"))
       ((fx> (len sql) 16777211) (Err "limit: Postgres message body exceeds 16 MiB"))
-      (t
-       (drain-pg-replies)
-       (let ((actor (pgconn-actor conn))
-             (ref (fresh-ref))
-             (wait (reply-wait-ms conn)))
-         (send actor (PgReqQuery (self) ref sql))
-         (recv-match
-           ((PgQueryReply r res) :when (fx= r ref) res)
-           ((:after wait) (Err "io: pg-query actor reply timeout")))))))
+      (t (pg-conn-rpc conn PgReqQuery (sql) PgQueryReply (Err "io: pg-query actor reply timeout")))))
 
   ;; Send PostgreSQL Terminate ('X'), close the TCP socket, and stop the connection actor.
   (def pg-close ((conn PgConn)) -> bool (!io !actors)
-    (drain-pg-replies)
-    (let ((actor (pgconn-actor conn))
-          (ref (fresh-ref))
-          (wait (reply-wait-ms conn)))
-      (send actor (PgReqClose (self) ref))
-      (recv-match
-        ((PgCloseReply r ok) :when (fx= r ref) ok)
-        ((:after wait) nil)))))
+    (pg-conn-rpc conn PgReqClose () PgCloseReply nil)))

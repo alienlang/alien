@@ -754,6 +754,97 @@ function acr_redis__decodeBulkPayload(buf, n, bodyStart, blen) {
   }
 }
 
+/** Unwrap Result bindings sequentially, short-circuiting immediately on Err. */
+// macro
+function acr_redis__letOk(bnds, ...body) {
+  const go = ((self, bs) => {
+    if ((bs === null)) {
+      if ((tail(body) === null)) {
+        return head(body);
+      } else {
+        return cons(sym("progn"), body);
+      }
+    } else {
+      const v = head(head(bs));
+      const expr = head(tail(head(bs)));
+      return [
+        sym("match"),
+        expr,
+        [[sym("err"), sym("__e")], [sym("err"), sym("__e")]],
+        [[sym("ok"), v], self(self, tail(bs))]
+      ];
+    }
+  });
+  return go(go, bnds);
+}
+
+/** Find the header CRLF at lstart, binding cr-var on success or returning the standard RESP header Err. */
+// macro
+function acr_redis__withCrlf(crVar, buf, n, lstart, body) {
+  return [
+    sym("let"),
+    [[crVar, [sym("find-crlf"), buf, n, lstart, 65536n]]],
+    [
+      sym("cond"),
+      [[sym("fx="), crVar, -1n], [sym("err"), "incomplete: header line awaiting CRLF"]],
+      [[sym("fx="), crVar, -2n], [sym("err"), "limit: RESP header line exceeds 64 KiB"]],
+      [[sym("fx="), crVar, -3n], [sym("err"), "protocol: bare CR or LF in RESP header line"]],
+      [true, body]
+    ]
+  ];
+}
+
+/** Emit an inline bounds + CRLF check for a fast-path RESP bulk string slice. */
+// macro
+function acr_redis__decodeBulkSlice(buf, n, bstart, blen) {
+  return [
+    sym("let*"),
+    [[sym("__bl"), blen], [sym("__bs"), bstart], [sym("__end"), [sym("fx+"), sym("__bs"), sym("__bl")]]],
+    [
+      sym("cond"),
+      [
+        [sym("fx>"), [sym("fx+"), sym("__end"), 2n], n],
+        [sym("err"), "incomplete: bulk payload truncated"]
+      ],
+      [
+        [
+          sym("and"),
+          [sym("fx="), [sym("byte"), buf, sym("__end")], 13n],
+          [sym("fx="), [sym("byte"), buf, [sym("fx+"), sym("__end"), 1n]], 10n]
+        ],
+        [
+          sym("ok"),
+          [
+            sym("cons"),
+            [sym("respbulk"), [sym("sub"), buf, sym("__bs"), sym("__end")]],
+            [sym("fx+"), sym("__end"), 2n]
+          ]
+        ]
+      ],
+      [true, [sym("err"), "protocol: missing CRLF after RESP bulk payload"]]
+    ]
+  ];
+}
+
+/** Decode a length-bounded RESP collection (Map/Set/Push) of items or pairs and wrap with ctor. */
+// macro
+function acr_redis__decodeRespColl(buf, n, lstart, cr, next, depth, label, decFn, ctor) {
+  return [
+    sym("let-ok"),
+    [[sym("__cnt"), [sym("parse-resp-len-range"), buf, lstart, cr, null]]],
+    [
+      sym("if"),
+      [sym("or"), [sym("fx<"), sym("__cnt"), 0n], [sym("fx>"), sym("__cnt"), 65536n]],
+      [sym("err"), ("limit: " + label + " length out of bounds")],
+      [
+        sym("let-ok"),
+        [[sym("__p"), [decFn, buf, n, next, sym("__cnt"), [sym("fx+"), depth, 1n], null]]],
+        [sym("ok"), [sym("cons"), [ctor, [sym("car"), sym("__p")]], [sym("cdr"), sym("__p")]]]
+      ]
+    ]
+  ];
+}
+
 /** Decode count consecutive RESP values at depth+1 into a list. */
 // local
 /** @param {string} buf @param {bigint} n @param {bigint} pos @param {bigint} rem @param {bigint} depth @param {readonly AcrRedis__RespVal[]} acc @returns {Result<[readonly AcrRedis__RespVal[], bigint], string>} */
@@ -761,14 +852,7 @@ function acr_redis__decodeNItems(buf, n, pos, rem, depth, acc) {
   if ((rem === 0n)) {
     return ok(cons(reverse(acc), pos));
   } else {
-    const __xar_m = acr_redis__decodeRespDepth(buf, n, pos, depth);
-    if (false) {
-      return err(e);
-    }
-    if (false) {
-      return acr_redis__decodeNItems(buf, n, tail(p), al_wrap((rem - 1n)), depth, cons(head(p), acc));
-    }
-    return null;
+    return acr_redis__letOk((p(acr_redis__decodeRespDepth(buf, n, pos, depth)))(), acr_redis__decodeNItems(buf, n, tail(p), al_wrap((rem - 1n)), depth, cons(head(p), acc)));
   }
 }
 
@@ -779,21 +863,7 @@ function acr_redis__decodeNPairs(buf, n, pos, rem, depth, acc) {
   if ((rem === 0n)) {
     return ok(cons(reverse(acc), pos));
   } else {
-    const __xar_m = acr_redis__decodeRespDepth(buf, n, pos, depth);
-    if (false) {
-      return err(e);
-    }
-    if (false) {
-      const __xar_m_2 = acr_redis__decodeRespDepth(buf, n, tail(kp), depth);
-      if (false) {
-        return err(e);
-      }
-      if (false) {
-        return acr_redis__decodeNPairs(buf, n, tail(vp), al_wrap((rem - 1n)), depth, cons(cons(head(kp), head(vp)), acc));
-      }
-      return null;
-    }
-    return null;
+    return acr_redis__letOk((kp(acr_redis__decodeRespDepth(buf, n, pos, depth)))(vp(acr_redis__decodeRespDepth(buf, n, tail(kp), depth))), acr_redis__decodeNPairs(buf, n, tail(vp), al_wrap((rem - 1n)), depth, cons(cons(head(kp), head(vp)), acc)));
   }
 }
 
@@ -801,34 +871,11 @@ function acr_redis__decodeNPairs(buf, n, pos, rem, depth, acc) {
 // local
 /** @param {string} buf @param {bigint} n @param {bigint} lstart @returns {Result<[AcrRedis__RespVal, bigint], string>} */
 function acr_redis__decodeBulkSlow(buf, n, lstart) {
-  const cr = acr_redis__findCrlf(buf, n, lstart, 65536n);
-  if ((cr === -1n)) {
-    return err("incomplete: header line awaiting CRLF");
-  } else if ((cr === -2n)) {
-    return err("limit: RESP header line exceeds 64 KiB");
-  } else if ((cr === -3n)) {
-    return err("protocol: bare CR or LF in RESP header line");
-  } else {
-    const __xar_m = acr_redis__parseRespLenRange(buf, lstart, cr, true);
-    if (false) {
-      return err(e);
-    }
-    if (false) {
-      if ((blen === -1n)) {
-        return ok(cons(AcrRedis__RespNull(), al_wrap((cr + 2n))));
-      } else {
-        const __xar_m_2 = acr_redis__decodeBulkPayload(buf, n, al_wrap((cr + 2n)), blen);
-        if (false) {
-          return err(e);
-        }
-        if (false) {
-          return ok(cons(AcrRedis__RespBulk(head(p)), tail(p)));
-        }
-        return null;
-      }
-    }
-    return null;
-  }
+  return acr_redis__withCrlf(cr, buf, n, lstart, acr_redis__letOk((blen(acr_redis__parseRespLenRange(buf, lstart, cr, true)))(), (
+    (blen === -1n)
+      ? ok(cons(AcrRedis__RespNull(), al_wrap((cr + 2n))))
+      : acr_redis__letOk((p(acr_redis__decodeBulkPayload(buf, n, al_wrap((cr + 2n)), blen)))(), ok(cons(AcrRedis__RespBulk(head(p)), tail(p))))
+  )));
 }
 
 /**
@@ -842,31 +889,13 @@ function acr_redis__decodeBulkFast(buf, n, lstart) {
   if (((b0 >= 48n) && (b0 <= 57n) && (al_wrap((lstart + 2n)) < n))) {
     const b1 = al_at(buf, al_wrap((lstart + 1n)));
     if (((b1 === 13n) && (al_at(buf, al_wrap((lstart + 2n))) === 10n))) {
-      const blen = al_wrap((b0 - 48n));
-      const bstart = al_wrap((lstart + 3n));
-      const end = al_wrap((bstart + blen));
-      if ((al_wrap((end + 2n)) > n)) {
-        return err("incomplete: bulk payload truncated");
-      } else if (((al_at(buf, end) === 13n) && (al_at(buf, al_wrap((end + 1n))) === 10n))) {
-        return ok(cons(AcrRedis__RespBulk(al_sub(buf, bstart, end)), al_wrap((end + 2n))));
-      } else {
-        return err("protocol: missing CRLF after RESP bulk payload");
-      }
+      return acr_redis__decodeBulkSlice(buf, n, al_wrap((lstart + 3n)), al_wrap((b0 - 48n)));
     } else if (((b1 >= 48n) &&
       (b1 <= 57n) &&
       (al_wrap((lstart + 3n)) < n) &&
       (al_at(buf, al_wrap((lstart + 2n))) === 13n) &&
       (al_at(buf, al_wrap((lstart + 3n))) === 10n))) {
-      const blen = al_wrap((al_wrap((al_wrap((b0 - 48n)) * 10n)) + al_wrap((b1 - 48n))));
-      const bstart = al_wrap((lstart + 4n));
-      const end = al_wrap((bstart + blen));
-      if ((al_wrap((end + 2n)) > n)) {
-        return err("incomplete: bulk payload truncated");
-      } else if (((al_at(buf, end) === 13n) && (al_at(buf, al_wrap((end + 1n))) === 10n))) {
-        return ok(cons(AcrRedis__RespBulk(al_sub(buf, bstart, end)), al_wrap((end + 2n))));
-      } else {
-        return err("protocol: missing CRLF after RESP bulk payload");
-      }
+      return acr_redis__decodeBulkSlice(buf, n, al_wrap((lstart + 4n)), al_wrap((al_wrap((al_wrap((b0 - 48n)) * 10n)) + al_wrap((b1 - 48n)))));
     } else {
       return acr_redis__decodeBulkSlow(buf, n, lstart);
     }
@@ -889,48 +918,14 @@ function acr_redis__decodeRespDepth(buf, n, pos, depth) {
     if ((prefix === 36n)) {
       return acr_redis__decodeBulkFast(buf, n, lstart);
     } else {
-      const cr = acr_redis__findCrlf(buf, n, lstart, 65536n);
-      if ((cr === -1n)) {
-        return err("incomplete: header line awaiting CRLF");
-      } else if ((cr === -2n)) {
-        return err("limit: RESP header line exceeds 64 KiB");
-      } else if ((cr === -3n)) {
-        return err("protocol: bare CR or LF in RESP header line");
-      } else {
+      return acr_redis__withCrlf(cr, buf, n, lstart, (() => {
         const next = al_wrap((cr + 2n));
         if ((prefix === 42n)) {
-          const __xar_m = acr_redis__parseRespLenRange(buf, lstart, cr, true);
-          if (false) {
-            return err(e);
-          }
-          if (false) {
-            if ((cnt === -1n)) {
-              return ok(cons(AcrRedis__RespNull(), next));
-            } else if (((cnt < 0n) || (cnt > 65536n))) {
-              return err("limit: RESP array length out of bounds");
-            } else {
-              const __xar_m_2 = acr_redis__decodeNItems(buf, n, next, cnt, al_wrap((depth + 1n)), null);
-              if (false) {
-                return err(e);
-              }
-              if (false) {
-                return ok(cons(AcrRedis__RespArray(head(p)), tail(p)));
-              }
-              return null;
-            }
-          }
-          return null;
+          return acr_redis__letOk((cnt(acr_redis__parseRespLenRange(buf, lstart, cr, true)))(), ((cnt === -1n) ? ok(cons(AcrRedis__RespNull(), next)) : (((cnt < 0n) || (cnt > 65536n)) ? err("limit: RESP array length out of bounds") : acr_redis__letOk((p(acr_redis__decodeNItems(buf, n, next, cnt, al_wrap((depth + 1n)), null)))(), ok(cons(AcrRedis__RespArray(head(p)), tail(p)))))));
         } else if ((prefix === 43n)) {
           return ok(cons(AcrRedis__RespSimple(al_sub(buf, lstart, cr)), next));
         } else if ((prefix === 58n)) {
-          const __xar_m = acr_redis__parseStrictIntRange(buf, lstart, cr);
-          if (false) {
-            return err(e);
-          }
-          if (false) {
-            return ok(cons(AcrRedis__RespInt(v), next));
-          }
-          return null;
+          return acr_redis__letOk((v(acr_redis__parseStrictIntRange(buf, lstart, cr)))(), ok(cons(AcrRedis__RespInt(v), next)));
         } else if ((prefix === 45n)) {
           return ok(cons(AcrRedis__RespError(al_sub(buf, lstart, cr)), next));
         } else if ((prefix === 95n)) {
@@ -953,34 +948,9 @@ function acr_redis__decodeRespDepth(buf, n, pos, depth) {
             return err("protocol: invalid RESP3 boolean (expected t or f)");
           }
         } else if ((prefix === 37n)) {
-          const __xar_m = acr_redis__parseRespLenRange(buf, lstart, cr, null);
-          if (false) {
-            return err(e);
-          }
-          if (false) {
-            if (((cnt < 0n) || (cnt > 65536n))) {
-              return err("limit: RESP3 map length out of bounds");
-            } else {
-              const __xar_m_2 = acr_redis__decodeNPairs(buf, n, next, cnt, al_wrap((depth + 1n)), null);
-              if (false) {
-                return err(e);
-              }
-              if (false) {
-                return ok(cons(AcrRedis__RespMap(head(p)), tail(p)));
-              }
-              return null;
-            }
-          }
-          return null;
+          return acr_redis__decodeRespColl(buf, n, lstart, cr, next, depth, "RESP3 map", acr_redis__decodeNPairs, acr_redis__respmap);
         } else if ((prefix === 44n)) {
-          const __xar_m = acr_redis__parseRespDouble(al_sub(buf, lstart, cr));
-          if (false) {
-            return err(e);
-          }
-          if (false) {
-            return ok(cons(AcrRedis__RespDouble(d), next));
-          }
-          return null;
+          return acr_redis__letOk((d(acr_redis__parseRespDouble(al_sub(buf, lstart, cr))))(), ok(cons(AcrRedis__RespDouble(d), next)));
         } else if ((prefix === 40n)) {
           const line = al_sub(buf, lstart, cr);
           if (al_truthy(acr_redis__validBignumP(line))) {
@@ -989,110 +959,34 @@ function acr_redis__decodeRespDepth(buf, n, pos, depth) {
             return err("protocol: invalid RESP3 bignum");
           }
         } else if ((prefix === 33n)) {
-          const __xar_m = acr_redis__parseRespLenRange(buf, lstart, cr, null);
-          if (false) {
-            return err(e);
-          }
-          if (false) {
-            const __xar_m_2 = acr_redis__decodeBulkPayload(buf, n, next, blen);
-            if (false) {
-              return err(e);
-            }
-            if (false) {
-              return ok(cons(AcrRedis__RespBlobError(head(p)), tail(p)));
-            }
-            return null;
-          }
-          return null;
+          return acr_redis__letOk((blen(acr_redis__parseRespLenRange(buf, lstart, cr, null)))(p(acr_redis__decodeBulkPayload(buf, n, next, blen))), ok(cons(AcrRedis__RespBlobError(head(p)), tail(p))));
         } else if ((prefix === 61n)) {
-          const __xar_m = acr_redis__parseRespLenRange(buf, lstart, cr, null);
-          if (false) {
-            return err(e);
-          }
-          if (false) {
-            if ((blen < 4n)) {
-              return err("protocol: RESP3 verbatim length < 4");
-            } else {
-              const __xar_m_2 = acr_redis__decodeBulkPayload(buf, n, next, blen);
-              if (false) {
-                return err(e);
-              }
-              if (false) {
+          return acr_redis__letOk((blen(acr_redis__parseRespLenRange(buf, lstart, cr, null)))(), (
+            (blen < 4n)
+              ? err("protocol: RESP3 verbatim length < 4")
+              : acr_redis__letOk((p(acr_redis__decodeBulkPayload(buf, n, next, blen)))(), (() => {
                 const body = head(p);
                 if ((!(al_at(body, 3n) === 58n))) {
                   return err("protocol: RESP3 verbatim missing ':' separator");
                 } else {
                   return ok(cons(AcrRedis__RespVerbatim(al_sub(body, 0n, 3n), al_sub(body, 4n, al_len(body))), tail(p)));
                 }
-              }
-              return null;
-            }
-          }
-          return null;
+              })())
+          ));
         } else if ((prefix === 126n)) {
-          const __xar_m = acr_redis__parseRespLenRange(buf, lstart, cr, null);
-          if (false) {
-            return err(e);
-          }
-          if (false) {
-            if (((cnt < 0n) || (cnt > 65536n))) {
-              return err("limit: RESP3 set length out of bounds");
-            } else {
-              const __xar_m_2 = acr_redis__decodeNItems(buf, n, next, cnt, al_wrap((depth + 1n)), null);
-              if (false) {
-                return err(e);
-              }
-              if (false) {
-                return ok(cons(AcrRedis__RespSet(head(p)), tail(p)));
-              }
-              return null;
-            }
-          }
-          return null;
+          return acr_redis__decodeRespColl(buf, n, lstart, cr, next, depth, "RESP3 set", acr_redis__decodeNItems, acr_redis__respset);
         } else if ((prefix === 62n)) {
-          const __xar_m = acr_redis__parseRespLenRange(buf, lstart, cr, null);
-          if (false) {
-            return err(e);
-          }
-          if (false) {
-            if (((cnt < 0n) || (cnt > 65536n))) {
-              return err("limit: RESP3 push length out of bounds");
-            } else {
-              const __xar_m_2 = acr_redis__decodeNItems(buf, n, next, cnt, al_wrap((depth + 1n)), null);
-              if (false) {
-                return err(e);
-              }
-              if (false) {
-                return ok(cons(AcrRedis__RespPush(head(p)), tail(p)));
-              }
-              return null;
-            }
-          }
-          return null;
+          return acr_redis__decodeRespColl(buf, n, lstart, cr, next, depth, "RESP3 push", acr_redis__decodeNItems, acr_redis__resppush);
         } else if ((prefix === 124n)) {
-          const __xar_m = acr_redis__parseRespLenRange(buf, lstart, cr, null);
-          if (false) {
-            return err(e);
-          }
-          if (false) {
-            if (((cnt < 0n) || (cnt > 65536n))) {
-              return err("limit: RESP3 attribute length out of bounds");
-            } else {
-              const __xar_m_2 = acr_redis__decodeNPairs(buf, n, next, cnt, al_wrap((depth + 1n)), null);
-              if (false) {
-                return err(e);
-              }
-              if (false) {
-                return acr_redis__decodeRespDepth(buf, n, tail(p), al_wrap((depth + 1n)));
-              }
-              return null;
-            }
-          }
-          return null;
+          return acr_redis__letOk((cnt(acr_redis__parseRespLenRange(buf, lstart, cr, null)))(), (
+            ((cnt < 0n) || (cnt > 65536n))
+              ? err("limit: RESP3 attribute length out of bounds")
+              : acr_redis__letOk((p(acr_redis__decodeNPairs(buf, n, next, cnt, al_wrap((depth + 1n)), null)))(), acr_redis__decodeRespDepth(buf, n, tail(p), al_wrap((depth + 1n))))
+          ));
         } else {
           return err("protocol: unknown RESP prefix byte");
         }
-      }
+      })());
     }
   }
 }
@@ -1110,14 +1004,7 @@ function acr_redis__respDecodeAt(buf, pos) {
 /** Decode a single RESP3/RESP2 frame from buf starting at offset 0. */
 /** @param {string} buf @returns {Result<AcrRedis__RespVal, string>} */
 function acr_redis__respDecode(buf) {
-  const __xar_m = acr_redis__respDecodeAt(buf, 0n);
-  if (false) {
-    return err(e);
-  }
-  if (false) {
-    return ok(head(p));
-  }
-  return null;
+  return acr_redis__letOk((p(acr_redis__respDecodeAt(buf, 0n)))(), ok(head(p)));
 }
 
 /** Return t iff err starts with "incomplete:" (meaning more TCP bytes are required). */
@@ -1563,199 +1450,92 @@ function acr_redis__drainConnReplies() {
   }
 }
 
+/** Emit a synchronous Redis connection-actor RPC: drain stale replies, send req, match reply on ref. */
+// macro
+function acr_redis__connRpc(conn, reqCtor, reqArgs, replyCtor, timeoutVal) {
+  return [
+    sym("progn"),
+    [sym("drain-conn-replies")],
+    [
+      sym("let"),
+      [
+        [sym("actor"), [sym("redisconn-actor"), conn]],
+        [sym("ref"), [sym("fresh-ref")]],
+        [sym("wait"), [sym("reply-wait-ms"), conn]]
+      ],
+      [sym("send"), sym("actor"), cons(reqCtor, cons([sym("self")], cons(sym("ref"), reqArgs)))],
+      [
+        sym("recv-match"),
+        [[replyCtor, sym("r"), sym("val")], sym(":when"), [sym("fx="), sym("r"), sym("ref")], sym("val")],
+        [[sym(":after"), sym("wait")], timeoutVal]
+      ]
+    ]
+  ];
+}
+
+/** Run a Redis command and match its RespVal against clauses, mapping RespError/RespBlobError/unexpected to Err. */
+// macro
+function acr_redis__redisCmdMatch(conn, cmdExpr, cmdName, ...clauses) {
+  return [
+    sym("let-ok"),
+    [[sym("__v"), [sym("redis-cmd"), conn, cmdExpr]]],
+    cons(
+      sym("match"),
+      cons(
+        sym("__v"),
+        append(
+          clauses,
+          [
+            [[sym("resperror"), sym("__msg")], [sym("err"), sym("__msg")]],
+            [[sym("respbloberror"), sym("__msg")], [sym("err"), sym("__msg")]],
+            [sym("_"), [sym("err"), ("protocol: unexpected RESP type for " + cmdName)]]
+          ]
+        )
+      )
+    )
+  ];
+}
+
 /** Execute a raw Redis command (list of argument strings) and return the decoded RespVal. */
 /** @param {AcrRedis__RedisConn} conn @param {readonly string[]} args @caps (!io !actors) @returns {Result<AcrRedis__RespVal, string>} */
 function acr_redis__redisCmd(conn, args) {
-  acr_redis__drainConnReplies();
-  const actor = acr_redis__redisconnActor(conn);
-  const ref = acr_redis__freshRef();
-  const wait = acr_redis__replyWaitMs(conn);
-  send(actor, AcrRedis__RConnCmd(self(), ref, args));
-  const __xar_msg = recvTimeout(wait); // recv-match
-  if (__xar_msg === null) {
-    return err("io: redis-cmd actor reply timeout");
-  } else {
-    const __xar_m = __xar_msg[1];
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrRedis__RConnValReply")) {
-      const r = __xar_m.ref;
-      const res = __xar_m.res;
-      if ((r === ref)) {
-        return res;
-      }
-    }
-    return null;
-  }
+  return acr_redis__connRpc(conn, acr_redis__rconncmd, args(), acr_redis__rconnvalreply, err("io: redis-cmd actor reply timeout"));
 }
 
 /** Execute GET key, returning (Ok nil) on RESP null, (Ok val) on string, or (Err msg). */
 /** @param {AcrRedis__RedisConn} conn @param {string} key @caps (!io !actors) @returns {Result<(string | null), string>} */
 function acr_redis__redisGet(conn, key) {
-  const __xar_m = acr_redis__redisCmd(conn, ["GET", key]);
-  if (false) {
-    return err(e);
-  }
-  if (false) {
-    const __xar_m_2 = v;
-    if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "AcrRedis__RespNull")) {
-      return ok(null);
-    }
-    if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "AcrRedis__RespBulk")) {
-      const s = __xar_m_2.val;
-      return ok(s);
-    }
-    if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "AcrRedis__RespSimple")) {
-      const s = __xar_m_2.val;
-      return ok(s);
-    }
-    if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "AcrRedis__RespError")) {
-      const msg = __xar_m_2.val;
-      return err(msg);
-    }
-    if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "AcrRedis__RespBlobError")) {
-      const msg = __xar_m_2.val;
-      return err(msg);
-    }
-    return err("protocol: unexpected RESP type for GET");
-  }
-  return null;
+  return acr_redis__redisCmdMatch(conn, ["GET", key], "GET", AcrRedis__RespNull()(ok(null)), AcrRedis__RespBulk(s)(ok(s)), AcrRedis__RespSimple(s)(ok(s)));
 }
 
 /** Execute SET key val, returning (Ok t) on success or (Err msg) on error. */
 /** @param {AcrRedis__RedisConn} conn @param {string} key @param {string} val @caps (!io !actors) @returns {Result<boolean, string>} */
 function acr_redis__redisSet(conn, key, val) {
-  const __xar_m = acr_redis__redisCmd(conn, ["SET", key, val]);
-  if (false) {
-    return err(e);
-  }
-  if (false) {
-    const __xar_m_2 = v;
-    if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "AcrRedis__RespSimple")) {
-      const s = __xar_m_2.val;
-      if (al_equal(s, "OK")) {
-        return ok(true);
-      } else {
-        return err(s);
-      }
-    }
-    if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "AcrRedis__RespBulk")) {
-      const s = __xar_m_2.val;
-      if (al_equal(s, "OK")) {
-        return ok(true);
-      } else {
-        return err(s);
-      }
-    }
-    if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "AcrRedis__RespError")) {
-      const msg = __xar_m_2.val;
-      return err(msg);
-    }
-    if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "AcrRedis__RespBlobError")) {
-      const msg = __xar_m_2.val;
-      return err(msg);
-    }
-    return err("protocol: unexpected RESP type for SET");
-  }
-  return null;
+  return acr_redis__redisCmdMatch(conn, ["SET", key, val], "SET", AcrRedis__RespSimple(s)((al_equal(s, "OK") ? ok(true) : err(s))), AcrRedis__RespBulk(s)((al_equal(s, "OK") ? ok(true) : err(s))));
 }
 
 /** Execute DEL key, returning the integer count of removed keys. */
 /** @param {AcrRedis__RedisConn} conn @param {string} key @caps (!io !actors) @returns {Result<bigint, string>} */
 function acr_redis__redisDel(conn, key) {
-  const __xar_m = acr_redis__redisCmd(conn, ["DEL", key]);
-  if (false) {
-    return err(e);
-  }
-  if (false) {
-    const __xar_m_2 = v;
-    if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "AcrRedis__RespInt")) {
-      const n = __xar_m_2.val;
-      return ok(n);
-    }
-    if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "AcrRedis__RespError")) {
-      const msg = __xar_m_2.val;
-      return err(msg);
-    }
-    if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "AcrRedis__RespBlobError")) {
-      const msg = __xar_m_2.val;
-      return err(msg);
-    }
-    return err("protocol: unexpected RESP type for DEL");
-  }
-  return null;
+  return acr_redis__redisCmdMatch(conn, ["DEL", key], "DEL", AcrRedis__RespInt(n)(ok(n)));
 }
 
 /** Execute INCR key, returning the incremented integer value. */
 /** @param {AcrRedis__RedisConn} conn @param {string} key @caps (!io !actors) @returns {Result<bigint, string>} */
 function acr_redis__redisIncr(conn, key) {
-  const __xar_m = acr_redis__redisCmd(conn, ["INCR", key]);
-  if (false) {
-    return err(e);
-  }
-  if (false) {
-    const __xar_m_2 = v;
-    if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "AcrRedis__RespInt")) {
-      const n = __xar_m_2.val;
-      return ok(n);
-    }
-    if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "AcrRedis__RespError")) {
-      const msg = __xar_m_2.val;
-      return err(msg);
-    }
-    if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "AcrRedis__RespBlobError")) {
-      const msg = __xar_m_2.val;
-      return err(msg);
-    }
-    return err("protocol: unexpected RESP type for INCR");
-  }
-  return null;
+  return acr_redis__redisCmdMatch(conn, ["INCR", key], "INCR", AcrRedis__RespInt(n)(ok(n)));
 }
 
 /** Send a batch of Redis commands in a single TCP write and return all RespVal replies in order. */
 /** @param {AcrRedis__RedisConn} conn @param {readonly (readonly string[])[]} cmds @caps (!io !actors) @returns {Result<readonly AcrRedis__RespVal[], string>} */
 function acr_redis__redisPipeline(conn, cmds) {
-  acr_redis__drainConnReplies();
-  const actor = acr_redis__redisconnActor(conn);
-  const ref = acr_redis__freshRef();
-  const wait = acr_redis__replyWaitMs(conn);
-  send(actor, AcrRedis__RConnPipeline(self(), ref, cmds));
-  const __xar_msg = recvTimeout(wait); // recv-match
-  if (__xar_msg === null) {
-    return err("io: redis-pipeline actor reply timeout");
-  } else {
-    const __xar_m = __xar_msg[1];
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrRedis__RConnPipeReply")) {
-      const r = __xar_m.ref;
-      const res = __xar_m.res;
-      if ((r === ref)) {
-        return res;
-      }
-    }
-    return null;
-  }
+  return acr_redis__connRpc(conn, acr_redis__rconnpipeline, cmds(), acr_redis__rconnpipereply, err("io: redis-pipeline actor reply timeout"));
 }
 
 /** Close the underlying Redis TCP connection and stop its connection actor. */
 /** @param {AcrRedis__RedisConn} conn @caps (!io !actors) @returns {boolean} */
 function acr_redis__redisClose(conn) {
-  acr_redis__drainConnReplies();
-  const actor = acr_redis__redisconnActor(conn);
-  const ref = acr_redis__freshRef();
-  const wait = acr_redis__replyWaitMs(conn);
-  send(actor, AcrRedis__RConnClose(self(), ref));
-  const __xar_msg = recvTimeout(wait); // recv-match
-  if (__xar_msg === null) {
-    return null;
-  } else {
-    const __xar_m = __xar_msg[1];
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrRedis__RConnCloseReply")) {
-      const r = __xar_m.ref;
-      const ok = __xar_m.ok;
-      if ((r === ref)) {
-        return ok;
-      }
-    }
-    return null;
-  }
+  return acr_redis__connRpc(conn, acr_redis__rconnclose, null, acr_redis__rconnclosereply, null);
 }
 
 /** Static pool configuration used by background connector actors. */
@@ -2389,26 +2169,29 @@ function acr_redis__redisPoolCmd(pool, args) {
   return acr_redis__redisPoolCmdOpts(pool, args, 30000n);
 }
 
+/** Emit a synchronous Redis pool-actor RPC: drain stale replies, send req, match reply on ref. */
+// macro
+function acr_redis__poolRpc(pool, reqCtor, replyCtor, timeoutMs) {
+  return [
+    sym("progn"),
+    [sym("drain-pool-replies")],
+    [
+      sym("let"),
+      [[sym("ref"), [sym("fresh-ref")]]],
+      [sym("send"), [sym("redispool-actor"), pool], [reqCtor, [sym("self")], sym("ref")]],
+      [
+        sym("recv-match"),
+        [[replyCtor, sym("r"), sym("val")], sym(":when"), [sym("fx="), sym("r"), sym("ref")], sym("val")],
+        [[sym(":after"), timeoutMs], null]
+      ]
+    ]
+  ];
+}
+
 /** Query pool accounting, returning nil if the pool does not answer within 5 seconds. */
 /** @param {AcrRedis__RedisPool} pool @caps (!io !actors) @returns {(AcrRedis__RedisPoolStats | null)} */
 function acr_redis__redisPoolStats(pool) {
-  acr_redis__drainPoolReplies();
-  const ref = acr_redis__freshRef();
-  send(acr_redis__redispoolActor(pool), AcrRedis__RPoolStats(self(), ref));
-  const __xar_msg = recvTimeout(5000n); // recv-match
-  if (__xar_msg === null) {
-    return null;
-  } else {
-    const __xar_m = __xar_msg[1];
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrRedis__RPoolStatsReply")) {
-      const r = __xar_m.ref;
-      const s = __xar_m.stats;
-      if ((r === ref)) {
-        return s;
-      }
-    }
-    return null;
-  }
+  return acr_redis__poolRpc(pool, acr_redis__rpoolstats, acr_redis__rpoolstatsreply, 5000n);
 }
 
 /**
@@ -2417,23 +2200,6 @@ function acr_redis__redisPoolStats(pool) {
  */
 /** @param {AcrRedis__RedisPool} pool @caps (!io !actors) @returns {boolean} */
 function acr_redis__redisPoolStop(pool) {
-  acr_redis__drainPoolReplies();
-  const pactor = acr_redis__redispoolActor(pool);
-  const ref = acr_redis__freshRef();
-  send(pactor, AcrRedis__RPoolStop(self(), ref));
-  const __xar_msg = recvTimeout(10000n); // recv-match
-  if (__xar_msg === null) {
-    return null;
-  } else {
-    const __xar_m = __xar_msg[1];
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrRedis__RPoolStopReply")) {
-      const r = __xar_m.ref;
-      const ok = __xar_m.ok;
-      if ((r === ref)) {
-        return ok;
-      }
-    }
-    return null;
-  }
+  return acr_redis__poolRpc(pool, acr_redis__rpoolstop, acr_redis__rpoolstopreply, 10000n);
 }
 

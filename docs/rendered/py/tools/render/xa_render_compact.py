@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 106 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 99 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -39,6 +39,16 @@ def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 a
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
+# Return true when symbol `x` equals any of the listed quoted symbols (evaluating `x` once).
+# macro
+def xar_cs_m_sym_in(x, *syms):
+    go = (lambda self, v, xs, acc: (
+        reverse(acc)
+        if (xs is None)
+        else self(self, v, tail(xs), cons([sym("eq"), v, [sym("quote"), head(xs)]], acc))
+    ))
+    return [sym("let"), [[sym("x#"), x]], [sym("or"), *(go(go, sym("x#"), syms, None))]]
+
 # Only aliases whose behaviour is identical for EVERY input (including ill-typed ones and
 # error messages) may be canonicalized: verified against the compiler.  The polymorphic
 # 1-token forms len/at/put/str/sym/int are NOT equivalent to the typed builtins
@@ -46,20 +56,16 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 # ones raise on wrong types or differ on valid input (f64->str 5 = "5.0"), the polymorphic
 # ones silently accept, so rewriting one into the other would change behaviour.
 def xar_compact_rename_builtin(hn):
-    if al_equal(hn, "string-append"):
-        return sym("cat")
-    elif al_equal(hn, "substring"):
-        return sym("sub")
-    elif al_equal(hn, "map-get"):
-        return sym("get")
-    elif al_equal(hn, "map-get-or"):
-        return sym("get-or")
-    elif al_equal(hn, "map-has"):
-        return sym("has")
-    elif al_equal(hn, "map-del"):
-        return sym("del")
-    else:
-        return None
+    return xar_pjtr_m_str_case(
+        hn,
+        "string-append"(sym("cat")),
+        "substring"(sym("sub")),
+        "map-get"(sym("get")),
+        "map-get-or"(sym("get-or")),
+        "map-has"(sym("has")),
+        "map-del"(sym("del")),
+        else_(None)
+    )
 
 # Record a non-wildcard bound symbol in the compact rewriter's lexical shadow set.
 def xar_compact_bind_sym(sym_2, bound):
@@ -104,11 +110,6 @@ def xar_compact_params_list_ctx(ps, bound, stbl, mod_ctx, acc):
             return xar_compact_params_list_ctx(tail(ps), bound, stbl, mod_ctx, cons(head(ps), acc))
     else:
         return reverse(xar_rev_append(acc, ps))
-
-# Convenience wrapper compacting parameter refinement predicates without symbol-table or module
-# context.
-def xar_compact_params_list(ps, bound, acc):
-    return xar_compact_params_list_ctx(ps, bound, None, None, acc)
 
 # Add all destructured binder variables of an `mv-let`/`bind` form to the compact rewriter's shadow
 # set.
@@ -158,10 +159,6 @@ def xar_compact_expr_list_ctx(xs, bound, stbl, mod_ctx, acc):
         return reverse(acc)
     else:
         return xar_compact_expr_list_ctx(tail(xs), bound, stbl, mod_ctx, cons(xar_compact_expr_ctx(head(xs), bound, stbl, mod_ctx), acc))
-
-# Convenience wrapper compacting a list of expressions without symbol-table or module context.
-def xar_compact_expr_list(xs, bound, acc):
-    return xar_compact_expr_list_ctx(xs, bound, None, None, acc)
 
 # Compact parallel `let`/`par-let` binding RHS expressions under the outer shadow set while
 # accumulating newly bound names.
@@ -303,10 +300,6 @@ def xar_compact_ret_rest_tp(rest, bound, stbl, tpset, mod_ctx):
 def xar_compact_ret_rest_ctx(rest, bound, stbl, mod_ctx):
     return xar_compact_ret_rest_tp(rest, bound, stbl, None, mod_ctx)
 
-# Convenience wrapper compacting a function/lambda tail without symbol-table or module context.
-def xar_compact_ret_rest(rest, bound):
-    return xar_compact_ret_rest_ctx(rest, bound, None, None)
-
 # Quasiquote depth-aware walker for AST compact rewriting (Sol-5):
 # never rewrites heads or keywords inside quasiquoted data; only rewrites active unquoted code at depth 1.
 def xar_compact_qq_ctx(expr, depth, bound, stbl, mod_ctx):
@@ -408,11 +401,6 @@ def xar_compact_expr_ctx(expr, bound, stbl, mod_ctx):
                 nhd = (ren if ((not (ren is None)) and (not (str(ren) in bound))) else hd)
                 return cons(nhd, xar_compact_expr_list_ctx(args, bound, stbl, mod_ctx, None))
 
-# Convenience wrapper running AST-level compact canonicalization with no symbol-table or module
-# context.
-def xar_compact_expr(expr, bound):
-    return xar_compact_expr_ctx(expr, bound, None, None)
-
 # Canonicalize top-level declarations (`defun`->`def`, `defun-local`->`def-`, `defstruct`->`struct`)
 # with top-level shadow bindings seeded in `top-bound`.
 def xar_compact_top_form_ctx_b(f, top_bound, stbl, mod_ctx):
@@ -487,10 +475,6 @@ def xar_compact_top_form_ctx_b(f, top_bound, stbl, mod_ctx):
 def xar_compact_top_form_ctx(f, stbl, mod_ctx):
     return xar_compact_top_form_ctx_b(f, {}, stbl, mod_ctx)
 
-# Convenience wrapper canonicalizing a single top-level form without symbol-table or module context.
-def xar_compact_top_form(f):
-    return xar_compact_top_form_ctx(f, None, None)
-
 # Inner loop for `xar-compact-forms-ctx` carrying top-level shadow bindings across forms.
 def xar_compact_forms_ctx_loop(forms, top_bound, stbl, mod_ctx, acc):
     if (forms is None):
@@ -508,10 +492,6 @@ def xar_compact_forms_ctx_loop(forms, top_bound, stbl, mod_ctx, acc):
 # top-level user definitions (`def`/`defmacro`/`data`/`struct`) for shadow-safe renaming.
 def xar_compact_forms_ctx(forms, stbl, mod_ctx, acc):
     return xar_compact_forms_ctx_loop(forms, xar_cs_collect_topfns(forms), stbl, mod_ctx, acc)
-
-# Convenience wrapper canonicalizing a form list without symbol-table or module context.
-def xar_compact_forms(forms, acc):
-    return xar_compact_forms_ctx(forms, None, None, acc)
 
 # Tail-recursive flat formatter (handles strings with escapes, 'quote, #(vec), dotted pairs)
 # Split a cons chain into its reversed proper elements and dotted tail, stopping before
@@ -1212,12 +1192,7 @@ def xar_cs_close_frame(stk):
             if (al_eq(pk, sym("expr")) and
                 (al_at(par, 1) >= 1) and
                 (al_at(par, 5) is None) and
-                (not (al_eq(fk, sym("params")) or
-                    al_eq(fk, sym("param-pair")) or
-                    al_eq(fk, sym("bnd")) or
-                    al_eq(fk, sym("bnds")) or
-                    al_eq(fk, sym("bnds-star")) or
-                    al_eq(fk, sym("pat"))))):
+                (not al_truthy(xar_cs_m_sym_in(fk, params, param_pair, bnd, bnds, bnds_star, pat)))):
                 return rem
             else:
                 fextra = al_at(fr, 4)
@@ -1227,20 +1202,10 @@ def xar_cs_close_frame(stk):
                 pextra = al_at(par, 4)
                 pctx = (None if al_eq(al_at(par, 5), sym("ret-ty")) else al_at(par, 5))
                 pqq = al_at(par, 6)
-                npar = ((
-                    [pk, pidx, pq, pbound, fextra, pctx, pqq]
-                    if al_eq(pk, sym("bind"))
-                    else [pk, pidx, pq, fextra, pextra, pctx, pqq]
-                ) if al_eq(fk, sym("params")) else ((
-                    [pk, pidx, pq, pbound, fextra, pctx, pqq]
-                    if (al_eq(pk, sym("params")) or al_eq(pk, sym("bnd")))
-                    else [pk, pidx, pq, pbound, pextra, pctx, pqq]
-                ) if al_eq(fk, sym("param-pair")) else (([pk, pidx, pq, pbound, fextra, pctx, pqq] if al_eq(pk, sym("bnds")) else ([pk, pidx, pq, fextra, fextra, pctx, pqq] if al_eq(pk, sym("bnds-star")) else [pk, pidx, pq, pbound, pextra, pctx, pqq])) if al_eq(fk, sym("bnd")) else ((
-                    [pk, pidx, pq, fextra, pextra, pctx, pqq]
-                    if (al_eq(pk, sym("let")) or al_eq(pk, sym("par-let")) or al_eq(pk, sym("let*")))
-                    else [pk, pidx, pq, pbound, pextra, pctx, pqq]
-                ) if (al_eq(fk, sym("bnds")) or al_eq(fk, sym("bnds-star"))) else (([pk, pidx, pq, fextra, pextra, pctx, pqq] if al_eq(pk, sym("match-cl")) else ([pk, pidx, pq, pbound, fextra, pctx, pqq] if al_eq(pk, sym("pat")) else [pk, pidx, pq, pbound, pextra, pctx, pqq])) if al_eq(fk, sym("pat")) else [pk, pidx, pq, pbound, pextra, pctx, pqq])))))
-                return cons(npar, tail(rem))
+                nb = (fextra if (al_eq(fk, sym("params")) and (not al_eq(pk, sym("bind")))) else (fextra if (al_eq(fk, sym("bnd")) and al_eq(pk, sym("bnds-star"))) else (fextra if (al_truthy(xar_cs_m_sym_in(fk, bnds, bnds_star)) and
+                    al_truthy(xar_cs_m_sym_in(pk, let, par_let, let_star_))) else (fextra if (al_eq(fk, sym("pat")) and al_eq(pk, sym("match-cl"))) else pbound))))
+                ne = (fextra if (al_eq(fk, sym("params")) and al_eq(pk, sym("bind"))) else (fextra if (al_eq(fk, sym("param-pair")) and al_truthy(xar_cs_m_sym_in(pk, params, bnd))) else (fextra if (al_eq(fk, sym("bnd")) and al_truthy(xar_cs_m_sym_in(pk, bnds, bnds_star))) else (fextra if (al_eq(fk, sym("pat")) and al_eq(pk, sym("pat"))) else pextra))))
+                return cons([pk, pidx, pq, nb, ne, pctx, pqq], tail(rem))
 
 # Push a context-typed frame (`expr`, `params`, `bnds`, `pat`, `raw`, etc.) on `(` to track lexical
 # scope and quote nesting.
@@ -1369,54 +1334,10 @@ def xar_cs_handle_atom(src, i, end, n, topfns, stk, pending, span_start, out):
             elif (al_eq(fk, sym("expr")) and al_num_eq(fidx, 0)):
                 hn = xar_cs_decode_sym(src, i, end)
                 is_bar = xar_cs_bar_tok_p(src, i, end)
-                if (al_equal(hn, "quote") or al_equal(hn, "export") or al_equal(hn, "import")):
+                if al_truthy(xar_pjtr_m_str_in(hn, "quote", "export", "import")):
                     return (cons([fk, 1, 1, fbound, fextra, None, 0], rem), span_start, out)
                 elif al_equal(hn, "quasiquote"):
                     return (cons([sym("qq"), 1, 0, fbound, fextra, None, 1], rem), span_start, out)
-                elif al_truthy(xar_str_eq2(hn, "defun", "def")):
-                    nfr = [sym("defun"), 1, 0, fbound, fextra, None, 0]
-                    if ((not al_truthy(is_bar)) and al_equal(hn, "defun")):
-                        return (cons(nfr, rem), end, xar_cs_emit(src, span_start, i, "def", out))
-                    else:
-                        return (cons(nfr, rem), span_start, out)
-                elif al_truthy(xar_str_eq2(hn, "defun-local", "def-")):
-                    nfr = [sym("defun"), 1, 0, fbound, fextra, None, 0]
-                    if ((not al_truthy(is_bar)) and al_equal(hn, "defun-local")):
-                        return (cons(nfr, rem), end, xar_cs_emit(src, span_start, i, "def-", out))
-                    else:
-                        return (cons(nfr, rem), span_start, out)
-                elif al_equal(hn, "defmacro"):
-                    return (cons([sym("defun"), 1, 0, fbound, fextra, None, 0], rem), span_start, out)
-                elif al_equal(hn, "lambda"):
-                    return (cons([sym("lambda"), 1, 0, fbound, fextra, None, 0], rem), span_start, out)
-                elif al_equal(hn, "let"):
-                    return (cons([sym("let"), 1, 0, fbound, fextra, None, 0], rem), span_start, out)
-                elif al_equal(hn, "par-let"):
-                    return (cons([sym("par-let"), 1, 0, fbound, fextra, None, 0], rem), span_start, out)
-                elif al_equal(hn, "let*"):
-                    return (cons([sym("let*"), 1, 0, fbound, fextra, None, 0], rem), span_start, out)
-                elif al_truthy(xar_str_eq2(hn, "mv-let", "bind")):
-                    nfr = [sym("bind"), 1, 0, fbound, fbound, None, 0]
-                    if ((not al_truthy(is_bar)) and al_equal(hn, "mv-let")):
-                        return (cons(nfr, rem), end, xar_cs_emit(src, span_start, i, "bind", out))
-                    else:
-                        return (cons(nfr, rem), span_start, out)
-                elif al_equal(hn, "case"):
-                    return (cons([sym("case"), 1, 0, fbound, fextra, None, 0], rem), span_start, out)
-                elif al_equal(hn, "match"):
-                    return (cons([sym("match"), 1, 0, fbound, fextra, None, 0], rem), span_start, out)
-                elif al_equal(hn, "recv-match"):
-                    return (cons([sym("recv-match"), 1, 0, fbound, fextra, None, 0], rem), span_start, out)
-                elif al_truthy(xar_str_eq2(hn, "defstruct", "struct")):
-                    nfr = [sym("struct"), 1, 1, fbound, fextra, None, 0]
-                    if ((not al_truthy(is_bar)) and al_equal(hn, "defstruct")):
-                        return (cons(nfr, rem), end, xar_cs_emit(src, span_start, i, "struct", out))
-                    else:
-                        return (cons(nfr, rem), span_start, out)
-                elif al_equal(hn, "data"):
-                    return (cons([sym("struct"), 1, 1, fbound, fextra, None, 0], rem), span_start, out)
-                elif al_equal(hn, "type"):
-                    return (cons([sym("struct"), 1, 1, fbound, fextra, None, 0], rem), span_start, out)
                 elif al_equal(hn, "make-map"):
                     nfr = [sym("expr"), 1, 0, fbound, fextra, None, 0]
                     if ((not al_truthy(is_bar)) and
@@ -1431,6 +1352,56 @@ def xar_cs_handle_atom(src, i, end, n, topfns, stk, pending, span_start, out):
                         return (cons(nfr, rem), end, xar_cs_emit(src, span_start, i, "map", out))
                     else:
                         return (cons(nfr, rem), span_start, out)
+                elif al_truthy(xar_pjtr_m_str_in(
+                    hn,
+                    "defun",
+                    "def",
+                    "defun-local",
+                    "def-",
+                    "defmacro",
+                    "lambda",
+                    "let",
+                    "par-let",
+                    "let*",
+                    "mv-let",
+                    "bind",
+                    "case",
+                    "match",
+                    "recv-match",
+                    "defstruct",
+                    "struct",
+                    "data",
+                    "type"
+                )):
+                    nfr = xar_pjtr_m_str_case(
+                        hn,
+                        ("defun"("def", "defun-local", "def-", "defmacro"))([sym("defun"), 1, 0, fbound, fextra, None, 0]),
+                        "lambda"([sym("lambda"), 1, 0, fbound, fextra, None, 0]),
+                        "let"([sym("let"), 1, 0, fbound, fextra, None, 0]),
+                        "par-let"([sym("par-let"), 1, 0, fbound, fextra, None, 0]),
+                        "let*"([sym("let*"), 1, 0, fbound, fextra, None, 0]),
+                        "mv-let"("bind")([sym("bind"), 1, 0, fbound, fbound, None, 0]),
+                        "case"([sym("case"), 1, 0, fbound, fextra, None, 0]),
+                        "match"([sym("match"), 1, 0, fbound, fextra, None, 0]),
+                        "recv-match"([sym("recv-match"), 1, 0, fbound, fextra, None, 0]),
+                        else_([sym("struct"), 1, 1, fbound, fextra, None, 0])
+                    )
+                    rep = (
+                        None
+                        if al_truthy(is_bar)
+                        else xar_pjtr_m_str_case(
+                            hn,
+                            "defun"("def"),
+                            "defun-local"("def-"),
+                            "mv-let"("bind"),
+                            "defstruct"("struct"),
+                            else_(None)
+                        )
+                    )
+                    if (rep is None):
+                        return (cons(nfr, rem), span_start, out)
+                    else:
+                        return (cons(nfr, rem), end, xar_cs_emit(src, span_start, i, rep, out))
                 else:
                     nfr = [sym("expr"), 1, 0, fbound, fextra, None, 0]
                     rep = (None if al_truthy(is_bar) else xar_cs_rename_builtin(hn))
@@ -1495,11 +1466,6 @@ def xar_cs_loop_ann(src, idx, n, topfns, stk, pending, span_start, out, annotate
             end = xar_atom_end(src, i, n, al_wrap((i + 1)))
             nstk, nspan, nout = xar_cs_handle_atom(src, i, end, n, topfns, stk, pending, span0, out0)
             return xar_cs_loop_ann(src, end, n, topfns, nstk, None, nspan, nout, annotate, rem0)
-
-# Single-pass streaming source rewriter preserving comments, whitespace, and indentation while
-# canonicalizing exact aliases (without annotations).
-def xar_cs_loop(src, idx, n, topfns, stk, pending, span_start, out):
-    return xar_cs_loop_ann(src, idx, n, topfns, stk, pending, span_start, out, None, None)
 
 # Entry point rewriting raw Alien source text in place with lexical-scope-aware compact alias
 # canonicalization and optional `; Alien:` top-level form annotations.

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 185 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 170 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -7,6 +7,62 @@
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
+
+/// Return true when `x` equals any of the given string literals (evaluating `x` once).
+// macro
+pub fn xar_pjtr_m_str_in(x: Val, strs: Val) -> Val {
+    let go = (|self_, v, xs, acc| {
+        if xs.is_none() {
+            reverse(acc)
+        } else {
+            self_(self_, v, tail(xs), cons(vec![sym("equal"), v, head(xs)], acc))
+        }
+    });
+    vec![sym("let"), vec![vec![sym("x#"), x]], vec![sym("or"), unquote_splicing(go(go, sym("x#"), strs, None))]]
+}
+
+/// Dispatch string `x` against `((s1 s2 ...) body...)`, `(s body...)`, or `(else body...)` clauses.
+// macro
+pub fn xar_pjtr_m_str_case(x: Val, clauses: Val) -> Val {
+    let mk_test = (|self_, v, ks, acc| {
+        if ks.is_none() {
+            let rs = reverse(acc);
+            if tail(rs).is_none() {
+                head(rs)
+            } else {
+                vec![sym("or"), unquote_splicing(rs)]
+            }
+        } else {
+            self_(self_, v, tail(ks), cons(vec![sym("equal"), v, head(ks)], acc))
+        }
+    });
+    let go = (|self_, v, cls, acc| {
+        if cls.is_none() {
+            reverse(acc)
+        } else {
+            let cl = head(cls);
+            let k = head(cl);
+            let body = tail(cl);
+            let tst = (if al_eq(k, sym("else")) { true } else { (if pairp(k) { mk_test(mk_test, v, k, None) } else { vec![sym("equal"), v, k] }) });
+            self_(self_, v, tail(cls), cons(vec![tst, unquote_splicing(body)], acc))
+        }
+    });
+    vec![sym("let"), vec![vec![sym("x#"), x]], vec![sym("cond"), unquote_splicing(go(go, sym("x#"), clauses, None))]]
+}
+
+/// Concatenate prelude snippets for each `(key code-expr)` whose `key` is present in `used`.
+// macro
+pub fn xar_pjtr_m_prelude(used: Val, pairs: Val) -> Val {
+    let go = (|self_, u, ps, acc| {
+        if ps.is_none() {
+            reverse(acc)
+        } else {
+            let p = head(ps);
+            self_(self_, u, tail(ps), cons(vec![sym("if"), vec![sym("has"), u, head(p)], head(tail(p)), ""], acc))
+        }
+    });
+    vec![sym("let"), vec![vec![sym("u#"), used]], vec![sym("cat"), unquote_splicing(go(go, sym("u#"), pairs, None))]]
+}
 
 /// Render Alien `nil` as `null` in JS/TS and `None` in Python/Rust.
 pub fn xar_lit_nil(lang: Val) -> Val {
@@ -53,82 +109,7 @@ pub fn xar_render_int_lit(q: Val, lang: Val) -> Val {
 
 /// Identify Alien primitive heads guaranteed to yield booleans (`t`/`nil`) so `and`/`or` rendering can emit native boolean operators safely.
 pub fn xar_bool_head_p(hn: Val) -> Val {
-    let n = hn.len();
-    if (n == 0) {
-        None
-    } else {
-        match al_at(hn, 0) {
-            60 => {
-                ((hn == "<") || (hn == "<="))
-            }
-            62 => {
-                ((hn == ">") || (hn == ">="))
-            }
-            61 => {
-                (hn == "=")
-            }
-            102 => {
-                (
-                    (hn == "fx<") ||
-                    (
-                        (hn == "fx<=") ||
-                        (
-                            (hn == "fx>") ||
-                            (
-                                (hn == "fx>=") ||
-                                (
-                                    (hn == "fx=") ||
-                                    (
-                                        (hn == "f64<") ||
-                                        (
-                                            (hn == "f64>") ||
-                                            (
-                                                (hn == "f64<=") ||
-                                                (
-                                                    (hn == "f64>=") ||
-                                                    ((hn == "f64=") || ((hn == "f64p") || ((hn == "f64-vecp") || (hn == "f32-vecp"))))
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            }
-            101 => {
-                ((hn == "eq") || (hn == "equal"))
-            }
-            110 => {
-                ((hn == "null") || ((hn == "not") || (hn == "numberp")))
-            }
-            112 => {
-                (hn == "pairp")
-            }
-            115 => {
-                ((hn == "symbolp") || (hn == "stringp"))
-            }
-            118 => {
-                (hn == "vecp")
-            }
-            109 => {
-                ((hn == "mapp") || (hn == "map-has"))
-            }
-            104 => {
-                (hn == "has")
-            }
-            105 => {
-                ((hn == "i64-vecp") || (hn == "i32-vecp"))
-            }
-            117 => {
-                (hn == "u8-vecp")
-            }
-            _ => {
-                None
-            }
-        }
-    }
+    xar_pjtr_m_str_in(hn, "<", "<=", ">", ">=", "=", "fx<", "fx<=", "fx>", "fx>=", "fx=", "f64<", "f64>", "f64<=", "f64>=", "f64=", "f64p", "f64-vecp", "f32-vecp", "eq", "equal", "null", "not", "numberp", "pairp", "symbolp", "stringp", "vecp", "mapp", "map-has", "has", "i64-vecp", "i32-vecp", "u8-vecp")
 }
 
 /// True when EXPR statically yields t/nil only (so host truthiness is faithful).
@@ -194,40 +175,12 @@ pub fn xar_render_cond_list(xs: Val, env: Val, stbl: Val, lang: Val, acc: Val) -
     }
 }
 
+/// Return true when `hn` is a numeric/fixnum/f64 comparison operator.
 pub fn xar_cmp_head_p(hn: Val) -> Val {
-    (
-        (hn == "=") ||
-        (
-            (hn == "fx=") ||
-            (
-                (hn == "f64=") ||
-                (
-                    (hn == "<") ||
-                    (
-                        (hn == "fx<") ||
-                        (
-                            (hn == "f64<") ||
-                            (
-                                (hn == "<=") ||
-                                (
-                                    (hn == "fx<=") ||
-                                    (
-                                        (hn == "f64<=") ||
-                                        (
-                                            (hn == ">") ||
-                                            ((hn == "fx>") || ((hn == "f64>") || ((hn == ">=") || ((hn == "fx>=") || (hn == "f64>=")))))
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
-    )
+    xar_pjtr_m_str_in(hn, "=", "fx=", "f64=", "<", "fx<", "f64<", "<=", "fx<=", "f64<=", ">", "fx>", "f64>", ">=", "fx>=", "f64>=")
 }
 
+/// Wrap a native boolean expression in `al_bool(...)` for Python/JS/TS so Alien predicates yield `True`/`None` or `true`/`null`.
 pub fn xar_wrap_al_bool(s: Val, lang: Val) -> Val {
     if ((lang == "py") || al_truthy(xar_str_eq2(lang, "js", "ts"))) {
         concat("al_bool(", s, ")")
@@ -236,28 +189,22 @@ pub fn xar_wrap_al_bool(s: Val, lang: Val) -> Val {
     }
 }
 
+/// Return true when `(hn ...)` with arity `n` renders directly as a host boolean expression.
 pub fn xar_raw_bool_call_p(hn: Val, n: Val) -> Val {
-    if ((hn == "not") && (n == 1)) {
-        true
-    } else {
-        if ((hn == "null") && (n == 1)) {
-            true
-        } else {
-            al_or(
-                (if al_truthy(xar_str_eq2(hn, "map-has", "has")) { (n == 2) } else { None }),
-                || if (((hn == "i64-vecp") ||
-                            (hn == "f64-vecp") ||
-                            (hn == "f32-vecp") ||
-                            (hn == "i32-vecp") ||
-                            (hn == "u8-vecp")) &&
-                        (n == 1)) {
-                    true
+    al_or(
+        (if al_truthy(xar_str_eq2(hn, "not", "null")) { (n == 1) } else { None }),
+        || al_or(
+            (if al_truthy(xar_str_eq2(hn, "map-has", "has")) { (n == 2) } else { None }),
+            || al_or(
+                if al_truthy(xar_pjtr_m_str_in(hn, "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp")) {
+                    (n == 1)
                 } else {
-                    (if al_truthy(xar_cmp_head_p(hn)) { (n >= 2) } else { None })
-                }
+                    None
+                },
+                || (if al_truthy(xar_cmp_head_p(hn)) { (n >= 2) } else { None })
             )
-        }
-    }
+        )
+    )
 }
 
 pub fn xar_py_num_eq_chain(vals: Val, acc: Val) -> Val {
@@ -484,7 +431,7 @@ pub fn xar_fx_wrap(s: Val) -> Val {
 /// Identify fixnum arithmetic/shift ops (`fx+`, `fx-`, `fx*`, `fx/`, `fxshl`) whose result must wrap
 /// to signed 61-bit range.
 pub fn xar_fx_wrap_op_p(hn: Val) -> Val {
-    ((hn == "fx+") || ((hn == "fx-") || ((hn == "fx*") || ((hn == "fx/") || (hn == "fxshl")))))
+    xar_pjtr_m_str_in(hn, "fx+", "fx-", "fx*", "fx/", "fxshl")
 }
 
 /// Master list of `al_*` semantics helpers and `sym` whose calls trigger conditional prelude emission
@@ -532,75 +479,7 @@ pub fn xar_helpers_used_loop(hs: Val, body: Val, acc: Val) -> Val {
 /// Emit Python implementations of the referenced `al_*` and `sym` helpers preserving Alien truthiness,
 /// byte strings, and 61-bit wrap.
 pub fn xar_prelude_py(used: Val) -> Val {
-    concat(if used.contains_key("sym") {
-        concat("class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)\n", "    __slots__ = (\"name\",)\n", "    def __init__(self, name): self.name = name\n", "    def __repr__(self): return self.name\n", "_al_syms = {}\n", "def sym(s): return _al_syms.setdefault(s, _AlSym(s))\n")
-    } else {
-        ""
-    }, if used.contains_key("al_truthy") {
-        "def al_truthy(x): return x is not None and x is not False  # only nil is false (0, \"\", [] are true)\n"
-    } else {
-        ""
-    }, if used.contains_key("al_bool") {
-        "def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)\n"
-    } else {
-        ""
-    }, if used.contains_key("al_num_eq") {
-        "def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)\n"
-    } else {
-        ""
-    }, if used.contains_key("al_or") {
-        "def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand\n"
-    } else {
-        ""
-    }, if used.contains_key("al_eq") {
-        concat("def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None\n", "    if a is b: return True\n", "    if (a is None or a is False) and (b is None or b is False): return True\n", "    return True if (type(a) is int and type(b) is int and a == b) else None\n")
-    } else {
-        ""
-    }, if used.contains_key("al_equal") {
-        concat("def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None\n", "    if a is b: return True\n", "    if (a is None or a is False) and (b is None or b is False): return True\n", "    if type(a) is not type(b): return None\n", "    if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None\n", "    if isinstance(a, dict):\n", "        if len(a) != len(b): return None\n", "        bm = {(type(bk), bk): (bk, bv) for bk, bv in b.items()}\n", "        for k, v in a.items():\n", "            hit = bm.get((type(k), k))\n", "            if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None\n", "        return True\n", "    if hasattr(a, \"__dataclass_fields__\"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None\n", "    return True if a == b else None\n")
-    } else {
-        ""
-    }, if used.contains_key("al_div") {
-        concat("def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixing int and float is an error\n", "    if type(a) is int and type(b) is int: return a // b\n", "    if type(a) is float and type(b) is float:\n", "        if b == 0.0:\n", "            if a == 0.0 or a != a: return float(\"nan\")\n", "            return float(\"-inf\") if ((a < 0.0) != (str(b) == \"-0.0\")) else float(\"inf\")\n", "        return a / b\n", "    raise TypeError(\"Cannot mix integer and float operands\")\n")
-    } else {
-        ""
-    }, if used.contains_key("al_int") {
-        concat("def al_int(x):  # int: integers unchanged, f64 truncated toward zero, strings parsed leniently (leading space/tab/CR/LF skipped; \"12abc\" -> 12, \"abc\" -> 0)\n", "    if type(x) is int: return x\n", "    if type(x) is float:\n", "        if x != x or x == float(\"inf\") or x == float(\"-inf\"): raise ValueError(\"int of a non-finite float\")\n", "        return int(x)\n", "    if type(x) is str:\n", "        i, n = 0, len(x)\n", "        while i < n and x[i] in \" \\t\\n\\r\": i += 1\n", "        j = i + 1 if i < n and x[i] in \"+-\" else i\n", "        k = j\n", "        while k < n and \"0\" <= x[k] <= \"9\": k += 1\n", "        return int(x[i:k]) if k > j else 0\n", "    raise TypeError(\"int: unsupported operand\")\n")
-    } else {
-        ""
-    }, if used.contains_key("al_at") {
-        concat("def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)\n", "    if v is None: return None\n", "    return v.encode(\"utf-8\", \"surrogateescape\")[i] if isinstance(v, str) else v[i]\n")
-    } else {
-        ""
-    }, if used.contains_key("al_len") {
-        concat("def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count\n", "    return len(v.encode(\"utf-8\", \"surrogateescape\")) if isinstance(v, str) else len(v)\n")
-    } else {
-        ""
-    }, if used.contains_key("al_sub") {
-        concat("def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes\n", "    if not isinstance(s, str): return s[i:j]\n", "    return s.encode(\"utf-8\", \"surrogateescape\")[i:j].decode(\"utf-8\", \"surrogateescape\")\n")
-    } else {
-        ""
-    }, if used.contains_key("al_vec_ref") {
-        "def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error\n"
-    } else {
-        ""
-    }, if used.contains_key("al_map_get_or") {
-        concat("def al_map_get_or(m, k, d):  # preserves nil values when key is present\n", "    if not isinstance(m, dict): raise TypeError(\"map-get-or: expected map\")\n", "    return m[k] if k in m else d\n")
-    } else {
-        ""
-    }, if used.contains_key("al_vec_get_or") {
-        concat("def al_vec_get_or(v, i, d):  # negative i counts from the end; out of range returns default\n", "    if not isinstance(v, list): raise TypeError(\"vec-get-or: expected vec\")\n", "    if type(i) is not int: raise TypeError(\"index must be an integer\")\n", "    k = i + len(v) if i < 0 else i\n", "    return v[k] if 0 <= k < len(v) else d\n")
-    } else {
-        ""
-    }, if used.contains_key("al_list_head_or") {
-        concat("def al_list_head_or(xs, d):  # head of list or default when empty\n", "    if xs is None: return d\n", "    if not isinstance(xs, (list, tuple)): raise TypeError(\"list-head-or: expected list\")\n", "    return d if len(xs) == 0 else xs[0]\n")
-    } else {
-        ""
-    }, if used.contains_key("al_wrap") {
-        "def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits\n"
-    } else {
-        ""
-    })
+    xar_pjtr_m_prelude(used, "sym"(concat("class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)\n", "    __slots__ = (\"name\",)\n", "    def __init__(self, name): self.name = name\n", "    def __repr__(self): return self.name\n", "_al_syms = {}\n", "def sym(s): return _al_syms.setdefault(s, _AlSym(s))\n")), "al_truthy"("def al_truthy(x): return x is not None and x is not False  # only nil is false (0, \"\", [] are true)\n"), "al_bool"("def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)\n"), "al_num_eq"("def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)\n"), "al_or"("def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand\n"), "al_eq"(concat("def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None\n", "    if a is b: return True\n", "    if (a is None or a is False) and (b is None or b is False): return True\n", "    return True if (type(a) is int and type(b) is int and a == b) else None\n")), "al_equal"(concat("def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None\n", "    if a is b: return True\n", "    if (a is None or a is False) and (b is None or b is False): return True\n", "    if type(a) is not type(b): return None\n", "    if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None\n", "    if isinstance(a, dict):\n", "        if len(a) != len(b): return None\n", "        bm = {(type(bk), bk): (bk, bv) for bk, bv in b.items()}\n", "        for k, v in a.items():\n", "            hit = bm.get((type(k), k))\n", "            if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None\n", "        return True\n", "    if hasattr(a, \"__dataclass_fields__\"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None\n", "    return True if a == b else None\n")), "al_div"(concat("def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixing int and float is an error\n", "    if type(a) is int and type(b) is int: return a // b\n", "    if type(a) is float and type(b) is float:\n", "        if b == 0.0:\n", "            if a == 0.0 or a != a: return float(\"nan\")\n", "            return float(\"-inf\") if ((a < 0.0) != (str(b) == \"-0.0\")) else float(\"inf\")\n", "        return a / b\n", "    raise TypeError(\"Cannot mix integer and float operands\")\n")), "al_int"(concat("def al_int(x):  # int: integers unchanged, f64 truncated toward zero, strings parsed leniently (leading space/tab/CR/LF skipped; \"12abc\" -> 12, \"abc\" -> 0)\n", "    if type(x) is int: return x\n", "    if type(x) is float:\n", "        if x != x or x == float(\"inf\") or x == float(\"-inf\"): raise ValueError(\"int of a non-finite float\")\n", "        return int(x)\n", "    if type(x) is str:\n", "        i, n = 0, len(x)\n", "        while i < n and x[i] in \" \\t\\n\\r\": i += 1\n", "        j = i + 1 if i < n and x[i] in \"+-\" else i\n", "        k = j\n", "        while k < n and \"0\" <= x[k] <= \"9\": k += 1\n", "        return int(x[i:k]) if k > j else 0\n", "    raise TypeError(\"int: unsupported operand\")\n")), "al_at"(concat("def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)\n", "    if v is None: return None\n", "    return v.encode(\"utf-8\", \"surrogateescape\")[i] if isinstance(v, str) else v[i]\n")), "al_len"(concat("def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count\n", "    return len(v.encode(\"utf-8\", \"surrogateescape\")) if isinstance(v, str) else len(v)\n")), "al_sub"(concat("def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes\n", "    if not isinstance(s, str): return s[i:j]\n", "    return s.encode(\"utf-8\", \"surrogateescape\")[i:j].decode(\"utf-8\", \"surrogateescape\")\n")), "al_vec_ref"("def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error\n"), "al_map_get_or"(concat("def al_map_get_or(m, k, d):  # preserves nil values when key is present\n", "    if not isinstance(m, dict): raise TypeError(\"map-get-or: expected map\")\n", "    return m[k] if k in m else d\n")), "al_vec_get_or"(concat("def al_vec_get_or(v, i, d):  # negative i counts from the end; out of range returns default\n", "    if not isinstance(v, list): raise TypeError(\"vec-get-or: expected vec\")\n", "    if type(i) is not int: raise TypeError(\"index must be an integer\")\n", "    k = i + len(v) if i < 0 else i\n", "    return v[k] if 0 <= k < len(v) else d\n")), "al_list_head_or"(concat("def al_list_head_or(xs, d):  # head of list or default when empty\n", "    if xs is None: return d\n", "    if not isinstance(xs, (list, tuple)): raise TypeError(\"list-head-or: expected list\")\n", "    return d if len(xs) == 0 else xs[0]\n")), "al_wrap"("def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits\n"))
 }
 
 /// Emit JS or TypeScript implementations of the referenced `al_*` and `sym` helpers (BigInt
@@ -791,29 +670,11 @@ pub fn xar_wrap_recv(s: Val) -> Val {
 pub fn xar_f64_lit(x: Val, lang: Val) -> Val {
     let t0 = x.to_string();
     if (!(x == x)) {
-        if (lang == "py") {
-            "float('nan')"
-        } else if (lang == "rust") {
-            "f64::NAN"
-        } else {
-            "NaN"
-        }
+        xar_lang_case(lang, "float('nan')", "NaN", "f64::NAN")
     } else if (t0 == "inf") {
-        if (lang == "py") {
-            "float('inf')"
-        } else if (lang == "rust") {
-            "f64::INFINITY"
-        } else {
-            "Infinity"
-        }
+        xar_lang_case(lang, "float('inf')", "Infinity", "f64::INFINITY")
     } else if (t0 == "-inf") {
-        if (lang == "py") {
-            "(-float('inf'))"
-        } else if (lang == "rust") {
-            "f64::NEG_INFINITY"
-        } else {
-            "(-Infinity)"
-        }
+        xar_lang_case(lang, "(-float('inf'))", "(-Infinity)", "f64::NEG_INFINITY")
     } else {
         t0
     }
@@ -1006,61 +867,7 @@ pub fn xar_render_expr_list(xs: Val, env: Val, stbl: Val, lang: Val, acc: Val) -
 /// Map arithmetic, bitwise, comparison, and boolean builtins to their target-language infix operator
 /// token.
 pub fn xar_infix_op(hn: Val, lang: Val) -> Val {
-    if ((hn == "+") || (hn == "fx+") || (hn == "f64+")) {
-        "+"
-    } else if ((hn == "-") || (hn == "fx-") || (hn == "f64-")) {
-        "-"
-    } else if ((hn == "*") || (hn == "fx*") || (hn == "f64*")) {
-        "*"
-    } else if al_truthy(xar_str_eq2(hn, "/", "fx/")) {
-        if (lang == "py") {
-            "//"
-        } else {
-            "/"
-        }
-    } else if (hn == "f64/") {
-        "/"
-    } else if al_truthy(xar_str_eq2(hn, "mod", "fxmod")) {
-        "%"
-    } else if (hn == "fxand") {
-        "&"
-    } else if (hn == "fxor") {
-        "|"
-    } else if (hn == "fxxor") {
-        "^"
-    } else if (hn == "fxshl") {
-        "<<"
-    } else if (hn == "fxshr") {
-        ">>"
-    } else if ((hn == "<") || (hn == "fx<") || (hn == "f64<")) {
-        "<"
-    } else if ((hn == "<=") || (hn == "fx<=") || (hn == "f64<=")) {
-        "<="
-    } else if ((hn == ">") || (hn == "fx>") || (hn == "f64>")) {
-        ">"
-    } else if ((hn == ">=") || (hn == "fx>=") || (hn == "f64>=")) {
-        ">="
-    } else if ((hn == "=") || (hn == "fx=") || (hn == "f64=") || (hn == "eq") || (hn == "equal")) {
-        if al_truthy(xar_str_eq2(lang, "js", "ts")) {
-            "==="
-        } else {
-            "=="
-        }
-    } else if (hn == "and") {
-        if (lang == "py") {
-            "and"
-        } else {
-            "&&"
-        }
-    } else if (hn == "or") {
-        if (lang == "py") {
-            "or"
-        } else {
-            "||"
-        }
-    } else {
-        None
-    }
+    xar_pjtr_m_str_case(hn, ("+"("fx+", "f64+"))("+"), ("-"("fx-", "f64-"))("-"), ("*"("fx*", "f64*"))("*"), "/"("fx/")((if (lang == "py") { "//" } else { "/" })), "f64/"("/"), "mod"("fxmod")("%"), "fxand"("&"), "fxor"("|"), "fxxor"("^"), "fxshl"("<<"), "fxshr"(">>"), ("<"("fx<", "f64<"))("<"), ("<="("fx<=", "f64<="))("<="), (">"("fx>", "f64>"))(">"), (">="("fx>=", "f64>="))(">="), ("="("fx=", "f64=", "eq", "equal"))((if al_truthy(xar_str_eq2(lang, "js", "ts")) { "===" } else { "==" })), "and"((if (lang == "py") { "and" } else { "&&" })), "or"((if (lang == "py") { "or" } else { "||" })), else_(None))
 }
 
 /// Render an infix operator expression and apply 61-bit `al_wrap` when the head is a wrapping fixnum
@@ -1089,33 +896,12 @@ pub fn xar_render_infix_raw(hn: Val, args: Val, env: Val, stbl: Val, lang: Val) 
     let op = xar_infix_op(hn, lang);
     let n = xar_proper_list_len(args);
     if (n == 0) {
-        if al_truthy(xar_str_eq2(hn, "+", "fx+")) {
-            xar_render_int_lit(0, lang)
-        } else if (hn == "f64+") {
-            "0.0"
-        } else if al_truthy(xar_str_eq2(hn, "*", "fx*")) {
-            xar_render_int_lit(1, lang)
-        } else if (hn == "f64*") {
-            "1.0"
-        } else if (hn == "and") {
-            xar_lit_true(lang)
-        } else if (hn == "or") {
-            xar_lit_nil(lang)
-        } else {
-            concat(xar_sanitize_ident(hn, lang, xar_env_kw(env)), "()")
-        }
+        xar_pjtr_m_str_case(hn, "+"("fx+")(xar_render_int_lit(0, lang)), "f64+"("0.0"), "*"("fx*")(xar_render_int_lit(1, lang)), "f64*"("1.0"), "and"(xar_lit_true(lang)), "or"(xar_lit_nil(lang)), else_(concat(xar_sanitize_ident(hn, lang, xar_env_kw(env)), "()")))
     } else if (n == 1) {
         let a0 = xar_render_expr(head(args), env, stbl, lang);
-        if ((hn == "-") || (hn == "fx-") || (hn == "f64-")) {
+        if al_truthy(xar_pjtr_m_str_in(hn, "-", "fx-", "f64-")) {
             concat("(-", xar_wrap_recv(a0), ")")
-        } else if ((hn == "+") ||
-            (hn == "fx+") ||
-            (hn == "f64+") ||
-            (hn == "*") ||
-            (hn == "fx*") ||
-            (hn == "f64*") ||
-            (hn == "and") ||
-            (hn == "or")) {
+        } else if al_truthy(xar_pjtr_m_str_in(hn, "+", "fx+", "f64+", "*", "fx*", "f64*", "and", "or")) {
             a0
         } else {
             concat(xar_sanitize_ident(hn, lang, xar_env_kw(env)), "(", a0, ")")
@@ -1131,8 +917,7 @@ pub fn xar_render_infix_raw(hn: Val, args: Val, env: Val, stbl: Val, lang: Val) 
         };
         concat("(", a0, " ", op, " ", rhs, ")")
     } else {
-        let vals = xar_render_expr_list(args, env, stbl, lang, None);
-        concat("(", string_join(vals, concat(" ", op, " ")), ")")
+        concat("(", string_join(xar_render_expr_list(args, env, stbl, lang, None), concat(" ", op, " ")), ")")
     }
 }
 
@@ -1468,14 +1253,7 @@ pub fn xar_render_compound_expr(expr: Val, env: Val, stbl: Val, lang: Val) -> Va
     let hd = head(expr);
     let args = tail(expr);
     let hn = hd.to_string();
-    if ((hn == "let") ||
-        (hn == "par-let") ||
-        (hn == "let*") ||
-        (hn == "mv-let") ||
-        (hn == "bind") ||
-        (hn == "case") ||
-        (hn == "match") ||
-        (hn == "recv-match")) {
+    if al_truthy(xar_pjtr_m_str_in(hn, "let", "par-let", "let*", "mv-let", "bind", "case", "match", "recv-match")) {
         if al_truthy(xar_str_eq2(lang, "js", "ts")) {
             let bstr = xar_render_stmts(vec![expr], "ret", 1, env, stbl, lang, None);
             concat("(() => {\n", bstr, "})()")
@@ -1861,6 +1639,12 @@ pub fn xar_py_float_vals(args: Val, vals: Val, acc: Val) -> Val {
     }
 }
 
+/// Render `fn(arg1, arg2, ...)` from an Alien argument list.
+// local
+fn xar_pjtr_m_call_list(fn_: String, args: Val, env: Val, stbl: Val, lang: Val) -> String {
+    concat(fn_, "(", string_join(xar_render_expr_list(args, env, stbl, lang, None), ", "), ")")
+}
+
 /// Dispatch any symbol-headed S-expression through local shadowing, builtins, typed arrays, compound
 /// forms, ADT constructors, or user calls.
 pub fn xar_render_builtin_expr(expr: Val, env: Val, stbl: Val, lang: Val) -> Val {
@@ -1896,21 +1680,20 @@ pub fn xar_render_builtin_expr(expr: Val, env: Val, stbl: Val, lang: Val) -> Val
     } else if (hn == "->>") {
         xar_render_expr(xar_desugar_thread(args, env), env, stbl, lang)
     } else if (hn == "__xa_vec_lit") {
-        let vals = xar_render_expr_list(args, env, stbl, lang, None);
+        let inner = string_join(xar_render_expr_list(args, env, stbl, lang, None), ", ");
         if (lang == "rust") {
-            concat("vec![", string_join(vals, ", "), "]")
+            concat("vec![", inner, "]")
         } else {
-            concat("[", string_join(vals, ", "), "]")
+            concat("[", inner, "]")
         }
     } else if al_truthy(xar_str_eq2(hn, "and", "or")) {
         xar_render_andor(hn, args, env, stbl, lang)
     } else if ((hn == "eq") && (n == 2)) {
-        concat("al_eq(", string_join(xar_render_expr_list(args, env, stbl, lang, None), ", "), ")")
+        xar_pjtr_m_call_list("al_eq", args, env, stbl, lang)
     } else if ((hn == "equal") && (n == 2) && ((lang == "py") || al_truthy(xar_str_eq2(lang, "js", "ts")))) {
-        concat("al_equal(", string_join(xar_render_expr_list(args, env, stbl, lang, None), ", "), ")")
+        xar_pjtr_m_call_list("al_equal", args, env, stbl, lang)
     } else if ((hn == "f64/") && (lang == "py") && (n >= 2)) {
-        let vals0 = xar_render_expr_list(args, env, stbl, lang, None);
-        let vals = xar_py_float_vals(args, vals0, None);
+        let vals = xar_py_float_vals(args, xar_render_expr_list(args, env, stbl, lang, None), None);
         xar_render_helper_fold("al_div", tail(vals), head(vals))
     } else if ((hn == "/") && (n >= 2)) {
         let vals = xar_render_expr_list(args, env, stbl, lang, None);
@@ -1926,21 +1709,12 @@ pub fn xar_render_builtin_expr(expr: Val, env: Val, stbl: Val, lang: Val) -> Val
     } else if al_truthy(xar_infix_op(hn, lang)) {
         xar_render_infix(hn, args, env, stbl, lang)
     } else if ((hn == "if") && (n >= 2)) {
-        let c = xar_render_cond(head(args), env, stbl, lang);
-        let th = xar_render_expr(head(tail(args)), env, stbl, lang);
-        let el = if (n >= 3) {
+        xar_fmt_cond_expr(xar_render_cond(head(args), env, stbl, lang), xar_render_expr(head(tail(args)), env, stbl, lang), if (n >= 3) {
             xar_render_expr(head(tail(tail(args))), env, stbl, lang)
         } else {
             xar_lit_nil(lang)
-        };
-        xar_fmt_cond_expr(c, th, el, lang)
-    } else if (((hn == "vec-ref") ||
-            (hn == "at") ||
-            (hn == "i64-vec-ref") ||
-            (hn == "f64-vec-ref") ||
-            (hn == "f32-vec-ref") ||
-            (hn == "i32-vec-ref") ||
-            (hn == "u8-vec-ref")) &&
+        }, lang)
+    } else if (al_truthy(xar_pjtr_m_str_in(hn, "vec-ref", "at", "i64-vec-ref", "f64-vec-ref", "f32-vec-ref", "i32-vec-ref", "u8-vec-ref")) &&
         (n == 2)) {
         let v0 = xar_render_expr(head(args), env, stbl, lang);
         let i = xar_render_expr(head(tail(args)), env, stbl, lang);
@@ -1956,125 +1730,78 @@ pub fn xar_render_builtin_expr(expr: Val, env: Val, stbl: Val, lang: Val) -> Val
         } else {
             concat("al_vec_ref(", v0, ", ", i, ")")
         }
-    } else if (((hn == "i64-vec-make") ||
-            (hn == "f32-vec-make") ||
-            (hn == "i32-vec-make") ||
-            (hn == "u8-vec-make")) &&
+    } else if (al_truthy(xar_pjtr_m_str_in(hn, "i64-vec-make", "f32-vec-make", "i32-vec-make", "u8-vec-make")) &&
         (n == 2)) {
         let cnt = xar_render_expr(head(args), env, stbl, lang);
         let fill = xar_render_expr(head(tail(args)), env, stbl, lang);
-        let js_ctor = (if (hn == "f32-vec-make") { "Float32Array" } else { (if (hn == "i32-vec-make") { "Int32Array" } else { (if (hn == "u8-vec-make") { "Uint8Array" } else { None }) }) });
-        if (lang == "py") {
-            concat("([", fill, "] * ", xar_wrap_recv(cnt), ")")
-        } else if al_truthy(xar_str_eq2(lang, "js", "ts")) {
+        let js_ctor = xar_pjtr_m_str_case(hn, "f32-vec-make"("Float32Array"), "i32-vec-make"("Int32Array"), "u8-vec-make"("Uint8Array"), else_(None));
+        xar_lang_case(
+            lang,
+            concat("([", fill, "] * ", xar_wrap_recv(cnt), ")"),
             if js_ctor.is_none() {
                 concat("new Array(al_idx(", cnt, ")).fill(", fill, ")")
             } else {
-                concat("new ", js_ctor, "(al_idx(", cnt, ")).fill(", if ((hn == "u8-vec-make") || (hn == "i32-vec-make")) {
+                concat("new ", js_ctor, "(al_idx(", cnt, ")).fill(", if al_truthy(xar_str_eq2(hn, "u8-vec-make", "i32-vec-make")) {
                     concat("Number(", fill, ")")
                 } else {
                     fill
                 }, ")")
-            }
-        } else {
+            },
             concat("vec![", fill, "; (", cnt, ") as usize]")
-        }
-    } else if (((hn == "i64-vec-from-list") ||
-            (hn == "f64-vec-from-list") ||
-            (hn == "f32-vec-from-list") ||
-            (hn == "i32-vec-from-list") ||
-            (hn == "u8-vec-from-list")) &&
+        )
+    } else if (al_truthy(xar_pjtr_m_str_in(hn, "i64-vec-from-list", "f64-vec-from-list", "f32-vec-from-list", "i32-vec-from-list", "u8-vec-from-list")) &&
         (n == 1)) {
         let xs = xar_render_expr(head(args), env, stbl, lang);
-        let js_ctor = (if (hn == "f64-vec-from-list") { "Float64Array" } else { (if (hn == "f32-vec-from-list") { "Float32Array" } else { (if (hn == "i32-vec-from-list") { "Int32Array" } else { (if (hn == "u8-vec-from-list") { "Uint8Array" } else { None }) }) }) });
-        if (lang == "py") {
+        let js_ctor = xar_pjtr_m_str_case(hn, "f64-vec-from-list"("Float64Array"), "f32-vec-from-list"("Float32Array"), "i32-vec-from-list"("Int32Array"), "u8-vec-from-list"("Uint8Array"), else_(None));
+        xar_lang_case(
+            lang,
             if (hn == "f64-vec-from-list") {
                 concat("[float(_x) for _x in ", xs, "]")
             } else {
                 concat("list(", xs, ")")
-            }
-        } else if al_truthy(xar_str_eq2(lang, "js", "ts")) {
-            if js_ctor.is_none() {
-                concat("[...", xs, "]")
-            } else if ((hn == "f64-vec-from-list") || (hn == "u8-vec-from-list") || (hn == "i32-vec-from-list")) {
-                concat(js_ctor, ".from(", xs, ", Number)")
-            } else {
-                concat("new ", js_ctor, "(", xs, ")")
-            }
-        } else {
+            },
+            (if js_ctor.is_none() { concat("[...", xs, "]") } else { (if al_truthy(xar_pjtr_m_str_in(hn, "f64-vec-from-list", "u8-vec-from-list", "i32-vec-from-list")) { concat(js_ctor, ".from(", xs, ", Number)") } else { concat("new ", js_ctor, "(", xs, ")") }) }),
             concat(xar_wrap_recv(xs), ".clone()")
-        }
-    } else if (((hn == "i64-vec-sum") ||
-            (hn == "f64-vec-sum") ||
-            (hn == "f32-vec-sum") ||
-            (hn == "i32-vec-sum") ||
-            (hn == "u8-vec-sum")) &&
+        )
+    } else if (al_truthy(xar_pjtr_m_str_in(hn, "i64-vec-sum", "f64-vec-sum", "f32-vec-sum", "i32-vec-sum", "u8-vec-sum")) &&
         (n == 1)) {
         let v = xar_render_expr(head(args), env, stbl, lang);
-        if (lang == "py") {
-            concat("sum(", v, ")")
-        } else if al_truthy(xar_str_eq2(lang, "js", "ts")) {
-            if (hn == "i64-vec-sum") {
-                concat(xar_wrap_recv(v), ".reduce((a, b) => a + b, 0n)")
-            } else if ((hn == "i32-vec-sum") || (hn == "u8-vec-sum")) {
-                concat(xar_wrap_recv(v), ".reduce((a, b) => a + BigInt(b), 0n)")
-            } else {
-                concat(xar_wrap_recv(v), ".reduce((a, b) => a + b, 0)")
-            }
-        } else {
+        xar_lang_case(
+            lang,
+            concat("sum(", v, ")"),
+            (if (hn == "i64-vec-sum") { concat(xar_wrap_recv(v), ".reduce((a, b) => a + b, 0n)") } else { (if al_truthy(xar_str_eq2(hn, "i32-vec-sum", "u8-vec-sum")) { concat(xar_wrap_recv(v), ".reduce((a, b) => a + BigInt(b), 0n)") } else { concat(xar_wrap_recv(v), ".reduce((a, b) => a + b, 0)") }) }),
             concat(xar_wrap_recv(v), ".iter().sum()")
-        }
+        )
     } else if (al_truthy(xar_str_eq2(hn, "map-get", "get")) && (n == 2)) {
-        let m = xar_wrap_recv(xar_render_expr(head(args), env, stbl, lang));
-        let k = xar_render_expr(head(tail(args)), env, stbl, lang);
-        concat(m, ".get(", k, ")")
+        concat(xar_wrap_recv(xar_render_expr(head(args), env, stbl, lang)), ".get(", xar_render_expr(head(tail(args)), env, stbl, lang), ")")
     } else if (al_truthy(xar_str_eq2(hn, "map-get-or", "get-or")) && (n == 3)) {
-        let vals = xar_render_expr_list(args, env, stbl, lang, None);
-        concat("al_map_get_or(", string_join(vals, ", "), ")")
+        xar_pjtr_m_call_list("al_map_get_or", args, env, stbl, lang)
     } else if (al_truthy(xar_str_eq2(hn, "vec-get-or", "pvec-get-or")) && (n == 3)) {
-        let vals = xar_render_expr_list(args, env, stbl, lang, None);
-        concat("al_vec_get_or(", string_join(vals, ", "), ")")
+        xar_pjtr_m_call_list("al_vec_get_or", args, env, stbl, lang)
     } else if ((hn == "list-head-or") && (n == 2)) {
-        let vals = xar_render_expr_list(args, env, stbl, lang, None);
-        concat("al_list_head_or(", string_join(vals, ", "), ")")
+        xar_pjtr_m_call_list("al_list_head_or", args, env, stbl, lang)
     } else if (al_truthy(xar_str_eq2(hn, "map-put", "put")) && (n == 3)) {
-        let fn_ = xar_env_lookup_str("map-put", env, lang);
-        let vals = xar_render_expr_list(args, env, stbl, lang, None);
-        concat(fn_, "(", string_join(vals, ", "), ")")
+        xar_pjtr_m_call_list(xar_env_lookup_str("map-put", env, lang), args, env, stbl, lang)
     } else if (al_truthy(xar_str_eq2(hn, "map-del", "del")) && (n == 2)) {
-        let fn_ = xar_env_lookup_str("map-del", env, lang);
-        let vals = xar_render_expr_list(args, env, stbl, lang, None);
-        concat(fn_, "(", string_join(vals, ", "), ")")
-    } else if (((hn == "slice") || (hn == "substring") || (hn == "sub")) && (n == 3)) {
+        xar_pjtr_m_call_list(xar_env_lookup_str("map-del", env, lang), args, env, stbl, lang)
+    } else if (al_truthy(xar_pjtr_m_str_in(hn, "slice", "substring", "sub")) && (n == 3)) {
         let s = xar_wrap_recv(xar_render_expr(head(args), env, stbl, lang));
         let i = xar_render_expr(head(tail(args)), env, stbl, lang);
         let j = xar_render_expr(head(tail(tail(args))), env, stbl, lang);
-        if ((lang == "py") || (lang == "js") || (lang == "ts")) {
-            concat("al_sub(", s, ", ", i, ", ", j, ")")
-        } else {
+        if (lang == "rust") {
             concat("(&", s, "[", i, "..", j, "] /* approximate: byte-string sub, panics off a UTF-8 boundary */)")
+        } else {
+            concat("al_sub(", s, ", ", i, ", ", j, ")")
         }
     } else if (al_truthy(xar_str_eq2(hn, "char-code-at", "byte")) && (n == 2)) {
-        let s = xar_render_expr(head(args), env, stbl, lang);
-        let i = xar_render_expr(head(tail(args)), env, stbl, lang);
-        concat("al_at(", s, ", ", i, ")")
-    } else if (((hn == "string-length") ||
-            (hn == "vec-len") ||
-            (hn == "map-len") ||
-            (hn == "length") ||
-            (hn == "slice-len") ||
-            (hn == "i64-vec-len") ||
-            (hn == "f64-vec-len") ||
-            (hn == "f32-vec-len") ||
-            (hn == "i32-vec-len") ||
-            (hn == "u8-vec-len") ||
-            (hn == "len")) &&
+        concat("al_at(", xar_render_expr(head(args), env, stbl, lang), ", ", xar_render_expr(head(tail(args)), env, stbl, lang), ")")
+    } else if (al_truthy(xar_pjtr_m_str_in(hn, "string-length", "vec-len", "map-len", "length", "slice-len", "i64-vec-len", "f64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "len")) &&
         (n == 1)) {
         let x = xar_render_expr(head(args), env, stbl, lang);
-        if ((lang == "py") || (lang == "js") || (lang == "ts")) {
-            concat("al_len(", x, ")")
-        } else {
+        if (lang == "rust") {
             concat(xar_wrap_recv(x), ".len()")
+        } else {
+            concat("al_len(", x, ")")
         }
     } else if al_truthy(xar_str_eq2(hn, "string-append", "cat")) {
         let vals = xar_render_expr_list(args, env, stbl, lang, None);
@@ -2089,23 +1816,20 @@ pub fn xar_render_builtin_expr(expr: Val, env: Val, stbl: Val, lang: Val) -> Val
         }
     } else if ((hn == "str") && (n == 1)) {
         let x = xar_render_expr(head(args), env, stbl, lang);
-        if (lang == "py") {
-            concat("str(", x, ")")
-        } else if al_truthy(xar_str_eq2(lang, "js", "ts")) {
-            concat("al_str(", x, ")")
-        } else {
+        xar_lang_case(
+            lang,
+            concat("str(", x, ")"),
+            concat("al_str(", x, ")"),
             concat(xar_wrap_recv(x), ".to_string()")
-        }
+        )
     } else if (al_truthy(xar_str_eq2(hn, "string-to-symbol", "sym")) && (n == 1)) {
-        let fn_ = xar_env_lookup_str("string-to-symbol", env, lang);
-        let x = xar_render_expr(head(args), env, stbl, lang);
-        concat(fn_, "(", x, ")")
+        concat(xar_env_lookup_str("string-to-symbol", env, lang), "(", xar_render_expr(head(args), env, stbl, lang), ")")
     } else if ((hn == "int") && (n == 1)) {
         let x = xar_render_expr(head(args), env, stbl, lang);
-        if ((lang == "py") || al_truthy(xar_str_eq2(lang, "js", "ts"))) {
-            concat("al_int(", x, ")")
-        } else {
+        if (lang == "rust") {
             concat("(", xar_wrap_recv(x), " as i64)")
+        } else {
+            concat("al_int(", x, ")")
         }
     } else if ((hn == "car") && (n == 1)) {
         concat("head(", xar_render_expr(head(args), env, stbl, lang), ")")
@@ -2118,23 +1842,16 @@ pub fn xar_render_builtin_expr(expr: Val, env: Val, stbl: Val, lang: Val) -> Val
     } else if ((hn == "list") && (n == 0)) {
         xar_lit_nil(lang)
     } else if al_truthy(xar_str_eq2(hn, "list", "vec")) {
-        let vals = xar_render_expr_list(args, env, stbl, lang, None);
         xar_fmt_delim(
             (if (lang == "rust") { "vec![" } else { "[" }),
             "]",
-            vals,
+            xar_render_expr_list(args, env, stbl, lang, None),
             xar_lang_unit(lang),
             None,
             100
         )
     } else if ((hn == "make-map") && (n == 0)) {
-        if (lang == "py") {
-            "{}"
-        } else if al_truthy(xar_str_eq2(lang, "js", "ts")) {
-            "new Map()"
-        } else {
-            "Map::new()"
-        }
+        xar_lang_case(lang, "{}", "new Map()", "Map::new()")
     } else if (hn == "map") {
         xar_render_map_expr(args, env, stbl, lang)
     } else if ((hn == "funcall") && (n >= 1)) {
@@ -2149,13 +1866,12 @@ pub fn xar_render_builtin_expr(expr: Val, env: Val, stbl: Val, lang: Val) -> Val
     } else if ((hn == "apply") && (n == 2)) {
         let f = xar_wrap_recv(xar_render_expr(head(args), env, stbl, lang));
         let a = xar_render_expr(head(tail(args)), env, stbl, lang);
-        if (lang == "py") {
-            concat(f, "(*", xar_wrap_recv(a), ")")
-        } else if al_truthy(xar_str_eq2(lang, "js", "ts")) {
-            concat(f, "(...", xar_wrap_recv(a), ")")
-        } else {
+        xar_lang_case(
+            lang,
+            concat(f, "(*", xar_wrap_recv(a), ")"),
+            concat(f, "(...", xar_wrap_recv(a), ")"),
             concat("apply(", f, ", ", a, ")")
-        }
+        )
     } else if (hn == "values") {
         let vals = xar_render_expr_list(args, env, stbl, lang, None);
         if (xar_proper_list_len(vals) == 1) {
@@ -2165,45 +1881,10 @@ pub fn xar_render_builtin_expr(expr: Val, env: Val, stbl: Val, lang: Val) -> Val
         } else {
             concat("(", string_join(vals, ", "), ")")
         }
-    } else if ((hn == "let") ||
-        (hn == "par-let") ||
-        (hn == "let*") ||
-        (hn == "mv-let") ||
-        (hn == "bind") ||
-        (hn == "progn") ||
-        (hn == "with-arena") ||
-        (hn == "cond") ||
-        (hn == "case") ||
-        (hn == "match") ||
-        (hn == "recv-match") ||
-        (hn == "lambda") ||
-        (hn == "error") ||
-        (hn == "catch-return") ||
-        (hn == "return-val")) {
+    } else if al_truthy(xar_pjtr_m_str_in(hn, "let", "par-let", "let*", "mv-let", "bind", "progn", "with-arena", "cond", "case", "match", "recv-match", "lambda", "error", "catch-return", "return-val")) {
         xar_render_compound_expr(expr, env, stbl, lang)
-    } else if ((hn == "mmap-file") ||
-        (hn == "f64-vec-axpy") ||
-        (hn == "f64-vec-set") ||
-        (hn == "f32-vec-set") ||
-        (hn == "f32-vec-dot") ||
-        (hn == "f32-vec-add") ||
-        (hn == "f32-vec-scale") ||
-        (hn == "i32-vec-set") ||
-        (hn == "i32-vec-add") ||
-        (hn == "i32-vec-dot") ||
-        (hn == "u8-vec-set") ||
-        (hn == "u8-vec-find") ||
-        (hn == "xa-jit-sandbox-stats") ||
-        (hn == "xa-jit-sandbox-isolated") ||
-        (hn == "unix-listen") ||
-        (hn == "unix-accept") ||
-        (hn == "unix-connect") ||
-        (hn == "unix-read-line") ||
-        (hn == "unix-write") ||
-        (hn == "unix-close")) {
-        let fn_ = xar_env_lookup_str(hn, env, lang);
-        let vals = xar_render_expr_list(args, env, stbl, lang, None);
-        concat(fn_, "(", string_join(vals, ", "), ")")
+    } else if al_truthy(xar_pjtr_m_str_in(hn, "mmap-file", "f64-vec-axpy", "f64-vec-set", "f32-vec-set", "f32-vec-dot", "f32-vec-add", "f32-vec-scale", "i32-vec-set", "i32-vec-add", "i32-vec-dot", "u8-vec-set", "u8-vec-find", "xa-jit-sandbox-stats", "xa-jit-sandbox-isolated", "unix-listen", "unix-accept", "unix-connect", "unix-read-line", "unix-write", "unix-close")) {
+        xar_pjtr_m_call_list(xar_env_lookup_str(hn, env, lang), args, env, stbl, lang)
     } else if al_truthy(xar_adt_ctor_head_p(hn, env, stbl)) {
         let (adt_key, base_key, vmem, tmod) = xar_resolve_adt_var(hn, env, stbl);
         let kw = xar_env_kw(env);
@@ -2416,11 +2097,6 @@ pub fn xar_adt_zero_field_in_p(pat: Val, env: Val, stbl: Val) -> Val {
     }
 }
 
-/// Test whether a bare symbol is a top-level 0-field ADT variant.
-pub fn xar_adt_zero_field_p(pat: Val, stbl: Val) -> Val {
-    xar_adt_zero_field_in_p(pat, None, stbl)
-}
-
 /// Resolve a struct or ADT variant name to its canonical symbol-table key across module aliases,
 /// current module, and imports.
 pub fn xar_stbl_resolve_key(hn: Val, env: Val, stbl: Val) -> Val {
@@ -2491,16 +2167,6 @@ pub fn xar_stbl_get_field_tys_in(hn: Val, env: Val, stbl: Val) -> Val {
     }
 }
 
-/// Top-level convenience check testing whether a struct or variant name exists in the symbol table.
-pub fn xar_stbl_has_p(hn: Val, stbl: Val) -> Val {
-    xar_stbl_has_in_p(hn, None, stbl)
-}
-
-/// Top-level convenience lookup returning a struct or variant's field names from the symbol table.
-pub fn xar_stbl_get_fields(hn: Val, stbl: Val) -> Val {
-    xar_stbl_get_fields_in(hn, None, stbl)
-}
-
 /// Top-level expression renderer handling literals, symbols, zero-field ADT constructors, vectors,
 /// builtin forms, and indirect calls.
 pub fn xar_render_expr(expr: Val, env: Val, stbl: Val, lang: Val) -> Val {
@@ -2557,117 +2223,220 @@ pub fn xar_render_expr(expr: Val, env: Val, stbl: Val, lang: Val) -> Val {
 /// Expression-mode helper for (match ...) in Python
 /// Compile an Alien match pattern into an inline Python boolean test expression for expression-mode
 /// `(match ...)`.
-pub fn xar_pat_expr_cond_in(pat: Val, scrut: Val, env: Val, stbl: Val) -> Val {
+/// Compile an Alien match pattern into a host boolean condition expression for Py, JS/TS, or Rust.
+// local
+fn xar_pjtr_m_pat_cond_in(pat: Val, scrut: Val, env: Val, stbl: Val, lang: Val) -> Val {
+    let is_py = (lang == "py");
+    let is_rs = (lang == "rust");
+    let t_lit = (if al_truthy(is_py) { "True" } else { "true" });
+    let f_lit = (if al_truthy(is_py) { "False" } else { "false" });
+    let eq_op = (if (al_truthy(is_py) || al_truthy(is_rs)) { " == " } else { " === " });
+    let nil_chk = (if al_truthy(is_py) { concat("(", scrut, " is None)") } else { (if al_truthy(is_rs) { concat(xar_wrap_recv(scrut), ".is_none()") } else { concat("(", scrut, " === null)") }) });
+    let true_chk = (if al_truthy(is_py) { concat("(", scrut, " is True)") } else { (if al_truthy(is_rs) { concat("(", scrut, " == true)") } else { concat("(", scrut, " === true)") }) });
     if pat.is_none() {
-        concat("(", scrut, " is None)")
+        nil_chk
     } else if al_eq(pat, true) {
-        concat("(", scrut, " is True)")
+        true_chk
     } else if (numberp(pat) || f64p(pat)) {
-        concat("al_equal(", scrut, ", ", xar_num_lit(pat, "py"), ")")
+        if al_truthy(is_py) {
+            concat("al_equal(", scrut, ", ", xar_num_lit(pat, "py"), ")")
+        } else {
+            concat("(", scrut, eq_op, xar_num_lit(pat, lang), ")")
+        }
     } else if stringp(pat) {
-        concat("(", scrut, " == ", xar_escape_str(pat), ")")
+        concat("(", scrut, eq_op, xar_escape_str(pat), ")")
     } else if symbolp(pat) {
         let nm = pat.to_string();
         if (nm == "nil") {
-            concat("(", scrut, " is None)")
+            nil_chk
         } else if (nm == "t") {
-            concat("(", scrut, " is True)")
+            true_chk
         } else if al_truthy(xar_adt_zero_field_in_p(pat, env, stbl)) {
-            concat("isinstance(", scrut, ", ", xar_lookup_pascal_in(nm, env, stbl, xar_stbl_kw(stbl, "py"), "py"), ")")
+            xar_pjtr_m_pat_struct_in(nm, None, None, scrut, env, stbl, lang)
         } else {
-            "True"
+            t_lit
         }
     } else if (!pairp(pat)) {
-        "True"
+        t_lit
     } else if (symbolp(head(pat)) && al_eq(head(pat), sym("quote"))) {
-        concat("al_equal(", scrut, ", ", xar_render_quote(head(tail(pat)), "py"), ")")
+        let qv = head(tail(pat));
+        if al_truthy(is_py) {
+            concat("al_equal(", scrut, ", ", xar_render_quote(qv, "py"), ")")
+        } else if ((!al_truthy(is_rs)) && (pairp(qv) || vecp(qv))) {
+            concat("(al_equal(", scrut, ", ", xar_render_quote(qv, lang), ") === true)")
+        } else {
+            concat("(", scrut, eq_op, xar_render_quote(qv, lang), ")")
+        }
     } else if (symbolp(head(pat)) && al_eq(head(pat), sym("__xa_vec_lit"))) {
-        concat("al_equal(", scrut, ", ", xar_render_quote(pat, "py"), ")")
+        if al_truthy(is_py) {
+            concat("al_equal(", scrut, ", ", xar_render_quote(pat, "py"), ")")
+        } else if al_truthy(is_rs) {
+            concat("(", scrut, " == ", xar_render_quote(pat, "rust"), ")")
+        } else {
+            concat("(al_equal(", scrut, ", ", xar_render_quote(pat, lang), ") === true)")
+        }
     } else if symbolp(head(pat)) {
         let hn = head(pat).to_string();
         let args = tail(pat);
         if (hn == "or") {
-            xar_pat_or_cond_in(args, scrut, env, stbl, None)
+            xar_pjtr_m_pat_or_in(args, scrut, env, stbl, lang, None)
         } else if (hn == "cons") {
             if (xar_proper_list_len(args) == 2) {
-                concat("(is_pair(", scrut, ") and ", xar_pat_expr_cond_in(head(args), concat("head(", scrut, ")"), env, stbl), " and ", xar_pat_expr_cond_in(head(tail(args)), concat("tail(", scrut, ")"), env, stbl), ")")
+                xar_pjtr_m_pat_pair_in(scrut, xar_pjtr_m_pat_cond_in(head(args), concat("head(", scrut, ")"), env, stbl, lang), xar_pjtr_m_pat_cond_in(head(tail(args)), concat("tail(", scrut, ")"), env, stbl, lang), lang)
             } else {
-                "False"
+                f_lit
             }
         } else if (hn == "list") {
-            xar_pat_list_cond_in(args, scrut, env, stbl)
+            xar_pjtr_m_pat_list_in(args, scrut, env, stbl, lang)
         } else if (hn == "vec") {
-            xar_pat_vec_cond_in(args, 0, xar_proper_list_len(args), scrut, env, stbl, None)
+            xar_pjtr_m_pat_vec_in(args, 0, xar_proper_list_len(args), scrut, env, stbl, lang, None)
         } else if al_truthy(xar_stbl_has_in_p(hn, env, stbl)) {
-            let sname = xar_lookup_pascal_in(hn, env, stbl, xar_stbl_kw(stbl, "py"), "py");
-            xar_pat_struct_cond_in(sname, xar_stbl_get_fields_in(hn, env, stbl), args, scrut, env, stbl)
+            xar_pjtr_m_pat_struct_in(hn, xar_stbl_get_fields_in(hn, env, stbl), args, scrut, env, stbl, lang)
         } else {
-            "False"
+            f_lit
         }
     } else {
-        "False"
+        f_lit
     }
 }
 
-/// Convenience wrapper compiling a Python expression-mode pattern test with no active module scope.
-pub fn xar_pat_expr_cond(pat: Val, scrut: Val, stbl: Val) -> Val {
-    xar_pat_expr_cond_in(pat, scrut, None, stbl)
+/// Combine `is_pair`/`isPair` with head and tail sub-conditions for Py, JS/TS, or Rust.
+// local
+fn xar_pjtr_m_pat_pair_in(scrut: Val, c0: Val, c1: Val, lang: Val) -> Val {
+    xar_lang_case(
+        lang,
+        concat("(is_pair(", scrut, ") and ", c0, " and ", c1, ")"),
+        concat("(isPair(", scrut, ") && ", c0, " && ", c1, ")"),
+        xar_rust_and_parts(xar_rust_keep_nontrivial(vec![concat("is_pair(", scrut, ")"), c0, c1], None))
+    )
 }
 
-/// Combine sub-pattern tests of an `(or p1 p2 ...)` match pattern into a Python disjunction.
-pub fn xar_pat_or_cond_in(pats: Val, scrut: Val, env: Val, stbl: Val, acc: Val) -> Val {
+/// Combine sub-pattern tests of an `(or ...)` pattern into a host disjunction.
+// local
+fn xar_pjtr_m_pat_or_in(pats: Val, scrut: Val, env: Val, stbl: Val, lang: Val, acc: Val) -> Val {
     if pats.is_none() {
         if acc.is_none() {
-            "False"
+            if (lang == "py") {
+                "False"
+            } else {
+                "false"
+            }
         } else {
-            concat("(", string_join(reverse(acc), " or "), ")")
+            concat("(", string_join(reverse(acc), (if (lang == "py") { " or " } else { " || " })), ")")
         }
     } else {
-        xar_pat_or_cond_in(tail(pats), scrut, env, stbl, cons(xar_pat_expr_cond_in(head(pats), scrut, env, stbl), acc))
+        xar_pjtr_m_pat_or_in(tail(pats), scrut, env, stbl, lang, cons(xar_pjtr_m_pat_cond_in(head(pats), scrut, env, stbl, lang), acc))
     }
 }
 
-/// Compile a `(list p1 ...)` pattern into nested Python `is_pair`/`head`/`tail` checks ending with `is
-/// None`.
-pub fn xar_pat_list_cond_in(pats: Val, scrut: Val, env: Val, stbl: Val) -> Val {
+/// Compile a `(list ...)` pattern into nested pair checks terminated by nil check.
+// local
+fn xar_pjtr_m_pat_list_in(pats: Val, scrut: Val, env: Val, stbl: Val, lang: Val) -> Val {
     if pats.is_none() {
-        concat("(", scrut, " is None)")
+        xar_lang_case(
+            lang,
+            concat("(", scrut, " is None)"),
+            concat("(", scrut, " === null)"),
+            concat(xar_wrap_recv(scrut), ".is_none()")
+        )
     } else {
-        concat("(is_pair(", scrut, ") and ", xar_pat_expr_cond_in(head(pats), concat("head(", scrut, ")"), env, stbl), " and ", xar_pat_list_cond_in(tail(pats), concat("tail(", scrut, ")"), env, stbl), ")")
+        xar_pjtr_m_pat_pair_in(scrut, xar_pjtr_m_pat_cond_in(head(pats), concat("head(", scrut, ")"), env, stbl, lang), xar_pjtr_m_pat_list_in(tail(pats), concat("tail(", scrut, ")"), env, stbl, lang), lang)
     }
 }
 
-/// Compile a `(vec p1 ...)` pattern into a Python `isinstance(..., list)` + length + element test
-/// conjunction.
-pub fn xar_pat_vec_cond_in(pats: Val, idx: Val, n: Val, scrut: Val, env: Val, stbl: Val, acc: Val) -> Val {
+/// Compile a `(vec ...)` pattern into a host vector/array type + length + per-index conjunction.
+// local
+fn xar_pjtr_m_pat_vec_in(pats: Val, idx: Val, n: Val, scrut: Val, env: Val, stbl: Val, lang: Val, acc: Val) -> Val {
     if pats.is_none() {
-        let hdr = concat("isinstance(", scrut, ", list) and len(", scrut, ") == ", n.to_string());
-        concat("(", string_join(cons(hdr, reverse(acc)), " and "), ")")
+        let hdr = xar_lang_case(
+            lang,
+            concat("isinstance(", scrut, ", list) and len(", scrut, ") == ", n.to_string()),
+            concat("Array.isArray(", scrut, ") && ", scrut, ".length === ", n.to_string()),
+            concat("is_vec(", scrut, ") && ", xar_wrap_recv(scrut), ".len() == ", n.to_string())
+        );
+        let rev = reverse(acc);
+        let subs = (if (lang == "rust") { xar_rust_keep_nontrivial(rev, None) } else { rev });
+        let sep = (if (lang == "py") { " and " } else { " && " });
+        concat("(", string_join(cons(hdr, subs), sep), ")")
     } else {
-        xar_pat_vec_cond_in(tail(pats), al_wrap((idx + 1)), n, scrut, env, stbl, cons(xar_pat_expr_cond_in(head(pats), concat(scrut, "[", idx.to_string(), "]"), env, stbl), acc))
+        xar_pjtr_m_pat_vec_in(tail(pats), al_wrap((idx + 1)), n, scrut, env, stbl, lang, cons(
+            xar_pjtr_m_pat_cond_in(head(pats), concat(scrut, "[", idx.to_string(), "]"), env, stbl, lang),
+            acc
+        ))
     }
 }
 
-/// Build Python attribute sub-tests for each non-wildcard field pattern of a struct/variant match.
-pub fn xar_pat_struct_fields_cond_in(fields: Val, args: Val, scrut: Val, env: Val, stbl: Val, acc: Val) -> Val {
+/// Build field-access sub-conditions for every non-trivial field pattern of a struct or ADT match.
+// local
+fn xar_pjtr_m_pat_struct_fields_in(fields: Val, args: Val, scrut: Val, env: Val, stbl: Val, lang: Val, acc: Val) -> Val {
     if (fields.is_none() || args.is_none()) {
         reverse(acc)
     } else {
-        let f = xar_sanitize_ident(head(fields).to_string(), "py", xar_stbl_kw(stbl, "py"));
-        let sub = xar_pat_expr_cond_in(head(args), concat(scrut, ".", f), env, stbl);
-        xar_pat_struct_fields_cond_in(tail(fields), tail(args), scrut, env, stbl, (if (sub == "True") { acc } else { cons(sub, acc) }))
+        let f = xar_sanitize_ident(head(fields).to_string(), lang, xar_stbl_kw(stbl, lang));
+        let sub = xar_pjtr_m_pat_cond_in(head(args), concat(scrut, ".", f), env, stbl, lang);
+        let t_lit = (if (lang == "py") { "True" } else { "true" });
+        xar_pjtr_m_pat_struct_fields_in(tail(fields), tail(args), scrut, env, stbl, lang, (if (sub == t_lit) { acc } else { cons(sub, acc) }))
     }
 }
 
-/// Combine a Python `isinstance(scrut, Class)` check with all field sub-pattern checks.
-pub fn xar_pat_struct_cond_in(sname: Val, fields: Val, args: Val, scrut: Val, env: Val, stbl: Val) -> Val {
-    let hdr = concat("isinstance(", scrut, ", ", sname, ")");
-    let subs = xar_pat_struct_fields_cond_in(fields, args, scrut, env, stbl, None);
+/// Compile a struct or ADT variant test with all non-trivial field sub-conditions.
+// local
+fn xar_pjtr_m_pat_struct_in(hn: Val, fields: Val, args: Val, scrut: Val, env: Val, stbl: Val, lang: Val) -> Val {
+    let kw = xar_stbl_kw(stbl, lang);
+    let hdr = xar_lang_case(
+        lang,
+        concat("isinstance(", scrut, ", ", xar_lookup_pascal_in(hn, env, stbl, kw, "py"), ")"),
+        {
+            let (adt_key, _bk, vmem, tmod) = xar_resolve_adt_var(hn, env, stbl);
+            if (!adt_key.is_none()) {
+                let tlow = stbl.get(adt_key);
+                let dkey = (if tmod.is_none() { tlow } else { concat(tmod, "/", tlow) });
+                let dt = stbl.get(concat("__adt_dtag_", dkey));
+                let dtag = (if dt.is_none() { "tag" } else { dt });
+                let tag_s = if (lang == "ts") {
+                    {
+                        let qlow = (if tmod.is_none() { string_downcase(vmem) } else { concat(tmod, "/", string_downcase(vmem)) });
+                        let hit = (if stbl.is_none() { None } else { stbl.get(concat("__pascal_", qlow)) });
+                        let base = (if hit.is_none() { xar_pascal_loop(vmem, 0, vmem.len(), true, None) } else { hit });
+                        xar_fix_ident_head(base, kw)
+                    }
+                } else {
+                    xar_lookup_pascal_in(hn, env, stbl, kw, lang)
+                };
+                concat("(", scrut, " !== null && typeof ", scrut, " === \"object\" && ", scrut, ".", dtag, " === ", xar_escape_str(tag_s), ")")
+            } else {
+                concat("isStruct(", scrut, ", ", xar_escape_str(xar_lookup_pascal_in(hn, env, stbl, kw, lang)), ")")
+            }
+        },
+        {
+            let (adt_key, _bk, _m, tmod) = xar_resolve_adt_var(hn, env, stbl);
+            if (!adt_key.is_none()) {
+                let enum_raw = stbl.get(adt_key);
+                let enum_key = (if tmod.is_none() { enum_raw } else { concat(tmod, "/", enum_raw) });
+                let vname = xar_lookup_pascal_in(hn, env, stbl, kw, "rust");
+                let ename = xar_lookup_pascal_in(enum_key, env, stbl, kw, "rust");
+                if fields.is_none() {
+                    concat("matches!(", scrut, ", ", ename, "::", vname, ")")
+                } else {
+                    concat("matches!(", scrut, ", ", ename, "::", vname, "(..))")
+                }
+            } else {
+                concat("is_struct(", scrut, ", ", xar_escape_str(xar_lookup_pascal_in(hn, env, stbl, kw, "rust")), ")")
+            }
+        }
+    );
+    let subs = xar_pjtr_m_pat_struct_fields_in(fields, args, scrut, env, stbl, lang, None);
+    let sep = (if (lang == "py") { " and " } else { " && " });
     if subs.is_none() {
         hdr
     } else {
-        concat("(", string_join(cons(hdr, subs), " and "), ")")
+        concat("(", string_join(cons(hdr, subs), sep), ")")
     }
+}
+
+/// Compile an Alien match pattern into a Python boolean condition expression.
+pub fn xar_pat_expr_cond_in(pat: Val, scrut: Val, env: Val, stbl: Val) -> Val {
+    xar_pjtr_m_pat_cond_in(pat, scrut, env, stbl, "py")
 }
 
 /// Extract `(var-sym . access-expr)` bindings from a pattern for expression-mode `match` or `if`-chain
@@ -3013,11 +2782,6 @@ pub fn xar_match_adt_in_p(clauses: Val, env: Val, stbl: Val) -> Val {
             xar_match_adt_in_p(tail(clauses), env, stbl)
         }
     }
-}
-
-/// Top-level wrapper checking whether a `match` clause list matches on ADT variants.
-pub fn xar_match_adt_p(clauses: Val, stbl: Val) -> Val {
-    xar_match_adt_in_p(clauses, None, stbl)
 }
 
 pub fn xar_py_wrap_pat_guard(bnds: Val, guard: Val, env: Val, stbl: Val) -> Val {
@@ -3564,151 +3328,7 @@ pub fn xar_render_py_match_clauses(clauses: Val, mode: Val, lvl: Val, env: Val, 
 }
 
 /// JS/TS/Py-fallback `match` via clean if/else if/else chain
-/// Compile an Alien match pattern into a JS/TS/Rust-fallback boolean condition expression against the
-/// scrutinee.
-pub fn xar_js_pat_cond_in(pat: Val, scrut: Val, env: Val, stbl: Val, lang: Val) -> Val {
-    if pat.is_none() {
-        concat("(", scrut, " === null)")
-    } else if al_eq(pat, true) {
-        concat("(", scrut, " === true)")
-    } else if (numberp(pat) || f64p(pat)) {
-        concat("(", scrut, " === ", xar_num_lit(pat, lang), ")")
-    } else if stringp(pat) {
-        concat("(", scrut, " === ", xar_escape_str(pat), ")")
-    } else if symbolp(pat) {
-        let nm = pat.to_string();
-        if (nm == "nil") {
-            concat("(", scrut, " === null)")
-        } else if (nm == "t") {
-            concat("(", scrut, " === true)")
-        } else if al_truthy(xar_adt_zero_field_in_p(pat, env, stbl)) {
-            xar_js_pat_struct_in(nm, None, None, scrut, env, stbl, lang)
-        } else {
-            "true"
-        }
-    } else if (!pairp(pat)) {
-        "true"
-    } else if (symbolp(head(pat)) && al_eq(head(pat), sym("quote"))) {
-        let qv = head(tail(pat));
-        if (pairp(qv) || vecp(qv)) {
-            concat("(al_equal(", scrut, ", ", xar_render_quote(qv, lang), ") === true)")
-        } else {
-            concat("(", scrut, " === ", xar_render_quote(qv, lang), ")")
-        }
-    } else if (symbolp(head(pat)) && al_eq(head(pat), sym("__xa_vec_lit"))) {
-        concat("(al_equal(", scrut, ", ", xar_render_quote(pat, lang), ") === true)")
-    } else if symbolp(head(pat)) {
-        let hn = head(pat).to_string();
-        let args = tail(pat);
-        if (hn == "or") {
-            xar_js_pat_or_in(args, scrut, env, stbl, lang, None)
-        } else if (hn == "cons") {
-            if (xar_proper_list_len(args) == 2) {
-                concat("(isPair(", scrut, ") && ", xar_js_pat_cond_in(head(args), concat("head(", scrut, ")"), env, stbl, lang), " && ", xar_js_pat_cond_in(head(tail(args)), concat("tail(", scrut, ")"), env, stbl, lang), ")")
-            } else {
-                "false"
-            }
-        } else if (hn == "list") {
-            xar_js_pat_list_in(args, scrut, env, stbl, lang)
-        } else if (hn == "vec") {
-            xar_js_pat_vec_in(args, 0, xar_proper_list_len(args), scrut, env, stbl, lang, None)
-        } else if al_truthy(xar_stbl_has_in_p(hn, env, stbl)) {
-            xar_js_pat_struct_in(hn, xar_stbl_get_fields_in(hn, env, stbl), args, scrut, env, stbl, lang)
-        } else {
-            "false"
-        }
-    } else {
-        "false"
-    }
-}
-
-/// Convenience wrapper compiling a JS/TS pattern condition without an active module scope.
-pub fn xar_js_pat_cond(pat: Val, scrut: Val, stbl: Val, lang: Val) -> Val {
-    xar_js_pat_cond_in(pat, scrut, None, stbl, lang)
-}
-
-/// Combine sub-pattern tests of an `(or ...)` pattern into a `||` disjunction for `if`-chain lowering.
-pub fn xar_js_pat_or_in(pats: Val, scrut: Val, env: Val, stbl: Val, lang: Val, acc: Val) -> Val {
-    if pats.is_none() {
-        if acc.is_none() {
-            "false"
-        } else {
-            concat("(", string_join(reverse(acc), " || "), ")")
-        }
-    } else {
-        xar_js_pat_or_in(tail(pats), scrut, env, stbl, lang, cons(xar_js_pat_cond_in(head(pats), scrut, env, stbl, lang), acc))
-    }
-}
-
-/// Compile a `(list ...)` pattern into nested `isPair`/`head`/`tail` checks terminated by `=== null`.
-pub fn xar_js_pat_list_in(pats: Val, scrut: Val, env: Val, stbl: Val, lang: Val) -> Val {
-    if pats.is_none() {
-        concat("(", scrut, " === null)")
-    } else {
-        concat("(isPair(", scrut, ") && ", xar_js_pat_cond_in(head(pats), concat("head(", scrut, ")"), env, stbl, lang), " && ", xar_js_pat_list_in(tail(pats), concat("tail(", scrut, ")"), env, stbl, lang), ")")
-    }
-}
-
-/// Compile a `(vec ...)` pattern into an `Array.isArray` + exact-length + per-index check conjunction.
-pub fn xar_js_pat_vec_in(pats: Val, idx: Val, n: Val, scrut: Val, env: Val, stbl: Val, lang: Val, acc: Val) -> Val {
-    if pats.is_none() {
-        let hdr = concat("Array.isArray(", scrut, ") && ", scrut, ".length === ", n.to_string());
-        concat("(", string_join(cons(hdr, reverse(acc)), " && "), ")")
-    } else {
-        xar_js_pat_vec_in(tail(pats), al_wrap((idx + 1)), n, scrut, env, stbl, lang, cons(xar_js_pat_cond_in(head(pats), concat(scrut, "[", idx.to_string(), "]"), env, stbl, lang), acc))
-    }
-}
-
-/// Build field-access sub-conditions for every non-trivial field pattern of a struct or ADT match in
-/// JS/TS.
-pub fn xar_js_pat_struct_fields_in(fields: Val, args: Val, scrut: Val, env: Val, stbl: Val, lang: Val, acc: Val) -> Val {
-    if (fields.is_none() || args.is_none()) {
-        reverse(acc)
-    } else {
-        let f = xar_sanitize_ident(head(fields).to_string(), lang, xar_stbl_kw(stbl, lang));
-        let sub = xar_js_pat_cond_in(head(args), concat(scrut, ".", f), env, stbl, lang);
-        xar_js_pat_struct_fields_in(tail(fields), tail(args), scrut, env, stbl, lang, (if (sub == "true") { acc } else { cons(sub, acc) }))
-    }
-}
-
-/// Compile a struct or ADT variant test using the collision-free discriminant tag for ADTs or
-/// `isStruct(...)` for structs.
-pub fn xar_js_pat_struct_in(hn: Val, fields: Val, args: Val, scrut: Val, env: Val, stbl: Val, lang: Val) -> Val {
-    let (adt_key, _bk, vmem, tmod) = xar_resolve_adt_var(hn, env, stbl);
-    let kw = xar_stbl_kw(stbl, lang);
-    let hdr = if (!adt_key.is_none()) {
-        {
-            let tlow = stbl.get(adt_key);
-            let dkey = (if tmod.is_none() { tlow } else { concat(tmod, "/", tlow) });
-            let dt = stbl.get(concat("__adt_dtag_", dkey));
-            let dtag = (if dt.is_none() { "tag" } else { dt });
-            let tag_s = if (lang == "ts") {
-                {
-                    let qlow = (if tmod.is_none() { string_downcase(vmem) } else { concat(tmod, "/", string_downcase(vmem)) });
-                    let hit = (if stbl.is_none() { None } else { stbl.get(concat("__pascal_", qlow)) });
-                    let base = (if hit.is_none() { xar_pascal_loop(vmem, 0, vmem.len(), true, None) } else { hit });
-                    xar_fix_ident_head(base, kw)
-                }
-            } else {
-                xar_lookup_pascal_in(hn, env, stbl, kw, lang)
-            };
-            concat("(", scrut, " !== null && typeof ", scrut, " === \"object\" && ", scrut, ".", dtag, " === ", xar_escape_str(tag_s), ")")
-        }
-    } else {
-        {
-            let sname = xar_lookup_pascal_in(hn, env, stbl, kw, lang);
-            concat("isStruct(", scrut, ", ", xar_escape_str(sname), ")")
-        }
-    };
-    let subs = xar_js_pat_struct_fields_in(fields, args, scrut, env, stbl, lang, None);
-    if subs.is_none() {
-        hdr
-    } else {
-        concat("(", string_join(cons(hdr, subs), " && "), ")")
-    }
-}
-
-/// Dedicated Rust predicate renderer for non-ADT `if`-chain match fallback (never emits JS syntax!)
+/// Join non-empty Rust boolean conjunction parts with ` && ` (or `"true"` when empty).
 pub fn xar_rust_and_parts(parts: Val) -> Val {
     if parts.is_none() {
         "true"
@@ -3719,137 +3339,12 @@ pub fn xar_rust_and_parts(parts: Val) -> Val {
     }
 }
 
+/// Filter out trivial `"true"` conditions from a Rust conjunction list.
 pub fn xar_rust_keep_nontrivial(xs: Val, acc: Val) -> Val {
     if xs.is_none() {
         reverse(acc)
     } else {
         xar_rust_keep_nontrivial(tail(xs), (if (head(xs) == "true") { acc } else { cons(head(xs), acc) }))
-    }
-}
-
-pub fn xar_rust_pat_cond_in(pat: Val, scrut: Val, env: Val, stbl: Val) -> Val {
-    if pat.is_none() {
-        concat(xar_wrap_recv(scrut), ".is_none()")
-    } else if al_eq(pat, true) {
-        concat("(", scrut, " == true)")
-    } else if (numberp(pat) || f64p(pat)) {
-        concat("(", scrut, " == ", xar_num_lit(pat, "rust"), ")")
-    } else if stringp(pat) {
-        concat("(", scrut, " == ", xar_escape_str(pat), ")")
-    } else if symbolp(pat) {
-        let nm = pat.to_string();
-        if (nm == "nil") {
-            concat(xar_wrap_recv(scrut), ".is_none()")
-        } else if (nm == "t") {
-            concat("(", scrut, " == true)")
-        } else if al_truthy(xar_adt_zero_field_in_p(pat, env, stbl)) {
-            xar_rust_pat_struct_in(nm, None, None, scrut, env, stbl)
-        } else {
-            "true"
-        }
-    } else if (!pairp(pat)) {
-        "true"
-    } else if (symbolp(head(pat)) && al_eq(head(pat), sym("quote"))) {
-        concat("(", scrut, " == ", xar_render_quote(head(tail(pat)), "rust"), ")")
-    } else if (symbolp(head(pat)) && al_eq(head(pat), sym("__xa_vec_lit"))) {
-        concat("(", scrut, " == ", xar_render_quote(pat, "rust"), ")")
-    } else if symbolp(head(pat)) {
-        let hn = head(pat).to_string();
-        let args = tail(pat);
-        if (hn == "or") {
-            xar_rust_pat_or_in(args, scrut, env, stbl, None)
-        } else if (hn == "cons") {
-            if (xar_proper_list_len(args) == 2) {
-                let c0 = xar_rust_pat_cond_in(head(args), concat("head(", scrut, ")"), env, stbl);
-                let c1 = xar_rust_pat_cond_in(head(tail(args)), concat("tail(", scrut, ")"), env, stbl);
-                let ps = xar_rust_keep_nontrivial(vec![concat("is_pair(", scrut, ")"), c0, c1], None);
-                xar_rust_and_parts(ps)
-            } else {
-                "false"
-            }
-        } else if (hn == "list") {
-            xar_rust_pat_list_in(args, scrut, env, stbl)
-        } else if (hn == "vec") {
-            xar_rust_pat_vec_in(args, 0, xar_proper_list_len(args), scrut, env, stbl, None)
-        } else if al_truthy(xar_stbl_has_in_p(hn, env, stbl)) {
-            xar_rust_pat_struct_in(hn, xar_stbl_get_fields_in(hn, env, stbl), args, scrut, env, stbl)
-        } else {
-            "false"
-        }
-    } else {
-        "false"
-    }
-}
-
-pub fn xar_rust_pat_or_in(pats: Val, scrut: Val, env: Val, stbl: Val, acc: Val) -> Val {
-    if pats.is_none() {
-        if acc.is_none() {
-            "false"
-        } else {
-            concat("(", string_join(reverse(acc), " || "), ")")
-        }
-    } else {
-        xar_rust_pat_or_in(tail(pats), scrut, env, stbl, cons(xar_rust_pat_cond_in(head(pats), scrut, env, stbl), acc))
-    }
-}
-
-pub fn xar_rust_pat_list_in(pats: Val, scrut: Val, env: Val, stbl: Val) -> Val {
-    if pats.is_none() {
-        concat(xar_wrap_recv(scrut), ".is_none()")
-    } else {
-        let c0 = xar_rust_pat_cond_in(head(pats), concat("head(", scrut, ")"), env, stbl);
-        let c1 = xar_rust_pat_list_in(tail(pats), concat("tail(", scrut, ")"), env, stbl);
-        let ps = xar_rust_keep_nontrivial(vec![concat("is_pair(", scrut, ")"), c0, c1], None);
-        xar_rust_and_parts(ps)
-    }
-}
-
-pub fn xar_rust_pat_vec_in(pats: Val, idx: Val, n: Val, scrut: Val, env: Val, stbl: Val, acc: Val) -> Val {
-    if pats.is_none() {
-        let hdr = concat("is_vec(", scrut, ") && ", xar_wrap_recv(scrut), ".len() == ", n.to_string());
-        let subs = xar_rust_keep_nontrivial(reverse(acc), None);
-        concat("(", string_join(cons(hdr, subs), " && "), ")")
-    } else {
-        xar_rust_pat_vec_in(tail(pats), al_wrap((idx + 1)), n, scrut, env, stbl, cons(xar_rust_pat_cond_in(head(pats), concat(scrut, "[", idx.to_string(), "]"), env, stbl), acc))
-    }
-}
-
-pub fn xar_rust_pat_struct_fields_in(fields: Val, args: Val, scrut: Val, env: Val, stbl: Val, acc: Val) -> Val {
-    if (fields.is_none() || args.is_none()) {
-        reverse(acc)
-    } else {
-        let f = xar_sanitize_ident(head(fields).to_string(), "rust", xar_stbl_kw(stbl, "rust"));
-        let sub = xar_rust_pat_cond_in(head(args), concat(scrut, ".", f), env, stbl);
-        xar_rust_pat_struct_fields_in(tail(fields), tail(args), scrut, env, stbl, (if (sub == "true") { acc } else { cons(sub, acc) }))
-    }
-}
-
-pub fn xar_rust_pat_struct_in(hn: Val, fields: Val, args: Val, scrut: Val, env: Val, stbl: Val) -> Val {
-    let (adt_key, _bk, _m, tmod) = xar_resolve_adt_var(hn, env, stbl);
-    let kw = xar_stbl_kw(stbl, "rust");
-    let hdr = if (!adt_key.is_none()) {
-        {
-            let enum_raw = stbl.get(adt_key);
-            let enum_key = (if tmod.is_none() { enum_raw } else { concat(tmod, "/", enum_raw) });
-            let vname = xar_lookup_pascal_in(hn, env, stbl, kw, "rust");
-            let ename = xar_lookup_pascal_in(enum_key, env, stbl, kw, "rust");
-            if fields.is_none() {
-                concat("matches!(", scrut, ", ", ename, "::", vname, ")")
-            } else {
-                concat("matches!(", scrut, ", ", ename, "::", vname, "(..))")
-            }
-        }
-    } else {
-        {
-            let sname = xar_lookup_pascal_in(hn, env, stbl, kw, "rust");
-            concat("is_struct(", scrut, ", ", xar_escape_str(sname), ")")
-        }
-    };
-    let subs = xar_rust_pat_struct_fields_in(fields, args, scrut, env, stbl, None);
-    if subs.is_none() {
-        hdr
-    } else {
-        concat("(", string_join(cons(hdr, subs), " && "), ")")
     }
 }
 
@@ -3899,6 +3394,7 @@ pub fn xar_render_guard_with_binds(guard: Val, bnds: Val, env2: Val, stbl: Val, 
     }
 }
 
+/// Compile an `if`-chain pattern condition for any target language (returning true literal on wildcards).
 pub fn xar_if_pat_cond(pat: Val, scrut: Val, env: Val, stbl: Val, lang: Val, is_wild: Val) -> Val {
     if al_truthy(is_wild) {
         if (lang == "py") {
@@ -3906,12 +3402,8 @@ pub fn xar_if_pat_cond(pat: Val, scrut: Val, env: Val, stbl: Val, lang: Val, is_
         } else {
             "true"
         }
-    } else if (lang == "py") {
-        xar_pat_expr_cond_in(pat, scrut, env, stbl)
-    } else if (lang == "rust") {
-        xar_rust_pat_cond_in(pat, scrut, env, stbl)
     } else {
-        xar_js_pat_cond_in(pat, scrut, env, stbl, lang)
+        xar_pjtr_m_pat_cond_in(pat, scrut, env, stbl, lang)
     }
 }
 

@@ -834,6 +834,82 @@ pub mod acr_pg {
         }
     }
 
+    /// Unwrap Result bindings sequentially, short-circuiting immediately on Err.
+    // macro
+    pub fn let_ok(bnds: Val, body: Val) -> Val {
+        let go = (|self_, bs| {
+            if bs.is_none() {
+                if tail(body).is_none() {
+                    head(body)
+                } else {
+                    cons(sym("progn"), body)
+                }
+            } else {
+                let v = head(head(bs));
+                let expr = head(tail(head(bs)));
+                vec![
+                    sym("match"),
+                    expr,
+                    vec![vec![sym("err"), sym("__e")], vec![sym("err"), sym("__e")]],
+                    vec![vec![sym("ok"), v], self_(self_, tail(bs))]
+                ]
+            }
+        });
+        go(go, bnds)
+    }
+
+    /// Decode a 2-byte-counted Postgres table payload (RowDescription or DataRow) with 0..4096 bounds.
+    // macro
+    pub fn decode_pg_counted(blen: Val, buf: Val, bstart: Val, bend: Val, label: Val, dec_fn: Val, ctor: Val) -> Val {
+        vec![
+            sym("if"),
+            vec![sym("fx<"), blen, 2],
+            vec![sym("err"), concat("protocol: truncated ", label, " header")],
+            vec![
+                sym("let"),
+                vec![vec![sym("ncols"), vec![sym("decode-i16-be"), buf, bstart]]],
+                vec![
+                    sym("if"),
+                    vec![sym("or"), vec![sym("fx<"), sym("ncols"), 0], vec![sym("fx>"), sym("ncols"), 4096]],
+                    vec![sym("err"), concat("limit: ", label, " column count out of bounds")],
+                    vec![
+                        sym("let-ok"),
+                        vec![vec![sym("items"), vec![dec_fn, buf, vec![sym("fx+"), bstart, 2], bend, sym("ncols"), None]]],
+                        vec![sym("ok"), vec![ctor, sym("items")]]
+                    ]
+                ]
+            ]
+        ]
+    }
+
+    /// Emit a synchronous connection-actor RPC: drain stale replies, send req, await reply matching ref.
+    // macro
+    pub fn pg_conn_rpc(conn: Val, req_ctor: Val, req_args: Val, reply_ctor: Val, timeout_val: Val) -> Val {
+        vec![
+            sym("progn"),
+            vec![sym("drain-pg-replies")],
+            vec![
+                sym("let"),
+                vec![
+                    vec![sym("actor"), vec![sym("pgconn-actor"), conn]],
+                    vec![sym("ref"), vec![sym("fresh-ref")]],
+                    vec![sym("wait"), vec![sym("reply-wait-ms"), conn]]
+                ],
+                vec![sym("send"), sym("actor"), cons(req_ctor, cons(vec![sym("self")], cons(sym("ref"), req_args)))],
+                vec![
+                    sym("recv-match"),
+                    vec![
+                        vec![reply_ctor, sym("r"), sym("val")],
+                        sym(":when"),
+                        vec![sym("fx="), sym("r"), sym("ref")],
+                        sym("val")
+                    ],
+                    vec![vec![sym(":after"), sym("wait")], timeout_val]
+                ]
+            ]
+        ]
+    }
+
     /// Read a NUL-terminated C-string starting at pos within [pos, end), returning (Ok (cons str next-pos)).
     // local
     fn read_cstr(buf: String, pos: i64, end: i64) -> Result<(String, i64), String> {
@@ -934,14 +1010,7 @@ pub mod acr_pg {
             } else if (count >= 256) {
                 err("limit: ErrorResponse exceeds 256 fields")
             } else {
-                let __xar_m = read_cstr(buf, al_wrap((pos + 1)), end);
-                if false {
-                    err(e)
-                } else if false {
-                    decode_err_fields(buf, tail(sp), end, al_wrap((count + 1)), cons(cons(code, head(sp)), acc))
-                } else {
-                    None
-                }
+                let_ok((sp(read_cstr(buf, al_wrap((pos + 1)), end)))(), decode_err_fields(buf, tail(sp), end, al_wrap((count + 1)), cons(cons(code, head(sp)), acc)))
             }
         }
     }
@@ -979,25 +1048,11 @@ pub mod acr_pg {
                 }
             }
         } else if (tag == 83) {
-            let __xar_m = read_cstr(buf, bstart, bend);
-            if false {
-                err(e)
-            } else if false {
-                let __xar_m_2 = read_cstr(buf, tail(np), bend);
-                if false {
-                    err(e)
-                } else if false {
-                    if (tail(vp) == bend) {
-                        ok(acr_pg::PgMsg::PgParamStatus(head(np), head(vp)))
-                    } else {
-                        err("protocol: trailing bytes in ParameterStatus")
-                    }
-                } else {
-                    None
-                }
+            let_ok((np(read_cstr(buf, bstart, bend)))(vp(read_cstr(buf, tail(np), bend))), if (tail(vp) == bend) {
+                ok(acr_pg::PgMsg::PgParamStatus(head(np), head(vp)))
             } else {
-                None
-            }
+                err("protocol: trailing bytes in ParameterStatus")
+            })
         } else if (tag == 75) {
             if (!(blen == 8)) {
                 err("protocol: BackendKeyData must be 8 bytes")
@@ -1016,41 +1071,9 @@ pub mod acr_pg {
                 }
             }
         } else if (tag == 84) {
-            if (blen < 2) {
-                err("protocol: truncated RowDescription header")
-            } else {
-                let ncols = decode_i16_be(buf, bstart);
-                if ((ncols < 0) || (ncols > 4096)) {
-                    err("limit: RowDescription column count out of bounds")
-                } else {
-                    let __xar_m = decode_row_desc_cols(buf, al_wrap((bstart + 2)), bend, ncols, None);
-                    if false {
-                        err(e)
-                    } else if false {
-                        ok(acr_pg::PgMsg::PgRowDesc(cols))
-                    } else {
-                        None
-                    }
-                }
-            }
+            decode_pg_counted(blen, buf, bstart, bend, "RowDescription", decode_row_desc_cols, pgrowdesc)
         } else if (tag == 68) {
-            if (blen < 2) {
-                err("protocol: truncated DataRow header")
-            } else {
-                let ncols = decode_i16_be(buf, bstart);
-                if ((ncols < 0) || (ncols > 4096)) {
-                    err("limit: DataRow column count out of bounds")
-                } else {
-                    let __xar_m = decode_data_row_fields(buf, al_wrap((bstart + 2)), bend, ncols, None);
-                    if false {
-                        err(e)
-                    } else if false {
-                        ok(acr_pg::PgMsg::PgDataRow(fs))
-                    } else {
-                        None
-                    }
-                }
-            }
+            decode_pg_counted(blen, buf, bstart, bend, "DataRow", decode_data_row_fields, pgdatarow)
         } else if (tag == 67) {
             if (bstart >= bend) {
                 err("protocol: missing NUL terminator in Postgres string")
@@ -1071,23 +1094,9 @@ pub mod acr_pg {
                 err("protocol: EmptyQueryResponse must be empty")
             }
         } else if (tag == 69) {
-            let __xar_m = decode_err_fields(buf, bstart, bend, 0, None);
-            if false {
-                err(e)
-            } else if false {
-                ok(acr_pg::PgMsg::PgErrorResp(fs))
-            } else {
-                None
-            }
+            let_ok((fs(decode_err_fields(buf, bstart, bend, 0, None)))(), ok(acr_pg::PgMsg::PgErrorResp(fs)))
         } else if (tag == 78) {
-            let __xar_m = decode_err_fields(buf, bstart, bend, 0, None);
-            if false {
-                err(e)
-            } else if false {
-                ok(acr_pg::PgMsg::PgNoticeResp(fs))
-            } else {
-                None
-            }
+            let_ok((fs(decode_err_fields(buf, bstart, bend, 0, None)))(), ok(acr_pg::PgMsg::PgNoticeResp(fs)))
         } else {
             ok(
                 acr_pg::PgMsg::PgUnknown(
@@ -1118,28 +1127,14 @@ pub mod acr_pg {
             } else {
                 let bstart = al_wrap((pos + 5));
                 let bend = al_wrap((al_wrap((pos + 1)) + mlen));
-                let __xar_m = decode_pg_body(tag, buf, bstart, bend);
-                if false {
-                    err(e)
-                } else if false {
-                    ok(cons(msg, bend))
-                } else {
-                    None
-                }
+                let_ok((msg(decode_pg_body(tag, buf, bstart, bend)))(), ok(cons(msg, bend)))
             }
         }
     }
 
     /// Decode a single PostgreSQL backend wire message starting at offset 0.
     pub fn pg_decode_msg(buf: String) -> Result<PgMsg, String> {
-        let __xar_m = pg_decode_msg_at(buf, 0);
-        if false {
-            err(e)
-        } else if false {
-            ok(head(p))
-        } else {
-            None
-        }
+        let_ok((p(pg_decode_msg_at(buf, 0)))(), ok(head(p)))
     }
 
     /// Find the first field value matching byte code in an ErrorResponse field list.
@@ -1661,50 +1656,14 @@ pub mod acr_pg {
         } else if (sql.len() > 16777211) {
             err("limit: Postgres message body exceeds 16 MiB")
         } else {
-            drain_pg_replies();
-            let actor = pgconn_actor(conn);
-            let ref_ = fresh_ref();
-            let wait = reply_wait_ms(conn);
-            send(actor, acr_pg::PgConnMsg::PgReqQuery(self_(), ref_, sql));
-            let __xar_msg = recv_timeout(wait); // recv-match
-            match __xar_msg {
-                None => {
-                    err("io: pg-query actor reply timeout")
-                }
-                Some(__xar_m) => {
-                    match __xar_m {
-                        acr_pg::PgConnReply::PgQueryReply(r, res) if (r == ref_) => {
-                            res
-                        }
-                        _ => None
-                    }
-                }
-            }
+            pg_conn_rpc(conn, pgreqquery, sql(), pgqueryreply, err("io: pg-query actor reply timeout"))
         }
     }
 
     /// Send PostgreSQL Terminate ('X'), close the TCP socket, and stop the connection actor.
     // !caps: (!io !actors)
     pub fn pg_close(conn: PgConn) -> bool {
-        drain_pg_replies();
-        let actor = pgconn_actor(conn);
-        let ref_ = fresh_ref();
-        let wait = reply_wait_ms(conn);
-        send(actor, acr_pg::PgConnMsg::PgReqClose(self_(), ref_));
-        let __xar_msg = recv_timeout(wait); // recv-match
-        match __xar_msg {
-            None => {
-                None
-            }
-            Some(__xar_m) => {
-                match __xar_m {
-                    acr_pg::PgConnReply::PgCloseReply(r, ok) if (r == ref_) => {
-                        ok
-                    }
-                    _ => None
-                }
-            }
-        }
+        pg_conn_rpc(conn, pgreqclose, None, pgclosereply, None)
     }
 
 }

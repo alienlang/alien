@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 306 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 266 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xar_cpp_spaces_loop/2, xar_cpp_indent/1, xar_cpp_oct_byte/1, xar_cpp_esc_ascii/1, xar_cpp_bidi_len/3, xar_cpp_oct_span/4, xar_cpp_escape_str_loop/6, xar_cpp_escape_str/1, xar_cpp_ends_with_bs_p/2, xar_cpp_sanitize_comment_loop/6, xar_cpp_sanitize_comment/2, xar_cpp_render_doc_prefix_loop/2, xar_cpp_render_docblock_for/4, xar_cpp_annotate_line/1, xar_cpp_fix_utf8/1, xar_cpp_kw_map/0, xar_cpp_helper_names/0, xar_cpp_internal_names/0, xar_cpp_all_under_p/3, xar_cpp_no_dunder_loop/5, xar_cpp_fix_head/2, xar_cpp_fmt_mod_segs/3, xar_cpp_fmt_mod_path/2, xar_cpp_sanitize_ident_base/2, xar_cpp_sanitize_ident/2, xar_cpp_pascal_ident/2, xar_cpp_decl_pascal/4, xar_cpp_user_defs_loop/2, xar_cpp_top_slash_defs_loop/3, xar_cpp_mangle_bases_and_map/4, xar_cpp_mangle_assign2/8, xar_cpp_build_mangle/2, xar_cpp_stbl_kw/1, xar_cpp_fn_name_for/3, xar_cpp_env_empty/1, xar_cpp_env_alloc/2, xar_cpp_env_alloc_wild/2, xar_cpp_lookup_pascal/4, xar_cpp_env_lookup/3, xar_cpp_add_used_idents/3, xar_cpp_env_apply_import/3, xar_cpp_collect_top_defs/4, xar_cpp_seed_def_names/4, xar_cpp_env_seed_top_defs/2, xar_cpp_tparam_fresh/2, xar_cpp_add_str_set/2, xar_cpp_disambig_tparams_loop/5, xar_cpp_disambig_tparams/5, xar_cpp_render_type_list/6, xar_cpp_render_type_tp/5, xar_cpp_render_type/4, xar_cpp_render_ret_type_tp/5, xar_cpp_render_ret_type/4, xar_cpp_multi_ret_ty_p/1, xar_cpp_tuple_alval_loop/2, xar_cpp_trait_name/3, xar_cpp_concept_pname/3, xar_cpp_concept_params_one/7, xar_cpp_concept_params/7, xar_cpp_method_raw/3, xar_cpp_member_ptys_loop/5, xar_cpp_member_sig_key/4, xar_cpp_impl_has_sig_p/5, xar_cpp_earlier_has_sig_p/6, xar_cpp_has_bool_pty_p/1, xar_cpp_bool_wrap_p/5, xar_cpp_bool_wrap_parts/7, xar_cpp_bool_wrap_decl/5, xar_cpp_impl_member_for/5, xar_cpp_impl_members_named/4, xar_cpp_concept_reqs/7, xar_cpp_concept_args/4, xar_cpp_impl_protos_for/6, xar_cpp_impl_bool_wraps/6, xar_cpp_trait_impl_protos/5, xar_cpp_impl_protos/4, xar_cpp_render_trait_env/3, xar_cpp_render_impl_env/3, xar_cpp_render_impl_defs/4, xar_cpp_fmt_tparams_decl_opts/3, xar_cpp_fmt_tparams_decl/2, xar_cpp_tparam_entry/6, xar_cpp_requires_terms/5, xar_cpp_tparams_decl_b/6, xar_cpp_tparam_entries/7, xar_cpp_fmt_tparams_use/1, xar_cpp_resolve_alias_loop/4, xar_cpp_resolve_alias/3, xar_cpp_split_targs_loop/6, xar_cpp_trim_spaces_l/3, xar_cpp_trim_spaces_r/3, xar_cpp_trim_spaces/1, xar_cpp_split_targs/1, xar_cpp_tuple_elem_tys/1, xar_cpp_in_fn_p/1, xar_cpp_cap_ref/1, xar_cpp_cap_val/1, xar_cpp_stbl_in_fn/1, xar_cpp_keyword_sym_p/1, xar_cpp_int_lit/1, xar_cpp_f64_lit/1, xar_cpp_fold_cons/2, xar_cpp_render_quote_list/2, xar_cpp_render_quote/1, xar_cpp_render_qq_list/5, xar_cpp_render_qq/4, xar_cpp_wrap_recv/1, xar_cpp_static_bool_p/3, xar_cpp_all_static_bool_p/3, xar_cpp_alien_ty_is_list_p/3, xar_cpp_expr_is_list_p/3, xar_cpp_render_cond_list/4, xar_cpp_render_cond/3, xar_cpp_render_andor/4, xar_cpp_infix_op/1, xar_cpp_cmp_op_p/1, xar_cpp_all_atoms_p/1, xar_cpp_render_cmp_chain/3, xar_cpp_cmp_bind_loop/5, xar_cpp_render_cmp_chain_safe/5, xar_cpp_render_infix/4, xar_cpp_render_expr_list/4, xar_cpp_render_map_pairs/2, xar_cpp_render_map_expr/3, xar_cpp_adt_vname/4, xar_cpp_extract_targs/2, xar_cpp_short_type_name/1, xar_cpp_last_colons/4, xar_cpp_type_matches_p/2, xar_cpp_extract_targs_any/2, xar_cpp_default_targs_loop/2, xar_cpp_zip_tmap/3, xar_cpp_render_adt_fields/8, xar_cpp_render_adt_lit_ty/5, xar_cpp_render_adt_lit/4, xar_cpp_env_for_callee_mod/3, xar_cpp_ty_mentions_tpset_p/2, xar_cpp_render_call_args/7, xar_cpp_expr_is_boxed_p/3, xar_cpp_try_struct_acc/4, xar_cpp_try_type_pred/4, xar_cpp_special_head_p/1, xar_cpp_compound_form_p/1, xar_cpp_render_iife_ret/5, xar_cpp_render_iife/3, xar_cpp_mutates_outer_p/3, xar_cpp_param_raw_set/3, xar_cpp_render_lambda_expr/4, xar_cpp_static_int_expr_p/2, xar_cpp_static_ty/3, xar_cpp_ternary_same_kind_p/4, xar_cpp_render_tuple_args/5, xar_cpp_render_typed_expr/4, xar_cpp_render_ret_expr/3, xar_cpp_binding_ty/2, xar_cpp_dyn_alias_p/2, xar_cpp_ret_needs_narrow_p/5, xar_cpp_pack_args_loop/3, xar_cpp_pack_args/2, xar_cpp_render_user_call/4, xar_cpp_render_index_call/5, xar_cpp_render_builtin_expr/3, xar_cpp_render_expr/3, xar_cpp_pat_or/5, xar_cpp_pat_list/4, xar_cpp_pat_vec/7, xar_cpp_scrut_is_struct_p/3, xar_cpp_scrut_is_variant_p/4, xar_cpp_single_adt_p/3, xar_cpp_pat_struct_name/5, xar_cpp_field_access/4, xar_cpp_pat_field_boxed_p/4, xar_cpp_pat_struct_fields_direct/7, xar_cpp_pat_struct/6, xar_cpp_pat_quote_eq/2, xar_cpp_pat_cond/4, xar_cpp_pat_collect_list_binds/5, xar_cpp_pat_collect_vec_binds/6, xar_cpp_pat_collect_struct_binds_direct/8, xar_cpp_pat_collect_binds/5, xar_cpp_under_prefixed_p/1, xar_cpp_emit_pat_binds/6, xar_cpp_match_struct_pat_info/4, xar_cpp_flatten_ws_loop/8, xar_cpp_flatten_ws/1, xar_cpp_render_guard_with_binds/4, xar_cpp_emit_nil_fallback/5, xar_cpp_render_match_or_guarded/15, xar_cpp_match_has_guard_p/1, xar_cpp_render_match_clauses_loop/10, xar_cpp_render_match_clauses/8, xar_cpp_collect_muts/2, xar_cpp_sym_mut_in_p/2, xar_cpp_emit_ret_str/4, xar_cpp_emit_let_line/7, xar_cpp_expr_is_opt_call_p/3, xar_cpp_let_prep_loop/6, xar_cpp_emit_let_bnds/3, xar_cpp_letstar_emit_loop/6, xar_cpp_mvlet_bind_loop/7, xar_cpp_any_true_p/1, xar_cpp_emit_void_lines/3, xar_cpp_emit_mvlet_direct/7, xar_cpp_scalar_lit_p/1, xar_cpp_emit_mvlet/5, xar_cpp_wrapped_parens_loop/6, xar_cpp_strip_outer_parens/1, xar_cpp_render_if_chain/10, xar_cpp_render_cond_chain/8, xar_cpp_case_keys_int_p/2, xar_cpp_case_all_int_p/3, xar_cpp_switch_case_labels/3, xar_cpp_split_case_default/2, xar_cpp_render_switch_clauses_opt/10, xar_cpp_case_if_cond/3, xar_cpp_render_case_if_clauses/9, xar_cpp_static_int_key_p/4, xar_cpp_render_case_stmt/7, xar_cpp_render_match_stmt/7, xar_cpp_render_recv_match_stmt/6, xar_cpp_render_stmts/7, xar_cpp_raw_param_names_loop/3, xar_ty_list_mentions_tpset_p/2, xar_ty_mentions_tpset_p/2, xar_cpp_render_param_type/4, xar_cpp_bind_params_loop/8, xar_cpp_bind_params/4, xar_cpp_record_param_types/3, xar_cpp_record_param_lists/5, xar_cpp_fmt_params/4, xar_cpp_fmt_params_def_loop/6, xar_cpp_fmt_params_def/6, xar_cpp_render_contract_asserts/5, xar_cpp_render_contract_comments/5, xar_cpp_clauses_values_arity/2, xar_cpp_expr_values_arity/1, xar_cpp_body_values_arity/1, xar_cpp_render_defun_proto/4, xar_cpp_collect_qq_refs_in/4, xar_cpp_collect_form_refs_in/3, xar_cpp_collect_form_refs/2, xar_cpp_collect_muts_and_used/4, xar_cpp_is_fn_or_macro_p/1, xar_cpp_fn_form_info/1, xar_cpp_collect_struct_fwds_loop/6, xar_cpp_collect_fwd_decls_loop/9, xar_cpp_render_defun_env/4, xar_cpp_prep_struct_fields/10, xar_cpp_struct_field_lines/3, xar_cpp_ctor_params/3, xar_cpp_ctor_inits/2, xar_cpp_render_defstruct_env/5, xar_cpp_data_decl_names/7, xar_cpp_ty_refs_set_p/2, xar_cpp_ty_list_refs_set_p/2, xar_cpp_collect_ty_refs/3, xar_cpp_collect_ty_list_refs/3, xar_cpp_collect_fields_ty_refs/3, xar_cpp_collect_variants_ty_refs/3, xar_cpp_fields_ref_self_p/2, xar_cpp_data_is_self_rec_p/2, xar_cpp_data_variant_types/8, xar_cpp_render_data_fwd_decls/8, xar_cpp_render_data_variants/11, xar_cpp_render_data_env/5, xar_cpp_render_type_alias_env/3, xar_cpp_render_import/2, xar_cpp_scope_last_defs/8, xar_cpp_mod_local_vals/2, xar_cpp_expr_refs_outer_p/3, xar_cpp_mod_refs_outer_p/2, xar_cpp_type_decl_form_p/1, xar_cpp_find_fwd_types/8, xar_cpp_mark_undef_refs/4, xar_cpp_emit_fwd_types_loop/7, xar_cpp_partition_scope/6, xar_cpp_diff_sets/3, xar_cpp_render_module_p1/6, xar_cpp_render_pass1/13, xar_cpp_add_member_refs/2, xar_cpp_collect_mod_needed_protos/7, xar_cpp_emit_split_mod_fwds/7, xar_cpp_render_module_p2/4, xar_cpp_render_pass2/9, xar_cpp_render_scope/6, xar_cpp_render_module_env/6, xar_cpp_prelude_code/1, xar_cpp_ident_byte_p/1, xar_cpp_scan_ident_end/3, xar_cpp_scan_al_loop/5, xar_cpp_scan_altypes_loop/5, xar_cpp_render_prelude/1, xar_cpp_has_in_either/3, xar_cpp_render_includes/2, xar_cpp_render_banner/1, xar_cpp_record_decl_type/3, xar_cpp_extract_field_tys/2, xar_cpp_prescan_struct_accs/6, xar_cpp_put_pred/4, xar_cpp_prescan_scope_types/2, xar_cpp_prescan_data_variants/10, xar_cpp_prescan_extras_loop/7, xar_cpp_prescan_extras/5, xar_render_cpp_program_full/4, xar_render_cpp_program/3, xar_render_cpp_program_src/3]).
+-export([xar_cpp_spaces_loop/2, xar_cpp_indent/1, xar_cpp_oct_byte/1, xar_cpp_bidi_len/3, xar_cpp_oct_span/4, xar_cpp_escape_str_loop/6, xar_cpp_escape_str/1, xar_cpp_ends_with_bs_p/2, xar_cpp_sanitize_comment_loop/6, xar_cpp_sanitize_comment/2, xar_cpp_render_doc_prefix_loop/2, xar_cpp_render_docblock_for/4, xar_cpp_annotate_line/1, xar_cpp_fix_utf8/1, xar_cpp_kw_map/0, xar_cpp_helper_names/0, xar_cpp_internal_names/0, xar_cpp_no_dunder_loop/5, xar_cpp_fix_head/2, xar_cpp_sanitize_ident_base/2, xar_cpp_decl_pascal/4, xar_cpp_user_defs_loop/2, xar_cpp_top_slash_defs_loop/3, xar_cpp_build_mangle/2, xar_cpp_fn_name_for/3, xar_cpp_lookup_pascal/4, xar_cpp_env_lookup/3, xar_cpp_collect_top_defs/4, xar_cpp_seed_def_names/4, xar_cpp_env_seed_top_defs/2, xar_cpp_tparam_fresh/2, xar_cpp_add_str_set/2, xar_cpp_disambig_tparams_loop/5, xar_cpp_disambig_tparams/5, xar_cpp_render_type_tp/5, xar_cpp_render_ret_type_tp/5, xar_cpp_tuple_alval_loop/2, xar_cpp_trait_name/3, xar_cpp_concept_pname/3, xar_cpp_concept_params_one/7, xar_cpp_concept_params/7, xar_cpp_method_raw/3, xar_cpp_member_ptys_loop/5, xar_cpp_member_sig_key/4, xar_cpp_impl_has_sig_p/5, xar_cpp_earlier_has_sig_p/6, xar_cpp_has_bool_pty_p/1, xar_cpp_bool_wrap_p/5, xar_cpp_bool_wrap_parts/7, xar_cpp_bool_wrap_decl/5, xar_cpp_impl_member_for/5, xar_cpp_impl_members_named/4, xar_cpp_concept_reqs/7, xar_cpp_concept_args/4, xar_cpp_impl_protos_for/6, xar_cpp_impl_bool_wraps/6, xar_cpp_trait_impl_protos/5, xar_cpp_impl_protos/4, xar_cpp_render_trait_env/3, xar_cpp_render_impl_env/3, xar_cpp_render_impl_defs/4, xar_cpp_fmt_tparams_decl_opts/3, xar_cpp_fmt_tparams_decl/2, xar_cpp_tparam_entry/6, xar_cpp_requires_terms/5, xar_cpp_tparams_decl_b/6, xar_cpp_tparam_entries/7, xar_cpp_fmt_tparams_use/1, xar_cpp_resolve_alias_loop/4, xar_cpp_resolve_alias/3, xar_cpp_split_targs_loop/6, xar_cpp_trim_spaces_l/3, xar_cpp_trim_spaces_r/3, xar_cpp_trim_spaces/1, xar_cpp_split_targs/1, xar_cpp_tuple_elem_tys/1, xar_cpp_in_fn_p/1, xar_cpp_cap_ref/1, xar_cpp_cap_val/1, xar_cpp_stbl_in_fn/1, xar_cpp_keyword_sym_p/1, xar_cpp_int_lit/1, xar_cpp_render_quote_list/2, xar_cpp_render_qq_list/5, xar_cpp_wrap_recv/1, xar_cpp_static_bool_p/3, xar_cpp_all_static_bool_p/3, xar_cpp_alien_ty_is_list_p/3, xar_cpp_expr_is_list_p/3, xar_cpp_render_cond/3, xar_cpp_render_andor/4, xar_cpp_infix_op/1, xar_cpp_cmp_op_p/1, xar_cpp_all_atoms_p/1, xar_cpp_cmp_bind_loop/5, xar_cpp_render_cmp_chain_safe/5, xar_cpp_render_infix/4, xar_cpp_render_map_pairs/2, xar_cpp_render_map_expr/3, xar_cpp_short_type_name/1, xar_cpp_last_colons/4, xar_cpp_type_matches_p/2, xar_cpp_extract_targs_any/2, xar_cpp_default_targs_loop/2, xar_cpp_zip_tmap/3, xar_cpp_render_adt_fields/8, xar_cpp_render_adt_lit_ty/5, xar_cpp_env_for_callee_mod/3, xar_cpp_ty_mentions_tpset_p/2, xar_cpp_render_call_args/7, xar_cpp_expr_is_boxed_p/3, xar_cpp_try_struct_acc/4, xar_cpp_try_type_pred/4, xar_cpp_render_iife_ret/5, xar_cpp_render_iife/3, xar_cpp_mutates_outer_p/3, xar_cpp_param_raw_set/3, xar_cpp_render_lambda_expr/4, xar_cpp_static_int_expr_p/2, xar_cpp_static_ty/3, xar_cpp_ternary_same_kind_p/4, xar_cpp_render_tuple_args/5, xar_cpp_render_typed_expr/4, xar_cpp_render_ret_expr/3, xar_cpp_binding_ty/2, xar_cpp_dyn_alias_p/2, xar_cpp_ret_needs_narrow_p/5, xar_cpp_pack_args_loop/3, xar_cpp_pack_args/2, xar_cpp_render_user_call/4, xar_cpp_render_index_call/5, xar_cpp_render_builtin_expr/3, xar_cpp_render_expr/3, xar_cpp_pat_list/4, xar_cpp_pat_vec/7, xar_cpp_scrut_is_variant_p/4, xar_cpp_field_access/4, xar_cpp_pat_field_boxed_p/4, xar_cpp_pat_struct_fields_direct/7, xar_cpp_pat_struct/6, xar_cpp_pat_quote_eq/2, xar_cpp_pat_cond/4, xar_cpp_pat_collect_vec_binds/6, xar_cpp_pat_collect_struct_binds_direct/8, xar_cpp_pat_collect_binds/5, xar_cpp_under_prefixed_p/1, xar_cpp_emit_pat_binds/6, xar_cpp_match_struct_pat_info/4, xar_cpp_flatten_ws_loop/8, xar_cpp_flatten_ws/1, xar_cpp_render_guard_with_binds/4, xar_cpp_emit_nil_fallback/5, xar_cpp_render_match_or_guarded/15, xar_cpp_match_has_guard_p/1, xar_cpp_render_match_clauses_loop/10, xar_cpp_render_match_clauses/8, xar_cpp_collect_muts/2, xar_cpp_sym_mut_in_p/2, xar_cpp_emit_ret_str/4, xar_cpp_emit_let_line/7, xar_cpp_expr_is_opt_call_p/3, xar_cpp_let_prep_loop/6, xar_cpp_emit_let_bnds/3, xar_cpp_letstar_emit_loop/6, xar_cpp_mvlet_bind_loop/7, xar_cpp_any_true_p/1, xar_cpp_emit_void_lines/3, xar_cpp_emit_mvlet_direct/7, xar_cpp_scalar_lit_p/1, xar_cpp_emit_mvlet/5, xar_cpp_wrapped_parens_loop/6, xar_cpp_strip_outer_parens/1, xar_cpp_render_if_chain/10, xar_cpp_render_cond_chain/8, xar_cpp_case_keys_int_p/2, xar_cpp_case_all_int_p/3, xar_cpp_switch_case_labels/3, xar_cpp_split_case_default/2, xar_cpp_render_switch_clauses_opt/10, xar_cpp_case_if_cond/3, xar_cpp_render_case_if_clauses/9, xar_cpp_static_int_key_p/4, xar_cpp_render_case_stmt/7, xar_cpp_render_match_stmt/7, xar_cpp_render_recv_match_stmt/6, xar_cpp_render_stmts/7, xar_cpp_raw_param_names_loop/3, xar_ty_list_mentions_tpset_p/2, xar_ty_mentions_tpset_p/2, xar_cpp_render_param_type/4, xar_cpp_record_param_types/3, xar_cpp_record_param_lists/5, xar_cpp_fmt_params/4, xar_cpp_fmt_params_def_loop/6, xar_cpp_fmt_params_def/6, xar_cpp_clauses_values_arity/2, xar_cpp_expr_values_arity/1, xar_cpp_render_defun_proto/4, xar_cpp_collect_qq_refs_in/4, xar_cpp_collect_form_refs_in/3, xar_cpp_collect_form_refs/2, xar_cpp_collect_muts_and_used/4, xar_cpp_is_fn_or_macro_p/1, xar_cpp_fn_form_info/1, xar_cpp_collect_struct_fwds_loop/6, xar_cpp_collect_fwd_decls_loop/9, xar_cpp_render_defun_env/4, xar_cpp_prep_struct_fields/10, xar_cpp_struct_field_lines/3, xar_cpp_ctor_inits/2, xar_cpp_render_defstruct_env/5, xar_cpp_data_decl_names/7, xar_cpp_ty_refs_set_p/2, xar_cpp_ty_list_refs_set_p/2, xar_cpp_collect_ty_refs/3, xar_cpp_collect_ty_list_refs/3, xar_cpp_collect_fields_ty_refs/3, xar_cpp_collect_variants_ty_refs/3, xar_cpp_fields_ref_self_p/2, xar_cpp_data_is_self_rec_p/2, xar_cpp_data_variant_types/8, xar_cpp_render_data_fwd_decls/8, xar_cpp_render_data_variants/11, xar_cpp_render_data_env/5, xar_cpp_render_type_alias_env/3, xar_cpp_render_import/2, xar_cpp_scope_last_defs/8, xar_cpp_mod_local_vals/2, xar_cpp_expr_refs_outer_p/3, xar_cpp_mod_refs_outer_p/2, xar_cpp_type_decl_form_p/1, xar_cpp_find_fwd_types/8, xar_cpp_mark_undef_refs/4, xar_cpp_emit_fwd_types_loop/7, xar_cpp_partition_scope/6, xar_cpp_diff_sets/3, xar_cpp_render_module_p1/6, xar_cpp_render_pass1/13, xar_cpp_add_member_refs/2, xar_cpp_collect_mod_needed_protos/7, xar_cpp_emit_split_mod_fwds/7, xar_cpp_render_module_p2/4, xar_cpp_render_pass2/9, xar_cpp_render_scope/6, xar_cpp_render_module_env/6, xar_cpp_prelude_code/1, xar_cpp_ident_byte_p/1, xar_cpp_scan_ident_end/3, xar_cpp_scan_al_loop/5, xar_cpp_scan_altypes_loop/5, xar_cpp_render_prelude/1, xar_cpp_has_in_either/3, xar_cpp_render_includes/2, xar_cpp_render_banner/1, xar_cpp_record_decl_type/3, xar_cpp_extract_field_tys/2, xar_cpp_prescan_struct_accs/6, xar_cpp_put_pred/4, xar_cpp_prescan_scope_types/2, xar_cpp_prescan_data_variants/10, xar_cpp_prescan_extras_loop/7, xar_cpp_prescan_extras/5, xar_render_cpp_program_full/4, xar_render_cpp_program/3, xar_render_cpp_program_src/3]).
 
 %% Build 2-space indentation strings in 8-space chunks for C++20 nesting depths beyond the fast-path cache.
 xar_cpp_spaces_loop(N, Acc) ->
@@ -30,17 +30,6 @@ xar_cpp_indent(Lvl) ->
 %% Format a byte as a 3-digit C++ octal escape `\NNN` (immune to greedy hex-escape continuation).
 xar_cpp_oct_byte(Cc) ->
     ("\\" ++ bytes_byte(al_wrap((48 + ((Cc bsr 6) band 7)))) ++ bytes_byte(al_wrap((48 + ((Cc bsr 3) band 7)))) ++ bytes_byte(al_wrap((48 + (Cc band 7))))).
-
-%% Map ASCII control characters, quotes, and backslashes to canonical C++ string escapes.
-xar_cpp_esc_ascii(Cc) ->
-    case Cc of
-        10 -> "\\n";
-        13 -> "\\r";
-        9 -> "\\t";
-        34 -> "\\\"";
-        92 -> "\\\\";
-        _ -> xar_cpp_oct_byte(Cc)
-    end.
 
 %% Check whether byte sequence at `i` in `s` is a UTF-8 bidirectional control character (`-Wbidi-chars`).
 xar_cpp_bidi_len(S, I, N) ->
@@ -73,10 +62,7 @@ xar_cpp_oct_span(S, I, K, Acc) ->
 xar_cpp_escape_str_loop(S, I, N, Seg, Acc, HasNul) ->
     case (I >= N) of
         true ->
-            Acc2 = case (I > Seg) of
-                true -> al_cons(al_sub(S, Seg, I), Acc);
-                false -> Acc
-            end,
+            Acc2 = xar_cge_flush(S, Seg, I, Acc),
             Lit = bytes_concat(al_cons("\"", lists:reverse(al_cons("\"", Acc2)))),
             case al_truthy(HasNul) of
                 true -> ("std::string(" ++ Lit ++ ", " ++ al_str(N) ++ ")");
@@ -87,24 +73,23 @@ xar_cpp_escape_str_loop(S, I, N, Seg, Acc, HasNul) ->
             case (Cc < 128) of
                 true ->
                     case ((Cc =:= 34) orelse (Cc =:= 92) orelse (Cc < 32) orelse (Cc =:= 127)) of
-                        true -> Acc2_1 = case (I > Seg) of
-                            true -> al_cons(al_sub(S, Seg, I), Acc);
-                            false -> Acc
-                        end,
-                        xar_cpp_escape_str_loop(
+                        true -> xar_cpp_escape_str_loop(
                             S,
                             al_wrap((I + 1)),
                             N,
                             al_wrap((I + 1)),
-                            al_cons(xar_cpp_esc_ascii(Cc), Acc2_1),
+                            al_cons(xar_cpp_esc_ascii(Cc), xar_cge_flush(S, Seg, I, Acc)),
                             case HasNul of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> (Cc =:= 0) end
                         );
                         false -> case ((Cc =:= 63) andalso (I > 0) andalso (al_at(S, al_wrap((I - 1))) =:= 63)) of
-                            true -> Acc2_2 = case (I > Seg) of
-                                true -> al_cons(al_sub(S, Seg, I), Acc);
-                                false -> Acc
-                            end,
-                            xar_cpp_escape_str_loop(S, al_wrap((I + 1)), N, al_wrap((I + 1)), al_cons("\\?", Acc2_2), HasNul);
+                            true -> xar_cpp_escape_str_loop(
+                                S,
+                                al_wrap((I + 1)),
+                                N,
+                                al_wrap((I + 1)),
+                                al_cons("\\?", xar_cge_flush(S, Seg, I, Acc)),
+                                HasNul
+                            );
                             false -> xar_cpp_escape_str_loop(S, al_wrap((I + 1)), N, Seg, Acc, HasNul)
                         end
                     end;
@@ -112,16 +97,12 @@ xar_cpp_escape_str_loop(S, I, N, Seg, Acc, HasNul) ->
                     Bk = xar_cpp_bidi_len(S, I, N),
                     case (Bk > 0) of
                         true ->
-                            Acc2_3 = case (I > Seg) of
-                                true -> al_cons(al_sub(S, Seg, I), Acc);
-                                false -> Acc
-                            end,
                             xar_cpp_escape_str_loop(
                                 S,
                                 al_wrap((I + Bk)),
                                 N,
                                 al_wrap((I + Bk)),
-                                al_cons(xar_cpp_oct_span(S, I, Bk, nil), Acc2_3),
+                                al_cons(xar_cpp_oct_span(S, I, Bk, nil), xar_cge_flush(S, Seg, I, Acc)),
                                 HasNul
                             );
                         false ->
@@ -129,16 +110,12 @@ xar_cpp_escape_str_loop(S, I, N, Seg, Acc, HasNul) ->
                             case (K > 0) of
                                 true -> xar_cpp_escape_str_loop(S, al_wrap((I + K)), N, Seg, Acc, HasNul);
                                 false ->
-                                    Acc2_4 = case (I > Seg) of
-                                        true -> al_cons(al_sub(S, Seg, I), Acc);
-                                        false -> Acc
-                                    end,
                                     xar_cpp_escape_str_loop(
                                         S,
                                         al_wrap((I + 1)),
                                         N,
                                         al_wrap((I + 1)),
-                                        al_cons(xar_cpp_oct_byte(Cc), Acc2_4),
+                                        al_cons(xar_cpp_oct_byte(Cc), xar_cge_flush(S, Seg, I, Acc)),
                                         HasNul
                                     )
                             end
@@ -169,13 +146,7 @@ xar_cpp_sanitize_comment_loop(S, I, N, Seg, IsBlock, Acc) ->
         true ->
             Out = case ((Acc =:= nil orelse Acc =:= []) andalso (Seg =:= 0)) of
                 true -> S;
-                false ->
-                    bytes_concat(
-                        lists:reverse(case (I > Seg) of
-                            true -> al_cons(al_sub(S, Seg, I), Acc);
-                            false -> Acc
-                        end)
-                    )
+                false -> bytes_concat(lists:reverse(xar_cge_flush(S, Seg, I, Acc)))
             end,
             case ((not al_truthy(IsBlock)) andalso
                 al_truthy(xar_cpp_ends_with_bs_p(Out, al_wrap((al_len(Out) - 1))))) of
@@ -185,117 +156,92 @@ xar_cpp_sanitize_comment_loop(S, I, N, Seg, IsBlock, Acc) ->
         false ->
             Cc = al_at(S, I),
             case (Cc =:= 0) of
-                true -> Acc2 = case (I > Seg) of
-                    true -> al_cons(al_sub(S, Seg, I), Acc);
-                    false -> Acc
-                end,
-                xar_cpp_sanitize_comment_loop(S, al_wrap((I + 1)), N, al_wrap((I + 1)), IsBlock, al_cons("?", Acc2));
+                true -> xar_cpp_sanitize_comment_loop(
+                    S,
+                    al_wrap((I + 1)),
+                    N,
+                    al_wrap((I + 1)),
+                    IsBlock,
+                    al_cons("?", xar_cge_flush(S, Seg, I, Acc))
+                );
                 false -> case ((Cc =:= 10) orelse (Cc =:= 13)) of
-                    true -> Acc2_1 = case (I > Seg) of
-                        true -> al_cons(al_sub(S, Seg, I), Acc);
-                        false -> Acc
-                    end,
-                    xar_cpp_sanitize_comment_loop(
+                    true -> xar_cpp_sanitize_comment_loop(
                         S,
                         al_wrap((I + 1)),
                         N,
                         al_wrap((I + 1)),
                         IsBlock,
-                        al_cons(" ", Acc2_1)
+                        al_cons(" ", xar_cge_flush(S, Seg, I, Acc))
                     );
                     false -> case ((Cc =:= 63) andalso (al_wrap((I + 1)) < N) andalso (al_at(S, al_wrap((I + 1))) =:= 63)) of
-                        true -> Acc2_2 = case (I > Seg) of
-                            true -> al_cons(al_sub(S, Seg, I), Acc);
-                            false -> Acc
-                        end,
-                        xar_cpp_sanitize_comment_loop(
+                        true -> xar_cpp_sanitize_comment_loop(
                             S,
                             al_wrap((I + 1)),
                             N,
                             al_wrap((I + 1)),
                             IsBlock,
-                            al_cons("? ", Acc2_2)
+                            al_cons("? ", xar_cge_flush(S, Seg, I, Acc))
                         );
                         false -> case (al_truthy(IsBlock) andalso
                             (Cc =:= 42) andalso
                             (al_wrap((I + 1)) < N) andalso
                             (al_at(S, al_wrap((I + 1))) =:= 47)) of
-                            true -> Acc2_3 = case (I > Seg) of
-                                true -> al_cons(al_sub(S, Seg, I), Acc);
-                                false -> Acc
-                            end,
-                            xar_cpp_sanitize_comment_loop(
+                            true -> xar_cpp_sanitize_comment_loop(
                                 S,
                                 al_wrap((I + 2)),
                                 N,
                                 al_wrap((I + 2)),
                                 IsBlock,
-                                al_cons("* /", Acc2_3)
+                                al_cons("* /", xar_cge_flush(S, Seg, I, Acc))
                             );
                             false -> case (al_truthy(IsBlock) andalso
                                 (Cc =:= 47) andalso
                                 (al_wrap((I + 1)) < N) andalso
                                 (al_at(S, al_wrap((I + 1))) =:= 42)) of
-                                true -> Acc2_4 = case (I > Seg) of
-                                    true -> al_cons(al_sub(S, Seg, I), Acc);
-                                    false -> Acc
-                                end,
-                                xar_cpp_sanitize_comment_loop(
+                                true -> xar_cpp_sanitize_comment_loop(
                                     S,
                                     al_wrap((I + 2)),
                                     N,
                                     al_wrap((I + 2)),
                                     IsBlock,
-                                    al_cons("/ *", Acc2_4)
+                                    al_cons("/ *", xar_cge_flush(S, Seg, I, Acc))
                                 );
                                 false -> case ((Cc =:= 226) andalso
                                     (al_wrap((I + 2)) < N) andalso
                                     (al_at(S, al_wrap((I + 1))) =:= 128) andalso
                                     ((al_at(S, al_wrap((I + 2))) =:= 168) orelse (al_at(S, al_wrap((I + 2))) =:= 169))) of
-                                    true -> Acc2_5 = case (I > Seg) of
-                                        true -> al_cons(al_sub(S, Seg, I), Acc);
-                                        false -> Acc
-                                    end,
-                                    xar_cpp_sanitize_comment_loop(
+                                    true -> xar_cpp_sanitize_comment_loop(
                                         S,
                                         al_wrap((I + 3)),
                                         N,
                                         al_wrap((I + 3)),
                                         IsBlock,
-                                        al_cons(" ", Acc2_5)
+                                        al_cons(" ", xar_cge_flush(S, Seg, I, Acc))
                                     );
                                     false -> case (Cc >= 128) of
                                         true -> Bk = xar_cpp_bidi_len(S, I, N),
                                         case (Bk > 0) of
                                             true ->
-                                                Acc2_6 = case (I > Seg) of
-                                                    true -> al_cons(al_sub(S, Seg, I), Acc);
-                                                    false -> Acc
-                                                end,
                                                 xar_cpp_sanitize_comment_loop(
                                                     S,
                                                     al_wrap((I + Bk)),
                                                     N,
                                                     al_wrap((I + Bk)),
                                                     IsBlock,
-                                                    al_cons("?", Acc2_6)
+                                                    al_cons("?", xar_cge_flush(S, Seg, I, Acc))
                                                 );
                                             false ->
                                                 K = xar_utf8_seq_len(S, I, N),
                                                 case (K > 0) of
                                                     true -> xar_cpp_sanitize_comment_loop(S, al_wrap((I + K)), N, Seg, IsBlock, Acc);
                                                     false ->
-                                                        Acc2_7 = case (I > Seg) of
-                                                            true -> al_cons(al_sub(S, Seg, I), Acc);
-                                                            false -> Acc
-                                                        end,
                                                         xar_cpp_sanitize_comment_loop(
                                                             S,
                                                             al_wrap((I + 1)),
                                                             N,
                                                             al_wrap((I + 1)),
                                                             IsBlock,
-                                                            al_cons("?", Acc2_7)
+                                                            al_cons("?", xar_cge_flush(S, Seg, I, Acc))
                                                         )
                                                 end
                                         end;
@@ -688,37 +634,23 @@ xar_cpp_internal_names() ->
         )
     ).
 
-%% Check whether every byte of a C++ identifier candidate is `_` so non-wildcard symbols never collapse to `_`.
-xar_cpp_all_under_p(S, I, N) ->
-    case (I >= N) of
-        true -> true;
-        false -> case (al_at(S, I) =:= 95) of
-            true -> xar_cpp_all_under_p(S, al_wrap((I + 1)), N);
-            false -> nil
-        end
-    end.
-
 %% Eliminate reserved `__` double-underscore sequences inside a C++20 identifier candidate (`[lex.name]`).
 xar_cpp_no_dunder_loop(S, I, N, Seg, Acc) ->
     case (I >= N) of
         true -> case ((Acc =:= nil orelse Acc =:= []) andalso (Seg =:= 0)) of
             true -> S;
-            false ->
-                bytes_concat(
-                    lists:reverse(case (I > Seg) of
-                        true -> al_cons(al_sub(S, Seg, I), Acc);
-                        false -> Acc
-                    end)
-                )
+            false -> bytes_concat(lists:reverse(xar_cge_flush(S, Seg, I, Acc)))
         end;
         false -> case ((al_at(S, I) =:= 95) andalso
             (al_wrap((I + 1)) < N) andalso
             (al_at(S, al_wrap((I + 1))) =:= 95)) of
-            true -> Acc2 = case (I > Seg) of
-                true -> al_cons(al_sub(S, Seg, I), Acc);
-                false -> Acc
-            end,
-            xar_cpp_no_dunder_loop(S, al_wrap((I + 2)), N, al_wrap((I + 2)), al_cons("_x_", Acc2));
+            true -> xar_cpp_no_dunder_loop(
+                S,
+                al_wrap((I + 2)),
+                N,
+                al_wrap((I + 2)),
+                al_cons("_x_", xar_cge_flush(S, Seg, I, Acc))
+            );
             false -> xar_cpp_no_dunder_loop(S, al_wrap((I + 1)), N, Seg, Acc)
         end
     end.
@@ -751,19 +683,6 @@ xar_cpp_fix_head(S, Kw) ->
         false -> S2
     end.
 
-%% Sanitize each dot-separated segment of an Alien module path for C++20 `::` namespace formatting.
-xar_cpp_fmt_mod_segs(Segs, Kw, Acc) ->
-    case (Segs =:= nil orelse Segs =:= []) of
-        true -> lists:reverse(Acc);
-        false -> xar_cpp_fmt_mod_segs(al_cdr(Segs), Kw, al_cons(xar_cpp_sanitize_ident(al_car(Segs), Kw), Acc))
-    end.
-
-%% Format a dotted Alien module path as a `::`-joined C++20 nested namespace path.
-xar_cpp_fmt_mod_path(Modraw, Kw) ->
-    Segs = xar_split_dot_loop(Modraw, 0, al_len(Modraw), 0, nil),
-    Fsegs = xar_cpp_fmt_mod_segs(Segs, Kw, nil),
-    string_join(Fsegs, "::").
-
 %% Compute the base snake_case C++ identifier for a raw symbol, preserving qualified `mod/member` as `mod::member`.
 xar_cpp_sanitize_ident_base(Raw, Kw) ->
     case (Raw =:= "_") of
@@ -788,32 +707,6 @@ xar_cpp_sanitize_ident_base(Raw, Kw) ->
                 false -> xar_cpp_fix_head(xar_san_loop(Raw, 0, N, 0, nil, nil, nil), Kw)
             end
     end.
-
-%% Look up the injective mangled C++ identifier via `scache` fast path, `mg:` override, or base sanitization.
-xar_cpp_sanitize_ident(Raw, Kw) ->
-    case (Raw =:= "_") of
-        true -> "_";
-        false ->
-            Sc = maps:get(scache, Kw, nil),
-            Hit = case (Sc =:= nil orelse Sc =:= []) of
-                true -> nil;
-                false -> maps:get(Raw, Sc, nil)
-            end,
-            case (not (Hit =:= nil orelse Hit =:= [])) of
-                true -> Hit;
-                false ->
-                    Mg = maps:get(("mg: " ++ Raw), Kw, nil),
-                    case (not (Mg =:= nil orelse Mg =:= [])) of
-                        true -> Mg;
-                        false -> xar_cpp_sanitize_ident_base(Raw, Kw)
-                    end
-            end
-    end.
-
-%% Convert a raw Alien name to a keyword-safe PascalCase C++ identifier for structs, ADTs, and template parameters.
-xar_cpp_pascal_ident(Raw, Kw) ->
-    Base = xar_pascal_loop(Raw, 0, al_len(Raw), true, nil),
-    xar_cpp_fix_head(Base, Kw).
 
 %% Look up the scanned original PascalCase declaration name for `raw` in `curmod` (preserving `IntList`, `GirKernel`, etc.).
 xar_cpp_decl_pascal(Raw, Curmod, Stbl, Kw) ->
@@ -905,58 +798,6 @@ xar_cpp_top_slash_defs_loop(Forms, Stbl, Kw) ->
             end
     end.
 
-%% Precompute base C++ identifiers and a raw-to-base map in one pass so collision checks avoid re-sanitizing symbols.
-xar_cpp_mangle_bases_and_map(Names, Kw, Bases, Bmap) ->
-    case (Names =:= nil orelse Names =:= []) of
-        true -> {values, Bases, Bmap};
-        false ->
-            Raw = al_car(Names),
-            B = xar_cpp_sanitize_ident_base(Raw, Kw),
-            xar_cpp_mangle_bases_and_map(al_cdr(Names), Kw, al_put(Bases, B, true), al_put(Bmap, Raw, B))
-    end.
-
-%% Assign unique C++ identifiers across all symbols while populating the `scache` memo table for slash-free names.
-xar_cpp_mangle_assign2(Names, Kw, Bases, Bmap, Taken, Ov, Scache, Udefs) ->
-    case (Names =:= nil orelse Names =:= []) of
-        true -> {values, Taken, Ov, Scache};
-        false ->
-            Raw = al_car(Names),
-            B = maps:get(Raw, Bmap, nil),
-            OwnerOk = ((maps:get(B, Taken, nil) =:= internal) andalso al_null(maps:get(Raw, Udefs, nil))),
-            Cacheable = (bytes_find_byte(Raw, 0, 47) < 0),
-            case ((Raw =:= "_") orelse (not maps:is_key(B, Taken)) orelse al_truthy(OwnerOk)) of
-                true ->
-                    xar_cpp_mangle_assign2(
-                        al_cdr(Names),
-                        Kw,
-                        Bases,
-                        Bmap,
-                        al_put(Taken, B, Raw),
-                        Ov,
-                        case al_truthy(Cacheable) of
-                            true -> al_put(Scache, Raw, B);
-                            false -> Scache
-                        end,
-                        Udefs
-                    );
-                false ->
-                    Cand = xar_mangle_fresh(B, 2, Taken, Bases),
-                    xar_cpp_mangle_assign2(
-                        al_cdr(Names),
-                        Kw,
-                        Bases,
-                        Bmap,
-                        al_put(Taken, Cand, Raw),
-                        al_put(Ov, ("mg: " ++ Raw), Cand),
-                        case al_truthy(Cacheable) of
-                            true -> al_put(Scache, Raw, Cand);
-                            false -> Scache
-                        end,
-                        Udefs
-                    )
-            end
-    end.
-
 %% Build the per-program C++20 keyword, `tl:` slash-def, `scache`, and injective mangling table.
 xar_cpp_build_mangle(Forms, Stbl) ->
     Kw00 = al_put(xar_cpp_kw_map(), "qm-on", true),
@@ -973,54 +814,9 @@ xar_cpp_build_mangle(Forms, Stbl) ->
     {values, Taken, Ov, Scache} = xar_cpp_mangle_assign2(Names, Kw0, Bases, Bmap, Taken0, #{}, #{}, Udefs),
     al_put(xar_mangle_marks(maps:keys(Taken), xar_merge_map(Kw1, Ov)), scache, Scache).
 
-%% Fetch the prebuilt C++20 mangling/keyword table from the symbol table, falling back to the base keyword set.
-xar_cpp_stbl_kw(Stbl) ->
-    K = case (Stbl =:= nil orelse Stbl =:= []) of
-        true -> nil;
-        false -> maps:get("__kw_cpp", Stbl, nil)
-    end,
-    case (K =:= nil orelse K =:= []) of
-        true -> xar_cpp_kw_map();
-        false -> K
-    end.
-
 %% Format a top-level function name for C++20 (`main` is already reserved to `main_` via `xar-cpp-kw-map`).
 xar_cpp_fn_name_for(Raw, _Curmod, Kw) ->
     xar_cpp_sanitize_ident(Raw, Kw).
-
-%% Create a fresh C++20 lexical scope environment backed by the symbol table's mangling map.
-xar_cpp_env_empty(Stbl) ->
-    al_vec([#{}, #{}, xar_cpp_stbl_kw(Stbl), nil, #{}, #{}]).
-
-%% Allocate a collision-free C++20 local variable name, appending numeric suffixes when shadowing in-scope names.
-xar_cpp_env_alloc(RawSym, Env) ->
-    Raw = case is_atom(RawSym) of
-        true -> al_str(RawSym);
-        false -> "v_"
-    end,
-    Kw = xar_env_kw(Env),
-    Base = xar_cpp_sanitize_ident(Raw, Kw),
-    Rmap = xar_env_rmap(Env),
-    Used = xar_env_used(Env),
-    NeedFresh = (maps:is_key(Base, Used) orelse maps:is_key(("int: " ++ Base), Kw)),
-    Chosen = case al_truthy(NeedFresh) of
-        true -> xar_env_fresh_loop(Base, 2, Used, Kw);
-        false -> Base
-    end,
-    Nrmap = al_put(Rmap, Raw, Chosen),
-    Nused = al_put(Used, Chosen, true),
-    {values, Chosen, al_vec([Nrmap, Nused, Kw, xar_env_curmod(Env), xar_env_aliases(Env), xar_env_unqual(Env)])}.
-
-%% Allocate a fresh C++20 local variable name while keeping `_` intact as a discard marker.
-xar_cpp_env_alloc_wild(RawSym, Env) ->
-    Raw = case is_atom(RawSym) of
-        true -> al_str(RawSym);
-        false -> "_"
-    end,
-    case (Raw =:= "_") of
-        true -> {values, "_", Env};
-        false -> xar_cpp_env_alloc(RawSym, Env)
-    end.
 
 %% Resolve a type or ADT variant name to its C++20 PascalCase identifier, qualifying cross-namespace inline modules with `::`.
 xar_cpp_lookup_pascal(Raw, Env, Stbl, Kw) ->
@@ -1110,68 +906,6 @@ xar_cpp_env_lookup(Raw, Env, Stbl) ->
                         false -> xar_cpp_sanitize_ident(Raw, Kw)
                     end
             end
-    end.
-
-%% Mark sanitized imported symbol names as used in the C++20 scope environment to prevent local shadowing collisions.
-xar_cpp_add_used_idents(Ks, Kw, Used) ->
-    case (Ks =:= nil orelse Ks =:= []) of
-        true -> Used;
-        false -> xar_cpp_add_used_idents(al_cdr(Ks), Kw, al_put(Used, xar_cpp_sanitize_ident(al_car(Ks), Kw), true))
-    end.
-
-%% Update C++20 scope aliases, unqualified imports, and reserved names from an `(import ...)` form.
-xar_cpp_env_apply_import(Env, F, Stbl) ->
-    case (not (al_pairp(al_cdr(F)) andalso is_atom(al_car(al_cdr(F))))) of
-        true -> Env;
-        false ->
-            Tm = string:lowercase(al_str(al_car(al_cdr(F)))),
-            {values, HasAl, Alias, HasOn, Onlys} = xar_parse_import_opts(al_cdr(al_cdr(F)), nil, nil, nil, nil),
-            Apfx = case al_truthy(HasAl) of
-                true -> string:lowercase(al_str(Alias));
-                false -> Tm
-            end,
-            Al0 = xar_env_aliases(Env),
-            Al1 = al_put(case (Al0 =:= nil orelse Al0 =:= []) of
-    true -> #{};
-    false -> Al0
-end, Apfx, Tm),
-            Uq0 = begin
-                M = xar_env_unqual(Env),
-                case (M =:= nil orelse M =:= []) of
-                    true -> #{};
-                    false -> M
-                end
-            end,
-            Uq1 = case (al_truthy(HasOn) andalso al_truthy(xar_proper_list_p(Onlys))) of
-                true -> xar_env_add_only(Uq0, Tm, Onlys);
-                false -> case al_truthy(HasAl) of
-                    true -> Uq0;
-                    false -> ExpAll = case (Stbl =:= nil orelse Stbl =:= []) of
-                        true -> nil;
-                        false -> maps:get(("__mod_exp_all_" ++ Tm), Stbl, nil)
-                    end,
-                    Exps = case (Stbl =:= nil orelse Stbl =:= []) of
-                        true -> nil;
-                        false -> maps:get(("__mod_exps_" ++ Tm), Stbl, nil)
-                    end,
-                    case ((not al_truthy(ExpAll)) andalso (not (Exps =:= nil orelse Exps =:= []))) of
-                        true -> xar_env_add_keys(Uq0, Tm, maps:keys(Exps));
-                        false ->
-                            Defs = case (Stbl =:= nil orelse Stbl =:= []) of
-                                true -> nil;
-                                false -> maps:get(("__mod_defs_" ++ Tm), Stbl, nil)
-                            end,
-                            case (Defs =:= nil orelse Defs =:= []) of
-                                true -> Uq0;
-                                false -> xar_env_add_keys(Uq0, Tm, maps:keys(Defs))
-                            end
-                    end
-                end
-            end,
-            Kw = xar_env_kw(Env),
-            U1 = xar_cpp_add_used_idents(maps:keys(Uq1), Kw, xar_env_used(Env)),
-            U2 = al_put(U1, xar_cpp_sanitize_ident(Apfx, Kw), true),
-            xar_env_with_mod(xar_env_with_used(Env, U2), xar_env_curmod(Env), Al1, Uq1)
     end.
 
 %% Pre-register top-level or module function names in the C++20 used-identifier set before rendering bodies.
@@ -1295,21 +1029,6 @@ xar_cpp_disambig_tparams(Tps, Kw, Env, Stbl, ExtraNames) ->
             T2 = xar_cpp_add_str_set(["AlVal", "AlSym", "AlPid", "AlPair", "AlMap", "AlBox", "Std"], T1),
             Taken = xar_cpp_add_str_set(ExtraNames, T2),
             xar_cpp_disambig_tparams_loop(Vtps, Kw, Taken, nil, #{})
-    end.
-
-%% Translate a list of Alien type expressions into C++20 type strings while respecting template type parameters in scope.
-xar_cpp_render_type_list(Tys, Kw, Env, Stbl, Tpset, Acc) ->
-    case (Tys =:= nil orelse Tys =:= []) of
-        true -> lists:reverse(Acc);
-        false ->
-            xar_cpp_render_type_list(
-                al_cdr(Tys),
-                Kw,
-                Env,
-                Stbl,
-                Tpset,
-                al_cons(xar_cpp_render_type_tp(al_car(Tys), Kw, Env, Stbl, Tpset), Acc)
-            )
     end.
 
 %% Translate an Alien gradual type into idiomatic C++20 type syntax (`int64_t`, `double`, `std::vector`, `std::optional`, `AlBox`, etc.).
@@ -1533,24 +1252,9 @@ xar_cpp_render_type_tp(Ty0, Kw, Env, Stbl, Tpset) ->
         end
     end.
 
-%% Translate an Alien type expression into C++20 syntax without active generic type parameters.
-xar_cpp_render_type(Ty, Kw, Env, Stbl) ->
-    xar_cpp_render_type_tp(Ty, Kw, Env, Stbl, nil).
-
 %% Format a C++20 function return type, mapping `(values ...)` annotations to `std::tuple<...>`.
 xar_cpp_render_ret_type_tp(Ty, Kw, Env, Stbl, Tpset) ->
     xar_cpp_render_type_tp(Ty, Kw, Env, Stbl, Tpset).
-
-%% Format a C++20 function return type without active generic type parameters.
-xar_cpp_render_ret_type(Ty, Kw, Env, Stbl) ->
-    xar_cpp_render_ret_type_tp(Ty, Kw, Env, Stbl, nil).
-
-%% Check whether a return type annotation is a multi-value `(values ...)` of arity >= 2.
-xar_cpp_multi_ret_ty_p(Ty) ->
-    ((is_list(Ty) andalso Ty =/= []) andalso
-        is_atom(al_car(Ty)) andalso
-        (string:lowercase(al_str(al_car(Ty))) =:= "values") andalso
-        (xar_proper_list_len(al_cdr(Ty)) >= 2)).
 
 %% Build a concrete `std::tuple<AlVal, ...>` return type of arity `n` so inferred multi-return functions never emit deduced `auto` prototypes.
 xar_cpp_tuple_alval_loop(N, Acc) ->
@@ -2222,27 +1926,6 @@ xar_cpp_int_lit(Q) ->
         end
     end.
 
-%% Render an f64 literal for C++20, mapping NaN and +/-Inf to `al_nan()` and `al_inf(...)`.
-xar_cpp_f64_lit(X) ->
-    T0 = al_str(X),
-    case (not (X == X)) of
-        true -> "al_nan()";
-        false -> case (T0 =:= "inf") of
-            true -> "al_inf(1.0)";
-            false -> case (T0 =:= "-inf") of
-                true -> "al_inf(-1.0)";
-                false -> T0
-            end
-        end
-    end.
-
-%% Fold reversed element expressions into nested `al_cons(...)` calls to preserve dotted list tails in C++20.
-xar_cpp_fold_cons(Ritems, TailStr) ->
-    case (Ritems =:= nil orelse Ritems =:= []) of
-        true -> TailStr;
-        false -> xar_cpp_fold_cons(al_cdr(Ritems), ("al_cons(" ++ al_car(Ritems) ++ ", " ++ TailStr ++ ")"))
-    end.
-
 %% Render a quoted list as a readable C++20 `sexp(...)` AST builder expression, or `al_cons` for dotted tails.
 xar_cpp_render_quote_list(Xs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
@@ -2251,37 +1934,6 @@ xar_cpp_render_quote_list(Xs, Acc) ->
             (not (is_atom(al_car(Xs)) andalso (al_car(Xs) =:= '__xa_vec_lit')))) of
             true -> xar_cpp_render_quote_list(al_cdr(Xs), al_cons(xar_cpp_render_quote(al_car(Xs)), Acc));
             false -> xar_cpp_fold_cons(Acc, xar_cpp_render_quote(Xs))
-        end
-    end.
-
-%% Render quoted Alien data into clean C++20 literals (`nullptr`, `true`, `al_sym`, `sexp(...)`, or `al_cons`).
-xar_cpp_render_quote(Q) ->
-    case (Q =:= nil orelse Q =:= []) of
-        true -> "nullptr";
-        false -> case (Q =:= true) of
-            true -> "true";
-            false -> case is_number(Q) of
-                true -> xar_cpp_int_lit(Q);
-                false -> case is_float(Q) of
-                    true -> xar_cpp_f64_lit(Q);
-                    false -> case is_list(Q) of
-                        true -> xar_cpp_escape_str(Q);
-                        false -> case is_atom(Q) of
-                            true -> ("al_sym(" ++ xar_cpp_escape_str(al_str(Q)) ++ ")");
-                            false -> case (is_tuple(Q) andalso element(1, Q) =:= al_vec) of
-                                true -> xar_cpp_render_quote_list(xar_vec_to_list(Q), nil);
-                                false -> case (is_list(Q) andalso Q =/= []) of
-                                    true -> case (is_atom(al_car(Q)) andalso (al_car(Q) =:= '__xa_vec_lit')) of
-                                        true -> xar_cpp_render_quote_list(al_cdr(Q), nil);
-                                        false -> xar_cpp_render_quote_list(Q, nil)
-                                    end;
-                                    false -> xar_cpp_escape_str(format_sexp(Q))
-                                end
-                            end
-                        end
-                    end
-                end
-            end
         end
     end.
 
@@ -2298,52 +1950,6 @@ xar_cpp_render_qq_list(Xs, Env, Stbl, Depth, Acc) ->
                 al_cons(xar_cpp_render_qq(al_car(Xs), Env, Stbl, Depth), Acc)
             );
             false -> xar_cpp_fold_cons(Acc, xar_cpp_render_qq(Xs, Env, Stbl, Depth))
-        end
-    end.
-
-%% Render a quasiquoted template into C++20 expressions while tracking nesting depth.
-xar_cpp_render_qq(Q, Env, Stbl, Depth) ->
-    case (Q =:= nil orelse Q =:= []) of
-        true -> "nullptr";
-        false -> case (Q =:= true) of
-            true -> "true";
-            false -> case is_number(Q) of
-                true -> xar_cpp_int_lit(Q);
-                false -> case is_float(Q) of
-                    true -> xar_cpp_f64_lit(Q);
-                    false -> case is_list(Q) of
-                        true -> xar_cpp_escape_str(Q);
-                        false -> case is_atom(Q) of
-                            true -> ("al_sym(" ++ xar_cpp_escape_str(al_str(Q)) ++ ")");
-                            false -> case (is_tuple(Q) andalso element(1, Q) =:= al_vec) of
-                                true -> xar_cpp_render_qq_list(xar_vec_to_list(Q), Env, Stbl, Depth, nil);
-                                false -> case (is_list(Q) andalso Q =/= []) of
-                                    true -> case (is_atom(al_car(Q)) andalso (al_car(Q) =:= unquote) andalso al_pairp(al_cdr(Q))) of
-                                        true -> case (Depth =:= 1) of
-                                            true -> ("al_unquote(" ++ xar_cpp_render_expr(al_car(al_cdr(Q)), Env, Stbl) ++ ")");
-                                            false -> ("sexp(al_sym(\"unquote\"), " ++ xar_cpp_render_qq(al_car(al_cdr(Q)), Env, Stbl, al_wrap((Depth - 1))) ++ ")")
-                                        end;
-                                        false -> case (is_atom(al_car(Q)) andalso (al_car(Q) =:= 'unquote-splicing') andalso al_pairp(al_cdr(Q))) of
-                                            true -> case (Depth =:= 1) of
-                                                true -> ("al_unquote_splice(" ++ xar_cpp_render_expr(al_car(al_cdr(Q)), Env, Stbl) ++ ")");
-                                                false -> ("sexp(al_sym(\"unquote-splicing\"), " ++ xar_cpp_render_qq(al_car(al_cdr(Q)), Env, Stbl, al_wrap((Depth - 1))) ++ ")")
-                                            end;
-                                            false -> case (is_atom(al_car(Q)) andalso (al_car(Q) =:= quasiquote) andalso al_pairp(al_cdr(Q))) of
-                                                true -> ("sexp(al_sym(\"quasiquote\"), " ++ xar_cpp_render_qq(al_car(al_cdr(Q)), Env, Stbl, al_wrap((Depth + 1))) ++ ")");
-                                                false -> case (is_atom(al_car(Q)) andalso (al_car(Q) =:= '__xa_vec_lit')) of
-                                                    true -> xar_cpp_render_qq_list(al_cdr(Q), Env, Stbl, Depth, nil);
-                                                    false -> xar_cpp_render_qq_list(Q, Env, Stbl, Depth, nil)
-                                                end
-                                            end
-                                        end
-                                    end;
-                                    false -> xar_cpp_escape_str(format_sexp(Q))
-                                end
-                            end
-                        end
-                    end
-                end
-            end
         end
     end.
 
@@ -2504,19 +2110,6 @@ xar_cpp_expr_is_list_p(Expr, Env, Stbl) ->
                 end
             end
         end
-    end.
-
-%% Render each operand of a boolean `and`/`or` condition into C++20 boolean expressions.
-xar_cpp_render_cond_list(Xs, Env, Stbl, Acc) ->
-    case (Xs =:= nil orelse Xs =:= []) of
-        true -> lists:reverse(Acc);
-        false ->
-            xar_cpp_render_cond_list(
-                al_cdr(Xs),
-                Env,
-                Stbl,
-                al_cons(xar_cpp_render_cond(al_car(Xs), Env, Stbl), Acc)
-            )
     end.
 
 %% Render an expression in C++20 boolean context using native `!`/`&&`/`||` and `al_truthy(...)` when non-boolean.
@@ -2689,18 +2282,6 @@ xar_cpp_all_atoms_p(Xs) ->
         end
     end.
 
-%% Expand variadic Alien comparisons into pairwise C++20 `&&` conjunctions.
-xar_cpp_render_cmp_chain(Op, Vals, Acc) ->
-    case ((Vals =:= nil orelse Vals =:= []) orelse al_null(al_cdr(Vals))) of
-        true -> ("(" ++ string_join(lists:reverse(Acc), " && ") ++ ")");
-        false ->
-            xar_cpp_render_cmp_chain(
-                Op,
-                al_cdr(Vals),
-                al_cons(("(" ++ al_car(Vals) ++ " " ++ Op ++ " " ++ al_car(al_cdr(Vals)) ++ ")"), Acc)
-            )
-    end.
-
 %% Bind each operand of a 3+ arg comparison once into `xar_cN` temporaries so non-trivial operands are never evaluated twice.
 xar_cpp_cmp_bind_loop(Vals, Idx, Env, AccDecls, AccNms) ->
     case (Vals =:= nil orelse Vals =:= []) of
@@ -2803,21 +2384,6 @@ xar_cpp_render_infix(Hn, Args, Env, Stbl) ->
         end
     end.
 
-%% Render a list of argument expressions into C++20 expression strings, tolerating improper tails.
-xar_cpp_render_expr_list(Xs, Env, Stbl, Acc) ->
-    case (Xs =:= nil orelse Xs =:= []) of
-        true -> lists:reverse(Acc);
-        false -> case (is_list(Xs) andalso Xs =/= []) of
-            true -> xar_cpp_render_expr_list(
-                al_cdr(Xs),
-                Env,
-                Stbl,
-                al_cons(xar_cpp_render_expr(al_car(Xs), Env, Stbl), Acc)
-            );
-            false -> lists:reverse(al_cons(xar_cpp_render_expr(Xs, Env, Stbl), Acc))
-        end
-    end.
-
 %% Pair alternating key/value C++20 expressions into `{k, v}` entries for a map initializer list.
 % -spec xar_cpp_render_map_pairs(xar_strlist(), xar_strlist()) -> xar_strlist().
 xar_cpp_render_map_pairs(Vals, Acc) ->
@@ -2841,28 +2407,6 @@ xar_cpp_render_map_expr(Args, Env, Stbl) ->
             Vals = xar_cpp_render_expr_list(Args, Env, Stbl, nil),
             Pairs = xar_cpp_render_map_pairs(Vals, nil),
             xar_fmt_delim("AlMap{", "}", Pairs, "  ", true, 88)
-    end.
-
-%% Resolve a C++20 ADT variant struct name, applying any `<Name>Variant` rename for colliding multi-variant ADTs.
-xar_cpp_adt_vname(Hn, Env, Stbl, Kw) ->
-    {values, Ak, _Bk, _M, _Tm} = xar_resolve_adt_var(Hn, Env, Stbl),
-    Ren = case ((not (Ak =:= nil orelse Ak =:= [])) andalso (not (Stbl =:= nil orelse Stbl =:= []))) of
-        true -> maps:get(("__cpp_vrename_" ++ Ak), Stbl, nil);
-        false -> nil
-    end,
-    case is_list(Ren) of
-        true -> Ren;
-        false -> xar_cpp_lookup_pascal(Hn, Env, Stbl, Kw)
-    end.
-
-%% Extract the `<T1, T2>` template argument suffix from an instantiated C++20 type string matching `adt-name<...>`.
-xar_cpp_extract_targs(TyStr, AdtName) ->
-    case (is_list(TyStr) andalso
-        is_list(AdtName) andalso
-        (al_len(TyStr) > al_len(AdtName)) andalso
-        al_truthy(string_eq_at(TyStr, 0, (AdtName ++ "<")))) of
-        true -> al_sub(TyStr, al_len(AdtName), al_len(TyStr));
-        false -> ""
     end.
 
 %% Return the unqualified trailing identifier after the last `::` in a C++20 qualified name.
@@ -3028,10 +2572,6 @@ xar_cpp_render_adt_lit_ty(Hn, Args, Env, Stbl, ExpTy) ->
         true -> (Vname ++ "{}");
         false -> (Vname ++ "{" ++ string_join(Vals, ", ") ++ "}")
     end.
-
-%% Render an ADT variant constructor call as a C++20 aggregate literal without an expected type.
-xar_cpp_render_adt_lit(Hn, Args, Env, Stbl) ->
-    xar_cpp_render_adt_lit_ty(Hn, Args, Env, Stbl, nil).
 
 %% Overlay a callee module's declared names into `env`'s unqualified import map so cross-module parameter types qualify properly.
 xar_cpp_env_for_callee_mod(Env, CalleeMod, Stbl) ->
@@ -3245,51 +2785,6 @@ xar_cpp_try_type_pred(Hn, Arg, Env, Stbl) ->
                         false -> nil
                     end
             end
-    end.
-
-%% Identify special form heads that local variables must not shadow as ordinary C++20 function calls.
-xar_cpp_special_head_p(Hn) ->
-    case xar_special_head_p(Hn) of
-        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-        _ ->
-            ((Hn =:= "quasiquote") orelse
-                (Hn =:= "unquote") orelse
-                (Hn =:= "unquote-splicing") orelse
-                (Hn =:= "catch-return") orelse
-                (Hn =:= "return-val") orelse
-                (Hn =:= "values"))
-    end.
-
-%% Detect statement-like compound forms so expression contexts wrap them in an immediately invoked C++20 lambda.
-xar_cpp_compound_form_p(E) ->
-    case (is_list(E) andalso E =/= []) of
-        true ->
-            case is_atom(al_car(E)) of
-                true ->
-                    begin
-                        Hn = al_str(al_car(E)),
-                        ((Hn =:= "let") orelse
-                            (Hn =:= "par-let") orelse
-                            (Hn =:= "let*") orelse
-                            (Hn =:= "mv-let") orelse
-                            (Hn =:= "bind") orelse
-                            (Hn =:= "progn") orelse
-                            (Hn =:= "with-arena") orelse
-                            (Hn =:= "if") orelse
-                            (Hn =:= "cond") orelse
-                            (Hn =:= "case") orelse
-                            (Hn =:= "match") orelse
-                            (Hn =:= "recv-match") orelse
-                            (Hn =:= "error") orelse
-                            (Hn =:= "catch-return") orelse
-                            (Hn =:= "return-val") orelse
-                            (Hn =:= "setq") orelse
-                            (Hn =:= "while") orelse
-                            (Hn =:= "->>"))
-                    end;
-                false -> nil
-            end;
-        false -> nil
     end.
 
 %% Wrap a statement-oriented Alien form in an immediately invoked C++20 lambda returning `ret-ty` (`AlVal` or `std::tuple<AlVal, ...>`).
@@ -3889,631 +3384,313 @@ xar_cpp_render_builtin_expr(Expr, Env, Stbl) ->
     Args = al_cdr(Expr),
     Hn = al_str(Hd),
     N = xar_proper_list_len(Args),
-    case ((not al_truthy(xar_cpp_special_head_p(Hn))) andalso
-        (not al_null(maps:get(Hn, xar_env_rmap(Env), nil)))) of
-        true -> xar_cpp_render_user_call(Hn, Args, Env, Stbl);
-        false -> case (Hn =:= "quote") of
-            true -> case (is_list(Args) andalso Args =/= []) of
-                true -> xar_cpp_render_quote(al_car(Args));
+    xar_cge_m_cond(
+        Hn,
+        N,
+        xar_cpp_m_call(Args, Env, Stbl),
+        (((not al_truthy(xar_cpp_special_head_p(Hn))) andalso
+            (not al_null(maps:get(Hn, xar_env_rmap(Env), nil)))))(xar_cpp_render_user_call(Hn, Args, Env, Stbl)),
+        ((Hn =:= "quote"))(case (is_list(Args) andalso Args =/= []) of
+            true -> xar_cpp_render_quote(al_car(Args));
+            false -> "nullptr"
+        end),
+        ((Hn =:= "quasiquote"))(case (is_list(Args) andalso Args =/= []) of
+            true -> ("al_quasiquote(" ++ xar_cpp_render_qq(al_car(Args), Env, Stbl, 1) ++ ")");
+            false -> "nullptr"
+        end),
+        ("al_unquote")(1, "unquote"),
+        ("al_unquote_splice")(1, "unquote-splicing"),
+        ((Hn =:= "->>"))(xar_cpp_render_expr(xar_desugar_thread(Args, Env), Env, Stbl)),
+        ((Hn =:= "__xa_vec_lit"))(xar_fmt_delim(
+            "std::vector<AlVal>{",
+            "}",
+            xar_cpp_render_expr_list(Args, Env, Stbl, nil),
+            "  ",
+            true,
+            88
+        )),
+        (xar_str_eq2(Hn, "and", "or"))(xar_cpp_render_andor(Hn, Args, Env, Stbl)),
+        ("al_eq")(2, "eq"),
+        ("al_equal")(2, "equal"),
+        (case al_truthy(xar_str_eq2(Hn, "fxnot", "bit-not")) of true -> (N =:= 1); false -> nil end)(("(~" ++ xar_cpp_wrap_recv(xar_cpp_render_expr(al_car(Args), Env, Stbl)) ++ ")")),
+        (xar_cpp_infix_op(Hn))(xar_cpp_render_infix(Hn, Args, Env, Stbl)),
+        (((Hn =:= "not") andalso (N =:= 1)))(xar_cpp_render_cond(Expr, Env, Stbl)),
+        (((Hn =:= "null") andalso (N =:= 1)))(begin
+            Arg = al_car(Args),
+            (case al_truthy(xar_cpp_expr_is_list_p(Arg, Env, Stbl)) of
+            true -> "al_list_empty(";
+            false -> "al_is_null("
+        end ++ xar_cpp_render_expr(Arg, Env, Stbl) ++ ")")
+        end),
+        (((Hn =:= "if") andalso (N >= 2)))(begin
+            ATh = al_car(al_cdr(Args)),
+            AEl = case (N >= 3) of
+                true -> al_car(al_cdr(al_cdr(Args)));
+                false -> nil
+            end,
+            C = xar_cpp_render_cond(al_car(Args), Env, Stbl),
+            Th = xar_cpp_render_expr(ATh, Env, Stbl),
+            El = case (N >= 3) of
+                true -> xar_cpp_render_expr(AEl, Env, Stbl);
                 false -> "nullptr"
-            end;
-            false -> case (Hn =:= "quasiquote") of
-                true -> case (is_list(Args) andalso Args =/= []) of
-                    true -> ("al_quasiquote(" ++ xar_cpp_render_qq(al_car(Args), Env, Stbl, 1) ++ ")");
-                    false -> "nullptr"
-                end;
-                false -> case ((Hn =:= "unquote") andalso (N =:= 1)) of
-                    true -> ("al_unquote(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                    false -> case ((Hn =:= "unquote-splicing") andalso (N =:= 1)) of
-                        true -> ("al_unquote_splice(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                        false -> case (Hn =:= "->>") of
-                            true -> xar_cpp_render_expr(xar_desugar_thread(Args, Env), Env, Stbl);
-                            false -> case (Hn =:= "__xa_vec_lit") of
-                                true -> xar_fmt_delim(
-                                    "std::vector<AlVal>{",
-                                    "}",
-                                    xar_cpp_render_expr_list(Args, Env, Stbl, nil),
-                                    "  ",
-                                    true,
-                                    88
-                                );
-                                false -> case al_truthy(xar_str_eq2(Hn, "and", "or")) of
-                                    true -> xar_cpp_render_andor(Hn, Args, Env, Stbl);
-                                    false -> case ((Hn =:= "eq") andalso (N =:= 2)) of
-                                        true -> ("al_eq(" ++ string_join(xar_cpp_render_expr_list(Args, Env, Stbl, nil), ", ") ++ ")");
-                                        false -> case ((Hn =:= "equal") andalso (N =:= 2)) of
-                                            true -> ("al_equal(" ++ string_join(xar_cpp_render_expr_list(Args, Env, Stbl, nil), ", ") ++ ")");
-                                            false -> case (al_truthy(xar_str_eq2(Hn, "fxnot", "bit-not")) andalso (N =:= 1)) of
-                                                true -> ("(~" ++ xar_cpp_wrap_recv(xar_cpp_render_expr(al_car(Args), Env, Stbl)) ++ ")");
-                                                false -> case al_truthy(xar_cpp_infix_op(Hn)) of
-                                                    true -> xar_cpp_render_infix(Hn, Args, Env, Stbl);
-                                                    false -> case ((Hn =:= "not") andalso (N =:= 1)) of
-                                                        true -> xar_cpp_render_cond(Expr, Env, Stbl);
-                                                        false -> case ((Hn =:= "null") andalso (N =:= 1)) of
-                                                            true -> Arg = al_car(Args),
-                                                            (case al_truthy(xar_cpp_expr_is_list_p(Arg, Env, Stbl)) of
-    true -> "al_list_empty(";
-    false -> "al_is_null("
-end ++ xar_cpp_render_expr(Arg, Env, Stbl) ++ ")");
-                                                            false -> case ((Hn =:= "if") andalso (N >= 2)) of
-                                                                true -> ATh = al_car(al_cdr(Args)),
-                                                                AEl = case (N >= 3) of
-                                                                    true -> al_car(al_cdr(al_cdr(Args)));
-                                                                    false -> nil
-                                                                end,
-                                                                C = xar_cpp_render_cond(al_car(Args), Env, Stbl),
-                                                                Th = xar_cpp_render_expr(ATh, Env, Stbl),
-                                                                El = case (N >= 3) of
-                                                                    true -> xar_cpp_render_expr(AEl, Env, Stbl);
-                                                                    false -> "nullptr"
-                                                                end,
-                                                                case (al_truthy(xar_str_contains_p(C, "\n")) orelse
-                                                                    al_truthy(xar_str_contains_p(Th, "\n")) orelse
-                                                                    al_truthy(xar_str_contains_p(El, "\n")) orelse
-                                                                    al_truthy(xar_cpp_compound_form_p(ATh)) orelse
-                                                                    al_truthy(xar_cpp_compound_form_p(AEl))) of
-                                                                    true -> xar_cpp_render_iife(Expr, Env, Stbl);
-                                                                    false -> case ((N >= 3) andalso al_truthy(xar_cpp_ternary_same_kind_p(ATh, AEl, Env, Stbl))) of
-                                                                        true -> ("(" ++ C ++ " ? " ++ Th ++ " : " ++ El ++ ")");
-                                                                        false -> Cap = xar_cpp_cap_ref(Stbl),
-                                                                        ("al_if(" ++ C ++ ", " ++ Cap ++ "() { return " ++ Th ++ "; }, " ++ Cap ++ "() { return " ++ El ++ "; })")
-                                                                    end
-                                                                end;
-                                                                false -> case (((Hn =:= "at") orelse (Hn =:= "char-code-at") orelse (Hn =:= "byte") orelse (Hn =:= "elt")) andalso
-                                                                    (N =:= 2)) of
-                                                                    true -> xar_cpp_render_index_call("al_at", al_car(Args), al_car(al_cdr(Args)), Env, Stbl);
-                                                                    false -> case ((Hn =:= "char-code") andalso (N =:= 1)) of
-                                                                        true -> ("al_at_c<0>(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                                                                        false -> case ((Hn =:= "string-ref") andalso (N =:= 2)) of
-                                                                            true -> ("al_string_ref(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ", " ++ xar_cpp_render_expr(al_car(al_cdr(Args)), Env, Stbl) ++ ")");
-                                                                            false -> case ((Hn =:= "nth") andalso (N =:= 2)) of
-                                                                                true -> xar_cpp_render_index_call("al_nth", al_car(Args), al_car(al_cdr(Args)), Env, Stbl);
-                                                                                false -> case (((Hn =:= "vec-ref") orelse
-                                                                                        (Hn =:= "pvec-ref") orelse
-                                                                                        (Hn =:= "xa-pvec-ref") orelse
-                                                                                        (Hn =:= "i64-vec-ref") orelse
-                                                                                        (Hn =:= "f64-vec-ref") orelse
-                                                                                        (Hn =:= "f32-vec-ref") orelse
-                                                                                        (Hn =:= "i32-vec-ref") orelse
-                                                                                        (Hn =:= "u8-vec-ref")) andalso
-                                                                                    (N =:= 2)) of
-                                                                                    true -> xar_cpp_render_index_call("al_vec_ref", al_car(Args), al_car(al_cdr(Args)), Env, Stbl);
-                                                                                    false -> case ((Hn =:= "i64-vec-from-list") andalso (N =:= 1)) of
-                                                                                        true -> ("al_i64_vec_from_list(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                                                                                        false -> case ((Hn =:= "f64-vec-from-list") andalso (N =:= 1)) of
-                                                                                            true -> ("al_f64_vec_from_list(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                                                                                            false -> case ((Hn =:= "f32-vec-from-list") andalso (N =:= 1)) of
-                                                                                                true -> ("al_f32_vec_from_list(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                                                                                                false -> case ((Hn =:= "i32-vec-from-list") andalso (N =:= 1)) of
-                                                                                                    true -> ("al_i32_vec_from_list(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                                                                                                    false -> case ((Hn =:= "u8-vec-from-list") andalso (N =:= 1)) of
-                                                                                                        true -> ("al_u8_vec_from_list(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                                                                                                        false -> case (((Hn =:= "i64-vec-sum") orelse
-                                                                                                                (Hn =:= "f64-vec-sum") orelse
-                                                                                                                (Hn =:= "f32-vec-sum") orelse
-                                                                                                                (Hn =:= "i32-vec-sum") orelse
-                                                                                                                (Hn =:= "u8-vec-sum")) andalso
-                                                                                                            (N =:= 1)) of
-                                                                                                            true -> ("al_vec_sum(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                                                                                                            false -> case ((Hn =:= "i32-vec-make") andalso (N =:= 2)) of
-                                                                                                                true -> ("al_i32_vec_make(" ++ string_join(xar_cpp_render_expr_list(Args, Env, Stbl, nil), ", ") ++ ")");
-                                                                                                                false -> case ((Hn =:= "i64-vec-make") andalso (N =:= 2)) of
-                                                                                                                    true -> ("al_i64_vec_make(" ++ string_join(xar_cpp_render_expr_list(Args, Env, Stbl, nil), ", ") ++ ")");
-                                                                                                                    false -> case ((Hn =:= "f64-vec-make") andalso (N =:= 2)) of
-                                                                                                                        true -> ("al_f64_vec_make(" ++ string_join(xar_cpp_render_expr_list(Args, Env, Stbl, nil), ", ") ++ ")");
-                                                                                                                        false -> case ((Hn =:= "f32-vec-make") andalso (N =:= 2)) of
-                                                                                                                            true -> ("al_f32_vec_make(" ++ string_join(xar_cpp_render_expr_list(Args, Env, Stbl, nil), ", ") ++ ")");
-                                                                                                                            false -> case ((Hn =:= "u8-vec-make") andalso (N =:= 2)) of
-                                                                                                                                true -> ("al_u8_vec_make(" ++ string_join(xar_cpp_render_expr_list(Args, Env, Stbl, nil), ", ") ++ ")");
-                                                                                                                                false -> case ((Hn =:= "vec-make") andalso (N =:= 2)) of
-                                                                                                                                    true -> ("al_vec_make(" ++ string_join(xar_cpp_render_expr_list(Args, Env, Stbl, nil), ", ") ++ ")");
-                                                                                                                                    false -> case (((Hn =:= "vec-set") orelse
-                                                                                                                                            (Hn =:= "pvec-set") orelse
-                                                                                                                                            (Hn =:= "i32-vec-set") orelse
-                                                                                                                                            (Hn =:= "i64-vec-set") orelse
-                                                                                                                                            (Hn =:= "f64-vec-set") orelse
-                                                                                                                                            (Hn =:= "f32-vec-set") orelse
-                                                                                                                                            (Hn =:= "u8-vec-set")) andalso
-                                                                                                                                        (N =:= 3)) of
-                                                                                                                                        true -> ("al_vec_set(" ++ string_join(xar_cpp_render_expr_list(Args, Env, Stbl, nil), ", ") ++ ")");
-                                                                                                                                        false -> case (((Hn =:= "vec-push") orelse (Hn =:= "pvec-push")) andalso (N =:= 2)) of
-                                                                                                                                            true -> ("al_vec_push(" ++ string_join(xar_cpp_render_expr_list(Args, Env, Stbl, nil), ", ") ++ ")");
-                                                                                                                                            false -> case (((Hn =:= "i32-vec-dot") orelse
-                                                                                                                                                    (Hn =:= "i64-vec-dot") orelse
-                                                                                                                                                    (Hn =:= "f64-vec-dot") orelse
-                                                                                                                                                    (Hn =:= "f32-vec-dot")) andalso
-                                                                                                                                                (N =:= 2)) of
-                                                                                                                                                true -> ("al_vec_dot(" ++ string_join(xar_cpp_render_expr_list(Args, Env, Stbl, nil), ", ") ++ ")");
-                                                                                                                                                false -> case ((Hn =:= "u8-vec-find") andalso (N =:= 3)) of
-                                                                                                                                                    true -> ("al_u8_vec_find(" ++ string_join(xar_cpp_render_expr_list(Args, Env, Stbl, nil), ", ") ++ ")");
-                                                                                                                                                    false -> case (al_truthy(xar_str_eq2(Hn, "map-get", "get")) andalso (N =:= 2)) of
-                                                                                                                                                        true -> ("al_get(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ", " ++ xar_cpp_render_expr(al_car(al_cdr(Args)), Env, Stbl) ++ ")");
-                                                                                                                                                        false -> case (al_truthy(xar_str_eq2(Hn, "map-get-or", "get-or")) andalso (N =:= 3)) of
-                                                                                                                                                            true -> ("al_map_get_or(" ++ string_join(xar_cpp_render_expr_list(Args, Env, Stbl, nil), ", ") ++ ")");
-                                                                                                                                                            false -> case (al_truthy(xar_str_eq2(Hn, "vec-get-or", "pvec-get-or")) andalso (N =:= 3)) of
-                                                                                                                                                                true -> ("al_vec_get_or(" ++ string_join(xar_cpp_render_expr_list(Args, Env, Stbl, nil), ", ") ++ ")");
-                                                                                                                                                                false -> case ((Hn =:= "list-head-or") andalso (N =:= 2)) of
-                                                                                                                                                                    true -> ("al_list_head_or(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ", " ++ xar_cpp_render_expr(al_car(al_cdr(Args)), Env, Stbl) ++ ")");
-                                                                                                                                                                    false -> case (al_truthy(xar_str_eq2(Hn, "map-has", "has")) andalso (N =:= 2)) of
-                                                                                                                                                                        true -> ("al_has(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ", " ++ xar_cpp_render_expr(al_car(al_cdr(Args)), Env, Stbl) ++ ")");
-                                                                                                                                                                        false -> case (al_truthy(xar_str_eq2(Hn, "map-put", "put")) andalso (N =:= 3)) of
-                                                                                                                                                                            true -> ("al_put(" ++ string_join(xar_cpp_render_expr_list(Args, Env, Stbl, nil), ", ") ++ ")");
-                                                                                                                                                                            false -> case (al_truthy(xar_str_eq2(Hn, "map-del", "del")) andalso (N =:= 2)) of
-                                                                                                                                                                                true -> ("al_del(" ++ string_join(xar_cpp_render_expr_list(Args, Env, Stbl, nil), ", ") ++ ")");
-                                                                                                                                                                                false -> case ((Hn =:= "map-keys") andalso (N =:= 1)) of
-                                                                                                                                                                                    true -> ("al_map_keys(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                                                                                                                                                                                    false -> case ((Hn =:= "map-vals") andalso (N =:= 1)) of
-                                                                                                                                                                                        true -> ("al_map_vals(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                                                                                                                                                                                        false -> case (((Hn =:= "slice") orelse (Hn =:= "substring") orelse (Hn =:= "sub") orelse (Hn =:= "vec-slice")) andalso
-                                                                                                                                                                                            (N =:= 3)) of
-                                                                                                                                                                                            true -> ("al_sub(" ++ string_join(xar_cpp_render_expr_list(Args, Env, Stbl, nil), ", ") ++ ")");
-                                                                                                                                                                                            false -> case (((Hn =:= "string-length") orelse
-                                                                                                                                                                                                    (Hn =:= "vec-len") orelse
-                                                                                                                                                                                                    (Hn =:= "pvec-len") orelse
-                                                                                                                                                                                                    (Hn =:= "xa-pvec-len") orelse
-                                                                                                                                                                                                    (Hn =:= "map-len") orelse
-                                                                                                                                                                                                    (Hn =:= "length") orelse
-                                                                                                                                                                                                    (Hn =:= "slice-len") orelse
-                                                                                                                                                                                                    (Hn =:= "bytes-len") orelse
-                                                                                                                                                                                                    (Hn =:= "i64-vec-len") orelse
-                                                                                                                                                                                                    (Hn =:= "f64-vec-len") orelse
-                                                                                                                                                                                                    (Hn =:= "f32-vec-len") orelse
-                                                                                                                                                                                                    (Hn =:= "i32-vec-len") orelse
-                                                                                                                                                                                                    (Hn =:= "u8-vec-len") orelse
-                                                                                                                                                                                                    (Hn =:= "len")) andalso
-                                                                                                                                                                                                (N =:= 1)) of
-                                                                                                                                                                                                true -> ("al_len(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                                                                                                                                                                                                false -> case al_truthy(xar_str_eq2(Hn, "string-append", "cat")) of
-                                                                                                                                                                                                    true -> Vals = xar_cpp_render_expr_list(Args, Env, Stbl, nil),
-                                                                                                                                                                                                    case (Vals =:= nil orelse Vals =:= []) of
-                                                                                                                                                                                                        true -> "std::string{}";
-                                                                                                                                                                                                        false -> case al_null(al_cdr(Vals)) of
-                                                                                                                                                                                                            true -> al_car(Vals);
-                                                                                                                                                                                                            false -> ("al_cat(" ++ string_join(Vals, ", ") ++ ")")
-                                                                                                                                                                                                        end
-                                                                                                                                                                                                    end;
-                                                                                                                                                                                                    false -> case (((Hn =:= "str") orelse
-                                                                                                                                                                                                            (Hn =:= "number-to-string") orelse
-                                                                                                                                                                                                            (Hn =:= "symbol-to-string") orelse
-                                                                                                                                                                                                            (Hn =:= "f64->str") orelse
-                                                                                                                                                                                                            (Hn =:= "f64-to-str")) andalso
-                                                                                                                                                                                                        (N =:= 1)) of
-                                                                                                                                                                                                        true -> ("al_str(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                                                                                                                                                                                                        false -> case (al_truthy(xar_str_eq2(Hn, "string-to-symbol", "sym")) andalso (N =:= 1)) of
-                                                                                                                                                                                                            true -> ("al_sym(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                                                                                                                                                                                                            false -> case (((Hn =:= "int") orelse
-                                                                                                                                                                                                                    (Hn =:= "string-to-number") orelse
-                                                                                                                                                                                                                    (Hn =:= "f64->int") orelse
-                                                                                                                                                                                                                    (Hn =:= "f64-to-int")) andalso
-                                                                                                                                                                                                                (N =:= 1)) of
-                                                                                                                                                                                                                true -> ("al_int(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                                                                                                                                                                                                                false -> case (((Hn =:= "f64") orelse (Hn =:= "int->f64") orelse (Hn =:= "int-to-f64")) andalso (N =:= 1)) of
-                                                                                                                                                                                                                    true -> ("al_f64(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                                                                                                                                                                                                                    false -> case ((Hn =:= "pairp") andalso (N =:= 1)) of
-                                                                                                                                                                                                                        true -> ("al_is_pair(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                                                                                                                                                                                                                        false -> case (((Hn =:= "vecp") orelse
-                                                                                                                                                                                                                                (Hn =:= "pvecp") orelse
-                                                                                                                                                                                                                                (Hn =:= "i64-vecp") orelse
-                                                                                                                                                                                                                                (Hn =:= "f64-vecp") orelse
-                                                                                                                                                                                                                                (Hn =:= "f32-vecp") orelse
-                                                                                                                                                                                                                                (Hn =:= "i32-vecp") orelse
-                                                                                                                                                                                                                                (Hn =:= "u8-vecp")) andalso
-                                                                                                                                                                                                                            (N =:= 1)) of
-                                                                                                                                                                                                                            true -> ("al_is_vec(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                                                                                                                                                                                                                            false -> case ((Hn =:= "symbolp") andalso (N =:= 1)) of
-                                                                                                                                                                                                                                true -> ("al_is_sym(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                                                                                                                                                                                                                                false -> case ((Hn =:= "stringp") andalso (N =:= 1)) of
-                                                                                                                                                                                                                                    true -> ("al_is_str(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                                                                                                                                                                                                                                    false -> case ((Hn =:= "numberp") andalso (N =:= 1)) of
-                                                                                                                                                                                                                                        true -> ("al_is_int(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                                                                                                                                                                                                                                        false -> case ((Hn =:= "f64p") andalso (N =:= 1)) of
-                                                                                                                                                                                                                                            true -> ("al_is_f64(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                                                                                                                                                                                                                                            false -> case ((Hn =:= "mapp") andalso (N =:= 1)) of
-                                                                                                                                                                                                                                                true -> ("al_is_map(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                                                                                                                                                                                                                                                false -> case ((Hn =:= "listp") andalso (N =:= 1)) of
-                                                                                                                                                                                                                                                    true -> ("al_is_list(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                                                                                                                                                                                                                                                    false -> case ((Hn =:= "futurep") andalso (N =:= 1)) of
-                                                                                                                                                                                                                                                        true -> ("al_is_future(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                                                                                                                                                                                                                                                        false -> case ((Hn =:= "pidp") andalso (N =:= 1)) of
-                                                                                                                                                                                                                                                            true -> ("al_is_pid(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                                                                                                                                                                                                                                                            false -> case ((Hn =:= "fnp") andalso (N =:= 1)) of
-                                                                                                                                                                                                                                                                true -> ("al_is_fn(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                                                                                                                                                                                                                                                                false -> case ((Hn =:= "reverse") andalso (N =:= 1)) of
-                                                                                                                                                                                                                                                                    true -> ("al_reverse(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                                                                                                                                                                                                                                                                    false -> case ((Hn =:= "append") andalso (N >= 2)) of
-                                                                                                                                                                                                                                                                        true -> Vals_1 = xar_cpp_render_expr_list(Args, Env, Stbl, nil),
-                                                                                                                                                                                                                                                                        xar_render_helper_fold("al_append", al_cdr(Vals_1), al_car(Vals_1));
-                                                                                                                                                                                                                                                                        false -> case ((Hn =:= "sha256") andalso (N =:= 1)) of
-                                                                                                                                                                                                                                                                            true -> ("al_sha256(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                                                                                                                                                                                                                                                                            false -> case ((Hn =:= "hmac-sha256") andalso (N =:= 2)) of
-                                                                                                                                                                                                                                                                                true -> ("al_hmac_sha256(" ++ string_join(xar_cpp_render_expr_list(Args, Env, Stbl, nil), ", ") ++ ")");
-                                                                                                                                                                                                                                                                                false -> case ((Hn =:= "member") andalso (N =:= 2)) of
-                                                                                                                                                                                                                                                                                    true -> ("al_member(" ++ string_join(xar_cpp_render_expr_list(Args, Env, Stbl, nil), ", ") ++ ")");
-                                                                                                                                                                                                                                                                                    false -> case ((Hn =:= "assoc") andalso (N =:= 2)) of
-                                                                                                                                                                                                                                                                                        true -> ("al_assoc(" ++ string_join(xar_cpp_render_expr_list(Args, Env, Stbl, nil), ", ") ++ ")");
-                                                                                                                                                                                                                                                                                        false -> case ((Hn =:= "format-sexp") andalso (N =:= 1)) of
-                                                                                                                                                                                                                                                                                            true -> ("al_format_sexp(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                                                                                                                                                                                                                                                                                            false -> case ((Hn =:= "string-join") andalso (N =:= 2)) of
-                                                                                                                                                                                                                                                                                                true -> ("al_string_join(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ", " ++ xar_cpp_render_expr(al_car(al_cdr(Args)), Env, Stbl) ++ ")");
-                                                                                                                                                                                                                                                                                                false -> case ((Hn =:= "string-downcase") andalso (N =:= 1)) of
-                                                                                                                                                                                                                                                                                                    true -> ("al_string_downcase(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                                                                                                                                                                                                                                                                                                    false -> case ((Hn =:= "string-find") andalso (N =:= 3)) of
-                                                                                                                                                                                                                                                                                                        true -> ("al_string_find(" ++ string_join(xar_cpp_render_expr_list(Args, Env, Stbl, nil), ", ") ++ ")");
-                                                                                                                                                                                                                                                                                                        false -> case ((Hn =:= "string-eq-at") andalso (N =:= 3)) of
-                                                                                                                                                                                                                                                                                                            true -> ("al_string_eq_at(" ++ string_join(xar_cpp_render_expr_list(Args, Env, Stbl, nil), ", ") ++ ")");
-                                                                                                                                                                                                                                                                                                            false -> case ((Hn =:= "bytes-concat") andalso (N =:= 1)) of
-                                                                                                                                                                                                                                                                                                                true -> ("al_bytes_concat(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                                                                                                                                                                                                                                                                                                                false -> case ((Hn =:= "bytes-byte") andalso (N =:= 1)) of
-                                                                                                                                                                                                                                                                                                                    true -> ("al_bytes_byte(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                                                                                                                                                                                                                                                                                                                    false -> case ((Hn =:= "bytes-find-byte") andalso (N =:= 3)) of
-                                                                                                                                                                                                                                                                                                                        true -> ("al_bytes_find_byte(" ++ string_join(xar_cpp_render_expr_list(Args, Env, Stbl, nil), ", ") ++ ")");
-                                                                                                                                                                                                                                                                                                                        false -> case ((Hn =:= "bytes-skip-ws") andalso (N =:= 2)) of
-                                                                                                                                                                                                                                                                                                                            true -> ("al_bytes_skip_ws(" ++ string_join(xar_cpp_render_expr_list(Args, Env, Stbl, nil), ", ") ++ ")");
-                                                                                                                                                                                                                                                                                                                            false -> case ((Hn =:= "bytes-scan-atom") andalso (N =:= 2)) of
-                                                                                                                                                                                                                                                                                                                                true -> ("al_bytes_scan_atom(" ++ string_join(xar_cpp_render_expr_list(Args, Env, Stbl, nil), ", ") ++ ")");
-                                                                                                                                                                                                                                                                                                                                false -> case ((Hn =:= "bytes-u32-at") andalso (N =:= 2)) of
-                                                                                                                                                                                                                                                                                                                                    true -> ("al_bytes_u32_at(" ++ string_join(xar_cpp_render_expr_list(Args, Env, Stbl, nil), ", ") ++ ")");
-                                                                                                                                                                                                                                                                                                                                    false -> case ((Hn =:= "bytes-u32") andalso (N =:= 1)) of
-                                                                                                                                                                                                                                                                                                                                        true -> ("al_bytes_u32(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                                                                                                                                                                                                                                                                                                                                        false -> case ((Hn =:= "bytes-u64") andalso (N =:= 1)) of
-                                                                                                                                                                                                                                                                                                                                            true -> ("al_bytes_u64(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                                                                                                                                                                                                                                                                                                                                            false -> case ((Hn =:= "bytes-u16") andalso (N =:= 1)) of
-                                                                                                                                                                                                                                                                                                                                                true -> ("al_bytes_u16(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                                                                                                                                                                                                                                                                                                                                                false -> case ((Hn =:= "bytes-i64") andalso (N =:= 1)) of
-                                                                                                                                                                                                                                                                                                                                                    true -> ("al_bytes_i64(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                                                                                                                                                                                                                                                                                                                                                    false -> case ((Hn =:= "bytes-write-file") andalso (N =:= 2)) of
-                                                                                                                                                                                                                                                                                                                                                        true -> ("al_bytes_write_file(" ++ string_join(xar_cpp_render_expr_list(Args, Env, Stbl, nil), ", ") ++ ")");
-                                                                                                                                                                                                                                                                                                                                                        false -> case ((Hn =:= "bytes-read-file") andalso (N =:= 1)) of
-                                                                                                                                                                                                                                                                                                                                                            true -> ("al_bytes_read_file(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                                                                                                                                                                                                                                                                                                                                                            false -> case ((Hn =:= "xa-try") andalso (N =:= 1)) of
-                                                                                                                                                                                                                                                                                                                                                                true -> ("al_try(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                                                                                                                                                                                                                                                                                                                                                                false -> case ((Hn =:= "parse-lisp") andalso (N =:= 1)) of
-                                                                                                                                                                                                                                                                                                                                                                    true -> ("al_parse_lisp(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                                                                                                                                                                                                                                                                                                                                                                    false -> case (((Hn =:= "try-parse-lisp") orelse (Hn =:= "xa-std-parse-lisp-try")) andalso (N =:= 1)) of
-                                                                                                                                                                                                                                                                                                                                                                        true -> ("al_try_parse_lisp(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                                                                                                                                                                                                                                                                                                                                                                        false -> case (((Hn =:= "read-file") orelse (Hn =:= "mmap-file")) andalso (N =:= 1)) of
-                                                                                                                                                                                                                                                                                                                                                                            true -> ("al_read_file(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                                                                                                                                                                                                                                                                                                                                                                            false -> case ((Hn =:= "xa-jit-call") andalso (N >= 2)) of
-                                                                                                                                                                                                                                                                                                                                                                                true -> ("al_jit_call(" ++ string_join(xar_cpp_render_expr_list(Args, Env, Stbl, nil), ", ") ++ ")");
-                                                                                                                                                                                                                                                                                                                                                                                false -> case ((Hn =:= "write-file") andalso (N =:= 2)) of
-                                                                                                                                                                                                                                                                                                                                                                                    true -> ("al_write_file(" ++ string_join(xar_cpp_render_expr_list(Args, Env, Stbl, nil), ", ") ++ ")");
-                                                                                                                                                                                                                                                                                                                                                                                    false -> case ((Hn =:= "write-stdout") andalso (N =:= 1)) of
-                                                                                                                                                                                                                                                                                                                                                                                        true -> ("al_write_stdout(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                                                                                                                                                                                                                                                                                                                                                                                        false -> case ((Hn =:= "write-stderr") andalso (N =:= 1)) of
-                                                                                                                                                                                                                                                                                                                                                                                            true -> ("al_write_stderr(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                                                                                                                                                                                                                                                                                                                                                                                            false -> case ((Hn =:= "print-err") andalso (N =:= 1)) of
-                                                                                                                                                                                                                                                                                                                                                                                                true -> ("al_print_err(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                                                                                                                                                                                                                                                                                                                                                                                                false -> case ((Hn =:= "sys-exec") andalso (N =:= 2)) of
-                                                                                                                                                                                                                                                                                                                                                                                                    true -> ("al_sys_exec(" ++ string_join(xar_cpp_render_expr_list(Args, Env, Stbl, nil), ", ") ++ ")");
-                                                                                                                                                                                                                                                                                                                                                                                                    false -> case ((Hn =:= "sys-time-ns") andalso (N =:= 0)) of
-                                                                                                                                                                                                                                                                                                                                                                                                        true -> "al_sys_time_ns()";
-                                                                                                                                                                                                                                                                                                                                                                                                        false -> case ((Hn =:= "sys-stat") andalso (N =:= 1)) of
-                                                                                                                                                                                                                                                                                                                                                                                                            true -> ("al_sys_stat(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                                                                                                                                                                                                                                                                                                                                                                                                            false -> case ((Hn =:= "sys-argv") andalso (N =:= 0)) of
-                                                                                                                                                                                                                                                                                                                                                                                                                true -> "al_sys_argv()";
-                                                                                                                                                                                                                                                                                                                                                                                                                false -> case ((Hn =:= "sys-env") andalso (N =:= 1)) of
-                                                                                                                                                                                                                                                                                                                                                                                                                    true -> ("al_sys_env(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                                                                                                                                                                                                                                                                                                                                                                                                                    false -> case ((Hn =:= "sys-mkdir") andalso (N =:= 1)) of
-                                                                                                                                                                                                                                                                                                                                                                                                                        true -> ("al_sys_mkdir(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                                                                                                                                                                                                                                                                                                                                                                                                                        false -> case ((Hn =:= "sys-unlink") andalso (N =:= 1)) of
-                                                                                                                                                                                                                                                                                                                                                                                                                            true -> ("al_sys_unlink(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                                                                                                                                                                                                                                                                                                                                                                                                                            false -> case ((Hn =:= "sys-rmdir") andalso (N =:= 1)) of
-                                                                                                                                                                                                                                                                                                                                                                                                                                true -> ("al_sys_rmdir(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                                                                                                                                                                                                                                                                                                                                                                                                                                false -> case ((Hn =:= "sys-exit") andalso (N =:= 1)) of
-                                                                                                                                                                                                                                                                                                                                                                                                                                    true -> ("al_sys_exit(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                                                                                                                                                                                                                                                                                                                                                                                                                                    false -> case ((Hn =:= "sys-getpid") andalso (N =:= 0)) of
-                                                                                                                                                                                                                                                                                                                                                                                                                                        true -> "al_sys_getpid()";
-                                                                                                                                                                                                                                                                                                                                                                                                                                        false -> case ((Hn =:= "sys-sleep-ms") andalso (N =:= 1)) of
-                                                                                                                                                                                                                                                                                                                                                                                                                                            true -> ("al_sys_sleep_ms(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                                                                                                                                                                                                                                                                                                                                                                                                                                            false -> case ((Hn =:= "self") andalso (N =:= 0)) of
-                                                                                                                                                                                                                                                                                                                                                                                                                                                true -> "al_self()";
-                                                                                                                                                                                                                                                                                                                                                                                                                                                false -> case ((Hn =:= "make-pid") andalso (N =:= 2)) of
-                                                                                                                                                                                                                                                                                                                                                                                                                                                    true -> ("al_make_pid(" ++ string_join(xar_cpp_render_expr_list(Args, Env, Stbl, nil), ", ") ++ ")");
-                                                                                                                                                                                                                                                                                                                                                                                                                                                    false -> case ((Hn =:= "spawn") andalso (N >= 1)) of
-                                                                                                                                                                                                                                                                                                                                                                                                                                                        true -> ("al_spawn(" ++ string_join(xar_cpp_render_expr_list(Args, Env, Stbl, nil), ", ") ++ ")");
-                                                                                                                                                                                                                                                                                                                                                                                                                                                        false -> case ((Hn =:= "send") andalso (N =:= 2)) of
-                                                                                                                                                                                                                                                                                                                                                                                                                                                            true -> ("al_send(" ++ string_join(xar_cpp_render_expr_list(Args, Env, Stbl, nil), ", ") ++ ")");
-                                                                                                                                                                                                                                                                                                                                                                                                                                                            false -> case ((Hn =:= "recv") andalso (N =:= 0)) of
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                true -> "al_recv()";
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                false -> case ((Hn =:= "monitor") andalso (N =:= 1)) of
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                    true -> ("al_monitor(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                    false -> case ((Hn =:= "node-listen") andalso (N >= 1)) of
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                        true -> ("al_node_listen(" ++ string_join(xar_cpp_render_expr_list(Args, Env, Stbl, nil), ", ") ++ ")");
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                        false -> case ((Hn =:= "node-connect") andalso (N >= 1)) of
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                            true -> ("al_node_connect(" ++ string_join(xar_cpp_render_expr_list(Args, Env, Stbl, nil), ", ") ++ ")");
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                            false -> case ((Hn =:= "node-send") andalso (N >= 2)) of
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                true -> ("al_node_send(" ++ string_join(xar_cpp_render_expr_list(Args, Env, Stbl, nil), ", ") ++ ")");
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                false -> case (((Hn =:= "pmap") orelse (Hn =:= "pmap-vec")) andalso (N =:= 2)) of
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    true -> ("al_pmap(" ++ string_join(xar_cpp_render_expr_list(Args, Env, Stbl, nil), ", ") ++ ")");
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    false -> case ((Hn =:= "pfold") andalso (N =:= 3)) of
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        true -> ("al_pfold(" ++ string_join(xar_cpp_render_expr_list(Args, Env, Stbl, nil), ", ") ++ ")");
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        false -> case ((Hn =:= "abs") andalso (N =:= 1)) of
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            true -> ("al_abs(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            false -> case ((Hn =:= "min") andalso (N =:= 2)) of
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                true -> ("al_min(" ++ string_join(xar_cpp_render_expr_list(Args, Env, Stbl, nil), ", ") ++ ")");
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                false -> case ((Hn =:= "max") andalso (N =:= 2)) of
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    true -> ("al_max(" ++ string_join(xar_cpp_render_expr_list(Args, Env, Stbl, nil), ", ") ++ ")");
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    false -> case ((Hn =:= "sqrt") andalso (N =:= 1)) of
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        true -> ("al_sqrt(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        false -> case ((Hn =:= "floor") andalso (N =:= 1)) of
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            true -> ("al_floor(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            false -> case ((Hn =:= "ceil") andalso (N =:= 1)) of
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                true -> ("al_ceil(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                false -> case ((Hn =:= "round") andalso (N =:= 1)) of
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    true -> ("al_round(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    false -> case ((Hn =:= "print") andalso (N =:= 1)) of
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        true -> ("al_print(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        false -> case ((Hn =:= "cons") andalso (N =:= 2)) of
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            true -> ("al_cons(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ", " ++ xar_cpp_render_expr(al_car(al_cdr(Args)), Env, Stbl) ++ ")");
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            false -> case ((Hn =:= "car") andalso (N =:= 1)) of
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                true -> ("al_head(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                false -> case ((Hn =:= "cdr") andalso (N =:= 1)) of
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    true -> ("al_tail(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    false -> case ((Hn =:= "cadr") andalso (N =:= 1)) of
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        true -> ("al_head(al_tail(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ "))");
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        false -> case ((Hn =:= "cddr") andalso (N =:= 1)) of
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            true -> ("al_tail(al_tail(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ "))");
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            false -> case ((Hn =:= "caar") andalso (N =:= 1)) of
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                true -> ("al_head(al_head(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ "))");
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                false -> case ((Hn =:= "cdar") andalso (N =:= 1)) of
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    true -> ("al_tail(al_head(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ "))");
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    false -> case ((Hn =:= "caddr") andalso (N =:= 1)) of
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        true -> ("al_head(al_tail(al_tail(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ")))");
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        false -> case ((Hn =:= "list") andalso (N =:= 0)) of
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            true -> "nullptr";
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            false -> case (Hn =:= "list") of
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                true -> xar_fmt_delim("al_list(", ")", xar_cpp_render_expr_list(Args, Env, Stbl, nil), "  ", nil, 88);
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                false -> case ((Hn =:= "vec") orelse (Hn =:= "pvec")) of
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    true -> xar_fmt_delim(
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        "std::vector<AlVal>{",
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        "}",
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        xar_cpp_render_expr_list(Args, Env, Stbl, nil),
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        "  ",
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        true,
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        88
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    );
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    false -> case ((Hn =:= "make-map") andalso (N =:= 0)) of
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        true -> "AlMap{}";
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        false -> case (Hn =:= "map") of
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            true -> xar_cpp_render_map_expr(Args, Env, Stbl);
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            false -> case ((Hn =:= "funcall") andalso (N >= 1)) of
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                true -> F = xar_cpp_wrap_recv(xar_cpp_render_expr(al_car(Args), Env, Stbl)),
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                Vals0 = xar_cpp_render_expr_list(al_cdr(Args), Env, Stbl, nil),
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                RestVals = xar_cpp_pack_args(Vals0, xar_lamvar_call_k(al_car(Args), Stbl)),
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                (F ++ "(" ++ string_join(RestVals, ", ") ++ ")");
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                false -> case ((Hn =:= "apply") andalso (N =:= 2)) of
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    true -> case (is_atom(al_car(Args)) andalso
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        (al_str(al_car(Args)) =:= "vec") andalso
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        al_null(maps:get("vec", xar_env_rmap(Env), nil))) of
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        true -> ("al_vec_from_list(" ++ xar_cpp_render_expr(al_car(al_cdr(Args)), Env, Stbl) ++ ")");
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        false -> ("al_apply(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ", " ++ xar_cpp_render_expr(al_car(al_cdr(Args)), Env, Stbl) ++ ")")
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    end;
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    false -> case ((Hn =:= "future") andalso (N >= 1)) of
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        true -> Cap_1 = xar_cpp_cap_val(Stbl),
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        StblIn = al_put(xar_cpp_stbl_in_fn(Stbl), "__cpp_cur_ret_ty", nil),
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        Bstr = xar_cpp_render_stmts(Args, "ret", 1, Env, StblIn, nil, nil),
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        ("al_future(" ++ Cap_1 ++ "() -> AlVal {\n" ++ Bstr ++ "})");
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        false -> case ((Hn =:= "force") andalso (N =:= 1)) of
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            true -> ("al_force(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            false -> case (Hn =:= "values") of
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                true -> Vals_2 = xar_cpp_render_expr_list(Args, Env, Stbl, nil),
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                case (Vals_2 =:= nil orelse Vals_2 =:= []) of
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    true -> "nullptr";
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    false -> case al_null(al_cdr(Vals_2)) of
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        true -> al_car(Vals_2);
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        false -> ("al_values(" ++ string_join(Vals_2, ", ") ++ ")")
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    end
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                end;
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                false -> case (Hn =:= "lambda") of
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    true -> case (is_list(Args) andalso Args =/= []) of
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        true -> xar_cpp_render_lambda_expr(al_car(Args), al_cdr(Args), Env, Stbl);
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        false -> xar_cpp_render_lambda_expr(nil, nil, Env, Stbl)
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    end;
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    false -> case (Hn =:= "catch-return") of
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        true -> Cap_2 = xar_cpp_cap_ref(Stbl),
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        StblIn_1 = al_put(xar_cpp_stbl_in_fn(Stbl), "__cpp_cur_ret_ty", nil),
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        Bstr_1 = xar_cpp_render_stmts(
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            case (Args =:= nil orelse Args =:= []) of
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                true -> [nil];
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                false -> Args
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            end,
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            "ret",
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            1,
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            Env,
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            StblIn_1,
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            nil,
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            nil
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        ),
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        ("al_catch_return(" ++ Cap_2 ++ "() -> AlVal {\n" ++ Bstr_1 ++ "})");
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        false -> case (Hn =:= "return-val") of
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            true -> ("al_return_val(" ++ case (Args =:= nil orelse Args =:= []) of
-    true -> "nullptr";
-    false -> xar_cpp_render_expr(al_car(Args), Env, Stbl)
-end ++ ")");
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            false -> case (Hn =:= "error") of
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                true -> Vals_3 = xar_cpp_render_expr_list(Args, Env, Stbl, nil),
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                ("al_error(" ++ al_list_head_or(Vals_3, "\"error\"") ++ ")");
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                false -> case ((Hn =:= "let") orelse
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    (Hn =:= "par-let") orelse
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    (Hn =:= "let*") orelse
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    (Hn =:= "mv-let") orelse
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    (Hn =:= "bind") orelse
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    (Hn =:= "progn") orelse
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    (Hn =:= "with-arena") orelse
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    (Hn =:= "cond") orelse
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    (Hn =:= "case") orelse
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    (Hn =:= "match") orelse
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    (Hn =:= "recv-match") orelse
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    (Hn =:= "setq") orelse
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    (Hn =:= "while")) of
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    true -> xar_cpp_render_iife(Expr, Env, Stbl);
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    false -> case al_truthy(xar_adt_ctor_head_p(Hn, Env, Stbl)) of
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        true -> xar_cpp_render_adt_lit(Hn, Args, Env, Stbl);
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        false -> AccHit = case (N =:= 1) of
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            true -> xar_cpp_try_struct_acc(Hn, al_car(Args), Env, Stbl);
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            false -> nil
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        end,
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        case (not (AccHit =:= nil orelse AccHit =:= [])) of
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            true -> AccHit;
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            false ->
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                PredHit = case (N =:= 1) of
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    true -> xar_cpp_try_type_pred(Hn, al_car(Args), Env, Stbl);
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    false -> nil
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                end,
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                case (not (PredHit =:= nil orelse PredHit =:= [])) of
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    true -> PredHit;
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    false -> xar_cpp_render_user_call(Hn, Args, Env, Stbl)
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                end
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        end
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    end
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                end
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            end
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        end
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    end
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                end
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            end
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        end
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    end
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                end
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            end
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        end
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    end
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                end
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            end
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        end
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    end
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                end
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            end
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        end
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    end
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                end
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            end
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        end
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    end
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                end
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            end
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        end
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    end
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                end
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            end
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        end
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    end
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                end
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                            end
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                        end
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                    end
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                end
-                                                                                                                                                                                                                                                                                                                                                                                                                                                            end
-                                                                                                                                                                                                                                                                                                                                                                                                                                                        end
-                                                                                                                                                                                                                                                                                                                                                                                                                                                    end
-                                                                                                                                                                                                                                                                                                                                                                                                                                                end
-                                                                                                                                                                                                                                                                                                                                                                                                                                            end
-                                                                                                                                                                                                                                                                                                                                                                                                                                        end
-                                                                                                                                                                                                                                                                                                                                                                                                                                    end
-                                                                                                                                                                                                                                                                                                                                                                                                                                end
-                                                                                                                                                                                                                                                                                                                                                                                                                            end
-                                                                                                                                                                                                                                                                                                                                                                                                                        end
-                                                                                                                                                                                                                                                                                                                                                                                                                    end
-                                                                                                                                                                                                                                                                                                                                                                                                                end
-                                                                                                                                                                                                                                                                                                                                                                                                            end
-                                                                                                                                                                                                                                                                                                                                                                                                        end
-                                                                                                                                                                                                                                                                                                                                                                                                    end
-                                                                                                                                                                                                                                                                                                                                                                                                end
-                                                                                                                                                                                                                                                                                                                                                                                            end
-                                                                                                                                                                                                                                                                                                                                                                                        end
-                                                                                                                                                                                                                                                                                                                                                                                    end
-                                                                                                                                                                                                                                                                                                                                                                                end
-                                                                                                                                                                                                                                                                                                                                                                            end
-                                                                                                                                                                                                                                                                                                                                                                        end
-                                                                                                                                                                                                                                                                                                                                                                    end
-                                                                                                                                                                                                                                                                                                                                                                end
-                                                                                                                                                                                                                                                                                                                                                            end
-                                                                                                                                                                                                                                                                                                                                                        end
-                                                                                                                                                                                                                                                                                                                                                    end
-                                                                                                                                                                                                                                                                                                                                                end
-                                                                                                                                                                                                                                                                                                                                            end
-                                                                                                                                                                                                                                                                                                                                        end
-                                                                                                                                                                                                                                                                                                                                    end
-                                                                                                                                                                                                                                                                                                                                end
-                                                                                                                                                                                                                                                                                                                            end
-                                                                                                                                                                                                                                                                                                                        end
-                                                                                                                                                                                                                                                                                                                    end
-                                                                                                                                                                                                                                                                                                                end
-                                                                                                                                                                                                                                                                                                            end
-                                                                                                                                                                                                                                                                                                        end
-                                                                                                                                                                                                                                                                                                    end
-                                                                                                                                                                                                                                                                                                end
-                                                                                                                                                                                                                                                                                            end
-                                                                                                                                                                                                                                                                                        end
-                                                                                                                                                                                                                                                                                    end
-                                                                                                                                                                                                                                                                                end
-                                                                                                                                                                                                                                                                            end
-                                                                                                                                                                                                                                                                        end
-                                                                                                                                                                                                                                                                    end
-                                                                                                                                                                                                                                                                end
-                                                                                                                                                                                                                                                            end
-                                                                                                                                                                                                                                                        end
-                                                                                                                                                                                                                                                    end
-                                                                                                                                                                                                                                                end
-                                                                                                                                                                                                                                            end
-                                                                                                                                                                                                                                        end
-                                                                                                                                                                                                                                    end
-                                                                                                                                                                                                                                end
-                                                                                                                                                                                                                            end
-                                                                                                                                                                                                                        end
-                                                                                                                                                                                                                    end
-                                                                                                                                                                                                                end
-                                                                                                                                                                                                            end
-                                                                                                                                                                                                        end
-                                                                                                                                                                                                    end
-                                                                                                                                                                                                end
-                                                                                                                                                                                            end
-                                                                                                                                                                                        end
-                                                                                                                                                                                    end
-                                                                                                                                                                                end
-                                                                                                                                                                            end
-                                                                                                                                                                        end
-                                                                                                                                                                    end
-                                                                                                                                                                end
-                                                                                                                                                            end
-                                                                                                                                                        end
-                                                                                                                                                    end
-                                                                                                                                                end
-                                                                                                                                            end
-                                                                                                                                        end
-                                                                                                                                    end
-                                                                                                                                end
-                                                                                                                            end
-                                                                                                                        end
-                                                                                                                    end
-                                                                                                                end
-                                                                                                            end
-                                                                                                        end
-                                                                                                    end
-                                                                                                end
-                                                                                            end
-                                                                                        end
-                                                                                    end
-                                                                                end
-                                                                            end
-                                                                        end
-                                                                    end
-                                                                end
-                                                            end
-                                                        end
-                                                    end
-                                                end
-                                            end
-                                        end
-                                    end
-                                end
-                            end
-                        end
-                    end
+            end,
+            case (al_truthy(xar_str_contains_p(C, "\n")) orelse
+                al_truthy(xar_str_contains_p(Th, "\n")) orelse
+                al_truthy(xar_str_contains_p(El, "\n")) orelse
+                al_truthy(xar_cpp_compound_form_p(ATh)) orelse
+                al_truthy(xar_cpp_compound_form_p(AEl))) of
+                true -> xar_cpp_render_iife(Expr, Env, Stbl);
+                false -> case ((N >= 3) andalso al_truthy(xar_cpp_ternary_same_kind_p(ATh, AEl, Env, Stbl))) of
+                    true -> ("(" ++ C ++ " ? " ++ Th ++ " : " ++ El ++ ")");
+                    false -> Cap = xar_cpp_cap_ref(Stbl),
+                    ("al_if(" ++ C ++ ", " ++ Cap ++ "() { return " ++ Th ++ "; }, " ++ Cap ++ "() { return " ++ El ++ "; })")
                 end
             end
-        end
-    end.
+        end),
+        ((((Hn =:= "at") orelse (Hn =:= "char-code-at") orelse (Hn =:= "byte") orelse (Hn =:= "elt")) andalso
+            (N =:= 2)))(xar_cpp_render_index_call("al_at", al_car(Args), al_car(al_cdr(Args)), Env, Stbl)),
+        ("al_at_c<0>")(1, "char-code"),
+        ("al_string_ref")(2, "string-ref"),
+        (((Hn =:= "nth") andalso (N =:= 2)))(xar_cpp_render_index_call("al_nth", al_car(Args), al_car(al_cdr(Args)), Env, Stbl)),
+        ((((Hn =:= "vec-ref") orelse
+                (Hn =:= "pvec-ref") orelse
+                (Hn =:= "xa-pvec-ref") orelse
+                (Hn =:= "i64-vec-ref") orelse
+                (Hn =:= "f64-vec-ref") orelse
+                (Hn =:= "f32-vec-ref") orelse
+                (Hn =:= "i32-vec-ref") orelse
+                (Hn =:= "u8-vec-ref")) andalso
+            (N =:= 2)))(xar_cpp_render_index_call("al_vec_ref", al_car(Args), al_car(al_cdr(Args)), Env, Stbl)),
+        ("al_i64_vec_from_list")(1, "i64-vec-from-list"),
+        ("al_f64_vec_from_list")(1, "f64-vec-from-list"),
+        ("al_f32_vec_from_list")(1, "f32-vec-from-list"),
+        ("al_i32_vec_from_list")(1, "i32-vec-from-list"),
+        ("al_u8_vec_from_list")(1, "u8-vec-from-list"),
+        ("al_vec_sum")(1, "i64-vec-sum", "f64-vec-sum", "f32-vec-sum", "i32-vec-sum", "u8-vec-sum"),
+        ("al_i32_vec_make")(2, "i32-vec-make"),
+        ("al_i64_vec_make")(2, "i64-vec-make"),
+        ("al_f64_vec_make")(2, "f64-vec-make"),
+        ("al_f32_vec_make")(2, "f32-vec-make"),
+        ("al_u8_vec_make")(2, "u8-vec-make"),
+        ("al_vec_make")(2, "vec-make"),
+        ("al_vec_set")(3, "vec-set", "pvec-set", "i32-vec-set", "i64-vec-set", "f64-vec-set", "f32-vec-set", "u8-vec-set"),
+        ("al_vec_push")(2, "vec-push", "pvec-push"),
+        ("al_vec_dot")(2, "i32-vec-dot", "i64-vec-dot", "f64-vec-dot", "f32-vec-dot"),
+        ("al_u8_vec_find")(3, "u8-vec-find"),
+        ("al_get")(2, "map-get", "get"),
+        ("al_map_get_or")(3, "map-get-or", "get-or"),
+        ("al_vec_get_or")(3, "vec-get-or", "pvec-get-or"),
+        ("al_list_head_or")(2, "list-head-or"),
+        ("al_has")(2, "map-has", "has"),
+        ("al_put")(3, "map-put", "put"),
+        ("al_del")(2, "map-del", "del"),
+        ("al_map_keys")(1, "map-keys"),
+        ("al_map_vals")(1, "map-vals"),
+        ("al_sub")(3, "slice", "substring", "sub", "vec-slice"),
+        ("al_len")(1, "string-length", "vec-len", "pvec-len", "xa-pvec-len", "map-len", "length", "slice-len", "bytes-len", "i64-vec-len", "f64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "len"),
+        (xar_str_eq2(Hn, "string-append", "cat"))(begin
+            Vals = xar_cpp_render_expr_list(Args, Env, Stbl, nil),
+            case (Vals =:= nil orelse Vals =:= []) of
+                true -> "std::string{}";
+                false -> case al_null(al_cdr(Vals)) of
+                    true -> al_car(Vals);
+                    false -> ("al_cat(" ++ string_join(Vals, ", ") ++ ")")
+                end
+            end
+        end),
+        ("al_str")(1, "str", "number-to-string", "symbol-to-string", "f64->str", "f64-to-str"),
+        ("al_sym")(1, "string-to-symbol", "sym"),
+        ("al_int")(1, "int", "string-to-number", "f64->int", "f64-to-int"),
+        ("al_f64")(1, "f64", "int->f64", "int-to-f64"),
+        ("al_is_pair")(1, "pairp"),
+        ("al_is_vec")(1, "vecp", "pvecp", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp"),
+        ("al_is_sym")(1, "symbolp"),
+        ("al_is_str")(1, "stringp"),
+        ("al_is_int")(1, "numberp"),
+        ("al_is_f64")(1, "f64p"),
+        ("al_is_map")(1, "mapp"),
+        ("al_is_list")(1, "listp"),
+        ("al_is_future")(1, "futurep"),
+        ("al_is_pid")(1, "pidp"),
+        ("al_is_fn")(1, "fnp"),
+        ("al_reverse")(1, "reverse"),
+        (((Hn =:= "append") andalso (N >= 2)))(begin
+            Vals_1 = xar_cpp_render_expr_list(Args, Env, Stbl, nil),
+            xar_render_helper_fold("al_append", al_cdr(Vals_1), al_car(Vals_1))
+        end),
+        ("al_sha256")(1, "sha256"),
+        ("al_hmac_sha256")(2, "hmac-sha256"),
+        ("al_member")(2, "member"),
+        ("al_assoc")(2, "assoc"),
+        ("al_format_sexp")(1, "format-sexp"),
+        ("al_string_join")(2, "string-join"),
+        ("al_string_downcase")(1, "string-downcase"),
+        ("al_string_find")(3, "string-find"),
+        ("al_string_eq_at")(3, "string-eq-at"),
+        ("al_bytes_concat")(1, "bytes-concat"),
+        ("al_bytes_byte")(1, "bytes-byte"),
+        ("al_bytes_find_byte")(3, "bytes-find-byte"),
+        ("al_bytes_skip_ws")(2, "bytes-skip-ws"),
+        ("al_bytes_scan_atom")(2, "bytes-scan-atom"),
+        ("al_bytes_u32_at")(2, "bytes-u32-at"),
+        ("al_bytes_u32")(1, "bytes-u32"),
+        ("al_bytes_u64")(1, "bytes-u64"),
+        ("al_bytes_u16")(1, "bytes-u16"),
+        ("al_bytes_i64")(1, "bytes-i64"),
+        ("al_bytes_write_file")(2, "bytes-write-file"),
+        ("al_bytes_read_file")(1, "bytes-read-file"),
+        ("al_try")(1, "xa-try"),
+        ("al_parse_lisp")(1, "parse-lisp"),
+        ("al_try_parse_lisp")(1, "try-parse-lisp", "xa-std-parse-lisp-try"),
+        ("al_read_file")(1, "read-file", "mmap-file"),
+        ("al_jit_call")(true, "xa-jit-call"),
+        ("al_write_file")(2, "write-file"),
+        ("al_write_stdout")(1, "write-stdout"),
+        ("al_write_stderr")(1, "write-stderr"),
+        ("al_print_err")(1, "print-err"),
+        ("al_sys_exec")(2, "sys-exec"),
+        ("al_sys_time_ns")(0, "sys-time-ns"),
+        ("al_sys_stat")(1, "sys-stat"),
+        ("al_sys_argv")(0, "sys-argv"),
+        ("al_sys_env")(1, "sys-env"),
+        ("al_sys_mkdir")(1, "sys-mkdir"),
+        ("al_sys_unlink")(1, "sys-unlink"),
+        ("al_sys_rmdir")(1, "sys-rmdir"),
+        ("al_sys_exit")(1, "sys-exit"),
+        ("al_sys_getpid")(0, "sys-getpid"),
+        ("al_sys_sleep_ms")(1, "sys-sleep-ms"),
+        ("al_self")(0, "self"),
+        ("al_make_pid")(2, "make-pid"),
+        ("al_spawn")(true, "spawn"),
+        ("al_send")(2, "send"),
+        ("al_recv")(0, "recv"),
+        ("al_monitor")(1, "monitor"),
+        ("al_node_listen")(true, "node-listen"),
+        ("al_node_connect")(true, "node-connect"),
+        ("al_node_send")(true, "node-send"),
+        ("al_pmap")(2, "pmap", "pmap-vec"),
+        ("al_pfold")(3, "pfold"),
+        ("al_abs")(1, "abs"),
+        ("al_min")(2, "min"),
+        ("al_max")(2, "max"),
+        ("al_sqrt")(1, "sqrt"),
+        ("al_floor")(1, "floor"),
+        ("al_ceil")(1, "ceil"),
+        ("al_round")(1, "round"),
+        ("al_print")(1, "print"),
+        ("al_cons")(2, "cons"),
+        ("al_head")(1, "car"),
+        ("al_tail")(1, "cdr"),
+        (("al_head(al_tail(")("))"))(1, "cadr"),
+        (("al_tail(al_tail(")("))"))(1, "cddr"),
+        (("al_head(al_head(")("))"))(1, "caar"),
+        (("al_tail(al_head(")("))"))(1, "cdar"),
+        (("al_head(al_tail(al_tail(")(")))"))(1, "caddr"),
+        (((Hn =:= "list") andalso (N =:= 0)))("nullptr"),
+        ((Hn =:= "list"))(xar_fmt_delim("al_list(", ")", xar_cpp_render_expr_list(Args, Env, Stbl, nil), "  ", nil, 88)),
+        (((Hn =:= "vec") orelse (Hn =:= "pvec")))(xar_fmt_delim(
+            "std::vector<AlVal>{",
+            "}",
+            xar_cpp_render_expr_list(Args, Env, Stbl, nil),
+            "  ",
+            true,
+            88
+        )),
+        (((Hn =:= "make-map") andalso (N =:= 0)))("AlMap{}"),
+        ((Hn =:= "map"))(xar_cpp_render_map_expr(Args, Env, Stbl)),
+        (((Hn =:= "funcall") andalso (N >= 1)))(begin
+            F = xar_cpp_wrap_recv(xar_cpp_render_expr(al_car(Args), Env, Stbl)),
+            Vals0 = xar_cpp_render_expr_list(al_cdr(Args), Env, Stbl, nil),
+            RestVals = xar_cpp_pack_args(Vals0, xar_lamvar_call_k(al_car(Args), Stbl)),
+            (F ++ "(" ++ string_join(RestVals, ", ") ++ ")")
+        end),
+        (((Hn =:= "apply") andalso (N =:= 2)))(case (is_atom(al_car(Args)) andalso
+            (al_str(al_car(Args)) =:= "vec") andalso
+            al_null(maps:get("vec", xar_env_rmap(Env), nil))) of
+            true -> ("al_vec_from_list(" ++ xar_cpp_render_expr(al_car(al_cdr(Args)), Env, Stbl) ++ ")");
+            false -> ("al_apply(" ++ xar_cpp_render_expr(al_car(Args), Env, Stbl) ++ ", " ++ xar_cpp_render_expr(al_car(al_cdr(Args)), Env, Stbl) ++ ")")
+        end),
+        (((Hn =:= "future") andalso (N >= 1)))(begin
+            Cap_1 = xar_cpp_cap_val(Stbl),
+            StblIn = al_put(xar_cpp_stbl_in_fn(Stbl), "__cpp_cur_ret_ty", nil),
+            Bstr = xar_cpp_render_stmts(Args, "ret", 1, Env, StblIn, nil, nil),
+            ("al_future(" ++ Cap_1 ++ "() -> AlVal {\n" ++ Bstr ++ "})")
+        end),
+        ("al_force")(1, "force"),
+        ((Hn =:= "values"))(begin
+            Vals_2 = xar_cpp_render_expr_list(Args, Env, Stbl, nil),
+            case (Vals_2 =:= nil orelse Vals_2 =:= []) of
+                true -> "nullptr";
+                false -> case al_null(al_cdr(Vals_2)) of
+                    true -> al_car(Vals_2);
+                    false -> ("al_values(" ++ string_join(Vals_2, ", ") ++ ")")
+                end
+            end
+        end),
+        ((Hn =:= "lambda"))(case (is_list(Args) andalso Args =/= []) of
+            true -> xar_cpp_render_lambda_expr(al_car(Args), al_cdr(Args), Env, Stbl);
+            false -> xar_cpp_render_lambda_expr(nil, nil, Env, Stbl)
+        end),
+        ((Hn =:= "catch-return"))(begin
+            Cap_2 = xar_cpp_cap_ref(Stbl),
+            StblIn_1 = al_put(xar_cpp_stbl_in_fn(Stbl), "__cpp_cur_ret_ty", nil),
+            Bstr_1 = xar_cpp_render_stmts(
+                case (Args =:= nil orelse Args =:= []) of
+                    true -> [nil];
+                    false -> Args
+                end,
+                "ret",
+                1,
+                Env,
+                StblIn_1,
+                nil,
+                nil
+            ),
+            ("al_catch_return(" ++ Cap_2 ++ "() -> AlVal {\n" ++ Bstr_1 ++ "})")
+        end),
+        ((Hn =:= "return-val"))(("al_return_val(" ++ case (Args =:= nil orelse Args =:= []) of
+            true -> "nullptr";
+            false -> xar_cpp_render_expr(al_car(Args), Env, Stbl)
+        end ++ ")")),
+        ((Hn =:= "error"))(begin
+            Vals_3 = xar_cpp_render_expr_list(Args, Env, Stbl, nil),
+            ("al_error(" ++ al_list_head_or(Vals_3, "\"error\"") ++ ")")
+        end),
+        (((Hn =:= "let") orelse
+            (Hn =:= "par-let") orelse
+            (Hn =:= "let*") orelse
+            (Hn =:= "mv-let") orelse
+            (Hn =:= "bind") orelse
+            (Hn =:= "progn") orelse
+            (Hn =:= "with-arena") orelse
+            (Hn =:= "cond") orelse
+            (Hn =:= "case") orelse
+            (Hn =:= "match") orelse
+            (Hn =:= "recv-match") orelse
+            (Hn =:= "setq") orelse
+            (Hn =:= "while")))(xar_cpp_render_iife(Expr, Env, Stbl)),
+        (xar_adt_ctor_head_p(Hn, Env, Stbl))(xar_cpp_render_adt_lit(Hn, Args, Env, Stbl)),
+        t(
+            begin
+                AccHit = case (N =:= 1) of
+                    true -> xar_cpp_try_struct_acc(Hn, al_car(Args), Env, Stbl);
+                    false -> nil
+                end,
+                case (not (AccHit =:= nil orelse AccHit =:= [])) of
+                    true -> AccHit;
+                    false ->
+                        PredHit = case (N =:= 1) of
+                            true -> xar_cpp_try_type_pred(Hn, al_car(Args), Env, Stbl);
+                            false -> nil
+                        end,
+                        case (not (PredHit =:= nil orelse PredHit =:= [])) of
+                            true -> PredHit;
+                            false -> xar_cpp_render_user_call(Hn, Args, Env, Stbl)
+                        end
+                end
+            end
+        )
+    ).
 
 %% Render any Alien expression in value position to a C++20 expression string.
 xar_cpp_render_expr(Expr, Env, Stbl) ->
@@ -4565,24 +3742,6 @@ xar_cpp_render_expr(Expr, Env, Stbl) ->
         end
     end.
 
-%% Compile an `(or p1 p2 ...)` match pattern into a parenthesized C++20 `||` disjunction of sub-pattern predicates.
-xar_cpp_pat_or(Pats, Scrut, Env, Stbl, Acc) ->
-    case (Pats =:= nil orelse Pats =:= []) of
-        true ->
-            case (Acc =:= nil orelse Acc =:= []) of
-                true -> "false";
-                false -> ("(" ++ string_join(lists:reverse(Acc), " || ") ++ ")")
-            end;
-        false ->
-            xar_cpp_pat_or(
-                al_cdr(Pats),
-                Scrut,
-                Env,
-                Stbl,
-                al_cons(xar_cpp_pat_cond(al_car(Pats), Scrut, Env, Stbl), Acc)
-            )
-    end.
-
 %% Compile a fixed-length `(list ...)` match pattern into nested C++20 `al_is_pair`/`al_head`/`al_tail` checks.
 xar_cpp_pat_list(Pats, Scrut, Env, Stbl) ->
     case (Pats =:= nil orelse Pats =:= []) of
@@ -4615,27 +3774,6 @@ xar_cpp_pat_vec(Pats, Idx, N, Scrut, Env, Stbl, Acc) ->
             )
     end.
 
-%% Check whether a C++20 scrutinee variable has a known static struct type matching `sname`.
-xar_cpp_scrut_is_struct_p(Scrut, Sname, Stbl) ->
-    case (Stbl =:= nil orelse Stbl =:= []) of
-        true -> nil;
-        false ->
-            Lt = maps:get(("__cpp_ltype_" ++ Scrut), Stbl, nil),
-            case is_list(Lt) of
-                true ->
-                    case (Lt =:= Sname) of
-                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                        _ ->
-                            case (al_len(Lt) > al_len(Sname)) of
-                                true ->
-                                    string_eq_at(Lt, 0, (Sname ++ "<"));
-                                false -> nil
-                            end
-                    end;
-                false -> nil
-            end
-    end.
-
 %% Check whether a C++20 scrutinee variable has a known static `std::variant` ADT type owning variant `hn`.
 xar_cpp_scrut_is_variant_p(Scrut, Hn, Env, Stbl) ->
     case (Stbl =:= nil orelse Stbl =:= []) of
@@ -4661,31 +3799,6 @@ xar_cpp_scrut_is_variant_p(Scrut, Hn, Env, Stbl) ->
                 false -> nil
             end
     end.
-
-%% Check whether an ADT variant belongs to a single-variant same-name ADT emitted as a concrete C++20 struct.
-xar_cpp_single_adt_p(Hn, Env, Stbl) ->
-    {values, Ak, _Bk, _M, _Tm} = xar_resolve_adt_var(Hn, Env, Stbl),
-    ((not (Ak =:= nil orelse Ak =:= [])) andalso
-        (not (Stbl =:= nil orelse Stbl =:= [])) andalso
-        maps:is_key(("__cpp_single_" ++ Ak), Stbl)).
-
-%% Resolve the C++20 struct/variant type name for a `match` pattern, propagating generic `<T>` arguments from scrutinee (or leaving bare template name for `al_get_if<V>`).
-xar_cpp_pat_struct_name(Hn, Scrut, Env, Stbl, Kw) ->
-    Vname0 = xar_cpp_adt_vname(Hn, Env, Stbl, Kw),
-    {values, Ak, _Bk, _M, _Tm} = xar_resolve_adt_var(Hn, Env, Stbl),
-    AdtTname = case ((not (Ak =:= nil orelse Ak =:= [])) andalso (not (Stbl =:= nil orelse Stbl =:= []))) of
-        true -> maps:get(("__cpp_vgeneric_" ++ Ak), Stbl, nil);
-        false -> nil
-    end,
-    Lt = case (Stbl =:= nil orelse Stbl =:= []) of
-        true -> nil;
-        false -> maps:get(("__cpp_ltype_" ++ Scrut), Stbl, nil)
-    end,
-    Targs = case ((not (AdtTname =:= nil orelse AdtTname =:= [])) andalso is_list(Lt)) of
-        true -> xar_cpp_extract_targs_any(Lt, AdtTname);
-        false -> ""
-    end,
-    (Vname0 ++ Targs).
 
 %% Format a C++20 field access over a pointer `v->field` or value `v.field`.
 xar_cpp_field_access(Base, IsPtr, RawField, Kw) ->
@@ -4864,20 +3977,6 @@ xar_cpp_pat_cond(Pat, Scrut, Env, Stbl) ->
                 end
             end
         end
-    end.
-
-%% Collect pattern variable bindings from a `(list ...)` pattern by walking nested `al_head`/`al_tail` accessors.
-xar_cpp_pat_collect_list_binds(Pats, Access, Env, Stbl, Acc) ->
-    case (Pats =:= nil orelse Pats =:= []) of
-        true -> Acc;
-        false ->
-            xar_cpp_pat_collect_list_binds(
-                al_cdr(Pats),
-                ("al_tail(" ++ Access ++ ")"),
-                Env,
-                Stbl,
-                xar_cpp_pat_collect_binds(al_car(Pats), ("al_head(" ++ Access ++ ")"), Env, Stbl, Acc)
-            )
     end.
 
 %% Collect pattern variable bindings from a `(vec ...)` pattern using indexed `al_at_c<idx>(scrut)` accessors.
@@ -6820,73 +5919,6 @@ xar_cpp_render_param_type(Ty, Kw, Env, Stbl) ->
         false -> Base
     end.
 
-%% Bind function or lambda parameters into C++20 scope, emitting `auto` for untyped params, typed
-%% C++20 names when annotated, and the per-element type of a `&rest` tail its `std::vector<T>`
-%% parameter is built from.
-xar_cpp_bind_params_loop(Ps, IsMacro, Env, Stbl, AccN, AccT, AccP, AccU) ->
-    Kw = xar_env_kw(Env),
-    case (Ps =:= nil orelse Ps =:= []) of
-        true -> {values, lists:reverse(AccN), lists:reverse(AccT), nil, lists:reverse(AccP), lists:reverse(AccU), Env};
-        false -> case ((is_list(Ps) andalso Ps =/= []) andalso
-            is_atom(al_car(Ps)) andalso
-            (string:lowercase(al_str(al_car(Ps))) =:= "&rest")) of
-            true -> case al_pairp(al_cdr(Ps)) of
-                true ->
-                    {values, Sym, HasTy, Ty, HasPred, Pred} = xar_split_typed_param(al_car(al_cdr(Ps))),
-                    {values, Nm, Env2} = xar_cpp_env_alloc_wild(Sym, Env),
-                    Tys = case al_truthy(HasTy) of
-                        true -> xar_cpp_render_type(xar_rest_elem_ty(Ty, Env, Stbl), Kw, Env, Stbl);
-                        false -> "AlVal"
-                    end,
-                    NaccP = case al_truthy(HasPred) of
-                        true -> al_cons(Pred, AccP);
-                        false -> AccP
-                    end,
-                    {values, lists:reverse(al_cons(Nm, AccN)), lists:reverse(al_cons(Tys, AccT)), true, lists:reverse(NaccP), lists:reverse(AccU), Env2};
-                false -> {values, lists:reverse(AccN), lists:reverse(AccT), nil, lists:reverse(AccP), lists:reverse(AccU), Env}
-            end;
-            false -> case (is_list(Ps) andalso Ps =/= []) of
-                true -> {values, Sym_1, HasTy_1, Ty_1, HasPred_1, Pred_1} = xar_split_typed_param(al_car(Ps)),
-                {values, Nm_1, Env2_1} = xar_cpp_env_alloc_wild(Sym_1, Env),
-                Tys_1 = case al_truthy(HasTy_1) of
-                    true -> xar_cpp_render_param_type(Ty_1, Kw, Env, Stbl);
-                    false -> "auto"
-                end,
-                NaccP_1 = case al_truthy(HasPred_1) of
-                    true -> al_cons(Pred_1, AccP);
-                    false -> AccP
-                end,
-                NaccU = case (al_truthy(HasTy_1) andalso al_truthy(xar_ty_is_unique_p(Ty_1))) of
-                    true -> al_cons((Nm_1 ++ ": " ++ al_str(Ty_1)), AccU);
-                    false -> AccU
-                end,
-                xar_cpp_bind_params_loop(
-                    al_cdr(Ps),
-                    IsMacro,
-                    Env2_1,
-                    Stbl,
-                    al_cons(Nm_1, AccN),
-                    al_cons(Tys_1, AccT),
-                    NaccP_1,
-                    NaccU
-                );
-                false -> case is_atom(Ps) of
-                    true -> {values, Nm_2, Env2_2} = xar_cpp_env_alloc_wild(Ps, Env),
-                    {values, lists:reverse(al_cons(Nm_2, AccN)), lists:reverse(al_cons("auto", AccT)), IsMacro, lists:reverse(AccP), lists:reverse(AccU), Env2_2};
-                    false -> {values, lists:reverse(AccN), lists:reverse(AccT), nil, lists:reverse(AccP), lists:reverse(AccU), Env}
-                end
-            end
-        end
-    end.
-
-%% Bind a parameter list in a fresh local used-set and merge those few param names into `top-used` (O(|params|) instead of O(|globals|)).
-xar_cpp_bind_params(Params, IsMacro, Env0, Stbl) ->
-    TopUsed = xar_env_used(Env0),
-    ParamEnv0 = xar_env_with_used(Env0, #{}),
-    {values, Pnames, Ptypes, HasRest, Preqs, UniqPs, Env1Raw} = xar_cpp_bind_params_loop(Params, IsMacro, ParamEnv0, Stbl, nil, nil, nil, nil),
-    Env1 = xar_env_with_used(Env1Raw, xar_merge_used_loop(maps:keys(xar_env_used(Env1Raw)), TopUsed)),
-    {values, Pnames, Ptypes, HasRest, Preqs, UniqPs, Env1}.
-
 %% Record rendered C++20 parameter types in `stbl` so `match` knows static `std::variant` and struct scrutinees.
 xar_cpp_record_param_types(Pnames, Ptypes, Stbl) ->
     case ((Pnames =:= nil orelse Pnames =:= []) orelse (Ptypes =:= nil orelse Ptypes =:= [])) of
@@ -7024,26 +6056,6 @@ xar_cpp_fmt_params_def(Pnames, Ptypes, RawParams, HasRest, UsedSyms, IsMacro) ->
     Raws = xar_cpp_raw_param_names_loop(RawParams, IsMacro, nil),
     xar_cpp_fmt_params_def_loop(Pnames, Ptypes, Raws, HasRest, UsedSyms, nil).
 
-%% Emit `al_assert(..., kind);` statements for function `requires` preconditions or `ensures` postconditions.
-xar_cpp_render_contract_asserts(Exprs, Kind, Env, Stbl, Acc) ->
-    case (Exprs =:= nil orelse Exprs =:= []) of
-        true -> bytes_concat(lists:reverse(Acc));
-        false ->
-            Es = xar_cpp_render_cond(al_car(Exprs), Env, Stbl),
-            Line = ("  al_assert(" ++ Es ++ ", \"" ++ Kind ++ "\");\n"),
-            xar_cpp_render_contract_asserts(al_cdr(Exprs), Kind, Env, Stbl, al_cons(Line, Acc))
-    end.
-
-%% Emit C++20 `// kind: expr` comments for `decreases` measures or multi-return `ensures` contracts.
-xar_cpp_render_contract_comments(Exprs, Kind, Env, Stbl, Acc) ->
-    case (Exprs =:= nil orelse Exprs =:= []) of
-        true -> bytes_concat(lists:reverse(Acc));
-        false ->
-            Es = xar_cpp_sanitize_comment(xar_cpp_render_expr(al_car(Exprs), Env, Stbl), nil),
-            Line = ("  // " ++ Kind ++ ": " ++ Es ++ "\n"),
-            xar_cpp_render_contract_comments(al_cdr(Exprs), Kind, Env, Stbl, al_cons(Line, Acc))
-    end.
-
 %% Inspect a list of `cond`/`case`/`match` clauses for a multi-value `(values ...)` tail arity >= 2.
 xar_cpp_clauses_values_arity(Clauses, IsMatch) ->
     case (not (is_list(Clauses) andalso Clauses =/= [])) of
@@ -7114,16 +6126,6 @@ xar_cpp_expr_values_arity(E) ->
                     end
                 end
             end
-    end.
-
-%% Inspect a function body's tail expression to infer multi-return `(values ...)` arity when unannotated.
-xar_cpp_body_values_arity(Body) ->
-    case (Body =:= nil orelse Body =:= []) of
-        true -> 0;
-        false -> case al_null(al_cdr(Body)) of
-            true -> xar_cpp_expr_values_arity(al_car(Body));
-            false -> xar_cpp_body_values_arity(al_cdr(Body))
-        end
     end.
 
 %% Render the prototype line for a C++20 function or macro, using concrete `std::tuple<AlVal, ...>` (never deduced `auto`) for inferred multi-return.
@@ -7623,18 +6625,6 @@ xar_cpp_struct_field_lines(Fnames, Ftypes, Acc) ->
                 al_cdr(Fnames),
                 al_cdr(Ftypes),
                 al_cons(("  " ++ al_car(Ftypes) ++ " " ++ al_car(Fnames) ++ ";\n"), Acc)
-            )
-    end.
-
-%% Format constructor parameter declarations as comma-separated `Type name` pairs for C++20 `make_*` helpers.
-xar_cpp_ctor_params(Pnames, Ftypes, Acc) ->
-    case (Pnames =:= nil orelse Pnames =:= []) of
-        true -> string_join(lists:reverse(Acc), ", ");
-        false ->
-            xar_cpp_ctor_params(
-                al_cdr(Pnames),
-                al_cdr(Ftypes),
-                al_cons((al_car(Ftypes) ++ " " ++ al_car(Pnames)), Acc)
             )
     end.
 
@@ -9012,500 +8002,173 @@ xar_cpp_render_module_env(Form, Env, Stbl, Annotate, Docmap, DocPfx) ->
 
 %% Emit lightweight C++20 definitions only for the `Al*` types and `sexp`/`al_*` helpers referenced in the rendered body.
 xar_cpp_prelude_code(Used) ->
-    (case (maps:is_key("AlSym", Used) orelse maps:is_key("al_sym", Used)) of
-    true -> ("struct AlSym {\n" ++ "  std::string name;\n" ++ "  bool operator==(const AlSym&) const = default;\n" ++ "};\n" ++ "template <> struct std::hash<AlSym> {\n" ++ "  std::size_t operator()(const AlSym& s) const noexcept { return std::hash<std::string>{}(s.name); }\n" ++ "};\n\n");
-    false -> ""
-end ++ case maps:is_key("AlPid", Used) of
-    true -> ("template <typename M = void>\n" ++ "struct AlPid {\n" ++ "  int64_t id{};\n" ++ "  AlPid() = default;\n" ++ "  AlPid(int64_t v) : id(v) {}\n" ++ "  template <typename U, std::enable_if_t<!std::is_same_v<U, M> && (std::is_void_v<U> || std::is_void_v<M>), int> = 0>\n" ++ "  AlPid(const AlPid<U>& o) : id(o.id) {}\n" ++ "  operator int64_t() const { return id; }\n" ++ "  bool operator==(const AlPid&) const = default;\n" ++ "};\n\n");
-    false -> ""
-end ++ case (maps:is_key("AlBox", Used) orelse maps:is_key("al_unbox", Used)) of
-    true -> ("template <typename T, typename U> struct al_box_accepts : std::is_same<T, U> {};\n" ++ "template <typename... Alts, typename U>\n" ++ "struct al_box_accepts<std::variant<Alts...>, U>\n" ++ "  : std::bool_constant<std::is_same_v<std::variant<Alts...>, U> || (std::is_same_v<Alts, U> || ...)> {};\n" ++ "template <typename T> struct AlBox {\n" ++ "  std::shared_ptr<T> ptr;\n" ++ "  AlBox() = default;\n" ++ "  AlBox(std::nullptr_t) : ptr(nullptr) {}\n" ++ "  AlBox(std::shared_ptr<T> p) : ptr(std::move(p)) {}\n" ++ "  template <typename U, std::enable_if_t<al_box_accepts<T, std::decay_t<U>>::value, int> = 0>\n" ++ "  AlBox(U&& v) : ptr(std::make_shared<T>(std::forward<U>(v))) {}\n" ++ "  const T& operator*() const { return *ptr; }\n" ++ "  T& operator*() { return *ptr; }\n" ++ "  const T* operator->() const { return ptr.get(); }\n" ++ "  T* operator->() { return ptr.get(); }\n" ++ "  explicit operator bool() const { return ptr != nullptr; }\n" ++ "  bool is_null() const { return ptr == nullptr; }\n" ++ "  operator const T&() const { return *ptr; }\n" ++ "};\n\n");
-    false -> ""
-end ++ case maps:is_key("AlVal", Used) of
-    true ->
-        ("struct AlVal {\n" ++ "  enum class Kind : uint8_t { Nil, Bool, Int, F64, Str, Sym, Other } kind = Kind::Nil;\n" ++ "  int64_t iv = 0;\n" ++ "  double fv = 0.0;\n" ++ "  std::string sv{};\n" ++ "  AlVal() = default;\n" ++ "  AlVal(std::nullptr_t) : kind(Kind::Nil) {}\n" ++ "  AlVal(bool b) : kind(b ? Kind::Bool : Kind::Nil), iv(b ? 1 : 0) {}\n" ++ "  template <typename T, std::enable_if_t<std::is_integral_v<std::decay_t<T>> && !std::is_same_v<std::decay_t<T>, bool>, int> = 0>\n" ++ "  AlVal(T x) : kind(Kind::Int), iv(static_cast<int64_t>(x)) {}\n" ++ "  template <typename T, std::enable_if_t<std::is_floating_point_v<std::decay_t<T>>, int> = 0>\n" ++ "  AlVal(T x) : kind(Kind::F64), fv(static_cast<double>(x)) {}\n" ++ "  AlVal(std::string s) : kind(Kind::Str), sv(std::move(s)) {}\n" ++ "  AlVal(const char* s) : kind(s ? Kind::Str : Kind::Nil), sv(s ? s : \"\") {}\n" ++ "  AlVal(const AlVal&) = default;\n" ++ "  AlVal(AlVal&&) = default;\n" ++ "  AlVal& operator=(const AlVal&) = default;\n" ++ "  AlVal& operator=(AlVal&&) = default;\n" ++ "  template <typename T, std::enable_if_t<\n" ++ "    !std::is_same_v<std::decay_t<T>, AlVal> &&\n" ++ "    !std::is_same_v<std::decay_t<T>, std::nullptr_t> &&\n" ++ "    !std::is_same_v<std::decay_t<T>, bool> &&\n" ++ "    !std::is_integral_v<std::decay_t<T>> &&\n" ++ "    !std::is_floating_point_v<std::decay_t<T>> &&\n" ++ "    !std::is_same_v<std::decay_t<T>, std::string> &&\n" ++ "    !std::is_same_v<std::decay_t<T>, const char*> &&\n" ++ "    !std::is_same_v<std::decay_t<T>, char*>, int> = 0>\n" ++ "  AlVal(T&& x) : kind(Kind::Other) {\n" ++ "    if constexpr (requires { x.name; requires std::is_same_v<std::decay_t<decltype(x.name)>, std::string>; }) {\n" ++ "      kind = Kind::Sym; sv = x.name;\n" ++ "    } else if constexpr (requires { x.has_value(); *x; }) {\n" ++ "      if (x.has_value()) *this = AlVal(*x);\n" ++ "      else kind = Kind::Nil;\n" ++ "    } else { (void)x; }\n" ++ "  }\n" ++ "  bool is_null() const { return kind == Kind::Nil; }\n" ++ "  bool is_int() const { return kind == Kind::Int; }\n" ++ "  bool is_f64() const { return kind == Kind::F64; }\n" ++ "  bool is_str() const { return kind == Kind::Str; }\n" ++ "  bool is_sym() const { return kind == Kind::Sym; }\n" ++ "  explicit operator bool() const { return !is_null(); }\n" ++ "  operator int64_t() const { return kind == Kind::Int ? iv : (kind == Kind::F64 ? static_cast<int64_t>(fv) : 0); }\n" ++ "  explicit operator double() const { return kind == Kind::F64 ? fv : (kind == Kind::Int ? static_cast<double>(iv) : 0.0); }\n" ++ "  operator std::string() const { return sv; }\n" ++ case (maps:is_key("AlSym", Used) orelse maps:is_key("al_sym", Used)) of
-    true -> "  operator AlSym() const { return AlSym{sv}; }\n";
-    false -> ""
-end ++ "  template <typename T> operator std::vector<T>() const { return {}; }\n" ++ "  template <typename K, typename V> operator std::unordered_map<K, V>() const { return {}; }\n" ++ "  template <typename A, typename B> operator std::pair<A, B>() const { return {}; }\n" ++ "  template <typename... Ts> operator std::tuple<Ts...>() const { return {}; }\n" ++ "  template <typename T> const T* try_as() const { return nullptr; }\n" ++ "  template <typename... Args> AlVal operator()(Args&&...) const { return {}; }\n" ++ "  AlVal operator-() const {\n" ++ "    if (kind == Kind::Int) return AlVal(static_cast<int64_t>(0ULL - static_cast<uint64_t>(iv)));\n" ++ "    if (kind == Kind::F64) return AlVal(-fv);\n" ++ "    return {};\n" ++ "  }\n" ++ "  AlVal operator~() const { return kind == Kind::Int ? AlVal(~iv) : AlVal{}; }\n" ++ "  bool operator!() const { return is_null(); }\n" ++ "  template <typename T> static constexpr bool is_mix_v = std::is_arithmetic_v<std::decay_t<T>> || std::is_same_v<std::decay_t<T>, std::nullptr_t> || std::is_same_v<std::decay_t<T>, std::string> || std::is_same_v<std::decay_t<T>, const char*>;\n" ++ "  template <typename A, typename B> static constexpr bool is_mixed_pair_v = (std::is_same_v<std::decay_t<A>, AlVal> && is_mix_v<B>) || (is_mix_v<A> && std::is_same_v<std::decay_t<B>, AlVal>);\n" ++ "  friend AlVal operator+(const AlVal& a, const AlVal& b) {\n" ++ "    if (a.kind == Kind::Int && b.kind == Kind::Int) return AlVal(static_cast<int64_t>(static_cast<uint64_t>(a.iv) + static_cast<uint64_t>(b.iv)));\n" ++ "    if (a.kind == Kind::F64 && b.kind == Kind::F64) return AlVal(a.fv + b.fv);\n" ++ "    return {};\n" ++ "  }\n" ++ "  friend AlVal operator-(const AlVal& a, const AlVal& b) {\n" ++ "    if (a.kind == Kind::Int && b.kind == Kind::Int) return AlVal(static_cast<int64_t>(static_cast<uint64_t>(a.iv) - static_cast<uint64_t>(b.iv)));\n" ++ "    if (a.kind == Kind::F64 && b.kind == Kind::F64) return AlVal(a.fv - b.fv);\n" ++ "    return {};\n" ++ "  }\n" ++ "  friend AlVal operator*(const AlVal& a, const AlVal& b) {\n" ++ "    if (a.kind == Kind::Int && b.kind == Kind::Int) return AlVal(static_cast<int64_t>(static_cast<uint64_t>(a.iv) * static_cast<uint64_t>(b.iv)));\n" ++ "    if (a.kind == Kind::F64 && b.kind == Kind::F64) return AlVal(a.fv * b.fv);\n" ++ "    return {};\n" ++ "  }\n" ++ "  friend AlVal operator/(const AlVal& a, const AlVal& b) {\n" ++ "    if (a.kind == Kind::F64 && b.kind == Kind::F64) return AlVal(a.fv / b.fv);\n" ++ "    return {};\n" ++ "  }\n" ++ "  friend AlVal operator%(const AlVal&, const AlVal&) { return {}; }\n" ++ "  friend AlVal operator<<(const AlVal&, const AlVal&) { return {}; }\n" ++ "  friend AlVal operator>>(const AlVal&, const AlVal&) { return {}; }\n" ++ "  friend AlVal operator&(const AlVal& a, const AlVal& b) { return (a.kind == Kind::Int && b.kind == Kind::Int) ? AlVal(a.iv & b.iv) : AlVal{}; }\n" ++ "  friend AlVal operator|(const AlVal& a, const AlVal& b) { return (a.kind == Kind::Int && b.kind == Kind::Int) ? AlVal(a.iv | b.iv) : AlVal{}; }\n" ++ "  friend AlVal operator^(const AlVal& a, const AlVal& b) { return (a.kind == Kind::Int && b.kind == Kind::Int) ? AlVal(a.iv ^ b.iv) : AlVal{}; }\n" ++ "  friend bool operator==(const AlVal& a, const AlVal& b) {\n" ++ "    if (a.kind != b.kind) return false;\n" ++ "    switch (a.kind) {\n" ++ "      case Kind::Nil: return true;\n" ++ "      case Kind::Bool:\n" ++ "      case Kind::Int: return a.iv == b.iv;\n" ++ "      case Kind::F64: return a.fv == b.fv;\n" ++ "      case Kind::Str:\n" ++ "      case Kind::Sym: return a.sv == b.sv;\n" ++ "      default: return false;\n" ++ "    }\n" ++ "  }\n" ++ "  friend bool operator<(const AlVal& a, const AlVal& b) {\n" ++ "    if (a.kind == Kind::Int && b.kind == Kind::Int) return a.iv < b.iv;\n" ++ "    if (a.kind == Kind::F64 && b.kind == Kind::F64) return a.fv < b.fv;\n" ++ "    return false;\n" ++ "  }\n" ++ "  friend bool operator<=(const AlVal& a, const AlVal& b) {\n" ++ "    if (a.kind == Kind::Int && b.kind == Kind::Int) return a.iv <= b.iv;\n" ++ "    if (a.kind == Kind::F64 && b.kind == Kind::F64) return a.fv <= b.fv;\n" ++ "    return false;\n" ++ "  }\n" ++ "  friend bool operator>(const AlVal& a, const AlVal& b) { return b < a; }\n" ++ "  friend bool operator>=(const AlVal& a, const AlVal& b) { return b <= a; }\n" ++ "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend AlVal operator+(const A& a, const B& b) { return AlVal(a) + AlVal(b); }\n" ++ "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend AlVal operator-(const A& a, const B& b) { return AlVal(a) - AlVal(b); }\n" ++ "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend AlVal operator*(const A& a, const B& b) { return AlVal(a) * AlVal(b); }\n" ++ "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend AlVal operator/(const A& a, const B& b) { return AlVal(a) / AlVal(b); }\n" ++ "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend AlVal operator%(const A& a, const B& b) { return AlVal(a) % AlVal(b); }\n" ++ "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend AlVal operator&(const A& a, const B& b) { return AlVal(a) & AlVal(b); }\n" ++ "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend AlVal operator|(const A& a, const B& b) { return AlVal(a) | AlVal(b); }\n" ++ "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend AlVal operator^(const A& a, const B& b) { return AlVal(a) ^ AlVal(b); }\n" ++ "  template <typename A, typename B, std::enable_if_t<std::is_same_v<std::decay_t<A>, AlVal> && is_mix_v<B>, int> = 0> friend bool operator==(const A& a, const B& b) { return a == AlVal(b); }\n" ++ "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend bool operator<(const A& a, const B& b) { return AlVal(a) < AlVal(b); }\n" ++ "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend bool operator<=(const A& a, const B& b) { return AlVal(a) <= AlVal(b); }\n" ++ "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend bool operator>(const A& a, const B& b) { return AlVal(b) < AlVal(a); }\n" ++ "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend bool operator>=(const A& a, const B& b) { return AlVal(b) <= AlVal(a); }\n" ++ "};\n" ++ "template <> struct std::hash<AlVal> {\n" ++ "  std::size_t operator()(const AlVal& v) const noexcept {\n" ++ "    return std::hash<int64_t>{}(v.iv) ^ std::hash<std::string>{}(v.sv);\n" ++ "  }\n" ++ "};\n\n");
-    false -> ""
-end ++ case maps:is_key("AlPair", Used) of
-    true -> ("struct AlPair {\n" ++ "  AlVal head;\n" ++ "  AlVal tail;\n" ++ "  template <typename A, typename B>\n" ++ "  operator std::pair<A, B>() const { return {static_cast<A>(head), static_cast<B>(tail)}; }\n" ++ "};\n\n");
-    false -> ""
-end ++ case maps:is_key("AlMap", Used) of
-    true -> "using AlMap = std::unordered_map<AlVal, AlVal>;\n\n";
-    false -> ""
-end ++ case maps:is_key("al_sym", Used) of
-    true -> "inline AlSym al_sym(std::string s) { return AlSym{std::move(s)}; }\n";
-    false -> ""
-end ++ case maps:is_key("sexp", Used) of
-    true -> "template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }\n";
-    false -> ""
-end ++ case maps:is_key("al_list", Used) of
-    true -> "template <typename... Args> inline AlVal al_list(Args&&...) { return {}; }\n";
-    false -> ""
-end ++ case maps:is_key("al_is_null", Used) of
-    true -> ("template <typename T> inline bool al_is_null(const T& x) {\n" ++ "  using D = std::decay_t<T>;\n" ++ "  if constexpr (std::is_same_v<D, std::nullptr_t>) { (void)x; return true; }\n" ++ "  else if constexpr (std::is_same_v<D, bool>) return !x;\n" ++ "  else if constexpr (requires { x.is_null(); }) return x.is_null();\n" ++ "  else if constexpr (requires { x.has_value(); *x; }) return !x.has_value() || al_is_null(*x);\n" ++ "  else if constexpr (requires { x.has_value(); }) return !x.has_value();\n" ++ "  else if constexpr (std::is_pointer_v<std::remove_cv_t<std::remove_reference_t<T>>>) return x == nullptr;\n" ++ "  else { (void)x; return false; }\n" ++ "}\n");
-    false -> ""
-end ++ case maps:is_key("al_list_empty", Used) of
-    true -> ("template <typename T> inline bool al_list_empty(const T& x) {\n" ++ "  using D = std::decay_t<T>;\n" ++ "  if constexpr (requires { x.has_value(); *x; }) return !x.has_value() || al_list_empty(*x);\n" ++ "  else if constexpr (!std::is_same_v<D, std::string> &&\n" ++ "                     requires { typename D::value_type; x.empty(); std::declval<D&>().push_back(std::declval<typename D::value_type>()); }) return x.empty();\n" ++ "  else return al_is_null(x);\n" ++ "}\n");
-    false -> ""
-end ++ case maps:is_key("al_truthy", Used) of
-    true -> "template <typename T> inline bool al_truthy(const T& x) { return !al_is_null(x); }\n";
-    false -> ""
-end ++ case maps:is_key("al_narrow", Used) of
-    true -> ("template <typename R, typename T> inline R al_narrow(T&& x) {\n" ++ "  using D = std::decay_t<T>;\n" ++ "  if constexpr (std::is_same_v<D, R>) return static_cast<T&&>(x);\n" ++ "  else if constexpr (std::is_same_v<D, std::nullptr_t>) { (void)x; return R{}; }\n" ++ "  else if constexpr (requires { typename R::value_type; std::declval<const R&>().has_value(); *std::declval<const R&>(); }) {\n" ++ "    if constexpr (requires { x.is_null(); }) return x.is_null() ? R{} : R(al_narrow<typename R::value_type>(static_cast<T&&>(x)));\n" ++ "    else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? R(al_narrow<typename R::value_type>(*x)) : R{};\n" ++ "    else return R(al_narrow<typename R::value_type>(static_cast<T&&>(x)));\n" ++ "  } else if constexpr (requires { R(static_cast<T&&>(x)); }) return R(static_cast<T&&>(x));\n" ++ "  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_narrow<R>(*x) : R{};\n" ++ "  else if constexpr (!std::is_pointer_v<D> && requires { static_cast<bool>(x); *x; }) return static_cast<bool>(x) ? al_narrow<R>(*x) : R{};\n" ++ "  else if constexpr (!std::is_same_v<R, std::string> && !std::is_same_v<D, std::string> &&\n" ++ "                     requires { typename R::value_type; std::declval<R&>().push_back(std::declval<typename R::value_type>()); } &&\n" ++ "                     requires { x.begin(); x.end(); x.size(); }) {\n" ++ "    R out;\n" ++ "    if constexpr (requires { out.reserve(x.size()); }) out.reserve(x.size());\n" ++ "    for (const auto& e : x) out.push_back(al_narrow<typename R::value_type>(e));\n" ++ "    return out;\n" ++ "  } else { (void)x; return R{}; }\n" ++ "}\n");
-    false -> ""
-end ++ case maps:is_key("al_and", Used) of
-    true -> "template <typename A, typename F> inline AlVal al_and(const A& a, F&& b) { return al_truthy(a) ? AlVal(b()) : AlVal(nullptr); }\n";
-    false -> ""
-end ++ case maps:is_key("al_or", Used) of
-    true -> "template <typename A, typename F> inline AlVal al_or(const A& a, F&& b) { return al_truthy(a) ? AlVal(a) : AlVal(b()); }\n";
-    false -> ""
-end ++ case maps:is_key("al_if", Used) of
-    true -> ("template <typename F1, typename F2> inline auto al_if(bool c, F1&& a, F2&& b) {\n" ++ "  using R1 = std::decay_t<std::invoke_result_t<F1>>;\n" ++ "  using R2 = std::decay_t<std::invoke_result_t<F2>>;\n" ++ "  if constexpr (std::is_same_v<R1, R2>) {\n" ++ "    return c ? a() : b();\n" ++ "  } else if constexpr ((std::is_same_v<R1, std::string> && !std::is_same_v<R2, std::nullptr_t> && std::is_convertible_v<R2, std::string_view>) ||\n" ++ "                       (std::is_same_v<R2, std::string> && !std::is_same_v<R1, std::nullptr_t> && std::is_convertible_v<R1, std::string_view>)) {\n" ++ "    return c ? std::string(a()) : std::string(b());\n" ++ "  } else if constexpr (std::is_integral_v<R1> && !std::is_same_v<R1, bool> &&\n" ++ "                       std::is_integral_v<R2> && !std::is_same_v<R2, bool>) {\n" ++ "    return c ? static_cast<int64_t>(a()) : static_cast<int64_t>(b());\n" ++ "  } else {\n" ++ "    return c ? AlVal(a()) : AlVal(b());\n" ++ "  }\n" ++ "}\n");
-    false -> ""
-end ++ case maps:is_key("al_first_val", Used) of
-    true -> ("template <typename T> struct al_is_tuple : std::false_type {};\n" ++ "template <typename... Ts> struct al_is_tuple<std::tuple<Ts...>> : std::true_type {};\n" ++ "template <typename T> inline auto al_first_val(T&& x) {\n" ++ "  using D = std::decay_t<T>;\n" ++ "  if constexpr (al_is_tuple<D>::value) {\n" ++ "    if constexpr (std::tuple_size_v<D> > 0) return std::get<0>(std::forward<T>(x));\n" ++ "    else return nullptr;\n" ++ "  } else {\n" ++ "    return std::forward<T>(x);\n" ++ "  }\n" ++ "}\n");
-    false -> ""
-end ++ case maps:is_key("al_unbox", Used) of
-    true -> ("template <typename T> inline const T& al_unbox(const T& x) { return x; }\n" ++ "template <typename... Alts> inline const std::variant<Alts...>& al_unbox(const AlBox<std::variant<Alts...>>& x) { return *x.ptr; }\n");
-    false -> ""
-end ++ case (maps:is_key("al_shl", Used) orelse
-    maps:is_key("al_shr", Used) orelse
-    maps:is_key("al_fx_add", Used) orelse
-    maps:is_key("al_fx_sub", Used) orelse
-    maps:is_key("al_fx_mul", Used) orelse
-    maps:is_key("al_fx_div", Used) orelse
-    maps:is_key("al_fx_neg", Used)) of
-    true -> "inline int64_t al_fx_wrap(uint64_t u) { return static_cast<int64_t>(u << 3) >> 3; }\n";
-    false -> ""
-end ++ case (maps:is_key("al_div", Used) orelse maps:is_key("al_fx_div", Used)) of
-    true -> ("template <typename A, typename B> inline auto al_div(const A& a, const B& b) {\n" ++ "  using DA = std::decay_t<A>; using DB = std::decay_t<B>;\n" ++ "  if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {\n" ++ "    return static_cast<double>(a) / static_cast<double>(b);\n" ++ "  } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {\n" ++ "    const int64_t x = static_cast<int64_t>(a), y = static_cast<int64_t>(b);\n" ++ "    if (y == 0) throw std::runtime_error(\"division by zero\");\n" ++ "    if (x == (-9223372036854775807LL - 1) && y == -1) return static_cast<int64_t>(-9223372036854775807LL - 1);\n" ++ "    const int64_t q = x / y, r = x % y;\n" ++ "    return (r != 0 && ((x < 0) != (y < 0))) ? (q - 1) : q;\n" ++ "  } else { (void)a; (void)b; return AlVal{}; }\n" ++ "}\n");
-    false -> ""
-end ++ case maps:is_key("al_fx_div", Used) of
-    true -> ("template <typename A, typename B> inline auto al_fx_div(const A& a, const B& b) {\n" ++ "  using DA = std::decay_t<A>; using DB = std::decay_t<B>;\n" ++ "  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {\n" ++ "    return al_fx_wrap(static_cast<uint64_t>(al_div(a, b)));\n" ++ "  } else { return al_div(a, b); }\n" ++ "}\n");
-    false -> ""
-end ++ case maps:is_key("al_mod", Used) of
-    true -> ("template <typename A, typename B> inline auto al_mod(const A& a, const B& b) {\n" ++ "  using DA = std::decay_t<A>; using DB = std::decay_t<B>;\n" ++ "  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {\n" ++ "    const int64_t x = static_cast<int64_t>(a), y = static_cast<int64_t>(b);\n" ++ "    if (y == 0) throw std::runtime_error(\"modulo by zero\");\n" ++ "    if (x == (-9223372036854775807LL - 1) && y == -1) return int64_t{0};\n" ++ "    const int64_t m = x % y;\n" ++ "    return (m != 0 && ((m < 0) != (y < 0))) ? (m + y) : m;\n" ++ "  } else { (void)a; (void)b; return AlVal{}; }\n" ++ "}\n");
-    false -> ""
-end ++ case maps:is_key("al_shl", Used) of
-    true -> ("template <typename A, typename B> inline auto al_shl(const A& a, const B& b) {\n" ++ "  using DA = std::decay_t<A>; using DB = std::decay_t<B>;\n" ++ "  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {\n" ++ "    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) << (static_cast<uint64_t>(static_cast<int64_t>(b)) & 63ULL));\n" ++ "  } else { (void)a; (void)b; return AlVal{}; }\n" ++ "}\n");
-    false -> ""
-end ++ case maps:is_key("al_shr", Used) of
-    true -> ("template <typename A, typename B> inline auto al_shr(const A& a, const B& b) {\n" ++ "  using DA = std::decay_t<A>; using DB = std::decay_t<B>;\n" ++ "  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {\n" ++ "    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a))) >> (static_cast<uint64_t>(static_cast<int64_t>(b)) & 63ULL);\n" ++ "  } else { (void)a; (void)b; return AlVal{}; }\n" ++ "}\n");
-    false -> ""
-end ++ case maps:is_key("al_fx_add", Used) of
-    true -> ("template <typename A, typename B> inline auto al_fx_add(const A& a, const B& b) {\n" ++ "  using DA = std::decay_t<A>; using DB = std::decay_t<B>;\n" ++ "  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {\n" ++ "    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) + static_cast<uint64_t>(static_cast<int64_t>(b)));\n" ++ "  } else { return AlVal(a) + AlVal(b); }\n" ++ "}\n");
-    false -> ""
-end ++ case maps:is_key("al_fx_sub", Used) of
-    true -> ("template <typename A, typename B> inline auto al_fx_sub(const A& a, const B& b) {\n" ++ "  using DA = std::decay_t<A>; using DB = std::decay_t<B>;\n" ++ "  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {\n" ++ "    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) - static_cast<uint64_t>(static_cast<int64_t>(b)));\n" ++ "  } else { return AlVal(a) - AlVal(b); }\n" ++ "}\n");
-    false -> ""
-end ++ case maps:is_key("al_fx_mul", Used) of
-    true -> ("template <typename A, typename B> inline auto al_fx_mul(const A& a, const B& b) {\n" ++ "  using DA = std::decay_t<A>; using DB = std::decay_t<B>;\n" ++ "  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {\n" ++ "    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) * static_cast<uint64_t>(static_cast<int64_t>(b)));\n" ++ "  } else { return AlVal(a) * AlVal(b); }\n" ++ "}\n");
-    false -> ""
-end ++ case maps:is_key("al_fx_neg", Used) of
-    true -> ("template <typename A> inline auto al_fx_neg(const A& a) {\n" ++ "  using DA = std::decay_t<A>;\n" ++ "  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool>) {\n" ++ "    return al_fx_wrap(0ULL - static_cast<uint64_t>(static_cast<int64_t>(a)));\n" ++ "  } else if constexpr (std::is_floating_point_v<DA>) {\n" ++ "    return -static_cast<double>(a);\n" ++ "  } else { return -AlVal(a); }\n" ++ "}\n");
-    false -> ""
-end ++ case maps:is_key("al_neg", Used) of
-    true -> ("template <typename A> inline auto al_neg(const A& a) {\n" ++ "  using DA = std::decay_t<A>;\n" ++ "  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool>) {\n" ++ "    return static_cast<int64_t>(0ULL - static_cast<uint64_t>(static_cast<int64_t>(a)));\n" ++ "  } else if constexpr (std::is_floating_point_v<DA>) {\n" ++ "    return -static_cast<double>(a);\n" ++ "  } else { return -AlVal(a); }\n" ++ "}\n");
-    false -> ""
-end ++ case maps:is_key("al_eq", Used) of
-    true -> ("template <typename A, typename B> inline bool al_eq(const A& a, const B& b) {\n" ++ "  using DA = std::decay_t<A>; using DB = std::decay_t<B>;\n" ++ "  if constexpr (std::is_same_v<DA, std::nullptr_t> && std::is_same_v<DB, std::nullptr_t>) { (void)a; (void)b; return true; }\n" ++ "  else if constexpr (std::is_same_v<DA, std::nullptr_t> || std::is_same_v<DB, std::nullptr_t>) {\n" ++ "    if constexpr (std::is_same_v<DA, bool>) { (void)b; return !a; }\n" ++ "    else if constexpr (std::is_same_v<DB, bool>) { (void)a; return !b; }\n" ++ "    else if constexpr (requires { a.is_null(); }) { (void)b; return a.is_null(); }\n" ++ "    else if constexpr (requires { b.is_null(); }) { (void)a; return b.is_null(); }\n" ++ "    else if constexpr (requires { a.has_value(); }) { (void)b; return !a.has_value(); }\n" ++ "    else if constexpr (requires { b.has_value(); }) { (void)a; return !b.has_value(); }\n" ++ "    else { (void)a; (void)b; return false; }\n" ++ "  } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;\n" ++ "  else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);\n" ++ "  else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) return static_cast<double>(a) == static_cast<double>(b);\n" ++ "  else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) return std::string_view(a) == std::string_view(b);\n" ++ "  else if constexpr (std::is_same_v<DA, DB> && requires { a == b; }) return a == b;\n" ++ "  else if constexpr (std::is_same_v<DA, AlVal> || std::is_same_v<DB, AlVal>) return AlVal(a) == AlVal(b);\n" ++ "  else { (void)a; (void)b; return false; }\n" ++ "}\n");
-    false -> ""
-end ++ case maps:is_key("al_equal", Used) of
-    true -> ("template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {\n" ++ "  using DA = std::decay_t<A>; using DB = std::decay_t<B>;\n" ++ "  if constexpr (std::is_same_v<DA, std::nullptr_t> && std::is_same_v<DB, std::nullptr_t>) { (void)a; (void)b; return true; }\n" ++ "  else if constexpr (std::is_same_v<DA, std::nullptr_t> || std::is_same_v<DB, std::nullptr_t>) {\n" ++ "    if constexpr (std::is_same_v<DA, bool>) { (void)b; return !a; }\n" ++ "    else if constexpr (std::is_same_v<DB, bool>) { (void)a; return !b; }\n" ++ "    else if constexpr (requires { a.is_null(); }) { (void)b; return a.is_null(); }\n" ++ "    else if constexpr (requires { b.is_null(); }) { (void)a; return b.is_null(); }\n" ++ "    else if constexpr (requires { a.has_value(); }) { (void)b; return !a.has_value(); }\n" ++ "    else if constexpr (requires { b.has_value(); }) { (void)a; return !b.has_value(); }\n" ++ "    else { (void)a; (void)b; return false; }\n" ++ "  } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;\n" ++ "  else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {\n" ++ "    const double x = static_cast<double>(a), y = static_cast<double>(b);\n" ++ "    return ((x != x) && (y != y)) || x == y;\n" ++ "  } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {\n" ++ "    return std::string_view(a) == std::string_view(b);\n" ++ "  } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);\n" ++ "  else if constexpr (std::is_same_v<DA, DB> && requires { a == b; }) return a == b;\n" ++ "  else if constexpr (std::is_same_v<DA, AlVal> || std::is_same_v<DB, AlVal>) return AlVal(a) == AlVal(b);\n" ++ "  else { (void)a; (void)b; return false; }\n" ++ "}\n");
-    false -> ""
-end ++ case maps:is_key("al_cons", Used) of
-    true -> ("template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {\n" ++ "  using DT = std::decay_t<T>;\n" ++ "  if constexpr (requires { t.begin(); t.end(); t.size(); typename DT::value_type; requires !std::is_same_v<DT, std::string>; }) {\n" ++ "    using E = typename DT::value_type;\n" ++ "    if constexpr (std::is_constructible_v<E, H>) {\n" ++ "      DT r; r.reserve(t.size() + 1); r.push_back(E(std::forward<H>(h))); r.insert(r.end(), t.begin(), t.end()); return r;\n" ++ "    } else if constexpr (requires { h.has_value(); *h; requires std::is_constructible_v<E, decltype(*h)>; }) {\n" ++ "      DT r; r.reserve(t.size() + 1); r.push_back(h.has_value() ? E(*h) : E{}); r.insert(r.end(), t.begin(), t.end()); return r;\n" ++ "    } else { return AlPair{AlVal(std::forward<H>(h)), AlVal(t)}; }\n" ++ "  } else { return AlPair{AlVal(std::forward<H>(h)), AlVal(t)}; }\n" ++ "}\n");
-    false -> ""
-end ++ case maps:is_key("al_head", Used) of
-    true -> ("template <typename C> inline auto al_head(const C& xs) {\n" ++ "  using D = std::decay_t<C>;\n" ++ "  if constexpr (requires { xs.first; xs.second; }) return xs.first;\n" ++ "  else if constexpr (requires { xs.head; }) return xs.head;\n" ++ "  else if constexpr (requires { xs.front(); xs.empty(); } && !std::is_same_v<D, std::string>) return xs.empty() ? typename D::value_type{} : static_cast<typename D::value_type>(xs.front());\n" ++ "  else { (void)xs; return AlVal{}; }\n" ++ "}\n");
-    false -> ""
-end ++ case maps:is_key("al_tail", Used) of
-    true -> ("template <typename C> inline auto al_tail(const C& xs) {\n" ++ "  using D = std::decay_t<C>;\n" ++ "  if constexpr (requires { xs.first; xs.second; }) return xs.second;\n" ++ "  else if constexpr (requires { xs.tail; }) return xs.tail;\n" ++ "  else if constexpr (requires { xs.begin(); xs.end(); xs.empty(); } && !std::is_same_v<D, std::string>) {\n" ++ "    if (xs.empty()) return D{};\n" ++ "    auto it = xs.begin(); ++it;\n" ++ "    return D(it, xs.end());\n" ++ "  } else { (void)xs; return AlVal{}; }\n" ++ "}\n");
-    false -> ""
-end ++ case maps:is_key("al_list_head_or", Used) of
-    true -> ("template <typename C, typename D> inline auto al_list_head_or(const C& xs, const D& d) {\n" ++ "  using DC = std::decay_t<C>;\n" ++ "  if constexpr (requires { xs.front(); xs.empty(); } && !std::is_same_v<DC, std::string>) {\n" ++ "    using E = typename DC::value_type;\n" ++ "    return xs.empty() ? static_cast<E>(d) : xs.front();\n" ++ "  } else { (void)xs; return AlVal(d); }\n" ++ "}\n");
-    false -> ""
-end ++ case maps:is_key("al_is_pair", Used) of
-    true -> ("template <typename T> inline bool al_is_pair(const T& x) {\n" ++ "  using D = std::decay_t<T>;\n" ++ "  if constexpr (requires { x.head; x.tail; } || requires { x.first; x.second; }) { (void)x; return true; }\n" ++ "  else if constexpr (requires { x.empty(); } && !std::is_same_v<D, std::string>) return !x.empty();\n" ++ "  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_pair(*x);\n" ++ "  else { (void)x; return false; }\n" ++ "}\n");
-    false -> ""
-end ++ case maps:is_key("al_is_vec", Used) of
-    true -> ("template <typename T> inline bool al_is_vec(const T& x) {\n" ++ "  using D = std::decay_t<T>;\n" ++ "  if constexpr (requires { x.size(); x.data(); } && !std::is_same_v<D, std::string>) { (void)x; return true; }\n" ++ "  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_vec(*x);\n" ++ "  else { (void)x; return false; }\n" ++ "}\n");
-    false -> ""
-end ++ case maps:is_key("al_is_sym", Used) of
-    true -> ("template <typename T> inline bool al_is_sym(const T& x) {\n" ++ "  if constexpr (requires { x.is_sym(); }) return x.is_sym();\n" ++ "  else if constexpr (requires { x.name; requires std::is_same_v<std::decay_t<decltype(x.name)>, std::string>; }) { (void)x; return true; }\n" ++ "  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_sym(*x);\n" ++ "  else { (void)x; return false; }\n" ++ "}\n");
-    false -> ""
-end ++ case maps:is_key("al_is_str", Used) of
-    true -> ("template <typename T> inline bool al_is_str(const T& x) {\n" ++ "  using D = std::decay_t<T>;\n" ++ "  if constexpr (std::is_same_v<D, std::string> || std::is_same_v<D, const char*> || std::is_same_v<D, std::string_view>) { (void)x; return true; }\n" ++ "  else if constexpr (requires { x.is_str(); }) return x.is_str();\n" ++ "  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_str(*x);\n" ++ "  else { (void)x; return false; }\n" ++ "}\n");
-    false -> ""
-end ++ case maps:is_key("al_is_int", Used) of
-    true -> ("template <typename T> inline bool al_is_int(const T& x) {\n" ++ "  using D = std::decay_t<T>;\n" ++ "  if constexpr (std::is_integral_v<D> && !std::is_same_v<D, bool>) { (void)x; return true; }\n" ++ "  else if constexpr (requires { x.is_int(); }) return x.is_int();\n" ++ "  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_int(*x);\n" ++ "  else { (void)x; return false; }\n" ++ "}\n");
-    false -> ""
-end ++ case maps:is_key("al_is_f64", Used) of
-    true -> ("template <typename T> inline bool al_is_f64(const T& x) {\n" ++ "  using D = std::decay_t<T>;\n" ++ "  if constexpr (std::is_floating_point_v<D>) { (void)x; return true; }\n" ++ "  else if constexpr (requires { x.is_f64(); }) return x.is_f64();\n" ++ "  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_f64(*x);\n" ++ "  else { (void)x; return false; }\n" ++ "}\n");
-    false -> ""
-end ++ case maps:is_key("al_is_map", Used) of
-    true -> ("template <typename T> inline bool al_is_map(const T& x) {\n" ++ "  if constexpr (requires { typename std::decay_t<T>::mapped_type; }) { (void)x; return true; }\n" ++ "  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_map(*x);\n" ++ "  else { (void)x; return false; }\n" ++ "}\n");
-    false -> ""
-end ++ case maps:is_key("al_is_list", Used) of
-    true -> "template <typename T> inline bool al_is_list(const T& x) { return al_is_null(x) || al_is_pair(x); }\n";
-    false -> ""
-end ++ case maps:is_key("al_is_future", Used) of
-    true -> "template <typename T> inline bool al_is_future(const T&) { return false; }\n";
-    false -> ""
-end ++ case maps:is_key("al_is_pid", Used) of
-    true -> "template <typename T> inline bool al_is_pid(const T& x) { return al_is_int(x); }\n";
-    false -> ""
-end ++ case maps:is_key("al_is_fn", Used) of
-    true -> "template <typename T> inline bool al_is_fn(const T&) { return false; }\n";
-    false -> ""
-end ++ case maps:is_key("al_int", Used) of
-    true -> ("template <typename T> inline int64_t al_int(const T& x) {\n" ++ "  using D = std::decay_t<T>;\n" ++ "  if constexpr (std::is_integral_v<D> && !std::is_same_v<D, bool>) return static_cast<int64_t>(x);\n" ++ "  else if constexpr (std::is_floating_point_v<D>) return static_cast<int64_t>(x);\n" ++ "  else if constexpr (std::is_same_v<D, AlVal>) return static_cast<int64_t>(x);\n" ++ "  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_int(*x) : 0;\n" ++ "  else { (void)x; return 0; }\n" ++ "}\n");
-    false -> ""
-end ++ case maps:is_key("al_f64", Used) of
-    true -> ("template <typename T> inline double al_f64(const T& x) {\n" ++ "  using D = std::decay_t<T>;\n" ++ "  if constexpr (std::is_arithmetic_v<D> && !std::is_same_v<D, bool>) return static_cast<double>(x);\n" ++ "  else if constexpr (std::is_same_v<D, AlVal>) return static_cast<double>(x);\n" ++ "  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_f64(*x) : 0.0;\n" ++ "  else { (void)x; return 0.0; }\n" ++ "}\n");
-    false -> ""
-end ++ case maps:is_key("al_str", Used) of
-    true -> ("template <typename T> inline std::string al_str(const T& x) {\n" ++ "  using D = std::decay_t<T>;\n" ++ "  if constexpr (std::is_same_v<D, std::string>) return x;\n" ++ "  else if constexpr (std::is_array_v<std::remove_reference_t<T>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<T>>>, char>) return std::string(x);\n" ++ "  else if constexpr (std::is_same_v<D, const char*> || std::is_same_v<D, char*>) return x ? std::string(x) : std::string{};\n" ++ "  else if constexpr (std::is_same_v<D, std::string_view>) return std::string(x);\n" ++ "  else if constexpr (std::is_same_v<D, bool>) return x ? \"t\" : \"nil\";\n" ++ "  else if constexpr (std::is_integral_v<D>) return std::to_string(static_cast<int64_t>(x));\n" ++ "  else if constexpr (std::is_floating_point_v<D>) return std::to_string(static_cast<double>(x));\n" ++ "  else if constexpr (requires { x.name; requires std::is_same_v<std::decay_t<decltype(x.name)>, std::string>; }) return x.name;\n" ++ "  else if constexpr (std::is_same_v<D, AlVal>) return static_cast<std::string>(x);\n" ++ "  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_str(*x) : std::string(\"nil\");\n" ++ "  else { (void)x; return {}; }\n" ++ "}\n");
-    false -> ""
-end ++ case maps:is_key("al_at", Used) of
-    true -> ("template <typename C, typename I> inline auto al_at(const C& c, const I& idx) {\n" ++ "  using D = std::decay_t<C>;\n" ++ "  const int64_t raw = al_int(idx);\n" ++ "  if constexpr (std::is_same_v<D, std::string> || std::is_same_v<D, std::string_view>) {\n" ++ "    const int64_t n = static_cast<int64_t>(c.size());\n" ++ "    const int64_t k = raw < 0 ? raw + n : raw;\n" ++ "    if (k < 0 || k >= n) throw std::out_of_range(\"al_at\");\n" ++ "    return static_cast<int64_t>(static_cast<unsigned char>(c[static_cast<std::size_t>(k)]));\n" ++ "  } else if constexpr (requires { c.size(); c[std::size_t{0}]; typename D::value_type; }) {\n" ++ "    const int64_t n = static_cast<int64_t>(c.size());\n" ++ "    const int64_t k = raw < 0 ? raw + n : raw;\n" ++ "    if (k < 0 || k >= n) throw std::out_of_range(\"al_at\");\n" ++ "    return c[static_cast<std::size_t>(k)];\n" ++ "  } else { (void)c; (void)raw; return AlVal{}; }\n" ++ "}\n");
-    false -> ""
-end ++ case maps:is_key("al_at_c", Used) of
-    true -> ("template <std::size_t I, typename C> inline auto al_at_c(const C& c) {\n" ++ "  using D = std::decay_t<C>;\n" ++ "  if constexpr (requires { std::tuple_size<D>::value; }) {\n" ++ "    if constexpr (I < std::tuple_size_v<D>) return std::get<I>(c);\n" ++ "    else return AlVal{};\n" ++ "  } else { return al_at(c, static_cast<int64_t>(I)); }\n" ++ "}\n");
-    false -> ""
-end ++ case maps:is_key("al_nth", Used) of
-    true -> "template <typename C, typename I> inline auto al_nth(const C& c, const I& i) { return al_at(c, i); }\n";
-    false -> ""
-end ++ case maps:is_key("al_vec_ref", Used) of
-    true -> "template <typename C, typename I> inline auto al_vec_ref(const C& c, const I& i) { return al_at(c, i); }\n";
-    false -> ""
-end ++ case maps:is_key("al_vec_get_or", Used) of
-    true -> ("template <typename C, typename I, typename D> inline auto al_vec_get_or(const C& c, const I& idx, const D& d) {\n" ++ "  using DC = std::decay_t<C>;\n" ++ "  if constexpr (requires { c.size(); c[std::size_t{0}]; } && !std::is_same_v<DC, std::string>) {\n" ++ "    using E = typename DC::value_type;\n" ++ "    const int64_t n = static_cast<int64_t>(c.size()), raw = al_int(idx), k = raw < 0 ? raw + n : raw;\n" ++ "    return (k >= 0 && k < n) ? c[static_cast<std::size_t>(k)] : static_cast<E>(d);\n" ++ "  } else { (void)c; (void)idx; return AlVal(d); }\n" ++ "}\n");
-    false -> ""
-end ++ case maps:is_key("al_vec_from_list", Used) of
-    true -> ("template <typename C> inline auto al_vec_from_list(const C& xs) {\n" ++ "  using D = std::decay_t<C>;\n" ++ "  if constexpr (requires { xs.begin(); xs.end(); } && !std::is_same_v<D, std::string>) return xs;\n" ++ "  else { (void)xs; return std::vector<AlVal>{}; }\n" ++ "}\n");
-    false -> ""
-end ++ case maps:is_key("al_i64_vec_from_list", Used) of
-    true -> "template <typename C> inline std::vector<int64_t> al_i64_vec_from_list(const C&) { return {}; }\n";
-    false -> ""
-end ++ case maps:is_key("al_f64_vec_from_list", Used) of
-    true -> "template <typename C> inline std::vector<double> al_f64_vec_from_list(const C&) { return {}; }\n";
-    false -> ""
-end ++ case maps:is_key("al_f32_vec_from_list", Used) of
-    true -> "template <typename C> inline std::vector<float> al_f32_vec_from_list(const C&) { return {}; }\n";
-    false -> ""
-end ++ case maps:is_key("al_i32_vec_from_list", Used) of
-    true -> "template <typename C> inline std::vector<int32_t> al_i32_vec_from_list(const C&) { return {}; }\n";
-    false -> ""
-end ++ case maps:is_key("al_u8_vec_from_list", Used) of
-    true -> "template <typename C> inline std::vector<uint8_t> al_u8_vec_from_list(const C&) { return {}; }\n";
-    false -> ""
-end ++ case maps:is_key("al_vec_sum", Used) of
-    true -> ("template <typename C> inline auto al_vec_sum(const C& xs) {\n" ++ "  using D = std::decay_t<C>;\n" ++ "  if constexpr (requires { xs.begin(); xs.end(); typename D::value_type; requires !std::is_same_v<D, std::string> && std::is_arithmetic_v<typename D::value_type>; }) {\n" ++ "    using R = std::conditional_t<std::is_floating_point_v<typename D::value_type>, double, int64_t>;\n" ++ "    R acc = 0; for (const auto& v : xs) acc += static_cast<R>(v); return acc;\n" ++ "  } else { (void)xs; return int64_t{0}; }\n" ++ "}\n");
-    false -> ""
-end ++ case maps:is_key("al_i32_vec_make", Used) of
-    true -> "inline std::vector<int32_t> al_i32_vec_make(int64_t n, int64_t v) { return std::vector<int32_t>(static_cast<std::size_t>(n > 0 ? n : 0), static_cast<int32_t>(v)); }\n";
-    false -> ""
-end ++ case maps:is_key("al_i64_vec_make", Used) of
-    true -> "inline std::vector<int64_t> al_i64_vec_make(int64_t n, int64_t v) { return std::vector<int64_t>(static_cast<std::size_t>(n > 0 ? n : 0), v); }\n";
-    false -> ""
-end ++ case maps:is_key("al_f64_vec_make", Used) of
-    true -> "inline std::vector<double> al_f64_vec_make(int64_t n, double v) { return std::vector<double>(static_cast<std::size_t>(n > 0 ? n : 0), v); }\n";
-    false -> ""
-end ++ case maps:is_key("al_f32_vec_make", Used) of
-    true -> "inline std::vector<float> al_f32_vec_make(int64_t n, double v) { return std::vector<float>(static_cast<std::size_t>(n > 0 ? n : 0), static_cast<float>(v)); }\n";
-    false -> ""
-end ++ case maps:is_key("al_u8_vec_make", Used) of
-    true -> "inline std::vector<uint8_t> al_u8_vec_make(int64_t n, int64_t v) { return std::vector<uint8_t>(static_cast<std::size_t>(n > 0 ? n : 0), static_cast<uint8_t>(v)); }\n";
-    false -> ""
-end ++ case maps:is_key("al_vec_make", Used) of
-    true -> "inline std::vector<AlVal> al_vec_make(int64_t n, AlVal v) { return std::vector<AlVal>(static_cast<std::size_t>(n > 0 ? n : 0), std::move(v)); }\n";
-    false -> ""
-end ++ case maps:is_key("al_vec_set", Used) of
-    true -> ("template <typename C, typename I, typename V> inline C al_vec_set(C c, const I& idx, const V& v) {\n" ++ "  if constexpr (requires { c.size(); c[std::size_t{0}]; typename C::value_type; }) {\n" ++ "    using E = typename C::value_type;\n" ++ "    const int64_t k = al_int(idx);\n" ++ "    if (k >= 0 && k < static_cast<int64_t>(c.size())) {\n" ++ "      if constexpr (std::is_integral_v<E> && !std::is_same_v<E, bool>) c[static_cast<std::size_t>(k)] = static_cast<E>(al_int(v));\n" ++ "      else if constexpr (std::is_floating_point_v<E>) c[static_cast<std::size_t>(k)] = static_cast<E>(al_f64(v));\n" ++ "      else c[static_cast<std::size_t>(k)] = static_cast<E>(v);\n" ++ "    }\n" ++ "  } else { (void)idx; (void)v; }\n" ++ "  return c;\n" ++ "}\n");
-    false -> ""
-end ++ case maps:is_key("al_vec_push", Used) of
-    true -> ("template <typename C, typename V> inline C al_vec_push(C c, V&& v) {\n" ++ "  if constexpr (requires { typename C::value_type; c.push_back(static_cast<typename C::value_type>(v)); }) c.push_back(static_cast<typename C::value_type>(std::forward<V>(v)));\n" ++ "  else { (void)v; }\n" ++ "  return c;\n" ++ "}\n");
-    false -> ""
-end ++ case maps:is_key("al_vec_dot", Used) of
-    true -> ("template <typename C> inline auto al_vec_dot(const C& a, const C& b) {\n" ++ "  using E = typename std::decay_t<C>::value_type;\n" ++ "  using R = std::conditional_t<std::is_floating_point_v<E>, double, int64_t>;\n" ++ "  R acc = 0; const std::size_t n = a.size() < b.size() ? a.size() : b.size();\n" ++ "  for (std::size_t i = 0; i < n; ++i) acc += static_cast<R>(a[i]) * static_cast<R>(b[i]);\n" ++ "  return acc;\n" ++ "}\n");
-    false -> ""
-end ++ case maps:is_key("al_u8_vec_find", Used) of
-    true -> ("template <typename C> inline int64_t al_u8_vec_find(const C& v, int64_t byte_val, int64_t start) {\n" ++ "  for (int64_t i = start < 0 ? 0 : start; i < static_cast<int64_t>(v.size()); ++i) {\n" ++ "    if (static_cast<int64_t>(v[static_cast<std::size_t>(i)]) == byte_val) return i;\n" ++ "  }\n" ++ "  return -1;\n" ++ "}\n");
-    false -> ""
-end ++ case maps:is_key("al_append", Used) of
-    true -> ("template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {\n" ++ "  if constexpr (requires { a.insert(a.end(), b.begin(), b.end()); }) a.insert(a.end(), b.begin(), b.end());\n" ++ "  else { (void)b; }\n" ++ "  return a;\n" ++ "}\n");
-    false -> ""
-end ++ case maps:is_key("al_member", Used) of
-    true -> ("template <typename X, typename C> inline bool al_member(const X& x, const C& xs) {\n" ++ "  if constexpr (requires { xs.begin(); xs.end(); } && !std::is_same_v<std::decay_t<C>, std::string>) {\n" ++ "    for (const auto& e : xs) { if (al_equal(x, e)) return true; }\n" ++ "    return false;\n" ++ "  } else { (void)x; (void)xs; return false; }\n" ++ "}\n");
-    false -> ""
-end ++ case maps:is_key("al_assoc", Used) of
-    true -> "template <typename K, typename C> inline AlVal al_assoc(const K&, const C&) { return nullptr; }\n";
-    false -> ""
-end ++ case maps:is_key("al_len", Used) of
-    true -> ("template <typename C> inline int64_t al_len(const C& c) {\n" ++ "  using D = std::decay_t<C>;\n" ++ "  if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());\n" ++ "  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;\n" ++ "  else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};\n" ++ "  else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }\n" ++ "  else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());\n" ++ "  else if constexpr (std::is_same_v<D, const char*> || std::is_same_v<D, char*>) return c ? static_cast<int64_t>(std::string_view(c).size()) : 0;\n" ++ "  else { (void)c; return 0; }\n" ++ "}\n");
-    false -> ""
-end ++ case maps:is_key("al_sub", Used) of
-    true -> ("template <typename C, typename I1, typename I2> inline auto al_sub(const C& c, const I1& a, const I2& b) {\n" ++ "  using D = std::decay_t<C>;\n" ++ "  const int64_t lo0 = al_int(a), hi0 = al_int(b);\n" ++ "  if constexpr (std::is_same_v<D, std::string>) {\n" ++ "    const int64_t n = static_cast<int64_t>(c.size());\n" ++ "    const int64_t lo = lo0 < 0 ? 0 : (lo0 > n ? n : lo0);\n" ++ "    const int64_t hi = hi0 < lo ? lo : (hi0 > n ? n : hi0);\n" ++ "    return c.substr(static_cast<std::size_t>(lo), static_cast<std::size_t>(hi - lo));\n" ++ "  } else if constexpr (requires { c.begin(); c.size(); }) {\n" ++ "    const int64_t n = static_cast<int64_t>(c.size());\n" ++ "    const int64_t lo = lo0 < 0 ? 0 : (lo0 > n ? n : lo0);\n" ++ "    const int64_t hi = hi0 < lo ? lo : (hi0 > n ? n : hi0);\n" ++ "    return D(c.begin() + lo, c.begin() + hi);\n" ++ "  } else { (void)c; (void)lo0; (void)hi0; return AlVal{}; }\n" ++ "}\n");
-    false -> ""
-end ++ case maps:is_key("al_cat", Used) of
-    true -> ("template <typename... Args> inline std::string al_cat(const Args&... args) {\n" ++ "  std::string out;\n" ++ "  (out.append(al_str(args)), ...);\n" ++ "  return out;\n" ++ "}\n");
-    false -> ""
-end ++ case maps:is_key("al_get", Used) of
-    true -> ("template <typename M, typename K> inline auto al_get(const M& m, const K& k) {\n" ++ "  using DM = std::decay_t<M>;\n" ++ "  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {\n" ++ "    auto it = m.find(static_cast<typename DM::key_type>(k));\n" ++ "    return it != m.end() ? it->second : typename DM::mapped_type{};\n" ++ "  } else { (void)m; (void)k; return AlVal{}; }\n" ++ "}\n");
-    false -> ""
-end ++ case maps:is_key("al_map_get_or", Used) of
-    true -> ("template <typename M, typename K, typename D> inline auto al_map_get_or(const M& m, const K& k, const D& d) {\n" ++ "  using DM = std::decay_t<M>;\n" ++ "  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {\n" ++ "    auto it = m.find(static_cast<typename DM::key_type>(k));\n" ++ "    return it != m.end() ? it->second : static_cast<typename DM::mapped_type>(d);\n" ++ "  } else { (void)m; (void)k; return AlVal(d); }\n" ++ "}\n");
-    false -> ""
-end ++ case maps:is_key("al_put", Used) of
-    true -> ("template <typename M, typename K, typename V> inline auto al_put(const M& m, const K& k, const V& v) {\n" ++ "  using DM = std::decay_t<M>;\n" ++ "  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {\n" ++ "    DM r = m; r[static_cast<typename DM::key_type>(k)] = static_cast<typename DM::mapped_type>(v); return r;\n" ++ "  } else if constexpr (requires { m.size(); m[std::size_t{0}]; typename DM::value_type; } && !std::is_same_v<DM, std::string>) {\n" ++ "    DM r = m; const int64_t idx = al_int(k);\n" ++ "    if (idx >= 0 && idx < static_cast<int64_t>(r.size())) r[static_cast<std::size_t>(idx)] = static_cast<typename DM::value_type>(v);\n" ++ "    return r;\n" ++ "  } else { (void)m; (void)k; (void)v; return AlMap{}; }\n" ++ "}\n");
-    false -> ""
-end ++ case maps:is_key("al_has", Used) of
-    true -> ("template <typename M, typename K> inline bool al_has(const M& m, const K& k) {\n" ++ "  using DM = std::decay_t<M>;\n" ++ "  if constexpr (requires { typename DM::key_type; m.find(static_cast<typename DM::key_type>(k)); }) {\n" ++ "    return m.find(static_cast<typename DM::key_type>(k)) != m.end();\n" ++ "  } else { (void)m; (void)k; return false; }\n" ++ "}\n");
-    false -> ""
-end ++ case maps:is_key("al_del", Used) of
-    true -> ("template <typename M, typename K> inline auto al_del(const M& m, const K& k) {\n" ++ "  using DM = std::decay_t<M>;\n" ++ "  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {\n" ++ "    DM r = m; r.erase(static_cast<typename DM::key_type>(k)); return r;\n" ++ "  } else { (void)m; (void)k; return AlMap{}; }\n" ++ "}\n");
-    false -> ""
-end ++ case maps:is_key("al_map_keys", Used) of
-    true -> ("template <typename M> inline auto al_map_keys(const M& m) {\n" ++ "  using DM = std::decay_t<M>;\n" ++ "  if constexpr (requires { typename DM::key_type; }) {\n" ++ "    std::vector<typename DM::key_type> out; out.reserve(m.size());\n" ++ "    for (const auto& kv : m) out.push_back(kv.first);\n" ++ "    return out;\n" ++ "  } else { (void)m; return std::vector<AlVal>{}; }\n" ++ "}\n");
-    false -> ""
-end ++ case maps:is_key("al_map_vals", Used) of
-    true -> ("template <typename M> inline auto al_map_vals(const M& m) {\n" ++ "  using DM = std::decay_t<M>;\n" ++ "  if constexpr (requires { typename DM::mapped_type; }) {\n" ++ "    std::vector<typename DM::mapped_type> out; out.reserve(m.size());\n" ++ "    for (const auto& kv : m) out.push_back(kv.second);\n" ++ "    return out;\n" ++ "  } else { (void)m; return std::vector<AlVal>{}; }\n" ++ "}\n");
-    false -> ""
-end ++ case maps:is_key("al_apply", Used) of
-    true -> "inline AlVal al_apply(const AlVal&, const AlVal&) { return {}; }\n";
-    false -> ""
-end ++ case maps:is_key("al_assert", Used) of
-    true -> "inline void al_assert(bool ok, const char* kind) { if (!ok) throw std::runtime_error(kind); }\n";
-    false -> ""
-end ++ case maps:is_key("al_error", Used) of
-    true -> "[[noreturn]] inline AlVal al_error(const AlVal& msg) { throw std::runtime_error(al_str(msg)); }\n";
-    false -> ""
-end ++ case maps:is_key("al_big_int", Used) of
-    true -> "inline AlVal al_big_int(const char* s) { return std::string(s); }\n";
-    false -> ""
-end ++ case maps:is_key("al_nan", Used) of
-    true -> "inline double al_nan() { return std::numeric_limits<double>::quiet_NaN(); }\n";
-    false -> ""
-end ++ case maps:is_key("al_inf", Used) of
-    true -> "inline double al_inf(double sign) { return sign * std::numeric_limits<double>::infinity(); }\n";
-    false -> ""
-end ++ case maps:is_key("al_catch_return", Used) of
-    true -> "template <typename F> inline AlVal al_catch_return(F&& fn) { try { return fn(); } catch (const AlVal& v) { return v; } }\n";
-    false -> ""
-end ++ case maps:is_key("al_return_val", Used) of
-    true -> "[[noreturn]] inline AlVal al_return_val(AlVal v) { throw v; }\n";
-    false -> ""
-end ++ case maps:is_key("al_future", Used) of
-    true -> "template <typename F> inline AlVal al_future(F&& fn) { return fn(); }\n";
-    false -> ""
-end ++ case maps:is_key("al_force", Used) of
-    true -> "inline AlVal al_force(AlVal f) { return f; }\n";
-    false -> ""
-end ++ case maps:is_key("al_recv", Used) of
-    true -> "inline AlVal al_recv() { return nullptr; }\n";
-    false -> ""
-end ++ case maps:is_key("al_recv_timeout", Used) of
-    true -> "inline AlVal al_recv_timeout(const AlVal&) { return nullptr; }\n";
-    false -> ""
-end ++ case maps:is_key("al_quasiquote", Used) of
-    true -> "inline AlVal al_quasiquote(AlVal x) { return x; }\n";
-    false -> ""
-end ++ case maps:is_key("al_unquote", Used) of
-    true -> "inline AlVal al_unquote(AlVal x) { return x; }\n";
-    false -> ""
-end ++ case maps:is_key("al_unquote_splice", Used) of
-    true -> "inline AlVal al_unquote_splice(AlVal x) { return x; }\n";
-    false -> ""
-end ++ case maps:is_key("al_values", Used) of
-    true -> ("inline AlVal al_values() { return {}; }\n" ++ "template <typename First, typename... Rest> inline std::decay_t<First> al_values(First&& first, Rest&&...) { return std::forward<First>(first); }\n");
-    false -> ""
-end ++ case maps:is_key("al_reverse", Used) of
-    true -> ("template <typename C> inline auto al_reverse(const C& xs) {\n" ++ "  using D = std::decay_t<C>;\n" ++ "  if constexpr (requires { xs.rbegin(); xs.rend(); } && !std::is_same_v<D, std::string>) return D(xs.rbegin(), xs.rend());\n" ++ "  else return AlVal(xs);\n" ++ "}\n");
-    false -> ""
-end ++ case maps:is_key("al_format_sexp", Used) of
-    true -> "inline std::string al_format_sexp(const AlVal&) { return {}; }\n";
-    false -> ""
-end ++ case maps:is_key("al_string_join", Used) of
-    true -> ("template <typename C> inline std::string al_string_join(const C& xs, const std::string& sep) {\n" ++ "  if constexpr (requires { xs.begin(); xs.end(); } && !std::is_same_v<std::decay_t<C>, std::string>) {\n" ++ "    std::string out; bool first = true;\n" ++ "    for (const auto& s : xs) { if (!first) out += sep; first = false; out += al_str(s); }\n" ++ "    return out;\n" ++ "  } else { (void)xs; (void)sep; return {}; }\n" ++ "}\n");
-    false -> ""
-end ++ case maps:is_key("al_string_downcase", Used) of
-    true -> ("inline std::string al_string_downcase(std::string s) {\n" ++ "  for (char& c : s) { if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32); }\n" ++ "  return s;\n" ++ "}\n");
-    false -> ""
-end ++ case maps:is_key("al_string_find", Used) of
-    true -> ("inline int64_t al_string_find(const std::string& s, const std::string& pat, int64_t start) {\n" ++ "  if (start < 0 || static_cast<std::size_t>(start) > s.size()) return -1;\n" ++ "  const auto pos = s.find(pat, static_cast<std::size_t>(start));\n" ++ "  return pos == std::string::npos ? -1 : static_cast<int64_t>(pos);\n" ++ "}\n");
-    false -> ""
-end ++ case maps:is_key("al_string_eq_at", Used) of
-    true -> ("inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string& pat) {\n" ++ "  if (pos < 0 || static_cast<std::size_t>(pos) + pat.size() > s.size()) return false;\n" ++ "  return s.compare(static_cast<std::size_t>(pos), pat.size(), pat) == 0;\n" ++ "}\n");
-    false -> ""
-end ++ case maps:is_key("al_string_ref", Used) of
-    true -> ("inline std::string al_string_ref(const std::string& s, int64_t idx) {\n" ++ "  const int64_t n = static_cast<int64_t>(s.size()), k = idx < 0 ? idx + n : idx;\n" ++ "  if (k < 0 || k >= n) throw std::out_of_range(\"al_string_ref\");\n" ++ "  return std::string(1, s[static_cast<std::size_t>(k)]);\n" ++ "}\n");
-    false -> ""
-end ++ case maps:is_key("al_sha256", Used) of
-    true -> "inline std::string al_sha256(const std::string&) { return std::string(32, '\\0'); }\n";
-    false -> ""
-end ++ case maps:is_key("al_hmac_sha256", Used) of
-    true -> "inline std::string al_hmac_sha256(const std::string&, const std::string&) { return std::string(32, '\\0'); }\n";
-    false -> ""
-end ++ case maps:is_key("al_print", Used) of
-    true -> "inline AlVal al_print(const AlVal&) { return nullptr; }\n";
-    false -> ""
-end ++ case maps:is_key("al_bytes_concat", Used) of
-    true -> ("template <typename C> inline std::string al_bytes_concat(const C& xs) {\n" ++ "  if constexpr (requires { xs.begin(); xs.end(); } && !std::is_same_v<std::decay_t<C>, std::string>) {\n" ++ "    std::string out; for (const auto& s : xs) out += al_str(s); return out;\n" ++ "  } else { (void)xs; return {}; }\n" ++ "}\n");
-    false -> ""
-end ++ case maps:is_key("al_bytes_byte", Used) of
-    true -> "inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<char>(b & 255)); }\n";
-    false -> ""
-end ++ case maps:is_key("al_bytes_find_byte", Used) of
-    true -> ("inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b) {\n" ++ "  if (start < 0 || static_cast<std::size_t>(start) >= s.size()) return -1;\n" ++ "  const auto pos = s.find(static_cast<char>(b & 255), static_cast<std::size_t>(start));\n" ++ "  return pos == std::string::npos ? -1 : static_cast<int64_t>(pos);\n" ++ "}\n");
-    false -> ""
-end ++ case maps:is_key("al_bytes_skip_ws", Used) of
-    true -> ("inline int64_t al_bytes_skip_ws(const std::string& s, int64_t i) {\n" ++ "  while (i >= 0 && static_cast<std::size_t>(i) < s.size()) {\n" ++ "    const unsigned char c = static_cast<unsigned char>(s[static_cast<std::size_t>(i)]);\n" ++ "    if (c == 32 || c == 9 || c == 10 || c == 13) ++i; else break;\n" ++ "  }\n" ++ "  return i;\n" ++ "}\n");
-    false -> ""
-end ++ case maps:is_key("al_bytes_scan_atom", Used) of
-    true -> ("inline int64_t al_bytes_scan_atom(const std::string& s, int64_t i) {\n" ++ "  while (i >= 0 && static_cast<std::size_t>(i) < s.size()) {\n" ++ "    const unsigned char c = static_cast<unsigned char>(s[static_cast<std::size_t>(i)]);\n" ++ "    if (c <= 32 || c == '(' || c == ')' || c == '\"' || c == ';') break;\n" ++ "    ++i;\n" ++ "  }\n" ++ "  return i;\n" ++ "}\n");
-    false -> ""
-end ++ case maps:is_key("al_bytes_u32_at", Used) of
-    true -> ("inline int64_t al_bytes_u32_at(const std::string& s, int64_t i) {\n" ++ "  if (i < 0 || static_cast<std::size_t>(i) + 4 > s.size()) return 0;\n" ++ "  const auto k = static_cast<std::size_t>(i);\n" ++ "  return static_cast<int64_t>(static_cast<uint32_t>(static_cast<unsigned char>(s[k])) |\n" ++ "    (static_cast<uint32_t>(static_cast<unsigned char>(s[k + 1])) << 8) |\n" ++ "    (static_cast<uint32_t>(static_cast<unsigned char>(s[k + 2])) << 16) |\n" ++ "    (static_cast<uint32_t>(static_cast<unsigned char>(s[k + 3])) << 24));\n" ++ "}\n");
-    false -> ""
-end ++ case maps:is_key("al_bytes_u32", Used) of
-    true -> "inline std::string al_bytes_u32(int64_t) { return std::string(4, '\\0'); }\n";
-    false -> ""
-end ++ case maps:is_key("al_bytes_u64", Used) of
-    true -> "inline std::string al_bytes_u64(int64_t) { return std::string(8, '\\0'); }\n";
-    false -> ""
-end ++ case maps:is_key("al_bytes_u16", Used) of
-    true -> "inline std::string al_bytes_u16(int64_t) { return std::string(2, '\\0'); }\n";
-    false -> ""
-end ++ case maps:is_key("al_bytes_i64", Used) of
-    true -> "inline std::string al_bytes_i64(int64_t) { return std::string(8, '\\0'); }\n";
-    false -> ""
-end ++ case maps:is_key("al_bytes_write_file", Used) of
-    true -> "inline AlVal al_bytes_write_file(const std::string&, const std::string&) { return nullptr; }\n";
-    false -> ""
-end ++ case maps:is_key("al_bytes_read_file", Used) of
-    true -> "inline std::string al_bytes_read_file(const std::string&) { return {}; }\n";
-    false -> ""
-end ++ case maps:is_key("al_try", Used) of
-    true -> "template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(fn())}; }\n";
-    false -> ""
-end ++ case maps:is_key("al_parse_lisp", Used) of
-    true -> "inline AlVal al_parse_lisp(const std::string&) { return {}; }\n";
-    false -> ""
-end ++ case maps:is_key("al_try_parse_lisp", Used) of
-    true -> "inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }\n";
-    false -> ""
-end ++ case maps:is_key("al_read_file", Used) of
-    true -> "inline std::string al_read_file(const std::string&) { return {}; }\n";
-    false -> ""
-end ++ case maps:is_key("al_write_file", Used) of
-    true -> "inline AlVal al_write_file(const std::string&, const std::string&) { return nullptr; }\n";
-    false -> ""
-end ++ case maps:is_key("al_write_stdout", Used) of
-    true -> "inline AlVal al_write_stdout(const std::string&) { return nullptr; }\n";
-    false -> ""
-end ++ case maps:is_key("al_write_stderr", Used) of
-    true -> "inline AlVal al_write_stderr(const std::string&) { return nullptr; }\n";
-    false -> ""
-end ++ case maps:is_key("al_print_err", Used) of
-    true -> "inline AlVal al_print_err(const AlVal&) { return nullptr; }\n";
-    false -> ""
-end ++ case maps:is_key("al_sys_exec", Used) of
-    true -> "inline std::vector<AlVal> al_sys_exec(const AlVal&, const std::string&) { return {}; }\n";
-    false -> ""
-end ++ case maps:is_key("al_sys_time_ns", Used) of
-    true -> "inline int64_t al_sys_time_ns() { return 0; }\n";
-    false -> ""
-end ++ case maps:is_key("al_sys_stat", Used) of
-    true -> "inline AlVal al_sys_stat(const std::string&) { return nullptr; }\n";
-    false -> ""
-end ++ case maps:is_key("al_sys_argv", Used) of
-    true -> "inline std::vector<std::string> al_sys_argv() { return {}; }\n";
-    false -> ""
-end ++ case maps:is_key("al_sys_env", Used) of
-    true -> "inline AlVal al_sys_env(const std::string&) { return nullptr; }\n";
-    false -> ""
-end ++ case maps:is_key("al_sys_mkdir", Used) of
-    true -> "inline int64_t al_sys_mkdir(const std::string&) { return 0; }\n";
-    false -> ""
-end ++ case maps:is_key("al_sys_unlink", Used) of
-    true -> "inline int64_t al_sys_unlink(const std::string&) { return 0; }\n";
-    false -> ""
-end ++ case maps:is_key("al_sys_rmdir", Used) of
-    true -> "inline int64_t al_sys_rmdir(const std::string&) { return 0; }\n";
-    false -> ""
-end ++ case maps:is_key("al_sys_exit", Used) of
-    true -> "[[noreturn]] inline void al_sys_exit(int64_t) { throw std::runtime_error(\"exit\"); }\n";
-    false -> ""
-end ++ case maps:is_key("al_sys_getpid", Used) of
-    true -> "inline int64_t al_sys_getpid() { return 0; }\n";
-    false -> ""
-end ++ case maps:is_key("al_sys_sleep_ms", Used) of
-    true -> "inline AlVal al_sys_sleep_ms(int64_t) { return nullptr; }\n";
-    false -> ""
-end ++ case maps:is_key("al_self", Used) of
-    true -> "inline AlPid<> al_self() { return 0; }\n";
-    false -> ""
-end ++ case maps:is_key("al_make_pid", Used) of
-    true -> "inline AlPid<> al_make_pid(int64_t, int64_t) { return 0; }\n";
-    false -> ""
-end ++ case maps:is_key("al_spawn", Used) of
-    true -> "template <typename... Args> inline AlPid<> al_spawn(Args&&...) { return 0; }\n";
-    false -> ""
-end ++ case maps:is_key("al_send", Used) of
-    true -> "inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }\n";
-    false -> ""
-end ++ case maps:is_key("al_monitor", Used) of
-    true -> "inline AlVal al_monitor(const AlVal&) { return nullptr; }\n";
-    false -> ""
-end ++ case maps:is_key("al_node_listen", Used) of
-    true -> "template <typename... Args> inline AlVal al_node_listen(Args&&...) { return nullptr; }\n";
-    false -> ""
-end ++ case maps:is_key("al_node_connect", Used) of
-    true -> "template <typename... Args> inline AlVal al_node_connect(Args&&...) { return nullptr; }\n";
-    false -> ""
-end ++ case maps:is_key("al_node_send", Used) of
-    true -> "template <typename... Args> inline AlVal al_node_send(Args&&...) { return nullptr; }\n";
-    false -> ""
-end ++ case maps:is_key("al_pmap", Used) of
-    true -> "inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }\n";
-    false -> ""
-end ++ case maps:is_key("al_pfold", Used) of
-    true -> "inline AlVal al_pfold(const AlVal&, const AlVal&, const AlVal&) { return {}; }\n";
-    false -> ""
-end ++ case maps:is_key("al_abs", Used) of
-    true -> "template <typename T> inline auto al_abs(const T& x) { if constexpr (std::is_floating_point_v<std::decay_t<T>>) return std::fabs(x); else { const int64_t v = al_int(x); return v < 0 ? static_cast<int64_t>(0ULL - static_cast<uint64_t>(v)) : v; } }\n";
-    false -> ""
-end ++ case maps:is_key("al_min", Used) of
-    true -> "template <typename A, typename B> inline auto al_min(const A& a, const B& b) { return a < b ? a : b; }\n";
-    false -> ""
-end ++ case maps:is_key("al_max", Used) of
-    true -> "template <typename A, typename B> inline auto al_max(const A& a, const B& b) { return a > b ? a : b; }\n";
-    false -> ""
-end ++ case maps:is_key("al_sqrt", Used) of
-    true -> "inline double al_sqrt(double x) { return std::sqrt(x); }\n";
-    false -> ""
-end ++ case maps:is_key("al_floor", Used) of
-    true -> "inline double al_floor(double x) { return std::floor(x); }\n";
-    false -> ""
-end ++ case maps:is_key("al_ceil", Used) of
-    true -> "inline double al_ceil(double x) { return std::ceil(x); }\n";
-    false -> ""
-end ++ case maps:is_key("al_round", Used) of
-    true -> "inline double al_round(double x) { return std::round(x); }\n";
-    false -> ""
-end ++ case maps:is_key("al_jit_call", Used) of
-    true -> "template <typename... Args> inline AlVal al_jit_call(Args&&...) { return {}; }\n";
-    false -> ""
-end ++ case maps:is_key("al_get_if", Used) of
-    true -> ("template <template <typename...> class V, typename T> struct al_is_spec_of : std::false_type {};\n" ++ "template <template <typename...> class V, typename... Args> struct al_is_spec_of<V, V<Args...>> : std::true_type {};\n" ++ "template <template <typename...> class V, typename... Alts> struct al_find_spec { using type = void; };\n" ++ "template <template <typename...> class V, typename Head, typename... Tail>\n" ++ "struct al_find_spec<V, Head, Tail...> {\n" ++ "  using type = std::conditional_t<al_is_spec_of<V, Head>::value, Head, typename al_find_spec<V, Tail...>::type>;\n" ++ "};\n" ++ "template <typename T, typename U> inline const T* al_get_if(const U& x) {\n" ++ "  using D = std::decay_t<U>;\n" ++ "  if constexpr (std::is_same_v<D, T>) return &x;\n" ++ "  else if constexpr (requires { std::get_if<T>(&x); }) return std::get_if<T>(&x);\n" ++ "  else if constexpr (requires { x.ptr; std::get_if<T>(x.ptr.get()); }) return x.ptr ? std::get_if<T>(x.ptr.get()) : nullptr;\n" ++ "  else if constexpr (requires { x.ptr; requires std::is_same_v<decltype(x.ptr), std::shared_ptr<T>>; }) return x.ptr.get();\n" ++ "  else if constexpr (requires { x.template try_as<T>(); }) return x.template try_as<T>();\n" ++ "  else { (void)x; return nullptr; }\n" ++ "}\n" ++ "template <template <typename...> class V, typename... Alts>\n" ++ "inline auto al_get_if(const std::variant<Alts...>& x) {\n" ++ "  using Match = typename al_find_spec<V, Alts...>::type;\n" ++ "  if constexpr (std::is_void_v<Match>) return static_cast<const V<>*>(nullptr);\n" ++ "  else return std::get_if<Match>(&x);\n" ++ "}\n" ++ "template <template <typename...> class V, typename U>\n" ++ "inline auto al_get_if(const U& x) {\n" ++ "  using D = std::decay_t<U>;\n" ++ "  if constexpr (al_is_spec_of<V, D>::value) return &x;\n" ++ "  else if constexpr (requires { x.ptr; al_get_if<V>(*x.ptr); }) {\n" ++ "    return x.ptr ? al_get_if<V>(*x.ptr) : static_cast<decltype(al_get_if<V>(*x.ptr))>(nullptr);\n" ++ "  } else if constexpr (requires { x.template try_as<V<>>(); }) return x.template try_as<V<>>();\n" ++ "  else { (void)x; return static_cast<const V<>*>(nullptr); }\n" ++ "}\n");
-    false -> ""
-end ++ case maps:is_key("al_is", Used) of
-    true -> ("template <typename T, typename U> inline bool al_is(const U& x) { return al_get_if<T>(x) != nullptr; }\n" ++ "template <template <typename...> class V, typename U> inline bool al_is(const U& x) { return al_get_if<V>(x) != nullptr; }\n");
-    false -> ""
-end).
+    xar_cge_m_prelude(
+        Used,
+        (("AlSym")("al_sym"))("struct AlSym {\n", "  std::string name;\n", "  bool operator==(const AlSym&) const = default;\n", "};\n", "template <> struct std::hash<AlSym> {\n", "  std::size_t operator()(const AlSym& s) const noexcept { return std::hash<std::string>{}(s.name); }\n", "};\n\n"),
+        ("AlPid")("template <typename M = void>\n", "struct AlPid {\n", "  int64_t id{};\n", "  AlPid() = default;\n", "  AlPid(int64_t v) : id(v) {}\n", "  template <typename U, std::enable_if_t<!std::is_same_v<U, M> && (std::is_void_v<U> || std::is_void_v<M>), int> = 0>\n", "  AlPid(const AlPid<U>& o) : id(o.id) {}\n", "  operator int64_t() const { return id; }\n", "  bool operator==(const AlPid&) const = default;\n", "};\n\n"),
+        (("AlBox")("al_unbox"))("template <typename T, typename U> struct al_box_accepts : std::is_same<T, U> {};\n", "template <typename... Alts, typename U>\n", "struct al_box_accepts<std::variant<Alts...>, U>\n", "  : std::bool_constant<std::is_same_v<std::variant<Alts...>, U> || (std::is_same_v<Alts, U> || ...)> {};\n", "template <typename T> struct AlBox {\n", "  std::shared_ptr<T> ptr;\n", "  AlBox() = default;\n", "  AlBox(std::nullptr_t) : ptr(nullptr) {}\n", "  AlBox(std::shared_ptr<T> p) : ptr(std::move(p)) {}\n", "  template <typename U, std::enable_if_t<al_box_accepts<T, std::decay_t<U>>::value, int> = 0>\n", "  AlBox(U&& v) : ptr(std::make_shared<T>(std::forward<U>(v))) {}\n", "  const T& operator*() const { return *ptr; }\n", "  T& operator*() { return *ptr; }\n", "  const T* operator->() const { return ptr.get(); }\n", "  T* operator->() { return ptr.get(); }\n", "  explicit operator bool() const { return ptr != nullptr; }\n", "  bool is_null() const { return ptr == nullptr; }\n", "  operator const T&() const { return *ptr; }\n", "};\n\n"),
+        ("AlVal")("struct AlVal {\n", "  enum class Kind : uint8_t { Nil, Bool, Int, F64, Str, Sym, Other } kind = Kind::Nil;\n", "  int64_t iv = 0;\n", "  double fv = 0.0;\n", "  std::string sv{};\n", "  AlVal() = default;\n", "  AlVal(std::nullptr_t) : kind(Kind::Nil) {}\n", "  AlVal(bool b) : kind(b ? Kind::Bool : Kind::Nil), iv(b ? 1 : 0) {}\n", "  template <typename T, std::enable_if_t<std::is_integral_v<std::decay_t<T>> && !std::is_same_v<std::decay_t<T>, bool>, int> = 0>\n", "  AlVal(T x) : kind(Kind::Int), iv(static_cast<int64_t>(x)) {}\n", "  template <typename T, std::enable_if_t<std::is_floating_point_v<std::decay_t<T>>, int> = 0>\n", "  AlVal(T x) : kind(Kind::F64), fv(static_cast<double>(x)) {}\n", "  AlVal(std::string s) : kind(Kind::Str), sv(std::move(s)) {}\n", "  AlVal(const char* s) : kind(s ? Kind::Str : Kind::Nil), sv(s ? s : \"\") {}\n", "  AlVal(const AlVal&) = default;\n", "  AlVal(AlVal&&) = default;\n", "  AlVal& operator=(const AlVal&) = default;\n", "  AlVal& operator=(AlVal&&) = default;\n", "  template <typename T, std::enable_if_t<\n", "    !std::is_same_v<std::decay_t<T>, AlVal> &&\n", "    !std::is_same_v<std::decay_t<T>, std::nullptr_t> &&\n", "    !std::is_same_v<std::decay_t<T>, bool> &&\n", "    !std::is_integral_v<std::decay_t<T>> &&\n", "    !std::is_floating_point_v<std::decay_t<T>> &&\n", "    !std::is_same_v<std::decay_t<T>, std::string> &&\n", "    !std::is_same_v<std::decay_t<T>, const char*> &&\n", "    !std::is_same_v<std::decay_t<T>, char*>, int> = 0>\n", "  AlVal(T&& x) : kind(Kind::Other) {\n", "    if constexpr (requires { x.name; requires std::is_same_v<std::decay_t<decltype(x.name)>, std::string>; }) {\n", "      kind = Kind::Sym; sv = x.name;\n", "    } else if constexpr (requires { x.has_value(); *x; }) {\n", "      if (x.has_value()) *this = AlVal(*x);\n", "      else kind = Kind::Nil;\n", "    } else { (void)x; }\n", "  }\n", "  bool is_null() const { return kind == Kind::Nil; }\n", "  bool is_int() const { return kind == Kind::Int; }\n", "  bool is_f64() const { return kind == Kind::F64; }\n", "  bool is_str() const { return kind == Kind::Str; }\n", "  bool is_sym() const { return kind == Kind::Sym; }\n", "  explicit operator bool() const { return !is_null(); }\n", "  operator int64_t() const { return kind == Kind::Int ? iv : (kind == Kind::F64 ? static_cast<int64_t>(fv) : 0); }\n", "  explicit operator double() const { return kind == Kind::F64 ? fv : (kind == Kind::Int ? static_cast<double>(iv) : 0.0); }\n", "  operator std::string() const { return sv; }\n", case (maps:is_key("AlSym", Used) orelse maps:is_key("al_sym", Used)) of
+            true -> "  operator AlSym() const { return AlSym{sv}; }\n";
+            false -> ""
+        end, "  template <typename T> operator std::vector<T>() const { return {}; }\n", "  template <typename K, typename V> operator std::unordered_map<K, V>() const { return {}; }\n", "  template <typename A, typename B> operator std::pair<A, B>() const { return {}; }\n", "  template <typename... Ts> operator std::tuple<Ts...>() const { return {}; }\n", "  template <typename T> const T* try_as() const { return nullptr; }\n", "  template <typename... Args> AlVal operator()(Args&&...) const { return {}; }\n", "  AlVal operator-() const {\n", "    if (kind == Kind::Int) return AlVal(static_cast<int64_t>(0ULL - static_cast<uint64_t>(iv)));\n", "    if (kind == Kind::F64) return AlVal(-fv);\n", "    return {};\n", "  }\n", "  AlVal operator~() const { return kind == Kind::Int ? AlVal(~iv) : AlVal{}; }\n", "  bool operator!() const { return is_null(); }\n", "  template <typename T> static constexpr bool is_mix_v = std::is_arithmetic_v<std::decay_t<T>> || std::is_same_v<std::decay_t<T>, std::nullptr_t> || std::is_same_v<std::decay_t<T>, std::string> || std::is_same_v<std::decay_t<T>, const char*>;\n", "  template <typename A, typename B> static constexpr bool is_mixed_pair_v = (std::is_same_v<std::decay_t<A>, AlVal> && is_mix_v<B>) || (is_mix_v<A> && std::is_same_v<std::decay_t<B>, AlVal>);\n", "  friend AlVal operator+(const AlVal& a, const AlVal& b) {\n", "    if (a.kind == Kind::Int && b.kind == Kind::Int) return AlVal(static_cast<int64_t>(static_cast<uint64_t>(a.iv) + static_cast<uint64_t>(b.iv)));\n", "    if (a.kind == Kind::F64 && b.kind == Kind::F64) return AlVal(a.fv + b.fv);\n", "    return {};\n", "  }\n", "  friend AlVal operator-(const AlVal& a, const AlVal& b) {\n", "    if (a.kind == Kind::Int && b.kind == Kind::Int) return AlVal(static_cast<int64_t>(static_cast<uint64_t>(a.iv) - static_cast<uint64_t>(b.iv)));\n", "    if (a.kind == Kind::F64 && b.kind == Kind::F64) return AlVal(a.fv - b.fv);\n", "    return {};\n", "  }\n", "  friend AlVal operator*(const AlVal& a, const AlVal& b) {\n", "    if (a.kind == Kind::Int && b.kind == Kind::Int) return AlVal(static_cast<int64_t>(static_cast<uint64_t>(a.iv) * static_cast<uint64_t>(b.iv)));\n", "    if (a.kind == Kind::F64 && b.kind == Kind::F64) return AlVal(a.fv * b.fv);\n", "    return {};\n", "  }\n", "  friend AlVal operator/(const AlVal& a, const AlVal& b) {\n", "    if (a.kind == Kind::F64 && b.kind == Kind::F64) return AlVal(a.fv / b.fv);\n", "    return {};\n", "  }\n", "  friend AlVal operator%(const AlVal&, const AlVal&) { return {}; }\n", "  friend AlVal operator<<(const AlVal&, const AlVal&) { return {}; }\n", "  friend AlVal operator>>(const AlVal&, const AlVal&) { return {}; }\n", "  friend AlVal operator&(const AlVal& a, const AlVal& b) { return (a.kind == Kind::Int && b.kind == Kind::Int) ? AlVal(a.iv & b.iv) : AlVal{}; }\n", "  friend AlVal operator|(const AlVal& a, const AlVal& b) { return (a.kind == Kind::Int && b.kind == Kind::Int) ? AlVal(a.iv | b.iv) : AlVal{}; }\n", "  friend AlVal operator^(const AlVal& a, const AlVal& b) { return (a.kind == Kind::Int && b.kind == Kind::Int) ? AlVal(a.iv ^ b.iv) : AlVal{}; }\n", "  friend bool operator==(const AlVal& a, const AlVal& b) {\n", "    if (a.kind != b.kind) return false;\n", "    switch (a.kind) {\n", "      case Kind::Nil: return true;\n", "      case Kind::Bool:\n", "      case Kind::Int: return a.iv == b.iv;\n", "      case Kind::F64: return a.fv == b.fv;\n", "      case Kind::Str:\n", "      case Kind::Sym: return a.sv == b.sv;\n", "      default: return false;\n", "    }\n", "  }\n", "  friend bool operator<(const AlVal& a, const AlVal& b) {\n", "    if (a.kind == Kind::Int && b.kind == Kind::Int) return a.iv < b.iv;\n", "    if (a.kind == Kind::F64 && b.kind == Kind::F64) return a.fv < b.fv;\n", "    return false;\n", "  }\n", "  friend bool operator<=(const AlVal& a, const AlVal& b) {\n", "    if (a.kind == Kind::Int && b.kind == Kind::Int) return a.iv <= b.iv;\n", "    if (a.kind == Kind::F64 && b.kind == Kind::F64) return a.fv <= b.fv;\n", "    return false;\n", "  }\n", "  friend bool operator>(const AlVal& a, const AlVal& b) { return b < a; }\n", "  friend bool operator>=(const AlVal& a, const AlVal& b) { return b <= a; }\n", "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend AlVal operator+(const A& a, const B& b) { return AlVal(a) + AlVal(b); }\n", "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend AlVal operator-(const A& a, const B& b) { return AlVal(a) - AlVal(b); }\n", "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend AlVal operator*(const A& a, const B& b) { return AlVal(a) * AlVal(b); }\n", "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend AlVal operator/(const A& a, const B& b) { return AlVal(a) / AlVal(b); }\n", "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend AlVal operator%(const A& a, const B& b) { return AlVal(a) % AlVal(b); }\n", "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend AlVal operator&(const A& a, const B& b) { return AlVal(a) & AlVal(b); }\n", "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend AlVal operator|(const A& a, const B& b) { return AlVal(a) | AlVal(b); }\n", "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend AlVal operator^(const A& a, const B& b) { return AlVal(a) ^ AlVal(b); }\n", "  template <typename A, typename B, std::enable_if_t<std::is_same_v<std::decay_t<A>, AlVal> && is_mix_v<B>, int> = 0> friend bool operator==(const A& a, const B& b) { return a == AlVal(b); }\n", "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend bool operator<(const A& a, const B& b) { return AlVal(a) < AlVal(b); }\n", "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend bool operator<=(const A& a, const B& b) { return AlVal(a) <= AlVal(b); }\n", "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend bool operator>(const A& a, const B& b) { return AlVal(b) < AlVal(a); }\n", "  template <typename A, typename B, std::enable_if_t<is_mixed_pair_v<A, B>, int> = 0> friend bool operator>=(const A& a, const B& b) { return AlVal(b) <= AlVal(a); }\n", "};\n", "template <> struct std::hash<AlVal> {\n", "  std::size_t operator()(const AlVal& v) const noexcept {\n", "    return std::hash<int64_t>{}(v.iv) ^ std::hash<std::string>{}(v.sv);\n", "  }\n", "};\n\n"),
+        ("AlPair")("struct AlPair {\n", "  AlVal head;\n", "  AlVal tail;\n", "  template <typename A, typename B>\n", "  operator std::pair<A, B>() const { return {static_cast<A>(head), static_cast<B>(tail)}; }\n", "};\n\n"),
+        ("AlMap")("using AlMap = std::unordered_map<AlVal, AlVal>;\n\n"),
+        ("al_sym")("inline AlSym al_sym(std::string s) { return AlSym{std::move(s)}; }\n"),
+        ("sexp")("template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }\n"),
+        ("al_list")("template <typename... Args> inline AlVal al_list(Args&&...) { return {}; }\n"),
+        ("al_is_null")("template <typename T> inline bool al_is_null(const T& x) {\n", "  using D = std::decay_t<T>;\n", "  if constexpr (std::is_same_v<D, std::nullptr_t>) { (void)x; return true; }\n", "  else if constexpr (std::is_same_v<D, bool>) return !x;\n", "  else if constexpr (requires { x.is_null(); }) return x.is_null();\n", "  else if constexpr (requires { x.has_value(); *x; }) return !x.has_value() || al_is_null(*x);\n", "  else if constexpr (requires { x.has_value(); }) return !x.has_value();\n", "  else if constexpr (std::is_pointer_v<std::remove_cv_t<std::remove_reference_t<T>>>) return x == nullptr;\n", "  else { (void)x; return false; }\n", "}\n"),
+        ("al_list_empty")("template <typename T> inline bool al_list_empty(const T& x) {\n", "  using D = std::decay_t<T>;\n", "  if constexpr (requires { x.has_value(); *x; }) return !x.has_value() || al_list_empty(*x);\n", "  else if constexpr (!std::is_same_v<D, std::string> &&\n", "                     requires { typename D::value_type; x.empty(); std::declval<D&>().push_back(std::declval<typename D::value_type>()); }) return x.empty();\n", "  else return al_is_null(x);\n", "}\n"),
+        ("al_truthy")("template <typename T> inline bool al_truthy(const T& x) { return !al_is_null(x); }\n"),
+        ("al_narrow")("template <typename R, typename T> inline R al_narrow(T&& x) {\n", "  using D = std::decay_t<T>;\n", "  if constexpr (std::is_same_v<D, R>) return static_cast<T&&>(x);\n", "  else if constexpr (std::is_same_v<D, std::nullptr_t>) { (void)x; return R{}; }\n", "  else if constexpr (requires { typename R::value_type; std::declval<const R&>().has_value(); *std::declval<const R&>(); }) {\n", "    if constexpr (requires { x.is_null(); }) return x.is_null() ? R{} : R(al_narrow<typename R::value_type>(static_cast<T&&>(x)));\n", "    else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? R(al_narrow<typename R::value_type>(*x)) : R{};\n", "    else return R(al_narrow<typename R::value_type>(static_cast<T&&>(x)));\n", "  } else if constexpr (requires { R(static_cast<T&&>(x)); }) return R(static_cast<T&&>(x));\n", "  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_narrow<R>(*x) : R{};\n", "  else if constexpr (!std::is_pointer_v<D> && requires { static_cast<bool>(x); *x; }) return static_cast<bool>(x) ? al_narrow<R>(*x) : R{};\n", "  else if constexpr (!std::is_same_v<R, std::string> && !std::is_same_v<D, std::string> &&\n", "                     requires { typename R::value_type; std::declval<R&>().push_back(std::declval<typename R::value_type>()); } &&\n", "                     requires { x.begin(); x.end(); x.size(); }) {\n", "    R out;\n", "    if constexpr (requires { out.reserve(x.size()); }) out.reserve(x.size());\n", "    for (const auto& e : x) out.push_back(al_narrow<typename R::value_type>(e));\n", "    return out;\n", "  } else { (void)x; return R{}; }\n", "}\n"),
+        ("al_and")("template <typename A, typename F> inline AlVal al_and(const A& a, F&& b) { return al_truthy(a) ? AlVal(b()) : AlVal(nullptr); }\n"),
+        ("al_or")("template <typename A, typename F> inline AlVal al_or(const A& a, F&& b) { return al_truthy(a) ? AlVal(a) : AlVal(b()); }\n"),
+        ("al_if")("template <typename F1, typename F2> inline auto al_if(bool c, F1&& a, F2&& b) {\n", "  using R1 = std::decay_t<std::invoke_result_t<F1>>;\n", "  using R2 = std::decay_t<std::invoke_result_t<F2>>;\n", "  if constexpr (std::is_same_v<R1, R2>) {\n", "    return c ? a() : b();\n", "  } else if constexpr ((std::is_same_v<R1, std::string> && !std::is_same_v<R2, std::nullptr_t> && std::is_convertible_v<R2, std::string_view>) ||\n", "                       (std::is_same_v<R2, std::string> && !std::is_same_v<R1, std::nullptr_t> && std::is_convertible_v<R1, std::string_view>)) {\n", "    return c ? std::string(a()) : std::string(b());\n", "  } else if constexpr (std::is_integral_v<R1> && !std::is_same_v<R1, bool> &&\n", "                       std::is_integral_v<R2> && !std::is_same_v<R2, bool>) {\n", "    return c ? static_cast<int64_t>(a()) : static_cast<int64_t>(b());\n", "  } else {\n", "    return c ? AlVal(a()) : AlVal(b());\n", "  }\n", "}\n"),
+        ("al_first_val")("template <typename T> struct al_is_tuple : std::false_type {};\n", "template <typename... Ts> struct al_is_tuple<std::tuple<Ts...>> : std::true_type {};\n", "template <typename T> inline auto al_first_val(T&& x) {\n", "  using D = std::decay_t<T>;\n", "  if constexpr (al_is_tuple<D>::value) {\n", "    if constexpr (std::tuple_size_v<D> > 0) return std::get<0>(std::forward<T>(x));\n", "    else return nullptr;\n", "  } else {\n", "    return std::forward<T>(x);\n", "  }\n", "}\n"),
+        ("al_unbox")("template <typename T> inline const T& al_unbox(const T& x) { return x; }\n", "template <typename... Alts> inline const std::variant<Alts...>& al_unbox(const AlBox<std::variant<Alts...>>& x) { return *x.ptr; }\n"),
+        (("al_shl")("al_shr", "al_fx_add", "al_fx_sub", "al_fx_mul", "al_fx_div", "al_fx_neg"))("inline int64_t al_fx_wrap(uint64_t u) { return static_cast<int64_t>(u << 3) >> 3; }\n"),
+        (("al_div")("al_fx_div"))("template <typename A, typename B> inline auto al_div(const A& a, const B& b) {\n", "  using DA = std::decay_t<A>; using DB = std::decay_t<B>;\n", "  if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {\n", "    return static_cast<double>(a) / static_cast<double>(b);\n", "  } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {\n", "    const int64_t x = static_cast<int64_t>(a), y = static_cast<int64_t>(b);\n", "    if (y == 0) throw std::runtime_error(\"division by zero\");\n", "    if (x == (-9223372036854775807LL - 1) && y == -1) return static_cast<int64_t>(-9223372036854775807LL - 1);\n", "    const int64_t q = x / y, r = x % y;\n", "    return (r != 0 && ((x < 0) != (y < 0))) ? (q - 1) : q;\n", "  } else { (void)a; (void)b; return AlVal{}; }\n", "}\n"),
+        ("al_fx_div")("template <typename A, typename B> inline auto al_fx_div(const A& a, const B& b) {\n", "  using DA = std::decay_t<A>; using DB = std::decay_t<B>;\n", "  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {\n", "    return al_fx_wrap(static_cast<uint64_t>(al_div(a, b)));\n", "  } else { return al_div(a, b); }\n", "}\n"),
+        ("al_mod")("template <typename A, typename B> inline auto al_mod(const A& a, const B& b) {\n", "  using DA = std::decay_t<A>; using DB = std::decay_t<B>;\n", "  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {\n", "    const int64_t x = static_cast<int64_t>(a), y = static_cast<int64_t>(b);\n", "    if (y == 0) throw std::runtime_error(\"modulo by zero\");\n", "    if (x == (-9223372036854775807LL - 1) && y == -1) return int64_t{0};\n", "    const int64_t m = x % y;\n", "    return (m != 0 && ((m < 0) != (y < 0))) ? (m + y) : m;\n", "  } else { (void)a; (void)b; return AlVal{}; }\n", "}\n"),
+        ("al_shl")("template <typename A, typename B> inline auto al_shl(const A& a, const B& b) {\n", "  using DA = std::decay_t<A>; using DB = std::decay_t<B>;\n", "  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {\n", "    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) << (static_cast<uint64_t>(static_cast<int64_t>(b)) & 63ULL));\n", "  } else { (void)a; (void)b; return AlVal{}; }\n", "}\n"),
+        ("al_shr")("template <typename A, typename B> inline auto al_shr(const A& a, const B& b) {\n", "  using DA = std::decay_t<A>; using DB = std::decay_t<B>;\n", "  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {\n", "    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a))) >> (static_cast<uint64_t>(static_cast<int64_t>(b)) & 63ULL);\n", "  } else { (void)a; (void)b; return AlVal{}; }\n", "}\n"),
+        ("al_fx_add")("template <typename A, typename B> inline auto al_fx_add(const A& a, const B& b) {\n", "  using DA = std::decay_t<A>; using DB = std::decay_t<B>;\n", "  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {\n", "    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) + static_cast<uint64_t>(static_cast<int64_t>(b)));\n", "  } else { return AlVal(a) + AlVal(b); }\n", "}\n"),
+        ("al_fx_sub")("template <typename A, typename B> inline auto al_fx_sub(const A& a, const B& b) {\n", "  using DA = std::decay_t<A>; using DB = std::decay_t<B>;\n", "  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {\n", "    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) - static_cast<uint64_t>(static_cast<int64_t>(b)));\n", "  } else { return AlVal(a) - AlVal(b); }\n", "}\n"),
+        ("al_fx_mul")("template <typename A, typename B> inline auto al_fx_mul(const A& a, const B& b) {\n", "  using DA = std::decay_t<A>; using DB = std::decay_t<B>;\n", "  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {\n", "    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) * static_cast<uint64_t>(static_cast<int64_t>(b)));\n", "  } else { return AlVal(a) * AlVal(b); }\n", "}\n"),
+        ("al_fx_neg")("template <typename A> inline auto al_fx_neg(const A& a) {\n", "  using DA = std::decay_t<A>;\n", "  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool>) {\n", "    return al_fx_wrap(0ULL - static_cast<uint64_t>(static_cast<int64_t>(a)));\n", "  } else if constexpr (std::is_floating_point_v<DA>) {\n", "    return -static_cast<double>(a);\n", "  } else { return -AlVal(a); }\n", "}\n"),
+        ("al_neg")("template <typename A> inline auto al_neg(const A& a) {\n", "  using DA = std::decay_t<A>;\n", "  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool>) {\n", "    return static_cast<int64_t>(0ULL - static_cast<uint64_t>(static_cast<int64_t>(a)));\n", "  } else if constexpr (std::is_floating_point_v<DA>) {\n", "    return -static_cast<double>(a);\n", "  } else { return -AlVal(a); }\n", "}\n"),
+        ("al_eq")("template <typename A, typename B> inline bool al_eq(const A& a, const B& b) {\n", "  using DA = std::decay_t<A>; using DB = std::decay_t<B>;\n", "  if constexpr (std::is_same_v<DA, std::nullptr_t> && std::is_same_v<DB, std::nullptr_t>) { (void)a; (void)b; return true; }\n", "  else if constexpr (std::is_same_v<DA, std::nullptr_t> || std::is_same_v<DB, std::nullptr_t>) {\n", "    if constexpr (std::is_same_v<DA, bool>) { (void)b; return !a; }\n", "    else if constexpr (std::is_same_v<DB, bool>) { (void)a; return !b; }\n", "    else if constexpr (requires { a.is_null(); }) { (void)b; return a.is_null(); }\n", "    else if constexpr (requires { b.is_null(); }) { (void)a; return b.is_null(); }\n", "    else if constexpr (requires { a.has_value(); }) { (void)b; return !a.has_value(); }\n", "    else if constexpr (requires { b.has_value(); }) { (void)a; return !b.has_value(); }\n", "    else { (void)a; (void)b; return false; }\n", "  } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;\n", "  else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);\n", "  else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) return static_cast<double>(a) == static_cast<double>(b);\n", "  else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) return std::string_view(a) == std::string_view(b);\n", "  else if constexpr (std::is_same_v<DA, DB> && requires { a == b; }) return a == b;\n", "  else if constexpr (std::is_same_v<DA, AlVal> || std::is_same_v<DB, AlVal>) return AlVal(a) == AlVal(b);\n", "  else { (void)a; (void)b; return false; }\n", "}\n"),
+        ("al_equal")("template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {\n", "  using DA = std::decay_t<A>; using DB = std::decay_t<B>;\n", "  if constexpr (std::is_same_v<DA, std::nullptr_t> && std::is_same_v<DB, std::nullptr_t>) { (void)a; (void)b; return true; }\n", "  else if constexpr (std::is_same_v<DA, std::nullptr_t> || std::is_same_v<DB, std::nullptr_t>) {\n", "    if constexpr (std::is_same_v<DA, bool>) { (void)b; return !a; }\n", "    else if constexpr (std::is_same_v<DB, bool>) { (void)a; return !b; }\n", "    else if constexpr (requires { a.is_null(); }) { (void)b; return a.is_null(); }\n", "    else if constexpr (requires { b.is_null(); }) { (void)a; return b.is_null(); }\n", "    else if constexpr (requires { a.has_value(); }) { (void)b; return !a.has_value(); }\n", "    else if constexpr (requires { b.has_value(); }) { (void)a; return !b.has_value(); }\n", "    else { (void)a; (void)b; return false; }\n", "  } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;\n", "  else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {\n", "    const double x = static_cast<double>(a), y = static_cast<double>(b);\n", "    return ((x != x) && (y != y)) || x == y;\n", "  } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {\n", "    return std::string_view(a) == std::string_view(b);\n", "  } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);\n", "  else if constexpr (std::is_same_v<DA, DB> && requires { a == b; }) return a == b;\n", "  else if constexpr (std::is_same_v<DA, AlVal> || std::is_same_v<DB, AlVal>) return AlVal(a) == AlVal(b);\n", "  else { (void)a; (void)b; return false; }\n", "}\n"),
+        ("al_cons")("template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {\n", "  using DT = std::decay_t<T>;\n", "  if constexpr (requires { t.begin(); t.end(); t.size(); typename DT::value_type; requires !std::is_same_v<DT, std::string>; }) {\n", "    using E = typename DT::value_type;\n", "    if constexpr (std::is_constructible_v<E, H>) {\n", "      DT r; r.reserve(t.size() + 1); r.push_back(E(std::forward<H>(h))); r.insert(r.end(), t.begin(), t.end()); return r;\n", "    } else if constexpr (requires { h.has_value(); *h; requires std::is_constructible_v<E, decltype(*h)>; }) {\n", "      DT r; r.reserve(t.size() + 1); r.push_back(h.has_value() ? E(*h) : E{}); r.insert(r.end(), t.begin(), t.end()); return r;\n", "    } else { return AlPair{AlVal(std::forward<H>(h)), AlVal(t)}; }\n", "  } else { return AlPair{AlVal(std::forward<H>(h)), AlVal(t)}; }\n", "}\n"),
+        ("al_head")("template <typename C> inline auto al_head(const C& xs) {\n", "  using D = std::decay_t<C>;\n", "  if constexpr (requires { xs.first; xs.second; }) return xs.first;\n", "  else if constexpr (requires { xs.head; }) return xs.head;\n", "  else if constexpr (requires { xs.front(); xs.empty(); } && !std::is_same_v<D, std::string>) return xs.empty() ? typename D::value_type{} : static_cast<typename D::value_type>(xs.front());\n", "  else { (void)xs; return AlVal{}; }\n", "}\n"),
+        ("al_tail")("template <typename C> inline auto al_tail(const C& xs) {\n", "  using D = std::decay_t<C>;\n", "  if constexpr (requires { xs.first; xs.second; }) return xs.second;\n", "  else if constexpr (requires { xs.tail; }) return xs.tail;\n", "  else if constexpr (requires { xs.begin(); xs.end(); xs.empty(); } && !std::is_same_v<D, std::string>) {\n", "    if (xs.empty()) return D{};\n", "    auto it = xs.begin(); ++it;\n", "    return D(it, xs.end());\n", "  } else { (void)xs; return AlVal{}; }\n", "}\n"),
+        ("al_list_head_or")("template <typename C, typename D> inline auto al_list_head_or(const C& xs, const D& d) {\n", "  using DC = std::decay_t<C>;\n", "  if constexpr (requires { xs.front(); xs.empty(); } && !std::is_same_v<DC, std::string>) {\n", "    using E = typename DC::value_type;\n", "    return xs.empty() ? static_cast<E>(d) : xs.front();\n", "  } else { (void)xs; return AlVal(d); }\n", "}\n"),
+        ("al_is_pair")("template <typename T> inline bool al_is_pair(const T& x) {\n", "  using D = std::decay_t<T>;\n", "  if constexpr (requires { x.head; x.tail; } || requires { x.first; x.second; }) { (void)x; return true; }\n", "  else if constexpr (requires { x.empty(); } && !std::is_same_v<D, std::string>) return !x.empty();\n", "  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_pair(*x);\n", "  else { (void)x; return false; }\n", "}\n"),
+        ("al_is_vec")("template <typename T> inline bool al_is_vec(const T& x) {\n", "  using D = std::decay_t<T>;\n", "  if constexpr (requires { x.size(); x.data(); } && !std::is_same_v<D, std::string>) { (void)x; return true; }\n", "  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_vec(*x);\n", "  else { (void)x; return false; }\n", "}\n"),
+        ("al_is_sym")("template <typename T> inline bool al_is_sym(const T& x) {\n", "  if constexpr (requires { x.is_sym(); }) return x.is_sym();\n", "  else if constexpr (requires { x.name; requires std::is_same_v<std::decay_t<decltype(x.name)>, std::string>; }) { (void)x; return true; }\n", "  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_sym(*x);\n", "  else { (void)x; return false; }\n", "}\n"),
+        ("al_is_str")("template <typename T> inline bool al_is_str(const T& x) {\n", "  using D = std::decay_t<T>;\n", "  if constexpr (std::is_same_v<D, std::string> || std::is_same_v<D, const char*> || std::is_same_v<D, std::string_view>) { (void)x; return true; }\n", "  else if constexpr (requires { x.is_str(); }) return x.is_str();\n", "  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_str(*x);\n", "  else { (void)x; return false; }\n", "}\n"),
+        ("al_is_int")("template <typename T> inline bool al_is_int(const T& x) {\n", "  using D = std::decay_t<T>;\n", "  if constexpr (std::is_integral_v<D> && !std::is_same_v<D, bool>) { (void)x; return true; }\n", "  else if constexpr (requires { x.is_int(); }) return x.is_int();\n", "  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_int(*x);\n", "  else { (void)x; return false; }\n", "}\n"),
+        ("al_is_f64")("template <typename T> inline bool al_is_f64(const T& x) {\n", "  using D = std::decay_t<T>;\n", "  if constexpr (std::is_floating_point_v<D>) { (void)x; return true; }\n", "  else if constexpr (requires { x.is_f64(); }) return x.is_f64();\n", "  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_f64(*x);\n", "  else { (void)x; return false; }\n", "}\n"),
+        ("al_is_map")("template <typename T> inline bool al_is_map(const T& x) {\n", "  if constexpr (requires { typename std::decay_t<T>::mapped_type; }) { (void)x; return true; }\n", "  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_map(*x);\n", "  else { (void)x; return false; }\n", "}\n"),
+        ("al_is_list")("template <typename T> inline bool al_is_list(const T& x) { return al_is_null(x) || al_is_pair(x); }\n"),
+        ("al_is_future")("template <typename T> inline bool al_is_future(const T&) { return false; }\n"),
+        ("al_is_pid")("template <typename T> inline bool al_is_pid(const T& x) { return al_is_int(x); }\n"),
+        ("al_is_fn")("template <typename T> inline bool al_is_fn(const T&) { return false; }\n"),
+        ("al_int")("template <typename T> inline int64_t al_int(const T& x) {\n", "  using D = std::decay_t<T>;\n", "  if constexpr (std::is_integral_v<D> && !std::is_same_v<D, bool>) return static_cast<int64_t>(x);\n", "  else if constexpr (std::is_floating_point_v<D>) return static_cast<int64_t>(x);\n", "  else if constexpr (std::is_same_v<D, AlVal>) return static_cast<int64_t>(x);\n", "  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_int(*x) : 0;\n", "  else { (void)x; return 0; }\n", "}\n"),
+        ("al_f64")("template <typename T> inline double al_f64(const T& x) {\n", "  using D = std::decay_t<T>;\n", "  if constexpr (std::is_arithmetic_v<D> && !std::is_same_v<D, bool>) return static_cast<double>(x);\n", "  else if constexpr (std::is_same_v<D, AlVal>) return static_cast<double>(x);\n", "  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_f64(*x) : 0.0;\n", "  else { (void)x; return 0.0; }\n", "}\n"),
+        ("al_str")("template <typename T> inline std::string al_str(const T& x) {\n", "  using D = std::decay_t<T>;\n", "  if constexpr (std::is_same_v<D, std::string>) return x;\n", "  else if constexpr (std::is_array_v<std::remove_reference_t<T>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<T>>>, char>) return std::string(x);\n", "  else if constexpr (std::is_same_v<D, const char*> || std::is_same_v<D, char*>) return x ? std::string(x) : std::string{};\n", "  else if constexpr (std::is_same_v<D, std::string_view>) return std::string(x);\n", "  else if constexpr (std::is_same_v<D, bool>) return x ? \"t\" : \"nil\";\n", "  else if constexpr (std::is_integral_v<D>) return std::to_string(static_cast<int64_t>(x));\n", "  else if constexpr (std::is_floating_point_v<D>) return std::to_string(static_cast<double>(x));\n", "  else if constexpr (requires { x.name; requires std::is_same_v<std::decay_t<decltype(x.name)>, std::string>; }) return x.name;\n", "  else if constexpr (std::is_same_v<D, AlVal>) return static_cast<std::string>(x);\n", "  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_str(*x) : std::string(\"nil\");\n", "  else { (void)x; return {}; }\n", "}\n"),
+        ("al_at")("template <typename C, typename I> inline auto al_at(const C& c, const I& idx) {\n", "  using D = std::decay_t<C>;\n", "  const int64_t raw = al_int(idx);\n", "  if constexpr (std::is_same_v<D, std::string> || std::is_same_v<D, std::string_view>) {\n", "    const int64_t n = static_cast<int64_t>(c.size());\n", "    const int64_t k = raw < 0 ? raw + n : raw;\n", "    if (k < 0 || k >= n) throw std::out_of_range(\"al_at\");\n", "    return static_cast<int64_t>(static_cast<unsigned char>(c[static_cast<std::size_t>(k)]));\n", "  } else if constexpr (requires { c.size(); c[std::size_t{0}]; typename D::value_type; }) {\n", "    const int64_t n = static_cast<int64_t>(c.size());\n", "    const int64_t k = raw < 0 ? raw + n : raw;\n", "    if (k < 0 || k >= n) throw std::out_of_range(\"al_at\");\n", "    return c[static_cast<std::size_t>(k)];\n", "  } else { (void)c; (void)raw; return AlVal{}; }\n", "}\n"),
+        ("al_at_c")("template <std::size_t I, typename C> inline auto al_at_c(const C& c) {\n", "  using D = std::decay_t<C>;\n", "  if constexpr (requires { std::tuple_size<D>::value; }) {\n", "    if constexpr (I < std::tuple_size_v<D>) return std::get<I>(c);\n", "    else return AlVal{};\n", "  } else { return al_at(c, static_cast<int64_t>(I)); }\n", "}\n"),
+        ("al_nth")("template <typename C, typename I> inline auto al_nth(const C& c, const I& i) { return al_at(c, i); }\n"),
+        ("al_vec_ref")("template <typename C, typename I> inline auto al_vec_ref(const C& c, const I& i) { return al_at(c, i); }\n"),
+        ("al_vec_get_or")("template <typename C, typename I, typename D> inline auto al_vec_get_or(const C& c, const I& idx, const D& d) {\n", "  using DC = std::decay_t<C>;\n", "  if constexpr (requires { c.size(); c[std::size_t{0}]; } && !std::is_same_v<DC, std::string>) {\n", "    using E = typename DC::value_type;\n", "    const int64_t n = static_cast<int64_t>(c.size()), raw = al_int(idx), k = raw < 0 ? raw + n : raw;\n", "    return (k >= 0 && k < n) ? c[static_cast<std::size_t>(k)] : static_cast<E>(d);\n", "  } else { (void)c; (void)idx; return AlVal(d); }\n", "}\n"),
+        ("al_vec_from_list")("template <typename C> inline auto al_vec_from_list(const C& xs) {\n", "  using D = std::decay_t<C>;\n", "  if constexpr (requires { xs.begin(); xs.end(); } && !std::is_same_v<D, std::string>) return xs;\n", "  else { (void)xs; return std::vector<AlVal>{}; }\n", "}\n"),
+        ("al_i64_vec_from_list")("template <typename C> inline std::vector<int64_t> al_i64_vec_from_list(const C&) { return {}; }\n"),
+        ("al_f64_vec_from_list")("template <typename C> inline std::vector<double> al_f64_vec_from_list(const C&) { return {}; }\n"),
+        ("al_f32_vec_from_list")("template <typename C> inline std::vector<float> al_f32_vec_from_list(const C&) { return {}; }\n"),
+        ("al_i32_vec_from_list")("template <typename C> inline std::vector<int32_t> al_i32_vec_from_list(const C&) { return {}; }\n"),
+        ("al_u8_vec_from_list")("template <typename C> inline std::vector<uint8_t> al_u8_vec_from_list(const C&) { return {}; }\n"),
+        ("al_vec_sum")("template <typename C> inline auto al_vec_sum(const C& xs) {\n", "  using D = std::decay_t<C>;\n", "  if constexpr (requires { xs.begin(); xs.end(); typename D::value_type; requires !std::is_same_v<D, std::string> && std::is_arithmetic_v<typename D::value_type>; }) {\n", "    using R = std::conditional_t<std::is_floating_point_v<typename D::value_type>, double, int64_t>;\n", "    R acc = 0; for (const auto& v : xs) acc += static_cast<R>(v); return acc;\n", "  } else { (void)xs; return int64_t{0}; }\n", "}\n"),
+        ("al_i32_vec_make")("inline std::vector<int32_t> al_i32_vec_make(int64_t n, int64_t v) { return std::vector<int32_t>(static_cast<std::size_t>(n > 0 ? n : 0), static_cast<int32_t>(v)); }\n"),
+        ("al_i64_vec_make")("inline std::vector<int64_t> al_i64_vec_make(int64_t n, int64_t v) { return std::vector<int64_t>(static_cast<std::size_t>(n > 0 ? n : 0), v); }\n"),
+        ("al_f64_vec_make")("inline std::vector<double> al_f64_vec_make(int64_t n, double v) { return std::vector<double>(static_cast<std::size_t>(n > 0 ? n : 0), v); }\n"),
+        ("al_f32_vec_make")("inline std::vector<float> al_f32_vec_make(int64_t n, double v) { return std::vector<float>(static_cast<std::size_t>(n > 0 ? n : 0), static_cast<float>(v)); }\n"),
+        ("al_u8_vec_make")("inline std::vector<uint8_t> al_u8_vec_make(int64_t n, int64_t v) { return std::vector<uint8_t>(static_cast<std::size_t>(n > 0 ? n : 0), static_cast<uint8_t>(v)); }\n"),
+        ("al_vec_make")("inline std::vector<AlVal> al_vec_make(int64_t n, AlVal v) { return std::vector<AlVal>(static_cast<std::size_t>(n > 0 ? n : 0), std::move(v)); }\n"),
+        ("al_vec_set")("template <typename C, typename I, typename V> inline C al_vec_set(C c, const I& idx, const V& v) {\n", "  if constexpr (requires { c.size(); c[std::size_t{0}]; typename C::value_type; }) {\n", "    using E = typename C::value_type;\n", "    const int64_t k = al_int(idx);\n", "    if (k >= 0 && k < static_cast<int64_t>(c.size())) {\n", "      if constexpr (std::is_integral_v<E> && !std::is_same_v<E, bool>) c[static_cast<std::size_t>(k)] = static_cast<E>(al_int(v));\n", "      else if constexpr (std::is_floating_point_v<E>) c[static_cast<std::size_t>(k)] = static_cast<E>(al_f64(v));\n", "      else c[static_cast<std::size_t>(k)] = static_cast<E>(v);\n", "    }\n", "  } else { (void)idx; (void)v; }\n", "  return c;\n", "}\n"),
+        ("al_vec_push")("template <typename C, typename V> inline C al_vec_push(C c, V&& v) {\n", "  if constexpr (requires { typename C::value_type; c.push_back(static_cast<typename C::value_type>(v)); }) c.push_back(static_cast<typename C::value_type>(std::forward<V>(v)));\n", "  else { (void)v; }\n", "  return c;\n", "}\n"),
+        ("al_vec_dot")("template <typename C> inline auto al_vec_dot(const C& a, const C& b) {\n", "  using E = typename std::decay_t<C>::value_type;\n", "  using R = std::conditional_t<std::is_floating_point_v<E>, double, int64_t>;\n", "  R acc = 0; const std::size_t n = a.size() < b.size() ? a.size() : b.size();\n", "  for (std::size_t i = 0; i < n; ++i) acc += static_cast<R>(a[i]) * static_cast<R>(b[i]);\n", "  return acc;\n", "}\n"),
+        ("al_u8_vec_find")("template <typename C> inline int64_t al_u8_vec_find(const C& v, int64_t byte_val, int64_t start) {\n", "  for (int64_t i = start < 0 ? 0 : start; i < static_cast<int64_t>(v.size()); ++i) {\n", "    if (static_cast<int64_t>(v[static_cast<std::size_t>(i)]) == byte_val) return i;\n", "  }\n", "  return -1;\n", "}\n"),
+        ("al_append")("template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {\n", "  if constexpr (requires { a.insert(a.end(), b.begin(), b.end()); }) a.insert(a.end(), b.begin(), b.end());\n", "  else { (void)b; }\n", "  return a;\n", "}\n"),
+        ("al_member")("template <typename X, typename C> inline bool al_member(const X& x, const C& xs) {\n", "  if constexpr (requires { xs.begin(); xs.end(); } && !std::is_same_v<std::decay_t<C>, std::string>) {\n", "    for (const auto& e : xs) { if (al_equal(x, e)) return true; }\n", "    return false;\n", "  } else { (void)x; (void)xs; return false; }\n", "}\n"),
+        ("al_assoc")("template <typename K, typename C> inline AlVal al_assoc(const K&, const C&) { return nullptr; }\n"),
+        ("al_len")("template <typename C> inline int64_t al_len(const C& c) {\n", "  using D = std::decay_t<C>;\n", "  if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());\n", "  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;\n", "  else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};\n", "  else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }\n", "  else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());\n", "  else if constexpr (std::is_same_v<D, const char*> || std::is_same_v<D, char*>) return c ? static_cast<int64_t>(std::string_view(c).size()) : 0;\n", "  else { (void)c; return 0; }\n", "}\n"),
+        ("al_sub")("template <typename C, typename I1, typename I2> inline auto al_sub(const C& c, const I1& a, const I2& b) {\n", "  using D = std::decay_t<C>;\n", "  const int64_t lo0 = al_int(a), hi0 = al_int(b);\n", "  if constexpr (std::is_same_v<D, std::string>) {\n", "    const int64_t n = static_cast<int64_t>(c.size());\n", "    const int64_t lo = lo0 < 0 ? 0 : (lo0 > n ? n : lo0);\n", "    const int64_t hi = hi0 < lo ? lo : (hi0 > n ? n : hi0);\n", "    return c.substr(static_cast<std::size_t>(lo), static_cast<std::size_t>(hi - lo));\n", "  } else if constexpr (requires { c.begin(); c.size(); }) {\n", "    const int64_t n = static_cast<int64_t>(c.size());\n", "    const int64_t lo = lo0 < 0 ? 0 : (lo0 > n ? n : lo0);\n", "    const int64_t hi = hi0 < lo ? lo : (hi0 > n ? n : hi0);\n", "    return D(c.begin() + lo, c.begin() + hi);\n", "  } else { (void)c; (void)lo0; (void)hi0; return AlVal{}; }\n", "}\n"),
+        ("al_cat")("template <typename... Args> inline std::string al_cat(const Args&... args) {\n", "  std::string out;\n", "  (out.append(al_str(args)), ...);\n", "  return out;\n", "}\n"),
+        ("al_get")("template <typename M, typename K> inline auto al_get(const M& m, const K& k) {\n", "  using DM = std::decay_t<M>;\n", "  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {\n", "    auto it = m.find(static_cast<typename DM::key_type>(k));\n", "    return it != m.end() ? it->second : typename DM::mapped_type{};\n", "  } else { (void)m; (void)k; return AlVal{}; }\n", "}\n"),
+        ("al_map_get_or")("template <typename M, typename K, typename D> inline auto al_map_get_or(const M& m, const K& k, const D& d) {\n", "  using DM = std::decay_t<M>;\n", "  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {\n", "    auto it = m.find(static_cast<typename DM::key_type>(k));\n", "    return it != m.end() ? it->second : static_cast<typename DM::mapped_type>(d);\n", "  } else { (void)m; (void)k; return AlVal(d); }\n", "}\n"),
+        ("al_put")("template <typename M, typename K, typename V> inline auto al_put(const M& m, const K& k, const V& v) {\n", "  using DM = std::decay_t<M>;\n", "  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {\n", "    DM r = m; r[static_cast<typename DM::key_type>(k)] = static_cast<typename DM::mapped_type>(v); return r;\n", "  } else if constexpr (requires { m.size(); m[std::size_t{0}]; typename DM::value_type; } && !std::is_same_v<DM, std::string>) {\n", "    DM r = m; const int64_t idx = al_int(k);\n", "    if (idx >= 0 && idx < static_cast<int64_t>(r.size())) r[static_cast<std::size_t>(idx)] = static_cast<typename DM::value_type>(v);\n", "    return r;\n", "  } else { (void)m; (void)k; (void)v; return AlMap{}; }\n", "}\n"),
+        ("al_has")("template <typename M, typename K> inline bool al_has(const M& m, const K& k) {\n", "  using DM = std::decay_t<M>;\n", "  if constexpr (requires { typename DM::key_type; m.find(static_cast<typename DM::key_type>(k)); }) {\n", "    return m.find(static_cast<typename DM::key_type>(k)) != m.end();\n", "  } else { (void)m; (void)k; return false; }\n", "}\n"),
+        ("al_del")("template <typename M, typename K> inline auto al_del(const M& m, const K& k) {\n", "  using DM = std::decay_t<M>;\n", "  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {\n", "    DM r = m; r.erase(static_cast<typename DM::key_type>(k)); return r;\n", "  } else { (void)m; (void)k; return AlMap{}; }\n", "}\n"),
+        ("al_map_keys")("template <typename M> inline auto al_map_keys(const M& m) {\n", "  using DM = std::decay_t<M>;\n", "  if constexpr (requires { typename DM::key_type; }) {\n", "    std::vector<typename DM::key_type> out; out.reserve(m.size());\n", "    for (const auto& kv : m) out.push_back(kv.first);\n", "    return out;\n", "  } else { (void)m; return std::vector<AlVal>{}; }\n", "}\n"),
+        ("al_map_vals")("template <typename M> inline auto al_map_vals(const M& m) {\n", "  using DM = std::decay_t<M>;\n", "  if constexpr (requires { typename DM::mapped_type; }) {\n", "    std::vector<typename DM::mapped_type> out; out.reserve(m.size());\n", "    for (const auto& kv : m) out.push_back(kv.second);\n", "    return out;\n", "  } else { (void)m; return std::vector<AlVal>{}; }\n", "}\n"),
+        ("al_apply")("inline AlVal al_apply(const AlVal&, const AlVal&) { return {}; }\n"),
+        ("al_assert")("inline void al_assert(bool ok, const char* kind) { if (!ok) throw std::runtime_error(kind); }\n"),
+        ("al_error")("[[noreturn]] inline AlVal al_error(const AlVal& msg) { throw std::runtime_error(al_str(msg)); }\n"),
+        ("al_big_int")("inline AlVal al_big_int(const char* s) { return std::string(s); }\n"),
+        ("al_nan")("inline double al_nan() { return std::numeric_limits<double>::quiet_NaN(); }\n"),
+        ("al_inf")("inline double al_inf(double sign) { return sign * std::numeric_limits<double>::infinity(); }\n"),
+        ("al_catch_return")("template <typename F> inline AlVal al_catch_return(F&& fn) { try { return fn(); } catch (const AlVal& v) { return v; } }\n"),
+        ("al_return_val")("[[noreturn]] inline AlVal al_return_val(AlVal v) { throw v; }\n"),
+        ("al_future")("template <typename F> inline AlVal al_future(F&& fn) { return fn(); }\n"),
+        ("al_force")("inline AlVal al_force(AlVal f) { return f; }\n"),
+        ("al_recv")("inline AlVal al_recv() { return nullptr; }\n"),
+        ("al_recv_timeout")("inline AlVal al_recv_timeout(const AlVal&) { return nullptr; }\n"),
+        ("al_quasiquote")("inline AlVal al_quasiquote(AlVal x) { return x; }\n"),
+        ("al_unquote")("inline AlVal al_unquote(AlVal x) { return x; }\n"),
+        ("al_unquote_splice")("inline AlVal al_unquote_splice(AlVal x) { return x; }\n"),
+        ("al_values")("inline AlVal al_values() { return {}; }\n", "template <typename First, typename... Rest> inline std::decay_t<First> al_values(First&& first, Rest&&...) { return std::forward<First>(first); }\n"),
+        ("al_reverse")("template <typename C> inline auto al_reverse(const C& xs) {\n", "  using D = std::decay_t<C>;\n", "  if constexpr (requires { xs.rbegin(); xs.rend(); } && !std::is_same_v<D, std::string>) return D(xs.rbegin(), xs.rend());\n", "  else return AlVal(xs);\n", "}\n"),
+        ("al_format_sexp")("inline std::string al_format_sexp(const AlVal&) { return {}; }\n"),
+        ("al_string_join")("template <typename C> inline std::string al_string_join(const C& xs, const std::string& sep) {\n", "  if constexpr (requires { xs.begin(); xs.end(); } && !std::is_same_v<std::decay_t<C>, std::string>) {\n", "    std::string out; bool first = true;\n", "    for (const auto& s : xs) { if (!first) out += sep; first = false; out += al_str(s); }\n", "    return out;\n", "  } else { (void)xs; (void)sep; return {}; }\n", "}\n"),
+        ("al_string_downcase")("inline std::string al_string_downcase(std::string s) {\n", "  for (char& c : s) { if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32); }\n", "  return s;\n", "}\n"),
+        ("al_string_find")("inline int64_t al_string_find(const std::string& s, const std::string& pat, int64_t start) {\n", "  if (start < 0 || static_cast<std::size_t>(start) > s.size()) return -1;\n", "  const auto pos = s.find(pat, static_cast<std::size_t>(start));\n", "  return pos == std::string::npos ? -1 : static_cast<int64_t>(pos);\n", "}\n"),
+        ("al_string_eq_at")("inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string& pat) {\n", "  if (pos < 0 || static_cast<std::size_t>(pos) + pat.size() > s.size()) return false;\n", "  return s.compare(static_cast<std::size_t>(pos), pat.size(), pat) == 0;\n", "}\n"),
+        ("al_string_ref")("inline std::string al_string_ref(const std::string& s, int64_t idx) {\n", "  const int64_t n = static_cast<int64_t>(s.size()), k = idx < 0 ? idx + n : idx;\n", "  if (k < 0 || k >= n) throw std::out_of_range(\"al_string_ref\");\n", "  return std::string(1, s[static_cast<std::size_t>(k)]);\n", "}\n"),
+        ("al_sha256")("inline std::string al_sha256(const std::string&) { return std::string(32, '\\0'); }\n"),
+        ("al_hmac_sha256")("inline std::string al_hmac_sha256(const std::string&, const std::string&) { return std::string(32, '\\0'); }\n"),
+        ("al_print")("inline AlVal al_print(const AlVal&) { return nullptr; }\n"),
+        ("al_bytes_concat")("template <typename C> inline std::string al_bytes_concat(const C& xs) {\n", "  if constexpr (requires { xs.begin(); xs.end(); } && !std::is_same_v<std::decay_t<C>, std::string>) {\n", "    std::string out; for (const auto& s : xs) out += al_str(s); return out;\n", "  } else { (void)xs; return {}; }\n", "}\n"),
+        ("al_bytes_byte")("inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<char>(b & 255)); }\n"),
+        ("al_bytes_find_byte")("inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b) {\n", "  if (start < 0 || static_cast<std::size_t>(start) >= s.size()) return -1;\n", "  const auto pos = s.find(static_cast<char>(b & 255), static_cast<std::size_t>(start));\n", "  return pos == std::string::npos ? -1 : static_cast<int64_t>(pos);\n", "}\n"),
+        ("al_bytes_skip_ws")("inline int64_t al_bytes_skip_ws(const std::string& s, int64_t i) {\n", "  while (i >= 0 && static_cast<std::size_t>(i) < s.size()) {\n", "    const unsigned char c = static_cast<unsigned char>(s[static_cast<std::size_t>(i)]);\n", "    if (c == 32 || c == 9 || c == 10 || c == 13) ++i; else break;\n", "  }\n", "  return i;\n", "}\n"),
+        ("al_bytes_scan_atom")("inline int64_t al_bytes_scan_atom(const std::string& s, int64_t i) {\n", "  while (i >= 0 && static_cast<std::size_t>(i) < s.size()) {\n", "    const unsigned char c = static_cast<unsigned char>(s[static_cast<std::size_t>(i)]);\n", "    if (c <= 32 || c == '(' || c == ')' || c == '\"' || c == ';') break;\n", "    ++i;\n", "  }\n", "  return i;\n", "}\n"),
+        ("al_bytes_u32_at")("inline int64_t al_bytes_u32_at(const std::string& s, int64_t i) {\n", "  if (i < 0 || static_cast<std::size_t>(i) + 4 > s.size()) return 0;\n", "  const auto k = static_cast<std::size_t>(i);\n", "  return static_cast<int64_t>(static_cast<uint32_t>(static_cast<unsigned char>(s[k])) |\n", "    (static_cast<uint32_t>(static_cast<unsigned char>(s[k + 1])) << 8) |\n", "    (static_cast<uint32_t>(static_cast<unsigned char>(s[k + 2])) << 16) |\n", "    (static_cast<uint32_t>(static_cast<unsigned char>(s[k + 3])) << 24));\n", "}\n"),
+        ("al_bytes_u32")("inline std::string al_bytes_u32(int64_t) { return std::string(4, '\\0'); }\n"),
+        ("al_bytes_u64")("inline std::string al_bytes_u64(int64_t) { return std::string(8, '\\0'); }\n"),
+        ("al_bytes_u16")("inline std::string al_bytes_u16(int64_t) { return std::string(2, '\\0'); }\n"),
+        ("al_bytes_i64")("inline std::string al_bytes_i64(int64_t) { return std::string(8, '\\0'); }\n"),
+        ("al_bytes_write_file")("inline AlVal al_bytes_write_file(const std::string&, const std::string&) { return nullptr; }\n"),
+        ("al_bytes_read_file")("inline std::string al_bytes_read_file(const std::string&) { return {}; }\n"),
+        ("al_try")("template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(fn())}; }\n"),
+        ("al_parse_lisp")("inline AlVal al_parse_lisp(const std::string&) { return {}; }\n"),
+        ("al_try_parse_lisp")("inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }\n"),
+        ("al_read_file")("inline std::string al_read_file(const std::string&) { return {}; }\n"),
+        ("al_write_file")("inline AlVal al_write_file(const std::string&, const std::string&) { return nullptr; }\n"),
+        ("al_write_stdout")("inline AlVal al_write_stdout(const std::string&) { return nullptr; }\n"),
+        ("al_write_stderr")("inline AlVal al_write_stderr(const std::string&) { return nullptr; }\n"),
+        ("al_print_err")("inline AlVal al_print_err(const AlVal&) { return nullptr; }\n"),
+        ("al_sys_exec")("inline std::vector<AlVal> al_sys_exec(const AlVal&, const std::string&) { return {}; }\n"),
+        ("al_sys_time_ns")("inline int64_t al_sys_time_ns() { return 0; }\n"),
+        ("al_sys_stat")("inline AlVal al_sys_stat(const std::string&) { return nullptr; }\n"),
+        ("al_sys_argv")("inline std::vector<std::string> al_sys_argv() { return {}; }\n"),
+        ("al_sys_env")("inline AlVal al_sys_env(const std::string&) { return nullptr; }\n"),
+        ("al_sys_mkdir")("inline int64_t al_sys_mkdir(const std::string&) { return 0; }\n"),
+        ("al_sys_unlink")("inline int64_t al_sys_unlink(const std::string&) { return 0; }\n"),
+        ("al_sys_rmdir")("inline int64_t al_sys_rmdir(const std::string&) { return 0; }\n"),
+        ("al_sys_exit")("[[noreturn]] inline void al_sys_exit(int64_t) { throw std::runtime_error(\"exit\"); }\n"),
+        ("al_sys_getpid")("inline int64_t al_sys_getpid() { return 0; }\n"),
+        ("al_sys_sleep_ms")("inline AlVal al_sys_sleep_ms(int64_t) { return nullptr; }\n"),
+        ("al_self")("inline AlPid<> al_self() { return 0; }\n"),
+        ("al_make_pid")("inline AlPid<> al_make_pid(int64_t, int64_t) { return 0; }\n"),
+        ("al_spawn")("template <typename... Args> inline AlPid<> al_spawn(Args&&...) { return 0; }\n"),
+        ("al_send")("inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }\n"),
+        ("al_monitor")("inline AlVal al_monitor(const AlVal&) { return nullptr; }\n"),
+        ("al_node_listen")("template <typename... Args> inline AlVal al_node_listen(Args&&...) { return nullptr; }\n"),
+        ("al_node_connect")("template <typename... Args> inline AlVal al_node_connect(Args&&...) { return nullptr; }\n"),
+        ("al_node_send")("template <typename... Args> inline AlVal al_node_send(Args&&...) { return nullptr; }\n"),
+        ("al_pmap")("inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }\n"),
+        ("al_pfold")("inline AlVal al_pfold(const AlVal&, const AlVal&, const AlVal&) { return {}; }\n"),
+        ("al_abs")("template <typename T> inline auto al_abs(const T& x) { if constexpr (std::is_floating_point_v<std::decay_t<T>>) return std::fabs(x); else { const int64_t v = al_int(x); return v < 0 ? static_cast<int64_t>(0ULL - static_cast<uint64_t>(v)) : v; } }\n"),
+        ("al_min")("template <typename A, typename B> inline auto al_min(const A& a, const B& b) { return a < b ? a : b; }\n"),
+        ("al_max")("template <typename A, typename B> inline auto al_max(const A& a, const B& b) { return a > b ? a : b; }\n"),
+        ("al_sqrt")("inline double al_sqrt(double x) { return std::sqrt(x); }\n"),
+        ("al_floor")("inline double al_floor(double x) { return std::floor(x); }\n"),
+        ("al_ceil")("inline double al_ceil(double x) { return std::ceil(x); }\n"),
+        ("al_round")("inline double al_round(double x) { return std::round(x); }\n"),
+        ("al_jit_call")("template <typename... Args> inline AlVal al_jit_call(Args&&...) { return {}; }\n"),
+        ("al_get_if")("template <template <typename...> class V, typename T> struct al_is_spec_of : std::false_type {};\n", "template <template <typename...> class V, typename... Args> struct al_is_spec_of<V, V<Args...>> : std::true_type {};\n", "template <template <typename...> class V, typename... Alts> struct al_find_spec { using type = void; };\n", "template <template <typename...> class V, typename Head, typename... Tail>\n", "struct al_find_spec<V, Head, Tail...> {\n", "  using type = std::conditional_t<al_is_spec_of<V, Head>::value, Head, typename al_find_spec<V, Tail...>::type>;\n", "};\n", "template <typename T, typename U> inline const T* al_get_if(const U& x) {\n", "  using D = std::decay_t<U>;\n", "  if constexpr (std::is_same_v<D, T>) return &x;\n", "  else if constexpr (requires { std::get_if<T>(&x); }) return std::get_if<T>(&x);\n", "  else if constexpr (requires { x.ptr; std::get_if<T>(x.ptr.get()); }) return x.ptr ? std::get_if<T>(x.ptr.get()) : nullptr;\n", "  else if constexpr (requires { x.ptr; requires std::is_same_v<decltype(x.ptr), std::shared_ptr<T>>; }) return x.ptr.get();\n", "  else if constexpr (requires { x.template try_as<T>(); }) return x.template try_as<T>();\n", "  else { (void)x; return nullptr; }\n", "}\n", "template <template <typename...> class V, typename... Alts>\n", "inline auto al_get_if(const std::variant<Alts...>& x) {\n", "  using Match = typename al_find_spec<V, Alts...>::type;\n", "  if constexpr (std::is_void_v<Match>) return static_cast<const V<>*>(nullptr);\n", "  else return std::get_if<Match>(&x);\n", "}\n", "template <template <typename...> class V, typename U>\n", "inline auto al_get_if(const U& x) {\n", "  using D = std::decay_t<U>;\n", "  if constexpr (al_is_spec_of<V, D>::value) return &x;\n", "  else if constexpr (requires { x.ptr; al_get_if<V>(*x.ptr); }) {\n", "    return x.ptr ? al_get_if<V>(*x.ptr) : static_cast<decltype(al_get_if<V>(*x.ptr))>(nullptr);\n", "  } else if constexpr (requires { x.template try_as<V<>>(); }) return x.template try_as<V<>>();\n", "  else { (void)x; return static_cast<const V<>*>(nullptr); }\n", "}\n"),
+        ("al_is")("template <typename T, typename U> inline bool al_is(const U& x) { return al_get_if<T>(x) != nullptr; }\n", "template <template <typename...> class V, typename U> inline bool al_is(const U& x) { return al_get_if<V>(x) != nullptr; }\n")
+    ).
 
 %% Test whether byte `c` is a C++ identifier character (`[A-Za-z0-9_]`).
 xar_cpp_ident_byte_p(C) ->
@@ -9884,12 +8547,7 @@ xar_cpp_prescan_struct_accs(ModPfx, Slow, Fields, BoxSet, Kw, Stbl) ->
                 false -> (ModPfx ++ "/" ++ Slow ++ "-" ++ Flow)
             end,
             Cfld = xar_cpp_sanitize_ident(Fraw, Kw),
-            Accs0 = maps:get("__cpp_accs", Stbl, nil),
-            Accs1 = al_put(case (Accs0 =:= nil orelse Accs0 =:= []) of
-    true -> #{};
-    false -> Accs0
-end, Akey, Cfld),
-            S1 = al_put(Stbl, "__cpp_accs", Accs1),
+            S1 = xar_cpp_put_in(Stbl, "__cpp_accs", Akey, Cfld),
             IsBx = case al_truthy(HasTy) of
                 true ->
                     case (not (BoxSet =:= nil orelse BoxSet =:= [])) of
@@ -9922,24 +8580,24 @@ end, Akey, Cfld),
                 false -> nil
             end,
             S2 = case al_truthy(IsBx) of
-                true ->
-                    Bx0 = maps:get("__cpp_acc_boxed", S1, nil),
-                    al_put(S1, "__cpp_acc_boxed", al_put(case (Bx0 =:= nil orelse Bx0 =:= []) of
-    true -> #{};
-    false -> Bx0
-end, Akey, true));
+                true -> xar_cpp_put_in(S1, "__cpp_acc_boxed", Akey, true);
                 false -> S1
             end,
             xar_cpp_prescan_struct_accs(ModPfx, Slow, al_cdr(Fields), BoxSet, Kw, S2)
     end.
 
+%% Set `key` to `val` in the nested prescan table `stbl[tbl]`, creating that table on first use.
+% local
+xar_cpp_put_in(Stbl, Tbl, Key, Val) ->
+    M0 = maps:get(Tbl, Stbl, nil),
+    al_put(Stbl, Tbl, al_put(case (M0 =:= nil orelse M0 =:= []) of
+    true -> #{};
+    false -> M0
+end, Key, Val)).
+
 %% Register a qualified predicate entry `(cons mod-pfx pshort)` under `pkey` in `stbl["__cpp_preds"]`.
 xar_cpp_put_pred(Pkey, ModPfx, Pshort, Stbl) ->
-    Pm0 = maps:get("__cpp_preds", Stbl, nil),
-    al_put(Stbl, "__cpp_preds", al_put(case (Pm0 =:= nil orelse Pm0 =:= []) of
-    true -> #{};
-    false -> Pm0
-end, Pkey, al_cons(ModPfx, Pshort))).
+    xar_cpp_put_in(Stbl, "__cpp_preds", Pkey, al_cons(ModPfx, Pshort)).
 
 %% Collect lowercased names of all `struct`/`defstruct`/`data`/`deftype` declared in a scope for boxed-accessor prescan.
 xar_cpp_prescan_scope_types(Forms, Acc) ->
@@ -10143,12 +8801,7 @@ xar_cpp_prescan_extras_loop(Forms, ModPfx, Kw, Stbl, Cases, ScopeTys, DefinedTys
                                         end,
                                         S1_4 = case (Ptys =:= nil orelse Ptys =:= []) of
                                             true -> Stbl;
-                                            false ->
-                                                Pm0 = maps:get("__cpp_fn_ptys", Stbl, nil),
-                                                al_put(Stbl, "__cpp_fn_ptys", al_put(case (Pm0 =:= nil orelse Pm0 =:= []) of
-    true -> #{};
-    false -> Pm0
-end, Fkey, al_vec([ModPfx, Vtpset, Ptys])))
+                                            false -> xar_cpp_put_in(Stbl, "__cpp_fn_ptys", Fkey, al_vec([ModPfx, Vtpset, Ptys]))
                                         end,
                                         {values, HasRet, RawRet, _Hc, _Cs, _Rq, _En, _Dc, _Body} = xar_split_defun_parts_ev(Rest, Evset),
                                         IsBool = case al_truthy(HasRet) of
@@ -10177,30 +8830,15 @@ end, Fkey, al_vec([ModPfx, Vtpset, Ptys])))
                                             false -> nil
                                         end,
                                         S2_1 = case al_truthy(IsBool) of
-                                            true ->
-                                                Bm0 = maps:get("__cpp_fn_bool", S1_4, nil),
-                                                al_put(S1_4, "__cpp_fn_bool", al_put(case (Bm0 =:= nil orelse Bm0 =:= []) of
-    true -> #{};
-    false -> Bm0
-end, Fkey, true));
+                                            true -> xar_cpp_put_in(S1_4, "__cpp_fn_bool", Fkey, true);
                                             false -> S1_4
                                         end,
                                         S3 = case al_truthy(IsOpt) of
-                                            true ->
-                                                Om0 = maps:get("__cpp_fn_opt", S2_1, nil),
-                                                al_put(S2_1, "__cpp_fn_opt", al_put(case (Om0 =:= nil orelse Om0 =:= []) of
-    true -> #{};
-    false -> Om0
-end, Fkey, true));
+                                            true -> xar_cpp_put_in(S2_1, "__cpp_fn_opt", Fkey, true);
                                             false -> S2_1
                                         end,
                                         S4 = case al_truthy(IsLst) of
-                                            true ->
-                                                Lm0 = maps:get("__cpp_fn_list", S3, nil),
-                                                al_put(S3, "__cpp_fn_list", al_put(case (Lm0 =:= nil orelse Lm0 =:= []) of
-    true -> #{};
-    false -> Lm0
-end, Fkey, true));
+                                            true -> xar_cpp_put_in(S3, "__cpp_fn_list", Fkey, true);
                                             false -> S3
                                         end,
                                         xar_cpp_prescan_extras_loop(Rem, ModPfx, Kw, S4, Cases, ScopeTys, DefinedTys);

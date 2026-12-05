@@ -185,184 +185,80 @@ export namespace acr_swim {
     return makeSwimprobe(sym("idle"), 0n, "", null, 0n);
   }
 
-  /** Copy of st with a new membership map. */
+  /** Emit one SwimState construction, copying all fields not explicitly replaced by an update. */
+  // macro
+  export function swimCopyState(st: unknown, ...updates: readonly unknown[]): unknown {
+    const fieldValue = ((self, field, xs) => {
+      if ((xs === null)) {
+        return tail(field);
+      } else if (al_eq(head(field), head(head(xs)))) {
+        return head(tail(head(xs)));
+      } else {
+        return self(self, field, tail(xs));
+      }
+    });
+    const fields = ((self, xs, acc) => {
+      if ((xs === null)) {
+        return reverse(acc);
+      } else {
+        return self(self, tail(xs), cons(fieldValue(fieldValue, head(xs), updates), acc));
+      }
+    });
+    return [sym("make-swimstate"), ...(fields(fields, [[sym("id"), sym("swimstate-id"), st], [sym("me"), sym("swimstate-me"), st], [sym("cfg"), sym("swimstate-cfg"), st], [sym("incarnation"), sym("swimstate-incarnation"), st], [sym("members"), sym("swimstate-members"), st], [sym("crdts"), sym("swimstate-crdts"), st], [sym("probe"), sym("swimstate-probe"), st], [sym("next-seq"), sym("swimstate-next-seq"), st], [sym("next-probe-ns"), sym("swimstate-next-probe-ns"), st], [sym("rng"), sym("swimstate-rng"), st], [sym("relays"), sym("swimstate-relays"), st], [sym("next-tick-ns"), sym("swimstate-next-tick-ns"), st], [sym("probe-cursor"), sym("swimstate-probe-cursor"), st]], null))];
+  }
+
+  /** Replace the membership map without changing other state. */
   // local
   function withMembers(st: SwimState, m: ReadonlyMap<string, SwimMember>): SwimState {
-    return makeSwimstate(
-      swimstateId(st),
-      swimstateMe(st),
-      swimstateCfg(st),
-      swimstateIncarnation(st),
-      m,
-      swimstateCrdts(st),
-      swimstateProbe(st),
-      swimstateNextSeq(st),
-      swimstateNextProbeNs(st),
-      swimstateRng(st),
-      swimstateRelays(st),
-      swimstateNextTickNs(st),
-      swimstateProbeCursor(st)
-    );
+    return swimCopyState(st, members(m));
   }
 
-  /** Copy of st with a new incarnation and membership map (self-refutation). */
+  /** Commit the new incarnation and membership map together during self-refutation. */
   // local
   function withIncMembers(st: SwimState, inc: bigint, m: ReadonlyMap<string, SwimMember>): SwimState {
-    return makeSwimstate(
-      swimstateId(st),
-      swimstateMe(st),
-      swimstateCfg(st),
-      inc,
-      m,
-      swimstateCrdts(st),
-      swimstateProbe(st),
-      swimstateNextSeq(st),
-      swimstateNextProbeNs(st),
-      swimstateRng(st),
-      swimstateRelays(st),
-      swimstateNextTickNs(st),
-      swimstateProbeCursor(st)
-    );
+    return swimCopyState(st, incarnation(inc), members(m));
   }
 
-  /** Copy of st with a new CRDT map. */
+  /** Replace the local CRDT map after a gossip merge or update. */
   // local
   function withCrdts(st: SwimState, cm: ReadonlyMap<string, crdt.Crdtval>): SwimState {
-    return makeSwimstate(
-      swimstateId(st),
-      swimstateMe(st),
-      swimstateCfg(st),
-      swimstateIncarnation(st),
-      swimstateMembers(st),
-      cm,
-      swimstateProbe(st),
-      swimstateNextSeq(st),
-      swimstateNextProbeNs(st),
-      swimstateRng(st),
-      swimstateRelays(st),
-      swimstateNextTickNs(st),
-      swimstateProbeCursor(st)
-    );
+    return swimCopyState(st, crdts(cm));
   }
 
-  /** Copy of st with a new probe record. */
+  /** Replace the outstanding probe record. */
   // local
   function withProbe(st: SwimState, pr: SwimProbe): SwimState {
-    return makeSwimstate(
-      swimstateId(st),
-      swimstateMe(st),
-      swimstateCfg(st),
-      swimstateIncarnation(st),
-      swimstateMembers(st),
-      swimstateCrdts(st),
-      pr,
-      swimstateNextSeq(st),
-      swimstateNextProbeNs(st),
-      swimstateRng(st),
-      swimstateRelays(st),
-      swimstateNextTickNs(st),
-      swimstateProbeCursor(st)
-    );
+    return swimCopyState(st, probe(pr));
   }
 
-  /** Copy of st with a new PRNG state. */
+  /** Advance the stored PRNG state. */
   // local
   function withRng(st: SwimState, rng: bigint): SwimState {
-    return makeSwimstate(
-      swimstateId(st),
-      swimstateMe(st),
-      swimstateCfg(st),
-      swimstateIncarnation(st),
-      swimstateMembers(st),
-      swimstateCrdts(st),
-      swimstateProbe(st),
-      swimstateNextSeq(st),
-      swimstateNextProbeNs(st),
-      rng,
-      swimstateRelays(st),
-      swimstateNextTickNs(st),
-      swimstateProbeCursor(st)
-    );
+    return swimCopyState(st, rng(rng));
   }
 
-  /** Copy of st with a new relay table. */
+  /** Replace the outstanding ping-req relays. */
   // local
   function withRelays(st: SwimState, rs: readonly SwimRelay[]): SwimState {
-    return makeSwimstate(
-      swimstateId(st),
-      swimstateMe(st),
-      swimstateCfg(st),
-      swimstateIncarnation(st),
-      swimstateMembers(st),
-      swimstateCrdts(st),
-      swimstateProbe(st),
-      swimstateNextSeq(st),
-      swimstateNextProbeNs(st),
-      swimstateRng(st),
-      rs,
-      swimstateNextTickNs(st),
-      swimstateProbeCursor(st)
-    );
+    return swimCopyState(st, relays(rs));
   }
 
-  /** Copy of st with new probe, sequence counter, next-probe deadline and PRNG state. */
+  /** Record the probe, next sequence and deadline, and PRNG state for a new round. */
   // local
   function withProbeRound(st: SwimState, pr: SwimProbe, seq: bigint, nextP: bigint, rng: bigint): SwimState {
-    return makeSwimstate(
-      swimstateId(st),
-      swimstateMe(st),
-      swimstateCfg(st),
-      swimstateIncarnation(st),
-      swimstateMembers(st),
-      swimstateCrdts(st),
-      pr,
-      seq,
-      nextP,
-      rng,
-      swimstateRelays(st),
-      swimstateNextTickNs(st),
-      swimstateProbeCursor(st)
-    );
+    return swimCopyState(st, probe(pr), nextSeq(seq), nextProbeNs(nextP), rng(rng));
   }
 
-  /** Copy of st with a new round-robin probe cursor (id of the last probed member). */
+  /** Advance the round-robin probe cursor to the last probed member. */
   // local
   function withCursor(st: SwimState, c: string): SwimState {
-    return makeSwimstate(
-      swimstateId(st),
-      swimstateMe(st),
-      swimstateCfg(st),
-      swimstateIncarnation(st),
-      swimstateMembers(st),
-      swimstateCrdts(st),
-      swimstateProbe(st),
-      swimstateNextSeq(st),
-      swimstateNextProbeNs(st),
-      swimstateRng(st),
-      swimstateRelays(st),
-      swimstateNextTickNs(st),
-      c
-    );
+    return swimCopyState(st, probeCursor(c));
   }
 
-  /** Copy of st with a new monotonic next-tick deadline. */
+  /** Set the monotonic deadline for the next tick. */
   // local
   function withNextTick(st: SwimState, tNs: bigint): SwimState {
-    return makeSwimstate(
-      swimstateId(st),
-      swimstateMe(st),
-      swimstateCfg(st),
-      swimstateIncarnation(st),
-      swimstateMembers(st),
-      swimstateCrdts(st),
-      swimstateProbe(st),
-      swimstateNextSeq(st),
-      swimstateNextProbeNs(st),
-      swimstateRng(st),
-      swimstateRelays(st),
-      tNs,
-      swimstateProbeCursor(st)
-    );
+    return swimCopyState(st, nextTickNs(tNs));
   }
 
   /**
