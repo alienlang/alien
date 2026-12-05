@@ -133,7 +133,7 @@ func alPut(m any, k, v any) any {
 	return m
 }
 func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
-func alBigInt(s string) any { return s } // arbitrary-precision Alien integer
+func alBigInt(s string) any { panic("Alien integer literal " + s + " exceeds the Go view's 64-bit range") }
 
 // Construct a unified relocatable object bundle consumed by ELF64 and Mach-O emitters.
 func xaObjMkBundle(arch any, os any, objFmt any, libP any, libPfx any, minos any, sdk any, textBytes any, dataBytes any, bssSize any, textRelocs any, dataRelocs any, localDefs any, globalDefs any, extSyms any) any {

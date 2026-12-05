@@ -4,6 +4,14 @@
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
 // al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
+impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
+impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
+impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
+macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
+alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
+fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 
 /// Stage-0 tail-recursive reverse-prepend helper used to flatten Wave 2 Parallel routine lists.
 pub fn xa_air_rt_w2p_rev_prepend(rxs: Val, acc: Val) -> Val {
@@ -9769,7 +9777,7 @@ pub fn xa_air_rt_w2p_lc_binds(w: Val, tv: Val, out: Val) -> Val {
 /// Alien-S let* bindings of the 2..4-byte class word lw: without fold, raw little-endian bytes (using a masked i32
 /// load for k=3 when str-safe guarantees an Alien string with NUL terminator); with fold, SWAR-lowercased in place.
 pub fn xa_air_rt_w2p_cls_binds(fold: Val, str_safe: Val, k: Val) -> Val {
-    let raw_expr = (if (k == 2) { vec![sym("zext"), sym("i64"), vec![sym("load"), sym("i16"), sym("bp"), 0]] } else { (if (k == 3) { if al_truthy(str_safe) {
+    let raw_expr = (if (k == 2) { vec![sym("zext"), sym("i64"), vec![sym("load"), sym("i16"), sym("bp"), 0]] } else { (if (k == 3) { if al_truthy(&(str_safe)) {
         vec![
             sym("and"),
             vec![sym("zext"), sym("i64"), vec![sym("load"), sym("i32"), sym("bp"), 0]],
@@ -9782,7 +9790,7 @@ pub fn xa_air_rt_w2p_cls_binds(fold: Val, str_safe: Val, k: Val) -> Val {
             vec![sym("shl"), vec![sym("zext"), sym("i64"), vec![sym("load"), sym("i8"), sym("bp"), 2]], 16]
         ]
     } } else { vec![sym("zext"), sym("i64"), vec![sym("load"), sym("i32"), sym("bp"), 0]] }) });
-    if al_truthy(fold) {
+    if al_truthy(&(fold)) {
         cons(vec![sym("w"), sym("i64"), raw_expr], xa_air_rt_w2p_lc_binds(sym("w"), sym("t1"), sym("lw")))
     } else {
         vec![vec![sym("lw"), sym("i64"), raw_expr]]
@@ -9864,7 +9872,7 @@ pub fn xa_air_rt_w2p_sym_probe(match_: Val, miss: Val) -> Val {
 /// Miss statement of a class lookup: the case-folding lookups (fold) insert through rt_intern_buf_miss with length nlen;
 /// the raw lookups retry the name in their folding twin `twin` (rt_w2p_intern_fold or rt_w2p_intern_long_fold).
 pub fn xa_air_rt_w2p_cls_miss(fold: Val, nlen: Val, twin: Val) -> Val {
-    if al_truthy(fold) {
+    if al_truthy(&(fold)) {
         vec![
             sym("tailcall"),
             "rt_intern_buf_miss",
@@ -9948,7 +9956,7 @@ pub fn xa_air_rt_w2p_intern_short_classes(fold: Val, str_safe: Val, long_opt: Va
         sym("if"),
         vec![sym("=="), sym("n"), 4],
         xa_air_rt_w2p_sym_lookup_short(xa_air_rt_w2p_cls_binds(fold, str_safe, 4), sym("lw"), vec![sym("+"), sym("seed"), 2135587865], xa_air_rt_w2p_sym_match(4, vec![sym("zext"), sym("i64"), vec![sym("load"), sym("i32"), sym("nvp"), 14]]), xa_air_rt_w2p_cls_miss(fold, 4, "rt_w2p_intern_fold")),
-        xa_air_rt_w2p_sym_lookup(if al_truthy(fold) {
+        xa_air_rt_w2p_sym_lookup(if al_truthy(&(fold)) {
             cons(
                 vec![
                     sym("w0"),
@@ -10036,7 +10044,7 @@ pub fn xa_air_rt_w2p_intern_short_classes(fold: Val, str_safe: Val, long_opt: Va
                             vec![
                                 sym("lw"),
                                 sym("i64"),
-                                if al_truthy(fold) {
+                                if al_truthy(&(fold)) {
                                     vec![
                                         sym("zext"),
                                         sym("i64"),
@@ -10085,7 +10093,7 @@ pub fn xa_air_rt_w2p_intern_short_classes(fold: Val, str_safe: Val, long_opt: Va
 pub fn xa_air_rt_w2p_intern_ptr_routine(fold: Val) -> Val {
     vec![
         sym("routine"),
-        (if al_truthy(fold) { "rt_w2p_intern_fold" } else { "rt_w2p_intern_ptr_core" }),
+        (if al_truthy(&(fold)) { "rt_w2p_intern_fold" } else { "rt_w2p_intern_ptr_core" }),
         vec![vec![sym("buf"), sym("i64")], vec![sym("n"), sym("i64")]],
         sym("->"),
         vec![sym("val")],
@@ -10095,7 +10103,7 @@ pub fn xa_air_rt_w2p_intern_ptr_routine(fold: Val) -> Val {
             vec![vec![sym("bp"), sym("ptr"), vec![sym("i64->ptr"), sym("buf")]]],
             xa_air_rt_w2p_intern_short_classes(fold, None, vec![
                 sym("tailcall"),
-                (if al_truthy(fold) { "rt_w2p_intern_long_fold" } else { "rt_intern_buf_long" }),
+                (if al_truthy(&(fold)) { "rt_w2p_intern_long_fold" } else { "rt_intern_buf_long" }),
                 vec![sym("ptr->i64"), sym("bp")],
                 sym("n")
             ])
@@ -10281,7 +10289,7 @@ pub fn xa_air_rt_w2p_srsym_routine() -> Val {
 pub fn xa_air_rt_w2p_intern_long_routine(fold: Val) -> Val {
     vec![
         sym("routine"),
-        (if al_truthy(fold) { "rt_w2p_intern_long_fold" } else { "rt_w2p_intern_long_core" }),
+        (if al_truthy(&(fold)) { "rt_w2p_intern_long_fold" } else { "rt_w2p_intern_long_core" }),
         vec![vec![sym("buf"), sym("i64")], vec![sym("n"), sym("i64")]],
         sym("->"),
         vec![sym("val")],
@@ -10294,12 +10302,12 @@ pub fn xa_air_rt_w2p_intern_long_routine(fold: Val) -> Val {
                 vec![sym("u>"), sym("n"), 16],
                 vec![
                     sym("tailcall"),
-                    (if al_truthy(fold) { "rt_w2p_intern_xlong_fold" } else { "rt_w2p_intern_xlong" }),
+                    (if al_truthy(&(fold)) { "rt_w2p_intern_xlong_fold" } else { "rt_w2p_intern_xlong" }),
                     vec![sym("ptr->i64"), sym("bp")],
                     sym("n")
                 ]
             ],
-            xa_air_rt_w2p_sym_lookup(if al_truthy(fold) {
+            xa_air_rt_w2p_sym_lookup(if al_truthy(&(fold)) {
                 cons(
                     vec![sym("wa"), sym("i64"), vec![sym("load"), sym("i64"), sym("bp"), 0]],
                     xa_air_rt_w2p_append(xa_air_rt_w2p_lc_binds(sym("wa"), sym("ta"), sym("lw")), cons(
@@ -10365,7 +10373,7 @@ pub fn xa_air_rt_w2p_sym_hash_let(fold: Val, body: Val) -> Val {
             vec![sym("u<"), sym("p"), sym("e")],
             vec![
                 sym("let*"),
-                if al_truthy(fold) {
+                if al_truthy(&(fold)) {
                     cons(
                         vec![sym("w"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("p")], 0]],
                         xa_air_rt_w2p_append(xa_air_rt_w2p_lc_binds(sym("w"), sym("t1"), sym("lw")), vec![vec![sym("x"), sym("i64"), vec![sym("xor"), sym("lw"), sym("seed")]]])
@@ -10390,7 +10398,7 @@ pub fn xa_air_rt_w2p_sym_hash_let(fold: Val, body: Val) -> Val {
         cons(
             sym("let*"),
             cons(
-                if al_truthy(fold) {
+                if al_truthy(&(fold)) {
                     cons(
                         vec![sym("wa"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("e")], 0]],
                         xa_air_rt_w2p_append(xa_air_rt_w2p_lc_binds(sym("wa"), sym("ta"), sym("la")), cons(

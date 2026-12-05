@@ -5,6 +5,14 @@
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
 // al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
+impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
+impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
+impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
+macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
+alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
+fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
@@ -492,11 +500,11 @@ pub mod acr_pg {
         } else {
             let k = head(head(ps));
             let v = tail(head(ps));
-            if ((k.len() == 0) || al_truthy(has_nul(k)) || al_truthy(has_nul(v))) {
+            if ((k.len() == 0) || al_truthy(&(has_nul(k))) || al_truthy(&(has_nul(v)))) {
                 None
             } else if (k == "user") {
                 None
-            } else if (al_truthy(has_db) && (k == "database")) {
+            } else if (al_truthy(&(has_db)) && (k == "database")) {
                 None
             } else {
                 extra_startup_params_ok_p(tail(ps), has_db)
@@ -540,14 +548,14 @@ pub mod acr_pg {
         let has_db = (database.len() > 0);
         if (user.len() == 0) {
             err("protocol: empty Postgres user")
-        } else if (al_truthy(has_nul(user)) || al_truthy(has_nul(database))) {
+        } else if (al_truthy(&(has_nul(user))) || al_truthy(&(has_nul(database)))) {
             err("protocol: NUL byte in Postgres user or database")
-        } else if (!(al_truthy(extra_startup_params_ok_p(params, has_db)))) {
+        } else if (!(al_truthy(&(extra_startup_params_ok_p(params, has_db))))) {
             err("protocol: invalid, NUL, or reserved key in Postgres startup parameters")
         } else {
             let base = cons(
                 cons("user", user),
-                (if al_truthy(has_db) { cons(cons("database", database), params) } else { params })
+                (if al_truthy(&(has_db)) { cons(cons("database", database), params) } else { params })
             );
             let total = startup_params_size(base, 9, 10000);
             if (total > 10000) {
@@ -575,7 +583,7 @@ pub mod acr_pg {
     // local
     fn encode_cstr_msg(tag: i64, s: String, what: String) -> Result<String, String> {
         let slen = s.len();
-        if al_truthy(has_nul(s)) {
+        if al_truthy(&(has_nul(s))) {
             err(concat("protocol: NUL byte in Postgres ", what))
         } else if (slen > 16777211) {
             err("limit: Postgres message body exceeds 16 MiB")
@@ -626,7 +634,7 @@ pub mod acr_pg {
     /// Encode a backend ParameterStatus ('S') message, rejecting NULs in name or value.
     pub fn pg_encode_param_status(name: String, val: String) -> Result<String, String> {
         let blen = al_wrap((al_wrap((name.len() + val.len())) + 2));
-        if (al_truthy(has_nul(name)) || al_truthy(has_nul(val))) {
+        if (al_truthy(&(has_nul(name))) || al_truthy(&(has_nul(val)))) {
             err("protocol: NUL byte in Postgres ParameterStatus")
         } else if (blen > 16777212) {
             err("limit: Postgres message body exceeds 16 MiB")
@@ -637,7 +645,7 @@ pub mod acr_pg {
 
     /// Encode a backend BackendKeyData ('K') message; pid and secret must fit signed 32 bits.
     pub fn pg_encode_backend_key(pid: i64, secret: i64) -> Result<String, String> {
-        if (al_truthy(i32_p(pid)) && al_truthy(i32_p(secret))) {
+        if (al_truthy(&(i32_p(pid))) && al_truthy(&(i32_p(secret)))) {
             ok(concat(encode_msg_hdr(75, 12), encode_i32_be(pid), encode_i32_be(secret)))
         } else {
             err("protocol: BackendKeyData pid/secret outside signed 32-bit range")
@@ -662,13 +670,13 @@ pub mod acr_pg {
             cons(cnt, blen)
         } else {
             let c = head(cols);
-            if ((!al_truthy(has_nul(pgcoldesc_name(c)))) &&
-                al_truthy(u32_p(pgcoldesc_table_oid(c))) &&
-                al_truthy(i16_p(pgcoldesc_attr_num(c))) &&
-                al_truthy(u32_p(pgcoldesc_type_oid(c))) &&
-                al_truthy(i16_p(pgcoldesc_type_size(c))) &&
-                al_truthy(i32_p(pgcoldesc_type_mod(c))) &&
-                al_truthy(i16_p(pgcoldesc_fmt_code(c)))) {
+            if ((!al_truthy(&(has_nul(pgcoldesc_name(c))))) &&
+                al_truthy(&(u32_p(pgcoldesc_table_oid(c)))) &&
+                al_truthy(&(i16_p(pgcoldesc_attr_num(c)))) &&
+                al_truthy(&(u32_p(pgcoldesc_type_oid(c)))) &&
+                al_truthy(&(i16_p(pgcoldesc_type_size(c)))) &&
+                al_truthy(&(i32_p(pgcoldesc_type_mod(c)))) &&
+                al_truthy(&(i16_p(pgcoldesc_fmt_code(c))))) {
                 let nlen = pgcoldesc_name(c).len();
                 col_descs_measure(tail(cols), al_wrap((cnt + 1)), if ((blen > 16777212) || (nlen > 16777212)) {
                     16777213
@@ -786,7 +794,7 @@ pub mod acr_pg {
             true
         } else if ((head(head(fields)) < 1) ||
             (head(head(fields)) > 255) ||
-            al_truthy(has_nul(tail(head(fields))))) {
+            al_truthy(&(has_nul(tail(head(fields)))))) {
             None
         } else {
             err_fields_ok_p(tail(fields))
@@ -825,7 +833,7 @@ pub mod acr_pg {
     pub fn pg_encode_error(fields: Vec<(i64, String)>) -> Result<String, String> {
         if (fields.len() > 256) {
             err("limit: ErrorResponse exceeds 256 fields")
-        } else if (!al_truthy(err_fields_ok_p(fields))) {
+        } else if (!al_truthy(&(err_fields_ok_p(fields)))) {
             err("protocol: invalid ErrorResponse field code or NUL in text")
         } else if (err_fields_body_size(fields, 1, 16777212) > 16777212) {
             err("limit: Postgres message body exceeds 16 MiB")
@@ -1283,7 +1291,7 @@ pub mod acr_pg {
         if false {
             ok(cons(head(p), cons(buf, tail(p))))
         } else if false {
-            if al_truthy(err_incomplete_p(e)) {
+            if al_truthy(&(err_incomplete_p(e))) {
                 let rest = if (pos == 0) {
                     buf
                 } else {
@@ -1341,7 +1349,7 @@ pub mod acr_pg {
                 acr_pg::PgMsg::PgAuthCleartext => {
                     if (!(auth_st == 0)) {
                         err("auth: repeated or post-authentication challenge rejected")
-                    } else if (!(al_truthy(write_msg(fd, pg_encode_password(password), deadline)))) {
+                    } else if (!(al_truthy(&(write_msg(fd, pg_encode_password(password), deadline))))) {
                         err("io: failed sending cleartext PasswordMessage")
                     } else {
                         pg_startup_loop(fd, nbuf, user, password, deadline, bpid, bsec, params, next, 1)
@@ -1350,7 +1358,7 @@ pub mod acr_pg {
                 acr_pg::PgMsg::PgAuthMD5(salt) => {
                     if (!(auth_st == 0)) {
                         err("auth: repeated or post-authentication challenge rejected")
-                    } else if (!(al_truthy(write_msg(fd, pg_encode_password(pg_md5_password(user, password, salt)), deadline)))) {
+                    } else if (!(al_truthy(&(write_msg(fd, pg_encode_password(pg_md5_password(user, password, salt)), deadline))))) {
                         err("io: failed sending MD5 PasswordMessage")
                     } else {
                         pg_startup_loop(fd, nbuf, user, password, deadline, bpid, bsec, params, next, 1)
@@ -1442,7 +1450,7 @@ pub mod acr_pg {
                 }
                 acr_pg::PgMsg::PgDataRow(fs) => {
                     let nb = row_bytes(fs, nbytes);
-                    if ((!al_truthy(has_rd)) || (!(fs.len() == ncols))) {
+                    if ((!al_truthy(&(has_rd))) || (!(fs.len() == ncols))) {
                         err("protocol: DataRow column count does not match RowDescription")
                     } else if (nrows >= 100000) {
                         err("limit: Postgres query result exceeded 100000 rows")
@@ -1471,9 +1479,9 @@ pub mod acr_pg {
                 }
                 acr_pg::PgMsg::PgUnknown(utag, _) => {
                     if ((utag == 71) || (utag == 87)) {
-                        if al_truthy(copy_failed) {
+                        if al_truthy(&(copy_failed)) {
                             err("protocol: repeated CopyInResponse after CopyFail")
-                        } else if al_truthy(write_msg(fd, pg_encode_copy_fail("COPY is not supported by acr_pg"), deadline)) {
+                        } else if al_truthy(&(write_msg(fd, pg_encode_copy_fail("COPY is not supported by acr_pg"), deadline))) {
                             pg_query_loop(fd, nbuf, deadline, cols, has_rd, ncols, rows, nrows, nbytes, tag, err_msg, next, true)
                         } else {
                             err("io: failed sending CopyFail")
@@ -1503,7 +1511,7 @@ pub mod acr_pg {
         let __xar_msg = recv(); // recv-match
         match __xar_msg {
             acr_pg::PgConnMsg::PgReqQuery(reply, ref_, sql) => {
-                if al_truthy(closed) {
+                if al_truthy(&(closed)) {
                     send(reply, acr_pg::PgConnReply::PgQueryReply(ref_, err("io: Postgres connection closed")));
                     pg_conn_loop(fd, buf, timeout_ms, true)
                 } else {
@@ -1513,7 +1521,7 @@ pub mod acr_pg {
                         pg_conn_loop(fd, buf, timeout_ms, None)
                     } else if false {
                         let deadline = deadline_after(timeout_ms);
-                        if (!(al_truthy(tcp_write_all(fd, wbytes, deadline)))) {
+                        if (!(al_truthy(&(tcp_write_all(fd, wbytes, deadline))))) {
                             net::acr_tcp_close(fd);
                             send(reply, acr_pg::PgConnReply::PgQueryReply(ref_, err("io: failed writing Query message")));
                             pg_conn_loop(fd, "", timeout_ms, true)
@@ -1536,7 +1544,7 @@ pub mod acr_pg {
                 }
             }
             acr_pg::PgConnMsg::PgReqClose(reply, ref_) => {
-                if (!al_truthy(closed)) {
+                if (!al_truthy(&(closed))) {
                     tcp_write_all(fd, pg_encode_terminate(), deadline_after(timeout_ms));
                     net::acr_tcp_close(fd);
                 }
@@ -1566,9 +1574,9 @@ pub mod acr_pg {
         let startup = pg_encode_startup(user, database, None);
         if ((timeout_ms < 1) || (timeout_ms > 3600000)) {
             err("io: Postgres timeout-ms must be in 1..3600000")
-        } else if al_truthy(has_nul(password)) {
+        } else if al_truthy(&(has_nul(password))) {
             err("protocol: NUL byte in Postgres password")
-        } else if al_truthy(is_err_p(startup)) {
+        } else if al_truthy(&(is_err_p(startup))) {
             let __xar_m = startup;
             if false {
                 err(e)
@@ -1582,7 +1590,7 @@ pub mod acr_pg {
             let fd = net::acr_tcp_connect_opt(host, port, timeout_ms);
             if fd.is_none() {
                 err("io: failed to connect to Postgres server")
-            } else if (!(al_truthy(write_msg(fd, startup, deadline)))) {
+            } else if (!(al_truthy(&(write_msg(fd, startup, deadline))))) {
                 net::acr_tcp_close(fd);
                 err("io: failed sending Postgres StartupMessage")
             } else {
@@ -1641,7 +1649,7 @@ pub mod acr_pg {
                 }
             }
         };
-        if al_truthy(got) {
+        if al_truthy(&(got)) {
             drain_pg_replies()
         } else {
             true
@@ -1651,7 +1659,7 @@ pub mod acr_pg {
     /// Execute a simple SQL query on conn and return (Ok PgQueryResult) or (Err message).
     // !caps: (!io !actors)
     pub fn pg_query(conn: PgConn, sql: String) -> Result<PgQueryResult, String> {
-        if al_truthy(has_nul(sql)) {
+        if al_truthy(&(has_nul(sql))) {
             err("protocol: NUL byte in Postgres simple-query SQL")
         } else if (sql.len() > 16777211) {
             err("limit: Postgres message body exceeds 16 MiB")

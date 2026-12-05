@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 657 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 684 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -68,7 +68,38 @@ def xa_typ_join2(acc, val):
     else:
         return 0
 
-# Infers the gradual type of a quoted literal datum (`bool`, fixnum `1`, `f64`, `str`, `sym`, `vec`, `pair`, or `0`).
+# Tests whether a mono-pass descriptor is one of the four numeric scalars (`1` is `i64`).
+def xa_typ_num_base_mono_p(d):
+    return (al_equal(d, 1) or (al_equal(d, "int") or (al_equal(d, "num") or al_equal(d, "f64"))))
+
+# Mono-pass result type of a 2-argument `+`/`-`/`*`/`/`: keeps the legacy `f64 x f64 -> f64` and
+# `otherwise gradual` rules untouched, and adds the exact lattice once an `int` or `num` operand appears
+# (`i64 x int -> int`, `int x f64 -> num`, `num x anything-numeric -> num`), so an inexact result never
+# reaches an `i64`, `int` or `f64` slot unchecked.
+def xa_typ_num_res_mono(a, b):
+    if (al_equal(a, "f64") and al_equal(b, "f64")):
+        return "f64"
+    elif ((xa_typ_num_base_mono_p(b) if al_truthy(xa_typ_num_base_mono_p(a)) else None) is None):
+        return 0
+    elif ((xa_str_in(a, "int", "num") is None) and (xa_str_in(b, "int", "num") is None)):
+        return 0
+    elif ((al_equal(a, 1) or al_equal(a, "int")) and (al_equal(b, 1) or al_equal(b, "int"))):
+        return "int"
+    else:
+        return "num"
+
+# Mono descriptor of an integer literal in Pass A, matching the generic checker's `xa-gtyp-int-lit-type`: a
+# 61-bit fixnum is `i64` (`1`); a BigInt still inside the signed 64-bit range stays gradual (`0`), because raw
+# `i64` struct fields, `i64-vec` slots and the 64-bit builtins legitimately take one (the `allowbig` codegen
+# path); anything wider is the exact `int`, whose `"int"` runtime guards AIR lowering now emits.
+def xa_typ_int_lit_type(x):
+    if al_truthy(xa_fixnum_fits(x)):
+        return 1
+    elif ((x >= -9223372036854775808) and (x <= 9223372036854775807)):
+        return 0
+    else:
+        return "int"
+
 def xa_typ_quote_type(qv):
     if (qv is None):
         return 0
@@ -77,10 +108,7 @@ def xa_typ_quote_type(qv):
     elif f64p(qv):
         return "f64"
     elif numberp(qv):
-        if al_truthy(xa_fixnum_fits(qv)):
-            return 1
-        else:
-            return 0
+        return xa_typ_int_lit_type(qv)
     elif stringp(qv):
         return "str"
     elif symbolp(qv):
@@ -102,7 +130,19 @@ def xa_typ_f64_push_tests(tests, truth, stk):
     else:
         return stk
 
-# Collects immutable local types proved by unshadowed `f64p` calls along a test path.
+# Names the scalar type a 1-argument numeric predicate proves about its argument, or `nil` for every other
+# builtin: `f64p` proves `f64`, `integerp` proves the exact `int`, and `fixnump` proves the 61-bit `i64`.
+def xa_typ_scalar_pred_target(name):
+    if al_equal(name, "f64p"):
+        return "f64"
+    elif al_equal(name, "integerp"):
+        return "int"
+    elif al_equal(name, "fixnump"):
+        return "i64"
+    else:
+        return None
+
+# Collects `(local . proved-scalar-type)` facts from unshadowed `f64p` / `integerp` / `fixnump` calls along a test path.
 def xa_typ_f64_test_vars(stk, env, funs, mset, acc):
     if (stk is None):
         return acc
@@ -118,8 +158,8 @@ def xa_typ_f64_test_vars(stk, env, funs, mset, acc):
             elif (pairp(args) and (tail(args) is None)):
                 name = xa_bi_name(hn)
                 isnot = al_equal(name, "not")
-                isf64 = ((al_equal(name, "f64p") and symbolp(head(args))) if al_truthy(truth) else None)
-                if (not (al_truthy(isnot) or al_truthy(isf64))):
+                tgt = (xa_typ_scalar_pred_target(name) if (al_truthy(truth) and symbolp(head(args))) else None)
+                if (not (al_truthy(isnot) or al_truthy(tgt))):
                     return xa_typ_f64_test_vars(rem, env, funs, mset, acc)
                 elif ((not al_truthy(xa_bi_alias_p(hn))) and
                     (al_truthy(xa_sb_has_p(hn, env)) or al_truthy(xa_sb_has_p(hn, funs)))):
@@ -129,7 +169,7 @@ def xa_typ_f64_test_vars(stk, env, funs, mset, acc):
                 else:
                     vn = str(head(args))
                     return xa_typ_f64_test_vars(rem, env, funs, mset, (
-                        cons(vn, acc)
+                        cons(cons(vn, tgt), acc)
                         if (al_truthy(xa_sb_has_p(vn, env)) and (xa_sb_has_p(vn, mset) is None))
                         else acc
                     ))
@@ -138,17 +178,55 @@ def xa_typ_f64_test_vars(stk, env, funs, mset, acc):
         else:
             return xa_typ_f64_test_vars(rem, env, funs, mset, acc)
 
-# Refines immutable locals and returns nil when a checked type makes the path unreachable.
+# Refined mono descriptor a local of current type `tp` takes once a scalar predicate proving `tgt` holds,
+# or `'dead` when no value of `tp` can satisfy the predicate (making the branch unreachable). `fixnump` and
+# `integerp` accept any numeric or gradual current type, and both keep the narrower side of the lattice.
+# A compound `(or ...)` / `(opt ...)` descriptor is refined, never killed: `(or int str)` under `integerp`
+# narrows to its integer member exactly as `(or f64 str)` under `f64p` narrows to `f64`.
+def xa_typ_pred_refine_one(tp, tgt):
+    if al_equal(tgt, "f64"):
+        if (al_equal(tp, 1) or
+            (stringp(tp) and
+                (not al_truthy(xa_str_in(tp, "f64", "opt:f64", "float", "any", "__err__", "num", "opt:num"))))):
+            return sym("dead")
+        else:
+            return "f64"
+    elif al_equal(tgt, "int"):
+        if al_equal(tp, 1):
+            return 1
+        elif ((tp is None) or al_equal(tp, 0)):
+            return "int"
+        elif (stringp(tp) is None):
+            return "int"
+        elif al_truthy(xa_str_in(tp, "int", "num", "opt:int", "opt:num", "any", "__err__")):
+            return "int"
+        else:
+            return sym("dead")
+    else:
+        if al_equal(tp, 1):
+            return 1
+        elif ((tp is None) or al_equal(tp, 0)):
+            return 1
+        elif (stringp(tp) is None):
+            return 1
+        elif al_truthy(xa_str_in(tp, "int", "num", "opt:int", "opt:num", "any", "__err__")):
+            return 1
+        else:
+            return sym("dead")
+
+# Refines immutable locals through `(local . proved-type)` facts and returns nil when one of them makes the
+# path unreachable.
 def xa_typ_f64_refine(vars, env):
     if (vars is None):
         return cons(True, env)
     else:
-        tp = xa_sb_get_val(head(vars), env)
-        if (al_equal(tp, 1) or
-            (stringp(tp) and (not al_truthy(xa_str_in(tp, "f64", "opt:f64", "float", "any", "__err__"))))):
+        vn = head(head(vars))
+        tgt = tail(head(vars))
+        nt = xa_typ_pred_refine_one(xa_sb_get_val(vn, env), tgt)
+        if al_eq(nt, sym("dead")):
             return None
         else:
-            return xa_typ_f64_refine(tail(vars), xa_avl_put(head(vars), "f64", env))
+            return xa_typ_f64_refine(tail(vars), xa_avl_put(vn, nt, env))
 
 # Extracts `(vnm . struct-name)` from a `match`-generated boxed or raw struct predicate expression, or `nil`.
 def xa_struct_match_test_pair(test):
@@ -249,9 +327,12 @@ def xa_gtyp_f64_refine(vars, env, subst):
     if (vars is None):
         return cons(True, env)
     else:
-        vn = head(vars)
+        vn = head(head(vars))
+        tgt = tail(head(vars))
         tp = xa_gtyp_deref(xa_sb_get_val(vn, head(env)), subst)
-        if (pairp(tp) and al_equal(head(tp), "?")):
+        if (not al_equal(tgt, "f64")):
+            return xa_gtyp_f64_refine(tail(vars), env, subst)
+        elif (pairp(tp) and al_equal(head(tp), "?")):
             in_ = xa_gtyp_deref(nth(1, tp), subst)
             if (pairp(in_) and al_equal(head(in_), "tp")):
                 return xa_gtyp_f64_refine(tail(vars), env, subst)
@@ -270,7 +351,9 @@ def xa_gtyp_f64_refine(vars, env, subst):
                 return None
             else:
                 return xa_gtyp_f64_refine(tail(vars), env, subst)
-        elif ((tp is None) or al_equal(tp, 0) or al_truthy(xa_str_in(tp, "f64", "float", "any", "__err__"))):
+        elif ((tp is None) or
+            al_equal(tp, 0) or
+            al_truthy(xa_str_in(tp, "f64", "float", "any", "__err__", "num"))):
             return xa_gtyp_f64_refine(tail(vars), xa_gtyp_env_put(vn, "f64", env), subst)
         else:
             return None
@@ -798,6 +881,46 @@ def xa_typ_eval_call(hn0, args, env, kstk, state):
             else:
                 return xa_typ_eval_fn_ret(hn0, kstk, state)
 
+# Lowercase numeric-tower name the `(quote <T>)` tag of a typed `let`/`let*` binder declares, or nil for every
+# other tag. Only `int` and `num` are read here, and only when the module declares no struct or ADT shadowing
+# that name: they are the two annotations the generic pass reads back wider than a literal initializer's own
+# `i64` or `f64`, so Pass A must honour them or the two passes disagree about the binding's type.
+def xa_typ_ann_num_name(tag, state):
+    if (pairp(tag) and
+        symbolp(head(tag)) and
+        al_equal(str(head(tag)), "quote") and
+        pairp(tail(tag)) and
+        (tail(tail(tag)) is None) and
+        symbolp(nth(1, tag)) and
+        (not (nth(1, tag) is None))):
+        s = string_downcase(str(nth(1, tag)))
+        if (not (xa_typ_stypes_rec(s, nth(2, state)) is None)):
+            return None
+        elif al_equal(s, "int"):
+            return "int"
+        elif (al_equal(s, "num") or al_equal(s, "number")):
+            return "num"
+        else:
+            return None
+    else:
+        return None
+
+# Widens a typed binder's initializer type to the `int` or `num` the binder declares, leaving every other
+# inferred type exactly as it was: `(let (((x int) 5)) x)` infers `int`, not the literal's `i64`.
+def xa_typ_ann_widen(d, val):
+    if al_equal(d, "int"):
+        if (al_equal(val, 1) or al_equal(val, "int")):
+            return "int"
+        else:
+            return val
+    elif al_equal(d, "num"):
+        if (al_equal(val, 1) or (stringp(val) and al_truthy(xa_str_in(val, "int", "num", "f64", "float")))):
+            return "num"
+        else:
+            return val
+    else:
+        return val
+
 # Type-inference step for `let`/`let*`, threading inferred initializer types into the body environment.
 def xa_typ_eval_let(isstar, args, env, kstk, state):
     bnds = head(args)
@@ -821,7 +944,7 @@ def xa_typ_eval(expr, env, kstk, state):
     elif f64p(expr):
         return xa_typ_cont("f64", kstk, state)
     elif numberp(expr):
-        return xa_typ_cont((1 if al_truthy(xa_fixnum_fits(expr)) else 0), kstk, state)
+        return xa_typ_cont(xa_typ_int_lit_type(expr), kstk, state)
     elif stringp(expr):
         return xa_typ_cont("str", kstk, state)
     elif symbolp(expr):
@@ -855,7 +978,8 @@ def xa_typ_eval(expr, env, kstk, state):
                 if (pairp(tail(args)) and pairp(tail(tail(args))) and al_truthy(xa_cc_copy_tag_p(nth(2, args)))):
                     return xa_typ_eval(nth(1, nth(2, args)), env, kstk, state)
                 elif pairp(tail(args)):
-                    return xa_typ_eval(nth(1, args), env, kstk, state)
+                    d = (xa_typ_ann_num_name(nth(2, args), state) if pairp(tail(tail(args))) else None)
+                    return xa_typ_eval(nth(1, args), env, (kstk if (d is None) else cons([14, d], kstk)), state)
                 else:
                     return xa_typ_cont(0, kstk, state)
             elif al_equal(hn, "let"):
@@ -1017,14 +1141,14 @@ def xa_typ_cont(val, kstk, state):
             else:
                 return xa_typ_cont(0, rem, state)
         elif al_equal(kind, 8):
-            return xa_typ_cont((1 if al_equal(val, 1) else 0), rem, state)
+            return xa_typ_cont((1 if al_equal(val, 1) else ("int" if (al_equal(val, "int") or al_equal(val, "num")) else 0)), rem, state)
         elif al_equal(kind, 9):
-            if al_equal(val, "f64"):
-                return xa_typ_eval(nth(1, fr), nth(2, fr), cons([10], rem), state)
+            if al_truthy(xa_typ_num_base_mono_p(val)):
+                return xa_typ_eval(nth(1, fr), nth(2, fr), cons([10, val], rem), state)
             else:
                 return xa_typ_cont(0, rem, state)
         elif al_equal(kind, 10):
-            return xa_typ_cont(("f64" if al_equal(val, "f64") else 0), rem, state)
+            return xa_typ_cont(xa_typ_num_res_mono(nth(1, fr), val), rem, state)
         elif al_equal(kind, 12):
             if al_equal(val, nth(6, fr)):
                 return xa_typ_vec_chk_step(nth(1, fr), nth(2, fr), nth(3, fr), nth(4, fr), nth(5, fr), rem, state)
@@ -1035,6 +1159,8 @@ def xa_typ_cont(val, kstk, state):
                 return xa_typ_cont("__err__", rem, state)
             else:
                 return xa_typ_cont((nth(1, fr) if al_equal(val, nth(2, fr)) else "vec"), rem, state)
+        elif al_equal(kind, 14):
+            return xa_typ_cont(xa_typ_ann_widen(nth(1, fr), val), rem, state)
         else:
             return xa_typ_cont(0, rem, state)
 
@@ -1336,7 +1462,7 @@ def xa_typ_builtin_arg_type(hn, argc, idx):
             elif (al_equal(argc, 1) and al_equal(hn, "symbol-to-string")):
                 return "sym"
             elif (al_equal(argc, 1) and al_equal(hn, "number-to-string")):
-                return 1
+                return "num"
             elif (al_equal(argc, 2) and al_equal(idx, 0) and al_equal(hn, "send")):
                 return "pid"
             elif (al_equal(argc, 2) and al_equal(idx, 0) and al_equal(hn, "has")):
@@ -1347,7 +1473,7 @@ def xa_typ_builtin_arg_type(hn, argc, idx):
             if (al_equal(argc, 1) and al_equal(hn, "monitor")):
                 return "pid"
             elif (al_equal(argc, 2) and al_equal(hn, "mod")):
-                return 1
+                return "int"
             elif ((al_equal(argc, 1) and al_truthy(xa_str_in(hn, "map-len", "map-keys"))) or
                 (al_equal(argc, 2) and
                     (al_equal(hn, "map-merge") or
@@ -1552,7 +1678,13 @@ def xa_typ_non_num_p(ta0):
             al_bool((not al_equal(ta, 0))) and
             (
                 al_bool((not al_equal(ta, 1))) and
-                (al_bool((not al_equal(ta, "f64"))) and al_bool((not al_equal(ta, "__err__"))))
+                (
+                    al_bool((not al_equal(ta, "int"))) and
+                    (
+                        al_bool((not al_equal(ta, "num"))) and
+                        (al_bool((not al_equal(ta, "f64"))) and al_bool((not al_equal(ta, "__err__"))))
+                    )
+                )
             )
         )
 
@@ -1893,8 +2025,12 @@ def xa_gtyp_norm_base(t0):
     elif stringp(t0):
         if al_equal(t0, "any"):
             return None
-        elif (al_equal(t0, "i64") or al_equal(t0, "int") or al_equal(t0, "fixnum")):
+        elif (al_equal(t0, "i64") or al_equal(t0, "fixnum")):
             return "i64"
+        elif al_equal(t0, "int"):
+            return "int"
+        elif (al_equal(t0, "num") or al_equal(t0, "number")):
+            return "num"
         elif al_equal(t0, "float"):
             return "f64"
         elif al_equal(t0, "boolean"):
@@ -1925,6 +2061,44 @@ def xa_gtyp_norm_base(t0):
         return xa_gtyp_mk_opt(xa_gtyp_mk_or(xa_gtyp_norm_list(tail(tail(t0)), None)))
     else:
         return None
+
+# Static type of an integer literal in the generic checker: a 61-bit fixnum is `i64`; a BigInt still inside
+# the signed 64-bit range stays gradual, because raw `i64` struct fields, `i64-vec` slots and the 64-bit
+# builtins legitimately take one (the `allowbig` codegen path); anything wider is the exact `int`.
+def xa_gtyp_int_lit_type(x):
+    if al_truthy(xa_fixnum_fits(x)):
+        return "i64"
+    elif ((x >= -9223372036854775808) and (x <= 9223372036854775807)):
+        return None
+    else:
+        return "int"
+
+# Exact-integer and numeric widening lattice shared by unification, container element positions and branch
+# joins: `i64 <: int <: num` and `f64 <: num` hold one way only, so narrowing (`int -> i64`, `num -> int`,
+# `num -> f64`) stays statically rejected and only a predicate refinement recovers the narrower type.
+def xa_gtyp_num_widen_ok_p(t1, t2):
+    if al_equal(t2, "num"):
+        return xa_str_in(t1, "i64", "int", "f64", "num")
+    elif al_equal(t2, "int"):
+        return xa_str_in(t1, "i64", "int")
+    else:
+        return None
+
+# Tests whether a normalized base name is one of the four numeric scalars.
+def xa_gtyp_num_base_p(s):
+    return xa_str_in(s, "i64", "int", "f64", "num")
+
+# Least upper bound of two numeric scalar bases, or `nil` when the pair has no `int`/`num` member (keeping the
+# legacy `i64` vs `f64` join, which widens to gradual `any` rather than collapsing to `num`).
+def xa_gtyp_num_join_base(s1, s2):
+    if ((xa_gtyp_num_base_p(s2) if al_truthy(xa_gtyp_num_base_p(s1)) else None) is None):
+        return None
+    elif ((xa_str_in(s1, "int", "num") is None) and (xa_str_in(s2, "int", "num") is None)):
+        return None
+    elif (al_truthy(xa_str_in(s1, "i64", "int")) and al_truthy(xa_str_in(s2, "i64", "int"))):
+        return "int"
+    else:
+        return "num"
 
 # Constructs a normalized nullable generic type `("?" t0)` (or `("?" t0 'inf)` when `inf` is non-nil for
 # inferred branch-join nullability), collapsing `any`, `bool`, `list`, `(list T)`, heterogeneous lists, `nil`, and nested `(? ...)`.
@@ -2301,6 +2475,14 @@ def xa_gtyp_chk_targ_kinds(hs, params, args):
         else:
             return xa_gtyp_chk_targ_kinds(hs, (tail(params) if pairp(params) else None), tail(args))
 
+# Primitive or declared type a bare type symbol names in the generic pass. A `num` or `number` the program
+# declares a struct, ADT or alias for resolves to that declaration; every other name keeps `xa-norm-sym-type`.
+def xa_gtyp_sym_type(low, st0):
+    if (al_truthy(xa_num_prim_name_p(low)) and al_truthy(xa_tdecl_any_p(low, st0))):
+        return ("struct:" + low)
+    else:
+        return xa_norm_sym_type(low)
+
 # Explicit-stack evaluator instantiating a raw surface type expression into a generic-unifier term (`"tp"`,
 # `"uv"`, `"g"`, `"?"`, `"values"`, `"fn"`, or base string).
 def xa_gtyp_raw_eval(rawt, tmap, st0, kstk):
@@ -2340,7 +2522,7 @@ def xa_gtyp_raw_eval(rawt, tmap, st0, kstk):
             if al_truthy(xa_sb_has_p(low, alltp)):
                 return xa_gtyp_raw_cont(["tp", low], tmap, st0, kstk)
             else:
-                return xa_gtyp_raw_cont(xa_gtyp_norm_base(xa_norm_sym_type(low)), tmap, st0, kstk)
+                return xa_gtyp_raw_cont(xa_gtyp_norm_base(xa_gtyp_sym_type(low, st0)), tmap, st0, kstk)
     elif (pairp(rawt) and symbolp(head(rawt))):
         hs = string_downcase(str(head(rawt)))
         tm = xa_sb_get_val((" ?typmeta:" + hs), st0)
@@ -4364,6 +4546,8 @@ def xa_gtyp_unify_loop_n(stk, subst, n0):
             return cons(None, subst)
         elif al_truthy(xa_gtyp_bot_rebind_p(head(pr), t2, t1, subst)):
             return xa_gtyp_unify_loop_n(cons(cons(t1, t2), xa_gtyp_bot_rebind_push(pr, t1, t2, subst, rem)), subst, n)
+        elif al_eq(t1, sym("xa-gtyp-eff-cov")):
+            return xa_gtyp_unify_eff_cov(t2, rem, subst, n)
         elif ((t1 is None) and
             (not (t2 is None)) and
             (not (pairp(t2) and al_equal(head(t2), "eff"))) and
@@ -4469,6 +4653,8 @@ def xa_gtyp_unify_loop_n(stk, subst, n0):
             return cons(None, subst)
         elif (stringp(t1) and stringp(t2)):
             if al_equal(t1, t2):
+                return xa_gtyp_unify_loop_n(rem, subst, n)
+            elif al_truthy(xa_gtyp_num_widen_ok_p(t1, t2)):
                 return xa_gtyp_unify_loop_n(rem, subst, n)
             elif (al_equal(t1, "vec") and
                 al_truthy(xa_typ_is_struct_p(t2)) and
@@ -4604,6 +4790,19 @@ def xa_gtyp_unify_loop_n(stk, subst, n0):
                 return cons(None, subst)
         else:
             return cons(None, subst)
+
+# Wave-T11 covariant-effect arm of `xa-gtyp-unify-loop-n`: a definite effect pair passes when the actual set is a
+# subset of the expected one, and anything else falls back to the invariant unify path.
+def xa_gtyp_unify_eff_cov(t2, rem, subst, n):
+    ea = xa_gtyp_deref(head(t2), subst)
+    eb = xa_gtyp_deref(tail(t2), subst)
+    if (pairp(ea) and al_equal(head(ea), "eff") and pairp(eb) and al_equal(head(eb), "eff")):
+        if al_truthy(xa_gtyp_eff_sub_p(ea, eb)):
+            return xa_gtyp_unify_loop_n(rem, subst, n)
+        else:
+            return cons(None, subst)
+    else:
+        return xa_gtyp_unify_loop_n(cons(cons(ea, eb), rem), subst, n)
 
 # Unifies an actual vector whose literal slot types are `ls1` (nil when unknown) against the heterogeneous vector
 # literal type `t2`, whose recorded slots a tuple check reads as exact claims: equal-length slots pair up, other
@@ -4796,10 +4995,12 @@ def xa_gtyp_init_dyn(st0, wlim, w):
         cl = xa_sb_get_val(" ?eclaims", st0)
         tv = xa_sb_get_val(" ?tvar", st0)
         mk = xa_sb_get_val(" ?efftp", st0)
+        ec = xa_sb_get_val(" ?effcov", st0)
         s1 = xa_avl_put(" ?st0", st0, None)
         s2 = (s1 if (cl is None) else xa_avl_put(" ?eclaims", cl, s1))
         s3 = (s2 if (tv is None) else xa_avl_put(" ?tvar", tv, s2))
-        return cons((s3 if (mk is None) else xa_avl_put(" ?efftp", mk, s3)), gid)
+        s4 = (s3 if (ec is None) else xa_avl_put(" ?effcov", ec, s3))
+        return cons((s4 if (mk is None) else xa_avl_put(" ?efftp", mk, s4)), gid)
 
 # True when the substitution `subst` of a generic-checker run (`xa-gtyp-init-dyn`) belongs to a `--strict-types`
 # compile (`" ?strict_tc"` in the module table it holds under `" ?st0"`).
@@ -5061,6 +5262,198 @@ def xa_gtyp_inv_eq_loop(stk, subst):
         else:
             return None
 
+# True when `tps` declares at least one effect parameter (a `"!e"` entry).
+def xa_gtyp_has_effparam_p(tps):
+    if (pairp(tps) is None):
+        return None
+    elif (stringp(head(tps)) and (al_len(head(tps)) > 1) and al_num_eq(al_at(head(tps), 0), 33)):
+        return True
+    else:
+        return xa_gtyp_has_effparam_p(tail(tps))
+
+# `(name tps raw-field-types)` for every user nominal in `st0` declaring an effect parameter, an ADT's
+# variant field types flattened, forming the input of the variance fixpoint.
+def xa_gtyp_effvar_decls(keys, st0, acc):
+    if (keys is None):
+        return acc
+    else:
+        k = head(keys)
+        if (stringp(k) and (al_len(k) > 10) and al_truthy(string_eq_at(k, 0, " ?typmeta:"))):
+            tm = st0.get(k)
+            return xa_gtyp_effvar_decls(tail(keys), st0, (
+                cons(
+                    [
+                        al_sub(k, 10, al_len(k)),
+                        nth(1, tm),
+                        (xa_data_vars_raw_types(nth(2, tm), None) if al_truthy(xa_nth_safe(3, tm)) else nth(2, tm))
+                    ],
+                    acc
+                )
+                if al_truthy(xa_gtyp_has_effparam_p(nth(1, tm)))
+                else acc
+            ))
+        else:
+            return xa_gtyp_effvar_decls(tail(keys), st0, acc)
+
+# Flips the polarity of a stored function's parameter position; an invariant position stays invariant.
+def xa_gtyp_ev_flip(pol):
+    if al_eq(pol, sym("pos")):
+        return sym("neg")
+    elif al_eq(pol, sym("neg")):
+        return sym("pos")
+    else:
+        return sym("inv")
+
+# Pushes every member of `xs` onto the variance walk stack at polarity `pol`.
+def xa_gtyp_ev_push(xs, pol, rem):
+    if (pairp(xs) is None):
+        return rem
+    else:
+        return xa_gtyp_ev_push(tail(xs), pol, cons(cons(head(xs), pol), rem))
+
+# Pushes a nominal application's type arguments at the polarity its own variance entry allows: a covariant
+# effect slot keeps `pol`, every other slot is invariant.
+def xa_gtyp_ev_push_nom(args, flags, pol, rem):
+    if (pairp(args) is None):
+        return rem
+    else:
+        return xa_gtyp_ev_push_nom(tail(args), (tail(flags) if pairp(flags) else None), pol, cons(cons(head(args), (pol if (pairp(flags) and al_truthy(head(flags))) else sym("inv"))), rem))
+
+# Explicit-stack walk of one declaration's raw field types collecting, into AVL set `bad`, every effect
+# parameter occurring at a non-covariant position.
+def xa_gtyp_ev_scan(stk, tbl, bad, n):
+    if (stk is None):
+        return bad
+    else:
+        _c = xa_gtyp_size_chk(n, (4 * xa_gtyp_size_lim()))
+        it = head(stk)
+        x = head(it)
+        pol = tail(it)
+        rem = tail(stk)
+        n1 = (n + 1)
+        if symbolp(x):
+            sy = ("" if (x is None) else string_downcase(str(x)))
+            return xa_gtyp_ev_scan(rem, tbl, (
+                xa_sb_put(sy, True, bad)
+                if ((al_len(sy) > 1) and al_num_eq(al_at(sy, 0), 33) and (al_eq(pol, sym("pos")) is None))
+                else bad
+            ), n1)
+        elif ((pairp(x) is None) or (xa_proper_list_p(x) is None)):
+            return xa_gtyp_ev_scan(rem, tbl, bad, n1)
+        elif (symbolp(head(x)) is None):
+            return xa_gtyp_ev_scan(xa_gtyp_ev_push(x, sym("inv"), rem), tbl, bad, n1)
+        else:
+            hs = string_downcase(str(head(x)))
+            hit = xa_avl_get(string_downcase(str(head(x))), tbl)
+            if al_equal(hs, "fn"):
+                ps = xa_nth_safe(1, x)
+                return xa_gtyp_ev_scan(xa_gtyp_ev_push(tail(tail(x)), pol, (xa_gtyp_ev_push(ps, xa_gtyp_ev_flip(pol), rem) if al_truthy(xa_proper_list_p(ps)) else rem)), tbl, bad, n1)
+            elif al_truthy(xa_str_in(hs, "list", "vec", "pvec", "pair", "tuple", "?", "or", "values", "future")):
+                return xa_gtyp_ev_scan(xa_gtyp_ev_push(tail(x), pol, rem), tbl, bad, n1)
+            elif al_equal(hs, "map"):
+                return xa_gtyp_ev_scan(xa_gtyp_ev_push(tail(tail(x)), pol, xa_gtyp_ev_push([xa_nth_safe(1, x)], sym("inv"), rem)), tbl, bad, n1)
+            elif (not (hit is None)):
+                return xa_gtyp_ev_scan(xa_gtyp_ev_push_nom(tail(x), tail(hit), pol, rem), tbl, bad, n1)
+            else:
+                return xa_gtyp_ev_scan(xa_gtyp_ev_push(tail(x), sym("inv"), rem), tbl, bad, n1)
+
+# Variance flags for one declaration: an effect parameter is covariant (`t`) unless `bad` holds its name,
+# and every value type parameter stays invariant (`nil`).
+def xa_gtyp_ev_flags(tps, bad, acc):
+    if (pairp(tps) is None):
+        return reverse(acc)
+    else:
+        return xa_gtyp_ev_flags(tail(tps), bad, cons(
+            (
+                stringp(head(tps)) and
+                (
+                    al_bool((al_len(head(tps)) > 1)) and
+                    (
+                        al_bool(al_num_eq(al_at(head(tps), 0), 33)) and
+                        al_bool((xa_sb_has_p(string_downcase(head(tps)), bad) is None))
+                    )
+                )
+            ),
+            acc
+        ))
+
+# One fixpoint pass rescanning every declaration under the current table; returns `(changed . tbl)`.
+def xa_gtyp_ev_pass(decls, tbl, changed):
+    if (decls is None):
+        return cons(changed, tbl)
+    else:
+        d = head(decls)
+        nm = nth(0, d)
+        nf = xa_gtyp_ev_flags(nth(1, d), xa_gtyp_ev_scan(xa_gtyp_ev_push(nth(2, d), sym("pos"), None), tbl, None, 0), None)
+        old = xa_avl_get(nm, tbl)
+        if al_equal(tail(old), nf):
+            return xa_gtyp_ev_pass(tail(decls), tbl, changed)
+        else:
+            return xa_gtyp_ev_pass(tail(decls), xa_avl_put(nm, nf, tbl), True)
+
+# Greatest fixpoint of the variance table: passes only demote, so `rounds` (one per declaration) always
+# reaches a stable table.
+def xa_gtyp_ev_fix(decls, tbl, rounds):
+    if (rounds <= 0):
+        return tbl
+    else:
+        r = xa_gtyp_ev_pass(decls, tbl, None)
+        if al_truthy(head(r)):
+            return xa_gtyp_ev_fix(decls, tail(r), al_wrap((rounds - 1)))
+        else:
+            return tail(r)
+
+# Seeds every declaration's effect parameters as covariant before the fixpoint demotes them.
+def xa_gtyp_ev_seed(decls, tbl):
+    if (decls is None):
+        return tbl
+    else:
+        return xa_gtyp_ev_seed(tail(decls), xa_avl_put(nth(0, head(decls)), xa_gtyp_ev_flags(nth(1, head(decls)), None, None), tbl))
+
+# Effect-parameter variance table for every user nominal in `st0`, keyed by the lowercase declaration name
+# and holding one flag per declared type parameter (`t` marks a covariant effect parameter).
+def xa_gtyp_effvar_tbl(keys, st0):
+    if (st0 is None):
+        return None
+    else:
+        decls = xa_gtyp_effvar_decls(keys, st0, None)
+        if (decls is None):
+            return None
+        else:
+            return xa_gtyp_ev_fix(decls, xa_gtyp_ev_seed(decls, None), (xa_list_len(decls) + 1))
+
+# True when type-argument position `idx` of user nominal `nm` is an effect parameter proven covariant, so a
+# narrower effect set may flow into it and two branches may union there.
+def xa_gtyp_eff_cov_at_p(nm, idx, subst):
+    tbl = xa_sb_get_val(" ?effcov", subst)
+    if (tbl is None):
+        return None
+    else:
+        hit = xa_avl_get(nm, tbl)
+        return (al_bool((not (hit is None))) and al_bool((not (xa_nth_safe(idx, tail(hit)) is None))))
+
+# Replaces each covariant effect argument of nominal `name` with the union of both branches' effects, so the
+# element-wise branch join widens `(Route !pure)` and `(Route !io)` to `(Route !io)`; every other position
+# keeps the value from `xs`.
+def xa_gtyp_join_ev_args(name, xs, ys, idx, subst, acc):
+    if ((xs is None) or (ys is None)):
+        return reverse(acc)
+    else:
+        da = xa_gtyp_deref(head(xs), subst)
+        db = xa_gtyp_deref(head(ys), subst)
+        return xa_gtyp_join_ev_args(name, tail(xs), tail(ys), (idx + 1), subst, cons(
+            (
+                xa_gtyp_join_eff(da, db)
+                if (al_truthy(xa_gtyp_eff_cov_at_p(name, idx, subst)) and
+                    pairp(da) and
+                    al_equal(head(da), "eff") and
+                    pairp(db) and
+                    al_equal(head(db), "eff"))
+                else head(xs)
+            ),
+            acc
+        ))
+
 # Variance of a container's type arguments: `strict` structural equality for `(pid M)` message protocols,
 # `cov` for immutable `list`/`vec`/`pvec` elements, and the closed-union guard for every other container.
 def xa_gtyp_inv_mode(name):
@@ -5143,7 +5536,11 @@ def xa_gtyp_push_g_args(name, mode, as_, bs, subst, idx, rem):
         ad = xa_gtyp_deref(a, subst)
         bd = xa_gtyp_deref(b, subst)
         effp = ((pairp(ad) and al_equal(head(ad), "eff")) or (pairp(bd) and al_equal(head(bd), "eff")))
-        rem1 = (cons(cons(a, b), rem) if al_truthy(effp) else (cons(cons(a, b), cons(cons(b, a), rem)) if al_eq(m, sym("strict")) else (cons(cons(b, a), rem) if al_eq(m, sym("contra")) else cons(cons(a, b), rem))))
+        rem1 = ((
+            cons(cons(sym("xa-gtyp-eff-cov"), cons(a, b)), rem)
+            if al_truthy(xa_gtyp_eff_cov_at_p(name, idx, subst))
+            else cons(cons(a, b), rem)
+        ) if al_truthy(effp) else (cons(cons(a, b), cons(cons(b, a), rem)) if al_eq(m, sym("strict")) else (cons(cons(b, a), rem) if al_eq(m, sym("contra")) else cons(cons(a, b), rem))))
         return xa_gtyp_push_g_args(name, mode, tail(as_), tail(bs), subst, (idx + 1), rem1)
 
 # True when any position of `name` requires a post-unification variance re-check (`'strict` always, because
@@ -5947,9 +6344,9 @@ def xa_gtyp_join_eval(t1, t2, kstk, dyn, n, strict_p):
     elif (stringp(d1) and stringp(d2)):
         s1 = xa_gtyp_norm_base(d1)
         s2 = xa_gtyp_norm_base(d2)
-        return xa_gtyp_join_cont((s1 if al_equal(s1, s2) else ("list" if ((al_equal(s1, "pair") and al_equal(s2, "list")) or
+        return xa_gtyp_join_cont((s1 if al_equal(s1, s2) else (xa_gtyp_num_join_base(s1, s2) if (not (xa_gtyp_num_join_base(s1, s2) is None)) else ("list" if ((al_equal(s1, "pair") and al_equal(s2, "list")) or
             (al_equal(s2, "pair") and al_equal(s1, "list"))) else ("vec" if ((al_equal(s1, "vec") and al_truthy(xa_typ_is_struct_p(s2))) or
-            (al_equal(s2, "vec") and al_truthy(xa_typ_is_struct_p(s1)))) else None))), kstk, dyn, n1, strict_p)
+            (al_equal(s2, "vec") and al_truthy(xa_typ_is_struct_p(s1)))) else None)))), kstk, dyn, n1, strict_p)
     elif (pairp(d1) and pairp(d2) and al_equal(head(d1), "tp") and al_equal(head(d2), "tp")):
         return xa_gtyp_join_cont((None if (not al_equal(nth(1, d1), nth(1, d2))) else (d1 if (al_truthy(xa_gtyp_vec_tp_p(d1)) and al_truthy(xa_gtyp_vec_tp_p(d2))) else ["tp", nth(1, d1)])), kstk, dyn, n1, strict_p)
     elif ((al_truthy(xa_gtyp_vec_tp_p(d1)) and al_truthy(xa_gtyp_vec_any_p(d2, subst))) or
@@ -5964,8 +6361,8 @@ def xa_gtyp_join_eval(t1, t2, kstk, dyn, n, strict_p):
         al_equal(nth(1, d1), nth(1, d2)) and
         al_equal(xa_list_len(nth(2, d1)), xa_list_len(nth(2, d2))) and
         pairp(nth(2, d1))):
-        a1 = nth(2, d1)
-        a2 = nth(2, d2)
+        a1 = xa_gtyp_join_ev_args(nth(1, d1), nth(2, d1), nth(2, d2), 0, subst, None)
+        a2 = xa_gtyp_join_ev_args(nth(1, d1), nth(2, d2), nth(2, d1), 0, subst, None)
         return xa_gtyp_join_eval(head(a1), head(a2), cons([0, nth(1, d1), None, tail(a1), tail(a2)], kstk), dyn, n1, strict_p)
     elif (pairp(d1) and
         pairp(d2) and
@@ -6361,6 +6758,10 @@ def xa_gtyp_pred_kind_must_p(bn, k):
     elif al_equal(bn, "f64p"):
         return al_equal(k, "f64")
     elif al_equal(bn, "numberp"):
+        return (al_equal(k, "i64") or al_equal(k, "int"))
+    elif al_equal(bn, "integerp"):
+        return (al_equal(k, "i64") or al_equal(k, "int"))
+    elif al_equal(bn, "fixnump"):
         return al_equal(k, "i64")
     elif al_equal(bn, "symbolp"):
         return al_equal(k, "sym")
@@ -6394,7 +6795,13 @@ def xa_gtyp_pred_kind_may_p(bn, k):
     if (k is None):
         return True
     elif al_equal(bn, "numberp"):
-        return (al_equal(k, "i64") or al_equal(k, "f64"))
+        return xa_str_in(k, "i64", "int", "num", "f64")
+    elif al_equal(bn, "integerp"):
+        return xa_str_in(k, "i64", "int", "num")
+    elif al_equal(bn, "fixnump"):
+        return xa_str_in(k, "i64", "int", "num")
+    elif al_equal(bn, "f64p"):
+        return (al_equal(k, "f64") or al_equal(k, "num"))
     elif al_equal(bn, "symbolp"):
         return (al_equal(k, "sym") or al_equal(k, "bool"))
     elif al_equal(bn, "pairp"):
@@ -6577,7 +6984,7 @@ def xa_gtyp_narrow_pred_bn_p(bn):
         True
         if al_equal(bn, "strbufp")
         else al_or(
-            xa_str_in(bn, "stringp", "f64p", "numberp", "symbolp", "slicep", "pidp"),
+            xa_str_in(bn, "stringp", "f64p", "numberp", "integerp", "fixnump", "symbolp", "slicep", "pidp"),
             lambda: al_or(
                 xa_str_in(bn, "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp"),
                 lambda: al_or(
@@ -6607,7 +7014,9 @@ def xa_gtyp_narrow_pred_type(bn, cur, truth):
         if (al_truthy(isopt) and
             ((al_equal(bn, "stringp") and al_equal(inner, "str")) or
                 (al_equal(bn, "f64p") and al_equal(inner, "f64")) or
-                (al_equal(bn, "numberp") and al_equal(inner, "i64")) or
+                (al_equal(bn, "numberp") and (al_equal(inner, "i64") or al_equal(inner, "int"))) or
+                (al_equal(bn, "integerp") and (al_equal(inner, "i64") or al_equal(inner, "int"))) or
+                (al_equal(bn, "fixnump") and al_equal(inner, "i64")) or
                 (al_equal(bn, "symbolp") and al_equal(inner, "sym")) or
                 (al_equal(bn, "slicep") and al_equal(inner, "slice")) or
                 (al_equal(bn, "strbufp") and al_equal(inner, "strbuf")) or
@@ -6657,15 +7066,30 @@ def xa_gtyp_narrow_pred_type(bn, cur, truth):
         else:
             return cons(True, "__err__")
     elif al_equal(bn, "f64p"):
-        if al_truthy(xa_gtyp_narrow_scalar_ok_p(inner, "f64")):
+        if (al_equal(inner, "num") or al_truthy(xa_gtyp_narrow_scalar_ok_p(inner, "f64"))):
             return cons(True, "f64")
         else:
             return cons(True, "__err__")
     elif al_equal(bn, "numberp"):
-        if al_equal(inner, "i64"):
-            return cons(True, "i64")
+        if al_truthy(xa_str_in(inner, "i64", "int", "num", "f64")):
+            return cons(True, inner)
         else:
             return None
+    elif al_equal(bn, "integerp"):
+        if al_equal(inner, "i64"):
+            return cons(True, "i64")
+        elif (al_equal(inner, "int") or al_equal(inner, "num")):
+            return cons(True, "int")
+        elif al_truthy(xa_gtyp_narrow_scalar_ok_p(inner, "int")):
+            return cons(True, "int")
+        else:
+            return cons(True, "__err__")
+    elif al_equal(bn, "fixnump"):
+        if (al_truthy(xa_str_in(inner, "i64", "int", "num")) or
+            al_truthy(xa_gtyp_narrow_scalar_ok_p(inner, "i64"))):
+            return cons(True, "i64")
+        else:
+            return cons(True, "__err__")
     elif al_equal(bn, "symbolp"):
         if (al_equal(inner, "bool") or al_equal(inner, "nil")):
             return None
@@ -8350,10 +8774,7 @@ def xa_gtyp_quote_atom_type(x):
     elif f64p(x):
         return "f64"
     elif numberp(x):
-        if al_truthy(xa_fixnum_fits(x)):
-            return "i64"
-        else:
-            return None
+        return xa_gtyp_int_lit_type(x)
     elif stringp(x):
         return "str"
     elif symbolp(x):
@@ -8477,7 +8898,7 @@ def xa_gtyp_quote_eval(qv, kstk, dyn):
     elif f64p(qv):
         return xa_gtyp_quote_cont("f64", kstk, dyn)
     elif numberp(qv):
-        return xa_gtyp_quote_cont(("i64" if al_truthy(xa_fixnum_fits(qv)) else None), kstk, dyn)
+        return xa_gtyp_quote_cont(xa_gtyp_int_lit_type(qv), kstk, dyn)
     elif stringp(qv):
         return xa_gtyp_quote_cont("str", kstk, dyn)
     elif symbolp(qv):
@@ -8749,7 +9170,12 @@ def xa_gtyp_non_num_loop(stk):
     else:
         t0 = head(stk)
         rem = tail(stk)
-        if ((t0 is None) or al_equal(t0, "__err__") or al_equal(t0, "i64") or al_equal(t0, "f64")):
+        if ((t0 is None) or
+            al_equal(t0, "__err__") or
+            al_equal(t0, "i64") or
+            al_equal(t0, "f64") or
+            al_equal(t0, "int") or
+            al_equal(t0, "num")):
             return xa_gtyp_non_num_loop(rem)
         elif (pairp(t0) and al_equal(head(t0), "uv")):
             return xa_gtyp_non_num_loop(rem)
@@ -8788,19 +9214,29 @@ def xa_gtyp_chk_num_args(hn, args, state, dyn):
         else:
             return xa_gtyp_chk_num_args(hn, tail(args), state, dyn)
 
-# Infers the numeric result type (`"i64"` if all args are `"i64"`, `"f64"` if all `"i64"`/`"f64"` with at least one `"f64"`, else `nil`).
-def xa_gtyp_num_res_type(args, subst, hasf):
+# Least upper bound of two numeric scalar result types; `i64` and `f64` keep their legacy `f64` join (f64
+# wins on `+`/`-`/`*`/`/`), while any `int`/`num` operand mixed with `f64` widens to the exact-or-float `num`.
+def xa_gtyp_num_res_join(a, b):
+    if al_equal(a, b):
+        return a
+    elif al_truthy(xa_gtyp_num_widen_ok_p(a, b)):
+        return b
+    elif al_truthy(xa_gtyp_num_widen_ok_p(b, a)):
+        return a
+    elif ((al_equal(a, "i64") and al_equal(b, "f64")) or (al_equal(a, "f64") and al_equal(b, "i64"))):
+        return "f64"
+    else:
+        return "num"
+
+# Infers the numeric result type by folding `xa-gtyp-num-res-join` over the argument types, starting from the
+# carried accumulator (`"i64"` for an empty argument list); any non-numeric argument makes the result gradual.
+def xa_gtyp_num_res_type(args, subst, acc):
     if (args is None):
-        if al_truthy(hasf):
-            return "f64"
-        else:
-            return "i64"
+        return acc
     else:
         t0 = xa_gtyp_deref(head(args), subst)
-        if al_equal(t0, "i64"):
-            return xa_gtyp_num_res_type(tail(args), subst, hasf)
-        elif al_equal(t0, "f64"):
-            return xa_gtyp_num_res_type(tail(args), subst, True)
+        if al_truthy(xa_gtyp_num_base_p(t0)):
+            return xa_gtyp_num_res_type(tail(args), subst, xa_gtyp_num_res_join(acc, t0))
         else:
             return None
 
@@ -10301,7 +10737,7 @@ def xa_gtyp_push_eff_g_pairs(name, mode, pts, ats, invp, idx, subst, acc):
         return acc
     else:
         m = xa_gtyp_inv_mode_at(name, mode, idx, subst)
-        ninv = (invp if al_truthy(invp) else (al_eq(m, sym("strict")) or al_eq(m, sym("contra"))))
+        ninv = (sym("cov") if ((invp is None) and al_truthy(xa_gtyp_eff_cov_at_p(name, idx, subst))) else (True if (al_truthy(invp) or al_eq(m, sym("strict")) or al_eq(m, sym("contra"))) else None))
         return xa_gtyp_push_eff_g_pairs(name, mode, tail(pts), tail(ats), invp, (idx + 1), subst, cons([head(pts), head(ats), ninv], acc))
 
 # Splits the effect variables a worklist of `(type . invp)` items mentions into `(fnevs . nomevs)`:
@@ -10574,6 +11010,17 @@ def xa_gtyp_bind_eff_work(stk, fneff, subst, emap, imap):
             elif al_equal(tg, "vn"):
                 es = xa_gtyp_eff_vec_elems(at)
                 return xa_gtyp_bind_eff_work((rem if (es is None) else xa_gtyp_push_eff_one_to_all(nth(2, pt), es, invp, rem)), fneff, subst, emap, imap)
+            elif (al_equal(tg, "eff") and al_eq(invp, sym("cov"))):
+                defp = (
+                    pairp(at) and
+                    (al_equal(head(at), "eff") and al_bool((xa_gtyp_evars_has_euv_p(nth(2, at)) is None)))
+                )
+                inp = xa_gtyp_evars_any_in_p(nth(2, pt), fneff)
+                return xa_gtyp_bind_eff_work(rem, fneff, subst, (
+                    xa_gtyp_bind_eff_evars(nth(2, pt), at, fneff, emap)
+                    if (al_truthy(defp) and al_truthy(inp))
+                    else emap
+                ), (imap if ((at is None) or (inp is None)) else (imap if al_truthy(defp) else xa_gtyp_bind_eff_inv_unk(nth(2, pt), fneff, imap))))
             elif al_equal(tg, "eff"):
                 return xa_gtyp_bind_eff_work(rem, fneff, subst, emap, (imap if ((at is None) or (xa_gtyp_evars_any_in_p(nth(2, pt), fneff) is None)) else (xa_gtyp_bind_eff_evars_k(nth(2, pt), at, fneff, imap, True) if (pairp(at) and al_equal(head(at), "eff") and (xa_gtyp_evars_has_euv_p(nth(2, at)) is None)) else xa_gtyp_bind_eff_inv_unk(nth(2, pt), fneff, imap))))
             else:
@@ -12847,10 +13294,13 @@ def xa_gtyp_apply_call_val(hn, args_orig, arg_vals0, env, state, dyn):
                             dyn1 = xa_gtyp_chk_bi_args(hn_2, argc, arg_vals, 0, state, dyn)
                             if (al_equal(hn_2, "int") and al_equal(argc, 1)):
                                 t0 = xa_gtyp_deref(head(arg_vals), head(dyn1))
-                                return cons(("i64" if (al_equal(t0, "f64") or al_equal(t0, "i64")) else None), dyn1)
+                                return cons(
+                                    ("i64" if (al_equal(t0, "f64") or al_equal(t0, "i64")) else ("int" if (al_equal(t0, "int") or al_equal(t0, "num")) else None)),
+                                    dyn1
+                                )
                             elif al_truthy(xa_str_in(hn_2, "+", "-", "*", "/")):
                                 dyn2 = xa_gtyp_chk_num_args(hn_2, arg_vals, state, dyn1)
-                                return cons((xa_gtyp_num_res_type(arg_vals, head(dyn2), None) if (argc > 0) else "i64"), dyn2)
+                                return cons((xa_gtyp_num_res_type(arg_vals, head(dyn2), "i64") if (argc > 0) else "i64"), dyn2)
                             elif al_truthy(xa_str_in(hn_2, "<", "<=", ">", ">=")):
                                 dyn2 = xa_gtyp_chk_num_args(hn_2, arg_vals, state, dyn1)
                                 return cons("bool", dyn2)
@@ -13142,7 +13592,7 @@ def xa_gtyp_try_atom_val(e, lex):
     elif f64p(e):
         return cons(sym("ok"), "f64")
     elif numberp(e):
-        return cons(sym("ok"), ("i64" if al_truthy(xa_fixnum_fits(e)) else None))
+        return cons(sym("ok"), xa_gtyp_int_lit_type(e))
     elif stringp(e):
         return cons(sym("ok"), "str")
     elif symbolp(e):
@@ -13171,7 +13621,7 @@ def xa_gtyp_eval(expr, env, kstk, state, dyn):
     elif f64p(expr):
         return xa_gtyp_cont("f64", env, kstk, state, dyn)
     elif numberp(expr):
-        return xa_gtyp_cont(("i64" if al_truthy(xa_fixnum_fits(expr)) else None), env, kstk, state, dyn)
+        return xa_gtyp_cont(xa_gtyp_int_lit_type(expr), env, kstk, state, dyn)
     elif stringp(expr):
         return xa_gtyp_cont("str", env, kstk, state, dyn)
     elif symbolp(expr):
@@ -14491,11 +14941,13 @@ def xa_gtyp_check_mod_lim(names, funs, tops, ft2, st0, msets, wlim):
     )
     fnidx = (None if (ft2 is None) else xa_gtyp_build_ft2_norm(map_keys(ft2), ft2, gidx, has_gen, st1, {}))
     st0a = map_put(map_put(map_put(map_put(map_put(map_put(map_put(st1, " ?gfn-index", gidx), " ?gfntp-index", tpidx), " ?gfneff-index", efidx), " ?gfn-mono", midx), " ?ft2-norm", fnidx), " ?has-user-std", has_ustd), " ?has-struct-data", has_sd)
-    st0_2 = (
+    st0b = (
         xa_gtyp_with_claim_noms(keys, xa_gtyp_with_tvar_noms(keys, map_put(st0a, " ?gtyp-msets", msets)))
         if al_truthy(has_gen)
         else st0a
     )
+    evtbl = (xa_gtyp_effvar_tbl(keys, st0b) if al_truthy(has_gen) else None)
+    st0_2 = (st0b if (evtbl is None) else map_put(st0b, " ?effcov", evtbl))
     eligible = xa_gtyp_infer_names(names, funs, st0_2, has_gen, None)
     c1 = (xa_gtyp_flag_cands(names, funs, st0_2, None, True, None) if al_truthy(has_gen) else None)
     f1 = (
@@ -14660,6 +15112,10 @@ def xa_inline_type_guard_base(vsym, pt, st0):
         ]
     elif al_equal(pt, "f64"):
         return [sym("__xa_b_f64p"), vsym]
+    elif al_equal(pt, "int"):
+        return [sym("and"), [sym("__xa_b_numberp"), vsym], [sym("__xa_b_not"), [sym("__xa_b_f64p"), vsym]]]
+    elif al_equal(pt, "num"):
+        return [sym("or"), [sym("__xa_b_numberp"), vsym], [sym("__xa_b_f64p"), vsym]]
     elif al_equal(pt, "str"):
         return [sym("__xa_b_stringp"), vsym]
     elif al_equal(pt, "sym"):

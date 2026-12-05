@@ -4,6 +4,15 @@
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
 // al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
+impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
+impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
+impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
+macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
+alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
+fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
@@ -131,12 +140,12 @@ pub fn xaire_i64_max() -> Val {
 
 /// Unsigned 64-bit sign-bit threshold (2^63) for two's-complement wrapping and f64 sign bits.
 pub fn xaire_i64_half() -> Val {
-    bigint("9223372036854775808")
+    9223372036854775808i128
 }
 
 /// Full 64-bit modulus (2^64) for AIR-L unsigned wrapping and high-half multiply scaling.
 pub fn xaire_u64_mod() -> Val {
-    bigint("18446744073709551616")
+    18446744073709551616i128
 }
 
 /// Full 32-bit modulus (2^32) for splitting 64-bit bitwise ops into fixnum-safe halves.
@@ -161,7 +170,7 @@ pub fn xaire_fx_wrap(n: Val) -> Val {
 
 /// Host fixnums fit in signed i64. Keep the original modulo path for boxed integers.
 pub fn xaire_i64_wrap(n: Val) -> Val {
-    if al_truthy(xaire_fixnum_p(n)) {
+    if al_truthy(&(xaire_fixnum_p(n))) {
         n
     } else {
         let r = al_mod(n, xaire_u64_mod());
@@ -425,7 +434,7 @@ pub fn xaire_trunc_div(a: Val, b: Val) -> Val {
     let aa = (if (a < 0) { (0 - a) } else { a });
     let bb = (if (b < 0) { (0 - b) } else { b });
     let q = al_div(aa, bb);
-    if al_truthy(neg) {
+    if al_truthy(&(neg)) {
         (0 - q)
     } else {
         q
@@ -495,7 +504,7 @@ pub fn xaire_list_set<A>(xs: Vec<A>, idx: i64, v: A) -> Vec<A> {
 pub fn xaire_list_every<A>(pred: impl Fn(A) -> bool, xs: Vec<A>) -> bool {
     if xs.is_none() {
         true
-    } else if al_truthy(pred(head(xs))) {
+    } else if al_truthy(&(pred(head(xs)))) {
         xaire_list_every(pred, tail(xs))
     } else {
         None
@@ -591,9 +600,9 @@ pub fn xaire_parse_int_str(s: String) -> Val {
     let n = s.len();
     if (n == 0) {
         None
-    } else if ((n > 1) && (al_at(s, 0) == 45) && al_truthy(xaire_all_digits_p(s, 1, n))) {
+    } else if ((n > 1) && (al_at(s, 0) == 45) && al_truthy(&(xaire_all_digits_p(s, 1, n)))) {
         (s as i64)
-    } else if al_truthy(xaire_all_digits_p(s, 0, n)) {
+    } else if al_truthy(&(xaire_all_digits_p(s, 0, n))) {
         (s as i64)
     } else {
         None
@@ -739,7 +748,7 @@ pub fn xaire_bits_to_f64(u64: Val) -> f64 {
     let exp = al_div(rem1, p52);
     let frac = al_mod(rem1, p52);
     let mag = (if (exp == 2047) { (if (frac == 0) { xaire_f64_inf() } else { xaire_f64_nan() }) } else { (if (exp == 0) { (if (frac == 0) { f64(0) } else { xaire_f64_ldexp(f64(frac), -1074) }) } else { xaire_f64_ldexp(f64((p52 + frac)), (exp - 1075)) }) });
-    if al_truthy(xaire_f64_nan_p(mag)) {
+    if al_truthy(&(xaire_f64_nan_p(mag))) {
         mag
     } else if (sign == 1) {
         (mag * f64(-1))
@@ -761,14 +770,14 @@ pub fn xaire_f64_scale_step(ax: f64, e: i64, lo: f64, hi: f64) -> (f64, i64) {
 
 /// Encodes an f64 into its exact 64-bit IEEE-754 bit pattern (canonical qNaN for NaN, preserving -0.0).
 pub fn xaire_f64_to_bits(x: f64) -> Val {
-    if al_truthy(xaire_f64_nan_p(x)) {
+    if al_truthy(&(xaire_f64_nan_p(x))) {
         9221120237041090560
     } else if (x == xaire_f64_inf()) {
         9218868437227405312
     } else if (x == xaire_f64_ninf()) {
-        bigint("18442240474082181120")
+        18442240474082181120i128
     } else if (x == f64(0)) {
-        if al_truthy(xaire_f64_neg_zero_p(x)) {
+        if al_truthy(&(xaire_f64_neg_zero_p(x))) {
             xaire_i64_half()
         } else {
             0
@@ -804,7 +813,7 @@ pub fn xaire_bits32_to_f64(u32: Val) -> f64 {
     let exp = al_div(rem1, p23);
     let frac = al_mod(rem1, p23);
     let mag = (if (exp == 255) { (if (frac == 0) { xaire_f64_inf() } else { xaire_f64_nan() }) } else { (if (exp == 0) { (if (frac == 0) { f64(0) } else { xaire_f64_ldexp(f64(frac), -149) }) } else { xaire_f64_ldexp(f64((p23 + frac)), (exp - 150)) }) });
-    if al_truthy(xaire_f64_nan_p(mag)) {
+    if al_truthy(&(xaire_f64_nan_p(mag))) {
         mag
     } else if (sign == 1) {
         (mag * f64(-1))
@@ -815,14 +824,14 @@ pub fn xaire_bits32_to_f64(u32: Val) -> f64 {
 
 /// Rounds an f64 to IEEE-754 binary32 bits using exact round-to-nearest-even across normal and subnormal ranges.
 pub fn xaire_f64_to_bits32(x: f64) -> i64 {
-    if al_truthy(xaire_f64_nan_p(x)) {
+    if al_truthy(&(xaire_f64_nan_p(x))) {
         2143289344
     } else if (x == xaire_f64_inf()) {
         2139095040
     } else if (x == xaire_f64_ninf()) {
         4286578688
     } else if (x == f64(0)) {
-        if al_truthy(xaire_f64_neg_zero_p(x)) {
+        if al_truthy(&(xaire_f64_neg_zero_p(x))) {
             2147483648
         } else {
             0
@@ -847,7 +856,7 @@ pub fn xaire_f64_to_bits32(x: f64) -> i64 {
             let rem = al_mod(mant53, den);
             let half = al_div(den, 2);
             let up = ((rem > half) || ((rem == half) && (al_mod(q, 2) == 1)));
-            let q1 = (if al_truthy(up) { (q + 1) } else { q });
+            let q1 = (if al_truthy(&(up)) { (q + 1) } else { q });
             if (shift > 0) {
                 if (q1 >= 8388608) {
                     (sb32 + 8388608)
@@ -935,7 +944,7 @@ pub fn xaire_round_dyadic_f64(mag: Val, exp: i64, sign: i64) -> f64 {
                     let rem = al_mod(mag, d);
                     let half = al_div(d, 2);
                     let up = ((rem > half) || ((rem == half) && (al_mod(q, 2) == 1)));
-                    if al_truthy(up) {
+                    if al_truthy(&(up)) {
                         (q + 1)
                     } else {
                         q
@@ -999,7 +1008,7 @@ pub fn xaire_round_dyadic_f32(mag: Val, exp: i64, sign: i64) -> f64 {
                     let rem = al_mod(mag, d);
                     let half = al_div(d, 2);
                     let up = ((rem > half) || ((rem == half) && (al_mod(q, 2) == 1)));
-                    if al_truthy(up) {
+                    if al_truthy(&(up)) {
                         (q + 1)
                     } else {
                         q
@@ -1047,9 +1056,9 @@ pub fn xaire_f64_unpack_fin(x: f64) -> XaaeIntList {
 
 /// Computes single-rounding IEEE-754 fused multiply-add (a*b + c) for f64/f32 using exact BigInt arithmetic and sticky bits.
 pub fn xaire_fma_core(a: f64, b: f64, c: f64, is_f32: bool) -> f64 {
-    if (al_truthy(xaire_f64_nan_p(a)) ||
-        al_truthy(xaire_f64_nan_p(b)) ||
-        al_truthy(xaire_f64_nan_p(c))) {
+    if (al_truthy(&(xaire_f64_nan_p(a))) ||
+        al_truthy(&(xaire_f64_nan_p(b))) ||
+        al_truthy(&(xaire_f64_nan_p(c)))) {
         xaire_f64_nan()
     } else if ((a == xaire_f64_inf()) ||
         (a == xaire_f64_ninf()) ||
@@ -1060,9 +1069,9 @@ pub fn xaire_fma_core(a: f64, b: f64, c: f64, is_f32: bool) -> f64 {
         } else {
             let p = (a * b);
             let pneg = (p < f64(0));
-            if ((c == xaire_f64_inf()) && al_truthy(pneg)) {
+            if ((c == xaire_f64_inf()) && al_truthy(&(pneg))) {
                 xaire_f64_nan()
-            } else if ((c == xaire_f64_ninf()) && (!al_truthy(pneg))) {
+            } else if ((c == xaire_f64_ninf()) && (!al_truthy(&(pneg)))) {
                 xaire_f64_nan()
             } else {
                 p
@@ -1093,13 +1102,13 @@ pub fn xaire_fma_core(a: f64, b: f64, c: f64, is_f32: bool) -> f64 {
                 f64(0)
             }
         } else if (pmag == 0) {
-            if al_truthy(is_f32) {
+            if al_truthy(&(is_f32)) {
                 xaire_round_f32(c)
             } else {
                 c
             }
         } else if (mc == 0) {
-            if al_truthy(is_f32) {
+            if al_truthy(&(is_f32)) {
                 xaire_round_dyadic_f32(pmag, pexp, psign)
             } else {
                 xaire_round_dyadic_f64(pmag, pexp, psign)
@@ -1119,7 +1128,7 @@ pub fn xaire_fma_core(a: f64, b: f64, c: f64, is_f32: bool) -> f64 {
                 let tmag = (if (tot < 0) { (0 - tot) } else { tot });
                 if (tot == 0) {
                     f64(0)
-                } else if al_truthy(is_f32) {
+                } else if al_truthy(&(is_f32)) {
                     xaire_round_dyadic_f32(tmag, (pexp - 120), tsign)
                 } else {
                     xaire_round_dyadic_f64(tmag, (pexp - 120), tsign)
@@ -1135,7 +1144,7 @@ pub fn xaire_fma_core(a: f64, b: f64, c: f64, is_f32: bool) -> f64 {
                 let tmag = (if (tot < 0) { (0 - tot) } else { tot });
                 if (tot == 0) {
                     f64(0)
-                } else if al_truthy(is_f32) {
+                } else if al_truthy(&(is_f32)) {
                     xaire_round_dyadic_f32(tmag, (ec - 120), tsign)
                 } else {
                     xaire_round_dyadic_f64(tmag, (ec - 120), tsign)
@@ -1150,7 +1159,7 @@ pub fn xaire_fma_core(a: f64, b: f64, c: f64, is_f32: bool) -> f64 {
                 } else {
                     let tsign = (if (tot < 0) { 1 } else { 0 });
                     let tmag = (if (tot < 0) { (0 - tot) } else { tot });
-                    if al_truthy(is_f32) {
+                    if al_truthy(&(is_f32)) {
                         xaire_round_dyadic_f32(tmag, base_e, tsign)
                     } else {
                         xaire_round_dyadic_f64(tmag, base_e, tsign)
@@ -1175,35 +1184,35 @@ pub fn xaire_f32_fma(a: f64, b: f64, c: f64) -> f64 {
 pub fn xaire_fcmp(pred: String, a: f64, b: f64) -> bool {
     let ord = ((a == a) && (b == b));
     if ((pred == "eq") || (pred == "oeq") || (pred == "==")) {
-        (if al_truthy(ord) { (a == b) } else { None })
+        (if al_truthy(&(ord)) { (a == b) } else { None })
     } else if ((pred == "ne") || (pred == "une") || (pred == "!=")) {
-        ((!al_truthy(ord)) || (!(a == b)))
+        ((!al_truthy(&(ord))) || (!(a == b)))
     } else if (pred == "one") {
-        (if al_truthy(ord) { (!(a == b)) } else { None })
+        (if al_truthy(&(ord)) { (!(a == b)) } else { None })
     } else if (pred == "ueq") {
-        ((!al_truthy(ord)) || (a == b))
+        ((!al_truthy(&(ord))) || (a == b))
     } else if ((pred == "lt") || (pred == "olt") || (pred == "<")) {
-        (if al_truthy(ord) { (a < b) } else { None })
+        (if al_truthy(&(ord)) { (a < b) } else { None })
     } else if ((pred == "le") || (pred == "ole") || (pred == "<=")) {
-        (if al_truthy(ord) { ((a < b) || (a == b)) } else { None })
+        (if al_truthy(&(ord)) { ((a < b) || (a == b)) } else { None })
     } else if ((pred == "gt") || (pred == "ogt") || (pred == ">")) {
-        (if al_truthy(ord) { (a > b) } else { None })
+        (if al_truthy(&(ord)) { (a > b) } else { None })
     } else if ((pred == "ge") || (pred == "oge") || (pred == ">=")) {
-        (if al_truthy(ord) { ((a > b) || (a == b)) } else { None })
+        (if al_truthy(&(ord)) { ((a > b) || (a == b)) } else { None })
     } else if (pred == "ult") {
-        ((!al_truthy(ord)) || (a < b))
+        ((!al_truthy(&(ord))) || (a < b))
     } else if (pred == "ule") {
-        ((!al_truthy(ord)) || ((a < b) || (a == b)))
+        ((!al_truthy(&(ord))) || ((a < b) || (a == b)))
     } else if (pred == "ugt") {
-        ((!al_truthy(ord)) || (a > b))
+        ((!al_truthy(&(ord))) || (a > b))
     } else if (pred == "uge") {
-        ((!al_truthy(ord)) || ((a > b) || (a == b)))
+        ((!al_truthy(&(ord))) || ((a > b) || (a == b)))
     } else if (pred == "ord") {
         ord
     } else if (pred == "uno") {
-        (!al_truthy(ord))
+        (!al_truthy(&(ord)))
     } else {
-        (if al_truthy(ord) { (a == b) } else { None })
+        (if al_truthy(&(ord)) { (a == b) } else { None })
     }
 }
 
@@ -1310,12 +1319,12 @@ pub fn xaire_special_val_p(v: Val) -> bool {
 
 /// Extracts an integer from raw i64/ptr/b1 or boxed integer values for permissive AIR-L integer consumers.
 pub fn xaire_unwrap_int(v: Val) -> Val {
-    if al_truthy(xaire_tag_head_p(v, sym("xaire-i64"))) {
+    if al_truthy(&(xaire_tag_head_p(v, sym("xaire-i64")))) {
         nth(1, v)
-    } else if al_truthy(xaire_tag_head_p(v, sym("xaire-ptr"))) {
+    } else if al_truthy(&(xaire_tag_head_p(v, sym("xaire-ptr")))) {
         nth(1, v)
-    } else if al_truthy(xaire_tag_head_p(v, sym("xaire-b1"))) {
-        if al_truthy(nth(1, v)) {
+    } else if al_truthy(&(xaire_tag_head_p(v, sym("xaire-b1")))) {
+        if al_truthy(&(nth(1, v))) {
             1
         } else {
             0
@@ -1329,7 +1338,7 @@ pub fn xaire_unwrap_int(v: Val) -> Val {
 
 /// Extracts an integer only from raw i64 or boxed integer values, rejecting pointers and b1 booleans.
 pub fn xaire_unwrap_strict_int(v: Val) -> Val {
-    if al_truthy(xaire_tag_head_p(v, sym("xaire-i64"))) {
+    if al_truthy(&(xaire_tag_head_p(v, sym("xaire-i64")))) {
         nth(1, v)
     } else if numberp(v) {
         v
@@ -1340,7 +1349,7 @@ pub fn xaire_unwrap_strict_int(v: Val) -> Val {
 
 /// Extracts a host f64 from either a raw xaire-f64 wrapper or a boxed host f64.
 pub fn xaire_unwrap_f64(v: Val) -> Val {
-    if al_truthy(xaire_tag_head_p(v, sym("xaire-f64"))) {
+    if al_truthy(&(xaire_tag_head_p(v, sym("xaire-f64")))) {
         nth(1, v)
     } else if f64p(v) {
         v
@@ -1423,7 +1432,7 @@ pub fn xaire_check_no_dead_wl(wl: XaaeAnyList, dead_gens: XaaeGenSet, agen: Xaae
         let (ok, dv): (bool, _) = xaire_deref(cur, dead_gens);
         if ok.is_none() {
             (None, dv)
-        } else if al_truthy(xaire_tag_head_p(dv, sym("xaire-href"))) {
+        } else if al_truthy(&(xaire_tag_head_p(dv, sym("xaire-href")))) {
             let addr = nth(1, dv);
             let g = agen.get(addr);
             if (numberp(g) && dead_gens.contains_key(g)) {
@@ -1431,13 +1440,13 @@ pub fn xaire_check_no_dead_wl(wl: XaaeAnyList, dead_gens: XaaeGenSet, agen: Xaae
             } else {
                 xaire_check_no_dead_wl(rem, dead_gens, agen)
             }
-        } else if al_truthy(xaire_raw_p(dv)) {
+        } else if al_truthy(&(xaire_raw_p(dv))) {
             xaire_check_no_dead_wl(rem, dead_gens, agen)
-        } else if al_truthy(xaire_tag_head_p(dv, sym("xaire-clo"))) {
+        } else if al_truthy(&(xaire_tag_head_p(dv, sym("xaire-clo")))) {
             xaire_check_no_dead_wl(xaire_push_all_wl(nth(2, dv), rem), dead_gens, agen)
-        } else if al_truthy(xaire_tag_head_p(dv, sym("xaire-fut"))) {
+        } else if al_truthy(&(xaire_tag_head_p(dv, sym("xaire-fut")))) {
             xaire_check_no_dead_wl(cons(nth(1, dv), rem), dead_gens, agen)
-        } else if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) {
+        } else if al_truthy(&(xaire_tag_head_p(dv, sym("xaire-struct")))) {
             xaire_check_no_dead_wl(xaire_push_all_wl(nth(2, dv), rem), dead_gens, agen)
         } else if pairp(dv) {
             xaire_check_no_dead_wl(cons(head(dv), cons(tail(dv), rem)), dead_gens, agen)
@@ -1507,7 +1516,7 @@ pub fn xaire_href_raw_struct_fields(mem: XaaeMemMap, addr: Val, off: i64, totb: 
     if (off >= totb) {
         reverse(acc)
     } else {
-        let el = if al_truthy(is_f64) {
+        let el = if al_truthy(&(is_f64)) {
             xaire_unwrap_f64(xaire_mem_load(mem, (addr + off), "f64"))
         } else {
             xaire_unwrap_int(xaire_mem_load(mem, (addr + off), "i64"))
@@ -1557,14 +1566,16 @@ pub fn xaire_deref_mem(v: Val, dead_gens: XaaeGenSet, mem: XaaeMemMap) -> (bool,
 
 /// Walks a cons spine (unwrapping arena wrappers and tag-1 heap hrefs) for top-level result reification.
 pub fn xaire_reify_mem_collect_spine(cur: Val, mem: XaaeMemMap, rev_acc: XaaeAnyList) -> Val {
-    if al_truthy(xaire_tag_head_p(cur, sym("xaire-aobj"))) {
+    if al_truthy(&(xaire_tag_head_p(cur, sym("xaire-aobj")))) {
         xaire_reify_mem_collect_spine(nth(2, cur), mem, rev_acc)
     } else if cur.is_none() {
         (reverse(rev_acc), None)
-    } else if (al_truthy(xaire_tag_head_p(cur, sym("xaire-href"))) && (nth(2, cur) == 1) && (!mem.is_none())) {
+    } else if (al_truthy(&(xaire_tag_head_p(cur, sym("xaire-href")))) &&
+        (nth(2, cur) == 1) &&
+        (!mem.is_none())) {
         let addr = nth(1, cur);
         xaire_reify_mem_collect_spine(xaire_mem_load(mem, (addr + 16), "val"), mem, cons(xaire_mem_load(mem, (addr + 8), "val"), rev_acc))
-    } else if (pairp(cur) && (!al_truthy(xaire_raw_p(cur))) && (!al_truthy(xaire_special_val_p(cur)))) {
+    } else if (pairp(cur) && (!al_truthy(&(xaire_raw_p(cur)))) && (!al_truthy(&(xaire_special_val_p(cur))))) {
         xaire_reify_mem_collect_spine(tail(cur), mem, cons(head(cur), rev_acc))
     } else {
         (reverse(rev_acc), cur)
@@ -1574,9 +1585,9 @@ pub fn xaire_reify_mem_collect_spine(cur: Val, mem: XaaeMemMap, rev_acc: XaaeAny
 /// Explicit-stack iterative loop materializing AIR-L heap hrefs and arena wrappers at arbitrary nesting depth.
 pub fn xaire_reify_mem_loop(mode: Symbol, v: Val, stk: XaaeAnyList, mem: XaaeMemMap) -> Val {
     if al_eq(mode, sym("enter")) {
-        if al_truthy(xaire_tag_head_p(v, sym("xaire-aobj"))) {
+        if al_truthy(&(xaire_tag_head_p(v, sym("xaire-aobj")))) {
             xaire_reify_mem_loop(sym("enter"), nth(2, v), stk, mem)
-        } else if (al_truthy(xaire_tag_head_p(v, sym("xaire-href"))) && (!mem.is_none())) {
+        } else if (al_truthy(&(xaire_tag_head_p(v, sym("xaire-href")))) && (!mem.is_none())) {
             let addr = nth(1, v);
             let htag = nth(2, v);
             if (htag == 1) {
@@ -1615,7 +1626,7 @@ pub fn xaire_reify_mem_loop(mode: Symbol, v: Val, stk: XaaeAnyList, mem: XaaeMem
             } else {
                 xaire_reify_mem_loop(sym("ret"), v, stk, mem)
             }
-        } else if (pairp(v) && (!al_truthy(xaire_raw_p(v))) && (!al_truthy(xaire_special_val_p(v)))) {
+        } else if (pairp(v) && (!al_truthy(&(xaire_raw_p(v)))) && (!al_truthy(&(xaire_special_val_p(v))))) {
             let (elems, tail_2) = xaire_reify_mem_collect_spine(v, mem, None);
             xaire_reify_mem_loop(sym("enter"), head(elems), cons(vec![sym("list-elems"), tail(elems), None, (!tail_2.is_none()), tail_2], stk), mem)
         } else if vecp(v) {
@@ -1658,7 +1669,7 @@ pub fn xaire_reify_mem_loop(mode: Symbol, v: Val, stk: XaaeAnyList, mem: XaaeMem
             let raw_tail = nth(4, fr);
             if (!rem.is_none()) {
                 xaire_reify_mem_loop(sym("enter"), head(rem), cons(vec![sym("list-elems"), tail(rem), ndone, has_tail, raw_tail], rest), mem)
-            } else if al_truthy(has_tail) {
+            } else if al_truthy(&(has_tail)) {
                 xaire_reify_mem_loop(sym("enter"), raw_tail, cons(vec![sym("list-tail"), ndone], rest), mem)
             } else {
                 xaire_reify_mem_loop(sym("ret"), reverse(ndone), rest, mem)
@@ -1714,19 +1725,19 @@ pub fn xaire_key_canon_loop(wl: XaaeAnyList, top: bool) -> bool {
     } else {
         let v = head(wl);
         let rem = tail(wl);
-        if al_truthy(xaire_tag_head_p(v, sym("xaire-href"))) {
+        if al_truthy(&(xaire_tag_head_p(v, sym("xaire-href")))) {
             true
-        } else if al_truthy(xaire_tag_head_p(v, sym("xaire-aobj"))) {
-            if al_truthy(top) {
+        } else if al_truthy(&(xaire_tag_head_p(v, sym("xaire-aobj")))) {
+            if al_truthy(&(top)) {
                 xaire_key_canon_loop(cons(nth(2, v), rem), None)
             } else {
                 true
             }
-        } else if al_truthy(xaire_tag_head_p(v, sym("xaire-struct"))) {
+        } else if al_truthy(&(xaire_tag_head_p(v, sym("xaire-struct")))) {
             xaire_key_canon_loop(append(nth(2, v), rem), None)
-        } else if (al_truthy(xaire_mkv_p(v)) || al_truthy(xaire_nanreg_key_p(v))) {
+        } else if (al_truthy(&(xaire_mkv_p(v))) || al_truthy(&(xaire_nanreg_key_p(v)))) {
             true
-        } else if (pairp(v) && (!al_truthy(xaire_raw_p(v))) && (!al_truthy(xaire_special_val_p(v)))) {
+        } else if (pairp(v) && (!al_truthy(&(xaire_raw_p(v)))) && (!al_truthy(&(xaire_special_val_p(v))))) {
             xaire_key_canon_loop(cons(head(v), cons(tail(v), rem)), None)
         } else if vecp(v) {
             xaire_key_canon_loop(append(xaire_vec_to_list(v), rem), None)
@@ -1742,7 +1753,7 @@ pub fn xaire_key_canon_loop(wl: XaaeAnyList, top: bool) -> bool {
 /// host value, so lookups use the same structural `equal` (and map-keys the same order) as native code and alien-eval
 /// instead of the virtual address of one particular copy; other keys are used as-is.
 pub fn xaire_map_key(dk: Val, mem: XaaeMemMap) -> Val {
-    if ((!mem.is_none()) && al_truthy(xaire_key_canon_loop(vec![dk], true))) {
+    if ((!mem.is_none()) && al_truthy(&(xaire_key_canon_loop(vec![dk], true)))) {
         xaire_reify_mem_val(dk, mem)
     } else {
         dk
@@ -1762,7 +1773,7 @@ pub fn xaire_mkv_p(v: Val) -> bool {
 
 /// Stored map value -> program value (unboxing a canonical-key entry).
 pub fn xaire_mkv_val(v: Val) -> Val {
-    if al_truthy(xaire_mkv_p(v)) {
+    if al_truthy(&(xaire_mkv_p(v))) {
         al_at(v, 2)
     } else {
         v
@@ -1771,7 +1782,7 @@ pub fn xaire_mkv_val(v: Val) -> Val {
 
 /// Stored map key/value -> the key object the program inserted (raw-struct hrefs stay usable by accessors).
 pub fn xaire_mkv_key(k: Val, v: Val) -> Val {
-    if al_truthy(xaire_mkv_p(v)) {
+    if al_truthy(&(xaire_mkv_p(v))) {
         al_at(v, 1)
     } else {
         k
@@ -1839,9 +1850,9 @@ pub fn xaire_fvec_nan_eq_p(a: Val, b: Val, i: i64, n: i64, is_f32: bool) -> bool
     if (i >= n) {
         true
     } else {
-        let x = (if al_truthy(is_f32) { al_vec_ref(a, i) } else { al_vec_ref(a, i) });
-        let y = (if al_truthy(is_f32) { al_vec_ref(b, i) } else { al_vec_ref(b, i) });
-        if ((al_truthy(xaire_f64_nan_p(x)) && al_truthy(xaire_f64_nan_p(y))) || (x == y)) {
+        let x = (if al_truthy(&(is_f32)) { al_vec_ref(a, i) } else { al_vec_ref(a, i) });
+        let y = (if al_truthy(&(is_f32)) { al_vec_ref(b, i) } else { al_vec_ref(b, i) });
+        if ((al_truthy(&(xaire_f64_nan_p(x))) && al_truthy(&(xaire_f64_nan_p(y)))) || (x == y)) {
             xaire_fvec_nan_eq_p(a, b, (i + 1), n, is_f32)
         } else {
             None
@@ -1858,7 +1869,7 @@ pub fn xaire_nan_equal_wl(wl: XaaePairList<Val, Val>) -> bool {
         let b = tail(head(wl));
         let rem = tail(wl);
         if (f64p(a) && f64p(b)) {
-            if ((al_truthy(xaire_f64_nan_p(a)) && al_truthy(xaire_f64_nan_p(b))) || (a == b)) {
+            if ((al_truthy(&(xaire_f64_nan_p(a))) && al_truthy(&(xaire_f64_nan_p(b)))) || (a == b)) {
                 xaire_nan_equal_wl(rem)
             } else {
                 None
@@ -1878,13 +1889,13 @@ pub fn xaire_nan_equal_wl(wl: XaaePairList<Val, Val>) -> bool {
                 None
             }
         } else if (f64_vecp(a) && f64_vecp(b)) {
-            if ((a.len() == b.len()) && al_truthy(xaire_fvec_nan_eq_p(a, b, 0, a.len(), None))) {
+            if ((a.len() == b.len()) && al_truthy(&(xaire_fvec_nan_eq_p(a, b, 0, a.len(), None)))) {
                 xaire_nan_equal_wl(rem)
             } else {
                 None
             }
         } else if (f32_vecp(a) && f32_vecp(b)) {
-            if ((a.len() == b.len()) && al_truthy(xaire_fvec_nan_eq_p(a, b, 0, a.len(), true))) {
+            if ((a.len() == b.len()) && al_truthy(&(xaire_fvec_nan_eq_p(a, b, 0, a.len(), true)))) {
                 xaire_nan_equal_wl(rem)
             } else {
                 None
@@ -1901,7 +1912,7 @@ pub fn xaire_nan_equal_wl(wl: XaaePairList<Val, Val>) -> bool {
 pub fn xaire_nanreg_take(reg: XaaeAnyList, ck: Val, acc: XaaeAnyList) -> Val {
     if reg.is_none() {
         (None, reverse(acc))
-    } else if al_truthy(xaire_nan_equal_wl(vec![cons(al_at(head(reg), 3), ck)])) {
+    } else if al_truthy(&(xaire_nan_equal_wl(vec![cons(al_at(head(reg), 3), ck)]))) {
         (head(reg), append(reverse(acc), tail(reg)))
     } else {
         xaire_nanreg_take(tail(reg), ck, cons(head(reg), acc))
@@ -1913,7 +1924,7 @@ pub fn xaire_nanreg_take(reg: XaaeAnyList, ck: Val, acc: XaaeAnyList) -> Val {
 pub fn xaire_map_entries_loop(ks: XaaeAnyList, m: XaaeEnvMap, reg: XaaeAnyList, acc: XaaePairList<Val, Val>) -> XaaePairList<Val, Val> {
     if ks.is_none() {
         reverse(acc)
-    } else if al_truthy(xaire_nanreg_key_p(head(ks))) {
+    } else if al_truthy(&(xaire_nanreg_key_p(head(ks)))) {
         xaire_map_entries_loop(tail(ks), m, reg, acc)
     } else if (head(ks) == head(ks)) {
         xaire_map_entries_loop(tail(ks), m, reg, cons(cons(head(ks), m.get(head(ks))), acc))
@@ -1946,7 +1957,7 @@ pub fn xaire_entries_orig_keys(es: XaaePairList<Val, Val>, acc: XaaeAnyList) -> 
 pub fn xaire_map_has_mkv_p(ks: XaaeAnyList, m: XaaeEnvMap) -> bool {
     if ks.is_none() {
         None
-    } else if al_truthy(xaire_mkv_p(m.get(head(ks)))) {
+    } else if al_truthy(&(xaire_mkv_p(m.get(head(ks))))) {
         true
     } else {
         xaire_map_has_mkv_p(tail(ks), m)
@@ -1956,7 +1967,8 @@ pub fn xaire_map_has_mkv_p(ks: XaaeAnyList, m: XaaeEnvMap) -> bool {
 /// Rebuild a host map with canonical-key entry boxes replaced by their values and no registry (for printing, equality
 /// and reification, where the canonical key prints and compares exactly like the original object).
 pub fn xaire_map_plain(m: XaaeEnvMap) -> XaaeEnvMap {
-    if ((!m.contains_key(xaire_nanreg_key())) && (!(al_truthy(xaire_map_has_mkv_p(map_keys(m), m))))) {
+    if ((!m.contains_key(xaire_nanreg_key())) &&
+        (!(al_truthy(&(xaire_map_has_mkv_p(map_keys(m), m)))))) {
         m
     } else {
         xaire_plain_from_entries(xaire_map_entries(m), HashMap::new())
@@ -1999,7 +2011,7 @@ pub fn xaire_reify_mem_list(vals: XaaeAnyList, mem: XaaeMemMap, dgen: XaaeGenSet
 pub fn xaire_href_raw_payload_eq(a1: Val, a2: Val, off: i64, totb: i64, is_f64: bool, mem: XaaeMemMap) -> bool {
     if (off >= totb) {
         true
-    } else if al_truthy(is_f64) {
+    } else if al_truthy(&(is_f64)) {
         let f1 = xaire_unwrap_f64(xaire_mem_load(mem, (a1 + off), "f64"));
         let f2 = xaire_unwrap_f64(xaire_mem_load(mem, (a2 + off), "f64"));
         if (f64p(f1) && f64p(f2) && (f1 == f2)) {
@@ -2037,7 +2049,7 @@ pub fn xaire_href_raw_vs_vec_eq(a1: Val, v2: XaaeAnyVec, i: i64, k: i64, is_f64:
         let (ok2, el2) = xaire_deref_mem(al_vec_ref(v2, i), dead_gens, mem);
         if ok2.is_none() {
             (None, el2)
-        } else if al_truthy(is_f64) {
+        } else if al_truthy(&(is_f64)) {
             let f1 = xaire_unwrap_f64(xaire_mem_load(mem, (a1 + 8 + (i * 8)), "f64"));
             let f2 = xaire_unwrap_f64(el2);
             if (f64p(f1) && f64p(f2) && (f1 == f2)) {
@@ -2071,28 +2083,28 @@ pub fn xaire_deep_equal_wl(wl: XaaePairList<Val, Val>, dead_gens: XaaeGenSet, me
             let (ok2, dy) = xaire_deref_mem(tail(pr), dead_gens, mem);
             if ok2.is_none() {
                 (None, dy)
-            } else if (al_truthy(xaire_tag_head_p(dx, sym("xaire-clo"))) &&
-                al_truthy(xaire_tag_head_p(dy, sym("xaire-clo")))) {
+            } else if (al_truthy(&(xaire_tag_head_p(dx, sym("xaire-clo")))) &&
+                al_truthy(&(xaire_tag_head_p(dy, sym("xaire-clo"))))) {
                 if al_eq(dx, dy) {
                     xaire_deep_equal_wl(rem, dead_gens, mem)
                 } else {
                     (true, None)
                 }
-            } else if (al_truthy(xaire_tag_head_p(dx, sym("xaire-clo"))) ||
-                al_truthy(xaire_tag_head_p(dy, sym("xaire-clo")))) {
+            } else if (al_truthy(&(xaire_tag_head_p(dx, sym("xaire-clo")))) ||
+                al_truthy(&(xaire_tag_head_p(dy, sym("xaire-clo"))))) {
                 (true, None)
-            } else if (al_truthy(xaire_tag_head_p(dx, sym("xaire-fut"))) &&
-                al_truthy(xaire_tag_head_p(dy, sym("xaire-fut")))) {
+            } else if (al_truthy(&(xaire_tag_head_p(dx, sym("xaire-fut")))) &&
+                al_truthy(&(xaire_tag_head_p(dy, sym("xaire-fut"))))) {
                 if al_eq(dx, dy) {
                     xaire_deep_equal_wl(rem, dead_gens, mem)
                 } else {
                     (true, None)
                 }
-            } else if (al_truthy(xaire_tag_head_p(dx, sym("xaire-fut"))) ||
-                al_truthy(xaire_tag_head_p(dy, sym("xaire-fut")))) {
+            } else if (al_truthy(&(xaire_tag_head_p(dx, sym("xaire-fut")))) ||
+                al_truthy(&(xaire_tag_head_p(dy, sym("xaire-fut"))))) {
                 (true, None)
-            } else if (al_truthy(xaire_tag_head_p(dx, sym("xaire-href"))) &&
-                al_truthy(xaire_tag_head_p(dy, sym("xaire-href")))) {
+            } else if (al_truthy(&(xaire_tag_head_p(dx, sym("xaire-href")))) &&
+                al_truthy(&(xaire_tag_head_p(dy, sym("xaire-href"))))) {
                 if ((nth(1, dx) == nth(1, dy)) &&
                     (nth(2, dx) == nth(2, dy)) &&
                     (!((nth(2, dx) == 5) && (!mem.is_none()) && (xaire_href_hdr_kind(nth(1, dx), mem) == 120)))) {
@@ -2110,7 +2122,7 @@ pub fn xaire_deep_equal_wl(wl: XaaePairList<Val, Val>, dead_gens: XaaeGenSet, me
                         ((hk1 == 120) || (hk1 == 152)) &&
                         (tb1 == tb2) &&
                         (tb1 >= 16)) {
-                        if al_truthy(xaire_href_raw_payload_eq(a1, a2, 16, tb1, (hk1 == 120), mem)) {
+                        if al_truthy(&(xaire_href_raw_payload_eq(a1, a2, 16, tb1, (hk1 == 120), mem))) {
                             let t1 = xaire_mem_load(mem, (a1 + 8), "val");
                             let t2 = xaire_mem_load(mem, (a2 + 8), "val");
                             xaire_deep_equal_wl(cons(cons(t1, t2), rem), dead_gens, mem)
@@ -2131,11 +2143,11 @@ pub fn xaire_deep_equal_wl(wl: XaaePairList<Val, Val>, dead_gens: XaaeGenSet, me
                 } else {
                     (true, None)
                 }
-            } else if (((al_truthy(xaire_tag_head_p(dx, sym("xaire-href"))) && (nth(2, dx) == 5) && vecp(dy)) ||
-                    (al_truthy(xaire_tag_head_p(dy, sym("xaire-href"))) && (nth(2, dy) == 5) && vecp(dx))) &&
+            } else if (((al_truthy(&(xaire_tag_head_p(dx, sym("xaire-href")))) && (nth(2, dx) == 5) && vecp(dy)) ||
+                    (al_truthy(&(xaire_tag_head_p(dy, sym("xaire-href")))) && (nth(2, dy) == 5) && vecp(dx))) &&
                 (!mem.is_none())) {
-                let hv = (if al_truthy(xaire_tag_head_p(dx, sym("xaire-href"))) { dx } else { dy });
-                let vv = (if al_truthy(xaire_tag_head_p(dx, sym("xaire-href"))) { dy } else { dx });
+                let hv = (if al_truthy(&(xaire_tag_head_p(dx, sym("xaire-href")))) { dx } else { dy });
+                let vv = (if al_truthy(&(xaire_tag_head_p(dx, sym("xaire-href")))) { dy } else { dx });
                 let a1 = nth(1, hv);
                 let hk = xaire_href_hdr_kind(a1, mem);
                 let tb = xaire_href_totb(a1, mem);
@@ -2153,8 +2165,8 @@ pub fn xaire_deep_equal_wl(wl: XaaePairList<Val, Val>, dead_gens: XaaeGenSet, me
                 } else {
                     (true, None)
                 }
-            } else if (al_truthy(xaire_tag_head_p(dx, sym("xaire-struct"))) &&
-                al_truthy(xaire_tag_head_p(dy, sym("xaire-struct")))) {
+            } else if (al_truthy(&(xaire_tag_head_p(dx, sym("xaire-struct")))) &&
+                al_truthy(&(xaire_tag_head_p(dy, sym("xaire-struct"))))) {
                 let fx = nth(2, dx);
                 let fy = nth(2, dy);
                 if ((nth(1, dx) == nth(1, dy)) && (xaire_list_len(fx) == xaire_list_len(fy))) {
@@ -2163,11 +2175,11 @@ pub fn xaire_deep_equal_wl(wl: XaaePairList<Val, Val>, dead_gens: XaaeGenSet, me
                     (true, None)
                 }
             } else if (pairp(dx) &&
-                (!al_truthy(xaire_raw_p(dx))) &&
-                (!al_truthy(xaire_special_val_p(dx))) &&
+                (!al_truthy(&(xaire_raw_p(dx)))) &&
+                (!al_truthy(&(xaire_special_val_p(dx)))) &&
                 pairp(dy) &&
-                (!al_truthy(xaire_raw_p(dy))) &&
-                (!al_truthy(xaire_special_val_p(dy)))) {
+                (!al_truthy(&(xaire_raw_p(dy)))) &&
+                (!al_truthy(&(xaire_special_val_p(dy))))) {
                 xaire_deep_equal_wl(cons(cons(head(dx), head(dy)), cons(cons(tail(dx), tail(dy)), rem)), dead_gens, mem)
             } else if (vecp(dx) && vecp(dy)) {
                 if (dx.len() == dy.len()) {
@@ -2202,7 +2214,7 @@ pub fn xaire_list_len_deref(xs: Val, dead_gens: XaaeGenSet, n: i64) -> Val {
         (None, dv)
     } else if dv.is_none() {
         (true, n)
-    } else if (pairp(dv) && (!al_truthy(xaire_raw_p(dv))) && (!al_truthy(xaire_special_val_p(dv)))) {
+    } else if (pairp(dv) && (!al_truthy(&(xaire_raw_p(dv)))) && (!al_truthy(&(xaire_special_val_p(dv))))) {
         xaire_list_len_deref(tail(dv), dead_gens, al_wrap((n + 1)))
     } else {
         (true, None)
@@ -2214,9 +2226,9 @@ pub fn xaire_rt_list_length(xs: Val, dead_gens: XaaeGenSet, mem: XaaeMemMap, n: 
     let (ok, dv) = xaire_deref(xs, dead_gens);
     if ok.is_none() {
         (None, dv)
-    } else if (al_truthy(xaire_tag_head_p(dv, sym("xaire-href"))) && (nth(2, dv) == 1)) {
+    } else if (al_truthy(&(xaire_tag_head_p(dv, sym("xaire-href")))) && (nth(2, dv) == 1)) {
         xaire_rt_list_length(xaire_mem_load(mem, (nth(1, dv) + 16), "val"), dead_gens, mem, al_wrap((n + 1)))
-    } else if (pairp(dv) && (!al_truthy(xaire_raw_p(dv))) && (!al_truthy(xaire_special_val_p(dv)))) {
+    } else if (pairp(dv) && (!al_truthy(&(xaire_raw_p(dv)))) && (!al_truthy(&(xaire_special_val_p(dv))))) {
         xaire_rt_list_length(tail(dv), dead_gens, mem, al_wrap((n + 1)))
     } else {
         (true, vec![n])
@@ -2230,7 +2242,7 @@ pub fn xaire_rev_append_deref(xs: Val, tail_2: XaaeAnyList, dead_gens: XaaeGenSe
         (None, dv)
     } else if dv.is_none() {
         (true, tail_2)
-    } else if (pairp(dv) && (!al_truthy(xaire_raw_p(dv))) && (!al_truthy(xaire_special_val_p(dv)))) {
+    } else if (pairp(dv) && (!al_truthy(&(xaire_raw_p(dv)))) && (!al_truthy(&(xaire_special_val_p(dv))))) {
         xaire_rev_append_deref(tail(dv), cons(head(dv), tail_2), dead_gens, mem)
     } else {
         (None, vec![sym("trap"), "type", "h.rev.reuse expects proper list"])
@@ -2254,7 +2266,7 @@ pub fn xaire_evac_href_step(src_addr: Val, dst_base: Val, off: i64, limit: i64, 
     } else {
         let mem = nth(0, evst);
         let sw = mem.get((src_addr + off));
-        if al_truthy(xaire_tag_head_p(sw, sym("wval"))) {
+        if al_truthy(&(xaire_tag_head_p(sw, sym("wval")))) {
             xaire_evac_push(nth(1, sw), cons(vec![sym("ev-href-slot"), src_addr, dst_base, off, limit, tag], stk), dead_gens, outer_gen, evst)
         } else if sw.is_none() {
             xaire_evac_href_step(src_addr, dst_base, (off + 8), limit, tag, stk, dead_gens, outer_gen, evst)
@@ -2345,7 +2357,7 @@ pub fn xaire_evac_map_pairs<Kt, Vt>(ks: Vec<Kt>, m: HashMap<Kt, Vt>, acc: XaaePa
 
 /// Inspects a value during arena evacuation, deep-copying younger-generation aobj/href allocations into outer-gen.
 pub fn xaire_evac_push(v: Val, stk: XaaeAnyList, dead_gens: XaaeGenSet, outer_gen: i64, evst: XaaeAnyList) -> Val {
-    if al_truthy(xaire_tag_head_p(v, sym("xaire-aobj"))) {
+    if al_truthy(&(xaire_tag_head_p(v, sym("xaire-aobj")))) {
         let gen = nth(1, v);
         let pl = nth(2, v);
         if dead_gens.contains_key(gen) {
@@ -2359,9 +2371,9 @@ pub fn xaire_evac_push(v: Val, stk: XaaeAnyList, dead_gens: XaaeGenSet, outer_ge
         } else {
             xaire_evac_finish(v, stk, dead_gens, outer_gen, evst)
         }
-    } else if al_truthy(xaire_raw_p(v)) {
+    } else if al_truthy(&(xaire_raw_p(v))) {
         xaire_evac_finish(v, stk, dead_gens, outer_gen, evst)
-    } else if al_truthy(xaire_tag_head_p(v, sym("xaire-href"))) {
+    } else if al_truthy(&(xaire_tag_head_p(v, sym("xaire-href")))) {
         let addr = nth(1, v);
         let htag = nth(2, v);
         let agen = nth(2, evst);
@@ -2381,16 +2393,16 @@ pub fn xaire_evac_push(v: Val, stk: XaaeAnyList, dead_gens: XaaeGenSet, outer_ge
         } else {
             xaire_evac_finish(v, stk, dead_gens, outer_gen, evst)
         }
-    } else if al_truthy(xaire_tag_head_p(v, sym("xaire-clo"))) {
+    } else if al_truthy(&(xaire_tag_head_p(v, sym("xaire-clo")))) {
         let caps = nth(2, v);
         if caps.is_none() {
             xaire_evac_finish(v, stk, dead_gens, outer_gen, evst)
         } else {
             xaire_evac_push(head(caps), cons(vec![sym("ev-clo"), 0, nth(1, v), None, tail(caps)], stk), dead_gens, outer_gen, evst)
         }
-    } else if al_truthy(xaire_tag_head_p(v, sym("xaire-fut"))) {
+    } else if al_truthy(&(xaire_tag_head_p(v, sym("xaire-fut")))) {
         xaire_evac_push(nth(1, v), cons(vec![sym("ev-fut")], stk), dead_gens, outer_gen, evst)
-    } else if al_truthy(xaire_tag_head_p(v, sym("xaire-struct"))) {
+    } else if al_truthy(&(xaire_tag_head_p(v, sym("xaire-struct")))) {
         let fs = nth(2, v);
         if fs.is_none() {
             xaire_evac_finish(v, stk, dead_gens, outer_gen, evst)
@@ -2436,7 +2448,7 @@ pub fn xaire_evacuate_list(vals: XaaeAnyList, dead_gens: XaaeGenSet, outer_gen: 
 /// Canonical formatter (tail-recursive explicit stack)
 /// Formats a host f64 using canonical lowercase nan, inf, and -inf spellings for non-finite values.
 pub fn xaire_fmt_f64(x: f64) -> String {
-    if al_truthy(xaire_f64_nan_p(x)) {
+    if al_truthy(&(xaire_f64_nan_p(x))) {
         "nan"
     } else if (x == xaire_f64_inf()) {
         "inf"
@@ -2501,33 +2513,33 @@ pub fn xaire_fmt_loop(stk: XaaeFmtStk, out: XaaeStrList) -> String {
         let item = tail(top);
         if (tag == 0) {
             xaire_fmt_loop(rem, cons(item, out))
-        } else if al_truthy(xaire_tag_head_p(item, sym("xaire-aobj"))) {
+        } else if al_truthy(&(xaire_tag_head_p(item, sym("xaire-aobj")))) {
             xaire_fmt_loop(cons(cons(1, nth(2, item)), rem), out)
-        } else if al_truthy(xaire_tag_head_p(item, sym("xaire-i64"))) {
+        } else if al_truthy(&(xaire_tag_head_p(item, sym("xaire-i64")))) {
             xaire_fmt_loop(rem, cons((nth(1, item)).to_string(), out))
-        } else if al_truthy(xaire_tag_head_p(item, sym("xaire-f64"))) {
+        } else if al_truthy(&(xaire_tag_head_p(item, sym("xaire-f64")))) {
             xaire_fmt_loop(rem, cons(xaire_fmt_f64(nth(1, item)), out))
-        } else if al_truthy(xaire_tag_head_p(item, sym("xaire-b1"))) {
-            xaire_fmt_loop(rem, cons((if al_truthy(nth(1, item)) { "t" } else { "nil" }), out))
-        } else if al_truthy(xaire_tag_head_p(item, sym("xaire-ptr"))) {
+        } else if al_truthy(&(xaire_tag_head_p(item, sym("xaire-b1")))) {
+            xaire_fmt_loop(rem, cons((if al_truthy(&(nth(1, item))) { "t" } else { "nil" }), out))
+        } else if al_truthy(&(xaire_tag_head_p(item, sym("xaire-ptr")))) {
             xaire_fmt_loop(rem, cons(concat("#<ptr 0x", concat(xaire_to_hex(nth(1, item)), ">")), out))
-        } else if al_truthy(xaire_tag_head_p(item, sym("xaire-href"))) {
+        } else if al_truthy(&(xaire_tag_head_p(item, sym("xaire-href")))) {
             xaire_fmt_loop(rem, cons(concat("#<href 0x", concat(xaire_to_hex((nth(1, item) + nth(2, item))), ">")), out))
-        } else if al_truthy(xaire_tag_head_p(item, sym("xaire-clo"))) {
+        } else if al_truthy(&(xaire_tag_head_p(item, sym("xaire-clo")))) {
             xaire_fmt_loop(rem, cons(concat("#<closure ", concat(nth(1, item), ">")), out))
-        } else if al_truthy(xaire_tag_head_p(item, sym("xaire-fut"))) {
+        } else if al_truthy(&(xaire_tag_head_p(item, sym("xaire-fut")))) {
             xaire_fmt_loop(rem, cons("#<future>", out))
-        } else if al_truthy(xaire_tag_head_p(item, sym("xaire-hamt-fallback"))) {
+        } else if al_truthy(&(xaire_tag_head_p(item, sym("xaire-hamt-fallback")))) {
             xaire_fmt_loop(rem, cons("#<hamt-fallback>", out))
-        } else if al_truthy(xaire_tag_head_p(item, sym("xaire-struct"))) {
+        } else if al_truthy(&(xaire_tag_head_p(item, sym("xaire-struct")))) {
             let fs = nth(2, item);
             xaire_fmt_loop(xaire_push_sep_items(fs, cons(cons(0, ">"), rem)), cons(concat("#<struct ", concat(nth(1, item), " ")), out))
-        } else if al_truthy(xaire_tag_head_p(item, sym("xaire-vec"))) {
+        } else if al_truthy(&(xaire_tag_head_p(item, sym("xaire-vec")))) {
             let es = xaire_fmt_vec_elems(nth(1, item), nth(2, item), None);
             xaire_fmt_loop(xaire_push_sep_items(es, cons(cons(0, ")"), rem)), cons("#(", out))
         } else if pairp(item) {
             let col = xaire_collect_pair(item, None);
-            if (tail(col).is_none() && al_truthy(xaire_quote_form_rev_p(head(col)))) {
+            if (tail(col).is_none() && al_truthy(&(xaire_quote_form_rev_p(head(col))))) {
                 xaire_fmt_loop(cons(cons(1, head(head(col))), rem), cons("'", out))
             } else {
                 xaire_fmt_loop(xaire_push_sep_items(reverse(head(col)), if tail(col).is_none() {
@@ -2568,9 +2580,9 @@ pub fn xaire_quote_form_rev_p(ritems: XaaeAnyList) -> bool {
 
 /// Walks a cons spine (unwrapping arena objects) to separate list elements from any non-nil dotted tail.
 pub fn xaire_collect_pair(p: Val, acc: XaaeAnyList) -> (XaaeAnyList, Val) {
-    if al_truthy(xaire_tag_head_p(p, sym("xaire-aobj"))) {
+    if al_truthy(&(xaire_tag_head_p(p, sym("xaire-aobj")))) {
         xaire_collect_pair(nth(2, p), acc)
-    } else if (pairp(p) && (!al_truthy(xaire_raw_p(p))) && (!al_truthy(xaire_special_val_p(p)))) {
+    } else if (pairp(p) && (!al_truthy(&(xaire_raw_p(p)))) && (!al_truthy(&(xaire_special_val_p(p))))) {
         xaire_collect_pair(tail(p), cons(head(p), acc))
     } else {
         cons(acc, p)
@@ -2792,7 +2804,7 @@ pub fn xaire_val_tag(v: Val, dead_gens: XaaeGenSet, mem: XaaeMemMap) -> Val {
     if ok.is_none() {
         (None, dv)
     } else {
-        (true, (if al_truthy(xaire_raw_p(dv)) { -1 } else { (if al_truthy(xaire_tag_head_p(dv, sym("xaire-href"))) { nth(2, dv) } else { (if al_truthy(xaire_fixnum_p(dv)) { 0 } else { (if numberp(dv) { 6 } else { (if dv.is_none() { 7 } else { (if stringp(dv) { 2 } else { (if symbolp(dv) { 3 } else { (if al_truthy(xaire_tag_head_p(dv, sym("xaire-clo"))) { 4 } else { (if al_truthy(xaire_tag_head_p(dv, sym("xaire-fut"))) { 5 } else { (if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) { 5 } else { (if al_truthy(xaire_tag_head_p(dv, sym("xaire-hamt-fallback"))) { 5 } else { (if pairp(dv) { 1 } else { (if (vecp(dv) ||
+        (true, (if al_truthy(&(xaire_raw_p(dv))) { -1 } else { (if al_truthy(&(xaire_tag_head_p(dv, sym("xaire-href")))) { nth(2, dv) } else { (if al_truthy(&(xaire_fixnum_p(dv))) { 0 } else { (if numberp(dv) { 6 } else { (if dv.is_none() { 7 } else { (if stringp(dv) { 2 } else { (if symbolp(dv) { 3 } else { (if al_truthy(&(xaire_tag_head_p(dv, sym("xaire-clo")))) { 4 } else { (if al_truthy(&(xaire_tag_head_p(dv, sym("xaire-fut")))) { 5 } else { (if al_truthy(&(xaire_tag_head_p(dv, sym("xaire-struct")))) { 5 } else { (if al_truthy(&(xaire_tag_head_p(dv, sym("xaire-hamt-fallback")))) { 5 } else { (if pairp(dv) { 1 } else { (if (vecp(dv) ||
             mapp(dv) ||
             f64p(dv) ||
             f64_vecp(dv) ||
@@ -2800,10 +2812,10 @@ pub fn xaire_val_tag(v: Val, dead_gens: XaaeGenSet, mem: XaaeMemMap) -> Val {
             i64_vecp(dv) ||
             i32_vecp(dv) ||
             u8_vecp(dv) ||
-            al_truthy(slicep(dv)) ||
-            al_truthy(strbufp(dv)) ||
-            al_truthy(pidp(dv)) ||
-            al_truthy(futurep(dv))) { 5 } else { -1 }) }) }) }) }) }) }) }) }) }) }) }) }))
+            al_truthy(&(slicep(dv))) ||
+            al_truthy(&(strbufp(dv))) ||
+            al_truthy(&(pidp(dv))) ||
+            al_truthy(&(futurep(dv)))) { 5 } else { -1 }) }) }) }) }) }) }) }) }) }) }) }) }))
     }
 }
 
@@ -2812,7 +2824,7 @@ pub fn xaire_href_hdr_kind(addr: Val, mem: XaaeMemMap) -> Val {
     let w = mem.get(addr);
     if w.is_none() {
         None
-    } else if al_truthy(xaire_tag_head_p(w, sym("wraw"))) {
+    } else if al_truthy(&(xaire_tag_head_p(w, sym("wraw")))) {
         (al_mod(nth(1, w), 256) & 248)
     } else if numberp(w) {
         (al_mod(w, 256) & 248)
@@ -2842,17 +2854,17 @@ pub fn xaire_val_is_kind_p(v: Val, kname: String, dead_gens: XaaeGenSet, mem: Xa
     } else if (kname == "nil") {
         (true, dv.is_none())
     } else if (kname == "number") {
-        (true, (if al_truthy(xaire_tag_head_p(dv, sym("xaire-href"))) { {
+        (true, (if al_truthy(&(xaire_tag_head_p(dv, sym("xaire-href")))) { {
             let tg = nth(2, dv);
             let hk = xaire_href_hdr_kind(nth(1, dv), mem);
             ((tg == 6) || ((tg == 5) && (numberp(hk) && (hk == 216))))
         } } else { (numberp(dv) || f64p(dv)) }))
     } else if (kname == "list") {
-        (true, (if al_truthy(xaire_tag_head_p(dv, sym("xaire-href"))) { (nth(2, dv) == 1) } else { (
+        (true, (if al_truthy(&(xaire_tag_head_p(dv, sym("xaire-href")))) { (nth(2, dv) == 1) } else { (
             dv.is_none() ||
-            (pairp(dv) && ((!al_truthy(xaire_raw_p(dv))) && (!al_truthy(xaire_special_val_p(dv)))))
+            (pairp(dv) && ((!al_truthy(&(xaire_raw_p(dv)))) && (!al_truthy(&(xaire_special_val_p(dv))))))
         ) }))
-    } else if al_truthy(xaire_tag_head_p(dv, sym("xaire-href"))) {
+    } else if al_truthy(&(xaire_tag_head_p(dv, sym("xaire-href")))) {
         let ki = xaire_kind_info(kname);
         let addr = nth(1, dv);
         let tg = nth(2, dv);
@@ -2863,10 +2875,10 @@ pub fn xaire_val_is_kind_p(v: Val, kname: String, dead_gens: XaaeGenSet, mem: Xa
             ((!ki.is_none()) && ((tg == nth(1, ki)) && (numberp(hk) && (hk == nth(0, ki)))))
         })
     } else {
-        (true, (if al_truthy(xaire_raw_p(dv)) { None } else { (if (kname == "pair") { (pairp(dv) && (!al_truthy(xaire_special_val_p(dv)))) } else { (if (kname == "string") { stringp(dv) } else { (if (kname == "symbol") { ((!dv.is_none()) && symbolp(dv)) } else { (if (kname == "closure") { xaire_tag_head_p(dv, sym("xaire-clo")) } else { (if (kname == "bigint") { (numberp(dv) && (!al_truthy(xaire_fixnum_p(dv)))) } else { (if (kname == "f64-vec") { f64_vecp(dv) } else { (if (kname == "pid") { pidp(dv) } else { (if (kname == "f32-vec") { f32_vecp(dv) } else { (if (kname == "vec") { if vecp(dv) {
+        (true, (if al_truthy(&(xaire_raw_p(dv))) { None } else { (if (kname == "pair") { (pairp(dv) && (!al_truthy(&(xaire_special_val_p(dv))))) } else { (if (kname == "string") { stringp(dv) } else { (if (kname == "symbol") { ((!dv.is_none()) && symbolp(dv)) } else { (if (kname == "closure") { xaire_tag_head_p(dv, sym("xaire-clo")) } else { (if (kname == "bigint") { (numberp(dv) && (!al_truthy(&(xaire_fixnum_p(dv))))) } else { (if (kname == "f64-vec") { f64_vecp(dv) } else { (if (kname == "pid") { pidp(dv) } else { (if (kname == "f32-vec") { f32_vecp(dv) } else { (if (kname == "vec") { if vecp(dv) {
             true
         } else {
-            if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) {
+            if al_truthy(&(xaire_tag_head_p(dv, sym("xaire-struct")))) {
                 (
                     (nth(1, dv) == "vec") ||
                     ((nth(1, dv) == "raw-f64-struct") || (nth(1, dv) == "raw-i64-struct"))
@@ -2874,19 +2886,19 @@ pub fn xaire_val_is_kind_p(v: Val, kname: String, dead_gens: XaaeGenSet, mem: Xa
             } else {
                 None
             }
-        } } else { (if (kname == "raw-f64-struct") { if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) {
+        } } else { (if (kname == "raw-f64-struct") { if al_truthy(&(xaire_tag_head_p(dv, sym("xaire-struct")))) {
             (nth(1, dv) == "raw-f64-struct")
         } else {
             None
-        } } else { (if (kname == "i64-vec") { i64_vecp(dv) } else { (if (kname == "raw-i64-struct") { if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) {
+        } } else { (if (kname == "i64-vec") { i64_vecp(dv) } else { (if (kname == "raw-i64-struct") { if al_truthy(&(xaire_tag_head_p(dv, sym("xaire-struct")))) {
             (nth(1, dv) == "raw-i64-struct")
         } else {
             None
-        } } else { (if (kname == "map") { mapp(dv) } else { (if (kname == "future") { al_or(futurep(dv), || xaire_tag_head_p(dv, sym("xaire-fut"))) } else { (if (kname == "i32-vec") { i32_vecp(dv) } else { (if (kname == "slice") { slicep(dv) } else { (if (kname == "strbuf") { strbufp(dv) } else { (if (kname == "f64") { f64p(dv) } else { (if (kname == "u8-vec") { u8_vecp(dv) } else { (if (kname == "cell") { if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) {
+        } } else { (if (kname == "map") { mapp(dv) } else { (if (kname == "future") { al_or(futurep(dv), || xaire_tag_head_p(dv, sym("xaire-fut"))) } else { (if (kname == "i32-vec") { i32_vecp(dv) } else { (if (kname == "slice") { slicep(dv) } else { (if (kname == "strbuf") { strbufp(dv) } else { (if (kname == "f64") { f64p(dv) } else { (if (kname == "u8-vec") { u8_vecp(dv) } else { (if (kname == "cell") { if al_truthy(&(xaire_tag_head_p(dv, sym("xaire-struct")))) {
             (nth(1, dv) == "cell")
         } else {
             None
-        } } else { (if (kname == "hnode") { if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) {
+        } } else { (if (kname == "hnode") { if al_truthy(&(xaire_tag_head_p(dv, sym("xaire-struct")))) {
             (nth(1, dv) == "hnode")
         } else {
             None
@@ -2915,11 +2927,11 @@ pub fn xaire_val_len(v: Val, dead_gens: XaaeGenSet, mem: XaaeMemMap) -> Val {
         (true, dv.len())
     } else if u8_vecp(dv) {
         (true, dv.len())
-    } else if al_truthy(slicep(dv)) {
+    } else if al_truthy(&(slicep(dv))) {
         (true, dv.len())
-    } else if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) {
+    } else if al_truthy(&(xaire_tag_head_p(dv, sym("xaire-struct")))) {
         (true, xaire_list_len(nth(2, dv)))
-    } else if (al_truthy(xaire_tag_head_p(dv, sym("xaire-href"))) && (!mem.is_none())) {
+    } else if (al_truthy(&(xaire_tag_head_p(dv, sym("xaire-href")))) && (!mem.is_none())) {
         let addr = nth(1, dv);
         let htag = nth(2, dv);
         if (htag == 1) {
@@ -2949,7 +2961,7 @@ pub fn xaire_val_len(v: Val, dead_gens: XaaeGenSet, mem: XaaeMemMap) -> Val {
         } else {
             (true, None)
         }
-    } else if (pairp(dv) && (!al_truthy(xaire_raw_p(dv))) && (!al_truthy(xaire_special_val_p(dv)))) {
+    } else if (pairp(dv) && (!al_truthy(&(xaire_raw_p(dv)))) && (!al_truthy(&(xaire_special_val_p(dv))))) {
         xaire_list_len_deref(dv, dead_gens, 0)
     } else if dv.is_none() {
         (true, 0)
@@ -2965,7 +2977,7 @@ pub fn xaire_check_fact(v: Val, fact: Val, env: XaaeEnvMap, dead_gens: XaaeGenSe
         (None, dv)
     } else if stringp(fact) {
         if (fact == "fix") {
-            if al_truthy(xaire_fixnum_p(dv)) {
+            if al_truthy(&(xaire_fixnum_p(dv))) {
                 (true, None)
             } else {
                 (None, vec![sym("fact-fail"), concat(ctx, ": expected fix, got ", xaire_format_val(v))])
@@ -2998,7 +3010,7 @@ pub fn xaire_check_fact(v: Val, fact: Val, env: XaaeEnvMap, dead_gens: XaaeGenSe
             let (ok, res) = xaire_val_is_kind_p(dv, k, dead_gens, mem);
             if ok.is_none() {
                 (None, res)
-            } else if al_truthy(res) {
+            } else if al_truthy(&(res)) {
                 (true, None)
             } else {
                 (None, vec![
@@ -3035,7 +3047,7 @@ pub fn xaire_check_fact(v: Val, fact: Val, env: XaaeEnvMap, dead_gens: XaaeGenSe
             let tname = nth(1, fact);
             let nv = xaire_unwrap_strict_int(dv);
             let th = env.contains_key(tname);
-            if (!al_truthy(th)) {
+            if (!al_truthy(&(th))) {
                 (None, vec![sym("fact-fail"), concat(ctx, ": len-of target not in scope: ", tname)])
             } else {
                 let (ok, tlen) = xaire_val_len(env.get(tname), dead_gens, mem);

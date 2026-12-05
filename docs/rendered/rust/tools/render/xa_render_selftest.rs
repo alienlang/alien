@@ -1,10 +1,19 @@
-// [Alien pure view (rust) | 202 fns, 0 structs | 112 effectful]
-// effects: sys-exec=60, spawn=1
+// [Alien pure view (rust) | 229 fns, 0 structs | 121 effectful]
+// effects: sys-exec=64, spawn=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
 // al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
+impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
+impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
+impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
+macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
+alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
+fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
@@ -133,7 +142,7 @@ pub fn xar_st_m_okstrs(triples: Val) -> Val {
             reverse(acc)
         } else {
             let it = head(ts);
-            let lbl = (if al_truthy(first) { concat(head(it), "=") } else { concat(" ", head(it), "=") });
+            let lbl = (if al_truthy(&(first)) { concat(head(it), "=") } else { concat(" ", head(it), "=") });
             self_(self_, tail(ts), None, cons(vec![sym("xar-okstr"), head(tail(it)), head(tail(tail(it)))], cons(lbl, acc)))
         }
     });
@@ -143,7 +152,7 @@ pub fn xar_st_m_okstrs(triples: Val) -> Val {
 /// Return `"t"` for truthy and `"nil"` for nil in self-test diagnostic strings.
 // local
 fn xar_st_m_tf(b: Val) -> Val {
-    if al_truthy(b) {
+    if al_truthy(&(b)) {
         "t"
     } else {
         "nil"
@@ -208,7 +217,7 @@ fn xar_st_m_val(td: Val, fname: Val, content: Val, kind: Val) -> Val {
 /// outcome.
 // !caps: !io
 pub fn xar_st_report(name: Val, ok: Val, detail: Val) -> Val {
-    print(concat((if al_truthy(ok) { "[PASS] " } else { "[FAIL] " }), name, (if (detail.len() == 0) { "" } else { concat(" -- ", detail) })));
+    print(concat((if al_truthy(&(ok)) { "[PASS] " } else { "[FAIL] " }), name, (if (detail.len() == 0) { "" } else { concat(" -- ", detail) })));
     ok
 }
 
@@ -219,7 +228,7 @@ pub fn xar_st_report(name: Val, ok: Val, detail: Val) -> Val {
 // !caps: !fs-ro
 pub fn xar_exec_file_p(p: Val) -> Val {
     let st = sys_stat(p);
-    ((!st.is_none()) && ((!(al_truthy(nth(3, st)))) && (!((nth(2, st) & 73) == 0))))
+    ((!st.is_none()) && ((!(al_truthy(&(nth(3, st))))) && (!((nth(2, st) & 73) == 0))))
 }
 
 /// Check that a system directory/binary (e.g. /usr/local/bin/python3) is not world-writable and
@@ -239,7 +248,7 @@ pub fn xar_which_loop(name: Val, dirs: Val) -> Val {
         ""
     } else {
         let p = concat(head(dirs), "/", name);
-        if al_truthy(xar_exec_file_p(p)) {
+        if al_truthy(&(xar_exec_file_p(p))) {
             p
         } else {
             xar_which_loop(name, tail(dirs))
@@ -275,11 +284,11 @@ pub fn xar_which_py_loop(cands: Val, first_any: Val, check_trust: Val) -> Val {
     } else {
         let p = head(cands);
         if ((p.len() > 0) &&
-            al_truthy(xar_exec_file_p(p)) &&
-            ((!al_truthy(check_trust)) ||
-                (!(al_truthy(string_eq_at(p, 0, "/usr/local/")))) ||
-                al_truthy(xar_trusted_sys_path_p(p)))) {
-            if al_truthy(xar_py310_ok_p(p)) {
+            al_truthy(&(xar_exec_file_p(p))) &&
+            ((!al_truthy(&(check_trust))) ||
+                (!(al_truthy(&(string_eq_at(p, 0, "/usr/local/"))))) ||
+                al_truthy(&(xar_trusted_sys_path_p(p))))) {
+            if al_truthy(&(xar_py310_ok_p(p))) {
                 (true, p)
             } else {
                 xar_which_py_loop(tail(cands), (if (first_any == "") { p } else { first_any }), check_trust)
@@ -294,7 +303,7 @@ pub fn xar_which_py_loop(cands: Val, first_any: Val, check_trust: Val) -> Val {
 // !caps: (!fs-ro !exec)
 pub fn xar_which_py() -> Val {
     let (ok0, p0) = xar_which_py_loop(vec!["/usr/bin/python3", "/bin/python3", "/usr/local/bin/python3"], "", true);
-    if al_truthy(ok0) {
+    if al_truthy(&(ok0)) {
         p0
     } else {
         let loc_cands = vec![
@@ -332,7 +341,7 @@ pub fn xar_trusted_cached_tool_p(name: Val, p: Val) -> Val {
     } else if ((p == concat("/usr/bin/", name)) || (p == concat("/bin/", name))) {
         xar_exec_file_p(p)
     } else if (p == concat("/usr/local/bin/", name)) {
-        (if al_truthy(xar_exec_file_p(p)) { xar_trusted_sys_path_p(p) } else { None })
+        (if al_truthy(&(xar_exec_file_p(p))) { xar_trusted_sys_path_p(p) } else { None })
     } else if (name == "python3") {
         (
             (p == xar_which_local("python3")) ||
@@ -368,9 +377,9 @@ pub fn xar_write_tool_cache(td: Val, name: Val, p: Val) -> Val {
 pub fn xar_which_cached(name: Val, ref_path: Val) -> Val {
     let td = xar_td_of(ref_path);
     let cf = (if (td == "") { "" } else { concat(td, "/tool_", name, ".path") });
-    if ((cf.len() > 0) && (!sys_stat(cf).is_none()) && al_truthy(xar_cache_dir_safe_p(td))) {
+    if ((cf.len() > 0) && (!sys_stat(cf).is_none()) && al_truthy(&(xar_cache_dir_safe_p(td)))) {
         let p = read_file(cf);
-        if al_truthy(xar_trusted_cached_tool_p(name, p)) {
+        if al_truthy(&(xar_trusted_cached_tool_p(name, p))) {
             p
         } else {
             xar_which(name)
@@ -407,7 +416,7 @@ pub fn xar_skip_td_of(path: Val) -> Val {
             path
         } else {
             let nxt = al_wrap((sl + 1));
-            if al_truthy(string_eq_at(path, nxt, "c_")) {
+            if al_truthy(&(string_eq_at(path, nxt, "c_"))) {
                 let sl2 = string_find(path, "/", nxt);
                 if (sl2 < 0) {
                     path
@@ -462,17 +471,17 @@ pub fn xar_skip_count(td: Val) -> Val {
 pub fn xar_okstr(ok: Val, err: Val) -> Val {
     if (err == "SKIPPED") {
         "skip"
-    } else if al_truthy(ok) {
+    } else if al_truthy(&(ok)) {
         "t"
     } else {
         "nil"
     }
 }
 
-/// Run dependency preflight for optional `python3`/`node`/`gofmt`/`erlc`/`rustc`/`g++` tools, print availability, and cache resolved paths in `td` for parallel workers.
+/// Run dependency preflight for optional `python3`/`node`/`gofmt`/`erlc`/`rustc`/`g++`/`go` tools, print availability, and cache resolved paths in `td` for parallel workers.
 // !caps: (!io !fs !exec)
 pub fn xar_preflight_td(td: Val) -> Val {
-    print("--- dependency preflight (python3/node/gofmt/erlc/rustc/g++ are optional; checks needing them [SKIP] when missing) ---");
+    print("--- dependency preflight (python3/node/gofmt/erlc/rustc/g++/go are optional; checks needing them [SKIP] when missing) ---");
     {
         let py = xar_which("python3");
         let nd = xar_which("node");
@@ -480,6 +489,8 @@ pub fn xar_preflight_td(td: Val) -> Val {
         let el = xar_which("erlc");
         let rs = xar_which("rustc");
         let gp = xar_which("g++");
+        let go = xar_which("go");
+        xar_write_tool_cache(td, "go", go);
         xar_write_tool_cache(td, "python3", py);
         xar_write_tool_cache(td, "node", nd);
         xar_write_tool_cache(td, "gofmt", gf);
@@ -492,6 +503,7 @@ pub fn xar_preflight_td(td: Val) -> Val {
         print(concat("  erlc: ", (if (el == "") { "MISSING" } else { el })));
         print(concat("  rustc: ", (if (rs == "") { "MISSING" } else { rs })));
         print(concat("  g++: ", (if (gp == "") { "MISSING" } else { gp })));
+        print(concat("  go: ", (if (go == "") { "MISSING" } else { go })));
     }
     print("--- end preflight ---")
 }
@@ -715,14 +727,14 @@ pub fn xar_st_synthetic(td: Val) -> Val {
             js_ok,
             js_err,
             {
-                let has_pure = if al_truthy(xar_has_all(py_out, "pure view (python)", "0 effectful")) {
+                let has_pure = if al_truthy(&(xar_has_all(py_out, "pure view (python)", "0 effectful"))) {
                     xar_has_all(js_out, "pure view (js)", "0 effectful")
                 } else {
                     None
                 };
-                let has_idioms = if al_truthy(xar_has_all(py_out, "@dataclass(frozen=True)", "match ")) {
-                    if al_truthy(xar_str_contains_p(js_out, "function ")) {
-                        if al_truthy(xar_str_contains_p(ts_out, "export interface ")) {
+                let has_idioms = if al_truthy(&(xar_has_all(py_out, "@dataclass(frozen=True)", "match "))) {
+                    if al_truthy(&(xar_str_contains_p(js_out, "function "))) {
+                        if al_truthy(&(xar_str_contains_p(ts_out, "export interface "))) {
                             xar_str_contains_p(rs_out, "pub struct ")
                         } else {
                             None
@@ -733,12 +745,16 @@ pub fn xar_st_synthetic(td: Val) -> Val {
                 } else {
                     None
                 };
-                let ok = if al_truthy(py_ok) {
-                    (if al_truthy(js_ok) { (if al_truthy(has_pure) { has_idioms } else { None }) } else { None })
+                let ok = if al_truthy(&(py_ok)) {
+                    if al_truthy(&(js_ok)) {
+                        (if al_truthy(&(has_pure)) { has_idioms } else { None })
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 };
-                xar_st_report("synthetic-all-features", ok, if al_truthy(ok) {
+                xar_st_report("synthetic-all-features", ok, if al_truthy(&(ok)) {
                     "py ast.parse=0, js node--check=0, ts/rust idioms ok"
                 } else {
                     concat(xar_st_m_okstrs("py_ok"(py_ok, py_err), "js_ok"(js_ok, js_err)), xar_st_m_flags("pure"(has_pure), "idioms"(has_idioms)), " py_err=", py_err, " js_err=", js_err)
@@ -773,22 +789,22 @@ pub fn xar_st_effects_pure_by_default(td: Val) -> Val {
                     {
                         let re_cmp = xar_parse_lisp(cmp_out);
                         let no_legacy = (
-                            (!(al_truthy(xar_str_contains_p(py_out, "!IMPURE")))) &&
+                            (!(al_truthy(&(xar_str_contains_p(py_out, "!IMPURE"))))) &&
                             (
-                                (!(al_truthy(xar_str_contains_p(js_out, "!IMPURE")))) &&
+                                (!(al_truthy(&(xar_str_contains_p(js_out, "!IMPURE"))))) &&
                                 (
-                                    (!(al_truthy(xar_str_contains_p(py_out, "!pure")))) &&
-                                    (!(al_truthy(xar_str_contains_p(js_out, "@pure"))))
+                                    (!(al_truthy(&(xar_str_contains_p(py_out, "!pure"))))) &&
+                                    (!(al_truthy(&(xar_str_contains_p(js_out, "@pure")))))
                                 )
                             )
                         );
                         let has_banner = if (ef1 == 4) {
                             if (ef5 == 4) {
-                                if al_truthy(xar_has_all(
+                                if al_truthy(&(xar_has_all(
                                         py_out,
                                         "[Alien pure view (python) | 5 fns, 0 structs | 4 effectful]",
                                         "effects: sys-exec=1"
-                                    )) {
+                                    ))) {
                                     xar_str_contains_p(js_out, "[Alien pure view (js) | 5 fns, 0 structs | 4 effectful]")
                                 } else {
                                     None
@@ -799,16 +815,16 @@ pub fn xar_st_effects_pure_by_default(td: Val) -> Val {
                         } else {
                             None
                         };
-                        let has_caps = if al_truthy(xar_has_all(
+                        let has_caps = if al_truthy(&(xar_has_all(
                                 py_out,
                                 "# !caps: !io\n",
                                 "# !caps: (!io !fs-ro)\n",
                                 "# !caps: !dyn\n",
                                 "# !caps: !exec\n"
-                            )) {
-                            if al_truthy(xar_has_all(js_out, "@caps !io", "@caps (!io !fs-ro)", "@caps !dyn")) {
-                                if al_truthy(xar_str_contains_p(ts_out, "@caps !dyn")) {
-                                    if al_truthy(xar_has_all(rs_out, "// !caps: !dyn\n", "// !caps: (!io !fs-ro)\n")) {
+                            ))) {
+                            if al_truthy(&(xar_has_all(js_out, "@caps !io", "@caps (!io !fs-ro)", "@caps !dyn"))) {
+                                if al_truthy(&(xar_str_contains_p(ts_out, "@caps !dyn"))) {
+                                    if al_truthy(&(xar_has_all(rs_out, "// !caps: !dyn\n", "// !caps: (!io !fs-ro)\n"))) {
                                         if (!head(re_cmp).is_none()) {
                                             xar_has_all(cmp_out, "-> i64 !io", "-> i64 (!io !fs-ro)", "-> i64 !dyn")
                                         } else {
@@ -826,10 +842,10 @@ pub fn xar_st_effects_pure_by_default(td: Val) -> Val {
                         } else {
                             None
                         };
-                        let ok = if al_truthy(py_ok) {
-                            if al_truthy(js_ok) {
-                                if al_truthy(no_legacy) {
-                                    (if al_truthy(has_banner) { has_caps } else { None })
+                        let ok = if al_truthy(&(py_ok)) {
+                            if al_truthy(&(js_ok)) {
+                                if al_truthy(&(no_legacy)) {
+                                    (if al_truthy(&(has_banner)) { has_caps } else { None })
                                 } else {
                                     None
                                 }
@@ -839,7 +855,7 @@ pub fn xar_st_effects_pure_by_default(td: Val) -> Val {
                         } else {
                             None
                         };
-                        xar_st_report("effects-pure-by-default", ok, if al_truthy(ok) {
+                        xar_st_report("effects-pure-by-default", ok, if al_truthy(&(ok)) {
                             "py ast.parse=0, js node--check=0, pure-by-default & !io/!fs-ro/!dyn/!exec ok"
                         } else {
                             concat(xar_st_m_okstrs("py_ok"(py_ok, py_err), "js_ok"(js_ok, js_err)), xar_st_m_flags("leg"(no_legacy), "bnr"(has_banner), "caps"(has_caps)), " py_err=", py_err, " js_err=", js_err)
@@ -855,7 +871,7 @@ pub fn xar_st_effects_pure_by_default(td: Val) -> Val {
 /// syntax-checking both.
 // !caps: (!io !fs !exec)
 pub fn xar_st_mini_alien(td: Val) -> Val {
-    if (!al_truthy(xar_regular_file_p("bench/mini_alien.aln"))) {
+    if (!al_truthy(&(xar_regular_file_p("bench/mini_alien.aln")))) {
         xar_st_report("stress-mini-alien", true, "skipped (bench/mini_alien.aln not in cwd)")
     } else {
         let t0 = sys_time_ns();
@@ -877,8 +893,8 @@ pub fn xar_st_mini_alien(td: Val) -> Val {
                     js_ok,
                     js_err,
                     {
-                        let ok = (if al_truthy(py_ok) { js_ok } else { None });
-                        xar_st_report("stress-mini-alien", ok, if al_truthy(ok) {
+                        let ok = (if al_truthy(&(py_ok)) { js_ok } else { None });
+                        xar_st_report("stress-mini-alien", ok, if al_truthy(&(ok)) {
                             concat("defuns=", df.to_string(), " py_lines=", pyl.to_string(), " js_lines=", jsl.to_string(), " render_ms=", dt_ms)
                         } else {
                             concat(xar_st_m_okstrs("py_ok"(py_ok, py_err), "js_ok"(js_ok, js_err)), " py_err=", py_err, " js_err=", js_err)
@@ -961,10 +977,10 @@ pub fn xar_st_typed_hints(td: Val) -> Val {
                     "(v as i64)",
                     "g.to_string()"
                 );
-                let ok = if al_truthy(py_ok) {
-                    if al_truthy(js_ok) {
-                        if al_truthy(py_chk) {
-                            (if al_truthy(js_chk) { (if al_truthy(ts_chk) { rs_chk } else { None }) } else { None })
+                let ok = if al_truthy(&(py_ok)) {
+                    if al_truthy(&(js_ok)) {
+                        if al_truthy(&(py_chk)) {
+                            (if al_truthy(&(js_chk)) { (if al_truthy(&(ts_chk)) { rs_chk } else { None }) } else { None })
                         } else {
                             None
                         }
@@ -974,7 +990,7 @@ pub fn xar_st_typed_hints(td: Val) -> Val {
                 } else {
                     None
                 };
-                xar_st_report("typed-hints-all-langs", ok, if al_truthy(ok) {
+                xar_st_report("typed-hints-all-langs", ok, if al_truthy(&(ok)) {
                     "py ast.parse=0 + PEP484, js node--check=0 + JSDoc, ts/rust typed ok"
                 } else {
                     concat(xar_st_m_okstrs("py_ok"(py_ok, py_err), "js_ok"(js_ok, js_err)), xar_st_m_flags("py_chk"(py_chk), "js_chk"(js_chk), "ts_chk"(ts_chk), "rs_chk"(rs_chk)), " py_err=", py_err, " js_err=", js_err)
@@ -1020,12 +1036,16 @@ pub fn xar_st_compact() -> Val {
                 (!head(reparsed_fast).is_none()) &&
                 ((xar_proper_list_len(reparsed_std) == 3) && (xar_proper_list_len(tail(reparsed_fast)) == 3))
             );
-            let ok = if al_truthy(has_renames) {
-                if al_truthy(has_comment) {
-                    if al_truthy(has_quote) {
-                        if al_truthy(has_f64vec) {
-                            if al_truthy(has_shadow) {
-                                (if al_truthy(has_types) { (if al_truthy(shrank_ok) { parse_ok } else { None }) } else { None })
+            let ok = if al_truthy(&(has_renames)) {
+                if al_truthy(&(has_comment)) {
+                    if al_truthy(&(has_quote)) {
+                        if al_truthy(&(has_f64vec)) {
+                            if al_truthy(&(has_shadow)) {
+                                if al_truthy(&(has_types)) {
+                                    (if al_truthy(&(shrank_ok)) { parse_ok } else { None })
+                                } else {
+                                    None
+                                }
                             } else {
                                 None
                             }
@@ -1041,7 +1061,7 @@ pub fn xar_st_compact() -> Val {
             } else {
                 None
             };
-            xar_st_report("compact-rerender-roundtrip", ok, if al_truthy(ok) {
+            xar_st_report("compact-rerender-roundtrip", ok, if al_truthy(&(ok)) {
                 "renames, comments, f64-vec, quote-safety, shadowing, shrink, and parse-lisp ok"
             } else {
                 concat("renames=", xar_st_m_tf(has_renames), xar_st_m_flags("comment"(has_comment), "quote"(has_quote), "f64vec"(has_f64vec), "shadow"(has_shadow), "types"(has_types), "shrink"(shrank_ok), "parse"(parse_ok)))
@@ -1112,11 +1132,11 @@ pub fn xar_st_contracts(td: Val) -> Val {
                         "(f64-vecp fv)",
                         "(ensures (>= result 0))"
                     );
-                    let ok = if al_truthy(py_ok) {
-                        if al_truthy(js_ok) {
-                            if al_truthy(py_chk) {
-                                if al_truthy(js_chk) {
-                                    (if al_truthy(ts_chk) { (if al_truthy(rs_chk) { cmp_chk } else { None }) } else { None })
+                    let ok = if al_truthy(&(py_ok)) {
+                        if al_truthy(&(js_ok)) {
+                            if al_truthy(&(py_chk)) {
+                                if al_truthy(&(js_chk)) {
+                                    (if al_truthy(&(ts_chk)) { (if al_truthy(&(rs_chk)) { cmp_chk } else { None }) } else { None })
                                 } else {
                                     None
                                 }
@@ -1129,7 +1149,7 @@ pub fn xar_st_contracts(td: Val) -> Val {
                     } else {
                         None
                     };
-                    xar_st_report("contracts-and-wave1", ok, if al_truthy(ok) {
+                    xar_st_report("contracts-and-wave1", ok, if al_truthy(&(ok)) {
                         "py/js/ts/rust/compact contracts + i64-vec/f64-vec/sandbox ok"
                     } else {
                         concat(xar_st_m_okstrs("py_ok"(py_ok, py_err), "js_ok"(js_ok, js_err)), xar_st_m_flags("py_chk"(py_chk), "js_chk"(js_chk), "ts_chk"(ts_chk), "rs_chk"(rs_chk), "cmp_chk"(cmp_chk)), " py_err=", py_err, " js_err=", js_err)
@@ -1216,11 +1236,11 @@ pub fn xar_st_adt_and_decreases(td: Val) -> Val {
                     } else {
                         None
                     };
-                    let ok = if al_truthy(py_ok) {
-                        if al_truthy(js_ok) {
-                            if al_truthy(py_chk) {
-                                if al_truthy(js_chk) {
-                                    (if al_truthy(ts_chk) { (if al_truthy(rs_chk) { cmp_chk } else { None }) } else { None })
+                    let ok = if al_truthy(&(py_ok)) {
+                        if al_truthy(&(js_ok)) {
+                            if al_truthy(&(py_chk)) {
+                                if al_truthy(&(js_chk)) {
+                                    (if al_truthy(&(ts_chk)) { (if al_truthy(&(rs_chk)) { cmp_chk } else { None }) } else { None })
                                 } else {
                                     None
                                 }
@@ -1233,7 +1253,7 @@ pub fn xar_st_adt_and_decreases(td: Val) -> Val {
                     } else {
                         None
                     };
-                    xar_st_report("adt-and-decreases", ok, if al_truthy(ok) {
+                    xar_st_report("adt-and-decreases", ok, if al_truthy(&(ok)) {
                         "py ast.parse=0, js node--check=0, ts/rust/compact data + decreases + wave1 ok"
                     } else {
                         concat(xar_st_m_okstrs("py_ok"(py_ok, py_err), "js_ok"(js_ok, js_err)), xar_st_m_flags("py_chk"(py_chk), "js_chk"(js_chk), "ts_chk"(ts_chk), "rs_chk"(rs_chk), "cmp_chk"(cmp_chk)), " py_err=", py_err, " js_err=", js_err)
@@ -1264,7 +1284,7 @@ pub fn xar_st_security_fixes(td: Val) -> Val {
             js_err,
             {
                 let san_nl = (xar_sanitize_comment("a\nb*/c", true) == "a b* /c");
-                let py_chk = if al_truthy(san_nl) {
+                let py_chk = if al_truthy(&(san_nl)) {
                     xar_has_all(
                         py_out,
                         "return None_()",
@@ -1304,10 +1324,10 @@ pub fn xar_st_security_fixes(td: Val) -> Val {
                     "TagNode::EmptyVal =>",
                     "// decreases: \"a\\nb\""
                 );
-                let ok = if al_truthy(py_ok) {
-                    if al_truthy(js_ok) {
-                        if al_truthy(py_chk) {
-                            (if al_truthy(js_chk) { (if al_truthy(ts_chk) { rs_chk } else { None }) } else { None })
+                let ok = if al_truthy(&(py_ok)) {
+                    if al_truthy(&(js_ok)) {
+                        if al_truthy(&(py_chk)) {
+                            (if al_truthy(&(js_chk)) { (if al_truthy(&(ts_chk)) { rs_chk } else { None }) } else { None })
                         } else {
                             None
                         }
@@ -1317,7 +1337,7 @@ pub fn xar_st_security_fixes(td: Val) -> Val {
                 } else {
                     None
                 };
-                xar_st_report("security-fixes", ok, if al_truthy(ok) {
+                xar_st_report("security-fixes", ok, if al_truthy(&(ok)) {
                     "0-field ADT, CamelCase TagNode/EmptyVal, JS/TS _tag, comment sanitize, py _xa_m0 ok"
                 } else {
                     concat(xar_st_m_okstrs("py_ok"(py_ok, py_err), "js_ok"(js_ok, js_err)), xar_st_m_flags("py_chk"(py_chk), "js_chk"(js_chk), "ts_chk"(ts_chk), "rs_chk"(rs_chk)), " py_err=", py_err, " js_err=", js_err)
@@ -1413,7 +1433,7 @@ pub fn xar_st_sprint234(td: Val) -> Val {
                     );
                     let cmp_chk = if (!head(re_src).is_none()) {
                         if (!head(re_ast).is_none()) {
-                            if al_truthy(xar_has_all(
+                            if al_truthy(&(xar_has_all(
                                     cmp_src,
                                     "(Option a)",
                                     "!f32-vec",
@@ -1426,7 +1446,7 @@ pub fn xar_st_sprint234(td: Val) -> Val {
                                     "(par-let",
                                     "(recv-match",
                                     "(module Geo"
-                                )) {
+                                ))) {
                                 xar_has_all(
                                     cmp_ast,
                                     "!f32-vec",
@@ -1449,11 +1469,11 @@ pub fn xar_st_sprint234(td: Val) -> Val {
                     } else {
                         None
                     };
-                    let ok = if al_truthy(py_ok) {
-                        if al_truthy(js_ok) {
-                            if al_truthy(py_chk) {
-                                if al_truthy(js_chk) {
-                                    (if al_truthy(ts_chk) { (if al_truthy(rs_chk) { cmp_chk } else { None }) } else { None })
+                    let ok = if al_truthy(&(py_ok)) {
+                        if al_truthy(&(js_ok)) {
+                            if al_truthy(&(py_chk)) {
+                                if al_truthy(&(js_chk)) {
+                                    (if al_truthy(&(ts_chk)) { (if al_truthy(&(rs_chk)) { cmp_chk } else { None }) } else { None })
                                 } else {
                                     None
                                 }
@@ -1466,7 +1486,7 @@ pub fn xar_st_sprint234(td: Val) -> Val {
                     } else {
                         None
                     };
-                    xar_st_report("sprint234", ok, if al_truthy(ok) {
+                    xar_st_report("sprint234", ok, if al_truthy(&(ok)) {
                         "py ast.parse=0, js node--check=0, generics/caps/refinements/vecs/when/arena/recv/module ok"
                     } else {
                         concat(xar_st_m_okstrs("py_ok"(py_ok, py_err), "js_ok"(js_ok, js_err)), xar_st_m_flags("py_chk"(py_chk), "js_chk"(js_chk), "ts_chk"(ts_chk), "rs_chk"(rs_chk), "cmp_chk"(cmp_chk)), " py_err=", py_err, " js_err=", js_err)
@@ -1533,10 +1553,10 @@ pub fn xar_st_fidelity(td: Val) -> Val {
                 let t_ts = xar_str_contains_p(ts, "al_truthy(x)");
                 let e_js = xar_has_all(js, "al_equal(a, b)", "al_eq(a, b)", "function al_equal(a, b)");
                 let e_py = xar_has_all(py, "al_eq(a, b)", "def al_eq(a, b)");
-                let i_all = if al_truthy(xar_str_contains_p(py, "al_at(v, -1)")) {
-                    if al_truthy(xar_str_contains_p(js, "al_at(v, -1n)")) {
-                        if al_truthy(xar_str_contains_p(rs, "al_vec_ref(v, -2)")) {
-                            if al_truthy(xar_str_contains_p(js, "al_vec_ref(v, 1n)")) {
+                let i_all = if al_truthy(&(xar_str_contains_p(py, "al_at(v, -1)"))) {
+                    if al_truthy(&(xar_str_contains_p(js, "al_at(v, -1n)"))) {
+                        if al_truthy(&(xar_str_contains_p(rs, "al_vec_ref(v, -2)"))) {
+                            if al_truthy(&(xar_str_contains_p(js, "al_vec_ref(v, 1n)"))) {
                                 xar_str_contains_p(py, "v[1]")
                             } else {
                                 None
@@ -1550,9 +1570,9 @@ pub fn xar_st_fidelity(td: Val) -> Val {
                 } else {
                     None
                 };
-                let w_all = if al_truthy(xar_has_all(py, "al_wrap((a + 1))", "def al_wrap(x)")) {
-                    if al_truthy(xar_str_contains_p(js, "al_wrap((a * a))")) {
-                        if al_truthy(xar_str_contains_p(rs, "al_wrap((a << 3))")) {
+                let w_all = if al_truthy(&(xar_has_all(py, "al_wrap((a + 1))", "def al_wrap(x)"))) {
+                    if al_truthy(&(xar_str_contains_p(js, "al_wrap((a * a))"))) {
+                        if al_truthy(&(xar_str_contains_p(rs, "al_wrap((a << 3))"))) {
                             xar_str_contains_p(ts, "al_wrap((-a))")
                         } else {
                             None
@@ -1563,32 +1583,32 @@ pub fn xar_st_fidelity(td: Val) -> Val {
                 } else {
                     None
                 };
-                let b_all = if al_truthy(xar_str_contains_p(js, "100000000000000000000n")) {
-                    if al_truthy(xar_str_contains_p(py, "return 100000000000000000000")) {
-                        xar_str_contains_p(rs, "bigint(\"100000000000000000000\")")
+                let b_all = if al_truthy(&(xar_str_contains_p(js, "100000000000000000000n"))) {
+                    if al_truthy(&(xar_str_contains_p(py, "return 100000000000000000000"))) {
+                        xar_str_contains_p(rs, "100000000000000000000i128")
                     } else {
                         None
                     }
                 } else {
                     None
                 };
-                let ok = if al_truthy(py_ok) {
-                    if al_truthy(js_ok) {
-                        if al_truthy(m_py) {
-                            if al_truthy(m_js) {
-                                if al_truthy(m_rs) {
-                                    if al_truthy(d_py) {
-                                        if al_truthy(d_js) {
-                                            if al_truthy(d_ts) {
-                                                if al_truthy(d_rs) {
-                                                    if al_truthy(l_rs) {
-                                                        if al_truthy(l_py) {
-                                                            if al_truthy(t_py) {
-                                                                if al_truthy(t_js) {
-                                                                    if al_truthy(t_ts) {
-                                                                        if al_truthy(e_js) {
-                                                                            if al_truthy(e_py) {
-                                                                                (if al_truthy(i_all) { (if al_truthy(w_all) { b_all } else { None }) } else { None })
+                let ok = if al_truthy(&(py_ok)) {
+                    if al_truthy(&(js_ok)) {
+                        if al_truthy(&(m_py)) {
+                            if al_truthy(&(m_js)) {
+                                if al_truthy(&(m_rs)) {
+                                    if al_truthy(&(d_py)) {
+                                        if al_truthy(&(d_js)) {
+                                            if al_truthy(&(d_ts)) {
+                                                if al_truthy(&(d_rs)) {
+                                                    if al_truthy(&(l_rs)) {
+                                                        if al_truthy(&(l_py)) {
+                                                            if al_truthy(&(t_py)) {
+                                                                if al_truthy(&(t_js)) {
+                                                                    if al_truthy(&(t_ts)) {
+                                                                        if al_truthy(&(e_js)) {
+                                                                            if al_truthy(&(e_py)) {
+                                                                                (if al_truthy(&(i_all)) { (if al_truthy(&(w_all)) { b_all } else { None }) } else { None })
                                                                             } else {
                                                                                 None
                                                                             }
@@ -1637,7 +1657,7 @@ pub fn xar_st_fidelity(td: Val) -> Val {
                 } else {
                     None
                 };
-                xar_st_report("render-fidelity", ok, if al_truthy(ok) {
+                xar_st_report("render-fidelity", ok, if al_truthy(&(ok)) {
                     "injective names, floored div/mod, parallel let, truthiness, equality, negative at, fx wrap, bigint ok"
                 } else {
                     concat(xar_st_m_okstrs("py_ok"(py_ok, py_err), "js_ok"(js_ok, js_err)), " mangle=", xar_st_m_tf(m_py), xar_st_m_tf(m_js), xar_st_m_tf(m_rs), " div=", xar_st_m_tf(d_py), xar_st_m_tf(d_js), xar_st_m_tf(d_ts), xar_st_m_tf(d_rs), " let=", xar_st_m_tf(l_rs), xar_st_m_tf(l_py), " truthy=", xar_st_m_tf(t_py), xar_st_m_tf(t_js), xar_st_m_tf(t_ts), " eq=", xar_st_m_tf(e_js), xar_st_m_tf(e_py), xar_st_m_flags("at"(i_all), "wrap"(w_all), "big"(b_all)), " py_err=", py_err, " js_err=", js_err)
@@ -1684,11 +1704,11 @@ pub fn xar_st_compact_fidelity() -> Val {
         forms,
         src,
         xar_st_m_render_src(src, forms, out(_cmp_src)(out2(_cmp)), {
-            let ok = if al_truthy(xar_st_cf_kept(out)) {
-                if al_truthy(xar_st_cf_kept(out2)) {
-                    if al_truthy(xar_st_cf_safe(out)) {
-                        if al_truthy(xar_st_cf_safe(out2)) {
-                            if al_truthy(xar_str_contains_p(out, "(substring \"ab\" 0 1)")) {
+            let ok = if al_truthy(&(xar_st_cf_kept(out))) {
+                if al_truthy(&(xar_st_cf_kept(out2))) {
+                    if al_truthy(&(xar_st_cf_safe(out))) {
+                        if al_truthy(&(xar_st_cf_safe(out2))) {
+                            if al_truthy(&(xar_str_contains_p(out, "(substring \"ab\" 0 1)"))) {
                                 xar_str_contains_p(out2, "(substring \"ab\" 0 1)")
                             } else {
                                 None
@@ -1705,7 +1725,7 @@ pub fn xar_st_compact_fidelity() -> Val {
             } else {
                 None
             };
-            xar_st_report("compact-fidelity", ok, if al_truthy(ok) {
+            xar_st_report("compact-fidelity", ok, if al_truthy(&(ok)) {
                 "typed builtins are never rewritten to polymorphic ops; provably identical aliases still canonicalize"
             } else {
                 concat("src-rewriter=", out, " ast-rewriter=", out2)
@@ -1765,15 +1785,15 @@ pub fn xar_st_mod_scope_and_refinements(td: Val) -> Val {
                         "beta__helper(5n)",
                         "// import extmod (extfn)"
                     ), _no("// import alpha", "// import beta"));
-                    let ts_rs_cmp_chk = if al_truthy(xar_has_all(ts_out, "Box<Option<bigint>>", "@ensures (pointX(result) > 0n)", "import al = alpha;")) {
-                        if al_truthy(xar_has_all(
+                    let ts_rs_cmp_chk = if al_truthy(&(xar_has_all(ts_out, "Box<Option<bigint>>", "@ensures (pointX(result) > 0n)", "import al = alpha;"))) {
+                        if al_truthy(&(xar_has_all(
                                 rs_out,
                                 "Box<Option<i64>>",
                                 "pub mod foo_bar",
                                 "pub mod foo_bar_2",
                                 "use crate::alpha as al;",
                                 "debug_assert!((point_x(result) > 0));"
-                            )) {
+                            ))) {
                             xar_has_all(
                                 cmp_ast,
                                 "-> (box (option i64))",
@@ -1786,16 +1806,20 @@ pub fn xar_st_mod_scope_and_refinements(td: Val) -> Val {
                     } else {
                         None
                     };
-                    let ok = if al_truthy(py_ok) {
-                        if al_truthy(js_ok) {
-                            (if al_truthy(py_chk) { (if al_truthy(js_chk) { ts_rs_cmp_chk } else { None }) } else { None })
+                    let ok = if al_truthy(&(py_ok)) {
+                        if al_truthy(&(js_ok)) {
+                            if al_truthy(&(py_chk)) {
+                                (if al_truthy(&(js_chk)) { ts_rs_cmp_chk } else { None })
+                            } else {
+                                None
+                            }
                         } else {
                             None
                         }
                     } else {
                         None
                     };
-                    xar_st_report("mod-scope-and-refinements", ok, if al_truthy(ok) {
+                    xar_st_report("mod-scope-and-refinements", ok, if al_truthy(&(ok)) {
                         "inline module scoping (py/js) & generic-arity refinements ok"
                     } else {
                         concat(xar_st_m_okstrs("py_ok"(py_ok, py_err), "js_ok"(js_ok, js_err)), xar_st_m_flags("py_chk"(py_chk), "js_chk"(js_chk), "trc"(ts_rs_cmp_chk)), " py_err=", py_err, " js_err=", js_err)
@@ -1853,20 +1877,20 @@ pub fn xar_st_float_check(td: Val, py: Val, js: Val, ts: Val, rs: Val) -> Val {
     } else {
         sys_exec(vec![nodeb, "-"], concat(js, "\nconsole.log(plain().join(\",\"));\n"))
     };
-    let txt_ok = if al_truthy(xar_has_all(
+    let txt_ok = if al_truthy(&(xar_has_all(
             py,
             "(3.14159 * (r * r))",
             "[1.5, -0.0, 1.0e+22, 5.0e-324, 0.1, 100000.0, [2.5, sym(\"a\")], [1.5, 2]]",
             "al_equal(__xar_m, 1.5)",
             "sym(\"a.b\"), sym(\"1e\"), sym(\"e5\"), sym(\"1.\"), sym(\".5\"), sym(\"1.2.3\"), sym(\"1/2\"), sym(\"0x1f\")"
-        )) {
-        if al_truthy(xar_has_all(
+        ))) {
+        if al_truthy(&(xar_has_all(
                 js,
                 "(3.14159 * (r * r))",
                 "[1.5, -0.0, 1.0e+22, 5.0e-324, 0.1, 100000.0,",
                 "(__xar_m === 1.5)"
-            )) {
-            if al_truthy(xar_has_all(ts, "(3.14159 * (r * r))", "-0.0")) {
+            ))) {
+            if al_truthy(&(xar_has_all(ts, "(3.14159 * (r * r))", "-0.0"))) {
                 xar_has_all(
                     rs,
                     "(3.14159 * (r * r))",
@@ -1889,14 +1913,14 @@ pub fn xar_st_float_check(td: Val, py: Val, js: Val, ts: Val, rs: Val) -> Val {
             ((head(jr) == 0) && (xar_trim(head(tail(jr))) == "1.5,1e+22,5e-324,0.1,100000,0.25"))
         )
     );
-    let ok = if al_truthy(py_ok) {
-        (if al_truthy(js_ok) { (if al_truthy(txt_ok) { run_ok } else { None }) } else { None })
+    let ok = if al_truthy(&(py_ok)) {
+        (if al_truthy(&(js_ok)) { (if al_truthy(&(txt_ok)) { run_ok } else { None }) } else { None })
     } else {
         None
     };
     xar_safe_unlink(pyp);
     xar_safe_unlink(jsp);
-    xar_st_report("float-literals", ok, if al_truthy(ok) {
+    xar_st_report("float-literals", ok, if al_truthy(&(ok)) {
         "f64 literals render as py/js/ts/rust float literals (quoted + match patterns too); non-literal tokens stay symbols"
     } else {
         concat("txt=", xar_st_m_tf(txt_ok), " run=", xar_st_m_tf(run_ok), " py_err=", py_err, " js_err=", js_err, " py=", xar_trim(head(tail(pr))), " js=", xar_trim(head(tail(jr))), "\n", py)
@@ -1929,7 +1953,7 @@ pub fn xar_st_js_ints(td: Val) -> Val {
             };
             let ok = if (head(jr) == 0) {
                 if (xar_trim(head(tail(jr))) == want) {
-                    if al_truthy(xar_has_all(js, "9007199254740993n", "integer model: every Alien integer is a BigInt")) {
+                    if al_truthy(&(xar_has_all(js, "9007199254740993n", "integer model: every Alien integer is a BigInt"))) {
                         xar_str_contains_p(ts, "bigint")
                     } else {
                         None
@@ -1940,7 +1964,7 @@ pub fn xar_st_js_ints(td: Val) -> Val {
             } else {
                 None
             };
-            xar_st_report("js-integers", ok, if al_truthy(ok) {
+            xar_st_report("js-integers", ok, if al_truthy(&(ok)) {
                 "js/ts integers are exact BigInt (fact 25, 2^53+1, floored negative div/mod, index use, fx wrap); int+f64 throws"
             } else {
                 concat("js=", xar_trim(head(tail(jr))), " ", xar_trim(nth(2, jr)))
@@ -1984,8 +2008,8 @@ pub fn xar_st_bytes_case(td: Val) -> Val {
                 if (xar_trim(head(tail(pr))) == "[6, 195, 195, 3] 9 3 1 1 9") {
                     if (head(jr) == 0) {
                         if (xar_trim(head(tail(jr))) == "6,195,195,3 9 3 1 1 9") {
-                            if (!(al_truthy(xar_str_contains_p(py, "case None")))) {
-                                if (!(al_truthy(xar_str_contains_p(js, "case null")))) {
+                            if (!(al_truthy(&(xar_str_contains_p(py, "case None"))))) {
+                                if (!(al_truthy(&(xar_str_contains_p(js, "case null"))))) {
                                     xar_st_m_chk(rs, _has("approximate: byte-string sub"), _no("None =>"))
                                 } else {
                                     None
@@ -2005,7 +2029,7 @@ pub fn xar_st_bytes_case(td: Val) -> Val {
             } else {
                 None
             };
-            xar_st_report("bytes-and-nil-case", ok, if al_truthy(ok) {
+            xar_st_report("bytes-and-nil-case", ok, if al_truthy(&(ok)) {
                 "py/js len/at/byte/sub use UTF-8 byte semantics; rust marks sub approximate; nil case key never matches"
             } else {
                 concat("py=", xar_trim(head(tail(pr))), " ", xar_trim(nth(2, pr)), " js=", xar_trim(head(tail(jr))), " ", xar_trim(nth(2, jr)))
@@ -2070,10 +2094,10 @@ pub fn xar_st_shadowing(td: Val) -> Val {
                     "pub fn f3(g: Val)",
                     "let mg_2 = 20;"
                 ), _no("par_let(x(", "let mg = 20;"));
-                let ok = if al_truthy(py_ok) {
-                    if al_truthy(js_ok) {
-                        if al_truthy(py_chk) {
-                            (if al_truthy(js_chk) { (if al_truthy(ts_chk) { rs_chk } else { None }) } else { None })
+                let ok = if al_truthy(&(py_ok)) {
+                    if al_truthy(&(js_ok)) {
+                        if al_truthy(&(py_chk)) {
+                            (if al_truthy(&(js_chk)) { (if al_truthy(&(ts_chk)) { rs_chk } else { None }) } else { None })
                         } else {
                             None
                         }
@@ -2083,7 +2107,7 @@ pub fn xar_st_shadowing(td: Val) -> Val {
                 } else {
                     None
                 };
-                xar_st_report("shadowing-dedup", ok, if al_truthy(ok) {
+                xar_st_report("shadowing-dedup", ok, if al_truthy(&(ok)) {
                     "top-level/module def shadowing & Rust let dedup ok"
                 } else {
                     concat(xar_st_m_okstrs("py_ok"(py_ok, py_err), "js_ok"(js_ok, js_err)), xar_st_m_flags("py_chk"(py_chk), "js_chk"(js_chk), "ts_chk"(ts_chk), "rs_chk"(rs_chk)), " py_err=", py_err, " js_err=", js_err)
@@ -2121,31 +2145,31 @@ pub fn xar_st_thread_last(td: Val) -> Val {
             let rs_chk = xar_has_all(rs_out, "__th_1", "inc(");
             let cmp_chk = xar_str_contains_p(cmp_out, "(->> 5 inc (- 20) inc)");
             let bad_chk = (
-                (!al_truthy(xar_thread_step_ok_p(42))) &&
+                (!al_truthy(&(xar_thread_step_ok_p(42)))) &&
                 (
-                    (!al_truthy(xar_thread_step_ok_p(true))) &&
+                    (!al_truthy(&(xar_thread_step_ok_p(true)))) &&
                     (
-                        (!(al_truthy(xar_thread_step_ok_p(vec![true, 1])))) &&
+                        (!(al_truthy(&(xar_thread_step_ok_p(vec![true, 1]))))) &&
                         (
-                            (!(al_truthy(xar_thread_step_ok_p(vec![None, 2])))) &&
+                            (!(al_truthy(&(xar_thread_step_ok_p(vec![None, 2]))))) &&
                             (
-                                (!(al_truthy(xar_thread_step_ok_p(vec![42, 2])))) &&
-                                (!(al_truthy(xar_thread_step_ok_p(vec![sym("let"), vec![vec![sym("x"), 1]], sym("x")]))))
+                                (!(al_truthy(&(xar_thread_step_ok_p(vec![42, 2]))))) &&
+                                (!(al_truthy(&(xar_thread_step_ok_p(vec![sym("let"), vec![vec![sym("x"), 1]], sym("x")])))))
                             )
                         )
                     )
                 )
             );
-            let ok = if al_truthy(py_ok) {
-                if al_truthy(js_chk) {
-                    (if al_truthy(rs_chk) { (if al_truthy(cmp_chk) { bad_chk } else { None }) } else { None })
+            let ok = if al_truthy(&(py_ok)) {
+                if al_truthy(&(js_chk)) {
+                    (if al_truthy(&(rs_chk)) { (if al_truthy(&(cmp_chk)) { bad_chk } else { None }) } else { None })
                 } else {
                     None
                 }
             } else {
                 None
             };
-            xar_st_report("thread-last-render", ok, if al_truthy(ok) {
+            xar_st_report("thread-last-render", ok, if al_truthy(&(ok)) {
                 "py=15,1,2,3,85 js/rs/compact/bad-step ok"
             } else {
                 concat("py=", xar_trim(nth(1, pr)), xar_st_m_flags("js"(js_chk), "rs"(rs_chk), "cmp"(cmp_chk), "bad"(bad_chk)))
@@ -2195,12 +2219,12 @@ pub fn xar_rc_check(txt: Val) -> Val {
     if al_eq(al_at(b, 0), sym("ok")) {
         if head(m).is_none() {
             "tool rejects input the compiler accepts"
-        } else if al_truthy(xar_rc_same(xar_vl(al_at(b, 1)), tail(m))) {
+        } else if al_truthy(&(xar_rc_same(xar_vl(al_at(b, 1)), tail(m)))) {
             None
         } else {
             "AST differs from the compiler's reader"
         }
-    } else if al_truthy(head(m)) {
+    } else if al_truthy(&(head(m))) {
         "tool accepts input the compiler rejects"
     } else {
         None
@@ -2283,33 +2307,33 @@ pub fn xar_st_reader_parity(td: Val) -> Val {
     }
     let ok1 = e1.is_none();
     let ok2 = e2.is_none();
-    print(concat((if al_truthy(ok1) { "[PASS] " } else { "[FAIL] " }), "reader-snippets", (if al_truthy(ok1) { "" } else { concat(": ", e1) })));
+    print(concat((if al_truthy(&(ok1)) { "[PASS] " } else { "[FAIL] " }), "reader-snippets", (if al_truthy(&(ok1)) { "" } else { concat(": ", e1) })));
     let cpy = xar_st_m_r(tail(cres), "py", None);
     let names = xar_rc_py_def_names(concat("\n", cpy), 0, cpy.len(), None);
     let ok3 = (if (names.len() == 5) { xar_rc_distinct_p(names, HashMap::new()) } else { None });
-    print(concat((if al_truthy(ok3) { "[PASS] " } else { "[FAIL] " }), "mangled-names-distinct (|a b| a_b |a-b| |a;b|): ", format_sexp(names)));
+    print(concat((if al_truthy(&(ok3)) { "[PASS] " } else { "[FAIL] " }), "mangled-names-distinct (|a b| a_b |a-b| |a;b|): ", format_sexp(names)));
     if src.is_none() {
-        (if al_truthy(ok1) { ok3 } else { None })
+        (if al_truthy(&(ok1)) { ok3 } else { None })
     } else {
         xar_st_m_render(forms, py("py")(js("js"), ts("ts"), rs("rust")), {
             let cmp = xar_compact_src_rewrite(src, forms);
             let cmp_ast = xar_parse_lisp(cmp);
-            let ok4 = (if al_truthy(head(cmp_ast)) { xar_rc_same(tail(cmp_ast), forms) } else { None });
+            let ok4 = (if al_truthy(&(head(cmp_ast))) { xar_rc_same(tail(cmp_ast), forms) } else { None });
             let pyp = xar_path_join(td, "rc.py");
             let jsp = xar_path_join(td, "rc.js");
             write_file(pyp, py);
             write_file(jsp, js);
             let (py_ok, py_err) = xar_validate_py(pyp);
             let (js_ok, js_err) = xar_validate_js(jsp);
-            let all = if al_truthy(ok1) {
-                if al_truthy(ok2) {
-                    if al_truthy(ok3) {
-                        if al_truthy(ok4) {
-                            if al_truthy(py_ok) {
-                                if al_truthy(js_ok) {
-                                    if al_truthy(xar_has_all(py, "sym(\";\")", "sym(\"a b\")", "(x + 1000)")) {
-                                        if al_truthy(xar_str_contains_p(js, "(x + 1000n)")) {
-                                            if al_truthy(xar_str_contains_p(rs, "(x + 1000)")) {
+            let all = if al_truthy(&(ok1)) {
+                if al_truthy(&(ok2)) {
+                    if al_truthy(&(ok3)) {
+                        if al_truthy(&(ok4)) {
+                            if al_truthy(&(py_ok)) {
+                                if al_truthy(&(js_ok)) {
+                                    if al_truthy(&(xar_has_all(py, "sym(\";\")", "sym(\"a b\")", "(x + 1000)"))) {
+                                        if al_truthy(&(xar_str_contains_p(js, "(x + 1000n)"))) {
+                                            if al_truthy(&(xar_str_contains_p(rs, "(x + 1000)"))) {
                                                 xar_str_contains_p(ts, "(x + 1000n)")
                                             } else {
                                                 None
@@ -2340,7 +2364,7 @@ pub fn xar_st_reader_parity(td: Val) -> Val {
             };
             xar_safe_unlink(pyp);
             xar_safe_unlink(jsp);
-            xar_st_report("reader-render-corpus", all, if al_truthy(all) {
+            xar_st_report("reader-render-corpus", all, if al_truthy(&(all)) {
                 "corpus rendered to py/js/ts/rust, compact rewrite re-reads to the same AST, code after |;| |\"| kept"
             } else {
                 concat("compact=", xar_st_m_tf(ok4), " py_err=", py_err, " js_err=", js_err, "\n", py)
@@ -2383,11 +2407,11 @@ pub fn xar_st_fix3(td: Val) -> Val {
     let r2 = xar_st_render_py(concat("(def sym (x) 42)\n(def len (x) 7)\n(def list (x) 8)\n(def max (a b) 9)\n(def cons (a b) 10)\n", "(def q () 'a)\n", "(def main () (+ (sym 1) (+ (len 2) (+ (max 1 2) (+ (list 3) (let ((head 3) (tail 4)) (+ head tail)))))))\n"));
     let r3 = xar_st_render_py("(def main () (+ 1e999 (+ -1e999 '(1e999)))) (def two () (list 1e999 -1e999 '(1e999 2.5))) (def minf (x) (match x (1e999 1) (-1e999 -1) (_ 0)))\n");
     let r4 = xar_st_render_py(concat("(def main () (len \"a", bytes_byte(255), "b", bytes_byte(128), "\"))\n(def u () \"caf", bytes_byte(195), bytes_byte(169), "\")\n"));
-    let ok1 = if al_truthy(head(r1)) {
-        if (!(al_truthy(xar_str_contains_p(head(tail(r1)), "a.b")))) {
-            if (!(al_truthy(xar_str_contains_p(head(tail(r1)), "c.d")))) {
-                if (!(al_truthy(xar_str_contains_p(nth(2, r1), "a.b")))) {
-                    if (!(al_truthy(xar_str_contains_p(nth(3, r1), "a::b")))) {
+    let ok1 = if al_truthy(&(head(r1))) {
+        if (!(al_truthy(&(xar_str_contains_p(head(tail(r1)), "a.b"))))) {
+            if (!(al_truthy(&(xar_str_contains_p(head(tail(r1)), "c.d"))))) {
+                if (!(al_truthy(&(xar_str_contains_p(nth(2, r1), "a.b"))))) {
+                    if (!(al_truthy(&(xar_str_contains_p(nth(3, r1), "a::b"))))) {
                         xar_st_run_py(td, "slash-binders python execution", head(tail(r1)), "print(main())", "[6, 3, 100]")
                     } else {
                         None
@@ -2404,13 +2428,13 @@ pub fn xar_st_fix3(td: Val) -> Val {
     } else {
         None
     };
-    let ok2 = if al_truthy(head(r2)) {
-        if al_truthy(xar_str_contains_p(head(tail(r2)), "sym_2(1)")) {
-            if (!(al_truthy(xar_str_contains_p(head(tail(r2)), "string_to_symbol")))) {
-                if al_truthy(xar_str_contains_p(head(tail(r2)), "return sym(\"a\")")) {
-                    if al_truthy(xar_str_contains_p(nth(2, r2), "len_2(2n)")) {
-                        if al_truthy(xar_str_contains_p(nth(3, r2), "len_2(2)")) {
-                            if (!(al_truthy(xar_str_contains_p(head(tail(r2)), "al_len")))) {
+    let ok2 = if al_truthy(&(head(r2))) {
+        if al_truthy(&(xar_str_contains_p(head(tail(r2)), "sym_2(1)"))) {
+            if (!(al_truthy(&(xar_str_contains_p(head(tail(r2)), "string_to_symbol"))))) {
+                if al_truthy(&(xar_str_contains_p(head(tail(r2)), "return sym(\"a\")"))) {
+                    if al_truthy(&(xar_str_contains_p(nth(2, r2), "len_2(2n)"))) {
+                        if al_truthy(&(xar_str_contains_p(nth(3, r2), "len_2(2)"))) {
+                            if (!(al_truthy(&(xar_str_contains_p(head(tail(r2)), "al_len"))))) {
                                 xar_st_run_py(td, "shadowed-builtins python execution", head(tail(r2)), "sym = lambda s: s\nprint(main())", "73")
                             } else {
                                 None
@@ -2433,13 +2457,13 @@ pub fn xar_st_fix3(td: Val) -> Val {
     } else {
         None
     };
-    let ok3 = if al_truthy(head(r3)) {
-        if al_truthy(xar_str_contains_p(head(tail(r3)), "float('inf')")) {
-            if al_truthy(xar_str_contains_p(nth(2, r3), "Infinity")) {
-                if al_truthy(xar_str_contains_p(nth(3, r3), "f64::INFINITY")) {
-                    if al_truthy(xar_str_contains_p(nth(3, r3), "f64::NEG_INFINITY")) {
-                        if (!(al_truthy(xar_str_contains_p(head(tail(r3)), "case inf:")))) {
-                            if (!(al_truthy(xar_str_contains_p(nth(3, r3), "inf =>")))) {
+    let ok3 = if al_truthy(&(head(r3))) {
+        if al_truthy(&(xar_str_contains_p(head(tail(r3)), "float('inf')"))) {
+            if al_truthy(&(xar_str_contains_p(nth(2, r3), "Infinity"))) {
+                if al_truthy(&(xar_str_contains_p(nth(3, r3), "f64::INFINITY"))) {
+                    if al_truthy(&(xar_str_contains_p(nth(3, r3), "f64::NEG_INFINITY"))) {
+                        if (!(al_truthy(&(xar_str_contains_p(head(tail(r3)), "case inf:"))))) {
+                            if (!(al_truthy(&(xar_str_contains_p(nth(3, r3), "inf =>"))))) {
                                 xar_st_run_py(td, "inf-literals python execution", head(tail(r3)), "print(two(), [minf(float('inf')), minf(-float('inf')), minf(42)])", "[inf, -inf, [inf, 2.5]] [1, -1, 0]")
                             } else {
                                 None
@@ -2462,12 +2486,12 @@ pub fn xar_st_fix3(td: Val) -> Val {
     } else {
         None
     };
-    let ok4 = if al_truthy(head(r4)) {
-        if al_truthy(xar_str_contains_p(head(tail(r4)), "\\udcff")) {
-            if al_truthy(xar_str_contains_p(head(tail(r4)), "\\udc80")) {
-                if al_truthy(xar_str_contains_p(head(tail(r4)), concat("caf", bytes_byte(195), bytes_byte(169)))) {
-                    if al_truthy(xar_str_contains_p(nth(2, r4), "\\udcff")) {
-                        if al_truthy(xar_str_contains_p(nth(3, r4), "\\u{FFFD}")) {
+    let ok4 = if al_truthy(&(head(r4))) {
+        if al_truthy(&(xar_str_contains_p(head(tail(r4)), "\\udcff"))) {
+            if al_truthy(&(xar_str_contains_p(head(tail(r4)), "\\udc80"))) {
+                if al_truthy(&(xar_str_contains_p(head(tail(r4)), concat("caf", bytes_byte(195), bytes_byte(169))))) {
+                    if al_truthy(&(xar_str_contains_p(nth(2, r4), "\\udcff"))) {
+                        if al_truthy(&(xar_str_contains_p(nth(3, r4), "\\u{FFFD}"))) {
                             xar_st_run_py(td, "non-utf8-bytes python execution", head(tail(r4)), "print(main())", "4")
                         } else {
                             None
@@ -2487,12 +2511,12 @@ pub fn xar_st_fix3(td: Val) -> Val {
     } else {
         None
     };
-    let ok = if al_truthy(ok1) {
-        (if al_truthy(ok2) { (if al_truthy(ok3) { ok4 } else { None }) } else { None })
+    let ok = if al_truthy(&(ok1)) {
+        (if al_truthy(&(ok2)) { (if al_truthy(&(ok3)) { ok4 } else { None }) } else { None })
     } else {
         None
     };
-    xar_st_report("fix3-slash-shadow-inf-bytes", ok, if al_truthy(ok) {
+    xar_st_report("fix3-slash-shadow-inf-bytes", ok, if al_truthy(&(ok)) {
         "slash binders, builtin shadowing, inf literals, non-UTF-8 bytes"
     } else {
         concat("slash=", xar_st_m_tf(ok1), xar_st_m_flags("shadow"(ok2), "inf"(ok3), "bytes"(ok4)))
@@ -2536,7 +2560,7 @@ pub fn xar_st_sym_case(td: Val) -> Val {
                 if (xar_trim(head(tail(pr))) == want) {
                     if (head(jr) == 0) {
                         if (xar_trim(head(tail(jr))) == concat(want, " 0,0,0,12,0,-7,5,0")) {
-                            if al_truthy(xar_has_all(ts, "const sym = (s: string): symbol => Symbol.for(s)", "case sym(\"a\"):")) {
+                            if al_truthy(&(xar_has_all(ts, "const sym = (s: string): symbol => Symbol.for(s)", "case sym(\"a\"):"))) {
                                 xar_st_m_chk(rs, _has("== sym(\"a\")"), _no("const sym"))
                             } else {
                                 None
@@ -2553,7 +2577,7 @@ pub fn xar_st_sym_case(td: Val) -> Val {
             } else {
                 None
             };
-            xar_st_report("symbol-case-keys", ok, if al_truthy(ok) {
+            xar_st_report("symbol-case-keys", ok, if al_truthy(&(ok)) {
                 "symbol case keys (single and list) and a non-last t/else default behave as in Alien under python3/node; js int skips only space/tab/CR/LF (VT, FF, leading NUL give 0; embedded NUL stops the number)"
             } else {
                 concat("py=", xar_trim(head(tail(pr))), " ", xar_trim(nth(2, pr)), " js=", xar_trim(head(tail(jr))), " ", xar_trim(nth(2, jr)))
@@ -2598,7 +2622,7 @@ pub fn xar_st_docblocks(td: Val) -> Val {
                 jsa_ok,
                 jsa_err,
                 {
-                    let py_chk = if al_truthy(xar_has_all(
+                    let py_chk = if al_truthy(&(xar_has_all(
                             py_out,
                             "# Core math module.\n# module doc.math",
                             "# Tagged value ADT.\n",
@@ -2606,8 +2630,8 @@ pub fn xar_st_docblocks(td: Val) -> Val {
                             "# Private helper after elided inline import.\n# local\ndef helper_double",
                             "# Pipe-escaped function docblock.\n",
                             "# Macro docblock.\n"
-                        )) {
-                        if al_truthy(xar_has_all(py_ann, "# Alien: ", "# Private helper after elided inline import.")) {
+                        ))) {
+                        if al_truthy(&(xar_has_all(py_ann, "# Alien: ", "# Private helper after elided inline import."))) {
                             xar_st_m_has_none(py_out, "FILE-HEADER-MUST-NOT-ATTACH", "SECTION-BANNER-MUST-NOT-ATTACH", "TRAILING-MUST-NOT-ATTACH", "========", "--------", "\r")
                         } else {
                             None
@@ -2615,15 +2639,15 @@ pub fn xar_st_docblocks(td: Val) -> Val {
                     } else {
                         None
                     };
-                    let js_chk = if al_truthy(xar_has_all(
+                    let js_chk = if al_truthy(&(xar_has_all(
                             js_out,
                             "/** Core math module. */\n// module doc.math",
                             "/** Tagged value ADT. */\n",
                             "/**\n * Adds x and y; handles tricky chars: * / alert(1), \"\"\"triple\"\"\", 'q', \\bs, λ.\n *\n *   - preserves extra leading space\n */\n",
                             "/** Private helper after elided inline import. */\n// local\n",
                             "/** Macro docblock. */\n"
-                        )) {
-                        if al_truthy(xar_has_all(js_ann, "// Alien: ", "/** Private helper after elided inline import. */")) {
+                        ))) {
+                        if al_truthy(&(xar_has_all(js_ann, "// Alien: ", "/** Private helper after elided inline import. */"))) {
                             xar_st_m_has_none(js_out, "*/ alert(1)", "FILE-HEADER-MUST-NOT-ATTACH", "SECTION-BANNER-MUST-NOT-ATTACH", "TRAILING-MUST-NOT-ATTACH", "========")
                         } else {
                             None
@@ -2642,15 +2666,15 @@ pub fn xar_st_docblocks(td: Val) -> Val {
                         "SECTION-BANNER-MUST-NOT-ATTACH",
                         "TRAILING-MUST-NOT-ATTACH"
                     ));
-                    let rs_chk = if al_truthy(xar_has_all(
+                    let rs_chk = if al_truthy(&(xar_has_all(
                             rs_out,
                             "/// Core math module.\npub mod doc {",
                             "        /// Tagged value ADT.\n",
                             "        /// Adds x and y; handles tricky chars: */ alert(1), \"\"\"triple\"\"\", 'q', \\bs, λ.\n        ///\n        ///   - preserves extra leading space\n        pub fn add_safe",
                             "/// Private helper after elided inline import.\n// local\nfn helper_double",
                             "/// Macro docblock.\n"
-                        )) {
-                        if al_truthy(xar_has_all(rs_ann, "// Alien: ", "/// Private helper after elided inline import.")) {
+                        ))) {
+                        if al_truthy(&(xar_has_all(rs_ann, "// Alien: ", "/// Private helper after elided inline import."))) {
                             xar_st_m_has_none(rs_out, "FILE-HEADER-MUST-NOT-ATTACH", "SECTION-BANNER-MUST-NOT-ATTACH", "TRAILING-MUST-NOT-ATTACH", "========")
                         } else {
                             None
@@ -2668,14 +2692,14 @@ pub fn xar_st_docblocks(td: Val) -> Val {
                         "%% Pipe-escaped function docblock.\n% -spec pipe_fn(",
                         "%% Private helper after elided inline import.\n% local\n"
                     ), _no("FILE-HEADER-MUST-NOT-ATTACH", "SECTION-BANNER-MUST-NOT-ATTACH", "TRAILING-MUST-NOT-ATTACH"));
-                    let ok = if al_truthy(py_ok) {
-                        if al_truthy(js_ok) {
-                            if al_truthy(pya_ok) {
-                                if al_truthy(jsa_ok) {
-                                    if al_truthy(py_chk) {
-                                        if al_truthy(js_chk) {
-                                            if al_truthy(ts_chk) {
-                                                (if al_truthy(rs_chk) { (if al_truthy(go_chk) { erl_chk } else { None }) } else { None })
+                    let ok = if al_truthy(&(py_ok)) {
+                        if al_truthy(&(js_ok)) {
+                            if al_truthy(&(pya_ok)) {
+                                if al_truthy(&(jsa_ok)) {
+                                    if al_truthy(&(py_chk)) {
+                                        if al_truthy(&(js_chk)) {
+                                            if al_truthy(&(ts_chk)) {
+                                                (if al_truthy(&(rs_chk)) { (if al_truthy(&(go_chk)) { erl_chk } else { None }) } else { None })
                                             } else {
                                                 None
                                             }
@@ -2697,7 +2721,7 @@ pub fn xar_st_docblocks(td: Val) -> Val {
                     } else {
                         None
                     };
-                    xar_st_report("docblocks", ok, if al_truthy(ok) {
+                    xar_st_report("docblocks", ok, if al_truthy(&(ok)) {
                         "docblocks preserved in py/js/ts/rust/go/erl (nested module indent, */ escape, |pipe-fn|, --annotate, banners/dividers/trailing skipped)"
                     } else {
                         concat(xar_st_m_okstrs("py_ok"(py_ok, py_err), "js_ok"(js_ok, js_err), "pya_ok"(pya_ok, pya_err), "jsa_ok"(jsa_ok, jsa_err)), xar_st_m_flags("py_chk"(py_chk), "js_chk"(js_chk), "ts_chk"(ts_chk), "rs_chk"(rs_chk), "go_chk"(go_chk), "erl_chk"(erl_chk)), " py_err=", py_err, " js_err=", js_err)
@@ -2773,14 +2797,14 @@ pub fn xar_st_go(td: Val) -> Val {
                 "_, ok := __xar_m.(AdtCore__Some[int64])",
                 "if r := recover(); r != nil"
             ), _no("alIsStruct", "func punctArg(_ ", "import \""));
-            let doc_chk = if al_truthy(xar_st_m_chk(go_rich, _has(
+            let doc_chk = if al_truthy(&(xar_st_m_chk(go_rich, _has(
                     "// Core ADT module.\n// module adt.core\n",
                     "// Generic option sum type.\ntype AdtCore__Option",
                     "// Boxed value struct.\ntype AdtCore__Box",
                     "// Unwraps positive option values.\n// Falls back when None or non-positive.\nfunc adt_core__unwrapPos",
                     "// Pure macro inside module.\n// macro\nfunc adt_core__whenOk",
                     "// Injective mangling + Go keywords + literals + actors.\nfunc fooBar"
-                ), _no("Should NOT attach", "Detached comment"))) {
+                ), _no("Should NOT attach", "Detached comment")))) {
                 xar_has_all(
                     go_rich_ann,
                     "// Alien: ",
@@ -2789,11 +2813,15 @@ pub fn xar_st_go(td: Val) -> Val {
             } else {
                 None
             };
-            let ok = if al_truthy(norm_ok) {
-                if al_truthy(ok1) {
-                    if al_truthy(ok2) {
-                        if al_truthy(ok3) {
-                            (if al_truthy(syn_chk) { (if al_truthy(rich_chk) { doc_chk } else { None }) } else { None })
+            let ok = if al_truthy(&(norm_ok)) {
+                if al_truthy(&(ok1)) {
+                    if al_truthy(&(ok2)) {
+                        if al_truthy(&(ok3)) {
+                            if al_truthy(&(syn_chk)) {
+                                (if al_truthy(&(rich_chk)) { doc_chk } else { None })
+                            } else {
+                                None
+                            }
                         } else {
                             None
                         }
@@ -2806,7 +2834,7 @@ pub fn xar_st_go(td: Val) -> Val {
             } else {
                 None
             };
-            xar_st_report("go-renderer", ok, if al_truthy(ok) {
+            xar_st_report("go-renderer", ok, if al_truthy(&(ok)) {
                 concat("gofmt=", xar_okstr(ok1, err1), "/", xar_okstr(ok2, err2), "/", xar_okstr(ok3, err3), ", go/golang norm, ADT/generics, injective mangling, docblocks & --annotate ok")
             } else {
                 concat("norm=", xar_st_m_tf(norm_ok), " ok1=", xar_okstr(ok1, err1), " ok2=", xar_okstr(ok2, err2), " ok3=", xar_okstr(ok3, err3), xar_st_m_flags("syn"(syn_chk), "rich"(rich_chk), "doc"(doc_chk)), " e1=", err1, " e2=", err2, " e3=", err3)
@@ -2838,7 +2866,7 @@ pub fn xar_st_erl(td: Val) -> Val {
             "-module(alien_mod).",
             "-export([actor_demo/1, foo_bar/1, foo_bar_2/1, case_/1, guard_truthy/1, under_arg/1])."
         );
-        let ok_no_priv = (!(al_truthy(xar_str_contains_p(out, "helper_inc/1"))));
+        let ok_no_priv = (!(al_truthy(&(xar_str_contains_p(out, "helper_inc/1")))));
         let ok_structs = xar_has_all(
             out,
             "-record(pt, {x, y}).",
@@ -2869,14 +2897,14 @@ pub fn xar_st_erl(td: Val) -> Val {
             "when (((X_1 =/= nil) andalso (X_1 =/= false)) andalso (X_1 > 0)) -> 2",
             "under_arg(_V) ->"
         ), _no("when al_truthy(", "when (al_truthy(", "under_arg(_)"));
-        let ok_no_unused_helpers = (!(al_truthy(xar_str_contains_p(out, "al_div("))));
-        let ok_docs = if al_truthy(xar_st_m_chk(out, _has(
+        let ok_no_unused_helpers = (!(al_truthy(&(xar_str_contains_p(out, "al_div(")))));
+        let ok_docs = if al_truthy(&(xar_st_m_chk(out, _has(
                 "%% Option ADT for testing tagged tuples.\n%% -type option(A)",
                 "%% Point record.\n-record(pt, {x, y}).",
                 "%% Helper with shadowed let* bindings.\n% local\n",
                 "%% Actor demo with spawn, send, recv-match, and timeout.\n% !caps: !actors"
-            ), _no("Detached comment", "Section 1: Erlang self-test"))) {
-            if al_truthy(xar_has_all(out_ann, "% Alien: (def actor-demo", "%% Actor demo with spawn")) {
+            ), _no("Detached comment", "Section 1: Erlang self-test")))) {
+            if al_truthy(&(xar_has_all(out_ann, "% Alien: (def actor-demo", "%% Actor demo with spawn"))) {
                 xar_st_m_chk(out_nodoc, _has("-module(alien_mod)."), _no("%% Actor demo with spawn"))
             } else {
                 None
@@ -2885,15 +2913,15 @@ pub fn xar_st_erl(td: Val) -> Val {
             None
         };
         let ok_counts = ((df == 7) && ((st == 2) && (ef == 1)));
-        let ok = if al_truthy(erlc_ok) {
-            if al_truthy(ok_hdr) {
-                if al_truthy(ok_no_priv) {
-                    if al_truthy(ok_structs) {
-                        if al_truthy(ok_shadow) {
-                            if al_truthy(ok_actors) {
-                                if al_truthy(ok_exprs) {
-                                    if al_truthy(ok_no_unused_helpers) {
-                                        (if al_truthy(ok_docs) { ok_counts } else { None })
+        let ok = if al_truthy(&(erlc_ok)) {
+            if al_truthy(&(ok_hdr)) {
+                if al_truthy(&(ok_no_priv)) {
+                    if al_truthy(&(ok_structs)) {
+                        if al_truthy(&(ok_shadow)) {
+                            if al_truthy(&(ok_actors)) {
+                                if al_truthy(&(ok_exprs)) {
+                                    if al_truthy(&(ok_no_unused_helpers)) {
+                                        (if al_truthy(&(ok_docs)) { ok_counts } else { None })
                                     } else {
                                         None
                                     }
@@ -2918,7 +2946,7 @@ pub fn xar_st_erl(td: Val) -> Val {
         } else {
             None
         };
-        xar_st_report("erlang-renderer", ok, if al_truthy(ok) {
+        xar_st_report("erlang-renderer", ok, if al_truthy(&(ok)) {
             concat("erlc=", xar_okstr(erlc_ok, erlc_err), " header/export/records/ADTs/shadowing/actors/mangling/docblocks+annotate ok")
         } else {
             concat("erlc=", xar_okstr(erlc_ok, erlc_err), " err=", xar_trim(erlc_err), " hdr=", ok_hdr.to_string(), " nopriv=", ok_no_priv.to_string(), " structs=", ok_structs.to_string(), " shadow=", ok_shadow.to_string(), " actors=", ok_actors.to_string(), " exprs=", ok_exprs.to_string(), " unused=", ok_no_unused_helpers.to_string(), " docs=", ok_docs.to_string(), " counts=", ok_counts.to_string())
@@ -2935,7 +2963,7 @@ pub fn xar_st_compact_shadow_kept_p(src: String) -> bool {
         let forms = tail(pres);
         let (cmp, _a, _b, _c, _d) = xar_render_compact(forms, "", None);
         let cs = xar_st_m_rcmp_src(src, forms, None);
-        if al_truthy(xar_str_contains_p(cmp, "(map-get-or m")) {
+        if al_truthy(&(xar_str_contains_p(cmp, "(map-get-or m"))) {
             xar_str_contains_p(cs, "(map-get-or m")
         } else {
             None
@@ -3026,7 +3054,7 @@ pub fn xar_st_containers_and_helpers(td: Val) -> Val {
                     "let u: Vec<i64> = v; // !unique",
                     "try_parse_lisp(s)"
                 );
-                let go_ok = if al_truthy(go_fmt_ok) {
+                let go_ok = if al_truthy(&(go_fmt_ok)) {
                     xar_has_all(
                         go_out,
                         "Pv []int64",
@@ -3041,7 +3069,7 @@ pub fn xar_st_containers_and_helpers(td: Val) -> Val {
                 } else {
                     None
                 };
-                let erl_ok = if al_truthy(erlc_ok) {
+                let erl_ok = if al_truthy(&(erlc_ok)) {
                     xar_has_all(
                         erl_out,
                         "list(integer())",
@@ -3055,9 +3083,9 @@ pub fn xar_st_containers_and_helpers(td: Val) -> Val {
                     None
                 };
                 let cmp_re = xar_parse_lisp(cmp);
-                let sh_ok = if al_truthy(xar_st_compact_shadow_kept_p("(defmacro get-or (m k d) 0)\n(def f (m) (map-get-or m \"a\" 1))\n")) {
-                    if al_truthy(xar_st_compact_shadow_kept_p("(data D (get-or (x i64)))\n(def f (m) (map-get-or m \"a\" 1))\n")) {
-                        if al_truthy(xar_st_compact_shadow_kept_p("(struct get (or i64))\n(def f (m) (map-get-or m \"a\" 1))\n")) {
+                let sh_ok = if al_truthy(&(xar_st_compact_shadow_kept_p("(defmacro get-or (m k d) 0)\n(def f (m) (map-get-or m \"a\" 1))\n"))) {
+                    if al_truthy(&(xar_st_compact_shadow_kept_p("(data D (get-or (x i64)))\n(def f (m) (map-get-or m \"a\" 1))\n"))) {
+                        if al_truthy(&(xar_st_compact_shadow_kept_p("(struct get (or i64))\n(def f (m) (map-get-or m \"a\" 1))\n"))) {
                             xar_st_compact_shadow_kept_p("(import ext :only (get-or))\n(def f (m) (map-get-or m \"a\" 1))\n")
                         } else {
                             None
@@ -3069,7 +3097,7 @@ pub fn xar_st_containers_and_helpers(td: Val) -> Val {
                     None
                 };
                 let cmp_ok = if (!head(cmp_re).is_none()) {
-                    if al_truthy(xar_has_all(
+                    if al_truthy(&(xar_has_all(
                             cmp,
                             "(pvec i64)",
                             "(!vec i64)",
@@ -3079,7 +3107,7 @@ pub fn xar_st_containers_and_helpers(td: Val) -> Val {
                             "(pvec-get-or p",
                             "(list-head-or xs",
                             "(try-parse-lisp s)"
-                        )) {
+                        ))) {
                         sh_ok
                     } else {
                         None
@@ -3087,11 +3115,11 @@ pub fn xar_st_containers_and_helpers(td: Val) -> Val {
                 } else {
                     None
                 };
-                let ok = if al_truthy(py_ok) {
-                    if al_truthy(js_ok) {
-                        if al_truthy(ts_ok) {
-                            if al_truthy(rs_ok) {
-                                (if al_truthy(go_ok) { (if al_truthy(erl_ok) { cmp_ok } else { None }) } else { None })
+                let ok = if al_truthy(&(py_ok)) {
+                    if al_truthy(&(js_ok)) {
+                        if al_truthy(&(ts_ok)) {
+                            if al_truthy(&(rs_ok)) {
+                                (if al_truthy(&(go_ok)) { (if al_truthy(&(erl_ok)) { cmp_ok } else { None }) } else { None })
                             } else {
                                 None
                             }
@@ -3104,7 +3132,7 @@ pub fn xar_st_containers_and_helpers(td: Val) -> Val {
                 } else {
                     None
                 };
-                xar_st_report("containers-and-helpers", ok, if al_truthy(ok) {
+                xar_st_report("containers-and-helpers", ok, if al_truthy(&(ok)) {
                     "pvec/!vec/!map types, @unique comments, py/js/go/erl container+index guards, gofmt+erlc, compact shadow guards ok"
                 } else {
                     concat("py=", py_ok.to_string(), ":", xar_trim(head(tail(pr))), " ", xar_trim(nth(2, pr)), " js=", js_ok.to_string(), ":", xar_trim(head(tail(jr))), " ", xar_trim(nth(2, jr)), " ts=", ts_ok.to_string(), " rs=", rs_ok.to_string(), " go=", go_ok.to_string(), ":", go_fmt_err, " erl=", erl_ok.to_string(), ":", erlc_err, " cmp=", cmp_ok.to_string(), " sh=", sh_ok.to_string())
@@ -3164,11 +3192,11 @@ pub fn xar_st_r4_10_match(td: Val) -> Val {
                 let rs_ok = xar_st_m_chk(rs, _has("E::A(x, y) | E::B(y, x) =>", "is_pair(__xar_m)", ".is_none()"), _no("y_2", "x_2", "===", "null"));
                 let ts_ok = xar_has_all(ts, "const x = __xar_m.x;", "const y = __xar_m.y;");
                 let py_txt = xar_st_m_chk(py, _has("case A(x, y) | B(y, x):", "case [a, b, *rest]:"), _no("*["));
-                let ok = if al_truthy(py_ok) {
-                    if al_truthy(js_ok) {
-                        if al_truthy(py_run) {
-                            if al_truthy(js_run) {
-                                (if al_truthy(rs_ok) { (if al_truthy(ts_ok) { py_txt } else { None }) } else { None })
+                let ok = if al_truthy(&(py_ok)) {
+                    if al_truthy(&(js_ok)) {
+                        if al_truthy(&(py_run)) {
+                            if al_truthy(&(js_run)) {
+                                (if al_truthy(&(rs_ok)) { (if al_truthy(&(ts_ok)) { py_txt } else { None }) } else { None })
                             } else {
                                 None
                             }
@@ -3181,7 +3209,7 @@ pub fn xar_st_r4_10_match(td: Val) -> Val {
                 } else {
                     None
                 };
-                xar_st_report("r4-10-match-or-cons-rust", ok, if al_truthy(ok) {
+                xar_st_report("r4-10-match-or-cons-rust", ok, if al_truthy(&(ok)) {
                     "or-pattern bindings (py/js/ts/rust + guarded + expr), flattened cons patterns, Rust non-ADT fallback ok"
                 } else {
                     concat(xar_st_m_okstrs("py_ok"(py_ok, py_err), "js_ok"(js_ok, js_err)), " py_run=", xar_trim(head(tail(pr))), " ", xar_trim(nth(2, pr)), " js_run=", xar_trim(head(tail(jr))), " ", xar_trim(nth(2, jr)), xar_st_m_flags("rs"(rs_ok), "ts"(ts_ok), "py_txt"(py_txt)))
@@ -3208,7 +3236,7 @@ pub fn xar_st_render_raises_p(forms: Val, lang: Val) -> Val {
 pub fn xar_st_render_raises_all_p(forms: Val, langs: Val) -> Val {
     if langs.is_none() {
         true
-    } else if al_truthy(xar_st_render_raises_p(forms, head(langs))) {
+    } else if al_truthy(&(xar_st_render_raises_p(forms, head(langs)))) {
         xar_st_render_raises_all_p(forms, tail(langs))
     } else {
         None
@@ -3266,18 +3294,22 @@ pub fn xar_st_else_or_patterns(td: Val) -> Val {
                 };
                 let py_run = ((head(pr) == 0) && (xar_trim(head(tail(pr))) == py_want));
                 let js_run = ((head(jr) == 0) && (xar_trim(head(tail(jr))) == js_want));
-                let rs_ok = (!(al_truthy(xar_str_contains_p(rs, "WrapElse(_)"))));
-                let er_ok = (!(al_truthy(xar_str_contains_p(er, "{wrapelse, _} -> Else"))));
+                let rs_ok = (!(al_truthy(&(xar_str_contains_p(rs, "WrapElse(_)")))));
+                let er_ok = (!(al_truthy(&(xar_str_contains_p(er, "{wrapelse, _} -> Else")))));
                 let go_ok = xar_has_all(go, "if __xar_v, ok := __xar_m.(", "else__2 := __xar_v.Item", "return else__2");
                 let rej_asym = xar_st_render_raises_all_p(aforms, vec!["py", "js", "ts", "rust", "go", "erl"]);
                 let rej_guard = xar_st_render_raises_all_p(forms, vec!["rust", "erl"]);
-                let ok = if al_truthy(py_ok) {
-                    if al_truthy(js_ok) {
-                        if al_truthy(py_run) {
-                            if al_truthy(js_run) {
-                                if al_truthy(rs_ok) {
-                                    if al_truthy(er_ok) {
-                                        (if al_truthy(go_ok) { (if al_truthy(rej_asym) { rej_guard } else { None }) } else { None })
+                let ok = if al_truthy(&(py_ok)) {
+                    if al_truthy(&(js_ok)) {
+                        if al_truthy(&(py_run)) {
+                            if al_truthy(&(js_run)) {
+                                if al_truthy(&(rs_ok)) {
+                                    if al_truthy(&(er_ok)) {
+                                        if al_truthy(&(go_ok)) {
+                                            (if al_truthy(&(rej_asym)) { rej_guard } else { None })
+                                        } else {
+                                            None
+                                        }
                                     } else {
                                         None
                                     }
@@ -3296,7 +3328,7 @@ pub fn xar_st_else_or_patterns(td: Val) -> Val {
                 } else {
                     None
                 };
-                xar_st_report("else-or-pattern-semantics", ok, if al_truthy(ok) {
+                xar_st_report("else-or-pattern-semantics", ok, if al_truthy(&(ok)) {
                     "nested else binds and top-level else stays the catch-all (py/js live, rust/erl/go text); asymmetric or and unfaithful guarded rust/erl binding ors fail closed"
                 } else {
                     concat(xar_st_m_okstrs("py_ok"(py_ok, py_err), "js_ok"(js_ok, js_err)), " py_run=", xar_trim(head(tail(pr))), " ", xar_trim(nth(2, pr)), " js_run=", xar_trim(head(tail(jr))), " ", xar_trim(nth(2, jr)), xar_st_m_flags("rs"(rs_ok), "erl"(er_ok), "go"(go_ok), "rej_asym"(rej_asym), "rej_guard"(rej_guard)))
@@ -3354,16 +3386,16 @@ pub fn xar_st_r4_11_sem(td: Val) -> Val {
                 let py_run = ((head(pr) == 0) && (xar_trim(head(tail(pr))) == py_want));
                 let js_run = ((head(jr) == 0) && (xar_trim(head(tail(jr))) == js_want));
                 let ts_ok = xar_has_all(ts, "0n", "1n", "al_bool", "al_eq", "al_equal", "& 63n");
-                let ok = if al_truthy(py_ok) {
-                    if al_truthy(js_ok) {
-                        (if al_truthy(py_run) { (if al_truthy(js_run) { ts_ok } else { None }) } else { None })
+                let ok = if al_truthy(&(py_ok)) {
+                    if al_truthy(&(js_ok)) {
+                        (if al_truthy(&(py_run)) { (if al_truthy(&(js_run)) { ts_ok } else { None }) } else { None })
                     } else {
                         None
                     }
                 } else {
                     None
                 };
-                xar_st_report("r4-11-sem-parity", ok, if al_truthy(ok) {
+                xar_st_report("r4-11-sem-parity", ok, if al_truthy(&(ok)) {
                     "py/js/ts nil/bool predicates, al_eq/al_equal/al_div/al_int, 0-ary (+)/(*), fxshl/fxshr & 63 match Alien"
                 } else {
                     concat(xar_st_m_okstrs("py_ok"(py_ok, py_err), "js_ok"(js_ok, js_err)), " py=", xar_trim(head(tail(pr))), " ", xar_trim(nth(2, pr)), " js=", xar_trim(head(tail(jr))), " ", xar_trim(nth(2, jr)), " ts=", xar_st_m_tf(ts_ok))
@@ -3419,16 +3451,16 @@ pub fn xar_st_rev_parity(td: Val) -> Val {
                 let py_run = ((head(pr) == 0) && (xar_trim(head(tail(pr))) == py_want));
                 let js_run = ((head(jr) == 0) && (xar_trim(head(tail(jr))) == js_want));
                 let py_txt = xar_st_m_chk(py, _has("al_num_eq(", "rest = rest or None"), _no("case 1:"));
-                let ok = if al_truthy(py_ok) {
-                    if al_truthy(js_ok) {
-                        (if al_truthy(py_run) { (if al_truthy(js_run) { py_txt } else { None }) } else { None })
+                let ok = if al_truthy(&(py_ok)) {
+                    if al_truthy(&(js_ok)) {
+                        (if al_truthy(&(py_run)) { (if al_truthy(&(js_run)) { py_txt } else { None }) } else { None })
                     } else {
                         None
                     }
                 } else {
                     None
                 };
-                xar_st_report("rev-h5-m1-m3-m4-l1-l2", ok, if al_truthy(ok) {
+                xar_st_report("rev-h5-m1-m3-m4-l1-l2", ok, if al_truthy(&(ok)) {
                     "H5 numeric match, M1 dict-key al_equal, M3 shadowed expr guard, M4 IEEE f64/0, L1 *rest->None, L2 strict = ok"
                 } else {
                     concat(xar_st_m_okstrs("py_ok"(py_ok, py_err), "js_ok"(js_ok, js_err)), " py=", xar_trim(head(tail(pr))), " ", xar_trim(nth(2, pr)), " js=", xar_trim(head(tail(jr))), " ", xar_trim(nth(2, jr)), " txt=", xar_st_m_tf(py_txt))
@@ -3466,8 +3498,8 @@ pub fn xar_st_sol_5_compact() -> Val {
                 "(let ((cat (lambda (a b) 77))) (string-append \"a\" \"b\"))",
                 "(def ok-act ()\n  (cat \"a\" \"b\"))"
             ), _no("(quasiquote (def foo"));
-            let ok = (if al_truthy(src_ok) { ast_ok } else { None });
-            xar_st_report("sol-5-compact-qq-bar", ok, if al_truthy(ok) {
+            let ok = (if al_truthy(&(src_ok)) { ast_ok } else { None });
+            xar_st_report("sol-5-compact-qq-bar", ok, if al_truthy(&(ok)) {
                 "compact source & AST rewriters preserve quasiquote depth and decode |cat|/|\\c\\aT|/|CAT| binders"
             } else {
                 concat("src_ok=", xar_st_m_tf(src_ok), " ast_ok=", xar_st_m_tf(ast_ok), "\nSRC:\n", out_src, "\nAST:\n", out_ast)
@@ -3517,24 +3549,24 @@ pub fn xar_st_wave2_edge_checks(td: Val) -> Val {
             xar_safe_unlink(gp);
             xar_safe_unlink(ep);
             xar_safe_unlink(xar_path_join(td, "alien_mod.beam"));
-            let h2_ok = if al_truthy(xar_has_all(
+            let h2_ok = if al_truthy(&(xar_has_all(
                     py,
                     "AB = TypeVar(\"AB\")",
                     "AB2 = TypeVar(\"AB2\")",
                     "class ColBox(Generic[AB, AB2]):",
                     "type ColAlias[AB, AB2] = tuple[AB, AB2]",
                     "def collide[AB, AB2](x: AB, y: AB2) -> tuple[AB, AB2]:"
-                )) {
-                if al_truthy(xar_has_all(
+                ))) {
+                if al_truthy(&(xar_has_all(
                         ts,
                         "export type ColAlias<AB, AB2> = [AB, AB2];",
                         "export function collide<AB, AB2>(x: AB, y: AB2): [AB, AB2]"
-                    )) {
-                    if al_truthy(xar_has_all(
+                    ))) {
+                    if al_truthy(&(xar_has_all(
                             rs,
                             "pub type ColAlias<AB, AB2> = (AB, AB2);",
                             "pub fn collide<AB, AB2>(x: AB, y: AB2) -> (AB, AB2)"
-                        )) {
+                        ))) {
                         xar_has_all(
                             go_out,
                             "type ColAlias[AB any, AB2 any] = struct{ Head AB; Tail AB2 }",
@@ -3549,11 +3581,11 @@ pub fn xar_st_wave2_edge_checks(td: Val) -> Val {
             } else {
                 None
             };
-            let m4_ok = if al_truthy(xar_str_contains_p(py, "def take_uniq[A](x: A) -> A:")) {
-                if al_truthy(xar_str_contains_p(js, "@template A @param {A} x @unique x: !a, -> !a @returns {A}")) {
-                    if al_truthy(xar_str_contains_p(ts, "export function takeUniq<A>(x: A): A")) {
-                        if al_truthy(xar_str_contains_p(rs, "pub fn take_uniq<A>(x: A) -> A")) {
-                            if al_truthy(xar_str_contains_p(go_out, "func takeUniq[A any](x A) A")) {
+            let m4_ok = if al_truthy(&(xar_str_contains_p(py, "def take_uniq[A](x: A) -> A:"))) {
+                if al_truthy(&(xar_str_contains_p(js, "@template A @param {A} x @unique x: !a, -> !a @returns {A}"))) {
+                    if al_truthy(&(xar_str_contains_p(ts, "export function takeUniq<A>(x: A): A"))) {
+                        if al_truthy(&(xar_str_contains_p(rs, "pub fn take_uniq<A>(x: A) -> A"))) {
+                            if al_truthy(&(xar_str_contains_p(go_out, "func takeUniq[A any](x A) A"))) {
                                 xar_str_contains_p(erl_out, "-spec take_uniq(A) -> A.")
                             } else {
                                 None
@@ -3572,8 +3604,8 @@ pub fn xar_st_wave2_edge_checks(td: Val) -> Val {
             };
             let m6_ok = xar_st_m_chk(cmp_ast, _has("(fn ()"), _no("(fn nil"));
             let m8_ok = xar_str_contains_p(rs, "pub fn higher(f: impl Fn(Box<dyn Fn(i64) -> i64>) -> i64) -> i64");
-            let erl_ok = if al_truthy(erlc_ok) {
-                if (!(al_truthy(xar_str_contains_p(erlc_err, "local redefinition of built-in type")))) {
+            let erl_ok = if al_truthy(&(erlc_ok)) {
+                if (!(al_truthy(&(xar_str_contains_p(erlc_err, "local redefinition of built-in type"))))) {
                     xar_st_m_chk(erl_out, _has(
                         "inner__deepalias/0",
                         "-type inner__deepalias() :: integer().",
@@ -3595,12 +3627,12 @@ pub fn xar_st_wave2_edge_checks(td: Val) -> Val {
             } else {
                 None
             };
-            let ok = if al_truthy(py_ok) {
-                if al_truthy(js_ok) {
-                    if al_truthy(go_ok) {
-                        if al_truthy(erl_ok) {
-                            if al_truthy(h2_ok) {
-                                (if al_truthy(m4_ok) { (if al_truthy(m6_ok) { m8_ok } else { None }) } else { None })
+            let ok = if al_truthy(&(py_ok)) {
+                if al_truthy(&(js_ok)) {
+                    if al_truthy(&(go_ok)) {
+                        if al_truthy(&(erl_ok)) {
+                            if al_truthy(&(h2_ok)) {
+                                (if al_truthy(&(m4_ok)) { (if al_truthy(&(m6_ok)) { m8_ok } else { None }) } else { None })
                             } else {
                                 None
                             }
@@ -3616,7 +3648,7 @@ pub fn xar_st_wave2_edge_checks(td: Val) -> Val {
             } else {
                 None
             };
-            (ok, if al_truthy(ok) {
+            (ok, if al_truthy(&(ok)) {
                 ""
             } else {
                 concat("edge[py=", xar_okstr(py_ok, py_err), " js=", xar_okstr(js_ok, js_err), " go=", xar_okstr(go_ok, go_err), " erlc=", xar_okstr(erlc_ok, erlc_err), xar_st_m_flags("h2"(h2_ok), "m4"(m4_ok), "m6"(m6_ok), "m8"(m8_ok), "erl"(erl_ok)), "]")
@@ -3796,19 +3828,19 @@ pub fn xar_st_wave2_typing(td: Val) -> Val {
                 } else {
                     None
                 };
-                let ok = if al_truthy(py_syn_ok) {
-                    if al_truthy(js_syn_ok) {
-                        if al_truthy(go_fmt_ok) {
-                            if al_truthy(erlc_ok) {
-                                if al_truthy(py_run) {
-                                    if al_truthy(js_run) {
-                                        if al_truthy(py_chk) {
-                                            if al_truthy(js_chk) {
-                                                if al_truthy(ts_chk) {
-                                                    if al_truthy(rs_chk) {
-                                                        if al_truthy(go_chk) {
-                                                            if al_truthy(erl_chk) {
-                                                                (if al_truthy(cmp_src_ok) { cmp_ast_ok } else { None })
+                let ok = if al_truthy(&(py_syn_ok)) {
+                    if al_truthy(&(js_syn_ok)) {
+                        if al_truthy(&(go_fmt_ok)) {
+                            if al_truthy(&(erlc_ok)) {
+                                if al_truthy(&(py_run)) {
+                                    if al_truthy(&(js_run)) {
+                                        if al_truthy(&(py_chk)) {
+                                            if al_truthy(&(js_chk)) {
+                                                if al_truthy(&(ts_chk)) {
+                                                    if al_truthy(&(rs_chk)) {
+                                                        if al_truthy(&(go_chk)) {
+                                                            if al_truthy(&(erl_chk)) {
+                                                                (if al_truthy(&(cmp_src_ok)) { cmp_ast_ok } else { None })
                                                             } else {
                                                                 None
                                                             }
@@ -3846,15 +3878,15 @@ pub fn xar_st_wave2_typing(td: Val) -> Val {
                     None
                 };
                 let (edge_ok, edge_err) = xar_st_wave2_edge_checks(td);
-                let all_ok = (if al_truthy(ok) { edge_ok } else { None });
-                xar_st_report("wave2-typing-all-langs", all_ok, if al_truthy(all_ok) {
+                let all_ok = (if al_truthy(&(ok)) { edge_ok } else { None });
+                xar_st_report("wave2-typing-all-langs", all_ok, if al_truthy(&(all_ok)) {
                     "fn type params, type aliases (concrete/generic/module/phantom/nested/edge), (fn () R)/(fn (A B) R) across py/js/ts/rust/go/erl/compact + python3/node/gofmt/erlc ok"
                 } else {
-                    concat(xar_st_m_okstrs("py_syn"(py_syn_ok, py_syn_err), "js_syn"(js_syn_ok, js_syn_err), "gofmt"(go_fmt_ok, go_fmt_err), "erlc"(erlc_ok, erlc_err)), " py_run=", if al_truthy(py_run) {
+                    concat(xar_st_m_okstrs("py_syn"(py_syn_ok, py_syn_err), "js_syn"(js_syn_ok, js_syn_err), "gofmt"(go_fmt_ok, go_fmt_err), "erlc"(erlc_ok, erlc_err)), " py_run=", if al_truthy(&(py_run)) {
                         "t"
                     } else {
                         concat("nil:", xar_trim(head(tail(pr))), "|", xar_trim(nth(2, pr)))
-                    }, " js_run=", if al_truthy(js_run) {
+                    }, " js_run=", if al_truthy(&(js_run)) {
                         "t"
                     } else {
                         concat("nil:", xar_trim(head(tail(jr))), "|", xar_trim(nth(2, jr)))
@@ -3951,7 +3983,7 @@ pub fn xar_st_sol_1_shebang_eof(td: Val) -> Val {
             )
         )
     );
-    xar_st_report("sol-1-shebang-eof-stdout", ok, if al_truthy(ok) {
+    xar_st_report("sol-1-shebang-eof-stdout", ok, if al_truthy(&(ok)) {
         "compact CLI stdout preserves exact EOF-only #! bytes (23 21) on pipe, file, compound redirect, unlinked fd, and socketpair"
     } else {
         concat("pipe=", format_sexp(head(tail(r_pipe))), " file=", format_sexp(file_bytes), " cmp=", format_sexp(cmp_bytes), " unlk=", format_sexp(head(tail(r_unlk))), " u-ent=", format_sexp(u_entries), " sock-rc=", head(r_sock).to_string())
@@ -3994,27 +4026,27 @@ pub fn xar_st_neon_n23_n24_n25(td: Val) -> Val {
                     mrs_ok(mrs_err, "n23_typed_mac.rs", mrs_out, "rust"),
                     lrs_ok(lrs_err, "n25_let_fn.rs", let_rs, "rust")
                 ), {
-                    let n23_chk = if (!(al_truthy(xar_str_contains_p(m_py, "defmacro(")))) {
-                        if (!(al_truthy(xar_str_contains_p(m_js, "defmacro(")))) {
-                            if (!(al_truthy(xar_str_contains_p(m_ts, "defmacro(")))) {
-                                if (!(al_truthy(xar_str_contains_p(m_rs, "defmacro(")))) {
-                                    if al_truthy(xar_has_all(
+                    let n23_chk = if (!(al_truthy(&(xar_str_contains_p(m_py, "defmacro("))))) {
+                        if (!(al_truthy(&(xar_str_contains_p(m_js, "defmacro("))))) {
+                            if (!(al_truthy(&(xar_str_contains_p(m_ts, "defmacro("))))) {
+                                if (!(al_truthy(&(xar_str_contains_p(m_rs, "defmacro("))))) {
+                                    if al_truthy(&(xar_has_all(
                                             m_py,
                                             "# Top-level addition macro.\n# macro\ndef add_mac(a, b):",
                                             "# macro\ndef m_mac__try_it(thunk):",
                                             "# macro\ndef m_mac__when_mac(c, *body):"
-                                        )) {
-                                        if al_truthy(xar_has_all(
+                                        ))) {
+                                        if al_truthy(&(xar_has_all(
                                                 m_js,
                                                 "/** Top-level addition macro. */\n// macro\nfunction addMac(a, b)",
                                                 "// macro\nfunction m_mac__whenMac(c, ...body)"
-                                            )) {
-                                            if al_truthy(xar_has_all(
+                                            ))) {
+                                            if al_truthy(&(xar_has_all(
                                                     m_ts,
                                                     "import * as result from \"./result\";",
                                                     "// macro\nexport function addMac(a: unknown, b: unknown): unknown",
                                                     "  // macro\n  export function whenMac(c: unknown, ...body: readonly unknown[]): unknown"
-                                                )) {
+                                                ))) {
                                                 xar_has_all(
                                                     m_rs,
                                                     "/// Top-level addition macro.\n// macro\npub fn add_mac(a: Val, b: Val) -> Val",
@@ -4091,13 +4123,17 @@ pub fn xar_st_neon_n23_n24_n25(td: Val) -> Val {
                         "let ys: Vec<Box<dyn Fn(i64) -> i64>> = xs;",
                         "let q: (Box<dyn Fn(i64) -> i64>, i64) = p;"
                     ), _no("let h: impl Fn", "let k: impl Fn"));
-                    let ok = if al_truthy(py_ok) {
-                        if al_truthy(js_ok) {
-                            if al_truthy(mts_ok) {
-                                if al_truthy(ts_ok) {
-                                    if al_truthy(mrs_ok) {
-                                        if al_truthy(lrs_ok) {
-                                            (if al_truthy(n23_chk) { (if al_truthy(n24_chk) { n25_chk } else { None }) } else { None })
+                    let ok = if al_truthy(&(py_ok)) {
+                        if al_truthy(&(js_ok)) {
+                            if al_truthy(&(mts_ok)) {
+                                if al_truthy(&(ts_ok)) {
+                                    if al_truthy(&(mrs_ok)) {
+                                        if al_truthy(&(lrs_ok)) {
+                                            if al_truthy(&(n23_chk)) {
+                                                (if al_truthy(&(n24_chk)) { n25_chk } else { None })
+                                            } else {
+                                                None
+                                            }
                                         } else {
                                             None
                                         }
@@ -4116,7 +4152,7 @@ pub fn xar_st_neon_n23_n24_n25(td: Val) -> Val {
                     } else {
                         None
                     };
-                    xar_st_report("neon-n23-n24-n25", ok, if al_truthy(ok) {
+                    xar_st_report("neon-n23-n24-n25", ok, if al_truthy(&(ok)) {
                         "N-23 defmacro (Py/JS/TS/Rust), N-24 TS hoisted imports + dedup + docs, N-25 Rust let/let* fn bindings"
                     } else {
                         concat(xar_st_m_okstrs("py"(py_ok, py_err), "js"(js_ok, js_err), "mts"(mts_ok, mts_err), "ts"(ts_ok, ts_err), "mrs"(mrs_ok, mrs_err), "lrs"(lrs_ok, lrs_err)), xar_st_m_flags("n23"(n23_chk), "n24"(n24_chk), "n25"(n25_chk)), " errs=", py_err, "|", js_err, "|", mts_err, "|", ts_err, "|", mrs_err, "|", lrs_err)
@@ -4190,7 +4226,7 @@ pub fn xar_st_t7_types_all_langs(td: Val) -> Val {
                         ((head(rr) == 0) && (xar_trim(head(tail(rr))) == "(1,)"))
                     }
                 };
-                let py_run = if al_truthy(py_any_ok) {
+                let py_run = if al_truthy(&(py_any_ok)) {
                     ((head(pr) == 0) && (xar_trim(head(tail(pr))) == py_want))
                 } else {
                     None
@@ -4306,8 +4342,8 @@ pub fn xar_st_t7_types_all_langs(td: Val) -> Val {
                 ), _no("effalias(A,"));
                 let cmp_ok = if (!head(xar_parse_lisp(cmp_src)).is_none()) {
                     if (!head(xar_parse_lisp(cmp_ast)).is_none()) {
-                        if (!(al_truthy(xar_str_contains_p(cmp_ast, "verylongreturntypename\n      nil")))) {
-                            if al_truthy(xar_has_all(
+                        if (!(al_truthy(&(xar_str_contains_p(cmp_ast, "verylongreturntypename\n      nil"))))) {
+                            if al_truthy(&(xar_has_all(
                                     cmp_src,
                                     "(? i64)",
                                     "(tuple i64 str bool)",
@@ -4317,7 +4353,7 @@ pub fn xar_st_t7_types_all_langs(td: Val) -> Val {
                                     "(def (option-map a b !e)",
                                     "(lambda ((x i64) y) -> i64",
                                     "(bind ((a i64) (b str))"
-                                )) {
+                                ))) {
                                 xar_has_all(
                                     cmp_ast,
                                     "(? i64)",
@@ -4341,18 +4377,18 @@ pub fn xar_st_t7_types_all_langs(td: Val) -> Val {
                 } else {
                     None
                 };
-                let ok = if al_truthy(py_syn_ok) {
-                    if al_truthy(js_syn_ok) {
-                        if al_truthy(ts_ok) {
-                            if al_truthy(go_ok) {
-                                if al_truthy(erl_ok) {
-                                    if al_truthy(py_run) {
-                                        if al_truthy(js_run) {
-                                            if al_truthy(py_chk) {
-                                                if al_truthy(js_chk) {
-                                                    if al_truthy(ts_chk) {
-                                                        if al_truthy(rs_chk) {
-                                                            (if al_truthy(go_chk) { (if al_truthy(erl_chk) { cmp_ok } else { None }) } else { None })
+                let ok = if al_truthy(&(py_syn_ok)) {
+                    if al_truthy(&(js_syn_ok)) {
+                        if al_truthy(&(ts_ok)) {
+                            if al_truthy(&(go_ok)) {
+                                if al_truthy(&(erl_ok)) {
+                                    if al_truthy(&(py_run)) {
+                                        if al_truthy(&(js_run)) {
+                                            if al_truthy(&(py_chk)) {
+                                                if al_truthy(&(js_chk)) {
+                                                    if al_truthy(&(ts_chk)) {
+                                                        if al_truthy(&(rs_chk)) {
+                                                            (if al_truthy(&(go_chk)) { (if al_truthy(&(erl_chk)) { cmp_ok } else { None }) } else { None })
                                                         } else {
                                                             None
                                                         }
@@ -4386,10 +4422,10 @@ pub fn xar_st_t7_types_all_langs(td: Val) -> Val {
                 } else {
                     None
                 };
-                xar_st_report("t7-types-all-langs", ok, if al_truthy(ok) {
+                xar_st_report("t7-types-all-langs", ok, if al_truthy(&(ok)) {
                     "all 7 targets + py/js run=47 + TS/gofmt/erlc + compact ok"
                 } else {
-                    concat(xar_st_m_okstrs("py-syn"(py_syn_ok, py_syn_err), "js-syn"(js_syn_ok, js_syn_err), "ts"(ts_ok, ts_err), "go"(go_ok, go_err), "erl"(erl_ok, erl_err)), " py-run=", (if al_truthy(py_run) { "t" } else { concat("nil(", head(tail(pr)), "|", nth(2, pr), ")") }), " js-run=", (if al_truthy(js_run) { "t" } else { concat("nil(", head(tail(jr)), "|", nth(2, jr), ")") }), xar_st_m_flags("py"(py_chk), "js"(js_chk), "ts-c"(ts_chk), "rs"(rs_chk), "go-c"(go_chk), "erl-c"(erl_chk), "cmp"(cmp_ok)))
+                    concat(xar_st_m_okstrs("py-syn"(py_syn_ok, py_syn_err), "js-syn"(js_syn_ok, js_syn_err), "ts"(ts_ok, ts_err), "go"(go_ok, go_err), "erl"(erl_ok, erl_err)), " py-run=", (if al_truthy(&(py_run)) { "t" } else { concat("nil(", head(tail(pr)), "|", nth(2, pr), ")") }), " js-run=", (if al_truthy(&(js_run)) { "t" } else { concat("nil(", head(tail(jr)), "|", nth(2, jr), ")") }), xar_st_m_flags("py"(py_chk), "js"(js_chk), "ts-c"(ts_chk), "rs"(rs_chk), "go-c"(go_chk), "erl-c"(erl_chk), "cmp"(cmp_ok)))
                 })
             })
         ))
@@ -4442,18 +4478,22 @@ pub fn xar_st_readable_multiline(td: Val) -> Val {
                         "if _, ok := __xar_m.(Some[any]); ok {\n\t\tif false {"
                     ), _no("func() bool { _, ok :=", "&& func("));
                     let js_clean = xar_st_m_chk(js, _has("const replyPid = __xar_m.replyPid;"), _no("&& ((replyPid"));
-                    let py_clean = if al_truthy(xar_str_contains_p(py, "\n            (a > 0) and\n")) {
+                    let py_clean = if al_truthy(&(xar_str_contains_p(py, "\n            (a > 0) and\n"))) {
                         (xar_wrap_py_cond("(a) and\n(b)") == "(\n    (a) and\n    (b)\n)")
                     } else {
                         None
                     };
                     let lens_ok = ((mx_py <= 125) && ((mx_rs <= 125) && ((mx_go <= 105) && (mx_er <= 175))));
-                    let ok = if al_truthy(py_ok) {
-                        if al_truthy(js_ok) {
-                            if al_truthy(go_ok) {
-                                if al_truthy(er_ok) {
-                                    if al_truthy(go_clean) {
-                                        (if al_truthy(js_clean) { (if al_truthy(py_clean) { lens_ok } else { None }) } else { None })
+                    let ok = if al_truthy(&(py_ok)) {
+                        if al_truthy(&(js_ok)) {
+                            if al_truthy(&(go_ok)) {
+                                if al_truthy(&(er_ok)) {
+                                    if al_truthy(&(go_clean)) {
+                                        if al_truthy(&(js_clean)) {
+                                            (if al_truthy(&(py_clean)) { lens_ok } else { None })
+                                        } else {
+                                            None
+                                        }
                                     } else {
                                         None
                                     }
@@ -4491,7 +4531,7 @@ pub fn xar_st_r17_improper_case_ok(forms: Val, langs: Val) -> Val {
         );
         if (vecp(tr) &&
             al_eq(al_at(tr, 0), sym("err")) &&
-            al_truthy(xar_str_contains_p((al_at(tr, 1)).to_string(), "proper list"))) {
+            al_truthy(&(xar_str_contains_p((al_at(tr, 1)).to_string(), "proper list")))) {
             xar_st_r17_improper_case_ok(forms, tail(langs))
         } else {
             None
@@ -4574,14 +4614,14 @@ pub fn xar_st_neon_r1_r9(td: Val) -> Val {
                     sys_exec(vec![nodeb, "-"], concat(r8_js, "\nconsole.log(main().map(String).join(','));\n"))
                 };
                 let ok8j = ((head(jr8) == 0) && (xar_trim(head(tail(jr8))) == "2,2.5"));
-                let txt_ok = if al_truthy(xar_str_contains_p(r2_rs, "pub fn al_toplevel()")) {
-                    if al_truthy(xar_str_contains_p(r2_erl, "[quasiquote, ['+', [unquote, X], 1]]")) {
-                        if al_truthy(xar_str_contains_p(r2_go, "alList(alSym(\"unquote\"), alUnquote(x))")) {
-                            if al_truthy(xar_st_m_chk(r3_ts, _has("adt.core.unwrapOr(adt.core.Some(7n), 0n)"), _no("import adt = adt.core;"))) {
-                                if al_truthy(xar_st_m_chk(r456_erl, _has("make_pair2(A1, A1_1)"), _no("ri22b_p(X)"))) {
-                                    if al_truthy(xar_str_contains_p(r8_go, "alVecFromList(")) {
-                                        if al_truthy(xar_has_all(r9_py, "def sum_all(a, *xs):", "def m_var(*xs):")) {
-                                            if al_truthy(xar_has_all(r9_go, "func sumAll(a any, xs ...any) any", "func mVar(xs ...any) any")) {
+                let txt_ok = if al_truthy(&(xar_str_contains_p(r2_rs, "pub fn al_toplevel()"))) {
+                    if al_truthy(&(xar_str_contains_p(r2_erl, "[quasiquote, ['+', [unquote, X], 1]]"))) {
+                        if al_truthy(&(xar_str_contains_p(r2_go, "alList(alSym(\"unquote\"), alUnquote(x))"))) {
+                            if al_truthy(&(xar_st_m_chk(r3_ts, _has("adt.core.unwrapOr(adt.core.Some(7n), 0n)"), _no("import adt = adt.core;")))) {
+                                if al_truthy(&(xar_st_m_chk(r456_erl, _has("make_pair2(A1, A1_1)"), _no("ri22b_p(X)")))) {
+                                    if al_truthy(&(xar_str_contains_p(r8_go, "alVecFromList("))) {
+                                        if al_truthy(&(xar_has_all(r9_py, "def sum_all(a, *xs):", "def m_var(*xs):"))) {
+                                            if al_truthy(&(xar_has_all(r9_go, "func sumAll(a any, xs ...any) any", "func mVar(xs ...any) any"))) {
                                                 xar_has_all(r9_erl, "sum_all(1, [2, 3])", "m_var([4, 5, 6])")
                                             } else {
                                                 None
@@ -4607,16 +4647,16 @@ pub fn xar_st_neon_r1_r9(td: Val) -> Val {
                 } else {
                     None
                 };
-                let all_ok = if al_truthy(ok1j) {
-                    if al_truthy(ok1t) {
-                        if al_truthy(ok1g) {
-                            if al_truthy(ok2e) {
-                                if al_truthy(ok3t) {
-                                    if al_truthy(ok456) {
-                                        if al_truthy(ok8e) {
-                                            if al_truthy(ok9e) {
-                                                if al_truthy(ok7) {
-                                                    (if al_truthy(ok8p) { (if al_truthy(ok8j) { txt_ok } else { None }) } else { None })
+                let all_ok = if al_truthy(&(ok1j)) {
+                    if al_truthy(&(ok1t)) {
+                        if al_truthy(&(ok1g)) {
+                            if al_truthy(&(ok2e)) {
+                                if al_truthy(&(ok3t)) {
+                                    if al_truthy(&(ok456)) {
+                                        if al_truthy(&(ok8e)) {
+                                            if al_truthy(&(ok9e)) {
+                                                if al_truthy(&(ok7)) {
+                                                    (if al_truthy(&(ok8p)) { (if al_truthy(&(ok8j)) { txt_ok } else { None }) } else { None })
                                                 } else {
                                                     None
                                                 }
@@ -4644,7 +4684,7 @@ pub fn xar_st_neon_r1_r9(td: Val) -> Val {
                 } else {
                     None
                 };
-                (all_ok, if al_truthy(all_ok) {
+                (all_ok, if al_truthy(&(all_ok)) {
                     ""
                 } else {
                     concat("r1-r9[1j=", xar_okstr(ok1j, e1j), " 1t=", xar_okstr(ok1t, e1t), " 1g=", xar_okstr(ok1g, e1g), " 2e=", xar_okstr(ok2e, e2e), " 3t=", xar_okstr(ok3t, e3t), " 456=", xar_okstr(ok456, e456), " 8e=", xar_okstr(ok8e, e8e), " 9e=", xar_okstr(ok9e, e9e), xar_st_m_flags("7"(ok7), "8p"(ok8p), "8j"(ok8j), "txt"(txt_ok)), "]")
@@ -4780,20 +4820,20 @@ pub fn xar_st_neon_r10_r17(td: Val) -> Val {
                 };
                 let ok15j = ((head(jr15) == 0) && (xar_trim(head(tail(jr15))) == "list,vec,miss"));
                 let ok17b = xar_st_r17_improper_case_ok(tail(p17b), vec!["py", "js", "ts", "rust", "go", "erl"]);
-                let txt_ok = if al_truthy(xar_has_all(r10_erl, "al_f64(", "error:badarg ->", "_h")) {
-                    if al_truthy(xar_has_all(
+                let txt_ok = if al_truthy(&(xar_has_all(r10_erl, "al_f64(", "error:badarg ->", "_h"))) {
+                    if al_truthy(&(xar_has_all(
                             r11_go,
                             "if __xar_v, ok := __xar_m.(Va); ok",
                             "if __xar_v, ok := __xar_m.(Vb); ok",
                             "x := __xar_v.V"
-                        )) {
+                        ))) {
                         if (bytes_find_byte(r12_py, 0, 0) < 0) {
-                            if (!(al_truthy(xar_str_contains_p(r13_py, "GBox = GBox[A]")))) {
-                                if al_truthy(xar_st_m_chk(r13_go, _has("GBox[int64]{V: 9}"), _no("type GBox[A any] interface"))) {
-                                    if al_truthy(xar_has_all(r14_py, "from __future__ import annotations", "al_div(1.0, 0.0)")) {
-                                        if al_truthy(xar_str_contains_p(r15_js, "al_equal(")) {
-                                            if al_truthy(xar_str_contains_p(r16_go, "alShl(1, 64)")) {
-                                                if al_truthy(xar_has_all(r16_erl, "(64 band 63)", "al_cons(1, T)")) {
+                            if (!(al_truthy(&(xar_str_contains_p(r13_py, "GBox = GBox[A]"))))) {
+                                if al_truthy(&(xar_st_m_chk(r13_go, _has("GBox[int64]{V: 9}"), _no("type GBox[A any] interface")))) {
+                                    if al_truthy(&(xar_has_all(r14_py, "from __future__ import annotations", "al_div(1.0, 0.0)"))) {
+                                        if al_truthy(&(xar_str_contains_p(r15_js, "al_equal("))) {
+                                            if al_truthy(&(xar_str_contains_p(r16_go, "alShl(1, 64)"))) {
+                                                if al_truthy(&(xar_has_all(r16_erl, "(64 band 63)", "al_cons(1, T)"))) {
                                                     xar_has_all(r17_out, "; Alien: (defun f (x)", "(def f (x) (cat x \"!\"))")
                                                 } else {
                                                     None
@@ -4822,17 +4862,17 @@ pub fn xar_st_neon_r10_r17(td: Val) -> Val {
                 } else {
                     None
                 };
-                let all_ok = if al_truthy(ok10) {
-                    if al_truthy(ok10r) {
-                        if al_truthy(ok11) {
-                            if al_truthy(ok12p) {
-                                if al_truthy(ok12e) {
-                                    if al_truthy(ok13g) {
-                                        if al_truthy(ok16g) {
-                                            if al_truthy(ok16e) {
-                                                if al_truthy(ok13p) {
-                                                    if al_truthy(ok14p) {
-                                                        (if al_truthy(ok15j) { (if al_truthy(ok17b) { txt_ok } else { None }) } else { None })
+                let all_ok = if al_truthy(&(ok10)) {
+                    if al_truthy(&(ok10r)) {
+                        if al_truthy(&(ok11)) {
+                            if al_truthy(&(ok12p)) {
+                                if al_truthy(&(ok12e)) {
+                                    if al_truthy(&(ok13g)) {
+                                        if al_truthy(&(ok16g)) {
+                                            if al_truthy(&(ok16e)) {
+                                                if al_truthy(&(ok13p)) {
+                                                    if al_truthy(&(ok14p)) {
+                                                        (if al_truthy(&(ok15j)) { (if al_truthy(&(ok17b)) { txt_ok } else { None }) } else { None })
                                                     } else {
                                                         None
                                                     }
@@ -4863,7 +4903,7 @@ pub fn xar_st_neon_r10_r17(td: Val) -> Val {
                 } else {
                     None
                 };
-                (all_ok, if al_truthy(all_ok) {
+                (all_ok, if al_truthy(&(all_ok)) {
                     ""
                 } else {
                     concat("r10-r17[10=", xar_okstr(ok10, e10), " 10r=", xar_st_m_tf(ok10r), " 11=", xar_okstr(ok11, e11), " 12p=", xar_okstr(ok12p, e12p), " 12e=", xar_okstr(ok12e, e12e), " 13g=", xar_okstr(ok13g, e13g), " 16g=", xar_okstr(ok16g, e16g), " 16e=", xar_okstr(ok16e, e16e), xar_st_m_flags("13p"(ok13p), "14p"(ok14p), "15j"(ok15j), "17b"(ok17b), "txt"(txt_ok)), "]")
@@ -4878,8 +4918,8 @@ pub fn xar_st_neon_r10_r17(td: Val) -> Val {
 pub fn xar_st_neon_r1_r17(td: Val) -> Val {
     let (ok1, err1) = xar_st_neon_r1_r9(td);
     let (ok2, err2) = xar_st_neon_r10_r17(td);
-    let ok = (if al_truthy(ok1) { ok2 } else { None });
-    xar_st_report("neon-r1-r17", ok, if al_truthy(ok) {
+    let ok = (if al_truthy(&(ok1)) { ok2 } else { None });
+    xar_st_report("neon-r1-r17", ok, if al_truthy(&(ok)) {
         "R1-R17 block scoping, qq/macros/rust-top, TS ns-alias, Erl guards/structs/atoms/f64/cons, Py wild/f64/ann, f64-vec, &rest, Go or-binds/GBox, NUL/UTF-8, JS quote-match, shift mask, compact --annotate & case error ok"
     } else {
         concat(err1, " ", err2)
@@ -4959,25 +4999,25 @@ pub fn xar_st_neon_adv_h1_h6(td: Val) -> Val {
                 xar_safe_unlink(f_h3g);
                 let ok1p = xar_st_run_py(td, "h1 bound t py", h1_py, "print(main())", "[2, 1, 1, [None, 99, True], [99, 0, None], [99, 5, None], None, 2, 0, 1]");
                 let ok3p = xar_st_run_py(td, "h3 multi-variant py", h3_py, "print(main())", "[[9, 0], [9, 0]]");
-                let txt_ok = if al_truthy(xar_has_all(h1_go, "alTruthy(t)", "alAnd(t,", "alOr(t,")) {
-                    if al_truthy(xar_has_all(h1_erl, "al_truthy(T)", "when ((T =/= nil) andalso (T =/= false))")) {
-                        if al_truthy(xar_st_m_chk(h2a_ts, _has("tag === \"None\"", "tag === \"Some\""), _no("tag === \"a.b."))) {
-                            if al_truthy(xar_has_all(h2b_ts, "import * as a_2 from \"./ext/pkg\";", "a_2.g()")) {
-                                if al_truthy(xar_has_all(
+                let txt_ok = if al_truthy(&(xar_has_all(h1_go, "alTruthy(t)", "alAnd(t,", "alOr(t,"))) {
+                    if al_truthy(&(xar_has_all(h1_erl, "al_truthy(T)", "when ((T =/= nil) andalso (T =/= false))"))) {
+                        if al_truthy(&(xar_st_m_chk(h2a_ts, _has("tag === \"None\"", "tag === \"Some\""), _no("tag === \"a.b.")))) {
+                            if al_truthy(&(xar_has_all(h2b_ts, "import * as a_2 from \"./ext/pkg\";", "a_2.g()"))) {
+                                if al_truthy(&(xar_has_all(
                                         h2c_ts,
                                         "import * as s from \"./ext/foo\";",
                                         "import * as s_2 from \"./ext/bar\";",
                                         "s_2.b()"
-                                    )) {
-                                    if al_truthy(xar_has_all(
+                                    ))) {
+                                    if al_truthy(&(xar_has_all(
                                             h3_go,
                                             "type GBoxVariant[A any] struct",
                                             "GBoxVariant[int64]{V: 9}",
                                             "GEmpty[int64]{}",
                                             "type BoxVariant struct",
                                             "BoxVariant{V: 9}"
-                                        )) {
-                                        if al_truthy(xar_has_all(h4_erl, "pair3_a_1(#pair3{a_1 = Val})", "pair3_a_1_2(#pair3{a_1_2 = Val})")) {
+                                        ))) {
+                                        if al_truthy(&(xar_has_all(h4_erl, "pair3_a_1(#pair3{a_1 = Val})", "pair3_a_1_2(#pair3{a_1_2 = Val})"))) {
                                             xar_st_m_chk(h6_rs, _has("pub fn _wild(", "_wild(0)"), _no("pub fn _("))
                                         } else {
                                             None
@@ -5000,15 +5040,15 @@ pub fn xar_st_neon_adv_h1_h6(td: Val) -> Val {
                 } else {
                     None
                 };
-                let all_ok = if al_truthy(ok1j) {
-                    if al_truthy(ok1e) {
-                        if al_truthy(ok2a) {
-                            if al_truthy(ok2b) {
-                                if al_truthy(ok2c) {
-                                    if al_truthy(ok3g) {
-                                        if al_truthy(ok4e) {
-                                            if al_truthy(ok5e) {
-                                                (if al_truthy(ok1p) { (if al_truthy(ok3p) { txt_ok } else { None }) } else { None })
+                let all_ok = if al_truthy(&(ok1j)) {
+                    if al_truthy(&(ok1e)) {
+                        if al_truthy(&(ok2a)) {
+                            if al_truthy(&(ok2b)) {
+                                if al_truthy(&(ok2c)) {
+                                    if al_truthy(&(ok3g)) {
+                                        if al_truthy(&(ok4e)) {
+                                            if al_truthy(&(ok5e)) {
+                                                (if al_truthy(&(ok1p)) { (if al_truthy(&(ok3p)) { txt_ok } else { None }) } else { None })
                                             } else {
                                                 None
                                             }
@@ -5033,7 +5073,7 @@ pub fn xar_st_neon_adv_h1_h6(td: Val) -> Val {
                 } else {
                     None
                 };
-                (all_ok, if al_truthy(all_ok) {
+                (all_ok, if al_truthy(&(all_ok)) {
                     ""
                 } else {
                     concat("h1-h6[1j=", xar_okstr(ok1j, e1j), " 1e=", xar_okstr(ok1e, e1e), " 2a=", xar_okstr(ok2a, e2a), " 2b=", xar_okstr(ok2b, e2b), " 2c=", xar_okstr(ok2c, e2c), " 3g=", xar_okstr(ok3g, e3g), " 4e=", xar_okstr(ok4e, e4e), " 5e=", xar_okstr(ok5e, e5e), xar_st_m_flags("1p"(ok1p), "3p"(ok3p), "txt"(txt_ok)), "]")
@@ -5081,13 +5121,13 @@ pub fn xar_st_neon_adv_m1_l2(td: Val) -> Val {
             ), {
                 let okm2 = xar_st_run_py(td, "m2 py int f64/", m2_py, "r = main(); print(r[0], r[1], r[2], r[3] != r[3])", "3.5 inf -inf True");
                 let okl2 = xar_st_run_py(td, "l2 py param ann", l2_py, "print(main())", "7");
-                let txt_ok = if al_truthy(xar_has_all(m3_go, "alShl(1, -1)", "alShl(1, 63)", "alShr(-16, -62)")) {
-                    if al_truthy(xar_has_all(
+                let txt_ok = if al_truthy(&(xar_has_all(m3_go, "alShl(1, -1)", "alShl(1, 63)", "alShr(-16, -62)"))) {
+                    if al_truthy(&(xar_has_all(
                             m4_go,
                             "func() bool { x := __xar_m.(Va).V; _ = x; return (x > 0) }()",
                             "func() bool { x := __xar_m.(Vb).V; _ = x; return (x > 0) }()"
-                        )) {
-                        if al_truthy(xar_str_contains_p(l1_go, "alVecSum(")) {
+                        ))) {
+                        if al_truthy(&(xar_str_contains_p(l1_go, "alVecSum("))) {
                             xar_str_contains_p(l2_py, "from __future__ import annotations")
                         } else {
                             None
@@ -5098,12 +5138,12 @@ pub fn xar_st_neon_adv_m1_l2(td: Val) -> Val {
                 } else {
                     None
                 };
-                let all_ok = if al_truthy(ok1j) {
-                    if al_truthy(ok1t) {
-                        if al_truthy(ok3g) {
-                            if al_truthy(ok4g) {
-                                if al_truthy(okl1) {
-                                    (if al_truthy(okm2) { (if al_truthy(okl2) { txt_ok } else { None }) } else { None })
+                let all_ok = if al_truthy(&(ok1j)) {
+                    if al_truthy(&(ok1t)) {
+                        if al_truthy(&(ok3g)) {
+                            if al_truthy(&(ok4g)) {
+                                if al_truthy(&(okl1)) {
+                                    (if al_truthy(&(okm2)) { (if al_truthy(&(okl2)) { txt_ok } else { None }) } else { None })
                                 } else {
                                     None
                                 }
@@ -5119,7 +5159,7 @@ pub fn xar_st_neon_adv_m1_l2(td: Val) -> Val {
                 } else {
                     None
                 };
-                (all_ok, if al_truthy(all_ok) {
+                (all_ok, if al_truthy(&(all_ok)) {
                     ""
                 } else {
                     concat("m1-l2[1j=", xar_okstr(ok1j, e1j), " 1t=", xar_okstr(ok1t, e1t), " 3g=", xar_okstr(ok3g, e3g), " 4g=", xar_okstr(ok4g, e4g), " l1=", xar_okstr(okl1, el1), xar_st_m_flags("m2"(okm2), "l2"(okl2), "txt"(txt_ok)), "]")
@@ -5161,9 +5201,9 @@ pub fn xar_st_neon_adv_extra(td: Val) -> Val {
         xar_safe_unlink(f_t2);
         xar_safe_unlink(f_go);
         let okp = xar_st_run_py(td, "py top annotated let", p_py, "print(x)", "7");
-        let txt_ok = if al_truthy(xar_st_m_chk(t1_ts, _has("import { join, dir } from \"./exp/path\";", "import { base } from \"./exp/path\";"), _no("import { join } from"))) {
-            if al_truthy(xar_has_all(t2_ts, "import s = a.b;", "import * as s_2 from \"./ext/foo\";", "s_2.h()", "s.f()")) {
-                if al_truthy(xar_st_m_chk(g_go, _has("panic(\"non-exhaustive\")", "return GBoxVariant[int64]{V: n}", "return GEmpty[int64]{}"), _no("return nil"))) {
+        let txt_ok = if al_truthy(&(xar_st_m_chk(t1_ts, _has("import { join, dir } from \"./exp/path\";", "import { base } from \"./exp/path\";"), _no("import { join } from")))) {
+            if al_truthy(&(xar_has_all(t2_ts, "import s = a.b;", "import * as s_2 from \"./ext/foo\";", "s_2.h()", "s.f()"))) {
+                if al_truthy(&(xar_st_m_chk(g_go, _has("panic(\"non-exhaustive\")", "return GBoxVariant[int64]{V: n}", "return GEmpty[int64]{}"), _no("return nil")))) {
                     xar_str_contains_p(p_py, "from __future__ import annotations")
                 } else {
                     None
@@ -5174,16 +5214,16 @@ pub fn xar_st_neon_adv_extra(td: Val) -> Val {
         } else {
             None
         };
-        let all_ok = if al_truthy(okt1) {
-            if al_truthy(okt2) {
-                (if al_truthy(okg) { (if al_truthy(okp) { txt_ok } else { None }) } else { None })
+        let all_ok = if al_truthy(&(okt1)) {
+            if al_truthy(&(okt2)) {
+                (if al_truthy(&(okg)) { (if al_truthy(&(okp)) { txt_ok } else { None }) } else { None })
             } else {
                 None
             }
         } else {
             None
         };
-        (all_ok, if al_truthy(all_ok) {
+        (all_ok, if al_truthy(&(all_ok)) {
             ""
         } else {
             concat("extra[t1=", xar_okstr(okt1, et1), " t2=", xar_okstr(okt2, et2), " go=", xar_okstr(okg, eg), xar_st_m_flags("py"(okp), "txt"(txt_ok)), "]")
@@ -5197,8 +5237,8 @@ pub fn xar_st_neon_adv_12(td: Val) -> Val {
     let (ok1, err1) = xar_st_neon_adv_h1_h6(td);
     let (ok2, err2) = xar_st_neon_adv_m1_l2(td);
     let (ok3, err3) = xar_st_neon_adv_extra(td);
-    let ok = (if al_truthy(ok1) { (if al_truthy(ok2) { ok3 } else { None }) } else { None });
-    xar_st_report("neon-adv-12", ok, if al_truthy(ok) {
+    let ok = (if al_truthy(&(ok1)) { (if al_truthy(&(ok2)) { ok3 } else { None }) } else { None });
+    xar_st_report("neon-adv-12", ok, if al_truthy(&(ok)) {
         "H1-H6/M1-M4/L1-L2 + TS :only/inline-alias + Go ret-typed if/ADT + Py top-let annotations ok"
     } else {
         concat(err1, " ", err2, " ", err3)
@@ -5228,7 +5268,7 @@ pub fn xar_st_validate_all7(td: Val, tag: Val, rv: Val, rust_live: Val) -> Val {
     let (okp, ep) = xar_validate_py(f_py);
     let (okj, ej) = xar_validate_js(f_js);
     let (okt, et) = xar_validate_ts(f_ts);
-    let (okr, er) = (if al_truthy(rust_live) { xar_validate_rust(f_rs, td) } else { (true, "SKIPPED-BY-CASE") });
+    let (okr, er) = (if al_truthy(&(rust_live)) { xar_validate_rust(f_rs, td) } else { (true, "SKIPPED-BY-CASE") });
     let (okg, eg) = xar_validate_go(f_go);
     let (oke, ee) = xar_st_check_erl_str(td, al_at(rv, 5));
     xar_safe_unlink(f_py);
@@ -5236,10 +5276,10 @@ pub fn xar_st_validate_all7(td: Val, tag: Val, rv: Val, rust_live: Val) -> Val {
     xar_safe_unlink(f_ts);
     xar_safe_unlink(f_rs);
     xar_safe_unlink(f_go);
-    (if al_truthy(okp) {
-        if al_truthy(okj) {
-            if al_truthy(okt) {
-                (if al_truthy(okr) { (if al_truthy(okg) { oke } else { None }) } else { None })
+    (if al_truthy(&(okp)) {
+        if al_truthy(&(okj)) {
+            if al_truthy(&(okt)) {
+                (if al_truthy(&(okr)) { (if al_truthy(&(okg)) { oke } else { None }) } else { None })
             } else {
                 None
             }
@@ -5254,10 +5294,10 @@ pub fn xar_st_validate_all7(td: Val, tag: Val, rv: Val, rust_live: Val) -> Val {
 /// Assert that the rendered views of the bar-escaped slash struct/ADT reproducer name the right
 /// struct record, enum and variants on every target (AdvRev-B R1 regression).
 pub fn xar_st_w8_slash_adt_ok(rv: Val) -> Val {
-    if al_truthy(xar_has_all(al_at(rv, 0), "class SDivA:", "class VDivA:", "class WDivA:", "DDivA = VDivA | WDivA")) {
-        if al_truthy(xar_has_all(al_at(rv, 1), "class SDivA", "tag: \"VDivA\"", "tag: \"WDivA\"")) {
-            if al_truthy(xar_has_all(al_at(rv, 2), "export interface SDivA", "export type DDivA =", "tag: \"WDivA\"")) {
-                if al_truthy(xar_has_all(
+    if al_truthy(&(xar_has_all(al_at(rv, 0), "class SDivA:", "class VDivA:", "class WDivA:", "DDivA = VDivA | WDivA"))) {
+        if al_truthy(&(xar_has_all(al_at(rv, 1), "class SDivA", "tag: \"VDivA\"", "tag: \"WDivA\""))) {
+            if al_truthy(&(xar_has_all(al_at(rv, 2), "export interface SDivA", "export type DDivA =", "tag: \"WDivA\""))) {
+                if al_truthy(&(xar_has_all(
                         al_at(rv, 3),
                         "pub struct SDivA",
                         "pub enum DDivA",
@@ -5265,20 +5305,20 @@ pub fn xar_st_w8_slash_adt_ok(rv: Val) -> Val {
                         "SDivA { x }",
                         "DDivA::VDivA(y)",
                         "DDivA::WDivA(z)"
-                    )) {
-                    if (!(al_truthy(xar_str_contains_p(al_at(rv, 3), "VDivDDivA")))) {
-                        if (!(al_truthy(xar_str_contains_p(al_at(rv, 3), "SDivA(x)")))) {
-                            if al_truthy(xar_has_all(al_at(rv, 4), "type SDivA struct", "type VDivA struct", "type WDivA struct")) {
-                                if al_truthy(xar_has_all(
+                    ))) {
+                    if (!(al_truthy(&(xar_str_contains_p(al_at(rv, 3), "VDivDDivA"))))) {
+                        if (!(al_truthy(&(xar_str_contains_p(al_at(rv, 3), "SDivA(x)"))))) {
+                            if al_truthy(&(xar_has_all(al_at(rv, 4), "type SDivA struct", "type VDivA struct", "type WDivA struct"))) {
+                                if al_truthy(&(xar_has_all(
                                         al_at(rv, 5),
                                         "-record(s_div_a, {x})",
                                         "#s_div_a{x = X}",
                                         "{v_div_a, Y}",
                                         "{w_div_a, Z}",
                                         "make_s_div_a(10)"
-                                    )) {
-                                    if (!(al_truthy(xar_str_contains_p(al_at(rv, 5), "#s__a{")))) {
-                                        if (!(al_truthy(xar_str_contains_p(al_at(rv, 5), "{a, Y}")))) {
+                                    ))) {
+                                    if (!(al_truthy(&(xar_str_contains_p(al_at(rv, 5), "#s__a{"))))) {
+                                        if (!(al_truthy(&(xar_str_contains_p(al_at(rv, 5), "{a, Y}"))))) {
                                             xar_has_all(
                                                 al_at(rv, 6),
                                                 "(struct |S/a| (x i64))",
@@ -5320,21 +5360,21 @@ pub fn xar_st_w8_slash_adt_ok(rv: Val) -> Val {
 /// Assert that top-level slash names coexisting with a same-named `(module m ...)` resolve to the
 /// top-level entity while genuine module members keep their module qualification (AdvRev-B R1b).
 pub fn xar_st_w8_slash_mod_ok(rv: Val, rva: Val) -> Val {
-    if al_truthy(xar_has_all(al_at(rv, 0), "class M__MyStruct:", "class MDivS:", "m__foo()")) {
-        if al_truthy(xar_has_all(al_at(rv, 3), "pub struct MDivS", "MDivD::MDivV", "m::foo()")) {
-            if (!(al_truthy(xar_str_contains_p(al_at(rv, 3), "MDivMDivD")))) {
-                if al_truthy(xar_has_all(al_at(rv, 5), "-record(m_div_s, {x})", "#m_div_s{x = X}", "{m_div_v, Y}", "m__foo()")) {
-                    if al_truthy(xar_has_all(al_at(rva, 0), "m_div_s_p(make_m_div_s(5))", "m_div_s_x(make_m_div_s(6))", "m__foo()")) {
-                        if (!(al_truthy(xar_str_contains_p(al_at(rva, 0), "m__s_x")))) {
-                            if al_truthy(xar_has_all(al_at(rva, 3), "m_div_s_x(make_m_div_s(6))", "m::foo()")) {
-                                if (!(al_truthy(xar_str_contains_p(al_at(rva, 3), "m::s_x")))) {
-                                    if al_truthy(xar_has_all(
+    if al_truthy(&(xar_has_all(al_at(rv, 0), "class M__MyStruct:", "class MDivS:", "m__foo()"))) {
+        if al_truthy(&(xar_has_all(al_at(rv, 3), "pub struct MDivS", "MDivD::MDivV", "m::foo()"))) {
+            if (!(al_truthy(&(xar_str_contains_p(al_at(rv, 3), "MDivMDivD"))))) {
+                if al_truthy(&(xar_has_all(al_at(rv, 5), "-record(m_div_s, {x})", "#m_div_s{x = X}", "{m_div_v, Y}", "m__foo()"))) {
+                    if al_truthy(&(xar_has_all(al_at(rva, 0), "m_div_s_p(make_m_div_s(5))", "m_div_s_x(make_m_div_s(6))", "m__foo()"))) {
+                        if (!(al_truthy(&(xar_str_contains_p(al_at(rva, 0), "m__s_x"))))) {
+                            if al_truthy(&(xar_has_all(al_at(rva, 3), "m_div_s_x(make_m_div_s(6))", "m::foo()"))) {
+                                if (!(al_truthy(&(xar_str_contains_p(al_at(rva, 3), "m::s_x"))))) {
+                                    if al_truthy(&(xar_has_all(
                                             al_at(rva, 5),
                                             "m_div_s_x(#m_div_s{x = Val}) -> Val.",
                                             "m_div_s_x(make_m_div_s(6))",
                                             "m__foo()"
-                                        )) {
-                                        (!(al_truthy(xar_str_contains_p(al_at(rva, 5), "m__s_x"))))
+                                        ))) {
+                                        (!(al_truthy(&(xar_str_contains_p(al_at(rva, 5), "m__s_x")))))
                                     } else {
                                         None
                                     }
@@ -5386,12 +5426,12 @@ pub fn xar_st_w8_ctor_mangle(td: Val) -> Val {
         let (ok5, e5) = xar_validate_rust(f5, td);
         xar_safe_unlink(f4);
         xar_safe_unlink(f5);
-        let names_ok = if al_truthy(xar_has_all(r4, "pub fn make_a_b(x: i64) -> AB", "pub fn make_a_b_2(y: i64) -> AB2")) {
+        let names_ok = if al_truthy(&(xar_has_all(r4, "pub fn make_a_b(x: i64) -> AB", "pub fn make_a_b_2(y: i64) -> AB2"))) {
             xar_has_all(r5, "pub fn make_point_2(x: i64) -> Point", "pub fn make_point() -> i64")
         } else {
             None
         };
-        let ok = (if al_truthy(ok4) { (if al_truthy(ok5) { names_ok } else { None }) } else { None });
+        let ok = (if al_truthy(&(ok4)) { (if al_truthy(&(ok5)) { names_ok } else { None }) } else { None });
         vec![
             ok,
             concat(xar_st_m_okstrs("ctor-dash-underscore"(ok4, e4), "ctor-vs-userdef"(ok5, e5)), " distinct_names=", xar_st_m_tf(names_ok))
@@ -5463,16 +5503,16 @@ pub fn xar_st_w8_bug_render(td: Val) -> Val {
             let (ok3, e3) = xar_st_validate_all7(td, "w8_s3", rv3, true);
             let (ok3m, e3m) = xar_st_validate_all7(td, "w8_s3m", rv3m, true);
             let (ok3a, e3a) = xar_st_validate_all7(td, "w8_s3a", rv3a, None);
-            let t1_ok = if al_truthy(xar_has_all(r1_py, "type TDivA =", "class SDivA:")) {
-                if al_truthy(xar_has_all(r1_js, "TDivA", "class SDivA")) {
-                    if al_truthy(xar_has_all(r1_ts, "export type TDivA =", "export interface SDivA")) {
-                        if al_truthy(xar_has_all(r1_rs, "pub type TDivA =", "pub struct SDivA")) {
-                            if al_truthy(xar_has_all(r1_go, "type TDivA =", "type SDivA struct")) {
+            let t1_ok = if al_truthy(&(xar_has_all(r1_py, "type TDivA =", "class SDivA:"))) {
+                if al_truthy(&(xar_has_all(r1_js, "TDivA", "class SDivA"))) {
+                    if al_truthy(&(xar_has_all(r1_ts, "export type TDivA =", "export interface SDivA"))) {
+                        if al_truthy(&(xar_has_all(r1_rs, "pub type TDivA =", "pub struct SDivA"))) {
+                            if al_truthy(&(xar_has_all(r1_go, "type TDivA =", "type SDivA struct"))) {
                                 (
-                                    (!(al_truthy(xar_str_contains_p(r1_py, "t.TDivA")))) &&
+                                    (!(al_truthy(&(xar_str_contains_p(r1_py, "t.TDivA"))))) &&
                                     (
-                                        (!(al_truthy(xar_str_contains_p(r1_rs, "t::TDivA")))) &&
-                                        (!(al_truthy(xar_str_contains_p(r1_go, "t.TDivA"))))
+                                        (!(al_truthy(&(xar_str_contains_p(r1_rs, "t::TDivA"))))) &&
+                                        (!(al_truthy(&(xar_str_contains_p(r1_go, "t.TDivA")))))
                                     )
                                 )
                             } else {
@@ -5490,9 +5530,9 @@ pub fn xar_st_w8_bug_render(td: Val) -> Val {
             } else {
                 None
             };
-            let tm_ok = if al_truthy(xar_has_all(r1m_py, "type MDivA =", "M__MyStruct")) {
-                if al_truthy(xar_has_all(r1m_ts, "export type MDivA =", "m.MyStruct")) {
-                    if al_truthy(xar_has_all(r1m_rs, "pub type MDivA =", "m::MyStruct")) {
+            let tm_ok = if al_truthy(&(xar_has_all(r1m_py, "type MDivA =", "M__MyStruct"))) {
+                if al_truthy(&(xar_has_all(r1m_ts, "export type MDivA =", "m.MyStruct"))) {
+                    if al_truthy(&(xar_has_all(r1m_rs, "pub type MDivA =", "m::MyStruct"))) {
                         xar_has_all(r1m_go, "type MDivA =", "M__MyStruct")
                     } else {
                         None
@@ -5511,22 +5551,22 @@ pub fn xar_st_w8_bug_render(td: Val) -> Val {
             let sm_ok = xar_st_w8_slash_mod_ok(rv3m, rv3a);
             let cm = xar_st_w8_ctor_mangle(td);
             let cm_ok = al_at(cm, 0);
-            let all_ok = if al_truthy(okp) {
-                if al_truthy(okj) {
-                    if al_truthy(okt) {
-                        if al_truthy(okr) {
-                            if al_truthy(okg) {
-                                if al_truthy(oke) {
-                                    if al_truthy(okmt) {
-                                        if al_truthy(okmr) {
-                                            if al_truthy(okmg) {
-                                                if al_truthy(t1_ok) {
-                                                    if al_truthy(tm_ok) {
-                                                        if al_truthy(c2_ok) {
-                                                            if al_truthy(ok3) {
-                                                                if al_truthy(ok3m) {
-                                                                    if al_truthy(ok3a) {
-                                                                        (if al_truthy(sa_ok) { (if al_truthy(sm_ok) { cm_ok } else { None }) } else { None })
+            let all_ok = if al_truthy(&(okp)) {
+                if al_truthy(&(okj)) {
+                    if al_truthy(&(okt)) {
+                        if al_truthy(&(okr)) {
+                            if al_truthy(&(okg)) {
+                                if al_truthy(&(oke)) {
+                                    if al_truthy(&(okmt)) {
+                                        if al_truthy(&(okmr)) {
+                                            if al_truthy(&(okmg)) {
+                                                if al_truthy(&(t1_ok)) {
+                                                    if al_truthy(&(tm_ok)) {
+                                                        if al_truthy(&(c2_ok)) {
+                                                            if al_truthy(&(ok3)) {
+                                                                if al_truthy(&(ok3m)) {
+                                                                    if al_truthy(&(ok3a)) {
+                                                                        (if al_truthy(&(sa_ok)) { (if al_truthy(&(sm_ok)) { cm_ok } else { None }) } else { None })
                                                                     } else {
                                                                         None
                                                                     }
@@ -5572,7 +5612,7 @@ pub fn xar_st_w8_bug_render(td: Val) -> Val {
             } else {
                 None
             };
-            xar_st_report("w8-bug-render", all_ok, if al_truthy(all_ok) {
+            xar_st_report("w8-bug-render", all_ok, if al_truthy(&(all_ok)) {
                 "bar-escaped slash types, slash struct/ADT match patterns, slash-vs-module names across all 7 targets, compact |->| def/lambda and injectively mangled synthesized Rust make-* constructors ok"
             } else {
                 concat(xar_st_m_okstrs("py"(okp, ep), "js"(okj, ej), "ts"(okt, et), "rs"(okr, er), "go"(okg, eg), "erl"(oke, ee), "mts"(okmt, emt), "mrs"(okmr, emr), "mgo"(okmg, emg)), xar_st_m_flags("t1"(t1_ok), "tm"(tm_ok), "c2"(c2_ok)), " [", e3, "] [", e3m, "] [", e3a, "]", xar_st_m_flags("sa"(sa_ok), "sm"(sm_ok)), " [", al_at(cm, 1), "]")
@@ -5733,7 +5773,7 @@ pub fn xar_st_t9a_cpp_extra_src() -> Val {
 /// typed actors as the generic `AlPid<M>` handle, and a typed `&rest` tail as one
 /// `const std::vector<T>&` parameter the call site fills with a braced list.
 pub fn xar_st_t9a_cpp_ok(cpp_out: Val, cpp_x: Val) -> Val {
-    if al_truthy(xar_st_m_chk(cpp_out, _has(
+    if al_truthy(&(xar_st_m_chk(cpp_out, _has(
             "template <typename M = void>\nstruct AlPid {",
             "using IntOrStr = AlVal /* int64_t | std::string */;",
             "using IntWorker = AlPid<int64_t>;",
@@ -5752,7 +5792,7 @@ pub fn xar_st_t9a_cpp_ok(cpp_out: Val, cpp_x: Val) -> Val {
             "t9a_count_rest(int64_t{1}, {int64_t{2}, int64_t{3}, int64_t{4}})",
             "t9a_str_rest({\"a\", \"b\"})",
             "t9a_plain_rest(int64_t{5}, {int64_t{7}, int64_t{8}})"
-        ), _no("Or<", ", _rest", "using AlPid = int64_t;"))) {
+        ), _no("Or<", ", _rest", "using AlPid = int64_t;")))) {
         xar_has_all(
             cpp_x,
             "using AnyWorker = AlPid<>;",
@@ -5768,7 +5808,7 @@ pub fn xar_st_t9a_cpp_ok(cpp_out: Val, cpp_x: Val) -> Val {
 pub fn xar_st_t9a_cmp_ok(cmp_src: Val, cmp_ast: Val) -> Val {
     if (!head(xar_parse_lisp(cmp_src)).is_none()) {
         if (!head(xar_parse_lisp(cmp_ast)).is_none()) {
-            if al_truthy(xar_has_all(
+            if al_truthy(&(xar_has_all(
                     cmp_src,
                     "(type IntOrStr (or i64 str))",
                     "(type IntWorker (pid i64))",
@@ -5777,7 +5817,7 @@ pub fn xar_st_t9a_cmp_ok(cmp_src: Val, cmp_ast: Val) -> Val {
                     "&rest (xs (list i64))",
                     "(def t9a-str-rest (&rest (ss (list str))) -> i64",
                     "(def t9a-plain-rest ((a i64) &rest xs) -> i64"
-                )) {
+                ))) {
                 xar_has_all(
                     cmp_ast,
                     "(type intorstr (or i64 str))",
@@ -5857,7 +5897,7 @@ pub fn xar_st_t9a_types_all_langs(td: Val) -> Val {
                     let py_chk = xar_st_t9a_py_ok(py);
                     let js_chk = xar_st_t9a_js_ok(js);
                     let ts_chk = xar_st_t9a_ts_ok(ts);
-                    let rs_chk = if al_truthy(xar_st_t9a_rs_ok(rs)) {
+                    let rs_chk = if al_truthy(&(xar_st_t9a_rs_ok(rs))) {
                         xar_has_all(
                             rs_live,
                             "pub type Nested = AlienVal<(i64, String, bool)>;",
@@ -5873,22 +5913,22 @@ pub fn xar_st_t9a_types_all_langs(td: Val) -> Val {
                     let erl_chk = xar_st_t9a_erl_ok(erl_out);
                     let cmp_ok = xar_st_t9a_cmp_ok(cmp_src, cmp_ast);
                     let cpp_chk = xar_st_t9a_cpp_ok(cpp_out, cpp_x);
-                    let ok = if al_truthy(py_syn_ok) {
-                        if al_truthy(js_syn_ok) {
-                            if al_truthy(ts_ok) {
-                                if al_truthy(go_ok) {
-                                    if al_truthy(rs_ok) {
-                                        if al_truthy(erl_ok) {
-                                            if al_truthy(cpp_ok) {
-                                                if al_truthy(cppx_ok) {
-                                                    if al_truthy(py_run) {
-                                                        if al_truthy(js_run) {
-                                                            if al_truthy(py_chk) {
-                                                                if al_truthy(js_chk) {
-                                                                    if al_truthy(ts_chk) {
-                                                                        if al_truthy(rs_chk) {
-                                                                            if al_truthy(go_chk) {
-                                                                                (if al_truthy(erl_chk) { (if al_truthy(cpp_chk) { cmp_ok } else { None }) } else { None })
+                    let ok = if al_truthy(&(py_syn_ok)) {
+                        if al_truthy(&(js_syn_ok)) {
+                            if al_truthy(&(ts_ok)) {
+                                if al_truthy(&(go_ok)) {
+                                    if al_truthy(&(rs_ok)) {
+                                        if al_truthy(&(erl_ok)) {
+                                            if al_truthy(&(cpp_ok)) {
+                                                if al_truthy(&(cppx_ok)) {
+                                                    if al_truthy(&(py_run)) {
+                                                        if al_truthy(&(js_run)) {
+                                                            if al_truthy(&(py_chk)) {
+                                                                if al_truthy(&(js_chk)) {
+                                                                    if al_truthy(&(ts_chk)) {
+                                                                        if al_truthy(&(rs_chk)) {
+                                                                            if al_truthy(&(go_chk)) {
+                                                                                (if al_truthy(&(erl_chk)) { (if al_truthy(&(cpp_chk)) { cmp_ok } else { None }) } else { None })
                                                                             } else {
                                                                                 None
                                                                             }
@@ -5934,10 +5974,10 @@ pub fn xar_st_t9a_types_all_langs(td: Val) -> Val {
                     } else {
                         None
                     };
-                    xar_st_report("t9a-types-all-langs", ok, if al_truthy(ok) {
+                    xar_st_report("t9a-types-all-langs", ok, if al_truthy(&(ok)) {
                         "closed unions, typed (pid M) actors and typed &rest across all 8 targets + py/js run=19 + TS/rustc/gofmt/erlc/g++ -std=c++20 + compact ok"
                     } else {
-                        concat(xar_st_m_okstrs("py-syn"(py_syn_ok, py_syn_err), "js-syn"(js_syn_ok, js_syn_err), "ts"(ts_ok, ts_err), "go"(go_ok, go_err), "rs"(rs_ok, rs_err), "erl"(erl_ok, erl_err), "cpp"(cpp_ok, cpp_err), "cppx"(cppx_ok, cppx_err)), " py-run=", xar_st_m_tf(py_run), " js-run=", (if al_truthy(js_run) { "t" } else { concat("nil(", head(tail(jr)), "|", nth(2, jr), ")") }), xar_st_m_flags("py"(py_chk), "js"(js_chk), "ts-c"(ts_chk), "rs-c"(rs_chk), "go-c"(go_chk), "erl-c"(erl_chk), "cpp-c"(cpp_chk), "cmp"(cmp_ok)))
+                        concat(xar_st_m_okstrs("py-syn"(py_syn_ok, py_syn_err), "js-syn"(js_syn_ok, js_syn_err), "ts"(ts_ok, ts_err), "go"(go_ok, go_err), "rs"(rs_ok, rs_err), "erl"(erl_ok, erl_err), "cpp"(cpp_ok, cpp_err), "cppx"(cppx_ok, cppx_err)), " py-run=", xar_st_m_tf(py_run), " js-run=", (if al_truthy(&(js_run)) { "t" } else { concat("nil(", head(tail(jr)), "|", nth(2, jr), ")") }), xar_st_m_flags("py"(py_chk), "js"(js_chk), "ts-c"(ts_chk), "rs-c"(rs_chk), "go-c"(go_chk), "erl-c"(erl_chk), "cpp-c"(cpp_chk), "cmp"(cmp_ok)))
                     })
                 })
             )
@@ -6024,12 +6064,16 @@ pub fn xar_st_cpp(td: Val) -> Val {
                 "/// Unwraps positive option values.\n/// Falls back when None or non-positive.\n[[nodiscard]] int64_t unwrap_pos("
             );
             let ann_chk = xar_str_contains_p(cpp_rich_ann, "// Alien: ");
-            let all_ok = if al_truthy(norm_ok) {
-                if al_truthy(ok1) {
-                    if al_truthy(ok2) {
-                        if al_truthy(ok3) {
-                            if al_truthy(syn_chk) {
-                                (if al_truthy(rich_chk) { (if al_truthy(doc_chk) { ann_chk } else { None }) } else { None })
+            let all_ok = if al_truthy(&(norm_ok)) {
+                if al_truthy(&(ok1)) {
+                    if al_truthy(&(ok2)) {
+                        if al_truthy(&(ok3)) {
+                            if al_truthy(&(syn_chk)) {
+                                if al_truthy(&(rich_chk)) {
+                                    (if al_truthy(&(doc_chk)) { ann_chk } else { None })
+                                } else {
+                                    None
+                                }
                             } else {
                                 None
                             }
@@ -6045,7 +6089,7 @@ pub fn xar_st_cpp(td: Val) -> Val {
             } else {
                 None
             };
-            xar_st_report("cpp-renderer", all_ok, if al_truthy(all_ok) {
+            xar_st_report("cpp-renderer", all_ok, if al_truthy(&(all_ok)) {
                 concat("g++ -std=c++20=", xar_st_m_tf(ok1), "/", xar_st_m_tf(ok2), "/", xar_st_m_tf(ok3), ", cpp/c++/cxx norm, namespace/variant/optional/get_if/sexp/docblocks ok")
             } else {
                 concat("norm=", xar_st_m_tf(norm_ok), xar_st_m_flags("ok1"(ok1), "ok2"(ok2), "ok3"(ok3), "syn"(syn_chk), "rich"(rich_chk), "doc"(doc_chk), "ann"(ann_chk)), " e1=", err1, " e2=", err2, " e3=", err3)
@@ -6122,7 +6166,7 @@ pub fn xar_st_t9a_fix_ts_ok(ts: Val) -> Val {
 /// Assert the Rust view owns the aliased `&rest` tail as `Vec<i64>`, renders both nil-union orders as
 /// `Option<T>`, and packs every variadic call (top level, let-bound lambda, inline lambda).
 pub fn xar_st_t9a_fix_rs_ok(rs: Val, rs_live: Val) -> Val {
-    if al_truthy(xar_st_m_chk(rs, _has(
+    if al_truthy(&(xar_st_m_chk(rs, _has(
             "pub type T9afIds = Vec<i64>;",
             "pub type T9afNullI = Option<i64>;",
             "pub fn t9af_head_alias(a: i64, xs: Vec<i64>) -> i64 {",
@@ -6130,7 +6174,7 @@ pub fn xar_st_t9a_fix_rs_ok(rs: Val, rs_live: Val) -> Val {
             "pub fn t9af_nil_or(x: Option<String>) -> i64 {",
             "f(n, vec![1, 2, 3])",
             "})(n, vec![4, 5])"
-        ), _no("Vec<T9afIds>"))) {
+        ), _no("Vec<T9afIds>")))) {
         xar_has_all(
             rs_live,
             "pub fn t9af_rs_rest(a: i64, xs: Vec<i64>) -> i64 {",
@@ -6238,22 +6282,26 @@ pub fn xar_st_t9a_fixes(td: Val) -> Val {
                     let erl_chk = xar_st_t9a_fix_erl_ok(erl_out);
                     let cpp_chk = xar_st_t9a_fix_cpp_ok(cpp_out);
                     let cmp_chk = xar_has_all(cmp_src, "(type T9afNullI (or i64 nil))", "((a i64) &rest (xs T9afIds))");
-                    let ok = if al_truthy(py_syn_ok) {
-                        if al_truthy(js_syn_ok) {
-                            if al_truthy(ts_ok) {
-                                if al_truthy(go_ok) {
-                                    if al_truthy(rs_ok) {
-                                        if al_truthy(erl_ok) {
-                                            if al_truthy(cpp_ok) {
-                                                if al_truthy(orc_ok) {
-                                                    if al_truthy(py_run) {
-                                                        if al_truthy(js_run) {
-                                                            if al_truthy(py_chk) {
-                                                                if al_truthy(js_chk) {
-                                                                    if al_truthy(ts_chk) {
-                                                                        if al_truthy(rs_chk) {
-                                                                            if al_truthy(go_chk) {
-                                                                                (if al_truthy(erl_chk) { (if al_truthy(cpp_chk) { cmp_chk } else { None }) } else { None })
+                    let ok = if al_truthy(&(py_syn_ok)) {
+                        if al_truthy(&(js_syn_ok)) {
+                            if al_truthy(&(ts_ok)) {
+                                if al_truthy(&(go_ok)) {
+                                    if al_truthy(&(rs_ok)) {
+                                        if al_truthy(&(erl_ok)) {
+                                            if al_truthy(&(cpp_ok)) {
+                                                if al_truthy(&(orc_ok)) {
+                                                    if al_truthy(&(py_run)) {
+                                                        if al_truthy(&(js_run)) {
+                                                            if al_truthy(&(py_chk)) {
+                                                                if al_truthy(&(js_chk)) {
+                                                                    if al_truthy(&(ts_chk)) {
+                                                                        if al_truthy(&(rs_chk)) {
+                                                                            if al_truthy(&(go_chk)) {
+                                                                                if al_truthy(&(erl_chk)) {
+                                                                                    (if al_truthy(&(cpp_chk)) { cmp_chk } else { None })
+                                                                                } else {
+                                                                                    None
+                                                                                }
                                                                             } else {
                                                                                 None
                                                                             }
@@ -6299,10 +6347,10 @@ pub fn xar_st_t9a_fixes(td: Val) -> Val {
                     } else {
                         None
                     };
-                    xar_st_report("t9a-fixes", ok, if al_truthy(ok) {
+                    xar_st_report("t9a-fixes", ok, if al_truthy(&(ok)) {
                         "H14 aliased &rest elements, H15 narrowed union/nullable returns, H16 packed &rest lambdas, H17 (or T nil) nullables across all 8 targets + py/js run=44 + TS/gofmt/rustc/erlc/g++ -std=c++20 (t9a_or_basic_ok too)"
                     } else {
-                        concat(xar_st_m_okstrs("py-syn"(py_syn_ok, py_syn_err), "js-syn"(js_syn_ok, js_syn_err), "ts"(ts_ok, ts_err), "go"(go_ok, go_err), "rs"(rs_ok, rs_err), "erl"(erl_ok, erl_err), "cpp"(cpp_ok, cpp_err), "or-cpp"(orc_ok, orc_err)), " py-run=", xar_st_m_tf(py_run), " js-run=", (if al_truthy(js_run) { "t" } else { concat("nil(", head(tail(jr)), "|", nth(2, jr), ")") }), xar_st_m_flags("py"(py_chk), "js"(js_chk), "ts-c"(ts_chk), "rs-c"(rs_chk), "go-c"(go_chk), "erl-c"(erl_chk), "cpp-c"(cpp_chk), "cmp"(cmp_chk)))
+                        concat(xar_st_m_okstrs("py-syn"(py_syn_ok, py_syn_err), "js-syn"(js_syn_ok, js_syn_err), "ts"(ts_ok, ts_err), "go"(go_ok, go_err), "rs"(rs_ok, rs_err), "erl"(erl_ok, erl_err), "cpp"(cpp_ok, cpp_err), "or-cpp"(orc_ok, orc_err)), " py-run=", xar_st_m_tf(py_run), " js-run=", (if al_truthy(&(js_run)) { "t" } else { concat("nil(", head(tail(jr)), "|", nth(2, jr), ")") }), xar_st_m_flags("py"(py_chk), "js"(js_chk), "ts-c"(ts_chk), "rs-c"(rs_chk), "go-c"(go_chk), "erl-c"(erl_chk), "cpp-c"(cpp_chk), "cmp"(cmp_chk)))
                     })
                 })
             )
@@ -6361,12 +6409,12 @@ pub fn xar_st_cpp_regress(td: Val) -> Val {
         let (g_ok, g_err) = xar_compile_run_cpp("g++", cp, td, "CPP20_REGRESS_OK\n");
         let (c_ok, c_err) = xar_compile_run_cpp("clang++", cp, td, "CPP20_REGRESS_OK\n");
         xar_safe_unlink(cp);
-        let all_ok = if al_truthy(dos_ok) {
-            (if al_truthy(txt_ok) { (if al_truthy(g_ok) { c_ok } else { None }) } else { None })
+        let all_ok = if al_truthy(&(dos_ok)) {
+            (if al_truthy(&(txt_ok)) { (if al_truthy(&(g_ok)) { c_ok } else { None }) } else { None })
         } else {
             None
         };
-        xar_st_report("cpp-regress", all_ok, if al_truthy(all_ok) {
+        xar_st_report("cpp-regress", all_ok, if al_truthy(&(all_ok)) {
             concat("g++(-Werror)=", xar_okstr(g_ok, g_err), " clang++(-Werror)=", xar_okstr(c_ok, c_err), ", C-C1..C-C7/C-H1..C-H9/C-M1..C-M4 exec & depth-24 O(N) ok")
         } else {
             concat("dos=", xar_st_m_tf(dos_ok), " txt=", xar_st_m_tf(txt_ok), " g++=", xar_okstr(g_ok, g_err), " clang++=", xar_okstr(c_ok, c_err), " ge=", g_err, " ce=", c_err)
@@ -6469,7 +6517,7 @@ pub fn xar_st_t9b_ts_ok(ts: Val) -> Val {
 /// Assert the Rust view erases effect parameters from struct and alias generics and lowers every
 /// length-indexed vector to a native fixed-size array `[T; N]`.
 pub fn xar_st_t9b_rs_ok(rs: Val, rs_live: Val) -> Val {
-    if al_truthy(xar_st_m_chk(rs, _has(
+    if al_truthy(&(xar_st_m_chk(rs, _has(
             "pub struct Route<V, W> {",
             "pub type RouterIo = Router;",
             "pub type RouteIo = Route<String, i64>;",
@@ -6478,7 +6526,7 @@ pub fn xar_st_t9b_rs_ok(rs: Val, rs_live: Val) -> Val {
             "pub type Tags = [String; 3];",
             "pub type Grid = [[i64; 2]; 3];",
             "    pub cells: [f64; 4],"
-        ), _no("<Io>"))) {
+        ), _no("<Io>")))) {
         xar_has_all(
             rs_live,
             "pub type RouterPure = Router;",
@@ -6570,7 +6618,7 @@ pub fn xar_st_t9b_cpp_ok(cpp_out: Val) -> Val {
 pub fn xar_st_t9b_cmp_ok(cmp_src: Val, cmp_ast: Val) -> Val {
     if (!head(xar_parse_lisp(cmp_src)).is_none()) {
         if (!head(xar_parse_lisp(cmp_ast)).is_none()) {
-            if al_truthy(xar_has_all(
+            if al_truthy(&(xar_has_all(
                     cmp_src,
                     "(struct (Router !e) (id i64))",
                     "(struct (Route v w !e) (k v) (val w))",
@@ -6583,7 +6631,7 @@ pub fn xar_st_t9b_cmp_ok(cmp_src: Val, cmp_ast: Val) -> Val {
                     "(type Grid (vec (vec i64 2) 3))",
                     "(struct Board (cells (f64-vec 4)) (tags (vec str 3)))",
                     "(def t9b-tag-count ((ts (vec str 3))) -> i64"
-                )) {
+                ))) {
                 xar_has_all(
                     cmp_ast,
                     "(struct (router !e) (id i64))",
@@ -6650,19 +6698,19 @@ pub fn xar_st_t9b_ext_ok() -> Val {
         let erl_out = xar_st_t9b_ext_view(src, forms, "erl");
         let cpp_out = xar_st_t9b_ext_view(src, forms, "cpp");
         let cmp = xar_st_t9b_ext_view(src, forms, "compact");
-        if al_truthy(xar_st_m_has_none(py, "Extrouter[E]", "Extrouter[Any]", "Extbox[A, E]")) {
-            if al_truthy(xar_st_m_has_none(js, "Extrouter<E>", "Extrouter<unknown>", "Extbox<A, E>")) {
-                if al_truthy(xar_st_m_has_none(ts, "Extrouter<E>", "Extrouter<unknown>", "<A, E>")) {
-                    if al_truthy(xar_st_m_has_none(rs, "Extrouter<E>", "Extrouter<Val>", "<A, E>")) {
-                        if al_truthy(xar_st_m_has_none(go_out, "Extrouter[E]", "Extrouter[any]", "[A any, E any]")) {
-                            if al_truthy(xar_st_m_has_none(erl_out, "extrouter(e())", "extrouter(any())")) {
-                                if al_truthy(xar_st_m_has_none(cpp_out, "Extrouter<E>", "Extrouter<AlVal>", "typename A, typename E")) {
-                                    if al_truthy(xar_has_all(
+        if al_truthy(&(xar_st_m_has_none(py, "Extrouter[E]", "Extrouter[Any]", "Extbox[A, E]"))) {
+            if al_truthy(&(xar_st_m_has_none(js, "Extrouter<E>", "Extrouter<unknown>", "Extbox<A, E>"))) {
+                if al_truthy(&(xar_st_m_has_none(ts, "Extrouter<E>", "Extrouter<unknown>", "<A, E>"))) {
+                    if al_truthy(&(xar_st_m_has_none(rs, "Extrouter<E>", "Extrouter<Val>", "<A, E>"))) {
+                        if al_truthy(&(xar_st_m_has_none(go_out, "Extrouter[E]", "Extrouter[any]", "[A any, E any]"))) {
+                            if al_truthy(&(xar_st_m_has_none(erl_out, "extrouter(e())", "extrouter(any())"))) {
+                                if al_truthy(&(xar_st_m_has_none(cpp_out, "Extrouter<E>", "Extrouter<AlVal>", "typename A, typename E"))) {
+                                    if al_truthy(&(xar_has_all(
                                             py_poly,
                                             "from typing import Annotated",
                                             "def t9b_poly_vec[A](v: Annotated[list[A], 4]) -> int:"
-                                        )) {
-                                        if al_truthy(xar_has_all(
+                                        ))) {
+                                        if al_truthy(&(xar_has_all(
                                                 py,
                                                 "class ExtBox1:\n    r: Extrouter",
                                                 "type ExtAlias = Extrouter",
@@ -6673,8 +6721,8 @@ pub fn xar_st_t9b_ext_ok() -> Val {
                                                 "def t9b_ext_ret(r: Extrouter) -> Extrouter:",
                                                 "def t9b_ext_val[A](r: Extbox[A]) -> Extbox[A]:",
                                                 "def t9b_ext_uniq(r: Extrouter[Node]) -> int:"
-                                            )) {
-                                            if al_truthy(xar_has_all(
+                                            ))) {
+                                            if al_truthy(&(xar_has_all(
                                                     js,
                                                     "/** @typedef {{ tag: \"MkW\", r: Extrouter }} ExtWrap */",
                                                     "/** @typedef {Extrouter} ExtAlias */",
@@ -6684,8 +6732,8 @@ pub fn xar_st_t9b_ext_ok() -> Val {
                                                     "/** @param {Extrouter} r @caps !e @returns {Extrouter} */",
                                                     "/** @template A @param {Extbox<A>} r @caps !e @returns {Extbox<A>} */",
                                                     "/** @param {Extrouter<Node>} r @caps !e @returns {bigint} */"
-                                                )) {
-                                                if al_truthy(xar_has_all(
+                                                ))) {
+                                                if al_truthy(&(xar_has_all(
                                                         ts,
                                                         "export interface ExtBox1 {\n  readonly r: Extrouter;\n}",
                                                         "export type ExtWrap = { tag: \"MkW\"; r: Extrouter };",
@@ -6697,8 +6745,8 @@ pub fn xar_st_t9b_ext_ok() -> Val {
                                                         "export function t9bExtRet(r: Extrouter): Extrouter {",
                                                         "export function t9bExtVal<A>(r: Extbox<A>): Extbox<A> {",
                                                         "export function t9bExtUniq(r: Extrouter<Node>): bigint {"
-                                                    )) {
-                                                    if al_truthy(xar_has_all(
+                                                    ))) {
+                                                    if al_truthy(&(xar_has_all(
                                                             rs,
                                                             "pub struct ExtBox1 {\n    pub r: Extrouter,\n}",
                                                             "pub fn make_extbox1(r: Extrouter) -> ExtBox1 {",
@@ -6711,8 +6759,8 @@ pub fn xar_st_t9b_ext_ok() -> Val {
                                                             "pub fn t9b_ext_ret(r: Extrouter) -> Extrouter {",
                                                             "pub fn t9b_ext_val<A>(r: Extbox<A>) -> Extbox<A> {",
                                                             "pub fn t9b_ext_uniq(r: Extrouter<Node>) -> i64 {"
-                                                        )) {
-                                                        if al_truthy(xar_has_all(
+                                                        ))) {
+                                                        if al_truthy(&(xar_has_all(
                                                                 go_out,
                                                                 "type ExtBox1 struct {\n\tR Extrouter\n}",
                                                                 "func makeExtbox1(r Extrouter) ExtBox1 {",
@@ -6724,8 +6772,8 @@ pub fn xar_st_t9b_ext_ok() -> Val {
                                                                 "func t9bExtRet(r Extrouter) Extrouter {",
                                                                 "func t9bExtVal[A any](r Extbox[A]) Extbox[A] {",
                                                                 "func t9bExtUniq(r Extrouter[Node]) int64 {"
-                                                            )) {
-                                                            if al_truthy(xar_has_all(
+                                                            ))) {
+                                                            if al_truthy(&(xar_has_all(
                                                                     erl_out,
                                                                     "make_extbox1(R) -> #extbox1{r = R}.",
                                                                     "%% -type extwrap() :: {mkw, extrouter()}.",
@@ -6737,8 +6785,8 @@ pub fn xar_st_t9b_ext_ok() -> Val {
                                                                     "% -spec t9b_ext_ret(extrouter()) -> extrouter().",
                                                                     "% -spec t9b_ext_val(extbox(A)) -> extbox(A).",
                                                                     "% -spec t9b_ext_uniq(extrouter(node())) -> integer()."
-                                                                )) {
-                                                                if al_truthy(xar_has_all(
+                                                                ))) {
+                                                                if al_truthy(&(xar_has_all(
                                                                         cpp_out,
                                                                         "struct ExtBox1 {\n  Extrouter r;\n};",
                                                                         "[[nodiscard]] inline ExtBox1 make_extbox1(Extrouter r) {",
@@ -6750,7 +6798,7 @@ pub fn xar_st_t9b_ext_ok() -> Val {
                                                                         "[[nodiscard]] Extrouter t9b_ext_ret(Extrouter r) {",
                                                                         "[[nodiscard]] Extbox<A> t9b_ext_val(Extbox<A> r) {",
                                                                         "[[nodiscard]] int64_t t9b_ext_uniq([[maybe_unused]] Extrouter<Node> r) {"
-                                                                    )) {
+                                                                    ))) {
                                                                     xar_has_all(
                                                                         cmp,
                                                                         "(struct (ExtBox1 !e) (r (ExtRouter !e)))",
@@ -6874,22 +6922,22 @@ pub fn xar_st_t9b_types_all_langs(td: Val) -> Val {
                     let cpp_chk = xar_st_t9b_cpp_ok(cpp_out);
                     let cmp_ok = xar_st_t9b_cmp_ok(cmp_src, cmp_ast);
                     let ext_ok = xar_st_t9b_ext_ok();
-                    let ok = if al_truthy(py_syn_ok) {
-                        if al_truthy(js_syn_ok) {
-                            if al_truthy(ts_ok) {
-                                if al_truthy(go_ok) {
-                                    if al_truthy(rs_ok) {
-                                        if al_truthy(erl_ok) {
-                                            if al_truthy(cpp_ok) {
-                                                if al_truthy(py_run) {
-                                                    if al_truthy(js_run) {
-                                                        if al_truthy(py_chk) {
-                                                            if al_truthy(js_chk) {
-                                                                if al_truthy(ts_chk) {
-                                                                    if al_truthy(rs_chk) {
-                                                                        if al_truthy(go_chk) {
-                                                                            if al_truthy(erl_chk) {
-                                                                                (if al_truthy(cpp_chk) { (if al_truthy(cmp_ok) { ext_ok } else { None }) } else { None })
+                    let ok = if al_truthy(&(py_syn_ok)) {
+                        if al_truthy(&(js_syn_ok)) {
+                            if al_truthy(&(ts_ok)) {
+                                if al_truthy(&(go_ok)) {
+                                    if al_truthy(&(rs_ok)) {
+                                        if al_truthy(&(erl_ok)) {
+                                            if al_truthy(&(cpp_ok)) {
+                                                if al_truthy(&(py_run)) {
+                                                    if al_truthy(&(js_run)) {
+                                                        if al_truthy(&(py_chk)) {
+                                                            if al_truthy(&(js_chk)) {
+                                                                if al_truthy(&(ts_chk)) {
+                                                                    if al_truthy(&(rs_chk)) {
+                                                                        if al_truthy(&(go_chk)) {
+                                                                            if al_truthy(&(erl_chk)) {
+                                                                                (if al_truthy(&(cpp_chk)) { (if al_truthy(&(cmp_ok)) { ext_ok } else { None }) } else { None })
                                                                             } else {
                                                                                 None
                                                                             }
@@ -6935,10 +6983,10 @@ pub fn xar_st_t9b_types_all_langs(td: Val) -> Val {
                     } else {
                         None
                     };
-                    xar_st_report("t9b-types-all-langs", ok, if al_truthy(ok) {
+                    xar_st_report("t9b-types-all-langs", ok, if al_truthy(&(ok)) {
                         "effect-parameterized struct/data/type (declared and imported) and length-indexed vectors across all 8 targets + py/js run=15 + TS/rustc/gofmt/erlc/g++ -std=c++20 + compact ok"
                     } else {
-                        concat(xar_st_m_okstrs("py-syn"(py_syn_ok, py_syn_err), "js-syn"(js_syn_ok, js_syn_err), "ts"(ts_ok, ts_err), "go"(go_ok, go_err), "rs"(rs_ok, rs_err), "erl"(erl_ok, erl_err), "cpp"(cpp_ok, cpp_err)), " py-run=", xar_st_m_tf(py_run), " js-run=", (if al_truthy(js_run) { "t" } else { concat("nil(", head(tail(jr)), "|", nth(2, jr), ")") }), xar_st_m_flags("py"(py_chk), "js"(js_chk), "ts-c"(ts_chk), "rs-c"(rs_chk), "go-c"(go_chk), "erl-c"(erl_chk), "cpp-c"(cpp_chk), "ext"(ext_ok), "cmp"(cmp_ok)))
+                        concat(xar_st_m_okstrs("py-syn"(py_syn_ok, py_syn_err), "js-syn"(js_syn_ok, js_syn_err), "ts"(ts_ok, ts_err), "go"(go_ok, go_err), "rs"(rs_ok, rs_err), "erl"(erl_ok, erl_err), "cpp"(cpp_ok, cpp_err)), " py-run=", xar_st_m_tf(py_run), " js-run=", (if al_truthy(&(js_run)) { "t" } else { concat("nil(", head(tail(jr)), "|", nth(2, jr), ")") }), xar_st_m_flags("py"(py_chk), "js"(js_chk), "ts-c"(ts_chk), "rs-c"(rs_chk), "go-c"(go_chk), "erl-c"(erl_chk), "cpp-c"(cpp_chk), "ext"(ext_ok), "cmp"(cmp_ok)))
                     })
                 })
             )
@@ -7054,10 +7102,10 @@ pub fn xar_st_t9c_go_ok(go: Val) -> Val {
         "\treturn ordI64Cmp(x, y)",
         "var _ Ord[int64] = OrdI64{}",
         "var _ Ord[string] = OrdStr{}",
-        "func maxOf[A Ord[A]](x A, y A) A {",
-        "func rank[A interface { Eq[A]; Ord[A] }](x A, y A) int64 {",
-        "func tagged[A Ord[A], B Show[B]](x A, y A, tag B) int64 {",
-        "func show(x int64) string {"
+        "// requires: A: Ord (checked by Alien; Go reaches impls through the trait forwarders)\nfunc maxOf[A any](x A, y A) A {",
+        "func rank[A any](x A, y A) int64 {",
+        "func tagged[A any, B any](x A, y A, tag B) int64 {",
+        "func show(x any) string {"
     ), _no("func init() {\n\ttrait"))
 }
 
@@ -7098,7 +7146,7 @@ pub fn xar_st_t9c_cpp_ok(cpp: Val) -> Val {
 /// Assert both compact paths round-trip the trait, impl and constrained generic headers unchanged,
 /// the source-backed path keeping the declaration casing and the AST path the parsed lowercase names.
 pub fn xar_st_t9c_cmp_ok(cmp_src: Val, cmp_ast: Val) -> Val {
-    if al_truthy(xar_has_all(
+    if al_truthy(&(xar_has_all(
             cmp_src,
             "(trait (Ord a)",
             "  (cmp ((x a) (y a)) -> i64)",
@@ -7107,7 +7155,7 @@ pub fn xar_st_t9c_cmp_ok(cmp_src: Val, cmp_ast: Val) -> Val {
             "(def (max-of (a Ord)) ((x a) (y a)) -> a",
             "(def (rank (a Eq Ord)) ((x a) (y a)) -> i64",
             "(def (tagged (a Ord) (b Show) !e) ((x a) (y a) (tag b)) -> i64 !e"
-        )) {
+        ))) {
         xar_has_all(
             cmp_ast,
             "(trait (ord a) (cmp ((x a) (y a)) -> i64)",
@@ -7133,33 +7181,29 @@ pub fn xar_st_t9c_edge_src() -> Val {
 /// function that owns a trait method's name as the only holder of that name, and still reaches a
 /// single-impl method from a bare call.
 pub fn xar_st_t9c_edge_ok(py: Val, rs: Val, go_out: Val, cpp: Val) -> Val {
-    if al_truthy(xar_has_all(
+    if al_truthy(&(xar_has_all(
             cpp,
             "concept Empty = true;",
             "[[nodiscard]] int64_t ord_cmp(int64_t x, int64_t y);",
             "{ ord_cmp(cmp_x, cmp_y) } -> std::convertible_to<int64_t>;",
             "[[nodiscard]] int64_t cmp(int64_t a, int64_t b) {",
             "[[nodiscard]] int64_t tick(int64_t x) {"
-        )) {
-        if al_truthy(xar_st_m_chk(rs, _has(
+        ))) {
+        if al_truthy(&(xar_st_m_chk(rs, _has(
                 "pub trait Empty {",
                 "pub fn cmp(a: i64, b: i64) -> i64 {",
                 "impl Ord for i64 {",
                 "pub fn tick<A: Late>(x: A) -> i64 {",
                 "    A::tick(x)"
-            ), _no("pub fn cmp(x: i64, y: i64)"))) {
-            if al_truthy(xar_st_m_chk(py, _has(
+            ), _no("pub fn cmp(x: i64, y: i64)")))) {
+            if al_truthy(&(xar_st_m_chk(py, _has(
                     "class Empty[A](Protocol):",
                     "    pass",
                     "class Empty_i64:",
                     "def cmp(a: int, b: int) -> int:",
                     "tick = late_i64_tick"
-                ), _no("cmp = ord_i64_cmp"))) {
-                xar_st_m_chk(go_out, _has(
-                    "type Empty[A any] interface {",
-                    "var _ Empty[int64] = EmptyI64{}",
-                    "func tick(x int64) int64 {"
-                ), _no("func cmp(x int64, y int64) int64 {"))
+                ), _no("cmp = ord_i64_cmp")))) {
+                xar_st_m_chk(go_out, _has("type Empty[A any] interface {", "var _ Empty[int64] = EmptyI64{}", "func tick(x any) int64 {"), _no("func cmp(x int64, y int64) int64 {"))
             } else {
                 None
             }
@@ -7186,8 +7230,8 @@ pub fn xar_st_t9c_edge_check(td: Val) -> Val {
             cpp_ok(cpp_err, "t9c_edge_cpp.cpp", cpp, "cpp")
         ), {
             let txt_ok = xar_st_t9c_edge_ok(py, rs, go_out, cpp);
-            let ok = if al_truthy(rs_ok) {
-                (if al_truthy(go_ok) { (if al_truthy(cpp_ok) { txt_ok } else { None }) } else { None })
+            let ok = if al_truthy(&(rs_ok)) {
+                (if al_truthy(&(go_ok)) { (if al_truthy(&(cpp_ok)) { txt_ok } else { None }) } else { None })
             } else {
                 None
             };
@@ -7255,22 +7299,22 @@ pub fn xar_st_t9c_traits_all_langs(td: Val) -> Val {
                 let cmp_ok = xar_st_t9c_cmp_ok(cmp_src, cmp_ast);
                 let edge = xar_st_t9c_edge_check(td);
                 let edge_ok = al_at(edge, 0);
-                let ok = if al_truthy(py_syn_ok) {
-                    if al_truthy(js_syn_ok) {
-                        if al_truthy(ts_ok) {
-                            if al_truthy(go_ok) {
-                                if al_truthy(rs_ok) {
-                                    if al_truthy(erl_ok) {
-                                        if al_truthy(cpp_ok) {
-                                            if al_truthy(py_run) {
-                                                if al_truthy(js_run) {
-                                                    if al_truthy(py_chk) {
-                                                        if al_truthy(js_chk) {
-                                                            if al_truthy(ts_chk) {
-                                                                if al_truthy(rs_chk) {
-                                                                    if al_truthy(go_chk) {
-                                                                        if al_truthy(erl_chk) {
-                                                                            (if al_truthy(cpp_chk) { (if al_truthy(cmp_ok) { edge_ok } else { None }) } else { None })
+                let ok = if al_truthy(&(py_syn_ok)) {
+                    if al_truthy(&(js_syn_ok)) {
+                        if al_truthy(&(ts_ok)) {
+                            if al_truthy(&(go_ok)) {
+                                if al_truthy(&(rs_ok)) {
+                                    if al_truthy(&(erl_ok)) {
+                                        if al_truthy(&(cpp_ok)) {
+                                            if al_truthy(&(py_run)) {
+                                                if al_truthy(&(js_run)) {
+                                                    if al_truthy(&(py_chk)) {
+                                                        if al_truthy(&(js_chk)) {
+                                                            if al_truthy(&(ts_chk)) {
+                                                                if al_truthy(&(rs_chk)) {
+                                                                    if al_truthy(&(go_chk)) {
+                                                                        if al_truthy(&(erl_chk)) {
+                                                                            (if al_truthy(&(cpp_chk)) { (if al_truthy(&(cmp_ok)) { edge_ok } else { None }) } else { None })
                                                                         } else {
                                                                             None
                                                                         }
@@ -7316,7 +7360,7 @@ pub fn xar_st_t9c_traits_all_langs(td: Val) -> Val {
                 } else {
                     None
                 };
-                xar_st_report("t9c-traits-all-langs", ok, if al_truthy(ok) {
+                xar_st_report("t9c-traits-all-langs", ok, if al_truthy(&(ok)) {
                     "lightweight traits, impls and constrained generics across all 8 targets + py/js run=8:1 + TS/rustc/gofmt/erlc/g++ -std=c++20 + compact + edge battery ok"
                 } else {
                     concat(xar_st_m_okstrs("py-syn"(py_syn_ok, py_syn_err), "js-syn"(js_syn_ok, js_syn_err), "ts"(ts_ok, ts_err), "go"(go_ok, go_err), "rs"(rs_ok, rs_err), "erl"(erl_ok, erl_err), "cpp"(cpp_ok, cpp_err)), xar_st_m_flags("py-run"(py_run), "js-run"(js_run), "py"(py_chk), "js"(js_chk), "ts-c"(ts_chk), "rs-c"(rs_chk), "go-c"(go_chk), "erl-c"(erl_chk), "cpp-c"(cpp_chk), "cmp"(cmp_ok)), " ", al_at(edge, 1))
@@ -7398,34 +7442,34 @@ pub fn xar_st_w10_ab_check(td: Val) -> Val {
                 "size(x_2)",
                 "C::cmp(z.clone(), z.clone())"
             );
-            let b1_txt = if al_truthy(xar_st_m_chk(rsb1, _has("pub fn ghost_i64_boo"), _no("impl Ghost", "as Ghost"))) {
+            let b1_txt = if al_truthy(&(xar_st_m_chk(rsb1, _has("pub fn ghost_i64_boo"), _no("impl Ghost", "as Ghost")))) {
                 (
-                    (!(al_truthy(xar_str_contains_p(gob1, "var _ Ghost")))) &&
+                    (!(al_truthy(&(xar_str_contains_p(gob1, "var _ Ghost"))))) &&
                     (
-                        (!(al_truthy(xar_str_contains_p(tsb1, ": Ghost<")))) &&
-                        (!(al_truthy(xar_str_contains_p(pyb1, "from typing import Protocol"))))
+                        (!(al_truthy(&(xar_str_contains_p(tsb1, ": Ghost<"))))) &&
+                        (!(al_truthy(&(xar_str_contains_p(pyb1, "from typing import Protocol")))))
                     )
                 )
             } else {
                 None
             };
-            let b2_txt = if al_truthy(xar_st_m_chk(rsb2, _has(
+            let b2_txt = if al_truthy(&(xar_st_m_chk(rsb2, _has(
                     "fn fold1(x: Self, f: impl Fn(Self, i64) -> i64) -> i64 where Self: Sized;",
                     "fn fold2(x: Self, g: impl Fn(i64) -> i64) -> i64;",
                     "A::fold1(x.clone(), &f)",
                     "A::fold2(x.clone(), &g)"
-                ), _no("f.clone()"))) {
+                ), _no("f.clone()")))) {
                 xar_str_contains_p(cppb2, "std::type_identity_t<std::function<int64_t(A, int64_t)>>")
             } else {
                 None
             };
-            let ok = if al_truthy(oka) {
-                if al_truthy(okb1) {
-                    if al_truthy(okb2) {
-                        if al_truthy(okcb2) {
-                            if al_truthy(okgb1) {
-                                if al_truthy(oktb1) {
-                                    (if al_truthy(a_txt) { (if al_truthy(b1_txt) { b2_txt } else { None }) } else { None })
+            let ok = if al_truthy(&(oka)) {
+                if al_truthy(&(okb1)) {
+                    if al_truthy(&(okb2)) {
+                        if al_truthy(&(okcb2)) {
+                            if al_truthy(&(okgb1)) {
+                                if al_truthy(&(oktb1)) {
+                                    (if al_truthy(&(a_txt)) { (if al_truthy(&(b1_txt)) { b2_txt } else { None }) } else { None })
                                 } else {
                                     None
                                 }
@@ -7503,34 +7547,34 @@ pub fn xar_st_w10_c_check(td: Val) -> Val {
             };
             let py_run = xar_st_run_py(td, "w10-c2 python", c2_py, "print(main())\n", "1120");
             let js_run = ((head(jr) == 0) && (xar_trim(head(tail(jr))) == "1120"));
-            let c1_txt = if al_truthy(xar_st_m_chk(c1_go, _has(
+            let c1_txt = if al_truthy(&(xar_st_m_chk(c1_go, _has(
                     "func choose(x any, y any) any {",
                     "return pickStrChoose(x.(string), y.(string))",
                     "return pickStrTag(k.(int64), n.(string))"
-                ), _no("s1.(string)"))) {
+                ), _no("s1.(string)")))) {
                 xar_str_contains_p(c1_cpp, "pick_str_zero()")
             } else {
                 None
             };
-            let c2_txt = if al_truthy(xar_has_all(
+            let c2_txt = if al_truthy(&(xar_has_all(
                     c2_ts,
                     "x instanceof Float64Array && x.length === 4",
                     "x instanceof Float64Array && x.length === 8",
                     "Array.isArray(x) && x.length === 4"
-                )) {
-                if al_truthy(xar_has_all(
+                ))) {
+                if al_truthy(&(xar_has_all(
                         c2_go,
                         "len(x.([]float64 /* len=4 */)) == 4",
                         "len(x.([]float64 /* len=8 */)) == 8",
                         "func pairUp(x any, v any) any {"
-                    )) {
-                    if al_truthy(xar_has_all(
+                    ))) {
+                    if al_truthy(&(xar_has_all(
                             c2_erl,
                             "element(1, X) =:= al_vec",
                             "length(element(2, X)) =:= 4",
                             "length(element(2, X)) =:= 8",
                             "is_float(hd(element(2, X)))"
-                        )) {
+                        ))) {
                         xar_str_contains_p(c2_cpp, "score_f64_vec_8_score")
                     } else {
                         None
@@ -7541,22 +7585,22 @@ pub fn xar_st_w10_c_check(td: Val) -> Val {
             } else {
                 None
             };
-            let c3_txt = if al_truthy(xar_str_contains_p(c3_erl, "m__cmp(X, Y).")) {
+            let c3_txt = if al_truthy(&(xar_str_contains_p(c3_erl, "m__cmp(X, Y)."))) {
                 xar_str_contains_p(c3_go, "return m__ordI64Cmp(x, y)")
             } else {
                 None
             };
-            let ok = if al_truthy(okc1) {
-                if al_truthy(okc2) {
-                    if al_truthy(okg1) {
-                        if al_truthy(okg2) {
-                            if al_truthy(okg3) {
-                                if al_truthy(okt2) {
-                                    if al_truthy(oke2) {
-                                        if al_truthy(oke3) {
-                                            if al_truthy(py_run) {
-                                                if al_truthy(js_run) {
-                                                    (if al_truthy(c1_txt) { (if al_truthy(c2_txt) { c3_txt } else { None }) } else { None })
+            let ok = if al_truthy(&(okc1)) {
+                if al_truthy(&(okc2)) {
+                    if al_truthy(&(okg1)) {
+                        if al_truthy(&(okg2)) {
+                            if al_truthy(&(okg3)) {
+                                if al_truthy(&(okt2)) {
+                                    if al_truthy(&(oke2)) {
+                                        if al_truthy(&(oke3)) {
+                                            if al_truthy(&(py_run)) {
+                                                if al_truthy(&(js_run)) {
+                                                    (if al_truthy(&(c1_txt)) { (if al_truthy(&(c2_txt)) { c3_txt } else { None }) } else { None })
                                                 } else {
                                                     None
                                                 }
@@ -7602,8 +7646,8 @@ pub fn xar_st_w10_c_check(td: Val) -> Val {
 pub fn xar_st_w10_render_gaps(td: Val) -> Val {
     let ab = xar_st_w10_ab_check(td);
     let cc = xar_st_w10_c_check(td);
-    let ok = (if al_truthy(al_at(ab, 0)) { al_at(cc, 0) } else { None });
-    xar_st_report("w10-render-gaps", ok, if al_truthy(ok) {
+    let ok = (if al_truthy(&(al_at(ab, 0))) { al_at(cc, 0) } else { None });
+    xar_st_report("w10-render-gaps", ok, if al_truthy(&(ok)) {
         "Rust multi-tp same-trait + undeclared-trait + fn-param + C++20/Go/TS/Py/Erl multi-method/eff/sized-vec/module ok (py/js run=1120)"
     } else {
         concat(al_at(ab, 1), " ", al_at(cc, 1))
@@ -7672,9 +7716,9 @@ pub fn xar_st_t10_run5(td: Val, stem: Val, src: Val, py_tail: Val, js_tail: Val,
             let ok_ts = xar_st_run_ts(td, concat(stem, "-ts"), ts, ts_tail, js_want);
             let ok_erl = xar_st_run_erl(td, concat(stem, "-erl"), erl, "alien_mod:main()", erl_want);
             let ok_cpp = xar_st_run_cpp_one(td, concat(stem, "_cpp"), cpp, cpp_tail, cpp_want);
-            let ok = if al_truthy(ok_py) {
-                if al_truthy(ok_js) {
-                    (if al_truthy(ok_ts) { (if al_truthy(ok_erl) { ok_cpp } else { None }) } else { None })
+            let ok = if al_truthy(&(ok_py)) {
+                if al_truthy(&(ok_js)) {
+                    (if al_truthy(&(ok_ts)) { (if al_truthy(&(ok_erl)) { ok_cpp } else { None }) } else { None })
                 } else {
                     None
                 }
@@ -7683,7 +7727,7 @@ pub fn xar_st_t10_run5(td: Val, stem: Val, src: Val, py_tail: Val, js_tail: Val,
             };
             vec![
                 ok,
-                concat(stem, "=", (if al_truthy(ok_py) { "P" } else { "p" }), (if al_truthy(ok_js) { "J" } else { "j" }), (if al_truthy(ok_ts) { "T" } else { "t" }), (if al_truthy(ok_erl) { "E" } else { "e" }), (if al_truthy(ok_cpp) { "C" } else { "c" }))
+                concat(stem, "=", (if al_truthy(&(ok_py)) { "P" } else { "p" }), (if al_truthy(&(ok_js)) { "J" } else { "j" }), (if al_truthy(&(ok_ts)) { "T" } else { "t" }), (if al_truthy(&(ok_erl)) { "E" } else { "e" }), (if al_truthy(&(ok_cpp)) { "C" } else { "c" }))
             ]
         })
     }
@@ -7720,10 +7764,14 @@ pub fn xar_st_t10_multi_impl_traits(td: Val) -> Val {
                 let ok_ts_run = xar_st_run_ts(td, "t10_dup-ts", ts, concat("const makePoint=(x:bigint,y:bigint):Point=>({x,y}), makeVec2=(x:bigint,y:bigint):Vec2=>({x,y}), pointX=(p:Point)=>p.x, pointY=(p:Point)=>p.y, vec2X=(v:Vec2)=>v.x, vec2Y=(v:Vec2)=>v.y;\n", "let e1='', e2='';\n", "try { cmp(makePoint(1n,2n), makePoint(5n,5n)); } catch (e: any) { e1 = e.message; }\n", "try { cmp(makeVec2(2n,3n), makeVec2(1n,1n)); } catch (e: any) { e2 = e.message; }\n", "console.log(String(cmp(10n,3n)) + '|' + String(e1.includes('ambiguous')) + '|' + String(e2.includes('ambiguous')));\n"), "7|true|true");
                 let ok_erl = xar_st_run_erl(td, "t10_dup-erl", erl, "alien_mod:main()", "[-7,5,7]");
                 let ok_cpp = xar_st_run_cpp_one(td, "t10_dup_cpp", cpp, cpp_vec_i64, "-7,5,7");
-                let ok6 = if al_truthy(ok_py) {
-                    if al_truthy(ok_js) {
-                        if al_truthy(ok_ts_txt) {
-                            (if al_truthy(ok_ts_run) { (if al_truthy(ok_erl) { ok_cpp } else { None }) } else { None })
+                let ok6 = if al_truthy(&(ok_py)) {
+                    if al_truthy(&(ok_js)) {
+                        if al_truthy(&(ok_ts_txt)) {
+                            if al_truthy(&(ok_ts_run)) {
+                                (if al_truthy(&(ok_erl)) { ok_cpp } else { None })
+                            } else {
+                                None
+                            }
                         } else {
                             None
                         }
@@ -7735,16 +7783,16 @@ pub fn xar_st_t10_multi_impl_traits(td: Val) -> Val {
                 };
                 vec![
                     ok6,
-                    concat("t10_dup=", (if al_truthy(ok_py) { "P" } else { "p" }), (if al_truthy(ok_js) { "J" } else { "j" }), (if (al_truthy(ok_ts_txt) && al_truthy(ok_ts_run)) { "T" } else { "t" }), (if al_truthy(ok_erl) { "E" } else { "e" }), (if al_truthy(ok_cpp) { "C" } else { "c" }))
+                    concat("t10_dup=", (if al_truthy(&(ok_py)) { "P" } else { "p" }), (if al_truthy(&(ok_js)) { "J" } else { "j" }), (if (al_truthy(&(ok_ts_txt)) && al_truthy(&(ok_ts_run))) { "T" } else { "t" }), (if al_truthy(&(ok_erl)) { "E" } else { "e" }), (if al_truthy(&(ok_cpp)) { "C" } else { "c" }))
                 ]
             })
         }
     };
-    let ok = if al_truthy(al_at(r1, 0)) {
-        if al_truthy(al_at(r2, 0)) {
-            if al_truthy(al_at(r3, 0)) {
-                if al_truthy(al_at(r4, 0)) {
-                    (if al_truthy(al_at(r5, 0)) { al_at(r6, 0) } else { None })
+    let ok = if al_truthy(&(al_at(r1, 0))) {
+        if al_truthy(&(al_at(r2, 0))) {
+            if al_truthy(&(al_at(r3, 0))) {
+                if al_truthy(&(al_at(r4, 0))) {
+                    (if al_truthy(&(al_at(r5, 0))) { al_at(r6, 0) } else { None })
                 } else {
                     None
                 }
@@ -7757,13 +7805,13 @@ pub fn xar_st_t10_multi_impl_traits(td: Val) -> Val {
     } else {
         None
     };
-    let ok_t10 = xar_st_report("t10-multi-impl-traits", ok, if al_truthy(ok) {
+    let ok_t10 = xar_st_report("t10-multi-impl-traits", ok, if al_truthy(&(ok)) {
         "sym+bool, struct+struct, multi-ADT+i64, bool+str, module-ADT, and TS identical-field fail-closed dispatch verified across Py/JS/TS/Erl/C++20"
     } else {
         concat(al_at(r1, 1), " ", al_at(r2, 1), " ", al_at(r3, 1), " ", al_at(r4, 1), " ", al_at(r5, 1), " ", al_at(r6, 1))
     });
     let ok_mod = xar_st_t9c_mod_traits(td);
-    (if al_truthy(ok_t10) { ok_mod } else { None })
+    (if al_truthy(&(ok_t10)) { ok_mod } else { None })
 }
 
 /// Validate and execute a rendered Go program with `go build` (printing `goCheck(7, 2)`), reporting `[SKIP]` if `go` is absent.
@@ -7830,13 +7878,17 @@ pub fn xar_st_t9c_same_struct(td: Val) -> Val {
             let ok_erl_run = xar_st_run_erl(td, "t9c_st_erl", erl, "alien_mod:main()", "[1003,108]");
             let ok_go_txt = xar_has_all(go_src, "type A__ShowMPt struct{}", "type A__ShowNPt struct{}");
             let ok_go_run = xar_st_run_go_ex(td, "t9c_st_go", go_src, "func m__ptX(p M__Pt) int64 { return p.X }\nfunc n__ptU(p N__Pt) int64 { return p.U }\nfunc n__ptV(p N__Pt) int64 { return p.V }", "1007104");
-            let ok = if al_truthy(ok_py_txt) {
-                if al_truthy(ok_py_run) {
-                    if al_truthy(ok_js_txt) {
-                        if al_truthy(ok_js_run) {
-                            if al_truthy(ok_ts_run) {
-                                if al_truthy(ok_erl_run) {
-                                    (if al_truthy(ok_gf) { (if al_truthy(ok_go_txt) { ok_go_run } else { None }) } else { None })
+            let ok = if al_truthy(&(ok_py_txt)) {
+                if al_truthy(&(ok_py_run)) {
+                    if al_truthy(&(ok_js_txt)) {
+                        if al_truthy(&(ok_js_run)) {
+                            if al_truthy(&(ok_ts_run)) {
+                                if al_truthy(&(ok_erl_run)) {
+                                    if al_truthy(&(ok_gf)) {
+                                        (if al_truthy(&(ok_go_txt)) { ok_go_run } else { None })
+                                    } else {
+                                        None
+                                    }
                                 } else {
                                     None
                                 }
@@ -7857,7 +7909,11 @@ pub fn xar_st_t9c_same_struct(td: Val) -> Val {
             };
             vec![
                 ok,
-                concat("same_struct=", (if (al_truthy(ok_py_txt) && al_truthy(ok_py_run)) { "P" } else { "p" }), (if (al_truthy(ok_js_txt) && al_truthy(ok_js_run)) { "J" } else { "j" }), (if al_truthy(ok_ts_run) { "T" } else { "t" }), (if al_truthy(ok_erl_run) { "E" } else { "e" }), (if (al_truthy(ok_gf) && al_truthy(ok_go_txt) && al_truthy(ok_go_run)) { "G" } else { "g" }))
+                concat("same_struct=", (if (al_truthy(&(ok_py_txt)) && al_truthy(&(ok_py_run))) { "P" } else { "p" }), (if (al_truthy(&(ok_js_txt)) && al_truthy(&(ok_js_run))) { "J" } else { "j" }), (if al_truthy(&(ok_ts_run)) { "T" } else { "t" }), (if al_truthy(&(ok_erl_run)) { "E" } else { "e" }), if (al_truthy(&(ok_gf)) && al_truthy(&(ok_go_txt)) && al_truthy(&(ok_go_run))) {
+                    "G"
+                } else {
+                    "g"
+                })
             ]
         })
     }
@@ -7907,15 +7963,15 @@ pub fn xar_st_t9c_mod_traits(td: Val) -> Val {
             "func m__cmp(",
             "func n__cmp("
         );
-        let ok = if al_truthy(al_at(r1, 0)) {
-            if al_truthy(al_at(r2, 0)) {
-                if al_truthy(al_at(r3, 0)) {
-                    if al_truthy(al_at(r4, 0)) {
-                        if al_truthy(al_at(r5, 0)) {
-                            if al_truthy(ok_rs) {
-                                if al_truthy(ok_gf) {
-                                    if al_truthy(ok_go_run) {
-                                        (if al_truthy(ok_rs_txt) { ok_go_txt } else { None })
+        let ok = if al_truthy(&(al_at(r1, 0))) {
+            if al_truthy(&(al_at(r2, 0))) {
+                if al_truthy(&(al_at(r3, 0))) {
+                    if al_truthy(&(al_at(r4, 0))) {
+                        if al_truthy(&(al_at(r5, 0))) {
+                            if al_truthy(&(ok_rs)) {
+                                if al_truthy(&(ok_gf)) {
+                                    if al_truthy(&(ok_go_run)) {
+                                        (if al_truthy(&(ok_rs_txt)) { ok_go_txt } else { None })
                                     } else {
                                         None
                                     }
@@ -7940,15 +7996,775 @@ pub fn xar_st_t9c_mod_traits(td: Val) -> Val {
         } else {
             None
         };
-        xar_st_report("t9c-mod-traits", ok, if al_truthy(ok) {
+        xar_st_report("t9c-mod-traits", ok, if al_truthy(&(ok)) {
             "module-scoped traits (export, same-name m/n, cross-module impl, caller-side generic C++20, same-named struct impls) verified live across Py/JS/TS/Erl/C++20 + rustc + gofmt + go build"
         } else {
-            concat(al_at(r1, 1), " ", al_at(r2, 1), " ", al_at(r3, 1), " ", al_at(r4, 1), " ", al_at(r5, 1), " rs=", xar_okstr(ok_rs, e_rs), " gofmt=", xar_okstr(ok_gf, e_gf), " go-run=", (if al_truthy(ok_go_run) { "t" } else { "nil" }), " rs-txt=", (if al_truthy(ok_rs_txt) { "t" } else { "nil" }), " go-txt=", (if al_truthy(ok_go_txt) { "t" } else { "nil" }))
+            concat(al_at(r1, 1), " ", al_at(r2, 1), " ", al_at(r3, 1), " ", al_at(r4, 1), " ", al_at(r5, 1), " rs=", xar_okstr(ok_rs, e_rs), " gofmt=", xar_okstr(ok_gf, e_gf), " go-run=", (if al_truthy(&(ok_go_run)) { "t" } else { "nil" }), " rs-txt=", (if al_truthy(&(ok_rs_txt)) { "t" } else { "nil" }), " go-txt=", (if al_truthy(&(ok_go_txt)) { "t" } else { "nil" }))
         })
     }
 }
 
-/// Dispatch one numbered self-test case (1..45) in an isolated temp directory for `--st-case` worker subprocesses.
+/// Executable Wave-T11 fixture: `int`/`number`/`num` signatures, single, multiple and 3-deep
+/// supertraits, defaults inherited and overridden (one written with `defun`, one returning the type
+/// variable from no argument), and parameterized impls over `(list a)`, nested lists and `(pair a b)`.
+pub fn xar_st_t11_run_src() -> Val {
+    concat("(struct Point (px i64) (py i64))\n", "(trait (Eq a) (eqv ((x a) (y a)) -> bool))\n", "(trait (Show a) (shw ((x a)) -> str))\n", "(trait (Ord a) :super (Eq a)\n", "  (lt ((x a) (y a)) -> bool)\n", "  (def le ((x a) (y a)) -> bool (if (eqv x y) t (lt x y))))\n", "(trait (Pretty a) :super ((Eq a) (Show a))\n", "  (def pretty ((x a)) -> str (cat \"<\" (shw x) \">\"))\n", "  (defun twice ((x a)) -> str (cat (shw x) (shw x))))\n", "(trait (Top a) :super (Pretty a)\n", "  (def top ((x a)) -> str (cat (pretty x) (twice x))))\n", "(trait (Zero a)\n", "  (zero () -> a)\n", "  (def dup-zero () -> a (zero)))\n", "(impl (Eq i64) (def eqv ((x i64) (y i64)) -> bool (= x y)))\n", "(impl (Eq Point) (def eqv ((x Point) (y Point)) -> bool (and (= (Point-px x) (Point-px y)) (= (Point-py x) (Point-py y)))))\n", "(impl ((a Eq)) (Eq (list a)) (def eqv ((x (list a)) (y (list a))) -> bool (and (= (len x) (len y)) (eqv (list-head-or x 0) (list-head-or y 0)))))\n", "(impl ((a Eq) (b Eq)) (Eq (pair a b)) (def eqv ((x (pair a b)) (y (pair a b))) -> bool t))\n", "(impl (Show i64) (def shw ((x i64)) -> str (str x)))\n", "(impl (Show Point) (def shw ((x Point)) -> str (cat \"P\" (str (Point-px x)))))\n", "(impl ((a Show)) (Show (list a)) (def shw ((x (list a))) -> str (cat \"L\" (str (len x)))))\n", "(impl (Ord i64) (def lt ((x i64) (y i64)) -> bool (< x y)))\n", "(impl (Ord Point)\n", "  (def lt ((x Point) (y Point)) -> bool (< (Point-px x) (Point-px y)))\n", "  (def le ((x Point) (y Point)) -> bool (<= (Point-py x) (Point-py y))))\n", "(impl (Pretty i64))\n", "(impl (Pretty Point) (def pretty ((x Point)) -> str (cat \"[\" (shw x) \"]\")))\n", "(impl (Top i64))\n", "(trait (Tag a) (tag ((x a)) -> str))\n", "(impl (Tag num) (def tag ((x num)) -> str \"num\"))\n", "(impl (Tag f64) (def tag ((x f64)) -> str \"f64\"))\n", "(impl (Tag int) (def tag ((x int)) -> str \"int\"))\n", "(impl (Zero i64) (def zero () -> i64 0))\n", "(def (le3 (a Ord)) ((x a) (y a) (z a)) -> bool (and (le x y) (le y z)))\n", "(def bump ((n int)) -> int (+ n 1))\n", "(def keep ((k number)) -> number k)\n", "(def add-num ((a num) (b num)) -> num (+ a b))\n", "(def sq ((n int)) -> int (* n n))\n", "(def b2i ((b bool)) -> i64 (if b 1 0))\n", "(def main () -> (list i64)\n", "  (let* ((p1 (make-Point 5 1)) (p2 (make-Point 1 2)) (p3 (make-Point 1 9)) (p4 (make-Point 5 2))\n", "         ((l12 (list i64)) (list 1 2)) ((l15 (list i64)) (list 1 5)) ((l22 (list i64)) (list 2 2))\n", "         ((n1 (list (list i64))) (list (list 1 2) (list 3))) ((n2 (list (list i64))) (list (list 9 9) (list 4))))\n", "    (list (b2i (le 1 2)) (b2i (le 2 1)) (b2i (le 2 2)) (b2i (le p1 p2)) (b2i (le p3 p4))\n", "          (b2i (le3 1 2 3)) (b2i (eqv l12 l15)) (b2i (eqv l12 l22)) (bump 41) (keep 7) (b2i (eqv n1 n2)) (dup-zero) (add-num 30 12))))\n", "(def strs () -> (list str)\n", "  (let (((l3 (list i64)) (list 1 2 3)))\n", "    (list (pretty 7) (pretty (make-Point 3 4)) (twice 7) (twice (make-Point 3 4)) (shw l3) (top 5) (tag 42) (tag 3.5) (str (sq 3037000500)))))\n")
+}
+
+/// Typed Wave-T11 fixture whose Rust, Go and C++20 views are complete programs: every rendered
+/// signature (defaults, parameterized impls, `int`, `num`, `number`) is called, and `big` / `bad`
+/// must fail loudly (int overflow, int mixed with f64) instead of answering wrongly.
+pub fn xar_st_t11_typed_src() -> Val {
+    concat("(trait (Eq a) (eqv ((x a) (y a)) -> bool))\n", "(trait (Show a) (shw ((x a)) -> i64))\n", "(trait (Ord a) :super (Eq a)\n", "  (lt ((x a) (y a)) -> bool)\n", "  (def le ((x a) (y a)) -> bool (if (eqv x y) t (lt x y))))\n", "(trait (Pretty a) :super ((Eq a) (Show a))\n", "  (def pretty ((x a)) -> i64 (+ 1 (shw x)))\n", "  (defun twice ((x a)) -> i64 (* 2 (shw x))))\n", "(trait (Top a) :super (Pretty a)\n", "  (def top ((x a)) -> i64 (+ (shw x) (pretty x))))\n", "(trait (Zero a)\n", "  (zero () -> a)\n", "  (def unit () -> a)\n", "  (def dup-zero () -> a (zero)))\n", "(impl (Eq i64) (def eqv ((x i64) (y i64)) -> bool (= x y)))\n", "(impl (Show i64) (def shw ((x i64)) -> i64 x))\n", "(impl (Ord i64) (def lt ((x i64) (y i64)) -> bool (< x y)))\n", "(impl (Pretty i64) (def twice ((x i64)) -> i64 (* 3 x)))\n", "(impl (Top i64))\n", "(impl (Zero i64) (def zero () -> i64 0) (def unit () -> i64 1))\n", "(impl ((a Eq)) (Eq (list a)) (def eqv ((x (list a)) (y (list a))) -> bool (= (len x) (len y))))\n", "(impl ((a Ord)) (Ord (list a)) (def lt ((x (list a)) (y (list a))) -> bool (< (len x) (len y))))\n", "(impl ((a Eq) (b Eq)) (Eq (pair a b)) (def eqv ((x (pair a b)) (y (pair a b))) -> bool t))\n", "(def (ge (a Ord)) ((x a) (y a)) -> bool (le y x))\n", "(def sq ((n int)) -> int (* n n))\n", "(def bump ((n int)) -> int (+ n 1))\n", "(def add-num ((a num) (b number)) -> num (+ a b))\n", "(def keep ((k number)) -> number k)\n", "(def b2i ((b bool)) -> i64 (if b 1 0))\n", "(def drive ((l1 (list i64)) (l2 (list i64)) (l3 (list i64)) (l4 (list i64))) -> i64\n", "  (+ (b2i (le 1 2)) (* 10 (b2i (le 2 1))) (* 100 (b2i (eqv l1 l2))) (* 1000 (b2i (le l3 l4)))\n", "     (pretty 7) (twice 7) (top 7) (b2i (ge 2 1)) (dup-zero) (unit)))\n", "(def dint () -> int (bump (sq 1000)))\n", "(def dnum () -> num (add-num (keep 30) 12))\n", "(def big () -> int (sq (sq (sq 3037000500))))\n", "(def bad () -> num (add-num 1 2.5))\n")
+}
+
+/// Module-scoped Wave-T11 fixture: a top-level defaulting trait implemented inside one module, and a
+/// defaulting trait declared, implemented and called inside another.
+pub fn xar_st_t11_mod_src() -> Val {
+    concat("(trait (Eq a) (eqv ((x a) (y a)) -> bool))\n", "(trait (Ord a) :super (Eq a)\n", "  (lt ((x a) (y a)) -> bool)\n", "  (def le ((x a) (y a)) -> bool (if (eqv x y) t (lt x y))))\n", "(module m1\n", "  (impl (Eq i64) (def eqv ((x i64) (y i64)) -> bool (= x y)))\n", "  (impl (Ord i64) (def lt ((x i64) (y i64)) -> bool (< x y)))\n", "  (def run1 () -> bool (le 1 2)))\n", "(module m2\n", "  (trait (Area a)\n", "    (area ((x a)) -> i64)\n", "    (def dbl-area ((x a)) -> i64 (* 2 (area x))))\n", "  (impl (Area i64) (def area ((x i64)) -> i64 (* x x)))\n", "  (def run2 () -> i64 (dbl-area 3)))\n", "(def main () -> i64 (if (m1/run1) (m2/run2) 0))\n")
+}
+
+/// Name-collision Wave-T11 fixture: user declarations already named like every synthesized name
+/// (`AlienInt`, `AlienNum`, `AlInt`, `OrdDefaults`, `Ord_i64`, `ord-default-le`).
+pub fn xar_st_t11_col_src() -> Val {
+    concat("(struct AlienInt (v i64))\n", "(struct AlienNum (v i64))\n", "(struct AlInt (v i64))\n", "(struct OrdDefaults (v i64))\n", "(struct Ord_i64 (v i64))\n", "(def ord-default-le ((x i64) (y i64)) -> bool (= x y))\n", "(trait (Eq a) (eqv ((x a) (y a)) -> bool))\n", "(trait (Ord a) :super (Eq a)\n", "  (lt ((x a) (y a)) -> bool)\n", "  (def le ((x a) (y a)) -> bool (if (eqv x y) t (lt x y))))\n", "(impl (Eq i64) (def eqv ((x i64) (y i64)) -> bool (= x y)))\n", "(impl (Ord i64) (def lt ((x i64) (y i64)) -> bool (< x y)))\n", "(trait (Tag a) (def tag ((x a)) -> str (str \"AlienSelfTy fn foo<T>(x)\")))\n", "(impl (Tag i64))\n", "(impl ((a Tag)) (Tag (list a)) (def tag ((x (list a))) -> str (str \"fn bar<U>(y)\")))\n", "(trait (Fmt a) (fmt ((x a)) -> i64))\n", "(impl (Fmt int) (def fmt ((x int)) -> i64 1))\n", "(impl (Fmt i64) (def fmt ((x i64)) -> i64 2))\n", "(def bump ((n int)) -> int (+ n 1))\n", "(def fmt1 () -> i64 (fmt (bump 0)))\n", "(def keep ((k num)) -> num k)\n", "(def main () -> i64 (if (le 1 2) (if (ord-default-le 5 5) 2 1) 0))\n")
+}
+
+/// Rust driver for the typed fixture: a `main` printing every result and catching the two expected
+/// panics (the view defines `al_truthy` itself).
+pub fn xar_st_t11_rs_tail() -> Val {
+    concat("fn main() {\n", "    println!(\"{}|{}|{}\", drive(vec![1, 2], vec![3, 4], vec![1, 2], vec![5, 6, 7]), dint(), dnum());\n", "    std::panic::set_hook(Box::new(|_| {}));\n", "    println!(\"{}|{}\", if std::panic::catch_unwind(|| big()).is_err() { \"overflow\" } else { \"wrapped\" },\n", "             if std::panic::catch_unwind(|| bad()).is_err() { \"mixed\" } else { \"silent\" });\n", "}\n")
+}
+
+/// C++20 driver for the typed fixture, catching the two expected exceptions.
+pub fn xar_st_t11_cpp_tail() -> Val {
+    concat("#include <iostream>\n", "int main() {\n", "  std::cout << drive({1, 2}, {3, 4}, {1, 2}, {5, 6, 7}) << \"|\" << dint() << \"|\" << dnum().iv << \"\\n\";\n", "  const char* a = \"wrapped\"; const char* b = \"silent\";\n", "  try { (void)big(); } catch (const std::overflow_error&) { a = \"overflow\"; }\n", "  try { (void)bad(); } catch (const std::domain_error&) { b = \"mixed\"; }\n", "  std::cout << a << \"|\" << b << \"\\n\";\n", "  return 0;\n", "}\n")
+}
+
+/// Compile a rendered Rust program plus `tail` into a binary with `rustc` and compare its stdout with
+/// `want` (reporting `[SKIP]` when `rustc` is absent).
+// !caps: (!io !fs !exec)
+pub fn xar_st_run_rust(td: Val, stem: Val, rs: Val, tail_2: Val, want: Val) -> Val {
+    let rc = xar_which_cached("rustc", td);
+    if (rc == "") {
+        xar_skip("rustc", concat(stem, " rust run"), concat(td, "/x"));
+        true
+    } else {
+        let src = xar_path_join(td, concat(stem, ".rs"));
+        let exe = xar_path_join(td, concat(stem, "_bin"));
+        let _w = write_file(src, concat(rs, "\n", tail_2));
+        let cr = sys_exec(vec![rc, "--edition=2021", "-o", exe, src], "");
+        xar_safe_unlink(src);
+        if (!(head(cr) == 0)) {
+            print(concat("  ", stem, " rustc: ", xar_trim(nth(2, cr))));
+            None
+        } else {
+            let rr = sys_exec(vec![exe], "");
+            xar_safe_unlink(exe);
+            ((head(rr) == 0) && (xar_trim(head(tail(rr))) == want))
+        }
+    }
+}
+
+/// Type-check a rendered Go file as a real module with `go build` and `go vet` (offline, local
+/// toolchain), reporting `[SKIP]` when `go` is absent.
+// !caps: (!io !fs !exec)
+pub fn xar_st_go_build(td: Val, stem: Val, go_src: Val) -> Val {
+    let gob = xar_which_cached("go", td);
+    if (gob == "") {
+        xar_skip("go", concat(stem, " go build"), concat(td, "/x"));
+        true
+    } else {
+        let dir = xar_path_join(td, concat(stem, "_go"));
+        let _m = sys_mkdir(dir);
+        let _a = write_file(xar_path_join(dir, "go.mod"), concat("module ", stem, "\n\ngo 1.21\n"));
+        let _b = write_file(xar_path_join(dir, "view.go"), go_src);
+        let sh = "cd \"$2\" && export GOFLAGS=-mod=mod GOTOOLCHAIN=local GOPROXY=off && \"$1\" build ./... && \"$1\" vet ./...";
+        let r = sys_exec(vec!["/bin/sh", "-c", sh, "_", gob, dir], "");
+        sys_exec(vec!["/bin/rm", "-rf", "--", dir], "");
+        if (head(r) == 0) {
+            true
+        } else {
+            print(concat("  ", stem, " go build/vet: ", xar_trim(concat(nth(1, r), nth(2, r)))));
+            None
+        }
+    }
+}
+
+/// Assert the Python view: `Protocol` supertrait bases, concrete default methods, inherited-default
+/// stubs, a monomorphized return-only default, PEP 695 constrained impl classes, checked `num` math.
+pub fn xar_st_t11_py_ok(py: Val) -> Val {
+    xar_st_m_chk(py, _has(
+        "class Ord[A](Eq[A], Protocol):",
+        "    def le(self, x: A, y: A) -> bool:\n        return ord_default_le(x, y)",
+        "class Pretty[A](Eq[A], Show[A], Protocol):",
+        "class Top[A](Pretty[A], Protocol):",
+        "    def twice(self, x: A) -> str:\n        return pretty_default_twice(x)",
+        "def ord_i64_le(x: int, y: int) -> bool:\n    return ord_default_le(x, y)",
+        "def zero_i64_dup_zero() -> int:\n    return zero()",
+        "def ord_default_le[A: Ord](x: A, y: A) -> bool:",
+        "class Eq_list_a[A: Eq]:",
+        "class Eq_pair_a_b[A: Eq, B: Eq]:",
+        "def bump(n: int) -> int:",
+        "def keep(k: int | float) -> int | float:",
+        "    return al_num_add(a, b)",
+        "raise TypeError(\"Alien num arithmetic: cannot mix int and f64\")"
+    ), _no(":super", ":alien"))
+}
+
+/// Assert the JavaScript view: JSDoc `@see` supertrait links, frozen defaults companions and stubs.
+pub fn xar_st_t11_js_ok(js: Val) -> Val {
+    xar_st_m_chk(js, _has(
+        " * @see Eq supertrait: every Ord impl also implements Eq<A>",
+        " * @see Show supertrait: every Pretty impl also implements Show<A>",
+        "const OrdDefaults = Object.freeze({ le: ordDefaultLe });",
+        "const PrettyDefaults = Object.freeze({ pretty: prettyDefaultPretty, twice: prettyDefaultTwice });",
+        "function ordI64Le(x, y) {\n  return ordDefaultLe(x, y);",
+        "@template A @type {Eq<readonly A[]>} */",
+        "/** @param {(bigint | number)} k @returns {(bigint | number)} */"
+    ), _no(":super", ":alien"))
+}
+
+/// Assert the TypeScript view: `extends` interfaces, impl objects that also expose their supertrait
+/// methods through lazy getters (plain and in generic factories), defaults companions, exact types.
+pub fn xar_st_t11_ts_ok(ts: Val) -> Val {
+    xar_st_m_chk(ts, _has(
+        "export interface Ord<A = unknown> extends Eq<A> {",
+        "export interface Pretty<A = unknown> extends Eq<A>, Show<A> {",
+        "export interface Top<A = unknown> extends Pretty<A> {",
+        "export const OrdDefaults = { le: ordDefaultLe } as const;",
+        "const Ord_i64: Ord<bigint> = { get eqv() { return Eq_i64.eqv; }, lt: ordI64Lt, le: ordI64Le };",
+        "const Pretty_i64: Pretty<bigint> = { get eqv() { return Eq_i64.eqv; }, get shw() { return Show_i64.shw; }, ",
+        "const Top_i64: Top<bigint> = { get pretty() { return Pretty_i64.pretty; }, ",
+        "const Eq_list_a = <A extends Eq>(): Eq<readonly A[]> => ({ eqv: eqListAEqv });",
+        "export function bump(n: bigint): bigint {",
+        "export function keep(k: (bigint | number)): (bigint | number) {"
+    ), _no(":super", ":alien"))
+}
+
+/// Assert the Rust typed view: checked `int` / `num` preamble stating the i128 limit, transitive
+/// supertrait calls through `Self::`, a concrete forwarder for a non-dispatching method, and
+/// `impl<...>` blocks that never strip a method's own generics or touch string literals.
+pub fn xar_st_t11_rs_ok(rs: Val) -> Val {
+    xar_st_m_chk(rs, _has(
+        "// Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and",
+        "pub type AlienInt = i128;",
+        "pub enum AlienNum {\n    Int(AlienInt),\n    F64(f64),\n}",
+        "    a.into().checked_mul(b.into()).expect(\"Alien int overflow: exceeds the Rust view's i128 range\")",
+        "pub trait Ord: Eq {",
+        "pub trait Pretty: Eq + Show {",
+        "pub trait Top: Pretty {",
+        "    fn top(x: Self) -> i64 where Self: Sized + Clone {\n        (Self::shw(x.clone()) + Self::pretty(x.clone()))",
+        "impl Pretty for i64 {\n    fn twice(x: i64) -> i64 {",
+        "impl<A: Eq + Clone> Eq for Vec<A> {\n    fn eqv(x: Vec<A>, y: Vec<A>) -> bool {",
+        "impl<A: Eq + Clone, B: Eq + Clone> Eq for (A, B) {",
+        "pub fn dup_zero() -> i64 {\n    <i64 as Zero>::dup_zero()",
+        "    fn unit() -> Self;",
+        "pub fn sq(n: AlienInt) -> AlienInt {\n    al_int_mul(n, n)",
+        "pub fn add_num(a: AlienNum, b: AlienNum) -> AlienNum {\n    al_num_add(a, b)",
+        "    add_num(keep(al_num_from(30)), al_num_from(12))"
+    ), _no("AlienSelfTy", "default_", "bigint("))
+}
+
+/// Assert the Go typed view: checked 64-bit `AlInt`, embedded supertrait interfaces, the embeddable
+/// defaults struct, impl structs embedding supertrait impls (with type arguments) and defaults,
+/// `any` forwarders and unconstrained generics with a requires note.
+pub fn xar_st_t11_go_ok(go: Val) -> Val {
+    xar_st_m_chk(go, _has(
+        "type AlInt = int64",
+        "func alIntMul(a, b AlInt) AlInt {",
+        "func sq(n AlInt) AlInt {\n\treturn alIntMul(n, n)",
+        "func addNum(a any, b any) any {\n\treturn alNumAdd(a, b)",
+        "type Ord[A any] interface {\n\tEq[A]\n\tlt(x A, y A) bool\n\tle(x A, y A) bool\n}",
+        "type Top[A any] interface {\n\tPretty[A]\n",
+        "type OrdDefaults[A any] struct{}",
+        "func (OrdDefaults[A]) le(x A, y A) bool {\n\treturn ordDefaultLe(x, y)",
+        "type OrdI64 struct {\n\tEqI64\n\tOrdDefaults[int64]\n}",
+        "type TopI64 struct {\n\tPrettyI64\n\tTopDefaults[int64]\n}",
+        "type OrdListA[A any] struct {\n\tEqListA[A]\n\tOrdDefaults[[]A]\n}",
+        "func (ZeroI64) dupZero() int64 {",
+        "func ordDefaultLe[A any](x A, y A) bool {",
+        "func ge[A any](x A, y A) bool {"
+    ), _no("math/big", "*big.Int", "func (OrdI64) le("))
+}
+
+/// Assert the Erlang view: supertrait and optional-callback notes, stub forwarding, `number()` specs.
+pub fn xar_st_t11_erl_ok(erl: Val) -> Val {
+    xar_st_m_chk(erl, _has(
+        "% Supertraits: Eq (every Ord impl also implements each).",
+        "% Supertraits: Eq, Show (every Pretty impl also implements each).",
+        "% -optional_callbacks([le/2]).",
+        "% Defaults: an impl omitting a method falls back to ord_default_le/2.",
+        "ord_i64_le(X, Y) ->\n    ord_default_le(X, Y).",
+        "% -spec keep(number()) -> number().",
+        "al_num_add(A, B) -> erlang:error({badarith, {cannot_mix_int_and_f64, A, B}})."
+    ), _no(":super", ":alien"))
+}
+
+/// Assert the C++20 typed view: the checked `AlInt` preamble, supertrait-conjoined concepts, and
+/// parameterized impl overloads declared unconstrained above the concept that must see them.
+pub fn xar_st_t11_cpp_ok(cpp: Val) -> Val {
+    if al_truthy(&(xar_st_m_chk(cpp, _has(
+            "using AlInt = int64_t;",
+            "throw std::overflow_error(\"Alien int overflow: exceeds the C++20 view's 64-bit range\");",
+            "throw std::domain_error(\"Alien num arithmetic: cannot mix int and f64 (Alien raises a type error)\");",
+            "[[nodiscard]] AlInt sq(AlInt n) {\n  return al_int_mul(n, n);",
+            "concept Ord = Eq<A> && requires(A lt_x, A lt_y, A le_x, A le_y) {",
+            "concept Top = Pretty<A> && requires(A top_x) {",
+            "template <typename A = AlVal>\n[[nodiscard]] bool eqv(std::vector<A> x, std::vector<A> y);\n",
+            "// requires: Eq<A> (checked by Alien; these overloads are declared unconstrained above the concept so it can see them)",
+            "[[nodiscard]] bool le(int64_t x, int64_t y) {\n  return ord_default_le(x, y);",
+            "[[nodiscard]] int64_t dup_zero() {\n  return zero();",
+            "[[nodiscard]] int64_t unit();"
+        ), _no(":super")))) {
+        (string_find(cpp, "[[nodiscard]] bool eqv(std::vector<A> x, std::vector<A> y);", 0) < string_find(cpp, "concept Eq = ", 0))
+    } else {
+        None
+    }
+}
+
+/// Assert both compact paths keep `:super`, `defun` defaults and parameterized impl headers verbatim.
+pub fn xar_st_t11_cmp_ok(cmp_src: Val, cmp_ast: Val) -> Val {
+    if al_truthy(&(xar_has_all(
+            cmp_src,
+            "(trait (Ord a) :super (Eq a)",
+            "(trait (Pretty a) :super ((Eq a) (Show a))",
+            "  (def le ((x a) (y a)) -> bool (if (eqv x y) t (lt x y))))",
+            "twice ((x a)) -> str (cat (shw x) (shw x))))",
+            "(impl ((a Eq)) (Eq (list a))",
+            "(impl ((a Eq) (b Eq)) (Eq (pair a b))",
+            "(def keep ((k number)) -> number k)"
+        ))) {
+        xar_has_all(
+            cmp_ast,
+            "(trait (ord a) :super (eq a)",
+            "(trait (pretty a) :super ((eq a) (show a))",
+            "(impl ((a eq)) (eq (list a))",
+            "(def bump ((n int)) -> int"
+        )
+    } else {
+        None
+    }
+}
+
+/// Render one source to a target, returning only the output text.
+// local
+fn xar_st_t11_r(src: Val, lang: String) -> Val {
+    let pres = xar_parse_lisp(src);
+    if head(pres).is_none() {
+        ""
+    } else {
+        xar_st_m_rs(src, tail(pres), lang, None)
+    }
+}
+
+/// Run the executable fixture on Python, JavaScript, TypeScript, Erlang and C++20 (C++20's 64-bit
+/// view must throw on the exact 2^63-scale square that the other targets print).
+// !caps: (!io !fs !exec)
+pub fn xar_st_t11_run_check(td: Val) -> Val {
+    let src = xar_st_t11_run_src();
+    let want = "1,0,1,1,0,1,1,0,42,7,0,0,42|<7>,[P3],77,P3P3,L3,<5>55,int,f64,9223372037000250000";
+    let py = xar_st_t11_r(src, "py");
+    let js = xar_st_t11_r(src, "js");
+    let ts = xar_st_t11_r(src, "ts");
+    let erl = xar_st_t11_r(src, "erl");
+    let cpp = xar_st_t11_r(src, "cpp");
+    let ok_py = xar_st_run_py(td, "t11v2-py", py, "make_point = Point\npoint_px = lambda p: p.px\npoint_py = lambda p: p.py\nprint(','.join(map(str, main())) + '|' + ','.join(strs()))", want);
+    let ok_js = xar_st_run_js(td, "t11v2-js", js, "const makePoint=(px,py)=>new Point(px,py), pointPx=p=>p.px, pointPy=p=>p.py; console.log(main().map(String).join(',') + '|' + strs().join(','));", want);
+    let ok_ts = xar_st_run_ts(td, "t11v2-ts", ts, "const makePoint=(px:bigint,py:bigint):Point=>({px,py}), pointPx=(p:Point)=>p.px, pointPy=(p:Point)=>p.py; console.log(main().map(String).join(',') + '|' + strs().join(','));", want);
+    let ok_erl1 = xar_st_run_erl(td, "t11v2-erl1", erl, "alien_mod:main()", "[1,0,1,1,0,1,1,0,42,7,0,0,42]");
+    let ok_erl2 = xar_st_run_erl(td, "t11v2-erl2", erl, "alien_mod:strs()", "[\"<7>\",\"[P3]\",\"77\",\"P3P3\",\"L3\",\"<5>55\",\"int\",\"f64\",\"9223372037000250000\"]");
+    let ok_cpp = xar_st_run_cpp_one(td, "t11v2_run", cpp, concat("#include <iostream>\n", "int main() { auto v = main_(); for (size_t i = 0; i < v.size(); ++i) std::cout << (i ? \",\" : \"\") << v[i]; std::cout << \"|\"; try { (void)strs(); std::cout << \"wrapped\"; } catch (const std::overflow_error&) { std::cout << \"overflow\"; } std::cout << \"\\n\"; return 0; }"), "1,0,1,1,0,1,1,0,42,7,0,0,42|overflow");
+    let txt = if al_truthy(&(xar_st_t11_py_ok(py))) {
+        if al_truthy(&(xar_st_t11_js_ok(js))) {
+            (if al_truthy(&(xar_st_t11_ts_ok(ts))) { xar_st_t11_erl_ok(erl) } else { None })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let ok = if al_truthy(&(ok_py)) {
+        if al_truthy(&(ok_js)) {
+            if al_truthy(&(ok_ts)) {
+                if al_truthy(&(ok_erl1)) {
+                    (if al_truthy(&(ok_erl2)) { (if al_truthy(&(ok_cpp)) { txt } else { None }) } else { None })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    vec![
+        ok,
+        concat("run:", xar_st_m_flags("py"(ok_py), "js"(ok_js), "ts"(ok_ts), "erl"((if al_truthy(&(ok_erl1)) { ok_erl2 } else { None })), "cpp"(ok_cpp), "txt"(txt)))
+    ]
+}
+
+/// Compile and run the typed fixture's Rust and C++20 views (every signature called; overflow and
+/// mixed arithmetic caught) and `go build` + `go vet` its Go view.
+// !caps: (!io !fs !exec)
+pub fn xar_st_t11_typed_check(td: Val) -> Val {
+    let src = xar_st_t11_typed_src();
+    let want = "1147|1000001|42\noverflow|mixed";
+    let rs = xar_st_t11_r(src, "rust");
+    let go = xar_st_t11_r(src, "go");
+    let cpp = xar_st_t11_r(src, "cpp");
+    let ok_rs = xar_st_run_rust(td, "t11v2_typed", rs, xar_st_t11_rs_tail(), want);
+    let ok_go = xar_st_go_build(td, "t11v2typed", go);
+    let ok_cpp = xar_st_run_cpp_one(td, "t11v2_typed_cpp", cpp, xar_st_t11_cpp_tail(), want);
+    let txt = if al_truthy(&(xar_st_t11_rs_ok(rs))) {
+        (if al_truthy(&(xar_st_t11_go_ok(go))) { xar_st_t11_cpp_ok(cpp) } else { None })
+    } else {
+        None
+    };
+    let ok = if al_truthy(&(ok_rs)) {
+        (if al_truthy(&(ok_go)) { (if al_truthy(&(ok_cpp)) { txt } else { None }) } else { None })
+    } else {
+        None
+    };
+    vec![
+        ok,
+        concat(" typed:", xar_st_m_flags("rs"(ok_rs), "go"(ok_go), "cpp"(ok_cpp), "rs-c"(xar_st_t11_rs_ok(rs)), "go-c"(xar_st_t11_go_ok(go)), "cpp-c"(xar_st_t11_cpp_ok(cpp))))
+    ]
+}
+
+/// Run the module-scoped fixture on Python, JavaScript, Erlang and C++20 (`18`), `go build` its Go
+/// view, and check that the TypeScript view homes the shared default beside the module's impls.
+// !caps: (!io !fs !exec)
+pub fn xar_st_t11_mod_check(td: Val) -> Val {
+    let src = xar_st_t11_mod_src();
+    let py = xar_st_t11_r(src, "py");
+    let js = xar_st_t11_r(src, "js");
+    let ts = xar_st_t11_r(src, "ts");
+    let erl = xar_st_t11_r(src, "erl");
+    let cpp = xar_st_t11_r(src, "cpp");
+    let go = xar_st_t11_r(src, "go");
+    let ok_py = xar_st_run_py(td, "t11v2-mod-py", py, "print(main())", "18");
+    let ok_js = xar_st_run_js(td, "t11v2-mod-js", js, "console.log(String(main()));", "18");
+    let ok_erl = xar_st_run_erl(td, "t11v2-mod-erl", erl, "alien_mod:main()", "18");
+    let ok_cpp = xar_st_run_cpp_one(td, "t11v2_mod_cpp", cpp, "#include <iostream>\nint main() { std::cout << main_() << \"\\n\"; return 0; }", "18");
+    let ok_go = xar_st_go_build(td, "t11v2mod", go);
+    let ok_ts = xar_st_m_chk(ts, _has(
+        "export namespace m1 {",
+        "    return ordDefaultLe(x, y);",
+        "  function ordDefaultLe<A extends Ord>(x: A, y: A): boolean {",
+        "export namespace m2 {",
+        "  export const AreaDefaults = { dblArea: areaDefaultDblArea } as const;"
+    ), _no("m1.ordDefaultLe"));
+    let ok = if al_truthy(&(ok_py)) {
+        if al_truthy(&(ok_js)) {
+            if al_truthy(&(ok_erl)) {
+                (if al_truthy(&(ok_cpp)) { (if al_truthy(&(ok_go)) { ok_ts } else { None }) } else { None })
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    vec![
+        ok,
+        concat(" mod:", xar_st_m_flags("py"(ok_py), "js"(ok_js), "erl"(ok_erl), "cpp"(ok_cpp), "go"(ok_go), "ts-c"(ok_ts)))
+    ]
+}
+
+/// Check that every synthesized name steps around the user's declarations in all 7 targets (fresh
+/// `AlienInt2`, `AlInt2`, `OrdDefaults2`, `Ord_i642`, `ord-default-le2`), running or compiling each
+/// view, that `--annotate` shows user source only, and that names merely mentioned in a string or
+/// comment emit no alias, helper or import.
+// !caps: (!io !fs !exec)
+pub fn xar_st_t11_col_check(td: Val) -> Val {
+    let src = xar_st_t11_col_src();
+    let forms = tail(xar_parse_lisp(src));
+    let py = xar_st_t11_r(src, "py");
+    let js = xar_st_t11_r(src, "js");
+    let ts = xar_st_t11_r(src, "ts");
+    let erl = xar_st_t11_r(src, "erl");
+    let cpp = xar_st_t11_r(src, "cpp");
+    let go = xar_st_t11_r(src, "go");
+    let rs = xar_st_t11_r(src, "rust");
+    let py_ann = xar_st_m_rs(src, forms, "py", true);
+    let ok_py = xar_st_run_py(td, "t11v2-col-py", py, "print(str(main()) + ' ' + str(fmt1()))", "2 1");
+    let ok_js = xar_st_run_js(td, "t11v2-col-js", js, "console.log(String(main()) + ' ' + String(fmt1()));", "2 1");
+    let ok_ts = xar_st_run_ts(td, "t11v2-col-ts", ts, "console.log(String(main()) + ' ' + String(fmt1()));", "2 1");
+    let ok_erl = xar_st_run_erl(td, "t11v2-col-erl", erl, "{alien_mod:main(), alien_mod:fmt1()}", "{2,1}");
+    let ok_cpp = xar_st_run_cpp_one(td, "t11v2_col_cpp", cpp, "#include <iostream>\nint main() { std::cout << main_() << \" \" << fmt1() << \"\\n\"; return 0; }", "2 1");
+    let ok_go = xar_st_go_build(td, "t11v2col", go);
+    let ok_rs = {
+        let (ok, _e) = xar_st_m_val(td, "t11v2_col.rs", rs, "rust");
+        ok
+    };
+    let txt = if al_truthy(&(xar_has_all(
+            rs,
+            "pub type AlienInt2 = i128;",
+            "pub enum AlienNum2 {",
+            "pub struct AlienInt {",
+            "        (\"AlienSelfTy fn foo<T>(x)\").to_string()",
+            "        (\"fn bar<U>(y)\").to_string()",
+            "impl Fmt for AlienInt2 {"
+        ))) {
+        if al_truthy(&(xar_has_all(
+                go,
+                "type AlInt2 = int64",
+                "type OrdDefaults2[A any] struct{}",
+                "func bump(n AlInt2) AlInt2 {"
+            ))) {
+            if al_truthy(&(xar_has_all(cpp, "using AlInt2 = int64_t;", "struct AlInt {"))) {
+                if al_truthy(&(xar_has_all(
+                        ts,
+                        "export const OrdDefaults2 = { le: ordDefaultLe2 } as const;",
+                        "const Ord_i642: Ord<bigint> = {"
+                    ))) {
+                    if al_truthy(&(xar_has_all(
+                            py,
+                            "class Ord_i642:",
+                            "def ord_default_le2[A: Ord](x: A, y: A) -> bool:",
+                            "def ord_default_le(x: int, y: int) -> bool:"
+                        ))) {
+                        xar_has_all(erl, "ord_default_le2(X, Y) ->", "ord_default_le(X, Y) ->")
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let m1src = concat(";; *big.Int AlienInt AlienNum AlInt\n", "(def s () -> str \"*big.Int AlienInt AlienNum AlInt al_int_add( alIntAdd( al_num_add(\")\n");
+    let m1 = if al_truthy(&(xar_st_m_has_none(xar_st_t11_r(m1src, "rust"), "pub type AlienInt", "pub enum AlienNum", "pub fn al_int_add"))) {
+        if al_truthy(&(xar_st_m_has_none(xar_st_t11_r(m1src, "cpp"), "using AlInt", "inline AlInt al_int_add"))) {
+            if al_truthy(&(xar_st_m_has_none(xar_st_t11_r(m1src, "go"), "type AlInt", "math/big", "func alIntAdd"))) {
+                xar_st_m_has_none(xar_st_t11_r(m1src, "py"), "def al_num_add")
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let ann = xar_st_m_chk(py_ann, _has(
+        "# Alien: (def bump ((n int)) -> int (+ n 1))",
+        "# Alien: (impl (ord i64) (def lt ((x i64) (y i64)) -> bool (< x y)))"
+    ), _no("Alien: (def- ", ":alien", "al-int"));
+    let ok = if al_truthy(&(ok_py)) {
+        if al_truthy(&(ok_js)) {
+            if al_truthy(&(ok_ts)) {
+                if al_truthy(&(ok_erl)) {
+                    if al_truthy(&(ok_cpp)) {
+                        if al_truthy(&(ok_go)) {
+                            if al_truthy(&(ok_rs)) {
+                                (if al_truthy(&(txt)) { (if al_truthy(&(ann)) { m1 } else { None }) } else { None })
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    vec![
+        ok,
+        concat(" col:", xar_st_m_flags("py"(ok_py), "js"(ok_js), "ts"(ok_ts), "erl"(ok_erl), "cpp"(ok_cpp), "go"(ok_go), "rs"(ok_rs), "txt"(txt), "ann"(ann), "ast-only"(m1)))
+    ]
+}
+
+/// Self-test case 46 (check 50): Wave-T11 exact numerics (`int`, `num`, `number`), `:super`
+/// supertraits (single, multiple, 3-deep), default trait methods inherited and overridden (`def` and
+/// `defun`), and parameterized impls (list, nested list, pair) across all 8 targets. Executable
+/// views run to identical values under python3, node, Node TS stripping, erl and g++ -std=c++20;
+/// the typed Rust view is compiled and run with every signature called, the Go views pass `go build`
+/// and `go vet`, int overflow and int/f64 mixing fail loudly, module-scoped traits and name collisions
+/// are rendered correctly, and both compact paths round-trip.
+// !caps: (!io !fs !exec)
+pub fn xar_st_t11_int_num_traits_v2(td: Val) -> Val {
+    let r1 = xar_st_t11_run_check(td);
+    let r2 = xar_st_t11_typed_check(td);
+    let r3 = xar_st_t11_mod_check(td);
+    let r4 = xar_st_t11_col_check(td);
+    let src = xar_st_t11_run_src();
+    let forms = tail(xar_parse_lisp(src));
+    let cmp_ok = xar_st_m_render_src(src, forms, cmp_src(_cmp_src)(cmp_ast(_cmp)), xar_st_t11_cmp_ok(cmp_src, cmp_ast));
+    let ok = if al_truthy(&(al_at(r1, 0))) {
+        if al_truthy(&(al_at(r2, 0))) {
+            if al_truthy(&(al_at(r3, 0))) {
+                (if al_truthy(&(al_at(r4, 0))) { cmp_ok } else { None })
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    xar_st_report("t11-int-num-traits-v2", ok, if al_truthy(&(ok)) {
+        "int/num/number, :super (single, multiple, 3-deep), def+defun defaults inherited/overridden, list/nested/pair parameterized impls: py/js/ts/erl/c++20 run=1,0,1,1,0,1,1,0,42,7,0,0,42|..., rust+c++20 typed run=1147|1000001|42 with overflow|mixed caught, go build+vet, modules, name collisions, annotate and compact ok"
+    } else {
+        concat(al_at(r1, 1), al_at(r2, 1), al_at(r3, 1), al_at(r4, 1), " cmp=", (if al_truthy(&(cmp_ok)) { "t" } else { "nil" }))
+    })
+}
+
+/// Wave-T11 review fixture [Tools-C1]: two modules each declaring a same-name defaulting trait
+/// (`Ord`, whose `le` default returns a different constant) and a same-labelled impl target
+/// (`Point`, whose `Shape` impls carry different method sets), the two shapes a trait table keyed by
+/// bare trait name bound to the wrong module.
+pub fn xar_st_t11_fix_scope_src() -> Val {
+    concat("(module ma\n", "  (struct Point (px i64))\n", "  (trait (Ord a)\n", "    (cmp ((x a) (y a)) -> i64)\n", "    (def le ((x a) (y a)) -> i64 111))\n", "  (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0))\n", "  (trait (Shape a)\n", "    (area ((x a)) -> i64)\n", "    (def dbl ((x a)) -> i64 (* 2 (area x))))\n", "  (impl (Shape Point) (def area ((x Point)) -> i64 7))\n", "  (def run () -> i64 (le 1 2)))\n", "(module mb\n", "  (struct Point (px i64))\n", "  (trait (Ord a)\n", "    (cmp ((x a) (y a)) -> i64)\n", "    (def le ((x a) (y a)) -> i64 999))\n", "  (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0))\n", "  (trait (Shape a)\n", "    (area ((x a)) -> i64)\n", "    (def dbl ((x a)) -> i64 (* 3 (area x)))\n", "    (def trip ((x a)) -> i64 (* 30 (area x))))\n", "  (impl (Shape Point) (def area ((x Point)) -> i64 5))\n", "  (def run () -> i64 (le 1 2)))\n", "(def main () -> i64 (ma/run))\n", "(def main2 () -> i64 (mb/run))\n")
+}
+
+/// Assert every code target binds each module's impl to that module's own default and leaves `ma`'s
+/// same-labelled `Point` impl without `mb`'s extra `trip` method.
+// local
+fn xar_st_t11_fix_scope_text(py: Val, js: Val, ts: Val, go: Val, rs: Val, erl: Val, cpp: Val) -> bool {
+    if al_truthy(&(xar_st_m_chk(py, _has(
+            "def ma__ord_default_le[A: Ma__Ord](x: A, y: A) -> int:\n    return 111",
+            "def mb__ord_default_le[A: Mb__Ord](x: A, y: A) -> int:\n    return 999",
+            "def ma__ord_i64_le(x: int, y: int) -> int:\n    return ma__ord_default_le(x, y)",
+            "def mb__ord_i64_le(x: int, y: int) -> int:\n    return mb__ord_default_le(x, y)"
+        ), _no("ma__shape_default_trip", "ma__shape_point_trip", "ma__ord_default_le2")))) {
+        if al_truthy(&(xar_st_m_chk(js, _has(
+                "function ma__ordDefaultLe(x, y) {\n  return 111n;",
+                "function mb__ordDefaultLe(x, y) {\n  return 999n;",
+                "const Ma__ShapeDefaults = Object.freeze({ dbl: ma__shapeDefaultDbl });",
+                "const Mb__ShapeDefaults = Object.freeze({ dbl: mb__shapeDefaultDbl, trip: mb__shapeDefaultTrip });"
+            ), _no("ma__shapeDefaultTrip", "ma__shapePointTrip")))) {
+            if al_truthy(&(xar_st_m_chk(ts, _has(
+                    "export namespace ma {",
+                    "export namespace mb {",
+                    "  function ordDefaultLe<A extends Ord>(x: A, y: A): bigint {\n    return 111n;",
+                    "  function ordDefaultLe<A extends Ord>(x: A, y: A): bigint {\n    return 999n;",
+                    "  export const ShapeDefaults = { dbl: shapeDefaultDbl } as const;",
+                    "  export const ShapeDefaults = { dbl: shapeDefaultDbl, trip: shapeDefaultTrip } as const;"
+                ), _no("ma.ordDefaultLe", "mb.ordDefaultLe")))) {
+                if al_truthy(&(xar_st_m_chk(go, _has(
+                        "func ma__ordDefaultLe[A any](x A, y A) int64 {\n\treturn 111",
+                        "func mb__ordDefaultLe[A any](x A, y A) int64 {\n\treturn 999",
+                        "func (Ma__OrdDefaults[A]) le(x A, y A) int64 {\n\treturn ma__ordDefaultLe(x, y)",
+                        "func (Mb__OrdDefaults[A]) le(x A, y A) int64 {\n\treturn mb__ordDefaultLe(x, y)",
+                        "\tMa__ShapeDefaults[Ma__Point]",
+                        "\tMb__ShapeDefaults[Mb__Point]"
+                    ), _no("func (Ma__ShapeDefaults[A]) trip(", "ma__shapeDefaultTrip")))) {
+                    if al_truthy(&(xar_st_m_chk(rs, _has(
+                            "pub mod ma {",
+                            "pub mod mb {",
+                            "        fn le(x: Self, y: Self) -> i64 where Self: Sized + Clone {\n            111",
+                            "        fn le(x: Self, y: Self) -> i64 where Self: Sized + Clone {\n            999",
+                            "            (2 * Self::area(x.clone()))",
+                            "            (3 * Self::area(x.clone()))"
+                        ), _no("ma::ord_default_le")))) {
+                        if al_truthy(&(xar_st_m_chk(erl, _has(
+                                "ma__ord_default_le(X, Y) ->\n    111.",
+                                "mb__ord_default_le(X, Y) ->\n    999.",
+                                "ma__ord_i64_le(X, Y) ->\n    ma__ord_default_le(X, Y).",
+                                "mb__ord_i64_le(X, Y) ->\n    mb__ord_default_le(X, Y)."
+                            ), _no("ma__shape_default_trip", "ma__shape_point_trip")))) {
+                            xar_st_m_chk(cpp, _has(
+                                "namespace ma {",
+                                "namespace mb {",
+                                "[[nodiscard]] int64_t ord_default_le([[maybe_unused]] A x, [[maybe_unused]] A y) {\n  return int64_t{111};",
+                                "[[nodiscard]] int64_t ord_default_le([[maybe_unused]] A x, [[maybe_unused]] A y) {\n  return int64_t{999};",
+                                "[[nodiscard]] int64_t shape_default_trip(A x);"
+                            ), _no("}  // namespace ma\n\nnamespace mb {\n\n[[nodiscard]] int64_t trip(Point x);\n[[nodiscard]] int64_t quad("))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Self-test case 47 (check 50): Wave-T11 adversarial review finding Tools-C1. Two modules declaring
+/// same-name traits and same-labelled impl targets must bind each module to its own default and its
+/// own method set across all 7 code targets; Python, JavaScript, Erlang and C++20 run `111,999` and
+/// the Go and Rust views build.
+// !caps: (!io !fs !exec)
+pub fn xar_st_t11_fix_mod_trait_scope(td: Val) -> Val {
+    let src = xar_st_t11_fix_scope_src();
+    let py = xar_st_t11_r(src, "py");
+    let js = xar_st_t11_r(src, "js");
+    let ts = xar_st_t11_r(src, "ts");
+    let go = xar_st_t11_r(src, "go");
+    let rs = xar_st_t11_r(src, "rust");
+    let erl = xar_st_t11_r(src, "erl");
+    let cpp = xar_st_t11_r(src, "cpp");
+    let ok_py = xar_st_run_py(td, "t11fix-scope-py", py, "print(str(main()) + ',' + str(main2()))", "111,999");
+    let ok_js = xar_st_run_js(td, "t11fix-scope-js", js, "console.log(String(main()) + ',' + String(main2()));", "111,999");
+    let ok_erl = xar_st_run_erl(td, "t11fix-scope-erl", erl, "{alien_mod:main(), alien_mod:main2()}", "{111,999}");
+    let ok_cpp = xar_st_run_cpp_one(td, "t11fix_scope_cpp", cpp, "#include <iostream>\nint main() { std::cout << main_() << \",\" << main2() << \"\\n\"; return 0; }", "111,999");
+    let ok_go = xar_st_go_build(td, "t11fixscope", go);
+    let ok_rs = {
+        let (ok, _e) = xar_st_m_val(td, "t11fix_scope.rs", rs, "rust");
+        ok
+    };
+    let txt = xar_st_t11_fix_scope_text(py, js, ts, go, rs, erl, cpp);
+    let ok = if al_truthy(&(ok_py)) {
+        if al_truthy(&(ok_js)) {
+            if al_truthy(&(ok_erl)) {
+                if al_truthy(&(ok_cpp)) {
+                    (if al_truthy(&(ok_go)) { (if al_truthy(&(ok_rs)) { txt } else { None }) } else { None })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    xar_st_report("t11-fix-mod-trait-scope", ok, if al_truthy(&(ok)) {
+        "same-name module traits and same-labelled impl targets bind per module across py/js/ts/go/rust/erl/c++20: py/js/erl/c++20 run=111,999, go build+vet, rustc ok"
+    } else {
+        concat("scope:", xar_st_m_flags("py"(ok_py), "js"(ok_js), "erl"(ok_erl), "cpp"(ok_cpp), "go"(ok_go), "rs"(ok_rs), "txt"(txt)))
+    })
+}
+
+/// Wave-T11 review fixture [Tools-H6]: a trait default method whose body is an `(or ...)` over
+/// non-boolean-headed calls, plus a parameterized impl body doing the same, the shapes whose Go view
+/// returned the `any`-typed `alOr` thunk from a `bool` function and whose Rust view called `al_or`
+/// with no helper defined.
+pub fn xar_st_t11_fix_or_src() -> Val {
+    concat("(trait (Eq a) (eqv ((x a) (y a)) -> bool))\n", "(trait (Ord a) :super (Eq a)\n", "  (cmp ((x a) (y a)) -> i64)\n", "  (def le ((x a) (y a)) -> bool (or (eqv x y) (< (cmp x y) 0))))\n", "(impl (Eq i64) (def eqv ((x i64) (y i64)) -> bool (= x y)))\n", "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n", "(def same ((p i64) (q i64)) -> bool (= p q))\n", "(impl ((a Eq)) (Eq (list a)) (def eqv ((x (list a)) (y (list a))) -> bool (or (same 7 7) (same 1 2))))\n", "(def b2i ((b bool)) -> i64 (if b 1 0))\n", "(def drive () -> i64 (+ (b2i (le 1 2)) (* 10 (b2i (le 2 2))) (* 100 (b2i (le 3 2)))))\n")
+}
+
+/// Self-test case 48 (check 51): Wave-T11 adversarial review finding Tools-H6. A trait default and a
+/// parameterized impl whose bodies are `(or ...)` over non-boolean-headed calls must compile on every
+/// target: Go returns a native `bool` (never the `any`-typed `alOr` thunk) and the Rust preamble
+/// defines the `al_or` its default-method and parameterized-impl bodies call.
+// !caps: (!io !fs !exec)
+pub fn xar_st_t11_fix_or_defaults(td: Val) -> Val {
+    let src = xar_st_t11_fix_or_src();
+    let py = xar_st_t11_r(src, "py");
+    let js = xar_st_t11_r(src, "js");
+    let ts = xar_st_t11_r(src, "ts");
+    let go = xar_st_t11_r(src, "go");
+    let rs = xar_st_t11_r(src, "rust");
+    let erl = xar_st_t11_r(src, "erl");
+    let cpp = xar_st_t11_r(src, "cpp");
+    let ok_py = xar_st_run_py(td, "t11fix-or-py", py, "print(drive())", "11");
+    let ok_js = xar_st_run_js(td, "t11fix-or-js", js, "console.log(String(drive()));", "11");
+    let ok_ts = xar_st_run_ts(td, "t11fix-or-ts", ts, "console.log(String(drive()));", "11");
+    let ok_erl = xar_st_run_erl(td, "t11fix-or-erl", erl, "alien_mod:drive()", "11");
+    let ok_cpp = xar_st_run_cpp_one(td, "t11fix_or_cpp", cpp, "#include <iostream>\nint main() { std::cout << drive() << \"\\n\"; return 0; }", "11");
+    let ok_go = xar_st_go_build(td, "t11fixor", go);
+    let ok_rs = xar_st_run_rust(td, "t11fix_or", rs, "fn main() { println!(\"{}\", drive()); }\n", "11");
+    let txt = if al_truthy(&(xar_st_m_chk(go, _has(
+            "func ordDefaultLe[A any](x A, y A) bool {\n\treturn (alTruthy(eqv(x, y)) || (cmp(x, y) < 0))",
+            "func eqListAEqv[A any](x []A, y []A) bool {\n\treturn (alTruthy(same(7, 7)) || alTruthy(same(1, 2)))"
+        ), _no("alOr(", "alAnd(")))) {
+        if al_truthy(&(xar_st_m_chk(rs, _has(
+                "fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } }",
+                "pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; }",
+                "        al_or(Self::eqv(x.clone(), y.clone()), || (Self::cmp(x.clone(), y.clone()) < 0))",
+                "        al_or(same(7, 7), || same(1, 2))"
+            ), _no("pub fn al_or")))) {
+            if al_truthy(&(xar_st_m_chk(py, _has(
+                    "def al_or(a, b): return a if al_truthy(a) else b()",
+                    "    return al_or(eqv(x, y), lambda: al_bool((cmp(x, y) < 0)))",
+                    "    return al_or(same(7, 7), lambda: same(1, 2))"
+                ), _no(":alien")))) {
+                if al_truthy(&(xar_st_m_chk(js, _has(
+                        "const al_or = (a, b) => (al_truthy(a) ? a : b());",
+                        "  return al_or(same(7n, 7n), () => same(1n, 2n));"
+                    ), _no(":alien")))) {
+                    if al_truthy(&(xar_st_m_chk(ts, _has(
+                            "const al_or = (a: any, b: any) => (al_truthy(a) ? a : b());",
+                            "  return al_or(same(7n, 7n), () => same(1n, 2n));"
+                        ), _no(":alien")))) {
+                        if al_truthy(&(xar_st_m_chk(erl, _has("ord_default_le(X, Y) ->\n    case eqv(X, Y) of"), _no(":alien")))) {
+                            xar_st_m_chk(cpp, _has("[[nodiscard]] bool ord_default_le(A x, A y) {\n  return (al_truthy(eqv(x, y)) || (cmp(x, y) < int64_t{0}));"), _no(":alien"))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let ok = if al_truthy(&(ok_py)) {
+        if al_truthy(&(ok_js)) {
+            if al_truthy(&(ok_ts)) {
+                if al_truthy(&(ok_erl)) {
+                    if al_truthy(&(ok_cpp)) {
+                        (if al_truthy(&(ok_go)) { (if al_truthy(&(ok_rs)) { txt } else { None }) } else { None })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    xar_st_report("t11-fix-or-defaults", ok, if al_truthy(&(ok)) {
+        "trait default and parameterized impl bodies using (or ...) compile and run on all 7 targets: py/js/ts/erl/c++20/rust run=11, go build+vet with native bool ||, rust preamble defines al_or"
+    } else {
+        concat("or:", xar_st_m_flags("py"(ok_py), "js"(ok_js), "ts"(ok_ts), "erl"(ok_erl), "cpp"(ok_cpp), "go"(ok_go), "rs"(ok_rs), "txt"(txt)))
+    })
+}
+
+/// Dispatch one numbered self-test case (1..48) in an isolated temp directory for `--st-case` worker subprocesses.
 // !caps: (!io !fs !exec !try)
 pub fn xar_st_run_one(idx: Val, td: Val) -> Val {
     match idx {
@@ -8087,6 +8903,15 @@ pub fn xar_st_run_one(idx: Val, td: Val) -> Val {
         45 => {
             xar_st_t10_multi_impl_traits(td)
         }
+        46 => {
+            xar_st_t11_int_num_traits_v2(td)
+        }
+        47 => {
+            xar_st_t11_fix_mod_trait_scope(td)
+        }
+        48 => {
+            xar_st_t11_fix_or_defaults(td)
+        }
         _ => {
             None
         }
@@ -8212,12 +9037,12 @@ pub fn xar_st_collect(i: Val, n: Val, td: Val, rmap: Val, all_ok: Val, nskip: Va
             if ((!(rc == 0)) && (out.len() == 0) && (err.len() == 0)) {
                 print(concat("[FAIL] self-test case ", i.to_string(), " exited rc=", rc.to_string()));
             }
-            xar_st_collect(al_wrap((i + 1)), n, td, rmap, (if al_truthy(all_ok) { (rc == 0) } else { None }), al_wrap((nskip + skp)))
+            xar_st_collect(al_wrap((i + 1)), n, td, rmap, (if al_truthy(&(all_ok)) { (rc == 0) } else { None }), al_wrap((nskip + skp)))
         }
     }
 }
 
-/// Orchestrate all 45 built-in `--self-test` checks, report optional-tool skip counts and elapsed
+/// Orchestrate all 48 built-in `--self-test` cases (51 reported checks), report optional-tool skip counts and elapsed
 /// time, clean up the temp dir, and return exit code 0 or 1.
 // !caps: (!io !fs !exec !actors !try)
 pub fn xar_run_self_test() -> Val {
@@ -8233,6 +9058,7 @@ pub fn xar_run_self_test() -> Val {
         let self_exe = (if (stringp(argv0) && (string_find(argv0, "/", 0) >= 0)) { argv0 } else { "/proc/self/exe" });
         let order = vec![
             15,
+            46,
             45,
             41,
             40,
@@ -8244,6 +9070,8 @@ pub fn xar_run_self_test() -> Val {
             37,
             35,
             36,
+            48,
+            47,
             32,
             33,
             34,
@@ -8281,12 +9109,12 @@ pub fn xar_run_self_test() -> Val {
         let pids = xar_st_spawn_workers(self_(), self_exe, td, 6, None);
         let (rem, pend, active) = xar_st_dispatch_init(pids, order, 0, HashMap::new());
         let rmap = xar_st_pool_loop(rem, pend, 6, HashMap::new(), active);
-        let (all_ok, nskip) = xar_st_collect(1, 45, td, rmap, true, 0);
+        let (all_ok, nskip) = xar_st_collect(1, 48, td, rmap, true, 0);
         let ms = xar_format_ms((sys_time_ns() - t0));
-        print(concat("SUMMARY: ", (if al_truthy(all_ok) { "all checks PASS" } else { "FAIL present" }), "; SKIP=", nskip.to_string(), " optional-tool checks skipped (not counted as PASS)"));
+        print(concat("SUMMARY: ", (if al_truthy(&(all_ok)) { "all checks PASS" } else { "FAIL present" }), "; SKIP=", nskip.to_string(), " optional-tool checks skipped (not counted as PASS)"));
         xar_rm_temp_dir(td);
-        print(concat("SELF-TEST ", (if al_truthy(all_ok) { "ALL PASSED" } else { "FAILED" }), " in ", ms, " ms"));
-        if al_truthy(all_ok) {
+        print(concat("SELF-TEST ", (if al_truthy(&(all_ok)) { "ALL PASSED" } else { "FAILED" }), " in ", ms, " ms"));
+        if al_truthy(&(all_ok)) {
             0
         } else {
             1

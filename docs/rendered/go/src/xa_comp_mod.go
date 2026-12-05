@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1103 fns, 0 structs | 125 effectful]
+// [Alien pure view (go) | 1111 fns, 0 structs | 125 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 package alien
 
@@ -5861,6 +5861,120 @@ func xaTrmImplFormP(f any) any {
 	return (pairp(f) && symbolp(alHead(f)) && alEqual(stringDowncase(alStr(alHead(f))), "impl"))
 }
 
+// Test whether an `(impl ...)` block is the Wave-T11 parameterized spelling `(impl ((a Ord)) (Ord (list a)) ...)`,
+// whose first form is a constraint list rather than the `(Trait Type)` header: a constraint list's first entry is
+// itself a pair `(a Ord)`, while an unparameterized header `(Ord i64)` starts with the bare trait symbol.
+func xaTrmImplConstrainedP(f any) any {
+	return (pairp(f) && pairp(alTail(f)) && pairp(nth(1, f)) && pairp(alHead(nth(1, f))))
+}
+
+// The `(Trait Type)` header form of an `(impl ...)` block, skipping a Wave-T11 leading constraint list, or nil
+// when the block carries none.
+func xaTrmImplHdrForm(f any) any {
+	if alTruthy(xaTrmImplConstrainedP(f)) {
+		if pairp(alTail(alTail(f))) {
+			return nth(2, f)
+		} else {
+			return nil
+		}
+	} else if pairp(alTail(f)) {
+		return nth(1, f)
+	} else {
+		return nil
+	}
+}
+
+// The method forms of an `(impl ...)` block, skipping its header and any Wave-T11 leading constraint list, so a
+// parameterized impl lowers exactly the same methods an unparameterized one does.
+func xaTrmImplMethodForms(f any) any {
+	if alTruthy(xaTrmImplConstrainedP(f)) {
+		if pairp(alTail(alTail(f))) {
+			return alTail(alTail(alTail(f)))
+		} else {
+			return nil
+		}
+	} else if pairp(alTail(f)) {
+		return alTail(alTail(f))
+	} else {
+		return nil
+	}
+}
+
+// Test whether a trait body entry is the Wave-T11 `:super` keyword introducing a supertrait specification.
+func xaTrmSuperKwP(x any) any {
+	return (symbolp(x) && (!(x == nil)) && alEqual(stringDowncase(alStr(x)), ":super"))
+}
+
+// Trait body entries with every `:super <spec>` pair removed, so method collection never reads a supertrait
+// specification as a method signature.
+func xaTrmTraitMembers(ms any, acc any) any {
+	if (pairp(ms) == nil) {
+		return reverse(acc)
+	} else if alTruthy(xaTrmSuperKwP(alHead(ms))) {
+		return xaTrmTraitMembers(
+			func() any { if pairp(alTail(ms)) { return alTail(alTail(ms)) }; return nil }(),
+			acc,
+		)
+	} else {
+		return xaTrmTraitMembers(alTail(ms), alCons(alHead(ms), acc))
+	}
+}
+
+// Supertrait names declared by the `:super <spec>` entries of a trait body (`(Eq a)` contributes `eq`), which a
+// sibling unit using the trait needs the interface of just as much as the trait's own name.
+func xaTrmTraitSuperNames(ms any, acc any) any {
+	if (pairp(ms) == nil) {
+		return acc
+	} else if alTruthy(xaTrmSuperKwP(alHead(ms))) {
+		sp := func() any { if pairp(alTail(ms)) { return nth(1, ms) }; return nil }()
+		sn := func() any {
+			if (symbolp(sp) && (!(sp == nil))) {
+				return sp
+			} else if (pairp(sp) && symbolp(alHead(sp)) && (!(alHead(sp) == nil))) {
+				return alHead(sp)
+			} else {
+				return nil
+			}
+		}()
+		return xaTrmTraitSuperNames(
+			func() any { if pairp(alTail(ms)) { return alTail(alTail(ms)) }; return nil }(),
+			func() any { if (sn == nil) { return acc }; return alCons(stringDowncase(alStr(sn)), acc) }(),
+		)
+	} else {
+		return xaTrmTraitSuperNames(alTail(ms), acc)
+	}
+}
+
+// The method name one trait body entry introduces: a bare signature `(cmp ((x a)) -> i64)` or generic
+// `((cmp b) ...)` names it directly, and a Wave-T11 default method `(def lt ((x a)) -> bool ...)` names it
+// through its definition header, never through the `def` keyword itself. A trait body may not use the private
+// `def-` or `defun-local` heads (`xa-tr-trait-def-head-p`), so such an entry is not read as a default method
+// here either: the trait validator rejects the whole declaration.
+func xaTrmTraitMemberName(m any) any {
+	if (pairp(m) == nil) {
+		return nil
+	} else if (symbolp(alHead(m)) == nil) {
+		if (pairp(alHead(m)) && symbolp(alHead(alHead(m))) && (!(alHead(alHead(m)) == nil))) {
+			return alHead(alHead(m))
+		} else {
+			return nil
+		}
+	} else if (alHead(m) == nil) {
+		return nil
+	} else if (alTruthy(xaTrTraitDefHeadP(stringDowncase(alStr(alHead(m))))) && pairp(alTail(m))) {
+		h := nth(1, m)
+		if (symbolp(h) && (!(h == nil))) {
+			return h
+		} else if (pairp(h) && symbolp(alHead(h)) && (!(alHead(h) == nil))) {
+			return alHead(h)
+		} else {
+			return nil
+		}
+	} else {
+		return alHead(m)
+	}
+}
+
 // Build the lowered global name `__xat_impl_<trait>_<type>_<method>` of one impl method: exactly the name Pass A
 // gives the helper (`xa-tr-impl-name`, z-encoded components), so the interface stub a sibling unit links against
 // is the very symbol the unit defines and the `__xa_impl_meta` record names.
@@ -5875,10 +5989,11 @@ func xaTrmImplFnP(nm any) any {
 }
 
 // Lowercased `(trait . type)` names of an `(impl (Ord i64) ...)` header, or nil when the header is malformed;
-// a parameterized impl type `(list a)` contributes its head name, exactly as the lowering contract spells it.
+// a parameterized impl type `(list a)` contributes its head name, exactly as the lowering contract spells it,
+// and a Wave-T11 leading constraint list `((a Ord))` is skipped before the header is read.
 func xaTrmImplHead(f any) any {
-	if (pairp(f) && pairp(alTail(f)) && pairp(nth(1, f)) && pairp(alTail(nth(1, f)))) {
-		h := nth(1, f)
+	h := xaTrmImplHdrForm(f)
+	if (pairp(h) && pairp(alTail(h))) {
 		tr := alHead(h)
 		ty0 := nth(1, h)
 		ty := func() any { if pairp(ty0) { return alHead(ty0) }; return ty0 }()
@@ -5945,7 +6060,7 @@ func xaTrmLowerImpls(forms any, acc any) any {
 					if (hd == nil) {
 						return acc
 					} else {
-						return xaRevPrepend(xaTrmLowerImplMethods(alTail(alTail(f)), alHead(hd), alTail(hd), nil), acc)
+						return xaRevPrepend(xaTrmLowerImplMethods(xaTrmImplMethodForms(f), alHead(hd), alTail(hd), nil), acc)
 					}
 				} else {
 					return acc
@@ -5955,32 +6070,30 @@ func xaTrmLowerImpls(forms any, acc any) any {
 	}
 }
 
-// Collect the method names a `(trait ...)` declaration introduces, so they become interface triggers.
+// Collect the method names a `(trait ...)` declaration introduces, so they become interface triggers. Wave-T11
+// `:super <spec>` entries contribute no method, and a default `(def lt ...)` method contributes `lt`.
 func xaTrmTraitMethodNames(ms any, acc any) any {
+	mems := xaTrmTraitMembers(ms, nil)
+	return xaTrmTraitMethodNamesLoop(mems, acc)
+}
+
+// Fold the method names of already `:super`-filtered trait body entries onto `acc`.
+func xaTrmTraitMethodNamesLoop(ms any, acc any) any {
 	if (pairp(ms) == nil) {
 		return acc
 	} else {
-		m := alHead(ms)
-		mh := func() any { if pairp(m) { return alHead(m) }; return nil }()
-		nm := func() any {
-			if (symbolp(mh) && (!(mh == nil))) {
-				return mh
-			} else if (pairp(mh) && symbolp(alHead(mh)) && (!(alHead(mh) == nil))) {
-				return alHead(mh)
-			} else {
-				return nil
-			}
-		}()
-		return xaTrmTraitMethodNames(
+		nm := xaTrmTraitMemberName(alHead(ms))
+		return xaTrmTraitMethodNamesLoop(
 			alTail(ms),
 			func() any { if (nm == nil) { return acc }; return alCons(stringDowncase(alStr(nm)), acc) }(),
 		)
 	}
 }
 
-// Collect XIF1 trigger names from every `(trait ...)` and `(impl ...)` form of a unit: the trait name, each trait
-// method name and each impl's trait and type name, so a sibling unit that mentions any of them pulls this
-// module's interface and its lowered impl signatures.
+// Collect XIF1 trigger names from every `(trait ...)` and `(impl ...)` form of a unit: the trait name, each
+// Wave-T11 `:super` supertrait name, each trait method name (default methods included) and each impl's trait
+// and type name, so a sibling unit that mentions any of them pulls this module's interface and its lowered
+// impl signatures.
 func xaTrmFormTriggers(forms any, acc any) any {
 	if (pairp(forms) == nil) {
 		return acc
@@ -5998,7 +6111,8 @@ func xaTrmFormTriggers(forms any, acc any) any {
 				}
 			}()
 			acc1 := func() any { if (tn == nil) { return acc }; return alCons(stringDowncase(alStr(tn)), acc) }()
-			return xaTrmFormTriggers(alTail(forms), xaTrmTraitMethodNames(alTail(alTail(f)), acc1))
+			acc2 := xaTrmTraitSuperNames(alTail(alTail(f)), acc1)
+			return xaTrmFormTriggers(alTail(forms), xaTrmTraitMethodNames(alTail(alTail(f)), acc2))
 		} else if alTruthy(xaTrmImplFormP(f)) {
 			hd := xaTrmImplHead(f)
 			return xaTrmFormTriggers(

@@ -5,6 +5,14 @@
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
 // al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
+impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
+impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
+impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
+macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
+alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
+fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// TCP port number used for local loopback actor node communication.
@@ -94,12 +102,12 @@ fn ast_bounded_p(form: Val, max_nodes: i64, max_depth: i64) -> bool {
 /// so malformed requests are dropped before reaching the JIT sandbox.
 // local
 fn valid_req_fields_p(reply_pid: Val, reply_port: Val, code: Val, fn_name: Val) -> bool {
-    if al_truthy(pidp(reply_pid)) {
+    if al_truthy(&(pidp(reply_pid))) {
         if numberp(reply_port) {
             if (reply_port >= 1024) {
                 if (reply_port <= 65535) {
                     if pairp(code) {
-                        if al_truthy(ast_bounded_p(code, 4096, 64)) {
+                        if al_truthy(&(ast_bounded_p(code, 4096, 64))) {
                             (stringp(fn_name) && ((fn_name.len() > 0) && (fn_name.len() <= 128)))
                         } else {
                             None
@@ -157,7 +165,7 @@ pub fn srv_loop() -> Val {
                 JitMsg::JitBye => {
                     sym("bye")
                 }
-                JitMsg::JitReq(reply_pid, reply_port, code, fn_name, payload) if al_truthy(valid_req_fields_p(reply_pid, reply_port, code, fn_name)) => {
+                JitMsg::JitReq(reply_pid, reply_port, code, fn_name, payload) if al_truthy(&(valid_req_fields_p(reply_pid, reply_port, code, fn_name))) => {
                     let sb_res = xa_jit_sandbox(code, fn_name, vec![payload], "none", 1048576, 100000);
                     let jit_ans = if (vecp(sb_res) && al_eq(al_at(sb_res, 0), sym("ok"))) {
                         al_at(sb_res, 1)
@@ -208,7 +216,7 @@ pub fn run_client(srv_port: Port, cli_port: Port) -> Vec<Val> {
     ];
     let m: PayloadMap = HashMap::from([
         (sym("kind"), sym("shipped-ast")),
-        (sym("n"), bigint("1000000000000000000000000000000")),
+        (sym("n"), 1000000000000000000000000000000i128),
         (sym("v"), vec![10, 20, 30, 40])
     ]);
     let _s = send(remote_main, JitMsg::JitReq(self_(), cli_port, code, "agent-task", m));

@@ -216,8 +216,8 @@ xa_cli_main() ->
                 true -> xar_err(("invalid --st-case index: " ++ Sidx));
                 false ->
                     Idx = al_int(Sidx),
-                    case ((Idx < 1) orelse (Idx > 45)) of
-                        true -> xar_err(("invalid --st-case index (expected 1..45): " ++ Sidx));
+                    case ((Idx < 1) orelse (Idx > 48)) of
+                        true -> xar_err(("invalid --st-case index (expected 1..48): " ++ Sidx));
                         false -> case al_truthy(xar_st_run_one(Idx, al_nth(2, Args))) of
                             true -> 0;
                             false -> 1

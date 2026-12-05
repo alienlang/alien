@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 657 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 684 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_typ_mk_zeros/2, xa_typ_last_expr/1, xa_typ_join2/2, xa_typ_quote_type/1, xa_typ_f64_push_tests/3, xa_typ_f64_test_vars/5, xa_typ_f64_refine/2, xa_struct_match_test_pair/1, xa_typ_struct_match_always_true_p/3, xa_typ_f64_test_env/4, xa_typ_env_get/2, xa_typ_env_bind_params/3, xa_gtyp_f64_refine/3, xa_gtyp_struct_match_always_true_p/4, xa_gtyp_f64_test_env/5, xa_typ_env_shadow/2, xa_typ_scan_mset_loop/2, xa_typ_cond_catch_all_p/3, xa_typ_never_nil_p/1, xa_typ_never_nil_all_p/1, xa_typ_cond_local_never_nil_p/4, xa_typ_cond_exprs/5, xa_typ_case_exprs/3, xa_typ_st_field/3, xa_typ_vec_struct_spec/3, xa_typ_vec_adt_spec/3, xa_typ_nullary_adt_literal/3, xa_typ_vec_chk_step/7, xa_typ_eval_vec/5, xa_typ_stypes_rec/2, xa_typ_vecset_struct/5, xa_typ_body_is_raw_i64_ref_p/1, xa_typ_body_is_raw_i64_ctor_p/1, xa_typ_stypes_has_ri64_ref_p/3, xa_typ_stypes_has_ri64_ctor_p/3, xa_typ_fn_is_raw_i64_p/3, xa_typ_st_field_for/3, xa_typ_eval_fn_ret/3, xa_typ_eval_call/5, xa_typ_eval_let/5, xa_typ_eval/4, xa_typ_cont/3, xa_typ_infer_val/3, xa_typ_merge_fp_flags/3, xa_typ_has_one_p/1, xa_typ_enrich_ptypes/3, xa_typ_flags_to_ptypes/2, xa_typ_sync_fix_loop/4, xa_typ_build_msets/3, xa_typ_infer_round/5, xa_typ_builtin_vec3_arg/3, xa_strbuf_update_p/2, xa_typ_builtin_arg_type/3, xa_typ_chk_push_seq/4, xa_typ_chk_let_bnds/5, xa_typ_chk_letstar_bnds/4, xa_typ_chk_test_only/4, xa_typ_chk_cond_cls/6, xa_typ_chk_case_cls/5, xa_typ_chk_push_all0/3, xa_typ_opt_defer_p/3, xa_typ_opt_like_p/1, xa_typ_chk_fn_args/5, xa_typ_non_num_p/1, xa_typ_non_num_all_p/1, xa_typ_non_pair_p/1, xa_typ_non_pair_all_p/1, xa_typ_unwrap_opt_str/1, xa_typ_null_else_env/3, xa_typ_pairp_env_loop/3, xa_typ_chk_bi_args/6, xa_typ_chk_ret/4, xa_typ_chk_call/7, xa_typ_chk_setq/5, xa_typ_chk_short_circuit/5, xa_typ_chk_loop/2, xa_gtyp_norm_base/1, xa_gtyp_mk_opt_k/2, xa_gtyp_mk_opt/1, xa_gtyp_or_member_p/2, xa_gtyp_or_add/2, xa_gtyp_or_add_list/2, xa_gtyp_mk_or_fin/2, xa_gtyp_or_lim/0, xa_gtyp_mk_or/1, xa_gtyp_or_nil_ok_p/1, xa_gtyp_or_non_vec_p/1, xa_gtyp_no_len_p/1, xa_gtyp_or_non_len_p/1, xa_gtyp_or_non_idx_p/1, xa_gtyp_or_p/1, xa_gtyp_mk_fn/3, xa_gtyp_fn_eff/1, xa_gtyp_fmt_eff_items/3, xa_gtyp_fmt_eff_join/2, xa_gtyp_fmt_eff/1, xa_gtyp_eff_term/2, xa_gtyp_eff_var_mem_p/2, xa_gtyp_eff_add_uniq/2, xa_gtyp_subst_eff/2, xa_gtyp_subst_eff_loop/4, xa_gtyp_chk_eff_var_name/1, xa_gtyp_chk_eff_var_names/1, xa_gtyp_kind_err/4, xa_gtyp_chk_targ_kinds/3, xa_gtyp_raw_eval/4, xa_gtyp_raw_cont/4, xa_gtyp_skolem_tmap/2, xa_gtyp_raw_list/4, xa_gtyp_bind_tmap/3, xa_gtyp_fresh_tmap_loop/4, xa_gtyp_variant_bottom/3, xa_gtyp_variant_tmap/3, xa_gtyp_fresh_from_list/3, xa_gtyp_uvs_from_tmap/3, xa_gtyp_uv_key/1, xa_gtyp_deref/2, xa_gtyp_size_lim/0, xa_gtyp_size_chk/2, xa_gtyp_work_lim/1, xa_gtyp_size_n/4, xa_gtyp_make_state/9, xa_gtyp_charge/3, xa_gtyp_resolve_eval/3, xa_gtyp_resolve_ev/4, xa_gtyp_resolve_cont/4, xa_gtyp_resolve_list/3, xa_gtyp_fmt_eval/3, xa_gtyp_fmt_eval_n/4, xa_gtyp_fmt_cont_n/4, xa_gtyp_occurs_p/3, xa_gtyp_occurs_n/4, xa_gtyp_push_pairs/3, xa_gtyp_gradual_compat_p/2, xa_gtyp_het_compat_str_p/2, xa_gtyp_het_compat_g_p/3, xa_gtyp_mk_het_list/2, xa_gtyp_het_distinct/4, xa_gtyp_het_closed_p/3, xa_gtyp_het_list_elems_p/1, xa_gtyp_or_elem_type_p/2, xa_gtyp_het_or_elem_p/3, xa_gtyp_het_list_join/3, xa_gtyp_het_elems/1, xa_gtyp_evars_subset_p/2, xa_gtyp_evars_has_euv_p/1, xa_gtyp_eff_sub_p/2, xa_gtyp_eff_definite_p/1, xa_gtyp_eff_claim_p/3, xa_gtyp_claim_push_pol/3, xa_gtyp_claim_push_g/6, xa_gtyp_eff_claim_pol_p/3, xa_gtyp_eff_cast_bad_p/2, xa_gtyp_claim_bot_p/2, xa_gtyp_bot_pos_loop/4, xa_gtyp_rigid_key_p/2, xa_gtyp_rigid_mark/2, xa_gtyp_flex_bot_key/2, xa_gtyp_eff_erase_args_bad_p/5, xa_gtyp_eff_erase_bad_p/2, xa_gtyp_absorb_unk_deep/2, xa_gtyp_absorb_deep_loop/3, xa_gtyp_claim_nom_name/1, xa_gtyp_nom_claim_p/2, xa_gtyp_tp_marked_p/2, xa_gtyp_var_join/2, xa_gtyp_var_compose/2, xa_gtyp_tvar_init_list/2, xa_gtyp_tvar_decls/4, xa_gtyp_tvar_vmap_seed/3, xa_gtyp_tvar_vmap_read/3, xa_gtyp_tvar_push_pol/3, xa_gtyp_tvar_push_nom/4, xa_gtyp_tvar_all_inv/2, xa_gtyp_tvar_walk/5, xa_gtyp_tvar_pass/3, xa_gtyp_tvar_fix/2, xa_gtyp_tvar_noms/2, xa_gtyp_with_tvar_noms/2, xa_gtyp_with_claim_noms/2, xa_gtyp_claim_noms/2, xa_gtyp_claim_decls/3, xa_gtyp_claim_tmap/2, xa_gtyp_claim_fix/3, xa_gtyp_claim_pass/5, xa_gtyp_eff_tp_bound/4, xa_gtyp_tp_out_filter/4, xa_gtyp_inf_ret_tp_out_p/2, xa_gtyp_res_tp_out_p/3, xa_gtyp_raw_pol_push/3, xa_gtyp_raw_pol_flip/1, xa_gtyp_raw_tp_out_p/3, xa_gtyp_str_list_in_avl_p/2, xa_gtyp_eff_tp_recheck/6, xa_gtyp_eff_tp_chk_call/5, xa_gtyp_eff_tp_note_ref/5, xa_gtyp_eff_tp_drain/2, xa_gtyp_eff_tp_drain_loop/3, xa_gtyp_eff_refs_ge/4, xa_gtyp_has_uv_ge_deep_p/4, xa_gtyp_tmap_vals/3, xa_gtyp_eff_remap_refs/4, xa_gtyp_eff_remap_tmap/5, xa_gtyp_uv_rename/3, xa_gtyp_uv_ren_subst/5, xa_gtyp_push_one_to_all/3, xa_gtyp_push_all_to_one/3, xa_gtyp_vec_tp_p/1, xa_gtyp_vec_any_p/2, xa_gtyp_has_vec_tp_p/1, xa_gtyp_strip_vec_tp_ev/2, xa_gtyp_strip_vec_tp_cont/2, xa_gtyp_strip_vec_tp/1, xa_gtyp_unify_vn/5, xa_gtyp_vec_lit_len/1, xa_gtyp_unify_loop/2, xa_gtyp_unify_loop_n/3, xa_gtyp_unify_het_slots/5, xa_gtyp_unify_lit_slots/6, xa_gtyp_rigid_raw_p/2, xa_gtyp_bot_sink_bad_p/3, xa_gtyp_bot_sinks_bad_p/3, xa_gtyp_bot_sink_loop/4, xa_gtyp_unify_or_some/4, xa_gtyp_unify_or_all/4, xa_gtyp_unify_or_every/4, xa_gtyp_or_subset_p/2, xa_gtyp_or_set_eq_p/2, xa_gtyp_open_uv_p/1, xa_gtyp_init_dyn/3, xa_gtyp_subst_strict_p/1, xa_gtyp_eff_opaque_atom_ok_p/1, xa_gtyp_eff_opaque_builtin_g_p/1, xa_gtyp_tparams_has_eff_p/1, xa_gtyp_eff_opaque_tmap/2, xa_gtyp_eff_opaque_nom_expand/6, xa_gtyp_eff_opaque_p/5, xa_gtyp_gradual_union_ok_p/3, xa_gtyp_inv_arg_ok_p/3, xa_gtyp_cov_arg_ok_p/3, xa_gtyp_eff_eq_p/2, xa_gtyp_inv_eq_loop/2, xa_gtyp_inv_mode/1, xa_gtyp_inv_mode_at/4, xa_gtyp_inv_arg_mode_ok_p/4, xa_gtyp_inv_args_ok_p/6, xa_gtyp_push_g_args/7, xa_gtyp_needs_recheck_p/6, xa_gtyp_inv_recheck_push/6, xa_gtyp_any_open_uv_p/2, xa_gtyp_args_split_p/6, xa_gtyp_pid_split_p/3, xa_gtyp_unify_one/3, xa_gtyp_compat_one/3, xa_gtyp_lit_bot_p/1, xa_gtyp_lit_bot_loop/2, xa_gtyp_has_bot_p/2, xa_gtyp_has_bot_loop/4, xa_gtyp_bot_fill/3, xa_gtyp_bot_narrow/3, xa_gtyp_bot_fill_ev/6, xa_gtyp_bot_fill_cont/5, xa_gtyp_bot_fill_align/3, xa_gtyp_bot_fill_same_head/3, xa_gtyp_bot_fill_or_member/4, xa_gtyp_bot_fill_alits/2, xa_gtyp_bot_fill_hlits/2, xa_gtyp_bot_exp/3, xa_gtyp_bot_keep/3, xa_gtyp_bot_keep_slots/6, xa_gtyp_uv_chain_end/2, xa_gtyp_bot_rebind_p/4, xa_gtyp_bot_rebind_push/5, xa_gtyp_het_vec_slots_p/1, xa_gtyp_join_eff/2, xa_gtyp_join_nil_with/2, xa_gtyp_param_sub_p/3, xa_gtyp_meet_list_pair/3, xa_gtyp_list_pair_shapes_p/2, xa_gtyp_meet_pair_fit/3, xa_gtyp_meet_param_list/4, xa_gtyp_vn_wide/1, xa_gtyp_join_vn/3, xa_gtyp_join_vn_other_elem/1, xa_gtyp_join_vn_one/3, xa_gtyp_vn_unindex/1, xa_gtyp_join_eval/6, xa_gtyp_join_cont/5, xa_gtyp_join2/3, xa_gtyp_join2_strict/4, xa_gtyp_env_rebind/4, xa_gtyp_env_put/3, xa_gtyp_env_put_alias/6, xa_gtyp_refine_alias_chain/6, xa_gtyp_env_bind_params/3, xa_gtyp_adt_of_tag_p/2, xa_gtyp_adt_tag_other_safe_p/1, xa_gtyp_adt_tag_member_loop/4, xa_gtyp_adt_tag_member/4, xa_gtyp_refine_adt_var/5, xa_gtyp_unshadowed_bi_p/3, xa_gtyp_tag_eq_pair/3, xa_gtyp_fn_arity_pos_p/2, xa_gtyp_builtin_head_p/3, xa_gtyp_member_kind/1, xa_gtyp_pred_kind_must_p/2, xa_gtyp_pred_kind_may_p/2, xa_gtyp_or_filter_may/3, xa_gtyp_or_filter_keep/3, xa_gtyp_narrow_or_pred/4, xa_gtyp_sp_member_must_p/2, xa_gtyp_sp_member_may_p/3, xa_gtyp_struct_boxed_p/2, xa_gtyp_or_filter_sp_may/4, xa_gtyp_or_filter_sp_keep/3, xa_gtyp_narrow_or_sp/5, xa_gtyp_narrow_struct_type/6, xa_gtyp_narrow_scalar_ok_p/2, xa_gtyp_vn_pred_match_p/2, xa_gtyp_narrow_pred_bn_p/1, xa_gtyp_narrow_pred_type/3, xa_gtyp_gen_pred_p/4, xa_gtyp_narrow_push/3, xa_gtyp_narrow_env_loop/4, xa_gtyp_if_then_env/4, xa_gtyp_if_else_env/4, xa_gtyp_case_arm_env/5, xa_gtyp_has_noncov_pos_p/5, xa_gtyp_inv_container_p/2, xa_gtyp_arg_pairs_fit/4, xa_gtyp_nth_front/2, xa_gtyp_nth_front_loop/3, xa_gtyp_chk_arg_pairs/5, xa_gtyp_chk_arg_pairs_raise/5, xa_gtyp_lit_ctor_expr_p/3, xa_gtyp_lit_elems_fit/3, xa_gtyp_lit_fit/6, xa_gtyp_lit_args/7, xa_gtyp_lam_arg_provisional/4, xa_gtyp_chk_bi_args/6, xa_gtyp_is_list_like_p/1, xa_gtyp_is_vec_like_p/1, xa_gtyp_join_list_loop/4, xa_gtyp_typed_pids_p/1, xa_gtyp_typed_pid_all_p/1, xa_gtyp_join_list/2, xa_gtyp_eval_vec_elems/2, xa_gtyp_erase_unbound_uvs/3, xa_gtyp_vec_fields_fit_loop/3, xa_gtyp_vec_fields_fit_p/3, xa_gtyp_eval_vec/5, xa_gtyp_eval_vecref_prim/2, xa_gtyp_put_inferred_map/4, xa_gtyp_is_pvec_type_p/1, xa_gtyp_packed_vec_str_p/1, xa_gtyp_scalar_str_p/1, xa_gtyp_vecn_decl_idx/2, xa_gtyp_chk_vecn_idx/4, xa_gtyp_packed_bi_kind/2, xa_gtyp_packed_kind_or_nil/1, xa_gtyp_packed_fromlist_kind/2, xa_gtyp_packed_keeplen_kind/2, xa_gtyp_packed_bi_p/2, xa_gtyp_lit_list_len/3, xa_gtyp_eval_packed_vecn/7, xa_gtyp_eval_packed_vecn_ext/7, xa_gtyp_type_has_eff_p/1, xa_gtyp_eff_nonempty_p/1, xa_gtyp_adt_slot_types/5, xa_gtyp_adt_slot_type/4, xa_gtyp_nonvec_known_p/1, xa_gtyp_nolen_known_p/1, xa_gtyp_noidx_known_p/1, xa_gtyp_gen_ctx_p/1, xa_gtyp_eval_vecref/6, xa_gtyp_eval_vecset_struct/9, xa_gtyp_slot_strict_fit_p/2, xa_gtyp_fits_all_slots/3, xa_gtyp_eval_vecset/5, xa_gtyp_quote_atom_type/1, xa_gtyp_quote_flat_list/4, xa_gtyp_quote_add_hds/4, xa_gtyp_quote_join1/4, xa_gtyp_quote_eval/3, xa_gtyp_quote_add_hds_raw/4, xa_gtyp_quote_close_hds/2, xa_gtyp_quote_cont/3, xa_gtyp_all_nil_p/1, xa_gtyp_rawsig_untyped_p/1, xa_gtyp_own_uv_or_nil/2, xa_gtyp_eval_append_loop/3, xa_gtyp_eval_append/2, xa_gtyp_non_pair_loop/1, xa_gtyp_non_pair_any_p/1, xa_gtyp_non_pair_p/1, xa_gtyp_unwrap_opt_loop/3, xa_gtyp_opt_res/3, xa_gtyp_non_num_loop/1, xa_gtyp_non_num_all_p/1, xa_gtyp_non_num_p/1, xa_gtyp_chk_num_args/4, xa_gtyp_num_res_type/3, xa_gtyp_std_poly_p/1, xa_gtyp_getor_elem_any_p/4, xa_gtyp_chk_getor_def/6, xa_gtyp_tuple_getor_slot/5, xa_gtyp_eval_std_poly/6, xa_gtyp_lit_nil_p/1, xa_gtyp_all_pid_p/1, xa_gtyp_send_or_msg/4, xa_gtyp_eval_bi_poly/6, xa_gtyp_norm_list/2, xa_rest_fix_loop/4, xa_rest_fix_ptypes/3, xa_gtyp_fresh_uvs_cont/5, xa_gtyp_fresh_uvs_eval/5, xa_gtyp_inst_poly_cont/5, xa_gtyp_inst_poly_eval/5, xa_gtyp_has_uv_ge_p/3, xa_gtyp_curfn_untyped_p/1, xa_gtyp_widen_inf_opt_one/1, xa_gtyp_widen_inf_opt_list/2, xa_gtyp_widen_inf_opt/1, xa_gtyp_bind_val_type/6, xa_gtyp_env_lookup_inst/2, xa_gtyp_any_concrete_p/2, xa_gtyp_fn_has_concrete_p/2, xa_gtyp_fhit_untyped_p/1, xa_gtyp_all_zero_p/1, xa_gtyp_mk_nils/2, xa_gtyp_bi_arg_types/4, xa_gtyp_primary_type/2, xa_gtyp_primary_list_need_p/2, xa_gtyp_primary_list/3, xa_gtyp_primary_list_loop/3, xa_gtyp_fn_cap_eff/2, xa_gtyp_inst_eff_vars/3, xa_gtyp_evars_any_in_p/2, xa_gtyp_subst_eff_vars_loop/7, xa_gtyp_evars_minus/3, xa_gtyp_eff_subst_one/5, xa_gtyp_rw_eff_eval/5, xa_gtyp_rw_eff_cont/5, xa_gtyp_rw_eff_list/5, xa_gtyp_bind_eff_evars_k/5, xa_gtyp_chk_eff_invariant/4, xa_gtyp_bind_eff_inv_unk/3, xa_gtyp_bind_eff_evars/4, xa_gtyp_push_type_pairs/3, xa_gtyp_push_eff_pairs/4, xa_gtyp_push_eff_one_to_all/4, xa_gtyp_push_eff_all_to_one/4, xa_gtyp_eff_or_shape_p/2, xa_gtyp_push_eff_or/4, xa_gtyp_push_eff_or_ors/4, xa_gtyp_eff_vec_elems/1, xa_gtyp_eff_seq_tag_p/1, xa_gtyp_bind_eff_mark/4, xa_gtyp_tag_inv_list/3, xa_gtyp_tag_inv_g/7, xa_gtyp_push_eff_g_pairs/8, xa_gtyp_type_evars_split/4, xa_gtyp_bind_eff_unknown_pair/6, xa_gtyp_reconcile_eff_maps/3, xa_gtyp_ret_only_evars/2, xa_gtyp_ret_only_eff/4, xa_gtyp_bind_ro_loop/3, xa_gtyp_bind_ret_only/5, xa_gtyp_ret_only_tmap/4, xa_gtyp_ro_tmap_loop/3, xa_gtyp_eff_at_unknown_p/2, xa_gtyp_bind_eff_work/5, xa_gtyp_inst_eff_ptypes/3, xa_gtyp_unwrap_poly/1, xa_gtyp_lam_eff_ho_arg/8, xa_gtyp_rawt_has_evar_p/2, xa_gtyp_rawps_cover_efdecl_p/2, xa_gtyp_lam_eff_push_one_to_all/3, xa_gtyp_lam_eff_push_progn/3, xa_gtyp_lam_eff_ty_fold/5, xa_gtyp_lam_eff_poly_work/9, xa_gtyp_lam_eff_poly_args/10, xa_gtyp_lam_eff_par_vec/8, xa_gtyp_lam_eff_loop/6, xa_gtyp_lam_eff_body/4, xa_gtyp_validate_body_type/2, xa_gtyp_validate_binder_type/2, xa_gtyp_alloc_lam_params/6, xa_gtyp_bind_lam_expected/5, xa_gtyp_bind_mvlet_slots/5, xa_gtyp_bind_mvlet_any/5, xa_gtyp_bind_mvlet/5, xa_gtyp_raw_signature/2, xa_gtyp_fn_ref_type/3, xa_gtyp_chk_call_eff_allowed/3, xa_gtyp_scope_evars/1, xa_gtyp_call_fn_type/7, xa_gtyp_count_uv/4, xa_gtyp_clean_orphan_uvs/5, xa_gtyp_first_untyped_param/1, xa_gtyp_first_unconcrete_param/3, xa_gtyp_unwrap_opt/2, xa_gtyp_chk_strict_lam_args/4, xa_gtyp_refine_lambda_args/7, xa_gtyp_chk_worker_pure/4, xa_gtyp_chk_worker_eff/3, xa_gtyp_chk_workers_pure/4, xa_gtyp_apply_vec_elem/5, xa_gtyp_get_claim_val/2, xa_gtyp_chk_pure_ho_args/4, xa_gtyp_chk_pure_ho_idxs/5, xa_gtyp_chk_apply_claims/6, xa_gtyp_chk_claim_arg/4, xa_gtyp_chk_apply_rest_claims/6, xa_gtyp_chk_apply_lit_claims/5, xa_gtyp_chk_apply_same_claims/4, xa_gtyp_chk_apply_each_claim/4, xa_gtyp_chk_apply_sinks/4, xa_gtyp_chk_apply_hard_loop/4, xa_gtyp_apply_soft_loop/4, xa_gtyp_eval_ho_bi/7, xa_gtyp_apply_call/7, xa_gtyp_collect_uvs_loop/2, xa_gtyp_erase_uvset_eval/3, xa_gtyp_erase_uvset_cont/3, xa_gtyp_occ_bot_loop/4, xa_gtyp_occ_unknown/2, xa_gtyp_bot_qs/4, xa_gtyp_marker_tmap/2, xa_gtyp_tmap_names/1, xa_gtyp_fn_tparam_set/2, xa_gtyp_probe_body/9, xa_gtyp_tmap_merge/3, xa_gtyp_pres_qs/12, xa_gtyp_flags_round/9, xa_gtyp_flags_fix/9, xa_gtyp_flags_clear/2, xa_gtyp_flags_seed/2, xa_gtyp_flag_cands/6, xa_gtyp_flag_cands_idx/7, xa_gtyp_call_ret_tmap/6, xa_gtyp_call_ret_bot/2, xa_gtyp_call_ret_pres/5, xa_gtyp_erase_call_uvs/2, xa_gtyp_par_vec_slots/3, xa_gtyp_vecset_strict_exps/3, xa_gtyp_gen_union_all_err_p/1, xa_gtyp_gen_union_has_vals_p/1, xa_gtyp_gen_union_join_vals/3, xa_gtyp_gen_union_fits_p/3, xa_gtyp_gen_union_eval/5, xa_gtyp_gen_union_try/4, xa_gtyp_chk_bot_sinks/5, xa_gtyp_apply_call_val/6, xa_gtyp_push_case_items/6, xa_gtyp_case_has_def_p/2, xa_gtyp_never_nil_p/1, xa_gtyp_never_nil_all_p/1, xa_gtyp_cond_local_never_nil_p/4, xa_gtyp_eval_cond/8, xa_gtyp_join_cond_arms/7, xa_gtyp_push_pairs_env_loop/3, xa_gtyp_push_pairs_env/2, xa_gtyp_short_circuit_items/6, xa_gtyp_tail_lambda_p/1, xa_gtyp_last_elt/1, xa_gtyp_push_clause_tails/2, xa_gtyp_eval_discard_args/5, xa_gtyp_eval_uniq/5, xa_gtyp_try_atom_val/2, xa_gtyp_eval/5, xa_gtyp_cont/5, xa_gtyp_cont_at/5, xa_gtyp_chk_ret/5, xa_gtyp_chk_push_seq/4, xa_gtyp_chk_let_bnds/6, xa_gtyp_chk_test_only/4, xa_gtyp_chk_cond_cls/7, xa_gtyp_chk_push_tuple_elems/4, xa_gtyp_chk_case_cls/8, xa_gtyp_chk_push_any_list/3, xa_gtyp_chk_loop/3, xa_gtyp_fn_exp_p/2, xa_gtyp_chk_push_all/4, xa_gtyp_widened_p/1, xa_gtyp_alpha_eq_loop/3, xa_gtyp_stale_p/3, xa_gtyp_infer_round/16, xa_gtyp_infer_one/12, xa_gtyp_name_sym_set/3, xa_gtyp_body_callees/10, xa_gtyp_name_set/2, xa_gtyp_infer_names/5, xa_gtyp_infer_names_idx/4, xa_gtyp_call_graph/6, xa_gtyp_add_callers/3, xa_gtyp_rdeps_loop/3, xa_gtyp_name_set_exact/2, xa_gtyp_topo_loop/6, xa_gtyp_widen_deps/4, xa_gtyp_infer_fix/18, xa_gtyp_list_has_pair_p/1, xa_gtyp_chk_defuns/9, xa_gtyp_chk_defuns_idx/14, xa_gtyp_index_all/7, xa_gtyp_build_mono/7, xa_gtyp_build_ft2_norm/6, xa_gtyp_index_raws/3, xa_gtyp_check_mod_lim/7, xa_gtyp_infer_mod/9, xa_typ_chk_chunk_worker/1, xa_typ_chk_mk_tasks/6, xa_typ_chk_all_ok_p/3, xa_typ_chk_defuns_par/6, xa_typ_chk_defuns/5, xa_typ_st_has_only_ho_p/1, xa_typ_table_empty_p/1, xa_parse_uint_str/3, xa_inline_type_guard_base/3, xa_inline_type_guard_core/3, xa_inline_or_guard/4, xa_inline_norm_lam_type/3, xa_inline_type_guard_stmt/5, xa_wrap_lam_param_guards/4, xa_wrap_lam_mv_ret_loop/6, xa_lam_rt_tail_guard_kind/1, xa_wrap_lam_single_ret_guard/4, xa_wrap_lam_ret_guard/5, xa_strip_la_list/4, xa_strip_la_clauses/4, xa_strip_la_eval/4, xa_strip_la_cont/4, xa_rw_need_loop/4, xa_rw_need_push/3, xa_rw_need_step/5, xa_strip_la_need_expr/4, xa_strip_la_defuns/3, xa_strip_let_ann_mod/1, xa_strict_check_raw_type_loop/4, xa_strict_push_let_bnds/2, xa_strict_push_case_cls/2, xa_strict_push_cond_cls/2, xa_strict_check_body_loop/3, xa_strict_check_typed_binders/4, xa_strict_check_fn_params/4, xa_strict_check_fields/3, xa_strict_check_data_vars/3, xa_strict_check_user_types/2, xa_strict_check_user_taliases/2, xa_strict_check_defuns/3, xa_strict_check_mod/1, xa_infer_types_mod_opts/3, xa_typ_gtyp_run_or_defer/8, xa_infer_types_mod_core/4, xa_infer_types_mod/1, xa_xif_merge_extft_loop/2, xa_xif_merge_extft/2]).
+-export([xa_typ_mk_zeros/2, xa_typ_last_expr/1, xa_typ_join2/2, xa_typ_num_base_mono_p/1, xa_typ_num_res_mono/2, xa_typ_int_lit_type/1, xa_typ_quote_type/1, xa_typ_f64_push_tests/3, xa_typ_scalar_pred_target/1, xa_typ_f64_test_vars/5, xa_typ_pred_refine_one/2, xa_typ_f64_refine/2, xa_struct_match_test_pair/1, xa_typ_struct_match_always_true_p/3, xa_typ_f64_test_env/4, xa_typ_env_get/2, xa_typ_env_bind_params/3, xa_gtyp_f64_refine/3, xa_gtyp_struct_match_always_true_p/4, xa_gtyp_f64_test_env/5, xa_typ_env_shadow/2, xa_typ_scan_mset_loop/2, xa_typ_cond_catch_all_p/3, xa_typ_never_nil_p/1, xa_typ_never_nil_all_p/1, xa_typ_cond_local_never_nil_p/4, xa_typ_cond_exprs/5, xa_typ_case_exprs/3, xa_typ_st_field/3, xa_typ_vec_struct_spec/3, xa_typ_vec_adt_spec/3, xa_typ_nullary_adt_literal/3, xa_typ_vec_chk_step/7, xa_typ_eval_vec/5, xa_typ_stypes_rec/2, xa_typ_vecset_struct/5, xa_typ_body_is_raw_i64_ref_p/1, xa_typ_body_is_raw_i64_ctor_p/1, xa_typ_stypes_has_ri64_ref_p/3, xa_typ_stypes_has_ri64_ctor_p/3, xa_typ_fn_is_raw_i64_p/3, xa_typ_st_field_for/3, xa_typ_eval_fn_ret/3, xa_typ_eval_call/5, xa_typ_ann_num_name/2, xa_typ_ann_widen/2, xa_typ_eval_let/5, xa_typ_eval/4, xa_typ_cont/3, xa_typ_infer_val/3, xa_typ_merge_fp_flags/3, xa_typ_has_one_p/1, xa_typ_enrich_ptypes/3, xa_typ_flags_to_ptypes/2, xa_typ_sync_fix_loop/4, xa_typ_build_msets/3, xa_typ_infer_round/5, xa_typ_builtin_vec3_arg/3, xa_strbuf_update_p/2, xa_typ_builtin_arg_type/3, xa_typ_chk_push_seq/4, xa_typ_chk_let_bnds/5, xa_typ_chk_letstar_bnds/4, xa_typ_chk_test_only/4, xa_typ_chk_cond_cls/6, xa_typ_chk_case_cls/5, xa_typ_chk_push_all0/3, xa_typ_opt_defer_p/3, xa_typ_opt_like_p/1, xa_typ_chk_fn_args/5, xa_typ_non_num_p/1, xa_typ_non_num_all_p/1, xa_typ_non_pair_p/1, xa_typ_non_pair_all_p/1, xa_typ_unwrap_opt_str/1, xa_typ_null_else_env/3, xa_typ_pairp_env_loop/3, xa_typ_chk_bi_args/6, xa_typ_chk_ret/4, xa_typ_chk_call/7, xa_typ_chk_setq/5, xa_typ_chk_short_circuit/5, xa_typ_chk_loop/2, xa_gtyp_norm_base/1, xa_gtyp_int_lit_type/1, xa_gtyp_num_widen_ok_p/2, xa_gtyp_num_base_p/1, xa_gtyp_num_join_base/2, xa_gtyp_mk_opt_k/2, xa_gtyp_mk_opt/1, xa_gtyp_or_member_p/2, xa_gtyp_or_add/2, xa_gtyp_or_add_list/2, xa_gtyp_mk_or_fin/2, xa_gtyp_or_lim/0, xa_gtyp_mk_or/1, xa_gtyp_or_nil_ok_p/1, xa_gtyp_or_non_vec_p/1, xa_gtyp_no_len_p/1, xa_gtyp_or_non_len_p/1, xa_gtyp_or_non_idx_p/1, xa_gtyp_or_p/1, xa_gtyp_mk_fn/3, xa_gtyp_fn_eff/1, xa_gtyp_fmt_eff_items/3, xa_gtyp_fmt_eff_join/2, xa_gtyp_fmt_eff/1, xa_gtyp_eff_term/2, xa_gtyp_eff_var_mem_p/2, xa_gtyp_eff_add_uniq/2, xa_gtyp_subst_eff/2, xa_gtyp_subst_eff_loop/4, xa_gtyp_chk_eff_var_name/1, xa_gtyp_chk_eff_var_names/1, xa_gtyp_kind_err/4, xa_gtyp_chk_targ_kinds/3, xa_gtyp_sym_type/2, xa_gtyp_raw_eval/4, xa_gtyp_raw_cont/4, xa_gtyp_skolem_tmap/2, xa_gtyp_raw_list/4, xa_gtyp_bind_tmap/3, xa_gtyp_fresh_tmap_loop/4, xa_gtyp_variant_bottom/3, xa_gtyp_variant_tmap/3, xa_gtyp_fresh_from_list/3, xa_gtyp_uvs_from_tmap/3, xa_gtyp_uv_key/1, xa_gtyp_deref/2, xa_gtyp_size_lim/0, xa_gtyp_size_chk/2, xa_gtyp_work_lim/1, xa_gtyp_size_n/4, xa_gtyp_make_state/9, xa_gtyp_charge/3, xa_gtyp_resolve_eval/3, xa_gtyp_resolve_ev/4, xa_gtyp_resolve_cont/4, xa_gtyp_resolve_list/3, xa_gtyp_fmt_eval/3, xa_gtyp_fmt_eval_n/4, xa_gtyp_fmt_cont_n/4, xa_gtyp_occurs_p/3, xa_gtyp_occurs_n/4, xa_gtyp_push_pairs/3, xa_gtyp_gradual_compat_p/2, xa_gtyp_het_compat_str_p/2, xa_gtyp_het_compat_g_p/3, xa_gtyp_mk_het_list/2, xa_gtyp_het_distinct/4, xa_gtyp_het_closed_p/3, xa_gtyp_het_list_elems_p/1, xa_gtyp_or_elem_type_p/2, xa_gtyp_het_or_elem_p/3, xa_gtyp_het_list_join/3, xa_gtyp_het_elems/1, xa_gtyp_evars_subset_p/2, xa_gtyp_evars_has_euv_p/1, xa_gtyp_eff_sub_p/2, xa_gtyp_eff_definite_p/1, xa_gtyp_eff_claim_p/3, xa_gtyp_claim_push_pol/3, xa_gtyp_claim_push_g/6, xa_gtyp_eff_claim_pol_p/3, xa_gtyp_eff_cast_bad_p/2, xa_gtyp_claim_bot_p/2, xa_gtyp_bot_pos_loop/4, xa_gtyp_rigid_key_p/2, xa_gtyp_rigid_mark/2, xa_gtyp_flex_bot_key/2, xa_gtyp_eff_erase_args_bad_p/5, xa_gtyp_eff_erase_bad_p/2, xa_gtyp_absorb_unk_deep/2, xa_gtyp_absorb_deep_loop/3, xa_gtyp_claim_nom_name/1, xa_gtyp_nom_claim_p/2, xa_gtyp_tp_marked_p/2, xa_gtyp_var_join/2, xa_gtyp_var_compose/2, xa_gtyp_tvar_init_list/2, xa_gtyp_tvar_decls/4, xa_gtyp_tvar_vmap_seed/3, xa_gtyp_tvar_vmap_read/3, xa_gtyp_tvar_push_pol/3, xa_gtyp_tvar_push_nom/4, xa_gtyp_tvar_all_inv/2, xa_gtyp_tvar_walk/5, xa_gtyp_tvar_pass/3, xa_gtyp_tvar_fix/2, xa_gtyp_tvar_noms/2, xa_gtyp_with_tvar_noms/2, xa_gtyp_with_claim_noms/2, xa_gtyp_claim_noms/2, xa_gtyp_claim_decls/3, xa_gtyp_claim_tmap/2, xa_gtyp_claim_fix/3, xa_gtyp_claim_pass/5, xa_gtyp_eff_tp_bound/4, xa_gtyp_tp_out_filter/4, xa_gtyp_inf_ret_tp_out_p/2, xa_gtyp_res_tp_out_p/3, xa_gtyp_raw_pol_push/3, xa_gtyp_raw_pol_flip/1, xa_gtyp_raw_tp_out_p/3, xa_gtyp_str_list_in_avl_p/2, xa_gtyp_eff_tp_recheck/6, xa_gtyp_eff_tp_chk_call/5, xa_gtyp_eff_tp_note_ref/5, xa_gtyp_eff_tp_drain/2, xa_gtyp_eff_tp_drain_loop/3, xa_gtyp_eff_refs_ge/4, xa_gtyp_has_uv_ge_deep_p/4, xa_gtyp_tmap_vals/3, xa_gtyp_eff_remap_refs/4, xa_gtyp_eff_remap_tmap/5, xa_gtyp_uv_rename/3, xa_gtyp_uv_ren_subst/5, xa_gtyp_push_one_to_all/3, xa_gtyp_push_all_to_one/3, xa_gtyp_vec_tp_p/1, xa_gtyp_vec_any_p/2, xa_gtyp_has_vec_tp_p/1, xa_gtyp_strip_vec_tp_ev/2, xa_gtyp_strip_vec_tp_cont/2, xa_gtyp_strip_vec_tp/1, xa_gtyp_unify_vn/5, xa_gtyp_vec_lit_len/1, xa_gtyp_unify_loop/2, xa_gtyp_unify_loop_n/3, xa_gtyp_unify_eff_cov/4, xa_gtyp_unify_het_slots/5, xa_gtyp_unify_lit_slots/6, xa_gtyp_rigid_raw_p/2, xa_gtyp_bot_sink_bad_p/3, xa_gtyp_bot_sinks_bad_p/3, xa_gtyp_bot_sink_loop/4, xa_gtyp_unify_or_some/4, xa_gtyp_unify_or_all/4, xa_gtyp_unify_or_every/4, xa_gtyp_or_subset_p/2, xa_gtyp_or_set_eq_p/2, xa_gtyp_open_uv_p/1, xa_gtyp_init_dyn/3, xa_gtyp_subst_strict_p/1, xa_gtyp_eff_opaque_atom_ok_p/1, xa_gtyp_eff_opaque_builtin_g_p/1, xa_gtyp_tparams_has_eff_p/1, xa_gtyp_eff_opaque_tmap/2, xa_gtyp_eff_opaque_nom_expand/6, xa_gtyp_eff_opaque_p/5, xa_gtyp_gradual_union_ok_p/3, xa_gtyp_inv_arg_ok_p/3, xa_gtyp_cov_arg_ok_p/3, xa_gtyp_eff_eq_p/2, xa_gtyp_inv_eq_loop/2, xa_gtyp_has_effparam_p/1, xa_gtyp_effvar_decls/3, xa_gtyp_ev_flip/1, xa_gtyp_ev_push/3, xa_gtyp_ev_push_nom/4, xa_gtyp_ev_scan/4, xa_gtyp_ev_flags/3, xa_gtyp_ev_pass/3, xa_gtyp_ev_fix/3, xa_gtyp_ev_seed/2, xa_gtyp_effvar_tbl/2, xa_gtyp_eff_cov_at_p/3, xa_gtyp_join_ev_args/6, xa_gtyp_inv_mode/1, xa_gtyp_inv_mode_at/4, xa_gtyp_inv_arg_mode_ok_p/4, xa_gtyp_inv_args_ok_p/6, xa_gtyp_push_g_args/7, xa_gtyp_needs_recheck_p/6, xa_gtyp_inv_recheck_push/6, xa_gtyp_any_open_uv_p/2, xa_gtyp_args_split_p/6, xa_gtyp_pid_split_p/3, xa_gtyp_unify_one/3, xa_gtyp_compat_one/3, xa_gtyp_lit_bot_p/1, xa_gtyp_lit_bot_loop/2, xa_gtyp_has_bot_p/2, xa_gtyp_has_bot_loop/4, xa_gtyp_bot_fill/3, xa_gtyp_bot_narrow/3, xa_gtyp_bot_fill_ev/6, xa_gtyp_bot_fill_cont/5, xa_gtyp_bot_fill_align/3, xa_gtyp_bot_fill_same_head/3, xa_gtyp_bot_fill_or_member/4, xa_gtyp_bot_fill_alits/2, xa_gtyp_bot_fill_hlits/2, xa_gtyp_bot_exp/3, xa_gtyp_bot_keep/3, xa_gtyp_bot_keep_slots/6, xa_gtyp_uv_chain_end/2, xa_gtyp_bot_rebind_p/4, xa_gtyp_bot_rebind_push/5, xa_gtyp_het_vec_slots_p/1, xa_gtyp_join_eff/2, xa_gtyp_join_nil_with/2, xa_gtyp_param_sub_p/3, xa_gtyp_meet_list_pair/3, xa_gtyp_list_pair_shapes_p/2, xa_gtyp_meet_pair_fit/3, xa_gtyp_meet_param_list/4, xa_gtyp_vn_wide/1, xa_gtyp_join_vn/3, xa_gtyp_join_vn_other_elem/1, xa_gtyp_join_vn_one/3, xa_gtyp_vn_unindex/1, xa_gtyp_join_eval/6, xa_gtyp_join_cont/5, xa_gtyp_join2/3, xa_gtyp_join2_strict/4, xa_gtyp_env_rebind/4, xa_gtyp_env_put/3, xa_gtyp_env_put_alias/6, xa_gtyp_refine_alias_chain/6, xa_gtyp_env_bind_params/3, xa_gtyp_adt_of_tag_p/2, xa_gtyp_adt_tag_other_safe_p/1, xa_gtyp_adt_tag_member_loop/4, xa_gtyp_adt_tag_member/4, xa_gtyp_refine_adt_var/5, xa_gtyp_unshadowed_bi_p/3, xa_gtyp_tag_eq_pair/3, xa_gtyp_fn_arity_pos_p/2, xa_gtyp_builtin_head_p/3, xa_gtyp_member_kind/1, xa_gtyp_pred_kind_must_p/2, xa_gtyp_pred_kind_may_p/2, xa_gtyp_or_filter_may/3, xa_gtyp_or_filter_keep/3, xa_gtyp_narrow_or_pred/4, xa_gtyp_sp_member_must_p/2, xa_gtyp_sp_member_may_p/3, xa_gtyp_struct_boxed_p/2, xa_gtyp_or_filter_sp_may/4, xa_gtyp_or_filter_sp_keep/3, xa_gtyp_narrow_or_sp/5, xa_gtyp_narrow_struct_type/6, xa_gtyp_narrow_scalar_ok_p/2, xa_gtyp_vn_pred_match_p/2, xa_gtyp_narrow_pred_bn_p/1, xa_gtyp_narrow_pred_type/3, xa_gtyp_gen_pred_p/4, xa_gtyp_narrow_push/3, xa_gtyp_narrow_env_loop/4, xa_gtyp_if_then_env/4, xa_gtyp_if_else_env/4, xa_gtyp_case_arm_env/5, xa_gtyp_has_noncov_pos_p/5, xa_gtyp_inv_container_p/2, xa_gtyp_arg_pairs_fit/4, xa_gtyp_nth_front/2, xa_gtyp_nth_front_loop/3, xa_gtyp_chk_arg_pairs/5, xa_gtyp_chk_arg_pairs_raise/5, xa_gtyp_lit_ctor_expr_p/3, xa_gtyp_lit_elems_fit/3, xa_gtyp_lit_fit/6, xa_gtyp_lit_args/7, xa_gtyp_lam_arg_provisional/4, xa_gtyp_chk_bi_args/6, xa_gtyp_is_list_like_p/1, xa_gtyp_is_vec_like_p/1, xa_gtyp_join_list_loop/4, xa_gtyp_typed_pids_p/1, xa_gtyp_typed_pid_all_p/1, xa_gtyp_join_list/2, xa_gtyp_eval_vec_elems/2, xa_gtyp_erase_unbound_uvs/3, xa_gtyp_vec_fields_fit_loop/3, xa_gtyp_vec_fields_fit_p/3, xa_gtyp_eval_vec/5, xa_gtyp_eval_vecref_prim/2, xa_gtyp_put_inferred_map/4, xa_gtyp_is_pvec_type_p/1, xa_gtyp_packed_vec_str_p/1, xa_gtyp_scalar_str_p/1, xa_gtyp_vecn_decl_idx/2, xa_gtyp_chk_vecn_idx/4, xa_gtyp_packed_bi_kind/2, xa_gtyp_packed_kind_or_nil/1, xa_gtyp_packed_fromlist_kind/2, xa_gtyp_packed_keeplen_kind/2, xa_gtyp_packed_bi_p/2, xa_gtyp_lit_list_len/3, xa_gtyp_eval_packed_vecn/7, xa_gtyp_eval_packed_vecn_ext/7, xa_gtyp_type_has_eff_p/1, xa_gtyp_eff_nonempty_p/1, xa_gtyp_adt_slot_types/5, xa_gtyp_adt_slot_type/4, xa_gtyp_nonvec_known_p/1, xa_gtyp_nolen_known_p/1, xa_gtyp_noidx_known_p/1, xa_gtyp_gen_ctx_p/1, xa_gtyp_eval_vecref/6, xa_gtyp_eval_vecset_struct/9, xa_gtyp_slot_strict_fit_p/2, xa_gtyp_fits_all_slots/3, xa_gtyp_eval_vecset/5, xa_gtyp_quote_atom_type/1, xa_gtyp_quote_flat_list/4, xa_gtyp_quote_add_hds/4, xa_gtyp_quote_join1/4, xa_gtyp_quote_eval/3, xa_gtyp_quote_add_hds_raw/4, xa_gtyp_quote_close_hds/2, xa_gtyp_quote_cont/3, xa_gtyp_all_nil_p/1, xa_gtyp_rawsig_untyped_p/1, xa_gtyp_own_uv_or_nil/2, xa_gtyp_eval_append_loop/3, xa_gtyp_eval_append/2, xa_gtyp_non_pair_loop/1, xa_gtyp_non_pair_any_p/1, xa_gtyp_non_pair_p/1, xa_gtyp_unwrap_opt_loop/3, xa_gtyp_opt_res/3, xa_gtyp_non_num_loop/1, xa_gtyp_non_num_all_p/1, xa_gtyp_non_num_p/1, xa_gtyp_chk_num_args/4, xa_gtyp_num_res_join/2, xa_gtyp_num_res_type/3, xa_gtyp_std_poly_p/1, xa_gtyp_getor_elem_any_p/4, xa_gtyp_chk_getor_def/6, xa_gtyp_tuple_getor_slot/5, xa_gtyp_eval_std_poly/6, xa_gtyp_lit_nil_p/1, xa_gtyp_all_pid_p/1, xa_gtyp_send_or_msg/4, xa_gtyp_eval_bi_poly/6, xa_gtyp_norm_list/2, xa_rest_fix_loop/4, xa_rest_fix_ptypes/3, xa_gtyp_fresh_uvs_cont/5, xa_gtyp_fresh_uvs_eval/5, xa_gtyp_inst_poly_cont/5, xa_gtyp_inst_poly_eval/5, xa_gtyp_has_uv_ge_p/3, xa_gtyp_curfn_untyped_p/1, xa_gtyp_widen_inf_opt_one/1, xa_gtyp_widen_inf_opt_list/2, xa_gtyp_widen_inf_opt/1, xa_gtyp_bind_val_type/6, xa_gtyp_env_lookup_inst/2, xa_gtyp_any_concrete_p/2, xa_gtyp_fn_has_concrete_p/2, xa_gtyp_fhit_untyped_p/1, xa_gtyp_all_zero_p/1, xa_gtyp_mk_nils/2, xa_gtyp_bi_arg_types/4, xa_gtyp_primary_type/2, xa_gtyp_primary_list_need_p/2, xa_gtyp_primary_list/3, xa_gtyp_primary_list_loop/3, xa_gtyp_fn_cap_eff/2, xa_gtyp_inst_eff_vars/3, xa_gtyp_evars_any_in_p/2, xa_gtyp_subst_eff_vars_loop/7, xa_gtyp_evars_minus/3, xa_gtyp_eff_subst_one/5, xa_gtyp_rw_eff_eval/5, xa_gtyp_rw_eff_cont/5, xa_gtyp_rw_eff_list/5, xa_gtyp_bind_eff_evars_k/5, xa_gtyp_chk_eff_invariant/4, xa_gtyp_bind_eff_inv_unk/3, xa_gtyp_bind_eff_evars/4, xa_gtyp_push_type_pairs/3, xa_gtyp_push_eff_pairs/4, xa_gtyp_push_eff_one_to_all/4, xa_gtyp_push_eff_all_to_one/4, xa_gtyp_eff_or_shape_p/2, xa_gtyp_push_eff_or/4, xa_gtyp_push_eff_or_ors/4, xa_gtyp_eff_vec_elems/1, xa_gtyp_eff_seq_tag_p/1, xa_gtyp_bind_eff_mark/4, xa_gtyp_tag_inv_list/3, xa_gtyp_tag_inv_g/7, xa_gtyp_push_eff_g_pairs/8, xa_gtyp_type_evars_split/4, xa_gtyp_bind_eff_unknown_pair/6, xa_gtyp_reconcile_eff_maps/3, xa_gtyp_ret_only_evars/2, xa_gtyp_ret_only_eff/4, xa_gtyp_bind_ro_loop/3, xa_gtyp_bind_ret_only/5, xa_gtyp_ret_only_tmap/4, xa_gtyp_ro_tmap_loop/3, xa_gtyp_eff_at_unknown_p/2, xa_gtyp_bind_eff_work/5, xa_gtyp_inst_eff_ptypes/3, xa_gtyp_unwrap_poly/1, xa_gtyp_lam_eff_ho_arg/8, xa_gtyp_rawt_has_evar_p/2, xa_gtyp_rawps_cover_efdecl_p/2, xa_gtyp_lam_eff_push_one_to_all/3, xa_gtyp_lam_eff_push_progn/3, xa_gtyp_lam_eff_ty_fold/5, xa_gtyp_lam_eff_poly_work/9, xa_gtyp_lam_eff_poly_args/10, xa_gtyp_lam_eff_par_vec/8, xa_gtyp_lam_eff_loop/6, xa_gtyp_lam_eff_body/4, xa_gtyp_validate_body_type/2, xa_gtyp_validate_binder_type/2, xa_gtyp_alloc_lam_params/6, xa_gtyp_bind_lam_expected/5, xa_gtyp_bind_mvlet_slots/5, xa_gtyp_bind_mvlet_any/5, xa_gtyp_bind_mvlet/5, xa_gtyp_raw_signature/2, xa_gtyp_fn_ref_type/3, xa_gtyp_chk_call_eff_allowed/3, xa_gtyp_scope_evars/1, xa_gtyp_call_fn_type/7, xa_gtyp_count_uv/4, xa_gtyp_clean_orphan_uvs/5, xa_gtyp_first_untyped_param/1, xa_gtyp_first_unconcrete_param/3, xa_gtyp_unwrap_opt/2, xa_gtyp_chk_strict_lam_args/4, xa_gtyp_refine_lambda_args/7, xa_gtyp_chk_worker_pure/4, xa_gtyp_chk_worker_eff/3, xa_gtyp_chk_workers_pure/4, xa_gtyp_apply_vec_elem/5, xa_gtyp_get_claim_val/2, xa_gtyp_chk_pure_ho_args/4, xa_gtyp_chk_pure_ho_idxs/5, xa_gtyp_chk_apply_claims/6, xa_gtyp_chk_claim_arg/4, xa_gtyp_chk_apply_rest_claims/6, xa_gtyp_chk_apply_lit_claims/5, xa_gtyp_chk_apply_same_claims/4, xa_gtyp_chk_apply_each_claim/4, xa_gtyp_chk_apply_sinks/4, xa_gtyp_chk_apply_hard_loop/4, xa_gtyp_apply_soft_loop/4, xa_gtyp_eval_ho_bi/7, xa_gtyp_apply_call/7, xa_gtyp_collect_uvs_loop/2, xa_gtyp_erase_uvset_eval/3, xa_gtyp_erase_uvset_cont/3, xa_gtyp_occ_bot_loop/4, xa_gtyp_occ_unknown/2, xa_gtyp_bot_qs/4, xa_gtyp_marker_tmap/2, xa_gtyp_tmap_names/1, xa_gtyp_fn_tparam_set/2, xa_gtyp_probe_body/9, xa_gtyp_tmap_merge/3, xa_gtyp_pres_qs/12, xa_gtyp_flags_round/9, xa_gtyp_flags_fix/9, xa_gtyp_flags_clear/2, xa_gtyp_flags_seed/2, xa_gtyp_flag_cands/6, xa_gtyp_flag_cands_idx/7, xa_gtyp_call_ret_tmap/6, xa_gtyp_call_ret_bot/2, xa_gtyp_call_ret_pres/5, xa_gtyp_erase_call_uvs/2, xa_gtyp_par_vec_slots/3, xa_gtyp_vecset_strict_exps/3, xa_gtyp_gen_union_all_err_p/1, xa_gtyp_gen_union_has_vals_p/1, xa_gtyp_gen_union_join_vals/3, xa_gtyp_gen_union_fits_p/3, xa_gtyp_gen_union_eval/5, xa_gtyp_gen_union_try/4, xa_gtyp_chk_bot_sinks/5, xa_gtyp_apply_call_val/6, xa_gtyp_push_case_items/6, xa_gtyp_case_has_def_p/2, xa_gtyp_never_nil_p/1, xa_gtyp_never_nil_all_p/1, xa_gtyp_cond_local_never_nil_p/4, xa_gtyp_eval_cond/8, xa_gtyp_join_cond_arms/7, xa_gtyp_push_pairs_env_loop/3, xa_gtyp_push_pairs_env/2, xa_gtyp_short_circuit_items/6, xa_gtyp_tail_lambda_p/1, xa_gtyp_last_elt/1, xa_gtyp_push_clause_tails/2, xa_gtyp_eval_discard_args/5, xa_gtyp_eval_uniq/5, xa_gtyp_try_atom_val/2, xa_gtyp_eval/5, xa_gtyp_cont/5, xa_gtyp_cont_at/5, xa_gtyp_chk_ret/5, xa_gtyp_chk_push_seq/4, xa_gtyp_chk_let_bnds/6, xa_gtyp_chk_test_only/4, xa_gtyp_chk_cond_cls/7, xa_gtyp_chk_push_tuple_elems/4, xa_gtyp_chk_case_cls/8, xa_gtyp_chk_push_any_list/3, xa_gtyp_chk_loop/3, xa_gtyp_fn_exp_p/2, xa_gtyp_chk_push_all/4, xa_gtyp_widened_p/1, xa_gtyp_alpha_eq_loop/3, xa_gtyp_stale_p/3, xa_gtyp_infer_round/16, xa_gtyp_infer_one/12, xa_gtyp_name_sym_set/3, xa_gtyp_body_callees/10, xa_gtyp_name_set/2, xa_gtyp_infer_names/5, xa_gtyp_infer_names_idx/4, xa_gtyp_call_graph/6, xa_gtyp_add_callers/3, xa_gtyp_rdeps_loop/3, xa_gtyp_name_set_exact/2, xa_gtyp_topo_loop/6, xa_gtyp_widen_deps/4, xa_gtyp_infer_fix/18, xa_gtyp_list_has_pair_p/1, xa_gtyp_chk_defuns/9, xa_gtyp_chk_defuns_idx/14, xa_gtyp_index_all/7, xa_gtyp_build_mono/7, xa_gtyp_build_ft2_norm/6, xa_gtyp_index_raws/3, xa_gtyp_check_mod_lim/7, xa_gtyp_infer_mod/9, xa_typ_chk_chunk_worker/1, xa_typ_chk_mk_tasks/6, xa_typ_chk_all_ok_p/3, xa_typ_chk_defuns_par/6, xa_typ_chk_defuns/5, xa_typ_st_has_only_ho_p/1, xa_typ_table_empty_p/1, xa_parse_uint_str/3, xa_inline_type_guard_base/3, xa_inline_type_guard_core/3, xa_inline_or_guard/4, xa_inline_norm_lam_type/3, xa_inline_type_guard_stmt/5, xa_wrap_lam_param_guards/4, xa_wrap_lam_mv_ret_loop/6, xa_lam_rt_tail_guard_kind/1, xa_wrap_lam_single_ret_guard/4, xa_wrap_lam_ret_guard/5, xa_strip_la_list/4, xa_strip_la_clauses/4, xa_strip_la_eval/4, xa_strip_la_cont/4, xa_rw_need_loop/4, xa_rw_need_push/3, xa_rw_need_step/5, xa_strip_la_need_expr/4, xa_strip_la_defuns/3, xa_strip_let_ann_mod/1, xa_strict_check_raw_type_loop/4, xa_strict_push_let_bnds/2, xa_strict_push_case_cls/2, xa_strict_push_cond_cls/2, xa_strict_check_body_loop/3, xa_strict_check_typed_binders/4, xa_strict_check_fn_params/4, xa_strict_check_fields/3, xa_strict_check_data_vars/3, xa_strict_check_user_types/2, xa_strict_check_user_taliases/2, xa_strict_check_defuns/3, xa_strict_check_mod/1, xa_infer_types_mod_opts/3, xa_typ_gtyp_run_or_defer/8, xa_infer_types_mod_core/4, xa_infer_types_mod/1, xa_xif_merge_extft_loop/2, xa_xif_merge_extft/2]).
 
 %% Builds a list of `n` `0` (`any`) gradual-type tags.
 xa_typ_mk_zeros(N, Acc) ->
@@ -35,7 +35,42 @@ xa_typ_join2(Acc, Val) ->
         end
     end.
 
-%% Infers the gradual type of a quoted literal datum (`bool`, fixnum `1`, `f64`, `str`, `sym`, `vec`, `pair`, or `0`).
+%% Tests whether a mono-pass descriptor is one of the four numeric scalars (`1` is `i64`).
+xa_typ_num_base_mono_p(D) ->
+    ((D =:= 1) orelse (D =:= "int") orelse (D =:= "num") orelse (D =:= "f64")).
+
+%% Mono-pass result type of a 2-argument `+`/`-`/`*`/`/`: keeps the legacy `f64 x f64 -> f64` and
+%% `otherwise gradual` rules untouched, and adds the exact lattice once an `int` or `num` operand appears
+%% (`i64 x int -> int`, `int x f64 -> num`, `num x anything-numeric -> num`), so an inexact result never
+%% reaches an `i64`, `int` or `f64` slot unchecked.
+xa_typ_num_res_mono(A, B) ->
+    case ((A =:= "f64") andalso (B =:= "f64")) of
+        true -> "f64";
+        false -> case al_null(case al_truthy(xa_typ_num_base_mono_p(A)) of true -> xa_typ_num_base_mono_p(B); false -> nil end) of
+            true -> 0;
+            false -> case (al_null(xa_str_in(A, "int", "num")) andalso al_null(xa_str_in(B, "int", "num"))) of
+                true -> 0;
+                false -> case (((A =:= 1) orelse (A =:= "int")) andalso ((B =:= 1) orelse (B =:= "int"))) of
+                    true -> "int";
+                    false -> "num"
+                end
+            end
+        end
+    end.
+
+%% Mono descriptor of an integer literal in Pass A, matching the generic checker's `xa-gtyp-int-lit-type`: a
+%% 61-bit fixnum is `i64` (`1`); a BigInt still inside the signed 64-bit range stays gradual (`0`), because raw
+%% `i64` struct fields, `i64-vec` slots and the 64-bit builtins legitimately take one (the `allowbig` codegen
+%% path); anything wider is the exact `int`, whose `"int"` runtime guards AIR lowering now emits.
+xa_typ_int_lit_type(X) ->
+    case al_truthy(xa_fixnum_fits(X)) of
+        true -> 1;
+        false -> case ((X >= -9223372036854775808) andalso (X =< 9223372036854775807)) of
+            true -> 0;
+            false -> "int"
+        end
+    end.
+
 xa_typ_quote_type(Qv) ->
     case (Qv =:= nil orelse Qv =:= []) of
         true -> 0;
@@ -44,10 +79,7 @@ xa_typ_quote_type(Qv) ->
             false -> case is_float(Qv) of
                 true -> "f64";
                 false -> case is_number(Qv) of
-                    true -> case al_truthy(xa_fixnum_fits(Qv)) of
-                        true -> 1;
-                        false -> 0
-                    end;
+                    true -> xa_typ_int_lit_type(Qv);
                     false -> case is_list(Qv) of
                         true -> "str";
                         false -> case is_atom(Qv) of
@@ -76,7 +108,21 @@ xa_typ_f64_push_tests(Tests, Truth, Stk) ->
         false -> Stk
     end.
 
-%% Collects immutable local types proved by unshadowed `f64p` calls along a test path.
+%% Names the scalar type a 1-argument numeric predicate proves about its argument, or `nil` for every other
+%% builtin: `f64p` proves `f64`, `integerp` proves the exact `int`, and `fixnump` proves the 61-bit `i64`.
+xa_typ_scalar_pred_target(Name) ->
+    case (Name =:= "f64p") of
+        true -> "f64";
+        false -> case (Name =:= "integerp") of
+            true -> "int";
+            false -> case (Name =:= "fixnump") of
+                true -> "i64";
+                false -> nil
+            end
+        end
+    end.
+
+%% Collects `(local . proved-scalar-type)` facts from unshadowed `f64p` / `integerp` / `fixnump` calls along a test path.
 xa_typ_f64_test_vars(Stk, Env, Funs, Mset, Acc) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> Acc;
@@ -94,12 +140,11 @@ xa_typ_f64_test_vars(Stk, Env, Funs, Mset, Acc) ->
                         false -> case ((is_list(Args) andalso Args =/= []) andalso al_null(al_cdr(Args))) of
                             true -> Name = xa_bi_name(Hn),
                             Isnot = (Name =:= "not"),
-                            Isf64 = case al_truthy(Truth) of
-                                true ->
-                                    ((Name =:= "f64p") andalso is_atom(al_car(Args)));
+                            Tgt = case (al_truthy(Truth) andalso is_atom(al_car(Args))) of
+                                true -> xa_typ_scalar_pred_target(Name);
                                 false -> nil
                             end,
-                            case (not (al_truthy(Isnot) orelse al_truthy(Isf64))) of
+                            case (not (al_truthy(Isnot) orelse al_truthy(Tgt))) of
                                 true -> xa_typ_f64_test_vars(Rem, Env, Funs, Mset, Acc);
                                 false -> case ((not al_truthy(xa_bi_alias_p(Hn))) andalso
                                     (al_truthy(xa_sb_has_p(Hn, Env)) orelse al_truthy(xa_sb_has_p(Hn, Funs)))) of
@@ -119,7 +164,7 @@ xa_typ_f64_test_vars(Stk, Env, Funs, Mset, Acc) ->
                                             Funs,
                                             Mset,
                                             case (al_truthy(xa_sb_has_p(Vn, Env)) andalso al_null(xa_sb_has_p(Vn, Mset))) of
-                                                true -> al_cons(Vn, Acc);
+                                                true -> al_cons(al_cons(Vn, Tgt), Acc);
                                                 false -> Acc
                                             end
                                         )
@@ -133,17 +178,61 @@ xa_typ_f64_test_vars(Stk, Env, Funs, Mset, Acc) ->
             end
     end.
 
-%% Refines immutable locals and returns nil when a checked type makes the path unreachable.
+%% Refined mono descriptor a local of current type `tp` takes once a scalar predicate proving `tgt` holds,
+%% or `'dead` when no value of `tp` can satisfy the predicate (making the branch unreachable). `fixnump` and
+%% `integerp` accept any numeric or gradual current type, and both keep the narrower side of the lattice.
+%% A compound `(or ...)` / `(opt ...)` descriptor is refined, never killed: `(or int str)` under `integerp`
+%% narrows to its integer member exactly as `(or f64 str)` under `f64p` narrows to `f64`.
+xa_typ_pred_refine_one(Tp, Tgt) ->
+    case (Tgt =:= "f64") of
+        true -> case ((Tp =:= 1) orelse
+            (is_list(Tp) andalso
+                (not al_truthy(xa_str_in(Tp, "f64", "opt:f64", "float", "any", "__err__", "num", "opt:num"))))) of
+            true -> dead;
+            false -> "f64"
+        end;
+        false -> case (Tgt =:= "int") of
+            true -> case (Tp =:= 1) of
+                true -> 1;
+                false -> case ((Tp =:= nil orelse Tp =:= []) orelse (Tp =:= 0)) of
+                    true -> "int";
+                    false -> case al_null(is_list(Tp)) of
+                        true -> "int";
+                        false -> case al_truthy(xa_str_in(Tp, "int", "num", "opt:int", "opt:num", "any", "__err__")) of
+                            true -> "int";
+                            false -> dead
+                        end
+                    end
+                end
+            end;
+            false -> case (Tp =:= 1) of
+                true -> 1;
+                false -> case ((Tp =:= nil orelse Tp =:= []) orelse (Tp =:= 0)) of
+                    true -> 1;
+                    false -> case al_null(is_list(Tp)) of
+                        true -> 1;
+                        false -> case al_truthy(xa_str_in(Tp, "int", "num", "opt:int", "opt:num", "any", "__err__")) of
+                            true -> 1;
+                            false -> dead
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Refines immutable locals through `(local . proved-type)` facts and returns nil when one of them makes the
+%% path unreachable.
 xa_typ_f64_refine(Vars, Env) ->
     case (Vars =:= nil orelse Vars =:= []) of
         true -> al_cons(true, Env);
         false ->
-            Tp = xa_sb_get_val(al_car(Vars), Env),
-            case ((Tp =:= 1) orelse
-                (is_list(Tp) andalso
-                    (not al_truthy(xa_str_in(Tp, "f64", "opt:f64", "float", "any", "__err__"))))) of
+            Vn = al_car(al_car(Vars)),
+            Tgt = al_cdr(al_car(Vars)),
+            Nt = xa_typ_pred_refine_one(xa_sb_get_val(Vn, Env), Tgt),
+            case (Nt =:= dead) of
                 true -> nil;
-                false -> xa_typ_f64_refine(al_cdr(Vars), xa_avl_put(al_car(Vars), "f64", Env))
+                false -> xa_typ_f64_refine(al_cdr(Vars), xa_avl_put(Vn, Nt, Env))
             end
     end.
 
@@ -265,33 +354,37 @@ xa_gtyp_f64_refine(Vars, Env, Subst) ->
     case (Vars =:= nil orelse Vars =:= []) of
         true -> al_cons(true, Env);
         false ->
-            Vn = al_car(Vars),
+            Vn = al_car(al_car(Vars)),
+            Tgt = al_cdr(al_car(Vars)),
             Tp = xa_gtyp_deref(xa_sb_get_val(Vn, al_car(Env)), Subst),
-            case ((is_list(Tp) andalso Tp =/= []) andalso (al_car(Tp) =:= "?")) of
-                true -> In = xa_gtyp_deref(al_nth(1, Tp), Subst),
-                case ((is_list(In) andalso In =/= []) andalso (al_car(In) =:= "tp")) of
-                    true -> xa_gtyp_f64_refine(al_cdr(Vars), Env, Subst);
-                    false -> case ((In =:= nil orelse In =:= []) orelse
-                        (In =:= "f64") orelse
-                        (In =:= "float") orelse
-                        ((is_list(In) andalso In =/= []) andalso (al_car(In) =:= "uv"))) of
-                        true -> xa_gtyp_f64_refine(al_cdr(Vars), xa_gtyp_env_put(Vn, "f64", Env), Subst);
-                        false -> nil
-                    end
-                end;
-                false -> case (is_list(Tp) andalso Tp =/= []) of
-                    true -> case ((al_car(Tp) =:= "g") orelse
-                        (al_car(Tp) =:= "fn") orelse
-                        (al_car(Tp) =:= "h") orelse
-                        (al_car(Tp) =:= "values")) of
-                        true -> nil;
-                        false -> xa_gtyp_f64_refine(al_cdr(Vars), Env, Subst)
+            case (not (Tgt =:= "f64")) of
+                true -> xa_gtyp_f64_refine(al_cdr(Vars), Env, Subst);
+                false -> case ((is_list(Tp) andalso Tp =/= []) andalso (al_car(Tp) =:= "?")) of
+                    true -> In = xa_gtyp_deref(al_nth(1, Tp), Subst),
+                    case ((is_list(In) andalso In =/= []) andalso (al_car(In) =:= "tp")) of
+                        true -> xa_gtyp_f64_refine(al_cdr(Vars), Env, Subst);
+                        false -> case ((In =:= nil orelse In =:= []) orelse
+                            (In =:= "f64") orelse
+                            (In =:= "float") orelse
+                            ((is_list(In) andalso In =/= []) andalso (al_car(In) =:= "uv"))) of
+                            true -> xa_gtyp_f64_refine(al_cdr(Vars), xa_gtyp_env_put(Vn, "f64", Env), Subst);
+                            false -> nil
+                        end
                     end;
-                    false -> case ((Tp =:= nil orelse Tp =:= []) orelse
-                        (Tp =:= 0) orelse
-                        al_truthy(xa_str_in(Tp, "f64", "float", "any", "__err__"))) of
-                        true -> xa_gtyp_f64_refine(al_cdr(Vars), xa_gtyp_env_put(Vn, "f64", Env), Subst);
-                        false -> nil
+                    false -> case (is_list(Tp) andalso Tp =/= []) of
+                        true -> case ((al_car(Tp) =:= "g") orelse
+                            (al_car(Tp) =:= "fn") orelse
+                            (al_car(Tp) =:= "h") orelse
+                            (al_car(Tp) =:= "values")) of
+                            true -> nil;
+                            false -> xa_gtyp_f64_refine(al_cdr(Vars), Env, Subst)
+                        end;
+                        false -> case ((Tp =:= nil orelse Tp =:= []) orelse
+                            (Tp =:= 0) orelse
+                            al_truthy(xa_str_in(Tp, "f64", "float", "any", "__err__", "num"))) of
+                            true -> xa_gtyp_f64_refine(al_cdr(Vars), xa_gtyp_env_put(Vn, "f64", Env), Subst);
+                            false -> nil
+                        end
                     end
                 end
             end
@@ -1000,6 +1093,51 @@ xa_typ_eval_call(Hn0, Args, Env, Kstk, State) ->
         end
     end.
 
+%% Lowercase numeric-tower name the `(quote <T>)` tag of a typed `let`/`let*` binder declares, or nil for every
+%% other tag. Only `int` and `num` are read here, and only when the module declares no struct or ADT shadowing
+%% that name: they are the two annotations the generic pass reads back wider than a literal initializer's own
+%% `i64` or `f64`, so Pass A must honour them or the two passes disagree about the binding's type.
+xa_typ_ann_num_name(Tag, State) ->
+    case ((is_list(Tag) andalso Tag =/= []) andalso
+        is_atom(al_car(Tag)) andalso
+        (al_str(al_car(Tag)) =:= "quote") andalso
+        al_pairp(al_cdr(Tag)) andalso
+        al_null(al_cdr(al_cdr(Tag))) andalso
+        is_atom(al_nth(1, Tag)) andalso
+        (not al_null(al_nth(1, Tag)))) of
+        true ->
+            S = string:lowercase(al_str(al_nth(1, Tag))),
+            case (not al_null(xa_typ_stypes_rec(S, al_nth(2, State)))) of
+                true -> nil;
+                false -> case (S =:= "int") of
+                    true -> "int";
+                    false -> case ((S =:= "num") orelse (S =:= "number")) of
+                        true -> "num";
+                        false -> nil
+                    end
+                end
+            end;
+        false -> nil
+    end.
+
+%% Widens a typed binder's initializer type to the `int` or `num` the binder declares, leaving every other
+%% inferred type exactly as it was: `(let (((x int) 5)) x)` infers `int`, not the literal's `i64`.
+xa_typ_ann_widen(D, Val) ->
+    case (D =:= "int") of
+        true -> case ((Val =:= 1) orelse (Val =:= "int")) of
+            true -> "int";
+            false -> Val
+        end;
+        false -> case (D =:= "num") of
+            true -> case ((Val =:= 1) orelse
+                (is_list(Val) andalso al_truthy(xa_str_in(Val, "int", "num", "f64", "float")))) of
+                true -> "num";
+                false -> Val
+            end;
+            false -> Val
+        end
+    end.
+
 %% Type-inference step for `let`/`let*`, threading inferred initializer types into the body environment.
 xa_typ_eval_let(Isstar, Args, Env, Kstk, State) ->
     Bnds = al_car(Args),
@@ -1028,14 +1166,7 @@ xa_typ_eval(Expr, Env, Kstk, State) ->
         false -> case is_float(Expr) of
             true -> xa_typ_cont("f64", Kstk, State);
             false -> case is_number(Expr) of
-                true -> xa_typ_cont(
-                    case al_truthy(xa_fixnum_fits(Expr)) of
-                        true -> 1;
-                        false -> 0
-                    end,
-                    Kstk,
-                    State
-                );
+                true -> xa_typ_cont(xa_typ_int_lit_type(Expr), Kstk, State);
                 false -> case is_list(Expr) of
                     true -> xa_typ_cont("str", Kstk, State);
                     false -> case is_atom(Expr) of
@@ -1079,7 +1210,19 @@ xa_typ_eval(Expr, Env, Kstk, State) ->
                                                         al_truthy(xa_cc_copy_tag_p(al_nth(2, Args)))) of
                                                         true -> xa_typ_eval(al_nth(1, al_nth(2, Args)), Env, Kstk, State);
                                                         false -> case al_pairp(al_cdr(Args)) of
-                                                            true -> xa_typ_eval(al_nth(1, Args), Env, Kstk, State);
+                                                            true -> D = case al_pairp(al_cdr(al_cdr(Args))) of
+                                                                true -> xa_typ_ann_num_name(al_nth(2, Args), State);
+                                                                false -> nil
+                                                            end,
+                                                            xa_typ_eval(
+                                                                al_nth(1, Args),
+                                                                Env,
+                                                                case (D =:= nil orelse D =:= []) of
+                                                                    true -> Kstk;
+                                                                    false -> al_cons([14, D], Kstk)
+                                                                end,
+                                                                State
+                                                            );
                                                             false -> xa_typ_cont(0, Kstk, State)
                                                         end
                                                     end;
@@ -1313,25 +1456,21 @@ xa_typ_cont(Val, Kstk, State) ->
                                                     true -> xa_typ_cont(
                                                         case (Val =:= 1) of
                                                             true -> 1;
-                                                            false -> 0
+                                                            false -> case ((Val =:= "int") orelse (Val =:= "num")) of
+                                                                true -> "int";
+                                                                false -> 0
+                                                            end
                                                         end,
                                                         Rem,
                                                         State
                                                     );
                                                     false -> case (Kind =:= 9) of
-                                                        true -> case (Val =:= "f64") of
-                                                            true -> xa_typ_eval(al_nth(1, Fr), al_nth(2, Fr), al_cons([10], Rem), State);
+                                                        true -> case al_truthy(xa_typ_num_base_mono_p(Val)) of
+                                                            true -> xa_typ_eval(al_nth(1, Fr), al_nth(2, Fr), al_cons([10, Val], Rem), State);
                                                             false -> xa_typ_cont(0, Rem, State)
                                                         end;
                                                         false -> case (Kind =:= 10) of
-                                                            true -> xa_typ_cont(
-                                                                case (Val =:= "f64") of
-                                                                    true -> "f64";
-                                                                    false -> 0
-                                                                end,
-                                                                Rem,
-                                                                State
-                                                            );
+                                                            true -> xa_typ_cont(xa_typ_num_res_mono(al_nth(1, Fr), Val), Rem, State);
                                                             false -> case (Kind =:= 12) of
                                                                 true -> case (Val =:= al_nth(6, Fr)) of
                                                                     true ->
@@ -1359,7 +1498,10 @@ xa_typ_cont(Val, Kstk, State) ->
                                                                                 State
                                                                             )
                                                                     end;
-                                                                    false -> xa_typ_cont(0, Rem, State)
+                                                                    false -> case (Kind =:= 14) of
+                                                                        true -> xa_typ_cont(xa_typ_ann_widen(al_nth(1, Fr), Val), Rem, State);
+                                                                        false -> xa_typ_cont(0, Rem, State)
+                                                                    end
                                                                 end
                                                             end
                                                         end
@@ -1765,7 +1907,7 @@ xa_typ_builtin_arg_type(Hn, Argc, Idx) ->
                                             false -> case ((Argc =:= 1) andalso (Hn =:= "symbol-to-string")) of
                                                 true -> "sym";
                                                 false -> case ((Argc =:= 1) andalso (Hn =:= "number-to-string")) of
-                                                    true -> 1;
+                                                    true -> "num";
                                                     false -> case ((Argc =:= 2) andalso (Idx =:= 0) andalso (Hn =:= "send")) of
                                                         true -> "pid";
                                                         false -> case ((Argc =:= 2) andalso (Idx =:= 0) andalso (Hn =:= "has")) of
@@ -1785,7 +1927,7 @@ xa_typ_builtin_arg_type(Hn, Argc, Idx) ->
                 AlCase_2 when AlCase_2 =:= 100; AlCase_2 =:= 103; AlCase_2 =:= 109 -> case ((Argc =:= 1) andalso (Hn =:= "monitor")) of
                     true -> "pid";
                     false -> case ((Argc =:= 2) andalso (Hn =:= "mod")) of
-                        true -> 1;
+                        true -> "int";
                         false -> case (((Argc =:= 1) andalso al_truthy(xa_str_in(Hn, "map-len", "map-keys"))) orelse
                             ((Argc =:= 2) andalso
                                 ((Hn =:= "map-merge") orelse
@@ -2051,6 +2193,8 @@ xa_typ_non_num_p(Ta0) ->
             true -> xa_typ_non_num_p(al_cdr(Ta));
             false -> ((not (Ta =:= 0)) andalso
                 (not (Ta =:= 1)) andalso
+                (not (Ta =:= "int")) andalso
+                (not (Ta =:= "num")) andalso
                 (not (Ta =:= "f64")) andalso
                 (not (Ta =:= "__err__")))
         end
@@ -2476,43 +2620,49 @@ xa_gtyp_norm_base(T0) ->
             false -> case is_list(T0) of
                 true -> case (T0 =:= "any") of
                     true -> nil;
-                    false -> case ((T0 =:= "i64") orelse (T0 =:= "int") orelse (T0 =:= "fixnum")) of
+                    false -> case ((T0 =:= "i64") orelse (T0 =:= "fixnum")) of
                         true -> "i64";
-                        false -> case (T0 =:= "float") of
-                            true -> "f64";
-                            false -> case (T0 =:= "boolean") of
-                                true -> "bool";
-                                false -> case (T0 =:= "string") of
-                                    true -> "str";
-                                    false -> case (T0 =:= "symbol") of
-                                        true -> "sym";
-                                        false -> case (T0 =:= "vector") of
-                                            true -> "vec";
-                                            false -> case (T0 =:= "pvec") of
-                                                true -> "pvec";
-                                                false -> case (T0 =:= "function") of
-                                                    true -> "fn";
-                                                    false -> case al_truthy(xa_typ_is_vecn_p(T0)) of
-                                                        true -> Vk = xa_typ_vecn_kind(T0),
-                                                        xa_gtyp_mk_vn(
-                                                            Vk,
-                                                            case (Vk =:= "vec") of
-                                                                true -> nil;
-                                                                false -> xa_vecn_packed_elem(Vk)
-                                                            end,
-                                                            xa_typ_vecn_len(T0)
-                                                        );
-                                                        false -> case al_truthy(xa_typ_is_tup_p(T0)) of
-                                                            true -> "vec";
-                                                            false -> case al_truthy(xa_typ_is_opt_p(T0)) of
-                                                                true -> In = xa_typ_opt_inner(T0),
-                                                                xa_gtyp_mk_opt(
-                                                                    case (In =:= 1) of
-                                                                        true -> "i64";
-                                                                        false -> In
-                                                                    end
+                        false -> case (T0 =:= "int") of
+                            true -> "int";
+                            false -> case ((T0 =:= "num") orelse (T0 =:= "number")) of
+                                true -> "num";
+                                false -> case (T0 =:= "float") of
+                                    true -> "f64";
+                                    false -> case (T0 =:= "boolean") of
+                                        true -> "bool";
+                                        false -> case (T0 =:= "string") of
+                                            true -> "str";
+                                            false -> case (T0 =:= "symbol") of
+                                                true -> "sym";
+                                                false -> case (T0 =:= "vector") of
+                                                    true -> "vec";
+                                                    false -> case (T0 =:= "pvec") of
+                                                        true -> "pvec";
+                                                        false -> case (T0 =:= "function") of
+                                                            true -> "fn";
+                                                            false -> case al_truthy(xa_typ_is_vecn_p(T0)) of
+                                                                true -> Vk = xa_typ_vecn_kind(T0),
+                                                                xa_gtyp_mk_vn(
+                                                                    Vk,
+                                                                    case (Vk =:= "vec") of
+                                                                        true -> nil;
+                                                                        false -> xa_vecn_packed_elem(Vk)
+                                                                    end,
+                                                                    xa_typ_vecn_len(T0)
                                                                 );
-                                                                false -> T0
+                                                                false -> case al_truthy(xa_typ_is_tup_p(T0)) of
+                                                                    true -> "vec";
+                                                                    false -> case al_truthy(xa_typ_is_opt_p(T0)) of
+                                                                        true -> In = xa_typ_opt_inner(T0),
+                                                                        xa_gtyp_mk_opt(
+                                                                            case (In =:= 1) of
+                                                                                true -> "i64";
+                                                                                false -> In
+                                                                            end
+                                                                        );
+                                                                        false -> T0
+                                                                    end
+                                                                end
                                                             end
                                                         end
                                                     end
@@ -2534,6 +2684,48 @@ xa_gtyp_norm_base(T0) ->
                         false -> nil
                     end
                 end
+            end
+        end
+    end.
+
+%% Static type of an integer literal in the generic checker: a 61-bit fixnum is `i64`; a BigInt still inside
+%% the signed 64-bit range stays gradual, because raw `i64` struct fields, `i64-vec` slots and the 64-bit
+%% builtins legitimately take one (the `allowbig` codegen path); anything wider is the exact `int`.
+xa_gtyp_int_lit_type(X) ->
+    case al_truthy(xa_fixnum_fits(X)) of
+        true -> "i64";
+        false -> case ((X >= -9223372036854775808) andalso (X =< 9223372036854775807)) of
+            true -> nil;
+            false -> "int"
+        end
+    end.
+
+%% Exact-integer and numeric widening lattice shared by unification, container element positions and branch
+%% joins: `i64 <: int <: num` and `f64 <: num` hold one way only, so narrowing (`int -> i64`, `num -> int`,
+%% `num -> f64`) stays statically rejected and only a predicate refinement recovers the narrower type.
+xa_gtyp_num_widen_ok_p(T1, T2) ->
+    case (T2 =:= "num") of
+        true -> xa_str_in(T1, "i64", "int", "f64", "num");
+        false -> case (T2 =:= "int") of
+            true -> xa_str_in(T1, "i64", "int");
+            false -> nil
+        end
+    end.
+
+%% Tests whether a normalized base name is one of the four numeric scalars.
+xa_gtyp_num_base_p(S) ->
+    xa_str_in(S, "i64", "int", "f64", "num").
+
+%% Least upper bound of two numeric scalar bases, or `nil` when the pair has no `int`/`num` member (keeping the
+%% legacy `i64` vs `f64` join, which widens to gradual `any` rather than collapsing to `num`).
+xa_gtyp_num_join_base(S1, S2) ->
+    case al_null(case al_truthy(xa_gtyp_num_base_p(S1)) of true -> xa_gtyp_num_base_p(S2); false -> nil end) of
+        true -> nil;
+        false -> case (al_null(xa_str_in(S1, "int", "num")) andalso al_null(xa_str_in(S2, "int", "num"))) of
+            true -> nil;
+            false -> case (al_truthy(xa_str_in(S1, "i64", "int")) andalso al_truthy(xa_str_in(S2, "i64", "int"))) of
+                true -> "int";
+                false -> "num"
             end
         end
     end.
@@ -3003,6 +3195,14 @@ xa_gtyp_chk_targ_kinds(Hs, Params, Args) ->
             end
     end.
 
+%% Primitive or declared type a bare type symbol names in the generic pass. A `num` or `number` the program
+%% declares a struct, ADT or alias for resolves to that declaration; every other name keeps `xa-norm-sym-type`.
+xa_gtyp_sym_type(Low, St0) ->
+    case (al_truthy(xa_num_prim_name_p(Low)) andalso al_truthy(xa_tdecl_any_p(Low, St0))) of
+        true -> ("struct:" ++ Low);
+        false -> xa_norm_sym_type(Low)
+    end.
+
 %% Explicit-stack evaluator instantiating a raw surface type expression into a generic-unifier term (`"tp"`,
 %% `"uv"`, `"g"`, `"?"`, `"values"`, `"fn"`, or base string).
 xa_gtyp_raw_eval(Rawt, Tmap, St0, Kstk) ->
@@ -3042,7 +3242,7 @@ xa_gtyp_raw_eval(Rawt, Tmap, St0, Kstk) ->
                                             Alltp = xa_sb_get_val(" ?all_tparams", St0),
                                             case al_truthy(xa_sb_has_p(Low, Alltp)) of
                                                 true -> xa_gtyp_raw_cont(["tp", Low], Tmap, St0, Kstk);
-                                                false -> xa_gtyp_raw_cont(xa_gtyp_norm_base(xa_norm_sym_type(Low)), Tmap, St0, Kstk)
+                                                false -> xa_gtyp_raw_cont(xa_gtyp_norm_base(xa_gtyp_sym_type(Low, St0)), Tmap, St0, Kstk)
                                             end
                                     end;
                                     false -> case ((is_list(Rawt) andalso Rawt =/= []) andalso is_atom(al_car(Rawt))) of
@@ -5883,363 +6083,369 @@ xa_gtyp_unify_loop_n(Stk, Subst, N0) ->
                                     Subst,
                                     N
                                 );
-                                false -> case ((T1 =:= nil orelse T1 =:= []) andalso
-                                    (not (T2 =:= nil orelse T2 =:= [])) andalso
-                                    (not ((is_list(T2) andalso T2 =/= []) andalso (al_car(T2) =:= "eff"))) andalso
-                                    al_truthy(xa_gtyp_eff_cast_bad_p(T2, xa_gtyp_absorb_unk_deep(al_cdr(Pr), Subst)))) of
-                                    true -> al_cons(nil, Subst);
-                                    false -> case ((T2 =:= nil orelse T2 =:= []) andalso
-                                        (is_list(T1) andalso T1 =/= []) andalso
-                                        (al_car(T1) =:= "eff") andalso
-                                        al_null(xa_gtyp_evars_has_euv_p(al_nth(2, T1)))) of
+                                false -> case (T1 =:= 'xa-gtyp-eff-cov') of
+                                    true -> xa_gtyp_unify_eff_cov(T2, Rem, Subst, N);
+                                    false -> case ((T1 =:= nil orelse T1 =:= []) andalso
+                                        (not (T2 =:= nil orelse T2 =:= [])) andalso
+                                        (not ((is_list(T2) andalso T2 =/= []) andalso (al_car(T2) =:= "eff"))) andalso
+                                        al_truthy(xa_gtyp_eff_cast_bad_p(T2, xa_gtyp_absorb_unk_deep(al_cdr(Pr), Subst)))) of
                                         true -> al_cons(nil, Subst);
-                                        false -> case ((T1 =:= nil orelse T1 =:= []) andalso
-                                            (is_list(T2) andalso T2 =/= []) andalso
-                                            (not (al_car(T2) =:= "eff"))) of
-                                            true -> xa_gtyp_unify_loop_n(Rem, xa_gtyp_absorb_unk_deep(al_cdr(Pr), Subst), N);
-                                            false -> case ((T2 =:= "__err__") andalso (is_list(T1) andalso T1 =/= []) andalso (al_car(T1) =:= "uv")) of
-                                                true -> xa_gtyp_unify_loop_n(Rem, xa_avl_put(xa_gtyp_uv_key(al_nth(1, T1)), "__err__", Subst), N);
-                                                false -> case ((T1 =:= nil orelse T1 =:= []) orelse
-                                                    (T2 =:= nil orelse T2 =:= []) orelse
-                                                    (T1 =:= "__err__") orelse
-                                                    (T2 =:= "__err__")) of
-                                                    true -> xa_gtyp_unify_loop_n(Rem, Subst, N);
-                                                    false -> case ((is_list(T1) andalso T1 =/= []) andalso (al_car(T1) =:= "uv")) of
-                                                        true -> case ((is_list(T2) andalso T2 =/= []) andalso
-                                                            (al_car(T2) =:= "uv") andalso
-                                                            (al_nth(1, T1) =:= al_nth(1, T2))) of
-                                                            true -> xa_gtyp_unify_loop_n(Rem, Subst, N);
-                                                            false -> case (T2 =:= "__het__") of
-                                                                true -> xa_gtyp_unify_loop_n(Rem, xa_avl_put(xa_gtyp_uv_key(al_nth(1, T1)), nil, Subst), N);
-                                                                false -> case al_truthy(xa_gtyp_occurs_p(al_nth(1, T1), [T2], Subst)) of
-                                                                    true -> al_cons(nil, Subst);
-                                                                    false -> S1_1 = xa_avl_put(xa_gtyp_uv_key(al_nth(1, T1)), xa_gtyp_strip_vec_tp(T2), Subst),
-                                                                    xa_gtyp_unify_loop_n(
-                                                                        Rem,
-                                                                        case al_truthy(xa_gtyp_has_bot_p(T2, Subst)) of
-                                                                            true -> xa_gtyp_rigid_mark(xa_gtyp_uv_key(al_nth(1, T1)), S1_1);
-                                                                            false -> S1_1
-                                                                        end,
-                                                                        N
-                                                                    )
-                                                                end
-                                                            end
-                                                        end;
-                                                        false -> case ((is_list(T2) andalso T2 =/= []) andalso (al_car(T2) =:= "uv")) of
-                                                            true -> case (T1 =:= "__het__") of
-                                                                true -> xa_gtyp_unify_loop_n(Rem, xa_avl_put(xa_gtyp_uv_key(al_nth(1, T2)), nil, Subst), N);
-                                                                false -> case al_truthy(xa_gtyp_occurs_p(al_nth(1, T2), [T1], Subst)) of
-                                                                    true -> al_cons(nil, Subst);
-                                                                    false -> xa_gtyp_unify_loop_n(
-                                                                        Rem,
-                                                                        xa_avl_put(xa_gtyp_uv_key(al_nth(1, T2)), xa_gtyp_strip_vec_tp(T1), Subst),
-                                                                        N
-                                                                    )
+                                        false -> case ((T2 =:= nil orelse T2 =:= []) andalso
+                                            (is_list(T1) andalso T1 =/= []) andalso
+                                            (al_car(T1) =:= "eff") andalso
+                                            al_null(xa_gtyp_evars_has_euv_p(al_nth(2, T1)))) of
+                                            true -> al_cons(nil, Subst);
+                                            false -> case ((T1 =:= nil orelse T1 =:= []) andalso
+                                                (is_list(T2) andalso T2 =/= []) andalso
+                                                (not (al_car(T2) =:= "eff"))) of
+                                                true -> xa_gtyp_unify_loop_n(Rem, xa_gtyp_absorb_unk_deep(al_cdr(Pr), Subst), N);
+                                                false -> case ((T2 =:= "__err__") andalso (is_list(T1) andalso T1 =/= []) andalso (al_car(T1) =:= "uv")) of
+                                                    true -> xa_gtyp_unify_loop_n(Rem, xa_avl_put(xa_gtyp_uv_key(al_nth(1, T1)), "__err__", Subst), N);
+                                                    false -> case ((T1 =:= nil orelse T1 =:= []) orelse
+                                                        (T2 =:= nil orelse T2 =:= []) orelse
+                                                        (T1 =:= "__err__") orelse
+                                                        (T2 =:= "__err__")) of
+                                                        true -> xa_gtyp_unify_loop_n(Rem, Subst, N);
+                                                        false -> case ((is_list(T1) andalso T1 =/= []) andalso (al_car(T1) =:= "uv")) of
+                                                            true -> case ((is_list(T2) andalso T2 =/= []) andalso
+                                                                (al_car(T2) =:= "uv") andalso
+                                                                (al_nth(1, T1) =:= al_nth(1, T2))) of
+                                                                true -> xa_gtyp_unify_loop_n(Rem, Subst, N);
+                                                                false -> case (T2 =:= "__het__") of
+                                                                    true -> xa_gtyp_unify_loop_n(Rem, xa_avl_put(xa_gtyp_uv_key(al_nth(1, T1)), nil, Subst), N);
+                                                                    false -> case al_truthy(xa_gtyp_occurs_p(al_nth(1, T1), [T2], Subst)) of
+                                                                        true -> al_cons(nil, Subst);
+                                                                        false -> S1_1 = xa_avl_put(xa_gtyp_uv_key(al_nth(1, T1)), xa_gtyp_strip_vec_tp(T2), Subst),
+                                                                        xa_gtyp_unify_loop_n(
+                                                                            Rem,
+                                                                            case al_truthy(xa_gtyp_has_bot_p(T2, Subst)) of
+                                                                                true -> xa_gtyp_rigid_mark(xa_gtyp_uv_key(al_nth(1, T1)), S1_1);
+                                                                                false -> S1_1
+                                                                            end,
+                                                                            N
+                                                                        )
+                                                                    end
                                                                 end
                                                             end;
-                                                            false -> case (T1 =:= "nil") of
-                                                                true -> case ((T2 =:= "nil") orelse (T2 =:= "bool") orelse (T2 =:= "list")) of
-                                                                    true -> xa_gtyp_unify_loop_n(Rem, Subst, N);
-                                                                    false -> case ((is_list(T2) andalso T2 =/= []) andalso (al_car(T2) =:= "?")) of
-                                                                        true -> xa_gtyp_unify_loop_n(Rem, Subst, N);
-                                                                        false -> case ((is_list(T2) andalso T2 =/= []) andalso
-                                                                            ((al_car(T2) =:= "g") orelse (al_car(T2) =:= "h")) andalso
-                                                                            (al_nth(1, T2) =:= "list")) of
-                                                                            true -> xa_gtyp_unify_loop_n(Rem, Subst, N);
-                                                                            false -> case ((is_list(T2) andalso T2 =/= []) andalso (al_car(T2) =:= "u")) of
-                                                                                true -> xa_gtyp_unify_loop_n(
-                                                                                    [al_cons(T1, al_nth(1, T2)) | al_cons(al_cons(T1, al_nth(2, T2)), Rem)],
-                                                                                    Subst,
-                                                                                    N
-                                                                                );
-                                                                                false -> case al_truthy(xa_gtyp_or_p(T2)) of
-                                                                                    true -> case al_truthy(xa_gtyp_or_nil_ok_p(al_nth(1, T2))) of
-                                                                                        true -> xa_gtyp_unify_loop_n(Rem, Subst, N);
-                                                                                        false -> al_cons(nil, Subst)
-                                                                                    end;
-                                                                                    false -> al_cons(nil, Subst)
-                                                                                end
-                                                                            end
-                                                                        end
+                                                            false -> case ((is_list(T2) andalso T2 =/= []) andalso (al_car(T2) =:= "uv")) of
+                                                                true -> case (T1 =:= "__het__") of
+                                                                    true -> xa_gtyp_unify_loop_n(Rem, xa_avl_put(xa_gtyp_uv_key(al_nth(1, T2)), nil, Subst), N);
+                                                                    false -> case al_truthy(xa_gtyp_occurs_p(al_nth(1, T2), [T1], Subst)) of
+                                                                        true -> al_cons(nil, Subst);
+                                                                        false -> xa_gtyp_unify_loop_n(
+                                                                            Rem,
+                                                                            xa_avl_put(xa_gtyp_uv_key(al_nth(1, T2)), xa_gtyp_strip_vec_tp(T1), Subst),
+                                                                            N
+                                                                        )
                                                                     end
                                                                 end;
-                                                                false -> case (T2 =:= "nil") of
-                                                                    true -> al_cons(nil, Subst);
-                                                                    false -> case ((is_list(T2) andalso T2 =/= []) andalso (al_car(T2) =:= "?")) of
-                                                                        true -> case ((is_list(T1) andalso T1 =/= []) andalso (al_car(T1) =:= "?")) of
-                                                                            true -> xa_gtyp_unify_loop_n(al_cons(al_cons(al_nth(1, T1), al_nth(1, T2)), Rem), Subst, N);
-                                                                            false -> xa_gtyp_unify_loop_n(al_cons(al_cons(T1, al_nth(1, T2)), Rem), Subst, N)
-                                                                        end;
-                                                                        false -> case ((is_list(T1) andalso T1 =/= []) andalso (al_car(T1) =:= "?")) of
-                                                                            true -> al_cons(nil, Subst);
-                                                                            false -> case al_truthy(xa_gtyp_or_p(T1)) of
-                                                                                true -> case al_truthy(xa_gtyp_or_p(T2)) of
-                                                                                    true ->
-                                                                                        R = xa_gtyp_unify_or_all(al_nth(1, T1), al_nth(1, T2), Subst, N),
-                                                                                        case al_truthy(al_car(R)) of
-                                                                                            true -> xa_gtyp_unify_loop_n(Rem, al_cdr(R), N);
-                                                                                            false -> al_cons(nil, Subst)
-                                                                                        end;
-                                                                                    false ->
-                                                                                        R_1 = xa_gtyp_unify_or_every(al_nth(1, T1), T2, Subst, N),
-                                                                                        case al_truthy(al_car(R_1)) of
-                                                                                            true -> xa_gtyp_unify_loop_n(Rem, al_cdr(R_1), N);
-                                                                                            false -> al_cons(nil, Subst)
-                                                                                        end
-                                                                                end;
-                                                                                false -> case al_truthy(xa_gtyp_or_p(T2)) of
-                                                                                    true -> R_2 = xa_gtyp_unify_or_some(T1, al_nth(1, T2), Subst, N),
-                                                                                    case al_truthy(al_car(R_2)) of
-                                                                                        true -> xa_gtyp_unify_loop_n(Rem, al_cdr(R_2), N);
-                                                                                        false -> al_cons(nil, Subst)
-                                                                                    end;
-                                                                                    false -> case ((is_list(T1) andalso T1 =/= []) andalso
-                                                                                        (al_car(T1) =:= "eff") andalso
-                                                                                        (is_list(T2) andalso T2 =/= []) andalso
-                                                                                        (al_car(T2) =:= "eff")) of
-                                                                                        true -> case (al_truthy(xa_gtyp_eff_sub_p(T1, T2)) andalso al_truthy(xa_gtyp_eff_sub_p(T2, T1))) of
+                                                                false -> case (T1 =:= "nil") of
+                                                                    true -> case ((T2 =:= "nil") orelse (T2 =:= "bool") orelse (T2 =:= "list")) of
+                                                                        true -> xa_gtyp_unify_loop_n(Rem, Subst, N);
+                                                                        false -> case ((is_list(T2) andalso T2 =/= []) andalso (al_car(T2) =:= "?")) of
+                                                                            true -> xa_gtyp_unify_loop_n(Rem, Subst, N);
+                                                                            false -> case ((is_list(T2) andalso T2 =/= []) andalso
+                                                                                ((al_car(T2) =:= "g") orelse (al_car(T2) =:= "h")) andalso
+                                                                                (al_nth(1, T2) =:= "list")) of
+                                                                                true -> xa_gtyp_unify_loop_n(Rem, Subst, N);
+                                                                                false -> case ((is_list(T2) andalso T2 =/= []) andalso (al_car(T2) =:= "u")) of
+                                                                                    true -> xa_gtyp_unify_loop_n(
+                                                                                        [al_cons(T1, al_nth(1, T2)) | al_cons(al_cons(T1, al_nth(2, T2)), Rem)],
+                                                                                        Subst,
+                                                                                        N
+                                                                                    );
+                                                                                    false -> case al_truthy(xa_gtyp_or_p(T2)) of
+                                                                                        true -> case al_truthy(xa_gtyp_or_nil_ok_p(al_nth(1, T2))) of
                                                                                             true -> xa_gtyp_unify_loop_n(Rem, Subst, N);
                                                                                             false -> al_cons(nil, Subst)
                                                                                         end;
-                                                                                        false -> case (((is_list(T1) andalso T1 =/= []) andalso (al_car(T1) =:= "eff")) orelse
-                                                                                            ((is_list(T2) andalso T2 =/= []) andalso (al_car(T2) =:= "eff"))) of
-                                                                                            true -> al_cons(nil, Subst);
-                                                                                            false -> case (al_truthy(xa_gtyp_vn_p(T1)) orelse al_truthy(xa_gtyp_vn_p(T2))) of
-                                                                                                true -> R_3 = xa_gtyp_unify_vn(T1, T2, Rem, Subst, N),
-                                                                                                case al_truthy(al_car(R_3)) of
-                                                                                                    true -> R_3;
-                                                                                                    false -> al_cons(nil, Subst)
-                                                                                                end;
-                                                                                                false -> case ((is_list(T1) andalso T1 =/= []) andalso
-                                                                                                    (al_car(T1) =:= "values") andalso
-                                                                                                    (is_list(T2) andalso T2 =/= []) andalso
-                                                                                                    (al_car(T2) =:= "values")) of
-                                                                                                    true -> case (xa_list_len(al_nth(1, T1)) =:= xa_list_len(al_nth(1, T2))) of
-                                                                                                        true -> xa_gtyp_unify_loop_n(xa_gtyp_push_pairs(al_nth(1, T1), al_nth(1, T2), Rem), Subst, N);
+                                                                                        false -> al_cons(nil, Subst)
+                                                                                    end
+                                                                                end
+                                                                            end
+                                                                        end
+                                                                    end;
+                                                                    false -> case (T2 =:= "nil") of
+                                                                        true -> al_cons(nil, Subst);
+                                                                        false -> case ((is_list(T2) andalso T2 =/= []) andalso (al_car(T2) =:= "?")) of
+                                                                            true -> case ((is_list(T1) andalso T1 =/= []) andalso (al_car(T1) =:= "?")) of
+                                                                                true -> xa_gtyp_unify_loop_n(al_cons(al_cons(al_nth(1, T1), al_nth(1, T2)), Rem), Subst, N);
+                                                                                false -> xa_gtyp_unify_loop_n(al_cons(al_cons(T1, al_nth(1, T2)), Rem), Subst, N)
+                                                                            end;
+                                                                            false -> case ((is_list(T1) andalso T1 =/= []) andalso (al_car(T1) =:= "?")) of
+                                                                                true -> al_cons(nil, Subst);
+                                                                                false -> case al_truthy(xa_gtyp_or_p(T1)) of
+                                                                                    true -> case al_truthy(xa_gtyp_or_p(T2)) of
+                                                                                        true ->
+                                                                                            R = xa_gtyp_unify_or_all(al_nth(1, T1), al_nth(1, T2), Subst, N),
+                                                                                            case al_truthy(al_car(R)) of
+                                                                                                true -> xa_gtyp_unify_loop_n(Rem, al_cdr(R), N);
+                                                                                                false -> al_cons(nil, Subst)
+                                                                                            end;
+                                                                                        false ->
+                                                                                            R_1 = xa_gtyp_unify_or_every(al_nth(1, T1), T2, Subst, N),
+                                                                                            case al_truthy(al_car(R_1)) of
+                                                                                                true -> xa_gtyp_unify_loop_n(Rem, al_cdr(R_1), N);
+                                                                                                false -> al_cons(nil, Subst)
+                                                                                            end
+                                                                                    end;
+                                                                                    false -> case al_truthy(xa_gtyp_or_p(T2)) of
+                                                                                        true -> R_2 = xa_gtyp_unify_or_some(T1, al_nth(1, T2), Subst, N),
+                                                                                        case al_truthy(al_car(R_2)) of
+                                                                                            true -> xa_gtyp_unify_loop_n(Rem, al_cdr(R_2), N);
+                                                                                            false -> al_cons(nil, Subst)
+                                                                                        end;
+                                                                                        false -> case ((is_list(T1) andalso T1 =/= []) andalso
+                                                                                            (al_car(T1) =:= "eff") andalso
+                                                                                            (is_list(T2) andalso T2 =/= []) andalso
+                                                                                            (al_car(T2) =:= "eff")) of
+                                                                                            true -> case (al_truthy(xa_gtyp_eff_sub_p(T1, T2)) andalso al_truthy(xa_gtyp_eff_sub_p(T2, T1))) of
+                                                                                                true -> xa_gtyp_unify_loop_n(Rem, Subst, N);
+                                                                                                false -> al_cons(nil, Subst)
+                                                                                            end;
+                                                                                            false -> case (((is_list(T1) andalso T1 =/= []) andalso (al_car(T1) =:= "eff")) orelse
+                                                                                                ((is_list(T2) andalso T2 =/= []) andalso (al_car(T2) =:= "eff"))) of
+                                                                                                true -> al_cons(nil, Subst);
+                                                                                                false -> case (al_truthy(xa_gtyp_vn_p(T1)) orelse al_truthy(xa_gtyp_vn_p(T2))) of
+                                                                                                    true -> R_3 = xa_gtyp_unify_vn(T1, T2, Rem, Subst, N),
+                                                                                                    case al_truthy(al_car(R_3)) of
+                                                                                                        true -> R_3;
                                                                                                         false -> al_cons(nil, Subst)
                                                                                                     end;
-                                                                                                    false -> case (((is_list(T1) andalso T1 =/= []) andalso (al_car(T1) =:= "values")) orelse
-                                                                                                        ((is_list(T2) andalso T2 =/= []) andalso (al_car(T2) =:= "values"))) of
-                                                                                                        true -> al_cons(nil, Subst);
-                                                                                                        false -> case (is_list(T1) andalso is_list(T2)) of
-                                                                                                            true -> case (T1 =:= T2) of
-                                                                                                                true -> xa_gtyp_unify_loop_n(Rem, Subst, N);
-                                                                                                                false -> case ((T1 =:= "vec") andalso
-                                                                                                                    al_truthy(xa_typ_is_struct_p(T2)) andalso
-                                                                                                                    al_truthy(xa_gtyp_nom_claim_p(T2, Subst))) of
-                                                                                                                    true -> al_cons(nil, Subst);
-                                                                                                                    false -> case ((al_truthy(xa_typ_is_struct_p(T1)) andalso (T2 =:= "vec")) orelse
-                                                                                                                        (al_truthy(xa_typ_is_struct_p(T2)) andalso (T1 =:= "vec")) orelse
-                                                                                                                        ((T1 =:= "list") andalso (T2 =:= "pair")) orelse
-                                                                                                                        ((T1 =:= "pair") andalso (T2 =:= "list"))) of
+                                                                                                    false -> case ((is_list(T1) andalso T1 =/= []) andalso
+                                                                                                        (al_car(T1) =:= "values") andalso
+                                                                                                        (is_list(T2) andalso T2 =/= []) andalso
+                                                                                                        (al_car(T2) =:= "values")) of
+                                                                                                        true -> case (xa_list_len(al_nth(1, T1)) =:= xa_list_len(al_nth(1, T2))) of
+                                                                                                            true -> xa_gtyp_unify_loop_n(xa_gtyp_push_pairs(al_nth(1, T1), al_nth(1, T2), Rem), Subst, N);
+                                                                                                            false -> al_cons(nil, Subst)
+                                                                                                        end;
+                                                                                                        false -> case (((is_list(T1) andalso T1 =/= []) andalso (al_car(T1) =:= "values")) orelse
+                                                                                                            ((is_list(T2) andalso T2 =/= []) andalso (al_car(T2) =:= "values"))) of
+                                                                                                            true -> al_cons(nil, Subst);
+                                                                                                            false -> case (is_list(T1) andalso is_list(T2)) of
+                                                                                                                true -> case (T1 =:= T2) of
+                                                                                                                    true -> xa_gtyp_unify_loop_n(Rem, Subst, N);
+                                                                                                                    false -> case al_truthy(xa_gtyp_num_widen_ok_p(T1, T2)) of
                                                                                                                         true -> xa_gtyp_unify_loop_n(Rem, Subst, N);
-                                                                                                                        false -> al_cons(nil, Subst)
-                                                                                                                    end
-                                                                                                                end
-                                                                                                            end;
-                                                                                                            false -> case ((is_list(T1) andalso T1 =/= []) andalso
-                                                                                                                (al_car(T1) =:= "h") andalso
-                                                                                                                (is_list(T2) andalso T2 =/= []) andalso
-                                                                                                                (al_car(T2) =:= "h")) of
-                                                                                                                true -> case al_null((al_nth(1, T1) =:= al_nth(1, T2))) of
-                                                                                                                    true -> al_cons(nil, Subst);
-                                                                                                                    false -> case al_truthy(xa_gtyp_het_vec_slots_p(T2)) of
-                                                                                                                        true -> xa_gtyp_unify_het_slots(xa_nth_safe(2, T1), T2, Rem, Subst, N);
-                                                                                                                        false -> case al_null(xa_gtyp_het_list_elems_p(T2)) of
-                                                                                                                            true -> xa_gtyp_unify_loop_n(Rem, Subst, N);
-                                                                                                                            false -> case al_truthy(xa_gtyp_het_list_elems_p(T1)) of
-                                                                                                                                true -> R_4 = xa_gtyp_unify_or_all(al_nth(2, T1), al_nth(2, T2), Subst, N),
-                                                                                                                                case al_truthy(al_car(R_4)) of
-                                                                                                                                    true -> xa_gtyp_unify_loop_n(Rem, al_cdr(R_4), N);
-                                                                                                                                    false -> al_cons(nil, Subst)
-                                                                                                                                end;
+                                                                                                                        false -> case ((T1 =:= "vec") andalso
+                                                                                                                            al_truthy(xa_typ_is_struct_p(T2)) andalso
+                                                                                                                            al_truthy(xa_gtyp_nom_claim_p(T2, Subst))) of
+                                                                                                                            true -> al_cons(nil, Subst);
+                                                                                                                            false -> case ((al_truthy(xa_typ_is_struct_p(T1)) andalso (T2 =:= "vec")) orelse
+                                                                                                                                (al_truthy(xa_typ_is_struct_p(T2)) andalso (T1 =:= "vec")) orelse
+                                                                                                                                ((T1 =:= "list") andalso (T2 =:= "pair")) orelse
+                                                                                                                                ((T1 =:= "pair") andalso (T2 =:= "list"))) of
+                                                                                                                                true -> xa_gtyp_unify_loop_n(Rem, Subst, N);
                                                                                                                                 false -> al_cons(nil, Subst)
                                                                                                                             end
                                                                                                                         end
                                                                                                                     end
                                                                                                                 end;
-                                                                                                                false -> case ((is_list(T1) andalso T1 =/= []) andalso (al_car(T1) =:= "h") andalso is_list(T2)) of
-                                                                                                                    true -> case al_truthy(xa_gtyp_het_compat_str_p(T1, T2)) of
-                                                                                                                        true -> xa_gtyp_unify_loop_n(Rem, Subst, N);
-                                                                                                                        false -> al_cons(nil, Subst)
-                                                                                                                    end;
-                                                                                                                    false -> case (is_list(T1) andalso (is_list(T2) andalso T2 =/= []) andalso (al_car(T2) =:= "h")) of
-                                                                                                                        true -> case al_null(xa_gtyp_het_compat_str_p(T2, T1)) of
-                                                                                                                            true -> al_cons(nil, Subst);
-                                                                                                                            false -> case al_truthy(xa_gtyp_het_vec_slots_p(T2)) of
-                                                                                                                                true -> xa_gtyp_unify_het_slots(nil, T2, Rem, Subst, N);
-                                                                                                                                false -> xa_gtyp_unify_loop_n(Rem, Subst, N)
-                                                                                                                            end
-                                                                                                                        end;
-                                                                                                                        false -> case ((is_list(T1) andalso T1 =/= []) andalso
-                                                                                                                            (al_car(T1) =:= "h") andalso
-                                                                                                                            (is_list(T2) andalso T2 =/= []) andalso
-                                                                                                                            (al_car(T2) =:= "g")) of
-                                                                                                                            true -> case ((al_nth(1, T1) =:= "vec") andalso (al_nth(1, T2) =:= "tuple")) of
-                                                                                                                                true -> Lits = xa_nth_safe(2, T1),
-                                                                                                                                Es = al_nth(2, T2),
-                                                                                                                                case ((is_list(Lits) andalso Lits =/= []) andalso (xa_list_len(Lits) =:= xa_list_len(Es))) of
-                                                                                                                                    true -> xa_gtyp_unify_loop_n(xa_gtyp_push_pairs(Lits, Es, Rem), Subst, N);
-                                                                                                                                    false -> al_cons(nil, Subst)
-                                                                                                                                end;
-                                                                                                                                false -> case al_truthy(xa_gtyp_het_or_elem_p(T1, T2, Subst)) of
-                                                                                                                                    true -> xa_gtyp_unify_loop_n(xa_gtyp_push_all_to_one(al_nth(2, T1), al_car(al_nth(2, T2)), Rem), Subst, N);
-                                                                                                                                    false -> case al_truthy(xa_gtyp_het_compat_g_p(T1, T2, Subst)) of
-                                                                                                                                        true -> case al_pairp(xa_nth_safe(3, T2)) of
-                                                                                                                                            true -> xa_gtyp_unify_lit_slots(xa_nth_safe(2, T1), al_nth(3, T2), T2, Rem, Subst, N);
-                                                                                                                                            false -> xa_gtyp_unify_loop_n(Rem, Subst, N)
-                                                                                                                                        end;
+                                                                                                                false -> case ((is_list(T1) andalso T1 =/= []) andalso
+                                                                                                                    (al_car(T1) =:= "h") andalso
+                                                                                                                    (is_list(T2) andalso T2 =/= []) andalso
+                                                                                                                    (al_car(T2) =:= "h")) of
+                                                                                                                    true -> case al_null((al_nth(1, T1) =:= al_nth(1, T2))) of
+                                                                                                                        true -> al_cons(nil, Subst);
+                                                                                                                        false -> case al_truthy(xa_gtyp_het_vec_slots_p(T2)) of
+                                                                                                                            true -> xa_gtyp_unify_het_slots(xa_nth_safe(2, T1), T2, Rem, Subst, N);
+                                                                                                                            false -> case al_null(xa_gtyp_het_list_elems_p(T2)) of
+                                                                                                                                true -> xa_gtyp_unify_loop_n(Rem, Subst, N);
+                                                                                                                                false -> case al_truthy(xa_gtyp_het_list_elems_p(T1)) of
+                                                                                                                                    true -> R_4 = xa_gtyp_unify_or_all(al_nth(2, T1), al_nth(2, T2), Subst, N),
+                                                                                                                                    case al_truthy(al_car(R_4)) of
+                                                                                                                                        true -> xa_gtyp_unify_loop_n(Rem, al_cdr(R_4), N);
                                                                                                                                         false -> al_cons(nil, Subst)
-                                                                                                                                    end
+                                                                                                                                    end;
+                                                                                                                                    false -> al_cons(nil, Subst)
+                                                                                                                                end
+                                                                                                                            end
+                                                                                                                        end
+                                                                                                                    end;
+                                                                                                                    false -> case ((is_list(T1) andalso T1 =/= []) andalso (al_car(T1) =:= "h") andalso is_list(T2)) of
+                                                                                                                        true -> case al_truthy(xa_gtyp_het_compat_str_p(T1, T2)) of
+                                                                                                                            true -> xa_gtyp_unify_loop_n(Rem, Subst, N);
+                                                                                                                            false -> al_cons(nil, Subst)
+                                                                                                                        end;
+                                                                                                                        false -> case (is_list(T1) andalso (is_list(T2) andalso T2 =/= []) andalso (al_car(T2) =:= "h")) of
+                                                                                                                            true -> case al_null(xa_gtyp_het_compat_str_p(T2, T1)) of
+                                                                                                                                true -> al_cons(nil, Subst);
+                                                                                                                                false -> case al_truthy(xa_gtyp_het_vec_slots_p(T2)) of
+                                                                                                                                    true -> xa_gtyp_unify_het_slots(nil, T2, Rem, Subst, N);
+                                                                                                                                    false -> xa_gtyp_unify_loop_n(Rem, Subst, N)
                                                                                                                                 end
                                                                                                                             end;
                                                                                                                             false -> case ((is_list(T1) andalso T1 =/= []) andalso
-                                                                                                                                (al_car(T1) =:= "g") andalso
+                                                                                                                                (al_car(T1) =:= "h") andalso
                                                                                                                                 (is_list(T2) andalso T2 =/= []) andalso
-                                                                                                                                (al_car(T2) =:= "h")) of
-                                                                                                                                true -> case al_null(xa_gtyp_het_compat_g_p(T2, T1, Subst)) of
-                                                                                                                                    true -> al_cons(nil, Subst);
-                                                                                                                                    false -> case al_truthy(xa_gtyp_het_vec_slots_p(T2)) of
-                                                                                                                                        true -> xa_gtyp_unify_het_slots(xa_nth_safe(3, T1), T2, Rem, Subst, N);
-                                                                                                                                        false -> xa_gtyp_unify_loop_n(Rem, Subst, N)
+                                                                                                                                (al_car(T2) =:= "g")) of
+                                                                                                                                true -> case ((al_nth(1, T1) =:= "vec") andalso (al_nth(1, T2) =:= "tuple")) of
+                                                                                                                                    true -> Lits = xa_nth_safe(2, T1),
+                                                                                                                                    Es = al_nth(2, T2),
+                                                                                                                                    case ((is_list(Lits) andalso Lits =/= []) andalso (xa_list_len(Lits) =:= xa_list_len(Es))) of
+                                                                                                                                        true -> xa_gtyp_unify_loop_n(xa_gtyp_push_pairs(Lits, Es, Rem), Subst, N);
+                                                                                                                                        false -> al_cons(nil, Subst)
+                                                                                                                                    end;
+                                                                                                                                    false -> case al_truthy(xa_gtyp_het_or_elem_p(T1, T2, Subst)) of
+                                                                                                                                        true -> xa_gtyp_unify_loop_n(xa_gtyp_push_all_to_one(al_nth(2, T1), al_car(al_nth(2, T2)), Rem), Subst, N);
+                                                                                                                                        false -> case al_truthy(xa_gtyp_het_compat_g_p(T1, T2, Subst)) of
+                                                                                                                                            true -> case al_pairp(xa_nth_safe(3, T2)) of
+                                                                                                                                                true -> xa_gtyp_unify_lit_slots(xa_nth_safe(2, T1), al_nth(3, T2), T2, Rem, Subst, N);
+                                                                                                                                                false -> xa_gtyp_unify_loop_n(Rem, Subst, N)
+                                                                                                                                            end;
+                                                                                                                                            false -> al_cons(nil, Subst)
+                                                                                                                                        end
                                                                                                                                     end
                                                                                                                                 end;
                                                                                                                                 false -> case ((is_list(T1) andalso T1 =/= []) andalso
-                                                                                                                                    ((al_car(T1) =:= "g") orelse (al_car(T1) =:= "m")) andalso
-                                                                                                                                    is_list(T2)) of
-                                                                                                                                    true -> case al_truthy(xa_gtyp_gradual_compat_p(T1, T2)) of
-                                                                                                                                        true -> xa_gtyp_unify_loop_n(Rem, Subst, N);
-                                                                                                                                        false -> al_cons(nil, Subst)
+                                                                                                                                    (al_car(T1) =:= "g") andalso
+                                                                                                                                    (is_list(T2) andalso T2 =/= []) andalso
+                                                                                                                                    (al_car(T2) =:= "h")) of
+                                                                                                                                    true -> case al_null(xa_gtyp_het_compat_g_p(T2, T1, Subst)) of
+                                                                                                                                        true -> al_cons(nil, Subst);
+                                                                                                                                        false -> case al_truthy(xa_gtyp_het_vec_slots_p(T2)) of
+                                                                                                                                            true -> xa_gtyp_unify_het_slots(xa_nth_safe(3, T1), T2, Rem, Subst, N);
+                                                                                                                                            false -> xa_gtyp_unify_loop_n(Rem, Subst, N)
+                                                                                                                                        end
                                                                                                                                     end;
-                                                                                                                                    false -> case (is_list(T1) andalso
-                                                                                                                                        (is_list(T2) andalso T2 =/= []) andalso
-                                                                                                                                        ((al_car(T2) =:= "g") orelse (al_car(T2) =:= "m"))) of
-                                                                                                                                        true -> case (al_truthy(xa_gtyp_gradual_compat_p(T2, T1)) andalso al_null(xa_gtyp_eff_cast_bad_p(T2, Subst))) of
-                                                                                                                                            true -> xa_gtyp_unify_loop_n(Rem, xa_gtyp_absorb_unk_deep(T2, Subst), N);
+                                                                                                                                    false -> case ((is_list(T1) andalso T1 =/= []) andalso
+                                                                                                                                        ((al_car(T1) =:= "g") orelse (al_car(T1) =:= "m")) andalso
+                                                                                                                                        is_list(T2)) of
+                                                                                                                                        true -> case al_truthy(xa_gtyp_gradual_compat_p(T1, T2)) of
+                                                                                                                                            true -> xa_gtyp_unify_loop_n(Rem, Subst, N);
                                                                                                                                             false -> al_cons(nil, Subst)
                                                                                                                                         end;
-                                                                                                                                        false -> case ((is_list(T1) andalso T1 =/= []) andalso (al_car(T1) =:= "u")) of
-                                                                                                                                            true -> xa_gtyp_unify_loop_n(
-                                                                                                                                                [al_cons(al_nth(1, T1), T2) | al_cons(al_cons(al_nth(2, T1), T2), Rem)],
-                                                                                                                                                Subst,
-                                                                                                                                                N
-                                                                                                                                            );
-                                                                                                                                            false -> case ((is_list(T2) andalso T2 =/= []) andalso (al_car(T2) =:= "u")) of
+                                                                                                                                        false -> case (is_list(T1) andalso
+                                                                                                                                            (is_list(T2) andalso T2 =/= []) andalso
+                                                                                                                                            ((al_car(T2) =:= "g") orelse (al_car(T2) =:= "m"))) of
+                                                                                                                                            true -> case (al_truthy(xa_gtyp_gradual_compat_p(T2, T1)) andalso al_null(xa_gtyp_eff_cast_bad_p(T2, Subst))) of
+                                                                                                                                                true -> xa_gtyp_unify_loop_n(Rem, xa_gtyp_absorb_unk_deep(T2, Subst), N);
+                                                                                                                                                false -> al_cons(nil, Subst)
+                                                                                                                                            end;
+                                                                                                                                            false -> case ((is_list(T1) andalso T1 =/= []) andalso (al_car(T1) =:= "u")) of
                                                                                                                                                 true -> xa_gtyp_unify_loop_n(
-                                                                                                                                                    [al_cons(T1, al_nth(1, T2)) | al_cons(al_cons(T1, al_nth(2, T2)), Rem)],
+                                                                                                                                                    [al_cons(al_nth(1, T1), T2) | al_cons(al_cons(al_nth(2, T1), T2), Rem)],
                                                                                                                                                     Subst,
                                                                                                                                                     N
                                                                                                                                                 );
-                                                                                                                                                false -> case ((is_list(T1) andalso T1 =/= []) andalso (al_car(T1) =:= "fn") andalso (T2 =:= "fn")) of
-                                                                                                                                                    true -> xa_gtyp_unify_loop_n(Rem, Subst, N);
-                                                                                                                                                    false -> case ((T1 =:= "fn") andalso (is_list(T2) andalso T2 =/= []) andalso (al_car(T2) =:= "fn")) of
-                                                                                                                                                        true -> case al_truthy(xa_gtyp_eff_cast_bad_p(T2, Subst)) of
-                                                                                                                                                            true -> al_cons(nil, Subst);
-                                                                                                                                                            false -> xa_gtyp_unify_loop_n(Rem, xa_gtyp_absorb_unk_deep(T2, Subst), N)
-                                                                                                                                                        end;
-                                                                                                                                                        false -> case ((is_list(T1) andalso T1 =/= []) andalso
-                                                                                                                                                            (al_car(T1) =:= "fn") andalso
-                                                                                                                                                            (is_list(T2) andalso T2 =/= []) andalso
-                                                                                                                                                            (al_car(T2) =:= "fn")) of
-                                                                                                                                                            true -> case ((xa_list_len(al_nth(1, T1)) =:= xa_list_len(al_nth(1, T2))) andalso
-                                                                                                                                                                al_truthy(xa_gtyp_eff_sub_p(xa_gtyp_fn_eff(T1), xa_gtyp_fn_eff(T2))) andalso
-                                                                                                                                                                al_null(xa_gtyp_bot_sinks_bad_p(al_nth(1, T2), al_nth(1, T1), Subst))) of
-                                                                                                                                                                true ->
-                                                                                                                                                                    xa_gtyp_unify_loop_n(
-                                                                                                                                                                        al_cons(al_cons(al_nth(2, T1), al_nth(2, T2)), xa_gtyp_push_pairs(al_nth(1, T2), al_nth(1, T1), Rem)),
-                                                                                                                                                                        Subst,
-                                                                                                                                                                        N
-                                                                                                                                                                    );
-                                                                                                                                                                false -> al_cons(nil, Subst)
+                                                                                                                                                false -> case ((is_list(T2) andalso T2 =/= []) andalso (al_car(T2) =:= "u")) of
+                                                                                                                                                    true -> xa_gtyp_unify_loop_n(
+                                                                                                                                                        [al_cons(T1, al_nth(1, T2)) | al_cons(al_cons(T1, al_nth(2, T2)), Rem)],
+                                                                                                                                                        Subst,
+                                                                                                                                                        N
+                                                                                                                                                    );
+                                                                                                                                                    false -> case ((is_list(T1) andalso T1 =/= []) andalso (al_car(T1) =:= "fn") andalso (T2 =:= "fn")) of
+                                                                                                                                                        true -> xa_gtyp_unify_loop_n(Rem, Subst, N);
+                                                                                                                                                        false -> case ((T1 =:= "fn") andalso (is_list(T2) andalso T2 =/= []) andalso (al_car(T2) =:= "fn")) of
+                                                                                                                                                            true -> case al_truthy(xa_gtyp_eff_cast_bad_p(T2, Subst)) of
+                                                                                                                                                                true -> al_cons(nil, Subst);
+                                                                                                                                                                false -> xa_gtyp_unify_loop_n(Rem, xa_gtyp_absorb_unk_deep(T2, Subst), N)
                                                                                                                                                             end;
                                                                                                                                                             false -> case ((is_list(T1) andalso T1 =/= []) andalso
+                                                                                                                                                                (al_car(T1) =:= "fn") andalso
                                                                                                                                                                 (is_list(T2) andalso T2 =/= []) andalso
-                                                                                                                                                                (al_car(T1) =:= "tp") andalso
-                                                                                                                                                                (al_car(T2) =:= "tp")) of
-                                                                                                                                                                true -> case (al_nth(1, T1) =:= al_nth(1, T2)) of
-                                                                                                                                                                    true -> xa_gtyp_unify_loop_n(Rem, Subst, N);
+                                                                                                                                                                (al_car(T2) =:= "fn")) of
+                                                                                                                                                                true -> case ((xa_list_len(al_nth(1, T1)) =:= xa_list_len(al_nth(1, T2))) andalso
+                                                                                                                                                                    al_truthy(xa_gtyp_eff_sub_p(xa_gtyp_fn_eff(T1), xa_gtyp_fn_eff(T2))) andalso
+                                                                                                                                                                    al_null(xa_gtyp_bot_sinks_bad_p(al_nth(1, T2), al_nth(1, T1), Subst))) of
+                                                                                                                                                                    true ->
+                                                                                                                                                                        xa_gtyp_unify_loop_n(
+                                                                                                                                                                            al_cons(al_cons(al_nth(2, T1), al_nth(2, T2)), xa_gtyp_push_pairs(al_nth(1, T2), al_nth(1, T1), Rem)),
+                                                                                                                                                                            Subst,
+                                                                                                                                                                            N
+                                                                                                                                                                        );
                                                                                                                                                                     false -> al_cons(nil, Subst)
                                                                                                                                                                 end;
                                                                                                                                                                 false -> case ((is_list(T1) andalso T1 =/= []) andalso
                                                                                                                                                                     (is_list(T2) andalso T2 =/= []) andalso
-                                                                                                                                                                    ((al_car(T1) =:= "g") orelse (al_car(T1) =:= "m")) andalso
-                                                                                                                                                                    ((al_car(T2) =:= "g") orelse (al_car(T2) =:= "m"))) of
-                                                                                                                                                                    true -> case ((al_nth(1, T1) =:= al_nth(1, T2)) andalso
-                                                                                                                                                                        (xa_list_len(al_nth(2, T1)) =:= xa_list_len(al_nth(2, T2)))) of
-                                                                                                                                                                        true -> Mode = xa_gtyp_inv_mode(al_nth(1, T1)),
-                                                                                                                                                                        case al_truthy(xa_gtyp_inv_args_ok_p(al_nth(1, T1), Mode, al_nth(2, T1), al_nth(2, T2), Subst, 0)) of
-                                                                                                                                                                            true ->
-                                                                                                                                                                                case al_pairp(xa_nth_safe(3, T2)) of
-                                                                                                                                                                                    true ->
-                                                                                                                                                                                        xa_gtyp_unify_lit_slots(
-                                                                                                                                                                                            xa_nth_safe(3, T1),
-                                                                                                                                                                                            al_nth(3, T2),
-                                                                                                                                                                                            T2,
-                                                                                                                                                                                            xa_gtyp_push_g_args(
-                                                                                                                                                                                                al_nth(1, T1),
-                                                                                                                                                                                                Mode,
-                                                                                                                                                                                                al_nth(2, T1),
-                                                                                                                                                                                                al_nth(2, T2),
+                                                                                                                                                                    (al_car(T1) =:= "tp") andalso
+                                                                                                                                                                    (al_car(T2) =:= "tp")) of
+                                                                                                                                                                    true -> case (al_nth(1, T1) =:= al_nth(1, T2)) of
+                                                                                                                                                                        true -> xa_gtyp_unify_loop_n(Rem, Subst, N);
+                                                                                                                                                                        false -> al_cons(nil, Subst)
+                                                                                                                                                                    end;
+                                                                                                                                                                    false -> case ((is_list(T1) andalso T1 =/= []) andalso
+                                                                                                                                                                        (is_list(T2) andalso T2 =/= []) andalso
+                                                                                                                                                                        ((al_car(T1) =:= "g") orelse (al_car(T1) =:= "m")) andalso
+                                                                                                                                                                        ((al_car(T2) =:= "g") orelse (al_car(T2) =:= "m"))) of
+                                                                                                                                                                        true -> case ((al_nth(1, T1) =:= al_nth(1, T2)) andalso
+                                                                                                                                                                            (xa_list_len(al_nth(2, T1)) =:= xa_list_len(al_nth(2, T2)))) of
+                                                                                                                                                                            true -> Mode = xa_gtyp_inv_mode(al_nth(1, T1)),
+                                                                                                                                                                            case al_truthy(xa_gtyp_inv_args_ok_p(al_nth(1, T1), Mode, al_nth(2, T1), al_nth(2, T2), Subst, 0)) of
+                                                                                                                                                                                true ->
+                                                                                                                                                                                    case al_pairp(xa_nth_safe(3, T2)) of
+                                                                                                                                                                                        true ->
+                                                                                                                                                                                            xa_gtyp_unify_lit_slots(
+                                                                                                                                                                                                xa_nth_safe(3, T1),
+                                                                                                                                                                                                al_nth(3, T2),
+                                                                                                                                                                                                T2,
+                                                                                                                                                                                                xa_gtyp_push_g_args(
+                                                                                                                                                                                                    al_nth(1, T1),
+                                                                                                                                                                                                    Mode,
+                                                                                                                                                                                                    al_nth(2, T1),
+                                                                                                                                                                                                    al_nth(2, T2),
+                                                                                                                                                                                                    Subst,
+                                                                                                                                                                                                    0,
+                                                                                                                                                                                                    xa_gtyp_inv_recheck_push(al_nth(1, T1), Mode, al_nth(2, T1), al_nth(2, T2), Subst, Rem)
+                                                                                                                                                                                                ),
                                                                                                                                                                                                 Subst,
-                                                                                                                                                                                                0,
-                                                                                                                                                                                                xa_gtyp_inv_recheck_push(al_nth(1, T1), Mode, al_nth(2, T1), al_nth(2, T2), Subst, Rem)
-                                                                                                                                                                                            ),
-                                                                                                                                                                                            Subst,
-                                                                                                                                                                                            N
-                                                                                                                                                                                        );
-                                                                                                                                                                                    false ->
-                                                                                                                                                                                        xa_gtyp_unify_loop_n(
-                                                                                                                                                                                            xa_gtyp_push_g_args(
-                                                                                                                                                                                                al_nth(1, T1),
-                                                                                                                                                                                                Mode,
-                                                                                                                                                                                                al_nth(2, T1),
-                                                                                                                                                                                                al_nth(2, T2),
+                                                                                                                                                                                                N
+                                                                                                                                                                                            );
+                                                                                                                                                                                        false ->
+                                                                                                                                                                                            xa_gtyp_unify_loop_n(
+                                                                                                                                                                                                xa_gtyp_push_g_args(
+                                                                                                                                                                                                    al_nth(1, T1),
+                                                                                                                                                                                                    Mode,
+                                                                                                                                                                                                    al_nth(2, T1),
+                                                                                                                                                                                                    al_nth(2, T2),
+                                                                                                                                                                                                    Subst,
+                                                                                                                                                                                                    0,
+                                                                                                                                                                                                    xa_gtyp_inv_recheck_push(al_nth(1, T1), Mode, al_nth(2, T1), al_nth(2, T2), Subst, Rem)
+                                                                                                                                                                                                ),
                                                                                                                                                                                                 Subst,
-                                                                                                                                                                                                0,
-                                                                                                                                                                                                xa_gtyp_inv_recheck_push(al_nth(1, T1), Mode, al_nth(2, T1), al_nth(2, T2), Subst, Rem)
-                                                                                                                                                                                            ),
-                                                                                                                                                                                            Subst,
-                                                                                                                                                                                            N
-                                                                                                                                                                                        )
-                                                                                                                                                                                end;
-                                                                                                                                                                            false -> al_cons(nil, Subst)
-                                                                                                                                                                        end;
-                                                                                                                                                                        false -> case ((al_nth(1, T1) =:= "vec") andalso (al_nth(1, T2) =:= "tuple")) of
-                                                                                                                                                                            true -> Lits_1 = xa_nth_safe(3, T1),
-                                                                                                                                                                            Es_1 = al_nth(2, T2),
-                                                                                                                                                                            case ((is_list(Lits_1) andalso Lits_1 =/= []) andalso (xa_list_len(Lits_1) =:= xa_list_len(Es_1))) of
-                                                                                                                                                                                true -> xa_gtyp_unify_loop_n(xa_gtyp_push_pairs(Lits_1, Es_1, Rem), Subst, N);
+                                                                                                                                                                                                N
+                                                                                                                                                                                            )
+                                                                                                                                                                                    end;
                                                                                                                                                                                 false -> al_cons(nil, Subst)
                                                                                                                                                                             end;
-                                                                                                                                                                            false -> case ((al_nth(1, T1) =:= "tuple") andalso
-                                                                                                                                                                                (al_nth(1, T2) =:= "vec") andalso
-                                                                                                                                                                                (xa_list_len(al_nth(2, T2)) =:= 1)) of
-                                                                                                                                                                                true -> xa_gtyp_unify_loop_n(xa_gtyp_push_all_to_one(al_nth(2, T1), al_car(al_nth(2, T2)), Rem), Subst, N);
-                                                                                                                                                                                false -> case ((al_nth(1, T1) =:= "list") andalso
-                                                                                                                                                                                    (xa_list_len(al_nth(2, T1)) =:= 1) andalso
-                                                                                                                                                                                    (al_nth(1, T2) =:= "pair") andalso
-                                                                                                                                                                                    (xa_list_len(al_nth(2, T2)) =:= 2)) of
-                                                                                                                                                                                    true -> xa_gtyp_unify_loop_n(
-                                                                                                                                                                                        [al_cons(al_nth(0, al_nth(2, T1)), al_nth(0, al_nth(2, T2))) | al_cons(al_cons(T1, al_nth(1, al_nth(2, T2))), Rem)],
-                                                                                                                                                                                        Subst,
-                                                                                                                                                                                        N
-                                                                                                                                                                                    );
-                                                                                                                                                                                    false -> case ((al_nth(1, T2) =:= "list") andalso
-                                                                                                                                                                                        (xa_list_len(al_nth(2, T2)) =:= 1) andalso
-                                                                                                                                                                                        (al_nth(1, T1) =:= "pair") andalso
-                                                                                                                                                                                        (xa_list_len(al_nth(2, T1)) =:= 2)) of
+                                                                                                                                                                            false -> case ((al_nth(1, T1) =:= "vec") andalso (al_nth(1, T2) =:= "tuple")) of
+                                                                                                                                                                                true -> Lits_1 = xa_nth_safe(3, T1),
+                                                                                                                                                                                Es_1 = al_nth(2, T2),
+                                                                                                                                                                                case ((is_list(Lits_1) andalso Lits_1 =/= []) andalso (xa_list_len(Lits_1) =:= xa_list_len(Es_1))) of
+                                                                                                                                                                                    true -> xa_gtyp_unify_loop_n(xa_gtyp_push_pairs(Lits_1, Es_1, Rem), Subst, N);
+                                                                                                                                                                                    false -> al_cons(nil, Subst)
+                                                                                                                                                                                end;
+                                                                                                                                                                                false -> case ((al_nth(1, T1) =:= "tuple") andalso
+                                                                                                                                                                                    (al_nth(1, T2) =:= "vec") andalso
+                                                                                                                                                                                    (xa_list_len(al_nth(2, T2)) =:= 1)) of
+                                                                                                                                                                                    true -> xa_gtyp_unify_loop_n(xa_gtyp_push_all_to_one(al_nth(2, T1), al_car(al_nth(2, T2)), Rem), Subst, N);
+                                                                                                                                                                                    false -> case ((al_nth(1, T1) =:= "list") andalso
+                                                                                                                                                                                        (xa_list_len(al_nth(2, T1)) =:= 1) andalso
+                                                                                                                                                                                        (al_nth(1, T2) =:= "pair") andalso
+                                                                                                                                                                                        (xa_list_len(al_nth(2, T2)) =:= 2)) of
                                                                                                                                                                                         true -> xa_gtyp_unify_loop_n(
-                                                                                                                                                                                            [al_cons(al_nth(0, al_nth(2, T1)), al_nth(0, al_nth(2, T2))) | al_cons(al_cons(al_nth(1, al_nth(2, T1)), T2), Rem)],
+                                                                                                                                                                                            [al_cons(al_nth(0, al_nth(2, T1)), al_nth(0, al_nth(2, T2))) | al_cons(al_cons(T1, al_nth(1, al_nth(2, T2))), Rem)],
                                                                                                                                                                                             Subst,
                                                                                                                                                                                             N
                                                                                                                                                                                         );
-                                                                                                                                                                                        false -> al_cons(nil, Subst)
+                                                                                                                                                                                        false -> case ((al_nth(1, T2) =:= "list") andalso
+                                                                                                                                                                                            (xa_list_len(al_nth(2, T2)) =:= 1) andalso
+                                                                                                                                                                                            (al_nth(1, T1) =:= "pair") andalso
+                                                                                                                                                                                            (xa_list_len(al_nth(2, T1)) =:= 2)) of
+                                                                                                                                                                                            true -> xa_gtyp_unify_loop_n(
+                                                                                                                                                                                                [al_cons(al_nth(0, al_nth(2, T1)), al_nth(0, al_nth(2, T2))) | al_cons(al_cons(al_nth(1, al_nth(2, T1)), T2), Rem)],
+                                                                                                                                                                                                Subst,
+                                                                                                                                                                                                N
+                                                                                                                                                                                            );
+                                                                                                                                                                                            false -> al_cons(nil, Subst)
+                                                                                                                                                                                        end
                                                                                                                                                                                     end
                                                                                                                                                                                 end
                                                                                                                                                                             end
-                                                                                                                                                                        end
-                                                                                                                                                                    end;
-                                                                                                                                                                    false -> al_cons(nil, Subst)
+                                                                                                                                                                        end;
+                                                                                                                                                                        false -> al_cons(nil, Subst)
+                                                                                                                                                                    end
                                                                                                                                                                 end
                                                                                                                                                             end
                                                                                                                                                         end
@@ -6278,6 +6484,23 @@ xa_gtyp_unify_loop_n(Stk, Subst, N0) ->
                     end
                 end
             end
+    end.
+
+%% Wave-T11 covariant-effect arm of `xa-gtyp-unify-loop-n`: a definite effect pair passes when the actual set is a
+%% subset of the expected one, and anything else falls back to the invariant unify path.
+xa_gtyp_unify_eff_cov(T2, Rem, Subst, N) ->
+    Ea = xa_gtyp_deref(al_car(T2), Subst),
+    Eb = xa_gtyp_deref(al_cdr(T2), Subst),
+    case ((is_list(Ea) andalso Ea =/= []) andalso
+        (al_car(Ea) =:= "eff") andalso
+        (is_list(Eb) andalso Eb =/= []) andalso
+        (al_car(Eb) =:= "eff")) of
+        true ->
+            case al_truthy(xa_gtyp_eff_sub_p(Ea, Eb)) of
+                true -> xa_gtyp_unify_loop_n(Rem, Subst, N);
+                false -> al_cons(nil, Subst)
+            end;
+        false -> xa_gtyp_unify_loop_n(al_cons(al_cons(Ea, Eb), Rem), Subst, N)
     end.
 
 %% Unifies an actual vector whose literal slot types are `ls1` (nil when unknown) against the heterogeneous vector
@@ -6542,6 +6765,7 @@ xa_gtyp_init_dyn(St0, Wlim, W) ->
             Cl = xa_sb_get_val(" ?eclaims", St0),
             Tv = xa_sb_get_val(" ?tvar", St0),
             Mk = xa_sb_get_val(" ?efftp", St0),
+            Ec = xa_sb_get_val(" ?effcov", St0),
             S1 = xa_avl_put(" ?st0", St0, nil),
             S2 = case (Cl =:= nil orelse Cl =:= []) of
                 true -> S1;
@@ -6551,9 +6775,13 @@ xa_gtyp_init_dyn(St0, Wlim, W) ->
                 true -> S2;
                 false -> xa_avl_put(" ?tvar", Tv, S2)
             end,
+            S4 = case (Ec =:= nil orelse Ec =:= []) of
+                true -> S3;
+                false -> xa_avl_put(" ?effcov", Ec, S3)
+            end,
             al_cons(case (Mk =:= nil orelse Mk =:= []) of
-    true -> S3;
-    false -> xa_avl_put(" ?efftp", Mk, S3)
+    true -> S4;
+    false -> xa_avl_put(" ?efftp", Mk, S4)
 end, Gid)
     end.
 
@@ -6886,6 +7114,260 @@ xa_gtyp_inv_eq_loop(Stk, Subst) ->
             end
     end.
 
+%% True when `tps` declares at least one effect parameter (a `"!e"` entry).
+xa_gtyp_has_effparam_p(Tps) ->
+    case al_null((is_list(Tps) andalso Tps =/= [])) of
+        true -> nil;
+        false -> case (is_list(al_car(Tps)) andalso (al_len(al_car(Tps)) > 1) andalso (al_at(al_car(Tps), 0) =:= 33)) of
+            true -> true;
+            false -> xa_gtyp_has_effparam_p(al_cdr(Tps))
+        end
+    end.
+
+%% `(name tps raw-field-types)` for every user nominal in `st0` declaring an effect parameter, an ADT's
+%% variant field types flattened, forming the input of the variance fixpoint.
+xa_gtyp_effvar_decls(Keys, St0, Acc) ->
+    case (Keys =:= nil orelse Keys =:= []) of
+        true -> Acc;
+        false ->
+            K = al_car(Keys),
+            case (is_list(K) andalso (al_len(K) > 10) andalso al_truthy(string_eq_at(K, 0, " ?typmeta:"))) of
+                true ->
+                    Tm = maps:get(K, St0, nil),
+                    xa_gtyp_effvar_decls(
+                        al_cdr(Keys),
+                        St0,
+                        case al_truthy(xa_gtyp_has_effparam_p(al_nth(1, Tm))) of
+                            true ->
+                                al_cons([
+                            al_sub(K, 10, al_len(K)),
+                            al_nth(1, Tm),
+                            case al_truthy(xa_nth_safe(3, Tm)) of
+                                true -> xa_data_vars_raw_types(al_nth(2, Tm), nil);
+                                false -> al_nth(2, Tm)
+                            end
+                        ], Acc);
+                            false -> Acc
+                        end
+                    );
+                false -> xa_gtyp_effvar_decls(al_cdr(Keys), St0, Acc)
+            end
+    end.
+
+%% Flips the polarity of a stored function's parameter position; an invariant position stays invariant.
+xa_gtyp_ev_flip(Pol) ->
+    case (Pol =:= pos) of
+        true -> neg;
+        false -> case (Pol =:= neg) of
+            true -> pos;
+            false -> inv
+        end
+    end.
+
+%% Pushes every member of `xs` onto the variance walk stack at polarity `pol`.
+xa_gtyp_ev_push(Xs, Pol, Rem) ->
+    case al_null((is_list(Xs) andalso Xs =/= [])) of
+        true -> Rem;
+        false -> xa_gtyp_ev_push(al_cdr(Xs), Pol, al_cons(al_cons(al_car(Xs), Pol), Rem))
+    end.
+
+%% Pushes a nominal application's type arguments at the polarity its own variance entry allows: a covariant
+%% effect slot keeps `pol`, every other slot is invariant.
+xa_gtyp_ev_push_nom(Args, Flags, Pol, Rem) ->
+    case al_null((is_list(Args) andalso Args =/= [])) of
+        true -> Rem;
+        false ->
+            xa_gtyp_ev_push_nom(
+                al_cdr(Args),
+                case (is_list(Flags) andalso Flags =/= []) of
+                    true -> al_cdr(Flags);
+                    false -> nil
+                end,
+                Pol,
+                al_cons(al_cons(al_car(Args), case ((is_list(Flags) andalso Flags =/= []) andalso al_truthy(al_car(Flags))) of
+                    true -> Pol;
+                    false -> inv
+                end), Rem)
+            )
+    end.
+
+%% Explicit-stack walk of one declaration's raw field types collecting, into AVL set `bad`, every effect
+%% parameter occurring at a non-covariant position.
+xa_gtyp_ev_scan(Stk, Tbl, Bad, N) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> Bad;
+        false ->
+            _C = xa_gtyp_size_chk(N, (4 * xa_gtyp_size_lim())),
+            It = al_car(Stk),
+            X = al_car(It),
+            Pol = al_cdr(It),
+            Rem = al_cdr(Stk),
+            N1 = (N + 1),
+            case is_atom(X) of
+                true -> Sy = case (X =:= nil orelse X =:= []) of
+                    true -> "";
+                    false -> string:lowercase(al_str(X))
+                end,
+                xa_gtyp_ev_scan(
+                    Rem,
+                    Tbl,
+                    case ((al_len(Sy) > 1) andalso (al_at(Sy, 0) =:= 33) andalso al_null((Pol =:= pos))) of
+                        true -> xa_sb_put(Sy, true, Bad);
+                        false -> Bad
+                    end,
+                    N1
+                );
+                false -> case (al_null((is_list(X) andalso X =/= [])) orelse al_null(xa_proper_list_p(X))) of
+                    true -> xa_gtyp_ev_scan(Rem, Tbl, Bad, N1);
+                    false -> case al_null(is_atom(al_car(X))) of
+                        true -> xa_gtyp_ev_scan(xa_gtyp_ev_push(X, inv, Rem), Tbl, Bad, N1);
+                        false -> Hs = string:lowercase(al_str(al_car(X))),
+                        Hit = xa_avl_get(string:lowercase(al_str(al_car(X))), Tbl),
+                        case (Hs =:= "fn") of
+                            true -> Ps = xa_nth_safe(1, X),
+                            xa_gtyp_ev_scan(
+                                xa_gtyp_ev_push(
+                                    al_cdr(al_cdr(X)),
+                                    Pol,
+                                    case al_truthy(xa_proper_list_p(Ps)) of
+                                        true -> xa_gtyp_ev_push(Ps, xa_gtyp_ev_flip(Pol), Rem);
+                                        false -> Rem
+                                    end
+                                ),
+                                Tbl,
+                                Bad,
+                                N1
+                            );
+                            false -> case al_truthy(xa_str_in(Hs, "list", "vec", "pvec", "pair", "tuple", "?", "or", "values", "future")) of
+                                true -> xa_gtyp_ev_scan(xa_gtyp_ev_push(al_cdr(X), Pol, Rem), Tbl, Bad, N1);
+                                false -> case (Hs =:= "map") of
+                                    true -> xa_gtyp_ev_scan(
+                                        xa_gtyp_ev_push(al_cdr(al_cdr(X)), Pol, xa_gtyp_ev_push([xa_nth_safe(1, X)], inv, Rem)),
+                                        Tbl,
+                                        Bad,
+                                        N1
+                                    );
+                                    false -> case (not (Hit =:= nil orelse Hit =:= [])) of
+                                        true -> xa_gtyp_ev_scan(xa_gtyp_ev_push_nom(al_cdr(X), al_cdr(Hit), Pol, Rem), Tbl, Bad, N1);
+                                        false -> xa_gtyp_ev_scan(xa_gtyp_ev_push(al_cdr(X), inv, Rem), Tbl, Bad, N1)
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Variance flags for one declaration: an effect parameter is covariant (`t`) unless `bad` holds its name,
+%% and every value type parameter stays invariant (`nil`).
+xa_gtyp_ev_flags(Tps, Bad, Acc) ->
+    case al_null((is_list(Tps) andalso Tps =/= [])) of
+        true -> lists:reverse(Acc);
+        false ->
+            xa_gtyp_ev_flags(
+                al_cdr(Tps),
+                Bad,
+                al_cons((is_list(al_car(Tps)) andalso
+                    (al_len(al_car(Tps)) > 1) andalso
+                    (al_at(al_car(Tps), 0) =:= 33) andalso
+                    al_null(xa_sb_has_p(string:lowercase(al_car(Tps)), Bad))), Acc)
+            )
+    end.
+
+%% One fixpoint pass rescanning every declaration under the current table; returns `(changed . tbl)`.
+xa_gtyp_ev_pass(Decls, Tbl, Changed) ->
+    case (Decls =:= nil orelse Decls =:= []) of
+        true -> al_cons(Changed, Tbl);
+        false ->
+            D = al_car(Decls),
+            Nm = al_nth(0, D),
+            Nf = xa_gtyp_ev_flags(
+                al_nth(1, D),
+                xa_gtyp_ev_scan(xa_gtyp_ev_push(al_nth(2, D), pos, nil), Tbl, nil, 0),
+                nil
+            ),
+            Old = xa_avl_get(Nm, Tbl),
+            case (al_cdr(Old) =:= Nf) of
+                true -> xa_gtyp_ev_pass(al_cdr(Decls), Tbl, Changed);
+                false -> xa_gtyp_ev_pass(al_cdr(Decls), xa_avl_put(Nm, Nf, Tbl), true)
+            end
+    end.
+
+%% Greatest fixpoint of the variance table: passes only demote, so `rounds` (one per declaration) always
+%% reaches a stable table.
+xa_gtyp_ev_fix(Decls, Tbl, Rounds) ->
+    case (Rounds =< 0) of
+        true -> Tbl;
+        false ->
+            R = xa_gtyp_ev_pass(Decls, Tbl, nil),
+            case al_truthy(al_car(R)) of
+                true -> xa_gtyp_ev_fix(Decls, al_cdr(R), al_wrap((Rounds - 1)));
+                false -> al_cdr(R)
+            end
+    end.
+
+%% Seeds every declaration's effect parameters as covariant before the fixpoint demotes them.
+xa_gtyp_ev_seed(Decls, Tbl) ->
+    case (Decls =:= nil orelse Decls =:= []) of
+        true -> Tbl;
+        false ->
+            xa_gtyp_ev_seed(
+                al_cdr(Decls),
+                xa_avl_put(al_nth(0, al_car(Decls)), xa_gtyp_ev_flags(al_nth(1, al_car(Decls)), nil, nil), Tbl)
+            )
+    end.
+
+%% Effect-parameter variance table for every user nominal in `st0`, keyed by the lowercase declaration name
+%% and holding one flag per declared type parameter (`t` marks a covariant effect parameter).
+xa_gtyp_effvar_tbl(Keys, St0) ->
+    case (St0 =:= nil orelse St0 =:= []) of
+        true -> nil;
+        false ->
+            Decls = xa_gtyp_effvar_decls(Keys, St0, nil),
+            case (Decls =:= nil orelse Decls =:= []) of
+                true -> nil;
+                false -> xa_gtyp_ev_fix(Decls, xa_gtyp_ev_seed(Decls, nil), (xa_list_len(Decls) + 1))
+            end
+    end.
+
+%% True when type-argument position `idx` of user nominal `nm` is an effect parameter proven covariant, so a
+%% narrower effect set may flow into it and two branches may union there.
+xa_gtyp_eff_cov_at_p(Nm, Idx, Subst) ->
+    Tbl = xa_sb_get_val(" ?effcov", Subst),
+    case (Tbl =:= nil orelse Tbl =:= []) of
+        true -> nil;
+        false ->
+            Hit = xa_avl_get(Nm, Tbl),
+            ((not (Hit =:= nil orelse Hit =:= [])) andalso (not al_null(xa_nth_safe(Idx, al_cdr(Hit)))))
+    end.
+
+%% Replaces each covariant effect argument of nominal `name` with the union of both branches' effects, so the
+%% element-wise branch join widens `(Route !pure)` and `(Route !io)` to `(Route !io)`; every other position
+%% keeps the value from `xs`.
+xa_gtyp_join_ev_args(Name, Xs, Ys, Idx, Subst, Acc) ->
+    case ((Xs =:= nil orelse Xs =:= []) orelse (Ys =:= nil orelse Ys =:= [])) of
+        true -> lists:reverse(Acc);
+        false ->
+            Da = xa_gtyp_deref(al_car(Xs), Subst),
+            Db = xa_gtyp_deref(al_car(Ys), Subst),
+            xa_gtyp_join_ev_args(
+                Name,
+                al_cdr(Xs),
+                al_cdr(Ys),
+                (Idx + 1),
+                Subst,
+                al_cons(case (al_truthy(xa_gtyp_eff_cov_at_p(Name, Idx, Subst)) andalso
+                    (is_list(Da) andalso Da =/= []) andalso
+                    (al_car(Da) =:= "eff") andalso
+                    (is_list(Db) andalso Db =/= []) andalso
+                    (al_car(Db) =:= "eff")) of
+                    true -> xa_gtyp_join_eff(Da, Db);
+                    false -> al_car(Xs)
+                end, Acc)
+            )
+    end.
+
 %% Variance of a container's type arguments: `strict` structural equality for `(pid M)` message protocols,
 %% `cov` for immutable `list`/`vec`/`pvec` elements, and the closed-union guard for every other container.
 xa_gtyp_inv_mode(Name) ->
@@ -6990,7 +7472,10 @@ xa_gtyp_push_g_args(Name, Mode, As, Bs, Subst, Idx, Rem) ->
             Effp = (((is_list(Ad) andalso Ad =/= []) andalso (al_car(Ad) =:= "eff")) orelse
                 ((is_list(Bd) andalso Bd =/= []) andalso (al_car(Bd) =:= "eff"))),
             Rem1 = case al_truthy(Effp) of
-                true -> al_cons(al_cons(A, B), Rem);
+                true -> case al_truthy(xa_gtyp_eff_cov_at_p(Name, Idx, Subst)) of
+                    true -> al_cons(['xa-gtyp-eff-cov' | al_cons(A, B)], Rem);
+                    false -> al_cons(al_cons(A, B), Rem)
+                end;
                 false -> case (M =:= strict) of
                     true -> [al_cons(A, B) | al_cons(al_cons(B, A), Rem)];
                     false -> case (M =:= contra) of
@@ -8100,12 +8585,15 @@ xa_gtyp_join_eval(T1, T2, Kstk, Dyn, N, StrictP) ->
                                                                         xa_gtyp_join_cont(
                                                                             case (S1 =:= S2) of
                                                                                 true -> S1;
-                                                                                false -> case (((S1 =:= "pair") andalso (S2 =:= "list")) orelse ((S2 =:= "pair") andalso (S1 =:= "list"))) of
-                                                                                    true -> "list";
-                                                                                    false -> case (((S1 =:= "vec") andalso al_truthy(xa_typ_is_struct_p(S2))) orelse
-                                                                                        ((S2 =:= "vec") andalso al_truthy(xa_typ_is_struct_p(S1)))) of
-                                                                                        true -> "vec";
-                                                                                        false -> nil
+                                                                                false -> case (not al_null(xa_gtyp_num_join_base(S1, S2))) of
+                                                                                    true -> xa_gtyp_num_join_base(S1, S2);
+                                                                                    false -> case (((S1 =:= "pair") andalso (S2 =:= "list")) orelse ((S2 =:= "pair") andalso (S1 =:= "list"))) of
+                                                                                        true -> "list";
+                                                                                        false -> case (((S1 =:= "vec") andalso al_truthy(xa_typ_is_struct_p(S2))) orelse
+                                                                                            ((S2 =:= "vec") andalso al_truthy(xa_typ_is_struct_p(S1)))) of
+                                                                                            true -> "vec";
+                                                                                            false -> nil
+                                                                                        end
                                                                                     end
                                                                                 end
                                                                             end,
@@ -8143,8 +8631,8 @@ xa_gtyp_join_eval(T1, T2, Kstk, Dyn, N, StrictP) ->
                                                                                         (al_nth(1, D1) =:= al_nth(1, D2)) andalso
                                                                                         (xa_list_len(al_nth(2, D1)) =:= xa_list_len(al_nth(2, D2))) andalso
                                                                                         al_pairp(al_nth(2, D1))) of
-                                                                                        true -> A1_1 = al_nth(2, D1),
-                                                                                        A2_1 = al_nth(2, D2),
+                                                                                        true -> A1_1 = xa_gtyp_join_ev_args(al_nth(1, D1), al_nth(2, D1), al_nth(2, D2), 0, Subst, nil),
+                                                                                        A2_1 = xa_gtyp_join_ev_args(al_nth(1, D1), al_nth(2, D2), al_nth(2, D1), 0, Subst, nil),
                                                                                         xa_gtyp_join_eval(
                                                                                             al_car(A1_1),
                                                                                             al_car(A2_1),
@@ -8732,32 +9220,38 @@ xa_gtyp_pred_kind_must_p(Bn, K) ->
             false -> case (Bn =:= "f64p") of
                 true -> (K =:= "f64");
                 false -> case (Bn =:= "numberp") of
-                    true -> (K =:= "i64");
-                    false -> case (Bn =:= "symbolp") of
-                        true -> (K =:= "sym");
-                        false -> case (Bn =:= "slicep") of
-                            true -> (K =:= "slice");
-                            false -> case (Bn =:= "strbufp") of
-                                true -> (K =:= "strbuf");
-                                false -> case (Bn =:= "pidp") of
-                                    true -> (K =:= "pid");
-                                    false -> case (Bn =:= "pairp") of
-                                        true -> nil;
-                                        false -> case (Bn =:= "mapp") of
-                                            true -> (K =:= "map");
-                                            false -> case (Bn =:= "pvecp") of
-                                                true -> (K =:= "pvec");
-                                                false -> case (Bn =:= "functionp") of
-                                                    true -> (K =:= "fn");
-                                                    false -> case (Bn =:= "futurep") of
-                                                        true -> (K =:= "future");
-                                                        false -> case (Bn =:= "vecp") of
-                                                            true -> xa_str_in(K, "vec", "tuple", "struct");
-                                                            false -> case (Bn =:= "__xa_plain_vec_p") of
-                                                                true -> xa_str_in(K, "vec", "tuple");
-                                                                false -> case al_truthy(xa_str_in(Bn, "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp")) of
-                                                                    true -> (K =:= al_sub(Bn, 0, (al_len(Bn) - 1)));
-                                                                    false -> nil
+                    true -> ((K =:= "i64") orelse (K =:= "int"));
+                    false -> case (Bn =:= "integerp") of
+                        true -> ((K =:= "i64") orelse (K =:= "int"));
+                        false -> case (Bn =:= "fixnump") of
+                            true -> (K =:= "i64");
+                            false -> case (Bn =:= "symbolp") of
+                                true -> (K =:= "sym");
+                                false -> case (Bn =:= "slicep") of
+                                    true -> (K =:= "slice");
+                                    false -> case (Bn =:= "strbufp") of
+                                        true -> (K =:= "strbuf");
+                                        false -> case (Bn =:= "pidp") of
+                                            true -> (K =:= "pid");
+                                            false -> case (Bn =:= "pairp") of
+                                                true -> nil;
+                                                false -> case (Bn =:= "mapp") of
+                                                    true -> (K =:= "map");
+                                                    false -> case (Bn =:= "pvecp") of
+                                                        true -> (K =:= "pvec");
+                                                        false -> case (Bn =:= "functionp") of
+                                                            true -> (K =:= "fn");
+                                                            false -> case (Bn =:= "futurep") of
+                                                                true -> (K =:= "future");
+                                                                false -> case (Bn =:= "vecp") of
+                                                                    true -> xa_str_in(K, "vec", "tuple", "struct");
+                                                                    false -> case (Bn =:= "__xa_plain_vec_p") of
+                                                                        true -> xa_str_in(K, "vec", "tuple");
+                                                                        false -> case al_truthy(xa_str_in(Bn, "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp")) of
+                                                                            true -> (K =:= al_sub(Bn, 0, (al_len(Bn) - 1)));
+                                                                            false -> nil
+                                                                        end
+                                                                    end
                                                                 end
                                                             end
                                                         end
@@ -8780,14 +9274,23 @@ xa_gtyp_pred_kind_may_p(Bn, K) ->
     case (K =:= nil orelse K =:= []) of
         true -> true;
         false -> case (Bn =:= "numberp") of
-            true -> ((K =:= "i64") orelse (K =:= "f64"));
-            false -> case (Bn =:= "symbolp") of
-                true -> ((K =:= "sym") orelse (K =:= "bool"));
-                false -> case (Bn =:= "pairp") of
-                    true -> ((K =:= "pair") orelse (K =:= "list"));
-                    false -> case ((Bn =:= "vecp") orelse (Bn =:= "__xa_plain_vec_p")) of
-                        true -> xa_str_in(K, "vec", "tuple", "struct", "pvec");
-                        false -> xa_gtyp_pred_kind_must_p(Bn, K)
+            true -> xa_str_in(K, "i64", "int", "num", "f64");
+            false -> case (Bn =:= "integerp") of
+                true -> xa_str_in(K, "i64", "int", "num");
+                false -> case (Bn =:= "fixnump") of
+                    true -> xa_str_in(K, "i64", "int", "num");
+                    false -> case (Bn =:= "f64p") of
+                        true -> ((K =:= "f64") orelse (K =:= "num"));
+                        false -> case (Bn =:= "symbolp") of
+                            true -> ((K =:= "sym") orelse (K =:= "bool"));
+                            false -> case (Bn =:= "pairp") of
+                                true -> ((K =:= "pair") orelse (K =:= "list"));
+                                false -> case ((Bn =:= "vecp") orelse (Bn =:= "__xa_plain_vec_p")) of
+                                    true -> xa_str_in(K, "vec", "tuple", "struct", "pvec");
+                                    false -> xa_gtyp_pred_kind_must_p(Bn, K)
+                                end
+                            end
+                        end
                     end
                 end
             end
@@ -9014,7 +9517,7 @@ xa_gtyp_narrow_pred_bn_p(Bn) ->
     case (Bn =:= "strbufp") of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
         _ ->
-            case xa_str_in(Bn, "stringp", "f64p", "numberp", "symbolp", "slicep", "pidp") of
+            case xa_str_in(Bn, "stringp", "f64p", "numberp", "integerp", "fixnump", "symbolp", "slicep", "pidp") of
                 AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                 _ ->
                     case xa_str_in(Bn, "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp") of
@@ -9051,7 +9554,9 @@ xa_gtyp_narrow_pred_type(Bn, Cur, Truth) ->
                     true -> case (al_truthy(Isopt) andalso
                         (((Bn =:= "stringp") andalso (Inner =:= "str")) orelse
                             ((Bn =:= "f64p") andalso (Inner =:= "f64")) orelse
-                            ((Bn =:= "numberp") andalso (Inner =:= "i64")) orelse
+                            ((Bn =:= "numberp") andalso ((Inner =:= "i64") orelse (Inner =:= "int"))) orelse
+                            ((Bn =:= "integerp") andalso ((Inner =:= "i64") orelse (Inner =:= "int"))) orelse
+                            ((Bn =:= "fixnump") andalso (Inner =:= "i64")) orelse
                             ((Bn =:= "symbolp") andalso (Inner =:= "sym")) orelse
                             ((Bn =:= "slicep") andalso (Inner =:= "slice")) orelse
                             ((Bn =:= "strbufp") andalso (Inner =:= "strbuf")) orelse
@@ -9112,121 +9617,140 @@ xa_gtyp_narrow_pred_type(Bn, Cur, Truth) ->
                                 false -> al_cons(true, "__err__")
                             end;
                             false -> case (Bn =:= "f64p") of
-                                true -> case al_truthy(xa_gtyp_narrow_scalar_ok_p(Inner, "f64")) of
+                                true -> case ((Inner =:= "num") orelse al_truthy(xa_gtyp_narrow_scalar_ok_p(Inner, "f64"))) of
                                     true -> al_cons(true, "f64");
                                     false -> al_cons(true, "__err__")
                                 end;
                                 false -> case (Bn =:= "numberp") of
-                                    true -> case (Inner =:= "i64") of
-                                        true -> al_cons(true, "i64");
+                                    true -> case al_truthy(xa_str_in(Inner, "i64", "int", "num", "f64")) of
+                                        true -> al_cons(true, Inner);
                                         false -> nil
                                     end;
-                                    false -> case (Bn =:= "symbolp") of
-                                        true -> case ((Inner =:= "bool") orelse (Inner =:= "nil")) of
-                                            true -> nil;
-                                            false -> case al_truthy(xa_gtyp_narrow_scalar_ok_p(Inner, "sym")) of
-                                                true -> al_cons(true, "sym");
-                                                false -> al_cons(true, "__err__")
+                                    false -> case (Bn =:= "integerp") of
+                                        true -> case (Inner =:= "i64") of
+                                            true -> al_cons(true, "i64");
+                                            false -> case ((Inner =:= "int") orelse (Inner =:= "num")) of
+                                                true -> al_cons(true, "int");
+                                                false -> case al_truthy(xa_gtyp_narrow_scalar_ok_p(Inner, "int")) of
+                                                    true -> al_cons(true, "int");
+                                                    false -> al_cons(true, "__err__")
+                                                end
                                             end
                                         end;
-                                        false -> case (Bn =:= "slicep") of
-                                            true -> case al_truthy(xa_gtyp_narrow_scalar_ok_p(Inner, "slice")) of
-                                                true -> al_cons(true, "slice");
+                                        false -> case (Bn =:= "fixnump") of
+                                            true -> case (al_truthy(xa_str_in(Inner, "i64", "int", "num")) orelse
+                                                al_truthy(xa_gtyp_narrow_scalar_ok_p(Inner, "i64"))) of
+                                                true -> al_cons(true, "i64");
                                                 false -> al_cons(true, "__err__")
                                             end;
-                                            false -> case (Bn =:= "strbufp") of
-                                                true -> case al_truthy(xa_gtyp_narrow_scalar_ok_p(Inner, "strbuf")) of
-                                                    true -> al_cons(true, "strbuf");
-                                                    false -> al_cons(true, "__err__")
+                                            false -> case (Bn =:= "symbolp") of
+                                                true -> case ((Inner =:= "bool") orelse (Inner =:= "nil")) of
+                                                    true -> nil;
+                                                    false -> case al_truthy(xa_gtyp_narrow_scalar_ok_p(Inner, "sym")) of
+                                                        true -> al_cons(true, "sym");
+                                                        false -> al_cons(true, "__err__")
+                                                    end
                                                 end;
-                                                false -> case (Bn =:= "pidp") of
-                                                    true -> case ((is_list(Inner) andalso Inner =/= []) andalso
-                                                        (al_car(Inner) =:= "g") andalso
-                                                        (al_nth(1, Inner) =:= "pid")) of
-                                                        true -> al_cons(true, Inner);
-                                                        false -> case al_truthy(xa_gtyp_narrow_scalar_ok_p(Inner, "pid")) of
-                                                            true -> al_cons(true, "pid");
-                                                            false -> al_cons(true, "__err__")
-                                                        end
+                                                false -> case (Bn =:= "slicep") of
+                                                    true -> case al_truthy(xa_gtyp_narrow_scalar_ok_p(Inner, "slice")) of
+                                                        true -> al_cons(true, "slice");
+                                                        false -> al_cons(true, "__err__")
                                                     end;
-                                                    false -> case (Bn =:= "i64-vecp") of
-                                                        true -> case al_truthy(xa_gtyp_narrow_scalar_ok_p(Inner, "i64-vec")) of
-                                                            true -> al_cons(true, "i64-vec");
+                                                    false -> case (Bn =:= "strbufp") of
+                                                        true -> case al_truthy(xa_gtyp_narrow_scalar_ok_p(Inner, "strbuf")) of
+                                                            true -> al_cons(true, "strbuf");
                                                             false -> al_cons(true, "__err__")
                                                         end;
-                                                        false -> case (Bn =:= "f64-vecp") of
-                                                            true -> case al_truthy(xa_gtyp_narrow_scalar_ok_p(Inner, "f64-vec")) of
-                                                                true -> al_cons(true, "f64-vec");
-                                                                false -> al_cons(true, "__err__")
+                                                        false -> case (Bn =:= "pidp") of
+                                                            true -> case ((is_list(Inner) andalso Inner =/= []) andalso
+                                                                (al_car(Inner) =:= "g") andalso
+                                                                (al_nth(1, Inner) =:= "pid")) of
+                                                                true -> al_cons(true, Inner);
+                                                                false -> case al_truthy(xa_gtyp_narrow_scalar_ok_p(Inner, "pid")) of
+                                                                    true -> al_cons(true, "pid");
+                                                                    false -> al_cons(true, "__err__")
+                                                                end
                                                             end;
-                                                            false -> case (Bn =:= "f32-vecp") of
-                                                                true -> case al_truthy(xa_gtyp_narrow_scalar_ok_p(Inner, "f32-vec")) of
-                                                                    true -> al_cons(true, "f32-vec");
+                                                            false -> case (Bn =:= "i64-vecp") of
+                                                                true -> case al_truthy(xa_gtyp_narrow_scalar_ok_p(Inner, "i64-vec")) of
+                                                                    true -> al_cons(true, "i64-vec");
                                                                     false -> al_cons(true, "__err__")
                                                                 end;
-                                                                false -> case (Bn =:= "i32-vecp") of
-                                                                    true -> case al_truthy(xa_gtyp_narrow_scalar_ok_p(Inner, "i32-vec")) of
-                                                                        true -> al_cons(true, "i32-vec");
+                                                                false -> case (Bn =:= "f64-vecp") of
+                                                                    true -> case al_truthy(xa_gtyp_narrow_scalar_ok_p(Inner, "f64-vec")) of
+                                                                        true -> al_cons(true, "f64-vec");
                                                                         false -> al_cons(true, "__err__")
                                                                     end;
-                                                                    false -> case (Bn =:= "u8-vecp") of
-                                                                        true -> case al_truthy(xa_gtyp_narrow_scalar_ok_p(Inner, "u8-vec")) of
-                                                                            true -> al_cons(true, "u8-vec");
+                                                                    false -> case (Bn =:= "f32-vecp") of
+                                                                        true -> case al_truthy(xa_gtyp_narrow_scalar_ok_p(Inner, "f32-vec")) of
+                                                                            true -> al_cons(true, "f32-vec");
                                                                             false -> al_cons(true, "__err__")
                                                                         end;
-                                                                        false -> case (Bn =:= "pvecp") of
-                                                                            true -> case ((Inner =:= "pvec") orelse
-                                                                                ((is_list(Inner) andalso Inner =/= []) andalso
-                                                                                    (al_car(Inner) =:= "g") andalso
-                                                                                    (al_nth(1, Inner) =:= "pvec"))) of
-                                                                                true -> al_cons(true, Inner);
-                                                                                false -> al_cons(true, "pvec")
+                                                                        false -> case (Bn =:= "i32-vecp") of
+                                                                            true -> case al_truthy(xa_gtyp_narrow_scalar_ok_p(Inner, "i32-vec")) of
+                                                                                true -> al_cons(true, "i32-vec");
+                                                                                false -> al_cons(true, "__err__")
                                                                             end;
-                                                                            false -> case (Bn =:= "mapp") of
-                                                                                true -> case ((Inner =:= "map") orelse
-                                                                                    ((is_list(Inner) andalso Inner =/= []) andalso
-                                                                                        ((al_car(Inner) =:= "g") orelse (al_car(Inner) =:= "m")) andalso
-                                                                                        (al_nth(1, Inner) =:= "map"))) of
-                                                                                    true -> al_cons(true, Inner);
-                                                                                    false -> al_cons(true, "map")
+                                                                            false -> case (Bn =:= "u8-vecp") of
+                                                                                true -> case al_truthy(xa_gtyp_narrow_scalar_ok_p(Inner, "u8-vec")) of
+                                                                                    true -> al_cons(true, "u8-vec");
+                                                                                    false -> al_cons(true, "__err__")
                                                                                 end;
-                                                                                false -> case (Bn =:= "pairp") of
-                                                                                    true -> case ((Inner =:= "pair") orelse
-                                                                                        (Inner =:= "list") orelse
+                                                                                false -> case (Bn =:= "pvecp") of
+                                                                                    true -> case ((Inner =:= "pvec") orelse
                                                                                         ((is_list(Inner) andalso Inner =/= []) andalso
-                                                                                            ((al_car(Inner) =:= "g") orelse (al_car(Inner) =:= "h")) andalso
-                                                                                            ((al_nth(1, Inner) =:= "pair") orelse (al_nth(1, Inner) =:= "list")))) of
+                                                                                            (al_car(Inner) =:= "g") andalso
+                                                                                            (al_nth(1, Inner) =:= "pvec"))) of
                                                                                         true -> al_cons(true, Inner);
-                                                                                        false -> al_cons(true, "pair")
+                                                                                        false -> al_cons(true, "pvec")
                                                                                     end;
-                                                                                    false -> case (Bn =:= "functionp") of
-                                                                                        true -> case ((Inner =:= "fn") orelse
-                                                                                            ((is_list(Inner) andalso Inner =/= []) andalso (al_car(Inner) =:= "fn"))) of
+                                                                                    false -> case (Bn =:= "mapp") of
+                                                                                        true -> case ((Inner =:= "map") orelse
+                                                                                            ((is_list(Inner) andalso Inner =/= []) andalso
+                                                                                                ((al_car(Inner) =:= "g") orelse (al_car(Inner) =:= "m")) andalso
+                                                                                                (al_nth(1, Inner) =:= "map"))) of
                                                                                             true -> al_cons(true, Inner);
-                                                                                            false -> al_cons(true, "fn")
+                                                                                            false -> al_cons(true, "map")
                                                                                         end;
-                                                                                        false -> case (Bn =:= "futurep") of
-                                                                                            true -> case ((Inner =:= "future") orelse
+                                                                                        false -> case (Bn =:= "pairp") of
+                                                                                            true -> case ((Inner =:= "pair") orelse
+                                                                                                (Inner =:= "list") orelse
                                                                                                 ((is_list(Inner) andalso Inner =/= []) andalso
-                                                                                                    (al_car(Inner) =:= "g") andalso
-                                                                                                    (al_nth(1, Inner) =:= "future"))) of
+                                                                                                    ((al_car(Inner) =:= "g") orelse (al_car(Inner) =:= "h")) andalso
+                                                                                                    ((al_nth(1, Inner) =:= "pair") orelse (al_nth(1, Inner) =:= "list")))) of
                                                                                                 true -> al_cons(true, Inner);
-                                                                                                false -> al_cons(true, "future")
+                                                                                                false -> al_cons(true, "pair")
                                                                                             end;
-                                                                                            false -> case ((Bn =:= "vecp") orelse (Bn =:= "__xa_plain_vec_p")) of
-                                                                                                true -> case ((Inner =:= "vec") orelse
-                                                                                                    (Inner =:= "pvec") orelse
-                                                                                                    (is_list(Inner) andalso al_truthy(xa_typ_is_struct_p(Inner))) orelse
-                                                                                                    ((is_list(Inner) andalso Inner =/= []) andalso
-                                                                                                        (al_car(Inner) =:= "h") andalso
-                                                                                                        (al_nth(1, Inner) =:= "vec")) orelse
-                                                                                                    ((is_list(Inner) andalso Inner =/= []) andalso
-                                                                                                        (al_car(Inner) =:= "g") andalso
-                                                                                                        (not al_truthy(xa_str_in(al_nth(1, Inner), "list", "pair", "map", "future", "pid"))))) of
+                                                                                            false -> case (Bn =:= "functionp") of
+                                                                                                true -> case ((Inner =:= "fn") orelse
+                                                                                                    ((is_list(Inner) andalso Inner =/= []) andalso (al_car(Inner) =:= "fn"))) of
                                                                                                     true -> al_cons(true, Inner);
-                                                                                                    false -> al_cons(true, "vec")
+                                                                                                    false -> al_cons(true, "fn")
                                                                                                 end;
-                                                                                                false -> nil
+                                                                                                false -> case (Bn =:= "futurep") of
+                                                                                                    true -> case ((Inner =:= "future") orelse
+                                                                                                        ((is_list(Inner) andalso Inner =/= []) andalso
+                                                                                                            (al_car(Inner) =:= "g") andalso
+                                                                                                            (al_nth(1, Inner) =:= "future"))) of
+                                                                                                        true -> al_cons(true, Inner);
+                                                                                                        false -> al_cons(true, "future")
+                                                                                                    end;
+                                                                                                    false -> case ((Bn =:= "vecp") orelse (Bn =:= "__xa_plain_vec_p")) of
+                                                                                                        true -> case ((Inner =:= "vec") orelse
+                                                                                                            (Inner =:= "pvec") orelse
+                                                                                                            (is_list(Inner) andalso al_truthy(xa_typ_is_struct_p(Inner))) orelse
+                                                                                                            ((is_list(Inner) andalso Inner =/= []) andalso
+                                                                                                                (al_car(Inner) =:= "h") andalso
+                                                                                                                (al_nth(1, Inner) =:= "vec")) orelse
+                                                                                                            ((is_list(Inner) andalso Inner =/= []) andalso
+                                                                                                                (al_car(Inner) =:= "g") andalso
+                                                                                                                (not al_truthy(xa_str_in(al_nth(1, Inner), "list", "pair", "map", "future", "pid"))))) of
+                                                                                                            true -> al_cons(true, Inner);
+                                                                                                            false -> al_cons(true, "vec")
+                                                                                                        end;
+                                                                                                        false -> nil
+                                                                                                    end
+                                                                                                end
                                                                                             end
                                                                                         end
                                                                                     end
@@ -11236,10 +11760,7 @@ xa_gtyp_quote_atom_type(X) ->
             false -> case is_float(X) of
                 true -> "f64";
                 false -> case is_number(X) of
-                    true -> case al_truthy(xa_fixnum_fits(X)) of
-                        true -> "i64";
-                        false -> nil
-                    end;
+                    true -> xa_gtyp_int_lit_type(X);
                     false -> case is_list(X) of
                         true -> "str";
                         false -> case is_atom(X) of
@@ -11411,14 +11932,7 @@ xa_gtyp_quote_eval(Qv, Kstk, Dyn) ->
             false -> case is_float(Qv) of
                 true -> xa_gtyp_quote_cont("f64", Kstk, Dyn);
                 false -> case is_number(Qv) of
-                    true -> xa_gtyp_quote_cont(
-                        case al_truthy(xa_fixnum_fits(Qv)) of
-                            true -> "i64";
-                            false -> nil
-                        end,
-                        Kstk,
-                        Dyn
-                    );
+                    true -> xa_gtyp_quote_cont(xa_gtyp_int_lit_type(Qv), Kstk, Dyn);
                     false -> case is_list(Qv) of
                         true -> xa_gtyp_quote_cont("str", Kstk, Dyn);
                         false -> case is_atom(Qv) of
@@ -11775,7 +12289,9 @@ xa_gtyp_non_num_loop(Stk) ->
             case ((T0 =:= nil orelse T0 =:= []) orelse
                 (T0 =:= "__err__") orelse
                 (T0 =:= "i64") orelse
-                (T0 =:= "f64")) of
+                (T0 =:= "f64") orelse
+                (T0 =:= "int") orelse
+                (T0 =:= "num")) of
                 true -> xa_gtyp_non_num_loop(Rem);
                 false -> case ((is_list(T0) andalso T0 =/= []) andalso (al_car(T0) =:= "uv")) of
                     true -> xa_gtyp_non_num_loop(Rem);
@@ -11820,22 +12336,33 @@ xa_gtyp_chk_num_args(Hn, Args, State, Dyn) ->
             end
     end.
 
-%% Infers the numeric result type (`"i64"` if all args are `"i64"`, `"f64"` if all `"i64"`/`"f64"` with at least one `"f64"`, else `nil`).
-xa_gtyp_num_res_type(Args, Subst, Hasf) ->
+%% Least upper bound of two numeric scalar result types; `i64` and `f64` keep their legacy `f64` join (f64
+%% wins on `+`/`-`/`*`/`/`), while any `int`/`num` operand mixed with `f64` widens to the exact-or-float `num`.
+xa_gtyp_num_res_join(A, B) ->
+    case (A =:= B) of
+        true -> A;
+        false -> case al_truthy(xa_gtyp_num_widen_ok_p(A, B)) of
+            true -> B;
+            false -> case al_truthy(xa_gtyp_num_widen_ok_p(B, A)) of
+                true -> A;
+                false -> case (((A =:= "i64") andalso (B =:= "f64")) orelse ((A =:= "f64") andalso (B =:= "i64"))) of
+                    true -> "f64";
+                    false -> "num"
+                end
+            end
+        end
+    end.
+
+%% Infers the numeric result type by folding `xa-gtyp-num-res-join` over the argument types, starting from the
+%% carried accumulator (`"i64"` for an empty argument list); any non-numeric argument makes the result gradual.
+xa_gtyp_num_res_type(Args, Subst, Acc) ->
     case (Args =:= nil orelse Args =:= []) of
-        true ->
-            case al_truthy(Hasf) of
-                true -> "f64";
-                false -> "i64"
-            end;
+        true -> Acc;
         false ->
             T0 = xa_gtyp_deref(al_car(Args), Subst),
-            case (T0 =:= "i64") of
-                true -> xa_gtyp_num_res_type(al_cdr(Args), Subst, Hasf);
-                false -> case (T0 =:= "f64") of
-                    true -> xa_gtyp_num_res_type(al_cdr(Args), Subst, true);
-                    false -> nil
-                end
+            case al_truthy(xa_gtyp_num_base_p(T0)) of
+                true -> xa_gtyp_num_res_type(al_cdr(Args), Subst, xa_gtyp_num_res_join(Acc, T0));
+                false -> nil
             end
     end.
 
@@ -13936,10 +14463,12 @@ xa_gtyp_push_eff_g_pairs(Name, Mode, Pts, Ats, Invp, Idx, Subst, Acc) ->
         true -> Acc;
         false ->
             M = xa_gtyp_inv_mode_at(Name, Mode, Idx, Subst),
-            Ninv = case Invp of
-                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                _ ->
-                    ((M =:= strict) orelse (M =:= contra))
+            Ninv = case ((Invp =:= nil orelse Invp =:= []) andalso al_truthy(xa_gtyp_eff_cov_at_p(Name, Idx, Subst))) of
+                true -> cov;
+                false -> case (al_truthy(Invp) orelse (M =:= strict) orelse (M =:= contra)) of
+                    true -> true;
+                    false -> nil
+                end
             end,
             xa_gtyp_push_eff_g_pairs(
                 Name,
@@ -14396,24 +14925,46 @@ xa_gtyp_bind_eff_work(Stk, Fneff, Subst, Emap, Imap) ->
                                                                                 Emap,
                                                                                 Imap
                                                                             );
-                                                                            false -> case (Tg =:= "eff") of
-                                                                                true -> xa_gtyp_bind_eff_work(
+                                                                            false -> case ((Tg =:= "eff") andalso (Invp =:= cov)) of
+                                                                                true -> Defp = ((is_list(At) andalso At =/= []) andalso
+                                                                                    (al_car(At) =:= "eff") andalso
+                                                                                    al_null(xa_gtyp_evars_has_euv_p(al_nth(2, At)))),
+                                                                                Inp = xa_gtyp_evars_any_in_p(al_nth(2, Pt), Fneff),
+                                                                                xa_gtyp_bind_eff_work(
                                                                                     Rem,
                                                                                     Fneff,
                                                                                     Subst,
-                                                                                    Emap,
-                                                                                    case ((At =:= nil orelse At =:= []) orelse al_null(xa_gtyp_evars_any_in_p(al_nth(2, Pt), Fneff))) of
+                                                                                    case (al_truthy(Defp) andalso al_truthy(Inp)) of
+                                                                                        true -> xa_gtyp_bind_eff_evars(al_nth(2, Pt), At, Fneff, Emap);
+                                                                                        false -> Emap
+                                                                                    end,
+                                                                                    case ((At =:= nil orelse At =:= []) orelse (Inp =:= nil orelse Inp =:= [])) of
                                                                                         true -> Imap;
-                                                                                        false -> case ((is_list(At) andalso At =/= []) andalso
-                                                                                            (al_car(At) =:= "eff") andalso
-                                                                                            al_null(xa_gtyp_evars_has_euv_p(al_nth(2, At)))) of
-                                                                                            true -> xa_gtyp_bind_eff_evars_k(al_nth(2, Pt), At, Fneff, Imap, true);
+                                                                                        false -> case al_truthy(Defp) of
+                                                                                            true -> Imap;
                                                                                             false -> xa_gtyp_bind_eff_inv_unk(al_nth(2, Pt), Fneff, Imap)
                                                                                         end
                                                                                     end
                                                                                 );
-                                                                                false -> Res_1 = xa_gtyp_bind_eff_unknown_pair([Pt], Invp, Fneff, Subst, Emap, Imap),
-                                                                                xa_gtyp_bind_eff_work(Rem, Fneff, Subst, al_car(Res_1), al_cdr(Res_1))
+                                                                                false -> case (Tg =:= "eff") of
+                                                                                    true -> xa_gtyp_bind_eff_work(
+                                                                                        Rem,
+                                                                                        Fneff,
+                                                                                        Subst,
+                                                                                        Emap,
+                                                                                        case ((At =:= nil orelse At =:= []) orelse al_null(xa_gtyp_evars_any_in_p(al_nth(2, Pt), Fneff))) of
+                                                                                            true -> Imap;
+                                                                                            false -> case ((is_list(At) andalso At =/= []) andalso
+                                                                                                (al_car(At) =:= "eff") andalso
+                                                                                                al_null(xa_gtyp_evars_has_euv_p(al_nth(2, At)))) of
+                                                                                                true -> xa_gtyp_bind_eff_evars_k(al_nth(2, Pt), At, Fneff, Imap, true);
+                                                                                                false -> xa_gtyp_bind_eff_inv_unk(al_nth(2, Pt), Fneff, Imap)
+                                                                                            end
+                                                                                        end
+                                                                                    );
+                                                                                    false -> Res_1 = xa_gtyp_bind_eff_unknown_pair([Pt], Invp, Fneff, Subst, Emap, Imap),
+                                                                                    xa_gtyp_bind_eff_work(Rem, Fneff, Subst, al_car(Res_1), al_cdr(Res_1))
+                                                                                end
                                                                             end
                                                                         end
                                                                     end
@@ -17849,12 +18400,15 @@ end, Dyn);
                                                                                                 true -> T0_4 = xa_gtyp_deref(al_car(ArgVals), al_car(Dyn1_5)),
                                                                                                 al_cons(case ((T0_4 =:= "f64") orelse (T0_4 =:= "i64")) of
     true -> "i64";
-    false -> nil
+    false -> case ((T0_4 =:= "int") orelse (T0_4 =:= "num")) of
+        true -> "int";
+        false -> nil
+    end
 end, Dyn1_5);
                                                                                                 false -> case al_truthy(xa_str_in(Hn_1, "+", "-", "*", "/")) of
                                                                                                     true -> Dyn2_2 = xa_gtyp_chk_num_args(Hn_1, ArgVals, State, Dyn1_5),
                                                                                                     al_cons(case (Argc > 0) of
-    true -> xa_gtyp_num_res_type(ArgVals, al_car(Dyn2_2), nil);
+    true -> xa_gtyp_num_res_type(ArgVals, al_car(Dyn2_2), "i64");
     false -> "i64"
 end, Dyn2_2);
                                                                                                     false -> case al_truthy(xa_str_in(Hn_1, "<", "<=", ">", ">=")) of
@@ -18281,10 +18835,7 @@ xa_gtyp_try_atom_val(E, Lex) ->
         false -> case is_float(E) of
             true -> al_cons(ok, "f64");
             false -> case is_number(E) of
-                true -> al_cons(ok, case al_truthy(xa_fixnum_fits(E)) of
-    true -> "i64";
-    false -> nil
-end);
+                true -> al_cons(ok, xa_gtyp_int_lit_type(E));
                 false -> case is_list(E) of
                     true -> al_cons(ok, "str");
                     false -> case is_atom(E) of
@@ -18319,16 +18870,7 @@ xa_gtyp_eval(Expr, Env, Kstk, State, Dyn) ->
         false -> case is_float(Expr) of
             true -> xa_gtyp_cont("f64", Env, Kstk, State, Dyn);
             false -> case is_number(Expr) of
-                true -> xa_gtyp_cont(
-                    case al_truthy(xa_fixnum_fits(Expr)) of
-                        true -> "i64";
-                        false -> nil
-                    end,
-                    Env,
-                    Kstk,
-                    State,
-                    Dyn
-                );
+                true -> xa_gtyp_cont(xa_gtyp_int_lit_type(Expr), Env, Kstk, State, Dyn);
                 false -> case is_list(Expr) of
                     true -> xa_gtyp_cont("str", Env, Kstk, State, Dyn);
                     false -> case is_atom(Expr) of
@@ -20520,9 +21062,17 @@ xa_gtyp_check_mod_lim(Names, Funs, Tops, Ft2, St0, Msets, Wlim) ->
         false -> xa_gtyp_build_ft2_norm(maps:keys(Ft2), Ft2, Gidx, HasGen, St1, #{})
     end,
     St0a = al_put(al_put(al_put(al_put(al_put(al_put(al_put(St1, " ?gfn-index", Gidx), " ?gfntp-index", Tpidx), " ?gfneff-index", Efidx), " ?gfn-mono", Midx), " ?ft2-norm", Fnidx), " ?has-user-std", HasUstd), " ?has-struct-data", HasSd),
-    St0_1 = case al_truthy(HasGen) of
+    St0b = case al_truthy(HasGen) of
         true -> xa_gtyp_with_claim_noms(Keys, xa_gtyp_with_tvar_noms(Keys, al_put(St0a, " ?gtyp-msets", Msets)));
         false -> St0a
+    end,
+    Evtbl = case al_truthy(HasGen) of
+        true -> xa_gtyp_effvar_tbl(Keys, St0b);
+        false -> nil
+    end,
+    St0_1 = case (Evtbl =:= nil orelse Evtbl =:= []) of
+        true -> St0b;
+        false -> al_put(St0b, " ?effcov", Evtbl)
     end,
     Eligible = xa_gtyp_infer_names(Names, Funs, St0_1, HasGen, nil),
     C1 = case al_truthy(HasGen) of
@@ -20799,152 +21349,158 @@ xa_inline_type_guard_base(Vsym, Pt, St0) ->
                 ];
                 false -> case (Pt =:= "f64") of
                     true -> ['__xa_b_f64p', Vsym];
-                    false -> case (Pt =:= "str") of
-                        true -> ['__xa_b_stringp', Vsym];
-                        false -> case (Pt =:= "sym") of
-                            true -> ['__xa_b_symbolp', Vsym];
-                            false -> case (Pt =:= "pair") of
-                                true -> ['__xa_b_pairp', Vsym];
-                                false -> case (Pt =:= "fn") of
-                                    true -> ['__xa_b_functionp', Vsym];
-                                    false -> case (Pt =:= "list") of
-                                        true -> ['or', ['__xa_b_null', Vsym], ['__xa_b_pairp', Vsym]];
-                                        false -> case (Pt =:= "vec") of
-                                            true -> ['__xa_b_vecp', Vsym];
-                                            false -> case (Pt =:= "map") of
-                                                true -> ['__xa_b_mapp', Vsym];
-                                                false -> case (Pt =:= "slice") of
-                                                    true -> ['__xa_b_slicep', Vsym];
-                                                    false -> case (Pt =:= "strbuf") of
-                                                        true -> ['__xa_b_strbufp', Vsym];
-                                                        false -> case (Pt =:= "pid") of
-                                                            true -> ['__xa_b_pidp', Vsym];
-                                                            false -> case (Pt =:= "future") of
-                                                                true -> ['__xa_b_futurep', Vsym];
-                                                                false -> case (Pt =:= "i64-vec") of
-                                                                    true -> ['__xa_b_i64-vecp', Vsym];
-                                                                    false -> case (Pt =:= "f64-vec") of
-                                                                        true -> ['__xa_b_f64-vecp', Vsym];
-                                                                        false -> case (Pt =:= "f32-vec") of
-                                                                            true -> ['__xa_b_f32-vecp', Vsym];
-                                                                            false -> case (Pt =:= "i32-vec") of
-                                                                                true -> ['__xa_b_i32-vecp', Vsym];
-                                                                                false -> case (Pt =:= "u8-vec") of
-                                                                                    true -> ['__xa_b_u8-vecp', Vsym];
-                                                                                    false -> case (Pt =:= "pvec") of
-                                                                                        true -> [
-                                                                                            'and',
-                                                                                            ['__xa_plain_vec_p', Vsym],
-                                                                                            ['__xa_b_fx=', ['__xa_b_vec-len', Vsym], 5],
-                                                                                            ['__xa_b_symbolp', ['__xa_b_vec-ref', Vsym, 0]],
-                                                                                            ['__xa_b_equal', ['__xa_b_str', ['__xa_b_vec-ref', Vsym, 0]], "__pvec"],
-                                                                                            [
-                                                                                                'let',
-                                                                                                [
-                                                                                                    ['__xa_pv_c', ['__xa_b_vec-ref', Vsym, 1]],
-                                                                                                    ['__xa_pv_s', ['__xa_b_vec-ref', Vsym, 2]],
-                                                                                                    ['__xa_pv_r', ['__xa_b_vec-ref', Vsym, 3]],
-                                                                                                    ['__xa_pv_t', ['__xa_b_vec-ref', Vsym, 4]]
-                                                                                                ],
-                                                                                                [
+                    false -> case (Pt =:= "int") of
+                        true -> ['and', ['__xa_b_numberp', Vsym], ['__xa_b_not', ['__xa_b_f64p', Vsym]]];
+                        false -> case (Pt =:= "num") of
+                            true -> ['or', ['__xa_b_numberp', Vsym], ['__xa_b_f64p', Vsym]];
+                            false -> case (Pt =:= "str") of
+                                true -> ['__xa_b_stringp', Vsym];
+                                false -> case (Pt =:= "sym") of
+                                    true -> ['__xa_b_symbolp', Vsym];
+                                    false -> case (Pt =:= "pair") of
+                                        true -> ['__xa_b_pairp', Vsym];
+                                        false -> case (Pt =:= "fn") of
+                                            true -> ['__xa_b_functionp', Vsym];
+                                            false -> case (Pt =:= "list") of
+                                                true -> ['or', ['__xa_b_null', Vsym], ['__xa_b_pairp', Vsym]];
+                                                false -> case (Pt =:= "vec") of
+                                                    true -> ['__xa_b_vecp', Vsym];
+                                                    false -> case (Pt =:= "map") of
+                                                        true -> ['__xa_b_mapp', Vsym];
+                                                        false -> case (Pt =:= "slice") of
+                                                            true -> ['__xa_b_slicep', Vsym];
+                                                            false -> case (Pt =:= "strbuf") of
+                                                                true -> ['__xa_b_strbufp', Vsym];
+                                                                false -> case (Pt =:= "pid") of
+                                                                    true -> ['__xa_b_pidp', Vsym];
+                                                                    false -> case (Pt =:= "future") of
+                                                                        true -> ['__xa_b_futurep', Vsym];
+                                                                        false -> case (Pt =:= "i64-vec") of
+                                                                            true -> ['__xa_b_i64-vecp', Vsym];
+                                                                            false -> case (Pt =:= "f64-vec") of
+                                                                                true -> ['__xa_b_f64-vecp', Vsym];
+                                                                                false -> case (Pt =:= "f32-vec") of
+                                                                                    true -> ['__xa_b_f32-vecp', Vsym];
+                                                                                    false -> case (Pt =:= "i32-vec") of
+                                                                                        true -> ['__xa_b_i32-vecp', Vsym];
+                                                                                        false -> case (Pt =:= "u8-vec") of
+                                                                                            true -> ['__xa_b_u8-vecp', Vsym];
+                                                                                            false -> case (Pt =:= "pvec") of
+                                                                                                true -> [
                                                                                                     'and',
-                                                                                                    ['__xa_b_numberp', '__xa_pv_c'],
-                                                                                                    ['__xa_b_not', ['__xa_b_f64p', '__xa_pv_c']],
-                                                                                                    ['__xa_b_>=', '__xa_pv_c', 0],
-                                                                                                    ['__xa_b_<=', '__xa_pv_c', 1152921504606846975],
-                                                                                                    ['__xa_b_numberp', '__xa_pv_s'],
-                                                                                                    ['__xa_b_not', ['__xa_b_f64p', '__xa_pv_s']],
-                                                                                                    ['__xa_b_>=', '__xa_pv_s', 5],
-                                                                                                    ['__xa_b_<=', '__xa_pv_s', 60],
-                                                                                                    ['__xa_b_fx=', ['__xa_b_fxmod', '__xa_pv_s', 5], 0],
-                                                                                                    ['__xa_plain_vec_p', '__xa_pv_t'],
-                                                                                                    ['__xa_b_fx=', ['__xa_b_vec-len', '__xa_pv_t'], 32],
+                                                                                                    ['__xa_plain_vec_p', Vsym],
+                                                                                                    ['__xa_b_fx=', ['__xa_b_vec-len', Vsym], 5],
+                                                                                                    ['__xa_b_symbolp', ['__xa_b_vec-ref', Vsym, 0]],
+                                                                                                    ['__xa_b_equal', ['__xa_b_str', ['__xa_b_vec-ref', Vsym, 0]], "__pvec"],
                                                                                                     [
-                                                                                                        'or',
-                                                                                                        ['__xa_b_null', '__xa_pv_r'],
-                                                                                                        ['and', ['__xa_plain_vec_p', '__xa_pv_r'], ['__xa_b_fx=', ['__xa_b_vec-len', '__xa_pv_r'], 32]]
+                                                                                                        'let',
+                                                                                                        [
+                                                                                                            ['__xa_pv_c', ['__xa_b_vec-ref', Vsym, 1]],
+                                                                                                            ['__xa_pv_s', ['__xa_b_vec-ref', Vsym, 2]],
+                                                                                                            ['__xa_pv_r', ['__xa_b_vec-ref', Vsym, 3]],
+                                                                                                            ['__xa_pv_t', ['__xa_b_vec-ref', Vsym, 4]]
+                                                                                                        ],
+                                                                                                        [
+                                                                                                            'and',
+                                                                                                            ['__xa_b_numberp', '__xa_pv_c'],
+                                                                                                            ['__xa_b_not', ['__xa_b_f64p', '__xa_pv_c']],
+                                                                                                            ['__xa_b_>=', '__xa_pv_c', 0],
+                                                                                                            ['__xa_b_<=', '__xa_pv_c', 1152921504606846975],
+                                                                                                            ['__xa_b_numberp', '__xa_pv_s'],
+                                                                                                            ['__xa_b_not', ['__xa_b_f64p', '__xa_pv_s']],
+                                                                                                            ['__xa_b_>=', '__xa_pv_s', 5],
+                                                                                                            ['__xa_b_<=', '__xa_pv_s', 60],
+                                                                                                            ['__xa_b_fx=', ['__xa_b_fxmod', '__xa_pv_s', 5], 0],
+                                                                                                            ['__xa_plain_vec_p', '__xa_pv_t'],
+                                                                                                            ['__xa_b_fx=', ['__xa_b_vec-len', '__xa_pv_t'], 32],
+                                                                                                            [
+                                                                                                                'or',
+                                                                                                                ['__xa_b_null', '__xa_pv_r'],
+                                                                                                                ['and', ['__xa_plain_vec_p', '__xa_pv_r'], ['__xa_b_fx=', ['__xa_b_vec-len', '__xa_pv_r'], 32]]
+                                                                                                            ]
+                                                                                                        ]
                                                                                                     ]
-                                                                                                ]
-                                                                                            ]
-                                                                                        ];
-                                                                                        false -> case al_truthy(xa_typ_is_vecn_p(Pt)) of
-                                                                                            true -> K = xa_typ_vecn_kind(Pt),
-                                                                                            N = xa_typ_vecn_len(Pt),
-                                                                                            case (K =:= "vec") of
-                                                                                                true -> ['and', ['__xa_plain_vec_p', Vsym], ['__xa_b_fx=', ['__xa_b_vec-len', Vsym], N]];
-                                                                                                false -> case (K =:= "f64-vec") of
-                                                                                                    true -> ['and', ['__xa_b_f64-vecp', Vsym], ['__xa_b_fx=', ['__xa_b_f64-vec-len', Vsym], N]];
-                                                                                                    false -> case (K =:= "i64-vec") of
-                                                                                                        true -> ['and', ['__xa_b_i64-vecp', Vsym], ['__xa_b_fx=', ['__xa_b_i64-vec-len', Vsym], N]];
-                                                                                                        false -> case (K =:= "f32-vec") of
-                                                                                                            true -> ['and', ['__xa_b_f32-vecp', Vsym], ['__xa_b_fx=', ['__xa_b_f32-vec-len', Vsym], N]];
-                                                                                                            false -> case (K =:= "i32-vec") of
-                                                                                                                true -> ['and', ['__xa_b_i32-vecp', Vsym], ['__xa_b_fx=', ['__xa_b_i32-vec-len', Vsym], N]];
-                                                                                                                false -> ['and', ['__xa_b_u8-vecp', Vsym], ['__xa_b_fx=', ['__xa_b_u8-vec-len', Vsym], N]]
-                                                                                                            end
-                                                                                                        end
-                                                                                                    end
-                                                                                                end
-                                                                                            end;
-                                                                                            false -> case al_truthy(xa_typ_is_tup_p(Pt)) of
-                                                                                                true -> N_1 = xa_parse_uint_str(al_sub(Pt, 4, al_len(Pt)), 0, 0),
-                                                                                                ['and', ['__xa_plain_vec_p', Vsym], ['__xa_b_fx=', ['__xa_b_vec-len', Vsym], N_1]];
-                                                                                                false -> case (is_list(Pt) andalso
-                                                                                                    al_truthy(xa_typ_is_struct_p(Pt)) andalso
-                                                                                                    (not (St0 =:= nil orelse St0 =:= []))) of
-                                                                                                    true -> Srec = xa_sb_get_val(Pt, St0),
-                                                                                                    case (Srec =:= nil orelse Srec =:= []) of
-                                                                                                        true -> nil;
-                                                                                                        false -> case (is_number(al_car(Srec)) andalso (al_car(Srec) >= 0)) of
-                                                                                                            true -> Sn = al_sub(Pt, 7, al_len(Pt)),
-                                                                                                            Tsym = al_sym(("__struct_" ++ Sn)),
-                                                                                                            Tm = xa_sb_get_val((" ?typmeta:" ++ Sn), St0),
-                                                                                                            Ntp = case (Tm =:= nil orelse Tm =:= []) of
-                                                                                                                true -> 0;
-                                                                                                                false -> al_nth(0, Tm)
-                                                                                                            end,
-                                                                                                            Isf64 = case (Ntp =:= 0) of true -> xa_typ_all_f64_fields_p(al_cdr(Srec)); false -> nil end,
-                                                                                                            Isi64 = case al_truthy(Isf64) of
-                                                                                                                true -> nil;
-                                                                                                                false -> case (Ntp =:= 0) of true -> xa_typ_all_i64_fields_p(al_cdr(Srec)); false -> nil end
-                                                                                                            end,
-                                                                                                            case al_truthy(Isf64) of
-                                                                                                                true -> ['__xa_raw_f64_struct_p', Vsym, al_car(Srec), [quote, Tsym]];
-                                                                                                                false -> case al_truthy(Isi64) of
-                                                                                                                    true -> ['__xa_raw_i64_struct_p', Vsym, al_car(Srec), [quote, Tsym]];
-                                                                                                                    false -> [
-                                                                                                                        'and',
-                                                                                                                        ['__xa_plain_vec_p', Vsym],
-                                                                                                                        ['__xa_b_fx=', ['__xa_b_vec-len', Vsym], (al_car(Srec) + 1)],
-                                                                                                                        ['__xa_b_eq', ['__xa_b_vec-ref', Vsym, 0], [quote, Tsym]]
-                                                                                                                    ]
+                                                                                                ];
+                                                                                                false -> case al_truthy(xa_typ_is_vecn_p(Pt)) of
+                                                                                                    true -> K = xa_typ_vecn_kind(Pt),
+                                                                                                    N = xa_typ_vecn_len(Pt),
+                                                                                                    case (K =:= "vec") of
+                                                                                                        true -> ['and', ['__xa_plain_vec_p', Vsym], ['__xa_b_fx=', ['__xa_b_vec-len', Vsym], N]];
+                                                                                                        false -> case (K =:= "f64-vec") of
+                                                                                                            true -> ['and', ['__xa_b_f64-vecp', Vsym], ['__xa_b_fx=', ['__xa_b_f64-vec-len', Vsym], N]];
+                                                                                                            false -> case (K =:= "i64-vec") of
+                                                                                                                true -> ['and', ['__xa_b_i64-vecp', Vsym], ['__xa_b_fx=', ['__xa_b_i64-vec-len', Vsym], N]];
+                                                                                                                false -> case (K =:= "f32-vec") of
+                                                                                                                    true -> ['and', ['__xa_b_f32-vecp', Vsym], ['__xa_b_fx=', ['__xa_b_f32-vec-len', Vsym], N]];
+                                                                                                                    false -> case (K =:= "i32-vec") of
+                                                                                                                        true -> ['and', ['__xa_b_i32-vecp', Vsym], ['__xa_b_fx=', ['__xa_b_i32-vec-len', Vsym], N]];
+                                                                                                                        false -> ['and', ['__xa_b_u8-vecp', Vsym], ['__xa_b_fx=', ['__xa_b_u8-vec-len', Vsym], N]]
+                                                                                                                    end
                                                                                                                 end
-                                                                                                            end;
-                                                                                                            false -> case (is_number(al_car(Srec)) andalso (al_car(Srec) =:= -1) andalso al_pairp(al_cdr(Srec))) of
-                                                                                                                true -> Drec = al_cdr(Srec),
-                                                                                                                Base = al_car(Drec),
-                                                                                                                Nvars = xa_list_len(al_nth(1, Drec)),
-                                                                                                                [
-                                                                                                                    'and',
-                                                                                                                    ['__xa_plain_vec_p', Vsym],
-                                                                                                                    ['__xa_b_>=', ['__xa_b_vec-len', Vsym], 1],
-                                                                                                                    [
-                                                                                                                        'let',
-                                                                                                                        [['__xa_adt_t', ['__xa_b_vec-ref', Vsym, 0]]],
-                                                                                                                        [
-                                                                                                                            'and',
-                                                                                                                            ['__xa_b_numberp', '__xa_adt_t'],
-                                                                                                                            ['__xa_b_not', ['__xa_b_f64p', '__xa_adt_t']],
-                                                                                                                            ['__xa_b_>=', '__xa_adt_t', Base],
-                                                                                                                            ['__xa_b_<', '__xa_adt_t', (Base + Nvars)]
-                                                                                                                        ]
-                                                                                                                    ]
-                                                                                                                ];
-                                                                                                                false -> nil
                                                                                                             end
                                                                                                         end
                                                                                                     end;
-                                                                                                    false -> nil
+                                                                                                    false -> case al_truthy(xa_typ_is_tup_p(Pt)) of
+                                                                                                        true -> N_1 = xa_parse_uint_str(al_sub(Pt, 4, al_len(Pt)), 0, 0),
+                                                                                                        ['and', ['__xa_plain_vec_p', Vsym], ['__xa_b_fx=', ['__xa_b_vec-len', Vsym], N_1]];
+                                                                                                        false -> case (is_list(Pt) andalso
+                                                                                                            al_truthy(xa_typ_is_struct_p(Pt)) andalso
+                                                                                                            (not (St0 =:= nil orelse St0 =:= []))) of
+                                                                                                            true -> Srec = xa_sb_get_val(Pt, St0),
+                                                                                                            case (Srec =:= nil orelse Srec =:= []) of
+                                                                                                                true -> nil;
+                                                                                                                false -> case (is_number(al_car(Srec)) andalso (al_car(Srec) >= 0)) of
+                                                                                                                    true -> Sn = al_sub(Pt, 7, al_len(Pt)),
+                                                                                                                    Tsym = al_sym(("__struct_" ++ Sn)),
+                                                                                                                    Tm = xa_sb_get_val((" ?typmeta:" ++ Sn), St0),
+                                                                                                                    Ntp = case (Tm =:= nil orelse Tm =:= []) of
+                                                                                                                        true -> 0;
+                                                                                                                        false -> al_nth(0, Tm)
+                                                                                                                    end,
+                                                                                                                    Isf64 = case (Ntp =:= 0) of true -> xa_typ_all_f64_fields_p(al_cdr(Srec)); false -> nil end,
+                                                                                                                    Isi64 = case al_truthy(Isf64) of
+                                                                                                                        true -> nil;
+                                                                                                                        false -> case (Ntp =:= 0) of true -> xa_typ_all_i64_fields_p(al_cdr(Srec)); false -> nil end
+                                                                                                                    end,
+                                                                                                                    case al_truthy(Isf64) of
+                                                                                                                        true -> ['__xa_raw_f64_struct_p', Vsym, al_car(Srec), [quote, Tsym]];
+                                                                                                                        false -> case al_truthy(Isi64) of
+                                                                                                                            true -> ['__xa_raw_i64_struct_p', Vsym, al_car(Srec), [quote, Tsym]];
+                                                                                                                            false -> [
+                                                                                                                                'and',
+                                                                                                                                ['__xa_plain_vec_p', Vsym],
+                                                                                                                                ['__xa_b_fx=', ['__xa_b_vec-len', Vsym], (al_car(Srec) + 1)],
+                                                                                                                                ['__xa_b_eq', ['__xa_b_vec-ref', Vsym, 0], [quote, Tsym]]
+                                                                                                                            ]
+                                                                                                                        end
+                                                                                                                    end;
+                                                                                                                    false -> case (is_number(al_car(Srec)) andalso (al_car(Srec) =:= -1) andalso al_pairp(al_cdr(Srec))) of
+                                                                                                                        true -> Drec = al_cdr(Srec),
+                                                                                                                        Base = al_car(Drec),
+                                                                                                                        Nvars = xa_list_len(al_nth(1, Drec)),
+                                                                                                                        [
+                                                                                                                            'and',
+                                                                                                                            ['__xa_plain_vec_p', Vsym],
+                                                                                                                            ['__xa_b_>=', ['__xa_b_vec-len', Vsym], 1],
+                                                                                                                            [
+                                                                                                                                'let',
+                                                                                                                                [['__xa_adt_t', ['__xa_b_vec-ref', Vsym, 0]]],
+                                                                                                                                [
+                                                                                                                                    'and',
+                                                                                                                                    ['__xa_b_numberp', '__xa_adt_t'],
+                                                                                                                                    ['__xa_b_not', ['__xa_b_f64p', '__xa_adt_t']],
+                                                                                                                                    ['__xa_b_>=', '__xa_adt_t', Base],
+                                                                                                                                    ['__xa_b_<', '__xa_adt_t', (Base + Nvars)]
+                                                                                                                                ]
+                                                                                                                            ]
+                                                                                                                        ];
+                                                                                                                        false -> nil
+                                                                                                                    end
+                                                                                                                end
+                                                                                                            end;
+                                                                                                            false -> nil
+                                                                                                        end
+                                                                                                    end
                                                                                                 end
                                                                                             end
                                                                                         end

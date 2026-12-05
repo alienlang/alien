@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1094 fns, 0 structs | 35 effectful]
+// [Alien pure view (go) | 1177 fns, 0 structs | 36 effectful]
 // effects: pmap=2
 package alien
 
@@ -189,7 +189,7 @@ func alDel(m map[any]any, k any) map[any]any {
 	return out
 }
 func alApply(fn any, args any) any { _ = args; return fn }
-func alBigInt(s string) any { return s } // arbitrary-precision Alien integer
+func alBigInt(s string) any { panic("Alien integer literal " + s + " exceeds the Go view's 64-bit range") }
 func alQuasiquote(x any) any { return x }
 func alUnquote(x any) any { return x }
 func alUnquoteSplice(x any) any { return x }
@@ -520,6 +520,12 @@ func xanVlenMax() any {
 	return 140737488355328
 }
 
+// True for an exact integer literal outside the signed 64-bit range, whose only source type is the
+// arbitrary-precision `int` (`exint`): no `i64` annotation or `i64` impl can ever hold it.
+func xanBigintLitP(v any) bool {
+	return (numberp(v) && ((v > xanI64RawMax()) || (v < xanI64RawMin())))
+}
+
 // Return the minimum signed 32-bit element value (-2^31) for i32-vec bounds.
 func xanI32Min() any {
 	return (0 - 2147483648)
@@ -657,7 +663,10 @@ func xanBuiltinTypeNameP(s any) any {
 		alEqual(s, "_") ||
 		alEqual(s, "i64") ||
 		alEqual(s, "int") ||
+		alEqual(s, "integer") ||
 		alEqual(s, "fixnum") ||
+		alEqual(s, "num") ||
+		alEqual(s, "number") ||
 		alEqual(s, "f64") ||
 		alEqual(s, "float") ||
 		alEqual(s, "bool") ||
@@ -697,6 +706,14 @@ func xanBuiltinTypeNameP(s any) any {
 		alEqual(s, "__xan_nom"))
 }
 
+// Builtin type names a DECLARATION may not take. The Wave-T11 numeric names `num` and `number` are not
+// among them: an explicit user `(struct Num ...)`, `(data Num ...)`, `(type Num i64)` or `(trait (Num a) ...)`
+// shadows the builtin cleanly, exactly as the compiler, `alien-eval` and `lib/exp/semver.aln` expect. Type
+// PARAMETER positions keep using `xan-builtin-type-name-p` and so keep rejecting both names outright.
+func xanDeclReservedTypeNameP(s any) bool {
+	return (alTruthy(xanBuiltinTypeNameP(s)) && (!(alEqual(s, "num"))) && (!(alEqual(s, "number"))))
+}
+
 // Check whether a symbol names a built-in Alien primitive or container type.
 func xanKnownPrimTypeP(sym any) any {
 	if (!symbolp(sym)) {
@@ -705,7 +722,10 @@ func xanKnownPrimTypeP(sym any) any {
 		s := xanUnbangTypeStr(sym)
 		return (alEqual(s, "i64") ||
 			alEqual(s, "int") ||
+			alEqual(s, "integer") ||
 			alEqual(s, "fixnum") ||
+			alEqual(s, "num") ||
+			alEqual(s, "number") ||
 			alEqual(s, "f64") ||
 			alEqual(s, "float") ||
 			alEqual(s, "bool") ||
@@ -1332,6 +1352,8 @@ func xanPureBuiltinP(op any) any {
 		return true
 	case alSym("stringp"):
 		return true
+	case alSym("fixnump"):
+		return true
 	case alSym("vecp"):
 		return true
 	case alSym("pvecp"):
@@ -1629,9 +1651,36 @@ func xanParseTypeHeader(hdr any) any {
 	}
 }
 
-// Parse a plain or polymorphic def/defun/def- header into (name . type-params).
+// Every entry of a def header's parameter list is a bare type or effect parameter, or a Wave-T9C
+// `(tyvar Trait ...)` trait-constraint entry; anything else leaves the header unreadable.
+func xanHdrParamsOkP(ps any) any {
+	if (ps == nil) {
+		return true
+	} else if (!pairp(ps)) {
+		return nil
+	} else if (xanHdrParamTv(alHead(ps)) == nil) {
+		return nil
+	} else {
+		return xanHdrParamsOkP(alTail(ps))
+	}
+}
+
+// Parse a plain or polymorphic def/defun/def- header into (name . type-params). Unlike a struct or data
+// header, a def header may also bind a constrained type parameter, so `(mx (a Ord))` is read here.
 func xanParseDefHeader(hdr any) any {
-	return xanParseTypeHeader(hdr)
+	if (symbolp(hdr) && (!(hdr == nil)) && (!(alEq(hdr, true)))) {
+		return alCons(hdr, nil)
+	} else if (pairp(hdr) &&
+		alTruthy(xanProperListP(hdr)) &&
+		(xanProperListLen(hdr) >= 2) &&
+		symbolp(alHead(hdr)) &&
+		(!(alHead(hdr) == nil)) &&
+		(!(alEq(alHead(hdr), true))) &&
+		alTruthy(xanHdrParamsOkP(alTail(hdr)))) {
+		return hdr
+	} else {
+		return nil
+	}
 }
 
 // Tail-recursively validate generic/function type parameters against builtins, sigils, slashes, and duplicates,
@@ -1719,14 +1768,30 @@ func xanTmapEpflags(tmap any, tn any) any {
 	}
 }
 
+// Type variable one def-header parameter binds: a bare symbol, or the head of a Wave-T9C trait-constraint
+// entry `(tyvar Trait ...)`. Anything else yields nil, which fails the header closed.
+func xanHdrParamTv(p any) any {
+	if symbolp(p) {
+		return p
+	} else if (pairp(p) &&
+		alTruthy(xanProperListP(p)) &&
+		(xanProperListLen(p) >= 2) &&
+		symbolp(alHead(p)) &&
+		alTruthy(xanAllSymbolsP(alTail(p)))) {
+		return alHead(p)
+	} else {
+		return nil
+	}
+}
+
 // Tail-recursively split and validate polymorphic function header params into value type params and !e effect params.
 func xanSplitDefParamsLoop(ps any, seenTp any, seenEp any, tps any, eps any, ctx any) any {
 	if (ps == nil) {
 		return alCons(true, alCons(reverse(tps), reverse(eps)))
 	} else {
-		p := alHead(ps)
+		p := xanHdrParamTv(alHead(ps))
 		if ((!symbolp(p)) || (p == nil) || alEq(p, true)) {
-			return alCons(nil, alCat("Invalid parameter in ", ctx, ": ", alStr(p)))
+			return alCons(nil, alCat("Invalid parameter in ", ctx, ": ", alStr(alHead(ps))))
 		} else {
 			raw := alStr(p)
 			low := stringDowncase(raw)
@@ -2061,6 +2126,60 @@ func xanModCollectExps(syms any, mname any, exps any, seen any) any {
 	}
 }
 
+// Register the names a module-scoped trait declaration introduces: the trait name itself, so an impl and a
+// bound can resolve it like a type, and every method name, so a call inside the module qualifies to it.
+func xanModScanTraitItems(items any, mname any, defmap any, typmap any) any {
+	if (items == nil) {
+		return alCons(true, alCons(defmap, typmap))
+	} else if (symbolp(alHead(items)) &&
+		alEqual(stringDowncase(alStr(alHead(items))), ":super") &&
+		pairp(alTail(items))) {
+		return xanModScanTraitItems(alTail(alTail(items)), mname, defmap, typmap)
+	} else if (!(pairp(alHead(items)) &&
+		alTruthy(xanProperListP(alHead(items))) &&
+		symbolp(alHead(alHead(items))))) {
+		return xanErrCat("Module error: malformed trait member in module ", mname)
+	} else {
+		it := alHead(items)
+		msym := func() any { if alTruthy(xanDefHeadP(alHead(it))) { return func() any { if pairp(alTail(it)) { return alHead(alTail(it)) }; return nil }() }; return alHead(it) }()
+		if ((!symbolp(msym)) ||
+			(msym == nil) ||
+			alEq(msym, true) ||
+			alTruthy(xanHasSlashP(alStr(msym))) ||
+			alTruthy(xanReservedOpP(msym))) {
+			return xanErrCat("Module error: invalid trait method name in module ", mname)
+		} else {
+			return xanModScanTraitItems(
+				alTail(items),
+				mname,
+				alPut(defmap, stringDowncase(alStr(msym)), true),
+				typmap,
+			)
+		}
+	}
+}
+
+// Validate a module-scoped trait header and index the names it contributes to its module's scope.
+func xanModScanTrait(f any, mname any, defmap any, typmap any) any {
+	hdr := func() any { if pairp(alTail(f)) { return alHead(alTail(f)) }; return nil }()
+	if (!(pairp(hdr) &&
+		alTruthy(xanProperListP(hdr)) &&
+		(xanProperListLen(hdr) == 2) &&
+		symbolp(alHead(hdr)) &&
+		(!(alHead(hdr) == nil)) &&
+		(!(alEq(alHead(hdr), true))) &&
+		(!alTruthy(xanHasSlashP(alStr(alHead(hdr))))))) {
+		return xanErrCat("Module error: malformed trait header in module ", mname)
+	} else {
+		tn := stringDowncase(alStr(alHead(hdr)))
+		if alTruthy(xanDeclReservedTypeNameP(tn)) {
+			return alCons(nil, alCat("Module error: trait '", tn, "' shadows a builtin type name in module ", mname))
+		} else {
+			return xanModScanTraitItems(alTail(alTail(f)), mname, defmap, alPut(typmap, tn, true))
+		}
+	}
+}
+
 // Scan module body -> (cons t (vec exps defmap typmap adtset imps))
 func xanModScanBody(body any, mname any, exps any, expseen any, defmap any, typmap any, adtset any, imps any) any {
 	if (body == nil) {
@@ -2118,7 +2237,7 @@ func xanModScanBody(body any, mname any, exps any, expseen any, defmap any, typm
 					return xanErrCat("Module error: invalid type alias in module ", mname)
 				} else {
 					tn := stringDowncase(alStr(alHead(hdr)))
-					if (alTruthy(xanReservedOpP(alHead(hdr))) || alTruthy(xanBuiltinTypeNameP(tn))) {
+					if (alTruthy(xanReservedOpP(alHead(hdr))) || alTruthy(xanDeclReservedTypeNameP(tn))) {
 						return alCons(nil, alCat("Module error: type alias '", tn, "' shadows reserved/builtin name in module ", mname))
 					} else {
 						return xanLetOk(
@@ -2184,6 +2303,13 @@ func xanModScanBody(body any, mname any, exps any, expseen any, defmap any, typm
 					}
 				}
 			} else if (alEq(hd, alSym("law")) || alEq(hd, alSym("bidi-law")) || alEq(hd, alSym("verify-theorem"))) {
+				return xanModScanBody(alTail(body), mname, exps, expseen, defmap, typmap, adtset, imps)
+			} else if alEq(hd, alSym("trait")) {
+				return xanLetOk(
+					(tr(xanModScanTrait(f, mname, defmap, typmap)))(),
+					xanModScanBody(alTail(body), mname, exps, expseen, alHead(tr), alTail(tr), adtset, imps),
+				)
+			} else if alEq(hd, alSym("impl")) {
 				return xanModScanBody(alTail(body), mname, exps, expseen, defmap, typmap, adtset, imps)
 			} else {
 				return alCons(nil, alCat("Module error: unsupported form (", alStr(hd), ") inside module ", mname))
@@ -3429,6 +3555,325 @@ func xanModRwClausesAndBody(rest any, curMod any, ldefs any, ltyps any, impenv a
 	}
 }
 
+// Base name of a possibly `mod/name` qualified source reference: everything after the last `/`.
+func xanModBaseName(s any) any {
+	sl := xanLastSlashLoop(s, 0, -1)
+	if (sl < 0) {
+		return s
+	} else {
+		return alSub(s, alWrap((sl + 1)), alLen(s))
+	}
+}
+
+// Module prefix a resolved trait name carries, found by stripping the trait's own base name off the
+// flattened symbol. An impl's methods take that same prefix, so an impl written in one module still defines
+// the methods of the trait another module declares, exactly as the shared naming contract requires.
+func xanModTraitPrefix(resolved any, raw any) any {
+	r := stringDowncase(alStr(resolved))
+	b := xanModBaseName(stringDowncase(alStr(raw)))
+	n := alLen(r)
+	m := alLen(b)
+	if ((n > m) && alEqual(alSub(r, alWrap((n - m)), n), b)) {
+		return alSub(r, 0, alWrap((n - m)))
+	} else {
+		return ""
+	}
+}
+
+// Qualify one list of trait names (a `:super` list or a header bound) through the module's local and
+// imported scopes, so a bound written inside a module names that module's own flattened trait.
+func xanModRwTraitNames(ts any, curMod any, ltyps any, impenv any, mods any, acc any) any {
+	if (ts == nil) {
+		return alCons(true, reverse(acc))
+	} else {
+		return xanLetOk(
+			(r(xanModRewriteSym(alHead(ts), curMod, map[any]any{}, ltyps, impenv, mods, map[any]any{})))(),
+			xanModRwTraitNames(alTail(ts), curMod, ltyps, impenv, mods, alCons(r, acc)),
+		)
+	}
+}
+
+// Qualify the trait names a constrained generic header binds, leaving plain type and effect parameters alone.
+func xanModRwHdrParams(ps any, curMod any, ltyps any, impenv any, mods any, acc any) any {
+	if (ps == nil) {
+		return alCons(true, reverse(acc))
+	} else {
+		p := alHead(ps)
+		if (!(pairp(p) && alTruthy(xanProperListP(p)) && (xanProperListLen(p) >= 2) && symbolp(alHead(p)))) {
+			return xanModRwHdrParams(alTail(ps), curMod, ltyps, impenv, mods, alCons(p, acc))
+		} else {
+			return xanLetOk(
+				(trs(xanModRwTraitNames(alTail(p), curMod, ltyps, impenv, mods, nil)))(),
+				xanModRwHdrParams(alTail(ps), curMod, ltyps, impenv, mods, alCons(alCons(alHead(p), trs), acc)),
+			)
+		}
+	}
+}
+
+// Qualify the supertrait list of a `:super` option, accepting both the single `(Eq a)` and the
+// `((Eq a) (Show a))` spellings so a supertrait declared in another module resolves through its import.
+func xanModRwSupers(sv any, curMod any, ltyps any, impenv any, mods any) any {
+	if (!(pairp(sv) && alTruthy(xanProperListP(sv)))) {
+		return alCons(nil, "Module error: malformed :super list in trait")
+	} else if symbolp(alHead(sv)) {
+		return xanLetOk(
+			(hr(xanModRewriteSym(alHead(sv), curMod, map[any]any{}, ltyps, impenv, mods, map[any]any{})))(),
+			alCons(true, alCons(hr, alTail(sv))),
+		)
+	} else {
+		return xanModRwSupersList(sv, curMod, ltyps, impenv, mods, nil)
+	}
+}
+
+// Qualify each `(Trait tyvar)` entry of a multi-supertrait `:super` list.
+func xanModRwSupersList(svs any, curMod any, ltyps any, impenv any, mods any, acc any) any {
+	if (svs == nil) {
+		return alCons(true, reverse(acc))
+	} else {
+		e := alHead(svs)
+		if (!(pairp(e) && alTruthy(xanProperListP(e)) && symbolp(alHead(e)))) {
+			return alCons(nil, "Module error: malformed :super entry in trait")
+		} else {
+			return xanLetOk(
+				(hr(xanModRewriteSym(alHead(e), curMod, map[any]any{}, ltyps, impenv, mods, map[any]any{})))(),
+				xanModRwSupersList(alTail(svs), curMod, ltyps, impenv, mods, alCons(alCons(hr, alTail(e)), acc)),
+			)
+		}
+	}
+}
+
+// Flatten one bodyless trait method spec `(m ((x a) ...) -> R contract...)`: qualify the method name and the
+// types it mentions, keeping the trait's own type variables unqualified, and rewrite its contract clauses.
+func xanModRwMethodSpec(m any, curMod any, ldefs any, ltyps any, impenv any, mods any, tps any) any {
+	if (!((xanProperListLen(m) >= 4) &&
+		symbolp(alHead(m)) &&
+		alTruthy(xanProperListP(alHead(alTail(m)))) &&
+		alTruthy(xanArrowSymP(nth(2, m))))) {
+		return alCons(nil, "Module error: malformed trait method spec")
+	} else {
+		return xanLetOk(
+			(nm(xanModRewriteSym(alHead(m), curMod, ldefs, map[any]any{}, impenv, mods, map[any]any{})))(pr(xanModRwParams(alHead(alTail(m)), curMod, ldefs, ltyps, impenv, mods, tps, map[any]any{}, nil))),
+			func() any {
+				bnd := alTail(pr)
+				return xanLetOk(
+					(rr(xanModRwRetSpec(nth(3, m), curMod, ldefs, ltyps, impenv, mods, tps, bnd)))(
+						cr(
+							xanModRwClausesAndBody(
+								alTail(alTail(alTail(alTail(m)))),
+								curMod,
+								ldefs,
+								ltyps,
+								impenv,
+								mods,
+								tps,
+								bnd,
+								nil,
+							),
+						),
+					),
+					alCons(true, alCons(nm, alCons(alHead(pr), alCons(alSym("->"), alCons(rr, cr))))),
+				)
+			}(),
+		)
+	}
+}
+
+// Flatten one trait member carrying a body: a Wave-T11 default method `(def m ((x a) ...) -> R body...)`.
+// It is rewritten like an ordinary def except that the trait's type variables stay unqualified.
+func xanModRwTraitDef(d any, curMod any, ldefs any, ltyps any, impenv any, mods any, tps any, nmfx any) any {
+	if (!((xanProperListLen(d) >= 4) &&
+		symbolp(alHead(alTail(d))) &&
+		alTruthy(xanProperListP(nth(2, d))))) {
+		return alCons(nil, "Module error: malformed default trait method")
+	} else {
+		return xanLetOk(
+			(nm(
+				func() any {
+					if alTruthy(xanHasSlashP(alStr(alHead(alTail(d))))) {
+						return alCons(nil, alCat("Module error: an impl or trait method name may not be qualified: ", alStr(alHead(alTail(d)))))
+					} else if (!(nmfx == nil)) {
+						return alCons(true, alSym(alCat(nmfx, stringDowncase(alStr(alHead(alTail(d)))))))
+					} else {
+						return xanModRewriteSym(alHead(alTail(d)), curMod, ldefs, map[any]any{}, impenv, mods, map[any]any{})
+					}
+				}(),
+			))(pr(xanModRwParams(nth(2, d), curMod, ldefs, ltyps, impenv, mods, tps, map[any]any{}, nil))),
+			func() any {
+				bnd := alTail(pr)
+				rest0 := alTail(alTail(alTail(d)))
+				hasRet := alAnd(
+					pairp(rest0),
+					func() any {
+						return alAnd(xanArrowSymP(alHead(rest0)), func() any { return pairp(alTail(rest0)) })
+					},
+				)
+				return xanLetOk(
+					(rr(func() any { if alTruthy(hasRet) { return xanModRwRetSpec(alHead(alTail(rest0)), curMod, ldefs, ltyps, impenv, mods, tps, bnd) }; return alCons(true, nil) }()))(
+						br(
+							xanModRwClausesAndBody(
+								func() any { if alTruthy(hasRet) { return alTail(alTail(rest0)) }; return rest0 }(),
+								curMod,
+								ldefs,
+								ltyps,
+								impenv,
+								mods,
+								tps,
+								bnd,
+								nil,
+							),
+						),
+					),
+					alCons(true, alCons(alHead(d), alCons(nm, alCons(alHead(pr), func() any { if alTruthy(hasRet) { return alCons(alSym("->"), alCons(rr, br)) }; return br }())))),
+				)
+			}(),
+		)
+	}
+}
+
+// Flatten every member of a trait declaration in order: `:super` options, bodyless method specs and
+// Wave-T11 default methods. An unreadable member fails the module closed rather than passing through.
+func xanModRwTraitItems(items any, curMod any, ldefs any, ltyps any, impenv any, mods any, tps any, acc any) any {
+	if (items == nil) {
+		return alCons(true, reverse(acc))
+	} else if (symbolp(alHead(items)) &&
+		alEqual(stringDowncase(alStr(alHead(items))), ":super") &&
+		pairp(alTail(items))) {
+		return xanLetOk(
+			(sr(xanModRwSupers(alHead(alTail(items)), curMod, ltyps, impenv, mods)))(),
+			xanModRwTraitItems(
+				alTail(alTail(items)),
+				curMod,
+				ldefs,
+				ltyps,
+				impenv,
+				mods,
+				tps,
+				alCons(sr, alCons(alHead(items), acc)),
+			),
+		)
+	} else if (!(pairp(alHead(items)) &&
+		alTruthy(xanProperListP(alHead(items))) &&
+		symbolp(alHead(alHead(items))))) {
+		return alCons(nil, "Module error: malformed trait member")
+	} else if alTruthy(xanDefHeadP(alHead(alHead(items)))) {
+		return xanLetOk(
+			(dr(xanModRwTraitDef(alHead(items), curMod, ldefs, ltyps, impenv, mods, tps, nil)))(),
+			xanModRwTraitItems(alTail(items), curMod, ldefs, ltyps, impenv, mods, tps, alCons(dr, acc)),
+		)
+	} else {
+		return xanLetOk(
+			(sr(xanModRwMethodSpec(alHead(items), curMod, ldefs, ltyps, impenv, mods, tps)))(),
+			xanModRwTraitItems(alTail(items), curMod, ldefs, ltyps, impenv, mods, tps, alCons(sr, acc)),
+		)
+	}
+}
+
+// Flatten a module-scoped `(trait (Name tv) ...)` into a qualified top-level trait, so a trait declared in
+// module m becomes m's own trait with m's own method names and no two modules can collide on either.
+func xanModRwTrait(f any, curMod any, ldefs any, ltyps any, impenv any, mods any) any {
+	hdr := func() any { if pairp(alTail(f)) { return alHead(alTail(f)) }; return nil }()
+	if (!(pairp(hdr) &&
+		alTruthy(xanProperListP(hdr)) &&
+		(xanProperListLen(hdr) == 2) &&
+		symbolp(alHead(hdr)) &&
+		symbolp(nth(1, hdr)) &&
+		(!(alHead(hdr) == nil)) &&
+		(!(nth(1, hdr) == nil)))) {
+		return alCons(nil, "Module error: malformed trait header, expected (trait (Name a) method ...)")
+	} else {
+		tn := alHead(hdr)
+		tv := nth(1, hdr)
+		ntn := func() any { if (curMod == nil) { return tn }; return xanModQualSym(curMod, stringDowncase(alStr(tn))) }()
+		tps := xanModBindSyms([]any{tv}, map[any]any{})
+		return xanLetOk(
+			(mr(xanModRwTraitItems(alTail(alTail(f)), curMod, ldefs, ltyps, impenv, mods, tps, nil)))(),
+			alCons(true, []any{alCons(alSym("trait"), alCons([]any{ntn, tv}, mr))}),
+		)
+	}
+}
+
+// Flatten every member of an impl block, qualifying each method name through the same scope the trait's own
+// declaration used, so an impl's lowered method is the one its trait declares.
+func xanModRwImplDefs(ds any, curMod any, ldefs any, ltyps any, impenv any, mods any, tps any, nmfx any, acc any) any {
+	if (ds == nil) {
+		return alCons(true, reverse(acc))
+	} else {
+		return xanLetOk(
+			(dr(xanModRwTraitDef(alHead(ds), curMod, ldefs, ltyps, impenv, mods, tps, nmfx)))(),
+			xanModRwImplDefs(alTail(ds), curMod, ldefs, ltyps, impenv, mods, tps, nmfx, alCons(dr, acc)),
+		)
+	}
+}
+
+// Flatten a module-scoped `(impl (Trait Type) def ...)`, including the Wave-T11 parameterized
+// `(impl ((a Ord)) (Ord (list a)) def ...)` shape, into a qualified top-level impl block.
+func xanModRwImpl(f any, curMod any, ldefs any, ltyps any, impenv any, mods any) any {
+	a1 := func() any { if pairp(alTail(f)) { return alHead(alTail(f)) }; return nil }()
+	parm := alAnd(
+		pairp(a1),
+		func() any {
+			return alAnd(xanProperListP(a1), func() any { return pairp(alHead(a1)) })
+		},
+	)
+	hdr := func() any { if alTruthy(parm) { return func() any { if pairp(alTail(alTail(f))) { return nth(2, f) }; return nil }() }; return a1 }()
+	consPs := func() any { if alTruthy(parm) { return a1 }; return nil }()
+	ds := func() any {
+		if alTruthy(parm) {
+			if pairp(alTail(alTail(f))) {
+				return alTail(alTail(alTail(f)))
+			} else {
+				return nil
+			}
+		} else if pairp(alTail(f)) {
+			return alTail(alTail(f))
+		} else {
+			return nil
+		}
+	}()
+	if (!(pairp(hdr) &&
+		alTruthy(xanProperListP(hdr)) &&
+		(xanProperListLen(hdr) == 2) &&
+		symbolp(alHead(hdr)) &&
+		(!(alHead(hdr) == nil)))) {
+		return alCons(nil, "Module error: malformed impl header, expected (impl (Trait Type) def ...)")
+	} else {
+		tps := xanModBindSyms(xanModImplTyvars(consPs, nil), map[any]any{})
+		return xanLetOk(
+			(trn(xanModRewriteSym(alHead(hdr), curMod, map[any]any{}, ltyps, impenv, mods, map[any]any{})))(
+				cps(xanModRwHdrParams(consPs, curMod, ltyps, impenv, mods, nil)),
+				tyr(xanModRwType(nth(1, hdr), curMod, ltyps, impenv, mods, tps)),
+				dr(
+					xanModRwImplDefs(
+						ds,
+						curMod,
+						ldefs,
+						ltyps,
+						impenv,
+						mods,
+						tps,
+						xanModTraitPrefix(trn, alHead(hdr)),
+						nil,
+					),
+				),
+			),
+			alCons(true, []any{alCons(alSym("impl"), func() any { if alTruthy(parm) { return alCons(cps, alCons([]any{trn, tyr}, dr)) }; return alCons([]any{trn, tyr}, dr) }())}),
+		)
+	}
+}
+
+// Type variables a parameterized impl's constraint list binds, which its implemented type may mention.
+func xanModImplTyvars(ps any, acc any) any {
+	if (ps == nil) {
+		return reverse(acc)
+	} else {
+		tv := xanHdrParamTv(alHead(ps))
+		return xanModImplTyvars(
+			alTail(ps),
+			func() any { if (tv == nil) { return acc }; return alCons(tv, acc) }(),
+		)
+	}
+}
+
 // Qualify a type/struct/data header name into the current module, keeping its type parameters.
 // local
 func xanModQualTypeHdr(tn any, tps any, curMod any) any {
@@ -3448,6 +3893,10 @@ func xanModRwForm(f any, curMod any, ldefs any, ltyps any, impenv any, mods any)
 		hd := alHead(f)
 		if (alEq(hd, alSym("import")) || alEq(hd, alSym("export"))) {
 			return alCons(true, nil)
+		} else if alEq(hd, alSym("trait")) {
+			return xanModRwTrait(f, curMod, ldefs, ltyps, impenv, mods)
+		} else if alEq(hd, alSym("impl")) {
+			return xanModRwImpl(f, curMod, ldefs, ltyps, impenv, mods)
 		} else if alTruthy(xanDefHeadP(hd)) {
 			hdr := func() any { if pairp(alTail(f)) { return xanParseDefHeader(alHead(alTail(f))) }; return nil }()
 			if ((xanProperListLen(f) < 4) || (hdr == nil) || (!(alTruthy(xanProperListP(nth(2, f)))))) {
@@ -3456,12 +3905,12 @@ func xanModRwForm(f any, curMod any, ldefs any, ltyps any, impenv any, mods any)
 				nm := alHead(hdr)
 				rawPs := alTail(hdr)
 				nnm := func() any { if (curMod == nil) { return nm }; return xanModQualSym(curMod, stringDowncase(alStr(nm))) }()
-				nhdr := func() any { if (rawPs == nil) { return nnm }; return alCons(nnm, rawPs) }()
 				ps := nth(2, f)
 				return xanLetOk(
-					(sp(xanSplitDefParams(rawPs, alCat("def ", alStr(nm)))))(),
+					(sp(xanSplitDefParams(rawPs, alCat("def ", alStr(nm)))))(rps(xanModRwHdrParams(rawPs, curMod, ltyps, impenv, mods, nil))),
 					func() any {
 						tpSet := xanModBindSyms(alHead(sp), map[any]any{})
+						nhdr := func() any { if (rawPs == nil) { return nnm }; return alCons(nnm, rps) }()
 						return xanLetOk(
 							(pr(xanModRwParams(ps, curMod, ldefs, ltyps, impenv, mods, tpSet, map[any]any{}, nil)))(),
 							func() any {
@@ -3612,16 +4061,14 @@ func xanModCollectAll(forms any, mods any, modOrder any, topImps any, topForms a
 							),
 						)(vr(xanModVerifyExports(alAt(mv, 0), alAt(mv, 1), alAt(mv, 2), mname))),
 						func() any {
-							expset := xanModListToStrSet(alAt(mv, 0), map[any]any{})
-							rec := []any{
-								alAt(mv, 0),
-								alAt(mv, 1),
-								alAt(mv, 2),
-								alAt(mv, 3),
-								alAt(mv, 4),
-								expset,
+							exps1 := xanModExpandTraitExports(
 								alTail(alTail(f)),
-							}
+								alAt(mv, 0),
+								xanModListToStrSet(alAt(mv, 0), map[any]any{}),
+								nil,
+							)
+							expset := xanModListToStrSet(exps1, map[any]any{})
+							rec := []any{exps1, alAt(mv, 1), alAt(mv, 2), alAt(mv, 3), alAt(mv, 4), expset, alTail(alTail(f))}
 							return xanModCollectAll(
 								alTail(forms),
 								alPut(mods, mname, rec),
@@ -3644,6 +4091,68 @@ func xanModCollectAll(forms any, mods any, modOrder any, topImps any, topForms a
 		} else {
 			return xanModCollectAll(alTail(forms), mods, modOrder, topImps, alCons(f, topForms))
 		}
+	}
+}
+
+// Method names one trait declaration introduces, in declaration order.
+func xanModTraitMethodNames(items any, acc any) any {
+	if (items == nil) {
+		return reverse(acc)
+	} else if (symbolp(alHead(items)) &&
+		alEqual(stringDowncase(alStr(alHead(items))), ":super") &&
+		pairp(alTail(items))) {
+		return xanModTraitMethodNames(alTail(alTail(items)), acc)
+	} else if (!(pairp(alHead(items)) &&
+		alTruthy(xanProperListP(alHead(items))) &&
+		symbolp(alHead(alHead(items))))) {
+		return reverse(acc)
+	} else {
+		it := alHead(items)
+		msym := func() any { if alTruthy(xanDefHeadP(alHead(it))) { return func() any { if pairp(alTail(it)) { return alHead(alTail(it)) }; return nil }() }; return alHead(it) }()
+		return xanModTraitMethodNames(
+			alTail(items),
+			func() any { if symbolp(msym) { return alCons(stringDowncase(alStr(msym)), acc) }; return acc }(),
+		)
+	}
+}
+
+// Append the method names of every exported trait to a module's export list: exporting a trait exports the
+// methods it declares, so an importer can call them, exactly as the compiler's own trait pass does.
+func xanModExpandTraitExports(body any, exps any, seen any, acc any) any {
+	if (body == nil) {
+		return xanAppendFast(exps, reverse(acc))
+	} else {
+		f := alHead(body)
+		if (!(pairp(f) &&
+			alTruthy(xanProperListP(f)) &&
+			symbolp(alHead(f)) &&
+			alEq(alHead(f), alSym("trait")) &&
+			pairp(alTail(f)) &&
+			pairp(alHead(alTail(f))) &&
+			symbolp(alHead(alHead(alTail(f)))) &&
+			alHas(seen, stringDowncase(alStr(alHead(alHead(alTail(f)))))))) {
+			return xanModExpandTraitExports(alTail(body), exps, seen, acc)
+		} else {
+			return xanModExpandTraitExports(
+				alTail(body),
+				exps,
+				seen,
+				xanModAddNewExports(xanModTraitMethodNames(alTail(alTail(f)), nil), exps, acc),
+			)
+		}
+	}
+}
+
+// Add the method names a trait contributes, skipping any the module already exports by name.
+func xanModAddNewExports(ms any, exps any, acc any) any {
+	if (ms == nil) {
+		return acc
+	} else {
+		return xanModAddNewExports(
+			alTail(ms),
+			exps,
+			func() any { if (alTruthy(xanT9cStrMemP(alHead(ms), exps)) || alTruthy(xanT9cStrMemP(alHead(ms), acc))) { return acc }; return alCons(alHead(ms), acc) }(),
+		)
 	}
 }
 
@@ -3733,6 +4242,38 @@ func xanModCollectTopDefs(forms any, acc any) any {
 	}
 }
 
+// True when a lowercased symbol spells `<mod>__<name>` for one of the program's declared modules, which is
+// exactly the name module flattening gives that module's members. Source may not spell one: it would reach a
+// module's private definitions, traits and trait methods from outside, straight past its export list.
+func xanModForgedNameP(s any, mnames any) any {
+	if (mnames == nil) {
+		return nil
+	} else if ((alLen(s) > alWrap((alLen(alHead(mnames)) + 2))) &&
+		alTruthy(stringEqAt(s, 0, alCat(alHead(mnames), "__")))) {
+		return true
+	} else {
+		return xanModForgedNameP(s, alTail(mnames))
+	}
+}
+
+// Scan every symbol of a program for a forged flattened module member name.
+func xanModScanForged(stk any, mnames any) any {
+	if (stk == nil) {
+		return nil
+	} else {
+		e := alHead(stk)
+		if pairp(e) {
+			return xanModScanForged(alCons(alHead(e), alCons(alTail(e), alTail(stk))), mnames)
+		} else if vecp(e) {
+			return xanModScanForged(xanT9cPushVec(e, alWrap((alLen(e) - 1)), alTail(stk)), mnames)
+		} else if (symbolp(e) && (!(e == nil)) && alTruthy(xanModForgedNameP(stringDowncase(alStr(e)), mnames))) {
+			return alStr(e)
+		} else {
+			return xanModScanForged(alTail(stk), mnames)
+		}
+	}
+}
+
 // Validate exports, imports, and acyclic module dependencies and flatten all modules into top-level forms.
 func xanFlattenModules(forms any) any {
 	if (!alTruthy(xanModHasFormsP(forms))) {
@@ -3748,7 +4289,18 @@ func xanFlattenModules(forms any) any {
 				topDefs := xanModCollectTopDefs(topForms, map[any]any{})
 				topTyps := xanModCollectTopTyps(topForms, map[any]any{})
 				return xanLetOk(
-					(cycr(xanModCheckCycles(morder, mods, map[any]any{})))(),
+					(cycr(xanModCheckCycles(morder, mods, map[any]any{})))(
+						_fg(
+							func() any {
+								bad := xanModScanForged([]any{forms}, morder)
+								if (bad == nil) {
+									return alCons(true, nil)
+								} else {
+									return alCons(nil, alCat("Module error: reserved flattened module name is not allowed in source: ", bad))
+								}
+							}(),
+						),
+					),
 					xanLetOk(
 						(mr(xanModFlattenMods(morder, mods, nil)))(
 							tier(
@@ -4394,11 +4946,16 @@ func xanCollapseOptType(inner any) any {
 	}
 }
 
-// Canonicalize built-in primitive type synonym symbols (int/fixnum -> i64, string -> str, etc.) for structural deduplication.
+// Canonicalize built-in primitive type synonym symbols (fixnum -> i64, integer -> int, number -> num, string -> str,
+// etc.) for structural deduplication. Wave-T11 keeps `int` apart from `i64`: `int` is the exact unbounded integer.
 func xanCanonPrimSym(s any) any {
 	low := stringDowncase(alStr(s))
-	if (alEqual(low, "int") || alEqual(low, "fixnum")) {
+	if alEqual(low, "fixnum") {
 		return alSym("i64")
+	} else if alEqual(low, "integer") {
+		return alSym("int")
+	} else if alEqual(low, "number") {
+		return alSym("num")
 	} else if alEqual(low, "float") {
 		return alSym("f64")
 	} else if alEqual(low, "boolean") {
@@ -4979,8 +5536,22 @@ func xanTypeKindIn(expr any, smap any, dmap any, tpBind any, intarg any) any {
 			}
 		} else {
 			s := stringDowncase(alStr(expr))
-			if (alEqual(s, "i64") || alEqual(s, "int") || alEqual(s, "fixnum")) {
+			if ((alEqual(s, "num") || alEqual(s, "number")) &&
+				(!(smap == nil)) &&
+				alHas(smap, expr) &&
+				(xanProperListLen(alAt(alGet(smap, expr), 0)) == 0)) {
+				return alCons(alSym("struct"), alCons(expr, nil))
+			} else if ((alEqual(s, "num") || alEqual(s, "number")) &&
+				(!(dmap == nil)) &&
+				alHas(dmap, expr) &&
+				(xanProperListLen(alAt(alGet(dmap, expr), 0)) == 0)) {
+				return alCons(alSym("data"), alCons(expr, nil))
+			} else if (alEqual(s, "i64") || alEqual(s, "fixnum")) {
 				return alSym("int")
+			} else if (alEqual(s, "int") || alEqual(s, "integer")) {
+				return alSym("exint")
+			} else if (alEqual(s, "num") || alEqual(s, "number")) {
+				return alSym("num")
 			} else if (alEqual(s, "f64") || alEqual(s, "float")) {
 				return alSym("float")
 			} else if (alEqual(s, "bool") || alEqual(s, "boolean")) {
@@ -5341,6 +5912,19 @@ func xanKindListHasBoolP(ks any) any {
 	}
 }
 
+// True for an exact-integer semantic kind. Wave-T11 splits the two integer kinds: `int` is the fix61-bounded
+// `i64` boundary kind and `exint` is the source type `int`, an exact unbounded mathematical integer. They
+// reason identically; they differ only at a runtime boundary, where only `int` assumes or discharges fix61.
+func xanIntKP(k any) any {
+	return (alEq(k, alSym("int")) || alEq(k, alSym("exint")))
+}
+
+// True for the numeric union kind of the source type `num`, which widens from `i64`, `int` and `f64`. No
+// arithmetic is modelled over it: a `num` operand may be a float, so every numeric op on one fails closed.
+func xanNumKP(k any) any {
+	return alEq(k, alSym("num"))
+}
+
 // Return true if any member kind in a list is 'int or contains 'int as a union/nullable alternative.
 func xanKindListHasIntP(ks any) any {
 	if (ks == nil) {
@@ -5465,6 +6049,10 @@ func xanKindCompatP(actual any, expected any) any {
 		return nil
 	} else if alEqual(actual, expected) {
 		return true
+	} else if (alEq(actual, alSym("int")) && alEq(expected, alSym("exint"))) {
+		return true
+	} else if (alEq(expected, alSym("num")) && (alTruthy(xanIntKP(actual)) || alEq(actual, alSym("float")))) {
+		return true
 	} else if alTruthy(xanUnionKindP(actual)) {
 		return xanKindAllCompatP(alTail(actual), expected)
 	} else if (alTruthy(xanOptKindP(actual)) && alTruthy(xanUnionKindP(expected))) {
@@ -5542,7 +6130,7 @@ func xanUtdKind(k any) any {
 
 // True for an unvalidated int, which may hold a BigInt, a float, nil or any other value at runtime.
 func xanUtdIntP(k any) any {
-	return alAnd(xanUtdP(k), func() any { return alEq(alTail(k), alSym("int")) })
+	return alAnd(xanUtdP(k), func() any { return xanIntKP(alTail(k)) })
 }
 
 // True for a canonical bool, literal nil, or unvalidated bool, usable only in truthiness positions.
@@ -5669,7 +6257,7 @@ func xanCheckTypeDecl(tn any, tps any, tlow any, tmap any, seenLow any, ctx any)
 	if (alTruthy(xanSymBangP(tn)) ||
 		alTruthy(xanHasSlashP(alStr(tn))) ||
 		alTruthy(xanReservedOpP(tn)) ||
-		alTruthy(xanBuiltinTypeNameP(tlow))) {
+		alTruthy(xanDeclReservedTypeNameP(tlow))) {
 		return alCons(nil, alCat("Cannot redefine reserved type/op '", alStr(tn), "'"))
 	} else if (alHas(tmap, tn) || alHas(seenLow, tlow)) {
 		return alCons(nil, alCat("Duplicate type declaration '", alStr(tn), "'"))
@@ -9094,7 +9682,7 @@ func xanTermKind(v any, terms any) any {
 
 // Return true if a term ID denotes an integer-typed symbolic term.
 func xanTermIsIntP(v any, terms any) any {
-	return alEq(xanTermKind(v, terms), alSym("int"))
+	return xanIntKP(xanTermKind(v, terms))
 }
 
 // Kernel check verifying sparse coefficients are strictly ascending, non-zero, and reference int terms.
@@ -13512,7 +14100,7 @@ func xanStAddEvFact(st any, kind any, tids any) any {
 func xanStAddIntFacts(st any, aids any, aks any) any {
 	if ((aids == nil) || (aks == nil)) {
 		return st
-	} else if alEq(alHead(aks), alSym("int")) {
+	} else if alTruthy(xanIntKP(alHead(aks))) {
 		return xanStAddIntFacts(
 			xanStAddEvFact(st, alSym("int-ok"), []any{alHead(aids)}),
 			alTail(aids),
@@ -14467,6 +15055,12 @@ func xanVcEvalCond(expr any, env any, st any, genv any) any {
 					xanVcCondListPred(hd, ar, nil, nil),
 				)
 			}
+		} else if alEq(hd, alSym("fixnump")) {
+			if (!(alen == 1)) {
+				return alCons(nil, alCat("Arity error: 'fixnump' expects 1 argument, got ", alStr(alen)))
+			} else {
+				return xanLetOk((ar(xanVcEval(alHead(args), env, st, genv, nil)))(), xanVcCondFixnump(ar, nil, nil))
+			}
 		} else if alTruthy(xanTypePredOpP(hd)) {
 			if (!(alen == 1)) {
 				return alCons(nil, alCat("Arity error: '", alStr(hd), "' expects 1 argument, got ", alStr(alen)))
@@ -14641,31 +15235,52 @@ func xanVcCondFromBoolBrs(brs any, tacc any, facc any) any {
 // Admissible int operand kinds for a comparison (or a validated-result arithmetic op): both validated, or exactly
 // one unvalidated and non-fx (the runtime traps on any non-integer operand there, so exact integer semantics hold).
 func xanIntOperandsOkP(ka any, kb any, isFx any) any {
+	if alTruthy(isFx) {
+		return (alEq(ka, alSym("int")) && alEq(kb, alSym("int")))
+	} else {
+		return alOr(
+			alAnd(xanIntKP(ka), func() any { return xanIntKP(kb) }),
+			func() any {
+				return alOr(
+					alAnd(xanIntKP(ka), func() any { return xanUtdIntP(kb) }),
+					func() any {
+						return alAnd(xanUtdIntP(ka), func() any { return xanIntKP(kb) })
+					},
+				)
+			},
+		)
+	}
+}
+
+// True for the exact unbounded integer kind, validated or read back unvalidated. Arithmetic over one may never
+// report the fix61-bounded `i64` kind: a downstream `i64` boundary assumes a range from that kind, and nothing
+// ever proved one for an exact `int`.
+func xanExintIshP(k any) any {
 	return alOr(
-		(alEq(ka, alSym("int")) && alEq(kb, alSym("int"))),
+		alEq(k, alSym("exint")),
 		func() any {
-			return alAnd(
-				(!alTruthy(isFx)),
-				func() any {
-					return alOr(
-						alAnd(alEq(ka, alSym("int")), func() any { return xanUtdIntP(kb) }),
-						func() any {
-							return alAnd(xanUtdIntP(ka), func() any { return alEq(kb, alSym("int")) })
-						},
-					)
-				},
-			)
+			return alAnd(xanUtdP(k), func() any { return alEq(alTail(k), alSym("exint")) })
 		},
 	)
 }
 
 // Result kind of a non-fx int arithmetic op, or nil when inadmissible: two unvalidated operands give an unvalidated
-// result (float + float does not trap), any validated operand gives a validated int (mixed operands trap).
+// result (float + float does not trap), any validated operand gives a validated int (mixed operands trap). An
+// exact `int` operand carries its exactness into the result, so the result never crosses an `i64` boundary free.
 func xanArithResultKind(ka any, kb any, isFx any) any {
+	ex := alOr(xanExintIshP(ka), func() any { return xanExintIshP(kb) })
 	if alTruthy(xanIntOperandsOkP(ka, kb, isFx)) {
-		return alSym("int")
+		if alTruthy(ex) {
+			return alSym("exint")
+		} else {
+			return alSym("int")
+		}
 	} else if ((!alTruthy(isFx)) && alTruthy(xanUtdIntP(ka)) && alTruthy(xanUtdIntP(kb))) {
-		return alCons(alSym("utd"), alSym("int"))
+		if alTruthy(ex) {
+			return alCons(alSym("utd"), alSym("exint"))
+		} else {
+			return alCons(alSym("utd"), alSym("int"))
+		}
 	} else {
 		return nil
 	}
@@ -14774,7 +15389,7 @@ func xanDataVariantsDecidableEqP(vs any, tpBind any, smap any, dmap any, seen an
 
 // Coinductively decide whether a semantic kind has exact equality (forbidding IEEE-754 floats and untyped containers).
 func xanKindDecidableEqP(k any, smap any, dmap any, seen any) any {
-	if (alEq(k, alSym("int")) ||
+	if (alTruthy(xanIntKP(k)) ||
 		alEq(k, alSym("bool")) ||
 		alEq(k, alSym("null")) ||
 		alEq(k, alSym("str")) ||
@@ -14785,6 +15400,7 @@ func xanKindDecidableEqP(k any, smap any, dmap any, seen any) any {
 		alEq(k, alSym("u8vec"))) {
 		return true
 	} else if (alEq(k, alSym("float")) ||
+		alEq(k, alSym("num")) ||
 		alEq(k, alSym("f32vec")) ||
 		alEq(k, alSym("f64vec")) ||
 		alEq(k, alSym("vec")) ||
@@ -14842,14 +15458,18 @@ func xanKindDecidableEqP(k any, smap any, dmap any, seen any) any {
 // May runtime `equal` on validated values of kind k be modelled as term equality? Only for scalars: elements,
 // fields and payloads are never checked (NaN, floats, forged slots), so structural equal can be non-reflexive.
 func xanKindRuntimeEqualP(k any) any {
-	return (alEq(k, alSym("int")) ||
-		alEq(k, alSym("bool")) ||
-		alEq(k, alSym("str")) ||
-		alEq(k, alSym("sym")) ||
-		alEq(k, alSym("empty-list")) ||
-		alEq(k, alSym("i64vec")) ||
-		alEq(k, alSym("i32vec")) ||
-		alEq(k, alSym("u8vec")))
+	return alOr(
+		xanIntKP(k),
+		func() any {
+			return (alEq(k, alSym("bool")) ||
+				alEq(k, alSym("str")) ||
+				alEq(k, alSym("sym")) ||
+				alEq(k, alSym("empty-list")) ||
+				alEq(k, alSym("i64vec")) ||
+				alEq(k, alSym("i32vec")) ||
+				alEq(k, alSym("u8vec")))
+		},
+	)
 }
 
 // Split (equal a b) branches into equality and disequality states, failing closed on floats or mismatched types.
@@ -14879,7 +15499,7 @@ func xanVcCondEqualBrs(brs any, genv any, tacc any, facc any) any {
 			(alEq(kb, alSym("empty-list")) && alTruthy(xanListKindP(ka))) ||
 			(alTruthy(xanKindRuntimeEqualP(ka)) && alTruthy(xanKindRuntimeEqualP(kb))))) {
 			return alCons(nil, alCat("equal is unmodeled on float/container/struct/ADT type: ", alStr(ka), " / ", alStr(kb)))
-		} else if alEq(ka, alSym("int")) {
+		} else if alTruthy(xanIntKP(ka)) {
 			return xanVcCondEqualBrs(
 				alTail(brs),
 				genv,
@@ -14908,7 +15528,7 @@ func xanVcCondEqBrs(brs any, tacc any, facc any) any {
 		ka := nth(0, alAt(b, 1))
 		kb := nth(1, alAt(b, 1))
 		st0 := alAt(b, 2)
-		if (alEq(ka, alSym("int")) && alEq(kb, alSym("int"))) {
+		if (alTruthy(xanIntKP(ka)) && alTruthy(xanIntKP(kb))) {
 			return xanLetOk(
 				(r1(xanVcProveRange(st0, a, xanFxMin(), xanFxMax(), "eq lhs fixnum")))(r2(xanVcProveRange(r1, v2, xanFxMin(), xanFxMax(), "eq rhs fixnum"))),
 				xanVcCondEqBrs(
@@ -14944,7 +15564,8 @@ func xanAllNonnullValidatedP(ks any) any {
 
 // Return true if a validated kind can never hold runtime nil (so (null x) is always false).
 func xanNonnullValidatedKindP(k any) any {
-	if (alEq(k, alSym("int")) ||
+	if (alTruthy(xanIntKP(k)) ||
+		alEq(k, alSym("num")) ||
 		alEq(k, alSym("float")) ||
 		alEq(k, alSym("str")) ||
 		alEq(k, alSym("sym")) ||
@@ -15058,14 +15679,46 @@ func xanTypePredOpP(op any) any {
 	}
 }
 
-// Recognize any 1-argument narrowing predicate (null, pairp, or a runtime type predicate).
+// Recognize any 1-argument narrowing predicate (null, pairp, fixnump, or a runtime type predicate).
 func xanNarrowPredOpP(op any) any {
 	return alOr(
 		alEq(op, alSym("null")),
 		func() any {
-			return alOr(alEq(op, alSym("pairp")), func() any { return xanTypePredOpP(op) })
+			return alOr(
+				alEq(op, alSym("pairp")),
+				func() any {
+					return alOr(alEq(op, alSym("fixnump")), func() any { return xanTypePredOpP(op) })
+				},
+			)
 		},
 	)
+}
+
+// Kind a `fixnump` receiver takes in the TRUE branch, or `nil` when nothing is learned. `fixnump`
+// holds exactly for an exact integer inside the 61-bit tagged-fixnum range `[-2^60, 2^60 - 1]`, so
+// an `int` (`exint`), `num` or untyped receiver narrows to the bounded `i64` kind there. It is a
+// refinement, not a disjoint runtime tag, so no branch is ever pruned and the false branch and any
+// unvalidated (`utd`) operand keep the kind they already had.
+func xanFixnumpTrueKind(k any) any {
+	if alTruthy(xanUtdP(k)) {
+		return nil
+	} else if alEq(k, alSym("int")) {
+		return alSym("int")
+	} else if alEq(k, alSym("exint")) {
+		return alSym("int")
+	} else if alEq(k, alSym("num")) {
+		return alSym("int")
+	} else if alEq(k, alSym("any")) {
+		return alSym("int")
+	} else {
+		return nil
+	}
+}
+
+// True when a `fixnump` receiver's kind is an exact-integer kind, so the narrowed term may be
+// equated with the original one in LIA instead of standing free.
+func xanFixnumpIntSrcP(k any) bool {
+	return (alEq(k, alSym("int")) || alEq(k, alSym("exint")))
 }
 
 // Classify whether runtime predicate op holds on an atomic (non-opt, non-union) kind k: 'yes (always), 'no (never), or 'maybe.
@@ -15095,14 +15748,18 @@ func xanPredKindMatch(op any, k any) any {
 			return alSym("no")
 		}
 	} else if alEq(op, alSym("numberp")) {
-		if alEq(k, alSym("int")) {
+		if alTruthy(xanIntKP(k)) {
 			return alSym("yes")
+		} else if alEq(k, alSym("num")) {
+			return alSym("maybe")
 		} else {
 			return alSym("no")
 		}
 	} else if alEq(op, alSym("f64p")) {
 		if alEq(k, alSym("float")) {
 			return alSym("yes")
+		} else if alEq(k, alSym("num")) {
+			return alSym("maybe")
 		} else {
 			return alSym("no")
 		}
@@ -15273,7 +15930,7 @@ func xanPredDisjointTag(op any) any {
 
 // Return the unique disjoint runtime type-tag ID (1..16) guaranteed for every value of validated kind k, or nil.
 func xanKindDisjointTag(k any) any {
-	if alEq(k, alSym("int")) {
+	if alTruthy(xanIntKP(k)) {
 		return 1
 	} else if alEq(k, alSym("str")) {
 		return 2
@@ -15377,6 +16034,38 @@ func xanVcSplitTypePredOne(op any, vid any, k any, st any) any {
 			return alCons([]any{tSt}, nil)
 		} else {
 			return alCons([]any{tSt}, []any{fSt})
+		}
+	}
+}
+
+// Split `(fixnump x)` into true/false states. `fixnump` refines `numberp` rather than naming a
+// disjoint runtime tag, so neither branch is ever pruned: the true state records the predicate term
+// as non-false and the receiver as carrying the exact-integer tag, the false state only records the
+// predicate term as false. Kind narrowing is the caller's job (`xan-vc-narrow-fixnum-in-ests`).
+func xanVcCondFixnump(brs any, tacc any, facc any) any {
+	if (brs == nil) {
+		return xanVcPruneSplit(tacc, facc)
+	} else {
+		b := alHead(brs)
+		vid := alAt(b, 0)
+		k := alAt(b, 1)
+		st := alAt(b, 2)
+		if alTruthy(xanValuesKindP(xanStripUtd(k))) {
+			return alCons(nil, "fixnump cannot take multi-value (values ...) operand")
+		} else {
+			rootVid := xanVcNarrowRootVid(vid, alAt(st, 1))
+			ar := xanStApp(
+				st,
+				"pred:fixnump",
+				alCons(alSym("pred"), alSym("fixnump")),
+				[]any{rootVid},
+				alSym("bool"),
+			)
+			pid := alHead(ar)
+			s1 := alTail(ar)
+			tSt := xanStAssertValTagEq(xanStAddTne(s1, pid, xanStFalseId()), rootVid, 1)
+			fSt := xanStAddTeq(s1, pid, xanStFalseId())
+			return xanVcCondFixnump(alTail(brs), alCons(tSt, tacc), alCons(fSt, facc))
 		}
 	}
 }
@@ -15515,7 +16204,7 @@ func xanVcEvalOneBind(nm any, rhs any, want any, outerEnv any, ests any, seqP an
 				),
 			))(
 				_ty(xanVcCheckLetKinds(nm, want, er)),
-				nacc(xanVcBindResults(nm, curEnv, er, acc)),
+				nacc(xanVcBindResults(nm, want, curEnv, er, acc)),
 			),
 			xanVcEvalOneBind(nm, rhs, want, outerEnv, alTail(ests), seqP, genv, nacc),
 		)
@@ -15536,8 +16225,23 @@ func xanVcCheckLetKinds(nm any, want any, brs any) any {
 	}
 }
 
+// Kind a binder carrying an explicit `int` or `num` annotation takes. Those two annotations are the binder's
+// whole type: `int` grants no fix61 range and `num` is not modelled numerically, so a narrower initializer
+// kind is widened back to the declaration instead of leaking a fixnum fact the declared type does not carry.
+func xanVcDeclaredBindKind(want any, rk any) any {
+	if ((alEq(want, alSym("exint")) || alEq(want, alSym("num"))) && (!alTruthy(xanValuesKindP(rk)))) {
+		if alTruthy(xanUtdP(rk)) {
+			return alCons(alSym("utd"), want)
+		} else {
+			return want
+		}
+	} else {
+		return rk
+	}
+}
+
 // Extend a lexical symbolic environment with a newly bound variable across all result branches, rejecting multi-value (values ...).
-func xanVcBindResults(nm any, baseEnv any, brs any, acc any) any {
+func xanVcBindResults(nm any, want any, baseEnv any, brs any, acc any) any {
 	if (brs == nil) {
 		return alCons(true, acc)
 	} else {
@@ -15547,9 +16251,10 @@ func xanVcBindResults(nm any, baseEnv any, brs any, acc any) any {
 		} else {
 			return xanVcBindResults(
 				nm,
+				want,
 				baseEnv,
 				alTail(brs),
-				alCons(alCons(alPut(baseEnv, nm, alCons(alAt(b, 0), alAt(b, 1))), alAt(b, 2)), acc),
+				alCons(alCons(alPut(baseEnv, nm, alCons(alAt(b, 0), xanVcDeclaredBindKind(want, alAt(b, 1)))), alAt(b, 2)), acc),
 			)
 		}
 	}
@@ -16611,7 +17316,7 @@ func xanVcMatchPat(pat any, sv any, sk0 any, env any, st any, genv any, fromOr a
 			return xanErrCat("Pattern 'nil' does not match type ", alStr(sk))
 		}
 	} else if numberp(pat) {
-		if (!(alEq(sk, alSym("int")))) {
+		if (!alTruthy(xanIntKP(sk))) {
 			return alCons(nil, alCat("Integer pattern ", alStr(pat), " does not match type ", alStr(sk)))
 		} else {
 			mSt := xanStAddEqInt(st, xanLinAdd(xanLinVar(sv), xanLinConst((0 - pat))))
@@ -17272,7 +17977,7 @@ func xanVcEvalMeasureExpr(mexpr any, env any, st any, genv any) any {
 				id := alAt(b, 0)
 				k := alAt(b, 1)
 				s1 := alAt(b, 2)
-				if alEq(k, alSym("int")) {
+				if alTruthy(xanIntKP(k)) {
 					return alCons(true, alCons(id, s1))
 				} else if (alEq(k, alSym("i64vec")) ||
 					alEq(k, alSym("i32vec")) ||
@@ -17333,7 +18038,7 @@ func xanVcProveEntryMeasures(decs any, env any, st any, genv any, nm any) any {
 					id := alAt(b, 0)
 					k := alAt(b, 1)
 					s1 := alAt(b, 2)
-					if alEq(k, alSym("int")) {
+					if alTruthy(xanIntKP(k)) {
 						return xanLetOk(
 							(s2(xanVcProveLe(s1, xanLinVarC(id, -1), alCat("decreases measure >= 0 on entry to ", alStr(nm)))))(),
 							xanVcProveEntryMeasures(alTail(decs), env, s2, genv, nm),
@@ -17633,6 +18338,8 @@ func xanSigRetBareTparamP(sig any) any {
 func xanEvGuardKind(k any) any {
 	if alEq(k, alSym("int")) {
 		return alSym("fix")
+	} else if alEq(k, alSym("exint")) {
+		return alSym("int")
 	} else {
 		return alCons(alSym("ret"), formatSexp(k))
 	}
@@ -18066,6 +18773,43 @@ func xanVcNarrowVarPredInEsts(sym any, op any, polarity any, ests any, acc any) 
 	}
 }
 
+// Narrow one `(env . state)` pair under `(fixnump x)`. In the TRUE branch an `int`, `num` or
+// untyped receiver becomes the bounded `i64` kind, carrying the tagged-fixnum range and (when the
+// receiver was already an exact integer) an equality with the value it narrows. The FALSE branch is
+// returned untouched: `(not (fixnump x))` proves nothing about a value that need not be an integer.
+func xanVcNarrowFixnumInEsts(sym any, polarity any, ests any, acc any) any {
+	if (ests == nil) {
+		return reverse(acc)
+	} else {
+		es := alHead(ests)
+		env1 := alHead(es)
+		st1 := alTail(es)
+		if ((!alTruthy(polarity)) || (!(alHas(env1, sym)))) {
+			return xanVcNarrowFixnumInEsts(sym, polarity, alTail(ests), alCons(es, acc))
+		} else {
+			bk := alGet(env1, sym)
+			vid := alHead(bk)
+			k := alTail(bk)
+			newK := xanFixnumpTrueKind(k)
+			if (newK == nil) {
+				return xanVcNarrowFixnumInEsts(sym, polarity, alTail(ests), alCons(es, acc))
+			} else {
+				rootVid := xanVcNarrowRootVid(vid, alAt(st1, 1))
+				ur := xanStApp(st1, "fixnum-narrow", alCons(alSym("fixnum-narrow"), newK), []any{rootVid}, newK)
+				uid := alHead(ur)
+				s2 := xanStAssumeRange(alTail(ur), uid, xanFxMin(), xanFxMax())
+				s3 := func() any { if alTruthy(xanFixnumpIntSrcP(k)) { return xanStAddEqInt(s2, xanLinAdd(xanLinVar(uid), xanLinVarC(vid, -1))) }; return s2 }()
+				return xanVcNarrowFixnumInEsts(
+					sym,
+					polarity,
+					alTail(ests),
+					alCons(alCons(alPut(env1, sym, alCons(uid, newK)), s3), acc),
+				)
+			}
+		}
+	}
+}
+
 // Fold flow-sensitive narrowing over conjuncts of (and c1 c2 ...).
 func xanVcNarrowNonnullAnd(cs any, ests any) any {
 	if (cs == nil) {
@@ -18103,7 +18847,11 @@ func xanVcNarrowNonnullEsts(condE any, polarity any, ests any) any {
 		} else if (alEq(hd, alSym("or")) && (!alTruthy(polarity)) && (!(alHas(env0, alSym("or"))))) {
 			return xanVcNarrowNonnullOrFalse(args, ests)
 		} else if (alTruthy(xanNarrowPredOpP(hd)) && (n == 1) && symbolp(alHead(args)) && (!(alHas(env0, hd)))) {
-			return xanVcNarrowVarPredInEsts(alHead(args), hd, polarity, ests, nil)
+			if alEq(hd, alSym("fixnump")) {
+				return xanVcNarrowFixnumInEsts(alHead(args), polarity, ests, nil)
+			} else {
+				return xanVcNarrowVarPredInEsts(alHead(args), hd, polarity, ests, nil)
+			}
 		} else {
 			return ests
 		}
@@ -18254,7 +19002,13 @@ func xanVcBindOneSlotList(names any, bks any, slotIds any, slotKs any, env any, 
 				(s1(func() any { if (alEq(sk, alSym("int")) && (alEq(bk, alSym("int")) || alTruthy(xanKindOptOrUnionHasIntP(bk)))) { return xanVcProveRange(st, sid, xanFxMin(), xanFxMax(), alCat(ctx, " i64 binder fix61")) }; return alCons(true, st) }()))(),
 				func() any {
 					boundK := func() any {
-						if alTruthy(xanUtdP(sk)) {
+						if (alEq(bk, alSym("exint")) || alEq(bk, alSym("num"))) {
+							if alTruthy(xanUtdP(sk)) {
+								return alCons(alSym("utd"), bk)
+							} else {
+								return bk
+							}
+						} else if alTruthy(xanUtdP(sk)) {
 							return sk
 						} else if (alTruthy(xanOptKindP(bk)) || alTruthy(xanUnionKindP(bk))) {
 							return bk
@@ -18787,6 +19541,7 @@ func xanVcEval(expr any, env any, st any, genv any, expK any) any {
 			alEq(hd, alSym("not")) ||
 			alEq(hd, alSym("null")) ||
 			alEq(hd, alSym("pairp")) ||
+			alEq(hd, alSym("fixnump")) ||
 			alTruthy(xanTypePredOpP(hd))) {
 			return xanLetOk(
 				(cr(xanVcEvalCond(expr, env, st, genv)))(),
@@ -19220,7 +19975,7 @@ func xanVcCaseOneKey(k any, sv any, sk any, sts any, macc any, facc any) any {
 		)
 	} else {
 		st := alHead(sts)
-		if (numberp(k) && alEq(sk, alSym("int"))) {
+		if (numberp(k) && alTruthy(xanIntKP(sk))) {
 			return xanVcCaseOneKey(
 				k,
 				sv,
@@ -20862,6 +21617,7 @@ func xanUntypedSafetyExpr(expr any, bvars any, env any, tsigs any, vmap any, sop
 		} else if ((alEq(hd, alSym("null")) ||
 				alEq(hd, alSym("pairp")) ||
 				alEq(hd, alSym("numberp")) ||
+				alEq(hd, alSym("fixnump")) ||
 				alEq(hd, alSym("stringp")) ||
 				alEq(hd, alSym("symbolp")) ||
 				alEq(hd, alSym("vecp")) ||
@@ -21695,17 +22451,9 @@ func xanMnormCont(res any, kstk any) any {
 func xanMnormNeededP(e any, pending []any) bool {
 	if pairp(e) {
 		hd := alHead(e)
-		return alOr(
-			alEq(hd, alSym("match")),
-			func() any {
-				return alOr(
-					alEq(hd, alSym("recv-match")),
-					func() any {
-						return xanMnormNeededP(hd, alCons(alTail(e), pending))
-					},
-				)
-			},
-		)
+		return (alEq(hd, alSym("match")) ||
+			alEq(hd, alSym("recv-match")) ||
+			alTruthy(xanMnormNeededP(hd, alCons(alTail(e), pending))))
 	} else if (pending == nil) {
 		return nil
 	} else {
@@ -21718,9 +22466,33 @@ func xanT9cLc(x any) any {
 	return stringDowncase(alStr(x))
 }
 
-// The scalars this verifier models exactly, the base case of every modelled type.
+// Canonical key of a type an impl may be written for. A named type keys by its lowercase spelling; a
+// container type keys by the lowercase rendering of its whole expression, so `(list i64)` names exactly one
+// impl and can never collide with a declared name (a declared name holds no parenthesis).
+func xanT9cTyKey(ty any) any {
+	c := xanCanonPrimTypeExpr(ty)
+	if symbolp(c) {
+		return xanT9cLc(c)
+	} else {
+		return stringDowncase(formatSexp(c))
+	}
+}
+
+// Membership of a type in a list of types, compared by canonical key so container types compare structurally.
+func xanT9cTyMemP(ty any, tys any) any {
+	if (tys == nil) {
+		return nil
+	} else if alEqual(xanT9cTyKey(ty), xanT9cTyKey(alHead(tys))) {
+		return true
+	} else {
+		return xanT9cTyMemP(ty, alTail(tys))
+	}
+}
+
+// The scalars this verifier models exactly, the base case of every modelled type. Wave-T11 adds the exact
+// unbounded `int`; `num` and `f64` stay out, so an impl on either fails closed as unmodelled.
 func xanT9cScalarTypeP(s any) any {
-	return (alEqual(s, "i64") || alEqual(s, "bool") || alEqual(s, "str"))
+	return (alEqual(s, "i64") || alEqual(s, "int") || alEqual(s, "bool") || alEqual(s, "str"))
 }
 
 // Only types this verifier models exactly may carry a trait impl, so no obligation is discharged vacuously:
@@ -21730,7 +22502,7 @@ func xanT9cModeledTypeP(ty any, mts any) any {
 		xanNameSymP(ty),
 		func() any {
 			return func() any {
-				s := xanT9cLc(ty)
+				s := xanT9cTyKey(ty)
 				return alOr(xanT9cScalarTypeP(s), func() any { return alHas(mts, s) })
 			}()
 		},
@@ -22113,10 +22885,34 @@ func xanT9cZenc(s any) any {
 	return xanT9cZencLoop(s, 0, alLen(s), "")
 }
 
+// Index just past the last `__` of a flattened name, or 0 when it carries none. Module flattening joins a
+// module name to a member name with exactly that separator.
+func xanT9cLastUu(s any, i any, last any) any {
+	if (alWrap((i + 1)) >= alLen(s)) {
+		return last
+	} else if ((alAt(s, i) == 95) && (alAt(s, alWrap((i + 1))) == 95)) {
+		return xanT9cLastUu(s, alWrap((i + 2)), alWrap((i + 2)))
+	} else {
+		return xanT9cLastUu(s, alWrap((i + 1)), last)
+	}
+}
+
+// Method component of a lowered impl name: the method's own base name, with its trait's module prefix
+// stripped. The trait component already carries that prefix, so stripping it keeps the generated name both
+// injective and identical to the compiler's, which also names the method by its base name.
+func xanT9cMethBase(trlc any, mlc any) any {
+	cut := xanT9cLastUu(trlc, 0, 0)
+	if ((cut > 0) && (alLen(mlc) > cut) && alTruthy(stringEqAt(mlc, 0, alSub(trlc, 0, cut)))) {
+		return alSub(mlc, cut, alLen(mlc))
+	} else {
+		return mlc
+	}
+}
+
 // Mangled name of a lowered impl method, the only entry point through which a trait call is ever verified. It is
 // the compiler's own `__xat_impl_<trait>_<type>_<method>` name, so a verified model names the binary's function.
 func xanT9cImplName(trlc any, tylc any, mlc any) any {
-	return alSym(alCat("__xat_impl_", xanT9cZenc(trlc), "_", xanT9cZenc(tylc), "_", xanT9cZenc(mlc)))
+	return alSym(alCat("__xat_impl_", xanT9cZenc(trlc), "_", xanT9cZenc(tylc), "_", xanT9cZenc(xanT9cMethBase(trlc, mlc))))
 }
 
 // Suffix accumulator naming one monomorphic instance, one `_<type>` per constrained type parameter.
@@ -22124,7 +22920,7 @@ func xanT9cInstSfx(tys any, acc any) any {
 	if (tys == nil) {
 		return acc
 	} else {
-		return xanT9cInstSfx(alTail(tys), alCat(acc, "_", xanT9cZenc(xanT9cLc(alHead(tys)))))
+		return xanT9cInstSfx(alTail(tys), alCat(acc, "_", xanT9cZenc(xanT9cTyKey(alHead(tys)))))
 	}
 }
 
@@ -22411,12 +23207,34 @@ func xanT9cReservedNameP(nm any) any {
 	)
 }
 
+// True for an inline refinement type spelling `(T (>= result 0))`: a named base type followed by a
+// refinement predicate, read exactly as the compiler's return splitter reads it so a container type
+// such as `(list (list i64))` is never mistaken for one.
+func xanT9cRefinedTyP(ty any) bool {
+	return (pairp(ty) &&
+		alTruthy(xanProperListP(ty)) &&
+		(xanProperListLen(ty) == 2) &&
+		alTruthy(xanNameSymP(alHead(ty))) &&
+		alTruthy(xanCcRetPredHeadP(alHead(alTail(ty)))))
+}
+
+// Base type of a possibly inline-refined spelling: the refinement rides into the lowered function,
+// while every trait/impl signature comparison looks at the base type alone.
+func xanT9cTyBase(ty any) any {
+	if alTruthy(xanT9cRefinedTyP(ty)) {
+		return alHead(ty)
+	} else {
+		return ty
+	}
+}
+
 // A trait method parameter or return type is either the trait's own type variable or a modelled type.
 func xanT9cMtypeOkP(ty any, tvlc any, mts any) any {
+	b := xanT9cTyBase(ty)
 	return alOr(
-		alAnd(xanNameSymP(ty), func() any { return alEqual(xanT9cLc(ty), tvlc) }),
+		alAnd(xanNameSymP(b), func() any { return alEqual(xanT9cLc(b), tvlc) }),
 		func() any {
-			return xanT9cModeledTypeP(ty, mts)
+			return xanT9cModeledTypeP(b, mts)
 		},
 	)
 }
@@ -22476,7 +23294,25 @@ func xanT9cParseContracts(tail any, acc any, ctx any) any {
 	}
 }
 
-// Validate one bodyless trait method spec and return its (vec name params ret contracts) record.
+// Supertraits a trait declares, canonical and in declaration order.
+func xanT9cTrecSupers(trec any) any {
+	if (alLen(trec) >= 4) {
+		return alAt(trec, 3)
+	} else {
+		return nil
+	}
+}
+
+// Default body of a trait method, or nil for a bodyless declaration an impl must supply.
+func xanT9cMrecDefault(mrec any) any {
+	if (alLen(mrec) >= 5) {
+		return alAt(mrec, 4)
+	} else {
+		return nil
+	}
+}
+
+// Validate one bodyless trait method spec and return its (vec name params ret contracts nil) record.
 func xanT9cParseMethod(spec any, tvlc any, tname any, mts any) any {
 	ctx := alCat("trait method in trait ", alStr(tname))
 	if (!(pairp(spec) && alTruthy(xanProperListP(spec)) && (xanProperListLen(spec) >= 4))) {
@@ -22505,8 +23341,79 @@ func xanT9cParseMethod(spec any, tvlc any, tname any, mts any) any {
 		mctx := alCat(ctx, alCat(": ", alStr(alHead(spec))))
 		return xanLetOk(
 			(pv(xanT9cParseMparams(nth(1, spec), tvlc, map[any]any{}, nil, mctx, mts)))(cs(xanT9cParseContracts(alTail(alTail(alTail(alTail(spec)))), nil, mctx))),
-			func() any { if (!(alEqual(xanT9cLc(nth(1, alHead(pv))), tvlc))) { return xanErrCat("A trait method must take the trait type as its first parameter in ", mctx) }; return alCons(true, []any{alHead(spec), pv, nth(3, spec), cs}) }(),
+			func() any { if (!(alEqual(xanT9cLc(nth(1, alHead(pv))), tvlc))) { return xanErrCat("A trait method must take the trait type as its first parameter in ", mctx) }; return alCons(true, []any{alHead(spec), pv, nth(3, spec), cs, nil}) }(),
 		)
+	}
+}
+
+// Validate one Wave-T11 default trait method `(def m ((x a) ...) -> R contract... body...)`. Its signature is
+// checked exactly as a bodyless spec; the body is kept so every impl that omits the method inherits it and
+// proves the trait's contracts at its own concrete type.
+func xanT9cParseDefaultMethod(d any, tvlc any, tname any, mts any) any {
+	ctx := alCat("default method in trait ", alStr(tname))
+	if (!(alTruthy(xanProperListP(d)) && (xanProperListLen(d) >= 5))) {
+		return xanErrCat("Malformed ", ctx)
+	} else {
+		return xanLetOk(
+			(mr(xanT9cParseMethodSig(alTail(d), tvlc, tname, mts, ctx)))(
+				sp(
+					xanT9cSplitImplTail(
+						alTail(alTail(alTail(alTail(alTail(d))))),
+						nil,
+						alCat(ctx, alCat(": ", alStr(alHead(alTail(d))))),
+					),
+				),
+			),
+			alCons(true, []any{alAt(mr, 0), alAt(mr, 1), alAt(mr, 2), alHead(sp), alTail(sp)}),
+		)
+	}
+}
+
+// Shared signature check of a trait method, over the `(name params -> ret ...)` tail both the bodyless and
+// the default spellings share. It returns the record without contracts or body, which each caller fills in.
+func xanT9cParseMethodSig(spec any, tvlc any, tname any, mts any, ctx any) any {
+	if (!(pairp(spec) && alTruthy(xanProperListP(spec)) && (xanProperListLen(spec) >= 4))) {
+		return xanErrCat("Malformed ", ctx)
+	} else if (!(symbolp(alHead(spec)) &&
+		(!(alHead(spec) == nil)) &&
+		(!(alEq(alHead(spec), true))) &&
+		(!alTruthy(xanSymBangP(alHead(spec)))) &&
+		(!alTruthy(xanHasSlashP(alStr(alHead(spec))))))) {
+		return xanErrCat("Invalid method name in ", ctx)
+	} else if alTruthy(xanT9cReservedNameP(alHead(spec))) {
+		return xanErrCat("A trait method may not redefine a builtin or special name: ", alStr(alHead(spec)))
+	} else if (!(alTruthy(xanProperListP(nth(1, spec))))) {
+		return xanErrCat("Malformed parameter list in ", alCat(ctx, alCat(": ", alStr(alHead(spec)))))
+	} else if (nth(1, spec) == nil) {
+		return xanErrCat(
+			"A trait method needs a receiver parameter in ",
+			alCat(ctx, alCat(": ", alStr(alHead(spec)))),
+		)
+	} else if (!(alTruthy(xanArrowSymP(nth(2, spec))))) {
+		return xanErrCat("Missing -> return type in ", alCat(ctx, alCat(": ", alStr(alHead(spec)))))
+	} else if (!(alTruthy(xanT9cMtypeOkP(nth(3, spec), tvlc, mts)))) {
+		return xanErrCat(
+			"Unmodelled trait method return type in ",
+			alCat(ctx, alCat(": ", alStr(alHead(spec)))),
+		)
+	} else {
+		mctx := alCat(ctx, alCat(": ", alStr(alHead(spec))))
+		return xanLetOk(
+			(pv(xanT9cParseMparams(nth(1, spec), tvlc, map[any]any{}, nil, mctx, mts)))(),
+			func() any { if (!(alEqual(xanT9cLc(nth(1, alHead(pv))), tvlc))) { return xanErrCat("A trait method must take the trait type as its first parameter in ", mctx) }; return alCons(true, []any{alHead(spec), pv, nth(3, spec)}) }(),
+		)
+	}
+}
+
+// Dispatch one trait member to the bodyless or the default-method parser.
+func xanT9cParseTraitItem(spec any, tvlc any, tname any, mts any) any {
+	if (pairp(spec) &&
+		alTruthy(xanProperListP(spec)) &&
+		symbolp(alHead(spec)) &&
+		alTruthy(xanDefHeadP(alHead(spec)))) {
+		return xanT9cParseDefaultMethod(spec, tvlc, tname, mts)
+	} else {
+		return xanT9cParseMethod(spec, tvlc, tname, mts)
 	}
 }
 
@@ -22516,7 +23423,7 @@ func xanT9cParseMethods(ms any, tvlc any, tname any, seen any, acc any, mts any)
 		return alCons(true, reverse(acc))
 	} else {
 		return xanLetOk(
-			(m(xanT9cParseMethod(alHead(ms), tvlc, tname, mts)))(),
+			(m(xanT9cParseTraitItem(alHead(ms), tvlc, tname, mts)))(),
 			func() any {
 				if alHas(seen, xanT9cLc(alAt(m, 0))) {
 					return xanErrCat(
@@ -22552,10 +23459,125 @@ func xanT9cRegMethods(ms any, trlc any, mmap any) any {
 	}
 }
 
-// Validate a (trait (Name a) method ...) declaration and register it with its globally unique method names.
+// Validate one `:super` entry `(Eq a)`: the supertrait must already be declared and must be applied to the
+// declaring trait's own type variable, which keeps a supertrait graph acyclic by construction (a trait can
+// only name traits declared before it).
+func xanT9cParseSuper(e any, traits any, tvlc any, tname any) any {
+	if (!(pairp(e) &&
+		alTruthy(xanProperListP(e)) &&
+		(xanProperListLen(e) == 2) &&
+		symbolp(alHead(e)) &&
+		symbolp(nth(1, e)))) {
+		return xanErrCat("Malformed :super entry in trait ", alStr(tname))
+	} else if (!(alHas(traits, xanT9cLc(alHead(e))))) {
+		return xanErrCat("Undeclared supertrait in trait ", alCat(alStr(tname), alCat(": ", alStr(alHead(e)))))
+	} else if alEqual(xanT9cLc(alHead(e)), xanT9cLc(tname)) {
+		return xanErrCat("A trait may not be its own supertrait: ", alStr(tname))
+	} else if (!(alEqual(xanT9cLc(nth(1, e)), tvlc))) {
+		return xanErrCat("A supertrait must be applied to the trait's own type parameter in ", alStr(tname))
+	} else {
+		return alCons(true, xanT9cLc(alHead(e)))
+	}
+}
+
+// Collect every `:super` entry of one trait, refusing duplicates.
+func xanT9cParseSupersLoop(es any, traits any, tvlc any, tname any, seen any, acc any) any {
+	if (es == nil) {
+		return alCons(true, reverse(acc))
+	} else {
+		return xanLetOk(
+			(sl(xanT9cParseSuper(alHead(es), traits, tvlc, tname)))(),
+			func() any { if alHas(seen, sl) { return xanErrCat("Duplicate supertrait in trait ", alCat(alStr(tname), alCat(": ", sl))) }; return xanT9cParseSupersLoop(alTail(es), traits, tvlc, tname, alPut(seen, sl, true), alCons(sl, acc)) }(),
+		)
+	}
+}
+
+// Read a `:super` option in either the single `(Eq a)` or the grouped `((Eq a) (Show a))` spelling.
+func xanT9cParseSupers(sv any, traits any, tvlc any, tname any) any {
+	if (!(pairp(sv) && alTruthy(xanProperListP(sv)))) {
+		return xanErrCat("Malformed :super option in trait ", alStr(tname))
+	} else if symbolp(alHead(sv)) {
+		return xanT9cParseSupersLoop([]any{sv}, traits, tvlc, tname, map[any]any{}, nil)
+	} else {
+		return xanT9cParseSupersLoop(sv, traits, tvlc, tname, map[any]any{}, nil)
+	}
+}
+
+// Add one trait and all of its supertraits to a bound set, bounded by `fuel` so no table can loop the walk.
+func xanT9cSuperAdd(trlc any, traits any, acc any, fuel any) any {
+	if (fuel <= 0) {
+		return acc
+	} else if alTruthy(xanT9cStrMemP(trlc, acc)) {
+		return acc
+	} else if (!(alHas(traits, trlc))) {
+		return alCons(trlc, acc)
+	} else {
+		return xanT9cSuperList(
+			xanT9cTrecSupers(alGet(traits, trlc)),
+			traits,
+			alCons(trlc, acc),
+			alWrap((fuel - 1)),
+		)
+	}
+}
+
+// Walk a list of supertraits during the closure.
+func xanT9cSuperList(trlcs any, traits any, acc any, fuel any) any {
+	if (trlcs == nil) {
+		return acc
+	} else {
+		return xanT9cSuperList(alTail(trlcs), traits, xanT9cSuperAdd(alHead(trlcs), traits, acc, fuel), fuel)
+	}
+}
+
+// Transitive supertrait closure of a bound list: a bound on `Ord` grants every trait `Ord` declares as a
+// supertrait, so a supertrait method call inside a constrained generic is justified by the bound written.
+func xanT9cSuperClosure(trlcs any, traits any) any {
+	return reverse(xanT9cSuperList(trlcs, traits, nil, 64))
+}
+
+// Every concrete type carrying an impl of `trlc` must also carry one of each supertrait, so a trait call the
+// supertrait bound justifies always has a lowered target.
+func xanT9cCheckSuperTypes(tys any, sups any, trlc any, implset any) any {
+	if (tys == nil) {
+		return alCons(true, nil)
+	} else if (!(alTruthy(xanT9cHasAllImpls(sups, xanT9cTyKey(alHead(tys)), implset)))) {
+		return xanErrCat(
+			"Missing supertrait impl for ",
+			alCat(trlc, alCat(" at type ", xanT9cTyKey(alHead(tys)))),
+		)
+	} else {
+		return xanT9cCheckSuperTypes(alTail(tys), sups, trlc, implset)
+	}
+}
+
+// Check the supertrait obligation of every declared trait against the program's impl set.
+func xanT9cCheckSuperImpls(trkeys any, traits any, impltypes any, implset any) any {
+	if (trkeys == nil) {
+		return alCons(true, nil)
+	} else {
+		sups := xanT9cTrecSupers(alGet(traits, alHead(trkeys)))
+		if (sups == nil) {
+			return xanT9cCheckSuperImpls(alTail(trkeys), traits, impltypes, implset)
+		} else {
+			return xanLetOk(
+				(_c(xanT9cCheckSuperTypes(alMapGetOr(impltypes, alHead(trkeys), nil), sups, alHead(trkeys), implset)))(),
+				xanT9cCheckSuperImpls(alTail(trkeys), traits, impltypes, implset),
+			)
+		}
+	}
+}
+
+// Validate a (trait (Name a) [:super ...] method ...) declaration and register its globally unique method names.
 func xanT9cAddTrait(f any, traits any, mmap any, mts any) any {
 	hdr := func() any { if pairp(alTail(f)) { return alHead(alTail(f)) }; return nil }()
-	ms := func() any { if pairp(alTail(f)) { return alTail(alTail(f)) }; return nil }()
+	rest := func() any { if pairp(alTail(f)) { return alTail(alTail(f)) }; return nil }()
+	supP := (pairp(rest) &&
+		symbolp(alHead(rest)) &&
+		alEqual(xanT9cLc(alHead(rest)), ":super") &&
+		pairp(alTail(rest)))
+	supV := func() any { if alTruthy(supP) { return alHead(alTail(rest)) }; return nil }()
+	ms := func() any { if alTruthy(supP) { return alTail(alTail(rest)) }; return rest }()
 	if (!(pairp(hdr) &&
 		alTruthy(xanProperListP(hdr)) &&
 		(xanProperListLen(hdr) == 2) &&
@@ -22566,7 +23588,7 @@ func xanT9cAddTrait(f any, traits any, mmap any, mts any) any {
 		alEq(alHead(hdr), true) ||
 		alTruthy(xanSymBangP(alHead(hdr))) ||
 		alTruthy(xanHasSlashP(alStr(alHead(hdr)))) ||
-		alTruthy(xanBuiltinTypeNameP(xanT9cLc(alHead(hdr))))) {
+		alTruthy(xanDeclReservedTypeNameP(xanT9cLc(alHead(hdr))))) {
 		return xanErrCat("Invalid trait name: ", alStr(alHead(hdr)))
 	} else if ((nth(1, hdr) == nil) ||
 		alEq(nth(1, hdr), true) ||
@@ -22580,8 +23602,11 @@ func xanT9cAddTrait(f any, traits any, mmap any, mts any) any {
 		return xanErrCat("Trait declares no methods: ", alStr(alHead(hdr)))
 	} else {
 		return xanLetOk(
-			(mr(xanT9cParseMethods(ms, xanT9cLc(nth(1, hdr)), alHead(hdr), map[any]any{}, nil, mts)))(nm(xanT9cRegMethods(mr, xanT9cLc(alHead(hdr)), mmap))),
-			alCons(true, alCons(alPut(traits, xanT9cLc(alHead(hdr)), []any{alHead(hdr), nth(1, hdr), mr}), nm)),
+			(sups(func() any { if alTruthy(supP) { return xanT9cParseSupers(supV, traits, xanT9cLc(nth(1, hdr)), alHead(hdr)) }; return alCons(true, nil) }()))(
+				mr(xanT9cParseMethods(ms, xanT9cLc(nth(1, hdr)), alHead(hdr), map[any]any{}, nil, mts)),
+				nm(xanT9cRegMethods(mr, xanT9cLc(alHead(hdr)), mmap)),
+			),
+			alCons(true, alCons(alPut(traits, xanT9cLc(alHead(hdr)), []any{alHead(hdr), nth(1, hdr), mr, sups}), nm)),
 		)
 	}
 }
@@ -22605,13 +23630,14 @@ func xanT9cParamsMatchP(ips any, tps any, tvlc any, tylc any) any {
 		return nil
 	} else if (!(pairp(alHead(ips)) &&
 		alTruthy(xanProperListP(alHead(ips))) &&
-		(xanProperListLen(alHead(ips)) == 2) &&
+		((xanProperListLen(alHead(ips)) == 2) ||
+			((xanProperListLen(alHead(ips)) == 3) && alTruthy(xanCcRetPredHeadP(nth(2, alHead(ips)))))) &&
 		symbolp(alHead(alHead(ips))) &&
-		symbolp(nth(1, alHead(ips))))) {
+		alTruthy(xanT9cTypeExprP(nth(1, alHead(ips)))))) {
 		return nil
 	} else if (!(alEqual(xanT9cLc(alHead(alHead(ips))), xanT9cLc(alHead(alHead(tps)))))) {
 		return nil
-	} else if (!(alEqual(xanT9cLc(nth(1, alHead(ips))), func() any { if alEqual(xanT9cLc(nth(1, alHead(tps))), tvlc) { return tylc }; return xanT9cLc(nth(1, alHead(tps))) }()))) {
+	} else if (!(alEqual(xanT9cTyKey(nth(1, alHead(ips))), func() any { if alEqual(xanT9cTyKey(nth(1, alHead(tps))), tvlc) { return tylc }; return xanT9cTyKey(nth(1, alHead(tps))) }()))) {
 		return nil
 	} else {
 		return xanT9cParamsMatchP(alTail(ips), alTail(tps), tvlc, tylc)
@@ -22681,8 +23707,14 @@ func xanT9cParseImplDef(d any, trec any, trlc any, tylc any, tname any) any {
 			return xanErrCat("Impl method signature does not match its trait method in ", mctx)
 		} else if (!(alTruthy(xanArrowSymP(nth(3, d))))) {
 			return xanErrCat("Missing -> return type in ", mctx)
-		} else if (!(symbolp(nth(4, d)) &&
-			alEqual(xanT9cLc(nth(4, d)), func() any { if alEqual(xanT9cLc(alAt(mrec, 2)), tvlc) { return tylc }; return xanT9cLc(alAt(mrec, 2)) }()))) {
+		} else if (!(alEqual(xanT9cTyKey(xanT9cTyBase(nth(4, d))), func() any {
+			b := xanT9cTyBase(alAt(mrec, 2))
+			if alEqual(xanT9cTyKey(b), tvlc) {
+				return tylc
+			} else {
+				return xanT9cTyKey(b)
+			}
+		}()))) {
 			return xanErrCat("Impl method return type does not match its trait method in ", mctx)
 		} else {
 			return xanLetOk(
@@ -22728,16 +23760,52 @@ func xanT9cParseImplDefs(ds any, trec any, trlc any, tylc any, tname any, seen a
 }
 
 // Verify that an impl block implements every method its trait declares, failing closed on a missing one.
+// A method the trait gives a Wave-T11 default body may be omitted: the default is instantiated instead.
 func xanT9cCheckComplete(ms any, seen any, trlc any, tylc any) any {
 	if (ms == nil) {
 		return alCons(true, nil)
-	} else if (!(alHas(seen, xanT9cLc(alAt(alHead(ms), 0))))) {
+	} else if (alHas(seen, xanT9cLc(alAt(alHead(ms), 0))) || (!(xanT9cMrecDefault(alHead(ms)) == nil))) {
+		return xanT9cCheckComplete(alTail(ms), seen, trlc, tylc)
+	} else {
 		return xanErrCat(
 			"Missing impl method ",
 			alCat(xanT9cLc(alAt(alHead(ms), 0)), alCat(" for ", alCat(trlc, alCat(" ", tylc)))),
 		)
+	}
+}
+
+// Instantiate every default method an impl block omitted at that impl's concrete type, so the lowered
+// function the trait call resolves to exists and carries the trait's own contracts at that type.
+func xanT9cFillDefaults(ms any, seen any, trlc any, tylc any, tyexpr any, tvlc any, implmeth any, mts any) any {
+	if (ms == nil) {
+		return alCons(true, implmeth)
 	} else {
-		return xanT9cCheckComplete(alTail(ms), seen, trlc, tylc)
+		m := alHead(ms)
+		mlc := xanT9cLc(alAt(m, 0))
+		body := xanT9cMrecDefault(m)
+		if (alHas(seen, mlc) || (body == nil)) {
+			return xanT9cFillDefaults(alTail(ms), seen, trlc, tylc, tyexpr, tvlc, implmeth, mts)
+		} else {
+			tymap := alPut(map[any]any{}, tvlc, tyexpr)
+			rec := []any{
+				alAt(m, 0),
+				xanT9cSubstParams(alAt(m, 1), tymap, nil, mts),
+				xanT9cSubstTy(alAt(m, 2), tymap),
+				xanT9cSubstBodyList(alAt(m, 3), tymap, nil, mts),
+				xanT9cSubstBodyList(body, tymap, nil, mts),
+				xanT9cImplName(trlc, tylc, mlc),
+			}
+			return xanT9cFillDefaults(
+				alTail(ms),
+				seen,
+				trlc,
+				tylc,
+				tyexpr,
+				tvlc,
+				alPut(implmeth, xanT9cMethKey(trlc, tylc, mlc), rec),
+				mts,
+			)
+		}
 	}
 }
 
@@ -22757,25 +23825,385 @@ func xanT9cAddImpl(f any, traits any, implset any, implmeth any, impltypes any, 
 		return alCons(nil, "Invalid impl header: expected (impl (Trait Type) def ...)")
 	} else if (!(alHas(traits, xanT9cLc(alHead(hdr))))) {
 		return xanErrCat("Impl for undeclared trait: ", alStr(alHead(hdr)))
-	} else if (!(alTruthy(xanT9cModeledTypeP(nth(1, hdr), mts)))) {
+	} else if (!(alTruthy(xanT9cEnvTypeP(nth(1, hdr), mts)))) {
 		return xanErrCat("Unmodelled trait type in impl of ", alStr(alHead(hdr)))
-	} else if alHas(implset, xanT9cImplKey(xanT9cLc(alHead(hdr)), xanT9cLc(nth(1, hdr)))) {
-		return xanErrCat("Duplicate impl: ", xanT9cImplKey(xanT9cLc(alHead(hdr)), xanT9cLc(nth(1, hdr))))
+	} else if alHas(implset, xanT9cImplKey(xanT9cLc(alHead(hdr)), xanT9cTyKey(nth(1, hdr)))) {
+		return xanErrCat("Duplicate impl: ", xanT9cImplKey(xanT9cLc(alHead(hdr)), xanT9cTyKey(nth(1, hdr))))
 	} else if (ds == nil) {
 		return xanErrCat("Impl block declares no methods: ", alStr(alHead(hdr)))
 	} else {
 		trlc := xanT9cLc(alHead(hdr))
-		tylc := xanT9cLc(nth(1, hdr))
+		tylc := xanT9cTyKey(nth(1, hdr))
 		trec := alGet(traits, trlc)
 		return xanLetOk(
-			(pr(xanT9cParseImplDefs(ds, trec, trlc, tylc, alHead(hdr), map[any]any{}, implmeth)))(_c(xanT9cCheckComplete(alAt(trec, 2), alHead(pr), trlc, tylc))),
+			(pr(xanT9cParseImplDefs(ds, trec, trlc, tylc, alHead(hdr), map[any]any{}, implmeth)))(
+				_c(xanT9cCheckComplete(alAt(trec, 2), alHead(pr), trlc, tylc)),
+				fm(
+					xanT9cFillDefaults(
+						alAt(trec, 2),
+						alHead(pr),
+						trlc,
+						tylc,
+						nth(1, hdr),
+						xanT9cLc(alAt(trec, 1)),
+						alTail(pr),
+						mts,
+					),
+				),
+			),
 			alCons(true, []any{
 				alPut(implset, xanT9cImplKey(trlc, tylc), true),
-				alTail(pr),
-				xanT9cAddImplType(impltypes, trlc, alSym(tylc)),
+				fm,
+				xanT9cAddImplType(
+					impltypes,
+					trlc,
+					func() any { if symbolp(nth(1, hdr)) { return alSym(tylc) }; return nth(1, hdr) }(),
+				),
 			}),
 		)
 	}
+}
+
+// Nesting depth of a type expression, the measure Wave-T11 caps when it monomorphizes a parameterized impl
+// on demand, so `(Ord (list a))` can never build an unbounded tower of list types.
+func xanT9cTyDepth(ty any) any {
+	if (!(pairp(ty) && alTruthy(xanProperListP(ty)))) {
+		return 0
+	} else {
+		return alWrap((1 + xanT9cTyDepthList(alTail(ty), 0)))
+	}
+}
+
+// Deepest component of a container type expression.
+func xanT9cTyDepthList(xs any, acc any) any {
+	if (xs == nil) {
+		return acc
+	} else {
+		d := xanT9cTyDepth(alHead(xs))
+		return xanT9cTyDepthList(alTail(xs), func() any { if (d > acc) { return d }; return acc }())
+	}
+}
+
+// Deepest type a parameterized impl may be monomorphized at.
+func xanT9cPimplDepthCap() any {
+	return 16
+}
+
+// Most monomorphic instances of parameterized impls one program may demand.
+func xanT9cPimplCap() any {
+	return 64
+}
+
+// True for the Wave-T11 parameterized impl spelling `(impl ((a Ord)) (Ord (list a)) def ...)`, whose first
+// element is a constraint list rather than the `(Trait Type)` header of a plain impl.
+func xanT9cPimplFormP(f any) any {
+	return alAnd(
+		pairp(alTail(f)),
+		func() any {
+			return alAnd(
+				pairp(alHead(alTail(f))),
+				func() any {
+					return alAnd(xanProperListP(alHead(alTail(f))), func() any { return pairp(alHead(alHead(alTail(f)))) })
+				},
+			)
+		},
+	)
+}
+
+// True when every type parameter a parameterized impl binds really occurs in the type it implements, so no
+// instance is ever selected with an unsolved parameter.
+func xanT9cTvsAllUsedP(tvs any, tmpl any) any {
+	if (tvs == nil) {
+		return true
+	} else if (!(alTruthy(xanT9cStrMemP(xanT9cLc(alHead(tvs)), xanT9cTyTvs(tmpl, tvs, nil))))) {
+		return nil
+	} else {
+		return xanT9cTvsAllUsedP(alTail(tvs), tmpl)
+	}
+}
+
+// Validate one parameterized impl and return its (vec trlc tyvars bounds template defs trait-sym) record.
+func xanT9cParsePimpl(f any, traits any) any {
+	cps := alHead(alTail(f))
+	hdr := func() any { if pairp(alTail(alTail(f))) { return nth(2, f) }; return nil }()
+	ds := func() any { if pairp(alTail(alTail(f))) { return alTail(alTail(alTail(f))) }; return nil }()
+	if (!(pairp(hdr) &&
+		alTruthy(xanProperListP(hdr)) &&
+		(xanProperListLen(hdr) == 2) &&
+		symbolp(alHead(hdr)) &&
+		(!(alHead(hdr) == nil)))) {
+		return alCons(nil, "Invalid parameterized impl header: expected (impl ((a Trait)) (Trait (list a)) def ...)")
+	} else if (!(alHas(traits, xanT9cLc(alHead(hdr))))) {
+		return xanErrCat("Impl for undeclared trait: ", alStr(alHead(hdr)))
+	} else if (ds == nil) {
+		return xanErrCat("Impl block declares no methods: ", alStr(alHead(hdr)))
+	} else {
+		return xanLetOk(
+			(hv(xanT9cParseGhdr(cps, traits, alHead(hdr), map[any]any{}, nil, nil, nil)))(),
+			func() any {
+				tvs := alAt(hv, 0)
+				tmpl := nth(1, hdr)
+				if (!(alAt(hv, 2) == nil)) {
+					return alCons(nil, "A parameterized impl may not bind an effect parameter")
+				} else if (tvs == nil) {
+					return alCons(nil, "A parameterized impl must bind at least one constrained type parameter")
+				} else if (!(pairp(tmpl) && alTruthy(xanT9cTypeExprP(tmpl)))) {
+					return xanErrCat("A parameterized impl needs a container type in impl of ", alStr(alHead(hdr)))
+				} else if (!(alTruthy(xanT9cTvsAllUsedP(tvs, tmpl)))) {
+					return xanErrCat(
+						"Every type parameter must occur in the implemented type in impl of ",
+						alStr(alHead(hdr)),
+					)
+				} else {
+					return xanLetOk(
+						(pr(
+							xanT9cParseImplDefs(
+								ds,
+								alGet(traits, xanT9cLc(alHead(hdr))),
+								xanT9cLc(alHead(hdr)),
+								xanT9cTyKey(tmpl),
+								alHead(hdr),
+								map[any]any{},
+								map[any]any{},
+							),
+						))(
+							_c(
+								xanT9cCheckComplete(
+									alAt(alGet(traits, xanT9cLc(alHead(hdr))), 2),
+									alHead(pr),
+									xanT9cLc(alHead(hdr)),
+									xanT9cTyKey(tmpl),
+								),
+							),
+						),
+						alCons(true, []any{xanT9cLc(alHead(hdr)), tvs, alAt(hv, 1), tmpl, ds, alHead(hdr)}),
+					)
+				}
+			}(),
+		)
+	}
+}
+
+// Overlap key of a parameterized impl: its trait plus the head and arity of the type it implements. Two
+// impls sharing one would both match a single concrete type, so the later one is refused.
+func xanT9cPimplKey(pi any) any {
+	return alCat(alAt(pi, 0), "|", xanT9cTyHead(alAt(pi, 3)), "/", alStr(xanProperListLen(alAt(pi, 3))))
+}
+
+// Reject a second parameterized impl whose type could match the same concrete types as an earlier one.
+func xanT9cCheckPimplOverlap(pis any, seen any) any {
+	if (pis == nil) {
+		return alCons(true, nil)
+	} else if alHas(seen, xanT9cPimplKey(alHead(pis))) {
+		return xanErrCat("Overlapping parameterized impls for ", xanT9cPimplKey(alHead(pis)))
+	} else {
+		return xanT9cCheckPimplOverlap(alTail(pis), alPut(seen, xanT9cPimplKey(alHead(pis)), true))
+	}
+}
+
+// True when every type parameter of a parameterized impl was solved by matching its type.
+func xanT9cBmCompleteP(tvs any, bm any) any {
+	if (tvs == nil) {
+		return true
+	} else if (!(alHas(bm, xanT9cLc(alHead(tvs))))) {
+		return nil
+	} else {
+		return xanT9cBmCompleteP(alTail(tvs), bm)
+	}
+}
+
+// True when every solved type argument of a parameterized impl implements the bounds declared on it, so an
+// instance is built only where each element type already carries the impls its methods will call.
+func xanT9cBoundsOkP(tvs any, trs any, bm any, implset any) any {
+	if ((tvs == nil) || (trs == nil)) {
+		return true
+	} else if (!(alTruthy(xanT9cHasAllImpls(alHead(trs), xanT9cTyKey(alGet(bm, xanT9cLc(alHead(tvs)))), implset)))) {
+		return nil
+	} else {
+		return xanT9cBoundsOkP(alTail(tvs), alTail(trs), bm, implset)
+	}
+}
+
+// Substitute solved type arguments through one impl member, covering its parameter types, its return type
+// and every type position its contracts and body hold.
+func xanT9cSubstDef(d any, tymap any, tvs any, mts any) any {
+	if (!(pairp(d) &&
+		alTruthy(xanProperListP(d)) &&
+		(xanProperListLen(d) >= 4) &&
+		alTruthy(xanProperListP(nth(2, d))))) {
+		return d
+	} else {
+		return alCons(alHead(d), alCons(alHead(alTail(d)), alCons(xanT9cSubstParams(nth(2, d), tymap, nil, mts), xanT9cSubstTail(alTail(alTail(alTail(d))), tymap, tvs, mts))))
+	}
+}
+
+// Substitute through every member of a parameterized impl block.
+func xanT9cSubstDefs(ds any, tymap any, tvs any, mts any, acc any) any {
+	if (ds == nil) {
+		return reverse(acc)
+	} else {
+		return xanT9cSubstDefs(
+			alTail(ds),
+			tymap,
+			tvs,
+			mts,
+			alCons(xanT9cSubstDef(alHead(ds), tymap, tvs, mts), acc),
+		)
+	}
+}
+
+// Monomorphize one parameterized impl at one demanded concrete type, or leave the tables untouched when the
+// type does not match its template or its element types do not carry the bounds it declares.
+func xanT9cPimplTry(pi any, ty any, traits any, implset any, implmeth any, impltypes any, genkeys any, mts any) any {
+	if (alHas(genkeys, xanT9cImplKey(alAt(pi, 0), xanT9cTyKey(ty))) ||
+		(xanT9cTyDepth(ty) > xanT9cPimplDepthCap())) {
+		return alCons(true, nil)
+	} else {
+		u := xanT9cUnifyTy(alAt(pi, 3), ty, alAt(pi, 1), map[any]any{})
+		if ((alHead(u) == nil) ||
+			(!(alTruthy(xanT9cBmCompleteP(alAt(pi, 1), alTail(u))))) ||
+			(!(alEqual(xanT9cTyKey(xanT9cSubstTy(alAt(pi, 3), alTail(u))), xanT9cTyKey(ty)))) ||
+			(!(alTruthy(xanT9cBoundsOkP(alAt(pi, 1), alAt(pi, 2), alTail(u), implset))))) {
+			return alCons(true, nil)
+		} else if alHas(implset, xanT9cImplKey(alAt(pi, 0), xanT9cTyKey(ty))) {
+			return xanErrCat(
+				"Overlapping parameterized and concrete impls for ",
+				xanT9cImplKey(alAt(pi, 0), xanT9cTyKey(ty)),
+			)
+		} else {
+			return xanT9cAddImpl(
+				alCons(alSym("impl"), alCons([]any{alAt(pi, 5), ty}, xanT9cSubstDefs(alAt(pi, 4), alTail(u), alAt(pi, 1), mts, nil))),
+				traits,
+				implset,
+				implmeth,
+				impltypes,
+				mts,
+			)
+		}
+	}
+}
+
+// Try every demanded type against one parameterized impl, accumulating the instances it produces.
+func xanT9cPimplTys(pi any, tys any, traits any, st any, mts any) any {
+	if (tys == nil) {
+		return alCons(true, st)
+	} else {
+		return xanLetOk(
+			(r(xanT9cPimplTry(pi, alHead(tys), traits, alAt(st, 0), alAt(st, 1), alAt(st, 2), alAt(st, 6), mts)))(),
+			func() any {
+				if (r == nil) {
+					return xanT9cPimplTys(pi, alTail(tys), traits, st, mts)
+				} else if (alAt(st, 3) >= xanT9cPimplCap()) {
+					return alCons(nil, "Too many monomorphic instances of parameterized impls (limit 64)")
+				} else {
+					return xanT9cPimplTys(
+						pi,
+						alTail(tys),
+						traits,
+						[]any{
+							alAt(r, 0),
+							alAt(r, 1),
+							alAt(r, 2),
+							alWrap((alAt(st, 3) + 1)),
+							true,
+							alCons(alCons(alAt(pi, 0), xanT9cTyKey(alHead(tys))), alAt(st, 5)),
+							alPut(alAt(st, 6), xanT9cImplKey(alAt(pi, 0), xanT9cTyKey(alHead(tys))), true),
+						},
+						mts,
+					)
+				}
+			}(),
+		)
+	}
+}
+
+// One monomorphization round over every parameterized impl.
+func xanT9cPimplRound(pis any, tys any, traits any, st any, mts any) any {
+	if (pis == nil) {
+		return alCons(true, st)
+	} else {
+		return xanLetOk(
+			(r(xanT9cPimplTys(alHead(pis), tys, traits, st, mts)))(),
+			xanT9cPimplRound(alTail(pis), tys, traits, r, mts),
+		)
+	}
+}
+
+// Monomorphize parameterized impls to a fixed point: each round may make a deeper type instantiable (an
+// `(Ord (list a))` impl gives `(list i64)` an impl, which the next round turns into `(list (list i64))`),
+// and the rounds stop at the depth cap or as soon as one adds nothing.
+func xanT9cPimplFix(pis any, tys any, traits any, st any, mts any, fuel any) any {
+	if ((pis == nil) || (fuel <= 0)) {
+		return alCons(true, st)
+	} else {
+		return xanLetOk(
+			(r(
+				xanT9cPimplRound(
+					pis,
+					tys,
+					traits,
+					[]any{alAt(st, 0), alAt(st, 1), alAt(st, 2), alAt(st, 3), nil, alAt(st, 5), alAt(st, 6)},
+					mts,
+				),
+			))(),
+			func() any { if (alAt(r, 4) == nil) { return alCons(true, r) }; return xanT9cPimplFix(pis, tys, traits, r, mts, alWrap((fuel - 1))) }(),
+		)
+	}
+}
+
+// Record one candidate receiver type and, so a nested instance can be built from the inside out, every
+// container type nested inside it.
+func xanT9cDemandAdd(ty any, acc any) any {
+	if ((!pairp(ty)) || (!alTruthy(xanT9cTypeExprP(ty))) || alTruthy(xanT9cTyMemP(ty, acc))) {
+		return acc
+	} else {
+		return xanT9cDemandAddList(alTail(ty), alCons(ty, acc))
+	}
+}
+
+// Walk the components of a collected type, recording the container types nested in it.
+func xanT9cDemandAddList(xs any, acc any) any {
+	if (xs == nil) {
+		return acc
+	} else {
+		return xanT9cDemandAddList(alTail(xs), xanT9cDemandAdd(alHead(xs), acc))
+	}
+}
+
+// Collect every container type expression a program mentions, the only receiver types a trait call can
+// resolve to. Over-collection is harmless: a candidate that matches no template, or whose element types
+// carry no impl, simply builds nothing.
+func xanT9cCollectDemand(stk any, acc any) any {
+	if (stk == nil) {
+		return acc
+	} else {
+		e := alHead(stk)
+		if vecp(e) {
+			return xanT9cCollectDemand(xanT9cPushVec(e, alWrap((alLen(e) - 1)), alTail(stk)), acc)
+		} else if (!pairp(e)) {
+			return xanT9cCollectDemand(alTail(stk), acc)
+		} else if (!alTruthy(xanProperListP(e))) {
+			return xanT9cCollectDemand(alCons(alHead(e), alCons(alTail(e), alTail(stk))), acc)
+		} else {
+			return xanT9cCollectDemand(
+				xanRevAppend(e, alTail(stk)),
+				func() any { if alTruthy(xanT9cContainerTyP(e)) { return xanT9cDemandAdd(e, acc) }; return acc }(),
+			)
+		}
+	}
+}
+
+// True for a readable container type expression, the shape a parameterized impl's template can match.
+func xanT9cContainerTyP(e any) any {
+	return alAnd(
+		xanT9cTypeExprP(e),
+		func() any {
+			return func() any {
+				h := xanT9cTyHead(e)
+				return (alEqual(h, "list") || alEqual(h, "vec") || alEqual(h, "pvec") || alEqual(h, "pair"))
+			}()
+		},
+	)
 }
 
 // Detect a &rest parameter, which monomorphization does not model.
@@ -22806,6 +24234,16 @@ func xanT9cParseTraitBounds(ts any, traits any, seen any, ctx any, acc any) any 
 			return xanT9cParseTraitBounds(alTail(ts), traits, alPut(seen, tlc, true), ctx, alCons(tlc, acc))
 		}
 	}
+}
+
+// Trait bounds of one constrained type parameter, closed under supertraits: writing `(a Ord)` where `Ord`
+// declares `:super (Eq a)` bounds `a` by both, so a supertrait method call on `a` is justified and every
+// monomorphic instance is built only at types implementing the whole chain.
+func xanT9cParseBoundsClosed(ts any, traits any, ctx any) any {
+	return xanLetOk(
+		(bs(xanT9cParseTraitBounds(ts, traits, map[any]any{}, ctx, nil)))(),
+		alCons(true, xanT9cSuperClosure(bs, traits)),
+	)
 }
 
 // Validate the parameters of a constrained generic header: every value parameter carries one or more trait bounds.
@@ -22845,7 +24283,7 @@ func xanT9cParseGhdr(ps any, traits any, gname any, seen any, tvs any, trs any, 
 			return xanErrCat("Duplicate type parameter in ", ctx)
 		} else {
 			return xanLetOk(
-				(bnds(xanT9cParseTraitBounds(alTail(p), traits, map[any]any{}, ctx, nil)))(),
+				(bnds(xanT9cParseBoundsClosed(alTail(p), traits, ctx)))(),
 				xanT9cParseGhdr(
 					alTail(ps),
 					traits,
@@ -23094,6 +24532,19 @@ func xanT9cCollectLoop(forms any, traits any, mmap any, implset any, implmeth an
 					mts,
 				),
 			)
+		} else if (alEq(alHead(f), alSym("impl")) && alTruthy(xanT9cPimplFormP(f))) {
+			return xanT9cCollectLoop(
+				alTail(forms),
+				traits,
+				mmap,
+				implset,
+				implmeth,
+				impltypes,
+				gmap,
+				defret,
+				smap,
+				mts,
+			)
 		} else if alEq(alHead(f), alSym("impl")) {
 			return xanLetOk(
 				(ir(xanT9cAddImpl(f, traits, implset, implmeth, impltypes, mts)))(),
@@ -23205,6 +24656,43 @@ func xanT9cCollectLoop(forms any, traits any, mmap any, implset any, implmeth an
 	}
 }
 
+// Collect and validate every parameterized impl template of a program, in declaration order.
+func xanT9cCollectPimpls(forms any, traits any, acc any) any {
+	if (forms == nil) {
+		return alCons(true, reverse(acc))
+	} else {
+		f := alHead(forms)
+		if (!(pairp(f) &&
+			alTruthy(xanProperListP(f)) &&
+			symbolp(alHead(f)) &&
+			alEq(alHead(f), alSym("impl")) &&
+			alTruthy(xanT9cPimplFormP(f)))) {
+			return xanT9cCollectPimpls(alTail(forms), traits, acc)
+		} else {
+			return xanLetOk(
+				(pi(xanT9cParsePimpl(f, traits)))(),
+				xanT9cCollectPimpls(alTail(forms), traits, alCons(pi, acc)),
+			)
+		}
+	}
+}
+
+// Emit the lowered functions of every impl the monomorphization fixpoint generated, in the order it built
+// them, so an instance of a parameterized impl is verified exactly like a hand-written one.
+func xanT9cEmitGeninsts(pairs any, gt any, acc any) any {
+	if (pairs == nil) {
+		return alCons(true, reverse(acc))
+	} else {
+		trlc := alHead(alHead(pairs))
+		tylc := alTail(alHead(pairs))
+		trec := alGet(xanT9cGtTraits(gt), trlc)
+		return xanLetOk(
+			(ds(xanT9cEmitImpl(alAt(trec, 2), trlc, tylc, xanT9cGtImplmeth(gt), gt, nil)))(),
+			xanT9cEmitGeninsts(alTail(pairs), gt, xanRevAppend(ds, acc)),
+		)
+	}
+}
+
 // Type variables of a plain parametric def header, effect variables excluded; nil when the header holds a
 // shape this pass does not read, which leaves the definition without a signature and its calls untyped.
 func xanT9cHdrTvs(xs any, acc any) any {
@@ -23274,7 +24762,7 @@ func xanT9cTupleJoin(tys any, rest any, acc any) any {
 func xanT9cFilterTypes(tys any, other any, acc any) any {
 	if (tys == nil) {
 		return reverse(acc)
-	} else if alTruthy(xanT9cMemberLcP(alHead(tys), other)) {
+	} else if alTruthy(xanT9cTyMemP(alHead(tys), other)) {
 		return xanT9cFilterTypes(alTail(tys), other, alCons(alHead(tys), acc))
 	} else {
 		return xanT9cFilterTypes(alTail(tys), other, acc)
@@ -23556,7 +25044,7 @@ func xanT9cAllI64P(args any, env any, gt any) any {
 // unknown type leaves the receiver unresolved, which fails the trait call closed.
 func xanT9cTypeof(e any, env any, gt any) any {
 	ty := xanT9cFtypeof(e, env, gt)
-	if alTruthy(xanT9cModeledTypeP(ty, xanT9cGtMts(gt))) {
+	if alTruthy(xanT9cEnvTypeP(ty, xanT9cGtMts(gt))) {
 		return ty
 	} else {
 		return nil
@@ -23568,7 +25056,11 @@ func xanT9cTypeof(e any, env any, gt any) any {
 // arguments. Anything unknown stays nil, so every consumer of a type still fails closed.
 func xanT9cFtypeof(e any, env any, gt any) any {
 	if numberp(e) {
-		return alSym("i64")
+		if alTruthy(xanBigintLitP(e)) {
+			return alSym("int")
+		} else {
+			return alSym("i64")
+		}
 	} else if stringp(e) {
 		return alSym("str")
 	} else if alEq(e, true) {
@@ -23710,7 +25202,7 @@ func xanT9cUnifyTy(pty any, aty any, tvs any, bm any) any {
 		return alCons(true, bm)
 	} else if (symbolp(pty) && (!(pty == nil)) && alTruthy(xanT9cMemberLcP(pty, tvs))) {
 		lc := xanT9cLc(pty)
-		if (alHas(bm, lc) && (!(alEqual(xanT9cLc(alGet(bm, lc)), xanT9cLc(aty))))) {
+		if (alHas(bm, lc) && (!(alEqual(xanT9cTyKey(alGet(bm, lc)), xanT9cTyKey(aty))))) {
 			return alCons(nil, "Inconsistent type arguments at a parameter position")
 		} else if alHas(bm, lc) {
 			return alCons(true, bm)
@@ -23786,7 +25278,7 @@ func xanT9cSolveLoop(ps any, args any, env any, gt any, tvs any, bm any, gname a
 			aty := xanT9cTypeof(alHead(args), env, gt)
 			if (aty == nil) {
 				return xanErrCat("Cannot infer the concrete type of an argument to constrained generic ", gname)
-			} else if (alHas(bm, tvlc) && (!(alEqual(xanT9cLc(alGet(bm, tvlc)), xanT9cLc(aty))))) {
+			} else if (alHas(bm, tvlc) && (!(alEqual(xanT9cTyKey(alGet(bm, tvlc)), xanT9cTyKey(aty))))) {
 				return xanErrCat("Inconsistent type arguments for constrained generic ", gname)
 			} else {
 				return xanT9cSolveLoop(alTail(ps), alTail(args), env, gt, tvs, alPut(bm, tvlc, aty), gname)
@@ -23821,7 +25313,11 @@ func xanT9cOrderSol(tvs any, trs any, bm any, gt any, gname any, acc any) any {
 		return alCons(true, reverse(acc))
 	} else if (!(alHas(bm, xanT9cLc(alHead(tvs))))) {
 		return xanErrCat("Unresolved type parameter in call to constrained generic ", gname)
-	} else if (!(alTruthy(xanT9cHasAllImpls(alHead(trs), xanT9cLc(alGet(bm, xanT9cLc(alHead(tvs)))), xanT9cGtImplset(gt))))) {
+	} else if (!(alTruthy(xanT9cHasAllImpls(
+		alHead(trs),
+		xanT9cTyKey(alGet(bm, xanT9cLc(alHead(tvs)))),
+		xanT9cGtImplset(gt),
+	)))) {
 		return xanErrCat("Missing impl for the type argument of constrained generic ", gname)
 	} else {
 		return xanT9cOrderSol(
@@ -24638,10 +26134,10 @@ func xanT9cRwTraitCall(e any, env any, tvenv any, cmap any, gt any, ctx any) any
 				"Unconstrained trait method call (receiver type unknown): ",
 				alCat(alStr(m), alCat(" in ", ctx)),
 			)
-		} else if (!(alHas(xanT9cGtImplset(gt), xanT9cImplKey(trlc, xanT9cLc(rty))))) {
+		} else if (!(alHas(xanT9cGtImplset(gt), xanT9cImplKey(trlc, xanT9cTyKey(rty))))) {
 			return xanErrCat(
 				"Missing impl for trait method call ",
-				alCat(alStr(m), alCat(" at type ", xanT9cLc(rty))),
+				alCat(alStr(m), alCat(" at type ", xanT9cTyKey(rty))),
 			)
 		} else {
 			return xanLetOk(
@@ -24659,7 +26155,7 @@ func xanT9cRwTraitCall(e any, env any, tvenv any, cmap any, gt any, ctx any) any
 						alCat(alStr(m), alCat(" in ", ctx)),
 					),
 				))(as(xanT9cRwItems(args, env, tvenv, cmap, gt, ctx, nil))),
-				alCons(true, alCons(xanT9cImplName(trlc, xanT9cLc(rty), mlc), as)),
+				alCons(true, alCons(xanT9cImplName(trlc, xanT9cTyKey(rty), mlc), as)),
 			)
 		}
 	}
@@ -24677,8 +26173,8 @@ func xanT9cCheckRecvArgs(ps any, args any, tvlc any, rty any, trlc any, env any,
 		return xanErrCat("Unconstrained trait method call: ", what)
 	} else if (!(alTruthy(func() any {
 		aty := xanT9cTypeof(alHead(args), env, gt)
-		return (((!(aty == nil)) && alEqual(xanT9cLc(aty), xanT9cLc(rty))) ||
-			((alHead(args) == nil) && alEqual(xanT9cLc(rty), "bool")))
+		return (((!(aty == nil)) && alEqual(xanT9cTyKey(aty), xanT9cTyKey(rty))) ||
+			((alHead(args) == nil) && alEqual(xanT9cTyKey(rty), "bool")))
 	}()))) {
 		return xanErrCat("Inconsistent receiver types in trait method call ", what)
 	} else {
@@ -24950,9 +26446,11 @@ func xanT9cEmitLoop(forms any, gt any, acc any) any {
 			return xanT9cEmitLoop(alTail(forms), gt, alCons(f, acc))
 		} else if alEq(alHead(f), alSym("trait")) {
 			return xanT9cEmitLoop(alTail(forms), gt, acc)
+		} else if (alEq(alHead(f), alSym("impl")) && alTruthy(xanT9cPimplFormP(f))) {
+			return xanT9cEmitLoop(alTail(forms), gt, acc)
 		} else if alEq(alHead(f), alSym("impl")) {
 			trlc := xanT9cLc(alHead(alHead(alTail(f))))
-			tylc := xanT9cLc(nth(1, alHead(alTail(f))))
+			tylc := xanT9cTyKey(nth(1, alHead(alTail(f))))
 			trec := alGet(xanT9cGtTraits(gt), trlc)
 			return xanLetOk(
 				(ds(xanT9cEmitImpl(alAt(trec, 2), trlc, tylc, xanT9cGtImplmeth(gt), gt, nil)))(),
@@ -25082,17 +26580,49 @@ func xanT9cHasModuleP(forms any) any {
 	}
 }
 
+// Stable partition putting every trait declaration ahead of the rest of the program. Module flattening
+// hoists whole modules above the top level, so without this a module's impl or constrained generic could be
+// collected before the top-level trait it names. Traits keep their order among themselves, so a `:super`
+// still has to name a trait declared before it.
+func xanT9cTraitsFirst(forms any) any {
+	return xanAppendFast(xanT9cPickTraits(forms, true, nil), xanT9cPickTraits(forms, nil, nil))
+}
+
+// One side of the trait partition: `want` selects the trait declarations, its negation everything else.
+func xanT9cPickTraits(forms any, want any, acc any) any {
+	if (forms == nil) {
+		return reverse(acc)
+	} else {
+		isTr := alAnd(
+			pairp(alHead(forms)),
+			func() any {
+				return alAnd(
+					xanProperListP(alHead(forms)),
+					func() any {
+						return (symbolp(alHead(alHead(forms))) && alEq(alHead(alHead(forms)), alSym("trait")))
+					},
+				)
+			},
+		)
+		return xanT9cPickTraits(
+			alTail(forms),
+			want,
+			func() any { if ((alTruthy(want) && alTruthy(isTr)) || ((want == nil) && (!alTruthy(isTr)))) { return alCons(alHead(forms), acc) }; return acc }(),
+		)
+	}
+}
+
 // Desugar Wave-T9C traits, impls, and constrained generics into ordinary verifiable functions, or fail closed.
-// Struct spellings are normalized and thread forms expanded first, so declaration-introduced names and
-// threaded receivers are the ones the rest of the pipeline will see.
+// It runs after module flattening and thread expansion, so every trait, impl, method and constrained generic
+// it sees already carries its module-qualified name and every threaded receiver is explicit.
 func xanT9cDesugar(forms0 any) any {
 	if (!alTruthy(xanT9cPresentP(forms0))) {
 		return alCons(true, forms0)
 	} else {
 		return xanLetOk(
-			(forms1(func() any { if alTruthy(xanT9cHasModuleP(forms0)) { return alCons(true, forms0) }; return xanExpandThreadForms(forms0) }()))(),
+			(forms1(alCons(true, forms0)))(),
 			func() any {
-				forms := xanNormStructForms(forms1, nil)
+				forms := xanT9cTraitsFirst(xanNormStructForms(forms1, nil))
 				bad := xanT9cScanReserved([]any{forms})
 				if (!(bad == nil)) {
 					return xanErrCat("Reserved Wave-T9C name is not allowed in source: ", bad)
@@ -25117,41 +26647,62 @@ func xanT9cDesugar(forms0 any) any {
 						func() any {
 							traits := alAt(c, 0)
 							mmap := alAt(c, 1)
-							implset := alAt(c, 2)
-							implmeth := alAt(c, 3)
-							impltypes := alAt(c, 4)
 							gmap := alAt(c, 5)
 							defret := alAt(c, 6)
 							smap := alAt(c, 7)
 							return xanLetOk(
-								(_c1(xanT9cCheckNameClashes(mapKeys(mmap), defret, "Trait method")))(
-									_c2(xanT9cCheckNameClashes(mapKeys(gmap), defret, "Constrained generic")),
-									_c3(xanT9cCheckNameClashes(mapKeys(mmap), gmap, "Trait method")),
-									im(
-										xanT9cBuildImap(
-											mapKeys(gmap),
-											gmap,
-											impltypes,
-											map[any]any{},
-											xanT9cRmapSops(
-												mapKeys(sops),
-												sops,
-												xanT9cRmapImpls(
-													mapKeys(implmeth),
-													implmeth,
-													xanT9cRmapDefs(mapKeys(defret), defret, map[any]any{}),
-												),
-											),
-											0,
+								(pis(xanT9cCollectPimpls(forms, traits, nil)))(
+									_po(xanT9cCheckPimplOverlap(pis, map[any]any{})),
+									pst(
+										xanT9cPimplFix(
+											pis,
+											xanT9cCollectDemand([]any{forms}, nil),
+											traits,
+											[]any{alAt(c, 2), alAt(c, 3), alAt(c, 4), 0, nil, nil, map[any]any{}},
 											mts,
+											xanT9cPimplDepthCap(),
 										),
 									),
 								),
-								xanT9cEmitLoop(
-									forms,
-									[]any{traits, mmap, implset, implmeth, impltypes, gmap, alTail(im), alHead(im), mts, smap},
-									nil,
-								),
+								func() any {
+									implset := alAt(pst, 0)
+									implmeth := alAt(pst, 1)
+									impltypes := alAt(pst, 2)
+									geninsts := reverse(alAt(pst, 5))
+									return xanLetOk(
+										(_c1(xanT9cCheckNameClashes(mapKeys(mmap), defret, "Trait method")))(
+											_c2(xanT9cCheckNameClashes(mapKeys(gmap), defret, "Constrained generic")),
+											_c3(xanT9cCheckNameClashes(mapKeys(mmap), gmap, "Trait method")),
+											_c4(xanT9cCheckSuperImpls(mapKeys(traits), traits, impltypes, implset)),
+											im(
+												xanT9cBuildImap(
+													mapKeys(gmap),
+													gmap,
+													impltypes,
+													map[any]any{},
+													xanT9cRmapSops(
+														mapKeys(sops),
+														sops,
+														xanT9cRmapImpls(
+															mapKeys(implmeth),
+															implmeth,
+															xanT9cRmapDefs(mapKeys(defret), defret, map[any]any{}),
+														),
+													),
+													0,
+													mts,
+												),
+											),
+										),
+										func() any {
+											gt := []any{traits, mmap, implset, implmeth, impltypes, gmap, alTail(im), alHead(im), mts, smap}
+											return xanLetOk(
+												(main(xanT9cEmitLoop(forms, gt, nil)))(gen(xanT9cEmitGeninsts(geninsts, gt, nil))),
+												alCons(true, xanAppendFast(gen, main)),
+											)
+										}(),
+									)
+								}(),
 							)
 						}(),
 					)
@@ -25177,70 +26728,66 @@ func xanT9cRmapSops(keys any, sops any, rmap any) any {
 
 // Prepare & audit parsed AST forms -> (cons t (vec smap dmap vmap defuns fnmap laws tsigs cg sopmap recursion tmap norm-amap allowed effects)) | (cons nil err)
 func xanPrepareForms(rawForms0 any) any {
+	structForms := xanNormStructForms(rawForms0, nil)
 	return xanLetOk(
-		rawForms(xanT9cDesugar(rawForms0))(),
-		func() any {
-			structForms := xanNormStructForms(rawForms, nil)
-			return xanLetOk(
-				(nforms(func() any { if alTruthy(xanMnormNeededP(structForms, nil)) { return xanMnormEval(structForms, nil) }; return alCons(true, structForms) }()))(
-					flat(xanFlattenModules(nforms)),
-					forms(xanExpandThreadForms(flat)),
-					tav(xanCollectTypeArities(forms, map[any]any{}, map[any]any{}, nil, map[any]any{})),
-					normAmap(xanValidateAndNormAliases(alAt(tav, 2), alAt(tav, 0), alAt(tav, 1))),
-					dv(
-						xanCollectDecls(
-							forms,
-							alAt(tav, 0),
-							normAmap,
-							map[any]any{},
-							nil,
-							map[any]any{},
-							map[any]any{},
-							nil,
-							map[any]any{},
-							nil,
-							map[any]any{},
-							map[any]any{},
-							map[any]any{},
-						),
-					),
+		(nforms(func() any { if alTruthy(xanMnormNeededP(structForms, nil)) { return xanMnormEval(structForms, nil) }; return alCons(true, structForms) }()))(
+			flat(xanFlattenModules(nforms)),
+			threaded(xanExpandThreadForms(flat)),
+			forms(xanT9cDesugar(threaded)),
+			tav(xanCollectTypeArities(forms, map[any]any{}, map[any]any{}, nil, map[any]any{})),
+			normAmap(xanValidateAndNormAliases(alAt(tav, 2), alAt(tav, 0), alAt(tav, 1))),
+			dv(
+				xanCollectDecls(
+					forms,
+					alAt(tav, 0),
+					normAmap,
+					map[any]any{},
+					nil,
+					map[any]any{},
+					map[any]any{},
+					nil,
+					map[any]any{},
+					nil,
+					map[any]any{},
+					map[any]any{},
+					map[any]any{},
 				),
+			),
+		),
+		func() any {
+			tmap := alAt(tav, 0)
+			smap := alAt(dv, 0)
+			snames := alAt(dv, 1)
+			dmap := alAt(dv, 2)
+			vmap := alAt(dv, 3)
+			defuns := alAt(dv, 4)
+			fnmap := alAt(dv, 5)
+			laws := alAt(dv, 6)
+			effects := alAt(dv, 7)
+			allowed := alAt(dv, 8)
+			return xanLetOk(
+				(_a1(xanAuditAllDefuns(defuns, allowed, effects, dmap, smap, vmap, tmap, normAmap)))(_a2(xanAuditAllLaws(laws, allowed, effects, dmap, smap, vmap, map[any]any{}, tmap, normAmap))),
 				func() any {
-					tmap := alAt(tav, 0)
-					smap := alAt(dv, 0)
-					snames := alAt(dv, 1)
-					dmap := alAt(dv, 2)
-					vmap := alAt(dv, 3)
-					defuns := alAt(dv, 4)
-					fnmap := alAt(dv, 5)
-					laws := alAt(dv, 6)
-					effects := alAt(dv, 7)
-					allowed := alAt(dv, 8)
+					cg := xanBuildCg(defuns, fnmap, map[any]any{})
+					recursion := xanCgScanTyped(defuns, cg, map[any]any{})
 					return xanLetOk(
-						(_a1(xanAuditAllDefuns(defuns, allowed, effects, dmap, smap, vmap, tmap, normAmap)))(_a2(xanAuditAllLaws(laws, allowed, effects, dmap, smap, vmap, map[any]any{}, tmap, normAmap))),
-						func() any {
-							cg := xanBuildCg(defuns, fnmap, map[any]any{})
-							recursion := xanCgScanTyped(defuns, cg, map[any]any{})
-							return xanLetOk(
-								(tsigs(xanBuildTsigs(defuns, smap, dmap, recursion, map[any]any{})))(),
-								alCons(true, []any{
-									smap,
-									dmap,
-									vmap,
-									defuns,
-									fnmap,
-									laws,
-									tsigs,
-									cg,
-									xanBuildSopmap(snames, smap, map[any]any{}),
-									recursion,
-									tmap,
-									normAmap,
-									allowed,
-									effects,
-								}),
-							)
-						}(),
+						(tsigs(xanBuildTsigs(defuns, smap, dmap, recursion, map[any]any{})))(),
+						alCons(true, []any{
+							smap,
+							dmap,
+							vmap,
+							defuns,
+							fnmap,
+							laws,
+							tsigs,
+							cg,
+							xanBuildSopmap(snames, smap, map[any]any{}),
+							recursion,
+							tmap,
+							normAmap,
+							allowed,
+							effects,
+						}),
 					)
 				}(),
 			)
@@ -25408,7 +26955,7 @@ func xanVcProveTneDead(st any, id1 any, id2 any, nm any) any {
 func xanVcProveValEq(st any, id1 any, k1 any, id2 any, k2 any, gEq any, smap any, dmap any, nm any, polyOk any, lamDepth any) any {
 	sk1 := xanUnwrapSingleVal(xanStripUtd(k1))
 	sk2 := xanUnwrapSingleVal(xanStripUtd(k2))
-	if (alEq(sk1, alSym("int")) && alEq(sk2, alSym("int"))) {
+	if (alTruthy(xanIntKP(sk1)) && alTruthy(xanIntKP(sk2))) {
 		eqr := xanVcProveIntEq(st, id1, id2, alCat("opt equivalence in ", alStr(nm)))
 		if alTruthy(alHead(eqr)) {
 			return eqr
@@ -25751,7 +27298,7 @@ func xanVcProveDefunEquiv(d1 any, d2 any, sig any, smap any, dmap any, vmap any,
 	fnTps := alAt(d1, 10)
 	fnEps := alAt(d1, 11)
 	polyOk := alAnd(
-		alEq(retK, alSym("int")),
+		xanIntKP(retK),
 		func() any {
 			return alAnd(
 				pairp(body1),
@@ -26178,34 +27725,18 @@ func xanStDirectCg() bool {
 	zeroSum := alCons((0 - big), alTail(h2))
 	hyps := []any{h1, xanLinConst(0), h2}
 	cert := xanSQuickCg(hyps)
-	return alAnd(
-		(!(cert == nil)),
-		func() any {
-			return alAnd(
-				xanKCheckRefutation(hyps, nil, nil, map[any]any{}, cert, 0),
-				func() any {
-					return alAnd(
-						(xanSQuickCg([]any{h1, zeroSum}) == nil),
-						func() any {
-							return alAnd(
-								(!(alTruthy(xanKCheckRefutation([]any{h1, xanLinConst(0), zeroSum}, nil, nil, map[any]any{}, cert, 0)))),
-								func() any {
-									return xanKCheckRefutation(
-										[]any{xanLinConst(big)},
-										nil,
-										nil,
-										map[any]any{},
-										xanSQuickCg([]any{xanLinConst(big)}),
-										0,
-									)
-								},
-							)
-						},
-					)
-				},
-			)
-		},
-	)
+	return ((!(cert == nil)) &&
+		alTruthy(xanKCheckRefutation(hyps, nil, nil, map[any]any{}, cert, 0)) &&
+		(xanSQuickCg([]any{h1, zeroSum}) == nil) &&
+		(!(alTruthy(xanKCheckRefutation([]any{h1, xanLinConst(0), zeroSum}, nil, nil, map[any]any{}, cert, 0)))) &&
+		alTruthy(xanKCheckRefutation(
+			[]any{xanLinConst(big)},
+			nil,
+			nil,
+			map[any]any{},
+			xanSQuickCg([]any{xanLinConst(big)}),
+			0,
+		)))
 }
 
 // Reference direction dedup with exact structural map keys: the specification `xan-s-dedup-active` must match.
@@ -26359,167 +27890,55 @@ func xanStSolverKeys() bool {
 	row := alCons(0, alCons(1, []any{alCons(0, 2), alCons(1, 2)}))
 	n0 := xanSGcdNormLoop([]any{row}, map[any]any{}, 1, nil, nil, 0)
 	n1 := xanSGcdNormLoop([]any{row}, map[any]any{}, 1, nil, nil, 1)
-	return alAnd(
-		alEqual(xanSFindEqPairs([]any{pos, neg}, mx), []any{alCons(neg, pos)}),
-		func() any {
-			return alAnd(
-				(xanSFindEqPairs([]any{pos, loose}, mx) == nil),
-				func() any {
-					return alAnd(
-						(xanSCsHash(unit, mx, 0) == nil),
-						func() any {
-							return alAnd(
-								(xanSCsHash(nonunit, mx, 0) == nil),
-								func() any {
-									return alAnd(
-										(xanSCsHash(wide, mx, 0) == nil),
-										func() any {
-											return alAnd(
-												numberp(xanSCsHash(edge, mx, 0)),
-												func() any {
-													return alAnd(
-														numberp(hm),
-														func() any {
-															return alAnd(
-																alEq(xanSCsHash(xanLinNegCoeffs(mixed, nil), mx, 0), alWrap((0 - hm))),
-																func() any {
-																	return alAnd(
-																		alEq(xanSCsHash(mixed, xanSMakeMixes(0), 0), hm),
-																		func() any {
-																			return alAnd(
-																				(!(alEq(xanSCsHash(same, mx, 0), hm))),
-																				func() any {
-																					return alAnd(
-																						xanSCsNegP(mixed, xanLinNegCoeffs(mixed, nil)),
-																						func() any {
-																							return alAnd(
-																								(!(alTruthy(xanSCsNegP(mixed, same)))),
-																								func() any {
-																									return alAnd(
-																										(!(alTruthy(xanSCsEqP(mixed, []any{alCons(0, -1)})))),
-																										func() any {
-																											return alAnd(
-																												alEq(xanSTableSize(4, 8), 8),
-																												func() any {
-																													return alAnd(
-																														alEq(xanSTableSize(5, 8), 16),
-																														func() any {
-																															return alAnd(
-																																alEqual(xanSDedupActive(nil, mx), alCons(nil, nil)),
-																																func() any {
-																																	return alAnd(
-																																		alEqual(xanSDedupActive([]any{bp, bq}, mx), alCons(alCons(bq, bp), nil)),
-																																		func() any {
-																																			return alAnd(
-																																				alEqual(xanSDedupActive([]any{ra, rb, rc}, mx), alCons(nil, []any{rc, rb})),
-																																				func() any {
-																																					return alAnd(
-																																						alEqual(xanSDedupActive([]any{ra, rn}, mx), alCons(alCons(rn, ra), nil)),
-																																						func() any {
-																																							return alAnd(
-																																								alEq(xanSCountSignsFused(
-																																									[]any{
-																																										ra,
-																																										rb,
-																																										alCons(8, alCons(0, []any{alCons(9, 1)})),
-																																										alCons(9, alCons(0, []any{alCons(9, -1)})),
-																																									},
-																																									nil,
-																																									i64VecMake(3, 0),
-																																									map[any]any{},
-																																									nil,
-																																								), 0),
-																																								func() any {
-																																									return alAnd(
-																																										alEq(xanSCountSignsFused(
-																																											[]any{
-																																												alCons(8, alCons(0, []any{alCons(1, 1), alCons(9, 1)})),
-																																												alCons(9, alCons(0, []any{alCons(1, -1), alCons(9, 1)})),
-																																											},
-																																											nil,
-																																											i64VecMake(3, 0),
-																																											map[any]any{},
-																																											nil,
-																																										), 9),
-																																										func() any {
-																																											return alAnd(
-																																												xanStDedupMatchesRef(12345, 64),
-																																												func() any {
-																																													return alAnd(
-																																														alEqual(alAt(n0, 3), []any{[]any{alSym("div"), 0, 2}}),
-																																														func() any {
-																																															return alAnd(
-																																																alEqual(alAt(n0, 4), []any{alCons(1, alCons(1, []any{alCons(0, 1), alCons(1, 1)}))}),
-																																																func() any {
-																																																	return alAnd(
-																																																		alEq(alAt(n1, 2), 1),
-																																																		func() any {
-																																																			return alAnd(
-																																																				alEqual(alAt(n1, 4), []any{row}),
-																																																				func() any {
-																																																					return alAnd(
-																																																						alEq(alHead(first), 1),
-																																																						func() any {
-																																																							return alAnd(
-																																																								xanKCheckRefutation(hyps, nil, nil, map[any]any{}, []any{alSym("cg"), nil, alHead(first)}, 0),
-																																																								func() any {
-																																																									return xanStDirectCg()
-																																																								},
-																																																							)
-																																																						},
-																																																					)
-																																																				},
-																																																			)
-																																																		},
-																																																	)
-																																																},
-																																															)
-																																														},
-																																													)
-																																												},
-																																											)
-																																										},
-																																									)
-																																								},
-																																							)
-																																						},
-																																					)
-																																				},
-																																			)
-																																		},
-																																	)
-																																},
-																															)
-																														},
-																													)
-																												},
-																											)
-																										},
-																									)
-																								},
-																							)
-																						},
-																					)
-																				},
-																			)
-																		},
-																	)
-																},
-															)
-														},
-													)
-												},
-											)
-										},
-									)
-								},
-							)
-						},
-					)
-				},
-			)
-		},
-	)
+	return (alEqual(xanSFindEqPairs([]any{pos, neg}, mx), []any{alCons(neg, pos)}) &&
+		(xanSFindEqPairs([]any{pos, loose}, mx) == nil) &&
+		(xanSCsHash(unit, mx, 0) == nil) &&
+		(xanSCsHash(nonunit, mx, 0) == nil) &&
+		(xanSCsHash(wide, mx, 0) == nil) &&
+		numberp(xanSCsHash(edge, mx, 0)) &&
+		numberp(hm) &&
+		alEq(xanSCsHash(xanLinNegCoeffs(mixed, nil), mx, 0), alWrap((0 - hm))) &&
+		alEq(xanSCsHash(mixed, xanSMakeMixes(0), 0), hm) &&
+		(!(alEq(xanSCsHash(same, mx, 0), hm))) &&
+		alTruthy(xanSCsNegP(mixed, xanLinNegCoeffs(mixed, nil))) &&
+		(!(alTruthy(xanSCsNegP(mixed, same)))) &&
+		(!(alTruthy(xanSCsEqP(mixed, []any{alCons(0, -1)})))) &&
+		alEq(xanSTableSize(4, 8), 8) &&
+		alEq(xanSTableSize(5, 8), 16) &&
+		alEqual(xanSDedupActive(nil, mx), alCons(nil, nil)) &&
+		alEqual(xanSDedupActive([]any{bp, bq}, mx), alCons(alCons(bq, bp), nil)) &&
+		alEqual(xanSDedupActive([]any{ra, rb, rc}, mx), alCons(nil, []any{rc, rb})) &&
+		alEqual(xanSDedupActive([]any{ra, rn}, mx), alCons(alCons(rn, ra), nil)) &&
+		alEq(xanSCountSignsFused(
+			[]any{
+				ra,
+				rb,
+				alCons(8, alCons(0, []any{alCons(9, 1)})),
+				alCons(9, alCons(0, []any{alCons(9, -1)})),
+			},
+			nil,
+			i64VecMake(3, 0),
+			map[any]any{},
+			nil,
+		), 0) &&
+		alEq(xanSCountSignsFused(
+			[]any{
+				alCons(8, alCons(0, []any{alCons(1, 1), alCons(9, 1)})),
+				alCons(9, alCons(0, []any{alCons(1, -1), alCons(9, 1)})),
+			},
+			nil,
+			i64VecMake(3, 0),
+			map[any]any{},
+			nil,
+		), 9) &&
+		alTruthy(xanStDedupMatchesRef(12345, 64)) &&
+		alEqual(alAt(n0, 3), []any{[]any{alSym("div"), 0, 2}}) &&
+		alEqual(alAt(n0, 4), []any{alCons(1, alCons(1, []any{alCons(0, 1), alCons(1, 1)}))}) &&
+		alEq(alAt(n1, 2), 1) &&
+		alEqual(alAt(n1, 4), []any{row}) &&
+		alEq(alHead(first), 1) &&
+		alTruthy(xanKCheckRefutation(hyps, nil, nil, map[any]any{}, []any{alSym("cg"), nil, alHead(first)}, 0)) &&
+		alTruthy(xanStDirectCg()))
 }
 
 // Test 1: Independent Kernel Forgery Rejection (direct attacks on xan-k-check-*)
@@ -27824,7 +29243,7 @@ func xanStW8BugFixes() any {
 // Test 18: Wave-T9A (pid M), (or T1 T2 ...) unions + flow-sensitive narrowing, and &rest (xs (list T)) validation.
 // !caps: (!io !try)
 func xanStT9aUnionsPidRest() any {
-	okSrc := alCat("(type IntPid (pid i64))\n", "(type (BoxPid m) (pid m))\n", "(struct Worker (w (pid i64)) (id i64))\n", "(data Target (TNone) (TWorker (wp (pid i64))))\n", "(def pid-id ((p (pid i64))) -> IntPid p)\n", "(def pid-opt ((p (? (pid i64)))) -> (? (pid i64)) (if (null p) nil p))\n", "(def pid-union-msg ((p (pid (or i64 str)))) -> (pid (or str i64)) p)\n", "(def pid-list-msg ((p (pid (list i64)))) -> (pid (list i64)) p)\n", "(def (pid-poly m) ((p (pid m))) -> (BoxPid m) p)\n", "(def pid-let-bind ((p (pid i64))) -> (pid i64)\n", "  (let (((q (pid i64)) p))\n", "    (bind ((r (pid i64)) (n i64)) (values q 1) r)))\n", "(def pid-lam () -> (fn ((pid i64)) (pid i64))\n", "  (lambda ((p (pid i64))) -> (pid i64) p))\n", "(def pid-struct ((p (pid i64))) -> i64\n", "  (ensures (= result 7))\n", "  (let ((wk (make-worker p 7))) (worker-id wk)))\n", "(def pid-data ((tgt Target)) -> i64\n", "  (match tgt (TNone 0) ((TWorker p) 1)))\n", "(def pid-narrow ((x (or (pid i64) i64))) -> i64\n", "  (if (pidp x) 1 (if (and (>= x 0) (< x 100)) (+ x 1) 0)))\n", "(def pid-opt-narrow ((x (? (pid i64)))) -> i64\n", "  (if (pidp x) 1 (if (null x) 0 (/ 1 0))))\n", "(type Atom (or i64 str sym))\n", "(type (Either a b) (or a b))\n", "(type (Maybe a) (or a nil))\n", "(type FlatU (or i64 (or str sym)))\n", "(type CollI (or i64 i64))\n", "(type CollInt (or i64 int))\n", "(struct Cell (v (or i64 str)))\n", "(data UBox (UVal (v (or i64 str))))\n", "(def u-from-int ((n i64)) -> (or i64 str) n)\n", "(def u-from-str ((s str)) -> (or i64 str) s)\n", "(def u-reorder ((x (or i64 str))) -> (or str i64) x)\n", "(def u-flat ((x FlatU)) -> Atom x)\n", "(def u-widen ((x (or i64 str))) -> Atom x)\n", "(def u-collapse-i ((x CollI) (y CollInt)) -> i64\n", "  (requires (and (>= x 0) (< x 100) (>= y 0) (< y 100)))\n", "  (ensures (= result (+ x y)))\n", "  (+ x y))\n", "(def u-maybe-opt ((x (Maybe i64))) -> (? i64) x)\n", "(def u-opt-maybe ((x (? i64))) -> (or nil i64) x)\n", "(def u-opt-union ((x (or (? i64) str))) -> (? (or i64 str)) x)\n", "(def u-nil-union ((x (or i64 str nil))) -> (or (? i64) str) x)\n", "(def u-let-bind ((x (or i64 str))) -> (or i64 str)\n", "  (let (((y (or i64 str)) x))\n", "    (bind ((z (or i64 str)) (k i64)) (values y 1) z)))\n", "(def u-lam () -> (fn ((or i64 str)) i64)\n", "  (lambda ((x (or i64 str))) -> i64 (if (stringp x) (len x) 0)))\n", "(def u-struct-data ((x (or i64 str))) -> i64\n", "  (let ((c (make-cell x)) (b (UVal x)))\n", "    (match b ((UVal v) 1))))\n", "(def n-if-num ((x (or i64 str))) -> i64\n", "  (ensures (>= result 0))\n", "  (if (numberp x)\n", "    (if (and (>= x 0) (< x 100)) (+ x 1) 0)\n", "    (len x)))\n", "(def n-if-str ((x (or i64 str))) -> i64\n", "  (ensures (>= result 0))\n", "  (if (stringp x)\n", "    (len x)\n", "    (if (and (>= x 0) (< x 100)) (+ x 1) 0)))\n", "(def n-if-not ((x (or i64 str))) -> i64\n", "  (if (not (numberp x)) (len x) (if (and (>= x 0) (< x 100)) (+ x 1) 0)))\n", "(def n-if-sym ((x (or i64 sym))) -> i64\n", "  (if (symbolp x)\n", "    (if (eq x 'ok) 1 2)\n", "    (if (and (>= x 0) (< x 100)) (+ x 1) 0)))\n", "(def n-cond-tri ((x Atom)) -> i64\n", "  (ensures (>= result 0))\n", "  (cond\n", "    ((numberp x) (if (and (>= x 0) (< x 100)) (+ x 1) 0))\n", "    ((stringp x) (len x))\n", "    ((symbolp x) (if (eq x 'a) 1 2))\n", "    (t (/ 1 0))))\n", "(def n-and-chain ((x Atom)) -> bool\n", "  (and (not (stringp x)) (not (symbolp x)) (> x 0)))\n", "(def n-or-demorgan ((x Atom)) -> bool\n", "  (or (stringp x) (symbolp x) (> x 0)))\n", "(def n-or-not ((x (or i64 str))) -> bool\n", "  (or (not (numberp x)) (> x 0)))\n", "(def n-opt-union-null ((x (or i64 str nil))) -> i64\n", "  (ensures (>= result 0))\n", "  (if (null x)\n", "    0\n", "    (if (numberp x) (if (and (>= x 0) (< x 100)) (+ x 1) 0) (len x))))\n", "(def n-opt-union-direct ((x (or i64 str nil))) -> i64\n", "  (ensures (>= result 0))\n", "  (cond\n", "    ((numberp x) 1)\n", "    ((stringp x) (len x))\n", "    ((null x) 0)\n", "    (t (/ 1 0))))\n", "(def n-pair-int ((x (or (pair i64 str) i64))) -> i64\n", "  (if (pairp x) 1 (if (and (>= x 0) (< x 100)) (+ x 1) 0)))\n", "(def n-list-str ((x (or (list i64) str))) -> i64\n", "  (ensures (>= result 0))\n", "  (if (pairp x) (len x) (if (stringp x) (len x) (len x))))\n", "(def n-vec-int ((x (or (vec i64) i64))) -> i64\n", "  (ensures (>= result 0))\n", "  (if (vecp x) (vec-len x) (if (and (>= x 0) (< x 100)) (+ x 1) 0)))\n", "(def n-i64vec-int ((x (or i64-vec i64))) -> i64\n", "  (ensures (>= result 0))\n", "  (if (i64-vecp x) (i64-vec-len x) (if (and (>= x 0) (< x 100)) (+ x 1) 0)))\n", "(def n-req-narrow ((x (or i64 str))) -> i64\n", "  (requires (and (numberp x) (>= x 0) (< x 100)))\n", "  (ensures (= result (+ x 1)))\n", "  (+ x 1))\n", "(def n-either ((x (Either i64 str))) -> i64\n", "  (if (numberp x) (if (and (>= x 0) (< x 100)) (+ x 1) 0) (len x)))\n", "(type IntList (list i64))\n", "(def rest-typed ((tag str) &rest (xs (list i64))) -> i64 !io (print tag) 0)\n", "(def rest-only (&rest (xs (list str))) -> i64 !io 0)\n", "(def rest-alias ((a i64) &rest (xs IntList)) -> i64 !io a)\n", "(def rest-bare-list (&rest (xs list)) -> i64 !io 0)\n", "(def rest-untyped (a &rest xs) !io a)\n", "(def rest-lam-eff () -> i64 !io\n", "  (let ((f (lambda ((a i64) &rest (xs (list str))) -> i64 a))) 0))\n", "(def rest-syn-or (&rest (xs (or (list i64) (list int)))) -> i64 !io 0)\n", "(def (pid-eff-or !e) ((p (pid (or (fn (i64) i64 !e) i64)))) -> (pid (or (fn (i64) i64 !e) i64)) !e p)\n", "(def (list-eff-or !e) ((xs (list (or (fn (i64) i64 !e) i64)))) -> (list (or (fn (i64) i64 !e) i64)) xs)\n", "(module t9am\n", "  (export Msg MsgPid MBox handle-msg log-msgs box-or pid-ref-or)\n", "  (type Msg (or i64 str))\n", "  (type MsgPid (pid Msg))\n", "  (struct (MBox a) (v a))\n", "  (def m-ok () -> bool t)\n", "  (def box-or ((msg (MBox (or Msg str)))) -> (MBox (or Msg str)) msg)\n", "  (def pid-ref-or ((p pid)) -> (pid (or (m-ok) (= 1 1))) p)\n", "  (def handle-msg ((m Msg)) -> i64\n", "    (ensures (>= result 0))\n", "    (if (stringp m) (len m) (if (and (>= m 0) (< m 100)) (+ m 1) 0)))\n", "  (def log-msgs ((p MsgPid) &rest (ms (list Msg))) -> i64 !io 0))\n", "(import t9am :as m9)\n", "(def use-m9 ((m m9/Msg) (p m9/MsgPid)) -> i64\n", "  (ensures (>= result 0))\n", "  (m9/handle-msg m))\n")
+	okSrc := alCat("(type IntPid (pid i64))\n", "(type (BoxPid m) (pid m))\n", "(struct Worker (w (pid i64)) (id i64))\n", "(data Target (TNone) (TWorker (wp (pid i64))))\n", "(def pid-id ((p (pid i64))) -> IntPid p)\n", "(def pid-opt ((p (? (pid i64)))) -> (? (pid i64)) (if (null p) nil p))\n", "(def pid-union-msg ((p (pid (or i64 str)))) -> (pid (or str i64)) p)\n", "(def pid-list-msg ((p (pid (list i64)))) -> (pid (list i64)) p)\n", "(def (pid-poly m) ((p (pid m))) -> (BoxPid m) p)\n", "(def pid-let-bind ((p (pid i64))) -> (pid i64)\n", "  (let (((q (pid i64)) p))\n", "    (bind ((r (pid i64)) (n i64)) (values q 1) r)))\n", "(def pid-lam () -> (fn ((pid i64)) (pid i64))\n", "  (lambda ((p (pid i64))) -> (pid i64) p))\n", "(def pid-struct ((p (pid i64))) -> i64\n", "  (ensures (= result 7))\n", "  (let ((wk (make-worker p 7))) (worker-id wk)))\n", "(def pid-data ((tgt Target)) -> i64\n", "  (match tgt (TNone 0) ((TWorker p) 1)))\n", "(def pid-narrow ((x (or (pid i64) i64))) -> i64\n", "  (if (pidp x) 1 (if (and (>= x 0) (< x 100)) (+ x 1) 0)))\n", "(def pid-opt-narrow ((x (? (pid i64)))) -> i64\n", "  (if (pidp x) 1 (if (null x) 0 (/ 1 0))))\n", "(type Atom (or i64 str sym))\n", "(type (Either a b) (or a b))\n", "(type (Maybe a) (or a nil))\n", "(type FlatU (or i64 (or str sym)))\n", "(type CollI (or i64 i64))\n", "(type CollInt (or i64 fixnum))\n", "(struct Cell (v (or i64 str)))\n", "(data UBox (UVal (v (or i64 str))))\n", "(def u-from-int ((n i64)) -> (or i64 str) n)\n", "(def u-from-str ((s str)) -> (or i64 str) s)\n", "(def u-reorder ((x (or i64 str))) -> (or str i64) x)\n", "(def u-flat ((x FlatU)) -> Atom x)\n", "(def u-widen ((x (or i64 str))) -> Atom x)\n", "(def u-collapse-i ((x CollI) (y CollInt)) -> i64\n", "  (requires (and (>= x 0) (< x 100) (>= y 0) (< y 100)))\n", "  (ensures (= result (+ x y)))\n", "  (+ x y))\n", "(def u-maybe-opt ((x (Maybe i64))) -> (? i64) x)\n", "(def u-opt-maybe ((x (? i64))) -> (or nil i64) x)\n", "(def u-opt-union ((x (or (? i64) str))) -> (? (or i64 str)) x)\n", "(def u-nil-union ((x (or i64 str nil))) -> (or (? i64) str) x)\n", "(def u-let-bind ((x (or i64 str))) -> (or i64 str)\n", "  (let (((y (or i64 str)) x))\n", "    (bind ((z (or i64 str)) (k i64)) (values y 1) z)))\n", "(def u-lam () -> (fn ((or i64 str)) i64)\n", "  (lambda ((x (or i64 str))) -> i64 (if (stringp x) (len x) 0)))\n", "(def u-struct-data ((x (or i64 str))) -> i64\n", "  (let ((c (make-cell x)) (b (UVal x)))\n", "    (match b ((UVal v) 1))))\n", "(def n-if-num ((x (or i64 str))) -> i64\n", "  (ensures (>= result 0))\n", "  (if (numberp x)\n", "    (if (and (>= x 0) (< x 100)) (+ x 1) 0)\n", "    (len x)))\n", "(def n-if-str ((x (or i64 str))) -> i64\n", "  (ensures (>= result 0))\n", "  (if (stringp x)\n", "    (len x)\n", "    (if (and (>= x 0) (< x 100)) (+ x 1) 0)))\n", "(def n-if-not ((x (or i64 str))) -> i64\n", "  (if (not (numberp x)) (len x) (if (and (>= x 0) (< x 100)) (+ x 1) 0)))\n", "(def n-if-sym ((x (or i64 sym))) -> i64\n", "  (if (symbolp x)\n", "    (if (eq x 'ok) 1 2)\n", "    (if (and (>= x 0) (< x 100)) (+ x 1) 0)))\n", "(def n-cond-tri ((x Atom)) -> i64\n", "  (ensures (>= result 0))\n", "  (cond\n", "    ((numberp x) (if (and (>= x 0) (< x 100)) (+ x 1) 0))\n", "    ((stringp x) (len x))\n", "    ((symbolp x) (if (eq x 'a) 1 2))\n", "    (t (/ 1 0))))\n", "(def n-and-chain ((x Atom)) -> bool\n", "  (and (not (stringp x)) (not (symbolp x)) (> x 0)))\n", "(def n-or-demorgan ((x Atom)) -> bool\n", "  (or (stringp x) (symbolp x) (> x 0)))\n", "(def n-or-not ((x (or i64 str))) -> bool\n", "  (or (not (numberp x)) (> x 0)))\n", "(def n-opt-union-null ((x (or i64 str nil))) -> i64\n", "  (ensures (>= result 0))\n", "  (if (null x)\n", "    0\n", "    (if (numberp x) (if (and (>= x 0) (< x 100)) (+ x 1) 0) (len x))))\n", "(def n-opt-union-direct ((x (or i64 str nil))) -> i64\n", "  (ensures (>= result 0))\n", "  (cond\n", "    ((numberp x) 1)\n", "    ((stringp x) (len x))\n", "    ((null x) 0)\n", "    (t (/ 1 0))))\n", "(def n-pair-int ((x (or (pair i64 str) i64))) -> i64\n", "  (if (pairp x) 1 (if (and (>= x 0) (< x 100)) (+ x 1) 0)))\n", "(def n-list-str ((x (or (list i64) str))) -> i64\n", "  (ensures (>= result 0))\n", "  (if (pairp x) (len x) (if (stringp x) (len x) (len x))))\n", "(def n-vec-int ((x (or (vec i64) i64))) -> i64\n", "  (ensures (>= result 0))\n", "  (if (vecp x) (vec-len x) (if (and (>= x 0) (< x 100)) (+ x 1) 0)))\n", "(def n-i64vec-int ((x (or i64-vec i64))) -> i64\n", "  (ensures (>= result 0))\n", "  (if (i64-vecp x) (i64-vec-len x) (if (and (>= x 0) (< x 100)) (+ x 1) 0)))\n", "(def n-req-narrow ((x (or i64 str))) -> i64\n", "  (requires (and (numberp x) (>= x 0) (< x 100)))\n", "  (ensures (= result (+ x 1)))\n", "  (+ x 1))\n", "(def n-either ((x (Either i64 str))) -> i64\n", "  (if (numberp x) (if (and (>= x 0) (< x 100)) (+ x 1) 0) (len x)))\n", "(type IntList (list i64))\n", "(def rest-typed ((tag str) &rest (xs (list i64))) -> i64 !io (print tag) 0)\n", "(def rest-only (&rest (xs (list str))) -> i64 !io 0)\n", "(def rest-alias ((a i64) &rest (xs IntList)) -> i64 !io a)\n", "(def rest-bare-list (&rest (xs list)) -> i64 !io 0)\n", "(def rest-untyped (a &rest xs) !io a)\n", "(def rest-lam-eff () -> i64 !io\n", "  (let ((f (lambda ((a i64) &rest (xs (list str))) -> i64 a))) 0))\n", "(def rest-syn-or (&rest (xs (or (list i64) (list fixnum)))) -> i64 !io 0)\n", "(def (pid-eff-or !e) ((p (pid (or (fn (i64) i64 !e) i64)))) -> (pid (or (fn (i64) i64 !e) i64)) !e p)\n", "(def (list-eff-or !e) ((xs (list (or (fn (i64) i64 !e) i64)))) -> (list (or (fn (i64) i64 !e) i64)) xs)\n", "(module t9am\n", "  (export Msg MsgPid MBox handle-msg log-msgs box-or pid-ref-or)\n", "  (type Msg (or i64 str))\n", "  (type MsgPid (pid Msg))\n", "  (struct (MBox a) (v a))\n", "  (def m-ok () -> bool t)\n", "  (def box-or ((msg (MBox (or Msg str)))) -> (MBox (or Msg str)) msg)\n", "  (def pid-ref-or ((p pid)) -> (pid (or (m-ok) (= 1 1))) p)\n", "  (def handle-msg ((m Msg)) -> i64\n", "    (ensures (>= result 0))\n", "    (if (stringp m) (len m) (if (and (>= m 0) (< m 100)) (+ m 1) 0)))\n", "  (def log-msgs ((p MsgPid) &rest (ms (list Msg))) -> i64 !io 0))\n", "(import t9am :as m9)\n", "(def use-m9 ((m m9/Msg) (p m9/MsgPid)) -> i64\n", "  (ensures (>= result 0))\n", "  (m9/handle-msg m))\n")
 	okR := xanVerifySource(okSrc)
 	badSrcs := []any{
 		"(def bad ((p (pid))) -> i64 0)",
@@ -27904,7 +29323,7 @@ func xanStT9aUnionsPidRest() any {
 		alCons("(def f ((x (or i64 nil))) -> (or nil i64) (if (null x) nil x))", "(def f ((x (? i64))) -> (? i64) (if (null x) nil x))"),
 		alCons("(def f ((x (or i64 i64))) -> i64 (requires (and (>= x 0) (< x 100))) (+ x 0))", "(def f ((x i64)) -> i64 (requires (and (>= x 0) (< x 100))) x)"),
 		alCons("(def f ((x (or i64 str))) -> i64 (if (numberp x) (fx+ x 0) (len x)))", "(def f ((x (or i64 str))) -> i64 (if (stringp x) (len x) x))"),
-		alCons("(def f ((x (or i64 int))) -> i64 x)", "(def f ((x i64)) -> i64 x)"),
+		alCons("(def f ((x (or i64 fixnum))) -> i64 x)", "(def f ((x i64)) -> i64 x)"),
 	}
 	eqBad := []any{
 		alCons("(def f ((x (or i64 str))) -> (or i64 str) x)", "(def f ((x (or i64 sym))) -> (or i64 sym) x)"),
@@ -28205,8 +29624,8 @@ func xanStT9cTraitsConstrainedGenerics() any {
 		alCat(ord, ordImpl, "(def __xat_impl_ord_i64_cmp ((x i64) (y i64)) -> i64 0)"),
 		alCat(ord, ordImpl, "(def h ((__xat_x i64)) -> i64 __xat_x)"),
 		alCat(ord, ordImpl, "(def (mx (a Ord)) ((x a) (y a)) -> a (if (>= (cmp x y) 0) x y))", " (def h ((x i64)) -> i64 (mx__xat_i64 x x))"),
-		alCat("(module m (export f) ", ord, " (def f ((x i64)) -> i64 x))"),
-		alCat(ord, ordImpl, "(module m (export g) (def g ((x i64)) -> i64 (cmp x x)))"),
+		alCat("(module m (export f) ", ord, ordImpl, " (def f ((x i64)) -> i64 (cmp x x)))", " (module n (export g) (def g ((x i64)) -> i64 (cmp x x)))"),
+		alCat("(module m (export f)", " (trait (Ord a) (cmp ((x a) (y a)) -> i64) (eqp ((x a) (y a)) -> bool))", " (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0))", " (def f ((x i64)) -> i64 (cmp x x)))"),
 	}
 	badR := xanStAllRejected(badSrcs, 0)
 	eqGood := []any{
@@ -28998,10 +30417,255 @@ func xanStR34ContractEquiv() any {
 	)
 }
 
-// Execute all 25 built-in self-test suites (kernel forgeries, contracts, ADTs, modules, gaps, hardening, equiv, reader, CG,
+// Test 26 (Wave-T11): the exact unbounded `int`, the numeric `num` union, module-scoped traits and impls,
+// and traits v2 (`:super` supertraits, default methods and parameterized impls monomorphized on demand).
+// Every positive carries real kernel certificates,
+// every negative fails closed for its own stated reason, and the equivalence checker still sees through the
+// lowered impls. The headline obligations are that `int` carries no fix61 range (so `fx` ops on one are
+// refused and a 2^62 literal is a fine `int` but never an `i64`), that nothing narrows back out of `int` or
+// `num` without a proof, and that a module's trait is private unless the module exports it.
+// !caps: (!io !try)
+func xanStT11IntNumModtraitsV2() any {
+	eqtr := alCat("(trait (Eqv a) (eqp ((x a) (y a)) -> bool))", " (impl (Eqv i64) (def eqp ((x i64) (y i64)) -> bool (= x y)))")
+	ordtr := alCat("(trait (Ordr a) :super (Eqv a)", " (cmp ((x a) (y a)) -> i64 (ensures (and (>= result -1) (<= result 1))))", " (def le ((x a) (y a)) -> bool (<= (cmp x y) 0)))")
+	ordim := alCat("(impl (Ordr i64)", " (def cmp ((x i64) (y i64)) -> i64 (cond ((fx< x y) -1) ((fx> x y) 1) (t 0))))")
+	modtr := alCat("(module m (export f)", " (trait (Ordr a) (cmp ((x a) (y a)) -> i64))", " (impl (Ordr i64) (def cmp ((x i64) (y i64)) -> i64 0))", " (def f ((x i64)) -> i64 (cmp x x)))")
+	ptr := alCat("(trait (Ordr a) (cmp ((x a) (y a)) -> i64))", " (impl (Ordr i64) (def cmp ((x i64) (y i64)) -> i64 0))")
+	pim := alCat(" (impl ((a Ordr)) (Ordr (list a))", "  (def cmp ((x (list a)) (y (list a))) -> i64 (if (null x) 0 1)))")
+	deepty := "(list (list (list (list (list (list (list (list (list (list (list (list (list (list (list (list (list (list i64))))))))))))))))))"
+	good := append(
+		xanStT11GoodCore(eqtr, ordtr, ordim, modtr, ptr, pim),
+		xanStT11GoodContainers(eqtr, ptr, pim),
+	)
+	bad := append(xanStT11BadCore(eqtr, ordtr, modtr, ptr, pim, deepty), xanStT11BadRedteam(ptr, pim))
+	gr := xanStAllRejectedNot(good, 0)
+	br := xanStAllRejected(bad, 0)
+	cnt := xanVerifySource(alCat(eqtr, ordtr, ordim, " (def (same (a Ordr)) ((x a) (y a)) -> bool (eqp x y))", " (def usesame ((p i64)) -> bool (same p p))", " (def usele ((p i64) (q i64)) -> bool (le p q))"))
+	eq1 := xanVerifyOptEquiv("(def f ((x int)) -> int (+ x 0))", "(def f ((x int)) -> int x)")
+	eq2 := xanVerifyOptEquiv(
+		alCat(modtr, " (import m) (def h ((p i64)) -> i64 (+ (m/f p) 0))"),
+		alCat(modtr, " (import m) (def h ((p i64)) -> i64 (m/f p))"),
+	)
+	eq3 := xanVerifyOptEquiv(
+		alCat(eqtr, ordtr, ordim, " (def h ((p i64) (q i64)) -> bool (le p q))"),
+		alCat(eqtr, ordtr, ordim, " (def h ((p i64) (q i64)) -> bool (le p q))"),
+	)
+	eqb1 := xanVerifyOptEquiv("(def f ((x int)) -> int (+ x 0))", "(def f ((x int)) -> int (+ x 1))")
+	eqb2 := xanVerifyOptEquiv(
+		alCat(eqtr, ordtr, ordim, " (def h ((p i64) (q i64)) -> bool (le p q))"),
+		alCat(eqtr, "(trait (Ordr a) :super (Eqv a)", " (cmp ((x a) (y a)) -> i64 (ensures (and (>= result -1) (<= result 1))))", " (def le ((x a) (y a)) -> bool (< (cmp x y) 0)))", ordim, " (def h ((p i64) (q i64)) -> bool (le p q))"),
+	)
+	eqb3 := xanVerifyOptEquiv(
+		alCat(modtr, " (import m) (def h ((p i64)) -> i64 (m/f p))"),
+		alCat("(module m (export f)", " (trait (Ordr a) (cmp ((x a) (y a)) -> i64))", " (impl (Ordr i64) (def cmp ((x i64) (y i64)) -> i64 1))", " (def f ((x i64)) -> i64 (cmp x x)))", " (import m) (def h ((p i64)) -> i64 (m/f p))"),
+	)
+	ok := alAnd(
+		alHead(gr),
+		func() any {
+			return alAnd(
+				alHead(br),
+				func() any {
+					return alAnd(
+						alHead(cnt),
+						func() any {
+							return alAnd(
+								alHead(eq1),
+								func() any {
+									return alAnd(
+										alHead(eq2),
+										func() any {
+											return alAnd(
+												alHead(eq3),
+												func() any {
+													return ((alHead(eqb1) == nil) && (alHead(eqb2) == nil) && (alHead(eqb3) == nil))
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+	return xanStReport(
+		"t11-int-num-modtraits-v2",
+		ok,
+		func() any {
+			if (!alTruthy(alHead(gr))) {
+				return alCat("positive suite failed: ", alStr(alTail(gr)))
+			} else if (!alTruthy(alHead(br))) {
+				return alCat("negative suite failed: ", alStr(alTail(br)))
+			} else if (!alTruthy(alHead(cnt))) {
+				return alCat("counted positive failed: ", alStr(alTail(cnt)))
+			} else if (!alTruthy(alHead(eq1))) {
+				return alCat("int equivalence failed: ", alStr(alTail(eq1)))
+			} else if (!alTruthy(alHead(eq2))) {
+				return alCat("module-trait equivalence failed: ", alStr(alTail(eq2)))
+			} else if (!alTruthy(alHead(eq3))) {
+				return alCat("default-method equivalence failed: ", alStr(alTail(eq3)))
+			} else if alTruthy(alHead(eqb1)) {
+				return "a drifted exact-int body was accepted as equivalent"
+			} else if alTruthy(alHead(eqb2)) {
+				return "a drifted default-method body was accepted as equivalent"
+			} else if alTruthy(alHead(eqb3)) {
+				return "a drifted module impl was accepted as equivalent"
+			} else {
+				return alCat("positive=", alStr(alTail(gr)), " rejected=", alStr(alTail(br)), "/", alStr(alTail(br)), " defuns=", alStr(alAt(alTail(cnt), 0)), " vcs=", alStr(alAt(alTail(cnt), 3)), " kernel_certs=", alStr(alAt(alTail(cnt), 4)), " equiv_valid=3/3 equiv_bad_rejected=3/3")
+			}
+		}(),
+	)
+}
+
+// Wave-T11 positives, part 1: exact `int` arithmetic and widening, traits at `int`, module-scoped traits and
+// impls, `:super` bounds, default methods, and the first parameterized-impl monomorphizations.
+// local
+func xanStT11GoodCore(eqtr any, ordtr any, ordim any, modtr any, ptr any, pim any) any {
+	return []any{
+		"(def sq ((x int)) -> int (ensures (= result (* x x))) (* x x))",
+		"(def addx ((x int) (y int)) -> int (+ x y))",
+		"(def big () -> int 4611686018427387904)",
+		"(def pos ((x int)) -> bool (> x 0))",
+		"(def m0 ((x int)) -> int (match x (0 1) (_ (* x 2))))",
+		"(def wid ((x i64)) -> int x)",
+		"(def widn ((x i64)) -> num x)",
+		"(def widi ((x int)) -> num x)",
+		"(def keeps ((x i64)) -> int (requires (and (>= x 0) (<= x 10))) (fx+ x 1))",
+		"(def passn ((x num)) -> num x)",
+		"(def opti ((x (? int))) -> int (if (null x) 0 x))",
+		"(struct Rec (v int) (n i64)) (def getv ((r Rec)) -> int (Rec-v r))",
+		alCat("(trait (Tg c) (tg ((x c)) -> i64))", " (impl (Tg int) (def tg ((x int)) -> i64 (cond ((< x 0) -1) (t 1))))", " (def useit ((p int)) -> i64 (tg p))"),
+		modtr,
+		alCat("(trait (Ordr a) (cmp ((x a) (y a)) -> i64))", " (impl (Ordr i64) (def cmp ((x i64) (y i64)) -> i64 0))", " (module m (export g) (def g ((x i64)) -> i64 (cmp x x)))"),
+		alCat("(module m (export f)", " (trait (Ordr a) (cmp ((x a) (y a)) -> i64))", " (impl (Ordr i64) (def cmp ((x i64) (y i64)) -> i64 0))", " (def- (mx (a Ordr)) ((x a) (y a)) -> a (if (>= (cmp x y) 0) x y))", " (def f ((x i64)) -> i64 (mx x x)))"),
+		alCat("(module m (export Ordr cmp)", " (trait (Ordr a) (cmp ((x a) (y a)) -> i64))", " (impl (Ordr i64) (def cmp ((x i64) (y i64)) -> i64 0)))", " (module n (import m) (export h) (def h ((x i64)) -> i64 (cmp x x)))"),
+		alCat(eqtr, ordtr, ordim, " (def (same (a Ordr)) ((x a) (y a)) -> bool (eqp x y))", " (def usesame ((p i64)) -> bool (same p p))"),
+		alCat(eqtr, ordtr, ordim, " (def usele ((p i64) (q i64)) -> bool (le p q))"),
+		alCat(eqtr, ordtr, " (impl (Ordr i64) (def cmp ((x i64) (y i64)) -> i64 0) (def le ((x i64) (y i64)) -> bool t))", " (def usele ((p i64) (q i64)) -> bool (le p q))"),
+		alCat("(module m (export f)", " (trait (Eqv a) (eqp ((x a) (y a)) -> bool))", " (trait (Ordr a) :super (Eqv a) (cmp ((x a) (y a)) -> i64)", "   (def ne ((x a) (y a)) -> bool (not (eqp x y))))", " (impl (Eqv i64) (def eqp ((x i64) (y i64)) -> bool (= x y)))", " (impl (Ordr i64) (def cmp ((x i64) (y i64)) -> i64 0))", " (def f ((p i64) (q i64)) -> bool (ne p q)))"),
+		alCat(eqtr, "(trait (Ordr a) :super ((Eqv a)) (cmp ((x a) (y a)) -> i64))", " (impl (Ordr i64) (def cmp ((x i64) (y i64)) -> i64 0))", " (def (same (a Ordr)) ((x a) (y a)) -> bool (eqp x y))", " (def usesame ((p i64)) -> bool (same p p))"),
+		alCat(ptr, " (impl (Ordr (list i64)) (def cmp ((x (list i64)) (y (list i64))) -> i64 0))", " (def h ((xs (list i64))) -> i64 (cmp xs xs))"),
+		alCat(ptr, pim, " (def h ((xs (list i64))) -> i64 (cmp xs xs))"),
+		alCat(ptr, pim, " (def h ((xs (list (list i64)))) -> i64 (cmp xs xs))"),
+		alCat(ptr, pim, " (def h ((xs (list i64)) (n i64)) -> i64 (+ (cmp xs xs) (cmp n n)))"),
+		alCat(ptr, " (impl (Ordr str) (def cmp ((x str) (y str)) -> i64 0))", " (impl ((a Ordr) (b Ordr)) (Ordr (pair a b))", "  (def cmp ((x (pair a b)) (y (pair a b))) -> i64 7))", " (def h ((p (pair i64 str))) -> i64 (cmp p p))"),
+		alCat("(struct Score (tag str) (pts i64))", " (trait (Ordr a) (cmp ((x a) (y a)) -> i64", "   (ensures (and (>= result -1) (<= result 1)))))", " (impl (Ordr Score) (def cmp ((x Score) (y Score)) -> i64 0))", " (impl ((a Ordr)) (Ordr (list a))", "  (def cmp ((x (list a)) (y (list a))) -> i64 (if (null x) 0 1)))", " (def h ((xs (list Score))) -> i64 (cmp xs xs))"),
+		alCat("(trait (Ordr a) (cmp ((x a) (y a)) -> i64))", " (impl (Ordr int)", "  (def cmp ((x int) (y int)) -> i64 (cond ((< x y) -1) ((> x y) 1) (t 0))))", pim, " (def h ((xs (list int))) -> i64 (cmp xs xs))"),
+	}
+}
+
+// Wave-T11 positives, part 2: constrained generics at container instances, supertrait chains over parameterized
+// impls, and the red-team and review-finding programs that must still verify.
+// local
+func xanStT11GoodContainers(eqtr any, ptr any, pim any) any {
+	return []any{
+		alCat(ptr, pim, " (def (mx (c Ordr)) ((x c) (y c)) -> i64 (cmp x y))", " (def h ((xs (list i64))) -> i64 (mx xs xs))"),
+		alCat("(module m (export f)", " (trait (Ordr a) (cmp ((x a) (y a)) -> i64))", " (impl (Ordr i64) (def cmp ((x i64) (y i64)) -> i64 0))", " (impl ((a Ordr)) (Ordr (list a))", "  (def cmp ((x (list a)) (y (list a))) -> i64 (if (null x) 0 1)))", " (def f ((xs (list i64))) -> i64 (cmp xs xs)))"),
+		alCat(eqtr, "(trait (Ordr a) :super (Eqv a) (cmp ((x a) (y a)) -> i64))", " (impl (Ordr i64) (def cmp ((x i64) (y i64)) -> i64 0))", " (impl ((a Eqv)) (Eqv (list a))", "  (def eqp ((x (list a)) (y (list a))) -> bool (null x)))", pim, " (def h ((xs (list i64))) -> i64 (cmp xs xs))"),
+		"(def f ((x int)) -> int (+ x x)) (def g ((x i64) (y int)) -> int (+ x y))",
+		alCat("(trait (Ordr a) (cmp ((x a) (y a)) -> i64)", "  (def le ((x a) (y a)) -> bool (<= (cmp x y) 0)))", " (impl (Ordr (list i64))", "  (def cmp ((x (list i64)) (y (list i64))) -> i64 0))", " (def h ((xs (list i64))) -> bool (le xs xs))"),
+		alCat(ptr, " (module m (export f)", "  (def (f (a Ordr)) ((x a) (y a)) -> i64 (cmp x y)))"),
+		alCat("(module m (export Ordr cmp)", " (trait (Ordr a) (cmp ((x a) (y a)) -> i64))", " (impl (Ordr i64) (def cmp ((x i64) (y i64)) -> i64 0)))", " (import m) (struct Bx (w i64))", " (impl (m/Ordr Bx) (def cmp ((x Bx) (y Bx)) -> i64 0))", " (def h ((b Bx)) -> i64 (cmp b b))"),
+		alCat("(module m (export Ordr)", " (trait (Ordr a) (cmp ((x a) (y a)) -> i64))", " (impl (Ordr i64)", "  (def cmp ((x i64) (y i64)) -> i64 (cond ((fx< x y) -1) ((fx> x y) 1) (t 0)))))", " (import m) (def h ((p i64)) -> i64 (cmp p p))"),
+		alCat("(trait (Dbl a) (sq ((x a)) -> a))", " (impl (Dbl int) (def sq ((x int)) -> int (* x x)))", " (def main () -> int (sq 1000000000000000000000000))"),
+		"(def f ((x int)) -> i64 (if (fixnump x) (fx+ x 0) 0))",
+		"(def f ((x num)) -> i64 (if (fixnump x) (fx+ x 0) 0))",
+		"(def f ((x int)) -> bool (fixnump x))",
+		"(def f ((x int)) -> i64 (if (and (fixnump x) (fx> x 0)) (fx- x 1) 0))",
+		"(def f ((x int)) -> (i64 (>= result 0)) (if (fixnump x) (if (fx>= x 0) x 0) 0))",
+		alCat("(trait (Ab a) (v ((x a)) -> i64)", " (def absv ((x a)) -> (i64 (>= result 0))", "  (let ((n (v x))) (if (fx>= n 0) n 0))))", " (impl (Ab i64) (def v ((x i64)) -> i64 x))", " (def g ((p i64)) -> i64 (absv p))"),
+		alCat("(trait (Sc a) (sc ((x a)) -> (i64 (>= result 0))))", " (impl (Sc i64) (def sc ((x i64)) -> (i64 (>= result 0)) 1))", " (def g ((p i64)) -> i64 (sc p))"),
+		alCat("(trait (Sc a) (sc ((x a) (y i64)) -> i64))", " (impl (Sc i64)", "  (def sc ((x i64 (and (>= x 0) (<= x 10))) (y i64 (and (> y 0) (< y 10)))) -> i64 (fx+ x y)))", " (def g ((p i64)) -> i64 (requires (and (>= p 0) (<= p 10))) (sc p 1))"),
+		"(struct Num (v int)) (def f ((n Num)) -> int (Num-v n))",
+		"(type Num i64) (def f ((n Num)) -> i64 n)",
+		"(data Num (Small (v i64)) (Big (v int))) (def f ((n Num)) -> i64 (match n ((Small v) 0) ((Big v) 1)))",
+		alCat("(trait (Num a) (nv ((x a)) -> i64))", " (impl (Num i64) (def nv ((x i64)) -> i64 x))", " (def g ((p i64)) -> i64 (nv p))"),
+		"(def f ((x num)) -> num x)",
+	}
+}
+
+// Wave-T11 negatives, part 1: fixnum-only operators and narrowing out of `int`/`num`, unmodelled `num` and `f64`
+// impl types, module trait privacy, supertrait and default-method obligations, and parameterized-impl errors.
+// local
+func xanStT11BadCore(eqtr any, ordtr any, modtr any, ptr any, pim any, deepty any) any {
+	return []any{
+		"(def f ((x int)) -> int (fx+ x 1))",
+		"(def f ((x int) (y int)) -> int (fx* x y))",
+		"(def f ((x int) (y int)) -> bool (fx< x y))",
+		"(def f ((x int)) -> int (fxshl x 2))",
+		"(def f ((x int)) -> i64 x)",
+		"(def f ((x num)) -> i64 x)",
+		"(def f ((x num)) -> int x)",
+		"(def f ((x int)) -> i64 (requires (and (>= x 0) (<= x 10))) x)",
+		"(def big () -> i64 4611686018427387904)",
+		"(def f ((v (vec i64)) (i int)) -> i64 (requires (and (>= i 0) (< i (len v)))) (vec-ref v i))",
+		"(def f ((x num) (y num)) -> num (+ x y))",
+		"(def f ((x num) (y num)) -> bool (< x y))",
+		"(def f ((x num) (y num)) -> bool (= x y))",
+		"(def f ((x (or i64 int))) -> int (+ x 0))",
+		"(trait (Tg c) (tg ((x c)) -> i64)) (impl (Tg num) (def tg ((x num)) -> i64 0))",
+		"(trait (Tg c) (tg ((x c)) -> i64)) (impl (Tg f64) (def tg ((x f64)) -> i64 0))",
+		alCat(modtr, " (module n (export g) (def g ((x i64)) -> i64 (cmp x x)))"),
+		alCat("(module m (export f) (trait (Int a) (cm ((x a)) -> i64))", " (impl (Int i64) (def cm ((x i64)) -> i64 0)) (def f ((x i64)) -> i64 (cm x)))"),
+		alCat("(module m (export f)", " (trait (Ordr a) (cmp ((x a) (y a)) -> i64) (eqp ((x a) (y a)) -> bool))", " (impl (Ordr i64) (def cmp ((x i64) (y i64)) -> i64 0))", " (def f ((x i64)) -> i64 (cmp x x)))"),
+		"(trait (Ordr a) :super (Nope a) (cmp ((x a) (y a)) -> i64))",
+		"(trait (Ordr a) :super (Ordr a) (cmp ((x a) (y a)) -> i64))",
+		alCat(eqtr, "(trait (Ordr a) :super (Eqv b) (cmp ((x a) (y a)) -> i64))"),
+		alCat(eqtr, "(trait (Ordr a) :super ((Eqv a) (Eqv a)) (cmp ((x a) (y a)) -> i64))"),
+		alCat("(trait (Eqv a) (eqp ((x a) (y a)) -> bool))", " (trait (Ordr a) :super (Eqv a) (cmp ((x a) (y a)) -> i64))", " (impl (Ordr i64) (def cmp ((x i64) (y i64)) -> i64 0))", " (def u ((p i64)) -> i64 (cmp p p))"),
+		alCat("(trait (Ordr a) (cmp ((x a) (y a)) -> i64", "   (ensures (and (>= result -1) (<= result 1))))", "  (def dbl ((x a) (y a)) -> i64 (ensures (>= result 0)) (cmp x y)))", " (impl (Ordr i64)", "  (def cmp ((x i64) (y i64)) -> i64 (cond ((fx< x y) -1) ((fx> x y) 1) (t 0))))"),
+		alCat(eqtr, "(trait (Ordr a) :super (Eqv a) (cmp ((x a) (y a)) -> i64)", "  (shw ((x a)) -> str))", " (impl (Ordr i64) (def cmp ((x i64) (y i64)) -> i64 0))"),
+		alCat(eqtr, ordtr, " (impl (Ordr i64) (def cmp ((x i64) (y i64)) -> i64 0)", "  (def zz ((x i64) (y i64)) -> bool t))"),
+		alCat("(trait (Ordr a) (cmp ((x a) (y a)) -> i64))", pim, " (def h ((xs (list str))) -> i64 (cmp xs xs))"),
+		alCat(ptr, pim, " (impl ((b Ordr)) (Ordr (list b)) (def cmp ((x (list b)) (y (list b))) -> i64 1))"),
+		alCat(ptr, pim, " (def h ((xs ", deepty, ")) -> i64 (cmp xs xs))"),
+		alCat(eqtr, "(trait (Ordr a) :super (Eqv a) (cmp ((x a) (y a)) -> i64))", " (impl (Ordr i64) (def cmp ((x i64) (y i64)) -> i64 0))", pim, " (def h ((xs (list i64))) -> i64 (cmp xs xs))"),
+		alCat(ptr, " (impl ((a Ordr)) (Ordr (list a))", "  (def cmp ((x (list a)) (y (list a))) -> i64 (ensures (>= result 1)) 0))", " (def h ((xs (list i64))) -> i64 (cmp xs xs))"),
+		alCat(ptr, " (impl ((a Ordr)) (Ordr a) (def cmp ((x a) (y a)) -> i64 0))"),
+		alCat(ptr, " (impl ((a Ordr) (b Ordr)) (Ordr (list a))", "  (def cmp ((x (list a)) (y (list a))) -> i64 0))"),
+		alCat(ptr, " (impl ((a Ordr)) (Ordr (list a))", "  (def cmp ((x (list a)) (y (list a))) -> str !io 0))", " (def h ((n i64)) -> i64 n)"),
+		alCat(ptr, " (impl ((a Ordr)) (Ordr (list a))", "  (def zzz ((x (list a)) (y (list a))) -> i64 0))", " (def h ((n i64)) -> i64 n)"),
+		alCat("(trait (Ordr a) (cmp ((x a) (y a)) -> i64) (shw ((x a)) -> str))", " (impl (Ordr i64) (def cmp ((x i64) (y i64)) -> i64 0)", "  (def shw ((x i64)) -> str \"i\"))", " (impl ((a Ordr)) (Ordr (list a))", "  (def cmp ((x (list a)) (y (list a))) -> i64 0))", " (def h ((n i64)) -> i64 n)"),
+	}
+}
+
+// Wave-T11 negatives, part 2: the red-team regressions and adversarial-review findings, each a verified-OK false
+// pass before this wave, which must now fail closed.
+// local
+func xanStT11BadRedteam(ptr any, pim any) any {
+	return []any{
+		"(data Bxx (Mkx (v int))) (def f ((b Bxx)) -> i64 (match b ((Mkx v) (+ v v))))",
+		"(def f ((x int)) -> i64 (let (((y i64) (+ x 0))) y))",
+		"(struct ISx (n i64) (s str)) (def f ((x int)) -> ISx (make-ISx (+ x x) \"a\"))",
+		alCat("(def (id-rec a) ((n i64) (x a)) -> a (requires (>= n 0)) (decreases n)", "  (if (= n 0) x (id-rec (- n 1) x)))", " (def f ((x int)) -> i64 (ensures (<= result 1152921504606846975))", "  (+ (id-rec 0 x) (id-rec 0 x)))"),
+		alCat("(trait (Tgx a) (tgx ((x a)) -> i64))", " (impl (Tgx int) (def tgx ((x int)) -> i64 1))", " (impl (Tgx integer) (def tgx ((x integer)) -> i64 2))", " (def f ((x int)) -> i64 (ensures (= result 3)) (+ (tgx x) (tgx x)))"),
+		"(def f ((x i64)) -> i64 (let (((y num) x)) (fx+ y 0)))",
+		"(def f ((x i64)) -> i64 (bind ((y num)) (values x) (fx+ y 0)))",
+		"(def f ((x i64)) -> i64 (let (((y int) x)) (fx+ y 0)))",
+		alCat("(module m (export f)", " (trait (Sec a) (sec ((x a)) -> i64))", " (impl (Sec i64) (def sec ((x i64)) -> i64 42))", " (def f ((x i64)) -> i64 (sec x)))", " (def g ((s i64)) -> i64 (m__sec s))"),
+		alCat(ptr, " (impl (Ordr (list i64))", "  (def cmp ((x (list i64)) (y (list i64))) -> i64 1))", pim, " (def h ((xs (list i64))) -> i64 (cmp xs xs))"),
+		alCat("(module m (export Ordr cmp)", " (trait (Ordr a) (cmp ((x a) (y a)) -> i64))", " (impl (Ordr i64) (def cmp ((x i64) (y i64)) -> i64 0)))", " (import m) (struct Bx (w i64))", " (impl (m/Ordr Bx) (def m/cmp ((x Bx) (y Bx)) -> i64 0))", " (def h ((b Bx)) -> i64 (cmp b b))"),
+		"(def f ((x int)) -> i64 (if (fixnump x) 0 (fx+ x 0)))",
+		"(def f ((x int)) -> i64 (if (not (fixnump x)) (fx+ x 0) 0))",
+		"(def f ((x int) (b bool)) -> i64 (if b (fx+ x 0) 0))",
+		"(def fixnump ((y int)) -> bool t) (def f ((x int)) -> i64 (if (fixnump x) (fx+ x 0) 0))",
+		"(def f ((x num)) -> i64 (if (fixnump x) 0 (fx+ x 0)))",
+		alCat("(trait (Dbl a) (sq ((x a)) -> a))", " (impl (Dbl i64) (def sq ((x i64)) -> i64 (fx* x x)))", " (def main () -> i64 (sq 1000000000000000000000000))"),
+		alCat("(trait (Ab a) (v ((x a)) -> i64) (def absv ((x a)) -> (i64 (>= result 0)) (fx- 0 1)))", " (impl (Ab i64) (def v ((x i64)) -> i64 x))", " (def g ((p i64)) -> i64 (absv p))"),
+		alCat("(trait (Sc a) (sc ((x a) (y i64)) -> i64))", " (impl (Sc i64)", "  (def sc ((x i64 (and (>= x 0) (<= x 10))) (y i64 (and (> y 0) (< y 10)))) -> i64 (fx+ x y)))", " (def g ((p i64)) -> i64 (sc p 1))"),
+		"(trait (Ord num) (cmp ((x num)) -> i64)) (def f ((p i64)) -> i64 1)",
+		"(trait (Ord number) (cmp ((x number)) -> i64)) (def f ((p i64)) -> i64 1)",
+		alCat("(trait (Shw a) (shw ((x a)) -> i64)) (impl (Shw i64) (def shw ((x i64)) -> i64 0))", " (def (pick (num Shw)) ((x num)) -> i64 (shw x)) (def g ((p i64)) -> i64 (pick p))"),
+		alCat("(trait (Shw a) (shw ((x a)) -> i64)) (impl (Shw i64) (def shw ((x i64)) -> i64 0))", " (impl ((num Shw)) (Shw (list num)) (def shw ((x (list num))) -> i64 1))", " (def g ((p (list i64))) -> i64 (shw p))"),
+	}
+}
+
+// Execute all 26 built-in self-test suites (kernel forgeries, contracts, ADTs, modules, gaps, hardening, equiv, reader, CG,
 // or-hygiene, W2 aliases/poly containers, types-audit soundness, else/or patterns, T7 types/effects, R6, typed lets, W8
 // fixes, T9A unions/pid/&rest, trap model, contract guards, R29 contract-mode exploits, R32 and R34 contract/trap-model gaps,
-// T9B effects & length vecs, T9C traits/impls/constrained generics).
+// T9B effects & length vecs, T9C traits/impls/constrained generics, T11 exact int/num, module traits & traits v2).
 // !caps: (!io !try)
 func xanRunSelfTest() any {
 	t0 := sysTimeNs()
@@ -29030,6 +30694,7 @@ func xanRunSelfTest() any {
 	p23 := xanStR34ContractEquiv()
 	p24 := xanStT9bEffDataAndLenVecs()
 	p25 := xanStT9cTraitsConstrainedGenerics()
+	p26 := xanStT11IntNumModtraitsV2()
 	ok := alAnd(
 		p1,
 		func() any {
@@ -29096,7 +30761,12 @@ func xanRunSelfTest() any {
 																																											return alAnd(
 																																												p22,
 																																												func() any {
-																																													return alAnd(p23, func() any { return alAnd(p24, func() any { return p25 }) })
+																																													return alAnd(
+																																														p23,
+																																														func() any {
+																																															return alAnd(p24, func() any { return alAnd(p25, func() any { return p26 }) })
+																																														},
+																																													)
 																																												},
 																																											)
 																																										},
