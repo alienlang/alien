@@ -232,8 +232,9 @@
   (def hash-bucket-ref ((hash U64) (buckets i64)) -> i64
     (if (fx<= buckets 0)
       (error "hash bucket: positive bucket count required")
-      (let ((n (num/u64-from-fixnum buckets)))
-        (cdr (num/u64-to-fixnum-opt (cdr (num/u64-divmod hash n)))))))
+      (let* ((n (num/u64-from-fixnum buckets))
+             (opt (num/u64-to-fixnum-opt (cdr (num/u64-divmod hash n)))))
+        (if (null opt) (error "hash bucket: remainder outside fixnum range") (cdr opt)))))
 
   ;; Hashes the ordered concatenation of two or three little-endian IDs.
   (def hashed-cross-ref ((ids (list U64)) (seed U64) (buckets i64)) -> i64
