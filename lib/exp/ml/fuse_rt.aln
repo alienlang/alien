@@ -1,7 +1,7 @@
 ;;; lib/exp/ml/fuse_rt.aln -- Compiled fused graph execution on alien-ml-rt
 ;;;
-;;; Captures, fuses, and preloads Alien-S-GPU kernels once via ml-compile-plan,
-;;; then executes the entire FusedPlan in a single transactional BATCH_RUN RPC.
+;;; Captures and fuses ML graphs once via ml-compile-plan, then uses the daemon's
+;;; PLAN_RUN path or a transactional BATCH_RUN for nonstandard input layouts.
 
 (module exp.ml.fuse_rt
   (import exp.str :as s)
@@ -565,7 +565,59 @@
           (t
            (preload-kernels-loop! sess (cdr steps) node-map is-cuda has-cublas cuda-arch step-kids kids-acc))))))
 
-  ;; Captures, fuses, and preloads all Alien-S-GPU kernels (and CUDA op kernels) for f on sess.
+  ;; Registers a native CPU bytecode plan without synthesizing or loading a JIT kernel.
+  (def- compile-cpu-program! ((sess rt/RtSession) (g gr/MlGraph)) -> (? CompiledGraph) (!io !fs !net !try)
+    (let ((prog (fu/fuse-cpu-program g)))
+      (if (null prog) nil
+        (let ((rp (rt/rt-plan-create sess (length (gr/mlgraph-input-specs g)) '(0) (list (cdr prog)))))
+          (if (eq (car rp) 'err) nil
+            (let* ((nodes (gr/mlgraph-nodes g))
+                   (io-pair (collect-io-nodes-loop nodes nil nil))
+                   (sk0 (put (put (put (map) "__plan:node-map" (build-node-map-loop nodes (map)))
+                                  "__plan:in-nodes" (car io-pair))
+                             "__plan:const-nodes" (cdr io-pair)))
+                   (sk (put (put (put sk0 "__plan:id" (cdr rp))
+                                  "__runtime:session-dir" (rt/rtsession-dir sess))
+                             "__cpu:native" t)))
+              (make-compiledgraph (car prog) sk nil)))))))
+
+  ;; Synthesizes, verifies, and preloads kernels for CUDA and CPU graphs outside the native subset.
+  (def- compile-kernel-plan! ((sess rt/RtSession) (g0 gr/MlGraph)) -> (pair sym any) (!io !fs !net !try)
+    (let ((rf (fu/fuse-graph g0)))
+      (if (eq (car rf) 'err)
+        rf
+        (let* ((plan (cdr rf))
+               (g (fu/fusedplan-graph plan))
+               (nodes (gr/mlgraph-nodes g))
+               (node-map (build-node-map-loop nodes (map)))
+               (io-pair (collect-io-nodes-loop nodes nil nil))
+               (is-cuda (equal (rt/rtsession-backend sess) "cuda"))
+               (has-cublas (if is-cuda (rt/rt-session-has-cublas sess) nil))
+               (cuda-arch (if is-cuda (rt/rt-session-arch sess) 'sm_80))
+               (sk-base (put (put (put (map) "__plan:node-map" node-map)
+                                  "__plan:in-nodes" (car io-pair))
+                             "__plan:const-nodes" (cdr io-pair)))
+               (sk0 (if is-cuda
+                      (put (put sk-base "__cuda:has-cublas" has-cublas) "__cuda:arch" cuda-arch)
+                      sk-base))
+               (rp (preload-kernels-loop! sess (fu/fusedplan-steps plan) node-map is-cuda has-cublas cuda-arch sk0 nil)))
+          (if (eq (car rp) 'err)
+            rp
+            (let* ((pair (cdr rp))
+                   (step-kids (car pair))
+                   (kids (cdr pair))
+                   (ro (if is-cuda
+                         (preload-output-copies-cuda! sess (gr/mlgraph-output-idxs g) node-map (map) cuda-arch step-kids (reverse kids))
+                         (cons 'ok (cons step-kids (reverse kids))))))
+              (if (eq (car ro) 'err)
+                ro
+                (let* ((opair (cdr ro))
+                       (sk-owned (put (car opair) "__runtime:session-dir" (rt/rtsession-dir sess)))
+                       (final-sk (attach-daemon-plan! sess plan sk-owned nil))
+                       (final-kids (reverse (cdr opair))))
+                  (cons 'ok (make-compiledgraph plan final-sk final-kids))))))))))
+
+  ;; Captures a graph once, preferring the zero-JIT executor on CPU when it supports the graph.
   (def (ml-compile-plan !e) ((sess rt/RtSession)
                              (name str)
                              (version i64)
@@ -573,41 +625,9 @@
                              (input-specs (list any))
                              (fast-math-p bool)) -> (pair sym any) (!io !fs !net !try !e)
     (let ((rc (gr/ml-capture name version f input-specs fast-math-p)))
-      (if (eq (car rc) 'err)
-        rc
-        (let ((rf (fu/fuse-graph (cdr rc))))
-          (if (eq (car rf) 'err)
-            rf
-            (let* ((plan (cdr rf))
-                   (g (fu/fusedplan-graph plan))
-                   (nodes (gr/mlgraph-nodes g))
-                   (node-map (build-node-map-loop nodes (map)))
-                   (io-pair (collect-io-nodes-loop nodes nil nil))
-                   (is-cuda (equal (rt/rtsession-backend sess) "cuda"))
-                   (has-cublas (if is-cuda (rt/rt-session-has-cublas sess) nil))
-                   (cuda-arch (if is-cuda (rt/rt-session-arch sess) 'sm_80))
-                   (sk-base (put (put (put (map) "__plan:node-map" node-map)
-                                      "__plan:in-nodes" (car io-pair))
-                                 "__plan:const-nodes" (cdr io-pair)))
-                   (sk0 (if is-cuda
-                          (put (put sk-base "__cuda:has-cublas" has-cublas) "__cuda:arch" cuda-arch)
-                          sk-base))
-                   (rp (preload-kernels-loop! sess (fu/fusedplan-steps plan) node-map is-cuda has-cublas cuda-arch sk0 nil)))
-              (if (eq (car rp) 'err)
-                rp
-                (let* ((pair (cdr rp))
-                       (step-kids (car pair))
-                       (kids (cdr pair))
-                       (ro (if is-cuda
-                             (preload-output-copies-cuda! sess (gr/mlgraph-output-idxs g) node-map (map) cuda-arch step-kids (reverse kids))
-                             (cons 'ok (cons step-kids (reverse kids))))))
-                  (if (eq (car ro) 'err)
-                    ro
-                    (let* ((opair (cdr ro))
-                           (sk-owned (put (car opair) "__runtime:session-dir" (rt/rtsession-dir sess)))
-                           (final-sk (attach-daemon-plan! sess plan sk-owned nil))
-                           (final-kids (reverse (cdr opair))))
-                      (cons 'ok (make-compiledgraph plan final-sk final-kids))))))))))))
+      (if (eq (car rc) 'err) rc
+        (let ((cg (if (equal (rt/rtsession-backend sess) "cpu") (compile-cpu-program! sess (cdr rc)) nil)))
+          (if (null cg) (compile-kernel-plan! sess (cdr rc)) (cons 'ok cg))))))
 
   ;; Returns (ok . PLAN_INFO payload "ops=N cgraph=0|1 replays=R captures=C") for a CompiledGraph's daemon plan,
   ;; or (ok . "") when no daemon plan is attached (the BATCH_RUN fallback).
@@ -3027,7 +3047,10 @@
   (def- exec-batch-lowered! ((sess rt/RtSession) (plan fu/FusedPlan) (sk any) (node-map any)
                              (out-idxs (list i64)) (donate-hs (list i64)) (st1 ExecState))
     -> (pair sym any) (!io !fs !net !try)
-    (let ((rl (lower-steps-loop! sess (fu/fusedplan-steps plan) sk node-map st1)))
+    (let* ((steps (if (get-or sk "__cpu:native" nil)
+                    (build-direct-steps-loop (gr/mlgraph-nodes (fu/fusedplan-graph plan)) 0 nil)
+                    (fu/fusedplan-steps plan)))
+           (rl (lower-steps-loop! sess steps sk node-map st1)))
       (if (eq (car rl) 'err)
         (let ((_fr (free-handles-loop! sess (execstate-temp-hs (cdr (cdr rl))))))
           (cons 'err (car (cdr rl))))
