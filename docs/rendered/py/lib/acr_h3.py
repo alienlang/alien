@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 105 fns, 8 structs | 24 effectful]
+# [Alien pure view (python) | 114 fns, 8 structs | 24 effectful]
 # effects: spawn=6
 from __future__ import annotations
 from dataclasses import dataclass
@@ -85,7 +85,7 @@ def acr_h3__qint_loop(s: str, off: int, acc: int, shift: int) -> tuple[int, int]
 
 # Decode an n-bit prefix integer at off as (value . next-offset), or nil when truncated/oversized.
 def acr_h3__qpack_decode_int(s: str, off: int, n: int) -> tuple[int, int] | None:
-    if (off >= al_len(s)):
+    if ((off < 0) or (off >= al_len(s)) or (n < 1) or (n > 8)):
         return None
     else:
         maxp = al_wrap((al_wrap((1 << (n & 63))) - 1))
@@ -561,7 +561,7 @@ def acr_h3__settings_valid(s: str, off: int, seen: dict[int, bool]) -> bool:
             v = q.quic_vlq_decode(s, tail(k))
             if (v is None):
                 return None
-            elif ((head(k) >= 2) and (head(k) <= 5)):
+            elif (al_num_eq(head(k), 0) or ((head(k) >= 2) and (head(k) <= 5))):
                 return None
             elif (head(k) in seen):
                 return None
@@ -828,6 +828,73 @@ def acr_h3__token_lower(s: str, i: int) -> bool:
     else:
         return None
 
+# True for any RFC 9110 tchar byte (including uppercase letters, used to validate :method).
+# local
+def acr_h3__tchar(c: int) -> bool:
+    return (True if ((c >= 65) and (c <= 90)) else acr_h3__tchar_lower(c))
+
+# True when s[i..] is non-empty and made only of RFC 9110 tchar bytes.
+# local
+def acr_h3__token_ok(s: str, i: int) -> bool:
+    if (i >= al_len(s)):
+        return al_bool((i > 0))
+    elif al_truthy(acr_h3__tchar(al_at(s, i))):
+        return acr_h3__token_ok(s, al_wrap((i + 1)))
+    else:
+        return None
+
+# True for an ASCII letter (A-Z or a-z).
+# local
+def acr_h3__alpha_p(c: int) -> bool:
+    return ((al_bool((c >= 65)) and al_bool((c <= 90))) or (al_bool((c >= 97)) and al_bool((c <= 122))))
+
+# True when s[i..] matches RFC 3986 Section 3.1 scheme tail characters (ALPHA / DIGIT / "+" / "-" / ".").
+# local
+def acr_h3__scheme_tail(s: str, i: int) -> bool:
+    if (i >= al_len(s)):
+        return True
+    else:
+        c = al_at(s, i)
+        if (al_truthy(acr_h3__alpha_p(c)) or
+            ((c >= 48) and (c <= 57)) or
+            al_num_eq(c, 43) or
+            al_num_eq(c, 45) or
+            al_num_eq(c, 46)):
+            return acr_h3__scheme_tail(s, al_wrap((i + 1)))
+        else:
+            return None
+
+# True when s is a valid RFC 3986 URI scheme.
+# local
+def acr_h3__scheme_ok(s: str) -> bool:
+    return (
+        (acr_h3__scheme_tail(s, 1) if al_truthy(acr_h3__alpha_p(al_at(s, 0))) else None)
+        if (al_len(s) > 0)
+        else None
+    )
+
+# True when s contains ASCII space or horizontal tab.
+# local
+def acr_h3__has_ws(s: str) -> bool:
+    return (al_bool((bytes_find_byte(s, 0, 32) >= 0)) or al_bool((bytes_find_byte(s, 0, 9) >= 0)))
+
+# True when s is a well-formed :authority or host value (non-empty, no whitespace, userinfo or path/query/fragment).
+# local
+def acr_h3__authority_ok(s: str) -> bool:
+    return (
+        al_bool((al_len(s) > 0)) and
+        (
+            al_bool((not al_truthy(acr_h3__has_ws(s)))) and
+            (
+                al_bool((bytes_find_byte(s, 0, 64) < 0)) and
+                (
+                    al_bool((bytes_find_byte(s, 0, 47) < 0)) and
+                    (al_bool((bytes_find_byte(s, 0, 63) < 0)) and al_bool((bytes_find_byte(s, 0, 35) < 0)))
+                )
+            )
+        )
+    )
+
 # True when n is a valid field name: a lowercase token, or ':' followed by one for pseudo-headers.
 # local
 def acr_h3__name_ok(n: str) -> bool:
@@ -941,29 +1008,75 @@ def acr_h3__count_field(fs: list[tuple[str, str]], name: str, acc: int) -> int:
     else:
         return acr_h3__count_field(tail(fs), name, (al_wrap((acc + 1)) if al_equal(head(head(fs)), name) else acc))
 
-# True for a well-formed request header section: valid names, only request pseudo-headers, each at
-# most once, :method present, and :scheme plus :path for every method but CONNECT (RFC 9114 Section 4.3.1).
+# True when :authority and host headers (when present) are valid and consistent (RFC 9114 Section 4.3.1).
+# local
+def acr_h3__host_authority_ok(fs: list[tuple[str, str]]) -> bool:
+    ac = acr_h3__count_field(fs, ":authority", 0)
+    hc = acr_h3__count_field(fs, "host", 0)
+    au = acr_h3__h3_header_get(fs, ":authority")
+    ho = acr_h3__h3_header_get(fs, "host")
+    return (
+        (
+            (
+                True
+                if al_num_eq(hc, 0)
+                else (
+                    (
+                        al_bool(al_num_eq(ac, 0)) or
+                        al_equal(acr_h3__lower_loop(au, 0, None), acr_h3__lower_loop(ho, 0, None))
+                    )
+                    if al_truthy(acr_h3__authority_ok(ho))
+                    else None
+                )
+            )
+            if al_truthy((True if al_num_eq(ac, 0) else acr_h3__authority_ok(au)))
+            else None
+        )
+        if (hc <= 1)
+        else None
+    )
+
+# True when :path is valid for the request scheme and method (RFC 9114 Section 4.3.1).
+# local
+def acr_h3__path_ok(m: str, sc: str, p: str) -> bool:
+    sl = acr_h3__lower_loop(sc, 0, None)
+    return (
+        al_bool((al_len(p) > 0)) and
+        (
+            al_bool((not al_truthy(acr_h3__has_ws(p)))) and
+            (
+                al_bool((not (al_equal(sl, "http") or al_equal(sl, "https")))) or
+                (al_bool(al_num_eq(al_at(p, 0), 47)) or (al_equal(m, "OPTIONS") and al_equal(p, "*")))
+            )
+        )
+    )
+
+# True for a well-formed request header section: valid names/values, only request pseudo-headers, each at
+# most once, valid :method token, consistent :authority/host, and :scheme plus :path for every method but CONNECT.
 # local
 def acr_h3__request_fields_ok(fs: list[tuple[str, str]]) -> bool:
     m = acr_h3__h3_header_get(fs, ":method")
+    sc = acr_h3__h3_header_get(fs, ":scheme")
+    p = acr_h3__h3_header_get(fs, ":path")
     return (
         (
             (
                 (
                     (
-                        al_bool(al_num_eq(acr_h3__count_field(fs, ":scheme", 0), 0)) and
                         (
-                            al_bool(al_num_eq(acr_h3__count_field(fs, ":path", 0), 0)) and
-                            al_bool((not al_equal(acr_h3__h3_header_get(fs, ":authority"), "")))
+                            al_bool(al_num_eq(acr_h3__count_field(fs, ":scheme", 0), 0)) and
+                            (
+                                al_bool(al_num_eq(acr_h3__count_field(fs, ":path", 0), 0)) and
+                                al_bool(al_num_eq(acr_h3__count_field(fs, ":authority", 0), 1))
+                            )
                         )
+                        if al_equal(m, "CONNECT")
+                        else (acr_h3__path_ok(m, sc, p) if al_truthy(acr_h3__scheme_ok(sc)) else None)
                     )
-                    if al_equal(m, "CONNECT")
-                    else (
-                        al_bool((not al_equal(acr_h3__h3_header_get(fs, ":scheme"), ""))) and
-                        al_bool((not al_equal(acr_h3__h3_header_get(fs, ":path"), "")))
-                    )
+                    if al_truthy(acr_h3__host_authority_ok(fs))
+                    else None
                 )
-                if (not al_equal(m, ""))
+                if al_truthy(acr_h3__token_ok(m, 0))
                 else None
             )
             if al_truthy(acr_h3__fields_allowed(fs, [":method", ":scheme", ":authority", ":path"], None))
@@ -1322,10 +1435,13 @@ def acr_h3__control_next(buf: str, got: bool, client: bool, last: int) -> AcrH3_
     st = acr_h3__frame_status(buf, 0)
     if (st < 0):
         return acr_h3__make_h3ctlstep(262, 0, -1, None)
-    elif ((al_len(buf) > acr_h3__ctl_buf_max()) or (acr_h3__declared_len(buf) > acr_h3__ctl_buf_max())):
+    elif (acr_h3__declared_len(buf) > acr_h3__ctl_buf_max()):
         return acr_h3__make_h3ctlstep(263, 0, -1, None)
     elif al_num_eq(st, 0):
-        return acr_h3__make_h3ctlstep(0, 0, -1, None)
+        if (al_len(buf) > al_wrap((acr_h3__ctl_buf_max() + 16))):
+            return acr_h3__make_h3ctlstep(263, 0, -1, None)
+        else:
+            return acr_h3__make_h3ctlstep(0, 0, -1, None)
     else:
         r = acr_h3__frame_at(buf, 0)
         if (r is None):
