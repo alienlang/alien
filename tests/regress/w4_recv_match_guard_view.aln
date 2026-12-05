@@ -1,0 +1,49 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Guarded recv-match caches its guard view and drains queued mail in batches: a guard that runs for every one of
+;; 300 structurally matching messages must still find the reply, a guard's nested recv must see the skipped
+;; messages first, a guard error under xa-try must keep every message (including drained ones) in FIFO order, and
+;; unmatched messages must stay in exact arrival order.
+
+;; Send (r -1 i) for i in [i, n).
+(def send-noise ((me pid) (i i64) (n i64)) !actors
+  (if (fx>= i n)
+    t
+    (progn
+      (send me (list 'r -1 i))
+      (send-noise me (fx+ i 1) n))))
+
+;; Pop one message without blocking, returning its second element or -1.
+(def nested-second () !actors
+  (let ((r (recv-timeout 0)))
+    (if (null r) -1 (nth 1 (cdr r)))))
+
+;; Drain the mailbox, returning (count first-seq last-seq in-order?) for (r -1 seq) messages and counting others.
+(def drain-all ((n i64) (first i64) (last i64) (ok bool) (other i64)) !actors
+  (let ((r (recv-timeout 0)))
+    (cond
+      ((null r) (list n first last ok other))
+      ((and (pairp (cdr r)) (eq (car (cdr r)) 'r))
+       (let ((s (nth 2 (cdr r))))
+         (drain-all (fx+ n 1) (if (fx< first 0) s first) s (and ok (fx> s last)) other)))
+      (t (drain-all n first last ok (fx+ other 1))))))
+
+;; Exercise the guard-view cache, the batch drain, nested guard receives and guard errors.
+(def main () (!actors !try)
+  (let* ((me (self))
+         (_n (send-noise me 0 300))
+         (_h (send me (list 'r 5 'hit)))
+         (_n2 (send-noise me 300 310))
+         (v1 (recv-match ((list 'r k v) :when (= k 5) v) ((:after 0) 'to)))
+         (_x1 (send me (list 'x 1)))
+         (_x2 (send me (list 'x 2)))
+         (_y3 (send me (list 'y 3)))
+         (v2 (recv-match ((list 'y z) :when (fx= (nested-second) -1) z) ((:after 0) 'to)))
+         (_b0 (send me (list 'q 7)))
+         (_b1 (send me (list 'boom 0)))
+         (_b2 (send me (list 'q 8)))
+         (v3 (xa-try (lambda ()
+                       (recv-match
+                         ((list tg n) :when (if (eq tg 'boom) (error "boom") (eq tg 'never)) n)
+                         ((:after 0) 'to)))))
+         (rest (drain-all 0 -1 -1 t 0)))
+    (list v1 v2 (vec-ref v3 0) rest)))

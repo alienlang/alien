@@ -538,10 +538,13 @@
                                  (cons "T56_PROBE_ONLY" "0") (cons "T56_MIGRATE" "0")
                                  (cons "ALIEN_ACR_TEST_URING_GEN" "2147483645")
                                  (cons "ALIEN_ACR_TEST_URING_FAIL_AFTER" "0")) " io_uring=1")
-                     (record-skip t93 "t56_acr_io_uring_reactor [aarch64]: build/alien CLI not found"))))
-         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t94 0))
-                     " FAIL=" (str (at t94 1)) " SKIP=" (str (at t94 2)) " ==="))
-         (if (fx= (at t94 1) 0) 0 1))))))
+                     (record-skip t93 "t56_acr_io_uring_reactor [aarch64]: build/alien CLI not found")))
+              (t95 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                     (run-a64-lib-case-flags t94 acr-comp alien-cli "t52_acr_timers_mbox_scale" "4" 180 verbose nil)
+                     (record-skip t94 "t52_acr_timers_mbox_scale [aarch64]: build/alien CLI not found"))))
+         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t95 0))
+                     " FAIL=" (str (at t95 1)) " SKIP=" (str (at t95 2)) " ==="))
+         (if (fx= (at t95 1) 0) 0 1))))))
 
 ;; Build declarative CLI option specs for run-acr-a64-tests.aln.
 (def- cli-specs () -> (list any)
