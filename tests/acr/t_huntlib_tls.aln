@@ -128,7 +128,7 @@
 
 ;; Custom TLS 1.3 server exercising mode: 'padded-16k, 'bad-alert-lvl0, 'bad-alert-fatal,
 ;; 'ccs-before-sh, 'ccs-mid-flight, 'hrr-random.
-(def- custom-tls-server ((lfd i64) (cert-der str) (seed str) (mode sym) (parent pid)) -> bool (!io !actors)
+(def- custom-tls-server ((lfd i64) (cert-der str) (seed str) (mode sym) (parent (pid (list sym)))) -> bool (!io !actors)
   (let ((cfd (net/acr-tcp-accept-opt lfd 3000)))
     (if (null cfd)
       (progn (send parent (list 'tls-srv-done mode)) nil)
