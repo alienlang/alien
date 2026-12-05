@@ -1287,7 +1287,14 @@ func xanImpureOpP(sym any) any {
 			alEqual(s, "ffi-read-f64-vec-into!") ||
 			alEqual(s, "ffi-write-f64-vec") ||
 			alEqual(s, "ffi-read-i64-vec") ||
-			alEqual(s, "ffi-write-i64-vec"))
+			alEqual(s, "ffi-write-i64-vec") ||
+			alEqual(s, "ffi-alloc-buf") ||
+			alEqual(s, "ffi-free-buf") ||
+			alEqual(s, "sys-fd-read-ptr") ||
+			alEqual(s, "sys-fd-read-exact-ptr") ||
+			alEqual(s, "sys-fd-write-ptr") ||
+			alEqual(s, "sys-fd-read-bytes") ||
+			alEqual(s, "sys-fd-write-bytes"))
 	}
 }
 

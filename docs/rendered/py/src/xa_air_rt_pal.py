@@ -4790,6 +4790,26 @@ def xa_air_rt_pal_ffi_routines():
                         [sym("tailcall"), "rt_w1d_err_not_f64v_val", sym("wd")]
                     ],
                     [
+                        sym("let*"),
+                        [
+                            [sym("nchk"), sym("i64"), [sym("call"), "rt_ffi_val_to_i64", sym("nv")]],
+                            [
+                                sym("dlen0"),
+                                sym("i64"),
+                                [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wd"), 5]], 8]
+                            ]
+                        ],
+                        [
+                            sym("if"),
+                            [sym("or"), [sym("<"), sym("nchk"), 0], [sym("!="), sym("nchk"), sym("dlen0")]],
+                            [
+                                sym("progn"),
+                                [sym("call-void"), "rt_ffi_trap_msg", [sym("data"), "rt_d_ffi_oob"]],
+                                [sym("ret"), [None]]
+                            ]
+                        ]
+                    ],
+                    [
                         sym("if"),
                         [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
                         [sym("tailcall"), "rt_ffi_read_f64_vec", sym("pv"), sym("nv")]

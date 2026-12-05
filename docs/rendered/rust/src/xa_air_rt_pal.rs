@@ -5113,6 +5113,26 @@ pub fn xa_air_rt_pal_ffi_routines() -> Val {
                         vec![sym("tailcall"), "rt_w1d_err_not_f64v_val", sym("wd")]
                     ],
                     vec![
+                        sym("let*"),
+                        vec![
+                            vec![sym("nchk"), sym("i64"), vec![sym("call"), "rt_ffi_val_to_i64", sym("nv")]],
+                            vec![
+                                sym("dlen0"),
+                                sym("i64"),
+                                vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("-"), sym("wd"), 5]], 8]
+                            ]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![sym("or"), vec![sym("<"), sym("nchk"), 0], vec![sym("!="), sym("nchk"), sym("dlen0")]],
+                            vec![
+                                sym("progn"),
+                                vec![sym("call-void"), "rt_ffi_trap_msg", vec![sym("data"), "rt_d_ffi_oob"]],
+                                vec![sym("ret"), vec![None]]
+                            ]
+                        ]
+                    ],
+                    vec![
                         sym("if"),
                         vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
                         vec![sym("tailcall"), "rt_ffi_read_f64_vec", sym("pv"), sym("nv")]

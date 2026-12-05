@@ -268,6 +268,30 @@
                    (and (fx= (nth 0 rb2) 0) (fx= (nth 0 rb-a) 0)
                         (equal (nth 1 rb-a) "HDR:hello-bytes-io-1234567890")
                         (equal (s/trim (nth 2 rb-a)) "25"))))))
+         ;; --- 3b. First-class funcall references to W4 builtins (xa-air-rt-bclo-table regression) ---
+         (bclo-aln (cat tmp "/bclo_w4.aln"))
+         (bclo-bin (cat tmp "/bclo_w4_bin"))
+         (bclo-a64 (cat tmp "/bclo_w4_a64"))
+         (_wbc (write-file bclo-aln
+                 (cat
+                   "(def- call-alloc ((f (fn (i64) i64)) (n i64)) -> i64 (!ffi !dyn) (funcall f n))\n"
+                   "(def- call-free ((f (fn (i64 i64) any)) (p i64) (n i64)) -> i64 (!ffi !dyn) (funcall f p n) 0)\n"
+                   "(def- call-write ((f (fn (i64 str i64 i64) i64)) (fd i64) (s str)) -> i64 (!io !dyn)\n"
+                   "  (funcall f fd s 0 4))\n"
+                   "(def xa-cli-main () -> i64 (!io !ffi !dyn)\n"
+                   "  (let* ((af ffi-alloc-buf)\n"
+                   "         (ff ffi-free-buf)\n"
+                   "         (wf sys-fd-write-bytes)\n"
+                   "         (p (call-alloc af 64))\n"
+                   "         (_w (call-write wf 1 \"BCLO\"))\n"
+                   "         (_f (call-free ff p 64)))\n"
+                   "    0))\n")))
+         (rbc1 (sys-exec (list alien "--file" bclo-aln "--out-elf" bclo-bin "-O2") ""))
+         (rbc2 (sys-exec (list bclo-bin) ""))
+         (st (z-check st "w4-bclo-funcall-x64"
+               (and (fx= (nth 0 rbc1) 0) (fx= (nth 0 rbc2) 0) (equal (nth 1 rbc2) "BCLO"))))
+         (rbc3 (sys-exec (list alien "--file" bclo-aln "--target" "aarch64-linux" "--out-elf" bclo-a64 "-O2") ""))
+         (st (z-check st "w4-bclo-funcall-a64-compile" (fx= (nth 0 rbc3) 0)))
          ;; --- 4. Static --caps enforcement ---
          (rc1 (sys-exec (list alien "--file" pipe-aln "--out-elf" (cat tmp "/cap1") "--caps" "none") ""))
          (rc2 (sys-exec (list alien "--file" pipe-aln "--out-elf" (cat tmp "/cap2") "--caps" "io") ""))

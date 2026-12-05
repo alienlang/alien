@@ -373,7 +373,7 @@ Ops marked privileged are accepted only in modules carrying the `privileged` att
 - Floats are IEEE-754, round-to-nearest. The sign of a default NaN differs by target and is observable only through `l.bitcast`. Printing canonicalises NaN, and bitcasts of computed NaNs are excluded from cross-target differential tests.
 - Atomics and shared words must be naturally aligned (AArch64 `ldar`/`cas` fault; x86-64 split locks raise `#AC`).
 - Loads and stores to `val` bases must stay within the object (the verifier checks constant offsets against known kinds).
-- The Lean model's [`aFxDiv`](../tools/xa_lean.aln#L3822) returns 0 for `b = 0`, while AIR traps. This is consistent with Lean's partial-correctness policy (a trap produces no result) and is intentional.
+- The Lean model's [`aFxDiv`](../tools/xa_lean.aln#L3826) returns 0 for `b = 0`, while AIR traps. This is consistent with Lean's partial-correctness policy (a trap produces no result) and is intentional.
 
 ### 5.4 Traps
 
@@ -414,7 +414,7 @@ Capabilities (§5.6) are tracked as a separate mask.
 - `hp`/`hl` are never restored from the catch record; the sandbox unwinder restores the lowered `hl`.
 - The runtime `caps-mask` check is a plain bit subset (`and; cmp`; `fs-rw` does not include `fs-ro`). That is stricter than the static lattice, not a hole, so the two checks are not interchangeable.
 - [`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15) is `call.rt rt_b_xa_try` with a thunk. It saves and restores its TC slots, the JIT state and the FBIP floor clamp, and catches runtime traps. On AArch64, [`rt_b_xa_try`](../src/xa_be_a64.aln#L21605) and the sandbox unwinder save and restore `rawsave` (`x23–x25`) and `fpsave` (`d8–d15`) in the frame's raw area alongside the 4 root registers in GC slots. Effects: `hp`, `move`, `try` cap.
-- **Fuel and pre-fuel compile DoS:** in sandbox compiles, lowering inserts `h.fuel` at every function entry and loop back edge, and the per-iteration charge is identical at `-O1` and `-O2`. Because [`xa-jit-compile-sandbox`](../src/xa_comp_mod.aln#L1484) runs **before fuel applies**, sandbox compiles skip the optimization passes and use the guaranteed `O(N)` single-pass allocator (§7.3), so hostile 10K-element CFGs cannot cause super-linear compile time.
+- **Fuel and pre-fuel compile DoS:** in sandbox compiles, lowering inserts `h.fuel` at every function entry and loop back edge, and the per-iteration charge is identical at `-O1` and `-O2`. Because [`xa-jit-compile-sandbox`](../src/xa_comp_mod.aln#L1658) runs **before fuel applies**, sandbox compiles skip the optimization passes and use the guaranteed `O(N)` single-pass allocator (§7.3), so hostile 10K-element CFGs cannot cause super-linear compile time.
 
 ---
 
@@ -610,7 +610,7 @@ Plain accesses are unordered between threads (like C11 relaxed, but with no tear
   8. symbol interning: inserts run under [`rt_sym_lock`](../src/xa_be_a64.aln#L4589) while lookups read the table lock-free → `store.rel` publish and `load.acq` reads (never `load.vol`, which does not guarantee optimizer dependency preservation)
   9. perm-heap objects ([`rt_perm_alloc`](../src/xa_air_rt_w2_par.aln#L331), frozen [`spawn`](api-reference.md#os-thread-actors--distributed-tcp-nodes) arguments) published to other threads → release/acquire
   10. JIT code handed to another thread: the consumer runs `isb` (or `membarrier` SYNC_CORE) before executing it
-  11. error/sandbox lock release ([`rt_sb_unlock_locks`](../src/xa_air_rt_w2_sb.aln#L176)) unlocks [`rt_perm_lock`](../src/xa_be_a64.aln#L4579), `rt_sym_lock` and both pool locks → `store.rel`, and pool scratch-heap publication is ordered the same way
+  11. error/sandbox lock release ([`rt_sb_unlock_locks`](../src/xa_air_rt_w2_sb.aln#L177)) unlocks [`rt_perm_lock`](../src/xa_be_a64.aln#L4579), `rt_sym_lock` and both pool locks → `store.rel`, and pool scratch-heap publication is ordered the same way
 - JIT on AArch64: after writing code, `dc cvau` / `dsb ish` / `ic ivau` / `dsb ish` / `isb` over the range (line sizes from `CTR_EL0`, `l.icache.flush`), then the W^X `mprotect`.
 
 ---
