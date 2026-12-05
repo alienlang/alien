@@ -588,10 +588,14 @@
                       (record-skip t104 "t27_curve_square_vectors [aarch64]: build/alien CLI not found")))
               (t106 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
                       (run-a64-lib-case t105 acr-comp alien-cli "t_r28_acr_idle_reclaim" "4" 180 verbose)
-                      (record-skip t105 "t_r28_acr_idle_reclaim [aarch64]: build/alien CLI not found"))))
-         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t106 0))
-                     " FAIL=" (str (at t106 1)) " SKIP=" (str (at t106 2)) " ==="))
-         (if (fx= (at t106 1) 0) 0 1))))))
+                      (record-skip t105 "t_r28_acr_idle_reclaim [aarch64]: build/alien CLI not found")))
+              (t107 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                      (run-a64-lib-case-flags t106 acr-comp alien-cli "t56_acr_https_security" "4" 240 verbose
+                        (list "--strict-types"))
+                      (record-skip t106 "t56_acr_https_security [aarch64]: build/alien CLI not found"))))
+         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t107 0))
+                     " FAIL=" (str (at t107 1)) " SKIP=" (str (at t107 2)) " ==="))
+         (if (fx= (at t107 1) 0) 0 1))))))
 
 ;; Build declarative CLI option specs for run-acr-a64-tests.aln.
 (def- cli-specs () -> (list any)

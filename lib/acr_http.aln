@@ -68,44 +68,33 @@
     (TlsBufTooLarge (conn tls/TLSConnection) (detail str))
     (TlsBufErr (conn tls/TLSConnection) (detail str)))
 
-  ;; Messages sent to the per-stream TLS writer actor backing chunked/SSE responses over HTTPS.
-  (data TlsStreamCmd
-    (TlsStreamWrite (reply-to (pid TlsStreamAns)) (wire str))
-    (TlsStreamFinish (reply-to (pid TlsStreamAns)) (wire str))
-    (TlsStreamFinishAck)
-    (TlsStreamCancel))
+  ;; Commands to a connection's TLS stream gate, the only encrypter of streamed HTTPS records: Claim hands over the
+  ;; request's TLSConnection and head for one epoch, Write sends a chunk (or the terminator) of stream sid, Close
+  ;; ends the epoch. Claim and Close come only from the connection actor; each command gets one keyed reply.
+  (data TlsGateCmd
+    (TlsGateClaim (reply-to (pid TlsGateAns)) (epoch i64) (nonce i64) (conn tls/TLSConnection) (wire str) (ka bool))
+    (TlsGateWrite (reply-to (pid TlsGateAns)) (sid i64) (nonce i64) (wire str) (finish bool))
+    (TlsGateClose (reply-to (pid TlsGateAns)) (epoch i64) (nonce i64)))
 
-  ;; Replies from the per-stream TLS writer actor, plus the marker acr-http-stream-start leaves in its
-  ;; caller's mailbox the moment it hands that connection's TLSConnection to a stream writer actor.
-  ;; From then on the caller's own copy of the TLS state is stale: encrypting with it would reuse an
-  ;; AEAD sequence number, so https-conn-serve-loop checks for this marker before writing a response.
-  ;; TlsStreamGone is the self-addressed stand-in for the stream writer's one down notice (the writer is monitored
-  ;; once, at stream start), left by whichever stream wait consumed that notice. TlsStreamProxyWrite and
-  ;; TlsStreamProxyFinish carry replies from the one-shot linked proxy used by non-starter callers.
-  (data TlsStreamAns
-    (TlsStreamWriteRes (from (pid TlsStreamCmd)) (ok bool))
-    (TlsStreamFinishRes (from (pid TlsStreamCmd)) (ok bool) (conn (? tls/TLSConnection)))
-    (TlsStreamTaken (writer (pid TlsStreamCmd)))
-    (TlsStreamGone (writer (pid TlsStreamCmd)))
-    (TlsStreamProxyWrite (from (pid TlsStreamAns)) (ok bool))
-    (TlsStreamProxyFinish (from (pid TlsStreamAns)) (ok bool) (conn (? tls/TLSConnection))))
+  ;; Gate replies: 'ok or 'fail for Claim and Write; for Close 'free (no stream, the connection's own state is
+  ;; current), 'done (finished: continue with conn) or 'abort (close without another record).
+  (data TlsGateAns
+    (TlsGateReply (from (pid TlsGateCmd)) (key i64) (nonce i64) (outcome sym) (conn (? tls/TLSConnection)) (ka bool)))
 
-  ;; Mailbox protocol of a per-connection HTTP/HTTPS actor: the reaper only monitors and kills it, so no
-  ;; module message is ever sent to the handle. The marker names that empty protocol and closes the reaper
-  ;; alias chain; no value of it is built or sent.
+  ;; A waited gate reply #(outcome conn ka); outcome is also 'gone (the gate is dead) or 'timeout.
+  (type GateRes (tuple sym (? tls/TLSConnection) bool))
+
+  ;; Mailbox protocol of a per-connection HTTP/HTTPS actor as the reaper sees it: the reaper only monitors and
+  ;; kills it, so it never sends a module message through this handle. The marker names that empty protocol and
+  ;; closes the reaper alias chain; no value of it is built or sent.
   (data HttpConnMsg
     (HttpConnUnmodelled))
 
-  ;; Handles the HTTPS reaper tracks in its active map: per-connection actors and the per-stream TLS
-  ;; writers registered by 'track-writer, which it likewise only monitors and kills.
-  (type HttpsTracked (or HttpConnMsg TlsStreamCmd))
-
-  ;; Messages accepted by the HTTPS reaper: (list 'accept-fd client-fd), (list 'track-writer wpid),
-  ;; (list 'closed conn-pid), (list 'drained acceptor), (list 'drain n reply-to) and (list 'stop reply-to).
-  ;; The accept loop hands over a raw accepted socket; its TLS handshake runs inside the per-connection actor
-  ;; the reaper spawns.
+  ;; Messages accepted by the HTTPS reaper: (list 'accept-fd client-fd), (list 'closed conn-pid), (list 'drained
+  ;; acceptor), (list 'drain n reply-to) and (list 'stop reply-to). The accept loop hands over a raw accepted
+  ;; socket; its TLS handshake runs inside the per-connection actor the reaper spawns.
   (type HttpsReaperMsg
-    (list (or sym i64 (pid HttpsTracked) (pid TlsStreamCmd) (pid sup/SupNotice) sup/SupPid)))
+    (list (or sym i64 (pid HttpConnMsg) (pid sup/SupNotice) sup/SupPid)))
 
   ;; Messages accepted by the plain-HTTP connection reaper: a bare accepted client fd, or one of the
   ;; list commands (list 'accept fd), (list 'closed conn-pid), (list 'drained acceptor), (list 'drain n reply-to)
@@ -1211,144 +1200,152 @@
     (let ((wire (format-http-response-wire resp0 keep-alive head-p)))
       (tls/acr-tls-write conn wire)))
 
-  ;; Close a TLSConnection's underlying TCP fd directly without emitting a TLS record.
-  (def- tls-close-raw-fd ((conn (? tls/TLSConnection))) -> bool !io
-    (if (not (null conn))
-      (net/acr-tcp-close (tls-conn-fd conn))
-      t))
+  ;; Non-inlinable hook stub rewritten by src/xa_acr_pass.aln to (call.rt (sym rt_acr_pid_alive) p): whether a
+  ;; local pid names a live actor, with no monitor, spawn or allocation. Calls (self) so stock -O2 leaf inlining
+  ;; never eliminates the direct call site.
+  (def- (__acr_rt_pid_alive m) ((p (pid m))) -> bool !actors
+    (let ((_s (self)))
+      (if (eq p _s) t (pidp p))))
 
-  ;; Per-stream TLS writer actor advancing TLSConnection sequence numbers across chunked/SSE writes.
-  ;; Monitors owner and honors TlsStreamCancel so timeouts or orphaned streams never leak an open TLS socket.
-  ;; When reaper-owned is nil, closes the raw fd on any owner exit (normal or crash); when reaper-owned is t,
-  ;; closes on normal exit while the HTTPS reaper owns crash cleanup so the fd is closed exactly once.
-  (def- tls-stream-writer-loop ((conn (? tls/TLSConnection)) (owner (pid TlsStreamAns)) (reaper-owned bool)) -> sym (!io !actors)
-    (let ((wself (self)))
-      (recv-match
-        ((list 'down p reason) :when (equal p owner)
-         (if (or (not reaper-owned) (eq reason 'normal))
-           (tls-close-raw-fd conn)
-           nil)
-         'owner-down)
-        ((TlsStreamCancel)
-         (tls-close-raw-fd conn)
-         'cancelled)
-        ((TlsStreamWrite reply-to wire)
-         (if (null conn)
-           (progn
-             (send reply-to (TlsStreamWriteRes wself nil))
-             (tls-stream-writer-loop nil owner reaper-owned))
-           (let ((c2 (tls/acr-tls-write conn wire)))
-             (send reply-to (TlsStreamWriteRes wself (not (null c2))))
-             (tls-stream-writer-loop c2 owner reaper-owned))))
-        ((TlsStreamFinish reply-to wire)
-         (let ((c2 (cond
-                     ((null conn) nil)
-                     ;; A header-only response hands back the advanced sequence state without writing.
-                     ((fx= (len wire) 0) conn)
-                     (t (tls/acr-tls-write conn wire)))))
-           (if (null c2)
-             (progn
-               (send reply-to (TlsStreamFinishRes wself nil nil))
-               'done)
-             (progn
-               (send reply-to (TlsStreamFinishRes wself t c2))
-               (recv-match
-                 ((TlsStreamFinishAck)
-                  'done)
-                 ((TlsStreamCancel)
-                  (tls-close-raw-fd c2)
-                  'cancelled)
-                 ((list 'down p reason) :when (equal p owner)
-                  (if (or (not reaper-owned) (eq reason 'normal))
-                    (tls-close-raw-fd c2)
-                    nil)
-                  'owner-down))))))
-        (_
-         (tls-stream-writer-loop conn owner reaper-owned)))))
-
-  ;; A stream wait consumed writer wpid's one down notice: leave a TlsStreamGone marker in its place so every later
-  ;; wait on this stream fails at once instead of timing out, and fail this one (nil).
-  (def- tls-writer-gone ((me (pid TlsStreamAns)) (wpid (pid TlsStreamCmd))) -> bool !actors
-    (send me (TlsStreamGone wpid))
-    nil)
-
-  ;; Consume writer wpid's down notice (or the TlsStreamGone marker standing in for it) once the writer is exiting,
-  ;; so a finished or cancelled stream leaves nothing behind in the connection actor's mailbox.
-  (def- tls-writer-reap ((wpid (pid TlsStreamCmd))) -> bool !actors
-    (recv-match
-      ((list 'down p _) :when (equal p wpid) t)
-      ((TlsStreamGone w) :when (equal w wpid) t)
-      ((:after 2000) nil)))
-
-  ;; Consume a one-shot non-starter stream proxy's single down notice once it has replied.
-  (def- tls-proxy-reap ((proxy (pid TlsStreamAns))) -> bool !actors
-    (recv-match
-      ((list 'down p _) :when (equal p proxy) t)
-      ((:after 2000) nil)))
-
-  ;; Wait for a linked stream writer's exit signal once it has been finished or cancelled.
-  (def- tls-proxy-await-exit ((wpid (pid TlsStreamCmd))) -> bool !actors
-    (recv-match
-      ((list 'exit p _) :when (equal p wpid) t)
-      ((:after 2000) nil)))
-
-  ;; One-shot proxy for a non-starter actor's HTTPS stream chunk write: links wpid while trapping exits
-  ;; so writer death wakes immediately, then unlinks before exiting so neither wpid's link/monitor list
-  ;; nor the caller's mailbox accumulates state across chunks.
-  (def- tls-stream-proxy-write ((wpid (pid TlsStreamCmd)) (caller (pid TlsStreamAns)) (wait-ms i64)) -> sym !actors
-    (sup/trap-exit t)
-    (sup/link wpid)
-    (let* (((pself (pid TlsStreamAns)) (self))
-           (ok (recv-match
-                 ((TlsStreamWriteRes from wok) :when (equal from wpid)
-                  (if wok t (progn (send wpid (TlsStreamCancel)) nil)))
-                 ((list 'exit p _) :when (equal p wpid) nil)
-                 ((:after wait-ms)
-                  (send wpid (TlsStreamCancel))
-                  nil))))
-      (sup/unlink wpid)
-      (send caller (TlsStreamProxyWrite pself ok))
-      'done))
-
-  ;; One-shot proxy for a non-starter actor's HTTPS stream finish (or cancel when cancel-only is set),
-  ;; waiting for wpid to exit before unlinking and replying so FD cleanup and keep-alive handoff stay prompt.
-  (def- tls-stream-proxy-finish ((wpid (pid TlsStreamCmd)) (caller (pid TlsStreamAns))
-                                 (wait-ms i64) (cancel-only bool)) -> sym !actors
-    (sup/trap-exit t)
-    (sup/link wpid)
-    (let (((pself (pid TlsStreamAns)) (self)))
-      (if cancel-only
-        (progn
-          (send wpid (TlsStreamCancel))
-          (tls-proxy-await-exit wpid)
-          (sup/unlink wpid)
-          (send caller (TlsStreamProxyFinish pself nil nil))
-          'done)
+  ;; Connection-scoped TLS stream gate. Holding the stream's TLSConnection here, not as a marker in the handler's
+  ;; mailbox, means no drain (recv, recv-timeout, wildcard recv-match) or ALIEN_ACR_MAX_MBOX can hide a hand-off:
+  ;; one Claim per epoch, and Close tells the connection actor whether its own state is still current.
+  ;; st: 'idle, 'open (streaming), 'done (conn kept for Close) or 'dead; used: some stream was ever granted.
+  (def- tls-gate-loop ((owner (pid TlsGateAns)) (epoch i64) (st sym) (conn (? tls/TLSConnection)) (ka bool)
+                       (used bool)) -> sym (!io !actors)
+    (let (((me (pid TlsGateCmd)) (self)))
+      ;; A full mailbox drops the owner's down notice; the command that filled it is processed first, so this
+      ;; check after every command still sees the exit and the gate never outlives its connection.
+      (if (not (__acr_rt_pid_alive owner))
+        (tls-gate-owner-down me used)
         (recv-match
-          ((TlsStreamFinishRes from ok final-conn) :when (equal from wpid)
-           (if (not (null final-conn))
-             (send wpid (TlsStreamFinishAck))
-             nil)
-           (tls-proxy-await-exit wpid)
-           (sup/unlink wpid)
-           (send caller (TlsStreamProxyFinish pself ok final-conn))
-           'done)
-          ((list 'exit p _) :when (equal p wpid)
-           (sup/unlink wpid)
-           (send caller (TlsStreamProxyFinish pself nil nil))
-           'done)
-          ((:after wait-ms)
-           (send wpid (TlsStreamCancel))
-           (tls-proxy-await-exit wpid)
-           (sup/unlink wpid)
-           (send caller (TlsStreamProxyFinish pself nil nil))
-           'done)))))
+          ((TlsGateClaim r e n c wire k)
+           (if (and (eq st 'idle) (fx= e epoch) (equal r owner))
+             (let ((c2 (tls/acr-tls-write c wire)))
+               (send r (TlsGateReply me e n (if (null c2) 'fail 'ok) nil nil))
+               (tls-gate-loop owner epoch (if (null c2) 'dead 'open) c2 k t))
+             (progn
+               (send r (TlsGateReply me e n 'fail nil nil))
+               (tls-gate-loop owner epoch st conn ka used))))
+          ((TlsGateWrite r sid n wire fin)
+           (if (and (eq st 'open) (fx= sid epoch) (not (null conn)))
+             ;; An empty terminator (header-only response) finishes without writing a record.
+             (let ((c2 (if (fx= (len wire) 0) conn (tls/acr-tls-write conn wire))))
+               (send r (TlsGateReply me sid n (if (null c2) 'fail 'ok) nil nil))
+               (tls-gate-loop owner epoch (cond ((null c2) 'dead) (fin 'done) (t 'open)) c2 ka used))
+             (progn
+               (send r (TlsGateReply me sid n 'fail nil nil))
+               (tls-gate-loop owner epoch st conn ka used))))
+          ((TlsGateClose r e n)
+           (cond
+             ((not (and (equal r owner) (fx= e epoch)))
+              (send r (TlsGateReply me e n 'abort nil nil))
+              (tls-gate-loop owner epoch st conn ka used))
+             ((eq st 'idle)
+              (send r (TlsGateReply me e n 'free nil nil))
+              (tls-gate-loop owner (fx+ epoch 1) 'idle nil nil used))
+             ((eq st 'done)
+              (send r (TlsGateReply me e n 'done conn ka))
+              (tls-gate-loop owner (fx+ epoch 1) 'idle nil nil used))
+             (t
+              (send r (TlsGateReply me e n 'abort nil nil))
+              (tls-gate-loop owner epoch 'dead nil nil used))))
+          ((list 'down p _) :when (equal p owner)
+           (tls-gate-owner-down me used))
+          (_
+           (tls-gate-loop owner epoch st conn ka used))))))
+
+  ;; The gate's connection actor exited: a gate that never streamed exits at once (no producer can hold one of
+  ;; its handles); one that streamed lingers 500 ms first.
+  (def- tls-gate-owner-down ((me (pid TlsGateCmd)) (used bool)) -> sym (!io !actors)
+    (if used (tls-gate-linger me (fx+ (sys-time-ns) 500000000)) 'owner-down))
+
+  ;; Linger until deadline-ns, failing every command (queued ones first) so a late producer returns at once; the
+  ;; deadline is checked before each receive, so continuous producer traffic cannot extend it. Later callers find
+  ;; the gate dead through the runtime's liveness check.
+  (def- tls-gate-linger ((me (pid TlsGateCmd)) (deadline-ns i64)) -> sym (!io !actors)
+    (let ((left-ms (fx/ (fx- deadline-ns (sys-time-ns)) 1000000)))
+      (if (fx<= left-ms 0)
+        'owner-down
+        (recv-match
+          ((TlsGateWrite r sid n _w _f)
+           (send r (TlsGateReply me sid n 'fail nil nil))
+           (tls-gate-linger me deadline-ns))
+          ((TlsGateClaim r e n _c _w _k)
+           (send r (TlsGateReply me e n 'fail nil nil))
+           (tls-gate-linger me deadline-ns))
+          ((TlsGateClose r e n)
+           (send r (TlsGateReply me e n 'abort nil nil))
+           (tls-gate-linger me deadline-ns))
+          (_
+           (tls-gate-linger me deadline-ns))
+          ((:after left-ms)
+           'owner-down)))))
+
+  ;; Spawn the gate for connection actor owner; it exits with owner (after the grace period if it streamed).
+  (def- tls-gate-spawn ((owner (pid TlsGateAns))) -> (pid TlsGateCmd) (!io !actors)
+    (spawn (lambda () (monitor owner) (tls-gate-loop owner 1 'idle nil nil nil)) nil))
+
+  ;; Build a GateRes; the typed signature carries the tuple type out of recv-match clauses.
+  (def- gate-res ((outcome sym) (conn (? tls/TLSConnection)) (ka bool)) -> GateRes
+    (vec outcome conn ka))
+
+  ;; Wait for the gate's reply to (key, nonce) without monitoring it: after each silent slice (doubling to 1 s) ask
+  ;; the runtime whether the gate still lives. Returns the reply, 'gone (gate dead) or 'timeout at deadline-ns.
+  (def- tls-gate-await ((gate (pid TlsGateCmd)) (key i64) (nonce i64) (slice-ms i64) (deadline-ns i64))
+                       -> GateRes (!io !actors)
+    (let* ((left-ms (fx/ (fx- deadline-ns (sys-time-ns)) 1000000))
+           (last (fx<= left-ms slice-ms))
+           (wait-ms (cond ((not last) slice-ms) ((fx> left-ms 0) left-ms) (t 0)))
+           ((res GateRes)
+            (recv-match
+              ((TlsGateReply from k n outcome conn ka) :when (and (equal from gate) (fx= k key) (fx= n nonce))
+               (gate-res outcome conn ka))
+              ((:after wait-ms)
+               (gate-res (if last 'timeout 'slow) nil nil)))))
+      (cond
+        ((not (eq (at res 0) 'slow)) res)
+        ((__acr_rt_pid_alive gate)
+         (tls-gate-await gate key nonce (if (fx< slice-ms 500) (fx* slice-ms 2) 1000) deadline-ns))
+        ;; The reaper clears the gate's live flag with a release store after its last send and the check reads
+        ;; it with acquire, so a reply sent before the gate died is already queued here.
+        (t (recv-match
+             ((TlsGateReply from k n outcome conn ka) :when (and (equal from gate) (fx= k key) (fx= n nonce))
+              (gate-res outcome conn ka))
+             ((:after 0) (gate-res 'gone nil nil)))))))
+
+  ;; Send cmd, keyed by key and nonce, to gate and wait up to wait-ms (1 ms to one day) for its reply; a gate that
+  ;; already exited answers 'gone at once. A timeout aborts the connection by closing raw-fd, which fails any
+  ;; blocked gate write at once, then collects that late reply.
+  (def- tls-gate-request ((gate (pid TlsGateCmd)) (cmd TlsGateCmd) (key i64) (nonce i64) (wait-ms i64) (raw-fd i64))
+                         -> GateRes (!io !actors)
+    (if (not (__acr_rt_pid_alive gate))
+      (gate-res 'gone nil nil)
+      (let* ((ms (cond ((fx> wait-ms 86400000) 86400000) ((fx< wait-ms 1) 1) (t wait-ms)))
+             (_s (send gate cmd))
+             (res (tls-gate-await gate key nonce 1 (fx+ (sys-time-ns) (fx* ms 1000000)))))
+        (if (eq (at res 0) 'timeout)
+          (progn
+            (net/acr-tcp-close raw-fd)
+            (tls-gate-await gate key nonce 1 (fx+ (sys-time-ns) 1000000000))
+            res)
+          res))))
+
+  ;; Write one chunk (finish nil) or the terminator (finish t) of HTTPS stream st through its gate, from the
+  ;; connection actor or any other actor, returning whether the gate encrypted and sent it.
+  (def- (tls-gate-call v) ((st (map sym v)) (wire str) (finish bool)) -> bool (!io !actors)
+    (let* (((me (pid TlsGateAns)) (self))
+           (sid (get st ':tls-sid))
+           (tmo (get st ':timeout-ms))
+           (nonce (sys-time-ns))
+           (res (tls-gate-request (get st ':tls-gate) (TlsGateWrite me sid nonce wire finish) sid nonce
+                  (if (fx> tmo 0) tmo 15000) (get st ':tls-fd))))
+      (eq (at res 0) 'ok)))
 
   ;; Start a chunked/SSE response, or a header-only response when the method or status forbids a body.
-  ;; Handler framing fields are replaced; an informational status never keeps the connection alive.
-  ;; For HTTPS requests, only the connection actor may call acr-http-stream-start, passing the unmodified
-  ;; map of the current request (missing or mismatched :tls-owner is refused fail-closed without writing);
-  ;; the returned stream handle may then be written and ended from another actor.
+  ;; Handler framing fields are replaced; an informational status never keeps the connection alive. Over HTTPS
+  ;; only the connection actor may start, with the unmodified current request map (anything else is refused
+  ;; without writing); its TLS gate grants one stream per request, whose handle any actor may write and end.
   ;; RFC 9112 Section 6.1: an HTTP/1.0 request never gets Transfer-Encoding, so its body streams raw and the
   ;; connection closes to delimit it (:raw), while HTTP/1.1 (and any bare fd) keeps chunked framing.
   (def (acr-http-stream-start a k u v) ((req-or-fd a) (status i64) (headers (? (map k u)))) -> (map sym v) (!io !actors)
@@ -1373,44 +1370,23 @@
                  (cons (if ka-eff "connection: keep-alive\r\n" "connection: close\r\n") h2)))
            (wire (bytes-concat (reverse (cons "\r\n" h3)))))
       (if (and is-req (has rq ':tls-conn))
-        (let (((me (pid TlsStreamAns)) (self)))
-          (if (or (not (has rq ':tls-owner)) (not (equal me (get rq ':tls-owner))))
+        (let (((me (pid TlsGateAns)) (self)))
+          (if (or (not (has rq ':tls-owner)) (not (equal me (get rq ':tls-owner)))
+                  (not (pidp (get rq ':tls-gate))) (not (numberp (get rq ':tls-epoch))) (f64p (get rq ':tls-epoch)))
             ;; Only the HTTPS connection actor that owns this request (with an unmodified :tls-owner) may start a
-            ;; stream on its TLS state: missing or mismatched :tls-owner is refused fail-closed without writing so
-            ;; another actor cannot bypass TlsStreamTaken and race or reuse AEAD nonces.
+            ;; stream on its TLS state: anything else is refused fail-closed without writing.
             (hrec (map ':fd fd ':keep-alive nil ':timeout-ms tmo ':ok nil ':no-body no-body))
-            (let ((prior (recv-match ((TlsStreamTaken w) w) ((:after 0) nil))))
-              (if (not (null prior))
-                ;; A stream already took this connection's TLS state during this request, so the request map's
-                ;; TLSConnection is stale: a second writer would repeat its AEAD nonces. Refuse without writing, and
-                ;; put the marker back for the serve loop, which then ends the connection without another record.
-                (progn
-                  (send me (TlsStreamTaken prior))
-                  (hrec (map ':fd fd ':keep-alive nil ':timeout-ms tmo ':ok nil ':no-body no-body)))
-                (let* ((tls-conn (get rq ':tls-conn))
-                       (reaper-opt (if (and (has rq ':tls-reaper) (pidp (get rq ':tls-reaper)))
-                                     (get rq ':tls-reaper)
-                                     nil))
-                       (reaper-owned (not (null reaper-opt)))
-                       (wait-ms (if (fx> tmo 0) tmo 15000))
-                       (wpid (spawn (lambda () (monitor me) (tls-stream-writer-loop tls-conn me reaper-owned)) nil))
-                       (_reg (if reaper-owned (send reaper-opt (list 'track-writer wpid)) nil))
-                       ;; The only monitor of this writer: its one down notice is consumed by acr-http-stream-end.
-                       (_m (monitor wpid))
-                       ;; The stream writer now owns this connection's TLS state: tell the caller's serve loop
-                       ;; before any record is written, so a handler that later returns an ordinary response
-                       ;; can never encrypt with the stale (nonce-reusing) TLSConnection it still holds.
-                       (_taken (send me (TlsStreamTaken wpid)))
-                       (_s (send wpid (TlsStreamWrite me wire)))
-                       (ok (recv-match
-                             ((TlsStreamWriteRes from wok) :when (equal from wpid)
-                              (if wok t (progn (send wpid (TlsStreamCancel)) nil)))
-                             ((list 'down p _) :when (equal p wpid) (tls-writer-gone me wpid))
-                             ((:after wait-ms)
-                              (send wpid (TlsStreamCancel))
-                              nil))))
-                  (hrec (map ':fd fd ':keep-alive ka-eff ':timeout-ms tmo ':ok ok ':no-body no-body ':raw raw
-                             ':tls-writer wpid ':tls-starter me)))))))
+            ;; The gate grants one Claim per request epoch and from then on owns the TLS state: a second start,
+            ;; or a later plain response, can never reuse an AEAD nonce whatever this actor's mailbox holds.
+            (let* ((gate (get rq ':tls-gate))
+                   (epoch (get rq ':tls-epoch))
+                   (tls-conn (get rq ':tls-conn))
+                   (raw-fd (tls-conn-fd tls-conn))
+                   (nonce (sys-time-ns))
+                   (res (tls-gate-request gate (TlsGateClaim me epoch nonce tls-conn wire ka-eff) epoch nonce
+                          (if (fx> tmo 0) tmo 15000) raw-fd)))
+              (hrec (map ':fd fd ':keep-alive ka-eff ':timeout-ms tmo ':ok (eq (at res 0) 'ok) ':no-body no-body
+                         ':raw raw ':tls-gate gate ':tls-sid epoch ':tls-fd raw-fd ':tls-starter me)))))
         (let* ((nw (net/acr-tcp-write-opt fd wire tmo))
                (ok (and (not (null nw)) (fx= nw (len wire)))))
           (hrec (map ':fd fd ':keep-alive ka-eff ':timeout-ms tmo ':ok ok ':no-body no-body ':raw raw))))))
@@ -1426,96 +1402,22 @@
             t
             (let ((tmo (get st ':timeout-ms))
                   (frame (if (get st ':raw) data (cat (int-to-hex n) "\r\n" data "\r\n"))))
-              (if (has st ':tls-writer)
-                (let* (((me (pid TlsStreamAns)) (self))
-                       (wpid (get st ':tls-writer))
-                       ;; The starter reuses the stream's single monitor; any other caller uses a one-shot
-                       ;; linked proxy so repeated chunks never pile up stale down notices in its mailbox.
-                       (own (and (has st ':tls-starter) (equal me (get st ':tls-starter))))
-                       (wait-ms (if (fx> tmo 0) tmo 15000)))
-                  (if own
-                    (progn
-                      (send wpid (TlsStreamWrite me frame))
-                      (recv-match
-                        ((TlsStreamWriteRes from wok) :when (equal from wpid)
-                         (if wok t (progn (send wpid (TlsStreamCancel)) nil)))
-                        ((list 'down p _) :when (equal p wpid) (tls-writer-gone me wpid))
-                        ((TlsStreamGone w) :when (equal w wpid) (tls-writer-gone me wpid))
-                        ((:after wait-ms)
-                         (send wpid (TlsStreamCancel))
-                         nil)))
-                    (let* (((proxy (pid TlsStreamAns))
-                            (spawn (lambda () (tls-stream-proxy-write wpid me wait-ms)) nil))
-                           (_m (monitor proxy)))
-                      (send wpid (TlsStreamWrite proxy frame))
-                      (recv-match
-                        ((TlsStreamProxyWrite from wok) :when (equal from proxy)
-                         (tls-proxy-reap proxy)
-                         wok)
-                        ((list 'down p _) :when (equal p proxy) nil)))))
+              (if (has st ':tls-gate)
+                (tls-gate-call st frame nil)
                 (let* ((fd (get st ':fd))
                        (nw (net/acr-tcp-write-opt fd frame tmo)))
                   (and (not (null nw)) (fx= nw (len frame)))))))))))
 
-  ;; Finish a chunked stream (no terminator on header-only or HTTP/1.0 :raw responses, whose close ends the
-  ;; body) and hand back any TLS state. Returns a streamed completion marker map so handlers can return it directly.
+  ;; Finish a chunked stream (no terminator on header-only or HTTP/1.0 :raw responses, whose close ends the body),
+  ;; returning a streamed completion marker map handlers can return directly; HTTPS final state stays at the gate.
   (def (acr-http-stream-end u v) ((st0 (map sym u))) -> (map sym v) (!io !actors)
     (let ((st (if (fx= 0 1) 'stream st0)))
       (cond
-        ((has st ':tls-writer)
-         (let* (((me (pid TlsStreamAns)) (self))
-                (wpid (get st ':tls-writer))
-                (own (and (has st ':tls-starter) (equal me (get st ':tls-starter))))
-                (tmo (get st ':timeout-ms)))
-           (cond
-             ((and own (not (get st ':ok)))
-              (send wpid (TlsStreamCancel))
-              (tls-writer-reap wpid)
-              (hrec (map ':streamed t ':keep-alive nil ':ok nil ':tls-conn nil)))
-             (own
-              (let ((wait-ms (if (fx> tmo 0) tmo 15000)))
-                (send wpid (TlsStreamFinish me (if (or (get st ':no-body) (get st ':raw)) "" "0\r\n\r\n")))
-                (recv-match
-                  ((TlsStreamFinishRes from ok final-conn) :when (equal from wpid)
-                   (if (not (null final-conn))
-                     (send wpid (TlsStreamFinishAck))
-                     nil)
-                   (tls-writer-reap wpid)
-                   (hrec (map ':streamed t ':keep-alive (and ok (get st ':keep-alive))
-                              ':ok ok ':tls-conn final-conn ':tls-reaped t)))
-                  ((list 'down p _) :when (equal p wpid)
-                   (hrec (map ':streamed t ':keep-alive nil ':ok nil ':tls-conn nil)))
-                  ((TlsStreamGone w) :when (equal w wpid)
-                   (hrec (map ':streamed t ':keep-alive nil ':ok nil ':tls-conn nil)))
-                  ((:after wait-ms)
-                   (send wpid (TlsStreamCancel))
-                   (tls-writer-reap wpid)
-                   (hrec (map ':streamed t ':keep-alive nil ':ok nil ':tls-conn nil))))))
-             ((not (get st ':ok))
-              (let* (((proxy (pid TlsStreamAns))
-                      (spawn (lambda () (tls-stream-proxy-finish wpid me 0 t)) nil))
-                     (_m (monitor proxy)))
-                (recv-match
-                  ((TlsStreamProxyFinish from _ok _fc) :when (equal from proxy)
-                   (tls-proxy-reap proxy)
-                   (hrec (map ':streamed t ':keep-alive nil ':ok nil ':tls-conn nil)))
-                  ((list 'down p _) :when (equal p proxy)
-                   (hrec (map ':streamed t ':keep-alive nil ':ok nil ':tls-conn nil))))))
-             (t
-              (let* ((wait-ms (if (fx> tmo 0) tmo 15000))
-                     ((proxy (pid TlsStreamAns))
-                      (spawn (lambda () (tls-stream-proxy-finish wpid me wait-ms nil)) nil))
-                     (_m (monitor proxy)))
-                (send wpid (TlsStreamFinish proxy (if (or (get st ':no-body) (get st ':raw)) "" "0\r\n\r\n")))
-                (recv-match
-                  ((TlsStreamProxyFinish from ok final-conn) :when (equal from proxy)
-                   (tls-proxy-reap proxy)
-                   (hrec (map ':streamed t ':keep-alive (and ok (get st ':keep-alive))
-                              ':ok ok ':tls-conn final-conn ':tls-reaped nil)))
-                  ((list 'down p _) :when (equal p proxy)
-                   (hrec (map ':streamed t ':keep-alive nil ':ok nil ':tls-conn nil)))))))))
         ((not (get st ':ok))
          (hrec (map ':streamed t ':keep-alive nil ':ok nil)))
+        ((has st ':tls-gate)
+         (let ((ok (tls-gate-call st (if (or (get st ':no-body) (get st ':raw)) "" "0\r\n\r\n") t)))
+           (hrec (map ':streamed t ':keep-alive (and ok (get st ':keep-alive)) ':ok ok))))
         ((or (get st ':no-body) (get st ':raw))
          (hrec (map ':streamed t ':keep-alive (get st ':keep-alive) ':ok t)))
         (t
@@ -1953,7 +1855,7 @@
   ;; Stop-time drain of a plain or HTTPS reaper (acr-http-stop): until pending distinct acceptors have reported
   ;; 'drained (each after handing over its last accepted fd; acked lists them, so a repeated report never counts
   ;; twice) or deadline-ns passes, every accepted socket still arriving is closed instead of served, and connection
-  ;; exits and stream writers are tracked as usual. Other requests are set aside for reaper-drain-finish.
+  ;; exits are tracked as usual. Other requests are set aside for reaper-drain-finish.
   ;; Returns the updated active map.
   (def- (reaper-drain m a h) ((active (map (pid m) i64)) (pending i64) (acked (list a)) (deadline-ns i64)
                               (held (list h))) -> (map (pid m) i64) (!io !actors)
@@ -1986,10 +1888,6 @@
                        (if (and (not (eq (nth 2 msg) 'normal)) (fx>= cfd 0)) (net/acr-tcp-close cfd) nil)
                        (reaper-drain (del active cpid) pending acked deadline-ns held))
                      (reaper-drain active pending acked deadline-ns held))))
-                ((and (pairp msg) (eq (car msg) 'track-writer))
-                 (let ((wpid (nth 1 msg)))
-                   (monitor wpid)
-                   (reaper-drain (put active wpid -1) pending acked deadline-ns held)))
                 (t
                  (reaper-drain active pending acked deadline-ns (cons msg held))))))))))
 
@@ -2254,22 +2152,12 @@
                                    ':keep-alive ka ':write-timeout-ms wr-tmo))
                         rest0 c1)))))))))))
 
-  ;; Drain every TlsStreamTaken marker acr-http-stream-start left in this actor's mailbox, returning the
-  ;; most recent stream writer that took over the connection's TLS state (nil when none did). The serve
-  ;; loop's own TLSConnection is stale from that moment on: reusing it would repeat an AES-GCM nonce.
-  (def- tls-drain-taken ((last (? (pid TlsStreamCmd)))) -> (? (pid TlsStreamCmd)) !actors
-    (let ((w (recv-match
-               ((TlsStreamTaken wpid) wpid)
-               ((:after 0) nil))))
-      (if (null w)
-        last
-        (tls-drain-taken w))))
-
-  ;; Serves sequential HTTP/1.1 keep-alive requests over one accepted TLS 1.3 connection.
-  ;; Returns the latest usable TLSConnection for authenticated close_notify, or nil if already closed.
+  ;; Serves sequential keep-alive requests over one TLS 1.3 connection, closing each request's epoch at the
+  ;; connection's TLS gate (spawned with the first request) before writing: its own state only on 'free, the
+  ;; gate's final state on 'done, nothing otherwise. Returns the TLSConnection for close_notify, or nil.
   (def- (https-conn-serve-loop v w !e) ((conn tls/TLSConnection) (buf str)
                                         (handler (fn ((map sym v)) (map sym w) !e))
-                                        (cfg (map sym i64)) (rem-reqs i64) (reaper (pid HttpsReaperMsg)))
+                                        (cfg (map sym i64)) (rem-reqs i64) (gate0 (? (pid TlsGateCmd))) (epoch i64))
                                        -> (? tls/TLSConnection) (!io !actors !e)
     (if (fx<= rem-reqs 0)
       conn
@@ -2286,43 +2174,40 @@
               ((eq tag 'bad-request)
                (tls-write-http-response c1 (acr-http-text 400 "Bad Request") nil nil))
               (t c1)))
-          (let* ((req1 (if (fx= 0 1) 'req req0))
+          (let* (((me (pid TlsGateAns)) (self))
+                 (gate (if (null gate0) (tls-gate-spawn me) gate0))
+                 (req1 (if (fx= 0 1) 'req req0))
                  (next-buf (at rr 3))
                  (ka (and (get req1 ':keep-alive) (fx> rem-reqs 1)))
                  (req2 (if (eq (get req1 ':keep-alive) ka) req1 (put req1 ':keep-alive ka)))
-                 (req (put (put req2 ':tls-reaper reaper) ':tls-owner (self)))
+                 (req (put (put (put req2 ':tls-owner me) ':tls-gate gate) ':tls-epoch epoch))
                  (head-p (equal (get req ':method) "HEAD"))
                  (resp (if (fx= 0 1) 'resp (handler req)))
-                 ;; Checked for every handler outcome, so the marker never leaks into a later request.
-                 (taken (tls-drain-taken nil)))
+                 (tmo (get cfg ':write-timeout-ms))
+                 (nonce (sys-time-ns))
+                 ;; Asked of the gate after every handler outcome, never of this actor's own mailbox.
+                 (closed (tls-gate-request gate (TlsGateClose me epoch nonce) epoch nonce
+                           (if (fx> tmo 0) tmo 15000) (tls-conn-fd c1)))
+                 (outcome (at closed 0)))
             (cond
-              ((and (mapp resp) (get resp ':streamed))
-               (let ((c2 (if (has resp ':tls-conn) (get resp ':tls-conn) nil)))
+              ((eq outcome 'done)
+               (let ((cf (at closed 1)))
                  (cond
-                   ((and ka (get resp ':keep-alive) (not (null c2)))
-                    ;; If another actor ended the stream, consume this connection actor's single monitor notice
-                    ;; for the already-exiting writer so keep-alive connections never accumulate stale downs.
-                    (if (and (not (null taken)) (not (and (has resp ':tls-reaped) (get resp ':tls-reaped))))
-                      (tls-writer-reap taken)
-                      nil)
-                    (https-conn-serve-loop c2 next-buf handler cfg (fx- rem-reqs 1) reaper))
-                   ((not (null c2)) c2)
-                   (t
-                    (if (not (null taken)) (send taken (TlsStreamCancel)) nil)
-                    nil))))
-              ;; A handler that started a stream and then returned an ordinary response left this loop
-              ;; holding TLS state the stream writer already advanced. Writing it would reuse that
-              ;; AEAD nonce, so abort the connection: cancel the writer (it closes the raw socket once)
-              ;; and emit no record at all.
-              ((not (null taken))
-               (send taken (TlsStreamCancel))
-               nil)
+                   ((null cf) nil)
+                   ((and ka (at closed 2) (mapp resp) (get resp ':streamed) (get resp ':keep-alive))
+                    (https-conn-serve-loop cf next-buf handler cfg (fx- rem-reqs 1) gate (fx+ epoch 1)))
+                   ;; A finished stream already answered the request: close, ignoring any further response.
+                   (t cf))))
+              ;; The stream is still open or failed, or the gate did not answer: c1 may be stale, so write nothing.
+              ((not (eq outcome 'free)) nil)
+              ;; A streamed marker without a granted stream wrote no response: close rather than desync.
+              ((and (mapp resp) (get resp ':streamed)) nil)
               ((mapp resp)
                (let* ((ka2 (and ka (not (status-interim-p (get resp ':status))) (not (resp-closes-conn-p resp))))
                       (c2 (tls-write-http-response c1 resp ka2 head-p)))
                  (cond
                    ((null c2) nil)
-                   (ka2 (https-conn-serve-loop c2 next-buf handler cfg (fx- rem-reqs 1) reaper))
+                   (ka2 (https-conn-serve-loop c2 next-buf handler cfg (fx- rem-reqs 1) gate (fx+ epoch 1)))
                    (t c2))))
               (t
                (tls-write-http-response c1 (acr-http-text 500 "Invalid Handler Response") nil nil))))))))
@@ -2341,7 +2226,7 @@
           (send reaper (cons 'closed (cons (self) nil)))
           'bad-handshake)
         (let ((final-conn (https-conn-serve-loop conn "" handler cfg
-                            (get cfg ':max-keep-alive-requests) reaper)))
+                            (get cfg ':max-keep-alive-requests) nil 1)))
           (if (not (null final-conn))
             (tls/acr-tls-close final-conn)
             (net/acr-tcp-close cfd))
@@ -2349,7 +2234,7 @@
           'ok))))
 
   ;; Wait for 'down from every killed HTTPS connection actor (or deadline), closing any late accepted sockets.
-  (def- https-reaper-await-downs ((active (map (pid HttpsTracked) i64)) (deadline-ns i64)) -> bool (!io !actors)
+  (def- https-reaper-await-downs ((active (map (pid HttpConnMsg) i64)) (deadline-ns i64)) -> bool (!io !actors)
     (if (fx= (len active) 0)
       t
       (let ((rem-ms (/ (- deadline-ns (sys-time-ns)) 1000000)))
@@ -2371,12 +2256,12 @@
                   (t
                    (https-reaper-await-downs active deadline-ns))))))))))
 
-  ;; Connection spawner & crash-cleanup reaper for HTTPS connections.
-  ;; Tracks only raw TCP fds (never stale TLSConnection seq state) so crash/stop cleanup cannot reuse an AEAD nonce.
+  ;; Connection spawner & crash-cleanup reaper for HTTPS connections. Tracks only raw TCP fds (never TLS seq state),
+  ;; so cleanup cannot reuse an AEAD nonce; each TLS gate monitors its connection actor and ends with it.
   (def- (https-reaper-loop v w !e) ((cert-der str) (priv-seed str)
                                     (handler (fn ((map sym v)) (map sym w) !e)) (cfg (map sym i64))
                                     (reaper-self (pid HttpsReaperMsg))
-                                    (active (map (pid HttpsTracked) i64))) -> sym (!io !fs-ro !actors !e)
+                                    (active (map (pid HttpConnMsg) i64))) -> sym (!io !fs-ro !actors !e)
     (let ((msg (recv)))
       (cond
         ((and (pairp msg) (eq (car msg) 'accept-fd))
@@ -2384,10 +2269,6 @@
                 (cpid (spawn (lambda () (https-conn-actor cfd cert-der priv-seed handler cfg reaper-self)) nil)))
            (monitor cpid)
            (https-reaper-loop cert-der priv-seed handler cfg reaper-self (put active cpid cfd))))
-        ((and (pairp msg) (eq (car msg) 'track-writer))
-         (let ((wpid (nth 1 msg)))
-           (monitor wpid)
-           (https-reaper-loop cert-der priv-seed handler cfg reaper-self (put active wpid -1))))
         ((and (pairp msg) (eq (car msg) 'closed))
          (let* ((cpid (nth 1 msg))
                 (next-active (if (has active cpid) (del active cpid) active)))
@@ -2396,9 +2277,9 @@
          (let ((cpid (nth 1 msg))
                (reason (nth 2 msg)))
            (if (has active cpid)
-             (let ((cfd (get active cpid)))
-               (if (and (not (eq reason 'normal)) (fx>= cfd 0))
-                 (net/acr-tcp-close cfd)
+             (progn
+               (if (not (eq reason 'normal))
+                 (net/acr-tcp-close (get active cpid))
                  nil)
                (https-reaper-loop cert-der priv-seed handler cfg reaper-self (del active cpid)))
              (https-reaper-loop cert-der priv-seed handler cfg reaper-self active))))

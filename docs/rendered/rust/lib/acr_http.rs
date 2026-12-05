@@ -1,5 +1,5 @@
-// [Alien pure view (rust) | 188 fns, 9 structs | 104 effectful]
-// effects: spawn=10
+// [Alien pure view (rust) | 188 fns, 9 structs | 103 effectful]
+// effects: spawn=7
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -46,49 +46,38 @@ pub mod acr_http {
         TlsBufErr(tls::Tlsconnection, String),
     }
 
-    /// Messages sent to the per-stream TLS writer actor backing chunked/SSE responses over HTTPS.
+    /// Commands to a connection's TLS stream gate, the only encrypter of streamed HTTPS records: Claim hands over the
+    /// request's TLSConnection and head for one epoch, Write sends a chunk (or the terminator) of stream sid, Close
+    /// ends the epoch. Claim and Close come only from the connection actor; each command gets one keyed reply.
     #[derive(Debug, Clone, PartialEq)]
-    pub enum TlsStreamCmd {
-        TlsStreamWrite(Pid<TlsStreamAns>, String),
-        TlsStreamFinish(Pid<TlsStreamAns>, String),
-        TlsStreamFinishAck,
-        TlsStreamCancel,
+    pub enum TlsGateCmd {
+        TlsGateClaim(Pid<TlsGateAns>, i64, i64, tls::Tlsconnection, String, bool),
+        TlsGateWrite(Pid<TlsGateAns>, i64, i64, String, bool),
+        TlsGateClose(Pid<TlsGateAns>, i64, i64),
     }
 
-    /// Replies from the per-stream TLS writer actor, plus the marker acr-http-stream-start leaves in its
-    /// caller's mailbox the moment it hands that connection's TLSConnection to a stream writer actor.
-    /// From then on the caller's own copy of the TLS state is stale: encrypting with it would reuse an
-    /// AEAD sequence number, so https-conn-serve-loop checks for this marker before writing a response.
-    /// TlsStreamGone is the self-addressed stand-in for the stream writer's one down notice (the writer is monitored
-    /// once, at stream start), left by whichever stream wait consumed that notice. TlsStreamProxyWrite and
-    /// TlsStreamProxyFinish carry replies from the one-shot linked proxy used by non-starter callers.
+    /// Gate replies: 'ok or 'fail for Claim and Write; for Close 'free (no stream, the connection's own state is
+    /// current), 'done (finished: continue with conn) or 'abort (close without another record).
     #[derive(Debug, Clone, PartialEq)]
-    pub enum TlsStreamAns {
-        TlsStreamWriteRes(Pid<TlsStreamCmd>, bool),
-        TlsStreamFinishRes(Pid<TlsStreamCmd>, bool, Option<tls::Tlsconnection>),
-        TlsStreamTaken(Pid<TlsStreamCmd>),
-        TlsStreamGone(Pid<TlsStreamCmd>),
-        TlsStreamProxyWrite(Pid<TlsStreamAns>, bool),
-        TlsStreamProxyFinish(Pid<TlsStreamAns>, bool, Option<tls::Tlsconnection>),
+    pub enum TlsGateAns {
+        TlsGateReply(Pid<TlsGateCmd>, i64, i64, Symbol, Option<tls::Tlsconnection>, bool),
     }
 
-    /// Mailbox protocol of a per-connection HTTP/HTTPS actor: the reaper only monitors and kills it, so no
-    /// module message is ever sent to the handle. The marker names that empty protocol and closes the reaper
-    /// alias chain; no value of it is built or sent.
+    /// A waited gate reply #(outcome conn ka); outcome is also 'gone (the gate is dead) or 'timeout.
+    pub type GateRes = (Symbol, Option<tls::Tlsconnection>, bool);
+
+    /// Mailbox protocol of a per-connection HTTP/HTTPS actor as the reaper sees it: the reaper only monitors and
+    /// kills it, so it never sends a module message through this handle. The marker names that empty protocol and
+    /// closes the reaper alias chain; no value of it is built or sent.
     #[derive(Debug, Clone, PartialEq)]
     pub enum HttpConnMsg {
         HttpConnUnmodelled,
     }
 
-    /// Handles the HTTPS reaper tracks in its active map: per-connection actors and the per-stream TLS
-    /// writers registered by 'track-writer, which it likewise only monitors and kills.
-    pub type HttpsTracked = AlienVal<(HttpConnMsg, TlsStreamCmd)>;
-
-    /// Messages accepted by the HTTPS reaper: (list 'accept-fd client-fd), (list 'track-writer wpid),
-    /// (list 'closed conn-pid), (list 'drained acceptor), (list 'drain n reply-to) and (list 'stop reply-to).
-    /// The accept loop hands over a raw accepted socket; its TLS handshake runs inside the per-connection actor
-    /// the reaper spawns.
-    pub type HttpsReaperMsg = Vec<AlienVal<(Symbol, i64, Pid<HttpsTracked>, Pid<TlsStreamCmd>, Pid<sup::Supnotice>, sup::Suppid)>>;
+    /// Messages accepted by the HTTPS reaper: (list 'accept-fd client-fd), (list 'closed conn-pid), (list 'drained
+    /// acceptor), (list 'drain n reply-to) and (list 'stop reply-to). The accept loop hands over a raw accepted
+    /// socket; its TLS handshake runs inside the per-connection actor the reaper spawns.
+    pub type HttpsReaperMsg = Vec<AlienVal<(Symbol, i64, Pid<HttpConnMsg>, Pid<sup::Supnotice>, sup::Suppid)>>;
 
     /// Messages accepted by the plain-HTTP connection reaper: a bare accepted client fd, or one of the
     /// list commands (list 'accept fd), (list 'closed conn-pid), (list 'drained acceptor), (list 'drain n reply-to)
@@ -2050,255 +2039,262 @@ pub mod acr_http {
         tls::acr_tls_write(conn, wire)
     }
 
-    /// Close a TLSConnection's underlying TCP fd directly without emitting a TLS record.
+    /// Non-inlinable hook stub rewritten by src/xa_acr_pass.aln to (call.rt (sym rt_acr_pid_alive) p): whether a
+    /// local pid names a live actor, with no monitor, spawn or allocation. Calls (self) so stock -O2 leaf inlining
+    /// never eliminates the direct call site.
     // local
-    // !caps: !io
-    fn tls_close_raw_fd(conn: Option<tls::Tlsconnection>) -> bool {
-        if (!conn.is_none()) {
-            net::acr_tcp_close(tls_conn_fd(conn))
-        } else {
+    // !caps: !actors
+    fn __acr_rt_pid_alive<M>(p: Pid<M>) -> bool {
+        let _s = self_();
+        if al_eq(p, _s) {
             true
+        } else {
+            pidp(p)
         }
     }
 
-    /// Per-stream TLS writer actor advancing TLSConnection sequence numbers across chunked/SSE writes.
-    /// Monitors owner and honors TlsStreamCancel so timeouts or orphaned streams never leak an open TLS socket.
-    /// When reaper-owned is nil, closes the raw fd on any owner exit (normal or crash); when reaper-owned is t,
-    /// closes on normal exit while the HTTPS reaper owns crash cleanup so the fd is closed exactly once.
+    /// Connection-scoped TLS stream gate. Holding the stream's TLSConnection here, not as a marker in the handler's
+    /// mailbox, means no drain (recv, recv-timeout, wildcard recv-match) or ALIEN_ACR_MAX_MBOX can hide a hand-off:
+    /// one Claim per epoch, and Close tells the connection actor whether its own state is still current.
+    /// st: 'idle, 'open (streaming), 'done (conn kept for Close) or 'dead; used: some stream was ever granted.
     // local
     // !caps: (!io !actors)
-    fn tls_stream_writer_loop(conn: Option<tls::Tlsconnection>, owner: Pid<TlsStreamAns>, reaper_owned: bool) -> Symbol {
-        let wself = self_();
-        let __xar_msg = recv(); // recv-match
-        if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
-            (|p, reason| (p == owner))(head(tail(__xar_msg)), head(tail(tail(__xar_msg))))) {
-            let p = head(tail(__xar_msg));
-            let reason = head(tail(tail(__xar_msg)));
-            if ((!al_truthy(reaper_owned)) || al_eq(reason, sym("normal"))) {
-                tls_close_raw_fd(conn);
-            }
-            sym("owner-down")
-        } else if matches!(__xar_msg, acr_http::TlsStreamCmd::TlsStreamCancel) {
-            tls_close_raw_fd(conn);
-            sym("cancelled")
-        } else if matches!(__xar_msg, acr_http::TlsStreamCmd::TlsStreamWrite(..)) {
-            let reply_to = __xar_msg.reply_to;
-            let wire = __xar_msg.wire;
-            if conn.is_none() {
-                send(reply_to, acr_http::TlsStreamAns::TlsStreamWriteRes(wself, None));
-                tls_stream_writer_loop(None, owner, reaper_owned)
-            } else {
-                let c2 = tls::acr_tls_write(conn, wire);
-                send(reply_to, acr_http::TlsStreamAns::TlsStreamWriteRes(wself, (!c2.is_none())));
-                tls_stream_writer_loop(c2, owner, reaper_owned)
-            }
-        } else if matches!(__xar_msg, acr_http::TlsStreamCmd::TlsStreamFinish(..)) {
-            let reply_to = __xar_msg.reply_to;
-            let wire = __xar_msg.wire;
-            let c2 = (if conn.is_none() { None } else { (if (wire.len() == 0) { conn } else { tls::acr_tls_write(conn, wire) }) });
-            if c2.is_none() {
-                send(reply_to, acr_http::TlsStreamAns::TlsStreamFinishRes(wself, None, None));
-                sym("done")
-            } else {
-                send(reply_to, acr_http::TlsStreamAns::TlsStreamFinishRes(wself, true, c2));
-                let __xar_msg_2 = recv(); // recv-match
-                if matches!(__xar_msg_2, acr_http::TlsStreamCmd::TlsStreamFinishAck) {
-                    sym("done")
-                } else if matches!(__xar_msg_2, acr_http::TlsStreamCmd::TlsStreamCancel) {
-                    tls_close_raw_fd(c2);
-                    sym("cancelled")
-                } else if ((is_pair(__xar_msg_2) && (head(__xar_msg_2) == sym("down")) && (is_pair(tail(__xar_msg_2)) && (is_pair(tail(tail(__xar_msg_2))) && tail(tail(tail(__xar_msg_2))).is_none()))) &&
-                    (|p, reason| (p == owner))(head(tail(__xar_msg_2)), head(tail(tail(__xar_msg_2))))) {
-                    let p = head(tail(__xar_msg_2));
-                    let reason = head(tail(tail(__xar_msg_2)));
-                    if ((!al_truthy(reaper_owned)) || al_eq(reason, sym("normal"))) {
-                        tls_close_raw_fd(c2);
-                    }
-                    sym("owner-down")
-                } else {
-                    None
-                }
-            }
+    fn tls_gate_loop(owner: Pid<TlsGateAns>, epoch: i64, st: Symbol, conn: Option<tls::Tlsconnection>, ka: bool, used: bool) -> Symbol {
+        let me: Pid<TlsGateCmd> = self_();
+        if (!al_truthy(__acr_rt_pid_alive(owner))) {
+            tls_gate_owner_down(me, used)
         } else {
-            tls_stream_writer_loop(conn, owner, reaper_owned)
+            let __xar_msg = recv(); // recv-match
+            if matches!(__xar_msg, acr_http::TlsGateCmd::TlsGateClaim(..)) {
+                let r = __xar_msg.reply_to;
+                let e = __xar_msg.epoch;
+                let n = __xar_msg.nonce;
+                let c = __xar_msg.conn;
+                let wire = __xar_msg.wire;
+                let k = __xar_msg.ka;
+                if (al_eq(st, sym("idle")) && (e == epoch) && (r == owner)) {
+                    let c2 = tls::acr_tls_write(c, wire);
+                    send(
+                        r,
+                        acr_http::TlsGateAns::TlsGateReply(
+                            me,
+                            e,
+                            n,
+                            (if c2.is_none() { sym("fail") } else { sym("ok") }),
+                            None,
+                            None
+                        )
+                    );
+                    tls_gate_loop(owner, epoch, (if c2.is_none() { sym("dead") } else { sym("open") }), c2, k, true)
+                } else {
+                    send(r, acr_http::TlsGateAns::TlsGateReply(me, e, n, sym("fail"), None, None));
+                    tls_gate_loop(owner, epoch, st, conn, ka, used)
+                }
+            } else if matches!(__xar_msg, acr_http::TlsGateCmd::TlsGateWrite(..)) {
+                let r = __xar_msg.reply_to;
+                let sid = __xar_msg.sid;
+                let n = __xar_msg.nonce;
+                let wire = __xar_msg.wire;
+                let fin = __xar_msg.finish;
+                if (al_eq(st, sym("open")) && (sid == epoch) && (!conn.is_none())) {
+                    let c2 = (if (wire.len() == 0) { conn } else { tls::acr_tls_write(conn, wire) });
+                    send(
+                        r,
+                        acr_http::TlsGateAns::TlsGateReply(
+                            me,
+                            sid,
+                            n,
+                            (if c2.is_none() { sym("fail") } else { sym("ok") }),
+                            None,
+                            None
+                        )
+                    );
+                    tls_gate_loop(owner, epoch, (if c2.is_none() { sym("dead") } else { (if al_truthy(fin) { sym("done") } else { sym("open") }) }), c2, ka, used)
+                } else {
+                    send(r, acr_http::TlsGateAns::TlsGateReply(me, sid, n, sym("fail"), None, None));
+                    tls_gate_loop(owner, epoch, st, conn, ka, used)
+                }
+            } else if matches!(__xar_msg, acr_http::TlsGateCmd::TlsGateClose(..)) {
+                let r = __xar_msg.reply_to;
+                let e = __xar_msg.epoch;
+                let n = __xar_msg.nonce;
+                if (!((r == owner) && (e == epoch))) {
+                    send(r, acr_http::TlsGateAns::TlsGateReply(me, e, n, sym("abort"), None, None));
+                    tls_gate_loop(owner, epoch, st, conn, ka, used)
+                } else if al_eq(st, sym("idle")) {
+                    send(r, acr_http::TlsGateAns::TlsGateReply(me, e, n, sym("free"), None, None));
+                    tls_gate_loop(owner, al_wrap((epoch + 1)), sym("idle"), None, None, used)
+                } else if al_eq(st, sym("done")) {
+                    send(r, acr_http::TlsGateAns::TlsGateReply(me, e, n, sym("done"), conn, ka));
+                    tls_gate_loop(owner, al_wrap((epoch + 1)), sym("idle"), None, None, used)
+                } else {
+                    send(r, acr_http::TlsGateAns::TlsGateReply(me, e, n, sym("abort"), None, None));
+                    tls_gate_loop(owner, epoch, sym("dead"), None, None, used)
+                }
+            } else if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
+                (|p| (p == owner))(head(tail(__xar_msg)))) {
+                let p = head(tail(__xar_msg));
+                tls_gate_owner_down(me, used)
+            } else {
+                tls_gate_loop(owner, epoch, st, conn, ka, used)
+            }
         }
     }
 
-    /// A stream wait consumed writer wpid's one down notice: leave a TlsStreamGone marker in its place so every later
-    /// wait on this stream fails at once instead of timing out, and fail this one (nil).
+    /// The gate's connection actor exited: a gate that never streamed exits at once (no producer can hold one of
+    /// its handles); one that streamed lingers 500 ms first.
     // local
-    // !caps: !actors
-    fn tls_writer_gone(me: Pid<TlsStreamAns>, wpid: Pid<TlsStreamCmd>) -> bool {
-        send(me, acr_http::TlsStreamAns::TlsStreamGone(wpid));
-        None
+    // !caps: (!io !actors)
+    fn tls_gate_owner_down(me: Pid<TlsGateCmd>, used: bool) -> Symbol {
+        if al_truthy(used) {
+            tls_gate_linger(me, al_wrap((sys_time_ns() + 500000000)))
+        } else {
+            sym("owner-down")
+        }
     }
 
-    /// Consume writer wpid's down notice (or the TlsStreamGone marker standing in for it) once the writer is exiting,
-    /// so a finished or cancelled stream leaves nothing behind in the connection actor's mailbox.
+    /// Linger until deadline-ns, failing every command (queued ones first) so a late producer returns at once; the
+    /// deadline is checked before each receive, so continuous producer traffic cannot extend it. Later callers find
+    /// the gate dead through the runtime's liveness check.
     // local
-    // !caps: !actors
-    fn tls_writer_reap(wpid: Pid<TlsStreamCmd>) -> bool {
-        let __xar_msg = recv_timeout(2000); // recv-match
-        match __xar_msg {
-            None => {
-                None
-            }
-            Some(__xar_m) => {
-                if ((is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
-                    (|p| (p == wpid))(head(tail(__xar_m)))) {
-                    let p = head(tail(__xar_m));
-                    true
-                } else if (matches!(__xar_m, acr_http::TlsStreamAns::TlsStreamGone(..)) &&
-                    (|w| (w == wpid))(__xar_m.writer)) {
-                    let w = __xar_m.writer;
-                    true
-                } else {
-                    None
+    // !caps: (!io !actors)
+    fn tls_gate_linger(me: Pid<TlsGateCmd>, deadline_ns: i64) -> Symbol {
+        let left_ms = al_wrap(al_div(al_wrap((deadline_ns - sys_time_ns())), 1000000));
+        if (left_ms <= 0) {
+            sym("owner-down")
+        } else {
+            let __xar_msg = recv_timeout(left_ms); // recv-match
+            match __xar_msg {
+                None => {
+                    sym("owner-down")
+                }
+                Some(__xar_m) => {
+                    match __xar_m {
+                        acr_http::TlsGateCmd::TlsGateWrite(r, sid, n, _w, _f) => {
+                            send(r, acr_http::TlsGateAns::TlsGateReply(me, sid, n, sym("fail"), None, None));
+                            tls_gate_linger(me, deadline_ns)
+                        }
+                        acr_http::TlsGateCmd::TlsGateClaim(r, e, n, _c, _w, _k) => {
+                            send(r, acr_http::TlsGateAns::TlsGateReply(me, e, n, sym("fail"), None, None));
+                            tls_gate_linger(me, deadline_ns)
+                        }
+                        acr_http::TlsGateCmd::TlsGateClose(r, e, n) => {
+                            send(r, acr_http::TlsGateAns::TlsGateReply(me, e, n, sym("abort"), None, None));
+                            tls_gate_linger(me, deadline_ns)
+                        }
+                        _ => {
+                            tls_gate_linger(me, deadline_ns)
+                        }
+                    }
                 }
             }
         }
     }
 
-    /// Consume a one-shot non-starter stream proxy's single down notice once it has replied.
+    /// Spawn the gate for connection actor owner; it exits with owner (after the grace period if it streamed).
     // local
-    // !caps: !actors
-    fn tls_proxy_reap(proxy: Pid<TlsStreamAns>) -> bool {
-        let __xar_msg = recv_timeout(2000); // recv-match
-        match __xar_msg {
-            None => {
-                None
-            }
-            Some(__xar_m) => {
-                if ((is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
-                    (|p| (p == proxy))(head(tail(__xar_m)))) {
-                    let p = head(tail(__xar_m));
-                    true
-                } else {
-                    None
-                }
-            }
-        }
+    // !caps: (!io !actors)
+    fn tls_gate_spawn(owner: Pid<TlsGateAns>) -> Pid<TlsGateCmd> {
+        spawn(
+            (|| {
+                monitor(owner);
+                tls_gate_loop(owner, 1, sym("idle"), None, None, None)
+            }),
+            None
+        )
     }
 
-    /// Wait for a linked stream writer's exit signal once it has been finished or cancelled.
+    /// Build a GateRes; the typed signature carries the tuple type out of recv-match clauses.
     // local
-    // !caps: !actors
-    fn tls_proxy_await_exit(wpid: Pid<TlsStreamCmd>) -> bool {
-        let __xar_msg = recv_timeout(2000); // recv-match
-        match __xar_msg {
-            None => {
-                None
-            }
-            Some(__xar_m) => {
-                if ((is_pair(__xar_m) && (head(__xar_m) == sym("exit")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
-                    (|p| (p == wpid))(head(tail(__xar_m)))) {
-                    let p = head(tail(__xar_m));
-                    true
-                } else {
-                    None
-                }
-            }
-        }
+    fn gate_res(outcome: Symbol, conn: Option<tls::Tlsconnection>, ka: bool) -> GateRes {
+        vec![outcome, conn, ka]
     }
 
-    /// One-shot proxy for a non-starter actor's HTTPS stream chunk write: links wpid while trapping exits
-    /// so writer death wakes immediately, then unlinks before exiting so neither wpid's link/monitor list
-    /// nor the caller's mailbox accumulates state across chunks.
+    /// Wait for the gate's reply to (key, nonce) without monitoring it: after each silent slice (doubling to 1 s) ask
+    /// the runtime whether the gate still lives. Returns the reply, 'gone (gate dead) or 'timeout at deadline-ns.
     // local
-    // !caps: !actors
-    fn tls_stream_proxy_write(wpid: Pid<TlsStreamCmd>, caller: Pid<TlsStreamAns>, wait_ms: i64) -> Symbol {
-        sup::trap_exit(true);
-        sup::link(wpid);
-        let pself: Pid<TlsStreamAns> = self_();
-        let ok = {
+    // !caps: (!io !actors)
+    fn tls_gate_await(gate: Pid<TlsGateCmd>, key: i64, nonce: i64, slice_ms: i64, deadline_ns: i64) -> GateRes {
+        let left_ms = al_wrap(al_div(al_wrap((deadline_ns - sys_time_ns())), 1000000));
+        let last = (left_ms <= slice_ms);
+        let wait_ms = (if (!al_truthy(last)) { slice_ms } else { (if (left_ms > 0) { left_ms } else { 0 }) });
+        let res: GateRes = {
             let __xar_msg = recv_timeout(wait_ms); // recv-match
             match __xar_msg {
                 None => {
-                    send(wpid, acr_http::TlsStreamCmd::TlsStreamCancel);
-                    None
+                    gate_res((if al_truthy(last) { sym("timeout") } else { sym("slow") }), None, None)
                 }
                 Some(__xar_m) => {
-                    if (matches!(__xar_m, acr_http::TlsStreamAns::TlsStreamWriteRes(..)) &&
-                        (|from, wok| (from == wpid))(__xar_m.from, __xar_m.ok)) {
-                        let from = __xar_m.from;
-                        let wok = __xar_m.ok;
-                        if al_truthy(wok) {
-                            true
-                        } else {
-                            send(wpid, acr_http::TlsStreamCmd::TlsStreamCancel);
-                            None
+                    match __xar_m {
+                        acr_http::TlsGateAns::TlsGateReply(from, k, n, outcome, conn, ka) if ((from == gate) && (k == key) && (n == nonce)) => {
+                            gate_res(outcome, conn, ka)
                         }
-                    } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("exit")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
-                        (|p| (p == wpid))(head(tail(__xar_m)))) {
-                        let p = head(tail(__xar_m));
-                        None
-                    } else {
-                        None
+                        _ => None
                     }
                 }
             }
         };
-        sup::unlink(wpid);
-        send(caller, acr_http::TlsStreamAns::TlsStreamProxyWrite(pself, ok));
-        sym("done")
-    }
-
-    /// One-shot proxy for a non-starter actor's HTTPS stream finish (or cancel when cancel-only is set),
-    /// waiting for wpid to exit before unlinking and replying so FD cleanup and keep-alive handoff stay prompt.
-    // local
-    // !caps: !actors
-    fn tls_stream_proxy_finish(wpid: Pid<TlsStreamCmd>, caller: Pid<TlsStreamAns>, wait_ms: i64, cancel_only: bool) -> Symbol {
-        sup::trap_exit(true);
-        sup::link(wpid);
-        let pself: Pid<TlsStreamAns> = self_();
-        if al_truthy(cancel_only) {
-            send(wpid, acr_http::TlsStreamCmd::TlsStreamCancel);
-            tls_proxy_await_exit(wpid);
-            sup::unlink(wpid);
-            send(caller, acr_http::TlsStreamAns::TlsStreamProxyFinish(pself, None, None));
-            sym("done")
+        if (!(al_eq(al_at(res, 0), sym("slow")))) {
+            res
+        } else if al_truthy(__acr_rt_pid_alive(gate)) {
+            tls_gate_await(gate, key, nonce, (if (slice_ms < 500) { al_wrap((slice_ms * 2)) } else { 1000 }), deadline_ns)
         } else {
-            let __xar_msg = recv_timeout(wait_ms); // recv-match
+            let __xar_msg = recv_timeout(0); // recv-match
             match __xar_msg {
                 None => {
-                    send(wpid, acr_http::TlsStreamCmd::TlsStreamCancel);
-                    tls_proxy_await_exit(wpid);
-                    sup::unlink(wpid);
-                    send(caller, acr_http::TlsStreamAns::TlsStreamProxyFinish(pself, None, None));
-                    sym("done")
+                    gate_res(sym("gone"), None, None)
                 }
                 Some(__xar_m) => {
-                    if (matches!(__xar_m, acr_http::TlsStreamAns::TlsStreamFinishRes(..)) &&
-                        (|from, ok, final_conn| (from == wpid))(__xar_m.from, __xar_m.ok, __xar_m.conn)) {
-                        let from = __xar_m.from;
-                        let ok = __xar_m.ok;
-                        let final_conn = __xar_m.conn;
-                        if (!final_conn.is_none()) {
-                            send(wpid, acr_http::TlsStreamCmd::TlsStreamFinishAck);
+                    match __xar_m {
+                        acr_http::TlsGateAns::TlsGateReply(from, k, n, outcome, conn, ka) if ((from == gate) && (k == key) && (n == nonce)) => {
+                            gate_res(outcome, conn, ka)
                         }
-                        tls_proxy_await_exit(wpid);
-                        sup::unlink(wpid);
-                        send(caller, acr_http::TlsStreamAns::TlsStreamProxyFinish(pself, ok, final_conn));
-                        sym("done")
-                    } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("exit")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
-                        (|p| (p == wpid))(head(tail(__xar_m)))) {
-                        let p = head(tail(__xar_m));
-                        sup::unlink(wpid);
-                        send(caller, acr_http::TlsStreamAns::TlsStreamProxyFinish(pself, None, None));
-                        sym("done")
-                    } else {
-                        None
+                        _ => None
                     }
                 }
             }
         }
     }
 
+    /// Send cmd, keyed by key and nonce, to gate and wait up to wait-ms (1 ms to one day) for its reply; a gate that
+    /// already exited answers 'gone at once. A timeout aborts the connection by closing raw-fd, which fails any
+    /// blocked gate write at once, then collects that late reply.
+    // local
+    // !caps: (!io !actors)
+    fn tls_gate_request(gate: Pid<TlsGateCmd>, cmd: TlsGateCmd, key: i64, nonce: i64, wait_ms: i64, raw_fd: i64) -> GateRes {
+        if (!al_truthy(__acr_rt_pid_alive(gate))) {
+            gate_res(sym("gone"), None, None)
+        } else {
+            let ms = (if (wait_ms > 86400000) { 86400000 } else { (if (wait_ms < 1) { 1 } else { wait_ms }) });
+            let _s = send(gate, cmd);
+            let res = tls_gate_await(gate, key, nonce, 1, al_wrap((sys_time_ns() + al_wrap((ms * 1000000)))));
+            if al_eq(al_at(res, 0), sym("timeout")) {
+                net::acr_tcp_close(raw_fd);
+                tls_gate_await(gate, key, nonce, 1, al_wrap((sys_time_ns() + 1000000000)));
+                res
+            } else {
+                res
+            }
+        }
+    }
+
+    /// Write one chunk (finish nil) or the terminator (finish t) of HTTPS stream st through its gate, from the
+    /// connection actor or any other actor, returning whether the gate encrypted and sent it.
+    // local
+    // !caps: (!io !actors)
+    fn tls_gate_call<V>(st: HashMap<Symbol, V>, wire: String, finish: bool) -> bool {
+        let me: Pid<TlsGateAns> = self_();
+        let sid = st.get(sym(":tls-sid"));
+        let tmo = st.get(sym(":timeout-ms"));
+        let nonce = sys_time_ns();
+        let res = tls_gate_request(st.get(sym(":tls-gate")), acr_http::TlsGateCmd::TlsGateWrite(me, sid, nonce, wire, finish), sid, nonce, (if (tmo > 0) { tmo } else { 15000 }), st.get(sym(":tls-fd")));
+        al_eq(al_at(res, 0), sym("ok"))
+    }
+
     /// Start a chunked/SSE response, or a header-only response when the method or status forbids a body.
-    /// Handler framing fields are replaced; an informational status never keeps the connection alive.
-    /// For HTTPS requests, only the connection actor may call acr-http-stream-start, passing the unmodified
-    /// map of the current request (missing or mismatched :tls-owner is refused fail-closed without writing);
-    /// the returned stream handle may then be written and ended from another actor.
+    /// Handler framing fields are replaced; an informational status never keeps the connection alive. Over HTTPS
+    /// only the connection actor may start, with the unmodified current request map (anything else is refused
+    /// without writing); its TLS gate grants one stream per request, whose handle any actor may write and end.
     /// RFC 9112 Section 6.1: an HTTP/1.0 request never gets Transfer-Encoding, so its body streams raw and the
     /// connection closes to delimit it (:raw), while HTTP/1.1 (and any bare fd) keeps chunked framing.
     // !caps: (!io !actors)
@@ -2350,8 +2346,12 @@ pub mod acr_http {
         };
         let wire = bytes_concat(reverse(cons("\r\n", h3)));
         if (al_truthy(is_req) && rq.contains_key(sym(":tls-conn"))) {
-            let me: Pid<TlsStreamAns> = self_();
-            if ((!rq.contains_key(sym(":tls-owner"))) || (!(me == rq.get(sym(":tls-owner"))))) {
+            let me: Pid<TlsGateAns> = self_();
+            if ((!rq.contains_key(sym(":tls-owner"))) ||
+                (!(me == rq.get(sym(":tls-owner")))) ||
+                (!al_truthy(pidp(rq.get(sym(":tls-gate"))))) ||
+                (!numberp(rq.get(sym(":tls-epoch")))) ||
+                f64p(rq.get(sym(":tls-epoch")))) {
                 hrec(HashMap::from([
                     (sym(":fd"), fd),
                     (sym(":keep-alive"), None),
@@ -2360,89 +2360,24 @@ pub mod acr_http {
                     (sym(":no-body"), no_body)
                 ]))
             } else {
-                let prior = {
-                    let __xar_msg = recv_timeout(0); // recv-match
-                    match __xar_msg {
-                        None => {
-                            None
-                        }
-                        Some(__xar_m) => {
-                            match __xar_m {
-                                acr_http::TlsStreamAns::TlsStreamTaken(w) => {
-                                    w
-                                }
-                            }
-                        }
-                    }
-                };
-                if (!prior.is_none()) {
-                    send(me, acr_http::TlsStreamAns::TlsStreamTaken(prior));
-                    hrec(HashMap::from([
-                        (sym(":fd"), fd),
-                        (sym(":keep-alive"), None),
-                        (sym(":timeout-ms"), tmo),
-                        (sym(":ok"), None),
-                        (sym(":no-body"), no_body)
-                    ]))
-                } else {
-                    let tls_conn = rq.get(sym(":tls-conn"));
-                    let reaper_opt = if (rq.contains_key(sym(":tls-reaper")) && al_truthy(pidp(rq.get(sym(":tls-reaper"))))) {
-                        rq.get(sym(":tls-reaper"))
-                    } else {
-                        None
-                    };
-                    let reaper_owned = (!reaper_opt.is_none());
-                    let wait_ms = (if (tmo > 0) { tmo } else { 15000 });
-                    let wpid = spawn(
-                        (|| {
-                            monitor(me);
-                            tls_stream_writer_loop(tls_conn, me, reaper_owned)
-                        }),
-                        None
-                    );
-                    let _reg = (if al_truthy(reaper_owned) { send(reaper_opt, vec![sym("track-writer"), wpid]) } else { None });
-                    let _m = monitor(wpid);
-                    let _taken = send(me, acr_http::TlsStreamAns::TlsStreamTaken(wpid));
-                    let _s = send(wpid, acr_http::TlsStreamCmd::TlsStreamWrite(me, wire));
-                    let ok = {
-                        let __xar_msg = recv_timeout(wait_ms); // recv-match
-                        match __xar_msg {
-                            None => {
-                                send(wpid, acr_http::TlsStreamCmd::TlsStreamCancel);
-                                None
-                            }
-                            Some(__xar_m) => {
-                                if (matches!(__xar_m, acr_http::TlsStreamAns::TlsStreamWriteRes(..)) &&
-                                    (|from, wok| (from == wpid))(__xar_m.from, __xar_m.ok)) {
-                                    let from = __xar_m.from;
-                                    let wok = __xar_m.ok;
-                                    if al_truthy(wok) {
-                                        true
-                                    } else {
-                                        send(wpid, acr_http::TlsStreamCmd::TlsStreamCancel);
-                                        None
-                                    }
-                                } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
-                                    (|p| (p == wpid))(head(tail(__xar_m)))) {
-                                    let p = head(tail(__xar_m));
-                                    tls_writer_gone(me, wpid)
-                                } else {
-                                    None
-                                }
-                            }
-                        }
-                    };
-                    hrec(HashMap::from([
-                        (sym(":fd"), fd),
-                        (sym(":keep-alive"), ka_eff),
-                        (sym(":timeout-ms"), tmo),
-                        (sym(":ok"), ok),
-                        (sym(":no-body"), no_body),
-                        (sym(":raw"), raw),
-                        (sym(":tls-writer"), wpid),
-                        (sym(":tls-starter"), me)
-                    ]))
-                }
+                let gate = rq.get(sym(":tls-gate"));
+                let epoch = rq.get(sym(":tls-epoch"));
+                let tls_conn = rq.get(sym(":tls-conn"));
+                let raw_fd = tls_conn_fd(tls_conn);
+                let nonce = sys_time_ns();
+                let res = tls_gate_request(gate, acr_http::TlsGateCmd::TlsGateClaim(me, epoch, nonce, tls_conn, wire, ka_eff), epoch, nonce, (if (tmo > 0) { tmo } else { 15000 }), raw_fd);
+                hrec(HashMap::from([
+                    (sym(":fd"), fd),
+                    (sym(":keep-alive"), ka_eff),
+                    (sym(":timeout-ms"), tmo),
+                    (sym(":ok"), al_eq(al_at(res, 0), sym("ok"))),
+                    (sym(":no-body"), no_body),
+                    (sym(":raw"), raw),
+                    (sym(":tls-gate"), gate),
+                    (sym(":tls-sid"), epoch),
+                    (sym(":tls-fd"), raw_fd),
+                    (sym(":tls-starter"), me)
+                ]))
             }
         } else {
             let nw = net::acr_tcp_write_opt(fd, wire, tmo);
@@ -2476,67 +2411,8 @@ pub mod acr_http {
                 } else {
                     concat(int_to_hex(n), "\r\n", data, "\r\n")
                 };
-                if st.contains_key(sym(":tls-writer")) {
-                    let me: Pid<TlsStreamAns> = self_();
-                    let wpid = st.get(sym(":tls-writer"));
-                    let own = (st.contains_key(sym(":tls-starter")) && (me == st.get(sym(":tls-starter"))));
-                    let wait_ms = (if (tmo > 0) { tmo } else { 15000 });
-                    if al_truthy(own) {
-                        send(wpid, acr_http::TlsStreamCmd::TlsStreamWrite(me, frame));
-                        let __xar_msg = recv_timeout(wait_ms); // recv-match
-                        match __xar_msg {
-                            None => {
-                                send(wpid, acr_http::TlsStreamCmd::TlsStreamCancel);
-                                None
-                            }
-                            Some(__xar_m) => {
-                                if (matches!(__xar_m, acr_http::TlsStreamAns::TlsStreamWriteRes(..)) &&
-                                    (|from, wok| (from == wpid))(__xar_m.from, __xar_m.ok)) {
-                                    let from = __xar_m.from;
-                                    let wok = __xar_m.ok;
-                                    if al_truthy(wok) {
-                                        true
-                                    } else {
-                                        send(wpid, acr_http::TlsStreamCmd::TlsStreamCancel);
-                                        None
-                                    }
-                                } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
-                                    (|p| (p == wpid))(head(tail(__xar_m)))) {
-                                    let p = head(tail(__xar_m));
-                                    tls_writer_gone(me, wpid)
-                                } else if (matches!(__xar_m, acr_http::TlsStreamAns::TlsStreamGone(..)) &&
-                                    (|w| (w == wpid))(__xar_m.writer)) {
-                                    let w = __xar_m.writer;
-                                    tls_writer_gone(me, wpid)
-                                } else {
-                                    None
-                                }
-                            }
-                        }
-                    } else {
-                        let proxy: Pid<TlsStreamAns> = spawn(
-                            (|| {
-                                tls_stream_proxy_write(wpid, me, wait_ms)
-                            }),
-                            None
-                        );
-                        let _m = monitor(proxy);
-                        send(wpid, acr_http::TlsStreamCmd::TlsStreamWrite(proxy, frame));
-                        let __xar_msg = recv(); // recv-match
-                        if (matches!(__xar_msg, acr_http::TlsStreamAns::TlsStreamProxyWrite(..)) &&
-                            (|from, wok| (from == proxy))(__xar_msg.from, __xar_msg.ok)) {
-                            let from = __xar_msg.from;
-                            let wok = __xar_msg.ok;
-                            tls_proxy_reap(proxy);
-                            wok
-                        } else if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
-                            (|p| (p == proxy))(head(tail(__xar_msg)))) {
-                            let p = head(tail(__xar_msg));
-                            None
-                        } else {
-                            None
-                        }
-                    }
+                if st.contains_key(sym(":tls-gate")) {
+                    tls_gate_call(st, frame, None)
                 } else {
                     let fd = st.get(sym(":fd"));
                     let nw = net::acr_tcp_write_opt(fd, frame, tmo);
@@ -2546,172 +2422,24 @@ pub mod acr_http {
         }
     }
 
-    /// Finish a chunked stream (no terminator on header-only or HTTP/1.0 :raw responses, whose close ends the
-    /// body) and hand back any TLS state. Returns a streamed completion marker map so handlers can return it directly.
+    /// Finish a chunked stream (no terminator on header-only or HTTP/1.0 :raw responses, whose close ends the body),
+    /// returning a streamed completion marker map handlers can return directly; HTTPS final state stays at the gate.
     // !caps: (!io !actors)
     pub fn acr_http_stream_end<U, V>(st0: HashMap<Symbol, U>) -> HashMap<Symbol, V> {
         let st = (if (0 == 1) { sym("stream") } else { st0 });
-        if st.contains_key(sym(":tls-writer")) {
-            let me: Pid<TlsStreamAns> = self_();
-            let wpid = st.get(sym(":tls-writer"));
-            let own = (st.contains_key(sym(":tls-starter")) && (me == st.get(sym(":tls-starter"))));
-            let tmo = st.get(sym(":timeout-ms"));
-            if (al_truthy(own) && (!al_truthy(st.get(sym(":ok"))))) {
-                send(wpid, acr_http::TlsStreamCmd::TlsStreamCancel);
-                tls_writer_reap(wpid);
-                hrec(HashMap::from([
-                    (sym(":streamed"), true),
-                    (sym(":keep-alive"), None),
-                    (sym(":ok"), None),
-                    (sym(":tls-conn"), None)
-                ]))
-            } else if al_truthy(own) {
-                let wait_ms = (if (tmo > 0) { tmo } else { 15000 });
-                send(
-                    wpid,
-                    acr_http::TlsStreamCmd::TlsStreamFinish(
-                        me,
-                        if (al_truthy(st.get(sym(":no-body"))) || al_truthy(st.get(sym(":raw")))) {
-                            ""
-                        } else {
-                            "0\r\n\r\n"
-                        }
-                    )
-                );
-                let __xar_msg = recv_timeout(wait_ms); // recv-match
-                match __xar_msg {
-                    None => {
-                        send(wpid, acr_http::TlsStreamCmd::TlsStreamCancel);
-                        tls_writer_reap(wpid);
-                        hrec(HashMap::from([
-                            (sym(":streamed"), true),
-                            (sym(":keep-alive"), None),
-                            (sym(":ok"), None),
-                            (sym(":tls-conn"), None)
-                        ]))
-                    }
-                    Some(__xar_m) => {
-                        if (matches!(__xar_m, acr_http::TlsStreamAns::TlsStreamFinishRes(..)) &&
-                            (|from, ok, final_conn| (from == wpid))(__xar_m.from, __xar_m.ok, __xar_m.conn)) {
-                            let from = __xar_m.from;
-                            let ok = __xar_m.ok;
-                            let final_conn = __xar_m.conn;
-                            if (!final_conn.is_none()) {
-                                send(wpid, acr_http::TlsStreamCmd::TlsStreamFinishAck);
-                            }
-                            tls_writer_reap(wpid);
-                            hrec(HashMap::from([
-                                (sym(":streamed"), true),
-                                (sym(":keep-alive"), (if al_truthy(ok) { st.get(sym(":keep-alive")) } else { None })),
-                                (sym(":ok"), ok),
-                                (sym(":tls-conn"), final_conn),
-                                (sym(":tls-reaped"), true)
-                            ]))
-                        } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
-                            (|p| (p == wpid))(head(tail(__xar_m)))) {
-                            let p = head(tail(__xar_m));
-                            hrec(HashMap::from([
-                                (sym(":streamed"), true),
-                                (sym(":keep-alive"), None),
-                                (sym(":ok"), None),
-                                (sym(":tls-conn"), None)
-                            ]))
-                        } else if (matches!(__xar_m, acr_http::TlsStreamAns::TlsStreamGone(..)) &&
-                            (|w| (w == wpid))(__xar_m.writer)) {
-                            let w = __xar_m.writer;
-                            hrec(HashMap::from([
-                                (sym(":streamed"), true),
-                                (sym(":keep-alive"), None),
-                                (sym(":ok"), None),
-                                (sym(":tls-conn"), None)
-                            ]))
-                        } else {
-                            None
-                        }
-                    }
-                }
-            } else if (!al_truthy(st.get(sym(":ok")))) {
-                let proxy: Pid<TlsStreamAns> = spawn(
-                    (|| {
-                        tls_stream_proxy_finish(wpid, me, 0, true)
-                    }),
-                    None
-                );
-                let _m = monitor(proxy);
-                let __xar_msg = recv(); // recv-match
-                if (matches!(__xar_msg, acr_http::TlsStreamAns::TlsStreamProxyFinish(..)) &&
-                    (|from, _ok_2, _fc| (from == proxy))(__xar_msg.from, __xar_msg.ok, __xar_msg.conn)) {
-                    let from = __xar_msg.from;
-                    let _ok_2 = __xar_msg.ok;
-                    let _fc = __xar_msg.conn;
-                    tls_proxy_reap(proxy);
-                    hrec(HashMap::from([
-                        (sym(":streamed"), true),
-                        (sym(":keep-alive"), None),
-                        (sym(":ok"), None),
-                        (sym(":tls-conn"), None)
-                    ]))
-                } else if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
-                    (|p| (p == proxy))(head(tail(__xar_msg)))) {
-                    let p = head(tail(__xar_msg));
-                    hrec(HashMap::from([
-                        (sym(":streamed"), true),
-                        (sym(":keep-alive"), None),
-                        (sym(":ok"), None),
-                        (sym(":tls-conn"), None)
-                    ]))
-                } else {
-                    None
-                }
-            } else {
-                let wait_ms = (if (tmo > 0) { tmo } else { 15000 });
-                let proxy: Pid<TlsStreamAns> = spawn(
-                    (|| {
-                        tls_stream_proxy_finish(wpid, me, wait_ms, None)
-                    }),
-                    None
-                );
-                let _m = monitor(proxy);
-                send(
-                    wpid,
-                    acr_http::TlsStreamCmd::TlsStreamFinish(
-                        proxy,
-                        if (al_truthy(st.get(sym(":no-body"))) || al_truthy(st.get(sym(":raw")))) {
-                            ""
-                        } else {
-                            "0\r\n\r\n"
-                        }
-                    )
-                );
-                let __xar_msg = recv(); // recv-match
-                if (matches!(__xar_msg, acr_http::TlsStreamAns::TlsStreamProxyFinish(..)) &&
-                    (|from, ok, final_conn| (from == proxy))(__xar_msg.from, __xar_msg.ok, __xar_msg.conn)) {
-                    let from = __xar_msg.from;
-                    let ok = __xar_msg.ok;
-                    let final_conn = __xar_msg.conn;
-                    tls_proxy_reap(proxy);
-                    hrec(HashMap::from([
-                        (sym(":streamed"), true),
-                        (sym(":keep-alive"), (if al_truthy(ok) { st.get(sym(":keep-alive")) } else { None })),
-                        (sym(":ok"), ok),
-                        (sym(":tls-conn"), final_conn),
-                        (sym(":tls-reaped"), None)
-                    ]))
-                } else if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
-                    (|p| (p == proxy))(head(tail(__xar_msg)))) {
-                    let p = head(tail(__xar_msg));
-                    hrec(HashMap::from([
-                        (sym(":streamed"), true),
-                        (sym(":keep-alive"), None),
-                        (sym(":ok"), None),
-                        (sym(":tls-conn"), None)
-                    ]))
-                } else {
-                    None
-                }
-            }
-        } else if (!al_truthy(st.get(sym(":ok")))) {
+        if (!al_truthy(st.get(sym(":ok")))) {
             hrec(HashMap::from([(sym(":streamed"), true), (sym(":keep-alive"), None), (sym(":ok"), None)]))
+        } else if st.contains_key(sym(":tls-gate")) {
+            let ok = tls_gate_call(st, if (al_truthy(st.get(sym(":no-body"))) || al_truthy(st.get(sym(":raw")))) {
+                ""
+            } else {
+                "0\r\n\r\n"
+            }, true);
+            hrec(HashMap::from([
+                (sym(":streamed"), true),
+                (sym(":keep-alive"), (if al_truthy(ok) { st.get(sym(":keep-alive")) } else { None })),
+                (sym(":ok"), ok)
+            ]))
         } else if (al_truthy(st.get(sym(":no-body"))) || al_truthy(st.get(sym(":raw")))) {
             hrec(HashMap::from([
                 (sym(":streamed"), true),
@@ -3395,7 +3123,7 @@ pub mod acr_http {
     /// Stop-time drain of a plain or HTTPS reaper (acr-http-stop): until pending distinct acceptors have reported
     /// 'drained (each after handing over its last accepted fd; acked lists them, so a repeated report never counts
     /// twice) or deadline-ns passes, every accepted socket still arriving is closed instead of served, and connection
-    /// exits and stream writers are tracked as usual. Other requests are set aside for reaper-drain-finish.
+    /// exits are tracked as usual. Other requests are set aside for reaper-drain-finish.
     /// Returns the updated active map.
     // local
     // !caps: (!io !actors)
@@ -3438,10 +3166,6 @@ pub mod acr_http {
                     } else {
                         reaper_drain(active, pending, acked, deadline_ns, held)
                     }
-                } else if (pairp(msg) && al_eq(head(msg), sym("track-writer"))) {
-                    let wpid = nth(1, msg);
-                    monitor(wpid);
-                    reaper_drain(map_put(active, wpid, -1), pending, acked, deadline_ns, held)
                 } else {
                     reaper_drain(active, pending, acked, deadline_ns, cons(msg, held))
                 }
@@ -3923,39 +3647,12 @@ pub mod acr_http {
         }
     }
 
-    /// Drain every TlsStreamTaken marker acr-http-stream-start left in this actor's mailbox, returning the
-    /// most recent stream writer that took over the connection's TLS state (nil when none did). The serve
-    /// loop's own TLSConnection is stale from that moment on: reusing it would repeat an AES-GCM nonce.
-    // local
-    // !caps: !actors
-    fn tls_drain_taken(last: Option<Pid<TlsStreamCmd>>) -> Option<Pid<TlsStreamCmd>> {
-        let w = {
-            let __xar_msg = recv_timeout(0); // recv-match
-            match __xar_msg {
-                None => {
-                    None
-                }
-                Some(__xar_m) => {
-                    match __xar_m {
-                        acr_http::TlsStreamAns::TlsStreamTaken(wpid) => {
-                            wpid
-                        }
-                    }
-                }
-            }
-        };
-        if w.is_none() {
-            last
-        } else {
-            tls_drain_taken(w)
-        }
-    }
-
-    /// Serves sequential HTTP/1.1 keep-alive requests over one accepted TLS 1.3 connection.
-    /// Returns the latest usable TLSConnection for authenticated close_notify, or nil if already closed.
+    /// Serves sequential keep-alive requests over one TLS 1.3 connection, closing each request's epoch at the
+    /// connection's TLS gate (spawned with the first request) before writing: its own state only on 'free, the
+    /// gate's final state on 'done, nothing otherwise. Returns the TLSConnection for close_notify, or nil.
     // local
     // !caps: (!io !actors !e)
-    fn https_conn_serve_loop<V, W>(conn: tls::Tlsconnection, buf: String, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, cfg: HashMap<Symbol, i64>, rem_reqs: i64, reaper: Pid<HttpsReaperMsg>) -> Option<tls::Tlsconnection> {
+    fn https_conn_serve_loop<V, W>(conn: tls::Tlsconnection, buf: String, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, cfg: HashMap<Symbol, i64>, rem_reqs: i64, gate0: Option<Pid<TlsGateCmd>>, epoch: i64) -> Option<tls::Tlsconnection> {
         if (rem_reqs <= 0) {
             conn
         } else {
@@ -3974,6 +3671,8 @@ pub mod acr_http {
                     c1
                 }
             } else {
+                let me: Pid<TlsGateAns> = self_();
+                let gate = (if gate0.is_none() { tls_gate_spawn(me) } else { gate0 });
                 let req1 = (if (0 == 1) { sym("req") } else { req0 });
                 let next_buf = al_at(rr, 3);
                 let ka = (if al_truthy(req1.get(sym(":keep-alive"))) { (rem_reqs > 1) } else { None });
@@ -3982,28 +3681,29 @@ pub mod acr_http {
                 } else {
                     map_put(req1, sym(":keep-alive"), ka)
                 };
-                let req = map_put(map_put(req2, sym(":tls-reaper"), reaper), sym(":tls-owner"), self_());
+                let req = map_put(map_put(map_put(req2, sym(":tls-owner"), me), sym(":tls-gate"), gate), sym(":tls-epoch"), epoch);
                 let head_p = (req.get(sym(":method")) == "HEAD");
                 let resp = (if (0 == 1) { sym("resp") } else { handler(req) });
-                let taken = tls_drain_taken(None);
-                if (mapp(resp) && al_truthy(resp.get(sym(":streamed")))) {
-                    let c2 = (if resp.contains_key(sym(":tls-conn")) { resp.get(sym(":tls-conn")) } else { None });
-                    if (al_truthy(ka) && al_truthy(resp.get(sym(":keep-alive"))) && (!c2.is_none())) {
-                        if ((!taken.is_none()) &&
-                            (!(resp.contains_key(sym(":tls-reaped")) && al_truthy(resp.get(sym(":tls-reaped")))))) {
-                            tls_writer_reap(taken);
-                        }
-                        https_conn_serve_loop(c2, next_buf, handler, cfg, al_wrap((rem_reqs - 1)), reaper)
-                    } else if (!c2.is_none()) {
-                        c2
-                    } else {
-                        if (!taken.is_none()) {
-                            send(taken, acr_http::TlsStreamCmd::TlsStreamCancel);
-                        }
+                let tmo = cfg.get(sym(":write-timeout-ms"));
+                let nonce = sys_time_ns();
+                let closed = tls_gate_request(gate, acr_http::TlsGateCmd::TlsGateClose(me, epoch, nonce), epoch, nonce, (if (tmo > 0) { tmo } else { 15000 }), tls_conn_fd(c1));
+                let outcome = al_at(closed, 0);
+                if al_eq(outcome, sym("done")) {
+                    let cf = al_at(closed, 1);
+                    if cf.is_none() {
                         None
+                    } else if (al_truthy(ka) &&
+                        al_truthy(al_at(closed, 2)) &&
+                        mapp(resp) &&
+                        al_truthy(resp.get(sym(":streamed"))) &&
+                        al_truthy(resp.get(sym(":keep-alive")))) {
+                        https_conn_serve_loop(cf, next_buf, handler, cfg, al_wrap((rem_reqs - 1)), gate, al_wrap((epoch + 1)))
+                    } else {
+                        cf
                     }
-                } else if (!taken.is_none()) {
-                    send(taken, acr_http::TlsStreamCmd::TlsStreamCancel);
+                } else if (!(al_eq(outcome, sym("free")))) {
+                    None
+                } else if (mapp(resp) && al_truthy(resp.get(sym(":streamed")))) {
                     None
                 } else if mapp(resp) {
                     let ka2 = if al_truthy(ka) {
@@ -4018,7 +3718,7 @@ pub mod acr_http {
                     if c2.is_none() {
                         None
                     } else if al_truthy(ka2) {
-                        https_conn_serve_loop(c2, next_buf, handler, cfg, al_wrap((rem_reqs - 1)), reaper)
+                        https_conn_serve_loop(c2, next_buf, handler, cfg, al_wrap((rem_reqs - 1)), gate, al_wrap((epoch + 1)))
                     } else {
                         c2
                     }
@@ -4041,7 +3741,7 @@ pub mod acr_http {
             send(reaper, cons(sym("closed"), cons(self_(), None)));
             sym("bad-handshake")
         } else {
-            let final_conn = https_conn_serve_loop(conn, "", handler, cfg, cfg.get(sym(":max-keep-alive-requests")), reaper);
+            let final_conn = https_conn_serve_loop(conn, "", handler, cfg, cfg.get(sym(":max-keep-alive-requests")), None, 1);
             if (!final_conn.is_none()) {
                 tls::acr_tls_close(final_conn);
             } else {
@@ -4055,7 +3755,7 @@ pub mod acr_http {
     /// Wait for 'down from every killed HTTPS connection actor (or deadline), closing any late accepted sockets.
     // local
     // !caps: (!io !actors)
-    fn https_reaper_await_downs(active: HashMap<Pid<HttpsTracked>, i64>, deadline_ns: i64) -> bool {
+    fn https_reaper_await_downs(active: HashMap<Pid<HttpConnMsg>, i64>, deadline_ns: i64) -> bool {
         if (active.len() == 0) {
             true
         } else {
@@ -4086,11 +3786,11 @@ pub mod acr_http {
         }
     }
 
-    /// Connection spawner & crash-cleanup reaper for HTTPS connections.
-    /// Tracks only raw TCP fds (never stale TLSConnection seq state) so crash/stop cleanup cannot reuse an AEAD nonce.
+    /// Connection spawner & crash-cleanup reaper for HTTPS connections. Tracks only raw TCP fds (never TLS seq state),
+    /// so cleanup cannot reuse an AEAD nonce; each TLS gate monitors its connection actor and ends with it.
     // local
     // !caps: (!io !fs-ro !actors !e)
-    fn https_reaper_loop<V, W>(cert_der: String, priv_seed: String, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, cfg: HashMap<Symbol, i64>, reaper_self: Pid<HttpsReaperMsg>, active: HashMap<Pid<HttpsTracked>, i64>) -> Symbol {
+    fn https_reaper_loop<V, W>(cert_der: String, priv_seed: String, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, cfg: HashMap<Symbol, i64>, reaper_self: Pid<HttpsReaperMsg>, active: HashMap<Pid<HttpConnMsg>, i64>) -> Symbol {
         let msg = recv();
         if (pairp(msg) && al_eq(head(msg), sym("accept-fd"))) {
             let cfd = nth(1, msg);
@@ -4102,10 +3802,6 @@ pub mod acr_http {
             );
             monitor(cpid);
             https_reaper_loop(cert_der, priv_seed, handler, cfg, reaper_self, map_put(active, cpid, cfd))
-        } else if (pairp(msg) && al_eq(head(msg), sym("track-writer"))) {
-            let wpid = nth(1, msg);
-            monitor(wpid);
-            https_reaper_loop(cert_der, priv_seed, handler, cfg, reaper_self, map_put(active, wpid, -1))
         } else if (pairp(msg) && al_eq(head(msg), sym("closed"))) {
             let cpid = nth(1, msg);
             let next_active = (if active.contains_key(cpid) { map_del(active, cpid) } else { active });
@@ -4114,9 +3810,8 @@ pub mod acr_http {
             let cpid = nth(1, msg);
             let reason = nth(2, msg);
             if active.contains_key(cpid) {
-                let cfd = active.get(cpid);
-                if ((!(al_eq(reason, sym("normal")))) && (cfd >= 0)) {
-                    net::acr_tcp_close(cfd);
+                if (!(al_eq(reason, sym("normal")))) {
+                    net::acr_tcp_close(active.get(cpid));
                 }
                 https_reaper_loop(cert_der, priv_seed, handler, cfg, reaper_self, map_del(active, cpid))
             } else {
