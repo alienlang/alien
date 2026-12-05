@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 600 fns, 0 structs | 236 effectful]
+% [Alien pure view (erlang) | 597 fns, 0 structs | 236 effectful]
 % effects: sys-exec=65, io=3
 -module(alien_mod).
--export([xac_write_stdout/1, xac_print_err_raw/2, xac_write_stderr/1, xac_err/1, xac_norm_rc/1, xac_forward_io/2, xac_hex_nibble/1, xac_json_esc_char/1, xac_cont_at_p/5, xac_utf8_len/3, xac_json_esc_loop/5, xac_json_esc/1, xac_json_str/1, xac_bad_ctrl_byte_p/1, xac_has_bad_ctrl_loop/3, xac_has_bad_ctrl_p/1, xac_bad_path_ctrl_byte_p/1, xac_has_bad_path_ctrl_loop/3, xac_has_bad_path_ctrl_p/1, xac_lisp_esc_char/1, xac_lisp_esc_loop/5, xac_lisp_esc/1, xac_lisp_str/1, xac_sh_quote_loop/5, xac_sh_quote/1, xac_list_contains_p/2, xac_ws_byte_p/1, xac_trim_left/3, xac_trim_right/3, xac_trim/1, xac_starts_with_p/2, xac_match_at_loop/5, xac_str_find_loop/5, xac_str_find_from/3, xac_str_contains_p/2, xac_find_nl/3, xac_skip_ws_nl/3, xac_first_err_line/1, xac_classify_err/1, xac_fn_end_loop/3, xac_extract_err_fn/1, xac_emit_json_err_fn/5, xac_emit_json_err/4, xac_err_opts/5, xac_pick_err_msg/3, xac_find_line_with/4, xac_pick_lean_err_msg/3, xac_format_ms/1, xac_parse_uint_loop/4, xac_parse_uint/1, xac_last_slash/2, xac_dirname/1, xac_path_join/2, xac_starts_with_dash/1, xac_try_stat/1, xac_try_lstat/1, xac_regular_file_p/1, xac_executable_p/1, xac_file_size/1, xac_abs_path_p/1, xac_regular_exec_p/1, xac_probe_exec/1, xac_which/1, xac_sh_trust_fns/0, xac_strip_trailing_slashes_loop/2, xac_strip_trailing_slashes/1, xac_lstat_symlink_p/1, xac_lstat_regular_p/1, xac_split_path_segs_loop/5, xac_split_path_segs/1, xac_path_parent/1, xac_realpath_loop/5, xac_realpath_core/2, xac_realpath/1, xac_realpath_missing/1, xac_real_self_dir/1, xac_abs_join/2, xac_join_all_loop/3, xac_join_all/2, xac_find_tool/2, xac_which_first/1, xac_mktemp_dir/1, xac_rm_temp_dir/1, xac_explicit_path/1, xac_exec_ok_p/1, xac_resolve_tool/6, xac_resolve_compiler/2, xac_resolve_xao_linker/2, xac_resolve_opt_bin/2, xac_resolve_lean_bin/2, xac_resolve_verify_bin/2, xac_resolve_render_bin/2, xac_resolve_fmt_bin/2, xac_rev_append/2, xac_safe_unlink/1, xac_print_help/0, xac_default_opts/0, xac_take_str/4, xac_validate_args/1, xac_take_uint/4, xac_take_gc_size/3, xac_set_runtime/3, xac_take_runtime/2, xac_set_acr_workers/3, xac_take_acr_workers/2, xac_target_name/1, xac_a64_target_p/1, xac_darwin_target_p/1, xac_ios_target_p/1, xac_apple_target_p/1, xac_non_x64_target_p/1, xac_obj_mode_p/1, xac_effective_lib_p/1, xac_target_table/0, xac_normalize_target_loop/2, xac_normalize_target/1, xac_target_expected_msg/0, xac_take_target/2, xac_take_android_api/2, xac_android_api/1, xac_android_target_p/1, xac_windows_target_p/1, xac_wasm_target_p/1, xac_elf_exe_target_p/1, xac_obj_only_hint/1, xac_c_ident_head_p/1, xac_c_ident_body_p/1, xac_c_ident_loop/3, xac_c_ident_p/1, xac_take_lib_prefix/2, xac_split_dots_loop/5, xac_apple_ver_part_ok_p/2, xac_valid_apple_ver_p/1, xac_take_apple_ver/4, xac_take_link_arg/4, xac_valid_render_lang_p/1, xac_take_render/2, xac_normalize_git_diff_lang/1, xac_take_git_diff/2, xac_caps_flag_name_ok_p/1, xac_caps_parts_valid_loop/4, xac_caps_valid_p/1, xac_take_caps/2, xac_take_assemble/2, xac_parse_args_loop/2, xac_pos_uint_str/1, xac_push_opt_kv/3, xac_push_opt_flag/3, xac_append_run_flags/2, xac_compiler_modules/0, xac_read_modules_loop/4, xac_do_assemble/4, xac_resolve_daemon_dir/2, xac_check_daemon_sock/2, xac_read_trusted_pid/1, xac_do_daemon/3, xac_ux_rpc_worker/3, xac_ux_rpc/4, xac_ux_rpc_control/2, xac_compiler_fingerprint/1, xac_daemon_identity_matches_p/2, xac_daemon_matches_p/2, xac_wait_daemon_loop/4, xac_emit_daemon_start_ok/5, xac_acquire_start_lock/2, xac_release_start_lock/1, xac_daemon_entry/0, xac_launch_daemon/5, xac_daemon_socket_id/1, xac_reap_stale_daemon_sock/2, xac_daemon_start_locked/5, xac_do_daemon_start/3, xac_stop_managed_daemon/2, xac_daemon_stop_locked/3, xac_do_daemon_stop/2, xac_do_daemon_status/2, xac_gitattributes_unsafe_p/0, xac_ensure_gitattributes/1, xac_in_git_work_tree_p/0, xac_do_setup_git_diff/3, xac_unsupported_sec_flags_err/2, xac_unsupported_xao_flags_err/2, xac_sjit_args_expr/2, xac_sjit_driver_src/8, xac_jit_host_a64_p/0, xac_host_darwin_p/0, xac_jit_safe_exec_p/1, xac_jit_find_qemu_one/1, xac_jit_find_qemu/0, xac_jit_u16_at/2, xac_jit_u64_at/2, xac_jit_align4/1, xac_jit_collect_loads/6, xac_jit_in_loads_p/3, xac_jit_scan_note_entries/4, xac_jit_scan_note_phdrs/7, xac_jit_inspect_bin/1, xac_jit_resolve_comp_for/3, xac_jit_abs_comp/1, xac_jit_resolve_runner/2, xac_sjit_run_driver/12, xac_do_jit_sandboxed/4, xac_do_jit/3, xac_input_flags/1, xac_build_summary/4, xac_emit_build_ok/5, xac_build_staging_dir/1, xac_finish_build/6, xac_emit_build_fail/6, xac_build_xao/6, xac_air_full_prof_args/1, xac_run_elf_compile/3, xac_build_elf_as/6, xac_build_elf/5, xac_fast_eligible_p/1, xac_current_dir/0, xac_caller_path/2, xac_try_build_fast/3, xac_resolve_ext_bin/1, xac_run_built/5, xac_acr_obj_target_p/1, xac_acr_obj_kind/1, xac_apple_acr_obj_argv/3, xac_obj_compile_argv/3, xac_stock_obj_compile_argv/3, xac_prefix_link_args_loop/3, xac_find_host_bin/1, xac_android_clang_name/1, xac_ndk_env_probe/2, xac_find_android_clang/1, xac_find_win_linker/0, xac_llvm_ar_path_p/1, xac_find_apple_ar/0, xac_link_mode/1, xac_argv_quote_loop/2, xac_argv_to_cmdline/1, xac_preflight_link_tool/1, xac_wrap_link_args_loop/4, xac_build_win_link_argv/4, xac_build_host_link_argv/4, xac_staged_obj_name/1, xac_echo_cross_link_cmd/2, xac_do_compile_obj/3, xac_do_compile_with/4, xac_cleanup_opt_pair/1, xac_run_egraph_opt/3, xac_run_lean_on/5, xac_do_lean/3, xac_run_render_on/5, xac_do_render/3, xac_path_not_regular_p/1, xac_replace_all_loop/5, xac_replace_all/3, xac_do_fmt/3, xac_ensure_bundle_cached/2, xac_acr_no_needles_p/2, xac_acr_source_actor_free_p/1, xac_do_compile_file/5, xac_output_alias_st_p/3, xac_output_alias_p/2, xac_manifest_output_alias_loop/5, xac_build_output_alias_p/3, xac_dup_def_name/1, xac_dup_scan_forms/4, xac_dup_scan_files/3, xac_manifest_dup_paths/4, xac_manifest_dup_err/2, xac_top_def_name/1, xac_export_names_p/2, xac_run_shadow_scan/3, xac_run_shadowed_p/2, xac_validate_out_path/4, xac_validate_obj_outputs/2, xac_do_compile/3, xac_eval_limit_ok_p/1, xac_do_eval_fast/3, xac_probe_lean_exe/0, xac_count_byte_loop/4, xac_count_substr_loop/5, xac_count_substr/2, xac_count_lines/1, xac_lean_ident_start_p/1, xac_lean_ident_char_p/1, xac_lean_skip_char/3, xac_lean_forbidden_tok_p/1, xac_has_lean_warning_loop/3, xac_has_lean_warning_p/1, xac_lean_skip_line_comment/3, xac_lean_skip_block_comment/4, xac_lean_skip_str/3, xac_lean_skip_interp_str/3, xac_lean_count_hashes/4, xac_lean_match_hashes_p/4, xac_lean_skip_raw_str/4, xac_lean_scan_ident_end/3, xac_lc_first/1, xac_parse_lisp/1, xac_is_ws/1, xac_is_delim/1, xac_skip_comment/3, xac_skip_str_bytes/3, xac_ascii_tolower/1, xac_match_defmacro_at_p/3, xac_bar_unesc_char/1, xac_defmacro_byte/1, xac_scan_bar_defmacro/5, xac_may_have_defmacro_loop/4, xac_skip_shebang/2, xac_may_have_defmacro_p/1, xac_cleanup_mac/1, xac_maybe_expand_macros/4, xac_find_bad_opt_key/3, xac_expand_macros_allowed_key_p/1, xac_expand_macros_bad_key/2, xac_expand_macros_conflict_err/1, xac_validate_expand_out/3, xac_do_expand_macros/3, xac_emit_air_allowed_key_p/1, xac_emit_air_bad_key/2, xac_emit_air_conflict_err/1, xac_emit_air_args_str/1, xac_do_emit_air/3, xac_find_import_case/4, xac_skip_str_body/3, xac_src_may_have_import_code_p/1, xac_may_have_import_p/1, xac_mod_seg_start_p/1, xac_mod_seg_char_p/1, xac_valid_mod_name_loop/5, xac_valid_mod_name_p/1, xac_split_mod_segs_loop/5, xac_split_mod_segs/1, xac_symlink_p/1, xac_dir_p/1, xac_proc_env_find_loop/5, xac_getenv/1, xac_has_dot_seg_p/1, xac_logical_cwd/0, xac_walk_abs_symlink_stack/2, xac_walk_rel_symlink_stack/2, xac_check_abs_symlink_hit/1, xac_check_rel_symlink_hit/1, xac_mod_path_symlink_hit/1, xac_path_symlink_hit/1, xac_validate_lib_dir/1, xac_probe_mod_segs_loop/2, xac_probe_mod_in_root/2, xac_find_mod_file/3, xac_format_bad_mod_arg/1, xac_check_import_form/4, xac_scan_mod_children/4, xac_scan_ast_mods_loop/4, xac_scan_ast_mods_imports/1, xac_filter_ext_imports_loop/3, xac_format_cycle_loop/3, xac_push_visit_frames/3, xac_scan_file_imports/2, xac_resolve_dfs_loop/8, xac_module_output_alias_loop/3, xac_module_output_alias_p/2, xac_resolve_entry_deps/2, xac_concat_pair_contents_loop/2, xac_prepare_bundled_file/3, xac_cleanup_bundle/1, xac_proper_list_len_loop/2, xac_bang_sym_p/1, xac_unbang_str/1, xac_arrow_sym_p/1, xac_valid_cap_name_p/1, xac_valid_cap_sym_p/1, xac_valid_cap_list_p/1, xac_cap_form_p/1, xac_skip_cap_spec/1, xac_known_prim_type_p/1, xac_tparam_cnt/1, xac_type_hdr_name/1, xac_last_slash_idx/3, xac_parse_imp_alias_only/4, xac_bind_imported_tkeys/5, xac_sym_names_loop/2, xac_apply_imp_types/5, xac_collect_tdecls_loop/5, xac_resolve_imp_tmap_loop/5, xac_type_expr_list_p/2, xac_union_member_list_p/2, xac_or_type_expr_p/2, xac_fn_eff_sym_p/2, xac_fn_eff_list_p/1, xac_fn_eff_syntax_p/1, xac_vec_len_max/0, xac_vec_len_ok_p/1, xac_typed_vec_head_p/1, xac_targ_list_p/2, xac_type_expr_p/2, xac_ret_mentions_result_loop/1, xac_ret_pred_head_p/1, xac_ret_has_refinement_p/3, xac_hdr_result_tparam_p/1, xac_sym_list_has_result_p/1, xac_def_header_p/1, xac_split_contracts_has_ens_p/2, xac_defun_has_ensures_with/2, xac_defun_has_ensures_p/1, xac_is_impl_form_p/1, xac_impl_clauses/1, xac_count_contracts_loop/7, xac_collect_mod_tdecls_state/4, xac_count_contracts_file/1, xac_params_have_refinement_p/1, xac_split_contracts_has_any_p/2, xac_defun_has_any_contract_with/2, xac_is_law_form_p/1, xac_law_binders_valid_p/2, xac_law_form_valid_p/1, xac_verify_project_forms/4, xac_sym_base_name/1, xac_push_vec_elems/3, xac_prune_scan_syms/2, xac_prune_def_name/1, xac_prune_maybe_contract_with/2, xac_prune_maybe_contract_p/1, xac_prune_candidate_with/2, xac_prune_candidate_p/1, xac_prune_mod_tmap/3, xac_prune_split_loop/5, xac_prune_split_body/6, xac_prune_pass/5, xac_prune_fix/3, xac_prune_cand_names/2, xac_prune_export_syms/3, xac_prune_body/7, xac_prune_forms_loop/6, xac_prune_dropped/3, xac_prune_verify_forms/1, xac_prune_verify_file/3, xac_verify_runtime_source/2, xac_count_native_loop/8, xac_count_native_specs_and_laws_file/1, xac_scan_digits_end/3, xac_extract_stat_uint_loop/4, xac_extract_stat_uint/2, xac_extract_stat_uint_last_loop/5, xac_extract_stat_uint_last/2, xac_probe_regular/1, xac_resolve_opt_rules_lean/1, xac_str_list_contains_p/2, xac_str_ends_with_p/2, xac_str_starts_with_p/2, xac_list_count_p/3, xac_count_opt_sound_thms/2, xac_run_opt_for_verify/3, xac_lean_scan_loop/9, xac_spec_suffix_p/1, xac_prelude_thm_p/1, xac_spec_thm_p/1, xac_count_spec_thms/2, xac_count_user_thms/2, xac_count_law_thms/2, xac_count_spec_or_law_thms/2, xac_lean_scan_tokens/1, xac_build_print_axioms_loop/3, xac_allowed_axiom_p/1, xac_split_check_axioms_loop/4, xac_extract_quoted_thm/2, xac_scan_axiom_lines/4, xac_check_all_thms_reported/3, xac_verify_axioms_output/3, xac_verify_opt_cert/4, xac_emit_verify_ok/8, xac_verify_lean_kernel/10, xac_verify_file/11, xac_verify_snapshot/9, xac_run_opt_for_verify_native/4, xac_emit_verify_native_ok/11, xac_verify_native_file/12, xac_verify_native_snapshot/8, xac_verify_native_allowed_key_p/1, xac_verify_native_bad_key/2, xac_verify_native_conflict_err/1, xac_do_verify_native/3, xac_do_verify/3, xac_input_cap/0, xac_all_digits_p/1, xac_all_digits_loop/3, xac_has_prefix_p/2, xac_stream_fd/1, xac_read_stream/2, xac_mat_keys/3, xac_mat_keys_seen/5, xac_seen_key/2, xac_mat_note/3, xac_orig_label/2, xac_fmt_allowed_key_p/1, xac_flag_for_key/2, xac_fmt_bad_key/2, xac_fmt_only_opt_err/1, xac_fmt_conflict_err/1, xac_non_compile_mode_p/1, xac_has_action_after_assemble/1, xac_source_output_conflict_err/1, xac_dispatch/3, xac_dispatch_build/3, xac_rc_snippets/0, xac_rc_must_parse_p/0, xac_rc_must_parse_loop/1, xac_rc_form_count_ok_p/0, xac_rc_same/2, xac_rc_check/1, xac_rc_check_all/2, xac_rc_corpus_path/0, xac_reader_self_test/0, xac_strict_types_conflict_err/1, xac_acr_rt_qos_entry/1, xac_acr_conflict_err/1, xac_daemon_like_mode/1, xac_daemon_dropped_flag/2, xac_daemon_flags_conflict_err/1, xac_no_typecheck_conflict_err/1, xac_output_mode_count/1, xac_first_mt_flag/1, xac_active_non_compile_flag/1, xac_mt_conflict_err/1, xa_cli_main/0]).
+-export([xac_write_stdout/1, xac_print_err_raw/2, xac_write_stderr/1, xac_err/1, xac_norm_rc/1, xac_forward_io/2, xac_hex_nibble/1, xac_json_esc_char/1, xac_cont_at_p/5, xac_utf8_len/3, xac_json_esc_loop/5, xac_json_esc/1, xac_json_str/1, xac_bad_ctrl_byte_p/1, xac_has_bad_ctrl_loop/3, xac_has_bad_ctrl_p/1, xac_bad_path_ctrl_byte_p/1, xac_has_bad_path_ctrl_loop/3, xac_has_bad_path_ctrl_p/1, xac_lisp_esc_char/1, xac_lisp_esc_loop/5, xac_lisp_esc/1, xac_lisp_str/1, xac_sh_quote_loop/5, xac_sh_quote/1, xac_list_contains_p/2, xac_ws_byte_p/1, xac_trim_left/3, xac_trim_right/3, xac_trim/1, xac_starts_with_p/2, xac_match_at_loop/5, xac_str_find_loop/5, xac_str_find_from/3, xac_str_contains_p/2, xac_find_nl/3, xac_skip_ws_nl/3, xac_first_err_line/1, xac_classify_err/1, xac_fn_end_loop/3, xac_extract_err_fn/1, xac_emit_json_err_fn/5, xac_emit_json_err/4, xac_err_opts/5, xac_pick_err_msg/3, xac_find_line_with/4, xac_pick_lean_err_msg/3, xac_format_ms/1, xac_parse_uint_loop/4, xac_parse_uint/1, xac_last_slash/2, xac_dirname/1, xac_path_join/2, xac_starts_with_dash/1, xac_try_stat/1, xac_try_lstat/1, xac_regular_file_p/1, xac_executable_p/1, xac_file_size/1, xac_abs_path_p/1, xac_regular_exec_p/1, xac_probe_exec/1, xac_which/1, xac_sh_trust_fns/0, xac_strip_trailing_slashes_loop/2, xac_strip_trailing_slashes/1, xac_lstat_symlink_p/1, xac_lstat_regular_p/1, xac_split_path_segs_loop/5, xac_split_path_segs/1, xac_path_parent/1, xac_realpath_loop/5, xac_realpath_core/2, xac_realpath/1, xac_realpath_missing/1, xac_real_self_dir/1, xac_abs_join/2, xac_join_all_loop/3, xac_join_all/2, xac_find_tool/2, xac_which_first/1, xac_mktemp_dir/1, xac_rm_temp_dir/1, xac_explicit_path/1, xac_exec_ok_p/1, xac_resolve_tool/6, xac_resolve_compiler/2, xac_resolve_xao_linker/2, xac_resolve_opt_bin/2, xac_resolve_lean_bin/2, xac_resolve_verify_bin/2, xac_resolve_render_bin/2, xac_resolve_fmt_bin/2, xac_rev_append/2, xac_safe_unlink/1, xac_print_help/0, xac_default_opts/0, xac_take_str/4, xac_validate_args/1, xac_take_uint/4, xac_take_gc_size/3, xac_set_runtime/3, xac_take_runtime/2, xac_set_acr_workers/3, xac_take_acr_workers/2, xac_target_name/1, xac_a64_target_p/1, xac_darwin_target_p/1, xac_ios_target_p/1, xac_apple_target_p/1, xac_non_x64_target_p/1, xac_obj_mode_p/1, xac_effective_lib_p/1, xac_target_table/0, xac_normalize_target_loop/2, xac_normalize_target/1, xac_target_expected_msg/0, xac_take_target/2, xac_take_android_api/2, xac_android_api/1, xac_android_target_p/1, xac_windows_target_p/1, xac_wasm_target_p/1, xac_elf_exe_target_p/1, xac_obj_only_hint/1, xac_c_ident_head_p/1, xac_c_ident_body_p/1, xac_c_ident_loop/3, xac_c_ident_p/1, xac_take_lib_prefix/2, xac_split_dots_loop/5, xac_apple_ver_part_ok_p/2, xac_valid_apple_ver_p/1, xac_take_apple_ver/4, xac_take_link_arg/4, xac_valid_render_lang_p/1, xac_take_render/2, xac_normalize_git_diff_lang/1, xac_take_git_diff/2, xac_caps_flag_name_ok_p/1, xac_caps_parts_valid_loop/4, xac_caps_valid_p/1, xac_take_caps/2, xac_take_assemble/2, xac_parse_args_loop/2, xac_pos_uint_str/1, xac_push_opt_kv/3, xac_push_opt_flag/3, xac_append_run_flags/2, xac_compiler_modules/0, xac_read_modules_loop/4, xac_do_assemble/4, xac_resolve_daemon_dir/2, xac_check_daemon_sock/2, xac_read_trusted_pid/1, xac_do_daemon/3, xac_ux_rpc_worker/3, xac_ux_rpc/4, xac_ux_rpc_control/2, xac_compiler_fingerprint/1, xac_daemon_identity_matches_p/2, xac_daemon_matches_p/2, xac_wait_daemon_loop/4, xac_emit_daemon_start_ok/5, xac_acquire_start_lock/2, xac_release_start_lock/1, xac_daemon_entry/0, xac_launch_daemon/5, xac_daemon_socket_id/1, xac_reap_stale_daemon_sock/2, xac_daemon_start_locked/5, xac_do_daemon_start/3, xac_stop_managed_daemon/2, xac_daemon_stop_locked/3, xac_do_daemon_stop/2, xac_do_daemon_status/2, xac_gitattributes_unsafe_p/0, xac_ensure_gitattributes/1, xac_in_git_work_tree_p/0, xac_do_setup_git_diff/3, xac_unsupported_sec_flags_err/2, xac_unsupported_xao_flags_err/2, xac_sjit_args_expr/2, xac_sjit_driver_src/8, xac_jit_host_a64_p/0, xac_host_darwin_p/0, xac_jit_safe_exec_p/1, xac_jit_find_qemu_one/1, xac_jit_find_qemu/0, xac_jit_u16_at/2, xac_jit_u64_at/2, xac_jit_align4/1, xac_jit_collect_loads/6, xac_jit_in_loads_p/3, xac_jit_scan_note_entries/4, xac_jit_scan_note_phdrs/7, xac_jit_inspect_bin/1, xac_jit_resolve_comp_for/3, xac_jit_abs_comp/1, xac_jit_resolve_runner/2, xac_sjit_run_driver/12, xac_do_jit_sandboxed/4, xac_do_jit/3, xac_input_flags/1, xac_build_summary/4, xac_emit_build_ok/5, xac_build_staging_dir/1, xac_finish_build/6, xac_emit_build_fail/6, xac_build_xao/6, xac_air_full_prof_args/1, xac_run_elf_compile/3, xac_build_elf_as/6, xac_build_elf/5, xac_fast_eligible_p/1, xac_current_dir/0, xac_caller_path/2, xac_try_build_fast/3, xac_resolve_ext_bin/1, xac_run_built/5, xac_acr_obj_target_p/1, xac_acr_obj_kind/1, xac_apple_acr_obj_argv/3, xac_obj_compile_argv/3, xac_stock_obj_compile_argv/3, xac_prefix_link_args_loop/3, xac_find_host_bin/1, xac_android_clang_name/1, xac_ndk_env_probe/2, xac_find_android_clang/1, xac_find_win_linker/0, xac_llvm_ar_path_p/1, xac_find_apple_ar/0, xac_link_mode/1, xac_argv_quote_loop/2, xac_argv_to_cmdline/1, xac_preflight_link_tool/1, xac_wrap_link_args_loop/4, xac_build_win_link_argv/4, xac_build_host_link_argv/4, xac_staged_obj_name/1, xac_echo_cross_link_cmd/2, xac_do_compile_obj/3, xac_do_compile_with/4, xac_cleanup_opt_pair/1, xac_run_egraph_opt/3, xac_run_lean_on/5, xac_do_lean/3, xac_run_render_on/5, xac_do_render/3, xac_path_not_regular_p/1, xac_replace_all_loop/5, xac_replace_all/3, xac_do_fmt/3, xac_ensure_bundle_cached/2, xac_acr_no_needles_p/2, xac_acr_source_actor_free_p/1, xac_do_compile_file/5, xac_output_alias_st_p/3, xac_output_alias_p/2, xac_manifest_output_alias_loop/5, xac_build_output_alias_p/3, xac_dup_def_name/1, xac_dup_scan_forms/4, xac_dup_scan_files/3, xac_manifest_dup_paths/4, xac_manifest_dup_err/2, xac_top_def_name/1, xac_export_names_p/2, xac_run_shadow_scan/3, xac_run_shadowed_p/2, xac_validate_out_path/4, xac_validate_obj_outputs/2, xac_do_compile/3, xac_eval_limit_ok_p/1, xac_do_eval_fast/3, xac_probe_lean_exe/0, xac_count_byte_loop/4, xac_count_substr_loop/5, xac_count_substr/2, xac_count_lines/1, xac_lean_ident_start_p/1, xac_lean_ident_char_p/1, xac_lean_skip_char/3, xac_lean_forbidden_tok_p/1, xac_has_lean_warning_loop/3, xac_has_lean_warning_p/1, xac_lean_skip_line_comment/3, xac_lean_skip_block_comment/4, xac_lean_skip_str/3, xac_lean_skip_interp_str/3, xac_lean_count_hashes/4, xac_lean_match_hashes_p/4, xac_lean_skip_raw_str/4, xac_lean_scan_ident_end/3, xac_lc_first/1, xac_parse_lisp/1, xac_is_ws/1, xac_is_delim/1, xac_skip_comment/3, xac_skip_str_bytes/3, xac_ascii_tolower/1, xac_match_defmacro_at_p/3, xac_bar_unesc_char/1, xac_defmacro_byte/1, xac_scan_bar_defmacro/5, xac_may_have_defmacro_loop/4, xac_skip_shebang/2, xac_may_have_defmacro_p/1, xac_cleanup_mac/1, xac_maybe_expand_macros/4, xac_find_bad_opt_key/3, xac_expand_macros_allowed_key_p/1, xac_expand_macros_bad_key/2, xac_expand_macros_conflict_err/1, xac_validate_expand_out/3, xac_do_expand_macros/3, xac_emit_air_allowed_key_p/1, xac_emit_air_bad_key/2, xac_emit_air_conflict_err/1, xac_emit_air_args_str/1, xac_do_emit_air/3, xac_find_import_case/4, xac_skip_str_body/3, xac_src_may_have_import_code_p/1, xac_may_have_import_p/1, xac_mod_seg_start_p/1, xac_mod_seg_char_p/1, xac_valid_mod_name_loop/5, xac_valid_mod_name_p/1, xac_split_mod_segs_loop/5, xac_split_mod_segs/1, xac_symlink_p/1, xac_dir_p/1, xac_proc_env_find_loop/5, xac_getenv/1, xac_has_dot_seg_p/1, xac_logical_cwd/0, xac_walk_abs_symlink_stack/2, xac_walk_rel_symlink_stack/2, xac_check_abs_symlink_hit/1, xac_check_rel_symlink_hit/1, xac_mod_path_symlink_hit/1, xac_path_symlink_hit/1, xac_validate_lib_dir/1, xac_probe_mod_segs_loop/2, xac_probe_mod_in_root/2, xac_find_mod_file/3, xac_format_bad_mod_arg/1, xac_check_import_form/4, xac_scan_mod_children/4, xac_scan_ast_mods_loop/4, xac_scan_ast_mods_imports/1, xac_filter_ext_imports_loop/3, xac_format_cycle_loop/3, xac_push_visit_frames/3, xac_scan_file_imports/2, xac_resolve_dfs_loop/8, xac_module_output_alias_loop/3, xac_module_output_alias_p/2, xac_resolve_entry_deps/2, xac_concat_pair_contents_loop/2, xac_prepare_bundled_file/3, xac_cleanup_bundle/1, xac_proper_list_len_loop/2, xac_bang_sym_p/1, xac_unbang_str/1, xac_arrow_sym_p/1, xac_valid_cap_name_p/1, xac_valid_cap_sym_p/1, xac_valid_cap_list_p/1, xac_cap_form_p/1, xac_skip_cap_spec/1, xac_known_prim_type_p/1, xac_tparam_cnt/1, xac_type_hdr_name/1, xac_last_slash_idx/3, xac_parse_imp_alias_only/4, xac_bind_imported_tkeys/5, xac_sym_names_loop/2, xac_apply_imp_types/5, xac_collect_tdecls_loop/5, xac_resolve_imp_tmap_loop/5, xac_type_expr_list_p/2, xac_union_member_list_p/2, xac_or_type_expr_p/2, xac_fn_eff_sym_p/2, xac_fn_eff_list_p/1, xac_fn_eff_syntax_p/1, xac_vec_len_max/0, xac_vec_len_ok_p/1, xac_typed_vec_head_p/1, xac_targ_list_p/2, xac_type_expr_p/2, xac_ret_mentions_result_loop/1, xac_ret_pred_head_p/1, xac_ret_has_refinement_p/3, xac_hdr_result_tparam_p/1, xac_sym_list_has_result_p/1, xac_def_header_p/1, xac_split_contracts_has_ens_p/2, xac_defun_has_ensures_with/2, xac_defun_has_ensures_p/1, xac_is_impl_form_p/1, xac_impl_clauses/1, xac_count_contracts_loop/7, xac_collect_mod_tdecls_state/4, xac_count_contracts_file/1, xac_params_have_refinement_p/1, xac_split_contracts_has_any_p/2, xac_defun_has_any_contract_with/2, xac_is_law_form_p/1, xac_law_binders_valid_p/2, xac_law_form_valid_p/1, xac_verify_project_forms/4, xac_sym_base_name/1, xac_push_vec_elems/3, xac_prune_scan_syms/2, xac_prune_def_name/1, xac_prune_maybe_contract_p/1, xac_prune_candidate_p/1, xac_prune_split_loop/3, xac_prune_split_body/3, xac_prune_pass/5, xac_prune_fix/3, xac_prune_cand_names/2, xac_prune_export_syms/3, xac_prune_body/4, xac_prune_forms_loop/4, xac_prune_dropped/3, xac_prune_verify_forms/1, xac_prune_verify_file/3, xac_verify_runtime_source/2, xac_count_native_loop/8, xac_count_native_specs_and_laws_file/1, xac_scan_digits_end/3, xac_extract_stat_uint_loop/4, xac_extract_stat_uint/2, xac_extract_stat_uint_last_loop/5, xac_extract_stat_uint_last/2, xac_probe_regular/1, xac_resolve_opt_rules_lean/1, xac_str_list_contains_p/2, xac_str_ends_with_p/2, xac_str_starts_with_p/2, xac_list_count_p/3, xac_count_opt_sound_thms/2, xac_run_opt_for_verify/3, xac_lean_scan_loop/9, xac_spec_suffix_p/1, xac_prelude_thm_p/1, xac_spec_thm_p/1, xac_count_spec_thms/2, xac_count_user_thms/2, xac_count_law_thms/2, xac_count_spec_or_law_thms/2, xac_lean_scan_tokens/1, xac_build_print_axioms_loop/3, xac_allowed_axiom_p/1, xac_split_check_axioms_loop/4, xac_extract_quoted_thm/2, xac_scan_axiom_lines/4, xac_check_all_thms_reported/3, xac_verify_axioms_output/3, xac_verify_opt_cert/4, xac_emit_verify_ok/8, xac_verify_lean_kernel/10, xac_verify_file/11, xac_verify_snapshot/9, xac_run_opt_for_verify_native/4, xac_emit_verify_native_ok/11, xac_verify_native_file/12, xac_verify_native_snapshot/8, xac_verify_native_allowed_key_p/1, xac_verify_native_bad_key/2, xac_verify_native_conflict_err/1, xac_do_verify_native/3, xac_do_verify/3, xac_input_cap/0, xac_all_digits_p/1, xac_all_digits_loop/3, xac_has_prefix_p/2, xac_stream_fd/1, xac_read_stream/2, xac_mat_keys/3, xac_mat_keys_seen/5, xac_seen_key/2, xac_mat_note/3, xac_orig_label/2, xac_fmt_allowed_key_p/1, xac_flag_for_key/2, xac_fmt_bad_key/2, xac_fmt_only_opt_err/1, xac_fmt_conflict_err/1, xac_non_compile_mode_p/1, xac_has_action_after_assemble/1, xac_source_output_conflict_err/1, xac_dispatch/3, xac_dispatch_build/3, xac_rc_snippets/0, xac_rc_must_parse_p/0, xac_rc_must_parse_loop/1, xac_rc_form_count_ok_p/0, xac_rc_same/2, xac_rc_check/1, xac_rc_check_all/2, xac_rc_corpus_path/0, xac_reader_self_test/0, xac_strict_types_conflict_err/1, xac_acr_rt_qos_entry/1, xac_acr_conflict_err/1, xac_daemon_like_mode/1, xac_daemon_dropped_flag/2, xac_daemon_flags_conflict_err/1, xac_no_typecheck_conflict_err/1, xac_output_mode_count/1, xac_first_mt_flag/1, xac_active_non_compile_flag/1, xac_mt_conflict_err/1, xa_cli_main/0]).
 -export_type([xac_strlist/0, xac_opts/0, xac_strset/0, xac_symset/0, xac_strintmap/0, xac_strmap/0, xac_modtypemap/0, xac_dupseenmap/0, xac_strpair/0, xac_result/1, xac_tagged/1]).
 
 %% List of string tokens, paths, or lines.
@@ -10912,10 +10912,12 @@ xac_prune_def_name(F) ->
         false -> nil
     end.
 
-%% Check whether a def carries a parameter/return refinement or requires/ensures/decreases clause under tmap.
-%% Uses xac-ret-has-refinement-p so compound return types like (? (list i64)) remain prunable.
-% -spec xac_prune_maybe_contract_with(any(), xac_strintmap()) -> boolean().
-xac_prune_maybe_contract_with(F, Tmap) ->
+%% Conservative test: could a def carry any contract (parameter refinement, return refinement, or a
+%% requires/ensures/decreases clause)? Such defs are never pruned. The return check deliberately consults no user
+%% type map: the compiler's splitter treats a `(type ...)` alias head, or a type its scope cannot see, as a
+%% refinement head, so only builtin heads like `(? (list i64))` or `(tuple ...)` are ever judged contract-free.
+% -spec xac_prune_maybe_contract_p(any()) -> boolean().
+xac_prune_maybe_contract_p(F) ->
     After = al_cdr(al_cdr(al_cdr(F))),
     ResTp = xac_hdr_result_tparam_p(al_car(al_cdr(F))),
     case xac_params_have_refinement_p(al_nth(2, F)) of
@@ -10927,7 +10929,7 @@ xac_prune_maybe_contract_with(F, Tmap) ->
                         true ->
                             case al_pairp(al_cdr(After)) of
                                 true ->
-                                    xac_ret_has_refinement_p(al_car(al_cdr(After)), Tmap, ResTp);
+                                    xac_ret_has_refinement_p(al_car(al_cdr(After)), #{}, ResTp);
                                 false -> nil
                             end;
                         false -> nil
@@ -10950,66 +10952,37 @@ xac_prune_maybe_contract_with(F, Tmap) ->
             end
     end.
 
-%% Check whether a def may carry any contract using no extra user type map.
-% -spec xac_prune_maybe_contract_p(any()) -> boolean().
-xac_prune_maybe_contract_p(F) ->
-    xac_prune_maybe_contract_with(F, #{}).
-
-%% Is a module-body form a prunable candidate (a contract-free def under the module's active type map)?
-% -spec xac_prune_candidate_with(any(), xac_strintmap()) -> boolean().
-xac_prune_candidate_with(F, Tmap) ->
-    ((not al_null(xac_prune_def_name(F))) andalso
-        (not al_truthy(xac_prune_maybe_contract_with(F, Tmap)))).
-
 %% Is a module-body form a prunable candidate (a contract-free def)?
 % -spec xac_prune_candidate_p(any()) -> boolean().
 xac_prune_candidate_p(F) ->
-    xac_prune_candidate_with(F, #{}).
-
-%% Build the initial type map for a module body by binding the module's own declared types unqualified.
-% -spec xac_prune_mod_tmap(string(), xac_strintmap(), xac_modtypemap()) -> xac_strintmap().
-xac_prune_mod_tmap(Mname, BaseTmap, Mtyps) ->
-    Mt = maps:get(Mname, Mtyps, nil),
-    case (Mt =:= nil orelse Mt =:= []) of
-        true -> BaseTmap;
-        false -> xac_bind_imported_tkeys(maps:keys(Mt), Mname, nil, true, BaseTmap)
-    end.
+    ((not al_null(xac_prune_def_name(F))) andalso (not al_truthy(xac_prune_maybe_contract_p(F)))).
 
 %% Split top-level forms into (candidates . roots): candidates are contract-free defs directly inside
 %% (module ...) forms; roots are every other form (module export lists excluded).
-% -spec xac_prune_split_loop(list(any()), list(any()), list(any()), xac_strintmap(), xac_modtypemap()) -> {list(any()), list(any())}.
-xac_prune_split_loop(Forms, Cands, Roots, BaseTmap, Mtyps) ->
+% -spec xac_prune_split_loop(list(any()), list(any()), list(any())) -> {list(any()), list(any())}.
+xac_prune_split_loop(Forms, Cands, Roots) ->
     case (Forms =:= nil orelse Forms =:= []) of
         true -> al_cons(Cands, Roots);
         false ->
             F = al_car(Forms),
-            case ((is_list(F) andalso F =/= []) andalso
-                (al_car(F) =:= module) andalso
-                al_pairp(al_cdr(F)) andalso
-                is_atom(al_car(al_cdr(F)))) of
+            case ((is_list(F) andalso F =/= []) andalso (al_car(F) =:= module) andalso al_pairp(al_cdr(F))) of
                 true ->
-                    Mname = string:lowercase(al_str(al_car(al_cdr(F)))),
-                    ModT = xac_prune_mod_tmap(Mname, BaseTmap, Mtyps),
-                    Sub = xac_prune_split_body(al_cdr(al_cdr(F)), Cands, Roots, Mname, ModT, Mtyps),
-                    xac_prune_split_loop(al_cdr(Forms), al_car(Sub), al_cdr(Sub), BaseTmap, Mtyps);
-                false -> xac_prune_split_loop(al_cdr(Forms), Cands, al_cons(F, Roots), BaseTmap, Mtyps)
+                    Sub = xac_prune_split_body(al_cdr(al_cdr(F)), Cands, Roots),
+                    xac_prune_split_loop(al_cdr(Forms), al_car(Sub), al_cdr(Sub));
+                false -> xac_prune_split_loop(al_cdr(Forms), Cands, al_cons(F, Roots))
             end
     end.
 
-%% Classify the forms of one module body for xac-prune-split-loop, tracking module-local imports in tmap.
-% -spec xac_prune_split_body(any(), list(any()), list(any()), string(), xac_strintmap(), xac_modtypemap()) -> {list(any()), list(any())}.
-xac_prune_split_body(Body, Cands, Roots, Mname, Tmap, Mtyps) ->
+%% Classify the forms of one module body for xac-prune-split-loop.
+% -spec xac_prune_split_body(any(), list(any()), list(any())) -> {list(any()), list(any())}.
+xac_prune_split_body(Body, Cands, Roots) ->
     case (not (is_list(Body) andalso Body =/= [])) of
         true -> al_cons(Cands, Roots);
-        false -> case (al_pairp(al_car(Body)) andalso (al_car(al_car(Body)) =:= import)) of
-            true -> Nt = xac_apply_imp_types(al_car(Body), Mname, Tmap, #{}, Mtyps),
-            xac_prune_split_body(al_cdr(Body), Cands, al_cons(al_car(Body), Roots), Mname, Nt, Mtyps);
-            false -> case al_truthy(xac_prune_candidate_with(al_car(Body), Tmap)) of
-                true -> xac_prune_split_body(al_cdr(Body), al_cons(al_car(Body), Cands), Roots, Mname, Tmap, Mtyps);
-                false -> case (al_pairp(al_car(Body)) andalso (al_car(al_car(Body)) =:= export)) of
-                    true -> xac_prune_split_body(al_cdr(Body), Cands, Roots, Mname, Tmap, Mtyps);
-                    false -> xac_prune_split_body(al_cdr(Body), Cands, al_cons(al_car(Body), Roots), Mname, Tmap, Mtyps)
-                end
+        false -> case al_truthy(xac_prune_candidate_p(al_car(Body))) of
+            true -> xac_prune_split_body(al_cdr(Body), al_cons(al_car(Body), Cands), Roots);
+            false -> case (al_pairp(al_car(Body)) andalso (al_car(al_car(Body)) =:= export)) of
+                true -> xac_prune_split_body(al_cdr(Body), Cands, Roots);
+                false -> xac_prune_split_body(al_cdr(Body), Cands, al_cons(al_car(Body), Roots))
             end
         end
     end.
@@ -11066,35 +11039,28 @@ xac_prune_export_syms(Xs, Dropped, Acc) ->
     end.
 
 %% Rewrite one module body, dropping pruned candidate defs and their export entries.
-% -spec xac_prune_body(any(), xac_strset(), xac_strset(), list(any()), string(), xac_strintmap(), xac_modtypemap()) -> list(any()).
-xac_prune_body(Body, Kept, Dropped, Acc, Mname, Tmap, Mtyps) ->
+% -spec xac_prune_body(any(), xac_strset(), xac_strset(), list(any())) -> list(any()).
+xac_prune_body(Body, Kept, Dropped, Acc) ->
     case (not (is_list(Body) andalso Body =/= [])) of
         true -> lists:reverse(Acc);
-        false -> case (al_pairp(al_car(Body)) andalso (al_car(al_car(Body)) =:= import)) of
-            true -> Nt = xac_apply_imp_types(al_car(Body), Mname, Tmap, #{}, Mtyps),
-            xac_prune_body(al_cdr(Body), Kept, Dropped, al_cons(al_car(Body), Acc), Mname, Nt, Mtyps);
-            false -> case (al_truthy(xac_prune_candidate_with(al_car(Body), Tmap)) andalso
-                (not maps:is_key(xac_prune_def_name(al_car(Body)), Kept))) of
-                true -> xac_prune_body(al_cdr(Body), Kept, Dropped, Acc, Mname, Tmap, Mtyps);
-                false -> case (al_pairp(al_car(Body)) andalso (al_car(al_car(Body)) =:= export)) of
-                    true -> xac_prune_body(
-                        al_cdr(Body),
-                        Kept,
-                        Dropped,
-                        al_cons(al_cons(export, xac_prune_export_syms(al_cdr(al_car(Body)), Dropped, nil)), Acc),
-                        Mname,
-                        Tmap,
-                        Mtyps
-                    );
-                    false -> xac_prune_body(al_cdr(Body), Kept, Dropped, al_cons(al_car(Body), Acc), Mname, Tmap, Mtyps)
-                end
+        false -> case (al_truthy(xac_prune_candidate_p(al_car(Body))) andalso
+            (not maps:is_key(xac_prune_def_name(al_car(Body)), Kept))) of
+            true -> xac_prune_body(al_cdr(Body), Kept, Dropped, Acc);
+            false -> case (al_pairp(al_car(Body)) andalso (al_car(al_car(Body)) =:= export)) of
+                true -> xac_prune_body(
+                    al_cdr(Body),
+                    Kept,
+                    Dropped,
+                    al_cons(al_cons(export, xac_prune_export_syms(al_cdr(al_car(Body)), Dropped, nil)), Acc)
+                );
+                false -> xac_prune_body(al_cdr(Body), Kept, Dropped, al_cons(al_car(Body), Acc))
             end
         end
     end.
 
 %% Rewrite top-level forms with every module body pruned.
-% -spec xac_prune_forms_loop(list(any()), xac_strset(), xac_strset(), list(any()), xac_strintmap(), xac_modtypemap()) -> list(any()).
-xac_prune_forms_loop(Forms, Kept, Dropped, Acc, BaseTmap, Mtyps) ->
+% -spec xac_prune_forms_loop(list(any()), xac_strset(), xac_strset(), list(any())) -> list(any()).
+xac_prune_forms_loop(Forms, Kept, Dropped, Acc) ->
     case (Forms =:= nil orelse Forms =:= []) of
         true -> lists:reverse(Acc);
         false ->
@@ -11103,18 +11069,10 @@ xac_prune_forms_loop(Forms, Kept, Dropped, Acc, BaseTmap, Mtyps) ->
                 al_cdr(Forms),
                 Kept,
                 Dropped,
-                al_cons(case ((is_list(F) andalso F =/= []) andalso
-                    (al_car(F) =:= module) andalso
-                    al_pairp(al_cdr(F)) andalso
-                    is_atom(al_car(al_cdr(F)))) of
-                    true ->
-                        Mname = string:lowercase(al_str(al_car(al_cdr(F)))),
-                        ModT = xac_prune_mod_tmap(Mname, BaseTmap, Mtyps),
-                        [module | al_cons(al_car(al_cdr(F)), xac_prune_body(al_cdr(al_cdr(F)), Kept, Dropped, nil, Mname, ModT, Mtyps))];
+                al_cons(case ((is_list(F) andalso F =/= []) andalso (al_car(F) =:= module) andalso al_pairp(al_cdr(F))) of
+                    true -> [module | al_cons(al_car(al_cdr(F)), xac_prune_body(al_cdr(al_cdr(F)), Kept, Dropped, nil))];
                     false -> F
-                end, Acc),
-                BaseTmap,
-                Mtyps
+                end, Acc)
             )
     end.
 
@@ -11132,17 +11090,14 @@ xac_prune_dropped(Names, Kept, Acc) ->
 %% Prune a parsed program: returns (cons pruned-forms dropped-count).
 % -spec xac_prune_verify_forms(list(any())) -> {list(any()), integer()}.
 xac_prune_verify_forms(Forms) ->
-    St = xac_collect_mod_tdecls_state(Forms, nil, #{}, #{}),
-    BaseT = al_car(St),
-    Mtyps = al_cdr(St),
-    Sp = xac_prune_split_loop(Forms, nil, nil, BaseT, Mtyps),
+    Sp = xac_prune_split_loop(Forms, nil, nil),
     Cands = al_car(Sp),
     Names0 = xac_prune_scan_syms(al_cdr(Sp), #{}),
     Kept = xac_prune_fix(Cands, #{}, Names0),
     Dropped = xac_prune_dropped(maps:keys(xac_prune_cand_names(Cands, #{})), Kept, #{}),
     case al_null(maps:keys(Dropped)) of
         true -> al_cons(Forms, 0);
-        false -> al_cons(xac_prune_forms_loop(Forms, Kept, Dropped, nil, BaseT, Mtyps), al_len(maps:keys(Dropped)))
+        false -> al_cons(xac_prune_forms_loop(Forms, Kept, Dropped, nil), al_len(maps:keys(Dropped)))
     end.
 
 %% Write the pruned extractor input next to `src` (or return `src` unchanged when nothing is pruned),

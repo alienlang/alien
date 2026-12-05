@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 600 fns, 0 structs | 236 effectful]
+// [Alien pure view (js) | 597 fns, 0 structs | 236 effectful]
 // effects: sys-exec=65, io=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -10181,11 +10181,13 @@ function xacPruneDefName(f) {
 }
 
 /**
- * Check whether a def carries a parameter/return refinement or requires/ensures/decreases clause under tmap.
- * Uses xac-ret-has-refinement-p so compound return types like (? (list i64)) remain prunable.
+ * Conservative test: could a def carry any contract (parameter refinement, return refinement, or a
+ * requires/ensures/decreases clause)? Such defs are never pruned. The return check deliberately consults no user
+ * type map: the compiler's splitter treats a `(type ...)` alias head, or a type its scope cannot see, as a
+ * refinement head, so only builtin heads like `(? (list i64))` or `(tuple ...)` are ever judged contract-free.
  */
-/** @param {unknown} f @param {XacStrIntMap} tmap @returns {boolean} */
-function xacPruneMaybeContractWith(f, tmap) {
+/** @param {unknown} f @returns {boolean} */
+function xacPruneMaybeContractP(f) {
   const after = tail(tail(tail(f)));
   const resTp = xacHdrResultTparamP(head(tail(f)));
   return al_or(
@@ -10195,7 +10197,7 @@ function xacPruneMaybeContractWith(f, tmap) {
         pairp(after)
           ? (
             al_truthy(xacArrowSymP(head(after)))
-              ? (pairp(tail(after)) ? xacRetHasRefinementP(head(tail(after)), tmap, resTp) : null)
+              ? (pairp(tail(after)) ? xacRetHasRefinementP(head(tail(after)), new Map(), resTp) : null)
               : null
           )
           : null
@@ -10209,73 +10211,42 @@ function xacPruneMaybeContractWith(f, tmap) {
   );
 }
 
-/** Check whether a def may carry any contract using no extra user type map. */
-/** @param {unknown} f @returns {boolean} */
-function xacPruneMaybeContractP(f) {
-  return xacPruneMaybeContractWith(f, new Map());
-}
-
-/** Is a module-body form a prunable candidate (a contract-free def under the module's active type map)? */
-/** @param {unknown} f @param {XacStrIntMap} tmap @returns {boolean} */
-function xacPruneCandidateWith(f, tmap) {
-  return (
-    al_bool((!(xacPruneDefName(f) === null))) &&
-    al_bool((!(al_truthy(xacPruneMaybeContractWith(f, tmap)))))
-  );
-}
-
 /** Is a module-body form a prunable candidate (a contract-free def)? */
 /** @param {unknown} f @returns {boolean} */
 function xacPruneCandidateP(f) {
-  return xacPruneCandidateWith(f, new Map());
-}
-
-/** Build the initial type map for a module body by binding the module's own declared types unqualified. */
-/** @param {string} mname @param {XacStrIntMap} baseTmap @param {XacModTypeMap} mtyps @returns {XacStrIntMap} */
-function xacPruneModTmap(mname, baseTmap, mtyps) {
-  const mt = mtyps.get(mname);
-  if ((mt === null)) {
-    return baseTmap;
-  } else {
-    return xacBindImportedTkeys(mapKeys(mt), mname, null, true, baseTmap);
-  }
+  return (al_bool((!(xacPruneDefName(f) === null))) && al_bool((!al_truthy(xacPruneMaybeContractP(f)))));
 }
 
 /**
  * Split top-level forms into (candidates . roots): candidates are contract-free defs directly inside
  * (module ...) forms; roots are every other form (module export lists excluded).
  */
-/** @param {readonly unknown[]} forms @param {readonly unknown[]} cands @param {readonly unknown[]} roots @param {XacStrIntMap} baseTmap @param {XacModTypeMap} mtyps @returns {[readonly unknown[], readonly unknown[]]} */
-function xacPruneSplitLoop(forms, cands, roots, baseTmap, mtyps) {
+/** @param {readonly unknown[]} forms @param {readonly unknown[]} cands @param {readonly unknown[]} roots @returns {[readonly unknown[], readonly unknown[]]} */
+function xacPruneSplitLoop(forms, cands, roots) {
   if ((forms === null)) {
     return cons(cands, roots);
   } else {
     const f = head(forms);
-    if ((pairp(f) && al_eq(head(f), sym("module")) && pairp(tail(f)) && symbolp(head(tail(f))))) {
-      const mname = stringDowncase(al_str(head(tail(f))));
-      const modT = xacPruneModTmap(mname, baseTmap, mtyps);
-      const sub = xacPruneSplitBody(tail(tail(f)), cands, roots, mname, modT, mtyps);
-      return xacPruneSplitLoop(tail(forms), head(sub), tail(sub), baseTmap, mtyps);
+    if ((pairp(f) && al_eq(head(f), sym("module")) && pairp(tail(f)))) {
+      const sub = xacPruneSplitBody(tail(tail(f)), cands, roots);
+      return xacPruneSplitLoop(tail(forms), head(sub), tail(sub));
     } else {
-      return xacPruneSplitLoop(tail(forms), cands, cons(f, roots), baseTmap, mtyps);
+      return xacPruneSplitLoop(tail(forms), cands, cons(f, roots));
     }
   }
 }
 
-/** Classify the forms of one module body for xac-prune-split-loop, tracking module-local imports in tmap. */
-/** @param {unknown} body @param {readonly unknown[]} cands @param {readonly unknown[]} roots @param {string} mname @param {XacStrIntMap} tmap @param {XacModTypeMap} mtyps @returns {[readonly unknown[], readonly unknown[]]} */
-function xacPruneSplitBody(body, cands, roots, mname, tmap, mtyps) {
+/** Classify the forms of one module body for xac-prune-split-loop. */
+/** @param {unknown} body @param {readonly unknown[]} cands @param {readonly unknown[]} roots @returns {[readonly unknown[], readonly unknown[]]} */
+function xacPruneSplitBody(body, cands, roots) {
   if ((!pairp(body))) {
     return cons(cands, roots);
-  } else if ((pairp(head(body)) && al_eq(head(head(body)), sym("import")))) {
-    const nt = xacApplyImpTypes(head(body), mname, tmap, new Map(), mtyps);
-    return xacPruneSplitBody(tail(body), cands, cons(head(body), roots), mname, nt, mtyps);
-  } else if (al_truthy(xacPruneCandidateWith(head(body), tmap))) {
-    return xacPruneSplitBody(tail(body), cons(head(body), cands), roots, mname, tmap, mtyps);
+  } else if (al_truthy(xacPruneCandidateP(head(body)))) {
+    return xacPruneSplitBody(tail(body), cons(head(body), cands), roots);
   } else if ((pairp(head(body)) && al_eq(head(head(body)), sym("export")))) {
-    return xacPruneSplitBody(tail(body), cands, roots, mname, tmap, mtyps);
+    return xacPruneSplitBody(tail(body), cands, roots);
   } else {
-    return xacPruneSplitBody(tail(body), cands, cons(head(body), roots), mname, tmap, mtyps);
+    return xacPruneSplitBody(tail(body), cands, cons(head(body), roots));
   }
 }
 
@@ -10335,44 +10306,34 @@ function xacPruneExportSyms(xs, dropped, acc) {
 }
 
 /** Rewrite one module body, dropping pruned candidate defs and their export entries. */
-/** @param {unknown} body @param {XacStrSet} kept @param {XacStrSet} dropped @param {readonly unknown[]} acc @param {string} mname @param {XacStrIntMap} tmap @param {XacModTypeMap} mtyps @returns {readonly unknown[]} */
-function xacPruneBody(body, kept, dropped, acc, mname, tmap, mtyps) {
+/** @param {unknown} body @param {XacStrSet} kept @param {XacStrSet} dropped @param {readonly unknown[]} acc @returns {readonly unknown[]} */
+function xacPruneBody(body, kept, dropped, acc) {
   if ((!pairp(body))) {
     return reverse(acc);
-  } else if ((pairp(head(body)) && al_eq(head(head(body)), sym("import")))) {
-    const nt = xacApplyImpTypes(head(body), mname, tmap, new Map(), mtyps);
-    return xacPruneBody(tail(body), kept, dropped, cons(head(body), acc), mname, nt, mtyps);
-  } else if ((al_truthy(xacPruneCandidateWith(head(body), tmap)) && (!kept.has(xacPruneDefName(head(body)))))) {
-    return xacPruneBody(tail(body), kept, dropped, acc, mname, tmap, mtyps);
+  } else if ((al_truthy(xacPruneCandidateP(head(body))) && (!kept.has(xacPruneDefName(head(body)))))) {
+    return xacPruneBody(tail(body), kept, dropped, acc);
   } else if ((pairp(head(body)) && al_eq(head(head(body)), sym("export")))) {
-    return xacPruneBody(tail(body), kept, dropped, cons(cons(sym("export"), xacPruneExportSyms(tail(head(body)), dropped, null)), acc), mname, tmap, mtyps);
+    return xacPruneBody(tail(body), kept, dropped, cons(cons(sym("export"), xacPruneExportSyms(tail(head(body)), dropped, null)), acc));
   } else {
-    return xacPruneBody(tail(body), kept, dropped, cons(head(body), acc), mname, tmap, mtyps);
+    return xacPruneBody(tail(body), kept, dropped, cons(head(body), acc));
   }
 }
 
 /** Rewrite top-level forms with every module body pruned. */
-/** @param {readonly unknown[]} forms @param {XacStrSet} kept @param {XacStrSet} dropped @param {readonly unknown[]} acc @param {XacStrIntMap} baseTmap @param {XacModTypeMap} mtyps @returns {readonly unknown[]} */
-function xacPruneFormsLoop(forms, kept, dropped, acc, baseTmap, mtyps) {
+/** @param {readonly unknown[]} forms @param {XacStrSet} kept @param {XacStrSet} dropped @param {readonly unknown[]} acc @returns {readonly unknown[]} */
+function xacPruneFormsLoop(forms, kept, dropped, acc) {
   if ((forms === null)) {
     return reverse(acc);
   } else {
     const f = head(forms);
     return xacPruneFormsLoop(tail(forms), kept, dropped, cons(
       (
-        (pairp(f) && al_eq(head(f), sym("module")) && pairp(tail(f)) && symbolp(head(tail(f))))
-          ? (() => {
-            const mname = stringDowncase(al_str(head(tail(f))));
-            const modT = xacPruneModTmap(mname, baseTmap, mtyps);
-            return cons(
-              sym("module"),
-              cons(head(tail(f)), xacPruneBody(tail(tail(f)), kept, dropped, null, mname, modT, mtyps))
-            );
-          })()
+        (pairp(f) && al_eq(head(f), sym("module")) && pairp(tail(f)))
+          ? cons(sym("module"), cons(head(tail(f)), xacPruneBody(tail(tail(f)), kept, dropped, null)))
           : f
       ),
       acc
-    ), baseTmap, mtyps);
+    ));
   }
 }
 
@@ -10391,10 +10352,7 @@ function xacPruneDropped(names, kept, acc) {
 /** Prune a parsed program: returns (cons pruned-forms dropped-count). */
 /** @param {readonly unknown[]} forms @returns {[readonly unknown[], bigint]} */
 function xacPruneVerifyForms(forms) {
-  const st = xacCollectModTdeclsState(forms, null, new Map(), new Map());
-  const baseT = head(st);
-  const mtyps = tail(st);
-  const sp = xacPruneSplitLoop(forms, null, null, baseT, mtyps);
+  const sp = xacPruneSplitLoop(forms, null, null);
   const cands = head(sp);
   const names0 = xacPruneScanSyms(tail(sp), new Map());
   const kept = xacPruneFix(cands, new Map(), names0);
@@ -10402,7 +10360,7 @@ function xacPruneVerifyForms(forms) {
   if ((mapKeys(dropped) === null)) {
     return cons(forms, 0n);
   } else {
-    return cons(xacPruneFormsLoop(forms, kept, dropped, null, baseT, mtyps), al_len(mapKeys(dropped)));
+    return cons(xacPruneFormsLoop(forms, kept, dropped, null), al_len(mapKeys(dropped)));
   }
 }
 
