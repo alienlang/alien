@@ -11258,7 +11258,8 @@ def xa_air_rt_pal_lib_routines():
                     [sym("store"), sym("val"), [sym("i64->ptr"), [sym("sym-addr"), "rt_val_t"]], 0, sym("tv")]
                 ],
                 [sym("tc-store"), sym("ffi-saved-hp"), [sym("hp-get")]],
-                [sym("tc-store"), sym("ffi-saved-hl"), [sym("hl-get")]]
+                [sym("tc-store"), sym("ffi-saved-hl"), [sym("hl-get")]],
+                [sym("tc-store"), sym("ffi-tramp-prev"), 1]
             ]
         ],
         [
