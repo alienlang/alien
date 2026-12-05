@@ -518,20 +518,32 @@
   (def- handles-to-set ((hs (list i64)) (acc (map i64 bool))) -> (map i64 bool)
     (if (null hs) acc (handles-to-set (cdr hs) (put acc (car hs) t))))
 
-  ;; Uploads every pure tensor in map m to sess (keeping already-rt tensors untouched).
+  ;; Uploads every pure tensor in map m to sess (keeping already-rt tensors untouched),
+  ;; tracking newly allocated handles so partial failure frees them cleanly without leaks.
   (def- upload-tensor-map-loop! ((sess rt/RtSession) (ks (list str))
                                  (m (map str ten/Tensor))
-                                 (acc (map str ten/Tensor))) -> (pair sym any) (!io !fs !fs-ro !net !try)
+                                 (acc (map str ten/Tensor))
+                                 (owned-hs (list i64))) -> (pair sym any) (!io !fs !fs-ro !net !try)
     (if (null ks)
-      (cons 'ok acc)
+      (cons 'ok (cons acc owned-hs))
       (let* ((k (car ks))
              (tn (get m k)))
         (if (ten/tensor-is-rt-p tn)
-          (upload-tensor-map-loop! sess (cdr ks) m (put acc k tn))
-          (let ((ur (xrt/ml-upload-tensor! sess tn)))
-            (if (eq (car ur) 'err)
-              ur
-              (upload-tensor-map-loop! sess (cdr ks) m (put acc k (cdr ur)))))))))
+          (upload-tensor-map-loop! sess (cdr ks) m (put acc k tn) owned-hs)
+          (let ((tr (xa-try (lambda () -> (pair sym any) (xrt/ml-upload-tensor! sess tn)))))
+            (cond
+              ((not (eq (at tr 0) 'ok))
+               (progn
+                 (free-handles-except-loop! sess owned-hs (map) (map))
+                 (cons 'err (cat "trainer: failed uploading tensor " k ": " (str (at tr 1))))))
+              ((eq (car (at tr 1)) 'err)
+               (progn
+                 (free-handles-except-loop! sess owned-hs (map) (map))
+                 (at tr 1)))
+              (t
+               (let ((rt-t (cdr (at tr 1))))
+                 (upload-tensor-map-loop! sess (cdr ks) m (put acc k rt-t)
+                                          (cons (ten/tensor-rt-handle rt-t) owned-hs))))))))))
 
   ;; Downloads a single realized rt tensor into a pure host Tensor of matching shape and dtype.
   (def- download-tensor-pure! ((sess rt/RtSession) (tn ten/Tensor)) -> (pair sym any) (!io !fs !fs-ro !net !try)
@@ -595,18 +607,21 @@
       (if (eq (car vc) 'err)
         vc
         (let* ((ks (s/sort-strings (map-keys init-params)))
-               (up (upload-tensor-map-loop! sess ks init-params (map))))
+               (up (upload-tensor-map-loop! sess ks init-params (map) nil)))
           (if (eq (car up) 'err)
             up
-            (let* ((params-rt (cdr up))
+            (let* ((params-rt (car (cdr up)))
+                   (p-owned (cdr (cdr up)))
                    (opt0 (opt/adamw-init params-rt))
-                   (um (upload-tensor-map-loop! sess ks (opt/adamstate-m opt0) (map))))
+                   (um (upload-tensor-map-loop! sess ks (opt/adamstate-m opt0) (map) nil)))
               (if (eq (car um) 'err)
-                um
-                (let ((uv (upload-tensor-map-loop! sess ks (opt/adamstate-v opt0) (map))))
+                (progn (free-handles-except-loop! sess p-owned (map) (map)) um)
+                (let* ((m-rt (car (cdr um)))
+                       (m-owned (cdr (cdr um)))
+                       (uv (upload-tensor-map-loop! sess ks (opt/adamstate-v opt0) (map) nil)))
                   (if (eq (car uv) 'err)
-                    uv
-                    (let* ((opt-rt (opt/make-adamstate 0 (cdr um) (cdr uv)))
+                    (progn (free-handles-except-loop! sess (append p-owned m-owned) (map) (map)) uv)
+                    (let* ((opt-rt (opt/make-adamstate 0 m-rt (car (cdr uv))))
                            (prec (tc/trainercfg-precision cfg))
                            (init-scale (if (eq prec 'fp16) (tc/trainercfg-init-loss-scale cfg) 1.0))
                            (scaler (mprec/grad-scaler-init init-scale))
@@ -1026,6 +1041,20 @@
         (xa-try (lambda () -> any (sys-unlink (sh/path-join dir (car (car blobs))))))
         (cleanup-blobs-loop! dir (cdr blobs)))))
 
+  ;; Unlinks staged shard blobs and manifest.json without subprocesses.
+  (def- cleanup-staging-dir! ((dir str) (blobs (list (pair str str)))) -> bool (!fs !try)
+    (progn
+      (cleanup-blobs-loop! dir blobs)
+      (xa-try (lambda () -> any (sys-unlink (sh/path-join dir "manifest.json"))))
+      t))
+
+  ;; Returns t iff every (filename . bytes) pair in blobs has a safe single-segment basename.
+  (def- all-safe-blob-names-p ((blobs (list (pair str str)))) -> bool
+    (if (null blobs)
+      t
+      (and (safe-basename-p (car (car blobs)))
+           (all-safe-blob-names-p (cdr blobs)))))
+
   ;; Starts an asynchronous sharded checkpoint encode + SHA-256 future overlapping with step t+1.
   (def trainer-save-checkpoint-async! ((sess rt/RtSession)
                                        (ckpt-dir str)
@@ -1066,6 +1095,10 @@
                (step-name (pendingckpt-step-dirname pending))
                (target-dir (sh/path-join ckpt-dir step-name)))
           (cond
+            ((not (safe-basename-p step-name))
+             (cons 'err (cat "trainer-wait-checkpoint!: unsafe step dirname: " step-name)))
+            ((not (all-safe-blob-names-p blobs))
+             (cons 'err "trainer-wait-checkpoint!: unsafe shard filename in pending checkpoint"))
             ((not (sh/mkdir-p ckpt-dir))
              (cons 'err (cat "trainer-wait-checkpoint!: failed creating " ckpt-dir)))
             ((sh/symlink-p target-dir)
@@ -1090,17 +1123,17 @@
                  (cons 'err (cat "trainer-wait-checkpoint!: failed creating staging dir " tmp-dir))
                  (let ((wb (write-blobs-atomic-loop! tmp-dir blobs)))
                    (if (eq (car wb) 'err)
-                     (progn (cleanup-blobs-loop! tmp-dir blobs) wb)
+                     (progn (cleanup-staging-dir! tmp-dir blobs) wb)
                      (let ((m-path (sh/path-join tmp-dir "manifest.json"))
                            (lat-path (sh/path-join ckpt-dir "latest")))
                        (cond
                          ((not (sh/write-atomic m-path m-json 420))
                           (progn
-                            (cleanup-blobs-loop! tmp-dir blobs)
+                            (cleanup-staging-dir! tmp-dir blobs)
                             (cons 'err "trainer-wait-checkpoint!: failed writing manifest.json")))
                          ((not (sys-rename tmp-dir target-dir))
                           (progn
-                            (cleanup-blobs-loop! tmp-dir blobs)
+                            (cleanup-staging-dir! tmp-dir blobs)
                             (cons 'err (cat "trainer-wait-checkpoint!: failed publishing " target-dir))))
                          ((not (sh/write-atomic lat-path step-name 420))
                           (cons 'err "trainer-wait-checkpoint!: failed updating latest pointer"))
@@ -1117,11 +1150,12 @@
         ar
         (trainer-wait-checkpoint! (cdr ar)))))
 
-  ;; Returns t iff name is a safe single-segment filename without slashes or parent traversal.
+  ;; Returns t iff name is a safe single-segment filename without slashes, NUL bytes, or parent traversal.
   (def- safe-basename-p ((name str)) -> bool
     (and (fx> (len name) 0)
          (not (equal name "."))
          (not (equal name ".."))
+         (fx< (bytes-find-byte name 0 0) 0)
          (not (s/contains name "/"))
          (not (s/contains name "\\"))))
 
@@ -1231,17 +1265,18 @@
   (def trainer-load-checkpoint! ((ckpt-dir str)) -> (pair sym any) (!fs-ro !try)
     (let* ((lat-path (sh/path-join ckpt-dir "latest"))
            (step-dir-res
-             (if (sh/exists-p lat-path)
-               (if (sh/symlink-p lat-path)
-                 (cons 'err "trainer-load-checkpoint!: latest pointer cannot be a symlink")
-                 (let ((lr (xa-try (lambda () -> str (read-file lat-path)))))
-                   (if (not (eq (at lr 0) 'ok))
-                     (cons 'err "trainer-load-checkpoint!: failed reading latest pointer")
-                     (let ((gname (s/trim (at lr 1))))
-                       (if (not (safe-basename-p gname))
-                         (cons 'err (cat "trainer-load-checkpoint!: invalid latest target: " gname))
-                         (cons 'ok (sh/path-join ckpt-dir gname)))))))
-               (cons 'ok ckpt-dir))))
+             (cond
+               ((sh/symlink-p lat-path)
+                (cons 'err "trainer-load-checkpoint!: latest pointer cannot be a symlink"))
+               ((sh/exists-p lat-path)
+                (let ((lr (xa-try (lambda () -> str (read-file lat-path)))))
+                  (if (not (eq (at lr 0) 'ok))
+                    (cons 'err "trainer-load-checkpoint!: failed reading latest pointer")
+                    (let ((gname (s/trim (at lr 1))))
+                      (if (not (safe-basename-p gname))
+                        (cons 'err (cat "trainer-load-checkpoint!: invalid latest target: " gname))
+                        (cons 'ok (sh/path-join ckpt-dir gname)))))))
+               (t (cons 'ok ckpt-dir)))))
       (if (eq (car step-dir-res) 'err)
         step-dir-res
         (let* ((step-dir (cdr step-dir-res))
@@ -1283,7 +1318,7 @@
                                          (cons 'err "trainer-load-checkpoint!: manifest loss_scale must be finite and positive")
                                          (let* ((sc0 (mprec/grad-scaler-init ls-val))
                                                 (scaler (mprec/make-gradscaler
-                                                          ls-val
+                                                          (mprec/gradscaler-scale sc0)
                                                           (mprec/gradscaler-growth-factor sc0)
                                                           (mprec/gradscaler-backoff-factor sc0)
                                                           (mprec/gradscaler-growth-interval sc0)
@@ -1370,17 +1405,21 @@
                                   (lc LoadedCkpt)) -> (pair sym any) (!io !fs !fs-ro !net !try)
     (let* ((params-h (loadedckpt-params lc))
            (ks (s/sort-strings (map-keys params-h)))
-           (up (upload-tensor-map-loop! sess ks params-h (map))))
+           (up (upload-tensor-map-loop! sess ks params-h (map) nil)))
       (if (eq (car up) 'err)
         up
-        (let* ((opt-h (loadedckpt-opt-state lc))
-               (um (upload-tensor-map-loop! sess ks (opt/adamstate-m opt-h) (map))))
+        (let* ((p-rt (car (cdr up)))
+               (p-owned (cdr (cdr up)))
+               (opt-h (loadedckpt-opt-state lc))
+               (um (upload-tensor-map-loop! sess ks (opt/adamstate-m opt-h) (map) nil)))
           (if (eq (car um) 'err)
-            um
-            (let ((uv (upload-tensor-map-loop! sess ks (opt/adamstate-v opt-h) (map))))
+            (progn (free-handles-except-loop! sess p-owned (map) (map)) um)
+            (let* ((m-rt (car (cdr um)))
+                   (m-owned (cdr (cdr um)))
+                   (uv (upload-tensor-map-loop! sess ks (opt/adamstate-v opt-h) (map) nil)))
               (if (eq (car uv) 'err)
-                uv
-                (let* ((opt-rt (opt/make-adamstate (opt/adamstate-step opt-h) (cdr um) (cdr uv)))
+                (progn (free-handles-except-loop! sess (append p-owned m-owned) (map) (map)) uv)
+                (let* ((opt-rt (opt/make-adamstate (opt/adamstate-step opt-h) m-rt (car (cdr uv))))
                        (accum (tc/grad-accum-init (tc/trainercfg-grad-accum-steps cfg)))
                        (bel (loadedckpt-best-eval-loss lc))
                        (bad (tc/ckptmanifest-early-stop-bad-epochs (loadedckpt-manifest lc)))
@@ -1392,7 +1431,7 @@
                                                      bel bad (num/f64-finite-p bel))
                              es0)))
                   (cons 'ok (make-trainerstate (loadedckpt-step lc)
-                                               (cdr up) opt-rt (loadedckpt-scaler lc)
+                                               p-rt opt-rt (loadedckpt-scaler lc)
                                                accum es nil (map)
                                                (loadedckpt-epoch lc)
                                                (loadedckpt-shard-idx lc)
@@ -1578,9 +1617,10 @@
       (if (eq (car vc) 'err)
         vc
         (let* ((cdir (tc/trainercfg-ckpt-dir cfg))
+               (lat-path (sh/path-join cdir "latest"))
                (can-resume (and resume-p
                                 (fx> (len cdir) 0)
-                                (sh/exists-p (sh/path-join cdir "latest"))))
+                                (or (sh/symlink-p lat-path) (sh/exists-p lat-path))))
                (init-res
                  (if can-resume
                    (let ((lr (trainer-load-checkpoint! cdir)))
