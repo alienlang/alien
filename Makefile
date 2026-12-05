@@ -598,12 +598,12 @@ test-acr: build/alien-compiler build/alien build/alien-run
 # `run_verify.aln --verify-acr-file` runs the static proof gate on each ACR proof file (forbidden tokens,
 # import/attribute/set_option allowlists, no macros), then `lean -DwarningAsError=true`, which must exit 0. A file with
 # no `#print axioms` command must make Lean print nothing (a warning a file-level `set_option warningAsError false`
-# demoted, or any other message, fails the gate); a file with one (SessionSafety, DirectHandoff) must audit every public theorem,
+# demoted, or any other message, fails the gate); a file with one (SessionSafety, DirectHandoff, QuicH2Safety) must audit every public theorem,
 # and Lean must print exactly those axiom reports, with only propext/Classical.choice/Quot.sound and no other line.
 verify-acr: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
-	for req in AcrProtocols CrdtSec DirectHandoff RaftSafety SessionSafety SlabDetachment; do \
+	for req in AcrProtocols CrdtSec DirectHandoff QuicH2Safety RaftSafety SessionSafety SlabDetachment; do \
 		[ -f "bench/verify/acr/$$req.lean" ] || { echo "ERROR: missing bench/verify/acr/$$req.lean" >&2; exit 1; }; \
 	done; \
 	found=0; \
