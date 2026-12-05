@@ -480,8 +480,8 @@
              ((res/Ok fpkt2)
               (assert-eq (cod/amefpacket-code-epoch fpkt2) 2 "amef code_epoch"))))))
       ;; AMMQ & AMMR v1 round-trip (24-byte aligned header)
-      (let ((qpkt (cod/make-ammqpacket 1 999 4 (list (cod/make-ammqreq 7 0 400 224 300 2 mixed))))
-            (rpkt (cod/make-ammrpacket 1 999 4 (list (cod/make-ammrres 7 120 40)))))
+      (let ((qpkt (cod/make-ammqpacket 1 (cod/u64-of 999) 4 (list (cod/make-ammqreq 7 0 400 224 300 2 mixed))))
+            (rpkt (cod/make-ammrpacket 1 (cod/u64-of 999) 4 (list (cod/make-ammrres 7 120 40)))))
         (match (cod/encode-ammq qpkt)
           ((res/Err e) (assert-true nil (cat "enc ammq err " (str e))))
           ((res/Ok bs)
@@ -505,7 +505,8 @@
                                            (cons "xs" (cod/AmstList (list (cod/AmstI59 1) (cod/AmstI59 2))))
                                            (cons "vs" (cod/AmstVec (list (cod/AmstBool nil))))
                                            (cons "adt" (cod/AmstAdt "Opt" "Some" (list (cod/AmstI59 77)))))))
-             (spkt (cod/make-amstpacket 123456789 "v1-schema" st-val)))
+             (desc (wide-struct-desc 130))
+             (spkt (cod/make-amstpacket (cod/amsd-hash desc) desc st-val)))
         (match (cod/encode-amst spkt)
           ((res/Err e) (assert-true nil (cat "enc amst err " (str e))))
           ((res/Ok bs)
@@ -515,7 +516,7 @@
               (match (cod/encode-amst spkt2)
                 ((res/Err e) (assert-true nil (cat "re-enc amst err " (str e))))
                 ((res/Ok bs2) (assert-true (equal bs bs2) "amst byte-exact round-trip")))))))
-        (match (cod/encode-amst (cod/make-amstpacket 1 "deep" (deep-amst 66)))
+        (match (cod/encode-amst (cod/make-amstpacket (cod/amsd-hash desc) desc (deep-amst 66)))
           ((res/Ok _) (assert-true nil "amst depth > 64 should fail"))
           ((res/Err e) (assert-eq e (p/AM-ERR-STATE-TOO-LARGE) "amst depth cap err"))))
       0)))
@@ -725,6 +726,272 @@
                         "align-self=255 child inherits STRETCH from VSTACK parent"))))
         0))))
 
+;; ---------------------------------------------------------------------------
+;; 8. R15 audit regressions (codec H-7 / M-3, reconcile M-3, app H-8 / M-6)
+;; ---------------------------------------------------------------------------
+
+;; Encode v as 2 little-endian bytes.
+(def- le16 ((v i64)) -> str
+  (cat (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))))
+
+;; Encode the n field specs `fK: I59` of the wide-struct descriptor.
+(def- wide-fields ((i i64) (n i64) (acc (list str))) -> str
+  (if (>= i n)
+    (bytes-concat (reverse acc))
+    (let ((nm (cat "f" (str i))))
+      (wide-fields (+ i 1) n (cons (cat (le16 (len nm)) nm (bytes-byte 2)) acc)))))
+
+;; AMSD descriptor of `struct Wide { f0 .. f(n-1): I59 }` with root REF 0. For
+;; n >= 128 the field-count byte is >= 0x80, so the descriptor is valid AMSD
+;; but not valid UTF-8: exactly the input codec.aln used to reject (R15 H-7).
+(def- wide-struct-desc ((n i64)) -> str
+  (cat (le16 1) (bytes-byte 6) (le16 4) "Wide" (le16 n) (wide-fields 0 n nil)
+       (bytes-byte 8) (le16 0)))
+
+;; Flip the low bit of byte i of s.
+(def- flip-byte ((s str) (i i64)) -> str
+  (cat (sub s 0 i) (bytes-byte (fxxor (byte s i) 1)) (sub s (+ i 1) (len s))))
+
+;; Encode one AMEV record in a header-only-valid packet and decode it back.
+(def- amev-roundtrip ((ev cod/AmevRecord)) -> (res/Result cod/AmevRecord i64)
+  (match (cod/encode-amev (cod/make-amevpacket 0 0 0 (list ev)))
+    ((res/Err e) (res/Err e))
+    ((res/Ok bs)
+     (match (cod/decode-amev bs)
+       ((res/Err e) (res/Err e))
+       ((res/Ok pkt) (res/Ok (car (cod/amevpacket-events pkt))))))))
+
+;; Error code of r, or 0 when r is Ok.
+(def- amev-err-code ((r (res/Result cod/AmevRecord i64))) -> i64
+  (match r
+    ((res/Ok _) 0)
+    ((res/Err e) e)))
+
+;; Return true iff ops contains any BpSetRoot.
+(def- has-set-root? ((ops (list cod/BpOp))) -> bool
+  (if (null ops)
+    nil
+    (match (car ops)
+      ((cod/BpSetRoot _) t)
+      (_ (has-set-root? (cdr ops))))))
+
+;; View with no main root and no presentation stack (empty FULL_RESET).
+(def- empty-view ((st DemoState)) -> ui/ViewTree
+  (ui/make-view-tree (res/None) nil))
+
+;; Encode an in-sync AMEV batch carrying one record for runtime rt.
+(def- sync-batch ((rt (app/AppRuntime DemoState)) (flags i64) (ev cod/AmevRecord)) -> str
+  (must-enc-amev (cod/make-amevpacket flags (app/appruntime-committed-view-epoch rt)
+                                      (app/appruntime-committed-frame-seq rt) (list ev))))
+
+;; EFFECT_RESULT completion for effect id under runtime rt's code epoch.
+(def- effect-result ((rt (app/AppRuntime DemoState)) (id i64)) -> cod/AmevRecord
+  (cod/make-amevrecord (p/AM-EV-EFFECT-RESULT) 0 0 9 0 id 0
+                       (app/appruntime-committed-code-epoch rt) 0 0 ""))
+
+;; Codec regressions: binary AMSD, 64-bit tokens/hashes, u32 bits, AMEV parity.
+(def- test-r15-codec () -> i64
+  (let* ((desc (wide-struct-desc 130))
+         (val (cod/AmstStruct "Wide" (list (cons "f0" (cod/AmstI59 5)))))
+         (hash (cod/amsd-hash desc)))
+    (progn
+      (assert-true (not (cod/utf8-valid? desc)) "wide AMSD is not UTF-8")
+      (assert-true (cod/amsd-valid? desc) "wide AMSD is valid AMSD")
+      (assert-true (not (cod/amsd-valid? "")) "empty AMSD rejected")
+      (assert-true (not (cod/amsd-valid? "v1-schema")) "text AMSD rejected")
+      (assert-true (not (cod/amsd-valid? (sub desc 0 (- (len desc) 1)))) "truncated AMSD rejected")
+      (assert-true (not (cod/amsd-valid? (cat (le16 1) (bytes-byte 7) (le16 1) "A" (le16 0) (bytes-byte 8) (le16 0))))
+                   "ADT with 0 ctors rejected")
+      (assert-true (not (cod/amsd-valid? (cat (le16 0) (bytes-byte 8) (le16 0)))) "dangling REF rejected")
+      (assert-true (not (cod/amsd-valid? (cat (le16 28673) (bytes-byte 2)))) "type count > 0x7000 rejected")
+      (assert-true (cod/amsd-valid? (cat (le16 0) (bytes-byte 4) (bytes-byte 5) (bytes-byte 3))) "list<vec<utf8>> ok")
+      (match (cod/encode-amst (cod/make-amstpacket hash desc val))
+        ((res/Err e) (assert-true nil (cat "binary AMSD encode err " (str e))))
+        ((res/Ok bs)
+         (progn
+           (assert-true (equal (sub bs 8 16) (sub (sha256 desc) 0 8)) "schema_hash written as full 64 bits")
+           (match (cod/decode-amst bs)
+             ((res/Err e) (assert-true nil (cat "binary AMSD decode err " (str e))))
+             ((res/Ok pkt)
+              (progn
+                (assert-true (cod/u64-eq? (cod/amstpacket-schema-hash pkt) hash) "schema_hash round-trips")
+                (assert-true (equal (cod/amstpacket-schema-desc pkt) desc) "binary AMSD round-trips"))))
+           (assert-err-i64 (match (cod/decode-amst (flip-byte bs 15))
+                             ((res/Ok _) (res/Ok 0))
+                             ((res/Err e) (res/Err e)))
+                           (p/AM-ERR-INVALID) "top-byte schema_hash tamper rejected"))))
+      (assert-err-i64 (match (cod/encode-amst (cod/make-amstpacket (cod/u64-of 1) desc val))
+                        ((res/Ok _) (res/Ok 0))
+                        ((res/Err e) (res/Err e)))
+                      (p/AM-ERR-INVALID) "mismatched schema_hash rejected on encode")
+      (match (cod/encode-amst (cod/make-amstpacket hash desc (deep-amst 63)))
+        ((res/Err e) (assert-true nil (cat "64-level AMST must encode, err " (str e))))
+        ((res/Ok _) 0))
+      (assert-err-i64 (match (cod/encode-amst (cod/make-amstpacket hash desc (deep-amst 64)))
+                        ((res/Ok _) (res/Ok 0))
+                        ((res/Err e) (res/Err e)))
+                      (p/AM-ERR-STATE-TOO-LARGE) "65-level AMST rejected like am_codec.c")
+      (let ((tok (cod/make-u64 4026531841 305419896)))
+        (match (cod/encode-ammq (cod/make-ammqpacket 1 tok 4 nil))
+          ((res/Err e) (assert-true nil (cat "ammq hi-token encode err " (str e))))
+          ((res/Ok bs)
+           (match (cod/decode-ammq bs)
+             ((res/Err e) (assert-true nil (cat "ammq hi-token decode err " (str e))))
+             ((res/Ok q)
+              (progn
+                (assert-eq (cod/u64-hi (cod/ammqpacket-pending-token q)) 4026531841 "token bits 32..63 kept")
+                (assert-true (cod/u64-eq? (cod/ammqpacket-pending-token q) tok) "token round-trips")))))))
+      (assert-eq (cod/u32-bits -4294967297) 4294967295 "u32-bits below -2^32")
+      (assert-eq (cod/u32-bits -1) 4294967295 "u32-bits -1")
+      (assert-eq (cod/u32-bits 4294967296) 0 "u32-bits 2^32")
+      (match (amev-roundtrip (cod/make-amevrecord (p/AM-EV-TAP) 3 4 1 0 -2 -7 -3 -4 0 ""))
+        ((res/Err e) (assert-true nil (cat "tap round-trip err " (str e))))
+        ((res/Ok r)
+         (progn
+           (assert-eq (cod/amevrecord-arg1 r) 4294967294 "arg1 decodes as raw u32")
+           (assert-eq (cod/amevrecord-arg2 r) -7 "arg2 stays signed")
+           (assert-eq (cod/amevrecord-arg3 r) 4294967293 "arg3 decodes as raw u32")
+           (assert-eq (cod/amevrecord-arg4 r) 4294967292 "arg4 decodes as raw u32"))))
+      (assert-eq (amev-err-code (amev-roundtrip (cod/make-amevrecord (p/AM-EV-TAP) 3 4 1 0 0 0 1 0 0 "x")))
+                 (p/AM-ERR-INVALID) "TAP payload rejected")
+      (assert-eq (amev-err-code (amev-roundtrip (cod/make-amevrecord (p/AM-EV-TAP) 3 4 1 0 0 0 1 0 5 "")))
+                 (p/AM-ERR-INVALID) "TAP aux_seq rejected")
+      (assert-eq (amev-err-code (amev-roundtrip (cod/make-amevrecord (p/AM-EV-VIEWPORT) 0 0 1 16 320 480
+                                                                     (+ (p/AM-Q4-COORD-MAX) 1) 0 1 "")))
+                 (p/AM-ERR-INVALID) "VIEWPORT safe_top above q4 max rejected")
+      (assert-eq (amev-err-code (amev-roundtrip (cod/make-amevrecord (p/AM-EV-VIEWPORT) 0 0 1 16 320 480
+                                                                     0 2147483647 1 "")))
+                 (p/AM-ERR-INVALID) "VIEWPORT safe_bot INT32_MAX rejected")
+      (assert-eq (amev-err-code (amev-roundtrip (cod/make-amevrecord (p/AM-EV-VIEWPORT) 0 9 1 16 320 480 0 0 1 "")))
+                 (p/AM-ERR-INVALID) "VIEWPORT handler must be 0")
+      (assert-eq (amev-err-code (amev-roundtrip (cod/make-amevrecord (p/AM-EV-VIEWPORT) 0 0 1 16 320 480
+                                                                     (p/AM-Q4-COORD-MAX) (p/AM-Q4-COORD-MAX) 1 "")))
+                 0 "VIEWPORT insets at q4 max accepted")
+      (assert-eq (amev-err-code (amev-roundtrip (cod/make-amevrecord (p/AM-EV-VIEWPORT) 0 0 1 16 320 480 0 0
+                                                                     (p/AM-ROLLOVER-LIMIT) "")))
+                 (p/AM-ERR-INVALID) "VIEWPORT rollover measure_env_gen rejected as INVALID")
+      0)))
+
+;; Runtime regressions: submitted-text compare, empty reset root, async admission.
+(def- test-r15-runtime () -> i64
+  (let* ((spec (app/make-appspec demo-init demo-update demo-view
+                                 (res/Some demo-render-row) lay/default-measure-text))
+         (vp-ev (cod/make-amevrecord (p/AM-EV-VIEWPORT) 0 0 1 16 320 480 0 0 1 ""))
+         (b0 (must-enc-amev (cod/make-amevpacket 0 0 0 (list vp-ev))))
+         (p0 (must-step (app/app-init spec) b0 "r15 boot"))
+         (rt1 (must-commit (car p0) (app/patchenvelope-pending-token (cdr p0)) "r15 boot commit"))
+         ;; Host submits "hello" at rev 2 and the app keeps it: the host already
+         ;; shows that text, so no TEXT/TEXT_REV re-emit (am_reconcile.c parity).
+         (ev-txt (cod/make-amevrecord (p/AM-EV-TEXT-CHANGE) 2 101 2 0 2 0 1 0 0 "hello"))
+         (p1 (must-step rt1 (sync-batch rt1 0 ev-txt) "r15 text step"))
+         (ops1 (cod/ambppacket-ops (app/patchenvelope-patch-packet (cdr p1))))
+         (rt2 (must-commit (car p1) (app/patchenvelope-pending-token (cdr p1)) "r15 text commit"))
+         ;; Tap emits HTTP effect id 1 (pending EFFECT_RESULT completion).
+         (tap (cod/make-amevrecord (p/AM-EV-TAP) 3 102 3 0 0 0
+                                   (app/appruntime-committed-view-epoch rt2) 0 0 ""))
+         (p2 (must-step rt2 (sync-batch rt2 0 tap) "r15 tap step"))
+         (rt3 (app/app-ack-effects (must-commit (car p2) (app/patchenvelope-pending-token (cdr p2))
+                                                "r15 tap commit")))
+         ;; Forged completion for an effect id that was never issued.
+         (p3 (must-step rt3 (sync-batch rt3 0 (effect-result rt3 77)) "r15 forged step"))
+         (rt4 (must-commit (car p3) (app/patchenvelope-pending-token (cdr p3)) "r15 forged commit"))
+         ;; Real completion, then a duplicate of it.
+         (p4 (must-step rt4 (sync-batch rt4 0 (effect-result rt4 1)) "r15 real step"))
+         (rt5 (must-commit (car p4) (app/patchenvelope-pending-token (cdr p4)) "r15 real commit"))
+         (p5 (must-step rt5 (sync-batch rt5 0 (effect-result rt5 1)) "r15 dup step"))
+         (rt6 (must-commit (car p5) (app/patchenvelope-pending-token (cdr p5)) "r15 dup commit"))
+         ;; Empty main root on FULL_RESET: no OP_SET_ROOT(0).
+         (espec (app/make-appspec demo-init demo-update empty-view
+                                  (res/Some demo-render-row) lay/default-measure-text))
+         (pe (must-step (app/app-init espec) b0 "r15 empty boot")))
+    (progn
+      (assert-true (not (has-text-prop? ops1 2 "hello")) "accepted host text not re-emitted")
+      (assert-true (not (has-odd-text-rev? ops1 2)) "accepted host text not re-revved")
+      (assert-eq (len (app/patchenvelope-committed-text-revs (cdr p1))) 1 "host rev 2 acknowledged")
+      (assert-eq (len (app/appruntime-pending-async rt3)) 1 "one issued effect pending")
+      (assert-eq (len (app/patchenvelope-consumed-async (cdr p3))) 0 "forged completion dropped")
+      (assert-eq (len (app/appruntime-pending-async rt4)) 1 "forged completion leaves pending")
+      (assert-eq (len (app/patchenvelope-consumed-async (cdr p4))) 1 "issued completion consumed")
+      (assert-eq (len (app/appruntime-pending-async rt5)) 0 "issued completion retired")
+      (assert-eq (len (app/patchenvelope-consumed-async (cdr p5))) 0 "duplicate completion dropped")
+      (match (app/app-step rt6 (sync-batch rt6 (p/AM-EV-FLAG-QUARANTINE-ASYNC) (effect-result rt6 1)))
+        ((res/Ok _) (assert-true nil "quarantine of a consumed completion must fail"))
+        ((res/Err e) (assert-eq e (p/AM-ERR-INVALID) "quarantine of unissued completion rejected")))
+      (assert-true (not (has-set-root? (cod/ambppacket-ops (app/patchenvelope-patch-packet (cdr pe)))))
+                   "empty FULL_RESET omits OP_SET_ROOT(0)")
+      0)))
+
+;; Tick app initial state (Neon HIGH-1 regression).
+(def- tick-init () -> i64 0)
+
+;; Tick update: TAP adds 1 and emits a TIMER effect; a TIMER completion adds 100.
+(def- tick-update ((st i64) (ev cod/AmevRecord)) -> (res/Result (pair i64 (list ui/Effect)) i64)
+  (let ((k (cod/amevrecord-kind ev)))
+    (cond
+      ((= k (p/AM-EV-TAP))
+       (res/Ok (cons (+ st 1) (list (ui/make-effect 0 (p/AM-EFF-TIMER) "100")))))
+      ((= k (p/AM-EV-TIMER)) (res/Ok (cons (+ st 100) nil)))
+      (t (res/Ok (cons st nil))))))
+
+;; Tick view: VSTACK (node 1) holding a BUTTON (node 2) bound to TAP handler 7.
+(def- tick-view ((st i64)) -> ui/ViewTree
+  (ui/make-view-tree
+    (res/Some (ui/v-vstack 1 (ui/style-with-size (ui/default-style) 320 480)
+                           (list (ui/v-button 2 (ui/style-with-size (ui/default-style) 100 40)
+                                              (cat "n=" (str st)) 7))))
+    nil))
+
+;; Run app-step on the tick runtime or abort the test.
+(def- tick-step ((rt (app/AppRuntime i64)) (amev str) (msg str)) -> (pair (app/AppRuntime i64) app/PatchEnvelope)
+  (match (app/app-step rt amev)
+    ((res/Err e) (error (cat "FAIL: " msg " err=" (str e))))
+    ((res/Ok pr) pr)))
+
+;; Commit the tick runtime's staged turn or abort the test.
+(def- tick-commit ((pr (pair (app/AppRuntime i64) app/PatchEnvelope)) (msg str)) -> (app/AppRuntime i64)
+  (match (app/app-commit (car pr) (app/patchenvelope-pending-token (cdr pr)))
+    ((res/Err e) (error (cat "FAIL: " msg " err=" (str e))))
+    ((res/Ok rt2) rt2)))
+
+;; Number of AMEF records committed by the runtime's last turn (-1 if undecodable).
+(def- tick-effect-count ((rt (app/AppRuntime i64))) -> i64
+  (match (cod/decode-amef (app/app-read-effects rt))
+    ((res/Err _) -1)
+    ((res/Ok pkt) (len (cod/amefpacket-effects pkt)))))
+
+;; Neon HIGH-1: [TAP (emits TIMER id 1, +1), TIMER(id 1) (+100)] in ONE batch:
+;; the completion names an effect the host has not received, so it is dropped.
+(def- test-r15-same-batch-async () -> i64
+  (let* ((spec (app/make-appspec tick-init tick-update tick-view (res/None) lay/default-measure-text))
+         (vp-ev (cod/make-amevrecord (p/AM-EV-VIEWPORT) 0 0 1 16 320 480 0 0 1 ""))
+         (rt1 (tick-commit (tick-step (app/app-init spec)
+                                      (must-enc-amev (cod/make-amevpacket 0 0 0 (list vp-ev)))
+                                      "tick boot")
+                           "tick boot commit"))
+         (vep (app/appruntime-committed-view-epoch rt1))
+         (cep (app/appruntime-committed-code-epoch rt1))
+         (tap (cod/make-amevrecord (p/AM-EV-TAP) 2 7 2 0 0 0 vep 0 0 ""))
+         (tmr (cod/make-amevrecord (p/AM-EV-TIMER) 0 0 3 0 1 0 cep 0 0 ""))
+         (p1 (tick-step rt1 (must-enc-amev (cod/make-amevpacket 0 vep (app/appruntime-committed-frame-seq rt1)
+                                                                (list tap tmr)))
+                        "tick same-batch step"))
+         (rt2 (tick-commit p1 "tick same-batch commit"))
+         (rt3 (app/app-ack-effects rt2))
+         (tmr2 (cod/make-amevrecord (p/AM-EV-TIMER) 0 0 4 0 1 0 cep 0 0 ""))
+         (p2 (tick-step rt3 (must-enc-amev (cod/make-amevpacket 0 vep (app/appruntime-committed-frame-seq rt3)
+                                                                (list tmr2)))
+                        "tick delivered step"))
+         (rt4 (tick-commit p2 "tick delivered commit")))
+    (progn
+      (assert-eq (len (app/patchenvelope-consumed-async (cdr p1))) 0 "same-batch completion not consumed")
+      (assert-eq (app/appruntime-state rt2) 1 "same-batch completion did not run update")
+      (assert-eq (len (app/appruntime-pending-async rt2)) 1 "emitted timer stays pending")
+      (assert-eq (tick-effect-count rt2) 1 "one AMEF record emitted")
+      (assert-eq (len (app/patchenvelope-consumed-async (cdr p2))) 1 "delivered completion consumed")
+      (assert-eq (app/appruntime-state rt4) 101 "delivered completion ran update")
+      (assert-eq (len (app/appruntime-pending-async rt4)) 0 "delivered completion retired")
+      0)))
+
 ;; Execute all Wave 1A Alien test suites.
 (def main () -> i64 !io
   (progn
@@ -735,7 +1002,10 @@
     (test-codecs)
     (test-app-state-machine)
     (test-default-style-align-self-auto)
-    (print "[PASS] Wave 1A Alien mobile engine: I_MOB, Flexbox, LIS (154 perms), LazyList, Codecs, AppRuntime, default-style auto-inherit")
+    (test-r15-codec)
+    (test-r15-runtime)
+    (test-r15-same-batch-async)
+    (print "[PASS] Wave 1A Alien mobile engine: I_MOB, Flexbox, LIS (154 perms), LazyList, Codecs, AppRuntime, default-style auto-inherit, R15 regressions")
     0))
 
 ;; Script entrypoint for alien-run --fast so C4 headless test runs execute main.

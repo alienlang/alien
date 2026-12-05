@@ -6,6 +6,8 @@
   (import exp.mobile.proto_ids :as p)
   (import result :as res)
   (export utf8-valid? utf8-codepoints u32-bits
+          U64 make-u64 u64-p u64-hi u64-lo u64-of u64-eq? u64-from-le-bytes
+          amsd-valid? amsd-hash
           BpPresentEntry make-bppresententry bppresententry-p
           bppresententry-screen-id bppresententry-root-node-id
           bppresententry-pres-kind bppresententry-title
@@ -106,9 +108,30 @@
   (def utf8-codepoints ((s str)) -> i64
     (utf8-cp-loop s 0 (len s) 0))
 
-  ;; Interpret a signed or unsigned 32-bit integer as unsigned u32 bits in [0, 2^32 - 1].
+  ;; Interpret any integer as its low 32 two's-complement bits in [0, 2^32 - 1],
+  ;; exactly like C `& 0xFFFFFFFF`; the old `x + 2^32` branch stayed negative
+  ;; for x < -2^32 (R15 M-3).
   (def u32-bits ((x i64)) -> i64
-    (if (< x 0) (+ x 4294967296) (mod x 4294967296)))
+    (fxand x 4294967295))
+
+  ;; Lossless unsigned 64-bit wire value split into unsigned 32-bit halves:
+  ;; Alien i64 is a 61-bit fixnum, so a schema_hash or pending_token with any
+  ;; of its top bits set cannot be held in one integer (R15 H-7).
+  (struct U64
+    (hi i64)
+    (lo i64))
+
+  ;; Build a U64 from a fixnum; negative values wrap as 64-bit two's complement.
+  (def u64-of ((v i64)) -> U64
+    (make-u64 (fxand (fxshr v 32) 4294967295) (fxand v 4294967295)))
+
+  ;; Exact equality of two U64 values.
+  (def u64-eq? ((a U64) (b U64)) -> bool
+    (and (= (u64-hi a) (u64-hi b)) (= (u64-lo a) (u64-lo b))))
+
+  ;; U64 read from the first 8 bytes of bs as a little-endian integer.
+  (def u64-from-le-bytes ((bs str)) -> U64
+    (make-u64 (bytes-u32-at bs 4) (bytes-u32-at bs 0)))
 
   ;; ---------------------------------------------------------------------------
   ;; Explicit little-endian byte encoders and decoders
@@ -132,11 +155,9 @@
   (def- wr-i32 ((v i64)) -> str
     (wr-u32 v))
 
-  ;; Encode unsigned 64-bit integer (in 61-bit i64 range) as 8-byte little-endian string.
-  (def- wr-u64 ((v i64)) -> str
-    (let* ((lo (mod v 4294967296))
-           (hi (mod (/ v 4294967296) 4294967296)))
-      (cat (bytes-u32 lo) (bytes-u32 hi))))
+  ;; Encode a U64 as an 8-byte little-endian string (all 64 bits).
+  (def- wr-u64 ((v U64)) -> str
+    (cat (bytes-u32 (fxand (u64-lo v) 4294967295)) (bytes-u32 (fxand (u64-hi v) 4294967295))))
 
   ;; Encode signed 64-bit integer (including all I_MOB values) as 8-byte LE two's-complement string.
   (def- wr-i64 ((v i64)) -> str
@@ -161,11 +182,11 @@
     (let ((u (rd-u32 buf pos)))
       (if (>= u 2147483648) (- u 4294967296) u)))
 
-  ;; Decode unsigned 64-bit little-endian integer at offset pos in buf (within 60-bit range).
-  (def- rd-u64 ((buf str) (pos i64)) -> i64
-    (let ((lo (rd-u32 buf pos))
-          (hi (rd-u32 buf (+ pos 4))))
-      (+ lo (* (fxand hi 268435455) 4294967296))))
+  ;; Decode an unsigned 64-bit little-endian integer at offset pos in buf,
+  ;; keeping all 64 bits (the old fixnum form dropped bits 60..63, so tokens
+  ;; or hashes differing only there compared equal; R15 H-7).
+  (def- rd-u64 ((buf str) (pos i64)) -> U64
+    (make-u64 (rd-u32 buf (+ pos 4)) (rd-u32 buf pos)))
 
   ;; Decode signed 64-bit LE integer into I_MOB, returning Err AM-ERR-OVERFLOW if out of range.
   (def- rd-i64-mob ((buf str) (pos i64)) -> (res/Result i64 i64)
@@ -582,26 +603,47 @@
     (last-applied-frame-seq i64)
     (events (list AmevRecord)))
 
-  ;; Validate per-kind AMEV record slot ranges.
+  ;; Signed 32-bit view of the low 32 bits of x (C am_u32_to_i32).
+  (def- i32-view ((x i64)) -> i64
+    (let ((u (u32-bits x)))
+      (if (>= u 2147483648) (- u 4294967296) u)))
+
+  ;; True iff AMEV kind k may carry a UTF-8 payload (TEXT_CHANGE, EFFECT_RESULT).
+  (def- amev-kind-has-str? ((k i64)) -> bool
+    (or (= k (p/AM-EV-TEXT-CHANGE)) (= k (p/AM-EV-EFFECT-RESULT))))
+
+  ;; Validate per-kind AMEV record slots exactly like am_codec.c am_amev_decode,
+  ;; with the same error codes: payloads only on TEXT_CHANGE/EFFECT_RESULT,
+  ;; aux_seq only on SCROLL/VIEWPORT, and for VIEWPORT the scale range, the q4
+  ;; size envelope on every dimension AND inset, measure_env_gen in [1, rollover)
+  ;; and a zero target/handler. Range checks use the signed 32-bit view of the
+  ;; raw slots, as C does (R15 M-3 + H-1).
   (def- validate-amev-rec ((ev AmevRecord)) -> (res/Result i64 i64)
     (let ((k (amevrecord-kind ev))
           (a0 (amevrecord-arg0 ev))
-          (a1 (amevrecord-arg1 ev))
-          (a2 (amevrecord-arg2 ev))
-          (a3 (amevrecord-arg3 ev))
-          (a4 (amevrecord-arg4 ev))
+          (a1 (i32-view (amevrecord-arg1 ev)))
+          (a2 (i32-view (amevrecord-arg2 ev)))
+          (a3 (i32-view (amevrecord-arg3 ev)))
+          (a4 (i32-view (amevrecord-arg4 ev)))
           (ax (amevrecord-aux-seq ev))
-          (txt (amevrecord-text ev)))
+          (txt (amevrecord-text ev))
+          (qmax (p/AM-Q4-COORD-MAX)))
       (cond
         ((or (< k 1) (> k 9)) (res/Err (p/AM-ERR-INVALID)))
-        ((not (p/am-i-mob-in-range a0)) (res/Err (p/AM-ERR-OVERFLOW)))
+        ((not (p/am-i-mob-in-range a0)) (res/Err (p/AM-ERR-INVALID)))
         ((> (len txt) 65535) (res/Err (p/AM-ERR-PAYLOAD-TOO-LARGE)))
+        ((and (> (len txt) 0) (not (amev-kind-has-str? k))) (res/Err (p/AM-ERR-INVALID)))
         ((not (utf8-valid? txt)) (res/Err (p/AM-ERR-UTF8)))
+        ((and (not (= k (p/AM-EV-SCROLL))) (not (= k (p/AM-EV-VIEWPORT))) (not (= ax 0)))
+         (res/Err (p/AM-ERR-INVALID)))
         ((= k (p/AM-EV-VIEWPORT))
          (if (or (< a0 (p/AM-SCALE-Q4-MIN)) (> a0 (p/AM-SCALE-Q4-MAX))
                  (< a1 0) (< a2 0) (< a3 0) (< a4 0)
-                 (< ax 1) (>= ax (p/AM-ROLLOVER-LIMIT)))
-           (res/Err (p/AM-ERR-MEASURE-ENV))
+                 (> a1 qmax) (> a2 qmax) (> a3 qmax) (> a4 qmax)
+                 (< ax 1) (>= ax (p/AM-ROLLOVER-LIMIT))
+                 (not (= (amevrecord-target-node-id ev) 0))
+                 (not (= (amevrecord-handler-id ev) 0)))
+           (res/Err (p/AM-ERR-INVALID))
            (res/Ok 0)))
         ((= k (p/AM-EV-SCROLL))
          (if (< a1 0) (res/Err (p/AM-ERR-INVALID)) (res/Ok 0)))
@@ -674,16 +716,20 @@
            ((not (= rsv 0)) (res/Err (p/AM-ERR-INVALID)))
            ((> end blen) (res/Err (p/AM-ERR-INVALID)))
            (t
+            ;; arg1/arg3/arg4 are raw u32 slots (host_text_rev, effect_id,
+            ;; timer_id, origin epochs, origin_scroll_gen) decoded as unsigned
+            ;; bits in all 3 decoders; arg2 (velocity / status) stays signed
+            ;; (EXP-MOBILE 3.2, R15 M-6).
             (let* ((txt (sub buf (+ pos (p/AM-AMEV-REC-HDR-SIZE)) end))
                    (rec (make-amevrecord kind
                                          (rd-u32 buf (+ pos 4))
                                          (rd-u32 buf (+ pos 8))
                                          (rd-u32 buf (+ pos 12))
                                          (rd-i64 buf (+ pos 16))
-                                         (rd-i32 buf (+ pos 24))
+                                         (rd-u32 buf (+ pos 24))
                                          (rd-i32 buf (+ pos 28))
-                                         (rd-i32 buf (+ pos 32))
-                                         (rd-i32 buf (+ pos 36))
+                                         (rd-u32 buf (+ pos 32))
+                                         (rd-u32 buf (+ pos 36))
                                          (rd-u32 buf (+ pos 40))
                                          txt)))
               (match (validate-amev-rec rec)
@@ -819,7 +865,7 @@
   ;; Complete AMMQ v1 measurement request batch.
   (struct AmmqPacket
     (round i64)
-    (pending-token i64)
+    (pending-token U64)
     (measure-env-gen i64)
     (reqs (list AmmqReq)))
 
@@ -832,7 +878,7 @@
   ;; Complete AMMR v1 measurement response batch.
   (struct AmmrPacket
     (round i64)
-    (pending-token i64)
+    (pending-token U64)
     (measure-env-gen i64)
     (results (list AmmrRes)))
 
@@ -984,6 +1030,110 @@
                ((res/Ok rs) (res/Ok (make-ammrpacket rnd tok gen rs))))))))))
 
   ;; ---------------------------------------------------------------------------
+  ;; AMSD v1 schema descriptor grammar check (mirrors am_codec.c am_schema_check)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Validate an AMSD name (len:u16 in 1..255 + UTF-8) at pos; returns next pos or -1.
+  (def- sd-name-end ((d str) (n i64) (pos i64)) -> i64
+    (if (> (+ pos 2) n)
+      -1
+      (let* ((nl (rd-u16 d pos))
+             (end (+ pos 2 nl)))
+        (if (or (< nl 1) (> nl 255) (> end n) (not (utf8-valid? (sub d (+ pos 2) end))))
+          -1
+          end))))
+
+  ;; Validate one type expression (LIST/VEC prefixes chain to one leaf, depth
+  ;; <= 64) at pos against tc named types; returns next pos or -1.
+  (def- sd-texpr-end ((d str) (n i64) (pos i64) (tc i64) (depth i64)) -> i64
+    (cond
+      ((> depth 64) -1)
+      ((>= pos n) -1)
+      (t
+       (let ((tg (rd-u8 d pos)))
+         (cond
+           ((<= tg 3) (+ pos 1))
+           ((or (= tg 4) (= tg 5)) (sd-texpr-end d n (+ pos 1) tc (+ depth 1)))
+           ((= tg 8)
+            (cond
+              ((> (+ pos 3) n) -1)
+              ((< (rd-u16 d (+ pos 1)) tc) (+ pos 3))
+              (t -1)))
+           (t -1))))))
+
+  ;; Validate cnt struct fields (name + texpr) starting at pos; returns next pos or -1.
+  (def- sd-struct-fields-end ((d str) (n i64) (pos i64) (cnt i64) (tc i64)) -> i64
+    (if (<= cnt 0)
+      pos
+      (let ((p1 (sd-name-end d n pos)))
+        (if (< p1 0)
+          -1
+          (let ((p2 (sd-texpr-end d n p1 tc 1)))
+            (if (< p2 0) -1 (sd-struct-fields-end d n p2 (- cnt 1) tc)))))))
+
+  ;; Validate fc constructor field texprs starting at pos; returns next pos or -1.
+  (def- sd-texprs-end ((d str) (n i64) (pos i64) (fc i64) (tc i64)) -> i64
+    (if (<= fc 0)
+      pos
+      (let ((p1 (sd-texpr-end d n pos tc 1)))
+        (if (< p1 0) -1 (sd-texprs-end d n p1 (- fc 1) tc)))))
+
+  ;; Validate cnt ADT constructors (name + fc:u16 <= 255 + texprs); returns next pos or -1.
+  (def- sd-ctors-end ((d str) (n i64) (pos i64) (cnt i64) (tc i64)) -> i64
+    (if (<= cnt 0)
+      pos
+      (let ((p1 (sd-name-end d n pos)))
+        (if (or (< p1 0) (> (+ p1 2) n))
+          -1
+          (let ((fc (rd-u16 d p1)))
+            (if (> fc 255)
+              -1
+              (let ((p2 (sd-texprs-end d n (+ p1 2) fc tc)))
+                (if (< p2 0) -1 (sd-ctors-end d n p2 (- cnt 1) tc)))))))))
+
+  ;; Validate one named STRUCT (6) or ADT (7) definition at pos; returns next pos or -1.
+  (def- sd-named-end ((d str) (n i64) (pos i64) (tc i64)) -> i64
+    (if (>= pos n)
+      -1
+      (let* ((k (rd-u8 d pos))
+             (p1 (sd-name-end d n (+ pos 1))))
+        (if (or (< p1 0) (> (+ p1 2) n))
+          -1
+          (let ((cnt (rd-u16 d p1)))
+            (cond
+              ((> cnt 255) -1)
+              ((= k 6) (sd-struct-fields-end d n (+ p1 2) cnt tc))
+              ((and (= k 7) (>= cnt 1)) (sd-ctors-end d n (+ p1 2) cnt tc))
+              (t -1)))))))
+
+  ;; Validate the remaining named types starting at pos; returns next pos or -1.
+  (def- sd-types-end ((d str) (n i64) (pos i64) (rem i64) (tc i64)) -> i64
+    (if (<= rem 0)
+      pos
+      (let ((p1 (sd-named-end d n pos tc)))
+        (if (< p1 0) -1 (sd-types-end d n p1 (- rem 1) tc)))))
+
+  ;; True iff d is a well-formed AMSD v1 descriptor: 3..65536 bytes, at most
+  ;; 0x7000 named types, every name/texpr/count in range, and exact
+  ;; consumption; the same grammar am_codec.c enforces (R15 H-7). AMSD is
+  ;; binary, so it is never required to be UTF-8 as a whole.
+  (def amsd-valid? ((d str)) -> bool
+    (let ((n (len d)))
+      (if (or (< n 3) (> n 65536))
+        nil
+        (let ((tc (rd-u16 d 0)))
+          (if (> tc 28672)
+            nil
+            (let ((p1 (sd-types-end d n 2 tc tc)))
+              (if (< p1 0)
+                nil
+                (= (sd-texpr-end d n p1 tc 1) n))))))))
+
+  ;; AMSD schema_hash: the first 8 bytes of SHA-256(desc) as a little-endian U64.
+  (def amsd-hash ((d str)) -> U64
+    (u64-from-le-bytes (sha256 d)))
+
+  ;; ---------------------------------------------------------------------------
   ;; AMST v1 canonical closure-free state serialization (bounded depth/nodes)
   ;; ---------------------------------------------------------------------------
 
@@ -1000,7 +1150,7 @@
 
   ;; Complete AMST v1 state packet.
   (struct AmstPacket
-    (schema-hash i64)
+    (schema-hash U64)
     (schema-desc str)
     (val AmstVal))
 
@@ -1122,15 +1272,19 @@
                                  (at tup 1) (at tup 2))))))))))))))
 
   ;; Encode an AmstPacket into a byte-exact AMST v1 buffer with bounded traversal.
+  ;; The descriptor is binary AMSD: it must satisfy amsd-valid? and match the
+  ;; packet's schema_hash, never "be UTF-8" (R15 H-7). The root value sits at
+  ;; depth 1 so the 64-level cap matches am_codec.c exactly (R15 M-3).
   (def encode-amst ((pkt AmstPacket)) -> (res/Result str i64)
     (let* ((desc (amstpacket-schema-desc pkt))
            (dlen (len desc))
            (base (+ (p/AM-AMST-HDR-SIZE) 4 dlen)))
       (cond
-        ((not (utf8-valid? desc)) (res/Err (p/AM-ERR-UTF8)))
+        ((not (amsd-valid? desc)) (res/Err (p/AM-ERR-INVALID)))
+        ((not (u64-eq? (amsd-hash desc) (amstpacket-schema-hash pkt))) (res/Err (p/AM-ERR-INVALID)))
         ((> base 4194304) (res/Err (p/AM-ERR-STATE-TOO-LARGE)))
         (t
-         (match (enc-amst-val (amstpacket-val pkt) 0 0 base)
+         (match (enc-amst-val (amstpacket-val pkt) 1 0 base)
            ((res/Err e) (res/Err e))
            ((res/Ok tup)
             (res/Ok (bytes-concat (list (wr-u32 (p/AM-MAGIC-AMST))
@@ -1280,9 +1434,9 @@
             ((> dend blen) (res/Err (p/AM-ERR-INVALID)))
             (t
              (let ((desc (sub buf 20 dend)))
-               (if (not (utf8-valid? desc))
-                 (res/Err (p/AM-ERR-UTF8))
-                 (match (dec-amst-val buf dend blen 0 0)
+               (if (or (not (amsd-valid? desc)) (not (u64-eq? (amsd-hash desc) shash)))
+                 (res/Err (p/AM-ERR-INVALID))
+                 (match (dec-amst-val buf dend blen 1 0)
                    ((res/Err e) (res/Err e))
                    ((res/Ok tup)
                     (if (= (at tup 1) blen)
