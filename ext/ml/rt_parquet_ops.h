@@ -1,11 +1,10 @@
 #ifndef ALIEN_ML_RT_PARQUET_OPS_H
 #define ALIEN_ML_RT_PARQUET_OPS_H
 
-/* Native CPU columnar input. Files must remain immutable while open (as with
- * any mmap reader). Output tensors own their storage and survive CLOSE.
- * Bounds below limit metadata work and decompression/amplification per reader.
- * Schema/index parsing does not touch column bodies; Parquet caches one group,
- * while Arrow views point into the mapping until the requested slice is emitted. */
+/* Native CPU columnar input. Files must remain immutable while open. Positional
+ * reads turn a short read into an error rather than a fault in mapped memory.
+ * Output tensors own their storage and survive CLOSE. Parquet caches projected
+ * row windows with page checkpoints; Arrow views borrow a checked batch body. */
 #define PQ_COLS 64
 #define PQ_NAME 128
 #define PQ_OPEN_MAX 8
@@ -14,6 +13,8 @@
 #define PQ_MEMORY (256u << 20)
 #define PQ_PAGE (64u << 20)
 #define PQ_CELLS (8u << 20)
+#define PQ_WINDOW (64u << 10)
+#define PQ_ARROW_BODY (256u << 20)
 
 typedef struct { const uint8_t *p; size_t n; } PqSpan;
 typedef struct { PqSpan s; bool bad; } PqCursor;
@@ -78,7 +79,7 @@ static void pq_skip(PqCursor *c, unsigned t, unsigned depth, bool elem) {
     if (depth > 32 || c->bad) { c->bad = true; return; }
     switch (t) {
         case PT_TRUE: case PT_FALSE:
-            if (elem) { uint64_t b = pq_get(c, 1); if (b != 1 && b != 2) c->bad = true; }
+            if (elem) { uint64_t b = pq_get(c, 1); if (b > 2) c->bad = true; /* legacy false may be 0 */ }
             break;
         case PT_BYTE: pq_take(c, 1); break;
         case PT_DOUBLE: pq_take(c, 8); break;
@@ -211,27 +212,40 @@ static unsigned pq_width(PqType t) { return t == PQ_I32 || t == PQ_F32 ? 4 : 8; 
 typedef struct {
     PqSpan name, path[3];
     PqType type;
-    unsigned list, depth, def, empty;
+    unsigned list, depth, def, empty, bits;
 } PqColumn;
-typedef struct { uint64_t row, rows; PqSpan meta, body; } PqGroup;
+typedef struct { uint64_t row, rows; PqSpan meta; size_t at; } PqGroup;
 typedef struct { uint8_t *p; size_t n, cap; } PqBuf;
+typedef struct { PqBuf data, str, list; } PqCache;
+typedef struct { int64_t codec, type, cells, size, data, dict; bool external; } PqChunk;
 typedef struct {
-    PqBuf data, str, list;
-    bool ready;
-} PqCache;
+    uint64_t pos, rows, cells;
+    bool has_data, in_list;
+} PqPosition;
+typedef struct {
+    PqChunk chunk;
+    PqPosition first, next;
+    PqCache dict, window;
+    bool initialized, has_dict, ready;
+} PqDecode;
 typedef struct { PqSpan data, str, list; unsigned sw, lw; uint64_t count; bool nulls; } PqView;
 typedef struct {
-    PqSpan file;
+    int fd;
     bool arrow;
-    uint64_t id, rows;
-    size_t cols, ngroups, capgroups, cached, used, data_end;
+    uint64_t id, rows, window;
+    size_t cols, ngroups, capgroups, cached, used, data_end, file_size, input_at;
     PqColumn col[PQ_COLS];
     PqGroup *groups;
-    PqCache cache[PQ_COLS];
+    PqDecode decode[PQ_COLS];
     PqView views[PQ_COLS];
+    PqBuf meta, input, raw;
 } PqReader;
-typedef enum { PQ_OK, PQ_INVALID, PQ_UNSUPPORTED, PQ_ALLOC, PQ_IO } PqStatus;
-static bool pq_equal(PqSpan a, PqSpan b) { return a.n == b.n && !memcmp(a.p, b.p, a.n); }
+typedef enum {
+    PQ_OK, PQ_INVALID, PQ_ALLOC, PQ_IO, PQ_CHANGED, PQ_SCHEMA, PQ_TYPE, PQ_CODEC,
+    PQ_ENCODING, PQ_NULL, PQ_VERSION, PQ_GROUP_LIMIT, PQ_META_LIMIT, PQ_PAGE_LIMIT,
+    PQ_ARROW_LIMIT, PQ_EXTERNAL, PQ_ARROW_LAYOUT
+} PqStatus;
+static bool pq_equal(PqSpan a, PqSpan b) { return a.n == b.n && (!a.n || !memcmp(a.p, b.p, a.n)); }
 static bool pq_name_ok(PqSpan s) { return s.n && s.n <= PQ_NAME && !memchr(s.p, 0, s.n); }
 static bool pq_names_unique(PqReader *r) {
     for (size_t i = 0; i < r->cols; ++i) {
@@ -240,8 +254,8 @@ static bool pq_names_unique(PqReader *r) {
     }
     return true;
 }
-static PqStatus pq_group(PqReader *r, uint64_t rows, PqSpan meta, PqSpan body) {
-    if (rows > PQ_CELLS || r->rows > INT64_MAX - rows || r->ngroups == PQ_GROUPS) return PQ_UNSUPPORTED;
+static PqStatus pq_group(PqReader *r, uint64_t rows, PqSpan meta, size_t at) {
+    if (rows > INT64_MAX - r->rows || r->ngroups == PQ_GROUPS) return PQ_GROUP_LIMIT;
     if (r->ngroups == r->capgroups) {
         size_t cap = r->capgroups ? r->capgroups * 2 : 16;
         PqGroup *p = realloc(r->groups, cap * sizeof(*p));
@@ -249,22 +263,31 @@ static PqStatus pq_group(PqReader *r, uint64_t rows, PqSpan meta, PqSpan body) {
         r->groups = p;
         r->capgroups = cap;
     }
-    r->groups[r->ngroups++] = (PqGroup){r->rows, rows, meta, body};
+    r->groups[r->ngroups++] = (PqGroup){r->rows, rows, meta, at};
     r->rows += rows;
     return PQ_OK;
 }
+static void pq_buf_free(PqReader *r, PqBuf *b) {
+    r->used -= b->cap;
+    free(b->p);
+    *b = (PqBuf){0};
+}
 static void pq_cache_free(PqReader *r, PqCache *c) {
-    r->used -= c->data.cap + c->str.cap + c->list.cap;
-    free(c->data.p); free(c->str.p); free(c->list.p);
-    *c = (PqCache){0};
+    pq_buf_free(r, &c->data); pq_buf_free(r, &c->str); pq_buf_free(r, &c->list);
 }
 static void pq_clear(PqReader *r) {
-    for (size_t i = 0; i < r->cols; ++i) pq_cache_free(r, &r->cache[i]);
+    for (size_t i = 0; i < r->cols; ++i) {
+        PqDecode *d = &r->decode[i];
+        pq_cache_free(r, &d->dict);
+        pq_cache_free(r, &d->window);
+        *d = (PqDecode){0};
+    }
 }
 static void pq_destroy(PqReader *r) {
     pq_clear(r);
     free(r->groups);
-    if (r->file.n) munmap((void *)r->file.p, r->file.n);
+    pq_buf_free(r, &r->meta); pq_buf_free(r, &r->input); pq_buf_free(r, &r->raw);
+    if (r->file_size) close(r->fd);
     *r = (PqReader){0};
 }
 static bool pq_grow(PqReader *r, PqBuf *b, size_t extra) {
@@ -282,6 +305,25 @@ static bool pq_grow(PqReader *r, PqBuf *b, size_t extra) {
     b->p = p;
     return true;
 }
+/* Read only validated ranges of the original file, failing on a short read. */
+static PqStatus pq_read(const PqReader *r, size_t at, void *dst, size_t n) {
+    if (at > r->file_size || n > r->file_size - at) return PQ_INVALID;
+    uint8_t *p = dst;
+    while (n) {
+        ssize_t got = pread(r->fd, p, n, (off_t)at);
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) return got ? PQ_IO : PQ_CHANGED;
+        at += (size_t)got; p += got; n -= (size_t)got;
+    }
+    return PQ_OK;
+}
+static PqStatus pq_load(PqReader *r, PqBuf *b, size_t at, size_t n) {
+    b->n = 0;
+    if (!pq_grow(r, b, n)) return PQ_ALLOC;
+    PqStatus s = pq_read(r, at, b->p, n);
+    if (s == PQ_OK) b->n = n;
+    return s;
+}
 static bool pq_append(PqReader *r, PqBuf *b, const void *p, size_t n) {
     if (!n) return true;
     if (!pq_grow(r, b, n)) return false;
@@ -297,9 +339,22 @@ static bool pq_offset(PqReader *r, PqBuf *b, uint64_t x) {
 
 /* Parquet schema and footer. Accept canonical LIST, the older two-level
  * LIST with a repeated primitive, and unannotated repeated primitives. */
-typedef struct { int64_t type, rep, children, logical; PqSpan name; } PqElem;
+typedef struct { int64_t type, rep, children; PqSpan name; bool list, unsupported; } PqElem;
+static bool pq_signed_annotation(PqCursor *c) {
+    int id = 0;
+    bool signed_p = false, seen = false;
+    for (unsigned t; (t = pq_field(c, &id));) {
+        if (id == 2) {
+            if (seen || (t != PT_TRUE && t != PT_FALSE)) c->bad = true;
+            seen = true;
+            signed_p = t == PT_TRUE;
+        } else pq_skip(c, t, 0, false);
+    }
+    if (!seen) c->bad = true;
+    return signed_p;
+}
 static PqElem pq_elem(PqCursor *c) {
-    PqElem e = {-1, -1, 0, -1, {0}};
+    PqElem e = {.type = -1, .rep = -1};
     int id = 0;
     for (unsigned t; (t = pq_field(c, &id));) {
         switch (id) {
@@ -307,14 +362,26 @@ static PqElem pq_elem(PqCursor *c) {
             case 3: e.rep = pq_int(c, t, PT_I32); break;
             case 4: e.name = pq_binary(c, t); break;
             case 5: e.children = pq_int(c, t, PT_I32); break;
-            case 6: e.logical = pq_int(c, t, PT_I32); break;
+            case 6: {
+                int64_t converted = pq_int(c, t, PT_I32);
+                e.list |= converted == 3;
+                /* DECIMAL, DATE, TIME, TIMESTAMP, and UINT_8 through UINT_64. */
+                e.unsupported |= converted >= 5 && converted <= 14;
+                break;
+            }
             case 10: {
                 if (t != PT_STRUCT) { c->bad = true; break; }
                 int lid = 0;
                 unsigned lt;
                 while ((lt = pq_field(c, &lid))) {
-                    if (lid == 3 && lt == PT_STRUCT) e.logical = 3; /* LogicalType.LIST */
-                    pq_skip(c, lt, 0, false);
+                    if (lid == 10) { /* LogicalType.INTEGER */
+                        if (lt != PT_STRUCT) { c->bad = true; break; }
+                        e.unsupported |= !pq_signed_annotation(c);
+                    } else {
+                        e.list |= lid == 3 && lt == PT_STRUCT;
+                        e.unsupported |= lid >= 5 && lid <= 8;
+                        pq_skip(c, lt, 0, false);
+                    }
                 }
                 break;
             }
@@ -328,7 +395,7 @@ static PqStatus pq_schema(PqReader *r, PqCursor *c, unsigned t) {
     if (c->bad || !n) return PQ_INVALID;
     PqElem root = pq_elem(c);
     if (c->bad || root.type != -1 || root.children < 0 || (uint64_t)root.children >= n) return PQ_INVALID;
-    if (root.children > PQ_COLS) return PQ_UNSUPPORTED;
+    if (root.children > PQ_COLS) return PQ_SCHEMA;
     r->cols = (size_t)root.children;
     uint64_t seen = 1;
     for (size_t i = 0; i < r->cols; ++i) {
@@ -340,24 +407,24 @@ static PqStatus pq_schema(PqReader *r, PqCursor *c, unsigned t) {
         p->depth = 1;
         p->def = e.rep != 0;
         if (e.children) {
-            if (e.type != -1 || e.children != 1 || e.logical != 3 || e.rep == 2) return PQ_UNSUPPORTED;
+            if (e.type != -1 || e.children != 1 || !e.list || e.rep == 2) return PQ_SCHEMA;
             if (seen >= n) return PQ_INVALID;
             PqElem repeated = pq_elem(c);
             ++seen;
             if (c->bad || !pq_name_ok(repeated.name)) return PQ_INVALID;
-            if (repeated.rep != 2) return PQ_UNSUPPORTED;
+            if (repeated.rep != 2) return PQ_SCHEMA;
             p->list = 8;
             p->path[1] = repeated.name;
             p->depth = 2;
             ++p->def;
             if (repeated.type >= 0 && !repeated.children) e = repeated;
             else {
-                if (repeated.children != 1 || repeated.type != -1) return PQ_UNSUPPORTED;
+                if (repeated.children != 1 || repeated.type != -1) return PQ_SCHEMA;
                 if (seen >= n) return PQ_INVALID;
                 PqElem leaf = pq_elem(c);
                 ++seen;
                 if (c->bad || !pq_name_ok(leaf.name)) return PQ_INVALID;
-                if (leaf.children || leaf.rep < 0 || leaf.rep > 1) return PQ_UNSUPPORTED;
+                if (leaf.children || leaf.rep < 0 || leaf.rep > 1) return PQ_SCHEMA;
                 p->path[2] = leaf.name;
                 p->depth = 3;
                 p->def += (unsigned)leaf.rep;
@@ -365,6 +432,7 @@ static PqStatus pq_schema(PqReader *r, PqCursor *c, unsigned t) {
             }
         } else if (e.rep == 2) { p->list = 8; }
         p->empty = p->list ? p->def - (p->depth == 3 ? (unsigned)e.rep : 0) : 0;
+        if (e.unsupported) continue;
         switch (e.type) {
             case 1: p->type = PQ_I32; break;
             case 2: p->type = PQ_I64; break;
@@ -377,13 +445,19 @@ static PqStatus pq_schema(PqReader *r, PqCursor *c, unsigned t) {
     return !c->bad && seen == n && pq_names_unique(r) ? PQ_OK : PQ_INVALID;
 }
 static PqStatus pq_footer(PqReader *r) {
-    PqSpan f = r->file;
-    if (f.n < 12 || memcmp(f.p, "PAR1", 4) || memcmp(f.p + f.n - 4, "PAR1", 4)) return PQ_INVALID;
-    size_t n = (size_t)pq_word(f.p + f.n - 8, 4);
-    if (!n || n > f.n - 12) return PQ_INVALID;
-    if (n > PQ_PAGE) return PQ_UNSUPPORTED;
-    r->data_end = f.n - 8 - n;
-    PqCursor c = {{f.p + r->data_end, n}, false};
+    size_t size = r->file_size;
+    if (size < 12) return PQ_INVALID;
+    uint8_t head[4], tail[8];
+    PqStatus s = pq_read(r, 0, head, sizeof(head));
+    if (s != PQ_OK) return s;
+    if ((s = pq_read(r, size - sizeof(tail), tail, sizeof(tail))) != PQ_OK) return s;
+    if (memcmp(head, "PAR1", 4) || memcmp(tail + 4, "PAR1", 4)) return PQ_INVALID;
+    size_t n = (size_t)pq_word(tail, 4);
+    if (!n || n > size - 12) return PQ_INVALID;
+    if (n > PQ_PAGE) return PQ_META_LIMIT;
+    r->data_end = size - 8 - n;
+    if ((s = pq_load(r, &r->meta, r->data_end, n)) != PQ_OK) return s;
+    PqCursor c = {{r->meta.p, n}, false};
     bool schema = false, groups = false;
     int id = 0;
     int64_t rows = -1, version = -1;
@@ -398,7 +472,7 @@ static PqStatus pq_footer(PqReader *r) {
         else if (id == 4) {
             if (groups || !schema) return PQ_INVALID;
             uint64_t ng = pq_list(&c, t, PT_STRUCT);
-            if (ng > PQ_GROUPS) return PQ_UNSUPPORTED;
+            if (ng > PQ_GROUPS) return PQ_GROUP_LIMIT;
             for (uint64_t i = 0; i < ng && !c.bad; ++i) {
                 PqSpan cols = {0};
                 int64_t nr = -1;
@@ -415,19 +489,18 @@ static PqStatus pq_footer(PqReader *r) {
                     else pq_skip(&c, gt, 0, false);
                 }
                 if (c.bad || nr < 0 || !cols.p) return PQ_INVALID;
-                PqStatus s = pq_group(r, (uint64_t)nr, cols, (PqSpan){0});
+                PqStatus s = pq_group(r, (uint64_t)nr, cols, 0);
                 if (s != PQ_OK) return s;
             }
             groups = true;
         } else pq_skip(&c, t, 0, false);
     }
     if (c.bad || c.s.n || !schema || !groups || rows < 0 || (uint64_t)rows != r->rows || version < 1) return PQ_INVALID;
-    return version <= 2 ? PQ_OK : PQ_UNSUPPORTED;
+    return version <= 2 ? PQ_OK : PQ_VERSION;
 }
 
 /* Column chunk metadata references exactly one in-file leaf. The footer
  * traversal validates framing; only selected chunks need a supported codec. */
-typedef struct { int64_t codec, type, cells, size, data, dict; bool external; } PqChunk;
 static bool pq_chunk(PqCursor *c, const PqColumn *col, PqChunk *m) {
     *m = (PqChunk){-1, -1, -1, -1, -1, -1, false};
     bool found = false, path = false;
@@ -455,13 +528,17 @@ static bool pq_chunk(PqCursor *c, const PqColumn *col, PqChunk *m) {
                 case 5: m->cells = pq_int(c, mt, PT_I64); break;
                 case 7: m->size = pq_int(c, mt, PT_I64); break;
                 case 9: m->data = pq_int(c, mt, PT_I64); break;
-                case 11: m->dict = pq_int(c, mt, PT_I64); if (m->dict < 4) c->bad = true; break;
+                case 11:
+                    m->dict = pq_int(c, mt, PT_I64);
+                    if (!m->dict) m->dict = -1; /* legacy absent offset */
+                    else if (m->dict < 4) c->bad = true;
+                    break;
                 default: pq_skip(c, mt, 0, false);
             }
         }
     }
     return !c->bad && (m->external || (path && m->type >= 0 && m->codec >= 0 && m->cells >= 0 &&
-           m->size >= 0 && m->data >= 4 && (m->dict < 0 || m->dict < m->data)));
+           m->size >= 0 && m->data >= 4 && (m->dict < 0 || m->dict <= m->data)));
 }
 
 typedef struct {
@@ -551,32 +628,38 @@ static PqRun pq_levels(PqCursor *body, unsigned max, uint64_t n, bool v2, int64_
     return r;
 }
 static PqStatus pq_data_page(PqReader *r, const PqColumn *col, const PqPage *p,
-                             PqSpan levels, PqSpan values, const PqCache *dict, bool has_dict,
-                             PqCache *dst, uint64_t limit, uint64_t *rows, uint64_t *count, bool *in_list) {
+                             PqSpan levels, PqSpan values, PqDecode *d, PqPosition *pos,
+                             uint64_t limit, uint64_t begin, uint64_t end, uint64_t *count) {
+    PqCache *dst = &d->window;
+    uint64_t rows = pos->rows;
     const PqType type = col->type;
     uint64_t n = (uint64_t)p->n;
     PqCursor c = {levels, false};
-    if (!p->v2 && ((col->list && p->rep != 3) || (col->def && p->def != 3))) return PQ_UNSUPPORTED;
+    if (!p->v2 && ((col->list && p->rep != 3) || (col->def && p->def != 3))) return PQ_ENCODING;
     PqRun rep = pq_levels(&c, col->list != 0, n, p->v2, p->rep);
     PqRun def = pq_levels(&c, col->def, n, p->v2, p->def);
     if (c.bad || (p->v2 && c.s.n)) return PQ_INVALID;
     c.s = p->v2 ? values : c.s;
-    if (p->enc != 0 && p->enc != 2 && p->enc != 8) return PQ_UNSUPPORTED;
+    if (p->enc != 0 && p->enc != 2 && p->enc != 8) return PQ_ENCODING;
     bool indexed = p->enc != 0;
     bool fixed_plain = !indexed && type != PQ_BYTES;
-    if (indexed && !has_dict) return PQ_INVALID;
+    if (indexed && !d->has_dict) return PQ_INVALID;
     /* Scalar PLAIN stores a contiguous run when all definitions are present. */
     if (fixed_plain && !col->list) {
         for (uint64_t i = 0; col->def && i < n; ++i) {
             uint64_t dl = pq_run(&def);
             if (def.c.bad || dl > col->def) return PQ_INVALID;
-            if (dl < col->def) return PQ_UNSUPPORTED;
+            if (dl < col->def) return PQ_NULL;
         }
-        if (!pq_run_end(&def) || c.s.n != n * pq_width(type) || n > limit - *rows ||
+        unsigned w = pq_width(type);
+        if (!pq_run_end(&def) || c.s.n != n * w || n > limit - rows ||
             (p->v2 && (p->nulls != 0 || p->rows < 0 || (uint64_t)p->rows != n))) return PQ_INVALID;
-        *rows += n;
-        *count += n;
-        return pq_append(r, &dst->data, c.s.p, c.s.n) ? PQ_OK : PQ_ALLOC;
+        uint64_t first = rows > begin ? rows : begin;
+        pos->rows = rows + n;
+        uint64_t last = pos->rows < end ? pos->rows : end;
+        if (first >= last) return PQ_OK;
+        *count += last - first;
+        return pq_append(r, &dst->data, c.s.p + (first - rows) * w, (last - first) * w) ? PQ_OK : PQ_ALLOC;
     }
     uint64_t present = n;
     if (col->def && indexed) {
@@ -597,24 +680,31 @@ static PqStatus pq_data_page(PqReader *r, const PqColumn *col, const PqPage *p,
         unsigned w = c.s.n ? (unsigned)pq_get(&c, 1) : 0;
         if (w > 32 || c.bad || (present && !c.s.n)) return PQ_INVALID;
         ids = (PqRun){.c = c, .remaining = present, .width = w};
-        dv = pq_view(type, dict);
+        dv = pq_view(type, &d->dict);
     }
-    uint64_t before = *rows, old_count = *count;
+    uint64_t written = 0, first = 0, kept = 0, total = *count;
+    bool in_list = pos->in_list, keep = rows > begin && rows <= end;
     for (uint64_t i = 0; i < n; ++i) {
         uint64_t rl = col->list ? pq_run(&rep) : 0, dl = col->def ? pq_run(&def) : 0;
         if (rep.c.bad || def.c.bad || rl > 1 || dl > col->def) return PQ_INVALID;
         if (!rl) {
-            if (*rows >= limit) return PQ_INVALID;
-            if (col->list && !pq_offset(r, &dst->list, *count)) return PQ_ALLOC;
-            ++*rows;
-            *in_list = dl >= col->empty;
-        } else if (!*rows || !*in_list || dl < col->empty || (p->v2 && i == 0)) return PQ_INVALID;
+            if (rows >= limit) return PQ_INVALID;
+            keep = rows >= begin && rows < end;
+            if (col->list && keep && !pq_offset(r, &dst->list, total)) return PQ_ALLOC;
+            ++rows;
+            in_list = dl >= col->empty;
+        } else if (!rows || !in_list || dl < col->empty || (p->v2 && i == 0)) return PQ_INVALID;
         if (dl != col->def) {
             if (col->list && dl < col->empty) continue; /* empty or null list */
-            return PQ_UNSUPPORTED; /* scalar or list item is null */
+            return PQ_NULL;
         }
-        ++*count;
-        if (fixed_plain) continue; /* append the entire PLAIN value span after the level walk */
+        if (keep) {
+            if (fixed_plain && !kept) first = written;
+            ++kept;
+            ++total;
+        }
+        ++written;
+        if (fixed_plain) continue; /* copy the selected run after validating the levels */
         PqSpan value;
         if (indexed) {
             uint64_t key = pq_run(&ids);
@@ -624,90 +714,183 @@ static PqStatus pq_data_page(PqReader *r, const PqColumn *col, const PqPage *p,
             value = pq_plain(&c, type);
             if (c.bad) return PQ_INVALID;
         }
-        if (!pq_put_value(r, type, dst, value)) return PQ_ALLOC;
+        if (keep && !pq_put_value(r, type, dst, value)) return PQ_ALLOC;
     }
-    uint64_t written = *count - old_count;
-    if (p->v2 && ((uint64_t)p->rows != *rows - before || (uint64_t)p->nulls != n - written)) return PQ_INVALID;
+    if (p->v2 && ((uint64_t)p->rows != rows - pos->rows || (uint64_t)p->nulls != n - written)) return PQ_INVALID;
     if (!pq_run_end(&rep) || !pq_run_end(&def)) return PQ_INVALID;
+    pos->rows = rows;
+    pos->in_list = in_list;
+    *count = total;
     if (fixed_plain) {
-        if (c.s.n != written * pq_width(type)) return PQ_INVALID;
-        return pq_append(r, &dst->data, c.s.p, c.s.n) ? PQ_OK : PQ_ALLOC;
+        unsigned w = pq_width(type);
+        if (c.s.n != written * w) return PQ_INVALID;
+        return !kept || pq_append(r, &dst->data, c.s.p + first * w, kept * w) ? PQ_OK : PQ_ALLOC;
     }
     return (indexed ? pq_run_end(&ids) : !c.s.n) ? PQ_OK : PQ_INVALID;
 }
 
-static PqStatus pq_decode(PqReader *r, PqGroup g, size_t index) {
-    PqCache *dst = &r->cache[index];
-    if (dst->ready) return PQ_OK;
+static PqStatus pq_chunk_init(PqReader *r, PqGroup g, size_t index, PqDecode *d) {
     const PqColumn *col = &r->col[index];
     PqCursor meta = {g.meta, false};
     for (size_t i = 0; i < index; ++i) pq_skip(&meta, PT_STRUCT, 0, false);
-    PqChunk m;
-    if (!pq_chunk(&meta, col, &m)) return PQ_INVALID;
-    if (m.external || m.codec > 1 || m.cells > PQ_CELLS) return PQ_UNSUPPORTED;
+    PqChunk *m = &d->chunk;
+    if (!pq_chunk(&meta, col, m)) return PQ_INVALID;
+    if (m->external) return PQ_EXTERNAL;
+    if (m->codec > 1) return PQ_CODEC;
     static const int types[] = {-1, 1, 2, 4, 5, 6};
-    if (types[col->type] != m.type || (uint64_t)m.cells < g.rows) return PQ_INVALID;
-    uint64_t start = (uint64_t)(m.dict >= 0 ? m.dict : m.data);
-    PqSpan chunk;
-    if (!pq_span((PqSpan){r->file.p, r->data_end}, start, (uint64_t)m.size, &chunk) ||
-        (uint64_t)m.data - start > chunk.n) return PQ_INVALID;
-    PqCursor c = {chunk, false};
-    PqCache dict = {0};
-    PqStatus result = PQ_INVALID;
-    bool has_dict = false, has_data = false, in_list = false;
-    uint64_t rows = 0, count = 0, cells = 0;
+    if (types[col->type] != m->type || (uint64_t)m->cells < g.rows) return PQ_INVALID;
+    uint64_t start = (uint64_t)(m->dict >= 0 ? m->dict : m->data);
+    if (start > r->data_end || (uint64_t)m->size > r->data_end - start ||
+        (uint64_t)m->data - start > (uint64_t)m->size) return PQ_INVALID;
+    d->first = d->next = (PqPosition){.pos = start};
+    d->initialized = true;
+    return PQ_OK;
+}
+
+/* Fill one reusable page buffer. Read ahead for small chunks to amortize
+ * positional I/O, without pinning compressed input for every column. */
+static PqStatus pq_page_bytes(PqReader *r, size_t at, size_t n, PqSpan *out) {
+    PqBuf *b = &r->input;
+    size_t skip = at >= r->input_at ? at - r->input_at : SIZE_MAX;
+    if (skip <= b->n && n <= b->n - skip) {
+        *out = (PqSpan){b->p + skip, n};
+        return PQ_OK;
+    }
+    if (skip <= b->n) {
+        size_t keep = b->n - skip;
+        if (keep && skip) memmove(b->p, b->p + skip, keep);
+        b->n = keep;
+    } else b->n = 0;
+    r->input_at = at;
+    if (!pq_grow(r, b, n - b->n)) return PQ_ALLOC;
+    PqStatus s = pq_read(r, at + b->n, b->p + b->n, n - b->n);
+    if (s != PQ_OK) return s;
+    b->n = n;
+    *out = (PqSpan){b->p, n};
+    return PQ_OK;
+}
+static PqStatus pq_load_page(PqReader *r, size_t at, size_t limit, PqPage *p, PqSpan *body, uint64_t *next) {
+    size_t available = limit - at, max = available < PQ_PAGE ? available : PQ_PAGE;
+    size_t n = available <= (1u << 20) ? available : 4096, head;
+    PqSpan bytes;
+    for (;;) {
+        PqStatus s = pq_page_bytes(r, at, n, &bytes);
+        if (s != PQ_OK) return s;
+        PqCursor c = {bytes, false};
+        if (pq_page(&c, p)) { head = n - c.s.n; break; }
+        if (n == max) return max == available ? PQ_INVALID : PQ_META_LIMIT;
+        n = n > max / 2 ? max : n * 2;
+    }
+    if ((uint64_t)p->compressed > available - head) return PQ_INVALID;
+    if (p->raw > PQ_PAGE || p->compressed > PQ_PAGE || p->n > PQ_CELLS) return PQ_PAGE_LIMIT;
+    size_t size = head + (size_t)p->compressed;
+    if (size > bytes.n) {
+        PqStatus s = pq_page_bytes(r, at, size, &bytes);
+        if (s != PQ_OK) return s;
+    }
+    *body = (PqSpan){bytes.p + head, size - head};
+    *next = at + size;
+    return PQ_OK;
+}
+
+/* A forward seek resumes at the last page boundary at or before the next
+ * window. A backward seek replays from after the dictionary. For V1 lists a
+ * row may span pages: keep scanning until its next row starts or the chunk ends. */
+static PqStatus pq_decode_window(PqReader *r, PqGroup g, size_t index, uint64_t begin, uint64_t end) {
+    PqDecode *d = &r->decode[index];
+    const PqColumn *col = &r->col[index];
+    if (!d->initialized) {
+        PqStatus s = pq_chunk_init(r, g, index, d);
+        if (s != PQ_OK) return s;
+    }
+    PqChunk m = d->chunk;
+    uint64_t start = (uint64_t)(m.dict >= 0 ? m.dict : m.data), limit = start + (uint64_t)m.size;
+    PqPosition pos = d->next.rows <= begin ? d->next : d->first;
+    PqCache *dst = &d->window;
+    dst->data.n = dst->str.n = dst->list.n = 0;
     if (col->type == PQ_BYTES && !pq_offset(r, &dst->str, 0)) return PQ_ALLOC;
-    while (c.s.n) {
-        uint64_t pos = start + chunk.n - c.s.n;
+    uint64_t count = 0;
+    while (pos.pos < limit) {
         PqPage p;
-        if (!pq_page(&c, &p)) goto done;
-        PqSpan body = pq_take(&c, (uint64_t)p.compressed);
-        if (c.bad) goto done;
+        PqSpan body;
+        uint64_t at = pos.pos;
+        if (pos.rows <= end) d->next = pos;
+        PqStatus s = pq_load_page(r, (size_t)at, (size_t)limit, &p, &body, &pos.pos);
+        if (s != PQ_OK) return s;
         if (p.kind == 1) continue; /* obsolete INDEX_PAGE, not data */
-        if (p.n < 0 || p.enc < 0 || (p.dict && (has_dict || has_data || m.dict < 0 || (uint64_t)m.dict != pos)) ||
-            (!p.dict && (pos < (uint64_t)m.data || (!has_data && pos != (uint64_t)m.data)))) goto done;
-        if (p.raw > PQ_PAGE || p.compressed > PQ_PAGE || p.n > PQ_CELLS) { result = PQ_UNSUPPORTED; goto done; }
-        if (!p.dict && (uint64_t)p.n > (uint64_t)m.cells - cells) goto done;
-        if (p.dict && p.enc != 0 && p.enc != 2) { result = PQ_UNSUPPORTED; goto done; }
+        if (p.n < 0 || p.enc < 0) return PQ_INVALID;
+        if (p.dict) {
+            if (d->has_dict || pos.has_data || at != start) return PQ_INVALID;
+            if (p.enc != 0 && p.enc != 2) return PQ_ENCODING;
+        } else {
+            bool inline_dict = d->has_dict && (m.dict < 0 || m.dict == m.data);
+            if (at < (uint64_t)m.data || (!pos.has_data && !inline_dict && at != (uint64_t)m.data) ||
+                (m.dict >= 0 && !d->has_dict) || (uint64_t)p.n > (uint64_t)m.cells - pos.cells) return PQ_INVALID;
+        }
         PqSpan lev = body, input = body;
         size_t raw = (size_t)p.raw;
         if (p.v2) {
-            if (p.rep < 0 || p.def < 0) goto done;
+            if (p.rep < 0 || p.def < 0) return PQ_INVALID;
             uint64_t len = (uint64_t)p.rep + (uint64_t)p.def;
-            if (len > raw || !pq_span(body, 0, len, &lev) || !pq_span(body, len, body.n - len, &input)) goto done;
+            if (len > raw || len > body.n) return PQ_INVALID;
+            lev.n = (size_t)len;
+            input.p += len; input.n -= len;
             raw -= (size_t)len;
         }
-        uint8_t *tmp = NULL;
         if (m.codec == 1 && (!p.v2 || p.compress_values)) {
             /* Empty V2 value sections may have no Snappy block at all. */
             if (input.n || raw) {
-                tmp = malloc(raw ? raw : 1);
-                if (!tmp) { result = PQ_ALLOC; goto done; }
-                if (!pq_snappy(input, tmp, raw)) { free(tmp); goto done; }
-                input = (PqSpan){tmp, raw};
+                r->raw.n = 0;
+                if (!pq_grow(r, &r->raw, raw ? raw : 1)) return PQ_ALLOC;
+                if (!pq_snappy(input, r->raw.p, raw)) return PQ_INVALID;
+                input = (PqSpan){r->raw.p, raw};
             }
-        } else if (input.n != raw) goto done;
-        PqStatus s;
+        } else if (input.n != raw) return PQ_INVALID;
         if (p.dict) {
-            s = pq_dictionary(r, col->type, input, (uint64_t)p.n, &dict);
-            has_dict = true;
+            s = pq_dictionary(r, col->type, input, (uint64_t)p.n, &d->dict);
+            if (s != PQ_OK) return s;
+            d->has_dict = true;
+            d->first = d->next = pos;
         } else {
-            s = pq_data_page(r, col, &p, p.v2 ? lev : input, input, &dict, has_dict, dst,
-                             g.rows, &rows, &count, &in_list);
-            cells += (uint64_t)p.n;
-            has_data = true;
+            s = pq_data_page(r, col, &p, p.v2 ? lev : input, input, d, &pos, g.rows, begin, end, &count);
+            if (s != PQ_OK) return s;
+            pos.cells += (uint64_t)p.n;
+            pos.has_data = true;
+            if (end < g.rows && (pos.rows > end || (!col->list && pos.rows == end))) {
+                if (pos.rows == end) d->next = pos;
+                break;
+            }
         }
-        free(tmp);
-        if (s != PQ_OK) { result = s; goto done; }
     }
-    if (rows != g.rows || cells != (uint64_t)m.cells || (m.dict >= 0 && !has_dict)) goto done;
-    if (col->list && !pq_offset(r, &dst->list, count)) { result = PQ_ALLOC; goto done; }
-    dst->ready = true;
-    result = PQ_OK;
-done:
-    pq_cache_free(r, &dict);
-    if (result != PQ_OK) pq_cache_free(r, dst);
-    return result;
+    if (pos.pos == limit && (pos.rows != g.rows || pos.cells != (uint64_t)m.cells || (m.dict >= 0 && !d->has_dict)))
+        return PQ_INVALID;
+    if (col->list) {
+        if (dst->list.n / 8 != end - begin) return PQ_INVALID;
+        if (!pq_offset(r, &dst->list, count)) return PQ_ALLOC;
+    } else if (count != end - begin) return PQ_INVALID;
+    d->ready = true;
+    return PQ_OK;
+}
+static void pq_drop_column(PqReader *r, size_t index) {
+    PqDecode *d = &r->decode[index];
+    pq_cache_free(r, &d->dict);
+    pq_cache_free(r, &d->window);
+    *d = (PqDecode){0};
+}
+static PqStatus pq_decode(PqReader *r, PqGroup g, size_t index, uint64_t begin, uint64_t end) {
+    if (r->decode[index].ready) return PQ_OK;
+    PqStatus s = pq_decode_window(r, g, index, begin, end);
+    if (s == PQ_ALLOC) {
+        /* Wide projections need not keep every dictionary/window resident. */
+        size_t used = r->used;
+        for (size_t i = 0; i < r->cols; ++i) if (i != index) pq_drop_column(r, i);
+        if (r->used < used) {
+            pq_drop_column(r, index);
+            s = pq_decode_window(r, g, index, begin, end);
+        }
+    }
+    if (s != PQ_OK) pq_drop_column(r, index);
+    return s;
 }
 
 /* Arrow IPC FlatBuffers. Every offset is relative to a bounded metadata
@@ -786,33 +969,51 @@ static PqStatus pq_arrow_field(PqFb f, PqColumn *col, bool leaf) {
     if (!pq_fb_vec(f, 0, 1, &name) || !pq_name_ok(name) ||
         !pq_fb_num(f, 1, 1, &nullable) || nullable > 1 || !pq_fb_num(f, 2, 1, &id) ||
         !pq_fb_child(f, 3, &type) || !pq_fb_ref(f, 4, &dict) || !pq_fb_vec(f, 5, 4, &kids)) return PQ_INVALID;
-    if (dict) return PQ_UNSUPPORTED;
+    if (dict) return PQ_ARROW_LAYOUT;
     if (!leaf) col->name = name;
     if (id == 12 || id == 21) { /* List / LargeList */
-        if (leaf || kids.n != 4) return PQ_UNSUPPORTED;
+        if (leaf || kids.n != 4) return PQ_SCHEMA;
         PqFb child;
         if (!pq_fb_member(f, kids, 0, &child)) return PQ_INVALID;
         col->list = id == 12 ? 4 : 8;
         return pq_arrow_field(child, col, true);
     }
-    if (kids.n) return PQ_UNSUPPORTED;
-    uint64_t width, is_signed;
+    if (kids.n) return PQ_SCHEMA;
+    uint64_t width, is_signed, pos;
     switch (id) {
         case 2: /* Int */
             if (!pq_fb_num(type, 0, 4, &width) || !pq_fb_num(type, 1, 1, &is_signed) || is_signed > 1) return PQ_INVALID;
-            if (!is_signed || (width != 32 && width != 64)) return PQ_UNSUPPORTED;
-            col->type = width == 32 ? PQ_I32 : PQ_I64;
+            if (width != 8 && width != 16 && width != 32 && width != 64) return PQ_INVALID;
+            col->bits = (unsigned)width;
+            if (is_signed && width >= 32) col->type = width == 32 ? PQ_I32 : PQ_I64;
             break;
         case 3: /* FloatingPoint */
             if (!pq_fb_num(type, 0, 2, &width)) return PQ_INVALID;
-            if (width != 1 && width != 2) return PQ_UNSUPPORTED;
-            col->type = width == 1 ? PQ_F32 : PQ_F64;
+            if (width > 2) return PQ_INVALID;
+            col->bits = 16u << width;
+            if (width) col->type = width == 1 ? PQ_F32 : PQ_F64;
             break;
         case 4: case 5: case 19: case 20: /* Binary/Utf8 and Large variants */
             col->type = PQ_BYTES;
             col->depth = id < 19 ? 4 : 8; /* Arrow byte-offset width */
             break;
-        default: return PQ_UNSUPPORTED;
+        /* These layouts have a validity bitmap and one fixed-width buffer,
+         * so they can be skipped even though the values are not projectable. */
+        case 6: col->bits = 1; break; /* Bool */
+        case 7: /* Decimal, bitWidth defaults to 128. */
+            if (!pq_fb_field(type, 2, 4, &pos)) return PQ_INVALID;
+            width = pos ? pq_word(type.mem.p + pos, 4) : 128;
+            if (width != 32 && width != 64 && width != 128 && width != 256) return PQ_INVALID;
+            col->bits = (unsigned)width;
+            break;
+        case 8: /* Date, unit defaults to MILLISECOND (64-bit). */
+            if (!pq_fb_field(type, 0, 2, &pos)) return PQ_INVALID;
+            width = pos ? pq_word(type.mem.p + pos, 2) : 1;
+            if (width > 1) return PQ_INVALID;
+            col->bits = width ? 64 : 32;
+            break;
+        case 10: col->bits = 64; break; /* Timestamp */
+        default: return PQ_TYPE;
     }
     return PQ_OK;
 }
@@ -820,7 +1021,7 @@ static PqStatus pq_arrow_schema(PqReader *r, PqFb schema) {
     uint64_t endian;
     PqSpan fields;
     if (!pq_fb_num(schema, 0, 2, &endian) || !pq_fb_vec(schema, 1, 4, &fields)) return PQ_INVALID;
-    if (endian || fields.n / 4 > PQ_COLS) return PQ_UNSUPPORTED;
+    if (endian || fields.n / 4 > PQ_COLS) return PQ_SCHEMA;
     r->cols = fields.n / 4;
     for (size_t i = 0; i < r->cols; ++i) {
         PqFb f;
@@ -831,78 +1032,102 @@ static PqStatus pq_arrow_schema(PqReader *r, PqFb schema) {
     return pq_names_unique(r) ? PQ_OK : PQ_INVALID;
 }
 
-typedef struct { PqSpan meta, body; size_t next, meta_size; PqFb header; uint64_t kind; } PqMessage;
-/* Accept continuation-marker and legacy four-byte message framing. */
-static PqStatus pq_arrow_message(PqSpan f, size_t at, PqMessage *m) {
-    PqSpan prefix;
-    if (!pq_span(f, at, 4, &prefix)) return PQ_INVALID;
-    uint64_t len = pq_word(prefix.p, 4), start = at + 4;
+typedef struct { size_t next, meta_size, body_at, body_size; PqFb header; uint64_t kind; } PqMessage;
+/* Accept continuation-marker and legacy four-byte framing, reading only metadata. */
+static PqStatus pq_arrow_message(PqReader *r, PqBuf *buf, size_t at, PqMessage *m) {
+    size_t limit = r->data_end;
+    uint8_t prefix[4];
+    if (at > limit || limit - at < 4) return PQ_INVALID;
+    PqStatus s = pq_read(r, at, prefix, sizeof(prefix));
+    if (s != PQ_OK) return s;
+    uint64_t len = pq_word(prefix, 4);
+    size_t start = at + 4;
     if (len == UINT32_MAX) {
-        if (!pq_span(f, start, 4, &prefix)) return PQ_INVALID;
-        len = pq_word(prefix.p, 4);
+        if (limit - start < 4) return PQ_INVALID;
+        if ((s = pq_read(r, start, prefix, sizeof(prefix))) != PQ_OK) return s;
+        len = pq_word(prefix, 4);
         start += 4;
     }
-    *m = (PqMessage){.next = (size_t)start};
+    *m = (PqMessage){.next = start};
     if (!len) return PQ_OK;
-    if (!pq_span(f, start, len, &m->meta)) return PQ_INVALID;
-    if (len > PQ_PAGE) return PQ_UNSUPPORTED;
+    if (len > limit - start) return PQ_INVALID;
+    if (len > PQ_PAGE) return PQ_META_LIMIT;
+    if ((s = pq_load(r, buf, start, (size_t)len)) != PQ_OK) return s;
     PqFb msg;
     uint64_t version, body;
-    if (!pq_fb_root(m->meta, &msg) ||
+    m->body_at = start + (size_t)len;
+    if (!pq_fb_root((PqSpan){buf->p, buf->n}, &msg) ||
         !pq_fb_num(msg, 0, 2, &version) || !pq_fb_num(msg, 1, 1, &m->kind) || !m->kind ||
         !pq_fb_child(msg, 2, &m->header) || !pq_fb_num(msg, 3, 8, &body) ||
-        body > INT64_MAX || !pq_span(f, start + len, body, &m->body)) return PQ_INVALID;
-    if (version != 3 && version != 4) return PQ_UNSUPPORTED;
-    m->meta_size = (size_t)(start + len - at);
-    m->next = (size_t)(start + len + body);
+        body > limit - m->body_at) return PQ_INVALID;
+    if (version != 3 && version != 4) return PQ_VERSION;
+    m->meta_size = m->body_at - at;
+    m->body_size = (size_t)body;
+    m->next = m->body_at + m->body_size;
     return PQ_OK;
 }
-static PqStatus pq_arrow_record(PqReader *r, PqMessage m) {
-    if (m.kind != 3) return PQ_UNSUPPORTED;
-    uint64_t rows, compress;
+static PqStatus pq_arrow_record(PqMessage m, uint64_t *rows) {
+    if (m.kind != 3) return PQ_ARROW_LAYOUT;
+    uint64_t compress;
     PqSpan variadic;
-    if (!pq_fb_num(m.header, 0, 8, &rows) || rows > INT64_MAX ||
+    if (!pq_fb_num(m.header, 0, 8, rows) || *rows > INT64_MAX ||
         !pq_fb_ref(m.header, 3, &compress) || !pq_fb_vec(m.header, 4, 8, &variadic)) return PQ_INVALID;
-    if (compress || variadic.n) return PQ_UNSUPPORTED;
-    return pq_group(r, rows, m.meta, m.body);
+    if (compress) return PQ_CODEC;
+    if (variadic.n) return PQ_ARROW_LAYOUT;
+    if (*rows > PQ_CELLS || m.body_size > PQ_ARROW_BODY) return PQ_ARROW_LIMIT;
+    return PQ_OK;
+}
+static PqStatus pq_arrow_group(PqReader *r, PqMessage m, size_t at) {
+    uint64_t rows;
+    PqStatus s = pq_arrow_record(m, &rows);
+    return s == PQ_OK ? pq_group(r, rows, (PqSpan){0}, at) : s;
 }
 static PqStatus pq_arrow_open(PqReader *r) {
-    PqSpan f = r->file;
+    size_t size = r->file_size;
     PqMessage m;
-    PqStatus s;
-    if (f.n >= 6 && !memcmp(f.p, "ARROW1", 6)) {
-        if (f.n < 18 || memcmp(f.p + f.n - 6, "ARROW1", 6)) return PQ_INVALID;
-        uint64_t n = pq_word(f.p + f.n - 10, 4);
-        if (!n || n > f.n - 18) return PQ_INVALID;
-        if (n > PQ_PAGE) return PQ_UNSUPPORTED;
-        f.n -= 10 + (size_t)n;
+    uint8_t head[6], tail[10];
+    if (size < sizeof(head)) return PQ_INVALID;
+    PqStatus s = pq_read(r, 0, head, sizeof(head));
+    if (s != PQ_OK) return s;
+    r->data_end = size;
+    if (!memcmp(head, "ARROW1", 6)) {
+        if (size < 18) return PQ_INVALID;
+        if ((s = pq_read(r, size - sizeof(tail), tail, sizeof(tail))) != PQ_OK) return s;
+        if (memcmp(tail + 4, "ARROW1", 6)) return PQ_INVALID;
+        uint64_t n = pq_word(tail, 4);
+        if (!n || n > size - 18) return PQ_INVALID;
+        if (n > PQ_PAGE) return PQ_META_LIMIT;
+        r->data_end = size - 10 - (size_t)n;
+        if ((s = pq_load(r, &r->meta, r->data_end, (size_t)n)) != PQ_OK) return s;
         PqFb footer, schema;
         PqSpan dict, blocks;
         uint64_t version;
-        if (!pq_fb_root((PqSpan){f.p + f.n, (size_t)n}, &footer) ||
+        if (!pq_fb_root((PqSpan){r->meta.p, r->meta.n}, &footer) ||
             !pq_fb_num(footer, 0, 2, &version) || !pq_fb_child(footer, 1, &schema) ||
             !pq_fb_vec(footer, 2, 24, &dict) || !pq_fb_vec(footer, 3, 24, &blocks)) return PQ_INVALID;
-        if ((version != 3 && version != 4) || dict.n || blocks.n / 24 > PQ_GROUPS) return PQ_UNSUPPORTED;
+        if (version != 3 && version != 4) return PQ_VERSION;
+        if (dict.n) return PQ_ARROW_LAYOUT;
+        if (blocks.n / 24 > PQ_GROUPS) return PQ_GROUP_LIMIT;
         if ((s = pq_arrow_schema(r, schema)) != PQ_OK) return s;
         size_t end = 8;
         for (size_t i = 0; i < blocks.n; i += 24) {
             const uint8_t *b = blocks.p + i;
             uint64_t start = pq_word(b, 8);
-            if (start < end || start > f.n) return PQ_INVALID;
-            if ((s = pq_arrow_message(f, (size_t)start, &m)) != PQ_OK) return s;
-            if (!m.kind || m.meta_size != pq_word(b + 8, 4) || m.body.n != pq_word(b + 16, 8)) return PQ_INVALID;
-            if ((s = pq_arrow_record(r, m)) != PQ_OK) return s;
+            if (start < end || start > r->data_end) return PQ_INVALID;
+            if ((s = pq_arrow_message(r, &r->raw, (size_t)start, &m)) != PQ_OK) return s;
+            if (!m.kind || m.meta_size != pq_word(b + 8, 4) || m.body_size != pq_word(b + 16, 8)) return PQ_INVALID;
+            if ((s = pq_arrow_group(r, m, (size_t)start)) != PQ_OK) return s;
             end = m.next;
         }
     } else {
-        if ((s = pq_arrow_message(f, 0, &m)) != PQ_OK) return s;
-        if (m.kind != 1 || m.body.n) return PQ_INVALID;
+        if ((s = pq_arrow_message(r, &r->meta, 0, &m)) != PQ_OK) return s;
+        if (m.kind != 1 || m.body_size) return PQ_INVALID;
         if ((s = pq_arrow_schema(r, m.header)) != PQ_OK) return s;
         size_t at = m.next;
-        while (at < f.n) {
-            if ((s = pq_arrow_message(f, at, &m)) != PQ_OK) return s;
-            if (!m.kind) return m.next == f.n ? PQ_OK : PQ_INVALID;
-            if ((s = pq_arrow_record(r, m)) != PQ_OK) return s;
+        while (at < size) {
+            if ((s = pq_arrow_message(r, &r->raw, at, &m)) != PQ_OK) return s;
+            if (!m.kind) return m.next == size ? PQ_OK : PQ_INVALID;
+            if ((s = pq_arrow_group(r, m, at)) != PQ_OK) return s;
             at = m.next;
         }
     }
@@ -912,8 +1137,8 @@ static PqStatus pq_arrow_open(PqReader *r) {
 typedef struct { PqCursor nodes, bufs; PqSpan body; uint64_t end; } PqArrow;
 static bool pq_arrow_buf(PqArrow *a, PqSpan *out) {
     uint64_t off = pq_get(&a->bufs, 8), len = pq_get(&a->bufs, 8);
-    if (a->bufs.bad || off < a->end || !pq_span(a->body, off, len, out)) return false;
-    a->end = off + len;
+    if (a->bufs.bad || !pq_span(a->body, off, len, out) || (len && off < a->end)) return false;
+    if (len) a->end = off + len; /* Legacy empty buffers may use offset zero. */
     return true;
 }
 static bool pq_arrow_node(PqArrow *a, uint64_t *n, uint64_t *nulls, PqSpan *valid) {
@@ -944,11 +1169,19 @@ static bool pq_arrow_nulls(PqSpan valid, uint64_t n, uint64_t nulls, PqSpan offs
     return nulls == count;
 }
 static PqStatus pq_arrow_views(PqReader *r, PqGroup g) {
-    PqFb message, batch;
+    /* Loading this batch can move or overwrite input. No old view remains
+     * addressable after a short read or a failure validating any column. */
+    r->cached = SIZE_MAX;
+    PqMessage m;
+    uint64_t rows;
+    PqStatus s = pq_arrow_message(r, &r->raw, g.at, &m);
+    if (s != PQ_OK) return s;
+    if ((s = pq_arrow_record(m, &rows)) != PQ_OK) return s;
+    if (rows != g.rows) return PQ_INVALID;
     PqSpan nodes, bufs;
-    if (!pq_fb_root(g.meta, &message) || !pq_fb_child(message, 2, &batch) ||
-        !pq_fb_vec(batch, 1, 16, &nodes) || !pq_fb_vec(batch, 2, 16, &bufs)) return PQ_INVALID;
-    PqArrow a = {{nodes, false}, {bufs, false}, g.body, 0};
+    if (!pq_fb_vec(m.header, 1, 16, &nodes) || !pq_fb_vec(m.header, 2, 16, &bufs)) return PQ_INVALID;
+    if ((s = pq_load(r, &r->input, m.body_at, m.body_size)) != PQ_OK) return s;
+    PqArrow a = {{nodes, false}, {bufs, false}, {r->input.p, r->input.n}, 0};
     for (size_t i = 0; i < r->cols; ++i) {
         const PqColumn *col = &r->col[i];
         PqView v = {.lw = col->list, .sw = col->depth};
@@ -966,7 +1199,7 @@ static PqStatus pq_arrow_views(PqReader *r, PqGroup g) {
         if (!pq_arrow_buf(&a, &v.data)) return PQ_INVALID;
         if (col->type == PQ_BYTES) {
             if (!pq_arrow_offsets(v.str, n, v.sw, v.data.n)) return PQ_INVALID;
-        } else if (n * pq_width(col->type) > v.data.n) return PQ_INVALID;
+        } else if ((n * col->bits + 7) / 8 > v.data.n) return PQ_INVALID;
         if (!pq_arrow_nulls(valid, n, nulls, (PqSpan){0}, 0, &v.nulls)) return PQ_INVALID;
         v.count = n;
         r->views[i] = v;
@@ -994,11 +1227,12 @@ static char *pq_token(char **rest) {
     }
     return s;
 }
-static bool pq_projection(PqReader *r, char *text, PqProject *p) {
+static bool pq_projection(PqReader *r, char *text, PqProject *p, PqStatus *status) {
     uint64_t col;
     char *idx = pq_token(&text), *mode = pq_token(&text);
     if (!mode || !rt_parse_u64(idx, &col) || col >= r->cols) return false;
     const PqColumn *c = &r->col[col];
+    if (c->type == PQ_BAD) { *status = PQ_TYPE; return false; }
     p->col = (size_t)col;
     if (!strcmp(mode, "raw")) p->mode = PP_RAW;
     else if (!strcmp(mode, "dense")) p->mode = PP_DENSE;
@@ -1029,7 +1263,7 @@ static bool pq_projection(PqReader *r, char *text, PqProject *p) {
         if (!rt_parse_u64(pq_token(&text), &p->seed) || (p->alg != FP_XXH64 && p->seed > UINT32_MAX) ||
             !rt_parse_u64(pq_token(&text), &p->buckets) || !p->buckets || p->buckets > INT64_MAX) return false;
     }
-    if (text || c->type == PQ_BAD) return false;
+    if (text) return false;
     if (p->mode == PP_HASH) return c->type == PQ_BYTES || c->type == PQ_I32 || c->type == PQ_I64;
     if (p->mode == PP_MOD || p->mode == PP_IDS) return c->type == PQ_I32 || c->type == PQ_I64;
     return !c->list && c->type != PQ_BYTES;
@@ -1044,14 +1278,25 @@ static double pq_number(PqType t, uint64_t bits) {
     if (t == PQ_F64) { double x; memcpy(&x, &bits, 8); return x; }
     return (double)pq_signed(bits, pq_width(t));
 }
+/* Use subtraction/division so a stale or inconsistent view cannot overflow an extent check. */
+static bool pq_scalar_range(PqView v, size_t start, size_t n, unsigned w) {
+    size_t cells = v.data.n / w;
+    return !v.lw && start <= v.count && n <= v.count - start && start <= cells && n <= cells - start;
+}
 static bool pq_emit_dense(PqType t, PqView v, const PqProject *p, size_t start, size_t n, float *out, size_t stride) {
     unsigned w = pq_width(t);
+    if (t == PQ_BYTES || t == PQ_BAD || !pq_scalar_range(v, start, n, w)) return false;
+    if (!n) return true;
     const uint8_t *src = v.data.p + start * w;
     for (size_t i = 0; i < n; ++i) {
         uint64_t bits = pq_word(src + i * w, w);
         if (p->mode == PP_DENSE && t == PQ_F32) {
             uint32_t b = (uint32_t)bits;
             memcpy(out + i * stride, &b, 4);
+            continue;
+        }
+        if (p->mode == PP_DENSE && t == PQ_I64) {
+            out[i * stride] = (float)pq_signed(bits, 8); /* No intermediate f64 rounding. */
             continue;
         }
         double x = pq_number(t, bits);
@@ -1087,13 +1332,18 @@ static void *pq_tensor(PqOutputs *o, RtDtype dt, size_t n, uint64_t *h) {
 static void pq_outputs_free(PqOutputs *o) {
     while (o->count) rt_free_slot_idx(o->st, o->slots[--o->count]);
 }
-static size_t pq_list_at(PqView v, size_t i) {
-    return v.lw ? (size_t)pq_word(v.list.p + i * v.lw, v.lw) : i;
+/* Offsets are validated at import and checked again before accessing any data. */
+static bool pq_offset_range(PqSpan b, unsigned w, size_t start, size_t n) {
+    return (w == 4 || w == 8) && start < b.n / w && n < b.n / w - start;
+}
+static uint64_t pq_list_at(PqView v, size_t i) {
+    return v.lw ? pq_word(v.list.p + i * v.lw, v.lw) : i;
 }
 static PqStatus pq_emit(PqOutputs *o, PqType t, PqView v, const PqProject *p,
                         size_t start, size_t n, uint64_t *val, size_t *count, uint64_t *off) {
     unsigned w = pq_width(t);
     if (p->mode == PP_RAW) {
+        if (t == PQ_BYTES || t == PQ_BAD || !n || !pq_scalar_range(v, start, n, w)) return PQ_INVALID;
         RtDtype dt = t == PQ_F32 ? DT_F32 : t == PQ_F64 ? DT_F64 : t == PQ_I32 ? DT_I32 : DT_I64;
         void *out = pq_tensor(o, dt, n, val);
         if (!out) return PQ_ALLOC;
@@ -1110,31 +1360,51 @@ static PqStatus pq_emit(PqOutputs *o, PqType t, PqView v, const PqProject *p,
         *count = n;
         return PQ_OK;
     }
-    size_t first = pq_list_at(v, start), last = pq_list_at(v, start + n);
-    if (first > last || last > v.count) return PQ_INVALID;
-    *count = last - first;
+    if (t == PQ_BAD || (v.lw ? !pq_offset_range(v.list, v.lw, start, n) :
+                       (start > v.count || n > v.count - start))) return PQ_INVALID;
+    uint64_t first = pq_list_at(v, start), last = pq_list_at(v, start + n);
+    if (first > last || last > v.count || last > SIZE_MAX) return PQ_INVALID;
+    *count = (size_t)(last - first);
+    if (t == PQ_BYTES ? !pq_offset_range(v.str, v.sw, (size_t)first, *count) : last > v.data.n / w)
+        return PQ_INVALID;
     uint64_t *values = pq_tensor(o, DT_I64, *count, val);
     int64_t *offsets = pq_tensor(o, DT_I64, n + 1, off);
     if (!values || !offsets) return PQ_ALLOC;
-    for (size_t i = 0; i <= n; ++i) offsets[i] = (int64_t)(pq_list_at(v, start + i) - first);
+    if (!v.lw) {
+        for (size_t i = 0; i <= n; ++i) offsets[i] = (int64_t)i;
+    } else {
+        uint64_t prev = first;
+        for (size_t i = 0; i <= n; ++i) {
+            uint64_t k = pq_list_at(v, start + i);
+            if (k < prev || k > last) return PQ_INVALID;
+            offsets[i] = (int64_t)(k - first);
+            prev = k;
+        }
+    }
     if (p->mode == PP_IDS && t == PQ_I64) {
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
         if (*count) memcpy(values, v.data.p + first * 8, *count * 8);
 #else
         for (size_t i = first; i < last; ++i) values[i - first] = pq_word(v.data.p + i * 8, 8);
 #endif
-    } else for (size_t i = first; i < last; ++i) {
-        PqSpan x = pq_value(t, v, i);
-        uint64_t result;
-        if (t == PQ_BYTES) result = fp_bucket(fp_hash_bytes(p->alg, x.p, x.n, p->seed), p->buckets);
-        else {
-            int64_t id = pq_signed(pq_word(x.p, w), w);
-            if (p->mode == PP_HASH) result = fp_bucket(fp_hash_id(p->alg, (uint64_t)id, p->seed), p->buckets);
-            else if (p->mode == PP_MOD) {
-                int64_t rem = id % (int64_t)p->buckets;
-                result = (uint64_t)(rem < 0 ? rem + (int64_t)p->buckets : rem);
-            } else result = (uint64_t)id;
+    } else if (t == PQ_BYTES) {
+        const uint8_t *base = v.data.p ? v.data.p : (const uint8_t *)"";
+        uint64_t lo = pq_word(v.str.p + first * v.sw, v.sw);
+        if (lo > v.data.n) return PQ_INVALID;
+        for (size_t i = first; i < last; ++i) {
+            uint64_t hi = pq_word(v.str.p + (i + 1) * v.sw, v.sw);
+            if (hi < lo || hi > v.data.n) return PQ_INVALID;
+            values[i - first] = fp_bucket(fp_hash_bytes(p->alg, base + lo, (size_t)(hi - lo), p->seed), p->buckets);
+            lo = hi;
         }
+    } else for (size_t i = first; i < last; ++i) {
+        int64_t id = pq_signed(pq_word(v.data.p + i * w, w), w);
+        uint64_t result;
+        if (p->mode == PP_HASH) result = fp_bucket(fp_hash_id(p->alg, (uint64_t)id, p->seed), p->buckets);
+        else if (p->mode == PP_MOD && (uint64_t)id >= p->buckets) {
+            int64_t rem = id % (int64_t)p->buckets;
+            result = (uint64_t)(rem < 0 ? rem + (int64_t)p->buckets : rem);
+        } else result = (uint64_t)id; /* Already-normalized IDs need no division. */
         values[i - first] = result;
     }
     return PQ_OK;
@@ -1155,11 +1425,8 @@ static PqStatus pq_open_path(PqReader *r, bool arrow, const char *path) {
         close(fd);
         return PQ_INVALID;
     }
-    size_t n = (size_t)sb.st_size;
-    void *map = mmap(NULL, n, PROT_READ, MAP_PRIVATE, fd, 0);
-    close(fd);
-    if (map == MAP_FAILED) return PQ_IO;
-    r->file = (PqSpan){map, n};
+    r->fd = fd;
+    r->file_size = (size_t)sb.st_size;
     r->arrow = arrow;
     r->cached = SIZE_MAX;
     PqStatus s = arrow ? pq_arrow_open(r) : pq_footer(r);
@@ -1167,13 +1434,28 @@ static PqStatus pq_open_path(PqReader *r, bool arrow, const char *path) {
     return s;
 }
 static void pq_error(int fd, uint64_t req, PqStatus s, bool arrow, bool opening) {
-    const char *code = s == PQ_UNSUPPORTED ? "ERR_UNSUPPORTED" : s == PQ_IO ? "ERR_IO" :
+    const char *code = s >= PQ_SCHEMA ? "ERR_UNSUPPORTED" : (s == PQ_IO || s == PQ_CHANGED) ? "ERR_IO" :
                        s == PQ_ALLOC ? "ERR_ALLOC" : "ERR_INVALID_ARG";
-    const char *msg = s == PQ_IO ? "cannot open or mmap columnar input" :
-                      s == PQ_ALLOC ? "columnar reader allocation or memory limit" :
-                      s == PQ_UNSUPPORTED ? (arrow ? "unsupported Arrow IPC schema, compression, version, null value or size" :
-                                             "unsupported Parquet schema, codec (only UNCOMPRESSED and SNAPPY), encoding, null value or size") :
-                      opening ? "invalid columnar file metadata" : "invalid column data, selected value or batch range";
+    const char *msg;
+    switch (s) {
+        case PQ_IO: msg = "cannot open or read columnar input"; break;
+        case PQ_CHANGED: msg = "columnar input changed size while open"; break;
+        case PQ_ALLOC: msg = "columnar reader allocation or 256 MiB memory limit"; break;
+        case PQ_SCHEMA: msg = "unsupported columnar schema shape, byte order or column count"; break;
+        case PQ_TYPE: msg = "unsupported column type"; break;
+        case PQ_CODEC: msg = arrow ? "unsupported Arrow IPC compression codec" :
+                                     "unsupported Parquet codec (only UNCOMPRESSED and SNAPPY)"; break;
+        case PQ_ENCODING: msg = "unsupported Parquet page encoding"; break;
+        case PQ_NULL: msg = "null value in a projected scalar or list item"; break;
+        case PQ_VERSION: msg = "unsupported columnar file version"; break;
+        case PQ_GROUP_LIMIT: msg = "columnar row-group/RecordBatch count or total row limit exceeded"; break;
+        case PQ_META_LIMIT: msg = "columnar metadata exceeds 64 MiB"; break;
+        case PQ_PAGE_LIMIT: msg = "Parquet page exceeds 64 MiB or 8,388,608 cells"; break;
+        case PQ_ARROW_LIMIT: msg = "Arrow RecordBatch exceeds 256 MiB or 8,388,608 rows"; break;
+        case PQ_EXTERNAL: msg = "external or encrypted Parquet column chunks are unsupported"; break;
+        case PQ_ARROW_LAYOUT: msg = "Arrow IPC dictionaries or variadic buffers are unsupported"; break;
+        default: msg = opening ? "invalid columnar file metadata" : "invalid column data, selected value or batch range";
+    }
     send_err(fd, req, 0, code, msg);
 }
 static void pq_schema_reply(int fd, uint64_t req, const PqReader *r) {
@@ -1194,6 +1476,9 @@ static void pq_schema_reply(int fd, uint64_t req, const PqReader *r) {
 }
 static void pq_batch_reply(RtState *st, int fd, uint64_t req, PqReader *r, uint64_t row, uint64_t want,
                             const PqProject *proj, size_t nproj) {
+    struct stat sb;
+    if (fstat(r->fd, &sb)) { pq_error(fd, req, PQ_IO, r->arrow, false); return; }
+    if ((uintmax_t)sb.st_size != r->file_size) { pq_error(fd, req, PQ_CHANGED, r->arrow, false); return; }
     if (row == r->rows) { send_ok(fd, req, "0 0 0"); return; }
     size_t lo = 0, hi = r->ngroups;
     while (lo < hi) {
@@ -1202,8 +1487,13 @@ static void pq_batch_reply(RtState *st, int fd, uint64_t req, PqReader *r, uint6
         if (b.row + b.rows <= row) lo = mid + 1; else hi = mid;
     }
     PqGroup g = r->groups[lo];
-    size_t begin = (size_t)(row - g.row), n = (size_t)(g.rows - begin);
-    if (n > want) n = (size_t)want;
+    uint64_t offset = row - g.row, left = g.rows - offset, window = 0, end = g.rows;
+    if (!r->arrow) {
+        window = offset - offset % PQ_WINDOW;
+        if (end - window > PQ_WINDOW) end = window + PQ_WINDOW;
+        left = end - offset;
+    }
+    size_t begin = (size_t)(offset - window), n = (size_t)(left < want ? left : want);
     PqOutputs outputs = {.st = st};
     PqStatus s = PQ_OK;
     if (lo != r->cached) {
@@ -1211,14 +1501,12 @@ static void pq_batch_reply(RtState *st, int fd, uint64_t req, PqReader *r, uint6
         else pq_clear(r);
         r->cached = lo;
     }
-    size_t d = 0;
-    for (size_t i = 0; i < nproj; ++i) {
-        size_t index = proj[i].col;
-        if (r->arrow) {
-            if (r->views[index].nulls) { s = PQ_UNSUPPORTED; goto error; }
-        } else if ((s = pq_decode(r, g, index)) != PQ_OK) goto error;
-        d += pq_dense_mode(proj[i].mode);
+    if (!r->arrow && window != r->window) {
+        for (size_t i = 0; i < r->cols; ++i) r->decode[i].ready = false;
+        r->window = window;
     }
+    size_t d = 0;
+    for (size_t i = 0; i < nproj; ++i) d += pq_dense_mode(proj[i].mode);
     uint64_t dense = 0;
     float *matrix = NULL;
     if (d) {
@@ -1231,7 +1519,10 @@ static void pq_batch_reply(RtState *st, int fd, uint64_t req, PqReader *r, uint6
     for (size_t i = 0; i < nproj; ++i) {
         size_t index = proj[i].col;
         PqType t = r->col[index].type;
-        PqView v = r->arrow ? r->views[index] : pq_view(t, &r->cache[index]);
+        if (r->arrow) {
+            if (r->views[index].nulls) { s = PQ_NULL; goto error; }
+        } else if ((s = pq_decode(r, g, index, window, end)) != PQ_OK) goto error;
+        PqView v = r->arrow ? r->views[index] : pq_view(t, &r->decode[index].window);
         if (pq_dense_mode(proj[i].mode)) {
             if (!pq_emit_dense(t, v, &proj[i], begin, n, matrix + j++, d)) { s = PQ_INVALID; goto error; }
         } else {
@@ -1289,8 +1580,14 @@ static bool pq_dispatch(RtState *st, int fd, uint64_t req, const char *verb, cha
             uint64_t row, want;
             PqProject proj[PQ_COLS];
             if (!rt_parse_u64(tokens[1], &row) || row > r->rows || !rt_parse_u64(tokens[2], &want) || !want || want > PQ_BATCH) goto args;
-            for (int j = 3; j < n; ++j)
-                if (!pq_projection(r, tokens[j], &proj[j - 3])) goto args;
+            for (int j = 3; j < n; ++j) {
+                PqStatus s = PQ_INVALID;
+                if (!pq_projection(r, tokens[j], &proj[j - 3], &s)) {
+                    if (s == PQ_INVALID) goto args;
+                    pq_error(fd, req, s, arrow, false);
+                    return true;
+                }
+            }
             pq_batch_reply(st, fd, req, r, row, want, proj, (size_t)n - 3);
         }
         return true;
