@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 889 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 890 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1161,6 +1161,9 @@ pub fn xa_builtin_info_f(name: Val) -> Val {
                     None
                 }
             }
+            100 => {
+                xa_builtin_info_fd(name)
+            }
             105 => {
                 if (name == "fixnump") {
                     vec![1, "rt_b_fixnump", "rt_clo_fixnump"]
@@ -1183,6 +1186,37 @@ pub fn xa_builtin_info_f(name: Val) -> Val {
                 None
             }
         }
+    }
+}
+
+/// Builtin table partition for `fd-*` file descriptor I/O builtins.
+pub fn xa_builtin_info_fd(name: Val) -> Val {
+    if (name == "fd-open") {
+        vec![3, "rt_b_fd_open", "rt_clo_fd_open"]
+    } else if (name == "fd-close") {
+        vec![1, "rt_b_fd_close", "rt_clo_fd_close"]
+    } else if (name == "fd-size") {
+        vec![1, "rt_b_fd_size", "rt_clo_fd_size"]
+    } else if (name == "fd-pread") {
+        vec![3, "rt_b_fd_pread", "rt_clo_fd_pread"]
+    } else if (name == "fd-pwrite") {
+        vec![3, "rt_b_fd_pwrite", "rt_clo_fd_pwrite"]
+    } else if (name == "fd-write-append") {
+        vec![2, "rt_b_fd_write_append", "rt_clo_fd_write_append"]
+    } else if (name == "fd-pread-u8") {
+        vec![3, "rt_b_fd_pread_u8", "rt_clo_fd_pread_u8"]
+    } else if (name == "fd-pwrite-u8") {
+        vec![5, "rt_b_fd_pwrite_u8", "rt_clo_fd_pwrite_u8"]
+    } else if (name == "fd-fdatasync") {
+        vec![1, "rt_b_fd_fdatasync", "rt_clo_fd_fdatasync"]
+    } else if (name == "fd-ftruncate") {
+        vec![2, "rt_b_fd_ftruncate", "rt_clo_fd_ftruncate"]
+    } else if (name == "fd-fsync-dir") {
+        vec![1, "rt_b_fd_fsync_dir", "rt_clo_fd_fsync_dir"]
+    } else if (name == "fd-flock") {
+        vec![2, "rt_b_fd_flock", "rt_clo_fd_flock"]
+    } else {
+        None
     }
 }
 
@@ -1355,6 +1389,8 @@ pub fn xa_builtin_info_sy(name: Val) -> Val {
         vec![0, "rt_b_sys_argv", "rt_clo_sys_argv"]
     } else if (name == "sys-stat") {
         vec![1, "rt_b_sys_stat", "rt_clo_sys_stat"]
+    } else if (name == "sys-random-bytes") {
+        vec![1, "rt_b_sys_random_bytes", "rt_clo_sys_random_bytes"]
     } else if (name == "sys-lstat") {
         vec![1, "rt_b_sys_lstat", "rt_clo_sys_lstat"]
     } else if (name == "sys-readlink") {

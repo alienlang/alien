@@ -1997,8 +1997,25 @@
       (xrt-cmd-job "alien-fuzz --self-test --ir-verify" ""
         (list "build/alien-fuzz" "--self-test" "--ir-verify" "--jobs" fj-str) env-s wd nil))))
 
+;; Select native Mach-O tests only on the host for which the compiler and tools are built as Mach-O.
+(def- xrt-darwin-arm64-p () -> bool !exec
+  (let ((r (sys-exec (list "/usr/bin/uname" "-sm") "")))
+    (and (fx= (car r) 0) (equal (cadr r) "Darwin arm64\n"))))
+
+;; Run the native phases plus host-independent source hygiene instead of executing Linux ELF test drivers.
+(def- xrt-darwin-test-body ((st xrt-state) cfg) -> xrt-state (!io !fs !exec !try)
+  (let* ((repo (get cfg "repo"))
+         (wd (if (get cfg "need-cd") repo nil))
+         (envp (list (cons "PATH" (get cfg "script-path")))))
+    (xrt-run-serial-list st
+      (list
+        (xrt-cmd-job "alien-test (native Mach-O phases)" "" (list "build/alien-test") envp wd nil)
+        (xrt-mk-job 'fmt-check "alien-fmt --check" "" (vec (xrt-fmt-check-files repo) envp wd))
+        (xrt-cmd-job "sync-doc-links --check" ""
+          (xrt-aln-script repo "tools/scripts/sync-doc-links.aln" (list "--check")) envp wd nil)))))
+
 ;; Run Wave 1 and Wave 2 test suites with CPU partitioning (3-way Wave 2 concurrency when jobs >= 6), returning updated runner state.
-(def xrt-do-test-body (st cfg jobs lean-log irv-log) (!io !fs !exec !actors !try)
+(def xrt-do-linux-test-body (st cfg jobs lean-log irv-log) (!io !fs !exec !actors !try)
   (let ((test-config (sh/mktemp-dir "alien-tcfg")))
     (if (null test-config)
       (xrt-record-step st "test-config" "failed to create temp XDG_CONFIG_HOME dir\n" 1 "" "")
@@ -2024,6 +2041,12 @@
         (progn
           (sh/rm-rf test-config)
           st2)))))
+
+;; Use the native phase dispatcher on Darwin and retain the full Linux suite elsewhere.
+(def xrt-do-test-body (st cfg jobs lean-log irv-log) (!io !fs !exec !actors !try)
+  (if (xrt-darwin-arm64-p)
+    (xrt-darwin-test-body st cfg)
+    (xrt-do-linux-test-body st cfg jobs lean-log irv-log)))
 
 ;; Build and execute the six showcase jobs inside a caller-owned private run directory, parallelizing when jobs > 1.
 (def xrt-run-examples-work (st cfg work jobs) (!io !fs !exec !actors !try)

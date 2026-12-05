@@ -8834,6 +8834,18 @@ func xaOpRequiredCap(hname0 any) any {
 				alEqual(nm, "ffi-f64-dot-ptr") ||
 				alEqual(nm, "ffi-f64-dot-norm-ptr")) {
 				return "ffi"
+			} else if (alEqual(nm, "fd-pread") || alEqual(nm, "fd-pread-u8") || alEqual(nm, "fd-size")) {
+				return "fs-ro"
+			} else if (alEqual(nm, "fd-open") ||
+				alEqual(nm, "fd-close") ||
+				alEqual(nm, "fd-pwrite") ||
+				alEqual(nm, "fd-write-append") ||
+				alEqual(nm, "fd-pwrite-u8") ||
+				alEqual(nm, "fd-fdatasync") ||
+				alEqual(nm, "fd-ftruncate") ||
+				alEqual(nm, "fd-fsync-dir") ||
+				alEqual(nm, "fd-flock")) {
+				return "fs-rw"
 			} else {
 				return nil
 			}
@@ -8891,7 +8903,8 @@ func xaOpRequiredCap(hname0 any) any {
 				alEqual(nm, "sys-readdir") ||
 				alEqual(nm, "sys-lstat") ||
 				alEqual(nm, "sys-readlink") ||
-				alEqual(nm, "sys-getcwd")) {
+				alEqual(nm, "sys-getcwd") ||
+				alEqual(nm, "sys-random-bytes")) {
 				return "fs-ro"
 			} else if (alEqual(nm, "sys-mkdir") || alEqual(nm, "sys-rename") || alEqual(nm, "sys-unlink")) {
 				return "fs-rw"

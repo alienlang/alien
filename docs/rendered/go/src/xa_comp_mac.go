@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 889 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 890 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1297,6 +1297,8 @@ func xaBuiltinInfoF(name any) any {
 			} else {
 				return nil
 			}
+		case 100:
+			return xaBuiltinInfoFd(name)
 		case 105:
 			if alEqual(name, "fixnump") {
 				return []any{1, "rt_b_fixnump", "rt_clo_fixnump"}
@@ -1316,6 +1318,37 @@ func xaBuiltinInfoF(name any) any {
 		default:
 			return nil
 		}
+	}
+}
+
+// Builtin table partition for `fd-*` file descriptor I/O builtins.
+func xaBuiltinInfoFd(name any) any {
+	if alEqual(name, "fd-open") {
+		return []any{3, "rt_b_fd_open", "rt_clo_fd_open"}
+	} else if alEqual(name, "fd-close") {
+		return []any{1, "rt_b_fd_close", "rt_clo_fd_close"}
+	} else if alEqual(name, "fd-size") {
+		return []any{1, "rt_b_fd_size", "rt_clo_fd_size"}
+	} else if alEqual(name, "fd-pread") {
+		return []any{3, "rt_b_fd_pread", "rt_clo_fd_pread"}
+	} else if alEqual(name, "fd-pwrite") {
+		return []any{3, "rt_b_fd_pwrite", "rt_clo_fd_pwrite"}
+	} else if alEqual(name, "fd-write-append") {
+		return []any{2, "rt_b_fd_write_append", "rt_clo_fd_write_append"}
+	} else if alEqual(name, "fd-pread-u8") {
+		return []any{3, "rt_b_fd_pread_u8", "rt_clo_fd_pread_u8"}
+	} else if alEqual(name, "fd-pwrite-u8") {
+		return []any{5, "rt_b_fd_pwrite_u8", "rt_clo_fd_pwrite_u8"}
+	} else if alEqual(name, "fd-fdatasync") {
+		return []any{1, "rt_b_fd_fdatasync", "rt_clo_fd_fdatasync"}
+	} else if alEqual(name, "fd-ftruncate") {
+		return []any{2, "rt_b_fd_ftruncate", "rt_clo_fd_ftruncate"}
+	} else if alEqual(name, "fd-fsync-dir") {
+		return []any{1, "rt_b_fd_fsync_dir", "rt_clo_fd_fsync_dir"}
+	} else if alEqual(name, "fd-flock") {
+		return []any{2, "rt_b_fd_flock", "rt_clo_fd_flock"}
+	} else {
+		return nil
 	}
 }
 
@@ -1488,6 +1521,8 @@ func xaBuiltinInfoSy(name any) any {
 		return []any{0, "rt_b_sys_argv", "rt_clo_sys_argv"}
 	} else if alEqual(name, "sys-stat") {
 		return []any{1, "rt_b_sys_stat", "rt_clo_sys_stat"}
+	} else if alEqual(name, "sys-random-bytes") {
+		return []any{1, "rt_b_sys_random_bytes", "rt_clo_sys_random_bytes"}
 	} else if alEqual(name, "sys-lstat") {
 		return []any{1, "rt_b_sys_lstat", "rt_clo_sys_lstat"}
 	} else if alEqual(name, "sys-readlink") {

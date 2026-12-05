@@ -1,8 +1,5 @@
 ;;; xa_self_test.aln -- 100% Pure Native Lisp Zero-Python Verification & Benchmark Suite
-;;; Replaces test_xa_ir_asm.py, test_xa_runtime.py, and test_x86_compiler.py (2,033 LOC Python).
-;;; Compiles cleanly with pure-by-default Alien (xa-compile-air-m4b-elf-packed & xa-compile-air-m4b-elf-o2).
 ;;; Disjoint xat-* namespace for all helpers + exported (defun xa-cli-main () ...).
-;;; 100% self-tail-recursive, zero defvar, zero global/captured setq, zero Python executed.
 
 ;;; ============================================================================
 ;;; Section 1: Pure Tail-Recursive String, List, Path & Parsing Utilities
@@ -702,7 +699,7 @@
   (list "xa-jit-sandbox-isolated" "xa-write-elf-raw"
         "unix-listen" "unix-accept" "unix-connect"
         "unix-read-line" "unix-read-line-bounded" "unix-write" "unix-write-bounded" "unix-close"
-        "sys-argv" "sys-stat" "sys-lstat" "sys-readlink" "sys-getcwd" "sys-unlink" "sys-exec"
+        "sys-argv" "sys-stat" "sys-lstat" "sys-readlink" "sys-getcwd" "sys-unlink" "sys-exec" "sys-random-bytes"
         "proc-spawn" "proc-write" "proc-read-line" "proc-wait" "append-file" "write-stdout"))
 
 ;; Build the combined lookup set of Stage-0 VM primitives and native-only compiler builtins.
@@ -15690,8 +15687,8 @@
   (let* ((ex (sys-exec
                (list "/bin/sh" "-c"
                      (cat "PATH=/usr/bin:/bin; umask 077; d=$1; "
-                          "if [ -n \"$d\" ]; then mkdir -p -- \"$d\" || exit 1; else d=${TMPDIR:-/tmp}; fi; "
-                          "case $d in /*) ;; *) d=$PWD/$d ;; esac; mktemp -d -- \"$d/xa_self_test.XXXXXXXX\"")
+                          "if [ -n \"$d\" ]; then mkdir -p \"$d\" || exit 1; else d=${TMPDIR:-/tmp}; fi; "
+                          "case $d in /*) ;; *) d=$PWD/$d ;; esac; mktemp -d \"$d/xa_self_test.XXXXXXXX\"")
                      "sh" parent)
                ""))
          (rc (nth 0 ex))
@@ -15700,10 +15697,26 @@
       (cons t td)
       (cons nil (cat "Could not create private temp dir: " (xat-trim (nth 2 ex)))))))
 
-;; Dispatch phase index 0..23 to its runner, skipping Phase 3 if Phase 1 did not produce parity output.
+;; Run the native phase subset and mark Linux-only or otherwise unported coverage separately.
+(def xat-darwin-phase (n cfg td) (!io !fs !exec)
+  (let* ((phase (str n)) (label (cat "Phase " phase ": Linux ELF/kernel or unported fixtures")))
+    (append-file (xat-path-join td "skips.log") (cat "Darwin|" label "\n"))
+    (if (not (xat-int-in-list n (list 1 6 7 8 9 17 18 19 21)))
+      'xat-skipped
+      (let* ((root (xat-sl-root (get cfg "dir")))
+             (cwd (sys-getcwd))
+             (r (sys-exec (list "/bin/sh" "-c" "cd \"$1\" || exit; shift; exec \"$@\"" "sh" root
+                           "build/alien-run" "--lib-dir" "lib" "tests/multi_target/darwin_portable_test.aln" "--" phase td
+                           (xat-dm-abs (get cfg "compiler") cwd) (xat-dm-abs (get cfg "eval") cwd)
+                           (xat-dm-abs (get cfg "cli") cwd)) "")))
+        (if (equal (cadr r) "") nil (print (xat-rstrip-nl (cadr r))))
+        (if (fx= (car r) 0) nil (cat "Darwin Phase " phase " failed (rc=" (str (car r)) "): " (nth 2 r)))))))
+
+;; Dispatch phase index 0..23, using the native Mach-O subset instead of executing Linux ELF fixtures on Darwin.
 (def xat-run-phase-n (n cfg td pexp) (!io !fs !net !exec !actors !try)
   (cond
     ((fx= n 0) (values (xat-run-phase0 cfg) pexp))
+    ((get cfg "darwin") (values (xat-darwin-phase n cfg td) pexp))
     ((fx= n 1) (xat-run-phase1 cfg td))
     ((fx= n 2) (values (xat-run-phase2 cfg td) pexp))
     ((fx= n 3)
@@ -15763,7 +15776,8 @@
            (bar (string-find line "|" 0)))
       (if (fx< bar 0)
         nil
-        (print (cat "  [SKIP] " (sub line (fx+ bar 1) (len line)) ": " (sub line 0 bar) " not found")))
+        (let ((tool (sub line 0 bar)) (label (sub line (fx+ bar 1) (len line))))
+          (print (cat "  [SKIP] " label (if (equal tool "Darwin") " on Darwin" (cat ": " tool " not found"))))))
       (xat-print-skips-loop s (fx+ end 1) n))))
 
 ;; Runs selected phases sequentially, threading Phase 1 parity output into Phase 3.
@@ -15789,35 +15803,12 @@
                                  (if (fx> (xat-skip-count td) sk0) (fx+ nws 1) nws) nps))
             ((eq e (quote xat-skipped))
              (progn
-               (print (cat "  [SKIP] Phase " (str n) " executed nothing (prerequisite phase did not pass)"))
+               (print (cat "  [SKIP] Phase " (str n) " executed nothing"))
                (xat-run-phase-list (cdr phases) cfg td pexp2 npass fails nws (fx+ nps 1))))
             (t
              (progn
                (print (cat "  [FAIL] " e))
                (xat-run-phase-list (cdr phases) cfg td pexp2 npass (cons e fails) nws nps)))))))))
-
-;; Sequential 0..23 phase runner honoring `--only` and tracking passed, passed-with-skips, skipped, and failed phases.
-(def xat-run-all (n cfg td pexp npass fails nws nps) (!io !fs !net !exec !actors !try)
-  (cond
-    ((fx>= n (xat-total-phases)) (list npass (reverse fails) nws nps))
-    ((and (fx>= (get cfg "only") 0) (not (fx= n (get cfg "only"))))
-     (xat-run-all (fx+ n 1) cfg td pexp npass fails nws nps))
-    (t
-     (let ((sk0 (xat-skip-count td)))
-       (bind (e pe2) (xat-run-phase-n n cfg td pexp)
-         (let ((pexp2 (if (fx= n 1) pe2 pexp)))
-           (cond
-             ((null e)
-              (xat-run-all (fx+ n 1) cfg td pexp2 (fx+ npass 1) fails
-                           (if (fx> (xat-skip-count td) sk0) (fx+ nws 1) nws) nps))
-             ((eq e (quote xat-skipped))
-              (progn
-                (print (cat "  [SKIP] Phase " (str n) " executed nothing (prerequisite phase did not pass)"))
-                (xat-run-all (fx+ n 1) cfg td pexp2 npass fails nws (fx+ nps 1))))
-             (t
-              (progn
-                (print (cat "  [FAIL] " e))
-                (xat-run-all (fx+ n 1) cfg td pexp2 npass (cons e fails) nws nps))))))))))
 
 ;; Print each accumulated failure message under the final `Failed phases:` summary.
 (def xat-print-fails (fails) !io
@@ -15886,7 +15877,7 @@
                     " FAIL=" (str nfail) " SKIP=" (str nskip)
                     " (phases fully passed / phases passed with some sub-checks skipped / phases that executed nothing / phases failed / optional-tool checks skipped) ==="))
         (if (fx> nskip 0)
-          (progn (print "Skipped checks (optional tool missing; NOT counted as PASS):")
+          (progn (print "Skipped checks (NOT counted as PASS):")
                  (xat-print-skips-loop skips 0 (len skips)))
           nil)
         (if (fx> nfail 0)
@@ -15909,7 +15900,7 @@
          (if (not worker-p)
            (if (or (fx> nskip 0) (fx> nps 0))
              (print (cat "PASSED WITH " (str nskip) " SKIPPED CHECKS: " (str (fx- npass nws)) " phases fully passed, "
-                         (str nws) " passed with skipped sub-checks, " (str nps) " phases skipped entirely; optional tools missing (see [SKIP] lines; skipped checks are NOT verified) ("
+                         (str nws) " passed with skipped sub-checks, " (str nps) " phases skipped entirely (see [SKIP] lines; skipped checks are NOT verified) ("
                          (str tot-ms) " ms total)"))
              (print (cat "ALL " (str npass) " PURE-LISP ZERO-PYTHON VERIFICATION PHASES PASSED ("
                          (str tot-ms) " ms total, 0 optional-tool checks SKIPPED)!")))
@@ -16216,7 +16207,7 @@
           (let ((td (cdr td-res)))
             (if (and (fx< (get cfg "only") 0)
                      (null (get cfg "phases"))
-                     (not worker-p)
+                     (not worker-p) (not (get cfg "darwin"))
                      (fx> (get cfg "jobs") 1))
               (xat-cleanup-and-finish-cfg cfg td t0 (xat-run-parallel-phases cfg td))
               (xat-cleanup-and-finish-cfg cfg td t0
@@ -16242,12 +16233,16 @@
   `(let ((td# ,td) (t0# ,t0))
      (xat-run-phases-step td# t0# ,@steps)))
 
-;; Directory of the running binary from the kernel (/proc/<our pid>/exe via the helper shell's PPID), "" if unknown.
-(def xat-self-dir () !exec
-  (let* ((ex (sys-exec (list "/bin/sh" "-c" "/bin/readlink -f \"/proc/$PPID/exe\" 2>/dev/null") ""))
-         (out (xat-trim (nth 1 ex))))
-    (if (and (fx= (nth 0 ex) 0) (fx> (len out) 1) (fx= (at out 0) 47))
-      (xat-dirname out)
+;; Find the executable directory via Linux procfs, else argv/PATH and bounded BSD readlink resolution.
+(def xat-self-dir () (!io !exec)
+  (let* ((ex (sys-exec (list "/bin/sh" "-c"
+                            (cat "xat_path=$PATH; PATH=/usr/bin:/bin; p=$(readlink \"/proc/$PPID/exe\" 2>/dev/null); xat_proc=$p; "
+                                 "if [ -z \"$p\" ]; then p=$1; case $p in */*) ;; *) p=$(PATH=$xat_path command -v \"$p\") || exit 1 ;; esac; fi; case $p in /*) ;; *) p=$PWD/$p ;; esac; "
+                                 "i=0; while [ -L \"$p\" ]; do [ \"$i\" -lt 40 ] || exit 1; q=$(readlink \"$p\") || exit 1; case $q in /*) p=$q ;; *) p=${p%/*}/$q ;; esac; i=$((i+1)); done; "
+                                 "[ -n \"$xat_proc\" ] || { [ -f \"$p\" ] && [ -x \"$p\" ] || exit 1; }; CDPATH= cd -P \"${p%/*}/.\" && pwd -P") "_" (car (sys-argv))) ""))
+         (out (xat-rstrip-nl (nth 1 ex))))
+    (if (and (fx= (nth 0 ex) 0) (fx> (len out) 0) (fx= (at out 0) 47))
+      out
       "")))
 
 ;; <base>/<n>, or "" when base is unknown.
@@ -16262,7 +16257,7 @@
     cfg))
 
 ;; Resolve default tool and repo paths relative to the running executable when located inside an Alien checkout.
-(def xat-resolve-defaults (cfg) (!fs-ro !exec)
+(def xat-resolve-defaults (cfg) (!io !fs-ro !exec)
   (let* ((sd (xat-self-dir))
          (root0 (if (equal sd "") "" (xat-dirname sd)))
          ;; only an actual Alien checkout counts (a binary in /usr/bin must not pick up /usr/src)
@@ -16291,7 +16286,9 @@
 (def xa-cli-main () (!io !fs !net !exec !actors !try)
   (let* ((t0 (sys-time-ns))
          (cfg0 (xat-parse-args (cdr (sys-argv))))
-         (cfg (if (null (get cfg0 "bad-arg")) (xat-resolve-defaults cfg0) cfg0)))
+         (cfg (if (null (get cfg0 "bad-arg"))
+                (put (xat-resolve-defaults cfg0) "darwin" (equal (cadr (sys-exec (list "uname" "-sm") "")) "Darwin arm64\n"))
+                cfg0)))
     (cond
       ((not (null (get cfg "bad-arg")))
        (progn (print (cat "usage error: " (get cfg "bad-arg")))
@@ -16299,7 +16296,7 @@
               2))
       ((not (null (get cfg "help")))
        (progn (print (xat-usage-line)) 0))
-      ((and (null (get cfg "worker")) (xat-selected-has-6 cfg) (not (xat-cookie-ok)))
+      ((and (not (get cfg "darwin")) (null (get cfg "worker")) (xat-selected-has-6 cfg) (not (xat-cookie-ok)))
        (progn (print "[FAIL] Phase 6 (actors/TCP) requires ALIEN_NODE_COOKIE (16..256 bytes) in the environment; it is unset or the wrong length.")
               (print "  Example: ALIEN_NODE_COOKIE=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \\n') build/alien-test ...   (make and build/alien-runner set this automatically; or skip with --phases excluding 6)")
               2))
