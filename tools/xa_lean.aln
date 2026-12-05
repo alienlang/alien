@@ -450,7 +450,12 @@
           (equal s "ffi-ptr-add") (equal s "ffi-read-bytes") (equal s "ffi-write-bytes")
           (equal s "ffi-read-str") (equal s "ffi-read-cstr")
           (equal s "ffi-read-i64") (equal s "ffi-write-i64")
-          (equal s "ffi-read-f64") (equal s "ffi-write-f64")))))
+          (equal s "ffi-read-f64") (equal s "ffi-write-f64")
+          (equal s "ffi-read-u8") (equal s "ffi-write-u8")
+          (equal s "ffi-memcpy") (equal s "ffi-memset")
+          (equal s "ffi-read-f64-vec") (equal s "ffi-read-f64-vec-into!")
+          (equal s "ffi-write-f64-vec")
+          (equal s "ffi-read-i64-vec") (equal s "ffi-write-i64-vec")))))
 
 ;; Recognizes pure core special forms accepted by the Lean extractor.
 (def xal-pure-special-p (op)

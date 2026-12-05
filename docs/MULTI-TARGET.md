@@ -99,13 +99,22 @@ All `ffi-*` builtins require `!ffi` except the pure null-pointer helpers:
 | `(ffi-ptr-null? p)` | `int -> bool` | *(pure)* | Returns `(= p 0)`. |
 | `(ffi-ptr-add p off)` | `int int -> int` | `!ffi` | Rejects `p == 0` and 64-bit wraparound overflow; returns `p + off`. |
 | `(ffi-read-bytes ptr len)` | `int i64 -> u8-vec` | `!ffi` | Checks `ptr != 0` and `0 <= len <= 256 MiB`; copies into immutable `u8-vec`. |
-| `(ffi-write-bytes ptr cap bytes)` | `int i64 u8-vec -> i64` | `!ffi` | Checks `ptr != 0` and `(len bytes) <= cap`; copies into `ptr`, returns bytes written. |
+| `(ffi-write-bytes ptr cap bytes)` | `int i64 (or u8-vec str) -> i64` | `!ffi` | Checks `ptr != 0` and `(len bytes) <= cap`; accepts `u8-vec` OR `str` (zero intermediate copy), returns bytes written. |
 | `(ffi-read-str ptr len)` | `int i64 -> str` | `!ffi` | Checks `ptr != 0` and `0 <= len <= 256 MiB`; copies into Alien `str`. |
 | `(ffi-read-cstr ptr max-len)` | `int i64 -> (? str)` | `!ffi` | Returns `nil` if `ptr == 0`; else scans up to `min(max-len, 16 MiB)` for NUL (traps if unterminated). |
-| `(ffi-read-i64 ptr off)` | `int int -> int` | `!ffi` | Null-checked and wrap-checked 64-bit signed load at `ptr + off`. |
-| `(ffi-write-i64 ptr off val)` | `int int int -> i64` | `!ffi` | Null-checked and wrap-checked 64-bit store at `ptr + off`. |
-| `(ffi-read-f64 ptr off)` | `int int -> f64` | `!ffi` | Null-checked and wrap-checked IEEE-754 `f64` load at `ptr + off`. |
-| `(ffi-write-f64 ptr off val)` | `int int f64 -> i64` | `!ffi` | Null-checked and wrap-checked IEEE-754 `f64` store at `ptr + off`. |
+| `(ffi-read-i64 ptr off)` | `int int -> int` | `!ffi` | Null-checked and wrap-checked 64-bit signed load at `ptr + off` (traps `ptr + off == 0`). |
+| `(ffi-write-i64 ptr off val)` | `int int int -> i64` | `!ffi` | Null-checked and wrap-checked 64-bit store at `ptr + off` (traps `ptr + off == 0`). |
+| `(ffi-read-f64 ptr off)` | `int int -> f64` | `!ffi` | Null-checked and wrap-checked IEEE-754 `f64` load at `ptr + off` (traps `ptr + off == 0`). |
+| `(ffi-write-f64 ptr off val)` | `int int f64 -> i64` | `!ffi` | Null-checked and wrap-checked IEEE-754 `f64` store at `ptr + off` (traps `ptr + off == 0`). |
+| `(ffi-read-u8 ptr off)` | `int int -> int` | `!ffi` | Null-checked unsigned 8-bit load at `ptr + off` (returns `0..255`; traps `ptr + off == 0`). |
+| `(ffi-write-u8 ptr off byte)` | `int int int -> i64` | `!ffi` | Null-checked unsigned 8-bit store at `ptr + off` (`byte` must be `0..255`; traps `ptr + off == 0`). |
+| `(ffi-memcpy dst src n)` | `int int i64 -> i64` | `!ffi` | Raw NON-OVERLAPPING `memcpy` of `n` bytes (`0 <= n <= 256 MiB`); null-checked. Overlapping `dst`/`src` is undefined (not `memmove`). Returns `n`. |
+| `(ffi-memset dst byte n)` | `int int i64 -> i64` | `!ffi` | Raw `memset` of `n` bytes to `byte` (`0..255`, `0 <= n <= 256 MiB`); null-checked. Returns `n`. |
+| `(ffi-read-f64-vec ptr n)` | `int i64 -> f64-vec` | `!ffi` | Bulk `memcpy` of `n` `f64`s into a fresh immutable `f64-vec` (`0 <= n <= 32 Mi`); null-checked. |
+| `(ffi-read-f64-vec-into! dst ptr n)` | `!f64-vec int i64 -> !f64-vec` | `!ffi` | Zero-alloc bulk `memcpy` of `n` doubles into unique `!f64-vec` `dst` (`n == (len dst)`); rejects shared `f64-vec` statically. Runtime ownership guard: if sandboxed or `dst` lives outside the owned nursery/arena/old-gen, falls back to allocating a fresh `f64-vec` via `ffi-read-f64-vec` so frozen/cross-actor memory is never mutated in place. |
+| `(ffi-write-f64-vec ptr cap v)` | `int i64 f64-vec -> i64` | `!ffi` | Bulk `memcpy` from `f64-vec` `v` into `ptr[0..cap*8)`; null-checked, `(len v) <= cap`. Returns `(len v)`. |
+| `(ffi-read-i64-vec ptr n)` | `int i64 -> i64-vec` | `!ffi` | Bulk `memcpy` of `n` `i64`s into a fresh immutable `i64-vec` (`0 <= n <= 32 Mi`); null-checked. |
+| `(ffi-write-i64-vec ptr cap v)` | `int i64 i64-vec -> i64` | `!ffi` | Bulk `memcpy` from `i64-vec` `v` into `ptr[0..cap*8)`; null-checked, `(len v) <= cap`. Returns `(len v)`. |
 
 ### C-ABI Lifecycle Functions & `dlclose` Quiescence Contract
 
