@@ -1588,10 +1588,76 @@
              (dst1 (eval-tbe-bag-cols wpv ixpv pswpv row-base s0 s1 0 d mode-code dst)))
         (eval-tbe-fwd-bags wpv ropv ixpv bopv pswpv (fx+ out-idx 1) total-bags bsz t-cnt d mode-code dst1))))
 
-  ;; Evaluates multi-table TBE forward purely, returning flat f32 pvec of shape [B, T, D].
+  ;; Validates table_row_offsets monotonicity in [1, t-cnt], returning table_row_offsets[t-cnt].
+  (def- eval-tbe-check-ro ((ropv any) (t-idx i64) (t-cnt i64) (prev i64)) -> i64
+    (if (fx> t-idx t-cnt)
+      prev
+      (let ((cur (pvec-ref ropv t-idx)))
+        (if (fx< cur prev)
+          (error "ml-eval-pure: tbe-fwd table_row_offsets not monotonic")
+          (eval-tbe-check-ro ropv (fx+ t-idx 1) t-cnt cur)))))
+
+  ;; Validates bag_offsets monotonicity and bounds [0, idx-len] over [1, tb].
+  (def- eval-tbe-check-bo ((bopv any) (i i64) (tb i64) (prev i64) (idx-len i64)) -> bool
+    (if (fx> i tb)
+      t
+      (let ((cur (pvec-ref bopv i)))
+        (if (or (fx< cur prev) (fx> cur idx-len))
+          (error "ml-eval-pure: tbe-fwd bag_offsets non-monotonic or out of range")
+          (eval-tbe-check-bo bopv (fx+ i 1) tb cur idx-len)))))
+
+  ;; Validates every index in [k, seg-end) falls within [0, local-v).
+  (def- eval-tbe-check-table-ix ((ixpv any) (k i64) (seg-end i64) (local-v i64)) -> bool
+    (if (fx>= k seg-end)
+      t
+      (let ((idx (pvec-ref ixpv k)))
+        (if (or (fx< idx 0) (fx>= idx local-v))
+          (error "ml-eval-pure: tbe-fwd index out of table bounds")
+          (eval-tbe-check-table-ix ixpv (fx+ k 1) seg-end local-v)))))
+
+  ;; Validates every table's active index slice against its local row count [0, V_t).
+  (def- eval-tbe-check-all-ix ((ropv any) (ixpv any) (bopv any) (t-idx i64) (t-cnt i64) (bsz i64)) -> bool
+    (if (fx>= t-idx t-cnt)
+      t
+      (let* ((local-v (fx- (pvec-ref ropv (fx+ t-idx 1)) (pvec-ref ropv t-idx)))
+             (seg-start (pvec-ref bopv (fx* t-idx bsz)))
+             (seg-end (pvec-ref bopv (fx* (fx+ t-idx 1) bsz))))
+        (eval-tbe-check-table-ix ixpv seg-start seg-end local-v)
+        (eval-tbe-check-all-ix ropv ixpv bopv (fx+ t-idx 1) t-cnt bsz))))
+
+  ;; Validates CSR structure and evaluates multi-table TBE forward purely, returning flat f32 pvec [B, T, D].
   (def- eval-tbe-fwd-pv ((wpv any) (ropv any) (ixpv any) (bopv any) (pswpv any)
                          (bsz i64) (t-cnt i64) (d i64) (mode-code i64)) -> any
-    (eval-tbe-fwd-bags wpv ropv ixpv bopv pswpv 0 (fx* bsz t-cnt) bsz t-cnt d mode-code (pvec-empty)))
+    (let* ((ro-len (pvec-len ropv))
+           (bo-len (pvec-len bopv))
+           (ix-len (pvec-len ixpv))
+           (w-len (pvec-len wpv)))
+      (cond
+        ((or (fx< bsz 0) (fx< t-cnt 0) (fx< d 0)
+             (and (not (fx= mode-code 0)) (not (fx= mode-code 1))))
+         (error "ml-eval-pure: tbe-fwd invalid dimensions or mode"))
+        ((and (not (null pswpv)) (fx< (pvec-len pswpv) ix-len))
+         (error "ml-eval-pure: tbe-fwd per_sample_weights shorter than indices"))
+        ((fx< ro-len (fx+ t-cnt 1))
+         (error "ml-eval-pure: tbe-fwd table_row_offsets shorter than T+1"))
+        ((or (fx< bo-len 1)
+             (and (fx> t-cnt 0) (fx> bsz (fx/ (fx- bo-len 1) t-cnt))))
+         (error "ml-eval-pure: tbe-fwd bag_offsets shorter than T*B+1"))
+        ((not (fx= (pvec-ref ropv 0) 0))
+         (error "ml-eval-pure: tbe-fwd table_row_offsets[0] must be 0"))
+        (t
+         (let* ((tb (fx* t-cnt bsz))
+                (total-rows (eval-tbe-check-ro ropv 1 t-cnt 0))
+                (b0 (pvec-ref bopv 0)))
+           (cond
+             ((or (fx< b0 0) (fx> b0 ix-len))
+              (error "ml-eval-pure: tbe-fwd bag_offsets[0] out of range"))
+             ((and (fx> d 0) (fx> total-rows (fx/ w-len d)))
+              (error "ml-eval-pure: tbe-fwd weights shorter than total_rows * D"))
+             (t
+              (eval-tbe-check-bo bopv 1 tb b0 ix-len)
+              (eval-tbe-check-all-ix ropv ixpv bopv 0 t-cnt bsz)
+              (eval-tbe-fwd-bags wpv ropv ixpv bopv pswpv 0 tb bsz t-cnt d mode-code (pvec-empty)))))))))
   ;; CR1-W2 end
 
   ;; ---------------------------------------------------------------------------
