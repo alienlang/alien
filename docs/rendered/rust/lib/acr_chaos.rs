@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 89 fns, 16 structs | 16 effectful]
+// [Alien pure view (rust) | 91 fns, 16 structs | 16 effectful]
 // effects: spawn=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -193,6 +193,26 @@ pub mod acr_chaos {
         }
     }
 
+    /// Add two nonnegative 61-bit fixnums, saturating at i64 max (2^60 - 1) so virtual clocks never overflow.
+    // local
+    fn sat_add_nonneg(a: i64, b: i64) -> i64 {
+        if (b > al_wrap((1152921504606846975 - a))) {
+            1152921504606846975
+        } else {
+            al_wrap((a + b))
+        }
+    }
+
+    /// Add a nonnegative virtual clock and a signed skew, saturating at i64 max without BigInt promotion.
+    // local
+    fn sat_add_signed(a: i64, b: i64) -> i64 {
+        if (b >= 0) {
+            sat_add_nonneg(a, b)
+        } else {
+            al_wrap((a + b))
+        }
+    }
+
     /// Start at a nonnegative virtual millisecond timestamp.
     pub fn sim_clock_new(start: i64) -> SimClock {
         make_simclock((if (start < 0) { 0 } else { start }), 0, None)
@@ -220,9 +240,9 @@ pub mod acr_chaos {
         )
     }
 
-    /// Schedule relative to now; negative delays are immediate.
+    /// Schedule relative to now; negative delays are immediate and huge delays saturate at i64 max.
     pub fn sim_clock_schedule(clk: SimClock, delay: i64, node: String, tag: Symbol, payload: String) -> SimClock {
-        sim_clock_schedule_at(clk, (sim_clock_now(clk) + (if (delay < 0) { 0 } else { delay })), node, tag, payload)
+        sim_clock_schedule_at(clk, sat_add_nonneg(sim_clock_now(clk), (if (delay < 0) { 0 } else { delay })), node, tag, payload)
     }
 
     /// Pop one timer and jump to its deadline; empty queues return nil without changing time.
@@ -261,10 +281,10 @@ pub mod acr_chaos {
         )
     }
 
-    /// Advance monotonically without discarding overdue timers.
+    /// Advance monotonically without discarding overdue timers, saturating at i64 max.
     pub fn sim_clock_advance(clk: SimClock, delta: i64) -> SimClock {
         make_simclock(
-            (sim_clock_now(clk) + (if (delta < 0) { 0 } else { delta })),
+            sat_add_nonneg(sim_clock_now(clk), (if (delta < 0) { 0 } else { delta })),
             simclock_next_seq(clk),
             simclock_queue(clk)
         )
@@ -452,9 +472,9 @@ pub mod acr_chaos {
         ), sym("skew"), node, node, skew.to_string())
     }
 
-    /// Local perceived time may be negative; only the global clock is monotonic.
+    /// Local perceived time may be negative; positive overflow saturates at i64 max.
     pub fn sim_world_node_time(w: SimWorld, node: String) -> i64 {
-        (sim_world_now(w) + al_map_get_or(simworld_clock_skew(w), node, 0))
+        sat_add_signed(sim_world_now(w), al_map_get_or(simworld_clock_skew(w), node, 0))
     }
 
     /// Block a directed link, without blocking reverse traffic.
@@ -576,15 +596,20 @@ pub mod acr_chaos {
         )
     }
 
-    /// Sample transport jitter; reorder extends a subset of deadlines by up to four jitter spans.
+    /// Sample transport jitter; reorder extends a subset of deadlines by up to four jitter spans,
+    /// clamping span products and sums to 61-bit i64 max so extreme FaultConfigs never overflow.
     // local
     fn sample_delay(rng: ChaosRng, cfg: FaultConfig) -> (i64, ChaosRng) {
-        let p = chaos_rng_range(rng, faultconfig_min_delay_ms(cfg), faultconfig_max_delay_ms(cfg));
+        let lo = faultconfig_min_delay_ms(cfg);
+        let hi0 = faultconfig_max_delay_ms(cfg);
+        let hi = (if (al_wrap((hi0 - lo)) >= 1152921504606846975) { al_wrap((hi0 - 1)) } else { hi0 });
+        let p = chaos_rng_range(rng, lo, hi);
         let r = chaos_rng_prob(tail(p), faultconfig_reorder_pct(cfg));
         if al_truthy(head(r)) {
-            let span = ((faultconfig_max_delay_ms(cfg) - faultconfig_min_delay_ms(cfg)) + 1);
-            let extra = chaos_rng_range(tail(r), span, (span * 4));
-            cons((head(p) + head(extra)), tail(extra))
+            let span = al_wrap((al_wrap((hi - lo)) + 1));
+            let extra_hi = (if (span > 288230376151711743) { 1152921504606846975 } else { al_wrap((span * 4)) });
+            let extra = chaos_rng_range(tail(r), span, extra_hi);
+            cons(sat_add_nonneg(head(p), head(extra)), tail(extra))
         } else {
             cons(head(p), tail(r))
         }
@@ -594,7 +619,14 @@ pub mod acr_chaos {
     // local
     fn enqueue_msg(w: SimWorld, a: String, b: String, payload: String, delay: i64, rng: ChaosRng) -> SimWorld {
         let seq = simworld_next_seq(w);
-        set_queue(w, event_insert(make_simevent((sim_world_now(w) + delay), seq, sym("msg"), a, b, payload), simworld_queue(w), None), rng, (seq + 1))
+        set_queue(w, event_insert(make_simevent(
+            sat_add_nonneg(sim_world_now(w), (if (delay < 0) { 0 } else { delay })),
+            seq,
+            sym("msg"),
+            a,
+            b,
+            payload
+        ), simworld_queue(w), None), rng, (seq + 1))
     }
 
     /// Apply send-time faults and independently jitter duplicates; blocked sends are traced and consume no RNG draws.
@@ -629,7 +661,7 @@ pub mod acr_chaos {
         } else {
             let seq = simworld_next_seq(w);
             set_queue(w, event_insert(make_simevent(
-                (sim_world_now(w) + (if (delay < 0) { 0 } else { delay })),
+                sat_add_nonneg(sim_world_now(w), (if (delay < 0) { 0 } else { delay })),
                 seq,
                 sym("timer"),
                 node,
@@ -718,8 +750,9 @@ pub mod acr_chaos {
         } else {
             let p = init(seed, sim_world_new(seed, cfg));
             let fail = run_seed(seed, steps, head(p), tail(p), step_fn, inv);
+            let next_seed = (if (seed == 1152921504606846975) { -1152921504606846976 } else { al_wrap((seed + 1)) });
             if fail.is_none() {
-                seeds_loop((seed + 1), (n - 1), steps, cfg, init, step_fn, inv)
+                seeds_loop(next_seed, (n - 1), steps, cfg, init, step_fn, inv)
             } else {
                 fail
             }
@@ -776,7 +809,7 @@ pub mod acr_chaos {
             } else if (al_truthy(hit) && al_eq(faultop_kind(op), sym("delay"))) {
                 let d = faultop_param(op);
                 fault_queue(tail(q), op, event_insert(make_simevent(
-                    (simevent_deliver_ms(ev) + (if (d < 0) { 0 } else { d })),
+                    sat_add_nonneg(simevent_deliver_ms(ev), (if (d < 0) { 0 } else { d })),
                     simevent_seq(ev),
                     simevent_kind(ev),
                     simevent_src(ev),
@@ -1152,6 +1185,8 @@ pub mod acr_chaos {
                 let d = (proxypending_due_ms(head(pending)) - now);
                 if (d <= 0) {
                     1
+                } else if (d > 5000) {
+                    5000
                 } else {
                     d
                 }
@@ -1254,7 +1289,7 @@ pub mod acr_chaos {
                             if (head(delay) <= 0) {
                                 proxy_loop(tail(delay), cfg, live_nodes, dead_nodes, parts, pending, seq, deliver(live_nodes, dead_nodes, parts, st, a, b, payload))
                             } else {
-                                proxy_loop(tail(delay), cfg, live_nodes, dead_nodes, parts, pending_insert(make_proxypending((wall_ms() + head(delay)), seq, a, b, payload), pending, None), (seq + 1), make_chaosproxystats(
+                                proxy_loop(tail(delay), cfg, live_nodes, dead_nodes, parts, pending_insert(make_proxypending(sat_add_nonneg(wall_ms(), head(delay)), seq, a, b, payload), pending, None), (seq + 1), make_chaosproxystats(
                                     chaosproxystats_delivered(st),
                                     chaosproxystats_dropped(st),
                                     chaosproxystats_partitioned(st),

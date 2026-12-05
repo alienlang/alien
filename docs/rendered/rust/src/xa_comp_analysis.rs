@@ -4891,13 +4891,17 @@ pub fn xa_mac_top_needs_p(forms: Val) -> Val {
                 (hn == "type") ||
                 (hn == "trait") ||
                 (hn == "impl") ||
-                (hn == "__xa_type_meta") ||
                 (hn == "def") ||
                 (hn == "def-") ||
                 (hn == "__xa_mod_priv_meta") ||
                 (hn == "__xa_mod_top")) {
                 true
-            } else if ((hn == "export") || (hn == "extern-c") || (hn == "export-c")) {
+            } else if ((hn == "export") ||
+                (hn == "extern-c") ||
+                (hn == "export-c") ||
+                (hn == "__xa_type_meta") ||
+                (hn == "__xa_struct_meta") ||
+                (hn == "__xa_data_meta")) {
                 xa_mac_top_needs_p(tail(forms))
             } else if ((hn == "defun") || (hn == "defun-local")) {
                 let sig = xa_split_defun_sig(tail(tail(tail(f))));
@@ -16468,12 +16472,7 @@ pub fn xa_def_hdr_name(hdr: Val) -> Val {
 pub fn xa_ta_has_alias_p(forms: Val, ifm: Val) -> Val {
     if pairp(forms) {
         let f = head(forms);
-        if (pairp(f) &&
-            symbolp(head(f)) &&
-            al_truthy({
-                let hn = string_downcase(head(f).to_string());
-                ((hn == "type") || (hn == "__xa_type_meta"))
-            })) {
+        if (pairp(f) && symbolp(head(f)) && (string_downcase(head(f).to_string()) == "type")) {
             true
         } else {
             xa_ta_has_alias_p(tail(forms), ifm)
@@ -17404,14 +17403,15 @@ pub fn xa_ta_rw_top_loop(forms: Val, sdmap: Val, declstbl: Val, tamap: Val, tlim
         let f = head(forms);
         if (pairp(f) && symbolp(head(f))) {
             let hn = string_downcase(head(f).to_string());
-            if ((hn == "type") || (hn == "__xa_type_meta")) {
+            if (hn == "type") {
                 xa_ta_rw_top_loop(tail(forms), sdmap, declstbl, tamap, tlim, acc)
             } else if ((hn == "export") ||
                 (hn == "extern-c") ||
                 (hn == "export-c") ||
                 (hn == "__xa_mod_priv_meta") ||
                 (hn == "__xa_struct_meta") ||
-                (hn == "__xa_data_meta")) {
+                (hn == "__xa_data_meta") ||
+                (hn == "__xa_type_meta")) {
                 xa_ta_rw_top_loop(tail(forms), sdmap, declstbl, tamap, tlim, cons(f, acc))
             } else if (hn == "__xa_mod_top") {
                 let ni = xa_ta_rw_expr_eval(nth(2, f), None, sdmap, tamap, tlim, None);

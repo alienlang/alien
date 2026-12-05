@@ -5280,13 +5280,17 @@ xa_mac_top_needs_p(Forms) ->
                     (Hn =:= "type") orelse
                     (Hn =:= "trait") orelse
                     (Hn =:= "impl") orelse
-                    (Hn =:= "__xa_type_meta") orelse
                     (Hn =:= "def") orelse
                     (Hn =:= "def-") orelse
                     (Hn =:= "__xa_mod_priv_meta") orelse
                     (Hn =:= "__xa_mod_top")) of
                     true -> true;
-                    false -> case ((Hn =:= "export") orelse (Hn =:= "extern-c") orelse (Hn =:= "export-c")) of
+                    false -> case ((Hn =:= "export") orelse
+                        (Hn =:= "extern-c") orelse
+                        (Hn =:= "export-c") orelse
+                        (Hn =:= "__xa_type_meta") orelse
+                        (Hn =:= "__xa_struct_meta") orelse
+                        (Hn =:= "__xa_data_meta")) of
                         true -> xa_mac_top_needs_p(al_cdr(Forms));
                         false -> case ((Hn =:= "defun") orelse (Hn =:= "defun-local")) of
                             true -> Sig = xa_split_defun_sig(al_cdr(al_cdr(al_cdr(F)))),
@@ -17875,10 +17879,7 @@ xa_ta_has_alias_p(Forms, Ifm) ->
         true -> F = al_car(Forms),
         case ((is_list(F) andalso F =/= []) andalso
             is_atom(al_car(F)) andalso
-            al_truthy(begin
-                Hn = string:lowercase(al_str(al_car(F))),
-                ((Hn =:= "type") orelse (Hn =:= "__xa_type_meta"))
-            end)) of
+            (string:lowercase(al_str(al_car(F))) =:= "type")) of
             true -> true;
             false -> xa_ta_has_alias_p(al_cdr(Forms), Ifm)
         end;
@@ -19023,14 +19024,15 @@ xa_ta_rw_top_loop(Forms, Sdmap, Declstbl, Tamap, Tlim, Acc) ->
             case ((is_list(F) andalso F =/= []) andalso is_atom(al_car(F))) of
                 true ->
                     Hn = string:lowercase(al_str(al_car(F))),
-                    case ((Hn =:= "type") orelse (Hn =:= "__xa_type_meta")) of
+                    case (Hn =:= "type") of
                         true -> xa_ta_rw_top_loop(al_cdr(Forms), Sdmap, Declstbl, Tamap, Tlim, Acc);
                         false -> case ((Hn =:= "export") orelse
                             (Hn =:= "extern-c") orelse
                             (Hn =:= "export-c") orelse
                             (Hn =:= "__xa_mod_priv_meta") orelse
                             (Hn =:= "__xa_struct_meta") orelse
-                            (Hn =:= "__xa_data_meta")) of
+                            (Hn =:= "__xa_data_meta") orelse
+                            (Hn =:= "__xa_type_meta")) of
                             true -> xa_ta_rw_top_loop(al_cdr(Forms), Sdmap, Declstbl, Tamap, Tlim, al_cons(F, Acc));
                             false -> case (Hn =:= "__xa_mod_top") of
                                 true -> Ni = xa_ta_rw_expr_eval(al_nth(2, F), nil, Sdmap, Tamap, Tlim, nil),
